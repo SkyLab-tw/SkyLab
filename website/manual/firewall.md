@@ -45,7 +45,7 @@ The map refreshes on its own about every 30 seconds.
 ### Create a connection with the button
 
 1. Click **Add Connection** in the page header.
-2. Under "What do you want to do?", choose one of the four kinds described below, then fill in the form.
+2. The dialog opens with four cards, one for each kind described below. Choose one, then fill in the form.
 
 ![Create a connection with the button (numbers match the steps above)](/manual-shots/en/firewall/s03.webp)
 

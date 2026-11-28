@@ -22,8 +22,9 @@ async function area(locs, pad = 16) {
 
 const tplRow = (s, name) => s.page.locator("tbody tr", { hasText: name }).first();
 const menuBtn = (s, name) => tplRow(s, name).locator('[data-guide="templates-menu"]');
-const rowMenu = (s) => s.page.locator('[class*="_rowMenu_"]').first();
-const item = (s, en, zh) => rowMenu(s).getByRole("button", { name: s.t(en, zh) });
+// The row's ⋮ menu is the shared ActionMenu (role="menu" with menuitems).
+const rowMenu = (s) => s.page.getByRole("menu").first();
+const item = (s, en, zh) => rowMenu(s).getByRole("menuitem", { name: s.t(en, zh) });
 const dialog = (s) => s.page.getByRole("dialog");
 const confirmDlg = (s) => s.page.getByRole("alertdialog");
 const field = (s, id) => dialog(s).locator(`#${id}`).locator("xpath=..");
@@ -36,6 +37,12 @@ function base(m) {
   registerResources(m);
   m.state.list = teacherMachines(m);
   useTemplates(m);
+}
+
+// The floating AI assistant button sits in the bottom-right corner of the list frames.
+async function goTemplates(s) {
+  await s.go("/templates", { wait: 800 });
+  await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
 }
 
 async function openMenu(s, name) {
@@ -59,7 +66,7 @@ export default {
   sections: [
     // s01 Create a template from a VM
     async (s) => {
-      await s.go("/templates", { wait: 800 });
+      await goTemplates(s);
       const createBtn = s.page.locator('[data-guide="templates-create"]').first();
       await s.shot(1, createBtn, band(150));
       await s.click(createBtn, { wait: 700 });
@@ -97,7 +104,7 @@ export default {
     },
     // s02 Clone machines from a template
     async (s) => {
-      await s.go("/templates", { wait: 800 });
+      await goTemplates(s);
       await openMenu(s, "CUDA 12.6");
       await frame(s);
       await s.shot(1, [tplRow(s, "CUDA 12.6").locator('[data-guide="templates-status"] span'), item(s, "Clone", "克隆開通")], band(500));
@@ -125,7 +132,7 @@ export default {
     },
     // s03 Edit a template or change its visibility
     async (s) => {
-      await s.go("/templates", { wait: 800 });
+      await goTemplates(s);
       await openMenu(s, "Ubuntu 24.04 Desktop");
       await frame(s);
       await s.shot(1, item(s, "Edit / Visibility", "編輯 / 可見範圍"), band(500));
@@ -142,7 +149,7 @@ export default {
     },
     // s04 Read or download a template's manual
     async (s) => {
-      await s.go("/templates", { wait: 800 });
+      await goTemplates(s);
       await openMenu(s, "Ubuntu 24.04 Desktop");
       await frame(s);
       await s.shot(1, item(s, "Manual (2)", "使用手冊（2）"), band(500));
@@ -160,7 +167,7 @@ export default {
         ];
       },
       run: async (s) => {
-        await s.go("/templates", { wait: 800 });
+        await goTemplates(s);
         await openMenu(s, s.t(...DOCKER));
         await frame(s);
         await s.shot(1, item(s, "Start Update Cycle", "開始更新循環"), band(500));
@@ -170,13 +177,10 @@ export default {
         await s.settle(200);
         const thead = s.page.locator("thead").first();
         await frame(s);
-        // The table scrolls sideways: the name and the action buttons are two frames.
+        // The table folds columns to fit the window, so the name and the action buttons share one frame.
         await s.shot(2, staging.locator('[data-guide="resource-open-detail"]'), await area([thead, staging]));
-        await s.page.evaluate(() => { const w = document.querySelector("table")?.parentElement; if (w) w.scrollLeft = 99999; });
-        await s.settle(200);
-        await frame(s);
         await s.shot(3, [staging.locator('[data-guide="resource-more-actions"]'), staging.locator('[data-guide="resource-console"]')], await area([thead, staging]));
-        await s.go("/templates", { wait: 800 });
+        await goTemplates(s);
         await openMenu(s, s.t(...K8S));
         await frame(s);
         await s.shot(4, [tplRow(s, s.t(...K8S)).locator('[data-guide="templates-status"] span'), item(s, "Finish Update (promote to new version)", "完成更新（轉為新版）")], await downTo(rowMenu(s)));
@@ -188,7 +192,7 @@ export default {
     },
     // s06 Retry a failed conversion
     async (s) => {
-      await s.go("/templates", { wait: 800 });
+      await goTemplates(s);
       await openMenu(s, s.t(...MYSQL));
       await frame(s);
       await s.shot(1, [tplRow(s, s.t(...MYSQL)).locator('[data-guide="templates-status"] span'), tplRow(s, s.t(...MYSQL)).locator('[class*="_nameError_"]')], band(500));
@@ -200,7 +204,7 @@ export default {
     },
     // s07 Delete a template
     async (s) => {
-      await s.go("/templates", { wait: 800 });
+      await goTemplates(s);
       await openMenu(s, "CentOS 7");
       await frame(s);
       await s.shot(1, [menuBtn(s, "CentOS 7"), item(s, "Delete Template", "刪除範本")], await downTo(rowMenu(s)));

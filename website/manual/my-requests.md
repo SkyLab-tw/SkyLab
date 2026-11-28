@@ -97,7 +97,7 @@ Teachers and administrators in **Immediate Mode** see **Immediate Mode Settings*
 
 ### Follow a request
 
-The table lists every request with **Resource**, **OS**, **Account**, **Specs**, **GPU**, **Reason**, **Requested At**, **Reserved Period**, **Status** and **Actions**. It refreshes by itself.
+The table lists every request with **Resource**, **OS**, **Account**, **Specs**, **GPU**, **Reason**, **Requested At**, **Reserved Period**, **Status** and **Actions**. It refreshes by itself. When the window is too narrow for every column, some of them fold into small lines in the other columns (for example the account and reason under the resource name, the request time under the period).
 
 1. **Pending Review**: waiting for an administrator.
 2. **Approved**: approved; the machine will be created when the period starts.

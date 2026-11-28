@@ -193,9 +193,10 @@ export default {
     },
     // s04 Handle a mining incident
     async (s) => {
-      // Wider window: at 1440 px the incident table scrolls sideways. 100 px taller than the
+      // Wider window: all eight incident columns need 1230 px; narrower, the table folds the
+      // observation window and the snapshot into other columns. 100 px taller than the
       // 1000 px crop of the last frame, so the floating AI mascot stays out of it.
-      await s.page.setViewportSize({ width: 1640, height: 1100 });
+      await s.page.setViewportSize({ width: 1700, height: 1100 });
       await s.go("/monitoring");
       const panels = s.page.locator('[data-guide="monitoring-panels"]');
       await s.click(tab(s, "Mining Incidents", "挖礦事件"), { wait: 500 });
@@ -204,7 +205,8 @@ export default {
       const row = (vmid) => panels.locator("tbody tr").filter({ hasText: String(vmid) }).first();
       const r = row(10388);
       await s.shot(1, tab(s, "Mining Incidents", "挖礦事件"), crop);
-      await s.shot(2, [r.locator("td").nth(0).locator("a"), r.locator("td").nth(4), r.locator("td").nth(5).locator("span").first()], crop);
+      // The whole VMID cell (not just its link), so the step number sits in the cell's corner, off the VMID.
+      await s.shot(2, [r.locator("td").nth(0), r.locator("td").nth(4), r.locator("td").nth(5).locator("span").first()], crop);
       // Ban: the confirmation
       await s.click(r.getByRole("button", { name: s.t("Ban", "停權"), exact: true }), { wait: 500 });
       const confirmDlg = s.page.locator('[role="alertdialog"]');
@@ -223,7 +225,7 @@ export default {
       await s.settle(300);
       await panels.scrollIntoViewIfNeeded();
       await panels.evaluate((el) => el.querySelectorAll("*").forEach((n) => { if (n.scrollLeft) n.scrollLeft = 0; }));
-      await s.shot(4, [toastOf(s), row(10388).locator("td").nth(5), row(10277).locator("td").nth(5).locator("span").first()], { crop: { x: 336, y: 0, width: 1304, height: 1000 }, scroll: false });
+      await s.shot(4, [toastOf(s), row(10388).locator("td").nth(5), row(10277).locator("td").nth(5).locator("span").first()], { crop: { x: 336, y: 0, width: 1700 - 336, height: 1000 }, scroll: false });
     },
     // s05 Look at usage per node
     async (s) => {
@@ -251,6 +253,8 @@ export default {
       // floating AI mascot would peek into the crop.
       await s.page.setViewportSize({ width: 1440, height: 1500 });
       await s.go("/monitoring");
+      // The floating AI assistant button still peeks into the bottom-right corner of the crop.
+      await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
       const top = s.page.locator('[data-guide="monitoring-top"]');
       await s.shot(1, [top.locator("> div").nth(0), top.locator("> div").nth(1)], { crop: top, scroll: false, pad: 16 });
     },

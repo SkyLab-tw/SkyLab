@@ -60,7 +60,7 @@ Some tasks are not attached to a week. Their rows expand in place instead of ope
 
 1. Click the row to expand it.
 2. Read the **AI Summary of Task Highlights** and the numbered check items.
-3. Each item has a badge that tells you how it will be checked: **AI can suggest checks**, **AI-assisted + teacher confirmation** or **Teacher Confirmation Required**.
+3. Items that need your teacher have a badge that tells you how they will be checked: **AI-assisted + teacher confirmation** or **Teacher Confirmation Required**. Items without a badge can be checked by the AI.
 
 ![Read an AI task's requirements (numbers match the steps above)](/manual-shots/en/courses/s04.webp)
 

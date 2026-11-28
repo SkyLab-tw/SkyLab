@@ -3,7 +3,8 @@ import { NOW } from "../lib/mock.mjs";
 import { me } from "../mocks/common.mjs";
 import { avatarPng, landscapePng, shotNew, totpSetup } from "../mocks/auth.mjs";
 
-const tab = (s, en, zh) => s.page.locator('[data-guide="account-tabs"]').getByRole("button", { name: s.t(en, zh) });
+// Page tabs are the shared Tabs component (role="tab"), no longer plain buttons.
+const tab = (s, en, zh) => s.page.locator('[data-guide="account-tabs"]').getByRole("tab", { name: s.t(en, zh) });
 const profileCard = (s) => s.page.locator('[data-guide="account-profile-card"]');
 const dialog = (s) => s.page.locator('[role="dialog"],[role="alertdialog"]').last();
 const appearanceCard = (s) => s.page.locator('[data-guide="account-appearance-form"]');
@@ -178,8 +179,15 @@ export default {
       await s.go("/account", { wait: 600 });
       const lang = s.page.getByRole("button", { name: "語言 / Language" });
       await s.click(lang, { wait: 500 });
-      const menu = s.page.locator('[class*="_appearancePopup_"]').first();
-      await s.shot(0, [lang, menu], { crop: { x: 0, y: 380, width: 350, height: 520 } });
+      // The language list is the shared listbox popover now
+      const menu = s.page.getByRole("listbox", { name: "語言 / Language" });
+      await menu.waitFor();
+      // The list opens beside the sidebar, not above the button: frame both wherever they land.
+      const [a, b] = [await lang.boundingBox(), await menu.boundingBox()];
+      const right = Math.max(a.x + a.width, b.x + b.width) + 40;
+      const bottom = s.page.viewportSize().height; // down to the account row under the button
+      const top = Math.min(a.y, b.y) - 160;
+      await s.shot(0, [lang, menu], { crop: { x: 0, y: top, width: right, height: bottom - top } });
     },
     // s12 Check the version and licenses
     async (s) => {

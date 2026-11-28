@@ -4,6 +4,7 @@
 //     --dist <dir>       frontend build to serve (default ../frontend/dist)
 //     --lang en|zh-TW    only one language (default both)
 //     --section 2,5      only these sections (1-based, as in check.mjs --list)
+//     --verbose          print a failing section's whole error (which locator, what it waited for)
 //
 // With no page names every scene in scenes/ runs. Each section runs in its own
 // browser context and ends up as one picture, s<NN>.webp; a failing section is
@@ -24,7 +25,14 @@ const opt = (name) => {
   args.splice(i, 2);
   return v;
 };
+const flag = (name) => {
+  const i = args.indexOf(name);
+  if (i < 0) return false;
+  args.splice(i, 1);
+  return true;
+};
 const dist = path.resolve(WEBSITE, opt("--dist") ?? "../frontend/dist");
+const verbose = flag("--verbose");
 const langs = opt("--lang")?.split(",") ?? LANGS;
 const onlySections = opt("--section")?.split(",").map(Number) ?? null;
 const pages = args.length
@@ -72,6 +80,7 @@ for (const page of pages) {
         ok = false;
         const file = await debugShot(s, `${lang}-${page}-s${section}`);
         failures.push(`${label}: ${e.message.split("\n")[0]}  (see ${path.relative(WEBSITE, file)})`);
+        if (verbose) console.log(`  ${e.message.split("\n").slice(0, 8).join("\n  ")}`);
       }
       const want = expected[i]?.steps.map((st) => st.n) ?? [];
       const lacking = want.filter((n) => !s.marked.has(n));

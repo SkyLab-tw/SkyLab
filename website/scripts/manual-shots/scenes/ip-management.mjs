@@ -171,11 +171,15 @@ export default {
         await s.shot(1, search, { crop: { x: 340, y: 0, width: 1100, height: 620 } });
         // Taller window: page 2 of the table and the pager fit on one screen.
         await s.page.setViewportSize({ width: 1440, height: 1400 });
+        await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
         await s.fill(search, "", { wait: 400 });
-        await s.click(s.page.getByRole("button", { name: s.t("Next", "下一頁") }), { wait: 500 });
+        await s.click(s.page.getByRole("button", { name: s.t("Next page", "下一頁") }), { wait: 500 });
         await s.page.evaluate(() => window.scrollTo(0, 0));
-        await s.shot(2, s.page.getByText(s.t("Subnet:", "子網:")), { crop: { x: 340, y: 0, width: 1100, height: 1400 }, scroll: false });
-        await s.shot(3, [s.page.locator("thead tr"), s.page.getByRole("button", { name: s.t("Previous", "上一頁") }), s.page.getByRole("button", { name: s.t("Next", "下一頁") })], { crop: { x: 340, y: 0, width: 1100, height: 1400 }, scroll: false });
+        const all = { crop: { x: 340, y: 0, width: 1100, height: 1400 }, scroll: false };
+        await s.shot(2, s.page.getByText(s.t("Subnet:", "子網:")), all);
+        // The pager: the total on the left, the arrows and page numbers on the right.
+        const pager = s.page.locator('[class*="_pagination_"]').first();
+        await s.shot(3, [s.page.locator("thead tr"), pager.locator('[class*="_info_"]'), pager.locator("nav")], all);
       },
     },
   ],

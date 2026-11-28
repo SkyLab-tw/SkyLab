@@ -93,7 +93,8 @@ export default {
       await s.page.evaluate(() => document.getElementById("__audit_tip")?.remove());
       // At the end of the page the floating AI button sits on the pager's outline; it has no part here.
       await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
-      const pager = s.page.getByRole("button", { name: s.t("Next", "下一頁") }).locator("xpath=../..");
+      // The whole pagination row: the total on the left, page numbers, arrows and "Go to page" on the right.
+      const pager = s.page.getByRole("button", { name: s.t("Next page", "下一頁") }).locator("xpath=../../..");
       await pager.evaluate((el) => el.scrollIntoView({ block: "center" }));
       await s.settle(200);
       await s.shot(4, pager, { crop: wide(await around([pager], 120)), scroll: false });
@@ -101,8 +102,11 @@ export default {
     // s04 Export to CSV
     async (s) => {
       await s.go("/audit");
-      await s.shot(1, filters(s), { crop: top(264), scroll: false });
-      await s.shot(2, exportBtn(s), { crop: top(264), scroll: false });
+      // Down to the bottom of the filter bar, which wraps onto a second line in English.
+      const fb = await filters(s).boundingBox();
+      const head = top(Math.round(fb.y + fb.height + 14));
+      await s.shot(1, filters(s), { crop: head, scroll: false });
+      await s.shot(2, exportBtn(s), { crop: head, scroll: false });
       await s.click(exportBtn(s), { wait: 500 });
       await s.shot(3, confirmBox(s).getByRole("button", { name: s.t("Export CSV", "匯出 CSV") }));
       await confirmBox(s).getByRole("button", { name: s.t("Export CSV", "匯出 CSV") }).click();

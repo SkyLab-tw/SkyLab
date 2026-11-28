@@ -445,17 +445,17 @@ const base = (m) => ({
 // The three-column workspace needs about 1100 px of content width, and the
 // checklist shows as a table only above about 700 px of its own width.
 const VW = 1920;
-async function open(s, week, { tab = null, height = 1080 } = {}) {
+async function open(s, week, { tab = null, height = 1080, chatWidth = 380 } = {}) {
   if (!s.judgeWidths) {
     // Wider week and chat columns (the user can drag them; the page remembers the widths)
     // keep the English week titles, tabs and chat placeholder from being cut off.
     s.judgeWidths = true;
-    await s.page.addInitScript(() => {
+    await s.page.addInitScript((chat) => {
       try {
         localStorage.setItem("aiJudge.weekColumnWidth", "280");
-        localStorage.setItem("aiJudge.chatColumnWidth", "380");
+        localStorage.setItem("aiJudge.chatColumnWidth", String(chat));
       } catch {}
-    });
+    }, chatWidth);
   }
   await s.page.setViewportSize({ width: VW, height });
   await s.go(`${ROUTE}?week=wk-${week}`, { wait: 900 });
@@ -533,7 +533,9 @@ export default {
         ];
       },
       run: async (s) => {
-        await open(s, 6);
+        // A wider chat column, so both attachment chips (with their status) fit side by side
+        // instead of the second one being scrolled out of the row.
+        await open(s, 6, { chatWidth: 520 });
         await s.fill(composer(s), s.t(...W6_REQUEST), { wait: 300 });
         // The assistant column: its lower part (composer) and its upper part (conversation).
         const ab = await assistant(s).boundingBox();
@@ -601,7 +603,9 @@ export default {
         await open(s, 6, { height: 1300 });
         await s.click(rubricCard(s).getByRole("button", { name: s.t("Expand settings for item 1", "展開第 1 項檢查設定") }), { wait: 400 });
         const badges = rubricCard(s).locator('[class*="detBadge"]');
-        await s.shot(0, [rubricCard(s).locator('[class*="rubricDetailRow"]'), badges.nth(2), badges.nth(3)], { crop: rubricCard(s), pad: 12 });
+        // The settings now open inside the row, under the check method.
+        const toggle = rubricCard(s).getByRole("button", { name: s.t("Collapse settings for item 1", "收合第 1 項檢查設定") });
+        await s.shot(0, [toggle, rubricCard(s).locator("#rubric-detail-0"), badges.nth(2), badges.nth(3)], { crop: rubricCard(s), pad: 12 });
       },
     },
     // s06 Build the check scripts
@@ -630,6 +634,9 @@ export default {
         const build = s.page.locator('[data-guide="ai-judge-save-build"] button');
         await build.click();
         await s.page.waitForTimeout(900);
+        // The progress banner above the checklist pushes the button below the window's edge; scroll down to it.
+        await s.page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        await s.page.waitForTimeout(150);
         // The button now reads "Reviewing items…".
         await s.shot(1, build, { crop: main(s) });
         await s.shot(2, s.page.locator('[data-workflow-status]').first(), { crop: main(s) });
@@ -679,7 +686,8 @@ export default {
     {
       mocks(m) { world(m, { checks: base(m) }); },
       run: async (s) => {
-        await open(s, 5, { tab: "review" });
+        // Taller, so the expanded machine card with its raw evidence fits in the frame.
+        await open(s, 5, { tab: "review", height: 1240 });
         const review = s.page.locator('[data-guide="ai-judge-review"]');
         await s.shot(1, review.locator('[class*="reviewStats"]'), { crop: main(s) });
         await s.shot(2, review.locator('[class*="reviewSort"]'), { crop: main(s) });
@@ -687,10 +695,12 @@ export default {
         await s.shot(3, grace.locator("button").first(), { crop: main(s) });
         await s.click(grace.locator("button").first(), { wait: 500 });
         const pendingCheck = grace.locator('[class*="reviewCheckPending"]').first();
-        await pendingCheck.locator("details summary").click();
-        await s.settle(300);
+        // "View raw evidence" is a collapsed Disclosure (a button), no longer a <details>.
+        const evidence = pendingCheck.locator('[class*="_evidenceFold_"]');
+        await evidence.locator("button[aria-expanded]").first().click();
+        await s.settle(500);
         await s.shot(4, grace.locator('[class*="reviewMachineCard"]').first(), { crop: main(s) });
-        await s.shot(5, [pendingCheck.locator('[class*="reviewDecision"]'), pendingCheck.locator("details")], { crop: main(s), scroll: false });
+        await s.shot(5, [pendingCheck.locator('[class*="reviewDecision"]'), evidence], { crop: main(s), scroll: false });
         await s.click(grace.locator("button").first(), { wait: 300 });
         const vivian = studentRow(s, s.t("Vivian Chung", "鍾佩珊"));
         await s.click(vivian.locator("button").first(), { wait: 500 });
@@ -757,7 +767,9 @@ export default {
         await open(s, 5);
         const sources = assistant(s).getByRole("button", { name: s.t("Sources", "資料來源"), exact: true });
         await s.click(sources, { wait: 400 });
-        await s.shot(0, [sources, assistant(s).getByRole("button", { name: s.t("Clear chat", "清除內容") }), assistant(s).locator('[class*="sourceRow"] button')], { crop: await around(assistant(s), 0, 6) });
+        // The floating AI assistant button would peek into the bottom-right corner of this crop.
+        await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
+        await s.shot(0, [sources, assistant(s).getByRole("button", { name: s.t("Clear chat", "清除內容") }), assistant(s).locator('[class*="sourceRow"] button')], { crop: await around(assistant(s), 0, 16) });
       },
     },
   ],

@@ -44,6 +44,8 @@ const inset = (loc, dy = 8) => ({
 
 async function open(s, vmid = VM, tabKey = null) {
   await s.go(`/my-resources/${vmid}`, { wait: 700 });
+  // The floating AI assistant button peeks into the bottom-right corner of the card frames.
+  await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
   await s.page.locator("h2").first().waitFor();
   if (tabKey) await s.click(tab(s, tabKey), { wait: 700 });
 }
@@ -65,7 +67,7 @@ export default {
     async (s) => {
       await open(s, VM, "snapshots");
       const crop = { scroll: false, crop: await pageTo(s, s.page.locator("table").first()) };
-      await s.shot(1, s.page.locator('[data-guide="resource-detail-tabs"] [role="group"]'), crop);
+      await s.shot(1, s.page.locator('[data-guide="resource-detail-tabs"] [role="tablist"]'), crop);
       await s.shot(2, toolbar(s), crop);
       await s.shot(3, btn(s.page, s.t("Back to list", "返回列表")), crop);
     },
@@ -297,12 +299,14 @@ export default {
       const reset = btn(card, s.t("Reset password", "重設密碼"));
       await s.shot(1, reset, C(card));
       await s.click(reset, { wait: 400 });
-      await dialog(s).locator('input[type="checkbox"]').check();
+      // The dialog opens on "Generate"; "Set my own" shows the password field and its rules.
+      const own = btn(dialog(s), s.t("Set my own", "自己指定"));
+      await s.click(own, { wait: 300 });
       await s.fill(dialog(s).locator("#cred-pw"), "OsLab-2026!wk6");
-      await s.shot(2, [dialog(s).locator("label", { has: s.page.locator('input[type="checkbox"]') }), dialog(s).locator("#cred-pw")]);
+      await s.shot(2, [own.locator(".."), dialog(s).locator("#cred-pw")]);
       await s.shot(3, [dialog(s).locator("p").filter({ hasText: s.t("reboot", "重新開機") }), dialog(s).locator('button[type="submit"]')]);
       await s.click(dialog(s).locator('button[type="submit"]'), { wait: 800 });
-      const secret = card.getByText(s.t("New password (shown only once)", "新密碼（只顯示這一次）")).locator("..");
+      const secret = card.locator('[class*="_secretBox_"]');
       await secret.waitFor();
       await s.page.locator("[data-sonner-toast]").first().waitFor({ state: "detached", timeout: 8000 }).catch(() => {});
       await s.shot(4, [secret, btn(secret, s.t("Copy", "複製"))], C(card));
@@ -314,7 +318,7 @@ export default {
       await card.locator("textarea").waitFor();
       await s.click(btn(card, s.t("Regenerate key", "重新產生金鑰")), { wait: 400 });
       await confirmBtn(s).click();
-      const secret = card.getByText(s.t("New private key (shown only once; download and keep it)", "新的私鑰（只顯示這一次，請下載保存）")).locator("..");
+      const secret = card.locator('[class*="_secretBox_"]');
       await secret.waitFor();
       await s.page.locator("[data-sonner-toast]").first().waitFor({ state: "detached", timeout: 8000 }).catch(() => {});
       await s.fill(card.locator("textarea"), NEW_PUB);

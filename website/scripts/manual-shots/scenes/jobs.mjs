@@ -237,8 +237,10 @@ export default {
         const settings = s.page.getByRole("button", { name: s.t("Notification settings", "通知設定") });
         await s.shot(1, settings, { crop: { x: 40, y: 260, width: 1000, height: 640 } });
         await s.click(settings, { wait: 500 });
-        const desktop = s.page.locator("label", { hasText: s.t("Desktop notifications", "桌面通知") });
-        await s.click(desktop.locator('input[type="checkbox"]'), { wait: 1200 });
+        // Each setting is a row with a shared Switch (role="switch"), no longer a checkbox label.
+        const settingRow = (en, zh) => s.page.locator('[class*="_settingRow_"]', { hasText: s.t(en, zh) }).first();
+        const desktop = settingRow("Desktop notifications", "桌面通知");
+        await s.click(s.page.getByRole("switch", { name: s.t("Desktop notifications", "桌面通知") }), { wait: 1200 });
         await s.page.evaluate(() => document.querySelectorAll("[data-sonner-toast]").forEach((t) => t.remove()));
         await s.shot(2, desktop, { min: [1000, 640], newFrame: true });
         await s.shot(3, s.page.getByText(s.t("Background push is on", "已啟用背景推播")), { min: [1000, 640] });
@@ -249,7 +251,7 @@ export default {
         await s.click(s.page.getByRole("button", { name: s.t("Notification settings", "通知設定") }), { wait: 500 });
         await s.page.mouse.move(1430, 10);
         await s.settle(200);
-        await s.shot(4, s.page.locator("label", { hasText: s.t("Only notify my jobs", "只通知「我的」任務") }), { min: [1000, 640] });
+        await s.shot(4, settingRow("Only notify my jobs", "只通知「我的」任務"), { min: [1000, 640] });
       },
     },
   ],
