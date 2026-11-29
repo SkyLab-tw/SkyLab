@@ -70,8 +70,6 @@
   "AiFloatingChat.pageGuideButton": "Page guide",
   "AiFloatingChat.pageGuideQuestion": "How do I use this page?",
   "AiFloatingChat.pointAtButton": "Show me on screen",
-  "AiFloatingChat.tourPageButton": "Show me around",
-  "AiFloatingChat.tourPageAriaLabel": "Go to \"{{title}}\" and start the tour",
   "AiFloatingChat.pageDomainSuggestion1": "How do I expose a web service?",
   "AiFloatingChat.pageDomainSuggestion2": "Take me to the gateway VM",
   "AiFloatingChat.pageDomainSuggestion3": "Take me to IP management",

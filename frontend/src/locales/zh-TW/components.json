@@ -70,8 +70,6 @@
   "AiFloatingChat.pageGuideButton": "頁面導覽",
   "AiFloatingChat.pageGuideQuestion": "這個頁面怎麼用？",
   "AiFloatingChat.pointAtButton": "在畫面上指給我看",
-  "AiFloatingChat.tourPageButton": "帶我看",
-  "AiFloatingChat.tourPageAriaLabel": "前往「{{title}}」並開始導覽",
   "AiFloatingChat.pageDomainSuggestion1": "如何公開 Web 服務？",
   "AiFloatingChat.pageDomainSuggestion2": "帶我到閘道 VM",
   "AiFloatingChat.pageDomainSuggestion3": "帶我到 IP 管理",

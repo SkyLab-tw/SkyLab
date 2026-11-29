@@ -152,43 +152,25 @@ test("沒有要指的地方就沒有那顆按鈕", async () => {
   expect(executeGuideCommand).not.toHaveBeenCalled();
 });
 
-test("頁面按鈕旁的「帶我看」：換過去之後開始那一頁的導覽；使用者不離開就把命令收回", async () => {
+test("頁面按鈕只有一顆：點了換到那一頁，不帶任何聚光燈命令；使用者不離開就留在原頁", async () => {
   AiAssistantService.chat.mockResolvedValue({
     reply: "防火牆在這裡。", pages: [{ title: "防火牆", path: "/firewall", reason: "設定連線", state: null }],
   });
   await render(false);
   await send("帶我去防火牆");
+  /* 有專屬導覽的頁面也只有前往的卡片，旁邊沒有第二顆按鈕 */
+  const pageButtons = [...host.querySelectorAll("button")].filter((button) => button.textContent.includes("防火牆") && button.textContent.includes("設定連線"));
+  expect(pageButtons).toHaveLength(1);
+  expect(pageButtons[0].parentElement.querySelectorAll("button")).toHaveLength(1);
 
   confirmLeave.mockResolvedValueOnce(false);
-  await act(async () => buttonByText(translate("AiFloatingChat.tourPageButton")).click());
+  await act(async () => pageButtons[0].click());
   await settle();
-  expect(requestGuideOnArrival).toHaveBeenCalledWith("/firewall", { type: "tour" });
-  expect(clearArrivalCommand).toHaveBeenCalledWith({ type: "tour" });
   expect(path()).toBe("/my-resources");
 
-  await act(async () => buttonByText(translate("AiFloatingChat.tourPageButton")).click());
+  await act(async () => pageButtons[0].click());
   await settle();
   expect(path()).toBe("/firewall");
-});
-
-test("已經在那一頁按「帶我看」：不換頁，直接開始導覽", async () => {
-  AiAssistantService.chat.mockResolvedValue({
-    reply: "就是這一頁。", pages: [{ title: "我的資源", path: "/my-resources", reason: "", state: null }],
-  });
-  await render(false);
-  await send("我的機器在哪");
-  await act(async () => buttonByText(translate("AiFloatingChat.tourPageButton")).click());
-  await settle();
-  expect(executeGuideCommand).toHaveBeenCalledWith({ type: "tour" });
   expect(requestGuideOnArrival).not.toHaveBeenCalled();
-  expect(confirmLeave).not.toHaveBeenCalled();
-});
-
-test("沒有聚光燈導覽的路徑不給「帶我看」", async () => {
-  AiAssistantService.chat.mockResolvedValue({
-    reply: "在這裡。", pages: [{ title: "某個沒有導覽的頁面", path: "/no-such-guide", reason: "", state: null }],
-  });
-  await render(false);
-  await send("帶我去");
-  expect(buttonByText(translate("AiFloatingChat.tourPageButton"))).toBeUndefined();
+  expect(executeGuideCommand).not.toHaveBeenCalled();
 });

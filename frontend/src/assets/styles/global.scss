@@ -22,6 +22,49 @@
   height: auto;
 }
 
+/* ===== sonner toast 關閉鈕 =====
+   sonner 預設把關閉鈕做成壓在左上角外緣的小圓鈕；這裡改放在通知內側的右上角，
+   無框無底、顏色跟著通知的文字色（成功綠、錯誤紅…），hover 才出現淡底。
+   單行通知高約 52px，top 14px 時 24px 的按鈕剛好垂直置中；多行時固定在右上角。
+   richColors 給關閉鈕的底色與框線是四個屬性選擇器，多疊 :root 與 toaster 才蓋得過 */
+[data-sonner-toast][data-styled]:has([data-close-button]) {
+  /* 右邊留位置給關閉鈕，文字不會排到叉叉底下 */
+  padding-right: 44px;
+}
+
+:root [data-sonner-toaster] [data-sonner-toast][data-styled] [data-close-button] {
+  top: 14px;
+  right: 10px;
+  left: auto;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: $radius-8;
+  background: transparent;
+  color: inherit;
+  opacity: 0.75;
+  transform: none;
+  transition: opacity $transition-base, background $transition-base;
+
+  /* sonner 的叉叉只有 12px，在 24px 的按鈕裡太小 */
+  svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  &:hover {
+    background: color-mix(in srgb, currentColor 14%, transparent);
+    opacity: 1;
+  }
+
+  &:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 1px;
+    box-shadow: none;
+    opacity: 1;
+  }
+}
+
 /* ===== AI 助手面板開著時 toast 讓位 =====
    面板停在右側時會把佔掉的寬度寫進 --ai-panel-inset（對話框的 dialog-overlay-avoid-ai 也用它），
    toast 往左讓出這段寬度，不再蓋住面板標頭的關閉鈕。多一層 :root 才蓋得過 sonner 自己的 right；

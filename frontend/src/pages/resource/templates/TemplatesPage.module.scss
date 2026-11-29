@@ -86,10 +86,28 @@
   color: var(--color-text-muted);
 }
 
+/* 名稱旁的徽章（PVE 上找不到、密碼無法由平台設定）不換行，名稱欄又是固定寬：
+   同一行放不下就整顆換到名稱下面，不然名稱會被擠成一字一行、徽章溢出到隔壁的 VMID 欄
+   （英文原本寫 Password not settable by the platform，比整欄還寬；現在各語系的文字都短到自己一行放得下） */
 .nameCell {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: $spacing-8;
+  gap: 4px $spacing-8;
+
+  /* 自己一行還是比欄寬長時在徽章內截斷，title 看說明 */
+  > .badge {
+    max-width: 100%;
+    min-width: 0;
+
+    /* 截斷的是文字，圖示不縮 */
+    > :first-child { flex: none; }
+  }
+}
+
+.badgeText {
+  min-width: 0;
+  @include text-truncate;
 }
 
 .namePrimary {

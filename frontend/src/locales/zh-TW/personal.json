@@ -362,7 +362,7 @@
   "ResourceRow.confirmDeleteDescNoVmid": "「{{name}}」刪除後無法復原。",
   "ResourceRow.confirmDeleteLabel": "刪除",
   "ResourceRow.controlFailed": "操作失敗，請稍後再試",
-  "ResourceRow.deleteQueued": "已排入刪除佇列，可在「工作」頁追蹤或取消",
+  "ResourceRow.deleteQueued": "已排入刪除佇列，可在「背景任務」頁追蹤或取消",
   "ResourceRow.deleteFailed": "刪除失敗，請稍後再試",
   "ResourceRow.rebuild": "重建",
   "ResourceRow.rebuildQueued": "已重新開始建立「{{name}}」",

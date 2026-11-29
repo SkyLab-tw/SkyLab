@@ -362,7 +362,7 @@
   "ResourceRow.confirmDeleteDescNoVmid": "「{{name}}」は削除後、復元できません。",
   "ResourceRow.confirmDeleteLabel": "削除",
   "ResourceRow.controlFailed": "操作に失敗しました。しばらくしてからもう一度お試しください",
-  "ResourceRow.deleteQueued": "削除キューに追加しました。「ジョブ」ページで追跡または取り消しできます",
+  "ResourceRow.deleteQueued": "削除キューに追加しました。「バックグラウンドタスク」ページで追跡または取り消しできます",
   "ResourceRow.deleteFailed": "削除に失敗しました。しばらくしてからもう一度お試しください",
   "ResourceRow.rebuild": "再作成",
   "ResourceRow.rebuildQueued": "「{{name}}」の作成を再開しました",

@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import styles from "./settings.module.scss";
 import MIcon from "../../../components/MIcon";
@@ -333,17 +332,7 @@ function ConnectionsSection({ connections, loading, onRefresh }) {
   /* 頁首在這層渲染：「新增連線」要開的對話框狀態在這裡 */
   return (
     <>
-      <PageHeader
-        title={t("SettingsPage.pveConnectionsTitle")}
-        subtitle={(
-          <>
-            {t("SettingsPage.nodeMetricsHintPrefix")}{" "}
-            <Link to="/monitoring" className={styles.inlineLink}>{t("SettingsPage.nodeMetricsHintLink")}</Link>
-            {/* 後綴前要不要空格由各語系自己決定（英文是句點，前面不能有空格） */}
-            {t("SettingsPage.nodeMetricsHintSuffix")}
-          </>
-        )}
-      >
+      <PageHeader title={t("SettingsPage.pveConnectionsTitle")}>
         {/* 有連線才在頁首放「新增連線」；沒有時下方空狀態那顆就是唯一入口，載入中也先不放 */}
         {!loading && connections.length > 0 && (
           <button type="button" className={styles.btnPrimary} onClick={() => setEditing("new")} data-guide="pve-add-connection">
