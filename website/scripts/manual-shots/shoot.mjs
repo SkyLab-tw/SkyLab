@@ -5,6 +5,8 @@
 //     --lang en|zh-TW    only one language (default both)
 //     --section 2,5      only these sections (1-based, as in check.mjs --list)
 //     --verbose          print a failing section's whole error (which locator, what it waited for)
+//     --with-notice      only rewrite the pictures of sections that show a notification (toast);
+//                        every section still runs, the others keep the picture they have
 //
 // With no page names every scene in scenes/ runs. Each section runs in its own
 // browser context and ends up as one picture, s<NN>.webp; a failing section is
@@ -33,6 +35,7 @@ const flag = (name) => {
 };
 const dist = path.resolve(WEBSITE, opt("--dist") ?? "../frontend/dist");
 const verbose = flag("--verbose");
+const withNotice = flag("--with-notice");
 const langs = opt("--lang")?.split(",") ?? LANGS;
 const onlySections = opt("--section")?.split(",").map(Number) ?? null;
 const pages = args.length
@@ -73,9 +76,12 @@ for (const page of pages) {
         mocks: (m) => { scene.mocks?.(m); def.mocks?.(m); },
       });
       let ok = true;
+      let kept = false;
       try {
         await run(s);
-        await s.finish();
+        // --with-notice: a section that shows no notification keeps the picture it has.
+        if (withNotice && !s.noticeSeen) kept = true;
+        else await s.finish();
       } catch (e) {
         ok = false;
         const file = await debugShot(s, `${lang}-${page}-s${section}`);
@@ -86,7 +92,8 @@ for (const page of pages) {
       const lacking = want.filter((n) => !s.marked.has(n));
       if (ok && s.frames) shots++;
       const um = [...mock.unmatched.keys()];
-      console.log(`${label}: ${ok ? `${s.marked.size} step(s) in ${s.frames ?? 0} frame(s)` : "FAILED"}${lacking.length ? `, missing step ${lacking.join(",")}` : ""}${um.length ? `  unmatched: ${um.join(" | ")}` : ""}`);
+      const result = !ok ? "FAILED" : kept ? "no notification, picture kept" : `${s.marked.size} step(s) in ${s.frames ?? 0} frame(s)${s.noticeSeen ? " [notification]" : ""}`;
+      console.log(`${label}: ${result}${lacking.length ? `, missing step ${lacking.join(",")}` : ""}${um.length ? `  unmatched: ${um.join(" | ")}` : ""}`);
       await context.close();
     }
     if (scene.sections.length < expected.length) {

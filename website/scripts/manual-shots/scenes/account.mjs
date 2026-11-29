@@ -37,6 +37,7 @@ export default {
       ["POST", /^\/api\/v1\/users\/me\/totp\/confirm$/, () => ({ message: "ok" })],
       ["POST", /^\/api\/v1\/users\/me\/totp\/disable$/, () => ({ message: "ok" })],
       ["DELETE", /^\/api\/v1\/users\/me$/, () => ({ message: "User deleted successfully" })],
+      ["POST", /^\/api\/v1\/feedback\/$/, ({ body }) => ({ __status: 201, __body: { id: "fb-1", status: "open", ...body } })],
     ]);
   },
   sections: [
@@ -195,6 +196,31 @@ export default {
       await s.click(tab(s, "About", "關於"), { wait: 600 });
       const about = s.page.locator('[data-guide="account-about"]');
       await s.shot(0, [about.locator('[class*="_card_"]').first(), about.locator('[class*="_aboutMain_"]').first()], { crop: "viewport" });
+    },
+    // s13 Send feedback
+    async (s) => {
+      await s.go("/account", { wait: 600 });
+      await s.click(tab(s, "About", "關於"), { wait: 600 });
+      const card = s.page.locator('[data-guide="account-feedback"]');
+      // The floating AI button sits over the card's bottom right corner (the Send button).
+      await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
+      const types = card.getByRole("group").or(card.getByRole("radiogroup")).first();
+      await s.click(card.getByRole("button", { name: s.t("Suggestion", "功能建議") }).or(card.getByRole("radio", { name: s.t("Suggestion", "功能建議") })).first(), { wait: 200 });
+      const box = card.locator("textarea");
+      await s.fill(box, s.t(
+        "On My Resources, the Terminal button could also show the machine's IP address, so I don't have to open the detail page to copy it.",
+        "「我的資源」的終端機按鈕旁如果能直接顯示機器的 IP，就不用每次點進詳情頁複製。"));
+      const send = card.getByRole("button", { name: s.t("Send feedback", "送出回饋") });
+      await send.scrollIntoViewIfNeeded();
+      await s.settle(200);
+      await s.shot(1, types, { crop: card, pad: 20 });
+      await s.shot(2, box, { crop: card, pad: 20 });
+      await s.shot(3, send, { crop: card, pad: 20 });
+      await send.click();
+      const toast = s.page.locator("[data-sonner-toast]").first();
+      await toast.waitFor();
+      await s.page.waitForTimeout(400);
+      await shotNew(s, 3, toast, { crop: { x: 330, y: 0, width: 1110, height: 200 }, scroll: false });
     },
   ],
 };

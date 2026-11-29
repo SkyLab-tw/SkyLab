@@ -17,6 +17,8 @@ The page header shows the term and location, the class name, and a line with the
 
 Opening an active class from the class list (without a section in the address) takes you straight to **Class Monitoring**; other classes open on **Class Overview**. Each tab has its own address (`/overview`, `/students`, `/machines`, `/weekly`, `/progress`, `/ai`), so a refresh or bookmark returns to the same tab.
 
+When the window is too narrow for the whole tab bar of an active class, the tabs that do not fit (usually **Class Monitoring** and **AI Check**) move into **More** at the right end of the bar; open **More** to choose one. This happens sooner in English, where the tab names are longer. The tab you are on always stays on the bar.
+
 ## Before you start
 
 - Create the class first in [Class setup](/manual/class-setup); the workspace opens for an existing class.

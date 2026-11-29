@@ -15,6 +15,8 @@ Administrators only. Teachers and students never see this page; they use what it
 
 For a first-time setup, work through the tabs in order: **Connection Settings**, then **Install services**. Set up **HTTPS certificate** and **Platform entry** when you need them.
 
+When the window is too narrow for the whole tab bar, the tabs that do not fit move into **More** at the right end of the bar; open **More** to choose one. This happens sooner in English, where the tab names are longer (**WireGuard VPN** is usually the first to move). The tab you are on always stays on the bar.
+
 ## Step by step
 
 ### Connect to the Gateway over SSH

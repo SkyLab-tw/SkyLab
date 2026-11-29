@@ -70,7 +70,7 @@ Some tasks are not attached to a week. Their rows expand in place instead of ope
    - **Enter Machine** — the machine is running.
    - **Start and Enter** — the machine is off; it is started first.
    - **Starting…** — the machine is booting.
-   - **Environment being configured** — the machine has not been built yet (**Not configured yet**).
+   - **Setting up** — the machine has not been built yet (**Not configured yet**).
 2. If the machine was off, SkyLab starts it and waits for it to finish booting. When it is running, a terminal opens for a container (LXC) and a console opens for a virtual machine.
 3. If it is still booting after about 90 seconds you see **The machine is still starting up. Please try again shortly.** Click the card again later.
 4. Click the **info** button next to a card to open the machine's full page in [My Resources](/manual/resource-detail).
@@ -116,7 +116,7 @@ Opening the page only shows results; it does not run a check again.
 | Ticket barcode | Decoration on the ticket stub | Does not show progress |
 | Check items | Number of items in the week's tasks | Shown on each week row |
 | Checks passed | Checkpoints of the current week that passed | Moves only after a check runs |
-| Machine label | What clicking the machine will do | **Enter Machine**, **Start and Enter**, **Starting…**, **Environment being configured** |
+| Machine label | What clicking the machine will do | **Enter Machine**, **Start and Enter**, **Starting…**, **Setting up** |
 
 ## Limits and behaviour to know
 

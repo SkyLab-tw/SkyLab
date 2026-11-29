@@ -377,6 +377,15 @@ export class Session {
     }
     region = clamp(region, vp);
 
+    // Is a notification (toast) inside the captured area? shoot.mjs --with-notice uses this
+    // to re-shoot only the sections that show one (after a change to how notifications look).
+    const notices = await this.page.locator("[data-sonner-toast]").evaluateAll((els) => els.map((el) => {
+      const r = el.getBoundingClientRect();
+      return { x: r.x, y: r.y, width: r.width, height: r.height, shown: el.getAttribute("data-visible") !== "false" };
+    }));
+    if (notices.some((b) => b.shown && b.width > 0 && b.x < region.x + region.width && b.x + b.width > region.x &&
+      b.y < region.y + region.height && b.y + b.height > region.y)) this.noticeSeen = true;
+
     const png = await this.page.screenshot({ animations: "disabled", caret: "hide" });
     this.marks.push({ n: step, png, boxes, region, vp, highlight: opts.highlight, newFrame: !!opts.newFrame });
     this.marked.add(step);

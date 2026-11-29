@@ -97,13 +97,13 @@ Teachers and administrators in **Immediate Mode** see **Immediate Mode Settings*
 
 ### Follow a request
 
-The table lists every request with **Resource**, **OS**, **Account**, **Specs**, **GPU**, **Reason**, **Requested At**, **Reserved Period**, **Status** and **Actions**. It refreshes by itself. When the window is too narrow for every column, some of them fold into small lines in the other columns (for example the account and reason under the resource name, the request time under the period).
+The table lists every request with **Resource**, **OS**, **Account**, **Specs**, **GPU**, **Reason**, **Requested**, **Reserved Period**, **Status** and **Actions**. It refreshes by itself. When the window is too narrow for every column, some of them fold into small lines in the other columns (for example the account and reason under the resource name, the request time under the period).
 
 1. **Pending Review**: waiting for an administrator.
 2. **Approved**: approved; the machine will be created when the period starts.
 3. **Provisioning**: the machine is being created.
 4. **Provisioned**: the machine exists. Use it from [My Resources](/manual/my-resources).
-5. **Waiting for Resources**: the machine exists but cannot start yet (for example, not enough GPU memory). The platform keeps trying; hover over the hourglass icon to read why.
+5. **Waitlisted**: the machine exists but cannot start yet (for example, not enough GPU memory). The platform keeps trying; hover over the hourglass icon to read why.
 6. **Provisioning Failed** / **Machine Error**: see "Retry a failed creation" below.
 7. **Rejected**: hover over the comment icon next to the status to read the reviewer's note.
 8. **Cancelled**: you (or the system) cancelled it.
@@ -131,7 +131,7 @@ If the status is **Machine Error**, the machine was created but something went w
 
 ### Apply or cancel a spec change
 
-When you have spec change or expiry extension requests, a second table, **Spec Change Requests**, lists them with **Machine**, **Change** (for example "CPU 2 → 4 cores" or "Expiry … → …"), **Reason**, **Requested At**, **Applied at**, **Status** and **Actions**.
+When you have spec change or expiry extension requests, a second table, **Spec Change Requests**, lists them with **Machine**, **Change** (for example "CPU 2 → 4 cores" or "Expiry … → …"), **Reason**, **Requested**, **Applied at**, **Status** and **Actions**.
 
 1. When a spec change shows **Approved · Ready to Apply**, click **Apply** and confirm **Shut down and apply**. A running VM shuts down, gets the new specs and starts again (about 1–3 minutes); container CPU and memory change live.
 2. If it shows **Apply Failed** or **Apply Interrupted**, hover over the icon to read why, then click **Apply Again**.

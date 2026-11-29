@@ -7,6 +7,7 @@ const searchBox = (s) => s.page.getByPlaceholder(s.t("Search action details, IP.
 const selects = (s) => filters(s).locator("select");
 const startDate = (s) => s.page.getByLabel(s.t("Start date", "起始日期"));
 const endDate = (s) => s.page.getByLabel(s.t("End date", "結束日期"));
+const dateField = (input) => input.locator("xpath=.."); // the bordered box: field name + date input
 const table = (s) => s.page.locator('[data-guide="audit-table"]');
 const exportBtn = (s) => s.page.locator('[data-guide="audit-export"]');
 const confirmBox = (s) => s.page.getByRole("alertdialog");
@@ -42,7 +43,7 @@ export default {
       await endDate(s).evaluate((el) => el.blur());
       // With a date set, a Clear button wraps onto a second line of the filter bar.
       const fb = await filters(s).boundingBox();
-      await s.shot(2, [startDate(s), endDate(s), summary(s)], { crop: top(Math.round(fb.y + fb.height + 14)), scroll: false, newFrame: true });
+      await s.shot(2, [dateField(startDate(s)), dateField(endDate(s)), summary(s)], { crop: top(Math.round(fb.y + fb.height + 14)), scroll: false, newFrame: true });
     },
     // s02 Find specific records
     async (s) => {
@@ -50,7 +51,7 @@ export default {
       await s.fill(searchBox(s), "flask-blog-lab", { wait: 700 });
       await selects(s).nth(0).selectOption("snapshot_create");
       await s.settle(400);
-      await selects(s).nth(1).selectOption({ label: s.t("Alex Wang（11156001@ntub.edu.tw）", "王小明（11156001@ntub.edu.tw）") });
+      await selects(s).nth(1).selectOption({ label: s.t("Alex Wang (11156001@ntub.edu.tw)", "王小明（11156001@ntub.edu.tw）") });
       await s.settle(400);
       await s.fill(startDate(s), "2026-10-01", { wait: 400 });
       await s.fill(endDate(s), "2026-10-12", { wait: 500 });
@@ -60,7 +61,8 @@ export default {
       await s.shot(1, searchField(s), { crop, scroll: false });
       await s.shot(2, selects(s).nth(0), { crop, scroll: false });
       await s.shot(3, selects(s).nth(1), { crop, scroll: false });
-      await s.shot(4, [startDate(s), endDate(s)], { crop, scroll: false });
+      // Outline the whole field (name + date): an outline around the date alone runs through the field name.
+      await s.shot(4, [dateField(startDate(s)), dateField(endDate(s))], { crop, scroll: false });
       await s.shot(5, table(s), { crop, scroll: false });
       await s.shot(6, clear, { crop, scroll: false });
     },
