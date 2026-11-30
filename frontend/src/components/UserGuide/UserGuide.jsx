@@ -368,6 +368,7 @@ const RESOURCE_DETAIL_GUIDE = {
   steps: [
     { selector: '[data-guide="resource-detail-tabs"]', titleKey: "UserGuide.resourceDetail.step1.title", textKey: "UserGuide.resourceDetail.step1.text" },
     { selector: '[data-guide="resource-detail-overview"]', activateSelector: '[data-guide-tab="resource-overview"]', deferred: true, titleKey: "UserGuide.resourceDetail.step2.title", textKey: "UserGuide.resourceDetail.step2.text" },
+    { selector: '[data-guide="resource-detail-screen"]', activateSelector: '[data-guide-tab="resource-screen"]', deferred: true, titleKey: "UserGuide.resourceDetail.screen.title", textKey: "UserGuide.resourceDetail.screen.text" },
     { selector: '[data-guide="resource-detail-monitoring"]', activateSelector: '[data-guide-tab="resource-monitoring"]', deferred: true, titleKey: "UserGuide.resourceDetail.step3.title", textKey: "UserGuide.resourceDetail.step3.text" },
     { selector: '[data-guide="resource-detail-specifications"]', activateSelector: '[data-guide-tab="resource-specifications"]', deferred: true, titleKey: "UserGuide.resourceDetail.step4.title", textKey: "UserGuide.resourceDetail.step4.text" },
     { selector: '[data-guide="resource-detail-snapshots"]', activateSelector: '[data-guide-tab="resource-snapshots"]', conditionSelector: '[data-guide-tab="resource-snapshots"]', deferred: true, titleKey: "UserGuide.resourceDetail.step5.title", textKey: "UserGuide.resourceDetail.step5.text" },

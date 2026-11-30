@@ -1,6 +1,6 @@
 // Manual page: manual/resource-detail.md
 import { D, MIN, ago, later } from "../lib/mock.mjs";
-import { BACKUP_VM, NEW_PUB, OWN_PUB, VM, registerResources } from "../mocks/resources.mjs";
+import { BACKUP_VM, NEW_PUB, OWN_PUB, VM, VNC_FIX, desktopJpeg, registerResources, vncServer } from "../mocks/resources.mjs";
 
 const tab = (s, key) => s.page.locator(`[data-guide-tab="resource-${key}"]`);
 const confirmBtn = (s) => s.page.getByRole("alertdialog").getByRole("button").last();
@@ -42,12 +42,16 @@ const inset = (loc, dy = 8) => ({
   toString: () => String(loc),
 });
 
+// The tab is part of the address. Do not click for it: in English the last tab is folded into
+// "More" at this width, and only the tab that is open is guaranteed to stay on the bar.
 async function open(s, vmid = VM, tabKey = null) {
-  await s.go(`/my-resources/${vmid}`, { wait: 700 });
+  await s.go(`/my-resources/${vmid}${tabKey ? `?tab=${tabKey}` : ""}`, { wait: 700 });
   // The floating AI assistant button peeks into the bottom-right corner of the card frames.
   await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
-  await s.page.locator("h2").first().waitFor();
-  if (tabKey) await s.click(tab(s, tabKey), { wait: 700 });
+  // Snapshots and Backups only appear once the page knows the machine supports them.
+  await s.page.locator(`[data-guide="resource-detail-${tabKey ?? "overview"}"] > *`).first().waitFor();
+  if (!tabKey) await s.page.locator("h2").first().waitFor();
+  await s.settle(700);
 }
 
 const specRequest = (o) => ({
@@ -355,6 +359,27 @@ export default {
       await s.fill(dialog(s).locator("#xfer-email"), "11156012@ntub.edu.tw");
       await s.fill(dialog(s).locator("#xfer-confirm"), "ubuntu-desktop");
       await s.shot(3, [dialog(s).locator("#xfer-email"), dialog(s).locator('input[type="checkbox"]').locator(".."), dialog(s).locator("#xfer-confirm"), dialog(s).locator('button[type="submit"]')]);
+    },
+    // s16 Use the machine's screen
+    async (s) => {
+      const jpg = await desktopJpeg(s);
+      s.m.ws = (p, ws) => { if (p.startsWith("/ws/vnc/")) vncServer(ws, jpg); };
+      await open(s);
+      await s.page.evaluate(VNC_FIX);
+      await s.click(tab(s, "screen"), { wait: 400 });
+      const frame = s.page.locator('[data-guide="resource-detail-screen"] [role="region"]');
+      await frame.locator("canvas").first().waitFor({ timeout: 10000 });
+      await frame.getByText(s.t("Connected", "已連接"), { exact: true }).waitFor({ timeout: 10000 });
+      await s.page.waitForTimeout(1200);
+      await s.shot(1, tab(s, "screen"), P(s));
+      await s.shot(2, frame.locator("> div").first(), P(s));
+      await s.shot(3, frame.locator("canvas").first(), P(s));
+      // A machine that is still starting: the tab explains instead of connecting.
+      await s.go("/my-resources/10488?tab=screen", { wait: 700 });
+      await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
+      const notice = s.page.locator('[data-guide="resource-detail-screen"] [data-empty-state]');
+      await notice.waitFor();
+      await s.shot(4, notice, { ...P(s), newFrame: true });
     },
   ],
 };

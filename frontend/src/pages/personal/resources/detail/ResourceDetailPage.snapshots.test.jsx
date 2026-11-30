@@ -43,6 +43,7 @@ vi.mock("./OverviewTab", async () => {
     },
   };
 });
+vi.mock("./ScreenTab", () => ({ default: () => <p data-testid="screen-tab" /> }));
 vi.mock("./MonitoringTab", () => ({ default: () => <p data-testid="monitoring-tab" /> }));
 vi.mock("./SpecificationsTab", () => ({ default: () => <p data-testid="specifications-tab" /> }));
 vi.mock("./AuditLogsTab", () => ({ default: () => <p data-testid="audit-tab" /> }));
@@ -135,6 +136,7 @@ describe("ResourceDetailPage 快照分頁", () => {
     expect(mocks.getSnapshotCapability).toHaveBeenCalledWith(105);
     expect(tabKeys()).toEqual([
       "resource-overview",
+      "resource-screen",
       "resource-monitoring",
       "resource-specifications",
       "resource-snapshots",
@@ -151,6 +153,7 @@ describe("ResourceDetailPage 快照分頁", () => {
     expect(snapshotTabButton()).toBeNull();
     expect(tabKeys()).toEqual([
       "resource-overview",
+      "resource-screen",
       "resource-monitoring",
       "resource-specifications",
       "resource-auditLogs",
@@ -216,6 +219,7 @@ describe("ResourceDetailPage 備份分頁", () => {
     expect(mocks.getBackupCapability).toHaveBeenCalledWith(105);
     expect(tabKeys()).toEqual([
       "resource-overview",
+      "resource-screen",
       "resource-monitoring",
       "resource-specifications",
       "resource-backups",

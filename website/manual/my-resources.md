@@ -54,7 +54,7 @@ Each row is one machine and shows the items below. When the window is too narrow
 
 1. Wait until the machine shows **Running**.
 2. Click **Terminal** (containers) or **Console** (VMs) in the **Actions** column.
-3. A terminal or a remote desktop window opens over the page. Close it with the × in its title bar.
+3. A terminal or a remote desktop window opens over the page. Close it with the × in its title bar. The same screen is also on the machine's [detail page](/manual/resource-detail), on the **Screen** tab.
 
 The button is disabled while the machine is starting ("The console will be available once it finishes booting"), stopped, or outside its approved time window.
 

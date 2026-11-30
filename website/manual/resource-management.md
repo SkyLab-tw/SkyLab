@@ -97,7 +97,7 @@ Machines that belong to a course teaching environment or a quick practice enviro
 ### Open a machine's detail page
 
 1. Click anywhere on a machine row other than its buttons and checkbox. Machines inside an environment group open the same way.
-2. The detail page opens at `/resource-mgmt/<vmid>` with the same tabs the owner sees (**Overview**, **Monitoring**, **Specifications**, **Snapshots** or **Backups** depending on whether the machine supports snapshots, **Audit Log**, **Advanced Settings**). See [Resource Detail](/manual/resource-detail) for each tab.
+2. The detail page opens at `/resource-mgmt/<vmid>` with the same tabs the owner sees (**Overview**, **Screen**, **Monitoring**, **Specifications**, **Snapshots** or **Backups** depending on whether the machine supports snapshots, **Audit Log**, **Advanced Settings**). See [Resource Detail](/manual/resource-detail) for each tab.
 3. **Back to list** returns to Resource Management.
 
 What is different for an administrator on the detail page:
