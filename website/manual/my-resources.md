@@ -78,7 +78,7 @@ During a class, if the teacher takes over your screen, an overlay reads "The tea
 
 ### Use the container terminal
 
-The **Terminal — `<name>`** window is a shell inside the container.
+The **Terminal — `<name>`** window is a shell inside the container. Closing the window does not end what you were doing: SkyLab keeps the terminal connected for a while (15 minutes by default), and opening it again within that time brings back what was on the screen. A teacher or administrator who opens the same container sees the same screen and can type in it.
 
 1. Select text and press Ctrl+Shift+C (or Ctrl+Insert) to copy it. Paste with Ctrl+Shift+V or Shift+Insert.
 2. The **Clear** button empties the screen; the **Reset** button resets the terminal.

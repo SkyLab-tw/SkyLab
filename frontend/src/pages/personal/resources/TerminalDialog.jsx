@@ -36,6 +36,8 @@ export default function TerminalDialog({ resource, onClose }) {
   const [error, setError]         = useState("");
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [closing, setClosing] = useState(false);
+  /* 終端目前的格數是別人調的：畫面可能比自己的視窗大，外框要能捲動 */
+  const [sharedSize, setSharedSize] = useState(false);
 
   // 先播放離場動畫，再通知父層卸載
   function handleClose() {
@@ -68,6 +70,10 @@ export default function TerminalDialog({ resource, onClose }) {
     let isAlive = true;
     let pingInterval = null;
     let isReady = false;
+    /* 套用別人調的大小、或自己正要明講大小時，不讓 onResize 再送一次 */
+    let quietResize = false;
+    /* 目前的格數是別人調的（跟自己視窗放得下的不同） */
+    let foreignSize = false;
 
     const term = new Terminal({
       cursorBlink: true,
@@ -96,11 +102,78 @@ export default function TerminalDialog({ resource, onClose }) {
 
     termRef.current = term;
 
-    setTimeout(() => { try { fitAddon.fit(); } catch {} }, 100);
+    /* 還沒連上、也還沒收到別人的大小時，先照自己的視窗排好 */
+    setTimeout(() => {
+      if (isReady || foreignSize) return;
+      try { fitAddon.fit(); } catch {}
+    }, 100);
 
+    /* events=1：告訴後端這個頁面看得懂控制事件（別人調了終端大小），後端才會送 */
     const token   = AuthStorage.getAccessToken() ?? "";
-    const ws      = new WebSocket(`${wsBaseUrl()}/ws/terminal/${resource.vmid}?token=${encodeURIComponent(token)}`);
+    const ws      = new WebSocket(`${wsBaseUrl()}/ws/terminal/${resource.vmid}?token=${encodeURIComponent(token)}&events=1`);
     ws.binaryType = "arraybuffer";
+
+    function markForeignSize(value) {
+      foreignSize = value;
+      setSharedSize(value);
+      /* 別人的畫面比視窗大時外框可以捲；換回自己的大小後外框不能捲，
+         捲過的位置要歸零，否則整個終端會停在歪掉的位置 */
+      if (!value) {
+        el.scrollTop = 0;
+        el.scrollLeft = 0;
+      }
+    }
+
+    /* 跟著別人的大小之後畫面可能比視窗大：把外框捲到看得到游標那一列的位置 */
+    function revealCursor() {
+      const screen = el.querySelector(".xterm-screen");
+      if (!isAlive || !foreignSize || !screen) return;
+      const rowHeight = screen.offsetHeight / term.rows;
+      const cursorBottom = (term.buffer.active.cursorY + 1) * rowHeight;
+      el.scrollLeft = 0;
+      el.scrollTop = Math.max(0, cursorBottom - el.clientHeight);
+    }
+
+    function sendSize() {
+      if (ws.readyState === WebSocket.OPEN && isReady) ws.send(`1:${term.cols}:${term.rows}:`);
+    }
+
+    /* 一台機器的終端只有一個大小，以最後調整的人為準：
+       把終端排成自己視窗放得下的大小，並告訴後端（後端會通知其他正在看的人） */
+    function claimSize() {
+      quietResize = true;
+      try { fitAddon.fit(); } catch {}
+      quietResize = false;
+      markForeignSize(false);
+      sendSize();
+    }
+
+    /* 別人調了大小：跟著改成一樣的格數，排版才會跟對方一致；這不算自己調的，不回報 */
+    function followSize(cols, rows) {
+      if (cols !== term.cols || rows !== term.rows) {
+        quietResize = true;
+        try { term.resize(cols, rows); } catch {}
+        quietResize = false;
+      }
+      const own = fitAddon.proposeDimensions();
+      markForeignSize(!own || own.cols !== cols || own.rows !== rows);
+      /* 等 xterm 照新的格數排好版面再算位置 */
+      requestAnimationFrame(revealCursor);
+    }
+
+    /* 文字框如果是控制事件（帶 type 的 JSON 物件）就處理掉並回 true；不是就回 false */
+    function handleEvent(text) {
+      if (text[0] !== "{") return false;
+      let event;
+      try { event = JSON.parse(text); } catch { return false; }
+      if (typeof event?.type !== "string") return false;
+      /* 看不懂的事件略過不印：後端之後加新事件時，舊頁面不該把它印到終端上 */
+      if (event.type === "size") {
+        const { cols, rows } = event;
+        if (Number.isInteger(cols) && Number.isInteger(rows) && cols > 0 && rows > 0) followSize(cols, rows);
+      }
+      return true;
+    }
 
     ws.onopen = () => {
       pingInterval = setInterval(() => {
@@ -110,38 +183,46 @@ export default function TerminalDialog({ resource, onClose }) {
 
     ws.onmessage = (e) => {
       if (!isAlive) return;
-      const data = typeof e.data === "string" ? e.data : new Uint8Array(e.data);
-      const isOK = typeof data === "string" ? data.startsWith("OK") : (data[0] === 79 && data[1] === 75);
-
-      if (!isReady && isOK) {
-        isReady = true;
-        setStatus("connected");
-        recordMachineUse(user?.id, resource.vmid);
-        const rest = data.slice(2);
-        if (rest.length) term.write(rest);
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-          term.focus();
-          try {
-            fitAddon.fit();
-            ws.send(`1:${term.cols}:${term.rows}:`);
-          } catch {}
-        }));
-      } else {
+      /* 後端的終端輸出一律是二進位框，控制事件才用文字框。
+         不是控制事件的文字框照樣當輸出，相容把輸出當文字送的伺服器（截圖與影片用的假後端） */
+      const isText = typeof e.data === "string";
+      if (isText && handleEvent(e.data)) return;
+      const data = isText ? e.data : new Uint8Array(e.data);
+      const isOK = isText ? data.startsWith("OK") : (data[0] === 79 && data[1] === 75);
+      if (isReady || !isOK) {
         term.write(data);
+        return;
       }
+
+      isReady = true;
+      setStatus("connected");
+      recordMachineUse(user?.id, resource.vmid);
+      const takeOver = () => requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (!isAlive) return;
+        term.focus();
+        claimSize();
+      }));
+      /* OK 後面跟著後端替這台機器保留的輸出（關掉視窗前的畫面）。
+         它是照當時的終端大小印的，要等畫完才換成自己的大小，否則排版會亂 */
+      const replay = data.slice(2);
+      if (replay.length) term.write(replay, takeOver);
+      else takeOver();
     };
 
     ws.onerror = () => { if (isAlive) { setStatus("error"); setError(t("TerminalDialog.connectFailed")); } };
     ws.onclose = (e) => { if (isAlive) { setStatus("disconnected"); setError(e.code === 1000 ? t("TerminalDialog.connectionClosed") : t("TerminalDialog.connectionLost")); } };
 
     term.onData((d) => {
-      if (ws.readyState === WebSocket.OPEN && isReady) {
-        ws.send(`0:${new TextEncoder().encode(d).length}:${d}`);
-      }
+      if (ws.readyState !== WebSocket.OPEN || !isReady) return;
+      /* 別人調過大小之後自己開始打字：換回自己視窗的大小 */
+      if (foreignSize) claimSize();
+      ws.send(`0:${new TextEncoder().encode(d).length}:${d}`);
     });
 
-    term.onResize((s) => {
-      if (ws.readyState === WebSocket.OPEN && isReady) ws.send(`1:${s.cols}:${s.rows}:`);
+    term.onResize(() => {
+      if (quietResize) return;
+      markForeignSize(false);
+      sendSize();
     });
 
     let resizeTimer = null;
@@ -202,7 +283,7 @@ export default function TerminalDialog({ resource, onClose }) {
       </div>
 
       <div className={styles.terminalArea}>
-        <div ref={termDivRef} className={styles.terminalWrap} />
+        <div ref={termDivRef} className={styles.terminalWrap} data-shared-size={sharedSize ? "" : undefined} />
         {status !== "connected" && (
           <div className={styles.terminalOverlay}>
             {status === "connecting" && (

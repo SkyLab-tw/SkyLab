@@ -155,7 +155,7 @@ When the status card says **Some machines or network settings failed**:
 
 1. In the heatmap or the **Needs attention** list, click a running student machine.
 2. For a VM, a live view of the student's desktop opens. Click **Take control** to use the keyboard and mouse on the student's screen, and **Release control** to give it back. Use **Fullscreen** if needed.
-3. For an LXC container, a terminal to the container opens.
+3. For an LXC container, a terminal to the container opens. It is the same terminal the student is using: you see what is on the student's screen, and what you type appears there too.
 4. Close the window when you are done; control is released automatically when the view closes.
 
 ![Open a student's machine (numbers match the steps above)](/manual-shots/en/class-workspace/s12.webp)

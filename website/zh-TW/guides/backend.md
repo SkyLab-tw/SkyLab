@@ -93,7 +93,7 @@ backend/
 | 平台 | `proxmox_config`、`monitoring`、`governance`、`mining_incidents`、`audit_logs`、`push` | PVE 連線（CRUD、測試、同步）、概況與 RRD、系統健康、告警、治理設定、挖礦事件、稽核日誌、Web Push |
 | AI | `ai`、`ai_api`、`ai_proxy`、`ai_assistant`、`ai_monitoring`、`ai_pve_log`、`ai_template_recommendation` | AI API 憑證與審核、OpenAI 相容代理、各種助手、用量監控 |
 
-WebSocket 端點（VNC、LXC 終端機、jobs、classroom、課程進度）直接註冊在 `app/main.py` 的 app 上，不經 API router；處理程式在 `api/websocket/`，路徑列在 [WebSocket 端點](/zh-TW/reference/websocket)。雙向轉發用 `asyncio.Event` 在兩個 pump task 之間通知斷線；送收之前一律先檢查它，否則代理會出現「receive after disconnect」錯誤。
+WebSocket 端點（VNC、LXC 終端機、jobs、classroom、課程進度）直接註冊在 `app/main.py` 的 app 上，不經 API router；處理程式在 `api/websocket/`，路徑列在 [WebSocket 端點](/zh-TW/reference/websocket)。雙向轉發用 `asyncio.Event` 在兩個 pump task 之間通知斷線；送收之前一律先檢查它，否則代理會出現「receive after disconnect」錯誤。LXC 終端機不是「一個瀏覽器對一條上游連線」的轉發：`services/resource/terminal_session_manager.py` 替每台容器維持一個工作階段，瀏覽器共用它，離開後也接得回來（見 [LXC 終端機工作階段](/zh-TW/reference/websocket#lxc-終端機工作階段)）。
 
 ## 執行期
 

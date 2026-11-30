@@ -1,33 +1,32 @@
-"""app.api.websocket.terminal 的 LXC 終端機 WebSocket 代理：權限、票證、連線失敗與轉發。"""
+"""app.api.websocket.terminal 的 LXC 終端機 WebSocket 端點：權限、交給工作階段管理器、結束時的關閉碼。"""
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import uuid
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-import websockets
 from fastapi import WebSocket
 from starlette.websockets import WebSocketState
 
 from app.api.websocket import terminal
-from app.exceptions import NotFoundError, ProxmoxError
+from app.exceptions import PermissionDeniedError
+from app.services.resource.terminal_session_manager import (
+    DetachReason,
+    TerminalUpstreamError,
+)
 
 VMID = 202
-NODE = "pve2"
 
 
 class FakeClientWs:
-    def __init__(self, script: list[Any] | None = None) -> None:
+    def __init__(self) -> None:
         self.application_state = WebSocketState.CONNECTED
         self.client_state = WebSocketState.CONNECTED
         self.accepted = False
         self.close_calls: list[tuple[int, str]] = []
-        self.script = list(script or [])
-        self.sent: list[Any] = []
 
     async def accept(self) -> None:
         self.accepted = True
@@ -35,44 +34,25 @@ class FakeClientWs:
     async def close(self, code: int = 1000, reason: str = "") -> None:
         self.close_calls.append((code, reason))
 
-    async def receive(self) -> dict[str, Any]:
-        if not self.script:
-            await asyncio.sleep(3600)
-        return self.script.pop(0)
 
-    async def send_bytes(self, data: bytes) -> None:
-        self.sent.append(data)
+class FakeManager:
+    def __init__(self) -> None:
+        self.result: DetachReason = DetachReason.client_left
+        self.error: Exception | None = None
+        self.calls: list[tuple[int, Any, bool]] = []
 
-    async def send_text(self, data: str) -> None:
-        self.sent.append(data)
-
-
-class FakePve:
-    def __init__(self, send_error: Exception | None = None) -> None:
-        self.sent: list[Any] = []
-        self.closed = False
-        self.send_error = send_error
-
-    def __aiter__(self) -> FakePve:
-        return self
-
-    async def __anext__(self) -> Any:
-        # 上游不主動送資料：等到被 run_until_first_done 取消
-        await asyncio.sleep(3600)
-        raise StopAsyncIteration
-
-    async def send(self, data: Any) -> None:
-        if self.send_error is not None:
-            raise self.send_error
-        self.sent.append(data)
-
-    async def close(self) -> None:
-        self.closed = True
+    async def attach(
+        self, vmid: int, websocket: Any, *, events: bool = False
+    ) -> DetachReason:
+        self.calls.append((vmid, websocket, events))
+        if self.error is not None:
+            raise self.error
+        return self.result
 
 
 @pytest.fixture
 def state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    st: dict[str, Any] = {"session_closed": False, "pve": FakePve(), "open_args": None}
+    st: dict[str, Any] = {"session_closed": False, "manager": FakeManager()}
     user = SimpleNamespace(id=uuid.uuid4(), email="term@example.com")
 
     def close_session() -> None:
@@ -83,44 +63,32 @@ def state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     async def fake_get_ws_current_user(websocket: Any, token: str) -> Any:
         return user, session
 
-    async def fake_get_session_ticket(node: str) -> tuple[str, str]:
-        return "PVEAuthCookie=xyz", "csrf"
-
-    async def fake_open(*args: Any) -> FakePve:
-        st["open_args"] = args
-        return st["pve"]
-
     monkeypatch.setattr(terminal, "get_ws_current_user", fake_get_ws_current_user)
     monkeypatch.setattr(
         terminal, "require_resource_console_access", lambda **kwargs: None
     )
-    monkeypatch.setattr(
-        terminal.proxmox_service,
-        "find_lxc",
-        lambda vmid: {"node": NODE, "status": "running"},
-    )
-    monkeypatch.setattr(
-        terminal.proxmox_service, "get_session_ticket", fake_get_session_ticket
-    )
-    monkeypatch.setattr(
-        terminal.proxmox_service,
-        "get_terminal_ticket",
-        lambda node, vmid: {"port": "5910", "ticket": "term-ticket"},
-    )
-    monkeypatch.setattr(terminal, "get_connection_id_for_node", lambda node: "conn-1")
-    monkeypatch.setattr(
-        terminal,
-        "get_proxmox_settings",
-        lambda connection_id: SimpleNamespace(user="root@pam"),
-    )
-    monkeypatch.setattr(terminal, "open_vncwebsocket", fake_open)
+    monkeypatch.setattr(terminal, "terminal_session_manager", st["manager"])
     return st
 
 
-async def _run(ws: FakeClientWs) -> None:
-    await asyncio.wait_for(
-        terminal.terminal_proxy(cast(WebSocket, ws), VMID, token="tok"), timeout=5
-    )
+async def _run(ws: FakeClientWs, *, events: bool = False) -> None:
+    await terminal.terminal_proxy(cast(WebSocket, ws), VMID, token="tok", events=events)
+
+
+async def test_permission_denied_is_refused_before_accepting(
+    monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]
+) -> None:
+    def denied(**kwargs: Any) -> None:
+        raise PermissionDeniedError("no")
+
+    monkeypatch.setattr(terminal, "require_resource_console_access", denied)
+    ws = FakeClientWs()
+    await _run(ws)
+
+    assert not ws.accepted
+    assert ws.close_calls == [(1008, "Permission denied")]
+    assert state["session_closed"]
+    assert state["manager"].calls == []
 
 
 async def test_permission_check_unexpected_error_is_logged(
@@ -141,13 +109,47 @@ async def test_permission_check_unexpected_error_is_logged(
     assert any("permission check failed" in r.getMessage() for r in caplog.records)
 
 
-async def test_container_not_found(
-    monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]
+async def test_authorized_client_is_handed_to_the_session_manager(
+    state: dict[str, Any],
 ) -> None:
-    def not_found(vmid: int) -> Any:
-        raise NotFoundError()
+    ws = FakeClientWs()
+    await _run(ws)
 
-    monkeypatch.setattr(terminal.proxmox_service, "find_lxc", not_found)
+    assert ws.accepted
+    # 權限檢查用的資料庫連線在轉發開始前就要還回去
+    assert state["session_closed"]
+    assert state["manager"].calls == [(VMID, ws, False)]
+    # 瀏覽器自己離開：沒有東西要關
+    assert ws.close_calls == []
+
+
+async def test_events_flag_is_passed_through(state: dict[str, Any]) -> None:
+    ws = FakeClientWs()
+    await _run(ws, events=True)
+
+    assert state["manager"].calls == [(VMID, ws, True)]
+
+
+async def test_session_end_closes_the_client_normally(state: dict[str, Any]) -> None:
+    state["manager"].result = DetachReason.session_ended
+    ws = FakeClientWs()
+    await _run(ws)
+
+    assert ws.close_calls == [(1000, "Session ended")]
+
+
+async def test_slow_client_is_told_to_try_again(state: dict[str, Any]) -> None:
+    state["manager"].result = DetachReason.too_slow
+    ws = FakeClientWs()
+    await _run(ws)
+
+    assert ws.close_calls == [(1013, "Client too slow")]
+
+
+async def test_upstream_failure_reason_reaches_the_client(
+    state: dict[str, Any],
+) -> None:
+    state["manager"].error = TerminalUpstreamError("LXC container not found")
     ws = FakeClientWs()
     await _run(ws)
 
@@ -155,76 +157,13 @@ async def test_container_not_found(
     assert ws.close_calls == [(1008, "LXC container not found")]
 
 
-async def test_session_ticket_failure(
-    monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]
+async def test_unexpected_error_closes_with_1011_and_is_logged(
+    caplog: pytest.LogCaptureFixture, state: dict[str, Any]
 ) -> None:
-    async def failing(node: str) -> Any:
-        raise ProxmoxError("auth failed")
-
-    monkeypatch.setattr(terminal.proxmox_service, "get_session_ticket", failing)
+    state["manager"].error = RuntimeError("boom")
     ws = FakeClientWs()
-    await _run(ws)
-
-    assert ws.close_calls == [(1008, "Authentication failed")]
-
-
-async def test_open_rejected_with_invalid_status(
-    monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]
-) -> None:
-    async def rejected(*args: Any) -> Any:
-        raise websockets.exceptions.InvalidStatus(
-            cast(Any, SimpleNamespace(status_code=403, headers={"x": "y"}))
-        )
-
-    monkeypatch.setattr(terminal, "open_vncwebsocket", rejected)
-    ws = FakeClientWs()
-    await _run(ws)
-
-    assert ws.close_calls == [(1008, "Proxmox connection failed")]
-
-
-async def test_auth_message_send_failure(state: dict[str, Any]) -> None:
-    state["pve"] = FakePve(send_error=OSError("broken pipe"))
-    ws = FakeClientWs()
-    await _run(ws)
-
-    assert ws.close_calls == [(1008, "Proxmox connection failed")]
-    # 連上後送認證失敗：finally 仍要關掉上游
-    assert state["pve"].closed
-
-
-async def test_unexpected_error_closes_with_1011(
-    monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]
-) -> None:
-    def broken(node: str, vmid: int) -> Any:
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(terminal.proxmox_service, "get_terminal_ticket", broken)
-    ws = FakeClientWs()
-    await _run(ws)
+    with caplog.at_level(logging.ERROR, logger=terminal.logger.name):
+        await _run(ws)
 
     assert ws.close_calls == [(1011, "Internal server error")]
-    assert state["pve"].closed is False
-
-
-async def test_successful_proxy_sends_auth_and_forwards(state: dict[str, Any]) -> None:
-    ws = FakeClientWs(
-        [
-            {"type": "websocket.receive", "text": "ls\n"},
-            {"type": "websocket.disconnect", "code": 1000},
-        ]
-    )
-    await _run(ws)
-
-    assert ws.accepted
-    assert state["open_args"] == (
-        NODE,
-        "lxc",
-        VMID,
-        "5910",
-        "term-ticket",
-        "PVEAuthCookie=xyz",
-    )
-    assert state["pve"].sent == ["root@pam:term-ticket\n", "ls\n"]
-    assert state["pve"].closed
-    assert ws.close_calls == []
+    assert any(r.exc_info and "boom" in str(r.exc_info[1]) for r in caplog.records)
