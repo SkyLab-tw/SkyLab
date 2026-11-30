@@ -391,7 +391,7 @@ const presence = useDialogPresence(show);
 ```
 
 - 精簡卡（預設）：確認框、命名框、小表單；`closeButton` 版：欄位多的表單（如連線對話框），內容只有一兩句的提醒（如工作階段提醒）可加 `dividers={false}` 拿掉標題列與按鈕列的分隔線；`bare`：只給外框，標題列與內容自己排
-- 終端機、VNC 這類 AI 讀不到的畫面用 `layer="screen"`（通常搭 `bare`）：蓋過 AI 助手、不讓位；鍵盤全部交給畫面，Esc 不關、Tab 不鎖（Tab 補全、vim 的 Esc 才能用）。全螢幕要的對話框本體用 `ref` 拿
+- 終端機、VNC 這類 AI 讀不到的畫面用 `layer="screen"`（通常搭 `bare`）：蓋過 AI 助手、不讓位；鍵盤全部交給畫面，Esc 不關、Tab 不鎖（Tab 補全、vim 的 Esc 才能用）。全螢幕要的對話框本體用 `ref` 拿。誤點旁邊就會打斷操作的畫面（終端機）另外傳 `backdropClose={false}`：點遮罩不關、焦點也不會跑掉，只能用畫面自己的 × 關
 - 導覽用的 `data-guide` 等屬性直接傳給 `Modal`（掛在對話框本體），×、按鈕列分別用 `closeProps`、`actionsProps`
 - 前端所有對話框都建在 `Modal` 上，包括 `useConfirm`、`ConnectionDialog` 與終端機／VNC／課堂觀看畫面；不要再手寫遮罩
 - 寬度分級（`size`）：確認框／命名框 `sm` 400px；小型單欄表單 `md` 640px；一般 `lg` 1100px；寬版（如 VNC）`xl` 1280px；錯誤 log 等寬內容 `log` 560px

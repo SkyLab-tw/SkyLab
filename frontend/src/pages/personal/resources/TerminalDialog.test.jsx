@@ -55,7 +55,12 @@ vi.mock("../../../services/recentMachines", () => ({ recordMachineUse: vi.fn() }
 vi.mock("../../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { id: "u1" } }) }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => toast }));
 vi.mock("../../../hooks/useConsoleKeyboard", () => ({ default: () => {}, isKeyboardLockSupported: () => false }));
-vi.mock("../../../components/Modal/Modal", () => ({ default: ({ children }) => <div>{children}</div> }));
+vi.mock("../../../components/Modal/Modal", () => ({
+  default: ({ children, ...props }) => {
+    state.modalProps = props;
+    return <div>{children}</div>;
+  },
+}));
 
 import TerminalDialog from "./TerminalDialog";
 
@@ -134,6 +139,13 @@ async function openConnected() {
   socket.sent.length = 0;
   return socket;
 }
+
+/* 誤點視窗旁邊不能把操作中的終端關掉：只能按標題列的 × */
+it("does not close when the area beside the window is clicked", async () => {
+  await open();
+
+  expect(state.modalProps.backdropClose).toBe(false);
+});
 
 it("asks the backend for control events", async () => {
   const socket = await open();

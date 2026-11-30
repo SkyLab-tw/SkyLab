@@ -246,11 +246,13 @@ export default function TerminalDialog({ resource, onClose }) {
   }, [resource?.vmid]);
 
   return (
-    /* 畫面型：蓋過 AI 助手，鍵盤全部交給終端機（Tab 補全、vim 的 Esc），所以 Esc 不關 */
+    /* 畫面型：蓋過 AI 助手，鍵盤全部交給終端機（Tab 補全、vim 的 Esc），所以 Esc 不關；
+       點到視窗旁邊也不關（誤點會打斷正在做的事），只能按標題列的 × */
     <Modal
       ref={dialogRef}
       bare
       layer="screen"
+      backdropClose={false}
       size="lg"
       className={styles.dialog}
       closing={closing}

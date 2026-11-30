@@ -19,6 +19,8 @@
  * @param {boolean} closing 離場動畫中（useDialogPresence 的 closing）
  * @param {() => void} onClose Esc、點遮罩、按 × 時呼叫
  * @param {boolean} busy 送出中：Esc、點遮罩、× 都不關，跟取消鈕的 disabled 一致
+ * @param {boolean} backdropClose 點遮罩是否關閉，預設 true。誤點旁邊就會打斷操作的畫面（終端機）傳 false：
+ *   點遮罩不關、焦點也留在原處，只能用畫面自己的 × 關
  * @param {"sm"|"log"|"md"|"lg"|"xl"} size 寬度四級 400／640／1100／1280，另有錯誤 log 等寬內容用的 560
  * @param {"dialog"|"screen"} layer screen＝終端機、VNC 這類 AI 讀不到的畫面：蓋過 AI 助手，
  *   鍵盤全部交給畫面（Esc 不關、Tab 不鎖，終端機的 Tab 補全與 vim 的 Esc 才能用）
@@ -59,6 +61,7 @@ export default function Modal({
   closing = false,
   onClose,
   busy = false,
+  backdropClose = true,
   title,
   icon,
   description,
@@ -214,7 +217,10 @@ export default function Modal({
       className={`${styles.overlay} ${isScreen ? styles.overlayScreen : ""} ${closing ? styles.overlayOut : ""}`}
       /* 用 mousedown 且只認遮罩本身：在對話框裡選字拖到外面放開，不會誤關 */
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) requestClose();
+        if (event.target !== event.currentTarget) return;
+        if (backdropClose) requestClose();
+        /* 不關的畫面連焦點都不讓它跑掉，否則點了旁邊要再點一次畫面才能繼續打字 */
+        else event.preventDefault();
       }}
     >
       <Tag
