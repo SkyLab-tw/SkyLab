@@ -153,6 +153,7 @@ test("停止等待忽略遲到回覆，離開頁面也會取消請求", async ()
   const signal = mocks.chat.mock.calls[0][2].signal;
   await act(async () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("AiApiChat.stop")).click());
   expect(signal.aborted).toBe(true);
+  expect(mocks.chat).toHaveBeenCalledTimes(1);
   expect(host.querySelector("textarea").value).toBe("等待中");
   await act(async () => resolveChat("不應出現的回覆"));
   expect(host.textContent).not.toContain("不應出現的回覆");
@@ -161,6 +162,71 @@ test("停止等待忽略遲到回覆，離開頁面也會取消請求", async ()
   const secondSignal = mocks.chat.mock.calls[1][2].signal;
   await act(async () => root.render(null));
   expect(secondSignal.aborted).toBe(true);
+});
+
+test("停止後保留已顯示的回答，遲到的片段不會覆蓋下一輪", async () => {
+  let finishFirst;
+  mocks.chat.mockImplementationOnce(() => new Promise((resolve) => { finishFirst = resolve; }));
+  await render();
+  await send("第一題");
+  const first = mocks.chat.mock.calls[0][2];
+  await act(async () => first.onDelta("部分回答"));
+  await act(async () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("AiApiChat.stop")).click());
+  expect(first.signal.aborted).toBe(true);
+  expect(mocks.chat).toHaveBeenCalledTimes(1);
+  expect(host.querySelector("textarea").value).toBe("");
+  expect(loadChatHistory("user-a").conversations[0].messages.map((m) => m.content)).toEqual(["第一題", "部分回答"]);
+
+  let finishSecond;
+  mocks.chat.mockImplementationOnce(() => new Promise((resolve) => { finishSecond = resolve; }));
+  await send("第二題");
+  expect(mocks.chat.mock.calls[1][1].map((m) => m.content)).toEqual(["第一題", "部分回答", "第二題"]);
+  await act(async () => {
+    mocks.chat.mock.calls[1][2].onDelta("新的回答");
+    first.onDelta("過期片段");
+    finishFirst("過期結尾");
+  });
+  const log = host.querySelector('[role="log"]');
+  expect(log.textContent).toContain("新的回答");
+  expect(log.textContent).not.toContain("過期");
+  expect(log.getAttribute("aria-busy")).toBe("true");
+  await act(async () => finishSecond("新的完整回答"));
+});
+
+test("串流時只在底部跟隨，往上閱讀、回到底部與回覆結束都保留閱讀位置", async () => {
+  let finish;
+  mocks.chat.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+  await render();
+  const log = host.querySelector('[role="log"]');
+  let height = 600;
+  let top = 0;
+  Object.defineProperties(log, {
+    scrollHeight: { get: () => height },
+    clientHeight: { get: () => 200 },
+    scrollTop: { get: () => top, set: (value) => { top = Math.min(value, height - 200); } },
+  });
+  async function scrollTo(position) {
+    await act(async () => {
+      log.scrollTop = position;
+      log.dispatchEvent(new Event("scroll"));
+    });
+  }
+  await send("長回答");
+  const { onDelta } = mocks.chat.mock.calls[0][2];
+  height = 750;
+  await act(async () => onDelta("一"));
+  expect(top).toBe(550);
+  await scrollTo(120);
+  height = 900;
+  await act(async () => onDelta("一二"));
+  expect(top).toBe(120);
+  await scrollTo(700);
+  height = 1000;
+  await act(async () => onDelta("一二三"));
+  expect(top).toBe(800);
+  await scrollTo(180);
+  await act(async () => finish("一二三四"));
+  expect(top).toBe(180);
 });
 
 test("中文輸入法確認文字不送出，Enter 送出只呼叫一次", async () => {
