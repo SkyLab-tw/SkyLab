@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -112,6 +112,7 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
   const chatRequestRef = useRef(null);
   const inputRef = useRef(null);
   const logRef = useRef(null);
+  const followReplyRef = useRef(true);
   const lastSavedRef = useRef({ conversations, activeId });
   const manualKeyMode = !credentialsLoading && credentials.length === 0;
   const apiKey = manualKeyMode ? manualApiKey : credentialKey;
@@ -155,9 +156,9 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
 
   useEffect(() => () => { chatRequestRef.current?.abort(); }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const log = logRef.current;
-    if (log) log.scrollTop = log.scrollHeight;
+    if (log && followReplyRef.current) log.scrollTop = log.scrollHeight;
   }, [activeId, conversation?.messages.length, pending, streamedReply]);
 
   // 輸入框隨內容長高，到上限（.composer textarea 的 max-height）就停，之後框內捲動
@@ -171,6 +172,7 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
 
   function newChat() {
     if (chatRequestRef.current) return;
+    followReplyRef.current = true;
     setActiveId(null);
     setDraft("");
     setReplyError(null);
@@ -180,6 +182,7 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
 
   function openChat(id) {
     if (chatRequestRef.current) return;
+    followReplyRef.current = true;
     setActiveId(id);
     setDraft("");
     setReplyError(null);
@@ -196,11 +199,23 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
     if (id === activeId) newChat();
   }
 
+  function saveReply(userMessage, reply) {
+    const target = conversation ?? createConversation(model);
+    const updated = {
+      ...target, model, title: target.title || userMessage.content.replace(/\s+/g, " ").slice(0, 40),
+      messages: [...target.messages, userMessage, {
+        id: crypto.randomUUID(), role: "assistant", content: reply, model, createdAt: new Date().toISOString(),
+      }],
+    };
+    setConversations((items) => [updated, ...items.filter((item) => item.id !== target.id)]);
+    setActiveId(target.id);
+  }
+
   async function send(event) {
     event.preventDefault();
     const content = draft.trim();
     if (!content || !modelAvailable || chatRequestRef.current || !configured || busy) return;
-    const target = conversation ?? createConversation(model);
+    followReplyRef.current = true;
     const userMessage = { id: crypto.randomUUID(), role: "user", content, createdAt: new Date().toISOString() };
     const controller = new AbortController();
     chatRequestRef.current = controller;
@@ -209,20 +224,15 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
     setDraft("");
     setReplyError(null);
     try {
-      const reply = await AiApiChatService.chat(model, [...target.messages, userMessage], {
+      const reply = await AiApiChatService.chat(model, [...(conversation?.messages ?? []), userMessage], {
         signal: controller.signal,
-        onDelta: setStreamedReply,
+        onDelta: (text) => {
+          if (!controller.signal.aborted) setStreamedReply(text);
+        },
         apiKey,
       });
       if (controller.signal.aborted) return;
-      const updated = {
-        ...target, model, title: target.title || content.replace(/\s+/g, " ").slice(0, 40),
-        messages: [...target.messages, userMessage, {
-          id: crypto.randomUUID(), role: "assistant", content: reply, model, createdAt: new Date().toISOString(),
-        }],
-      };
-      setConversations((items) => [updated, ...items.filter((item) => item.id !== target.id)]);
-      setActiveId(target.id);
+      saveReply(userMessage, reply);
     } catch (error) {
       if (!controller.signal.aborted) { setReplyError(errorKey(error)); setDraft(content); }
     } finally {
@@ -235,10 +245,14 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
     }
   }
 
-  function stop() {
-    chatRequestRef.current?.abort();
+  function stop(event) {
+    // React can reuse this button as the submit button before the click's default action.
+    event.preventDefault();
+    if (!chatRequestRef.current || !pending) return;
+    chatRequestRef.current.abort();
     chatRequestRef.current = null;
-    setDraft(pending?.content ?? "");
+    if (streamedReply) saveReply(pending, streamedReply);
+    else setDraft(pending.content);
     setPending(null);
     setStreamedReply("");
     setReplyError(null);
@@ -318,7 +332,10 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
           <MIcon name="refresh" size={16} />{t("AiApiChat.retry")}
         </button>
       </div>}
-      <div ref={logRef} className={styles.log} role="log" aria-label={t("AiApiChat.messages")} aria-live="polite" aria-busy={Boolean(pending)}>
+      <div ref={logRef} className={styles.log} role="log" aria-label={t("AiApiChat.messages")} aria-live="polite" aria-busy={Boolean(pending)}
+        onScroll={({ currentTarget: log }) => {
+          followReplyRef.current = log.scrollHeight - log.clientHeight - log.scrollTop <= 2;
+        }}>
         {!conversation?.messages.length && !pending
           ? <EmptyState icon="auto_awesome" title={t("AiApiChat.emptyTitle")} description={t("AiApiChat.emptyDescription")} />
           : <div className={styles.messages}>
