@@ -332,7 +332,7 @@
   "ResourcesPage.requestResource": "Request Resource",
   "ResourcesPage.downloadDesktopClient": "Download Connection App",
   "ResourcesPage.desktopPromptTitle": "Have you installed the Connection App?",
-  "ResourcesPage.desktopPromptWarn": "The web terminal and console can’t copy and paste",
+  "ResourcesPage.desktopPromptWarn": "The web console can’t copy and paste",
   "ResourcesPage.desktopPromptDesc": "Connect from your own computer with the app instead.",
   "ResourcesPage.desktopPromptDownload": "Download Connection App (Windows)",
   "ResourcesPage.desktopPromptNever": "Don't remind me",

@@ -328,7 +328,7 @@
   "ResourcesPage.requestResource": "申請資源",
   "ResourcesPage.downloadDesktopClient": "下載連線 App",
   "ResourcesPage.desktopPromptTitle": "還沒安裝連線 App 嗎？",
-  "ResourcesPage.desktopPromptWarn": "網頁上的終端機與控制台無法複製貼上",
+  "ResourcesPage.desktopPromptWarn": "網頁上的控制台無法複製貼上",
   "ResourcesPage.desktopPromptDesc": "改用連線 App 從自己的電腦連線就可以。",
   "ResourcesPage.desktopPromptDownload": "下載連線 App (Windows)",
   "ResourcesPage.desktopPromptNever": "不再提醒",
