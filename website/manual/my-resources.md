@@ -65,12 +65,7 @@ The button is disabled while the machine is starting ("The console will be avail
 The **Console — `<name>`** window shows the VM's screen. Its title bar shows **Connecting** or **Connected**. Once connected it offers these buttons:
 
 1. **Ctrl+Alt+Del**: sends the key combination to the VM (for example to reach the Windows sign-in screen).
-2. **Clipboard**: opens a panel for pasting text into the VM.
-   1. Type or paste text in the box, or click **Read from browser clipboard** (works only over HTTPS or on localhost, after the browser allows it).
-   2. Click **Send to machine clipboard**, then press Ctrl+V inside the VM.
-   3. Text you copy inside the VM appears in the same box.
-   4. The VM needs spice-vdagent installed (spice-guest-tools on Windows). If the panel warns that the VNC clipboard is not enabled, ask an administrator to enable it for the machine.
-3. The fullscreen icon (tooltip **Fullscreen** / **Exit Fullscreen**). Where the browser supports it, fullscreen also sends browser shortcuts such as Ctrl+W and Ctrl+T to the VM; hold Esc to leave fullscreen.
+2. The fullscreen icon (tooltip **Fullscreen** / **Exit Fullscreen**). Where the browser supports it, fullscreen also sends browser shortcuts such as Ctrl+W and Ctrl+T to the VM; hold Esc to leave fullscreen.
 
 During a class, if the teacher takes over your screen, an overlay reads "The teacher is taking over this screen" and your keyboard and mouse are disabled until the teacher releases it.
 

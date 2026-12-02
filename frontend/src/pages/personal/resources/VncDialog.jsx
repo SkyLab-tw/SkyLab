@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AuthStorage } from "../../../services/auth";
 import { useAuth } from "../../../contexts/AuthContext";
+import { useToast } from "../../../hooks/useToast";
+import { releaseModifiers, textToKeystrokes, typeKeystrokes } from "../../../utils/vncTypeText";
 import { recordMachineUse } from "../../../services/recentMachines";
 import { ResourcesService } from "../../../services/resources";
 import MIcon from "../../../components/MIcon";
@@ -10,22 +12,37 @@ import NoVncScreen from "../../../components/NoVncScreen/NoVncScreen";
 import { useClassroomTakeover } from "../../../components/Classroom/ClassroomStudentLayer";
 import useConsoleKeyboard, { isKeyboardLockSupported } from "../../../hooks/useConsoleKeyboard";
 import useDialogPresence from "../../../hooks/useDialogPresence";
-import { useToast } from "../../../hooks/useToast";
 import TakeoverOverlay from "../../../components/Classroom/TakeoverOverlay";
 import { wsBaseUrl } from "../../../utils/wsUrl";
 import styles from "./ConsoleDialog.module.scss";
 
 const CONSOLE_INFO_TIMEOUT_MS = 15000;
+/* 焦點借給接收貼上的文字框後，瀏覽器沒觸發貼上（剪貼簿是圖片等）就在這之後還給畫面 */
+const PASTE_CATCH_TIMEOUT_MS = 300;
 
-/* 瀏覽器剪貼簿只在 https／localhost 且使用者允許時讀得到；讀不到就只留文字框讓使用者自己貼 */
-function canReadBrowserClipboard() {
-  return typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function";
+/* 「輸入法請切英文」的提醒：這次開啟網頁只在第一次貼上時跳一次，之後不再打擾 */
+let imeTipShown = false;
+
+/* 跟網頁終端機同一組：Ctrl+Shift+V 貼上 */
+function isPasteShortcut(event) {
+  return event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && event.code === "KeyV";
 }
+
+/* 接收貼上內容用的文字框：看不見、不佔位，但要能拿焦點（瀏覽器只把貼上內容交給可編輯元素） */
+const PASTE_CATCHER_STYLE = {
+  position: "absolute",
+  width: 1,
+  height: 1,
+  padding: 0,
+  border: 0,
+  opacity: 0,
+  pointerEvents: "none",
+  resize: "none",
+};
 
 export default function VncDialog({ resource, onClose }) {
   const { user } = useAuth();
   const { t } = useTranslation("personal");
-  const toast = useToast();
   const vncRef      = useRef(null);
   const dialogRef   = useRef(null);
   const surfaceRef  = useRef(null);
@@ -36,17 +53,162 @@ export default function VncDialog({ resource, onClose }) {
   const [vncTicket, setVncTicket]       = useState("");
   const [error, setError]               = useState("");
   const [isFullscreen, setIsFullscreen] = useState(false);
-  /* 剪貼簿面板：文字經 RFB ClientCutText 送進機器剪貼簿（與 PVE noVNC 同一套做法），
-     機器內複製的文字也會回填到同一個文字框 */
-  const [clipboardOpen, setClipboardOpen]       = useState(false);
-  const [clipboardText, setClipboardText]       = useState("");
-  const [clipboardSent, setClipboardSent]       = useState(false);
-  const [clipboardEnabled, setClipboardEnabled] = useState(true);
   const underTakeover = useClassroomTakeover(resource?.vmid);
   // 接管覆蓋層的進出場
   const takeover = useDialogPresence(underTakeover);
+  const toast = useToast();
+  const pasteCatcherRef = useRef(null);
+  const pasteCatchTimerRef = useRef(null);
+  const typingAbortRef = useRef(null);
+  /* 使用者實際按著的修飾鍵（Ctrl／Shift／Alt 任一）；放開時叫醒等著開始打字的流程 */
+  const modifiersHeldRef = useRef(false);
+  const releaseWaitersRef = useRef([]);
+  /* 打字進度 { sent, total }；null 表示沒在打 */
+  const [typing, setTyping] = useState(null);
+  const canPaste = connected && !underTakeover;
 
-  useConsoleKeyboard(surfaceRef, { active: connected });
+  /* Ctrl+Shift+V 保留瀏覽器的貼上動作（其他 Ctrl 組合照常擋下交給機器） */
+  useConsoleKeyboard(surfaceRef, { active: connected, allowDefault: isPasteShortcut });
+
+  /* 等使用者把 Ctrl／Shift 都放開再打字，不設逾時：按著不放時打出去的字會變成 Ctrl+Shift+字母。
+     取消（關對話框、按停止）也會結束等待 */
+  function waitForModifiersReleased(signal) {
+    if (!modifiersHeldRef.current || signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      releaseWaitersRef.current.push(resolve);
+      signal.addEventListener("abort", resolve, { once: true });
+    });
+  }
+
+  /* 貼上文字：不走 VNC 剪貼簿（要 PVE 設定＋機器裝 agent），改把文字當鍵盤輸入逐字打進去 */
+  async function typeIntoMachine(text, { fromShortcut = false } = {}) {
+    const { strokes, skipped } = textToKeystrokes(text);
+    if (strokes.length === 0) {
+      toast.warning(t(skipped > 0 ? "VncDialog.pasteUnsupported" : "VncDialog.pasteEmpty"));
+      return;
+    }
+    const controller = new AbortController();
+    typingAbortRef.current = controller;
+    setTyping({ sent: 0, total: strokes.length });
+    /* 機器裡開著中文輸入法時字母會變成注音，程式沒辦法替使用者切，第一次貼上時先講 */
+    if (!imeTipShown) {
+      imeTipShown = true;
+      toast.info(t("VncDialog.pasteImeTip"));
+    }
+    try {
+      if (fromShortcut) await waitForModifiersReleased(controller.signal);
+      const rfb = vncRef.current?.rfb;
+      /* 等待與打字期間使用者的按鍵都被擋下（見下方），noVNC 沒收到 Ctrl／Shift 放開，這裡替它放開 */
+      releaseModifiers(rfb);
+      await typeKeystrokes(rfb, strokes, {
+        signal: controller.signal,
+        onProgress: (sent, total) => {
+          if (mountedRef.current) setTyping({ sent, total });
+        },
+      });
+    } finally {
+      if (typingAbortRef.current === controller) typingAbortRef.current = null;
+      if (mountedRef.current) setTyping(null);
+    }
+    if (!controller.signal.aborted && skipped > 0 && mountedRef.current) {
+      toast.warning(t("VncDialog.pasteSkipped", { count: skipped }));
+    }
+  }
+
+  function stopTyping() {
+    typingAbortRef.current?.abort();
+  }
+
+  async function handlePasteButton() {
+    if (typing) {
+      stopTyping();
+      return;
+    }
+    /* 讀剪貼簿只在 HTTPS／localhost 且瀏覽器允許時可用；不行就教使用者改按快捷鍵（那條路不需要權限） */
+    let text;
+    try {
+      if (typeof navigator.clipboard?.readText !== "function") throw new Error("unsupported");
+      text = await navigator.clipboard.readText();
+    } catch {
+      toast.info(t("VncDialog.pasteUseShortcut"));
+      vncRef.current?.focus?.();
+      return;
+    }
+    vncRef.current?.focus?.();
+    typeIntoMachine(text);
+  }
+
+  /* 在畫面上按 Ctrl+Shift+V：把焦點借給看不見的文字框，讓瀏覽器把剪貼簿內容貼到那裡，
+     onPaste 拿到文字後立刻把焦點還給畫面。V 這個鍵不讓 noVNC 送進機器 */
+  useEffect(() => {
+    if (!canPaste) return undefined;
+
+    const releaseWaiters = () => {
+      const waiters = releaseWaitersRef.current;
+      releaseWaitersRef.current = [];
+      waiters.forEach((resolve) => resolve());
+    };
+    /* 每個按鍵事件都帶著「事件之後還按著哪些修飾鍵」，放開 Ctrl 的 keyup 其 ctrlKey 為 false */
+    const trackModifiers = (event) => {
+      modifiersHeldRef.current = event.ctrlKey || event.shiftKey || event.altKey;
+      if (!modifiersHeldRef.current) releaseWaiters();
+    };
+    /* 切到別的視窗就收不到 keyup，當成已放開 */
+    const onWindowBlur = () => {
+      modifiersHeldRef.current = false;
+      releaseWaiters();
+    };
+
+    const onKey = (event) => {
+      trackModifiers(event);
+      if (!surfaceRef.current?.contains(event.target)) return;
+
+      /* 打字中（含等待放開修飾鍵）：使用者的按鍵不送進機器，免得混進貼上的內容；
+         按著 Shift 的自動重複也不會再把 Shift 送進去 */
+      if (typingAbortRef.current) {
+        event.stopPropagation();
+        event.preventDefault();
+        return;
+      }
+
+      if (event.type !== "keydown" || !isPasteShortcut(event) || event.repeat) return;
+      if (event.target === pasteCatcherRef.current) return;
+      event.stopPropagation();
+      const catcher = pasteCatcherRef.current;
+      if (!catcher) return;
+      catcher.value = "";
+      catcher.focus({ preventScroll: true });
+      window.clearTimeout(pasteCatchTimerRef.current);
+      pasteCatchTimerRef.current = window.setTimeout(() => {
+        if (document.activeElement === catcher) vncRef.current?.focus?.();
+      }, PASTE_CATCH_TIMEOUT_MS);
+    };
+
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("keyup", onKey, true);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("keyup", onKey, true);
+      window.removeEventListener("blur", onWindowBlur);
+      window.clearTimeout(pasteCatchTimerRef.current);
+      releaseWaiters();
+    };
+  }, [canPaste]);
+
+  /* 關掉對話框或被老師接管就停止打字 */
+  useEffect(() => {
+    if (!canPaste) typingAbortRef.current?.abort();
+  }, [canPaste]);
+  useEffect(() => () => typingAbortRef.current?.abort(), []);
+
+  function handleCaughtPaste(event) {
+    event.preventDefault();
+    window.clearTimeout(pasteCatchTimerRef.current);
+    const text = event.clipboardData?.getData("text/plain") ?? "";
+    vncRef.current?.focus?.();
+    typeIntoMachine(text, { fromShortcut: true });
+  }
 
   useEffect(() => {
     mountedRef.current = true;
@@ -70,8 +232,6 @@ export default function VncDialog({ resource, onClose }) {
     setWsUrl("");
     setVncTicket("");
     setError("");
-    setClipboardOpen(false);
-    setClipboardSent(false);
 
     const timeoutId = window.setTimeout(() => {
       if (cancelled) return;
@@ -94,8 +254,6 @@ export default function VncDialog({ resource, onClose }) {
         /* 慢的請求可能在逾時提示出現後才成功：拿到連線資訊就清掉提示，不讓紅字壓在可用的畫面上 */
         setError("");
         setVncTicket(ticket);
-        /* 後端由 VM 的 Display 設定（clipboard=vnc）判定；沒開時貼上會無聲無效，面板要提醒 */
-        setClipboardEnabled(data.clipboard !== false);
         setWsUrl(url);
       })
       .catch((e) => {
@@ -121,33 +279,6 @@ export default function VncDialog({ resource, onClose }) {
     if (closing) return;
     setClosing(true);
     closeTimerRef.current = window.setTimeout(onClose, 150);
-  }
-
-  /* 機器內複製的文字回填到剪貼簿面板 */
-  const handleGuestClipboard = useCallback((event) => {
-    const text = event?.detail?.text;
-    if (typeof text !== "string") return;
-    setClipboardText(text);
-    setClipboardSent(false);
-  }, []);
-
-  async function readBrowserClipboard() {
-    try {
-      const text = await navigator.clipboard.readText();
-      setClipboardText(text);
-      setClipboardSent(false);
-    } catch {
-      /* 權限被拒或非安全來源：明講讀不到，讓使用者直接貼進文字框 */
-      toast.error(t("VncDialog.clipboardReadFailed"));
-    }
-  }
-
-  function sendClipboard() {
-    if (!clipboardText) return;
-    vncRef.current?.clipboardPaste?.(clipboardText);
-    setClipboardSent(true);
-    /* 送進機器剪貼簿後下一步是在機器裡貼上，焦點直接還給遠端畫面 */
-    vncRef.current?.focus?.();
   }
 
   function toggleFullscreen(containerEl) {
@@ -180,24 +311,27 @@ export default function VncDialog({ resource, onClose }) {
           <span className={styles.statusText}>{connected ? t("VncDialog.statusConnected") : t("VncDialog.statusConnecting")}</span>
         </span>
         {connected && (
-          <>
-            <button type="button" className={styles.headerBtn} title="Ctrl+Alt+Del" onMouseDown={keepScreenFocus} onClick={() => vncRef.current?.sendCtrlAltDel?.()}>
-              <MIcon name="keyboard" size={16} />
-              <span style={{ fontSize: 11 }}>Ctrl+Alt+Del</span>
-            </button>
-            <button
-              type="button"
-              data-testid="vnc-clipboard-toggle"
-              className={`${styles.headerBtn} ${clipboardOpen ? styles.headerBtnActive : ""}`}
-              title={t("VncDialog.clipboard")}
-              aria-expanded={clipboardOpen}
-              onMouseDown={keepScreenFocus}
-              onClick={() => setClipboardOpen((open) => !open)}
-            >
-              <MIcon name="content_paste" size={16} />
-              <span>{t("VncDialog.clipboard")}</span>
-            </button>
-          </>
+          <button type="button" className={styles.headerBtn} title="Ctrl+Alt+Del" onMouseDown={keepScreenFocus} onClick={() => vncRef.current?.sendCtrlAltDel?.()}>
+            <MIcon name="keyboard" size={16} />
+            <span style={{ fontSize: 11 }}>Ctrl+Alt+Del</span>
+          </button>
+        )}
+        {canPaste && (
+          <button
+            type="button"
+            className={styles.headerBtn}
+            data-testid="vnc-paste-text"
+            title={typing ? t("VncDialog.pasteStop") : t("VncDialog.pasteTextHint")}
+            onMouseDown={keepScreenFocus}
+            onClick={handlePasteButton}
+          >
+            <MIcon name={typing ? "stop_circle" : "content_paste"} size={16} />
+            <span style={{ fontSize: 11 }}>
+              {typing
+                ? t("VncDialog.pasteTyping", { percent: Math.floor((typing.sent / typing.total) * 100) })
+                : t("VncDialog.pasteText")}
+            </span>
+          </button>
         )}
         <button type="button" className={styles.headerBtn} title={isFullscreen ? t("VncDialog.exitFullscreen") : t(isKeyboardLockSupported() ? "VncDialog.fullscreenKeyboardHint" : "VncDialog.fullscreen")} onMouseDown={keepScreenFocus} onClick={() => toggleFullscreen(dialogRef.current)}>
           <MIcon name={isFullscreen ? "fullscreen_exit" : "fullscreen"} size={16} />
@@ -222,41 +356,16 @@ export default function VncDialog({ resource, onClose }) {
       {wsUrl && (
         <div className={styles.vncWrap}>
           {takeover.open && <TakeoverOverlay closing={takeover.closing} />}
-          {connected && clipboardOpen && (
-            <div className={styles.clipboardPanel} role="region" aria-label={t("VncDialog.clipboard")}>
-              {!clipboardEnabled && (
-                <div className={styles.clipboardWarning}>
-                  <MIcon name="warning" size={16} />
-                  <span>{t("VncDialog.clipboardDisabled")}</span>
-                </div>
-              )}
-              <textarea
-                className={styles.clipboardTextarea}
-                value={clipboardText}
-                rows={5}
-                spellCheck={false}
-                placeholder={t("VncDialog.clipboardPlaceholder")}
-                onChange={(e) => { setClipboardText(e.target.value); setClipboardSent(false); }}
-              />
-              <div className={styles.clipboardActions}>
-                {canReadBrowserClipboard() && (
-                  <button type="button" data-testid="vnc-clipboard-read" className={styles.clipboardBtnSecondary} onClick={readBrowserClipboard}>
-                    <MIcon name="content_paste_go" size={16} />
-                    {t("VncDialog.clipboardReadBrowser")}
-                  </button>
-                )}
-                <button type="button" data-testid="vnc-clipboard-send" className={styles.clipboardBtnPrimary} disabled={!clipboardText} onClick={sendClipboard}>
-                  <MIcon name="send" size={16} />
-                  {t("VncDialog.clipboardSend")}
-                </button>
-              </div>
-              <p className={styles.clipboardHint}>
-                {clipboardSent ? t("VncDialog.clipboardSent") : t("VncDialog.clipboardHint")}
-              </p>
-            </div>
-          )}
-          {/* 鍵盤接管的範圍只到遠端畫面，剪貼簿面板的文字框照常可用瀏覽器快捷鍵 */}
           <div ref={surfaceRef} className={styles.vncSurface}>
+            <textarea
+              ref={pasteCatcherRef}
+              data-testid="vnc-paste-catcher"
+              aria-hidden="true"
+              tabIndex={-1}
+              style={PASTE_CATCHER_STYLE}
+              onPaste={handleCaughtPaste}
+              onBlur={() => window.clearTimeout(pasteCatchTimerRef.current)}
+            />
             <NoVncScreen
               ref={vncRef}
               url={wsUrl}
@@ -270,7 +379,6 @@ export default function VncDialog({ resource, onClose }) {
                 vncRef.current?.focus?.();
               }}
               onDisconnect={() => mountedRef.current && setConnected(false)}
-              onClipboard={handleGuestClipboard}
               scaleViewport
               background="#1e1e1e"
             />

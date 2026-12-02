@@ -279,7 +279,7 @@ export function registerResources(m) {
       st.deleted = [...(st.deleted ?? []), vmidOf(mt)];
       return json(202, { message: "queued", task_id: "task-del-1" });
     }],
-    ["GET", /^\/api\/v1\/vm\/(\d+)\/console$/, ({ mt }) => ({ vmid: vmidOf(mt), ws_url: `/ws/vnc/${mt[1]}/`, ticket: "PVEVNC:6F1A2B3C::skylab", port: "5900", clipboard: st.clipboard !== false, message: "ok" })],
+    ["GET", /^\/api\/v1\/vm\/(\d+)\/console$/, ({ mt }) => ({ vmid: vmidOf(mt), ws_url: `/ws/vnc/${mt[1]}/`, ticket: "PVEVNC:6F1A2B3C::skylab", port: "5900", message: "ok" })],
 
     // ---- detail page
     ["GET", /^\/api\/v1\/resources\/(\d+)$/, ({ mt }) => findResource(m, vmidOf(mt)) ?? json(404, { detail: "Not Found" })],

@@ -27,7 +27,6 @@ const { FakeRfb } = vi.hoisted(() => {
       this.blur = vi.fn(() => this.canvas.blur());
       this.disconnect = vi.fn();
       this.sendCtrlAltDel = vi.fn();
-      this.clipboardPasteFrom = vi.fn();
       this.sendCredentials = vi.fn();
     }
   }
@@ -67,10 +66,8 @@ it("opens one connection with the ticket as the VNC password and exposes the con
 
   ref.current.focus();
   ref.current.sendCtrlAltDel();
-  ref.current.clipboardPaste("echo hi");
   expect(rfb.focus).toHaveBeenCalledWith({ preventScroll: true });
   expect(rfb.sendCtrlAltDel).toHaveBeenCalled();
-  expect(rfb.clipboardPasteFrom).toHaveBeenCalledWith("echo hi");
   expect(ref.current.rfb).toBe(rfb);
 });
 
@@ -114,12 +111,6 @@ it("delivers events to the callbacks from the latest render", async () => {
   await act(async () => rfb.dispatchEvent(new CustomEvent("connect")));
   expect(first).not.toHaveBeenCalled();
   expect(second).toHaveBeenCalledTimes(1);
-
-  const onClipboard = vi.fn();
-  await render({ onConnect: second, onClipboard });
-  const event = new CustomEvent("clipboard", { detail: { text: "from guest" } });
-  await act(async () => rfb.dispatchEvent(event));
-  expect(onClipboard).toHaveBeenCalledWith(event);
 });
 
 it("answers a credentials request with the same ticket", async () => {
