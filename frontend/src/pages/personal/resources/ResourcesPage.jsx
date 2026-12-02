@@ -28,6 +28,7 @@ import { useToast } from "../../../hooks/useToast";
 import { useQueryView } from "../../../hooks/useQueryLoadState";
 import TerminalDialog from "./TerminalDialog";
 import VncDialog from "./VncDialog";
+import DesktopClientPrompt from "./DesktopClientPrompt";
 import { LIVE_STATUSES, isRowBackgroundClick, machineSpecLabel, resourceRowKey, statusAfterAction } from "./resourceRows";
 import { isExpiryFromWindow } from "./detail/lifecycleFormat";
 import QuotaUsageBar from "../../../components/QuotaUsageBar/QuotaUsageBar";
@@ -906,6 +907,7 @@ export default function ResourcesPage() {
   const { t } = useTranslation("personal");
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { user } = useAuth();
   const [guideDemo, setGuideDemo] = useState(false);
 
   /* 清單與建立中的申請都走 TanStack Query：背景 30 秒刷新（開機中 5 秒、有建立中申請 5 秒）、
@@ -994,16 +996,30 @@ export default function ResourcesPage() {
     <div className={styles.page}>
       <PageHeader title={t("ResourcesPage.title")}>
         <div className={styles.pageActions}>
-          {desktopDownloads.map((download) => (
-            <a
-              key={download.platform}
-              className={styles.btnSecondary}
-              href={download.url}
-            >
-              <MIcon name="download" size={16} />
-              {t("ResourcesPage.downloadDesktopClient")} ({download.label})
-            </a>
-          ))}
+          {desktopDownloads.map((download) => {
+            const link = (
+              <a
+                key={download.platform}
+                className={styles.btnSecondary}
+                href={download.url}
+              >
+                <MIcon name="download" size={16} />
+                {t("ResourcesPage.downloadDesktopClient")} ({download.label})
+              </a>
+            );
+            /* 頁首這顆鈕很少人注意到：偵測到 Windows 桌機時，在它下方多一張不加遮罩的提示卡指向它；
+               導覽進行中與載入中先不出現，免得跟導覽的聚光燈搶 */
+            return download.platform === "windows" ? (
+              <DesktopClientPrompt
+                key={download.platform}
+                enabled={!loading && !guideDemo}
+                userId={user?.id}
+                downloadUrl={download.url}
+              >
+                {link}
+              </DesktopClientPrompt>
+            ) : link;
+          })}
           {showHeaderRequest && (
             <button
               type="button"
