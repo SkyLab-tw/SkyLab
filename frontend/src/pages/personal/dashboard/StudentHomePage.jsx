@@ -12,7 +12,7 @@ import { useQueryView } from "../../../hooks/useQueryLoadState";
 import { formatTime } from "../../../utils/formatDate";
 import styles from "./StudentHomePage.module.scss";
 import HomeOverview from "./HomeOverview";
-import { waitForPracticeMachine } from "./student/studentDashboard";
+import { ensureMachineRunning } from "../../../services/machineLaunch";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import i18n from "../../../i18n";
 
@@ -94,27 +94,21 @@ export default function StudentHomePage() {
       toast.error(t("StudentHomePage.machineNotReady"));
       return;
     }
+    const toastId = `start-class-machine-${machine.vmid}`;
     setOpeningMachineId(machine.vmid);
-    let resource = machine;
     try {
-      resource = await ResourcesService.get(resource.vmid);
-      if (resource.status !== "running") {
-        toast.info(t("StudentHomePage.machineStarting"), {
-          id: `start-class-machine-${machine.vmid}`,
-        });
-        /* 已在開機中就不重送開機，只等它開完 */
-        if (resource.status !== "starting") await ResourcesService.start(resource.vmid);
-        resource = await waitForPracticeMachine(resource.vmid);
-        if (resource?.status !== "running") {
-          toast.info(t("StudentHomePage.machineStillStarting"), {
-            id: `start-class-machine-${machine.vmid}`,
-          });
-          return;
-        }
-        toast.success(t("StudentHomePage.machineStarted"), {
-          id: `start-class-machine-${machine.vmid}`,
-        });
+      let booted = false;
+      const resource = await ensureMachineRunning(machine.vmid, {
+        onStarting: () => {
+          booted = true;
+          toast.info(t("StudentHomePage.machineStarting"), { id: toastId });
+        },
+      });
+      if (resource?.status !== "running") {
+        toast.info(t("StudentHomePage.machineStillStarting"), { id: toastId });
+        return;
       }
+      if (booted) toast.success(t("StudentHomePage.machineStarted"), { id: toastId });
       patchResource(resource.vmid, resource);
       setActivePracticeResource({ ...machine, ...resource });
     } catch (error) {

@@ -1,0 +1,44 @@
+import { ResourcesService } from "./resources";
+
+/* 「啟動並進入」共用流程：機器沒開就先送開機、等到 running，開好了才讓呼叫端打開控制台／終端機。
+   學生首頁、課程頁的課堂機器卡與「我的資源」的機器列都走這裡，輪詢間隔與等待上限只維護一份。 */
+
+const POLL_INTERVAL_MS = 2000;
+/* 約 90 秒：後端在開機 task 跑完前回報 starting；GPU 直通機開機可達 40 秒以上 */
+const POLL_ATTEMPTS = 45;
+
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      resolve();
+    }, { once: true });
+  });
+}
+
+/** 送出開機後輪詢資源狀態，直到 running 或次數用盡；被 signal 中止時回 null。 */
+export async function waitForMachineRunning(vmid, { attempts = POLL_ATTEMPTS, signal } = {}) {
+  let resource = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (signal?.aborted) return null;
+    resource = await ResourcesService.get(vmid);
+    if (resource.status === "running") return resource;
+    if (attempt < attempts - 1) await sleep(POLL_INTERVAL_MS, signal);
+  }
+  return signal?.aborted ? null : resource;
+}
+
+/**
+ * 確保機器在執行中：已在執行就直接回傳；沒開就送開機（已在開機中不重送）並等它開完。
+ * onStarting 只在真的要等開機時呼叫一次，讓呼叫端顯示「正在啟動」。
+ * 回傳最後拿到的資源（呼叫端看 status 是否為 running）；被 signal 中止時回 null。
+ */
+export async function ensureMachineRunning(vmid, { onStarting, signal } = {}) {
+  const current = await ResourcesService.get(vmid);
+  if (current.status === "running") return current;
+  if (signal?.aborted) return null;
+  onStarting?.(current);
+  if (current.status !== "starting") await ResourcesService.start(vmid);
+  return waitForMachineRunning(vmid, { signal });
+}

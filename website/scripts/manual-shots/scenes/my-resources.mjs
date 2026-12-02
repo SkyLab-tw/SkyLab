@@ -1,7 +1,7 @@
 // Manual page: manual/my-resources.md
 import { D, H, MIN, ago, later } from "../lib/mock.mjs";
 import {
-  VNC_FIX, desktopJpeg, groupResources, quickSession, registerResources, studentMachines,
+  BACKUP_VM, VNC_FIX, desktopJpeg, groupResources, quickSession, registerResources, studentMachines,
   teacherMachines, termServer, vncServer,
 } from "../mocks/resources.mjs";
 
@@ -9,12 +9,21 @@ const row = (s, name) => s.page.locator("tbody tr", { hasText: name }).first();
 const cell = (s, name, i) => row(s, name).locator("td").nth(i);
 const moreBtn = (s, name) => row(s, name).getByRole("button", { name: s.t("More actions", "更多操作") });
 const powerMenu = (s) => s.page.locator('[data-guide="resource-power-menu"]');
-const menuItem = (s, en, zh) => powerMenu(s).getByRole("button", { name: s.t(en, zh), exact: true });
+const menuItem = (s, en, zh) => powerMenu(s).getByRole("menuitem", { name: s.t(en, zh), exact: true });
 const confirmDialog = (s) => s.page.getByRole("alertdialog");
 const confirmBtn = (s) => confirmDialog(s).getByRole("button").last();
 
-// The machine table scrolls sideways at 1440 px: show the left or right end.
-const scrollTable = (s, side) => s.page.evaluate((side) => { const w = document.querySelector("table")?.parentElement; if (w) w.scrollLeft = side === "right" ? 99999 : 0; }, side);
+// Below about 1640 px the machine table folds the expiry and environment columns into the
+// status and name cells. The manual describes every column, so list pictures use a wider window.
+const LIST_VIEWPORT = { width: 1680, height: 900 };
+
+// Wide window, and the "no connection app yet?" card already dismissed: it would cover the top
+// of the table. Call before the page loads.
+async function prepList(s) {
+  await s.page.setViewportSize(LIST_VIEWPORT);
+  const key = `skylab:desktop-client-prompt:${s.m.users[s.m.state.role].id}`;
+  await s.page.addInitScript((k) => localStorage.setItem(k, "1"), key);
+}
 
 const tableBox = (s) => s.page.locator("table").first().locator("..");
 const T = (s, extra = {}) => ({ scroll: false, crop: tableBox(s), pad: 12, ...extra });
@@ -47,7 +56,10 @@ const inView = (s, loc, dx = 0) => ({
 // The page header (title and buttons) and the quota card under it.
 const headerCrop = async (s) => ({ scroll: false, crop: await area([s.page.locator("h1").first(), s.page.getByRole("button", { name: s.t("Request Resource", "申請資源") }), s.page.locator('[data-guide="resource-quota"]')], 24) });
 
-async function openList(s) {
+// wide: false keeps the default 1440 px window and the connection app card (console and
+// terminal pictures, and the page header).
+async function openList(s, { wide = true } = {}) {
+  if (wide) await prepList(s);
   await s.go("/my-resources", { wait: 700 });
   await row(s, "ubuntu-desktop").waitFor().catch(() => {});
 }
@@ -80,16 +92,16 @@ function failedRows(m) {
 async function startVnc(s) {
   const jpg = await desktopJpeg(s);
   s.m.ws = (p, ws) => { if (p.startsWith("/ws/vnc/")) vncServer(ws, jpg); };
-  await openList(s);
+  await openList(s, { wide: false });
   await s.page.evaluate(VNC_FIX);
-  await s.click(row(s, "ubuntu-desktop").getByRole("button", { name: s.t("Console", "控制台") }), { wait: 400 });
+  await s.click(row(s, "ubuntu-desktop").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }), { wait: 400 });
   await s.page.locator('[role="dialog"] canvas').first().waitFor({ timeout: 10000 });
   await s.page.getByRole("dialog").getByText(s.t("Connected", "已連接"), { exact: true }).waitFor({ timeout: 10000 });
   await s.page.waitForTimeout(1200);
 }
 
 async function openTerminal(s) {
-  await s.click(row(s, "flask-blog-lab").getByRole("button", { name: s.t("Terminal", "終端機") }), { wait: 400 });
+  await s.click(row(s, "flask-blog-lab").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }), { wait: 400 });
   await s.page.getByRole("dialog").locator(".xterm").first().waitFor();
   await s.page.waitForTimeout(900);
 }
@@ -127,11 +139,8 @@ export default {
       await s.shot(3, inView(s, cell(s, n, 2), 6), T(s));
       await s.shot(4, cell(s, n, 3).locator("span").first(), T(s));
       await s.shot(5, inView(s, cell(s, n, 4), 6), T(s));
-      // The expiry column is cut off at the right edge until the table scrolls.
-      await scrollTable(s, "right");
       await s.shot(6, [cell(s, n, 5), cell(s, "jupyter-ml-lab", 5), cell(s, "win11-office", 5)].map((c) => inView(s, c, 6)), T(s));
       await s.shot(7, inView(s, cell(s, n, 6), 6), T(s));
-      await s.shot(8, inView(s, cell(s, n, 7), 6), T(s));
     },
     // s03 Open a machine's detail page
     async (s) => {
@@ -141,19 +150,25 @@ export default {
       await s.page.getByRole("heading", { name: "flask-blog-lab" }).waitFor();
       await s.shot(2, s.page.locator("h1").first(), { crop: "viewport" });
     },
-    // s04 Open the console or terminal
+    // s04 Enter a machine
     {
+      // jupyter-ml-lab's time window ended (shown in s02); here it stands for an ordinary stopped
+      // machine so the picture shows an enabled "Start & Enter".
+      mocks(m) {
+        m.state.patch = { [BACKUP_VM]: { start_blocked_reason: null, window_end_at: later(30 * D) } };
+      },
       run: async (s) => {
         s.m.ws = (p, ws) => { if (p.startsWith("/ws/terminal/")) termServer(ws); };
         await openList(s);
-        await scrollTable(s, "right");
-        await s.shot(1, [cell(s, "flask-blog-lab", 3).locator("span").first(), cell(s, "ubuntu-desktop", 3).locator("span").first()], T(s));
-        await s.shot(2, [
-          row(s, "flask-blog-lab").getByRole("button", { name: s.t("Terminal", "終端機") }),
-          row(s, "ubuntu-desktop").getByRole("button", { name: s.t("Console", "控制台") }),
+        // The main button follows the machine's state: running, stopped, starting.
+        await s.shot(1, [
+          row(s, "flask-blog-lab").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }),
+          row(s, "ubuntu-desktop").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }),
+          row(s, "jupyter-ml-lab").getByRole("button", { name: s.t("Start & Enter", "啟動並進入") }),
+          row(s, "win11-office").getByRole("button", { name: s.t("Starting…", "正在啟動…") }),
         ], T(s));
         await openTerminal(s);
-        await s.shot(3, s.page.getByRole("dialog").getByRole("button", { name: s.t("Close", "關閉") }));
+        await s.shot(2, s.page.getByRole("dialog").getByRole("button", { name: s.t("Close", "關閉") }));
       },
     },
     // s05 Use the VM console
@@ -168,7 +183,7 @@ export default {
     async (s) => {
       let drop = false;
       s.m.ws = (p, ws) => { if (p.startsWith("/ws/terminal/")) termServer(ws, { drop }); };
-      await openList(s);
+      await openList(s, { wide: false });
       await openTerminal(s);
       const dlg = s.page.getByRole("dialog");
       // Select the "Flask 3.0.3" line with the mouse, as a user would before copying.
@@ -186,14 +201,13 @@ export default {
       // Reopen with a connection that drops.
       await s.click(dlg.getByRole("button", { name: s.t("Close", "關閉") }), { wait: 500 });
       drop = true;
-      await s.click(row(s, "flask-blog-lab").getByRole("button", { name: s.t("Terminal", "終端機") }), { wait: 1500 });
+      await s.click(row(s, "flask-blog-lab").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }), { wait: 1500 });
       await s.page.getByRole("dialog").getByText(s.t("Connection Lost", "連線已中斷"), { exact: true }).waitFor();
       await s.shot(4, s.page.getByRole("dialog").getByText(s.t("Connection Lost", "連線已中斷"), { exact: true }).locator(".."));
     },
     // s07 Power a machine on or off
     async (s) => {
       await openList(s);
-      await scrollTable(s, "right");
       await s.click(moreBtn(s, "flask-blog-lab"), { wait: 400 });
       await s.shot(1, moreBtn(s, "flask-blog-lab"), T(s));
       await s.shot(2, powerMenu(s), T(s));
@@ -204,7 +218,6 @@ export default {
     // s08 Delete a machine
     async (s) => {
       await openList(s);
-      await scrollTable(s, "right");
       await s.click(moreBtn(s, "flask-blog-lab"), { wait: 400 });
       await s.shot(1, menuItem(s, "Delete", "刪除"), T(s));
       await s.click(menuItem(s, "Delete", "刪除"), { wait: 400 });
@@ -213,16 +226,16 @@ export default {
       const toast = s.page.locator("[data-sonner-toast]").first();
       await toast.waitFor();
       await s.page.waitForTimeout(600);
-      await s.shot(3, toast, { crop: { x: 330, y: 0, width: 1110, height: 420 }, scroll: false });
+      await s.shot(3, toast, { crop: { x: 330, y: 0, width: LIST_VIEWPORT.width - 330, height: 420 }, scroll: false });
     },
     // s09 Convert a machine to a template (teachers and administrators)
     {
       role: "teacher",
       mocks(m) { m.state.list = teacherMachines(m); },
       run: async (s) => {
+        await prepList(s);
         await s.go("/my-resources", { wait: 700 });
         await row(s, "k8s-demo-master").waitFor();
-        await scrollTable(s, "right");
         await s.click(moreBtn(s, "k8s-demo-master"), { wait: 400 });
         const menu = { scroll: false, crop: await area([tableBox(s), powerMenu(s)]) };
         await s.shot(1, moreBtn(s, "k8s-demo-master"), menu);
@@ -251,9 +264,9 @@ export default {
     {
       mocks(m) { m.state.list = [...failedRows(m), ...studentMachines(m).slice(0, 2)]; },
       run: async (s) => {
+        await prepList(s);
         await s.go("/my-resources", { wait: 700 });
         await row(s, "postgres-lab").waitFor();
-        await scrollTable(s, "right");
         await s.click(moreBtn(s, "postgres-lab"), { wait: 400 });
         await s.shot(1, [cell(s, "postgres-lab", 3).locator("span").first(), menuItem(s, "Rebuild", "重建")], T(s));
         await s.shot(2, [menuItem(s, "Delete", "刪除"), cell(s, "win-server-lab", 3).locator("span").first()], T(s));
@@ -266,13 +279,13 @@ export default {
         m.state.sessions = [quickSession(m)];
       },
       run: async (s) => {
+        await prepList(s);
         await s.go("/my-resources", { wait: 700 });
         const qp = s.t("Docker Compose practice", "Docker Compose 練習");
         await row(s, qp).waitFor();
         const grp = row(s, qp);
         await s.shot(1, [grp.locator("td").nth(0), grp.locator("td").nth(2)], T(s));
         await s.shot(2, grp.locator("td").nth(4), T(s));
-        await scrollTable(s, "right");
         const menuBtn = grp.getByRole("button", { name: s.t("Group power", "整組電源") });
         await s.click(menuBtn, { wait: 400 });
         await s.shot(3, [menuBtn, powerMenu(s)], T(s));
@@ -282,12 +295,12 @@ export default {
     },
     // s13 Download the connection app
     async (s) => {
-      await openList(s);
+      await openList(s, { wide: false });
       await s.shot(0, s.page.getByRole("link", { name: s.t("Download Connection App", "下載連線 App") }), await headerCrop(s));
     },
     // s14 Request a new resource
     async (s) => {
-      await openList(s);
+      await openList(s, { wide: false });
       await s.shot(0, s.page.getByRole("button", { name: s.t("Request Resource", "申請資源") }), await headerCrop(s));
     },
   ],
