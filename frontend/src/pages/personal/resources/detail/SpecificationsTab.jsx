@@ -146,7 +146,7 @@ function OpenRequestNotice({ request, busy, onApply, onCancel }) {
  * 規格拉桿：標題列右側是可直接鍵入的數字框，下面是拉桿、刻度與「目前值」標記，
  * 最底下顯示目前值與相對於目前的變化量。
  * value／min／max／step 是拉桿的原始單位；數字框可用另一個單位（記憶體用 GB）。
- * 數字框在離開欄位時才定稿（夾範圍、對齊步進）再呼叫 onInput，編輯中不干涉。
+ * 數字框輸入中只要落在範圍內就即時呼叫 onInput（對齊步進），超出範圍等離開欄位才夾值。
  * 目前值不是數字（例如 LXC 沒設核心上限）時 current 給 null，由 changed 決定要不要顯示變化標籤。
  */
 export function SliderField({
