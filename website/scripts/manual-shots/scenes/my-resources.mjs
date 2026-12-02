@@ -161,7 +161,8 @@ export default {
       await startVnc(s);
       const dlg = s.page.getByRole("dialog");
       await s.shot(1, dlg.getByRole("button", { name: "Ctrl+Alt+Del" }));
-      await s.shot(2, dlg.locator("button[title]").filter({ has: s.page.locator("span", { hasText: /^fullscreen$/ }) }));
+      await s.shot(2, dlg.getByRole("button", { name: s.t("Paste text", "貼上文字") }));
+      await s.shot(3, dlg.locator("button[title]").filter({ has: s.page.locator("span", { hasText: /^fullscreen$/ }) }));
     },
     // s06 Use the container terminal
     async (s) => {
