@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import styles from "./ResourceDetailPage.module.scss";
 import MIcon from "../../../../components/MIcon";
@@ -11,6 +11,7 @@ import {
 } from "../../../../queries/resourceDetail";
 import { useResourceAuditLogsQuery } from "../../../../queries/auditLogs";
 import OverviewTab from "./OverviewTab";
+import ScreenTab from "./ScreenTab";
 import MonitoringTab from "./MonitoringTab";
 import SpecificationsTab from "./SpecificationsTab";
 import SnapshotsTab from "./SnapshotsTab";
@@ -21,9 +22,11 @@ import ResourceDetailGuideDemo from "./ResourceDetailGuideDemo";
 import PageHeader from "../../../../components/PageHeader/PageHeader";
 import Tabs from "../../../../components/Tabs/Tabs";
 
-/* sharedOnly=false 的分頁只有擁有者／管理員看得到；被分享的使用者只能看總覽、監控與進階設定裡的唯讀卡片 */
+/* sharedOnly=false 的分頁只有擁有者／管理員看得到；被分享的使用者只能看總覽、畫面、監控與進階設定裡的唯讀卡片
+   （被分享的人可以用主控台，所以畫面分頁也給）。畫面分頁的圖示依機器類型換，見 tabIcon */
 const TABS = [
   { key: "overview",       labelKey: "ResourceDetailPage.tabOverview", icon: "info", sharedOnly: true },
+  { key: "screen",         labelKey: "ResourceDetailPage.tabScreen", icon: "desktop_windows", sharedOnly: true },
   { key: "monitoring",     labelKey: "ResourceDetailPage.tabMonitoring", icon: "monitor_heart", sharedOnly: true },
   { key: "specifications", labelKey: "ResourceDetailPage.tabSpecifications", icon: "tune", sharedOnly: false },
   { key: "snapshots",      labelKey: "ResourceDetailPage.tabSnapshots", icon: "photo_camera", sharedOnly: false },
@@ -59,7 +62,18 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
   const params = useParams();
   const isGuideDemo = params.vmid === "demo";
   const vmid = isGuideDemo ? 100 : Number.parseInt(params.vmid, 10);
-  const [tab, setTab] = useState("overview");
+  /* 目前的分頁寫在網址（?tab=…，總覽不寫）：重新整理或另開瀏覽器分頁會停在同一個分頁，
+     畫面分頁才有自己的網址。切分頁用 replace，上一頁仍然是回清單，不是倒退一個個分頁 */
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tab = searchParams.get("tab") ?? "overview";
+  const setTab = (key) => {
+    setSearchParams((current) => {
+      const next = new URLSearchParams(current);
+      if (key === "overview") next.delete("tab");
+      else next.set("tab", key);
+      return next;
+    }, { replace: true });
+  };
   /* 分頁列右側的工具槽：分頁元件把自己的控制項（時間範圍、快照按鈕）portal 進來，
      與分頁切換器同列；用 state 存節點，掛載完成後子元件才拿得到 portal 目標 */
   const [tabToolbar, setTabToolbar] = useState(null);
@@ -105,8 +119,12 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
     if (tabDef.key === "backups" && !backupAvailable) return false;
     return true;
   });
-  /* 目前分頁被藏起來時（例如停在快照分頁、重新查詢後變成不可用）退回總覽 */
+  /* 目前分頁被藏起來時（例如停在快照分頁、重新查詢後變成不可用）、或網址寫了不存在的分頁，退回總覽 */
   const activeTab = visibleTabs.some((tabDef) => tabDef.key === tab) ? tab : "overview";
+  /* 畫面分頁：容器（LXC）是終端機，其餘是遠端桌面 */
+  const tabIcon = (tabDef) => (
+    tabDef.key === "screen" && detailQuery.data?.type === "lxc" ? "terminal" : tabDef.icon
+  );
   /* 進階設定的憑證卡「到總覽查看密碼」：切回總覽並捲到頂（正式頁與導覽示範頁共用） */
   const showOverview = () => {
     setTab("overview");
@@ -157,7 +175,7 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
           options={visibleTabs.map((tabDef) => ({
             value: tabDef.key,
             label: t(tabDef.labelKey),
-            icon: tabDef.icon,
+            icon: tabIcon(tabDef),
             badge: tabDef.key === "auditLogs" ? auditCount ?? undefined : undefined,
             buttonProps: { "data-guide-tab": `resource-${tabDef.key}` },
           }))}
@@ -174,6 +192,7 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
         {isGuideDemo ? <ResourceDetailGuideDemo tab={activeTab} toolbar={tabToolbar} onShowOverview={showOverview} /> : (
           <>
             {activeTab === "overview"       && <OverviewTab vmid={vmid} access={access} />}
+            {activeTab === "screen"         && <ScreenTab vmid={vmid} />}
             {activeTab === "monitoring"     && <MonitoringTab vmid={vmid} toolbar={tabToolbar} />}
             {activeTab === "specifications" && <SpecificationsTab vmid={vmid} />}
             {activeTab === "snapshots"      && (

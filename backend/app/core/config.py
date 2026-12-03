@@ -103,6 +103,14 @@ class Settings(BaseSettings):
     # 虛擬教室：上游 PVE vncwebsocket 連線與握手的逾時（秒）
     CLASSROOM_UPSTREAM_TIMEOUT_SECONDS: float = 10.0
 
+    # LXC 終端機：最後一個瀏覽器離開後，後端替那台機器保留終端連線的秒數；
+    # 期間重新打開會接回原畫面。0 表示不保留，關掉視窗就斷線
+    TERMINAL_SESSION_IDLE_SECONDS: float = 900.0
+    # LXC 終端機：每台機器保留多少位元組的輸出，重新接上時重播
+    TERMINAL_REPLAY_BUFFER_BYTES: int = 262144
+    # LXC 終端機：沒有瀏覽器接著的保留連線上限，超過就先收最久沒人接的那個
+    TERMINAL_MAX_DETACHED_SESSIONS: int = 100
+
     BACKEND_CORS_ORIGINS: Annotated[
         list[AnyUrl] | str, BeforeValidator(parse_cors)
     ] = []

@@ -456,6 +456,8 @@ export default function JobsProvider({ children }) {
         className: "toast-stacked",
         description: t("JobsProvider.desktopPromptDescription"),
         duration: Infinity,
+        /* 這一則要使用者明確選「允許」或「稍後再說」，不放右上角的關閉鈕 */
+        closeButton: false,
         action: {
           label: t("JobsProvider.desktopPromptAllow"),
           onClick: () => {

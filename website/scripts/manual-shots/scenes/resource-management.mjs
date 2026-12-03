@@ -15,7 +15,7 @@ const cell = (s, name, i) => row(s, name).locator("td").nth(i);
 const badge = (s, name) => cell(s, name, 4).locator("span").first();
 const menuBtn = (s, name) => row(s, name).getByRole("button", { name: s.t("Power Control", "電源控制") });
 const menu = (s) => s.page.locator('[data-guide="resource-power-menu"]');
-const menuItem = (s, en, zh) => menu(s).getByRole("button", { name: s.t(en, zh), exact: true });
+const menuItem = (s, en, zh) => menu(s).getByRole("menuitem", { name: s.t(en, zh), exact: true });
 const group = (s, title) => s.page.locator('tr[data-guide="resource-mgmt-env-group"]', { hasText: title }).first();
 const search = (s) => s.page.getByRole("textbox", { name: s.t("Search name, VMID, IP or owner", "搜尋名稱、VMID、IP 或擁有者") });
 const statusGroup = (s) => s.page.getByRole("group", { name: s.t("Filter by status", "依狀態篩選") });
@@ -63,6 +63,8 @@ function base(m) {
 async function start(s, { collapse = true } = {}) {
   await s.page.setViewportSize({ width: 1880, height: 900 });
   await s.go("/resource-mgmt", { wait: 800 });
+  // The floating AI assistant button sits over the power menus at the bottom right.
+  await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
   if (collapse) {
     const open = s.page.locator('tr[data-guide="resource-mgmt-env-group"] button[aria-expanded="true"]');
     for (let i = 0; i < 5 && (await open.count()) > 0; i++) await open.first().click();
@@ -125,6 +127,10 @@ export default {
     // s04 Open a machine's console
     async (s) => {
       await start(s);
+      // English rows are taller: thesis-gpu (step 3) would fall below the frame without scrolling.
+      await row(s, "thesis-gpu").evaluate((el) => el.scrollIntoView({ block: "center" }));
+      await s.settle(300);
+      await park(s);
       await frame(s);
       await s.shot(1, badge(s, "jupyter-ml-lab"), CS);
       await s.shot(2, row(s, "jupyter-ml-lab").getByRole("button", { name: s.t("Terminal", "終端機") }), CS);
@@ -211,11 +217,12 @@ export default {
     async (s) => {
       await start(s);
       await frame(s);
-      await s.shot(1, cell(s, "ubuntu-desktop", 3), band(400));
+      // Down to the end of the row (English rows are taller than a fixed band).
+      await s.shot(1, cell(s, "ubuntu-desktop", 3), await downTo(s, row(s, "ubuntu-desktop")));
       await s.click(cell(s, "ubuntu-desktop", 3), { wait: 1500 });
       await frame(s);
       const hero = await downTo(s, s.page.locator("section").first());
-      await s.shot(2, s.page.locator('[data-guide="resource-detail-tabs"] [role="group"]'), hero);
+      await s.shot(2, s.page.locator('[data-guide="resource-detail-tabs"] [role="tablist"]'), hero);
       await s.shot(3, s.page.getByRole("button", { name: s.t("Back to list", "返回列表") }).first(), hero);
     },
     // s10 Create a machine

@@ -58,6 +58,7 @@ The applicant sees the request as rejected, with your notes, in their **Request 
 ## Limits and behaviour to know
 
 - A review cannot be changed. Once a request is approved or rejected, the **Actions** column shows its review notes (or "—") instead of buttons.
+- To decide several pending requests at once, tick them in the left column and click **Approve** or **Reject** in the selection bar. The dialog lists the ticked requests, and the review notes you type there are saved on every one of them. Requests that fail stay ticked, with the reason shown on their row.
 - You cannot change the validity period or the rate limit during review. The key gets the period the applicant chose.
 - Approval is refused when the requested period is no longer allowed for the applicant's current role, for example a request for a key that never expires from someone who is now a student. Reject it and ask them to request a period they are allowed.
 - Approval fails if the public AI API URL is not set. Configure it first, then approve again.

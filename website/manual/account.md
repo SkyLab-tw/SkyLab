@@ -1,6 +1,6 @@
 # Account Settings
 
-Manage your own SkyLab account: name, email and avatar, your sign-in password, two-factor authentication, deleting the account, the look of the interface, and version and license information. Sidebar: click your name at the bottom of the sidebar → **User Settings**. Path: `/account`.
+Manage your own SkyLab account: name, email and avatar, your sign-in password, two-factor authentication, deleting the account, the look of the interface, version and license information, and sending feedback to the administrators. Sidebar: click your name at the bottom of the sidebar → **User Settings**. Path: `/account`.
 
 ## Who can use it
 
@@ -133,6 +133,18 @@ Open the **About** tab:
 Include the version shown here when you report a problem.
 
 ![Check the version and licenses](/manual-shots/en/account/s12.webp)
+
+### Send feedback
+
+The **About** tab also has a **Feedback** card, for reporting a problem or suggesting an improvement without leaving SkyLab.
+
+1. Choose a type: **Bug report**, **Suggestion** or **Other**.
+2. Describe what happened or what you would like: which page, what you did, and what you expected instead. Write at least 5 characters; the limit is 2,000.
+3. Click **Send feedback**. "Thanks, your feedback has been received!" confirms it. The text box is cleared and the type stays selected, so you can send another one.
+
+Only administrators can read what you send, and no GitHub account is needed. The version you are using is attached automatically. If you leave the page with text you have not sent, SkyLab asks before discarding it.
+
+![Send feedback (numbers match the steps above)](/manual-shots/en/account/s13.webp)
 
 ## Fields and options
 

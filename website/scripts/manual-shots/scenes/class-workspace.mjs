@@ -183,7 +183,8 @@ export default {
       await s.page.evaluate(() => window.scrollTo(0, 260));
       const o = { crop: MAIN, scroll: false };
       await s.shot(1, s.page.locator(cls("liveBadge")), o);
-      await s.shot(2, [s.page.locator(cls("machineTabs")), s.page.locator(cls("metricSwitch"))], o);
+      // The machine tabs became a shared SegmentedControl (.machineSwitch), like the CPU/RAM switch.
+      await s.shot(2, [s.page.locator(cls("machineSwitch")), s.page.locator(cls("metricSwitch"))], o);
       await s.shot(3, s.page.locator(`${cls("heatmapSummary")} dl`), o);
       await s.shot(4, s.page.locator('[data-guide="class-progress-tiles"]'), o);
       await s.shot(5, s.page.locator('[data-guide="class-progress-attention"]'), o);
@@ -204,7 +205,7 @@ export default {
       await s.shot(2, btn(s, "Take control", "接管", d), { newFrame: true, crop: "viewport" });
       await s.shot(4, d.getByRole("button", { name: s.t("Close", "關閉") }), { crop: "viewport" });
       await s.click(d.getByRole("button", { name: s.t("Close", "關閉") }), { wait: 600 });
-      await s.click(s.page.locator(`${cls("machineTabs")} button`).nth(1), { wait: 800 });
+      await s.click(s.page.locator(`${cls("machineSwitch")} button`).nth(1), { wait: 800 });
       await s.click(tiles.nth(4), { wait: 1500 });
       // The terminal fills the screen; its output is in the top part, so frame that.
       const term = dialog(s);

@@ -4,8 +4,7 @@
  * UserGuide 掛載時把自己註冊進來；沒掛（登入頁、單獨渲染助手的測試）時，所有命令都安靜地不做事。
  * 用模組層級的註冊表而不是 window 事件，是因為其中一支要有回傳值（目前頁面指得到哪些步驟）。
  *
- * 命令的形狀：
- *   { type: "tour" }                             目前頁面的完整導覽
+ * 命令的形狀（完整導覽不走這裡：頁首的 ? 與助手面板的「頁面導覽」用 USER_GUIDE_START_EVENT）：
  *   { type: "spot", stepId }                     只對目前頁面導覽的某一步打光
  *   { type: "spot", selector, title, text }      對任意錨點打光，標題與說明由呼叫端提供
  */
@@ -37,10 +36,6 @@ export function listGuideSteps() {
 /** 立刻執行一個命令；沒有 UserGuide 或命令無效時回 false。 */
 export function executeGuideCommand(command) {
   if (!api || !command) return false;
-  if (command.type === "tour") {
-    api.tour();
-    return true;
-  }
   if (command.type === "spot") {
     return command.selector
       ? api.spotSelector({ selector: command.selector, title: command.title, text: command.text })

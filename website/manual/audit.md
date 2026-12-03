@@ -33,7 +33,7 @@ If the summary cannot be loaded, the row is hidden instead of showing old number
 1. The table lists records newest first, 50 per page, with **Time**, **User**, **Action**, **Details**, **VMID** and **IP**.
 2. Actions the platform runs on its own, such as scheduled jobs, show **System** as the user.
 3. Long **Details** are cut off; hover over the cell to read the full text.
-4. Use **Previous** and **Next** below the table to page through. The line next to them shows the total count and the current page.
+4. Below the table, click a page number or the arrows (**Previous page**, **Next page**) to page through; the current page is highlighted. With many pages you can also type a number into **Go to page** and press Enter. The total count is shown on the left.
 
 ![Read the records (numbers match the steps above)](/manual-shots/en/audit/s03.webp)
 

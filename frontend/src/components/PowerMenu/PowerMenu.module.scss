@@ -7,7 +7,7 @@
    （隨介面風格與主題色變，白底／黑底風格是實色）。 */
 .powerMenu {
   position: fixed;
-  width: 240px; // 需與 hooks/anchoredMenuPosition.js 的 MENU_WIDTH 一致
+  width: 256px; // 需與 hooks/anchoredMenuPosition.js 的 MENU_WIDTH 一致
   border-radius: $radius-12;
   @include popover-glass;
   padding: $spacing-8 0;

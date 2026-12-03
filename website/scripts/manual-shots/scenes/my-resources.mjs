@@ -7,9 +7,48 @@ import {
 
 const row = (s, name) => s.page.locator("tbody tr", { hasText: name }).first();
 const cell = (s, name, i) => row(s, name).locator("td").nth(i);
+// The table folds columns into others by its width (at 1440 px: Environment and Node go under
+// the name, Expiry Date under the status), so a cell is found by its column header.
+const COLS = {
+  name: ["Name", "名稱"], kind: ["Source", "來源"], env: ["Environment / OS", "環境／系統"], status: ["Status", "狀態"],
+  ip: ["IP Address", "IP 位址"], expiry: ["Expiry Date", "到期日"], node: ["Node", "節點"], actions: ["Actions", "操作"],
+};
+async function col(s, name, key) {
+  const label = s.t(...COLS[key]);
+  const i = await s.page.locator("table").first().locator("thead th")
+    .evaluateAll((ths, l) => ths.findIndex((th) => th.textContent.trim() === l), label);
+  if (i < 0) throw new Error(`no column "${label}"`);
+  return cell(s, name, i);
+}
+const statusBadge = async (s, name) => (await col(s, name, "status")).locator("span").first();
+// The box of `text` inside the element, for one part of a line such as "Virtual Machine (VM) · pve-02";
+// without `text`, the box of the element's content (block elements are as wide as their cell).
+const textPart = (loc, text = null) => ({
+  scrollIntoViewIfNeeded: () => loc.scrollIntoViewIfNeeded(),
+  evaluateHandle: (fn) => loc.evaluateHandle(fn),
+  boundingBox: () => loc.evaluate((el, t) => {
+    const r = document.createRange();
+    if (t === null) r.selectNodeContents(el);
+    else {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let found = false;
+      for (let n = walker.nextNode(); n && !found; n = walker.nextNode()) {
+        const i = n.data.indexOf(t);
+        if (i < 0) continue;
+        r.setStart(n, i);
+        r.setEnd(n, i + t.length);
+        found = true;
+      }
+      if (!found) return null;
+    }
+    const b = r.getBoundingClientRect();
+    return { x: b.x, y: b.y, width: b.width, height: b.height };
+  }, text),
+  toString: () => `${loc} text "${text ?? "(all)"}"`,
+});
 const moreBtn = (s, name) => row(s, name).getByRole("button", { name: s.t("More actions", "更多操作") });
 const powerMenu = (s) => s.page.locator('[data-guide="resource-power-menu"]');
-const menuItem = (s, en, zh) => powerMenu(s).getByRole("button", { name: s.t(en, zh), exact: true });
+const menuItem = (s, en, zh) => powerMenu(s).getByRole("menuitem", { name: s.t(en, zh), exact: true });
 const confirmDialog = (s) => s.page.getByRole("alertdialog");
 const confirmBtn = (s) => confirmDialog(s).getByRole("button").last();
 
@@ -47,8 +86,16 @@ const inView = (s, loc, dx = 0) => ({
 // The page header (title and buttons) and the quota card under it.
 const headerCrop = async (s) => ({ scroll: false, crop: await area([s.page.locator("h1").first(), s.page.getByRole("button", { name: s.t("Request Resource", "申請資源") }), s.page.locator('[data-guide="resource-quota"]')], 24) });
 
-async function openList(s) {
+// The floating AI assistant button sits over the bottom-right of long tables.
+const hideFab = (s) => s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
+
+async function goList(s) {
   await s.go("/my-resources", { wait: 700 });
+  await hideFab(s);
+}
+
+async function openList(s) {
+  await goList(s);
   await row(s, "ubuntu-desktop").waitFor().catch(() => {});
 }
 
@@ -121,17 +168,21 @@ export default {
     // s02 Read the machine list
     async (s) => {
       await openList(s);
+      // Environment / OS, Node and Expiry Date are folded into the name and status cells at this
+      // width (the manual says so); the marks are spread over the rows so they do not overlap.
       const n = "ubuntu-desktop";
-      await s.shot(1, inView(s, cell(s, n, 0), 6), T(s));
-      await s.shot(2, cell(s, n, 1).locator("span").first(), T(s));
-      await s.shot(3, inView(s, cell(s, n, 2), 6), T(s));
-      await s.shot(4, cell(s, n, 3).locator("span").first(), T(s));
-      await s.shot(5, inView(s, cell(s, n, 4), 6), T(s));
-      // The expiry column is cut off at the right edge until the table scrolls.
-      await scrollTable(s, "right");
-      await s.shot(6, [cell(s, n, 5), cell(s, "jupyter-ml-lab", 5), cell(s, "win11-office", 5)].map((c) => inView(s, c, 6)), T(s));
-      await s.shot(7, inView(s, cell(s, n, 6), 6), T(s));
-      await s.shot(8, inView(s, cell(s, n, 7), 6), T(s));
+      const name = await col(s, n, "name");
+      await s.shot(1, [textPart(name.locator("strong")), textPart(name.locator("small").first(), s.t("Virtual Machine (VM)", "虛擬機 (VM)"))], T(s));
+      await s.shot(2, (await col(s, n, "kind")).locator("span").first(), T(s));
+      await s.shot(3, textPart((await col(s, "mysql-team-db", "name")).locator("small").nth(1)), T(s));
+      await s.shot(4, await statusBadge(s, n), T(s));
+      const ip = await col(s, n, "ip");
+      await s.shot(5, [ip.locator("span").first(), ip.locator("a").first()], T(s));
+      const expiry = async (r) => textPart((await col(s, r, "status")).locator('[class*="_foldedLine_"]'));
+      await s.shot(6, [await expiry("flask-blog-lab"), await expiry("jupyter-ml-lab"), await expiry("win11-office")], T(s));
+      await s.shot(7, textPart((await col(s, "flask-blog-lab", "name")).locator("small").first(), "pve-03"), T(s));
+      const actions = await col(s, n, "actions");
+      await s.shot(8, [actions.getByRole("button", { name: s.t("Console", "控制台") }), actions.getByRole("button", { name: s.t("More actions", "更多操作") })], T(s));
     },
     // s03 Open a machine's detail page
     async (s) => {
@@ -147,7 +198,7 @@ export default {
         s.m.ws = (p, ws) => { if (p.startsWith("/ws/terminal/")) termServer(ws); };
         await openList(s);
         await scrollTable(s, "right");
-        await s.shot(1, [cell(s, "flask-blog-lab", 3).locator("span").first(), cell(s, "ubuntu-desktop", 3).locator("span").first()], T(s));
+        await s.shot(1, [await statusBadge(s, "flask-blog-lab"), await statusBadge(s, "ubuntu-desktop")], T(s));
         await s.shot(2, [
           row(s, "flask-blog-lab").getByRole("button", { name: s.t("Terminal", "終端機") }),
           row(s, "ubuntu-desktop").getByRole("button", { name: s.t("Console", "控制台") }),
@@ -202,7 +253,7 @@ export default {
       await s.shot(2, powerMenu(s), T(s));
       await s.click(menuItem(s, "Reboot", "重新啟動"), { wait: 600 });
       await s.page.mouse.move(700, 880);
-      await s.shot(3, cell(s, "flask-blog-lab", 3).locator("span").first(), T(s, { newFrame: true }));
+      await s.shot(3, await statusBadge(s, "flask-blog-lab"), T(s, { newFrame: true }));
     },
     // s08 Delete a machine
     async (s) => {
@@ -223,7 +274,7 @@ export default {
       role: "teacher",
       mocks(m) { m.state.list = teacherMachines(m); },
       run: async (s) => {
-        await s.go("/my-resources", { wait: 700 });
+        await goList(s);
         await row(s, "k8s-demo-master").waitFor();
         await scrollTable(s, "right");
         await s.click(moreBtn(s, "k8s-demo-master"), { wait: 400 });
@@ -242,24 +293,27 @@ export default {
       mocks(m) { m.state.requests = creatingRequests(m); },
       run: async (s) => {
         await openList(s);
-        const badge = (n) => cell(s, n, 3).locator("span").first();
-        await s.shot(1, badge("react-todo-app"), T(s));
-        await s.shot(2, badge("redis-cache-lab"), T(s));
-        await s.shot(3, badge("spring-api-lab"), T(s));
-        await s.shot(4, badge("nodejs-chat"), T(s));
-        await s.shot(5, badge("kali-security-lab"), T(s));
+        await s.shot(1, await statusBadge(s, "react-todo-app"), T(s));
+        await s.shot(2, await statusBadge(s, "redis-cache-lab"), T(s));
+        await s.shot(3, await statusBadge(s, "spring-api-lab"), T(s));
+        await s.shot(4, await statusBadge(s, "nodejs-chat"), T(s));
+        await s.shot(5, await statusBadge(s, "kali-security-lab"), T(s));
       },
     },
     // s11 Retry or remove a machine that failed
     {
       mocks(m) { m.state.list = [...failedRows(m), ...studentMachines(m).slice(0, 2)]; },
       run: async (s) => {
-        await s.go("/my-resources", { wait: 700 });
+        await goList(s);
         await row(s, "postgres-lab").waitFor();
         await scrollTable(s, "right");
         await s.click(moreBtn(s, "postgres-lab"), { wait: 400 });
-        await s.shot(1, [cell(s, "postgres-lab", 3).locator("span").first(), menuItem(s, "Rebuild", "重建")], T(s));
-        await s.shot(2, [menuItem(s, "Delete", "刪除"), cell(s, "win-server-lab", 3).locator("span").first()], T(s));
+        await s.shot(1, [await statusBadge(s, "postgres-lab"), menuItem(s, "Rebuild", "重建")], T(s));
+        await s.shot(2, menuItem(s, "Delete", "刪除"), T(s));
+        // The machine that was created but could not start offers Restart instead.
+        await s.press("Escape", { wait: 300 });
+        await s.click(moreBtn(s, "win-server-lab"), { wait: 400 });
+        await s.shot(1, [await statusBadge(s, "win-server-lab"), menuItem(s, "Restart", "重新開機")], T(s, { newFrame: true }));
       },
     },
     // s12 Work with course and quick practice environments
@@ -269,12 +323,14 @@ export default {
         m.state.sessions = [quickSession(m)];
       },
       run: async (s) => {
-        await s.go("/my-resources", { wait: 700 });
+        await goList(s);
         const qp = s.t("Docker Compose practice", "Docker Compose 練習");
         await row(s, qp).waitFor();
         const grp = row(s, qp);
-        await s.shot(1, [grp.locator("td").nth(0), grp.locator("td").nth(2)], T(s));
-        await s.shot(2, grp.locator("td").nth(4), T(s));
+        // The environment type is folded under the group name at this width.
+        const groupName = await col(s, qp, "name");
+        await s.shot(1, [groupName.locator("button").first(), textPart(groupName.locator("strong").locator("xpath=ancestor::div[1]"))], T(s));
+        await s.shot(2, textPart(await col(s, qp, "ip")), T(s));
         await scrollTable(s, "right");
         const menuBtn = grp.getByRole("button", { name: s.t("Group power", "整組電源") });
         await s.click(menuBtn, { wait: 400 });

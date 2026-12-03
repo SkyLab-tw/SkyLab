@@ -1463,6 +1463,23 @@ button.heatAttentionChip {
   background: color-mix(in srgb, var(--color-primary) 7%, var(--color-surface));
   font-size: $font-size-12;
   line-height: 1.5;
+
+  /* 說明後面帶按鈕的那一種（草稿同步失敗的「重試」）：說明撐滿、按鈕靠右並垂直置中，
+     否則按鈕緊貼在句尾、像是句子的一部分 */
+  &:has(> button) {
+    align-items: center;
+
+    /* 圖示（MIcon）也是 span，只挑說明那一個 */
+    > span:not([aria-hidden]) {
+      flex: 1;
+      min-width: 0;
+    }
+
+    > button {
+      flex: none;
+      margin-left: $spacing-8;
+    }
+  }
 }
 
 .lockedFeature {

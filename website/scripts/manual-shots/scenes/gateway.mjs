@@ -192,10 +192,12 @@ export default {
     // s01 Connect to the Gateway over SSH
     async (s) => {
       await s.go("/gateway", { wait: 800 });
-      await s.shot(1, tab(s, "connection"), { crop: { x: 340, y: 0, width: 1100, height: 490 } });
-      await s.shot(2, [field(s, "Host / IP", "Host / IP"), field(s, "SSH Port", "SSH Port"), field(s, "SSH User", "SSH 使用者"), btn(s, "Save Settings", "儲存設定")], { crop: { x: 340, y: 0, width: 1100, height: 490 } });
-      await s.shot(3, [btn(s, "Regenerate Keypair", "重新產生 Keypair"), s.page.locator("pre").first()], { crop: { x: 340, y: 0, width: 1100, height: 490 } });
-      await s.shot(4, btn(s, "Copy", "複製", true), { crop: { x: 340, y: 0, width: 1100, height: 490 } });
+      // Down to the end of the public key card, so the outlined key box is not cut off.
+      const keyTop = await topTo(s, card(s, "SSH Public Key", "SSH 公鑰"));
+      await s.shot(1, tab(s, "connection"), keyTop);
+      await s.shot(2, [field(s, "Host / IP", "Host / IP"), field(s, "SSH Port", "SSH Port"), field(s, "SSH User", "SSH 使用者"), btn(s, "Save Settings", "儲存設定")], keyTop);
+      await s.shot(3, [btn(s, "Regenerate Keypair", "重新產生 Keypair"), s.page.locator("pre").first()], keyTop);
+      await s.shot(4, btn(s, "Copy", "複製", true), keyTop);
       await toastBelow(s, card(s, "SSH Connection Settings", "SSH 連線設定"));
       await btn(s, "Test Connection", "測試連線").click();
       const t = await toastOf(s);
@@ -257,7 +259,9 @@ export default {
       await s.settle(600);
       await removeToasts(s);
       const st = card(s, "Certificate on the Gateway", "Gateway 上的憑證");
-      await s.shot(4, [st.locator("dl"), st.locator('[class*="_successNote_"], [class*="_warningNote_"]').first()], await topTo(s, st));
+      // Its own frame in both languages: in Chinese the saved screen differs too little from the form
+      // to split on its own, and the merged frame showed the form already saved.
+      await s.shot(4, [st.locator("dl"), st.locator('[class*="_successNote_"], [class*="_warningNote_"]').first()], { ...(await topTo(s, st)), newFrame: true });
     },
     // s05 Serve the platform through the Gateway (platform entry)
     async (s) => {
@@ -293,29 +297,36 @@ export default {
     },
     // s06 Manage nginx and edit its main configuration
     async (s) => {
+      // Tall enough that the logs card fits without scrolling.
+      await tall(s, 1240);
       await s.go("/gateway", { wait: 800 });
       const t = tab(s, "nginx");
       await s.click(t, { wait: 2500 });
       await s.page.locator(".monaco-editor").first().waitFor({ timeout: 20000 });
       await s.settle(800);
       const head = s.page.locator('[class*="_areaStatus_"]').first();
-      await s.shot(1, t, C(s));
-      await s.shot(2, [head.locator('[class*="_badge_"]').first(), head.locator('[class*="_cardHeadActions_"]')], C(s));
-      // Type a change into the editor: raise worker_connections.
+      const logs = card(s, "Service Logs", "服務日誌");
+      // The editor grows with the window; keep its status bar ("● Unsaved") in the frame.
+      const top = await topTo(s, s.page.locator('[class*="_areaEditor_"]').first(), 24);
+      await s.shot(1, t, top);
+      await s.shot(2, [head.locator('[class*="_badge_"]').first(), head.locator('[class*="_cardHeadActions_"]')], top);
+      // Type a change into the editor: a comment at the end of the file. A small delay per key keeps
+      // Monaco's suggestion widget from swallowing characters.
       await s.page.locator(".monaco-editor .view-lines").first().click({ position: { x: 300, y: 8 } });
       await s.page.keyboard.press("Control+End");
-      await s.page.keyboard.type("\n# Allow larger uploads for the course file share\n");
+      await s.page.keyboard.type("\n# Allow larger uploads for the course file share\n", { delay: 20 });
       await s.settle(500);
       const editor = s.page.locator('[class*="_areaEditor_"]').first();
-      await s.shot(3, [btn(s, "Write Config", "寫入設定檔"), editor.getByText(s.t("● Unsaved", "● 未寫入"))], C(s));
-      await s.shot(4, head.getByRole("button", { name: "Reload" }), C(s));
-      const logs = card(s, "Service Logs", "服務日誌");
-      await logs.scrollIntoViewIfNeeded();
-      await s.shot(5, logs.locator("pre"), { ...C(s), scroll: false });
+      await s.shot(3, [btn(s, "Write Config", "寫入設定檔"), editor.getByText(s.t("● Unsaved", "● 未寫入"))], { ...top, scroll: false });
+      await s.shot(4, head.getByRole("button", { name: s.t("Reload", "重新載入"), exact: true }), { ...top, scroll: false });
+      await s.shot(5, logs.locator("pre"), { ...top, scroll: false });
     },
     // s07 Check the WireGuard VPN
     async (s) => {
-      await tall(s, 1400);
+      // Wider than usual: at 1440 px the English tab bar has no room for "WireGuard VPN" and
+      // folds it into a "More" menu.
+      const width = 1640;
+      await s.page.setViewportSize({ width, height: 1400 });
       await s.go("/gateway", { wait: 800 });
       const t = tab(s, "wireguard");
       await s.click(t, { wait: 1200 });
@@ -323,6 +334,7 @@ export default {
       const logs = card(s, "Service Logs", "服務日誌");
       // Down to the logs card: the window is tall enough that nothing scrolls.
       const top = await topTo(s, logs);
+      top.crop.width = width - top.crop.x;
       await s.shot(1, t, top);
       await s.shot(2, [head.locator('[class*="_badge_"]').first(), head.locator('[class*="_cardHeadActions_"]')], top);
       await s.shot(3, [s.page.locator('[class*="_wireguardMetrics_"]'), s.page.locator('[class*="_warningNote_"]').first()], top);

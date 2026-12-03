@@ -15,7 +15,7 @@ Administrators only. The sidebar item is hidden for teachers and students, and t
 
 ### Find a machine
 
-1. Use the status switch above the table: **All**, **Running** or **Stopped**. The badge on each option counts all machines and ignores the search.
+1. Use the status switch above the table: **All**, **Provisioning** (approved, machine still being created), **Running** or **Stopped**. The badge on each option counts all machines and ignores the search.
 2. Type in the search box (**Search name, VMID, IP or owner**). Separate several words with spaces: every word must match. For example, an owner's name followed by the start of an IP address narrows the list to that owner's machine on that subnet. The owner's email also matches.
 3. If nothing matches, the page shows **No machines match the filters**. Click the button under it to clear the search or the status filter.
 
@@ -97,7 +97,7 @@ Machines that belong to a course teaching environment or a quick practice enviro
 ### Open a machine's detail page
 
 1. Click anywhere on a machine row other than its buttons and checkbox. Machines inside an environment group open the same way.
-2. The detail page opens at `/resource-mgmt/<vmid>` with the same tabs the owner sees (**Overview**, **Monitoring**, **Specifications**, **Snapshots** or **Backups** depending on whether the machine supports snapshots, **Audit Log**, **Advanced Settings**). See [Resource Detail](/manual/resource-detail) for each tab.
+2. The detail page opens at `/resource-mgmt/<vmid>` with the same tabs the owner sees (**Overview**, **Screen**, **Monitoring**, **Specifications**, **Snapshots** or **Backups** depending on whether the machine supports snapshots, **Audit Log**, **Advanced Settings**). See [Resource Detail](/manual/resource-detail) for each tab.
 3. **Back to list** returns to Resource Management.
 
 What is different for an administrator on the detail page:

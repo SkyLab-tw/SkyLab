@@ -149,7 +149,8 @@ export default {
         await s.shot(2, [tab(s, "keys"), row(s, name).locator("td").nth(0), badge(row(s, name))], { crop: MAIN(0, 450) });
         await s.click(tab(s, "records"), { wait: 500 });
         const rej = row(s, myRequests(s.m)[0].api_key_name);
-        await s.shot(3, [rej.locator("td").nth(2), rej.locator("td").nth(5)], { crop: MAIN(0, 620) });
+        // The table folds narrow columns away; the review comment is always the last column.
+        await s.shot(3, [rej.locator("td").nth(2), rej.locator("td").last()], { crop: MAIN(0, 620) });
       },
     },
     // s03 View and copy your key
@@ -182,8 +183,9 @@ export default {
       const groups = d.getByRole("group");
       await s.click(groups.nth(1).getByRole("button", { name: "Python" }), { wait: 1500 });
       await s.shot(4, [groups.nth(0), groups.nth(1), d.getByRole("button", { name: s.t("Copy code", "複製程式碼") })]);
-      const det = d.locator("details");
-      await s.click(det.locator("summary"), { wait: 500 });
+      // "Got an error?" is a collapsed Disclosure at the bottom of the dialog's scrolling body.
+      const det = d.locator('[class*="_docsErrors_"]');
+      await s.click(det.locator("button[aria-expanded]").first(), { wait: 700 });
       await s.shot(5, det);
     },
     // s05 Chat with a model in the browser
@@ -264,11 +266,13 @@ export default {
       const open = rows.nth(2).locator("xpath=..");
       await open.evaluate((el) => el.scrollIntoView({ block: "center" }));
       await s.shot(4, open, { crop: await between(s, s.page.getByText(s.t("Call Details", "細項紀錄"), { exact: true }), rows.nth(4).locator("xpath=.."), -16, 0), scroll: false });
-      const more = s.page.getByRole("button", { name: s.t("Load More", "載入更多") });
-      await more.scrollIntoViewIfNeeded();
+      // The shared pagination bar under the list (50 records per page).
+      const pager = s.page.locator('[data-guide="ai-usage-records"] nav').first();
+      await pager.scrollIntoViewIfNeeded();
       // The floating AI assistant button would sit in the corner of this crop.
-      await s.page.getByRole("button", { name: s.t("Open AI assistant", "開啟 AI 助手") }).evaluate((el) => { el.style.visibility = "hidden"; });
-      await s.shot(5, more, { crop: await between(s, rows.nth(15).locator("xpath=.."), more, -1, 20), scroll: false });
+      await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
+      const last = rows.nth(47).locator("xpath=..");
+      await s.shot(5, pager, { crop: await between(s, last, pager.locator("xpath=../../.."), -1, 20), scroll: false });
     },
   ],
 };

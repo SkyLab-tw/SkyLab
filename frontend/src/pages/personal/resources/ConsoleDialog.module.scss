@@ -135,7 +135,16 @@
   overflow: hidden;
 
   :global(.xterm) { height: 100%; }
-  :global(.xterm-viewport) { overflow-y: auto !important; }
+  /* 底色跟終端一致：格數比視窗小時（別人調的大小、或除不盡剩下的那幾 px）露出來的部分才不會是一塊純黑 */
+  :global(.xterm-viewport) { overflow-y: auto !important; background-color: #1e1e1e !important; }
+
+  /* 終端的格數是另一位正在看的人調的時候，畫面可能比這個視窗大：改成可以捲動，不把超出的行列切掉。
+     xterm 的隱藏輸入框是絕對定位在游標上，格數變小後會暫時留在畫面外，裁掉才不會撐出多餘的捲動範圍 */
+  &[data-shared-size] {
+    overflow: auto;
+
+    :global(.xterm-screen) { overflow: hidden; }
+  }
 }
 
 .terminalOverlay {

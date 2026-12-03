@@ -375,7 +375,7 @@
   "TemplatesPage.menuDelete": "テンプレートを削除",
   "TemplatesPage.pveMissingTitle": "PVE 側でこのテンプレートが見つかりません。手動で削除された可能性があります",
   "TemplatesPage.pveMissingLabel": "PVE に存在しません",
-  "TemplatesPage.passwordUnsettableLabel": "パスワードはプラットフォームから設定不可",
+  "TemplatesPage.passwordUnsettableLabel": "パスワード設定不可",
   "TemplatesPage.passwordUnsettableTitle": "このテンプレートには cloud-init がないため、作成したマシンはテンプレート内蔵のアカウントとパスワードをそのまま使います",
   "TemplatesPage.versionLabel": "v{{version}}",
   "TemplatesPage.moreActionsTitle": "その他の操作",

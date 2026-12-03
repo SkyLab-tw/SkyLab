@@ -7,6 +7,7 @@ const searchBox = (s) => s.page.getByPlaceholder(s.t("Search action details, IP.
 const selects = (s) => filters(s).locator("select");
 const startDate = (s) => s.page.getByLabel(s.t("Start date", "起始日期"));
 const endDate = (s) => s.page.getByLabel(s.t("End date", "結束日期"));
+const dateField = (input) => input.locator("xpath=.."); // the bordered box: field name + date input
 const table = (s) => s.page.locator('[data-guide="audit-table"]');
 const exportBtn = (s) => s.page.locator('[data-guide="audit-export"]');
 const confirmBox = (s) => s.page.getByRole("alertdialog");
@@ -42,7 +43,7 @@ export default {
       await endDate(s).evaluate((el) => el.blur());
       // With a date set, a Clear button wraps onto a second line of the filter bar.
       const fb = await filters(s).boundingBox();
-      await s.shot(2, [startDate(s), endDate(s), summary(s)], { crop: top(Math.round(fb.y + fb.height + 14)), scroll: false, newFrame: true });
+      await s.shot(2, [dateField(startDate(s)), dateField(endDate(s)), summary(s)], { crop: top(Math.round(fb.y + fb.height + 14)), scroll: false, newFrame: true });
     },
     // s02 Find specific records
     async (s) => {
@@ -50,7 +51,7 @@ export default {
       await s.fill(searchBox(s), "flask-blog-lab", { wait: 700 });
       await selects(s).nth(0).selectOption("snapshot_create");
       await s.settle(400);
-      await selects(s).nth(1).selectOption({ label: s.t("Alex Wang（11156001@ntub.edu.tw）", "王小明（11156001@ntub.edu.tw）") });
+      await selects(s).nth(1).selectOption({ label: s.t("Alex Wang (11156001@ntub.edu.tw)", "王小明（11156001@ntub.edu.tw）") });
       await s.settle(400);
       await s.fill(startDate(s), "2026-10-01", { wait: 400 });
       await s.fill(endDate(s), "2026-10-12", { wait: 500 });
@@ -60,7 +61,8 @@ export default {
       await s.shot(1, searchField(s), { crop, scroll: false });
       await s.shot(2, selects(s).nth(0), { crop, scroll: false });
       await s.shot(3, selects(s).nth(1), { crop, scroll: false });
-      await s.shot(4, [startDate(s), endDate(s)], { crop, scroll: false });
+      // Outline the whole field (name + date): an outline around the date alone runs through the field name.
+      await s.shot(4, [dateField(startDate(s)), dateField(endDate(s))], { crop, scroll: false });
       await s.shot(5, table(s), { crop, scroll: false });
       await s.shot(6, clear, { crop, scroll: false });
     },
@@ -93,7 +95,8 @@ export default {
       await s.page.evaluate(() => document.getElementById("__audit_tip")?.remove());
       // At the end of the page the floating AI button sits on the pager's outline; it has no part here.
       await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
-      const pager = s.page.getByRole("button", { name: s.t("Next", "下一頁") }).locator("xpath=../..");
+      // The whole pagination row: the total on the left, page numbers, arrows and "Go to page" on the right.
+      const pager = s.page.getByRole("button", { name: s.t("Next page", "下一頁") }).locator("xpath=../../..");
       await pager.evaluate((el) => el.scrollIntoView({ block: "center" }));
       await s.settle(200);
       await s.shot(4, pager, { crop: wide(await around([pager], 120)), scroll: false });
@@ -101,8 +104,11 @@ export default {
     // s04 Export to CSV
     async (s) => {
       await s.go("/audit");
-      await s.shot(1, filters(s), { crop: top(264), scroll: false });
-      await s.shot(2, exportBtn(s), { crop: top(264), scroll: false });
+      // Down to the bottom of the filter bar, which wraps onto a second line in English.
+      const fb = await filters(s).boundingBox();
+      const head = top(Math.round(fb.y + fb.height + 14));
+      await s.shot(1, filters(s), { crop: head, scroll: false });
+      await s.shot(2, exportBtn(s), { crop: head, scroll: false });
       await s.click(exportBtn(s), { wait: 500 });
       await s.shot(3, confirmBox(s).getByRole("button", { name: s.t("Export CSV", "匯出 CSV") }));
       await confirmBox(s).getByRole("button", { name: s.t("Export CSV", "匯出 CSV") }).click();

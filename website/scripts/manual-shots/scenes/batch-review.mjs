@@ -37,6 +37,12 @@ const LINUX = ["linux-lab", "linux-lab"];
 const NET = ["net-lab", "net-lab"];
 const PY = ["py-lab", "py-lab"];
 
+// The floating AI assistant button sits over the bottom-right corner of the detail panel.
+async function go(s) {
+  await s.go("/batch-review");
+  await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
+}
+
 async function open(s, text) {
   await s.click(row(s, text), { wait: 600 });
 }
@@ -50,7 +56,7 @@ export default {
   sections: [
     // s01 Pick a list
     async (s) => {
-      await s.go("/batch-review");
+      await go(s);
       await frame(s);
       await s.shot(1, [tab(s, "pending"), ...(await list(s).locator('[data-guide="batch-review-row"]').all())], band(400));
       await s.shot(5, tab(s, "approved").locator('[class*="_segmentBadge_"]'), band(400));
@@ -62,7 +68,7 @@ export default {
     },
     // s02 Find a batch
     async (s) => {
-      await s.go("/batch-review");
+      await go(s);
       const search = s.page.locator('[data-guide="batch-review-search"] input');
       await s.fill(search, s.t("Database", "資料庫"));
       await frame(s);
@@ -75,7 +81,7 @@ export default {
     },
     // s03 Look at a batch
     async (s) => {
-      await s.go("/batch-review");
+      await go(s);
       await s.click(tab(s, "approved"), { wait: 600 });
       await open(s, s.t(...LINUX));
       await frame(s);
@@ -84,7 +90,7 @@ export default {
     },
     // s04 Preview a recurring schedule
     async (s) => {
-      await s.go("/batch-review");
+      await go(s);
       await open(s, s.t(...DB));
       const rec = box(s, "Recurring Schedule", "週期排程");
       await s.click(rec.getByRole("button"), { wait: 900 });
@@ -99,7 +105,7 @@ export default {
     },
     // s05 Approve a batch
     async (s) => {
-      await s.go("/batch-review");
+      await go(s);
       await open(s, s.t(...WEB));
       await s.fill(notes(s), s.t("Approved for the Web Programming final project, weeks 8 to 16.", "網頁程式設計期末專題（第 8 至 16 週）使用，核准。"));
       await frame(s);
@@ -120,7 +126,7 @@ export default {
     },
     // s06 Reject a batch
     async (s) => {
-      await s.go("/batch-review");
+      await go(s);
       await open(s, s.t(...DB));
       await s.fill(notes(s), s.t("Please move the sessions to the afternoon; the morning slots are full during the midterm exams.", "期中考週上午時段已滿，請改排下午時段後再送出。"));
       await frame(s);
@@ -140,7 +146,7 @@ export default {
     },
     // s07 Follow failures
     async (s) => {
-      await s.go("/batch-review");
+      await go(s);
       await s.click(tab(s, "approved"), { wait: 600 });
       await open(s, s.t(...NET));
       // First frame shows the sidebar too, for the Background Jobs entry (step 4).
@@ -157,7 +163,7 @@ export default {
     },
     // s08 Check a past decision
     async (s) => {
-      await s.go("/batch-review");
+      await go(s);
       await s.click(tab(s, "approved"), { wait: 600 });
       await open(s, s.t(...PY));
       const notesBox = box(s, "Review Notes", "審核備註");

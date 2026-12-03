@@ -81,6 +81,23 @@ test("mousedown on the backdrop closes, inside the card does not", async () => {
   expect(onClose).toHaveBeenCalledOnce();
 });
 
+test("backdropClose={false} ignores the backdrop and keeps focus where it is", async () => {
+  const onClose = vi.fn();
+  await render(<Modal bare layer="screen" backdropClose={false} aria-label="終端機" onClose={onClose}><input /></Modal>);
+
+  const onBackdrop = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+  await act(async () => { dialog().parentElement.dispatchEvent(onBackdrop); });
+
+  expect(onClose).not.toHaveBeenCalled();
+  /* 不擋預設行為的話，點旁邊會讓焦點離開終端機，要再點一次才能打字 */
+  expect(onBackdrop.defaultPrevented).toBe(true);
+
+  /* 對話框裡面的點擊不受影響（選字、點按鈕） */
+  const inside = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+  await act(async () => { document.querySelector("input").dispatchEvent(inside); });
+  expect(inside.defaultPrevented).toBe(false);
+});
+
 test("moves focus in, keeps autoFocus, and restores focus when closed", async () => {
   const trigger = document.createElement("button");
   document.body.appendChild(trigger);

@@ -1,4 +1,4 @@
-"""app.api.websocket.utils 的雙向轉發 pump、run_until_first_done 與 safe_close_websocket。"""
+"""app.api.websocket.utils 的上游轉發 pump、run_until_first_done 與 safe_close_websocket。"""
 
 from __future__ import annotations
 
@@ -149,65 +149,6 @@ async def test_upstream_unexpected_error_is_logged(
     assert any(
         "Error forwarding from Proxmox" in r.getMessage() for r in caplog.records
     )
-
-
-# ── pump_client_to_upstream ───────────────────────────────────────
-
-
-async def test_client_forwards_bytes_and_text_until_disconnect() -> None:
-    ws = FakeClientWs(
-        [
-            {"type": "websocket.receive", "bytes": b"\x02"},
-            {"type": "websocket.receive", "text": "cmd"},
-            {"type": "websocket.receive"},
-            {"type": "websocket.disconnect", "code": 1000},
-        ]
-    )
-    pve = FakePve()
-    disconnect = asyncio.Event()
-    await utils.pump_client_to_upstream(cast(WebSocket, ws), pve, disconnect)
-
-    assert pve.sent == [b"\x02", "cmd"]
-    assert disconnect.is_set()
-
-
-async def test_client_stops_when_disconnect_set_during_receive() -> None:
-    disconnect = asyncio.Event()
-
-    def upstream_closed() -> dict[str, Any]:
-        disconnect.set()
-        return {"type": "websocket.receive", "text": "late"}
-
-    ws = FakeClientWs([upstream_closed])
-    pve = FakePve()
-    await utils.pump_client_to_upstream(cast(WebSocket, ws), pve, disconnect)
-
-    assert pve.sent == []
-
-
-async def test_client_websocket_disconnect_is_normal(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    ws = FakeClientWs([WebSocketDisconnect(1001)])
-    disconnect = asyncio.Event()
-    with caplog.at_level(logging.ERROR, logger=utils.logger.name):
-        await utils.pump_client_to_upstream(cast(WebSocket, ws), FakePve(), disconnect)
-
-    assert disconnect.is_set()
-    assert not caplog.records
-
-
-async def test_client_forward_error_is_logged(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    ws = FakeClientWs([{"type": "websocket.receive", "text": "x"}])
-    pve = FakePve(send_error=RuntimeError("pipe"))
-    disconnect = asyncio.Event()
-    with caplog.at_level(logging.ERROR, logger=utils.logger.name):
-        await utils.pump_client_to_upstream(cast(WebSocket, ws), pve, disconnect)
-
-    assert disconnect.is_set()
-    assert any("Error forwarding to Proxmox" in r.getMessage() for r in caplog.records)
 
 
 # ── run_until_first_done ──────────────────────────────────────────

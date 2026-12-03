@@ -57,7 +57,7 @@ New calls with the key fail immediately and the key disappears from the user's A
 
 ### Page through a long list
 
-The list shows 50 keys per page, newest first. When there are more, use **Previous** and **Next** at the bottom; the text next to them shows the current page and the total.
+The list shows 50 keys per page, newest first. When there are more, use the page numbers or the arrows (**Previous page**, **Next page**) at the bottom to page through; the total is shown on the left.
 
 ![Page through a long list](/manual-shots/en/ai-api-keys/s06.webp)
 
@@ -70,7 +70,7 @@ The list shows 50 keys per page, newest first. When there are more, use **Previo
 | Purpose | The purpose written in the original request | |
 | Activity | Time of the most recent call | **Never used** if the key was never called |
 | Status | **Active**, **Disabled** or **Deleted** | Disabled covers expired and revoked keys |
-| Created | Date the key was issued | |
+| Created | Date the key was issued | When the window is not wide enough for every column, it is shown under **Activity** instead |
 | Actions | **Delete** | Only on active keys; other rows show "—" |
 
 ## Limits and behaviour to know

@@ -22,6 +22,8 @@ const approveBtn = (s) => decision(s).getByRole("button", { name: s.t("Approve",
 const rejectBtn = (s) => decision(s).getByRole("button", { name: s.t("Reject", "拒絕"), exact: true });
 const box = (s, en, zh) => detail(s).locator('[class*="_reasonBox_"]', { hasText: s.t(en, zh) }).first();
 const spec = (s, name, vmid) => s.t(`${name} (VMID ${vmid}) Spec Change`, `${name}（VMID ${vmid}）規格調整`);
+// An expiry date change has its own title.
+const ext = (s, name, vmid) => s.t(`${name} (VMID ${vmid}) Expiry Extension`, `${name}（VMID ${vmid}）延長到期日`);
 const rowExact = (s, title) => s.page.locator('[data-guide="request-review-row"]')
   .filter({ has: s.page.locator('[class*="_rowName_"]', { hasText: new RegExp(`^${title}$`) }) }).first();
 const band = (height) => ({ crop: { ...MAIN, height }, scroll: false });
@@ -33,6 +35,12 @@ const downTo = async (loc, pad = 16) => {
   return { crop: { ...MAIN, height: Math.min(b.y + b.height + pad, 900) - MAIN.y }, scroll: false };
 };
 const toastGone = (s) => s.page.locator("[data-sonner-toast]").first().waitFor({ state: "detached", timeout: 8000 }).catch(() => {});
+
+// The floating AI assistant button sits over the Reject button in the bottom-right corner.
+async function go(s) {
+  await s.go("/request-review");
+  await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
+}
 
 async function open(s, title) {
   await s.click(row(s, title), { wait: 600 });
@@ -47,7 +55,7 @@ export default {
   sections: [
     // s01 Pick a list
     async (s) => {
-      await s.go("/request-review");
+      await go(s);
       await frame(s);
       await s.shot(1, [tab(s, "pending"), list(s)], C);
       await s.shot(2, [tab(s, "approved"), tab(s, "rejected"), tab(s, "expired"), tab(s, "all")], C);
@@ -56,7 +64,7 @@ export default {
     },
     // s02 Find a request
     async (s) => {
-      await s.go("/request-review");
+      await go(s);
       const search = s.page.getByRole("textbox", { name: s.t("Search host, applicant or status", "搜尋主機、申請人或狀態") });
       await s.fill(search, s.t("Kevin", "陳冠宇"));
       await frame(s);
@@ -82,19 +90,23 @@ export default {
         ]);
       },
       run: async (s) => {
-        await s.go("/request-review");
+        await go(s);
         await open(s, "flask-blog-lab");
         await frame(s);
         await s.shot(1, [rowWrap(s, "flask-blog-lab"), detail(s).locator('[class*="_infoGrid_"]'), box(s, "Reason / Notes", "申請原因 / 備註")], C);
         await s.shot(2, detail(s).locator('[class*="_detailHeader_"]'), C);
         await open(s, "mysql-dbms-hw");
+        // The error box sits at the bottom of the panel's own scroll area: bring its text into view.
+        const err = detail(s).locator('[class*="_stateError_"]');
+        await err.evaluate((el) => el.scrollIntoView({ block: "center" }));
+        await s.page.waitForTimeout(300);
         await frame(s);
-        await s.shot(3, [detail(s).locator('[class*="_stateError_"]'), approveBtn(s)], CS);
+        await s.shot(3, [err, approveBtn(s)], CS);
       },
     },
     // s04 Approve a creation request
     async (s) => {
-      await s.go("/request-review");
+      await go(s);
       await open(s, "cuda-yolo-train");
       await s.fill(notes(s), s.t("GPU project for the smart-campus course; the H200 has a free slot for this window.", "智慧校園課程的 GPU 專題，這個時段 H200 還有空位。"));
       await frame(s);
@@ -109,7 +121,7 @@ export default {
     },
     // s05 Approve a spec change
     async (s) => {
-      await s.go("/request-review");
+      await go(s);
       const cpu = spec(s, "thesis-gpu", 10401);
       await open(s, cpu);
       await s.fill(notes(s), s.t("The thesis model needs 32 GB; Iris still has quota for it. Approved.", "論文模型需要 32 GB，配額還夠，核准。"));
@@ -123,7 +135,7 @@ export default {
       await frame(s);
       await s.shot(3, [rowWrap(s, cpu).locator('[class*="_rowProgress_"]'), box(s, "Apply Result", "套用結果")], CS);
       await s.click(tab(s, "pending"), { wait: 600 });
-      const expiry = spec(s, "ubuntu-desktop", 10231);
+      const expiry = ext(s, "ubuntu-desktop", 10231);
       await open(s, expiry);
       await frame(s);
       await s.shot(4, [rowWrap(s, expiry), info(s, "Spec / Summary", "規格 / 摘要")], await downTo(rowWrap(s, expiry)));
@@ -133,7 +145,7 @@ export default {
     },
     // s06 Reject one request
     async (s) => {
-      await s.go("/request-review");
+      await go(s);
       await open(s, "ubuntu-desktop-iris");
       await s.fill(notes(s), s.t("The Operating Systems labs use class machines; please use yours from Class Workspace.", "作業系統實習使用班級機器，請到班級工作區使用你的機器。"));
       await frame(s);
@@ -150,13 +162,13 @@ export default {
         ]);
       },
       run: async (s) => {
-        await s.go("/request-review");
-        const titles = ["flask-blog-lab", "cuda-yolo-train", spec(s, "ubuntu-desktop", 10231), "mysql-dbms-hw", "ubuntu-desktop-iris", spec(s, "old-web-lab", 10144)];
+        await go(s);
+        const titles = ["flask-blog-lab", "cuda-yolo-train", ext(s, "ubuntu-desktop", 10231), "mysql-dbms-hw", "ubuntu-desktop-iris", spec(s, "old-web-lab", 10144)];
         for (const t of titles) await s.click(rowWrap(s, t).locator('input[type="checkbox"]'), { wait: 150 });
         const bar = s.page.locator('[class*="_batchBar_"]');
         await frame(s);
         await s.shot(1, titles.map((t) => rowWrap(s, t).locator('[data-guide="request-review-row-select"]')), C);
-        await s.shot(2, bar.getByRole("button", { name: s.t("Reject", "拒絕") }), C);
+        await s.shot(2, [bar.getByRole("button", { name: s.t("Approve", "核准") }), bar.getByRole("button", { name: s.t("Reject", "拒絕") })], C);
         await s.click(bar.getByRole("button", { name: s.t("Reject", "拒絕") }), { wait: 600 });
         const dlg = s.page.getByRole("alertdialog");
         await s.fill(dlg.locator("textarea"), s.t("Applications for this semester are closed. Please submit again next semester.", "本學期申請已截止，請下學期再提出。"));
@@ -171,7 +183,7 @@ export default {
     },
     // s08 Check a past decision
     async (s) => {
-      await s.go("/request-review");
+      await go(s);
       await s.click(tab(s, "rejected"), { wait: 600 });
       await open(s, "minecraft-server");
       await frame(s);

@@ -375,14 +375,15 @@ export default function AuditPage() {
         </select>
 
         <select
-          className={styles.filterSelect}
+          className={`${styles.filterSelect} ${styles.filterSelectWide}`}
           value={filters.userId}
           onChange={(e) => setField("userId", e.target.value)}
         >
           <option value="">{t("AuditPage.allUsers")}</option>
           {userOptions.map((u) => (
             <option key={u.id} value={u.id}>
-              {u.full_name ? `${u.full_name}（${u.email}）` : u.email}
+              {/* 括號隨語系（中文、日文全形，英文半形） */}
+              {u.full_name ? t("AuditPage.userOption", { name: u.full_name, email: u.email }) : u.email}
             </option>
           ))}
         </select>

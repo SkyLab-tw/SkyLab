@@ -152,6 +152,9 @@ async function inView(s, loc) {
 
 const scrollTo = (s, y) => s.page.evaluate((y) => window.scrollTo(0, y), y);
 
+// The floating AI assistant button sits over the bottom right of the class machine panel.
+const hideFab = (s) => s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
+
 export default {
   page: "courses",
   role: "student",
@@ -192,6 +195,7 @@ export default {
     // s02 Read the course page
     async (s) => {
       await s.go(`/courses/${CLASS}`, { wait: 800 });
+      await hideFab(s);
       await s.shot(1, s.page.locator('[data-guide="home-tasks"]'));
       await s.shot(2, s.page.locator('[data-guide="home-current-course"]'));
       await s.shot(3, s.page.locator('[data-guide="home-start"]'));
@@ -226,6 +230,7 @@ export default {
     // s05 Enter a class machine
     async (s) => {
       await s.go(`/courses/${CLASS}`, { wait: 800 });
+      await hideFab(s);
       const panel = s.page.locator('[data-guide="home-start"]');
       await s.shot(1, await panel.locator('[class*="machineState"]').all(), { crop: panel });
       // Step 2: the stopped LXC is started, then its terminal opens.
@@ -256,8 +261,10 @@ export default {
       await s.page.evaluate(() => { window.setTimeout = window.__origSetTimeout; });
       await s.page.mouse.move(1300, 880);
       await s.page.waitForTimeout(700);
-      await s.shot(3, [s.page.locator("[data-sonner-toast]").first(), panel.locator('button[class*="machineLaunch"]').nth(2)], { scroll: false });
-      await s.shot(4, panel.locator('button[class*="iconBtn"]').first(), { scroll: false });
+      // The whole main area (right of the sidebar), so the task list is not cut off at the left.
+      const main = { crop: { x: 300, y: 0, width: 1140, height: 900 }, scroll: false };
+      await s.shot(3, [s.page.locator("[data-sonner-toast]").first(), panel.locator('button[class*="machineLaunch"]').nth(2)], main);
+      await s.shot(4, panel.locator('button[class*="iconBtn"]').first(), main);
       await s.page.goto("about:blank");
     },
     // s06 Open a week
@@ -281,9 +288,16 @@ export default {
       await s.settle(600);
       await scrollTo(s, 0);
       await s.settle(300);
+      // Steps 1-4 share the top of the page: scroll back up before each shot in case the page moved
+      // in between (a late layout change once split this screen into two frames).
+      const top = async () => { await scrollTo(s, 0); await s.page.waitForTimeout(150); };
+      await top();
       await s.shot(1, s.page.locator('[data-guide="course-week-teacher-reply"]'), { scroll: false });
+      await top();
       await s.shot(2, [cards.first().locator('[class*="feedbackTop"] > div'), cards.first().locator('[class*="checkpointMachine"]')], { scroll: false });
+      await top();
       await s.shot(3, cards.first().locator('[class*="feedbackStatus"]'), { scroll: false });
+      await top();
       await s.shot(4, cards.first().locator('[class*="feedbackBody"]'), { scroll: false });
       // Step 3: scroll down to see the statuses of the other checkpoints.
       await cards.nth(1).evaluate((el) => window.scrollBy(0, el.getBoundingClientRect().top - 12));

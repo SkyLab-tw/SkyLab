@@ -380,7 +380,7 @@
   "TemplatesPage.menuDelete": "Delete Template",
   "TemplatesPage.pveMissingTitle": "This template was not found on PVE; it may have been manually deleted",
   "TemplatesPage.pveMissingLabel": "Missing on PVE",
-  "TemplatesPage.passwordUnsettableLabel": "Password not settable by the platform",
+  "TemplatesPage.passwordUnsettableLabel": "Platform can't set password",
   "TemplatesPage.passwordUnsettableTitle": "This template has no cloud-init, so new machines keep the template's own account and password",
   "TemplatesPage.versionLabel": "v{{version}}",
   "TemplatesPage.moreActionsTitle": "More Actions",

@@ -1,8 +1,9 @@
 /* 錨點選單的共用定位計算（hooks/useAnchoredMenu 的核心，PowerMenu、PortInput 等選單共用）——
    抽成純函式方便單元測試，不碰 DOM */
 
-/** 預設選單寬度（PowerMenu）；需與 PowerMenu.module.scss 的 .powerMenu width 一致 */
-export const MENU_WIDTH = 240;
+/** 預設選單寬度（PowerMenu）；需與 PowerMenu.module.scss 的 .powerMenu width 一致。
+    兩欄各放「圖示＋文字」：240 時英文的 Shut down all 差幾 px 放不下、折成兩行 */
+export const MENU_WIDTH = 256;
 /** 選單與錨點按鈕的間距 */
 export const ANCHOR_GAP = 6;
 /** 與視窗邊緣的最小留白 */

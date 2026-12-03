@@ -19,7 +19,8 @@ export default {
       await s.go("/ai-api-keys");
       await s.shot(1, tabBtn(s, "Active", "啟用中"), { crop: TOP });
       await s.click(tabBtn(s, "Disabled", "已停用"), { wait: 500 });
-      await s.shot(2, [tabBtn(s, "Disabled", "已停用"), tabBtn(s, "All", "全部")], { crop: TOP });
+      // Three disabled rows instead of five active ones is under the same-screen threshold.
+      await s.shot(2, [tabBtn(s, "Disabled", "已停用"), tabBtn(s, "All", "全部")], { crop: TOP, newFrame: true });
       await s.fill(s.page.locator('[data-guide="ai-keys-admin-search"] input'), s.t("Thesis", "專題"), { wait: 700 });
       await s.shot(3, [statusGroup(s), s.page.locator('[data-guide="ai-keys-admin-search"] input')], { crop: TOP, newFrame: true });
     },
@@ -35,7 +36,9 @@ export default {
       await s.click(pop.getByLabel(s.t("Last 30 days", "30 天內")), { wait: 600 });
       const pb = await pop.boundingBox();
       const crop = { x: 0, y: 0, width: 1440, height: Math.round(pb.y + pb.height + 24) };
-      await s.shot(2, pop.locator("fieldset").nth(0), { crop });
+      // The open panel is under the same-screen threshold; keep the closed button in its own frame
+      // so badges 1 and 4 do not sit on top of each other.
+      await s.shot(2, pop.locator("fieldset").nth(0), { crop, newFrame: true });
       await s.shot(3, pop.locator("fieldset").nth(1), { crop });
       await s.shot(4, btn, { crop });
       await s.shot(5, pop.getByRole("button", { name: s.t("Clear filters", "清除篩選") }), { crop });
@@ -71,9 +74,10 @@ export default {
         await s.go("/ai-api-keys");
         // The floating AI assistant button sits on top of the Next button.
         await s.page.getByRole("button", { name: s.t("Open AI assistant", "開啟 AI 助手") }).evaluate((el) => { el.style.visibility = "hidden"; });
-        const next = s.page.getByRole("button", { name: s.t("Next", "下一頁") });
+        const next = s.page.getByRole("button", { name: s.t("Next page", "下一頁") });
         await next.scrollIntoViewIfNeeded();
-        const pager = next.locator("xpath=../..");
+        // The whole pagination row: the total on the left, page numbers and arrows on the right.
+        const pager = next.locator("xpath=../../..");
         await s.shot(0, pager, { crop: "viewport" });
       },
     },

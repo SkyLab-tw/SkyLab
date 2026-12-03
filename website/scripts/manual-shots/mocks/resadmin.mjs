@@ -371,6 +371,11 @@ export function useTemplates(m) {
   const task = (type) => ({ id: `task-${type}-1`, task_type: type, status: "pending", progress: 0 });
   m.use([
     ["GET", /^\/api\/v1\/templates\/$/, () => ({ data: st.templates, count: st.templates.length })],
+    // One template with is_windows (the clone dialog lists the Windows password rules only for Windows templates).
+    ["GET", /^\/api\/v1\/templates\/(?!catalog$)([^/]+)$/, ({ mt }) => {
+      const t = find(mt[1]);
+      return t ? { ...t, is_windows: /windows/i.test(t.name) } : { __status: 404, __body: { detail: "Not found" } };
+    }],
     ["POST", /^\/api\/v1\/templates\/$/, ({ body }) => {
       const src = (st.list ?? []).find((r) => r.vmid === body?.source_vmid);
       const t = {
