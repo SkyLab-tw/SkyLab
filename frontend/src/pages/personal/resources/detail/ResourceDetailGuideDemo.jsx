@@ -287,7 +287,7 @@ function DemoOverview({ t, lang }) {
                 <span className={ov.urlItem}>
                   <span className={ov.urlLink}>
                     <MIcon name="open_in_new" size={14} />
-                    {DEMO_URL}
+                    <span className={ov.urlText}>{DEMO_URL}</span>
                   </span>
                   <CopyButton id="url" text={DEMO_URL} copied={copied} onCopy={copy} t={t} />
                 </span>
