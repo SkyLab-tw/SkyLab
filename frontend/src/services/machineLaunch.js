@@ -7,13 +7,18 @@ const POLL_INTERVAL_MS = 2000;
 /* 約 90 秒：後端在開機 task 跑完前回報 starting；GPU 直通機開機可達 40 秒以上 */
 const POLL_ATTEMPTS = 45;
 
+/* 等待時掛在 signal 上的 abort 監聽要在正常醒來時拆掉，否則輪詢 45 次就累積 45 個 */
 function sleep(ms, signal) {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => {
+    const onAbort = () => {
       clearTimeout(timer);
       resolve();
-    }, { once: true });
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 

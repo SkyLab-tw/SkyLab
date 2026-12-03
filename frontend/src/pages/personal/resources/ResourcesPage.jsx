@@ -1088,8 +1088,9 @@ export default function ResourcesPage() {
               </a>
             );
             /* 頁首這顆鈕很少人注意到：偵測到 Windows 桌機時，在它下方多一張不加遮罩的提示卡指向它；
+               偵測不出系統（手機、平板）時兩顆鈕都會列出，但不該叫這些裝置去裝 Windows 版。
                導覽進行中與載入中先不出現，免得跟導覽的聚光燈搶 */
-            return download.platform === "windows" ? (
+            return detectedDesktopPlatform === "windows" ? (
               <DesktopClientPrompt
                 key={download.platform}
                 enabled={!loading && !guideDemo}
