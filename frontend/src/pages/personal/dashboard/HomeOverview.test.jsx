@@ -88,6 +88,28 @@ it("keeps the console closed while a machine is still booting", async () => {
   expect(launch.disabled).toBe(true);
 });
 
+it("labels machines still being provisioned (no vmid yet) as setting up and offers no detail link", async () => {
+  /* 開通中的佔位機器 vmid 是 null：曾經 null === null 被當成「正在啟動」，詳情鈕也導到 /my-resources/null */
+  const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+  await render({ resources: [
+    { vmid: null, request_id: 7, name: "victor", type: "qemu", status: "provisioning", is_placeholder: true },
+    { vmid: null, request_id: 8, name: "lab-2", type: "lxc", status: "provisioning", is_placeholder: true },
+    { vmid: 101, name: "Linux lab", type: "lxc", status: "running" },
+  ] });
+  const cards = [...host.querySelectorAll("article")];
+  const infoButton = (card) => card.querySelector('[aria-label="StudentHomePage.machineInfoAria"]');
+  expect(cards[0].textContent).toContain("HomeOverview.actionProvisioning");
+  expect(cards[0].textContent).not.toContain("StudentHomePage.actionStarting");
+  expect(infoButton(cards[0])).toBeNull();
+  expect(infoButton(cards[1])).toBeNull();
+  /* 兩台佔位機器不能共用 key（null） */
+  expect(consoleError.mock.calls.flat().join(" ")).not.toContain("same key");
+  consoleError.mockRestore();
+
+  await act(async () => infoButton(cards[2]).click());
+  expect(host.querySelector("output").textContent).toBe("/my-resources/101");
+});
+
 it("disables unavailable machines and distinguishes failed loads from empty data", async () => {
   await render({ resources: [{ vmid: 101, name: "Expired lab", status: "expired" }], coursesError: true, templatesError: true });
   const launch = [...host.querySelectorAll("button")].find((button) => button.textContent.includes("HomeOverview.unavailable"));
