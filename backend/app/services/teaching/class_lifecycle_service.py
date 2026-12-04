@@ -11,12 +11,14 @@ from sqlmodel import Session, select
 from app.core.i18n import t
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
+    INSTRUCTOR_ENROLLMENT_STATUS,
     BatchProvisionJob,
     BatchProvisionJobStatus,
     BatchProvisionTask,
     BatchProvisionTaskStatus,
     TeachingClass,
     TeachingClassStatus,
+    TeachingClassStudent,
     TeachingClassWeek,
 )
 from app.models.base import get_datetime_utc
@@ -50,6 +52,36 @@ def validate_schedule_span(start_date: date, end_date: date) -> None:
         raise BadRequestError(
             t("teachingClasses.scheduleTooLong", weeks=MAX_CLASS_WEEKS)
         )
+
+
+def set_instructor_machine(
+    session: Session, item: TeachingClass, *, enabled: bool
+) -> None:
+    """班級擁有者要不要也拿一套和學生相同的機器。不 commit，交給呼叫端。
+
+    做法是替擁有者加一列 status=instructor 的成員：容量預留、建機、機器
+    對應、拓樸與到期回收都照學生的流程走，不必另開一條路。建立班級時預設
+    就加上（少了這一列，老師在自己的班上沒有機器可以示範），不要的老師
+    自己取消。和名單一樣，送出建機後就鎖定。
+    """
+    if item.status != TeachingClassStatus.planning:
+        raise BadRequestError(t("teachingClasses.studentsLocked"))
+    row = session.exec(
+        select(TeachingClassStudent).where(
+            TeachingClassStudent.class_id == item.id,
+            TeachingClassStudent.user_id == item.owner_id,
+        )
+    ).first()
+    if enabled and row is None:
+        session.add(
+            TeachingClassStudent(
+                class_id=item.id,
+                user_id=item.owner_id,
+                status=INSTRUCTOR_ENROLLMENT_STATUS,
+            )
+        )
+    elif not enabled and row is not None:
+        session.delete(row)
 
 
 def remove_task_file_blob(storage_key: str | None) -> None:

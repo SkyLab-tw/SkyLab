@@ -32,6 +32,7 @@ import {
 } from "../../../queries/teachingClasses";
 import { formatDate } from "../../../utils/formatDate";
 import ClassCreateDialog from "./ClassCreateDialog";
+import InstructorMachineToggle from "../InstructorMachineToggle";
 import EnvironmentChoice from "../EnvironmentChoice";
 import GroupImportDialog from "../GroupImportDialog";
 import useDialogPresence from "../../../hooks/useDialogPresence";
@@ -148,10 +149,15 @@ function ExtendDialog({ item, closing, busy, onClose, onExtend }) {
   </Modal>;
 }
 
+/* 班級要建幾套機器：每位學生一套，老師自己那一套（有的話）也算 */
+function machineSetCount(item) {
+  return item.students.length + (item.instructorMachine ? 1 : 0);
+}
+
 function machineSummary(item, t) {
   if (item.status === "planning") {
     if (!item.course_environment || !item.nodes.length) return t("ClassWorkspacePage.machineSummaryNoEnv");
-    return t("ClassWorkspacePage.machineSummaryPlanned", { total: (item.students.length + (item.instructorMachine ? 1 : 0)) * item.nodes.length });
+    return t("ClassWorkspacePage.machineSummaryPlanned", { total: machineSetCount(item) * item.nodes.length });
   }
   return t("ClassWorkspacePage.machineSummaryReady", { ready: item.readyMachines, total: item.totalMachines });
 }
@@ -415,7 +421,8 @@ export function Students({ item, onRefresh }) {
     >
       <div className={styles.memberTitle}>
         <h2>{t("ClassWorkspacePage.studentsTitle")}</h2>
-        <span>{t("ClassWorkspacePage.peopleCountUnit", { count: item.students.length })} · {t("ClassWorkspacePage.machinesReadyShort", { ready: item.readyMachines, total: item.totalMachines || 0 })}</span>
+        {/* 機器數含老師自己那一套：名單鎖定後沒有下面那個勾選可以對照，在這裡註明，人數乘每人台數才對得上 */}
+        <span>{t("ClassWorkspacePage.peopleCountUnit", { count: item.students.length })} · {t("ClassWorkspacePage.machinesReadyShort", { ready: item.readyMachines, total: item.totalMachines || 0 })}{locked && item.instructorMachine ? ` · ${t("ClassWorkspacePage.instructorSetIncluded")}` : ""}</span>
       </div>
       {item.students.length > 0 && <ToolbarSearch value={query} onChange={setQuery} placeholder={t("ClassWorkspacePage.searchStudentsPlaceholder")} />}
       {locked
@@ -428,6 +435,9 @@ export function Students({ item, onRefresh }) {
           {item.students.length > 0 && <button type="button" className={styles.btnSecondary} disabled={busy} onClick={() => setShowAdd(true)}><MIcon name="person_add" size={16} />{t("ClassWorkspacePage.addStudentsBtn")}</button>}
         </div>}
     </DataToolbar>
+
+    {/* 老師自己那一套機器：建立班級時預設就有，名單還能改的時候可以取消或補上；鎖定後不擺停用的勾選 */}
+    {!locked && <InstructorMachineToggle className={styles.instructorPanel} classId={item.id} enabled={Boolean(item.instructorMachine)} disabled={busy || Boolean(batchProgress)} onChanged={onRefresh} />}
 
     <section className={styles.memberPanel} data-guide="class-students-list">
       {item.students.length && !visibleStudents.length ? <EmptyState icon="search_off" title={t("ClassWorkspacePage.emptySearchTitle")} action={<button type="button" className={styles.btnSecondary} onClick={() => setQuery("")}><MIcon name="search_off" size={16} />{t("EmptyState.clearSearch", { ns: "common" })}</button>} /> : item.students.length ? <div className={`${styles.memberList} ${locked ? styles.memberLocked : styles.memberSelectable}`}>
@@ -830,9 +840,9 @@ function Machines({ item, templates, template, onRefresh, onTemplate, createdTem
   }
   // 鎖定後不該再擺一份選不了的清單：直接呈現已套用的環境與它的拓撲。
   if (locked) {
-    /* 每位學生的規格合計 × 人數 = 開課要吃掉的配額 */
+    /* 每位學生的規格合計 × 套數（老師自己那一套也算）= 開課要吃掉的配額 */
     const perStudentSpec = environmentSpecs(item.nodes);
-    const classSpec = environmentSpecs(item.nodes, Math.max(1, item.students.length));
+    const classSpec = environmentSpecs(item.nodes, Math.max(1, machineSetCount(item)));
     return <div className={styles.stack}>
       <section className={styles.card} data-guide="class-machines-applied">
         <div className={styles.cardHeader}>

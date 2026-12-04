@@ -90,6 +90,18 @@ describe("TeachingClassesService", () => {
     expect(JSON.parse(init.body)).toEqual({ group_id: "group-1" });
   });
 
+  test("turns the class owner's own set of machines on or off", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonRes({ id: "class-1" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await TeachingClassesService.setInstructorMachine("class-1", false);
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain("/api/v1/teaching-classes/class-1/instructor-machine");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(init.body)).toEqual({ enabled: false });
+  });
+
   test("batch review listing asks for every status, not just pending", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonRes([]));
     vi.stubGlobal("fetch", fetchMock);

@@ -276,6 +276,49 @@
   pointer-events: none;
 }
 
+/* 「老師也要一套機器」的勾選（InstructorMachineToggle）：建立班級第二步與班級工作頁的學生名單共用。
+   這裡只管勾選框與兩行文字（跟精靈第四步的發布勾選同一種排法）；外距與外框由各頁自己的 class 決定 */
+.instructorToggle {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+  cursor: pointer;
+
+  input {
+    width: 15px;
+    height: 15px;
+    margin: 1px 0 0;
+    accent-color: var(--color-primary);
+    cursor: pointer;
+  }
+
+  >div {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  strong {
+    color: var(--color-text-primary);
+    font-size: $font-size-14;
+    font-weight: $font-weight-500;
+  }
+
+  small {
+    color: var(--color-text-muted);
+    font-size: $font-size-12;
+    line-height: 1.5;
+  }
+}
+
+/* 班級工作頁：學生名單面板上方自成一列，跟名單面板同一種玻璃底（名單是空狀態時也在） */
+.instructorPanel {
+  padding: 12px 20px;
+  @include glass-surface($shadow: var(--shadow-sm));
+  border-radius: $radius-16;
+}
+
 .memberPanel {
   overflow: hidden;
   @include glass-surface($shadow: var(--shadow-sm));

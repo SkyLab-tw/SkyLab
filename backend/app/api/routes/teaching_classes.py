@@ -417,6 +417,10 @@ def create_class(body: ClassCreate, session: SessionDep, current_user: Instructo
     )
     class_lifecycle_service.validate_schedule(item)
     session.add(item)
+    # 老師自己那套機器預設就有，跟班級同一筆交易寫入；班級列要先送出去，
+    # 成員列的外鍵才對得到
+    session.flush()
+    class_lifecycle_service.set_instructor_machine(session, item, enabled=True)
     session.commit()
     session.refresh(item)
     class_lifecycle_service.generate_weeks(session, item)
@@ -600,31 +604,12 @@ def set_instructor_machine(
     session: SessionDep,
     current_user: InstructorUser,
 ):
-    """讓班級擁有者也拿一套和學生相同的機器。
+    """班級擁有者要不要也拿一套和學生相同的機器（建立班級時預設要）。
 
-    做法是替擁有者加一列 status=instructor 的成員：容量預留、建機、機器
-    對應、拓樸與到期回收都照學生的流程走，不必另開一條路。和名單一樣，
-    送出建機後就鎖定。
+    管理員代操作時對象仍是班級擁有者；和名單一樣，送出建機後就鎖定。
     """
     item = _get_class(session, current_user, class_id)
-    if item.status != TeachingClassStatus.planning:
-        raise BadRequestError(t("teachingClasses.studentsLocked"))
-    row = session.exec(
-        select(TeachingClassStudent).where(
-            TeachingClassStudent.class_id == class_id,
-            TeachingClassStudent.user_id == item.owner_id,
-        )
-    ).first()
-    if body.enabled and row is None:
-        session.add(
-            TeachingClassStudent(
-                class_id=class_id,
-                user_id=item.owner_id,
-                status=INSTRUCTOR_ENROLLMENT_STATUS,
-            )
-        )
-    elif not body.enabled and row is not None:
-        session.delete(row)
+    class_lifecycle_service.set_instructor_machine(session, item, enabled=body.enabled)
     session.commit()
     return _serialize(session, item)
 

@@ -9,6 +9,7 @@ import EmptyState from "../../../components/EmptyState/EmptyState";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import EnvironmentChoice from "../EnvironmentChoice";
 import GroupImportDialog from "../GroupImportDialog";
+import InstructorMachineToggle from "../InstructorMachineToggle";
 import useDialogPresence from "../../../hooks/useDialogPresence";
 import shared from "../CourseOperations.module.scss";
 import { TeachingClassesService } from "../../../services/teachingClasses";
@@ -245,6 +246,7 @@ export default function ClassSetupPage() {
     "classsetup.current_step": { value: `${step}. ${t(STEPS[step - 1][1])}` },
     "classsetup.saved": { value: loading ? "載入中" : String(Boolean(item)) },
     "classsetup.student_count": { value: loading ? "未知" : String(item?.students.length ?? 0) },
+    "classsetup.instructor_machine": { value: loading ? "未知" : String(Boolean(item?.instructor_machine)) },
     "classsetup.environment_saved": { value: loading ? "未知" : String(environmentReady) },
     "classsetup.available_environments": { value: templatesLoaded ? String(templates.length) : "未知（尚未成功載入）" },
     "classsetup.step_review": { disabled: busy || !capacity?.ready, disabled_reason: (capacity?.issues ? joinClauses(capacity.issues) : "").slice(0, 300) || null },
@@ -483,7 +485,9 @@ export default function ClassSetupPage() {
   const scheduleShort = item ? `${t("ClassSetupPage.weeklyPrefix")}${t(WEEKDAY_SHORT_KEYS[item.weekday])} ${String(item.start_time).slice(0, 5)}` : t("ClassSetupPage.notCreatedYet");
   // 預估機器跟著第三步目前選的環境即時變動，還沒選就用已存的環境
   const estimateNodes = selectedTemplate?.nodes.length ?? item?.nodes.length ?? 0;
-  const estimatedMachines = (item?.students.length ?? 0) * estimateNodes;
+  // 老師自己那一套也會建，要跟第五步容量預檢的台數一致；一位學生都沒有就不會建機，不拿老師那套當預估
+  const estimateSets = studentsReady ? item.students.length + (item.instructor_machine ? 1 : 0) : 0;
+  const estimatedMachines = estimateSets * estimateNodes;
   const unsavedTemplate = selectedTemplate && templateId !== savedTemplateId ? selectedTemplate : null;
   const draftRows = [
     { step: 1, value: scheduleShort },
@@ -588,6 +592,8 @@ export default function ClassSetupPage() {
               </ul>}
             </div>
           </div>
+          {/* 老師自己那一套：建立班級時預設就有，跟移除學生一樣改了立刻存，不必按「儲存並下一步」 */}
+          <InstructorMachineToggle className={styles.instructorRow} classId={classId} enabled={Boolean(item?.instructor_machine)} disabled={busy} onChanged={applySaved} />
         </>}
 
         {step === 3 && <>

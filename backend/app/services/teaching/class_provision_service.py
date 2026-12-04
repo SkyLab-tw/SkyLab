@@ -515,8 +515,14 @@ def provision_class(
     nodes: list[TeachingClassMachineNode],
     students: list[TeachingClassStudent],
 ) -> None:
-    """保留容量、鎖定班級並替每個機器節點送出批次 job，班級轉待審核。"""
-    if not nodes or not students:
+    """保留容量、鎖定班級並替每個機器節點送出批次 job，班級轉待審核。
+
+    ``students`` 是班級全部的成員列，含老師自己那一列（status=instructor）。
+    那一列在建立班級時預設就有，名單有沒有完成只看學生
+    （``class_capacity_service.has_enrolled_student``），不然每個班級一建好
+    就都算「有名單」了。
+    """
+    if not nodes or not class_capacity_service.has_enrolled_student(students):
         raise BadRequestError(t("teachingClasses.studentsAndMachinesRequired"))
     if item.status != TeachingClassStatus.planning or item.locked_at is not None:
         raise BadRequestError(t("teachingClasses.classLockedOrSubmitted"))

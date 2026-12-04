@@ -288,7 +288,9 @@ def test_full_capacity_preview_checks_cluster_and_ip(monkeypatch):
             network="lab-net",
         )
     ]
-    students = [SimpleNamespace(user_id=uuid.uuid4()) for _ in range(3)]
+    students = [
+        SimpleNamespace(user_id=uuid.uuid4(), status="active") for _ in range(3)
+    ]
     monkeypatch.setattr(
         class_capacity_service.ip_management_service,
         "get_ip_stats",
@@ -333,7 +335,7 @@ def test_full_capacity_preview_reports_cluster_issue(monkeypatch):
             network="lab-net",
         )
     ]
-    students = [SimpleNamespace(user_id=uuid.uuid4())]
+    students = [SimpleNamespace(user_id=uuid.uuid4(), status="active")]
     monkeypatch.setattr(
         class_capacity_service.ip_management_service,
         "get_ip_stats",

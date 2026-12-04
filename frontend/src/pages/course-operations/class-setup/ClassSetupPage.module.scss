@@ -223,6 +223,13 @@
   line-height: 1.5;
 }
 
+/* 第二步名單下面的「老師也要一套機器」：自成一列、上面一條分隔線，左右內距跟名單區一致。
+   放在 .studentBody 外面：那裡的 label 都套欄位樣式（直排），會把勾選框跟文字拆成兩行 */
+.instructorRow {
+  padding: 12px $spacing-24 $spacing-16;
+  border-top: 1px solid var(--color-divider);
+}
+
 /* 全班名單排成多欄，跟著頁面捲，不在卡片裡再捲一層 */
 .studentList {
   display: grid;
@@ -1020,6 +1027,10 @@
 
   .studentBody {
     padding: $spacing-16;
+  }
+
+  .instructorRow {
+    padding-inline: $spacing-16;
   }
 
   .card .envList>button {

@@ -2,6 +2,7 @@
 
 老師的那一列是 status=instructor 的成員：建機、容量、拓樸都照學生的流程走，
 但它永遠屬於班級擁有者（管理員代操作也一樣），而且和名單一樣在送出後鎖定。
+建立班級時預設就有這一列，不想要的老師再自己取消。
 """
 
 import uuid
@@ -18,6 +19,7 @@ from app.models import (
     TeachingClass,
     TeachingClassStatus,
     TeachingClassStudent,
+    TeachingClassWeek,
 )
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
@@ -32,6 +34,7 @@ def db():
         tables=[
             TeachingClass.__table__,  # type: ignore[arg-type]
             TeachingClassStudent.__table__,  # type: ignore[arg-type]
+            TeachingClassWeek.__table__,  # type: ignore[arg-type]
         ],
     )
     with Session(engine) as session:
@@ -76,6 +79,40 @@ def _set(db: Session, item: TeachingClass, enabled: bool, user=TEACHER):
     return routes.set_instructor_machine(
         item.id, routes.InstructorMachineIn(enabled=enabled), db, user
     )
+
+
+def _create(db: Session, user=TEACHER) -> TeachingClass:
+    """走建立班級的端點（精靈第一步與班級對話框都打這支）。"""
+    body = routes.ClassCreate(
+        name="Linux",
+        term="115-1",
+        start_date=date(2026, 9, 29),
+        end_date=date(2026, 10, 27),
+        weekday=1,
+        start_time=time(13, 10),
+        end_time=time(16, 0),
+    )
+    data = routes.create_class(body, db, user)
+    item = db.get(TeachingClass, uuid.UUID(data["id"]))
+    assert item is not None
+    return item
+
+
+def test_creating_a_class_enrolls_its_owner_as_instructor(db):
+    """只有 CI 的建班腳本會打 instructor-machine 端點時，從介面建的班級老師都沒有機器。"""
+    item = _create(db)
+
+    (row,) = _rows(db, item)
+    assert row.user_id == TEACHER.id
+    assert row.status == INSTRUCTOR_ENROLLMENT_STATUS
+
+
+def test_owner_can_opt_out_of_the_default_machine(db):
+    item = _create(db)
+
+    _set(db, item, False)
+
+    assert _rows(db, item) == []
 
 
 def test_enabling_enrolls_the_owner_as_instructor(db):

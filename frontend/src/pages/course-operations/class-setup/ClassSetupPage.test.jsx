@@ -171,6 +171,80 @@ describe("ClassSetupPage 學生名單", () => {
   });
 });
 
+/* 老師自己也拿一套和學生相同的機器：建立班級時後端預設就加上，精靈第二步可以取消 */
+describe("ClassSetupPage 老師自己的機器", () => {
+  const INSTRUCTOR = { id: "e-teacher", user_id: "t1", status: "instructor", machines: [] };
+  const READY = {
+    students: [{ id: "s1", email: "s1@example.edu" }, { id: "s2", email: "s2@example.edu" }],
+    machine_nodes: [{ id: "n1", name: "Web" }, { id: "n2", name: "DB" }],
+    course_environment: { id: "env-1", name: "Web" },
+    course_version_id: "v1",
+  };
+  const toggle = (container) => container.querySelector('[data-guide="class-instructor-machine"] input[type="checkbox"]');
+  const estimate = (container) => container.querySelector('[data-guide="class-setup-draft"] dd').textContent;
+
+  test("第二步有「老師也要一套機器」，新班級預設勾著；取消後立刻存檔，不必按儲存並下一步", async () => {
+    vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
+    vi.spyOn(TeachingClassesService, "get").mockResolvedValue(baseClass({ instructor_machine: INSTRUCTOR }));
+    const save = vi.spyOn(TeachingClassesService, "setInstructorMachine").mockResolvedValue(baseClass({ instructor_machine: null }));
+
+    const { container, cleanup } = await mount("/class-setup?classId=c1&step=2");
+    expect(container.textContent).toContain(tt("InstructorMachineToggle.label"));
+    expect(toggle(container).checked).toBe(true);
+
+    await act(async () => {
+      toggle(container).click();
+      await flush();
+    });
+
+    expect(save).toHaveBeenCalledWith("c1", false);
+    expect(toggle(container).checked).toBe(false);
+    expect(currentSearch).toContain("step=2");
+    cleanup();
+  });
+
+  test("其他步驟不放這個勾選", async () => {
+    vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
+    vi.spyOn(TeachingClassesService, "get").mockResolvedValue(baseClass({ ...READY, instructor_machine: INSTRUCTOR }));
+
+    const { container, cleanup } = await mount("/class-setup?classId=c1&step=3");
+
+    expect(toggle(container)).toBeNull();
+    cleanup();
+  });
+
+  test("預估機器把老師那一套算進去（跟容量預檢要建的台數一致）", async () => {
+    vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
+    vi.spyOn(TeachingClassesService, "get").mockResolvedValue(baseClass({ ...READY, instructor_machine: INSTRUCTOR }));
+
+    const { container, cleanup } = await mount("/class-setup?classId=c1&step=3");
+
+    // 2 位學生＋老師，每人 2 台
+    expect(estimate(container)).toBe(tt("ClassSetupPage.draftEstimateValue", { count: 6 }));
+    cleanup();
+  });
+
+  test("老師不要機器時預估只算學生的", async () => {
+    vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
+    vi.spyOn(TeachingClassesService, "get").mockResolvedValue(baseClass({ ...READY, instructor_machine: null }));
+
+    const { container, cleanup } = await mount("/class-setup?classId=c1&step=3");
+
+    expect(estimate(container)).toBe(tt("ClassSetupPage.draftEstimateValue", { count: 4 }));
+    cleanup();
+  });
+
+  test("還沒有學生時不拿老師那一套當預估（一位學生都沒有就不會建機）", async () => {
+    vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
+    vi.spyOn(TeachingClassesService, "get").mockResolvedValue(baseClass({ instructor_machine: INSTRUCTOR }));
+
+    const { container, cleanup } = await mount("/class-setup?classId=c1&step=2");
+
+    expect(estimate(container)).toBe("—");
+    cleanup();
+  });
+});
+
 describe("ClassSetupPage 確認建立", () => {
   /* 必要步驟沒完成時，網址直接指到第五步也會被拉回能到的最後一步，不會卡在容量預檢 */
   test("班級沒有學生時拉回第二步，不做容量預檢", async () => {

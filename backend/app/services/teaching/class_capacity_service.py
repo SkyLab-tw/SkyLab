@@ -17,6 +17,7 @@ from app.infrastructure.proxmox import (
     get_nodes_for_connection,
 )
 from app.models import (
+    INSTRUCTOR_ENROLLMENT_STATUS,
     ClassCapacityReservation,
     TeachingClass,
     TeachingClassMachineNode,
@@ -54,11 +55,21 @@ def _json_dict(value: object) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def has_enrolled_student(students: list[TeachingClassStudent]) -> bool:
+    """成員列裡除了老師自己那一列（status=instructor）以外，有沒有學生。
+
+    老師那一列建立班級時預設就有，所以「成員列不是空的」不代表名單完成；
+    要不要建機只看有沒有學生。容量則照全部成員列算，老師那一套也會建。
+    """
+    return any(row.status != INSTRUCTOR_ENROLLMENT_STATUS for row in students)
+
+
 def calculate(
     *,
     nodes: list[TeachingClassMachineNode],
     students: list[TeachingClassStudent],
 ) -> dict[str, int]:
+    # students 是全部成員列（含老師那一列）：每一列都要建一套機器
     student_count = len(students)
     per_student_networks = {
         name for node in nodes for name in network_segments(node.network)
@@ -99,7 +110,8 @@ def preview(
         ]
     )
     placement_plan: dict[str, dict[str, float]] = {}
-    if check_cluster and nodes and students:
+    has_student = has_enrolled_student(students)
+    if check_cluster and nodes and has_student:
         placement_plan, _placements, cluster_issues = _evaluate_cluster_capacity(
             session,
             nodes=nodes,
@@ -110,7 +122,7 @@ def preview(
     return {
         **totals,
         "available_ips": ip_stats["available"],
-        "ready": bool(nodes) and bool(students) and not issues,
+        "ready": bool(nodes) and has_student and not issues,
         "issues": issues,
         "cluster_checked": check_cluster,
         "placement_plan": placement_plan,
@@ -142,7 +154,7 @@ def reserve(
         session.flush()
 
     totals = calculate(nodes=nodes, students=students)
-    if not nodes or not students:
+    if not nodes or not has_enrolled_student(students):
         raise BadRequestError(t("class_capacity.missing_students_or_nodes"))
     placement_plan, student_placements = _check_cluster_capacity(
         session,

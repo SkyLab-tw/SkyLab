@@ -47,6 +47,8 @@ const CLASS_SECTION_GUIDES = {
       SECTION_TAB_STEP,
       /* 送出建機後名單鎖定，匯入／加入鈕整組不出現 */
       step('[data-guide="class-students-actions"]', "students.actions", { optional: true }),
+      /* 老師自己那一套的勾選也只在準備中的班級出現 */
+      step('[data-guide="class-instructor-machine"]', "students.instructorMachine", { optional: true }),
       step('[data-guide="class-students-list"]', "students.list"),
       /* 移除鈕只在準備中的班級出現 */
       step('[data-guide="class-students-remove"]', "students.remove", { optional: true }),

@@ -319,6 +319,11 @@ def test_create_class(db: Session, _stub_services) -> None:
     assert data["code"].startswith("cls-")
     assert data["owner_id"] == TEACHER.id
     assert "generate_weeks" in _stub_services
+    # 老師自己那套機器預設就有，但不算進學生名單
+    assert data["instructor_machine"]["user_id"] == TEACHER.id
+    assert data["instructor_machine"]["machines"] == []
+    assert data["students"] == []
+    assert data["member_count"] == 0
 
 
 def test_list_classes_scoped_to_owner_unless_bypass(db: Session) -> None:

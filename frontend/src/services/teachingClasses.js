@@ -52,6 +52,8 @@ export const TeachingClassesService = {
   },
   // 只複製群組當下的學生；之後群組異動不會改到這個班級
   importGroup(classId, groupId) { return apiPost(`/api/v1/teaching-classes/${classId}/students/import-group`, { group_id: groupId }); },
+  // 老師自己也拿一套和學生相同的機器；建立班級時預設就有，送出建機後跟名單一起鎖定
+  setInstructorMachine(classId, enabled) { return apiPut(`/api/v1/teaching-classes/${classId}/instructor-machine`, { enabled }); },
   selectCourse(classId, courseVersionId) { return apiPut(`/api/v1/teaching-classes/${classId}/course`, { course_version_id: courseVersionId }); },
   replaceWeeks(classId, weeks) { return apiPut(`/api/v1/teaching-classes/${classId}/weeks`, weeks); },
   uploadWeekFile(classId, weekId, file) {

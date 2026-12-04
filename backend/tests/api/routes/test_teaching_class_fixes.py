@@ -148,7 +148,9 @@ def test_class_patch_rejects_unknown_timezone_and_bad_lengths() -> None:
 def provision_env(monkeypatch):
     calls: dict[str, list] = {"reserve": [], "release": [], "submit": []}
     monkeypatch.setattr(
-        routes, "_students", lambda _s, _cid: [SimpleNamespace(user_id=uuid.uuid4())]
+        routes,
+        "_students",
+        lambda _s, _cid: [SimpleNamespace(user_id=uuid.uuid4(), status="active")],
     )
     monkeypatch.setattr(
         routes.class_capacity_service,
