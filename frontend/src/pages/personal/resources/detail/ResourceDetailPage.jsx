@@ -20,6 +20,7 @@ import AuditLogsTab from "./AuditLogsTab";
 import AdvancedSettingsTab from "./AdvancedSettingsTab";
 import ResourceDetailGuideDemo from "./ResourceDetailGuideDemo";
 import PageHeader from "../../../../components/PageHeader/PageHeader";
+import NotFoundState from "../../../../components/ErrorState/NotFoundState";
 import Tabs from "../../../../components/Tabs/Tabs";
 
 /* sharedOnly=false 的分頁只有擁有者／管理員看得到；被分享的使用者只能看總覽、畫面、監控與進階設定裡的唯讀卡片
@@ -61,7 +62,11 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
   const navigate = useNavigate();
   const params = useParams();
   const isGuideDemo = params.vmid === "demo";
-  const vmid = isGuideDemo ? 100 : Number.parseInt(params.vmid, 10);
+  /* 網址的編號不是正整數（例如開通中、還沒有 VMID 的機器組出 /my-resources/null）：
+     不打 API、不畫分頁，直接說找不到，不要出現「#NaN」加一句通用錯誤 */
+  const invalidVmid = !isGuideDemo && !/^[1-9]\d*$/.test(params.vmid ?? "");
+  const vmid = isGuideDemo ? 100 : invalidVmid ? null : Number(params.vmid);
+  const queriesEnabled = !isGuideDemo && !invalidVmid;
   /* 目前的分頁寫在網址（?tab=…，總覽不寫）：重新整理或另開瀏覽器分頁會停在同一個分頁，
      畫面分頁才有自己的網址。切分頁用 replace，上一頁仍然是回清單，不是倒退一個個分頁 */
   const [searchParams, setSearchParams] = useSearchParams();
@@ -84,7 +89,7 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
      這裡只要身分，不輪詢；總覽分頁會用同一份快取每 30 秒刷新。
      失敗過的判斷看 errorUpdateCount：沒有資料時重抓會把 isError 暫時清掉，
      不能因為重抓中就把已經決定的分頁收起來又放回去 */
-  const detailQuery = useResourceQuery(vmid, { enabled: !isGuideDemo, refetchInterval: false });
+  const detailQuery = useResourceQuery(vmid, { enabled: queriesEnabled, refetchInterval: false });
   let access = null; // { access_role, can_manage, owner_email, … }
   if (isGuideDemo) access = DEMO_ACCESS;
   else if (detailQuery.data !== undefined) access = toAccess(detailQuery.data);
@@ -92,7 +97,7 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
 
   /* 快照可用性：後端即時問 PVE 這台機器「當下」能不能做快照（磁碟所在 storage 不支援時為否）。
      查不到（含被分享者無權限、重查失敗）一律當不可用：寧可少一個分頁，也不露出按了必失敗的功能 */
-  const snapshotCapabilityQuery = useSnapshotCapabilityQuery(vmid, { enabled: !isGuideDemo });
+  const snapshotCapabilityQuery = useSnapshotCapabilityQuery(vmid, { enabled: queriesEnabled });
   let snapshotCapable = null; // null＝還沒查到
   if (snapshotCapabilityQuery.isError) snapshotCapable = false;
   else if (snapshotCapabilityQuery.data !== undefined) snapshotCapable = snapshotCapabilityQuery.data?.available === true;
@@ -139,6 +144,27 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
   });
   const auditCount = auditCountQuery.data?.count ?? null;
 
+  const backButton = (
+    <button
+      type="button"
+      className={`${styles.btnSecondary} ${styles.backBtn}`}
+      onClick={() => navigate(backTo)}
+    >
+      <MIcon name="arrow_back" size={18} />
+      {t("ResourceDetailPage.backToList")}
+    </button>
+  );
+
+  /* 頁首已有「返回列表」，空狀態不再放同一顆鈕 */
+  if (invalidVmid) {
+    return (
+      <div className={styles.page}>
+        <PageHeader title={t("ResourceDetailPage.title")}>{backButton}</PageHeader>
+        <NotFoundState />
+      </div>
+    );
+  }
+
   return (
     <div className={styles.page}>
       <PageHeader
@@ -146,14 +172,7 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
           {t("ResourceDetailPage.title")} <span className={styles.vmidText}>#{isGuideDemo ? "DEMO" : vmid}</span>
         </>}
       >
-        <button
-          type="button"
-          className={`${styles.btnSecondary} ${styles.backBtn}`}
-          onClick={() => navigate(backTo)}
-        >
-          <MIcon name="arrow_back" size={18} />
-          {t("ResourceDetailPage.backToList")}
-        </button>
+        {backButton}
       </PageHeader>
 
       {isGuideDemo && (
