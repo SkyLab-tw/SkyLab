@@ -251,6 +251,20 @@ def test_litellm_generator_rejects_invalid_model_info(
         load_models(models_path)
 
 
+def test_litellm_generator_reports_json_syntax_error_position(tmp_path: Path) -> None:
+    models_path = tmp_path / "models.json"
+    # capabilities 後面少逗號就接 model_info
+    models_path.write_text(
+        '[\n  {\n    "alias": "bad",\n    "capabilities": {"chat": true}\n'
+        '    "model_info": {"mode": "embedding"}\n  }\n]\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=r"第 5 行第 5 欄：Expecting ',' delimiter") as excinfo:
+        load_models(models_path)
+    assert "embedding" not in str(excinfo.value)
+
+
 def test_cluster_mode_returns_the_engine_manager(monkeypatch) -> None:
     class FakeManager:
         def __init__(self, instances):

@@ -124,7 +124,11 @@ def load_models(path: Path) -> list[dict[str, Any]]:
         # utf-8-sig: tolerate the BOM Windows editors add to hand-written files.
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
-        raise ValueError(f"models.json 不是有效 JSON: {path}") from exc
+        # 只帶位置與 parser 訊息，不帶檔案內容（可能含 apikeys）。
+        raise ValueError(
+            f"models.json 不是有效 JSON: {path}"
+            f"（第 {exc.lineno} 行第 {exc.colno} 欄：{exc.msg}）"
+        ) from exc
     if not isinstance(raw, list) or not raw:
         raise ValueError("models.json 必須是非空陣列")
 
