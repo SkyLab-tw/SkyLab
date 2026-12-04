@@ -175,6 +175,8 @@ JSON 陣列，保留原有模型的 GPU、context、parser 等調校參數。
 目前產生器使用 `hosted_vllm` provider，這個範例針對遠端 vLLM；雲端原生 provider
 或不同協定需另外擴充產生器，填 IP 不會自動轉換協定。
 `capabilities` 是描述資料，仍需模型及 vLLM parser 實際支援才能啟用工具、推理或多模態功能。
+`model_info` 會蓋過產生出的 LiteLLM `model_info` 預設值（預設 `"mode": "chat"`）；
+embedding 模型要設 `"mode": "embedding"`（見 `models.json.example`）。
 
 本機 launcher 會略過 `remote`，不消耗本機 GPU。全遠端部署不需跑 cluster launcher。
 本機與遠端模型的路由都由 LiteLLM 管理。
@@ -318,10 +320,11 @@ LiteLLM 是唯一的 AI API gateway，沒有其他回退入口。
 | `POST /chat/completions` | messages 對話，可使用 SSE 串流 |
 | `POST /completions` | prompt 文字生成，需上游支援 |
 | `POST /responses` | Responses 格式，需上游支援 |
+| `POST /embeddings` | 文字向量（embedding），需 `/models` 中有 embedding 模型 |
 | `GET /rate-limit/status` | 這把 key 目前的額度；不消耗生成配額 |
 | `GET /usage/my` | key 擁有者的用量統計（預設最近 30 天） |
 
-SkyLab 不轉送 LiteLLM 的管理、key、DB 或 health API。embedding 等其他 endpoint
+SkyLab 不轉送 LiteLLM 的管理、key、DB 或 health API。其他 endpoint
 目前不在 SkyLab proxy 的公開範圍。
 
 ### curl 模型清單與對話

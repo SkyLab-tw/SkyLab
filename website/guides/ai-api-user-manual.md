@@ -191,7 +191,9 @@ model name/port, but their public aliases must differ. `api_base` must include `
 not be embedded in the URL. The current generator uses the `hosted_vllm` provider and this example targets
 remote vLLM; cloud-native providers or other protocols require extending the generator, and entering an IP
 does not convert the protocol automatically. `capabilities` is descriptive metadata: tools, reasoning or
-multimodal features only work if the model and the vLLM parser actually support them.
+multimodal features only work if the model and the vLLM parser actually support them. `model_info` is
+merged into the generated LiteLLM `model_info` (default `"mode": "chat"`); for an embedding model
+set `"mode": "embedding"` (see `models.json.example`).
 
 The local launcher skips `remote` entries and does not consume local GPU. A fully remote deployment does
 not need to run the cluster launcher. Routing for both local and remote models is handled by LiteLLM.
@@ -352,11 +354,12 @@ extra `/v1` segment.
 | `POST /chat/completions` | Chat with messages; SSE streaming available |
 | `POST /completions` | Prompt-based text generation; requires upstream support |
 | `POST /responses` | Responses format; requires upstream support |
+| `POST /embeddings` | Text embeddings; requires an embedding model in `/models` |
 | `GET /rate-limit/status` | Current quota of this key; does not use the generation quota |
 | `GET /usage/my` | Usage statistics of the key's owner (last 30 days by default) |
 
-SkyLab does not forward LiteLLM's admin, key, DB or health APIs. Other endpoints such as embeddings are
-currently outside the public scope of the SkyLab proxy.
+SkyLab does not forward LiteLLM's admin, key, DB or health APIs. Other endpoints are currently outside
+the public scope of the SkyLab proxy.
 
 ### curl: model list and chat
 

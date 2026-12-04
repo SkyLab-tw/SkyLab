@@ -800,6 +800,88 @@ def test_generation_relay_replaces_authorization_and_preserves_query(
     assert admission_queue.active == 0
 
 
+def test_embeddings_relay_forwards_and_records_input_tokens(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeClient:
+        def build_request(self, method: str, url: str, **kwargs) -> httpx.Request:
+            captured["request"] = httpx.Request(method, url, **kwargs)
+            return captured["request"]  # type: ignore[return-value]
+
+        async def send(self, request: httpx.Request, *, stream: bool) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "model": "BIRC-Embedding",
+                    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                    "usage": {"prompt_tokens": 4, "total_tokens": 4},
+                },
+                headers={"content-type": "application/json"},
+                request=request,
+            )
+
+    async def no_redis():
+        return None
+
+    recorded: dict[str, object] = {}
+    admission_queue = relay_service.AdmissionQueue(
+        max_active=1, max_waiting=0, wait_timeout_seconds=1
+    )
+    monkeypatch.setattr(ai_proxy, "get_redis", no_redis)
+    monkeypatch.setattr(relay_service, "_get_relay_http_client", FakeClient)
+    monkeypatch.setattr(relay_service, "_get_admission_queue", lambda: admission_queue)
+    monkeypatch.setattr(
+        relay_service, "record_usage_safely", lambda **kwargs: recorded.update(kwargs)
+    )
+    monkeypatch.setattr(
+        ai_api_settings, "ai_api_base_url", "http://litellm.internal:4000"
+    )
+    monkeypatch.setattr(ai_api_settings, "ai_api_api_key", "restricted-service-key")
+
+    request = _request(
+        body=json.dumps(
+            {"model": "BIRC-Embedding", "input": "hello", "encoding_format": "float"}
+        ).encode(),
+        headers=[
+            (b"content-type", b"application/json"),
+            (b"authorization", b"Bearer ccai_user_key"),
+        ],
+    )
+    credential = SimpleNamespace(
+        id="credential-1",
+        request_id="request-1",
+        _rate_limit_legacy_ids=("credential-1",),
+        rate_limit=None,
+    )
+
+    async def invoke():
+        response = await ai_proxy.embeddings(
+            request=request,
+            user_and_credential=(SimpleNamespace(id="user-1"), credential),
+        )
+
+        async def send(_message):
+            return None
+
+        await response(request.scope, request.receive, send)
+        return response
+
+    response = asyncio.run(invoke())
+
+    outbound = captured["request"]
+    assert isinstance(outbound, httpx.Request)
+    assert str(outbound.url) == "http://litellm.internal:4000/v1/embeddings"
+    assert outbound.headers["authorization"] == "Bearer restricted-service-key"
+    assert json.loads(outbound.content)["encoding_format"] == "float"
+    assert response.status_code == 200
+    assert recorded["request_type"] == "embedding"
+    assert recorded["input_tokens"] == 4
+    assert recorded["output_tokens"] == 0
+    assert recorded["usage_reported"] is True
+    assert admission_queue.active == 0
+
+
 @pytest.mark.parametrize("is_stream", [True, False])
 def test_only_stream_responses_disable_proxy_buffering(
     monkeypatch, is_stream: bool

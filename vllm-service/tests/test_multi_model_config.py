@@ -11,7 +11,7 @@ import main as launcher_main
 from config.multi_model import load_model_instances
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from generate_litellm_config import load_models
+from generate_litellm_config import load_models, render_config
 
 
 def _write_env(path: Path) -> None:
@@ -177,6 +177,92 @@ def test_litellm_generator_rejects_duplicate_public_aliases(tmp_path: Path) -> N
     )
     assert result.returncode != 0
     assert "公開 alias 重複" in result.stderr
+
+
+def test_litellm_generator_merges_model_info_over_chat_default(tmp_path: Path) -> None:
+    models_path = tmp_path / "models.json"
+    models_path.write_text(
+        json.dumps(
+            [
+                {
+                    "alias": "chat-model",
+                    "served_model_name": "chat-model",
+                    "model_name": "chat-model",
+                    "api_port": 8103,
+                    "capabilities": {"chat": True},
+                },
+                {
+                    "alias": "embed-model",
+                    "deployment": "remote",
+                    "served_model_name": "embed-model",
+                    "api_base": "http://192.0.2.22:8105/v1",
+                    "capabilities": {"priority_scheduling": True},
+                    "model_info": {
+                        "mode": "embedding",
+                        "supported_endpoints": ["/v1/embeddings"],
+                        "enforce_supported_endpoints": True,
+                    },
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    config = render_config(load_models(models_path), {}, "integration")
+    infos = {item["model_name"]: item["model_info"] for item in config["model_list"]}
+
+    assert infos["chat-model"] == {"mode": "chat", "capabilities": {"chat": True}}
+    assert infos["embed-model"] == {
+        "mode": "embedding",
+        "capabilities": {"priority_scheduling": True},
+        "supported_endpoints": ["/v1/embeddings"],
+        "enforce_supported_endpoints": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("model_info", "message"),
+    [
+        (["embedding"], "model_info 必須為物件"),
+        ({"mode": ""}, "model_info.mode"),
+        ({"capabilities": {"chat": False}}, "capabilities 請寫在頂層"),
+    ],
+)
+def test_litellm_generator_rejects_invalid_model_info(
+    tmp_path: Path, model_info: object, message: str
+) -> None:
+    models_path = tmp_path / "models.json"
+    models_path.write_text(
+        json.dumps(
+            [
+                {
+                    "alias": "bad",
+                    "served_model_name": "bad-model",
+                    "model_name": "bad-model",
+                    "api_port": 8105,
+                    "model_info": model_info,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=message):
+        load_models(models_path)
+
+
+def test_litellm_generator_reports_json_syntax_error_position(tmp_path: Path) -> None:
+    models_path = tmp_path / "models.json"
+    # capabilities 後面少逗號就接 model_info
+    models_path.write_text(
+        '[\n  {\n    "alias": "bad",\n    "capabilities": {"chat": true}\n'
+        '    "model_info": {"mode": "embedding"}\n  }\n]\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=r"第 5 行第 5 欄：Expecting ',' delimiter") as excinfo:
+        load_models(models_path)
+    assert "embedding" not in str(excinfo.value)
 
 
 def test_cluster_mode_returns_the_engine_manager(monkeypatch) -> None:

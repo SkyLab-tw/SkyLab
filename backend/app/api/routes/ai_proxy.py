@@ -238,6 +238,22 @@ async def responses(
     )
 
 
+@router.post(
+    "/embeddings",
+    summary="Embeddings",
+    description="Relay an OpenAI-compatible embeddings request to LiteLLM.",
+)
+async def embeddings(
+    request: Request,
+    user_and_credential: AIAPIUserDep,
+) -> Response:
+    return await _relay_generation(
+        endpoint="embeddings",
+        request=request,
+        user_and_credential=user_and_credential,
+    )
+
+
 @router.get(
     "/models",
     summary="List available models",
