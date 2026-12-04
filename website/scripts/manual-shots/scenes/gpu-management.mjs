@@ -48,9 +48,10 @@ function mappings(m) {
 }
 
 const row = (s, id) => s.page.locator("tbody tr", { has: s.page.getByText(id, { exact: true }) }).first();
-// The table needs 1080 px; at 1440 px it scrolls sideways, so widen the window.
-const WIDE = { width: 1520, height: 900 };
-const area = (top = 0, height = 900) => ({ x: 336, y: top, width: 1184, height });
+// With all seven columns the table needs 1150 px; narrower, it folds the description into the
+// Mapping column (and more after that), so widen the window until nothing folds.
+const WIDE = { width: 1600, height: 900 };
+const area = (top = 0, height = 900) => ({ x: 336, y: top, width: WIDE.width - 336, height });
 async function open(s) {
   await s.page.setViewportSize(WIDE);
   await s.go("/gpu-mgmt");
@@ -76,8 +77,9 @@ export default {
     async (s) => {
       await open(s);
       await s.fill(search(s), "gpu-02", { wait: 300 });
-      await s.shot(1, search(s), { crop: area(0, 300), scroll: false });
-      await s.shot(2, row(s, "h200-gpu02").locator("td").nth(2), { crop: area(0, 300), scroll: false });
+      // Down past the bottom of the one matching row (its three VM chips make it about 300 px down).
+      await s.shot(1, search(s), { crop: area(0, 340), scroll: false });
+      await s.shot(2, row(s, "h200-gpu02").locator("td").nth(2), { crop: area(0, 340), scroll: false });
       await s.fill(search(s), "a6000", { wait: 300 });
       // The empty table changes too few pixels to start a new frame on its own.
       await newFrame(s, 640);
@@ -104,13 +106,17 @@ export default {
       await s.shot(1, r.locator("td").nth(2).locator("code").first(), { crop: area(), scroll: false });
       await s.click(chip, { wait: 400 });
       const detail = r.locator("xpath=following-sibling::tr[1]");
-      await s.shot(2, [chip, detail], { crop: area(), scroll: false });
+      // The detail row first, so its number does not sit on the chip next to step 3's.
+      await s.shot(2, [detail, chip], { crop: area(), scroll: false });
       await s.shot(3, chip, { crop: area(), scroll: false });
     },
     // s04 Read capacity and VRAM
     async (s) => {
       await open(s);
-      const cap = (id) => row(s, id).locator("td").nth(3);
+      // Stretch each line of the capacity cell 16 px to the left (the text stays put), so a step's
+      // number lands beside the line instead of on the "11 / 17" above it.
+      await s.page.addStyleTag({ content: 'td[data-guide="gpu-mgmt-capacity"] > div{margin-left:-16px;padding-left:16px}' });
+      const cap = (id) => row(s, id).locator('td[data-guide="gpu-mgmt-capacity"]');
       await s.shot(1, cap("h200-gpu01").locator("div").nth(1), { crop: area(), scroll: false });
       await s.shot(2, [cap("rtx4090").locator("div").last(), cap("h200-gpu02").locator("div").last()], { crop: area(), scroll: false });
     },
@@ -123,7 +129,9 @@ export default {
       await s.click(del, { wait: 500 });
       await s.shot(2, s.page.locator('[role="alertdialog"]').getByRole("button", { name: s.t("Delete", "刪除"), exact: true }));
       await s.click(s.page.locator('[role="alertdialog"]').getByRole("button", { name: s.t("Delete", "刪除"), exact: true }), { wait: 900 });
-      await s.shot(3, [s.page.locator("[data-sonner-toast]").first(), s.page.locator("tbody")], { crop: area(0, 720), scroll: false });
+      // The whole remaining table (four rows end about 740 px down), so the outlined list is not cut off.
+      const tb = await s.page.locator("tbody").boundingBox();
+      await s.shot(3, [s.page.locator("[data-sonner-toast]").first(), s.page.locator("tbody")], { crop: area(0, Math.ceil(tb.y + tb.height + 24)), scroll: false });
     },
   ],
 };

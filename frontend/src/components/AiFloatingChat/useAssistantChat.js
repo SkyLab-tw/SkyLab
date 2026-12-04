@@ -284,10 +284,10 @@ export default function useAssistantChat({ overlayMode, onClose, confirmLeave })
     return true;
   }
 
-  /** 頁面按鈕。tour：換過去之後開始那一頁的完整聚光燈導覽。 */
-  function openPage(page, { tour = false } = {}) {
+  /** 頁面按鈕：換到那一頁。 */
+  function openPage(page) {
     if (!page?.path) return Promise.resolve(false);
-    return goAndGuide(page.path, page.state ?? undefined, tour ? { type: "tour" } : null);
+    return goAndGuide(page.path, page.state ?? undefined, null);
   }
 
   /** 流程步驟：換到那一步所在的頁面，並把那一步對應的地方亮出來。 */

@@ -80,7 +80,7 @@ Administrators only. Listing all requests, loading the resource assessment and s
 ### Reject several requests at once
 
 1. Tick the checkbox next to each pending request. Only pending requests can be ticked. Hold Shift to tick a range, or use the select-all box in the batch bar.
-2. The toolbar becomes a batch bar that offers only **Reject**. Approvals must be done one at a time, because each needs its assessment checked.
+2. The toolbar becomes a batch bar with **Approve** and **Reject**. Batch **Approve** works the same way as the steps below: it approves the requests one at a time, oldest first, so each placement sees the capacity the earlier ones reserved, and it skips spec changes whose machine has been deleted. A request that cannot be placed fails and stays ticked with the reason.
 3. Click **Reject**. The dialog lists the requests to be rejected (up to five, then "and N more") and has one **Review Notes** field, saved on every request.
 4. Click **Reject N**. A progress line shows how far it has got. Requests that failed stay ticked so you can try again.
 

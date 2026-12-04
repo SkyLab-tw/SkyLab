@@ -1,6 +1,6 @@
 /**
  * ResourceDetailGuideDemo — 資源詳情的導覽示範頁（/my-resources/demo）
- * 沒有真的機器可看時，導覽改用這頁講解六個分頁。版面一律照正式分頁畫：
+ * 沒有真的機器可看時，導覽改用這頁講解七個分頁。版面一律照正式分頁畫：
  * 共用正式分頁的子元件（KpiCard、StatCard、RrdChart、SliderField、InfoRow、SecretRow）與同一套 class，
  * 正式頁改版時示範頁跟著變。所有按鈕都不會呼叫後端，只有拉桿、分頁切換、複製這類純前端互動照常動作。
  */
@@ -11,6 +11,8 @@ import { createColumnHelper, useTable } from "@tanstack/react-table";
 import styles from "./ResourceDetailPage.module.scss";
 import ov from "./OverviewTab.module.scss";
 import sl from "./SpecificationsTab.module.scss";
+import screen from "./ScreenTab.module.scss";
+import con from "../ConsoleDialog.module.scss";
 import MIcon from "../../../../components/MIcon";
 import DataTable, { DataTableCells } from "../../../../components/DataTable/DataTable";
 import { baseFeatures } from "../../../../components/DataTable/features";
@@ -287,7 +289,7 @@ function DemoOverview({ t, lang }) {
                 <span className={ov.urlItem}>
                   <span className={ov.urlLink}>
                     <MIcon name="open_in_new" size={14} />
-                    {DEMO_URL}
+                    <span className={ov.urlText}>{DEMO_URL}</span>
                   </span>
                   <CopyButton id="url" text={DEMO_URL} copied={copied} onCopy={copy} t={t} />
                 </span>
@@ -310,6 +312,37 @@ function DemoOverview({ t, lang }) {
             </div>
           </div>
         </section>
+      </div>
+    </div>
+  );
+}
+
+/* 示範機是 VM：控制台上是文字模式的登入畫面。內容寫死，不連線 */
+const DEMO_SCREEN_LINES = [
+  `${DEMO_OS} ${DEMO_NAME} tty1`,
+  "",
+  `${DEMO_NAME} login: ${DEMO_USER}`,
+  "Password:",
+  `Welcome to ${DEMO_OS} (GNU/Linux 6.8.0-45-generic x86_64)`,
+  "",
+  `${DEMO_USER}@${DEMO_NAME}:~$ `,
+];
+
+/* ── 畫面：外框與標題列照正式分頁畫，裡面是一張寫死的控制台畫面 ── */
+function DemoScreen({ t }) {
+  return (
+    <div className={`${styles.card} ${screen.frame}`}>
+      <div className={con.header}>
+        <span className={con.headerIcon}><MIcon name="desktop_windows" size={18} /></span>
+        <span className={con.headerTitleGroup}>
+          <span className={con.headerTitle}>{t("VncDialog.titlePrefix", { name: DEMO_NAME })}</span>
+          <span className={`${con.statusDot} ${con.dot_connected}`} />
+          <span className={con.statusText}>{t("VncDialog.statusConnected")}</span>
+        </span>
+      </div>
+      <div className={`${con.terminalArea} ${screen.demoArea}`}>
+        <pre className={screen.demoOutput}>{DEMO_SCREEN_LINES.join("\n")}</pre>
+        <p className={screen.demoNote}>{t("ResourceDetailPage.guideDemoScreenNote")}</p>
       </div>
     </div>
   );
@@ -1066,6 +1099,7 @@ export default function ResourceDetailGuideDemo({ tab, toolbar, onShowOverview }
   const lang = i18n.language || "zh-TW";
 
   if (tab === "overview") return <DemoOverview t={t} lang={lang} />;
+  if (tab === "screen") return <DemoScreen t={t} />;
   if (tab === "monitoring") return <DemoMonitoring t={t} toolbar={toolbar} />;
   if (tab === "specifications") return <DemoSpecifications t={t} />;
   if (tab === "snapshots") return <DemoSnapshots t={t} toolbar={toolbar} />;

@@ -89,6 +89,19 @@ async function hideFloatingAssistant(s) {
   });
 }
 
+// The My Resources table folds columns by its width (at 1440 px Environment / OS goes under the name,
+// Expiry Date under the status), so a column is found by its header, not by its position.
+async function columnIndex(s, en, zh) {
+  const label = s.t(en, zh);
+  const i = await s.page.locator("table").first().locator("thead th")
+    .evaluateAll((ths, l) => ths.findIndex((th) => th.textContent.trim() === l), label);
+  if (i < 0) throw new Error(`no column "${label}"`);
+  return i;
+}
+
+// The power menu opens inside the table; crop to the table so the environment row's name stays in view.
+const tableCrop = (s) => ({ crop: s.page.locator("table").first(), pad: 16 });
+
 // Endpoints the My Resources page and the student home page call.
 function resourcePageMocks(m, getPractice) {
   m.use([
@@ -186,9 +199,10 @@ export default {
         const groupRow = s.page.locator("tr", { hasText: title }).first();
         const table = s.page.locator("table").first();
         const cells = groupRow.locator(":scope > td");
-        await s.shot(1, [cells.nth(0), cells.nth(2), cells.nth(4)], { crop: table });
-        const rows = ["web-frontend", "api-server", "postgres-db"].map((n) => s.page.locator("tr", { hasText: n }).first().locator(":scope > td").first());
-        await s.shot(2, [groupRow.getByRole("button", { name: new RegExp(title) }), ...rows], { crop: table });
+        // Name cell (title, "3 machines · managed as a group", Quick Practice Environment) and the running count.
+        await s.shot(1, [cells.nth(0), cells.nth(await columnIndex(s, "IP Address", "IP 位址"))], { crop: table });
+        const names = ["web-frontend", "api-server", "postgres-db"].map((n) => s.page.locator("tbody tr", { hasText: n }).first().getByText(n, { exact: true }).first());
+        await s.shot(2, [groupRow.getByRole("button", { name: new RegExp(title) }), ...names], { crop: table });
         await s.go("/dashboard", { wait: 1200 });
         const card = s.page.locator("article", { hasText: "api-server" }).first();
         const enter = card.getByRole("button", { name: s.t("Enter Machine", "進入機器") });
@@ -201,11 +215,11 @@ export default {
       run: async (s) => {
         await s.go("/my-resources", { wait: 900 });
         const btn = s.page.getByRole("button", { name: s.t("Group power", "整組電源") }).first();
-        await s.shot(1, btn);
+        await s.shot(1, btn, tableCrop(s));
         await s.click(btn);
         const start = s.page.getByRole("menuitem", { name: s.t("Start all", "整組開機") }).or(s.page.getByRole("button", { name: s.t("Start all", "整組開機") })).first();
         const stop = s.page.getByRole("menuitem", { name: s.t("Shut down all", "整組關機") }).or(s.page.getByRole("button", { name: s.t("Shut down all", "整組關機") })).first();
-        await s.shot(2, [start, stop]);
+        await s.shot(2, [start, stop], tableCrop(s));
       },
     },
     // s06 End the practice early
@@ -216,7 +230,7 @@ export default {
         const btn = s.page.getByRole("button", { name: s.t("Group power", "整組電源") }).first();
         await s.click(btn);
         const end = s.page.getByRole("menuitem", { name: s.t("End Practice", "結束練習") }).or(s.page.getByRole("button", { name: s.t("End Practice", "結束練習") })).first();
-        await s.shot(1, end);
+        await s.shot(1, end, tableCrop(s));
         await s.click(end, { wait: 600 });
         const dialog = s.page.locator('[role="dialog"],[role="alertdialog"]').last();
         await s.shot(2, dialog.getByRole("button", { name: s.t("End Practice", "結束練習") }));

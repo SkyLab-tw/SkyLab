@@ -17,6 +17,8 @@ The page header shows the term and location, the class name, and a line with the
 
 Opening an active class from the class list (without a section in the address) takes you straight to **Class Monitoring**; other classes open on **Class Overview**. Each tab has its own address (`/overview`, `/students`, `/machines`, `/weekly`, `/progress`, `/ai`), so a refresh or bookmark returns to the same tab.
 
+When the window is too narrow for the whole tab bar of an active class, the tabs that do not fit (usually **Class Monitoring** and **AI Check**) move into **More** at the right end of the bar; open **More** to choose one. This happens sooner in English, where the tab names are longer. The tab you are on always stays on the bar.
+
 ## Before you start
 
 - Create the class first in [Class setup](/manual/class-setup); the workspace opens for an existing class.
@@ -142,7 +144,7 @@ When the status card says **Some machines or network settings failed**:
 **Class Monitoring** is available only when the class is active. Before that, the tab shows a locked notice.
 
 1. The **Student Usage Heatmap** updates every 10 seconds. The badge at the top right shows **Updates every 10 seconds**, **Loading live data** or **Update failed**.
-2. If each student has several machines, choose the machine on the left (**Machine 01**, **Machine 02**, ...). Switch the metric between **CPU** and **RAM** on the right.
+2. If each student has several machines, click a machine's name on the left (the name it has in the teaching environment) to choose which one to look at. Switch the metric between **CPU** and **RAM** on the right.
 3. The summary shows how many machines are **Powered on**, the **Average** usage and how many students are under **High load**.
 4. Each tile is one student (seat number and name). Darker means busier; light red is high load (80% or more); a dashed border means powered off; a dotted border means no data yet. Hover a tile to see the email, machine and value.
 5. The **Needs attention** list shows students under high load (highest first) and students whose machine is off while others are on. If every machine is off, it shows a single note instead.
@@ -153,7 +155,7 @@ When the status card says **Some machines or network settings failed**:
 
 1. In the heatmap or the **Needs attention** list, click a running student machine.
 2. For a VM, a live view of the student's desktop opens. Click **Take control** to use the keyboard and mouse on the student's screen, and **Release control** to give it back. Use **Fullscreen** if needed.
-3. For an LXC container, a terminal to the container opens.
+3. For an LXC container, a terminal to the container opens. It is the same terminal the student is using: you see what is on the student's screen, and what you type appears there too.
 4. Close the window when you are done; control is released automatically when the view closes.
 
 ![Open a student's machine (numbers match the steps above)](/manual-shots/en/class-workspace/s12.webp)

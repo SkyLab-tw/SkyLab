@@ -1,6 +1,6 @@
 # Resource Detail
 
-The detail page gathers everything about one machine: its status and login details, live and historical usage, spec changes, snapshots or backups, the operation history, and advanced settings such as lifecycle, firewall, boot options, login credentials and sharing. Open it by clicking a machine's row on My Resources. Path: `/my-resources/<vmid>`.
+The detail page gathers everything about one machine: its status and login details, its screen (terminal or remote desktop), live and historical usage, spec changes, snapshots or backups, the operation history, and advanced settings such as lifecycle, firewall, boot options, login credentials and sharing. Open it by clicking a machine's row on My Resources. Path: `/my-resources/<vmid>`.
 
 ## Who can use it
 
@@ -9,7 +9,7 @@ Anyone who can see the machine on [My Resources](/manual/my-resources). What you
 | Your access | Tabs you see | What you can change |
 | --- | --- | --- |
 | **Owner** (your personal machine) | All tabs | Everything described on this page |
-| **Shared with you** | **Overview**, **Monitoring**, **Advanced Settings** | Nothing; a notice says you can start, stop and use the console but not change settings. Credentials are not shown, and Advanced Settings shows only the lifecycle |
+| **Shared with you** | **Overview**, **Screen**, **Monitoring**, **Advanced Settings** | Nothing; a notice says you can start, stop and use the console but not change settings. Credentials are not shown, and Advanced Settings shows only the lifecycle |
 | **Class member** (your class machine) | All tabs | Settings managed by the teacher are read-only or hidden; specs are fixed and the expiry cannot be extended |
 | **Class teacher** | All tabs | Manages the students' class machines |
 | **Administrator** | All tabs | Applies spec changes directly instead of requesting them. Administrators usually open this page from [Resource Management](/manual/resource-management), at `/resource-mgmt/<vmid>` |
@@ -18,15 +18,15 @@ The VMID is shown only to teachers and administrators.
 
 ## Before you start
 
-- Power actions (start, shut down, reboot), the console and deletion are on the [My Resources](/manual/my-resources) list, not on this page.
+- Power actions (start, shut down, reboot) and deletion are on the [My Resources](/manual/my-resources) list, not on this page. The console is in both places: a button on the list, and the **Screen** tab here.
 - Many actions run in the background. Their progress is visible on the [Background Jobs](/manual/jobs) page.
 
 ## Step by step
 
 ### Move between tabs
 
-1. Use the tab bar under the title: **Overview**, **Monitoring**, **Specifications**, **Snapshots** or **Backups**, **Audit Log**, **Advanced Settings**.
-2. Some tabs place their buttons (time range, **Create Snapshot**, **Create Backup**) at the right end of the tab bar.
+1. Use the tab bar under the title: **Overview**, **Screen**, **Monitoring**, **Specifications**, **Snapshots** or **Backups**, **Audit Log**, **Advanced Settings**. Tabs that do not fit are folded into **More** at the end of the bar. The address keeps the tab you are on, so reloading the page or opening it in another browser tab returns to the same tab.
+2. Some tabs place their buttons (time range, **Create Snapshot**, **Create Backup**) at the right end of the tab bar, or on a row under it when the tab bar has no room left.
 3. **Back to list** at the top right returns to My Resources.
 
 ![Move between tabs (numbers match the steps above)](/manual-shots/en/resource-detail/s01.webp)
@@ -59,7 +59,7 @@ In **Connection & Credentials** on the Overview tab:
 
 ### Watch usage on the Monitoring tab
 
-1. Choose a time range at the right of the tab bar: **Last 1 Hour**, **Last 1 Day**, **Last 1 Week**, **Last 1 Month** or **Last 1 Year**.
+1. Choose a time range next to the tab bar: **Last 1 Hour**, **Last 1 Day**, **Last 1 Week**, **Last 1 Month** or **Last 1 Year**.
 2. The cards at the top show **CPU Usage**, memory, disk and network.
 3. Under **Historical Data**, switch the chart between **CPU**, memory and network (download and upload).
 
@@ -98,7 +98,7 @@ Badges on the list:
 
 ### Reset the machine to its initial state
 
-1. On the **Snapshots** tab, click **One-Click Reset** at the right of the tab bar.
+1. On the **Snapshots** tab, click **One-Click Reset** next to the tab bar.
 2. Confirm **Reset**. The machine is restored to the initial snapshot and rebooted; every change since then is lost. The reset runs in the background.
 
 **One-Click Reset** is disabled when the machine has no initial snapshot. Teachers and administrators can create one with **Create Initial Snapshot**.
@@ -161,9 +161,9 @@ After a host restart, only machines that were running are started again automati
 ### Reset the login password
 
 1. In **Advanced Settings › Login credentials**, click **Reset password**.
-2. Leave **Set my own password** unticked to let the system generate one, or tick it and type a **New password** (at least 8 characters, no spaces; Windows machines also show the Windows rules).
-3. Click **Reset password**. A running VM reboots automatically to apply it; save your work first.
-4. The new password is shown once, with **Copy**. A system-generated password stays visible on the Overview tab; a password you chose is not kept and cannot be shown again.
+2. Choose **Generate** to let the system create a password, or **Set my own** and type a **New password** (at least 8 characters, no spaces; Windows machines also show the Windows rules). The rules are ticked off as you type.
+3. Click **Generate password** or **Set password**. When the VM is running, the dialog warns that it reboots automatically to apply the password; save your work first.
+4. The new password appears in the card with **Copy**; click **Got it** once you have noted it. A system-generated password stays visible on the Overview tab; a password you chose is not kept and cannot be shown again.
 
 Containers must be running to change credentials ("start it first").
 
@@ -171,7 +171,7 @@ Containers must be running to change credentials ("start it first").
 
 ### Manage SSH keys
 
-1. **Regenerate key** (in the same card) creates a new platform key pair. The old private key stops working immediately. The new private key is shown once: click **Download** and keep it.
+1. **Regenerate key** (in the same card) creates a new platform key pair. The old private key stops working immediately. The new private key appears in the card with **Copy** and **Download**; keep a copy. It can also be found on the Overview tab later.
 2. Under **Authorized public keys**, paste your own public key (ssh-ed25519 or ssh-rsa) and click **Add key**.
 3. To remove a key, click its delete icon and confirm. The **Platform key** cannot be removed here.
 
@@ -188,6 +188,17 @@ On VMs, credentials are applied through cloud-init: key changes take effect afte
 Class machines cannot be shared or transferred. The new owner's quota must have room for the machine.
 
 ![Share the machine or transfer ownership (numbers match the steps above)](/manual-shots/en/resource-detail/s15.webp)
+
+### Use the machine's screen
+
+1. Open the **Screen** tab. A VM shows its remote desktop and a container its terminal: the same screen the **Enter** button on My Resources opens, placed in the page instead of a window.
+2. The bar above the screen shows the connection status and the screen's own buttons: **Ctrl+Alt+Del** and **Paste text** for a VM, **Clear** and **Reset** for a terminal, and the fullscreen icon.
+3. Click inside the screen to give it the keyboard, then work as usual.
+4. When the machine cannot be used, the tab says why instead of connecting: it is not running, it is still starting, or it is outside its approved time window. The screen appears by itself once the machine is running.
+
+The tab has its own address (`?tab=screen`), so you can reload it, or open it in another browser tab to see two machines side by side. Leaving the tab disconnects. A container's terminal is kept for a while (15 minutes by default), so coming back brings its screen back.
+
+![Use the machine's screen (numbers match the steps above)](/manual-shots/en/resource-detail/s16.webp)
 
 ## Fields and options
 

@@ -175,10 +175,11 @@ async function expandSelect(loc, rows) {
 
 const field = (s, name) => s.page.locator(`[data-field="${name}"]`);
 const reqRow = (s, host) => s.page.locator("tr", { hasText: host }).first();
-// The badge plus its note icon (the status column is off-screen at 1440 px until scrolled to).
-const statusOf = (s, host) => reqRow(s, host).locator("td").nth(8).locator("div > span").first();
-const noteOf = (s, host) => reqRow(s, host).locator("td").nth(8).locator("div > span").nth(1);
-const actionsCell = (s, host) => reqRow(s, host).locator("td").nth(9);
+// The badge plus its note icon. Columns fold into others by width, so cells are found by
+// their content's class, not by position.
+const statusOf = (s, host) => reqRow(s, host).locator('[class*="_statusCell_"] > span').first();
+const noteOf = (s, host) => reqRow(s, host).locator('[class*="_statusCell_"] > span').nth(1);
+const actionsCell = (s, host) => reqRow(s, host).locator('[class*="_rowActions_"]');
 
 async function blurAll(s) {
   await s.page.evaluate(() => document.activeElement?.blur?.());
@@ -300,11 +301,12 @@ export default {
       await os.evaluate((el) => { el.removeAttribute("size"); el.style.height = ""; el.style.backgroundImage = ""; });
       await pickOs(s, IMG_UBUNTU);
       await scrollTo(s, os, "center");
-      await mark(s, 3, [os, field(s, "ostemplate template_id").locator("p").first()], { h: 360 });
+      await mark(s, 3, [os, field(s, "ostemplate template_id").locator("p").first()], { h: 440 });
       s.m.state.failOs = true;
       await openForm(s);
       const retry = field(s, "ostemplate template_id").getByRole("button", { name: s.t("Retry", "重試") });
-      await mark(s, 4, retry, { h: 300, newFrame: true });
+      // The error line with its Retry link (the badge would hide the small link on its own).
+      await mark(s, 4, retry.locator(".."), { h: 300, newFrame: true });
     },
 
     // s03 Set the login account and password
@@ -441,11 +443,24 @@ export default {
       await s.go("/my-requests");
       await scrollTo(s, statusOf(s, "flask-blog-lab"), "nearest", "center");
       const hosts = ["flask-blog-lab", "jupyter-ml-lab", "docker-lab", "ubuntu-desktop", "cuda-training", null, "game-server", "old-notes", "summer-project"];
+      // The rows are tall (folded columns add lines): the list is shown in two frames, each
+      // cropped at row edges, from the page title to cuda-training and from redis-cache to the end.
+      const crop = async (from, to, above) => {
+        const a = await from.boundingBox();
+        const b = await reqRow(s, to).boundingBox();
+        return { x: 340, y: a.y - above, width: 1100, height: b.y + b.height + 12 - (a.y - above) };
+      };
       for (let i = 0; i < hosts.length; i++) {
         const t = !hosts[i] ? [statusOf(s, "redis-cache"), statusOf(s, "mysql-lab")]
           : ["cuda-training", "game-server"].includes(hosts[i]) ? [statusOf(s, hosts[i]), noteOf(s, hosts[i])]
           : statusOf(s, hosts[i]);
-        await mark(s, i + 1, t);
+        if (i === 5) {
+          await scrollTo(s, reqRow(s, "redis-cache"), "start");
+          await s.page.evaluate(() => window.scrollBy(0, -40));
+          await s.page.waitForTimeout(250);
+        }
+        const area = i < 5 ? await crop(s.page.locator("h1").first(), "cuda-training", 12) : await crop(reqRow(s, "redis-cache"), "summer-project", 0);
+        await s.shot(i + 1, t, { crop: area, scroll: false, newFrame: i === 5 });
       }
     },
 
@@ -466,8 +481,10 @@ export default {
       await scrollTo(s, btn, "center", "end");
       await mark(s, 1, [statusOf(s, "redis-cache"), btn], { h: 360 });
       await s.click(btn, { wait: 700 });
-      await scrollTo(s, reqRow(s, "redis-cache"), "start", "end");
-      await mark(s, 2, statusOf(s, "redis-cache"), { h: 360, newFrame: true });
+      // Centred, so the toast at the top of the window stays out of the frame.
+      await scrollTo(s, reqRow(s, "redis-cache"), "center", "end");
+      await s.page.mouse.move(200, 600);
+      await mark(s, 2, statusOf(s, "redis-cache"), { h: 300, newFrame: true });
     },
 
     // s11 Apply or cancel a spec change
@@ -478,13 +495,14 @@ export default {
       const again = specRow("cuda-training").getByRole("button", { name: s.t("Apply Again", "重新套用") });
       const cancel = specRow("capstone-web").getByRole("button", { name: s.t("Cancel", "撤銷") });
       await scrollTo(s, specRow("ubuntu-desktop").getByRole("button", { name: s.t("Cancel", "撤銷") }), "center", "end");
-      await mark(s, 1, apply, { h: 220 });
+      await mark(s, 1, apply, { h: 300 });
       await s.click(apply, { wait: 500 });
       await s.shot(1, s.page.getByRole("alertdialog").getByRole("button", { name: s.t("Shut down and apply", "關機並套用") }));
       await s.press("Escape", { wait: 400 });
       await blurAll(s);
       await s.page.mouse.move(200, 600);
-      await mark(s, 2, [specRow("cuda-training").locator("td").nth(5).locator("div > span").first(), specRow("cuda-training").locator("td").nth(5).locator("div > span").nth(1), again], { h: 380, newFrame: true });
+      const specStatus = specRow("cuda-training").locator('[class*="_statusCell_"] > span');
+      await mark(s, 2, [specStatus.first(), specStatus.nth(1), again], { h: 470, newFrame: true });
       await mark(s, 3, cancel, { h: 380 });
     },
   ]),

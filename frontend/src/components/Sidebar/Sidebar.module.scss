@@ -29,13 +29,20 @@
     transform: translateX(0);
   }
 
-  /* 液態玻璃在窄螢幕是蓋在內容上的抽屜：2px 的清透玻璃會讓底下頁面的字透上來、跟選單疊成一團。
-     抽屜狀態改成重霧＋較不透明的塗層（亮邊、陰影照舊）；桌機並排時背後只有背景，維持清透 */
+  /* 窄螢幕的側欄是蓋在內容上的抽屜，背後是整頁文字而不是背景：
+     液態玻璃 2px 的清透玻璃會讓底下的字透上來跟選單疊成一團。
+     抽屜狀態毛玻璃／液態玻璃統一 60% 塗層＋24px 重霧：字糊成色塊、保留玻璃感（太白被否決）。
+     不支援 backdrop-filter 的瀏覽器只剩半透明底、字會清楚透上來，退回接近不透明。
+     白底／黑底本來就不透明不必動；桌機並排時背後只有背景，維持清透 */
   @media (max-width: $breakpoint-sidebar - 0.02px) {
-    :global(body[data-style="liquid"]) & {
-      background: color-mix(in srgb, var(--color-surface) 86%, transparent);
-      backdrop-filter: blur(16px) saturate(1.4);
-      -webkit-backdrop-filter: blur(16px) saturate(1.4);
+    :global(body:not([data-style="white"]):not([data-style="black"])) & {
+      background: color-mix(in srgb, var(--color-surface) 60%, transparent);
+      backdrop-filter: blur(24px) saturate(1.6);
+      -webkit-backdrop-filter: blur(24px) saturate(1.6);
+
+      @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+        background: color-mix(in srgb, var(--color-surface) 96%, transparent);
+      }
     }
   }
 

@@ -130,7 +130,7 @@
 - Pool、ISO 與備份 storage、Gateway IP 與預設節點只套用到在這組連線建立的機器，不同叢集可以設不同值。跨叢集共用的放置與排程參數在[資源排程](/zh-TW/manual/scheduler)。
 - 「在線」與「離線」是平台最近一次連到該節點（同步，或對該叢集建立 API 連線時）的結果，不是即時檢查。
 - 某一列正在測試、同步或刪除時，該列的按鈕會停用。
-- 節點即時用量、趨勢圖與警告請到[資源監控](/zh-TW/manual/monitoring)查看，頁首也有連結。
+- 節點即時用量、趨勢圖與警告請到[資源監控](/zh-TW/manual/monitoring)查看，這一頁不顯示。
 - 機器磁碟可以放哪些 storage，以及各 storage 的速度等級、優先度與啟用與否，在[儲存空間](/zh-TW/manual/storage)管理；機器的網段在[IP 管理](/zh-TW/manual/ip-management)設定。
 
 ## 相關頁面

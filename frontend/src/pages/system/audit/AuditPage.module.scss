@@ -94,10 +94,18 @@
   font-size: $font-size-14;
   outline: none;
   max-width: 220px;
+  /* 選中的選項比框寬時以省略號收尾，不要硬切在字中間 */
+  text-overflow: ellipsis;
 
   &:focus {
     border-color: var(--color-primary);
   }
+}
+
+/* 使用者下拉的選項是「姓名＋信箱」，220px 連一般長度的校園信箱都放不下；放寬到放得下，
+   工具列本來就會換行（起訖日期整組換到下一行） */
+.filterSelectWide {
+  max-width: 320px;
 }
 
 /* 起訖日期：欄位名稱常駐在框裡（iPad 上沒填的原生日期欄是一格空白，看不出是什麼），

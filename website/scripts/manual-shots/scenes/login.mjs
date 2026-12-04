@@ -200,8 +200,9 @@ export default {
         await s.settle(400);
         await s.shot(1, null, { crop: card(s), pad: 48 });
         await s.shot(2, s.page.getByRole("status"), { crop: card(s), pad: 48 });
-        // The link sits right under the status line: its own frame keeps badge 3 off the text.
-        await shotNew(s, 3, s.page.getByRole("link", { name: s.t("Continue", "繼續") }), { crop: card(s), pad: 48 });
+        // Same screen as steps 1 and 2: in the current card the link sits far enough below the status
+        // line that badge 3 stays off the text, so no second, nearly identical frame is needed.
+        await s.shot(3, s.page.getByRole("link", { name: s.t("Continue", "繼續") }), { crop: card(s), pad: 48 });
       },
     },
     // s08 Authorize the SkyLab Connect desktop app
@@ -211,7 +212,8 @@ export default {
       },
       run: async (s) => {
         await openLogin(s, "/login?device_code=SKY-7Q4M-2K9D");
-        await s.shot(1, [s.page.locator('[class*="_subtitle_"]').first(), s.page.locator('[class*="_deviceNotice_"]').first()], { crop: card(s), pad: 32 });
+        // The sign-in card has no subtitle any more; the device notice above the form says it all.
+        await s.shot(1, s.page.locator('[class*="_deviceNotice_"]').first(), { crop: card(s), pad: 32 });
         await fillPassword(s);
         await s.click(loginButton(s), { wait: 900 });
         const approve = s.page.getByRole("button", { name: s.t("Authorize this device", "授權此裝置") });

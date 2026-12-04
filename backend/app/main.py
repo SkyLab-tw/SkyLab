@@ -66,6 +66,7 @@ from app.services.llm_gateway.relay_service import (
 from app.services.monitoring import system_health_service
 from app.services.network import wireguard_service
 from app.services.notification import web_push_service
+from app.services.resource.terminal_session_manager import terminal_session_manager
 from app.services.scheduling import vm_request_schedule_service
 
 _SECURITY_HEADERS: list[tuple[str, str]] = [
@@ -197,6 +198,8 @@ async def lifespan(app: FastAPI):
         await _cancel_and_wait(observation_task)
         for task in (scheduler_task, wireguard_task, push_task):
             await _cancel_and_wait(task)
+        # 後端替機器保留著的 LXC 終端連線：關閉時收掉，不留著對 PVE 的連線
+        await terminal_session_manager.shutdown()
         await shutdown_background_runner()
         await asyncio.to_thread(shutdown_script_executor)
         await close_ai_capacity()
@@ -299,9 +302,11 @@ async def websocket_vnc_proxy(
 
 
 @app.websocket("/ws/terminal/{vmid}")
-async def websocket_terminal_proxy(websocket: WebSocket, vmid: int, token: str = ""):
+async def websocket_terminal_proxy(
+    websocket: WebSocket, vmid: int, token: str = "", events: bool = False
+):
     with track_websocket("terminal"):
-        await terminal_proxy(websocket, vmid, token=token)
+        await terminal_proxy(websocket, vmid, token=token, events=events)
 
 
 @app.websocket("/ws/jobs")

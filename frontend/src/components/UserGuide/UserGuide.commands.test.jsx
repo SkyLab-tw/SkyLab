@@ -144,27 +144,6 @@ test("不認得的步驟編號不做事", async () => {
   expect(dialog()).toBeNull();
 });
 
-test("完整導覽命令：開始這一頁的導覽，照常記為看過", async () => {
-  await render();
-  await act(async () => { executeGuideCommand({ type: "tour" }); });
-  await advance();
-  expect(dialog()).not.toBeNull();
-  expect(dialog().textContent).toContain("UserGuide.skipButton");
-  expect(localStorage.getItem(SEEN_KEY)).toBe("completed");
-});
-
-test("換頁後的完整導覽：到了那一頁自動開始，即使看過了、也不是學生", async () => {
-  localStorage.setItem(SEEN_KEY, "completed");
-  state.user = { id: "u1", role: "teacher", seen_user_guides: ["my-resources"] };
-  requestGuideOnArrival("/my-resources", { type: "tour" });
-  await render();
-  await advance();
-  expect(dialog()).not.toBeNull();
-  expect(dialog().textContent).toContain("UserGuide.skipButton");
-  // 命令用過就清掉，重新 render 不會再開一次
-  expect(peekArrivalCommand("/my-resources")).toBeNull();
-});
-
 test("換頁後的單步打光：到了那一頁把指定的地方亮出來", async () => {
   route.pathname = "/dashboard";
   await render();
@@ -179,9 +158,9 @@ test("換頁後的單步打光：到了那一頁把指定的地方亮出來", as
 });
 
 test("別頁的命令不會在這一頁被執行", async () => {
-  requestGuideOnArrival("/firewall", { type: "tour" });
+  requestGuideOnArrival("/firewall", { type: "spot", stepId: "0" });
   await render();
   await advance();
   expect(dialog()).toBeNull();
-  expect(peekArrivalCommand("/firewall")).toEqual({ type: "tour" });
+  expect(peekArrivalCommand("/firewall")).toEqual({ type: "spot", stepId: "0" });
 });

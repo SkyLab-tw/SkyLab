@@ -1,7 +1,24 @@
-import { Fragment } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import MIcon from "../MIcon";
 import styles from "./Stepper.module.scss";
+
+/**
+ * 標籤全部排開放不下時收成精簡版（只留目前步驟的標籤，其他只剩圓點），跟手機版同一個樣子。
+ * 看的是步驟列自己的寬度而不是視窗寬度：桌機開著 AI 助手時內容區只剩一半，
+ * 英文的五個步驟排不下，目前步驟會被捲到看不見的地方。
+ * 直接改 DOM 屬性、不走 state：量與改在同一個 layout effect／ResizeObserver 回呼內做完，畫面不會先閃一次溢出的樣子。
+ */
+function fitTrack(track) {
+  if (!track) return;
+  /* 先恢復完整標籤，把寬度壓到 0 量「連線縮到最短時最少要多寬」，再跟實際寬度比 */
+  track.removeAttribute("data-compact");
+  const width = track.style.width;
+  track.style.width = "0";
+  const needed = track.scrollWidth;
+  track.style.width = width;
+  if (needed > track.clientWidth + 1) track.setAttribute("data-compact", "");
+}
 
 /**
  * 全站共用的步驟列（圓點連線 stepper）。
@@ -19,10 +36,30 @@ import styles from "./Stepper.module.scss";
 export default function Stepper({ steps, extras = [], activeKey, onSelect, ariaLabel, className }) {
   const { t } = useTranslation("components");
   const reached = (step) => step.done || step.key === activeKey;
+  const trackRef = useRef(null);
+
+  /* 會改變「排開要多寬」的東西：有哪些步驟、標籤文字（換語言）、哪一步是目前步驟（字較粗） */
+  const layoutSignature = `${activeKey}|${[...steps, ...extras].map((item) => `${item.key}:${item.label}`).join("|")}`;
+  useLayoutEffect(() => {
+    fitTrack(trackRef.current);
+  }, [layoutSignature]);
+  /* 外層變寬變窄（開關 AI 助手、縮放視窗）與字型載入完成後再量一次 */
+  useEffect(() => {
+    const track = trackRef.current;
+    if (!track || typeof ResizeObserver === "undefined") return undefined;
+    let alive = true;
+    const observer = new ResizeObserver(() => fitTrack(track));
+    observer.observe(track);
+    document.fonts?.ready?.then(() => { if (alive) fitTrack(track); });
+    return () => {
+      alive = false;
+      observer.disconnect();
+    };
+  }, []);
 
   return (
     <nav className={`${styles.stepper}${className ? ` ${className}` : ""}`} aria-label={ariaLabel}>
-      <ol className={styles.track}>
+      <ol ref={trackRef} className={styles.track}>
         {steps.map((step, index) => {
           const active = step.key === activeKey;
           return (

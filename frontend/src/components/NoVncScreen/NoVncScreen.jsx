@@ -4,7 +4,7 @@
  * 原本用 react-vnc 的 VncScreen，它有三個讓鍵盤「有時候卡住」的設計：
  * - 滑鼠離開畫面就把 noVNC 畫布 blur、移回來才 focus。noVNC 每次按下滑鼠都會蓋一層
  *   全視窗的捕捉層，Chrome 在放開時就判定游標已離開畫面，所以在遠端畫面點一下或拖曳
- *   之後鍵盤就進不了機器，要等滑鼠再移動才恢復；游標停在標題列、剪貼簿面板或對話框外
+ *   之後鍵盤就進不了機器，要等滑鼠再移動才恢復；游標停在標題列或對話框外
  *   也一樣。
  * - 畫布失焦時 noVNC 不會放開按著的鍵（只在整個視窗失焦時放），離開那一刻按著的
  *   Ctrl／Shift 會永遠卡在機器裡。
@@ -19,13 +19,13 @@
  * @param {boolean} scaleViewport 遠端畫面縮放到容器大小
  * @param {string} background 容器底色
  * @param {boolean} focusOnClick 點畫面就取得鍵盤焦點
- * @param ref focus()、blur()、sendCtrlAltDel()、clipboardPaste(text)、disconnect()、rfb
+ * @param ref focus()、blur()、sendCtrlAltDel()、disconnect()、rfb
  */
 import { useEffect, useImperativeHandle, useRef } from "react";
 /* 套件的 exports 只開放根路徑（對應 core/rfb.js） */
 import RFB from "@novnc/novnc";
 
-const FORWARDED_EVENTS = ["connect", "disconnect", "clipboard", "securityfailure"];
+const FORWARDED_EVENTS = ["connect", "disconnect", "securityfailure"];
 
 function applySettings(rfb, { viewOnly, scaleViewport, background, focusOnClick }) {
   rfb.viewOnly = viewOnly;
@@ -44,7 +44,6 @@ export default function NoVncScreen({
   focusOnClick = true,
   onConnect,
   onDisconnect,
-  onClipboard,
   onSecurityFailure,
   className,
   style,
@@ -57,7 +56,6 @@ export default function NoVncScreen({
   callbacksRef.current = {
     connect: onConnect,
     disconnect: onDisconnect,
-    clipboard: onClipboard,
     securityfailure: onSecurityFailure,
   };
   const settingsRef = useRef({});
@@ -103,7 +101,6 @@ export default function NoVncScreen({
       focus: () => connectionRef.current?.rfb.focus({ preventScroll: true }),
       blur: () => connectionRef.current?.rfb.blur(),
       sendCtrlAltDel: () => connectionRef.current?.rfb.sendCtrlAltDel(),
-      clipboardPaste: (text) => connectionRef.current?.rfb.clipboardPasteFrom(text),
       disconnect: () => {
         const connection = connectionRef.current;
         if (!connection || connection.closed) return;

@@ -48,7 +48,7 @@ The **Background Jobs** button with the bell icon in the sidebar is a quick view
 ### Turn on desktop notifications
 
 1. In the sidebar quick view, click the settings icon (**Notification settings**).
-2. Tick **Desktop notifications** and allow notifications when the browser asks. When this tab is in the background, finished jobs and new reminders then appear as system notifications.
+2. Turn on the **Desktop notifications** switch and allow notifications when the browser asks. When this tab is in the background, finished jobs and new reminders then appear as system notifications.
 3. Read the line under the switch. "Background push is on" means you are notified even after the tab is closed. Other messages explain why only open tabs are notified (the browser does not support it, the server has not enabled background push, or the subscription failed; turn the switch off and on to retry).
 4. Administrators also see **Only notify my jobs**, which stops notifications about other users' tasks.
 

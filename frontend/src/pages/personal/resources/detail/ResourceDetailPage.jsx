@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import styles from "./ResourceDetailPage.module.scss";
 import MIcon from "../../../../components/MIcon";
@@ -11,6 +11,7 @@ import {
 } from "../../../../queries/resourceDetail";
 import { useResourceAuditLogsQuery } from "../../../../queries/auditLogs";
 import OverviewTab from "./OverviewTab";
+import ScreenTab from "./ScreenTab";
 import MonitoringTab from "./MonitoringTab";
 import SpecificationsTab from "./SpecificationsTab";
 import SnapshotsTab from "./SnapshotsTab";
@@ -19,11 +20,14 @@ import AuditLogsTab from "./AuditLogsTab";
 import AdvancedSettingsTab from "./AdvancedSettingsTab";
 import ResourceDetailGuideDemo from "./ResourceDetailGuideDemo";
 import PageHeader from "../../../../components/PageHeader/PageHeader";
+import NotFoundState from "../../../../components/ErrorState/NotFoundState";
 import Tabs from "../../../../components/Tabs/Tabs";
 
-/* sharedOnly=false 的分頁只有擁有者／管理員看得到；被分享的使用者只能看總覽、監控與進階設定裡的唯讀卡片 */
+/* sharedOnly=false 的分頁只有擁有者／管理員看得到；被分享的使用者只能看總覽、畫面、監控與進階設定裡的唯讀卡片
+   （被分享的人可以用主控台，所以畫面分頁也給）。畫面分頁的圖示依機器類型換，見 tabIcon */
 const TABS = [
   { key: "overview",       labelKey: "ResourceDetailPage.tabOverview", icon: "info", sharedOnly: true },
+  { key: "screen",         labelKey: "ResourceDetailPage.tabScreen", icon: "desktop_windows", sharedOnly: true },
   { key: "monitoring",     labelKey: "ResourceDetailPage.tabMonitoring", icon: "monitor_heart", sharedOnly: true },
   { key: "specifications", labelKey: "ResourceDetailPage.tabSpecifications", icon: "tune", sharedOnly: false },
   { key: "snapshots",      labelKey: "ResourceDetailPage.tabSnapshots", icon: "photo_camera", sharedOnly: false },
@@ -58,8 +62,23 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
   const navigate = useNavigate();
   const params = useParams();
   const isGuideDemo = params.vmid === "demo";
-  const vmid = isGuideDemo ? 100 : Number.parseInt(params.vmid, 10);
-  const [tab, setTab] = useState("overview");
+  /* 網址的編號不是正整數（例如開通中、還沒有 VMID 的機器組出 /my-resources/null）：
+     不打 API、不畫分頁，直接說找不到，不要出現「#NaN」加一句通用錯誤 */
+  const invalidVmid = !isGuideDemo && !/^[1-9]\d*$/.test(params.vmid ?? "");
+  const vmid = isGuideDemo ? 100 : invalidVmid ? null : Number(params.vmid);
+  const queriesEnabled = !isGuideDemo && !invalidVmid;
+  /* 目前的分頁寫在網址（?tab=…，總覽不寫）：重新整理或另開瀏覽器分頁會停在同一個分頁，
+     畫面分頁才有自己的網址。切分頁用 replace，上一頁仍然是回清單，不是倒退一個個分頁 */
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tab = searchParams.get("tab") ?? "overview";
+  const setTab = (key) => {
+    setSearchParams((current) => {
+      const next = new URLSearchParams(current);
+      if (key === "overview") next.delete("tab");
+      else next.set("tab", key);
+      return next;
+    }, { replace: true });
+  };
   /* 分頁列右側的工具槽：分頁元件把自己的控制項（時間範圍、快照按鈕）portal 進來，
      與分頁切換器同列；用 state 存節點，掛載完成後子元件才拿得到 portal 目標 */
   const [tabToolbar, setTabToolbar] = useState(null);
@@ -70,7 +89,7 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
      這裡只要身分，不輪詢；總覽分頁會用同一份快取每 30 秒刷新。
      失敗過的判斷看 errorUpdateCount：沒有資料時重抓會把 isError 暫時清掉，
      不能因為重抓中就把已經決定的分頁收起來又放回去 */
-  const detailQuery = useResourceQuery(vmid, { enabled: !isGuideDemo, refetchInterval: false });
+  const detailQuery = useResourceQuery(vmid, { enabled: queriesEnabled, refetchInterval: false });
   let access = null; // { access_role, can_manage, owner_email, … }
   if (isGuideDemo) access = DEMO_ACCESS;
   else if (detailQuery.data !== undefined) access = toAccess(detailQuery.data);
@@ -78,7 +97,7 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
 
   /* 快照可用性：後端即時問 PVE 這台機器「當下」能不能做快照（磁碟所在 storage 不支援時為否）。
      查不到（含被分享者無權限、重查失敗）一律當不可用：寧可少一個分頁，也不露出按了必失敗的功能 */
-  const snapshotCapabilityQuery = useSnapshotCapabilityQuery(vmid, { enabled: !isGuideDemo });
+  const snapshotCapabilityQuery = useSnapshotCapabilityQuery(vmid, { enabled: queriesEnabled });
   let snapshotCapable = null; // null＝還沒查到
   if (snapshotCapabilityQuery.isError) snapshotCapable = false;
   else if (snapshotCapabilityQuery.data !== undefined) snapshotCapable = snapshotCapabilityQuery.data?.available === true;
@@ -105,8 +124,12 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
     if (tabDef.key === "backups" && !backupAvailable) return false;
     return true;
   });
-  /* 目前分頁被藏起來時（例如停在快照分頁、重新查詢後變成不可用）退回總覽 */
+  /* 目前分頁被藏起來時（例如停在快照分頁、重新查詢後變成不可用）、或網址寫了不存在的分頁，退回總覽 */
   const activeTab = visibleTabs.some((tabDef) => tabDef.key === tab) ? tab : "overview";
+  /* 畫面分頁：容器（LXC）是終端機，其餘是遠端桌面 */
+  const tabIcon = (tabDef) => (
+    tabDef.key === "screen" && detailQuery.data?.type === "lxc" ? "terminal" : tabDef.icon
+  );
   /* 進階設定的憑證卡「到總覽查看密碼」：切回總覽並捲到頂（正式頁與導覽示範頁共用） */
   const showOverview = () => {
     setTab("overview");
@@ -121,6 +144,27 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
   });
   const auditCount = auditCountQuery.data?.count ?? null;
 
+  const backButton = (
+    <button
+      type="button"
+      className={`${styles.btnSecondary} ${styles.backBtn}`}
+      onClick={() => navigate(backTo)}
+    >
+      <MIcon name="arrow_back" size={18} />
+      {t("ResourceDetailPage.backToList")}
+    </button>
+  );
+
+  /* 頁首已有「返回列表」，空狀態不再放同一顆鈕 */
+  if (invalidVmid) {
+    return (
+      <div className={styles.page}>
+        <PageHeader title={t("ResourceDetailPage.title")}>{backButton}</PageHeader>
+        <NotFoundState />
+      </div>
+    );
+  }
+
   return (
     <div className={styles.page}>
       <PageHeader
@@ -128,14 +172,7 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
           {t("ResourceDetailPage.title")} <span className={styles.vmidText}>#{isGuideDemo ? "DEMO" : vmid}</span>
         </>}
       >
-        <button
-          type="button"
-          className={`${styles.btnSecondary} ${styles.backBtn}`}
-          onClick={() => navigate(backTo)}
-        >
-          <MIcon name="arrow_back" size={18} />
-          {t("ResourceDetailPage.backToList")}
-        </button>
+        {backButton}
       </PageHeader>
 
       {isGuideDemo && (
@@ -157,7 +194,7 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
           options={visibleTabs.map((tabDef) => ({
             value: tabDef.key,
             label: t(tabDef.labelKey),
-            icon: tabDef.icon,
+            icon: tabIcon(tabDef),
             badge: tabDef.key === "auditLogs" ? auditCount ?? undefined : undefined,
             buttonProps: { "data-guide-tab": `resource-${tabDef.key}` },
           }))}
@@ -174,6 +211,7 @@ export default function ResourceDetailPage({ backTo = "/my-resources" }) {
         {isGuideDemo ? <ResourceDetailGuideDemo tab={activeTab} toolbar={tabToolbar} onShowOverview={showOverview} /> : (
           <>
             {activeTab === "overview"       && <OverviewTab vmid={vmid} access={access} />}
+            {activeTab === "screen"         && <ScreenTab vmid={vmid} />}
             {activeTab === "monitoring"     && <MonitoringTab vmid={vmid} toolbar={tabToolbar} />}
             {activeTab === "specifications" && <SpecificationsTab vmid={vmid} />}
             {activeTab === "snapshots"      && (

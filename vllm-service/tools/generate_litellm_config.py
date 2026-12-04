@@ -124,7 +124,11 @@ def load_models(path: Path) -> list[dict[str, Any]]:
         # utf-8-sig: tolerate the BOM Windows editors add to hand-written files.
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
-        raise ValueError(f"models.json 不是有效 JSON: {path}") from exc
+        # 只帶位置與 parser 訊息，不帶檔案內容（可能含 apikeys）。
+        raise ValueError(
+            f"models.json 不是有效 JSON: {path}"
+            f"（第 {exc.lineno} 行第 {exc.colno} 欄：{exc.msg}）"
+        ) from exc
     if not isinstance(raw, list) or not raw:
         raise ValueError("models.json 必須是非空陣列")
 
@@ -161,6 +165,15 @@ def load_models(path: Path) -> list[dict[str, Any]]:
         capabilities = item.get("capabilities", {})
         if not isinstance(capabilities, dict):
             raise ValueError(f"模型 {alias} 的 capabilities 必須為物件")
+        model_info = item.get("model_info", {})
+        if not isinstance(model_info, dict):
+            raise ValueError(f"模型 {alias} 的 model_info 必須為物件")
+        if "capabilities" in model_info:
+            raise ValueError(f"模型 {alias} 的 capabilities 請寫在頂層，不要放進 model_info")
+        if "mode" in model_info and (
+            not isinstance(model_info["mode"], str) or not model_info["mode"].strip()
+        ):
+            raise ValueError(f"模型 {alias} 的 model_info.mode 必須是非空字串")
 
         model = dict(item)
         model["alias"] = alias
@@ -172,6 +185,7 @@ def load_models(path: Path) -> list[dict[str, Any]]:
             model["apikeys"] = model["apikeys"].strip()
         model["litellm"] = {"rpm": rpm}
         model["capabilities"] = capabilities
+        model["model_info"] = model_info
         model["_legacy_alias_names"] = _validate_legacy_aliases(
             item.get("legacy_aliases"), aliases, index
         )
@@ -242,9 +256,11 @@ def _deployment(model: dict[str, Any], public_name: str, mode: str) -> dict[str,
             "timeout": 300,
             "rpm": model["litellm"]["rpm"],
         },
+        # models.json 的 model_info（例如 mode: embedding）覆蓋預設值。
         "model_info": {
             "mode": "chat",
             "capabilities": model["capabilities"],
+            **model["model_info"],
         },
     }
 

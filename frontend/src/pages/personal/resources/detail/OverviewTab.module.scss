@@ -232,26 +232,45 @@
   text-decoration: none;
 }
 
+/* 每個網址占滿一行（多個網址直向排），複製鈕跟 IP、帳號列一樣靠右。
+   網址比照公鑰列：太長就截斷加「…」、鈕留在同一行（完整網址可點開、複製，滑過看 title）；
+   窄到連 120px 都留不下才讓鈕換到下一行，仍靠右 */
 .urlItem {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: $spacing-8;
-  max-width: 100%;
+  width: 100%;
+
+  > button {
+    flex-shrink: 0;
+    margin-left: auto;
+  }
 }
 
+/* 基準 0＋min-width 讓換行判斷只看 120px；max-width 讓連結只長到網址本身的寬，空白處不算可點範圍 */
 .urlLink {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  min-width: 0;
+  flex: 1 1 0;
+  min-width: 120px;
+  max-width: max-content;
   color: var(--color-primary);
   text-decoration: none;
-  overflow-wrap: anywhere;
+
+  > :first-child {
+    flex-shrink: 0;
+  }
 
   &:hover {
     text-decoration: underline;
   }
+}
+
+.urlText {
+  min-width: 0;
+  @include text-truncate;
 }
 
 .muted {

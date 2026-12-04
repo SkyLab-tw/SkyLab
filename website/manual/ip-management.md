@@ -45,7 +45,7 @@ Administrators only. Teachers and students never see this page; their machines s
 
 1. Use the search box ("Search by IP, VMID, or description") to filter the table.
 2. Next to the search box you see the subnet that is in effect, its bridge and, if set, its VLAN.
-3. The table shows **IP Address**, **Purpose**, **VMID**, **Allocated At** and **Description**, 50 rows per page. Use **Previous** and **Next** to page through.
+3. The table shows **IP Address**, **Purpose**, **VMID**, **Allocated At** and **Description**, 50 rows per page. Below the table, click a page number or the arrows (**Previous page**, **Next page**) to page through; the total count is shown on the left.
 
 The table is read-only. Addresses are assigned when a machine is created and released automatically when it is deleted.
 

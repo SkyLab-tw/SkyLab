@@ -49,7 +49,8 @@ export default {
       const times = field(s, "Class time", "上課時間").locator("input");
       await s.fill(times.nth(0), "09:10");
       await s.fill(times.nth(1), "12:00");
-      await s.click(s.page.locator('[data-guide="class-setup-advanced"] summary'));
+      // Advanced settings is the shared Disclosure: a button with aria-expanded, not a <summary>.
+      await s.click(s.page.locator('[data-guide="class-setup-advanced"] > button[aria-expanded]'), { wait: 500 });
       await field(s, "Boot lead time", "提前開機").locator("select").selectOption("15");
       await s.settle(200);
       const crop = MAIN;
@@ -62,9 +63,12 @@ export default {
     // s03 Step 2: Student list
     async (s) => {
       await s.go(setup("iot", 2), { wait: 800 });
-      await s.page.locator('input[type="file"]').setInputFiles({ name: "iot-roster.csv", mimeType: "text/csv", buffer: Buffer.from("學號\n11156201\n11156202\n") });
-      await s.settle(800);
+      // Type the addresses first and import the CSV last: the import's notice only stays
+      // a few seconds, and waiting for the page to settle after typing can outlast it.
       await s.fill(s.page.locator('[data-guide="class-setup-emails"] textarea'), "11156229@ntub.edu.tw\n11156230@ntub.edu.tw, 11156231@ntub.edu.tw");
+      await s.page.locator('input[type="file"]').setInputFiles({ name: "iot-roster.csv", mimeType: "text/csv", buffer: Buffer.from("學號\n11156201\n11156202\n") });
+      await toast(s).waitFor();
+      await s.page.waitForTimeout(300);
       await s.shot(1, s.page.locator('[data-guide="class-setup-emails"]'), { crop: MAIN });
       // The CSV notice (still on screen) shows the import happened right away.
       await s.shot(2, [s.page.locator('[data-guide="class-setup-csv"]'), toast(s)], { crop: MAIN });
@@ -93,7 +97,9 @@ export default {
       await s.shot(1, s.page.locator('[data-guide="class-setup-env-list"]'), { crop: MAIN });
       await s.shot(2, [s.page.locator('[data-guide="class-setup-next"]'), s.page.locator(cls("footerHint"))], { crop: MAIN });
       const pause = s.page.locator('[data-guide="class-setup-template-pause"]');
-      await s.shot(3, pause.getByRole("button").nth(0), { crop: pause, newFrame: true });
+      // The "no suitable template" line now sits under the list on the same screen, so it shares frame 1
+      // (cropped to the line alone it was a thin strip cut through the card above and the buttons below).
+      await s.shot(3, pause.getByRole("button").nth(0), { crop: MAIN });
       // Back from the environment editor: the router state carries the new environment.
       await s.page.evaluate(() => window.history.replaceState({ usr: { createdTemplateId: "env-k8s" }, key: "back", idx: 0 }, ""));
       await s.page.reload();
@@ -137,7 +143,20 @@ export default {
           purpose: m.L("Work through the schedule, students, environment and weekly tasks; each step is saved to the class.",
             "依序完成課表、學生、環境與每週任務，每一步都會保存到正式班級。"),
           when_to_use: null, has_fields: true,
-        }]]]);
+        }]],
+        // The assistant answers as a Server-Sent Events stream; without a mock the panel shows
+        // "AI can't reply right now". One final event is enough for the picture.
+        ["POST", /^\/api\/v1\/ai\/assistant\/chat$/, () => ({
+          __contentType: "text/event-stream",
+          __text: `event: final\ndata: ${JSON.stringify({
+            request_id: "req-class-setup-next",
+            reply: m.L(
+              "You are on the last step, Confirm creation. The first four steps are saved and there is enough capacity for 90 machines. If the summary looks right, click \"Finish setup and submit for provisioning\" to send the class for review; if you are not ready yet, click \"Submit later\" and the class stays a draft.",
+              "你已經在最後一步「確認建立」，前四步都已存好，容量也足夠建立 90 台機器。確認摘要沒問題後，按「完成設定並送出建機」把班級送去審核；還沒準備好的話按「稍後再送出」，班級會保留為草稿。"),
+            pages: [],
+          })}\n\n`,
+        })],
+        ]);
       },
       run: async (s) => {
         await s.go(setup("web", 5), { wait: 1200 });

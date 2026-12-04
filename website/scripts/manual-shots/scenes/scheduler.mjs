@@ -25,6 +25,14 @@ async function setField(s, en, zh, value) {
   return f;
 }
 
+// The thresholds card groups its fields into rows and shows only a short name
+// (Margin, Warn, ...) per field; the full name is the input's accessible name.
+async function setThreshold(s, en, zh, value) {
+  const input = s.page.getByRole("spinbutton", { name: s.t(en, zh), exact: true });
+  await s.fill(input, String(value));
+  await input.evaluate((el) => el.blur());
+}
+
 // The save bar ends the page, right where the floating AI button sits; the button
 // would show up cut off at the frame's corner and has no part in these steps.
 const hideFab = (s) => s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
@@ -67,8 +75,8 @@ export default {
     // s02 Tune how busy nodes are penalized
     async (s) => {
       await s.go("/scheduler");
-      await setField(s, "LoadAvg Warn / Core", "LoadAvg 警戒 / 核", 0.7);
-      await setField(s, "Disk Penalty Weight", "磁碟懲罰權重", 0.9);
+      await setThreshold(s, "LoadAvg Warn / Core", "LoadAvg 警戒 / 核", 0.7);
+      await setThreshold(s, "Disk Penalty Weight", "磁碟懲罰權重", 0.9);
       await cardThenSave(s, "scheduler-thresholds", card(s, "scheduler-thresholds"));
     },
     // s03 Set up scheduled boots

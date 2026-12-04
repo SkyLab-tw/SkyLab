@@ -160,16 +160,19 @@ export default {
   sections: [
     // s01 Browse the list
     async (s) => {
+      // At 1440 px the table folds Total resources and Version under the name; at 1600 px every column
+      // of step 4 has its own header.
+      await s.page.setViewportSize({ width: 1600, height: 900 });
       await s.go("/course-template-management", { wait: 700 });
       const nav = s.page.locator("aside nav");
-      await s.shot(1, [nav.getByRole("button", { name: s.t("Teaching", "教學"), exact: true }), nav.getByRole("button", { name: s.t("Teaching Environments", "教學環境"), exact: true })], { crop: { x: 0, y: 0, width: 1440, height: 560 } });
+      await s.shot(1, [nav.getByRole("button", { name: s.t("Teaching", "教學"), exact: true }), nav.getByRole("button", { name: s.t("Teaching Environments", "教學環境"), exact: true })], { crop: { x: 0, y: 0, width: 1600, height: 560 } });
       await s.shot(2, s.page.locator('[data-guide="course-tpl-controls"] > *').first());
       await s.shot(4, [s.page.locator("thead tr").first(), s.page.locator("tbody tr", { hasText: s.t("Untitled environment", "無環境名稱") }).locator("td").first()]);
       const row = s.page.locator("tbody tr", { hasText: s.t("Full-stack Web Development", "Web 全端開發環境") }).first();
       await s.shot(5, row.getByRole("button", { name: s.t("Open template", "開啟模板") }));
       const search = s.page.getByPlaceholder(s.t("Search environment name or description", "搜尋環境名稱或說明"));
       await s.fill(search, "Linux");
-      await s.shot(3, search.locator(".."), { crop: { x: 330, y: 0, width: 1110, height: 340 }, newFrame: true });
+      await s.shot(3, search.locator(".."), { crop: { x: 330, y: 0, width: 1270, height: 340 }, newFrame: true });
     },
     // s02 Create an environment
     {
@@ -349,17 +352,20 @@ export default {
     // s10 Change a published environment
     async (s) => {
       await s.go(editorUrl("env-web"), { wait: 900 });
+      // The floating AI assistant button sits in the bottom-right corner, over the frozen map's outline.
+      await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
       const name = s.page.locator('[data-guide="course-tpl-editor-name"] input');
       await s.fill(name, s.t("Full-stack Web Development (Node.js 22)", "Web 全端開發環境（Node.js 22）"));
       await s.page.locator('[data-guide="course-tpl-editor-usage"] select').selectOption("both");
       await s.settle(200);
-      const crop = { x: 330, y: 0, width: 1110, height: 900 };
+      // Down to just below the Basic Info card (the page footer is left out).
+      const crop = { x: 330, y: 0, width: 1110, height: 795 };
       await s.shot(1, [name, s.page.locator('[data-guide="course-tpl-editor-usage"] select'), s.page.locator("textarea").first(), s.page.locator('[data-guide="course-tpl-editor-files"] li').first()], { crop });
       await s.shot(2, s.page.locator('[data-guide="course-tpl-editor-save-basics"]'), { crop });
       await s.click(s.page.locator('[data-guide="course-tpl-editor-save-basics"]'), { wait: 400 });
       await s.page.locator("[data-sonner-toast]").first().waitFor({ state: "detached", timeout: 8000 }).catch(() => {});
       await s.click(s.page.locator('[data-guide="course-tpl-editor-view-machines"]'), { wait: 900 });
-      await s.shot(3, [s.page.locator('[data-guide="course-tpl-editor-topology"]'), s.page.locator('[data-guide="course-tpl-editor-add-bar"] select').last()], { crop: { x: 330, y: 160, width: 1110, height: 700 } });
+      await s.shot(3, [s.page.locator('[data-guide="course-tpl-editor-topology"]'), s.page.locator('[data-guide="course-tpl-editor-add-bar"] select').last()], { crop: { x: 330, y: 160, width: 1110, height: 690 } });
     },
     // s11 Delete an environment
     async (s) => {

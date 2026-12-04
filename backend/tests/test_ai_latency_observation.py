@@ -70,6 +70,7 @@ def sample(registry, name, **labels):
         ("POST", "/ai-proxy/chat/completions", "ai_generation"),
         ("POST", "/ai-proxy/completions", "ai_generation"),
         ("POST", "/ai-proxy/responses", "ai_generation"),
+        ("POST", "/ai-proxy/embeddings", "ai_generation"),
         ("POST", "/ai/template-recommendation/chat", "ai_generation"),
         ("POST", "/ai/template-recommendation/recommend", "ai_generation"),
         (

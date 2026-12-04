@@ -77,7 +77,8 @@ export function myUsage(m, preset = "30d") {
   };
 }
 
-export function myUsageRecords(m, total = 47) {
+// As many calls as the 30-day usage summary counts, one every 4 hours: four pages of 50 in Call Details.
+export function myUsageRecords(m, total = myUsage(m, "30d").total_requests) {
   const creds = myCredentials(m);
   return Array.from({ length: total }, (_, i) => {
     const c = creds[i % 3 === 2 ? 1 : 0];
@@ -95,8 +96,8 @@ export function myUsageRecords(m, total = 47) {
       stream: true, usage_reported: !failed, response_model: model, e2e_output_tokens_per_second: null,
       status: failed ? "error" : "success",
       error_message: failed ? m.L("Upstream model timed out after 30 seconds (502).", "上游模型 30 秒內沒有回應（502）。") : null,
-      started_at: iso(NOW - (i * 7 + 2) * H - 17 * MIN), completed_at: iso(NOW - (i * 7 + 2) * H - 16 * MIN),
-      created_at: iso(NOW - (i * 7 + 2) * H - 17 * MIN),
+      started_at: iso(NOW - (i * 4 + 1) * H - 17 * MIN), completed_at: iso(NOW - (i * 4 + 1) * H - 16 * MIN),
+      created_at: iso(NOW - (i * 4 + 1) * H - 17 * MIN),
     };
   });
 }
