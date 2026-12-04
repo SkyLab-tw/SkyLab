@@ -57,6 +57,8 @@ Available only while the class is still being set up (before you submit for prov
 
 The roster can only be changed while the class is being set up. After you submit for provisioning, the **Import CSV**, **Import from group** and **Add students** buttons are disabled.
 
+**Build a set of machines for the teacher too**, above the roster, decides whether the teacher who owns the class also gets a set of machines identical to the students'. It is ticked by default when the class is created, and a change is saved right away. The set does not count as a student, but it is included in the number of machines the class builds. After you submit for provisioning the box is no longer shown; if the class has a teacher's set, the roster heading notes **including the teacher's set** next to the machine count.
+
 To paste email addresses:
 
 1. Open **Add Students** and click **Add students** (when the roster is empty, the button is in the middle of the list).
@@ -105,7 +107,7 @@ Each row shows the student, the **VMID** of their class machines, the **Machines
 
 After you submit for provisioning, the environment is locked (**Settings locked**) and the tab shows:
 
-- **Per student** (machine count), **Students**, the CPU, memory and disk **Per student**, and the same for the **Whole class** — the whole-class figure is what the course will consume.
+- **Per student** (machine count), **Students**, the CPU, memory and disk **Per student**, and the same for the **Whole class** — the whole-class figure is what the course will consume, and it includes the teacher's set when there is one.
 - The public services the environment declares. Each student gets their own URL or their own external port, and sees the connection details on the course page once the class starts.
 - A read-only topology canvas. Click a line to see its port details; click **Internet Lines** at the top left to show each machine's outbound internet connection. The legend shows **Inbound**, **Outbound** and **Internal** lines.
 

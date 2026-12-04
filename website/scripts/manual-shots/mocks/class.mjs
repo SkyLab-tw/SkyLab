@@ -138,10 +138,10 @@ function baseClasses() {
       students: 45, prefix: "115560", vmBase: 35100, weeks: {}, created: ago(2 * D) },
     ds: { id: CLASS_IDS.ds, name: T("Data Structures (IM 1B)", "資料結構（資管一乙）"), term: "115-1", location: T("Information Building B305", "資訊大樓 B305"),
       status: "planning", weekday: 2, start: "09:10", end: "12:00", startDate: "2026-10-21", endDate: "2027-01-13", boot: 10, grace: 30, env: null,
-      students: 42, prefix: "115561", vmBase: 36100, weeks: {}, created: ago(D) },
+      students: 42, prefix: "115561", vmBase: 36100, teacher: true, weeks: {}, created: ago(D) },
     iot: { id: CLASS_IDS.iot, name: T("IoT Systems Workshop (IM 3B)", "物聯網系統實作（資管三乙）"), term: "115-1", location: T("Innovation Lab A", "創新實驗室 A"),
       status: "planning", weekday: 3, start: "15:10", end: "17:00", startDate: "2026-10-22", endDate: "2027-01-14", boot: 5, grace: 10, env: null,
-      students: 0, prefix: "111562", vmBase: 37100, weeks: {}, created: ago(3 * H) },
+      students: 0, prefix: "111562", vmBase: 37100, teacher: true, weeks: {}, created: ago(3 * H) },
     py: { id: CLASS_IDS.py, name: T("Python Programming (IM 1A)", "Python 程式設計（資管一甲）"), term: "114-2", location: T("Information Building B302", "資訊大樓 B302"),
       status: "archived", weekday: 0, start: "13:10", end: "16:00", startDate: "2026-02-23", endDate: "2026-06-15", boot: 10, grace: 30, env: "linux",
       students: 48, prefix: "114560", vmBase: 29100, weeks: { 1: { title: T("Hello Python", "Hello Python"), status: "completed" } },
@@ -226,8 +226,9 @@ export function installClasses(m, opts = {}) {
       course_version_id: env ? env.version_id : null,
       course_environment: env ? { id: env.id, version_id: env.version_id, name: env.name, version: env.version, status: "published" } : null,
       machine_nodes: nodes, students: members, member_count: members.length,
-      instructor_machine: c.teacher && c.status !== "planning"
-        ? { user_id: TEACHER_ID, machines: nodes.map((n, j) => ({ machine_node_id: n.id, vmid: c.vmBase - 10 + j, status: "completed", error: null })) } : null,
+      // The class owner's own set (c.teacher): enrolled from the day the class is created, built with the students' machines.
+      instructor_machine: c.teacher
+        ? { user_id: TEACHER_ID, machines: c.status === "planning" ? [] : nodes.map((n, j) => ({ machine_node_id: n.id, vmid: c.vmBase - 10 + j, status: "completed", error: null })) } : null,
       weeks, provision_jobs: jobs, ready_machines: ready, total_machines: total,
       topology_edges: env ? env.edges : [], node_positions: env ? Object.fromEntries(env.nodes.map((n) => [n.node_key, { x: n.position_x, y: n.position_y }])) : {},
       publications: env ? env.publications : [],
@@ -269,7 +270,7 @@ export function installClasses(m, opts = {}) {
     ["POST", /^\/api\/v1\/teaching-classes\/?$/, ({ body }) => {
       const c = { id: CID(30), name: [body.name, body.name], term: body.term, location: body.location ? [body.location, body.location] : null, status: "planning",
         weekday: body.weekday, start: String(body.start_time).slice(0, 5), end: String(body.end_time).slice(0, 5), startDate: body.start_date, endDate: body.end_date,
-        boot: body.boot_lead_minutes, grace: body.shutdown_grace_minutes, env: null, students: 0, prefix: "115570", vmBase: 38100, weeks: {}, created: iso(NOW) };
+        boot: body.boot_lead_minutes, grace: body.shutdown_grace_minutes, env: null, students: 0, prefix: "115570", vmBase: 38100, teacher: true, weeks: {}, created: iso(NOW) };
       st.classes.created = c;
       return { __status: 201, __body: classObj(c) };
     }],
@@ -286,7 +287,8 @@ export function installClasses(m, opts = {}) {
     })],
     ["GET", R("/capacity-preview"), wrap((c) => {
       const env = envOf(c);
-      const n = roster(c).length;
+      // Sets to build: one per student, plus the class owner's own set.
+      const n = roster(c).length + (c.teacher ? 1 : 0);
       if (st.capacityFail) return { __delay: 300, __body: { ready: false, issues: st.capacityFail, student_count: n, machine_count: 0, cpu_cores: 0, memory_mb: 0, disk_gb: 0, ip_count: 0 } };
       const e = env.per_student;
       return { __delay: 300, __body: { student_count: n, machines_per_student: e.machines, machine_count: n * e.machines, cpu_cores: n * e.cpu_cores, memory_mb: n * e.memory_mb,
@@ -309,6 +311,10 @@ export function installClasses(m, opts = {}) {
       const i = Number(String(mt[2]).split("-").pop());
       c._roster = roster(c).filter((x) => x.idx !== i);
       c.students = c._roster.length;
+      return classObj(c);
+    })],
+    ["PUT", R("/instructor-machine"), wrap((c, b) => {
+      c.teacher = Boolean(b?.enabled);
       return classObj(c);
     })],
     ["PUT", R("/course"), wrap((c, b) => {

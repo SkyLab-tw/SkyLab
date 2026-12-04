@@ -21,7 +21,7 @@ Class setup is a five-step wizard that creates a class: its fixed weekly schedul
 2. Each step is saved only when you click **Save and continue**. **Previous** goes back one step.
 3. Class, students and teaching environment are required; later steps stay locked until they are saved. **Weekly Tasks** is optional, so once the required steps are saved you can go straight to **Confirm Creation**.
 4. If you switch steps (with **Previous** or the step bar) while the current step has unsaved changes, you are asked to confirm and the changes are discarded.
-5. On steps 1–4, the **Class draft** panel shows each step's progress, the **Estimated machines** (students × machines per student) and **Ready to provision N/2 complete**. Click a row to jump to any unlocked step.
+5. On steps 1–4, the **Class draft** panel shows each step's progress, the **Estimated machines** (students × machines per student, plus the teacher's set when **Build a set of machines for the teacher too** is ticked) and **Ready to provision N/2 complete**. Click a row to jump to any unlocked step.
 6. **Back to class management** leaves the wizard. Saved steps stay as a draft in [Class Management](/manual/class-management).
 
 ![Move through the wizard (numbers match the steps above)](/manual-shots/en/class-setup/s01.webp)
@@ -46,9 +46,10 @@ Class setup is a five-step wizard that creates a class: its fixed weekly schedul
 3. Or click **Import from group**, choose a group an administrator has set up (for example one school class) and click **Import**. The menu shows how many students each group has. Only the group's students are added; teacher or administrator accounts in the group are listed in the notice and skipped.
 4. **Current class students** lists the students already saved to the class. Duplicate accounts are skipped automatically.
 5. To remove a student, click the icon next to them and confirm **Remove student**.
-6. Click **Save and continue**. Accounts that cannot be added stay in the box, highlighted in red, and a message lists which were **not found** and which are **not student accounts**. Fix or delete them, then continue.
+6. **Build a set of machines for the teacher too**, below the roster, is ticked by default: the teacher who owns the class also gets a set of machines identical to the students', for demonstrations or for trying the environment first. It is created and reclaimed with the class. Untick it if you don't need it; the change is saved right away, without clicking save.
+7. Click **Save and continue**. Accounts that cannot be added stay in the box, highlighted in red, and a message lists which were **not found** and which are **not student accounts**. Fix or delete them, then continue.
 
-You need at least one student to continue.
+You need at least one student to continue; the teacher's set does not count as a student.
 
 ![Step 2: Student list (numbers match the steps above)](/manual-shots/en/class-setup/s03.webp)
 
@@ -77,14 +78,14 @@ When no environment has been published at all, the page shows **No published cla
 
 ### Step 5: Confirm and submit
 
-1. The top card runs a capacity check based on the number of students, the environment specs and the course period:
+1. The top card runs a capacity check based on the number of students (plus the teacher's set when **Build a set of machines for the teacher too** is ticked), the environment specs and the course period:
    - **Running capacity check…** while it runs.
    - **Capacity is sufficient, ready to submit** with the totals to reserve: **Machines**, **CPU**, **RAM**, **Disk** and **IPs**.
    - **Capacity check not yet passed** with the reasons.
    - **Some steps are not finished** when students or an environment are missing; **Go to `<step>`** takes you there.
 2. The four summary rows (**Class & schedule**, **Student list**, **Teaching environment**, **Weekly tasks**) show **Done**, **Pending** or **Optional**. Click a row to go back and change it.
 3. Click **Finish setup and submit for provisioning**. It is enabled only after the capacity check passes.
-4. The class opens in its [Class workspace](/manual/class-workspace) with the message **Class setup is complete and submitted for provisioning review.** An administrator then approves it in [Class Review](/manual/batch-review), and a machine set is built for every student.
+4. The class opens in its [Class workspace](/manual/class-workspace) with the message **Class setup is complete and submitted for provisioning review.** An administrator then approves it in [Class Review](/manual/batch-review), and a machine set is built for every student (and one for the teacher, if ticked).
 
 If you are not ready, click **Submit later**; the class opens in its workspace and you can submit from there.
 
@@ -111,13 +112,15 @@ While you are on this page, the **AI Assistant** knows which step you are on, wh
 | Student email | Emails to add | New lines, commas or semicolons |
 | Import CSV | File of students | First column only; see below |
 | Import from group | A group set up by an administrator | Adds the group's students as they are now |
+| Build a set of machines for the teacher too | Builds the class's teacher a set of machines identical to the students' | On by default; saved as soon as you change it |
 | Publish weeks that have a topic | Make filled-in weeks visible to students | On by default |
 
 ## Limits and behaviour to know
 
 - CSV import reads the first column of each row. A header row of `email`, `學號` or `帳號` is skipped. A value without `@` is treated as a student ID and gets the student email domain that the administrator set under User Management → Registration settings; when no domain is set, a file with bare student IDs is rejected and the IDs are listed in the error. The file must be UTF-8 or Big5 and at most 1 MB.
 - Importing from a group copies its students at that moment. Adding people to the group or deleting it later does not change the class roster. Only administrators can create groups and change their members (see [User Management](/manual/admin-users)).
-- Students can be added only while the class is still being set up.
+- Students can be added only while the class is still being set up, and **Build a set of machines for the teacher too** can only be changed during that stage as well.
+- The teacher's set is built for the teacher who owns the class: when an administrator sets up a class for another teacher, that teacher gets the machines, not the administrator. It does not count as a student, but it is included in the estimated machines and in the capacity check.
 - A new class starts on the coming Monday and runs for four months by default; change the dates as needed.
 - Submitting locks the students, the environment and the schedule. After that, opening the class's setup address takes you to the class workspace instead.
 - If the class cannot be opened (someone else's class, deleted, or a network error), you see **Can't open this class** with **Retry** or a way back to class management.
