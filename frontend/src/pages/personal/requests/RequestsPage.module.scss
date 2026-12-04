@@ -85,6 +85,11 @@
   @include table-tr;
 }
 
+/* 整列可點開申請詳情（列內按鈕各自處理，不觸發） */
+.trClickable {
+  @include table-tr-clickable;
+}
+
 .td {
   @include table-td;
   padding-inline: 12px;
@@ -121,12 +126,28 @@
   min-width: 0;
 }
 
-/* 名稱放不下欄寬就截斷，全文在 title */
-.namePrimary {
+/* 名稱：按鈕開申請詳情（鍵盤用；滑鼠點整列也會開），外觀維持一般名稱文字。
+   放不下欄寬就截斷 */
+.nameButton {
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  font: inherit;
   font-size: $font-size-14;
   font-weight: $font-weight-500;
   color: var(--color-text-primary);
+  text-align: start;
+  cursor: pointer;
   @include text-truncate;
+
+  &:hover { color: var(--color-primary); }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+  }
 }
 
 /* 類型＋編號：英文的 Virtual Machine (VM) · ID 123 比欄寬長，換行而不是截掉編號 */
@@ -236,6 +257,81 @@
 .badge_muted   { background: color-mix(in srgb, var(--color-status-neutral) 12%, transparent); color: var(--color-status-neutral); }
 /* upstream 的「等待資源」狀態用 color: "warning"，但一直沒有對應樣式，這裡補上 */
 .badge_warning { background: color-mix(in srgb, var(--color-pending) 12%, transparent); color: var(--color-pending); }
+
+/* ── 申請詳情對話框：外框由共用 Modal（size="md"、closeButton）提供 ── */
+.detailBody {
+  @include flex-column;
+  gap: $spacing-16;
+  min-width: 0;
+}
+
+.detailStatus {
+  display: flex;
+}
+
+/* 欄位兩欄排（對話框 640px）；窄螢幕自動變一欄 */
+.detailGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px $spacing-24;
+  margin: 0;
+}
+
+.detailField {
+  @include flex-column;
+  gap: 2px;
+  min-width: 0;
+
+  dt {
+    font-size: $font-size-12;
+    color: var(--color-text-muted);
+  }
+
+  dd {
+    margin: 0;
+    font-size: $font-size-14;
+    color: var(--color-text-primary);
+    overflow-wrap: anywhere;
+  }
+}
+
+.detailSection {
+  @include flex-column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.detailLabel {
+  margin: 0;
+  font-size: $font-size-12;
+  font-weight: $font-weight-400;
+  color: var(--color-text-muted);
+}
+
+/* 自由文字：保留使用者打的換行；內容區塊一律白底細框 */
+.detailText {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: $radius-8;
+  background: var(--color-surface);
+  font-size: $font-size-14;
+  line-height: 1.6;
+  color: var(--color-text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow-y: auto;
+  user-select: text;
+}
+
+/* 狀態說明（等待資源、機器異常、套用失敗、機器已刪除）：白底提示塊，顏色只在圖示 */
+.detailNotice {
+  @include warn-notice;
+}
+
+.detailNotice_pending > :first-child { color: var(--color-pending); }
+.detailNotice_muted > :first-child { color: var(--color-text-muted); }
 
 /* ── Error log modal：外框由共用 Modal（size="log"）提供 ── */
 .logText {

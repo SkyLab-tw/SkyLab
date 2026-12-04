@@ -1,17 +1,17 @@
 // Manual page: manual/my-resources.md
 import { D, H, MIN, ago, later } from "../lib/mock.mjs";
 import {
-  VNC_FIX, desktopJpeg, groupResources, quickSession, registerResources, studentMachines,
+  BACKUP_VM, VNC_FIX, desktopJpeg, groupResources, quickSession, registerResources, studentMachines,
   teacherMachines, termServer, vncServer,
 } from "../mocks/resources.mjs";
 
 const row = (s, name) => s.page.locator("tbody tr", { hasText: name }).first();
 const cell = (s, name, i) => row(s, name).locator("td").nth(i);
-// The table folds columns into others by its width (at 1440 px: Environment and Node go under
-// the name, Expiry Date under the status), so a cell is found by its column header.
+// The table folds columns into others by its width (at 1440 px: Environment goes under the name,
+// Expiry Date under the status), so a cell is found by its column header.
 const COLS = {
   name: ["Name", "名稱"], kind: ["Source", "來源"], env: ["Environment / OS", "環境／系統"], status: ["Status", "狀態"],
-  ip: ["IP Address", "IP 位址"], expiry: ["Expiry Date", "到期日"], node: ["Node", "節點"], actions: ["Actions", "操作"],
+  ip: ["IP Address", "IP 位址"], expiry: ["Expiry Date", "到期日"], actions: ["Actions", "操作"],
 };
 async function col(s, name, key) {
   const label = s.t(...COLS[key]);
@@ -89,13 +89,19 @@ const headerCrop = async (s) => ({ scroll: false, crop: await area([s.page.locat
 // The floating AI assistant button sits over the bottom-right of long tables.
 const hideFab = (s) => s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
 
-async function goList(s) {
+// The "no connection app yet?" card covers the top of the table: dismissed before the page loads,
+// except for the page header pictures (appCard: true), where it belongs.
+async function goList(s, { appCard = false } = {}) {
+  if (!appCard) {
+    const key = `skylab:desktop-client-prompt:${s.m.users[s.m.state.role].id}`;
+    await s.page.addInitScript((k) => localStorage.setItem(k, "1"), key);
+  }
   await s.go("/my-resources", { wait: 700 });
   await hideFab(s);
 }
 
-async function openList(s) {
-  await goList(s);
+async function openList(s, opts) {
+  await goList(s, opts);
   await row(s, "ubuntu-desktop").waitFor().catch(() => {});
 }
 
@@ -129,14 +135,14 @@ async function startVnc(s) {
   s.m.ws = (p, ws) => { if (p.startsWith("/ws/vnc/")) vncServer(ws, jpg); };
   await openList(s);
   await s.page.evaluate(VNC_FIX);
-  await s.click(row(s, "ubuntu-desktop").getByRole("button", { name: s.t("Console", "控制台") }), { wait: 400 });
+  await s.click(row(s, "ubuntu-desktop").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }), { wait: 400 });
   await s.page.locator('[role="dialog"] canvas').first().waitFor({ timeout: 10000 });
   await s.page.getByRole("dialog").getByText(s.t("Connected", "已連接"), { exact: true }).waitFor({ timeout: 10000 });
   await s.page.waitForTimeout(1200);
 }
 
 async function openTerminal(s) {
-  await s.click(row(s, "flask-blog-lab").getByRole("button", { name: s.t("Terminal", "終端機") }), { wait: 400 });
+  await s.click(row(s, "flask-blog-lab").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }), { wait: 400 });
   await s.page.getByRole("dialog").locator(".xterm").first().waitFor();
   await s.page.waitForTimeout(900);
 }
@@ -180,9 +186,8 @@ export default {
       await s.shot(5, [ip.locator("span").first(), ip.locator("a").first()], T(s));
       const expiry = async (r) => textPart((await col(s, r, "status")).locator('[class*="_foldedLine_"]'));
       await s.shot(6, [await expiry("flask-blog-lab"), await expiry("jupyter-ml-lab"), await expiry("win11-office")], T(s));
-      await s.shot(7, textPart((await col(s, "flask-blog-lab", "name")).locator("small").first(), "pve-03"), T(s));
       const actions = await col(s, n, "actions");
-      await s.shot(8, [actions.getByRole("button", { name: s.t("Console", "控制台") }), actions.getByRole("button", { name: s.t("More actions", "更多操作") })], T(s));
+      await s.shot(7, [actions.getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }), actions.getByRole("button", { name: s.t("More actions", "更多操作") })], T(s));
     },
     // s03 Open a machine's detail page
     async (s) => {
@@ -192,30 +197,34 @@ export default {
       await s.page.getByRole("heading", { name: "flask-blog-lab" }).waitFor();
       await s.shot(2, s.page.locator("h1").first(), { crop: "viewport" });
     },
-    // s04 Open the console or terminal
+    // s04 Enter a machine
     {
+      // jupyter-ml-lab's time window ended (shown in s02); here it stands for an ordinary stopped
+      // machine so the picture shows an enabled "Start & Enter".
+      mocks(m) {
+        m.state.patch = { [BACKUP_VM]: { start_blocked_reason: null, window_end_at: later(30 * D) } };
+      },
       run: async (s) => {
         s.m.ws = (p, ws) => { if (p.startsWith("/ws/terminal/")) termServer(ws); };
         await openList(s);
         await scrollTable(s, "right");
-        await s.shot(1, [await statusBadge(s, "flask-blog-lab"), await statusBadge(s, "ubuntu-desktop")], T(s));
-        await s.shot(2, [
-          row(s, "flask-blog-lab").getByRole("button", { name: s.t("Terminal", "終端機") }),
-          row(s, "ubuntu-desktop").getByRole("button", { name: s.t("Console", "控制台") }),
+        // The main button follows the machine's state: running, stopped, starting.
+        await s.shot(1, [
+          row(s, "flask-blog-lab").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }),
+          row(s, "ubuntu-desktop").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }),
+          row(s, "jupyter-ml-lab").getByRole("button", { name: s.t("Start & Enter", "啟動並進入") }),
+          row(s, "win11-office").getByRole("button", { name: s.t("Starting…", "正在啟動…") }),
         ], T(s));
         await openTerminal(s);
-        await s.shot(3, s.page.getByRole("dialog").getByRole("button", { name: s.t("Close", "關閉") }));
+        await s.shot(2, s.page.getByRole("dialog").getByRole("button", { name: s.t("Close", "關閉") }));
       },
     },
     // s05 Use the VM console
     async (s) => {
       await startVnc(s);
       const dlg = s.page.getByRole("dialog");
-      await s.click(dlg.getByRole("button", { name: s.t("Clipboard", "剪貼簿"), exact: true }), { wait: 300 });
-      await s.fill(dlg.locator("textarea"), "git clone https://github.com/ntub-os-lab/scheduler-lab.git");
-      await s.page.waitForTimeout(300);
       await s.shot(1, dlg.getByRole("button", { name: "Ctrl+Alt+Del" }));
-      await s.shot(2, [dlg.getByRole("button", { name: s.t("Clipboard", "剪貼簿"), exact: true }), dlg.locator('[role="region"]')]);
+      await s.shot(2, dlg.getByRole("button", { name: s.t("Paste text", "貼上文字") }));
       await s.shot(3, dlg.locator("button[title]").filter({ has: s.page.locator("span", { hasText: /^fullscreen$/ }) }));
     },
     // s06 Use the container terminal
@@ -240,7 +249,7 @@ export default {
       // Reopen with a connection that drops.
       await s.click(dlg.getByRole("button", { name: s.t("Close", "關閉") }), { wait: 500 });
       drop = true;
-      await s.click(row(s, "flask-blog-lab").getByRole("button", { name: s.t("Terminal", "終端機") }), { wait: 1500 });
+      await s.click(row(s, "flask-blog-lab").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }), { wait: 1500 });
       await s.page.getByRole("dialog").getByText(s.t("Connection Lost", "連線已中斷"), { exact: true }).waitFor();
       await s.shot(4, s.page.getByRole("dialog").getByText(s.t("Connection Lost", "連線已中斷"), { exact: true }).locator(".."));
     },
@@ -341,12 +350,12 @@ export default {
     },
     // s13 Download the connection app
     async (s) => {
-      await openList(s);
-      await s.shot(0, s.page.getByRole("link", { name: s.t("Download Connection App", "下載連線 App") }), await headerCrop(s));
+      await openList(s, { appCard: true });
+      await s.shot(0, s.page.getByRole("link", { name: s.t("Download Connection App", "下載連線 App") }).first(), await headerCrop(s));
     },
     // s14 Request a new resource
     async (s) => {
-      await openList(s);
+      await openList(s, { appCard: true });
       await s.shot(0, s.page.getByRole("button", { name: s.t("Request Resource", "申請資源") }), await headerCrop(s));
     },
   ],

@@ -4,7 +4,7 @@ Consoles and live updates use WebSocket connections registered directly on the a
 
 | Path | Purpose | Authentication |
 | --- | --- | --- |
-| `/ws/vnc/{vmid}` | VNC console. The backend opens a VNC ticket on Proxmox and proxies the RFB stream; the browser side is noVNC. Clipboard transfer works when the guest's display is configured with `clipboard=vnc`. | Access token in the `token` query parameter |
+| `/ws/vnc/{vmid}` | VNC console. The backend opens a VNC ticket on Proxmox and proxies the RFB stream; the browser side is noVNC. | Access token in the `token` query parameter |
 | `/ws/terminal/{vmid}` | Terminal for LXC containers. The backend keeps one shared session per container, with a single terminal ticket (termproxy) connection to the Proxmox node that hosts it, and attaches every browser to that session; the browser side is xterm.js. See [LXC terminal sessions](#lxc-terminal-sessions). | Access token in the `token` query parameter |
 | `/ws/jobs` | Live status of the caller's task records (clone, batch provisioning, reset, deletion) for the Jobs page. | Access token in the `token` query parameter |
 | `/ws/classroom` | Signalling channel for classroom sessions: teacher broadcast, student screen fan-out and control. | Access token in the `token` query parameter |

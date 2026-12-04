@@ -61,7 +61,7 @@ import ClassWorkflowStepper from "./ClassWorkflowStepper";
 import { CLASS_WORKFLOW_TABS as TABS, POST_ACTIVE_TABS } from "./classWorkflowTabs";
 import { uploadSequentially } from "../../../utils/uploadSequentially";
 import { mergeUnsavedWeekEdits } from "./weeklyEdits";
-import { isWeekVisible, parseStudentEmails, visibleWeekCount, weekFilesPayload } from "../classWeeks";
+import { isWeekVisible, parseStudentEmails, pickCurrentWeek, visibleWeekCount, weekFilesPayload } from "../classWeeks";
 import { environmentSpecs } from "../nodeSpecs";
 import { INTERNET_KEY } from "../../../components/ConnectionDialog/intents";
 import { ThemeContext } from "../../../contexts/ThemeContext";
@@ -148,6 +148,13 @@ function ExtendDialog({ item, closing, busy, onClose, onExtend }) {
   </Modal>;
 }
 
+const WEEK_LABEL_KEYS = {
+  today: "ClassWorkspacePage.weekLabelThisWeek",
+  upcoming: "ClassWorkspacePage.weekLabelNextSession",
+  last: "ClassWorkspacePage.weekLabelLastWeek",
+  current: "ClassWorkspacePage.weekLabelCurrentWeek",
+};
+
 function machineSummary(item, t) {
   if (item.status === "planning") {
     if (!item.course_environment || !item.nodes.length) return t("ClassWorkspacePage.machineSummaryNoEnv");
@@ -184,8 +191,8 @@ function Overview({
     capacity = capacityQuery.data ?? null;
   }
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: item.timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
-  const currentWeek = [...item.weeks].reverse().find((week) => week.date <= today) ?? item.weeks.find((week) => week.date > today);
-  const weekLabel = currentWeek?.date === today ? t("ClassWorkspacePage.weekLabelThisWeek") : currentWeek?.date > today ? t("ClassWorkspacePage.weekLabelNextSession") : currentWeek === item.weeks.at(-1) && today > currentWeek.date ? t("ClassWorkspacePage.weekLabelLastWeek") : t("ClassWorkspacePage.weekLabelCurrentWeek");
+  const { week: currentWeek, kind: weekKind } = pickCurrentWeek(item.weeks, today);
+  const weekLabel = t(WEEK_LABEL_KEYS[weekKind]);
   // 建置完成後，checklist 與建機工作只是把狀態面板已經說過的話再說兩次；
   // 一直留著會讓概覽的焦點散掉，只在還沒定案時顯示。
   const settled = ["active", "archived"].includes(item.status);

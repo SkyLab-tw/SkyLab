@@ -30,7 +30,7 @@ Only personal machines count toward the quota. Class and course machines do not.
 
 ### Read the machine list
 
-Each row is one machine and shows the items below. When the window is too narrow for every column, **Environment / OS** and **Node** move under the name and **Expiry Date** under the status, as in the picture.
+Each row is one machine and shows the items below. When the window is too narrow for every column, **Environment / OS** moves under the name and **Expiry Date** under the status, as in the picture.
 
 1. **Name**, with the type underneath: **Virtual Machine (VM)** or **Container (LXC)** (teachers and administrators also see the VMID).
 2. **Source**: where the machine comes from (see the table below). Hover over the badge to see who owns it.
@@ -38,8 +38,7 @@ Each row is one machine and shows the items below. When the window is too narrow
 4. **Status** (see the table below).
 5. **IP Address**. If the machine has public URLs, they appear under the IP as links that open in a new tab.
 6. **Expiry Date**. The small text under the date is the exact cutoff in your local time. A machine without an expiry date but with an approved time window shows the end of the window instead; if that window is over, the date is marked **Time window ended**. **∞ No expiry** means neither applies.
-7. **Node**: the server the machine runs on.
-8. **Actions**: the console button and the **More actions** (⋮) menu.
+7. **Actions**: the **Enter** button and the **More actions** (⋮) menu.
 
 ![Read the machine list (numbers match the steps above)](/manual-shots/en/my-resources/s02.webp)
 
@@ -50,26 +49,28 @@ Each row is one machine and shows the items below. When the window is too narrow
 
 ![Open a machine's detail page (numbers match the steps above)](/manual-shots/en/my-resources/s03.webp)
 
-### Open the console or terminal
+### Enter a machine
 
-1. Wait until the machine shows **Running**.
-2. Click **Terminal** (containers) or **Console** (VMs) in the **Actions** column.
-3. A terminal or a remote desktop window opens over the page. Close it with the × in its title bar. The same screen is also on the machine's [detail page](/manual/resource-detail), on the **Screen** tab.
+1. Click the main button in the **Actions** column. Its label follows the machine's state:
+   - Running: **Enter** connects right away.
+   - Stopped: **Start & Enter** starts the machine and connects once it is running; the button reads **Starting…** while you wait.
+2. A window opens over the page: a terminal for containers, a remote desktop (console) for VMs. Close it with the × in its title bar. The same screen is also on the machine's [detail page](/manual/resource-detail), on the **Screen** tab.
 
-The button is disabled while the machine is starting ("The console will be available once it finishes booting"), stopped, or outside its approved time window.
+If the machine is still not up after about 90 seconds, you are asked to click **Enter** again later. Choosing a power action from the ⋮ menu while you wait cancels the automatic connect. Outside the machine's approved time window the button is disabled; hover over it to see why.
 
-![Open the console or terminal (numbers match the steps above)](/manual-shots/en/my-resources/s04.webp)
+![Enter a machine (numbers match the steps above)](/manual-shots/en/my-resources/s04.webp)
 
 ### Use the VM console
 
 The **Console — `<name>`** window shows the VM's screen. Its title bar shows **Connecting** or **Connected**. Once connected it offers these buttons:
 
 1. **Ctrl+Alt+Del**: sends the key combination to the VM (for example to reach the Windows sign-in screen).
-2. **Clipboard**: opens a panel for pasting text into the VM.
-   1. Type or paste text in the box, or click **Read from browser clipboard** (works only over HTTPS or on localhost, after the browser allows it).
-   2. Click **Send to machine clipboard**, then press Ctrl+V inside the VM.
-   3. Text you copy inside the VM appears in the same box.
-   4. The VM needs spice-vdagent installed (spice-guest-tools on Windows). If the panel warns that the VNC clipboard is not enabled, ask an administrator to enable it for the machine.
+2. **Paste text**: types the text on your computer's clipboard into the VM. You can also press Ctrl+Shift+V on the screen.
+   1. The text is typed in one character at a time, as if from a keyboard. The button shows **Typing xx%** and your keyboard pauses meanwhile; click the button again to stop.
+   2. If the browser won't let the page read the clipboard when you click the button, you are asked to click the screen and press Ctrl+Shift+V instead.
+   3. Only letters, numbers and symbols are supported; characters such as Chinese are skipped. Switch the VM's input method to English first, and use a US keyboard layout in the VM so symbols come out right.
+   4. Editors that auto-indent may mess up the indentation of pasted code; in vim, run `:set paste` first.
+   5. Text only goes from your computer into the VM; text copied inside the VM can't be copied out. For copy and paste in both directions, use the [connection app](#download-the-connection-app).
 3. The fullscreen icon (tooltip **Fullscreen** / **Exit Fullscreen**). Where the browser supports it, fullscreen also sends browser shortcuts such as Ctrl+W and Ctrl+T to the VM; hold Esc to leave fullscreen.
 
 During a class, if the teacher takes over your screen, an overlay reads "The teacher is taking over this screen" and your keyboard and mouse are disabled until the teacher releases it.
@@ -129,7 +130,7 @@ A request you submitted appears as a greyed row until the machine exists. When t
 4. **Overdue (`<n>` min / `<n>` hr)**: the start time has passed but creation has not begun. It usually starts on the next scheduler pass; tell an administrator if it stays overdue.
 5. **Provisioning Failed**: creation failed.
 
-The row shows the requested cores and memory, the expiry date (the end of the time window), and the assigned node (**Not yet assigned** until there is one). To withdraw the request, click **Cancel Request** and confirm. You will need a new request if you change your mind.
+The row shows the requested cores and memory and the expiry date (the end of the time window). To withdraw the request, click **Cancel Request** and confirm. You will need a new request if you change your mind.
 
 ![Follow a request that is being created (numbers match the steps above)](/manual-shots/en/my-resources/s10.webp)
 
@@ -151,7 +152,7 @@ Machines of a course teaching environment or a quick practice environment are gr
 3. Open the group's ⋮ menu (**Group power**) to run **Start all**, **Shut down all**, or, for quick practice, **End Practice**.
 4. **End Practice** reclaims every machine in the group immediately. Unsaved content is lost, and the creation count you used is not refunded.
 
-Each machine inside a group has its own **Terminal** / **Console** button and power menu (no **Delete**). When the **Expiry Date** column is shown, it reads **Managed by environment**. Its IP column may also list a public URL and external ports; "External port `<n>` (ask your teacher for the entry host)" means you connect through that port on the entry host your teacher gives you.
+Each machine inside a group has its own **Enter** button and power menu (no **Delete**). When the **Expiry Date** column is shown, it reads **Managed by environment**. Its IP column may also list a public URL and external ports; "External port `<n>` (ask your teacher for the entry host)" means you connect through that port on the entry host your teacher gives you.
 
 ![Work with course and quick practice environments (numbers match the steps above)](/manual-shots/en/my-resources/s12.webp)
 
@@ -178,7 +179,7 @@ Click **Request Resource** at the top right (or in the middle of the page when t
 | Source: **Quick practice** | A quick practice machine | Reclaimed automatically when it expires |
 | Source: **Course lab** | A machine from a course lab environment | Managed with its environment |
 | Status: **Running** / **Stopped** / **Paused** | Current power state | |
-| Status: **Starting** | Boot is in progress | Console disabled until boot finishes |
+| Status: **Starting** | Boot is in progress | You can't enter the machine until boot finishes |
 | Status: **Scheduled** / **Provisioning** | Not created yet / being created | |
 | Status: **Provisioning Failed** / **Start failed** | Creation or first boot failed | Use **Rebuild**, **Restart** or **Delete** |
 | Status: **Deleting** / **Deleted** | Being removed / removed | |

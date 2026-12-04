@@ -4,7 +4,7 @@
 
 | 路徑 | 用途 | 認證 |
 | --- | --- | --- |
-| `/ws/vnc/{vmid}` | VNC 主控台。後端向 Proxmox 開一張 VNC ticket 並代理 RFB 串流，瀏覽器端是 noVNC。機器的顯示設定為 `clipboard=vnc` 時可以傳剪貼簿。 | 存取 token 放在 `token` 查詢參數 |
+| `/ws/vnc/{vmid}` | VNC 主控台。後端向 Proxmox 開一張 VNC ticket 並代理 RFB 串流，瀏覽器端是 noVNC。 | 存取 token 放在 `token` 查詢參數 |
 | `/ws/terminal/{vmid}` | LXC 容器的終端機。後端替每台容器維持一個共用的工作階段，對容器所在的 Proxmox 節點只開一條終端機 ticket（termproxy）連線，每個瀏覽器都接進這個工作階段；瀏覽器端是 xterm.js。見 [LXC 終端機工作階段](#lxc-終端機工作階段)。 | 存取 token 放在 `token` 查詢參數 |
 | `/ws/jobs` | 呼叫者自己的任務紀錄（克隆、批次建置、重置、刪除）即時狀態，供任務頁使用。 | 存取 token 放在 `token` 查詢參數 |
 | `/ws/classroom` | 教室會話的信令通道：老師廣播、學生畫面分送與控制。 | 存取 token 放在 `token` 查詢參數 |
