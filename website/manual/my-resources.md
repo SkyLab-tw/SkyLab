@@ -30,7 +30,7 @@ Only personal machines count toward the quota. Class and course machines do not.
 
 ### Read the machine list
 
-Each row is one machine. The columns are:
+Each row is one machine and shows the items below. When the window is too narrow for every column, **Environment / OS** moves under the name and **Expiry Date** under the status, as in the picture.
 
 1. **Name**, with the type underneath: **Virtual Machine (VM)** or **Container (LXC)** (teachers and administrators also see the VMID).
 2. **Source**: where the machine comes from (see the table below). Hover over the badge to see who owns it.
@@ -54,7 +54,7 @@ Each row is one machine. The columns are:
 1. Click the main button in the **Actions** column. Its label follows the machine's state:
    - Running: **Enter** connects right away.
    - Stopped: **Start & Enter** starts the machine and connects once it is running; the button reads **Starting…** while you wait.
-2. A window opens over the page: a terminal for containers, a remote desktop (console) for VMs. Close it with the × in its title bar.
+2. A window opens over the page: a terminal for containers, a remote desktop (console) for VMs. Close it with the × in its title bar. The same screen is also on the machine's [detail page](/manual/resource-detail), on the **Screen** tab.
 
 If the machine is still not up after about 90 seconds, you are asked to click **Enter** again later. Choosing a power action from the ⋮ menu while you wait cancels the automatic connect. Outside the machine's approved time window the button is disabled; hover over it to see why.
 
@@ -79,7 +79,7 @@ During a class, if the teacher takes over your screen, an overlay reads "The tea
 
 ### Use the container terminal
 
-The **Terminal — `<name>`** window is a shell inside the container.
+The **Terminal — `<name>`** window is a shell inside the container. Closing the window does not end what you were doing: SkyLab keeps the terminal connected for a while (15 minutes by default), and opening it again within that time brings back what was on the screen. A teacher or administrator who opens the same container sees the same screen and can type in it. Clicking beside the window does not close it; use the × in its title bar.
 
 1. Select text and press Ctrl+Shift+C (or Ctrl+Insert) to copy it. Paste with Ctrl+Shift+V or Shift+Insert.
 2. The **Clear** button empties the screen; the **Reset** button resets the terminal.
@@ -122,7 +122,7 @@ Prefer **Shutdown** and **Reboot**; the forced actions can lose unsaved data ins
 
 ### Follow a request that is being created
 
-A request you submitted appears as a greyed row with the source **Resource Request** and the note **Creating**, until the machine exists. Its status shows where it is:
+A request you submitted appears as a greyed row until the machine exists. When the window is wide enough, its **Environment / OS** column reads **Resource Request** (with **Provisioning** once it is approved). Its status shows where it is:
 
 1. **Pending Review**: an administrator has not reviewed it yet.
 2. **Scheduling**: approved, waiting for its start time.
@@ -130,15 +130,15 @@ A request you submitted appears as a greyed row with the source **Resource Reque
 4. **Overdue (`<n>` min / `<n>` hr)**: the start time has passed but creation has not begun. It usually starts on the next scheduler pass; tell an administrator if it stays overdue.
 5. **Provisioning Failed**: creation failed.
 
-The row shows the requested cores and memory and the start time. To withdraw the request, click **Cancel Request** and confirm. You will need a new request if you change your mind.
+The row shows the requested cores and memory and the expiry date (the end of the time window). To withdraw the request, click **Cancel Request** and confirm. You will need a new request if you change your mind.
 
 ![Follow a request that is being created (numbers match the steps above)](/manual-shots/en/my-resources/s10.webp)
 
 ### Retry or remove a machine that failed
 
-A row with **Creation Failed** (the machine could not be created) or **Start failed** (it was created but could not start) has a **More actions** (⋮) menu with two choices:
+A row with **Provisioning Failed** (the machine could not be created) or **Start failed** (it was created but could not start) has a **More actions** (⋮) menu with two choices:
 
-1. **Rebuild** (creation failed) or **Restart** (start failed): tries again.
+1. **Rebuild** (provisioning failed) or **Restart** (start failed): tries again.
 2. **Delete**: removes the failed machine and cancels its request. Submit a new request if you still need one.
 
 ![Retry or remove a machine that failed (numbers match the steps above)](/manual-shots/en/my-resources/s11.webp)
@@ -152,7 +152,7 @@ Machines of a course teaching environment or a quick practice environment are gr
 3. Open the group's ⋮ menu (**Group power**) to run **Start all**, **Shut down all**, or, for quick practice, **End Practice**.
 4. **End Practice** reclaims every machine in the group immediately. Unsaved content is lost, and the creation count you used is not refunded.
 
-Each machine inside a group has its own **Enter** button and power menu (no **Delete**). Its **Expiry Date** column reads **Managed by environment**. Its IP column may also list a public URL and external ports; "External port `<n>` (ask your teacher for the entry host)" means you connect through that port on the entry host your teacher gives you.
+Each machine inside a group has its own **Enter** button and power menu (no **Delete**). When the **Expiry Date** column is shown, it reads **Managed by environment**. Its IP column may also list a public URL and external ports; "External port `<n>` (ask your teacher for the entry host)" means you connect through that port on the entry host your teacher gives you.
 
 ![Work with course and quick practice environments (numbers match the steps above)](/manual-shots/en/my-resources/s12.webp)
 
@@ -181,7 +181,7 @@ Click **Request Resource** at the top right (or in the middle of the page when t
 | Status: **Running** / **Stopped** / **Paused** | Current power state | |
 | Status: **Starting** | Boot is in progress | You can't enter the machine until boot finishes |
 | Status: **Scheduled** / **Provisioning** | Not created yet / being created | |
-| Status: **Creation Failed** / **Start failed** | Creation or first boot failed | Use **Rebuild**, **Restart** or **Delete** |
+| Status: **Provisioning Failed** / **Start failed** | Creation or first boot failed | Use **Rebuild**, **Restart** or **Delete** |
 | Status: **Deleting** / **Deleted** | Being removed / removed | |
 | Status: **Preparing to Reclaim** / **Reclaiming** | A practice or course environment is ending | |
 | Status: **Needs Attention** | Part of an environment failed | |

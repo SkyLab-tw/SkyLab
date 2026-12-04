@@ -70,8 +70,6 @@
   "AiFloatingChat.pageGuideButton": "ページガイド",
   "AiFloatingChat.pageGuideQuestion": "このページの使い方は？",
   "AiFloatingChat.pointAtButton": "画面上で示して",
-  "AiFloatingChat.tourPageButton": "案内して",
-  "AiFloatingChat.tourPageAriaLabel": "「{{title}}」へ移動してガイドを開始",
   "AiFloatingChat.pageDomainSuggestion1": "Webサービスを公開するには？",
   "AiFloatingChat.pageDomainSuggestion2": "ゲートウェイVMへ移動して",
   "AiFloatingChat.pageDomainSuggestion3": "IP管理へ移動して",

@@ -79,8 +79,9 @@ export default {
     },
     // s06 Inspect individual calls
     async (s) => {
-      // The call table has eleven columns; a wider window keeps the model names on one line.
-      await s.page.setViewportSize({ width: 1840, height: 960 });
+      // The call table has eleven columns (about 1560 px); narrower, Token evidence and the
+      // output rate fold under Input and Duration, so give it the width step 4 describes.
+      await s.page.setViewportSize({ width: 2060, height: 960 });
       await s.go("/ai-monitoring", { wait: 900 });
       await s.click(detailTab(s, "proxy"), { wait: 500 });
       await s.fill(search(s), "llama", { wait: 500 });

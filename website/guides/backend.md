@@ -93,7 +93,7 @@ All REST routes are mounted under `/api/v1` from `app/api/main.py`. Grouped by a
 | Platform | `proxmox_config`, `monitoring`, `governance`, `mining_incidents`, `audit_logs`, `push` | PVE connections (CRUD, test, sync), overview and RRD, system health, alerts, governance config, mining incidents, audit log, Web Push |
 | AI | `ai`, `ai_api`, `ai_proxy`, `ai_assistant`, `ai_monitoring`, `ai_pve_log`, `ai_template_recommendation` | AI API credentials and approval, OpenAI-compatible proxy, assistants, usage monitoring |
 
-WebSocket endpoints (VNC, LXC terminal, jobs, classroom, course progress) are registered directly on the app in `app/main.py`, not through the API router; the handlers live in `api/websocket/`. The paths are listed in [WebSocket endpoints](/reference/websocket). Bidirectional forwarding uses an `asyncio.Event` to signal disconnects between the two pump tasks; always check it before sending or receiving, or the proxy fails with "receive after disconnect".
+WebSocket endpoints (VNC, LXC terminal, jobs, classroom, course progress) are registered directly on the app in `app/main.py`, not through the API router; the handlers live in `api/websocket/`. The paths are listed in [WebSocket endpoints](/reference/websocket). Bidirectional forwarding uses an `asyncio.Event` to signal disconnects between the two pump tasks; always check it before sending or receiving, or the proxy fails with "receive after disconnect". The LXC terminal does not forward one browser to one upstream connection: `services/resource/terminal_session_manager.py` keeps one session per container that browsers share and can come back to (see [LXC terminal sessions](/reference/websocket#lxc-terminal-sessions)).
 
 ## Runtime
 

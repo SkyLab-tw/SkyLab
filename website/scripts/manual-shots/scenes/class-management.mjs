@@ -65,7 +65,8 @@ export default {
       await s.go("/class-management");
       await s.click(ticket(s, "cloud").locator("button").first(), { wait: 1200 });
       // The workspace's sections: students, machines, weekly content, monitoring, checks.
-      await s.shot(3, s.page.getByRole("group", { name: s.t("Class management workflow", "班級管理流程") }), { crop: { x: 330, y: 0, width: 1110, height: 620 } });
+      // An active class shows its sections as the shared Tabs (role="tablist").
+      await s.shot(3, s.page.getByRole("tablist", { name: s.t("Class management workflow", "班級管理流程") }), { crop: { x: 330, y: 0, width: 1110, height: 620 } });
     },
     // s05 Archive and reclaim classes in bulk
     {

@@ -130,7 +130,7 @@ Each connection row shows the name (with a **Default** tag for the default conne
 - The pool, ISO and backup storage, gateway IP and default node apply only to machines created through that connection, so each cluster can use different values. Cross-cluster placement and scheduling parameters are on [Resource Scheduling](/manual/scheduler).
 - **Online** and **Offline** show the result of the platform's most recent connection to the node (a sync, or opening an API connection to that cluster), not a live check.
 - While a row is testing, syncing or deleting, its buttons are disabled.
-- For live node usage, trends and alerts, open [Resource Monitoring](/manual/monitoring); the link is also in the page header.
+- For live node usage, trends and alerts, open [Resource Monitoring](/manual/monitoring); this page does not show them.
 - Which storages machine disks may use, along with storage speed tiers, priorities and enabling individual storages, is managed on [Storage](/manual/storage); the machine subnet is set on [IP Management](/manual/ip-management).
 
 ## Related

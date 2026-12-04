@@ -100,6 +100,9 @@ async def test_lifespan_starts_and_stops_scheduler_and_reconciler(
     monkeypatch.setattr(main, "close_arq_pool", _async("close_arq_pool"))
     monkeypatch.setattr(main, "close_redis", _async("close_redis"))
     monkeypatch.setattr(
+        main.terminal_session_manager, "shutdown", _async("terminal_shutdown")
+    )
+    monkeypatch.setattr(
         vm_request_schedule_service, "run_scheduler", _loop("scheduler")
     )
     monkeypatch.setattr(web_push_service, "run_push_notifier", _loop("push"))
@@ -117,6 +120,27 @@ async def test_lifespan_starts_and_stops_scheduler_and_reconciler(
         assert name in calls
     assert calls[-1] == "close_redis"
     assert calls.index("shutdown_runner") < calls.index("close_ai_capacity")
+    # 保留中的 LXC 終端連線要在關閉時收掉，不能留著對 PVE 的連線
+    assert "terminal_shutdown" in calls
+
+
+async def test_terminal_endpoint_passes_the_events_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    received: list[dict[str, Any]] = []
+
+    async def _proxy(websocket: Any, vmid: int, **kwargs: Any) -> None:
+        received.append({"vmid": vmid, **kwargs})
+
+    monkeypatch.setattr(main, "terminal_proxy", _proxy)
+
+    await main.websocket_terminal_proxy(object(), 6, token="tk", events=True)
+    await main.websocket_terminal_proxy(object(), 7, token="tk")
+
+    assert received == [
+        {"vmid": 6, "token": "tk", "events": True},
+        {"vmid": 7, "token": "tk", "events": False},
+    ]
 
 
 @pytest.mark.parametrize(

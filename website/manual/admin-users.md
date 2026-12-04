@@ -45,11 +45,11 @@ This switch is separate from self-registration and needs no mail server. When it
 
 ### Approve or reject a pending registration
 
-1. Look at the **Pending registrations** panel. The number in the title is how many accounts are waiting.
+1. Look at the **Pending registrations** panel. The number in the title is how many accounts are waiting. The panel starts collapsed; click the title to show the accounts.
 2. For each account, click **Approve** to let it sign in, or **Reject** to leave it unusable.
 3. When nothing is pending, the panel shows "No registrations await review".
 
-Click the **Pending registrations** title to collapse the whole panel; the number in the title stays visible while it is collapsed. The browser on this computer remembers the choice the next time you come back.
+Click the **Pending registrations** title again to collapse the panel; the number in the title stays visible while it is collapsed. The browser on this computer remembers whether you left it open the next time you come back.
 
 ![Approve or reject a pending registration (numbers match the steps above)](/manual-shots/en/admin-users/s04.webp)
 
@@ -163,7 +163,7 @@ After deletion the account cannot sign in or use any service, and its AI API key
 1. Type in the search box ("Search by name, email, or role").
 2. The list filters as you type. To look within one group, choose it in the group menu next to the search box. Click **Clear search** in the empty state to reset both.
 
-The list shows 50 users per page; use **Previous** and **Next** below the list to move between pages.
+The list shows 50 users per page; use the page numbers or the arrows (**Previous page**, **Next page**) below the list to move between pages.
 
 ![Find a user (numbers match the steps above)](/manual-shots/en/admin-users/s15.webp)
 

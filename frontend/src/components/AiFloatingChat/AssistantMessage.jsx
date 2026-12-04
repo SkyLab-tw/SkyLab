@@ -3,7 +3,6 @@ import { useTranslation } from "react-i18next";
 import MIcon from "../MIcon";
 import OctoPet from "../OctoPet/OctoPet";
 import OctoAvatar from "../OctoPet/OctoAvatar";
-import { getRouteGuide } from "../UserGuide/routeGuides";
 import { describePlan } from "./planText";
 import styles from "./AiFloatingChat.module.scss";
 
@@ -101,33 +100,23 @@ function ChoiceRow({ choices, asking, busy, onSend }) {
   );
 }
 
-/* 頁面按鈕：伺服器依權限組好的目的地。有專屬聚光燈導覽的頁面旁邊多一顆「帶我看」：
-   換過去之後直接開始那一頁的導覽。 */
+/* 頁面按鈕：伺服器依權限組好的目的地，點了就換過去。 */
 function PageList({ pages, onOpenPage }) {
-  const { t } = useTranslation("components");
   return (
     <div className={styles.actionList}>
       {pages.map((page) => (
-        <div key={`${page.path}:${JSON.stringify(page.state ?? null)}`} className={styles.actionItem}>
-          <button type="button" className={styles.actionMain} onClick={() => onOpenPage(page)}>
-            <span>
-              <strong>{page.title}</strong>
-              {page.reason && <small>{page.reason}</small>}
-            </span>
-            <MIcon name="arrow_forward" size={17} />
-          </button>
-          {getRouteGuide(pathOnly(page.path)) && (
-            <button
-              type="button"
-              className={styles.actionTour}
-              onClick={() => onOpenPage(page, { tour: true })}
-              aria-label={t("AiFloatingChat.tourPageAriaLabel", { title: page.title })}
-            >
-              <MIcon name="tour" size={16} />
-              {t("AiFloatingChat.tourPageButton")}
-            </button>
-          )}
-        </div>
+        <button
+          key={`${page.path}:${JSON.stringify(page.state ?? null)}`}
+          type="button"
+          className={styles.actionMain}
+          onClick={() => onOpenPage(page)}
+        >
+          <span>
+            <strong>{page.title}</strong>
+            {page.reason && <small>{page.reason}</small>}
+          </span>
+          <MIcon name="arrow_forward" size={17} />
+        </button>
       ))}
     </div>
   );

@@ -368,6 +368,7 @@ const RESOURCE_DETAIL_GUIDE = {
   steps: [
     { selector: '[data-guide="resource-detail-tabs"]', titleKey: "UserGuide.resourceDetail.step1.title", textKey: "UserGuide.resourceDetail.step1.text" },
     { selector: '[data-guide="resource-detail-overview"]', activateSelector: '[data-guide-tab="resource-overview"]', deferred: true, titleKey: "UserGuide.resourceDetail.step2.title", textKey: "UserGuide.resourceDetail.step2.text" },
+    { selector: '[data-guide="resource-detail-screen"]', activateSelector: '[data-guide-tab="resource-screen"]', deferred: true, titleKey: "UserGuide.resourceDetail.screen.title", textKey: "UserGuide.resourceDetail.screen.text" },
     { selector: '[data-guide="resource-detail-monitoring"]', activateSelector: '[data-guide-tab="resource-monitoring"]', deferred: true, titleKey: "UserGuide.resourceDetail.step3.title", textKey: "UserGuide.resourceDetail.step3.text" },
     { selector: '[data-guide="resource-detail-specifications"]', activateSelector: '[data-guide-tab="resource-specifications"]', deferred: true, titleKey: "UserGuide.resourceDetail.step4.title", textKey: "UserGuide.resourceDetail.step4.text" },
     { selector: '[data-guide="resource-detail-snapshots"]', activateSelector: '[data-guide-tab="resource-snapshots"]', conditionSelector: '[data-guide-tab="resource-snapshots"]', deferred: true, titleKey: "UserGuide.resourceDetail.step5.title", textKey: "UserGuide.resourceDetail.step5.text" },
@@ -670,10 +671,6 @@ export default function UserGuide() {
     } catch {
       // The guide remains available manually if session storage is unavailable.
     }
-    /* AI 助手的「帶我看」：換到這一頁後開始完整導覽。跟接續導覽一樣是使用者明確要求的，
-       不看「看過了沒」 */
-    const arrivalCommand = peekArrivalCommand(location.pathname);
-    if (arrivalCommand?.type === "tour") chained = true;
     if ((!guide.autoStart || !isStudent) && !chained) return undefined;
 
     if (!chained && seenOnAccount) return undefined;
@@ -702,7 +699,6 @@ export default function UserGuide() {
         }
       }
       if (entered && guide.steps.some((item) => document.querySelector(item.selector))) {
-        if (arrivalCommand?.type === "tour") clearArrivalCommand(arrivalCommand);
         setPageTitle(document.querySelector("h1")?.textContent?.trim() ?? "");
         setStep(0);
         setOpen(true);
@@ -842,7 +838,6 @@ export default function UserGuide() {
   const commandRef = useRef(null);
   useEffect(() => {
     commandRef.current = guide ? {
-      tour: start,
       /* 現在指得到的步驟：目標（或切到它的分頁鈕）在 DOM 裡才列。會換頁的步驟與手勢示範不列——
          那是完整導覽才有意義的東西；通用導覽的步驟（頁首、主要區塊）太籠統，也不列 */
       listSteps: () => (guide.generic ? [] : guide.steps
@@ -870,7 +865,6 @@ export default function UserGuide() {
   });
   useEffect(() => registerGuideApi({
     listSteps: () => commandRef.current?.listSteps() ?? [],
-    tour: () => commandRef.current?.tour(),
     spotStep: (stepId) => commandRef.current?.spotStep(stepId) ?? false,
     spotSelector: (payload) => commandRef.current?.spotSelector(payload) ?? false,
   }), []);

@@ -36,7 +36,7 @@ afterEach(async () => {
 });
 
 describe("ResourceDetailGuideDemo", () => {
-  test.each(["overview", "monitoring", "specifications", "snapshots", "auditLogs", "advanced"])(
+  test.each(["overview", "screen", "monitoring", "specifications", "snapshots", "auditLogs", "advanced"])(
     "%s 分頁畫得出來且不打後端",
     async (tab) => {
       await render(tab);
@@ -44,6 +44,20 @@ describe("ResourceDetailGuideDemo", () => {
       expect(fetchSpy).not.toHaveBeenCalled();
     },
   );
+
+  test("畫面分頁是一張示範用的終端畫面，不會真的連線", async () => {
+    const sockets = vi.fn();
+    vi.stubGlobal("WebSocket", sockets);
+    try {
+      await render("screen");
+      expect(host.textContent).toContain("ResourceDetailPage.guideDemoScreenNote");
+      /* 示範頁不是進階設定的卡片（分頁對不上時的預設畫面） */
+      expect(host.querySelector('[data-guide="resource-setting-lifecycle"]')).toBeNull();
+      expect(sockets).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   test("監控與快照的控制項放進分頁列右側的工具槽，換分頁就收掉", async () => {
     await render("monitoring");

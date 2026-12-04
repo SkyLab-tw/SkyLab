@@ -66,8 +66,21 @@ export default {
       await s.shot(1, [node(s, "gateway"), node(s, 201)], mapCrop(s));
       await s.shot(2, [s.page.locator('[class*="_legend_"]').first(), label(s, "portal.ntubcloud.tw")], mapCrop(s));
       await s.shot(3, s.page.getByRole("button", { name: s.t("Internet Lines", "上網線") }), mapCrop(s));
+      // The Connection details panel covers the right part of the map, where the portal line's label is:
+      // drag the empty map to the left first so the clicked label stays in view, and back again for step 5.
+      const pan = async (dx) => {
+        const mb = await s.page.locator(MAP).boundingBox();
+        const x = mb.x + 250, y = mb.y + 500;
+        await s.page.mouse.move(x, y);
+        await s.page.mouse.down();
+        await s.page.mouse.move(x + dx, y, { steps: 10 });
+        await s.page.mouse.up();
+        await s.settle(400);
+      };
+      await pan(-190);
       await s.click(label(s, "portal.ntubcloud.tw"), { wait: 700 });
-      await s.shot(4, [label(s, "portal.ntubcloud.tw"), s.page.locator('[class*="_panel_"]').filter({ hasText: s.t("Connection details", "連線內容") }).first()], mapCrop(s));
+      await s.shot(4, [label(s, "portal.ntubcloud.tw"), s.page.locator('[class*="_panel_"]').filter({ hasText: s.t("Connection details", "連線內容") }).first()], { ...mapCrop(s), newFrame: true });
+      await pan(190);
       await s.click(node(s, 203), { wait: 900 });
       await s.shot(5, [node(s, 203), s.page.getByRole("button", { name: s.t("Deselect", "取消選取") })], mapCrop(s));
     },

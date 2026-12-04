@@ -4,7 +4,7 @@ from collections.abc import Coroutine
 from typing import Any
 
 import websockets
-from fastapi import WebSocket, WebSocketDisconnect
+from fastapi import WebSocket
 from starlette.websockets import WebSocketState
 
 logger = logging.getLogger(__name__)
@@ -30,30 +30,6 @@ async def pump_upstream_to_client(
         pass
     except Exception as e:
         logger.error(f"Error forwarding from Proxmox: {e}")
-    finally:
-        disconnect.set()
-
-
-async def pump_client_to_upstream(
-    websocket: WebSocket, pve_websocket: Any, disconnect: asyncio.Event
-) -> None:
-    """把瀏覽器端訊息原樣轉給 Proxmox（VNC 另有輸入攔截版本）。"""
-    try:
-        while not disconnect.is_set():
-            data = await websocket.receive()
-            if data.get("type") == "websocket.disconnect":
-                break
-            if disconnect.is_set():
-                break
-            if "bytes" in data:
-                await pve_websocket.send(data["bytes"])
-            elif "text" in data:
-                await pve_websocket.send(data["text"])
-    except WebSocketDisconnect:
-        # 客戶端斷線屬正常結束
-        pass
-    except Exception as e:
-        logger.error(f"Error forwarding to Proxmox: {e}")
     finally:
         disconnect.set()
 

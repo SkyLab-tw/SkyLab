@@ -311,15 +311,7 @@
   margin-top: 12px;
 }
 
-/* 一列：前往這一頁的卡片，旁邊（有聚光燈導覽的頁面才有）一顆「帶我看」 */
-.actionItem {
-  display: flex;
-  align-items: stretch;
-  gap: $spacing-8;
-}
-
 .actionMain {
-  flex: 1;
   min-width: 0;
   display: flex;
   justify-content: space-between;
@@ -341,13 +333,6 @@
   span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   strong { font-size: $font-size-14; }
   small { color: var(--color-text-muted); font-size: $font-size-12; }
-}
-
-/* 「帶我看」：換過去之後開始那一頁的聚光燈導覽。次要動作，淡底文字鈕 */
-.actionTour {
-  @include btn-ghost;
-  flex: none;
-  height: auto;
 }
 
 /* 「在畫面上指給我看」：把助手說的那個地方用聚光燈亮出來 */

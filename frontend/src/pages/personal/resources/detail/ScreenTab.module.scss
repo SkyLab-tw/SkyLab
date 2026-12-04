@@ -1,0 +1,52 @@
+/* 畫面外框（標題列＋終端機或遠端桌面）：撐滿分頁列以下剩下的高度；
+   太矮沒辦法用，所以另外給下限，視窗矮的時候改由頁面捲動 */
+.frame {
+  flex: 1;
+  min-height: 480px;
+
+  /* 全螢幕時整個外框一起放大。卡片平常是半透明的毛玻璃，全螢幕底下沒有頁面可透，要給實底 */
+  &:fullscreen,
+  &:-webkit-full-screen {
+    max-width: 100%;
+    height: 100%;
+    border-radius: 0;
+    background: var(--color-surface);
+  }
+}
+
+/* 導覽示範頁的假畫面：上面是寫死的控制台輸出，底下一行說明這不是真的機器 */
+.demoArea {
+  flex-direction: column;
+  justify-content: space-between;
+  gap: $spacing-16;
+}
+
+.demoOutput {
+  margin: 0;
+  font-family: Menlo, Monaco, "Courier New", monospace;
+  font-size: $font-size-14;
+  line-height: 1.4;
+  color: #d4d4d4;
+  white-space: pre-wrap;
+}
+
+.demoNote {
+  margin: 0;
+  font-size: $font-size-12;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+/* 機器現在不能用畫面時的說明：跟畫面外框佔同樣的位置，切換時版面不跳 */
+.unavailable {
+  flex: 1;
+  min-height: 320px;
+  justify-content: center;
+
+  /* 說明是一兩句話：一句一行（文字裡的換行照著排），放寬到一句排得下；
+     真的還要折行時平均分，不讓最後一行只剩一兩個字 */
+  p {
+    max-width: 440px;
+    white-space: pre-line;
+    text-wrap: balance;
+  }
+}

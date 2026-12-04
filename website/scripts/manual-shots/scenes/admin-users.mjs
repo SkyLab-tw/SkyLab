@@ -31,18 +31,23 @@ async function openEdit(s, email, step = 1) {
   await s.click(editBtn(s, email), { wait: 600 });
 }
 
-// Clicks a registration switch and marks it together with the "saved" toast.
-// The crop runs from the top (where the toast shows) to the bottom of the settings panel.
-async function toggleRegistration(s, index) {
+// The registration settings live in a dialog opened from the header of the
+// pending-registrations card; nothing is saved until Save is pressed.
+const regOption = (s, index) => dialog(s).locator("label").filter({ has: s.page.locator('input[type="checkbox"]') }).nth(index);
+
+async function openRegistrationSettings(s) {
   await s.go("/admin");
-  const opt = regPanel(s).locator("label").nth(index);
+  await s.click(regPanel(s), { wait: 500 });
+  await dialog(s).waitFor();
+}
+
+// Opens the dialog, flips one of its switches (step 1) and marks Save (step 2).
+async function toggleRegistration(s, index) {
+  await openRegistrationSettings(s);
+  const opt = regOption(s, index);
   await opt.locator("input").click();
-  await toast(s).waitFor();
-  await s.page.waitForTimeout(400);
-  const panel = await regPanel(s).boundingBox();
-  const crop = content(0, Math.ceil(panel.y + panel.height + 16));
-  await s.shot(1, opt, { crop, scroll: false });
-  await s.shot(2, toast(s), { crop, scroll: false });
+  await s.shot(1, opt);
+  await s.shot(2, saveBtn(s));
 }
 
 export default {
@@ -54,7 +59,15 @@ export default {
   },
   sections: [
     // s01 Turn self-registration on or off
-    async (s) => toggleRegistration(s, 0),
+    async (s) => {
+      await s.go("/admin");
+      await s.shot(1, regPanel(s), { crop: await around([pendPanel(s)], 16), scroll: false });
+      await s.click(regPanel(s), { wait: 500 });
+      const opt = regOption(s, 0);
+      await opt.locator("input").click();
+      await s.shot(2, opt);
+      await s.shot(3, saveBtn(s));
+    },
     // s02 Require approval for new accounts
     {
       mocks(m) { useAccounts(m, { policy: { signup_enabled: true, approval_required: false, google_signup_enabled: false, student_email_domain: "school.edu.tw" } }); },
@@ -66,7 +79,9 @@ export default {
     async (s) => {
       await s.go("/admin");
       const panel = pendPanel(s);
-      const first = panel.locator("> div").first();
+      // The card starts collapsed (the count in its title is enough to notice); open it.
+      await s.click(panel.locator("h2 button"), { wait: 600 });
+      const first = panel.locator('[class*="pendingRow"]').first();
       const crop = await around([panel], 16);
       await s.shot(1, panel.locator("h2"), { crop, scroll: false });
       await s.shot(2, [first.getByRole("button", { name: s.t("Reject", "拒絕") }), first.getByRole("button", { name: s.t("Approve", "核准") })], { crop, scroll: false });
@@ -189,6 +204,8 @@ export default {
     // s11 Add or remove selected accounts from a group
     async (s) => {
       await s.go("/admin");
+      // The ticked rows end at the bottom of the window, where the floating AI button would peek in.
+      await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
       const names = [s.t("Hannah Ho", "何思妤"), s.t("Leo Chiang", "江宥廷")];
       const rows = ["11156083@ntub.edu.tw", "11256094@ntub.edu.tw"].map((e) => row(s, e));
       const boxes = names.map((n) => s.page.getByRole("checkbox", { name: s.t(`Select ${n}`, `選取 ${n}`) }));

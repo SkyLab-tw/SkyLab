@@ -105,7 +105,7 @@ When you change your email in [Account Settings](/manual/account), SkyLab sends 
 
 The first time you open the SkyLab Connect desktop app, it asks for your school's SkyLab address, the same one you use in the browser (for example `school.skylab-tw.com`); you can change it later in the app's settings. When you click sign-in in the app, it opens the SkyLab sign-in page in your browser.
 
-1. If you are not signed in yet, the page says **Log in to connect SkyLab Connect**. Sign in as usual.
+1. If you are not signed in yet, a note above the sign-in form says that this computer will be granted access to your SkyLab connection once you finish logging in. Sign in as usual.
 2. On **Authorize desktop app sign-in**, check the account shown under **Account**.
 3. Click **Authorize this device** only if you started the sign-in from SkyLab Connect yourself. If someone else sent you the link, click **Cancel**.
 4. When **Connection Authorized** appears, close the page and go back to the desktop app.

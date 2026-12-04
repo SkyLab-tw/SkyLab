@@ -228,7 +228,7 @@ function TemplateNameCell({ template }) {
             title={t("TemplatesPage.passwordUnsettableTitle")}
           >
             <MIcon name="lock" size={13} />
-            {t("TemplatesPage.passwordUnsettableLabel")}
+            <span className={styles.badgeText}>{t("TemplatesPage.passwordUnsettableLabel")}</span>
           </span>
         )}
       </div>

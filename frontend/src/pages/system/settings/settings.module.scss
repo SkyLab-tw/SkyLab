@@ -131,15 +131,6 @@
   color: var(--color-text-muted);
 }
 
-.inlineLink {
-  color: var(--color-primary);
-  text-decoration: none;
-
-  &:hover {
-    text-decoration: underline;
-  }
-}
-
 .cardActions {
   display: flex;
   flex-wrap: wrap;
