@@ -49,6 +49,7 @@ GENERATION_ENDPOINTS = {
     "chat/completions": "chat_completion",
     "completions": "completion",
     "responses": "response",
+    "embeddings": "embedding",
 }
 _REQUEST_HEADER_ALLOWLIST = (
     "accept",
