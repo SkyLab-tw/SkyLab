@@ -341,7 +341,8 @@ curl --fail --silent --show-error \
   "$CAMPUS_AI_BASE_URL/chat/completions"
 ```
 
-把 `model` 換成 `/models` 回傳的 ID 可切換模型。串流時加 `"stream":true`，curl 加
+把 `model` 換成 `/models` 回傳的 ID 可切換模型；同一份 ID 清單也列在平台 AI API 頁的
+「可用模型」分頁，登入就能看，不需要金鑰。串流時加 `"stream":true`，curl 加
 `--no-buffer`，逐行接收 `data:` 事件。推理模型可能先耗用 reasoning tokens；若輸出
 `content` 為空且 `finish_reason=length`，先增加 token 預算並核對模型 parser，不能僅據此判定連線故障。
 

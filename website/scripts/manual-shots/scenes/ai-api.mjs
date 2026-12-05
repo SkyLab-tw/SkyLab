@@ -274,5 +274,15 @@ export default {
       const last = rows.nth(47).locator("xpath=..");
       await s.shot(5, pager, { crop: await between(s, last, pager.locator("xpath=../../.."), -1, 20), scroll: false });
     },
+    // s11 See the available models
+    async (s) => {
+      await s.go("/ai-api");
+      await s.click(tab(s, "models"), { wait: 600 });
+      const list = s.page.locator('[data-guide="ai-models-content"]');
+      const crop = MAIN(0, 400);
+      await s.shot(1, tab(s, "models"), { crop });
+      await s.shot(2, list.locator("th").first(), { crop });
+      await s.shot(3, list.locator("tbody button").first(), { crop });
+    },
   ],
 };

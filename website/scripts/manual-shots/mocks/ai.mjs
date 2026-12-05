@@ -158,6 +158,8 @@ export function aiApiMocks(m, opts = {}) {
       return { data: all.slice(skip, skip + limit), count: all.length };
     }],
     ["GET", /^\/api\/v1\/ai-proxy\/models$/, () => modelList()],
+    // The Models tab: signed-in users see the catalogue without a key, sorted by name.
+    ["GET", /^\/api\/v1\/ai-api\/models$/, () => ({ data: [...MODELS].sort().map((id) => ({ id })), count: MODELS.length })],
   ]);
   return st;
 }
