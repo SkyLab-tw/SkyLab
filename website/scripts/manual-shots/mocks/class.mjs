@@ -195,7 +195,7 @@ export function installClasses(m, opts = {}) {
     const students = roster(c);
     const total = (students.length + (c.teacher ? 1 : 0)) * nodes.length;
     const members = students.map((x, i) => ({
-      id: `cm-${c.id.slice(-2)}-${i}`, user_id: x.user_id, status: "active", joined_at: x.joined, email: x.email, full_name: x.name,
+      id: `cm-${c.id.slice(-2)}-${i}`, user_id: x.user_id, status: "active", joined_at: x.joined, email: x.email, full_name: x.name, registered: x.registered !== false,
       machines: c.status === "planning" ? [] : nodes.map((n, j) => {
         const status = machineStatus(c, i, i * nodes.length + j, total);
         return { machine_node_id: n.id, vmid: status === "pending" || (status === "failed" && j === 0) ? null : vmid(c, i, j), status,
@@ -245,24 +245,33 @@ export function installClasses(m, opts = {}) {
   const wrap = (fn) => ({ mt, body, ...rest }) => { const c = get(mt); return c ? fn(c, body, rest) : notFound; };
 
   // Who can be added: anyone with a 1115xxxx-style student ID; teacher emails are rejected.
-  function addEmails(c, emails) {
+  // Any other address has no account yet. It comes back as not found; when the teacher confirms
+  // (invite: the request's invite_unregistered) it joins the roster as a student who has not registered.
+  // st.inviteAvailable: the platform has a way to register, so the page offers that confirmation.
+  function addEmails(c, emails, { invite = false } = {}) {
     const r = roster(c);
     const notFound = [];
     const invalid = [];
+    const invited = [];
+    const invalidEmail = [];
     let added = 0;
     for (const raw of emails) {
       const email = String(raw).trim().toLowerCase();
       if (!email) continue;
       if (/^(lin|chen|wu|admin)@/.test(email)) { invalid.push(email); continue; }
-      if (!/^\d{8}@ntub\.edu\.tw$/.test(email)) { notFound.push(email); continue; }
+      const known = /^\d{8}@ntub\.edu\.tw$/.test(email);
+      if (!known && !(invite && st.inviteAvailable)) { notFound.push(email); continue; }
+      if (!known && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { invalidEmail.push(email); continue; }
       if (r.some((x) => x.email === email)) continue;
       const i = r.length;
       const p = person(m, c.prefix, i);
-      r.push({ ...p, email, sid: email.slice(0, 8), idx: i, joined: iso(NOW) });
+      if (known) r.push({ ...p, email, sid: email.slice(0, 8), idx: i, joined: iso(NOW) });
+      else { r.push({ ...p, name: null, email, idx: i, joined: iso(NOW), registered: false }); invited.push(email); }
       added++;
     }
     c.students = r.length;
-    return { added, not_found: notFound, invalid_role: invalid, class: classObj(c) };
+    return { added, not_found: notFound, invalid_role: invalid, invited, invalid_email: invalidEmail,
+      invite_available: Boolean(st.inviteAvailable) && notFound.length > 0, class: classObj(c) };
   }
 
   m.use([
@@ -294,11 +303,15 @@ export function installClasses(m, opts = {}) {
       return { __delay: 300, __body: { student_count: n, machines_per_student: e.machines, machine_count: n * e.machines, cpu_cores: n * e.cpu_cores, memory_mb: n * e.memory_mb,
         disk_gb: n * e.disk_gb, ip_count: n * e.machines, network_count: n, available_ips: 412, ready: true, issues: [], cluster_checked: true, placement_plan: {} } };
     })],
-    ["POST", R("/students"), wrap((c, b) => addEmails(c, b?.emails || []))],
+    ["POST", R("/students"), wrap((c, b) => addEmails(c, b?.emails || [], { invite: b?.invite_unregistered === true }))],
     ["POST", R("/students/import-csv"), wrap((c) => {
       const emails = Array.from({ length: 28 }, (_, i) => `${c.prefix}${String(roster(c).length + i + 1).padStart(2, "0")}@ntub.edu.tw`);
       const res = addEmails(c, emails);
-      if (st.csvRejects) { res.not_found = st.csvRejects.notFound; res.invalid_role = st.csvRejects.invalid; }
+      if (st.csvRejects) {
+        res.not_found = st.csvRejects.notFound;
+        res.invalid_role = st.csvRejects.invalid;
+        res.invite_available = Boolean(st.inviteAvailable) && res.not_found.length > 0;
+      }
       return { __delay: 300, __body: res };
     })],
     // A whole school class from User Management; its homeroom teacher is listed as not a student.

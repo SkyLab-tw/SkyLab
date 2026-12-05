@@ -10,7 +10,7 @@ Class setup is a five-step wizard that creates a class: its fixed weekly schedul
 
 ## Before you start
 
-- Students must already have registered accounts with the student role. Emails of unknown accounts or non-student accounts are not added.
+- The roster only takes accounts with the student role. Students who have not registered yet are fine: you can add their emails to the roster first, their machines are built as usual, and they use them as soon as they register (see [When students have not registered yet](#students-not-registered) in step 2).
 - You need a published teaching environment offered for formal courses. If there is none, you can create one from step 3 (see [Teaching Environments](/manual/course-templates)).
 
 ## Step by step
@@ -50,6 +50,8 @@ Class setup is a five-step wizard that creates a class: its fixed weekly schedul
 7. Click **Save and continue**. Accounts that cannot be added stay in the box, highlighted in red, and a message lists which were **not found** and which are **not student accounts**. Fix or delete them, then continue.
 
 You need at least one student to continue; the teacher's set does not count as a student.
+
+<a id="students-not-registered"></a>**When students have not registered yet** (for example, you need the machines ready before the first class): after you click **Save and continue** or import a CSV, emails without an account stay in the box and **N emails have no account yet** appears. Check that these emails are spelled correctly, then click **Add to roster now**. The students are added to **Current class students**, marked **Not registered**, and their machines are built as usual. Once a student registers or signs in with the same email, they can use their machines right away. When the whole class is unregistered, import the CSV and one click adds everyone.
 
 ![Step 2: Student list (numbers match the steps above)](/manual-shots/en/class-setup/s03.webp)
 
@@ -110,6 +112,7 @@ While you are on this page, the **AI Assistant** knows which step you are on, wh
 | Boot lead time | Minutes machines start before class | **On time**, 5, 10, 15, 30; default 10 |
 | Shutdown after class | Minutes machines run after class | **At class end**, 10, 30, 60; default 30 |
 | Student email | Emails to add | New lines, commas or semicolons |
+| Add to roster now | Adds emails that have no account yet to the roster | Appears only when emails in the box have no account |
 | Import CSV | File of students | First column only; see below |
 | Import from group | A group set up by an administrator | Adds the group's students as they are now |
 | Build a set of machines for the teacher too | Builds the class's teacher a set of machines identical to the students' | On by default; saved as soon as you change it |
@@ -120,6 +123,10 @@ While you are on this page, the **AI Assistant** knows which step you are on, wh
 - CSV import reads the first column of each row. A header row of `email`, `學號` or `帳號` is skipped. A value without `@` is treated as a student ID and gets the student email domain that the administrator set under User Management → Registration settings; when no domain is set, a file with bare student IDs is rejected and the IDs are listed in the error. The file must be UTF-8 or Big5 and at most 1 MB.
 - Importing from a group copies its students at that moment. Adding people to the group or deleting it later does not change the class roster. Only administrators can create groups and change their members (see [User Management](/manual/admin-users)).
 - Students can be added only while the class is still being set up, and **Build a set of machines for the teacher too** can only be changed during that stage as well.
+- **Add to roster now** only adds the emails that are still in the box and had no account when you last saved; an email you have edited needs another **Save and continue**. A value that is not a valid email (for example a student ID you pasted by hand) is not added and stays in the box. At most 500 emails can be added this way at a time.
+- A student who was added in advance gets the machines only after registering with the **same email**: Google sign-in, email registration or the school account (LDAP) all work, depending on what the platform offers. Whether they then wait for administrator approval follows the platform's [registration settings](/guides/registration-and-google-login). Until then the account cannot sign in, and administrators see it as **Email not verified** in [User Management](/manual/admin-users).
+- **Add to roster now** does not appear when the platform offers no way to register; ask an administrator to create the accounts first.
+- Submitting for provisioning locks the roster, and a misspelled email takes up a set of machines nobody uses: look through the students marked **Not registered** once more before you submit.
 - The teacher's set is built for the teacher who owns the class: when an administrator sets up a class for another teacher, that teacher gets the machines, not the administrator. It does not count as a student, but it is included in the estimated machines and in the capacity check.
 - A new class starts on the coming Monday and runs for four months by default; change the dates as needed.
 - Submitting locks the students, the environment and the schedule. After that, opening the class's setup address takes you to the class workspace instead.

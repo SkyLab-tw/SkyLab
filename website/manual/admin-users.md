@@ -185,6 +185,8 @@ The list shows 50 users per page; use the page numbers or the arrows (**Previous
 
 Each row shows the name and email, an **LDAP** tag for directory-managed accounts, a **2FA** tag when two-factor authentication is set up, the role badge, the status (**Active**, **Inactive**, **Email not verified**, **Awaiting approval** or **Registration rejected**) and the creation date.
 
+**Email not verified** covers two cases: someone who registered and has not followed the verification link yet, and a student a teacher added to a class roster before they registered (see [Registration settings and Google login](/guides/registration-and-google-login#students-a-teacher-added-to-a-class-roster-in-advance)). The latter may already own class machines, and turns **Active** once the student finishes registering with the same email.
+
 The summary cards above the list show **Total Users**, **Active**, **Teachers** and **Administrators** across all accounts; they ignore the search.
 
 ## Limits and behaviour to know
