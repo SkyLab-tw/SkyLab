@@ -124,3 +124,13 @@ class AIAPICredentialsAdminPublic(BaseModel):
 
 class AIAPICredentialUpdate(BaseModel):
     api_key_name: str = Field(min_length=1, max_length=20)
+
+
+class AIAPIModelPublic(BaseModel):
+    # 呼叫 API 時 model 欄位要填的名稱
+    id: str
+
+
+class AIAPIModelsPublic(BaseModel):
+    data: list[AIAPIModelPublic]
+    count: int

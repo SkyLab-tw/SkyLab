@@ -22,10 +22,11 @@ import { useAuth } from "../../../contexts/AuthContext";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { useToast } from "../../../hooks/useToast";
 import useDialogPresence from "../../../hooks/useDialogPresence";
-import { useLoadError } from "../../../hooks/useQueryLoadState";
+import { useLoadError, useQueryView } from "../../../hooks/useQueryLoadState";
 import {
   useAiApiCacheUpdater,
   useAiCredentialQuery,
+  useAvailableAiModelsQuery,
   useMyAiCredentialsQuery,
   useMyAiRequestsQuery,
   useMyAiUsageQuery,
@@ -1284,6 +1285,65 @@ function MyUsageTab() {
   );
 }
 
+/* ── 可用模型分頁 ──
+   用登入身分查（不需要金鑰），還沒申請的人也能先看有哪些模型；名稱就是呼叫 API 時 model 要填的值，
+   所以照原樣顯示、不經 formatModelDisplay 改寫，旁邊給複製鈕 */
+function ModelNameCell({ getValue }) {
+  const { t } = useTranslation("ai");
+  const copy = useCopyToClipboard();
+  const id = getValue();
+  return (
+    <div className={styles.modelRow}>
+      <code className={styles.modelName}>{id}</code>
+      <button
+        type="button"
+        className={styles.copyBtn}
+        onClick={() => copy(t("AiApiPage.colModelName"), id)}
+        aria-label={t("AiApiPage.copyModelName", { name: id })}
+        title={t("AiApiPage.copyModelName", { name: id })}
+      >
+        <MIcon name="content_copy" size={16} />
+      </button>
+    </div>
+  );
+}
+
+const modelColumns = columnHelper.columns([
+  columnHelper.accessor("id", { header: HeaderLabel, cell: ModelNameCell, meta: columnMeta("AiApiPage.colModelName") }),
+]);
+
+function ModelsTab() {
+  const { t } = useTranslation("ai");
+  const modelsQuery = useAvailableAiModelsQuery();
+  const view = useQueryView(modelsQuery);
+  const models = modelsQuery.data?.data ?? EMPTY;
+  const modelsTable = useTable({
+    features: baseFeatures,
+    columns: modelColumns,
+    data: models,
+    getRowId: (item) => item.id,
+  });
+
+  if (view.loading) return <LoadingState />;
+  /* 查不到（模型服務沒回應）跟「沒有模型」是兩回事：查不到給重試，不寫成空清單 */
+  if (view.error) return <ErrorState onRetry={view.retry} />;
+  if (models.length === 0) {
+    return (
+      <EmptyState
+        icon="model_training"
+        title={t("AiApiPage.modelsEmptyTitle")}
+        description={t("AiApiPage.modelsEmptyDesc")}
+        guideId="ai-models-content"
+      />
+    );
+  }
+  return (
+    <div className={styles.tableWrap} data-guide="ai-models-content">
+      <DataTable table={modelsTable} className={styles.table} rowClassName={requestRowClassName} />
+    </div>
+  );
+}
+
 /* ── Apply key dialog ── */
 function ApplyKeyModal({
   closing = false,
@@ -1416,6 +1476,8 @@ export default function AiApiPage() {
     { key: "chat", label: t("AiApiPage.tabChat"), icon: "forum" },
     { key: "records", label: t("AiApiPage.tabRecords"), icon: "history" },
     { key: "usage", label: t("AiApiPage.tabUsage"), icon: "insights" },
+    /* 排最後：窄螢幕分頁放不下時先收進「更多」的是它，原本四個分頁的位置不變 */
+    { key: "models", label: t("AiApiPage.tabModels"), icon: "model_training" },
   ];
 
   /* ── Form state ── */
@@ -1738,6 +1800,8 @@ export default function AiApiPage() {
 
         {/* ---- Tab: 我的用量 ---- */}
         {activeTab === "usage" && <MyUsageTab />}
+        {/* ---- Tab: 可用模型 ---- */}
+        {activeTab === "models" && <ModelsTab />}
         {activeTab === "chat" && <Suspense fallback={<LoadingState />}><AiApiChatTab credentials={activeCredentials} credentialsLoading={loading} /></Suspense>}
       </div>
 

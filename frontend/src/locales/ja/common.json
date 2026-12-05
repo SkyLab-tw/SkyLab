@@ -229,6 +229,8 @@
   "UserGuide.aiApi.step15.text": "総呼び出し回数は AI モデルルートと AI システムルートの合計です。入力 Tokens はモデルに送信したテキスト量、出力 Tokens はモデルからの応答量を表し、さらにモデル別にも確認できます。",
   "UserGuide.aiApi.step16.title": "詳細記録：1件ずつの呼び出しを確認",
   "UserGuide.aiApi.step16.text": "各行には日時・呼び出し種別・モデル・Token・成功／失敗の状態が表示され、失敗時にはエラーメッセージも確認できます。",
+  "UserGuide.aiApi.step17.title": "モデル：利用できるモデルを確認",
+  "UserGuide.aiApi.step17.text": "現在呼び出せるモデルの一覧です。キーをまだ持っていなくても表示されます。名前の横のコピーボタンでモデル名をコピーし、プログラムの model に指定してください。",
   "Sidebar.topDashboard": "ホーム",
   "Sidebar.topCourses": "コース",
   "Sidebar.groupResource": "リソース",

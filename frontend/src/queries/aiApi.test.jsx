@@ -3,12 +3,14 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { createQueryClient } from "./queryClient";
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
   aiApiKeys,
   useAiApiCacheUpdater,
   useAiCredentialQuery,
   useAllAiCredentialsQuery,
+  useAvailableAiModelsQuery,
   useMyAiCredentialsQuery,
   useMyAiRequestsQuery,
   useMyAiUsageRecordsQuery,
@@ -18,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   listMyRequests: vi.fn(),
   listMyCredentials: vi.fn(),
   getCredential: vi.fn(),
+  listModels: vi.fn(),
   listAllCredentials: vi.fn(),
   getMyUsageRecords: vi.fn(),
 }));
@@ -81,6 +84,50 @@ function CredentialProbe({ id }) {
   seen = { data: query.data, isError: query.isError, isPending: query.isPending, cache };
   return null;
 }
+
+function ModelsProbe({ enabled }) {
+  const query = useAvailableAiModelsQuery({ enabled });
+  seen = { data: query.data, isError: query.isError };
+  return null;
+}
+
+describe("useAvailableAiModelsQuery", () => {
+  test("stays idle while disabled, then loads the list with an abort signal", async () => {
+    mocks.listModels.mockResolvedValue({ data: [{ id: "qwen3-32b" }], count: 1 });
+    await render(<ModelsProbe enabled={false} />);
+    await flush();
+    expect(mocks.listModels).not.toHaveBeenCalled();
+
+    await render(<ModelsProbe enabled />);
+    await flush();
+    expect(mocks.listModels).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
+    expect(seen.data).toEqual({ data: [{ id: "qwen3-32b" }], count: 1 });
+  });
+
+  test("reopening the tab within a minute reuses the cached list", async () => {
+    /* 測試用的 client 不保留快取（gcTime 0）；這裡要驗的就是快取，改用正式的預設值 */
+    client = createQueryClient();
+    mocks.listModels.mockResolvedValue({ data: [{ id: "qwen3-32b" }], count: 1 });
+    await render(<ModelsProbe enabled />);
+    await flush();
+    await render(<span />);
+    await flush();
+
+    /* 半分鐘後再開：全站預設 5 秒就算過期會重抓，模型清單要撐到一分鐘 */
+    const later = Date.now() + 30_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(later);
+    try {
+      await render(<ModelsProbe enabled />);
+      await flush();
+    } finally {
+      clock.mockRestore();
+    }
+
+    expect(mocks.listModels).toHaveBeenCalledTimes(1);
+    expect(seen.data.data).toEqual([{ id: "qwen3-32b" }]);
+    client.clear();
+  });
+});
 
 describe("useAiCredentialQuery", () => {
   test("passes an abort signal and stays idle without an id", async () => {

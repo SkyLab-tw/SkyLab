@@ -229,6 +229,8 @@
   "UserGuide.aiApi.step15.text": "總呼叫次數是 AI 模型路由與 AI 系統路由的加總；輸入 Tokens 是送給模型的文字量、輸出 Tokens 是模型回覆量，再往下可依模型檢視。",
   "UserGuide.aiApi.step16.title": "細項紀錄：每一筆呼叫都能對帳",
   "UserGuide.aiApi.step16.text": "逐筆列出時間、呼叫類型、模型、Tokens 與成功／失敗狀態；失敗的呼叫會顯示錯誤訊息，方便排查問題。",
+  "UserGuide.aiApi.step17.title": "可用模型：先看有哪些模型可以用",
+  "UserGuide.aiApi.step17.text": "列出目前可以呼叫的模型，還沒有金鑰也看得到。按名稱旁的複製鈕複製模型名稱，寫程式時填進 model 欄位。",
   "Sidebar.topDashboard": "首頁",
   "Sidebar.topCourses": "課程",
   "Sidebar.groupResource": "資源",

@@ -250,6 +250,22 @@
   white-space: nowrap;
 }
 
+/* 可用模型：名稱照原樣顯示（要整串貼進程式），複製鈕緊跟在名稱後面，不推到表格最右邊 */
+.modelRow {
+  display: flex;
+  align-items: center;
+  gap: $spacing-8;
+  min-width: 0;
+}
+
+/* 字型同金鑰前綴（.rowKey）：不指定的話 <code> 會依介面語言換成不同的等寬字 */
+.modelName {
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: $font-size-14;
+  overflow-wrap: anywhere;
+}
+
 .rowActions {
   display: inline-flex;
   align-items: center;

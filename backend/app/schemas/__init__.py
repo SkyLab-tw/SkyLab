@@ -16,6 +16,8 @@ from .ai_api import (
     AIAPICredentialsPublic,
     AIAPICredentialUpdate,
     AIAPICredentialWithSecret,
+    AIAPIModelPublic,
+    AIAPIModelsPublic,
     AIAPIRequestCreate,
     AIAPIRequestPublic,
     AIAPIRequestReview,
@@ -200,6 +202,8 @@ __all__ = [
     "AIAPICredentialsPublic",
     "AIAPICredentialUpdate",
     "AIAPICredentialWithSecret",
+    "AIAPIModelPublic",
+    "AIAPIModelsPublic",
     # AI Proxy
     "UsageStatsResponse",
     "UsageRecordPublic",

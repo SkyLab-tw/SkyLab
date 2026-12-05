@@ -229,6 +229,8 @@
   "UserGuide.aiApi.step15.text": "Total calls sums the AI model route and the AI system route. Input Tokens is the text sent to the model, Output Tokens is what it returned, and you can inspect usage per model further below.",
   "UserGuide.aiApi.step16.title": "Call details: audit every single call",
   "UserGuide.aiApi.step16.text": "Each row lists the time, call type, model, tokens, and success/failure status. Failed calls include the error message to help you debug.",
+  "UserGuide.aiApi.step17.title": "Models: see which models you can use",
+  "UserGuide.aiApi.step17.text": "Lists the models you can call right now, even before you have a key. Use the copy button next to a name to copy it, then put it in the model field of your code.",
   "Sidebar.topDashboard": "Home",
   "Sidebar.topCourses": "Courses",
   "Sidebar.groupResource": "Resources",
