@@ -251,5 +251,32 @@ export default {
         await s.shot(2, form, { ...band(620), newFrame: true });
       },
     },
+    // s11 Adjust a machine's expiry date
+    async (s) => {
+      await s.page.setViewportSize({ width: 1880, height: 900 });
+      // The tab is part of the address, so the lifecycle card is there without clicking through.
+      await s.go("/resource-mgmt/10231?tab=advanced", { wait: 800 });
+      await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
+      const card = s.page.locator('[data-guide="resource-setting-lifecycle"]');
+      await card.locator("h2").waitFor();
+      await park(s);
+      const onCard = { crop: card, pad: 12, scroll: false };
+      const adjust = card.getByRole("button", { name: s.t("Adjust expiry date", "調整到期日"), exact: true });
+      await frame(s);
+      await s.shot(1, adjust, onCard);
+      await s.click(adjust, { wait: 400 });
+      const dlg = s.page.getByRole("dialog");
+      const noExpiry = dlg.locator("label", { hasText: s.t("No expiry", "無期限") }).first();
+      await frame(s);
+      await s.shot(2, [noExpiry, dlg.locator("#adj-date")]);
+      await s.click(noExpiry.locator("input"), { wait: 300 });
+      await frame(s);
+      await s.shot(3, dlg.getByRole("button", { name: s.t("Save", "儲存"), exact: true }));
+      await s.click(dlg.getByRole("button", { name: s.t("Save", "儲存"), exact: true }), { wait: 800 });
+      await toast(s).waitFor({ state: "detached", timeout: 8000 }).catch(() => {});
+      await park(s);
+      await frame(s);
+      await s.shot(3, card.getByText(s.t("Expiry date", "到期日"), { exact: true }).locator(".."), onCard);
+    },
   ],
 };

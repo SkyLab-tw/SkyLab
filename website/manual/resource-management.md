@@ -105,6 +105,7 @@ What is different for an administrator on the detail page:
 - You can act on machines you do not own.
 - **Specifications**: the new CPU, memory and disk are applied directly with **Apply Changes**. There is no request to submit, no reason to write and no quota cap. A running VM needs a reboot before CPU and memory changes take effect, and the disk can only grow.
 - **Snapshots**: you can delete evidence snapshots (marked **Evidence**) that the platform takes automatically when it detects suspected mining. Owners cannot delete them.
+- **Lifecycle** under **Advanced Settings**: the button is **Adjust expiry date**. You change the expiry date, or change the machine to no expiry, directly; there is no request to submit. See "Adjust a machine's expiry date" below.
 
 ![Open a machine's detail page (numbers match the steps above)](/manual-shots/en/resource-management/s09.webp)
 
@@ -114,6 +115,20 @@ What is different for an administrator on the detail page:
 2. You are taken to the request form on [My Requests](/manual/my-requests), where you fill in specs and a usage window the same way other users do. This page does not create machines by itself.
 
 ![Create a machine (numbers match the steps above)](/manual-shots/en/resource-management/s10.webp)
+
+### Adjust a machine's expiry date
+
+1. Open the machine's detail page and go to **Advanced Settings**. On the **Lifecycle** card, click **Adjust expiry date**.
+2. To change the date, pick a new **Expiry date**: it must be after today, it may be earlier than the current one, and the one-year cap of extension requests does not apply. To remove the limit, tick **No expiry**.
+3. Click **Save**. There is no review: the **Expiry date** on the card updates at once, and reads **Unlimited** after a change to no expiry.
+
+You can adjust the personal machines of teachers and students alike, and you can give an expiry date to a machine that has none. Class machines and quick practice machines follow their class or environment and do not have this button.
+
+- If the machine has an extension request still pending, that request is closed when you save.
+- When you push a GPU machine's expiry later or remove it, the change is refused if someone else's approved GPU request, not started yet, falls in the added period; the message says from which day that request starts.
+- The change is recorded in the machine's **Audit Log** as **Expiry updated directly**, with the expiry before and after.
+
+![Adjust a machine's expiry date (numbers match the steps above)](/manual-shots/en/resource-management/s11.webp)
 
 ## Fields and options
 
@@ -126,6 +141,8 @@ What is different for an administrator on the detail page:
 | Status: Unknown Status | State could not be read | |
 | Source | Personal, shared, class, course lab or quick practice, with the owner | Group rows show the class or environment instead |
 | Expiry Date | Last day of use; small text is the cutoff in local time | **∞ No expiry** when none is set |
+| Adjust expiry date: **No expiry** | Removes the machine's expiry date | No date to enter once ticked; the machine is no longer stopped for expiring |
+| Adjust expiry date: **Expiry date** | The new last day of use | Must be after today; may be earlier than the current expiry |
 | Search | Matches name, VMID, IP, owner name and owner email | All space-separated words must match; group names match too |
 
 ## Limits and behaviour to know

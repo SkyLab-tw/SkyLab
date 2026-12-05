@@ -12,7 +12,7 @@ Anyone who can see the machine on [My Resources](/manual/my-resources). What you
 | **Shared with you** | **Overview**, **Screen**, **Monitoring**, **Advanced Settings** | Nothing; a notice says you can start, stop and use the console but not change settings. Credentials are not shown, and Advanced Settings shows only the lifecycle |
 | **Class member** (your class machine) | All tabs | Settings managed by the teacher are read-only or hidden; specs are fixed and the expiry cannot be extended |
 | **Class teacher** | All tabs | Manages the students' class machines |
-| **Administrator** | All tabs | Applies spec changes directly instead of requesting them. Administrators usually open this page from [Resource Management](/manual/resource-management), at `/resource-mgmt/<vmid>` |
+| **Administrator** | All tabs | Applies spec changes and adjusts the expiry date directly instead of requesting them. Administrators usually open this page from [Resource Management](/manual/resource-management), at `/resource-mgmt/<vmid>` |
 
 The VMID is shown only to teachers and administrators.
 
@@ -134,6 +134,10 @@ While a backup or restore runs, a notice says so and the buttons are disabled; t
 
 The button appears only when the machine has an expiry date or a time window, and not for class machines. The extension is refused if the new period overlaps another approved GPU reservation.
 
+Teachers get one more option in this dialog, **Change to no expiry**: tick it and there is no date to pick, because the request is to remove the expiry date altogether. It is still reviewed by an administrator; while it is pending the card reads "Requested to change the expiry date from … to no expiry; waiting for an administrator to review." Once approved, the machine no longer has an expiry date and is not stopped for expiring. Students do not have this option.
+
+Administrators see **Adjust expiry date** on this card instead of **Request extension**: they change the date, or change the machine to no expiry, directly and without a review. See "Adjust a machine's expiry date" in [Resource Management](/manual/resource-management).
+
 ![Request an expiry extension (numbers match the steps above)](/manual-shots/en/resource-detail/s10.webp)
 
 ### Manage the machine's firewall
@@ -211,6 +215,7 @@ The tab has its own address (`?tab=screen`), so you can reload it, or open it in
 | Snapshot **Name** | Snapshot identifier | Required, up to 40 characters; `skylab-init` and names starting with `mining-` are reserved |
 | Snapshot **Description** | Free text | Up to 255 characters |
 | Backup **Description** | Free text | Up to 120 characters |
+| Extension **Change to no expiry** | Ask to remove the expiry date | Teachers only; no date to enter once ticked, and an administrator still reviews it |
 | Extension **New expiry date** | The date to extend to | Later than the current expiry, at most one year from today |
 | Extension **Reason** | Why you need more time | At least 10 characters |
 | **New password** | Your own login password | At least 8 characters, no spaces; Windows rules on Windows machines |
@@ -223,6 +228,7 @@ The tab has its own address (`?tab=screen`), so you can reload it, or open it in
 - The number of snapshots you can keep is limited by the administrator; `skylab-init` and evidence snapshots do not count. Backups have their own limit.
 - If a snapshot or backup action fails because the storage no longer supports it, the page checks again and may hide the tab.
 - A personal machine whose approved time window has ended is shut down and cannot be started, but it is not deleted; extend it from **Lifecycle** or submit a new request. A machine past its expiry date is stopped, then queued for deletion after a grace period.
+- A machine with no expiry shows **Unlimited** as its **Expiry date** on the **Lifecycle** card and has no **Request extension** button; to give it an expiry date, ask an administrator to adjust it.
 - Idle machines (CPU stays low for a long time) are shut down after a grace period; **Idle detection** shows how long the machine has been idle.
 
 ## Related

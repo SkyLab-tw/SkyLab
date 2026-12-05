@@ -1,6 +1,6 @@
 # Request Review
 
-Request Review is where an administrator approves or rejects the two kinds of requests users submit: **Creation Request** (a new VM or LXC container for a usage window) and **Spec Change** (more CPU, memory or disk, or a later expiry date for an existing machine). Sidebar: Review → Request Review. Path: `/request-review`.
+Request Review is where an administrator approves or rejects the two kinds of requests users submit: **Creation Request** (a new VM or LXC container for a usage window) and **Spec Change** (more CPU, memory or disk, a later expiry date, or a teacher's request to change an existing machine to no expiry). Sidebar: Review → Request Review. Path: `/request-review`.
 
 AI API key requests are handled separately in [AI API review](/manual/ai-api-review). Machine deletions are carried out automatically by background jobs and never appear here.
 
@@ -36,8 +36,8 @@ Administrators only. Listing all requests, loading the resource assessment and s
 
 1. Click a request in the list. The panel on the right shows:
    - **Request Type**: Creation Request or Spec Change.
-   - **Spec / Summary**: for a creation request, CPU / RAM / disk (or rootfs for LXC); for a spec change, each change as "from → to", including a new expiry date.
-   - **Time**: the usage window of a creation request (start – end, or "From" a start time when there is no end), or the submission time of a spec change.
+   - **Spec / Summary**: for a creation request, CPU / RAM / disk (or rootfs for LXC); for a spec change, each change as "from → to", including a new expiry date. A teacher's request to change to no expiry shows "unlimited" as the new value, and its title in the list reads "Change to No Expiry".
+   - **Time**: the usage window of a creation request (start – end; a teacher's or administrator's request for a machine with no end date shows "From" the start time, "no end date"), or the submission time of a spec change.
    - **Operating System** (creation request) or **Change Type** (spec change).
    - **GPU**: the GPU mapping requested, or **Not requested**.
    - **Node / VMID**: for a pending creation request, the node the platform projects for it; for a spec change, the machine's VMID.
@@ -64,7 +64,7 @@ Administrators only. Listing all requests, loading the resource assessment and s
 1. Click the pending spec change. Optionally fill in **Review Notes**.
 2. Click **Approve**. The platform checks that the extra CPU, memory and disk still fit the requester's quota.
 3. A CPU, memory or disk change only takes effect after the requester clicks **Apply New Specs** on the machine's **Specifications** tab. Until then the request shows **Awaiting apply**. While it is applied the machine goes through shutdown → reconfigure → start.
-4. An expiry date change takes effect as soon as you approve it.
+4. An expiry date change takes effect as soon as you approve it. So does a change to no expiry: once approved, the machine no longer has an expiry date.
 5. If the machine has been deleted, the panel says **This machine has been deleted and the request cannot be approved; please reject it.** and only **Reject** works.
 
 ![Approve a spec change (numbers match the steps above)](/manual-shots/en/request-review/s05.webp)
@@ -112,7 +112,9 @@ Administrators only. Listing all requests, loading the resource assessment and s
 - A creation request whose usage window has already ended cannot be approved.
 - A request that someone else has already reviewed cannot be reviewed again; reload the list.
 - Pending requests whose window ends without a decision are marked **Expired** automatically, and so are approved requests whose window ends before a machine is created.
-- Spec change approval checks the requester's quota. When an administrator changes specs directly on a machine's detail page, no request is created and nothing appears here.
+- Spec change approval checks the requester's quota. When an administrator changes specs or the expiry date directly on a machine's detail page, no request is created and nothing appears here; a direct expiry change also closes that machine's pending extension request, which then leaves **Pending**.
+- A creation request with no end date, once approved, holds the node's resources and the requested GPU from its start time onward, and the resource assessment is calculated over that range. Before approving, make sure the machine really has to run long term.
+- When an expiry is extended or removed, the approval is refused if someone else's approved GPU request, not started yet, falls in the added period; the message says from which day that request starts.
 
 ## Related
 

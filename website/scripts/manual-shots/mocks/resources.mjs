@@ -353,6 +353,16 @@ export function registerResources(m) {
     ["PUT", /^\/api\/v1\/firewall\/(\d+)\/rules\/\d+$/, () => ({ message: "ok" })],
     ["DELETE", /^\/api\/v1\/firewall\/(\d+)\/rules\/\d+$/, () => ({ message: "ok" })],
     ["GET", /^\/api\/v1\/reverse-proxy\/setup-context$/, () => ({ enabled: false, zones: [] })],
+    // An administrator sets the expiry directly: null removes it, and the time window ends with it.
+    ["PUT", /^\/api\/v1\/resources\/(\d+)\/expiry\/direct$/, ({ mt, body }) => {
+      const vmid = vmidOf(mt);
+      const expiry = body.expiry_date ?? null;
+      st.patch = {
+        ...st.patch,
+        [vmid]: { ...st.patch?.[vmid], expiry_date: expiry, window_end_at: expiry ? `${expiry}T15:59:59Z` : null },
+      };
+      return { vmid, expiry_date: expiry };
+    }],
     ["GET", /^\/api\/v1\/resources\/(\d+)\/boot-options$/, () => bootOptions(st)],
     ["PUT", /^\/api\/v1\/resources\/(\d+)\/boot-options$/, ({ body }) => {
       if (body.boot_order) st.bootOrder = body.boot_order;
