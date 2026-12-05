@@ -343,6 +343,20 @@ def _require_owner(user: User, template: VMTemplate) -> None:
     require_template_owner(user, template.owner_id)
 
 
+def _require_not_class_machine(user: User, source: Resource | None, vmid: int) -> None:
+    """課堂機不能當範本的母機：轉換後原機消失，班級就少一台。
+
+    「機器掛在我名下」不代表它是個人機：老師可以當別的老師班上的學生，開班的
+    老師自己也可能有一套課堂機。班級歸屬已經遺失、等管理員回收的那種也算
+    （判斷和 ``resource.access`` 一致）。資源頁本來就不給課堂機「轉成範本」，
+    這裡是同一條規則的後端。管理員不受限。
+    """
+    if source is None or is_admin(user):
+        return
+    if source.teaching_class_id or source.allocation_scope == "teaching_class":
+        raise PermissionDeniedError(t("template.sourceVmIsClassMachine", vmid=vmid))
+
+
 # ---------------------------------------------------------------------------
 # 建立（VM → 範本）
 # ---------------------------------------------------------------------------
@@ -400,6 +414,7 @@ def _prepare_create(session: Session, user: User, data: VMTemplateCreate) -> VMT
         raise PermissionDeniedError(
             t("template.sourceVmBelongsToOther", vmid=data.source_vmid)
         )
+    _require_not_class_machine(user, owned, data.source_vmid)
 
     return template_repo.create_template(
         session=session,
@@ -488,6 +503,7 @@ def _prepare_retry(
         raise PermissionDeniedError(
             t("template.sourceVmBelongsToOther", vmid=template.pve_vmid)
         )
+    _require_not_class_machine(user, owned, template.pve_vmid)
     if pve_resource.get("template") == 1:
         # 已轉成 PVE 範本（轉換成功但收尾失敗，或更新循環收尾失敗）：
         # 轉換成功時母機的 Resource 已移除，因此這裡只擋「屬於別人」

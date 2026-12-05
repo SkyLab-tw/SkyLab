@@ -376,7 +376,7 @@ export default function ClassSetupPage() {
       const result = await TeachingClassesService.addStudents(classId, parsed);
       applySaved(result.class);
       setUnregistered(invitableEmails(result));
-      // 找不到或不是學生身分的帳號不能默默略過就進下一步：留在輸入框讓老師修正或刪除
+      // 找不到或加不進去（管理員帳號、開這個班的老師本人）的帳號不能默默略過就進下一步：留在輸入框讓老師修正或刪除
       const rejected = rejectedEmails(result);
       if (rejected.length) {
         setEmails(rejected.join("\n"));
@@ -434,7 +434,8 @@ export default function ClassSetupPage() {
     finally { setBusy(false); }
   }
 
-  /* 群組裡的老師／管理員本來就不能當學生，不像打錯的 email 能修，提示一下就好，不塞回輸入框 */
+  /* 群組匯入只收學生（群組裡常有導師，整批帶進來會替他也建一套機器）。被略過的老師／管理員
+     不是打錯的 email，提示一下就好，不塞回輸入框；要讓老師修課就用 Email 或 CSV 指名加入 */
   async function importGroup(group) {
     setBusy(true);
     try {

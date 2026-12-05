@@ -5,6 +5,8 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import Sidebar from "./Sidebar";
 import { setLanguage } from "../../i18n";
+import { withQueryClient } from "../../queries/testing";
+import { CoursesService } from "../../services/courses";
 
 const logout = vi.fn();
 const confirmLeave = vi.fn();
@@ -27,6 +29,7 @@ vi.mock("react-i18next", async (importOriginal) => ({
 
 let host;
 let root;
+let listClasses;
 
 function CurrentLocation() {
   return <output>{useLocation().pathname}</output>;
@@ -34,7 +37,14 @@ function CurrentLocation() {
 
 async function renderAt(path) {
   await act(async () => {
-    root.render(<MemoryRouter key={path} initialEntries={[path]}><Sidebar collapsed={false} mobileOpen={false} /><CurrentLocation /></MemoryRouter>);
+    root.render(withQueryClient(
+      <MemoryRouter key={path} initialEntries={[path]}><Sidebar collapsed={false} mobileOpen={false} /><CurrentLocation /></MemoryRouter>,
+    ));
+  });
+  /* 老師有沒有修課是查回來的：等 TanStack Query 的通知（走 setTimeout(0)）再看畫面 */
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
   });
 }
 
@@ -42,6 +52,7 @@ const buttons = (label) => host.querySelectorAll(`button[aria-label="Sidebar.${l
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  listClasses = vi.spyOn(CoursesService, "listClasses").mockResolvedValue([]);
   auth.user = { id: "u1", email: "a@example.com", full_name: "A", role: "student" };
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   host = document.createElement("div");
@@ -105,6 +116,25 @@ test("老師使用班級管理入口", async () => {
   await renderAt("/dashboard");
   expect(buttons("topCourses")).toHaveLength(0);
   expect(buttons("itemClassManagement")).toHaveLength(1);
+});
+
+/* 老師可以當別的老師班上的學生：有修課時才多一個課程入口，自己的班級管理照樣在 */
+test("有修課的老師也看得到課程入口", async () => {
+  auth.user = { ...auth.user, role: "teacher" };
+  listClasses.mockResolvedValue([{ id: "c1", title: "Linux 研習" }]);
+  confirmLeave.mockResolvedValue(true);
+  await renderAt("/dashboard");
+  expect(buttons("topCourses")).toHaveLength(1);
+  expect(buttons("itemClassManagement")).toHaveLength(1);
+  await act(async () => buttons("topCourses")[0].click());
+  expect(host.querySelector("output").textContent).toBe("/courses");
+});
+
+test("學生與管理員本來就有課程入口，不必查有沒有修課", async () => {
+  await renderAt("/dashboard");
+  auth.user = { ...auth.user, role: "admin" };
+  await renderAt("/dashboard");
+  expect(listClasses).not.toHaveBeenCalled();
 });
 
 async function pressEscape() {

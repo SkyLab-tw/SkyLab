@@ -256,8 +256,8 @@ def probe_user() -> Any:
 def offline_turn_builder(build_turn: Any) -> Any:
     """線上的 ``_build_turn``，只拔掉查申請的工具：實打不碰資料庫。"""
 
-    def build(request: Any, current_user: Any) -> Any:
-        turn = build_turn(request, current_user)
+    def build(request: Any, current_user: Any, **options: Any) -> Any:
+        turn = build_turn(request, current_user, **options)
         turn.toolbox.load_requests = None
         if turn.surface is None:
             raise RuntimeError(f"surface {request.screen.surface_id!r} is not registered")

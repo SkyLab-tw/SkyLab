@@ -112,24 +112,25 @@ describe("ClassSetupPage 學生名單", () => {
     });
   }
 
-  test("一位都沒加進來（全是非學生帳號）時停在第二步並說明原因", async () => {
+  /* 後端的 invalid_role：管理員帳號，或開這個班的老師本人（其他老師可以加入） */
+  test("一位都沒加進來（全是不能加入的帳號）時停在第二步並說明原因", async () => {
     vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
     vi.spyOn(TeachingClassesService, "get").mockResolvedValue(baseClass());
     const addStudents = vi.spyOn(TeachingClassesService, "addStudents").mockResolvedValue({
       added: 0,
       not_found: [],
-      invalid_role: ["teacher@example.edu"],
+      invalid_role: ["admin@example.edu"],
       class: baseClass(),
     });
 
     const { container, cleanup } = await mount("/class-setup?classId=c1&step=2");
-    await submitEmails(container, "teacher@example.edu");
+    await submitEmails(container, "admin@example.edu");
 
-    expect(addStudents).toHaveBeenCalledWith("c1", ["teacher@example.edu"]);
+    expect(addStudents).toHaveBeenCalledWith("c1", ["admin@example.edu"]);
     expect(currentSearch).toContain("step=2");
-    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining(tt("ClassSetupPage.invalidRoleList", { list: "teacher@example.edu" })));
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining(tt("ClassSetupPage.invalidRoleList", { list: "admin@example.edu" })));
     expect(container.querySelector("textarea").getAttribute("aria-invalid")).toBe("true");
-    expect(container.querySelector("textarea").value).toBe("teacher@example.edu");
+    expect(container.querySelector("textarea").value).toBe("admin@example.edu");
     cleanup();
   });
 
@@ -139,16 +140,16 @@ describe("ClassSetupPage 學生名單", () => {
     vi.spyOn(TeachingClassesService, "addStudents").mockResolvedValue({
       added: 1,
       not_found: [],
-      invalid_role: ["teacher@example.edu"],
+      invalid_role: ["admin@example.edu"],
       class: baseClass({ students: [{ id: "s1", email: "s1@example.edu" }] }),
     });
 
     const { container, cleanup } = await mount("/class-setup?classId=c1&step=2");
-    await submitEmails(container, "s1@example.edu teacher@example.edu");
+    await submitEmails(container, "s1@example.edu admin@example.edu");
 
     expect(currentSearch).toContain("step=2");
-    expect(container.querySelector("textarea").value).toBe("teacher@example.edu");
-    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining(tt("ClassSetupPage.invalidRoleList", { list: "teacher@example.edu" })));
+    expect(container.querySelector("textarea").value).toBe("admin@example.edu");
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining(tt("ClassSetupPage.invalidRoleList", { list: "admin@example.edu" })));
     cleanup();
   });
 

@@ -11,7 +11,7 @@ import ConnectionLostState from "./components/ErrorState/ConnectionLostState";
 import { AuthSessionStatus } from "./services/authSession";
 import { useSetupStatus } from "./pages/setup/useSetupStatus";
 import { useModalScrollLock } from "./hooks/useBodyScrollLock";
-import { canTeachUser, canViewStudentCourses, isAdminUser } from "./utils/roles";
+import { canTeachUser, isAdminUser } from "./utils/roles";
 import styles from "./App.module.scss";
 
 // 兩步驟驗證綁定與首次引導只有少數人會看到，而且都帶著 qrcode：不放進入口 chunk
@@ -141,7 +141,6 @@ function App() {
   const reconnecting = loading && Boolean(authError);
   const isAdmin = isAdminUser(user);
   const canTeach = canTeachUser(user);
-  const canViewCourses = canViewStudentCourses(user);
   const isDeviceApproval = Boolean(
     new URLSearchParams(window.location.search).get("device_code"),
   );
@@ -242,11 +241,13 @@ function App() {
                   : <StudentHomePage />
             }
           />
-          {/* 單一課程總覽：課堂環境、課堂機器與截至今天的 AI 任務 */}
-          <Route path="/courses" element={canViewCourses ? <StudentCoursesPage /> : <Navigate to="/dashboard" replace />} />
-          <Route path="/courses/:classId" element={canViewCourses ? <StudentCoursePage /> : <Navigate to="/dashboard" replace />} />
-          <Route path="/courses/:classId/weeks/:weekId" element={canViewCourses ? <StudentWeekPage /> : <Navigate to="/dashboard" replace />} />
-          <Route path="/dashboard/course/:classId" element={canViewCourses ? <LegacyStudentCourseRedirect /> : <Navigate to="/dashboard" replace />} />
+          {/* 單一課程總覽：課堂環境、課堂機器與截至今天的 AI 任務。
+              課程頁看的是有沒有修課，不是帳號角色（老師可以當別的老師班上的學生），所以路由不依角色
+              擋人：沒修課的人後端一律回 404。側欄要不要有入口見 canViewStudentCourses */}
+          <Route path="/courses" element={<StudentCoursesPage />} />
+          <Route path="/courses/:classId" element={<StudentCoursePage />} />
+          <Route path="/courses/:classId/weeks/:weekId" element={<StudentWeekPage />} />
+          <Route path="/dashboard/course/:classId" element={<LegacyStudentCourseRedirect />} />
           {/* 快速練習：學生、老師、管理者共用，側欄「教學」群組的入口 */}
           <Route path="/quick-create"         element={<QuickCreatePage />} />
           <Route path="/quick-template/:id"   element={<QuickTemplateFormPage />} />

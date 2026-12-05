@@ -49,6 +49,15 @@ def list_student_classes(
     return [CourseClassStudent(id=item.id, title=item.name) for item in classes]
 
 
+def has_student_classes(session: Session, *, user_id: uuid.UUID) -> bool:
+    """這個人有沒有以學生身分修任何一門看得到的課。
+
+    只看名單，不看帳號角色：老師在別人班上修課也算（自己開的班不算，那不是
+    修課）。前端側欄的「課程」與助手的課程頁都靠同一個條件決定要不要出現。
+    """
+    return session.exec(_student_classes(user_id).limit(1)).first() is not None
+
+
 def get_student_class_or_404(
     session: Session, *, user_id: uuid.UUID, class_id: uuid.UUID
 ) -> TeachingClass:

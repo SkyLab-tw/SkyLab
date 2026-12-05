@@ -183,14 +183,46 @@ def test_refused_when_the_platform_has_no_open_registration(db):
     assert _roster(db, item) == []
 
 
-def test_teacher_emails_are_never_reserved_as_students(db):
+def test_accounts_that_cannot_join_are_never_reserved_as_students(db):
+    """管理員帳號和開這個班的老師本人不收；帶 invite_unregistered 也不替他們留帳號。"""
     item = _class(db)
-    _student(db, "t1@school.edu.tw", role=UserRole.teacher)
+    _student(db, "admin1@school.edu.tw", role=UserRole.admin)
+    db.add(
+        User(
+            id=TEACHER.id,
+            email="owner@school.edu.tw",
+            hashed_password="x",
+            role=UserRole.teacher,
+        )
+    )
+    db.commit()
+
+    result = _add(
+        db, item, ["admin1@school.edu.tw", "owner@school.edu.tw"], invite=True
+    )
+
+    assert result["added"] == 0
+    assert result["invalid_role"] == ["admin1@school.edu.tw", "owner@school.edu.tw"]
+    assert result["invited"] == []
+    assert _roster(db, item) == []
+    assert len(db.exec(select(User)).all()) == 2
+
+
+def test_other_teachers_join_with_their_own_account(db):
+    """其他老師可以當這個班的學生：用他原本的帳號加入，不是替信箱留一個待註冊的學生帳號。"""
+    item = _class(db)
+    teacher = _student(db, "t1@school.edu.tw", role=UserRole.teacher)
 
     result = _add(db, item, ["t1@school.edu.tw"], invite=True)
 
-    assert result["added"] == 0
-    assert result["invalid_role"] == ["t1@school.edu.tw"]
+    assert result["added"] == 1
+    assert result["invalid_role"] == []
+    assert result["invited"] == []
+    assert [row.user_id for row in _roster(db, item)] == [teacher.id]
+    db.refresh(teacher)
+    assert teacher.role == UserRole.teacher
+    assert teacher.registration_status != "pending_email"
+    assert len(db.exec(select(User)).all()) == 1
 
 
 @pytest.mark.parametrize(

@@ -405,17 +405,47 @@ def test_add_students_branches(db: Session) -> None:
 
     item = _class(db)
     _user(db, "stu1@x.edu")
-    _user(db, "tea@x.edu", role=UserRole.teacher)
+    _user(db, "adm@x.edu", role=UserRole.admin)
     result = routes.add_students(
         item.id,
-        StudentAdd(emails=[" STU1@x.edu ", "stu1@x.edu", "missing@x.edu", "tea@x.edu"]),
+        StudentAdd(emails=[" STU1@x.edu ", "stu1@x.edu", "missing@x.edu", "adm@x.edu"]),
         db,
         TEACHER,
     )
     assert result["added"] == 1
     assert result["not_found"] == ["missing@x.edu"]
-    assert result["invalid_role"] == ["tea@x.edu"]
+    assert result["invalid_role"] == ["adm@x.edu"]
     assert result["class"]["member_count"] == 1
+
+
+def test_add_students_accepts_another_teacher(db: Session) -> None:
+    """老師可以當別的老師班上的學生（例如教師研習）：指名加入時跟學生帳號一樣進名單。"""
+    item = _class(db)
+    colleague = _user(db, "tea@x.edu", role=UserRole.teacher)
+    result = routes.add_students(item.id, StudentAdd(emails=["tea@x.edu"]), db, TEACHER)
+    assert result["added"] == 1
+    assert result["invalid_role"] == []
+    row = db.exec(
+        select(TeachingClassStudent).where(TeachingClassStudent.class_id == item.id)
+    ).one()
+    assert (row.user_id, row.status) == (colleague.id, "active")
+
+
+def test_add_students_rejects_the_class_owner(db: Session) -> None:
+    """開這個班的老師不能把自己當學生加進來。
+
+    他自己那一套機器走「老師也要一套機器」，和學生共用名單上同一列（同一個人在
+    一個班只能有一列）：當成學生加進來的話，之後取消那個選項會把這列刪掉。
+    """
+    owner = _user(db, "owner@x.edu", role=UserRole.teacher)
+    item = _class(db, owner_id=owner.id)
+    acting = SimpleNamespace(id=owner.id, is_superuser=False, role="teacher")
+    result = routes.add_students(
+        item.id, StudentAdd(emails=["owner@x.edu"]), db, acting
+    )
+    assert result["added"] == 0
+    assert result["invalid_role"] == ["owner@x.edu"]
+    assert db.exec(select(TeachingClassStudent)).all() == []
 
 
 def test_remove_student_branches(db: Session) -> None:

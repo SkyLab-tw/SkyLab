@@ -1407,8 +1407,55 @@ def test_a_student_turn_contains_no_staff_or_admin_pages_or_flows() -> None:
     assert "courses" in _enum(turn, "read_help", "page_ids")
 
 
+def test_a_teacher_taking_a_course_turn_contains_the_course_pages() -> None:
+    """老師也在別人班上修課時，助手認得課程頁，教學的頁面照樣都在。"""
+    turn = service._build_turn(_request("嗨"), _user(UserRole.teacher), enrolled=True)
+    for learner_page in ("courses", "course", "course-week"):
+        assert learner_page in _enum(turn, "read_help", "page_ids")
+    assert "- courses｜" in turn.system_prompt
+    assert any(route.path == "/courses" for route in turn.routes)
+    assert "- class-setup｜" in turn.system_prompt
+    for surface in all_surfaces():
+        if surface.access == "admin":
+            assert f"- {surface.id}｜" not in turn.system_prompt
+
+
+async def test_chat_offers_the_course_pages_to_a_teacher_on_a_roster(
+    use_model: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = use_model(say("在課程頁。"))
+    asked: list[tuple[Any, Any]] = []
+
+    def has_student_classes(session: Any, *, user_id: Any) -> bool:
+        asked.append((session, user_id))
+        return True
+
+    monkeypatch.setattr(
+        service.course_service, "has_student_classes", has_student_classes
+    )
+    db, teacher = object(), _user(UserRole.teacher)
+    await service.chat(_request("我修的課在哪"), teacher, db)
+
+    assert asked == [(db, teacher.id)]
+    assert "- courses｜" in model.messages(0)[0]["content"]
+
+
+def test_enrolment_is_only_looked_up_for_teachers_with_a_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """學生與管理員本來就看得到課程頁，不必查；離線測試與實測腳本沒有資料庫。"""
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> bool:
+        raise AssertionError("不該查名單")
+
+    monkeypatch.setattr(service.course_service, "has_student_classes", forbidden)
+    assert service.teacher_takes_courses(object(), _user(UserRole.student)) is False
+    assert service.teacher_takes_courses(object(), _user(UserRole.admin)) is False
+    assert service.teacher_takes_courses(None, _user(UserRole.teacher)) is False
+
+
 def test_a_teacher_turn_contains_no_learner_or_admin_pages() -> None:
-    """學生的課程頁老師進不去（前端會導回首頁），助手也不能帶老師過去。"""
+    """沒修課的老師側欄沒有課程頁，助手也不帶他過去。"""
     turn = _assert_turn_only_exposes_what_the_role_may_see(UserRole.teacher)
     assert "身分：教師" in turn.system_prompt
     for learner_page in ("courses", "course", "course-week"):

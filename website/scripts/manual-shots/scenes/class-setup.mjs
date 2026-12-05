@@ -84,7 +84,7 @@ export default {
       // Scrolled down there the CSV notice would sit on top of the roster, so let it go first.
       await s.page.locator("[data-sonner-toast]").first().waitFor({ state: "detached", timeout: 8000 }).catch(() => {});
       await s.shot(6, s.page.locator('[data-guide="class-instructor-machine"]'), { crop: MAIN });
-      await s.fill(s.page.locator('[data-guide="class-setup-emails"] textarea'), "11156229@ntub.edu.tw\n11156230@ntub.edu.tw\nkevin.chen99@gmail.com\nchen@ntub.edu.tw");
+      await s.fill(s.page.locator('[data-guide="class-setup-emails"] textarea'), "11156229@ntub.edu.tw\n11156230@ntub.edu.tw\nkevin.chen99@gmail.com\nlin@ntub.edu.tw");
       await s.page.locator('[data-guide="class-setup-next"]').click();
       const rejected = s.page.locator("[data-sonner-toast]").filter({ hasNotText: "CSV" }).first();
       await rejected.waitFor();

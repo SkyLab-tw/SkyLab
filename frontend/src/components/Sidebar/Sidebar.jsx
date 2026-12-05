@@ -14,6 +14,7 @@ import JobsButton from "../Jobs/JobsButton";
 import ActionMenu from "../ActionMenu/ActionMenu";
 import ListboxPopover from "../ListboxPopover/ListboxPopover";
 import { canTeachUser, canViewStudentCourses, isAdminUser } from "../../utils/roles";
+import { useCourseClassesQuery } from "../../queries/courses";
 
 const topItems = [
   { key: "dashboard", labelKey: "Sidebar.topDashboard", icon: "dashboard" },
@@ -226,7 +227,10 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onClose }) {
   const { confirmLeave } = useUnsavedChanges();
   const isAdmin = isAdminUser(user);
   const canTeach = canTeachUser(user);
-  const canViewCourses = canViewStudentCourses(user);
+  /* 老師可以當別的老師班上的學生：有修課才多一個「課程」入口。學生與管理員本來就有，
+     不必查；跟課程頁共用同一份快取，這裡不另外輪詢（切回視窗時會重抓） */
+  const coursesQuery = useCourseClassesQuery({ enabled: canTeach && !isAdmin, refetchInterval: false });
+  const canViewCourses = canViewStudentCourses(user, { takesCourses: (coursesQuery.data?.length ?? 0) > 0 });
   /* 身在系統管理頁面時，整支側欄切換成「管理員設定」核心側欄 */
   const inAdminSettings = isAdmin && adminSettingsItems.some((item) => item.key === active);
   const visibleNavGroups = navGroups

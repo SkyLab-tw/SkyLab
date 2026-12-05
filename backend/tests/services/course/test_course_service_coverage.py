@@ -11,6 +11,7 @@ from sqlmodel import Session, SQLModel, create_engine
 
 from app.exceptions import NotFoundError
 from app.models import (
+    INSTRUCTOR_ENROLLMENT_STATUS,
     TeachingClass,
     TeachingClassStatus,
     TeachingClassStudent,
@@ -119,6 +120,31 @@ def test_list_student_classes_newest_first_and_only_opened(session: Session) -> 
         (older.id, "Linux"),
     ]
     assert not_enrolled.id not in {row.id for row in rows}
+
+
+def test_has_student_classes_follows_the_roster_not_the_account_role(
+    session: Session,
+) -> None:
+    """有沒有修課只看名單：老師在別人班上修課一樣算，自己開的班不算。"""
+    owner = _user(session, "t@example.edu", UserRole.teacher)
+    colleague = _user(session, "c@example.edu", UserRole.teacher)
+    opened = _term_class(session, owner, "opened")
+    not_opened = _term_class(session, owner, "planning", first_active_at=None)
+
+    assert course_service.has_student_classes(session, user_id=colleague.id) is False
+    _enroll(session, not_opened, colleague)
+    # 還沒開放給學生的班級，課程頁上也看不到
+    assert course_service.has_student_classes(session, user_id=colleague.id) is False
+    _enroll(session, opened, colleague)
+    assert course_service.has_student_classes(session, user_id=colleague.id) is True
+    # 開班老師自己那一列（老師也要一套機器）不是修課
+    session.add(
+        TeachingClassStudent(
+            class_id=opened.id, user_id=owner.id, status=INSTRUCTOR_ENROLLMENT_STATUS
+        )
+    )
+    session.commit()
+    assert course_service.has_student_classes(session, user_id=owner.id) is False
 
 
 def test_opened_class_stays_visible_after_its_status_changes(session: Session) -> None:

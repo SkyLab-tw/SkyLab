@@ -244,7 +244,8 @@ export function installClasses(m, opts = {}) {
   const notFound = { __status: 404, __body: { detail: "Class not found" } };
   const wrap = (fn) => ({ mt, body, ...rest }) => { const c = get(mt); return c ? fn(c, body, rest) : notFound; };
 
-  // Who can be added: anyone with a 1115xxxx-style student ID; teacher emails are rejected.
+  // Who can be added: anyone with a 1115xxxx-style student ID. The class owner's own address (lin@) and
+  // administrator accounts are rejected. Other teachers can join a roster as students, but no scene pastes one.
   // Any other address has no account yet. It comes back as not found; when the teacher confirms
   // (invite: the request's invite_unregistered) it joins the roster as a student who has not registered.
   // st.inviteAvailable: the platform has a way to register, so the page offers that confirmation.
@@ -258,7 +259,7 @@ export function installClasses(m, opts = {}) {
     for (const raw of emails) {
       const email = String(raw).trim().toLowerCase();
       if (!email) continue;
-      if (/^(lin|chen|wu|admin)@/.test(email)) { invalid.push(email); continue; }
+      if (/^(lin|admin)@/.test(email)) { invalid.push(email); continue; }
       const known = /^\d{8}@ntub\.edu\.tw$/.test(email);
       if (!known && !(invite && st.inviteAvailable)) { notFound.push(email); continue; }
       if (!known && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { invalidEmail.push(email); continue; }
@@ -314,7 +315,8 @@ export function installClasses(m, opts = {}) {
       }
       return { __delay: 300, __body: res };
     })],
-    // A whole school class from User Management; its homeroom teacher is listed as not a student.
+    // A whole school class from User Management. A group import only takes students, so its homeroom
+    // teacher is listed as not a student.
     ["POST", R("/students/import-group"), wrap((c) => {
       const emails = Array.from({ length: 6 }, (_, i) => `${c.prefix}${String(roster(c).length + i + 1).padStart(2, "0")}@ntub.edu.tw`);
       const res = addEmails(c, [...emails, "lin@ntub.edu.tw"]);

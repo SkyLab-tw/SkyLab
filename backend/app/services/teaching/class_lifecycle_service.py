@@ -20,6 +20,8 @@ from app.models import (
     TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassWeek,
+    User,
+    UserRole,
 )
 from app.models.base import get_datetime_utc
 from app.repositories import resource as resource_repo
@@ -33,6 +35,21 @@ logger = logging.getLogger(__name__)
 
 # 課程期間最多兩年份的課次
 MAX_CLASS_WEEKS = 104
+
+# 用 Email 或 CSV 指名加入名單時收的帳號。「在這個班是學生」是關係不是帳號角色：
+# 老師可以當別的老師班上的學生（例如教師研習）。管理員帳號不收。
+# 群組匯入另外只收學生（群組裡常有導師，整批帶進來會替他也建一套機器）。
+ROSTER_ROLES = frozenset({UserRole.student, UserRole.teacher})
+
+
+def can_join_roster(item: TeachingClass, user: User) -> bool:
+    """這個帳號能不能用 Email／CSV 加進這個班的名單。
+
+    開這個班的人一律不收：他自己那一套機器走 ``set_instructor_machine``，和學生
+    共用名單上同一列（一個人在一個班只有一列），當成學生加進來的話，之後取消
+    「老師也要一套機器」會把這列刪掉。以前是「只收學生」順便擋掉，現在要明寫。
+    """
+    return user.id != item.owner_id and user.role in ROSTER_ROLES
 
 
 def validate_schedule(item: TeachingClass) -> None:

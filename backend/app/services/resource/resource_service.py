@@ -1866,6 +1866,26 @@ def direct_update_spec(
 # ─── Auto-stop / practice session helpers ─────────────────────────────────────
 
 
+def _exempt_from_practice_quota(session: Session, resource: Any) -> bool:
+    """手動開機後要不要略過「練習時段到了自動關機」。
+
+    練習時段只管以學生身分拿到的機器。課堂機看的是關係不是帳號角色：開這個班
+    的人自己那一套（示範機）不排；名單上的人不管帳號是學生還是老師（老師可以當
+    別人班上的學生），都照學生規則。個人機沒有班級可以比對，看擁有者的角色：
+    老師／管理員自己的機器（含共享給學生的那些）手動開機不該被排 3 小時後關機。
+    找不到擁有者或班級時維持保守（照學生規則）。
+    """
+    owner_id = getattr(resource, "user_id", None)
+    if owner_id is None:
+        return False
+    class_id = getattr(resource, "teaching_class_id", None)
+    if class_id is not None:
+        teaching_class = session.get(TeachingClass, class_id)
+        return teaching_class is not None and teaching_class.owner_id == owner_id
+    owner = session.get(User, owner_id)
+    return owner is not None and get_user_role(owner) != UserRole.student
+
+
 def _set_auto_stop_for_user_start(*, session: Session, vmid: int) -> None:
     """Decide the ``auto_stop_at`` to write when a student manually starts a VM.
 
@@ -1898,14 +1918,7 @@ def _set_auto_stop_for_user_start(*, session: Session, vmid: int) -> None:
         # In course window — the scheduler already set window_grace; don't shorten it.
         return
 
-    # 練習時段只管學生：老師／管理員自己的機器（含共享給學生的那些）手動開機
-    # 不該被排 3 小時後自動關機。找不到擁有者時維持保守（照學生規則）。
-    owner = (
-        session.get(User, resource.user_id)
-        if resource is not None and getattr(resource, "user_id", None) is not None
-        else None
-    )
-    if owner is not None and get_user_role(owner) != UserRole.student:
+    if _exempt_from_practice_quota(session, resource):
         return
 
     # Outside any window: enforce practice-quota auto-stop.

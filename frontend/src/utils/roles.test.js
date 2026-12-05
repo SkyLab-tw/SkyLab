@@ -23,11 +23,17 @@ describe("canTeachUser", () => {
 });
 
 describe("canViewStudentCourses", () => {
-  test("管理員與學生能開啟課程頁，一般老師使用班級", () => {
+  test("管理員與學生看得到課程入口，老師要有修課才看得到", () => {
     expect(canViewStudentCourses({ role: "admin" })).toBe(true);
     expect(canViewStudentCourses({ role: "teacher", is_superuser: true })).toBe(true);
     expect(canViewStudentCourses({ role: "student" })).toBe(true);
     expect(canViewStudentCourses({ role: "teacher" })).toBe(false);
+    expect(canViewStudentCourses({ role: "teacher" }, { takesCourses: false })).toBe(false);
     expect(canViewStudentCourses(null)).toBe(false);
+  });
+
+  test("老師也在別人班上修課時，課程入口對他開放", () => {
+    expect(canViewStudentCourses({ role: "teacher" }, { takesCourses: true })).toBe(true);
+    expect(canViewStudentCourses(null, { takesCourses: true })).toBe(false);
   });
 });

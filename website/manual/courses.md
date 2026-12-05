@@ -6,7 +6,7 @@ The student side of a class: the list of courses you are enrolled in, one course
 
 - **Students** use these pages for every class they belong to.
 - **Administrators** can also open them.
-- **Teachers** do not see **Courses** in the sidebar and are sent back to the home page if they open the address; they manage classes in [Class Management](/manual/class-management).
+- **Teachers** manage their own classes in [Class Management](/manual/class-management). A teacher can also be a student in another teacher's class (for example in teacher training): once that teacher has added your account to the roster and the class is ready, **Courses** appears in the sidebar and works the same way as for students. It is not shown while you are not enrolled in any course.
 
 ## Before you start
 
