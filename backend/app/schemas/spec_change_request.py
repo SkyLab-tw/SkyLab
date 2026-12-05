@@ -4,7 +4,7 @@ import uuid
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.models.spec_change_request import SpecChangeRequestStatus, SpecChangeType
 
@@ -33,6 +33,19 @@ class SpecChangeRequestCreate(BaseModel):
     requested_expiry_date: date | None = Field(
         default=None, description="change_type=expiry：希望延長到的到期日"
     )
+    requested_no_expiry: bool = Field(
+        default=False, description="change_type=expiry：不延到某一天，改成無期限"
+    )
+
+    @model_validator(mode="after")
+    def _no_expiry_stands_alone(self) -> "SpecChangeRequestCreate":
+        if not self.requested_no_expiry:
+            return self
+        if self.change_type != SpecChangeType.expiry:
+            raise ValueError("只有延期申請（change_type=expiry）可以申請改成無期限")
+        if self.requested_expiry_date is not None:
+            raise ValueError("改成無期限時不能同時指定到期日")
+        return self
 
 
 class SpecChangeRequestReview(BaseModel):
@@ -77,6 +90,7 @@ class SpecChangeRequestPublic(BaseModel):
     requested_disk: int | None
     current_expiry_date: date | None = None
     requested_expiry_date: date | None = None
+    requested_no_expiry: bool = False
     status: SpecChangeRequestStatus
     reviewer_id: uuid.UUID | None
     review_comment: str | None

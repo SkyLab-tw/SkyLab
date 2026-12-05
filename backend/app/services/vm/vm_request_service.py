@@ -7,6 +7,7 @@ from sqlmodel import Session
 
 from app.core.authorizers import (
     can_auto_approve_vm_request,
+    can_request_open_ended_machine,
     require_immediate_vm_request_access,
     require_vm_request_access,
     require_vm_request_cancel,
@@ -474,27 +475,37 @@ def create(
                 start_at=request_in.start_at, end_at=immediate_end_at
             )
     else:
-        # scheduled mode -- both start_at and end_at are required
+        # scheduled mode -- start_at is always required. end_at is required
+        # too, unless the requester may ask for an open-ended machine
+        # (teacher / admin): that request still goes through admin review.
         start_at = normalize_datetime(request_in.start_at)
         end_at = normalize_datetime(request_in.end_at)
-        if start_at is None or end_at is None:
+        if start_at is None:
             raise BadRequestError(
                 t("vm_request.scheduled_requires_window")
             )
-        if end_at <= start_at:
+        if end_at is None:
+            if not can_request_open_ended_machine(user):
+                raise BadRequestError(
+                    t("vm_request.scheduled_requires_window")
+                )
+        elif end_at <= start_at:
             raise BadRequestError(t("vm_request.end_before_start"))
         vm_request_availability_service.ensure_window_bounds(
             start_at=start_at, end_at=end_at
         )
 
-    # Only validate window when both start_at and end_at are present.
-    # Immediate mode with end_at=None (infinite) skips window validation
-    # since it's restricted to admin/teacher.
-    if request_in.start_at is not None and request_in.end_at is not None:
+    # Immediate mode with end_at=None (infinite) skips window validation: it
+    # is restricted to admin/teacher and placed from current capacity right
+    # away. A scheduled open-ended request is validated like any other window,
+    # as one that holds its capacity from start_at onward.
+    open_ended = request_in.end_at is None
+    if request_in.start_at is not None and not (mode == "immediate" and open_ended):
         vm_request_availability_service.validate_request_window(
             session=session,
             current_user=user,
             request_in=request_in,
+            allow_open_ended=open_ended,
         )
 
     sealed_password = _seal_request_password(session, request_in)

@@ -24,6 +24,7 @@ def create_spec_change_request(
     requested_disk: int | None = None,
     current_expiry_date: date | None = None,
     requested_expiry_date: date | None = None,
+    requested_no_expiry: bool = False,
     commit: bool = True,
 ) -> SpecChangeRequest:
     db_request = SpecChangeRequest(
@@ -40,6 +41,7 @@ def create_spec_change_request(
         requested_disk=requested_disk,
         current_expiry_date=current_expiry_date,
         requested_expiry_date=requested_expiry_date,
+        requested_no_expiry=requested_no_expiry,
         status=SpecChangeRequestStatus.pending,
         created_at=datetime.now(timezone.utc),
     )

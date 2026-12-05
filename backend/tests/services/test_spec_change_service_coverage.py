@@ -430,7 +430,7 @@ def test_review_approves_expiry_immediately(
         current_expiry_date=date(2026, 11, 1),
         requested_expiry_date=date(2027, 1, 1),
     )
-    monkeypatch.setattr(svc, "_window_request", lambda _s, _v: None)
+    monkeypatch.setattr(svc.expiry_service, "window_request", lambda _s, _v: None)
     _fake_pve(monkeypatch)
 
     result = svc.review(

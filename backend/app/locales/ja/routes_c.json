@@ -92,6 +92,7 @@
   "resource_access.no_manage_permission": "このリソースを管理する権限がありません",
   "resource_access.teaching_class_manage_forbidden": "このリソースを管理できるのはクラスの担当教師または管理者のみです",
   "resource_access.immediate_mode_forbidden": "即時モードは管理者と教師のみ利用できます",
+  "resource_access.open_ended_forbidden": "無期限のマシンを申請できるのは管理者と教師のみです",
   "resource_access.template_manage_forbidden": "テンプレートを管理できるのは教師と管理者のみです",
   "resource_access.template_owner_only": "この操作はテンプレートの所有者または管理者のみ実行できます",
   "resource_access.classroom_monitor_forbidden": "授業モニタリングは教師と管理者のみ利用できます",

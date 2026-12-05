@@ -186,6 +186,64 @@ def test_select_reserved_target_node_with_no_feasible_node(env) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 無期限（沒有結束時間）的申請
+# ---------------------------------------------------------------------------
+
+
+def test_open_ended_request_window_runs_from_its_start() -> None:
+    start_at, end_at = placement_support.request_window(_vm_request(end_at=None))
+    assert start_at == START
+    assert end_at == START + timedelta(days=3650)
+    # 連開始時間都沒有的才沒有時段（照現在的容量選點）
+    assert placement_support.request_window(
+        _vm_request(start_at=None, end_at=None)
+    ) == (None, None)
+
+
+def test_open_ended_reservation_holds_capacity_from_its_start(env) -> None:
+    reserved = _vm_request(cores=4, assigned_node="pve1", end_at=None)
+
+    def _pve1_cpu(at_time: datetime) -> float:
+        adjusted = placement_service._apply_reserved_requests_to_capacities(
+            baseline_capacities=env.nodes,
+            reserved_requests=[reserved],
+            at_time=at_time,
+        )
+        return next(item for item in adjusted if item.node == "pve1").allocatable_cpu_cores
+
+    assert _pve1_cpu(START - timedelta(hours=1)) == 16.0
+    assert _pve1_cpu(START) == 12.0
+    # 沒有結束時間：一年後還是佔著
+    assert _pve1_cpu(START + timedelta(days=365)) == 12.0
+
+
+def test_open_ended_request_avoids_node_filled_by_later_reservation(env) -> None:
+    """只看開始那一刻兩台都放得下；一個月後才開始的預約會把 pve1 佔滿。"""
+    env.nodes = [
+        _node("pve1", allocatable_cpu_cores=4.0),
+        _node("pve2", allocatable_cpu_cores=4.0),
+    ]
+    later = _vm_request(
+        cores=4,
+        assigned_node="pve1",
+        start_at=START + timedelta(days=30),
+        end_at=START + timedelta(days=31),
+    )
+
+    # 兩小時的申請碰不到那筆預約，照優先序選 pve1
+    finite = placement_service.select_reserved_target_node(
+        session=None, db_request=_vm_request(), reserved_requests=[later]
+    )
+    assert finite.node == "pve1"
+
+    open_ended = placement_service.select_reserved_target_node(
+        session=None, db_request=_vm_request(end_at=None), reserved_requests=[later]
+    )
+    assert open_ended.node == "pve2"
+    assert open_ended.plan.feasible is True
+
+
+# ---------------------------------------------------------------------------
 # pinned / rebuild
 # ---------------------------------------------------------------------------
 

@@ -54,14 +54,17 @@ def list_gpu_options(
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     node: str | None = None,
+    open_ended: bool = False,
 ):
     """List available GPU options for VM request forms.
 
     Returns a simplified list showing model, VRAM, and availability.
     ``node``（範本所在節點）指定時只回同一個 PVE 連線上的 GPU。
+    ``open_ended``：申請沒有結束時間（無期限），只帶 ``start_at``；從那時起
+    之後的預約都算進去。
     """
     options = gpu_service.list_gpu_options(node=node)
-    if not start_at or not end_at:
+    if not start_at or (end_at is None and not open_ended):
         return options
     return gpu_service.apply_reservation_window(
         session, options, start_at=start_at, end_at=end_at

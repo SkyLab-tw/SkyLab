@@ -152,10 +152,13 @@ export function specChangeLabel(request, t) {
     request.requested_disk
       ? t("RequestReviewPage.specChangeDisk", { from: request.current_disk ?? "-", to: request.requested_disk })
       : "",
-    request.requested_expiry_date
+    /* 延期申請二選一：延到某一天，或改成無期限（requested_no_expiry，沒有日期） */
+    request.requested_expiry_date || request.requested_no_expiry
       ? t("RequestReviewPage.specChangeExpiry", {
           from: request.current_expiry_date ?? t("RequestReviewPage.expiryUnlimited"),
-          to: request.requested_expiry_date,
+          to: request.requested_no_expiry
+            ? t("RequestReviewPage.expiryUnlimited")
+            : request.requested_expiry_date,
         })
       : "",
   ].filter(Boolean);
@@ -204,16 +207,20 @@ function normalizeVmRequest(request, t) {
   };
 }
 
-/** 清單標題：延長到期日雖然走規格調整的申請單，標題要寫「延長到期日」，審核的人才不用點進去看變更類型 */
+/** 清單標題：延長到期日雖然走規格調整的申請單，標題要寫「延長到期日」（或「改成無期限」），
+    審核的人才不用點進去看變更類型 */
 export function specRequestTitle(request, t) {
-  const isExpiry = request.change_type === "expiry";
-  if (request.resource_name) {
-    return t(isExpiry ? "RequestReviewPage.expiryChangeTitleNamed" : "RequestReviewPage.specChangeTitleNamed", {
-      name: request.resource_name,
-      vmid: request.vmid,
-    });
+  /* [沒有機器名稱時的 key, 有名稱時的 key]；key 寫成完整字串才搜得到 */
+  let keys = ["RequestReviewPage.specChangeTitle", "RequestReviewPage.specChangeTitleNamed"];
+  if (request.change_type === "expiry") {
+    keys = request.requested_no_expiry
+      ? ["RequestReviewPage.noExpiryChangeTitle", "RequestReviewPage.noExpiryChangeTitleNamed"]
+      : ["RequestReviewPage.expiryChangeTitle", "RequestReviewPage.expiryChangeTitleNamed"];
   }
-  return t(isExpiry ? "RequestReviewPage.expiryChangeTitle" : "RequestReviewPage.specChangeTitle", { vmid: request.vmid });
+  if (request.resource_name) {
+    return t(keys[1], { name: request.resource_name, vmid: request.vmid });
+  }
+  return t(keys[0], { vmid: request.vmid });
 }
 
 function normalizeSpecRequest(request, t) {

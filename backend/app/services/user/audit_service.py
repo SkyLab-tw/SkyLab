@@ -46,6 +46,7 @@ ACTION_CATEGORY: dict[AuditAction, str] = {
     AuditAction.spec_change_request: "resource",
     AuditAction.spec_change_apply: "resource",
     AuditAction.spec_direct_update: "resource",
+    AuditAction.expiry_direct_update: "resource",
     AuditAction.config_update: "resource",
     # 申請
     AuditAction.vm_request_submit: "request",

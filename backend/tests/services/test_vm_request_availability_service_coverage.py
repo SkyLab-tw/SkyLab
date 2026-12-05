@@ -179,6 +179,82 @@ def test_assess_request_window_quick_template_long_window(monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 無期限（沒有結束時間）的時段
+# ---------------------------------------------------------------------------
+
+
+def _capture_selection(monkeypatch) -> dict:
+    captured: dict = {}
+
+    def fake_select(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            node="pve-a",
+            strategy="priority_dominant_share",
+            plan=SimpleNamespace(feasible=True, warnings=[], summary="ok"),
+        )
+
+    monkeypatch.setattr(
+        svc.vm_request_placement_service,
+        "select_reserved_target_node_for_request",
+        fake_select,
+    )
+    return captured
+
+
+def test_validate_request_window_open_ended_needs_opt_in(monkeypatch) -> None:
+    start = datetime.now(UTC) + timedelta(hours=1)
+    request_in = SimpleNamespace(
+        resource_type="lxc",
+        cores=2,
+        memory=2048,
+        disk_size=None,
+        rootfs_size=8,
+        gpu_mapping_id=None,
+        ostemplate=None,
+        template_id=555,
+        start_at=start,
+        end_at=None,
+    )
+    captured = _capture_selection(monkeypatch)
+
+    with pytest.raises(BadRequestError):
+        svc.validate_request_window(
+            session=None, current_user=None, request_in=request_in
+        )
+    assert captured == {}
+
+    svc.validate_request_window(
+        session=None, current_user=None, request_in=request_in, allow_open_ended=True
+    )
+    # 從開始時間起一直佔著：迄點是開始時間往後十年
+    assert captured["start_at"] == start
+    assert captured["end_at"] == start + timedelta(days=3650)
+
+
+def test_assess_request_window_open_ended(monkeypatch) -> None:
+    start = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=1)
+    captured = _capture_selection(monkeypatch)
+
+    response = svc.assess_request_window(
+        session=None,
+        current_user=None,
+        request_in=VMRequestWindowAvailabilityRequest(
+            resource_type="lxc", rootfs_size=8, start_at=start, mode="scheduled"
+        ),
+    )
+
+    assert captured["end_at"] == start + timedelta(days=3650)
+    assert response.feasible is True
+    assert response.open_ended is True
+    assert response.end_at is None
+    assert (response.duration_hours, response.duration_days) == (0, 0)
+    # 長期佔用：提醒審核時確認
+    assert response.status == "limited"
+    assert len(response.warnings) == 1
+
+
+# ---------------------------------------------------------------------------
 # calendar: slot without reserved timeline entry
 # ---------------------------------------------------------------------------
 

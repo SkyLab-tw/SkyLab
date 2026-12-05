@@ -1,6 +1,8 @@
 /**
  * LifecycleCard — 生命週期
- * 固定顯示到期日、自動關機、閒置偵測與預定刪除，並提供「申請延長到期日」（走管理員審核）。
+ * 固定顯示到期日、自動關機、閒置偵測與預定刪除。改到期有兩條路：
+ * - 擁有者「申請延長到期日」，走管理員審核；老師還可以在同一張單申請改成無期限。
+ * - 管理員「調整到期日」，直接生效不用審核，可以定在某一天，也可以改成無期限。
  */
 
 import { useEffect, useRef, useState } from "react";
@@ -11,9 +13,12 @@ import Modal from "../../../../../components/Modal/Modal";
 import useDialogPresence from "../../../../../hooks/useDialogPresence";
 import { useToast } from "../../../../../hooks/useToast";
 import { useConfirm } from "../../../../../components/ConfirmDialog/ConfirmProvider";
+import { useAuth } from "../../../../../contexts/AuthContext";
+import { ResourcesService } from "../../../../../services/resources";
 import { SpecChangeRequestsService } from "../../../../../services/specChangeRequests";
 import { useMySpecChangeRequestsQuery, useSpecChangeRequestCacheUpdater } from "../../../../../queries/specChangeRequests";
 import { focusInvalidField } from "../../../../../utils/focusField";
+import { canTeachUser, isAdminUser } from "../../../../../utils/roles";
 import { AUTO_STOP_REASON_KEYS, effectiveExpiryIso, formatDate, formatDateTime, isExpiryFromWindow } from "../lifecycleFormat";
 
 /* 延長日期的下限跟後端一樣以 UTC 日期比較，不走 lifecycleFormat 的本地時區拆解 */
@@ -23,13 +28,15 @@ function tomorrowIso() {
   return d.toISOString().slice(0, 10);
 }
 
-function ExtendModal({ resource, closing, loading, onClose, onSubmit }) {
+/* allowNoExpiry：申請人可以申請無期限的機器（老師）時，多一個「改成無期限」的選項 */
+function ExtendModal({ resource, allowNoExpiry, closing, loading, onClose, onSubmit }) {
   const { t } = useTranslation("personal");
   const currentExpiry = effectiveExpiryIso(resource);
   const minDate = currentExpiry && currentExpiry >= tomorrowIso()
     ? new Date(new Date(currentExpiry).getTime() + 86400000).toISOString().slice(0, 10)
     : tomorrowIso();
   const [date, setDate] = useState(minDate);
+  const [noExpiry, setNoExpiry] = useState(false);
   const [reason, setReason] = useState("");
   const [reasonInvalid, setReasonInvalid] = useState(false);
   const reasonRef = useRef(null);
@@ -41,7 +48,9 @@ function ExtendModal({ resource, closing, loading, onClose, onSubmit }) {
       focusInvalidField(reasonRef.current);
       return;
     }
-    onSubmit({ requested_expiry_date: date, reason: reason.trim() });
+    onSubmit(noExpiry
+      ? { requested_no_expiry: true, reason: reason.trim() }
+      : { requested_expiry_date: date, reason: reason.trim() });
   }
 
   return (
@@ -64,11 +73,21 @@ function ExtendModal({ resource, closing, loading, onClose, onSubmit }) {
         </>
       }
     >
-      <div className={styles.field}>
-        <label htmlFor="ext-date">{t("LifecycleCard.newExpiryLabel")}</label>
-        <input id="ext-date" type="date" min={minDate} value={date} onChange={(e) => setDate(e.target.value)} required />
-        <span className={styles.fieldHint}>{t("LifecycleCard.newExpiryHint")}</span>
-      </div>
+      {allowNoExpiry && (
+        <label className={styles.checkRow}>
+          <input type="checkbox" checked={noExpiry} onChange={(e) => setNoExpiry(e.target.checked)} />
+          <span>{t("LifecycleCard.requestNoExpiry")}</span>
+        </label>
+      )}
+      {noExpiry ? (
+        <span className={styles.fieldHint}>{t("LifecycleCard.requestNoExpiryHint")}</span>
+      ) : (
+        <div className={styles.field}>
+          <label htmlFor="ext-date">{t("LifecycleCard.newExpiryLabel")}</label>
+          <input id="ext-date" type="date" min={minDate} value={date} onChange={(e) => setDate(e.target.value)} required />
+          <span className={styles.fieldHint}>{t("LifecycleCard.newExpiryHint")}</span>
+        </div>
+      )}
       <div className={`${styles.field} ${reasonInvalid ? styles.fieldInvalid : ""}`}>
         <label htmlFor="ext-reason">{t("LifecycleCard.reasonLabel")}</label>
         <textarea
@@ -86,14 +105,68 @@ function ExtendModal({ resource, closing, loading, onClose, onSubmit }) {
   );
 }
 
+/* 管理員直接調整：不用填原因、不受「只能往後延、最多一年」限制，儲存就生效 */
+function AdjustExpiryModal({ resource, closing, loading, onClose, onSubmit }) {
+  const { t } = useTranslation("personal");
+  const currentExpiry = effectiveExpiryIso(resource);
+  const minDate = tomorrowIso();
+  const [date, setDate] = useState(currentExpiry && currentExpiry >= minDate ? currentExpiry : minDate);
+  const [noExpiry, setNoExpiry] = useState(false);
+
+  function submit(e) {
+    e.preventDefault();
+    onSubmit({ expiry_date: noExpiry ? null : date });
+  }
+
+  return (
+    <Modal
+      as="form"
+      onSubmit={submit}
+      closing={closing}
+      onClose={onClose}
+      busy={loading}
+      title={t("LifecycleCard.adjustExpiry")}
+      description={t("LifecycleCard.adjustDesc")}
+      actions={
+        <>
+          <button type="button" className={styles.btnSecondary} onClick={onClose} disabled={loading}>
+            {t("LifecycleCard.cancel")}
+          </button>
+          <button type="submit" className={styles.btnPrimary} disabled={loading}>
+            {loading ? t("LifecycleCard.saving") : t("LifecycleCard.save")}
+          </button>
+        </>
+      }
+    >
+      <label className={styles.checkRow}>
+        <input type="checkbox" checked={noExpiry} onChange={(e) => setNoExpiry(e.target.checked)} />
+        <span>{t("LifecycleCard.adjustNoExpiry")}</span>
+      </label>
+      {noExpiry ? (
+        <span className={styles.fieldHint}>{t("LifecycleCard.adjustNoExpiryHint")}</span>
+      ) : (
+        <div className={styles.field}>
+          <label htmlFor="adj-date">{t("LifecycleCard.expiryLabel")}</label>
+          <input id="adj-date" type="date" min={minDate} value={date} onChange={(e) => setDate(e.target.value)} required />
+          <span className={styles.fieldHint}>{t("LifecycleCard.adjustDateHint")}</span>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
 export default function LifecycleCard({ vmid, resource, canManage, onChanged }) {
   const { t, i18n } = useTranslation("personal");
   const toast = useToast();
   const confirm = useConfirm();
+  const { user } = useAuth();
+  const isAdmin = isAdminUser(user);
   const lang = i18n.language || "zh-TW";
   const [showExtend, setShowExtend] = useState(false);
+  const [showAdjust, setShowAdjust] = useState(false);
   const [busy, setBusy] = useState(false);
   const presence = useDialogPresence(showExtend);
+  const adjustPresence = useDialogPresence(showAdjust);
 
   /* 這台還在審核中的延期申請；申請進度載入失敗不影響卡片本身 */
   const requestCache = useSpecChangeRequestCacheUpdater();
@@ -110,21 +183,35 @@ export default function LifecycleCard({ vmid, resource, canManage, onChanged }) 
     waitingRequestRef.current = openRequestId;
   }, [openRequestId, onChanged]);
 
-  async function handleSubmit({ requested_expiry_date, reason }) {
+  /* request 是 { requested_expiry_date, reason } 或 { requested_no_expiry: true, reason } */
+  async function handleSubmit(request) {
     setBusy(true);
     try {
-      await SpecChangeRequestsService.create({
-        vmid,
-        change_type: "expiry",
-        reason,
-        requested_expiry_date,
-      });
+      await SpecChangeRequestsService.create({ vmid, change_type: "expiry", ...request });
       setShowExtend(false);
-      toast.success(t("LifecycleCard.requestSubmitted"));
+      toast.success(t(request.requested_no_expiry
+        ? "LifecycleCard.noExpiryRequestSubmitted"
+        : "LifecycleCard.requestSubmitted"));
       /* 新申請要出現在卡片上：重抓「我的申請」（期間 busy 擋住重複送出） */
       await requestCache.invalidate();
     } catch (err) {
       toast.error(err?.message ?? t("LifecycleCard.submitFailed"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /* 管理員直接調整：不產生申請單；這台機器還在審的延期申請後端會一併結案，所以申請清單也重抓 */
+  async function handleAdjust({ expiry_date }) {
+    setBusy(true);
+    try {
+      await ResourcesService.updateExpiryDirect(vmid, { expiry_date });
+      setShowAdjust(false);
+      toast.success(t(expiry_date ? "LifecycleCard.expiryUpdated" : "LifecycleCard.expiryRemoved"));
+      onChanged?.();
+      await requestCache.invalidate();
+    } catch (err) {
+      toast.error(err?.message ?? t("LifecycleCard.adjustFailed"));
     } finally {
       setBusy(false);
     }
@@ -155,19 +242,22 @@ export default function LifecycleCard({ vmid, resource, canManage, onChanged }) 
     }
   }
 
-  /* 到期日與核准使用時段取較早者；兩者都沒有＝不限期，沒有東西可延長 */
+  /* 到期日與核准使用時段取較早者；兩者都沒有＝無期限，沒有東西可延長 */
   const currentExpiry = effectiveExpiryIso(resource);
   const expiryFromWindow = isExpiryFromWindow(resource);
-  const canExtend = canManage
-    && Boolean(currentExpiry)
+  /* 課堂機器的期限跟著班級、快速練習機器的使用時間固定，都不個別調整 */
+  const lifetimeAdjustable = canManage
     && resource?.can_extend !== false
     && resource?.allocation_scope !== "teaching_class";
+  /* 管理員直接改，不用送申請給自己審；無期限的機器也可以補上到期日 */
+  const canAdjust = isAdmin && lifetimeAdjustable;
+  const canExtend = !isAdmin && lifetimeAdjustable && Boolean(currentExpiry);
   /* 閒置偵測只對開著的機器有意義；關機後留下的舊時間點會和「自動關機：無」互相矛盾 */
   const showIdle = resource?.status === "running";
   const idleHours = resource?.idle_since
     ? Math.max(0, Math.floor((Date.now() - new Date(resource.idle_since).getTime()) / 3_600_000))
     : null;
-  /* 每一格都是空值（不限期、無自動關機、無預定刪除、也不顯示閒置）時，四格「無」改成一句話 */
+  /* 每一格都是空值（無期限、無自動關機、無預定刪除、也不顯示閒置）時，四格「無」改成一句話 */
   const nothingScheduled = !currentExpiry
     && !resource?.auto_stop_at
     && !resource?.scheduled_deletion_at
@@ -197,6 +287,19 @@ export default function LifecycleCard({ vmid, resource, canManage, onChanged }) 
             </button>
           </div>
         )}
+        {canAdjust && (
+          <div className={styles.headerActions}>
+            <button
+              type="button"
+              className={styles.btnPrimary}
+              disabled={busy}
+              onClick={() => setShowAdjust(true)}
+            >
+              <MIcon name="edit_calendar" size={16} />
+              {t("LifecycleCard.adjustExpiry")}
+            </button>
+          </div>
+        )}
       </div>
       <div className={styles.cardBody}>
         {openRequest && (
@@ -206,10 +309,14 @@ export default function LifecycleCard({ vmid, resource, canManage, onChanged }) 
               {t("LifecycleCard.pendingTitle")}
             </span>
             <span className={styles.noteBoxLine}>
-              {t("LifecycleCard.pendingLine", {
-                from: openRequest.current_expiry_date ?? t("LifecycleCard.unlimited"),
-                to: openRequest.requested_expiry_date,
-              })}
+              {openRequest.requested_no_expiry
+                ? t("LifecycleCard.pendingLineNoExpiry", {
+                  from: openRequest.current_expiry_date ?? t("LifecycleCard.unlimited"),
+                })
+                : t("LifecycleCard.pendingLine", {
+                  from: openRequest.current_expiry_date ?? t("LifecycleCard.unlimited"),
+                  to: openRequest.requested_expiry_date,
+                })}
             </span>
             <div className={styles.noteActions}>
               <button type="button" className={styles.btnDangerOutline} disabled={busy} onClick={handleCancel}>
@@ -274,10 +381,20 @@ export default function LifecycleCard({ vmid, resource, canManage, onChanged }) 
       {presence.open && (
         <ExtendModal
           resource={resource ?? {}}
+          allowNoExpiry={canTeachUser(user)}
           closing={presence.closing}
           loading={busy}
           onClose={() => setShowExtend(false)}
           onSubmit={handleSubmit}
+        />
+      )}
+      {adjustPresence.open && (
+        <AdjustExpiryModal
+          resource={resource ?? {}}
+          closing={adjustPresence.closing}
+          loading={busy}
+          onClose={() => setShowAdjust(false)}
+          onSubmit={handleAdjust}
         />
       )}
     </div>

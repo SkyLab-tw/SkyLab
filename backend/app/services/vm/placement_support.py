@@ -35,6 +35,7 @@ from app.domain.placement.storage import (
     reserve_storage_pool,
     select_best_storage_for_request,
 )
+from app.domain.placement.window import occupancy_window
 from app.exceptions import NotFoundError
 from app.infrastructure.proxmox import (
     get_connection_id_for_node,
@@ -44,7 +45,9 @@ from app.models import VMRequest
 from app.repositories import proxmox_node as proxmox_node_repo
 from app.repositories import proxmox_storage as proxmox_storage_repo
 from app.services.proxmox import gpu_service, proxmox_service
-from app.utils.timeutil import normalize_datetime
+from app.utils.timeutil import (
+    normalize_datetime,  # noqa: F401  placement_service 經由本模組取用
+)
 
 GIB = 1024**3
 
@@ -217,7 +220,8 @@ def utc_now() -> datetime:
 
 
 def request_window(db_request: VMRequest) -> tuple[datetime | None, datetime | None]:
-    return normalize_datetime(db_request.start_at), normalize_datetime(db_request.end_at)
+    """申請佔用容量的時段；沒有結束時間（無期限）的規則見 ``occupancy_window``。"""
+    return occupancy_window(db_request.start_at, db_request.end_at)
 
 
 def request_disk_gb(
@@ -706,9 +710,12 @@ def apply_reserved_requests_to_capacities(
         reserved_start = normalize_datetime_fn(reserved.start_at)
         reserved_end = normalize_datetime_fn(reserved.end_at)
         assigned_node = str(reserved.assigned_node or "")
-        if not reserved_start or not reserved_end or not assigned_node:
+        if not reserved_start or not assigned_node:
             continue
-        if not (reserved_start <= at_time < reserved_end):
+        # 沒有結束時間（無期限）的預約從開始時間起一直佔著
+        if at_time < reserved_start:
+            continue
+        if reserved_end is not None and at_time >= reserved_end:
             continue
 
         node = by_node.get(assigned_node)

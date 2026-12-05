@@ -320,13 +320,14 @@ function hasPeriod(req) {
   return formatDateTime(req.start_at, null) !== null;
 }
 
-/* 起訖時間直排兩行 */
+/* 起訖時間直排兩行；沒有結束時間的申請（無期限）第二行直接寫出來，不要只剩開始時間 */
 function PeriodLines({ req }) {
+  const { t } = useTranslation("personal");
   const endFmt = formatDateTime(req.end_at, null);
   return (
     <div className={styles.periodCell}>
       <span>{formatDateTime(req.start_at)}</span>
-      {endFmt && <span>~ {endFmt}</span>}
+      <span>~ {endFmt ?? t("RequestsPage.periodNoEnd")}</span>
     </div>
   );
 }

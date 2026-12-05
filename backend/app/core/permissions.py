@@ -22,6 +22,8 @@ class Permission(str, enum.Enum):
     VM_REQUEST_READ_ALL = "vm_request_read_all"
     VM_REQUEST_REVIEW = "vm_request_review"
     VM_REQUEST_USE_IMMEDIATE_MODE = "vm_request_use_immediate_mode"
+    # 無期限的機器：申請時不設結束時間，或把既有機器的期限申請改成無期限
+    VM_REQUEST_OPEN_ENDED = "vm_request_open_ended"
 
 
 _ALL_PERMISSIONS = frozenset(Permission)
@@ -31,6 +33,7 @@ _ROLE_PERMISSION_MATRIX: dict[UserRole, frozenset[Permission]] = {
     UserRole.teacher: frozenset(
         {
             Permission.VM_REQUEST_USE_IMMEDIATE_MODE,
+            Permission.VM_REQUEST_OPEN_ENDED,
             Permission.TEMPLATE_MANAGE,
             Permission.CLASSROOM_MONITOR,
         }

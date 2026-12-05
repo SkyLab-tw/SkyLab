@@ -29,12 +29,18 @@ from app.schemas import (
     SnapshotInfo,
     SnapshotResponse,
 )
+from app.schemas.resource import DirectExpiryUpdateRequest, ResourceExpiryPublic
 from app.schemas.template import (
     ResourceTemplateManual,
     TemplateAttachmentPublic,
 )
 from app.services.network import snapshot_service
-from app.services.resource import backup_service, reset_service, resource_service
+from app.services.resource import (
+    backup_service,
+    expiry_service,
+    reset_service,
+    resource_service,
+)
 from app.services.resource.access import require_resource_management
 from app.services.template import template_service
 
@@ -205,6 +211,22 @@ def direct_update_spec(
         cores=request.cores,
         memory=request.memory,
         disk_size=request.disk_size,
+    )
+
+
+@router.put("/{vmid}/expiry/direct", response_model=ResourceExpiryPublic)
+def direct_update_expiry(
+    vmid: int,
+    request: DirectExpiryUpdateRequest,
+    session: SessionDep,
+    current_user: AdminUser,
+):
+    """管理員直接改到期日（null＝無期限），不經審核、立刻生效。"""
+    return expiry_service.set_by_admin(
+        session=session,
+        vmid=vmid,
+        expiry_date=request.expiry_date,
+        admin=current_user,
     )
 
 

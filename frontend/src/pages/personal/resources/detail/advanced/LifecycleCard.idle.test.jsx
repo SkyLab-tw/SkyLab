@@ -17,6 +17,7 @@ vi.mock("../../../../../services/resources", () => ({ ResourcesService: resource
 vi.mock("../../../../../services/specChangeRequests", () => ({ SpecChangeRequestsService: specs }));
 vi.mock("../../../../../hooks/useToast", () => ({ useToast: () => ({ success: vi.fn(), error: vi.fn() }) }));
 vi.mock("../../../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => async () => false }));
+vi.mock("../../../../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { id: "u1", role: "student" } }) }));
 /* 只看生命週期卡，其他卡片換成空殼 */
 vi.mock("./FirewallCard", () => ({ default: () => null }));
 vi.mock("./BootOptionsCard", () => ({ default: () => null }));

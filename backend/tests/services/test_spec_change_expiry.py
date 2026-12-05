@@ -1,7 +1,8 @@
-"""延長到期日申請：日期驗證與核准即生效。
+"""延長到期日／改成無期限的申請：驗證與核准即生效。
 
 「目前到期」是 ``resources.expiry_date``（TTL）與核准使用時段 ``vm_requests.end_at``
-取較早者；自己申請的機器通常只有後者，延期要同時把時段迄往後推。
+取較早者；自己申請的機器通常只有後者，延期要同時把時段迄往後推，改成無期限
+則兩個都拿掉（見 ``expiry_service``）。
 """
 
 from __future__ import annotations
@@ -12,9 +13,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.core.i18n import t
 from app.exceptions import BadRequestError
 from app.models import SpecChangeType
 from app.schemas.spec_change_request import SpecChangeRequestCreate
+from app.services.resource import expiry_service
 from app.services.vm import spec_change_service as scs
 
 
@@ -56,12 +59,12 @@ def window(monkeypatch: pytest.MonkeyPatch) -> dict[str, SimpleNamespace | None]
     """預設沒有核准時段；測試把 ``holder["request"]`` 換掉就能模擬有時段的機器。"""
     holder: dict[str, SimpleNamespace | None] = {"request": None}
     monkeypatch.setattr(
-        scs.vm_request_repo,
+        expiry_service.vm_request_repo,
         "get_window_request_for_vmid",
         lambda *, session, vmid, source_request_id=None: holder["request"],
     )
     monkeypatch.setattr(
-        scs.vm_request_repo,
+        expiry_service.vm_request_repo,
         "get_unprovisioned_gpu_requests_overlapping_window",
         lambda **kwargs: [],
     )
@@ -79,7 +82,7 @@ def resource(monkeypatch: pytest.MonkeyPatch, window) -> SimpleNamespace:
         auto_stop_reason="ttl_expired",
     )
     monkeypatch.setattr(
-        scs.resource_repo, "get_resource_by_vmid", lambda *, session, vmid: res
+        expiry_service.resource_repo, "get_resource_by_vmid", lambda *, session, vmid: res
     )
     return res
 
@@ -263,7 +266,7 @@ def test_gpu_window_conflict_blocks_validation_and_apply(
         return [other]
 
     monkeypatch.setattr(
-        scs.vm_request_repo,
+        expiry_service.vm_request_repo,
         "get_unprovisioned_gpu_requests_overlapping_window",
         fake_overlap,
     )
@@ -296,7 +299,7 @@ def test_non_gpu_window_skips_gpu_check(
         raise AssertionError("non-GPU machines must not query GPU reservations")
 
     monkeypatch.setattr(
-        scs.vm_request_repo, "get_unprovisioned_gpu_requests_overlapping_window", boom
+        expiry_service.vm_request_repo, "get_unprovisioned_gpu_requests_overlapping_window", boom
     )
     scs._validate_expiry_request(
         session=None,
@@ -322,3 +325,199 @@ def test_window_of_deleted_machine_is_ignored(
         request_in=_request_in(date.today() + timedelta(days=7)),
     )
     assert current is None
+
+
+def test_gpu_conflict_with_open_ended_reservation_is_reported(
+    resource: SimpleNamespace, window, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """對方的預約沒有結束時間（無期限）時也要能回報，訊息給的是對方從哪天開始。"""
+    resource.expiry_date = None
+    window["request"] = _window(date.today() - timedelta(days=1), gpu="gpu-h200-0")
+    other = _window(date.today() + timedelta(days=40))
+    other.start_at = datetime.now(timezone.utc) + timedelta(days=20)
+    other.end_at = None
+    monkeypatch.setattr(
+        expiry_service.vm_request_repo,
+        "get_unprovisioned_gpu_requests_overlapping_window",
+        lambda **kwargs: [other],
+    )
+
+    with pytest.raises(BadRequestError) as raised:
+        scs._validate_expiry_request(
+            session=None,
+            vmid=150,
+            request_in=_request_in(date.today() + timedelta(days=30)),
+        )
+    assert other.start_at.date().isoformat() in raised.value.message
+
+
+def test_extension_cancels_the_stop_scheduled_for_the_old_window_end(
+    resource: SimpleNamespace, window
+) -> None:
+    """時段結束時排程器排的關機（期限＝舊迄點）在延期後不成立；別的自動關機不動。"""
+    resource.expiry_date = None
+    request = _window(date.today() - timedelta(days=1))
+    window["request"] = request
+    new_date = date.today() + timedelta(days=30)
+
+    def _extend() -> None:
+        scs._apply_expiry_extension(
+            _Session(resource),
+            SimpleNamespace(
+                resource_vmid=150, requested_expiry_date=new_date, applied_at=None, apply_error=None
+            ),
+        )
+
+    # 上課時段排的 window_grace：期限不是舊迄點，留著
+    course_stop = request.end_at + timedelta(minutes=30)
+    resource.auto_stop_reason = "window_grace"
+    resource.auto_stop_at = course_stop
+    old_end_at = request.end_at
+    _extend()
+    assert resource.auto_stop_at == course_stop
+
+    request.end_at = old_end_at
+    resource.auto_stop_at = old_end_at
+    _extend()
+    assert resource.auto_stop_at is None
+    assert resource.auto_stop_reason is None
+
+
+# ---------------------------------------------------------------------------
+# 改成無期限
+# ---------------------------------------------------------------------------
+
+
+def _no_expiry_request() -> SpecChangeRequestCreate:
+    return SpecChangeRequestCreate(
+        vmid=150,
+        change_type=SpecChangeType.expiry,
+        reason="研究室長期服務，不再設到期日",
+        requested_no_expiry=True,
+    )
+
+
+def test_no_expiry_request_cannot_carry_a_date_or_another_change_type() -> None:
+    with pytest.raises(ValueError):
+        SpecChangeRequestCreate(
+            vmid=150,
+            change_type=SpecChangeType.expiry,
+            reason="研究室長期服務，不再設到期日",
+            requested_no_expiry=True,
+            requested_expiry_date=date.today() + timedelta(days=30),
+        )
+    with pytest.raises(ValueError):
+        SpecChangeRequestCreate(
+            vmid=150,
+            change_type=SpecChangeType.cpu,
+            reason="研究室長期服務，不再設到期日",
+            requested_cpu=4,
+            requested_no_expiry=True,
+        )
+
+
+def test_no_expiry_needs_a_machine_that_expires(
+    resource: SimpleNamespace, window
+) -> None:
+    assert (
+        scs._validate_expiry_request(
+            session=None, vmid=150, request_in=_no_expiry_request()
+        )
+        == resource.expiry_date
+    )
+
+    # 沒有到期日、時段也沒有結束時間：已經是無期限
+    resource.expiry_date = None
+    open_ended = _window(date.today())
+    open_ended.end_at = None
+    window["request"] = open_ended
+    with pytest.raises(BadRequestError) as raised:
+        scs._validate_expiry_request(
+            session=None, vmid=150, request_in=_no_expiry_request()
+        )
+    assert raised.value.message == t("spec_change.already_no_expiry")
+
+
+def test_no_expiry_is_blocked_by_any_later_gpu_reservation(
+    resource: SimpleNamespace, window, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resource.expiry_date = None
+    request = _window(date.today() + timedelta(days=5), gpu="gpu-h200-0")
+    window["request"] = request
+    other = _window(date.today() + timedelta(days=400))
+    other.start_at = datetime.now(timezone.utc) + timedelta(days=390)
+    captured: dict[str, object] = {}
+
+    def fake_overlap(**kwargs):
+        captured.update(kwargs)
+        return [other]
+
+    monkeypatch.setattr(
+        expiry_service.vm_request_repo,
+        "get_unprovisioned_gpu_requests_overlapping_window",
+        fake_overlap,
+    )
+
+    with pytest.raises(BadRequestError) as raised:
+        scs._validate_expiry_request(
+            session=None, vmid=150, request_in=_no_expiry_request()
+        )
+    # 沒有結束時間：舊迄點之後的預約都算衝突
+    assert captured["window_start"] == request.end_at
+    assert captured["window_end"] == request.end_at + timedelta(days=3650)
+    assert raised.value.message == t(
+        "spec_change.no_expiry_gpu_reserved", date=other.start_at.date().isoformat()
+    )
+
+    with pytest.raises(BadRequestError):
+        scs._apply_expiry_extension(
+            _Session(resource),
+            SimpleNamespace(
+                resource_vmid=150,
+                requested_expiry_date=None,
+                requested_no_expiry=True,
+                applied_at=None,
+                apply_error=None,
+            ),
+        )
+    assert request.end_at is not None
+
+
+def test_apply_no_expiry_clears_both_clocks(resource: SimpleNamespace, window) -> None:
+    request = _window(date.today() - timedelta(days=2))
+    window["request"] = request
+    # 時段已經結束：排程器排的關機還掛著
+    resource.auto_stop_reason = "window_grace"
+    resource.auto_stop_at = request.end_at
+    session = _Session(resource)
+    db_request = SimpleNamespace(
+        resource_vmid=150,
+        requested_expiry_date=None,
+        requested_no_expiry=True,
+        applied_at=None,
+        apply_error="old",
+    )
+
+    scs._apply_expiry_extension(session, db_request)
+
+    assert resource.expiry_date is None
+    assert request.end_at is None
+    assert request in session.added
+    assert resource.expiry_notified_at is None
+    assert resource.scheduled_deletion_at is None
+    assert resource.auto_stop_at is None
+    assert resource.auto_stop_reason is None
+    assert db_request.applied_at is not None
+    assert db_request.apply_error is None
+
+
+def test_describe_changes_for_no_expiry() -> None:
+    request = SimpleNamespace(
+        requested_cpu=None,
+        requested_memory=None,
+        requested_disk=None,
+        current_expiry_date=date(2026, 12, 31),
+        requested_expiry_date=None,
+        requested_no_expiry=True,
+    )
+    assert scs._describe_changes(request) == ["Expiry: 2026-12-31 -> unlimited"]

@@ -176,6 +176,11 @@ export const ResourcesService = {
     return apiPut(`/api/v1/resources/${vmid}/spec/direct`, body);
   },
 
+  /** 管理員直接改到期日，不經審核（body: { expiry_date }；null＝無期限，欄位一定要帶） */
+  updateExpiryDirect(vmid, body) {
+    return apiPut(`/api/v1/resources/${vmid}/expiry/direct`, body);
+  },
+
   /** 一鍵重置到初始快照（202，背景任務） */
   resetToInit(vmid) {
     return apiPost(`/api/v1/resources/${vmid}/reset-to-init`, {});

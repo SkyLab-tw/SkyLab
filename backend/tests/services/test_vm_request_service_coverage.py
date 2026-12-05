@@ -412,6 +412,89 @@ def test_create_scheduled_window_checks(create_env: None) -> None:
         _create(_create_in(start_at=start, end_at=start - timedelta(hours=1)))
 
 
+def test_create_scheduled_open_ended_is_for_teachers_and_admins(
+    monkeypatch: pytest.MonkeyPatch, create_env: None
+) -> None:
+    """預約模式不設結束時間（無期限）：學生不行；老師與管理員可以，時段照樣要驗。"""
+    with pytest.raises(BadRequestError) as exc_info:
+        _create(_create_in(end_at=None))
+    assert exc_info.value.message == t("vm_request.scheduled_requires_window")
+
+    validated: list[dict[str, Any]] = []
+
+    class Stop(Exception):
+        pass
+
+    def stop(**kw: Any) -> None:
+        validated.append(kw)
+        raise Stop
+
+    monkeypatch.setattr(
+        svc.vm_request_availability_service, "validate_request_window", stop
+    )
+    for user in (TEACHER, ADMIN):
+        with pytest.raises(Stop):
+            _create(_create_in(end_at=None), user=user)
+    assert [call["allow_open_ended"] for call in validated] == [True, True]
+
+    # 有結束時間的申請不放寬
+    with pytest.raises(Stop):
+        _create(_create_in(), user=TEACHER)
+    assert validated[-1]["allow_open_ended"] is False
+
+
+def test_create_scheduled_open_ended_rejects_start_far_in_the_past(
+    create_env: None,
+) -> None:
+    with pytest.raises(BadRequestError) as exc_info:
+        _create(
+            _create_in(start_at=_now() - timedelta(days=3), end_at=None), user=TEACHER
+        )
+    assert exc_info.value.message == t("availability.start_too_far_in_past")
+
+
+def test_teacher_scheduled_open_ended_request_waits_for_review(
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    create_env: None,
+    no_audit: list[dict[str, Any]],
+) -> None:
+    """老師在預約模式申請無期限的機器：照樣送管理員審核，不自動核准。"""
+    from app.services.proxmox import provisioning_service
+
+    monkeypatch.setattr(provisioning_service, "template_is_windows", lambda _tid: False)
+    monkeypatch.setattr(
+        svc.vm_request_availability_service, "validate_request_window", lambda **_k: None
+    )
+    placed: list[Any] = []
+    monkeypatch.setattr(svc, "_approve_and_place", lambda **kw: placed.append(kw))
+    teacher = SimpleNamespace(
+        id=uuid.uuid4(),
+        role=UserRole.teacher,
+        email="teacher@example.com",
+        full_name="Teacher",
+    )
+    request_in = VMRequestCreate(
+        reason="Long-running service for the research group",
+        resource_type="vm",
+        hostname="lab-forever",
+        template_id=9000,
+        username="labuser",
+        password="Strongpass123",
+        disk_size=32,
+        mode="scheduled",
+        start_at=_now() + timedelta(days=1),
+    )
+
+    result = svc.create(session=db, request_in=request_in, user=teacher)
+
+    assert result.status == VMRequestStatus.pending
+    assert result.start_at is not None
+    assert result.end_at is None
+    assert placed == []
+    assert no_audit[0]["action"] == "vm_request_submit"
+
+
 # ---------------------------------------------------------------------------
 # quick practice / 查詢
 # ---------------------------------------------------------------------------
