@@ -22,7 +22,7 @@ When the window is too narrow for the whole tab bar of an active class, the tabs
 ## Before you start
 
 - Create the class first in [Class setup](/manual/class-setup); the workspace opens for an existing class.
-- Students must already have registered accounts with the student role.
+- The accounts you add must already be registered. Besides student accounts, other teachers' accounts can be added by email or CSV and become students of this class; administrator accounts and the teacher who owns the class cannot be added.
 - At least one published course environment must exist (see [Teaching Environments](/manual/course-templates)), or you create one from the **Teaching Environment** tab.
 
 ## Step by step
@@ -63,13 +63,13 @@ To paste email addresses:
 
 1. Open **Add Students** and click **Add students** (when the roster is empty, the button is in the middle of the list).
 2. Enter the emails, separated by commas or line breaks.
-3. Click **Add students**. A notice reports how many students were added, which accounts were not found, and which accounts are not student accounts.
+3. Click **Add students**. A notice reports how many students were added, which accounts were not found, and which can't be added (administrator accounts, or the teacher who owns this class).
 
 To import a CSV file:
 
 1. Click **Import CSV** and choose a `.csv` file.
 2. The first column of each row is read as an email or a student ID. A bare student ID gets the student email domain that the administrator set (without one, use full email addresses); a header row named `email`, `學號` or `帳號` is skipped.
-3. A notice reports how many were added and how many accounts don't exist or aren't student accounts.
+3. A notice reports how many were added, how many accounts don't exist and how many can't be added.
 
 ![Add students (numbers match the steps above)](/manual-shots/en/class-workspace/s03.webp)
 
@@ -202,7 +202,7 @@ After archiving, **Weekly Content** becomes read-only and the **⋯** menu disap
 | --- | --- | --- |
 | Boot lead time | How early the class machines start before class | Options: **Boot on time**, 5, 10, 15 or 30 minutes early |
 | Shutdown after class | Grace period before machines shut down after class | Options: **At class end**, 10, 30 or 60 minutes after |
-| Emails (Add students) | Student emails, separated by commas or line breaks | Only registered student accounts are added |
+| Emails (Add students) | Student emails, separated by commas or line breaks | Only registered accounts are added; other teachers' accounts are accepted, administrator accounts and the teacher who owns this class are not |
 | CSV file | First column: email or student ID | Maximum 1 MB; UTF-8 or Big5 |
 | Group (Import from group) | A group set up by an administrator | Only its student accounts are added |
 | Topic / task | Title of the week shown to students | Required before a week can be published |

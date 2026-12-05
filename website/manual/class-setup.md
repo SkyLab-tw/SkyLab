@@ -10,7 +10,7 @@ Class setup is a five-step wizard that creates a class: its fixed weekly schedul
 
 ## Before you start
 
-- Students must already have registered accounts with the student role. Emails of unknown accounts or non-student accounts are not added.
+- The accounts you add must already be registered. Student accounts and other teachers' accounts can both be added (a teacher can be a student in another teacher's class, for example in teacher training). Unknown accounts, administrator accounts and the teacher who owns the class are not added.
 - You need a published teaching environment offered for formal courses. If there is none, you can create one from step 3 (see [Teaching Environments](/manual/course-templates)).
 
 ## Step by step
@@ -47,7 +47,7 @@ Class setup is a five-step wizard that creates a class: its fixed weekly schedul
 4. **Current class students** lists the students already saved to the class. Duplicate accounts are skipped automatically.
 5. To remove a student, click the icon next to them and confirm **Remove student**.
 6. **Build a set of machines for the teacher too**, below the roster, is ticked by default: the teacher who owns the class also gets a set of machines identical to the students', for demonstrations or for trying the environment first. It is created and reclaimed with the class. Untick it if you don't need it; the change is saved right away, without clicking save.
-7. Click **Save and continue**. Accounts that cannot be added stay in the box, highlighted in red, and a message lists which were **not found** and which are **not student accounts**. Fix or delete them, then continue.
+7. Click **Save and continue**. Accounts that cannot be added stay in the box, highlighted in red, and a message lists which were **not found** and which **can't be added** (administrator accounts, or the teacher who owns this class). Fix or delete them, then continue.
 
 You need at least one student to continue; the teacher's set does not count as a student.
 

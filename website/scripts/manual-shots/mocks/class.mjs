@@ -244,7 +244,8 @@ export function installClasses(m, opts = {}) {
   const notFound = { __status: 404, __body: { detail: "Class not found" } };
   const wrap = (fn) => ({ mt, body, ...rest }) => { const c = get(mt); return c ? fn(c, body, rest) : notFound; };
 
-  // Who can be added: anyone with a 1115xxxx-style student ID; teacher emails are rejected.
+  // Who can be added: anyone with a 1115xxxx-style student ID. The class owner's own address (lin@) and
+  // administrator accounts are rejected. Other teachers can join a roster as students, but no scene pastes one.
   function addEmails(c, emails) {
     const r = roster(c);
     const notFound = [];
@@ -253,7 +254,7 @@ export function installClasses(m, opts = {}) {
     for (const raw of emails) {
       const email = String(raw).trim().toLowerCase();
       if (!email) continue;
-      if (/^(lin|chen|wu|admin)@/.test(email)) { invalid.push(email); continue; }
+      if (/^(lin|admin)@/.test(email)) { invalid.push(email); continue; }
       if (!/^\d{8}@ntub\.edu\.tw$/.test(email)) { notFound.push(email); continue; }
       if (r.some((x) => x.email === email)) continue;
       const i = r.length;
@@ -301,7 +302,8 @@ export function installClasses(m, opts = {}) {
       if (st.csvRejects) { res.not_found = st.csvRejects.notFound; res.invalid_role = st.csvRejects.invalid; }
       return { __delay: 300, __body: res };
     })],
-    // A whole school class from User Management; its homeroom teacher is listed as not a student.
+    // A whole school class from User Management. A group import only takes students, so its homeroom
+    // teacher is listed as not a student.
     ["POST", R("/students/import-group"), wrap((c) => {
       const emails = Array.from({ length: 6 }, (_, i) => `${c.prefix}${String(roster(c).length + i + 1).padStart(2, "0")}@ntub.edu.tw`);
       const res = addEmails(c, [...emails, "lin@ntub.edu.tw"]);

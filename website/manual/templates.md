@@ -13,7 +13,7 @@ A template is a read-only master image made from a machine whose software and se
 ## Before you start
 
 - Prepare a source machine (VM or LXC) with everything installed and configured. Creating the template shuts this machine down and it stops being a regular machine, so finish your work on it first.
-- Teachers can only use their own machines as a source. Administrators can pick any machine.
+- Teachers can only use their own personal machines as a source. Class machines cannot be used: the set you keep for a class you own and a machine you were given as a student in another teacher's class are not listed. Administrators can pick any machine.
 - If you want the platform to set login passwords on machines made from a VM template, install cloud-init in the VM (cloudbase-init on Windows) and give it a cloud-init drive in PVE. See [Password and cloud-init](#password-and-cloud-init).
 
 ## Step by step
@@ -108,7 +108,7 @@ Remove or finish those first, then try again.
 
 | Field | Meaning | Notes |
 | --- | --- | --- |
-| Source Machine | The prepared VM or LXC to turn into a template | Only when creating. Teachers see their own machines; administrators see all |
+| Source Machine | The prepared VM or LXC to turn into a template | Only when creating. Teachers see their own personal machines (class machines are not listed); administrators see all |
 | Template Name | Name shown in lists and in the request form | Required, up to 255 characters |
 | Description | What is installed and what the template is for | Optional, up to 1000 characters |
 | Visibility | **Private** or **Visible to Everyone** | Visible to Everyone lets other teachers clone it and students choose it in the request form |

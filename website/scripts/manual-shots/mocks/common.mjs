@@ -81,6 +81,9 @@ export function registerCommon(m) {
     ["GET", /^\/api\/v1\/classroom\/live$/, () => ({ session: null, taken_over_vmids: [] })],
     ["GET", /^\/api\/v1\/jobs\/$/, () => ({ items: [], total: 0 })],
     ["GET", /^\/api\/v1\/courses\/reminders$/, () => []],
+    // The sidebar asks this for teachers: one who is also on another teacher's roster gets a
+    // "Courses" entry. Nobody in the manual is, so teachers keep their usual sidebar.
+    ["GET", /^\/api\/v1\/courses\/classes$/, () => []],
     ["GET", /^\/api\/v1\/ai\/assistant\/surfaces$/, () => []],
     ["GET", /^\/api\/v1\/push\/vapid-public-key$/, () => ({ enabled: false })],
     ["GET", /^\/api\/v1\/notifications.*$/, () => ({ data: [], count: 0 })],

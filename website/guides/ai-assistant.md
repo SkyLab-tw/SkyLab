@@ -41,7 +41,7 @@ Answers are grounded only in hand-written definitions:
 | Pages a button may lead to, with access level | `backend/app/ai/assistant/catalog.py` |
 | Multi-step flows | `backend/app/ai/assistant/flows.py` |
 
-Each page and screen has an access level that mirrors the route guards in `App.jsx`: `all` (any signed-in user), `learner` (students and administrators — the student course pages, which redirect teachers away), `staff` (teachers and administrators) and `admin`. The catalogue, the tool enums and the prompt only contain what the user's role may open.
+Each page and screen has an access level that mirrors what the frontend shows: `all` (any signed-in user), `learner` (the student course pages: students, administrators, and teachers who are enrolled in another teacher's class — enrolment is looked up from the roster on every turn; a teacher who takes no course has no **Courses** entry in the sidebar and the assistant does not send them there either), `staff` (teachers and administrators) and `admin`. The catalogue, the tool enums and the prompt only contain what the user's role may open.
 
 The files are read at startup by `screen_files.py` and validated with Pydantic. A wrong shape, a duplicate key or a reference to a missing fragment stops the backend from starting. Editing a file takes effect after a restart.
 
