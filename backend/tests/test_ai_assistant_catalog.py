@@ -76,7 +76,7 @@ def test_flow_steps_are_reachable_by_everyone_allowed_into_the_flow(flow) -> Non
     ("access", "roles"),
     [
         ("all", {UserRole.student, UserRole.teacher, UserRole.admin}),
-        # 學生的課程頁：老師會被導回首頁，所以不是 all
+        # 學生的課程頁：沒修課的老師側欄沒有這一項，所以不是 all
         ("learner", {UserRole.student, UserRole.admin}),
         ("staff", {UserRole.teacher, UserRole.admin}),
         ("admin", {UserRole.admin}),
@@ -84,6 +84,14 @@ def test_flow_steps_are_reachable_by_everyone_allowed_into_the_flow(flow) -> Non
 )
 def test_access_levels_map_to_the_roles_that_may_enter(access, roles) -> None:
     assert {role for role in UserRole if can_access(access, role)} == roles
+
+
+def test_a_teacher_taking_a_course_may_enter_the_learner_pages() -> None:
+    """課程頁看的是有沒有修課：老師在別人班上修課時也進得去。"""
+    assert can_access("learner", UserRole.teacher, enrolled=True) is True
+    # 修課只多開課程頁，不會多出教學或管理的頁面
+    assert can_access("staff", UserRole.student, enrolled=True) is False
+    assert can_access("admin", UserRole.teacher, enrolled=True) is False
 
 
 def test_every_route_and_flow_uses_a_known_access_level() -> None:

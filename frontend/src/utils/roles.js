@@ -14,7 +14,11 @@ export function canTeachUser(user) {
   return isAdminUser(user) || user?.role === "teacher";
 }
 
-/** 學生課程頁也開放管理員；一般老師使用班級管理。 */
-export function canViewStudentCourses(user) {
-  return Boolean(user) && (isAdminUser(user) || !canTeachUser(user));
+/**
+ * 側欄要不要有「課程」入口。學生與管理員一律有；老師平常用班級管理，但老師也可以當
+ * 別的老師班上的學生，`takesCourses`（有修課，由 /courses/classes 查回來）為真時也有。
+ * 課程頁的路由本身不看角色：沒修課的人後端一律回 404。
+ */
+export function canViewStudentCourses(user, { takesCourses = false } = {}) {
+  return Boolean(user) && (isAdminUser(user) || !canTeachUser(user) || takesCourses);
 }

@@ -21,9 +21,11 @@ def all_surfaces() -> tuple[SurfaceSpec, ...]:
     return _SURFACES
 
 
-def get_surfaces_for_user(user: User) -> tuple[SurfaceSpec, ...]:
+def get_surfaces_for_user(
+    user: User, *, enrolled: bool = False
+) -> tuple[SurfaceSpec, ...]:
     role = resolve_user_role(user)
-    return tuple(s for s in _SURFACES if can_access(s.access, role))
+    return tuple(s for s in _SURFACES if can_access(s.access, role, enrolled=enrolled))
 
 
 def find_surface(

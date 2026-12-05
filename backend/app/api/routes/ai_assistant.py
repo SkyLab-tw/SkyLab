@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from app.ai.assistant.schemas import AssistantChatRequest, SurfacePublic
-from app.ai.assistant.service import chat_stream
+from app.ai.assistant.service import chat_stream, teacher_takes_courses
 from app.ai.assistant.surfaces import get_surfaces_for_user
 from app.api.deps import CurrentUser, SessionDep
 from app.api.deps.rate_limit import rate_limit_by_user
@@ -62,11 +62,15 @@ async def assistant_chat(
 
 
 @router.get("/surfaces", response_model=list[SurfacePublic])
-def list_surfaces(current_user: CurrentUser) -> list[SurfacePublic]:
+def list_surfaces(
+    session: SessionDep, current_user: CurrentUser
+) -> list[SurfacePublic]:
     """使用者看得到的畫面清單，讓前端把目前路徑對應成 surface_id。
 
-    只回身分允許的畫面，所以這支同時也是權限過濾後的結果。
+    只回身分允許的畫面，所以這支同時也是權限過濾後的結果。課程頁看的是有沒有
+    修課：老師在別人班上修課時也會列出來。
     """
+    enrolled = teacher_takes_courses(session, current_user)
     return [
         SurfacePublic(
             id=surface.id,
@@ -76,5 +80,5 @@ def list_surfaces(current_user: CurrentUser) -> list[SurfacePublic]:
             when_to_use=surface.when_to_use,
             has_fields=bool(surface.elements),
         )
-        for surface in get_surfaces_for_user(current_user)
+        for surface in get_surfaces_for_user(current_user, enrolled=enrolled)
     ]

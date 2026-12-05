@@ -105,7 +105,7 @@ elements:
   - id: classmgmt.import_csv
     role: button
     label: 匯入 CSV
-    help: 一次匯入多位學生，完成後會告訴你加入幾位、幾個帳號不存在、幾個不是學生身分。
+    help: 一次匯入多位學生（其他老師的帳號也可以），完成後會告訴你加入幾位、幾個帳號不存在、幾個不能加入（管理員帳號，或開這個班的老師本人）。
     constraints:
       - 每列第一欄填一個 Email 或學號；第一列可以是標題（email、學號或帳號），會自動略過。
       - 只填學號時，系統用管理員在註冊設定填的學生信箱網域補成 Email；沒設定網域時整份退回，要改填完整 Email。
@@ -176,13 +176,13 @@ dialogs:
   - id: add-students
     title: 加入學生
     opened_by: 加入學生
-    purpose: 把學生帳號加入這個班級。
+    purpose: 把學生帳號加入這個班級；其他老師的帳號也可以加入，當這個班的學生。
     fields:
       - label: Email，可使用逗號或換行分隔
-        help: 例如 student01@example.edu；逗號、分號、空白或換行都可以分隔。帳號必須已存在而且是學生身分。
+        help: 例如 student01@example.edu；逗號、分號、空白或換行都可以分隔。帳號必須已存在，學生或其他老師的帳號都可以。
         required: true
     notes:
-      - 重複的帳號會自動略過；找不到的帳號與不是學生身分的帳號會列出來，不會加入。
+      - 重複的帳號會自動略過；找不到的帳號、管理員帳號和開這個班的老師本人會列出來，不會加入。
       - 這裡要填完整 Email，只填學號不會自動補網域（用「匯入 CSV」才會）。
   - id: group-import
     title: 從群組匯入學生

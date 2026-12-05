@@ -5,6 +5,7 @@
   "template.sourceAlreadyPveTemplate": "VM {vmid} is already a PVE template",
   "template.lxcGpuUnsupported": "LXC templates do not support GPU passthrough, so \"requires GPU\" cannot be enabled",
   "template.sourceVmBelongsToOther": "VM {vmid} belongs to another user",
+  "template.sourceVmIsClassMachine": "VM {vmid} is a class machine and cannot be converted into a template",
   "template.retryOnlyFailed": "Only failed template conversions can be retried",
   "template.sourceVmGone": "Source VM {vmid} no longer exists",
   "template.manualNotFound": "Manual not found for this resource",

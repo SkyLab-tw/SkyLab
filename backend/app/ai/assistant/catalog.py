@@ -8,9 +8,10 @@ from app.core.permissions import get_user_role, is_admin
 from app.models import User
 from app.models.user import UserRole
 
-# 存取層級與 App.jsx 的路由守衛一一對應：
+# 存取層級與前端看得到的範圍一一對應：
 #   all     -> 任何登入者
-#   learner -> canViewStudentCourses（student 或 admin；老師會被導回首頁）
+#   learner -> canViewStudentCourses（student、admin，或有修課的老師：老師可以當
+#              別人班上的學生，那時側欄才有「課程」）
 #   staff   -> canTeach（teacher 或 admin）
 #   admin   -> isAdmin（is_superuser 或 role == admin）
 RouteAccess = Literal["all", "learner", "staff", "admin"]
@@ -384,19 +385,24 @@ def resolve_user_role(user: User) -> UserRole:
     return UserRole.admin if is_admin(user) else get_user_role(user)
 
 
-def can_access(access: RouteAccess, role: UserRole) -> bool:
+def can_access(access: RouteAccess, role: UserRole, *, enrolled: bool = False) -> bool:
+    """這個身分進不進得去。``enrolled`` 是「以學生身分修了至少一門課」，只影響課程頁。"""
     if access == "all":
         return True
     if access == "learner":
-        return role in {UserRole.student, UserRole.admin}
+        return enrolled or role in {UserRole.student, UserRole.admin}
     if access == "staff":
         return role in {UserRole.teacher, UserRole.admin}
     return role == UserRole.admin
 
 
-def get_routes_for_user(user: User) -> tuple[NavigationRoute, ...]:
+def get_routes_for_user(
+    user: User, *, enrolled: bool = False
+) -> tuple[NavigationRoute, ...]:
     role = resolve_user_role(user)
-    return tuple(route for route in _ROUTES if can_access(route.access, role))
+    return tuple(
+        route for route in _ROUTES if can_access(route.access, role, enrolled=enrolled)
+    )
 
 
 def all_routes() -> tuple[NavigationRoute, ...]:

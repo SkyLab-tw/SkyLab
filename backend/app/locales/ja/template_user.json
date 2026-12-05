@@ -5,6 +5,7 @@
   "template.sourceAlreadyPveTemplate": "VM {vmid} は既に PVE テンプレートです",
   "template.lxcGpuUnsupported": "LXC テンプレートは GPU パススルーに対応していないため、GPU 必須の設定はできません",
   "template.sourceVmBelongsToOther": "VM {vmid} は他のユーザーが所有しています",
+  "template.sourceVmIsClassMachine": "VM {vmid} は授業用マシンのため、テンプレートに変換できません",
   "template.retryOnlyFailed": "再試行できるのは失敗したテンプレート変換のみです",
   "template.sourceVmGone": "ソース VM {vmid} は既に存在しません",
   "template.manualNotFound": "このリソースのマニュアルが見つかりません",

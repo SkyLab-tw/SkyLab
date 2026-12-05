@@ -256,6 +256,57 @@ def test_prepare_create_rejects_other_users_vm(
         ts._prepare_create(sess, _user(), data)
 
 
+def _class_machine(
+    session: Session,
+    *,
+    vmid: int,
+    user_id: uuid.UUID,
+    class_id: uuid.UUID | None,
+) -> Resource:
+    """掛在某個帳號名下的課堂機；``class_id=None`` 是班級歸屬已經遺失的那種。"""
+    resource = _resource(session, vmid=vmid, user_id=user_id)
+    resource.teaching_class_id = class_id
+    resource.allocation_scope = "teaching_class"
+    session.add(resource)
+    session.commit()
+    return resource
+
+
+@pytest.mark.parametrize(
+    "class_id", [uuid.uuid4(), None], ids=["in-a-class", "class-assignment-lost"]
+)
+def test_prepare_create_rejects_a_class_machine_the_caller_owns(
+    sess: Session, monkeypatch: pytest.MonkeyPatch, class_id: uuid.UUID | None
+) -> None:
+    """課堂機不能轉成範本，就算機器掛在呼叫者名下：轉換後原機消失，班級就少一台。
+
+    老師可以當別的老師班上的學生，也可以替自己開的班留一套機器，所以「機器是
+    我的」不代表它是個人機。
+    """
+    teacher = _user()
+    _find(monkeypatch, {PVE_VMID: {}})
+    _class_machine(sess, vmid=PVE_VMID, user_id=teacher.id, class_id=class_id)
+    data = VMTemplateCreate(source_vmid=PVE_VMID, name="x")
+    with pytest.raises(PermissionDeniedError):
+        ts._prepare_create(sess, teacher, data)
+    assert sess.exec(select(VMTemplate)).all() == []
+
+
+def test_prepare_retry_rejects_a_class_machine_that_took_over_the_vmid(
+    sess: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """失敗的範本保留 pve_vmid；母機刪掉後這個 VMID 可能發給呼叫者分到的課堂機，
+    重試不能把那台課堂機轉掉。"""
+    owner = _user()
+    template = _template(sess, owner_id=owner.id, status=VMTemplateStatus.failed)
+    _find(monkeypatch, {PVE_VMID: {}})
+    _class_machine(sess, vmid=PVE_VMID, user_id=owner.id, class_id=uuid.uuid4())
+    with pytest.raises(PermissionDeniedError):
+        ts._prepare_retry(sess, owner, template.id)
+    sess.refresh(template)
+    assert template.status == VMTemplateStatus.failed
+
+
 async def test_enqueue_convert_failure_marks_template_failed(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:

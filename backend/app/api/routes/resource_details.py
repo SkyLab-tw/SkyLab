@@ -234,6 +234,9 @@ def create_init_snapshot(
     session: SessionDep,
     current_user: InstructorUser,
 ):
+    # 和其他快照寫入一樣要管理權：課堂機只有開這個班的老師（與管理員）能補建。
+    # 帳號是老師不夠——老師可以當別人班上的學生，那台課堂機他只有使用權
+    require_resource_management(session=session, user=current_user, vmid=vmid)
     return reset_service.create_init_snapshot(
         session, vmid=vmid, resource_info=resource_info, user=current_user
     )

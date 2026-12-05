@@ -434,14 +434,14 @@ def _assistant_request(case: ProbeCase) -> AssistantChatRequest:
 _PRODUCTION_BUILD_TURN = assistant_service._build_turn
 
 
-def _turn_builder(case: ProbeCase) -> Callable[[AssistantChatRequest, Any], Any]:
+def _turn_builder(case: ProbeCase) -> Callable[..., Any]:
     """線上的 ``_build_turn``，只拔掉查申請的工具，讓探測碰不到資料庫。
 
     其餘工具都只在記憶體裡排版：讀靜態說明、附頁面按鈕、流程卡、配置問卷、打光。
     """
 
-    def build(request: AssistantChatRequest, current_user: Any) -> Any:
-        turn = _PRODUCTION_BUILD_TURN(request, current_user)
+    def build(request: AssistantChatRequest, current_user: Any, **options: Any) -> Any:
+        turn = _PRODUCTION_BUILD_TURN(request, current_user, **options)
         turn.toolbox.load_requests = None
         if case.screen is not None and turn.surface is None:
             raise RuntimeError(f"{case.case_id}: probe screen is not a registered surface")

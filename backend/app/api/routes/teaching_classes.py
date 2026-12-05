@@ -554,6 +554,11 @@ def add_students(
     session: SessionDep,
     current_user: InstructorUser,
 ):
+    """用 Email 指名加入名單（CSV 匯入也走這裡）。
+
+    收學生與老師帳號（老師可以當別人班上的學生）；管理員帳號和開這個班的人
+    自己不收，列在 ``invalid_role``。規則在 ``class_lifecycle_service.can_join_roster``。
+    """
     item = _get_class(session, current_user, class_id)
     if item.status != TeachingClassStatus.planning:
         raise BadRequestError(t("teachingClasses.studentsLocked"))
@@ -564,7 +569,7 @@ def add_students(
         user = get_user_by_email(session=session, email=email)
         if not user:
             not_found.append(email)
-        elif user.role != UserRole.student:
+        elif not class_lifecycle_service.can_join_roster(item, user):
             invalid_role.append(email)
         elif user.id not in existing:
             session.add(TeachingClassStudent(class_id=class_id, user_id=user.id))
@@ -642,7 +647,9 @@ def import_group_students(
     """把管理員建的群組（例如某一班）的學生一次加進名單。
 
     只複製匯入當下的成員：之後群組再異動不會改到這個班級。群組裡的老師、
-    管理員不會被加進來，和逐筆輸入一樣列在 invalid_role。
+    管理員不會被加進來，列在 invalid_role。這裡刻意比逐筆輸入嚴：逐筆輸入收
+    老師（老師可以當別人班上的學生），但群組裡常有導師，整批帶進來會替他也
+    建一套機器；要讓老師修課就用 Email 或 CSV 指名加入。
     """
     item = _get_class(session, current_user, class_id)
     if item.status != TeachingClassStatus.planning:

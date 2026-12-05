@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import styles from "./TemplatesPage.module.scss";
 import MIcon from "../../../components/MIcon";
@@ -45,10 +45,17 @@ function MySourceResourcesDialog(props) {
   const query = useMyResourcesQuery();
   const data = query.data;
   const failed = query.isError;
+  /* 課堂機不能當母機：轉換後原機消失、班級少一台，後端也會拒絕。機器掛在自己名下不代表是個人機
+     （老師替自己開的班留的那一套、在別的老師班上當學生分到的那一台都是課堂機），跟資源頁不給
+     課堂機「轉成範本」是同一條規則 */
+  const personal = useMemo(
+    () => (data?.resources ?? NO_RESOURCES).filter((r) => r.allocation_scope !== "teaching_class"),
+    [data],
+  );
   return (
     <TemplateFormDialogBody
       {...props}
-      sourceResources={data?.resources ?? NO_RESOURCES}
+      sourceResources={personal}
       sourceResourcesLoading={data === undefined && !failed}
     />
   );
