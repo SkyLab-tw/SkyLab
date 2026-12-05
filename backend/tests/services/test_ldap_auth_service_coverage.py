@@ -66,6 +66,8 @@ def test_login_with_totp_issues_challenge(monkeypatch: pytest.MonkeyPatch) -> No
         auth_source="ldap",
         role=UserRole.student,
         is_active=True,
+        registration_status="approved",
+        deleted_at=None,
         totp_enabled=True,
     )
     monkeypatch.setattr(svc, "get_ldap_config", _session_config)

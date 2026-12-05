@@ -38,6 +38,8 @@
   "teachingClasses.partialMachinesUseRetry": "Some machines have already been created; please use \"Retry Failed Machines\".",
   "teachingClasses.scheduleTooLong": "A class may not run for more than {weeks} weeks. Please check the start and end dates.",
   "teachingClasses.csvTooLarge": "The student list CSV must not exceed {size} MB.",
+  "teachingClasses.inviteUnavailable": "Students cannot register on their own on this platform right now, so emails without an account cannot be added to the roster in advance. Ask an administrator to create these accounts first, or to open registration under User Management → Registration settings.",
+  "teachingClasses.inviteTooMany": "You can add at most {limit} emails without an account at a time. Add them in smaller batches.",
 
   "teacherJudgeFiles.classNotFound": "Teaching class not found.",
   "teacherJudgeFiles.unknownTemplate": "Unknown grading environment template.",

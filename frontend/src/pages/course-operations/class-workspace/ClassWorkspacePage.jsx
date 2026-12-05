@@ -33,6 +33,8 @@ import {
 import { formatDate } from "../../../utils/formatDate";
 import ClassCreateDialog from "./ClassCreateDialog";
 import InstructorMachineToggle from "../InstructorMachineToggle";
+import UnregisteredInvite, { UnregisteredBadge } from "../UnregisteredInvite";
+import { emailsAfterInvite, invitableEmails, pendingInviteEmails } from "../rosterInvite";
 import EnvironmentChoice from "../EnvironmentChoice";
 import GroupImportDialog from "../GroupImportDialog";
 import useDialogPresence from "../../../hooks/useDialogPresence";
@@ -300,6 +302,9 @@ export function Students({ item, onRefresh }) {
   const fileRef = useRef(null);
   const [emailsInvalid, setEmailsInvalid] = useState(false);
   const emailsInputRef = useRef(null);
+  /* 上次加入時找不到帳號、平台也允許「先加入名單」的信箱（學生還沒註冊）；實際要加入的只算輸入框裡還留著的 */
+  const [unregistered, setUnregistered] = useState([]);
+  const inviteEmails = pendingInviteEmails(emails, unregistered);
   const locked = item.status !== "planning";
   const [query, setQuery] = useState("");
   const keyword = query.trim().toLowerCase();
@@ -352,14 +357,38 @@ export function Students({ item, onRefresh }) {
     setBusy(true);
     try {
       const result = await TeachingClassesService.addStudents(item.id, values);
-      setEmails("");
-      setShowAdd(false);
+      /* 找不到帳號的信箱可以先加入名單時，視窗留著、只留下那幾個，讓老師看過再決定；其餘照舊關掉 */
+      const invitable = invitableEmails(result);
+      setEmails(invitable.join("\n"));
+      setUnregistered(invitable);
+      setShowAdd(invitable.length > 0);
       const notices = [t("ClassWorkspacePage.addedStudentsCount", { count: result.added })];
       if (result.not_found?.length) notices.push(t("ClassWorkspacePage.notFoundList", { list: joinList(result.not_found) }));
       if (result.invalid_role?.length) notices.push(t("ClassWorkspacePage.invalidRoleList", { list: joinList(result.invalid_role) }));
       toast.success(joinSentence(notices));
       onRefresh(result.class);
     } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.addStudentsFailed")); }
+    finally { setBusy(false); }
+  }
+  /* 學生還沒註冊也要先建機：老師看過找不到的信箱、確認沒打錯，就先加入名單。
+     後端替這些信箱留帳號，學生之後用同一個信箱註冊就接手機器 */
+  async function inviteUnregistered() {
+    const targets = inviteEmails;
+    if (!targets.length) return;
+    setBusy(true);
+    try {
+      const result = await TeachingClassesService.addStudents(item.id, targets, { inviteUnregistered: true });
+      const left = emailsAfterInvite(emails, targets, result);
+      setEmails(left.join("\n"));
+      setUnregistered([]);
+      const invalidEmail = result.invalid_email ?? [];
+      /* 還有沒加進去的（不是有效的 Email、不是學生帳號）就留著視窗讓老師修 */
+      setShowAdd(left.length > 0);
+      setEmailsInvalid(left.length > 0);
+      if (invalidEmail.length) toast.warning(t("UnregisteredInvite.invalidEmailMsg", { count: result.added, list: joinList(invalidEmail) }));
+      else toast.success(t("UnregisteredInvite.addedMsg", { count: result.added }));
+      onRefresh(result.class);
+    } catch (error) { toast.error(error?.message ?? t("UnregisteredInvite.failed")); }
     finally { setBusy(false); }
   }
   async function importCsv() {
@@ -372,6 +401,13 @@ export function Students({ item, onRefresh }) {
       if (result.not_found?.length) notices.push(t("ClassWorkspacePage.accountsNotFoundCount", { count: result.not_found.length }));
       if (result.invalid_role?.length) notices.push(t("ClassWorkspacePage.accountsInvalidRoleCount", { count: result.invalid_role.length }));
       toast.success(joinSentence(notices));
+      /* 檔案裡還沒有帳號的信箱：帶進加入學生的視窗，老師看過可以先加入名單（原本打到一半的保留） */
+      const invitable = invitableEmails(result);
+      if (invitable.length) {
+        setEmails((current) => [...new Set([...parseStudentEmails(current), ...invitable])].join("\n"));
+        setUnregistered((current) => [...new Set([...current, ...invitable])]);
+        setShowAdd(true);
+      }
       onRefresh(result.class);
     } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.csvImportFailed")); }
     finally { if (fileRef.current) fileRef.current.value = ""; setBusy(false); }
@@ -465,7 +501,10 @@ export function Students({ item, onRefresh }) {
             onToggle={(shiftKey) => selection.toggle(student.id, shiftKey)}
             ariaLabel={t("ClassWorkspacePage.selectStudentAria", { name: student.full_name || student.email })}
           />}
-          <div className={styles.memberIdentity}><strong>{student.full_name || student.email}</strong><span>{student.email}</span></div>
+          {/* 還沒註冊的學生（老師先加入名單的）：姓名旁標出來，機器照樣會建 */}
+          <div className={styles.memberIdentity}>{student.registered === false
+            ? <div className={styles.memberNameLine}><strong>{student.full_name || student.email}</strong><UnregisteredBadge /></div>
+            : <strong>{student.full_name || student.email}</strong>}<span>{student.email}</span></div>
           <span>{student.machines.length ? joinList(student.machines.map((machine) => machine.vmid ?? "—")) : "—"}</span>
           <span className={`${styles.memberMachineState} ${ready === item.nodes.length && item.nodes.length ? styles.memberReady : ""}`}>{item.nodes.length ? t("ClassWorkspacePage.readyCountLabel", { ready, total: item.nodes.length }) : t("ClassWorkspacePage.notBuiltLabel")}</span>
           <span>{formatDate(student.joined_at)}</span>
@@ -475,7 +514,7 @@ export function Students({ item, onRefresh }) {
       })}</div> : <EmptyState icon="group_add" title={t("ClassWorkspacePage.emptyStudentsTitle")} action={!locked && <button type="button" className={styles.btnPrimary} disabled={busy} onClick={() => setShowAdd(true)}><MIcon name="person_add" size={16} />{t("ClassWorkspacePage.addStudentsBtn")}</button>} />}
     </section>
 
-    {addDialog.open && <Modal bare size="md" className={`${styles.createDialog} ${styles.studentDialog}`} closing={addDialog.closing} onClose={() => setShowAdd(false)} busy={busy} aria-labelledby="add-student-title"><header className={styles.createDialogHeader}><h2 id="add-student-title">{t("ClassWorkspacePage.addStudentsBtn")}</h2><button type="button" className={styles.iconBtn} aria-label={t("ClassWorkspacePage.closeAriaLabel")} onClick={() => setShowAdd(false)}><MIcon name="close" size={19} /></button></header><form onSubmit={add}><div className={styles.studentDialogBody}><label className={styles.field}><span>{t("ClassWorkspacePage.emailFieldLabel")}</span><textarea ref={emailsInputRef} className={emailsInvalid ? styles.fieldInvalid : undefined} rows={6} value={emails} onChange={(event) => { setEmails(event.target.value); setEmailsInvalid(false); }} placeholder="student01@example.edu&#10;student02@example.edu" autoFocus /></label></div><footer className={styles.createDialogFooter}><button type="button" className={styles.btnSecondary} onClick={() => setShowAdd(false)}>{t("ClassWorkspacePage.cancelBtn")}</button><button type="submit" className={styles.btnPrimary} disabled={busy}>{busy ? t("ClassWorkspacePage.addingLabel") : t("ClassWorkspacePage.addStudentsBtn")}</button></footer></form></Modal>}
+    {addDialog.open && <Modal bare size="md" className={`${styles.createDialog} ${styles.studentDialog}`} closing={addDialog.closing} onClose={() => setShowAdd(false)} busy={busy} aria-labelledby="add-student-title"><header className={styles.createDialogHeader}><h2 id="add-student-title">{t("ClassWorkspacePage.addStudentsBtn")}</h2><button type="button" className={styles.iconBtn} aria-label={t("ClassWorkspacePage.closeAriaLabel")} onClick={() => setShowAdd(false)}><MIcon name="close" size={19} /></button></header><form onSubmit={add}><div className={styles.studentDialogBody}><label className={styles.field}><span>{t("ClassWorkspacePage.emailFieldLabel")}</span><textarea ref={emailsInputRef} className={emailsInvalid ? styles.fieldInvalid : undefined} rows={6} value={emails} onChange={(event) => { setEmails(event.target.value); setEmailsInvalid(false); }} placeholder="student01@example.edu&#10;student02@example.edu" autoFocus /></label><UnregisteredInvite className={styles.studentDialogInvite} emails={inviteEmails} busy={busy} onInvite={inviteUnregistered} /></div><footer className={styles.createDialogFooter}><button type="button" className={styles.btnSecondary} onClick={() => setShowAdd(false)}>{t("ClassWorkspacePage.cancelBtn")}</button><button type="submit" className={styles.btnPrimary} disabled={busy}>{busy ? t("ClassWorkspacePage.addingLabel") : t("ClassWorkspacePage.addStudentsBtn")}</button></footer></form></Modal>}
     {groupImportDialog.open && <GroupImportDialog closing={groupImportDialog.closing} busy={busy} onClose={() => setShowGroupImport(false)} onImport={importGroup} />}
   </div>;
 }

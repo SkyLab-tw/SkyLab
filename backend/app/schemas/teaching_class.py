@@ -84,6 +84,9 @@ class ClassArchive(BaseModel):
 
 class StudentAdd(BaseModel):
     emails: list[str]
+    # 找不到帳號的信箱也先加入名單：替它留一個待註冊的學生帳號，機器照常建，
+    # 學生之後用同一個信箱完成註冊就接手（見 roster_invite_service）
+    invite_unregistered: bool = False
 
 
 class StudentGroupImport(BaseModel):

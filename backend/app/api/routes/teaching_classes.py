@@ -60,7 +60,7 @@ from app.services.teaching import (
     class_provision_service,
     class_status_service,
 )
-from app.services.user import roster_csv, user_group_service
+from app.services.user import roster_csv, roster_invite_service, user_group_service
 from app.services.vm import pending_capacity
 
 router = APIRouter(prefix="/teaching-classes", tags=["teaching-classes"])
@@ -215,6 +215,8 @@ def _serialize(session: SessionDep, item: TeachingClass) -> dict:
             **enrollment.model_dump(),
             "email": user.email if user else None,
             "full_name": user.full_name if user else None,
+            # 老師先加進名單、學生還沒用這個信箱完成註冊的帳號
+            "registered": not (user and roster_invite_service.is_unregistered(user)),
             "machines": machines_by_student.get(enrollment.id, []),
         }
         if enrollment.status == INSTRUCTOR_ENROLLMENT_STATUS:
@@ -570,11 +572,34 @@ def add_students(
             session.add(TeachingClassStudent(class_id=class_id, user_id=user.id))
             existing.add(user.id)
             added += 1
+    # 學生還沒註冊也要先建機：老師確認信箱沒打錯後再送一次，替這些信箱留帳號
+    invited: list[str] = []
+    invalid_email: list[str] = []
+    if body.invite_unregistered and not_found:
+        users, invalid_email, wrong_role = roster_invite_service.invite_students(
+            session=session,
+            emails=not_found,
+            actor_id=current_user.id,
+            class_id=class_id,
+        )
+        invalid_role.extend(wrong_role)
+        not_found = []
+        for user in users:
+            if user.id not in existing:
+                session.add(TeachingClassStudent(class_id=class_id, user_id=user.id))
+                existing.add(user.id)
+                added += 1
+                invited.append(user.email)
     session.commit()
     return {
         "added": added,
         "not_found": not_found,
         "invalid_role": invalid_role,
+        "invited": invited,
+        "invalid_email": invalid_email,
+        # 找不到的信箱能不能改用「先加入名單」：平台沒開放任何註冊途徑時不行
+        "invite_available": bool(not_found)
+        and roster_invite_service.invite_available(session),
         "class": _serialize(session, item),
     }
 

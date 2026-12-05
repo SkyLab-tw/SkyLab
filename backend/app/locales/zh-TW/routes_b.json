@@ -38,6 +38,8 @@
   "teachingClasses.partialMachinesUseRetry": "已有部分機器建立完成，請使用「重試失敗機器」",
   "teachingClasses.scheduleTooLong": "課程期間不可超過 {weeks} 週，請確認開始與結束日期",
   "teachingClasses.csvTooLarge": "學生名單 CSV 不可超過 {size} MB",
+  "teachingClasses.inviteUnavailable": "平台目前沒有開放學生自行註冊，還沒有帳號的信箱無法先加入名單。請管理員先建立這些帳號，或到「使用者管理 → 註冊設定」開放註冊",
+  "teachingClasses.inviteTooMany": "一次最多先加入 {limit} 個還沒有帳號的信箱，請分批加入",
 
   "teacherJudgeFiles.classNotFound": "找不到班級。",
   "teacherJudgeFiles.unknownTemplate": "未知的評分環境 template。",

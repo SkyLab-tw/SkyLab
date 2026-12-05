@@ -38,6 +38,8 @@
   "teachingClasses.partialMachinesUseRetry": "一部のマシンはすでに作成済みです。「失敗したマシンを再試行」をご利用ください。",
   "teachingClasses.scheduleTooLong": "授業期間は {weeks} 週を超えられません。開始日と終了日をご確認ください。",
   "teachingClasses.csvTooLarge": "学生名簿の CSV は {size} MB 以内にしてください。",
+  "teachingClasses.inviteUnavailable": "現在このプラットフォームでは学生が自分で登録できないため、アカウントのないメールアドレスを先に名簿へ追加することはできません。管理者にアカウントを作成してもらうか、「ユーザー管理 → 登録設定」で登録を開放してもらってください。",
+  "teachingClasses.inviteTooMany": "アカウントのないメールアドレスは一度に {limit} 件まで追加できます。分けて追加してください。",
 
   "teacherJudgeFiles.classNotFound": "クラスが見つかりません。",
   "teacherJudgeFiles.unknownTemplate": "不明な採点環境テンプレートです。",

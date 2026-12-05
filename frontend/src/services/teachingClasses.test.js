@@ -90,6 +90,24 @@ describe("TeachingClassesService", () => {
     expect(JSON.parse(init.body)).toEqual({ group_id: "group-1" });
   });
 
+  test("adds students, and only reserves accounts for unregistered emails when asked", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonRes({ added: 1 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await TeachingClassesService.addStudents("class-1", ["a@x.edu"]);
+    await TeachingClassesService.addStudents("class-1", ["new@x.edu"], { inviteUnregistered: true });
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain("/api/v1/teaching-classes/class-1/students");
+    expect(init.method).toBe("POST");
+    // 預設不帶：找不到帳號的信箱先退回給老師看
+    expect(JSON.parse(init.body)).toEqual({ emails: ["a@x.edu"] });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
+      emails: ["new@x.edu"],
+      invite_unregistered: true,
+    });
+  });
+
   test("turns the class owner's own set of machines on or off", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonRes({ id: "class-1" }));
     vi.stubGlobal("fetch", fetchMock);

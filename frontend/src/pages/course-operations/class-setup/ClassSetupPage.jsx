@@ -10,6 +10,8 @@ import LoadingState from "../../../components/LoadingState/LoadingState";
 import EnvironmentChoice from "../EnvironmentChoice";
 import GroupImportDialog from "../GroupImportDialog";
 import InstructorMachineToggle from "../InstructorMachineToggle";
+import UnregisteredInvite from "../UnregisteredInvite";
+import { emailsAfterInvite, invitableEmails, pendingInviteEmails } from "../rosterInvite";
 import useDialogPresence from "../../../hooks/useDialogPresence";
 import shared from "../CourseOperations.module.scss";
 import { TeachingClassesService } from "../../../services/teachingClasses";
@@ -152,6 +154,8 @@ export default function ClassSetupPage() {
   const [showGroupImport, setShowGroupImport] = useState(false);
   const groupImportDialog = useDialogPresence(showGroupImport);
   const [invalidField, setInvalidField] = useState("");
+  /* 上次加入時找不到帳號、平台也允許「先加入名單」的信箱（學生還沒註冊）；實際要加入的只算輸入框裡還留著的 */
+  const [unregistered, setUnregistered] = useState([]);
   const [draftOpen, setDraftOpen] = useState(false);
   const nameRef = useRef(null);
   const emailsRef = useRef(null);
@@ -309,6 +313,7 @@ export default function ClassSetupPage() {
   function discardUnsaved() {
     setForm(savedForm);
     setEmails("");
+    setUnregistered([]);
     setTemplateId(savedTemplateId);
     setWeeks(item?.weeks ?? []);
     setInvalidField("");
@@ -370,6 +375,7 @@ export default function ClassSetupPage() {
     if (parsed.length) {
       const result = await TeachingClassesService.addStudents(classId, parsed);
       applySaved(result.class);
+      setUnregistered(invitableEmails(result));
       // 找不到或不是學生身分的帳號不能默默略過就進下一步：留在輸入框讓老師修正或刪除
       const rejected = rejectedEmails(result);
       if (rejected.length) {
@@ -394,6 +400,7 @@ export default function ClassSetupPage() {
       if (rejected.length) {
         // 加不進去的帳號併進輸入框（保留老師原本打到一半的內容），跟手動貼上走同一套修正流程
         setEmails((current) => [...new Set([...parseStudentEmails(current), ...rejected])].join("\n"));
+        setUnregistered((current) => [...new Set([...current, ...invitableEmails(result)])]);
         markInvalid("emails", emailsRef);
         warnRejected(result);
       } else {
@@ -401,6 +408,30 @@ export default function ClassSetupPage() {
       }
     } catch (reason) { toast.error(reason?.message ?? t("ClassSetupPage.csvImportFailed")); }
     finally { if (fileRef.current) fileRef.current.value = ""; setBusy(false); }
+  }
+
+  /* 學生還沒註冊也要先建機：老師看過找不到的信箱、確認沒打錯，就先加入名單。
+     後端替這些信箱留帳號，學生之後用同一個信箱註冊就接手機器 */
+  async function inviteUnregistered() {
+    const targets = pendingInviteEmails(emails, unregistered);
+    if (!targets.length) return;
+    setBusy(true);
+    try {
+      const result = await TeachingClassesService.addStudents(classId, targets, { inviteUnregistered: true });
+      applySaved(result.class);
+      const left = emailsAfterInvite(emails, targets, result);
+      setEmails(left.join("\n"));
+      setUnregistered([]);
+      const invalidEmail = result.invalid_email ?? [];
+      if (invalidEmail.length) {
+        markInvalid("emails", emailsRef);
+        toast.warning(t("UnregisteredInvite.invalidEmailMsg", { count: result.added, list: joinList(invalidEmail) }));
+      } else {
+        if (!left.length) clearInvalid("emails");
+        toast.success(t("UnregisteredInvite.addedMsg", { count: result.added }));
+      }
+    } catch (reason) { toast.error(reason?.message ?? t("UnregisteredInvite.failed")); }
+    finally { setBusy(false); }
   }
 
   /* 群組裡的老師／管理員本來就不能當學生，不像打錯的 email 能修，提示一下就好，不塞回輸入框 */
@@ -573,6 +604,7 @@ export default function ClassSetupPage() {
           <div className={styles.sectionHeader}><div><h2>{t("ClassSetupPage.step2Title")}</h2><p>{t("ClassSetupPage.step2Desc")}</p></div></div>
           <div className={styles.studentBody}>
             <label data-guide="class-setup-emails"><span className={styles.fieldLabelRow}>{t("ClassSetupPage.fieldStudentEmails")}{pendingEmailCount > 0 && <small>{t("ClassSetupPage.pendingEmailsCount", { count: pendingEmailCount })}</small>}</span><textarea ref={emailsRef} className={invalidField === "emails" ? styles.fieldInvalid : undefined} aria-invalid={invalidField === "emails"} rows={8} value={emails} onChange={(event) => { setEmails(event.target.value); clearInvalid("emails"); }} placeholder={"student01@example.edu\nstudent02@example.edu"} autoFocus /></label>
+            <UnregisteredInvite emails={pendingInviteEmails(emails, unregistered)} busy={busy} onInvite={inviteUnregistered} />
             <div className={styles.studentTools}>
               <input ref={fileRef} className={styles.hiddenFileInput} type="file" accept=".csv,text/csv" onChange={importCsv} tabIndex={-1} aria-hidden="true" />
               <button type="button" className={styles.btnSecondary} data-guide="class-setup-csv" disabled={busy} onClick={() => fileRef.current?.click()}><MIcon name="upload" size={16} />{t("ClassSetupPage.importCsvBtn")}</button>
@@ -585,7 +617,10 @@ export default function ClassSetupPage() {
                 {item.students.map((student) => {
                   const name = student.full_name || student.email;
                   return <li key={student.id}>
-                    <div><strong>{name}</strong>{student.full_name && <small>{student.email}</small>}</div>
+                    {/* 還沒註冊的學生（老師先加入名單的）：第二行註明，機器照樣會建 */}
+                    <div><strong>{name}</strong>{student.registered === false
+                      ? <small title={t("UnregisteredInvite.badgeHint")}>{student.full_name ? `${student.email} · ${t("UnregisteredInvite.badge")}` : t("UnregisteredInvite.badge")}</small>
+                      : student.full_name && <small>{student.email}</small>}</div>
                     <button type="button" className={styles.iconBtnDanger} disabled={busy} aria-label={t("ClassSetupPage.removeStudentAria", { name })} onClick={() => removeStudent(student)}><MIcon name="person_remove" size={17} /></button>
                   </li>;
                 })}

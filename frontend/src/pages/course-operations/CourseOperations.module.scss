@@ -312,6 +312,73 @@
   }
 }
 
+/* 「先加入名單」（UnregisteredInvite）：名單上有信箱還沒有帳號時的說明＋一顆按鈕，
+   建立班級第二步與班級工作頁的加入學生視窗共用。放不下時按鈕換到下一行 */
+.unregisteredInvite {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: $radius-8;
+  background: var(--color-surface);
+
+  /* 圖示對齊第一行文字 */
+  >span:first-child {
+    flex: 0 0 auto;
+    align-self: flex-start;
+    margin-top: 2px;
+    color: var(--color-info);
+  }
+
+  >div {
+    display: flex;
+    min-width: 0;
+    flex: 1 1 260px;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  strong {
+    color: var(--color-text-primary);
+    font-size: $font-size-14;
+    font-weight: $font-weight-500;
+  }
+
+  small {
+    color: var(--color-text-muted);
+    font-size: $font-size-12;
+    line-height: 1.5;
+  }
+
+  button {
+    flex: 0 0 auto;
+  }
+}
+
+/* 名單上還沒註冊的學生：全站徽章尺寸；不是錯誤，只是還在等學生註冊，用資訊色 */
+.unregisteredBadge {
+  @include badge-base;
+  flex: 0 0 auto;
+  padding: 2px 10px;
+  color: var(--color-info);
+  background: color-mix(in srgb, var(--color-info) 12%, transparent);
+  font-style: normal;
+}
+
+/* 班級工作頁名單：姓名和「尚未註冊」排同一行，姓名太長照樣截斷 */
+.memberNameLine {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: $spacing-8;
+
+  strong {
+    min-width: 0;
+  }
+}
+
 /* 班級工作頁：學生名單面板上方自成一列，跟名單面板同一種玻璃底（名單是空狀態時也在） */
 .instructorPanel {
   padding: 12px 20px;
@@ -510,6 +577,11 @@
 
 .studentDialogBody {
   padding: 20px 22px;
+}
+
+/* 加入學生視窗裡的「先加入名單」：跟上面的輸入框隔開 */
+.studentDialogInvite {
+  margin-top: 12px;
 }
 
 /* 課堂監看的工具列（直播示範、全班電源）：圖示＋標籤欄固定同寬，兩列的選單與按鈕從同一條線開始；

@@ -43,7 +43,14 @@ export const TeachingClassesService = {
   resourceUsage(classId) { return getResourceUsage(classId); },
   update(classId, body) { return apiPatch(`/api/v1/teaching-classes/${classId}`, body); },
   capacityPreview(classId) { return apiGet(`/api/v1/teaching-classes/${classId}/capacity-preview`); },
-  addStudents(classId, emails) { return apiPost(`/api/v1/teaching-classes/${classId}/students`, { emails }); },
+  // inviteUnregistered：找不到帳號的信箱也先加入名單（後端替它留一個待註冊的學生帳號，機器照常建，
+  // 學生之後用同一個信箱註冊就接手）。預設不帶：找不到的信箱在 not_found 退回來，讓老師先看過有沒有打錯
+  addStudents(classId, emails, { inviteUnregistered = false } = {}) {
+    return apiPost(
+      `/api/v1/teaching-classes/${classId}/students`,
+      inviteUnregistered ? { emails, invite_unregistered: true } : { emails },
+    );
+  },
   removeStudent(classId, studentId) { return apiDelete(`/api/v1/teaching-classes/${classId}/students/${studentId}`); },
   importStudents(classId, file) {
     const body = new FormData();
