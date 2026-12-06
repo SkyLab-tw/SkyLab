@@ -11,6 +11,7 @@ import MIcon from "../MIcon";
 import Avatar from "../Avatar/Avatar";
 import OctoMark from "../OctoPet/OctoMark";
 import JobsButton from "../Jobs/JobsButton";
+import FeedbackDialog from "../Feedback/FeedbackDialog";
 import ActionMenu from "../ActionMenu/ActionMenu";
 import ListboxPopover from "../ListboxPopover/ListboxPopover";
 import { canTeachUser, canViewStudentCourses, isAdminUser } from "../../utils/roles";
@@ -219,6 +220,8 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onClose }) {
   const [userOpen, setUserOpen] = useState(false);
   const langMenu = useDialogPresence(langOpen, 130);
   const userMenu = useDialogPresence(userOpen, 130);
+  /* 回報問題：每一頁都要找得到，所以入口放側欄底部（原本只在帳號設定「關於」分頁，使用者找不到） */
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const langBtnRef = useRef(null);
   const userBtnRef = useRef(null);
   const langMenuId = useId();
@@ -433,6 +436,24 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onClose }) {
 
         {/* 背景任務（全站入口，狀態由 DashboardLayout 的 JobsProvider 提供） */}
         <JobsButton collapsed={collapsed} />
+
+        {/* 回報問題：開對話框，不換頁（使用者可以留在出問題的那一頁）；手機先收起側欄抽屜 */}
+        <button
+          type="button"
+          className={`${styles.navItem} ${feedbackOpen ? styles.active : ""}`}
+          onClick={() => {
+            onClose?.();
+            setFeedbackOpen(true);
+          }}
+          title={collapsed ? t("Sidebar.reportProblem") : undefined}
+          aria-label={t("Sidebar.reportProblem")}
+          aria-haspopup="dialog"
+          data-guide="sidebar-feedback"
+        >
+          <MIcon name="feedback" size={20} />
+          {!collapsed && <span className={styles.navLabel}>{t("Sidebar.reportProblem")}</span>}
+        </button>
+        <FeedbackDialog open={feedbackOpen} onClose={() => setFeedbackOpen(false)} />
 
         {/* 語言選擇 */}
         <button

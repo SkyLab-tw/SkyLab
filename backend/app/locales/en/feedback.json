@@ -1,3 +1,7 @@
 {
-  "feedback.not_found": "Feedback not found; it may have been deleted"
+  "feedback.not_found": "Feedback not found; it may have been deleted",
+  "feedback.attachment_not_found": "Image not found; the feedback may have been deleted",
+  "feedback.too_many_images": "You can attach at most {max} images to one feedback",
+  "feedback.image_too_large": "Image is too large; each image must be {max_mb} MB or smaller",
+  "feedback.image_unsupported": "Only PNG, JPEG, WebP or GIF images can be attached"
 }

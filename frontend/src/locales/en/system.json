@@ -1020,12 +1020,17 @@
   "FeedbackPage.deleteMessage": "This cannot be undone. The sender will not be notified.",
   "FeedbackPage.loading": "Loading feedback...",
   "FeedbackPage.emptyNone": "No open feedback",
-  "FeedbackPage.emptyNoneHint": "Feedback sent from Account Settings › About will show up here.",
+  "FeedbackPage.emptyNoneHint": "Feedback sent from Report a problem in the sidebar or from Account Settings › About will show up here.",
   "FeedbackPage.emptyNoResult": "No matching feedback found",
   "FeedbackPage.paginationInfo": "{{count}} total",
   "FeedbackPage.toastResolved": "Marked as resolved",
   "FeedbackPage.toastReopened": "Reopened",
   "FeedbackPage.toastUpdateFailed": "Could not update status",
   "FeedbackPage.toastDeleted": "Feedback deleted",
-  "FeedbackPage.toastDeleteFailed": "Could not delete feedback"
+  "FeedbackPage.toastDeleteFailed": "Could not delete feedback",
+  "FeedbackPage.attachments": "Attached images",
+  "FeedbackPage.attachmentAlt": "Image {{index}}",
+  "FeedbackPage.attachmentOpen": "View full size",
+  "FeedbackPage.attachmentRetry": "Couldn't load the image. Click to retry.",
+  "FeedbackPage.attachmentNewTab": "Open in new tab"
 }

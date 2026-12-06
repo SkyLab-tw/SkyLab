@@ -104,7 +104,10 @@ _ROUTES: tuple[NavigationRoute, ...] = (
     NavigationRoute(
         path="/account",
         title="帳號設定",
-        summary="修改個人資料、密碼與兩步驟驗證，調整外觀，或在「關於」送出問題回報與建議。",
+        summary=(
+            "修改個人資料、密碼與兩步驟驗證，調整外觀，或在「關於」送出問題回報與建議"
+            "（可附截圖；每一頁的「回報問題」按鈕也能直接送，不必先到這一頁）。"
+        ),
         keywords=(
             "帳號",
             "個人設定",
@@ -112,6 +115,8 @@ _ROUTES: tuple[NavigationRoute, ...] = (
             "兩步驟驗證",
             "外觀",
             "回饋",
+            "回報問題",
+            "截圖",
             "account",
             "profile",
         ),
@@ -232,7 +237,7 @@ _ROUTES: tuple[NavigationRoute, ...] = (
     NavigationRoute(
         path="/feedback",
         title="使用者回饋",
-        summary="查看使用者從「帳號設定 › 關於」送出的問題回報與建議，標記已處理或刪除。",
+        summary="查看使用者用「回報問題」或從「帳號設定 › 關於」送出的問題回報與建議（含附圖），標記已處理或刪除。",
         keywords=("使用者回饋", "回饋", "問題回報", "建議", "意見", "feedback"),
         access="admin",
     ),

@@ -108,9 +108,12 @@ from .teaching_class import (
 )
 from .user import User, UserBase, UserRole
 from .user_feedback import (
+    USER_FEEDBACK_ATTACHMENT_MAX_BYTES,
     USER_FEEDBACK_CONTENT_MAX_LENGTH,
     USER_FEEDBACK_CONTENT_MIN_LENGTH,
+    USER_FEEDBACK_MAX_ATTACHMENTS,
     UserFeedback,
+    UserFeedbackAttachment,
     UserFeedbackCategory,
     UserFeedbackStatus,
 )
@@ -136,9 +139,12 @@ __all__ = [
     "UserGroup",
     "UserGroupMember",
     # User Feedback
+    "USER_FEEDBACK_ATTACHMENT_MAX_BYTES",
     "USER_FEEDBACK_CONTENT_MAX_LENGTH",
     "USER_FEEDBACK_CONTENT_MIN_LENGTH",
+    "USER_FEEDBACK_MAX_ATTACHMENTS",
     "UserFeedback",
+    "UserFeedbackAttachment",
     "UserFeedbackCategory",
     "UserFeedbackStatus",
     # AI API

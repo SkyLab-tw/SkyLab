@@ -12,16 +12,23 @@ from collections.abc import Iterator
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.api.deps.auth import get_current_user
 from app.api.deps.database import get_db
 from app.api.routes import feedback as feedback_routes
 from app.core.config import settings
 from app.main import app
-from app.models import User, UserFeedbackStatus, UserRole
+from app.models import User, UserFeedbackAttachment, UserFeedbackStatus, UserRole
+from app.services.system import feedback_service
 
 BASE = f"{settings.API_V1_STR}/feedback"
+
+# 只有檔頭是真的：伺服器靠檔頭認格式，後面補什麼都可以
+PNG = b"\x89PNG\r\n\x1a\n" + b"png-body"
+JPEG = b"\xff\xd8\xff\xe0" + b"jpeg-body"
+GIF = b"GIF89a" + b"gif-body"
+WEBP = b"RIFF\x10\x00\x00\x00WEBP" + b"webp-body"
 
 
 @pytest.fixture()
@@ -79,16 +86,35 @@ def _login_as(user: User) -> None:
     app.dependency_overrides[get_current_user] = lambda: user
 
 
-def _submit(client: TestClient, **overrides: object) -> dict:
-    body: dict[str, object] = {
+def _form(**overrides: str) -> dict[str, str]:
+    body = {
         "category": "bug",
         "content": "按了建立機器之後畫面沒反應",
         "app_version": "1.2.3",
     }
     body.update(overrides)
-    response = client.post(f"{BASE}/", json=body)
+    return body
+
+
+def _files(*images: bytes) -> list[tuple[str, tuple[str, bytes, str]]]:
+    """multipart 的檔案欄位：同名的 images 重複出現，一張一個；一律自稱 image/png"""
+    return [
+        ("images", (f"shot-{index}.png", data, "image/png"))
+        for index, data in enumerate(images)
+    ]
+
+
+def _submit(client: TestClient, *images: bytes, **overrides: str) -> dict:
+    response = client.post(
+        f"{BASE}/", data=_form(**overrides), files=_files(*images) or None
+    )
     assert response.status_code == 201, response.text
     return response.json()
+
+
+def _stored_attachments(session: Session) -> list[UserFeedbackAttachment]:
+    session.expire_all()
+    return list(session.exec(select(UserFeedbackAttachment)).all())
 
 
 def test_student_can_submit_and_response_carries_sender(
@@ -120,17 +146,31 @@ def test_submit_rejects_invalid_content(
     _login_as(student)
 
     response = api_client.post(
-        f"{BASE}/", json={"category": "suggestion", "content": content}
+        f"{BASE}/", data={"category": "suggestion", "content": content}
     )
 
     assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "content"]
 
 
 def test_submit_rejects_unknown_category(api_client: TestClient, student: User) -> None:
     _login_as(student)
 
     response = api_client.post(
-        f"{BASE}/", json={"category": "praise", "content": "做得很好，繼續加油"}
+        f"{BASE}/", data={"category": "praise", "content": "做得很好，繼續加油"}
+    )
+
+    assert response.status_code == 422
+
+
+def test_submit_is_multipart_and_json_bodies_are_rejected(
+    api_client: TestClient, student: User
+) -> None:
+    """附圖之後整支端點改收 multipart；舊的 JSON body 不再接受"""
+    _login_as(student)
+
+    response = api_client.post(
+        f"{BASE}/", json={"category": "bug", "content": "按鈕按了沒有反應"}
     )
 
     assert response.status_code == 422
@@ -226,3 +266,160 @@ def test_admin_deletes_feedback(
         ).status_code
         == 404
     )
+
+
+def test_submit_without_images_has_no_attachments(
+    api_client: TestClient, student: User, session: Session
+) -> None:
+    _login_as(student)
+
+    created = _submit(api_client)
+
+    assert created["attachments"] == []
+    assert _stored_attachments(session) == []
+
+
+def test_submit_stores_images_in_order_with_sniffed_types(
+    api_client: TestClient, student: User, admin: User, session: Session
+) -> None:
+    _login_as(student)
+
+    # 上傳端一律自稱 image/png；類型要以檔頭為準
+    created = _submit(api_client, JPEG, PNG, WEBP)
+
+    assert [a["content_type"] for a in created["attachments"]] == [
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+    ]
+    stored = sorted(_stored_attachments(session), key=lambda a: a.position)
+    assert [a.position for a in stored] == [0, 1, 2]
+    assert [a.data for a in stored] == [JPEG, PNG, WEBP]
+    assert [str(a.id) for a in stored] == [a["id"] for a in created["attachments"]]
+
+    # 管理員清單帶同一份附圖清單（只有 id 與類型，沒有圖片內容）
+    _login_as(admin)
+    listed = api_client.get(f"{BASE}/").json()["data"][0]
+    assert listed["attachments"] == created["attachments"]
+
+
+def test_admin_downloads_attachment_and_student_cannot(
+    api_client: TestClient, student: User, admin: User
+) -> None:
+    _login_as(student)
+    created = _submit(api_client, GIF)
+    url = f"{BASE}/{created['id']}/attachments/{created['attachments'][0]['id']}"
+
+    assert api_client.get(url).status_code == 403
+
+    _login_as(admin)
+    response = api_client.get(url)
+    assert response.status_code == 200
+    assert response.content == GIF
+    assert response.headers["content-type"] == "image/gif"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["content-disposition"].endswith('.gif"')
+
+
+def test_attachment_url_must_match_its_feedback(
+    api_client: TestClient, student: User, admin: User
+) -> None:
+    _login_as(student)
+    with_image = _submit(api_client, PNG)
+    other = _submit(api_client)
+    attachment_id = with_image["attachments"][0]["id"]
+
+    _login_as(admin)
+    # 拿別則回饋的 id 配這張圖：對不上就是 404
+    mismatched = api_client.get(f"{BASE}/{other['id']}/attachments/{attachment_id}")
+    assert mismatched.status_code == 404
+    missing = api_client.get(f"{BASE}/{with_image['id']}/attachments/{uuid.uuid4()}")
+    assert missing.status_code == 404
+
+
+def test_submit_rejects_more_than_three_images(
+    api_client: TestClient, student: User, admin: User, session: Session
+) -> None:
+    _login_as(student)
+
+    response = api_client.post(
+        f"{BASE}/", data=_form(), files=_files(PNG, PNG, PNG, PNG)
+    )
+
+    assert response.status_code == 400
+    assert "3" in response.json()["detail"]
+    # 整則退回：回饋本身也沒有存
+    assert _stored_attachments(session) == []
+    _login_as(admin)
+    assert api_client.get(f"{BASE}/").json()["count"] == 0
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"just some text, not an image",
+        b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+        b"",
+    ],
+    ids=["text", "svg", "empty"],
+)
+def test_submit_rejects_files_that_are_not_images(
+    api_client: TestClient, student: User, session: Session, payload: bytes
+) -> None:
+    _login_as(student)
+
+    # 自稱 image/png 也沒用；一張不合就整則退回，連合格的那張也不存
+    response = api_client.post(f"{BASE}/", data=_form(), files=_files(PNG, payload))
+
+    assert response.status_code == 400
+    assert _stored_attachments(session) == []
+
+
+def test_submit_rejects_oversized_image(
+    api_client: TestClient,
+    student: User,
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(feedback_service, "USER_FEEDBACK_ATTACHMENT_MAX_BYTES", 64)
+    _login_as(student)
+
+    at_limit = PNG + b"x" * (64 - len(PNG))
+    assert _submit(api_client, at_limit)["attachments"]
+
+    response = api_client.post(f"{BASE}/", data=_form(), files=_files(at_limit + b"x"))
+    assert response.status_code == 400
+    assert len(_stored_attachments(session)) == 1
+
+
+def test_deleting_feedback_removes_its_attachments(
+    api_client: TestClient, student: User, admin: User, session: Session
+) -> None:
+    _login_as(student)
+    doomed = _submit(api_client, PNG, JPEG)
+    kept = _submit(api_client, GIF)
+
+    _login_as(admin)
+    assert api_client.delete(f"{BASE}/{doomed['id']}").status_code == 204
+
+    remaining = _stored_attachments(session)
+    assert [str(a.feedback_id) for a in remaining] == [kept["id"]]
+    gone = api_client.get(
+        f"{BASE}/{doomed['id']}/attachments/{doomed['attachments'][0]['id']}"
+    )
+    assert gone.status_code == 404
+
+
+def test_status_change_keeps_attachments_in_response(
+    api_client: TestClient, student: User, admin: User
+) -> None:
+    _login_as(student)
+    created = _submit(api_client, PNG)
+
+    _login_as(admin)
+    resolved = api_client.patch(
+        f"{BASE}/{created['id']}", json={"status": "resolved"}
+    ).json()
+
+    assert resolved["attachments"] == created["attachments"]

@@ -1006,12 +1006,17 @@
   "FeedbackPage.deleteMessage": "削除すると元に戻せません。送信者には通知されません。",
   "FeedbackPage.loading": "フィードバックを読み込み中...",
   "FeedbackPage.emptyNone": "未対応のフィードバックはありません",
-  "FeedbackPage.emptyNoneHint": "「アカウント設定 › SkyLab について」から送信されたフィードバックがここに表示されます。",
+  "FeedbackPage.emptyNoneHint": "サイドバーの「問題を報告」または「アカウント設定 › SkyLab について」から送信されたフィードバックがここに表示されます。",
   "FeedbackPage.emptyNoResult": "該当するフィードバックが見つかりません",
   "FeedbackPage.paginationInfo": "全 {{count}} 件",
   "FeedbackPage.toastResolved": "対応済みにしました",
   "FeedbackPage.toastReopened": "未対応に戻しました",
   "FeedbackPage.toastUpdateFailed": "状態を更新できませんでした",
   "FeedbackPage.toastDeleted": "フィードバックを削除しました",
-  "FeedbackPage.toastDeleteFailed": "削除できませんでした"
+  "FeedbackPage.toastDeleteFailed": "削除できませんでした",
+  "FeedbackPage.attachments": "添付画像",
+  "FeedbackPage.attachmentAlt": "添付画像 {{index}}",
+  "FeedbackPage.attachmentOpen": "原寸で表示",
+  "FeedbackPage.attachmentRetry": "画像を読み込めませんでした。クリックで再試行",
+  "FeedbackPage.attachmentNewTab": "新しいタブで開く"
 }

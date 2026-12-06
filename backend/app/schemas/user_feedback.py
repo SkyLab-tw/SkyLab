@@ -16,7 +16,7 @@ from app.models.user_feedback import (
 
 
 class UserFeedbackCreate(BaseModel):
-    """送出回饋（任何登入者）"""
+    """送出回饋（任何登入者）的文字欄位；附圖另外以 multipart 的檔案欄位送"""
 
     category: UserFeedbackCategory
     content: str = Field(
@@ -47,6 +47,13 @@ class UserFeedbackStatusUpdate(BaseModel):
 # ===== Response Schemas =====
 
 
+class UserFeedbackAttachmentPublic(BaseModel):
+    """附圖的識別資料；圖片內容從 ``GET /feedback/{id}/attachments/{attachment_id}`` 取"""
+
+    id: uuid.UUID
+    content_type: str
+
+
 class UserFeedbackPublic(BaseModel):
     """回饋內容與送出者（送出者帳號已刪時 user_* 為空）"""
 
@@ -56,6 +63,8 @@ class UserFeedbackPublic(BaseModel):
     user_full_name: str | None = None
     category: UserFeedbackCategory
     content: str
+    # 依送出時的順序
+    attachments: list[UserFeedbackAttachmentPublic] = []
     app_version: str | None = None
     status: UserFeedbackStatus
     resolved_by_id: uuid.UUID | None = None
