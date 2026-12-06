@@ -163,6 +163,7 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
     const ok = await confirm({
       title: t("WireGuardConfigDialog.removeTitle"),
       message: t("WireGuardConfigDialog.removeMessage"),
+      confirmText: t("WireGuardConfigDialog.remove"),
       danger: true,
     });
     if (!ok) return;

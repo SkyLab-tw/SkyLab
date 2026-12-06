@@ -303,7 +303,10 @@ describe("已經有設定檔", () => {
 
     await click(K("remove"));
 
-    expect(confirmApi).toHaveBeenCalledWith(expect.objectContaining({ danger: true }));
+    // 確認鈕寫出動作本身（「移除設定檔」），不是通用的「確定」
+    expect(confirmApi).toHaveBeenCalledWith(
+      expect.objectContaining({ danger: true, confirmText: "WireGuardConfigDialog.remove" }),
+    );
     expect(service.removeManualConfig).not.toHaveBeenCalled();
   });
 
