@@ -16,7 +16,7 @@ Class and course machines are assigned by your teacher; you do not request them 
 
 - Check your remaining quota on [My Resources](/manual/my-resources). The form will not let you ask for more than what is left, and the number of machines includes requests still waiting for review. Administrators have no quota.
 - Have a short reason ready (at least 10 characters) that tells the reviewer what the machine is for.
-- If you are unsure what to ask for, open the AI assistant at the bottom right and describe your goal. It can fill the form for you; you still review every field and enter the username and password yourself.
+- If you are unsure what to ask for, open the AI assistant at the bottom right and describe your goal (up to 100 characters per message). It can fill the form for you; you still review every field and enter the username and password yourself.
 
 ## Step by step
 
