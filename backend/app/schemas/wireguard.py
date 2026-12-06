@@ -1,5 +1,6 @@
 """Desktop WireGuard control-plane schemas."""
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -42,11 +43,39 @@ class WireGuardDisconnectResponse(BaseModel):
     disconnected: bool
 
 
+class WireGuardManualConfigRequest(BaseModel):
+    """The key pair is generated on the user's side; only the public key is sent."""
+
+    public_key: str = Field(min_length=44, max_length=44)
+
+
+class WireGuardManualConfigStatus(BaseModel):
+    """The user's manually imported config: whether it exists and is usable now."""
+
+    configured: bool
+    active: bool = False
+    interface_address: str | None = None
+    expires_at: datetime | None = None
+    last_connected_at: datetime | None = None
+    # How long one activation lasts, so the page can say it before the user asks.
+    session_ttl_seconds: int
+    connections: list[WireGuardConnectionTarget] = Field(default_factory=list)
+
+
+class WireGuardManualConfigResponse(WireGuardConnectResponse):
+    """Everything a ``.conf`` file needs except the private key."""
+
+    expires_at: datetime
+
+
 __all__ = [
     "WireGuardConnectRequest",
     "WireGuardConnectResponse",
     "WireGuardConnectionTarget",
     "WireGuardDisconnectRequest",
     "WireGuardDisconnectResponse",
+    "WireGuardManualConfigRequest",
+    "WireGuardManualConfigResponse",
+    "WireGuardManualConfigStatus",
     "WireGuardRefreshRequest",
 ]

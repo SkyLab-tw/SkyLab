@@ -375,8 +375,8 @@ export function apiPatch(path, body) {
 }
 
 /** DELETE（無 body） */
-export function apiDelete(path) {
-  return request(path, { method: "DELETE" });
+export function apiDelete(path, options = {}) {
+  return request(path, { method: "DELETE", timeoutMs: options.timeoutMs });
 }
 
 /** DELETE（帶 JSON body，用於需要傳送條件的刪除） */

@@ -47,6 +47,7 @@
   "wireguard.syncPeerFailed": "Gateway VM 上で WireGuard ピアを同期できませんでした",
   "wireguard.revokePeerFailed": "Gateway VM 上で WireGuard ピアを削除できませんでした",
   "wireguard.inspectStateFailed": "Gateway VM 上の WireGuard の状態を確認できませんでした",
+  "wireguard.manualConfigNotFound": "WireGuard の設定ファイルはまだ作成されていません",
 
   "ipManagement.gatewayIpLabel": "ゲートウェイ IP",
   "ipManagement.gatewayVmIpLabel": "Gateway VM IP",

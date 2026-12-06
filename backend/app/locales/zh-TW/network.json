@@ -47,6 +47,7 @@
   "wireguard.syncPeerFailed": "無法在 Gateway VM 上同步 WireGuard peer",
   "wireguard.revokePeerFailed": "無法在 Gateway VM 上撤銷 WireGuard peer",
   "wireguard.inspectStateFailed": "無法在 Gateway VM 上檢查 WireGuard 狀態",
+  "wireguard.manualConfigNotFound": "還沒有產生 WireGuard 設定檔",
 
   "ipManagement.gatewayIpLabel": "閘道 IP",
   "ipManagement.gatewayVmIpLabel": "Gateway VM IP",

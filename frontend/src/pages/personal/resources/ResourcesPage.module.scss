@@ -18,7 +18,8 @@
   display: flex;
   align-items: center;
   gap: $spacing-8;
-  flex-shrink: 0;
+  /* 三顆按鈕在手機寬度排不下一列：換行，不要撐出畫面外 */
+  flex-wrap: wrap;
 }
 
 /* ── Buttons ── */
