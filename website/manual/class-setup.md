@@ -30,12 +30,13 @@ Class setup is a five-step wizard that creates a class: its fixed weekly schedul
 
 1. Enter the **Class name** (required).
 2. Enter the **Class location**; it is shown on students' daily schedule.
-3. Set the **Start date** and **End date**, the **Weekly class day** and the **Class time** (start and end).
-4. Expand **Advanced settings** if needed:
+3. Set the **Start date** and **End date**.
+4. Under **Weekly time slots**, choose the day of the week and the start and end time of the class. If the class meets more than once a week, click **Add time slot** for each further meeting and set its day and time; the **×** at the end of a row removes that time slot. The line under the rows shows how many sessions the schedule gives in the course period (for example **27 sessions in this period**), or the reason the schedule cannot be saved yet.
+5. Expand **Advanced settings** if needed:
    - **Term** — filled in from the start date (for example `115-1`). Left blank, it is saved as **Unspecified**.
    - **Boot lead time** — how early machines start before class: **On time**, 5, 10, 15 or 30 minutes.
    - **Shutdown after class** — when machines shut down: **At class end**, or 10, 30 or 60 minutes after.
-5. Click **Save and continue**. The class is created as a draft, and one session per week between the start and end dates is generated from the schedule.
+6. Click **Save and continue**. The class is created as a draft, and the sessions are generated from the schedule: one for each time slot in every week between the start and end dates.
 
 ![Step 1: Class and schedule (numbers match the steps above)](/manual-shots/en/class-setup/s02.webp)
 
@@ -72,7 +73,7 @@ When no environment has been published at all, the page shows **No published cla
 
 ### Step 4: Weekly tasks
 
-1. Each row is one week, with its number and date taken from the schedule. Type a topic or checkpoint for the weeks you want; the header shows **N/M weeks configured**.
+1. Each row is one session, with its week number and date taken from the schedule. In a class that meets more than once a week, the row also names the day (for example **Week 3 · Tue**), and the time as well when two time slots fall on the same day. Type a topic or checkpoint for the sessions you want; the header shows **N/M weeks configured**, or **N/M sessions configured** for a class that meets more than once a week.
 2. Leave **Publish weeks that have a topic** ticked to make those weeks visible to students right away. Untick it to keep them as drafts; you can publish them one by one later in the class's **Weekly Content**.
 3. Click **Save and continue**. This step is optional, and course files can be added later in the class.
 
@@ -105,9 +106,8 @@ While you are on this page, the **AI Assistant** knows which step you are on, wh
 | --- | --- | --- |
 | Class name | Name of the class | Required, up to 255 characters |
 | Class location | Room shown on students' daily schedule | Optional, up to 255 characters |
-| Start date / End date | Course period | End not before start; at most 104 weeks; the end date plus the class end time must not already have passed (such a class would be archived as soon as it is created) |
-| Weekly class day | Day of the weekly session | Monday to Sunday; the course period must contain at least one such day, otherwise no session can be scheduled (for example a period of only Saturday to Sunday with Monday chosen) |
-| Class time | Start and end time | End must be after start; default 13:10–16:00 |
+| Start date / End date | Course period | End not before start; at most 104 weeks; the end date at the latest class end time must not already have passed (such a class would be archived as soon as it is created) |
+| Weekly time slots | When the class meets each week: one row per meeting, with its day, start time and end time | 1 to 7 time slots; each must end after it starts; two time slots on the same day cannot overlap; the course period must contain at least one class day, otherwise no session can be scheduled (for example a period of only Saturday to Sunday with a Monday time slot); a new class starts with one time slot, Monday 13:10–16:00 |
 | Term | Academic term | Up to 80 characters; default from the start date |
 | Boot lead time | Minutes machines start before class | **On time**, 5, 10, 15, 30; default 10 |
 | Shutdown after class | Minutes machines run after class | **At class end**, 10, 30, 60; default 30 |
@@ -129,6 +129,8 @@ While you are on this page, the **AI Assistant** knows which step you are on, wh
 - Submitting for provisioning locks the roster, and a misspelled email takes up a set of machines nobody uses: look through the students marked **Not registered** once more before you submit.
 - The teacher's set is built for the teacher who owns the class: when an administrator sets up a class for another teacher, that teacher gets the machines, not the administrator. It does not count as a student, but it is included in the estimated machines and in the capacity check.
 - A new class starts on the coming Monday and runs for four months by default; change the dates as needed.
+- Week 1 is the calendar week (Monday to Sunday) of the first session. Sessions in the same calendar week share a week number, so a class that meets on Tuesday and Thursday has two sessions in each week, each with its own topic, files, publishing status and AI Check.
+- Coming back to step 1 and changing the dates or the time slots regenerates the sessions. Changing the day or time of a time slot keeps the content of its sessions and only moves their dates; a new time slot adds empty sessions. Sessions that no longer fit (a removed time slot, a shorter period) are deleted when they are still empty; when any of them already has a topic, files, a published status or an AI Check, the change is refused and the dates of those sessions are listed.
 - Submitting locks the students, the environment and the schedule. After that, opening the class's setup address takes you to the class workspace instead.
 - If the class cannot be opened (someone else's class, deleted, or a network error), you see **Can't open this class** with **Retry** or a way back to class management.
 

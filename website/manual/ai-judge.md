@@ -11,7 +11,7 @@ AI Check helps a teacher check assignments on every student's class machines: yo
 ## Before you start
 
 - The class must be **active**: it passed review and every student's machines are built. Before that, the tab shows a locked notice.
-- The class needs weeks. They come from the schedule; topics and publishing are set in the class's **Weekly Content** tab (see [Class workspace](/manual/class-workspace)).
+- The class needs weeks. They come from the schedule; topics and publishing are set in the class's **Weekly Content** tab (see [Class workspace](/manual/class-workspace)). In a class that meets more than once a week, every session is listed on its own with the day next to the week number (for example **Week 3 · Tue**) and has its own check; wherever this page says "week", it means one such session.
 - To **run** checks, the week must be **published** in **Weekly Content**, and the student machines must be powered on.
 - Checks run over SSH on the student machines. If a machine cannot be reached, or lacks Python or the `timeout` utility, the result shows an execution error instead of a grade.
 

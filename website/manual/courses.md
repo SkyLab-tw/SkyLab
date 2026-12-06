@@ -35,7 +35,7 @@ If you see **No courses yet**, none of your classes has published any week's con
 
 The course page has two columns.
 
-1. **Tasks your teacher has published** (left) lists every week of the course your teacher has published and every task published up to today, oldest first. Each row shows the week number, title, date, the number of check items and, when present, a **Teacher replied** badge.
+1. **Tasks your teacher has published** (left) lists every week of the course your teacher has published and every task published up to today, oldest first. Each row shows the week number, title, date, the number of check items and, when present, a **Teacher replied** badge. When the class meets more than once a week, every session has its own row and the day is shown next to the week number (for example **Week 3 · Tue**).
 2. **This week** (right) shows the current week (the last week whose session date is today or earlier; before the term starts, the first week):
    - The class time, teacher and location.
    - **N / M checks passed**, or **No checks this week**.

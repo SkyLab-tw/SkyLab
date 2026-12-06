@@ -45,10 +45,17 @@ export default {
       await s.fill(field(s, "Class location", "上課地點").locator("input"), s.t("Information Building B306", "資訊大樓 B306"));
       await s.fill(field(s, "Start date", "開始日期").locator("input"), "2026-10-13");
       await s.fill(field(s, "End date", "結束日期").locator("input"), "2027-01-12");
-      await field(s, "Weekly class day", "每週上課").locator("select").selectOption("1");
-      const times = field(s, "Class time", "上課時間").locator("input");
-      await s.fill(times.nth(0), "09:10");
-      await s.fill(times.nth(1), "12:00");
+      // A class that meets twice a week: Tuesday morning and Thursday afternoon, one row per weekly time slot.
+      const slots = s.page.locator('[data-guide="class-schedule-slots"]');
+      const setSlot = async (n, weekday, start, end) => {
+        const row = slots.locator("[data-slot-row]").nth(n);
+        await row.locator("select").selectOption(weekday);
+        await s.fill(row.locator('input[type="time"]').nth(0), start);
+        await s.fill(row.locator('input[type="time"]').nth(1), end);
+      };
+      await setSlot(0, "1", "09:10", "12:00");
+      await s.click(slots.getByRole("button", { name: s.t("Add time slot", "新增時段") }), { wait: 200 });
+      await setSlot(1, "3", "13:10", "15:00");
       // Advanced settings is the shared Disclosure: a button with aria-expanded, not a <summary>.
       await s.click(s.page.locator('[data-guide="class-setup-advanced"] > button[aria-expanded]'), { wait: 500 });
       await field(s, "Boot lead time", "提前開機").locator("select").selectOption("15");
@@ -56,9 +63,10 @@ export default {
       const crop = MAIN;
       await s.shot(1, field(s, "Class name", "班級名稱").locator("input"), { crop });
       await s.shot(2, field(s, "Class location", "上課地點").locator("input"), { crop });
-      await s.shot(3, [field(s, "Start date", "開始日期"), field(s, "End date", "結束日期"), field(s, "Weekly class day", "每週上課"), field(s, "Class time", "上課時間")], { crop });
-      await s.shot(4, s.page.locator('[data-guide="class-setup-advanced"]'), { crop });
-      await s.shot(5, s.page.locator('[data-guide="class-setup-next"]'), { crop });
+      await s.shot(3, [field(s, "Start date", "開始日期"), field(s, "End date", "結束日期")], { crop });
+      await s.shot(4, slots, { crop });
+      await s.shot(5, s.page.locator('[data-guide="class-setup-advanced"]'), { crop });
+      await s.shot(6, s.page.locator('[data-guide="class-setup-next"]'), { crop });
     },
     // s03 Step 2: Student list
     async (s) => {

@@ -8,7 +8,7 @@ The class workspace is where a teacher runs one class from set-up to the last se
 - **Administrators** can open any class.
 - Students cannot open this page; they see the published weeks of their classes on their own course page.
 
-The page header shows the term and location, the class name, and a line with the number of students, the number of sessions and the weekly class time. The tabs under the header depend on the class status:
+The page header shows the term and location, the class name, and a line with the number of students, the number of sessions and the weekly time slots (every one of them, for a class that meets more than once a week). The tabs under the header depend on the class status:
 
 | Class status | Tabs |
 | --- | --- |
@@ -37,7 +37,7 @@ When the window is too narrow for the whole tab bar of an active class, the tabs
    - **Some machines or network settings failed** — see [Recover from a partly failed build](#recover-from-a-partly-failed-build).
    - **Class is ready** — the class is active.
    - **Class has ended** — the class is archived.
-3. The **This week's class** (or **Next class**, **Current week**, **Last week**) card shows the week number, topic, date and file count. **View all weeks** opens **Weekly Content**.
+3. The **This week's class** (or **Next class**, **Current week**, **Last week**) card shows the week number (with the day, for a class that meets more than once a week), topic, date and file count. **View all weeks** opens **Weekly Content**.
 4. The machine row shows either how many machines will be provisioned (before submission) or how many are ready (after). Click it to open **Teaching Environment**.
 5. Expand **Class info** to see the **Course period**, the **Boot lead time** before class and the **Shutdown after class** grace period.
 
@@ -48,7 +48,7 @@ When the window is too narrow for the whole tab bar of an active class, the tabs
 Available only while the class is still being set up (before you submit for provisioning).
 
 1. Click the **⋯** button at the top right and choose **Edit class & schedule**.
-2. Change the class information (**Class name**, **Term**, **Class location**, **Start date**, **End date**) or the **Fixed class schedule** (**Weekly class day**, **Class time**, **Boot lead time**, **Shutdown after class**).
+2. Change the class information (**Class name**, **Term**, **Class location**, **Start date**, **End date**) or the **Fixed class schedule** (**Weekly time slots**, **Boot lead time**, **Shutdown after class**). Each row under **Weekly time slots** is one weekly meeting with its day, start time and end time: **Add time slot** adds a row, and the **×** at the end of a row removes it.
 3. Click **Save changes**.
 
 ![Edit the class and schedule (numbers match the steps above)](/manual-shots/en/class-workspace/s02.webp)
@@ -135,7 +135,7 @@ When the status card says **Some machines or network settings failed**:
 
 ### Edit weekly content
 
-1. Open **Weekly Content**. Every class session from the schedule is one row; the top right shows how many weeks students can currently see.
+1. Open **Weekly Content**. Every class session from the schedule is one row. A class that meets more than once a week has a row for each session, labelled with its week and day (for example **Week 3 · Tue**). The top right shows how many of the rows students can currently see.
 2. Type the **Topic / task** for the week. This is the title students see on the course page.
 3. Drag files into **Task files** or click to choose them. Each file is saved to the server as soon as its upload finishes. Click **×** next to a file name to delete it immediately.
 4. Switch the week between **Draft** and **Publish**. Students only see a published week's topic and files; once you publish and save, students on the roster see it right away, without waiting for the machines to be built and whatever the class date is. If the topic is empty when you click **Publish**, the topic field is highlighted and you are asked to add one first.
@@ -218,6 +218,9 @@ After archiving, the **⋯** menu disappears and the schedule, roster and machin
 - A student marked **Not registered** still gets machines; the mark disappears once they finish registering with the same email. The roster cannot be changed after you submit for provisioning, so check those emails for typos first.
 - **Edit class & schedule** is only in the menu before you submit for provisioning; **Extend** and **Archive and reclaim** are available until the class is archived.
 - The course period (start to end, including extensions) can be at most 104 weeks.
+- A class has 1 to 7 weekly time slots; two time slots on the same day cannot overlap, and the course period must contain at least one class day.
+- Week 1 is the calendar week (Monday to Sunday) of the first session. In a class that meets more than once a week, the sessions of one calendar week share a week number, and each has its own topic, files, publishing status and AI Check.
+- Changing the dates or the time slots in **Edit class & schedule** regenerates the sessions. Changing the day or time of a time slot keeps the content of its sessions and only moves their dates; a new time slot adds empty sessions. Sessions that no longer fit (a removed time slot, a shorter period) are deleted when they are still empty; when any of them already has a topic, files, a published status or an AI Check, the change is refused and the dates of those sessions are listed.
 - **Class Monitoring** and **AI Check** open only after the class passes review and every student's machines are built.
 - **Start all** and **Shut down all** work only while the class is active. Machines started outside class time shut down automatically when the practice time is up.
 - While a class is waiting for review or provisioning, the page refreshes itself every few seconds.

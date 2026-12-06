@@ -67,6 +67,8 @@ function weeks(m) {
   };
   return WEEK_DATES.map((date, i) => ({
     id: `wk-${i + 1}`, teaching_class_id: CLASS, teaching_class_name: classes(m)[0].title, week_number: i + 1, session_date: date, title: titles[i],
+    // The class meets once a week (Monday 09:10–12:00, as in schedule() above), so the week number alone names each meeting.
+    weekday: 0, start_time: "09:10:00", end_time: "12:00:00", label_detail: "week",
     files: i === 4
       ? [{ id: "f-51", filename: "week05-nginx-ufw.pdf", media_type: "application/pdf" }, { id: "f-52", filename: "nginx-lab-handout.pdf", media_type: "application/pdf" }]
       : [{ id: `f-${i + 1}1`, filename: `week0${i + 1}-slides.pdf`, media_type: "application/pdf" }],

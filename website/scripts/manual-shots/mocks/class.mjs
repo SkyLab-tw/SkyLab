@@ -152,12 +152,35 @@ function baseClasses() {
 const addDays = (date, n) => new Date(Date.parse(date + "T00:00:00Z") + n * D).toISOString().slice(0, 10);
 const weekdayOf = (date) => (new Date(date + "T00:00:00Z").getUTCDay() + 6) % 7; // 0 = Monday
 
-function sessionDates(c) {
-  let first = c.startDate;
-  while (weekdayOf(first) !== c.weekday) first = addDays(first, 1);
+// A class's weekly time slots. Most demo classes meet once a week (c.weekday / c.start / c.end);
+// c.slots lists several ({ weekday, start, end }) for a class that meets more than once.
+function slotsOf(c) {
+  return (c.slots ?? [{ weekday: c.weekday, start: c.start, end: c.end }])
+    .map((s, i) => ({ id: s.id ?? `slot-${c.id.slice(-2)}-${i + 1}`, weekday: s.weekday, start: s.start, end: s.end }))
+    .sort((a, b) => a.weekday - b.weekday || a.start.localeCompare(b.start));
+}
+const slotPublic = (s) => ({ id: s.id, weekday: s.weekday, start_time: `${s.start}:00`, end_time: `${s.end}:00` });
+
+// Same rule as the backend (class_schedule.meeting_label_detail): the week number alone names a meeting
+// when the class meets once a week; several slots add the weekday, two slots on one day add the time.
+function labelDetail(slots, slot) {
+  if (slots.length <= 1) return "week";
+  return slots.some((other) => other !== slot && other.weekday === slot.weekday) ? "weekday_time" : "weekday";
+}
+
+// One entry per meeting, in class order. Week 1 is the calendar week (Monday to Sunday) of the first meeting.
+function meetings(c) {
+  const slots = slotsOf(c);
   const out = [];
-  for (let d = first; d <= c.endDate && out.length < 104; d = addDays(d, 7)) out.push(d);
-  return out;
+  for (let d = c.startDate; d <= c.endDate; d = addDays(d, 1)) {
+    for (const slot of slots) if (weekdayOf(d) === slot.weekday) out.push({ date: d, slot });
+  }
+  if (!out.length) return out;
+  const monday = (date) => addDays(date, -weekdayOf(date));
+  const first = Date.parse(monday(out[0].date));
+  return out
+    .map((x) => ({ ...x, week: Math.round((Date.parse(monday(x.date)) - first) / (7 * D)) + 1, detail: labelDetail(slots, x.slot) }))
+    .filter((x) => x.week <= 104);
 }
 
 export function installClasses(m, opts = {}) {
@@ -203,11 +226,12 @@ export function installClasses(m, opts = {}) {
       }),
     }));
     const ready = members.reduce((a, s) => a + s.machines.filter((x) => x.status === "completed").length, 0) + (c.teacher && ["active", "archived"].includes(c.status) ? nodes.length : 0);
-    const dates = sessionDates(c);
-    const weeks = dates.map((date, k) => {
+    // c.weeks is keyed by the meeting's position (1-based); for a once-a-week class that is the week number.
+    const weeks = meetings(c).map(({ date, slot, week, detail }, k) => {
       const w = c.weeks[k + 1] || {};
       return {
-        id: `wk-${c.id.slice(-2)}-${k + 1}`, week_number: k + 1, session_date: date,
+        id: `wk-${c.id.slice(-2)}-${k + 1}`, week_number: week, session_date: date,
+        weekday: slot.weekday, start_time: `${slot.start}:00`, end_time: `${slot.end}:00`, label_detail: detail,
         title: Array.isArray(w.title) ? L(w.title) : w.title || "", status: w.status || "draft", target_node_key: null,
         files: (w.files || []).map((f, i) => (typeof f === "string" ? { id: `f-${c.id.slice(-2)}-${k + 1}-${i}`, filename: f, size_bytes: 482113 + i * 9000 } : f)),
       };
@@ -221,7 +245,7 @@ export function installClasses(m, opts = {}) {
     });
     return {
       id: c.id, name: L(c.name), term: c.term, location: c.location ? L(c.location) : null, status: c.status, timezone: "Asia/Taipei",
-      start_date: c.startDate, end_date: c.endDate, weekday: c.weekday, start_time: `${c.start}:00`, end_time: `${c.end}:00`,
+      start_date: c.startDate, end_date: c.endDate, schedule_slots: slotsOf(c).map(slotPublic),
       boot_lead_minutes: c.boot, shutdown_grace_minutes: c.grace,
       course_version_id: env ? env.version_id : null,
       course_environment: env ? { id: env.id, version_id: env.version_id, name: env.name, version: env.version, status: "published" } : null,
@@ -237,6 +261,8 @@ export function installClasses(m, opts = {}) {
     };
   }
   st.classObj = (key) => classObj(st.classes[key]);
+  // Request body slots ({ id?, weekday, start_time, end_time }) -> the demo's own shape; kept slots keep their id.
+  const slotsIn = (slots) => (slots || []).map((s) => ({ id: s.id ?? `slot-n${(st.slotSeq = (st.slotSeq || 0) + 1)}`, weekday: s.weekday, start: String(s.start_time).slice(0, 5), end: String(s.end_time).slice(0, 5) }));
 
   const P = "^/api/v1/teaching-classes/([^/]+)";
   const R = (s) => new RegExp(P + s + "$");
@@ -279,7 +305,7 @@ export function installClasses(m, opts = {}) {
     ["GET", /^\/api\/v1\/teaching-classes\/?$/, () => Object.values(st.classes).filter((c) => !c.hidden).map(classObj)],
     ["POST", /^\/api\/v1\/teaching-classes\/?$/, ({ body }) => {
       const c = { id: CID(30), name: [body.name, body.name], term: body.term, location: body.location ? [body.location, body.location] : null, status: "planning",
-        weekday: body.weekday, start: String(body.start_time).slice(0, 5), end: String(body.end_time).slice(0, 5), startDate: body.start_date, endDate: body.end_date,
+        slots: slotsIn(body.slots), startDate: body.start_date, endDate: body.end_date,
         boot: body.boot_lead_minutes, grace: body.shutdown_grace_minutes, env: null, students: 0, prefix: "115570", vmBase: 38100, teacher: true, weeks: {}, created: iso(NOW) };
       st.classes.created = c;
       return { __status: 201, __body: classObj(c) };
@@ -289,8 +315,7 @@ export function installClasses(m, opts = {}) {
       if (b.name) c.name = [b.name, b.name];
       if (b.location !== undefined) c.location = b.location ? [b.location, b.location] : null;
       Object.assign(c, {
-        term: b.term ?? c.term, weekday: b.weekday ?? c.weekday, startDate: b.start_date ?? c.startDate, endDate: b.end_date ?? c.endDate,
-        start: b.start_time ? String(b.start_time).slice(0, 5) : c.start, end: b.end_time ? String(b.end_time).slice(0, 5) : c.end,
+        term: b.term ?? c.term, slots: b.slots ? slotsIn(b.slots) : c.slots, startDate: b.start_date ?? c.startDate, endDate: b.end_date ?? c.endDate,
         boot: b.boot_lead_minutes ?? c.boot, grace: b.shutdown_grace_minutes ?? c.grace,
       });
       return classObj(c);
@@ -341,7 +366,8 @@ export function installClasses(m, opts = {}) {
       c.weeks = {};
       for (const w of Array.isArray(b) ? b : []) {
         const prev = classObj(c);
-        c.weeks[w.week_number] = { title: w.title, status: w.status, files: (w.files || []).map((f) => ({ id: f.id || f.file_id, filename: f.filename || f.name || "file" })) };
+        // Meetings are addressed by id (wk-<class>-<position>), not by week number: a week can hold several.
+        c.weeks[Number(String(w.id).split("-").pop())] = { title: w.title, status: w.status, files: (w.files || []).map((f) => ({ id: f.id || f.file_id, filename: f.filename || f.name || "file" })) };
         void prev;
       }
       return classObj(c);

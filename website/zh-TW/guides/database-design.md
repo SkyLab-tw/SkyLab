@@ -66,6 +66,7 @@ schema 維持在第三正規化（3NF）。每個階段各解決一類問題：
 | `nat_rule.vm_ip`、`reverse_proxy_rule.vm_ip` | 已對照 IP 配發紀錄驗證過、並寫進 Gateway 的位址。若改成每次重新推導，就會再次信任 guest agent 回報的 IP，Gateway 同步也會依賴 Proxmox 連得上。`vmid → vm_ip` 在設計上本來就不成立。 | 建立時由 `publish_target_policy` 驗證。 |
 | `teaching_class_machine_nodes`（從課程環境節點複製） | 班級會調整版本的節點，例如把 `disk_gb` 拉到範本的大小、記下自己的建機工作 | 班級切換課程版本時整批重建。 |
 | `teaching_classes.first_active_at` | 班級第一次進入「可以上課」的時間。有值之後，名單上的學生就看得到這門課，之後班級狀態怎麼變（補機器、部分失敗、封存）都不影響，所以無法由目前的 `status` 推導。學生看得到課程的另一個條件是老師發布過任何一週的內容（由 `teaching_class_weeks` 即時查出，不另存欄位），兩個條件成立一個就夠 | 只在還沒有值時由 `mark_class_active`（`class_status_service`）寫入一次，之後不再變動。 |
+| `teaching_class_weeks.session_date` | 能從課程期間、週次與課次所屬時段的星期推算出來，但學生頁面、提醒與老師首頁都依日期排序與篩選課次 | 只由 `class_lifecycle_service` 寫入（`save_schedule`，以及延長班級時的 `generate_weeks`）；課表或期間一有變動，就重寫每個課次的日期。 |
 | `class_capacity_reservations` 的總量 | 保留量是某個時間點做出的承諾 | 重新保留時整批替換。 |
 | 逐節點的 `proxmox_storages` | Proxmox storage 清單的同步副本，以 `(node_name, storage)` 為鍵供放置查詢使用 | 每次同步連線時由 `upsert_storages`（`repositories/proxmox_storage.py`）整批改寫，保留使用者設定、刪掉已消失的 storage；共享 storage 的設定由 `update_storage_settings` 一次套用到所有節點。 |
 | `ai_api_credentials.api_key_name / rate_limit` | 核發金鑰時從申請單複製，之後可以單獨修改，所以是金鑰自己的屬性 | 不相依於申請單。 |
@@ -119,3 +120,20 @@ batch 的 `timing.total_seconds` 為接受執行到所有 child runs 進入終�
 程序取消、背景執行器拒收與 stale 回收只收尾尚未完成的目標，保留已提交結果。硬中斷仍可能遺失尚未提交的短週期結果；已接受但尚未建立 child runs 的 batch 也由既有 stale 排程回收。AI 分析訊息保存與 `ai_api_usage` 相同的 request ID，可經來源檔案／分析版本連回 artifact、batch、run 與 target。
 
 升級會搬移既有目標快照、前置失敗與結果，不推造未觀察到的 target 完成時間或 batch 請求時間；無結果的歷史終態目標標記 `legacy_result_missing`。舊 JSON 保留原始內容，downgrade 會先將新 target 結果與教師覆核還原到 run JSON。資料仍遵循既有 class／artifact／run 刪除關聯，並非永久保留的稽核封存。
+
+## 一週多個上課時段的課表（`clsslot01`）
+
+班級可以一週上好幾次課，各天的時間可以不同。`clsslot01_schedule_slots` 讓課表只存一份、存在班級上，並移除它的副本。
+
+| 變更 | 原因 |
+| --- | --- |
+| 新表 `teaching_class_schedule_slots`（`class_id`、`weekday`、`start_time`、`end_time`）取代 `teaching_classes.weekday / start_time / end_time` | 每週上課時段是清單，所以放子表：一個班級有 1 到 7 個時段。`ck_teaching_class_schedule_slots_weekday` 與 `ck_teaching_class_schedule_slots_time_order` 檢查每一列。 |
+| `teaching_class_weeks.slot_id`；唯一鍵是 `uq_teaching_class_week_slot (class_id, week_number, slot_id)` | 一列是一個課次：第幾週加上它所屬的時段。表名與 `week_number` 沿用一週只上一次課時的名稱。課次的上課時間從時段讀，不複製到這一列。 |
+| `fk_teaching_class_weeks_slot_same_class`：`teaching_class_weeks (slot_id, class_id)` 參照 `teaching_class_schedule_slots (id, class_id)` | 課次的時段屬於課次所在的班級。 |
+| 移除 `batch_provision_jobs.recurrence_rule / recurrence_duration_minutes / schedule_timezone` | 它們是班級課表的副本，而且一條每週規則加一個時長表達不了長度不同的時段。排程器每一輪直接從班級的時段算出下一次開機時段。`next_window_start / next_window_end` 保留：它們記的是排程器的進度，不是課表的副本。 |
+
+資料庫表達不了的規則（至少要有一個時段、同一天的時段不重疊、課程期間內至少有一次上課）由課表唯一的寫入者 `class_lifecycle_service.save_schedule` 檢查。
+
+第 1 週是第一次上課所在的那個日曆週（星期一到星期日），同一個日曆週裡的課次週次相同。課表變更時，既有課次用 `(week_number, slot_id)` 對應，不用日期：把某個時段搬到另一天，它的課次的主題、教材與 AI 導師檢查都留著，只改寫日期。排不進新課表的課次是空的就刪除；其中只要有一個已經有內容，整個變更會在寫入任何一列之前被擋下。
+
+升級時，每個班級原本的星期與時間會變成一個時段，班級既有的課次全部掛到這個時段；週次、主題與教材都不動。降版只有在每個班級剛好一個時段時才做得到，否則會報錯中止，因為舊結構放不下其他時段與它們的課次。降版時會從時段重建每個批次工作的週期規則。

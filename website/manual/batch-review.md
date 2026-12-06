@@ -47,9 +47,9 @@ Administrators only. Teachers submit the batches from their class (see [Class Se
 
 ### Preview a recurring schedule
 
-1. If the batch has a recurring schedule, the panel shows **Recurring Schedule**, for example "Weekly on Mon, Wed at 09:00", with the raw rule below it.
+1. The panel shows **Recurring Schedule** with the weekly time slots of the batch's class, for example "Every Mon 09:10–12:00, Wed 09:10–12:00", and below it how long before class the machines power on and how long after class they shut down.
 2. Click **View upcoming windows** to load the next power-on windows (start ～ end). Click it again to fold the list.
-3. **No scheduled windows** means the rule has no further occurrences.
+3. **No scheduled windows** means the class has no further sessions: its course period is over.
 
 ![Preview a recurring schedule (numbers match the steps above)](/manual-shots/en/batch-review/s04.webp)
 
