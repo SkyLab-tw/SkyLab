@@ -65,6 +65,27 @@ WireGuard 是共用的系統網路元件，移除 SkyLab Connect 時不會連帶
 
 Client 不會把私鑰傳給 Backend（macOS 以 Keychain、Windows 以 DPAPI 透過 Electron `safeStorage` 加密存放），產生 tunnel 設定後也會立即刪除暫存明文設定檔。
 
+## 手動設定檔（不安裝 App）
+
+不想安裝 SkyLab Connect 的使用者，可以在「我的資源」頁按「WireGuard 設定檔」，取得一份能匯入官方 WireGuard 的設定檔（`skylab-manual.conf`）。它走同一套控制面：同一張 peer 表、同一組 Gateway peer 與限時 ACL、同一個 reconciler；差別只在由使用者回網頁啟用，沒有 App 在背景續期。操作方式見使用手冊的[我的資源](/zh-TW/manual/my-resources)。
+
+| 動作 | API | 結果 |
+| --- | --- | --- |
+| 查看狀態 | `GET /api/v1/wireguard/manual-config` | 有沒有設定檔、是否啟用中、到期時間、現在連得到的機器 |
+| 產生或重新產生 | `PUT /api/v1/wireguard/manual-config` | 只送公鑰；登記 peer 並開始一段租約，回傳寫設定檔需要的 Gateway 公鑰、端點、通道位址與路由 |
+| 啟用或延長 | `POST /api/v1/wireguard/manual-config/activate` | 用登記過的公鑰重新開一段租約 |
+| 中斷 | `POST /api/v1/wireguard/manual-config/deactivate` | 立刻移除 Gateway peer 與 ACL，保留登記 |
+| 移除 | `DELETE /api/v1/wireguard/manual-config` | 先移除 Gateway peer 與 ACL，成功後才刪掉登記 |
+
+幾個設計上的決定：
+
+- **一人一份。** 手動設定檔在 `wireguard_peers` 佔用固定的 `device_id = "manual"`，`(user_id, device_id)` 的唯一約束保證每個帳號只有一筆，不需要另外的資料表或欄位。App 自己送來的 `device_id` 至少 8 個字元，撞不到這個值。App 的每台裝置仍各有自己的金鑰與通道位址，可以多台同時連線，不受手動設定檔影響。同一份設定檔在兩台電腦同時啟動時，兩邊用的是同一把金鑰，Gateway 只會把封包送給最後一次握手的那一台。
+- **租約長度不變，回網頁啟用。** 租約同樣是 `WIREGUARD_SESSION_TTL_SECONDS`（預設八小時）。到期後 reconciler 移除 Gateway peer 與 ACL；使用者回網頁按「啟用連線」，就以原來的金鑰與通道位址重新開通，設定檔不必重新下載。App 用的 `refresh` 會拒絕已過期的租約，所以手動設定檔另有 `activate`。
+- **通道位址長期保留。** 已撤銷的 peer 平常在 `WIREGUARD_REVOKED_RETENTION_DAYS` 天後清除並釋出通道位址；手動設定檔那一筆不會被清，因為位址已經寫在使用者下載的檔案裡。只有重新產生（換公鑰、位址不變）或移除（刪掉登記、釋出位址）會動到它。
+- **私鑰不離開瀏覽器。** 金鑰由瀏覽器的 WebCrypto（X25519）產生，Backend 只收到公鑰；設定檔在瀏覽器裡組好後直接存檔，所以只有產生的當下能下載。瀏覽器不支援 X25519，或網站不是用 https 開啟（此時沒有 `crypto.subtle`）時，使用者改貼自己的公鑰，頁面只列出不含 `PrivateKey` 的設定內容。
+
+設定檔的 `AllowedIPs` 只有 VM 子網，實際放行的範圍仍由 Gateway 的 ACL 決定：使用者目前可控制、正在執行的機器的 `22`，以及 QEMU VM 的 `3389`。機器開機或關機後，reconciler 會在下一輪（預設 60 秒）更新 ACL。
+
 ## 驗證
 
 Gateway 健康檢查：

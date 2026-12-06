@@ -254,6 +254,37 @@ const ISO_IMAGES = [
   { volid: "iso-nfs:iso/debian-12.7.0-amd64-netinst.iso", name: "debian-12.7.0-amd64-netinst.iso", size: 0.63 * GB },
 ];
 
+// The user's own WireGuard config (the dialog behind "WireGuard Config" on the list page).
+// m.state.wireGuard: undefined = no config yet, "idle" = configured, "active" = lease open.
+function wireGuardTargets(m) {
+  return (m.state.list ?? studentMachines(m))
+    .filter((r) => r.vmid && r.status === "running" && r.can_control && r.ip_address && !r.start_blocked_reason)
+    .flatMap((r) => [
+      { vmid: r.vmid, name: r.name, service: "ssh", host: r.ip_address, port: 22 },
+      ...(r.type === "qemu" ? [{ vmid: r.vmid, name: r.name, service: "rdp", host: r.ip_address, port: 3389 }] : []),
+    ]);
+}
+
+function wireGuardStatus(m) {
+  const state = m.state.wireGuard;
+  if (!state) return { configured: false, active: false, session_ttl_seconds: 8 * 3600, connections: [] };
+  const active = state === "active";
+  return {
+    configured: true, active, interface_address: "10.250.0.37/32",
+    expires_at: active ? later(8 * H) : ago(2 * D), last_connected_at: active ? iso(NOW) : ago(2 * D + 8 * H),
+    session_ttl_seconds: 8 * 3600, connections: active ? wireGuardTargets(m) : [],
+  };
+}
+
+function wireGuardConfig(m) {
+  return {
+    mode: "wireguard", interface_name: "SkyLab", interface_address: "10.250.0.37/32",
+    gateway_public_key: "kT2v9QmXc4Rz7LwB1nYd6HsJ0pF3gU8eA5oVtIiW2nE=", endpoint: "vpn.skylab.ntub.edu.tw:51821",
+    allowed_ips: ["10.20.0.0/16"], persistent_keepalive: 25, expires_in: 8 * 3600, expires_at: later(8 * H),
+    connections: wireGuardTargets(m),
+  };
+}
+
 export function registerResources(m) {
   const st = m.state;
   const json = (status, body) => ({ __status: status, __body: body });
@@ -280,6 +311,11 @@ export function registerResources(m) {
       return json(202, { message: "queued", task_id: "task-del-1" });
     }],
     ["GET", /^\/api\/v1\/vm\/(\d+)\/console$/, ({ mt }) => ({ vmid: vmidOf(mt), ws_url: `/ws/vnc/${mt[1]}/`, ticket: "PVEVNC:6F1A2B3C::skylab", port: "5900", clipboard: st.clipboard !== false, message: "ok" })],
+    ["GET", /^\/api\/v1\/wireguard\/manual-config$/, () => wireGuardStatus(m)],
+    ["PUT", /^\/api\/v1\/wireguard\/manual-config$/, () => { st.wireGuard = "active"; return wireGuardConfig(m); }],
+    ["POST", /^\/api\/v1\/wireguard\/manual-config\/activate$/, () => { st.wireGuard = "active"; return wireGuardConfig(m); }],
+    ["POST", /^\/api\/v1\/wireguard\/manual-config\/deactivate$/, () => { st.wireGuard = "idle"; return wireGuardStatus(m); }],
+    ["DELETE", /^\/api\/v1\/wireguard\/manual-config$/, () => { st.wireGuard = undefined; return wireGuardStatus(m); }],
 
     // ---- detail page
     ["GET", /^\/api\/v1\/resources\/(\d+)$/, ({ mt }) => findResource(m, vmidOf(mt)) ?? json(404, { detail: "Not Found" })],
