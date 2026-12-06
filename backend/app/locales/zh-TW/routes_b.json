@@ -1,6 +1,8 @@
 {
   "teachingClasses.notFound": "找不到班級",
   "teachingClasses.scheduleInvalid": "結束日期與時間必須晚於開始時間",
+  "teachingClasses.scheduleNoSessionDay": "課程期間內沒有任何上課日，排不出課次。請調整開始、結束日期或每週上課日",
+  "teachingClasses.scheduleAlreadyEnded": "課程的結束時間已經過了，班級一建立就會被封存。請把結束日期往後調",
   "teachingClasses.fixedScheduleLocked": "已送出建機後不可修改固定課表",
   "teachingClasses.archivedCannotExtend": "已封存的班級無法展延",
   "teachingClasses.extendDateMustBeLater": "新結束日期必須晚於目前的結束日期",
@@ -16,7 +18,6 @@
   "teachingClasses.courseEnvironmentNotFound": "找不到課程環境",
   "teachingClasses.environmentNotForFormalCourse": "此環境僅供快速練習，不能套用到正式課程",
   "teachingClasses.courseVersionNoMachines": "課程版本沒有可派發的機器",
-  "teachingClasses.archivedCannotEditWeeklyContent": "已結束的班級不可修改每週內容",
   "teachingClasses.weekTargetNodeUnknown": "週次指定的機器不在此班級中：{keys}",
   "teachingClasses.weekDatesMustMatchSchedule": "週次日期必須由班級固定課表產生，不可手動新增或刪除",
   "teachingClasses.weeksCannotBeRemoved": "已建立的週次不能刪除：這樣調整會少掉第 {weeks} 週。請改成不會減少課次的日期。",

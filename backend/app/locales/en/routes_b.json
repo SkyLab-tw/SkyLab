@@ -1,6 +1,8 @@
 {
   "teachingClasses.notFound": "Teaching class not found.",
   "teachingClasses.scheduleInvalid": "The end date and time must be later than the start time.",
+  "teachingClasses.scheduleNoSessionDay": "The course period contains no class day, so no sessions can be scheduled. Adjust the start date, the end date or the weekly class day.",
+  "teachingClasses.scheduleAlreadyEnded": "The course's end time has already passed, so the class would be archived as soon as it is created. Move the end date later.",
   "teachingClasses.fixedScheduleLocked": "The fixed schedule cannot be modified after provisioning has been submitted.",
   "teachingClasses.archivedCannotExtend": "Archived teaching classes cannot be extended.",
   "teachingClasses.extendDateMustBeLater": "The new end date must be later than the current end date.",
@@ -16,7 +18,6 @@
   "teachingClasses.courseEnvironmentNotFound": "Course environment not found.",
   "teachingClasses.environmentNotForFormalCourse": "This environment is for quick practice only and cannot be applied to a formal course.",
   "teachingClasses.courseVersionNoMachines": "The course version has no machines to assign.",
-  "teachingClasses.archivedCannotEditWeeklyContent": "Weekly content cannot be modified for a class that has ended.",
   "teachingClasses.weekTargetNodeUnknown": "Weekly target machine does not exist in this class: {keys}",
   "teachingClasses.weekDatesMustMatchSchedule": "Weekly dates must be generated from the class's fixed schedule and cannot be added or removed manually.",
   "teachingClasses.weeksCannotBeRemoved": "Existing weeks can't be removed: this change would drop week(s) {weeks}. Choose dates that don't reduce the number of sessions.",

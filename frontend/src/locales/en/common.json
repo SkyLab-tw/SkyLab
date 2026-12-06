@@ -657,7 +657,7 @@
   "UserGuide.classWorkspace.weekly.visibility.title": "Draft or publish",
   "UserGuide.classWorkspace.weekly.visibility.text": "Students only see a week's topic and files on the course page when it is set to \"Publish\". If you click \"Publish\" before filling in a topic, you'll be asked to add one first.",
   "UserGuide.classWorkspace.weekly.save.title": "Remember to save",
-  "UserGuide.classWorkspace.weekly.save.text": "Topics and publishing status are only stored when you click \"Save weekly content\"; leaving without saving loses your edits. After the class is archived this page is read-only.",
+  "UserGuide.classWorkspace.weekly.save.text": "Topics and publishing status are only stored when you click \"Save weekly content\"; leaving without saving loses your edits. This page stays editable after the class is archived, and students see the updates.",
   "UserGuide.classWorkspace.progress.title": "Class Monitoring",
   "UserGuide.classWorkspace.progress.locked.title": "Class not active yet",
   "UserGuide.classWorkspace.progress.locked.text": "\"Class Monitoring\" opens only after the class passes review and every student's machines are built. Check \"Class Overview\" to see which step the class is on.",

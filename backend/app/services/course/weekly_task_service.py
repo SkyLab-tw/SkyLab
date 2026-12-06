@@ -43,12 +43,12 @@ def list_student_weekly_tasks(
         class_id=class_id,
     )
 
+    # 只看老師有沒有發布，不看日期：上課日還沒到、班級已經結束的週次都列出來
     weeks = session.exec(
         select(TeachingClassWeek)
         .where(
             TeachingClassWeek.class_id == teaching_class.id,
-            TeachingClassWeek.status.in_(VISIBLE_WEEK_STATUSES),
-            TeachingClassWeek.title != "",
+            *course_service.published_week_filters(),
         )
         .order_by(TeachingClassWeek.session_date, TeachingClassWeek.week_number)
     ).all()

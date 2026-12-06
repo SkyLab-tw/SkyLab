@@ -657,7 +657,7 @@
   "UserGuide.classWorkspace.weekly.visibility.title": "草稿或發布",
   "UserGuide.classWorkspace.weekly.visibility.text": "只有設成「發布」的週次，學生才會在課程頁看到主題與檔案。主題還沒填就按「發布」，會提示你先填主題。",
   "UserGuide.classWorkspace.weekly.save.title": "記得按儲存",
-  "UserGuide.classWorkspace.weekly.save.text": "主題與發布狀態要按「儲存每週內容」才會存下來，沒按就切走，修改會遺失。班級封存後這一頁只能看、不能改。",
+  "UserGuide.classWorkspace.weekly.save.text": "主題與發布狀態要按「儲存每週內容」才會存下來，沒按就切走，修改會遺失。班級封存後這一頁仍然可以改，學生看得到更新。",
   "UserGuide.classWorkspace.progress.title": "課堂監看",
   "UserGuide.classWorkspace.progress.locked.title": "班級還沒啟用",
   "UserGuide.classWorkspace.progress.locked.text": "「課堂監看」要等班級通過審核、且每位學生的機器都建好後才會開放。可以回「班級總覽」看目前進行到哪一步。",

@@ -1,7 +1,7 @@
 """Coverage tests for app.services.teaching.class_lifecycle_service."""
 
 import uuid
-from datetime import date, time
+from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -46,6 +46,40 @@ def test_validate_schedule_accepts_and_rejects():
         svc.validate_schedule(_class(end_date=date(2026, 8, 1)))
     with pytest.raises(BadRequestError):
         svc.validate_schedule(_class(end_time=time(9, 0)))
+
+
+def test_validate_schedule_rejects_a_period_without_any_session_day():
+    """期間內沒有上課日就一週都不會產生：老師沒有地方放每週內容，學生也看不到東西。"""
+    # 2026-12-05 是週六；每週一上課、期間只有週末 → 第一次上課日落在結束日之後
+    weekend_only = {"start_date": date(2026, 12, 5), "end_date": date(2026, 12, 6)}
+    with pytest.raises(BadRequestError):
+        svc.validate_schedule(_class(weekday=0, **weekend_only))
+    with pytest.raises(BadRequestError):
+        svc.validate_schedule(
+            _class(weekday=0, start_date=date(2026, 12, 5), end_date=date(2026, 12, 5))
+        )
+    # 上課日落在期間內就可以，只有一次也行
+    svc.validate_schedule(_class(weekday=5, **weekend_only))
+    svc.validate_schedule(
+        _class(weekday=5, start_date=date(2026, 12, 5), end_date=date(2026, 12, 5))
+    )
+    assert svc.planned_week_count(_class(weekday=5, **weekend_only)) == 1
+
+
+def test_ensure_schedule_not_ended_rejects_a_class_that_is_already_over():
+    """結束時間已過的班級，排程器下一輪就會封存：名單與機器都來不及設定，直接擋下。"""
+    # 預設時區 Asia/Taipei：2026-09-30 12:00 下課 == 04:00 UTC
+    item = _class()
+    svc.ensure_schedule_not_ended(item, now=datetime(2026, 9, 30, 3, 59, tzinfo=UTC))
+    with pytest.raises(BadRequestError):
+        svc.ensure_schedule_not_ended(item, now=datetime(2026, 9, 30, 4, 0, tzinfo=UTC))
+    with pytest.raises(BadRequestError):
+        svc.ensure_schedule_not_ended(item, now=datetime(2026, 12, 6, tzinfo=UTC))
+    # 沒給時間就用現在：結束在未來的課表會過
+    upcoming = _class(
+        start_date=date.today(), end_date=date.today() + timedelta(days=30)
+    )
+    svc.ensure_schedule_not_ended(upcoming)
 
 
 def test_clear_schedule_windows(session):

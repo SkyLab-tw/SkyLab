@@ -1,6 +1,8 @@
 {
   "teachingClasses.notFound": "クラスが見つかりません。",
   "teachingClasses.scheduleInvalid": "終了日時は開始時間より後でなければなりません。",
+  "teachingClasses.scheduleNoSessionDay": "コース期間内に授業日が1日もないため、授業回を作成できません。開始日・終了日または毎週の授業曜日を調整してください。",
+  "teachingClasses.scheduleAlreadyEnded": "コースの終了時刻をすでに過ぎているため、クラスは作成直後にアーカイブされます。終了日を後ろにずらしてください。",
   "teachingClasses.fixedScheduleLocked": "マシン作成を送信した後は、固定時間割を変更できません。",
   "teachingClasses.archivedCannotExtend": "アーカイブ済みのクラスは延長できません。",
   "teachingClasses.extendDateMustBeLater": "新しい終了日は現在の終了日より後である必要があります。",
@@ -16,7 +18,6 @@
   "teachingClasses.courseEnvironmentNotFound": "コース環境が見つかりません。",
   "teachingClasses.environmentNotForFormalCourse": "この環境はクイック練習専用であり、正式なコースには適用できません。",
   "teachingClasses.courseVersionNoMachines": "このコースバージョンには割り当て可能なマシンがありません。",
-  "teachingClasses.archivedCannotEditWeeklyContent": "終了したクラスの週次内容は変更できません。",
   "teachingClasses.weekTargetNodeUnknown": "週の対象マシンがこのクラスに存在しません：{keys}",
   "teachingClasses.weekDatesMustMatchSchedule": "週の日付はクラスの固定時間割から生成される必要があり、手動での追加・削除はできません。",
   "teachingClasses.weeksCannotBeRemoved": "作成済みの週は削除できません。この変更では第 {weeks} 週がなくなります。授業回数が減らない日付にしてください。",

@@ -14,6 +14,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from app.exceptions import NotFoundError
 from app.models import (
     TeachingClass,
+    TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassTaskFile,
     TeachingClassWeek,
@@ -116,6 +117,41 @@ def test_list_hides_the_class_without_enrollment_and_skips_draft_weeks(
         )
         == []
     )
+
+
+def test_published_week_is_readable_whenever_the_class_runs(
+    session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """每週內容不看時間：班級還沒上線過、甚至已經到期封存，發布的那一週照樣看得到。"""
+    monkeypatch.setattr(weekly_task_service, "TASK_FILE_ROOT", tmp_path)
+    student_id, teaching_class = _linked(session)
+    teaching_class.first_active_at = None
+    teaching_class.status = TeachingClassStatus.archived
+    # 上課日期早就過了
+    teaching_class.start_date = date(2025, 3, 3)
+    teaching_class.end_date = date(2025, 3, 7)
+    session.add(teaching_class)
+    week = _week(session, teaching_class, session_date=date(2025, 3, 4))
+    handout = TeachingClassTaskFile(
+        week_id=week.id, filename="handout.pdf", storage_key="handout.task"
+    )
+    session.add(handout)
+    session.commit()
+    (tmp_path / "handout.task").write_bytes(b"%PDF-1.4")
+
+    rows = weekly_task_service.list_student_weekly_tasks(
+        session, user_id=student_id, class_id=teaching_class.id
+    )
+    assert [(row.id, row.title) for row in rows] == [(week.id, "Week one")]
+    assert [f.filename for f in rows[0].files] == ["handout.pdf"]
+    stored, filename = weekly_task_service.get_student_weekly_task_pdf(
+        session,
+        user_id=student_id,
+        class_id=teaching_class.id,
+        week_id=week.id,
+        file_id=handout.id,
+    )
+    assert (stored, filename) == ((tmp_path / "handout.task").resolve(), "handout.pdf")
 
 
 def test_list_filters_files_and_handles_bare_judge_sessions(session: Session) -> None:

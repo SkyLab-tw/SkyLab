@@ -15,6 +15,7 @@ from app.models import (
     TeachingClass,
     TeachingClassStatus,
     TeachingClassStudent,
+    TeachingClassWeek,
     User,
     UserRole,
 )
@@ -120,6 +121,83 @@ def test_list_student_classes_newest_first_and_only_opened(session: Session) -> 
         (older.id, "Linux"),
     ]
     assert not_enrolled.id not in {row.id for row in rows}
+
+
+def _week(
+    session: Session,
+    teaching_class: TeachingClass,
+    *,
+    status: str = "published",
+    title: str = "Week one",
+    week_number: int = 1,
+) -> TeachingClassWeek:
+    week = TeachingClassWeek(
+        class_id=teaching_class.id,
+        week_number=week_number,
+        session_date=date(2026, 8, 3),
+        title=title,
+        status=status,
+    )
+    session.add(week)
+    session.commit()
+    return week
+
+
+def test_published_week_opens_the_class_to_students_whatever_its_status(
+    session: Session,
+) -> None:
+    """老師發布任一週之後，名單上的學生就看得到這門課，不必等機器建好。
+
+    班級還在準備、送審中，或在第一次可上課之前就到期封存，都一樣看得到。
+    """
+    teacher = _user(session, "t@example.edu", UserRole.teacher)
+    student = _user(session, "s@example.edu")
+    visible = []
+    for index, status in enumerate(
+        (
+            TeachingClassStatus.planning,
+            TeachingClassStatus.provisioning,
+            TeachingClassStatus.archived,
+        )
+    ):
+        item = _term_class(
+            session, teacher, f"c{index}", first_active_at=None, status=status
+        )
+        _week(session, item)
+        _enroll(session, item, student)
+        visible.append(item.id)
+
+    rows = course_service.list_student_classes(session, user_id=student.id)
+    assert {row.id for row in rows} == set(visible)
+    assert course_service.has_student_classes(session, user_id=student.id) is True
+    for class_id in visible:
+        found = course_service.get_student_class_or_404(
+            session, user_id=student.id, class_id=class_id
+        )
+        assert found.id == class_id
+
+
+def test_unpublished_weeks_do_not_open_the_class(session: Session) -> None:
+    """草稿週次、沒有主題的週次不算發布：學生端本來就看不到這種週次。"""
+    teacher = _user(session, "t@example.edu", UserRole.teacher)
+    student = _user(session, "s@example.edu")
+    drafted = _term_class(session, teacher, "draft", first_active_at=None)
+    _week(session, drafted, status="draft")
+    untitled = _term_class(session, teacher, "untitled", first_active_at=None)
+    _week(session, untitled, title="")
+    # 別的班級發布的週次不會讓這個班級跟著開放
+    other = _term_class(session, teacher, "other", first_active_at=None)
+    _week(session, other)
+    for item in (drafted, untitled):
+        _enroll(session, item, student)
+
+    assert course_service.list_student_classes(session, user_id=student.id) == []
+    assert course_service.has_student_classes(session, user_id=student.id) is False
+    for item in (drafted, untitled, other):
+        with pytest.raises(NotFoundError):
+            course_service.get_student_class_or_404(
+                session, user_id=student.id, class_id=item.id
+            )
 
 
 def test_has_student_classes_follows_the_roster_not_the_account_role(

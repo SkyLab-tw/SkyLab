@@ -116,6 +116,53 @@ def test_reminders_cover_today_tomorrow_rejected_and_fallback_name(
     assert task.time_label == expiring_tomorrow.time_label
 
 
+def test_class_task_reminder_does_not_wait_for_the_class_to_open(
+    session: Session,
+) -> None:
+    """發布的週次學生就看得到，提醒也一樣，不必等班級第一次可上課。"""
+    student_id = uuid.uuid4()
+    today = date(2026, 8, 25)
+    teaching_class = TeachingClass(
+        name="Linux A",
+        code="linux-a",
+        term="2026-1",
+        owner_id=uuid.uuid4(),
+        start_date=date(2026, 8, 1),
+        end_date=date(2026, 12, 31),
+        weekday=2,
+        start_time=time(9),
+        end_time=time(11),
+        first_active_at=None,
+    )
+    session.add(teaching_class)
+    session.add(TeachingClassStudent(class_id=teaching_class.id, user_id=student_id))
+    published = TeachingClassWeek(
+        class_id=teaching_class.id,
+        week_number=1,
+        session_date=today,
+        title="Today task",
+        status="published",
+    )
+    session.add(published)
+    session.add(
+        TeachingClassWeek(
+            class_id=teaching_class.id,
+            week_number=2,
+            session_date=today + timedelta(days=1),
+            title="Still a draft",
+            status="draft",
+        )
+    )
+    session.commit()
+
+    rows = reminder_service.list_student_reminders(
+        session, user_id=student_id, now=datetime(2026, 8, 25, 1, 0)
+    )
+    assert [row.id for row in rows if row.kind == "class_task"] == [
+        f"class-task:{published.id}"
+    ]
+
+
 class _Rows:
     def __init__(self, rows: list[Any]) -> None:
         self._rows = rows

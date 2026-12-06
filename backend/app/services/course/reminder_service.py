@@ -18,6 +18,7 @@ from app.models import (
     VMRequestStatus,
 )
 from app.schemas.course import CourseReminderStudent
+from app.services.course import course_service
 
 _TAIPEI = ZoneInfo("Asia/Taipei")
 
@@ -137,12 +138,10 @@ def list_student_reminders(
         .where(
             TeachingClassStudent.user_id == user_id,
             TeachingClassStudent.status == "active",
-            # 班級第一次可以上課之後，學生端才看得到這門課
-            TeachingClass.first_active_at.is_not(None),
-            TeachingClassWeek.status.in_(["published", "completed"]),
+            # 發布的週次學生就看得到（班級也因此開放給學生），不必等班級上線
+            *course_service.published_week_filters(),
             TeachingClassWeek.session_date >= today,
             TeachingClassWeek.session_date <= today + timedelta(days=2),
-            TeachingClassWeek.title != "",
         )
         .order_by(TeachingClassWeek.session_date)
     ).all()

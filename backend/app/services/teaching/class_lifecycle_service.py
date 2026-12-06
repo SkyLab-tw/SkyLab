@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from sqlmodel import Session, select
 
@@ -30,6 +30,7 @@ from app.services.course_environment import upload_store
 from app.services.proxmox import proxmox_service
 from app.services.resource import deletion_service, resource_service
 from app.services.teaching import class_capacity_service, class_provision_service
+from app.services.vm import pending_capacity
 
 logger = logging.getLogger(__name__)
 
@@ -53,10 +54,32 @@ def can_join_roster(item: TeachingClass, user: User) -> bool:
 
 
 def validate_schedule(item: TeachingClass) -> None:
-    """結束日不得早於開始日、下課時間必須晚於上課時間，期間不超過上限。"""
+    """結束日不得早於開始日、下課時間必須晚於上課時間，期間不超過上限。
+
+    期間內還要至少有一個上課日。課次是從「開始日之後第一個上課星期」起每七天
+    推一次，推到結束日之後就一週都不會產生：班級建得起來，老師卻沒有任何一週
+    可以放主題與教材，學生端也沒有內容可看（例如期間只有週六～週日、每週一上課）。
+    """
     if item.end_date < item.start_date or item.end_time <= item.start_time:
         raise BadRequestError(t("teachingClasses.scheduleInvalid"))
     validate_schedule_span(item.start_date, item.end_date)
+    if class_provision_service.first_session_date(item) > item.end_date:
+        raise BadRequestError(t("teachingClasses.scheduleNoSessionDay"))
+
+
+def ensure_schedule_not_ended(
+    item: TeachingClass, *, now: datetime | None = None
+) -> None:
+    """結束時間已經過了的課表不收。
+
+    排程器每一輪都會把過了「結束日＋下課時間」的班級封存並回收機器
+    （``recurrence_scheduler._class_expired``，與 ``pending_capacity.class_end_at``
+    同一個時間點）。這種班級建好不到一分鐘就被封存，名單與機器都來不及設定，
+    與其讓老師事後才發現整個班級鎖住，不如在存檔前講清楚。
+    """
+    current = now or get_datetime_utc()
+    if current >= pending_capacity.class_end_at(item):
+        raise BadRequestError(t("teachingClasses.scheduleAlreadyEnded"))
 
 
 def validate_schedule_span(start_date: date, end_date: date) -> None:
@@ -344,6 +367,7 @@ __all__ = [
     "archive_and_reclaim",
     "cancel_jobs",
     "clear_schedule_windows",
+    "ensure_schedule_not_ended",
     "generate_weeks",
     "queue_reclaim",
     "remove_task_file_blob",

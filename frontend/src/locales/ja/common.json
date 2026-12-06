@@ -657,7 +657,7 @@
   "UserGuide.classWorkspace.weekly.visibility.title": "下書きか公開か",
   "UserGuide.classWorkspace.weekly.visibility.text": "「公開」にした週だけ、学生のコースページにテーマとファイルが表示されます。テーマが空のまま「公開」を押すと、先にテーマを入力するよう案内されます。",
   "UserGuide.classWorkspace.weekly.save.title": "保存を忘れずに",
-  "UserGuide.classWorkspace.weekly.save.text": "テーマと公開状態は「毎週のコンテンツを保存」を押して初めて保存されます。押さずに移動すると変更は失われます。クラスをアーカイブした後は閲覧のみになります。",
+  "UserGuide.classWorkspace.weekly.save.text": "テーマと公開状態は「毎週のコンテンツを保存」を押して初めて保存されます。押さずに移動すると変更は失われます。クラスをアーカイブした後もこのページは編集でき、変更は学生に表示されます。",
   "UserGuide.classWorkspace.progress.title": "授業モニタリング",
   "UserGuide.classWorkspace.progress.locked.title": "クラスはまだ有効になっていません",
   "UserGuide.classWorkspace.progress.locked.text": "「授業モニタリング」は、クラスが審査を通過し、すべての学生のマシンが構築されてから使えるようになります。「クラス概要」で現在どの手順にいるか確認してください。",

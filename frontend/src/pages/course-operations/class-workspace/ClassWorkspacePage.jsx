@@ -528,7 +528,8 @@ export function WeeklyContent({ item, onRefresh }) {
   /* 還沒填主題就按「發布」的那週：主題欄亮紅框，開始打字就解除 */
   const [titleMissingWeek, setTitleMissingWeek] = useState("");
   const titleInputRefs = useRef({});
-  const locked = item.status === "archived";
+  /* 每週內容不跟著班級的時間鎖：封存（含到期自動封存）的班級一樣可以補主題、補教材、改發布，
+     學生端照樣看得到。封存鎖住的是課表、名單與機器，不是這一頁 */
   /* 有還沒儲存的修改時，重抓回來的班級資料（審核／建機中每 3 秒一次）只更新檔案等
      伺服器欄位，不蓋掉老師正在打的主題、機器與發布狀態；按儲存成功後才整份換回伺服器版本 */
   const unsavedRef = useRef(false);
@@ -600,7 +601,6 @@ export function WeeklyContent({ item, onRefresh }) {
               ref={(node) => { titleInputRefs.current[week.id] = node; }}
               className={`${styles.weekTitleInput} ${titleMissingWeek === week.id ? styles.fieldInvalid : ""}`}
               aria-invalid={titleMissingWeek === week.id}
-              disabled={locked}
               value={week.title}
               onChange={(event) => {
                 update(week.id, "title", event.target.value);
@@ -609,8 +609,8 @@ export function WeeklyContent({ item, onRefresh }) {
               placeholder={t("ClassWorkspacePage.topicPlaceholder")}
             />
             <div className={styles.weekFileList} data-guide="class-weekly-files">
-              {week.files.map((file) => <span className={styles.weekFileChip} key={file.id ?? file.filename}><MIcon name="description" size={15} /><b>{file.filename}</b>{!locked && file.id && <button type="button" disabled={uploadingWeek === week.id} aria-label={t("ClassWorkspacePage.removeFileAria", { filename: file.filename })} onClick={() => removeFile(week.id, file)}><MIcon name="close" size={14} /></button>}</span>)}
-              {!locked && <FileDropzone compact multiple title={t("common:FileDropzone.titleShort")} uploading={uploadingWeek === week.id} onFiles={(files) => upload(week.id, files)} />}
+              {week.files.map((file) => <span className={styles.weekFileChip} key={file.id ?? file.filename}><MIcon name="description" size={15} /><b>{file.filename}</b>{file.id && <button type="button" disabled={uploadingWeek === week.id} aria-label={t("ClassWorkspacePage.removeFileAria", { filename: file.filename })} onClick={() => removeFile(week.id, file)}><MIcon name="close" size={14} /></button>}</span>)}
+              <FileDropzone compact multiple title={t("common:FileDropzone.titleShort")} uploading={uploadingWeek === week.id} onFiles={(files) => upload(week.id, files)} />
             </div>
             {/* 草稿｜發布 二選一：兩個選項都看得到，這週目前是哪個就亮哪個。
                 沒填主題時「發布」看起來淡一點但點得下去，點了由 setWeekStatus 說明缺什麼 */}
@@ -621,11 +621,11 @@ export function WeeklyContent({ item, onRefresh }) {
                 value={published ? "published" : "draft"}
                 onChange={(value) => setWeekStatus(week, published, value)}
                 options={[
-                  { value: "draft", label: t("ClassWorkspacePage.weekStatusDraft"), buttonProps: { disabled: locked } },
+                  { value: "draft", label: t("ClassWorkspacePage.weekStatusDraft") },
                   {
                     value: "published",
                     label: t("ClassWorkspacePage.weekStatusPublished"),
-                    buttonProps: { disabled: locked, "aria-disabled": !published && !week.title.trim() ? "true" : undefined },
+                    buttonProps: { "aria-disabled": !published && !week.title.trim() ? "true" : undefined },
                   },
                 ]}
               />
@@ -633,7 +633,7 @@ export function WeeklyContent({ item, onRefresh }) {
           </article>;
         })}
       </div>
-      {!locked && <div className={styles.actionFooter} data-guide="class-weekly-save"><button type="button" className={styles.btnPrimary} disabled={saving || Boolean(uploadingWeek)} onClick={save}><MIcon name="save" size={16} />{saving ? t("ClassWorkspacePage.savingLabel") : t("ClassWorkspacePage.saveWeeklyBtn")}</button></div>}
+      <div className={styles.actionFooter} data-guide="class-weekly-save"><button type="button" className={styles.btnPrimary} disabled={saving || Boolean(uploadingWeek)} onClick={save}><MIcon name="save" size={16} />{saving ? t("ClassWorkspacePage.savingLabel") : t("ClassWorkspacePage.saveWeeklyBtn")}</button></div>
     </section>
   </div>;
 }

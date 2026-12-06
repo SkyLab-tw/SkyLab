@@ -418,6 +418,7 @@ def create_class(body: ClassCreate, session: SessionDep, current_user: Instructo
         **body.model_dump(),
     )
     class_lifecycle_service.validate_schedule(item)
+    class_lifecycle_service.ensure_schedule_not_ended(item)
     session.add(item)
     # 老師自己那套機器預設就有，跟班級同一筆交易寫入；班級列要先送出去，
     # 成員列的外鍵才對得到
@@ -475,6 +476,7 @@ def update_class(
     for key, value in body.model_dump(exclude_none=True).items():
         setattr(item, key, value)
     class_lifecycle_service.validate_schedule(item)
+    class_lifecycle_service.ensure_schedule_not_ended(item)
     # 存檔前就擋：課表改短會少掉週次，等存了班級才發現會留下日期跟週次對不上的資料
     class_lifecycle_service.ensure_weeks_not_removed(session, item)
     item.updated_at = get_datetime_utc()
@@ -749,10 +751,12 @@ def replace_weeks(
     以前是整批刪掉再重建：週次的 id 每存一次就換一組（掛在週次上的檢查
     session 會跟著斷），檔案列也跟著重建，磁碟上的舊檔沒人清。現在改成
     就地更新，被移出清單的檔案走和單檔刪除同一段清檔邏輯。
+
+    每週內容不跟著班級的時間鎖：班級到期封存之後老師仍然可以補主題、補教材、
+    改發布（上傳與刪除單一檔案也一樣），學生端照樣看得到。封存鎖住的是課表、
+    名單與機器，那些在各自的路由檢查。
     """
     item = _get_class(session, current_user, class_id)
-    if item.status == TeachingClassStatus.archived:
-        raise BadRequestError(t("teachingClasses.archivedCannotEditWeeklyContent"))
     weeks = list(
         session.exec(
             select(TeachingClassWeek).where(TeachingClassWeek.class_id == class_id)
@@ -843,10 +847,11 @@ def _week_for_upload(
     class_id: uuid.UUID,
     week_id: uuid.UUID,
 ) -> TeachingClass:
-    """上傳週次教材前的檢查（同步 DB，由 upload_week_file 丟到 worker thread）。"""
+    """上傳週次教材前的檢查（同步 DB，由 upload_week_file 丟到 worker thread）。
+
+    封存的班級也收：見 replace_weeks。
+    """
     item = _get_class(session, current_user, class_id)
-    if item.status == TeachingClassStatus.archived:
-        raise BadRequestError(t("teachingClasses.archivedCannotEditWeeklyContent"))
     week = session.get(TeachingClassWeek, week_id)
     if not week or week.class_id != class_id:
         raise NotFoundError(t("teachingClasses.weekNotFound"))
@@ -922,8 +927,6 @@ def delete_week_file(
     current_user: InstructorUser,
 ):
     item = _get_class(session, current_user, class_id)
-    if item.status == TeachingClassStatus.archived:
-        raise BadRequestError(t("teachingClasses.archivedCannotEditWeeklyContent"))
     week = session.get(TeachingClassWeek, week_id)
     task_file = session.get(TeachingClassTaskFile, file_id)
     if (

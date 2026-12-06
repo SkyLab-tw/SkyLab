@@ -6,7 +6,7 @@
 """
 
 import uuid
-from datetime import date, time
+from datetime import date, time, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -82,13 +82,17 @@ def _set(db: Session, item: TeachingClass, enabled: bool, user=TEACHER):
 
 
 def _create(db: Session, user=TEACHER) -> TeachingClass:
-    """走建立班級的端點（精靈第一步與班級對話框都打這支）。"""
+    """走建立班級的端點（精靈第一步與班級對話框都打這支）。
+
+    課表從今天往後推：建班端點不收已經結束的課表，寫死日期的話過了就會開始紅。
+    """
+    start = date.today() + timedelta(days=7)
     body = routes.ClassCreate(
         name="Linux",
         term="115-1",
-        start_date=date(2026, 9, 29),
-        end_date=date(2026, 10, 27),
-        weekday=1,
+        start_date=start,
+        end_date=start + timedelta(days=28),
+        weekday=start.weekday(),
         start_time=time(13, 10),
         end_time=time(16, 0),
     )
