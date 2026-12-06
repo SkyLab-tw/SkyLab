@@ -28,6 +28,7 @@
   "AiFloatingChat.choiceSkipButton": "今すぐ構成を生成",
   "AiFloatingChat.closeAssistantAriaLabel": "AIアシスタントを閉じる",
   "AiFloatingChat.closeLabel": "閉じる",
+  "AiFloatingChat.composerLimitHint": "{{max}}文字まで",
   "AiFloatingChat.composerPlaceholder": "SkyLabに質問、または機能を検索",
   "AiFloatingChat.contextViewingPage": "「{{page}}」を表示中",
   "AiFloatingChat.defaultUserName": "こんにちは",

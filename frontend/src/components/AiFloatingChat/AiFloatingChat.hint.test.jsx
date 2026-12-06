@@ -13,7 +13,8 @@ import { USER_GUIDE_START_EVENT } from "../UserGuide/routeGuides";
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { id: "hint-student" } }) }));
 vi.mock("react-i18next", async (importOriginal) => ({ ...await importOriginal(), useTranslation: () => ({ t: (key) => translations[key] ?? key }) }));
 vi.mock("../../services/aiTemplateRecommendation", () => ({ AiTemplateRecommendationApi: { recommend: vi.fn() } }));
-vi.mock("../../services/aiAssistant", () => ({
+vi.mock("../../services/aiAssistant", async (importOriginal) => ({
+  ...(await importOriginal()),
   AiAssistantService: { surfaces: vi.fn().mockResolvedValue([]), chat: vi.fn() }, matchSurface: () => null,
 }));
 vi.mock("../OctoPet/OctoPet", () => ({ default: () => <span /> }));

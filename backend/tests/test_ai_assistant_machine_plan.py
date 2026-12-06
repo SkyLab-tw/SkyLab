@@ -13,6 +13,7 @@ from app.ai.assistant.machine_plan import (
     PLAN_KEYS,
     resolve_plan,
 )
+from app.ai.assistant.schemas import MAX_USER_MESSAGE_CHARS
 from app.ai.template_recommendation import recommendation_service
 from app.ai.template_recommendation.schemas import (
     ChatMessage,
@@ -242,6 +243,10 @@ def test_every_question_exists_in_every_language(lang: str, key: str) -> None:
     assert chinese is not None
     assert len(plan.question.options) == len(chinese.options) >= 3
     assert all(option.strip() for option in plan.question.options)
+    # 選項做成晶片，點下去就是替使用者送出那句話，所以要放得進使用者訊息的上限
+    assert all(
+        len(option) <= MAX_USER_MESSAGE_CHARS for option in plan.question.options
+    )
     if lang != "zh-TW":
         assert plan.question.text != chinese.text
         assert plan.question.options != chinese.options

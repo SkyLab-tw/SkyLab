@@ -305,7 +305,9 @@ def _build_turn(
         toolbox=toolbox,
         system_prompt=system_prompt,
         history=history,
-        question=request.messages[-1].content.strip(),
+        # 上一輪失敗時結尾會連著好幾則使用者訊息（「我要申請機器」「再試一次」），
+        # 合併後的那一段才是這次問的事；只拿最後一則，回答檢查會看不懂在答什麼
+        question=history[-1]["content"],
     )
 
 

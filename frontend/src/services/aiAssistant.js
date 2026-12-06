@@ -9,6 +9,9 @@ export const AI_ASSISTANT_TIMEOUT_MS = 120_000;
 /* 後端收得下的上限，超過會直接 422，重按幾次都一樣，所以送出前先裁好 */
 export const MAX_ASSISTANT_MESSAGES = 24;
 export const MAX_ASSISTANT_MESSAGE_CHARS = 4000;
+/* 使用者一次能問多長：輸入框的上限。後端用同一個數字驗每一則使用者訊息
+   （app/ai/assistant/schemas.py 的 MAX_USER_MESSAGE_CHARS），改一邊要改另一邊 */
+export const MAX_ASSISTANT_QUESTION_CHARS = 100;
 const MAX_PATH_CHARS = 300;
 const MAX_GUIDE_STEPS = 20;
 const MAX_STATE_ELEMENTS = 60;
@@ -25,28 +28,47 @@ export function assistantLocale(language) {
 }
 
 /**
+ * 截到 limit 個字（JavaScript 的字串長度，跟輸入框的 maxLength 算法相同）。
+ * 表情符號這類字佔兩個長度；剛好切在中間時整個字不要——留下半個，後端會把整個請求
+ * 當成不合法的字串擋掉。
+ */
+export function clipText(value, limit) {
+  const text = String(value ?? "");
+  if (text.length <= limit) return text;
+  const cut = text.slice(0, limit);
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
+}
+
+/**
  * 把對話整理成後端收得下的樣子。
  *
- * 只留 user／assistant 的文字；連續同一個角色的併成一則（失敗的那一輪沒有回覆，
- * 會留下兩則相連的 user，有些模型的對話範本不接受）；開頭一定是 user；只留最近的
- * 幾則，每則截到上限。最後一則不是 user 就代表沒有東西可問，回空陣列。
+ * 只留 user／assistant 的文字；開頭一定是 user；只留最近的幾則，每則截到上限
+ * （使用者的話 100 字、助手的回覆 4000 字）。最後一則不是 user 就代表沒有東西可問，
+ * 回空陣列。
+ *
+ * 相連的同角色訊息不在這裡併成一則（失敗的那一輪沒有回覆，會留下兩則相連的 user）：
+ * 後端的上限算的是使用者打的每一則，併起來就超過了。模型要的 user／assistant 交替
+ * 由後端整理前文時處理。
+ *
+ * 使用者的話會被截到的只有上限實施前留在這段對話裡的舊訊息；新打的字輸入框就擋住了。
  */
 export function normalizeAssistantMessages(messages) {
-  const merged = [];
+  const kept = [];
   for (const message of messages ?? []) {
     if (message?.role !== "user" && message?.role !== "assistant") continue;
     const content = String(message.content ?? "").trim();
-    if (!content) continue;
-    const last = merged[merged.length - 1];
-    if (last?.role === message.role) last.content = `${last.content}\n\n${content}`;
-    else merged.push({ role: message.role, content });
+    if (content) kept.push({ role: message.role, content });
   }
-  if (merged[merged.length - 1]?.role !== "user") return [];
-  const recent = merged.slice(-MAX_ASSISTANT_MESSAGES);
+  if (kept[kept.length - 1]?.role !== "user") return [];
+  const recent = kept.slice(-MAX_ASSISTANT_MESSAGES);
   while (recent.length && recent[0].role !== "user") recent.shift();
   return recent.map((message) => ({
     role: message.role,
-    content: message.content.slice(0, MAX_ASSISTANT_MESSAGE_CHARS),
+    content: clipText(
+      message.content,
+      message.role === "user" ? MAX_ASSISTANT_QUESTION_CHARS : MAX_ASSISTANT_MESSAGE_CHARS,
+    ),
   }));
 }
 

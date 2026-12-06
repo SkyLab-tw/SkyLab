@@ -28,6 +28,7 @@
   "AiFloatingChat.choiceSkipButton": "直接產生配置",
   "AiFloatingChat.closeAssistantAriaLabel": "關閉 AI 助手",
   "AiFloatingChat.closeLabel": "關閉",
+  "AiFloatingChat.composerLimitHint": "最多 {{max}} 個字",
   "AiFloatingChat.composerPlaceholder": "詢問 SkyLab 或尋找功能",
   "AiFloatingChat.contextViewingPage": "正在查看「{{page}}」",
   "AiFloatingChat.defaultUserName": "你好",

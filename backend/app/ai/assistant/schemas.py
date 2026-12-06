@@ -13,6 +13,10 @@ from app.ai.utils import clean_prompt_text
 # 一次對話最多帶幾則進 prompt。前端保存整段對話，但只送最近的這幾則。
 MAX_MESSAGES = 24
 MAX_MESSAGE_CHARS = 4000
+# 使用者一次能問多長，也就是輸入框的上限（前端 services/aiAssistant.js 的
+# MAX_ASSISTANT_QUESTION_CHARS 是同一個數字，改一邊要改另一邊）。算的是使用者打的
+# 每一則：上一輪失敗留下的相連幾則各自送來，由 service._history 併成一則。
+MAX_USER_MESSAGE_CHARS = 100
 MAX_GUIDE_STEPS = 20
 
 AssistantLocale = Literal["zh-TW", "en", "ja"]
@@ -30,6 +34,15 @@ class AssistantMessage(BaseModel):
     @classmethod
     def _clean(cls, text: str) -> str:
         return clean_prompt_text(text)
+
+    @model_validator(mode="after")
+    def _user_message_fits_the_input_box(self) -> AssistantMessage:
+        # 助手的回覆（含卡片的註記）比較長，只有使用者打的字受這個上限管
+        if self.role == "user" and len(self.content) > MAX_USER_MESSAGE_CHARS:
+            raise ValueError(
+                f"a user message is at most {MAX_USER_MESSAGE_CHARS} characters"
+            )
+        return self
 
 
 class GuideStep(BaseModel):

@@ -28,6 +28,7 @@
   "AiFloatingChat.choiceSkipButton": "Generate the config now",
   "AiFloatingChat.closeAssistantAriaLabel": "Close AI assistant",
   "AiFloatingChat.closeLabel": "Close",
+  "AiFloatingChat.composerLimitHint": "Up to {{max}} characters",
   "AiFloatingChat.composerPlaceholder": "Ask SkyLab or search for a feature",
   "AiFloatingChat.contextViewingPage": "Currently viewing \"{{page}}\"",
   "AiFloatingChat.defaultUserName": "there",

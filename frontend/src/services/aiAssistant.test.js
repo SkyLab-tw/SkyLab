@@ -11,7 +11,10 @@ import { apiGet, apiPostEventStream } from "./api";
 import {
   AI_ASSISTANT_TIMEOUT_MS,
   AiAssistantService,
+  MAX_ASSISTANT_MESSAGE_CHARS,
+  MAX_ASSISTANT_QUESTION_CHARS,
   assistantLocale,
+  clipText,
   matchSurface,
   normalizeAssistantMessages,
 } from "./aiAssistant";
@@ -181,22 +184,36 @@ describe("normalizeAssistantMessages", () => {
     expect(result.at(-1)).toEqual({ role: "user", content: "第 40 則" });
   });
 
-  test("丟掉不是對話的項目與空訊息，並截斷過長內容", () => {
-    const result = normalizeAssistantMessages([
+  test("丟掉不是對話的項目與空訊息", () => {
+    expect(normalizeAssistantMessages([
       { role: "system", content: "不該被送出" },
       { role: "assistant", content: "開頭的助手訊息也不送" },
       { role: "user", content: "   " },
-      { role: "user", content: "x".repeat(5000) },
-    ]);
-    expect(result).toHaveLength(1);
-    expect(result[0].content).toHaveLength(4000);
+      { role: "user", content: "  帶我去防火牆  " },
+    ])).toEqual([{ role: "user", content: "帶我去防火牆" }]);
   });
 
-  test("相連的同角色訊息併成一則（上一輪失敗、沒有回覆時會連著兩則 user）", () => {
+  test("每則截到後端收得下的長度：使用者的話 100 字，助手的回覆 4000 字", () => {
+    const result = normalizeAssistantMessages([
+      // 上限實施前留在對話裡的長問題；新打的字輸入框就擋住了
+      { role: "user", content: "問".repeat(150) },
+      { role: "assistant", content: "答".repeat(5000) },
+      { role: "user", content: "然後呢？" },
+    ]);
+    expect(MAX_ASSISTANT_QUESTION_CHARS).toBe(100);
+    expect(result.map((message) => message.content.length)).toEqual([100, MAX_ASSISTANT_MESSAGE_CHARS, 4]);
+  });
+
+  test("相連的使用者訊息各自送出，不併成一則（上一輪失敗、沒有回覆時會連著兩則 user）", () => {
+    /* 後端的 100 字算的是使用者打的每一則；在這裡併起來，兩句合法的話會變成一則超長的 */
+    const first = "問".repeat(100);
     expect(normalizeAssistantMessages([
-      { role: "user", content: "我要申請機器" },
+      { role: "user", content: first },
       { role: "user", content: "再試一次" },
-    ])).toEqual([{ role: "user", content: "我要申請機器\n\n再試一次" }]);
+    ])).toEqual([
+      { role: "user", content: first },
+      { role: "user", content: "再試一次" },
+    ]);
   });
 
   test("最後一則不是使用者的訊息就沒有東西可問", () => {
@@ -205,6 +222,21 @@ describe("normalizeAssistantMessages", () => {
       { role: "assistant", content: "你好" },
     ])).toEqual([]);
     expect(normalizeAssistantMessages(undefined)).toEqual([]);
+  });
+});
+
+describe("clipText", () => {
+  test("沒超過就原樣，超過就截到上限", () => {
+    expect(clipText("帶我去防火牆", 100)).toBe("帶我去防火牆");
+    expect(clipText("問".repeat(101), 100)).toBe("問".repeat(100));
+    expect(clipText(null, 100)).toBe("");
+  });
+
+  test("不留下半個表情符號（後端會把含半個字的請求整個擋掉）", () => {
+    // 🙂 佔兩個長度：第 100、101 個位置
+    const text = `${"問".repeat(99)}🙂好`;
+    expect(clipText(text, 100)).toBe("問".repeat(99));
+    expect(clipText(text, 101)).toBe(`${"問".repeat(99)}🙂`);
   });
 });
 
