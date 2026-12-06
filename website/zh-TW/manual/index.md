@@ -10,7 +10,7 @@
 
 - [登入](/zh-TW/manual/login)：密碼、Google 或 LDAP 登入、兩步驟驗證、服務檢查、首次登入導覽
 - [首頁](/zh-TW/manual/home)：各角色的首頁顯示什麼
-- [帳號設定](/zh-TW/manual/account)：個人資料、密碼、兩步驟驗證、外觀、關於
+- [帳號設定](/zh-TW/manual/account)：個人資料、密碼、兩步驟驗證、外觀、關於，以及回報問題（可附截圖）
 - [我的申請](/zh-TW/manual/my-requests)：申請表單、使用時段、配額、申請單狀態
 - [我的資源](/zh-TW/manual/my-resources)：你的機器清單、主控台與電源操作
 - [資源詳情](/zh-TW/manual/resource-detail)：登入資料、監控、調整規格、快照、備份、防火牆、延期、密碼、共享

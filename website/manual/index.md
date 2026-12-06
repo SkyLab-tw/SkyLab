@@ -10,7 +10,7 @@ Everything you need from the first login to a running machine.
 
 - [Signing in](/manual/login) — password, Google or LDAP login, two-factor authentication, the service check, the first-login tour
 - [Home](/manual/home) — what the home page shows for each role
-- [Account Settings](/manual/account) — profile, password, two-factor authentication, appearance, About
+- [Account Settings](/manual/account) — profile, password, two-factor authentication, appearance, About, and reporting a problem (with screenshots)
 - [My Requests](/manual/my-requests) — the request form, time windows, quotas, request states
 - [My Resources](/manual/my-resources) — the list of your machines, their consoles and power actions
 - [Resource Detail](/manual/resource-detail) — login details, monitoring, spec changes, snapshots, backups, firewall, extension, passwords, sharing
