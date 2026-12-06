@@ -8,19 +8,11 @@ import {
   BOOT_LEAD_OPTIONS,
   classSchedulePayload,
   createClassScheduleForm,
+  scheduleProblem,
   SHUTDOWN_GRACE_OPTIONS,
 } from "../classScheduleForm";
+import ScheduleSlotsField from "../ScheduleSlotsField";
 import styles from "../CourseOperations.module.scss";
-
-const WEEKDAY_KEYS = [
-  "ClassCreateDialog.weekdayMon",
-  "ClassCreateDialog.weekdayTue",
-  "ClassCreateDialog.weekdayWed",
-  "ClassCreateDialog.weekdayThu",
-  "ClassCreateDialog.weekdayFri",
-  "ClassCreateDialog.weekdaySat",
-  "ClassCreateDialog.weekdaySun",
-];
 
 export default function ClassCreateDialog({
   item = null,
@@ -36,6 +28,7 @@ export default function ClassCreateDialog({
   const [error, setError] = useState("");
   const [nameInvalid, setNameInvalid] = useState(false);
   const nameInputRef = useRef(null);
+  const scheduleRef = useRef(null);
 
   function update(key, value) {
     setForm((current) => ({ ...current, [key]: value }));
@@ -46,6 +39,11 @@ export default function ClassCreateDialog({
     if (!form.name.trim()) {
       setNameInvalid(true);
       focusInvalidField(nameInputRef.current);
+      return;
+    }
+    // 課表還不能存（原因就寫在時段欄位下方）：不送出，把游標帶到時段欄位
+    if (scheduleProblem(form)) {
+      focusInvalidField(scheduleRef.current?.querySelector("select"));
       return;
     }
     setSubmitting(true);
@@ -151,39 +149,7 @@ export default function ClassCreateDialog({
           <div className={styles.compactFormSection}>
             <h3>{t("ClassCreateDialog.sectionFixedSchedule")}</h3>
             <div className={styles.createFormGrid}>
-              <label className={styles.field}>
-                <span>{t("ClassCreateDialog.fieldWeekday")}</span>
-                <select
-                  value={form.weekday}
-                  onChange={(event) =>
-                    update("weekday", Number(event.target.value))
-                  }
-                >
-                  {WEEKDAY_KEYS.map((labelKey, index) => (
-                    <option key={labelKey} value={index}>
-                      {t(labelKey)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className={`${styles.field} ${styles.createTimeField}`}>
-                <span>{t("ClassCreateDialog.fieldClassTime")}</span>
-                <div className={styles.timePair}>
-                  <input
-                    type="time"
-                    value={form.startTime}
-                    onChange={(event) =>
-                      update("startTime", event.target.value)
-                    }
-                  />
-                  <i>{t("ClassCreateDialog.timeRangeSeparator")}</i>
-                  <input
-                    type="time"
-                    value={form.endTime}
-                    onChange={(event) => update("endTime", event.target.value)}
-                  />
-                </div>
-              </label>
+              <ScheduleSlotsField ref={scheduleRef} form={form} onChange={setForm} disabled={submitting} />
               <label className={styles.field}>
                 <span>{t("ClassCreateDialog.fieldBootLead")}</span>
                 <select

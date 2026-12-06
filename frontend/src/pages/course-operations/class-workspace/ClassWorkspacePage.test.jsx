@@ -134,8 +134,9 @@ describe("WeeklyContent 封存的班級", () => {
     expect(replaceWeeks).toHaveBeenCalledTimes(1);
     const [classId, payload] = replaceWeeks.mock.calls[0];
     expect(classId).toBe("c1");
+    // 用課次的 id 指定是哪一次上課（一週可以上好幾次，第幾週與日期不再足以指定）
     expect(payload).toEqual([
-      { week_number: 1, session_date: "2026-09-07", title: "Linux 權限", status: "published", files: [] },
+      { id: "1", title: "Linux 權限", target_node_key: null, status: "published", files: [] },
     ]);
     expect(onRefresh).toHaveBeenCalledWith(serverClass);
     cleanup();

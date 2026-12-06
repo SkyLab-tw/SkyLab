@@ -496,9 +496,11 @@ def test_unbuilt_requests_outside_the_window_do_not_block(session):
 
 
 def _teaching_class(session, *, end_date, end_time):
+    """結束日當天有兩段課的班級；``end_time`` 是比較晚那一段的下課時間。"""
     from datetime import time as dtime
 
     from app.models import TeachingClass
+    from tests.utils.class_schedule import add_slot
 
     item = TeachingClass(
         owner_id=uuid.uuid4(),
@@ -507,13 +509,13 @@ def _teaching_class(session, *, end_date, end_time):
         term="115-1",
         start_date=end_date - timedelta(days=90),
         end_date=end_date,
-        weekday=0,
-        start_time=dtime(9, 0),
-        end_time=end_time,
         timezone="Asia/Taipei",
     )
     session.add(item)
     session.flush()
+    weekday = end_date.weekday()
+    add_slot(session, item.id, weekday=weekday, start=dtime(7, 0), end=dtime(8, 0))
+    add_slot(session, item.id, weekday=weekday, start=dtime(9, 0), end=end_time)
     return item
 
 
@@ -552,8 +554,8 @@ def test_class_reservations_stop_counting_after_the_class_ends(session):
     )
     session.commit()
 
-    # 台北 12:00 = UTC 04:00 結束
-    end = pending_capacity.class_end_at(item)
+    # 結束日最晚那一段在台北 12:00 下課 = UTC 04:00 結束
+    end = pending_capacity.class_end_at(session, item)
     assert end == datetime(NOW.year, NOW.month, NOW.day, 4, 0, tzinfo=UTC)
     before = pending_capacity.class_reservation_machines(
         session, active_at=end - timedelta(minutes=1)

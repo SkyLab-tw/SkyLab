@@ -21,6 +21,7 @@ from app.models.teacher_judge_script_artifact import (
     TeacherJudgeScriptStatus,
 )
 from app.models.teacher_judge_session import TeacherJudgeSession
+from tests.utils.class_schedule import any_slot_id
 
 
 @pytest.fixture
@@ -58,10 +59,10 @@ def _seed(engine) -> dict[str, object]:
         session.add(teaching_class)
         session.flush()
         week_one = TeachingClassWeek(
-            class_id=teaching_class.id, week_number=1, session_date=date(2026, 9, 1)
+            class_id=teaching_class.id, slot_id=any_slot_id(session, teaching_class.id), week_number=1, session_date=date(2026, 9, 1)
         )
         week_two = TeachingClassWeek(
-            class_id=teaching_class.id, week_number=2, session_date=date(2026, 9, 8)
+            class_id=teaching_class.id, slot_id=any_slot_id(session, teaching_class.id), week_number=2, session_date=date(2026, 9, 8)
         )
         session.add(week_one)
         session.add(week_two)

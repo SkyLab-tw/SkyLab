@@ -9,8 +9,9 @@
 const UNSAVED_FIELDS = ["title", "target", "status"];
 
 /**
- * 以伺服器的週次為準，把畫面上還沒儲存的欄位依上課日期疊回去。
- * 改過上課日期、週次重新排過時，對不到的週直接用伺服器的值。
+ * 以伺服器的課次為準，把畫面上還沒儲存的欄位依課次 id 疊回去。
+ * 不能用上課日期對：一天可以有兩段課，日期相同的兩個課次會互相蓋掉。
+ * 課表改過、課次換了一批（id 對不到）的直接用伺服器的值。
  *
  * @param {object[]} serverWeeks 剛從伺服器拿到的週次（已 normalize）
  * @param {object[]} localWeeks  畫面上目前的週次
@@ -18,7 +19,7 @@ const UNSAVED_FIELDS = ["title", "target", "status"];
  */
 export function mergeUnsavedWeekEdits(serverWeeks, localWeeks) {
   return serverWeeks.map((serverWeek) => {
-    const local = localWeeks.find((week) => week.date === serverWeek.date);
+    const local = localWeeks.find((week) => String(week.id) === String(serverWeek.id));
     if (!local) return serverWeek;
     const merged = { ...serverWeek };
     for (const field of UNSAVED_FIELDS) merged[field] = local[field];

@@ -97,7 +97,6 @@
   "batch_provision.no_students": "This class has no students, so batch creation cannot proceed.",
   "batch_provision.template_not_ready": "The specified template does not exist or is not ready yet.",
   "batch_provision.insufficient_ip": "Not enough available IPs: {needed} needed, but only {available} remain available",
-  "batch_provision.recurrence_requires_duration": "A schedule must specify both recurrence_rule and recurrence_duration_minutes",
   "batch_provision.class_no_pending_jobs": "Teaching class has no pending batch jobs",
   "batch_provision.class_jobs_not_all_pending": "Teaching class jobs are no longer all pending review.",
   "batch_provision.class_no_capacity_reservation": "Teaching class has no approved capacity reservation",

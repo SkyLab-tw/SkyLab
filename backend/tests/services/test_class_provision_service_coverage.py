@@ -21,6 +21,7 @@ from app.models import (
     Resource,
     TeachingClass,
     TeachingClassMachineNode,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassStudentMachine,
@@ -30,6 +31,7 @@ from app.models import (
 from app.models.base import get_datetime_utc
 from app.services.teaching import class_provision_service as svc
 from app.services.teaching import class_status_service
+from tests.utils.class_schedule import any_slot_id
 
 
 @pytest.fixture
@@ -42,6 +44,7 @@ def session():
             TeachingClassMachineNode.__table__,  # type: ignore[arg-type]
             TeachingClassStudent.__table__,  # type: ignore[arg-type]
             TeachingClassStudentMachine.__table__,  # type: ignore[arg-type]
+            TeachingClassScheduleSlot.__table__,  # type: ignore[arg-type]
             TeachingClassWeek.__table__,  # type: ignore[arg-type]
             BatchProvisionJob.__table__,  # type: ignore[arg-type]
             BatchProvisionTask.__table__,  # type: ignore[arg-type]
@@ -551,12 +554,14 @@ def test_select_course_rebuilds_nodes_and_weeks(session, allow_teaching, monkeyp
     )
     keep = TeachingClassWeek(
         class_id=item.id,
+        slot_id=any_slot_id(session, item.id),
         week_number=1,
         session_date=date(2026, 9, 2),
         target_node_key="web",
     )
     drop = TeachingClassWeek(
         class_id=item.id,
+        slot_id=any_slot_id(session, item.id),
         week_number=2,
         session_date=date(2026, 9, 9),
         target_node_key="db",

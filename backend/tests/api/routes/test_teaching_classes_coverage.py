@@ -2,7 +2,7 @@
 
 import io
 import uuid
-from datetime import date, time
+from datetime import date, time, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +24,7 @@ from app.models import (
     Resource,
     TeachingClass,
     TeachingClassMachineNode,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassTaskFile,
@@ -41,17 +42,19 @@ from app.schemas.teaching_class import (
     ClassPatch,
     CourseSelect,
     MachineNodeIn,
+    ScheduleSlotIn,
     StudentAdd,
     WeekIn,
 )
 from app.services.user import roster_csv
 from tests.utils.class_machines import add_student_machine
+from tests.utils.class_schedule import add_slot, any_slot_id
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 ADMIN = SimpleNamespace(id=uuid.uuid4(), is_superuser=True, role="admin")
 
-# _stub_services 會把課表檢查換成替身；要測真的檢查時用這兩個（載入模組時先留一份）
-REAL_VALIDATE_SCHEDULE = routes.class_lifecycle_service.validate_schedule
+# 這裡的班級都排在 2026 年 9 月，_stub_services 把「課表已經結束」的檢查換成替身；
+# 要測真的檢查時用這個（載入模組時先留一份）
 REAL_ENSURE_SCHEDULE_NOT_ENDED = (
     routes.class_lifecycle_service.ensure_schedule_not_ended
 )
@@ -86,7 +89,6 @@ def _stub_services(monkeypatch, tmp_path):
         recorder("preview", {"ok": True}),
     )
     lifecycle = routes.class_lifecycle_service
-    monkeypatch.setattr(lifecycle, "validate_schedule", recorder("validate_schedule"))
     monkeypatch.setattr(
         lifecycle,
         "ensure_schedule_not_ended",
@@ -129,14 +131,13 @@ def _class(db: Session, *, status=TeachingClassStatus.planning, **overrides):
         "term": "115-1",
         "start_date": date(2026, 9, 1),
         "end_date": date(2026, 9, 15),
-        "weekday": 1,
-        "start_time": time(13, 10),
-        "end_time": time(16, 0),
         "status": status,
     }
     fields.update(overrides)
     item = TeachingClass(**fields)
     db.add(item)
+    # 每週二 13:10–16:00
+    add_slot(db, item.id, weekday=1, start=time(13, 10), end=time(16, 0))
     db.commit()
     db.refresh(item)
     return item
@@ -173,7 +174,7 @@ def _user(db: Session, email: str, role=UserRole.student) -> User:
 
 
 def _week(db: Session, item, number: int, day: date) -> TeachingClassWeek:
-    week = TeachingClassWeek(class_id=item.id, week_number=number, session_date=day)
+    week = TeachingClassWeek(class_id=item.id, slot_id=any_slot_id(db, item.id), week_number=number, session_date=day)
     db.add(week)
     db.commit()
     db.refresh(week)
@@ -321,17 +322,31 @@ def test_create_class(db: Session, _stub_services) -> None:
         term="115-1",
         start_date=date(2026, 9, 1),
         end_date=date(2026, 9, 15),
-        weekday=1,
-        start_time=time(9, 0),
-        end_time=time(12, 0),
+        # 一週兩次：週二上午、週四下午
+        slots=[
+            ScheduleSlotIn(weekday=1, start_time=time(9, 0), end_time=time(12, 0)),
+            ScheduleSlotIn(weekday=3, start_time=time(14, 0), end_time=time(16, 0)),
+        ],
     )
     data = routes.create_class(body, db, TEACHER)
     assert data["name"] == "Net"
     assert data["code"].startswith("cls-")
     assert data["owner_id"] == TEACHER.id
-    assert "generate_weeks" in _stub_services
-    # 課表兩道檢查都要過：期間內要有上課日、結束時間不能已經過了
-    assert len(_stub_services["validate_schedule"]) == 1
+    assert [
+        (slot["weekday"], slot["start_time"]) for slot in data["schedule_slots"]
+    ] == [(1, time(9, 0)), (3, time(14, 0))]
+    # 班級、時段、課次一次建好：9/1–9/15 兩個時段共五次上課
+    assert [
+        (week["week_number"], week["session_date"], week["label_detail"])
+        for week in data["weeks"]
+    ] == [
+        (1, date(2026, 9, 1), "weekday"),
+        (1, date(2026, 9, 3), "weekday"),
+        (2, date(2026, 9, 8), "weekday"),
+        (2, date(2026, 9, 10), "weekday"),
+        (3, date(2026, 9, 15), "weekday"),
+    ]
+    # 存課表時也檢查了結束時間是不是已經過了
     assert len(_stub_services["ensure_schedule_not_ended"]) == 1
     # 老師自己那套機器預設就有，但不算進學生名單
     assert data["instructor_machine"]["user_id"] == TEACHER.id
@@ -362,55 +377,70 @@ def test_update_class_locked_and_applied(db: Session, _stub_services) -> None:
     item = _class(db)
     data = routes.update_class(item.id, ClassPatch(name="Renamed"), db, TEACHER)
     assert data["name"] == "Renamed"
-    # 改課表和建班走同樣兩道檢查
-    assert len(_stub_services["validate_schedule"]) == 1
+    # 改課表和建班走同一支存課表，一樣會檢查結束時間
     assert len(_stub_services["ensure_schedule_not_ended"]) == 1
 
 
 def test_create_and_update_reject_schedules_that_cannot_hold_a_class(
     db: Session, monkeypatch
 ) -> None:
-    """不靠替身，確認路由真的把課表檢查接上了。"""
+    """不靠替身，確認建班與改課表真的會擋下排不出課、或已經結束的課表。"""
     lifecycle = routes.class_lifecycle_service
-    monkeypatch.setattr(lifecycle, "validate_schedule", REAL_VALIDATE_SCHEDULE)
     monkeypatch.setattr(
         lifecycle, "ensure_schedule_not_ended", REAL_ENSURE_SCHEDULE_NOT_ENDED
     )
     next_year = date.today().year + 1
-    fields = {
-        "name": "Net",
-        "term": "115-1",
-        "start_time": time(9, 0),
-        "end_time": time(12, 0),
-    }
-    # 期間只有週六～週日、每週一上課：一週都排不進去
+    fields = {"name": "Net", "term": "115-1"}
+    monday = ScheduleSlotIn(weekday=0, start_time=time(9, 0), end_time=time(12, 0))
+    # 期間只有週六～週日、每週一上課：一次課都排不進去
     saturday = date(next_year, 1, 1)
     while saturday.weekday() != 5:
-        saturday = date.fromordinal(saturday.toordinal() + 1)
-    sunday = date.fromordinal(saturday.toordinal() + 1)
-    with pytest.raises(BadRequestError):
+        saturday += timedelta(days=1)
+    sunday = saturday + timedelta(days=1)
+    with pytest.raises(BadRequestError) as no_session:
         routes.create_class(
-            ClassCreate(start_date=saturday, end_date=sunday, weekday=0, **fields),
+            ClassCreate(
+                start_date=saturday, end_date=sunday, slots=[monday], **fields
+            ),
             db,
             TEACHER,
         )
+    assert "沒有任何上課日" in str(no_session.value)
+    # 請求失敗時 get_db 不 commit：這裡照樣把沒送出的交易收掉
+    db.rollback()
     # 結束時間已經過了
-    with pytest.raises(BadRequestError):
+    with pytest.raises(BadRequestError) as ended:
         routes.create_class(
             ClassCreate(
                 start_date=date(2025, 3, 3),
                 end_date=date(2025, 3, 7),
-                weekday=0,
+                slots=[monday],
                 **fields,
             ),
             db,
             TEACHER,
         )
+    assert "結束時間已經過了" in str(ended.value)
+    db.rollback()
     assert db.exec(select(TeachingClass)).all() == []
+    assert db.exec(select(TeachingClassScheduleSlot)).all() == []
 
-    item = _class(db, start_date=saturday, end_date=sunday, weekday=5)
+    # 準備中的班級改課表：每週六上課、期間是明年的一個週末
+    item = TeachingClass(
+        owner_id=TEACHER.id,
+        name="Linux",
+        code=f"cls-{uuid.uuid4().hex[:8]}",
+        term="115-1",
+        start_date=saturday,
+        end_date=sunday,
+    )
+    db.add(item)
+    add_slot(db, item.id, weekday=5, start=time(9, 0), end=time(12, 0))
+    db.commit()
     with pytest.raises(BadRequestError):
-        routes.update_class(item.id, ClassPatch(weekday=0), db, TEACHER)
+        # 改成每週一上課：期間內就沒有上課日了
+        routes.update_class(item.id, ClassPatch(slots=[monday]), db, TEACHER)
+    db.rollback()
     with pytest.raises(BadRequestError):
         routes.update_class(
             item.id,
@@ -419,8 +449,12 @@ def test_create_and_update_reject_schedules_that_cannot_hold_a_class(
             db,
             TEACHER,
         )
+    db.rollback()
     db.refresh(item)
-    assert (item.weekday, item.end_date) == (5, sunday)
+    assert (item.start_date, item.end_date) == (saturday, sunday)
+    assert [row.weekday for row in db.exec(select(TeachingClassScheduleSlot)).all()] == [
+        5
+    ]
 
 
 # --- extend / archive / reclaim --------------------------------------------
@@ -656,8 +690,7 @@ def test_weekly_content_stays_editable_after_archive(db: Session) -> None:
         item.id,
         [
             WeekIn(
-                week_number=1,
-                session_date=day,
+                id=week.id,
                 title="Recap",
                 status="published",
                 files=[{"id": kept.id}],
@@ -681,9 +714,7 @@ def test_replace_weeks_never_drops_a_week(db: Session) -> None:
     first = _week(db, item, 1, day)
     second = _week(db, item, 2, day)
     with pytest.raises(BadRequestError):
-        routes.replace_weeks(
-            item.id, [WeekIn(week_number=1, session_date=day, title="t")], db, TEACHER
-        )
+        routes.replace_weeks(item.id, [WeekIn(id=first.id, title="t")], db, TEACHER)
     remaining = db.exec(
         select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
     ).all()

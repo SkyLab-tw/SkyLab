@@ -14,6 +14,7 @@ import { useCourseClassQuery, usePracticeMachinesQuery, useWeeklyTasksQuery } fr
 import StatusBadge from "../../../components/StatusBadge/StatusBadge";
 import styles from "./StudentWeekPage.module.scss";
 import { feedbackFor } from "./studentWeekFeedback";
+import { meetingLabel } from "../../../utils/classSchedule";
 
 const EMPTY = [];
 
@@ -153,7 +154,7 @@ export default function StudentWeekPage() {
       <PageHeader
         eyebrow={view.course?.title ?? view.week.teaching_class_name}
         title={view.week.title}
-        subtitle={t("StudentWeekPage.weekMeta", { week: view.week.week_number, date: new Intl.DateTimeFormat(i18n.language, { dateStyle: "long" }).format(new Date(`${view.week.session_date}T00:00:00`)) })}
+        subtitle={t("StudentWeekPage.weekMeta", { label: meetingLabel(view.week), date: new Intl.DateTimeFormat(i18n.language, { dateStyle: "long" }).format(new Date(`${view.week.session_date}T00:00:00`)) })}
       >
         <button type="button" className={styles.backBtn} onClick={() => navigate(`/courses/${classId}`)}><MIcon name="arrow_back" size={18} />{t("StudentWeekPage.back")}</button>
       </PageHeader>

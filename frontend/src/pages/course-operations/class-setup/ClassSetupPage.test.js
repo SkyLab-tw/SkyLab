@@ -17,16 +17,22 @@ describe("furthestReachableStep", () => {
 });
 
 describe("weekPayload", () => {
-  it("keeps the generated class dates and trims checkpoint titles", () => {
-    expect(weekPayload([{ week_number: 1, session_date: "2026-09-07", title: "  完成 SSH 連線  " }])).toEqual([
+  it("names each meeting by its id and trims checkpoint titles", () => {
+    // 第幾週、哪個時段、哪一天由課表決定，改不了；送出只用課次的 id 指定是哪一列
+    expect(weekPayload([{ id: "w1", week_number: 1, session_date: "2026-09-07", title: "  完成 SSH 連線  " }])).toEqual([
       {
-        week_number: 1,
-        session_date: "2026-09-07",
+        id: "w1",
         title: "完成 SSH 連線",
+        target_node_key: null,
         status: "draft",
         files: [],
       },
     ]);
+  });
+
+  it("keeps the machine a meeting's task was aimed at", () => {
+    // 精靈沒有選目標機器的欄位；班級頁設過的不能因為回精靈存一次就被清掉
+    expect(weekPayload([{ id: "w1", title: "SSH", target_node_key: "web" }])[0].target_node_key).toBe("web");
   });
 });
 
@@ -34,8 +40,7 @@ describe("weekPayload files", () => {
   it("只送已上傳檔案的 id，不帶 storage_key", () => {
     const rows = weekPayload([
       {
-        week_number: 1,
-        session_date: "2026-09-07",
+        id: "w1",
         title: "Linux 權限",
         files: [
           { id: "file-1", filename: "lab.pdf", storage_key: "hack.task", target_path: "/root/lab.pdf" },
@@ -52,8 +57,8 @@ describe("weekPayload publishing", () => {
   it("勾選發布時，有主題的週次才會變成學生看得到的狀態", () => {
     const rows = weekPayload(
       [
-        { week_number: 1, session_date: "2026-09-09", title: "Linux 權限" },
-        { week_number: 2, session_date: "2026-09-16", title: "   " },
+        { id: "w1", title: "Linux 權限" },
+        { id: "w2", title: "   " },
       ],
       { publish: true },
     );
@@ -63,7 +68,7 @@ describe("weekPayload publishing", () => {
 
   it("不勾選時維持草稿，學生看不到", () => {
     const rows = weekPayload(
-      [{ week_number: 1, session_date: "2026-09-09", title: "Linux 權限" }],
+      [{ id: "w1", title: "Linux 權限" }],
       { publish: false },
     );
 
@@ -72,7 +77,7 @@ describe("weekPayload publishing", () => {
 
   it("不把已完成的週次降級成 published", () => {
     const rows = weekPayload(
-      [{ week_number: 1, session_date: "2026-09-09", title: "Linux 權限", status: "completed" }],
+      [{ id: "w1", title: "Linux 權限", status: "completed" }],
       { publish: true },
     );
 

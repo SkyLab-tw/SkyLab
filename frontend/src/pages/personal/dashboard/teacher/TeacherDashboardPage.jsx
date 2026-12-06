@@ -11,7 +11,7 @@ import LoadingState from "../../../../components/LoadingState/LoadingState";
 import { formatMonthDay } from "../../../../utils/formatDate";
 import { useToast } from "../../../../hooks/useToast";
 import { useQueryView } from "../../../../hooks/useQueryLoadState";
-import { taipeiDateKey } from "../taipeiDate";
+import { taipeiClock, taipeiDateKey } from "../taipeiDate";
 
 const CLASS_STATUS_KEYS = {
   planning: "TeacherDashboardPage.statusPlanning",
@@ -50,8 +50,7 @@ export function buildTeacherDashboardDemo(now = new Date()) {
       status: "active",
       start_date: today,
       end_date: endDate,
-      weekday: weekdayFromDateKey(addDaysToDateKey(today, 1)),
-      start_time: "13:10:00",
+      schedule_slots: [{ weekday: weekdayFromDateKey(addDaysToDateKey(today, 1)), start_time: "13:10:00", end_time: "16:00:00" }],
       member_count: 28,
       machine_nodes: [{ node_key: "linux" }],
       ready_machines: 26,
@@ -63,8 +62,7 @@ export function buildTeacherDashboardDemo(now = new Date()) {
       status: "active",
       start_date: today,
       end_date: endDate,
-      weekday: weekdayFromDateKey(addDaysToDateKey(today, 2)),
-      start_time: "09:10:00",
+      schedule_slots: [{ weekday: weekdayFromDateKey(addDaysToDateKey(today, 2)), start_time: "09:10:00", end_time: "12:00:00" }],
       member_count: 30,
       machine_nodes: [{ node_key: "linux" }],
       ready_machines: 30,
@@ -76,8 +74,7 @@ export function buildTeacherDashboardDemo(now = new Date()) {
       status: "planning",
       start_date: today,
       end_date: endDate,
-      weekday: weekdayFromDateKey(addDaysToDateKey(today, 4)),
-      start_time: "18:30:00",
+      schedule_slots: [{ weekday: weekdayFromDateKey(addDaysToDateKey(today, 4)), start_time: "18:30:00", end_time: "21:00:00" }],
       member_count: 20,
       machine_nodes: [{ node_key: "docker" }, { node_key: "gateway" }],
       ready_machines: 36,
@@ -87,22 +84,32 @@ export function buildTeacherDashboardDemo(now = new Date()) {
   return { classes: classRows };
 }
 
-export function nextClassSession(item, now = new Date()) {
-  if (!item?.start_date || !item?.end_date) return null;
+/** 這個時段從 now 起最近的一次上課（還沒開始的）；期間內已經沒有就回 null */
+function nextSlotSession(item, slot, now) {
   const start = taipeiDateTime(item.start_date);
   const end = new Date(`${item.end_date}T23:59:59+08:00`);
-  if (now > end) return null;
-  const targetWeekday = Number(item.weekday ?? 0);
+  const startTime = String(slot.start_time ?? "00:00");
   const baseDate = now < start ? item.start_date : taipeiDateKey(now);
-  const daysUntilTarget = (targetWeekday - weekdayFromDateKey(baseDate) + 7) % 7;
+  const daysUntilTarget = (Number(slot.weekday) - weekdayFromDateKey(baseDate) + 7) % 7;
   let sessionDate = addDaysToDateKey(baseDate, daysUntilTarget);
-  let session = taipeiDateTime(sessionDate, String(item.start_time ?? "00:00"));
+  let session = taipeiDateTime(sessionDate, startTime);
   if (session < start || session < now) {
     sessionDate = addDaysToDateKey(sessionDate, 7);
-    session = taipeiDateTime(sessionDate, String(item.start_time ?? "00:00"));
+    session = taipeiDateTime(sessionDate, startTime);
   }
   return session <= end ? session : null;
 }
+
+/** 班級的下一次上課：一週有好幾個時段時，取各時段裡最早的那一次 */
+export function nextClassSession(item, now = new Date()) {
+  if (!item?.start_date || !item?.end_date) return null;
+  if (now > new Date(`${item.end_date}T23:59:59+08:00`)) return null;
+  const sessions = (item.schedule_slots ?? [])
+    .map((slot) => nextSlotSession(item, slot, now))
+    .filter(Boolean);
+  return sessions.length ? new Date(Math.min(...sessions)) : null;
+}
+
 
 function normalizeClass(item) {
   return {
@@ -211,7 +218,7 @@ export default function TeacherDashboardPage() {
       <div className={styles.classList}>{upcoming.length ? upcoming.map(({ item, session }) => {
         const ready = item.totalMachines ? Math.round(item.readyMachines / item.totalMachines * 100) : 0;
         const hint = item.status === "active" ? t("TeacherDashboardPage.machinesReady", { percent: ready }) : item.status === "planning" ? t("TeacherDashboardPage.continueClassSetup") : null;
-        return <button type="button" key={item.id} className={styles.classRow} onClick={() => navigate(`/class-management/${item.id}`)}><span className={styles.classDate}><strong>{formatMonthDay(session)}</strong><small>{String(item.start_time ?? "").slice(0, 5)}</small></span><span className={styles.classMain}><strong>{item.name}</strong><small>{t("TeacherDashboardPage.classMemberSummary", { count: item.students, nodes: item.nodes.length })}</small></span><span className={styles.classState}><em className={styles[`status_${item.status}`]}>{t(CLASS_STATUS_KEYS[item.status] ?? item.status)}</em>{hint && <small>{hint}</small>}</span><MIcon name="chevron_right" size={19} /></button>;
+        return <button type="button" key={item.id} className={styles.classRow} onClick={() => navigate(`/class-management/${item.id}`)}><span className={styles.classDate}><strong>{formatMonthDay(session)}</strong>{/* 一週好幾個時段時每次上課的時間可能不同：顯示這一次的時間，不是班級的某一個固定時間 */}<small>{taipeiClock(session)}</small></span><span className={styles.classMain}><strong>{item.name}</strong><small>{t("TeacherDashboardPage.classMemberSummary", { count: item.students, nodes: item.nodes.length })}</small></span><span className={styles.classState}><em className={styles[`status_${item.status}`]}>{t(CLASS_STATUS_KEYS[item.status] ?? item.status)}</em>{hint && <small>{hint}</small>}</span><MIcon name="chevron_right" size={19} /></button>;
       }) : <EmptyState icon="event_available" title={t("TeacherDashboardPage.noUpcomingClasses")} />}</div>
     </section>
   </div>;

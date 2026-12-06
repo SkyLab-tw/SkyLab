@@ -38,9 +38,6 @@ def create_job(
     template_params: dict[str, Any],
     member_user_ids: list[uuid.UUID],
     initial_status: BatchProvisionJobStatus = BatchProvisionJobStatus.pending_review,
-    recurrence_rule: str | None = None,
-    recurrence_duration_minutes: int | None = None,
-    schedule_timezone: str | None = None,
 ) -> BatchProvisionJob:
     now = datetime.now(UTC)
     job = BatchProvisionJob(
@@ -54,9 +51,6 @@ def create_job(
         done=0,
         failed_count=0,
         created_at=now,
-        recurrence_rule=recurrence_rule,
-        recurrence_duration_minutes=recurrence_duration_minutes,
-        schedule_timezone=schedule_timezone,
     )
     session.add(job)
     session.flush()  # 取得 job.id

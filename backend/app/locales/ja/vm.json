@@ -97,7 +97,6 @@
   "batch_provision.no_students": "クラスに学生がいないため、一括作成を実行できません。",
   "batch_provision.template_not_ready": "指定されたテンプレートが存在しないか、まだ準備ができていません。",
   "batch_provision.insufficient_ip": "利用可能なIPが不足しています：{needed} 個必要ですが、残り {available} 個しかありません",
-  "batch_provision.recurrence_requires_duration": "スケジュールには recurrence_rule と recurrence_duration_minutes の両方を指定する必要があります",
   "batch_provision.class_no_pending_jobs": "このクラスには審査待ちの一括作成ジョブがありません",
   "batch_provision.class_jobs_not_all_pending": "このクラスのジョブがすべて審査待ちの状態ではなくなりました。",
   "batch_provision.class_no_capacity_reservation": "このクラスには承認済みの容量予約がありません",

@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.i18n import t
+from app.domain.class_schedule import MAX_SLOTS
 
 
 def _require_known_timezone(value: str | None) -> str | None:
@@ -28,15 +29,27 @@ def _require_known_timezone(value: str | None) -> str | None:
     return value
 
 
+class ScheduleSlotIn(BaseModel):
+    """每週的一個上課時段。
+
+    帶 ``id`` 是修改既有的時段：它各週的主題、教材與 AI 導師檢查都留著，只是
+    日期跟著搬。沒帶 ``id`` 是新增的時段。清單裡沒出現的既有時段視為移除。
+    """
+
+    id: uuid.UUID | None = None
+    weekday: int = Field(ge=0, le=6, description="Monday=0")
+    start_time: time
+    end_time: time
+
+
 class ClassCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     term: str = Field(min_length=1, max_length=80)
     location: str | None = Field(default=None, max_length=255)
     start_date: date
     end_date: date
-    weekday: int = Field(ge=0, le=6)
-    start_time: time
-    end_time: time
+    # 一週上幾次就幾段，各段的時間可以不同
+    slots: list[ScheduleSlotIn] = Field(min_length=1, max_length=MAX_SLOTS)
     timezone: str = Field(default="Asia/Taipei", min_length=1, max_length=64)
     boot_lead_minutes: int = Field(default=10, ge=0, le=120)
     shutdown_grace_minutes: int = Field(default=30, ge=0, le=240)
@@ -50,9 +63,10 @@ class ClassPatch(BaseModel):
     location: str | None = Field(default=None, max_length=255)
     start_date: date | None = None
     end_date: date | None = None
-    weekday: int | None = Field(default=None, ge=0, le=6)
-    start_time: time | None = None
-    end_time: time | None = None
+    # 沒送表示時段不動；有送就是完整的新清單
+    slots: list[ScheduleSlotIn] | None = Field(
+        default=None, min_length=1, max_length=MAX_SLOTS
+    )
     timezone: str | None = Field(default=None, min_length=1, max_length=64)
     boot_lead_minutes: int | None = Field(default=None, ge=0, le=120)
     shutdown_grace_minutes: int | None = Field(default=None, ge=0, le=240)
@@ -131,8 +145,10 @@ class WeekFileIn(BaseModel):
 
 
 class WeekIn(BaseModel):
-    week_number: int
-    session_date: date
+    """一個課次的內容。第幾週、哪個時段、哪一天由課表決定，這裡改不了，
+    所以只用課次的 id 指定是哪一列。"""
+
+    id: uuid.UUID
     title: str = ""
     # None = 全部機器；否則必須是班級機器節點的 node_key（replace_weeks 檢查）
     target_node_key: str | None = None
@@ -169,6 +185,7 @@ __all__ = [
     "ClassResourceUsageResponse",
     "CourseSelect",
     "MachineNodeIn",
+    "ScheduleSlotIn",
     "StudentAdd",
     "WeekFileIn",
     "WeekIn",

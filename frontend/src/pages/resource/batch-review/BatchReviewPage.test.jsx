@@ -1,11 +1,18 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 
 import BatchReviewPage from "./BatchReviewPage";
 import { batchProvisionKeys } from "../../../queries/batchProvision";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import i18n from "../../../i18n";
+
+// en／ja 語系檔用到才載入
+beforeAll(() => i18n.loadLanguages(["en", "ja"]));
+
+/* 班級的每週時段（後端 schedule_slots）：每週一 09:00–12:00 */
+const MONDAY_MORNING = { id: "s-mon", weekday: 0, start_time: "09:00:00", end_time: "12:00:00" };
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -222,10 +229,54 @@ describe("BatchReviewPage", () => {
     expect(mocks.reviewClass).toHaveBeenCalledWith("class-db", expect.objectContaining({ decision: "rejected" }));
   });
 
+  test("a class batch lists every weekly slot of the class and when its machines power on and off", async () => {
+    const t = vi.spyOn(mocks, "t");
+    mocks.listAll.mockResolvedValue([{
+      ...job("r1", "pending_review", "2026-09-20T00:00:00Z"),
+      // 一週兩次，時間不同；故意不照順序給
+      schedule_slots: [
+        { id: "s-thu", weekday: 3, start_time: "09:10:00", end_time: "12:00:00" },
+        { id: "s-tue", weekday: 1, start_time: "13:10:00", end_time: "16:00:00" },
+      ],
+      boot_lead_minutes: 10,
+      shutdown_grace_minutes: 30,
+    }]);
+
+    await renderPage();
+    await flush();
+    await act(async () => { buttonByText("prefix-r1").click(); });
+    await flush();
+
+    const detail = host.querySelector('[data-guide="batch-review-detail"]');
+    expect(detail.textContent).toContain("每週二 13:10–16:00、週四 09:10–12:00");
+    expect(t).toHaveBeenCalledWith("BatchReviewPage.recurBootWindow", { lead: 10, grace: 30 });
+    t.mockRestore();
+    expect(detail.textContent).toContain("BatchReviewPage.recurBootWindow");
+    // 三個語系都有這句
+    for (const lng of ["zh-TW", "en", "ja"]) {
+      expect(i18n.getResource(lng, "resource", "BatchReviewPage.recurBootWindow"), lng).toBeTypeOf("string");
+    }
+    expect(i18n.t("BatchReviewPage.recurBootWindow", { ns: "resource", lead: 10, grace: 30 }))
+      .toBe("上課前 10 分鐘開機，下課後 30 分鐘關機");
+  });
+
+  test("a batch without weekly slots has no schedule section", async () => {
+    mocks.listAll.mockResolvedValue([job("r1", "pending_review", "2026-09-20T00:00:00Z")]);
+
+    await renderPage();
+    await flush();
+    await act(async () => { buttonByText("prefix-r1").click(); });
+    await flush();
+
+    const detail = host.querySelector('[data-guide="batch-review-detail"]');
+    expect(detail.textContent).not.toContain("BatchReviewPage.recurChipLabel");
+    expect(detail.textContent).not.toContain("BatchReviewPage.recurPreviewToggle");
+  });
+
   test("recurrence preview loads on demand once and re-expanding reuses it", async () => {
     mocks.listAll.mockResolvedValue([{
       ...job("r1", "pending_review", "2026-09-20T00:00:00Z"),
-      recurrence_rule: "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0",
+      schedule_slots: [MONDAY_MORNING],
     }]);
     const preview = deferred();
     mocks.getRecurrencePreview.mockReturnValue(preview.promise);
@@ -259,7 +310,7 @@ describe("BatchReviewPage", () => {
   test("a failed recurrence preview shows a toast and can be retried", async () => {
     mocks.listAll.mockResolvedValue([{
       ...job("r1", "pending_review", "2026-09-20T00:00:00Z"),
-      recurrence_rule: "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0",
+      schedule_slots: [MONDAY_MORNING],
     }]);
     mocks.getRecurrencePreview.mockRejectedValueOnce(new Error("preview down"));
 

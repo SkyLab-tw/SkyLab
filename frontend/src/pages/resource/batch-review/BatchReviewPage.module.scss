@@ -294,13 +294,12 @@
   }
 }
 
-/* 人話版排程（每週四 13:00）為主，原始 RRULE 縮小附在下方供核對 */
+/* 班級的每週時段（每週二 13:10–16:00、週四 09:10–12:00）為主，提前開機與延後關機縮小附在下方 */
 .ruleHuman {
   font-weight: $font-weight-500;
 }
 
 .ruleText {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   overflow-wrap: anywhere;
 }
 

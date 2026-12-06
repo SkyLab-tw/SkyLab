@@ -44,6 +44,7 @@ import FileDropOverlay from "../../../components/FileDropzone/FileDropOverlay";
 import { downloadBlob } from "../../../services/api";
 import { formatDateTime } from "../../../utils/formatDate";
 import { joinClauses, joinList } from "../../../utils/joinList";
+import { compareMeetings, meetingLabel } from "../../../utils/classSchedule";
 import { createRubricAnalysisAutosave } from "./rubricAnalysisAutosave";
 import {
   AiJudgeService,
@@ -516,7 +517,7 @@ export function EmptyWeekHero({ week, onCreate, busy = false }) {
   return (
     <EmptyState
       icon="checklist"
-      title={t("AiJudgePanel.emptyWeekTitle", { week: week.week ?? week.week_number })}
+      title={t("AiJudgePanel.emptyWeekTitle", { label: meetingLabel(week) })}
       description={t("AiJudgePanel.emptyWeekDesc")}
       action={onCreate && (
         <button type="button" className={styles.btnPrimary} disabled={busy} onClick={onCreate}>
@@ -1731,7 +1732,8 @@ function ColumnResizer({ column, side, label, measureSelector, otherSelector }) 
 
 /* ── 週次：一週一個檢查對話 ───────────────────────────── */
 
-/** 週次在清單、下拉選單裡的名稱：「第 N 週 · 主題」，沒填主題時註明 */
+/** 週次在清單、下拉選單裡的名稱：「第 N 週 · 主題」，沒填主題時註明；
+ *  一週上好幾次的班級帶星期（「第 3 週 · 週二 · 主題」），才分得出是哪一次上課 */
 /** 老師發布這週內容後學生才看得到作業，也才能檢查。 */
 export function isWeekPublished(week) {
   return week?.status === "published" || week?.status === "completed";
@@ -1739,7 +1741,7 @@ export function isWeekPublished(week) {
 
 export function weekOptionLabel(week) {
   return jt("weekOption", {
-    week: week.week ?? week.week_number,
+    label: meetingLabel(week),
     title: String(week.title ?? "").trim() || jt("weekNoTopic"),
   });
 }
@@ -1775,9 +1777,9 @@ function WeekSelectField({ weeks, value, onChange, autoFocus = false }) {
   );
 }
 
-/** 預設從第一週開始；沒有第一週時選編號最小的現有週次。 */
+/** 預設從第一次上課開始（依上課日、上課時間；沒有日期的看第幾週）。 */
 export function getDefaultWeekId(weeks) {
-  return [...weeks].sort((a, b) => (a.week_number ?? 0) - (b.week_number ?? 0))[0]?.id ?? "";
+  return [...weeks].sort(compareMeetings)[0]?.id ?? "";
 }
 
 /**
@@ -4727,7 +4729,7 @@ function TeacherWorkspacePanel({ classId, members, weeks = [], machineNodes = []
   const closeWeekSwitcher = useCallback(() => setWeekSwitcherOpen(false), []);
 
   const sortedWeeks = useMemo(
-    () => [...weeks].sort((a, b) => (a.week_number ?? 0) - (b.week_number ?? 0)),
+    () => [...weeks].sort(compareMeetings),
     [weeks],
   );
   // 一週一個對話：用週次找對話；沒掛週次的舊對話不出現在清單上
@@ -4963,7 +4965,7 @@ function TeacherWorkspacePanel({ classId, members, weeks = [], machineNodes = []
     const hasTopic = Boolean(String(week.title ?? "").trim());
     return (
       <>
-        {t("AiJudgePanel.weekRowTitle", { week: week.week_number })}
+        {meetingLabel(week)}
         <span className={hasTopic ? styles.weekRowTopic : styles.weekRowTopicEmpty}>{weekTopic(week)}</span>
       </>
     );

@@ -17,10 +17,13 @@ from app.exceptions import BadRequestError
 from app.models import (
     INSTRUCTOR_ENROLLMENT_STATUS,
     TeachingClass,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassWeek,
 )
+from app.schemas.teaching_class import ScheduleSlotIn
+from tests.utils.class_schedule import add_slot
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 ADMIN = SimpleNamespace(id=uuid.uuid4(), is_superuser=True, role="admin")
@@ -34,6 +37,7 @@ def db():
         tables=[
             TeachingClass.__table__,  # type: ignore[arg-type]
             TeachingClassStudent.__table__,  # type: ignore[arg-type]
+            TeachingClassScheduleSlot.__table__,  # type: ignore[arg-type]
             TeachingClassWeek.__table__,  # type: ignore[arg-type]
         ],
     )
@@ -56,12 +60,10 @@ def _class(db: Session, *, status=TeachingClassStatus.planning) -> TeachingClass
         term="115-1",
         start_date=date(2026, 9, 29),
         end_date=date(2026, 9, 29),
-        weekday=1,
-        start_time=time(0, 0),
-        end_time=time(23, 59),
         status=status,
     )
     db.add(item)
+    add_slot(db, item.id, weekday=1, start=time(0, 0), end=time(23, 59))
     db.commit()
     db.refresh(item)
     return item
@@ -92,9 +94,11 @@ def _create(db: Session, user=TEACHER) -> TeachingClass:
         term="115-1",
         start_date=start,
         end_date=start + timedelta(days=28),
-        weekday=start.weekday(),
-        start_time=time(13, 10),
-        end_time=time(16, 0),
+        slots=[
+            ScheduleSlotIn(
+                weekday=start.weekday(), start_time=time(13, 10), end_time=time(16, 0)
+            )
+        ],
     )
     data = routes.create_class(body, db, user)
     item = db.get(TeachingClass, uuid.UUID(data["id"]))

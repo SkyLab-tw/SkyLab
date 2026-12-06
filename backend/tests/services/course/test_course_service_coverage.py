@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlmodel import Session, SQLModel, create_engine
@@ -13,6 +14,7 @@ from app.exceptions import NotFoundError
 from app.models import (
     INSTRUCTOR_ENROLLMENT_STATUS,
     TeachingClass,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassWeek,
@@ -20,6 +22,7 @@ from app.models import (
     UserRole,
 )
 from app.services.course import course_service
+from tests.utils.class_schedule import any_slot_id
 
 OPENED_AT = datetime(2026, 8, 1, tzinfo=UTC)
 
@@ -61,9 +64,6 @@ def _class(
         owner_id=owner_id,
         start_date=start_date,
         end_date=end_date,
-        weekday=weekday,
-        start_time=time(9),
-        end_time=time(11),
         timezone=timezone,
         status=status,
         first_active_at=first_active_at,
@@ -71,8 +71,20 @@ def _class(
     if created_at is not None:
         item.created_at = created_at
     session.add(item)
+    session.flush()
+    _slot(session, item, weekday, time(9), time(11))
     session.commit()
     return item
+
+
+def _slot(
+    session: Session, item: TeachingClass, weekday: int, start: time, end: time
+) -> None:
+    session.add(
+        TeachingClassScheduleSlot(
+            class_id=item.id, weekday=weekday, start_time=start, end_time=end
+        )
+    )
 
 
 def _enroll(session: Session, teaching_class: TeachingClass, user: User) -> None:
@@ -133,6 +145,8 @@ def _week(
 ) -> TeachingClassWeek:
     week = TeachingClassWeek(
         class_id=teaching_class.id,
+        # 每次上課都掛在班級的某個時段上；這裡不在意是哪一段
+        slot_id=any_slot_id(session, teaching_class.id),
         week_number=week_number,
         session_date=date(2026, 8, 3),
         title=title,
@@ -399,3 +413,44 @@ def test_list_student_schedule_states(session: Session) -> None:
         course_service.list_student_schedule(session, user_id=stranger.id, now=morning)
         == []
     )
+
+
+def test_schedule_of_a_class_meeting_twice_a_week_follows_the_nearest_meeting(
+    session: Session,
+) -> None:
+    """一週上兩次、時間不同：顯示的是離現在最近的那一次，用它自己的時間。"""
+    teacher = _user(session, "t2@example.edu", UserRole.teacher)
+    student = _user(session, "s2@example.edu")
+    wednesday = date(2026, 8, 26)
+    # 週三 09:00–11:00（_class 預設）加上週五 14:00–16:00
+    twice = _class(
+        session,
+        owner_id=teacher.id,
+        code="twice",
+        start_date=wednesday - timedelta(days=7),
+        end_date=wednesday + timedelta(days=30),
+        weekday=wednesday.weekday(),
+    )
+    _slot(session, twice, (wednesday.weekday() + 2) % 7, time(14), time(16))
+    session.commit()
+    _enroll(session, twice, student)
+
+    def at(day: date, hour: int) -> tuple:
+        now = datetime.combine(day, time(hour), tzinfo=ZoneInfo("Asia/Taipei"))
+        (row,) = course_service.list_student_schedule(
+            session, user_id=student.id, now=now.astimezone(UTC)
+        )
+        taipei = ZoneInfo("Asia/Taipei")
+        return (
+            row.state,
+            row.session_date,
+            row.start_at.astimezone(taipei).hour,
+            row.end_at.astimezone(taipei).hour,
+        )
+
+    friday = wednesday + timedelta(days=2)
+    assert at(wednesday, 8) == ("later", wednesday, 9, 11)
+    assert at(wednesday, 12) == ("ended", wednesday, 9, 11)
+    # 週四沒課：下一次是週五下午那一段
+    assert at(wednesday + timedelta(days=1), 10) == ("available", friday, 14, 16)
+    assert at(friday, 15) == ("now", friday, 14, 16)

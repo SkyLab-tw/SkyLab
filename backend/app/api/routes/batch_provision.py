@@ -2,12 +2,14 @@
 
 import uuid
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Query
 
 from app.api.deps import AdminUser, InstructorUser, SessionDep
 from app.core.authorizers import require_teaching_access
 from app.core.i18n import t
+from app.domain import class_schedule
 from app.exceptions import NotFoundError
 from app.models import BatchProvisionJobStatus, TeachingClass
 from app.repositories import batch_provision as bp_repo
@@ -16,10 +18,14 @@ from app.schemas.batch_provision import (
     BatchProvisionReviewRequest,
     RecurrencePreview,
 )
-from app.services.teaching import class_provision_service
+from app.services.teaching import class_provision_service, class_schedule_service
 from app.services.vm import batch_provision_service
 
 router = APIRouter(prefix="/batch-provision", tags=["batch-provision"])
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 @router.get("/{job_id}/status", response_model=BatchProvisionJobPublic)
@@ -69,30 +75,25 @@ def get_recurrence_preview(
     _: AdminUser,
     count: int = Query(default=5, ge=1, le=50),
 ) -> RecurrencePreview:
+    """接下來幾次開機–關機的時段，從班級的每週時段算（和排程器同一套算法）。"""
     job = bp_repo.get_job(session=session, job_id=job_id)
     if not job:
         raise NotFoundError(t("batchProvision.jobNotFound"))
-    if not job.recurrence_rule or not job.recurrence_duration_minutes:
+    teaching_class = session.get(TeachingClass, job.teaching_class_id)
+    if teaching_class is None:
         return RecurrencePreview(windows=[])
-
-    # Iteratively compute the next ``count`` windows by advancing ``after``.
-    from app.services.scheduling.recurrence import compute_next_window
-
-    windows: list[tuple[datetime, datetime]] = []
-    after = datetime.now(UTC)
-    for _i in range(count):
-        result = compute_next_window(
-            rule=job.recurrence_rule,
-            duration_minutes=job.recurrence_duration_minutes,
-            timezone=job.schedule_timezone,
-            after=after,
-        )
-        if result is None:
-            break
-        windows.append(result)
-        # Advance to just past this window's end so the next call returns the
-        # following occurrence rather than the same one.
-        after = result[1]
+    windows = class_schedule.upcoming_boot_windows(
+        slots=class_schedule_service.to_domain(
+            class_schedule_service.list_slots(session, teaching_class.id)
+        ),
+        start_date=teaching_class.start_date,
+        end_date=teaching_class.end_date,
+        timezone=ZoneInfo(teaching_class.timezone),
+        lead_minutes=teaching_class.boot_lead_minutes,
+        grace_minutes=teaching_class.shutdown_grace_minutes,
+        now=_utc_now(),
+        count=count,
+    )
     return RecurrencePreview(windows=windows)
 
 

@@ -180,21 +180,6 @@
   @include form-control;
 }
 
-/* 上課時間是一個「起—迄」控制項，不是兩個獨立欄位；精靈與編輯對話框共用。 */
-.timePair {
-  display: grid;
-  grid-template-columns: 1fr 22px 1fr;
-  align-items: center;
-  gap: 4px;
-}
-
-.timePair i {
-  color: var(--color-text-muted);
-  font-size: $font-size-10;
-  font-style: normal;
-  text-align: center;
-}
-
 /* 卡片底部按鈕列：左右內距跟 .formGrid／.cardHeader／列表列的 22px 一致，按鈕右緣才對得齊上面的欄位。
    跟著內容走的按鈕列不畫分隔線（全站頁內表單的慣例，同建班精靈）；
    固定在畫布下方的機器配置另外補回分隔線（見 .templateMachineWorkspace .actionFooter） */
@@ -1130,11 +1115,6 @@ button.heatAttentionChip {
 }
 
 .createNameField {
-  grid-column: span 2;
-}
-
-/* 上課時間並排兩個時間欄：中文 12 小時制（下午 03:10＋時鐘圖示）放不進三分之一寬，會溢到提前開機的選單底下 */
-.createTimeField {
   grid-column: span 2;
 }
 
@@ -2522,10 +2502,6 @@ button.heatAttentionChip {
 
   .createFormGrid {
     grid-template-columns: 1fr;
-  }
-
-  .createTimeField {
-    grid-column: auto;
   }
 
   .createNameField {

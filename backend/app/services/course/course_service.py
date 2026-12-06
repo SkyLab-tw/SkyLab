@@ -8,7 +8,7 @@
 """
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import sqlalchemy as sa
@@ -16,6 +16,7 @@ from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import SelectOfScalar
 
 from app.core.i18n import t
+from app.domain import class_schedule
 from app.exceptions import NotFoundError
 from app.models import (
     TeachingClass,
@@ -26,6 +27,14 @@ from app.models import (
 )
 from app.models.teaching_class import PUBLISHED_WEEK_STATUSES
 from app.schemas.course import CourseClassStudent, CourseScheduleStudent
+from app.services.teaching import class_schedule_service
+
+_SESSION_STATE_LABELS = {
+    "available": "可課後練習",
+    "later": "今天稍後",
+    "now": "正在上課",
+    "ended": "今天已結束",
+}
 
 
 def published_week_filters() -> tuple[sa.ColumnElement[bool], ...]:
@@ -148,6 +157,9 @@ def list_student_schedule(
         if teacher_ids
         else {}
     )
+    slots_by_class = class_schedule_service.slots_by_class(
+        session, [teaching_class.id for teaching_class in classes]
+    )
     result: list[CourseScheduleStudent] = []
     for teaching_class in classes:
         timezone = _class_timezone(teaching_class)
@@ -155,29 +167,22 @@ def list_student_schedule(
         local_date = local_now.date()
         if not teaching_class.start_date <= local_date <= teaching_class.end_date:
             continue
-        days_until_session = (teaching_class.weekday - local_date.weekday()) % 7
-        session_date = local_date + timedelta(days=days_until_session)
-        if session_date > teaching_class.end_date:
-            days_since_session = (local_date.weekday() - teaching_class.weekday) % 7
-            session_date = local_date - timedelta(days=days_since_session)
-        starts_at = datetime.combine(
-            session_date,
-            teaching_class.start_time,
-            tzinfo=timezone,
+        # 一週可以上好幾次、各次時間不同：顯示離現在最近的那一次
+        slots = class_schedule_service.to_domain(
+            slots_by_class.get(teaching_class.id, [])
         )
-        ends_at = datetime.combine(
-            session_date,
-            teaching_class.end_time,
-            tzinfo=timezone,
+        current_session = class_schedule.session_for_now(
+            teaching_class.start_date, teaching_class.end_date, slots, local_now
         )
-        if session_date != local_date:
-            state, label = "available", "可課後練習"
-        elif local_now < starts_at:
-            state, label = "later", "今天稍後"
-        elif local_now <= ends_at:
-            state, label = "now", "正在上課"
-        else:
-            state, label = "ended", "今天已結束"
+        if current_session is None:
+            # 期間內排不出任何一次課，沒有可以顯示的上課時間
+            continue
+        slot = slots[current_session.slot_index]
+        session_date = current_session.session_date
+        starts_at = datetime.combine(session_date, slot.start_time, tzinfo=timezone)
+        ends_at = datetime.combine(session_date, slot.end_time, tzinfo=timezone)
+        state = current_session.state
+        label = _SESSION_STATE_LABELS[state]
         teacher = teachers.get(teaching_class.owner_id)
         result.append(
             CourseScheduleStudent(
@@ -192,7 +197,7 @@ def list_student_schedule(
                     else t("course.teacher_fallback")
                 ),
                 location=teaching_class.location,
-                state=state,  # type: ignore[arg-type]
+                state=state,
                 label=label,
             )
         )

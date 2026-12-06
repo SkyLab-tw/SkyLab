@@ -9,6 +9,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 from app.models import (
     Resource,
     TeachingClass,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassTaskFile,
@@ -31,6 +32,7 @@ from app.services.course.course_service import (
     list_student_schedule,
 )
 from app.services.course.reminder_service import list_student_reminders
+from tests.utils.class_schedule import add_slot, any_slot_id
 
 
 def _session() -> Session:
@@ -64,15 +66,20 @@ def _linked_class(
         owner_id=teacher.id,
         start_date=session_date - timedelta(days=7),
         end_date=session_date + timedelta(days=30),
-        weekday=session_date.weekday(),
-        start_time=time(9),
-        end_time=time(11),
         status=TeachingClassStatus.active,
         first_active_at=datetime(2026, 8, 1, tzinfo=UTC),
     )
     session.add(teacher)
     session.add(student)
     session.add(teaching_class)
+    # 每週在 session_date 那個星期幾上課，09:00–11:00
+    add_slot(
+        session,
+        teaching_class.id,
+        weekday=session_date.weekday(),
+        start=time(9),
+        end=time(11),
+    )
     session.commit()
     session.add(TeachingClassStudent(class_id=teaching_class.id, user_id=student.id))
     session.commit()
@@ -170,8 +177,14 @@ def test_schedule_keeps_active_course_visible_outside_its_class_day() -> None:
         student=student,
         session_date=monday,
     )
-    teaching_class.weekday = 3
-    session.add(teaching_class)
+    # 改成每週四上課：週一不是上課日
+    slot = session.exec(
+        select(TeachingClassScheduleSlot).where(
+            TeachingClassScheduleSlot.class_id == teaching_class.id
+        )
+    ).one()
+    slot.weekday = 3
+    session.add(slot)
     session.commit()
 
     rows = list_student_schedule(
@@ -203,6 +216,7 @@ def test_weekly_tasks_only_show_published_content_and_pdf(
     )
     published = TeachingClassWeek(
         class_id=teaching_class.id,
+        slot_id=any_slot_id(session, teaching_class.id),
         week_number=1,
         session_date=today,
         title="Linux 權限任務",
@@ -211,6 +225,7 @@ def test_weekly_tasks_only_show_published_content_and_pdf(
     )
     draft = TeachingClassWeek(
         class_id=teaching_class.id,
+        slot_id=any_slot_id(session, teaching_class.id),
         week_number=2,
         session_date=today + timedelta(days=7),
         title="尚未公開任務",
@@ -305,6 +320,7 @@ def test_weekly_tasks_hide_ai_extracted_items_before_script_is_approved() -> Non
     )
     week = TeachingClassWeek(
         class_id=teaching_class.id,
+        slot_id=any_slot_id(session, teaching_class.id),
         week_number=1,
         session_date=date(2026, 8, 25),
         title="Week one task",
@@ -363,6 +379,7 @@ def test_weekly_tasks_show_published_pdf_without_ai_check() -> None:
     )
     week = TeachingClassWeek(
         class_id=teaching_class.id,
+        slot_id=any_slot_id(session, teaching_class.id),
         week_number=1,
         session_date=date(2026, 8, 25),
         title="Week one reading",
@@ -428,6 +445,7 @@ def test_reminders_derive_expiry_review_and_class_task() -> None:
     session.add(
         TeachingClassWeek(
             class_id=teaching_class.id,
+            slot_id=any_slot_id(session, teaching_class.id),
             week_number=1,
             session_date=today,
             title="完成檔案權限 Checkpoint",

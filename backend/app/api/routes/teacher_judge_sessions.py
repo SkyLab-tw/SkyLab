@@ -130,6 +130,7 @@ from app.models.teacher_judge_session import (
     TeacherJudgeSessionStatus,
 )
 from app.services.course import ai_assignment_service
+from app.services.teaching import class_schedule_service
 
 router = APIRouter(
     prefix="/teaching-classes/{teaching_class_id}/judge/sessions",
@@ -374,6 +375,32 @@ def fork_session(
     return session_public(session, cloned)
 
 
+def _default_week_title(session: SessionDep, week: TeachingClassWeek) -> str:
+    """沒填主題的課次，檢查對話的預設名稱。
+
+    一週上好幾次的班級，同一週的幾次要分得出是哪一次：加上星期，同一天
+    有兩段再加上課時間。
+    """
+    slot, detail = class_schedule_service.meeting_slot(
+        class_schedule_service.list_slots(session, week.class_id), week.slot_id
+    )
+    if detail == "week":
+        return t("teacherJudgeSessions.weekDefaultTitle", week=week.week_number)
+    weekday = t(f"teacherJudgeSessions.weekday{slot.weekday}")
+    if detail == "weekday":
+        return t(
+            "teacherJudgeSessions.weekDefaultTitleWeekday",
+            week=week.week_number,
+            weekday=weekday,
+        )
+    return t(
+        "teacherJudgeSessions.weekDefaultTitleWeekdayTime",
+        week=week.week_number,
+        weekday=weekday,
+        time=slot.start_time.strftime("%H:%M"),
+    )
+
+
 @router.put("/weeks/{week_id}", response_model=TeacherJudgeSessionPublic)
 def ensure_week_session(
     teaching_class_id: uuid.UUID,
@@ -391,9 +418,7 @@ def ensure_week_session(
     if existing is not None:
         return session_public(session, existing)
     week = session.get(TeachingClassWeek, week_id)
-    title = (week.title or "").strip() or t(
-        "teacherJudgeSessions.weekDefaultTitle", week=week.week_number
-    )
+    title = (week.title or "").strip() or _default_week_title(session, week)
     try:
         rubric = create_blank_file(
             session=session,

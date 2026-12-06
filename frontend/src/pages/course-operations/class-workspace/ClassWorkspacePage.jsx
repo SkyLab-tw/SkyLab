@@ -54,6 +54,7 @@ import ConnectionDetailPanel from "../../network/firewall/ConnectionDetailPanel"
 import { routeEdges } from "../../network/firewall/utils/buildFlow";
 import { applyMoves, settleDraggedNodes } from "../../network/firewall/utils/nodeSpacing";
 import { joinClauses, joinList, joinSentence } from "../../../utils/joinList";
+import { countedInWeeks, currentMeeting, meetingLabel } from "../../../utils/classSchedule";
 import { runBatch } from "../../../utils/runBatch";
 import DataToolbar from "../../../components/DataToolbar/DataToolbar";
 import BatchBar, { BatchAction } from "../../../components/DataToolbar/BatchBar";
@@ -64,7 +65,7 @@ import ClassWorkflowStepper from "./ClassWorkflowStepper";
 import { CLASS_WORKFLOW_TABS as TABS, POST_ACTIVE_TABS } from "./classWorkflowTabs";
 import { uploadSequentially } from "../../../utils/uploadSequentially";
 import { mergeUnsavedWeekEdits } from "./weeklyEdits";
-import { isWeekVisible, parseStudentEmails, visibleWeekCount, weekFilesPayload } from "../classWeeks";
+import { classSubtitle, isWeekVisible, parseStudentEmails, visibleWeekCount, weekFilesPayload } from "../classWeeks";
 import { environmentSpecs } from "../nodeSpecs";
 import { INTERNET_KEY } from "../../../components/ConnectionDialog/intents";
 import { ThemeContext } from "../../../contexts/ThemeContext";
@@ -83,8 +84,6 @@ function normalizeClass(item) {
     id: String(item.id),
     startDate: item.start_date,
     endDate: item.end_date,
-    startTime: String(item.start_time ?? "").slice(0, 5),
-    endTime: String(item.end_time ?? "").slice(0, 5),
     bootLeadMinutes: item.boot_lead_minutes,
     shutdownGraceMinutes: item.shutdown_grace_minutes,
     nodes: item.machine_nodes ?? [],
@@ -191,8 +190,11 @@ export function Overview({
   } else if (canProvision) {
     capacity = capacityQuery.data ?? null;
   }
-  const today = new Intl.DateTimeFormat("en-CA", { timeZone: item.timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
-  const currentWeek = [...item.weeks].reverse().find((week) => week.date <= today) ?? item.weeks.find((week) => week.date > today);
+  const now = new Date();
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: item.timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+  const clock = new Intl.DateTimeFormat("en-GB", { timeZone: item.timezone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(now);
+  // 一週可以上好幾次、一天也可以有兩段：顯示哪一個課次的規則在 currentMeeting
+  const currentWeek = currentMeeting(item.weeks, today, clock);
   const weekLabel = currentWeek?.date === today ? t("ClassWorkspacePage.weekLabelThisWeek") : currentWeek?.date > today ? t("ClassWorkspacePage.weekLabelNextSession") : currentWeek && currentWeek === item.weeks.at(-1) && today > currentWeek.date ? t("ClassWorkspacePage.weekLabelLastWeek") : t("ClassWorkspacePage.weekLabelCurrentWeek");
   // 建置完成後，checklist 與建機工作只是把狀態面板已經說過的話再說兩次；
   // 一直留著會讓概覽的焦點散掉，只在還沒定案時顯示。
@@ -260,7 +262,7 @@ export function Overview({
     <div className={styles.overviewDetailGrid}>
       <section className={styles.overviewInfoCard} data-guide="class-overview-week">
         <div className={styles.overviewCardHeader}><h2>{weekLabel}</h2><button type="button" onClick={() => onNavigate("weekly")}>{t("ClassWorkspacePage.viewAllWeeksBtn")}<MIcon name="arrow_forward" size={15} /></button></div>
-        {currentWeek ? <div className={styles.currentWeekSummary}><div><span>{t("ClassWorkspacePage.weekNumberLabel", { week: currentWeek.week })}</span><strong>{currentWeek.title || t("ClassWorkspacePage.noTopicSet")}</strong><small>{formatDate(`${currentWeek.date}T00:00:00`)}</small></div><span className={styles.weekFileCount}><MIcon name="attach_file" size={15} />{t("ClassWorkspacePage.fileCountUnit", { count: currentWeek.files.length })}</span></div> : <EmptyState icon="event" title={t("ClassWorkspacePage.noWeeksTitle")} action={<button type="button" className={styles.btnSecondary} onClick={() => onNavigate("weekly")}><MIcon name="calendar_view_week" size={16} />{t("ClassWorkspacePage.tabWeeklyLabel")}</button>} />}
+        {currentWeek ? <div className={styles.currentWeekSummary}><div><span>{meetingLabel(currentWeek)}</span><strong>{currentWeek.title || t("ClassWorkspacePage.noTopicSet")}</strong><small>{formatDate(`${currentWeek.date}T00:00:00`)}</small></div><span className={styles.weekFileCount}><MIcon name="attach_file" size={15} />{t("ClassWorkspacePage.fileCountUnit", { count: currentWeek.files.length })}</span></div> : <EmptyState icon="event" title={t("ClassWorkspacePage.noWeeksTitle")} action={<button type="button" className={styles.btnSecondary} onClick={() => onNavigate("weekly")}><MIcon name="calendar_view_week" size={16} />{t("ClassWorkspacePage.tabWeeklyLabel")}</button>} />}
       </section>
       <div className={styles.stack}>
         <section className={styles.overviewInfoCard} data-guide="class-overview-machines">
@@ -582,21 +584,25 @@ export function WeeklyContent({ item, onRefresh }) {
     setSaving(true);
     try {
       // 教材只送已上傳檔案的 id：storage_key 由後端自己查，不再由前端帶
-      const result = await TeachingClassesService.replaceWeeks(item.id, weeks.map((week) => ({ week_number: week.week, session_date: week.date, title: week.title.trim(), status: week.status, files: weekFilesPayload(week.files) })));
+      // 第幾週、哪個時段、哪一天由課表決定，這裡改不了；只用課次的 id 指定是哪一列。
+      // 這頁沒有選目標機器的欄位，原本設的照樣送回（不送會被清成「全部機器」）
+      const result = await TeachingClassesService.replaceWeeks(item.id, weeks.map((week) => ({ id: week.id, title: week.title.trim(), target_node_key: week.target_node_key ?? null, status: week.status, files: weekFilesPayload(week.files) })));
       unsavedRef.current = false;
       onRefresh(result); toast.success(t("ClassWorkspacePage.weeklySavedMsg"));
     } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.saveFailed")); }
     finally { setSaving(false); }
   }
+  /* 一週一次的班級每列就是一週；一週好幾次時一列是一次上課，數量要說「次」 */
+  const inWeeks = countedInWeeks(weeks);
   return <div className={styles.stack}>
     <section className={styles.card} data-guide="class-weekly-list">
-      <div className={styles.cardHeader}><div><h2>{t("ClassWorkspacePage.weeklyContentHeader", { count: weeks.length })}</h2><p>{t("ClassWorkspacePage.weeklyPublishHint")}</p></div><span className={styles.weekVisibleCount}>{t("ClassWorkspacePage.weeksVisibleCount", { count: visibleWeekCount(weeks) })}</span></div>
+      <div className={styles.cardHeader}><div><h2>{t(inWeeks ? "ClassWorkspacePage.weeklyContentHeader" : "ClassWorkspacePage.weeklyContentHeaderSessions", { count: weeks.length })}</h2><p>{t("ClassWorkspacePage.weeklyPublishHint")}</p></div><span className={styles.weekVisibleCount}>{t(inWeeks ? "ClassWorkspacePage.weeksVisibleCount" : "ClassWorkspacePage.sessionsVisibleCount", { count: visibleWeekCount(weeks) })}</span></div>
       <div className={styles.weekRows}>
         <div className={styles.weekRowsHead}><span>{t("ClassWorkspacePage.weekColWeek")}</span><span>{t("ClassWorkspacePage.topicTaskLabel")}</span><span>{t("ClassWorkspacePage.taskFilesLabel")}</span><span>{t("ClassWorkspacePage.weekColVisible")}</span></div>
         {weeks.map((week) => {
           const published = isWeekVisible(week);
           return <article key={week.id} data-guide="class-weekly-row">
-            <div className={styles.weekDate}><strong>{t("ClassWorkspacePage.weekNumberLabel", { week: week.week })}</strong><span>{week.date}</span></div>
+            <div className={styles.weekDate}><strong>{meetingLabel(week)}</strong><span>{week.date}</span></div>
             <input
               ref={(node) => { titleInputRefs.current[week.id] = node; }}
               className={`${styles.weekTitleInput} ${titleMissingWeek === week.id ? styles.fieldInvalid : ""}`}
@@ -617,7 +623,7 @@ export function WeeklyContent({ item, onRefresh }) {
             <div className={styles.weekVisible} data-guide="class-weekly-visibility">
               <SegmentedControl
                 className={styles.weekStatusControl}
-                ariaLabel={t("ClassWorkspacePage.weekVisibleAria", { week: week.week })}
+                ariaLabel={t("ClassWorkspacePage.weekVisibleAria", { label: meetingLabel(week) })}
                 value={published ? "published" : "draft"}
                 onChange={(value) => setWeekStatus(week, published, value)}
                 options={[
@@ -1458,7 +1464,7 @@ export default function ClassWorkspacePage() {
     <PageHeader
       eyebrow={item.location ? `${item.term} · ${item.location}` : item.term}
       title={item.name}
-      subtitle={t("ClassWorkspacePage.subtitleTemplate", { students: item.students.length, weeks: item.weeks.length, weekday: t(["ClassWorkspacePage.weekdayShortMon", "ClassWorkspacePage.weekdayShortTue", "ClassWorkspacePage.weekdayShortWed", "ClassWorkspacePage.weekdayShortThu", "ClassWorkspacePage.weekdayShortFri", "ClassWorkspacePage.weekdayShortSat", "ClassWorkspacePage.weekdayShortSun"][item.weekday]), start: item.startTime, end: item.endTime })}
+      subtitle={classSubtitle(item, t)}
     >
       <div className={styles.pageActions}>
         <button type="button" className={`${styles.btnSecondary} ${styles.backBtn}`} onClick={() => navigate("/class-management")}><MIcon name="arrow_back" size={18} />{t("ClassWorkspacePage.backToClassManagementBtn")}</button>

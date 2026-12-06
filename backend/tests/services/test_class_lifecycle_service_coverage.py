@@ -7,12 +7,15 @@ from types import SimpleNamespace
 import pytest
 from sqlmodel import Session, SQLModel, create_engine
 
+from app.domain.class_schedule import Slot
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
     BatchProvisionJob,
     TeachingClass,
+    TeachingClassScheduleSlot,
 )
 from app.models.base import get_datetime_utc
+from app.services.scheduling import recurrence_scheduler
 from app.services.teaching import class_lifecycle_service as svc
 
 
@@ -32,54 +35,96 @@ def _class(**overrides) -> TeachingClass:
         "term": "115-1",
         "start_date": date(2026, 9, 1),
         "end_date": date(2026, 9, 30),
-        "weekday": 1,
-        "start_time": time(9, 0),
-        "end_time": time(12, 0),
     }
     values.update(overrides)
     return TeachingClass(**values)
 
 
 def test_validate_schedule_accepts_and_rejects():
-    svc.validate_schedule(_class())
+    # 存課表的完整規則見 tests/services/test_class_schedule_save.py
+    tuesday = Slot(weekday=1, start_time=time(9, 0), end_time=time(12, 0))
+    svc.validate_schedule(date(2026, 9, 1), date(2026, 9, 30), [tuesday])
     with pytest.raises(BadRequestError):
-        svc.validate_schedule(_class(end_date=date(2026, 8, 1)))
+        svc.validate_schedule(date(2026, 9, 1), date(2026, 8, 1), [tuesday])
     with pytest.raises(BadRequestError):
-        svc.validate_schedule(_class(end_time=time(9, 0)))
+        svc.validate_schedule(
+            date(2026, 9, 1),
+            date(2026, 9, 30),
+            [Slot(weekday=1, start_time=time(9, 0), end_time=time(9, 0))],
+        )
+
+
+def _slot_on(weekday: int, start: time = time(9, 0), end: time = time(12, 0)) -> Slot:
+    return Slot(weekday=weekday, start_time=start, end_time=end)
 
 
 def test_validate_schedule_rejects_a_period_without_any_session_day():
-    """期間內沒有上課日就一週都不會產生：老師沒有地方放每週內容，學生也看不到東西。"""
-    # 2026-12-05 是週六；每週一上課、期間只有週末 → 第一次上課日落在結束日之後
-    weekend_only = {"start_date": date(2026, 12, 5), "end_date": date(2026, 12, 6)}
+    """期間內沒有上課日就一次課都排不出來：老師沒有地方放每週內容，學生也看不到東西。"""
+    # 2026-12-05 是週六；每週一上課、期間只有週末 → 排不出任何一次上課
+    weekend = (date(2026, 12, 5), date(2026, 12, 6))
+    saturday_only = (date(2026, 12, 5), date(2026, 12, 5))
     with pytest.raises(BadRequestError):
-        svc.validate_schedule(_class(weekday=0, **weekend_only))
+        svc.validate_schedule(*weekend, [_slot_on(0)])
     with pytest.raises(BadRequestError):
-        svc.validate_schedule(
-            _class(weekday=0, start_date=date(2026, 12, 5), end_date=date(2026, 12, 5))
-        )
+        svc.validate_schedule(*saturday_only, [_slot_on(0)])
     # 上課日落在期間內就可以，只有一次也行
-    svc.validate_schedule(_class(weekday=5, **weekend_only))
-    svc.validate_schedule(
-        _class(weekday=5, start_date=date(2026, 12, 5), end_date=date(2026, 12, 5))
-    )
-    assert svc.planned_week_count(_class(weekday=5, **weekend_only)) == 1
+    svc.validate_schedule(*weekend, [_slot_on(5)])
+    svc.validate_schedule(*saturday_only, [_slot_on(5)])
+    # 一週好幾個時段：有一個排得出課就可以
+    svc.validate_schedule(*weekend, [_slot_on(0), _slot_on(5)])
 
 
 def test_ensure_schedule_not_ended_rejects_a_class_that_is_already_over():
     """結束時間已過的班級，排程器下一輪就會封存：名單與機器都來不及設定，直接擋下。"""
     # 預設時區 Asia/Taipei：2026-09-30 12:00 下課 == 04:00 UTC
     item = _class()
-    svc.ensure_schedule_not_ended(item, now=datetime(2026, 9, 30, 3, 59, tzinfo=UTC))
+    slots = [_slot_on(2)]
+    svc.ensure_schedule_not_ended(
+        item, slots, now=datetime(2026, 9, 30, 3, 59, tzinfo=UTC)
+    )
     with pytest.raises(BadRequestError):
-        svc.ensure_schedule_not_ended(item, now=datetime(2026, 9, 30, 4, 0, tzinfo=UTC))
+        svc.ensure_schedule_not_ended(
+            item, slots, now=datetime(2026, 9, 30, 4, 0, tzinfo=UTC)
+        )
     with pytest.raises(BadRequestError):
-        svc.ensure_schedule_not_ended(item, now=datetime(2026, 12, 6, tzinfo=UTC))
+        svc.ensure_schedule_not_ended(item, slots, now=datetime(2026, 12, 6, tzinfo=UTC))
     # 沒給時間就用現在：結束在未來的課表會過
     upcoming = _class(
         start_date=date.today(), end_date=date.today() + timedelta(days=30)
     )
-    svc.ensure_schedule_not_ended(upcoming)
+    svc.ensure_schedule_not_ended(upcoming, slots)
+
+
+def test_ensure_schedule_not_ended_waits_for_the_latest_slot_of_the_week():
+    """一週好幾個時段：看結束日當天最晚的下課時間，和排程器封存班級是同一個時間點。"""
+    item = _class()
+    slots = [_slot_on(1), _slot_on(3, time(13, 10), time(16, 0))]
+    # 早上那段 12:00 下課已經過了，下午那段 16:00（08:00 UTC）還沒到：班級還沒結束
+    svc.ensure_schedule_not_ended(
+        item, slots, now=datetime(2026, 9, 30, 7, 59, tzinfo=UTC)
+    )
+    with pytest.raises(BadRequestError):
+        svc.ensure_schedule_not_ended(
+            item, slots, now=datetime(2026, 9, 30, 8, 0, tzinfo=UTC)
+        )
+    assert recurrence_scheduler._class_expired(
+        item, _slot_rows(item, slots), datetime(2026, 9, 30, 8, 0, tzinfo=UTC)
+    )
+    assert not recurrence_scheduler._class_expired(
+        item, _slot_rows(item, slots), datetime(2026, 9, 30, 7, 59, tzinfo=UTC)
+    )
+
+
+def _slot_rows(item: TeachingClass, slots: list[Slot]) -> list[TeachingClassScheduleSlot]:
+    return [
+        TeachingClassScheduleSlot(
+            class_id=item.id,
+            weekday=slot.weekday,
+            start_time=slot.start_time,
+            end_time=slot.end_time,
+        )
+        for slot in slots
+    ]
 
 
 def test_clear_schedule_windows(session):

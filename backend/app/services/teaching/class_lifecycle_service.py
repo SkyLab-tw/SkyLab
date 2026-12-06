@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import date, datetime, timedelta
+from collections.abc import Sequence
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from app.core.i18n import t
+from app.domain import class_schedule
+from app.domain.class_schedule import Slot
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
     INSTRUCTOR_ENROLLMENT_STATUS,
@@ -16,21 +20,24 @@ from app.models import (
     BatchProvisionJobStatus,
     BatchProvisionTask,
     BatchProvisionTaskStatus,
+    TeacherJudgeSession,
     TeachingClass,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassStudent,
+    TeachingClassTaskFile,
     TeachingClassWeek,
     User,
     UserRole,
 )
 from app.models.base import get_datetime_utc
 from app.repositories import resource as resource_repo
+from app.schemas.teaching_class import ScheduleSlotIn
 from app.services.course import weekly_task_service
 from app.services.course_environment import upload_store
 from app.services.proxmox import proxmox_service
 from app.services.resource import deletion_service, resource_service
-from app.services.teaching import class_capacity_service, class_provision_service
-from app.services.vm import pending_capacity
+from app.services.teaching import class_capacity_service, class_schedule_service
 
 logger = logging.getLogger(__name__)
 
@@ -53,32 +60,47 @@ def can_join_roster(item: TeachingClass, user: User) -> bool:
     return user.id != item.owner_id and user.role in ROSTER_ROLES
 
 
-def validate_schedule(item: TeachingClass) -> None:
-    """結束日不得早於開始日、下課時間必須晚於上課時間，期間不超過上限。
+_SLOT_PROBLEM_KEYS = {
+    "no_slots": "teachingClasses.scheduleNeedsSlot",
+    "too_many_slots": "teachingClasses.scheduleTooManySlots",
+    "end_not_after_start": "teachingClasses.scheduleInvalid",
+    "overlap": "teachingClasses.scheduleSlotsOverlap",
+}
 
-    期間內還要至少有一個上課日。課次是從「開始日之後第一個上課星期」起每七天
-    推一次，推到結束日之後就一週都不會產生：班級建得起來，老師卻沒有任何一週
-    可以放主題與教材，學生端也沒有內容可看（例如期間只有週六～週日、每週一上課）。
+
+def validate_schedule(start_date: date, end_date: date, slots: Sequence[Slot]) -> None:
+    """課表能不能用：期間、每週時段，而且期間內至少要有一次上課。
+
+    最後一項擋的是「每週二上課、期間卻只有週三到週四」這種一次課都排不出來的
+    課表：班級會一個課次都沒有，機器也永遠不會自動開機。
     """
-    if item.end_date < item.start_date or item.end_time <= item.start_time:
+    if end_date < start_date:
         raise BadRequestError(t("teachingClasses.scheduleInvalid"))
-    validate_schedule_span(item.start_date, item.end_date)
-    if class_provision_service.first_session_date(item) > item.end_date:
-        raise BadRequestError(t("teachingClasses.scheduleNoSessionDay"))
+    problem = class_schedule.slot_problem(slots)
+    if problem is not None:
+        raise BadRequestError(
+            t(_SLOT_PROBLEM_KEYS[problem], max=class_schedule.MAX_SLOTS)
+        )
+    validate_schedule_span(start_date, end_date)
+    if not class_schedule.list_meetings(start_date, end_date, slots, max_weeks=1):
+        raise BadRequestError(t("teachingClasses.scheduleHasNoSessions"))
 
 
 def ensure_schedule_not_ended(
-    item: TeachingClass, *, now: datetime | None = None
+    item: TeachingClass, slots: Sequence[Slot], *, now: datetime | None = None
 ) -> None:
     """結束時間已經過了的課表不收。
 
-    排程器每一輪都會把過了「結束日＋下課時間」的班級封存並回收機器
-    （``recurrence_scheduler._class_expired``，與 ``pending_capacity.class_end_at``
-    同一個時間點）。這種班級建好不到一分鐘就被封存，名單與機器都來不及設定，
-    與其讓老師事後才發現整個班級鎖住，不如在存檔前講清楚。
+    排程器每一輪都會把過了「結束日當天最晚的下課時間」的班級封存並回收機器
+    （``recurrence_scheduler._class_expired``，同一個時間點）。這種班級建好不到
+    一分鐘就被封存，名單與機器都來不及設定，與其讓老師事後才發現整個班級鎖住，
+    不如在存檔前講清楚。
     """
     current = now or get_datetime_utc()
-    if current >= pending_capacity.class_end_at(item):
+    ends_at = class_schedule.class_end_at(
+        item.end_date, slots, ZoneInfo(item.timezone)
+    )
+    if current >= ends_at:
         raise BadRequestError(t("teachingClasses.scheduleAlreadyEnded"))
 
 
@@ -133,75 +155,174 @@ def remove_task_file_blob(storage_key: str | None) -> None:
     upload_store.remove_blob(weekly_task_service.TASK_FILE_ROOT, storage_key)
 
 
-def planned_week_count(item: TeachingClass) -> int:
-    """依目前的課表會產生幾週（與 generate_weeks 的推算方式相同）。"""
-    current = class_provision_service.first_session_date(item)
-    count = 0
-    while current <= item.end_date and count < MAX_CLASS_WEEKS:
-        count += 1
-        current += timedelta(days=7)
-    return count
+def _weeks_with_content(
+    session: Session, weeks: Sequence[TeachingClassWeek]
+) -> list[TeachingClassWeek]:
+    """這些課次裡已經有內容的：填了主題、發布了、有教材，或有 AI 導師檢查。"""
+    ids = [week.id for week in weeks]
+    if not ids:
+        return []
+    with_files = set(
+        session.exec(
+            select(TeachingClassTaskFile.week_id).where(
+                col(TeachingClassTaskFile.week_id).in_(ids)
+            )
+        ).all()
+    )
+    with_judge_sessions = set(
+        session.exec(
+            select(TeacherJudgeSession.teaching_class_week_id).where(
+                col(TeacherJudgeSession.teaching_class_week_id).in_(ids)
+            )
+        ).all()
+    )
+    return [
+        week
+        for week in weeks
+        if week.title.strip()
+        or week.status != "draft"
+        or week.id in with_files
+        or week.id in with_judge_sessions
+    ]
 
 
-def ensure_weeks_not_removed(
-    session: Session, item: TeachingClass, *, rebuild: bool = False
+def _sync_schedule(
+    session: Session,
+    item: TeachingClass,
+    slots: Sequence[tuple[uuid.UUID, Slot]],
 ) -> None:
-    """已建立的週次不能刪：AI導師檢查一週一個對話，週次一刪對話就沒有歸屬。
+    """把時段與課次改成 ``slots``（(時段 id, 時段) 的完整清單）算出來的樣子。
 
-    課表改短（結束日提前、改上課日讓課次變少）會少掉後面的週次，在寫入任何
-    資料前就擋下；``rebuild`` 是整批重建，既有週次全部都會被刪，一樣擋下。
+    課次對應的鍵是「第幾週＋哪個時段」，不是上課日期：改某個時段的星期或開始
+    日期會讓日期整批位移，用日期比對會一筆都對不上，等於把老師填好的主題與
+    教材全部刪掉。用這個鍵，內容留在原本那一列，只是日期跟著搬；新增時段是多
+    出空的課次。
+
+    課表改短或拿掉時段會少掉課次：空的直接刪；已經有內容的（AI 導師檢查一個
+    課次一個對話，課次一刪對話就沒有歸屬）整個擋下。檢查在動到任何資料列之前
+    做完，被擋下時什麼都沒改。
     """
+    current = {
+        row.id: row for row in class_schedule_service.list_slots(session, item.id)
+    }
+    meetings = class_schedule.list_meetings(
+        item.start_date,
+        item.end_date,
+        [slot for _, slot in slots],
+        max_weeks=MAX_CLASS_WEEKS,
+    )
+    planned = {
+        (meeting.week_number, slots[meeting.slot_index][0]): meeting.session_date
+        for meeting in meetings
+    }
     weeks = session.exec(
         select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
     ).all()
-    planned = 0 if rebuild else planned_week_count(item)
-    dropped = sorted(week.week_number for week in weeks if week.week_number > planned)
-    if dropped:
+    dropped = [
+        week for week in weeks if (week.week_number, week.slot_id) not in planned
+    ]
+    blocked = _weeks_with_content(session, dropped)
+    if blocked:
         raise BadRequestError(
             t(
                 "teachingClasses.weeksCannotBeRemoved",
-                weeks="、".join(str(number) for number in dropped),
+                weeks=", ".join(
+                    sorted({week.session_date.isoformat() for week in blocked})
+                ),
             )
         )
 
+    for slot_id, slot in slots:
+        row = current.get(slot_id) or TeachingClassScheduleSlot(
+            id=slot_id, class_id=item.id, weekday=slot.weekday,
+            start_time=slot.start_time, end_time=slot.end_time,
+        )
+        row.weekday = slot.weekday
+        row.start_time = slot.start_time
+        row.end_time = slot.end_time
+        session.add(row)
+    # 新時段要先存在，指向它的課次才寫得進去
+    session.flush()
 
-def generate_weeks(
-    session: Session, item: TeachingClass, *, preserve: bool = False
+    existing = {(week.week_number, week.slot_id): week for week in weeks}
+    for (week_number, slot_id), session_date in planned.items():
+        week = existing.get((week_number, slot_id))
+        if week is None:
+            week = TeachingClassWeek(
+                class_id=item.id,
+                slot_id=slot_id,
+                week_number=week_number,
+                session_date=session_date,
+            )
+        week.session_date = session_date
+        session.add(week)
+    for week in dropped:
+        session.delete(week)
+    # 課次要先刪掉，底下已經沒有課次的時段才刪得掉
+    session.flush()
+    kept_ids = {slot_id for slot_id, _ in slots}
+    for slot_id, row in current.items():
+        if slot_id not in kept_ids:
+            session.delete(row)
+    session.commit()
+
+
+def save_schedule(
+    session: Session,
+    item: TeachingClass,
+    *,
+    slots: Sequence[ScheduleSlotIn] | None = None,
 ) -> None:
-    """依課表產生課次；既有週次沿用原本的主題與教材，只更新日期。
+    """課表定案（建立班級、準備中改課表）：檢查、寫入每週時段、重算課次並 commit。
 
-    對應的鍵是「第幾週」而不是上課日期：改動每週上課日或開始日期會讓所有日期
-    整批位移，用日期比對會一筆都對不上，等於把老師填好的主題與上傳的教材全部
-    刪掉。改用 week_number 之後，第 N 週的內容仍然留在第 N 週，只是日期跟著搬。
+    檢查包含課表本身能不能用（``validate_schedule``）與是不是已經結束
+    （``ensure_schedule_not_ended``）；延長結束日走 ``generate_weeks``，不經過這裡。
 
-    週次只增不減（見 ensure_weeks_not_removed）；``preserve=False`` 只用在剛建立、
-    還沒有任何週次的班級。
+    ``slots`` 是完整的新時段清單：帶 id 的是修改既有時段，沒帶的是新增，沒出現
+    的既有時段移除。``None`` 表示時段不動，只有期間或其他欄位改了。
+    """
+    current = class_schedule_service.list_slots(session, item.id)
+    if slots is None:
+        resolved = [
+            (row.id, Slot(row.weekday, row.start_time, row.end_time))
+            for row in current
+        ]
+    else:
+        known = {row.id for row in current}
+        resolved = []
+        for entry in slots:
+            if entry.id is None:
+                slot_id = uuid.uuid4()
+            elif entry.id in known:
+                # 同一個 id 不能出現兩次
+                known.discard(entry.id)
+                slot_id = entry.id
+            else:
+                raise BadRequestError(t("teachingClasses.scheduleSlotUnknown"))
+            resolved.append(
+                (slot_id, Slot(entry.weekday, entry.start_time, entry.end_time))
+            )
+    planned = [slot for _, slot in resolved]
+    validate_schedule(item.start_date, item.end_date, planned)
+    ensure_schedule_not_ended(item, planned)
+    _sync_schedule(session, item, resolved)
+
+
+def generate_weeks(session: Session, item: TeachingClass) -> None:
+    """照目前的每週時段重算課次（延長結束日之後用），不改時段。
+
+    這裡只檢查期間上限：延長的對象可能是很早以前建立、課表本來就排不出課的
+    班級，不能因為這樣就不讓它延長。
     """
     validate_schedule_span(item.start_date, item.end_date)
-    ensure_weeks_not_removed(session, item, rebuild=not preserve)
-    existing = {
-        row.week_number: row
-        for row in session.exec(
-            select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
-        ).all()
-    }
-    # 課次推算與排程 RRULE 共用同一個「第一次上課日」
-    current = class_provision_service.first_session_date(item)
-    number = 1
-    while current <= item.end_date and number <= MAX_CLASS_WEEKS:
-        row = existing.get(number)
-        if row:
-            row.session_date = current
-            session.add(row)
-        else:
-            session.add(
-                TeachingClassWeek(
-                    class_id=item.id, week_number=number, session_date=current
-                )
-            )
-        current += timedelta(days=7)
-        number += 1
-    session.commit()
+    _sync_schedule(
+        session,
+        item,
+        [
+            (row.id, Slot(row.weekday, row.start_time, row.end_time))
+            for row in class_schedule_service.list_slots(session, item.id)
+        ],
+    )
 
 
 def clear_schedule_windows(session: Session, class_id: uuid.UUID) -> None:
@@ -370,6 +491,7 @@ __all__ = [
     "ensure_schedule_not_ended",
     "generate_weeks",
     "queue_reclaim",
+    "save_schedule",
     "remove_task_file_blob",
     "validate_schedule",
     "validate_schedule_span",

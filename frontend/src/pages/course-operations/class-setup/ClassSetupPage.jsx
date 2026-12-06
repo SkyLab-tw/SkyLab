@@ -10,6 +10,7 @@ import LoadingState from "../../../components/LoadingState/LoadingState";
 import EnvironmentChoice from "../EnvironmentChoice";
 import GroupImportDialog from "../GroupImportDialog";
 import InstructorMachineToggle from "../InstructorMachineToggle";
+import ScheduleSlotsField from "../ScheduleSlotsField";
 import UnregisteredInvite from "../UnregisteredInvite";
 import { emailsAfterInvite, invitableEmails, pendingInviteEmails } from "../rosterInvite";
 import useDialogPresence from "../../../hooks/useDialogPresence";
@@ -24,10 +25,12 @@ import {
 import { focusInvalidField } from "../../../utils/focusField";
 import { formatDate } from "../../../utils/formatDate";
 import { joinClauses, joinList } from "../../../utils/joinList";
+import { countedInWeeks, describeSchedule, meetingLabel } from "../../../utils/classSchedule";
 import {
   BOOT_LEAD_OPTIONS,
   classSchedulePayload,
   createClassScheduleForm,
+  scheduleProblem,
   SHUTDOWN_GRACE_OPTIONS,
 } from "../classScheduleForm";
 import { parseStudentEmails, VISIBLE_WEEK_STATUSES, visibleWeekCount, weekFilesPayload } from "../classWeeks";
@@ -47,34 +50,16 @@ const STEPS = [
   ["review", "ClassSetupPage.stepReviewLabel"],
 ];
 
-const WEEKDAY_FULL_KEYS = [
-  "ClassSetupPage.weekdayFullMon",
-  "ClassSetupPage.weekdayFullTue",
-  "ClassSetupPage.weekdayFullWed",
-  "ClassSetupPage.weekdayFullThu",
-  "ClassSetupPage.weekdayFullFri",
-  "ClassSetupPage.weekdayFullSat",
-  "ClassSetupPage.weekdayFullSun",
-];
-
-const WEEKDAY_SHORT_KEYS = [
-  "ClassSetupPage.weekdayShortMon",
-  "ClassSetupPage.weekdayShortTue",
-  "ClassSetupPage.weekdayShortWed",
-  "ClassSetupPage.weekdayShortThu",
-  "ClassSetupPage.weekdayShortFri",
-  "ClassSetupPage.weekdayShortSat",
-  "ClassSetupPage.weekdayShortSun",
-];
-
 export function weekPayload(weeks, { publish = false } = {}) {
-  return weeks.map((week, index) => {
+  return weeks.map((week) => {
     const title = String(week.title ?? "").trim();
     const status = week.status ?? "draft";
     return {
-      week_number: Number(week.week_number ?? week.week ?? index + 1),
-      session_date: week.session_date ?? week.date,
+      // 第幾週、哪個時段、哪一天由課表決定，這裡改不了；只用課次的 id 指定是哪一列
+      id: String(week.id),
       title,
+      // 精靈沒有選目標機器的欄位：班級頁設過的照原樣送回，不因為在這裡存一次就被清掉
+      target_node_key: week.target_node_key ?? null,
       // 精靈沒有班級頁那種逐週發布鈕；少了這個開關，老師填好的主題會全部停在
       // 草稿，班級建好、狀態變成可上課，學生端卻一週內容都看不到。
       status: publish && title && !VISIBLE_WEEK_STATUSES.includes(status) ? "published" : status,
@@ -158,6 +143,7 @@ export default function ClassSetupPage() {
   const [unregistered, setUnregistered] = useState([]);
   const [draftOpen, setDraftOpen] = useState(false);
   const nameRef = useRef(null);
+  const scheduleRef = useRef(null);
   const emailsRef = useRef(null);
   const fileRef = useRef(null);
   const classCache = useTeachingClassCacheUpdater();
@@ -343,6 +329,8 @@ export default function ClassSetupPage() {
 
   async function saveBasic() {
     if (!form.name.trim()) { markInvalid("name", nameRef); return false; }
+    // 課表還不能存（原因就寫在時段欄位下方）：不送出，把游標帶到時段欄位
+    if (scheduleProblem(form)) { focusInvalidField(scheduleRef.current?.querySelector("select")); return false; }
     const payload = classSchedulePayload(form);
     const saved = classId ? await TeachingClassesService.update(classId, payload) : await TeachingClassesService.create(payload);
     applySaved(saved);
@@ -514,7 +502,8 @@ export default function ClassSetupPage() {
   </div>;
 
   const stepLabel = (number) => t(STEPS[number - 1][1]);
-  const scheduleShort = item ? `${t("ClassSetupPage.weeklyPrefix")}${t(WEEKDAY_SHORT_KEYS[item.weekday])} ${String(item.start_time).slice(0, 5)}` : t("ClassSetupPage.notCreatedYet");
+  // 摘要的位置窄，只寫各時段的星期與上課時間（「每週二 13:10、週四 09:10」）
+  const scheduleShort = item ? describeSchedule(item.schedule_slots, { compact: true }) : t("ClassSetupPage.notCreatedYet");
   // 預估機器跟著第三步目前選的環境即時變動，還沒選就用已存的環境
   const estimateNodes = selectedTemplate?.nodes.length ?? item?.nodes.length ?? 0;
   // 老師自己那一套也會建，要跟第五步容量預檢的台數一致；一位學生都沒有就不會建機，不拿老師那套當預估
@@ -526,7 +515,7 @@ export default function ClassSetupPage() {
     { step: 2, value: studentsReady ? t("ClassSetupPage.studentsCountLabel", { count: item.students.length }) : t("ClassSetupPage.draftStudentsPending") },
     /* 第三步選了環境還沒存：跟「預估機器」一樣即時反映，標「未儲存」，存了才拿掉 */
     { step: 3, value: unsavedTemplate ? t("ClassSetupPage.draftEnvUnsaved", { name: unsavedTemplate.name }) : item?.course_environment?.name ?? t("ClassSetupPage.notSelectedYet") },
-    { step: 4, value: savedTaskCount ? t("ClassSetupPage.weeksConfiguredCount", { done: savedTaskCount, total: item.weeks.length }) : t("ClassSetupPage.summaryOptional") },
+    { step: 4, value: savedTaskCount ? t(countedInWeeks(item.weeks) ? "ClassSetupPage.weeksConfiguredCount" : "ClassSetupPage.sessionsConfiguredCount", { done: savedTaskCount, total: item.weeks.length }) : t("ClassSetupPage.summaryOptional") },
   ];
   const progressText = `${t("ClassSetupPage.progressLabel")} ${t("ClassSetupPage.progressCount", { count: provisionReady })}`;
 
@@ -595,8 +584,7 @@ export default function ClassSetupPage() {
             <label className={styles.full}><span>{t("ClassSetupPage.fieldLocation")}</span><input value={form.location} onChange={(event) => updateForm("location", event.target.value)} placeholder={t("ClassSetupPage.locationPlaceholder")} /></label>
             <label><span>{t("ClassSetupPage.fieldStartDate")}</span><input type="date" value={form.startDate} onChange={(event) => updateForm("startDate", event.target.value)} /></label>
             <label><span>{t("ClassSetupPage.fieldEndDate")}</span><input type="date" value={form.endDate} onChange={(event) => updateForm("endDate", event.target.value)} /></label>
-            <label className={styles.scheduleField}><span>{t("ClassSetupPage.fieldWeekday")}</span><select value={form.weekday} onChange={(event) => updateForm("weekday", Number(event.target.value))}>{WEEKDAY_FULL_KEYS.map((labelKey, index) => <option key={labelKey} value={index}>{t(labelKey)}</option>)}</select></label>
-            <label className={styles.scheduleField}><span>{t("ClassSetupPage.fieldClassTime")}</span><div className={styles.timePair}><input type="time" value={form.startTime} onChange={(event) => updateForm("startTime", event.target.value)} /><i>{t("ClassSetupPage.timeRangeSeparator")}</i><input type="time" value={form.endTime} onChange={(event) => updateForm("endTime", event.target.value)} /></div></label>
+            <ScheduleSlotsField ref={scheduleRef} form={form} onChange={setForm} disabled={busy} />
             <Disclosure className={styles.advanced} bodyClassName={styles.advancedGrid} data-guide="class-setup-advanced" icon="tune" label={t("ClassSetupPage.advancedSettings")}><label><span>{t("ClassSetupPage.fieldTerm")}</span><input value={form.term} onChange={(event) => updateForm("term", event.target.value)} /></label><label><span>{t("ClassSetupPage.fieldBootLead")}</span><select value={form.bootLeadMinutes} onChange={(event) => updateForm("bootLeadMinutes", Number(event.target.value))}>{BOOT_LEAD_OPTIONS.map((minutes) => <option key={minutes} value={minutes}>{minutes === 0 ? t("ClassSetupPage.bootLeadOnTime") : t("ClassSetupPage.bootLeadMinutesOption", { minutes })}</option>)}</select></label><label><span>{t("ClassSetupPage.fieldShutdownGrace")}</span><select value={form.shutdownGraceMinutes} onChange={(event) => updateForm("shutdownGraceMinutes", Number(event.target.value))}>{SHUTDOWN_GRACE_OPTIONS.map((minutes) => <option key={minutes} value={minutes}>{minutes === 0 ? t("ClassSetupPage.shutdownGraceImmediate") : t("ClassSetupPage.shutdownGraceMinutesOption", { minutes })}</option>)}</select></label></Disclosure>
           </div>
         </>}
@@ -672,10 +660,10 @@ export default function ClassSetupPage() {
         </>}
 
         {step === 4 && <>
-          <div className={styles.sectionHeader}><div><h2>{t("ClassSetupPage.step4Title")}</h2><p>{t("ClassSetupPage.step4Desc")}</p></div><em>{t("ClassSetupPage.weeksConfiguredCount", { done: taskCount, total: weeks.length })}</em></div>
+          <div className={styles.sectionHeader}><div><h2>{t("ClassSetupPage.step4Title")}</h2><p>{t("ClassSetupPage.step4Desc")}</p></div><em>{t(countedInWeeks(weeks) ? "ClassSetupPage.weeksConfiguredCount" : "ClassSetupPage.sessionsConfiguredCount", { done: taskCount, total: weeks.length })}</em></div>
           <label className={styles.publishToggle} data-guide="class-setup-publish-weeks"><input type="checkbox" checked={publishWeeks} onChange={(event) => setPublishWeeks(event.target.checked)} /><div><strong>{t("ClassSetupPage.publishWeeksLabel")}</strong><small>{t("ClassSetupPage.publishWeeksHint")}</small></div></label>
           <div className={styles.weekList} data-guide="class-setup-weeks">{weeks.map((week, index) => <label key={week.id ?? week.session_date}>
-            <span><strong>{t("ClassSetupPage.weekNumberLabel", { week: week.week_number ?? index + 1 })}</strong><small>{formatClassDay(week.session_date)}</small></span>
+            <span><strong>{meetingLabel(week)}</strong><small>{formatClassDay(week.session_date)}</small></span>
             {/* 範例只放第一週，18 列都重複同一句反而像是已經填好的內容 */}
             <input value={week.title ?? ""} onChange={(event) => setWeeks((current) => current.map((row, rowIndex) => rowIndex === index ? { ...row, title: event.target.value } : row))} placeholder={index === 0 ? t("ClassSetupPage.weekTitlePlaceholder") : undefined} />
           </label>)}</div>
@@ -714,7 +702,7 @@ export default function ClassSetupPage() {
             <SummaryLine done={Boolean(item)} label={t("ClassSetupPage.summaryLabelSchedule")} value={item ? `${formatClassDay(item.start_date)} ${t("ClassSetupPage.scheduleDateTo")} ${formatClassDay(item.end_date)} · ${scheduleShort}` : t("ClassSetupPage.notCreatedYet")} onOpen={() => switchStep(1)} />
             <SummaryLine done={studentsReady} label={t("ClassSetupPage.summaryLabelStudents")} value={t("ClassSetupPage.studentsCountLabel", { count: item?.students.length ?? 0 })} onOpen={() => switchStep(2)} />
             <SummaryLine done={environmentReady} label={t("ClassSetupPage.summaryLabelEnvironment")} value={item?.course_environment ? t("ClassSetupPage.envSummaryValue", { name: item.course_environment.name, count: item.nodes.length }) : t("ClassSetupPage.notSelectedYet")} onOpen={() => switchStep(3)} />
-            <SummaryLine done={savedTaskCount > 0} optional label={t("ClassSetupPage.summaryLabelTasks")} value={t("ClassSetupPage.weeksSetSummary", { done: savedTaskCount, total: item?.weeks.length ?? 0, visible: visibleWeekCount(item?.weeks ?? []) })} onOpen={() => switchStep(4)} />
+            <SummaryLine done={savedTaskCount > 0} optional label={t("ClassSetupPage.summaryLabelTasks")} value={t(countedInWeeks(item?.weeks) ? "ClassSetupPage.weeksSetSummary" : "ClassSetupPage.sessionsSetSummary", { done: savedTaskCount, total: item?.weeks.length ?? 0, visible: visibleWeekCount(item?.weeks ?? []) })} onOpen={() => switchStep(4)} />
           </div>
         </>}
 

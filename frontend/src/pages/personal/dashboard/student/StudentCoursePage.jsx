@@ -36,6 +36,7 @@ import {
 import StatusBadge from "../../../../components/StatusBadge/StatusBadge";
 import styles from "./StudentCoursePage.module.scss";
 import { feedbackFor } from "../../courses/studentWeekFeedback";
+import { countedInWeeks, meetingLabel } from "../../../../utils/classSchedule";
 
 /** AI 任務的每個檢查項目可被自動判定的程度。
  *  這是檢查方式的說明、不是結果，一律中性灰；以前「老師人工確認」用紅色，學生會以為出錯了 */
@@ -352,7 +353,7 @@ export default function StudentCoursePage() {
             <div>
               <h2 id="task-title">{t("StudentCoursePage.tasksTitle")}</h2>
               {weeklyAssignmentGroups.length > 0 && (
-                <p>{t("StudentCoursePage.weeksSummary", { count: weeklyAssignmentGroups.length })}</p>
+                <p>{t(countedInWeeks(view.weeklyTasks) ? "StudentCoursePage.weeksSummary" : "StudentCoursePage.sessionsSummary", { count: weeklyAssignmentGroups.length })}</p>
               )}
             </div>
           </div>
@@ -392,7 +393,7 @@ export default function StudentCoursePage() {
                         <span className={styles.assignmentTitle}>
                           <strong>{weekTitle}</strong>
                           <small>
-                            {group.week ? t("StudentCoursePage.weekMeta", { week: group.week.week_number, date: group.week.session_date }) : formatAssignmentDate(firstAssignment.approved_at)}
+                            {group.week ? t("StudentCoursePage.weekMeta", { label: meetingLabel(group.week), date: group.week.session_date }) : formatAssignmentDate(firstAssignment.approved_at)}
                             {" · "}{t("StudentCoursePage.itemsCount", { count: itemCount })}
                           </small>
                         </span>
@@ -487,7 +488,7 @@ export default function StudentCoursePage() {
                 <h2 id="today-class-title">{t("StudentCoursePage.thisWeekTitle")}</h2>
                 <p>
                   {currentWeek
-                    ? t("StudentCoursePage.thisWeekDesc", { week: currentWeek.week_number, title: currentWeek.title })
+                    ? t("StudentCoursePage.thisWeekDesc", { label: meetingLabel(currentWeek), title: currentWeek.title })
                     : t("StudentCoursePage.thisWeekNone")}
                 </p>
               </div>

@@ -16,6 +16,7 @@ from app.ai.teacher_judge import service as teacher_judge_service
 from app.models.teacher_judge_file import TeacherJudgeFile
 from app.models.teacher_judge_session import TeacherJudgeSession
 from app.models.teaching_class import TeachingClassWeek
+from tests.utils.class_schedule import any_slot_id
 
 
 def patch_teacher_judge_vllm_settings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,6 +140,7 @@ def make_script_workspace(
         )
         week = TeachingClassWeek(
             class_id=class_id,
+            slot_id=any_slot_id(db, class_id),
             week_number=number,
             session_date=date(2026, 9, 1),
             status="published",

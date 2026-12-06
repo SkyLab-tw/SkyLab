@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from sqlmodel import Session, col, delete, select
 
@@ -39,51 +39,14 @@ from app.repositories import batch_provision as bp_repo
 from app.repositories import resource as resource_repo
 from app.services.proxmox import provisioning_service, proxmox_service
 from app.services.resource import resource_service
-from app.services.scheduling.recurrence import build_weekly_rule
 from app.services.teaching import class_capacity_service
 from app.services.teaching.student_machine_mapping import upsert_student_machine_mapping
 from app.services.vm import batch_provision_service
 
 logger = logging.getLogger(__name__)
 
-DAY_CODE = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
-
 # running 超過這段時間沒完成的 task，重試時視為 worker 已死而非仍在進行
 STALE_TASK_MINUTES = 30
-
-
-def first_session_date(item: TeachingClass) -> date:
-    """課程期間內第一個落在「每週上課日」的日期。
-
-    ``start_date`` 只是課程期間的起點，它的星期未必等於 ``weekday``（例如學期
-    從週一開始、但每週三上課），所以課次與排程都必須從這裡推算。
-    """
-    return item.start_date + timedelta(
-        days=(item.weekday - item.start_date.weekday()) % 7
-    )
-
-
-def recurrence_rule(item: TeachingClass) -> tuple[str, int]:
-    """回傳 (RRULE, 每次開機時長分鐘)：開機提前 boot_lead，關機延後 grace。"""
-    first_session = first_session_date(item)
-    start = datetime.combine(first_session, item.start_time) - timedelta(
-        minutes=item.boot_lead_minutes
-    )
-    duration = (
-        int(
-            (
-                datetime.combine(first_session, item.end_time)
-                - datetime.combine(first_session, item.start_time)
-            ).total_seconds()
-            / 60
-        )
-        + item.boot_lead_minutes
-        + int(getattr(item, "shutdown_grace_minutes", 0) or 0)
-    )
-    return (
-        build_weekly_rule([DAY_CODE[start.weekday()]], start.hour, start.minute),
-        duration,
-    )
 
 
 def node_source_params(node: TeachingClassMachineNode) -> dict:
@@ -110,8 +73,10 @@ def submit_node_job(
     member_user_ids: list[uuid.UUID],
     retry: bool = False,
 ) -> uuid.UUID:
-    """替一個機器節點建立批次佈建 job，回傳 job id。"""
-    rule, duration = recurrence_rule(item)
+    """替一個機器節點建立批次佈建 job，回傳 job id。
+
+    開關機的時間不寫在 job 上：排程器每輪直接從班級的每週時段算。
+    """
     retry_suffix = f"-r{uuid.uuid4().hex[:8]}" if retry else ""
     return batch_provision_service.submit_batch_job_for_users(
         session=session,
@@ -136,9 +101,6 @@ def submit_node_job(
             "expiry_date": item.end_date.isoformat(),
             "ip_reservation_prefix": f"{item.id}:{node.node_key}",
         },
-        recurrence_rule=rule,
-        recurrence_duration_minutes=duration,
-        schedule_timezone=item.timezone,
         capacity_reserved=True,
     )
 
@@ -672,14 +634,11 @@ def review_teaching_class(
 
 
 __all__ = [
-    "DAY_CODE",
     "STALE_TASK_MINUTES",
-    "first_session_date",
     "node_source_params",
     "provision_class",
     "reconcile_class",
     "recover_existing_task_resource",
-    "recurrence_rule",
     "reset_failed_class",
     "retry_failed_class",
     "revert_class_to_planning",

@@ -637,9 +637,8 @@ def test_recurrence_preview_default_count_still_works(
     monkeypatch.setattr(
         batch_provision_route.bp_repo,
         "get_job",
-        lambda **_kw: SimpleNamespace(
-            recurrence_rule=None, recurrence_duration_minutes=None
-        ),
+        # 班級查不到：沒有時段可以算，預覽是空的
+        lambda **_kw: SimpleNamespace(teaching_class_id=uuid.uuid4()),
     )
 
     response = api_client.get(

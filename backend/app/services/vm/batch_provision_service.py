@@ -38,10 +38,12 @@ from app.schemas.batch_provision import (
     BatchProvisionJobPublic,
     BatchProvisionJobSpec,
     BatchProvisionTaskPublic,
+    ScheduleSlotPublic,
 )
 from app.services.network import ip_management_service
 from app.services.proxmox import provisioning_service, proxmox_service
 from app.services.resource import quota_service
+from app.services.teaching import class_schedule_service
 from app.services.teaching.student_machine_mapping import upsert_student_machine_mapping
 from app.services.template import clone_service, password_policy
 from app.utils.login_password import generate_login_password
@@ -73,9 +75,6 @@ def submit_batch_job_for_users(
     hostname_prefix: str,
     params: dict,
     teaching_class_id: uuid.UUID,
-    recurrence_rule: str | None = None,
-    recurrence_duration_minutes: int | None = None,
-    schedule_timezone: str | None = None,
     capacity_reserved: bool = False,
 ) -> uuid.UUID:
     """Create a reviewed batch for an explicit class-student roster."""
@@ -105,11 +104,6 @@ def submit_batch_job_for_users(
             )
         )
 
-    if recurrence_rule and not recurrence_duration_minutes:
-        raise BadRequestError(
-            t("batch_provision.recurrence_requires_duration")
-        )
-
     job = bp_repo.create_job(
         session=session,
         teaching_class_id=teaching_class_id,
@@ -119,9 +113,6 @@ def submit_batch_job_for_users(
         template_params=params,
         member_user_ids=member_user_ids,
         initial_status=BatchProvisionJobStatus.pending_review,
-        recurrence_rule=recurrence_rule,
-        recurrence_duration_minutes=recurrence_duration_minutes,
-        schedule_timezone=schedule_timezone,
     )
 
     logger.info(
@@ -250,9 +241,21 @@ def to_public(session: Session, job: BatchProvisionJob) -> BatchProvisionJobPubl
         reviewer_email=reviewer.email if reviewer else None,
         reviewed_at=job.reviewed_at,
         review_comment=job.review_comment,
-        recurrence_rule=job.recurrence_rule,
-        recurrence_duration_minutes=job.recurrence_duration_minutes,
-        schedule_timezone=job.schedule_timezone,
+        schedule_slots=[
+            ScheduleSlotPublic(
+                weekday=slot.weekday,
+                start_time=slot.start_time,
+                end_time=slot.end_time,
+            )
+            for slot in class_schedule_service.list_slots(
+                session, job.teaching_class_id
+            )
+        ],
+        boot_lead_minutes=teaching_class.boot_lead_minutes if teaching_class else None,
+        shutdown_grace_minutes=(
+            teaching_class.shutdown_grace_minutes if teaching_class else None
+        ),
+        schedule_timezone=teaching_class.timezone if teaching_class else None,
         next_window_start=job.next_window_start,
         next_window_end=job.next_window_end,
         spec=spec,
@@ -500,7 +503,6 @@ def _process_task(*, job_id: uuid.UUID, task_id: uuid.UUID) -> None:
         resource_type = job.resource_type
         teaching_class_id = job.teaching_class_id
         hostname = _build_hostname(job.hostname_prefix, member_index)
-        start_on_create = job.recurrence_rule is None
         teaching_class = session.get(TeachingClass, teaching_class_id)
         class_archived = (
             teaching_class is None
@@ -541,7 +543,8 @@ def _process_task(*, job_id: uuid.UUID, task_id: uuid.UUID) -> None:
                 hostname=hostname,
                 user_id=user_id,
                 params=params,
-                start=start_on_create,
+                # 班級機器建好先不開機：開關機由排程器照班級課表處理
+                start=False,
                 batch_job_id=job_id,
                 teaching_class_id=teaching_class_id,
                 target_node=_class_target_node(

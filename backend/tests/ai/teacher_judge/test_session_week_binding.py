@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from datetime import date, time
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +20,7 @@ from app.api.routes import teacher_judge_sessions as routes
 from app.models import TeachingClassWeek
 from app.models.teacher_judge_session import TeacherJudgeSession
 from tests.ai.teacher_judge.helpers import make_session, make_teacher_judge_file
+from tests.utils.class_schedule import add_slot
 
 USER = SimpleNamespace(id=uuid.uuid4())
 
@@ -28,10 +29,12 @@ USER = SimpleNamespace(id=uuid.uuid4())
 def ctx(monkeypatch: pytest.MonkeyPatch):
     with make_session() as db:
         class_id = uuid.uuid4()
+        slot = add_slot(db, class_id)
         weeks = []
         for number, title in [(1, "Linux 權限"), (2, ""), (3, "網站部署")]:
             week = TeachingClassWeek(
                 class_id=class_id,
+                slot_id=slot.id,
                 week_number=number,
                 session_date=date(2026, 9, number * 7),
                 title=title,
@@ -96,7 +99,39 @@ def test_ensure_week_session_creates_once_and_then_returns_the_same(ctx) -> None
 def test_ensure_week_session_names_untitled_weeks_by_number(ctx) -> None:
     db, class_id, weeks, _ = ctx
     created = routes.ensure_week_session(class_id, weeks[1].id, db, USER)
-    assert "2" in created.title
+    assert created.title == "第 2 週檢查"
+
+
+def _untitled_meeting(db, class_id, slot, day: date) -> TeachingClassWeek:
+    week = TeachingClassWeek(
+        class_id=class_id, slot_id=slot.id, week_number=2, session_date=day
+    )
+    db.add(week)
+    db.commit()
+    return week
+
+
+def test_untitled_meetings_of_a_twice_a_week_class_are_named_with_the_weekday(
+    ctx,
+) -> None:
+    """一週上兩次：同一週的兩次沒填主題時，預設名稱要分得出是哪一次。"""
+    db, class_id, weeks, _ = ctx
+    thursday = add_slot(db, class_id, weekday=3, start=time(14), end=time(16))
+    lab = _untitled_meeting(db, class_id, thursday, date(2026, 9, 10))
+
+    created = routes.ensure_week_session(class_id, lab.id, db, USER)
+
+    assert created.title == "第 2 週週四檢查"
+
+
+def test_two_untitled_meetings_on_the_same_day_are_named_with_the_time(ctx) -> None:
+    db, class_id, weeks, _ = ctx
+    afternoon = add_slot(db, class_id, weekday=1, start=time(14, 10), end=time(16))
+    later = _untitled_meeting(db, class_id, afternoon, date(2026, 9, 14))
+
+    created = routes.ensure_week_session(class_id, later.id, db, USER)
+
+    assert created.title == "第 2 週週二 14:10 檢查"
 
 
 def test_ensure_week_session_returns_the_existing_conversation(ctx) -> None:

@@ -15,14 +15,17 @@ from app.exceptions import BadRequestError
 from app.models import (
     TeachingClass,
     TeachingClassMachineNode,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassTaskFile,
     TeachingClassWeek,
     VMTemplate,
     VMTemplateStatus,
 )
+from app.models.teacher_judge_session import TeacherJudgeSession
 from app.services.teaching import class_lifecycle_service
 from app.services.user import roster_csv
+from tests.utils.class_schedule import add_slot, any_slot_id
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 
@@ -35,8 +38,10 @@ def db():
         tables=[
             TeachingClass.__table__,  # type: ignore[arg-type]
             TeachingClassMachineNode.__table__,  # type: ignore[arg-type]
+            TeachingClassScheduleSlot.__table__,  # type: ignore[arg-type]
             TeachingClassWeek.__table__,  # type: ignore[arg-type]
             TeachingClassTaskFile.__table__,  # type: ignore[arg-type]
+            TeacherJudgeSession.__table__,  # type: ignore[arg-type]
             VMTemplate.__table__,  # type: ignore[arg-type]
         ],
     )
@@ -59,15 +64,14 @@ def _class(db: Session, **overrides) -> TeachingClass:
         "term": "115-1",
         "start_date": date(2026, 9, 1),
         "end_date": date(2026, 9, 15),
-        "weekday": 1,
-        "start_time": time(13, 10),
-        "end_time": time(16, 0),
         "status": TeachingClassStatus.planning,
         "course_version_id": uuid.uuid4(),
     }
     fields.update(overrides)
     item = TeachingClass(**fields)
     db.add(item)
+    # 每週二 13:10–16:00
+    add_slot(db, item.id, weekday=1, start=time(13, 10), end=time(16, 0))
     db.commit()
     db.refresh(item)
     return item
@@ -104,9 +108,7 @@ _CREATE_BASE = {
     "term": "115-1",
     "start_date": "2026-09-01",
     "end_date": "2026-12-31",
-    "weekday": 1,
-    "start_time": "13:10",
-    "end_time": "16:00",
+    "slots": [{"weekday": 1, "start_time": "13:10", "end_time": "16:00"}],
 }
 
 
@@ -122,6 +124,34 @@ def test_class_create_accepts_iana_timezone_and_default() -> None:
         {**_CREATE_BASE, "timezone": "Europe/Berlin"}
     )
     assert body.timezone == "Europe/Berlin"
+
+
+def test_class_create_takes_one_to_seven_weekly_slots() -> None:
+    """一週上幾次就幾段；一段都沒有或超過七段在進到 service 之前就擋下。"""
+    slot = _CREATE_BASE["slots"][0]
+    twice = routes.ClassCreate.model_validate(
+        {
+            **_CREATE_BASE,
+            "slots": [slot, {"weekday": 3, "start_time": "09:10", "end_time": "12:00"}],
+        }
+    )
+    assert [(row.weekday, row.start_time) for row in twice.slots] == [
+        (1, time(13, 10)),
+        (3, time(9, 10)),
+    ]
+    for slots in ([], [slot] * 8, [{**slot, "weekday": 7}]):
+        with pytest.raises(ValidationError):
+            routes.ClassCreate.model_validate({**_CREATE_BASE, "slots": slots})
+    # 舊版用戶端只送單一時段的三個欄位：沒有 slots 不收
+    with pytest.raises(ValidationError):
+        routes.ClassCreate.model_validate(
+            {
+                **{k: v for k, v in _CREATE_BASE.items() if k != "slots"},
+                "weekday": 1,
+                "start_time": "13:10",
+                "end_time": "16:00",
+            }
+        )
 
 
 def test_class_patch_rejects_unknown_timezone_and_bad_lengths() -> None:
@@ -364,7 +394,12 @@ def test_shortening_weeks_is_rejected_and_keeps_task_files(
         (2, date(2026, 9, 8)),
         (3, date(2026, 9, 15)),
     ]:
-        week = TeachingClassWeek(class_id=item.id, week_number=number, session_date=day)
+        week = TeachingClassWeek(
+            class_id=item.id,
+            slot_id=any_slot_id(db, item.id),
+            week_number=number,
+            session_date=day,
+        )
         db.add(week)
         weeks.append(week)
     db.commit()
@@ -384,9 +419,9 @@ def test_shortening_weeks_is_rejected_and_keeps_task_files(
     db.add(item)
     db.commit()
     with pytest.raises(BadRequestError):
-        class_lifecycle_service.generate_weeks(db, item, preserve=True)
+        class_lifecycle_service.generate_weeks(db, item)
 
-    # 週次只增不減：第 3 週與它的教材都還在
+    # 有教材的課次不會被刪：第 3 週與它的教材都還在
     assert all(blob.exists() for blob in blobs.values())
     assert db.get(TeachingClassWeek, weeks[2].id) is not None
 

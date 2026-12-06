@@ -120,26 +120,6 @@
   @include form-control-invalid;
 }
 
-/* 起訖時間：兩格各需約 130px 才放得下「下午 01:10」＋時鐘圖示，半欄放不下時（卡片 640 以下）
-   「每週上課」「上課時間」各佔一整列（見下方 @container card）；格子本身仍可縮，不會撐出欄位 */
-/* 「至」佔的寬度＝欄位間距 16px：整列時第二格剛好對齊上方「結束日期」 */
-.timePair {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) $spacing-16 minmax(0, 1fr);
-  align-items: center;
-}
-
-.timePair input {
-  min-width: 0;
-}
-
-.timePair i {
-  color: var(--color-text-muted);
-  font-size: $font-size-12;
-  font-style: normal;
-  text-align: center;
-}
-
 /* 進階設定：共用收合列（components/Disclosure）跨滿兩欄；展開的欄位接在列下方、跟上方欄位同樣間距 */
 .advanced {
   grid-column: 1 / -1;
@@ -979,14 +959,6 @@
 }
 
 /* ── 卡片變窄時（手機，或寬螢幕分兩欄後的內容欄）── */
-
-/* 卡片 640 以下半欄放不下起訖時間（每格要約 130px）：每週上課、上課時間各佔一整列，時間欄才看得到完整時間。
-   1366 筆電卡片約 647px 仍並排；954 寬（卡片約 610–620px）才換成整列 */
-@container card (max-width: 640px) {
-  .scheduleField {
-    grid-column: 1 / -1;
-  }
-}
 
 @container card (max-width: 700px) {
   .capacityFacts {

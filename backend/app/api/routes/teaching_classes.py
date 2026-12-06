@@ -1,6 +1,7 @@
 """Teacher-facing classes, weekly content and multi-machine orchestration."""
 
 import uuid
+from collections.abc import Sequence
 
 from fastapi import APIRouter, File, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -26,6 +27,7 @@ from app.models import (
     CourseEnvironmentVersion,
     TeachingClass,
     TeachingClassMachineNode,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassStudentMachine,
@@ -58,6 +60,7 @@ from app.services.teaching import (
     class_capacity_service,
     class_lifecycle_service,
     class_provision_service,
+    class_schedule_service,
     class_status_service,
 )
 from app.services.user import roster_csv, roster_invite_service, user_group_service
@@ -170,24 +173,45 @@ def _template_names_for_nodes(
     }
 
 
+def _week_dump(
+    week: TeachingClassWeek,
+    class_slots: Sequence[TeachingClassScheduleSlot],
+) -> dict:
+    """課次加上它那個時段的星期與上下課時間（時間只存在時段上）。
+
+    ``class_slots`` 是這個班級的全部時段；``label_detail`` 告訴前端除了第幾週
+    之外還要帶什麼才分得出是哪一次（一週一次的班級只要第幾週）。
+    """
+    slot, label_detail = class_schedule_service.meeting_slot(class_slots, week.slot_id)
+    return {
+        **week.model_dump(),
+        "weekday": slot.weekday,
+        "start_time": slot.start_time,
+        "end_time": slot.end_time,
+        "label_detail": label_detail,
+    }
+
+
+def _week_order(week: dict) -> tuple:
+    """課次依上課日、上課時間排：一週可以有好幾次，不能只看第幾週。"""
+    return (week["session_date"], week["start_time"], week["week_number"])
+
+
 def _serialize(session: SessionDep, item: TeachingClass) -> dict:
     nodes = _class_nodes(session, item.id)
-    weeks = list(
-        session.exec(
-            select(TeachingClassWeek)
-            .where(TeachingClassWeek.class_id == item.id)
-            .order_by(TeachingClassWeek.week_number)
-        ).all()
-    )
+    slots = class_schedule_service.list_slots(session, item.id)
     week_rows = []
-    for week in weeks:
+    for week in class_schedule_service.ordered_weeks(session, item.id):
         files = session.exec(
             select(TeachingClassTaskFile).where(
                 TeachingClassTaskFile.week_id == week.id
             )
         ).all()
         week_rows.append(
-            {**week.model_dump(), "files": [row.model_dump() for row in files]}
+            {
+                **_week_dump(week, slots),
+                "files": [row.model_dump() for row in files],
+            }
         )
 
     enrollments = _students(session, item.id)
@@ -280,6 +304,7 @@ def _serialize(session: SessionDep, item: TeachingClass) -> dict:
     template_names = _template_names_for_nodes(session, nodes)
     return {
         **item.model_dump(),
+        "schedule_slots": [class_schedule_service.slot_public(row) for row in slots],
         "member_count": len(student_rows),
         "machine_nodes": [_machine_node_dump(row, template_names) for row in nodes],
         "weeks": week_rows,
@@ -327,13 +352,18 @@ def _serialize_list(session: SessionDep, items: list[TeachingClass]) -> list[dic
         node_rows.append(row)
     template_names = _template_names_for_nodes(session, node_rows)
 
+    slots_by_class = class_schedule_service.slots_by_class(session, class_ids)
     weeks_by_class: dict[uuid.UUID, list[dict]] = {}
     for row in session.exec(
-        select(TeachingClassWeek)
-        .where(col(TeachingClassWeek.class_id).in_(class_ids))
-        .order_by(TeachingClassWeek.week_number)
+        select(TeachingClassWeek).where(
+            col(TeachingClassWeek.class_id).in_(class_ids)
+        )
     ).all():
-        weeks_by_class.setdefault(row.class_id, []).append(row.model_dump())
+        weeks_by_class.setdefault(row.class_id, []).append(
+            _week_dump(row, slots_by_class[row.class_id])
+        )
+    for week_rows in weeks_by_class.values():
+        week_rows.sort(key=_week_order)
 
     member_counts: dict[uuid.UUID, int] = {}
     enrollment_counts: dict[uuid.UUID, int] = {}
@@ -393,6 +423,10 @@ def _serialize_list(session: SessionDep, items: list[TeachingClass]) -> list[dic
         rows.append(
             {
                 **item.model_dump(),
+                "schedule_slots": [
+                    class_schedule_service.slot_public(row)
+                    for row in slots_by_class.get(item.id, [])
+                ],
                 "member_count": members,
                 "machine_nodes": [
                     _machine_node_dump(row, template_names) for row in nodes
@@ -415,18 +449,16 @@ def create_class(body: ClassCreate, session: SessionDep, current_user: Instructo
         id=class_id,
         owner_id=current_user.id,
         code=f"cls-{class_id.hex[:8]}",
-        **body.model_dump(),
+        **body.model_dump(exclude={"slots"}),
     )
-    class_lifecycle_service.validate_schedule(item)
-    class_lifecycle_service.ensure_schedule_not_ended(item)
     session.add(item)
     # 老師自己那套機器預設就有，跟班級同一筆交易寫入；班級列要先送出去，
-    # 成員列的外鍵才對得到
+    # 成員列與時段列的外鍵才對得到
     session.flush()
     class_lifecycle_service.set_instructor_machine(session, item, enabled=True)
-    session.commit()
+    # 課表不能用（期間內沒有上課日、時段重疊…）會在這裡擋下，整筆都不寫入
+    class_lifecycle_service.save_schedule(session, item, slots=body.slots)
     session.refresh(item)
-    class_lifecycle_service.generate_weeks(session, item)
     return _serialize(session, item)
 
 
@@ -473,16 +505,13 @@ def update_class(
     item = _get_class(session, current_user, class_id)
     if item.status != TeachingClassStatus.planning:
         raise BadRequestError(t("teachingClasses.fixedScheduleLocked"))
-    for key, value in body.model_dump(exclude_none=True).items():
+    for key, value in body.model_dump(exclude_none=True, exclude={"slots"}).items():
         setattr(item, key, value)
-    class_lifecycle_service.validate_schedule(item)
-    class_lifecycle_service.ensure_schedule_not_ended(item)
-    # 存檔前就擋：課表改短會少掉週次，等存了班級才發現會留下日期跟週次對不上的資料
-    class_lifecycle_service.ensure_weeks_not_removed(session, item)
     item.updated_at = get_datetime_utc()
     session.add(item)
-    session.commit()
-    class_lifecycle_service.generate_weeks(session, item, preserve=True)
+    # 班級欄位、每週時段與課次同一筆交易：課表被擋下（排不出課、會少掉已經有
+    # 內容的課次）時整筆都不存，不會留下日期跟課次對不上的資料
+    class_lifecycle_service.save_schedule(session, item, slots=body.slots)
     return _serialize(session, item)
 
 
@@ -512,7 +541,7 @@ def extend_class(
     class_lifecycle_service.clear_schedule_windows(session, class_id)
     session.add(item)
     session.commit()
-    class_lifecycle_service.generate_weeks(session, item, preserve=True)
+    class_lifecycle_service.generate_weeks(session, item)
     return _serialize(session, item)
 
 
@@ -707,7 +736,7 @@ def generate_weeks(
     class_id: uuid.UUID, session: SessionDep, current_user: InstructorUser
 ):
     item = _get_class(session, current_user, class_id)
-    class_lifecycle_service.generate_weeks(session, item, preserve=True)
+    class_lifecycle_service.generate_weeks(session, item)
     return _serialize(session, item)
 
 
@@ -746,11 +775,14 @@ def replace_weeks(
     session: SessionDep,
     current_user: InstructorUser,
 ):
-    """逐週差異更新。
+    """逐個課次差異更新（主題、學生可見、對象機器、教材）。
 
     以前是整批刪掉再重建：週次的 id 每存一次就換一組（掛在週次上的檢查
     session 會跟著斷），檔案列也跟著重建，磁碟上的舊檔沒人清。現在改成
     就地更新，被移出清單的檔案走和單檔刪除同一段清檔邏輯。
+
+    課次有哪幾列、各在哪一天由課表決定（``save_schedule``），這裡改不了：
+    送來的清單必須剛好是班級現有的課次，一列不多一列不少。
 
     每週內容不跟著班級的時間鎖：班級到期封存之後老師仍然可以補主題、補教材、
     改發布（上傳與刪除單一檔案也一樣），學生端照樣看得到。封存鎖住的是課表、
@@ -762,7 +794,8 @@ def replace_weeks(
             select(TeachingClassWeek).where(TeachingClassWeek.class_id == class_id)
         ).all()
     )
-    if {row.session_date for row in weeks} != {row.session_date for row in body}:
+    weeks_by_id = {row.id: row for row in weeks}
+    if len(body) != len(weeks) or {row.id for row in body} != set(weeks_by_id):
         raise BadRequestError(t("teachingClasses.weekDatesMustMatchSchedule"))
 
     targets = {row.target_node_key for row in body if row.target_node_key is not None}
@@ -786,8 +819,6 @@ def replace_weeks(
             )
         )
 
-    weeks_by_number = {row.week_number: row for row in weeks}
-    weeks_by_date = {row.session_date: row for row in weeks}
     # 班級底下所有的教材檔：送進來的 id 必須落在這個範圍內，
     # 才不會把別的班級的檔案接管過來
     files_by_id: dict[uuid.UUID, TeachingClassTaskFile] = {}
@@ -803,17 +834,15 @@ def replace_weeks(
             ).all()
         }
 
-    kept_week_ids: set[uuid.UUID] = set()
     kept_file_ids: set[uuid.UUID] = set()
     for row in body:
-        # 上方已要求送來的日期集合與既有週次相等，這裡一定找得到；
-        # 找不到就讓 KeyError 直接失敗，不要悄悄新建週次。
-        week = weeks_by_number.get(row.week_number) or weeks_by_date[row.session_date]
-        for key, value in row.model_dump(exclude={"files"}).items():
-            setattr(week, key, value)
+        # 上方已要求送來的 id 與既有課次完全相同，這裡一定找得到
+        week = weeks_by_id[row.id]
+        week.title = row.title
+        week.target_node_key = row.target_node_key
+        week.status = row.status
         session.add(week)
         session.flush()
-        kept_week_ids.add(week.id)
         for file in row.files:
             task_file = files_by_id.get(file.id)
             if task_file is None:
@@ -828,10 +857,6 @@ def replace_weeks(
         for row in files_by_id.values()
         if row.id not in kept_file_ids
     ]
-    # 週次只增不減（AI導師檢查掛在週次上）：送來的內容沒涵蓋到某一週就整筆拒絕
-    if any(week.id not in kept_week_ids for week in weeks):
-        session.rollback()
-        raise BadRequestError(t("teachingClasses.weekDatesMustMatchSchedule"))
     for row in files_by_id.values():
         if row.id not in kept_file_ids:
             session.delete(row)
@@ -960,7 +985,7 @@ def capacity_preview(
         nodes=nodes,
         students=students,
         check_cluster=True,
-        until=pending_capacity.class_end_at(item),
+        until=pending_capacity.class_end_at(session, item),
     )
 
 

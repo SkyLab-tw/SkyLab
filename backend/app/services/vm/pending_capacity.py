@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
+from app.domain import class_schedule
 from app.domain.placement import storage as placement_storage
 from app.domain.placement.models import PlacementTuning, WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity
@@ -50,6 +51,7 @@ from app.models import (
     VMRequestStatus,
     VMTemplate,
 )
+from app.services.teaching import class_schedule_service
 from app.services.vm import placement_support
 
 MIB = 1024**2
@@ -99,8 +101,8 @@ def _json_dict(value: object) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def class_end_at(teaching_class: TeachingClass) -> datetime:
-    """班級機器佔著容量到什麼時候（UTC）。
+def class_end_at(session: Session, teaching_class: TeachingClass) -> datetime:
+    """班級機器佔著容量到什麼時候（UTC）：結束日當天最晚的下課時間。
 
     與排程器判斷班級到期（``recurrence_scheduler._class_expired``）同一個時間點：
     到了就封存、放掉預留、回收機器。時區無效時退回 UTC，寧可早一點也不讓
@@ -110,9 +112,10 @@ def class_end_at(teaching_class: TeachingClass) -> datetime:
         tz = ZoneInfo(teaching_class.timezone or "UTC")
     except (KeyError, ValueError, OSError):
         tz = ZoneInfo("UTC")
-    return datetime.combine(
-        teaching_class.end_date, teaching_class.end_time, tzinfo=tz
-    ).astimezone(UTC)
+    slots = class_schedule_service.list_slots(session, teaching_class.id)
+    return class_schedule.class_end_at(
+        teaching_class.end_date, class_schedule_service.to_domain(slots), tz
+    )
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -161,7 +164,7 @@ def class_reservation_machines(
         if active_at is not None:
             teaching_class = session.get(TeachingClass, reservation.class_id)
             if teaching_class is not None and class_end_at(
-                teaching_class
+                session, teaching_class
             ) <= _as_utc(active_at):
                 continue
         placements = _json_dict(reservation.student_placements)

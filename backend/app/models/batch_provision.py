@@ -95,10 +95,8 @@ class BatchProvisionJob(SQLModel, table=True):
     )
     review_comment: str | None = Field(default=None, max_length=500)
 
-    # Recurrence schedule applied to every member's vm_request when the job is approved.
-    recurrence_rule: str | None = Field(default=None)
-    recurrence_duration_minutes: int | None = Field(default=None)
-    schedule_timezone: str | None = Field(default=None)
+    # 下一次開機–關機的時段。課表只存在班級的時段表（teaching_class_schedule_slots），
+    # 排程器每輪從那裡算出來寫在這裡；這兩欄只是排程器的進度，不是課表的副本。
     next_window_start: datetime | None = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=True, index=True),

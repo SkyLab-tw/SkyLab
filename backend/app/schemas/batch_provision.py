@@ -1,7 +1,7 @@
 """Batch provisioning（班級批次建機）審核 API 的請求／回應 schema。"""
 
 import uuid
-from datetime import datetime
+from datetime import datetime, time
 
 from pydantic import BaseModel, Field
 
@@ -43,6 +43,14 @@ class BatchProvisionJobSpec(BaseModel):
     expiry_date: str | None = None
 
 
+class ScheduleSlotPublic(BaseModel):
+    """班級每週的一個上課時段。``weekday`` 週一是 0。"""
+
+    weekday: int
+    start_time: time
+    end_time: time
+
+
 class BatchProvisionJobPublic(BaseModel):
     id: uuid.UUID
     teaching_class_id: uuid.UUID
@@ -62,8 +70,10 @@ class BatchProvisionJobPublic(BaseModel):
     reviewer_email: str | None = None
     reviewed_at: datetime | None = None
     review_comment: str | None = None
-    recurrence_rule: str | None = None
-    recurrence_duration_minutes: int | None = None
+    # 班級的每週上課時段與開關機的提前／延後分鐘數（開機時段從這些算出來）
+    schedule_slots: list[ScheduleSlotPublic] = []
+    boot_lead_minutes: int | None = None
+    shutdown_grace_minutes: int | None = None
     schedule_timezone: str | None = None
     next_window_start: datetime | None = None
     next_window_end: datetime | None = None
@@ -72,8 +82,9 @@ class BatchProvisionJobPublic(BaseModel):
 
 
 class RecurrencePreview(BaseModel):
-    """Next few computed windows for a candidate RRULE — used by the review UI
-    to confirm the schedule does what the teacher intended before approving."""
+    """Next few boot windows computed from the class's weekly slots — used by
+    the review UI to confirm the schedule does what the teacher intended before
+    approving."""
 
     windows: list[tuple[datetime, datetime]]
 
@@ -84,4 +95,5 @@ __all__ = [
     "BatchProvisionReviewRequest",
     "BatchProvisionTaskPublic",
     "RecurrencePreview",
+    "ScheduleSlotPublic",
 ]

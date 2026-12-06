@@ -97,7 +97,6 @@
   "batch_provision.no_students": "班級沒有學生，無法執行批量建立",
   "batch_provision.template_not_ready": "指定的範本不存在或尚未就緒",
   "batch_provision.insufficient_ip": "可用 IP 不足：需要 {needed} 個，但僅剩 {available} 個可用",
-  "batch_provision.recurrence_requires_duration": "排程必須同時指定 recurrence_rule 與 recurrence_duration_minutes",
   "batch_provision.class_no_pending_jobs": "該班級沒有待審核的批量建立作業",
   "batch_provision.class_jobs_not_all_pending": "該班級的作業並非全部處於待審核狀態。",
   "batch_provision.class_no_capacity_reservation": "該班級沒有已核准的容量保留",

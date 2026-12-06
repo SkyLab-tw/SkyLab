@@ -1,9 +1,33 @@
 import { describe, expect, it } from "vitest";
 import {
+  MAX_SLOTS,
+  addSlot,
   classSchedulePayload,
+  countMeetings,
   createClassScheduleForm,
+  removeSlot,
   rocTermOf,
+  scheduleProblem,
+  updateSlot,
 } from "./classScheduleForm";
+
+const TUE_PM = { key: "a", id: "a", weekday: 1, startTime: "13:10", endTime: "16:00" };
+const THU_AM = { key: "b", id: "b", weekday: 3, startTime: "09:10", endTime: "12:00" };
+
+/** 2026-09-07 是週一 */
+function form(overrides = {}) {
+  return {
+    name: "Linux 實務",
+    term: "115-1",
+    location: "",
+    startDate: "2026-09-07",
+    endDate: "2026-09-20",
+    slots: [TUE_PM],
+    bootLeadMinutes: 10,
+    shutdownGraceMinutes: 30,
+    ...overrides,
+  };
+}
 
 describe("class schedule form", () => {
   it("uses the same normalized fields for setup and management editing", () => {
@@ -14,9 +38,10 @@ describe("class schedule form", () => {
         location: "A201",
         start_date: "2026-09-07",
         end_date: "2027-01-11",
-        weekday: 0,
-        start_time: "09:10:00",
-        end_time: "12:00:00",
+        schedule_slots: [
+          { id: "s1", weekday: 0, start_time: "09:10:00", end_time: "12:00:00" },
+          { id: "s2", weekday: 3, start_time: "14:10:00", end_time: "16:00:00" },
+        ],
         boot_lead_minutes: 15,
         shutdown_grace_minutes: 60,
       }),
@@ -26,9 +51,10 @@ describe("class schedule form", () => {
       location: "A201",
       startDate: "2026-09-07",
       endDate: "2027-01-11",
-      weekday: 0,
-      startTime: "09:10",
-      endTime: "12:00",
+      slots: [
+        { key: "s1", id: "s1", weekday: 0, startTime: "09:10", endTime: "12:00" },
+        { key: "s2", id: "s2", weekday: 3, startTime: "14:10", endTime: "16:00" },
+      ],
       bootLeadMinutes: 15,
       shutdownGraceMinutes: 60,
     });
@@ -38,11 +64,18 @@ describe("class schedule form", () => {
     expect(createClassScheduleForm({ name: "X" }).shutdownGraceMinutes).toBe(30);
   });
 
-  it("starts on the next Monday and ends four months later", () => {
-    const form = createClassScheduleForm(null, new Date(2026, 9, 7));
-    expect(form.startDate).toBe("2026-10-12");
-    expect(form.endDate).toBe("2027-02-12");
-    expect(form.weekday).toBe(0);
+  it("starts on the next Monday with one slot that day and ends four months later", () => {
+    const created = createClassScheduleForm(null, new Date(2026, 9, 7));
+    expect(created.startDate).toBe("2026-10-12");
+    expect(created.endDate).toBe("2027-02-12");
+    expect(created.slots).toEqual([
+      { key: "new-1", id: null, weekday: 0, startTime: "13:10", endTime: "16:00" },
+    ]);
+  });
+
+  it("builds the same form twice so an untouched form is not seen as edited", () => {
+    const today = new Date(2026, 9, 7);
+    expect(createClassScheduleForm(null, today)).toEqual(createClassScheduleForm(null, today));
   });
 
   it("clamps the default end date to the last day of the target month", () => {
@@ -79,9 +112,10 @@ describe("class schedule form", () => {
         location: " ",
         startDate: "2026-09-07",
         endDate: "2027-01-11",
-        weekday: "0",
-        startTime: "09:10",
-        endTime: "12:00",
+        slots: [
+          { key: "s1", id: "s1", weekday: "0", startTime: "09:10", endTime: "12:00" },
+          { key: "new-2", id: null, weekday: 3, startTime: "14:10", endTime: "16:00" },
+        ],
         bootLeadMinutes: "15",
         shutdownGraceMinutes: "60",
       }),
@@ -91,11 +125,118 @@ describe("class schedule form", () => {
       location: null,
       start_date: "2026-09-07",
       end_date: "2027-01-11",
-      weekday: 0,
-      start_time: "09:10",
-      end_time: "12:00",
+      // 既有的時段帶 id（它各週的內容留著），新增的不帶
+      slots: [
+        { id: "s1", weekday: 0, start_time: "09:10", end_time: "12:00" },
+        { weekday: 3, start_time: "14:10", end_time: "16:00" },
+      ],
       boot_lead_minutes: 15,
       shutdown_grace_minutes: 60,
     });
+  });
+});
+
+describe("editing the weekly slots", () => {
+  it("adds a slot on the next free weekday with the same time", () => {
+    const next = addSlot(form());
+    expect(next.slots).toEqual([
+      TUE_PM,
+      { key: "new-1", id: null, weekday: 2, startTime: "13:10", endTime: "16:00" },
+    ]);
+  });
+
+  it("skips weekdays that already have a slot and wraps past Sunday", () => {
+    const sunday = { ...TUE_PM, key: "s", id: "s", weekday: 6 };
+    const monday = { ...TUE_PM, key: "m", id: "m", weekday: 0 };
+    expect(addSlot(form({ slots: [monday, sunday] })).slots.at(-1).weekday).toBe(1);
+  });
+
+  it("gives every added slot its own key", () => {
+    const twice = addSlot(addSlot(form()));
+    expect(new Set(twice.slots.map((slot) => slot.key)).size).toBe(3);
+    // 移除後再新增也不會撞到還在的 key
+    const again = addSlot(removeSlot(twice, "new-1"));
+    expect(new Set(again.slots.map((slot) => slot.key)).size).toBe(3);
+  });
+
+  it("stops adding at the limit", () => {
+    let current = form();
+    for (let index = 0; index < 10; index += 1) current = addSlot(current);
+    expect(current.slots).toHaveLength(MAX_SLOTS);
+  });
+
+  it("removes a slot but never the last one", () => {
+    const two = form({ slots: [TUE_PM, THU_AM] });
+    expect(removeSlot(two, "a").slots).toEqual([THU_AM]);
+    expect(removeSlot(form(), "a").slots).toEqual([TUE_PM]);
+  });
+
+  it("updates only the slot that was edited", () => {
+    const two = form({ slots: [TUE_PM, THU_AM] });
+    expect(updateSlot(two, "b", { startTime: "10:10" }).slots).toEqual([
+      TUE_PM,
+      { ...THU_AM, startTime: "10:10" },
+    ]);
+  });
+});
+
+describe("counting the meetings in the range", () => {
+  it("counts one meeting per slot per week", () => {
+    expect(countMeetings(form())).toBe(2);
+    expect(countMeetings(form({ slots: [TUE_PM, THU_AM] }))).toBe(4);
+  });
+
+  it("includes both ends of the range", () => {
+    // 9/8（二）到 9/15（二）
+    expect(countMeetings(form({ startDate: "2026-09-08", endDate: "2026-09-15" }))).toBe(2);
+  });
+
+  it("is zero when no class day falls in the range", () => {
+    // 9/9（三）到 9/14（一）沒有週二
+    expect(countMeetings(form({ startDate: "2026-09-09", endDate: "2026-09-14" }))).toBe(0);
+  });
+
+  it("is zero while a date is missing or the range is backwards", () => {
+    expect(countMeetings(form({ startDate: "" }))).toBe(0);
+    expect(countMeetings(form({ startDate: "2026-09-20", endDate: "2026-09-07" }))).toBe(0);
+  });
+
+  it("counts two slots on the same day as two meetings", () => {
+    const tueAm = { ...TUE_PM, key: "c", id: "c", startTime: "09:10", endTime: "12:00" };
+    expect(countMeetings(form({ slots: [tueAm, TUE_PM] }))).toBe(4);
+  });
+});
+
+describe("what stops the schedule from being saved", () => {
+  it("accepts a normal schedule", () => {
+    expect(scheduleProblem(form())).toBeNull();
+    expect(scheduleProblem(form({ slots: [TUE_PM, THU_AM] }))).toBeNull();
+  });
+
+  it("needs both dates in order", () => {
+    expect(scheduleProblem(form({ endDate: "" }))).toBe("dates_missing");
+    expect(scheduleProblem(form({ startDate: "2026-09-20", endDate: "2026-09-07" }))).toBe("date_order");
+  });
+
+  it("needs a start and an end time on every slot", () => {
+    expect(scheduleProblem(form({ slots: [{ ...TUE_PM, endTime: "" }] }))).toBe("time_missing");
+  });
+
+  it("needs the end after the start", () => {
+    expect(scheduleProblem(form({ slots: [{ ...TUE_PM, endTime: "13:10" }] }))).toBe("end_not_after_start");
+    expect(scheduleProblem(form({ slots: [{ ...TUE_PM, endTime: "09:00" }] }))).toBe("end_not_after_start");
+  });
+
+  it("rejects overlapping slots on the same day but lets them touch", () => {
+    const overlapping = { ...TUE_PM, key: "c", id: "c", startTime: "15:00", endTime: "17:00" };
+    const touching = { ...TUE_PM, key: "c", id: "c", startTime: "16:00", endTime: "18:00" };
+    expect(scheduleProblem(form({ slots: [TUE_PM, overlapping] }))).toBe("overlap");
+    expect(scheduleProblem(form({ slots: [TUE_PM, touching] }))).toBeNull();
+    // 不同天同一個時間沒有問題
+    expect(scheduleProblem(form({ slots: [TUE_PM, { ...TUE_PM, key: "c", id: "c", weekday: 2 }] }))).toBeNull();
+  });
+
+  it("rejects a range without any class day", () => {
+    expect(scheduleProblem(form({ startDate: "2026-09-09", endDate: "2026-09-14" }))).toBe("no_sessions");
   });
 });

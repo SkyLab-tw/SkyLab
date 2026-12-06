@@ -203,7 +203,7 @@ def reserve(
 def _class_until(session: Session, class_id: uuid.UUID) -> datetime | None:
     """班級機器佔著容量到什麼時候；查不到班級時回 None（視為沒有盡頭）。"""
     item = session.get(TeachingClass, class_id)
-    return pending_capacity.class_end_at(item) if item is not None else None
+    return pending_capacity.class_end_at(session, item) if item is not None else None
 
 
 def release(
