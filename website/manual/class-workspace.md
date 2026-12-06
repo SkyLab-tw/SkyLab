@@ -138,7 +138,7 @@ When the status card says **Some machines or network settings failed**:
 1. Open **Weekly Content**. Every class session from the schedule is one row; the top right shows how many weeks students can currently see.
 2. Type the **Topic / task** for the week. This is the title students see on the course page.
 3. Drag files into **Task files** or click to choose them. Each file is saved to the server as soon as its upload finishes. Click **×** next to a file name to delete it immediately.
-4. Switch the week between **Draft** and **Publish**. Students only see a published week's topic and files. If the topic is empty when you click **Publish**, the topic field is highlighted and you are asked to add one first.
+4. Switch the week between **Draft** and **Publish**. Students only see a published week's topic and files; once you publish and save, students on the roster see it right away, without waiting for the machines to be built and whatever the class date is. If the topic is empty when you click **Publish**, the topic field is highlighted and you are asked to add one first.
 5. Click **Save weekly content**. Topics and publishing status are stored only when you save; leaving without saving loses them (uploaded files are already stored).
 
 ![Edit weekly content (numbers match the steps above)](/manual-shots/en/class-workspace/s10.webp)
@@ -194,7 +194,7 @@ When the status card says **Some machines or network settings failed**:
 2. Confirm. Future scheduling stops, unfinished provisioning is cancelled and every machine in the class is reclaimed. The class and course records are kept.
 3. If some resources could not be submitted for reclamation, the status card shows **Retry reclamation**. Click it to resubmit the remaining resources.
 
-After archiving, **Weekly Content** becomes read-only and the **⋯** menu disappears.
+After archiving, the **⋯** menu disappears and the schedule, roster and machines can no longer be changed; **Weekly Content** stays editable (add topics, upload or delete files, switch publishing), and students see the updates.
 
 ![Archive the class and reclaim machines (numbers match the steps above)](/manual-shots/en/class-workspace/s16.webp)
 

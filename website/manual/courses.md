@@ -6,12 +6,13 @@ The student side of a class: the list of courses you are enrolled in, one course
 
 - **Students** use these pages for every class they belong to.
 - **Administrators** can also open them.
-- **Teachers** manage their own classes in [Class Management](/manual/class-management). A teacher can also be a student in another teacher's class (for example in teacher training): once that teacher has added your account to the roster and the class is ready, **Courses** appears in the sidebar and works the same way as for students. It is not shown while you are not enrolled in any course.
+- **Teachers** manage their own classes in [Class Management](/manual/class-management). A teacher can also be a student in another teacher's class (for example in teacher training): once that teacher has added your account to the roster and has published weekly content or the class is ready, **Courses** appears in the sidebar and works the same way as for students. It is not shown while you are not enrolled in any course.
 
 ## Before you start
 
 - There is no sign-up button. You join a course when a teacher adds your account (your email) to the class roster.
-- A course is the class itself. It appears in your list once the class has become ready for class for the first time, and stays there afterwards.
+- A course is the class itself. It appears in your list once the teacher has published any week's content, or once the class has become ready for class for the first time, and stays there afterwards.
+- Weekly content the teacher has published does not depend on time: you can see it before the class day, before the machines are built, and after the class has ended.
 - Class machines appear only after the administrator has approved the class and the machines have been built.
 
 ## Step by step
@@ -26,7 +27,7 @@ The student side of a class: the list of courses you are enrolled in, one course
    - On the stub, a barcode. It is only decoration and does not show progress.
 3. Click a ticket to open the course.
 
-If you see **No courses yet**, none of your classes has become ready for class yet, or your teacher has not added you to a class roster.
+If you see **No courses yet**, none of your classes has published any week's content or become ready for class yet, or your teacher has not added you to a class roster.
 
 ![Find your course (numbers match the steps above)](/manual-shots/en/courses/s01.webp)
 

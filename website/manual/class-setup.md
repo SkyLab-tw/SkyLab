@@ -105,8 +105,8 @@ While you are on this page, the **AI Assistant** knows which step you are on, wh
 | --- | --- | --- |
 | Class name | Name of the class | Required, up to 255 characters |
 | Class location | Room shown on students' daily schedule | Optional, up to 255 characters |
-| Start date / End date | Course period | End not before start; at most 104 weeks |
-| Weekly class day | Day of the weekly session | Monday to Sunday |
+| Start date / End date | Course period | End not before start; at most 104 weeks; the end date plus the class end time must not already have passed (such a class would be archived as soon as it is created) |
+| Weekly class day | Day of the weekly session | Monday to Sunday; the course period must contain at least one such day, otherwise no session can be scheduled (for example a period of only Saturday to Sunday with Monday chosen) |
 | Class time | Start and end time | End must be after start; default 13:10–16:00 |
 | Term | Academic term | Up to 80 characters; default from the start date |
 | Boot lead time | Minutes machines start before class | **On time**, 5, 10, 15, 30; default 10 |
