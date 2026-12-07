@@ -394,7 +394,7 @@ export function Students({ item, isAdmin, onRefresh }) {
       if (result.not_found?.length) notices.push(t("ClassWorkspacePage.notFoundList", { list: joinList(result.not_found) }));
       if (result.invalid_role?.length) notices.push(t("ClassWorkspacePage.invalidRoleList", { list: joinList(result.invalid_role) }));
       toast.success(joinSentence(notices));
-      onRefresh(result.class);
+      await onRefresh(result.class);
     } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.addStudentsFailed")); }
     finally { setBusy(false); }
   }
@@ -467,7 +467,7 @@ export function Students({ item, isAdmin, onRefresh }) {
   async function retryMachines(studentId) {
     setRetryingId(studentId);
     try {
-      onRefresh(await TeachingClassesService.retryStudentMachines(item.id, studentId));
+      await onRefresh(await TeachingClassesService.retryStudentMachines(item.id, studentId));
       toast.success(t("ClassWorkspacePage.lateJoinRetryStarted"));
     } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.lateJoinRetryFailed")); }
     finally { setRetryingId(null); }
@@ -558,8 +558,9 @@ export function Students({ item, isAdmin, onRefresh }) {
               <em className={styles.memberFailedBadge}>{lateProgress === "machineFailed" ? t("ClassWorkspacePage.lateJoinMachineFailed", { ready, total: item.nodes.length }) : t("ClassWorkspacePage.lateJoinNetworkFailed")}</em>
               <button type="button" className={styles.memberRetry} disabled={retryingId === student.id} onClick={() => retryMachines(student.id)}><MIcon name="refresh" size={14} />{t("ClassWorkspacePage.lateJoinRetryBtn")}</button>
             </span>
-            : lateProgress === "building"
-              ? <span className={`${styles.memberMachineState} ${styles.memberBuilding}`}>{t("ClassWorkspacePage.lateJoinBuilding", { ready, total: item.nodes.length })}</span>
+            : lateProgress === "building" || lateProgress === "networkPending"
+              /* 機器都建好了、網路還沒套完：還在進行中，不是就緒（之後可能還會失敗） */
+              ? <span className={`${styles.memberMachineState} ${styles.memberBuilding}`}>{lateProgress === "building" ? t("ClassWorkspacePage.lateJoinBuilding", { ready, total: item.nodes.length }) : t("ClassWorkspacePage.lateJoinNetworkPending")}</span>
               : <span className={`${styles.memberMachineState} ${ready === item.nodes.length && item.nodes.length ? styles.memberReady : ""}`}>{item.nodes.length ? t("ClassWorkspacePage.readyCountLabel", { ready, total: item.nodes.length }) : t("ClassWorkspacePage.notBuiltLabel")}</span>}
           <span>{formatDate(student.joined_at)}</span>
           {/* 鎖定時連空欄都不留（.memberLocked 的欄寬少最後一欄） */}
@@ -1369,7 +1370,7 @@ export default function ClassWorkspacePage() {
     : null;
   /* 審核／建機中追進度：3 秒一次、分頁隱藏時暫停、失敗就等下一輪（不提示）；
      每五輪那一次改請後端把建機結果寫回班級。進度回來的是整個班級，寫進班級快取，畫面跟著更新。
-     可以上課後補加的學生機器在建時也一樣輪詢，但只讀進度、絕不 reconcile（會重算班級狀態） */
+     可以上課後補加的學生機器在建、或建好但網路還沒套完時也一樣輪詢，但只讀進度、絕不 reconcile（會重算班級狀態） */
   const building = BUILDING_STATUSES.includes(item?.status);
   const polling = item ? provisionPolling(item, building) : NOT_POLLING;
   const provisionQuery = useClassProvisionStatusQuery(classId, {
@@ -1419,9 +1420,10 @@ export default function ClassWorkspacePage() {
     : null;
   const template = templates.find((row) => row.id === templateId);
 
-  /* 寫入回來的班級寫進快取（班級清單、容量預覽跟著過期），畫面從快取重新推導 */
+  /* 寫入回來的班級寫進快取（班級清單、容量預覽跟著過期），畫面從快取重新推導。
+     回傳的 promise 在取消在途的讀取、寫進快取之後才完成（補加學生與重試會 await 它） */
   function refresh(result) {
-    classCache.update(result);
+    return classCache.update(result);
   }
   useEffect(() => {
     if (loadErrorMessage) toast.error(loadErrorMessage);

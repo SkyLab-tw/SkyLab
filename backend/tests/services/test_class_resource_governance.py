@@ -763,11 +763,21 @@ def test_reaped_stale_job_keeps_completed_machines_scheduled(monkeypatch):
         def commit(self):
             return None
 
+        def rollback(self):
+            return None
+
+    jobs_by_id = {partial_job.id: partial_job, empty_job.id: empty_job}
     monkeypatch.setattr(batch_provision_service, "Session", lambda _engine: _ReapSession())
     monkeypatch.setattr(
         batch_provision_service.bp_repo,
         "get_job_tasks",
         lambda *, session, job_id: tasks_by_job[job_id],
+    )
+    # 結案前鎖住工作再確認一次仍然卡住
+    monkeypatch.setattr(
+        batch_provision_service.bp_repo,
+        "lock_job",
+        lambda *, session, job_id: jobs_by_id[job_id],
     )
 
     assert batch_provision_service.reap_stale_batch_jobs() == 2

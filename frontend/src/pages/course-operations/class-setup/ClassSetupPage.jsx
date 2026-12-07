@@ -480,8 +480,9 @@ export default function ClassSetupPage() {
     setBusy(true);
     try {
       const result = await TeachingClassesService.provision(classId);
-      /* 送出後狀態變成審核／建機中：先寫進快取，班級頁一進去就是新狀態（不會先閃一下「準備中」） */
-      classCache.update(result);
+      /* 送出後狀態變成審核／建機中：先寫進快取，班級頁一進去就是新狀態（不會先閃一下「準備中」）。
+         寫入要等取消在途的讀取之後才發生，所以等它寫完再換頁 */
+      await classCache.update(result);
       navigate(`/class-management/${result.id}`, { replace: true, state: { message: t("ClassSetupPage.provisionSuccessMsg") } });
     } catch (reason) { toast.error(reason?.message ?? t("ClassSetupPage.provisionFailed")); }
     finally { setBusy(false); }

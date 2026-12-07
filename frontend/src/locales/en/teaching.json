@@ -536,6 +536,7 @@
   "ClassWorkspacePage.lateJoinBadge": "Added late",
   "ClassWorkspacePage.lateJoinBuilding": "Building {{ready}}/{{total}}",
   "ClassWorkspacePage.lateJoinMachineFailed": "Failed {{ready}}/{{total}}",
+  "ClassWorkspacePage.lateJoinNetworkPending": "Setting up network",
   "ClassWorkspacePage.lateJoinNetworkFailed": "Network settings failed",
   "ClassWorkspacePage.lateJoinRetryBtn": "Retry",
   "ClassWorkspacePage.lateJoinRetryStarted": "Retry submitted",

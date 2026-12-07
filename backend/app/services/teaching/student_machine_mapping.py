@@ -116,9 +116,50 @@ def upsert_student_machine_mapping(
     return mapping
 
 
+def mapping_moved_to_newer_job(
+    session: Session,
+    *,
+    enrollment_id: uuid.UUID,
+    node_id: uuid.UUID,
+    job_id: uuid.UUID,
+) -> bool:
+    """學生在這個節點的對應，是否已經指到比 ``job_id`` 更晚建立的工作的 task。
+
+    重試會另開一份工作、把對應改指到新的 task。被它取代的舊 task 之後才失敗
+    結束時，不能再把對應搶回去。兩份工作的建立時間在資料庫裡直接比，不經
+    Python 的時區換算。
+    """
+    this_job_created_at = (
+        select(BatchProvisionJob.created_at)
+        .where(BatchProvisionJob.id == job_id)
+        .scalar_subquery()
+    )
+    return (
+        session.exec(
+            select(TeachingClassStudentMachine.id)
+            .join(
+                BatchProvisionTask,
+                col(BatchProvisionTask.id)
+                == col(TeachingClassStudentMachine.batch_task_id),
+            )
+            .join(
+                BatchProvisionJob,
+                col(BatchProvisionJob.id) == col(BatchProvisionTask.job_id),
+            )
+            .where(
+                TeachingClassStudentMachine.class_student_id == enrollment_id,
+                TeachingClassStudentMachine.machine_node_id == node_id,
+                col(BatchProvisionJob.created_at) > this_job_created_at,
+            )
+        ).first()
+        is not None
+    )
+
+
 __all__ = [
     "clear_late_join_markers",
     "late_join_user_ids",
     "machine_node_for_job",
+    "mapping_moved_to_newer_job",
     "upsert_student_machine_mapping",
 ]

@@ -507,6 +507,7 @@
   "ClassWorkspacePage.lateJoinBadge": "補加",
   "ClassWorkspacePage.lateJoinBuilding": "建立中 {{ready}}/{{total}}",
   "ClassWorkspacePage.lateJoinMachineFailed": "建立失敗 {{ready}}/{{total}}",
+  "ClassWorkspacePage.lateJoinNetworkPending": "網路設定中",
   "ClassWorkspacePage.lateJoinNetworkFailed": "網路設定失敗",
   "ClassWorkspacePage.lateJoinRetryBtn": "重試",
   "ClassWorkspacePage.lateJoinRetryStarted": "已重新送出",

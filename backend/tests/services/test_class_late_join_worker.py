@@ -43,6 +43,7 @@ from app.services.scheduling import recurrence_scheduler
 from app.services.teaching import (
     class_capacity_service,
     class_late_join_service,
+    class_network_service,
     class_provision_service,
     student_machine_mapping,
 )
@@ -586,6 +587,139 @@ def test_reaping_a_stale_job_settles_through_the_job_kind(
 
 
 # ---------------------------------------------------------------------------
+# 補加工作先套網路設定、再標成結束：網路還沒套完之前名單不會顯示就緒
+# ---------------------------------------------------------------------------
+
+
+def _pending(session: Session) -> set[uuid.UUID]:
+    return class_late_join_service.pending_enrollment_ids(
+        session, list(session.exec(select(TeachingClassStudentMachine)).all())
+    )
+
+
+@pytest.fixture()
+def network_setup(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """取代補加收尾的網路設定：記下套用當下工作的狀態與還在等的名單列。"""
+    seen: list[dict[str, Any]] = []
+
+    def finish(job_id: uuid.UUID) -> None:
+        with Session(bps.engine) as session:
+            job = session.get(BatchProvisionJob, job_id)
+            seen.append({"status": job.status, "pending": _pending(session)})
+
+    monkeypatch.setattr(class_late_join_service, "finish_job_by_id", finish)
+    return seen
+
+
+def _built_by_the_worker(
+    db: Session, world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """worker 替 U3 建好機器（task 完成、帶 vmid）。"""
+    _late_joiners_machine(db, world)
+
+    def build(*, job_id: uuid.UUID, task_id: uuid.UUID) -> None:
+        with Session(bps.engine) as session:
+            task = session.get(BatchProvisionTask, task_id)
+            task.status = BatchProvisionTaskStatus.completed
+            task.vmid = 201
+            task.finished_at = datetime.now(UTC)
+            session.add(task)
+            session.commit()
+
+    monkeypatch.setattr(bps, "_process_task", build)
+
+
+def test_a_late_join_job_sets_up_the_network_before_it_is_marked_finished(
+    db: Session,
+    world: SimpleNamespace,
+    refreshed: list[uuid.UUID],
+    network_setup: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """機器建好、網路還沒套完的這段期間，名單仍是「在等」，前端不會停止輪詢。"""
+    _set_status(db, world.late_job, BatchProvisionJobStatus.approved)
+    _roster_row(db, world, U3, world.late_job)
+    _built_by_the_worker(db, world, monkeypatch)
+
+    bps._run_queue(world.late_job.id)
+
+    late_joiner = world.enrollments[U3].id
+    assert network_setup == [
+        {"status": BatchProvisionJobStatus.running, "pending": {late_joiner}}
+    ]
+    db.expire_all()
+    assert db.get(BatchProvisionJob, world.late_job.id).status == (
+        BatchProvisionJobStatus.completed
+    )
+    assert _pending(db) == set()
+    assert refreshed == []
+
+
+def test_a_network_failure_still_finishes_the_job_and_records_the_error(
+    db: Session,
+    world: SimpleNamespace,
+    engine: Engine,
+    refreshed: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """網路設定失敗：工作照樣結束，錯誤寫在名單列，不會一直停在「在等」。"""
+    monkeypatch.setattr(class_late_join_service, "engine", engine)
+    monkeypatch.setattr(
+        class_network_service,
+        "apply_class_topology",
+        lambda _s, **_k: ["201: firewall configuration failed"],
+    )
+    _set_status(db, world.late_job, BatchProvisionJobStatus.approved)
+    _roster_row(db, world, U3, world.late_job)
+    _built_by_the_worker(db, world, monkeypatch)
+
+    bps._run_queue(world.late_job.id)
+
+    db.expire_all()
+    assert db.get(BatchProvisionJob, world.late_job.id).status == (
+        BatchProvisionJobStatus.completed
+    )
+    assert db.get(TeachingClassStudent, world.enrollments[U3].id).late_join_error == (
+        "201: firewall configuration failed"
+    )
+    assert _pending(db) == set()
+
+
+def test_reaping_a_late_join_job_sets_up_the_network_before_closing_it(
+    db: Session,
+    world: SimpleNamespace,
+    refreshed: list[uuid.UUID],
+    network_setup: list[dict[str, Any]],
+) -> None:
+    """worker 在建好機器之後、工作標成結束之前掛掉（也可能網路已經套過一次）：
+    回收時先（再）套一次網路設定，之後才結案；名單在這之前都還在等。"""
+    _stalled(db, world.late_job, idle=timedelta(minutes=31))
+    task = _task(db, world.late_job, U3)
+    task.status = BatchProvisionTaskStatus.completed
+    task.vmid = 201
+    task.finished_at = datetime.now(UTC) - timedelta(minutes=31)
+    db.add(task)
+    db.commit()
+    _late_joiners_machine(db, world)
+    _roster_row(db, world, U3, world.late_job)
+
+    assert bps.reap_stale_batch_jobs() == 1
+
+    assert network_setup == [
+        {
+            "status": BatchProvisionJobStatus.running,
+            "pending": {world.enrollments[U3].id},
+        }
+    ]
+    db.expire_all()
+    assert db.get(BatchProvisionJob, world.late_job.id).status == (
+        BatchProvisionJobStatus.completed
+    )
+    assert _pending(db) == set()
+    assert refreshed == []
+
+
+# ---------------------------------------------------------------------------
 # 補加工作卡住 30 分鐘就回收（一般工作仍是兩小時）
 # ---------------------------------------------------------------------------
 
@@ -748,6 +882,126 @@ def test_a_late_success_settles_through_the_job_kind(
 
     assert refreshed == ([world.item.id] if recomputed else [])
     assert finished == ([] if recomputed else [job.id])
+
+
+# ---------------------------------------------------------------------------
+# 被重試取代的舊 task 晚一步失敗：對應留在重試那一台
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def no_pve(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """建機之後的 PVE／班級掛載換成假的；回傳被收掉的 vmid。"""
+    discarded: list[int] = []
+    monkeypatch.setattr(bps, "_class_target_node", lambda **_k: "pve1")
+    monkeypatch.setattr(
+        bps.resource_repo,
+        "assign_to_teaching_class",
+        lambda **kw: SimpleNamespace(vmid=kw["vmid"]),
+    )
+    monkeypatch.setattr(
+        bps, "_discard_provisioned_machine", lambda **kw: discarded.append(kw["vmid"])
+    )
+    return discarded
+
+
+def _reap_and_retry(world: SimpleNamespace, task_id: uuid.UUID, row_id: uuid.UUID):
+    """worker 等 clone 的期間：task 被回收標成失敗，老師按重試替 U3 另開一份補加
+    工作，名單的對應改指到重試的 task。回傳重試的 task id。"""
+    now = datetime.now(UTC)
+    with Session(bps.engine) as session:
+        task = session.get(BatchProvisionTask, task_id)
+        task.status = BatchProvisionTaskStatus.failed
+        task.error = "Batch worker stopped responding; task was reaped"
+        task.finished_at = now
+        session.add(task)
+        retry = BatchProvisionJob(
+            teaching_class_id=world.item.id,
+            initiated_by=OWNER,
+            resource_type="lxc",
+            hostname_prefix="cls-1-j0123abcd",
+            template_params={"cores": 1, "memory": 512},
+            status=BatchProvisionJobStatus.approved,
+            total=1,
+            created_at=now + timedelta(seconds=1),
+            late_join_node_id=world.node.id,
+        )
+        session.add(retry)
+        session.flush()
+        retry_task = BatchProvisionTask(job_id=retry.id, user_id=U3, member_index=1)
+        session.add(retry_task)
+        session.flush()
+        mapping = session.get(TeachingClassStudentMachine, row_id)
+        mapping.batch_task_id = retry_task.id
+        session.add(mapping)
+        session.commit()
+        return retry_task.id
+
+
+@pytest.mark.parametrize("ending", ["superseded", "clone_failed"])
+def test_a_reaped_task_failing_late_keeps_the_mapping_on_the_retry(
+    db: Session,
+    world: SimpleNamespace,
+    refreshed: list[uuid.UUID],
+    finished: list[uuid.UUID],
+    no_pve: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+) -> None:
+    """建機逾時被回收、老師按了重試之後，舊 worker 才失敗結束。
+
+    補加工作的節點永遠查得到（``late_join_node_id``），失敗分支若照樣寫對應，
+    名單就會改指回舊的失敗 task：重試那台明明是好的卻顯示建立失敗，網路設定
+    也會把它排除。
+    """
+    _set_status(db, world.late_job, BatchProvisionJobStatus.running)
+    old_task_id = _task(db, world.late_job, U3).id
+    row = _roster_row(db, world, U3, world.late_job)
+    retry_task_ids: list[uuid.UUID] = []
+
+    def provision_one(**_k: Any) -> int:
+        retry_task_ids.append(_reap_and_retry(world, old_task_id, row.id))
+        if ending == "clone_failed":
+            raise RuntimeError("PVE clone failed")
+        return 201
+
+    monkeypatch.setattr(bps, "_provision_one", provision_one)
+
+    bps._process_task(job_id=world.late_job.id, task_id=old_task_id)
+
+    db.expire_all()
+    # 舊 worker 確實走到失敗分支（被取代的那台建好了也會收掉）
+    assert no_pve == ([201] if ending == "superseded" else [])
+    assert _task(db, world.late_job, U3).status == BatchProvisionTaskStatus.failed
+    mapping = db.get(TeachingClassStudentMachine, row.id)
+    assert mapping.batch_task_id == retry_task_ids[0]
+    assert mapping.status == "pending"
+
+
+def test_a_regular_job_failure_still_records_the_failed_task(
+    db: Session,
+    world: SimpleNamespace,
+    no_pve: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """沒有更新的工作時照舊：失敗的 task 寫進名單的對應，老師才看得到建立失敗。"""
+    _set_status(db, world.main_job, BatchProvisionJobStatus.running)
+    task_id = _task(db, world.main_job, U1).id
+
+    def provision_one(**_k: Any) -> int:
+        raise RuntimeError("PVE clone failed")
+
+    monkeypatch.setattr(bps, "_provision_one", provision_one)
+
+    bps._process_task(job_id=world.main_job.id, task_id=task_id)
+
+    db.expire_all()
+    mapping = db.exec(
+        select(TeachingClassStudentMachine).where(
+            TeachingClassStudentMachine.class_student_id == world.enrollments[U1].id
+        )
+    ).one()
+    assert (mapping.batch_task_id, mapping.status) == (task_id, "failed")
 
 
 # ---------------------------------------------------------------------------

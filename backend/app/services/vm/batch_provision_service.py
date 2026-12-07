@@ -46,6 +46,7 @@ from app.services.resource import quota_service
 from app.services.teaching import class_schedule_service
 from app.services.teaching.student_machine_mapping import (
     machine_node_for_job,
+    mapping_moved_to_newer_job,
     upsert_student_machine_mapping,
 )
 from app.services.template import clone_service, password_policy
@@ -440,9 +441,19 @@ def _run_queue(job_id: uuid.UUID) -> None:
     with Session(engine) as session:
         tasks = bp_repo.get_pending_tasks(session=session, job_id=job_id)
         task_ids = [t.id for t in tasks]
+        job = session.get(BatchProvisionJob, job_id)
+        late_join = job is not None and job.late_join_node_id is not None
 
     for task_id in task_ids:
         _process_task(job_id=job_id, task_id=task_id)
+
+    if late_join:
+        # 補加工作先替它的學生套網路設定，套完才把工作標成結束：名單以「補加
+        # 工作還沒結束」表示網路設定還沒有結果（class_late_join_service.
+        # pending_enrollment_ids）。反過來的話，機器建好、網路還沒套完的這段
+        # 期間前端會當成就緒而停止輪詢，之後網路設定失敗就看不到。worker 在
+        # 這兩步之間掛掉時工作停在執行中，回收時會再套一次（可以重複執行）才結案
+        _set_up_late_join_network(job_id)
 
     with Session(engine) as session:
         job = bp_repo.lock_job(session=session, job_id=job_id)
@@ -486,18 +497,28 @@ def _run_queue(job_id: uuid.UUID) -> None:
                 closed_as,
             )
 
-    if teaching_class_id is not None:
+    # 補加工作的網路設定已經在上面標成結束之前套過
+    if teaching_class_id is not None and not late_join:
         _settle_class_after_job(job_id, teaching_class_id)
 
 
+def _set_up_late_join_network(job_id: uuid.UUID) -> None:
+    """替補加工作的學生套網路設定；不往外丟，結果記在他們的名單列。"""
+    # 函式內 import：class_late_join_service 經 class_provision_service 依賴本模組
+    from app.services.teaching import class_late_join_service
+
+    class_late_join_service.finish_job_by_id(job_id)
+
+
 def _settle_class_after_job(job_id: uuid.UUID, teaching_class_id: uuid.UUID) -> None:
-    """一份建機工作結束（跑完、被回收或晚到成功）後替它的班級收尾。
+    """一份建機工作結束（晚到成功；一般工作也包括跑完、被回收）後替它的班級收尾。
 
     一般工作重算班級狀態。補加工作不重算：班級已經可以上課，同學的機器與
     班級狀態都不能因為補加的學生而改變，只由 ``class_late_join_service``
-    替這份工作的學生套網路設定（它自己不往外丟）。讀取失敗時記 ERROR 後
-    返回，和 ``_refresh_teaching_class_status`` 一樣不往外丟（呼叫端是 worker
-    收尾與排程回收，不能因此中斷）。
+    替這份工作的學生套網路設定（它自己不往外丟）。補加工作跑完與被回收時，
+    網路設定在標成結束之前就套了，不經這裡。讀取失敗時記 ERROR 後返回，和
+    ``_refresh_teaching_class_status`` 一樣不往外丟（呼叫端是 worker 收尾與
+    排程回收，不能因此中斷）。
     """
     try:
         with Session(engine) as session:
@@ -511,10 +532,7 @@ def _settle_class_after_job(job_id: uuid.UUID, teaching_class_id: uuid.UUID) -> 
         )
         return
     if late_join_node_id is not None:
-        # 函式內 import：class_late_join_service 經 class_provision_service 依賴本模組
-        from app.services.teaching import class_late_join_service
-
-        class_late_join_service.finish_job_by_id(job_id)
+        _set_up_late_join_network(job_id)
         return
     _refresh_teaching_class_status(teaching_class_id)
 
@@ -694,12 +712,15 @@ def _process_task(*, job_id: uuid.UUID, task_id: uuid.UUID) -> None:
             bp_repo.mark_task_failed_if_open(
                 session=session, task_id=task_id, error=error_msg
             )
+            # 被回收、老師也已按重試時，對應已經指到重試的 task：失敗的舊 task
+            # 不能搶回來（補加工作的節點永遠查得到，不會像一般工作那樣自然略過）
             _sync_class_machine_mapping(
                 session=session,
                 job_id=job_id,
                 task_id=task_id,
                 user_id=user_id,
                 commit=False,
+                keep_newer=True,
             )
             bp_repo.recount_job(session=session, job_id=job_id)
             session.commit()
@@ -850,13 +871,20 @@ def reap_stale_batch_jobs(
     建好時記成晚到的成功（``_record_task_success``），計數不會重複；老師若
     已按重試、替這位學生另開了新工作，晚到的那台會被收掉
     （``_superseded_by_retry``），不會變成兩台。
+
+    補加工作和 worker 收尾一樣，先替它的學生套網路設定（已經建好的機器）
+    再結案：結案就代表網路設定有結果了（見 ``_run_queue``）。套網路設定要
+    呼叫 PVE，不在持有任何列鎖或交易時做；套完再鎖住工作、確認它還在執行中
+    而且仍然沒有進度才結案。
     """
     reaped = 0
     now = datetime.now(UTC)
     cutoff = now - timedelta(hours=max_running_hours)
     late_join_cutoff = max(cutoff, now - timedelta(minutes=late_join_max_idle_minutes))
-    # (job id, 班級 id)：收尾要看是一般工作還是補加工作
-    reaped_jobs: list[tuple[uuid.UUID, uuid.UUID]] = []
+    # (job id, 班級 id, 是否補加工作)
+    stale: list[tuple[uuid.UUID, uuid.UUID, bool]] = []
+    # 一般工作結案後要重算班級狀態
+    reaped_regular: list[tuple[uuid.UUID, uuid.UUID]] = []
     try:
         with Session(engine) as session:
             jobs = list(
@@ -868,58 +896,100 @@ def reap_stale_batch_jobs(
             )
             for job in jobs:
                 tasks = bp_repo.get_job_tasks(session=session, job_id=job.id)
-                last_progress = _last_progress_at(job, tasks)
-                late_join = job.late_join_node_id is not None
-                job_cutoff = late_join_cutoff if late_join else cutoff
-                if last_progress is not None and last_progress > job_cutoff:
-                    continue
-                for task in tasks:
-                    if task.status in (
-                        BatchProvisionTaskStatus.pending,
-                        BatchProvisionTaskStatus.running,
-                    ):
-                        task.status = BatchProvisionTaskStatus.failed
-                        task.error = (
-                            "Batch worker stopped responding; task was reaped"
-                        )
-                        task.finished_at = now
-                        session.add(task)
-                # 計數以 task 現況重算，避免與被回收的 task 對不上
-                job.done = sum(
-                    task.status == BatchProvisionTaskStatus.completed
-                    for task in tasks
-                )
-                job.failed_count = sum(
-                    task.status == BatchProvisionTaskStatus.failed for task in tasks
-                )
-                # 與 worker 收尾同一條規則：全部失敗才標 failed。已建好的機器仍屬於
-                # 班級，排程器的週期開關機只認 completed，標成 failed 會讓這些學生
-                # 整學期都不再自動開機；失敗台數仍由 failed_count 帶出重試入口。
-                job.status = (
-                    BatchProvisionJobStatus.completed
-                    if job.done > 0
-                    else BatchProvisionJobStatus.failed
-                )
-                job.finished_at = now
-                session.add(job)
-                session.commit()
-                reaped += 1
-                reaped_jobs.append((job.id, job.teaching_class_id))
-                logger.warning(
-                    "Reaped stale batch provision job %s: done=%d failed=%d total=%d",
-                    job.id,
-                    job.done,
-                    job.failed_count,
-                    job.total,
-                )
+                if _is_stale(
+                    job, tasks, cutoff=cutoff, late_join_cutoff=late_join_cutoff
+                ):
+                    late_join = job.late_join_node_id is not None
+                    stale.append((job.id, job.teaching_class_id, late_join))
+        for job_id, class_id, late_join in stale:
+            if late_join:
+                _set_up_late_join_network(job_id)
+            if not _reap_job(
+                job_id, now=now, cutoff=cutoff, late_join_cutoff=late_join_cutoff
+            ):
+                continue
+            reaped += 1
+            if not late_join:
+                reaped_regular.append((job_id, class_id))
     except Exception:
         logger.exception("reap_stale_batch_jobs failed")
         return reaped
 
-    for job_id, class_id in reaped_jobs:
+    for job_id, class_id in reaped_regular:
         if class_id is not None:
             _settle_class_after_job(job_id, class_id)
     return reaped
+
+
+def _is_stale(
+    job: BatchProvisionJob,
+    tasks: list[BatchProvisionTask],
+    *,
+    cutoff: datetime,
+    late_join_cutoff: datetime,
+) -> bool:
+    """執行中的工作是否太久沒有進度（補加工作用比較短的 ``late_join_cutoff``）。"""
+    last_progress = _last_progress_at(job, tasks)
+    job_cutoff = late_join_cutoff if job.late_join_node_id is not None else cutoff
+    return last_progress is None or last_progress <= job_cutoff
+
+
+def _reap_job(
+    job_id: uuid.UUID,
+    *,
+    now: datetime,
+    cutoff: datetime,
+    late_join_cutoff: datetime,
+) -> bool:
+    """鎖住工作後再確認一次仍然卡住，才把它和沒結束的 task 標成結束；回傳是否結案。
+
+    補加工作在這之前剛套過網路設定，這段期間 worker 可能恢復、有了進度，或
+    已經自己收尾，所以不能沿用先前讀到的狀態。
+    """
+    with Session(engine) as session:
+        job = bp_repo.lock_job(session=session, job_id=job_id)
+        if job is None or job.status != BatchProvisionJobStatus.running:
+            session.rollback()
+            return False
+        tasks = bp_repo.get_job_tasks(session=session, job_id=job_id)
+        if not _is_stale(job, tasks, cutoff=cutoff, late_join_cutoff=late_join_cutoff):
+            session.rollback()
+            return False
+        for task in tasks:
+            if task.status in (
+                BatchProvisionTaskStatus.pending,
+                BatchProvisionTaskStatus.running,
+            ):
+                task.status = BatchProvisionTaskStatus.failed
+                task.error = "Batch worker stopped responding; task was reaped"
+                task.finished_at = now
+                session.add(task)
+        # 計數以 task 現況重算，避免與被回收的 task 對不上
+        job.done = sum(
+            task.status == BatchProvisionTaskStatus.completed for task in tasks
+        )
+        job.failed_count = sum(
+            task.status == BatchProvisionTaskStatus.failed for task in tasks
+        )
+        # 與 worker 收尾同一條規則：全部失敗才標 failed。已建好的機器仍屬於
+        # 班級，排程器的週期開關機只認 completed，標成 failed 會讓這些學生
+        # 整學期都不再自動開機；失敗台數仍由 failed_count 帶出重試入口。
+        job.status = (
+            BatchProvisionJobStatus.completed
+            if job.done > 0
+            else BatchProvisionJobStatus.failed
+        )
+        job.finished_at = now
+        session.add(job)
+        session.commit()
+        logger.warning(
+            "Reaped stale batch provision job %s: done=%d failed=%d total=%d",
+            job.id,
+            job.done,
+            job.failed_count,
+            job.total,
+        )
+    return True
 
 
 def _class_target_node(
@@ -1047,12 +1117,20 @@ def _sync_class_machine_mapping(
     task_id: uuid.UUID,
     user_id: uuid.UUID,
     commit: bool = True,
+    keep_newer: bool = False,
 ) -> None:
     """Persist the class-to-student machine grant as soon as provisioning ends.
 
     The task must already carry the outcome (vmid / status / error); the
     mapping only points at it. ``commit=False`` leaves the transaction to the
     caller (the worker records task, mapping and job counts together).
+
+    ``keep_newer=True`` (the failure path) leaves the mapping alone when it
+    already points at a task of a job created after this one: a class retry
+    has replaced this task, and pointing the student back at the failed task
+    would hide the retry's machine (and drop it from the network setup). A
+    late success does not pass it: it only gets here when the retry's task has
+    itself failed (``_superseded_by_retry``), so the built machine wins.
     """
     job = session.get(BatchProvisionJob, job_id)
     if job is None:
@@ -1065,6 +1143,16 @@ def _sync_class_machine_mapping(
         )
     ).first()
     if node is None or enrollment is None:
+        return
+    if keep_newer and mapping_moved_to_newer_job(
+        session, enrollment_id=enrollment.id, node_id=node.id, job_id=job_id
+    ):
+        logger.warning(
+            "Batch task %s of job %s failed after a class retry replaced it; "
+            "keeping the student's machine mapping on the retry",
+            task_id,
+            job_id,
+        )
         return
     upsert_student_machine_mapping(
         session,

@@ -507,6 +507,7 @@
   "ClassWorkspacePage.lateJoinBadge": "途中追加",
   "ClassWorkspacePage.lateJoinBuilding": "構築中 {{ready}}/{{total}}",
   "ClassWorkspacePage.lateJoinMachineFailed": "構築失敗 {{ready}}/{{total}}",
+  "ClassWorkspacePage.lateJoinNetworkPending": "ネットワーク設定中",
   "ClassWorkspacePage.lateJoinNetworkFailed": "ネットワーク設定失敗",
   "ClassWorkspacePage.lateJoinRetryBtn": "再試行",
   "ClassWorkspacePage.lateJoinRetryStarted": "再試行を送信しました",

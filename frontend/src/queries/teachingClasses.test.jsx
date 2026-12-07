@@ -145,6 +145,59 @@ describe("useTeachingClassCacheUpdater", () => {
     expect(seen.updater).toBe(firstUpdater);
   });
 
+  /* 班級頁輪詢建置進度（另一支 query），進度比詳情新才換進詳情 */
+  function ProgressCacheProbe() {
+    const detail = useTeachingClassQuery("7");
+    const progress = useClassProvisionStatusQuery("7");
+    seen = {
+      detail: detail.data,
+      detailUpdatedAt: detail.dataUpdatedAt,
+      progress: progress.data,
+      progressUpdatedAt: progress.dataUpdatedAt,
+      refetchDetail: detail.refetch,
+      refetchProgress: progress.refetch,
+      updater: useTeachingClassCacheUpdater(),
+    };
+    return null;
+  }
+
+  async function mountProgress({ staleDetail = false, staleProgress = false }) {
+    const stale = {};
+    mocks.list.mockResolvedValue([]);
+    mocks.get.mockResolvedValueOnce({ id: 7, round: "first" });
+    if (staleDetail) mocks.get.mockReturnValueOnce(new Promise((resolve) => { stale.detail = resolve; }));
+    mocks.provisionStatus.mockResolvedValueOnce({ id: 7, round: "first" });
+    if (staleProgress) mocks.provisionStatus.mockReturnValueOnce(new Promise((resolve) => { stale.progress = resolve; }));
+    await act(async () => { root.render(withQueryClient(<ProgressCacheProbe />, createTestQueryClient())); });
+    await flush();
+    return stale;
+  }
+
+  test("update() cancels an in-flight progress poll, so the page cannot copy the stale progress over the write", async () => {
+    const stale = await mountProgress({ staleProgress: true });
+
+    /* 輪詢還在路上時，寫入（例如補加學生）回來了；寫入之前送出的那次才回來，內容是舊的 */
+    act(() => { seen.refetchProgress(); });
+    await act(async () => { await seen.updater.update({ id: 7, round: "written" }); });
+    await act(async () => { stale.progress({ id: 7, round: "stale" }); });
+    await flush();
+
+    expect(seen.detail.round).toBe("written");
+    expect(seen.progress.round).not.toBe("stale");
+    expect(seen.progressUpdatedAt).toBeLessThanOrEqual(seen.detailUpdatedAt);
+  });
+
+  test("update() cancels an in-flight detail refetch, so it cannot overwrite the write", async () => {
+    const stale = await mountProgress({ staleDetail: true });
+
+    act(() => { seen.refetchDetail(); });
+    await act(async () => { await seen.updater.update({ id: 7, round: "written" }); });
+    await act(async () => { stale.detail({ id: 7, round: "stale" }); });
+    await flush();
+
+    expect(seen.detail.round).toBe("written");
+  });
+
   test("setDetail() only replaces the detail (progress polling must not churn the list)", async () => {
     await mountCache();
     await act(async () => { seen.updater.setDetail({ id: 7, name: "A", status: "provisioning" }); });

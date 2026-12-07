@@ -206,11 +206,14 @@ def _student_row(
     user: User | None,
     machines: list[dict[str, Any]],
     late_ids: set[uuid.UUID],
+    pending_ids: set[uuid.UUID] | frozenset[uuid.UUID] = frozenset(),
 ) -> dict[str, Any]:
     """名單上的一列（學生，或老師自己那一列 instructor_machine）。
 
     ``late_ids`` 是 ``late_join_user_ids`` 的結果。``late_join_error`` 是補加後
     網路設定失敗的內部訊息，不能出現在回應裡：只帶 ``late_join_failed`` 旗標。
+    ``pending_ids`` 是 ``class_late_join_service.pending_enrollment_ids`` 的結果：
+    補加工作還沒結束、網路設定還沒有結果的名單列（``late_join_pending``）。
     """
     return {
         **enrollment.model_dump(exclude={"late_join_error"}),
@@ -221,6 +224,7 @@ def _student_row(
         "machines": machines,
         "late_joined": enrollment.user_id in late_ids,
         "late_join_failed": bool(enrollment.late_join_error),
+        "late_join_pending": enrollment.id in pending_ids,
     }
 
 
@@ -259,6 +263,7 @@ def _serialize(session: SessionDep, item: TeachingClass) -> dict:
             _public_machine_dump(row)
         )
     late_ids = late_join_user_ids(session, item.id)
+    pending_ids = class_late_join_service.pending_enrollment_ids(session, machine_rows)
     student_rows = []
     instructor_row = None
     for enrollment in enrollments:
@@ -268,6 +273,7 @@ def _serialize(session: SessionDep, item: TeachingClass) -> dict:
             users.get(enrollment.user_id),
             machines_by_student.get(enrollment.id, []),
             late_ids,
+            pending_ids=pending_ids,
         )
         if enrollment.status == INSTRUCTOR_ENROLLMENT_STATUS:
             instructor_row = row
