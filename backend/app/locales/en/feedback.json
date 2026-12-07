@@ -3,5 +3,7 @@
   "feedback.attachment_not_found": "Image not found; the feedback may have been deleted",
   "feedback.too_many_images": "You can attach at most {max} images to one feedback",
   "feedback.image_too_large": "Image is too large; each image must be {max_mb} MB or smaller",
-  "feedback.image_unsupported": "Only PNG, JPEG, WebP or GIF images can be attached"
+  "feedback.image_unsupported": "Only PNG, JPEG, WebP or GIF images can be attached",
+  "feedback.attachments_daily_limit": "With these images, what you have attached in the last 24 hours would go over the {max_mb} MB limit. Remove the images and send just the text, or attach them later",
+  "feedback.attachments_storage_full": "Storage for feedback images is full, so images cannot be attached for now. Remove the images and send just the text, describing what you see on screen"
 }

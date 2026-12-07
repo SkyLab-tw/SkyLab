@@ -36,6 +36,12 @@ USER_FEEDBACK_CONTENT_MAX_LENGTH = 2000
 # 附圖：說不清楚的畫面問題用截圖補。前端 services/feedback.js 有同一組數字，改一邊要改另一邊
 USER_FEEDBACK_MAX_ATTACHMENTS = 3
 USER_FEEDBACK_ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024
+# 附圖的儲存量上限（只有後端用）：圖存在主資料庫，送出端點的 Redis 節流在 Redis 連不上或
+# REDIS_ENABLED=false 時會放行，所以儲存量由這兩個上限以資料庫為準把關。
+# 每人滾動 24 小時：至少夠送三則滿額（3 張 × 5 MB）的回報，一般截圖可以附幾十張
+USER_FEEDBACK_USER_DAILY_ATTACHMENT_BYTES = 50 * 1024 * 1024
+# 全站已存的附圖總量：滿了就只能送純文字，等管理員刪掉舊回饋（附圖一起刪）騰出空間
+USER_FEEDBACK_TOTAL_ATTACHMENT_BYTES = 2 * 1024 * 1024 * 1024
 
 
 class UserFeedback(SQLModel, table=True):
@@ -139,6 +145,8 @@ __all__ = [
     "USER_FEEDBACK_CONTENT_MAX_LENGTH",
     "USER_FEEDBACK_CONTENT_MIN_LENGTH",
     "USER_FEEDBACK_MAX_ATTACHMENTS",
+    "USER_FEEDBACK_TOTAL_ATTACHMENT_BYTES",
+    "USER_FEEDBACK_USER_DAILY_ATTACHMENT_BYTES",
     "UserFeedback",
     "UserFeedbackAttachment",
     "UserFeedbackCategory",
