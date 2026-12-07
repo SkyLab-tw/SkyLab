@@ -230,6 +230,25 @@ def test_values_that_are_not_shaped_like_an_address_are_not_read(value):
     assert roster_csv.normalize_email(value) is None
 
 
+def test_the_address_inside_the_angle_brackets_is_trimmed():
+    assert roster_csv.normalize_email("Wang < s1@school.edu.tw >") == "s1@school.edu.tw"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # 角括號後面還有字
+        "Wang <s1@school.edu.tw> x",
+        # 名字裡有另一個角括號
+        "a>b <s1@school.edu.tw>",
+        "Wang <<s1@school.edu.tw>",
+    ],
+)
+def test_only_one_pair_of_angle_brackets_at_the_end_is_the_address_book_form(value):
+    """通訊錄格式只認「結尾是一對角括號、整格沒有別的角括號」，其餘不當成信箱。"""
+    assert roster_csv.normalize_email(value) is None
+
+
 def test_ldap_style_local_domains_are_found_but_never_reserved():
     """LDAP 帳號的 *.local 信箱要找得到，但不能拿來替還沒註冊的人留帳號。"""
     assert roster_csv.normalize_email("S1@School.local") == "s1@school.local"

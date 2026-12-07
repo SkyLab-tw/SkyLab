@@ -10,7 +10,6 @@ both to look accounts up and to reserve accounts for unregistered addresses.
 
 import csv
 import io
-import re
 
 from fastapi import UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -25,11 +24,21 @@ MAX_ROSTER_CSV_BYTES = 1024 * 1024
 _HEADER_VALUES = {"email", "學號", "帳號"}
 # 錯誤訊息裡最多列出幾個沒有網域可補的學號
 _MAX_LISTED_STUDENT_IDS = 5
-# 通訊錄複製出來的「王小明 <s1@school.edu>」「<s1@school.edu>」：只取角括號裡的位址。
-# 前端 classWeeks.parseStudentEmails 拆輸入框用同一條規則，兩邊讀出來的位址才一樣。
-_NAMED_ADDRESS = re.compile(r"[^<>]*<([^<>]*)>")
 # 與 user.email 欄位長度相同
 _MAX_EMAIL_LENGTH = 255
+
+
+def _address_book_form(value: str) -> str | None:
+    """通訊錄複製出來的「王小明 <s1@school.edu>」「<s1@school.edu>」裡角括號中的位址。
+
+    只認「結尾是一對角括號、整格沒有別的角括號」，不是這種寫法回 None。前端
+    ``classWeeks.parseStudentEmails`` 拆輸入框用同一條規則，兩邊讀出來的位址才
+    一樣。用字串比對而不是正規表示式：這一格是老師貼上或上傳的內容，長度不受控，
+    比對時間要跟長度成正比。
+    """
+    if not value.endswith(">") or value.count("<") != 1 or value.count(">") != 1:
+        return None
+    return value[value.index("<") + 1 : -1]
 
 
 def normalize_email(raw: str) -> str | None:
@@ -41,9 +50,9 @@ def normalize_email(raw: str) -> str | None:
     要過 ``roster_invite_service.can_reserve``。
     """
     value = raw.strip()
-    named = _NAMED_ADDRESS.fullmatch(value)
-    if named:
-        value = named.group(1).strip()
+    named = _address_book_form(value)
+    if named is not None:
+        value = named.strip()
     value = value.lower()
     local, at, domain = value.partition("@")
     if (
