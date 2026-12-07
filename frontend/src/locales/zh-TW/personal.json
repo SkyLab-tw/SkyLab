@@ -305,6 +305,7 @@
   "AuditLogsTab.action.ai_ssh_exec": "AI 助手執行指令",
   "AuditLogsTab.action.ai_ssh_exec_blocked": "AI 助手指令被擋下",
   "AuditLogsTab.action.quick_practice_machine_create": "建立快速練習機器",
+  "AuditLogsTab.action.teaching_class_late_join": "班級補加學生",
   "AuditLogsTab.action.course_answer_submit": "提交課程作答",
   "ResourcesPage.statusScheduled": "已排程",
   "ResourcesPage.statusProvisioning": "開通中",

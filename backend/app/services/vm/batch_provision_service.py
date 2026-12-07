@@ -44,7 +44,10 @@ from app.services.network import ip_management_service
 from app.services.proxmox import provisioning_service, proxmox_service
 from app.services.resource import quota_service
 from app.services.teaching import class_schedule_service
-from app.services.teaching.student_machine_mapping import upsert_student_machine_mapping
+from app.services.teaching.student_machine_mapping import (
+    machine_node_for_job,
+    upsert_student_machine_mapping,
+)
 from app.services.template import clone_service, password_policy
 from app.utils.login_password import generate_login_password
 from app.utils.timeutil import normalize_datetime
@@ -55,6 +58,12 @@ TASK_RUN_BATCH_JOB = "batch_provision.run"
 
 # running 超過這個時數且毫無進度的 job 視為 worker 已死（例如被 OOM kill）
 STALE_BATCH_JOB_HOURS = 2.0
+
+# 更短的版本，給等不了兩小時的地方：補加學生的建機工作（老師在課堂上替一位學生
+# 建機）超過這段時間沒有任何進度就回收，班級重試也以它判斷 running 的 task 已經
+# 卡死。worker 還活著時心跳每 BATCH_HEARTBEAT_SECONDS 秒刷新一次進度，不會誤判。
+# class_provision_service.STALE_TASK_MINUTES 就是這個值
+STALE_TASK_MINUTES = 30
 
 # worker 等 PVE clone 時多久記一次心跳（刷新 running task 的 started_at）
 BATCH_HEARTBEAT_SECONDS = 60
@@ -76,8 +85,18 @@ def submit_batch_job_for_users(
     params: dict,
     teaching_class_id: uuid.UUID,
     capacity_reserved: bool = False,
+    initial_status: BatchProvisionJobStatus = BatchProvisionJobStatus.pending_review,
+    reviewer_id: uuid.UUID | None = None,
+    late_join_node_id: uuid.UUID | None = None,
+    commit: bool = True,
 ) -> uuid.UUID:
-    """Create a reviewed batch for an explicit class-student roster."""
+    """Create a reviewed batch for an explicit class-student roster.
+
+    預設送出待審核的工作並 commit。補加學生的工作建立時就已核准
+    （``initial_status``／``reviewer_id``）、指向它要建的機器節點
+    （``late_join_node_id``），並以 ``commit=False`` 留給呼叫端在同一個交易
+    裡一起 commit。
+    """
     if not member_user_ids:
         raise BadRequestError(t("batch_provision.no_students"))
 
@@ -112,12 +131,16 @@ def submit_batch_job_for_users(
         hostname_prefix=hostname_prefix,
         template_params=params,
         member_user_ids=member_user_ids,
-        initial_status=BatchProvisionJobStatus.pending_review,
+        initial_status=initial_status,
+        reviewer_id=reviewer_id,
+        late_join_node_id=late_join_node_id,
+        commit=commit,
     )
 
     logger.info(
-        "Batch provision job %s submitted (pending_review): %d members, type=%s prefix=%s",
+        "Batch provision job %s submitted (%s): %s members, type=%s prefix=%s",
         job.id,
+        initial_status.value,
         len(member_user_ids),
         resource_type,
         hostname_prefix,
@@ -153,7 +176,7 @@ def review_batch_jobs(
         )
     if decision == BatchProvisionJobStatus.approved:
         for job in jobs:
-            _enqueue_after_approval(
+            enqueue_approved_job(
                 session=session, job_id=job.id, reviewer_id=reviewer_id
             )
     logger.info(
@@ -290,7 +313,7 @@ def _enqueue_job_run(
     )
 
 
-def _enqueue_after_approval(
+def enqueue_approved_job(
     *, session: Session, job_id: uuid.UUID, reviewer_id: uuid.UUID
 ) -> None:
     """核准後入列；失敗不讓審核失敗。
@@ -298,7 +321,8 @@ def _enqueue_after_approval(
     走到這裡 job 已經以 approved 寫進 DB，入列失敗時回錯誤反而讓審核者以為
     沒核准成功（再按一次只會得到「已不是待審」）。排程的
     ``requeue_stalled_approved_jobs`` 會在幾分鐘內把它重新入列，所以這裡只記
-    ERROR，審核照常回成功。
+    ERROR，審核照常回成功。管理員審核與補加學生（工作建立時就已核准，
+    commit 之後才入列）共用。
     """
     try:
         _enqueue_job_run(session=session, job_id=job_id, reviewer_id=reviewer_id)
@@ -463,7 +487,36 @@ def _run_queue(job_id: uuid.UUID) -> None:
             )
 
     if teaching_class_id is not None:
-        _refresh_teaching_class_status(teaching_class_id)
+        _settle_class_after_job(job_id, teaching_class_id)
+
+
+def _settle_class_after_job(job_id: uuid.UUID, teaching_class_id: uuid.UUID) -> None:
+    """一份建機工作結束（跑完、被回收或晚到成功）後替它的班級收尾。
+
+    一般工作重算班級狀態。補加工作不重算：班級已經可以上課，同學的機器與
+    班級狀態都不能因為補加的學生而改變，只由 ``class_late_join_service``
+    替這份工作的學生套網路設定（它自己不往外丟）。讀取失敗時記 ERROR 後
+    返回，和 ``_refresh_teaching_class_status`` 一樣不往外丟（呼叫端是 worker
+    收尾與排程回收，不能因此中斷）。
+    """
+    try:
+        with Session(engine) as session:
+            job = session.get(BatchProvisionJob, job_id)
+            late_join_node_id = job.late_join_node_id if job is not None else None
+    except Exception:
+        logger.exception(
+            "Failed to read batch job %s to settle teaching class %s",
+            job_id,
+            teaching_class_id,
+        )
+        return
+    if late_join_node_id is not None:
+        # 函式內 import：class_late_join_service 經 class_provision_service 依賴本模組
+        from app.services.teaching import class_late_join_service
+
+        class_late_join_service.finish_job_by_id(job_id)
+        return
+    _refresh_teaching_class_status(teaching_class_id)
 
 
 def _refresh_teaching_class_status(teaching_class_id: uuid.UUID) -> None:
@@ -628,7 +681,7 @@ def _process_task(*, job_id: uuid.UUID, task_id: uuid.UUID) -> None:
                 user_id,
             )
             if teaching_class_id is not None:
-                _refresh_teaching_class_status(teaching_class_id)
+                _settle_class_after_job(job_id, teaching_class_id)
         else:
             logger.info("Batch task %s done: vmid=%d user=%s", task_id, vmid, user_id)
 
@@ -777,23 +830,33 @@ def _last_progress_at(
 
 
 def reap_stale_batch_jobs(
-    *, max_running_hours: float = STALE_BATCH_JOB_HOURS
+    *,
+    max_running_hours: float = STALE_BATCH_JOB_HOURS,
+    late_join_max_idle_minutes: float = STALE_TASK_MINUTES,
 ) -> int:
     """回收卡死的 running 批次工作（供排程器每 tick 呼叫）。回傳回收的 job 數。
 
     批量建立在 arq worker 裡執行：worker 在 job 跑到一半時被砍掉、OOM 或
     崩潰，job 就會永遠停在 running —— 班級狀態卡在「建立中」，重試入口
-    也不會出現。狀態為 ``running``、且超過 ``max_running_hours`` 沒有任何
-    task 有進度（含 worker 心跳）的 job，連同它尚未結束的 task 一起標成 failed。
+    也不會出現。狀態為 ``running``、且太久沒有任何 task 有進度（含 worker
+    心跳）的 job，連同它尚未結束的 task 一起標成 failed。多久算太久：一般
+    工作是 ``max_running_hours``（預設兩小時）；補加學生的工作
+    （``late_join_node_id`` 有值）是 ``late_join_max_idle_minutes``（預設 30
+    分鐘），兩者取較短的。補加是老師在課堂上替一位學生建機，回收後名單就
+    顯示建立失敗與重試，不必等兩小時。
 
     回收後 worker 若其實還活著（例如等 clone 超過 6 小時上限、心跳已停）：
     被標 failed 的 task 不會再建（``claim_pending_task``），正在等的那台最後
-    建好時記成晚到的成功（``_record_task_success``），計數不會重複。
+    建好時記成晚到的成功（``_record_task_success``），計數不會重複；老師若
+    已按重試、替這位學生另開了新工作，晚到的那台會被收掉
+    （``_superseded_by_retry``），不會變成兩台。
     """
     reaped = 0
     now = datetime.now(UTC)
     cutoff = now - timedelta(hours=max_running_hours)
-    stale_class_ids: list[uuid.UUID] = []
+    late_join_cutoff = max(cutoff, now - timedelta(minutes=late_join_max_idle_minutes))
+    # (job id, 班級 id)：收尾要看是一般工作還是補加工作
+    reaped_jobs: list[tuple[uuid.UUID, uuid.UUID]] = []
     try:
         with Session(engine) as session:
             jobs = list(
@@ -806,7 +869,9 @@ def reap_stale_batch_jobs(
             for job in jobs:
                 tasks = bp_repo.get_job_tasks(session=session, job_id=job.id)
                 last_progress = _last_progress_at(job, tasks)
-                if last_progress is not None and last_progress > cutoff:
+                late_join = job.late_join_node_id is not None
+                job_cutoff = late_join_cutoff if late_join else cutoff
+                if last_progress is not None and last_progress > job_cutoff:
                     continue
                 for task in tasks:
                     if task.status in (
@@ -839,7 +904,7 @@ def reap_stale_batch_jobs(
                 session.add(job)
                 session.commit()
                 reaped += 1
-                stale_class_ids.append(job.teaching_class_id)
+                reaped_jobs.append((job.id, job.teaching_class_id))
                 logger.warning(
                     "Reaped stale batch provision job %s: done=%d failed=%d total=%d",
                     job.id,
@@ -851,9 +916,9 @@ def reap_stale_batch_jobs(
         logger.exception("reap_stale_batch_jobs failed")
         return reaped
 
-    for class_id in stale_class_ids:
+    for job_id, class_id in reaped_jobs:
         if class_id is not None:
-            _refresh_teaching_class_status(class_id)
+            _settle_class_after_job(job_id, class_id)
     return reaped
 
 
@@ -869,15 +934,20 @@ def _class_target_node(
 
     自訂 LXC 原本走 pick_target_node，會在所有連線之間自由挑選。
 
-    解析不出來時回 None，沿用既有的預設節點行為（不讓建機因此中斷）。
+    一般工作查落點失敗時記 ERROR，回 None 由後面的流程決定節點。
+    補加工作只用預留裡這位學生自己的落點，查不到就拋 RuntimeError 讓這台
+    建機失敗：退回預設節點或同學的落點可能建到別的叢集，和同學、拓樸都不通。
     """
     from app.services.teaching import class_capacity_service
 
-    machine_node = session.exec(
-        select(TeachingClassMachineNode).where(
-            TeachingClassMachineNode.batch_job_id == job_id
+    job = session.get(BatchProvisionJob, job_id)
+    if job is None:
+        return None
+    machine_node = machine_node_for_job(session, job)
+    if job.late_join_node_id is not None:
+        return _late_join_target_node(
+            session, job=job, machine_node=machine_node, user_id=user_id
         )
-    ).first()
     if machine_node is None:
         return None
     try:
@@ -885,12 +955,48 @@ def _class_target_node(
             session, machine_node=machine_node, user_id=user_id
         )
     except Exception:
-        logger.warning(
-            "Failed to resolve class target node for job=%s; falling back to default",
+        logger.exception(
+            "Failed to resolve class target node for job=%s user=%s; "
+            "no target node is passed to provisioning",
             job_id,
-            exc_info=True,
+            user_id,
         )
         return None
+
+
+def _late_join_target_node(
+    session: Session,
+    *,
+    job: BatchProvisionJob,
+    machine_node: TeachingClassMachineNode | None,
+    user_id: uuid.UUID,
+) -> str:
+    """補加工作這位學生這台機器的建機節點：只認預留裡他自己的落點。"""
+    from app.services.teaching import class_capacity_service
+
+    if machine_node is None:
+        raise RuntimeError(
+            f"Late-join batch job {job.id} points at machine node "
+            f"{job.late_join_node_id}, which no longer exists"
+        )
+    try:
+        placed = class_capacity_service.reserved_node_for_student(
+            session,
+            class_id=job.teaching_class_id,
+            machine_node_id=machine_node.id,
+            user_id=user_id,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Cannot read the reserved placement of user {user_id} on machine "
+            f"node {machine_node.id} for late-join batch job {job.id}"
+        ) from exc
+    if placed is None:
+        raise RuntimeError(
+            f"Capacity reservation has no placement for user {user_id} on "
+            f"machine node {machine_node.id} (late-join batch job {job.id})"
+        )
+    return placed
 
 
 def _template_clone_placement(
@@ -951,11 +1057,7 @@ def _sync_class_machine_mapping(
     job = session.get(BatchProvisionJob, job_id)
     if job is None:
         return
-    node = session.exec(
-        select(TeachingClassMachineNode).where(
-            TeachingClassMachineNode.batch_job_id == job_id
-        )
-    ).first()
+    node = machine_node_for_job(session, job)
     enrollment = session.exec(
         select(TeachingClassStudent).where(
             TeachingClassStudent.class_id == job.teaching_class_id,

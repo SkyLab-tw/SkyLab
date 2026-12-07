@@ -308,6 +308,7 @@
   "AuditLogsTab.action.ai_ssh_exec": "AI assistant ran a command",
   "AuditLogsTab.action.ai_ssh_exec_blocked": "AI assistant command blocked",
   "AuditLogsTab.action.quick_practice_machine_create": "Quick practice machine created",
+  "AuditLogsTab.action.teaching_class_late_join": "Student added late to class",
   "AuditLogsTab.action.course_answer_submit": "Course answer submitted",
   "ResourcesPage.statusScheduled": "Scheduled",
   "ResourcesPage.statusProvisioning": "Provisioning",

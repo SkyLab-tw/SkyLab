@@ -45,6 +45,12 @@
   "teachingClasses.csvTooLarge": "The student list CSV must not exceed {size} MB.",
   "teachingClasses.inviteUnavailable": "Students cannot register on their own on this platform right now, so emails without an account cannot be added to the roster in advance. Ask an administrator to create these accounts first, or to open registration under User Management → Registration settings.",
   "teachingClasses.inviteTooMany": "You can add at most {limit} emails without an account at a time. Add them in smaller batches.",
+  "teachingClasses.lateJoinOnlyWhenActive": "Students can be added late only once the class is \"Ready for class\".",
+  "teachingClasses.lateJoinLimitReached": "At most {limit} students can be added late to this class, and {used} already have been. Ask an administrator to add them for you.",
+  "teachingClasses.lateJoinNotLateStudent": "Only students who were added late can be retried on their own.",
+  "teachingClasses.lateJoinNothingToRetry": "There is nothing to retry.",
+  "teachingClasses.lateJoinNetworkRetryFailed": "Network setup still failed. Try again later or contact an administrator.",
+  "teachingClasses.lateJoinInviteNotAllowed": "This class is already \"Ready for class\", so emails that are not registered yet cannot be invited. Ask the students to register an account first, then add them.",
 
   "teacherJudgeFiles.classNotFound": "Teaching class not found.",
   "teacherJudgeFiles.unknownTemplate": "Unknown grading environment template.",

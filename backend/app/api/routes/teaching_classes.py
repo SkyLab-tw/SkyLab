@@ -2,6 +2,7 @@
 
 import uuid
 from collections.abc import Sequence
+from typing import Any
 
 from fastapi import APIRouter, File, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -58,11 +59,13 @@ from app.services.course_environment import upload_store
 from app.services.proxmox import proxmox_service
 from app.services.teaching import (
     class_capacity_service,
+    class_late_join_service,
     class_lifecycle_service,
     class_provision_service,
     class_schedule_service,
     class_status_service,
 )
+from app.services.teaching.student_machine_mapping import late_join_user_ids
 from app.services.user import roster_csv, roster_invite_service, user_group_service
 from app.services.vm import pending_capacity
 
@@ -197,6 +200,29 @@ def _week_order(week: dict) -> tuple:
     return (week["session_date"], week["start_time"], week["week_number"])
 
 
+def _student_row(
+    enrollment: TeachingClassStudent,
+    user: User | None,
+    machines: list[dict[str, Any]],
+    late_ids: set[uuid.UUID],
+) -> dict[str, Any]:
+    """名單上的一列（學生，或老師自己那一列 instructor_machine）。
+
+    ``late_ids`` 是 ``late_join_user_ids`` 的結果。``late_join_error`` 是補加後
+    網路設定失敗的內部訊息，不能出現在回應裡：只帶 ``late_join_failed`` 旗標。
+    """
+    return {
+        **enrollment.model_dump(exclude={"late_join_error"}),
+        "email": user.email if user else None,
+        "full_name": user.full_name if user else None,
+        # 老師先加進名單、學生還沒用這個信箱完成註冊的帳號
+        "registered": not (user and roster_invite_service.is_unregistered(user)),
+        "machines": machines,
+        "late_joined": enrollment.user_id in late_ids,
+        "late_join_failed": bool(enrollment.late_join_error),
+    }
+
+
 def _serialize(session: SessionDep, item: TeachingClass) -> dict:
     nodes = _class_nodes(session, item.id)
     slots = class_schedule_service.list_slots(session, item.id)
@@ -231,18 +257,17 @@ def _serialize(session: SessionDep, item: TeachingClass) -> dict:
         machines_by_student.setdefault(row.class_student_id, []).append(
             _public_machine_dump(row)
         )
+    late_ids = late_join_user_ids(session, item.id)
     student_rows = []
     instructor_row = None
     for enrollment in enrollments:
-        user = users.get(enrollment.user_id)
-        row = {
-            **enrollment.model_dump(),
-            "email": user.email if user else None,
-            "full_name": user.full_name if user else None,
-            # 老師先加進名單、學生還沒用這個信箱完成註冊的帳號
-            "registered": not (user and roster_invite_service.is_unregistered(user)),
-            "machines": machines_by_student.get(enrollment.id, []),
-        }
+        # 老師那一列（instructor_machine）和學生列同一個組法
+        row = _student_row(
+            enrollment,
+            users.get(enrollment.user_id),
+            machines_by_student.get(enrollment.id, []),
+            late_ids,
+        )
         if enrollment.status == INSTRUCTOR_ENROLLMENT_STATUS:
             instructor_row = row
         else:
@@ -330,6 +355,8 @@ def _serialize(session: SessionDep, item: TeachingClass) -> dict:
         "publications": publications,
         "capacity_preview": capacity,
         "capacity_reservation": reservation.model_dump() if reservation else None,
+        # 補加上限與全班已補加人數（老師補加學生的對話框用）
+        "late_join": class_late_join_service.summary(session, item.id),
     }
 
 
@@ -580,6 +607,75 @@ def reclaim_class_resources(
     )
 
 
+def _resolve_roster_emails(
+    session: SessionDep,
+    item: TeachingClass,
+    emails: list[str],
+    existing: set[uuid.UUID],
+    *,
+    registered_only: bool = False,
+) -> tuple[list[User], list[str], list[str]]:
+    """把 Email 分成 (可加入名單的帳號, 找不到的信箱, 不能加入的信箱)。
+
+    已在名單上的、同一次送了兩次的只算一次；``existing`` 是名單上的 user id，
+    回傳的帳號會加進去。誰能加入照 ``class_lifecycle_service.can_join_roster``。
+    ``registered_only`` 時，還沒完成註冊的帳號（老師先替信箱留的）當成找不到。
+    """
+    joinable: list[User] = []
+    not_found: list[str] = []
+    invalid_role: list[str] = []
+    for raw in emails:
+        email = raw.strip().lower()
+        user = get_user_by_email(session=session, email=email)
+        if not user or (
+            registered_only and roster_invite_service.is_unregistered(user)
+        ):
+            not_found.append(email)
+        elif not class_lifecycle_service.can_join_roster(item, user):
+            invalid_role.append(email)
+        elif user.id not in existing:
+            existing.add(user.id)
+            joinable.append(user)
+    return joinable, not_found, invalid_role
+
+
+def _add_students_late(
+    session: SessionDep,
+    item: TeachingClass,
+    body: StudentAdd,
+    current_user: InstructorUser,
+) -> dict[str, Any]:
+    """可以上課的班級補加學生：名單列與建機由 ``class_late_join_service`` 一次寫入。
+
+    只加入已經完成註冊的帳號：還沒註冊的帳號會在學生註冊前就拿到機器。所以
+    不邀請找不到的信箱，別的班級先替信箱留下、還沒完成註冊的帳號也和找不到
+    一樣退回在 ``not_found``，不建任何東西；``invite_available`` 一律是 False，
+    帶 ``invite_unregistered`` 直接拒絕。
+    """
+    if body.invite_unregistered:
+        raise BadRequestError(t("teachingClasses.lateJoinInviteNotAllowed"))
+    existing = {row.user_id for row in _students(session, item.id)}
+    joinable, not_found, invalid_role = _resolve_roster_emails(
+        session, item, body.emails, existing, registered_only=True
+    )
+    added = (
+        class_late_join_service.add_students(
+            session, item=item, users=joinable, actor=current_user
+        )
+        if joinable
+        else 0
+    )
+    return {
+        "added": added,
+        "not_found": not_found,
+        "invalid_role": invalid_role,
+        "invited": [],
+        "invalid_email": [],
+        "invite_available": False,
+        "class": _serialize(session, item),
+    }
+
+
 @router.post("/{class_id}/students")
 def add_students(
     class_id: uuid.UUID,
@@ -591,23 +687,25 @@ def add_students(
 
     收學生與老師帳號（老師可以當別人班上的學生）；管理員帳號和開這個班的人
     自己不收，列在 ``invalid_role``。規則在 ``class_lifecycle_service.can_join_roster``。
+
+    準備中的班級只加進名單；可以上課的班級走補加（``_add_students_late``），
+    加入的學生立刻建機；其他狀態不能加入（封存的班級不會再變成可以上課，
+    回名單已鎖定）。
     """
     item = _get_class(session, current_user, class_id)
-    if item.status != TeachingClassStatus.planning:
+    if item.status == TeachingClassStatus.active:
+        return _add_students_late(session, item, body, current_user)
+    if item.status == TeachingClassStatus.archived:
         raise BadRequestError(t("teachingClasses.studentsLocked"))
+    if item.status != TeachingClassStatus.planning:
+        raise BadRequestError(t("teachingClasses.lateJoinOnlyWhenActive"))
     existing = {row.user_id for row in _students(session, class_id)}
-    added, not_found, invalid_role = 0, [], []
-    for raw in body.emails:
-        email = raw.strip().lower()
-        user = get_user_by_email(session=session, email=email)
-        if not user:
-            not_found.append(email)
-        elif not class_lifecycle_service.can_join_roster(item, user):
-            invalid_role.append(email)
-        elif user.id not in existing:
-            session.add(TeachingClassStudent(class_id=class_id, user_id=user.id))
-            existing.add(user.id)
-            added += 1
+    joinable, not_found, invalid_role = _resolve_roster_emails(
+        session, item, body.emails, existing
+    )
+    for user in joinable:
+        session.add(TeachingClassStudent(class_id=class_id, user_id=user.id))
+    added = len(joinable)
     # 學生還沒註冊也要先建機：老師確認信箱沒打錯後再送一次，替這些信箱留帳號
     invited: list[str] = []
     invalid_email: list[str] = []
@@ -655,6 +753,28 @@ def remove_student(
         raise NotFoundError(t("teachingClasses.studentNotFound"))
     session.delete(row)
     session.commit()
+    return _serialize(session, item)
+
+
+@router.post("/{class_id}/students/{student_id}/retry-machines")
+def retry_student_machines(
+    class_id: uuid.UUID,
+    student_id: uuid.UUID,
+    session: SessionDep,
+    current_user: InstructorUser,
+):
+    """重試一位補加學生的機器與網路設定。
+
+    能不能重試、要重送哪幾台由 ``class_late_join_service.retry_student`` 判斷；
+    不是補加的學生、沒有可以重試的項目時回 400。
+    """
+    item = _get_class(session, current_user, class_id)
+    enrollment = session.get(TeachingClassStudent, student_id)
+    if not enrollment or enrollment.class_id != class_id:
+        raise NotFoundError(t("teachingClasses.studentNotFound"))
+    class_late_join_service.retry_student(
+        session, item=item, enrollment=enrollment, actor=current_user
+    )
     return _serialize(session, item)
 
 

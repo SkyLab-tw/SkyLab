@@ -40,6 +40,8 @@
   "class_capacity.cross_cluster": "クラスのマシンを同一クラスタに配置できません：{detail}。同じクラスのマシンは同一クラスタ内に配置する必要があります（そうでないと相互に通信できません）。",
   "class_capacity.no_node_in_cluster": "クラスマシン「{name}」は、このクラスのクラスタ内に利用可能なノードがありません",
   "class_capacity.ip_insufficient": "IP アドレスが足りません：{required} 個必要ですが、残りは {available} 個です",
+  "class_capacity.late_join_no_reservation": "このクラスには利用できる容量予約がないため、学生を追加できません",
+  "class_capacity.late_join_cluster_unknown": "このクラスがどのクラスタに作成されたか判断できないため、学生を追加できません。管理者にお問い合わせください",
   "access.resource_not_found": "リソース {vmid} が見つかりません",
   "access.class_assignment_lost": "この授業クラスのリソースはクラスの割り当てを失っています",
   "access.teaching_class_not_found": "このリソースに対応する授業クラスが見つかりません",

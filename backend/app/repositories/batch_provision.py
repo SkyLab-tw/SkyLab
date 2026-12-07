@@ -38,7 +38,15 @@ def create_job(
     template_params: dict[str, Any],
     member_user_ids: list[uuid.UUID],
     initial_status: BatchProvisionJobStatus = BatchProvisionJobStatus.pending_review,
+    reviewer_id: uuid.UUID | None = None,
+    late_join_node_id: uuid.UUID | None = None,
+    commit: bool = True,
 ) -> BatchProvisionJob:
+    """建立工作與每位成員的 task。
+
+    ``reviewer_id`` 有值時一併記下審核時間（例如補加工作建立時就已核准）。
+    ``commit=False`` 只 flush，交易由呼叫端決定。
+    """
     now = datetime.now(UTC)
     job = BatchProvisionJob(
         teaching_class_id=teaching_class_id,
@@ -51,6 +59,9 @@ def create_job(
         done=0,
         failed_count=0,
         created_at=now,
+        reviewer_id=reviewer_id,
+        reviewed_at=now if reviewer_id is not None else None,
+        late_join_node_id=late_join_node_id,
     )
     session.add(job)
     session.flush()  # 取得 job.id
@@ -64,6 +75,9 @@ def create_job(
         )
         session.add(task)
 
+    if not commit:
+        session.flush()
+        return job
     session.commit()
     session.refresh(job)
     return job

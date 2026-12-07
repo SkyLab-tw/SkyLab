@@ -45,6 +45,12 @@
   "teachingClasses.csvTooLarge": "學生名單 CSV 不可超過 {size} MB",
   "teachingClasses.inviteUnavailable": "平台目前沒有開放學生自行註冊，還沒有帳號的信箱無法先加入名單。請管理員先建立這些帳號，或到「使用者管理 → 註冊設定」開放註冊",
   "teachingClasses.inviteTooMany": "一次最多先加入 {limit} 個還沒有帳號的信箱，請分批加入",
+  "teachingClasses.lateJoinOnlyWhenActive": "班級可以上課之後才能補加學生",
+  "teachingClasses.lateJoinLimitReached": "這個班級最多可補加 {limit} 位學生，目前已補加 {used} 位；請聯絡管理員代為加入",
+  "teachingClasses.lateJoinNotLateStudent": "只有補加的學生可以單獨重試",
+  "teachingClasses.lateJoinNothingToRetry": "沒有需要重試的項目",
+  "teachingClasses.lateJoinNetworkRetryFailed": "網路設定仍然失敗，請稍後再試或聯絡管理員",
+  "teachingClasses.lateJoinInviteNotAllowed": "班級已經可以上課，不能邀請尚未註冊的信箱；請學生先註冊帳號再加入",
 
   "teacherJudgeFiles.classNotFound": "找不到班級。",
   "teacherJudgeFiles.unknownTemplate": "未知的評分環境 template。",

@@ -719,6 +719,7 @@ def test_reaped_stale_job_keeps_completed_machines_scheduled(monkeypatch):
         job = SimpleNamespace(
             id=uuid.uuid4(),
             teaching_class_id=None,
+            late_join_node_id=None,
             status=BatchProvisionJobStatus.running,
             done=0,
             total=len(task_statuses),

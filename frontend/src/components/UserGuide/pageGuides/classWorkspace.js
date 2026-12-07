@@ -45,7 +45,7 @@ const CLASS_SECTION_GUIDES = {
     steps: [
       HEADER_STEP,
       SECTION_TAB_STEP,
-      /* 送出建機後名單鎖定，匯入／加入鈕整組不出現 */
+      /* 準備中是匯入／加入三顆鈕；送出建機後名單鎖定，只有可以上課的班級留一顆加入學生（補加），其餘狀態整組不出現 */
       step('[data-guide="class-students-actions"]', "students.actions", { optional: true }),
       /* 老師自己那一套的勾選也只在準備中的班級出現 */
       step('[data-guide="class-instructor-machine"]', "students.instructorMachine", { optional: true }),

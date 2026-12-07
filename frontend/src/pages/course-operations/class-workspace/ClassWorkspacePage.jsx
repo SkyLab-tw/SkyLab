@@ -14,6 +14,7 @@ import SegmentedControl from "../../../components/SegmentedControl/SegmentedCont
 import ClassroomWatchDialog from "../../../components/Classroom/ClassroomWatchDialog";
 import TerminalDialog from "../../personal/resources/TerminalDialog";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
+import { useAuth } from "../../../contexts/AuthContext";
 import { useToast } from "../../../hooks/useToast";
 import { useLoadError, useQueryView } from "../../../hooks/useQueryLoadState";
 import useRouteMessageToast from "../../../hooks/useRouteMessageToast";
@@ -31,7 +32,9 @@ import {
   useTeachingClassQuery,
 } from "../../../queries/teachingClasses";
 import { formatDate } from "../../../utils/formatDate";
+import { isAdminUser } from "../../../utils/roles";
 import ClassCreateDialog from "./ClassCreateDialog";
+import { lateJoinAllowance, lateJoinRowState, provisionPolling } from "./lateJoin";
 import InstructorMachineToggle from "../InstructorMachineToggle";
 import UnregisteredInvite, { UnregisteredBadge } from "../UnregisteredInvite";
 import { emailsAfterInvite, invitableEmails, pendingInviteEmails } from "../rosterInvite";
@@ -103,6 +106,8 @@ function normalizeClass(item) {
     publications: item.publications ?? [],
     readyMachines: item.ready_machines ?? 0,
     totalMachines: item.total_machines ?? 0,
+    /* 可以上課後補加學生的上限與全班已補加人數（班級詳情才有；管理員不受上限限制） */
+    lateJoin: { limit: item.late_join?.limit ?? 0, used: item.late_join?.used ?? 0 },
     archivedAt: item.archived_at,
     reclaimRequestedAt: item.reclaim_requested_at,
     resourcesReclaimedAt: item.resources_reclaimed_at,
@@ -115,6 +120,8 @@ const EMPTY_USAGE = Object.freeze({});
 const PROVISION_POLL_MS = 3000;
 const PROVISION_RECONCILE_EVERY = 5;
 const BUILDING_STATUSES = ["pending_review", "provisioning"];
+/* 班級還沒載入時不輪詢 */
+const NOT_POLLING = Object.freeze({ poll: false, reconcile: false });
 /* 熱力圖每 10 秒更新 */
 const USAGE_POLL_MS = 10_000;
 
@@ -291,12 +298,14 @@ export function Overview({
 /* 批量移除的確認框裡最多列出幾位的名字，其餘寫「等 N 位」 */
 const BATCH_NAME_PREVIEW = 5;
 
-export function Students({ item, onRefresh }) {
+export function Students({ item, isAdmin, onRefresh }) {
   const { t } = useTranslation("teaching");
   const confirm = useConfirm();
   const toast = useToast();
   const [emails, setEmails] = useState("");
   const [busy, setBusy] = useState(false);
+  /* 正在重試哪位補加學生的機器（那一列的重試鈕先停用） */
+  const [retryingId, setRetryingId] = useState(null);
   const [showAdd, setShowAdd] = useState(false);
   const addDialog = useDialogPresence(showAdd);
   const [showGroupImport, setShowGroupImport] = useState(false);
@@ -308,6 +317,20 @@ export function Students({ item, onRefresh }) {
   const [unregistered, setUnregistered] = useState([]);
   const inviteEmails = pendingInviteEmails(emails, unregistered);
   const locked = item.status !== "planning";
+  /* 班級可以上課後名單仍鎖定（不能匯入、移除），但還能補加學生：只留一顆加入學生，
+     加入後立刻替他建機。補加學生的建機進度與重試也只在這時顯示 */
+  const lateJoinOpen = item.status === "active";
+  /* 加入視窗的警示說明：輸入框用 aria-describedby 指過去，報讀時一起念 */
+  const lateJoinNoteId = useId();
+  const allowance = lateJoinAllowance(item, isAdmin);
+  let lateJoinNote = "";
+  if (lateJoinOpen) {
+    if (allowance.remaining === null) lateJoinNote = t("ClassWorkspacePage.lateJoinNoteUnlimited");
+    else if (allowance.canAdd) lateJoinNote = t("ClassWorkspacePage.lateJoinNote", { count: allowance.remaining });
+    /* 上限設成 0：不是「用完了」，是這個班只有管理員能補加 */
+    else if (item.lateJoin.limit === 0) lateJoinNote = t("ClassWorkspacePage.lateJoinAdminOnly");
+    else lateJoinNote = t("ClassWorkspacePage.lateJoinLimitReached", { limit: item.lateJoin.limit });
+  }
   const [query, setQuery] = useState("");
   const keyword = query.trim().toLowerCase();
   const visibleStudents = keyword
@@ -359,12 +382,15 @@ export function Students({ item, onRefresh }) {
     setBusy(true);
     try {
       const result = await TeachingClassesService.addStudents(item.id, values);
-      /* 找不到帳號的信箱可以先加入名單時，視窗留著、只留下那幾個，讓老師看過再決定；其餘照舊關掉 */
-      const invitable = invitableEmails(result);
+      /* 找不到帳號的信箱可以先加入名單時，視窗留著、只留下那幾個，讓老師看過再決定；其餘照舊關掉。
+         可以上課的班級不先加入還沒註冊的信箱（學生註冊前就會拿到機器），查不到的只列在提示裡 */
+      const invitable = lateJoinOpen ? [] : invitableEmails(result);
       setEmails(invitable.join("\n"));
       setUnregistered(invitable);
       setShowAdd(invitable.length > 0);
-      const notices = [t("ClassWorkspacePage.addedStudentsCount", { count: result.added })];
+      const notices = [lateJoinOpen && result.added > 0
+        ? t("ClassWorkspacePage.lateJoinAddedToast", { count: result.added })
+        : t("ClassWorkspacePage.addedStudentsCount", { count: result.added })];
       if (result.not_found?.length) notices.push(t("ClassWorkspacePage.notFoundList", { list: joinList(result.not_found) }));
       if (result.invalid_role?.length) notices.push(t("ClassWorkspacePage.invalidRoleList", { list: joinList(result.invalid_role) }));
       toast.success(joinSentence(notices));
@@ -437,10 +463,19 @@ export function Students({ item, onRefresh }) {
     try { onRefresh(await TeachingClassesService.removeStudent(item.id, studentId)); }
     catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.removeFailed")); }
   }
+  /* 補加學生的機器建失敗或網路設定失敗：只重送他這一位（後端判斷要重送哪幾台），回來的整個班級寫回快取 */
+  async function retryMachines(studentId) {
+    setRetryingId(studentId);
+    try {
+      onRefresh(await TeachingClassesService.retryStudentMachines(item.id, studentId));
+      toast.success(t("ClassWorkspacePage.lateJoinRetryStarted"));
+    } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.lateJoinRetryFailed")); }
+    finally { setRetryingId(null); }
+  }
   return <div className={styles.stack}>
     {/* 一列放完：標題與人數／機器數｜搜尋｜匯入與加入。勾選學生後整列原地換成批量移除（DataToolbar 會黏在頂端，
         所以它要直接放在 .stack 底下，包進別的容器就黏不住）。
-        送出建機後名單鎖定：不擺三顆停用鈕，直接說明為什麼不能改 */}
+        送出建機後名單鎖定：不擺三顆停用鈕，直接說明為什麼不能改；可以上課後說明還能補加幾位，旁邊一顆加入學生 */}
     <DataToolbar
       selecting={selectedStudents.length > 0}
       batch={(
@@ -463,15 +498,19 @@ export function Students({ item, onRefresh }) {
         <span>{t("ClassWorkspacePage.peopleCountUnit", { count: item.students.length })} · {t("ClassWorkspacePage.machinesReadyShort", { ready: item.readyMachines, total: item.totalMachines || 0 })}{locked && item.instructorMachine ? ` · ${t("ClassWorkspacePage.instructorSetIncluded")}` : ""}</span>
       </div>
       {item.students.length > 0 && <ToolbarSearch value={query} onChange={setQuery} placeholder={t("ClassWorkspacePage.searchStudentsPlaceholder")} />}
-      {locked
-        ? <span className={styles.memberLockedNote}><MIcon name="lock" size={15} />{t("ClassWorkspacePage.rosterLockedNote")}</span>
-        : <div className={styles.memberActions} data-guide="class-students-actions">
-          <input ref={fileRef} className={styles.hiddenFileInput} type="file" accept=".csv,text/csv" onChange={importCsv} />
-          <button type="button" className={styles.btnSecondary} disabled={busy} onClick={() => fileRef.current?.click()}><MIcon name="upload" size={16} />{t("ClassWorkspacePage.importCsvBtn")}</button>
-          <button type="button" className={styles.btnSecondary} disabled={busy} onClick={() => setShowGroupImport(true)}><MIcon name="groups" size={16} />{t("ClassWorkspacePage.importGroupBtn")}</button>
-          {/* 還沒有學生時，下方空狀態的「新增學生」就是入口，這裡不再放一顆 */}
-          {item.students.length > 0 && <button type="button" className={styles.btnSecondary} disabled={busy} onClick={() => setShowAdd(true)}><MIcon name="person_add" size={16} />{t("ClassWorkspacePage.addStudentsBtn")}</button>}
-        </div>}
+      {locked && lateJoinOpen && <div className={styles.memberLateJoinActions} data-guide="class-students-actions">
+        <span className={styles.memberLockedNote}><MIcon name="lock" size={15} />{lateJoinNote}</span>
+        {/* 補加到上限時停用，原因就是左邊那行 */}
+        <button type="button" className={styles.btnSecondary} disabled={busy || !allowance.canAdd} onClick={() => setShowAdd(true)}><MIcon name="person_add" size={16} />{t("ClassWorkspacePage.addStudentsBtn")}</button>
+      </div>}
+      {locked && !lateJoinOpen && <span className={styles.memberLockedNote}><MIcon name="lock" size={15} />{t("ClassWorkspacePage.rosterLockedNote")}</span>}
+      {!locked && <div className={styles.memberActions} data-guide="class-students-actions">
+        <input ref={fileRef} className={styles.hiddenFileInput} type="file" accept=".csv,text/csv" onChange={importCsv} />
+        <button type="button" className={styles.btnSecondary} disabled={busy} onClick={() => fileRef.current?.click()}><MIcon name="upload" size={16} />{t("ClassWorkspacePage.importCsvBtn")}</button>
+        <button type="button" className={styles.btnSecondary} disabled={busy} onClick={() => setShowGroupImport(true)}><MIcon name="groups" size={16} />{t("ClassWorkspacePage.importGroupBtn")}</button>
+        {/* 還沒有學生時，下方空狀態的「新增學生」就是入口，這裡不再放一顆 */}
+        {item.students.length > 0 && <button type="button" className={styles.btnSecondary} disabled={busy} onClick={() => setShowAdd(true)}><MIcon name="person_add" size={16} />{t("ClassWorkspacePage.addStudentsBtn")}</button>}
+      </div>}
     </DataToolbar>
 
     {/* 老師自己那一套機器：建立班級時預設就有，名單還能改的時候可以取消或補上；鎖定後不擺停用的勾選 */}
@@ -496,6 +535,11 @@ export function Students({ item, onRefresh }) {
         {visibleStudents.map((student) => {
         const ready = student.machines.filter((machine) => machine.status === "completed").length;
         const checked = selection.isSelected(student.id);
+        /* 補加的學生：姓名旁一律標出來；建機進度與重試只在可以上課時顯示。封存、回收之後機器是
+           reclaimed，lateJoinRowState 會說「建立失敗」，那時機器欄照一般學生顯示 */
+        const lateState = lateJoinRowState(student, item.nodes.length);
+        const lateProgress = lateJoinOpen ? lateState : null;
+        const retryable = lateProgress === "machineFailed" || lateProgress === "networkFailed";
         /* 勾選狀態下點整列也是勾選（移除鈕照舊） */
         return <article className={`${styles.memberRow} ${checked ? styles.memberRowSelected : ""} ${selection.selecting ? styles.memberRowSelectMode : ""}`} key={student.id} onClick={(event) => selection.rowClick(student.id, event)}>
           {!locked && <SelectCheckbox
@@ -504,11 +548,19 @@ export function Students({ item, onRefresh }) {
             ariaLabel={t("ClassWorkspacePage.selectStudentAria", { name: student.full_name || student.email })}
           />}
           {/* 還沒註冊的學生（老師先加入名單的）：姓名旁標出來，機器照樣會建 */}
-          <div className={styles.memberIdentity}>{student.registered === false
-            ? <div className={styles.memberNameLine}><strong>{student.full_name || student.email}</strong><UnregisteredBadge /></div>
+          <div className={styles.memberIdentity}>{student.registered === false || lateState
+            ? <div className={styles.memberNameLine}><strong>{student.full_name || student.email}</strong>{student.registered === false && <UnregisteredBadge />}{lateState && <em className={styles.lateJoinBadge}>{t("ClassWorkspacePage.lateJoinBadge")}</em>}</div>
             : <strong>{student.full_name || student.email}</strong>}<span>{student.email}</span></div>
           <span>{student.machines.length ? joinList(student.machines.map((machine) => machine.vmid ?? "—")) : "—"}</span>
-          <span className={`${styles.memberMachineState} ${ready === item.nodes.length && item.nodes.length ? styles.memberReady : ""}`}>{item.nodes.length ? t("ClassWorkspacePage.readyCountLabel", { ready, total: item.nodes.length }) : t("ClassWorkspacePage.notBuiltLabel")}</span>
+          {/* 機器欄要留在第二個 span：窄版名單的欄位規則（.memberRow>span:nth-of-type）靠順序認欄 */}
+          {retryable
+            ? <span className={styles.memberRetryCell}>
+              <em className={styles.memberFailedBadge}>{lateProgress === "machineFailed" ? t("ClassWorkspacePage.lateJoinMachineFailed", { ready, total: item.nodes.length }) : t("ClassWorkspacePage.lateJoinNetworkFailed")}</em>
+              <button type="button" className={styles.memberRetry} disabled={retryingId === student.id} onClick={() => retryMachines(student.id)}><MIcon name="refresh" size={14} />{t("ClassWorkspacePage.lateJoinRetryBtn")}</button>
+            </span>
+            : lateProgress === "building"
+              ? <span className={`${styles.memberMachineState} ${styles.memberBuilding}`}>{t("ClassWorkspacePage.lateJoinBuilding", { ready, total: item.nodes.length })}</span>
+              : <span className={`${styles.memberMachineState} ${ready === item.nodes.length && item.nodes.length ? styles.memberReady : ""}`}>{item.nodes.length ? t("ClassWorkspacePage.readyCountLabel", { ready, total: item.nodes.length }) : t("ClassWorkspacePage.notBuiltLabel")}</span>}
           <span>{formatDate(student.joined_at)}</span>
           {/* 鎖定時連空欄都不留（.memberLocked 的欄寬少最後一欄） */}
           {!locked && <button type="button" className={styles.memberRemove} data-guide="class-students-remove" aria-label={t("ClassWorkspacePage.removeStudentAriaLabel")} onClick={() => remove(student.id)}><MIcon name="person_remove" size={17} /></button>}
@@ -516,7 +568,13 @@ export function Students({ item, onRefresh }) {
       })}</div> : <EmptyState icon="group_add" title={t("ClassWorkspacePage.emptyStudentsTitle")} action={!locked && <button type="button" className={styles.btnPrimary} disabled={busy} onClick={() => setShowAdd(true)}><MIcon name="person_add" size={16} />{t("ClassWorkspacePage.addStudentsBtn")}</button>} />}
     </section>
 
-    {addDialog.open && <Modal bare size="md" className={`${styles.createDialog} ${styles.studentDialog}`} closing={addDialog.closing} onClose={() => setShowAdd(false)} busy={busy} aria-labelledby="add-student-title"><header className={styles.createDialogHeader}><h2 id="add-student-title">{t("ClassWorkspacePage.addStudentsBtn")}</h2><button type="button" className={styles.iconBtn} aria-label={t("ClassWorkspacePage.closeAriaLabel")} onClick={() => setShowAdd(false)}><MIcon name="close" size={19} /></button></header><form onSubmit={add}><div className={styles.studentDialogBody}><label className={styles.field}><span>{t("ClassWorkspacePage.emailFieldLabel")}</span><textarea ref={emailsInputRef} className={emailsInvalid ? styles.fieldInvalid : undefined} rows={6} value={emails} onChange={(event) => { setEmails(event.target.value); setEmailsInvalid(false); }} placeholder="student01@example.edu&#10;student02@example.edu" autoFocus /></label><UnregisteredInvite className={styles.studentDialogInvite} emails={inviteEmails} busy={busy} onInvite={inviteUnregistered} /></div><footer className={styles.createDialogFooter}><button type="button" className={styles.btnSecondary} onClick={() => setShowAdd(false)}>{t("ClassWorkspacePage.cancelBtn")}</button><button type="submit" className={styles.btnPrimary} disabled={busy}>{busy ? t("ClassWorkspacePage.addingLabel") : t("ClassWorkspacePage.addStudentsBtn")}</button></footer></form></Modal>}
+    {addDialog.open && <Modal bare size="md" className={`${styles.createDialog} ${styles.studentDialog}`} closing={addDialog.closing} onClose={() => setShowAdd(false)} busy={busy} aria-labelledby="add-student-title"><header className={styles.createDialogHeader}><h2 id="add-student-title">{t("ClassWorkspacePage.addStudentsBtn")}</h2><button type="button" className={styles.iconBtn} aria-label={t("ClassWorkspacePage.closeAriaLabel")} onClick={() => setShowAdd(false)}><MIcon name="close" size={19} /></button></header><form onSubmit={add}><div className={styles.studentDialogBody}>
+      {/* 可以上課的班級：加入就立刻建機、不經審核、不能移除，送出前先講清楚 */}
+      {lateJoinOpen && <p id={lateJoinNoteId} className={styles.dialogWarnNotice}><MIcon name="warning" size={16} /><span>{t("ClassWorkspacePage.lateJoinDialogNote")}</span></p>}
+      <label className={styles.field}><span>{t("ClassWorkspacePage.emailFieldLabel")}</span><textarea ref={emailsInputRef} className={emailsInvalid ? styles.fieldInvalid : undefined} aria-describedby={lateJoinOpen ? lateJoinNoteId : undefined} rows={6} value={emails} onChange={(event) => { setEmails(event.target.value); setEmailsInvalid(false); }} placeholder="student01@example.edu&#10;student02@example.edu" autoFocus /></label>
+      {/* 先加入還沒註冊的信箱只在準備中的班級提供 */}
+      {!lateJoinOpen && <UnregisteredInvite className={styles.studentDialogInvite} emails={inviteEmails} busy={busy} onInvite={inviteUnregistered} />}
+    </div><footer className={styles.createDialogFooter}><button type="button" className={styles.btnSecondary} onClick={() => setShowAdd(false)}>{t("ClassWorkspacePage.cancelBtn")}</button><button type="submit" className={styles.btnPrimary} disabled={busy}>{busy ? t("ClassWorkspacePage.addingLabel") : t(lateJoinOpen ? "ClassWorkspacePage.lateJoinSubmitBtn" : "ClassWorkspacePage.addStudentsBtn")}</button></footer></form></Modal>}
     {groupImportDialog.open && <GroupImportDialog closing={groupImportDialog.closing} busy={busy} onClose={() => setShowGroupImport(false)} onImport={importGroup} />}
   </div>;
 }
@@ -1294,6 +1352,9 @@ export default function ClassWorkspacePage() {
   const { classId, section } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
+  /* 管理員補加學生不受上限限制（實際限制由後端把關） */
+  const { user } = useAuth();
+  const isAdmin = isAdminUser(user);
   /* 建立班級第 5 步送出建機後帶著成功訊息導來這裡 */
   useRouteMessageToast();
   const classCache = useTeachingClassCacheUpdater();
@@ -1307,12 +1368,14 @@ export default function ClassWorkspacePage() {
     ? classView.error.message ?? t("ClassWorkspacePage.loadClassFailed")
     : null;
   /* 審核／建機中追進度：3 秒一次、分頁隱藏時暫停、失敗就等下一輪（不提示）；
-     每五輪那一次改請後端把建機結果寫回班級。進度回來的是整個班級，寫進班級快取，畫面跟著更新 */
+     每五輪那一次改請後端把建機結果寫回班級。進度回來的是整個班級，寫進班級快取，畫面跟著更新。
+     可以上課後補加的學生機器在建時也一樣輪詢，但只讀進度、絕不 reconcile（會重算班級狀態） */
   const building = BUILDING_STATUSES.includes(item?.status);
+  const polling = item ? provisionPolling(item, building) : NOT_POLLING;
   const provisionQuery = useClassProvisionStatusQuery(classId, {
-    enabled: building,
-    refetchInterval: building ? PROVISION_POLL_MS : false,
-    reconcileEvery: PROVISION_RECONCILE_EVERY,
+    enabled: polling.poll,
+    refetchInterval: polling.poll ? PROVISION_POLL_MS : false,
+    reconcileEvery: polling.reconcile ? PROVISION_RECONCILE_EVERY : 0,
   });
   const provisionData = provisionQuery.data;
   const provisionUpdatedAt = provisionQuery.dataUpdatedAt;
@@ -1497,7 +1560,7 @@ export default function ClassWorkspacePage() {
     <ClassWorkflowStepper item={item} activeKey={tab} onSelect={(key) => navigate(`/class-management/${classId}/${key}`)} />
     <div className={styles.workspaceContent}>
       {tab === "overview" && <Overview item={item} template={template} onProvision={provision} onNavigate={(target) => navigate(`/class-management/${classId}/${target}`)} onRetry={retryFailed} onReset={resetFailed} onReclaim={reclaimClass} provisioning={provisioning} recovering={recovering} lifecycleBusy={lifecycleBusy} />}
-      {tab === "students" && <Students item={item} onRefresh={refresh} />}
+      {tab === "students" && <Students item={item} isAdmin={isAdmin} onRefresh={refresh} />}
       {tab === "weekly" && <WeeklyContent item={item} onRefresh={refresh} />}
       {tab === "machines" && <Machines item={item} templates={templates} template={template} onRefresh={refresh} onTemplate={setTemplateId} createdTemplateId={location.state?.createdTemplateId} />}
       {postUnavailable && <LockedFeature section={tab} />}

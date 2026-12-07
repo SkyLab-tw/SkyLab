@@ -36,6 +36,19 @@ class BatchProvisionJob(SQLModel, table=True):
             "resource_type IN ('lxc', 'qemu')",
             name="ck_batch_provision_jobs_resource_type",
         ),
+        # 補加工作指向的節點必須屬於同一個班級（複合外鍵，參照節點的
+        # UNIQUE (id, class_id)）。單欄外鍵 late_join_node_id 另外保留，是為了
+        # 節點刪掉時把欄位設回空值；這條自己不設 ondelete。和單欄外鍵一樣與
+        # teaching_class_machine_nodes.batch_job_id 互為外鍵，所以具名並 use_alter
+        sa.ForeignKeyConstraint(
+            ["late_join_node_id", "teaching_class_id"],
+            [
+                "teaching_class_machine_nodes.id",
+                "teaching_class_machine_nodes.class_id",
+            ],
+            name="fk_batch_provision_jobs_late_join_node_same_class",
+            use_alter=True,
+        ),
     )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
@@ -104,6 +117,24 @@ class BatchProvisionJob(SQLModel, table=True):
     next_window_end: datetime | None = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+
+    # 有值＝這是替班級可以上課後補加的學生另開的工作，指向它要建的機器節點。
+    # 一般工作反過來由節點的 batch_job_id 指過來，兩者不會同時成立。節點刪掉時
+    # 設回空值。這條外鍵和 teaching_class_machine_nodes.batch_job_id 互為外鍵，
+    # 所以要具名並 use_alter（PostgreSQL 建表後才另外 ALTER TABLE 加上）
+    late_join_node_id: uuid.UUID | None = Field(
+        default=None,
+        sa_column=Column(
+            sa.ForeignKey(
+                "teaching_class_machine_nodes.id",
+                ondelete="SET NULL",
+                name="fk_batch_provision_jobs_late_join_node",
+                use_alter=True,
+            ),
+            nullable=True,
+            index=True,
+        ),
     )
 
 

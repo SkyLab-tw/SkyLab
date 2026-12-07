@@ -305,6 +305,7 @@
   "AuditLogsTab.action.ai_ssh_exec": "AI アシスタントがコマンドを実行",
   "AuditLogsTab.action.ai_ssh_exec_blocked": "AI アシスタントのコマンドをブロック",
   "AuditLogsTab.action.quick_practice_machine_create": "クイック練習用マシンを作成",
+  "AuditLogsTab.action.teaching_class_late_join": "クラスに学生を途中追加",
   "AuditLogsTab.action.course_answer_submit": "コースの解答を提出",
   "ResourcesPage.statusScheduled": "スケジュール済み",
   "ResourcesPage.statusProvisioning": "作成中",

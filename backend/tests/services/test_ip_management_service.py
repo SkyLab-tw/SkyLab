@@ -71,7 +71,9 @@ def test_stale_class_reservation_is_reclaimed_only_for_another_node() -> None:
         user_id=user_id,
         batch_job_id=uuid.uuid4(),
     )
-    job = SimpleNamespace(id=resource.batch_job_id, teaching_class_id=class_id)
+    job = SimpleNamespace(
+        id=resource.batch_job_id, teaching_class_id=class_id, late_join_node_id=None
+    )
     class FakeResult:
         def first(self):
             return None

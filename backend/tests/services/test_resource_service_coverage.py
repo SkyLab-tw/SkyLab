@@ -672,12 +672,15 @@ def test_cleanup_after_resource_removed_clears_batch_refs(monkeypatch) -> None:
     monkeypatch.setattr(
         resource_service,
         "_mark_class_reclaimed_if_empty",
-        lambda *, session, teaching_class_id: reclaimed.append(teaching_class_id),
+        lambda *, session, teaching_class_id, late_join: reclaimed.append(
+            (teaching_class_id, late_join)
+        ),
     )
     resource_service._cleanup_after_resource_removed(
         session=FakeSession(), vmid=5, teaching_class_id=None, marker="m"
     )
-    assert reclaimed == [None]
+    # 查不到資源列（假 session）就不是補加學生的機器
+    assert reclaimed == [(None, False)]
 
 
 def test_mark_class_reclaimed_if_empty(monkeypatch) -> None:

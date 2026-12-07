@@ -52,6 +52,10 @@ export const TeachingClassesService = {
     );
   },
   removeStudent(classId, studentId) { return apiDelete(`/api/v1/teaching-classes/${classId}/students/${studentId}`); },
+  // 可以上課後才補加的學生：重送他建失敗的機器，或重套網路設定。回傳整個班級
+  retryStudentMachines(classId, studentId) {
+    return apiPost(`/api/v1/teaching-classes/${classId}/students/${studentId}/retry-machines`, {});
+  },
   importStudents(classId, file) {
     const body = new FormData();
     body.append("file", file);

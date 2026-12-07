@@ -507,7 +507,7 @@ def test_reclaim_requires_archived(db: Session) -> None:
 
 
 def test_add_students_branches(db: Session) -> None:
-    locked = _class(db, status=TeachingClassStatus.active)
+    locked = _class(db, status=TeachingClassStatus.pending_review)
     with pytest.raises(BadRequestError):
         routes.add_students(locked.id, StudentAdd(emails=[]), db, TEACHER)
 

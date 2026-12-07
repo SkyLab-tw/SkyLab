@@ -1726,23 +1726,43 @@ def _cleanup_after_resource_removed(
     # 作廢失敗只回滾它自己的 savepoint，不會丟掉已 flush 的其他收尾。
     _cancel_open_spec_change_requests(session=session, vmid=vmid, marker=marker)
 
+    # 資源列刪掉之後就查不到建它的工作：先認出是不是補加學生的機器
+    late_join = _built_by_late_join_job(session=session, vmid=vmid)
     # Remove the resource record; audit_logs.resource_vmid is ON DELETE SET NULL,
     # so audit history is kept (just unlinked)
     resource_repo.delete_resource(session=session, vmid=vmid)
     _mark_class_reclaimed_if_empty(
-        session=session, teaching_class_id=teaching_class_id
+        session=session, teaching_class_id=teaching_class_id, late_join=late_join
     )
 
 
+def _built_by_late_join_job(*, session: Session, vmid: int) -> bool:
+    """這台機器是不是補加學生的工作建的（建它的工作有 ``late_join_node_id``）。"""
+    resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
+    batch_job_id = getattr(resource, "batch_job_id", None)
+    if batch_job_id is None:
+        return False
+    job = session.get(BatchProvisionJob, batch_job_id)
+    return job is not None and job.late_join_node_id is not None
+
+
 def _mark_class_reclaimed_if_empty(
-    *, session: Session, teaching_class_id: uuid.UUID | None
+    *,
+    session: Session,
+    teaching_class_id: uuid.UUID | None,
+    late_join: bool = False,
 ) -> None:
+    """班級機器刪掉後：班級標成部分失敗，最後一台刪掉時記下資源已回收。
+
+    ``late_join``：刪掉的是補加學生的機器，班級狀態不變；補加學生的名單列會
+    顯示失敗，由他自己的重試補回，不能因為一個人讓全班離開可以上課。
+    """
     if teaching_class_id is None:
         return
     teaching_class = session.get(TeachingClass, teaching_class_id)
     if teaching_class is None:
         return
-    if teaching_class.status != TeachingClassStatus.archived:
+    if teaching_class.status != TeachingClassStatus.archived and not late_join:
         teaching_class.status = TeachingClassStatus.partial_failed
         teaching_class.updated_at = _utc_now()
     if resource_repo.get_resources_by_teaching_class(

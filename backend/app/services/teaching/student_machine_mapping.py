@@ -1,18 +1,91 @@
-"""「這位學生的這台班級機器」對應列的寫入。
+"""「這位學生的這台班級機器」對應列的寫入，以及建機工作與機器節點的對應。
 
 建機 worker（``batch_provision_service._sync_class_machine_mapping``）、
 老師按 reconcile、以及重試時復原殘留機器三條路徑共用同一套 upsert。
-本模組刻意只依賴 ``app.models``，讓 ``services/vm`` 與 ``services/teaching``
-兩邊都能 import 而不形成循環。
+本模組刻意只依賴 ``app.models``，讓 ``services/vm``、``services/network`` 與
+``services/teaching`` 都能 import 而不形成循環。
 """
 
 from __future__ import annotations
 
 import uuid
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
-from app.models import TeachingClassStudentMachine
+from app.models import (
+    BatchProvisionJob,
+    BatchProvisionTask,
+    TeachingClassMachineNode,
+    TeachingClassStudent,
+    TeachingClassStudentMachine,
+)
+
+
+def machine_node_for_job(
+    session: Session, job: BatchProvisionJob
+) -> TeachingClassMachineNode | None:
+    """這份建機工作替哪個機器節點建機器。
+
+    補加工作自己記著節點（``late_join_node_id``）；一般工作反過來由節點的
+    ``batch_job_id`` 指過來。重試後節點改指新的工作，舊工作就查不到節點。
+    """
+    if job.late_join_node_id is not None:
+        return session.get(TeachingClassMachineNode, job.late_join_node_id)
+    return session.exec(
+        select(TeachingClassMachineNode).where(
+            TeachingClassMachineNode.batch_job_id == job.id
+        )
+    ).first()
+
+
+def late_join_user_ids(session: Session, class_id: uuid.UUID) -> set[uuid.UUID]:
+    """班級裡已補加的學生：在這個班級的補加工作裡有建機 task 的使用者。
+
+    「誰是補加的學生」只認這個函式，不另外用加入時間或其他欄位判斷。
+    """
+    return set(
+        session.exec(
+            select(BatchProvisionTask.user_id)
+            .join(
+                BatchProvisionJob,
+                col(BatchProvisionJob.id) == col(BatchProvisionTask.job_id),
+            )
+            .where(
+                BatchProvisionJob.teaching_class_id == class_id,
+                col(BatchProvisionJob.late_join_node_id).is_not(None),
+            )
+            .distinct()
+        ).all()
+    )
+
+
+def clear_late_join_markers(session: Session, class_id: uuid.UUID) -> int:
+    """班級退回準備中時忘掉補加的標記；回傳清掉幾份補加工作。只 ``flush``。
+
+    重新送出建機後，原本補加的學生由節點的主工作建機器，和其他人一樣。舊的
+    補加工作若還指著節點，``late_join_user_ids`` 會繼續把他們算成補加學生：
+    全班拓樸排除他們、名單上掛著「補加」、還佔掉補加名額。工作本身留著（建機
+    紀錄），只把 ``late_join_node_id`` 設回空值，並清空名單列的網路設定錯誤。
+    """
+    jobs = session.exec(
+        select(BatchProvisionJob).where(
+            BatchProvisionJob.teaching_class_id == class_id,
+            col(BatchProvisionJob.late_join_node_id).is_not(None),
+        )
+    ).all()
+    for job in jobs:
+        job.late_join_node_id = None
+        session.add(job)
+    for enrollment in session.exec(
+        select(TeachingClassStudent).where(
+            TeachingClassStudent.class_id == class_id,
+            col(TeachingClassStudent.late_join_error).is_not(None),
+        )
+    ).all():
+        enrollment.late_join_error = None
+        session.add(enrollment)
+    session.flush()
+    return len(jobs)
 
 
 def upsert_student_machine_mapping(
@@ -43,4 +116,9 @@ def upsert_student_machine_mapping(
     return mapping
 
 
-__all__ = ["upsert_student_machine_mapping"]
+__all__ = [
+    "clear_late_join_markers",
+    "late_join_user_ids",
+    "machine_node_for_job",
+    "upsert_student_machine_mapping",
+]

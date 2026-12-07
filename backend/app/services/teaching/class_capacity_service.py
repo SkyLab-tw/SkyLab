@@ -33,6 +33,16 @@ GIB = 1024**3
 MIB = 1024**2
 # 存進預留快照的逐節點需求欄位；預覽另外附上的可用量不存
 _PLAN_DEMAND_KEYS = ("cpu_cores", "memory_bytes", "disk_bytes", "machines")
+# 預留的計數欄位（calculate() 另外回的 machines_per_student 不是預留欄位）
+_RESERVATION_COUNT_KEYS = (
+    "student_count",
+    "machine_count",
+    "cpu_cores",
+    "memory_mb",
+    "disk_gb",
+    "ip_count",
+    "network_count",
+)
 logger = logging.getLogger(__name__)
 
 # (節點名, 課程機器) → 這台節點上有沒有儲存區放得下；放得下時已扣掉空間
@@ -53,6 +63,17 @@ def _json_dict(value: object) -> dict:
     except (TypeError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def class_ip_reservation_key(
+    class_id: uuid.UUID, node_key: str, user_id: uuid.UUID
+) -> str:
+    """班級替一位學生的一台機器預留的 IP 鍵。
+
+    建機 worker 用工作的 ``ip_reservation_prefix``（``班級:節點``）接上學生 id
+    取用同一個鍵，兩邊的格式要一致。
+    """
+    return f"{class_id}:{node_key}:{user_id}"
 
 
 def has_enrolled_student(students: list[TeachingClassStudent]) -> bool:
@@ -163,7 +184,7 @@ def reserve(
         until=_class_until(session, class_id),
     )
     reservation_keys = [
-        f"{class_id}:{node.node_key}:{student.user_id}"
+        class_ip_reservation_key(class_id, node.node_key, student.user_id)
         for node in nodes
         for student in students
     ]
@@ -204,6 +225,102 @@ def _class_until(session: Session, class_id: uuid.UUID) -> datetime | None:
     """班級機器佔著容量到什麼時候；查不到班級時回 None（視為沒有盡頭）。"""
     item = session.get(TeachingClass, class_id)
     return pending_capacity.class_end_at(session, item) if item is not None else None
+
+
+def extend_for_late_join(
+    session: Session,
+    *,
+    item: TeachingClass,
+    nodes: list[TeachingClassMachineNode],
+    students: list[TeachingClassStudent],
+) -> None:
+    """班級可以上課後補加的學生：在班級原本的叢集加算容量，併進班級的預留。
+
+    ``nodes`` 是班級的全部機器節點（補加的學生拿和同學一樣的一整套），
+    ``students`` 是補加學生的名單列。新學生只能落在預留裡同學所在的叢集：
+    跨叢集時 L2 不通，和同學、拓樸都連不上。替他們保留 IP、把計數與落點併進
+    同一份預留，建機 worker 再照 ``reserved_node_for_student`` 建在這裡定好
+    的節點上。
+
+    只 flush，由呼叫端 commit；容量不夠拋 ``BadRequestError``、IP 不夠拋
+    ``ConflictError``，呼叫端 rollback 後什麼都不會留下。
+    """
+    if not nodes or not has_enrolled_student(students):
+        raise BadRequestError(t("class_capacity.missing_students_or_nodes"))
+    # 和 reserve 一樣：讀帳本到寫回預留之間不讓別的分配插隊
+    pending_capacity.lock_allocation(session)
+    # 拿到鎖之後一定要讀資料庫裡的那一份：呼叫端的 session 若已經載入過這份
+    # 預留，沒有 populate_existing 會拿到 identity map 裡的舊值，把同時另一個
+    # 補加剛 commit 的計數與落點蓋掉
+    reservation = session.exec(
+        select(ClassCapacityReservation)
+        .where(ClassCapacityReservation.class_id == item.id)
+        .execution_options(populate_existing=True)
+    ).first()
+    if reservation is None or reservation.status not in ("reserved", "consumed"):
+        raise BadRequestError(t("class_capacity.late_join_no_reservation"))
+
+    reserved_placements = _json_dict(reservation.student_placements)
+    only_connections = {
+        get_connection_id_for_node(str(node_name))
+        for per_student in reserved_placements.values()
+        if isinstance(per_student, dict)
+        for node_name in per_student.values()
+        if node_name
+    }
+    if not only_connections:
+        raise BadRequestError(t("class_capacity.late_join_cluster_unknown"))
+
+    placement_plan, new_placements, issues = _evaluate_cluster_capacity(
+        session,
+        nodes=nodes,
+        student_ids=[student.user_id for student in students],
+        until=_class_until(session, item.id),
+        only_connections=only_connections,
+    )
+    if issues:
+        raise BadRequestError("；".join(issues))
+
+    ip_management_service.reserve_ips(
+        session,
+        teaching_class_id=item.id,
+        reservation_keys=[
+            class_ip_reservation_key(item.id, node.node_key, student.user_id)
+            for node in nodes
+            for student in students
+        ],
+    )
+
+    totals = calculate(nodes=nodes, students=students)
+    for key in _RESERVATION_COUNT_KEYS:
+        setattr(reservation, key, getattr(reservation, key) + totals[key])
+
+    # 兩個 JSON 欄位都換成新的 dict：就地修改 SQLAlchemy 偵測不到，不會寫回
+    merged_plan: dict[str, dict[str, float]] = {
+        str(node_name): dict(values)
+        for node_name, values in _json_dict(reservation.placement_plan).items()
+        if isinstance(values, dict)
+    }
+    for node_name, values in placement_plan.items():
+        target = merged_plan.setdefault(node_name, {})
+        for key in _PLAN_DEMAND_KEYS:
+            if key in values:
+                target[key] = target.get(key, 0) + values[key]
+    reservation.placement_plan = merged_plan
+
+    merged_placements: dict[str, dict[str, str]] = {
+        str(machine_node_id): dict(per_student)
+        for machine_node_id, per_student in reserved_placements.items()
+        if isinstance(per_student, dict)
+    }
+    for machine_node_id, per_student in new_placements.items():
+        target_students = merged_placements.setdefault(str(machine_node_id), {})
+        for user_id, node_name in per_student.items():
+            target_students[str(user_id)] = node_name
+    reservation.student_placements = merged_placements
+
+    session.add(reservation)
+    session.flush()
 
 
 def release(
@@ -601,6 +718,48 @@ def resolve_class_targets(
     return targets, []
 
 
+def _student_placements_for_machine(
+    session: Session,
+    *,
+    class_id: uuid.UUID,
+    machine_node_id: uuid.UUID,
+) -> dict | None:
+    """班級預留裡這台機器的逐位落點 ``{user_id: 節點名}``。
+
+    沒有預留、預留裡沒有這台機器，或這台機器的值不是 dict（舊資料）時回 None。
+    """
+    reservation = session.exec(
+        select(ClassCapacityReservation).where(
+            ClassCapacityReservation.class_id == class_id
+        )
+    ).first()
+    if reservation is None:
+        return None
+    per_student = _json_dict(reservation.student_placements).get(str(machine_node_id))
+    return per_student if isinstance(per_student, dict) else None
+
+
+def reserved_node_for_student(
+    session: Session,
+    *,
+    class_id: uuid.UUID,
+    machine_node_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> str | None:
+    """預留裡這位學生這台機器自己的落點；沒有就回 None。
+
+    不像 ``_reserved_placement`` 退回同學最常用的節點：補加的學生只能建在
+    補加時替他預留好的節點上，查不到時由呼叫端讓建機失敗。
+    """
+    per_student = _student_placements_for_machine(
+        session, class_id=class_id, machine_node_id=machine_node_id
+    )
+    if per_student is None:
+        return None
+    node = per_student.get(str(user_id))
+    return str(node) if node else None
+
+
 def _reserved_placement(
     session: Session,
     *,
@@ -618,16 +777,10 @@ def _reserved_placement(
     """
     if user_id is None:
         return None
-    reservation = session.exec(
-        select(ClassCapacityReservation).where(
-            ClassCapacityReservation.class_id == class_id
-        )
-    ).first()
-    if reservation is None:
-        return None
-    mapping = _json_dict(reservation.student_placements)
-    per_student = mapping.get(str(machine_node_id))
-    if not isinstance(per_student, dict):
+    per_student = _student_placements_for_machine(
+        session, class_id=class_id, machine_node_id=machine_node_id
+    )
+    if per_student is None:
         return None
     node = per_student.get(str(user_id))
     if node:
@@ -682,6 +835,7 @@ def _evaluate_cluster_capacity(
     nodes: list[TeachingClassMachineNode],
     student_ids: list[uuid.UUID],
     until: datetime | None = None,
+    only_connections: set[int | None] | None = None,
 ) -> tuple[
     dict[str, dict[str, float]],
     dict[uuid.UUID, dict[uuid.UUID, str]],
@@ -694,6 +848,9 @@ def _evaluate_cluster_capacity(
 
     ``until``：這批機器要佔著容量到什麼時候（班級結束、快速練習到期）。
     只有在這之前開始的已核准申請會被扣掉；None 代表全部都扣。
+
+    ``only_connections``：只能在這些叢集裡挑（補加學生要和同學在同一個叢集）；
+    None 代表不限。
     """
     demand: dict[str, dict[str, float]] = defaultdict(
         lambda: {"cpu_cores": 0, "memory_bytes": 0, "disk_bytes": 0, "machines": 0}
@@ -701,6 +858,10 @@ def _evaluate_cluster_capacity(
     eligibility, clusters, issues = class_eligibility(session, nodes=nodes)
     if issues:
         return {}, {}, issues
+    if only_connections is not None:
+        clusters = clusters & only_connections
+        if not clusters:
+            return {}, {}, [t("class_capacity.no_node_in_cluster", name=nodes[0].name)]
 
     try:
         cluster_nodes, resources = placement_support.load_cluster_state()

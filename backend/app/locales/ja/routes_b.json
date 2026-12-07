@@ -45,6 +45,12 @@
   "teachingClasses.csvTooLarge": "学生名簿の CSV は {size} MB 以内にしてください。",
   "teachingClasses.inviteUnavailable": "現在このプラットフォームでは学生が自分で登録できないため、アカウントのないメールアドレスを先に名簿へ追加することはできません。管理者にアカウントを作成してもらうか、「ユーザー管理 → 登録設定」で登録を開放してもらってください。",
   "teachingClasses.inviteTooMany": "アカウントのないメールアドレスは一度に {limit} 件まで追加できます。分けて追加してください。",
+  "teachingClasses.lateJoinOnlyWhenActive": "学生の途中追加は、クラスが受講可能になってから行えます。",
+  "teachingClasses.lateJoinLimitReached": "このクラスで途中追加できる学生は最大 {limit} 人で、すでに {used} 人を途中追加しています。管理者に追加を依頼してください。",
+  "teachingClasses.lateJoinNotLateStudent": "個別に再試行できるのは、途中追加した学生のみです。",
+  "teachingClasses.lateJoinNothingToRetry": "再試行が必要な項目はありません。",
+  "teachingClasses.lateJoinNetworkRetryFailed": "ネットワーク設定に引き続き失敗しています。しばらくしてから再試行するか、管理者にお問い合わせください。",
+  "teachingClasses.lateJoinInviteNotAllowed": "クラスはすでに受講可能なため、まだ登録されていないメールアドレスは招待できません。学生に先にアカウントを登録してもらってから追加してください。",
 
   "teacherJudgeFiles.classNotFound": "クラスが見つかりません。",
   "teacherJudgeFiles.unknownTemplate": "不明な採点環境テンプレートです。",

@@ -134,6 +134,11 @@ class TeachingClassMachineNode(SQLModel, table=True):
             name="ck_teaching_class_machine_nodes_source_type",
         ),
         UniqueConstraint("class_id", "node_key", name="uq_teaching_class_machine_node"),
+        # 補加工作以 (late_join_node_id, teaching_class_id) 指過來，確保節點和
+        # 工作屬於同一個班級
+        UniqueConstraint(
+            "id", "class_id", name="uq_teaching_class_machine_nodes_id_class"
+        ),
     )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
@@ -265,6 +270,12 @@ class TeachingClassStudent(SQLModel, table=True):
     joined_at: datetime = Field(
         default_factory=get_datetime_utc,
         sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+    # 補加後網路設定（防火牆等拓樸）失敗時的內部訊息，只給重試判斷與排查用，
+    # 不出現在任何 API 回應；成功後清空
+    late_join_error: str | None = Field(
+        default=None,
+        sa_column=Column(sa.String(500), nullable=True),
     )
 
 

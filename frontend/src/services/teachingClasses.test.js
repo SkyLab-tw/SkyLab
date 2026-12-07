@@ -108,6 +108,17 @@ describe("TeachingClassesService", () => {
     });
   });
 
+  test("retries one late-added student's machines", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonRes({ id: "c1" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await TeachingClassesService.retryStudentMachines("c1", "s1");
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain("/api/v1/teaching-classes/c1/students/s1/retry-machines");
+    expect(init.method).toBe("POST");
+  });
+
   test("turns the class owner's own set of machines on or off", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonRes({ id: "class-1" }));
     vi.stubGlobal("fetch", fetchMock);
