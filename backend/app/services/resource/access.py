@@ -51,13 +51,19 @@ def require_resource_ownership(*, session: Session, user: Any, vmid: int) -> Non
             raise PermissionDeniedError(
                 t("resource_access.teaching_class_unassigned")
             )
-        if db_resource.user_id == user.id:
-            if teaching_class.status != TeachingClassStatus.active:
-                raise PermissionDeniedError(
-                    t("resource_access.teaching_class_inactive")
-                )
+        if db_resource.user_id != user.id:
+            require_teaching_access(user, teaching_class.owner_id)
             return
-        require_teaching_access(user, teaching_class.owner_id)
+        if teaching_class.status == TeachingClassStatus.active:
+            return
+        # 班級不是 active 時只擋學生。開班老師名下也有一套（「老師也要一套
+        # 機器」），他管得了班上每台機器，自己那一套不能反而被當成學生擋下，
+        # 所以照老師的判斷走；不是老師的人拿到的仍是「不開放學生使用」。
+        require_teaching_access(
+            user,
+            teaching_class.owner_id,
+            detail=t("resource_access.teaching_class_inactive"),
+        )
         return
 
     if db_resource.allocation_scope == "teaching_class":

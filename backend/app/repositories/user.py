@@ -1,6 +1,7 @@
+from collections.abc import Iterable
 from typing import Any
 
-from sqlmodel import Session, func, select
+from sqlmodel import Session, col, func, select
 
 from app.core.i18n import t
 from app.core.security import get_password_hash, verify_password
@@ -9,6 +10,8 @@ from app.models import User, UserRole
 from app.schemas import UserCreate, UserUpdate
 
 _NON_NULLABLE_UPDATE_FIELDS = ("email", "password", "is_active", "role", "totp_required")
+# 一次 IN 查幾個信箱：CSV 名單可能有上萬列，不要一條查詢塞進全部參數
+_EMAIL_LOOKUP_CHUNK = 1000
 
 
 def create_user(*, session: Session, user_create: UserCreate) -> User:
@@ -69,6 +72,31 @@ def get_user_by_email(*, session: Session, email: str) -> User | None:
     normalized_email = str(email).lower()
     statement = select(User).where(func.lower(User.email) == normalized_email)
     return session.exec(statement).first()
+
+
+def users_by_email_ignoring_case(
+    *, session: Session, emails: Iterable[str]
+) -> dict[str, list[User]]:
+    """不分大小寫找這些信箱的帳號（含已刪除的），key 是轉小寫的信箱。
+
+    ``ix_user_email`` 分大小寫，LDAP 又照目錄原樣存信箱，同一個信箱可能有只差
+    在大小寫的好幾個帳號；``get_user_by_email`` 這時只回其中一個。要知道到底
+    有幾個、不能默默挑一個的地方（班級名單）用這支。同一個信箱的帳號依建立
+    時間排。
+    """
+    wanted = list(dict.fromkeys(str(email).lower() for email in emails))
+    found: dict[str, list[User]] = {}
+    for start in range(0, len(wanted), _EMAIL_LOOKUP_CHUNK):
+        statement = (
+            select(User)
+            .where(
+                func.lower(User.email).in_(wanted[start : start + _EMAIL_LOOKUP_CHUNK])
+            )
+            .order_by(col(User.created_at), col(User.id))
+        )
+        for user in session.exec(statement):
+            found.setdefault(user.email.lower(), []).append(user)
+    return found
 
 
 # Dummy hash for timing attack prevention when user is not found

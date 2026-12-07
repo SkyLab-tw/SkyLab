@@ -37,7 +37,7 @@ import ClassCreateDialog from "./ClassCreateDialog";
 import { lateJoinAllowance, lateJoinRowState, provisionPolling } from "./lateJoin";
 import InstructorMachineToggle from "../InstructorMachineToggle";
 import UnregisteredInvite, { UnregisteredBadge } from "../UnregisteredInvite";
-import { emailsAfterInvite, invitableEmails, pendingInviteEmails } from "../rosterInvite";
+import { emailsAfterInvite, invitableEmails, pendingInviteEmails, rosterProblemNotices } from "../rosterInvite";
 import EnvironmentChoice from "../EnvironmentChoice";
 import GroupImportDialog from "../GroupImportDialog";
 import useDialogPresence from "../../../hooks/useDialogPresence";
@@ -393,6 +393,8 @@ export function Students({ item, isAdmin, onRefresh }) {
         : t("ClassWorkspacePage.addedStudentsCount", { count: result.added })];
       if (result.not_found?.length) notices.push(t("ClassWorkspacePage.notFoundList", { list: joinList(result.not_found) }));
       if (result.invalid_role?.length) notices.push(t("ClassWorkspacePage.invalidRoleList", { list: joinList(result.invalid_role) }));
+      /* 讀不出 Email 的值、停用或待審等不能用的帳號：說出原因，不默默略過 */
+      notices.push(...rosterProblemNotices(result, t));
       toast.success(joinSentence(notices));
       await onRefresh(result.class);
     } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.addStudentsFailed")); }
@@ -410,11 +412,19 @@ export function Students({ item, isAdmin, onRefresh }) {
       setEmails(left.join("\n"));
       setUnregistered([]);
       const invalidEmail = result.invalid_email ?? [];
-      /* 還有沒加進去的（不是有效的 Email、不是學生帳號）就留著視窗讓老師修 */
+      /* 留帳號時剛好撞到別人已註冊、但不能用的帳號（停用、待審等） */
+      const unavailable = rosterProblemNotices({ unavailable: result.unavailable }, t);
+      /* 還有沒加進去的（不是有效的 Email、不能加入的帳號）就留著視窗讓老師修 */
       setShowAdd(left.length > 0);
       setEmailsInvalid(left.length > 0);
-      if (invalidEmail.length) toast.warning(t("UnregisteredInvite.invalidEmailMsg", { count: result.added, list: joinList(invalidEmail) }));
-      else toast.success(t("UnregisteredInvite.addedMsg", { count: result.added }));
+      if (invalidEmail.length || unavailable.length) {
+        toast.warning(joinClauses([
+          invalidEmail.length
+            ? t("UnregisteredInvite.invalidEmailMsg", { count: result.added, list: joinList(invalidEmail) })
+            : t("UnregisteredInvite.addedMsg", { count: result.added }),
+          ...unavailable,
+        ]));
+      } else toast.success(t("UnregisteredInvite.addedMsg", { count: result.added }));
       onRefresh(result.class);
     } catch (error) { toast.error(error?.message ?? t("UnregisteredInvite.failed")); }
     finally { setBusy(false); }
@@ -428,6 +438,7 @@ export function Students({ item, isAdmin, onRefresh }) {
       const notices = [t("ClassWorkspacePage.csvImportedCount", { count: result.added })];
       if (result.not_found?.length) notices.push(t("ClassWorkspacePage.accountsNotFoundCount", { count: result.not_found.length }));
       if (result.invalid_role?.length) notices.push(t("ClassWorkspacePage.accountsInvalidRoleCount", { count: result.invalid_role.length }));
+      notices.push(...rosterProblemNotices(result, t));
       toast.success(joinSentence(notices));
       /* 檔案裡還沒有帳號的信箱：帶進加入學生的視窗，老師看過可以先加入名單（原本打到一半的保留） */
       const invitable = invitableEmails(result);
@@ -447,6 +458,7 @@ export function Students({ item, isAdmin, onRefresh }) {
       setShowGroupImport(false);
       const notices = [t("ClassWorkspacePage.groupImportedCount", { name: group.name, count: result.added })];
       if (result.invalid_role?.length) notices.push(t("ClassWorkspacePage.groupSkippedNonStudents", { list: joinList(result.invalid_role) }));
+      notices.push(...rosterProblemNotices(result, t));
       toast.success(joinSentence(notices));
       onRefresh(result.class);
     } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.groupImportFailed")); }

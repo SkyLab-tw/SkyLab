@@ -127,6 +127,12 @@ def _prepare_user_delete(*, session: Session, user: User) -> None:
     if teaching_class is not None:
         raise ConflictError(t("user.deleteTeacherHasClasses"))
 
+    # 還在準備中的班級名單一併拿掉，否則老師送出時會替這個帳號建機器。在函式裡
+    # 匯入：班級服務牽動建機與 PVE 一整串模組，使用者服務不必在載入時就帶進來。
+    from app.services.teaching import class_roster_service
+
+    class_roster_service.remove_from_planning_rosters(session, user.id)
+
     # 保留 user／credential 主鍵與所有紀錄，供已接受的 AI 呼叫收尾入帳。
     deleted_at = get_datetime_utc()
     user.deleted_at = deleted_at

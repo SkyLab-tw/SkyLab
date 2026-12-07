@@ -6,6 +6,7 @@ import logging
 import uuid
 from collections.abc import Sequence
 from datetime import date, datetime
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from sqlmodel import Session, col, select
@@ -38,6 +39,7 @@ from app.services.course_environment import upload_store
 from app.services.proxmox import proxmox_service
 from app.services.resource import deletion_service, resource_service
 from app.services.teaching import class_capacity_service, class_schedule_service
+from app.services.user import roster_invite_service
 
 logger = logging.getLogger(__name__)
 
@@ -48,16 +50,52 @@ MAX_CLASS_WEEKS = 104
 # 老師可以當別的老師班上的學生（例如教師研習）。管理員帳號不收。
 # 群組匯入另外只收學生（群組裡常有導師，整批帶進來會替他也建一套機器）。
 ROSTER_ROLES = frozenset({UserRole.student, UserRole.teacher})
+GROUP_IMPORT_ROLES = frozenset({UserRole.student})
+
+# 不能進名單的原因。owner／role 回應列在 invalid_role；unregistered 只在補加時
+# 出現，和找不到的信箱一樣退回；其餘列在 unavailable，前端照原因說明
+RosterRefusal = Literal[
+    "owner", "role", "deleted", "inactive", "pending_review", "rejected", "unregistered"
+]
 
 
-def can_join_roster(item: TeachingClass, user: User) -> bool:
-    """這個帳號能不能用 Email／CSV 加進這個班的名單。
+def roster_refusal(
+    item: TeachingClass,
+    user: User,
+    *,
+    unregistered_ok: bool,
+    roles: frozenset[UserRole] = ROSTER_ROLES,
+) -> RosterRefusal | None:
+    """這個帳號能不能進這個班的名單：可以回 None，不行回原因。
 
-    開這個班的人一律不收：他自己那一套機器走 ``set_instructor_machine``，和學生
-    共用名單上同一列（一個人在一個班只有一列），當成學生加進來的話，之後取消
-    「老師也要一套機器」會把這列刪掉。以前是「只收學生」順便擋掉，現在要明寫。
+    名單的每個入口都只問這裡：準備中用 Email／CSV 加入、從群組匯入、可以上課
+    後補加、先替信箱留帳號時撞到既有帳號。收的只有：
+
+    - 帳號可用：沒被刪除、註冊已核准、啟用中。停用（含因挖礦被停權）、註冊
+      待審、被退回的不收，否則會替用不了的帳號建一整套機器。
+    - 或是還沒完成註冊的帳號（老師先替信箱留的、自己註冊到一半的），而且
+      ``unregistered_ok``：準備中的班級要等送出才建機，學生來得及完成註冊；
+      補加會立刻建機，不收。
+    - 角色在 ``roles`` 裡，而且不是開這個班的人。開這個班的人一律不收：他自己
+      那一套機器走 ``set_instructor_machine``，和學生共用名單上同一列（一個人在
+      一個班只有一列），當成學生加進來的話，之後取消「老師也要一套機器」會把
+      這列刪掉。
     """
-    return user.id != item.owner_id and user.role in ROSTER_ROLES
+    if user.deleted_at is not None:
+        return "deleted"
+    if user.id == item.owner_id:
+        return "owner"
+    if user.role not in roles:
+        return "role"
+    if roster_invite_service.is_unregistered(user):
+        return None if unregistered_ok else "unregistered"
+    if user.registration_status == "pending_review":
+        return "pending_review"
+    if user.registration_status == "rejected":
+        return "rejected"
+    if not user.is_active:
+        return "inactive"
+    return None
 
 
 _SLOT_PROBLEM_KEYS = {

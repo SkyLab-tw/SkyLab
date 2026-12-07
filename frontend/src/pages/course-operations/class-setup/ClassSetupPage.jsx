@@ -12,7 +12,7 @@ import GroupImportDialog from "../GroupImportDialog";
 import InstructorMachineToggle from "../InstructorMachineToggle";
 import ScheduleSlotsField from "../ScheduleSlotsField";
 import UnregisteredInvite from "../UnregisteredInvite";
-import { emailsAfterInvite, invitableEmails, pendingInviteEmails } from "../rosterInvite";
+import { emailsAfterInvite, invitableEmails, pendingInviteEmails, rejectedRosterEmails, rosterProblemNotices } from "../rosterInvite";
 import useDialogPresence from "../../../hooks/useDialogPresence";
 import shared from "../CourseOperations.module.scss";
 import { TeachingClassesService } from "../../../services/teachingClasses";
@@ -343,16 +343,13 @@ export default function ClassSetupPage() {
     return true;
   }
 
-  function rejectedEmails(result) {
-    return [...(result.not_found ?? []), ...(result.invalid_role ?? [])];
-  }
-
   function warnRejected(result) {
     const notFound = result.not_found ?? [];
     const invalidRole = result.invalid_role ?? [];
     const problems = joinClauses([
       notFound.length && t("ClassSetupPage.notFoundList", { list: joinList(notFound) }),
       invalidRole.length && t("ClassSetupPage.invalidRoleList", { list: joinList(invalidRole) }),
+      ...rosterProblemNotices(result, t),
     ].filter(Boolean));
     toast.warning(t("ClassSetupPage.addedStudentsMsg", { added: result.added, problems }));
   }
@@ -364,8 +361,9 @@ export default function ClassSetupPage() {
       const result = await TeachingClassesService.addStudents(classId, parsed);
       applySaved(result.class);
       setUnregistered(invitableEmails(result));
-      // 找不到或加不進去（管理員帳號、開這個班的老師本人）的帳號不能默默略過就進下一步：留在輸入框讓老師修正或刪除
-      const rejected = rejectedEmails(result);
+      // 找不到或加不進去（管理員帳號、開這個班的老師本人、不是有效的 Email、停用或待審等不能用的帳號）的
+      // 不能默默略過就進下一步：留在輸入框讓老師修正或刪除
+      const rejected = rejectedRosterEmails(result);
       if (rejected.length) {
         setEmails(rejected.join("\n"));
         markInvalid("emails", emailsRef);
@@ -384,7 +382,7 @@ export default function ClassSetupPage() {
     try {
       const result = await TeachingClassesService.importStudents(classId, file);
       applySaved(result.class);
-      const rejected = rejectedEmails(result);
+      const rejected = rejectedRosterEmails(result);
       if (rejected.length) {
         // 加不進去的帳號併進輸入框（保留老師原本打到一半的內容），跟手動貼上走同一套修正流程
         setEmails((current) => [...new Set([...parseStudentEmails(current), ...rejected])].join("\n"));
@@ -411,9 +409,16 @@ export default function ClassSetupPage() {
       setEmails(left.join("\n"));
       setUnregistered([]);
       const invalidEmail = result.invalid_email ?? [];
-      if (invalidEmail.length) {
+      /* 留帳號時剛好撞到別人已註冊、但不能用的帳號（停用、待審等）：跟格式錯誤一樣留在輸入框並說出原因 */
+      const unavailable = rosterProblemNotices({ unavailable: result.unavailable }, t);
+      if (invalidEmail.length || unavailable.length) {
         markInvalid("emails", emailsRef);
-        toast.warning(t("UnregisteredInvite.invalidEmailMsg", { count: result.added, list: joinList(invalidEmail) }));
+        toast.warning(joinClauses([
+          invalidEmail.length
+            ? t("UnregisteredInvite.invalidEmailMsg", { count: result.added, list: joinList(invalidEmail) })
+            : t("UnregisteredInvite.addedMsg", { count: result.added }),
+          ...unavailable,
+        ]));
       } else {
         if (!left.length) clearInvalid("emails");
         toast.success(t("UnregisteredInvite.addedMsg", { count: result.added }));
@@ -431,8 +436,13 @@ export default function ClassSetupPage() {
       applyClass(result.class);
       setShowGroupImport(false);
       const invalidRole = result.invalid_role ?? [];
-      if (invalidRole.length) {
-        toast.warning(t("ClassSetupPage.groupImportedSkippedMsg", { name: group.name, count: result.added, list: joinList(invalidRole) }));
+      /* 停用、待審等不能用的帳號同樣只提示原因 */
+      const problems = rosterProblemNotices(result, t);
+      if (invalidRole.length || problems.length) {
+        const summary = invalidRole.length
+          ? t("ClassSetupPage.groupImportedSkippedMsg", { name: group.name, count: result.added, list: joinList(invalidRole) })
+          : t("ClassSetupPage.groupImportedMsg", { name: group.name, count: result.added });
+        toast.warning(joinClauses([summary, ...problems]));
       } else {
         toast.success(t("ClassSetupPage.groupImportedMsg", { name: group.name, count: result.added }));
       }

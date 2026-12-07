@@ -3,10 +3,14 @@
 One account per row in the first column: an e-mail, or a 學號 that becomes
 ``<學號>@<student e-mail domain>`` (the administrator sets the domain in the
 registration settings). An optional header row (email／學號／帳號) is skipped.
+
+``normalize_email`` reads one roster entry as an address; class rosters use it
+both to look accounts up and to reserve accounts for unregistered addresses.
 """
 
 import csv
 import io
+import re
 
 from fastapi import UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -21,6 +25,35 @@ MAX_ROSTER_CSV_BYTES = 1024 * 1024
 _HEADER_VALUES = {"email", "學號", "帳號"}
 # 錯誤訊息裡最多列出幾個沒有網域可補的學號
 _MAX_LISTED_STUDENT_IDS = 5
+# 通訊錄複製出來的「王小明 <s1@school.edu>」「<s1@school.edu>」：只取角括號裡的位址。
+# 前端 classWeeks.parseStudentEmails 拆輸入框用同一條規則，兩邊讀出來的位址才一樣。
+_NAMED_ADDRESS = re.compile(r"[^<>]*<([^<>]*)>")
+# 與 user.email 欄位長度相同
+_MAX_EMAIL_LENGTH = 255
+
+
+def normalize_email(raw: str) -> str | None:
+    """名單上的一格讀成信箱（轉小寫）；讀不出信箱的回 None。
+
+    找既有帳號和替信箱留帳號都只用這一支，同一格不會一邊查不到、一邊又建得
+    起來。這裡只看「像不像一個信箱」，刻意不用 EmailStr：LDAP 帳號的信箱可能
+    是它不收的 ``*.local`` 網域，那種帳號仍要找得到。要拿來新建帳號的信箱另外
+    要過 ``roster_invite_service.can_reserve``。
+    """
+    value = raw.strip()
+    named = _NAMED_ADDRESS.fullmatch(value)
+    if named:
+        value = named.group(1).strip()
+    value = value.lower()
+    local, at, domain = value.partition("@")
+    if (
+        not (at and local and domain)
+        or "@" in domain
+        or len(value) > _MAX_EMAIL_LENGTH
+        or any(char.isspace() for char in value)
+    ):
+        return None
+    return value
 
 
 def student_email_domain(session: Session) -> str | None:

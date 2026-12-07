@@ -17,6 +17,7 @@ from app.core.config import settings
 from app.exceptions import BadRequestError
 from app.models import LdapConfig, User, UserRole
 from app.models.registration_policy import RegistrationPolicy
+from app.services.user import roster_csv
 from app.services.user import roster_invite_service as svc
 
 ACTOR = uuid.uuid4()
@@ -174,35 +175,117 @@ def test_values_that_are_not_emails_are_reported_not_created(db, monkeypatch, au
     assert len(db.exec(select(User)).all()) == 1
 
 
-def test_email_registered_in_the_meantime_is_reused(db, monkeypatch, audits):
-    """查帳號和寫入之間學生剛好自己註冊了：用他的帳號，不能整批失敗。"""
+def test_email_registered_in_the_meantime_is_handed_back(db, monkeypatch, audits):
+    """查帳號和寫入之間學生剛好自己註冊了：不另外留帳號，交回名單規則判斷，不能整批失敗。"""
     _open_google(db, monkeypatch)
     existing = User(email="s1@school.edu.tw", hashed_password="x")
     db.add(existing)
     db.commit()
 
-    users, _, wrong_role = _invite(db, ["s1@school.edu.tw", "s2@school.edu.tw"])
+    users, invalid, taken = _invite(db, ["s1@school.edu.tw", "s2@school.edu.tw"])
     db.commit()
 
-    assert {user.id for user in users} >= {existing.id}
-    assert wrong_role == []
+    assert [user.email for user in users] == ["s2@school.edu.tw"]
+    assert (invalid, taken) == ([], ["s1@school.edu.tw"])
     assert len(db.exec(select(User)).all()) == 2
     # 只有真的新建的那一個算進稽核
     assert "Reserved 1 unregistered" in audits[0]["details"]
 
 
-def test_email_taken_by_a_teacher_in_the_meantime_is_not_enrolled(
-    db, monkeypatch, audits
-):
+def test_account_of_any_role_is_handed_back_not_judged_here(db, monkeypatch, audits):
+    """撞到的帳號能不能進名單由名單規則決定（其他老師可以當學生），這裡不另外只收學生。"""
     _open_google(db, monkeypatch)
     db.add(User(email="t1@school.edu.tw", hashed_password="x", role=UserRole.teacher))
     db.commit()
 
-    users, _, wrong_role = _invite(db, ["t1@school.edu.tw"])
+    users, invalid, taken = _invite(db, ["t1@school.edu.tw"])
 
-    assert users == []
-    assert wrong_role == ["t1@school.edu.tw"]
+    assert (users, invalid, taken) == ([], [], ["t1@school.edu.tw"])
     assert audits == []
+
+
+# ── 信箱的讀法：和名單找帳號同一套 ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "s1@school.edu.tw",
+        "S1@School.EDU.TW",
+        " <s1@school.edu.tw> ",
+        "Wang <s1@school.edu.tw>",
+        "王小明 <S1@school.edu.tw>",
+    ],
+)
+def test_every_way_of_writing_an_address_reads_the_same(value):
+    assert roster_csv.normalize_email(value) == "s1@school.edu.tw"
+    assert svc.can_reserve("s1@school.edu.tw") is True
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "11056001", "a@", "@b.edu", "a@b@c.edu", "a b@c.edu", "x <y> <a@b.edu>"],
+)
+def test_values_that_are_not_shaped_like_an_address_are_not_read(value):
+    assert roster_csv.normalize_email(value) is None
+
+
+def test_ldap_style_local_domains_are_found_but_never_reserved():
+    """LDAP 帳號的 *.local 信箱要找得到，但不能拿來替還沒註冊的人留帳號。"""
+    assert roster_csv.normalize_email("S1@School.local") == "s1@school.local"
+    assert svc.can_reserve("s1@school.local") is False
+
+
+def test_display_name_form_reserves_the_plain_address(db, monkeypatch, audits):
+    _open_google(db, monkeypatch)
+
+    users, invalid, taken = _invite(db, ["王小明 <S1@school.edu.tw>"])
+    db.commit()
+
+    assert [user.email for user in users] == ["s1@school.edu.tw"]
+    assert (invalid, taken) == ([], [])
+
+
+def test_account_stored_in_another_case_is_not_reserved_again(db, monkeypatch, audits):
+    """唯一索引分大小寫，LDAP 又照目錄原樣存信箱：寫入前要不分大小寫再確認一次。"""
+    _open_google(db, monkeypatch)
+    db.add(User(email="S1@School.edu.tw", hashed_password="x", auth_source="ldap"))
+    db.commit()
+
+    users, invalid, taken = _invite(db, ["s1@school.edu.tw"])
+    db.commit()
+
+    assert (users, invalid, taken) == ([], [], ["s1@school.edu.tw"])
+    assert [user.email for user in db.exec(select(User)).all()] == ["S1@School.edu.tw"]
+    assert audits == []
+
+
+def test_account_created_between_the_check_and_the_insert_is_handed_back(
+    db, monkeypatch, audits
+):
+    """確認沒有帳號之後、寫入之前才出現的帳號：唯一索引擋下，同樣交回名單規則。"""
+    _open_google(db, monkeypatch)
+    db.add(User(email="s1@school.edu.tw", hashed_password="x"))
+    db.commit()
+    real_lookup = svc.user_repo.users_by_email_ignoring_case
+    lookups: list[list[str]] = []
+
+    def lookup_misses_once(*, session, emails):
+        emails = list(emails)
+        lookups.append(emails)
+        if len(lookups) == 1:
+            return {}
+        return real_lookup(session=session, emails=emails)
+
+    monkeypatch.setattr(
+        svc.user_repo, "users_by_email_ignoring_case", lookup_misses_once
+    )
+
+    users, invalid, taken = _invite(db, ["s1@school.edu.tw"])
+
+    assert (users, invalid, taken) == ([], [], ["s1@school.edu.tw"])
+    assert len(lookups) == 2
+    assert len(db.exec(select(User)).all()) == 1
 
 
 def test_one_request_cannot_reserve_an_unbounded_number(db, monkeypatch, audits):
