@@ -250,6 +250,8 @@ export function installClasses(m, opts = {}) {
       course_version_id: env ? env.version_id : null,
       course_environment: env ? { id: env.id, version_id: env.version_id, name: env.name, version: env.version, status: "published" } : null,
       machine_nodes: nodes, students: members, member_count: members.length,
+      // Late additions once the class is active: the governance limit and how many were added (none here).
+      late_join: { limit: 5, used: 0 },
       // The class owner's own set (c.teacher): enrolled from the day the class is created, built with the students' machines.
       instructor_machine: c.teacher
         ? { user_id: TEACHER_ID, machines: c.status === "planning" ? [] : nodes.map((n, j) => ({ machine_node_id: n.id, vmid: c.vmBase - 10 + j, status: "completed", error: null })) } : null,

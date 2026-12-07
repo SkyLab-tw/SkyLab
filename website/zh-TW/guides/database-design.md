@@ -49,6 +49,7 @@ schema 維持在第三正規化（3NF）。每個階段各解決一類問題：
 | `fk_teacher_judge_artifacts_session_same_class`、`fk_teacher_judge_artifacts_file_same_class` | artifact 選填的 session 與來源檔案都屬於 artifact 所在的班級。 |
 | `fk_teacher_judge_sessions_week_same_class`、`fk_teacher_judge_sessions_file_same_class` | session 選填的週次與選定檔案都屬於 session 所在的班級。 |
 | `fk_ai_api_usage_credential_owner` | 用 API 金鑰記下的用量一定算在金鑰擁有者名下。 |
+| `fk_batch_provision_jobs_late_join_node_same_class` | 補加工作選填的機器節點屬於工作所在的班級（見下方「班級可以上課後補加學生」）。 |
 
 這些複合外鍵參照上層資料表新增的 `UNIQUE (id, <上層>)` 約束。原本的單欄外鍵仍然保留，所以刪除被參照的列時，選填欄位照樣會被設成 `NULL`。選填欄位是 `NULL` 的列不會被複合外鍵檢查。
 
@@ -137,3 +138,22 @@ batch 的 `timing.total_seconds` 為接受執行到所有 child runs 進入終�
 第 1 週是第一次上課所在的那個日曆週（星期一到星期日），同一個日曆週裡的課次週次相同。課表變更時，既有課次用 `(week_number, slot_id)` 對應，不用日期：把某個時段搬到另一天，它的課次的主題、教材與 AI 導師檢查都留著，只改寫日期。排不進新課表的課次是空的就刪除；其中只要有一個已經有內容，整個變更會在寫入任何一列之前被擋下。
 
 升級時，每個班級原本的星期與時間會變成一個時段，班級既有的課次全部掛到這個時段；週次、主題與教材都不動。降版只有在每個班級剛好一個時段時才做得到，否則會報錯中止，因為舊結構放不下其他時段與它們的課次。降版時會從時段重建每個批次工作的週期規則。
+
+## 班級可以上課後補加學生（`latejoin01`）
+
+班級可以上課之後，老師可以補加學生：系統立刻替補加的學生建一套和同學相同的機器，不經管理員審核，而且班級一直維持「可以上課」。`latejoin01_class_late_join` 為此加了三個欄位；「誰是補加的學生」則不另外存。
+
+| 變更 | 原因 |
+| --- | --- |
+| `batch_provision_jobs.late_join_node_id`（選填，參照 `teaching_class_machine_nodes.id`，`ON DELETE SET NULL`，索引 `ix_batch_provision_jobs_late_join_node_id`） | 補加學生的建機工作是班級另開的工作，建立時就已核准，用這個欄位指向它要建的機器節點。一般工作反過來由節點的 `batch_job_id` 指過來，兩者不會同時成立：補加工作不掛在節點上，所以重算班級狀態時看不到它，補加也就不會讓班級離開「可以上課」。只有 `class_provision_service.submit_node_job` 會設定它（建立工作時寫入）；只有 `student_machine_mapping.clear_late_join_markers` 會清掉它，由 `class_provision_service.revert_class_to_planning` 呼叫：班級退回準備中後，名單會由一般工作重新建機，沒有人再算是補加的。機器節點刪除時資料庫也會把它設成 `NULL`，而節點只會在班級準備中時刪除。 |
+| `fk_batch_provision_jobs_late_join_node_same_class`：`batch_provision_jobs (late_join_node_id, teaching_class_id)` 參照 `teaching_class_machine_nodes (id, class_id)`（新增的 `uq_teaching_class_machine_nodes_id_class`） | 補加工作指向的節點屬於工作所在的班級。單欄外鍵 `fk_batch_provision_jobs_late_join_node` 保留下來，負責在節點刪除時把欄位設成 `NULL`。單欄外鍵刻意比複合外鍵先建立。PostgreSQL 依名稱順序觸發同一個事件的觸發程序，而參照觸發程序的名稱結尾是它自己的 OID（十進位數字），所以接連建立的兩條約束，名稱順序通常就是建立順序：刪除節點時欄位先被設成 `NULL`，同班檢查就不會擋下這次刪除。這只在兩個 OID 位數相同時成立。實際上不會碰到：節點只在班級準備中時刪除，那時已經沒有補加工作指向它，因為班級只有在可以上課時才會有補加工作，退回準備中時 `clear_late_join_markers` 會把它們的標記清掉。 |
+| `teaching_class_students.late_join_error`（選填，最多 500 字） | 補加學生的機器建好後，網路設定（防火牆等拓樸）失敗時記下的內部訊息，給重試判斷與排查用。原文不出現在任何 API 回應：API 只回有沒有失敗（`late_join_failed`），名單上顯示「網路設定失敗」。由 `class_late_join_service` 寫入，網路設定成功時由它清空；`clear_late_join_markers` 也會清空。 |
+| `governance_config.class_late_join_limit`（預設 5，範圍 0–50） | 班級可以上課後，老師每班最多能補加幾位學生。算的是全班補加的總人數，不論是誰補加的；管理員不受限，但管理員補加的學生也算進人數；0 代表只有管理員能補加。既有的設定列補上預設值 5。 |
+
+`late_join_node_id` 和節點的 `batch_job_id` 讓 `batch_provision_jobs` 與 `teaching_class_machine_nodes` 互相參照、形成循環，所以模型裡 `late_join_node_id` 上的兩條外鍵（單欄的與複合的）都有名稱並設 `use_alter`，兩張表都建好之後才用 `ALTER TABLE` 加上。
+
+「誰是補加的學生」不存欄位，由 `student_machine_mapping.late_join_user_ids` 推得：在這個班級的補加工作（`late_join_node_id` 不是 `NULL`）裡有建機 task 的使用者。其他地方都不另外判斷，也不比較加入時間。因此清掉工作上的標記，這些學生就不再算是補加的，補加名額也跟著還回來。
+
+已知限制：補加工作還在執行時班級就被退回準備中，這份工作會失去標記，之後被當成一般工作處理。
+
+降版會拿掉這三個欄位，連同欄位裡的值一起刪除，所以記下的網路設定錯誤與設定好的上限都會消失；工作與它們建好的機器會保留。既有的補加工作會留成班級底下的一般工作，但沒有任何節點指向它；它建好的機器照常運作，只是這些學生再也認不出是補加的，不能再單獨重試。

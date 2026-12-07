@@ -110,7 +110,8 @@ export default {
         [2, [ret, item(c, s, "Max Student Snapshots", "學生快照上限"), item(c, s, "Max Student Backups", "學生備份上限")]],
       ]);
     }, 3),
-    // s07 Limit clone concurrency (the card sits right above the save bar)
+    // s07 Limit clone concurrency (the Late Student Additions card sits between it and the
+    // save bar, so the frame from the card down to the save bar shows that card too)
     {
       run: async (s) => {
         await s.go("/governance");
@@ -194,6 +195,20 @@ export default {
       await s.page.evaluate(() => document.querySelectorAll("[data-sonner-toast]").forEach((t) => t.remove()));
       await s.click(del, { wait: 500 });
       await s.shot(2, confirmBox(s).getByRole("button", { name: s.t("Delete", "刪除"), exact: true }));
+    },
+    // s12 Limit how many students teachers can add late (the card sits right above the save bar;
+    // the section comes last in the manual so the earlier pictures keep their numbers)
+    {
+      run: async (s) => {
+        await s.go("/governance");
+        const c = card(s, "Late Student Additions", "班級補加學生");
+        const f = await setNum(c, s, "Max Late Additions per Class", "每班補加上限", 3);
+        await center(c);
+        await s.settle(200);
+        const crop = wide(await around([c, saveBar(s)], 16));
+        await s.shot(1, f, { crop, scroll: false });
+        await s.shot(2, saveBtn(s), { crop, scroll: false });
+      },
     },
   ],
 };
