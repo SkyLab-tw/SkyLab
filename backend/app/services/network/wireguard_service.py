@@ -15,6 +15,7 @@ import logging
 import shlex
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import text
@@ -25,7 +26,11 @@ from app.core.config import settings
 from app.core.db import engine
 from app.core.i18n import t
 from app.exceptions import BadRequestError, ConflictError
-from app.models.wireguard_peer import WireGuardPeer
+from app.models.wireguard_peer import (
+    MANUAL_CONFIG_DEVICE_ID,
+    MANUAL_CONFIG_REMOVED_PREFIX,
+    WireGuardPeer,
+)
 from app.repositories import gateway_config as gateway_config_repo
 from app.repositories import resource as resource_repo
 from app.repositories import wireguard_peer as peer_repo
@@ -159,11 +164,19 @@ def _get_or_create_peer(
                 session=session, public_key=public_key
             )
             if conflict is not None and (peer is None or conflict.id != peer.id):
+                if conflict.device_id.startswith(MANUAL_CONFIG_REMOVED_PREFIX):
+                    # The user removed that config, often because the key leaked;
+                    # the key stays unusable until the record is released.
+                    raise ConflictError(t("wireguard.publicKeyRetired"))
                 can_transfer = (
                     settings.WIREGUARD_ALLOW_INACTIVE_PEER_TRANSFER
                     and peer is None
                     and not conflict.active
                     and conflict.device_id == device_id
+                    # The transfer is for one computer whose app signs in with
+                    # another account. Every manual config shares one device_id,
+                    # so a match there says nothing about the computer.
+                    and device_id != MANUAL_CONFIG_DEVICE_ID
                 )
                 if not can_transfer:
                     raise ConflictError(
@@ -484,7 +497,13 @@ def _activate_peer(
     peer: WireGuardPeer,
     public_key: str,
     update_last_connected: bool,
+    before_commit: Callable[[WireGuardConnectResponse], None] | None = None,
 ) -> WireGuardConnectResponse:
+    """Sync the peer to the Gateway, then record the lease.
+
+    ``before_commit`` sees the response just before the lease is committed, so
+    the caller can store what it derives from it in the same commit.
+    """
     old_public_key = peer.public_key
     old_endpoints = list(peer.allowed_endpoints or [])
     vm_network = _vm_network(session)
@@ -515,6 +534,16 @@ def _activate_peer(
     peer.expires_at = now + timedelta(seconds=ttl)
     peer.revoked_at = None
     try:
+        response = _connect_response(
+            peer=peer,
+            gateway_public_key=gateway_public_key,
+            endpoint_host=endpoint_host,
+            targets=targets,
+            vm_network=vm_network,
+            ttl=ttl,
+        )
+        if before_commit is not None:
+            before_commit(response)
         peer_repo.save(session=session, peer=peer)
     except Exception:
         # Do not leave a usable Gateway ACL when persistence fails after the
@@ -534,14 +563,7 @@ def _activate_peer(
             )
         raise
 
-    return _connect_response(
-        peer=peer,
-        gateway_public_key=gateway_public_key,
-        endpoint_host=endpoint_host,
-        targets=targets,
-        vm_network=vm_network,
-        ttl=ttl,
-    )
+    return response
 
 
 def connect(

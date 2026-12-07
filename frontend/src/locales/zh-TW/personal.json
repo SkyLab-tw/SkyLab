@@ -459,6 +459,7 @@
   "WireGuardConfigDialog.hours": "{{count}} 小時",
   "WireGuardConfigDialog.minutes": "{{count}} 分鐘",
   "WireGuardConfigDialog.replaceWarning": "產生新的之後，之前那份設定檔就不能再用。",
+  "WireGuardConfigDialog.configOutdated": "連線設定在你下載設定檔之後改過了，手上那份檔案可能連不上。請按「重新產生設定檔」，把新的檔案匯入 WireGuard。",
   "WireGuardConfigDialog.modeAria": "金鑰來源",
   "WireGuardConfigDialog.modeGenerate": "幫我產生金鑰",
   "WireGuardConfigDialog.modeOwn": "用我自己的金鑰",

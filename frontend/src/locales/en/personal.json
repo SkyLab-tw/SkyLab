@@ -466,6 +466,7 @@
   "WireGuardConfigDialog.minutes_one": "{{count}} minute",
   "WireGuardConfigDialog.minutes": "{{count}} minutes",
   "WireGuardConfigDialog.replaceWarning": "Once you generate a new one, the previous config file stops working.",
+  "WireGuardConfigDialog.configOutdated": "The connection settings have changed since you downloaded your config file, so it may no longer connect. Select \"Generate a New Config\" and import the new file into WireGuard.",
   "WireGuardConfigDialog.modeAria": "Key source",
   "WireGuardConfigDialog.modeGenerate": "Generate a key for me",
   "WireGuardConfigDialog.modeOwn": "Use my own key",
