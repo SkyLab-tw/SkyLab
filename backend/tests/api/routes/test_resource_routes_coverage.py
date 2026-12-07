@@ -172,19 +172,23 @@ def test_direct_update_expiry_is_admin_only_and_needs_an_explicit_value(
         is expiry_service.set_by_admin.return_value
     )
     expiry_service.set_by_admin.assert_called_once_with(
-        session=session, vmid=101, expiry_date=None, admin=_USER
+        session=session, vmid=101, expiry_date=None, admin=_USER, tz=None
     )
 
+    # 選的日期是管理員當地的那一天：瀏覽器的時區一路帶到服務層
     details_route.direct_update_expiry(
         vmid=101,
-        request=DirectExpiryUpdateRequest(expiry_date="2027-06-30"),
+        request=DirectExpiryUpdateRequest(
+            expiry_date="2027-06-30", timezone="Asia/Taipei"
+        ),
         session=session,
         current_user=_USER,
     )
-    assert (
-        expiry_service.set_by_admin.call_args.kwargs["expiry_date"].isoformat()
-        == "2027-06-30"
-    )
+    kwargs = expiry_service.set_by_admin.call_args.kwargs
+    assert kwargs["expiry_date"].isoformat() == "2027-06-30"
+    assert kwargs["tz"] == "Asia/Taipei"
+    with pytest.raises(ValidationError):
+        DirectExpiryUpdateRequest(expiry_date="2027-06-30", timezone="Taipei")
 
 
 # ─── resources ───────────────────────────────────────────────────────────────

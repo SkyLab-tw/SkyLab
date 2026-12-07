@@ -64,6 +64,19 @@ describe("SpecChangeRequestsService", () => {
     expect(res.task_id).toBe("spec-apply-abc");
   });
 
+  test("review 以 POST 打 /{id}/review，核准者的時區照送", async () => {
+    fetchMock.mockResolvedValueOnce(jsonRes(200, { status: "approved" }));
+
+    await SpecChangeRequestsService.review("abc", {
+      status: "approved", review_comment: null, timezone: "Asia/Taipei",
+    });
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain("/api/v1/spec-change-requests/abc/review");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body)).toEqual({ status: "approved", review_comment: null, timezone: "Asia/Taipei" });
+  });
+
   test("cancel 以 POST 打 /{id}/cancel", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes(200, { status: "cancelled" }));
 

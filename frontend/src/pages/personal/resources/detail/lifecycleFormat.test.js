@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { AUTO_STOP_REASON_KEYS, effectiveExpiryIso, formatDate, formatDateTime, isExpiryFromWindow, localDateIso, parseDateOnly } from "./lifecycleFormat";
 
 /* 12:00Z 在 UTC-12～UTC+11 都是同一個日曆日：本機（台灣 +8）與 CI（UTC）跑出來的日期一樣 */
@@ -60,5 +60,26 @@ describe("lifecycleFormat", () => {
   it("自動關機原因對到 LifecycleCard 的文案 key", () => {
     expect(AUTO_STOP_REASON_KEYS.idle).toBe("LifecycleCard.reasonIdle");
     expect(Object.keys(AUTO_STOP_REASON_KEYS).sort()).toEqual(["idle", "practice_quota", "ttl_expired", "window_grace"]);
+  });
+});
+
+/* 申請表單、管理員直接調整與延期核准選的日期，都存成選的人當地那天的最後一刻
+   （調整與核准送出時帶瀏覽器時區，見 expiry_service.end_of_day），依本地時區拆回來就是選的那天 */
+describe("lifecycleFormat：選日期存成的時段迄", () => {
+  const ORIGINAL_TZ = process.env.TZ;
+  afterEach(() => {
+    if (ORIGINAL_TZ === undefined) delete process.env.TZ;
+    else process.env.TZ = ORIGINAL_TZ;
+  });
+
+  it.each([
+    ["Asia/Taipei", "2026-12-20T15:59:59Z"],
+    ["America/Los_Angeles", "2026-12-21T07:59:59Z"],
+    ["UTC", "2026-12-20T23:59:59Z"],
+  ])("在 %s 選 12/20，存回來的時段迄還是 12/20", (tz, stored) => {
+    process.env.TZ = tz;
+    expect(effectiveExpiryIso({ window_end_at: stored })).toBe("2026-12-20");
+    // 到期日也定在同一天時以到期日為準（跟後端 set_date 兩個一起改的結果一致）
+    expect(isExpiryFromWindow({ expiry_date: "2026-12-20", window_end_at: stored })).toBe(false);
   });
 });

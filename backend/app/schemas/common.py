@@ -1,6 +1,28 @@
 """通用 schemas：Token、Message 等"""
 
+from zoneinfo import ZoneInfo
+
 from pydantic import BaseModel, Field
+
+from app.core.i18n import t
+
+
+def require_known_timezone(value: str | None) -> str | None:
+    """時區必須是 IANA 名稱（``field_validator`` 用；None 表示沒帶）。
+
+    存進或拿來計算一個 "Taipei" 或 "UTC+8" 這種值，排程器每一輪對每個班級做的
+    ``ZoneInfo(...)``、或依操作者當地日期算的到期都會跟著出錯，所以一律在
+    schema 擋下（422），不默默改用 UTC。
+    """
+    if value is None:
+        return value
+    try:
+        ZoneInfo(value)
+    except (KeyError, ValueError, OSError) as exc:
+        # ZoneInfoNotFoundError 是 KeyError；空字串、路徑字元是 ValueError；
+        # 部分平台對目錄名稱（例如 "America"）會丟 OSError
+        raise ValueError(t("availability.invalid_timezone")) from exc
+    return value
 
 
 class Message(BaseModel):

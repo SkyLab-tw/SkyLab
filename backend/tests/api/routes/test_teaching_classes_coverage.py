@@ -493,6 +493,70 @@ def test_extend_class_branches(db: Session, _stub_services) -> None:
     assert "clear_schedule_windows" in _stub_services
 
 
+def test_extend_class_takes_ttl_queued_machines_out_of_the_deletion_queue(
+    db: Session,
+) -> None:
+    """延長前 TTL 已經把機器排進刪除佇列：還沒開始的收回來，已經在刪的那台維持
+    原狀，班級照樣延長成功。"""
+    from app.models import DeletionRequest, DeletionRequestStatus
+
+    item = _class(db, status=TeachingClassStatus.active)
+    ttl_ran_at = get_datetime_utc() - timedelta(minutes=5)
+    owner_id = uuid.uuid4()
+    for vmid, status in (
+        (7201, DeletionRequestStatus.pending),
+        (7202, DeletionRequestStatus.running),
+    ):
+        db.add(
+            Resource(
+                vmid=vmid,
+                user_id=owner_id,
+                teaching_class_id=item.id,
+                allocation_scope="teaching_class",
+                environment_type="teaching_class",
+                created_at=get_datetime_utc(),
+                expiry_date=item.end_date,
+                scheduled_deletion_at=ttl_ran_at,
+                auto_stop_at=ttl_ran_at,
+                auto_stop_reason="ttl_expired",
+            )
+        )
+        db.add(
+            DeletionRequest(
+                user_id=owner_id,
+                vmid=vmid,
+                resource_vmid=vmid,
+                node="pve-a",
+                resource_type="qemu",
+                purge=True,
+                force=True,
+                status=status,
+                created_at=ttl_ran_at + timedelta(seconds=1),
+            )
+        )
+    db.commit()
+    new_end = date(2026, 12, 31)
+
+    data = routes.extend_class(item.id, ClassExtend(end_date=new_end), db, TEACHER)
+
+    assert data["end_date"] == new_end
+    db.expire_all()
+    deletions = {
+        row.vmid: row.status for row in db.exec(select(DeletionRequest)).all()
+    }
+    assert deletions == {
+        7201: DeletionRequestStatus.cancelled,
+        7202: DeletionRequestStatus.running,
+    }
+    extended = db.get(Resource, 7201)
+    assert extended.expiry_date == new_end
+    assert extended.scheduled_deletion_at is None
+    assert extended.auto_stop_reason is None
+    deleting = db.get(Resource, 7202)
+    assert deleting.expiry_date == date(2026, 9, 15)
+    assert deleting.scheduled_deletion_at is not None
+
+
 def test_reclaim_requires_archived(db: Session) -> None:
     item = _class(db, status=TeachingClassStatus.active)
     with pytest.raises(BadRequestError):

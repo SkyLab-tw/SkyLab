@@ -18,6 +18,7 @@ export function localDateIso(date) {
  * 自己申請的機器通常沒有 expiry_date，讓它過期的是 window_end_at，延期按鈕也要讓這種機器看到。
  * 時段迄是時間戳，日期依本地時區拆：台灣的「11/08 03:00」在 UTC 還是 11/07，若用 UTC 日期，
  * 生命週期卡會寫 11/07、總覽卻寫 11/08 03:00（2026-11-06 ntub 實測）。
+ * 管理員直接調整與延期核准送出時帶瀏覽器時區，後端存的是當地那天的最後一刻，拆回來還是選的那天。
  * 兩者都沒有＝無期限，回 null。
  */
 export function effectiveExpiryIso(resource) {

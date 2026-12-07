@@ -26,6 +26,7 @@ import useDialogPresence from "../../../hooks/useDialogPresence";
 import useRowSelection from "../../../hooks/useRowSelection";
 import { formatShortDateTime } from "../../../utils/formatDate";
 import { runBatch } from "../../../utils/runBatch";
+import { browserTimeZone } from "../../../utils/timeZone";
 
 function useTabs() {
   const { t } = useTranslation("resource");
@@ -221,6 +222,11 @@ export function specRequestTitle(request, t) {
     return t(keys[1], { name: request.resource_name, vmid: request.vmid });
   }
   return t(keys[0], { vmid: request.vmid });
+}
+
+/* 規格調整／延期審核帶核准者的時區：核准延期時，申請的日期以他當地的那一天計 */
+function reviewSpecChange(requestId, body) {
+  return SpecChangeRequestsService.review(requestId, { ...body, timezone: browserTimeZone() });
 }
 
 function normalizeSpecRequest(request, t) {
@@ -421,7 +427,7 @@ export default function RequestReviewPage() {
       if (selected.source === "vm") {
         await VmRequestsService.review(selected.rawId, body);
       } else {
-        await SpecChangeRequestsService.review(selected.rawId, body);
+        await reviewSpecChange(selected.rawId, body);
       }
       toast.success(status === "approved" ? t("RequestReviewPage.approvedToast") : t("RequestReviewPage.rejectedToast"));
       setComment("");
@@ -519,7 +525,7 @@ export default function RequestReviewPage() {
       targets,
       (item) => (item.source === "vm"
         ? VmRequestsService.review(item.rawId, body)
-        : SpecChangeRequestsService.review(item.rawId, body)),
+        : reviewSpecChange(item.rawId, body)),
       {
         /* 核准會由後端挑節點並預留資源：一筆一筆送，後面的才看得到前面剛預留的量 */
         concurrency: approving ? 1 : 3,

@@ -109,6 +109,7 @@
   "spec_change.already_no_expiry": "這台機器目前沒有到期日，已經是無期限",
   "resource_expiry.class_machine_fixed": "課堂機器的使用期限跟著班級，無法個別調整。",
   "resource_expiry.practice_machine_fixed": "快速練習機器的使用時間是固定的，無法調整到期日。",
+  "resource_expiry.deletion_in_progress": "這台機器已經過了到期寬限期、正在刪除中，無法再調整到期日。",
   "username_policy.LNX_FORMAT": "帳號必須以小寫英文字母開頭，只能包含小寫英文字母、數字、底線（_）與連字號（-），長度 1–{max_length} 字",
   "username_policy.LNX_RESERVED": "「{name}」是 Linux 系統保留的帳號或群組名稱，無法使用",
   "username_policy.LNX_RESERVED_PREFIX": "帳號不可以「{prefix}」開頭（系統服務保留）",

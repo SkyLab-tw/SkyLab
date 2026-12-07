@@ -45,7 +45,7 @@ def _slot_starts(count: int) -> list[datetime]:
     return [base + timedelta(hours=i) for i in range(count)]
 
 
-def _reservation(start: datetime, end: datetime) -> VMRequest:
+def _reservation(start: datetime, end: datetime | None) -> VMRequest:
     return VMRequest(
         user_id=uuid.uuid4(),
         reason="test",
@@ -93,6 +93,36 @@ def test_reserved_timeline_rebuilds_only_at_reservation_boundaries() -> None:
     assert lists[1][0].allocatable_cpu_cores == 10.0
     assert lists[2][0].allocatable_cpu_cores == 8.0
     assert lists[4][0].allocatable_cpu_cores == 10.0
+
+
+def test_reserved_timeline_counts_open_ended_reservations_until_the_end() -> None:
+    """沒有結束時間（無期限）的預約從開始時間起一直佔著，跟送出時的容量檢查
+    （placement_support.apply_reserved_requests_to_capacities）同一套規則；
+    月曆漏算的話使用者看到有空，送出卻被擋。"""
+    baseline = [_capacity()]
+    starts = _slot_starts(6)
+    reserved = [
+        _reservation(starts[2], None),
+        # 月曆開始前就開始的無期限預約：整段都佔著
+        _reservation(starts[0] - timedelta(days=3), None),
+    ]
+    timeline = svc._build_reserved_capacity_timeline(
+        baseline_capacities=baseline,
+        reserved_requests=reserved,
+        slot_starts=starts,
+    )
+
+    cpu = [timeline[s][0].allocatable_cpu_cores for s in starts]
+    assert cpu == [8.0, 8.0, 6.0, 6.0, 6.0, 6.0]
+    for slot, slot_cpu in zip(starts, cpu, strict=True):
+        checked = svc.placement_support.apply_reserved_requests_to_capacities(
+            baseline_capacities=baseline,
+            reserved_requests=reserved,
+            at_time=slot,
+            normalize_datetime_fn=svc.normalize_datetime,
+            request_capacity_tuple_fn=svc.placement_support.request_capacity_tuple,
+        )
+        assert slot_cpu == checked[0].allocatable_cpu_cores
 
 
 def test_capacity_state_key_tracks_allocatable_changes() -> None:

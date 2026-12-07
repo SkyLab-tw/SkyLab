@@ -19,7 +19,7 @@ from app.domain.placement.storage import (
     reserve_storage_pool,
     select_best_storage_for_request,
 )
-from app.domain.placement.window import open_ended_window_end
+from app.domain.placement.window import occupancy_window, open_ended_window_end
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import UserRole, VMRequest, VMRequestStatus
 from app.repositories import vm_request as vm_request_repo
@@ -572,8 +572,11 @@ def _build_reserved_capacity_timeline(
         # 已建出機器的申請，佔用已含在 PVE 即時用量（baseline）裡，不再重複扣
         if reserved.vmid is not None:
             continue
-        reserved_start = normalize_datetime(reserved.start_at)
-        reserved_end = normalize_datetime(reserved.end_at)
+        # 沒有結束時間（無期限）的預約從開始時間起一直佔著，迄點遠在月曆之後，
+        # 所以只會在開始那格扣、不會在月曆內還回來（同上，送出時的容量檢查也這樣算）
+        reserved_start, reserved_end = occupancy_window(
+            reserved.start_at, reserved.end_at
+        )
         assigned_node = str(reserved.assigned_node or "")
         if not reserved_start or not reserved_end or not assigned_node:
             continue

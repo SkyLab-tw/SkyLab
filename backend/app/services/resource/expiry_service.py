@@ -12,22 +12,24 @@
 """
 
 import logging
-from datetime import date, datetime, timezone
+from collections.abc import Iterable
+from datetime import date, datetime, timezone, tzinfo
 from datetime import time as dt_time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlmodel import Session
 
 from app.core.i18n import t
 from app.domain.placement.window import open_ended_window_end
 from app.domain.resource_markers import RESOURCE_DELETED_MARKERS
-from app.exceptions import BadRequestError, NotFoundError
+from app.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.models import SpecChangeRequestStatus, SpecChangeType
 from app.repositories import resource as resource_repo
 from app.repositories import spec_change_request as spec_request_repo
 from app.repositories import vm_request as vm_request_repo
 from app.schemas.resource import ResourceExpiryPublic
-from app.services.resource import resource_service
+from app.services.resource import deletion_service, resource_service
 from app.services.user import audit_service
 from app.services.vm import pending_capacity
 from app.utils.timeutil import normalize_datetime
@@ -75,9 +77,30 @@ def window_end_date(request: Any) -> date:
     return end_at.date()
 
 
-def end_of_day(day: date) -> datetime:
-    """到期日當天的最後一刻（申請表單選日期時也是 end-of-day）。"""
-    return datetime.combine(day, dt_time(23, 59, 59), tzinfo=timezone.utc)
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _zone(name: str | None) -> tzinfo:
+    """操作者的 IANA 時區；不帶是舊用戶端，以 UTC 計（文件化的預設，不是猜）。"""
+    if name is None:
+        return timezone.utc
+    try:
+        return ZoneInfo(name)
+    # 跟 schema 的 require_known_timezone 同一組例外：不認得的值不能默默當成 UTC
+    except (KeyError, ValueError, OSError) as exc:
+        raise BadRequestError(t("availability.invalid_timezone")) from exc
+
+
+def end_of_day(day: date, tz: str | None = None) -> datetime:
+    """``tz`` 當地 ``day`` 那天的最後一刻（換成 UTC）。
+
+    管理員直接調整與延期核准選的是他當地的那一天，跟申請表單選日期時存瀏覽器本地
+    當天的最後一刻同一個意思；台灣選 12/20 就用到台灣 12/20 23:59:59，畫面依本地
+    時區顯示也是 12/20。``tz`` 不帶時以 UTC 計。
+    """
+    local_end = datetime.combine(day, dt_time(23, 59, 59), tzinfo=_zone(tz))
+    return local_end.astimezone(timezone.utc)
 
 
 def effective_expiry(resource: Any | None, request: Any | None) -> date | None:
@@ -132,13 +155,52 @@ def ensure_gpu_window_free(
 # ---------------------------------------------------------------------------
 
 
-def _clear_expired_state(resource: Any) -> None:
-    """到期往後推或拿掉之後，先前的到期通知、刪除排程與 TTL 關機都不再成立。"""
+_TTL_DELETION_WITHDRAWN = "Cancelled: the expiry was moved before the deletion started"
+
+
+def _withdraw_ttl_deletion(session: Session, resource: Any) -> bool:
+    """TTL 已經把這台排進刪除佇列的話，把那張刪除單收回來；收不回來回 False。
+
+    寬限期滿時 TTL 建刪除單、把 ``scheduled_deletion_at`` 設成那一輪的時間（見
+    ``lifecycle_service._apply_ttl_delete``），單要等之後的排程輪次才執行；這段期間
+    到期被往後推或拿掉，只清欄位的話畫面說改好了，機器還是被刪掉。
+
+    只收 TTL 排的單：使用者自己按刪除不會設 ``scheduled_deletion_at``；TTL 撿到使用者
+    先送的單時也會設，但那張單比 TTL 記下的時間早建立，是使用者要刪的，不收。
+    已經開始刪（執行端先認領了）就收不回來，回 False 由呼叫端決定拒絕或跳過這台。
+    取消不 commit，跟改到期同一筆交易：其中一個失敗兩個都不算。
+    """
+    if resource.scheduled_deletion_at is None:
+        return True
+    queued = deletion_service.list_active_for_vmids(
+        session=session, vmids=[resource.vmid]
+    ).get(resource.vmid)
+    if queued is None:
+        return True
+    queued_at = normalize_datetime(queued.created_at)
+    scheduled_at = normalize_datetime(resource.scheduled_deletion_at)
+    assert queued_at is not None and scheduled_at is not None
+    if queued_at < scheduled_at:
+        return True
+    return deletion_service.cancel_pending(
+        session, queued, reason=_TTL_DELETION_WITHDRAWN
+    )
+
+
+def _reset_expired_markers(resource: Any) -> None:
+    """先前的到期通知、刪除排程與 TTL 關機都不再成立。"""
     resource.expiry_notified_at = None
     resource.scheduled_deletion_at = None
     if resource.auto_stop_reason == "ttl_expired":
         resource.auto_stop_at = None
         resource.auto_stop_reason = None
+
+
+def _clear_expired_state(session: Session, resource: Any) -> None:
+    """到期往後推或拿掉之後的收尾；已經在刪的機器整筆調整拒絕，到期不能顯示成改好了。"""
+    if not _withdraw_ttl_deletion(session, resource):
+        raise ConflictError(t("resource_expiry.deletion_in_progress"))
+    _reset_expired_markers(resource)
 
 
 def _move_window_end(
@@ -162,20 +224,22 @@ def _move_window_end(
         resource.auto_stop_reason = None
 
 
-def extend(session: Session, resource: Any, requested: date) -> None:
+def extend(
+    session: Session, resource: Any, requested: date, tz: str | None = None
+) -> None:
     """把到期往後延到 ``requested``：到期日與核准時段都推過去。
 
     只往後不往前：已經比 ``requested`` 晚的那個不動；本來沒有到期日的機器也不補上
-    （補了會把它拉進 TTL 的寬限刪除流程）。
+    （補了會把它拉進 TTL 的寬限刪除流程）。``tz`` 是核准者的時區，見 ``end_of_day``。
     """
     request = window_request(session, resource.vmid)
     if request is not None:
-        new_end_at = end_of_day(requested)
+        new_end_at = end_of_day(requested, tz)
         if new_end_at > normalize_datetime(request.end_at):  # type: ignore[operator]
             _move_window_end(session, resource, request, new_end_at)
     if resource.expiry_date is not None and requested > resource.expiry_date:
         resource.expiry_date = requested
-    _clear_expired_state(resource)
+    _clear_expired_state(session, resource)
     session.add(resource)
 
 
@@ -185,25 +249,53 @@ def remove(session: Session, resource: Any) -> None:
     if request is not None:
         _move_window_end(session, resource, request, None)
     resource.expiry_date = None
-    _clear_expired_state(resource)
+    _clear_expired_state(session, resource)
     session.add(resource)
 
 
-def set_date(session: Session, resource: Any, requested: date) -> None:
+def set_date(
+    session: Session, resource: Any, requested: date, tz: str | None = None
+) -> None:
     """把到期定在 ``requested``，可以比現在早也可以晚（管理員直接調整用）。
 
-    機器有核准使用時段就改時段迄點，本來有到期日的也一起改；兩者都沒有（不是從
-    申請來的機器）才補上到期日，否則這台機器沒有任何東西會讓它過期。
+    機器有核准使用時段就改時段迄點（``tz`` 當地那天的最後一刻），本來有到期日的也
+    一起改；兩者都沒有（不是從申請來的機器）才補上到期日，否則這台機器沒有任何
+    東西會讓它過期。
     """
     request = machine_request(session, resource.vmid)
     if request is not None and request.start_at is not None:
-        _move_window_end(session, resource, request, end_of_day(requested))
+        _move_window_end(session, resource, request, end_of_day(requested, tz))
         if resource.expiry_date is not None:
             resource.expiry_date = requested
     else:
         resource.expiry_date = requested
-    _clear_expired_state(resource)
+    _clear_expired_state(session, resource)
     session.add(resource)
+
+
+def extend_class_machines(
+    session: Session, resources: Iterable[Any], end_date: date
+) -> list[int]:
+    """班級延長：每台班級機器的到期日改成新的結束日，到期狀態一併清掉。
+
+    TTL 排了刪除、還沒開始的收回來；已經在刪的收不回來，那幾台維持原狀（到期欄位
+    不動），回傳它們的 vmid。不像單台調整整筆拒絕：一個班有很多台，不能因為其中
+    幾台已經在刪，整個班級就延長不了。不 commit，交給呼叫端跟班級的修改一起成立。
+    """
+    deleting: list[int] = []
+    for resource in resources:
+        if not _withdraw_ttl_deletion(session, resource):
+            deleting.append(resource.vmid)
+            continue
+        resource.expiry_date = end_date
+        _reset_expired_markers(resource)
+        session.add(resource)
+    if deleting:
+        logger.warning(
+            "Class extension left VMIDs %s unchanged: their TTL deletion has already started",
+            deleting,
+        )
+    return deleting
 
 
 # ---------------------------------------------------------------------------
@@ -241,19 +333,26 @@ def _supersede_pending_requests(session: Session, vmid: int) -> None:
 
 
 def set_by_admin(
-    *, session: Session, vmid: int, expiry_date: date | None, admin: Any
+    *,
+    session: Session,
+    vmid: int,
+    expiry_date: date | None,
+    admin: Any,
+    tz: str | None = None,
 ) -> ResourceExpiryPublic:
     """管理員直接改一台機器的到期：給日期就定在那天，``None`` 就改成無期限。
 
-    不經審核、立刻生效。誰可以呼叫由路由的 ``AdminUser`` 決定。
+    不經審核、立刻生效。誰可以呼叫由路由的 ``AdminUser`` 決定。``tz`` 是管理員
+    所在的時區：日期是他當地的那一天，「必須在今天之後」也以他當地的今天比。
     """
+    zone = _zone(tz)
     # 時段往後延會佔到之後的 GPU 預約，和核准路徑搶同一份容量
     pending_capacity.lock_allocation(session)
     resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
     if resource is None:
         raise NotFoundError(t("access.resource_not_found", vmid=vmid))
     _reject_fixed_lifetime(session, resource)
-    if expiry_date is not None and expiry_date <= datetime.now(timezone.utc).date():
+    if expiry_date is not None and expiry_date <= _utc_now().astimezone(zone).date():
         raise BadRequestError(t("spec_change.expiry_must_be_future"))
 
     previous = effective_expiry(resource, window_request(session, vmid))
@@ -261,7 +360,7 @@ def set_by_admin(
         if expiry_date is None:
             remove(session, resource)
         else:
-            set_date(session, resource, expiry_date)
+            set_date(session, resource, expiry_date, tz)
         _supersede_pending_requests(session, vmid)
         audit_service.log_action(
             session=session,

@@ -308,10 +308,13 @@ def _validate_expiry_request(
     return current_expiry
 
 
-def _apply_expiry_extension(session: Session, db_request: Any) -> None:
+def _apply_expiry_extension(
+    session: Session, db_request: Any, tz: str | None = None
+) -> None:
     """核准即生效：把到期往後延到申請日期，或整個拿掉（改成無期限）。
 
-    兩個時鐘怎麼動見 ``expiry_service.extend`` / ``expiry_service.remove``。
+    兩個時鐘怎麼動見 ``expiry_service.extend`` / ``expiry_service.remove``；``tz`` 是
+    核准者的時區，申請的日期以他當地的那一天計。
     """
     resource = session.get(Resource, db_request.resource_vmid)
     if resource is None:
@@ -319,7 +322,7 @@ def _apply_expiry_extension(session: Session, db_request: Any) -> None:
     if getattr(db_request, "requested_no_expiry", False):
         expiry_service.remove(session, resource)
     else:
-        expiry_service.extend(session, resource, db_request.requested_expiry_date)
+        expiry_service.extend(session, resource, db_request.requested_expiry_date, tz)
 
     db_request.applied_at = datetime.now(timezone.utc)
     db_request.apply_error = None
@@ -730,7 +733,7 @@ def review(
             )
             if is_expiry:
                 # 延期不需要動機器，核准當下就寫回到期日
-                _apply_expiry_extension(session, db_request)
+                _apply_expiry_extension(session, db_request, review_data.timezone)
             audit_service.log_action(
                 session=session,
                 user_id=reviewer.id,

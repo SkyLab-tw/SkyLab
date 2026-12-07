@@ -19,13 +19,21 @@ import { SpecChangeRequestsService } from "../../../../../services/specChangeReq
 import { useMySpecChangeRequestsQuery, useSpecChangeRequestCacheUpdater } from "../../../../../queries/specChangeRequests";
 import { focusInvalidField } from "../../../../../utils/focusField";
 import { canTeachUser, isAdminUser } from "../../../../../utils/roles";
-import { AUTO_STOP_REASON_KEYS, effectiveExpiryIso, formatDate, formatDateTime, isExpiryFromWindow } from "../lifecycleFormat";
+import { browserTimeZone } from "../../../../../utils/timeZone";
+import { AUTO_STOP_REASON_KEYS, effectiveExpiryIso, formatDate, formatDateTime, isExpiryFromWindow, localDateIso } from "../lifecycleFormat";
 
-/* 延長日期的下限跟後端一樣以 UTC 日期比較，不走 lifecycleFormat 的本地時區拆解 */
+/* 延長申請的日期下限跟後端一樣以 UTC 日期比較，不走 lifecycleFormat 的本地時區拆解 */
 function tomorrowIso() {
   const d = new Date();
   d.setDate(d.getDate() + 1);
   return d.toISOString().slice(0, 10);
+}
+
+/* 管理員調整帶著瀏覽器時區送出，後端以他當地的今天比較，下限也用當地的明天 */
+function localTomorrowIso() {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  return localDateIso(d);
 }
 
 /* allowNoExpiry：申請人可以申請無期限的機器（老師）時，多一個「改成無期限」的選項 */
@@ -109,7 +117,7 @@ function ExtendModal({ resource, allowNoExpiry, closing, loading, onClose, onSub
 function AdjustExpiryModal({ resource, closing, loading, onClose, onSubmit }) {
   const { t } = useTranslation("personal");
   const currentExpiry = effectiveExpiryIso(resource);
-  const minDate = tomorrowIso();
+  const minDate = localTomorrowIso();
   const [date, setDate] = useState(currentExpiry && currentExpiry >= minDate ? currentExpiry : minDate);
   const [noExpiry, setNoExpiry] = useState(false);
 
@@ -201,11 +209,12 @@ export default function LifecycleCard({ vmid, resource, canManage, onChanged }) 
     }
   }
 
-  /* 管理員直接調整：不產生申請單；這台機器還在審的延期申請後端會一併結案，所以申請清單也重抓 */
+  /* 管理員直接調整：不產生申請單；這台機器還在審的延期申請後端會一併結案，所以申請清單也重抓。
+     選的日期是管理員當地的那一天，帶著時區送出，後端存成當地那天的最後一刻 */
   async function handleAdjust({ expiry_date }) {
     setBusy(true);
     try {
-      await ResourcesService.updateExpiryDirect(vmid, { expiry_date });
+      await ResourcesService.updateExpiryDirect(vmid, { expiry_date, timezone: browserTimeZone() });
       setShowAdjust(false);
       toast.success(t(expiry_date ? "LifecycleCard.expiryUpdated" : "LifecycleCard.expiryRemoved"));
       onChanged?.();

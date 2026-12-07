@@ -55,6 +55,7 @@ from app.schemas.teaching_class import (
     WeekIn,
 )
 from app.services.course import weekly_task_service
+from app.services.resource import expiry_service
 from app.services.course_environment import upload_store
 from app.services.proxmox import proxmox_service
 from app.services.teaching import (
@@ -558,13 +559,14 @@ def extend_class(
     item.end_date = body.end_date
     item.updated_at = get_datetime_utc()
     item.resources_reclaimed_at = None
-    for resource in resource_repo.get_resources_by_teaching_class(
-        session=session, teaching_class_id=class_id
-    ):
-        resource.expiry_date = body.end_date
-        resource.expiry_notified_at = None
-        resource.scheduled_deletion_at = None
-        session.add(resource)
+    # TTL 已經排了刪除的機器要把刪除單收回來，否則班級延長了機器照樣被刪
+    expiry_service.extend_class_machines(
+        session,
+        resource_repo.get_resources_by_teaching_class(
+            session=session, teaching_class_id=class_id
+        ),
+        body.end_date,
+    )
     class_lifecycle_service.clear_schedule_windows(session, class_id)
     session.add(item)
     session.commit()
