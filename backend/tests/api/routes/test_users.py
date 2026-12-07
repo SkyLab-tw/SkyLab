@@ -423,15 +423,16 @@ def test_register_user(client: TestClient, db: Session) -> None:
     assert r.status_code == 200
     created_user = r.json()
     assert created_user["email"] == username
-    assert created_user["full_name"] == full_name
-    assert created_user["avatar_url"] == avatar_url
+    # 姓名與頭像等信箱驗證通過才寫進帳號
+    assert created_user["full_name"] is None
+    assert created_user["avatar_url"] is None
 
     user_query = select(User).where(User.email == username)
     user_db = db.exec(user_query).first()
     assert user_db
     assert user_db.email == username
-    assert user_db.full_name == full_name
-    assert user_db.avatar_url == avatar_url
+    assert user_db.full_name is None
+    assert user_db.avatar_url is None
     assert user_db.is_active is False
     assert verify_password(password, user_db.hashed_password)[0] is False
     link = unescape(sent[0]["html_content"].split('href="')[1].split('"')[0])
@@ -444,6 +445,8 @@ def test_register_user(client: TestClient, db: Session) -> None:
     db.refresh(user_db)
     assert user_db.is_active is True
     assert verify_password(password, user_db.hashed_password)[0] is True
+    assert user_db.full_name == full_name
+    assert user_db.avatar_url == avatar_url
 
 
 def test_register_user_already_exists_error(
