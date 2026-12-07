@@ -179,11 +179,13 @@ If you would rather not install the connection app, you can download a config fi
 
 While the connection is still active, **Extend Connection** restarts the time from now and **Disconnect** turns it off immediately.
 
+If an administrator changes the connection settings after you download the config file, the window warns you after **Activate Connection** or **Extend Connection** that your file may no longer connect. When that happens, click **Generate a New Config** and import the new file into WireGuard.
+
 The key is generated in your browser. The private key is written only into the downloaded file, and the platform does not keep it. That is why the config file can be downloaded only at the moment it is generated (until you close the window, you can click **Download Again**). If you lose the file, click **Generate a New Config**; once you generate a new one, the previous file stops working.
 
 To use your own key, choose **Use my own key**: add an empty tunnel in WireGuard, paste its public key and click **Get Settings**, then fill in your tunnel with what the window lists, keeping your own `PrivateKey` line. Use this way too when the browser can't generate keys (an older browser, or a site that isn't opened over https).
 
-When you no longer need it, click **Remove Config**; the config file you downloaded can then no longer connect.
+When you no longer need it, click **Remove Config**; the config file you downloaded can then no longer connect. To use this again later, generate a new config, which gets a different tunnel address. If you use your own key, switch to a new one, because a removed public key can't be used again.
 
 ![Connect with your own WireGuard (numbers match the steps above)](/manual-shots/en/my-resources/s15.webp)
 

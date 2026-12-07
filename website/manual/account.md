@@ -173,6 +173,7 @@ The **Feedback** card on the **About** tab is the same form, and you can send fr
 - A very large background image that is still too big after compression is refused; choose a smaller one.
 - The avatar upload accepts image files only.
 - One feedback takes up to 3 images, in PNG, JPEG, WebP or GIF, up to 5 MB each. Images in other formats and oversized images are converted and shrunk automatically first; one that is still over 5 MB afterwards cannot be attached.
+- Images are stored in the platform's database, so their total is capped. Images attached from one account may add up to 50 MB in any 24 hours; if a feedback would go over that, it is refused, and you can remove the images and send just the text, or attach them later. When the site-wide space for feedback images is full, images can be attached again only after an administrator deletes old feedback, so send text only until then. Feedback without images is never affected by either limit.
 - The email-change link is valid for 1 hour. Until you open it, your old email stays in use.
 - Deleting the account is refused while you still own machines (remove them first), and for a teacher who owns classes (ask an administrator to disable the account or reassign the class).
 - Changing the password signs you out everywhere.
