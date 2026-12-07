@@ -19,6 +19,7 @@ from app.domain.placement.storage import (
     reserve_storage_pool,
     select_best_storage_for_request,
 )
+from app.domain.placement.window import open_ended_window_end
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import UserRole, VMRequest, VMRequestStatus
 from app.repositories import vm_request as vm_request_repo
@@ -127,13 +128,16 @@ def assess_existing_request(
     )
 
 
-def ensure_window_bounds(*, start_at: datetime, end_at: datetime) -> None:
+def ensure_window_bounds(*, start_at: datetime, end_at: datetime | None) -> None:
     """擋掉不合理的申請時段（在任何容量計算之前呼叫）。
 
     時段長度與開始時間都由使用者輸入，沒有上下限時，一個跨數千年的時段
     就能讓逐小時的容量檢查把單一 worker 卡死。傳入值須為 aware datetime。
+    ``end_at`` 為 None 表示沒有結束時間（無期限），只檢查開始時間。
     """
-    if end_at - start_at > timedelta(days=MAX_REQUEST_WINDOW_DAYS):
+    if end_at is not None and end_at - start_at > timedelta(
+        days=MAX_REQUEST_WINDOW_DAYS
+    ):
         raise BadRequestError(
             t("availability.window_too_long", days=MAX_REQUEST_WINDOW_DAYS)
         )
@@ -146,14 +150,22 @@ def validate_request_window(
     session: Session,
     current_user,
     request_in,
+    allow_open_ended: bool = False,
 ) -> None:
+    """``allow_open_ended``：接受沒有結束時間的申請（無期限）。
+
+    這種申請從開始時間起一直佔著容量，要在開始那一刻與之後每筆預約開始時都
+    放得下才算可行。
+    """
     start_at = normalize_datetime(getattr(request_in, "start_at", None))
     end_at = normalize_datetime(getattr(request_in, "end_at", None))
-    if not start_at or not end_at:
+    if not start_at or (end_at is None and not allow_open_ended):
         raise BadRequestError(t("availability.window_required"))
-    if end_at <= start_at:
+    if end_at is not None and end_at <= start_at:
         raise BadRequestError(t("availability.end_before_start"))
     ensure_window_bounds(start_at=start_at, end_at=end_at)
+    if end_at is None:
+        end_at = open_ended_window_end(start_at)
 
     ostemplate, template_vmid = _template_constraints(
         resource_type=cast(str, request_in.resource_type),
@@ -198,13 +210,19 @@ def assess_request_window(
 ) -> VMRequestWindowAvailabilityResponse:
     start_at = normalize_datetime(request_in.start_at)
     end_at = normalize_datetime(request_in.end_at)
-    if not start_at or not end_at:
+    # 沒帶結束時間＝無期限：從開始時間起一直佔著容量
+    open_ended = request_in.end_at is None
+    if not start_at or (end_at is None and not open_ended):
         raise BadRequestError(t("availability.window_required_short"))
-    if end_at <= start_at:
+    if end_at is not None and end_at <= start_at:
         raise BadRequestError(t("availability.end_before_start"))
     ensure_window_bounds(start_at=start_at, end_at=end_at)
+    window_end = end_at or open_ended_window_end(start_at)
 
-    duration_seconds = max((end_at - start_at).total_seconds(), 0)
+    # 無期限沒有長度可言，時數與天數回 0，由 open_ended 交代
+    duration_seconds = (
+        max((end_at - start_at).total_seconds(), 0) if end_at is not None else 0
+    )
     duration_hours = int(duration_seconds // 3600)
     if duration_seconds % 3600:
         duration_hours += 1
@@ -237,7 +255,7 @@ def assess_request_window(
         session=session,
         request=placement_request,
         start_at=start_at,
-        end_at=end_at,
+        end_at=window_end,
     )
     feasible = bool(selection.node and selection.plan.feasible)
     warnings = list(selection.plan.warnings or [])
@@ -251,7 +269,7 @@ def assess_request_window(
 
     status: Literal["available", "limited", "unavailable"]
     if feasible:
-        status = "limited" if duration_days >= 30 else "available"
+        status = "limited" if open_ended or duration_days >= 30 else "available"
         if status == "limited":
             warnings.append(t("availability.window_long_warning"))
     else:
@@ -263,6 +281,7 @@ def assess_request_window(
         feasible=feasible,
         start_at=start_at,
         end_at=end_at,
+        open_ended=open_ended,
         duration_hours=duration_hours,
         duration_days=duration_days,
         summary=summary,

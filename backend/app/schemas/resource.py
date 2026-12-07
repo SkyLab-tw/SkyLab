@@ -412,6 +412,26 @@ class DirectSpecUpdateRequest(BaseModel):
         return self
 
 
+# ===== Admin Expiry Update Schema =====
+
+
+class DirectExpiryUpdateRequest(BaseModel):
+    """管理員直接調整到期日。
+
+    ``expiry_date`` 一定要帶：給日期就定在那天，明確送 null 才是改成無期限
+    （漏帶欄位不該被當成無期限）。
+    """
+
+    expiry_date: date | None = Field(description="新的到期日；null 代表無期限")
+
+
+class ResourceExpiryPublic(BaseModel):
+    """調整後的到期日（null＝無期限）"""
+
+    vmid: int
+    expiry_date: date | None = None
+
+
 # ===== Batch Operation Schemas =====
 
 

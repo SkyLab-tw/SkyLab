@@ -99,6 +99,50 @@ describe("WeeklyContent 多檔上傳部分失敗", () => {
   });
 });
 
+describe("WeeklyContent 封存的班級", () => {
+  /* 每週內容不跟著班級的時間鎖：班級到期封存後，老師仍然要能補主題、補教材、改發布 */
+  test("封存後仍可改主題、上傳教材、發布並儲存", async () => {
+    const archived = { id: "c1", status: "archived", nodes: [], weeks: [week] };
+    const serverClass = {
+      id: "c1",
+      status: "archived",
+      weeks: [{ id: 1, week_number: 1, session_date: "2026-09-07", title: "Linux 權限", status: "published", files: [] }],
+    };
+    const replaceWeeks = vi.spyOn(TeachingClassesService, "replaceWeeks").mockResolvedValue(serverClass);
+    const onRefresh = vi.fn();
+
+    const { container, cleanup } = mount(<WeeklyContent item={archived} onRefresh={onRefresh} />);
+
+    const titleInput = container.querySelector('[data-guide="class-weekly-row"] input:not([type="file"])');
+    expect(titleInput.disabled).toBe(false);
+    expect(container.querySelector('[data-guide="class-weekly-files"] input[type="file"]')).toBeTruthy();
+    const statusButtons = [...container.querySelectorAll('[data-guide="class-weekly-visibility"] button')];
+    expect(statusButtons).toHaveLength(2);
+    expect(statusButtons.every((button) => !button.disabled)).toBe(true);
+
+    await act(async () => {
+      statusButtons[1].click();
+      await flush();
+    });
+    const saveButton = container.querySelector('[data-guide="class-weekly-save"] button');
+    expect(saveButton).toBeTruthy();
+    await act(async () => {
+      saveButton.click();
+      await flush();
+    });
+
+    expect(replaceWeeks).toHaveBeenCalledTimes(1);
+    const [classId, payload] = replaceWeeks.mock.calls[0];
+    expect(classId).toBe("c1");
+    // 用課次的 id 指定是哪一次上課（一週可以上好幾次，第幾週與日期不再足以指定）
+    expect(payload).toEqual([
+      { id: "1", title: "Linux 權限", target_node_key: null, status: "published", files: [] },
+    ]);
+    expect(onRefresh).toHaveBeenCalledWith(serverClass);
+    cleanup();
+  });
+});
+
 describe("StudentMachines 教室 session 不留孤兒", () => {
   const classItem = {
     id: "c1",

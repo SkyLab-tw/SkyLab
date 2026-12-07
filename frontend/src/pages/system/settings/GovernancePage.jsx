@@ -13,7 +13,7 @@ import { useUnsavedChangesGuard } from "../../../contexts/UnsavedChangesContext"
 
 /**
  * 資源政策（系統管理 → 資源政策）：上半是治理設定——閾值警告 / TTL 回收 / 閒置偵測 /
- * 自動判斷 / 反挖礦 / 快照治理 / 克隆併發，單一儲存鍵送出全部欄位；
+ * 自動判斷 / 反挖礦 / 快照治理 / 克隆併發 / 班級補加學生，單一儲存鍵送出全部欄位；
  * 下半是配額——全域預設上限與個別使用者覆寫（QuotasSection），各自儲存。
  * 2026-09 從「系統設定」的分頁拆成獨立頁面；2026-10 把原本獨立的「配額」頁併進來（/quotas 也導向這裡）。
  */
@@ -101,6 +101,12 @@ function useSections(t) {
       desc: t("GovernanceTab.cloneConcurrencyDesc"),
       toggles: [],
       fields: [{ key: "provision_max_concurrency", label: t("GovernanceTab.provisionMaxConcurrency"), min: 1, max: 16 }],
+    },
+    {
+      title: t("GovernanceTab.classLateJoinTitle"),
+      desc: t("GovernanceTab.classLateJoinDesc"),
+      toggles: [],
+      fields: [{ key: "class_late_join_limit", label: t("GovernanceTab.classLateJoinLimit"), min: 0, max: 50 }],
     },
   ], [t]);
 }

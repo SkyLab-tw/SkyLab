@@ -29,6 +29,7 @@ from app.models.teaching_class import (
 )
 from app.services.course import ai_assignment_service, weekly_task_service
 from app.services.course.ai_assignment_service import list_student_ai_assignments
+from tests.utils.class_schedule import any_slot_id
 
 
 def _session() -> Session:
@@ -53,6 +54,7 @@ def _published_week(
     )
     week = TeachingClassWeek(
         class_id=teaching_class_id,
+        slot_id=any_slot_id(session, teaching_class_id),
         week_number=number,
         session_date=date(2026, 9, number),
         title=f"第 {number} 週",
@@ -1003,6 +1005,7 @@ def test_students_only_see_tasks_after_scripts_are_approved(
     student_id, teaching_class = _class_with_student(session)
     week = TeachingClassWeek(
         class_id=teaching_class.id,
+        slot_id=any_slot_id(session, teaching_class.id),
         week_number=3,
         session_date=date(2026, 9, 15),
         title="網站部署",

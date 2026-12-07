@@ -65,6 +65,27 @@ WireGuard is a shared system networking component, so uninstalling SkyLab Connec
 
 The Client never sends its private key to the Backend (encrypted at rest via Electron `safeStorage` using macOS Keychain or Windows DPAPI), and it deletes the temporary plaintext configuration file immediately after generating the tunnel configuration.
 
+## Manual config file (without the app)
+
+Users who would rather not install SkyLab Connect can click **WireGuard Config** on the My Resources page and get a config file (`skylab-manual.conf`) to import into the official WireGuard. It runs on the same control plane: the same peer table, the same Gateway peer and time-limited ACLs, the same reconciler. The only difference is that the user comes back to the web page to activate it; no app renews it in the background. The user manual covers how to use it on [My Resources](/manual/my-resources).
+
+| Action | API | Result |
+| --- | --- | --- |
+| Read the status | `GET /api/v1/wireguard/manual-config` | Whether a config exists, whether it is active, when it expires, and the machines reachable now |
+| Generate or regenerate | `PUT /api/v1/wireguard/manual-config` | Sends only the public key; registers the peer, opens a lease and returns what the config file needs: the Gateway public key, the endpoint, the tunnel address and the routes |
+| Activate or extend | `POST /api/v1/wireguard/manual-config/activate` | Opens a new lease with the registered public key |
+| Disconnect | `POST /api/v1/wireguard/manual-config/deactivate` | Removes the Gateway peer and ACLs immediately and keeps the registration |
+| Remove | `DELETE /api/v1/wireguard/manual-config` | Removes the Gateway peer and ACLs first, and deletes the registration only after that succeeds |
+
+The design decisions behind it:
+
+- **One per user.** The manual config takes the fixed `device_id = "manual"` in `wireguard_peers`, and the unique constraint on `(user_id, device_id)` guarantees one row per account, so no extra table or column is needed. A `device_id` sent by the app is at least 8 characters long and cannot collide with it. Each device running the app still has its own key and tunnel address, so several of them can connect at once, unaffected by the manual config. When the same config file is activated on two computers at once, both use the same key and the Gateway sends packets only to the one that completed a handshake last.
+- **Same lease length, activated from the web page.** The lease is the same `WIREGUARD_SESSION_TTL_SECONDS` (eight hours by default). When it expires the reconciler removes the Gateway peer and ACLs; the user returns to the web page and clicks **Activate Connection**, which reopens access with the original key and tunnel address, so the config file never has to be downloaded again. The `refresh` call used by the app refuses a lease that has already expired, which is why the manual config has its own `activate`.
+- **The tunnel address is kept for good.** A revoked peer is normally purged after `WIREGUARD_REVOKED_RETENTION_DAYS` days and its tunnel address is released; the manual config's row is never purged, because the address is already written in the file the user downloaded. Only regenerating (a new public key, the same address) or removing (the registration is deleted and the address released) changes it.
+- **The private key never leaves the browser.** The key pair is generated with the browser's WebCrypto (X25519) and the Backend receives only the public key. The config file is assembled in the browser and saved straight to disk, which is why it can be downloaded only at the moment it is generated. When the browser does not support X25519, or the site is not opened over https (there is no `crypto.subtle` then), the user pastes their own public key instead and the page lists the settings without a `PrivateKey` line.
+
+`AllowedIPs` in the config file is only the VM subnet; what is actually let through is still decided by the Gateway ACLs: port `22` on the machines the user can currently control that are running, plus `3389` on QEMU VMs. After a machine starts or stops, the reconciler updates the ACLs on its next pass (every 60 seconds by default).
+
 ## Verification
 
 Gateway health check:

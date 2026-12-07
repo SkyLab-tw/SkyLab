@@ -4,10 +4,12 @@
 """
 
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+from app.domain.class_schedule import LabelDetail
 
 # ── 學生端 ─────────────────────────────────────────────────────────────────
 
@@ -173,6 +175,12 @@ class CourseWeeklyTaskStudent(BaseModel):
     teaching_class_name: str
     week_number: int
     session_date: date
+    # 這一次上課的時段。一週可以上好幾次，``label_detail`` 說明除了第幾週之外
+    # 還要帶什麼才分得出是哪一次（week／weekday／weekday_time）
+    weekday: int
+    start_time: time
+    end_time: time
+    label_detail: LabelDetail = "week"
     title: str
     files: list[CourseWeeklyTaskFileStudent] = Field(default_factory=list)
     source_documents: list[CourseWeeklySourceDocumentStudent] = Field(

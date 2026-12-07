@@ -24,6 +24,10 @@ export const AiApiService = {
   getCredential(credentialId, options = {}) {
     return apiGet(`${BASE}/credentials/${credentialId}`, options);
   },
+  /** AI API 目前提供的模型（{ data: [{ id }], count }）；用登入身分查，還沒有金鑰也查得到 */
+  listModels(options = {}) {
+    return apiGet(`${BASE}/models`, options);
+  },
 
   /* ── Admin: 審核申請 ── */
   /** 狀態／分頁篩選交給後端（limit 上限 100，count 為篩選後總數）；不帶參數時維持原本的 URL。 */

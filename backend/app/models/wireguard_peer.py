@@ -8,6 +8,11 @@ from sqlmodel import Column, DateTime, Field, Relationship, SQLModel
 
 from .base import get_datetime_utc
 
+# 使用者匯入自己 WireGuard 的那份設定檔，每人一筆，佔用這個固定的 device_id：
+# (user_id, device_id) 的唯一約束因此保證一人只有一份。桌面端自己送來的
+# device_id 至少 8 個字（schemas/wireguard.py），所以撞不到這個值。
+MANUAL_CONFIG_DEVICE_ID = "manual"
+
 
 class WireGuardPeerEndpoint(SQLModel, table=True):
     """One VM endpoint (ssh/rdp) currently allowed through a peer's Gateway ACL."""
@@ -116,4 +121,4 @@ class WireGuardPeer(SQLModel, table=True):
         ]
 
 
-__all__ = ["WireGuardPeer", "WireGuardPeerEndpoint"]
+__all__ = ["MANUAL_CONFIG_DEVICE_ID", "WireGuardPeer", "WireGuardPeerEndpoint"]

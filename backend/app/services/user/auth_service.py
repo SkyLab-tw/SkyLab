@@ -9,7 +9,7 @@ from fastapi.concurrency import run_in_threadpool
 from jwt.exceptions import InvalidTokenError
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import Session
+from sqlmodel import Session, col, update
 
 from app.core import security
 from app.core.config import settings
@@ -23,7 +23,7 @@ from app.infrastructure.google.tokeninfo import (
 from app.models import AuditAction, User, UserRole
 from app.repositories import user as user_repo
 from app.schemas import Token, TokenPayload, TotpChallenge, UserUpdate
-from app.services.user import audit_service, totp_service
+from app.services.user import audit_service, roster_invite_service, totp_service
 from app.services.user.password_policy import ensure_password_complexity
 from app.services.user.registration_policy_service import get_policy
 from app.services.user.tokens import create_token_pair
@@ -75,6 +75,43 @@ def _create_google_user(
         if existing is None:
             raise
         return existing
+    return user
+
+
+def _finish_registration_via_google(
+    *,
+    session: Session,
+    user: User,
+    data: Mapping[str, object],
+    approval_required: bool,
+) -> User:
+    """還沒完成註冊的帳號改由 Google 登入完成註冊。
+
+    這種帳號有兩個來源：自己填信箱註冊、還沒點驗證信的，以及老師先加進班級名單、
+    替學生留著的（``roster_invite_service``）。Google 已經驗證信箱，等同點了驗證信；
+    帳號之後就是 Google 帳號，名下的班級與機器原封不動，還沒點的驗證連結一併作廢。
+    """
+    result = session.execute(
+        update(User)
+        .where(
+            col(User.id) == user.id,
+            col(User.registration_status) == roster_invite_service.UNREGISTERED_STATUS,
+            col(User.is_active).is_(False),
+            col(User.deleted_at).is_(None),
+        )
+        .values(
+            is_active=not approval_required,
+            registration_status="pending_review" if approval_required else "approved",
+            auth_source="google",
+            full_name=user.full_name or _google_profile_text(data, "name", 255),
+            avatar_url=user.avatar_url or _google_profile_text(data, "picture", 2048),
+            token_version=User.token_version + 1,
+        )
+    )
+    # rowcount 不是 1 代表另一個請求剛好先完成了註冊：照那邊的結果走
+    if result.rowcount == 1:
+        logger.info("Google login finished the registration of %s", user.email)
+    session.refresh(user)
     return user
 
 
@@ -136,17 +173,28 @@ def _complete_google_login(
 ) -> Token | TotpChallenge:
     """Google ID token 已驗過之後的同步 DB 流程（查帳號或自動註冊、稽核、發 token）。"""
     user = user_repo.get_user_by_email(session=session, email=email)
-    if not user:
+    # 還沒完成註冊的帳號（含老師先加進班級名單的）跟沒有帳號一樣，算首次登入
+    if not user or roster_invite_service.is_unregistered(user):
         # Google 首次登入自動建帳有自己的開關（與信箱註冊分開）；
         # 是否進待審核沿用共同的 approval_required。
         policy = get_policy(session)
         if not policy.google_signup_enabled:
             _log_google_login_failure(session, "google signup disabled", email)
             raise BadRequestError(t("auth.googleAccountNotRegistered"))
-        user = _create_google_user(
-            session=session, email=email, data=data,
-            approval_required=policy.approval_required,
-        )
+        if user:
+            user = _finish_registration_via_google(
+                session=session,
+                user=user,
+                data=data,
+                approval_required=policy.approval_required,
+            )
+        else:
+            user = _create_google_user(
+                session=session,
+                email=email,
+                data=data,
+                approval_required=policy.approval_required,
+            )
         if user.registration_status == "pending_review":
             session.commit()
     # Keep the source of an existing account unchanged. In particular, LDAP

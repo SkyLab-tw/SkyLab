@@ -169,6 +169,23 @@ def require_immediate_vm_request_access(
     )
 
 
+def can_request_open_ended_machine(user: Any) -> bool:
+    """能不能申請無期限的機器（不設結束時間、或把既有機器改成無期限）。"""
+    return has_permission(user, Permission.VM_REQUEST_OPEN_ENDED)
+
+
+def require_open_ended_vm_request_access(
+    user: Any,
+    *,
+    detail: str | None = None,
+) -> None:
+    require_permission(
+        user,
+        Permission.VM_REQUEST_OPEN_ENDED,
+        detail=detail or t("resource_access.open_ended_forbidden"),
+    )
+
+
 def can_auto_approve_vm_request(user: Any, *, mode: str) -> bool:
     if mode == "quick_template":
         return get_user_role(user) in {UserRole.student, UserRole.teacher, UserRole.admin}

@@ -1,6 +1,6 @@
 # Governance configuration
 
-The governance configuration is one settings record that controls the automatic policies the scheduler applies every 60 seconds. Administrators edit it on the [Governance](/manual/governance) page; the API is `GET` / `PUT /api/v1/governance/config`. This page lists every field with its default, its allowed range and what it does. Changing a value takes effect on the next scheduler cycle; nothing has to be restarted.
+The governance configuration is one settings record. Most of its fields control the automatic policies the scheduler applies every 60 seconds; the limit on late student additions is instead checked whenever a teacher adds students to a class. Administrators edit it on the [Governance](/manual/governance) page; the API is `GET` / `PUT /api/v1/governance/config`. This page lists every field with its default, its allowed range and what it does. A changed value takes effect on the next scheduler cycle, or, for the late-addition limit, on the next addition; nothing has to be restarted.
 
 ## Resource alerts
 
@@ -71,6 +71,14 @@ Sustained CPU saturation over the window is treated as a suspected mining incide
 | `snapshot_retention_days` | `7` | 1–90 | Age after which a snapshot is removed by the cleanup. |
 | `student_snapshot_max_count` | `3` | 1–10 | Snapshots a non-administrator (student or teacher) may keep per machine. `skylab-init` and mining evidence snapshots do not count. |
 | `student_backup_max_count` | `2` | 1–10 | Backups a non-administrator may keep per machine. Backups are the restore point for machines whose storage has no snapshot support, and use far more space, hence the separate limit. |
+
+## Late student additions
+
+Once a class's status is **Ready for class**, its teacher can add students to it directly, without an administrator's review. So that this cannot be used to get around the review, the number of students each class can take this way is capped. The cap is checked each time a teacher adds students; the scheduler does not use it.
+
+| Field | Default | Range | Effect |
+| --- | --- | --- | --- |
+| `class_late_join_limit` | `5` | 0–50 | The most students that can be added to one class late. Every student added late counts toward it, whoever added them. Administrators are not bound by the limit, but the students they add still count. `0` means teachers cannot add students late at all; only administrators can. |
 
 ## Related
 

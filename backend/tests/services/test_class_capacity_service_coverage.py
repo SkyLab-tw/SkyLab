@@ -190,6 +190,88 @@ def test_reserve_creates_snapshot_and_ip_reservations(session, monkeypatch):
     assert reserved == [(class_id, [f"{class_id}:lab:{student.user_id}"])]
 
 
+# ------------------------------------------- 老師自己那一套（status=instructor）
+#
+# 建立班級時預設就替擁有者加一列 status=instructor 的成員，所以「名單不是空的」
+# 不再代表有學生：只有老師那一列的班級不能當成可以送出建機。
+
+
+def _instructor(class_id: uuid.UUID) -> TeachingClassStudent:
+    return TeachingClassStudent(
+        class_id=class_id, user_id=uuid.uuid4(), status="instructor"
+    )
+
+
+def test_preview_is_not_ready_with_only_the_instructor_set(session, monkeypatch):
+    monkeypatch.setattr(
+        svc.ip_management_service, "get_ip_stats", lambda _s: {"available": 100}
+    )
+    class_id = uuid.uuid4()
+    result = svc.preview(
+        session, nodes=[_machine(class_id=class_id)], students=[_instructor(class_id)]
+    )
+    assert result["ready"] is False
+
+
+def test_preview_counts_the_instructor_set_with_the_students(session, monkeypatch):
+    monkeypatch.setattr(
+        svc.ip_management_service, "get_ip_stats", lambda _s: {"available": 100}
+    )
+    class_id = uuid.uuid4()
+    student = TeachingClassStudent(class_id=class_id, user_id=uuid.uuid4())
+    result = svc.preview(
+        session,
+        nodes=[_machine(class_id=class_id)],
+        students=[student, _instructor(class_id)],
+    )
+    assert result["ready"] is True
+    # 老師那一套跟學生的一起建，容量要算進去
+    assert result["machine_count"] == 2
+    assert result["ip_count"] == 2
+
+
+def test_preview_skips_the_cluster_check_without_a_student(session, monkeypatch):
+    monkeypatch.setattr(
+        svc.ip_management_service, "get_ip_stats", lambda _s: {"available": 100}
+    )
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("沒有學生的班級不該去查叢集容量")
+
+    monkeypatch.setattr(svc, "_evaluate_cluster_capacity", unexpected)
+    class_id = uuid.uuid4()
+    result = svc.preview(
+        session,
+        nodes=[_machine(class_id=class_id)],
+        students=[_instructor(class_id)],
+        check_cluster=True,
+    )
+    assert result["ready"] is False
+
+
+def test_reserve_requires_a_student_besides_the_instructor(session, monkeypatch):
+    # 叢集容量與 IP 都夠：擋下來只能是因為沒有學生
+    monkeypatch.setattr(
+        svc,
+        "_check_cluster_capacity",
+        lambda _s, *, nodes, student_ids, **_kw: ({}, {}),
+    )
+    monkeypatch.setattr(
+        svc.ip_management_service, "reserve_ips", lambda _s, **_kw: None
+    )
+    class_id = uuid.uuid4()
+    with pytest.raises(BadRequestError):
+        svc.reserve(
+            session,
+            class_id=class_id,
+            course_version_id=uuid.uuid4(),
+            nodes=[_machine(class_id=class_id)],
+            students=[_instructor(class_id)],
+        )
+    session.rollback()
+    assert session.exec(select(ClassCapacityReservation)).all() == []
+
+
 # ------------------------------------------------------------------ release
 
 

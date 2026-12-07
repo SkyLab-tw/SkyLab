@@ -20,6 +20,7 @@ from app.schemas.course import (
     CourseWeeklyTaskStudent,
 )
 from app.services.course import ai_assignment_service, course_service
+from app.services.teaching import class_schedule_service
 
 TASK_FILE_ROOT = Path(__file__).resolve().parents[3] / "data" / "teaching-class-tasks"
 VISIBLE_WEEK_STATUSES = PUBLISHED_WEEK_STATUSES
@@ -43,15 +44,23 @@ def list_student_weekly_tasks(
         class_id=class_id,
     )
 
-    weeks = session.exec(
-        select(TeachingClassWeek)
-        .where(
-            TeachingClassWeek.class_id == teaching_class.id,
-            TeachingClassWeek.status.in_(VISIBLE_WEEK_STATUSES),
-            TeachingClassWeek.title != "",
-        )
-        .order_by(TeachingClassWeek.session_date, TeachingClassWeek.week_number)
-    ).all()
+    # 只看老師有沒有發布，不看日期：上課日還沒到、班級已經結束的課次都列出來。
+    # 一週可以上好幾次：每次上課各一筆，依上課日、上課時間排
+    slot_rows = class_schedule_service.list_slots(session, teaching_class.id)
+    slot_by_id = {row.id: row for row in slot_rows}
+    weeks = sorted(
+        session.exec(
+            select(TeachingClassWeek).where(
+                TeachingClassWeek.class_id == teaching_class.id,
+                *course_service.published_week_filters(),
+            )
+        ).all(),
+        key=lambda week: (
+            week.session_date,
+            slot_by_id[week.slot_id].start_time,
+            week.week_number,
+        ),
+    )
     if not weeks:
         return []
 
@@ -129,6 +138,12 @@ def list_student_weekly_tasks(
             teaching_class_name=teaching_class.name,
             week_number=week.week_number,
             session_date=week.session_date,
+            weekday=slot_by_id[week.slot_id].weekday,
+            start_time=slot_by_id[week.slot_id].start_time,
+            end_time=slot_by_id[week.slot_id].end_time,
+            label_detail=class_schedule_service.meeting_slot(slot_rows, week.slot_id)[
+                1
+            ],
             title=week.title,
             files=files_by_week.get(week.id, []),
             source_documents=source_documents_by_week.get(week.id, []),

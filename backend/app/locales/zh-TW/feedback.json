@@ -1,3 +1,7 @@
 {
-  "feedback.not_found": "找不到這筆回饋，可能已被刪除"
+  "feedback.not_found": "找不到這筆回饋，可能已被刪除",
+  "feedback.attachment_not_found": "找不到這張附圖，回饋可能已被刪除",
+  "feedback.too_many_images": "一則回饋最多附 {max} 張圖片",
+  "feedback.image_too_large": "圖片太大，每張不能超過 {max_mb} MB",
+  "feedback.image_unsupported": "只能附 PNG、JPEG、WebP 或 GIF 圖片"
 }

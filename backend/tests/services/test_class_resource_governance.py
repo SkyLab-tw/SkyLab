@@ -16,7 +16,6 @@ from app.models import (
 )
 from app.services.resource import quota_service, resource_service
 from app.services.resource.access import require_resource_management
-from app.services.scheduling.recurrence import compute_active_or_next_window
 from app.services.scheduling.recurrence_scheduler import (
     _class_expired,
     _class_reclaim_retry_due,
@@ -121,7 +120,9 @@ def test_class_capacity_preview_hides_caught_exception_details(monkeypatch):
                 custom_image_ref=None,
             )
         ],
-        students=[SimpleNamespace(id=uuid.uuid4(), user_id=uuid.uuid4())],
+        students=[
+            SimpleNamespace(id=uuid.uuid4(), user_id=uuid.uuid4(), status="active")
+        ],
         check_cluster=True,
     )
 
@@ -280,36 +281,27 @@ def test_generic_ttl_query_excludes_teaching_class_resources():
     assert "resources.allocation_scope" in str(session.statement)
 
 
-def test_active_or_next_window_recovers_current_occurrence():
-    now = datetime(2026, 8, 25, 5, 30, tzinfo=UTC)  # 13:30 Asia/Taipei
-    window = compute_active_or_next_window(
-        rule="FREQ=WEEKLY;BYDAY=TU;BYHOUR=13;BYMINUTE=0",
-        duration_minutes=120,
-        timezone="Asia/Taipei",
-        now=now,
-    )
-
-    assert window is not None
-    assert window[0] == datetime(2026, 8, 25, 5, 0, tzinfo=UTC)
-    assert window[1] == datetime(2026, 8, 25, 7, 0, tzinfo=UTC)
-
-
 def test_archived_or_ended_class_schedule_is_disabled():
-    job = SimpleNamespace(schedule_timezone="Asia/Taipei")
     active = SimpleNamespace(
         status=TeachingClassStatus.active,
+        timezone="Asia/Taipei",
         end_date=date(2026, 8, 25),
     )
     archived = SimpleNamespace(
         status=TeachingClassStatus.archived,
+        timezone="Asia/Taipei",
         end_date=date(2026, 12, 31),
     )
 
+    # 台北已經是 8/26 凌晨：結束日過了
     assert _class_schedule_enabled(
-        active, job, datetime(2026, 8, 25, 17, 0, tzinfo=UTC)
+        active, datetime(2026, 8, 25, 17, 0, tzinfo=UTC)
     ) is False
     assert _class_schedule_enabled(
-        archived, job, datetime(2026, 8, 25, 5, 0, tzinfo=UTC)
+        active, datetime(2026, 8, 25, 5, 0, tzinfo=UTC)
+    ) is True
+    assert _class_schedule_enabled(
+        archived, datetime(2026, 8, 25, 5, 0, tzinfo=UTC)
     ) is False
 
 
@@ -318,9 +310,13 @@ def test_class_expiry_triggers_immediate_reclaim_and_later_retry():
     ended = SimpleNamespace(
         timezone="Asia/Taipei",
         end_date=date(2026, 8, 25),
-        end_time=time(15, 0),
         shutdown_grace_minutes=30,
     )
+    # 結束日是週二；一週兩段，到期看當天最晚下課的那一段（15:00）
+    slots = [
+        SimpleNamespace(weekday=1, start_time=time(9, 0), end_time=time(12, 0)),
+        SimpleNamespace(weekday=1, start_time=time(13, 0), end_time=time(15, 0)),
+    ]
     retry = SimpleNamespace(
         status=TeachingClassStatus.archived,
         resources_reclaimed_at=None,
@@ -333,10 +329,10 @@ def test_class_expiry_triggers_immediate_reclaim_and_later_retry():
     )
 
     assert _class_expired(
-        ended, datetime(2026, 8, 25, 6, 59, tzinfo=UTC)
+        ended, slots, datetime(2026, 8, 25, 6, 59, tzinfo=UTC)
     ) is False
     assert _class_expired(
-        ended, datetime(2026, 8, 25, 7, 0, tzinfo=UTC)
+        ended, slots, datetime(2026, 8, 25, 7, 0, tzinfo=UTC)
     ) is True
     assert _class_reclaim_retry_due(retry, now) is True
     assert _class_reclaim_retry_due(in_progress, now) is False
@@ -528,9 +524,6 @@ def test_active_class_resource_can_be_started_for_after_class_practice(monkeypat
     )
     teaching_class = SimpleNamespace(status=TeachingClassStatus.active)
     job = SimpleNamespace(
-        recurrence_rule="FREQ=WEEKLY;BYDAY=TU;BYHOUR=13;BYMINUTE=0",
-        recurrence_duration_minutes=120,
-        schedule_timezone="Asia/Taipei",
         next_window_start=datetime(2026, 8, 25, 5, 0, tzinfo=UTC),
         next_window_end=datetime(2026, 8, 25, 7, 0, tzinfo=UTC),
     )
@@ -726,6 +719,7 @@ def test_reaped_stale_job_keeps_completed_machines_scheduled(monkeypatch):
         job = SimpleNamespace(
             id=uuid.uuid4(),
             teaching_class_id=None,
+            late_join_node_id=None,
             status=BatchProvisionJobStatus.running,
             done=0,
             total=len(task_statuses),

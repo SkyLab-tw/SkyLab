@@ -12,6 +12,7 @@ import pytest
 from app.models import (
     BatchProvisionJob,
     BatchProvisionJobStatus,
+    BatchProvisionTask,
     ClassCapacityReservation,
     TeachingClass,
     TeachingClassMachineNode,
@@ -174,6 +175,8 @@ class _FakeSession:
             return _FakeExec(self.nodes)
         if entity is ClassCapacityReservation:
             return _FakeExec([self.reservation] if self.reservation else [])
+        if entity is BatchProvisionTask:
+            return _FakeExec([])  # late_join_user_ids：沒有補加的學生
         raise AssertionError(f"unexpected exec({entity})")
 
     def add(self, _obj) -> None:

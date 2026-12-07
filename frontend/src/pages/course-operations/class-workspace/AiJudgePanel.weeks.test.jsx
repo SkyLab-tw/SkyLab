@@ -76,6 +76,8 @@ async function mountPanel({ initialEntry = "/?week=week-2", weeks = WEEKS, setAs
 }
 
 const tr = (key, options) => i18n.t(`AiJudgePanel.${key}`, { ns: "teaching", ...options });
+/* 一週一次的班級，課次的名稱就是「第 N 週」（utils/classSchedule 的 meetingLabel） */
+const weekTitle = (week) => `第 ${week} 週`;
 
 const THREE_WEEKS = [
   { id: "week-3", week_number: 3, session_date: "2020-09-15", title: "網站部署" },
@@ -95,8 +97,8 @@ test.each(["/?source=dashboard&check=legacy", "/?week=missing&source=dashboard&c
 
   const { container } = await mountPanel({ initialEntry, weeks: THREE_WEEKS });
 
-  expect(selectedWeek(container)?.textContent).toContain(tr("weekRowTitle", { week: 1 }));
-  expect(container.textContent).toContain(tr("emptyWeekTitle", { week: 1 }));
+  expect(selectedWeek(container)?.textContent).toContain(weekTitle(1));
+  expect(container.textContent).toContain(tr("emptyWeekTitle", { label: weekTitle(1) }));
   expect(locationParams(container).get("week")).toBe("week-1");
   expect(locationParams(container).get("source")).toBe("dashboard");
   expect(locationParams(container).has("check")).toBe(false);
@@ -106,7 +108,7 @@ test.each(["/?source=dashboard&check=legacy", "/?week=missing&source=dashboard&c
 test("網址指定第三週時沿用，重新整理也保留手動選取的週次", async () => {
   vi.spyOn(AiJudgeService, "listSessions").mockResolvedValue([]);
   const { container } = await mountPanel({ initialEntry: "/?week=week-3", weeks: THREE_WEEKS });
-  expect(selectedWeek(container)?.textContent).toContain(tr("weekRowTitle", { week: 3 }));
+  expect(selectedWeek(container)?.textContent).toContain(weekTitle(3));
 
   await act(async () => {
     container.querySelectorAll('[data-guide="ai-judge-sessions"] [role="listitem"] button')[1].click();
@@ -115,7 +117,7 @@ test("網址指定第三週時沿用，重新整理也保留手動選取的週�
   const initialEntry = `/${container.querySelector("[data-test-location]").textContent}`;
   await cleanup();
   const reloaded = await mountPanel({ initialEntry, weeks: THREE_WEEKS });
-  expect(selectedWeek(reloaded.container)?.textContent).toContain(tr("weekRowTitle", { week: 2 }));
+  expect(selectedWeek(reloaded.container)?.textContent).toContain(weekTitle(2));
 });
 
 test("週次延遲載入仍預設第一週；資料刷新保留選取，選取週次移除才回第一週", async () => {
@@ -124,16 +126,16 @@ test("週次延遲載入仍預設第一週；資料刷新保留選取，選取�
   expect(selectedWeek(container)).toBeNull();
 
   await renderWeeks(THREE_WEEKS);
-  expect(selectedWeek(container)?.textContent).toContain(tr("weekRowTitle", { week: 1 }));
+  expect(selectedWeek(container)?.textContent).toContain(weekTitle(1));
   await act(async () => {
     container.querySelectorAll('[data-guide="ai-judge-sessions"] [role="listitem"] button')[2].click();
   });
   await renderWeeks(THREE_WEEKS.map((week) => ({ ...week })));
-  expect(selectedWeek(container)?.textContent).toContain(tr("weekRowTitle", { week: 3 }));
+  expect(selectedWeek(container)?.textContent).toContain(weekTitle(3));
   expect(locationParams(container).get("week")).toBe("week-3");
 
   await renderWeeks(THREE_WEEKS.filter((week) => week.id !== "week-3"));
-  expect(selectedWeek(container)?.textContent).toContain(tr("weekRowTitle", { week: 1 }));
+  expect(selectedWeek(container)?.textContent).toContain(weekTitle(1));
   expect(locationParams(container).get("week")).toBe("week-1");
 });
 
@@ -148,14 +150,39 @@ test("側邊欄依序列出每一週，標出哪幾週已建立檢查", async ()
   const rows = [...container.querySelectorAll('[data-guide="ai-judge-sessions"] [role="listitem"]')];
 
   expect(rows).toHaveLength(2);
-  expect(rows[0].textContent).toContain(tr("weekRowTitle", { week: 1 }));
+  expect(rows[0].textContent).toContain("第 1 週");
   expect(rows[0].textContent).toContain(tr("weekHasCheck"));
   expect(rows[1].textContent).toContain(tr("weekNoTopic"));
   expect(rows[1].textContent).toContain(tr("weekNoCheck"));
   // 沒有檢查的週次沒有「⋮」選單
   expect(rows[1].querySelector('[aria-haspopup="menu"]')).toBeNull();
   // 網址指定第 2 週，而第 2 週還沒有檢查：顯示建立按鈕，不會自動建立
-  expect(container.textContent).toContain(tr("emptyWeekTitle", { week: 2 }));
+  expect(container.textContent).toContain(tr("emptyWeekTitle", { label: "第 2 週" }));
+  expect(tr("emptyWeekTitle", { label: "第 2 週" })).toBe("第 2 週還沒有檢查");
+});
+
+test("一週上兩次的班級：側邊欄依上課先後列出每一次上課，名稱帶星期", async () => {
+  vi.spyOn(AiJudgeService, "listSessions").mockResolvedValue([]);
+  vi.spyOn(AiJudgeService, "listFiles").mockResolvedValue([]);
+  vi.spyOn(AiJudgeService, "listSessionMessages").mockResolvedValue([]);
+  // 每週二 13:10、週四 09:10；故意不照順序給
+  const meeting = (id, week, date, weekday, start) => ({
+    id, week_number: week, session_date: date, weekday, start_time: start, label_detail: "weekday", title: "",
+  });
+  const weeks = [
+    meeting("w2-tue", 2, "2026-09-15", 1, "13:10:00"),
+    meeting("w1-thu", 1, "2026-09-10", 3, "09:10:00"),
+    meeting("w1-tue", 1, "2026-09-08", 1, "13:10:00"),
+  ];
+
+  const { container } = await mountPanel({ initialEntry: "/?week=w1-thu", weeks });
+  const rows = [...container.querySelectorAll('[data-guide="ai-judge-sessions"] [role="listitem"]')];
+
+  expect(rows.map((row) => row.textContent.includes("第 1 週 · 週二"))).toEqual([true, false, false]);
+  expect(rows[1].textContent).toContain("第 1 週 · 週四");
+  expect(rows[2].textContent).toContain("第 2 週 · 週二");
+  // 選到的是週四那一次：空狀態說的也是那一次，不是整個第 1 週
+  expect(container.textContent).toContain("第 1 週 · 週四還沒有檢查");
 });
 
 test("週次的「⋮」用共用動作選單：焦點落第一項，刪除放最後並隔開，Esc 把焦點還給「⋮」", async () => {
@@ -277,7 +304,7 @@ test("在導師核查換週次時停在導師核查，不會跳回任務設定",
   });
   expect(reviewTab().getAttribute("aria-pressed")).toBe("true");
   expect(container.querySelector('[data-guide="ai-judge-review"]')).toBeTruthy();
-  expect(selectedWeek(container)?.textContent).toContain(tr("weekRowTitle", { week: 1 }));
+  expect(selectedWeek(container)?.textContent).toContain(weekTitle(1));
   expect(locationParams(container).get("week")).toBe("week-1");
 });
 
@@ -301,14 +328,14 @@ describe("工作區寬不到並排門檻（窄版）", () => {
 
     const { container } = await mountPanel({ initialEntry: "/?week=week-2", weeks: THREE_WEEKS });
     expect(container.querySelector('[data-guide="ai-judge-sessions"] [role="list"]')).toBeNull();
-    expect(switcher(container).textContent).toContain(tr("weekRowTitle", { week: 2 }));
+    expect(switcher(container).textContent).toContain(weekTitle(2));
     expect(switcher(container).textContent).toContain(tr("weekHasCheck"));
     // 這週有檢查：⋮ 跟清單列同一顆
     expect(container.querySelector('[data-guide="ai-judge-sessions"] [aria-haspopup="menu"]')).toBeTruthy();
 
     await act(async () => { stepButton(container, "nextWeek").click(); });
     expect(locationParams(container).get("week")).toBe("week-3");
-    expect(switcher(container).textContent).toContain(tr("weekRowTitle", { week: 3 }));
+    expect(switcher(container).textContent).toContain(weekTitle(3));
     expect(stepButton(container, "nextWeek").disabled).toBe(true);
     expect(container.querySelector('[data-guide="ai-judge-sessions"] [aria-haspopup="menu"]')).toBeNull();
 

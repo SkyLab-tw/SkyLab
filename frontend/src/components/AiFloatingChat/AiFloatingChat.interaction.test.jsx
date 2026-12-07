@@ -5,11 +5,13 @@ import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import AiFloatingChat from "./AiFloatingChat";
 import { LayoutContext } from "../../layout/layoutContext";
-import { AiAssistantService } from "../../services/aiAssistant";
+import { AiAssistantService, MAX_ASSISTANT_QUESTION_CHARS } from "../../services/aiAssistant";
 import { AiTemplateRecommendationApi } from "../../services/aiTemplateRecommendation";
 import { executeGuideCommand, listGuideSteps, requestGuideOnArrival } from "../UserGuide/guideCommands";
 import { getRouteGuide, USER_GUIDE_START_EVENT } from "../UserGuide/routeGuides";
 import translations from "../../locales/zh-TW/components.json";
+import enTranslations from "../../locales/en/components.json";
+import jaTranslations from "../../locales/ja/components.json";
 
 const i18n = vi.hoisted(() => ({ language: "zh-TW" }));
 
@@ -505,6 +507,62 @@ describe("配置規劃", () => {
     await send("什麼是 LXC");
     await click("模擬申請送出成功");
     expect(host.textContent).not.toContain(translate("AiFloatingChat.requestSubmitted"));
+  });
+});
+
+describe("一次最多問 100 個字", () => {
+  const textarea = () => host.querySelector("textarea");
+  const count = () => host.querySelector('[class*="composerCount"]');
+
+  async function type(text, { composing = false } = {}) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(textarea(), text);
+      const event = new Event("input", { bubbles: true });
+      if (composing) Object.defineProperty(event, "isComposing", { value: true });
+      textarea().dispatchEvent(event);
+    });
+  }
+
+  test("輸入框擋在 100 個字，送出鈕旁邊顯示已經打了幾個字", async () => {
+    expect(MAX_ASSISTANT_QUESTION_CHARS).toBe(100);
+    expect(textarea().maxLength).toBe(100);
+    expect(count().textContent).toBe("0/100");
+    await type("帶我去防火牆");
+    expect(count().textContent).toBe("6/100");
+    expect(count().className).not.toContain("composerCountFull");
+    // 螢幕閱讀器在輸入框上唸得到上限
+    const hint = document.getElementById(textarea().getAttribute("aria-describedby"));
+    expect(hint.textContent).toBe("最多 100 個字");
+  });
+
+  test("繞過輸入框限制進來的長字串（語音輸入、擴充功能直接改值）一樣裁到上限，送出的就是畫面上那一句", async () => {
+    await type("問".repeat(150));
+    expect(textarea().value).toBe("問".repeat(100));
+    expect(count().textContent).toBe("100/100");
+    expect(count().className).toContain("composerCountFull");
+    await act(async () => host.querySelector(`button[aria-label="${translate("AiFloatingChat.sendMessageAriaLabel")}"]`).click());
+    await settle();
+    expect(lastRequest().messages).toEqual([{ role: "user", content: "問".repeat(100) }]);
+    expect(count().textContent).toBe("0/100");
+  });
+
+  test("注音還在選字時不裁（改值會打斷輸入法），選完字才裁", async () => {
+    await type("問".repeat(104), { composing: true });
+    expect(textarea().value).toHaveLength(104);
+    await act(async () => textarea().dispatchEvent(new Event("compositionend", { bubbles: true })));
+    expect(textarea().value).toBe("問".repeat(100));
+  });
+
+  test("替使用者送出的固定句子（建議問題、晶片），三個語系都放得進上限", () => {
+    const FIXED = /^AiFloatingChat\.(page\w+Suggestion\d+|pageGuideQuestion|planRequestMessage|checkRequestProgress|choiceSkipButton)$/;
+    for (const [locale, strings] of Object.entries({ "zh-TW": translations, en: enTranslations, ja: jaTranslations })) {
+      const sentences = Object.entries(strings).filter(([key]) => FIXED.test(key));
+      // 17 組頁面各 3 句建議問題，加上 4 句固定的話
+      expect(sentences.length, locale).toBe(55);
+      for (const [key, text] of sentences) {
+        expect(text.length, `${locale} ${key}`).toBeLessThanOrEqual(MAX_ASSISTANT_QUESTION_CHARS);
+      }
+    }
   });
 });
 

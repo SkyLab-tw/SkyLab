@@ -14,11 +14,11 @@ export function localDateIso(date) {
 
 /**
  * 目前實際生效的到期（YYYY-MM-DD）：到期日（expiry_date，TTL）與核准使用時段迄
- * （window_end_at）取較早者，跟後端 spec_change_service._effective_expiry 同一套規則。
+ * （window_end_at）取較早者，跟後端 expiry_service.effective_expiry 同一套規則。
  * 自己申請的機器通常沒有 expiry_date，讓它過期的是 window_end_at，延期按鈕也要讓這種機器看到。
  * 時段迄是時間戳，日期依本地時區拆：台灣的「11/08 03:00」在 UTC 還是 11/07，若用 UTC 日期，
  * 生命週期卡會寫 11/07、總覽卻寫 11/08 03:00（2026-11-06 ntub 實測）。
- * 兩者都沒有＝不限期，回 null。
+ * 兩者都沒有＝無期限，回 null。
  */
 export function effectiveExpiryIso(resource) {
   const candidates = [];

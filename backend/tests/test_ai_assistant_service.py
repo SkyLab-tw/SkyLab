@@ -22,7 +22,11 @@ from app.ai.assistant.catalog import can_access, get_routes_for_user
 from app.ai.assistant.flows import all_flows
 from app.ai.assistant.guard import GUARD_PROMPT, guard_document
 from app.ai.assistant.knowledge import related_targets, render_page_guide
-from app.ai.assistant.schemas import AssistantChatRequest, AssistantMessage
+from app.ai.assistant.schemas import (
+    MAX_USER_MESSAGE_CHARS,
+    AssistantChatRequest,
+    AssistantMessage,
+)
 from app.ai.assistant.surfaces import (
     all_surfaces,
     find_surface,
@@ -1308,17 +1312,25 @@ def test_history_skips_blank_messages() -> None:
 
 
 def test_history_keeps_only_the_most_recent_text() -> None:
-    old = "舊" * 3999
+    # 使用者的話一則最多 100 字，長的是助手的回覆
     turns = [
-        ("user" if index % 2 == 0 else "assistant", f"{index}{old}")
-        for index in range(6)
+        (
+            ("user", f"{index}{'問' * 99}")
+            if index % 2 == 0
+            else ("assistant", f"{index}{'舊' * 3899}")
+        )
+        for index in range(10)
     ]
     history = service._history(_messages(*turns, ("user", "最新的問題")))
-    # 16000 字的額度裝得下最新一則加往前三則（各 4000 字）；其中最舊的那則是助手
-    # 的話，開頭不能是助手，所以再丟掉一則
+    # 16000 字的額度裝得下最新一則加往前七則（助手的各 3900 字、使用者的各 100 字）；
+    # 其中最舊的那則是助手的話，開頭不能是助手，所以再丟掉一則
     assert [(item["role"], item["content"][:1]) for item in history] == [
         ("user", "4"),
         ("assistant", "5"),
+        ("user", "6"),
+        ("assistant", "7"),
+        ("user", "8"),
+        ("assistant", "9"),
         ("user", "最"),
     ]
     assert history[-1] == {"role": "user", "content": "最新的問題"}
@@ -1356,6 +1368,58 @@ async def test_the_model_sees_the_cleaned_up_history(use_model: Any) -> None:
         {"role": "assistant", "content": "要做什麼？\n\n（已附上流程）"},
         {"role": "user", "content": "架網站"},
     ]
+
+
+# ------------------------------------------------------------ 使用者訊息的長度
+
+
+def test_a_user_message_holds_at_most_100_characters() -> None:
+    from pydantic import ValidationError
+
+    assert MAX_USER_MESSAGE_CHARS == 100
+    AssistantMessage(role="user", content="問" * 100)
+    with pytest.raises(ValidationError, match="at most 100 characters"):
+        AssistantMessage(role="user", content="問" * 101)
+    # 上限只管使用者打的字；前端帶回來的助手回覆照舊收到 4000 字
+    AssistantMessage(role="assistant", content="答" * 4000)
+    with pytest.raises(ValidationError):
+        AssistantMessage(role="assistant", content="答" * 4001)
+
+
+def test_an_over_long_user_message_rejects_the_whole_request() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        _request("問" * 101)
+    # 前文裡的使用者訊息也算，不是只看最後一則
+    with pytest.raises(ValidationError):
+        _request("問" * 101, "回答", "再問一次")
+
+
+async def test_messages_left_unanswered_are_counted_one_by_one_and_asked_together(
+    use_model: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """上一輪失敗時，沒得到回覆的那一句與這一句會各自送來。
+
+    上限算的是使用者打的每一則，所以併起來超過 100 字也收；送給模型與回答檢查的，
+    則是併起來的那一段——只看最後一句「再試一次」，看不出在問什麼。
+    """
+    seen = _guard(monkeypatch, _ALLOW)
+    model = use_model(say("到「我的申請」按「新增申請」。"))
+    unanswered = "我要申請一台機器" + "，要有 GPU" * 13
+    assert 90 < len(unanswered) <= 100
+    request = AssistantChatRequest(
+        messages=[
+            {"role": "user", "content": unanswered},
+            {"role": "user", "content": "再試一次"},
+        ]
+    )
+    await service.chat(request, _user())
+
+    asked = f"{unanswered}\n\n再試一次"
+    assert model.messages(0)[1:] == [{"role": "user", "content": asked}]
+    (check,) = seen
+    assert check["user_request"] == asked
 
 
 # ------------------------------------------------------------ 權限與畫面
@@ -1407,8 +1471,55 @@ def test_a_student_turn_contains_no_staff_or_admin_pages_or_flows() -> None:
     assert "courses" in _enum(turn, "read_help", "page_ids")
 
 
+def test_a_teacher_taking_a_course_turn_contains_the_course_pages() -> None:
+    """老師也在別人班上修課時，助手認得課程頁，教學的頁面照樣都在。"""
+    turn = service._build_turn(_request("嗨"), _user(UserRole.teacher), enrolled=True)
+    for learner_page in ("courses", "course", "course-week"):
+        assert learner_page in _enum(turn, "read_help", "page_ids")
+    assert "- courses｜" in turn.system_prompt
+    assert any(route.path == "/courses" for route in turn.routes)
+    assert "- class-setup｜" in turn.system_prompt
+    for surface in all_surfaces():
+        if surface.access == "admin":
+            assert f"- {surface.id}｜" not in turn.system_prompt
+
+
+async def test_chat_offers_the_course_pages_to_a_teacher_on_a_roster(
+    use_model: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = use_model(say("在課程頁。"))
+    asked: list[tuple[Any, Any]] = []
+
+    def has_student_classes(session: Any, *, user_id: Any) -> bool:
+        asked.append((session, user_id))
+        return True
+
+    monkeypatch.setattr(
+        service.course_service, "has_student_classes", has_student_classes
+    )
+    db, teacher = object(), _user(UserRole.teacher)
+    await service.chat(_request("我修的課在哪"), teacher, db)
+
+    assert asked == [(db, teacher.id)]
+    assert "- courses｜" in model.messages(0)[0]["content"]
+
+
+def test_enrolment_is_only_looked_up_for_teachers_with_a_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """學生與管理員本來就看得到課程頁，不必查；離線測試與實測腳本沒有資料庫。"""
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> bool:
+        raise AssertionError("不該查名單")
+
+    monkeypatch.setattr(service.course_service, "has_student_classes", forbidden)
+    assert service.teacher_takes_courses(object(), _user(UserRole.student)) is False
+    assert service.teacher_takes_courses(object(), _user(UserRole.admin)) is False
+    assert service.teacher_takes_courses(None, _user(UserRole.teacher)) is False
+
+
 def test_a_teacher_turn_contains_no_learner_or_admin_pages() -> None:
-    """學生的課程頁老師進不去（前端會導回首頁），助手也不能帶老師過去。"""
+    """沒修課的老師側欄沒有課程頁，助手也不帶他過去。"""
     turn = _assert_turn_only_exposes_what_the_role_may_see(UserRole.teacher)
     assert "身分：教師" in turn.system_prompt
     for learner_page in ("courses", "course", "course-week"):

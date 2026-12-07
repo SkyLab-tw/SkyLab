@@ -7,7 +7,7 @@ My Requests is where you ask for a personal VM or container and follow every req
 Every signed-in user. The form differs slightly by role:
 
 - **Students** always submit a scheduled request with a start and end time, and every request is reviewed by an administrator.
-- **Teachers and administrators** also choose a **Request Mode**: **Scheduled Mode** (reviewed like a student's) or **Immediate Mode**, which is approved automatically and starts creating the machine right after you submit. They also see VM templates and container templates in the operating system list, and the VMID of created machines.
+- **Teachers and administrators** also choose a **Request Mode**: **Scheduled Mode** (reviewed like a student's) or **Immediate Mode**, which is approved automatically and starts creating the machine right after you submit. In either mode they can tick **No end date** to request a machine without an end time. They also see VM templates and container templates in the operating system list, and the VMID of created machines.
 - Only administrators see the **View error log** icon on failed requests.
 
 Class and course machines are assigned by your teacher; you do not request them here.
@@ -16,7 +16,7 @@ Class and course machines are assigned by your teacher; you do not request them 
 
 - Check your remaining quota on [My Resources](/manual/my-resources). The form will not let you ask for more than what is left, and the number of machines includes requests still waiting for review. Administrators have no quota.
 - Have a short reason ready (at least 10 characters) that tells the reviewer what the machine is for.
-- If you are unsure what to ask for, open the AI assistant at the bottom right and describe your goal. It can fill the form for you; you still review every field and enter the username and password yourself.
+- If you are unsure what to ask for, open the AI assistant at the bottom right and describe your goal (up to 100 characters per message). It can fill the form for you; you still review every field and enter the username and password yourself.
 
 ## Step by step
 
@@ -82,6 +82,8 @@ The **GPU Acceleration** section appears only for a VM whose operating system is
 2. Or use the availability calendar below the fields: it marks days as **Available**, **Limited slots** or **Full** for the specs you chose. Click a date to pick a single day, then click another date to extend the range.
 3. If the calendar cannot load, you can still type the times in the fields.
 
+Teachers and administrators can also tick **No end date** in **Scheduled Mode**: enter only a **Start Time**, and the **End Time** field and the availability calendar are hidden. The request is still reviewed by an administrator. Once approved it holds its resources from the start time onward (and, when it needs a GPU, that GPU stays counted as reserved), so tick it only for a machine that really has to run long term.
+
 Teachers and administrators in **Immediate Mode** see **Immediate Mode Settings** instead: no start time, and either **No end date** or an **End Time**.
 
 ![Set the rental period (numbers match the steps above)](/manual-shots/en/my-requests/s06.webp)
@@ -131,13 +133,13 @@ If the status is **Machine Error**, the machine was created but something went w
 
 ### Apply or cancel a spec change
 
-When you have spec change or expiry extension requests, a second table, **Spec Change Requests**, lists them with **Machine**, **Change** (for example "CPU 2 → 4 cores" or "Expiry … → …"), **Reason**, **Requested**, **Applied at**, **Status** and **Actions**.
+When you have spec change or expiry extension requests, a second table, **Spec Change Requests**, lists them with **Machine**, **Change** (for example "CPU 2 → 4 cores" or "Expiry … → …"; a teacher's request to remove the expiry reads "Expiry … → unlimited"), **Reason**, **Requested**, **Applied at**, **Status** and **Actions**.
 
 1. When a spec change shows **Approved · Ready to Apply**, click **Apply** and confirm **Shut down and apply**. A running VM shuts down, gets the new specs and starts again (about 1–3 minutes); container CPU and memory change live.
 2. If it shows **Apply Failed** or **Apply Interrupted**, hover over the icon to read why, then click **Apply Again**.
 3. Click **Cancel** to withdraw a request that is pending or approved but not applied yet.
 
-An approved expiry extension takes effect immediately and shows **Applied**. If the machine was deleted, its open request is cancelled automatically (the info icon says so).
+An approved expiry extension, or an approved change to no expiry, takes effect immediately and shows **Applied**. If the machine was deleted, its open request is cancelled automatically (the info icon says so).
 
 ![Apply or cancel a spec change (numbers match the steps above)](/manual-shots/en/my-requests/s11.webp)
 
@@ -154,15 +156,16 @@ An approved expiry extension takes effect immediately and shows **Applied**. If 
 | **Memory (RAM)** | Memory in GB | 0.5–32 GB in 0.5 GB steps, capped by remaining quota |
 | **Disk Space** | Disk in GB | Container from 8 GB, VM from 20 GB (or the template's own size), up to 500 GB, capped by remaining quota |
 | **Select GPU** / **vGPU Profile** | GPU for the period | Only when the operating system or template requires a GPU |
-| **Start Time** / **End Time** | Rental period | Required in Scheduled Mode; within the next three months; end after start |
-| **No end date** | Immediate request without an end | Immediate Mode only |
+| **Start Time** / **End Time** | Rental period | Required in Scheduled Mode; within the next three months; end after start. With **No end date** ticked there is no end time to enter |
+| **No end date** | Request without an end time | Teachers and administrators only; available in both Scheduled Mode and Immediate Mode. A scheduled request is still reviewed |
 | **Reason for Request** | Purpose for the reviewer | Required; at least 10 characters |
 
 ## Limits and behaviour to know
 
 - Scheduled requests are always reviewed by an administrator. Teachers' and administrators' Immediate Mode requests are approved automatically and created at once.
 - When an approved request's start time arrives, the platform creates the machine and starts it; on My Resources it appears first as a **Scheduling** / **Provisioning** row.
-- When the end time passes, the machine is shut down and cannot be started again, but it is not deleted. To keep using it, request an extension on the machine's detail page (**Advanced Settings › Lifecycle**) or submit a new request.
+- When the end time passes, the machine is shut down and cannot be started again, but it is not deleted. To keep using it, request an extension on the machine's detail page (**Advanced Settings › Lifecycle**) or submit a new request; teachers can also ask there to change the machine to no expiry.
+- A request with no end date shows its **Reserved Period** as the start time followed by "~ No end date". Such a machine is not shut down for reaching the end of a period; to take it back later, an administrator adjusts the expiry date on the machine's detail page.
 - A request still pending, or approved but never created, when its period ends becomes **Expired**.
 - Requests whose machine was deleted or converted to a template are no longer listed.
 - You can submit at most 20 requests per minute.

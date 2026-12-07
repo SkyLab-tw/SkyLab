@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, cast
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from app.exceptions import NotFoundError
 from app.infrastructure.proxmox.operations import ResourceType
@@ -254,13 +254,21 @@ def plan_one_way(
     ]
 
 
-def apply_class_topology(session: Session, *, class_id: uuid.UUID) -> list[str]:
+def apply_class_topology(
+    session: Session,
+    *,
+    class_id: uuid.UUID,
+    enrollment_ids: set[uuid.UUID] | None = None,
+) -> list[str]:
     """把版本的機器互通策略實體化成每位學生自己那組機器上的規則。
 
     explicit：只開老師畫的連線，沒畫就完全隔離。
     segment：共用邏輯網段的機器全協定全埠互通（舊行為）。
 
     不同學生的機器之間靠各自的 policy_in=DROP 隔離，這裡不會跨學生開通。
+
+    ``enrollment_ids`` 給了就只處理這幾列名單（中途加入的學生建好機器時用），
+    同學的機器與服務發布都不會碰；``None`` 處理全班，空集合代表一個人都不處理。
     """
     nodes = {
         row.id: row
@@ -285,9 +293,14 @@ def apply_class_topology(session: Session, *, class_id: uuid.UUID) -> list[str]:
         else []
     )
     peer_policy = peer_policy_for_version(session, version_id)
-    enrollments = session.exec(
-        select(TeachingClassStudent).where(TeachingClassStudent.class_id == class_id)
-    ).all()
+    enrollment_query = select(TeachingClassStudent).where(
+        TeachingClassStudent.class_id == class_id
+    )
+    if enrollment_ids is not None:
+        enrollment_query = enrollment_query.where(
+            col(TeachingClassStudent.id).in_(enrollment_ids)
+        )
+    enrollments = session.exec(enrollment_query).all()
     errors: list[str] = []
     planned: list[PlannedRule] = []
     scope_vmids: set[int] = set()

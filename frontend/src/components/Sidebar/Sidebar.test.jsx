@@ -5,6 +5,8 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import Sidebar from "./Sidebar";
 import { setLanguage } from "../../i18n";
+import { withQueryClient } from "../../queries/testing";
+import { CoursesService } from "../../services/courses";
 
 const logout = vi.fn();
 const confirmLeave = vi.fn();
@@ -27,6 +29,7 @@ vi.mock("react-i18next", async (importOriginal) => ({
 
 let host;
 let root;
+let listClasses;
 
 function CurrentLocation() {
   return <output>{useLocation().pathname}</output>;
@@ -34,7 +37,14 @@ function CurrentLocation() {
 
 async function renderAt(path) {
   await act(async () => {
-    root.render(<MemoryRouter key={path} initialEntries={[path]}><Sidebar collapsed={false} mobileOpen={false} /><CurrentLocation /></MemoryRouter>);
+    root.render(withQueryClient(
+      <MemoryRouter key={path} initialEntries={[path]}><Sidebar collapsed={false} mobileOpen={false} /><CurrentLocation /></MemoryRouter>,
+    ));
+  });
+  /* 老師有沒有修課是查回來的：等 TanStack Query 的通知（走 setTimeout(0)）再看畫面 */
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
   });
 }
 
@@ -42,6 +52,7 @@ const buttons = (label) => host.querySelectorAll(`button[aria-label="Sidebar.${l
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  listClasses = vi.spyOn(CoursesService, "listClasses").mockResolvedValue([]);
   auth.user = { id: "u1", email: "a@example.com", full_name: "A", role: "student" };
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   host = document.createElement("div");
@@ -107,6 +118,25 @@ test("老師使用班級管理入口", async () => {
   expect(buttons("itemClassManagement")).toHaveLength(1);
 });
 
+/* 老師可以當別的老師班上的學生：有修課時才多一個課程入口，自己的班級管理照樣在 */
+test("有修課的老師也看得到課程入口", async () => {
+  auth.user = { ...auth.user, role: "teacher" };
+  listClasses.mockResolvedValue([{ id: "c1", title: "Linux 研習" }]);
+  confirmLeave.mockResolvedValue(true);
+  await renderAt("/dashboard");
+  expect(buttons("topCourses")).toHaveLength(1);
+  expect(buttons("itemClassManagement")).toHaveLength(1);
+  await act(async () => buttons("topCourses")[0].click());
+  expect(host.querySelector("output").textContent).toBe("/courses");
+});
+
+test("學生與管理員本來就有課程入口，不必查有沒有修課", async () => {
+  await renderAt("/dashboard");
+  auth.user = { ...auth.user, role: "admin" };
+  await renderAt("/dashboard");
+  expect(listClasses).not.toHaveBeenCalled();
+});
+
 async function pressEscape() {
   await act(async () => {
     document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
@@ -143,4 +173,53 @@ test("語言選單用共用單選清單：目前的語言打勾，選了就切�
   expect(setLanguage).toHaveBeenCalledWith("en");
   expect(document.activeElement).toBe(langBtn);
   expect(langBtn.getAttribute("aria-expanded")).toBe("false");
+});
+
+/* 回報問題原本只在帳號設定「關於」分頁，使用者找不到：側欄底部每個角色、每一頁都有 */
+test.each(["student", "teacher", "admin"])("%s 的側欄有回報問題入口，按了開對話框、不換頁", async (role) => {
+  auth.user = { ...auth.user, role };
+  await renderAt("/my-resources");
+  expect(buttons("reportProblem")).toHaveLength(1);
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+  await act(async () => buttons("reportProblem")[0].click());
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog.textContent).toContain("FeedbackDialog.title");
+  expect(dialog.querySelector("textarea")).not.toBeNull();
+  /* 使用者留在出問題的那一頁，不必先確認離開 */
+  expect(host.querySelector("output").textContent).toBe("/my-resources");
+  expect(confirmLeave).not.toHaveBeenCalled();
+});
+
+test("管理員設定的核心側欄也留著回報問題入口", async () => {
+  auth.user = { ...auth.user, role: "admin" };
+  await renderAt("/admin");
+  expect(buttons("reportProblem")).toHaveLength(1);
+});
+
+test("手機：按回報問題先收起側欄抽屜再開對話框", async () => {
+  const onClose = vi.fn();
+  await act(async () => {
+    root.render(withQueryClient(
+      <MemoryRouter initialEntries={["/dashboard"]}><Sidebar collapsed={false} mobileOpen onClose={onClose} /></MemoryRouter>,
+    ));
+  });
+
+  await act(async () => buttons("reportProblem")[0].click());
+
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+});
+
+test("側欄收合時回報問題只剩圖示，名稱放在提示", async () => {
+  await act(async () => {
+    root.render(withQueryClient(
+      <MemoryRouter initialEntries={["/dashboard"]}><Sidebar collapsed mobileOpen={false} /></MemoryRouter>,
+    ));
+  });
+
+  const [button] = buttons("reportProblem");
+  expect(button.getAttribute("title")).toBe("Sidebar.reportProblem");
+  expect(button.textContent).not.toContain("Sidebar.reportProblem");
 });

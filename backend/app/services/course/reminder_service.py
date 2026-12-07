@@ -12,12 +12,14 @@ from app.core.i18n import t
 from app.models import (
     Resource,
     TeachingClass,
+    TeachingClassScheduleSlot,
     TeachingClassStudent,
     TeachingClassWeek,
     VMRequest,
     VMRequestStatus,
 )
 from app.schemas.course import CourseReminderStudent
+from app.services.course import course_service
 
 _TAIPEI = ZoneInfo("Asia/Taipei")
 
@@ -128,8 +130,13 @@ def list_student_reminders(
         )
 
     task_rows = session.exec(
-        select(TeachingClassWeek, TeachingClass)
+        select(TeachingClassWeek, TeachingClass, TeachingClassScheduleSlot)
         .join(TeachingClass, TeachingClassWeek.class_id == TeachingClass.id)
+        # 每次上課的時間看它自己的時段：一週可以上好幾次、各次時間不同
+        .join(
+            TeachingClassScheduleSlot,
+            TeachingClassWeek.slot_id == TeachingClassScheduleSlot.id,
+        )
         .join(
             TeachingClassStudent,
             TeachingClassStudent.class_id == TeachingClass.id,
@@ -137,16 +144,16 @@ def list_student_reminders(
         .where(
             TeachingClassStudent.user_id == user_id,
             TeachingClassStudent.status == "active",
-            # 班級第一次可以上課之後，學生端才看得到這門課
-            TeachingClass.first_active_at.is_not(None),
-            TeachingClassWeek.status.in_(["published", "completed"]),
+            # 發布的週次學生就看得到（班級也因此開放給學生），不必等班級上線
+            *course_service.published_week_filters(),
             TeachingClassWeek.session_date >= today,
             TeachingClassWeek.session_date <= today + timedelta(days=2),
-            TeachingClassWeek.title != "",
         )
-        .order_by(TeachingClassWeek.session_date)
+        .order_by(
+            TeachingClassWeek.session_date, TeachingClassScheduleSlot.start_time
+        )
     ).all()
-    for week, teaching_class in task_rows:
+    for week, teaching_class, slot in task_rows:
         label = _date_label(week.session_date, today)
         reminders.append(
             CourseReminderStudent(
@@ -167,7 +174,7 @@ def list_student_reminders(
                 target=f"/dashboard/course/{teaching_class.id}",
                 occurred_at=datetime.combine(
                     week.session_date,
-                    teaching_class.start_time,
+                    slot.start_time,
                     tzinfo=_TAIPEI,
                 ),
             )

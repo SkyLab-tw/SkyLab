@@ -145,6 +145,48 @@ def test_resource_detail_stats_snapshots_spec_and_reset(
     assert accepted.task_id == "task-reset"
 
 
+def test_direct_update_expiry_is_admin_only_and_needs_an_explicit_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """管理員直接改到期日：不經審核；null 才是無期限，漏帶欄位不算。"""
+    from pydantic import ValidationError
+
+    from app.api.deps import AdminUser
+    from app.schemas.resource import DirectExpiryUpdateRequest
+
+    expiry_service = MagicMock()
+    monkeypatch.setattr(details_route, "expiry_service", expiry_service)
+    session = MagicMock()
+
+    assert details_route.direct_update_expiry.__annotations__["current_user"] is AdminUser
+    with pytest.raises(ValidationError):
+        DirectExpiryUpdateRequest()
+
+    assert (
+        details_route.direct_update_expiry(
+            vmid=101,
+            request=DirectExpiryUpdateRequest(expiry_date=None),
+            session=session,
+            current_user=_USER,
+        )
+        is expiry_service.set_by_admin.return_value
+    )
+    expiry_service.set_by_admin.assert_called_once_with(
+        session=session, vmid=101, expiry_date=None, admin=_USER
+    )
+
+    details_route.direct_update_expiry(
+        vmid=101,
+        request=DirectExpiryUpdateRequest(expiry_date="2027-06-30"),
+        session=session,
+        current_user=_USER,
+    )
+    assert (
+        expiry_service.set_by_admin.call_args.kwargs["expiry_date"].isoformat()
+        == "2027-06-30"
+    )
+
+
 # ─── resources ───────────────────────────────────────────────────────────────
 
 
@@ -387,6 +429,20 @@ def test_gpu_options_with_and_without_reservation_window(
     ) == ["gpu-a-windowed"]
     service.apply_reservation_window.assert_called_once_with(
         session, ["gpu-a"], start_at=_NOW, end_at=_NOW
+    )
+
+    # 無期限的申請只有開始時間：照樣要扣之後的預約
+    service.apply_reservation_window.reset_mock()
+    assert gpu_route.list_gpu_options(
+        current_user=_USER,
+        session=session,
+        start_at=_NOW,
+        end_at=None,
+        node=None,
+        open_ended=True,
+    ) == ["gpu-a-windowed"]
+    service.apply_reservation_window.assert_called_once_with(
+        session, ["gpu-a"], start_at=_NOW, end_at=None
     )
 
 

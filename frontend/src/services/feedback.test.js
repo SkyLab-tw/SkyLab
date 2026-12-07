@@ -8,6 +8,9 @@ import {
   FEEDBACK_CATEGORIES,
   FEEDBACK_CONTENT_MAX,
   FEEDBACK_CONTENT_MIN,
+  FEEDBACK_IMAGE_MAX_BYTES,
+  FEEDBACK_IMAGE_TYPES,
+  FEEDBACK_MAX_IMAGES,
   FeedbackService,
   feedbackCategoryMeta,
 } from "./feedback";
@@ -36,7 +39,7 @@ beforeEach(() => {
 });
 
 describe("FeedbackService", () => {
-  test("submit 以 POST 打 /feedback/ 並帶 JSON body", async () => {
+  test("submit 以 POST 打 /feedback/，文字欄位放在 multipart 表單裡", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes(201, { id: "f1", status: "open" }));
 
     const res = await FeedbackService.submit({ category: "bug", content: "按鈕沒反應", app_version: "1.0.0" });
@@ -44,8 +47,41 @@ describe("FeedbackService", () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toContain("/api/v1/feedback/");
     expect(init.method).toBe("POST");
-    expect(JSON.parse(init.body)).toEqual({ category: "bug", content: "按鈕沒反應", app_version: "1.0.0" });
+    expect(init.body).toBeInstanceOf(FormData);
+    expect(Object.fromEntries(init.body)).toEqual({ category: "bug", content: "按鈕沒反應", app_version: "1.0.0" });
+    /* multipart 的 boundary 由瀏覽器自己帶，不能手動設 Content-Type */
+    expect(init.headers["Content-Type"]).toBeUndefined();
     expect(res.id).toBe("f1");
+  });
+
+  test("submit 沒有版本就不帶 app_version，附圖每張一個同名的 images 欄位", async () => {
+    fetchMock.mockResolvedValueOnce(jsonRes(201, { id: "f2", status: "open" }));
+    const first = new File(["a"], "shot.png", { type: "image/png" });
+    const second = new Blob(["bb"], { type: "image/jpeg" });
+
+    await FeedbackService.submit({ category: "other", content: "看圖比較快", images: [first, second] });
+
+    const form = fetchMock.mock.calls[0][1].body;
+    expect(form.has("app_version")).toBe(false);
+    const images = form.getAll("images");
+    expect(images).toHaveLength(2);
+    expect(images[0].name).toBe("shot.png");
+    expect(images[0].type).toBe("image/png");
+    /* 貼上的截圖是沒有檔名的 Blob：補一個，後端的 multipart 解析才會當成檔案 */
+    expect(images[1].name).toBe("image-2");
+    expect(images[1].size).toBe(2);
+  });
+
+  test("attachment 以 GET 取圖片內容，回傳 Blob", async () => {
+    const blob = new Blob(["png"], { type: "image/png" });
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, blob: async () => blob });
+
+    const res = await FeedbackService.attachment("f1", "a1");
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain("/api/v1/feedback/f1/attachments/a1");
+    expect(init.method).toBe("GET");
+    expect(res).toBe(blob);
   });
 
   test("listAll 預設帶 skip/limit，只帶有值的篩選", async () => {
@@ -91,6 +127,12 @@ describe("feedback helpers", () => {
   test("長度限制與後端一致", () => {
     expect(FEEDBACK_CONTENT_MIN).toBe(5);
     expect(FEEDBACK_CONTENT_MAX).toBe(2000);
+  });
+
+  test("附圖上限與後端一致：3 張、每張 5 MB、四種格式", () => {
+    expect(FEEDBACK_MAX_IMAGES).toBe(3);
+    expect(FEEDBACK_IMAGE_MAX_BYTES).toBe(5 * 1024 * 1024);
+    expect([...FEEDBACK_IMAGE_TYPES].sort()).toEqual(["image/gif", "image/jpeg", "image/png", "image/webp"]);
   });
 
   test("類型對照：三種類型各有文案 key 與顏色，未知值退回「其他」", () => {

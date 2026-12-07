@@ -17,6 +17,7 @@ from typing import Any, NamedTuple
 from sqlmodel import Session, select
 
 from app.core.db import engine
+from app.domain.placement.window import open_ended_window_end
 from app.exceptions import ConflictError, NotFoundError, ProxmoxError
 from app.infrastructure.proxmox import (
     get_connection_id_for_node,
@@ -824,14 +825,17 @@ def apply_reservation_window(
     options: list[GPUSummary],
     *,
     start_at: datetime,
-    end_at: datetime,
+    end_at: datetime | None,
 ) -> list[GPUSummary]:
     """把時段內「已核准但尚未開機」的申請預留扣進 GPU 可用量。
 
     已 provision（有 vmid）的申請已經反映在 PVE 的實際使用量裡，不再重複扣。
     used_count 上限用 capacity_count（SR-IOV vGPU 一張卡可切多份），沒有才退回
-    device_count；時段無效（結束早於開始）時原樣回傳。
+    device_count；時段無效（結束早於開始）時原樣回傳。``end_at`` 為 None 表示
+    沒有結束時間（無期限）：從 ``start_at`` 起之後的預約都算重疊。
     """
+    if end_at is None:
+        end_at = open_ended_window_end(start_at)
     if end_at <= start_at:
         return options
 

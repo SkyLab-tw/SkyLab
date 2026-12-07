@@ -1,6 +1,7 @@
 import i18n from "../../../../i18n";
 import { formatMonthDay, formatTime } from "../../../../utils/formatDate";
-import { taipeiDateKey } from "../taipeiDate";
+import { compareMeetings, currentMeeting } from "../../../../utils/classSchedule";
+import { taipeiClock, taipeiDateKey } from "../taipeiDate";
 
 /* 學生課程頁與首頁共用的純邏輯；不含任何畫面，方便單獨測試。開機並等開完的流程在 services/machineLaunch。 */
 
@@ -28,16 +29,13 @@ export function pickCurrentCourse(courses, schedule) {
   return (scheduled.length ? byId.get(String(scheduled[0].id)) : list[0]) ?? null;
 }
 
-/** 本週：上課日期在今天（含，台北日曆日）以前的最後一週；學期還沒開始時取第一週。 */
+/**
+ * 本週：上課日期在今天（含，台北日曆日）以前的最後一次上課；學期還沒開始時取第一次。
+ * 一週上好幾次的課每次上課各是一筆；同一天有兩段時，下一段開始了才換過去（規則在 currentMeeting）。
+ */
 export function pickCurrentWeek(weeks, now = new Date()) {
-  const sorted = [...(weeks ?? [])].sort((left, right) => (
-    String(left.session_date ?? "").localeCompare(String(right.session_date ?? ""))
-    || (left.week_number ?? 0) - (right.week_number ?? 0)
-  ));
-  const todayKey = taipeiDateKey(now);
-  return [...sorted].reverse().find((week) => String(week.session_date ?? "") <= todayKey)
-    ?? sorted[0]
-    ?? null;
+  const sorted = [...(weeks ?? [])].sort(compareMeetings);
+  return currentMeeting(sorted, taipeiDateKey(now), taipeiClock(now));
 }
 
 /** 保留已發布到今天（含，台北日曆日）的任務，排除未來任務，並依發布日期由舊到新排列。 */

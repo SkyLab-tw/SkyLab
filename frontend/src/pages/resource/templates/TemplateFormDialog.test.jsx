@@ -272,6 +272,28 @@ describe("TemplateFormDialog 來源機器清單", () => {
     expect(document.body.textContent).not.toContain(dict["TemplateFormDialog.sourceNoneWarning"]);
   });
 
+  /* 課堂機轉成範本後原機消失、班級少一台，後端也會拒絕。機器掛在自己名下不代表是個人機：
+     老師替自己開的班留的那一套、在別的老師班上當學生分到的那一台，都是課堂機 */
+  test("老師建立範本：課堂機不列入", async () => {
+    mocks.listResources.mockResolvedValue([
+      { vmid: 101, name: "mine", type: "qemu", allocation_scope: "personal" },
+      { vmid: 301, name: "class-set", type: "qemu", allocation_scope: "teaching_class" },
+    ]);
+    await render(undefined);
+
+    expect(sourceOptions()).toEqual(["101"]);
+  });
+
+  test("老師名下只有課堂機：提示沒有可以轉換的機器", async () => {
+    mocks.listResources.mockResolvedValue([
+      { vmid: 301, name: "class-set", type: "qemu", allocation_scope: "teaching_class" },
+    ]);
+    await render(undefined);
+
+    expect(sourceOptions()).toEqual([]);
+    expect(document.body.textContent).toContain(dict["TemplateFormDialog.sourceNoneWarning"]);
+  });
+
   test("管理員建立範本：從全部機器挑", async () => {
     mocks.user = { role: "admin", is_superuser: true };
     mocks.listAllResources.mockResolvedValue([{ vmid: 201, name: "someone", type: "qemu" }]);

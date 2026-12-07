@@ -29,12 +29,18 @@ from app.schemas import (
     SnapshotInfo,
     SnapshotResponse,
 )
+from app.schemas.resource import DirectExpiryUpdateRequest, ResourceExpiryPublic
 from app.schemas.template import (
     ResourceTemplateManual,
     TemplateAttachmentPublic,
 )
 from app.services.network import snapshot_service
-from app.services.resource import backup_service, reset_service, resource_service
+from app.services.resource import (
+    backup_service,
+    expiry_service,
+    reset_service,
+    resource_service,
+)
 from app.services.resource.access import require_resource_management
 from app.services.template import template_service
 
@@ -208,6 +214,22 @@ def direct_update_spec(
     )
 
 
+@router.put("/{vmid}/expiry/direct", response_model=ResourceExpiryPublic)
+def direct_update_expiry(
+    vmid: int,
+    request: DirectExpiryUpdateRequest,
+    session: SessionDep,
+    current_user: AdminUser,
+):
+    """管理員直接改到期日（null＝無期限），不經審核、立刻生效。"""
+    return expiry_service.set_by_admin(
+        session=session,
+        vmid=vmid,
+        expiry_date=request.expiry_date,
+        admin=current_user,
+    )
+
+
 # 路徑不能用 /{vmid}/reset：resources.py 已有同路徑的電源硬重啟端點，
 # 兩者同時註冊會讓 OpenAPI schema 互相覆蓋、其中一個 runtime 打不到。
 @router.post(
@@ -234,6 +256,9 @@ def create_init_snapshot(
     session: SessionDep,
     current_user: InstructorUser,
 ):
+    # 和其他快照寫入一樣要管理權：課堂機只有開這個班的老師（與管理員）能補建。
+    # 帳號是老師不夠——老師可以當別人班上的學生，那台課堂機他只有使用權
+    require_resource_management(session=session, user=current_user, vmid=vmid)
     return reset_service.create_init_snapshot(
         session, vmid=vmid, resource_info=resource_info, user=current_user
     )

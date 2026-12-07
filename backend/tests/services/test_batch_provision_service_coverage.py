@@ -31,6 +31,7 @@ from app.models.batch_provision import (
 )
 from app.repositories import batch_provision as bp_repo
 from app.services.vm import batch_provision_service as svc
+from tests.utils.class_schedule import add_slot
 
 OWNER = uuid.uuid4()
 REVIEWER = uuid.uuid4()
@@ -72,12 +73,11 @@ def _class(
         term="115-1",
         start_date=date(2026, 9, 1),
         end_date=date(2026, 12, 31),
-        weekday=1,
-        start_time=time(13, 10),
-        end_time=time(16, 0),
         status=status,
     )
     db.add(item)
+    db.flush()
+    add_slot(db, item.id, weekday=1, start=time(13, 10), end=time(16, 0))
     db.commit()
     db.refresh(item)
     return item
@@ -159,13 +159,6 @@ def test_submit_rejects_when_not_enough_ips(db: Session, ip_ok: dict[str, int]) 
     ip_ok["available"] = 1
     with pytest.raises(BadRequestError):
         _submit(db)
-
-
-def test_submit_requires_duration_for_recurrence(
-    db: Session, ip_ok: dict[str, int]
-) -> None:
-    with pytest.raises(BadRequestError):
-        _submit(db, recurrence_rule="FREQ=WEEKLY")
 
 
 # ---------------------------------------------------------------------------
@@ -289,6 +282,36 @@ def test_to_public_includes_people_class_and_spec(db: Session) -> None:
     by_user = {task.user_id: task for task in public.tasks}
     assert by_user[student].user_name == "student"
     assert by_user[missing_student].user_email is None
+
+
+def test_to_public_carries_the_weekly_slots_of_the_class(db: Session) -> None:
+    """審核頁要看得到班級每週哪幾段上課、提前多久開機、延後多久關機。"""
+    item = _class(db)
+    item.boot_lead_minutes = 15
+    item.shutdown_grace_minutes = 45
+    db.add(item)
+    add_slot(db, item.id, weekday=3, start=time(9, 10), end=time(12, 0))
+    db.commit()
+    job = _job(db, item.id, users=[uuid.uuid4()])
+
+    public = svc.to_public(db, job)
+
+    assert [
+        (slot.weekday, slot.start_time, slot.end_time)
+        for slot in public.schedule_slots
+    ] == [(1, time(13, 10), time(16, 0)), (3, time(9, 10), time(12, 0))]
+    assert (public.boot_lead_minutes, public.shutdown_grace_minutes) == (15, 45)
+    assert public.schedule_timezone == "Asia/Taipei"
+
+
+def test_to_public_of_a_job_whose_class_is_gone_has_no_schedule(db: Session) -> None:
+    job = _job(db, uuid.uuid4(), users=[uuid.uuid4()])
+
+    public = svc.to_public(db, job)
+
+    assert public.schedule_slots == []
+    assert public.boot_lead_minutes is None
+    assert public.schedule_timezone is None
 
 
 # ---------------------------------------------------------------------------
@@ -489,6 +512,22 @@ def test_process_task_discards_machine_without_resource_row(
     task = _run_one(worker_env)
     assert task.status == BatchProvisionTaskStatus.failed
     assert worker_env["discarded"] == ["resource 300 has no database record"]
+
+
+def test_class_machines_are_built_without_starting_them(
+    worker_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """班級機器建好不開機：什麼時候開由排程器照班級課表決定。"""
+    seen: list[bool] = []
+
+    def provision(**kwargs: Any) -> int:
+        seen.append(kwargs["start"])
+        return 300
+
+    monkeypatch.setattr(svc, "_provision_one", provision)
+    _run_one(worker_env)
+
+    assert seen == [False]
 
 
 def test_process_task_discards_machine_when_class_archived_mid_build(

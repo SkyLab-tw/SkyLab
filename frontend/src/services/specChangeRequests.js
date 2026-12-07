@@ -13,7 +13,11 @@ const SPEC_REQUEST_PAGE_SIZE = 200;
  *   ready | applying | applied | failed | interrupted
  */
 export const SpecChangeRequestsService = {
-  /** 送出規格變更申請（body: { vmid, change_type, reason, requested_cpu?, requested_memory?, requested_disk?, requested_expiry_date? }） */
+  /**
+   * 送出規格變更申請（body: { vmid, change_type, reason, requested_cpu?, requested_memory?,
+   * requested_disk?, requested_expiry_date?, requested_no_expiry? }）。
+   * change_type=expiry 時二選一：requested_expiry_date 延到那天，requested_no_expiry 改成無期限。
+   */
   create(body) {
     return apiPost("/api/v1/spec-change-requests/", body);
   },
@@ -133,11 +137,11 @@ export function specRequestChangeLabel(req, t) {
   if (req?.requested_disk != null) {
     parts.push(t("SpecRequest.changeDisk", { from: req.current_disk ?? "—", to: req.requested_disk }));
   }
-  if (req?.requested_expiry_date != null) {
+  if (req?.requested_expiry_date != null || req?.requested_no_expiry) {
     parts.push(
       t("SpecRequest.changeExpiry", {
         from: req.current_expiry_date ?? t("SpecRequest.expiryUnlimited"),
-        to: req.requested_expiry_date,
+        to: req.requested_no_expiry ? t("SpecRequest.expiryUnlimited") : req.requested_expiry_date,
       }),
     );
   }

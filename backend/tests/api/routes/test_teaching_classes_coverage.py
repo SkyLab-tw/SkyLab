@@ -2,7 +2,7 @@
 
 import io
 import uuid
-from datetime import date, time
+from datetime import date, time, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +24,7 @@ from app.models import (
     Resource,
     TeachingClass,
     TeachingClassMachineNode,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassTaskFile,
@@ -41,14 +42,22 @@ from app.schemas.teaching_class import (
     ClassPatch,
     CourseSelect,
     MachineNodeIn,
+    ScheduleSlotIn,
     StudentAdd,
     WeekIn,
 )
 from app.services.user import roster_csv
 from tests.utils.class_machines import add_student_machine
+from tests.utils.class_schedule import add_slot, any_slot_id
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 ADMIN = SimpleNamespace(id=uuid.uuid4(), is_superuser=True, role="admin")
+
+# 這裡的班級都排在 2026 年 9 月，_stub_services 把「課表已經結束」的檢查換成替身；
+# 要測真的檢查時用這個（載入模組時先留一份）
+REAL_ENSURE_SCHEDULE_NOT_ENDED = (
+    routes.class_lifecycle_service.ensure_schedule_not_ended
+)
 
 
 @pytest.fixture
@@ -80,7 +89,11 @@ def _stub_services(monkeypatch, tmp_path):
         recorder("preview", {"ok": True}),
     )
     lifecycle = routes.class_lifecycle_service
-    monkeypatch.setattr(lifecycle, "validate_schedule", recorder("validate_schedule"))
+    monkeypatch.setattr(
+        lifecycle,
+        "ensure_schedule_not_ended",
+        recorder("ensure_schedule_not_ended"),
+    )
     monkeypatch.setattr(
         lifecycle, "validate_schedule_span", recorder("validate_schedule_span")
     )
@@ -118,14 +131,13 @@ def _class(db: Session, *, status=TeachingClassStatus.planning, **overrides):
         "term": "115-1",
         "start_date": date(2026, 9, 1),
         "end_date": date(2026, 9, 15),
-        "weekday": 1,
-        "start_time": time(13, 10),
-        "end_time": time(16, 0),
         "status": status,
     }
     fields.update(overrides)
     item = TeachingClass(**fields)
     db.add(item)
+    # 每週二 13:10–16:00
+    add_slot(db, item.id, weekday=1, start=time(13, 10), end=time(16, 0))
     db.commit()
     db.refresh(item)
     return item
@@ -162,7 +174,7 @@ def _user(db: Session, email: str, role=UserRole.student) -> User:
 
 
 def _week(db: Session, item, number: int, day: date) -> TeachingClassWeek:
-    week = TeachingClassWeek(class_id=item.id, week_number=number, session_date=day)
+    week = TeachingClassWeek(class_id=item.id, slot_id=any_slot_id(db, item.id), week_number=number, session_date=day)
     db.add(week)
     db.commit()
     db.refresh(week)
@@ -310,15 +322,37 @@ def test_create_class(db: Session, _stub_services) -> None:
         term="115-1",
         start_date=date(2026, 9, 1),
         end_date=date(2026, 9, 15),
-        weekday=1,
-        start_time=time(9, 0),
-        end_time=time(12, 0),
+        # 一週兩次：週二上午、週四下午
+        slots=[
+            ScheduleSlotIn(weekday=1, start_time=time(9, 0), end_time=time(12, 0)),
+            ScheduleSlotIn(weekday=3, start_time=time(14, 0), end_time=time(16, 0)),
+        ],
     )
     data = routes.create_class(body, db, TEACHER)
     assert data["name"] == "Net"
     assert data["code"].startswith("cls-")
     assert data["owner_id"] == TEACHER.id
-    assert "generate_weeks" in _stub_services
+    assert [
+        (slot["weekday"], slot["start_time"]) for slot in data["schedule_slots"]
+    ] == [(1, time(9, 0)), (3, time(14, 0))]
+    # 班級、時段、課次一次建好：9/1–9/15 兩個時段共五次上課
+    assert [
+        (week["week_number"], week["session_date"], week["label_detail"])
+        for week in data["weeks"]
+    ] == [
+        (1, date(2026, 9, 1), "weekday"),
+        (1, date(2026, 9, 3), "weekday"),
+        (2, date(2026, 9, 8), "weekday"),
+        (2, date(2026, 9, 10), "weekday"),
+        (3, date(2026, 9, 15), "weekday"),
+    ]
+    # 存課表時也檢查了結束時間是不是已經過了
+    assert len(_stub_services["ensure_schedule_not_ended"]) == 1
+    # 老師自己那套機器預設就有，但不算進學生名單
+    assert data["instructor_machine"]["user_id"] == TEACHER.id
+    assert data["instructor_machine"]["machines"] == []
+    assert data["students"] == []
+    assert data["member_count"] == 0
 
 
 def test_list_classes_scoped_to_owner_unless_bypass(db: Session) -> None:
@@ -335,13 +369,92 @@ def test_get_class_and_not_found(db: Session) -> None:
         routes.get_class(uuid.uuid4(), db, TEACHER)
 
 
-def test_update_class_locked_and_applied(db: Session) -> None:
+def test_update_class_locked_and_applied(db: Session, _stub_services) -> None:
     locked = _class(db, status=TeachingClassStatus.active)
     with pytest.raises(BadRequestError):
         routes.update_class(locked.id, ClassPatch(name="x"), db, TEACHER)
+    assert "ensure_schedule_not_ended" not in _stub_services
     item = _class(db)
     data = routes.update_class(item.id, ClassPatch(name="Renamed"), db, TEACHER)
     assert data["name"] == "Renamed"
+    # 改課表和建班走同一支存課表，一樣會檢查結束時間
+    assert len(_stub_services["ensure_schedule_not_ended"]) == 1
+
+
+def test_create_and_update_reject_schedules_that_cannot_hold_a_class(
+    db: Session, monkeypatch
+) -> None:
+    """不靠替身，確認建班與改課表真的會擋下排不出課、或已經結束的課表。"""
+    lifecycle = routes.class_lifecycle_service
+    monkeypatch.setattr(
+        lifecycle, "ensure_schedule_not_ended", REAL_ENSURE_SCHEDULE_NOT_ENDED
+    )
+    next_year = date.today().year + 1
+    fields = {"name": "Net", "term": "115-1"}
+    monday = ScheduleSlotIn(weekday=0, start_time=time(9, 0), end_time=time(12, 0))
+    # 期間只有週六～週日、每週一上課：一次課都排不進去
+    saturday = date(next_year, 1, 1)
+    while saturday.weekday() != 5:
+        saturday += timedelta(days=1)
+    sunday = saturday + timedelta(days=1)
+    with pytest.raises(BadRequestError) as no_session:
+        routes.create_class(
+            ClassCreate(
+                start_date=saturday, end_date=sunday, slots=[monday], **fields
+            ),
+            db,
+            TEACHER,
+        )
+    assert "沒有任何上課日" in str(no_session.value)
+    # 請求失敗時 get_db 不 commit：這裡照樣把沒送出的交易收掉
+    db.rollback()
+    # 結束時間已經過了
+    with pytest.raises(BadRequestError) as ended:
+        routes.create_class(
+            ClassCreate(
+                start_date=date(2025, 3, 3),
+                end_date=date(2025, 3, 7),
+                slots=[monday],
+                **fields,
+            ),
+            db,
+            TEACHER,
+        )
+    assert "結束時間已經過了" in str(ended.value)
+    db.rollback()
+    assert db.exec(select(TeachingClass)).all() == []
+    assert db.exec(select(TeachingClassScheduleSlot)).all() == []
+
+    # 準備中的班級改課表：每週六上課、期間是明年的一個週末
+    item = TeachingClass(
+        owner_id=TEACHER.id,
+        name="Linux",
+        code=f"cls-{uuid.uuid4().hex[:8]}",
+        term="115-1",
+        start_date=saturday,
+        end_date=sunday,
+    )
+    db.add(item)
+    add_slot(db, item.id, weekday=5, start=time(9, 0), end=time(12, 0))
+    db.commit()
+    with pytest.raises(BadRequestError):
+        # 改成每週一上課：期間內就沒有上課日了
+        routes.update_class(item.id, ClassPatch(slots=[monday]), db, TEACHER)
+    db.rollback()
+    with pytest.raises(BadRequestError):
+        routes.update_class(
+            item.id,
+            # 2025-03-01 是週六：期間內有上課日，只是整段都過去了
+            ClassPatch(start_date=date(2025, 3, 1), end_date=date(2025, 3, 7)),
+            db,
+            TEACHER,
+        )
+    db.rollback()
+    db.refresh(item)
+    assert (item.start_date, item.end_date) == (saturday, sunday)
+    assert [row.weekday for row in db.exec(select(TeachingClassScheduleSlot)).all()] == [
+        5
+    ]
 
 
 # --- extend / archive / reclaim --------------------------------------------
@@ -394,23 +507,53 @@ def test_reclaim_requires_archived(db: Session) -> None:
 
 
 def test_add_students_branches(db: Session) -> None:
-    locked = _class(db, status=TeachingClassStatus.active)
+    locked = _class(db, status=TeachingClassStatus.pending_review)
     with pytest.raises(BadRequestError):
         routes.add_students(locked.id, StudentAdd(emails=[]), db, TEACHER)
 
     item = _class(db)
     _user(db, "stu1@x.edu")
-    _user(db, "tea@x.edu", role=UserRole.teacher)
+    _user(db, "adm@x.edu", role=UserRole.admin)
     result = routes.add_students(
         item.id,
-        StudentAdd(emails=[" STU1@x.edu ", "stu1@x.edu", "missing@x.edu", "tea@x.edu"]),
+        StudentAdd(emails=[" STU1@x.edu ", "stu1@x.edu", "missing@x.edu", "adm@x.edu"]),
         db,
         TEACHER,
     )
     assert result["added"] == 1
     assert result["not_found"] == ["missing@x.edu"]
-    assert result["invalid_role"] == ["tea@x.edu"]
+    assert result["invalid_role"] == ["adm@x.edu"]
     assert result["class"]["member_count"] == 1
+
+
+def test_add_students_accepts_another_teacher(db: Session) -> None:
+    """老師可以當別的老師班上的學生（例如教師研習）：指名加入時跟學生帳號一樣進名單。"""
+    item = _class(db)
+    colleague = _user(db, "tea@x.edu", role=UserRole.teacher)
+    result = routes.add_students(item.id, StudentAdd(emails=["tea@x.edu"]), db, TEACHER)
+    assert result["added"] == 1
+    assert result["invalid_role"] == []
+    row = db.exec(
+        select(TeachingClassStudent).where(TeachingClassStudent.class_id == item.id)
+    ).one()
+    assert (row.user_id, row.status) == (colleague.id, "active")
+
+
+def test_add_students_rejects_the_class_owner(db: Session) -> None:
+    """開這個班的老師不能把自己當學生加進來。
+
+    他自己那一套機器走「老師也要一套機器」，和學生共用名單上同一列（同一個人在
+    一個班只能有一列）：當成學生加進來的話，之後取消那個選項會把這列刪掉。
+    """
+    owner = _user(db, "owner@x.edu", role=UserRole.teacher)
+    item = _class(db, owner_id=owner.id)
+    acting = SimpleNamespace(id=owner.id, is_superuser=False, role="teacher")
+    result = routes.add_students(
+        item.id, StudentAdd(emails=["owner@x.edu"]), db, acting
+    )
+    assert result["added"] == 0
+    assert result["invalid_role"] == ["owner@x.edu"]
+    assert db.exec(select(TeachingClassStudent)).all() == []
 
 
 def test_remove_student_branches(db: Session) -> None:
@@ -535,10 +678,33 @@ def test_capacity_preview_route(db: Session, _stub_services) -> None:
 # --- weeks ------------------------------------------------------------------
 
 
-def test_replace_weeks_archived(db: Session) -> None:
+def test_weekly_content_stays_editable_after_archive(db: Session) -> None:
+    """班級到期封存後老師仍可改每週內容：補主題、發布、收掉檔案，學生看得到更新。"""
     item = _class(db, status=TeachingClassStatus.archived)
-    with pytest.raises(BadRequestError):
-        routes.replace_weeks(item.id, [], db, TEACHER)
+    day = date(2026, 9, 1)
+    week = _week(db, item, 1, day)
+    kept = _file(db, week, "slides.pdf")
+    dropped = _file(db, week, "old.pdf")
+
+    data = routes.replace_weeks(
+        item.id,
+        [
+            WeekIn(
+                id=week.id,
+                title="Recap",
+                status="published",
+                files=[{"id": kept.id}],
+            )
+        ],
+        db,
+        TEACHER,
+    )
+
+    saved = data["weeks"][0]
+    assert (saved["title"], saved["status"]) == ("Recap", "published")
+    assert [row["filename"] for row in saved["files"]] == ["slides.pdf"]
+    assert db.get(TeachingClassTaskFile, dropped.id) is None
+    assert data["status"] == TeachingClassStatus.archived
 
 
 def test_replace_weeks_never_drops_a_week(db: Session) -> None:
@@ -548,9 +714,7 @@ def test_replace_weeks_never_drops_a_week(db: Session) -> None:
     first = _week(db, item, 1, day)
     second = _week(db, item, 2, day)
     with pytest.raises(BadRequestError):
-        routes.replace_weeks(
-            item.id, [WeekIn(week_number=1, session_date=day, title="t")], db, TEACHER
-        )
+        routes.replace_weeks(item.id, [WeekIn(id=first.id, title="t")], db, TEACHER)
     remaining = db.exec(
         select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
     ).all()
@@ -558,9 +722,14 @@ def test_replace_weeks_never_drops_a_week(db: Session) -> None:
 
 
 def test_week_for_upload_branches(db: Session) -> None:
+    # 封存的班級一樣可以補教材，只檢查週次是不是這個班的
     archived = _class(db, status=TeachingClassStatus.archived)
-    with pytest.raises(BadRequestError):
+    with pytest.raises(NotFoundError):
         routes._week_for_upload(db, TEACHER, archived.id, uuid.uuid4())
+    archived_week = _week(db, archived, 1, date(2026, 9, 1))
+    assert (
+        routes._week_for_upload(db, TEACHER, archived.id, archived_week.id) is archived
+    )
     item = _class(db, status=TeachingClassStatus.active)
     other = _class(db)
     with pytest.raises(NotFoundError):
@@ -572,8 +741,11 @@ def test_week_for_upload_branches(db: Session) -> None:
     assert routes._week_for_upload(db, TEACHER, item.id, week.id) is item
 
 
-async def test_upload_week_file_records_file(db: Session, tmp_path) -> None:
-    item = _class(db, status=TeachingClassStatus.active)
+@pytest.mark.parametrize(
+    "status", [TeachingClassStatus.active, TeachingClassStatus.archived]
+)
+async def test_upload_week_file_records_file(db: Session, tmp_path, status) -> None:
+    item = _class(db, status=status)
     week = _week(db, item, 1, date(2026, 9, 1))
     data = await routes.upload_week_file(
         item.id, week.id, db, TEACHER, _upload(b"hello", name="lab.txt")
@@ -584,9 +756,14 @@ async def test_upload_week_file_records_file(db: Session, tmp_path) -> None:
 
 
 def test_delete_week_file_branches(db: Session, _stub_services) -> None:
+    # 封存的班級一樣可以收掉教材
     archived = _class(db, status=TeachingClassStatus.archived)
-    with pytest.raises(BadRequestError):
-        routes.delete_week_file(archived.id, uuid.uuid4(), uuid.uuid4(), db, TEACHER)
+    archived_week = _week(db, archived, 1, date(2026, 9, 1))
+    archived_file = _file(db, archived_week)
+    routes.delete_week_file(
+        archived.id, archived_week.id, archived_file.id, db, TEACHER
+    )
+    assert db.get(TeachingClassTaskFile, archived_file.id) is None
     item = _class(db, status=TeachingClassStatus.active)
     week = _week(db, item, 1, date(2026, 9, 1))
     with pytest.raises(NotFoundError):

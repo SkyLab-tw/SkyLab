@@ -16,6 +16,7 @@ from app.api.routes import teaching_classes as routes
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
     TeachingClass,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassTaskFile,
     TeachingClassWeek,
@@ -32,6 +33,7 @@ def db():
         engine,
         tables=[
             TeachingClass.__table__,  # type: ignore[arg-type]
+            TeachingClassScheduleSlot.__table__,  # type: ignore[arg-type]
             TeachingClassWeek.__table__,  # type: ignore[arg-type]
             TeachingClassTaskFile.__table__,  # type: ignore[arg-type]
         ],
@@ -55,19 +57,48 @@ def _class(db: Session, *, status=TeachingClassStatus.active) -> TeachingClass:
         term="115-1",
         start_date=date(2026, 9, 1),
         end_date=date(2026, 9, 15),
-        weekday=1,
-        start_time=time(13, 10),
-        end_time=time(16, 0),
         status=status,
     )
     db.add(item)
+    db.flush()
+    _slot(db, item, 1, time(13, 10), time(16, 0))
     db.commit()
     db.refresh(item)
     return item
 
 
-def _week(db: Session, item: TeachingClass, number: int, day: date) -> TeachingClassWeek:
-    week = TeachingClassWeek(class_id=item.id, week_number=number, session_date=day)
+def _slot(
+    db: Session, item: TeachingClass, weekday: int, start: time, end: time
+) -> TeachingClassScheduleSlot:
+    slot = TeachingClassScheduleSlot(
+        class_id=item.id, weekday=weekday, start_time=start, end_time=end
+    )
+    db.add(slot)
+    db.flush()
+    return slot
+
+
+def _week(
+    db: Session,
+    item: TeachingClass,
+    number: int,
+    day: date,
+    slot: TeachingClassScheduleSlot | None = None,
+) -> TeachingClassWeek:
+    """一次上課；沒指定時段就掛在班級原本的那一段（週二下午）。"""
+    slot_id = (
+        slot.id
+        if slot is not None
+        else db.exec(
+            select(TeachingClassScheduleSlot.id).where(
+                TeachingClassScheduleSlot.class_id == item.id,
+                TeachingClassScheduleSlot.weekday == 1,
+            )
+        ).one()
+    )
+    week = TeachingClassWeek(
+        class_id=item.id, slot_id=slot_id, week_number=number, session_date=day
+    )
     db.add(week)
     db.commit()
     db.refresh(week)
@@ -89,8 +120,7 @@ def _file(db: Session, week: TeachingClassWeek, root, name: str) -> TeachingClas
 def _body(week: TeachingClassWeek, *, files=(), title="Linux 權限"):
     return [
         routes.WeekIn(
-            week_number=week.week_number,
-            session_date=week.session_date,
+            id=week.id,
             title=title,
             status="published",
             files=[WeekFileIn(id=file_id) for file_id in files],
@@ -135,14 +165,53 @@ def test_a_file_from_another_class_cannot_be_attached(db, _task_file_root):
         routes.replace_weeks(item.id, _body(week, files=[stolen.id]), db, TEACHER)
 
 
-def test_week_dates_must_still_match_the_schedule(db, _task_file_root):
+def test_the_list_must_be_exactly_the_meetings_of_the_class(db, _task_file_root):
+    """課次有哪幾列由課表決定：多一列、少一列、別班的列都不收。"""
     item = _class(db)
-    week = _week(db, item, 1, date(2026, 9, 8))
-    body = _body(week)
-    body[0].session_date = date(2026, 9, 9)
+    first = _week(db, item, 1, date(2026, 9, 1))
+    second = _week(db, item, 2, date(2026, 9, 8))
+    other_week = _week(db, _class(db), 1, date(2026, 9, 1))
 
-    with pytest.raises(BadRequestError):
-        routes.replace_weeks(item.id, body, db, TEACHER)
+    for body in (
+        _body(first),
+        [*_body(first), *_body(second), *_body(other_week)],
+        [*_body(first), *_body(other_week)],
+        [*_body(first), *_body(first)],
+    ):
+        with pytest.raises(BadRequestError):
+            routes.replace_weeks(item.id, body, db, TEACHER)
+
+    assert [row.title for row in db.exec(select(TeachingClassWeek)).all()] == [""] * 3
+
+
+def test_two_meetings_in_the_same_week_keep_their_own_content(db, _task_file_root):
+    """一週上兩次：同一週的兩次各有自己的主題與教材，日期由課表決定。"""
+    item = _class(db)
+    thursday = _slot(db, item, 3, time(9, 10), time(12, 0))
+    lecture = _week(db, item, 1, date(2026, 9, 1))
+    lab = _week(db, item, 1, date(2026, 9, 3), thursday)
+    handout = _file(db, lab, _task_file_root, "lab1.pdf")
+
+    routes.replace_weeks(
+        item.id,
+        [
+            *_body(lab, files=[handout.id], title="實作"),
+            *_body(lecture, title="講課"),
+        ],
+        db,
+        TEACHER,
+    )
+
+    rows = {row.id: row for row in db.exec(select(TeachingClassWeek)).all()}
+    assert (rows[lecture.id].title, rows[lecture.id].session_date) == (
+        "講課",
+        date(2026, 9, 1),
+    )
+    assert (rows[lab.id].title, rows[lab.id].session_date) == (
+        "實作",
+        date(2026, 9, 3),
+    )
+    assert db.exec(select(TeachingClassTaskFile)).one().week_id == lab.id
 
 
 def test_client_cannot_choose_the_storage_key():
@@ -158,7 +227,7 @@ def test_week_target_must_be_a_machine_of_the_class(db: Session) -> None:
 
     TeachingClassMachineNode.__table__.create(db.get_bind())  # type: ignore[attr-defined]
     item = _class(db)
-    _week(db, item, 1, date(2026, 9, 1))
+    week_id = _week(db, item, 1, date(2026, 9, 1)).id
     db.add(
         TeachingClassMachineNode(
             class_id=item.id,
@@ -178,14 +247,14 @@ def test_week_target_must_be_a_machine_of_the_class(db: Session) -> None:
     with pytest.raises(BadRequestError):
         routes.replace_weeks(
             item.id,
-            [routes.WeekIn(week_number=1, session_date=date(2026, 9, 1), target_node_key="db")],
+            [routes.WeekIn(id=week_id, target_node_key="db")],
             db,
             TEACHER,
         )
 
     routes.replace_weeks(
         item.id,
-        [routes.WeekIn(week_number=1, session_date=date(2026, 9, 1), target_node_key=" web ")],
+        [routes.WeekIn(id=week_id, target_node_key=" web ")],
         db,
         TEACHER,
     )
@@ -194,5 +263,5 @@ def test_week_target_must_be_a_machine_of_the_class(db: Session) -> None:
 
 
 def test_blank_week_target_means_all_machines() -> None:
-    week = routes.WeekIn(week_number=1, session_date=date(2026, 9, 1), target_node_key="  ")
+    week = routes.WeekIn(id=uuid.uuid4(), target_node_key="  ")
     assert week.target_node_key is None

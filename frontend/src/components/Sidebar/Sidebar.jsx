@@ -11,9 +11,11 @@ import MIcon from "../MIcon";
 import Avatar from "../Avatar/Avatar";
 import OctoMark from "../OctoPet/OctoMark";
 import JobsButton from "../Jobs/JobsButton";
+import FeedbackDialog from "../Feedback/FeedbackDialog";
 import ActionMenu from "../ActionMenu/ActionMenu";
 import ListboxPopover from "../ListboxPopover/ListboxPopover";
 import { canTeachUser, canViewStudentCourses, isAdminUser } from "../../utils/roles";
+import { useCourseClassesQuery } from "../../queries/courses";
 
 const topItems = [
   { key: "dashboard", labelKey: "Sidebar.topDashboard", icon: "dashboard" },
@@ -218,6 +220,8 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onClose }) {
   const [userOpen, setUserOpen] = useState(false);
   const langMenu = useDialogPresence(langOpen, 130);
   const userMenu = useDialogPresence(userOpen, 130);
+  /* 回報問題：每一頁都要找得到，所以入口放側欄底部（原本只在帳號設定「關於」分頁，使用者找不到） */
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const langBtnRef = useRef(null);
   const userBtnRef = useRef(null);
   const langMenuId = useId();
@@ -226,7 +230,10 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onClose }) {
   const { confirmLeave } = useUnsavedChanges();
   const isAdmin = isAdminUser(user);
   const canTeach = canTeachUser(user);
-  const canViewCourses = canViewStudentCourses(user);
+  /* 老師可以當別的老師班上的學生：有修課才多一個「課程」入口。學生與管理員本來就有，
+     不必查；跟課程頁共用同一份快取，這裡不另外輪詢（切回視窗時會重抓） */
+  const coursesQuery = useCourseClassesQuery({ enabled: canTeach && !isAdmin, refetchInterval: false });
+  const canViewCourses = canViewStudentCourses(user, { takesCourses: (coursesQuery.data?.length ?? 0) > 0 });
   /* 身在系統管理頁面時，整支側欄切換成「管理員設定」核心側欄 */
   const inAdminSettings = isAdmin && adminSettingsItems.some((item) => item.key === active);
   const visibleNavGroups = navGroups
@@ -429,6 +436,24 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onClose }) {
 
         {/* 背景任務（全站入口，狀態由 DashboardLayout 的 JobsProvider 提供） */}
         <JobsButton collapsed={collapsed} />
+
+        {/* 回報問題：開對話框，不換頁（使用者可以留在出問題的那一頁）；手機先收起側欄抽屜 */}
+        <button
+          type="button"
+          className={`${styles.navItem} ${feedbackOpen ? styles.active : ""}`}
+          onClick={() => {
+            onClose?.();
+            setFeedbackOpen(true);
+          }}
+          title={collapsed ? t("Sidebar.reportProblem") : undefined}
+          aria-label={t("Sidebar.reportProblem")}
+          aria-haspopup="dialog"
+          data-guide="sidebar-feedback"
+        >
+          <MIcon name="feedback" size={20} />
+          {!collapsed && <span className={styles.navLabel}>{t("Sidebar.reportProblem")}</span>}
+        </button>
+        <FeedbackDialog open={feedbackOpen} onClose={() => setFeedbackOpen(false)} />
 
         {/* 語言選擇 */}
         <button

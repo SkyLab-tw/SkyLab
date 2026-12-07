@@ -9,6 +9,7 @@ Every signed-in user: students, teachers and administrators. Each person only se
 ## Before you start
 
 - A key is only issued after an administrator approves your request. Plan for the review time.
+- To find out which models you can use before you request a key, open the **Models** tab. It does not need a key.
 - Keys start with `ccai_`. Treat a key like a password: do not paste it into assignments, screenshots or public repositories.
 
 ## Step by step
@@ -46,7 +47,7 @@ The details also show the **Status**, **Created**, **Expires** and **Rate limit*
 
 1. Click **API Quick Start**.
 2. **Copy your connection details**: copy the **Base URL** and the **API key**. If you have more than one usable key, choose one first.
-3. **Find the available models**: copy the command and run it. The `id` of each model in the reply is the model name to use in your code.
+3. **Find the available models**: copy the command and run it. The `id` of each model in the reply is the model name to use in your code. The same list is on the **Models** tab.
 4. **Run an example**: choose the API type (**Responses** or **Chat Completions**) and the language (**JavaScript**, **Python**, **Bash (macOS/Linux)** or **CMD (Windows)**), copy the code, then replace `YOUR_API_KEY`, `MODEL_NAME` and `INPUT`.
 5. If a call fails, open **Got an error?** at the bottom for the meaning of 401, 429, 413 and 502.
 
@@ -110,6 +111,16 @@ Keys that no longer work are hidden below the table. Click **Show inactive keys 
 Only calls made with your own keys are counted.
 
 ![Check your usage (numbers match the steps above)](/manual-shots/en/ai-api/s10.webp)
+
+### See the available models
+
+1. Open the **Models** tab. You can see it before you have a key or have requested one.
+2. The list shows the models you can call right now. The **Model name** is the value to put in `model` in your code.
+3. Click the copy button after a name to copy the model name.
+
+If the list cannot be loaded for the moment, an error is shown. Click **Retry** to try again.
+
+![See the available models (numbers match the steps above)](/manual-shots/en/ai-api/s11.webp)
 
 ## Fields and options
 

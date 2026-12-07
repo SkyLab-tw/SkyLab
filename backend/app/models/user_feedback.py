@@ -33,6 +33,9 @@ class UserFeedbackStatus(str, enum.Enum):
 
 USER_FEEDBACK_CONTENT_MIN_LENGTH = 5
 USER_FEEDBACK_CONTENT_MAX_LENGTH = 2000
+# 附圖：說不清楚的畫面問題用截圖補。前端 services/feedback.js 有同一組數字，改一邊要改另一邊
+USER_FEEDBACK_MAX_ATTACHMENTS = 3
+USER_FEEDBACK_ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024
 
 
 class UserFeedback(SQLModel, table=True):
@@ -96,10 +99,48 @@ class UserFeedback(SQLModel, table=True):
     )
 
 
+class UserFeedbackAttachment(SQLModel, table=True):
+    """回饋的附圖（一列一張，position 決定順序）。
+
+    圖片內容直接存在資料庫：backend 容器沒有持久化的磁碟、多副本也不共用檔案，
+    放這裡才會跟著資料庫備份走，刪回饋時也一起刪（ON DELETE CASCADE）。
+
+    刻意不在 ``UserFeedback`` 上掛 relationship：清單只要 id 與類型，掛了關聯
+    很容易在列清單時把每張圖的內容整個載進記憶體。要圖片內容時用
+    ``repositories.user_feedback.get_attachment`` 單張讀。
+    """
+
+    __tablename__ = "user_feedback_attachments"
+    __table_args__ = (
+        # 同時是「依回饋找附圖」的索引
+        sa.UniqueConstraint(
+            "feedback_id", "position", name="uq_user_feedback_attachments_position"
+        ),
+    )
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    feedback_id: uuid.UUID = Field(
+        sa_column=Column(
+            sa.Uuid,
+            sa.ForeignKey("user_feedback.id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    position: int = Field(sa_column=Column(sa.SmallInteger, nullable=False))
+    # 由伺服器依檔頭判定（utils/image_type），不採用上傳端自稱的類型
+    content_type: str = Field(max_length=32, description="圖片的 MIME 類型")
+    data: bytes = Field(
+        sa_column=Column(sa.LargeBinary, nullable=False), description="圖片內容"
+    )
+
+
 __all__ = [
+    "USER_FEEDBACK_ATTACHMENT_MAX_BYTES",
     "USER_FEEDBACK_CONTENT_MAX_LENGTH",
     "USER_FEEDBACK_CONTENT_MIN_LENGTH",
+    "USER_FEEDBACK_MAX_ATTACHMENTS",
     "UserFeedback",
+    "UserFeedbackAttachment",
     "UserFeedbackCategory",
     "UserFeedbackStatus",
 ]

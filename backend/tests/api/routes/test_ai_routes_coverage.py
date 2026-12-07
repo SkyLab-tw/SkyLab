@@ -532,9 +532,23 @@ def test_assistant_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:
             elements=[],
         ),
     ]
-    monkeypatch.setattr(assistant_route, "get_surfaces_for_user", lambda user: surfaces)
+    seen: list[tuple[Any, bool]] = []
 
-    listed = assistant_route.list_surfaces(current_user=_USER)
+    def get_surfaces(user: Any, *, enrolled: bool) -> list[Any]:
+        seen.append((user, enrolled))
+        return surfaces
+
+    db = object()
+    monkeypatch.setattr(assistant_route, "get_surfaces_for_user", get_surfaces)
+    # 課程頁要不要列出來看的是有沒有修課，這裡查到的結果要原樣交給過濾
+    monkeypatch.setattr(
+        assistant_route,
+        "teacher_takes_courses",
+        lambda session, user: (session, user) == (db, _USER),
+    )
+
+    listed = assistant_route.list_surfaces(session=db, current_user=_USER)
+    assert seen == [(_USER, True)]
     assert [(item.id, item.path, item.has_fields) for item in listed] == [
         ("resources", "/my-resources", True),
         ("home", "/", False),

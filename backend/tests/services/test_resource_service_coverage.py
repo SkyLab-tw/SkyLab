@@ -672,12 +672,15 @@ def test_cleanup_after_resource_removed_clears_batch_refs(monkeypatch) -> None:
     monkeypatch.setattr(
         resource_service,
         "_mark_class_reclaimed_if_empty",
-        lambda *, session, teaching_class_id: reclaimed.append(teaching_class_id),
+        lambda *, session, teaching_class_id, late_join: reclaimed.append(
+            (teaching_class_id, late_join)
+        ),
     )
     resource_service._cleanup_after_resource_removed(
         session=FakeSession(), vmid=5, teaching_class_id=None, marker="m"
     )
-    assert reclaimed == [None]
+    # 查不到資源列（假 session）就不是補加學生的機器
+    assert reclaimed == [(None, False)]
 
 
 def test_mark_class_reclaimed_if_empty(monkeypatch) -> None:
@@ -1142,6 +1145,36 @@ def test_set_auto_stop_applies_practice_quota_for_student_owner(autostop_env) ->
     session = FakeSession(get_map={owner_id: SimpleNamespace(role="student")})
     resource_service._set_auto_stop_for_user_start(session=session, vmid=1)
     assert calls[0]["auto_stop_reason"] == "practice_quota"
+
+
+def test_set_auto_stop_applies_practice_quota_to_a_teacher_taking_the_class(
+    autostop_env,
+) -> None:
+    """課堂機看的是「在這個班是不是學生」，不是帳號角色：老師在別人班上修課時，
+    分到的課堂機跟其他學生一樣有練習時段。"""
+    state, calls = autostop_env
+    member_id, class_id = uuid.uuid4(), uuid.uuid4()
+    state["resource"] = _db_resource(user_id=member_id, teaching_class_id=class_id)
+    session = FakeSession(
+        get_map={
+            member_id: SimpleNamespace(role="teacher"),
+            class_id: SimpleNamespace(owner_id=uuid.uuid4()),
+        }
+    )
+    resource_service._set_auto_stop_for_user_start(session=session, vmid=1)
+    assert [call["auto_stop_reason"] for call in calls] == ["practice_quota"]
+
+
+def test_set_auto_stop_skips_practice_quota_for_the_class_owners_own_machine(
+    autostop_env,
+) -> None:
+    """開這個班的老師自己那一套（示範機）不排練習時段，判斷只看班級擁有者是誰。"""
+    state, calls = autostop_env
+    owner_id, class_id = uuid.uuid4(), uuid.uuid4()
+    state["resource"] = _db_resource(user_id=owner_id, teaching_class_id=class_id)
+    session = FakeSession(get_map={class_id: SimpleNamespace(owner_id=owner_id)})
+    resource_service._set_auto_stop_for_user_start(session=session, vmid=1)
+    assert calls == []
 
 
 def test_extend_session_rejections(monkeypatch) -> None:

@@ -40,6 +40,8 @@
   "class_capacity.cross_cluster": "Class machines cannot share one cluster: {detail}. Machines of the same class must stay in one cluster, otherwise they cannot reach each other.",
   "class_capacity.no_node_in_cluster": "Class machine '{name}' has no usable node inside this class's cluster",
   "class_capacity.ip_insufficient": "Not enough IP addresses: {required} needed, only {available} left",
+  "class_capacity.late_join_no_reservation": "This class has no usable capacity reservation, so students cannot be added",
+  "class_capacity.late_join_cluster_unknown": "Cannot tell which cluster this class was built in, so students cannot be added. Please contact an administrator.",
   "access.resource_not_found": "Resource {vmid} not found",
   "access.class_assignment_lost": "This teaching-class resource has lost its class assignment",
   "access.teaching_class_not_found": "Teaching class not found for this resource",

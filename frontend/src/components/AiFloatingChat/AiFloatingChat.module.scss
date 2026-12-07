@@ -564,6 +564,16 @@
   }
 }
 
+/* 只給螢幕閱讀器的字數上限說明 */
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* 圓角輸入框與送出鈕共用 chat-composer 組（_mixins.scss），檢查表助理同一套 */
 .composer {
   @include chat-composer;
@@ -571,6 +581,26 @@
   > button {
     @include chat-composer-btn;
   }
+}
+
+/* 已輸入的字數，貼在送出鈕左邊。不放在下面那一列：提醒的字會被擠成兩行。
+   寬度固定在「100/100」的寬度、數字等寬——位數變的時候輸入框不會跟著變窄，字不會重排 */
+.composerCount {
+  flex: none;
+  align-self: flex-end;
+  min-width: 7ch;
+  // 跟 36px 的送出鈕同高，數字對在按鈕的中線上
+  line-height: 36px;
+  color: var(--color-text-muted);
+  font-size: $font-size-12;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* 打滿了：輸入框不再收字，字數變色說明原因（不加粗，加粗會改變這一格的寬度） */
+.composerCountFull {
+  color: var(--color-danger);
 }
 
 /* 章魚學士本身就是按鈕，不墊任何底色（hover 也不浮底）：

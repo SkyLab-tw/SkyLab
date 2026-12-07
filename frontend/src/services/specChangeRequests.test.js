@@ -150,4 +150,19 @@ describe("spec request display helpers", () => {
     );
     expect(specRequestChangeLabel({}, fakeT)).toBe("—");
   });
+
+  test("延期申請的摘要：延到某一天，或改成無期限", () => {
+    expect(
+      specRequestChangeLabel(
+        { current_expiry_date: "2026-11-01", requested_expiry_date: "2026-12-01" },
+        fakeT,
+      ),
+    ).toBe("SpecRequest.changeExpiry(from=2026-11-01,to=2026-12-01)");
+    expect(
+      specRequestChangeLabel(
+        { current_expiry_date: "2026-11-01", requested_expiry_date: null, requested_no_expiry: true },
+        fakeT,
+      ),
+    ).toBe("SpecRequest.changeExpiry(from=2026-11-01,to=SpecRequest.expiryUnlimited)");
+  });
 });

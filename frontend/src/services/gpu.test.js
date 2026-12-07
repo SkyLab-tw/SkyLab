@@ -63,4 +63,15 @@ describe("GpuService.listOptions", () => {
     expect(url).toContain("end_at=");
     expect(url).toContain("node=pve205");
   });
+
+  test("無期限的申請只帶開始時間，並明講沒有結束時間", async () => {
+    fetchMock.mockResolvedValueOnce(jsonRes(200, []));
+
+    await GpuService.listOptions({ startAt: "2026-08-28T10:00", openEnded: true });
+
+    const [url] = fetchMock.mock.calls[0];
+    expect(url).toContain("start_at=");
+    expect(url).toContain("open_ended=true");
+    expect(url).not.toContain("end_at=");
+  });
 });

@@ -13,7 +13,6 @@ from app.api.routes import batch_provision as bp
 from app.exceptions import NotFoundError
 from app.models import BatchProvisionJobStatus, TeachingClass
 from app.schemas.batch_provision import BatchProvisionReviewRequest
-from app.services.scheduling import recurrence
 
 CLASS_ID = uuid.uuid4()
 OWNER = uuid.uuid4()
@@ -36,9 +35,6 @@ def _job(**overrides: Any) -> Any:
     values: dict[str, Any] = {
         "id": uuid.uuid4(),
         "teaching_class_id": CLASS_ID,
-        "recurrence_rule": None,
-        "recurrence_duration_minutes": None,
-        "schedule_timezone": "Asia/Taipei",
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -127,20 +123,15 @@ def test_recurrence_preview_job_missing(monkeypatch: pytest.MonkeyPatch) -> None
         )
 
 
-def test_recurrence_preview_stops_when_exhausted(
+def test_recurrence_preview_of_a_job_whose_class_is_gone_is_empty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _get_job(
-        monkeypatch,
-        _job(recurrence_rule="FREQ=DAILY;COUNT=1", recurrence_duration_minutes=30),
-    )
-    start = datetime(2030, 1, 1, tzinfo=UTC)
-    results = iter([(start, start + timedelta(minutes=30)), None])
-    monkeypatch.setattr(recurrence, "compute_next_window", lambda **kw: next(results))
+    # 有班級時怎麼從每週時段算，見 tests/services/test_class_boot_windows.py
+    _get_job(monkeypatch, _job())
     preview = bp.get_recurrence_preview(
         job_id=uuid.uuid4(), session=_FakeSession(), _=_user(), count=5
     )
-    assert len(preview.windows) == 1
+    assert preview.windows == []
 
 
 # ─── 審核 ─────────────────────────────────────────────────────────────────────

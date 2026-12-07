@@ -44,6 +44,7 @@ from app.api.routes import (
     utils,
     vm,
     vm_requests,
+    wireguard,
 )
 from app.core.config import settings
 
@@ -88,6 +89,7 @@ api_router.include_router(teacher_judge_scripts.router)
 api_router.include_router(teacher_judge_sessions.router)
 api_router.include_router(templates.router)
 api_router.include_router(desktop_client.router)
+api_router.include_router(wireguard.router)
 api_router.include_router(policies.router)
 api_router.include_router(feedback.router)
 

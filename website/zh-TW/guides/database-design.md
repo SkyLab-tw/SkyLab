@@ -49,6 +49,7 @@ schema 維持在第三正規化（3NF）。每個階段各解決一類問題：
 | `fk_teacher_judge_artifacts_session_same_class`、`fk_teacher_judge_artifacts_file_same_class` | artifact 選填的 session 與來源檔案都屬於 artifact 所在的班級。 |
 | `fk_teacher_judge_sessions_week_same_class`、`fk_teacher_judge_sessions_file_same_class` | session 選填的週次與選定檔案都屬於 session 所在的班級。 |
 | `fk_ai_api_usage_credential_owner` | 用 API 金鑰記下的用量一定算在金鑰擁有者名下。 |
+| `fk_batch_provision_jobs_late_join_node_same_class` | 補加工作選填的機器節點屬於工作所在的班級（見下方「班級可以上課後補加學生」）。 |
 
 這些複合外鍵參照上層資料表新增的 `UNIQUE (id, <上層>)` 約束。原本的單欄外鍵仍然保留，所以刪除被參照的列時，選填欄位照樣會被設成 `NULL`。選填欄位是 `NULL` 的列不會被複合外鍵檢查。
 
@@ -65,7 +66,8 @@ schema 維持在第三正規化（3NF）。每個階段各解決一類問題：
 | 快照欄位：`spec_change_requests.current_*`、`deletion_requests.name / node / resource_type`、`mining_incidents.node / resource_type`、`vm_requests.vmid` | 記錄申請或事件建立當下的狀態；來源之後可能改變或消失 | 只寫一次、之後不更新；它們是歷史紀錄，不是快取。 |
 | `nat_rule.vm_ip`、`reverse_proxy_rule.vm_ip` | 已對照 IP 配發紀錄驗證過、並寫進 Gateway 的位址。若改成每次重新推導，就會再次信任 guest agent 回報的 IP，Gateway 同步也會依賴 Proxmox 連得上。`vmid → vm_ip` 在設計上本來就不成立。 | 建立時由 `publish_target_policy` 驗證。 |
 | `teaching_class_machine_nodes`（從課程環境節點複製） | 班級會調整版本的節點，例如把 `disk_gb` 拉到範本的大小、記下自己的建機工作 | 班級切換課程版本時整批重建。 |
-| `teaching_classes.first_active_at` | 班級第一次進入「可以上課」的時間。有值之後，名單上的學生就看得到這門課，之後班級狀態怎麼變（補機器、部分失敗、封存）都不影響，所以無法由目前的 `status` 推導 | 只在還沒有值時由 `mark_class_active`（`class_status_service`）寫入一次，之後不再變動。 |
+| `teaching_classes.first_active_at` | 班級第一次進入「可以上課」的時間。有值之後，名單上的學生就看得到這門課，之後班級狀態怎麼變（補機器、部分失敗、封存）都不影響，所以無法由目前的 `status` 推導。學生看得到課程的另一個條件是老師發布過任何一週的內容（由 `teaching_class_weeks` 即時查出，不另存欄位），兩個條件成立一個就夠 | 只在還沒有值時由 `mark_class_active`（`class_status_service`）寫入一次，之後不再變動。 |
+| `teaching_class_weeks.session_date` | 能從課程期間、週次與課次所屬時段的星期推算出來，但學生頁面、提醒與老師首頁都依日期排序與篩選課次 | 只由 `class_lifecycle_service` 寫入（`save_schedule`，以及延長班級時的 `generate_weeks`）；課表或期間一有變動，就重寫每個課次的日期。 |
 | `class_capacity_reservations` 的總量 | 保留量是某個時間點做出的承諾 | 重新保留時整批替換。 |
 | 逐節點的 `proxmox_storages` | Proxmox storage 清單的同步副本，以 `(node_name, storage)` 為鍵供放置查詢使用 | 每次同步連線時由 `upsert_storages`（`repositories/proxmox_storage.py`）整批改寫，保留使用者設定、刪掉已消失的 storage；共享 storage 的設定由 `update_storage_settings` 一次套用到所有節點。 |
 | `ai_api_credentials.api_key_name / rate_limit` | 核發金鑰時從申請單複製，之後可以單獨修改，所以是金鑰自己的屬性 | 不相依於申請單。 |
@@ -119,3 +121,39 @@ batch 的 `timing.total_seconds` 為接受執行到所有 child runs 進入終�
 程序取消、背景執行器拒收與 stale 回收只收尾尚未完成的目標，保留已提交結果。硬中斷仍可能遺失尚未提交的短週期結果；已接受但尚未建立 child runs 的 batch 也由既有 stale 排程回收。AI 分析訊息保存與 `ai_api_usage` 相同的 request ID，可經來源檔案／分析版本連回 artifact、batch、run 與 target。
 
 升級會搬移既有目標快照、前置失敗與結果，不推造未觀察到的 target 完成時間或 batch 請求時間；無結果的歷史終態目標標記 `legacy_result_missing`。舊 JSON 保留原始內容，downgrade 會先將新 target 結果與教師覆核還原到 run JSON。資料仍遵循既有 class／artifact／run 刪除關聯，並非永久保留的稽核封存。
+
+## 一週多個上課時段的課表（`clsslot01`）
+
+班級可以一週上好幾次課，各天的時間可以不同。`clsslot01_schedule_slots` 讓課表只存一份、存在班級上，並移除它的副本。
+
+| 變更 | 原因 |
+| --- | --- |
+| 新表 `teaching_class_schedule_slots`（`class_id`、`weekday`、`start_time`、`end_time`）取代 `teaching_classes.weekday / start_time / end_time` | 每週上課時段是清單，所以放子表：一個班級有 1 到 7 個時段。`ck_teaching_class_schedule_slots_weekday` 與 `ck_teaching_class_schedule_slots_time_order` 檢查每一列。 |
+| `teaching_class_weeks.slot_id`；唯一鍵是 `uq_teaching_class_week_slot (class_id, week_number, slot_id)` | 一列是一個課次：第幾週加上它所屬的時段。表名與 `week_number` 沿用一週只上一次課時的名稱。課次的上課時間從時段讀，不複製到這一列。 |
+| `fk_teaching_class_weeks_slot_same_class`：`teaching_class_weeks (slot_id, class_id)` 參照 `teaching_class_schedule_slots (id, class_id)` | 課次的時段屬於課次所在的班級。 |
+| 移除 `batch_provision_jobs.recurrence_rule / recurrence_duration_minutes / schedule_timezone` | 它們是班級課表的副本，而且一條每週規則加一個時長表達不了長度不同的時段。排程器每一輪直接從班級的時段算出下一次開機時段。`next_window_start / next_window_end` 保留：它們記的是排程器的進度，不是課表的副本。 |
+
+資料庫表達不了的規則（至少要有一個時段、同一天的時段不重疊、課程期間內至少有一次上課）由課表唯一的寫入者 `class_lifecycle_service.save_schedule` 檢查。
+
+第 1 週是第一次上課所在的那個日曆週（星期一到星期日），同一個日曆週裡的課次週次相同。課表變更時，既有課次用 `(week_number, slot_id)` 對應，不用日期：把某個時段搬到另一天，它的課次的主題、教材與 AI 導師檢查都留著，只改寫日期。排不進新課表的課次是空的就刪除；其中只要有一個已經有內容，整個變更會在寫入任何一列之前被擋下。
+
+升級時，每個班級原本的星期與時間會變成一個時段，班級既有的課次全部掛到這個時段；週次、主題與教材都不動。降版只有在每個班級剛好一個時段時才做得到，否則會報錯中止，因為舊結構放不下其他時段與它們的課次。降版時會從時段重建每個批次工作的週期規則。
+
+## 班級可以上課後補加學生（`latejoin01`）
+
+班級可以上課之後，老師可以補加學生：系統立刻替補加的學生建一套和同學相同的機器，不經管理員審核，而且班級一直維持「可以上課」。`latejoin01_class_late_join` 為此加了三個欄位；「誰是補加的學生」則不另外存。
+
+| 變更 | 原因 |
+| --- | --- |
+| `batch_provision_jobs.late_join_node_id`（選填，參照 `teaching_class_machine_nodes.id`，`ON DELETE SET NULL`，索引 `ix_batch_provision_jobs_late_join_node_id`） | 補加學生的建機工作是班級另開的工作，建立時就已核准，用這個欄位指向它要建的機器節點。一般工作反過來由節點的 `batch_job_id` 指過來，兩者不會同時成立：補加工作不掛在節點上，所以重算班級狀態時看不到它，補加也就不會讓班級離開「可以上課」。只有 `class_provision_service.submit_node_job` 會設定它（建立工作時寫入）；只有 `student_machine_mapping.clear_late_join_markers` 會清掉它，由 `class_provision_service.revert_class_to_planning` 呼叫：班級退回準備中後，名單會由一般工作重新建機，沒有人再算是補加的。機器節點刪除時資料庫也會把它設成 `NULL`，而節點只會在班級準備中時刪除。 |
+| `fk_batch_provision_jobs_late_join_node_same_class`：`batch_provision_jobs (late_join_node_id, teaching_class_id)` 參照 `teaching_class_machine_nodes (id, class_id)`（新增的 `uq_teaching_class_machine_nodes_id_class`） | 補加工作指向的節點屬於工作所在的班級。單欄外鍵 `fk_batch_provision_jobs_late_join_node` 保留下來，負責在節點刪除時把欄位設成 `NULL`。單欄外鍵刻意比複合外鍵先建立。PostgreSQL 依名稱順序觸發同一個事件的觸發程序，而參照觸發程序的名稱結尾是它自己的 OID（十進位數字），所以接連建立的兩條約束，名稱順序通常就是建立順序：刪除節點時欄位先被設成 `NULL`，同班檢查就不會擋下這次刪除。這只在兩個 OID 位數相同時成立。實際上不會碰到：節點只在班級準備中時刪除，那時已經沒有補加工作指向它，因為班級只有在可以上課時才會有補加工作，退回準備中時 `clear_late_join_markers` 會把它們的標記清掉。 |
+| `teaching_class_students.late_join_error`（選填，最多 500 字） | 補加學生的機器建好後，網路設定（防火牆等拓樸）失敗時記下的內部訊息，給重試判斷與排查用。原文不出現在任何 API 回應：API 只回有沒有失敗（`late_join_failed`），名單上顯示「網路設定失敗」。由 `class_late_join_service` 寫入，網路設定成功時由它清空；`clear_late_join_markers` 也會清空。 |
+| `governance_config.class_late_join_limit`（預設 5，範圍 0–50） | 班級可以上課後，老師每班最多能補加幾位學生。算的是全班補加的總人數，不論是誰補加的；管理員不受限，但管理員補加的學生也算進人數；0 代表只有管理員能補加。既有的設定列補上預設值 5。 |
+
+`late_join_node_id` 和節點的 `batch_job_id` 讓 `batch_provision_jobs` 與 `teaching_class_machine_nodes` 互相參照、形成循環，所以模型裡 `late_join_node_id` 上的兩條外鍵（單欄的與複合的）都有名稱並設 `use_alter`，兩張表都建好之後才用 `ALTER TABLE` 加上。
+
+「誰是補加的學生」不存欄位，由 `student_machine_mapping.late_join_user_ids` 推得：在這個班級的補加工作（`late_join_node_id` 不是 `NULL`）裡有建機 task 的使用者。其他地方都不另外判斷，也不比較加入時間。因此清掉工作上的標記，這些學生就不再算是補加的，補加名額也跟著還回來。
+
+已知限制：補加工作還在執行時班級就被退回準備中，這份工作會失去標記，之後被當成一般工作處理。
+
+降版會拿掉這三個欄位，連同欄位裡的值一起刪除，所以記下的網路設定錯誤與設定好的上限都會消失；工作與它們建好的機器會保留。既有的補加工作會留成班級底下的一般工作，但沒有任何節點指向它；它建好的機器照常運作，只是這些學生再也認不出是補加的，不能再單獨重試。

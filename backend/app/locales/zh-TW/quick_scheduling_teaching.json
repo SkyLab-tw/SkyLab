@@ -40,6 +40,8 @@
   "class_capacity.cross_cluster": "課堂機器無法放在同一個叢集：{detail}。同一堂課的機器必須在同一叢集，否則彼此網路不通。",
   "class_capacity.no_node_in_cluster": "課程機器「{name}」在本堂課所屬叢集內沒有可用的建機節點",
   "class_capacity.ip_insufficient": "IP 不足：需要 {required} 個，目前只剩 {available} 個",
+  "class_capacity.late_join_no_reservation": "這個班級沒有可用的容量預留，無法補加學生",
+  "class_capacity.late_join_cluster_unknown": "無法判斷這個班級建在哪個叢集，無法補加學生；請聯絡管理員",
   "access.resource_not_found": "找不到資源 {vmid}",
   "access.class_assignment_lost": "這個班級資源已失去班級歸屬",
   "access.teaching_class_not_found": "找不到這個資源所屬的班級",

@@ -189,6 +189,12 @@ export const TEACHING_COURSE_GUIDES = {
         titleKey: "UserGuide.classSetup.roster.title",
         textKey: "UserGuide.classSetup.roster.text",
       },
+      {
+        selector: '[data-guide="class-instructor-machine"]',
+        optional: true,
+        titleKey: "UserGuide.classSetup.instructorMachine.title",
+        textKey: "UserGuide.classSetup.instructorMachine.text",
+      },
       /* 第 3 步：教學環境 */
       {
         selector: '[data-guide="class-setup-env-list"]',

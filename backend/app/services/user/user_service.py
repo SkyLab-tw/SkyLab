@@ -197,6 +197,9 @@ def register_user(*, session: Session, user_in: UserRegister) -> User:
     if existing:
         user = existing
         user.token_version += 1
+        # 老師先加進班級名單的帳號沒有姓名：學生來註冊時填的就是他的
+        if user_in.full_name and not user.full_name:
+            user.full_name = user_in.full_name
         session.add(user)
     else:
         user_create = UserCreate.model_validate(

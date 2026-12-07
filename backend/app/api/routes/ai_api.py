@@ -21,6 +21,7 @@ from app.schemas import (
     AIAPICredentialsPublic,
     AIAPICredentialUpdate,
     AIAPICredentialWithSecret,
+    AIAPIModelsPublic,
     AIAPIRequestCreate,
     AIAPIRequestPublic,
     AIAPIRequestReview,
@@ -29,7 +30,7 @@ from app.schemas import (
     UsageRecordsPublic,
     UsageStatsResponse,
 )
-from app.services.llm_gateway import ai_gateway_service
+from app.services.llm_gateway import ai_gateway_service, relay_service
 
 router = APIRouter(prefix="/ai-api", tags=["ai-api"])
 
@@ -137,6 +138,16 @@ def list_my_ai_api_credentials(
     return ai_gateway_service.list_credentials_by_user(
         session=session, user_id=current_user.id, skip=skip, limit=limit
     )
+
+
+@router.get("/models", response_model=AIAPIModelsPublic)
+async def list_available_ai_api_models(_current_user: CurrentUser) -> Any:
+    """AI API 目前提供的模型；登入就能看，還沒有金鑰的人申請前也查得到。"""
+    model_ids = await relay_service.available_model_ids()
+    return {
+        "data": [{"id": model_id} for model_id in model_ids],
+        "count": len(model_ids),
+    }
 
 
 @router.get("/usage/my", response_model=UsageStatsResponse)

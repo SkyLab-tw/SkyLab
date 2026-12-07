@@ -25,13 +25,15 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlmodel import Session, col, select
 
 from app.core.db import engine
+from app.domain import class_schedule
 from app.exceptions import NotFoundError, ProxmoxError
 from app.models import (
     BatchProvisionJob,
@@ -40,6 +42,7 @@ from app.models import (
     BatchProvisionTaskStatus,
     Resource,
     TeachingClass,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     VMProvisioningStatus,
     VMRequest,
@@ -51,11 +54,10 @@ from app.services.scheduling import policy as scheduling_policy
 from app.services.scheduling import support as scheduling_support
 from app.services.scheduling.recurrence import (
     DEFAULT_TIMEZONE,
-    compute_active_or_next_window,
     compute_next_window,
     get_schedule_policy,
 )
-from app.services.teaching import class_lifecycle_service
+from app.services.teaching import class_lifecycle_service, class_schedule_service
 
 logger = logging.getLogger(__name__)
 
@@ -92,8 +94,11 @@ def process_recurrence_windows() -> None:
     A row's window is "stale" when ``next_window_end`` has passed; we then
     advance to the following occurrence. If no future occurrence exists
     (RRULE exhausted via UNTIL), the columns are cleared. Completed
-    formal-class batch jobs are refreshed on the job row itself; their window
-    is cleared while the class schedule is disabled or the class has ended.
+    formal-class batch jobs are refreshed on the job row itself, straight from
+    the class's weekly slots (a class may meet several times a week at
+    different times, so there is no single rule to store on the job); their
+    window is cleared while the class schedule is disabled or the class has
+    ended.
     """
     now = _utc_now()
     _process_expired_class_lifecycle(now=now)
@@ -132,14 +137,17 @@ def process_recurrence_windows() -> None:
         jobs = list(
             session.exec(
                 select(BatchProvisionJob).where(
-                    BatchProvisionJob.recurrence_rule.isnot(None),  # type: ignore[union-attr]
                     BatchProvisionJob.status == BatchProvisionJobStatus.completed,
                 )
             ).all()
         )
+        # 一個班級每個機器節點各有一個建機工作，開機時段每班只算一次；
+        # 算不出來的班級（資料壞掉）這一輪也只記一次
+        class_windows: dict[uuid.UUID, tuple[datetime, datetime] | None] = {}
+        unusable_classes: set[uuid.UUID] = set()
         for job in jobs:
             class_item = session.get(TeachingClass, job.teaching_class_id)
-            if not _class_schedule_enabled(class_item, job, now):
+            if not _class_schedule_enabled(class_item, now):
                 if job.next_window_start is not None or job.next_window_end is not None:
                     job.next_window_start = None
                     job.next_window_end = None
@@ -148,20 +156,24 @@ def process_recurrence_windows() -> None:
                 continue
             if job.next_window_end and job.next_window_end > now:
                 continue
-            try:
-                window = compute_active_or_next_window(
-                    rule=job.recurrence_rule or "",
-                    duration_minutes=job.recurrence_duration_minutes or 0,
-                    timezone=job.schedule_timezone,
-                    now=_class_schedule_reference(class_item, job, now),
-                )
-            except Exception:
-                logger.warning(
-                    "Skipping recurrence window for batch job %s",
-                    job.id,
-                    exc_info=True,
-                )
+            class_id = job.teaching_class_id
+            if class_id in unusable_classes:
                 continue
+            if class_id not in class_windows:
+                try:
+                    class_windows[class_id] = _class_boot_window(
+                        session, class_item, now
+                    )
+                except Exception:
+                    # 單一班級的資料有問題只跳過它，其他班級照常更新
+                    unusable_classes.add(class_id)
+                    logger.warning(
+                        "Skipping boot window for teaching class %s",
+                        class_id,
+                        exc_info=True,
+                    )
+                    continue
+            window = class_windows[class_id]
             job.next_window_start, job.next_window_end = window or (None, None)
             session.add(job)
             updated += 1
@@ -279,14 +291,39 @@ def _safe_zone(name: str | None) -> ZoneInfo:
         return ZoneInfo(DEFAULT_TIMEZONE)
 
 
-def _class_expired(teaching_class: TeachingClass, now: datetime) -> bool:
-    tz = _safe_zone(teaching_class.timezone)
-    cutoff = datetime.combine(
+def _class_expired(
+    teaching_class: TeachingClass,
+    slots: Sequence[TeachingClassScheduleSlot],
+    now: datetime,
+) -> bool:
+    """班級到期了沒：結束日當天最晚的下課時間一到就算。"""
+    cutoff = class_schedule.class_end_at(
         teaching_class.end_date,
-        teaching_class.end_time,
-        tzinfo=tz,
+        class_schedule_service.to_domain(slots),
+        _safe_zone(teaching_class.timezone),
     )
-    return now >= cutoff.astimezone(UTC)
+    return now >= cutoff
+
+
+def _class_boot_window(
+    session: Session, teaching_class: TeachingClass, now: datetime
+) -> tuple[datetime, datetime] | None:
+    """班級包含 ``now`` 的開機–關機時段，沒有就回下一個；之後都沒課了回 None。
+
+    直接從班級的每週時段算：上課前 ``boot_lead_minutes`` 分鐘開機、下課後
+    ``shutdown_grace_minutes`` 分鐘關機，各時段的時間可以不同。
+    """
+    return class_schedule.next_boot_window(
+        slots=class_schedule_service.to_domain(
+            class_schedule_service.list_slots(session, teaching_class.id)
+        ),
+        start_date=teaching_class.start_date,
+        end_date=teaching_class.end_date,
+        timezone=_safe_zone(teaching_class.timezone),
+        lead_minutes=teaching_class.boot_lead_minutes,
+        grace_minutes=teaching_class.shutdown_grace_minutes,
+        now=now,
+    )
 
 
 def _class_reclaim_retry_due(
@@ -316,6 +353,14 @@ def _process_expired_class_lifecycle(*, now: datetime) -> None:
                 )
             ).all()
         )
+        slots_by_class = class_schedule_service.slots_by_class(
+            session,
+            [
+                item.id
+                for item in candidates
+                if item.status != TeachingClassStatus.archived
+            ],
+        )
         expired_ids: list[uuid.UUID] = []
         retry_ids: list[uuid.UUID] = []
         for item in candidates:
@@ -323,7 +368,7 @@ def _process_expired_class_lifecycle(*, now: datetime) -> None:
             try:
                 if (
                     item.status != TeachingClassStatus.archived
-                    and _class_expired(item, now)
+                    and _class_expired(item, slots_by_class.get(item.id, []), now)
                 ):
                     expired_ids.append(item.id)
                 if _class_reclaim_retry_due(item, now):
@@ -385,30 +430,13 @@ def _process_expired_class_lifecycle(*, now: datetime) -> None:
             )
 
 
-def _class_schedule_reference(
-    teaching_class: TeachingClass | None,
-    job: BatchProvisionJob,
-    now: datetime,
-) -> datetime:
-    if teaching_class is None:
-        return now
-    tz = _safe_zone(job.schedule_timezone or teaching_class.timezone)
-    class_start = datetime.combine(
-        teaching_class.start_date,
-        teaching_class.start_time,
-        tzinfo=tz,
-    ).astimezone(UTC)
-    return max(now, class_start)
-
-
 def _class_schedule_enabled(
     teaching_class: TeachingClass | None,
-    job: BatchProvisionJob,
     now: datetime,
 ) -> bool:
     if teaching_class is None or teaching_class.status == TeachingClassStatus.archived:
         return False
-    tz = _safe_zone(job.schedule_timezone or teaching_class.timezone)
+    tz = _safe_zone(teaching_class.timezone)
     local_date = now.astimezone(tz).date()
     return local_date <= teaching_class.end_date
 
@@ -428,7 +456,7 @@ def _batch_boot_specs(*, session: Session, now: datetime) -> list[_BootSpec]:
     specs: list[_BootSpec] = []
     for job in jobs:
         teaching_class = session.get(TeachingClass, job.teaching_class_id)
-        if not _class_schedule_enabled(teaching_class, job, now):
+        if not _class_schedule_enabled(teaching_class, now):
             continue
         tasks = list(
             session.exec(

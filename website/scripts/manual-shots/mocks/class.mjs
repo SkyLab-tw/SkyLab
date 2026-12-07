@@ -138,10 +138,10 @@ function baseClasses() {
       students: 45, prefix: "115560", vmBase: 35100, weeks: {}, created: ago(2 * D) },
     ds: { id: CLASS_IDS.ds, name: T("Data Structures (IM 1B)", "資料結構（資管一乙）"), term: "115-1", location: T("Information Building B305", "資訊大樓 B305"),
       status: "planning", weekday: 2, start: "09:10", end: "12:00", startDate: "2026-10-21", endDate: "2027-01-13", boot: 10, grace: 30, env: null,
-      students: 42, prefix: "115561", vmBase: 36100, weeks: {}, created: ago(D) },
+      students: 42, prefix: "115561", vmBase: 36100, teacher: true, weeks: {}, created: ago(D) },
     iot: { id: CLASS_IDS.iot, name: T("IoT Systems Workshop (IM 3B)", "物聯網系統實作（資管三乙）"), term: "115-1", location: T("Innovation Lab A", "創新實驗室 A"),
       status: "planning", weekday: 3, start: "15:10", end: "17:00", startDate: "2026-10-22", endDate: "2027-01-14", boot: 5, grace: 10, env: null,
-      students: 0, prefix: "111562", vmBase: 37100, weeks: {}, created: ago(3 * H) },
+      students: 0, prefix: "111562", vmBase: 37100, teacher: true, weeks: {}, created: ago(3 * H) },
     py: { id: CLASS_IDS.py, name: T("Python Programming (IM 1A)", "Python 程式設計（資管一甲）"), term: "114-2", location: T("Information Building B302", "資訊大樓 B302"),
       status: "archived", weekday: 0, start: "13:10", end: "16:00", startDate: "2026-02-23", endDate: "2026-06-15", boot: 10, grace: 30, env: "linux",
       students: 48, prefix: "114560", vmBase: 29100, weeks: { 1: { title: T("Hello Python", "Hello Python"), status: "completed" } },
@@ -152,12 +152,35 @@ function baseClasses() {
 const addDays = (date, n) => new Date(Date.parse(date + "T00:00:00Z") + n * D).toISOString().slice(0, 10);
 const weekdayOf = (date) => (new Date(date + "T00:00:00Z").getUTCDay() + 6) % 7; // 0 = Monday
 
-function sessionDates(c) {
-  let first = c.startDate;
-  while (weekdayOf(first) !== c.weekday) first = addDays(first, 1);
+// A class's weekly time slots. Most demo classes meet once a week (c.weekday / c.start / c.end);
+// c.slots lists several ({ weekday, start, end }) for a class that meets more than once.
+function slotsOf(c) {
+  return (c.slots ?? [{ weekday: c.weekday, start: c.start, end: c.end }])
+    .map((s, i) => ({ id: s.id ?? `slot-${c.id.slice(-2)}-${i + 1}`, weekday: s.weekday, start: s.start, end: s.end }))
+    .sort((a, b) => a.weekday - b.weekday || a.start.localeCompare(b.start));
+}
+const slotPublic = (s) => ({ id: s.id, weekday: s.weekday, start_time: `${s.start}:00`, end_time: `${s.end}:00` });
+
+// Same rule as the backend (class_schedule.meeting_label_detail): the week number alone names a meeting
+// when the class meets once a week; several slots add the weekday, two slots on one day add the time.
+function labelDetail(slots, slot) {
+  if (slots.length <= 1) return "week";
+  return slots.some((other) => other !== slot && other.weekday === slot.weekday) ? "weekday_time" : "weekday";
+}
+
+// One entry per meeting, in class order. Week 1 is the calendar week (Monday to Sunday) of the first meeting.
+function meetings(c) {
+  const slots = slotsOf(c);
   const out = [];
-  for (let d = first; d <= c.endDate && out.length < 104; d = addDays(d, 7)) out.push(d);
-  return out;
+  for (let d = c.startDate; d <= c.endDate; d = addDays(d, 1)) {
+    for (const slot of slots) if (weekdayOf(d) === slot.weekday) out.push({ date: d, slot });
+  }
+  if (!out.length) return out;
+  const monday = (date) => addDays(date, -weekdayOf(date));
+  const first = Date.parse(monday(out[0].date));
+  return out
+    .map((x) => ({ ...x, week: Math.round((Date.parse(monday(x.date)) - first) / (7 * D)) + 1, detail: labelDetail(slots, x.slot) }))
+    .filter((x) => x.week <= 104);
 }
 
 export function installClasses(m, opts = {}) {
@@ -195,7 +218,7 @@ export function installClasses(m, opts = {}) {
     const students = roster(c);
     const total = (students.length + (c.teacher ? 1 : 0)) * nodes.length;
     const members = students.map((x, i) => ({
-      id: `cm-${c.id.slice(-2)}-${i}`, user_id: x.user_id, status: "active", joined_at: x.joined, email: x.email, full_name: x.name,
+      id: `cm-${c.id.slice(-2)}-${i}`, user_id: x.user_id, status: "active", joined_at: x.joined, email: x.email, full_name: x.name, registered: x.registered !== false,
       machines: c.status === "planning" ? [] : nodes.map((n, j) => {
         const status = machineStatus(c, i, i * nodes.length + j, total);
         return { machine_node_id: n.id, vmid: status === "pending" || (status === "failed" && j === 0) ? null : vmid(c, i, j), status,
@@ -203,11 +226,12 @@ export function installClasses(m, opts = {}) {
       }),
     }));
     const ready = members.reduce((a, s) => a + s.machines.filter((x) => x.status === "completed").length, 0) + (c.teacher && ["active", "archived"].includes(c.status) ? nodes.length : 0);
-    const dates = sessionDates(c);
-    const weeks = dates.map((date, k) => {
+    // c.weeks is keyed by the meeting's position (1-based); for a once-a-week class that is the week number.
+    const weeks = meetings(c).map(({ date, slot, week, detail }, k) => {
       const w = c.weeks[k + 1] || {};
       return {
-        id: `wk-${c.id.slice(-2)}-${k + 1}`, week_number: k + 1, session_date: date,
+        id: `wk-${c.id.slice(-2)}-${k + 1}`, week_number: week, session_date: date,
+        weekday: slot.weekday, start_time: `${slot.start}:00`, end_time: `${slot.end}:00`, label_detail: detail,
         title: Array.isArray(w.title) ? L(w.title) : w.title || "", status: w.status || "draft", target_node_key: null,
         files: (w.files || []).map((f, i) => (typeof f === "string" ? { id: `f-${c.id.slice(-2)}-${k + 1}-${i}`, filename: f, size_bytes: 482113 + i * 9000 } : f)),
       };
@@ -221,13 +245,16 @@ export function installClasses(m, opts = {}) {
     });
     return {
       id: c.id, name: L(c.name), term: c.term, location: c.location ? L(c.location) : null, status: c.status, timezone: "Asia/Taipei",
-      start_date: c.startDate, end_date: c.endDate, weekday: c.weekday, start_time: `${c.start}:00`, end_time: `${c.end}:00`,
+      start_date: c.startDate, end_date: c.endDate, schedule_slots: slotsOf(c).map(slotPublic),
       boot_lead_minutes: c.boot, shutdown_grace_minutes: c.grace,
       course_version_id: env ? env.version_id : null,
       course_environment: env ? { id: env.id, version_id: env.version_id, name: env.name, version: env.version, status: "published" } : null,
       machine_nodes: nodes, students: members, member_count: members.length,
-      instructor_machine: c.teacher && c.status !== "planning"
-        ? { user_id: TEACHER_ID, machines: nodes.map((n, j) => ({ machine_node_id: n.id, vmid: c.vmBase - 10 + j, status: "completed", error: null })) } : null,
+      // Late additions once the class is active: the governance limit and how many were added (none here).
+      late_join: { limit: 5, used: 0 },
+      // The class owner's own set (c.teacher): enrolled from the day the class is created, built with the students' machines.
+      instructor_machine: c.teacher
+        ? { user_id: TEACHER_ID, machines: c.status === "planning" ? [] : nodes.map((n, j) => ({ machine_node_id: n.id, vmid: c.vmBase - 10 + j, status: "completed", error: null })) } : null,
       weeks, provision_jobs: jobs, ready_machines: ready, total_machines: total,
       topology_edges: env ? env.edges : [], node_positions: env ? Object.fromEntries(env.nodes.map((n) => [n.node_key, { x: n.position_x, y: n.position_y }])) : {},
       publications: env ? env.publications : [],
@@ -236,6 +263,8 @@ export function installClasses(m, opts = {}) {
     };
   }
   st.classObj = (key) => classObj(st.classes[key]);
+  // Request body slots ({ id?, weekday, start_time, end_time }) -> the demo's own shape; kept slots keep their id.
+  const slotsIn = (slots) => (slots || []).map((s) => ({ id: s.id ?? `slot-n${(st.slotSeq = (st.slotSeq || 0) + 1)}`, weekday: s.weekday, start: String(s.start_time).slice(0, 5), end: String(s.end_time).slice(0, 5) }));
 
   const P = "^/api/v1/teaching-classes/([^/]+)";
   const R = (s) => new RegExp(P + s + "$");
@@ -243,33 +272,43 @@ export function installClasses(m, opts = {}) {
   const notFound = { __status: 404, __body: { detail: "Class not found" } };
   const wrap = (fn) => ({ mt, body, ...rest }) => { const c = get(mt); return c ? fn(c, body, rest) : notFound; };
 
-  // Who can be added: anyone with a 1115xxxx-style student ID; teacher emails are rejected.
-  function addEmails(c, emails) {
+  // Who can be added: anyone with a 1115xxxx-style student ID. The class owner's own address (lin@) and
+  // administrator accounts are rejected. Other teachers can join a roster as students, but no scene pastes one.
+  // Any other address has no account yet. It comes back as not found; when the teacher confirms
+  // (invite: the request's invite_unregistered) it joins the roster as a student who has not registered.
+  // st.inviteAvailable: the platform has a way to register, so the page offers that confirmation.
+  function addEmails(c, emails, { invite = false } = {}) {
     const r = roster(c);
     const notFound = [];
     const invalid = [];
+    const invited = [];
+    const invalidEmail = [];
     let added = 0;
     for (const raw of emails) {
       const email = String(raw).trim().toLowerCase();
       if (!email) continue;
-      if (/^(lin|chen|wu|admin)@/.test(email)) { invalid.push(email); continue; }
-      if (!/^\d{8}@ntub\.edu\.tw$/.test(email)) { notFound.push(email); continue; }
+      if (/^(lin|admin)@/.test(email)) { invalid.push(email); continue; }
+      const known = /^\d{8}@ntub\.edu\.tw$/.test(email);
+      if (!known && !(invite && st.inviteAvailable)) { notFound.push(email); continue; }
+      if (!known && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { invalidEmail.push(email); continue; }
       if (r.some((x) => x.email === email)) continue;
       const i = r.length;
       const p = person(m, c.prefix, i);
-      r.push({ ...p, email, sid: email.slice(0, 8), idx: i, joined: iso(NOW) });
+      if (known) r.push({ ...p, email, sid: email.slice(0, 8), idx: i, joined: iso(NOW) });
+      else { r.push({ ...p, name: null, email, idx: i, joined: iso(NOW), registered: false }); invited.push(email); }
       added++;
     }
     c.students = r.length;
-    return { added, not_found: notFound, invalid_role: invalid, class: classObj(c) };
+    return { added, not_found: notFound, invalid_role: invalid, invited, invalid_email: invalidEmail,
+      invite_available: Boolean(st.inviteAvailable) && notFound.length > 0, class: classObj(c) };
   }
 
   m.use([
     ["GET", /^\/api\/v1\/teaching-classes\/?$/, () => Object.values(st.classes).filter((c) => !c.hidden).map(classObj)],
     ["POST", /^\/api\/v1\/teaching-classes\/?$/, ({ body }) => {
       const c = { id: CID(30), name: [body.name, body.name], term: body.term, location: body.location ? [body.location, body.location] : null, status: "planning",
-        weekday: body.weekday, start: String(body.start_time).slice(0, 5), end: String(body.end_time).slice(0, 5), startDate: body.start_date, endDate: body.end_date,
-        boot: body.boot_lead_minutes, grace: body.shutdown_grace_minutes, env: null, students: 0, prefix: "115570", vmBase: 38100, weeks: {}, created: iso(NOW) };
+        slots: slotsIn(body.slots), startDate: body.start_date, endDate: body.end_date,
+        boot: body.boot_lead_minutes, grace: body.shutdown_grace_minutes, env: null, students: 0, prefix: "115570", vmBase: 38100, teacher: true, weeks: {}, created: iso(NOW) };
       st.classes.created = c;
       return { __status: 201, __body: classObj(c) };
     }],
@@ -278,28 +317,33 @@ export function installClasses(m, opts = {}) {
       if (b.name) c.name = [b.name, b.name];
       if (b.location !== undefined) c.location = b.location ? [b.location, b.location] : null;
       Object.assign(c, {
-        term: b.term ?? c.term, weekday: b.weekday ?? c.weekday, startDate: b.start_date ?? c.startDate, endDate: b.end_date ?? c.endDate,
-        start: b.start_time ? String(b.start_time).slice(0, 5) : c.start, end: b.end_time ? String(b.end_time).slice(0, 5) : c.end,
+        term: b.term ?? c.term, slots: b.slots ? slotsIn(b.slots) : c.slots, startDate: b.start_date ?? c.startDate, endDate: b.end_date ?? c.endDate,
         boot: b.boot_lead_minutes ?? c.boot, grace: b.shutdown_grace_minutes ?? c.grace,
       });
       return classObj(c);
     })],
     ["GET", R("/capacity-preview"), wrap((c) => {
       const env = envOf(c);
-      const n = roster(c).length;
+      // Sets to build: one per student, plus the class owner's own set.
+      const n = roster(c).length + (c.teacher ? 1 : 0);
       if (st.capacityFail) return { __delay: 300, __body: { ready: false, issues: st.capacityFail, student_count: n, machine_count: 0, cpu_cores: 0, memory_mb: 0, disk_gb: 0, ip_count: 0 } };
       const e = env.per_student;
       return { __delay: 300, __body: { student_count: n, machines_per_student: e.machines, machine_count: n * e.machines, cpu_cores: n * e.cpu_cores, memory_mb: n * e.memory_mb,
         disk_gb: n * e.disk_gb, ip_count: n * e.machines, network_count: n, available_ips: 412, ready: true, issues: [], cluster_checked: true, placement_plan: {} } };
     })],
-    ["POST", R("/students"), wrap((c, b) => addEmails(c, b?.emails || []))],
+    ["POST", R("/students"), wrap((c, b) => addEmails(c, b?.emails || [], { invite: b?.invite_unregistered === true }))],
     ["POST", R("/students/import-csv"), wrap((c) => {
       const emails = Array.from({ length: 28 }, (_, i) => `${c.prefix}${String(roster(c).length + i + 1).padStart(2, "0")}@ntub.edu.tw`);
       const res = addEmails(c, emails);
-      if (st.csvRejects) { res.not_found = st.csvRejects.notFound; res.invalid_role = st.csvRejects.invalid; }
+      if (st.csvRejects) {
+        res.not_found = st.csvRejects.notFound;
+        res.invalid_role = st.csvRejects.invalid;
+        res.invite_available = Boolean(st.inviteAvailable) && res.not_found.length > 0;
+      }
       return { __delay: 300, __body: res };
     })],
-    // A whole school class from User Management; its homeroom teacher is listed as not a student.
+    // A whole school class from User Management. A group import only takes students, so its homeroom
+    // teacher is listed as not a student.
     ["POST", R("/students/import-group"), wrap((c) => {
       const emails = Array.from({ length: 6 }, (_, i) => `${c.prefix}${String(roster(c).length + i + 1).padStart(2, "0")}@ntub.edu.tw`);
       const res = addEmails(c, [...emails, "lin@ntub.edu.tw"]);
@@ -311,6 +355,10 @@ export function installClasses(m, opts = {}) {
       c.students = c._roster.length;
       return classObj(c);
     })],
+    ["PUT", R("/instructor-machine"), wrap((c, b) => {
+      c.teacher = Boolean(b?.enabled);
+      return classObj(c);
+    })],
     ["PUT", R("/course"), wrap((c, b) => {
       const key = Object.keys(envs).find((k) => envs[k].version_id === b?.course_version_id);
       c.env = key || c.env;
@@ -320,7 +368,8 @@ export function installClasses(m, opts = {}) {
       c.weeks = {};
       for (const w of Array.isArray(b) ? b : []) {
         const prev = classObj(c);
-        c.weeks[w.week_number] = { title: w.title, status: w.status, files: (w.files || []).map((f) => ({ id: f.id || f.file_id, filename: f.filename || f.name || "file" })) };
+        // Meetings are addressed by id (wk-<class>-<position>), not by week number: a week can hold several.
+        c.weeks[Number(String(w.id).split("-").pop())] = { title: w.title, status: w.status, files: (w.files || []).map((f) => ({ id: f.id || f.file_id, filename: f.filename || f.name || "file" })) };
         void prev;
       }
       return classObj(c);

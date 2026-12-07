@@ -11,7 +11,7 @@ const BARS = 24;
  * 票根的條碼是進度——準備中是班級設定步驟，其餘是機器建立。
  *
  * @param {string} status   班級狀態，決定狀態點與條碼的顏色
- * @param {{ key: string, label: string, value: string, note?: string }[]} fields 票面欄位（note 接在標籤後面、用點隔開）
+ * @param {{ key: string, label: string, value: string | string[], note?: string }[]} fields 票面欄位（note 接在標籤後面、用點隔開；value 給陣列時一項一行）
  * @param {{ label: string, done: number, total: number }} progress 票根的進度
  * @param {(event) => void} onOpen 點票券：準備中回到設定步驟，其餘進入班級（列表在勾選狀態下改成勾選）
  * @param {boolean} selectable 右上角疊著批量勾選框（由列表放），學期往左讓出位置
@@ -44,7 +44,9 @@ export default function ClassTicket({ id, status, statusLabel, term, title, hint
                   {field.label}
                   {field.note && <span className={styles.fieldNote}>{field.note}</span>}
                 </span>
-                <span className={styles.fieldValue}>{field.value}</span>
+                {[].concat(field.value).map((line, index) => (
+                  <span key={index} className={styles.fieldValue}>{line}</span>
+                ))}
               </span>
             ))}
           </span>

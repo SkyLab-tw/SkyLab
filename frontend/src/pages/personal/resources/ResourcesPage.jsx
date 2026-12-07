@@ -30,6 +30,7 @@ import { useQueryView } from "../../../hooks/useQueryLoadState";
 import TerminalDialog from "./TerminalDialog";
 import VncDialog from "./VncDialog";
 import DesktopClientPrompt from "./DesktopClientPrompt";
+import WireGuardConfigDialog from "./WireGuardConfigDialog";
 import { LIVE_STATUSES, isRowBackgroundClick, machineSpecLabel, resourceRowKey, statusAfterAction } from "./resourceRows";
 import { isExpiryFromWindow } from "./detail/lifecycleFormat";
 import QuotaUsageBar from "../../../components/QuotaUsageBar/QuotaUsageBar";
@@ -989,6 +990,8 @@ export default function ResourcesPage() {
   const queryClient = useQueryClient();
   const { user } = useAuth();
   const [guideDemo, setGuideDemo] = useState(false);
+  const [wireGuardOpen, setWireGuardOpen] = useState(false);
+  const wireGuardDialog = useDialogPresence(wireGuardOpen);
 
   /* 清單與建立中的申請都走 TanStack Query：背景 30 秒刷新（開機中 5 秒、有建立中申請 5 秒）、
      分頁隱藏時暫停、切回來超過 5 秒才重抓，換頁回來先顯示快取再背景更新 */
@@ -1101,6 +1104,11 @@ export default function ResourcesPage() {
               </DesktopClientPrompt>
             ) : link;
           })}
+          {/* 不裝連線 App 的另一條路：下載設定檔匯入自己的 WireGuard */}
+          <button type="button" className={styles.btnSecondary} onClick={() => setWireGuardOpen(true)}>
+            <MIcon name="vpn_key" size={16} />
+            {t("ResourcesPage.wireGuardConfig")}
+          </button>
           {showHeaderRequest && (
             <button
               type="button"
@@ -1158,6 +1166,9 @@ export default function ResourcesPage() {
         )}
       </div>
 
+      {wireGuardDialog.open && (
+        <WireGuardConfigDialog closing={wireGuardDialog.closing} onClose={() => setWireGuardOpen(false)} />
+      )}
     </div>
   );
 }

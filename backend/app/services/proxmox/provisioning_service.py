@@ -13,6 +13,7 @@ from app.core.i18n import t
 from app.core.security import decrypt_value, encrypt_value
 from app.domain import username_policy
 from app.domain.placement import advisor as placement_advisor
+from app.domain.placement.window import occupancy_window
 from app.exceptions import ProxmoxError, UsernamePolicyError
 from app.infrastructure.proxmox import (
     get_connection_id_for_node,
@@ -449,15 +450,18 @@ def _select_request_placement(
         )
         if not placement.plan.feasible or not placement.node:
             reserved_requests = []
-            if getattr(db_request, "start_at", None) and getattr(
-                db_request, "end_at", None
-            ):
+            # 無期限的申請（沒有 end_at）也有時段：從開始時間起一直佔著
+            window_start, window_end = occupancy_window(
+                getattr(db_request, "start_at", None),
+                getattr(db_request, "end_at", None),
+            )
+            if window_start and window_end:
                 reserved_requests = [
                     item
                     for item in vm_request_repo.get_approved_vm_requests_overlapping_window(
                         session=session,
-                        window_start=db_request.start_at,
-                        window_end=db_request.end_at,
+                        window_start=window_start,
+                        window_end=window_end,
                     )
                     if item.id != db_request.id
                 ]

@@ -90,6 +90,47 @@ describe("TeachingClassesService", () => {
     expect(JSON.parse(init.body)).toEqual({ group_id: "group-1" });
   });
 
+  test("adds students, and only reserves accounts for unregistered emails when asked", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonRes({ added: 1 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await TeachingClassesService.addStudents("class-1", ["a@x.edu"]);
+    await TeachingClassesService.addStudents("class-1", ["new@x.edu"], { inviteUnregistered: true });
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain("/api/v1/teaching-classes/class-1/students");
+    expect(init.method).toBe("POST");
+    // 預設不帶：找不到帳號的信箱先退回給老師看
+    expect(JSON.parse(init.body)).toEqual({ emails: ["a@x.edu"] });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
+      emails: ["new@x.edu"],
+      invite_unregistered: true,
+    });
+  });
+
+  test("retries one late-added student's machines", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonRes({ id: "c1" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await TeachingClassesService.retryStudentMachines("c1", "s1");
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain("/api/v1/teaching-classes/c1/students/s1/retry-machines");
+    expect(init.method).toBe("POST");
+  });
+
+  test("turns the class owner's own set of machines on or off", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonRes({ id: "class-1" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await TeachingClassesService.setInstructorMachine("class-1", false);
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain("/api/v1/teaching-classes/class-1/instructor-machine");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(init.body)).toEqual({ enabled: false });
+  });
+
   test("batch review listing asks for every status, not just pending", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonRes([]));
     vi.stubGlobal("fetch", fetchMock);

@@ -25,10 +25,29 @@ export function rocTermOf(date) {
   return `${academicYear - 1911}-${semester}`;
 }
 
+/** 一週最多幾個時段（後端 app/domain/class_schedule.py 的 MAX_SLOTS，改一邊要改另一邊） */
+export const MAX_SLOTS = 7;
+
+/** 後端的時段（snake_case、時間帶秒）→ 表單用的時段；key 給清單當穩定的 React key */
+function formSlot(slot) {
+  return {
+    key: String(slot.id),
+    id: String(slot.id),
+    weekday: Number(slot.weekday),
+    startTime: String(slot.start_time ?? "").slice(0, 5),
+    endTime: String(slot.end_time ?? "").slice(0, 5),
+  };
+}
+
+/**
+ * 班級課表表單。一週上幾次就有幾個時段（slots），各時段的時間可以不同；
+ * 新班級預設一個時段，在開始日（下週一）那天。
+ */
 export function createClassScheduleForm(item = null, today = new Date()) {
   const start = new Date(today);
   start.setDate(start.getDate() + ((8 - start.getDay()) % 7));
   const end = addMonthsClamped(start, 4);
+  const savedSlots = item?.schedule_slots ?? [];
 
   return {
     name: item?.name ?? "",
@@ -36,14 +55,89 @@ export function createClassScheduleForm(item = null, today = new Date()) {
     location: item?.location ?? "",
     startDate: item?.startDate ?? item?.start_date ?? localDate(start),
     endDate: item?.endDate ?? item?.end_date ?? localDate(end),
-    weekday: item?.weekday ?? (start.getDay() + 6) % 7,
-    startTime:
-      item?.startTime ?? String(item?.start_time ?? "13:10").slice(0, 5),
-    endTime: item?.endTime ?? String(item?.end_time ?? "16:00").slice(0, 5),
+    slots: savedSlots.length
+      ? savedSlots.map(formSlot)
+      : [{ key: "new-1", id: null, weekday: (start.getDay() + 6) % 7, startTime: "13:10", endTime: "16:00" }],
     bootLeadMinutes: item?.bootLeadMinutes ?? item?.boot_lead_minutes ?? 10,
     shutdownGraceMinutes:
       item?.shutdownGraceMinutes ?? item?.shutdown_grace_minutes ?? 30,
   };
+}
+
+/** 多一個時段：排在下一個還沒有課的星期幾，時間先照最後一個時段 */
+export function addSlot(form) {
+  if (form.slots.length >= MAX_SLOTS) return form;
+  const last = form.slots.at(-1);
+  const taken = new Set(form.slots.map((slot) => Number(slot.weekday)));
+  let weekday = (Number(last.weekday) + 1) % 7;
+  for (let step = 0; step < 7 && taken.has(weekday); step += 1) weekday = (weekday + 1) % 7;
+  const keys = new Set(form.slots.map((slot) => slot.key));
+  let number = 1;
+  while (keys.has(`new-${number}`)) number += 1;
+  return {
+    ...form,
+    slots: [...form.slots, { key: `new-${number}`, id: null, weekday, startTime: last.startTime, endTime: last.endTime }],
+  };
+}
+
+/** 拿掉一個時段；至少要留一個 */
+export function removeSlot(form, key) {
+  if (form.slots.length <= 1) return form;
+  return { ...form, slots: form.slots.filter((slot) => slot.key !== key) };
+}
+
+export function updateSlot(form, key, patch) {
+  return { ...form, slots: form.slots.map((slot) => (slot.key === key ? { ...slot, ...patch } : slot)) };
+}
+
+/** "2026-09-07" → 當天 UTC 零時的毫秒數；不是日期回 NaN */
+function dayStamp(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value ?? ""));
+  return match ? Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])) : Number.NaN;
+}
+
+const DAY_MS = 86_400_000;
+
+/** 期間內共幾次上課：每個時段在開始日到結束日（含頭尾）之間出現幾次的總和 */
+export function countMeetings(form) {
+  const first = dayStamp(form.startDate);
+  const last = dayStamp(form.endDate);
+  if (Number.isNaN(first) || Number.isNaN(last) || last < first) return 0;
+  const days = Math.round((last - first) / DAY_MS) + 1;
+  // 週一是 0（後端的 weekday 也是）
+  const firstWeekday = (new Date(first).getUTCDay() + 6) % 7;
+  return form.slots.reduce((total, slot) => {
+    const offset = (Number(slot.weekday) - firstWeekday + 7) % 7;
+    return total + (offset < days ? Math.floor((days - 1 - offset) / 7) + 1 : 0);
+  }, 0);
+}
+
+/**
+ * 這份課表為什麼還不能存；可以存回 null。規則與後端相同
+ * （class_schedule.slot_problem 加上「期間內至少要有一次上課」），先擋下來老師不必等伺服器回錯。
+ */
+export function scheduleProblem(form) {
+  const first = dayStamp(form.startDate);
+  const last = dayStamp(form.endDate);
+  if (Number.isNaN(first) || Number.isNaN(last)) return "dates_missing";
+  if (last < first) return "date_order";
+  if (!form.slots.length) return "no_slots";
+  if (form.slots.length > MAX_SLOTS) return "too_many_slots";
+  if (form.slots.some((slot) => !slot.startTime || !slot.endTime)) return "time_missing";
+  // "HH:MM" 字串可以直接比大小
+  if (form.slots.some((slot) => slot.endTime <= slot.startTime)) return "end_not_after_start";
+  const overlaps = form.slots.some((slot, index) =>
+    form.slots.some(
+      (other, otherIndex) =>
+        otherIndex > index &&
+        Number(other.weekday) === Number(slot.weekday) &&
+        slot.startTime < other.endTime &&
+        other.startTime < slot.endTime,
+    ),
+  );
+  if (overlaps) return "overlap";
+  if (countMeetings(form) === 0) return "no_sessions";
+  return null;
 }
 
 export function classSchedulePayload(form) {
@@ -53,9 +147,13 @@ export function classSchedulePayload(form) {
     location: form.location.trim() || null,
     start_date: form.startDate,
     end_date: form.endDate,
-    weekday: Number(form.weekday),
-    start_time: form.startTime,
-    end_time: form.endTime,
+    // 既有的時段帶 id：它各週的主題、教材、AI 導師檢查都留著，只是日期跟著搬；新增的不帶
+    slots: form.slots.map((slot) => ({
+      ...(slot.id ? { id: slot.id } : {}),
+      weekday: Number(slot.weekday),
+      start_time: slot.startTime,
+      end_time: slot.endTime,
+    })),
     boot_lead_minutes: Number(form.bootLeadMinutes),
     shutdown_grace_minutes: Number(form.shutdownGraceMinutes),
   };

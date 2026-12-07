@@ -37,7 +37,7 @@ elements:
   - id: batchreview.recurrence
     role: readonly
     label: 週期排程
-    help: 這批機器會依課表每週定時開機；按「查看未來時段」可以列出接下來 5 個開機時段再決定。
+    help: 這批機器會依班級的課表每週定時開機：這裡列出班級每週的上課時段（一週上好幾次就有好幾段），以及上課前幾分鐘開機、下課後幾分鐘關機；按「查看未來時段」可以列出接下來 5 個開機時段再決定。
   - id: batchreview.members
     role: list
     label: 批次成員

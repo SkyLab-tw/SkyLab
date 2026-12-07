@@ -70,9 +70,7 @@ def _class(**overrides) -> SimpleNamespace:
         "status": TeachingClassStatus.active,
         "timezone": "Asia/Taipei",
         "start_date": date(2026, 9, 1),
-        "start_time": time(8, 0),
         "end_date": date(2027, 1, 31),
-        "end_time": time(18, 0),
         "resources_reclaimed_at": None,
         "reclaim_requested_at": None,
     }
@@ -84,9 +82,6 @@ def _job(**overrides) -> SimpleNamespace:
     defaults: dict = {
         "id": uuid.uuid4(),
         "teaching_class_id": uuid.uuid4(),
-        "recurrence_rule": "FREQ=WEEKLY;BYDAY=WE;BYHOUR=9;BYMINUTE=0",
-        "recurrence_duration_minutes": 120,
-        "schedule_timezone": None,
         "next_window_start": None,
         "next_window_end": None,
     }
@@ -157,6 +152,9 @@ def test_recurrence_windows_refresh_batch_jobs(monkeypatch) -> None:
     window = (NOW + timedelta(hours=2), NOW + timedelta(hours=4))
     active_class = _class()
     archived_class = _class(status=TeachingClassStatus.archived)
+    # 課表資料壞掉、算不出時段的班級；以及之後都沒課了的班級
+    broken_class = _class()
+    finished_class = _class()
 
     no_class_with_window = _job(
         next_window_start=NOW - timedelta(hours=2),
@@ -167,24 +165,24 @@ def test_recurrence_windows_refresh_batch_jobs(monkeypatch) -> None:
         teaching_class_id=active_class.id,
         next_window_end=NOW + timedelta(minutes=30),
     )
-    broken = _job(teaching_class_id=active_class.id, recurrence_rule="broken")
-    fresh = _job(teaching_class_id=active_class.id, recurrence_rule="fresh")
+    broken = _job(teaching_class_id=broken_class.id)
+    broken_sibling = _job(teaching_class_id=broken_class.id)
+    fresh = _job(teaching_class_id=active_class.id)
+    fresh_sibling = _job(teaching_class_id=active_class.id)
     exhausted = _job(
-        teaching_class_id=active_class.id,
-        recurrence_rule="exhausted",
-        recurrence_duration_minutes=None,
+        teaching_class_id=finished_class.id,
         next_window_start=NOW - timedelta(days=7),
         next_window_end=NOW - timedelta(days=7),
     )
-    references: list[datetime] = []
+    computed: list[tuple[uuid.UUID, datetime]] = []
 
-    def _active(*, rule, duration_minutes, timezone, now):
-        references.append(now)
-        if rule == "broken":
-            raise ValueError("bad rrule")
-        return None if rule == "exhausted" else window
+    def _window(_session, teaching_class, now):
+        computed.append((teaching_class.id, now))
+        if teaching_class is broken_class:
+            raise ValueError("bad slots")
+        return None if teaching_class is finished_class else window
 
-    monkeypatch.setattr(rs, "compute_active_or_next_window", _active)
+    monkeypatch.setattr(rs, "_class_boot_window", _window)
     session = _use_session(
         monkeypatch,
         _FakeSession(
@@ -194,11 +192,16 @@ def test_recurrence_windows_refresh_batch_jobs(monkeypatch) -> None:
                     archived_no_window,
                     still_valid,
                     broken,
+                    broken_sibling,
                     fresh,
+                    fresh_sibling,
                     exhausted,
                 ]
             },
-            {active_class.id: active_class, archived_class.id: archived_class},
+            {
+                item.id: item
+                for item in (active_class, archived_class, broken_class, finished_class)
+            },
         ),
     )
 
@@ -207,15 +210,17 @@ def test_recurrence_windows_refresh_batch_jobs(monkeypatch) -> None:
     assert no_class_with_window.next_window_start is None
     assert no_class_with_window.next_window_end is None
     assert (fresh.next_window_start, fresh.next_window_end) == window
+    assert (fresh_sibling.next_window_start, fresh_sibling.next_window_end) == window
+    assert (broken.next_window_start, broken_sibling.next_window_start) == (None, None)
     assert (exhausted.next_window_start, exhausted.next_window_end) == (None, None)
-    assert session.added == [no_class_with_window, fresh, exhausted]
+    assert session.added == [no_class_with_window, fresh, fresh_sibling, exhausted]
     assert session.commits == 1
-    # 班級開課時間早於 now，參考時間取 now
-    assert references == [NOW, NOW, NOW]
-
-
-def test_class_schedule_reference_without_class_is_now() -> None:
-    assert rs._class_schedule_reference(None, _job(), NOW) == NOW
+    # 開機時段每個班級一輪只算一次，算不出來的班級也只試一次
+    assert computed == [
+        (broken_class.id, NOW),
+        (active_class.id, NOW),
+        (finished_class.id, NOW),
+    ]
 
 
 # ---------------------------------------------------------------------------

@@ -21,7 +21,12 @@ from app.repositories import user as user_repo
 from app.repositories.ldap_config import get_ldap_config, update_ldap_config
 from app.schemas import Token, TotpChallenge, UserUpdate
 from app.schemas.ldap import LdapConfigUpdate, LdapTestResult
-from app.services.user import audit_service, totp_service, turnstile_service
+from app.services.user import (
+    audit_service,
+    roster_invite_service,
+    totp_service,
+    turnstile_service,
+)
 from app.services.user.tokens import create_token_pair
 
 logger = logging.getLogger(__name__)
@@ -224,6 +229,23 @@ def login_ldap(
         session.commit()
         session.refresh(user)
         logger.info("Auto-created LDAP user %s with role %s", info.email, role.value)
+    elif roster_invite_service.is_unregistered(user):
+        # 還沒完成註冊的帳號（自己註冊到一半，或老師先加進班級名單替學生留的）：
+        # 目錄驗證過就是本人，比照首次登入自動建帳，收不收由同一個開關決定。
+        # 名下的班級與機器原封不動；角色交給下面的 _sync_role_from_directory。
+        if not config.auto_create_users:
+            _fail(f"no local account for {info.email}")
+            raise BadRequestError(t("ldapAuth.accountNotRegistered"))
+        user.is_active = True
+        user.registration_status = "approved"
+        user.auth_source = "ldap"
+        user.full_name = user.full_name or info.full_name
+        # 還沒點的信箱驗證連結一併作廢
+        user.token_version += 1
+        session.add(user)
+        session.commit()
+        session.refresh(user)
+        logger.info("LDAP login finished the registration of %s", info.email)
     else:
         if user.auth_source != "ldap":
             # 標記欄位晚於帳號出現（或帳號先由管理員手動建立）：

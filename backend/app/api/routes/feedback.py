@@ -1,8 +1,12 @@
-"""使用者回饋：任何登入者可送出；清單、處理狀態與刪除只給管理員"""
+"""使用者回饋：任何登入者可送出（可附圖）；清單、附圖、處理狀態與刪除只給管理員"""
 
 import uuid
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
 
 from app.api.deps import AdminUser, CurrentUser, SessionDep
 from app.api.deps.rate_limit import rate_limit_by_user
@@ -14,6 +18,7 @@ from app.schemas.user_feedback import (
     UserFeedbackStatusUpdate,
 )
 from app.services.system import feedback_service
+from app.utils.image_type import IMAGE_EXTENSIONS
 
 router = APIRouter(prefix="/feedback", tags=["feedback"])
 
@@ -27,13 +32,38 @@ submit_rate_limit = rate_limit_by_user(scope="feedback", limit=10, window_second
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(submit_rate_limit)],
 )
-def submit_feedback(
-    feedback_in: UserFeedbackCreate,
+async def submit_feedback(
     session: SessionDep,
     current_user: CurrentUser,
+    category: Annotated[UserFeedbackCategory, Form()],
+    content: Annotated[str, Form(description="回饋內容，5 到 2000 個字")],
+    app_version: Annotated[str | None, Form()] = None,
+    images: Annotated[
+        list[UploadFile] | None,
+        File(description="附圖：最多 3 張，每張 5 MB 以內的 PNG／JPEG／WebP／GIF"),
+    ] = None,
 ):
-    return feedback_service.create(
-        session=session, feedback_in=feedback_in, user=current_user
+    """送出回饋。multipart/form-data：文字欄位之外，附圖用重複的 ``images`` 檔案欄位。"""
+    try:
+        feedback_in = UserFeedbackCreate(
+            category=category, content=content, app_version=app_version
+        )
+    except ValidationError as exc:
+        # 跟 FastAPI 自己驗證 body 失敗時同一種 422，欄位位置補上 body
+        raise RequestValidationError(
+            [
+                {**error, "loc": ("body", *error["loc"])}
+                for error in exc.errors(include_url=False, include_context=False)
+            ]
+        ) from exc
+    # 讀上傳檔留在 event loop（UploadFile 的 async read）；同步的 DB 寫入丟到 worker thread
+    uploads = await feedback_service.read_images(images or [])
+    return await run_in_threadpool(
+        feedback_service.create,
+        session=session,
+        feedback_in=feedback_in,
+        user=current_user,
+        images=uploads,
     )
 
 
@@ -48,6 +78,36 @@ def list_feedback(
 ):
     return feedback_service.list_all(
         session=session, skip=skip, limit=limit, status=status, category=category
+    )
+
+
+@router.get(
+    "/{feedback_id}/attachments/{attachment_id}",
+    response_class=Response,
+    responses={200: {"content": {"image/*": {}}}},
+)
+def get_feedback_attachment(
+    feedback_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+    session: SessionDep,
+    current_user: AdminUser,
+) -> Response:
+    """附圖的圖片內容（管理員）。截圖可能拍到別的資料，所以要帶登入憑證、也不讓瀏覽器快取。"""
+    attachment = feedback_service.get_attachment(
+        session=session, feedback_id=feedback_id, attachment_id=attachment_id
+    )
+    extension = IMAGE_EXTENSIONS.get(attachment.content_type, "")
+    return Response(
+        content=attachment.data,
+        media_type=attachment.content_type,
+        # 類型是伺服器依檔頭判定的；全站的安全標頭已經帶 X-Content-Type-Options: nosniff，
+        # 瀏覽器不會自己再猜成別的
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": (
+                f'inline; filename="feedback-{attachment.id}{extension}"'
+            ),
+        },
     )
 
 

@@ -47,6 +47,7 @@
   "wireguard.syncPeerFailed": "Unable to synchronize the WireGuard peer on Gateway VM",
   "wireguard.revokePeerFailed": "Unable to revoke the WireGuard peer on Gateway VM",
   "wireguard.inspectStateFailed": "Unable to inspect WireGuard state on Gateway VM",
+  "wireguard.manualConfigNotFound": "No WireGuard config has been generated yet",
 
   "ipManagement.gatewayIpLabel": "Gateway IP",
   "ipManagement.gatewayVmIpLabel": "Gateway VM IP",

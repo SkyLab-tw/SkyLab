@@ -136,13 +136,19 @@ Include the version shown here when you report a problem.
 
 ### Send feedback
 
-The **About** tab also has a **Feedback** card, for reporting a problem or suggesting an improvement without leaving SkyLab.
+You can report a problem or suggest an improvement without leaving SkyLab, right on the page where you ran into it.
 
-1. Choose a type: **Bug report**, **Suggestion** or **Other**.
-2. Describe what happened or what you would like: which page, what you did, and what you expected instead. Write at least 5 characters; the limit is 2,000.
-3. Click **Send feedback**. "Thanks, your feedback has been received!" confirms it. The text box is cleared and the type stays selected, so you can send another one.
+1. Click **Report a problem** at the bottom of the sidebar (it is on every page) to open the **Report a problem or suggestion** dialog.
+2. Choose a type: **Bug report**, **Suggestion** or **Other**.
+3. Describe what happened or what you would like: which page, what you did, and what you expected instead. Write at least 5 characters; the limit is 2,000.
+4. When something on screen is hard to put into words, attach a screenshot: click **Attach images** to pick files, paste a screenshot straight into the form (Ctrl+V), or drag images into the form. One feedback takes up to 3 images; to drop one, click the ✕ in the corner of its thumbnail.
+5. Click **Send feedback**. "Thanks, your feedback has been received!" confirms it.
 
-Only administrators can read what you send, and no GitHub account is needed. The version you are using is attached automatically. If you leave the page with text you have not sent, SkyLab asks before discarding it.
+Only administrators can see what you send, images included, and no GitHub account is needed. The version you are using is attached automatically. Images can be PNG, JPEG, WebP or GIF, up to 5 MB each; larger ones are shrunk automatically first. Images alone cannot be sent without any text.
+
+If you close the dialog, the text and images you had not sent are kept and are still there the next time you click **Report a problem**; they are only cleared when you reload the page or sign out.
+
+The **Feedback** card on the **About** tab is the same form, and you can send from there too: after sending, the text and images are cleared and the type stays selected, so you can send another one. If you leave the page with something you have not sent, SkyLab asks before discarding it.
 
 ![Send feedback (numbers match the steps above)](/manual-shots/en/account/s13.webp)
 
@@ -166,6 +172,7 @@ Only administrators can read what you send, and no GitHub account is needed. The
 - Appearance settings (colors, pattern, background image, style, color mode) are saved only in the current browser. On another computer or browser you set them again.
 - A very large background image that is still too big after compression is refused; choose a smaller one.
 - The avatar upload accepts image files only.
+- One feedback takes up to 3 images, in PNG, JPEG, WebP or GIF, up to 5 MB each. Images in other formats and oversized images are converted and shrunk automatically first; one that is still over 5 MB afterwards cannot be attached.
 - The email-change link is valid for 1 hour. Until you open it, your old email stays in use.
 - Deleting the account is refused while you still own machines (remove them first), and for a teacher who owns classes (ask an administrator to disable the account or reassign the class).
 - Changing the password signs you out everywhere.

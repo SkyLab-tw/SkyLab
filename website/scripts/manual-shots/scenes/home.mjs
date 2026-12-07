@@ -71,8 +71,11 @@ const dateKey = (ms) => new Date(ms + 8 * H).toISOString().slice(0, 10);
 function teacherMocks(m) {
   // The greeting uses the first word of the name; "Prof. Lin" would read "Hi, Prof.".
   m.state.meExtra = { ...m.state.meExtra, full_name: m.L("Chih-Ming Lin", "林志明") };
+  // Each demo class meets once a week for three hours.
+  const endOf = (start) => `${String(Number(start.slice(0, 2)) + 3).padStart(2, "0")}${start.slice(2)}`;
   const cls =(id, name, status, weekday, start_time, members, nodes, ready, total) => ({
-    id, name, status, weekday, start_time, member_count: members,
+    id, name, status, member_count: members,
+    schedule_slots: [{ id: `${id}-slot`, weekday, start_time, end_time: endOf(start_time) }],
     start_date: dateKey(NOW - 28 * D), end_date: dateKey(NOW + 95 * D),
     machine_nodes: Array.from({ length: nodes }, (_, i) => ({ node_key: `node-${i}` })),
     ready_machines: ready, total_machines: total,

@@ -246,7 +246,8 @@ class VMRequestWindowAvailabilityRequest(BaseModel):
     ostemplate: str | None = Field(default=None, max_length=512)
     template_id: int | None = Field(default=None, ge=1)
     start_at: datetime
-    end_at: datetime
+    # 不帶＝沒有結束時間（無期限）：從開始時間起一直佔著容量
+    end_at: datetime | None = None
     mode: Literal["quick_template", "research", "scheduled"] = "research"
 
 
@@ -254,7 +255,9 @@ class VMRequestWindowAvailabilityResponse(BaseModel):
     status: Literal["available", "limited", "unavailable"]
     feasible: bool
     start_at: datetime
-    end_at: datetime
+    end_at: datetime | None = None
+    # 無期限的時段沒有長度：end_at 為空、時數與天數都是 0
+    open_ended: bool = False
     duration_hours: int = Field(ge=0)
     duration_days: float = Field(ge=0)
     summary: str

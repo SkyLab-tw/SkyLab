@@ -1,6 +1,8 @@
 """Teacher-facing classes, weekly content and multi-machine orchestration."""
 
 import uuid
+from collections.abc import Sequence
+from typing import Any
 
 from fastapi import APIRouter, File, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -26,6 +28,7 @@ from app.models import (
     CourseEnvironmentVersion,
     TeachingClass,
     TeachingClassMachineNode,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassStudentMachine,
@@ -56,11 +59,14 @@ from app.services.course_environment import upload_store
 from app.services.proxmox import proxmox_service
 from app.services.teaching import (
     class_capacity_service,
+    class_late_join_service,
     class_lifecycle_service,
     class_provision_service,
+    class_schedule_service,
     class_status_service,
 )
-from app.services.user import roster_csv, user_group_service
+from app.services.teaching.student_machine_mapping import late_join_user_ids
+from app.services.user import roster_csv, roster_invite_service, user_group_service
 from app.services.vm import pending_capacity
 
 router = APIRouter(prefix="/teaching-classes", tags=["teaching-classes"])
@@ -170,24 +176,68 @@ def _template_names_for_nodes(
     }
 
 
+def _week_dump(
+    week: TeachingClassWeek,
+    class_slots: Sequence[TeachingClassScheduleSlot],
+) -> dict:
+    """課次加上它那個時段的星期與上下課時間（時間只存在時段上）。
+
+    ``class_slots`` 是這個班級的全部時段；``label_detail`` 告訴前端除了第幾週
+    之外還要帶什麼才分得出是哪一次（一週一次的班級只要第幾週）。
+    """
+    slot, label_detail = class_schedule_service.meeting_slot(class_slots, week.slot_id)
+    return {
+        **week.model_dump(),
+        "weekday": slot.weekday,
+        "start_time": slot.start_time,
+        "end_time": slot.end_time,
+        "label_detail": label_detail,
+    }
+
+
+def _week_order(week: dict) -> tuple:
+    """課次依上課日、上課時間排：一週可以有好幾次，不能只看第幾週。"""
+    return (week["session_date"], week["start_time"], week["week_number"])
+
+
+def _student_row(
+    enrollment: TeachingClassStudent,
+    user: User | None,
+    machines: list[dict[str, Any]],
+    late_ids: set[uuid.UUID],
+) -> dict[str, Any]:
+    """名單上的一列（學生，或老師自己那一列 instructor_machine）。
+
+    ``late_ids`` 是 ``late_join_user_ids`` 的結果。``late_join_error`` 是補加後
+    網路設定失敗的內部訊息，不能出現在回應裡：只帶 ``late_join_failed`` 旗標。
+    """
+    return {
+        **enrollment.model_dump(exclude={"late_join_error"}),
+        "email": user.email if user else None,
+        "full_name": user.full_name if user else None,
+        # 老師先加進名單、學生還沒用這個信箱完成註冊的帳號
+        "registered": not (user and roster_invite_service.is_unregistered(user)),
+        "machines": machines,
+        "late_joined": enrollment.user_id in late_ids,
+        "late_join_failed": bool(enrollment.late_join_error),
+    }
+
+
 def _serialize(session: SessionDep, item: TeachingClass) -> dict:
     nodes = _class_nodes(session, item.id)
-    weeks = list(
-        session.exec(
-            select(TeachingClassWeek)
-            .where(TeachingClassWeek.class_id == item.id)
-            .order_by(TeachingClassWeek.week_number)
-        ).all()
-    )
+    slots = class_schedule_service.list_slots(session, item.id)
     week_rows = []
-    for week in weeks:
+    for week in class_schedule_service.ordered_weeks(session, item.id):
         files = session.exec(
             select(TeachingClassTaskFile).where(
                 TeachingClassTaskFile.week_id == week.id
             )
         ).all()
         week_rows.append(
-            {**week.model_dump(), "files": [row.model_dump() for row in files]}
+            {
+                **_week_dump(week, slots),
+                "files": [row.model_dump() for row in files],
+            }
         )
 
     enrollments = _students(session, item.id)
@@ -207,16 +257,17 @@ def _serialize(session: SessionDep, item: TeachingClass) -> dict:
         machines_by_student.setdefault(row.class_student_id, []).append(
             _public_machine_dump(row)
         )
+    late_ids = late_join_user_ids(session, item.id)
     student_rows = []
     instructor_row = None
     for enrollment in enrollments:
-        user = users.get(enrollment.user_id)
-        row = {
-            **enrollment.model_dump(),
-            "email": user.email if user else None,
-            "full_name": user.full_name if user else None,
-            "machines": machines_by_student.get(enrollment.id, []),
-        }
+        # 老師那一列（instructor_machine）和學生列同一個組法
+        row = _student_row(
+            enrollment,
+            users.get(enrollment.user_id),
+            machines_by_student.get(enrollment.id, []),
+            late_ids,
+        )
         if enrollment.status == INSTRUCTOR_ENROLLMENT_STATUS:
             instructor_row = row
         else:
@@ -278,6 +329,7 @@ def _serialize(session: SessionDep, item: TeachingClass) -> dict:
     template_names = _template_names_for_nodes(session, nodes)
     return {
         **item.model_dump(),
+        "schedule_slots": [class_schedule_service.slot_public(row) for row in slots],
         "member_count": len(student_rows),
         "machine_nodes": [_machine_node_dump(row, template_names) for row in nodes],
         "weeks": week_rows,
@@ -303,6 +355,8 @@ def _serialize(session: SessionDep, item: TeachingClass) -> dict:
         "publications": publications,
         "capacity_preview": capacity,
         "capacity_reservation": reservation.model_dump() if reservation else None,
+        # 補加上限與全班已補加人數（老師補加學生的對話框用）
+        "late_join": class_late_join_service.summary(session, item.id),
     }
 
 
@@ -325,13 +379,18 @@ def _serialize_list(session: SessionDep, items: list[TeachingClass]) -> list[dic
         node_rows.append(row)
     template_names = _template_names_for_nodes(session, node_rows)
 
+    slots_by_class = class_schedule_service.slots_by_class(session, class_ids)
     weeks_by_class: dict[uuid.UUID, list[dict]] = {}
     for row in session.exec(
-        select(TeachingClassWeek)
-        .where(col(TeachingClassWeek.class_id).in_(class_ids))
-        .order_by(TeachingClassWeek.week_number)
+        select(TeachingClassWeek).where(
+            col(TeachingClassWeek.class_id).in_(class_ids)
+        )
     ).all():
-        weeks_by_class.setdefault(row.class_id, []).append(row.model_dump())
+        weeks_by_class.setdefault(row.class_id, []).append(
+            _week_dump(row, slots_by_class[row.class_id])
+        )
+    for week_rows in weeks_by_class.values():
+        week_rows.sort(key=_week_order)
 
     member_counts: dict[uuid.UUID, int] = {}
     enrollment_counts: dict[uuid.UUID, int] = {}
@@ -391,6 +450,10 @@ def _serialize_list(session: SessionDep, items: list[TeachingClass]) -> list[dic
         rows.append(
             {
                 **item.model_dump(),
+                "schedule_slots": [
+                    class_schedule_service.slot_public(row)
+                    for row in slots_by_class.get(item.id, [])
+                ],
                 "member_count": members,
                 "machine_nodes": [
                     _machine_node_dump(row, template_names) for row in nodes
@@ -413,13 +476,16 @@ def create_class(body: ClassCreate, session: SessionDep, current_user: Instructo
         id=class_id,
         owner_id=current_user.id,
         code=f"cls-{class_id.hex[:8]}",
-        **body.model_dump(),
+        **body.model_dump(exclude={"slots"}),
     )
-    class_lifecycle_service.validate_schedule(item)
     session.add(item)
-    session.commit()
+    # 老師自己那套機器預設就有，跟班級同一筆交易寫入；班級列要先送出去，
+    # 成員列與時段列的外鍵才對得到
+    session.flush()
+    class_lifecycle_service.set_instructor_machine(session, item, enabled=True)
+    # 課表不能用（期間內沒有上課日、時段重疊…）會在這裡擋下，整筆都不寫入
+    class_lifecycle_service.save_schedule(session, item, slots=body.slots)
     session.refresh(item)
-    class_lifecycle_service.generate_weeks(session, item)
     return _serialize(session, item)
 
 
@@ -466,15 +532,13 @@ def update_class(
     item = _get_class(session, current_user, class_id)
     if item.status != TeachingClassStatus.planning:
         raise BadRequestError(t("teachingClasses.fixedScheduleLocked"))
-    for key, value in body.model_dump(exclude_none=True).items():
+    for key, value in body.model_dump(exclude_none=True, exclude={"slots"}).items():
         setattr(item, key, value)
-    class_lifecycle_service.validate_schedule(item)
-    # 存檔前就擋：課表改短會少掉週次，等存了班級才發現會留下日期跟週次對不上的資料
-    class_lifecycle_service.ensure_weeks_not_removed(session, item)
     item.updated_at = get_datetime_utc()
     session.add(item)
-    session.commit()
-    class_lifecycle_service.generate_weeks(session, item, preserve=True)
+    # 班級欄位、每週時段與課次同一筆交易：課表被擋下（排不出課、會少掉已經有
+    # 內容的課次）時整筆都不存，不會留下日期跟課次對不上的資料
+    class_lifecycle_service.save_schedule(session, item, slots=body.slots)
     return _serialize(session, item)
 
 
@@ -504,7 +568,7 @@ def extend_class(
     class_lifecycle_service.clear_schedule_windows(session, class_id)
     session.add(item)
     session.commit()
-    class_lifecycle_service.generate_weeks(session, item, preserve=True)
+    class_lifecycle_service.generate_weeks(session, item)
     return _serialize(session, item)
 
 
@@ -543,6 +607,75 @@ def reclaim_class_resources(
     )
 
 
+def _resolve_roster_emails(
+    session: SessionDep,
+    item: TeachingClass,
+    emails: list[str],
+    existing: set[uuid.UUID],
+    *,
+    registered_only: bool = False,
+) -> tuple[list[User], list[str], list[str]]:
+    """把 Email 分成 (可加入名單的帳號, 找不到的信箱, 不能加入的信箱)。
+
+    已在名單上的、同一次送了兩次的只算一次；``existing`` 是名單上的 user id，
+    回傳的帳號會加進去。誰能加入照 ``class_lifecycle_service.can_join_roster``。
+    ``registered_only`` 時，還沒完成註冊的帳號（老師先替信箱留的）當成找不到。
+    """
+    joinable: list[User] = []
+    not_found: list[str] = []
+    invalid_role: list[str] = []
+    for raw in emails:
+        email = raw.strip().lower()
+        user = get_user_by_email(session=session, email=email)
+        if not user or (
+            registered_only and roster_invite_service.is_unregistered(user)
+        ):
+            not_found.append(email)
+        elif not class_lifecycle_service.can_join_roster(item, user):
+            invalid_role.append(email)
+        elif user.id not in existing:
+            existing.add(user.id)
+            joinable.append(user)
+    return joinable, not_found, invalid_role
+
+
+def _add_students_late(
+    session: SessionDep,
+    item: TeachingClass,
+    body: StudentAdd,
+    current_user: InstructorUser,
+) -> dict[str, Any]:
+    """可以上課的班級補加學生：名單列與建機由 ``class_late_join_service`` 一次寫入。
+
+    只加入已經完成註冊的帳號：還沒註冊的帳號會在學生註冊前就拿到機器。所以
+    不邀請找不到的信箱，別的班級先替信箱留下、還沒完成註冊的帳號也和找不到
+    一樣退回在 ``not_found``，不建任何東西；``invite_available`` 一律是 False，
+    帶 ``invite_unregistered`` 直接拒絕。
+    """
+    if body.invite_unregistered:
+        raise BadRequestError(t("teachingClasses.lateJoinInviteNotAllowed"))
+    existing = {row.user_id for row in _students(session, item.id)}
+    joinable, not_found, invalid_role = _resolve_roster_emails(
+        session, item, body.emails, existing, registered_only=True
+    )
+    added = (
+        class_late_join_service.add_students(
+            session, item=item, users=joinable, actor=current_user
+        )
+        if joinable
+        else 0
+    )
+    return {
+        "added": added,
+        "not_found": not_found,
+        "invalid_role": invalid_role,
+        "invited": [],
+        "invalid_email": [],
+        "invite_available": False,
+        "class": _serialize(session, item),
+    }
+
+
 @router.post("/{class_id}/students")
 def add_students(
     class_id: uuid.UUID,
@@ -550,27 +683,57 @@ def add_students(
     session: SessionDep,
     current_user: InstructorUser,
 ):
+    """用 Email 指名加入名單（CSV 匯入也走這裡）。
+
+    收學生與老師帳號（老師可以當別人班上的學生）；管理員帳號和開這個班的人
+    自己不收，列在 ``invalid_role``。規則在 ``class_lifecycle_service.can_join_roster``。
+
+    準備中的班級只加進名單；可以上課的班級走補加（``_add_students_late``），
+    加入的學生立刻建機；其他狀態不能加入（封存的班級不會再變成可以上課，
+    回名單已鎖定）。
+    """
     item = _get_class(session, current_user, class_id)
-    if item.status != TeachingClassStatus.planning:
+    if item.status == TeachingClassStatus.active:
+        return _add_students_late(session, item, body, current_user)
+    if item.status == TeachingClassStatus.archived:
         raise BadRequestError(t("teachingClasses.studentsLocked"))
+    if item.status != TeachingClassStatus.planning:
+        raise BadRequestError(t("teachingClasses.lateJoinOnlyWhenActive"))
     existing = {row.user_id for row in _students(session, class_id)}
-    added, not_found, invalid_role = 0, [], []
-    for raw in body.emails:
-        email = raw.strip().lower()
-        user = get_user_by_email(session=session, email=email)
-        if not user:
-            not_found.append(email)
-        elif user.role != UserRole.student:
-            invalid_role.append(email)
-        elif user.id not in existing:
-            session.add(TeachingClassStudent(class_id=class_id, user_id=user.id))
-            existing.add(user.id)
-            added += 1
+    joinable, not_found, invalid_role = _resolve_roster_emails(
+        session, item, body.emails, existing
+    )
+    for user in joinable:
+        session.add(TeachingClassStudent(class_id=class_id, user_id=user.id))
+    added = len(joinable)
+    # 學生還沒註冊也要先建機：老師確認信箱沒打錯後再送一次，替這些信箱留帳號
+    invited: list[str] = []
+    invalid_email: list[str] = []
+    if body.invite_unregistered and not_found:
+        users, invalid_email, wrong_role = roster_invite_service.invite_students(
+            session=session,
+            emails=not_found,
+            actor_id=current_user.id,
+            class_id=class_id,
+        )
+        invalid_role.extend(wrong_role)
+        not_found = []
+        for user in users:
+            if user.id not in existing:
+                session.add(TeachingClassStudent(class_id=class_id, user_id=user.id))
+                existing.add(user.id)
+                added += 1
+                invited.append(user.email)
     session.commit()
     return {
         "added": added,
         "not_found": not_found,
         "invalid_role": invalid_role,
+        "invited": invited,
+        "invalid_email": invalid_email,
+        # 找不到的信箱能不能改用「先加入名單」：平台沒開放任何註冊途徑時不行
+        "invite_available": bool(not_found)
+        and roster_invite_service.invite_available(session),
         "class": _serialize(session, item),
     }
 
@@ -593,6 +756,28 @@ def remove_student(
     return _serialize(session, item)
 
 
+@router.post("/{class_id}/students/{student_id}/retry-machines")
+def retry_student_machines(
+    class_id: uuid.UUID,
+    student_id: uuid.UUID,
+    session: SessionDep,
+    current_user: InstructorUser,
+):
+    """重試一位補加學生的機器與網路設定。
+
+    能不能重試、要重送哪幾台由 ``class_late_join_service.retry_student`` 判斷；
+    不是補加的學生、沒有可以重試的項目時回 400。
+    """
+    item = _get_class(session, current_user, class_id)
+    enrollment = session.get(TeachingClassStudent, student_id)
+    if not enrollment or enrollment.class_id != class_id:
+        raise NotFoundError(t("teachingClasses.studentNotFound"))
+    class_late_join_service.retry_student(
+        session, item=item, enrollment=enrollment, actor=current_user
+    )
+    return _serialize(session, item)
+
+
 @router.put("/{class_id}/instructor-machine")
 def set_instructor_machine(
     class_id: uuid.UUID,
@@ -600,31 +785,12 @@ def set_instructor_machine(
     session: SessionDep,
     current_user: InstructorUser,
 ):
-    """讓班級擁有者也拿一套和學生相同的機器。
+    """班級擁有者要不要也拿一套和學生相同的機器（建立班級時預設要）。
 
-    做法是替擁有者加一列 status=instructor 的成員：容量預留、建機、機器
-    對應、拓樸與到期回收都照學生的流程走，不必另開一條路。和名單一樣，
-    送出建機後就鎖定。
+    管理員代操作時對象仍是班級擁有者；和名單一樣，送出建機後就鎖定。
     """
     item = _get_class(session, current_user, class_id)
-    if item.status != TeachingClassStatus.planning:
-        raise BadRequestError(t("teachingClasses.studentsLocked"))
-    row = session.exec(
-        select(TeachingClassStudent).where(
-            TeachingClassStudent.class_id == class_id,
-            TeachingClassStudent.user_id == item.owner_id,
-        )
-    ).first()
-    if body.enabled and row is None:
-        session.add(
-            TeachingClassStudent(
-                class_id=class_id,
-                user_id=item.owner_id,
-                status=INSTRUCTOR_ENROLLMENT_STATUS,
-            )
-        )
-    elif not body.enabled and row is not None:
-        session.delete(row)
+    class_lifecycle_service.set_instructor_machine(session, item, enabled=body.enabled)
     session.commit()
     return _serialize(session, item)
 
@@ -657,7 +823,9 @@ def import_group_students(
     """把管理員建的群組（例如某一班）的學生一次加進名單。
 
     只複製匯入當下的成員：之後群組再異動不會改到這個班級。群組裡的老師、
-    管理員不會被加進來，和逐筆輸入一樣列在 invalid_role。
+    管理員不會被加進來，列在 invalid_role。這裡刻意比逐筆輸入嚴：逐筆輸入收
+    老師（老師可以當別人班上的學生），但群組裡常有導師，整批帶進來會替他也
+    建一套機器；要讓老師修課就用 Email 或 CSV 指名加入。
     """
     item = _get_class(session, current_user, class_id)
     if item.status != TeachingClassStatus.planning:
@@ -688,7 +856,7 @@ def generate_weeks(
     class_id: uuid.UUID, session: SessionDep, current_user: InstructorUser
 ):
     item = _get_class(session, current_user, class_id)
-    class_lifecycle_service.generate_weeks(session, item, preserve=True)
+    class_lifecycle_service.generate_weeks(session, item)
     return _serialize(session, item)
 
 
@@ -727,21 +895,27 @@ def replace_weeks(
     session: SessionDep,
     current_user: InstructorUser,
 ):
-    """逐週差異更新。
+    """逐個課次差異更新（主題、學生可見、對象機器、教材）。
 
     以前是整批刪掉再重建：週次的 id 每存一次就換一組（掛在週次上的檢查
     session 會跟著斷），檔案列也跟著重建，磁碟上的舊檔沒人清。現在改成
     就地更新，被移出清單的檔案走和單檔刪除同一段清檔邏輯。
+
+    課次有哪幾列、各在哪一天由課表決定（``save_schedule``），這裡改不了：
+    送來的清單必須剛好是班級現有的課次，一列不多一列不少。
+
+    每週內容不跟著班級的時間鎖：班級到期封存之後老師仍然可以補主題、補教材、
+    改發布（上傳與刪除單一檔案也一樣），學生端照樣看得到。封存鎖住的是課表、
+    名單與機器，那些在各自的路由檢查。
     """
     item = _get_class(session, current_user, class_id)
-    if item.status == TeachingClassStatus.archived:
-        raise BadRequestError(t("teachingClasses.archivedCannotEditWeeklyContent"))
     weeks = list(
         session.exec(
             select(TeachingClassWeek).where(TeachingClassWeek.class_id == class_id)
         ).all()
     )
-    if {row.session_date for row in weeks} != {row.session_date for row in body}:
+    weeks_by_id = {row.id: row for row in weeks}
+    if len(body) != len(weeks) or {row.id for row in body} != set(weeks_by_id):
         raise BadRequestError(t("teachingClasses.weekDatesMustMatchSchedule"))
 
     targets = {row.target_node_key for row in body if row.target_node_key is not None}
@@ -765,8 +939,6 @@ def replace_weeks(
             )
         )
 
-    weeks_by_number = {row.week_number: row for row in weeks}
-    weeks_by_date = {row.session_date: row for row in weeks}
     # 班級底下所有的教材檔：送進來的 id 必須落在這個範圍內，
     # 才不會把別的班級的檔案接管過來
     files_by_id: dict[uuid.UUID, TeachingClassTaskFile] = {}
@@ -782,17 +954,15 @@ def replace_weeks(
             ).all()
         }
 
-    kept_week_ids: set[uuid.UUID] = set()
     kept_file_ids: set[uuid.UUID] = set()
     for row in body:
-        # 上方已要求送來的日期集合與既有週次相等，這裡一定找得到；
-        # 找不到就讓 KeyError 直接失敗，不要悄悄新建週次。
-        week = weeks_by_number.get(row.week_number) or weeks_by_date[row.session_date]
-        for key, value in row.model_dump(exclude={"files"}).items():
-            setattr(week, key, value)
+        # 上方已要求送來的 id 與既有課次完全相同，這裡一定找得到
+        week = weeks_by_id[row.id]
+        week.title = row.title
+        week.target_node_key = row.target_node_key
+        week.status = row.status
         session.add(week)
         session.flush()
-        kept_week_ids.add(week.id)
         for file in row.files:
             task_file = files_by_id.get(file.id)
             if task_file is None:
@@ -807,10 +977,6 @@ def replace_weeks(
         for row in files_by_id.values()
         if row.id not in kept_file_ids
     ]
-    # 週次只增不減（AI導師檢查掛在週次上）：送來的內容沒涵蓋到某一週就整筆拒絕
-    if any(week.id not in kept_week_ids for week in weeks):
-        session.rollback()
-        raise BadRequestError(t("teachingClasses.weekDatesMustMatchSchedule"))
     for row in files_by_id.values():
         if row.id not in kept_file_ids:
             session.delete(row)
@@ -826,10 +992,11 @@ def _week_for_upload(
     class_id: uuid.UUID,
     week_id: uuid.UUID,
 ) -> TeachingClass:
-    """上傳週次教材前的檢查（同步 DB，由 upload_week_file 丟到 worker thread）。"""
+    """上傳週次教材前的檢查（同步 DB，由 upload_week_file 丟到 worker thread）。
+
+    封存的班級也收：見 replace_weeks。
+    """
     item = _get_class(session, current_user, class_id)
-    if item.status == TeachingClassStatus.archived:
-        raise BadRequestError(t("teachingClasses.archivedCannotEditWeeklyContent"))
     week = session.get(TeachingClassWeek, week_id)
     if not week or week.class_id != class_id:
         raise NotFoundError(t("teachingClasses.weekNotFound"))
@@ -905,8 +1072,6 @@ def delete_week_file(
     current_user: InstructorUser,
 ):
     item = _get_class(session, current_user, class_id)
-    if item.status == TeachingClassStatus.archived:
-        raise BadRequestError(t("teachingClasses.archivedCannotEditWeeklyContent"))
     week = session.get(TeachingClassWeek, week_id)
     task_file = session.get(TeachingClassTaskFile, file_id)
     if (
@@ -940,7 +1105,7 @@ def capacity_preview(
         nodes=nodes,
         students=students,
         check_cluster=True,
-        until=pending_capacity.class_end_at(item),
+        until=pending_capacity.class_end_at(session, item),
     )
 
 

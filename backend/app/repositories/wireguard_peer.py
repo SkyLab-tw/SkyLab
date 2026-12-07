@@ -5,7 +5,7 @@ from datetime import datetime
 
 from sqlmodel import Session, select
 
-from app.models.wireguard_peer import WireGuardPeer
+from app.models.wireguard_peer import MANUAL_CONFIG_DEVICE_ID, WireGuardPeer
 
 
 def get_by_user_device(
@@ -56,15 +56,26 @@ def list_expired_active(*, session: Session, now: datetime) -> list[WireGuardPee
 
 
 def list_revoked_before(*, session: Session, cutoff: datetime) -> list[WireGuardPeer]:
+    """Peers whose record (and tunnel address) can be released.
+
+    A manually imported config has its tunnel address written into the file the
+    user keeps, so its record stays until the user removes it.
+    """
     return list(
         session.exec(
             select(WireGuardPeer).where(
                 WireGuardPeer.active.is_(False),
                 WireGuardPeer.revoked_at.is_not(None),
                 WireGuardPeer.revoked_at < cutoff,
+                WireGuardPeer.device_id != MANUAL_CONFIG_DEVICE_ID,
             )
         ).all()
     )
+
+
+def delete(*, session: Session, peer: WireGuardPeer) -> None:
+    session.delete(peer)
+    session.commit()
 
 
 def save(*, session: Session, peer: WireGuardPeer) -> WireGuardPeer:
@@ -75,6 +86,7 @@ def save(*, session: Session, peer: WireGuardPeer) -> WireGuardPeer:
 
 
 __all__ = [
+    "delete",
     "get_by_public_key",
     "get_by_user_device",
     "list_active_unexpired",

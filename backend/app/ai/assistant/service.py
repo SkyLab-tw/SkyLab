@@ -74,6 +74,7 @@ from app.infrastructure.ai import VLLMRequestProfile
 from app.infrastructure.ai.assistant import client as assistant_client
 from app.models import User
 from app.models.user import UserRole
+from app.services.course import course_service
 from app.services.vm import vm_request_service
 
 logger = logging.getLogger(__name__)
@@ -238,10 +239,24 @@ def _load_my_requests(user_id: uuid.UUID) -> list[dict[str, Any]]:
     return requests
 
 
-def _build_turn(request: AssistantChatRequest, current_user: User) -> _Turn:
+def teacher_takes_courses(session: Session | None, user: User) -> bool:
+    """這位老師是不是也在別人的班上修課；是的話課程頁對他開放。
+
+    老師可以當別的老師班上的學生，那時前端側欄才有「課程」，助手也要認得課程頁。
+    學生與管理員本來就看得到課程頁，不必查。沒有資料庫連線的呼叫端（離線測試、
+    對真模型的實測腳本）沒有名單可查，一律當成沒修課。
+    """
+    if session is None or resolve_user_role(user) is not UserRole.teacher:
+        return False
+    return course_service.has_student_classes(session, user_id=user.id)
+
+
+def _build_turn(
+    request: AssistantChatRequest, current_user: User, *, enrolled: bool = False
+) -> _Turn:
     role = resolve_user_role(current_user)
-    routes = get_routes_for_user(current_user)
-    surfaces = get_surfaces_for_user(current_user)
+    routes = get_routes_for_user(current_user, enrolled=enrolled)
+    surfaces = get_surfaces_for_user(current_user, enrolled=enrolled)
     flows = get_flows_for_user(current_user)
     screen = request.screen
     surface = match_surface(surfaces, screen.path, screen.surface_id)
@@ -290,7 +305,9 @@ def _build_turn(request: AssistantChatRequest, current_user: User) -> _Turn:
         toolbox=toolbox,
         system_prompt=system_prompt,
         history=history,
-        question=request.messages[-1].content.strip(),
+        # 上一輪失敗時結尾會連著好幾則使用者訊息（「我要申請機器」「再試一次」），
+        # 合併後的那一段才是這次問的事；只拿最後一則，回答檢查會看不懂在答什麼
+        question=history[-1]["content"],
     )
 
 
@@ -576,7 +593,8 @@ async def chat(
     model_name = system_ai_env.vllm_model_name.strip()
     with AIWorkflowObservation(route=ROUTE, model=model_name) as observation:
         request_id = new_ai_request_id()
-        turn = _build_turn(request, current_user)
+        enrolled = await asyncio.to_thread(teacher_takes_courses, session, current_user)
+        turn = _build_turn(request, current_user, enrolled=enrolled)
         if not model_name:
             logger.warning(
                 "VLLM_MODEL_NAME is empty; assistant answers from static help"

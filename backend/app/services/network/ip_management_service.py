@@ -645,20 +645,17 @@ def _reclaim_stale_class_reservation(
 
     # Local imports keep this low-level network service independent from the
     # batch service's module import order.
-    from app.models import BatchProvisionJob, TeachingClassMachineNode
+    from app.models import BatchProvisionJob
+    from app.services.teaching.student_machine_mapping import machine_node_for_job
 
     job = session.get(BatchProvisionJob, resource.batch_job_id)
     if job is None or job.teaching_class_id != reserved.teaching_class_id:
         return False
-    node = session.exec(
-        select(TeachingClassMachineNode).where(
-            TeachingClassMachineNode.batch_job_id == job.id,
-            TeachingClassMachineNode.node_key == node_key,
-        )
-    ).first()
-    if node is not None:
-        # The live resource belongs to this logical node; the reservation is
-        # not stale even if the batch job itself was retried.
+    node = machine_node_for_job(session, job)
+    if node is not None and node.node_key == node_key:
+        # The live resource was built for this logical node (by the node's
+        # current job or by a late-join job pointing at it); the reservation
+        # is not stale.
         return False
 
     _restore_reservation(reserved)

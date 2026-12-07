@@ -1,3 +1,7 @@
 {
-  "feedback.not_found": "フィードバックが見つかりません。削除された可能性があります"
+  "feedback.not_found": "フィードバックが見つかりません。削除された可能性があります",
+  "feedback.attachment_not_found": "画像が見つかりません。フィードバックが削除された可能性があります",
+  "feedback.too_many_images": "1 件のフィードバックに添付できる画像は {max} 枚までです",
+  "feedback.image_too_large": "画像が大きすぎます。1 枚あたり {max_mb} MB 以下にしてください",
+  "feedback.image_unsupported": "添付できるのは PNG、JPEG、WebP、GIF の画像だけです"
 }

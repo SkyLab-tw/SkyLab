@@ -191,14 +191,17 @@ function world(m, opts = {}) {
   S.checks = opts.checks;
   S.allWeeks = Boolean(opts.allWeeks);
 
+  const SLOT = { id: "slot-n8n-wed", weekday: 2, start_time: "09:10:00", end_time: "12:00:00" };
   const weekObj = (n) => ({
     id: `wk-${n}`, week_number: n, session_date: weekDate(n), title: m.L(...TOPICS[n - 1]),
+    // The class meets once a week, so the week number alone names each meeting.
+    weekday: SLOT.weekday, start_time: SLOT.start_time, end_time: SLOT.end_time, label_detail: "week",
     status: n <= 6 ? "published" : "draft", target_node_key: null, files: [],
   });
   const weeks = TOPICS.map((_, i) => weekObj(i + 1));
   const classObj = () => ({
     id: CID, name: m.L("n8n Automation Practice (IM 3A)", "n8n 自動化實務 (資管三甲)"), term: "115-1", location: m.L("Info Building B302", "資訊大樓 B302"),
-    status: "active", timezone: "Asia/Taipei", start_date: "2026-09-09", end_date: "2027-01-06", weekday: 2, start_time: "09:10:00", end_time: "12:00:00",
+    status: "active", timezone: "Asia/Taipei", start_date: "2026-09-09", end_date: "2027-01-06", schedule_slots: [SLOT],
     boot_lead_minutes: 10, shutdown_grace_minutes: 30, course_version_id: "envv-n8n-lab-1",
     course_environment: { id: "env-n8n-lab", version_id: "envv-n8n-lab-1", name: m.L("n8n automation lab", "n8n 自動化實務環境"), version: 1, status: "published" },
     machine_nodes: NODES, instructor_machine: null, weeks,

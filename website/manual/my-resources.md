@@ -168,6 +168,25 @@ Click **Request Resource** at the top right (or in the middle of the page when t
 
 ![Request a new resource](/manual-shots/en/my-resources/s14.webp)
 
+### Connect with your own WireGuard
+
+If you would rather not install the connection app, you can download a config file, import it into the WireGuard you installed yourself, and connect to your machines directly with an SSH or Remote Desktop program. Each account has one config file.
+
+1. Click **WireGuard Config** to open **Connect with Your Own WireGuard**.
+2. Leave **Generate a key for me** selected and click **Generate and Download Config**. Your browser downloads `skylab-manual.conf`; import it into WireGuard and activate the tunnel.
+3. The window shows **Active** and the time until which you can connect. **Machines you can reach now** lists the SSH and Remote Desktop address of each machine; connect to those addresses with the program you normally use.
+4. When the time runs out, come back to this window and click **Activate Connection** to connect again. You don't need to download the config file again.
+
+While the connection is still active, **Extend Connection** restarts the time from now and **Disconnect** turns it off immediately.
+
+The key is generated in your browser. The private key is written only into the downloaded file, and the platform does not keep it. That is why the config file can be downloaded only at the moment it is generated (until you close the window, you can click **Download Again**). If you lose the file, click **Generate a New Config**; once you generate a new one, the previous file stops working.
+
+To use your own key, choose **Use my own key**: add an empty tunnel in WireGuard, paste its public key and click **Get Settings**, then fill in your tunnel with what the window lists, keeping your own `PrivateKey` line. Use this way too when the browser can't generate keys (an older browser, or a site that isn't opened over https).
+
+When you no longer need it, click **Remove Config**; the config file you downloaded can then no longer connect.
+
+![Connect with your own WireGuard (numbers match the steps above)](/manual-shots/en/my-resources/s15.webp)
+
 ## Fields and options
 
 | Field | Meaning | Notes |
@@ -194,6 +213,8 @@ Click **Request Resource** at the top right (or in the middle of the page when t
 - When a time window ends, the machine is shut down but not deleted. When an expiry date passes, the machine is stopped first and then queued for deletion after a grace period set by the administrator (see [Resource Policies](/manual/governance)).
 - Machines shared with you, and machines inside environments, cannot be deleted from this page.
 - Power actions are refused when you are not allowed to control the machine; in that case the **Actions** column only repeats the status.
+- **WireGuard Config** only reaches the machines listed on this page that are running and that you are allowed to control: SSH (port 22) on every machine, and Remote Desktop (port 3389) on virtual machines. A machine that has just started takes a minute or two to become reachable; a machine outside its time window or past its expiry date can't be reached.
+- The same WireGuard config file can't be connected from two computers at once. To connect from several computers at the same time, install the connection app on each of them.
 
 ## Related
 

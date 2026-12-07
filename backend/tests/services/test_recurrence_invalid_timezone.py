@@ -30,7 +30,8 @@ class _Result:
 
 
 class _FakeSession:
-    """依 process_recurrence_windows 的查詢順序回傳：班級 → 申請 → 批次任務。"""
+    """依 process_recurrence_windows 的查詢順序回傳：
+    班級 → 班級的時段 → 申請 → 批次任務 → 各班級算開機時段時查的時段。"""
 
     def __init__(self, env: dict[str, Any]) -> None:
         self.env = env
@@ -64,14 +65,24 @@ def _teaching_class(**overrides: Any) -> SimpleNamespace:
         "status": TeachingClassStatus.active,
         "timezone": "Invalid/Zone",
         "start_date": today - timedelta(days=30),
-        "start_time": time(8, 0),
         "end_date": today + timedelta(days=60),
-        "end_time": time(17, 0),
+        "boot_lead_minutes": 10,
+        "shutdown_grace_minutes": 30,
         "resources_reclaimed_at": None,
         "reclaim_requested_at": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
+
+
+def _slot(class_id: uuid.UUID, weekday: int, end: time = time(17, 0)) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=uuid.uuid4(),
+        class_id=class_id,
+        weekday=weekday,
+        start_time=time(8, 0),
+        end_time=end,
+    )
 
 
 def _stale_request(**overrides: Any) -> SimpleNamespace:
@@ -117,15 +128,14 @@ def test_safe_zone_falls_back_to_default_for_invalid_names() -> None:
 
 
 def test_class_expired_uses_default_zone_for_invalid_timezone() -> None:
-    teaching_class = _teaching_class(
-        end_date=date(2026, 8, 25), end_time=time(15, 0)
-    )
-    # 15:00 Asia/Taipei == 07:00 UTC
+    teaching_class = _teaching_class(end_date=date(2026, 8, 25))
+    # 2026-08-25 是週二，當天 15:00 下課；15:00 Asia/Taipei == 07:00 UTC
+    slots = [_slot(teaching_class.id, 1, time(15, 0))]
     assert rs._class_expired(
-        teaching_class, datetime(2026, 8, 25, 6, 59, tzinfo=UTC)
+        teaching_class, slots, datetime(2026, 8, 25, 6, 59, tzinfo=UTC)
     ) is False
     assert rs._class_expired(
-        teaching_class, datetime(2026, 8, 25, 7, 0, tzinfo=UTC)
+        teaching_class, slots, datetime(2026, 8, 25, 7, 0, tzinfo=UTC)
     ) is True
 
 
@@ -143,16 +153,17 @@ def test_invalid_class_timezone_does_not_block_window_refresh(
     job = SimpleNamespace(
         id=uuid.uuid4(),
         teaching_class_id=bad_tz_class.id,
-        recurrence_rule=DAILY_RULE,
-        recurrence_duration_minutes=60,
-        schedule_timezone=None,
         next_window_start=None,
         next_window_end=None,
     )
+    # 每天都有課，不管今天星期幾都排得出下一次
+    slots = [_slot(bad_tz_class.id, weekday) for weekday in range(7)]
     env["exec_results"] = [
         [bad_tz_class, broken_class],
+        slots,
         [request, bad_request],
         [job],
+        slots,
     ]
 
     rs.process_recurrence_windows()

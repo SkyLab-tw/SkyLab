@@ -180,21 +180,6 @@
   @include form-control;
 }
 
-/* 上課時間是一個「起—迄」控制項，不是兩個獨立欄位；精靈與編輯對話框共用。 */
-.timePair {
-  display: grid;
-  grid-template-columns: 1fr 22px 1fr;
-  align-items: center;
-  gap: 4px;
-}
-
-.timePair i {
-  color: var(--color-text-muted);
-  font-size: $font-size-10;
-  font-style: normal;
-  text-align: center;
-}
-
 /* 卡片底部按鈕列：左右內距跟 .formGrid／.cardHeader／列表列的 22px 一致，按鈕右緣才對得齊上面的欄位。
    跟著內容走的按鈕列不畫分隔線（全站頁內表單的慣例，同建班精靈）；
    固定在畫布下方的機器配置另外補回分隔線（見 .templateMachineWorkspace .actionFooter） */
@@ -268,12 +253,146 @@
   font-size: $font-size-12;
 }
 
+/* 可以上課的班級：鎖定說明（還能補加幾位）＋一顆加入學生，整組靠右；放不下時按鈕換到下一行 */
+.memberLateJoinActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+  margin-left: auto;
+
+  .memberLockedNote {
+    margin-left: 0;
+  }
+}
+
 .hiddenFileInput {
   position: fixed;
   width: 1px;
   height: 1px;
   opacity: 0;
   pointer-events: none;
+}
+
+/* 「老師也要一套機器」的勾選（InstructorMachineToggle）：建立班級第二步與班級工作頁的學生名單共用。
+   這裡只管勾選框與兩行文字（跟精靈第四步的發布勾選同一種排法）；外距與外框由各頁自己的 class 決定 */
+.instructorToggle {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+  cursor: pointer;
+
+  input {
+    width: 15px;
+    height: 15px;
+    margin: 1px 0 0;
+    accent-color: var(--color-primary);
+    cursor: pointer;
+  }
+
+  >div {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  strong {
+    color: var(--color-text-primary);
+    font-size: $font-size-14;
+    font-weight: $font-weight-500;
+  }
+
+  small {
+    color: var(--color-text-muted);
+    font-size: $font-size-12;
+    line-height: 1.5;
+  }
+}
+
+/* 「先加入名單」（UnregisteredInvite）：名單上有信箱還沒有帳號時的說明＋一顆按鈕，
+   建立班級第二步與班級工作頁的加入學生視窗共用。放不下時按鈕換到下一行 */
+.unregisteredInvite {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: $radius-8;
+  background: var(--color-surface);
+
+  /* 圖示對齊第一行文字 */
+  >span:first-child {
+    flex: 0 0 auto;
+    align-self: flex-start;
+    margin-top: 2px;
+    color: var(--color-info);
+  }
+
+  >div {
+    display: flex;
+    min-width: 0;
+    flex: 1 1 260px;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  strong {
+    color: var(--color-text-primary);
+    font-size: $font-size-14;
+    font-weight: $font-weight-500;
+  }
+
+  small {
+    color: var(--color-text-muted);
+    font-size: $font-size-12;
+    line-height: 1.5;
+  }
+
+  button {
+    flex: 0 0 auto;
+  }
+}
+
+/* 名單上還沒註冊的學生：全站徽章尺寸；不是錯誤，只是還在等學生註冊，用資訊色 */
+.unregisteredBadge {
+  @include badge-base;
+  flex: 0 0 auto;
+  padding: 2px 10px;
+  color: var(--color-info);
+  background: color-mix(in srgb, var(--color-info) 12%, transparent);
+  font-style: normal;
+}
+
+/* 可以上課後才補加的學生：不是狀態，是中性標籤（badge_muted），其餘跟「尚未註冊」同一種徽章 */
+.lateJoinBadge {
+  @include badge-base;
+  flex: 0 0 auto;
+  padding: 2px 10px;
+  color: var(--color-status-neutral);
+  background: color-mix(in srgb, var(--color-status-neutral) 12%, transparent);
+  font-style: normal;
+}
+
+/* 班級工作頁名單：姓名和「尚未註冊」「補加」排同一行，姓名太長照樣截斷 */
+.memberNameLine {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: $spacing-8;
+
+  strong {
+    min-width: 0;
+  }
+}
+
+/* 班級工作頁：學生名單面板上方自成一列，跟名單面板同一種玻璃底（名單是空狀態時也在） */
+.instructorPanel {
+  padding: 12px 20px;
+  @include glass-surface($shadow: var(--shadow-sm));
+  border-radius: $radius-16;
 }
 
 .memberPanel {
@@ -451,6 +570,43 @@
   background: color-mix(in srgb, var(--color-success) 12%, transparent);
 }
 
+/* 補加的學生機器還在建 */
+.memberRow>span.memberBuilding {
+  color: var(--color-pending);
+  background: color-mix(in srgb, var(--color-pending) 12%, transparent);
+}
+
+/* 補加的學生建失敗（機器或網路設定）：失敗徽章＋「重試」。機器欄只有 100～110px（不加寬），
+   放不下時「重試」換到徽章下一行，徽章裡的失敗原因也換行，整句不靠滑過就看得到 */
+.memberRow>span.memberRetryCell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  /* 內容自己不會超出欄寬（徽章有 max-width 而且會換行、重試很短）；不裁切，重試鈕的焦點框才完整 */
+  overflow: visible;
+}
+
+.memberFailedBadge {
+  @include badge-base;
+  /* 在 flex 裡本來就會被當成區塊；明寫 block，換行後是一塊方正的底色 */
+  display: block;
+  max-width: 100%;
+  padding: 2px 10px;
+  /* 換成兩行時，膠囊的半圓會切到字角；圓角固定 12px，只有一行（高約 21px）時看起來仍是膠囊 */
+  border-radius: $radius-12;
+  color: var(--color-danger);
+  background: color-mix(in srgb, var(--color-danger) 12%, transparent);
+  font-style: normal;
+  /* badge-base 不換行（格子外層也是 nowrap）；失敗原因要整句看得到，放不下就換行，單字太長也照斷 */
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.memberRetry {
+  @include btn-link;
+}
+
 .memberRemove {
   @include btn-icon($danger: true);
 }
@@ -467,6 +623,17 @@
 
 .studentDialogBody {
   padding: 20px 22px;
+}
+
+/* 可以上課的班級，加入學生視窗最上面的警示：加入就立刻建機、不經審核、不能移除 */
+.dialogWarnNotice {
+  @include warn-notice;
+  margin-bottom: 16px;
+}
+
+/* 加入學生視窗裡的「先加入名單」：跟上面的輸入框隔開 */
+.studentDialogInvite {
+  margin-top: 12px;
 }
 
 /* 課堂監看的工具列（直播示範、全班電源）：圖示＋標籤欄固定同寬，兩列的選單與按鈕從同一條線開始；
@@ -1015,11 +1182,6 @@ button.heatAttentionChip {
 }
 
 .createNameField {
-  grid-column: span 2;
-}
-
-/* 上課時間並排兩個時間欄：中文 12 小時制（下午 03:10＋時鐘圖示）放不進三分之一寬，會溢到提前開機的選單底下 */
-.createTimeField {
   grid-column: span 2;
 }
 
@@ -2346,6 +2508,13 @@ button.heatAttentionChip {
     order: -1;
   }
 
+  /* 補加：說明與加入鈕自成一列撐滿（搜尋框下面），說明靠左、按鈕靠右 */
+  .memberLateJoinActions {
+    width: 100%;
+    margin-left: 0;
+    justify-content: space-between;
+  }
+
   .heatmapHeader,
   .heatmapToolbar,
   .heatmapSummary {
@@ -2407,10 +2576,6 @@ button.heatAttentionChip {
 
   .createFormGrid {
     grid-template-columns: 1fr;
-  }
-
-  .createTimeField {
-    grid-column: auto;
   }
 
   .createNameField {

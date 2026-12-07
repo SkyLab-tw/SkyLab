@@ -30,6 +30,8 @@ def _stub_user(**overrides: Any) -> SimpleNamespace:
         "id": _USER_ID,
         "email": "offloop@example.com",
         "is_active": True,
+        "registration_status": "approved",
+        "deleted_at": None,
         "token_version": 0,
         "totp_enabled": False,
     }

@@ -8,7 +8,7 @@ The class workspace is where a teacher runs one class from set-up to the last se
 - **Administrators** can open any class.
 - Students cannot open this page; they see the published weeks of their classes on their own course page.
 
-The page header shows the term and location, the class name, and a line with the number of students, the number of sessions and the weekly class time. The tabs under the header depend on the class status:
+The page header shows the term and location, the class name, and a line with the number of students, the number of sessions and the weekly time slots (every one of them, for a class that meets more than once a week). The tabs under the header depend on the class status:
 
 | Class status | Tabs |
 | --- | --- |
@@ -22,7 +22,7 @@ When the window is too narrow for the whole tab bar of an active class, the tabs
 ## Before you start
 
 - Create the class first in [Class setup](/manual/class-setup); the workspace opens for an existing class.
-- Students must already have registered accounts with the student role.
+- Besides student accounts, other teachers' accounts can be added by email or CSV and become students of this class; administrator accounts and the teacher who owns the class cannot be added. While the class is being set up, students who have not registered yet can be added in advance; students added late, once the class is active, must have finished registering (see [Add students](#add-students)).
 - At least one published course environment must exist (see [Teaching Environments](/manual/course-templates)), or you create one from the **Teaching Environment** tab.
 
 ## Step by step
@@ -37,7 +37,7 @@ When the window is too narrow for the whole tab bar of an active class, the tabs
    - **Some machines or network settings failed** — see [Recover from a partly failed build](#recover-from-a-partly-failed-build).
    - **Class is ready** — the class is active.
    - **Class has ended** — the class is archived.
-3. The **This week's class** (or **Next class**, **Current week**, **Last week**) card shows the week number, topic, date and file count. **View all weeks** opens **Weekly Content**.
+3. The **This week's class** (or **Next class**, **Current week**, **Last week**) card shows the week number (with the day, for a class that meets more than once a week), topic, date and file count. **View all weeks** opens **Weekly Content**.
 4. The machine row shows either how many machines will be provisioned (before submission) or how many are ready (after). Click it to open **Teaching Environment**.
 5. Expand **Class info** to see the **Course period**, the **Boot lead time** before class and the **Shutdown after class** grace period.
 
@@ -48,26 +48,40 @@ When the window is too narrow for the whole tab bar of an active class, the tabs
 Available only while the class is still being set up (before you submit for provisioning).
 
 1. Click the **⋯** button at the top right and choose **Edit class & schedule**.
-2. Change the class information (**Class name**, **Term**, **Class location**, **Start date**, **End date**) or the **Fixed class schedule** (**Weekly class day**, **Class time**, **Boot lead time**, **Shutdown after class**).
+2. Change the class information (**Class name**, **Term**, **Class location**, **Start date**, **End date**) or the **Fixed class schedule** (**Weekly time slots**, **Boot lead time**, **Shutdown after class**). Each row under **Weekly time slots** is one weekly meeting with its day, start time and end time: **Add time slot** adds a row, and the **×** at the end of a row removes it.
 3. Click **Save changes**.
 
 ![Edit the class and schedule (numbers match the steps above)](/manual-shots/en/class-workspace/s02.webp)
 
 ### Add students
 
-The roster can only be changed while the class is being set up. After you submit for provisioning, the **Import CSV**, **Import from group** and **Add students** buttons are disabled.
+While the class is being set up, you can change the roster freely. Submitting for provisioning locks it: the **Import CSV**, **Import from group** and **Add students** buttons are no longer shown, and **Machines have been requested, so the roster is locked** appears instead. Once the class is active, you can still add students late by email (see "Add students after the class is active" at the end of this section).
+
+**Build a set of machines for the teacher too**, above the roster, decides whether the teacher who owns the class also gets a set of machines identical to the students'. It is ticked by default when the class is created, and a change is saved right away. The set does not count as a student, but it is included in the number of machines the class builds. After you submit for provisioning the box is no longer shown; if the class has a teacher's set, the roster heading notes **including the teacher's set** next to the machine count.
 
 To paste email addresses:
 
 1. Open **Add Students** and click **Add students** (when the roster is empty, the button is in the middle of the list).
 2. Enter the emails, separated by commas or line breaks.
-3. Click **Add students**. A notice reports how many students were added, which accounts were not found, and which accounts are not student accounts.
+3. Click **Add students**. A notice reports how many students were added, which accounts were not found, and which can't be added (administrator accounts, or the teacher who owns this class).
 
 To import a CSV file:
 
 1. Click **Import CSV** and choose a `.csv` file.
 2. The first column of each row is read as an email or a student ID. A bare student ID gets the student email domain that the administrator set (without one, use full email addresses); a header row named `email`, `學號` or `帳號` is skipped.
-3. A notice reports how many were added and how many accounts don't exist or aren't student accounts.
+3. A notice reports how many were added, how many accounts don't exist and how many can't be added.
+
+When students have not registered yet (for example, you need the machines ready before the first class): emails without an account stay in the **Add students** dialog and **N emails have no account yet** appears; when you import a CSV, those emails are brought into the same dialog. Check that the emails are spelled correctly, then click **Add to roster now**. The students are added to the roster, marked **Not registered**, and their machines are built as usual. Once a student registers or signs in with the same email, they can use their machines right away. The same notes apply as in [Class setup](/manual/class-setup#students-not-registered).
+
+Add students after the class is active (for example, a student who joins after the add/drop period):
+
+- The roster shows **Roster locked; you can add N more students late** (administrators see **Roster locked; you can still add students late**). Click **Add students**, enter the emails, then click **Add and build machines**. A notice reports how many were added (**Added N students; building their machines**) and which accounts were not found or can't be added.
+- Each student you add gets a set of machines identical to their classmates' right away, without administrator review. A student added late can't be removed afterwards, so check the emails before you add them.
+- Only accounts that have finished registering can be added late. An email with no account, or whose account has not finished registering (for example, another class added the email to its roster in advance and the student has not registered yet), is listed as not found and is not added; ask the student to register first, then add them again. Other teachers' accounts can be added late too; administrator accounts and the teacher who owns the class cannot.
+- On the roster, a student added late is marked **Added late**, and the **Machines** column shows **Building N/M** until all of their machines are built. If a machine could not be built, it shows **Failed N/M**; if the machines were built but their network settings (such as the firewall) could not be applied, it shows **Network settings failed**. In either case, click **Retry**: only that student is processed again, and it does not use up another late addition. If a build makes no progress for 30 minutes (for example, because the build service stopped), the system marks it as failed automatically within about a minute, and you can then retry it the same way.
+- The machines are built powered off. During class time, the system starts them within about a minute; outside class time they stay off, and from then on they follow the class schedule like their classmates' machines.
+- How many students can be added late to a class is limited by an administrator in [Resource Policies](/manual/governance) (5 by default). Every student added late to the class counts, whoever added them. When the limit is used up, the roster shows **Late-addition limit (N) reached; contact an administrator** and **Add students** is disabled; to add more, ask an administrator to add them for you. When the limit is set to 0, the roster shows **Only administrators can add students late to this class** instead. Administrators are not bound by the limit.
+- The build progress and **Retry** are shown only while the class is active; after the class is archived, a student added late keeps only the **Added late** mark. **Import CSV**, **Import from group**, removing students and **Build a set of machines for the teacher too** remain available only while the class is being set up.
 
 ![Add students (numbers match the steps above)](/manual-shots/en/class-workspace/s03.webp)
 
@@ -105,7 +119,7 @@ Each row shows the student, the **VMID** of their class machines, the **Machines
 
 After you submit for provisioning, the environment is locked (**Settings locked**) and the tab shows:
 
-- **Per student** (machine count), **Students**, the CPU, memory and disk **Per student**, and the same for the **Whole class** — the whole-class figure is what the course will consume.
+- **Per student** (machine count), **Students**, the CPU, memory and disk **Per student**, and the same for the **Whole class** — the whole-class figure is what the course will consume, and it includes the teacher's set when there is one.
 - The public services the environment declares. Each student gets their own URL or their own external port, and sees the connection details on the course page once the class starts.
 - A read-only topology canvas. Click a line to see its port details; click **Internet Lines** at the top left to show each machine's outbound internet connection. The legend shows **Inbound**, **Outbound** and **Internal** lines.
 
@@ -115,7 +129,7 @@ After you submit for provisioning, the environment is locked (**Settings locked*
 
 1. Make sure the roster and the teaching environment are set. The status card runs a capacity check and shows the machines, CPU, memory, disk and IP addresses the class needs.
 2. If the check passes, click **Confirm and submit for provisioning**. If it does not pass, the card lists the issues and the button stays disabled.
-3. Confirm **Submit for review**. The roster, course environment and schedule are locked and the request goes to an administrator (see [Class Review](/manual/batch-review)).
+3. Confirm **Submit for review**. The roster, course environment and schedule are locked and the request goes to an administrator (see [Class Review](/manual/batch-review)). Once the class is active, students can still be added late (see [Add students](#add-students)).
 4. After approval, the class shows **Building the environment for the whole class** until every machine is built.
 
 ![Submit for provisioning (numbers match the steps above)](/manual-shots/en/class-workspace/s08.webp)
@@ -131,10 +145,10 @@ When the status card says **Some machines or network settings failed**:
 
 ### Edit weekly content
 
-1. Open **Weekly Content**. Every class session from the schedule is one row; the top right shows how many weeks students can currently see.
+1. Open **Weekly Content**. Every class session from the schedule is one row. A class that meets more than once a week has a row for each session, labelled with its week and day (for example **Week 3 · Tue**). The top right shows how many of the rows students can currently see.
 2. Type the **Topic / task** for the week. This is the title students see on the course page.
 3. Drag files into **Task files** or click to choose them. Each file is saved to the server as soon as its upload finishes. Click **×** next to a file name to delete it immediately.
-4. Switch the week between **Draft** and **Publish**. Students only see a published week's topic and files. If the topic is empty when you click **Publish**, the topic field is highlighted and you are asked to add one first.
+4. Switch the week between **Draft** and **Publish**. Students only see a published week's topic and files; once you publish and save, students on the roster see it right away, without waiting for the machines to be built and whatever the class date is. If the topic is empty when you click **Publish**, the topic field is highlighted and you are asked to add one first.
 5. Click **Save weekly content**. Topics and publishing status are stored only when you save; leaving without saving loses them (uploaded files are already stored).
 
 ![Edit weekly content (numbers match the steps above)](/manual-shots/en/class-workspace/s10.webp)
@@ -190,7 +204,7 @@ When the status card says **Some machines or network settings failed**:
 2. Confirm. Future scheduling stops, unfinished provisioning is cancelled and every machine in the class is reclaimed. The class and course records are kept.
 3. If some resources could not be submitted for reclamation, the status card shows **Retry reclamation**. Click it to resubmit the remaining resources.
 
-After archiving, **Weekly Content** becomes read-only and the **⋯** menu disappears.
+After archiving, the **⋯** menu disappears and the schedule, roster and machines can no longer be changed; **Weekly Content** stays editable (add topics, upload or delete files, switch publishing), and students see the updates.
 
 ![Archive the class and reclaim machines (numbers match the steps above)](/manual-shots/en/class-workspace/s16.webp)
 
@@ -200,7 +214,7 @@ After archiving, **Weekly Content** becomes read-only and the **⋯** menu disap
 | --- | --- | --- |
 | Boot lead time | How early the class machines start before class | Options: **Boot on time**, 5, 10, 15 or 30 minutes early |
 | Shutdown after class | Grace period before machines shut down after class | Options: **At class end**, 10, 30 or 60 minutes after |
-| Emails (Add students) | Student emails, separated by commas or line breaks | Only registered student accounts are added |
+| Emails (Add students) | Student emails, separated by commas or line breaks | Other teachers' accounts are accepted, administrator accounts and the teacher who owns this class are not; while the class is being set up, emails without an account need a separate click on **Add to roster now**; once the class is active, only registered accounts can be added late, they can't be removed, and their number is limited |
 | CSV file | First column: email or student ID | Maximum 1 MB; UTF-8 or Big5 |
 | Group (Import from group) | A group set up by an administrator | Only its student accounts are added |
 | Topic / task | Title of the week shown to students | Required before a week can be published |
@@ -210,9 +224,14 @@ After archiving, **Weekly Content** becomes read-only and the **⋯** menu disap
 
 ## Limits and behaviour to know
 
-- Students can be added or removed only while the class is being set up. Submitting for provisioning locks the roster, the environment and the schedule.
+- Students can be imported or removed only while the class is being set up. Submitting for provisioning locks the roster, the environment and the schedule. Once the class is active, students can only be added late by email, and students added late cannot be removed.
+- A student marked **Not registered** still gets machines; the mark disappears once they finish registering with the same email. Students cannot be removed after you submit for provisioning, so check those emails for typos first.
+- Adding students late is all or nothing: if capacity or IP addresses run short (only the cluster the class already uses counts), the whole addition is refused and the roster stays as it was.
 - **Edit class & schedule** is only in the menu before you submit for provisioning; **Extend** and **Archive and reclaim** are available until the class is archived.
 - The course period (start to end, including extensions) can be at most 104 weeks.
+- A class has 1 to 7 weekly time slots; two time slots on the same day cannot overlap, and the course period must contain at least one class day.
+- Week 1 is the calendar week (Monday to Sunday) of the first session. In a class that meets more than once a week, the sessions of one calendar week share a week number, and each has its own topic, files, publishing status and AI Check.
+- Changing the dates or the time slots in **Edit class & schedule** regenerates the sessions. Changing the day or time of a time slot keeps the content of its sessions and only moves their dates; a new time slot adds empty sessions. Sessions that no longer fit (a removed time slot, a shorter period) are deleted when they are still empty; when any of them already has a topic, files, a published status or an AI Check, the change is refused and the dates of those sessions are listed.
 - **Class Monitoring** and **AI Check** open only after the class passes review and every student's machines are built.
 - **Start all** and **Shut down all** work only while the class is active. Machines started outside class time shut down automatically when the practice time is up.
 - While a class is waiting for review or provisioning, the page refreshes itself every few seconds.

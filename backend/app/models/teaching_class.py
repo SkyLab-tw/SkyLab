@@ -40,9 +40,7 @@ class TeachingClass(SQLModel, table=True):
     location: str | None = Field(default=None, max_length=255)
     start_date: date
     end_date: date
-    weekday: int = Field(ge=0, le=6, description="Monday=0")
-    start_time: time
-    end_time: time
+    # 每週哪幾天、幾點上課在 teaching_class_schedule_slots（一個班級可以有好幾段）
     timezone: str = Field(default="Asia/Taipei", max_length=64)
     boot_lead_minutes: int = Field(default=10, ge=0, le=120)
     shutdown_grace_minutes: int = Field(default=30, ge=0, le=240)
@@ -91,6 +89,43 @@ class TeachingClass(SQLModel, table=True):
     )
 
 
+class TeachingClassScheduleSlot(SQLModel, table=True):
+    """班級每週固定的一個上課時段：星期幾、幾點到幾點。
+
+    一週上兩三次的班級就有兩三列，各段的時間可以不同。時段沒有先後順序，
+    顯示時依星期與上課時間排。「同一天的兩段不能重疊」「至少要有一段」資料庫
+    表達不了，由唯一的寫入者 ``class_lifecycle_service.save_schedule`` 檢查。
+    """
+
+    __tablename__ = "teaching_class_schedule_slots"
+    __table_args__ = (
+        # 課次以 (slot_id, class_id) 指過來，確保時段和課次屬於同一個班級
+        UniqueConstraint(
+            "id", "class_id", name="uq_teaching_class_schedule_slots_id_class"
+        ),
+        sa.CheckConstraint(
+            "weekday BETWEEN 0 AND 6",
+            name="ck_teaching_class_schedule_slots_weekday",
+        ),
+        sa.CheckConstraint(
+            "end_time > start_time",
+            name="ck_teaching_class_schedule_slots_time_order",
+        ),
+    )
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    class_id: uuid.UUID = Field(
+        sa_column=Column(
+            sa.ForeignKey("teaching_classes.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
+    weekday: int = Field(ge=0, le=6, description="Monday=0")
+    start_time: time
+    end_time: time
+
+
 class TeachingClassMachineNode(SQLModel, table=True):
     __tablename__ = "teaching_class_machine_nodes"
     __table_args__ = (
@@ -99,6 +134,11 @@ class TeachingClassMachineNode(SQLModel, table=True):
             name="ck_teaching_class_machine_nodes_source_type",
         ),
         UniqueConstraint("class_id", "node_key", name="uq_teaching_class_machine_node"),
+        # 補加工作以 (late_join_node_id, teaching_class_id) 指過來，確保節點和
+        # 工作屬於同一個班級
+        UniqueConstraint(
+            "id", "class_id", name="uq_teaching_class_machine_nodes_id_class"
+        ),
     )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
@@ -144,6 +184,13 @@ PUBLISHED_WEEK_STATUSES = frozenset({"published", "completed"})
 
 
 class TeachingClassWeek(SQLModel, table=True):
+    """一次上課（課次）：第幾週的哪一個時段。
+
+    一週上兩次的班級每週有兩列。表名與 ``week_number`` 沿用舊名：以前一週
+    只有一次，一列就是一週。上課時間不存在這裡，從時段讀；``session_date``
+    由 ``class_lifecycle_service.generate_weeks`` 依課表算出來寫入。
+    """
+
     __tablename__ = "teaching_class_weeks"
     __table_args__ = (
         UniqueConstraint("id", "class_id", name="uq_teaching_class_weeks_id_class"),
@@ -151,7 +198,16 @@ class TeachingClassWeek(SQLModel, table=True):
             "status IN ('draft', 'published', 'completed')",
             name="ck_teaching_class_weeks_status",
         ),
-        UniqueConstraint("class_id", "week_number", name="uq_teaching_class_week"),
+        UniqueConstraint(
+            "class_id", "week_number", "slot_id", name="uq_teaching_class_week_slot"
+        ),
+        # 時段必須屬於同一個班級（複合外鍵）。不設 ondelete：時段底下還有課次就
+        # 刪不掉；整個班級刪除時兩邊一起連帶刪除，NO ACTION 在語句結束才檢查
+        sa.ForeignKeyConstraint(
+            ["slot_id", "class_id"],
+            ["teaching_class_schedule_slots.id", "teaching_class_schedule_slots.class_id"],
+            name="fk_teaching_class_weeks_slot_same_class",
+        ),
     )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
@@ -162,6 +218,7 @@ class TeachingClassWeek(SQLModel, table=True):
             index=True,
         )
     )
+    slot_id: uuid.UUID = Field(sa_column=Column(sa.Uuid, nullable=False, index=True))
     week_number: int = Field(ge=1)
     session_date: date
     title: str = Field(default="", max_length=255)
@@ -213,6 +270,12 @@ class TeachingClassStudent(SQLModel, table=True):
     joined_at: datetime = Field(
         default_factory=get_datetime_utc,
         sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+    # 補加後網路設定（防火牆等拓樸）失敗時的內部訊息，只給重試判斷與排查用，
+    # 不出現在任何 API 回應；成功後清空
+    late_join_error: str | None = Field(
+        default=None,
+        sa_column=Column(sa.String(500), nullable=True),
     )
 
 
@@ -289,6 +352,7 @@ __all__ = [
     "TeachingClass",
     "TeachingClassStatus",
     "TeachingClassMachineNode",
+    "TeachingClassScheduleSlot",
     "TeachingClassWeek",
     "TeachingClassTaskFile",
     "TeachingClassStudent",

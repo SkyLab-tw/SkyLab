@@ -25,6 +25,7 @@ from app.models.teaching_class import (
     TeachingClassWeek,
 )
 from app.services.course import ai_assignment_service
+from tests.utils.class_schedule import any_slot_id
 
 
 @pytest.fixture
@@ -83,7 +84,7 @@ def _published_week(session: Session, teaching_class_id: uuid.UUID) -> TeachingC
         ).all()
     ) + 1
     week = TeachingClassWeek(
-        class_id=teaching_class_id, week_number=number,
+        class_id=teaching_class_id, slot_id=any_slot_id(session, teaching_class_id), week_number=number,
         session_date=date(2026, 9, number), title=f"第 {number} 週", status="published",
     )
     session.add(week)

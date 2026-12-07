@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isWeekVisible, parseStudentEmails, pickCurrentWeek, visibleWeekCount, weekFilesPayload } from "./classWeeks";
+import { isWeekVisible, parseStudentEmails, visibleWeekCount, weekFilesPayload } from "./classWeeks";
 
 describe("parseStudentEmails", () => {
   it("accepts common separators, normalizes case, and removes duplicates", () => {
@@ -34,21 +34,6 @@ describe("visibleWeekCount", () => {
     expect(isWeekVisible({ status: "completed" })).toBe(true);
     expect(isWeekVisible({ status: "draft" })).toBe(false);
     expect(isWeekVisible(undefined)).toBe(false);
-  });
-});
-
-describe("pickCurrentWeek", () => {
-  const weeks = [{ date: "2026-09-07" }, { date: "2026-09-14" }, { date: "2026-09-21" }];
-
-  it("班級還沒排週次時不出錯，回傳沒有週次", () => {
-    expect(pickCurrentWeek([], "2026-09-10")).toEqual({ week: null, kind: "current" });
-  });
-
-  it("依今天挑週次與標題種類", () => {
-    expect(pickCurrentWeek(weeks, "2026-09-14")).toEqual({ week: weeks[1], kind: "today" });
-    expect(pickCurrentWeek(weeks, "2026-09-01")).toEqual({ week: weeks[0], kind: "upcoming" });
-    expect(pickCurrentWeek(weeks, "2026-09-16")).toEqual({ week: weeks[1], kind: "current" });
-    expect(pickCurrentWeek(weeks, "2026-10-01")).toEqual({ week: weeks[2], kind: "last" });
   });
 });
 

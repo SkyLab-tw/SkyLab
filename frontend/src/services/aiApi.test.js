@@ -20,6 +20,12 @@ test("deleteCredential 使用 DELETE 刪除指定金鑰", async () => {
   expect(apiDeleteMock).toHaveBeenCalledWith("/api/v1/ai-api/credentials/key-id");
 });
 
+test("listModels 用登入身分查可用模型（不走帶金鑰的 /ai-proxy）並支援取消請求", async () => {
+  const controller = new AbortController();
+  await AiApiService.listModels({ signal: controller.signal });
+  expect(apiGetMock).toHaveBeenCalledWith("/api/v1/ai-api/models", { signal: controller.signal });
+});
+
 test("getCredential 讀取單把金鑰詳細資料並支援取消請求", async () => {
   const controller = new AbortController();
   await AiApiService.getCredential("key-id", { signal: controller.signal });

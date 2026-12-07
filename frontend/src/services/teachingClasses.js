@@ -43,8 +43,19 @@ export const TeachingClassesService = {
   resourceUsage(classId) { return getResourceUsage(classId); },
   update(classId, body) { return apiPatch(`/api/v1/teaching-classes/${classId}`, body); },
   capacityPreview(classId) { return apiGet(`/api/v1/teaching-classes/${classId}/capacity-preview`); },
-  addStudents(classId, emails) { return apiPost(`/api/v1/teaching-classes/${classId}/students`, { emails }); },
+  // inviteUnregistered：找不到帳號的信箱也先加入名單（後端替它留一個待註冊的學生帳號，機器照常建，
+  // 學生之後用同一個信箱註冊就接手）。預設不帶：找不到的信箱在 not_found 退回來，讓老師先看過有沒有打錯
+  addStudents(classId, emails, { inviteUnregistered = false } = {}) {
+    return apiPost(
+      `/api/v1/teaching-classes/${classId}/students`,
+      inviteUnregistered ? { emails, invite_unregistered: true } : { emails },
+    );
+  },
   removeStudent(classId, studentId) { return apiDelete(`/api/v1/teaching-classes/${classId}/students/${studentId}`); },
+  // 可以上課後才補加的學生：重送他建失敗的機器，或重套網路設定。回傳整個班級
+  retryStudentMachines(classId, studentId) {
+    return apiPost(`/api/v1/teaching-classes/${classId}/students/${studentId}/retry-machines`, {});
+  },
   importStudents(classId, file) {
     const body = new FormData();
     body.append("file", file);
@@ -52,6 +63,8 @@ export const TeachingClassesService = {
   },
   // 只複製群組當下的學生；之後群組異動不會改到這個班級
   importGroup(classId, groupId) { return apiPost(`/api/v1/teaching-classes/${classId}/students/import-group`, { group_id: groupId }); },
+  // 老師自己也拿一套和學生相同的機器；建立班級時預設就有，送出建機後跟名單一起鎖定
+  setInstructorMachine(classId, enabled) { return apiPut(`/api/v1/teaching-classes/${classId}/instructor-machine`, { enabled }); },
   selectCourse(classId, courseVersionId) { return apiPut(`/api/v1/teaching-classes/${classId}/course`, { course_version_id: courseVersionId }); },
   replaceWeeks(classId, weeks) { return apiPut(`/api/v1/teaching-classes/${classId}/weeks`, weeks); },
   uploadWeekFile(classId, weekId, file) {

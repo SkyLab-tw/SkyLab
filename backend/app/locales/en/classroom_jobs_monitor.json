@@ -25,6 +25,7 @@
   "ai_gateway.non_student_duration_restricted": "Teachers and administrators can request keys valid for 1, 7 or 30 days, or permanent keys. Select a valid duration and submit again; reject old pending requests before resubmitting.",
   "ai_gateway.invalid_review_status": "A review can only approve or reject the request",
   "ai_gateway.pending_request_limit": "Each user may have at most {limit} pending AI API requests. Wait for a review before submitting another.",
+  "ai_gateway.models_unavailable": "The list of available models can't be loaded right now. Try again later.",
   "monitoring.invalid_timeframe": "timeframe must be one of {allowed}",
   "monitoring.resource_not_found": "Resource {vmid} not found",
   "governance.idle_notify_after_must_precede_grace": "Idle notification delay ({notify_after} h) must be shorter than the shutdown grace period ({grace} h)",

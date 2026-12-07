@@ -136,3 +136,52 @@ it("offers a retry when an OS source fails and re-fetches only the list that has
   expect(mocks.resources.listVmOsTemplates).toHaveBeenCalledTimes(1);
   expect([...host.querySelectorAll("button")].some((el) => el.textContent.includes("RequestFormPage.retry"))).toBe(false);
 });
+
+it("a teacher can send a scheduled request with no end date", async () => {
+  const { VmRequestAvailabilityService } = await import("../../../services/vmRequestAvailability");
+  await renderForm();
+
+  await act(async () => typeInto(host.querySelector("select"), "vm:9001"));
+  await act(async () => typeInto(host.querySelector('[data-field="hostname"] input'), "lab-01"));
+  await act(async () => typeInto(host.querySelector('[data-field="password"] input'), "Passw0rd!"));
+  mocks.policies.checkUsername.mockResolvedValue({ violations: [] });
+  await act(async () => typeInto(host.querySelector('[data-field="username"] input'), "student"));
+  await act(async () => typeInto(host.querySelector("textarea"), "long-running service for the research group"));
+  /* datetime-local 吃本地時間的 YYYY-MM-DDTHH:mm */
+  const start = new Date(Date.now() + 2 * 86_400_000);
+  const pad = (n) => String(n).padStart(2, "0");
+  const startLocal = `${start.getFullYear()}-${pad(start.getMonth() + 1)}-${pad(start.getDate())}T09:00`;
+  await act(async () => typeInto(host.querySelector('[data-field="start_at"] input'), startLocal));
+
+  const submitForm = async () => {
+    await act(async () => {
+      host.querySelector("form#request-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+  };
+
+  /* 沒勾無期限：結束時間還是必填 */
+  await submitForm();
+  expect(mocks.vmRequests.create).not.toHaveBeenCalled();
+  expect(host.querySelector('[data-field="end_at"]')).toBeTruthy();
+
+  const noEnd = [...host.querySelectorAll("label")]
+    .find((label) => label.textContent.includes("RequestFormPage.noEndDate"))
+    .querySelector("input[type=checkbox]");
+  await act(async () => noEnd.click());
+  /* 無期限沒有結束時間可填，摘要寫明無期限 */
+  expect(host.querySelector('[data-field="end_at"]')).toBeNull();
+  expect(host.textContent).toContain("RequestFormPage.scheduledNoEndHint");
+  expect(host.textContent).toContain("RequestFormPage.summaryNoEnd");
+
+  await submitForm();
+
+  const [windowDraft] = VmRequestAvailabilityService.windowAvailability.mock.calls.at(-1);
+  expect(windowDraft.start_at).toBeTruthy();
+  expect(windowDraft).not.toHaveProperty("end_at");
+  expect(mocks.vmRequests.create).toHaveBeenCalledTimes(1);
+  const [body] = mocks.vmRequests.create.mock.calls[0];
+  expect(body.mode).toBe("scheduled");
+  expect(body.start_at).toBe(windowDraft.start_at);
+  expect(body).not.toHaveProperty("end_at");
+});

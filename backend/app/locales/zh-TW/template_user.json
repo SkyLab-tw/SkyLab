@@ -5,6 +5,7 @@
   "template.sourceAlreadyPveTemplate": "VM {vmid} 已經是 PVE 範本",
   "template.lxcGpuUnsupported": "LXC 範本不支援 GPU 直通，無法設定需要 GPU",
   "template.sourceVmBelongsToOther": "VM {vmid} 屬於其他使用者",
+  "template.sourceVmIsClassMachine": "VM {vmid} 是課堂機器，不能轉成範本",
   "template.retryOnlyFailed": "只有失敗的範本轉換才能重試",
   "template.sourceVmGone": "來源 VM {vmid} 已不存在",
   "template.manualNotFound": "找不到此資源的使用手冊",

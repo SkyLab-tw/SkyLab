@@ -61,6 +61,7 @@ export const PERSONAL_GUIDES = {
       { selector: '[data-guide="account-appearance-form"]', activateSelector: '[data-guide-tab="account-appearance"]', titleKey: "UserGuide.account.appearance.title", textKey: "UserGuide.account.appearance.text" },
       { selector: '[data-guide="account-theme-presets"]', activateSelector: '[data-guide-tab="account-appearance"]', titleKey: "UserGuide.account.presets.title", textKey: "UserGuide.account.presets.text" },
       { selector: '[data-guide="account-about"]', activateSelector: '[data-guide-tab="account-about"]', titleKey: "UserGuide.account.about.title", textKey: "UserGuide.account.about.text" },
+      { selector: '[data-guide="account-feedback"]', activateSelector: '[data-guide-tab="account-about"]', titleKey: "UserGuide.account.feedback.title", textKey: "UserGuide.account.feedback.text" },
     ],
   },
 };

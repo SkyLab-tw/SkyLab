@@ -358,5 +358,26 @@ export default {
       await openList(s, { appCard: true });
       await s.shot(0, s.page.getByRole("button", { name: s.t("Request Resource", "申請資源") }), await headerCrop(s));
     },
+    // s15 Connect with your own WireGuard
+    async (s) => {
+      const openBtn = () => s.page.getByRole("button", { name: s.t("WireGuard Config", "WireGuard 設定檔"), exact: true });
+      const dlg = s.page.getByRole("dialog");
+      await openList(s);
+      await s.shot(1, openBtn(), await headerCrop(s));
+      await s.click(openBtn(), { wait: 500 });
+      const generate = dlg.getByRole("button", { name: s.t("Generate and Download Config", "產生並下載設定檔") });
+      await s.shot(2, generate);
+      // The key pair is made in the page and the file is saved by the browser.
+      await Promise.all([s.page.waitForEvent("download"), generate.click()]);
+      await s.settle(500);
+      // The status line: the badge and "You can connect until ..." beside it.
+      const statusLine = dlg.getByText(s.t("You can connect until", "可以連到")).locator("xpath=..");
+      await s.shot(3, [statusLine, dlg.locator('ul[aria-labelledby="wg-machines-label"]')]);
+      // Later, after the time ran out: the same window offers to activate again.
+      s.m.state.wireGuard = "idle";
+      await openList(s);
+      await s.click(openBtn(), { wait: 500 });
+      await s.shot(4, dlg.getByRole("button", { name: s.t("Activate Connection", "啟用連線") }));
+    },
   ],
 };

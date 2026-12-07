@@ -19,6 +19,7 @@ import SegmentedControl from "../../../components/SegmentedControl/SegmentedCont
 import DataToolbar from "../../../components/DataToolbar/DataToolbar";
 import ToolbarSearch from "../../../components/DataToolbar/ToolbarSearch";
 import { formatShortDateTime } from "../../../utils/formatDate";
+import { describeSchedule } from "../../../utils/classSchedule";
 
 /* 這些 hook 的回傳值會進 useMemo 的相依陣列，
    必須 useMemo 固定身分，否則篩選結果每次 render 都要重算 */
@@ -122,7 +123,10 @@ function toRow(jobs, t) {
     done: jobs.reduce((sum, job) => sum + (job.done ?? 0), 0),
     failed: jobs.reduce((sum, job) => sum + (job.failed_count ?? 0), 0),
     tasks: jobs.flatMap((job) => job.tasks ?? []),
-    recurrenceRule: first.recurrence_rule,
+    /* 開機–關機跟著班級的每週時段走（一週可以好幾段、各段時間不同），同一個班級的批次都一樣 */
+    scheduleSlots: first.schedule_slots ?? [],
+    bootLeadMinutes: first.boot_lead_minutes,
+    shutdownGraceMinutes: first.shutdown_grace_minutes,
     previewJobId: first.id,
     createdAt: jobs.map((job) => job.created_at).sort()[0],
     reviewedAt: first.reviewed_at,
@@ -184,23 +188,6 @@ function ProgressInline({ done, failed, total }) {
       </span>
     </div>
   );
-}
-
-/* RRULE 轉人話：只處理後端 build_weekly_rule 產生的 FREQ=WEEKLY 形式，
-   解析不了（含未知 BYDAY 代碼）回傳 null，由呼叫端改顯示原始字串 */
-const RRULE_DAY_KEYS = {
-  MO: "BatchReviewPage.dayMO", TU: "BatchReviewPage.dayTU", WE: "BatchReviewPage.dayWE",
-  TH: "BatchReviewPage.dayTH", FR: "BatchReviewPage.dayFR", SA: "BatchReviewPage.daySA", SU: "BatchReviewPage.daySU",
-};
-
-function describeRecurrence(rule, t) {
-  const parts = Object.fromEntries(String(rule ?? "").split(";").map((pair) => pair.split("=")));
-  if (parts.FREQ !== "WEEKLY" || !parts.BYDAY) return null;
-  const dayKeys = parts.BYDAY.split(",").map((code) => RRULE_DAY_KEYS[code]);
-  if (dayKeys.some((key) => !key)) return null;
-  const days = dayKeys.map((key) => t(key)).join(t("BatchReviewPage.recurDaySeparator"));
-  const time = `${String(parts.BYHOUR ?? 0).padStart(2, "0")}:${String(parts.BYMINUTE ?? 0).padStart(2, "0")}`;
-  return t("BatchReviewPage.recurWeekly", { days, time });
 }
 
 /* 後端 /batch-provision/ 的 limit 上限 */
@@ -374,7 +361,6 @@ export default function BatchReviewPage() {
 
   const isPending = selected?.reviewStatus === "pending";
   const previewOpen = selected ? Boolean(openPreviews[selected.previewJobId]) : false;
-  const recurrenceText = selected?.recurrenceRule ? describeRecurrence(selected.recurrenceRule, t) : null;
 
   /* 展開後把清單捲進可視範圍（nearest = 只捲必要的最小距離），滑鼠不用再滾 */
   const recurListRef = useRef(null);
@@ -512,11 +498,13 @@ export default function BatchReviewPage() {
                     )}
                   </div>
 
-                  {selected.recurrenceRule && (
+                  {selected.scheduleSlots.length > 0 && (
                     <div className={styles.reasonBox}>
                       <span>{t("BatchReviewPage.recurChipLabel")}</span>
-                      <p className={styles.ruleHuman}>{recurrenceText ?? selected.recurrenceRule}</p>
-                      {recurrenceText && <p className={styles.ruleText}>{selected.recurrenceRule}</p>}
+                      <p className={styles.ruleHuman}>{describeSchedule(selected.scheduleSlots)}</p>
+                      <p className={styles.ruleText}>
+                        {t("BatchReviewPage.recurBootWindow", { lead: selected.bootLeadMinutes, grace: selected.shutdownGraceMinutes })}
+                      </p>
                       <button
                         type="button"
                         className={styles.recurChip}

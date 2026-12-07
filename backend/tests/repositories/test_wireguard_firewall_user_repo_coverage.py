@@ -11,7 +11,7 @@ import pytest
 from sqlmodel import Session, SQLModel, create_engine
 
 from app.exceptions import NotFoundError
-from app.models.wireguard_peer import WireGuardPeer
+from app.models.wireguard_peer import MANUAL_CONFIG_DEVICE_ID, WireGuardPeer
 from app.repositories import firewall_layout as layout_repo
 from app.repositories import user as user_repo
 from app.repositories import wireguard_peer as peer_repo
@@ -91,6 +91,31 @@ def test_wireguard_peer_queries(session: Session) -> None:
             session=session, cutoff=NOW - timedelta(days=1)
         )
     ] == [revoked.id]
+
+
+def test_revoked_manual_config_is_never_purged(session: Session) -> None:
+    """手動匯入的設定檔寫死了通道位址；紀錄被清掉、位址被回收，那份檔案就不能用了。"""
+    for device_id, tunnel_ip in (
+        ("desktop-app-1", "10.99.0.5"),
+        (MANUAL_CONFIG_DEVICE_ID, "10.99.0.6"),
+    ):
+        peer_repo.save(
+            session=session,
+            peer=WireGuardPeer(
+                user_id=uuid.uuid4(),
+                device_id=device_id,
+                public_key=f"pk-{device_id}",
+                tunnel_ip=tunnel_ip,
+                active=False,
+                revoked_at=NOW - timedelta(days=400),
+            ),
+        )
+
+    purgeable = peer_repo.list_revoked_before(
+        session=session, cutoff=NOW - timedelta(days=30)
+    )
+
+    assert [p.device_id for p in purgeable] == ["desktop-app-1"]
 
 
 # ── firewall_layout ────────────────────────────────────────────────────────

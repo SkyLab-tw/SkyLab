@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useAuth } from "../../contexts/AuthContext";
@@ -9,6 +9,7 @@ import AssistantMessage from "./AssistantMessage";
 import useAssistantChat from "./useAssistantChat";
 import { pageContextFor } from "./pageContexts";
 import { streamStatusKey } from "./taskState";
+import { MAX_ASSISTANT_QUESTION_CHARS, clipText } from "../../services/aiAssistant";
 import { getRouteGuide, USER_GUIDE_START_EVENT } from "../UserGuide/routeGuides";
 import useAutoGrowTextarea from "../../hooks/useAutoGrowTextarea";
 import useDialogPresence from "../../hooks/useDialogPresence";
@@ -124,6 +125,7 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
     ? [...messages, { role: "assistant", content: writingText }]
     : messages;
   const [input, setInput] = useState("");
+  const limitHintId = useId();
 
   const inputRef = useRef(null);
   /* 浮動按鈕的章魚要知道：面板關著時回覆好了（或出錯）還沒被看到，就冒對話泡泡提醒。
@@ -207,7 +209,8 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
 
   /* 輸入框、建議問題、快速回覆晶片都走這裡：沒有分流，就是把這句話交給助手 */
   async function submit(value = input) {
-    const text = String(value).trim();
+    // 畫面上留下的那一句就是送出去的那一句，所以在這裡就裁到上限（正常情況下早就在上限內）
+    const text = clipText(String(value).trim(), MAX_ASSISTANT_QUESTION_CHARS);
     if (!text || loading) return;
     setInput("");
     await assistant.send(text);
@@ -226,6 +229,17 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
     else submit(t("AiFloatingChat.pageGuideQuestion"));
   }
   const canShowPageGuide = hasPageTour || Boolean(activeSurfaceId);
+
+  /* 一次最多問 MAX_ASSISTANT_QUESTION_CHARS 個字。打字與貼上由輸入框的 maxLength 擋；
+     這裡再裁一次，接住不經過它的來源（語音輸入、擴充功能直接改值、不擋輸入法的瀏覽器）。
+     注音、倉頡還在選字時不動它——這時改值會打斷輸入法——選完字再裁。 */
+  function handleChange(event) {
+    const value = event.target.value;
+    setInput(event.nativeEvent.isComposing ? value : clipText(value, MAX_ASSISTANT_QUESTION_CHARS));
+  }
+  function handleCompositionEnd(event) {
+    setInput(clipText(event.currentTarget.value, MAX_ASSISTANT_QUESTION_CHARS));
+  }
 
   function handleKeyDown(event) {
     // 注音、倉頡選字時按 Enter 是確認選字，不是送出
@@ -337,17 +351,31 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
               <textarea
                 ref={inputRef}
                 value={input}
-                onChange={(event) => setInput(event.target.value)}
+                onChange={handleChange}
+                onCompositionEnd={handleCompositionEnd}
                 onKeyDown={handleKeyDown}
                 placeholder={t("AiFloatingChat.composerPlaceholder")}
                 rows={2}
+                maxLength={MAX_ASSISTANT_QUESTION_CHARS}
+                aria-describedby={limitHintId}
                 disabled={loading}
               />
+              {/* 已經打了幾個字，放在送出鈕旁邊；打滿時變色，讓人知道為什麼打不進去了 */}
+              <span
+                className={`${styles.composerCount} ${input.length >= MAX_ASSISTANT_QUESTION_CHARS ? styles.composerCountFull : ""}`}
+                aria-hidden="true"
+              >
+                {input.length}/{MAX_ASSISTANT_QUESTION_CHARS}
+              </span>
               <button type="button" onClick={() => submit()} disabled={loading || !input.trim()} aria-label={t("AiFloatingChat.sendMessageAriaLabel")}>
                 <MIcon name="arrow_upward" size={20} />
               </button>
             </div>
             <small>{t("AiFloatingChat.aiDisclaimer")}</small>
+            {/* 螢幕閱讀器在輸入框上唸的是這句固定的話，不是每打一個字就變的數字 */}
+            <span id={limitHintId} className={styles.srOnly}>
+              {t("AiFloatingChat.composerLimitHint", { max: MAX_ASSISTANT_QUESTION_CHARS })}
+            </span>
           </footer>
         </aside>
       )}

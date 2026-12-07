@@ -33,10 +33,12 @@ from zoneinfo import ZoneInfo
 import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
+from app.domain import class_schedule
 from app.domain.placement import storage as placement_storage
 from app.domain.placement.models import PlacementTuning, WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity
 from app.models import (
+    BatchProvisionJob,
     ClassCapacityReservation,
     SpecChangeRequest,
     SpecChangeRequestStatus,
@@ -50,6 +52,8 @@ from app.models import (
     VMRequestStatus,
     VMTemplate,
 )
+from app.services.teaching import class_schedule_service
+from app.services.teaching.student_machine_mapping import late_join_user_ids
 from app.services.vm import placement_support
 
 MIB = 1024**2
@@ -99,8 +103,8 @@ def _json_dict(value: object) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def class_end_at(teaching_class: TeachingClass) -> datetime:
-    """班級機器佔著容量到什麼時候（UTC）。
+def class_end_at(session: Session, teaching_class: TeachingClass) -> datetime:
+    """班級機器佔著容量到什麼時候（UTC）：結束日當天最晚的下課時間。
 
     與排程器判斷班級到期（``recurrence_scheduler._class_expired``）同一個時間點：
     到了就封存、放掉預留、回收機器。時區無效時退回 UTC，寧可早一點也不讓
@@ -110,9 +114,10 @@ def class_end_at(teaching_class: TeachingClass) -> datetime:
         tz = ZoneInfo(teaching_class.timezone or "UTC")
     except (KeyError, ValueError, OSError):
         tz = ZoneInfo("UTC")
-    return datetime.combine(
-        teaching_class.end_date, teaching_class.end_time, tzinfo=tz
-    ).astimezone(UTC)
+    slots = class_schedule_service.list_slots(session, teaching_class.id)
+    return class_schedule.class_end_at(
+        teaching_class.end_date, class_schedule_service.to_domain(slots), tz
+    )
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -145,13 +150,32 @@ def class_reservation_machines(
     由已分配量算進去，這裡只列還沒建的，避免同一台被算兩次。沒有逐位落點的
     舊預留只有逐節點加總，轉成每個節點一筆、磁碟記 0。
 
+    班級可以上課後預留轉成 consumed，原本的學生不再列入（機器建好了；之後被
+    刪掉的也不再替它留位子）。只有補加的學生（``late_join_user_ids``）例外：
+    機器沒有 vmid 就列入，還沒建好、或建好後被刪掉（vmid 被清空）都一樣，
+    一直到班級結束；補加學生的容量刻意保留到班級結束，單獨替他重試時才一定
+    有位子。
+
     ``active_at``：只列到這個時間點還沒結束的班級。排在班級結束之後才開始的
     申請不會和它搶容量（到期就封存回收）。查不到班級的預留一律算進去。
     """
     pending: list[PendingMachine] = []
     template_nodes: dict[uuid.UUID | None, str | None] = {}
+    has_late_join_job = (
+        select(BatchProvisionJob.id)
+        .where(
+            BatchProvisionJob.teaching_class_id == ClassCapacityReservation.class_id,
+            col(BatchProvisionJob.late_join_node_id).is_not(None),
+        )
+        .exists()
+    )
     statement = select(ClassCapacityReservation).where(
-        ClassCapacityReservation.status == "reserved"
+        sa.or_(
+            col(ClassCapacityReservation.status) == "reserved",
+            sa.and_(
+                col(ClassCapacityReservation.status) == "consumed", has_late_join_job
+            ),
+        )
     )
     if exclude_class_id is not None:
         statement = statement.where(
@@ -161,11 +185,22 @@ def class_reservation_machines(
         if active_at is not None:
             teaching_class = session.get(TeachingClass, reservation.class_id)
             if teaching_class is not None and class_end_at(
-                teaching_class
+                session, teaching_class
             ) <= _as_utc(active_at):
                 continue
+        # None＝全班都列；consumed 的預留只列補加的學生
+        only_users: set[str] | None = None
+        if reservation.status == "consumed":
+            only_users = {
+                str(user_id)
+                for user_id in late_join_user_ids(session, reservation.class_id)
+            }
         placements = _json_dict(reservation.student_placements)
         if not placements:
+            if only_users is not None:
+                # 沒有逐位落點的舊預留分不出哪些是補加學生的份；補加本身也
+                # 要求逐位落點（extend_for_late_join），這種預留不會有補加學生
+                continue
             for node_name, values in _json_dict(reservation.placement_plan).items():
                 if not isinstance(values, dict):
                     continue
@@ -206,6 +241,8 @@ def class_reservation_machines(
                 continue
             for user_id, node_name in per_student.items():
                 if not node_name or (str(machine_node_id), str(user_id)) in built:
+                    continue
+                if only_users is not None and str(user_id) not in only_users:
                     continue
                 pending.append(
                     PendingMachine(

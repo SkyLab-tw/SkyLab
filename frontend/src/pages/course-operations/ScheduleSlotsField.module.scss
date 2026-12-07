@@ -1,0 +1,99 @@
+/* 每週上課時段（ScheduleSlotsField）：建立班級第一步與「編輯課表」共用，在兩邊的表單格線裡都跨滿整列 */
+
+.field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: $spacing-8;
+  grid-column: 1 / -1;
+  /* 一列放不放得下看欄位自己的寬度（精靈的卡片、對話框、手機都不一樣寬），不看視窗 */
+  container: slots / inline-size;
+}
+
+.label {
+  color: var(--color-text);
+  font-size: $font-size-14;
+  font-weight: $font-weight-500;
+}
+
+.rows {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-8;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* 星期｜上課–下課｜移除鈕；移除鈕那一欄固定留著，只剩一列（沒有移除鈕）時欄位不會變寬。
+   時間欄每格要約 130px 才放得下「下午 01:10」＋時鐘圖示，所以時間那一欄給兩倍寬 */
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) 32px;
+  gap: $spacing-8;
+  align-items: center;
+}
+
+.row select,
+.row input {
+  @include form-control;
+}
+
+.timePair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) $spacing-16 minmax(0, 1fr);
+  align-items: center;
+}
+
+.timePair i {
+  color: var(--color-text-muted);
+  font-size: $font-size-12;
+  font-style: normal;
+  text-align: center;
+}
+
+.remove {
+  @include btn-icon;
+}
+
+.footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-8 $spacing-16;
+}
+
+.add {
+  @include btn-ghost;
+}
+
+.count,
+.problem {
+  margin: 0;
+  font-size: $font-size-14;
+}
+
+.count {
+  color: var(--color-text-secondary);
+}
+
+.problem {
+  color: var(--color-danger);
+}
+
+/* 欄位窄於 480px（手機、窄的卡片）：星期與移除鈕一行、時間在下一行跨滿，兩個時間欄才看得到完整時間 */
+@container slots (max-width: 480px) {
+  .rows {
+    gap: $spacing-16;
+  }
+
+  .row {
+    grid-template-columns: minmax(0, 1fr) 32px;
+  }
+
+  .timePair {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+}

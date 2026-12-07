@@ -18,7 +18,7 @@ import math
 import uuid
 from collections.abc import Sequence
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from app.models import (
     BatchProvisionJob,
@@ -26,10 +26,12 @@ from app.models import (
     TeachingClass,
     TeachingClassMachineNode,
     TeachingClassStatus,
+    TeachingClassStudent,
 )
 from app.models.base import get_datetime_utc
 from app.schemas.teaching_class import ClassResourceUsageItem
 from app.services.teaching import class_network_service
+from app.services.teaching.student_machine_mapping import late_join_user_ids
 
 logger = logging.getLogger(__name__)
 
@@ -87,11 +89,30 @@ def activate_class(
     回傳拓樸錯誤（空清單＝成功），失敗時要怎麼處理由呼叫端決定：
     recompute 轉 partial_failed、手動重試直接回 400。成功時順便記下這組工作
     的快照，之後的 recompute 在工作沒變動時就不必再打一輪 PVE。呼叫端負責 commit。
+
+    班級已經有補加的學生時只替其餘名單列套拓樸：補加學生的拓樸由
+    ``class_late_join_service`` 處理、錯誤記在他自己的名單列，不能因為他讓
+    班級離開可上課（程序重啟後快取是空的，可上課的班級每次重算都會走到這裡）。
     """
     session.flush()
-    topology_errors = class_network_service.apply_class_topology(
-        session, class_id=item.id
-    )
+    late = late_join_user_ids(session, item.id)
+    if late:
+        topology_errors = class_network_service.apply_class_topology(
+            session,
+            class_id=item.id,
+            enrollment_ids=set(
+                session.exec(
+                    select(TeachingClassStudent.id).where(
+                        TeachingClassStudent.class_id == item.id,
+                        col(TeachingClassStudent.user_id).not_in(late),
+                    )
+                ).all()
+            ),
+        )
+    else:
+        topology_errors = class_network_service.apply_class_topology(
+            session, class_id=item.id
+        )
     if topology_errors:
         _APPLIED_TOPOLOGY.pop(item.id, None)
         return topology_errors

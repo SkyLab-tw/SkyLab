@@ -1,6 +1,20 @@
 /* 班級建立精靈（ClassSetupPage）與班級工作頁（ClassWorkspacePage）共用的學生名單與週次規則，
    兩頁說法要一致，改規則只改這裡 */
 
+import { describeSchedule } from "../../utils/classSchedule";
+
+/**
+ * 班級頁首的副標：幾位學生、幾個課次、每週什麼時候上課（一週好幾次就每個時段都寫）。
+ * 班級工作頁與 AI 導師檢查頁是同一個班級的兩頁，共用這一句；t 是 teaching 命名空間的。
+ */
+export function classSubtitle(item, t) {
+  return t("ClassWorkspacePage.subtitleTemplate", {
+    students: item.students.length,
+    weeks: item.weeks.length,
+    schedule: describeSchedule(item.schedule_slots),
+  });
+}
+
 /** 把老師貼上的名單拆成 email：逗號、分號、空白與換行都算分隔，轉小寫並去重 */
 export function parseStudentEmails(value) {
   return [...new Set(String(value).split(/[\s,;]+/).map((email) => email.trim().toLowerCase()).filter(Boolean))];
@@ -15,21 +29,6 @@ export function isWeekVisible(week) {
 
 export function visibleWeekCount(weeks) {
   return weeks.filter(isWeekVisible).length;
-}
-
-/**
- * 概覽卡要顯示的週次：今天以前最近的一週，沒有就挑下一次上課；班級還沒排週次時回傳 week: null。
- * kind 決定卡片標題：today 本週、upcoming 下次上課、last 最後一週（課程已結束）、current 目前週次。
- * @param {{ date: string }[]} weeks 依日期排序的週次，date 為 YYYY-MM-DD
- * @param {string} today 班級時區的今天，YYYY-MM-DD
- */
-export function pickCurrentWeek(weeks, today) {
-  const week = [...weeks].reverse().find((item) => item.date <= today) ?? weeks.find((item) => item.date > today) ?? null;
-  if (!week) return { week: null, kind: "current" };
-  if (week.date === today) return { week, kind: "today" };
-  if (week.date > today) return { week, kind: "upcoming" };
-  if (week === weeks.at(-1)) return { week, kind: "last" };
-  return { week, kind: "current" };
 }
 
 /** 週次教材的送出格式：只送已上傳檔案的 id，storage_key 由後端依 id 查回（不接受前端指定） */

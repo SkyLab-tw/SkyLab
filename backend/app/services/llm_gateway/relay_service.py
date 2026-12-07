@@ -34,6 +34,8 @@ from starlette.requests import ClientDisconnect
 
 from app.core import metrics
 from app.core.db import engine
+from app.core.i18n import t
+from app.exceptions import AppError
 from app.features.ai.config import settings as ai_api_settings
 from app.services.llm_gateway import ai_gateway_service
 from app.services.llm_gateway.usage_writer import (
@@ -1371,20 +1373,23 @@ class _CatalogueState:
 _catalogue = _CatalogueState()
 
 
+def _catalogue_request() -> Request:
+    """平台自己查模型目錄用的請求：不帶用戶端的 header／query，所以共用同一份快取。"""
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+
+
 async def fetch_public_models() -> set[str]:
     """Discover finite identities using only the restricted service identity."""
     try:
-        response = await _models_response(
-            Request(
-                {
-                    "type": "http",
-                    "method": "GET",
-                    "path": "/",
-                    "headers": [],
-                    "query_string": b"",
-                }
-            )
-        )
+        response = await _models_response(_catalogue_request())
         data = (
             json.loads(bytes(response.body)).get("data")
             if response.status_code == 200
@@ -1834,6 +1839,36 @@ async def list_models(request: Request, *, user: Any) -> Response:
     response = await _models_response(request)
     logger.info("AI API model list requested by user=%s", user.id)
     return response
+
+
+async def available_model_ids() -> list[str]:
+    """平台頁面顯示的模型目錄：受限 LiteLLM 身分可用的模型 id，依名稱排序。
+
+    內容與拿金鑰查 /ai-proxy/models 看到的相同，也共用同一份快取，所以頁面被
+    重新整理幾次都不會多打上游。目錄查不到就拋 503，不回空清單：空清單在頁面上是
+    「目前沒有可用的模型」，跟「現在查不到」是兩回事。
+    """
+    response = await _models_response(_catalogue_request())
+    if response.status_code != 200:
+        logger.warning(
+            "AI API model catalogue unavailable: status=%s", response.status_code
+        )
+        raise AppError(t("ai_gateway.models_unavailable"), 503)
+    try:
+        data = json.loads(bytes(response.body)).get("data")
+    except (ValueError, AttributeError, RecursionError):
+        data = None
+    if not isinstance(data, list):
+        logger.warning("AI API model catalogue returned an invalid payload")
+        raise AppError(t("ai_gateway.models_unavailable"), 503)
+    names = {
+        item["id"]
+        for item in data
+        if isinstance(item, dict)
+        and isinstance(item.get("id"), str)
+        and item["id"].strip()
+    }
+    return sorted(names, key=lambda name: (name.casefold(), name))
 
 
 async def _fetch_models_response(request: Request) -> Response:

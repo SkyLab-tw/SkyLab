@@ -22,6 +22,7 @@ vi.mock("react-i18next", async (importOriginal) => ({
 }));
 
 import Sidebar from "./Sidebar";
+import { withQueryClient } from "../../queries/testing";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -42,7 +43,7 @@ afterEach(() => {
 async function renderWith(language) {
   i18nState.language = language;
   await act(async () => {
-    root.render(<MemoryRouter><Sidebar collapsed={false} mobileOpen={false} /></MemoryRouter>);
+    root.render(withQueryClient(<MemoryRouter><Sidebar collapsed={false} mobileOpen={false} /></MemoryRouter>));
   });
   const langBtn = host.querySelector('button[aria-label="語言 / Language"]');
   return langBtn.textContent;

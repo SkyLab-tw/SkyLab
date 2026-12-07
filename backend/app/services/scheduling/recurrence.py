@@ -117,32 +117,6 @@ def compute_next_window(
     return start_utc, end_utc
 
 
-def compute_active_or_next_window(
-    rule: str,
-    duration_minutes: int,
-    timezone: str | None,
-    now: datetime,
-) -> tuple[datetime, datetime] | None:
-    """Return the occurrence containing ``now``, or the next occurrence."""
-    if not rule or duration_minutes <= 0:
-        return None
-    now_utc = _ensure_utc(now)
-    candidate = compute_next_window(
-        rule=rule,
-        duration_minutes=duration_minutes,
-        timezone=timezone,
-        after=now_utc - timedelta(minutes=duration_minutes),
-    )
-    if candidate and candidate[1] > now_utc:
-        return candidate
-    return compute_next_window(
-        rule=rule,
-        duration_minutes=duration_minutes,
-        timezone=timezone,
-        after=now_utc,
-    )
-
-
 def is_in_window(
     window_start: datetime | None,
     window_end: datetime | None,
@@ -154,23 +128,6 @@ def is_in_window(
     return _ensure_utc(window_start) <= now_utc < _ensure_utc(window_end)
 
 
-def build_weekly_rule(
-    days: list[str],
-    hour: int,
-    minute: int,
-) -> str:
-    """Turn a list of weekday codes (``MO``, ``TU``, ...) and a start time
-    into a ``FREQ=WEEKLY`` RRULE string (the form the batch-review page
-    renders as text).
-    """
-    if not days:
-        raise ValueError("days must be non-empty")
-    if not 0 <= hour < 24 or not 0 <= minute < 60:
-        raise ValueError("hour/minute out of range")
-    by_day = ",".join(d.upper() for d in days)
-    return f"FREQ=WEEKLY;BYDAY={by_day};BYHOUR={hour};BYMINUTE={minute}"
-
-
 def _ensure_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
@@ -180,9 +137,7 @@ def _ensure_utc(value: datetime) -> datetime:
 __all__ = [
     "DEFAULT_TIMEZONE",
     "SchedulePolicy",
-    "build_weekly_rule",
     "compute_next_window",
-    "compute_active_or_next_window",
     "get_schedule_policy",
     "is_in_window",
 ]

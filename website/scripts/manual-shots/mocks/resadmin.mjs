@@ -429,9 +429,12 @@ export function students(m, n = 30) {
 export function batchJobs(m) {
   const P = persons(m);
   let seq = 0;
+  // Jobs of classes whose period is already over (o.over): the schedule preview has no window left for them.
+  m.state.finishedClassJobs = new Set();
   const cls = (n) => `c1a55000-0000-4000-8000-${String(n).padStart(12, "0")}`;
   const job = (o) => {
     const id = uuid(300 + ++seq);
+    if (o.over) m.state.finishedClassJobs.add(id);
     const roster = students(m, o.total);
     const done = o.done ?? 0;
     const failed = o.failed ?? 0;
@@ -451,8 +454,11 @@ export function batchJobs(m) {
       total: o.total, done, failed_count: failed, created_at: o.created, finished_at: null,
       initiated_by: (o.by ?? P.lin).id, initiated_by_email: (o.by ?? P.lin).email, initiated_by_name: (o.by ?? P.lin).full_name,
       reviewer_id: o.reviewed ? P.admin.id : null, reviewer_email: o.reviewed ? P.admin.email : null, reviewed_at: o.reviewed ?? null,
-      review_comment: o.comment ?? null, recurrence_rule: o.rule ?? null, recurrence_duration_minutes: o.rule ? 180 : null,
-      schedule_timezone: o.rule ? "Asia/Taipei" : null, next_window_start: null, next_window_end: null,
+      // Power-on windows follow the class's weekly time slots (a class can meet several times a week).
+      review_comment: o.comment ?? null,
+      schedule_slots: (o.slots ?? []).map((s, i) => ({ id: `${id}-slot${i + 1}`, weekday: s.weekday, start_time: `${s.start}:00`, end_time: `${s.end}:00` })),
+      boot_lead_minutes: o.slots ? 10 : null, shutdown_grace_minutes: o.slots ? 30 : null,
+      schedule_timezone: o.slots ? "Asia/Taipei" : null, next_window_start: null, next_window_end: null,
       spec: o.spec ?? { cores: 2, memory: 2048, rootfs_size: 16, os_info: "Ubuntu 24.04 (LXC)" },
       tasks,
     };
@@ -464,10 +470,10 @@ export function batchJobs(m) {
     job({ cls: cls(1), className: web, prefix: "web-db", status: "pending_review", total: 24, created: ago(3 * H - MIN),
       spec: { cores: 1, memory: 2048, rootfs_size: 16, os_info: "PostgreSQL 16 (LXC)" } }),
     job({ cls: cls(2), className: m.L("Database Systems (IM 2B)", "資料庫系統（資管二乙）"), prefix: "dbms", status: "pending_review", total: 20,
-      created: ago(20 * H), by: P.chen, rule: "FREQ=WEEKLY;BYDAY=MO,WE;BYHOUR=9;BYMINUTE=0",
+      created: ago(20 * H), by: P.chen, slots: [{ weekday: 0, start: "09:10", end: "12:00" }, { weekday: 2, start: "09:10", end: "12:00" }],
       spec: { cores: 2, memory: 4096, rootfs_size: 20, os_info: "MySQL 8.4 (LXC)" } }),
     job({ cls: cls(9), className: m.L("Generative AI Workshop (IM 4A)", "生成式 AI 實務（資管四甲）"), prefix: "ai-workshop", status: "pending_review", total: 10, type: "vm", created: ago(1 * D + 4 * H),
-      rule: "FREQ=WEEKLY;BYDAY=SA;BYHOUR=13;BYMINUTE=0;UNTIL=20261010T050000Z",
+      slots: [{ weekday: 5, start: "13:10", end: "16:00" }], over: true,
       spec: { cores: 4, memory: 8192, disk_size: 64, os_info: "Ubuntu 24.04 LTS" } }),
     job({ cls: cls(3), className: m.L("Linux System Administration (IM 2A)", "Linux 系統管理（資管二甲）"), prefix: "linux-lab", status: "running", total: 30, done: 18,
       vmidBase: 20410, created: ago(2 * D), reviewed: ago(25 * MIN) }),
@@ -494,8 +500,9 @@ export function useBatchReview(m) {
     }
     return jobs[0] ?? { __status: 404, __body: { detail: "Not found" } };
   };
-  // Mon/Wed 09:00-12:00 Taipei = 01:00-04:00 UTC, counted from Monday 2026-10-12.
-  const win = (d) => [new Date(Date.parse("2026-10-12T01:00:00Z") + d * D).toISOString(), new Date(Date.parse("2026-10-12T04:00:00Z") + d * D).toISOString()];
+  // Class on Mon/Wed 09:10-12:00 Taipei; machines power on 10 min before and shut down 30 min after:
+  // 09:00-12:30 Taipei = 01:00-04:30 UTC, counted from Monday 2026-10-12.
+  const win = (d) => [new Date(Date.parse("2026-10-12T01:00:00Z") + d * D).toISOString(), new Date(Date.parse("2026-10-12T04:30:00Z") + d * D).toISOString()];
   m.use([
     ["GET", /^\/api\/v1\/batch-provision\/$/, ({ query }) => {
       const list = query.status ? m.state.jobs.filter((j) => j.status === query.status) : m.state.jobs;
@@ -504,7 +511,8 @@ export function useBatchReview(m) {
     ["GET", /^\/api\/v1\/batch-provision\/pending$/, () => m.state.jobs.filter((j) => j.status === "pending_review")],
     ["GET", /^\/api\/v1\/batch-provision\/([^/]+)\/recurrence-preview$/, ({ mt }) => {
       const j = m.state.jobs.find((x) => x.id === mt[1]);
-      if (!j?.recurrence_rule || /UNTIL/.test(j.recurrence_rule)) return { windows: [] };
+      // A class whose period is already over has no power-on windows left.
+      if (!j?.schedule_slots.length || m.state.finishedClassJobs.has(j.id)) return { windows: [] };
       return { windows: [2, 7, 9, 14, 16].map(win) };
     }],
     ["POST", /^\/api\/v1\/batch-provision\/class\/([^/]+)\/review$/, ({ mt, body }) =>

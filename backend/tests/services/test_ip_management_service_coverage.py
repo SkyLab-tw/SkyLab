@@ -264,10 +264,14 @@ def test_reclaim_stale_rejects_unrelated_rows() -> None:
         reclaim(_FakeSession(resource=resource), _stale_row(class_id, user_id)) is False
     )
     # 資源就是這個邏輯節點
-    job = SimpleNamespace(id=resource.batch_job_id, teaching_class_id=class_id)
+    job = SimpleNamespace(
+        id=resource.batch_job_id, teaching_class_id=class_id, late_join_node_id=None
+    )
     assert (
         reclaim(
-            _FakeSession(resource=resource, job=job, node=object()),
+            _FakeSession(
+                resource=resource, job=job, node=SimpleNamespace(node_key="node-b")
+            ),
             _stale_row(class_id, user_id),
         )
         is False

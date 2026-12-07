@@ -1,6 +1,6 @@
 # Resource Policies
 
-Resource Policies holds the platform's automatic rules and its quotas. The upper **Governance** section sets what the scheduler does on its own: resource alerts, expiry reclamation, idle shutdown, VM / LXC auto-detection, anti-mining, snapshot cleanup and clone concurrency. The lower **Quotas** section limits how many resources each user may use. Sidebar: Admin Settings → Resource Policies. Path: `/governance` (the old `/quotas` address opens this page too).
+Resource Policies holds the platform's automatic rules and its quotas. The upper **Governance** section sets what the scheduler does on its own: resource alerts, expiry reclamation, idle shutdown, VM / LXC auto-detection, anti-mining, snapshot cleanup, clone concurrency and the limit on late student additions. The lower **Quotas** section limits how many resources each user may use. Sidebar: Admin Settings → Resource Policies. Path: `/governance` (the old `/quotas` address opens this page too).
 
 ## Who can use it
 
@@ -119,6 +119,15 @@ Users without a personal override get these limits. Changes only affect later cr
 
 ![Edit or delete a user's quota (numbers match the steps above)](/manual-shots/en/governance/s11.webp)
 
+### Limit how many students teachers can add late
+
+1. In the **Late Student Additions** card, set **Max Late Additions per Class**.
+2. Click **Save Governance Settings**.
+
+Once a class is ready for class, its teacher can add students to it without review, and a set of machines is built for each added student right away (see [Class workspace](/manual/class-workspace#add-students)). This limit sets how many students a teacher can add late to each class: 5 by default, anywhere from 0 to 50. It counts every student added late to the class, whoever added them. Administrators are not bound by the limit, but the students they add still count. When it is 0, teachers cannot add students late at all; only administrators can.
+
+![Limit how many students teachers can add late (numbers match the steps above)](/manual-shots/en/governance/s12.webp)
+
 ## Fields and options
 
 | Field | Meaning | Notes |
@@ -148,6 +157,7 @@ Users without a personal override get these limits. Changes only affect later cr
 | Max Student Snapshots | Snapshots a non-administrator may keep on one machine | 1–10, default 3 |
 | Max Student Backups | Backups a non-administrator may keep on one machine | 1–10, default 2 |
 | Concurrency Limit | Clones that may run at once | 1–16, default 4 |
+| Max Late Additions per Class | How many students a teacher can add to a class once it is ready for class | 0–50, default 5; counts every student added late to the class; administrators are not limited; 0 means only administrators can add students late |
 | CPU cores | Quota: total CPU cores | 1–256, or Unlimited |
 | Memory (MB) | Quota: total memory | 256–1048576, or Unlimited |
 | Disk (GB) | Quota: total disk | 1–65536, or Unlimited |
@@ -171,3 +181,4 @@ The overrides table shows **Target** (the user's email), **CPU**, **Memory (MB)*
 - [User Management](/manual/admin-users) — the accounts that quotas apply to
 - [My Resources](/manual/my-resources) — where owners see expiry, snapshots and backups
 - [Audit Log](/manual/audit) — governance changes are recorded
+- [Class workspace](/manual/class-workspace) — where teachers add students late

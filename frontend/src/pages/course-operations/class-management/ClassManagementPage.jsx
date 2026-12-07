@@ -20,6 +20,7 @@ import ToolbarSearch from "../../../components/DataToolbar/ToolbarSearch";
 import useRowSelection from "../../../hooks/useRowSelection";
 import { joinList } from "../../../utils/joinList";
 import { runBatch } from "../../../utils/runBatch";
+import { scheduleLines } from "../../../utils/classSchedule";
 import ClassTicket from "./ClassTicket";
 
 /* 批量封存的確認框裡最多列出幾班的名字，其餘寫「等 N 班」 */
@@ -47,15 +48,6 @@ const FILTER_GROUPS = [
 
 const SETUP_STEP_COUNT = 3;
 
-const WEEKDAY_KEYS = [
-  "ClassManagementPage.weekdayMon",
-  "ClassManagementPage.weekdayTue",
-  "ClassManagementPage.weekdayWed",
-  "ClassManagementPage.weekdayThu",
-  "ClassManagementPage.weekdayFri",
-  "ClassManagementPage.weekdaySat",
-  "ClassManagementPage.weekdaySun",
-];
 
 
 const EMPTY = Object.freeze([]);
@@ -66,8 +58,6 @@ function normalizeClass(item) {
     id: String(item.id),
     startDate: item.start_date,
     endDate: item.end_date,
-    startTime: String(item.start_time ?? "").slice(0, 5),
-    endTime: String(item.end_time ?? "").slice(0, 5),
     bootLeadMinutes: item.boot_lead_minutes,
     students: item.member_count ?? item.students?.length ?? 0,
     weeks: item.weeks ?? [],
@@ -267,7 +257,8 @@ export default function ClassManagementPage() {
             {
               key: "schedule",
               label: t("ClassManagementPage.fieldSchedule"),
-              value: `${t("ClassManagementPage.weeklyPrefix")}${t(WEEKDAY_KEYS[item.weekday])} ${item.startTime}–${item.endTime}`,
+              // 一週上好幾次時每個時段各一行（票面的值不換行，擠在一行會超出票券）
+              value: scheduleLines(item.schedule_slots),
               note: t("ClassManagementPage.bootLeadNote", { minutes: item.bootLeadMinutes }),
             },
             { key: "period", label: t("ClassManagementPage.fieldPeriod"), value: `${item.startDate} ${t("ClassManagementPage.dateTo")} ${item.endDate}` },

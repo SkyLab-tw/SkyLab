@@ -122,6 +122,7 @@ class AuditAction(str, enum.Enum):
 
     # 規格直改
     spec_direct_update = "spec_direct_update"
+    expiry_direct_update = "expiry_direct_update"
 
     # 資源進階設定（憑證重設 / 共享 / 轉移）
     credential_update = "credential_update"
@@ -139,6 +140,9 @@ class AuditAction(str, enum.Enum):
 
     # 快速練習（免審核自動開機）
     quick_practice_machine_create = "quick_practice_machine_create"
+
+    # 班級補加學生（班級可以上課後補進名單並立刻建機器，不經審核）
+    teaching_class_late_join = "teaching_class_late_join"
 
 
 class AuditLog(SQLModel, table=True):

@@ -10,12 +10,14 @@ from app.api.deps.auth import (
 from app.core.authorizers import (
     can_auto_approve_vm_request,
     can_manage_users,
+    can_request_open_ended_machine,
     require_admin_access,
     require_ai_api_access,
     require_ai_api_manage,
     require_classroom_monitor,
     require_immediate_vm_request_access,
     require_instructor_or_admin_access,
+    require_open_ended_vm_request_access,
     require_resource_access,
     require_teaching_access,
     require_template_manage,
@@ -119,6 +121,21 @@ def test_vm_request_authorizers_match_existing_role_rules() -> None:
         require_vm_request_review(teacher)
 
 
+def test_open_ended_machine_is_for_teachers_and_admins() -> None:
+    """無期限的機器：老師與管理員可以申請，學生不行。"""
+    admin = _user(role=UserRole.admin)
+    teacher = _user(role=UserRole.teacher)
+    student = _user(role=UserRole.student)
+
+    assert can_request_open_ended_machine(admin) is True
+    assert can_request_open_ended_machine(teacher) is True
+    assert can_request_open_ended_machine(student) is False
+
+    require_open_ended_vm_request_access(teacher)
+    with pytest.raises(PermissionDeniedError):
+        require_open_ended_vm_request_access(student)
+
+
 def test_resource_teaching_vm_and_ai_access_authorizers() -> None:
     owner_id = uuid.uuid4()
     owner = _user(role=UserRole.student, user_id=owner_id)
@@ -203,6 +220,10 @@ def test_teaching_access_denial_uses_request_language() -> None:
         (
             require_immediate_vm_request_access,
             "resource_access.immediate_mode_forbidden",
+        ),
+        (
+            require_open_ended_vm_request_access,
+            "resource_access.open_ended_forbidden",
         ),
         (require_template_manage, "resource_access.template_manage_forbidden"),
         (

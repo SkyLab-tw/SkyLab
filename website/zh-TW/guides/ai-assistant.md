@@ -41,7 +41,7 @@ description: "內建 AI 助手的設計：邊寫邊送出回答的單一對話�
 | 按鈕可以帶去的頁面與存取層級 | `backend/app/ai/assistant/catalog.py` |
 | 多步驟流程 | `backend/app/ai/assistant/flows.py` |
 
-每個頁面與畫面都有存取層級，對應 `App.jsx` 的路由守衛：`all`（任何登入者）、`learner`（學生與管理員——學生的課程頁，老師開啟會被導回首頁）、`staff`（老師與管理員）、`admin`。目錄、工具的 enum 與提示詞裡只會有該身分開得了的項目。
+每個頁面與畫面都有存取層級，對應前端看得到的範圍：`all`（任何登入者）、`learner`（學生的課程頁：學生、管理員，以及在別的老師班上修課的老師——有沒有修課是每一輪對話查名單決定的，沒修課的老師側欄沒有「課程」，助手也不帶他過去）、`staff`（老師與管理員）、`admin`。目錄、工具的 enum 與提示詞裡只會有該身分開得了的項目。
 
 這些檔在啟動時由 `screen_files.py` 讀入並用 Pydantic 驗證。形狀不對、鍵重複，或引用了不存在的片段，後端都會啟動失敗。改檔後要重啟才生效。
 
@@ -109,6 +109,7 @@ FastAPI 會加上 `X-Accel-Buffering: no`，並每 15 秒送一則 keep-alive �
 ## 前端
 
 - `components/AiFloatingChat/useAssistantChat.js` 每一句話都帶著到目前為止的對話、介面語言與畫面情境送出。伺服器不保存對話；瀏覽器依使用者存在 `sessionStorage`，登出時清掉。
+- 使用者一次最多問 100 個字。輸入框的 `maxLength` 與送出鈕旁的字數用 `services/aiAssistant.js` 的 `MAX_ASSISTANT_QUESTION_CHARS`；伺服器用 `app/ai/assistant/schemas.py` 的 `MAX_USER_MESSAGE_CHARS` 把每一則使用者訊息再驗一次，超過就回 422。兩個數字要一起改。上一輪失敗會留下相連的幾則使用者訊息：瀏覽器各自送出、伺服器各自計算，整理前文時才併成一則。助手的回覆不受這個上限管（每則 4000 字）。
 - 事件串流由 `services/eventStream.js` 讀取，經 `services/api.js` 的 `apiPostEventStream` 發出（認證與憑證續期跟其他請求一樣；`EventSource` 不能 `POST`，也帶不了 `Authorization` 標頭）。回答還在寫的時候，面板把它顯示成最後一則訊息；這些字放在元件狀態裡，不進保存的對話。還沒有字的時候，「回覆中」的圖示旁邊會寫助手剛做完什麼。
 - 頁面要讓助手看到欄位的值與驗證錯誤，就用 `hooks/useAiScreen` 註冊。只有該畫面 YAML 裡宣告過的欄位會進提示詞，標成 `sensitive` 的欄位只剩「有沒有填」。頁面一開始就不該把機密送出來。
 - 聚光燈：瀏覽器把目前頁面導覽中 DOM 找得到的步驟送上來，`point_at` 回傳其中一個 id，由 `components/UserGuide/guideCommands.js` 打光。流程步驟對應到哪個既有的 `data-guide` 錨點寫在 `AiFloatingChat/flowAnchors.js`。

@@ -378,7 +378,9 @@ curl --fail --silent --show-error \
   "$CAMPUS_AI_BASE_URL/chat/completions"
 ```
 
-Replace `model` with an ID returned by `/models` to switch models. For streaming, add `"stream":true`
+Replace `model` with an ID returned by `/models` to switch models. The same IDs are listed on the
+**Models** tab of the platform's AI API page, which any signed-in user can open without a key. For
+streaming, add `"stream":true`
 and pass `--no-buffer` to curl to receive `data:` events line by line. Reasoning models may spend
 reasoning tokens first; if `content` comes back empty with `finish_reason=length`, increase the token
 budget and check the model parser first rather than concluding that the connection is broken.

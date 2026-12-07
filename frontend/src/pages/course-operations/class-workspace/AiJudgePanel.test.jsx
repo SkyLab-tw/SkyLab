@@ -1383,6 +1383,20 @@ describe("getDefaultWeekId", () => {
   test("沒有週次時不指定", () => {
     expect(getDefaultWeekId([])).toBe("");
   });
+  test("一週上兩次時，預設第一週裡比較早的那一次", () => {
+    const meetings = [
+      { id: "thu", week_number: 1, session_date: "2026-09-10", start_time: "09:10:00" },
+      { id: "tue", week_number: 1, session_date: "2026-09-08", start_time: "13:10:00" },
+    ];
+    expect(getDefaultWeekId(meetings)).toBe("tue");
+  });
+  test("同一天有兩段課時，預設比較早的那一段", () => {
+    const meetings = [
+      { id: "pm", week_number: 1, session_date: "2026-09-08", start_time: "13:10:00" },
+      { id: "am", week_number: 1, session_date: "2026-09-08", start_time: "09:10:00" },
+    ];
+    expect(getDefaultWeekId(meetings)).toBe("am");
+  });
 });
 
 describe("resolveActiveWeekId", () => {
@@ -1422,6 +1436,13 @@ describe("weekOptionLabel", () => {
   test("週次名稱帶主題，沒填主題時註明", () => {
     expect(weekOptionLabel({ week_number: 3, title: "網站部署" })).toBe("第 3 週 · 網站部署");
     expect(weekOptionLabel({ week_number: 4, title: " " })).toBe("第 4 週 · 未設定主題");
+  });
+
+  test("一週上好幾次的班級，名稱帶星期才分得出是哪一次上課", () => {
+    const tuesday = { week_number: 3, weekday: 1, start_time: "13:10:00" };
+    expect(weekOptionLabel({ ...tuesday, label_detail: "weekday", title: "網站部署" })).toBe("第 3 週 · 週二 · 網站部署");
+    // 同一天兩段課再加上課時間
+    expect(weekOptionLabel({ ...tuesday, label_detail: "weekday_time", title: "" })).toBe("第 3 週 · 週二 13:10 · 未設定主題");
   });
 });
 

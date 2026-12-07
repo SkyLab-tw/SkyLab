@@ -9,6 +9,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 from app.core import authorizers
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
+    INSTRUCTOR_ENROLLMENT_STATUS,
     BatchProvisionJob,
     BatchProvisionJobStatus,
     BatchProvisionTask,
@@ -20,6 +21,7 @@ from app.models import (
     Resource,
     TeachingClass,
     TeachingClassMachineNode,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassStudentMachine,
@@ -29,6 +31,7 @@ from app.models import (
 from app.models.base import get_datetime_utc
 from app.services.teaching import class_provision_service as svc
 from app.services.teaching import class_status_service
+from tests.utils.class_schedule import any_slot_id
 
 
 @pytest.fixture
@@ -41,6 +44,7 @@ def session():
             TeachingClassMachineNode.__table__,  # type: ignore[arg-type]
             TeachingClassStudent.__table__,  # type: ignore[arg-type]
             TeachingClassStudentMachine.__table__,  # type: ignore[arg-type]
+            TeachingClassScheduleSlot.__table__,  # type: ignore[arg-type]
             TeachingClassWeek.__table__,  # type: ignore[arg-type]
             BatchProvisionJob.__table__,  # type: ignore[arg-type]
             BatchProvisionTask.__table__,  # type: ignore[arg-type]
@@ -142,8 +146,10 @@ def _node(
     return node
 
 
-def _student(session: Session, item: TeachingClass, user_id=None):
-    row = TeachingClassStudent(class_id=item.id, user_id=user_id or uuid.uuid4())
+def _student(session: Session, item: TeachingClass, user_id=None, *, status="active"):
+    row = TeachingClassStudent(
+        class_id=item.id, user_id=user_id or uuid.uuid4(), status=status
+    )
     session.add(row)
     session.commit()
     session.refresh(row)
@@ -548,12 +554,14 @@ def test_select_course_rebuilds_nodes_and_weeks(session, allow_teaching, monkeyp
     )
     keep = TeachingClassWeek(
         class_id=item.id,
+        slot_id=any_slot_id(session, item.id),
         week_number=1,
         session_date=date(2026, 9, 2),
         target_node_key="web",
     )
     drop = TeachingClassWeek(
         class_id=item.id,
+        slot_id=any_slot_id(session, item.id),
         week_number=2,
         session_date=date(2026, 9, 9),
         target_node_key="db",
@@ -609,6 +617,44 @@ def test_provision_class_submits_missing_jobs(session, capacity, submitted):
     assert todo.batch_job_id is not None
     assert len(submitted) == 1
     assert capacity["reserve"][0]["class_id"] == item.id
+
+
+def test_provision_class_needs_a_student_besides_the_instructor(
+    session, capacity, submitted
+):
+    """老師那一列是建班時預設加的，不能拿它當成「名單已完成」。"""
+    item = _class(session, course_version_id=uuid.uuid4())
+    node = _node(session, item)
+    instructor = _student(
+        session, item, item.owner_id, status=INSTRUCTOR_ENROLLMENT_STATUS
+    )
+
+    with pytest.raises(BadRequestError):
+        svc.provision_class(session, item=item, nodes=[node], students=[instructor])
+
+    assert item.status == TeachingClassStatus.planning
+    assert item.locked_at is None
+    assert capacity["reserve"] == []
+    assert submitted == []
+
+
+def test_provision_class_builds_the_instructor_set_with_the_students(
+    session, capacity, submitted
+):
+    item = _class(session, course_version_id=uuid.uuid4())
+    node = _node(session, item)
+    student = _student(session, item)
+    instructor = _student(
+        session, item, item.owner_id, status=INSTRUCTOR_ENROLLMENT_STATUS
+    )
+
+    svc.provision_class(
+        session, item=item, nodes=[node], students=[student, instructor]
+    )
+
+    assert item.status == TeachingClassStatus.pending_review
+    assert capacity["reserve"][0]["students"] == [student, instructor]
+    assert submitted[0]["member_user_ids"] == [student.user_id, item.owner_id]
 
 
 # ---------------------------------------------------------- reset / reconcile

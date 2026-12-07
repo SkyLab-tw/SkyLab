@@ -13,6 +13,7 @@ import { useFeedbackCacheUpdater, useFeedbackListQuery } from "../../../queries/
 import { FEEDBACK_CATEGORIES, FeedbackService, feedbackCategoryMeta } from "../../../services/feedback";
 import { formatDateTime } from "../../../utils/formatDate";
 import Pagination from "../../../components/Pagination/Pagination";
+import FeedbackAttachments from "./FeedbackAttachments";
 
 const PAGE_SIZE = 20;
 const EMPTY = Object.freeze([]);
@@ -36,7 +37,7 @@ function CategoryBadge({ category }) {
 }
 
 /**
- * 一則回饋：類型、送出者、時間在上，內容原樣換行顯示，底部是版本／處理紀錄與動作。
+ * 一則回饋：類型、送出者、時間在上，內容原樣換行顯示、有附圖時接一排縮圖，底部是版本／處理紀錄與動作。
  * 列本身不可點（動作都在按鈕上），所以不做整列 hover。
  */
 function FeedbackItem({ item, busy, onToggleStatus, onDelete }) {
@@ -68,6 +69,7 @@ function FeedbackItem({ item, busy, onToggleStatus, onDelete }) {
       </header>
 
       <p className={styles.itemContent}>{item.content}</p>
+      <FeedbackAttachments feedbackId={item.id} attachments={item.attachments} />
 
       <footer className={styles.itemFoot}>
         <span className={styles.itemMeta}>

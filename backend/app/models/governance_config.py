@@ -51,6 +51,11 @@ class GovernanceConfig(SQLModel, table=True):
     # ── 克隆並行化（模組 D）──────────────────────────────────────────────
     provision_max_concurrency: int = Field(default=4, ge=1, le=16)
 
+    # ── 班級補加學生 ──────────────────────────────────────────────────────
+    # 班級可以上課後，老師不經審核最多能補加幾位學生；算的是全班補加的總人數。
+    # 管理員不受限；0＝只有管理員能補加。
+    class_late_join_limit: int = Field(default=5, ge=0, le=50)
+
     # ── 快照治理（模組 E）─────────────────────────────────────────────────────────
     snapshot_cleanup_enabled: bool = Field(default=True)
     snapshot_retention_days: int = Field(default=7, ge=1, le=90)

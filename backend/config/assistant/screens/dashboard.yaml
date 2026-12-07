@@ -47,7 +47,7 @@ elements:
   - id: dashboard.courses
     role: list
     label: 目前加入的課堂
-    help: 學生身分會看到自己加入的課程，點票進入課程頁。還沒有可以上課的班級時顯示「你的班級可以上課後，課程會出現在這裡」。
+    help: 學生身分會看到自己加入的課程，點票進入課程頁。還沒有看得到的課程時顯示「老師發布每週內容或班級可以上課後，課程會出現在這裡」。
     section: 目前加入的課堂
   - id: dashboard.quick_templates
     role: list

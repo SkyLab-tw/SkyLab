@@ -1,0 +1,128 @@
+@use "../../assets/styles/variables" as *;
+@use "../../assets/styles/mixins" as *;
+
+/* 回饋表單本體（側欄對話框與帳號設定「關於」分頁的卡片共用） */
+.form {
+  /* 拖檔案進來時 FileDropOverlay 蓋滿整張表單 */
+  position: relative;
+  @include flex-column;
+  gap: $spacing-16;
+  min-width: 0;
+}
+
+.field {
+  @include form-field;
+
+  textarea {
+    @include form-control;
+    min-height: 132px;
+    line-height: $line-height-base;
+    resize: vertical;
+  }
+}
+
+.fieldError {
+  font-style: normal;
+  font-size: $font-size-12;
+  color: var(--color-danger);
+}
+
+/* 送出時內容太短：紅框標示並被聚焦（雙類名壓過 .field textarea 的框色） */
+.fieldInvalid.fieldInvalid {
+  @include form-control-invalid;
+}
+
+/* ── 附圖：已加入的縮圖一排，下面是「附加圖片」與說明 ── */
+.attachments {
+  @include flex-column;
+  gap: $spacing-8;
+}
+
+.thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $spacing-8;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.thumb {
+  position: relative;
+  width: 72px;
+  height: 72px;
+  border: 1px solid var(--color-border);
+  border-radius: $radius-8;
+  background: var(--color-surface);
+  overflow: hidden;
+
+  img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+}
+
+/* 縮圖角落的移除鈕：壓在圖上，所以自己帶不透明的底，什麼圖都看得清楚 */
+.thumbRemove {
+  @include flex-center;
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: $radius-pill;
+  color: var(--color-text-primary);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-border);
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    color: var(--color-danger);
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+}
+
+.attachRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $spacing-8;
+}
+
+.attachBtn {
+  @include btn-secondary;
+  flex-shrink: 0;
+}
+
+.attachHint {
+  flex: 1;
+  min-width: 160px;
+  font-size: $font-size-12;
+  line-height: $line-height-base;
+  color: var(--color-text-muted);
+}
+
+.foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-16;
+}
+
+.count {
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.btnPrimary {
+  @include btn-primary;
+}

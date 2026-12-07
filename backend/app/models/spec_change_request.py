@@ -28,7 +28,7 @@ class SpecChangeType(str, enum.Enum):
     memory = "memory"
     disk = "disk"
     combined = "combined"  # 同時調整多項
-    expiry = "expiry"  # 延長到期日：核准即生效，不需要申請人再套用
+    expiry = "expiry"  # 延長到期日或改成無期限：核准即生效，不需要申請人再套用
 
 
 class SpecChangeRequest(SQLModel, table=True):
@@ -90,6 +90,12 @@ class SpecChangeRequest(SQLModel, table=True):
     )
     requested_expiry_date: date | None = Field(
         default=None, description="希望延長到的到期日"
+    )
+    # 不是延到某一天，而是申請把到期整個拿掉；此時 requested_expiry_date 為空
+    requested_no_expiry: bool = Field(
+        default=False,
+        sa_column=Column(sa.Boolean, nullable=False, server_default=sa.false()),
+        description="申請改成無期限",
     )
 
     # 審核狀態

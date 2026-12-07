@@ -1071,7 +1071,8 @@ async def run_scheduler(stop_event: asyncio.Event) -> None:
 
 def reap_stale_batch_jobs_task() -> int:
     """Scheduler tick：批次佈建跑在 daemon thread，重啟後會永遠停在 running；
-    超過 STALE_BATCH_JOB_HOURS 沒進度的工作標 failed 讓老師能重試。"""
+    超過 STALE_BATCH_JOB_HOURS 沒進度的工作標 failed 讓老師能重試；補加學生的
+    工作只等 STALE_TASK_MINUTES，老師上課中才來得及重試。"""
     from app.services.vm import (
         batch_provision_service,
     )

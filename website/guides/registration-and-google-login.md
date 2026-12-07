@@ -14,6 +14,20 @@ After logging in, an administrator can change three independent switches on the 
 
 Even with manual approval off, a self-service email registration still has to follow the link in the verification email and set a password. A first Google login with account creation on also counts as a new registration. Changing the approval switch only affects accounts verified or created afterwards; accounts already in the pending list still need an administrator's decision.
 
+## Students a teacher added to a class roster in advance
+
+When students have no account yet, a teacher can click **Add to roster now** on the class roster (see [Class setup](/manual/class-setup#students-not-registered)). The platform keeps a student account for each email, with the status "Email not verified": the account cannot log in, but the class machines are built for it as usual.
+
+A student who finishes registering with the same email takes over that account and its machines. Any of these paths works, and each is still governed by the switches above:
+
+- **Email registration**: the student registers the usual way; the verification email goes to this address, and following the link sets the password. "Allow self-registration" must be on.
+- **Google login**: the first Google login completes the registration. "Allow account creation on first Google login" must be on; while it is off, the student is told that the account is not registered. The same applies to an account whose owner started an email registration but has not followed the verification link: a Google login finishes it.
+- **LDAP login**: the first login with the school account completes the registration. **Auto-create Accounts** must be ticked in the [LDAP](/manual/ldap) settings.
+
+With "Require administrator approval" on, an account completed by email or Google still goes to "Pending registrations" first; LDAP skips approval, the same as accounts created on first LDAP login. When none of the three paths is open, **Add to roster now** does not appear on the teacher's roster, and an administrator has to create the accounts first.
+
+Every time a teacher adds students this way, the [audit log](/manual/audit) records who did it, for which class, and how many emails were added (the first 20 are listed). An account left behind by a misspelled email can be deleted under "User Management" (reclaim its machines first if any were built).
+
 ## Before opening registration
 
 - "Allow self-registration" can only be turned on when the backend can send mail (`SMTP_HOST` and `EMAILS_FROM_EMAIL`). Outside the `local` environment it also needs both Cloudflare Turnstile keys and a real SMTP server rather than `mailcatcher`; with `ENABLE_SIGNUP=true` the backend refuses to start without them (see [Deployment](/guides/deployment#_2-environment-variables)). The Google switch has none of these requirements.

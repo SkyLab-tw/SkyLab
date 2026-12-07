@@ -9,6 +9,7 @@ export const aiApiKeys = Object.freeze({
   myRequests: ["aiApi", "myRequests"],
   myCredentials: ["aiApi", "myCredentials"],
   credential: (credentialId) => ["aiApi", "credential", String(credentialId)],
+  models: ["aiApi", "models"],
   allRequests: (params) => ["aiApi", "allRequests", params ?? {}],
   allCredentials: (params) => ["aiApi", "allCredentials", params ?? {}],
   myUsage: (range) => ["aiApi", "myUsage", range ?? {}],
@@ -43,6 +44,20 @@ export function useAiCredentialQuery(credentialId, { enabled } = {}) {
     enabled: enabled ?? credentialId != null,
     gcTime: 0,
     staleTime: Infinity,
+  });
+}
+
+/**
+ * AI API 目前提供的模型（回應 { data: [{ id }], count }）；用登入身分查，還沒有金鑰也查得到。
+ * 模型很少變動：不輪詢、切回視窗不重抓，一分鐘內再開分頁沿用快取（後端也是快取 60 秒）。
+ */
+export function useAvailableAiModelsQuery({ enabled = true } = {}) {
+  return useQuery({
+    queryKey: aiApiKeys.models,
+    queryFn: ({ signal }) => AiApiService.listModels({ signal }),
+    enabled,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 }
 

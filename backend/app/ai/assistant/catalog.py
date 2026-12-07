@@ -8,9 +8,10 @@ from app.core.permissions import get_user_role, is_admin
 from app.models import User
 from app.models.user import UserRole
 
-# 存取層級與 App.jsx 的路由守衛一一對應：
+# 存取層級與前端看得到的範圍一一對應：
 #   all     -> 任何登入者
-#   learner -> canViewStudentCourses（student 或 admin；老師會被導回首頁）
+#   learner -> canViewStudentCourses（student、admin，或有修課的老師：老師可以當
+#              別人班上的學生，那時側欄才有「課程」）
 #   staff   -> canTeach（teacher 或 admin）
 #   admin   -> isAdmin（is_superuser 或 role == admin）
 RouteAccess = Literal["all", "learner", "staff", "admin"]
@@ -103,7 +104,10 @@ _ROUTES: tuple[NavigationRoute, ...] = (
     NavigationRoute(
         path="/account",
         title="帳號設定",
-        summary="修改個人資料、密碼與兩步驟驗證，調整外觀，或在「關於」送出問題回報與建議。",
+        summary=(
+            "修改個人資料、密碼與兩步驟驗證，調整外觀，或在「關於」送出問題回報與建議"
+            "（可附截圖；每一頁的「回報問題」按鈕也能直接送，不必先到這一頁）。"
+        ),
         keywords=(
             "帳號",
             "個人設定",
@@ -111,6 +115,8 @@ _ROUTES: tuple[NavigationRoute, ...] = (
             "兩步驟驗證",
             "外觀",
             "回饋",
+            "回報問題",
+            "截圖",
             "account",
             "profile",
         ),
@@ -231,7 +237,7 @@ _ROUTES: tuple[NavigationRoute, ...] = (
     NavigationRoute(
         path="/feedback",
         title="使用者回饋",
-        summary="查看使用者從「帳號設定 › 關於」送出的問題回報與建議，標記已處理或刪除。",
+        summary="查看使用者用「回報問題」或從「帳號設定 › 關於」送出的問題回報與建議（含附圖），標記已處理或刪除。",
         keywords=("使用者回饋", "回饋", "問題回報", "建議", "意見", "feedback"),
         access="admin",
     ),
@@ -384,19 +390,24 @@ def resolve_user_role(user: User) -> UserRole:
     return UserRole.admin if is_admin(user) else get_user_role(user)
 
 
-def can_access(access: RouteAccess, role: UserRole) -> bool:
+def can_access(access: RouteAccess, role: UserRole, *, enrolled: bool = False) -> bool:
+    """這個身分進不進得去。``enrolled`` 是「以學生身分修了至少一門課」，只影響課程頁。"""
     if access == "all":
         return True
     if access == "learner":
-        return role in {UserRole.student, UserRole.admin}
+        return enrolled or role in {UserRole.student, UserRole.admin}
     if access == "staff":
         return role in {UserRole.teacher, UserRole.admin}
     return role == UserRole.admin
 
 
-def get_routes_for_user(user: User) -> tuple[NavigationRoute, ...]:
+def get_routes_for_user(
+    user: User, *, enrolled: bool = False
+) -> tuple[NavigationRoute, ...]:
     role = resolve_user_role(user)
-    return tuple(route for route in _ROUTES if can_access(route.access, role))
+    return tuple(
+        route for route in _ROUTES if can_access(route.access, role, enrolled=enrolled)
+    )
 
 
 def all_routes() -> tuple[NavigationRoute, ...]:

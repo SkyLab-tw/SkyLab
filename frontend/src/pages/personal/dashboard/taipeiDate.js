@@ -13,3 +13,15 @@ export function taipeiDateKey(value) {
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}`;
 }
+
+const TAIPEI_CLOCK_FORMAT = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Taipei",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+/** 取台北時區的 HH:MM（24 小時制；value 可為 Date 或 timestamp）。 */
+export function taipeiClock(value) {
+  return TAIPEI_CLOCK_FORMAT.format(value);
+}

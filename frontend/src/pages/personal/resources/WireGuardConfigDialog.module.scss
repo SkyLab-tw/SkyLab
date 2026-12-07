@@ -1,0 +1,239 @@
+@use "../../../assets/styles/variables" as *;
+@use "../../../assets/styles/mixins" as *;
+
+.stack {
+  @include flex-column;
+  gap: $spacing-16;
+}
+
+/* ── 說明 ── */
+.intro {
+  margin: 0;
+  font-size: $font-size-14;
+  line-height: 1.6;
+  color: var(--color-text-primary);
+}
+
+.notes {
+  @include flex-column;
+  gap: 6px;
+  margin: 0;
+  padding-left: 20px;
+  font-size: $font-size-14;
+  line-height: 1.6;
+  color: var(--color-text-secondary);
+}
+
+.hint {
+  margin: 0;
+  font-size: $font-size-14;
+  line-height: 1.6;
+  color: var(--color-text-secondary);
+}
+
+.warnBlock {
+  @include warn-notice;
+}
+
+/* ── 公鑰欄位 ── */
+.field {
+  @include form-field;
+
+  > label {
+    margin-bottom: 3px;
+    font-weight: $font-weight-500;
+  }
+
+  input {
+    @include form-control;
+    font-family: $font-family-mono;
+  }
+
+  .hint {
+    font-size: $font-size-12;
+    font-weight: $font-weight-400;
+  }
+}
+
+.fieldInvalid.fieldInvalid {
+  @include form-control-invalid;
+}
+
+.fieldError {
+  margin: 0;
+  font-size: $font-size-12;
+  font-weight: $font-weight-400;
+  color: var(--color-danger);
+}
+
+/* ── 按鈕 ── */
+.btnPrimary {
+  @include btn-primary;
+}
+
+.btnSecondary {
+  @include btn-secondary;
+}
+
+.ghostBtn {
+  @include btn-ghost;
+}
+
+.ghostDangerBtn {
+  @include btn-ghost($danger: true);
+}
+
+/* ── 狀態 ── */
+.statusRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $spacing-8;
+}
+
+.badge {
+  @include badge-base;
+  gap: 4px;
+  padding: 2px 10px;
+}
+
+.badgeActive {
+  background: color-mix(in srgb, var(--color-success) 12%, transparent);
+  color: var(--color-success);
+}
+
+.badgeIdle {
+  background: color-mix(in srgb, var(--color-status-neutral) 12%, transparent);
+  color: var(--color-status-neutral);
+}
+
+.statusText {
+  font-size: $font-size-14;
+  color: var(--color-text-primary);
+}
+
+.fact,
+.section {
+  @include flex-column;
+  gap: 6px;
+}
+
+.sectionLabel {
+  font-size: $font-size-12;
+  font-weight: $font-weight-500;
+  color: var(--color-text-muted);
+}
+
+.mono {
+  font-family: $font-family-mono;
+  font-size: $font-size-14;
+  color: var(--color-text-primary);
+}
+
+/* ── 連得到的機器 ── */
+.machines {
+  @include flex-column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--color-border);
+  border-radius: $radius-8;
+  background: var(--color-surface);
+}
+
+.machine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px $spacing-16;
+  padding: 10px 12px;
+
+  & + & {
+    border-top: 1px solid var(--color-border);
+  }
+}
+
+.machineName {
+  @include text-truncate;
+  min-width: 0;
+  font-size: $font-size-14;
+  font-weight: $font-weight-500;
+  color: var(--color-text-primary);
+}
+
+.targets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px $spacing-16;
+}
+
+.target {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+/* ── 剛產生的設定檔 ── */
+.freshBox {
+  @include flex-column;
+  gap: 12px;
+  padding: $spacing-16;
+  border: 1px solid var(--color-border);
+  border-radius: $radius-12;
+  background: var(--color-surface);
+}
+
+.freshHead {
+  @include flex-column;
+  gap: 2px;
+}
+
+.freshTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: $font-size-14;
+  font-weight: $font-weight-700;
+  color: var(--color-text-primary);
+
+  > :first-child { color: var(--color-primary); }
+}
+
+.freshNote {
+  font-size: $font-size-12;
+  line-height: 1.6;
+  color: var(--color-text-muted);
+}
+
+.snippet {
+  margin: 0;
+  padding: $spacing-8 12px;
+  border: 1px solid var(--color-border);
+  border-radius: $radius-8;
+  background: var(--color-surface);
+  font-family: $font-family-mono;
+  font-size: $font-size-12;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--color-text-primary);
+}
+
+.freshActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $spacing-8;
+}
+
+/* ── 重新產生／移除：次要動作，跟主要的啟用鈕分開放 ── */
+.manage {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $spacing-8;
+  padding-top: $spacing-16;
+  border-top: 1px solid var(--color-border);
+}

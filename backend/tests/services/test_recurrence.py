@@ -14,7 +14,6 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from app.services.scheduling.recurrence import (
-    build_weekly_rule,
     compute_next_window,
     is_in_window,
 )
@@ -123,32 +122,6 @@ def test_is_in_window_handles_naive_datetimes_as_utc() -> None:
     end = datetime(2026, 5, 1, 9, 0)  # naive
     now = datetime(2026, 5, 1, 7, 0, tzinfo=UTC)
     assert is_in_window(start, end, now) is True
-
-
-# ─── builders ────────────────────────────────────────────────────────────────
-
-
-def test_build_weekly_rule_preserves_day_codes() -> None:
-    assert (
-        build_weekly_rule(["MO", "WE", "FR"], 9, 30)
-        == "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYHOUR=9;BYMINUTE=30"
-    )
-
-
-def test_build_weekly_rule_uppercases_input() -> None:
-    assert build_weekly_rule(["fr"], 13, 0).startswith("FREQ=WEEKLY;BYDAY=FR;")
-
-
-def test_build_weekly_rule_rejects_empty_days() -> None:
-    with pytest.raises(ValueError):
-        build_weekly_rule([], 9, 0)
-
-
-def test_build_weekly_rule_rejects_invalid_time() -> None:
-    with pytest.raises(ValueError):
-        build_weekly_rule(["MO"], 25, 0)
-    with pytest.raises(ValueError):
-        build_weekly_rule(["MO"], 9, 60)
 
 
 # ─── get_schedule_policy ─────────────────────────────────────────────────────

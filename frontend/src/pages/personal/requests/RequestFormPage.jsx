@@ -309,6 +309,8 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     start_at:         "",
     end_at:           "",
     immediate_no_end: true,
+    /* 預約模式不設結束時間（無期限）：老師與管理員才有，照樣要管理員審核 */
+    scheduled_no_end: false,
     reason:           "",
   });
   const [errors, setErrors]           = useState({});
@@ -552,7 +554,13 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
   const canLoadGpu = resourceType === "vm" && gpuNeeded;
   /* 範本所在節點：GPU 不可跨 PVE 連線（叢集），只顯示與範本同叢集的 GPU */
   const selectedTemplateNode = selectedVmTemplate?.node || "";
-  const gpuWindowReady = Boolean(mode === "scheduled" && form.start_at && form.end_at);
+  /* 預約模式的無期限申請：只有開始時間，從那時起一直佔用資源（form.end_at 留著不送） */
+  const openEnded = mode === "scheduled" && isPrivileged && Boolean(form.scheduled_no_end);
+  const gpuWindowReady = Boolean(mode === "scheduled" && form.start_at && (openEnded || form.end_at));
+  /* GPU 可用清單與送出前複查共用：這個時段要帶給後端的參數 */
+  const gpuWindowParams = openEnded
+    ? { startAt: form.start_at, openEnded: true }
+    : { startAt: form.start_at, endAt: form.end_at };
   /* GPU 可用清單走 TanStack Query：gpuRequest 是防抖後「真的要查」的那組參數（見下方 effect），
      查回來的清單對應 gpuRequest.key。查詢失敗照舊當成沒有可用的 GPU。 */
   const [gpuRequest, setGpuRequest] = useState(null);
@@ -577,7 +585,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
   }, [selectedGpuProfiles]);
 
   const gpuOptionsRequestKey = canLoadGpu
-    ? `${mode}|${gpuWindowReady ? form.start_at : ""}|${gpuWindowReady ? form.end_at : ""}|${selectedTemplateNode}`
+    ? `${mode}|${gpuWindowReady ? form.start_at : ""}|${gpuWindowReady ? (openEnded ? "open-ended" : form.end_at) : ""}|${selectedTemplateNode}`
     : "";
 
   useEffect(() => {
@@ -595,7 +603,11 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     const request = {
       key: gpuOptionsRequestKey,
       params: {
-        ...(gpuWindowReady ? { startAt: form.start_at, endAt: form.end_at } : {}),
+        ...(gpuWindowReady
+          ? (openEnded
+            ? { startAt: form.start_at, openEnded: true }
+            : { startAt: form.start_at, endAt: form.end_at })
+          : {}),
         ...(selectedTemplateNode ? { node: selectedTemplateNode } : {}),
       },
     };
@@ -603,7 +615,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
       setGpuRequest((prev) => (prev?.key === request.key ? prev : request));
     }, gpuWindowReady ? GPU_OPTIONS_DEBOUNCE_MS : 0);
     return () => window.clearTimeout(timeoutId);
-  }, [canLoadGpu, form.start_at, form.end_at, gpuOptionsRequestKey, gpuWindowReady, selectedTemplateNode]);
+  }, [canLoadGpu, form.start_at, form.end_at, gpuOptionsRequestKey, gpuWindowReady, openEnded, selectedTemplateNode]);
 
   /* ── Helpers ── */
   useEffect(() => {
@@ -676,7 +688,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     disk_gb: Number(resourceType === "vm" ? form.disk_size : form.rootfs_size) || null,
     storage: "local-lvm",
     start_at: form.start_at || null,
-    end_at: form.end_at || null,
+    end_at: openEnded ? null : form.end_at || null,
     immediate_no_end: Boolean(form.immediate_no_end),
     selected_gpu_mapping_id: form.gpu_mapping_id || null,
     gpu_options: gpuOptions,
@@ -692,7 +704,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     })),
     /* 應用範本的候選由後端提供，前端不送，避免候選清單可被偽造 */
     resource_options_from_client: true,
-  }), [resourceType, mode, form, gpuOptions, availabilityData, lxcTemplates, vmChoices]);
+  }), [resourceType, mode, form, openEnded, gpuOptions, availabilityData, lxcTemplates, vmChoices]);
 
   function applyAiPrefill(prefill) {
     if (!prefill) return;
@@ -942,14 +954,17 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
 
     if (mode === "scheduled") {
       if (!form.start_at) errs.start_at = t(MSG.startRequired);
-      if (!form.end_at)   errs.end_at   = t(MSG.endRequired);
-      if (form.start_at && form.end_at && new Date(form.start_at) >= new Date(form.end_at))
-        errs.end_at = t(MSG.endBeforeStart);
       const maximum = new Date(scheduleBounds.max);
       if (form.start_at && new Date(form.start_at) > maximum)
         errs.start_at = t(MSG.scheduleOutOfRange);
-      if (form.end_at && new Date(form.end_at) > maximum)
-        errs.end_at = t(MSG.scheduleOutOfRange);
+      /* 無期限的申請沒有結束時間可以驗 */
+      if (!openEnded) {
+        if (!form.end_at) errs.end_at = t(MSG.endRequired);
+        if (form.start_at && form.end_at && new Date(form.start_at) >= new Date(form.end_at))
+          errs.end_at = t(MSG.endBeforeStart);
+        if (form.end_at && new Date(form.end_at) > maximum)
+          errs.end_at = t(MSG.scheduleOutOfRange);
+      }
     }
     if (mode === "immediate" && !form.immediate_no_end && form.end_at) {
       if (new Date(form.end_at) <= new Date()) errs.end_at = t(MSG.endInPast);
@@ -987,9 +1002,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
       const selectedGpuId = form.gpu_mapping_id?.trim();
       if (resourceType === "vm" && selectedGpuId) {
         const params = {
-          ...(mode === "scheduled"
-            ? { startAt: form.start_at || undefined, endAt: form.end_at || undefined }
-            : {}),
+          ...(mode === "scheduled" ? gpuWindowParams : {}),
           ...(selectedTemplateNode ? { node: selectedTemplateNode } : {}),
         };
         const latestOptions = await GpuService.listOptions(params);
@@ -1020,7 +1033,8 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
           gpu_required: selectedGpuId ? 1 : 0,
           gpu_mapping_id: selectedGpuId || undefined,
           start_at: form.start_at,
-          end_at: form.end_at,
+          /* 無期限：不帶結束時間，後端從開始時間起一直算 */
+          ...(openEnded ? {} : { end_at: form.end_at }),
           mode: "scheduled",
         });
 
@@ -1073,7 +1087,9 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
           ? { gpu_mdev_profile: form.gpu_mdev_profile }
           : {}),
         ...(mode === "scheduled"
-          ? { start_at: form.start_at, end_at: form.end_at }
+          ? (openEnded
+            ? { start_at: form.start_at }
+            : { start_at: form.start_at, end_at: form.end_at })
           : (!form.immediate_no_end && form.end_at ? { end_at: form.end_at } : {})),
       };
 
@@ -1578,17 +1594,41 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
                         onChange={(e) => set("start_at", fromDateTimeLocalValue(e.target.value))}
                       />
                     </FieldGroup>
-                    <FieldGroup label={t("RequestFormPage.endDateLabel")} required error={errors.end_at} name="end_at">
-                      <input
-                        type="datetime-local"
-                        className={styles.input}
-                        min={toDateTimeLocalValue(form.start_at) || scheduleBounds.min}
-                        max={scheduleBounds.max}
-                        value={toDateTimeLocalValue(form.end_at)}
-                        onChange={(e) => set("end_at", fromDateTimeLocalValue(e.target.value))}
-                      />
-                    </FieldGroup>
+                    {!openEnded && (
+                      <FieldGroup label={t("RequestFormPage.endDateLabel")} required error={errors.end_at} name="end_at">
+                        <input
+                          type="datetime-local"
+                          className={styles.input}
+                          min={toDateTimeLocalValue(form.start_at) || scheduleBounds.min}
+                          max={scheduleBounds.max}
+                          value={toDateTimeLocalValue(form.end_at)}
+                          onChange={(e) => set("end_at", fromDateTimeLocalValue(e.target.value))}
+                        />
+                      </FieldGroup>
+                    )}
                   </div>
+                  {isPrivileged && (
+                    <>
+                      <label className={styles.checkboxLabel}>
+                        <input
+                          type="checkbox"
+                          className={styles.checkbox}
+                          checked={form.scheduled_no_end}
+                          onChange={(e) => {
+                            set("scheduled_no_end", e.target.checked);
+                            setErrors((prev) => ({ ...prev, end_at: "" }));
+                          }}
+                        />
+                        {t("RequestFormPage.noEndDate")}
+                      </label>
+                      {openEnded && (
+                        <p className={styles.fieldHint}>{t("RequestFormPage.scheduledNoEndHint")}</p>
+                      )}
+                    </>
+                  )}
+                  {/* 行事曆選的是「起～迄」一段時間；無期限的申請沒有迄日可選，不顯示 */}
+                  {!openEnded && (
+                  <>
                   <div className={styles.scheduleDivider}><span>{t("RequestFormPage.orUseAvailabilityCalendar")}</span></div>
                   <AvailabilityPanel
                     startAt={form.start_at}
@@ -1618,6 +1658,8 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
                     }}
                     onDataChange={setAvailabilityData}
                   />
+                  </>
+                  )}
                 </>
               )}
             </div>
@@ -1756,7 +1798,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
                       : form.end_at ? t("RequestFormPage.untilDate", { date: formatShortDateTime(form.end_at) }) : t("RequestFormPage.startsImmediately")}
                   </span>
                 </div>
-              ) : form.start_at && form.end_at ? (
+              ) : form.start_at && (openEnded || form.end_at) ? (
                 <>
                   <div className={styles.summaryRow}>
                     <span className={styles.summaryLabel}>{t("RequestFormPage.summaryStart")}</span>
@@ -1764,7 +1806,9 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
                   </div>
                   <div className={styles.summaryRow}>
                     <span className={styles.summaryLabel}>{t("RequestFormPage.summaryEnd")}</span>
-                    <span className={styles.summaryTimeValue}>{formatShortDateTime(form.end_at)}</span>
+                    <span className={styles.summaryTimeValue}>
+                      {openEnded ? t("RequestFormPage.summaryNoEnd") : formatShortDateTime(form.end_at)}
+                    </span>
                   </div>
                 </>
               ) : (

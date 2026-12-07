@@ -48,13 +48,13 @@ export default {
     },
     // s03 Add students
     {
-      mocks(m) { m.state.csvRejects = { notFound: ["11156288@ntub.edu.tw"], invalid: ["chen@ntub.edu.tw"] }; },
+      mocks(m) { m.state.csvRejects = { notFound: ["11156288@ntub.edu.tw"], invalid: ["lin@ntub.edu.tw"] }; },
       run: async (s) => {
         await s.go(at("iot", "students"), { wait: 800 });
         await s.shot(1, s.page.locator('[data-guide="class-students-list"] button'), { crop: { x: 330, y: 0, width: 1110, height: 560 } });
         await s.click(s.page.locator('[data-guide="class-students-list"] button'), { wait: 500 });
         const d = dialog(s);
-        await s.fill(d.locator("textarea"), "11156201@ntub.edu.tw, 11156202@ntub.edu.tw\n11156203@ntub.edu.tw\nkevin.chen99@gmail.com\nwu@ntub.edu.tw");
+        await s.fill(d.locator("textarea"), "11156201@ntub.edu.tw, 11156202@ntub.edu.tw\n11156203@ntub.edu.tw\nkevin.chen99@gmail.com\nlin@ntub.edu.tw");
         await s.shot(2, d.locator("textarea"));
         const add = d.getByRole("button", { name: s.t("Add students", "加入學生") }).last();
         await s.shot(3, add);

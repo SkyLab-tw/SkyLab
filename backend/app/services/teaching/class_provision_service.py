@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlmodel import Session, col, delete, select
 
@@ -39,51 +40,19 @@ from app.repositories import batch_provision as bp_repo
 from app.repositories import resource as resource_repo
 from app.services.proxmox import provisioning_service, proxmox_service
 from app.services.resource import resource_service
-from app.services.scheduling.recurrence import build_weekly_rule
 from app.services.teaching import class_capacity_service
-from app.services.teaching.student_machine_mapping import upsert_student_machine_mapping
+from app.services.teaching.student_machine_mapping import (
+    clear_late_join_markers,
+    upsert_student_machine_mapping,
+)
 from app.services.vm import batch_provision_service
 
 logger = logging.getLogger(__name__)
 
-DAY_CODE = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
-
-# running 超過這段時間沒完成的 task，重試時視為 worker 已死而非仍在進行
-STALE_TASK_MINUTES = 30
-
-
-def first_session_date(item: TeachingClass) -> date:
-    """課程期間內第一個落在「每週上課日」的日期。
-
-    ``start_date`` 只是課程期間的起點，它的星期未必等於 ``weekday``（例如學期
-    從週一開始、但每週三上課），所以課次與排程都必須從這裡推算。
-    """
-    return item.start_date + timedelta(
-        days=(item.weekday - item.start_date.weekday()) % 7
-    )
-
-
-def recurrence_rule(item: TeachingClass) -> tuple[str, int]:
-    """回傳 (RRULE, 每次開機時長分鐘)：開機提前 boot_lead，關機延後 grace。"""
-    first_session = first_session_date(item)
-    start = datetime.combine(first_session, item.start_time) - timedelta(
-        minutes=item.boot_lead_minutes
-    )
-    duration = (
-        int(
-            (
-                datetime.combine(first_session, item.end_time)
-                - datetime.combine(first_session, item.start_time)
-            ).total_seconds()
-            / 60
-        )
-        + item.boot_lead_minutes
-        + int(getattr(item, "shutdown_grace_minutes", 0) or 0)
-    )
-    return (
-        build_weekly_rule([DAY_CODE[start.weekday()]], start.hour, start.minute),
-        duration,
-    )
+# running 超過這段時間沒完成的 task，重試時視為 worker 已死而非仍在進行。
+# 和回收器提早回收補加工作用同一個值，定義在 batch_provision_service（本模組
+# 匯入它，反過來會循環）
+STALE_TASK_MINUTES = batch_provision_service.STALE_TASK_MINUTES
 
 
 def node_source_params(node: TeachingClassMachineNode) -> dict:
@@ -109,10 +78,28 @@ def submit_node_job(
     node: TeachingClassMachineNode,
     member_user_ids: list[uuid.UUID],
     retry: bool = False,
+    late_join_by: uuid.UUID | None = None,
 ) -> uuid.UUID:
-    """替一個機器節點建立批次佈建 job，回傳 job id。"""
-    rule, duration = recurrence_rule(item)
-    retry_suffix = f"-r{uuid.uuid4().hex[:8]}" if retry else ""
+    """替一個機器節點建立批次佈建 job，回傳 job id。
+
+    開關機的時間不寫在 job 上：排程器每輪直接從班級的每週時段算。
+
+    ``late_join_by`` 有值時建的是補加學生的工作：由這位使用者核准、建立時
+    就是 approved、以 ``late_join_node_id`` 指向這個節點（節點的
+    ``batch_job_id`` 不動），而且不 commit，交給呼叫端在同一個交易裡一起
+    commit 後再入列。規格、到期日與 IP 預留前綴和一般工作用同一份。
+    """
+    if late_join_by is not None:
+        suffix = f"-j{uuid.uuid4().hex[:8]}"
+        late_join_options: dict[str, Any] = {
+            "initial_status": BatchProvisionJobStatus.approved,
+            "reviewer_id": late_join_by,
+            "late_join_node_id": node.id,
+            "commit": False,
+        }
+    else:
+        suffix = f"-r{uuid.uuid4().hex[:8]}" if retry else ""
+        late_join_options = {}
     return batch_provision_service.submit_batch_job_for_users(
         session=session,
         member_user_ids=member_user_ids,
@@ -120,8 +107,7 @@ def submit_node_job(
         initiated_by_id=item.owner_id,
         resource_type="lxc" if node.resource_type.lower() == "lxc" else "qemu",
         hostname_prefix=(
-            f"{item.code.lower().replace('_', '-')[:35]}-"
-            f"{node.sort_order + 1}{retry_suffix}"
+            f"{item.code.lower().replace('_', '-')[:35]}-{node.sort_order + 1}{suffix}"
         ),
         params={
             **node_source_params(node),
@@ -136,10 +122,8 @@ def submit_node_job(
             "expiry_date": item.end_date.isoformat(),
             "ip_reservation_prefix": f"{item.id}:{node.node_key}",
         },
-        recurrence_rule=rule,
-        recurrence_duration_minutes=duration,
-        schedule_timezone=item.timezone,
         capacity_reserved=True,
+        **late_join_options,
     )
 
 
@@ -389,10 +373,12 @@ def revert_class_to_planning(
     """把班級退回可編輯的 planning：解除節點與 job 的關聯、放掉容量並解鎖。
 
     審核退回與「重設失敗班級」共用這段收尾；不 commit，由呼叫端決定。
+    補加學生的標記一併清掉：重新送出後他們由節點的主工作建機器，和其他人一樣。
     """
     for node in nodes:
         node.batch_job_id = None
         session.add(node)
+    clear_late_join_markers(session, item.id)
     class_capacity_service.release(session, class_id=item.id)
     item.status = TeachingClassStatus.planning
     item.locked_at = None
@@ -476,9 +462,10 @@ def select_course(
     session.commit()
 
 
-def _require_node_templates_ready(
+def require_node_templates_ready(
     session: Session, nodes: list[TeachingClassMachineNode]
 ) -> None:
+    """範本來源的節點，範本都必須存在且 ready；否則拋 BadRequestError。"""
     for node in nodes:
         if node.source_type != "template" or not node.source_template_id:
             continue
@@ -515,8 +502,14 @@ def provision_class(
     nodes: list[TeachingClassMachineNode],
     students: list[TeachingClassStudent],
 ) -> None:
-    """保留容量、鎖定班級並替每個機器節點送出批次 job，班級轉待審核。"""
-    if not nodes or not students:
+    """保留容量、鎖定班級並替每個機器節點送出批次 job，班級轉待審核。
+
+    ``students`` 是班級全部的成員列，含老師自己那一列（status=instructor）。
+    那一列在建立班級時預設就有，名單有沒有完成只看學生
+    （``class_capacity_service.has_enrolled_student``），不然每個班級一建好
+    就都算「有名單」了。
+    """
+    if not nodes or not class_capacity_service.has_enrolled_student(students):
         raise BadRequestError(t("teachingClasses.studentsAndMachinesRequired"))
     if item.status != TeachingClassStatus.planning or item.locked_at is not None:
         raise BadRequestError(t("teachingClasses.classLockedOrSubmitted"))
@@ -524,7 +517,7 @@ def provision_class(
         raise BadRequestError(t("teachingClasses.selectPublishedCourseFirst"))
     # 送 job 時才會發現範本不是 ready（例如範本正在更新），那時容量與鎖
     # 都已經 commit 了；先在沒有任何副作用前擋下來。
-    _require_node_templates_ready(session, nodes)
+    require_node_templates_ready(session, nodes)
     class_capacity_service.reserve(
         session,
         class_id=item.id,
@@ -666,14 +659,12 @@ def review_teaching_class(
 
 
 __all__ = [
-    "DAY_CODE",
     "STALE_TASK_MINUTES",
-    "first_session_date",
     "node_source_params",
     "provision_class",
     "reconcile_class",
     "recover_existing_task_resource",
-    "recurrence_rule",
+    "require_node_templates_ready",
     "reset_failed_class",
     "retry_failed_class",
     "revert_class_to_planning",

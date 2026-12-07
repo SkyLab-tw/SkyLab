@@ -12,18 +12,8 @@ import { useToast } from "../../../hooks/useToast";
 import { useQueryView } from "../../../hooks/useQueryLoadState";
 import AiJudgePanel from "../class-workspace/AiJudgePanel";
 import ClassWorkflowStepper from "../class-workspace/ClassWorkflowStepper";
+import { classSubtitle } from "../classWeeks";
 import styles from "../CourseOperations.module.scss";
-
-/* 頁首沿用班級工作頁的翻譯（同一個班級，兩頁標頭要一致） */
-const WEEKDAY_KEYS = [
-  "ClassWorkspacePage.weekdayShortMon",
-  "ClassWorkspacePage.weekdayShortTue",
-  "ClassWorkspacePage.weekdayShortWed",
-  "ClassWorkspacePage.weekdayShortThu",
-  "ClassWorkspacePage.weekdayShortFri",
-  "ClassWorkspacePage.weekdayShortSat",
-  "ClassWorkspacePage.weekdayShortSun",
-];
 
 export function normalizeAiJudgeClass(item) {
   const source = item ?? {};
@@ -31,8 +21,6 @@ export function normalizeAiJudgeClass(item) {
     ...source,
     id: String(source.id),
     nodes: source.machine_nodes ?? [],
-    startTime: String(source.start_time ?? "").slice(0, 5),
-    endTime: String(source.end_time ?? "").slice(0, 5),
     weeks: (source.weeks ?? []).map((week) => ({
       ...week,
       id: String(week.id),
@@ -136,7 +124,6 @@ export default function AiJudgePage() {
     );
   }
 
-  const weekdayKey = WEEKDAY_KEYS[item.weekday];
   // AI 提案、打到一半的訊息、核查草稿都只在畫面上，離開前先確認
   async function leaveTo(path) {
     if (await confirmLeave()) navigate(path);
@@ -147,13 +134,8 @@ export default function AiJudgePage() {
       <PageHeader
         eyebrow={item.location ? `${item.term} · ${item.location}` : item.term}
         title={item.name}
-        subtitle={t("ClassWorkspacePage.subtitleTemplate", {
-          students: item.students.length,
-          weeks: item.weeks.length,
-          weekday: weekdayKey ? t(weekdayKey) : "—",
-          start: item.startTime,
-          end: item.endTime,
-        })}
+        /* 頁首與班級工作頁同一句（同一個班級，兩頁標頭要一致） */
+        subtitle={classSubtitle(item, t)}
       >
         <div className={styles.pageActions}>
           <button type="button" className={`${styles.btnSecondary} ${styles.backBtn}`} onClick={() => leaveTo("/class-management")}>

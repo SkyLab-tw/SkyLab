@@ -41,7 +41,7 @@ Answers are grounded only in hand-written definitions:
 | Pages a button may lead to, with access level | `backend/app/ai/assistant/catalog.py` |
 | Multi-step flows | `backend/app/ai/assistant/flows.py` |
 
-Each page and screen has an access level that mirrors the route guards in `App.jsx`: `all` (any signed-in user), `learner` (students and administrators — the student course pages, which redirect teachers away), `staff` (teachers and administrators) and `admin`. The catalogue, the tool enums and the prompt only contain what the user's role may open.
+Each page and screen has an access level that mirrors what the frontend shows: `all` (any signed-in user), `learner` (the student course pages: students, administrators, and teachers who are enrolled in another teacher's class — enrolment is looked up from the roster on every turn; a teacher who takes no course has no **Courses** entry in the sidebar and the assistant does not send them there either), `staff` (teachers and administrators) and `admin`. The catalogue, the tool enums and the prompt only contain what the user's role may open.
 
 The files are read at startup by `screen_files.py` and validated with Pydantic. A wrong shape, a duplicate key or a reference to a missing fragment stops the backend from starting. Editing a file takes effect after a restart.
 
@@ -109,6 +109,7 @@ FastAPI adds `X-Accel-Buffering: no` and a keep-alive comment every 15 seconds. 
 ## Front end
 
 - `components/AiFloatingChat/useAssistantChat.js` sends every message with the conversation so far, the interface language and the screen context. The server keeps no conversation; the browser stores it in `sessionStorage` per user and clears it on sign-out.
+- A user message is at most 100 characters. The input box's `maxLength` and the count beside the send button use `MAX_ASSISTANT_QUESTION_CHARS` in `services/aiAssistant.js`; the server checks every user message again with `MAX_USER_MESSAGE_CHARS` in `app/ai/assistant/schemas.py` and answers 422 when one is longer. Change the two numbers together. A failed turn leaves consecutive user messages behind: the browser sends them separately, the server counts each on its own and only merges them when it prepares the history. The assistant's replies are not subject to this limit (4,000 characters each).
 - The event stream is read by `services/eventStream.js` through `apiPostEventStream` in `services/api.js` (same authentication and token refresh as every other request; `EventSource` cannot send a `POST` or an `Authorization` header). While an answer is being written, the panel shows it as the last message; the text lives in component state, not in the stored conversation. Before any text arrives, the typing indicator says what the assistant has just done.
 - A page that wants the assistant to see field values and validation errors registers them with `hooks/useAiScreen`. Only the fields declared in that screen's YAML reach the prompt, and fields marked `sensitive` are reduced to "filled or not". Do not send secrets from the page in the first place.
 - Spotlight: the browser sends the steps of the current page's tour that exist in the DOM. `point_at` returns one of those ids and `components/UserGuide/guideCommands.js` highlights it. Flow steps are mapped to existing `data-guide` anchors in `AiFloatingChat/flowAnchors.js`.

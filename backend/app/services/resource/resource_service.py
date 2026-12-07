@@ -1726,23 +1726,43 @@ def _cleanup_after_resource_removed(
     # 作廢失敗只回滾它自己的 savepoint，不會丟掉已 flush 的其他收尾。
     _cancel_open_spec_change_requests(session=session, vmid=vmid, marker=marker)
 
+    # 資源列刪掉之後就查不到建它的工作：先認出是不是補加學生的機器
+    late_join = _built_by_late_join_job(session=session, vmid=vmid)
     # Remove the resource record; audit_logs.resource_vmid is ON DELETE SET NULL,
     # so audit history is kept (just unlinked)
     resource_repo.delete_resource(session=session, vmid=vmid)
     _mark_class_reclaimed_if_empty(
-        session=session, teaching_class_id=teaching_class_id
+        session=session, teaching_class_id=teaching_class_id, late_join=late_join
     )
 
 
+def _built_by_late_join_job(*, session: Session, vmid: int) -> bool:
+    """這台機器是不是補加學生的工作建的（建它的工作有 ``late_join_node_id``）。"""
+    resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
+    batch_job_id = getattr(resource, "batch_job_id", None)
+    if batch_job_id is None:
+        return False
+    job = session.get(BatchProvisionJob, batch_job_id)
+    return job is not None and job.late_join_node_id is not None
+
+
 def _mark_class_reclaimed_if_empty(
-    *, session: Session, teaching_class_id: uuid.UUID | None
+    *,
+    session: Session,
+    teaching_class_id: uuid.UUID | None,
+    late_join: bool = False,
 ) -> None:
+    """班級機器刪掉後：班級標成部分失敗，最後一台刪掉時記下資源已回收。
+
+    ``late_join``：刪掉的是補加學生的機器，班級狀態不變；補加學生的名單列會
+    顯示失敗，由他自己的重試補回，不能因為一個人讓全班離開可以上課。
+    """
     if teaching_class_id is None:
         return
     teaching_class = session.get(TeachingClass, teaching_class_id)
     if teaching_class is None:
         return
-    if teaching_class.status != TeachingClassStatus.archived:
+    if teaching_class.status != TeachingClassStatus.archived and not late_join:
         teaching_class.status = TeachingClassStatus.partial_failed
         teaching_class.updated_at = _utc_now()
     if resource_repo.get_resources_by_teaching_class(
@@ -1866,6 +1886,26 @@ def direct_update_spec(
 # ─── Auto-stop / practice session helpers ─────────────────────────────────────
 
 
+def _exempt_from_practice_quota(session: Session, resource: Any) -> bool:
+    """手動開機後要不要略過「練習時段到了自動關機」。
+
+    練習時段只管以學生身分拿到的機器。課堂機看的是關係不是帳號角色：開這個班
+    的人自己那一套（示範機）不排；名單上的人不管帳號是學生還是老師（老師可以當
+    別人班上的學生），都照學生規則。個人機沒有班級可以比對，看擁有者的角色：
+    老師／管理員自己的機器（含共享給學生的那些）手動開機不該被排 3 小時後關機。
+    找不到擁有者或班級時維持保守（照學生規則）。
+    """
+    owner_id = getattr(resource, "user_id", None)
+    if owner_id is None:
+        return False
+    class_id = getattr(resource, "teaching_class_id", None)
+    if class_id is not None:
+        teaching_class = session.get(TeachingClass, class_id)
+        return teaching_class is not None and teaching_class.owner_id == owner_id
+    owner = session.get(User, owner_id)
+    return owner is not None and get_user_role(owner) != UserRole.student
+
+
 def _set_auto_stop_for_user_start(*, session: Session, vmid: int) -> None:
     """Decide the ``auto_stop_at`` to write when a student manually starts a VM.
 
@@ -1898,14 +1938,7 @@ def _set_auto_stop_for_user_start(*, session: Session, vmid: int) -> None:
         # In course window — the scheduler already set window_grace; don't shorten it.
         return
 
-    # 練習時段只管學生：老師／管理員自己的機器（含共享給學生的那些）手動開機
-    # 不該被排 3 小時後自動關機。找不到擁有者時維持保守（照學生規則）。
-    owner = (
-        session.get(User, resource.user_id)
-        if resource is not None and getattr(resource, "user_id", None) is not None
-        else None
-    )
-    if owner is not None and get_user_role(owner) != UserRole.student:
+    if _exempt_from_practice_quota(session, resource):
         return
 
     # Outside any window: enforce practice-quota auto-stop.

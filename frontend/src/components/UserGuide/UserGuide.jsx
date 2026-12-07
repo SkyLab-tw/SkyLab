@@ -357,6 +357,13 @@ const PAGE_GUIDES = {
         titleKey: "UserGuide.aiApi.step16.title",
         textKey: "UserGuide.aiApi.step16.text",
       },
+      {
+        /* 指分頁本身：內容在載入中或查不到時沒有固定的錨點 */
+        selector: '[data-guide-tab="models"]',
+        activateSelector: '[data-guide-tab="models"]',
+        titleKey: "UserGuide.aiApi.step17.title",
+        textKey: "UserGuide.aiApi.step17.text",
+      },
     ],
   },
 };

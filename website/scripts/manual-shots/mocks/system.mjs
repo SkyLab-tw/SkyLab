@@ -172,6 +172,7 @@ export const governanceConfig = () => ({
   snapshot_retention_days: 7,
   student_snapshot_max_count: 3,
   student_backup_max_count: 2,
+  class_late_join_limit: 5,
   updated_at: ago(9 * D),
 });
 

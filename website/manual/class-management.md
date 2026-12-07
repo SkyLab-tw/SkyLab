@@ -41,7 +41,7 @@ Each ticket shows:
 
 1. The status: **Planning**, **Pending review**, **Provisioning**, **Needs attention**, **Ready for class** or **Ended**, and the term.
 2. The class name. A class that needs attention also shows **Some machines failed to build**.
-3. **Class time** (weekday and time) with **Boots N min early**, and **Term dates**.
+3. **Class time** (the day and time of each weekly time slot, one per line when the class meets more than once a week) with **Boots N min early**, and **Term dates**.
 4. On the stub, a barcode and a count:
    - For a class in planning, **Class setup** counts finished setup items out of 3: students added, an environment chosen, at least one week with a topic.
    - For other classes, **Machine provisioning** counts machines already built out of the total.
@@ -76,7 +76,7 @@ While tickets are selected, clicking a ticket toggles its selection instead of o
 | Field | Meaning | Notes |
 | --- | --- | --- |
 | Status | Where the class is in its life cycle | **Planning**, **Pending review**, **Provisioning**, **Needs attention**, **Ready for class**, **Ended** |
-| Class time | Weekly class day and time | With the boot lead time |
+| Class time | The day and time of each weekly time slot | With the boot lead time; one line per time slot |
 | Term dates | First and last date of the class | |
 | Class setup | Setup items done out of 3 | Planning classes only |
 | Machine provisioning | Machines built out of the total | All other classes |

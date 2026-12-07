@@ -17,6 +17,7 @@ from app.models import (
     INSTRUCTOR_ENROLLMENT_STATUS,
     TeachingClass,
     TeachingClassMachineNode,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassWeek,
@@ -37,6 +38,15 @@ def _session(engine):
         yield session
 
 
+def _slot(session, item, weekday: int, start: time, end: time):
+    slot = TeachingClassScheduleSlot(
+        class_id=item.id, weekday=weekday, start_time=start, end_time=end
+    )
+    session.add(slot)
+    session.flush()
+    return slot
+
+
 def _make_class(
     session,
     *,
@@ -53,18 +63,17 @@ def _make_class(
         term="114-1",
         start_date=date(2026, 9, 1),
         end_date=date(2027, 1, 15),
-        weekday=2,
-        start_time=time(13, 20),
-        end_time=time(16, 10),
         status=TeachingClassStatus.active,
     )
     session.add(item)
     session.flush()
+    slot = _slot(session, item, 2, time(13, 20), time(16, 10))
 
     for index in range(weeks):
         session.add(
             TeachingClassWeek(
                 class_id=item.id,
+                slot_id=slot.id,
                 week_number=index + 1,
                 session_date=date(2026, 9, 2),
                 title=f"第 {index + 1} 週",
@@ -214,4 +223,44 @@ def test_query_count_does_not_grow_with_classes_or_weeks(session, engine):
         f"查詢次數隨資料量成長：2 班/2 週用了 {few_count} 次，"
         f"12 班/18 週用了 {many_count} 次"
     )
-    assert many_count <= 5
+    # 班級的每週時段多一次查詢（所有班級一起查）
+    assert many_count <= 6
+
+
+def test_list_row_carries_the_weekly_slots_and_each_meetings_time(session):
+    """一週上兩次：列表頁要有全部時段，課次依上課日排並帶著自己的時間。"""
+    item = _make_class(session, name="一週兩次", weeks=1, nodes=0, students=0, ready=0)
+    monday = _slot(session, item, 0, time(9, 10), time(12, 0))
+    # 週一那一次比既有的週三那一次早，卻後建立
+    session.add(
+        TeachingClassWeek(
+            class_id=item.id,
+            slot_id=monday.id,
+            week_number=1,
+            session_date=date(2026, 8, 31),
+            title="週一那一次",
+        )
+    )
+    session.flush()
+
+    (row,) = _serialize_list(session, [item])
+
+    assert [
+        (slot["weekday"], slot["start_time"], slot["end_time"])
+        for slot in row["schedule_slots"]
+    ] == [(0, time(9, 10), time(12, 0)), (2, time(13, 20), time(16, 10))]
+    assert [
+        (week["title"], week["weekday"], week["start_time"], week["label_detail"])
+        for week in row["weeks"]
+    ] == [
+        ("週一那一次", 0, time(9, 10), "weekday"),
+        ("第 1 週", 2, time(13, 20), "weekday"),
+    ]
+
+
+def test_meetings_of_a_once_a_week_class_are_labelled_by_week_only(session):
+    item = _make_class(session, name="一週一次", weeks=2, nodes=0, students=0, ready=0)
+
+    (row,) = _serialize_list(session, [item])
+
+    assert [week["label_detail"] for week in row["weeks"]] == ["week", "week"]
