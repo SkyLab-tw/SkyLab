@@ -79,13 +79,12 @@ def list_meetings(
     週五開學、每週二上課的班級，第一個週二就是第 1 週。只有一個時段的班級
     因此和「每 7 天一次、從 1 編號」完全相同。期間內沒有任何上課日就回空清單。
     """
-    by_day = _slots_by_weekday(slots)
-    first = _first_meeting_date(start_date, end_date, by_day)
-    if first is None:
+    week_one = week_one_monday(start_date, end_date, slots)
+    if week_one is None:
         return []
-    week_one = first - timedelta(days=first.weekday())
+    by_day = _slots_by_weekday(slots)
     meetings: list[Meeting] = []
-    day = first
+    day = start_date
     while day <= end_date:
         week_number = (day - week_one).days // 7 + 1
         if max_weeks is not None and week_number > max_weeks:
@@ -94,6 +93,22 @@ def list_meetings(
             meetings.append(Meeting(week_number, index, day))
         day += timedelta(days=1)
     return meetings
+
+
+def week_one_monday(
+    start_date: date, end_date: date, slots: Sequence[Slot]
+) -> date | None:
+    """第 1 週的週一：期間內第一次上課所在那一週。期間內沒有上課日回 ``None``。
+
+    ``list_meetings`` 的週次從這天起算，所以它不只看開始日，也看有哪些時段：
+    週三開學、只上週一時是下週一；加上週五，週五那週就成了第 1 週。同一次上課
+    的週次因此會隨其他時段的增減而變，既有課次不能拿週次去對應新課表
+    （見 ``class_lifecycle_service._sync_schedule``）。
+    """
+    first = _first_meeting_date(start_date, end_date, _slots_by_weekday(slots))
+    if first is None:
+        return None
+    return first - timedelta(days=first.weekday())
 
 
 def upcoming_boot_windows(
@@ -286,4 +301,5 @@ __all__ = [
     "session_for_now",
     "slot_problem",
     "upcoming_boot_windows",
+    "week_one_monday",
 ]

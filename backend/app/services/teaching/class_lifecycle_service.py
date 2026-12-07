@@ -186,6 +186,25 @@ def _weeks_with_content(
     ]
 
 
+def _lock_schedule(session: Session, item: TeachingClass) -> None:
+    """鎖住班級列，之後讀到的時段、課次與班級欄位都是最新的。
+
+    改課表是先讀現有時段再寫入，新時段的 id 在這裡產生：兩個同時送出的修改
+    各自看不到對方新增的時段，會多出兩段一樣的時段，繞過重疊檢查；延長後的
+    重算也可能和改課表同時寫同一組課次。鎖住班級列讓它們一前一後，後到的在
+    鎖住之後才讀，看到前一個 commit 的結果，再以自己送來的完整清單為準。
+
+    先 flush，呼叫端改過的班級欄位（期間等）才不會被重讀蓋掉；再讓 session
+    裡先前讀過的物件全部過期，鎖住之後的查詢才不會沿用舊的時段與課次。鎖和
+    ``class_late_join_service._lock_active_class`` 同一種：``FOR NO KEY UPDATE``
+    （和 UPDATE 取的列鎖相同），不擋其他交易寫入指向這個班級的外鍵；交易結束
+    時釋放。SQLite 沒有列鎖，只會重讀。
+    """
+    session.flush()
+    session.expire_all()
+    session.refresh(item, with_for_update={"key_share": True})
+
+
 def _sync_schedule(
     session: Session,
     item: TeachingClass,
@@ -193,14 +212,20 @@ def _sync_schedule(
 ) -> None:
     """把時段與課次改成 ``slots``（(時段 id, 時段) 的完整清單）算出來的樣子。
 
-    課次對應的鍵是「第幾週＋哪個時段」，不是上課日期：改某個時段的星期或開始
-    日期會讓日期整批位移，用日期比對會一筆都對不上，等於把老師填好的主題與
-    教材全部刪掉。用這個鍵，內容留在原本那一列，只是日期跟著搬；新增時段是多
-    出空的課次。
+    既有課次逐個時段對應：同一個時段的課次依週次排好，第 n 個對到新課表裡這個
+    時段的第 n 次上課，內容留在那一列，週次與日期改成新的。不拿日期比對：改
+    星期或開始日期會讓日期整批位移，一筆都對不上，等於把老師填好的主題與教材
+    全部刪掉。也不拿週次比對：週次從所有時段裡第一次上課那一週算起，別的時段
+    一新增、移除或改星期，這個時段的週次就可能整串差一週。
 
-    課表改短或拿掉時段會少掉課次：空的直接刪；已經有內容的（AI 導師檢查一個
-    課次一個對話，課次一刪對話就沒有歸屬）整個擋下。檢查在動到任何資料列之前
-    做完，被擋下時什麼都沒改。
+    只有一個時段的班級，這和「第 N 週還是第 N 週」完全相同：改星期、改期間都是
+    第 n 課還是第 n 課，少的是最後一課。好幾個時段時，別的時段怎麼改都不會動到
+    這個時段的課次內容與日期（週次可能跟著重編）。
+
+    某個時段的上課次數變少時少掉它最後的幾次，拿掉的時段課次全部少掉：空的
+    直接刪；已經有內容的（AI 導師檢查一個課次一個對話，課次一刪對話就沒有歸屬）
+    整個擋下。檢查在動到任何資料列之前做完，被擋下時什麼都沒改。次數變多的
+    時段與新增的時段，多出來的是空的課次。
     """
     current = {
         row.id: row for row in class_schedule_service.list_slots(session, item.id)
@@ -211,16 +236,32 @@ def _sync_schedule(
         [slot for _, slot in slots],
         max_weeks=MAX_CLASS_WEEKS,
     )
-    planned = {
-        (meeting.week_number, slots[meeting.slot_index][0]): meeting.session_date
-        for meeting in meetings
+    # 時段 id → 這個時段每次上課的 (週次, 日期)，list_meetings 已經依日期排好
+    planned: dict[uuid.UUID, list[tuple[int, date]]] = {
+        slot_id: [] for slot_id, _ in slots
     }
+    for meeting in meetings:
+        planned[slots[meeting.slot_index][0]].append(
+            (meeting.week_number, meeting.session_date)
+        )
     weeks = session.exec(
         select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
     ).all()
-    dropped = [
-        week for week in weeks if (week.week_number, week.slot_id) not in planned
-    ]
+    series: dict[uuid.UUID, list[TeachingClassWeek]] = {}
+    for week in sorted(weeks, key=lambda week: week.week_number):
+        series.setdefault(week.slot_id, []).append(week)
+    kept: list[tuple[TeachingClassWeek, int, date]] = []
+    added: list[tuple[uuid.UUID, int, date]] = []
+    dropped: list[TeachingClassWeek] = []
+    for slot_id in dict.fromkeys([*planned, *series]):
+        rows = series.get(slot_id, [])
+        meetings_of_slot = planned.get(slot_id, [])
+        kept.extend(
+            (week, number, day)
+            for week, (number, day) in zip(rows, meetings_of_slot, strict=False)
+        )
+        added.extend((slot_id, *meeting) for meeting in meetings_of_slot[len(rows) :])
+        dropped.extend(rows[len(meetings_of_slot) :])
     blocked = _weeks_with_content(session, dropped)
     if blocked:
         raise BadRequestError(
@@ -244,22 +285,29 @@ def _sync_schedule(
     # 新時段要先存在，指向它的課次才寫得進去
     session.flush()
 
-    existing = {(week.week_number, week.slot_id): week for week in weeks}
-    for (week_number, slot_id), session_date in planned.items():
-        week = existing.get((week_number, slot_id))
-        if week is None:
-            week = TeachingClassWeek(
-                class_id=item.id,
-                slot_id=slot_id,
-                week_number=week_number,
-                session_date=session_date,
-            )
-        week.session_date = session_date
-        session.add(week)
-    for week in dropped:
-        session.delete(week)
-    # 課次要先刪掉，底下已經沒有課次的時段才刪得掉
+    # 要刪的課次先刪：底下已經沒有課次的時段才刪得掉；留下來的課次改號後，也
+    # 可能正好用到它們現在的週次
+    for gone in dropped:
+        session.delete(gone)
     session.flush()
+    renumbered = [week for week, number, _ in kept if week.week_number != number]
+    if renumbered:
+        # 唯一鍵 (班級, 週次, 時段) 不是 deferrable，一列一列改號會撞到同一個
+        # 時段還沒改的那一列：先把要改號的搬到負的週次（現有的都是正的）再寫回
+        for moving in renumbered:
+            moving.week_number = -moving.week_number
+            session.add(moving)
+        session.flush()
+    for week, number, day in kept:
+        week.week_number = number
+        week.session_date = day
+        session.add(week)
+    for slot_id, number, day in added:
+        session.add(
+            TeachingClassWeek(
+                class_id=item.id, slot_id=slot_id, week_number=number, session_date=day
+            )
+        )
     kept_ids = {slot_id for slot_id, _ in slots}
     for slot_id, row in current.items():
         if slot_id not in kept_ids:
@@ -281,6 +329,7 @@ def save_schedule(
     ``slots`` 是完整的新時段清單：帶 id 的是修改既有時段，沒帶的是新增，沒出現
     的既有時段移除。``None`` 表示時段不動，只有期間或其他欄位改了。
     """
+    _lock_schedule(session, item)
     current = class_schedule_service.list_slots(session, item.id)
     if slots is None:
         resolved = [
@@ -314,6 +363,7 @@ def generate_weeks(session: Session, item: TeachingClass) -> None:
     這裡只檢查期間上限：延長的對象可能是很早以前建立、課表本來就排不出課的
     班級，不能因為這樣就不讓它延長。
     """
+    _lock_schedule(session, item)
     validate_schedule_span(item.start_date, item.end_date)
     _sync_schedule(
         session,
