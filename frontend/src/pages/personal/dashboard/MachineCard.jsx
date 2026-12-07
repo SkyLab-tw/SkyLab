@@ -29,14 +29,16 @@ function useNow(interval) {
 /**
  * 首頁「我的機器」卡：單層卡片，左上狀態＋名稱、右上類型圖示磚，
  * VMID、系統、上次使用、運行時間、IP、用量、到期與自動關機印在中間的終端裡，
- * 底部是進入（或啟動並進入）、執行中才有的關機、詳情。
+ * 底部是進入（或啟動並進入）、執行中才有的關機、詳情（機器建好、有 VMID 才有）。
  */
 export default function MachineCard({ machine, openingMachineId, onOpen, onInfo, onShutdown, shuttingDown = false }) {
   const { t, i18n } = useTranslation("personal");
   const now = useNow(CLOCK_INTERVAL);
   const isLxc = machine.type === "lxc";
   const status = KNOWN_STATUSES.includes(machine.status) ? machine.status : "unknown";
-  const openingThis = openingMachineId === machine.vmid;
+  /* 開通中的佔位機器還沒有 VMID（null）：不能直接拿來比，否則 null === null 會被當成「這台正在開機」 */
+  const hasVmid = machine.vmid > 0;
+  const openingThis = hasVmid && openingMachineId === machine.vmid;
   /* 開機 task 還沒跑完（starting）時跟「剛按下開機」一樣顯示開機中，按鈕保持停用 */
   const opening = openingThis || machine.status === "starting";
   /* 按下「啟動並進入」後父層要等開完才更新狀態，這段期間卡片就當作開機中 */
@@ -93,11 +95,14 @@ export default function MachineCard({ machine, openingMachineId, onOpen, onInfo,
             <MIcon name="power_settings_new" size={18} />
           </button>
         )}
-        <button type="button" className={styles.iconButton} onClick={() => onInfo(machine)}
-          aria-label={t("StudentHomePage.machineInfoAria", { name: title })}
-          title={t("StudentHomePage.machineInfoAria", { name: title })}>
-          <MIcon name="info" size={18} />
-        </button>
+        {/* 詳情頁以 VMID 開；機器建好（有 VMID）前不放，跟「我的資源」清單的佔位列不能點進詳情一致 */}
+        {hasVmid && (
+          <button type="button" className={styles.iconButton} onClick={() => onInfo(machine)}
+            aria-label={t("StudentHomePage.machineInfoAria", { name: title })}
+            title={t("StudentHomePage.machineInfoAria", { name: title })}>
+            <MIcon name="info" size={18} />
+          </button>
+        )}
       </div>
     </article>
   );

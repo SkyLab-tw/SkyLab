@@ -577,7 +577,7 @@ export default function OverviewTab({ vmid, access = null }) {
                     <span key={url} className={ov.urlItem}>
                       <a className={ov.urlLink} href={url} target="_blank" rel="noreferrer" title={url}>
                         <MIcon name="open_in_new" size={14} />
-                        {url}
+                        <span className={ov.urlText}>{url}</span>
                       </a>
                       <button type="button" className={styles.btnSecondary} onClick={() => copy(url, `url:${url}`)}>
                         <MIcon name={copied === `url:${url}` ? "check" : "content_copy"} size={14} />

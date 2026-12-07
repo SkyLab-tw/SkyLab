@@ -20,6 +20,7 @@ import SharedEmptyState from "../../../components/EmptyState/EmptyState";
 import ErrorState from "../../../components/ErrorState/ErrorState";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import { ResourcesService } from "../../../services/resources";
+import { ensureMachineRunning } from "../../../services/machineLaunch";
 import { VmRequestsService } from "../../../services/vmRequests";
 import { cancelVmRequest, pendingSignature } from "../../../services/pendingResources";
 import { resourceKeys, useMyResourcesQuery, useResourceCacheUpdater } from "../../../queries/resources";
@@ -28,6 +29,7 @@ import { useToast } from "../../../hooks/useToast";
 import { useQueryView } from "../../../hooks/useQueryLoadState";
 import TerminalDialog from "./TerminalDialog";
 import VncDialog from "./VncDialog";
+import DesktopClientPrompt from "./DesktopClientPrompt";
 import WireGuardConfigDialog from "./WireGuardConfigDialog";
 import { LIVE_STATUSES, isRowBackgroundClick, machineSpecLabel, resourceRowKey, statusAfterAction } from "./resourceRows";
 import { isExpiryFromWindow } from "./detail/lifecycleFormat";
@@ -95,20 +97,20 @@ function ExpiryDateValue({ value, compact = false }) {
 }
 
 /* ── 窄版收欄（useTableFit） ──
-   表格區不夠寬時依序收起節點、到期日、環境、來源、IP，名稱、狀態、操作永遠在；
-   收起的內容改畫在名稱欄（節點、環境、來源）與狀態欄（IP、到期日）裡的小字行。
+   表格區不夠寬時依序收起到期日、環境、來源、IP，名稱、狀態、操作永遠在；
+   收起的內容改畫在名稱欄（環境、來源）與狀態欄（IP、到期日）裡的小字行。
+   不放節點欄：機器在哪台伺服器對使用者沒有用處，要看的話詳情頁的概覽有。
    欄寬只寫在這裡：英文的建立中狀態（Pending Review、Overdue (25 min)）要 150px，
-   操作欄的 Console／Terminal 加 ⋮ 與右側留白要約 175px。
-   收到只剩三欄合計 560px，1440 寬開著 AI 助手（表格區約 567px）也放得下；再窄才橫捲並固定首尾欄 */
+   操作欄的「啟動並進入」加 ⋮ 與左右內距要 186px（日文、英文較長，放不下時按鈕文字折成兩行，見 .rowActions）。
+   收到只剩三欄合計 566px，1440 寬開著 AI 助手（表格區約 567px）也放得下；再窄才橫捲並固定首尾欄 */
 const RESOURCE_FIT_COLUMNS = Object.freeze([
   { id: "name", width: 230 },
-  { id: "kind", width: 190, fold: 4 },
-  { id: "env", width: 160, fold: 3 },
+  { id: "kind", width: 190, fold: 3 },
+  { id: "env", width: 160, fold: 2 },
   { id: "status", width: 150 },
-  { id: "ip", width: 150, fold: 5 },
-  { id: "expiry", width: 150, fold: 2 },
-  { id: "node", width: 85, fold: 1 },
-  { id: "actions", width: 180 },
+  { id: "ip", width: 150, fold: 4 },
+  { id: "expiry", width: 150, fold: 1 },
+  { id: "actions", width: 186 },
 ]);
 
 /* 收起的欄在主欄裡的一行小字；label 給「光看值看不出是什麼」的欄（到期日） */
@@ -222,15 +224,14 @@ function CreatingRow({ request, onCancelled }) {
     request.cores != null ? t("CreatingRow.coresLabel", { count: request.cores }) : null,
     formatMemory(request.memory),
   ].filter(Boolean).join(" / ");
-  const node = request.assigned_node ?? request.desired_node ?? t("CreatingRow.notAssigned");
 
-  /* 窄版收欄：來源、環境、IP 這三欄在建立中的列本來就沒內容，收起就不畫；節點、到期日收進名稱與狀態欄 */
+  /* 窄版收欄：來源、環境、IP 這三欄在建立中的列本來就沒內容，收起就不畫；到期日收進狀態欄 */
   return <>
     <tr className={`${styles.tr} ${styles.pendingRow}`}>
       <td className={styles.td}>
         <div className={styles.nameCell}>
           <span className={styles.nameIcon}><MIcon name={type.icon} size={18} /></span>
-          <div><strong>{request.hostname}</strong><small>{joinMeta(t(type.labelKey), specs || t("CreatingRow.specsPending"), fit.isFolded("node") && node)}</small></div>
+          <div><strong>{request.hostname}</strong><small>{joinMeta(t(type.labelKey), specs || t("CreatingRow.specsPending"))}</small></div>
         </div>
       </td>
       {!fit.isFolded("kind") && <td className={styles.td}><span className={styles.muted}>—</span></td>}
@@ -247,7 +248,6 @@ function CreatingRow({ request, onCancelled }) {
       </td>
       {!fit.isFolded("ip") && <td className={styles.td}><span className={styles.muted}>N/A</span></td>}
       {!fit.isFolded("expiry") && <td className={styles.td}><CreatingExpiryValue request={request} /></td>}
-      {!fit.isFolded("node") && <td className={styles.td}>{node}</td>}
       <td className={styles.td}>
         <button type="button" className={styles.cancelBtn} disabled={cancelling} onClick={handleCancel}>
           <MIcon name="cancel" size={14} />{t("CreatingRow.cancelRequest")}
@@ -255,6 +255,95 @@ function CreatingRow({ request, onCancelled }) {
       </td>
     </tr>
   </>;
+}
+
+/* ── 「啟動並進入」 ──
+   執行中直接打開控制台（VM）或終端機（LXC）；關機中先開機、等開完自動打開。單機列與環境內機器列共用。
+   改按電源選單或離開頁面時中止等待，不留在背景輪詢、也不在使用者已經改變主意後突然彈出視窗 */
+function useMachineLaunch(resource, onUpdated) {
+  const { t } = useTranslation("personal");
+  const toast = useToast();
+  const [consoleOpen, setConsoleOpen] = useState(false);
+  const [launching, setLaunching] = useState(false);
+  const abortRef = useRef(null);
+  /* 開機可能等上一分半，期間清單會自動更新；寫回快取時以最新那一列為底，不拿點擊當下的舊資料蓋回去 */
+  const latestRef = useRef(resource);
+  useEffect(() => { latestRef.current = resource; }, [resource]);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  function cancelLaunch() {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setLaunching(false);
+  }
+
+  async function launch() {
+    if (!resource?.vmid) return;
+    if (resource.status === "running") {
+      setConsoleOpen(true);
+      return;
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLaunching(true);
+    try {
+      const ready = await ensureMachineRunning(resource.vmid, {
+        signal: controller.signal,
+        onStarting: () => onUpdated({ ...latestRef.current, status: "starting" }),
+      });
+      if (controller.signal.aborted) return;
+      if (ready?.status === "running") {
+        onUpdated({ ...latestRef.current, status: "running" });
+        setConsoleOpen(true);
+      } else {
+        toast.info(t("ResourceRow.launchStillStarting", { name: resource.name }));
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) toast.error(err?.message ?? t("ResourceRow.controlFailed"));
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setLaunching(false);
+      }
+    }
+  }
+
+  return { consoleOpen, closeConsole: () => setConsoleOpen(false), launching, launch, cancelLaunch };
+}
+
+/* 操作欄主鈕跟著機器狀態換字（同學生首頁的機器卡）：執行中「進入機器」、關機「啟動並進入」、開機中「正在啟動…」。
+   執行中的圖示保留螢幕／命令列，看得出進去是控制台還是終端機；不能按時用 title 講原因 */
+function LaunchButton({ resource, isLxc, canControl = true, busy = false, launching, onLaunch, notReadyTitle }) {
+  const { t } = useTranslation("personal");
+  const status = resource?.status;
+  const blocked = resource?.start_blocked_reason ?? null;
+  const starting = launching || status === "starting";
+  const canEnter = status === "running";
+  const canStart = status === "stopped";
+  const enabled = canControl && !blocked && !starting && !busy && (canEnter || canStart);
+  const labelKey = starting
+    ? "ResourceRow.launchStarting"
+    : canStart ? "ResourceRow.launchStartAndEnter" : "ResourceRow.launchEnter";
+  const icon = blocked
+    ? "event_busy"
+    : starting ? "hourglass_top" : canStart ? "play_arrow" : isLxc ? "terminal" : "desktop_windows";
+  const title = !canControl
+    ? notReadyTitle
+    : blocked
+      ? t(blocked === "window_ended" ? "ResourceRow.windowEnded" : "ResourceRow.windowNotStarted")
+      : launching
+        ? t("ResourceRow.launchingTitle")
+        : starting
+          ? t("ResourceRow.consoleBootingTitle")
+          : canStart
+            ? t("ResourceRow.startAndEnterTitle")
+            : canEnter ? t(isLxc ? "ResourceRow.enterTitleLxc" : "ResourceRow.enterTitleVm") : undefined;
+  return (
+    <button type="button" className={styles.terminalBtn} disabled={!enabled} title={title} onClick={onLaunch} data-guide="resource-console">
+      <MIcon name={icon} size={14} spin={starting && !blocked} /><span className={styles.launchLabel}>{t(labelKey)}</span>
+    </button>
+  );
 }
 
 /* ── Resource row ──
@@ -279,7 +368,7 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, onRefresh }) {
   const [menuOpen, setMenuOpen]            = useState(false);
   /* 選單先播 130ms 離場動畫再卸載 */
   const menu = useDialogPresence(menuOpen, 130);
-  const [consoleOpen, setConsoleOpen]      = useState(false);
+  const launcher = useMachineLaunch(resource, onUpdated);
   const [convertOpen, setConvertOpen]      = useState(false);
   const convertDialog = useDialogPresence(convertOpen);
   const closeMenu = () => setMenuOpen(false);
@@ -289,6 +378,8 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, onRefresh }) {
   const isLive  = canControl && LIVE_STATUSES.has(resource.status);
 
   async function handleControl(action) {
+    /* 改按電源選單就不再等「啟動並進入」：開完機也不自動打開控制台 */
+    launcher.cancelLaunch();
     setActionLoading(action);
     try {
       await ResourcesService[action](resource.vmid);
@@ -390,7 +481,8 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, onRefresh }) {
     menuClosing: menu.closing,
     onToggleMenu: () => setMenuOpen((value) => !value),
     onCloseMenu: closeMenu,
-    onOpenConsole: () => setConsoleOpen(true),
+    launching: launcher.launching,
+    onLaunch: launcher.launch,
     onControl: handleControl,
     onDeleteClick: resource.can_delete === false ? undefined : () => { closeMenu(); handleDelete(); },
     onConvertTemplate: canConvertTemplate ? () => { closeMenu(); setConvertOpen(true); } : undefined,
@@ -406,8 +498,8 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, onRefresh }) {
     >
       <DataTableCells row={row} rowState={rowState} />
     </tr>
-    {consoleOpen && isLxc && createPortal(<TerminalDialog resource={resource} onClose={() => setConsoleOpen(false)} />, document.body)}
-    {consoleOpen && !isLxc && createPortal(<VncDialog resource={resource} onClose={() => setConsoleOpen(false)} />, document.body)}
+    {launcher.consoleOpen && isLxc && createPortal(<TerminalDialog resource={resource} onClose={launcher.closeConsole} />, document.body)}
+    {launcher.consoleOpen && !isLxc && createPortal(<VncDialog resource={resource} onClose={launcher.closeConsole} />, document.body)}
     {convertDialog.open && createPortal(<TemplateFormDialog sourceResource={resource} closing={convertDialog.closing} onClose={() => setConvertOpen(false)} onSaved={() => { onDeleted(resource.vmid); navigate("/templates"); }} />, document.body)}
   </>;
 }
@@ -429,7 +521,6 @@ function EnvironmentMachineRow({ machine, groupStatus, onUpdated }) {
   const navigate = useNavigate();
   const fit = useTableFitContext();
   const type = TYPE_MAP[machine.type] ?? { label: machine.type, icon: "computer" };
-  const [consoleOpen, setConsoleOpen] = useState(false);
   const [actionLoading, setActionLoading] = useState(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const menu = useDialogPresence(menuOpen, 130);
@@ -444,12 +535,13 @@ function EnvironmentMachineRow({ machine, groupStatus, onUpdated }) {
   const canControl = Boolean(
     environmentReady && resource?.vmid && resource.can_control !== false,
   );
-  const canOpen = canControl && resource.status === "running" && !resource.start_blocked_reason;
+  const launcher = useMachineLaunch(resource, onUpdated);
   const specLabel = machineSpecLabel(machine);
 
   // 與單機列同一組電源控制；環境內的機器差別只在不能單台刪除。
   async function handleControl(action) {
     if (!canControl || actionLoading) return;
+    launcher.cancelLaunch();
     setActionLoading(action);
     try {
       await ResourcesService[action](resource.vmid);
@@ -469,13 +561,13 @@ function EnvironmentMachineRow({ machine, groupStatus, onUpdated }) {
     navigate(`/my-resources/${resource.vmid}`);
   };
 
-  /* 窄版收欄：來源（佔位）與到期日（由環境管理）收起就不畫；節點、環境收進名稱欄，IP 收進狀態欄 */
+  /* 窄版收欄：來源（佔位）與到期日（由環境管理）收起就不畫；環境收進名稱欄，IP 收進狀態欄 */
   return <>
     <tr
       className={`${styles.tr} ${styles.environmentMachineRow} ${canOpenDetail ? styles.trClickable : ""}`}
       onClick={canOpenDetail ? openDetail : undefined}
     >
-    <td className={styles.td}><div className={`${styles.nameCell} ${styles.environmentMachineName}`}><span className={styles.machineBranch}>└</span><div><strong>{machine.name}</strong><small>{machine.ownerName ? <><span className={styles.machineOwner}><MIcon name="person" size={11} />{machine.ownerName}</span> · </> : null}{joinMeta(machine.role, t(type.labelKey ?? type.label), specLabel, fit.isFolded("node") && machine.node)}</small>
+    <td className={styles.td}><div className={`${styles.nameCell} ${styles.environmentMachineName}`}><span className={styles.machineBranch}>└</span><div><strong>{machine.name}</strong><small>{machine.ownerName ? <><span className={styles.machineOwner}><MIcon name="person" size={11} />{machine.ownerName}</span> · </> : null}{joinMeta(machine.role, t(type.labelKey ?? type.label), specLabel)}</small>
       {/* 課程機器的名稱本來就取自 os 欄（老師取的機器名），跟名稱一樣就不再寫一行 */}
       {fit.isFolded("env") && machine.os && machine.os !== machine.name && <small>{machine.os}</small>}</div></div></td>
     {/* 「來源」欄佔位：群組標題列已標示來源，環境內機器不重複 */}
@@ -485,9 +577,8 @@ function EnvironmentMachineRow({ machine, groupStatus, onUpdated }) {
       {fit.isFolded("ip") && machine.ip && <FoldedLine><MachineIpValue machine={machine} /></FoldedLine>}</td>
     {!fit.isFolded("ip") && <td className={styles.td}><MachineIpValue machine={machine} /></td>}
     {!fit.isFolded("expiry") && <td className={styles.td}><span className={styles.muted}>{t("EnvironmentMachineRow.managedByEnvironment")}</span></td>}
-    {!fit.isFolded("node") && <td className={styles.td}>{machine.node}</td>}
     <td className={styles.td}><div className={styles.rowActions}>
-      <button type="button" className={styles.terminalBtn} disabled={!canOpen} title={canOpen ? (isLxc ? t("EnvironmentMachineRow.terminal") : t("EnvironmentMachineRow.console")) : resource?.status === "starting" ? t("ResourceRow.consoleBootingTitle") : t("EnvironmentMachineRow.notReadyTitle")} onClick={() => setConsoleOpen(true)} data-guide="resource-console"><MIcon name={isLxc ? "terminal" : "desktop_windows"} size={14} />{isLxc ? t("EnvironmentMachineRow.terminal") : t("EnvironmentMachineRow.console")}</button>
+      <LaunchButton resource={resource} isLxc={isLxc} canControl={canControl} busy={Boolean(actionLoading)} launching={launcher.launching} onLaunch={launcher.launch} notReadyTitle={t("EnvironmentMachineRow.notReadyTitle")} />
       {actionLoading && <MIcon name="hourglass_empty" size={16} spin />}
       {canControl && <div className={styles.menuWrap}>
         {menu.open && <PowerMenu resource={resource} actionLoading={actionLoading} onControl={handleControl} onClose={() => setMenuOpen(false)} anchorRef={menuBtnRef} closing={menu.closing} />}
@@ -495,8 +586,8 @@ function EnvironmentMachineRow({ machine, groupStatus, onUpdated }) {
       </div>}
     </div></td>
     </tr>
-    {consoleOpen && isLxc && createPortal(<TerminalDialog resource={resource} onClose={() => setConsoleOpen(false)} />, document.body)}
-    {consoleOpen && !isLxc && createPortal(<VncDialog resource={resource} onClose={() => setConsoleOpen(false)} />, document.body)}
+    {launcher.consoleOpen && isLxc && createPortal(<TerminalDialog resource={resource} onClose={launcher.closeConsole} />, document.body)}
+    {launcher.consoleOpen && !isLxc && createPortal(<VncDialog resource={resource} onClose={launcher.closeConsole} />, document.body)}
   </>;
 }
 
@@ -518,7 +609,7 @@ function EnvironmentGroupRows({ group, onUpdated, onEnded }) {
     .filter((machine) => machine.resource?.vmid && machine.resource.can_control !== false)
     .map((machine) => machine.resource.vmid);
   const runningCount = group.machines.filter((machine) => machine.status === "running").length;
-  /* 窄版收欄時這幾樣改畫在名稱欄（環境、來源、節點）與狀態欄（執行中台數、時限），兩處共用同一份 */
+  /* 窄版收欄時這幾樣改畫在名稱欄（環境、來源）與狀態欄（執行中台數、時限），兩處共用同一份 */
   const runningLabel = t("EnvironmentGroupRows.runningCount", { running: runningCount, total: group.machines.length });
   const envLabel = group.kind === "course" ? t("EnvironmentGroupRows.courseEnv") : t("EnvironmentGroupRows.quickPracticeEnv");
   const kindBadge = <MachineKindBadge kind={group.kind === "quick_practice" ? "quick_practice" : "teaching_class"} classRelation={group.classRelation} teachingClassName={group.title} />;
@@ -573,7 +664,7 @@ function EnvironmentGroupRows({ group, onUpdated, onEnded }) {
       <td className={styles.td}>
         <div className={styles.nameCell}>
           <button type="button" className={styles.environmentToggle} aria-expanded={expanded} aria-label={t("EnvironmentGroupRows.toggleAria", { name: group.title })} onClick={toggleExpanded}><MIcon name={expanded ? "expand_more" : "chevron_right"} size={20} /></button>
-          <div><NameLine badge={fit.isFolded("kind") && kindBadge}><strong>{group.title}</strong></NameLine><small>{joinMeta(t("EnvironmentGroupRows.machineCount", { count: group.machines.length }), fit.isFolded("env") && envLabel, fit.isFolded("node") && group.nodeLabel)}</small>
+          <div><NameLine badge={fit.isFolded("kind") && kindBadge}><strong>{group.title}</strong></NameLine><small>{joinMeta(t("EnvironmentGroupRows.machineCount", { count: group.machines.length }), fit.isFolded("env") && envLabel)}</small>
             {group.publicationPending && <small className={styles.publicationPending}><MIcon name="schedule" size={12} />{t("EnvironmentGroupRows.publicationPending")}</small>}</div>
         </div>
       </td>
@@ -584,7 +675,6 @@ function EnvironmentGroupRows({ group, onUpdated, onEnded }) {
         {fit.isFolded("expiry") && group.timingLabel && <FoldedLine><strong className={styles.environmentTiming}>{group.timingLabel}</strong></FoldedLine>}</td>
       {!fit.isFolded("ip") && <td className={styles.td}><span className={styles.muted}>{runningLabel}</span></td>}
       {!fit.isFolded("expiry") && <td className={styles.td}><strong className={styles.environmentTiming}>{group.timingLabel}</strong></td>}
-      {!fit.isFolded("node") && <td className={styles.td}>{group.nodeLabel}</td>}
       <td className={styles.td}><div className={styles.rowActions}>
         {(groupAction || ending) && <MIcon name="hourglass_empty" size={16} spin />}
         {(controllableVmids.length > 0 || canEnd) && <div className={styles.menuWrap}>
@@ -612,7 +702,7 @@ function EnvironmentGroupRows({ group, onUpdated, onEnded }) {
 }
 
 /* ── 機器列的儲存格（ResourceRow 的 rowState 帶狀態與處理函式進來） ── */
-/* 窄版收欄時名稱欄多畫：節點接在第二行後面、環境另起一行、來源徽章放最下面 */
+/* 窄版收欄時名稱欄多畫：環境另起一行、來源徽章接在名稱後面 */
 function ResourceNameCell({ rowState }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
@@ -627,7 +717,7 @@ function ResourceNameCell({ rowState }) {
         <NameLine badge={fit.isFolded("kind") && <ResourceKindCell rowState={rowState} />}>
           <strong data-guide="resource-open-detail">{resource.name}</strong>
         </NameLine>
-        <small>{joinMeta(typeLabel, fit.isFolded("node") && resource.node)}</small>
+        <small>{typeLabel}</small>
         {fit.isFolded("env") && <small>{joinMeta(resource.environment_type || "Custom", resource.os_info)}</small>}
       </div>
     </div>
@@ -696,23 +786,17 @@ function ResourceExpiryCell({ rowState, compact = false }) {
     : <span className={styles.cardPeriodUnlimited}>{t("ResourceRow.unlimited")}</span>;
 }
 
-function ResourceNodeCell({ rowState }) {
-  return rowState.resource.node ?? "—";
-}
-
 /* 選單開關與操作中狀態在 ResourceRow；⋮ 鈕與選單都畫在這一格，錨點 ref 就放這裡 */
 function ResourceActionsCell({ rowState }) {
   const { t } = useTranslation("personal");
   const menuBtnRef = useRef(null);
   const {
     resource, isLive, isLxc, isFailedPlaceholder, isStartFailure, actionLoading, failedAction,
-    menuOpen, menuClosing, onToggleMenu, onCloseMenu, onOpenConsole, onControl, onDeleteClick,
+    menuOpen, menuClosing, onToggleMenu, onCloseMenu, launching, onLaunch, onControl, onDeleteClick,
     onConvertTemplate, onRebuild, onDiscardClick,
   } = rowState;
   return isLive ? <div className={styles.rowActions}>
-    <button type="button" className={styles.terminalBtn} disabled={resource.status !== "running" || Boolean(resource.start_blocked_reason)} title={resource.start_blocked_reason === "window_ended" ? t("ResourceRow.windowEnded") : resource.status === "starting" ? t("ResourceRow.consoleBootingTitle") : undefined} onClick={onOpenConsole} data-guide="resource-console">
-      <MIcon name={isLxc ? "terminal" : "desktop_windows"} size={14} />{isLxc ? t("ResourceRow.terminal") : t("ResourceRow.console")}
-    </button>
+    <LaunchButton resource={resource} isLxc={isLxc} busy={Boolean(actionLoading)} launching={launching} onLaunch={onLaunch} />
     {actionLoading && <MIcon name="hourglass_empty" size={16} spin />}
     <div className={styles.menuWrap}>
       {menuOpen && <PowerMenu resource={resource} actionLoading={actionLoading} onControl={onControl} onDeleteClick={onDeleteClick} onConvertTemplate={onConvertTemplate} onClose={onCloseMenu} anchorRef={menuBtnRef} closing={menuClosing} />}
@@ -753,7 +837,7 @@ function GuideDemoNameCell({ row }) {
       <span className={styles.nameIcon}><MIcon name="terminal" size={18} /></span>
       <div>
         <button type="button" className={styles.nameLink} onClick={() => navigate("/my-resources/demo")} data-guide="resource-open-detail">{demo.name}</button>
-        <small>{joinMeta(t("ResourcesPage.guideDemoMachineType"), fit.isFolded("node") && demo.node)}</small>
+        <small>{t("ResourcesPage.guideDemoMachineType")}</small>
         {fit.isFolded("env") && <small>{joinMeta(demo.os, demo.stack)}</small>}
       </div>
     </div>
@@ -782,7 +866,7 @@ function GuideDemoActionsCell({ rowState }) {
   return (
     <div className={styles.rowActions}>
       <button type="button" className={styles.terminalBtn} data-guide="resource-console">
-        <MIcon name="terminal" size={14} />{t("ResourceRow.terminal")}
+        <MIcon name="terminal" size={14} />{t("ResourceRow.launchEnter")}
       </button>
       <div className={styles.menuWrap}>
         <button type="button" className={`${styles.menuBtn} ${menuOpen ? styles.menuBtnActive : ""}`} onClick={onToggleMenu} data-guide="resource-more-actions" title={t("ResourceRow.moreActions")} aria-label={t("ResourceRow.moreActions")}>
@@ -813,7 +897,6 @@ const RESOURCE_COLUMN_SPECS = [
   { id: "status", labelKey: "ResourcesPage.colStatus" },
   { id: "ip", labelKey: "ResourcesPage.colIp" },
   { id: "expiry", labelKey: "ResourcesPage.colExpiry" },
-  { id: "node", labelKey: "ResourcesPage.colNode" },
   { id: "actions", labelKey: "ResourcesPage.colActions" },
 ];
 
@@ -838,7 +921,6 @@ const RESOURCE_COLUMNS = buildResourceColumns({
   status: ResourceStatusCell,
   ip: ResourceIpCell,
   expiry: ResourceExpiryCell,
-  node: ResourceNodeCell,
   actions: ResourceActionsCell,
 });
 
@@ -849,12 +931,11 @@ const GUIDE_DEMO_COLUMNS = buildResourceColumns({
   status: GuideDemoStatusCell,
   ip: ({ row }) => <span className={styles.mono}>{row.original.ip}</span>,
   expiry: ({ row }) => row.original.expiry,
-  node: ({ row }) => row.original.node,
   actions: GuideDemoActionsCell,
 });
 
 const GUIDE_DEMO_ROWS = Object.freeze([
-  { name: "demo-web-01", os: "Ubuntu 24.04", stack: "Docker / Nginx", ip: "10.20.0.24", expiry: "2026/12/31", node: "pve-01" },
+  { name: "demo-web-01", os: "Ubuntu 24.04", stack: "Docker / Nginx", ip: "10.20.0.24", expiry: "2026/12/31" },
 ]);
 
 const getResourceRowId = (resource, index) => resourceRowKey(resource, index);
@@ -907,6 +988,7 @@ export default function ResourcesPage() {
   const { t } = useTranslation("personal");
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { user } = useAuth();
   const [guideDemo, setGuideDemo] = useState(false);
   const [wireGuardOpen, setWireGuardOpen] = useState(false);
   const wireGuardDialog = useDialogPresence(wireGuardOpen);
@@ -997,16 +1079,31 @@ export default function ResourcesPage() {
     <div className={styles.page}>
       <PageHeader title={t("ResourcesPage.title")}>
         <div className={styles.pageActions}>
-          {desktopDownloads.map((download) => (
-            <a
-              key={download.platform}
-              className={styles.btnSecondary}
-              href={download.url}
-            >
-              <MIcon name="download" size={16} />
-              {t("ResourcesPage.downloadDesktopClient")} ({download.label})
-            </a>
-          ))}
+          {desktopDownloads.map((download) => {
+            const link = (
+              <a
+                key={download.platform}
+                className={styles.btnSecondary}
+                href={download.url}
+              >
+                <MIcon name="download" size={16} />
+                {t("ResourcesPage.downloadDesktopClient")} ({download.label})
+              </a>
+            );
+            /* 頁首這顆鈕很少人注意到：偵測到 Windows 桌機時，在它下方多一張不加遮罩的提示卡指向它；
+               偵測不出系統（手機、平板）時兩顆鈕都會列出，但不該叫這些裝置去裝 Windows 版。
+               導覽進行中與載入中先不出現，免得跟導覽的聚光燈搶 */
+            return detectedDesktopPlatform === "windows" ? (
+              <DesktopClientPrompt
+                key={download.platform}
+                enabled={!loading && !guideDemo}
+                userId={user?.id}
+                downloadUrl={download.url}
+              >
+                {link}
+              </DesktopClientPrompt>
+            ) : link;
+          })}
           {/* 不裝連線 App 的另一條路：下載設定檔匯入自己的 WireGuard */}
           <button type="button" className={styles.btnSecondary} onClick={() => setWireGuardOpen(true)}>
             <MIcon name="vpn_key" size={16} />

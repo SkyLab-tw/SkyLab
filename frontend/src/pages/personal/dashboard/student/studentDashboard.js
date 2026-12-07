@@ -1,10 +1,9 @@
-import { ResourcesService } from "../../../../services/resources";
 import i18n from "../../../../i18n";
 import { formatMonthDay, formatTime } from "../../../../utils/formatDate";
 import { compareMeetings, currentMeeting } from "../../../../utils/classSchedule";
 import { taipeiClock, taipeiDateKey } from "../taipeiDate";
 
-/* 學生課程頁（與首頁的開機流程）共用的純邏輯；不含任何畫面，方便單獨測試。 */
+/* 學生課程頁與首頁共用的純邏輯；不含任何畫面，方便單獨測試。開機並等開完的流程在 services/machineLaunch。 */
 
 const defaultT = (key) => i18n.t(key, { ns: "personal" });
 
@@ -101,18 +100,4 @@ export function practiceMachineActionLabel(machine, openingMachineId = null, t =
   if (openingMachineId === machine.vmid || machine.status === "starting") return t("studentDashboard.actionStarting");
   if (machine.status === "running") return t("studentDashboard.actionEnter");
   return t("studentDashboard.actionStartAndEnter");
-}
-
-/** 送出開機後輪詢資源狀態，直到 running 或次數用盡（約 90 秒）。
-    後端在開機 task 跑完前回報 starting；GPU 直通機開機可達 40 秒以上。 */
-export async function waitForPracticeMachine(vmid, attempts = 45) {
-  let resource = null;
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    resource = await ResourcesService.get(vmid);
-    if (resource.status === "running") return resource;
-    if (attempt < attempts - 1) {
-      await new Promise((resolve) => window.setTimeout(resolve, 2000));
-    }
-  }
-  return resource;
 }

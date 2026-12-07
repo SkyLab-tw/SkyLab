@@ -1,0 +1,93 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { withQueryClient } from "../../../queries/testing";
+
+/* 頁首下載鈕的提示卡只給偵測到的 Windows 桌機；偵測不出系統（手機、平板）時兩顆鈕都列出，但不跳卡 */
+
+const mocks = vi.hoisted(() => ({
+  platform: null,
+  list: vi.fn(),
+  listMySessions: vi.fn(),
+  listRequests: vi.fn(),
+  t: (key) => key,
+}));
+
+vi.mock("../../../services/desktopClient", () => ({
+  getDesktopClientPlatform: () => mocks.platform,
+  getDesktopClientDownloadUrl: (platform) => `https://example.test/${platform}`,
+}));
+vi.mock("../../../services/resources", () => ({
+  ResourcesService: { list: mocks.list, get: vi.fn(), start: vi.fn() },
+}));
+vi.mock("../../../services/quickPractice", () => ({ QuickPracticeService: { listMySessions: mocks.listMySessions } }));
+vi.mock("../../../services/vmRequests", () => ({ VmRequestsService: { list: mocks.listRequests } }));
+vi.mock("react-router-dom", () => ({ useNavigate: () => vi.fn() }));
+vi.mock("react-i18next", async (importOriginal) => ({
+  ...await importOriginal(),
+  useTranslation: () => ({ t: mocks.t }),
+}));
+vi.mock("../../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { id: "u1", role: "student" } }) }));
+vi.mock("../../../hooks/useToast", () => ({ useToast: () => ({ success: vi.fn(), error: vi.fn(), info: vi.fn() }) }));
+vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => vi.fn() }));
+vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: ({ children }) => <header>{children}</header> }));
+vi.mock("../../../components/QuotaUsageBar/QuotaUsageBar", () => ({ default: () => null }));
+vi.mock("../../../components/MachineKindBadge/MachineKindBadge", () => ({ default: () => null }));
+vi.mock("./DesktopClientPrompt", () => ({
+  default: ({ children }) => <span data-testid="desktop-prompt">{children}</span>,
+}));
+
+let root;
+let host;
+
+/* desktopDownloads 在模組載入時就依平台算好，每個情境重新載入一次頁面模組 */
+async function renderPage(platform) {
+  mocks.platform = platform;
+  vi.resetModules();
+  const { default: ResourcesPage } = await import("./ResourcesPage");
+  await act(async () => { root.render(withQueryClient(<ResourcesPage />)); });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+function downloadLinks() {
+  return [...host.querySelectorAll("header a")].map((link) => link.getAttribute("href"));
+}
+
+beforeEach(() => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  mocks.list.mockResolvedValue([]);
+  mocks.listMySessions.mockResolvedValue([]);
+  mocks.listRequests.mockResolvedValue({ data: [] });
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+});
+
+describe("ResourcesPage 連線 App 提示卡", () => {
+  test("偵測到 Windows：只列 Windows 下載鈕，並包上提示卡", async () => {
+    await renderPage("windows");
+    expect(downloadLinks()).toEqual(["https://example.test/windows"]);
+    expect(host.querySelector('[data-testid="desktop-prompt"] a')?.getAttribute("href")).toBe("https://example.test/windows");
+  });
+
+  test("偵測不出系統（手機、平板）：兩顆下載鈕都列出，但不跳提示卡", async () => {
+    await renderPage(null);
+    expect(downloadLinks()).toEqual(["https://example.test/windows", "https://example.test/macos"]);
+    expect(host.querySelector('[data-testid="desktop-prompt"]')).toBeNull();
+  });
+
+  test("macOS：只列 macOS 下載鈕，不跳提示卡", async () => {
+    await renderPage("macos");
+    expect(downloadLinks()).toEqual(["https://example.test/macos"]);
+    expect(host.querySelector('[data-testid="desktop-prompt"]')).toBeNull();
+  });
+});

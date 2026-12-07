@@ -1,0 +1,122 @@
+@use "../../../assets/styles/variables" as *;
+@use "../../../assets/styles/mixins" as *;
+
+/* 錨點：包住頁首的下載鈕，卡片以它定位 */
+.anchor {
+  position: relative;
+  display: inline-flex;
+}
+
+/* 不加遮罩的提示卡：跟動作選單同一套玻璃浮層，箭頭對準下載鈕中心 */
+.card {
+  @include popover-glass;
+  position: absolute;
+  top: calc(100% + 12px);
+  z-index: 150;
+  width: min(340px, calc(100vw - 32px));
+  padding: $spacing-16;
+  border-radius: $radius-12;
+  color: var(--color-text-primary);
+  text-align: start;
+  white-space: normal;
+  animation: promptIn 0.22s ease both;
+
+  /* 箭頭：與卡片同底同框的小方塊，只露出上半 */
+  &::before {
+    content: "";
+    position: absolute;
+    top: -6px;
+    width: 10px;
+    height: 10px;
+    border-top: 1px solid var(--color-surface-glass-border);
+    border-left: 1px solid var(--color-surface-glass-border);
+    background: inherit;
+    transform: rotate(45deg);
+  }
+}
+
+.alignEnd {
+  right: 0;
+  &::before { right: calc(var(--prompt-arrow) - 6px); }
+}
+
+.alignStart {
+  left: 0;
+  &::before { left: calc(var(--prompt-arrow) - 6px); }
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: $radius-8;
+  background: color-mix(in srgb, var(--color-primary) 12%, transparent);
+  color: var(--color-primary);
+}
+
+.title {
+  margin: 0;
+  font-size: $font-size-16;
+  font-weight: $font-weight-700;
+  line-height: 1.4;
+}
+
+/* 不裝的代價：危險色圖示＋粗體主文字色，比說明顯眼 */
+.warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 12px 0 0;
+  color: var(--color-text-primary);
+  font-size: $font-size-14;
+  line-height: 1.6;
+
+  > :first-child {
+    flex-shrink: 0;
+    margin-top: 2px; // 18px 圖示對齊 22.4px 行高的第一行
+    color: var(--color-danger);
+  }
+
+  strong { font-weight: $font-weight-700; }
+}
+
+.desc {
+  margin: 4px 0 0;
+  color: var(--color-text-secondary);
+  font-size: $font-size-14;
+  line-height: 1.6;
+}
+
+.actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: $spacing-8;
+  margin-top: $spacing-16;
+}
+
+.later {
+  @include btn-ghost;
+}
+
+.download {
+  @include btn-primary;
+  text-decoration: none;
+}
+
+@keyframes promptIn {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .card { animation: none; }
+}

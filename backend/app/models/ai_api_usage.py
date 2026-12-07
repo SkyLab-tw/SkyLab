@@ -56,7 +56,7 @@ class AIAPIUsage(SQLModel, table=True):
         default=None, foreign_key="ai_api_credentials.id", index=True
     )
     model_name: str = Field(max_length=255)
-    # api_key：chat_completion / completion / response；platform：chat / recommend /
+    # api_key：chat_completion / completion / response / embedding；platform：chat / recommend /
     # ai_assistant / pve_chat / teacher_judge_chat …（舊紀錄另有 ai_nav / ai_help）
     call_type: str = Field(max_length=50)
     preset: str | None = Field(default=None, max_length=50)  # 範本推薦的 persona

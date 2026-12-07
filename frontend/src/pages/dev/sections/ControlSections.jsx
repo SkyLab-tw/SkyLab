@@ -166,7 +166,7 @@ export function FormsSection() {
               <PasswordRules password={password} />
             </label>
             <label className={styles.field}>
-              <span>數字（NumberInput：離開欄位才夾 1–64）</span>
+              <span>數字（NumberInput：範圍內即時更新，超出 1–64 離開欄位才夾）</span>
               <NumberInput value={cores} min={1} max={64} step={1} onCommit={setCores} aria-label="CPU 核心數" />
               <span className={styles.hint}>目前定稿值：{cores}</span>
             </label>

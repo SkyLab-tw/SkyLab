@@ -12,7 +12,7 @@ import TerminalDialog from "../../resources/TerminalDialog";
 import VncDialog from "../../resources/VncDialog";
 import { useQueryView } from "../../../../hooks/useQueryLoadState";
 import { CoursesService } from "../../../../services/courses";
-import { ResourcesService } from "../../../../services/resources";
+import { ensureMachineRunning } from "../../../../services/machineLaunch";
 import {
   courseKeys,
   useAiAssignmentsQuery,
@@ -31,7 +31,6 @@ import {
   pickCurrentCourse,
   pickCurrentWeek,
   practiceMachineActionLabel,
-  waitForPracticeMachine,
 } from "./studentDashboard";
 import StatusBadge from "../../../../components/StatusBadge/StatusBadge";
 import styles from "./StudentCoursePage.module.scss";
@@ -226,18 +225,18 @@ export default function StudentCoursePage() {
     const toastId = `start-class-machine-${machine.vmid}`;
     setOpeningMachineId(machine.vmid);
     try {
-      let resource = await ResourcesService.get(machine.vmid);
-      if (resource.status !== "running") {
-        toast.info(t("StudentCoursePage.startingMachine"), { id: toastId });
-        /* 已在開機中就不重送開機，只等它開完 */
-        if (resource.status !== "starting") await ResourcesService.start(resource.vmid);
-        resource = await waitForPracticeMachine(resource.vmid);
-        if (resource?.status !== "running") {
-          toast.info(t("StudentCoursePage.machineStillStarting"), { id: toastId });
-          return;
-        }
-        toast.success(t("StudentCoursePage.machineStarted"), { id: toastId });
+      let booted = false;
+      const resource = await ensureMachineRunning(machine.vmid, {
+        onStarting: () => {
+          booted = true;
+          toast.info(t("StudentCoursePage.startingMachine"), { id: toastId });
+        },
+      });
+      if (resource?.status !== "running") {
+        toast.info(t("StudentCoursePage.machineStillStarting"), { id: toastId });
+        return;
       }
+      if (booted) toast.success(t("StudentCoursePage.machineStarted"), { id: toastId });
       /* 開好的狀態寫回共用的機器清單快取，以快取當下那一列為底合併（開機可能等了快一分半） */
       const current = (queryClient.getQueryData(resourceKeys.mine)?.resources ?? [])
         .find((item) => Number(item.vmid) === Number(resource.vmid));

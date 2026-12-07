@@ -339,23 +339,28 @@
   color: var(--color-text-muted);
 }
 
-/* ── Terminal / Console button ── */
+/* ── 操作欄主鈕（進入機器／啟動並進入／正在啟動…）──
+   共用 btn-secondary，高度壓到 32px 對齊旁邊的 ⋮（btn-icon-secondary）；
+   字級 13、左右內距 10 是為了讓中文「啟動並進入」在 186px 的操作欄排得下一行 */
 .terminalBtn {
-  display: inline-flex;
-  align-items: center;
+  @include btn-secondary;
+  min-height: 32px;
+  padding: 4px 10px;
   gap: 5px;
-  padding: 5px 10px;
-  border-radius: $radius-8;
   font-size: 13px;
-  font-weight: $font-weight-500;
-  cursor: pointer;
-  border: 1px solid var(--color-border);
-  background: var(--color-surface);
-  color: var(--color-text);
-  transition: background $transition-base;
+}
 
-  &:hover:not(:disabled) { background: var(--color-hover); }
-  &:disabled { opacity: 0.4; cursor: not-allowed; color: var(--color-text-muted); }
+/* 中文放得下一行；日文、英文在最窄的欄寬放不下時讓按鈕縮、文字折兩行，
+   不撐寬整欄（撐寬會讓 1440 開 AI 助手時整張表橫捲、操作欄被捲出畫面） */
+.rowActions > .terminalBtn {
+  flex-shrink: 1;
+  min-width: 0;
+  white-space: normal;
+  text-align: start;
+}
+
+.launchLabel {
+  line-height: 1.25;
 }
 
 /* ── ⋮ Menu ──

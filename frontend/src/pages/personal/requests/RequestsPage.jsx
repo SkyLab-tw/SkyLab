@@ -32,6 +32,7 @@ import PageHeader from "../../../components/PageHeader/PageHeader";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { formatDate, formatDateTime } from "../../../utils/formatDate";
 import { canTeachUser, isAdminUser } from "../../../utils/roles";
+import { isRowBackgroundClick } from "../resources/resourceRows";
 
 /* ── Constants ── */
 const STATUS_MAP = {
@@ -243,6 +244,161 @@ function ErrorLogModal({ req, closing, onClose }) {
   );
 }
 
+/* ── 申請詳情對話框 ──
+   表格欄寬有限：申請原因、退件備註、等待資源說明只看得到一行或只掛在 tooltip，窄版還會收欄。
+   點一列（或名稱）開對話框把整筆申請攤開；按鈕列的撤銷、重試、套用仍留在表格上，詳情只負責看 */
+function DetailField({ label, children }) {
+  return (
+    <div className={styles.detailField}>
+      <dt>{label}</dt>
+      <dd>{children}</dd>
+    </div>
+  );
+}
+
+/* 自由文字（申請原因、審核備註）：保留換行，白底細框 */
+function DetailText({ label, children }) {
+  return (
+    <section className={styles.detailSection}>
+      <h3 className={styles.detailLabel}>{label}</h3>
+      <p className={styles.detailText}>{children}</p>
+    </section>
+  );
+}
+
+function DetailNotice({ icon, tone = "danger", children }) {
+  return (
+    <p className={`${styles.detailNotice} ${styles[`detailNotice_${tone}`]}`}>
+      <MIcon name={icon} size={16} />
+      <span>{children}</span>
+    </p>
+  );
+}
+
+/* 預約期間單行寫完整（對話框夠寬，不用像表格拆兩行） */
+function periodText(req) {
+  const start = formatDateTime(req.start_at, null);
+  const end = formatDateTime(req.end_at, null);
+  return end ? `${start} ~ ${end}` : start;
+}
+
+function RequestDetailDialog({ req, showVmid, closing, onClose }) {
+  const { t } = useTranslation("personal");
+  const type = RESOURCE_TYPE_MAP[req.resource_type] ?? { label: req.resource_type, icon: "computer" };
+  /* 機器刪除／轉範本時系統寫入的標記不是審核人留言 */
+  const reviewNote = req.review_comment && !CONSUMED_REQUEST_MARKERS.includes(req.review_comment)
+    ? req.review_comment
+    : null;
+  return (
+    <Modal
+      size="md"
+      closeButton
+      closing={closing}
+      onClose={onClose}
+      icon={<MIcon name={type.icon} size={20} />}
+      title={req.hostname}
+    >
+      <div className={styles.detailBody}>
+        <div className={styles.detailStatus}>
+          <StatusBadge req={req} />
+        </div>
+        {isWaitingForResources(req) && (
+          <DetailNotice icon="hourglass_empty" tone="pending">{req.resource_warning}</DetailNotice>
+        )}
+        {isProvisionedButFailed(req) && (
+          <DetailNotice icon="error_outline">{t("RequestRow.machineFailNote")}</DetailNotice>
+        )}
+        <dl className={styles.detailGrid}>
+          <DetailField label={t("RequestDetail.type")}>
+            {t(type.labelKey ?? type.label)}
+            {showVmid && req.vmid != null && t("RequestRow.numberSuffix", { vmid: req.vmid })}
+          </DetailField>
+          <DetailField label={t("RequestsPage.colOs")}>{getOsDisplay(req) ?? "—"}</DetailField>
+          <DetailField label={t("RequestsPage.fieldAccount")}>{req.username ?? "—"}</DetailField>
+          <DetailField label={t("RequestsPage.colSpec")}>{getSpecDisplay(req, t)}</DetailField>
+          {req.gpu_mapping_id && (
+            <DetailField label={t("RequestsPage.colGpu")}>{req.gpu_mapping_id}</DetailField>
+          )}
+          <DetailField label={t("RequestsPage.colRequestedAt")}>{formatDateTime(req.created_at)}</DetailField>
+          {req.reviewed_at && (
+            <DetailField label={t("RequestDetail.reviewedAt")}>{formatDateTime(req.reviewed_at)}</DetailField>
+          )}
+          {hasPeriod(req) && (
+            <DetailField label={t("RequestsPage.colPeriod")}>{periodText(req)}</DetailField>
+          )}
+        </dl>
+        <DetailText label={t("RequestsPage.colReason")}>{req.reason || "—"}</DetailText>
+        {reviewNote && <DetailText label={t("RequestDetail.reviewComment")}>{reviewNote}</DetailText>}
+      </div>
+    </Modal>
+  );
+}
+
+function SpecRequestDetailDialog({ req, showVmid, closing, onClose }) {
+  const { t } = useTranslation("personal");
+  const machineName = req.resource_name || t("SpecRequestRow.machineFallback", { vmid: req.vmid });
+  const display = specRequestDisplayStatus(req);
+  const deletedByMachine = CONSUMED_REQUEST_MARKERS.includes(req.review_comment);
+  const reviewNote =
+    !deletedByMachine && req.review_comment && !SPEC_CANCEL_MARKERS.includes(req.review_comment)
+      ? req.review_comment
+      : null;
+  return (
+    <Modal
+      size="md"
+      closeButton
+      closing={closing}
+      onClose={onClose}
+      icon={<MIcon name="tune" size={20} />}
+      title={machineName}
+    >
+      <div className={styles.detailBody}>
+        <div className={styles.detailStatus}>
+          <span className={`${styles.badge} ${styles[`badge_${display.color}`]}`}>
+            {display.labelKey ? t(display.labelKey) : display.key}
+          </span>
+        </div>
+        {deletedByMachine && <DetailNotice icon="info" tone="muted">{t("SpecRequestRow.deletedNote")}</DetailNotice>}
+        {req.apply_error && (
+          <DetailNotice icon={req.applied_at ? "warning" : "error_outline"}>{req.apply_error}</DetailNotice>
+        )}
+        <dl className={styles.detailGrid}>
+          <DetailField label={t("RequestDetail.type")}>
+            {t("SpecRequestRow.kindLabel")}
+            {showVmid && t("RequestRow.numberSuffix", { vmid: req.vmid })}
+          </DetailField>
+          <DetailField label={t("RequestsPage.specColChange")}>{specRequestChangeLabel(req, t)}</DetailField>
+          <DetailField label={t("RequestsPage.colRequestedAt")}>{formatDateTime(req.created_at)}</DetailField>
+          {req.reviewed_at && (
+            <DetailField label={t("RequestDetail.reviewedAt")}>{formatDateTime(req.reviewed_at)}</DetailField>
+          )}
+          {req.applied_at && (
+            <DetailField label={t("RequestsPage.specColAppliedAt")}>{formatDateTime(req.applied_at)}</DetailField>
+          )}
+        </dl>
+        <DetailText label={t("RequestsPage.colReason")}>{req.reason || "—"}</DetailText>
+        {reviewNote && <DetailText label={t("RequestDetail.reviewComment")}>{reviewNote}</DetailText>}
+      </div>
+    </Modal>
+  );
+}
+
+/* 名稱做成按鈕：鍵盤也能開詳情（整列的點擊只有滑鼠） */
+function DetailNameButton({ name, onOpenDetail }) {
+  const { t } = useTranslation("personal");
+  return (
+    <button
+      type="button"
+      className={styles.nameButton}
+      title={t("RequestDetail.open", { name })}
+      aria-haspopup="dialog"
+      onClick={onOpenDetail}
+    >
+      {name}
+    </button>
+  );
+}
+
 /* ── 兩張表共用的儲存格／表頭（cell 從 rowState.req 取申請單，列資料換了才會跟著重繪） ── */
 function RequestHeader({ column }) {
   const { t } = useTranslation("personal");
@@ -267,7 +423,7 @@ function RequestCreatedCell({ rowState }) {
 function RequestResourceCell({ rowState }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
-  const { req, showVmid } = rowState;
+  const { req, showVmid, onOpenDetail } = rowState;
   const type = RESOURCE_TYPE_MAP[req.resource_type] ?? { label: req.resource_type, icon: "computer" };
   const machineLine = joinMeta(
     fit.isFolded("os") && getOsDisplay(req),
@@ -280,7 +436,7 @@ function RequestResourceCell({ rowState }) {
         <MIcon name={type.icon} size={18} />
       </div>
       <div className={styles.nameMeta}>
-        <span className={styles.namePrimary} title={req.hostname}>{req.hostname}</span>
+        <DetailNameButton name={req.hostname} onOpenDetail={onOpenDetail} />
         <span className={styles.nameSub}>
           {t(type.labelKey ?? type.label)}
           {showVmid && req.vmid != null && t("RequestRow.numberSuffix", { vmid: req.vmid })}
@@ -430,7 +586,7 @@ function RequestActionsCell({ rowState }) {
 function SpecMachineCell({ rowState }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
-  const { req, showVmid } = rowState;
+  const { req, showVmid, onOpenDetail } = rowState;
   const machineName = req.resource_name || t("SpecRequestRow.machineFallback", { vmid: req.vmid });
   return (
     <div className={styles.nameCell}>
@@ -438,7 +594,7 @@ function SpecMachineCell({ rowState }) {
         <MIcon name="tune" size={18} />
       </div>
       <div className={styles.nameMeta}>
-        <span className={styles.namePrimary} title={machineName}>{machineName}</span>
+        <DetailNameButton name={machineName} onOpenDetail={onOpenDetail} />
         <span className={styles.nameSub}>
           {t("SpecRequestRow.kindLabel")}
           {showVmid && t("RequestRow.numberSuffix", { vmid: req.vmid })}
@@ -593,6 +749,8 @@ function RequestRow({ row, req, onUpdated }) {
   const [retrying, setRetrying]           = useState(false);
   const [logOpen, setLogOpen]             = useState(false);
   const logPresence = useDialogPresence(logOpen);
+  const [detailOpen, setDetailOpen]       = useState(false);
+  const detailPresence = useDialogPresence(detailOpen);
 
   const showFailureLog =
     isAdmin && (canRetry(req) || isProvisionedButFailed(req)) && req.provisioning_error;
@@ -632,7 +790,10 @@ function RequestRow({ row, req, onUpdated }) {
 
   return (
     <>
-      <tr className={styles.tr}>
+      <tr
+        className={`${styles.tr} ${styles.trClickable}`}
+        onClick={(event) => { if (isRowBackgroundClick(event)) setDetailOpen(true); }}
+      >
         <DataTableCells
           row={row}
           rowState={{
@@ -641,6 +802,7 @@ function RequestRow({ row, req, onUpdated }) {
             showFailureLog,
             cancelling,
             retrying,
+            onOpenDetail: () => setDetailOpen(true),
             onOpenLog: () => setLogOpen(true),
             onRetry: handleRetry,
             onCancel: handleCancel,
@@ -649,6 +811,14 @@ function RequestRow({ row, req, onUpdated }) {
         />
       </tr>
 
+      {detailPresence.open && (
+        <RequestDetailDialog
+          req={req}
+          showVmid={showVmid}
+          closing={detailPresence.closing}
+          onClose={() => setDetailOpen(false)}
+        />
+      )}
       {logPresence.open && <ErrorLogModal req={req} closing={logPresence.closing} onClose={() => setLogOpen(false)} />}
     </>
   );
@@ -663,6 +833,8 @@ function SpecRequestRow({ row, req, onUpdated }) {
   const showVmid = canTeachUser(user);
   const confirm = useConfirm();
   const [busy, setBusy]                   = useState(false);
+  const [detailOpen, setDetailOpen]       = useState(false);
+  const detailPresence = useDialogPresence(detailOpen);
 
   async function handleApply() {
     const ok = await confirm({
@@ -704,12 +876,33 @@ function SpecRequestRow({ row, req, onUpdated }) {
   }
 
   return (
-    <tr className={styles.tr}>
-      <DataTableCells
-        row={row}
-        rowState={{ req, showVmid, busy, onApply: handleApply, onCancel: handleCancel }}
-      />
-    </tr>
+    <>
+      <tr
+        className={`${styles.tr} ${styles.trClickable}`}
+        onClick={(event) => { if (isRowBackgroundClick(event)) setDetailOpen(true); }}
+      >
+        <DataTableCells
+          row={row}
+          rowState={{
+            req,
+            showVmid,
+            busy,
+            onOpenDetail: () => setDetailOpen(true),
+            onApply: handleApply,
+            onCancel: handleCancel,
+          }}
+        />
+      </tr>
+
+      {detailPresence.open && (
+        <SpecRequestDetailDialog
+          req={req}
+          showVmid={showVmid}
+          closing={detailPresence.closing}
+          onClose={() => setDetailOpen(false)}
+        />
+      )}
+    </>
   );
 }
 

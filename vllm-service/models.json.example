@@ -92,5 +92,23 @@
     "capabilities": {
       "chat": true
     }
+  },
+  {
+    "alias": "BIRC-Embedding",
+    "deployment": "remote",
+    "served_model_name": "BIRC-Embedding",
+    "api_base": "http://192.0.2.22:8105/v1",
+    "litellm": {
+      "rpm": 10
+    },
+    "capabilities": {
+      "encoding_format": "float",
+      "priority_scheduling": true
+    },
+    "model_info": {
+      "mode": "embedding",
+      "supported_endpoints": ["/v1/embeddings"],
+      "enforce_supported_endpoints": true
+    }
   }
 ]

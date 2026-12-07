@@ -195,8 +195,8 @@ Class machines cannot be shared or transferred. The new owner's quota must have 
 
 ### Use the machine's screen
 
-1. Open the **Screen** tab. A VM shows its remote desktop and a container its terminal: the same screen the **Console** / **Terminal** button on My Resources opens, placed in the page instead of a window.
-2. The bar above the screen shows the connection status and the screen's own buttons: **Ctrl+Alt+Del** and **Clipboard** for a VM, **Clear** and **Reset** for a terminal, and the fullscreen icon.
+1. Open the **Screen** tab. A VM shows its remote desktop and a container its terminal: the same screen the **Enter** button on My Resources opens, placed in the page instead of a window.
+2. The bar above the screen shows the connection status and the screen's own buttons: **Ctrl+Alt+Del** and **Paste text** for a VM, **Clear** and **Reset** for a terminal, and the fullscreen icon.
 3. Click inside the screen to give it the keyboard, then work as usual.
 4. When the machine cannot be used, the tab says why instead of connecting: it is not running, it is still starting, or it is outside its approved time window. The screen appears by itself once the machine is running.
 

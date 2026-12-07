@@ -277,7 +277,11 @@ async def test_proxy_relay_returns_model_error_before_relaying(
 
 @pytest.mark.parametrize(
     ("handler", "endpoint"),
-    [("completions", "completions"), ("responses", "responses")],
+    [
+        ("completions", "completions"),
+        ("responses", "responses"),
+        ("embeddings", "embeddings"),
+    ],
 )
 async def test_proxy_generation_endpoints_forward(
     monkeypatch: pytest.MonkeyPatch, handler: str, endpoint: str

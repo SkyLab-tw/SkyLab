@@ -6,6 +6,7 @@ import EmptyState from "../../../components/EmptyState/EmptyState";
 import PageHeader from "../../../components/PageHeader/PageHeader";
 import { RECENT_MACHINES_EVENT, readRecentMachines } from "../../../services/recentMachines";
 import QuickTemplateCards from "../quick-practice/QuickTemplateCards";
+import { resourceRowKey } from "../resources/resourceRows";
 import CourseTicket from "./CourseTicket";
 import MachineCard from "./MachineCard";
 import styles from "./HomeOverview.module.scss";
@@ -60,9 +61,10 @@ export default function HomeOverview({ courses, resources, resourcesError, cours
       <SectionHeading id="recent-machines-title" title={t("HomeOverview.recentMachines")} />
       {resourcesError ? <EmptyPanel icon="cloud_off" title={t("HomeOverview.resourcesFailed")} />
         : displayedMachines.length ? <div className={styles.machineGrid}>
-          {displayedMachines.map((machine) => <MachineCard key={machine.vmid} machine={machine}
+          {/* 開通中的佔位機器 vmid 是 null：key 改用申請單編號，關機比對也只認有 vmid 的機器 */}
+          {displayedMachines.map((machine, index) => <MachineCard key={resourceRowKey(machine, index)} machine={machine}
             openingMachineId={openingMachineId} onOpen={onOpenMachine}
-            onShutdown={onShutdownMachine} shuttingDown={shuttingDownId === machine.vmid}
+            onShutdown={onShutdownMachine} shuttingDown={machine.vmid > 0 && shuttingDownId === machine.vmid}
             onInfo={(target) => navigate(`/my-resources/${target.vmid}`)} />)}
         </div> : <EmptyPanel icon="computer" title={t("HomeOverview.noMachines")} />}
     </section>
