@@ -22,6 +22,7 @@ from app.models import (
     AIAPIRequest,
     AIAPIRequestStatus,
     AIAPIUsage,
+    QuotaConfig,
     User,
     UserRole,
     get_datetime_utc,
@@ -32,7 +33,6 @@ from scripts import ensure_ai_api_smoke_credential as smoke_script
 from scripts.ensure_ai_api_smoke_credential import (
     SMOKE_KEY_NAME,
     SMOKE_KEY_PURPOSE,
-    SMOKE_KEY_RATE_LIMIT,
     cleanup_ai_api_smoke_credentials,
     ensure_ai_api_smoke_credential,
 )
@@ -54,6 +54,7 @@ def isolated_session(monkeypatch: pytest.MonkeyPatch) -> Session:
         engine,
         tables=[
             User.__table__,
+            QuotaConfig.__table__,
             AIAPIRequest.__table__,
             AIAPICredential.__table__,
             AIAPIUsage.__table__,
@@ -125,8 +126,6 @@ def test_smoke_credential_is_temporary_and_replaced_for_each_deployment(
     assert len(requests) == 2
     assert len(credentials) == 2
     assert sum(item.revoked_at is None for item in credentials) == 1
-    assert requests[0].rate_limit == SMOKE_KEY_RATE_LIMIT
-    assert credentials[0].rate_limit == SMOKE_KEY_RATE_LIMIT
     assert all(request.duration == "1d" for request in requests)
     expires_at = credentials[0].expires_at
     assert expires_at is not None
@@ -258,32 +257,6 @@ def test_deleted_credential_is_hidden_but_first_call_can_finish_accounting(
     stored = isolated_session.get(AIAPICredential, credential_id)
     assert stored.revoked_at == revoked_at
     assert stored.deleted_at == revoked_at
-
-
-def test_auth_only_loads_legacy_ids_that_can_still_have_rate_limit_buckets(
-    isolated_session: Session, owner: User,
-) -> None:
-    key = ensure_ai_api_smoke_credential(isolated_session, owner=owner)
-    current = isolated_session.exec(select(AIAPICredential)).one()
-    current_id = current.id
-    recent = AIAPICredential(
-        user_id=owner.id, request_id=current.request_id, base_url=current.base_url,
-        api_key_encrypted="unused", api_key_prefix="recent-legacy", revoked_at=get_datetime_utc(),
-    )
-    recent_id = recent.id
-    isolated_session.add(recent)
-    for index in range(50):
-        isolated_session.add(AIAPICredential(
-            user_id=owner.id, request_id=current.request_id, base_url=current.base_url,
-            api_key_encrypted="unused", api_key_prefix=f"old-legacy-{index}",
-            revoked_at=get_datetime_utc() - timedelta(days=1),
-        ))
-    isolated_session.commit()
-    _, authenticated = get_current_user_by_ai_api_key(
-        session=isolated_session, authorization=f"Bearer {key}",
-    )
-    assert set(authenticated._rate_limit_legacy_ids) == {str(current_id), str(recent_id)}
-    assert "_rate_limit_legacy_ids" not in authenticated.model_dump()
 
 
 @pytest.mark.parametrize(

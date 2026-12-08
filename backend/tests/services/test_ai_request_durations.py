@@ -22,6 +22,7 @@ from app.models import (
     AIAPIRequest,
     AIAPIRequestStatus,
     AuditLog,
+    QuotaConfig,
     User,
     UserRole,
 )
@@ -38,6 +39,7 @@ def isolated_session(monkeypatch: pytest.MonkeyPatch) -> Generator[Session]:
         engine,
         tables=[
             User.__table__,
+            QuotaConfig.__table__,
             AIAPIRequest.__table__,
             AIAPICredential.__table__,
             AuditLog.__table__,

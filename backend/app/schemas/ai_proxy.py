@@ -76,13 +76,26 @@ class UsageRecordsPublic(BaseModel):
 
 
 # ===== 速率限制 =====
-class RateLimitStatusResponse(BaseModel):
-    """速率限制狀態"""
+class ModelLimitStatus(BaseModel):
+    """一個有設定每人上限的模型；limit 為 0 表示這個模型已下線。"""
 
-    limit_per_minute: int
-    current_usage: int
+    model: str
+    limit: int
+    current: int
     remaining: int
+
+
+class RateLimitStatusResponse(BaseModel):
+    """帳號額度狀態（同帳號所有金鑰共用）；管理員不受額度限制，額度欄位為 None。"""
+
+    limit_per_minute: int | None
+    current_usage: int
+    remaining: int | None
     reset_at: datetime
+    source: Literal["role_default", "user_override", "admin"]
+    model_limits: list[ModelLimitStatus] = []
+    max_in_progress: int | None = None
+    in_progress: int = 0
     disabled: bool = False  # 是否已禁用速率限制（Redis 未啟用時為 True）
     error: str | None = None  # Redis 錯誤訊息（如有）
 
@@ -95,5 +108,6 @@ __all__ = [
     "UsageRecordPublic",
     "UsageRecordsPublic",
     # Rate Limit
+    "ModelLimitStatus",
     "RateLimitStatusResponse",
 ]

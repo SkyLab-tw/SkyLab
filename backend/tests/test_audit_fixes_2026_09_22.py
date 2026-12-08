@@ -78,7 +78,13 @@ async def test_ai_proxy_quota_rejects_without_redis(
 ) -> None:
     _fatal(monkeypatch, rate_limiter, True)
     with pytest.raises(AppError):
-        await rate_limiter.check_rate_limit_sliding_window(None, "user-1", limit=20)
+        await rate_limiter.check_rate_limit_by_key(
+            None,
+            key=rate_limiter.ai_account_rate_limit_key("user-1"),
+            limit=20,
+            window_seconds=60,
+            scope=rate_limiter.AI_PROXY_SCOPE,
+        )
 
 
 @pytest.mark.asyncio

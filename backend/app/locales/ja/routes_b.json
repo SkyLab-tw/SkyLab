@@ -109,5 +109,7 @@
   "aiMonitoring.runtimeNotConfigured": "LiteLLM ランタイム監視が設定されていません。",
   "aiMonitoring.runtimeUnavailable": "LiteLLM ランタイムは現在利用できません。",
 
-  "aiProxy.rateLimitExceeded": "レート制限を超えました。制限：{window_seconds} 秒あたり {limit} 回のリクエスト。"
+  "aiProxy.rateLimitExceeded": "レート制限を超えました。制限：{window_seconds} 秒あたり {limit} 回のリクエスト。",
+  "aiProxy.modelRateLimitExceeded": "モデル {model} のユーザーごとのレート制限を超えました。制限：{window_seconds} 秒あたり {limit} 回のリクエスト。",
+  "aiProxy.inProgressExceeded": "待機中または処理中のリクエストが上限の {limit} 件に達しています。前のリクエストが完了してから送信してください。"
 }

@@ -21,7 +21,6 @@ from app.services.llm_gateway import ai_gateway_service
 
 SMOKE_KEY_NAME = "pve-deploy-smoke"
 SMOKE_KEY_PURPOSE = "Automated post-deployment public AI model smoke test."
-SMOKE_KEY_RATE_LIMIT = 100
 
 
 def _active_admin(session: Session) -> User:
@@ -82,9 +81,6 @@ def ensure_ai_api_smoke_credential(
     if request is None:
         raise RuntimeError("the smoke credential request was not saved")
 
-    request.rate_limit = SMOKE_KEY_RATE_LIMIT
-    session.add(request)
-    session.commit()
     ai_gateway_service.review_request(
         session=session,
         request_id=request.id,

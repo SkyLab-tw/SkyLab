@@ -28,9 +28,6 @@ class AIAPIEnvSettings(BaseSettings):
     litellm_runtime_base_url: str = "http://litellm:4000"
     litellm_runtime_api_key: str | None = None
 
-    ai_api_rate_limit_per_minute: int = 20
-    ai_api_rate_limit_window_seconds: int = 60
-
     ai_api_public_base_url: str = "http://localhost:5000"
 
     # 讀不到 LiteLLM 的 litellm.rpm 時，模型容量（每分鐘請求數）用這個值

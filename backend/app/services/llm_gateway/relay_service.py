@@ -89,6 +89,50 @@ AI_PROXY_MAX_ATTEMPTS = 8
 AI_PROXY_RETRY_AFTER_SECONDS = 5
 
 
+class InProgressLimitExceeded(Exception):
+    def __init__(self, limit: int, current: int) -> None:
+        super().__init__(limit, current)
+        self.limit = limit
+        self.current = current
+
+
+class InProgressCounter:
+    """每個帳號同時在排隊或處理中的生成請求數（程序內；後端只有一個程序）。
+
+    收下請求時 acquire，請求結束（含串流送完、斷線、被拒）時 release；
+    跨所有模型與金鑰合計。limit 為 None（管理員）只計數、不限制。
+    """
+
+    def __init__(self) -> None:
+        self._counts: dict[str, int] = {}
+
+    def count(self, key: str) -> int:
+        return self._counts.get(key, 0)
+
+    def acquire(self, key: str, limit: int | None) -> Callable[[], None]:
+        current = self._counts.get(key, 0)
+        if limit is not None and current >= limit:
+            raise InProgressLimitExceeded(limit, current)
+        self._counts[key] = current + 1
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            remaining = self._counts.get(key, 0) - 1
+            if remaining > 0:
+                self._counts[key] = remaining
+            else:
+                self._counts.pop(key, None)
+
+        return release
+
+
+in_progress = InProgressCounter()
+
+
 class AdmissionRejected(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -1043,6 +1087,8 @@ class RelayObservation:
     ticket: AdmissionTicket | None = None
     catalogue_ms: float = 0.0
     attempts: int = 0
+    # 帳號同時進行數的名額；請求結束時歸還（見 InProgressCounter）
+    release_in_progress: Callable[[], None] | None = None
     usage: dict[str, Any] = field(
         default_factory=lambda: {
             "input_tokens": 0,
@@ -1067,6 +1113,8 @@ class RelayObservation:
         if self.finished:
             return
         self.finished = True
+        if self.release_in_progress is not None:
+            self.release_in_progress()
         # Starlette 取消 scope 不能跳過 connection/slot 清理與最後一次入帳。
         with anyio.CancelScope(shield=True):
             try:
@@ -1457,6 +1505,7 @@ async def relay_generation(
     model_name: str,
     user: Any,
     credential: Any,
+    release_in_progress: Callable[[], None] | None = None,
 ) -> Response:
     observation = RelayObservation(
         user,
@@ -1467,6 +1516,7 @@ async def relay_generation(
         time.monotonic(),
         datetime.now(timezone.utc),
         payload.get("stream") is True,
+        release_in_progress=release_in_progress,
     )
     queue = _get_admission_queue()
     response_deadline = observation.started_at + AI_PROXY_REQUEST_TIMEOUT_SECONDS

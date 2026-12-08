@@ -19,6 +19,22 @@ from app.services.llm_gateway import relay_service
 
 
 @pytest.fixture(autouse=True)
+def _no_quota_settings_db(monkeypatch) -> None:
+    """額度設定快取不查 DB：quota_config 用內建預設、不設模型每人上限。"""
+    from app.services.resource import quota_service
+
+    async def none(_runner):
+        return None
+
+    monkeypatch.setattr(quota_service.ai_quota_config_cache, "get", none)
+    monkeypatch.setattr(quota_service.ai_model_limits_cache, "get", none)
+
+
+def _student(user_id: str = "user-1", override: int | None = None) -> SimpleNamespace:
+    return SimpleNamespace(id=user_id, role="student", ai_rpm_override=override)
+
+
+@pytest.fixture(autouse=True)
 def _mock_model_catalogue(monkeypatch) -> None:
     relay_service.start_relay_runtime()
     async def catalogue():
@@ -97,45 +113,42 @@ def test_model_is_forwarded_without_a_campus_allowlist() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ai_proxy_rate_limit_uses_approved_request_identity(monkeypatch) -> None:
+async def test_ai_proxy_account_quota_is_keyed_by_user(monkeypatch) -> None:
     captured: dict[str, object] = {}
 
     async def fake_redis() -> object:
         return object()
 
-    async def fake_check(**kwargs):
+    async def fake_check(_redis, **kwargs):
         captured.update(kwargs)
         return True, {}
 
     monkeypatch.setattr(ai_proxy, "get_redis", fake_redis)
-    monkeypatch.setattr(ai_proxy, "check_rate_limit_sliding_window", fake_check)
+    monkeypatch.setattr(ai_proxy, "check_rate_limit_by_key", fake_check)
 
-    await ai_proxy._enforce_rate_limit(
-        credential=SimpleNamespace(
-            id="credential-1",
-            request_id="request-1",
-            _rate_limit_legacy_ids=("credential-1",),
-            rate_limit=7,
-        )
+    quota = await ai_proxy._account_quota(_student(override=7))
+    await ai_proxy._consume_window(
+        key=ai_proxy.ai_account_rate_limit_key("user-1"),
+        limit=quota.rpm,
+        scope="account",
     )
 
-    assert captured["request_id"] == "request-1"
-    assert captured["legacy_credential_ids"] == ("credential-1",)
-    assert captured["limit"] == 7
+    assert captured == {
+        "key": "ai-quota:user:user-1",
+        "limit": 7,
+        "window_seconds": 60,
+        "scope": "ai-proxy",
+    }
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_status_reads_the_same_approved_request_bucket(
-    monkeypatch,
-) -> None:
+async def test_rate_limit_status_reads_the_account_bucket(monkeypatch) -> None:
     captured: dict[str, object] = {}
 
     async def fake_redis() -> object:
         return object()
 
-    async def fake_peek(
-        _redis, *, key: str, window_seconds: int, legacy_keys: tuple[str, ...]
-    ) -> int:
+    async def fake_peek(_redis, *, key: str, window_seconds: int) -> int:
         captured["key"] = key
         captured["window_seconds"] = window_seconds
         return 3
@@ -145,19 +158,16 @@ async def test_rate_limit_status_reads_the_same_approved_request_bucket(
 
     result = await ai_proxy.get_rate_limit_status(
         (
-            SimpleNamespace(id="user-1"),
-            SimpleNamespace(
-                id="credential-1",
-                request_id="request-1",
-                _rate_limit_legacy_ids=("credential-1",),
-                rate_limit=7,
-            ),
+            _student(override=7),
+            SimpleNamespace(id="credential-1", request_id="request-1"),
         )
     )
 
-    assert captured["key"] == "ai-request:request-1"
+    assert captured == {"key": "ai-quota:user:user-1", "window_seconds": 60}
     assert result.current_usage == 3
     assert result.remaining == 4
+    assert result.source == "user_override"
+    assert result.max_in_progress == 3
 
 
 def test_usage_recording_failure_does_not_replace_model_response(monkeypatch) -> None:
@@ -757,12 +767,10 @@ def test_generation_relay_replaces_authorization_and_preserves_query(
         ],
         query=b"include=usage",
     )
-    user = SimpleNamespace(id="user-1")
+    user = _student()
     credential = SimpleNamespace(
         id="credential-1",
         request_id="request-1",
-        _rate_limit_legacy_ids=("credential-1",),
-        rate_limit=None,
     )
 
     async def invoke():
@@ -851,14 +859,12 @@ def test_embeddings_relay_forwards_and_records_input_tokens(monkeypatch) -> None
     credential = SimpleNamespace(
         id="credential-1",
         request_id="request-1",
-        _rate_limit_legacy_ids=("credential-1",),
-        rate_limit=None,
     )
 
     async def invoke():
         response = await ai_proxy.embeddings(
             request=request,
-            user_and_credential=(SimpleNamespace(id="user-1"), credential),
+            user_and_credential=(_student(), credential),
         )
 
         async def send(_message):
@@ -926,12 +932,10 @@ def test_only_stream_responses_disable_proxy_buffering(
             endpoint="chat/completions",
             request=request,
             user_and_credential=(
-                SimpleNamespace(id="user-1"),
+                _student(),
                 SimpleNamespace(
                     id="credential-1",
                     request_id="request-1",
-                    _rate_limit_legacy_ids=("credential-1",),
-                    rate_limit=None,
                 ),
             ),
         )

@@ -640,18 +640,18 @@ def replace_ai_model_limits(
         if model not in new:
             session.delete(row)
     for model, user_rpm in new.items():
-        row = rows.get(model)
-        if row is None:
+        existing = rows.get(model)
+        if existing is None:
             session.add(
                 AIModelLimit(
                     model=model, user_rpm=user_rpm, updated_at=now, updated_by=actor_id
                 )
             )
-        elif row.user_rpm != user_rpm:
-            row.user_rpm = user_rpm
-            row.updated_at = now
-            row.updated_by = actor_id
-            session.add(row)
+        elif existing.user_rpm != user_rpm:
+            existing.user_rpm = user_rpm
+            existing.updated_at = now
+            existing.updated_by = actor_id
+            session.add(existing)
     return old, new
 
 

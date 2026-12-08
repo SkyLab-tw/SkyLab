@@ -109,5 +109,7 @@
   "aiMonitoring.runtimeNotConfigured": "LiteLLM runtime monitoring is not configured.",
   "aiMonitoring.runtimeUnavailable": "LiteLLM runtime is unavailable.",
 
-  "aiProxy.rateLimitExceeded": "Rate limit exceeded. Limit: {limit} requests per {window_seconds} seconds."
+  "aiProxy.rateLimitExceeded": "Rate limit exceeded. Limit: {limit} requests per {window_seconds} seconds.",
+  "aiProxy.modelRateLimitExceeded": "Per-user rate limit for model {model} exceeded. Limit: {limit} requests per {window_seconds} seconds.",
+  "aiProxy.inProgressExceeded": "You already have {limit} requests queued or in progress. Wait for one to finish before sending another."
 }

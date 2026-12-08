@@ -8,11 +8,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import Date, and_, case, cast, func, literal, or_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, object_session
 from sqlmodel import Session, col, select
 
 from app.core.authorizers import require_ai_api_access, require_ai_api_manage
 from app.core.i18n import t
+from app.core.permissions import is_admin
 from app.core.security import decrypt_value, encrypt_value
 from app.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.features.ai.config import settings as ai_api_settings
@@ -41,11 +42,12 @@ from app.schemas import (
     Message,
 )
 from app.schemas.ai_api import AIAPICredentialInactiveReason, AIAPICredentialStatus
+from app.services.resource.quota_policy import resolve_ai_account_quota
+from app.services.resource.quota_service import load_ai_quota_config
 from app.services.user import audit_service
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_REQUEST_RATE_LIMIT = 20
 # 同一使用者可同時說明數個不同用途，但不能無上限堆積待審工作。
 MAX_PENDING_REQUESTS_PER_USER = 3
 #: 可換算的金鑰效期；never 只供教師／管理員申請。
@@ -170,6 +172,24 @@ def _audit_suffix(credential: AIAPICredential, current_user: Any) -> str:
     return f" on behalf of user {credential.user_id}"
 
 
+def _effective_rate_limit(owner: User | None) -> int | None:
+    """金鑰擁有者帳號生效的 AI 每分鐘總額度（所有金鑰共用）；管理員為 None。
+
+    回應中的 ``rate_limit`` 欄位沿用舊名，改填帳號額度；角色預設讀同一個
+    session 的 quota_config（identity map 讓整批清單只查一次）。
+    """
+    if owner is None:
+        return None
+    session = object_session(owner)
+    config = load_ai_quota_config(session) if isinstance(session, Session) else None
+    return resolve_ai_account_quota(
+        role=owner.role,
+        admin=is_admin(owner),
+        override=owner.ai_rpm_override,
+        config=config,
+    ).rpm
+
+
 def _to_request_public(req: AIAPIRequest) -> AIAPIRequestPublic:
     return AIAPIRequestPublic(
         id=req.id,
@@ -179,7 +199,7 @@ def _to_request_public(req: AIAPIRequest) -> AIAPIRequestPublic:
         purpose=req.purpose,
         api_key_name=req.api_key_name,
         duration=req.duration,
-        rate_limit=req.rate_limit,
+        rate_limit=_effective_rate_limit(req.user),
         status=req.status,
         reviewer_id=req.reviewer_id,
         reviewer_email=req.reviewer.email if req.reviewer else None,
@@ -208,7 +228,7 @@ def _to_credential_public(credential: AIAPICredential) -> AIAPICredentialPublic:
         base_url=_public_base_url(credential),
         api_key_prefix=credential.api_key_prefix,
         api_key_name=credential.api_key_name,
-        rate_limit=credential.rate_limit,
+        rate_limit=_effective_rate_limit(credential.user),
         expires_at=credential.expires_at,
         revoked_at=credential.revoked_at,
         created_at=credential.created_at,
@@ -273,7 +293,7 @@ def _to_credential_admin_public(
         base_url=_public_base_url(credential),
         api_key_prefix=credential.api_key_prefix,
         api_key_name=credential.api_key_name,
-        rate_limit=credential.rate_limit,
+        rate_limit=_effective_rate_limit(user),
         status=status,
         inactive_reason=inactive_reason,
         expires_at=credential.expires_at,
@@ -335,7 +355,6 @@ def create_request(
         purpose=request_in.purpose.strip(),
         api_key_name=request_in.api_key_name.strip(),
         duration=request_in.duration,
-        rate_limit=DEFAULT_REQUEST_RATE_LIMIT,
     )
     session.add(db_request)
     audit_service.log_action(
@@ -463,7 +482,6 @@ def review_request(
                 api_key_encrypted=encrypt_value(api_key),
                 api_key_prefix=_credential_prefix(api_key),
                 api_key_name=db_request.api_key_name,
-                rate_limit=db_request.rate_limit,  # 繼承申請的 rate_limit
                 expires_at=expires_at,
             )
         )
@@ -668,7 +686,6 @@ def rotate_credential(
         api_key_encrypted=encrypt_value(new_api_key),
         api_key_prefix=_credential_prefix(new_api_key),
         api_key_name=credential.api_key_name,
-        rate_limit=credential.rate_limit,
         expires_at=credential.expires_at,
     )
     session.add(new_credential)

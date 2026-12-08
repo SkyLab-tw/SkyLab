@@ -3,7 +3,6 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 import sqlalchemy as sa
-from pydantic import PrivateAttr
 from sqlmodel import Field, Relationship, SQLModel
 
 from .base import get_datetime_utc
@@ -21,9 +20,6 @@ LEGACY_API_KEY_PREFIX_LENGTH = 8
 
 
 class AIAPICredential(SQLModel, table=True):
-    # 認證時載入的舊限流 identity；僅供窗口遷移，不進 DB／公開 schema。
-    _rate_limit_legacy_ids: tuple[str, ...] = PrivateAttr(default=())
-
     __tablename__ = "ai_api_credentials"
     __table_args__ = (
         sa.UniqueConstraint("id", "user_id", name="uq_ai_api_credentials_id_user"),
@@ -51,9 +47,6 @@ class AIAPICredential(SQLModel, table=True):
     api_key_encrypted: str = Field(max_length=4096)
     api_key_prefix: str = Field(max_length=32, unique=True, index=True)
     api_key_name: str = Field(default="test", min_length=1, max_length=20)
-    rate_limit: int | None = Field(
-        default=None, description="每分鐘請求限制（1-1000），None 使用預設值 20"
-    )
     expires_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     revoked_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     # 使用者刪除後保留主鍵與管理紀錄，讓已接受的呼叫仍能完成入帳；

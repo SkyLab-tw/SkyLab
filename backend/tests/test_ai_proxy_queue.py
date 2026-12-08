@@ -427,7 +427,7 @@ async def test_429_retry_preserves_payload_model_request_id_and_records_once(
     assert admission.active == admission.waiting == 0
 
 
-async def test_credential_limiter_called_once_for_internal_retries(
+async def test_account_quota_consumed_once_for_internal_retries(
     monkeypatch, runtime
 ):
     _, records = runtime
@@ -435,6 +435,12 @@ async def test_credential_limiter_called_once_for_internal_retries(
 
     async def limiter(**_kwargs):
         counts["limiter"] += 1
+
+    async def no_settings(_runner):
+        return None
+
+    monkeypatch.setattr(ai_proxy.quota_service.ai_quota_config_cache, "get", no_settings)
+    monkeypatch.setattr(ai_proxy.quota_service.ai_model_limits_cache, "get", no_settings)
 
     async def handle(req):
         counts["upstream"] += 1
@@ -444,17 +450,69 @@ async def test_credential_limiter_called_once_for_internal_retries(
             else httpx.Response(200, request=req, json={"model": "A"})
         )
 
-    monkeypatch.setattr(ai_proxy, "_enforce_rate_limit", limiter)
+    monkeypatch.setattr(ai_proxy, "_consume_window", limiter)
+    student = SimpleNamespace(id="user", role="student", ai_rpm_override=None)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
         req, _ = request(payload={"model": "A", "messages": []})
         response = await ai_proxy._relay_generation(
             endpoint="chat/completions",
             request=req,
-            user_and_credential=(SimpleNamespace(id="user"), SimpleNamespace(id="key")),
+            user_and_credential=(student, SimpleNamespace(id="key")),
         )
         await consume(response, req)
     assert response.status_code == 200 and counts == {"limiter": 1, "upstream": 2}
+    assert len(records) == 1
+
+
+@pytest.mark.parametrize("outcome", ["json", "stream", "upstream_error"])
+async def test_in_progress_slot_is_held_until_the_relay_finishes(
+    monkeypatch, runtime, outcome
+):
+    _, records = runtime
+
+    async def no_settings(_runner):
+        return None
+
+    async def allow(**_kwargs):
+        return None
+
+    monkeypatch.setattr(ai_proxy.quota_service.ai_quota_config_cache, "get", no_settings)
+    monkeypatch.setattr(ai_proxy.quota_service.ai_model_limits_cache, "get", no_settings)
+    monkeypatch.setattr(ai_proxy, "_consume_window", allow)
+    monkeypatch.setattr(relay, "in_progress", relay.InProgressCounter())
+
+    class SSE(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"data: [DONE]\n\n"
+
+    async def handle(req):
+        if outcome == "upstream_error":
+            return httpx.Response(500, request=req, json={"error": "boom"})
+        if outcome == "stream":
+            return httpx.Response(
+                200,
+                request=req,
+                headers={"content-type": "text/event-stream"},
+                stream=SSE(),
+            )
+        return httpx.Response(200, request=req, json={"model": "A"})
+
+    student = SimpleNamespace(id="user", role="student", ai_rpm_override=None)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
+        req, _ = request(
+            payload={"model": "A", "messages": [], "stream": outcome == "stream"}
+        )
+        response = await ai_proxy._relay_generation(
+            endpoint="chat/completions",
+            request=req,
+            user_and_credential=(student, SimpleNamespace(id="key")),
+        )
+        if outcome == "stream":
+            assert relay.in_progress.count("user") == 1
+        await consume(response, req)
+    assert relay.in_progress.count("user") == 0
     assert len(records) == 1
 
 

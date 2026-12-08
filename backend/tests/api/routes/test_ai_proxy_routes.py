@@ -15,6 +15,7 @@ from app.core.config import settings
 from app.core.db import engine
 from app.features.ai.config import settings as ai_api_settings
 from app.models import AIAPICredential, AIAPIUsage
+from app.models.user import UserRole
 from app.repositories import user as user_repo
 from app.schemas import UserCreate
 from app.services.llm_gateway import relay_service
@@ -27,14 +28,16 @@ def _issue_ai_api_key(
     client: TestClient,
     db: Session,
     superuser_token_headers: dict[str, str],
-    rate_limit: int = 20,
-) -> tuple[str, uuid.UUID]:
+    ai_rpm_override: int | None = None,
+) -> tuple[str, uuid.UUID, dict[str, str]]:
     email = f"ai-proxy-{uuid.uuid4().hex[:10]}@example.com"
     password = random_lower_string()
-    user_repo.create_user(
+    user = user_repo.create_user(
         session=db,
         user_create=UserCreate(email=email, password=password),
     )
+    user.ai_rpm_override = ai_rpm_override
+    db.add(user)
     db.commit()
     user_headers = user_authentication_headers(
         client=client,
@@ -67,12 +70,6 @@ def _issue_ai_api_key(
     )
     assert credentials_response.status_code == 200
     credential_id = uuid.UUID(credentials_response.json()["data"][0]["id"])
-    credential = db.get(AIAPICredential, credential_id)
-    assert credential is not None
-    credential.rate_limit = rate_limit
-    db.add(credential)
-    db.commit()
-
     detail_response = client.get(
         f"{settings.API_V1_STR}/ai-api/credentials/{credential_id}",
         headers=user_headers,
@@ -80,7 +77,7 @@ def _issue_ai_api_key(
     assert detail_response.status_code == 200
     api_key = detail_response.json()["api_key"]
     assert api_key.startswith("ccai_")
-    return api_key, credential_id
+    return api_key, credential_id, user_headers
 
 
 def _fake_upstream_client(captured: dict[str, Any]) -> type:
@@ -169,7 +166,7 @@ def test_ai_proxy_models_uses_the_restricted_upstream_identity(
     db: Session,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    api_key, _credential_id = _issue_ai_api_key(
+    api_key, _credential_id, _headers = _issue_ai_api_key(
         client=client,
         db=db,
         superuser_token_headers=superuser_token_headers,
@@ -203,7 +200,7 @@ def test_ai_proxy_chat_relays_and_records_usage(
     db: Session,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    api_key, credential_id = _issue_ai_api_key(
+    api_key, credential_id, _headers = _issue_ai_api_key(
         client=client,
         db=db,
         superuser_token_headers=superuser_token_headers,
@@ -252,17 +249,17 @@ def test_ai_proxy_chat_relays_and_records_usage(
     assert usage_rows[0].output_tokens == 1
 
 
-def test_ai_proxy_chat_enforces_the_credential_rate_limit(
+def test_ai_proxy_chat_enforces_the_account_quota(
     client: TestClient,
     superuser_token_headers: dict[str, str],
     db: Session,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    api_key, credential_id = _issue_ai_api_key(
+    api_key, credential_id, _headers = _issue_ai_api_key(
         client=client,
         db=db,
         superuser_token_headers=superuser_token_headers,
-        rate_limit=1,
+        ai_rpm_override=1,
     )
     captured: dict[str, Any] = {}
     fake_client = _fake_upstream_client(captured)()
@@ -270,26 +267,26 @@ def test_ai_proxy_chat_enforces_the_credential_rate_limit(
         relay_service, "_get_relay_http_client", lambda: fake_client
     )
     counts: dict[str, int] = {}
-    checked_credentials: list[tuple[str, int]] = []
+    checked: list[tuple[str, int]] = []
 
     async def fake_get_redis() -> object:
         return object()
 
     async def fake_check_rate_limit(
-        *,
         redis: object,
-        request_id: str,
-        legacy_credential_ids: tuple[str, ...],
+        *,
+        key: str,
         limit: int,
         window_seconds: int,
+        scope: str,
     ) -> tuple[bool, dict[str, Any]]:
-        del redis
-        checked_credentials.append((request_id, limit))
-        current = counts.get(request_id, 0)
+        del redis, scope
+        checked.append((key, limit))
+        current = counts.get(key, 0)
         allowed = current < limit
         if allowed:
             current += 1
-            counts[request_id] = current
+            counts[key] = current
         return allowed, {
             "limit": limit,
             "current": current,
@@ -299,11 +296,7 @@ def test_ai_proxy_chat_enforces_the_credential_rate_limit(
         }
 
     monkeypatch.setattr(ai_proxy, "get_redis", fake_get_redis)
-    monkeypatch.setattr(
-        ai_proxy,
-        "check_rate_limit_sliding_window",
-        fake_check_rate_limit,
-    )
+    monkeypatch.setattr(ai_proxy, "check_rate_limit_by_key", fake_check_rate_limit)
 
     request_kwargs: dict[str, Any] = {
         "headers": {
@@ -328,6 +321,85 @@ def test_ai_proxy_chat_enforces_the_credential_rate_limit(
     assert first.status_code == 200
     assert second.status_code == 429
     assert second.json()["detail"]["error"] == "rate_limit_exceeded"
+    assert second.json()["detail"]["scope"] == "account"
+    assert second.headers["retry-after"] == "60"
     assert len(captured["chat_requests"]) == 1
-    request_id = db.get(AIAPICredential, credential_id).request_id
-    assert checked_credentials == [(str(request_id), 1), (str(request_id), 1)]
+    credential = db.get(AIAPICredential, credential_id)
+    assert credential is not None
+    db.refresh(credential)
+    account_key = f"ai-quota:user:{credential.user_id}"
+    assert checked == [(account_key, 1), (account_key, 1)]
+
+
+def test_rate_limit_fields_show_the_account_quota(
+    client: TestClient,
+    superuser_token_headers: dict[str, str],
+    db: Session,
+) -> None:
+    """申請、金鑰與管理員清單的 rate_limit 都是金鑰擁有者帳號的生效額度。"""
+    _api_key, credential_id, user_headers = _issue_ai_api_key(
+        client=client,
+        db=db,
+        superuser_token_headers=superuser_token_headers,
+    )
+    credential = db.get(AIAPICredential, credential_id)
+    assert credential is not None
+    owner = credential.user
+    request_id = credential.request_id
+
+    def admin_views() -> tuple[Any, Any]:
+        request_body = client.get(
+            f"{settings.API_V1_STR}/ai-api/requests/{request_id}",
+            headers=superuser_token_headers,
+        ).json()
+        credentials = client.get(
+            f"{settings.API_V1_STR}/ai-api/credentials",
+            headers=superuser_token_headers,
+            params={"user_email": owner.email},
+        ).json()["data"]
+        assert [item["id"] for item in credentials] == [str(credential_id)]
+        return request_body["rate_limit"], credentials[0]["rate_limit"]
+
+    def owner_views() -> tuple[Any, Any]:
+        requests = client.get(
+            f"{settings.API_V1_STR}/ai-api/requests/my", headers=user_headers
+        ).json()["data"]
+        credentials = client.get(
+            f"{settings.API_V1_STR}/ai-api/credentials/my", headers=user_headers
+        ).json()["data"]
+        return requests[0]["rate_limit"], credentials[0]["rate_limit"]
+
+    assert admin_views() == owner_views() == (20, 20)
+
+    owner.ai_rpm_override = 120
+    db.add(owner)
+    db.commit()
+    assert admin_views() == owner_views() == (120, 120)
+
+    owner.ai_rpm_override = None
+    owner.role = UserRole.teacher
+    db.add(owner)
+    db.commit()
+    assert admin_views() == (50, 50)
+
+
+def test_rate_limit_field_is_null_for_an_admin_owner(
+    client: TestClient,
+    superuser_token_headers: dict[str, str],
+) -> None:
+    created = client.post(
+        f"{settings.API_V1_STR}/ai-api/requests",
+        headers=superuser_token_headers,
+        json={
+            "purpose": "Check the account quota shown for an administrator.",
+            "api_key_name": "ci-admin-quota",
+            "duration": "30d",
+        },
+    )
+    assert created.status_code == 200
+    assert created.json()["rate_limit"] is None
+    mine = client.get(
+        f"{settings.API_V1_STR}/ai-api/requests/my",
+        headers=superuser_token_headers,
+    ).json()["data"]
+    assert all(item["rate_limit"] is None for item in mine)

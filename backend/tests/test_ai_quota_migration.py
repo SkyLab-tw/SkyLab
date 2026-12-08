@@ -17,7 +17,7 @@ from app.core.db import engine
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 BEFORE = "cpathrm01_drop_learning_paths"
-NEW_REVISIONS = ("aiq01_ai_quota",)
+NEW_REVISIONS = ("aiq01_ai_quota", "aiq02_drop_ai_rate_limit")
 
 
 @pytest.fixture
@@ -129,6 +129,12 @@ def test_upgrade_from_previous_head_and_refuse_downgrade(
                 "SELECT count(*) FROM ai_model_limits"
             ).scalar_one()
             == 0
+        )
+        for table in ("ai_api_requests", "ai_api_credentials"):
+            assert "rate_limit" not in {c["name"] for c in inspector.get_columns(table)}
+        assert (
+            connection.exec_driver_sql("SELECT count(*) FROM ai_api_credentials").scalar_one()
+            == 1
         )
         assert {c["name"] for c in inspector.get_columns("ai_model_limits")} == {
             "model",
