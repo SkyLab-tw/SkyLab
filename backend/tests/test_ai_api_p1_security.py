@@ -46,9 +46,11 @@ def _app(role: UserRole | None = None) -> FastAPI:
     app = FastAPI()
     app.include_router(ai_api.router)
     app.dependency_overrides[get_db] = _no_db
+
     @app.exception_handler(AppError)
     async def handle_app_error(request: Request, exc: AppError):
         return JSONResponse({"detail": exc.message}, status_code=exc.status_code)
+
     if role is not None:
         app.dependency_overrides[get_current_user] = lambda: User(
             email="p1@example.test",
@@ -133,20 +135,33 @@ async def test_control_plane_limit_validation_and_legitimate_payload(
 
 
 @pytest.mark.parametrize("method,path,payload,service_name", _CONTROL_CASES)
-@pytest.mark.parametrize("content_type,expected", [
-    ("application/json ; charset=utf-8", 200),
-    ("application/vnd.campus+json", 200),
-    ("text/custom+json", 422),
-    (None, 422),
-])
+@pytest.mark.parametrize(
+    "content_type,expected",
+    [
+        ("application/json ; charset=utf-8", 200),
+        ("application/vnd.campus+json", 200),
+        ("text/custom+json", 422),
+        (None, 422),
+    ],
+)
 async def test_control_plane_preserves_content_type_contract(
-    monkeypatch, method, path, payload, service_name, content_type, expected,
+    monkeypatch,
+    method,
+    path,
+    payload,
+    service_name,
+    content_type,
+    expected,
 ):
     service = Mock(return_value=JSONResponse({"ok": True}))
     monkeypatch.setattr(ai_api.ai_gateway_service, service_name, service)
     headers = {"content-type": content_type} if content_type else {}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=_app(UserRole.admin)), base_url="http://test") as client:
-        response = await client.request(method, path, content=json.dumps(payload), headers=headers)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_app(UserRole.admin)), base_url="http://test"
+    ) as client:
+        response = await client.request(
+            method, path, content=json.dumps(payload), headers=headers
+        )
     assert response.status_code == expected
     assert service.call_count == int(expected == 200)
 
@@ -169,7 +184,9 @@ def test_manual_openapi_has_no_dangling_references():
                 check(child)
 
     check(document)
-    review = document["paths"]["/ai-api/requests/{request_id}/review"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+    review = document["paths"]["/ai-api/requests/{request_id}/review"]["post"][
+        "requestBody"
+    ]["content"]["application/json"]["schema"]
     assert "approved" in review["properties"]["status"]["enum"]
 
 
@@ -233,6 +250,7 @@ def models_cache(monkeypatch):
 async def test_models_coalesces_bounds_waiters_and_preserves_metadata(
     monkeypatch, models_cache
 ):
+    monkeypatch.setattr(relay, "AI_PROXY_MAX_IN_PROGRESS", 40)
     started, release = asyncio.Event(), asyncio.Event()
     calls = []
 
@@ -372,7 +390,9 @@ async def test_models_fetch_deadline_releases_singleflight(monkeypatch, models_c
     original_await_before = relay.await_before
 
     async def short_deadline(awaitable, deadline, reason):
-        return await original_await_before(awaitable, relay.time.monotonic() + 0.01, reason)
+        return await original_await_before(
+            awaitable, relay.time.monotonic() + 0.01, reason
+        )
 
     async def handle(request):
         await asyncio.Event().wait()
@@ -380,13 +400,17 @@ async def test_models_fetch_deadline_releases_singleflight(monkeypatch, models_c
     monkeypatch.setattr(relay, "await_before", short_deadline)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
-        response = await relay.list_models(_models_request(), user=SimpleNamespace(id="owner"))
+        response = await relay.list_models(
+            _models_request(), user=SimpleNamespace(id="owner")
+        )
     assert response.status_code == 503
     assert relay._get_models_cache().task.done()
     assert relay._get_models_cache().waiters == 0
 
 
-async def test_shutdown_cancels_models_fetch_and_clears_cache(monkeypatch, models_cache):
+async def test_shutdown_cancels_models_fetch_and_clears_cache(
+    monkeypatch, models_cache
+):
     started = asyncio.Event()
 
     async def handle(request):
@@ -398,12 +422,16 @@ async def test_shutdown_cancels_models_fetch_and_clears_cache(monkeypatch, model
     monkeypatch.setattr(relay, "_relay_http_client", relay._LoopBound())
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
-        waiting = asyncio.create_task(relay.list_models(_models_request(), user=SimpleNamespace(id="owner")))
+        waiting = asyncio.create_task(
+            relay.list_models(_models_request(), user=SimpleNamespace(id="owner"))
+        )
         await started.wait()
         cache = relay._get_models_cache()
         await relay.close_relay_runtime()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.gather(waiting)
         assert cache.task is None and cache.response is None and cache.waiters == 0
-        response = await relay.list_models(_models_request(), user=SimpleNamespace(id="owner"))
+        response = await relay.list_models(
+            _models_request(), user=SimpleNamespace(id="owner")
+        )
         assert response.status_code == 503

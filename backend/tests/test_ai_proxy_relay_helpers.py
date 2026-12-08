@@ -37,6 +37,7 @@ def _student(user_id: str = "user-1", override: int | None = None) -> SimpleName
 @pytest.fixture(autouse=True)
 def _mock_model_catalogue(monkeypatch) -> None:
     relay_service.start_relay_runtime()
+
     async def catalogue():
         return {"m", "model", "gpt-oss-20B"}
 
@@ -247,108 +248,6 @@ async def test_usage_recording_uses_independent_session_off_event_loop(
 
 
 @pytest.mark.asyncio
-async def test_admission_queue_waits_rejects_overflow_and_releases() -> None:
-    queue = relay_service.AdmissionQueue(
-        max_active=1,
-        max_waiting=2,
-        wait_timeout_seconds=1,
-    )
-    first = await queue.acquire()
-    second_task = asyncio.create_task(queue.acquire())
-    while queue.waiting == 0:
-        await asyncio.sleep(0)
-
-    with pytest.raises(relay_service.AdmissionRejected, match="queue_full"):
-        await queue.acquire()
-
-    first.release()
-    second = await second_task
-    assert queue.active == 1
-    assert queue.waiting == 0
-    second.release()
-    assert queue.active == 0
-
-
-@pytest.mark.asyncio
-async def test_admission_queue_does_not_let_new_requests_bypass_waiters() -> None:
-    queue = relay_service.AdmissionQueue(
-        max_active=1,
-        max_waiting=2,
-        wait_timeout_seconds=1,
-    )
-    first = await queue.acquire()
-    order: list[str] = []
-
-    async def queued_request() -> None:
-        lease = await queue.acquire()
-        order.append("waiting")
-        lease.release()
-
-    waiter = asyncio.create_task(queued_request())
-    while queue.waiting == 0:
-        await asyncio.sleep(0)
-
-    first.release()
-    newcomer = await queue.acquire()
-    order.append("newcomer")
-    newcomer.release()
-    await asyncio.gather(waiter)
-
-    assert order == ["waiting", "newcomer"]
-
-
-@pytest.mark.asyncio
-async def test_admission_queue_timeout_and_cancel_do_not_leak_waiters() -> None:
-    queue = relay_service.AdmissionQueue(
-        max_active=1,
-        max_waiting=2,
-        wait_timeout_seconds=0.01,
-    )
-    first = await queue.acquire()
-
-    with pytest.raises(relay_service.AdmissionRejected, match="timeout"):
-        await queue.acquire()
-    assert queue.waiting == 0
-    assert queue.active == 1
-
-    queue.wait_timeout_seconds = 1
-    waiter = asyncio.create_task(queue.acquire())
-    while queue.waiting == 0:
-        await asyncio.sleep(0)
-    waiter.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.gather(waiter)
-    assert queue.waiting == 0
-    first.release()
-    assert queue.active == 0
-
-
-@pytest.mark.asyncio
-async def test_admission_slot_handed_to_cancelled_waiter_is_returned() -> None:
-    """token 已交給 waiter、它卻在恢復執行前被取消時，名額要還回去。"""
-    queue = relay_service.AdmissionQueue(
-        max_active=1,
-        max_waiting=2,
-        wait_timeout_seconds=1,
-    )
-    first = await queue.acquire()
-    waiter = asyncio.create_task(queue.acquire())
-    while queue.waiting == 0:
-        await asyncio.sleep(0)
-
-    first.release()
-    waiter.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.gather(waiter)
-
-    assert queue.waiting == 0
-    assert queue.active == 0
-    again = await asyncio.wait_for(queue.acquire(), timeout=0.1)
-    again.release()
-    assert queue.active == 0
-
-
-@pytest.mark.asyncio
 async def test_shared_relay_client_is_reused_and_closed_on_shutdown(
     monkeypatch,
 ) -> None:
@@ -375,8 +274,11 @@ async def test_shared_relay_client_is_reused_and_closed_on_shutdown(
     assert len(created) == 1
     limits = init_kwargs["limits"]
     assert isinstance(limits, httpx.Limits)
-    assert limits.max_connections == relay_service.AI_PROXY_MAX_ACTIVE
-    assert limits.max_keepalive_connections == relay_service.AI_PROXY_MAX_ACTIVE
+    # 放行後不能在連線池再排一次隊
+    assert (
+        limits.max_connections == relay_service.AI_PROXY_UPSTREAM_MAX_CONNECTIONS == 256
+    )
+    assert limits.max_keepalive_connections == 256
     await relay_service.close_relay_runtime()
     assert first.is_closed is True  # type: ignore[attr-defined]
 
@@ -441,9 +343,7 @@ async def test_stream_completion_records_usage_and_first_token(monkeypatch) -> N
         stream=Stream(),
     )
     started_at = time.monotonic()
-    queue = relay_service.AdmissionQueue(
-        max_active=1, max_waiting=0, wait_timeout_seconds=1
-    )
+    queue = relay_service.AdmissionQueue(wait_timeout_seconds=1)
     lease = await queue.acquire()
 
     chunks = [
@@ -541,9 +441,7 @@ async def test_stream_terminal_accounting_preserves_upstream_bytes(
         request=httpx.Request("POST", "http://upstream/v1/generation"),
         stream=Stream(),
     )
-    queue = relay_service.AdmissionQueue(
-        max_active=1, max_waiting=0, wait_timeout_seconds=1
-    )
+    queue = relay_service.AdmissionQueue(wait_timeout_seconds=1)
     lease = await queue.acquire()
 
     relayed = b"".join(
@@ -589,9 +487,7 @@ async def test_cancelled_stream_still_records_partial_observation(monkeypatch) -
         request=httpx.Request("POST", "http://upstream/v1/chat/completions"),
         stream=Stream(),
     )
-    queue = relay_service.AdmissionQueue(
-        max_active=1, max_waiting=0, wait_timeout_seconds=1
-    )
+    queue = relay_service.AdmissionQueue(wait_timeout_seconds=1)
     lease = await queue.acquire()
     stream = relay_service.stream_upstream_response(
         upstream=upstream,
@@ -678,7 +574,9 @@ async def test_models_singleflight_returns_neutral_caller_owned_responses(
     assert len(upstream_requests) == 1
     assert "x-request-id" not in upstream_requests[0].headers
     assert len({id(first), id(second), id(cached)}) == 3
-    assert all("x-request-id" not in response.headers for response in (first, second, cached))
+    assert all(
+        "x-request-id" not in response.headers for response in (first, second, cached)
+    )
 
 
 @pytest.mark.asyncio
@@ -739,9 +637,7 @@ def test_generation_relay_replaces_authorization_and_preserves_query(
         return None
 
     recorded: dict[str, object] = {}
-    admission_queue = relay_service.AdmissionQueue(
-        max_active=1, max_waiting=0, wait_timeout_seconds=1
-    )
+    admission_queue = relay_service.AdmissionQueue(wait_timeout_seconds=1)
     monkeypatch.setattr(ai_proxy, "get_redis", no_redis)
     monkeypatch.setattr(relay_service, "_get_relay_http_client", FakeClient)
     monkeypatch.setattr(
@@ -822,7 +718,9 @@ def test_embeddings_relay_forwards_and_records_input_tokens(monkeypatch) -> None
                 json={
                     "object": "list",
                     "model": "BIRC-Embedding",
-                    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                    "data": [
+                        {"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}
+                    ],
                     "usage": {"prompt_tokens": 4, "total_tokens": 4},
                 },
                 headers={"content-type": "application/json"},
@@ -833,9 +731,7 @@ def test_embeddings_relay_forwards_and_records_input_tokens(monkeypatch) -> None
         return None
 
     recorded: dict[str, object] = {}
-    admission_queue = relay_service.AdmissionQueue(
-        max_active=1, max_waiting=0, wait_timeout_seconds=1
-    )
+    admission_queue = relay_service.AdmissionQueue(wait_timeout_seconds=1)
     monkeypatch.setattr(ai_proxy, "get_redis", no_redis)
     monkeypatch.setattr(relay_service, "_get_relay_http_client", FakeClient)
     monkeypatch.setattr(relay_service, "_get_admission_queue", lambda: admission_queue)
@@ -915,9 +811,7 @@ def test_only_stream_responses_disable_proxy_buffering(
     async def no_redis():
         return None
 
-    admission_queue = relay_service.AdmissionQueue(
-        max_active=1, max_waiting=0, wait_timeout_seconds=1
-    )
+    admission_queue = relay_service.AdmissionQueue(wait_timeout_seconds=1)
     monkeypatch.setattr(ai_proxy, "get_redis", no_redis)
     monkeypatch.setattr(relay_service, "_get_relay_http_client", FakeClient)
     monkeypatch.setattr(relay_service, "_get_admission_queue", lambda: admission_queue)
@@ -961,9 +855,7 @@ async def test_upstream_connection_error_releases_admission_slot(
         async def send(self, request: httpx.Request, *, stream: bool) -> httpx.Response:
             raise httpx.ConnectError("offline", request=request)
 
-    queue = relay_service.AdmissionQueue(
-        max_active=1, max_waiting=0, wait_timeout_seconds=1
-    )
+    queue = relay_service.AdmissionQueue(wait_timeout_seconds=1)
     monkeypatch.setattr(relay_service, "_get_relay_http_client", FailingClient)
     monkeypatch.setattr(relay_service, "_get_admission_queue", lambda: queue)
     monkeypatch.setattr(
@@ -989,10 +881,9 @@ async def test_upstream_connection_error_releases_admission_slot(
 async def test_generation_returns_503_when_admission_queue_is_full(
     monkeypatch,
 ) -> None:
-    queue = relay_service.AdmissionQueue(
-        max_active=1, max_waiting=0, wait_timeout_seconds=1
-    )
-    lease = await queue.acquire()
+    # 整體同時進行數（排隊＋處理中）已滿
+    queue = relay_service.AdmissionQueue(wait_timeout_seconds=1, max_in_progress=1)
+    queue.reserve(queue.ticket())
     monkeypatch.setattr(relay_service, "_get_admission_queue", lambda: queue)
     monkeypatch.setattr(relay_service, "record_usage_safely", lambda **_kwargs: None)
 
@@ -1006,8 +897,5 @@ async def test_generation_returns_503_when_admission_queue_is_full(
     )
 
     assert response.status_code == 503
-    assert response.headers["retry-after"] == str(
-        relay_service.AI_PROXY_RETRY_AFTER_SECONDS
-    )
+    assert response.headers["retry-after"] == "1"
     assert json.loads(response.body)["error"]["code"] == "server_busy"
-    lease.release()

@@ -352,9 +352,7 @@ async def test_retried_admission_is_observed_once_per_logical_request(
     registry, monkeypatch, caplog
 ):
     clock = Clock()
-    admission = relay.AdmissionQueue(
-        max_active=1, max_waiting=5, wait_timeout_seconds=70, clock=clock
-    )
+    admission = relay.AdmissionQueue(wait_timeout_seconds=70, clock=clock)
     ticket = admission.ticket("A")
     holder = await admission.acquire(admission.ticket("A"))
     pending = asyncio.create_task(admission.acquire(ticket))
