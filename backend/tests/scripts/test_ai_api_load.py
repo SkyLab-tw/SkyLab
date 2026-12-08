@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
+import math
+import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -615,3 +619,275 @@ def test_stream_request_requires_done_and_extracts_ttft_and_usage() -> None:
     assert result.ok is True
     assert result.ttft_ms is not None
     assert result.total_tokens == 6
+
+
+# ─── A31：容量情境 ────────────────────────────────────────────────────────────
+
+
+def _keys(count: int) -> tuple:
+    return tuple(
+        ai_api_load.Credential(index=index, value=f"ccai_key{index:02d}")
+        for index in range(1, count + 1)
+    )
+
+
+def _per_key(cases) -> dict[int, int]:
+    counts: dict[int, int] = {}
+    for case in cases:
+        counts[case.credential.index] = counts.get(case.credential.index, 0) + 1
+    return counts
+
+
+@pytest.mark.parametrize(
+    ("scenario", "total", "keys", "expected"),
+    [
+        ("burst", 100, 34, 100),
+        ("overflow", 118, 40, 118),
+        ("fairness", 999, 10, 12),
+    ],
+)
+def test_scenario_cases_spread_requests_with_at_most_three_per_key(
+    scenario, total, keys, expected
+) -> None:
+    cases = ai_api_load.scenario_cases(
+        scenario, "model-a", _keys(keys), total=total, stream=False
+    )
+    counts = _per_key(cases)
+    assert len(cases) == expected
+    assert [case.sequence for case in cases] == list(range(expected))
+    assert max(counts.values()) <= 3
+    assert {case.model for case in cases} == {"model-a"}
+    if scenario == "fairness":
+        assert counts == {1: 3, **dict.fromkeys(range(2, keys + 1), 1)}
+    else:
+        assert max(counts.values()) - min(counts.values()) <= 1
+        assert len(counts) == keys
+
+
+def test_scenario_refuses_more_than_three_requests_on_one_key() -> None:
+    with pytest.raises(ai_api_load.LoadConfigurationError, match="34 keys"):
+        ai_api_load.scenario_cases("burst", "m", _keys(33), total=100, stream=False)
+
+
+def test_simultaneous_scenario_sends_every_request_at_once(monkeypatch) -> None:
+    in_flight: dict[int, int] = {}
+    peaks = {"total": 0, "per_key": 0}
+    release = asyncio.Event()
+
+    async def request(client, proxy_url, case, **kwargs):
+        index = case.credential.index
+        in_flight[index] = in_flight.get(index, 0) + 1
+        peaks["total"] = max(peaks["total"], sum(in_flight.values()))
+        peaks["per_key"] = max(peaks["per_key"], in_flight[index])
+        if peaks["total"] == 100:
+            release.set()
+        await release.wait()
+        in_flight[index] -= 1
+        return result_row(case.sequence)
+
+    monkeypatch.setattr(ai_api_load, "_request_one", request)
+    cases = ai_api_load.scenario_cases(
+        "burst", "model-a", _keys(34), total=100, stream=False
+    )
+    slots = [None] * len(cases)
+    asyncio.run(
+        asyncio.wait_for(
+            ai_api_load.run_simultaneous(
+                None,
+                "https://site.invalid/api/v1/ai-proxy",
+                cases,
+                max_tokens=32,
+                secrets=[],
+                result_slots=slots,
+            ),
+            5,
+        )
+    )
+    assert peaks == {"total": 100, "per_key": 3}
+    assert all(slot is not None and slot.scheduled_ms == 0 for slot in slots)
+
+
+class VirtualClock:
+    """假時鐘：sleep 登記喚醒時間，所有 task 都卡住時才前進到最早的一個。"""
+
+    def __init__(self, real_sleep) -> None:
+        self.now = 0.0
+        self.real_sleep = real_sleep
+        self.sleepers: list = []
+        self.order = 0
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        future = asyncio.get_running_loop().create_future()
+        self.order += 1
+        self.sleepers.append((self.now + max(0.0, seconds), self.order, future))
+        await future
+
+    async def run(self, coroutine):
+        task = asyncio.ensure_future(coroutine)
+        while not task.done():
+            for _ in range(20):
+                await self.real_sleep(0)
+            if task.done() or not self.sleepers:
+                continue
+            self.sleepers.sort(key=lambda item: item[:2])
+            wake, _, future = self.sleepers.pop(0)
+            self.now = max(self.now, wake)
+            future.set_result(None)
+        return task.result()
+
+
+def test_retry_storm_honours_retry_after_and_stops_at_duration(monkeypatch) -> None:
+    clock = VirtualClock(asyncio.sleep)
+    sends: dict[asyncio.Task, list[tuple[int, float]]] = {}
+    in_flight: dict[int, int] = {}
+    peak_per_key = 0
+
+    async def request(client, proxy_url, case, **kwargs):
+        nonlocal peak_per_key
+        index = case.credential.index
+        sends.setdefault(asyncio.current_task(), []).append((index, clock.now))
+        in_flight[index] = in_flight.get(index, 0) + 1
+        peak_per_key = max(peak_per_key, in_flight[index])
+        await clock.sleep(0.5)
+        in_flight[index] -= 1
+        status, retry_after, scope = {
+            1: (429, 2, "account"),
+            2: (503, None, None),
+            3: (200, None, None),
+        }[index]
+        return replace(
+            result_row(case.sequence, ok=status == 200),
+            key_index=index,
+            status_code=status,
+            retry_after=retry_after,
+            rejection_scope=scope,
+        )
+
+    monkeypatch.setattr(ai_api_load.time, "perf_counter", clock)
+    monkeypatch.setattr(ai_api_load.asyncio, "sleep", clock.sleep)
+    monkeypatch.setattr(ai_api_load, "_request_one", request)
+    rows: list = []
+
+    async def run() -> None:
+        await clock.run(
+            ai_api_load.run_retry_storm(
+                None,
+                "https://site.invalid/api/v1/ai-proxy",
+                "model-a",
+                _keys(3),
+                stream=False,
+                duration=10.0,
+                max_tokens=32,
+                secrets=[],
+                rows=rows,
+            )
+        )
+
+    asyncio.run(run())
+
+    assert len(sends) == 9  # 每把 key 3 個並行
+    assert peak_per_key == 3
+    gaps = {1: 2.5, 2: 1.5, 3: 0.5}  # 回應 0.5 秒＋Retry-After（沒有則 1 秒）
+    for worker_sends in sends.values():
+        index = worker_sends[0][0]
+        times = [when for _, when in worker_sends]
+        assert times[0] == 0.0 and max(times) < 10.0
+        assert all(
+            later - earlier == pytest.approx(gaps[index])
+            for earlier, later in zip(times, times[1:], strict=False)
+        )
+        assert len(times) == math.ceil(10.0 / gaps[index])
+    assert len(rows) == sum(len(worker) for worker in sends.values())
+    summary = ai_api_load.summarize_results(rows)
+    assert summary["by_key"]["01"]["status_counts"] == {"429": 12}
+    assert summary["by_key"]["02"]["status_counts"] == {"503": 21}
+    assert summary["by_key"]["03"]["status_counts"] == {"200": 60}
+    assert summary["retry_after_503"] == {"missing": 21}
+    assert summary["rate_limit_scopes"] == {"account": 12}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_rejections_record_retry_after_and_scope(stream) -> None:
+    credential = ai_api_load.Credential(index=7, value="ccai_secret")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers["x-case"] == "busy":
+            return httpx.Response(
+                503,
+                headers={"retry-after": "7"},
+                json={"error": {"code": "server_busy"}},
+            )
+        return httpx.Response(
+            429,
+            headers={"retry-after": "1"},
+            json={"detail": {"error": "rate_limit_exceeded", "scope": "in_progress"}},
+        )
+
+    async def run(case_name: str) -> ai_api_load.RequestResult:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), headers={"x-case": case_name}
+        ) as client:
+            return await ai_api_load._request_one(
+                client,
+                "https://campus.example/api/v1/ai-proxy",
+                ai_api_load.LoadCase(0, "model-a", stream, credential),
+                max_tokens=32,
+                secrets=(credential.value,),
+            )
+
+    busy = asyncio.run(run("busy"))
+    limited = asyncio.run(run("limited"))
+    assert (busy.status_code, busy.retry_after, busy.rejection_scope) == (503, 7, None)
+    assert (limited.status_code, limited.retry_after, limited.rejection_scope) == (
+        429,
+        1,
+        "in_progress",
+    )
+    report = ai_api_load.build_report(
+        started_at=ai_api_load.datetime.now(ai_api_load.timezone.utc),
+        completed_at=ai_api_load.datetime.now(ai_api_load.timezone.utc),
+        proxy_url="https://campus.example/api/v1/ai-proxy",
+        available_models=("model-a",),
+        selected_models=("model-a",),
+        credentials=(credential,),
+        requests_per_scenario=2,
+        concurrency=3,
+        max_tokens=32,
+        stream_modes=(stream,),
+        results=(busy, limited),
+        scenario={"name": "overflow", "keys": 1, "total": 2},
+    )
+    assert report["summary"]["by_key"] == {
+        "07": {
+            "total": 2,
+            "success": 0,
+            "status_counts": {"429": 1, "503": 1},
+            "latency_ms": report["summary"]["by_key"]["07"]["latency_ms"],
+        }
+    }
+    assert report["summary"]["retry_after_503"] == {"7": 1}
+    assert report["summary"]["rate_limit_scopes"] == {"in_progress": 1}
+    assert report["config"]["scenario"]["name"] == "overflow"
+    assert "ccai_secret" not in json.dumps(report)
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["--scenario", "burst"], "exactly one --model"),
+        (["--scenario", "burst", "--model", "m", "--stream", "both"], "--stream"),
+        (["--scenario", "fairness", "--model", "m", "--keys", "5"], "--keys 5"),
+    ],
+)
+def test_scenario_cli_rejects_unsafe_combinations(tmp_path, argv, message) -> None:
+    env_file = tmp_path / ".env.ai-api-load.local"
+    env_file.write_text(
+        "AI_API_PUBLIC_BASE_URL=https://campus.example/api/v1\n"
+        + "".join(f"CCAI_API_KEY_0{index}=ccai_key{index}\n" for index in (1, 2))
+    )
+    args = ai_api_load.build_parser().parse_args(["--env-file", str(env_file), *argv])
+    with pytest.raises(ai_api_load.LoadConfigurationError, match=re.escape(message)):
+        asyncio.run(ai_api_load.async_main(args))
