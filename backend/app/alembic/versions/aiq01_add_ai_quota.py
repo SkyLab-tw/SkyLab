@@ -11,7 +11,7 @@ AI API 的生成額度改以帳號為單位：
 不能回到舊系統，所以不提供降版。
 
 Revision ID: aiq01_ai_quota
-Revises: cpathrm01_drop_learning_paths
+Revises: latejoin01_class_late_join
 Create Date: 2026-12-08
 """
 
@@ -22,7 +22,7 @@ import sqlmodel
 from alembic import op
 
 revision = "aiq01_ai_quota"
-down_revision = "cpathrm01_drop_learning_paths"
+down_revision = "latejoin01_class_late_join"
 branch_labels = None
 depends_on = None
 
