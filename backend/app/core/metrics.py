@@ -313,6 +313,12 @@ AI_PROXY_COOLDOWN = Histogram(
     registry=REGISTRY,
     buckets=(0.1, 1, 5, 10, 20, 30, 60, 120),
 )
+AI_QUOTA_SETTINGS_LOAD_FAILURES = Counter(
+    "skylab_ai_quota_settings_load_failures_total",
+    "Failed loads of cached AI quota settings (setting = quota_config/model_limits)",
+    labelnames=("setting",),
+    registry=REGISTRY,
+)
 AI_PROXY_FINAL_STATUS = Counter(
     "skylab_ai_proxy_final_status_total",
     "Terminal Campus relay status (499 = disconnect, 503 = deadline/shutdown)",

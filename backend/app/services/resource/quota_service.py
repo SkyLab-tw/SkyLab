@@ -9,18 +9,24 @@ PVE 不可用時 fail-open（記 warning、放行），不阻斷 provisioning。
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
+from app.core import metrics
+from app.core.db import engine
 from app.core.i18n import t
 from app.core.permissions import is_admin
 from app.exceptions import ConflictError, NotFoundError
 from app.models import (
+    AIModelLimit,
     AuditAction,
     QuotaConfig,
     Resource,
@@ -38,6 +44,7 @@ from app.schemas import ResourceQuotaCreate, ResourceQuotaUpdate
 from app.services.proxmox import proxmox_service
 from app.services.resource.quota_policy import (
     NO_QUOTA,
+    AIQuotaConfig,
     EffectiveQuota,
     QuotaUsage,
     check_quota_delta,
@@ -470,3 +477,141 @@ __all__ = [
     "update_global_quota",
     "update_user_quota",
 ]
+
+
+# ── AI API 額度設定快取 ─────────────────────────────────────────────────────
+#
+# 生成請求的熱路徑不查 DB：quota_config 的 AI 欄位與 ai_model_limits 在程序內
+# 快取 30 秒。到期時先用舊值、背景重新載入（single-flight，同時只有一次載入）；
+# 管理員修改後 invalidate，下一個請求等待重新載入，直接套用新值。
+# 載入失敗沿用舊值；從未載入成功時回 None，由呼叫端決定後備
+# （quota_config → 內建預設；ai_model_limits → 不套模型上限）。
+
+AI_SETTINGS_TTL_SECONDS = 30.0
+# 載入失敗後多久再試；避免 DB 掛掉時每個請求都去打一次 DB。
+AI_SETTINGS_RETRY_SECONDS = 5.0
+
+_T = TypeVar("_T")
+AIDBRunner = Callable[[Callable[[], Any]], Awaitable[Any]]
+
+
+def load_ai_quota_config(session: Session) -> AIQuotaConfig | None:
+    """讀 quota_config 的 AI 欄位；列不存在回 None（呼叫端用內建預設）。"""
+    row = _global_quota_row(session)
+    if row is None:
+        return None
+    return AIQuotaConfig(
+        ai_rpm_student=int(row.ai_rpm_student),
+        ai_rpm_teacher=int(row.ai_rpm_teacher),
+        ai_max_in_progress=int(row.ai_max_in_progress),
+    )
+
+
+def load_ai_model_limits(session: Session) -> dict[str, int]:
+    """讀全部模型每人上限，key 為小寫 alias。"""
+    rows = session.exec(select(AIModelLimit)).all()
+    return {row.model.lower(): int(row.user_rpm) for row in rows}
+
+
+class AISettingsCache(Generic[_T]):
+    """程序內、single-flight 的設定快取（只在建立 task 的事件迴圈內重用）。"""
+
+    def __init__(
+        self,
+        name: str,
+        loader: Callable[[Session], _T],
+        *,
+        ttl_seconds: float = AI_SETTINGS_TTL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.name = name
+        self.loader = loader
+        self.ttl_seconds = ttl_seconds
+        self.clock = clock
+        self.value: _T | None = None
+        self.loaded = False
+        self.valid = False
+        self.until = 0.0
+        self._task: asyncio.Task[None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._generation = 0
+
+    def invalidate(self) -> None:
+        """管理員修改後呼叫：下一個 get() 等待重新載入（失敗時仍沿用舊值）。
+
+        修改前就開始的那次載入可能讀到舊資料，所以換一個世代、不再採用它的結果。
+        """
+        self._generation += 1
+        self._task = None
+        self.valid = False
+        self.until = 0.0
+
+    def reset(self) -> None:
+        """測試用：回到從未載入的狀態。"""
+        self.value = None
+        self.loaded = False
+        self.invalidate()
+        self._task = None
+        self._loop = None
+
+    def _load_in_session(self) -> _T:
+        with Session(engine) as session:
+            return self.loader(session)
+
+    async def _load(self, runner: AIDBRunner) -> None:
+        generation = self._generation
+        try:
+            value = await runner(self._load_in_session)
+        except Exception:
+            if generation != self._generation:
+                return
+            metrics.AI_QUOTA_SETTINGS_LOAD_FAILURES.labels(setting=self.name).inc()
+            if self.loaded:
+                logger.warning(
+                    "Reloading AI quota setting %s failed; keeping the last value",
+                    self.name,
+                    exc_info=True,
+                )
+            else:
+                logger.warning(
+                    "Loading AI quota setting %s failed and it was never loaded; "
+                    "using the backend fallback",
+                    self.name,
+                    exc_info=True,
+                )
+            self.valid = True
+            self.until = self.clock() + AI_SETTINGS_RETRY_SECONDS
+            return
+        if generation != self._generation:
+            return
+        self.value = value
+        self.loaded = True
+        self.valid = True
+        self.until = self.clock() + self.ttl_seconds
+
+    async def get(self, runner: AIDBRunner) -> _T | None:
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            self._task = None
+            self._loop = loop
+        if self.valid and self.clock() < self.until:
+            return self.value
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._load(runner))
+        if self.valid and self.loaded:
+            # 一般到期：先用舊值，背景那一次載入完成後就換新。
+            return self.value
+        task = self._task
+        await asyncio.shield(task)
+        if not self.valid:
+            # 等待中又被 invalidate：再等一次新世代的載入。
+            return await self.get(runner)
+        return self.value
+
+
+ai_quota_config_cache: AISettingsCache[AIQuotaConfig | None] = AISettingsCache(
+    "quota_config", load_ai_quota_config
+)
+ai_model_limits_cache: AISettingsCache[dict[str, int]] = AISettingsCache(
+    "model_limits", load_ai_model_limits
+)

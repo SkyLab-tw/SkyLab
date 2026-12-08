@@ -3,12 +3,16 @@
 解析順序：user 覆寫（整列全勝）→ 全域預設（quota_config singleton）→ 內建預設。
 上限值 0 = 無限制（UNLIMITED），該欄位不做執法。
 管理員不受配額限制，一律是 NO_QUOTA（由 quota_service 在解析前判斷身分）。
+
+AI API 的帳號額度另有一組純函式（resolve_ai_account_quota／resolve_ai_model_limit）：
+依角色套用 quota_config 的預設，個人覆寫只調總額度；管理員全部豁免。
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from app.core.i18n import t
 
@@ -89,3 +93,77 @@ def check_quota_delta(
         if delta > 0 and used + delta > limit:
             violations.append(t(key, used=used, delta=delta, limit=limit))
     return violations
+
+
+# ── AI API 帳號額度 ─────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class AIQuotaConfig:
+    """quota_config 中 AI 額度欄位的快照（後端程序內快取用）。"""
+
+    ai_rpm_student: int
+    ai_rpm_teacher: int
+    ai_max_in_progress: int
+
+
+DEFAULT_AI_QUOTA_CONFIG = AIQuotaConfig(
+    ai_rpm_student=20, ai_rpm_teacher=50, ai_max_in_progress=3
+)
+
+AIQuotaSource = Literal["role_default", "user_override", "admin"]
+
+
+@dataclass(frozen=True)
+class AIAccountQuota:
+    """一個帳號生效的 AI 額度；管理員的 rpm／max_in_progress 為 None（豁免）。"""
+
+    source: AIQuotaSource
+    rpm: int | None
+    max_in_progress: int | None
+
+    @property
+    def exempt(self) -> bool:
+        return self.source == "admin"
+
+
+def resolve_ai_account_quota(
+    *,
+    role: Any,
+    admin: bool,
+    override: int | None,
+    config: AIQuotaConfig | None,
+) -> AIAccountQuota:
+    """管理員全部豁免；其他人：個人覆寫 ?? 角色預設，同時進行數一律用全域值。
+
+    ``role`` 是 UserRole 或其字串值；導師以外的角色都套學生預設。
+    ``config`` 為 None（quota_config 從未載入成功）時用內建預設。
+    """
+    if admin:
+        return AIAccountQuota(source="admin", rpm=None, max_in_progress=None)
+    config = config or DEFAULT_AI_QUOTA_CONFIG
+    role_value = getattr(role, "value", role)
+    default_rpm = (
+        config.ai_rpm_teacher if role_value == "teacher" else config.ai_rpm_student
+    )
+    if override is not None:
+        return AIAccountQuota(
+            source="user_override",
+            rpm=int(override),
+            max_in_progress=config.ai_max_in_progress,
+        )
+    return AIAccountQuota(
+        source="role_default",
+        rpm=default_rpm,
+        max_in_progress=config.ai_max_in_progress,
+    )
+
+
+def resolve_ai_model_limit(model: str, limits: Mapping[str, int] | None) -> int | None:
+    """模型每人上限（alias 不分大小寫）；沒有設定回 None，0 = 對非管理員下線。
+
+    ``limits`` 的 key 必須已是小寫；None（從未載入成功）時不套模型上限。
+    """
+    if not limits:
+        return None
+    return limits.get(model.strip().lower())
