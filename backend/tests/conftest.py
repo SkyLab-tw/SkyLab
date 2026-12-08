@@ -59,6 +59,18 @@ def _clear_proxmox_caches() -> Generator[None, None, None]:
 
 
 @pytest.fixture(autouse=True)
+def _clear_ai_api_caches() -> Generator[None, None, None]:
+    """AI API 認證快取與額度設定快取是程序內快取：每個測試從未載入的狀態開始。"""
+    from app.services.llm_gateway.auth_cache import ai_auth_cache
+    from app.services.resource import quota_service
+
+    ai_auth_cache.clear()
+    quota_service.ai_quota_config_cache.reset()
+    quota_service.ai_model_limits_cache.reset()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _isolate_system_ai_adherence_checks(monkeypatch: pytest.MonkeyPatch) -> None:
     """既有業務單元測試不額外消耗第二組模型回覆。
 
