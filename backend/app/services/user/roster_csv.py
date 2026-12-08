@@ -3,6 +3,9 @@
 One account per row in the first column: an e-mail, or a 學號 that becomes
 ``<學號>@<student e-mail domain>`` (the administrator sets the domain in the
 registration settings). An optional header row (email／學號／帳號) is skipped.
+
+``normalize_email`` reads one roster entry as an address; class rosters use it
+both to look accounts up and to reserve accounts for unregistered addresses.
 """
 
 import csv
@@ -21,6 +24,45 @@ MAX_ROSTER_CSV_BYTES = 1024 * 1024
 _HEADER_VALUES = {"email", "學號", "帳號"}
 # 錯誤訊息裡最多列出幾個沒有網域可補的學號
 _MAX_LISTED_STUDENT_IDS = 5
+# 與 user.email 欄位長度相同
+_MAX_EMAIL_LENGTH = 255
+
+
+def _address_book_form(value: str) -> str | None:
+    """通訊錄複製出來的「王小明 <s1@school.edu>」「<s1@school.edu>」裡角括號中的位址。
+
+    只認「結尾是一對角括號、整格沒有別的角括號」，不是這種寫法回 None。前端
+    ``classWeeks.parseStudentEmails`` 拆輸入框用同一條規則，兩邊讀出來的位址才
+    一樣。用字串比對而不是正規表示式：這一格是老師貼上或上傳的內容，長度不受控，
+    比對時間要跟長度成正比。
+    """
+    if not value.endswith(">") or value.count("<") != 1 or value.count(">") != 1:
+        return None
+    return value[value.index("<") + 1 : -1]
+
+
+def normalize_email(raw: str) -> str | None:
+    """名單上的一格讀成信箱（轉小寫）；讀不出信箱的回 None。
+
+    找既有帳號和替信箱留帳號都只用這一支，同一格不會一邊查不到、一邊又建得
+    起來。這裡只看「像不像一個信箱」，刻意不用 EmailStr：LDAP 帳號的信箱可能
+    是它不收的 ``*.local`` 網域，那種帳號仍要找得到。要拿來新建帳號的信箱另外
+    要過 ``roster_invite_service.can_reserve``。
+    """
+    value = raw.strip()
+    named = _address_book_form(value)
+    if named is not None:
+        value = named.strip()
+    value = value.lower()
+    local, at, domain = value.partition("@")
+    if (
+        not (at and local and domain)
+        or "@" in domain
+        or len(value) > _MAX_EMAIL_LENGTH
+        or any(char.isspace() for char in value)
+    ):
+        return None
+    return value
 
 
 def student_email_domain(session: Session) -> str | None:

@@ -30,13 +30,18 @@ def require_vm_teaching_access(
     teaching_class = session.get(TeachingClass, resource.teaching_class_id)
     if teaching_class is None:
         raise PermissionDeniedError(t("access.teaching_class_not_found"))
-    if resource.user_id == user.id:
-        if teaching_class.status != TeachingClassStatus.active:
-            raise PermissionDeniedError(
-                t("access.resource_not_available_to_students")
-            )
+    if resource.user_id != user.id:
+        require_teaching_access(user, teaching_class.owner_id)
         return resource
-    require_teaching_access(user, teaching_class.owner_id)
+    if teaching_class.status == TeachingClassStatus.active:
+        return resource
+    # 班級不是 active 時只擋學生：開班老師自己那一套機器照老師的判斷走
+    # （同 services.resource.access.require_resource_ownership）
+    require_teaching_access(
+        user,
+        teaching_class.owner_id,
+        detail=t("access.resource_not_available_to_students"),
+    )
     return resource
 
 

@@ -45,6 +45,8 @@ logger = logging.getLogger(__name__)
 
 _EMAIL_CHANGE_HOURS = 1
 _SIGNUP_VERIFICATION_HOURS = 24
+# 註冊表單填的個人資料：放在驗證連結裡，信箱驗證通過才寫進帳號
+_SIGNUP_PROFILE_CLAIMS = ("full_name", "avatar_url")
 
 
 def list_users(*, session: Session, skip: int = 0, limit: int = 100) -> UsersPublic:
@@ -125,6 +127,12 @@ def _prepare_user_delete(*, session: Session, user: User) -> None:
     if teaching_class is not None:
         raise ConflictError(t("user.deleteTeacherHasClasses"))
 
+    # 還在準備中的班級名單一併拿掉，否則老師送出時會替這個帳號建機器。在函式裡
+    # 匯入：班級服務牽動建機與 PVE 一整串模組，使用者服務不必在載入時就帶進來。
+    from app.services.teaching import class_roster_service
+
+    class_roster_service.remove_from_planning_rosters(session, user.id)
+
     # 保留 user／credential 主鍵與所有紀錄，供已接受的 AI 呼叫收尾入帳。
     deleted_at = get_datetime_utc()
     user.deleted_at = deleted_at
@@ -194,20 +202,16 @@ def register_user(*, session: Session, user_in: UserRegister) -> User:
         raise ConflictError(t("user.emailExists"))
     if not settings.emails_enabled:
         raise BadRequestError(t("user.emailVerificationUnavailable"))
+    # 註冊不用登入，填的姓名與頭像在信箱驗證前不能寫進帳號：否則猜得到學號信箱的人
+    # 就能讓老師的班級名單顯示他填的名字。改放進只有收信人拿得到的驗證連結，
+    # confirm_signup 驗證通過才寫入。
     if existing:
         user = existing
         user.token_version += 1
-        # 老師先加進班級名單的帳號沒有姓名：學生來註冊時填的就是他的
-        if user_in.full_name and not user.full_name:
-            user.full_name = user_in.full_name
         session.add(user)
     else:
-        user_create = UserCreate.model_validate(
-            {
-                **user_in.model_dump(),
-                "password": secrets.token_urlsafe(32),
-                "is_active": False,
-            }
+        user_create = UserCreate(
+            email=user_in.email, password=secrets.token_urlsafe(32), is_active=False
         )
         user = user_repo.create_user(session=session, user_create=user_create)
         user.registration_status = "pending_email"
@@ -220,6 +224,11 @@ def register_user(*, session: Session, user_in: UserRegister) -> User:
             "ver": user.token_version,
             "exp": datetime.now(timezone.utc)
             + timedelta(hours=_SIGNUP_VERIFICATION_HOURS),
+            # 沒填也放 None：有這兩個 claim 才代表是驗證前不寫資料的新版連結
+            **{
+                field: getattr(user_in, field) or None
+                for field in _SIGNUP_PROFILE_CLAIMS
+            },
         },
         settings.SECRET_KEY,
         algorithm=security.ALGORITHM,
@@ -261,6 +270,11 @@ def confirm_signup(*, session: Session, token: str, password: str) -> str:
         raise BadRequestError(t("user.emailVerificationInvalid"))
     ensure_password_complexity(password)
     approval_required = get_policy(session).approval_required
+    # 註冊時填的姓名與頭像到這裡才寫入；修正前寄出的連結沒有這些 claim，欄位不動。
+    # 每次註冊都會讓舊連結作廢，所以生效的是收得到信的人最後一次填的。
+    profile = {
+        field: claims[field] for field in _SIGNUP_PROFILE_CLAIMS if field in claims
+    }
     result = session.execute(
         update(User)
         .where(
@@ -277,6 +291,7 @@ def confirm_signup(*, session: Session, token: str, password: str) -> str:
             is_active=not approval_required,
             registration_status=("pending_review" if approval_required else "approved"),
             token_version=user.token_version + 1,
+            **profile,
         )
     )
     if result.rowcount != 1:

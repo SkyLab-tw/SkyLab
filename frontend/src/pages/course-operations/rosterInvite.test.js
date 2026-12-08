@@ -1,5 +1,6 @@
-import { describe, expect, test } from "vitest";
-import { emailsAfterInvite, invitableEmails, pendingInviteEmails } from "./rosterInvite";
+import { beforeAll, describe, expect, test } from "vitest";
+import i18n from "../../i18n";
+import { emailsAfterInvite, invitableEmails, pendingInviteEmails, rejectedRosterEmails, rosterProblemNotices } from "./rosterInvite";
 
 /*
  * 名單上還沒有帳號的信箱可以「先加入名單」（學生還沒註冊、老師要先建機）。
@@ -49,5 +50,82 @@ describe("emailsAfterInvite", () => {
     });
 
     expect(left).toEqual(["11056001", "t1@x.edu"]);
+  });
+
+  test("有帳號但現在不能加入的（停用、待審等）也留著讓老師看", () => {
+    const left = emailsAfterInvite("off@x.edu\nnew@x.edu", ["off@x.edu", "new@x.edu"], {
+      added: 1,
+      unavailable: [{ email: "off@x.edu", reason: "inactive" }],
+    });
+
+    expect(left).toEqual(["off@x.edu"]);
+  });
+});
+
+/*
+ * 名單加入的回應裡，讀不出 Email 的值（invalid_email）與有帳號但現在不能加入的
+ * （unavailable：停用、已刪除、註冊待審、被退回、同信箱有好幾個帳號）。
+ * 兩個頁面加入學生、匯入 CSV、從群組匯入都要說出原因，不能默默略過。
+ */
+describe("rosterProblemNotices", () => {
+  const fakeT = (key, { list }) => `${key}|${list}`;
+
+  test("格式錯誤一句、每個原因各一句", () => {
+    const notices = rosterProblemNotices({
+      invalid_email: ["11056001"],
+      unavailable: [
+        { email: "a@x.edu", reason: "inactive" },
+        { email: "b@x.edu", reason: "pending_review" },
+        { email: "c@x.edu", reason: "inactive" },
+      ],
+    }, fakeT);
+
+    expect(notices).toEqual([
+      "RosterRefusal.invalidEmail|11056001",
+      "RosterRefusal.inactive|a@x.edu、c@x.edu",
+      "RosterRefusal.pending_review|b@x.edu",
+    ]);
+  });
+
+  test("沒有問題、或舊後端沒有這些欄位時一句都沒有", () => {
+    expect(rosterProblemNotices({ invalid_email: [], unavailable: [] }, fakeT)).toEqual([]);
+    expect(rosterProblemNotices({}, fakeT)).toEqual([]);
+    expect(rosterProblemNotices(undefined, fakeT)).toEqual([]);
+  });
+
+  test("不認得的原因（較新的後端）用通用的說法，不會顯示原始代碼", () => {
+    expect(rosterProblemNotices({ unavailable: [{ email: "a@x.edu", reason: "frozen" }] }, fakeT)).toEqual([
+      "RosterRefusal.other|a@x.edu",
+    ]);
+  });
+});
+
+describe("RosterRefusal 語系", () => {
+  beforeAll(() => i18n.loadLanguages(["en", "ja"]));
+
+  test.each(["zh-TW", "en", "ja"])("%s 每個原因都有翻譯", (lng) => {
+    const t = i18n.getFixedT(lng, "teaching");
+    const reasons = ["inactive", "deleted", "pending_review", "rejected", "duplicate", "frozen"];
+    const notices = rosterProblemNotices({
+      invalid_email: ["11056001"],
+      unavailable: reasons.map((reason) => ({ email: `${reason}@x.edu`, reason })),
+    }, t);
+
+    expect(notices).toHaveLength(reasons.length + 1);
+    for (const notice of notices) expect(notice).not.toMatch(/RosterRefusal/);
+    expect(notices[0]).toContain("11056001");
+  });
+});
+
+describe("rejectedRosterEmails", () => {
+  test("沒加進去、要留在輸入框修的：找不到、角色不符、格式錯誤、有帳號但不能加入", () => {
+    expect(rejectedRosterEmails({
+      added: 1,
+      not_found: ["n@x.edu"],
+      invalid_role: ["admin@x.edu"],
+      invalid_email: ["11056001"],
+      unavailable: [{ email: "off@x.edu", reason: "inactive" }],
+    })).toEqual(["n@x.edu", "admin@x.edu", "11056001", "off@x.edu"]);
+    expect(rejectedRosterEmails({ added: 0 })).toEqual([]);
   });
 });

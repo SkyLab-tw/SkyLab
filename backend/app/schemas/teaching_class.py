@@ -3,30 +3,12 @@
 import uuid
 from datetime import date, datetime, time
 from typing import Any, Literal
-from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.i18n import t
 from app.domain.class_schedule import MAX_SLOTS
-
-
-def _require_known_timezone(value: str | None) -> str | None:
-    """時區必須是 IANA 名稱。
-
-    排程器每一輪都會對每個班級做 ``ZoneInfo(teaching_class.timezone)``；
-    存進一個 "Taipei" 或 "UTC+8" 這種值，整輪的到期回收與週期開機視窗
-    都會跟著中斷，影響的是所有班級，不只這一班。
-    """
-    if value is None:
-        return value
-    try:
-        ZoneInfo(value)
-    except (KeyError, ValueError, OSError) as exc:
-        # ZoneInfoNotFoundError 是 KeyError；空字串、路徑字元是 ValueError；
-        # 部分平台對目錄名稱（例如 "America"）會丟 OSError
-        raise ValueError(t("availability.invalid_timezone")) from exc
-    return value
+from app.schemas.common import require_known_timezone
 
 
 class ScheduleSlotIn(BaseModel):
@@ -54,7 +36,7 @@ class ClassCreate(BaseModel):
     boot_lead_minutes: int = Field(default=10, ge=0, le=120)
     shutdown_grace_minutes: int = Field(default=30, ge=0, le=240)
 
-    check_timezone = field_validator("timezone")(_require_known_timezone)
+    check_timezone = field_validator("timezone")(require_known_timezone)
 
 
 class ClassPatch(BaseModel):
@@ -71,7 +53,7 @@ class ClassPatch(BaseModel):
     boot_lead_minutes: int | None = Field(default=None, ge=0, le=120)
     shutdown_grace_minutes: int | None = Field(default=None, ge=0, le=240)
 
-    check_timezone = field_validator("timezone")(_require_known_timezone)
+    check_timezone = field_validator("timezone")(require_known_timezone)
 
 
 class ClassExtend(BaseModel):

@@ -22,7 +22,7 @@ When the window is too narrow for the whole tab bar of an active class, the tabs
 ## Before you start
 
 - Create the class first in [Class setup](/manual/class-setup); the workspace opens for an existing class.
-- Besides student accounts, other teachers' accounts can be added by email or CSV and become students of this class; administrator accounts and the teacher who owns the class cannot be added. While the class is being set up, students who have not registered yet can be added in advance; students added late, once the class is active, must have finished registering (see [Add students](#add-students)).
+- Besides student accounts, other teachers' accounts can be added by email or CSV and become students of this class; administrator accounts, the teacher who owns the class, and accounts that are deactivated, deleted, still awaiting an administrator's approval or rejected cannot be added. While the class is being set up, students who have not registered yet can be added in advance; students added late, once the class is active, must have finished registering (see [Add students](#add-students)).
 - At least one published course environment must exist (see [Teaching Environments](/manual/course-templates)), or you create one from the **Teaching Environment** tab.
 
 ## Step by step
@@ -63,7 +63,7 @@ To paste email addresses:
 
 1. Open **Add Students** and click **Add students** (when the roster is empty, the button is in the middle of the list).
 2. Enter the emails, separated by commas or line breaks.
-3. Click **Add students**. A notice reports how many students were added, which accounts were not found, and which can't be added (administrator accounts, or the teacher who owns this class).
+3. Click **Add students**. A notice reports how many students were added, which accounts were not found, and which can't be added (administrator accounts, or the teacher who owns this class), as well as values that are not valid emails and accounts that can't be used right now (deactivated, deleted, still awaiting approval or rejected, with the reason).
 
 To import a CSV file:
 
@@ -77,8 +77,8 @@ Add students after the class is active (for example, a student who joins after t
 
 - The roster shows **Roster locked; you can add N more students late** (administrators see **Roster locked; you can still add students late**). Click **Add students**, enter the emails, then click **Add and build machines**. A notice reports how many were added (**Added N students; building their machines**) and which accounts were not found or can't be added.
 - Each student you add gets a set of machines identical to their classmates' right away, without administrator review. A student added late can't be removed afterwards, so check the emails before you add them.
-- Only accounts that have finished registering can be added late. An email with no account, or whose account has not finished registering (for example, another class added the email to its roster in advance and the student has not registered yet), is listed as not found and is not added; ask the student to register first, then add them again. Other teachers' accounts can be added late too; administrator accounts and the teacher who owns the class cannot.
-- On the roster, a student added late is marked **Added late**, and the **Machines** column shows **Building N/M** until all of their machines are built. If a machine could not be built, it shows **Failed N/M**; if the machines were built but their network settings (such as the firewall) could not be applied, it shows **Network settings failed**. In either case, click **Retry**: only that student is processed again, and it does not use up another late addition. If a build makes no progress for 30 minutes (for example, because the build service stopped), the system marks it as failed automatically within about a minute, and you can then retry it the same way.
+- Only accounts that have finished registering can be added late. An email with no account, or whose account has not finished registering (for example, another class added the email to its roster in advance and the student has not registered yet), is listed as not found and is not added; ask the student to register first, then add them again. Other teachers' accounts can be added late too; administrator accounts and the teacher who owns the class cannot. Accounts that are deactivated, deleted, still awaiting approval or rejected are not added late either, no machines are built for them, and the notice says why.
+- On the roster, a student added late is marked **Added late**, and the **Machines** column shows **Building N/M** until all of their machines are built. Once they are built, their network settings (such as the firewall) still have to be applied; meanwhile the column shows **Setting up network**, and the student shows as ready only after that finishes. If a machine could not be built, it shows **Failed N/M**; if the machines were built but their network settings (such as the firewall) could not be applied, it shows **Network settings failed**. In either case, click **Retry**: only that student is processed again, and it does not use up another late addition. If a build makes no progress for 30 minutes (for example, because the build service stopped), the system marks it as failed automatically within about a minute, and you can then retry it the same way.
 - The machines are built powered off. During class time, the system starts them within about a minute; outside class time they stay off, and from then on they follow the class schedule like their classmates' machines.
 - How many students can be added late to a class is limited by an administrator in [Resource Policies](/manual/governance) (5 by default). Every student added late to the class counts, whoever added them. When the limit is used up, the roster shows **Late-addition limit (N) reached; contact an administrator** and **Add students** is disabled; to add more, ask an administrator to add them for you. When the limit is set to 0, the roster shows **Only administrators can add students late to this class** instead. Administrators are not bound by the limit.
 - The build progress and **Retry** are shown only while the class is active; after the class is archived, a student added late keeps only the **Added late** mark. **Import CSV**, **Import from group**, removing students and **Build a set of machines for the teacher too** remain available only while the class is being set up.
@@ -89,7 +89,7 @@ Add students after the class is active (for example, a student who joins after t
 
 1. Click **Import from group**.
 2. Choose a group an administrator has set up (for example one school class); the menu shows how many students each group has.
-3. Click **Import**. The group's current students are added and anyone already on the roster is skipped. Teacher or administrator accounts in the group are listed in the notice and not added.
+3. Click **Import**. The group's current students are added and anyone already on the roster is skipped. Teacher or administrator accounts in the group are listed in the notice and not added. Student accounts that are deactivated, still awaiting approval or rejected are not added either, and the notice says why.
 
 The import copies the group as it is now: later changes to the group, or deleting it, do not change this class.
 
@@ -194,7 +194,7 @@ When the status card says **Some machines or network settings failed**:
 
 1. Click **⋯** → **Extend**.
 2. In **Extend the course**, pick a new **Extend class end date** later than the current end date.
-3. Click **Extend**. New sessions are added to the schedule and the machines' expiry dates are pushed back to the new end date.
+3. Click **Extend**. New sessions are added to the schedule and the machines' expiry dates are pushed back to the new end date. Machines that were queued for deletion after expiring are taken out of the queue; a machine whose deletion has already started can't be kept and is left as it is.
 
 ![Extend the class (numbers match the steps above)](/manual-shots/en/class-workspace/s15.webp)
 
@@ -214,9 +214,9 @@ After archiving, the **⋯** menu disappears and the schedule, roster and machin
 | --- | --- | --- |
 | Boot lead time | How early the class machines start before class | Options: **Boot on time**, 5, 10, 15 or 30 minutes early |
 | Shutdown after class | Grace period before machines shut down after class | Options: **At class end**, 10, 30 or 60 minutes after |
-| Emails (Add students) | Student emails, separated by commas or line breaks | Other teachers' accounts are accepted, administrator accounts and the teacher who owns this class are not; while the class is being set up, emails without an account need a separate click on **Add to roster now**; once the class is active, only registered accounts can be added late, they can't be removed, and their number is limited |
+| Emails (Add students) | Student emails, separated by commas or line breaks | Other teachers' accounts are accepted; administrator accounts, the teacher who owns this class, and deactivated accounts or registrations not yet approved are not; while the class is being set up, emails without an account need a separate click on **Add to roster now**; once the class is active, only registered accounts can be added late, they can't be removed, and their number is limited |
 | CSV file | First column: email or student ID | Maximum 1 MB; UTF-8 or Big5 |
-| Group (Import from group) | A group set up by an administrator | Only its student accounts are added |
+| Group (Import from group) | A group set up by an administrator | Only its usable student accounts are added |
 | Topic / task | Title of the week shown to students | Required before a week can be published |
 | Task files | Files attached to the week | Up to 100 MB per file |
 | Draft / Publish | Whether students can see the week | Saved with **Save weekly content** |
@@ -231,7 +231,7 @@ After archiving, the **⋯** menu disappears and the schedule, roster and machin
 - The course period (start to end, including extensions) can be at most 104 weeks.
 - A class has 1 to 7 weekly time slots; two time slots on the same day cannot overlap, and the course period must contain at least one class day.
 - Week 1 is the calendar week (Monday to Sunday) of the first session. In a class that meets more than once a week, the sessions of one calendar week share a week number, and each has its own topic, files, publishing status and AI Check.
-- Changing the dates or the time slots in **Edit class & schedule** regenerates the sessions. Changing the day or time of a time slot keeps the content of its sessions and only moves their dates; a new time slot adds empty sessions. Sessions that no longer fit (a removed time slot, a shorter period) are deleted when they are still empty; when any of them already has a topic, files, a published status or an AI Check, the change is refused and the dates of those sessions are listed.
+- Changing the dates or the time slots in **Edit class & schedule** regenerates the sessions. Each time slot keeps its sessions in order: its first session stays its first session, its second stays its second, and so on, with their topics, files, publishing status and AI Check; only their dates and week numbers change. Week numbers are counted again from the first session, so adding, removing or moving a time slot can change the week number shown on the sessions of the other time slots, but not their dates or content. A new time slot, or one that now meets more often, gets empty sessions. When a time slot now meets fewer times (for example after a shorter period or a move to another day), its last sessions no longer fit, and a removed time slot loses all of its sessions. These are deleted when they are still empty; when any of them already has a topic, files, a published status or an AI Check, the change is refused and the dates of those sessions are listed.
 - **Class Monitoring** and **AI Check** open only after the class passes review and every student's machines are built.
 - **Start all** and **Shut down all** work only while the class is active. Machines started outside class time shut down automatically when the practice time is up.
 - While a class is waiting for review or provisioning, the page refreshes itself every few seconds.

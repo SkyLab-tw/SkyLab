@@ -4,7 +4,8 @@
  * 每個帳號一份設定檔。金鑰在瀏覽器裡產生，私鑰只寫進下載的檔案，送給後端的只有公鑰；
  * 瀏覽器不能產生金鑰（太舊或不是 https）時，改請使用者貼上自己 WireGuard 的公鑰。
  * 後端的連線授權跟連線 App 一樣是限時的，但這裡沒有 App 在背景續期：時間到了要回來按
- * 「啟用連線」。通道位址、Gateway 公鑰與端點不變，所以設定檔下載一次就好。
+ * 「啟用連線」。通道位址、Gateway 公鑰與端點不變，所以設定檔下載一次就好；管理員改了這些
+ * 設定時，啟用的回應會帶 config_outdated，這裡提醒使用者重新產生（不擋啟用）。
  * 平台沒有私鑰，設定檔只能在產生當下下載；對話框關掉之後要再拿就得重新產生。
  */
 
@@ -69,6 +70,9 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
   /* 剛註冊完拿到的內容：{ text, downloadable }。downloadable＝金鑰是這裡產生的，text 含私鑰、
      只放在記憶體裡給「再下載一次」用；自己的金鑰則是要貼進通道設定的那一段，顯示在畫面上 */
   const [fresh, setFresh] = useState(null);
+  /* 上次啟用時後端比對出來的：使用者手上那份檔案寫的是改過之前的連線設定。
+     要連 Gateway 才查得到 Gateway 公鑰，所以只有啟用的回應有，狀態查詢沒有 */
+  const [outdated, setOutdated] = useState(false);
   const [copied, setCopied] = useState(false);
   const copiedTimerRef = useRef(null);
   const keyInputRef = useRef(null);
@@ -94,6 +98,7 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
     const text = buildWireGuardConfig({ privateKey, config });
     if (privateKey) saveFile(text);
     setFresh({ text, downloadable: Boolean(privateKey) });
+    setOutdated(false);
     setReplacing(false);
     setPublicKey("");
     setKeyFlagged(false);
@@ -138,6 +143,7 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
     setBusy("activate");
     try {
       const config = await WireGuardService.activateManualConfig();
+      setOutdated(Boolean(config.config_outdated));
       await cache.refreshManualConfig();
       toast.success(t("WireGuardConfigDialog.activated", { time: formatShortDateTime(config.expires_at) }));
     } catch (err) {
@@ -171,6 +177,7 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
     try {
       await cache.setManualConfig(await WireGuardService.removeManualConfig());
       setFresh(null);
+      setOutdated(false);
       setReplacing(false);
       toast.success(t("WireGuardConfigDialog.removed"));
     } catch (err) {
@@ -347,6 +354,13 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
               : t("WireGuardConfigDialog.inactiveHint", { duration })}
           </span>
         </div>
+
+        {outdated && (
+          <p className={styles.warnBlock} role="alert">
+            <MIcon name="warning" size={16} />
+            <span>{t("WireGuardConfigDialog.configOutdated")}</span>
+          </p>
+        )}
 
         <div className={styles.fact}>
           <span className={styles.sectionLabel}>{t("WireGuardConfigDialog.addressLabel")}</span>

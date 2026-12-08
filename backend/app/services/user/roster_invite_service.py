@@ -30,7 +30,7 @@ from app.exceptions import BadRequestError
 from app.models import User, UserRole
 from app.repositories import user as user_repo
 from app.repositories.ldap_config import get_ldap_config
-from app.services.user import audit_service
+from app.services.user import audit_service, roster_csv
 from app.services.user.registration_policy_service import get_policy
 
 # 還沒完成註冊的帳號（自己註冊到一半，或老師先加進名單的）共用這個狀態
@@ -63,11 +63,18 @@ def invite_available(session: Session) -> bool:
     return bool(ldap.enabled and ldap.auto_create_users)
 
 
-def _valid_email(value: str) -> str | None:
+def can_reserve(email: str) -> bool:
+    """這個信箱（``roster_csv.normalize_email`` 讀出來的）能不能拿來留一個新帳號。
+
+    留下的帳號要靠學生用這個信箱完成註冊，所以要是 EmailStr 收的信箱；而且
+    EmailStr 整理過之後還要是同一個字串，存進去的才找得回來（找帳號用的就是
+    ``normalize_email`` 的結果）。名單找不到帳號時，也用這裡決定那一格算「找
+    不到、可以先加入」還是「不是有效的 Email」，兩邊才不會說法不一。
+    """
     try:
-        return str(_EMAIL.validate_python(value)).lower()
+        return str(_EMAIL.validate_python(email)).lower() == email
     except ValidationError:
-        return None
+        return False
 
 
 def invite_students(
@@ -79,9 +86,12 @@ def invite_students(
 ) -> tuple[list[User], list[str], list[str]]:
     """替還沒有帳號的信箱各建一個待註冊的學生帳號。
 
-    回傳 ``(可加入名單的帳號, 不是有效 Email 的值, 不是學生帳號的信箱)``；最後一項
-    只會出現在另一個請求剛好同時用同一個信箱建了別種帳號的時候。不 commit，由
-    呼叫端和名單異動一起送出。
+    回傳 ``(新留的帳號, 不是有效 Email 的值, 已經有帳號的信箱)``。信箱的讀法與
+    「已經有帳號」的判斷和名單找帳號同一套（``roster_csv.normalize_email``、不分
+    大小寫），所以名單那邊查不到、這裡卻已經有帳號，只會是查完之後剛好有人用
+    這個信箱註冊（或管理員剛建好、另一位老師也在加同一個人）。那些帳號能不能
+    進名單不在這裡決定，交回呼叫端照名單規則判斷。不 commit，由呼叫端和名單
+    異動一起送出。
     """
     if not invite_available(session):
         raise BadRequestError(t("teachingClasses.inviteUnavailable"))
@@ -91,8 +101,8 @@ def invite_students(
     for raw in emails:
         if not raw.strip():
             continue
-        email = _valid_email(raw)
-        if email is None:
+        email = roster_csv.normalize_email(raw)
+        if email is None or not can_reserve(email):
             if raw not in invalid:
                 invalid.append(raw)
         elif email not in wanted:
@@ -102,13 +112,17 @@ def invite_students(
             t("teachingClasses.inviteTooMany", limit=MAX_INVITES_PER_REQUEST)
         )
 
+    # 唯一索引分大小寫，擋不住只差在大小寫的帳號（LDAP 照目錄原樣存信箱）：
+    # 寫入前用同一個不分大小寫的查詢再確認一次
+    existing = user_repo.users_by_email_ignoring_case(session=session, emails=wanted)
+    taken = [email for email in wanted if email in existing]
     # 這個密碼沒有人知道，帳號也還是停用的；整批共用一個雜湊，免得上百位學生
     # 各算一次 argon2 讓請求卡好幾秒。學生完成註冊時會換成自己的密碼或登入來源。
     unusable_hash = get_password_hash(secrets.token_urlsafe(32))
     users: list[User] = []
-    invalid_role: list[str] = []
-    created: list[str] = []
     for email in wanted:
+        if email in existing:
+            continue
         user = User(
             email=email,
             role=UserRole.student,
@@ -121,18 +135,16 @@ def invite_students(
             with session.begin_nested():
                 session.add(user)
         except IntegrityError:
-            # 查帳號和寫入之間，學生剛好自己註冊了（或另一位老師也在加同一個人）
-            existing = user_repo.get_user_by_email(session=session, email=email)
-            if existing is None:
+            # 確認和寫入之間，同一個信箱剛好有了帳號
+            if not user_repo.users_by_email_ignoring_case(
+                session=session, emails=[email]
+            ):
                 raise
-            if existing.role != UserRole.student:
-                invalid_role.append(email)
-                continue
-            user = existing
-        else:
-            created.append(email)
+            taken.append(email)
+            continue
         users.append(user)
 
+    created = [user.email for user in users]
     if created:
         preview = ", ".join(created[:_AUDIT_EMAIL_PREVIEW])
         rest = len(created) - _AUDIT_EMAIL_PREVIEW
@@ -147,4 +159,4 @@ def invite_students(
             ),
             commit=False,
         )
-    return users, invalid, invalid_role
+    return users, invalid, taken

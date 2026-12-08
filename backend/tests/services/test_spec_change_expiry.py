@@ -84,6 +84,10 @@ def resource(monkeypatch: pytest.MonkeyPatch, window) -> SimpleNamespace:
     monkeypatch.setattr(
         expiry_service.resource_repo, "get_resource_by_vmid", lambda *, session, vmid: res
     )
+    # scheduled_deletion_at 有值但沒有排在佇列裡的刪除單（收回 TTL 刪除單見 test_expiry_service）
+    monkeypatch.setattr(
+        expiry_service.deletion_service, "list_active_for_vmids", lambda **_kwargs: {}
+    )
     return res
 
 

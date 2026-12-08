@@ -48,6 +48,7 @@
   "wireguard.revokePeerFailed": "Gateway VM 上で WireGuard ピアを削除できませんでした",
   "wireguard.inspectStateFailed": "Gateway VM 上の WireGuard の状態を確認できませんでした",
   "wireguard.manualConfigNotFound": "WireGuard の設定ファイルはまだ作成されていません",
+  "wireguard.publicKeyRetired": "この WireGuard 公開鍵は削除された設定ファイルで使われていたため、再び使うことはできません。新しい鍵ペアを生成してください",
 
   "ipManagement.gatewayIpLabel": "ゲートウェイ IP",
   "ipManagement.gatewayVmIpLabel": "Gateway VM IP",

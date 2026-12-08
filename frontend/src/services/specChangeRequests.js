@@ -45,6 +45,10 @@ export const SpecChangeRequestsService = {
     );
   },
 
+  /**
+   * 審核（body: { status, review_comment, timezone }）；timezone 是核准者瀏覽器的 IANA 時區，
+   * 核准延期時申請的日期以他當地的那一天計，不帶時後端以 UTC 計
+   */
   review(requestId, body) {
     return apiPost(`/api/v1/spec-change-requests/${requestId}/review`, body);
   },

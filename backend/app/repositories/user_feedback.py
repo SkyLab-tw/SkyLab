@@ -2,8 +2,9 @@
 
 import uuid
 from collections.abc import Sequence
+from datetime import datetime
 
-from sqlalchemy import delete, func
+from sqlalchemy import delete, func, text
 from sqlalchemy.orm import selectinload
 from sqlmodel import Session, col, select
 
@@ -13,6 +14,10 @@ from app.models.user_feedback import (
     UserFeedbackCategory,
     UserFeedbackStatus,
 )
+
+# 附圖儲存量檢查的鎖：兩個 int4 的 advisory lock，第一個是這個命名空間（"SKFB"），
+# 第二個是使用者 id 的雜湊；雜湊撞到只是兩個人偶爾互相排隊，不影響正確性
+_ATTACHMENT_BUDGET_LOCK_NAMESPACE = 0x534B4642
 
 
 def create_feedback(
@@ -110,6 +115,51 @@ def get_attachment(
         UserFeedbackAttachment.feedback_id == feedback_id,
     )
     return session.exec(statement).first()
+
+
+def lock_user_attachments(*, session: Session, user_id: uuid.UUID) -> None:
+    """鎖住這個人的附圖儲存量檢查，交易結束（commit／rollback）時自動釋放。
+
+    交易層級的鎖：連線經 PgBouncer transaction pooling，session 層級的鎖會留在
+    被別人接手的連線上。非 PostgreSQL（單元測試的 SQLite）沒有 advisory lock，直接略過。
+    """
+    if session.get_bind().dialect.name != "postgresql":
+        return
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(:namespace, hashtext(:user_id))"),
+        {"namespace": _ATTACHMENT_BUDGET_LOCK_NAMESPACE, "user_id": str(user_id)},
+    )
+
+
+# 大小用 SQL 的 length() 在資料庫裡算，不把圖片內容讀出來：PostgreSQL 的 length(bytea)
+# 與 octet_length 是同一個函式，只看 TOAST 指標記的原始長度、不解壓；SQLite 的
+# length(blob) 也是位元組數。octet_length 在較舊的 SQLite 沒有，所以用 length。
+_ATTACHMENT_BYTES = func.coalesce(func.sum(func.length(UserFeedbackAttachment.data)), 0)
+
+
+def sum_attachment_bytes(*, session: Session) -> int:
+    """全站已存的附圖總大小（位元組）"""
+    statement = select(_ATTACHMENT_BYTES).select_from(UserFeedbackAttachment)
+    return int(session.exec(statement).one())
+
+
+def sum_user_attachment_bytes_since(
+    *, session: Session, user_id: uuid.UUID, since: datetime
+) -> int:
+    """這個人在 ``since`` 之後送出的回饋，附圖合計多大（位元組）"""
+    statement = (
+        select(_ATTACHMENT_BYTES)
+        .select_from(UserFeedbackAttachment)
+        .join(
+            UserFeedback,
+            col(UserFeedback.id) == col(UserFeedbackAttachment.feedback_id),
+        )
+        .where(
+            col(UserFeedback.user_id) == user_id,
+            col(UserFeedback.created_at) >= since,
+        )
+    )
+    return int(session.exec(statement).one())
 
 
 def count_open_feedback(*, session: Session) -> int:

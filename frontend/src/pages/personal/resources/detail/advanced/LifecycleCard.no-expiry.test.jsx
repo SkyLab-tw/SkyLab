@@ -6,7 +6,7 @@
  */
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { resources, specs, i18n, auth, toast } = vi.hoisted(() => ({
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
@@ -32,6 +32,8 @@ const { default: AdvancedSettingsTab } = await import("../AdvancedSettingsTab");
 const { withQueryClient } = await import("../../../../../queries/testing");
 
 const REASON = "研究室長期服務，不再設到期日";
+/* 管理員調整一律帶瀏覽器時區：選的日期是他當地的那一天 */
+const BROWSER_TZ = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 let host, root;
 async function flush() {
@@ -151,7 +153,7 @@ it("an admin changes the expiry directly, to no expiry or to a date", async () =
   const loadsBefore = resources.get.mock.calls.length;
   await submitDialog();
 
-  expect(resources.updateExpiryDirect).toHaveBeenCalledWith(105, { expiry_date: null });
+  expect(resources.updateExpiryDirect).toHaveBeenCalledWith(105, { expiry_date: null, timezone: BROWSER_TZ() });
   expect(specs.create).not.toHaveBeenCalled();
   expect(toast.success).toHaveBeenCalledWith("LifecycleCard.expiryRemoved");
   /* 立刻生效：機器資料要重抓 */
@@ -165,8 +167,48 @@ it("an admin can put an expiry date on a machine that has none", async () => {
   await type(document.querySelector("#adj-date"), "2099-06-30");
   await submitDialog();
 
-  expect(resources.updateExpiryDirect).toHaveBeenCalledWith(105, { expiry_date: "2099-06-30" });
+  expect(resources.updateExpiryDirect).toHaveBeenCalledWith(105, { expiry_date: "2099-06-30", timezone: BROWSER_TZ() });
   expect(toast.success).toHaveBeenCalledWith("LifecycleCard.expiryUpdated");
+});
+
+describe("the date an admin picks is a day where the admin is", () => {
+  const previousTz = process.env.TZ;
+  beforeEach(() => { process.env.TZ = "Asia/Taipei"; });
+  afterEach(() => {
+    vi.useRealTimers();
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
+  });
+
+  it("in Taiwan a picked date shows as that day and saves back unchanged", async () => {
+    /* 上次選 2099-12-20：後端存的是台灣那天的最後一刻（UTC 15:59:59） */
+    await renderTab(
+      machine({ expiry_date: null, window_end_at: "2099-12-20T15:59:59Z" }),
+      { id: "a1", role: "admin" },
+    );
+    const opts = { year: "numeric", month: "2-digit", day: "2-digit" };
+    expect(host.textContent).toContain(new Date(2099, 11, 20).toLocaleDateString("zh-TW", opts));
+    expect(host.textContent).not.toContain(new Date(2099, 11, 21).toLocaleDateString("zh-TW", opts));
+
+    await click(buttonWith("LifecycleCard.adjustExpiry"));
+    expect(document.querySelector("#adj-date").value).toBe("2099-12-20");
+    await submitDialog();
+
+    /* 不改直接存：帶著時區送回同一天，後端存回同一個時刻 */
+    expect(resources.updateExpiryDirect).toHaveBeenCalledWith(105, { expiry_date: "2099-12-20", timezone: "Asia/Taipei" });
+  });
+
+  it("just after midnight in Taiwan the earliest pick is tomorrow there, not today", async () => {
+    /* 台灣 12/20 03:00，UTC 還是 12/19：後端以台灣的今天比較，12/20 已經不能選 */
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2099-12-19T19:00:00Z"));
+    await renderTab(machine({ expiry_date: null }), { id: "a1", role: "admin" });
+
+    await click(buttonWith("LifecycleCard.adjustExpiry"));
+    const input = document.querySelector("#adj-date");
+    expect(input.min).toBe("2099-12-21");
+    expect(input.value).toBe("2099-12-21");
+  });
 });
 
 it("class machines follow their class, so nobody adjusts their expiry here", async () => {

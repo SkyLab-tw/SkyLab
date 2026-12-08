@@ -239,7 +239,9 @@ def login_ldap(
         user.is_active = True
         user.registration_status = "approved"
         user.auth_source = "ldap"
-        user.full_name = user.full_name or info.full_name
+        # 帳號上的姓名沒經過信箱驗證（修正前的註冊表單會直接寫進來，誰都能送）：
+        # 以目錄的為準，目錄沒給才留著
+        user.full_name = info.full_name or user.full_name
         # 還沒點的信箱驗證連結一併作廢
         user.token_version += 1
         session.add(user)

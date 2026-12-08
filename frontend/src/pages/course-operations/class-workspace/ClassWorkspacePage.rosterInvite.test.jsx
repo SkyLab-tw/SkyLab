@@ -169,6 +169,26 @@ test("不是有效 Email 的值留在視窗裡讓老師修", async () => {
   expect(toast.warning).toHaveBeenCalledWith(tt("UnregisteredInvite.invalidEmailMsg", { count: 1, list: "11056001" }));
 });
 
+test("讀不出 Email 的值、停用或待審的帳號不會默默略過：提示裡說出原因", async () => {
+  vi.spyOn(TeachingClassesService, "addStudents").mockResolvedValue({
+    added: 1,
+    not_found: [],
+    invalid_role: [],
+    invalid_email: ["11056001"],
+    unavailable: [{ email: "off@example.com", reason: "inactive" }, { email: "wait@example.com", reason: "pending_review" }],
+    invite_available: false,
+    class: { id: "c1" },
+  });
+  const { container } = await mount();
+
+  await addEmails(container, "ben@example.com\n11056001\noff@example.com\nwait@example.com");
+
+  const [message] = toast.success.mock.calls.at(-1);
+  expect(message).toContain(tt("RosterRefusal.invalidEmail", { list: "11056001" }));
+  expect(message).toContain(tt("RosterRefusal.inactive", { list: "off@example.com" }));
+  expect(message).toContain(tt("RosterRefusal.pending_review", { list: "wait@example.com" }));
+});
+
 test("匯入 CSV 有信箱還沒有帳號時，帶進加入學生的視窗讓老師決定", async () => {
   vi.spyOn(TeachingClassesService, "importStudents").mockResolvedValue({
     added: 3, not_found: ["a@example.com", "b@example.com"], invalid_role: [], invite_available: true, class: { id: "c1" },

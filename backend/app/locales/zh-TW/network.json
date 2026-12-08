@@ -48,6 +48,7 @@
   "wireguard.revokePeerFailed": "無法在 Gateway VM 上撤銷 WireGuard peer",
   "wireguard.inspectStateFailed": "無法在 Gateway VM 上檢查 WireGuard 狀態",
   "wireguard.manualConfigNotFound": "還沒有產生 WireGuard 設定檔",
+  "wireguard.publicKeyRetired": "這把 WireGuard 公鑰屬於已經移除的設定檔，不能再用，請產生一組新的金鑰",
 
   "ipManagement.gatewayIpLabel": "閘道 IP",
   "ipManagement.gatewayVmIpLabel": "Gateway VM IP",

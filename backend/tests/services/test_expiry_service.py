@@ -5,19 +5,29 @@
 
 from __future__ import annotations
 
+import logging
 import random
 import uuid
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
+from pydantic import ValidationError
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.core.i18n import t
-from app.exceptions import BadRequestError, NotFoundError, PermissionDeniedError
+from app.exceptions import (
+    BadRequestError,
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+)
 from app.models import (
     AuditLog,
+    DeletionRequest,
+    DeletionRequestStatus,
     Resource,
     SpecChangeRequest,
     SpecChangeRequestStatus,
@@ -29,8 +39,10 @@ from app.models import (
 )
 from app.repositories import user as user_repo
 from app.schemas import SpecChangeRequestCreate, SpecChangeRequestReview, UserCreate
-from app.services.resource import expiry_service
+from app.schemas.resource import DirectExpiryUpdateRequest
+from app.services.resource import deletion_service, expiry_service
 from app.services.vm import spec_change_service
+from app.utils.timeutil import normalize_datetime
 
 REASON = "研究室長期服務，不再設到期日"
 TODAY = datetime.now(timezone.utc).date()
@@ -419,3 +431,398 @@ def test_admin_change_respects_gpu_reservations(db: Session) -> None:
         admin=admin,
     )
     assert _window_end(db, request).date() == TODAY + timedelta(days=20)
+
+
+# ---------------------------------------------------------------------------
+# 選的日期是操作者當地的那一天
+# ---------------------------------------------------------------------------
+
+
+def _local_end(day: date, zone: str) -> datetime:
+    return datetime.combine(day, time(23, 59, 59), tzinfo=ZoneInfo(zone))
+
+
+@pytest.mark.parametrize(
+    ("zone", "expected"),
+    [
+        ("Asia/Taipei", datetime(2026, 12, 20, 15, 59, 59, tzinfo=timezone.utc)),
+        (
+            "America/Los_Angeles",
+            datetime(2026, 12, 21, 7, 59, 59, tzinfo=timezone.utc),
+        ),
+        (None, datetime(2026, 12, 20, 23, 59, 59, tzinfo=timezone.utc)),
+    ],
+)
+def test_end_of_day_is_the_last_moment_of_that_day_where_the_operator_is(
+    zone: str | None, expected: datetime
+) -> None:
+    end_at = expiry_service.end_of_day(date(2026, 12, 20), zone)
+
+    assert end_at == expected
+    assert end_at.utcoffset() == timedelta(0)
+
+
+def test_admin_date_ends_at_the_end_of_that_day_where_the_admin_is(
+    db: Session,
+) -> None:
+    """台灣的管理員選 12/20：機器用到台灣 12/20 23:59:59，不是隔天早上 07:59。"""
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    resource, request = _machine(
+        db, owner=teacher, window_end=TODAY + timedelta(days=10)
+    )
+    assert request is not None
+    target = TODAY + timedelta(days=30)
+
+    expiry_service.set_by_admin(
+        session=db,
+        vmid=resource.vmid,
+        expiry_date=target,
+        admin=admin,
+        tz="Asia/Taipei",
+    )
+
+    assert normalize_datetime(_window_end(db, request)) == _local_end(
+        target, "Asia/Taipei"
+    )
+
+
+def test_unknown_time_zones_are_refused_and_nothing_changes(db: Session) -> None:
+    """不認得的時區不能默默當成 UTC：API 在 schema 就回 422，服務層也拒絕。"""
+    with pytest.raises(ValidationError):
+        DirectExpiryUpdateRequest(
+            expiry_date=TODAY + timedelta(days=30), timezone="Mars/Olympus"
+        )
+    with pytest.raises(ValidationError):
+        SpecChangeRequestReview(
+            status=SpecChangeRequestStatus.approved, timezone="UTC+8"
+        )
+
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    window_end = TODAY + timedelta(days=10)
+    resource, request = _machine(db, owner=teacher, window_end=window_end)
+    assert request is not None
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.set_by_admin(
+            session=db,
+            vmid=resource.vmid,
+            expiry_date=TODAY + timedelta(days=30),
+            admin=admin,
+            tz="Mars/Olympus",
+        )
+    assert raised.value.message == t("availability.invalid_timezone")
+    assert normalize_datetime(_window_end(db, request)) == normalize_datetime(
+        _end_at(window_end)
+    )
+
+
+def test_admin_cannot_pick_the_day_that_is_already_today_where_they_are(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """台灣 12/20 凌晨三點時 UTC 還是 12/19：帶時區就以台灣的今天比較。"""
+    monkeypatch.setattr(
+        expiry_service,
+        "_utc_now",
+        lambda: datetime(2026, 12, 19, 19, 0, tzinfo=timezone.utc),
+    )
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    resource, _request = _machine(db, owner=teacher, with_request=False)
+
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.set_by_admin(
+            session=db,
+            vmid=resource.vmid,
+            expiry_date=date(2026, 12, 20),
+            admin=admin,
+            tz="Asia/Taipei",
+        )
+    assert raised.value.message == t("spec_change.expiry_must_be_future")
+
+    # 舊的用戶端不帶時區：照舊以 UTC 的今天比較
+    expiry_service.set_by_admin(
+        session=db, vmid=resource.vmid, expiry_date=date(2026, 12, 20), admin=admin
+    )
+    db.expire_all()
+    assert db.get(Resource, resource.vmid).expiry_date == date(2026, 12, 20)
+
+
+def test_approving_an_extension_ends_the_window_where_the_reviewer_is(
+    db: Session,
+) -> None:
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    resource, request = _machine(
+        db, owner=teacher, window_end=TODAY + timedelta(days=10)
+    )
+    assert request is not None
+    target = TODAY + timedelta(days=30)
+    created = spec_change_service.create(
+        session=db,
+        request_in=SpecChangeRequestCreate(
+            vmid=resource.vmid,
+            change_type=SpecChangeType.expiry,
+            reason=REASON,
+            requested_expiry_date=target,
+        ),
+        user=teacher,
+    )
+
+    spec_change_service.review(
+        session=db,
+        request_id=created.id,
+        review_data=SpecChangeRequestReview(
+            status=SpecChangeRequestStatus.approved, timezone="America/Los_Angeles"
+        ),
+        reviewer=admin,
+    )
+
+    assert normalize_datetime(_window_end(db, request)) == _local_end(
+        target, "America/Los_Angeles"
+    )
+
+
+# ---------------------------------------------------------------------------
+# TTL 寬限期滿、已經排進刪除佇列的機器
+# ---------------------------------------------------------------------------
+
+EXPIRED_ON = TODAY - timedelta(days=30)
+
+
+@pytest.fixture()
+def pve_deletes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """真的去 PVE 刪機器的那一步：只記下被刪的 vmid。"""
+    deleted: list[int] = []
+    monkeypatch.setattr(
+        deletion_service.resource_service,
+        "delete",
+        lambda *, session, vmid, **_kwargs: deleted.append(vmid),
+    )
+    monkeypatch.setattr(
+        deletion_service.proxmox_service,
+        "get_status",
+        lambda *_a, **_k: {"status": "stopped"},
+    )
+    return deleted
+
+
+def _ttl_queued(
+    session: Session,
+    *,
+    owner: User,
+    status: DeletionRequestStatus = DeletionRequestStatus.pending,
+    queued_before_ttl: bool = False,
+) -> tuple[Resource, DeletionRequest]:
+    """到期日過了、寬限期也滿了，TTL 把它排進刪除佇列（lifecycle_service._apply_ttl_delete）。
+
+    TTL 先記下這一輪的時間，再建刪除單，所以它排的單一定不早於
+    ``scheduled_deletion_at``。``queued_before_ttl``：單是使用者自己先送的，TTL 那一輪
+    只是撿到它（create_deletion_request 回傳既有的單）。
+    """
+    ttl_ran_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    resource, _request = _machine(
+        session,
+        owner=owner,
+        with_request=False,
+        expiry_date=EXPIRED_ON,
+        scheduled_deletion_at=ttl_ran_at,
+    )
+    queued = DeletionRequest(
+        user_id=owner.id,
+        vmid=resource.vmid,
+        resource_vmid=resource.vmid,
+        name=f"vm-{resource.vmid}",
+        node="node-a",
+        resource_type="qemu",
+        purge=True,
+        force=True,
+        status=status,
+        created_at=ttl_ran_at + timedelta(seconds=-60 if queued_before_ttl else 1),
+        started_at=(
+            ttl_ran_at + timedelta(minutes=1)
+            if status == DeletionRequestStatus.running
+            else None
+        ),
+    )
+    session.add(queued)
+    session.commit()
+    return resource, queued
+
+
+def _deletion_status(
+    session: Session, queued: DeletionRequest
+) -> DeletionRequestStatus:
+    session.expire_all()
+    row = session.get(DeletionRequest, queued.id)
+    assert row is not None
+    return row.status
+
+
+@pytest.mark.parametrize("target", [None, TODAY + timedelta(days=30)])
+def test_admin_change_takes_the_machine_out_of_the_ttl_deletion_queue(
+    db: Session, pve_deletes: list[int], target: date | None
+) -> None:
+    """TTL 排了刪除、排程還沒輪到它：調整到期要把那張刪除單收回來，
+    否則畫面說調整成功，下一輪排程還是把機器刪掉。"""
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    resource, queued = _ttl_queued(db, owner=teacher)
+    # 排程那一輪先撈了 pending 的單，還沒輪到執行這張
+    scheduler = Session(db.get_bind())
+    stale = scheduler.get(DeletionRequest, queued.id)
+    assert stale is not None and stale.status == DeletionRequestStatus.pending
+
+    expiry_service.set_by_admin(
+        session=db, vmid=resource.vmid, expiry_date=target, admin=admin
+    )
+
+    assert _deletion_status(db, queued) == DeletionRequestStatus.cancelled
+    assert db.get(DeletionRequest, queued.id).completed_at is not None
+    machine = db.get(Resource, resource.vmid)
+    assert machine.expiry_date == target
+    assert machine.scheduled_deletion_at is None
+
+    # 手上拿著舊快照的執行端認領不到，之後的排程輪次也不會再撈到
+    deletion_service._execute_deletion(scheduler, stale)
+    scheduler.close()
+    deletion_service.process_pending_deletions(db)
+    assert pve_deletes == []
+    assert _deletion_status(db, queued) == DeletionRequestStatus.cancelled
+
+
+def test_admin_change_is_refused_once_the_ttl_deletion_is_running(
+    db: Session,
+) -> None:
+    """已經在刪了就收不回來：拒絕這次調整，到期日不能顯示成改好了。"""
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    resource, queued = _ttl_queued(
+        db, owner=teacher, status=DeletionRequestStatus.running
+    )
+
+    with pytest.raises(ConflictError) as raised:
+        expiry_service.set_by_admin(
+            session=db,
+            vmid=resource.vmid,
+            expiry_date=TODAY + timedelta(days=30),
+            admin=admin,
+        )
+
+    assert raised.value.message == t("resource_expiry.deletion_in_progress")
+    assert _deletion_status(db, queued) == DeletionRequestStatus.running
+    machine = db.get(Resource, resource.vmid)
+    assert machine.expiry_date == EXPIRED_ON
+    assert machine.scheduled_deletion_at is not None
+    assert (
+        db.exec(select(AuditLog).where(AuditLog.action == "expiry_direct_update")).all()
+        == []
+    )
+
+
+def test_admin_change_leaves_a_deletion_the_owner_asked_for_alone(
+    db: Session,
+) -> None:
+    """使用者自己按的刪除不歸到期管：這條路只收回 TTL 排的單。"""
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    target = TODAY + timedelta(days=30)
+
+    # 自己按刪除不會設 scheduled_deletion_at
+    resource, _request = _machine(
+        db, owner=teacher, with_request=False, expiry_date=TODAY + timedelta(days=5)
+    )
+    own = DeletionRequest(
+        user_id=teacher.id,
+        vmid=resource.vmid,
+        resource_vmid=resource.vmid,
+        node="node-a",
+        resource_type="qemu",
+        status=DeletionRequestStatus.pending,
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(own)
+    db.commit()
+    expiry_service.set_by_admin(
+        session=db, vmid=resource.vmid, expiry_date=target, admin=admin
+    )
+    assert _deletion_status(db, own) == DeletionRequestStatus.pending
+
+    # TTL 那一輪撿到使用者先送的單：單比 TTL 記下的時間早建立，也不收回
+    resource, adopted = _ttl_queued(db, owner=teacher, queued_before_ttl=True)
+    expiry_service.set_by_admin(
+        session=db, vmid=resource.vmid, expiry_date=target, admin=admin
+    )
+    assert _deletion_status(db, adopted) == DeletionRequestStatus.pending
+
+
+def test_approving_an_extension_also_takes_the_machine_out_of_the_ttl_queue(
+    db: Session,
+) -> None:
+    """延期申請核准也是把到期往後推，走同一段收回。"""
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    resource, queued = _ttl_queued(db, owner=teacher)
+    target = TODAY + timedelta(days=30)
+    created = spec_change_service.create(
+        session=db,
+        request_in=SpecChangeRequestCreate(
+            vmid=resource.vmid,
+            change_type=SpecChangeType.expiry,
+            reason=REASON,
+            requested_expiry_date=target,
+        ),
+        user=teacher,
+    )
+
+    spec_change_service.review(
+        session=db,
+        request_id=created.id,
+        review_data=SpecChangeRequestReview(status=SpecChangeRequestStatus.approved),
+        reviewer=admin,
+    )
+
+    assert _deletion_status(db, queued) == DeletionRequestStatus.cancelled
+    machine = db.get(Resource, resource.vmid)
+    assert machine.expiry_date == target
+    assert machine.scheduled_deletion_at is None
+
+
+def test_class_extension_takes_its_machines_out_of_the_ttl_queue(
+    db: Session, caplog: pytest.LogCaptureFixture
+) -> None:
+    """班級延長：TTL 排的刪除單收回來；已經在刪的那台收不回來，維持原狀並記下，
+    其他台照常延長，整個班級不會因為它延長失敗。"""
+    teacher = _user(db, UserRole.teacher)
+    waiting, waiting_deletion = _ttl_queued(db, owner=teacher)
+    deleting, deleting_deletion = _ttl_queued(
+        db, owner=teacher, status=DeletionRequestStatus.running
+    )
+    stopped_at = datetime.now(timezone.utc) - timedelta(days=20)
+    stopped, _request = _machine(
+        db,
+        owner=teacher,
+        with_request=False,
+        expiry_date=EXPIRED_ON,
+        expiry_notified_at=stopped_at,
+        auto_stop_at=stopped_at,
+        auto_stop_reason="ttl_expired",
+    )
+    new_end = TODAY + timedelta(days=60)
+
+    with caplog.at_level(logging.WARNING, logger=expiry_service.__name__):
+        expiry_service.extend_class_machines(db, [waiting, deleting, stopped], new_end)
+    db.commit()
+
+    assert _deletion_status(db, waiting_deletion) == DeletionRequestStatus.cancelled
+    assert _deletion_status(db, deleting_deletion) == DeletionRequestStatus.running
+    for machine in (waiting, stopped):
+        row = db.get(Resource, machine.vmid)
+        assert row.expiry_date == new_end
+        assert row.expiry_notified_at is None
+        assert row.scheduled_deletion_at is None
+        assert row.auto_stop_at is None and row.auto_stop_reason is None
+    untouched = db.get(Resource, deleting.vmid)
+    assert untouched.expiry_date == EXPIRED_ON
+    assert untouched.scheduled_deletion_at is not None
+    assert str(deleting.vmid) in caplog.text

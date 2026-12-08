@@ -64,6 +64,7 @@ schema 維持在第三正規化（3NF）。每個階段各解決一類問題：
 | 金鑰呼叫的 `ai_api_usage.user_id` | 用量表資料量大，查詢都依使用者過濾 | `fk_ai_api_usage_credential_owner`。 |
 | vmid 快照加資源連結（`audit_logs`、`deletion_requests`、`spec_change_requests`、`ip_allocation`） | Proxmox 會回收 VMID。`vmid` 記下當時用的編號；`resource_vmid` 連到那一台資源，資源刪除後變成 `NULL`。`resource_vmid` 無法由 `vmid` 推導。 | `ck_<table>_resource_vmid_matches`；寫入一律經由 `linked_resource_vmid()`。 |
 | 快照欄位：`spec_change_requests.current_*`、`deletion_requests.name / node / resource_type`、`mining_incidents.node / resource_type`、`vm_requests.vmid` | 記錄申請或事件建立當下的狀態；來源之後可能改變或消失 | 只寫一次、之後不更新；它們是歷史紀錄，不是快取。 |
+| `wireguard_peers.config_fingerprint` | 使用者下載的 WireGuard 設定檔內容（通道位址、Gateway 公鑰、端點、路由、keepalive）的 SHA-256。這些設定存在別處（`.env`、IP 管理的子網、Gateway 本身），之後可能改變，這一欄就是拿來跟改變後的設定比對的 | 只由 `wireguard_manual_config_service.register` 寫入，和開出這份檔案的租約在同一個 commit；啟用時拿它來比對，從不更新。`wgcfgfp01` 之前的列是 `NULL`。 |
 | `nat_rule.vm_ip`、`reverse_proxy_rule.vm_ip` | 已對照 IP 配發紀錄驗證過、並寫進 Gateway 的位址。若改成每次重新推導，就會再次信任 guest agent 回報的 IP，Gateway 同步也會依賴 Proxmox 連得上。`vmid → vm_ip` 在設計上本來就不成立。 | 建立時由 `publish_target_policy` 驗證。 |
 | `teaching_class_machine_nodes`（從課程環境節點複製） | 班級會調整版本的節點，例如把 `disk_gb` 拉到範本的大小、記下自己的建機工作 | 班級切換課程版本時整批重建。 |
 | `teaching_classes.first_active_at` | 班級第一次進入「可以上課」的時間。有值之後，名單上的學生就看得到這門課，之後班級狀態怎麼變（補機器、部分失敗、封存）都不影響，所以無法由目前的 `status` 推導。學生看得到課程的另一個條件是老師發布過任何一週的內容（由 `teaching_class_weeks` 即時查出，不另存欄位），兩個條件成立一個就夠 | 只在還沒有值時由 `mark_class_active`（`class_status_service`）寫入一次，之後不再變動。 |
@@ -135,7 +136,7 @@ batch 的 `timing.total_seconds` 為接受執行到所有 child runs 進入終�
 
 資料庫表達不了的規則（至少要有一個時段、同一天的時段不重疊、課程期間內至少有一次上課）由課表唯一的寫入者 `class_lifecycle_service.save_schedule` 檢查。
 
-第 1 週是第一次上課所在的那個日曆週（星期一到星期日），同一個日曆週裡的課次週次相同。課表變更時，既有課次用 `(week_number, slot_id)` 對應，不用日期：把某個時段搬到另一天，它的課次的主題、教材與 AI 導師檢查都留著，只改寫日期。排不進新課表的課次是空的就刪除；其中只要有一個已經有內容，整個變更會在寫入任何一列之前被擋下。
+`week_number` 是從所有時段裡第一次上課的那一週起算的日曆週序（星期一到星期日），同一個日曆週裡的課次週次相同。第 1 週由所有時段一起決定，所以課表一變，週次就重新編：週三開學、只上週一時，第 1 週是下週一那一週；加上週五，開學那週的週五那一週就成了第 1 週，每個週一的週次都多 1。因此既有課次不用日期、也不用週次對應，而是逐個時段對應：一個時段的第 n 次上課，對到新課表裡同一個時段的第 n 次，主題、教材、發布狀態與 AI 導師檢查都留著，週次與日期改寫成新的。只有一個時段的班級，改星期或改課程期間時第 n 課還是第 n 課；有好幾個時段時，新增、移除或搬動其中一個，不會動到其他時段的課次。某個時段的上課次數變少時，少掉的是它最後的幾次；拿掉的時段，課次全部少掉。這些課次是空的就刪除；其中只要有一個已經有內容，整個變更會在寫入任何一列之前被擋下。次數變多的時段或新增的時段，會多出空的課次。
 
 升級時，每個班級原本的星期與時間會變成一個時段，班級既有的課次全部掛到這個時段；週次、主題與教材都不動。降版只有在每個班級剛好一個時段時才做得到，否則會報錯中止，因為舊結構放不下其他時段與它們的課次。降版時會從時段重建每個批次工作的週期規則。
 
@@ -157,3 +158,9 @@ batch 的 `timing.total_seconds` 為接受執行到所有 child runs 進入終�
 已知限制：補加工作還在執行時班級就被退回準備中，這份工作會失去標記，之後被當成一般工作處理。
 
 降版會拿掉這三個欄位，連同欄位裡的值一起刪除，所以記下的網路設定錯誤與設定好的上限都會消失；工作與它們建好的機器會保留。既有的補加工作會留成班級底下的一般工作，但沒有任何節點指向它；它建好的機器照常運作，只是這些學生再也認不出是補加的，不能再單獨重試。
+
+## WireGuard 設定檔指紋（`wgcfgfp01`）
+
+`wgcfgfp01_peer_config_fp` 加上 `wireguard_peers.config_fingerprint`（選填，64 字），也就是上表說明的、使用者下載的 WireGuard 設定檔的指紋。只有手動設定檔那幾列會寫；桌面 App 每次連線都拿到當下的設定，用不到它。既有的列不回填：已經發出去的檔案當時寫了什麼無從得知，`NULL` 代表「不知道、不提示」。降版會拿掉這個欄位，之後啟用時不再提示檔案過期，其他行為不變。
+
+移除手動設定檔不需要另外的欄位：那一筆會留著，改成停用、已撤銷，`device_id` 換成 `manual/removed/` 加一串隨機字元，跟撤銷的 App 裝置一樣過了 `WIREGUARD_REVOKED_RETENTION_DAYS` 天才由 reconciler 釋出（見 [WireGuard 架構](/zh-TW/guides/wireguard-desktop-architecture)）。

@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.models.spec_change_request import SpecChangeRequestStatus, SpecChangeType
+from app.schemas.common import require_known_timezone
 
 # 已核准申請的套用進度（由 service 依 applied_at / apply_error /
 # apply_started_at 與背景執行器狀態推導，非 DB 欄位）
@@ -49,10 +50,17 @@ class SpecChangeRequestCreate(BaseModel):
 
 
 class SpecChangeRequestReview(BaseModel):
-    """審核規格調整申請：結果只能是核准或駁回"""
+    """審核規格調整申請：結果只能是核准或駁回。
+
+    ``timezone`` 是核准者瀏覽器的時區：核准延期時，申請的日期以他當地的那一天
+    計，核准使用時段迄於當地那天的最後一刻；不帶的舊用戶端以 UTC 計。
+    """
 
     status: SpecChangeRequestStatus
     review_comment: str | None = None
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+
+    check_timezone = field_validator("timezone")(require_known_timezone)
 
     @field_validator("status")
     @classmethod

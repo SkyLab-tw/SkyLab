@@ -167,6 +167,26 @@ test("按「先加入」後學生排進名單並標成尚未註冊，輸入框�
   expect(currentSearch).toContain("step=2");
 });
 
+test("先加入時剛好有人用那個信箱註冊、帳號卻還在等審核：留在輸入框並說出原因", async () => {
+  vi.spyOn(TeachingClassesService, "addStudents")
+    .mockResolvedValueOnce({ added: 0, not_found: ["new@example.edu", "wait@example.edu"], invalid_role: [], invite_available: true, class: baseClass() })
+    .mockResolvedValueOnce({
+      added: 1, not_found: [], invalid_role: [], invited: ["new@example.edu"], invalid_email: [],
+      unavailable: [{ email: "wait@example.edu", reason: "pending_review" }],
+      class: baseClass({ students: [NEW_STUDENT] }),
+    });
+  const container = await mount();
+  await submitEmails(container, "new@example.edu\nwait@example.edu");
+
+  await clickAndSettle(findButton(inviteNotice(container), tt("UnregisteredInvite.action", { count: 2 })));
+
+  expect(container.querySelector("textarea").value).toBe("wait@example.edu");
+  expect(container.querySelector("textarea").getAttribute("aria-invalid")).toBe("true");
+  const [message] = toast.warning.mock.calls.at(-1);
+  expect(message).toContain(tt("UnregisteredInvite.addedMsg", { count: 1 }));
+  expect(message).toContain(tt("RosterRefusal.pending_review", { list: "wait@example.edu" }));
+});
+
 test("平台沒有開放註冊時不提供先加入", async () => {
   vi.spyOn(TeachingClassesService, "addStudents").mockResolvedValue({
     added: 0, not_found: ["new@example.edu"], invalid_role: [], invite_available: false, class: baseClass(),
@@ -177,6 +197,28 @@ test("平台沒有開放註冊時不提供先加入", async () => {
 
   expect(inviteNotice(container)).toBeNull();
   expect(container.querySelector("textarea").value).toBe("new@example.edu");
+});
+
+test("讀不出 Email 的值、停用或待審的帳號留在輸入框，說出原因，不會默默進下一步", async () => {
+  vi.spyOn(TeachingClassesService, "addStudents").mockResolvedValue({
+    added: 1,
+    not_found: [],
+    invalid_role: [],
+    invalid_email: ["11056001"],
+    unavailable: [{ email: "off@example.edu", reason: "inactive" }, { email: "wait@example.edu", reason: "pending_review" }],
+    invite_available: false,
+    class: baseClass(),
+  });
+  const container = await mount();
+
+  await submitEmails(container, "ok@example.edu\n11056001\noff@example.edu\nwait@example.edu");
+
+  expect(currentSearch).toContain("step=2");
+  expect(container.querySelector("textarea").value).toBe("11056001\noff@example.edu\nwait@example.edu");
+  const [message] = toast.warning.mock.calls.at(-1);
+  expect(message).toContain(tt("RosterRefusal.invalidEmail", { list: "11056001" }));
+  expect(message).toContain(tt("RosterRefusal.inactive", { list: "off@example.edu" }));
+  expect(message).toContain(tt("RosterRefusal.pending_review", { list: "wait@example.edu" }));
 });
 
 test("匯入 CSV 時整班都還沒註冊：全部退回輸入框，一次先加入", async () => {

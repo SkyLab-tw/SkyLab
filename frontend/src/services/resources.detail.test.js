@@ -140,17 +140,17 @@ describe("ResourcesService 詳情端點", () => {
     expect(init.method).toBe("PUT");
   });
 
-  test("updateExpiryDirect 以 PUT 送出到期日，無期限要明確送 null", async () => {
+  test("updateExpiryDirect 以 PUT 送出到期日與管理員的時區，無期限要明確送 null", async () => {
     fetchMock.mockResolvedValue(jsonRes(200, { vmid: 105, expiry_date: null }));
 
-    await ResourcesService.updateExpiryDirect(105, { expiry_date: null });
-    await ResourcesService.updateExpiryDirect(105, { expiry_date: "2027-06-30" });
+    await ResourcesService.updateExpiryDirect(105, { expiry_date: null, timezone: "Asia/Taipei" });
+    await ResourcesService.updateExpiryDirect(105, { expiry_date: "2027-06-30", timezone: "Asia/Taipei" });
 
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toContain("/api/v1/resources/105/expiry/direct");
     expect(init.method).toBe("PUT");
-    expect(JSON.parse(init.body)).toEqual({ expiry_date: null });
-    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ expiry_date: "2027-06-30" });
+    expect(JSON.parse(init.body)).toEqual({ expiry_date: null, timezone: "Asia/Taipei" });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ expiry_date: "2027-06-30", timezone: "Asia/Taipei" });
   });
 
   test("mySessionStatuses 一次取回本人所有機器的 session 狀態", async () => {

@@ -29,6 +29,7 @@ from app.exceptions import BadRequestError, NotFoundError, PermissionDeniedError
 from app.models import (
     INSTRUCTOR_ENROLLMENT_STATUS,
     BatchProvisionJob,
+    BatchProvisionJobStatus,
     BatchProvisionTask,
     BatchProvisionTaskStatus,
     TeachingClass,
@@ -590,3 +591,87 @@ def test_class_response_marks_late_joiners_and_counts_them(db: Session) -> None:
     assert rows["amy@example.com"]["late_join_failed"] is False
     assert result["late_join"] == {"limit": 5, "used": 1}
     assert "firewall exploded" not in json.dumps(result, default=str)
+
+
+def test_class_response_waits_until_the_late_joiners_network_has_a_result(
+    db: Session,
+) -> None:
+    """機器建好了但補加工作還沒結束（網路設定在結束前套用）：late_join_pending。
+
+    三個階段：網路還沒套完 → 套用失敗 → 重試後成功。只有 pending 為 false
+    之後，前端才依 late_join_failed 決定顯示失敗或就緒、停止輪詢。
+    """
+    item = _class(db)
+    node = TeachingClassMachineNode(
+        class_id=item.id,
+        node_key="web",
+        source_type="custom",
+        custom_image_ref="local:vztmpl/debian.tar.zst",
+        name="web",
+        role="target",
+        resource_type="lxc",
+        cpu=1,
+        memory_mb=512,
+        disk_gb=8,
+        sort_order=0,
+    )
+    db.add(node)
+    _enroll(db, item, _user(db, "amy@example.com"))
+    late_user = _user(db, "late@example.com")
+    late = TeachingClassStudent(class_id=item.id, user_id=late_user.id)
+    db.add(late)
+    db.flush()
+    job = BatchProvisionJob(
+        teaching_class_id=item.id,
+        resource_type="lxc",
+        hostname_prefix="late",
+        template_params={},
+        created_at=get_datetime_utc(),
+        late_join_node_id=node.id,
+        status=BatchProvisionJobStatus.running,
+    )
+    db.add(job)
+    db.flush()
+    task = BatchProvisionTask(
+        job_id=job.id,
+        user_id=late_user.id,
+        member_index=0,
+        status=BatchProvisionTaskStatus.completed,
+        vmid=201,
+    )
+    db.add(task)
+    db.flush()
+    db.add(
+        TeachingClassStudentMachine(
+            class_student_id=late.id, machine_node_id=node.id, batch_task_id=task.id
+        )
+    )
+    db.commit()
+
+    def rows() -> dict[str, dict]:
+        db.expire_all()
+        return {row["email"]: row for row in routes._serialize(db, item)["students"]}
+
+    # 1. 機器建好、網路還沒套完
+    waiting = rows()
+    assert [m["status"] for m in waiting["late@example.com"]["machines"]] == [
+        "completed"
+    ]
+    assert waiting["late@example.com"]["late_join_pending"] is True
+    assert waiting["late@example.com"]["late_join_failed"] is False
+    assert waiting["amy@example.com"]["late_join_pending"] is False
+
+    # 2. 網路設定失敗，工作結束
+    job.status = BatchProvisionJobStatus.completed
+    late.late_join_error = RAW_ERROR
+    db.add_all([job, late])
+    db.commit()
+    failed = rows()["late@example.com"]
+    assert (failed["late_join_pending"], failed["late_join_failed"]) == (False, True)
+
+    # 3. 重試成功
+    late.late_join_error = None
+    db.add(late)
+    db.commit()
+    ready = rows()["late@example.com"]
+    assert (ready["late_join_pending"], ready["late_join_failed"]) == (False, False)

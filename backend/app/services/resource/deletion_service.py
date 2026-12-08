@@ -3,7 +3,8 @@
 提供「將刪除請求加入佇列並交給 arq worker」、「worker 端執行（含重試）」、
 「scheduler tick 安全網（撿回 pending 與殭屍 running）」三組能力。
 實際刪除邏輯仍委派給 `resource_service.delete`，本 service 只負責生命週期管理與 audit。
-進度與結果由 Jobs 顯示；``cancelled`` 狀態已無寫入端，只保留讀取端的判斷。
+進度與結果由 Jobs 顯示；``cancelled`` 只有一個寫入端：到期往後推或拿掉時，把 TTL
+排進去、還沒開始的單收回來（``cancel_pending``，由 ``expiry_service`` 呼叫）。
 """
 
 from __future__ import annotations
@@ -265,6 +266,33 @@ def list_active_for_vmids(
         )
     ).all()
     return {r.vmid: r for r in rows}
+
+
+def cancel_pending(session: Session, req: DeletionRequest, *, reason: str) -> bool:
+    """把還沒開始的刪除單改成 cancelled；不 commit，跟呼叫端的修改同一筆交易成立。
+
+    執行端認領也是 pending → running 的條件式 UPDATE（見 ``_execute_deletion``），
+    兩邊搶同一列：只有這裡把 pending 翻成 cancelled 才算收回，回 False 表示
+    已經被認領、機器正在刪（或單已結束），由呼叫端決定怎麼處理。
+    """
+    result = session.execute(
+        update(DeletionRequest)
+        .where(
+            DeletionRequest.id == req.id,  # type: ignore[arg-type]
+            DeletionRequest.status == DeletionRequestStatus.pending,  # type: ignore[arg-type]
+        )
+        .values(
+            status=DeletionRequestStatus.cancelled,
+            error_message=reason,
+            completed_at=_utc_now(),
+        )
+    )
+    if result.rowcount == 0:  # type: ignore[attr-defined]
+        return False
+    logger.info(
+        "Deletion request %s for vmid=%s cancelled: %s", req.id, req.vmid, reason
+    )
+    return True
 
 
 # ──────────────────────────────────────────────────────────────────────────────

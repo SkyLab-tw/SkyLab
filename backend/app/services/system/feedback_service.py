@@ -1,19 +1,23 @@
 """使用者回饋：送出（可附圖）、管理員清單、看附圖、標記已處理、刪除"""
 
+import logging
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 from fastapi import UploadFile
 from sqlmodel import Session
 
 from app.core.i18n import t
-from app.exceptions import BadRequestError, NotFoundError
+from app.exceptions import AppError, BadRequestError, ConflictError, NotFoundError
 from app.models.base import get_datetime_utc
 from app.models.user_feedback import (
     USER_FEEDBACK_ATTACHMENT_MAX_BYTES,
     USER_FEEDBACK_MAX_ATTACHMENTS,
+    USER_FEEDBACK_TOTAL_ATTACHMENT_BYTES,
+    USER_FEEDBACK_USER_DAILY_ATTACHMENT_BYTES,
     UserFeedback,
     UserFeedbackAttachment,
     UserFeedbackCategory,
@@ -28,7 +32,11 @@ from app.schemas.user_feedback import (
 )
 from app.utils.image_type import sniff_image_content_type
 
+logger = logging.getLogger(__name__)
+
 _READ_CHUNK_BYTES = 64 * 1024
+# 每人附圖上限是滾動視窗：看的是最近這段時間內送出的回饋
+_USER_ATTACHMENT_WINDOW = timedelta(hours=24)
 
 
 @dataclass(frozen=True)
@@ -113,6 +121,48 @@ def _public_or_404(*, session: Session, feedback_id: uuid.UUID) -> UserFeedbackP
     return _to_public(feedback, refs.get(feedback.id, []))
 
 
+def _check_attachment_budget(
+    *, session: Session, user_id: uuid.UUID, incoming_bytes: int
+) -> None:
+    """附圖寫進主資料庫前的儲存量把關：全站已存總量、這個人最近 24 小時。
+
+    送出端點的 Redis 節流在 Redis 連不上或 REDIS_ENABLED=false 時會放行，所以儲存量
+    只靠這裡、以資料庫為準。先拿這個人的交易層級鎖再加總：同一個人同時送好幾則時會
+    排隊，後面的看得到前面剛存的，不會一起穿過上限；鎖跟著這筆交易，到
+    ``create_feedback`` 的 commit（或被退回時 session 關閉）才放掉。不同人之間不互鎖，
+    全站總量最多被同一刻送出的幾則超過一點，當作軟上限。
+
+    先看全站：空間滿了時「晚點再試」沒有用，要告訴送出的人先不附圖。
+    """
+    feedback_repo.lock_user_attachments(session=session, user_id=user_id)
+    stored = feedback_repo.sum_attachment_bytes(session=session)
+    if stored + incoming_bytes > USER_FEEDBACK_TOTAL_ATTACHMENT_BYTES:
+        logger.error(
+            "Feedback image storage is full: %s bytes stored + %s incoming exceeds "
+            "the %s-byte limit; refused images from user %s. Delete old feedback on "
+            "the User Feedback page (/feedback) to free space",
+            stored,
+            incoming_bytes,
+            USER_FEEDBACK_TOTAL_ATTACHMENT_BYTES,
+            user_id,
+        )
+        raise ConflictError(t("feedback.attachments_storage_full"))
+    used = feedback_repo.sum_user_attachment_bytes_since(
+        session=session,
+        user_id=user_id,
+        since=get_datetime_utc() - _USER_ATTACHMENT_WINDOW,
+    )
+    if used + incoming_bytes > USER_FEEDBACK_USER_DAILY_ATTACHMENT_BYTES:
+        # 跟 Redis 節流同一種 429：是「這段時間送太多」，過一陣子就會再有額度
+        raise AppError(
+            t(
+                "feedback.attachments_daily_limit",
+                max_mb=USER_FEEDBACK_USER_DAILY_ATTACHMENT_BYTES // (1024 * 1024),
+            ),
+            429,
+        )
+
+
 def create(
     *,
     session: Session,
@@ -124,6 +174,13 @@ def create(
     if len(images) > USER_FEEDBACK_MAX_ATTACHMENTS:
         raise BadRequestError(
             t("feedback.too_many_images", max=USER_FEEDBACK_MAX_ATTACHMENTS)
+        )
+    # 純文字的回報不佔附圖空間，兩個上限都不看，也不拿鎖
+    if images:
+        _check_attachment_budget(
+            session=session,
+            user_id=user.id,
+            incoming_bytes=sum(len(image.data) for image in images),
         )
     feedback = UserFeedback(
         user_id=user.id,

@@ -109,6 +109,7 @@
   "spec_change.already_no_expiry": "このマシンには有効期限がなく、すでに無期限です",
   "resource_expiry.class_machine_fixed": "授業用マシンの利用期間はクラスに従うため、個別に変更できません。",
   "resource_expiry.practice_machine_fixed": "クイック演習マシンの利用時間は固定されており、有効期限は変更できません。",
+  "resource_expiry.deletion_in_progress": "このマシンは有効期限後の猶予期間が過ぎ、すでに削除処理中のため、有効期限を変更できません。",
   "username_policy.LNX_FORMAT": "ユーザー名は英小文字で始め、英小文字・数字・アンダースコア（_）・ハイフン（-）のみ、1～{max_length} 文字で指定してください",
   "username_policy.LNX_RESERVED": "「{name}」は Linux システムで予約されたユーザー名またはグループ名のため使用できません",
   "username_policy.LNX_RESERVED_PREFIX": "ユーザー名を「{prefix}」で始めることはできません（システムサービス用に予約）",
