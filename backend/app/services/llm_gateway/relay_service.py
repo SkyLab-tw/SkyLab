@@ -40,6 +40,11 @@ from app.exceptions import AppError
 from app.features.ai.config import settings as ai_api_settings
 from app.services.llm_gateway import ai_gateway_service
 from app.services.llm_gateway.model_capacity import model_capacity
+from app.services.llm_gateway.usage_batch import (
+    close_rejection_buffer,
+    get_rejection_buffer,
+    start_rejection_buffer,
+)
 from app.services.llm_gateway.usage_writer import (
     close_usage_writer,
     start_usage_writer,
@@ -94,6 +99,16 @@ AI_PROXY_MAX_ATTEMPTS = 8
 AI_PROXY_RETRY_AFTER_SECONDS = 5
 # 入口中介層放進 ASGI scope 的 callback：請求進入佇列後歸還排隊前的入口名額
 AI_INGRESS_RELEASE_KEY = "campus.ai_ingress_release"
+# 沒送到上游就結束的請求（排隊被拒、排隊中斷線）：用量紀錄改走批次寫入
+AI_QUEUE_REJECTION_CODES = frozenset(
+    {
+        "queue_timeout",
+        "queue_full",
+        "queue_displaced",
+        "queue_overloaded",
+        "queue_cancelled",
+    }
+)
 
 
 class InProgressLimitExceeded(Exception):
@@ -649,6 +664,7 @@ def start_relay_runtime() -> None:
     global _relay_stopping
     _relay_stopping = False
     start_usage_writer()
+    start_rejection_buffer()
     model_capacity.ensure_started()
 
 
@@ -699,6 +715,7 @@ async def close_relay_runtime() -> None:
         for task in _usage_tasks
         if not task.done() and task.get_loop() is asyncio.get_running_loop()
     }
+    await close_rejection_buffer()
     await close_usage_writer()
     if pending_usage:
         _, pending_usage = await asyncio.wait(pending_usage, timeout=2.0)
@@ -1245,6 +1262,25 @@ class RelayObservation:
                 logger.exception(
                     "Failed to log AI relay summary: request_id=%s", self.request_id
                 )
+            if self.error_message in AI_QUEUE_REJECTION_CODES:
+                get_rejection_buffer().add(
+                    {
+                        "user_id": self.user.id,
+                        "credential_id": self.credential.id,
+                        "model_name": self.model_name,
+                        "call_type": self.request_type,
+                        "request_id": self.request_id,
+                        "request_duration_ms": duration_ms,
+                        "stream": self.stream,
+                        "status": self.record_status,
+                        "error_message": self.error_message,
+                        "started_at": self.started_at_utc,
+                        "completed_at": datetime.now(timezone.utc),
+                        "input_tokens": self.usage["input_tokens"],
+                        "output_tokens": self.usage["output_tokens"],
+                    }
+                )
+                return
             if len(_usage_tasks) >= AI_PROXY_MAX_USAGE_TASKS:
                 metrics.AI_USAGE_WRITES.labels(source="api_key", result="dropped").inc()
                 ai_metrics.record_proxy_event(self.model_name, "usage_backlog_full")
@@ -1654,7 +1690,12 @@ async def relay_generation(
     except asyncio.CancelledError:
         observation.record_status = "cancelled"
         observation.error_message = (
-            "backend_shutdown" if queue.closed else "client_disconnected"
+            "backend_shutdown"
+            if queue.closed
+            # 還沒送出任何一次上游請求：排隊中（含模型目錄查詢）斷線
+            else "queue_cancelled"
+            if observation.attempts == 0
+            else "client_disconnected"
         )
         observation.final_status = 503 if queue.closed else 499
         raise

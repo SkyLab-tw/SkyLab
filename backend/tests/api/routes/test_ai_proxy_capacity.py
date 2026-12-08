@@ -41,6 +41,7 @@ from app.services.llm_gateway.auth_cache import (
 )
 from app.services.resource import quota_service
 from tests.test_ai_fair_queue import VirtualTime, drain, make_queue
+from tests.test_ai_proxy_queue import BatchedRecords
 
 CHAT = f"{settings.API_V1_STR}/ai-proxy/chat/completions"
 
@@ -124,6 +125,7 @@ def relay_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     monkeypatch.setattr(ai_proxy, "get_redis", no_redis)
     monkeypatch.setattr(relay, "record_usage_in_threadpool", record)
+    monkeypatch.setattr(relay, "get_rejection_buffer", lambda: BatchedRecords(records))
     monkeypatch.setattr(relay, "public_models", catalogue)
     monkeypatch.setattr(relay, "in_progress", relay.InProgressCounter())
     monkeypatch.setattr(quota_service.ai_quota_config_cache, "get", no_settings)

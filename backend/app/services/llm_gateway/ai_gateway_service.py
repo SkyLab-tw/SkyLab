@@ -852,6 +852,12 @@ def record_usage(
     )
 
 
+def record_usage_batch(*, session: Session, rows: list[dict[str, Any]]) -> None:
+    """一次交易寫入多筆 API 金鑰來源的用量紀錄（排隊被拒的批次）。"""
+    session.add_all([AIAPIUsage(source=USAGE_SOURCE_API_KEY, **row) for row in rows])
+    session.commit()
+
+
 def record_template_call(
     *,
     session: Session,

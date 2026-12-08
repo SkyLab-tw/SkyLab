@@ -48,6 +48,17 @@ def queue(
     )
 
 
+class BatchedRecords:
+    """排隊被拒改走批次緩衝；轉成逐筆入帳的欄位名稱，讓測試用同一份 records 檢查。"""
+
+    def __init__(self, records):
+        self.records = records
+
+    def add(self, row):
+        self.records.append({**row, "record_status": row["status"], "batched": True})
+        return True
+
+
 @pytest.fixture
 def runtime(monkeypatch):
     records = []
@@ -61,6 +72,7 @@ def runtime(monkeypatch):
 
     monkeypatch.setattr(relay, "public_models", catalogue)
     monkeypatch.setattr(relay, "record_usage_in_threadpool", record)
+    monkeypatch.setattr(relay, "get_rejection_buffer", lambda: BatchedRecords(records))
     monkeypatch.setattr(relay, "_get_admission_queue", lambda: admission)
     ai_metrics.remember_models(["A", "B"])
     return admission, records

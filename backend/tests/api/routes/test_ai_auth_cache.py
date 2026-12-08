@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 import uuid
 from collections.abc import Generator
 from datetime import timedelta
@@ -43,6 +44,13 @@ class SQLCounter:
 
     def __call__(self, _conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
         self.statements.append(statement)
+
+    def usage_inserts(self) -> list[str]:
+        return [
+            s
+            for s in self.statements
+            if s.lstrip().upper().startswith("INSERT INTO AI_API_USAGE")
+        ]
 
     def other_than_usage_inserts(self) -> list[str]:
         return [
@@ -143,6 +151,7 @@ def test_hot_path_issues_no_sql_after_the_first_request(
     sql: SQLCounter,
     upstream: dict[str, Any],
     model_limits: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     api_key, credential_id, _headers = _issue_ai_api_key(
         client=client, db=db, superuser_token_headers=superuser_token_headers
@@ -159,15 +168,26 @@ def test_hot_path_issues_no_sql_after_the_first_request(
     statuses += [_chat(client, api_key, "node-model-a") for _ in range(2)]
     for release in releases:
         release()
-    statuses += [_chat(client, api_key, "node-model-a") for _ in range(42)]
+    with monkeypatch.context() as patch:  # 整體同時進行上限已滿 → 排隊 503
+        overloaded = relay_service.AdmissionQueue(max_in_progress=0)
+        patch.setattr(relay_service, "_get_admission_queue", lambda: overloaded)
+        statuses.append(_chat(client, api_key, "node-model-a"))
+    statuses += [_chat(client, api_key, "node-model-a") for _ in range(41)]
 
     assert len(statuses) == 50
     assert statuses[:8] == [200, 200, 429, 403, 403, 403, 429, 429]
-    assert statuses[8:19] == [200] * 11  # 帳號第 20 個
+    assert statuses[8] == 503
+    assert statuses[9:19] == [200] * 10  # 帳號第 20 個
     assert set(statuses[19:]) == {429}
-    assert sql.other_than_usage_inserts() == []
     upstream_calls = len(upstream["chat_requests"]) - 1
-    assert upstream_calls == 13
+    assert upstream_calls == 12
+    # 入帳：送到上游的各 1 筆，排隊被拒的那筆在 1 秒內以批次寫入
+    deadline = time.monotonic() + 5
+    while len(sql.usage_inserts()) < upstream_calls + 1:
+        assert time.monotonic() < deadline, sql.usage_inserts()
+        time.sleep(0.05)
+    assert len(sql.usage_inserts()) == upstream_calls + 1
+    assert sql.other_than_usage_inserts() == []
 
     for _ in range(10):
         assert _status(client, api_key).status_code == 200
