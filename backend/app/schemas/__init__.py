@@ -102,6 +102,8 @@ from .proxmox_config import (
     ProxmoxConnectionTestResult,
 )
 from .quota import (
+    AIModelLimitPublic,
+    AIModelLimitUpdate,
     EffectiveQuotaPublic,
     GlobalQuotaPublic,
     GlobalQuotaUpdate,
@@ -331,6 +333,8 @@ __all__ = [
     "ProxmoxConfigUpdate",
     "ProxmoxConnectionTestResult",
     # Quota (module E)
+    "AIModelLimitPublic",
+    "AIModelLimitUpdate",
     "EffectiveQuotaPublic",
     "GlobalQuotaPublic",
     "GlobalQuotaUpdate",

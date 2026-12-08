@@ -46,8 +46,18 @@ def as_admin() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def _silence_audit(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(audit_service, "log_action", lambda **kwargs: None)
+def _silence_audit(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    details: list[str] = []
+    monkeypatch.setattr(
+        audit_service, "log_action", lambda **kwargs: details.append(kwargs["details"])
+    )
+    return details
+
+
+@pytest.fixture(autouse=True)
+def _current_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PUT 會先讀目前的值寫進 audit；預設回內建值，個別案例可再覆寫。"""
+    monkeypatch.setattr(quota_service, "get_global_quota", lambda session: _config())
 
 
 def _config(**overrides: Any) -> QuotaConfig:
@@ -113,9 +123,7 @@ def test_put_accepts_zero_as_unlimited(
     assert response.json()["max_cpu_cores"] == 0
 
 
-def test_put_rejects_out_of_range_value(
-    api_client: TestClient, as_admin: None
-) -> None:
+def test_put_rejects_out_of_range_value(api_client: TestClient, as_admin: None) -> None:
     response = api_client.put(BASE, json={"max_cpu_cores": -1})
 
     assert response.status_code == 422
@@ -130,3 +138,63 @@ def test_put_rejects_out_of_range_value(
 
 def test_get_requires_authentication(api_client: TestClient) -> None:
     assert api_client.get(BASE).status_code == 401
+
+
+def test_get_and_put_ai_fields(
+    api_client: TestClient,
+    as_admin: None,
+    monkeypatch: pytest.MonkeyPatch,
+    _silence_audit: list[str],
+) -> None:
+    body = api_client.get(BASE).json()
+    assert (
+        body["ai_rpm_student"],
+        body["ai_rpm_teacher"],
+        body["ai_max_in_progress"],
+    ) == (
+        20,
+        50,
+        3,
+    )
+    seen: dict[str, Any] = {}
+
+    def _fake_update(session: Any, data: dict[str, Any]) -> QuotaConfig:
+        seen.update(data)
+        return _config(**data)
+
+    monkeypatch.setattr(quota_service, "update_global_quota", _fake_update)
+    quota_service.ai_quota_config_cache.valid = True
+    quota_service.ai_quota_config_cache.until = float("inf")
+
+    response = api_client.put(
+        BASE, json={"ai_rpm_student": 25, "ai_rpm_teacher": 60, "ai_max_in_progress": 5}
+    )
+
+    assert response.status_code == 200
+    assert seen == {"ai_rpm_student": 25, "ai_rpm_teacher": 60, "ai_max_in_progress": 5}
+    assert response.json()["ai_rpm_student"] == 25
+    # 下一個 AI 請求要重新載入，不能沿用 30 秒快取
+    assert quota_service.ai_quota_config_cache.valid is False
+    assert _silence_audit[-1] == (
+        "Updated global default quota (ai_rpm_student: 20 -> 25, "
+        "ai_rpm_teacher: 50 -> 60, ai_max_in_progress: 3 -> 5)"
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"ai_rpm_student": 0},
+        {"ai_rpm_student": 1001},
+        {"ai_rpm_teacher": 0},
+        {"ai_rpm_teacher": 1001},
+        {"ai_max_in_progress": 0},
+        {"ai_max_in_progress": 51},
+    ],
+)
+def test_put_rejects_ai_values_out_of_range(
+    api_client: TestClient, as_admin: None, payload: dict[str, int]
+) -> None:
+    response = api_client.put(BASE, json=payload)
+
+    assert response.status_code == 422

@@ -254,4 +254,6 @@ def test_loaders_read_database(db) -> None:
                 snapshot
             )
             db.add(config)
+        else:
+            db.delete(config)
         db.commit()

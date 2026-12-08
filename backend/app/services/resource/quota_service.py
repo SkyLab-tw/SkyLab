@@ -24,7 +24,7 @@ from app.core import metrics
 from app.core.db import engine
 from app.core.i18n import t
 from app.core.permissions import is_admin
-from app.exceptions import ConflictError, NotFoundError
+from app.exceptions import AppError, ConflictError, NotFoundError
 from app.models import (
     AIModelLimit,
     AuditAction,
@@ -615,3 +615,71 @@ ai_quota_config_cache: AISettingsCache[AIQuotaConfig | None] = AISettingsCache(
 ai_model_limits_cache: AISettingsCache[dict[str, int]] = AISettingsCache(
     "model_limits", load_ai_model_limits
 )
+
+
+# ── AI 模型每人上限（後台設定） ───────────────────────────────────────────────
+
+
+def replace_ai_model_limits(
+    session: Session, items: list[tuple[str, int]], *, actor_id: uuid.UUID
+) -> tuple[dict[str, int], dict[str, int]]:
+    """整批取代模型每人上限（alias 存小寫，沒列出的刪除）；回傳 (舊值, 新值)。
+
+    alias 不分大小寫不得重複（422）；呼叫端負責寫 audit 與清快取。
+    """
+    new: dict[str, int] = {}
+    for model, user_rpm in items:
+        key = model.strip().lower()
+        if key in new:
+            raise AppError(t("quotas.aiModelLimitDuplicate", model=model), 422)
+        new[key] = user_rpm
+    rows = {row.model: row for row in session.exec(select(AIModelLimit)).all()}
+    old = {model: int(row.user_rpm) for model, row in rows.items()}
+    now = get_datetime_utc()
+    for model, row in rows.items():
+        if model not in new:
+            session.delete(row)
+    for model, user_rpm in new.items():
+        row = rows.get(model)
+        if row is None:
+            session.add(
+                AIModelLimit(
+                    model=model, user_rpm=user_rpm, updated_at=now, updated_by=actor_id
+                )
+            )
+        elif row.user_rpm != user_rpm:
+            row.user_rpm = user_rpm
+            row.updated_at = now
+            row.updated_by = actor_id
+            session.add(row)
+    return old, new
+
+
+def merge_ai_model_limits(
+    limits: dict[str, int], capacities: dict[str, int | None]
+) -> list[dict[str, Any]]:
+    """設定頁清單：以 LiteLLM 的模型為主合併 DB 設定；DB 有、LiteLLM 沒有的標下線。"""
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for alias, capacity in sorted(capacities.items()):
+        key = alias.lower()
+        seen.add(key)
+        rows.append(
+            {
+                "model": alias,
+                "user_rpm": limits.get(key),
+                "capacity_rpm": capacity,
+                "online": True,
+            }
+        )
+    for model, user_rpm in sorted(limits.items()):
+        if model not in seen:
+            rows.append(
+                {
+                    "model": model,
+                    "user_rpm": user_rpm,
+                    "capacity_rpm": None,
+                    "online": False,
+                }
+            )
+    return rows
