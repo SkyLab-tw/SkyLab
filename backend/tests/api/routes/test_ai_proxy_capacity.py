@@ -317,7 +317,8 @@ async def test_released_requests_reach_upstream_without_pool_queueing(
     assert statuses == [200] * 150
     delays = [received[key] - released[key] for key in released]
     assert len(delays) == 150
-    assert max(delays) <= 0.05
+    # 在連線池排隊要等上游 5 秒回應，門檻取一半，不受 CI 排程抖動影響。
+    assert max(delays) < 2.5
 
 
 # ─── A26：入口兩段上限 ────────────────────────────────────────────────────────
