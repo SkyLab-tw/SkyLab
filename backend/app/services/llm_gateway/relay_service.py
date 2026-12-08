@@ -38,6 +38,7 @@ from app.core.i18n import t
 from app.exceptions import AppError
 from app.features.ai.config import settings as ai_api_settings
 from app.services.llm_gateway import ai_gateway_service
+from app.services.llm_gateway.model_capacity import model_capacity
 from app.services.llm_gateway.usage_writer import (
     close_usage_writer,
     start_usage_writer,
@@ -526,6 +527,7 @@ def start_relay_runtime() -> None:
     global _relay_stopping
     _relay_stopping = False
     start_usage_writer()
+    model_capacity.ensure_started()
 
 
 def _get_relay_http_client() -> httpx.AsyncClient:
@@ -568,6 +570,7 @@ async def close_relay_runtime() -> None:
     if _catalogue.task is not None:
         _catalogue.task.cancel()
         await asyncio.gather(_catalogue.task, return_exceptions=True)
+    await model_capacity.close()
     cache = _get_models_cache()
     if cache.task is not None:
         cache.task.cancel()
