@@ -3,5 +3,7 @@
   "feedback.attachment_not_found": "画像が見つかりません。フィードバックが削除された可能性があります",
   "feedback.too_many_images": "1 件のフィードバックに添付できる画像は {max} 枚までです",
   "feedback.image_too_large": "画像が大きすぎます。1 枚あたり {max_mb} MB 以下にしてください",
-  "feedback.image_unsupported": "添付できるのは PNG、JPEG、WebP、GIF の画像だけです"
+  "feedback.image_unsupported": "添付できるのは PNG、JPEG、WebP、GIF の画像だけです",
+  "feedback.attachments_daily_limit": "今回の画像を含めると、24 時間以内に添付した画像が上限の {max_mb} MB を超えます。画像を外して文章だけ送るか、時間をおいてから添付してください",
+  "feedback.attachments_storage_full": "フィードバック用の画像の保存領域がいっぱいのため、今は画像を添付できません。画像を外して文章だけ送り、画面の様子は文章で説明してください"
 }

@@ -12,6 +12,10 @@ from .base import get_datetime_utc
 # (user_id, device_id) 的唯一約束因此保證一人只有一份。桌面端自己送來的
 # device_id 至少 8 個字（schemas/wireguard.py），所以撞不到這個值。
 MANUAL_CONFIG_DEVICE_ID = "manual"
+# 使用者移除的設定檔不馬上刪：device_id 換成這個前綴加隨機字串，讓出「每人一份」
+# 那一格，紀錄則跟桌面端撤銷的裝置一樣留到保留期滿，reconciler 再清一次 Gateway
+# 才刪掉、放出通道位址。桌面端的 device_id 不能含「/」，所以撞不到。
+MANUAL_CONFIG_REMOVED_PREFIX = "manual/removed/"
 
 
 class WireGuardPeerEndpoint(SQLModel, table=True):
@@ -82,6 +86,10 @@ class WireGuardPeer(SQLModel, table=True):
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=True),
     )
+    # 只有手動設定檔用：發檔當下寫進 .conf 的那些參數（Gateway 公鑰、端點、網段…）
+    # 的 SHA-256。之後啟用時算出來不一樣，就是管理員改過設定、舊檔連不上了。
+    # 空值＝升版前發的檔，不知道當時寫了什麼。
+    config_fingerprint: str | None = Field(default=None, max_length=64)
 
     endpoint_rows: list[WireGuardPeerEndpoint] = Relationship(
         sa_relationship_kwargs={
@@ -121,4 +129,9 @@ class WireGuardPeer(SQLModel, table=True):
         ]
 
 
-__all__ = ["MANUAL_CONFIG_DEVICE_ID", "WireGuardPeer", "WireGuardPeerEndpoint"]
+__all__ = [
+    "MANUAL_CONFIG_DEVICE_ID",
+    "MANUAL_CONFIG_REMOVED_PREFIX",
+    "WireGuardPeer",
+    "WireGuardPeerEndpoint",
+]

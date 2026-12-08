@@ -4,9 +4,10 @@ import uuid
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.domain.username_policy import LinuxUsername
+from app.schemas.common import require_known_timezone
 from app.utils.hostname import UnicodeHostname
 
 ResourceStatus = Literal[
@@ -419,10 +420,19 @@ class DirectExpiryUpdateRequest(BaseModel):
     """管理員直接調整到期日。
 
     ``expiry_date`` 一定要帶：給日期就定在那天，明確送 null 才是改成無期限
-    （漏帶欄位不該被當成無期限）。
+    （漏帶欄位不該被當成無期限）。``timezone`` 是管理員瀏覽器的時區：選的日期是
+    他當地的那一天，核准使用時段就迄於當地那天的最後一刻；不帶的舊用戶端以 UTC 計。
     """
 
     expiry_date: date | None = Field(description="新的到期日；null 代表無期限")
+    timezone: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="管理員所在的 IANA 時區；不帶以 UTC 計",
+    )
+
+    check_timezone = field_validator("timezone")(require_known_timezone)
 
 
 class ResourceExpiryPublic(BaseModel):

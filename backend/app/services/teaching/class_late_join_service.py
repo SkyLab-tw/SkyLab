@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Iterable
 from typing import Any
 
 import sqlalchemy as sa
@@ -30,6 +31,7 @@ from app.exceptions import BadRequestError
 from app.models import (
     AuditAction,
     BatchProvisionJob,
+    BatchProvisionJobStatus,
     TeachingClass,
     TeachingClassMachineNode,
     TeachingClassStatus,
@@ -64,11 +66,57 @@ _ERROR_MAX_LENGTH = 500
 _BUILDING = {"pending", "running"}
 _RETRYABLE = {"failed", "reclaimed"}
 
+#: 還沒結束的工作狀態：補加工作在這些狀態時，它的學生網路設定還沒有結果
+_UNFINISHED_JOB_STATUSES = [
+    BatchProvisionJobStatus.pending_review,
+    BatchProvisionJobStatus.approved,
+    BatchProvisionJobStatus.pending,
+    BatchProvisionJobStatus.running,
+]
+
 
 def summary(session: Session, class_id: uuid.UUID) -> dict[str, int]:
     """班級的補加上限與已補加人數。"""
     limit = governance_repo.get_governance_config(session=session).class_late_join_limit
     return {"limit": limit, "used": len(late_join_user_ids(session, class_id))}
+
+
+def pending_enrollment_ids(
+    session: Session, mappings: Iterable[TeachingClassStudentMachine]
+) -> set[uuid.UUID]:
+    """補加學生裡，網路設定還沒有結果的名單列（班級回應的 ``late_join_pending``）。
+
+    建機 worker 先替補加工作的學生套網路設定，套完（成功或把錯誤寫進
+    ``late_join_error``）才把工作標成結束；回收卡住的補加工作時也一樣先套再
+    結案。所以對應列指到的補加工作只要還沒結束，就算機器都建好了，網路設定
+    也還沒有結果，前端不能把他當成就緒而停止輪詢。
+
+    ``mappings`` 是呼叫端已經讀出來的對應列（``batch_task`` 一起載入），這裡
+    只再查一次這些工作的狀態，不會每位學生各查一次。
+    """
+    by_enrollment: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for row in mappings:
+        if row.batch_task is not None:
+            by_enrollment.setdefault(row.class_student_id, set()).add(
+                row.batch_task.job_id
+            )
+    if not by_enrollment:
+        return set()
+    job_ids = set().union(*by_enrollment.values())
+    unfinished = set(
+        session.exec(
+            select(BatchProvisionJob.id).where(
+                col(BatchProvisionJob.id).in_(job_ids),
+                col(BatchProvisionJob.late_join_node_id).is_not(None),
+                col(BatchProvisionJob.status).in_(_UNFINISHED_JOB_STATUSES),
+            )
+        ).all()
+    )
+    return {
+        enrollment_id
+        for enrollment_id, jobs in by_enrollment.items()
+        if jobs & unfinished
+    }
 
 
 def add_students(
@@ -494,28 +542,35 @@ def _apply_topology(
     class_id: uuid.UUID,
     enrollments: list[TeachingClassStudent],
 ) -> list[str]:
-    """只替這幾列名單套拓樸，結果寫進它們的 ``late_join_error`` 後 commit。"""
+    """只替這幾列名單套拓樸，結果寫進它們的 ``late_join_error`` 後 commit。
+
+    一位學生套一次：拓樸回傳的錯誤沒有標是誰的，一次替好幾位套用就只能把同一則
+    錯誤寫給每個人，網路其實設定好的同學也會顯示失敗、出現重試鈕。分開套用的
+    結果和一次套用相同：規則只開在同一位學生自己的機器之間，同步也只碰該次
+    範圍內的機器。回傳所有人的錯誤（空＝全部成功）。
+    """
     if not enrollments:
         # 空集合在 apply_class_topology 代表「沒有人」；直接不呼叫
         return []
     # 班級層級的網路設定鎖：同一個班級的補加工作同時結束時輪流套用
     _xact_lock(session, f"class-topology:{class_id}")
-    errors = class_network_service.apply_class_topology(
-        session, class_id=class_id, enrollment_ids={row.id for row in enrollments}
-    )
-    message = "；".join(errors)[:_ERROR_MAX_LENGTH] or None
+    all_errors: list[str] = []
     for row in enrollments:
-        row.late_join_error = message
-        session.add(row)
-    if errors:
-        logger.error(
-            "Network setup failed for late-joined enrollments %s of class %s: %s",
-            ",".join(str(row.id) for row in enrollments),
-            class_id,
-            "; ".join(errors),
+        errors = class_network_service.apply_class_topology(
+            session, class_id=class_id, enrollment_ids={row.id}
         )
+        row.late_join_error = "；".join(errors)[:_ERROR_MAX_LENGTH] or None
+        session.add(row)
+        if errors:
+            logger.error(
+                "Network setup failed for late-joined enrollment %s of class %s: %s",
+                row.id,
+                class_id,
+                "; ".join(errors),
+            )
+        all_errors.extend(errors)
     session.commit()
-    return errors
+    return all_errors
 
 
 def _record_unexpected_error(job_id: uuid.UUID) -> None:
@@ -546,6 +601,7 @@ __all__ = [
     "add_students",
     "finish_job",
     "finish_job_by_id",
+    "pending_enrollment_ids",
     "retry_student",
     "summary",
 ]

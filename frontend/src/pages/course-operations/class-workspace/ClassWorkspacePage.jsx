@@ -37,7 +37,7 @@ import ClassCreateDialog from "./ClassCreateDialog";
 import { lateJoinAllowance, lateJoinRowState, provisionPolling } from "./lateJoin";
 import InstructorMachineToggle from "../InstructorMachineToggle";
 import UnregisteredInvite, { UnregisteredBadge } from "../UnregisteredInvite";
-import { emailsAfterInvite, invitableEmails, pendingInviteEmails } from "../rosterInvite";
+import { emailsAfterInvite, invitableEmails, pendingInviteEmails, rosterProblemNotices } from "../rosterInvite";
 import EnvironmentChoice from "../EnvironmentChoice";
 import GroupImportDialog from "../GroupImportDialog";
 import useDialogPresence from "../../../hooks/useDialogPresence";
@@ -393,8 +393,10 @@ export function Students({ item, isAdmin, onRefresh }) {
         : t("ClassWorkspacePage.addedStudentsCount", { count: result.added })];
       if (result.not_found?.length) notices.push(t("ClassWorkspacePage.notFoundList", { list: joinList(result.not_found) }));
       if (result.invalid_role?.length) notices.push(t("ClassWorkspacePage.invalidRoleList", { list: joinList(result.invalid_role) }));
+      /* 讀不出 Email 的值、停用或待審等不能用的帳號：說出原因，不默默略過 */
+      notices.push(...rosterProblemNotices(result, t));
       toast.success(joinSentence(notices));
-      onRefresh(result.class);
+      await onRefresh(result.class);
     } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.addStudentsFailed")); }
     finally { setBusy(false); }
   }
@@ -410,11 +412,19 @@ export function Students({ item, isAdmin, onRefresh }) {
       setEmails(left.join("\n"));
       setUnregistered([]);
       const invalidEmail = result.invalid_email ?? [];
-      /* 還有沒加進去的（不是有效的 Email、不是學生帳號）就留著視窗讓老師修 */
+      /* 留帳號時剛好撞到別人已註冊、但不能用的帳號（停用、待審等） */
+      const unavailable = rosterProblemNotices({ unavailable: result.unavailable }, t);
+      /* 還有沒加進去的（不是有效的 Email、不能加入的帳號）就留著視窗讓老師修 */
       setShowAdd(left.length > 0);
       setEmailsInvalid(left.length > 0);
-      if (invalidEmail.length) toast.warning(t("UnregisteredInvite.invalidEmailMsg", { count: result.added, list: joinList(invalidEmail) }));
-      else toast.success(t("UnregisteredInvite.addedMsg", { count: result.added }));
+      if (invalidEmail.length || unavailable.length) {
+        toast.warning(joinClauses([
+          invalidEmail.length
+            ? t("UnregisteredInvite.invalidEmailMsg", { count: result.added, list: joinList(invalidEmail) })
+            : t("UnregisteredInvite.addedMsg", { count: result.added }),
+          ...unavailable,
+        ]));
+      } else toast.success(t("UnregisteredInvite.addedMsg", { count: result.added }));
       onRefresh(result.class);
     } catch (error) { toast.error(error?.message ?? t("UnregisteredInvite.failed")); }
     finally { setBusy(false); }
@@ -428,6 +438,7 @@ export function Students({ item, isAdmin, onRefresh }) {
       const notices = [t("ClassWorkspacePage.csvImportedCount", { count: result.added })];
       if (result.not_found?.length) notices.push(t("ClassWorkspacePage.accountsNotFoundCount", { count: result.not_found.length }));
       if (result.invalid_role?.length) notices.push(t("ClassWorkspacePage.accountsInvalidRoleCount", { count: result.invalid_role.length }));
+      notices.push(...rosterProblemNotices(result, t));
       toast.success(joinSentence(notices));
       /* 檔案裡還沒有帳號的信箱：帶進加入學生的視窗，老師看過可以先加入名單（原本打到一半的保留） */
       const invitable = invitableEmails(result);
@@ -447,6 +458,7 @@ export function Students({ item, isAdmin, onRefresh }) {
       setShowGroupImport(false);
       const notices = [t("ClassWorkspacePage.groupImportedCount", { name: group.name, count: result.added })];
       if (result.invalid_role?.length) notices.push(t("ClassWorkspacePage.groupSkippedNonStudents", { list: joinList(result.invalid_role) }));
+      notices.push(...rosterProblemNotices(result, t));
       toast.success(joinSentence(notices));
       onRefresh(result.class);
     } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.groupImportFailed")); }
@@ -467,7 +479,7 @@ export function Students({ item, isAdmin, onRefresh }) {
   async function retryMachines(studentId) {
     setRetryingId(studentId);
     try {
-      onRefresh(await TeachingClassesService.retryStudentMachines(item.id, studentId));
+      await onRefresh(await TeachingClassesService.retryStudentMachines(item.id, studentId));
       toast.success(t("ClassWorkspacePage.lateJoinRetryStarted"));
     } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.lateJoinRetryFailed")); }
     finally { setRetryingId(null); }
@@ -558,8 +570,9 @@ export function Students({ item, isAdmin, onRefresh }) {
               <em className={styles.memberFailedBadge}>{lateProgress === "machineFailed" ? t("ClassWorkspacePage.lateJoinMachineFailed", { ready, total: item.nodes.length }) : t("ClassWorkspacePage.lateJoinNetworkFailed")}</em>
               <button type="button" className={styles.memberRetry} disabled={retryingId === student.id} onClick={() => retryMachines(student.id)}><MIcon name="refresh" size={14} />{t("ClassWorkspacePage.lateJoinRetryBtn")}</button>
             </span>
-            : lateProgress === "building"
-              ? <span className={`${styles.memberMachineState} ${styles.memberBuilding}`}>{t("ClassWorkspacePage.lateJoinBuilding", { ready, total: item.nodes.length })}</span>
+            : lateProgress === "building" || lateProgress === "networkPending"
+              /* 機器都建好了、網路還沒套完：還在進行中，不是就緒（之後可能還會失敗） */
+              ? <span className={`${styles.memberMachineState} ${styles.memberBuilding}`}>{lateProgress === "building" ? t("ClassWorkspacePage.lateJoinBuilding", { ready, total: item.nodes.length }) : t("ClassWorkspacePage.lateJoinNetworkPending")}</span>
               : <span className={`${styles.memberMachineState} ${ready === item.nodes.length && item.nodes.length ? styles.memberReady : ""}`}>{item.nodes.length ? t("ClassWorkspacePage.readyCountLabel", { ready, total: item.nodes.length }) : t("ClassWorkspacePage.notBuiltLabel")}</span>}
           <span>{formatDate(student.joined_at)}</span>
           {/* 鎖定時連空欄都不留（.memberLocked 的欄寬少最後一欄） */}
@@ -1369,7 +1382,7 @@ export default function ClassWorkspacePage() {
     : null;
   /* 審核／建機中追進度：3 秒一次、分頁隱藏時暫停、失敗就等下一輪（不提示）；
      每五輪那一次改請後端把建機結果寫回班級。進度回來的是整個班級，寫進班級快取，畫面跟著更新。
-     可以上課後補加的學生機器在建時也一樣輪詢，但只讀進度、絕不 reconcile（會重算班級狀態） */
+     可以上課後補加的學生機器在建、或建好但網路還沒套完時也一樣輪詢，但只讀進度、絕不 reconcile（會重算班級狀態） */
   const building = BUILDING_STATUSES.includes(item?.status);
   const polling = item ? provisionPolling(item, building) : NOT_POLLING;
   const provisionQuery = useClassProvisionStatusQuery(classId, {
@@ -1419,9 +1432,10 @@ export default function ClassWorkspacePage() {
     : null;
   const template = templates.find((row) => row.id === templateId);
 
-  /* 寫入回來的班級寫進快取（班級清單、容量預覽跟著過期），畫面從快取重新推導 */
+  /* 寫入回來的班級寫進快取（班級清單、容量預覽跟著過期），畫面從快取重新推導。
+     回傳的 promise 在取消在途的讀取、寫進快取之後才完成（補加學生與重試會 await 它） */
   function refresh(result) {
-    classCache.update(result);
+    return classCache.update(result);
   }
   useEffect(() => {
     if (loadErrorMessage) toast.error(loadErrorMessage);

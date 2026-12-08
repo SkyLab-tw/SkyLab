@@ -66,6 +66,10 @@ class WireGuardManualConfigResponse(WireGuardConnectResponse):
     """Everything a ``.conf`` file needs except the private key."""
 
     expires_at: datetime
+    # True when what the file holds (Gateway key, endpoint, routes, address)
+    # differs from the settings now, so the downloaded file no longer connects.
+    # Only an activation can tell: the Gateway key is read from the Gateway.
+    config_outdated: bool = False
 
 
 __all__ = [

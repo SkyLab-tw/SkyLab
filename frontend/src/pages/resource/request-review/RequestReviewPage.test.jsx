@@ -456,4 +456,56 @@ describe("RequestReviewPage", () => {
     expect(rowText("p2")).toContain("RequestReviewPage.batchFailedReason");
     expect(rowText("p1")).not.toContain("RequestReviewPage.batchFailedReason");
   });
+
+  test("approving an extension sends the reviewer's time zone, alone or in a batch", async () => {
+    /* 核准延期時，申請的日期以核准者當地的那一天計（後端存當地那天的最後一刻） */
+    const previousTz = process.env.TZ;
+    process.env.TZ = "Asia/Taipei";
+    try {
+      const extension = {
+        id: "s1", vmid: 105, status: "pending", change_type: "expiry", requested_expiry_date: "2099-12-20",
+        user_email: "t@example.edu", reason: "延長研究用機器", created_at: "2026-09-02T00:00:00Z",
+      };
+      mocks.vmListAll.mockImplementation(async (status) => (
+        status === "pending" ? { data: [vmRequest("v1", "pending")], count: 1 } : { data: [], count: 0 }
+      ));
+      mocks.specListAll.mockImplementation(async (params) => (
+        params?.status === "pending" ? { data: [extension], count: 1 } : { data: [], count: 0 }
+      ));
+      mocks.specReview.mockResolvedValue({});
+      mocks.vmReview.mockResolvedValue({});
+      const approved = { status: "approved", review_comment: null };
+
+      await renderPage();
+      await flush();
+      const extensionRow = [...host.querySelectorAll("button")]
+        .find((button) => button.textContent.includes("RequestReviewPage.expiryChangeTitle"));
+      await act(async () => { extensionRow.click(); });
+      await flush();
+      await act(async () => { buttonByText("RequestReviewPage.approve").click(); });
+      await flush();
+      expect(mocks.specReview).toHaveBeenCalledWith("s1", { ...approved, timezone: "Asia/Taipei" });
+
+      mocks.specReview.mockClear();
+      for (const box of host.querySelectorAll('[data-guide="request-review-row-select"] input')) {
+        await act(async () => { box.click(); });
+      }
+      const batchApprove = [...host.querySelectorAll('[role="region"] button')]
+        .find((button) => button.textContent.includes("RequestReviewPage.approve"));
+      await act(async () => { batchApprove.click(); });
+      const dialog = document.body.querySelector('form[role="dialog"]');
+      await act(async () => {
+        dialog.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      });
+      await flush();
+      await flush();
+
+      expect(mocks.specReview).toHaveBeenCalledWith("s1", { ...approved, timezone: "Asia/Taipei" });
+      /* 建機申請沒有到期日要換算，照舊不帶 */
+      expect(mocks.vmReview).toHaveBeenCalledWith("v1", approved);
+    } finally {
+      if (previousTz === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTz;
+    }
+  });
 });

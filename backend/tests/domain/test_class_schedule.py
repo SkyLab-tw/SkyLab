@@ -15,6 +15,7 @@ from app.domain.class_schedule import (
     session_for_now,
     slot_problem,
     upcoming_boot_windows,
+    week_one_monday,
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -135,6 +136,22 @@ def test_max_weeks_stops_the_list():
         date(2026, 9, 7), date(2027, 9, 7), [TUE_PM, THU_AM], max_weeks=2
     )
     assert [m.week_number for m in meetings] == [1, 1, 2, 2]
+
+
+def test_week_one_starts_on_the_monday_of_the_first_meeting():
+    # 2026-09-02 是週三：只上週一的話第一次上課是 9/7，加上週五就提前到 9/4 那一週
+    monday = Slot(weekday=MON, start_time=time(9, 0), end_time=time(12, 0))
+    friday = Slot(weekday=FRI, start_time=time(9, 0), end_time=time(12, 0))
+    assert week_one_monday(date(2026, 9, 2), date(2026, 10, 31), [monday]) == date(2026, 9, 7)
+    assert week_one_monday(date(2026, 9, 2), date(2026, 10, 31), [monday, friday]) == date(
+        2026, 8, 31
+    )
+    meetings = list_meetings(date(2026, 9, 2), date(2026, 10, 31), [monday, friday])
+    assert _rows(meetings)[:2] == [(1, 1, date(2026, 9, 4)), (2, 0, date(2026, 9, 7))]
+
+
+def test_week_one_does_not_exist_without_any_meeting():
+    assert week_one_monday(date(2026, 9, 9), date(2026, 9, 10), [TUE_PM]) is None
 
 
 # ─── 開關機時段 ───────────────────────────────────────────────────────────────

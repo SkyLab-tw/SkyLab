@@ -103,8 +103,10 @@ def _finish_registration_via_google(
             is_active=not approval_required,
             registration_status="pending_review" if approval_required else "approved",
             auth_source="google",
-            full_name=user.full_name or _google_profile_text(data, "name", 255),
-            avatar_url=user.avatar_url or _google_profile_text(data, "picture", 2048),
+            # 帳號上的姓名與頭像沒經過信箱驗證（修正前的註冊表單會直接寫進來，
+            # 誰都能送）：以 Google 給的為準，Google 沒給才留著
+            full_name=_google_profile_text(data, "name", 255) or user.full_name,
+            avatar_url=_google_profile_text(data, "picture", 2048) or user.avatar_url,
             token_version=User.token_version + 1,
         )
     )

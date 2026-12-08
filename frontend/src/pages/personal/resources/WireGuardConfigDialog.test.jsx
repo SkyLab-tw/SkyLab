@@ -286,6 +286,37 @@ describe("已經有設定檔", () => {
     expect(hasButton(K("deactivate"))).toBe(false);
   });
 
+  test("管理員改過連線設定時，啟用照樣成功，但提醒要重新產生並下載設定檔", async () => {
+    service.activateManualConfig.mockResolvedValue({ ...CONFIG, config_outdated: true });
+    await open(IDLE, ACTIVE);
+    expect(text()).not.toContain(K("configOutdated"));
+
+    await click(K("activate"));
+
+    expect(toastApi.success).toHaveBeenCalledTimes(1);
+    expect(text()).toContain(K("statusActive"));
+    expect(text()).toContain(K("configOutdated"));
+    expect(button(K("regenerate")).disabled).toBe(false);
+  });
+
+  test("設定沒變就不提醒；重新產生之後提醒就收起來", async () => {
+    keygen.mockResolvedValue({ privateKey: PRIVATE_KEY, publicKey: PUBLIC_KEY });
+    service.registerManualConfig.mockResolvedValue(CONFIG);
+    service.activateManualConfig.mockResolvedValueOnce({ ...CONFIG, config_outdated: false });
+    await open(IDLE, ACTIVE);
+
+    await click(K("activate"));
+    expect(text()).not.toContain(K("configOutdated"));
+
+    service.activateManualConfig.mockResolvedValueOnce({ ...CONFIG, config_outdated: true });
+    await click(K("extend"));
+    expect(text()).toContain(K("configOutdated"));
+
+    await click(K("regenerate"));
+    await click(K("generate"));
+    expect(text()).not.toContain(K("configOutdated"));
+  });
+
   test("啟用失敗時顯示原因，狀態不變", async () => {
     service.activateManualConfig.mockRejectedValue({ status: 502, message: "無法在 Gateway VM 上同步 WireGuard peer" });
     await open(IDLE);

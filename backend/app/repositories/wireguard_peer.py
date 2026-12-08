@@ -59,7 +59,10 @@ def list_revoked_before(*, session: Session, cutoff: datetime) -> list[WireGuard
     """Peers whose record (and tunnel address) can be released.
 
     A manually imported config has its tunnel address written into the file the
-    user keeps, so its record stays until the user removes it.
+    user keeps, so its record stays until the user removes it. Removing it moves
+    the record off ``MANUAL_CONFIG_DEVICE_ID`` (see
+    ``MANUAL_CONFIG_REMOVED_PREFIX``), so from then on it is released here like
+    any revoked desktop device.
     """
     return list(
         session.exec(

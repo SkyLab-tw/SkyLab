@@ -176,7 +176,10 @@ export const ResourcesService = {
     return apiPut(`/api/v1/resources/${vmid}/spec/direct`, body);
   },
 
-  /** 管理員直接改到期日，不經審核（body: { expiry_date }；null＝無期限，欄位一定要帶） */
+  /**
+   * 管理員直接改到期日，不經審核（body: { expiry_date, timezone }；expiry_date 為 null＝無期限，欄位一定要帶；
+   * timezone 是管理員瀏覽器的 IANA 時區，日期以他當地的那一天計，不帶時後端以 UTC 計）
+   */
   updateExpiryDirect(vmid, body) {
     return apiPut(`/api/v1/resources/${vmid}/expiry/direct`, body);
   },

@@ -59,7 +59,9 @@ class EmailChangeConfirm(BaseModel):
 
 
 class SignupConfirm(BaseModel):
-    token: str = Field(min_length=1, max_length=2048)
+    # 驗證連結帶著註冊時填的姓名與頭像網址（中文在 JWT 裡跳脫成 \uXXXX），
+    # 最長的中文姓名加上最長的網址約 5.4 KB
+    token: str = Field(min_length=1, max_length=8192)
     password: str = Field(min_length=8, max_length=128)
 
 

@@ -660,6 +660,114 @@ def test_finish_job_clears_a_previous_error(
     assert joined.enrollment.late_join_error is None
 
 
+def _joined_together(
+    db: Session, world: SimpleNamespace, users: list[User]
+) -> SimpleNamespace:
+    """同一次補加的幾位學生：每個節點一份工作，裡面每人一台，都建好了。"""
+    enrollments = {}
+    for user in users:
+        row = TeachingClassStudent(class_id=world.item.id, user_id=user.id)
+        db.add(row)
+        enrollments[user.id] = row
+    db.flush()
+    jobs = []
+    for node in world.nodes:
+        job = _job(
+            db, world.item, users=[user.id for user in users], late_join_node_id=node.id
+        )
+        for user in users:
+            task = _task(db, job, user.id)
+            task.vmid = next(_vmids)
+            db.add(task)
+            db.add(
+                TeachingClassStudentMachine(
+                    class_student_id=enrollments[user.id].id,
+                    machine_node_id=node.id,
+                    batch_task_id=task.id,
+                )
+            )
+        jobs.append(job)
+    db.commit()
+    return SimpleNamespace(enrollments=enrollments, jobs=jobs)
+
+
+@pytest.fixture()
+def one_fails(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """拓樸替身：只有 ``bad`` 那一列名單的機器設定失敗。"""
+    rec = SimpleNamespace(bad=None, calls=[])
+
+    def topology(
+        _session: Session,
+        *,
+        class_id: uuid.UUID,
+        enrollment_ids: set[uuid.UUID] | None = None,
+    ) -> list[str]:
+        rec.calls.append(set(enrollment_ids or ()))
+        return [TOPOLOGY_ERROR] if rec.bad in (enrollment_ids or ()) else []
+
+    monkeypatch.setattr(class_network_service, "apply_class_topology", topology)
+    return rec
+
+
+def test_finish_job_records_a_network_error_only_on_the_student_it_belongs_to(
+    db: Session,
+    world: SimpleNamespace,
+    stubs: SimpleNamespace,
+    one_fails: SimpleNamespace,
+) -> None:
+    """同一次補加兩位，只有一位的機器網路設定失敗：另一位不能跟著顯示失敗。"""
+    dan = _user(db, "dan")
+    together = _joined_together(db, world, [world.student, dan])
+    bad = together.enrollments[world.student.id]
+    good = together.enrollments[dan.id]
+    one_fails.bad = bad.id
+
+    assert svc.finish_job(db, job=together.jobs[0]) == [TOPOLOGY_ERROR]
+
+    db.expire_all()
+    assert db.get(TeachingClassStudent, bad.id).late_join_error == TOPOLOGY_ERROR
+    assert db.get(TeachingClassStudent, good.id).late_join_error is None
+
+
+def test_retry_after_a_partial_network_failure_only_touches_the_failed_student(
+    db: Session,
+    world: SimpleNamespace,
+    stubs: SimpleNamespace,
+    one_fails: SimpleNamespace,
+) -> None:
+    dan = _user(db, "dan")
+    together = _joined_together(db, world, [world.student, dan])
+    bad_id = together.enrollments[world.student.id].id
+    good_id = together.enrollments[dan.id].id
+    one_fails.bad = bad_id
+    svc.finish_job(db, job=together.jobs[0])
+
+    # 網路設定成功的那位沒有東西可以重試
+    with pytest.raises(BadRequestError):
+        svc.retry_student(
+            db,
+            item=world.item,
+            enrollment=db.get(TeachingClassStudent, good_id),
+            actor=TEACHER,
+        )
+
+    # 失敗的那位重試：只替他重新套網路設定，這次成功
+    one_fails.bad = None
+    one_fails.calls.clear()
+    svc.retry_student(
+        db,
+        item=world.item,
+        enrollment=db.get(TeachingClassStudent, bad_id),
+        actor=TEACHER,
+    )
+
+    db.expire_all()
+    assert one_fails.calls == [{bad_id}]
+    assert db.get(TeachingClassStudent, bad_id).late_join_error is None
+    assert db.get(TeachingClassStudent, good_id).late_join_error is None
+    assert stubs.enqueued == []
+
+
 def test_finish_job_skips_an_archived_class(
     db: Session, world: SimpleNamespace, stubs: SimpleNamespace, joined: SimpleNamespace
 ) -> None:
@@ -712,6 +820,102 @@ def test_finish_job_by_id_records_an_unexpected_exception(
 FAILED = BatchProvisionTaskStatus.failed
 COMPLETED = BatchProvisionTaskStatus.completed
 RUNNING = BatchProvisionTaskStatus.running
+
+
+# ---------------------------------------------------------------------------
+# 網路設定還沒套完的補加學生（班級回應的 late_join_pending）
+# ---------------------------------------------------------------------------
+
+
+def _all_mappings(db: Session) -> list[TeachingClassStudentMachine]:
+    return list(db.exec(select(TeachingClassStudentMachine)).all())
+
+
+def _job_status(
+    db: Session, job: BatchProvisionJob, status: BatchProvisionJobStatus
+) -> None:
+    job.status = status
+    db.add(job)
+    db.commit()
+
+
+def test_pending_enrollment_ids_follows_the_late_join_jobs(
+    db: Session, world: SimpleNamespace, engine: Engine
+) -> None:
+    """機器都建好了，但工作還沒結束（網路設定在結束前套用）就還在等。"""
+    from sqlalchemy import event
+
+    # 兩台都建好、其中一份工作還在跑：網路還沒套完
+    settling = _late_joined(db, world, world.student)
+    _job_status(db, settling.jobs[world.nodes[0].id], BatchProvisionJobStatus.running)
+    # 工作剛核准、還沒開始
+    queued = _late_joined(db, world, _user(db, "dan"))
+    _job_status(db, queued.jobs[world.nodes[1].id], BatchProvisionJobStatus.approved)
+    # 工作都結束了：成功、網路設定失敗、建機失敗都不算在等
+    done = _late_joined(db, world, _user(db, "eve"))
+    network_failed = _late_joined(db, world, _user(db, "fay"), error=TOPOLOGY_ERROR)
+    machine_failed = _late_joined(
+        db, world, _user(db, "gus"), statuses=(FAILED, COMPLETED)
+    )
+    mappings = _all_mappings(db)
+    statements: list[str] = []
+
+    def count(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        pending = svc.pending_enrollment_ids(db, mappings)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+
+    assert pending == {settling.enrollment.id, queued.enrollment.id}
+    assert not pending & {
+        done.enrollment.id,
+        network_failed.enrollment.id,
+        machine_failed.enrollment.id,
+        *(row.id for row in world.enrollments.values()),
+    }
+    # 一次查完，不是每位學生一次
+    assert len(statements) == 1
+    assert svc.pending_enrollment_ids(db, []) == set()
+
+
+def test_a_regular_job_still_running_is_not_a_late_join_wait(
+    db: Session, world: SimpleNamespace
+) -> None:
+    """班級原本的工作（不是補加的）還在跑，不算補加學生在等網路設定。"""
+    classmate = world.enrollments[world.classmates[0].id]
+    main_job = db.get(BatchProvisionJob, world.main_job_ids[0])
+    db.add(
+        TeachingClassStudentMachine(
+            class_student_id=classmate.id,
+            machine_node_id=world.nodes[0].id,
+            batch_task_id=_task(db, main_job, world.classmates[0].id).id,
+        )
+    )
+    _job_status(db, main_job, BatchProvisionJobStatus.running)
+
+    assert svc.pending_enrollment_ids(db, _all_mappings(db)) == set()
+
+
+def test_a_retry_waits_until_its_new_job_finishes(
+    db: Session,
+    world: SimpleNamespace,
+    stubs: SimpleNamespace,
+) -> None:
+    """只重試失敗的那台：送出後先是在等，新工作結束（網路也套完）才不等。"""
+    joined = _late_joined(db, world, world.student, statuses=(FAILED, COMPLETED))
+    assert svc.pending_enrollment_ids(db, _all_mappings(db)) == set()
+
+    svc.retry_student(db, item=world.item, enrollment=joined.enrollment, actor=TEACHER)
+
+    assert svc.pending_enrollment_ids(db, _all_mappings(db)) == {joined.enrollment.id}
+    (retry_job,) = [
+        job for job in late_jobs(db, world.item) if job.id in stubs.enqueued
+    ]
+    _job_status(db, retry_job, BatchProvisionJobStatus.completed)
+    assert svc.pending_enrollment_ids(db, _all_mappings(db)) == set()
 
 
 @pytest.fixture()

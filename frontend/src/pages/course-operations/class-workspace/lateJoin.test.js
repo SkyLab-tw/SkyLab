@@ -21,6 +21,29 @@ test("network failure only once every machine is built", () => {
   expect(lateJoinRowState(late([{ status: "completed" }], { late_join_failed: true }), 2)).toBe("building");
 });
 test("ready", () => expect(lateJoinRowState(late([{ status: "completed" }, { status: "completed" }]), 2)).toBe("ready"));
+test("machines built but the network not set up yet is still in progress, not ready", () => {
+  const built = [{ status: "completed" }, { status: "completed" }];
+  expect(lateJoinRowState(late(built, { late_join_pending: true }), 2)).toBe("networkPending");
+  // 上一次的網路設定失敗、這次還在套：以還在套為準，不顯示重試
+  expect(lateJoinRowState(late(built, { late_join_pending: true, late_join_failed: true }), 2)).toBe("networkPending");
+  // 機器還在建、建失敗時照舊
+  expect(lateJoinRowState(late([{ status: "completed" }, { status: "running" }], { late_join_pending: true }), 2)).toBe("building");
+  expect(lateJoinRowState(late([{ status: "failed" }, { status: "completed" }], { late_join_pending: true }), 2)).toBe("machineFailed");
+});
+
+test("polling keeps going until the network setup has a result, then stops either way", () => {
+  const built = [{ status: "completed" }];
+  const stage = (extra) => ({ status: "active", nodes: [{}], students: [late(built, extra)] });
+  // 1. 機器建好、網路還沒套完：繼續輪詢
+  expect(hasLateJoinInFlight(stage({ late_join_pending: true }))).toBe(true);
+  expect(provisionPolling(stage({ late_join_pending: true }), false)).toEqual({ poll: true, reconcile: false });
+  // 2. 網路設定失敗：停止輪詢，等老師按重試
+  expect(lateJoinRowState(stage({ late_join_failed: true }).students[0], 1)).toBe("networkFailed");
+  expect(provisionPolling(stage({ late_join_failed: true }), false).poll).toBe(false);
+  // 3. 網路設定成功：就緒，停止輪詢
+  expect(lateJoinRowState(stage({}).students[0], 1)).toBe("ready");
+  expect(provisionPolling(stage({}), false).poll).toBe(false);
+});
 
 test("in flight only for an active class with a building late joiner", () => {
   const item = { status: "active", nodes: [{}, {}], students: [{ machines: [] }, late([])] };

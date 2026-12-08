@@ -227,6 +227,7 @@ def direct_update_expiry(
         vmid=vmid,
         expiry_date=request.expiry_date,
         admin=current_user,
+        tz=request.timezone,
     )
 
 

@@ -79,7 +79,13 @@ def test_missing_teaching_class_is_denied(calls):
         access.require_vm_teaching_access(_FakeSession(resource), _user(), 1)
 
 
-def test_student_owner_blocked_when_class_inactive(calls):
+def test_student_owner_blocked_when_class_inactive(calls, monkeypatch):
+    # 班級不是 active 時，自己名下的機器改照老師的判斷走：學生不是老師，拒絕
+    def deny(_u, owner, *, detail=None):
+        calls.append(("teaching", owner))
+        raise PermissionDeniedError(detail or "not teacher")
+
+    monkeypatch.setattr(access, "require_teaching_access", deny)
     user = _user()
     resource = SimpleNamespace(teaching_class_id=uuid.uuid4(), user_id=user.id)
     klass = SimpleNamespace(status=TeachingClassStatus.archived, owner_id=None)

@@ -154,7 +154,9 @@ All of the user's sessions are signed out immediately. Their next sign-in only n
 1. Click the trash icon (**Delete**) on the row.
 2. Read the confirmation and click **Delete**.
 
-After deletion the account cannot sign in or use any service, and its AI API keys are revoked. Usage, request and audit records are kept. The account cannot be restored, and its email cannot be registered again.
+After deletion the account cannot sign in or use any service, and its AI API keys are revoked. Usage, request and audit records are kept. The account cannot be restored, and its email cannot be registered again. If the account is on the roster of a class still being set up, it is taken off that roster as well, so no machines are built for it when the class is submitted; rosters of classes already submitted or archived do not change. An account that still owns machines (class machines included) cannot be deleted; delete it after the machines are reclaimed, for example once its class has ended and been archived.
+
+Accounts a teacher added to a roster in advance (status **Email not verified**) can be used only after the student finishes registering with the same email, and administrators cannot enable them. If the platform turns off every way to register, these accounts can no longer finish registering; delete them with the steps above when they are no longer needed.
 
 ![Delete a user (numbers match the steps above)](/manual-shots/en/admin-users/s14.webp)
 

@@ -459,6 +459,7 @@
   "WireGuardConfigDialog.hours": "{{count}} 時間",
   "WireGuardConfigDialog.minutes": "{{count}} 分",
   "WireGuardConfigDialog.replaceWarning": "新しく作成すると、以前の設定ファイルは使えなくなります。",
+  "WireGuardConfigDialog.configOutdated": "設定ファイルをダウンロードした後に接続設定が変更されたため、お手元のファイルでは接続できない可能性があります。「設定ファイルを作成し直す」を押して、新しいファイルを WireGuard にインポートしてください。",
   "WireGuardConfigDialog.modeAria": "鍵の用意のしかた",
   "WireGuardConfigDialog.modeGenerate": "鍵を作成してもらう",
   "WireGuardConfigDialog.modeOwn": "自分の鍵を使う",

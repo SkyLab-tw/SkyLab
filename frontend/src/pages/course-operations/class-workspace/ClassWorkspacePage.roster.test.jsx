@@ -225,6 +225,25 @@ test("補加的學生機器都建好、只有網路設定失敗：顯示網路�
   expect(findButton(rows[3], tr("lateJoinRetryBtn"))).toBeUndefined();
 });
 
+test("補加的學生機器都建好、網路還沒套完：顯示設定網路中，不是就緒、也沒有重試", async () => {
+  const built = (extra) => ({ ...CAT_BUILDING, machines: [{ vmid: 103, status: "completed" }], ...extra });
+  const students = [
+    ...STUDENTS,
+    built({ id: "s3", email: "cat@example.com", late_join_pending: true }),
+    /* 上一次網路設定失敗、這次又在套：以還在套為準 */
+    built({ id: "s4", email: "dan@example.com", full_name: "Dan", late_join_pending: true, late_join_failed: true }),
+  ];
+  const container = await mount("active", { students, lateJoin: { limit: 5, used: 2 } });
+  const rows = rowsOf(container);
+
+  for (const row of rows.slice(2)) {
+    expect(row.textContent).toContain(trChecked("lateJoinNetworkPending"));
+    expect(row.textContent).not.toContain(tr("readyCountLabel", { ready: 1, total: 1 }));
+    expect(row.textContent).not.toContain(tr("lateJoinNetworkFailed"));
+    expect(findButton(row, tr("lateJoinRetryBtn"))).toBeUndefined();
+  }
+});
+
 test("按重試：送出那位學生的重試、用回應更新班級並提示", async () => {
   const retry = vi.spyOn(TeachingClassesService, "retryStudentMachines").mockResolvedValue({ id: "c1" });
   const onRefresh = vi.fn();

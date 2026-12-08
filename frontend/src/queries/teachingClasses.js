@@ -109,11 +109,18 @@ export function useTeachingClassCacheUpdater() {
   return useMemo(() => ({
     /**
      * 寫入（改設定、加減學生、選環境、改課表…）回來的完整班級：寫進詳情快取。
+     * 先取消還在路上的詳情重抓與建置進度輪詢：它們在寫入之前送出，晚回來會把剛寫的蓋回舊的
+     * （班級頁把比詳情新的進度換進詳情）。取消會把 query 還原成那次 fetch 開始前的狀態，
+     * 所以要等取消完成再寫，否則還原會蓋掉剛寫的。
      * 清單是摘要欄位（member_count、ready_machines…），詳情合併進去會留下舊的計數，所以標成過期讓它重抓；
      * 班級內容改了，容量預覽也跟著過期。
      */
-    update(updated) {
+    async update(updated) {
       if (updated?.id == null) return;
+      await Promise.all([
+        queryClient.cancelQueries({ queryKey: teachingClassKeys.detail(updated.id), exact: true }),
+        queryClient.cancelQueries({ queryKey: teachingClassKeys.provisionStatus(updated.id), exact: true }),
+      ]);
       queryClient.setQueryData(teachingClassKeys.detail(updated.id), updated);
       void queryClient.invalidateQueries({ queryKey: teachingClassKeys.list });
       void queryClient.invalidateQueries({ queryKey: teachingClassKeys.capacityPreview(updated.id) });

@@ -19,7 +19,10 @@ export const WireGuardService = {
     return apiPut("/api/v1/wireguard/manual-config", { public_key: publicKey }, gateway);
   },
 
-  /** 用已經註冊的公鑰啟用或延長；設定檔不變 */
+  /**
+   * 用已經註冊的公鑰啟用或延長；設定檔不變。回應的 config_outdated 為 true 時，
+   * 表示管理員在發檔之後改過連線設定，使用者手上的檔案要重新產生
+   */
   activateManualConfig() {
     return apiPost("/api/v1/wireguard/manual-config/activate", undefined, gateway);
   },
