@@ -79,6 +79,7 @@ function initialForm(user = null) {
     role: user?.role ?? "student",
     is_active: user?.is_active ?? true,
     totp_required: user?.totp_required ?? false,
+    ai_rpm_override: user?.ai_rpm_override == null ? "" : String(user.ai_rpm_override),
   };
 }
 
@@ -104,7 +105,7 @@ function EmptyState({ hasQuery, onClearSearch, onCreate }) {
  * 編輯自己的帳號時不送 role／is_active：比照不能刪除自己，避免管理員把自己停用或降級而被鎖在外面
  * （後端 PATCH 是部分更新，沒送的欄位維持原值）。
  */
-export function buildUserPayload(form, { isLdap = false, isSelf = false } = {}) {
+export function buildUserPayload(form, { isLdap = false, isSelf = false, user = null } = {}) {
   const payload = {
     email: form.email.trim(),
     full_name: form.full_name.trim() || null,
@@ -115,6 +116,12 @@ export function buildUserPayload(form, { isLdap = false, isSelf = false } = {}) 
     payload.is_active = form.is_active;
   }
   if (!isLdap && form.password.trim()) payload.password = form.password;
+  /* AI 每分鐘額度覆寫（只在編輯時）：有改才送；清空送 null = 回到角色預設 */
+  if (user) {
+    const raw = String(form.ai_rpm_override ?? "").trim();
+    const next = raw === "" ? null : Number(raw);
+    if (next !== (user.ai_rpm_override ?? null)) payload.ai_rpm_override = next;
+  }
   return payload;
 }
 
@@ -149,7 +156,11 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
 
   function submit(e) {
     e.preventDefault();
-    const payload = buildUserPayload(form, { isLdap, isSelf: isEdit && isSelf });
+    const payload = buildUserPayload(form, {
+      isLdap,
+      isSelf: isEdit && isSelf,
+      user: isEdit ? user : null,
+    });
     /* 編輯時密碼留空＝不變更，payload 不帶 password 就不檢查 */
     if (payload.password !== undefined && !isPasswordStrong(payload.password)) {
       setRulesFlagged(true);
@@ -236,6 +247,22 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
             ))}
           </select>
         </label>
+
+        {isEdit && (
+          <label className={styles.field}>
+            <span>{t("AdminPage.fieldAiRpmOverride")}</span>
+            <input
+              type="number"
+              min={1}
+              max={1000}
+              value={form.ai_rpm_override}
+              onChange={(e) => setField("ai_rpm_override", e.target.value)}
+              placeholder={t("AdminPage.fieldAiRpmOverridePlaceholder")}
+              data-field="ai_rpm_override"
+            />
+            <em className={styles.fieldHint}>{t("AdminPage.fieldAiRpmOverrideHint")}</em>
+          </label>
+        )}
       </div>
 
       <div className={styles.toggleGrid} data-guide="admin-user-security">
@@ -327,6 +354,11 @@ function UserRow({ user, currentUserId, selected = false, selecting = false, onT
           )}
           {user.totp_enabled && (
             <span className={styles.ldapTag} title={t("AdminPage.totpEnabledHint")}>2FA</span>
+          )}
+          {user.ai_rpm_override != null && (
+            <span className={styles.ldapTag} title={t("AdminPage.aiRpmOverrideTagHint")}>
+              {t("AdminPage.aiRpmOverrideTag", { value: user.ai_rpm_override })}
+            </span>
           )}
         </span>
         <span className={styles.rowMeta}>{user.email}</span>

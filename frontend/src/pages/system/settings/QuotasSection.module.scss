@@ -66,6 +66,30 @@
   color: var(--color-text-muted);
 }
 
+/* 卡片內的小節標題（全域卡片的「AI API」） */
+.subTitle {
+  font-size: $font-size-14;
+  font-weight: $font-weight-700;
+  color: var(--color-text-primary);
+}
+
+/* 模型上限表的狀態標記（已下線、LiteLLM 未提供） */
+.statusTag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px $spacing-8;
+  border-radius: $radius-pill;
+  font-size: $font-size-12;
+  white-space: nowrap;
+  color: var(--color-text-secondary);
+  background: var(--color-hover);
+}
+
+.statusTagDanger {
+  color: var(--color-danger);
+  background: color-mix(in srgb, var(--color-danger) 12%, transparent);
+}
+
 /* ── 表格：走共用 table mixin；列本身不可點，不給整列 hover ── */
 /* 表格嵌在卡片內（卡片 overflow: hidden 保圓角），橫向卷動由 .tableScroll 提供 */
 .tableScroll {

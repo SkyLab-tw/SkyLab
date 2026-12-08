@@ -8,6 +8,7 @@ import { withQueryClient } from "../../../queries/testing";
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   getGlobal: vi.fn(),
+  updateGlobal: vi.fn(),
   remove: vi.fn(),
   listAll: vi.fn(),
   confirm: vi.fn(),
@@ -17,7 +18,12 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../../../services/quotas", () => ({
-  QuotasService: { list: mocks.list, getGlobal: mocks.getGlobal, remove: mocks.remove },
+  QuotasService: {
+    list: mocks.list,
+    getGlobal: mocks.getGlobal,
+    updateGlobal: mocks.updateGlobal,
+    remove: mocks.remove,
+  },
 }));
 vi.mock("../../../services/users", () => ({ UsersService: { listAll: mocks.listAll } }));
 vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => mocks.confirm }));
@@ -27,7 +33,15 @@ vi.mock("react-i18next", async (importOriginal) => ({
   useTranslation: () => ({ t: mocks.t }),
 }));
 
-const GLOBAL = { max_cpu_cores: 8, max_memory_mb: 16384, max_disk_gb: 100, max_instances: 5 };
+const GLOBAL = {
+  max_cpu_cores: 8,
+  max_memory_mb: 16384,
+  max_disk_gb: 100,
+  max_instances: 5,
+  ai_rpm_student: 10,
+  ai_rpm_teacher: 30,
+  ai_max_in_progress: 3,
+};
 
 let host;
 let root;
@@ -115,4 +129,27 @@ test("全域設定的數值真的變了才重設表單", async () => {
   await flush();
 
   expect(host.querySelector("#global-max_cpu_cores").value).toBe("12");
+});
+
+test("編輯學生／導師 AI 額度與同時進行數，只送出有改的欄位", async () => {
+  mocks.updateGlobal.mockImplementation(async (body) => ({ ...GLOBAL, ...body }));
+  await act(async () => root.render(withQueryClient(<QuotasSection />)));
+  await flush();
+
+  expect(host.querySelector("#global-ai_rpm_student").value).toBe("10");
+  await typeInto(host.querySelector("#global-ai_rpm_student"), "20");
+  await typeInto(host.querySelector("#global-ai_rpm_teacher"), "60");
+  await typeInto(host.querySelector("#global-ai_max_in_progress"), "5");
+
+  const saveBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "QuotasTab.save");
+  await act(async () => saveBtn.click());
+  await flush();
+
+  expect(mocks.updateGlobal).toHaveBeenCalledTimes(1);
+  expect(mocks.updateGlobal).toHaveBeenCalledWith({
+    ai_rpm_student: 20,
+    ai_rpm_teacher: 60,
+    ai_max_in_progress: 5,
+  });
+  expect(mocks.toast.error).not.toHaveBeenCalled();
 });

@@ -26,6 +26,9 @@ import { isAdminUser } from "../../../utils/roles";
  */
 
 const FIELD_KEYS = ["max_cpu_cores", "max_memory_mb", "max_disk_gb", "max_instances"];
+/* AI API 依角色的額度：只在全域預設，沒有「無限制」（管理員本來就不受限） */
+const AI_FIELD_KEYS = ["ai_rpm_student", "ai_rpm_teacher", "ai_max_in_progress"];
+const GLOBAL_KEYS = [...FIELD_KEYS, ...AI_FIELD_KEYS];
 
 const PICKER_MAX_ROWS = 50;
 
@@ -50,23 +53,23 @@ function useNumberFields() {
 }
 
 /** 只取出與基準值不同的欄位，配合後端 partial 更新。 */
-function changedFields(form, baseline) {
-  return FIELD_KEYS.reduce((acc, key) => {
+function changedFields(form, baseline, keys = FIELD_KEYS) {
+  return keys.reduce((acc, key) => {
     if (Number(form[key]) !== Number(baseline[key])) acc[key] = Number(form[key]);
     return acc;
   }, {});
 }
 
-function pickNumbers(source) {
-  return FIELD_KEYS.reduce((acc, key) => {
+function pickNumbers(source, keys = FIELD_KEYS) {
+  return keys.reduce((acc, key) => {
     acc[key] = Number(source?.[key] ?? 0);
     return acc;
   }, {});
 }
 
 /** 表單值正規化：清空的輸入框回退基準值，其餘轉數字。 */
-function normNumbers(form, baseline) {
-  return FIELD_KEYS.reduce((acc, key) => {
+function normNumbers(form, baseline, keys = FIELD_KEYS) {
+  return keys.reduce((acc, key) => {
     const v = form[key];
     acc[key] = v === "" || Number.isNaN(Number(v)) ? Number(baseline[key]) : Number(v);
     return acc;
@@ -101,6 +104,33 @@ function LimitField({ idPrefix, field, value, onChange }) {
         />
         {t("QuotasTab.unlimited")}
       </label>
+    </div>
+  );
+}
+
+function useAiFields() {
+  const { t } = useTranslation("system");
+  return [
+    { key: "ai_rpm_student", label: t("QuotasTab.fieldAiRpmStudent"), min: 1, max: 1000 },
+    { key: "ai_rpm_teacher", label: t("QuotasTab.fieldAiRpmTeacher"), min: 1, max: 1000 },
+    { key: "ai_max_in_progress", label: t("QuotasTab.fieldAiMaxInProgress"), min: 1, max: 50 },
+  ];
+}
+
+/** AI 額度輸入欄：一般數字輸入，沒有「無限制」 */
+function AiLimitField({ field, value, onChange }) {
+  const { key, label, min, max } = field;
+  return (
+    <div className={styles.field}>
+      <label htmlFor={`global-${key}`}>{label}</label>
+      <input
+        id={`global-${key}`}
+        type="number"
+        min={min}
+        max={max}
+        value={value}
+        onChange={(e) => onChange(e.target.value === "" ? "" : Number(e.target.value))}
+      />
     </div>
   );
 }
@@ -292,16 +322,17 @@ function GlobalQuotaCard({ config, onSaved }) {
   const { t } = useTranslation("system");
   const toast = useToast();
   const NUMBER_FIELDS = useNumberFields();
+  const AI_FIELDS = useAiFields();
   /* 刪改個人覆寫後頁面會重抓全域設定（每次都是新物件）：只有數值真的變了才重設表單，
      否則全域卡片上還沒儲存的修改會被默默洗掉 */
-  const baselineKey = FIELD_KEYS.map((key) => Number(config?.[key] ?? 0)).join(",");
-  const baseline = useMemo(() => pickNumbers(config), [baselineKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const baselineKey = GLOBAL_KEYS.map((key) => Number(config?.[key] ?? 0)).join(",");
+  const baseline = useMemo(() => pickNumbers(config, GLOBAL_KEYS), [baselineKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const [form, setForm] = useState(baseline);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => setForm(baseline), [baseline]);
 
-  const patch = changedFields(normNumbers(form, baseline), baseline);
+  const patch = changedFields(normNumbers(form, baseline, GLOBAL_KEYS), baseline, GLOBAL_KEYS);
   const dirty = Object.keys(patch).length > 0;
 
   const handleSave = async () => {
@@ -340,6 +371,23 @@ function GlobalQuotaCard({ config, onSaved }) {
             <LimitField
               key={field.key}
               idPrefix="global"
+              field={field}
+              value={form[field.key]}
+              onChange={(value) =>
+                setForm((prev) => ({ ...prev, [field.key]: value }))
+              }
+            />
+          ))}
+        </div>
+
+        <div className={styles.cardHeading}>
+          <span className={styles.subTitle}>{t("QuotasTab.aiQuotaTitle")}</span>
+          <p className={styles.hint}>{t("QuotasTab.aiQuotaDesc")}</p>
+        </div>
+        <div className={styles.formGrid}>
+          {AI_FIELDS.map((field) => (
+            <AiLimitField
+              key={field.key}
               field={field}
               value={form[field.key]}
               onChange={(value) =>

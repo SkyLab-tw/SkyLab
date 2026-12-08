@@ -1,0 +1,221 @@
+import { useEffect, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+import styles from "./QuotasSection.module.scss";
+import MIcon from "../../../components/MIcon";
+import LoadingState from "../../../components/LoadingState/LoadingState";
+import EmptyState from "../../../components/EmptyState/EmptyState";
+import { QuotasService } from "../../../services/quotas";
+import { useAiModelLimitsQuery, useQuotaCacheUpdater } from "../../../queries/quotas";
+import { useToast } from "../../../hooks/useToast";
+import { useLoadFailureMessage } from "../../../hooks/useQueryLoadState";
+
+/**
+ * AI 模型每人上限（資源政策頁，配額區塊下方）。
+ * 清單以 LiteLLM 的模型為主合併後台設定；整批儲存（PUT），沒填的模型不送出 = 不限。
+ * 每人上限：空白 = 不限；0 = 下線（停止接受新請求，已在排隊或處理中的會跑完）。
+ */
+
+const EMPTY = Object.freeze([]);
+
+function toForm(rows) {
+  return rows.map((row) => ({
+    model: row.model,
+    capacity_rpm: row.capacity_rpm ?? null,
+    online: row.online,
+    user_rpm: row.user_rpm == null ? "" : String(row.user_rpm),
+  }));
+}
+
+/** 送出的 body：只送有填的模型；模型名稱不分大小寫 */
+export function buildModelLimitsBody(form) {
+  return form
+    .filter((row) => String(row.user_rpm).trim() !== "")
+    .map((row) => ({ model: row.model, user_rpm: Number(row.user_rpm) }));
+}
+
+function formKey(form) {
+  return form.map((row) => `${row.model}=${row.user_rpm}`).join("|");
+}
+
+function StatusTags({ row }) {
+  const { t } = useTranslation("system");
+  return (
+    <span className={styles.rowActions}>
+      {String(row.user_rpm).trim() === "0" && (
+        <span className={`${styles.statusTag} ${styles.statusTagDanger}`}>
+          {t("QuotasTab.aiModelOffline")}
+        </span>
+      )}
+      {!row.online && (
+        <span className={styles.statusTag} title={t("QuotasTab.aiModelNotServedHint")}>
+          {t("QuotasTab.aiModelNotServed")}
+        </span>
+      )}
+    </span>
+  );
+}
+
+export default function AiModelLimitsSection() {
+  const { t } = useTranslation("system");
+  const toast = useToast();
+  const query = useAiModelLimitsQuery();
+  const cache = useQuotaCacheUpdater();
+  const rows = query.data ?? null;
+  const loadFailedMessage = useLoadFailureMessage(query, t("Error.generic", { ns: "common" }));
+  useEffect(() => {
+    if (loadFailedMessage) toast.error(loadFailedMessage);
+  }, [loadFailedMessage, toast]);
+
+  /* 其他區塊存檔會讓配額查詢整批重抓：資料真的變了才重設表單，未儲存的輸入不被洗掉 */
+  const baseline = useMemo(() => toForm(rows ?? EMPTY), [rows]);
+  const baselineKey = formKey(baseline);
+  const [form, setForm] = useState(baseline);
+  const [newModel, setNewModel] = useState("");
+  const [saving, setSaving] = useState(false);
+  useEffect(() => setForm(baseline), [baselineKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const dirty = formKey(form) !== baselineKey;
+  const trimmedNew = newModel.trim();
+  const newModelValid =
+    trimmedNew !== "" &&
+    !/\s/.test(trimmedNew) &&
+    !form.some((row) => row.model.toLowerCase() === trimmedNew.toLowerCase());
+
+  const setLimit = (model, value) =>
+    setForm((prev) => prev.map((row) => (row.model === model ? { ...row, user_rpm: value } : row)));
+
+  const addModel = () => {
+    if (!newModelValid) return;
+    setForm((prev) => [
+      ...prev,
+      { model: trimmedNew, capacity_rpm: null, online: false, user_rpm: "" },
+    ]);
+    setNewModel("");
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      cache.setAiModelLimits(await QuotasService.updateAiModelLimits(buildModelLimitsBody(form)));
+      toast.success(t("QuotasTab.toastAiModelLimitsUpdated"));
+    } catch (e) {
+      /* 422 等錯誤：顯示訊息，輸入保留 */
+      toast.error(e?.message ?? t("QuotasTab.toastUpdateFailed"));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className={styles.card} data-guide="governance-ai-model-limits">
+      <header className={styles.cardHeader}>
+        <div className={styles.cardHeading}>
+          <span className={styles.cardTitle}>{t("QuotasTab.aiModelLimitsTitle")}</span>
+          <p className={styles.cardSubtitle}>{t("QuotasTab.aiModelLimitsDesc")}</p>
+        </div>
+      </header>
+
+      <div className={styles.cardBody}>
+        {rows === null ? (
+          query.isError ? null : <LoadingState />
+        ) : form.length === 0 ? (
+          <EmptyState icon="smart_toy" title={t("QuotasTab.aiModelLimitsEmpty")} />
+        ) : (
+          <div className={styles.tableScroll}>
+            <table className={styles.table}>
+              <thead>
+                <tr>
+                  <th className={styles.colTarget}>{t("QuotasTab.colAiModel")}</th>
+                  <th className={styles.num} title={t("QuotasTab.colAiCapacityHint")}>
+                    {t("QuotasTab.colAiCapacity")}
+                  </th>
+                  <th className={styles.num}>{t("QuotasTab.colAiUserRpm")}</th>
+                  <th>{t("QuotasTab.colAiStatus")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {form.map((row) => (
+                  <tr key={row.model} data-model={row.model}>
+                    <td className={styles.colTarget}>{row.model}</td>
+                    <td className={styles.num}>{row.capacity_rpm ?? "—"}</td>
+                    <td className={styles.num}>
+                      <div className={styles.field}>
+                        <input
+                          type="number"
+                          min={0}
+                          max={1000}
+                          aria-label={t("QuotasTab.aiUserRpmAria", { model: row.model })}
+                          placeholder={t("QuotasTab.aiUserRpmUnlimited")}
+                          value={row.user_rpm}
+                          onChange={(e) => setLimit(row.model, e.target.value)}
+                        />
+                      </div>
+                    </td>
+                    <td>
+                      <StatusTags row={row} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <p className={styles.hint}>{t("QuotasTab.aiModelLimitsHint")}</p>
+
+        {rows !== null && (
+          <div className={styles.formGrid}>
+            <div className={styles.field}>
+              <label htmlFor="ai-model-new">{t("QuotasTab.aiModelAddLabel")}</label>
+              <input
+                id="ai-model-new"
+                value={newModel}
+                maxLength={100}
+                placeholder={t("QuotasTab.aiModelAddPlaceholder")}
+                onChange={(e) => setNewModel(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addModel();
+                  }
+                }}
+              />
+            </div>
+            <div className={styles.cardActions}>
+              <button
+                type="button"
+                className={styles.btnSecondary}
+                disabled={!newModelValid}
+                onClick={addModel}
+              >
+                <MIcon name="add" size={16} />
+                {t("QuotasTab.aiModelAdd")}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className={styles.cardActions}>
+          {dirty && (
+            <button
+              type="button"
+              className={styles.btnSecondary}
+              disabled={saving}
+              onClick={() => setForm(baseline)}
+            >
+              {t("QuotasTab.restore")}
+            </button>
+          )}
+          <button
+            type="button"
+            className={styles.btnPrimary}
+            disabled={!dirty || saving}
+            onClick={handleSave}
+          >
+            {saving ? t("QuotasTab.saving") : t("QuotasTab.save")}
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}
