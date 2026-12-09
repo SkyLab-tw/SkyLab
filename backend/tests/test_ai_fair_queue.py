@@ -247,8 +247,47 @@ async def test_full_queue_displaces_the_heaviest_users_newest_request() -> None:
 async def test_queue_limit_follows_capacity_and_wait_budget() -> None:
     vt = VirtualTime()
     queue = make_queue(vt, {"A": 60, "B": 30})
-    assert queue.queue_limit("A") == 108
-    assert queue.queue_limit("B") == 54
+    # 容量 × 0.9 × (120 − 10 秒緩衝)／60
+    assert queue.queue_limit("A") == 99
+    assert queue.queue_limit("B") == 49
+    assert make_queue(vt, 10).queue_limit("A") == 16
+
+
+async def test_accepted_requests_survive_late_cut_ins() -> None:
+    """真實驗收 B5 的情境：一個帳號排滿佇列，之後有人依輪流規則插到前面。
+
+    10 秒緩衝容得下的插隊次數 k 滿足 (佇列上限 + k) × 放行間隔 < 120：容量 10 是 1 次、容量 60 是 8 次。
+    """
+    vt = VirtualTime()
+    queue = make_queue(vt, 10)  # 每 6.67 秒放行一個、佇列上限 16
+    releases = Releases(queue, vt)
+    own = [releases.submit(user="A", label=f"A{i}") for i in range(28)]
+    await drain()
+    assert len(releases.log) == 1 and len(releases.rejected) == 11
+    assert all(r.reason == "queue_full" for _, _, r in releases.rejected)
+    await vt.advance(50)
+    cut_in = releases.submit(user="B", label="B")
+    await vt.advance(130)
+    await asyncio.gather(*own, cut_in)
+    assert len(releases.rejected) == 11  # 被收下的 17 個與插隊的 1 個都沒有逾時
+    assert len(releases.log) == 18
+    assert max(releases.waits.values()) < 120
+
+
+async def test_capacity_60_queue_absorbs_eight_cut_ins() -> None:
+    vt = VirtualTime()
+    queue = make_queue(vt, 60)  # 每 1.11 秒放行一個、佇列上限 99
+    releases = Releases(queue, vt)
+    own = [releases.submit(user="A", label=f"A{i}") for i in range(110)]
+    await drain()
+    assert len(releases.rejected) == 10
+    await vt.advance(30)
+    cut_ins = [releases.submit(user=f"u{i}", label=f"u{i}") for i in range(8)]
+    await vt.advance(130)
+    await asyncio.gather(*own, *cut_ins)
+    assert len(releases.rejected) == 10
+    assert len(releases.log) == 108
+    assert max(releases.waits.values()) < 120
 
 
 # ─── A18：逾時與取消 ──────────────────────────────────────────────────────────
