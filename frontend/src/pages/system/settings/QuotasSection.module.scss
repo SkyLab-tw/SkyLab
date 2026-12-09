@@ -73,29 +73,14 @@
   color: var(--color-text-primary);
 }
 
-/* 模型上限表的狀態標記（已下線、LiteLLM 未提供） */
-.statusTag {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px $spacing-8;
-  border-radius: $radius-pill;
+/* 模型上限表某列還不能存的原因（上限小於 1），在模型名稱下一行：
+   說明為什麼還不能存，不是錯誤，不用紅字 */
+.rowHint {
+  display: block;
+  margin-top: 2px;
   font-size: $font-size-12;
-  white-space: nowrap;
+  line-height: 1.5;
   color: var(--color-text-secondary);
-  background: var(--color-hover);
-}
-
-.statusTagDanger {
-  color: var(--color-danger);
-  background: color-mix(in srgb, var(--color-danger) 12%, transparent);
-}
-
-/* 模型上限表的狀態標記排一列，放不下才換行（欄寬固定，不會去擠別欄） */
-.statusCell {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: $spacing-8;
 }
 
 /* ── 表格：走共用 table mixin；列本身不可點，不給整列 hover ── */
@@ -153,6 +138,14 @@
   }
 }
 
+/* 表頭欄名下的說明（容量「依模型服務測定」）：比欄名細、可換行，觸控也看得到（不用 title） */
+.thSub {
+  display: block;
+  margin-top: 2px;
+  font-weight: $font-weight-400;
+  white-space: normal;
+}
+
 /* 模型名稱不截斷（這一列是誰全靠它），太長就換行 */
 .modelCell {
   overflow-wrap: anywhere;
@@ -177,9 +170,23 @@
   margin-top: 4px;
 }
 
-/* 上限是 0～1000 的數字：欄位被剩餘寬度撐寬時不跟著拉長 */
+/* 上限欄：數字欄＋「下線」勾選排一列（欄寬放得下；更窄時勾選換到下一行） */
+.limitCell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $spacing-4 $spacing-16;
+}
+
+/* 上限是 1～1000 的數字：欄位被剩餘寬度撐寬時不跟著拉長 */
 .limitField {
-  max-width: 104px;
+  flex: 0 1 96px;
+  min-width: 0;
+}
+
+/* 「下線」勾選跟數字欄同一列置中（共用勾選樣式是給直排表單的 flex-start） */
+.limitCell > .offlineToggle {
+  align-self: center;
 }
 
 /* 列上的淡底圖示鈕之間留 8px，同使用者管理、PVE 連線的列動作 */
@@ -333,8 +340,9 @@
   max-width: 480px;
 }
 
-/* 「無限制」勾選：同 PVE 對話框的勾選列（16px 勾選框、14px 文字），不撐滿整欄 */
-.field .unlimitedToggle {
+/* 「無限制」勾選、模型上限表的「下線」勾選：同 PVE 對話框的勾選列（16px 勾選框、14px 文字），不撐滿整欄 */
+.field .unlimitedToggle,
+.offlineToggle {
   display: inline-flex;
   align-self: flex-start;
   align-items: center;
