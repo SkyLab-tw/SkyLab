@@ -506,6 +506,57 @@ unset AI_API_SMOKE_KEY
 python3，會列出這把 key 看得到的模型，對每個模型送一次簡短的非串流 chat completion，因此會產生少量
 模型用量（請用專用測試 key）。它不測串流、`/completions` 與 `/responses`。操作結束可 `unset CAMPUS_AI_API_KEY`。
 
+### 真實環境健檢（點數、排隊、長輸出保活）
+
+部署到測試環境後，用 `scripts/AI_live_test/ai_api_health_live.py` 一次驗證點數上限、合併排隊與長輸出保活。
+預設只讀：不改後台設定、不建立帳號與金鑰；只用你放在本機的 `ccai_*` 金鑰呼叫公開 API。
+
+**前置**（寫進本機 ignored 的 `.env.ai-api-load.local`，範本見 `.env.ai-api-load.example`）：
+
+- `AI_API_PUBLIC_BASE_URL`，以及至少 5 把 `CCAI_API_KEY_nn`：屬於不同的**非管理員**帳號，後台維持預設額度
+  （學生 20 點、同時 3）。要測不限速模型時另放 1 把管理員金鑰並加 `--allow-admin`。
+- `AI_API_CAPACITY=模型=C,…`：模型容量 C（`models.json` 的 `litellm.rpm`，可由 `run_sharegpt_benchmark.sh`
+  量測）。排隊上限 Q = ⌊1.65 × C⌋；沒設的模型，`queue.burst`、`queue.fairness`、`queue.overflow` 會 SKIP。
+- `AI_API_SEATS=模型=S,…`：模型處理席位（`max_num_seqs`），`combo.long-under-queue` 用。
+  兩者都可用 `--capacity M=C`、`--seats M=S` 臨時覆寫，CLI 優先於檔案。
+
+```bash
+python scripts/AI_live_test/ai_api_health_live.py --list                  # 列出所有檢查，不連線
+python scripts/AI_live_test/ai_api_health_live.py --dry-run               # 只看會跑什麼、各送幾個請求
+python scripts/AI_live_test/ai_api_health_live.py --model M               # quick，約 8–12 分鐘
+python scripts/AI_live_test/ai_api_health_live.py --only points.exhaust --only 'keepalive.*'
+python scripts/AI_live_test/ai_api_health_live.py --suite keepalive --long-seconds 330
+python scripts/AI_live_test/ai_api_health_live.py --profile full --yes --model M   # 約 25–40 分鐘
+python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # 合併後第一次正式驗收
+```
+
+| 旗標 | 說明 |
+|---|---|
+| `--profile quick\|full` | quick：`pre`、`points`（除 `exhaust`、`unlimited-account`）、`queue.burst`／`fairness`、`keepalive.calibrate`／`nonstream`／`stream`；full：全部，`combo.*` 另需 `--yes` |
+| `--suite a,b` | 只跑這些組（`pre`、`points`、`queue`、`keepalive`、`combo`），組內全部檢查都跑；`pre` 一律先跑 |
+| `--only P`／`--skip P` | 依檢查 ID 選取／排除，支援 `*`，可重複；`--only` 優先於 profile；打錯 ID 會報錯（退出碼 2） |
+| `--model`、`--long-model`、`--queue-model` | 一般／保活／排隊檢查用的模型；`--model` 預設為有限模型中每人上限 N 最小者，`--long-model` 預設為實測最慢的有限模型 |
+| `--long-seconds`、`--long-tokens-cap`、`--prompt-tokens` | 保活：生成秒數（quick 45、full 330）、`max_tokens` 上限（4096）、長 prompt 的 token 數 |
+| `--keepalive-after`、`--keepalive-interval` | 後端保活時間點，預設 30／15 秒（對應 `relay_service.py`），改了後端才需要動 |
+| `--duration`、`--queue-slack` | `queue.retry-storm` 持續秒數（60）、`queue.burst` 耗時門檻的餘裕（30 秒） |
+| `--keys`、`--allow-admin`、`--env-file`、`--base-url`、`--timeout`、`--report-file` | 與 `ai_api_load_live.py` 同名同義 |
+| `--max-calls N` | 單一檢查最多送幾個耗點請求（120）；超過就 SKIP |
+| `--dry-run`／`--fail-fast`／`--strict`／`--yes` | 不送生成請求／第一個 FAIL 就停／SKIP 也算失敗／允許重負載 |
+
+**判讀**：每項輸出 `[PASS]`／`[FAIL]`／`[SKIP]` 加上實際量到的數字，完整內容寫在
+`test-results/ai-api-health/latest.json`（金鑰遮蔽、只記主機名稱）。退出碼：0 全 PASS 或只有 SKIP；
+1 有 FAIL（`--strict` 時 SKIP 也算）；2 設定錯誤；130 中斷。**SKIP 不是通過**：保活檢查在回應沒有跨過
+30 秒時會 SKIP 並說明原因，請提高 `--long-seconds` 或換較慢的模型。`pre.*` 失敗會停止其餘檢查。
+任一項 FAIL 可用 `--only <id>` 單項重跑；耗點檢查會優先換還沒用過的金鑰，必要時等點數視窗歸零（≤ 65 秒）。
+
+**腳本看不到、需要手動確認的項目**（結束時也會印出）：
+
+- vLLM 斷線後 abort、`num_requests_running` 在 5 秒內下降。
+- LiteLLM 429 次數為 0；後端 `queue_full`／`queue_displaced` 日誌的 user_id 與 overflow 被拒者吻合。
+- PgBouncer `cl_waiting` 峰值為 0；健檢進行時 `/api/v1/utils/health-check/ready` 全程 200。
+- 後台改個人覆寫、模型下線切換、角色預設後「下一個請求生效」（改完用 `--only points.status-math` 快速確認）。
+- 後台 AI 用量頁顯示長請求的耗時與狀態；健檢後測試帳號的 status 回到預設、`in_progress` 為 0。
+
 ## 7. 常見問題
 
 | 現象 | 檢查與處理 |

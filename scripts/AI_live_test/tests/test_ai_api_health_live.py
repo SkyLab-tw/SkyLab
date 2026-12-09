@@ -436,3 +436,15 @@ def test_main_keys_flag_limits_credentials(monkeypatch, tmp_path):
 def test_skip_result_keeps_reason():
     outcome = skipped("沒有容量設定")
     assert outcome.status == SKIP and outcome.evidence == "沒有容量設定"
+
+
+def test_example_env_file_parses_with_the_new_settings():
+    from pathlib import Path
+
+    from ai_api_live.env import parse_dotenv
+    from ai_api_live.settings import CAPACITY_ENV, SEATS_ENV
+
+    example = Path(__file__).resolve().parents[3] / ".env.ai-api-load.example"
+    values = parse_dotenv(example)
+    assert parse_model_numbers(values[CAPACITY_ENV], label=CAPACITY_ENV)
+    assert parse_model_numbers(values[SEATS_ENV], label=SEATS_ENV)

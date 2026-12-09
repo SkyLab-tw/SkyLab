@@ -507,6 +507,66 @@ short non-streaming chat completion to each, so it consumes a little model usage
 key). It does not test streaming, `/completions` or `/responses`. Run `unset CAMPUS_AI_API_KEY` when you
 are done.
 
+### Live health check (points, queueing, long-output keepalive)
+
+After deploying to a test environment, run `scripts/AI_live_test/ai_api_health_live.py` to verify the points
+limits, combined queueing and long-output keepalive in one pass. It is read-only by default: it changes no
+admin settings and creates no accounts or keys; it only calls the public API with the `ccai_*` keys you keep
+locally.
+
+**Prerequisites** (in the ignored local file `.env.ai-api-load.local`; template: `.env.ai-api-load.example`):
+
+- `AI_API_PUBLIC_BASE_URL` and at least 5 `CCAI_API_KEY_nn` keys that belong to different **non-admin**
+  accounts left at the default quota (student 20 points, 3 in progress). To test an unlimited model, add one
+  admin key and pass `--allow-admin`.
+- `AI_API_CAPACITY=model=C,...`: model capacity C (`litellm.rpm` in `models.json`; measure it with
+  `run_sharegpt_benchmark.sh`). The queue limit is Q = floor(1.65 x C). Models without a value make
+  `queue.burst`, `queue.fairness` and `queue.overflow` SKIP.
+- `AI_API_SEATS=model=S,...`: model processing seats (`max_num_seqs`), used by `combo.long-under-queue`.
+  Both can be overridden temporarily with `--capacity M=C` and `--seats M=S`; the CLI wins over the file.
+
+```bash
+python scripts/AI_live_test/ai_api_health_live.py --list                  # list every check, no network
+python scripts/AI_live_test/ai_api_health_live.py --dry-run               # what would run and how many requests
+python scripts/AI_live_test/ai_api_health_live.py --model M               # quick, about 8-12 minutes
+python scripts/AI_live_test/ai_api_health_live.py --only points.exhaust --only 'keepalive.*'
+python scripts/AI_live_test/ai_api_health_live.py --suite keepalive --long-seconds 330
+python scripts/AI_live_test/ai_api_health_live.py --profile full --yes --model M   # about 25-40 minutes
+python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # first formal acceptance after merge
+```
+
+| Flag | Meaning |
+|---|---|
+| `--profile quick\|full` | quick: `pre`, `points` (except `exhaust`, `unlimited-account`), `queue.burst`/`fairness`, `keepalive.calibrate`/`nonstream`/`stream`; full: everything, and `combo.*` also needs `--yes` |
+| `--suite a,b` | Run only these groups (`pre`, `points`, `queue`, `keepalive`, `combo`) with every check in them; `pre` always runs first |
+| `--only P` / `--skip P` | Select / exclude by check ID, `*` allowed, repeatable; `--only` beats the profile; a mistyped ID is an error (exit 2) |
+| `--model`, `--long-model`, `--queue-model` | Model for general / keepalive / queue checks; `--model` defaults to the limited model with the smallest per-user limit N, `--long-model` to the slowest limited model as measured |
+| `--long-seconds`, `--long-tokens-cap`, `--prompt-tokens` | Keepalive: seconds to generate (quick 45, full 330), `max_tokens` cap (4096), prompt size for the long-prompt check |
+| `--keepalive-after`, `--keepalive-interval` | Backend keepalive timing, default 30 / 15 s (matches `relay_service.py`); change only if the backend changed |
+| `--duration`, `--queue-slack` | `queue.retry-storm` duration (60) and the allowance added to the `queue.burst` time limit (30 s) |
+| `--keys`, `--allow-admin`, `--env-file`, `--base-url`, `--timeout`, `--report-file` | Same names and meaning as `ai_api_load_live.py` |
+| `--max-calls N` | Most point-consuming requests one check may send (120); beyond that the check SKIPs |
+| `--dry-run` / `--fail-fast` / `--strict` / `--yes` | Send no generation requests / stop at the first FAIL / count SKIP as failure / allow heavy checks |
+
+**Reading the result**: each check prints `[PASS]`, `[FAIL]` or `[SKIP]` with the numbers it measured; the full
+detail is in `test-results/ai-api-health/latest.json` (keys masked, only the host name recorded). Exit codes:
+0 all PASS or only SKIP; 1 any FAIL (SKIP too with `--strict`); 2 configuration error; 130 interrupted.
+**SKIP is not a pass**: a keepalive check SKIPs with a reason when the response never crossed 30 seconds, so
+raise `--long-seconds` or use a slower model. A failing `pre.*` check stops the rest. Re-run one failing
+check with `--only <id>`; point-consuming checks prefer keys that have not been used yet and wait for the
+points window to clear (up to 65 s) when needed.
+
+**Items the script cannot see and you must confirm by hand** (also printed at the end):
+
+- vLLM aborts after a client disconnect and `num_requests_running` drops within 5 seconds.
+- LiteLLM 429 count is 0; the user_id in the backend `queue_full` / `queue_displaced` logs matches who was
+  rejected in the overflow run.
+- PgBouncer `cl_waiting` peak is 0 and `/api/v1/utils/health-check/ready` stays 200 during the run.
+- A change to a personal override, a model going offline or the role defaults takes effect on the next
+  request (confirm quickly with `--only points.status-math` after each change).
+- The admin AI usage page shows the duration and status of long requests; after the run the test accounts'
+  status is back to the defaults with `in_progress` 0.
+
 ## 7. Troubleshooting
 
 | Symptom | What to check / do |
