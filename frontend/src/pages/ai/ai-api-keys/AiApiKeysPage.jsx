@@ -165,7 +165,19 @@ function ActivityCell({ row }) {
   );
 }
 
-/* 狀態；窄版兩個時間都收起時，依先後（建立→最後使用）接在徽章底下 */
+/* 擁有者帳號生效的 AI 每分鐘總額度（同帳號所有金鑰共用）；null = 管理員不受限 */
+function QuotaLine({ item }) {
+  const { t } = useTranslation("ai");
+  return (
+    <div className={styles.foldedLine} title={t("AiApiKeysPage.quotaHint")}>
+      {item.rate_limit == null
+        ? t("AiApiKeysPage.quotaUnlimitedAdmin")
+        : t("AiApiKeysPage.quotaPerMinute", { value: item.rate_limit })}
+    </div>
+  );
+}
+
+/* 狀態；徽章底下是帳號額度；窄版兩個時間都收起時，依先後（建立→最後使用）接在額度底下 */
 function StatusCell({ row }) {
   const fit = useTableFitContext();
   const item = row.original;
@@ -173,6 +185,7 @@ function StatusCell({ row }) {
   return (
     <>
       <StatusBadge item={item} />
+      <QuotaLine item={item} />
       {timesFolded && <FoldedDateLine labelKey="AiApiKeysPage.colCreatedAt" value={item.created_at} />}
       {timesFolded && <FoldedActivityLine item={item} />}
     </>

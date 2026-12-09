@@ -14,6 +14,14 @@ file):
 
     python scripts/AI_live_test/ai_api_load_live.py --requests 100 --concurrency 10
 
+Capacity scenarios send to one model; each key (one student account) carries at
+most 3 requests at once:
+
+    python scripts/AI_live_test/ai_api_load_live.py --scenario burst --model M --total 100 --keys 34
+    python scripts/AI_live_test/ai_api_load_live.py --scenario fairness --model M --keys 10
+    python scripts/AI_live_test/ai_api_load_live.py --scenario overflow --model M --total 118 --keys 40
+    python scripts/AI_live_test/ai_api_load_live.py --scenario retry-storm --model M --duration 60
+
 The report is always written to ``test-results/ai-api-load/latest.json`` by
 default.  Secrets are never printed or written to the report.
 """
@@ -23,6 +31,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -47,6 +56,10 @@ DEFAULT_PROMPT = "Reply with OK."
 CCAI_KEY_NAME_RE = re.compile(r"^CCAI_API_KEY_(\d+)$")
 CCAI_KEY_VALUE_RE = re.compile(r"^ccai_[A-Za-z0-9_-]+$")
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+SCENARIOS = ("default", "burst", "fairness", "overflow", "retry-storm")
+# 學生預設的同時進行數：一把 key（一個帳號）同時最多 3 個
+MAX_PER_KEY = 3
+RETRY_STATUSES = frozenset({429, 503})
 
 
 class LoadConfigurationError(ValueError):
@@ -93,6 +106,9 @@ class RequestResult:
     sent_ms: int | None = None
     finish_reason: str | None = None
     truncated: bool = False
+    # 被拒時的重試提示：503 的 Retry-After、429 的 detail.scope
+    retry_after: int | None = None
+    rejection_scope: str | None = None
 
 
 class RequestCancelled(asyncio.CancelledError):
@@ -304,6 +320,8 @@ def _result(
     usage: Any = None,
     request_id: str | None = None,
     finish_reason: str | None = None,
+    retry_after: int | None = None,
+    rejection_scope: str | None = None,
 ) -> RequestResult:
     prompt_tokens, completion_tokens, total_tokens = _usage_fields(usage)
     return RequestResult(
@@ -323,7 +341,26 @@ def _result(
         request_id=request_id,
         finish_reason=finish_reason,
         truncated=finish_reason == "length",
+        retry_after=retry_after,
+        rejection_scope=rejection_scope,
     )
+
+
+def _rejection_fields(response: httpx.Response) -> dict[str, Any]:
+    """Retry-After 與 429 的 detail.scope；回應內容不完整時留空。"""
+    try:
+        retry_after: int | None = int(response.headers.get("retry-after", ""))
+    except ValueError:
+        retry_after = None
+    scope = None
+    if response.status_code == 429:
+        try:
+            detail = response.json().get("detail")
+        except (AttributeError, ValueError):
+            detail = None
+        if isinstance(detail, dict) and isinstance(detail.get("scope"), str):
+            scope = detail["scope"]
+    return {"retry_after": retry_after, "rejection_scope": scope}
 
 
 def _request_payload(
@@ -382,6 +419,7 @@ async def _request_one(
                     started_at=started_at,
                     request_id=request_id,
                     finish_reason=finish_reason,
+                    **_rejection_fields(response),
                 )
             try:
                 body = response.json()
@@ -443,6 +481,7 @@ async def _request_one(
             request_id = response.headers.get("x-request-id")
             status_code = response.status_code
             if response.status_code != 200:
+                await response.aread()
                 return _result(
                     case=case,
                     status_code=response.status_code,
@@ -452,6 +491,7 @@ async def _request_one(
                     started_at=started_at,
                     request_id=request_id,
                     finish_reason=finish_reason,
+                    **_rejection_fields(response),
                 )
 
             async for line in response.aiter_lines():
@@ -714,6 +754,121 @@ def build_cases(
     return tuple(cases)
 
 
+def scenario_cases(
+    scenario: str,
+    model: str,
+    credentials: Sequence[Credential],
+    *,
+    total: int,
+    stream: bool,
+) -> tuple[LoadCase, ...]:
+    """burst／overflow：total 個平均分到各 key；fairness：key 01 送 3 個、其餘各 1 個。"""
+    if scenario == "fairness":
+        counts = [MAX_PER_KEY] + [1] * (len(credentials) - 1)
+    elif scenario in {"burst", "overflow"}:
+        base, extra = divmod(total, len(credentials))
+        counts = [base + (index < extra) for index in range(len(credentials))]
+    else:
+        raise LoadConfigurationError(f"scenario has no fixed cases: {scenario}")
+    if max(counts) > MAX_PER_KEY:
+        raise LoadConfigurationError(
+            f"{scenario} would send {max(counts)} requests on one key; "
+            f"use at least {math.ceil(total / MAX_PER_KEY)} keys "
+            f"(each account allows {MAX_PER_KEY} at once)"
+        )
+    cases: list[LoadCase] = []
+    for round_index in range(max(counts)):
+        for credential, count in zip(credentials, counts, strict=True):
+            if count > round_index:
+                cases.append(LoadCase(len(cases), model, stream, credential))
+    return tuple(cases)
+
+
+async def run_simultaneous(
+    client: httpx.AsyncClient,
+    proxy_url: str,
+    cases: Sequence[LoadCase],
+    *,
+    max_tokens: int,
+    secrets: Sequence[str],
+    result_slots: list[RequestResult | None],
+    prompt: str = DEFAULT_PROMPT,
+) -> None:
+    """所有請求同時送出（burst／fairness／overflow）。"""
+    started = time.perf_counter()
+
+    async def one(index: int) -> None:
+        sent_ms = max(0, round((time.perf_counter() - started) * 1000))
+        try:
+            row = await _request_one(
+                client,
+                proxy_url,
+                cases[index],
+                max_tokens=max_tokens,
+                secrets=secrets,
+                prompt=prompt,
+            )
+        except RequestCancelled as exc:
+            result_slots[index] = replace(exc.result, scheduled_ms=0, sent_ms=sent_ms)
+            raise
+        result_slots[index] = replace(row, scheduled_ms=0, sent_ms=sent_ms)
+
+    await asyncio.gather(*(one(index) for index in range(len(cases))))
+
+
+async def run_retry_storm(
+    client: httpx.AsyncClient,
+    proxy_url: str,
+    model: str,
+    credentials: Sequence[Credential],
+    *,
+    stream: bool,
+    duration: float,
+    max_tokens: int,
+    secrets: Sequence[str],
+    rows: list[RequestResult],
+    prompt: str = DEFAULT_PROMPT,
+) -> None:
+    """每把 key 3 個並行；被拒（429／503）就依 Retry-After（沒有則 1 秒）重送，到 duration 停止。"""
+    started = time.perf_counter()
+    deadline = started + duration
+    sequence = itertools.count()
+
+    async def worker(credential: Credential) -> None:
+        while time.perf_counter() < deadline:
+            case = LoadCase(next(sequence), model, stream, credential)
+            sent_ms = max(0, round((time.perf_counter() - started) * 1000))
+            try:
+                row = await _request_one(
+                    client,
+                    proxy_url,
+                    case,
+                    max_tokens=max_tokens,
+                    secrets=secrets,
+                    prompt=prompt,
+                )
+            except RequestCancelled as exc:
+                rows.append(replace(exc.result, scheduled_ms=sent_ms, sent_ms=sent_ms))
+                raise
+            rows.append(replace(row, scheduled_ms=sent_ms, sent_ms=sent_ms))
+            if row.status_code in RETRY_STATUSES:
+                wait = row.retry_after if row.retry_after is not None else 1
+                await asyncio.sleep(max(0.0, min(wait, deadline - time.perf_counter())))
+
+    workers = [
+        asyncio.create_task(worker(credential))
+        for credential in credentials
+        for _ in range(MAX_PER_KEY)
+    ]
+    try:
+        await asyncio.gather(*workers)
+    except BaseException:
+        for task in workers:
+            task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        raise
+
+
 async def run_cases(
     client: httpx.AsyncClient,
     proxy_url: str,
@@ -814,14 +969,7 @@ def _latency_summary(
 
 
 def summarize_results(results: Sequence[RequestResult]) -> dict[str, Any]:
-    status_counts = Counter(
-        str(result.status_code)
-        if result.status_code is not None
-        else (
-            result.error if result.error in {"cancelled", "not_sent"} else "transport"
-        )
-        for result in results
-    )
+    status_counts = Counter(map(_status_label, results))
     success_count = sum(result.ok for result in results)
     http_failure_count = sum(
         not result.ok and result.status_code is not None for result in results
@@ -934,6 +1082,47 @@ def summarize_results(results: Sequence[RequestResult]) -> dict[str, Any]:
             ),
         },
         "scenarios": scenario_summaries,
+        "by_key": _by_key(results),
+        "retry_after_503": dict(
+            sorted(
+                Counter(
+                    str(r.retry_after) if r.retry_after is not None else "missing"
+                    for r in results
+                    if r.status_code == 503
+                ).items()
+            )
+        ),
+        "rate_limit_scopes": dict(
+            sorted(
+                Counter(
+                    r.rejection_scope or "unknown"
+                    for r in results
+                    if r.status_code == 429
+                ).items()
+            )
+        ),
+    }
+
+
+def _status_label(result: RequestResult) -> str:
+    if result.status_code is not None:
+        return str(result.status_code)
+    return result.error if result.error in {"cancelled", "not_sent"} else "transport"
+
+
+def _by_key(results: Sequence[RequestResult]) -> dict[str, Any]:
+    """依 key 序號分組（不含 key 值）：狀態碼與延遲。"""
+    groups: dict[int, list[RequestResult]] = defaultdict(list)
+    for result in results:
+        groups[result.key_index].append(result)
+    return {
+        f"{index:02d}": {
+            "total": len(rows),
+            "success": sum(r.ok for r in rows),
+            "status_counts": dict(sorted(Counter(map(_status_label, rows)).items())),
+            "latency_ms": _latency_summary(rows, "duration_ms"),
+        }
+        for index, rows in sorted(groups.items())
     }
 
 
@@ -1010,6 +1199,7 @@ def build_report(
     general_api_results: Sequence[Mapping[str, Any]] = (),
     timeout_seconds: float = 120.0,
     interrupted: bool = False,
+    scenario: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     summary = summarize_results(results)
     probe_end = max(
@@ -1036,6 +1226,7 @@ def build_report(
             "arrival_rpm": arrival_rpm,
             # A fingerprint fixes workload identity without storing prompt text.
             "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+            "scenario": dict(scenario or {"name": "default"}),
         },
         "summary": summary,
         "results": [asdict(result) for result in results],
@@ -1131,6 +1322,36 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_REPORT_FILE,
         help="JSON 報告路徑，預設 test-results/ai-api-load/latest.json",
     )
+    parser.add_argument(
+        "--scenario",
+        choices=SCENARIOS,
+        default="default",
+        help=(
+            "default：依 --requests／--arrival-rpm 固定到達（原行為）；"
+            "burst／overflow：--total 個同時送、平均分到 --keys 把 key；"
+            "fairness：key 01 送 3 個、其餘各 1 個；"
+            "retry-storm：每把 key 3 個並行，被拒依 Retry-After 重送，持續 --duration 秒。"
+            "非 default 情境只測 1 個模型（--model 指定一次）"
+        ),
+    )
+    parser.add_argument(
+        "--total",
+        type=_positive_int,
+        default=100,
+        help="burst／overflow 的總請求數，預設 100（每把 key 不可超過 3 個）",
+    )
+    parser.add_argument(
+        "--keys",
+        type=_positive_int,
+        default=None,
+        help="使用前 N 把 key（依序號），預設全部",
+    )
+    parser.add_argument(
+        "--duration",
+        type=_positive_float,
+        default=60.0,
+        help="retry-storm 持續秒數，預設 60；到時不再送出新請求",
+    )
     return parser
 
 
@@ -1147,7 +1368,23 @@ async def async_main(args: argparse.Namespace) -> int:
         )
     proxy_url = public_proxy_url(base_url)
     credentials = load_credentials(values)
+    if args.keys is not None:
+        if args.keys > len(credentials):
+            raise LoadConfigurationError(
+                f"--keys {args.keys} exceeds the {len(credentials)} loaded keys"
+            )
+        credentials = credentials[: args.keys]
     stream_modes = _stream_modes(args.stream)
+    if args.scenario != "default":
+        if len(args.model) != 1:
+            raise LoadConfigurationError(
+                f"--scenario {args.scenario} needs exactly one --model"
+            )
+        if len(stream_modes) != 1:
+            raise LoadConfigurationError(
+                f"--scenario {args.scenario} needs --stream true or false"
+            )
+        return await run_scenario(args, proxy_url, credentials, stream_modes[0])
 
     timeout = httpx.Timeout(args.timeout)
     limits = httpx.Limits(
@@ -1251,6 +1488,111 @@ async def async_main(args: argparse.Namespace) -> int:
     if interrupted:
         print("[ERROR] interrupted; partial results saved", file=sys.stderr)
         return 130
+    return 0 if summary["failed"] == 0 else 1
+
+
+async def run_scenario(
+    args: argparse.Namespace,
+    proxy_url: str,
+    credentials: Sequence[Credential],
+    stream: bool,
+) -> int:
+    """burst／fairness／overflow／retry-storm；排隊時間以後端指標與日誌為準。"""
+    timeout = httpx.Timeout(args.timeout)
+    connections = len(credentials) * MAX_PER_KEY
+    limits = httpx.Limits(
+        max_connections=connections, max_keepalive_connections=connections
+    )
+    secrets = tuple(credential.value for credential in credentials)
+    started_at = datetime.now(timezone.utc)
+    scenario: dict[str, Any] = {"name": args.scenario, "keys": len(credentials)}
+    async with httpx.AsyncClient(timeout=timeout, limits=limits) as client:
+        available_models = await preflight_models(client, proxy_url, credentials)
+        selected_models = choose_models(available_models, args.model)
+        model = selected_models[0]
+        interrupted = False
+        if args.scenario == "retry-storm":
+            scenario["duration_seconds"] = args.duration
+            cases: tuple[LoadCase, ...] = ()
+            rows: list[RequestResult] = []
+            print(
+                f"[PASS] scenario retry-storm: {len(credentials)} keys x "
+                f"{MAX_PER_KEY} for {args.duration:g}s"
+            )
+            try:
+                await run_retry_storm(
+                    client,
+                    proxy_url,
+                    model,
+                    credentials,
+                    stream=stream,
+                    duration=args.duration,
+                    max_tokens=args.max_tokens,
+                    secrets=secrets,
+                    rows=rows,
+                    prompt=args.prompt,
+                )
+            except asyncio.CancelledError:
+                interrupted = True
+            results = tuple(sorted(rows, key=lambda row: row.sequence))
+        else:
+            if args.scenario != "fairness":
+                scenario["total"] = args.total
+            cases = scenario_cases(
+                args.scenario, model, credentials, total=args.total, stream=stream
+            )
+            print(
+                f"[PASS] scenario {args.scenario}: {len(cases)} requests at once "
+                f"on {len(credentials)} keys"
+            )
+            slots: list[RequestResult | None] = [None] * len(cases)
+            try:
+                await run_simultaneous(
+                    client,
+                    proxy_url,
+                    cases,
+                    max_tokens=args.max_tokens,
+                    secrets=secrets,
+                    result_slots=slots,
+                    prompt=args.prompt,
+                )
+            except asyncio.CancelledError:
+                interrupted = True
+            results = tuple(
+                row if row is not None else _not_sent(case, 0, 1.0)
+                for case, row in zip(cases, slots, strict=True)
+            )
+    report = build_report(
+        started_at=started_at,
+        completed_at=datetime.now(timezone.utc),
+        proxy_url=proxy_url,
+        available_models=available_models,
+        selected_models=selected_models,
+        credentials=credentials,
+        requests_per_scenario=len(cases) or len(results),
+        concurrency=connections,
+        max_tokens=args.max_tokens,
+        stream_modes=(stream,),
+        results=results,
+        prompt=args.prompt,
+        timeout_seconds=args.timeout,
+        interrupted=interrupted,
+        scenario=scenario,
+    )
+    _atomic_write_json(args.report_file, report)
+    summary = report["summary"]
+    print(
+        f"Totals: PASS={summary['success']} "
+        f"FAIL={summary['http_failures']} ERROR={summary['client_errors']} "
+        f"TOTAL={summary['total']}"
+    )
+    print(f"Report: {args.report_file}")
+    if interrupted:
+        print("[ERROR] interrupted; partial results saved", file=sys.stderr)
+        return 130
+    # overflow／retry-storm 本來就預期 429／503，只有連線層錯誤算失敗
+    if args.scenario in {"overflow", "retry-storm"}:
+        return 0 if summary["client_errors"] == 0 else 1
     return 0 if summary["failed"] == 0 else 1
 
 

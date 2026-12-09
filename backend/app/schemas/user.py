@@ -40,6 +40,8 @@ class UserUpdate(BaseModel):
     full_name: str | None = Field(default=None, max_length=255)
     avatar_url: str | None = Field(default=None, max_length=2048)
     totp_required: bool | None = None  # 強制此帳號啟用兩步驟驗證
+    # AI API 每分鐘總額度的個人覆寫；傳 null 清除（回到角色預設）
+    ai_rpm_override: int | None = Field(default=None, ge=1, le=1000)
 
 
 class UserUpdateMe(BaseModel):
@@ -104,6 +106,8 @@ class UserPublic(BaseModel):
     # 首次登入引導精靈已完成／略過；False 時前端只顯示引導畫面
     onboarding_completed: bool = False
     seen_user_guides: list[str] = Field(default_factory=list)
+    # AI API 每分鐘總額度的個人覆寫；None = 依角色預設
+    ai_rpm_override: int | None = None
     created_at: datetime | None = None
 
 

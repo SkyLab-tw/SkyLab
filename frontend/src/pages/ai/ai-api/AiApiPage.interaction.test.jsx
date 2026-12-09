@@ -302,6 +302,47 @@ describe("AI API 金鑰狀態", () => {
   });
 });
 
+describe("AI API 帳號額度", () => {
+  const plainT = mocks.t;
+  beforeEach(() => {
+    /* 帶參數的字串把參數接在 key 後面，才看得到顯示的數字 */
+    mocks.t = (key, opts) => (opts?.count != null ? `${key}:${opts.count}` : opts?.limit != null ? `${key}:${opts.limit}` : key);
+  });
+  afterEach(() => {
+    mocks.t = plainT;
+  });
+
+  const detailText = () => {
+    const dialog = document.querySelector('[role="dialog"]');
+    const field = [...dialog.querySelectorAll("dt")].find((dt) => dt.textContent === "AiApiPage.keyDetailRateLimit");
+    return field.nextElementSibling.textContent;
+  };
+
+  test("金鑰詳細資料顯示帳號總額度（所有金鑰共用）", async () => {
+    await renderPage();
+    await clickAndSettle(document.querySelector('[aria-label="AiApiPage.openKeyDetails"]'));
+    expect(detailText()).toBe("AiApiPage.keyDetailRateValue:20");
+  });
+
+  test("管理員的金鑰沒有額度（rate_limit 為 null）顯示不受限", async () => {
+    mocks.listMyCredentials.mockResolvedValue({ data: [{ ...oldCredential, rate_limit: null }] });
+    mocks.getCredential.mockResolvedValue({ ...oldCredential, rate_limit: null, api_key: "ccai_old_example_secret" });
+    await renderPage();
+    await clickAndSettle(document.querySelector('[aria-label="AiApiPage.openKeyDetails"]'));
+    expect(detailText()).toBe("AiApiPage.keyDetailRateUnlimited");
+  });
+
+  test("說明文件的 429 帶出帳號總額度", async () => {
+    await renderPage();
+    const quickStart = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("AiApiPage.quickStartButton"));
+    await clickAndSettle(quickStart);
+    const dialog = document.querySelector('[role="dialog"]');
+    const limits = [...dialog.querySelectorAll("button")].find((b) => b.textContent.includes("AiApiPage.docsLimitsTitle"));
+    await act(async () => limits.click());
+    expect(dialog.textContent).toContain("AiApiPage.docsErr429WithLimit:20");
+  });
+});
+
 describe("AI API 申請金鑰", () => {
   test.each([
     ["student", ["1d", "7d", "30d", "90d"], "30d"],

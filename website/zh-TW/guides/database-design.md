@@ -71,7 +71,7 @@ schema 維持在第三正規化（3NF）。每個階段各解決一類問題：
 | `teaching_class_weeks.session_date` | 能從課程期間、週次與課次所屬時段的星期推算出來，但學生頁面、提醒與老師首頁都依日期排序與篩選課次 | 只由 `class_lifecycle_service` 寫入（`save_schedule`，以及延長班級時的 `generate_weeks`）；課表或期間一有變動，就重寫每個課次的日期。 |
 | `class_capacity_reservations` 的總量 | 保留量是某個時間點做出的承諾 | 重新保留時整批替換。 |
 | 逐節點的 `proxmox_storages` | Proxmox storage 清單的同步副本，以 `(node_name, storage)` 為鍵供放置查詢使用 | 每次同步連線時由 `upsert_storages`（`repositories/proxmox_storage.py`）整批改寫，保留使用者設定、刪掉已消失的 storage；共享 storage 的設定由 `update_storage_settings` 一次套用到所有節點。 |
-| `ai_api_credentials.api_key_name / rate_limit` | 核發金鑰時從申請單複製，之後可以單獨修改，所以是金鑰自己的屬性 | 不相依於申請單。 |
+| `ai_api_credentials.api_key_name` | 核發金鑰時從申請單複製，之後可以單獨修改，所以是金鑰自己的屬性 | 不相依於申請單。 |
 | `resources.expiry_date` 與 `vm_requests.end_at` | 兩個不同的期限（資源使用期限與核准使用時段），實際生效的是較早的那個 | 延期時兩者一起更新（見申請流程）。 |
 | `resource_networks.ip_address` 與 `ip_allocation.ip_address` | 觀測到的位址（guest agent 快取）和配發的位址是兩件不同的事 | `resource_networks` 是帶 `cached_at` 的快取。 |
 | `resources.allocation_scope` | 班級連結被清除後仍保持 `teaching_class`，因此不是由 `teaching_class_id` 決定 | 由 resource repository 連同 `control_policy` 一起設定。 |

@@ -14,6 +14,7 @@ from .ai_api_credential import (
 )
 from .ai_api_request import AIAPIRequest, AIAPIRequestStatus
 from .ai_api_usage import USAGE_SOURCE_API_KEY, USAGE_SOURCE_PLATFORM, AIAPIUsage
+from .ai_model_limit import AIModelLimit
 from .alert_event import AlertEvent, AlertMetric, AlertScope
 from .audit_log import AuditAction, AuditLog
 from .base import get_datetime_utc
@@ -155,6 +156,7 @@ __all__ = [
     "AIAPIRequest",
     "AIAPIRequestStatus",
     "AIAPIUsage",
+    "AIModelLimit",
     "USAGE_SOURCE_API_KEY",
     "USAGE_SOURCE_PLATFORM",
     # Resource

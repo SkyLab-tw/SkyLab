@@ -8,6 +8,7 @@ export const quotaKeys = Object.freeze({
   myUsage: ["quotas", "myUsage"],
   list: ["quotas", "list"],
   global: ["quotas", "global"],
+  aiModelLimits: ["quotas", "aiModelLimits"],
 });
 
 /** 我的配額用量（配額卡、申請表單上限、規格調整上限共用） */
@@ -35,12 +36,26 @@ export function useGlobalQuotaQuery({ enabled = true } = {}) {
   });
 }
 
+/** 管理員：AI 模型每人上限（表單型，同全域預設：切回分頁不重抓） */
+export function useAiModelLimitsQuery({ enabled = true } = {}) {
+  return useQuery({
+    queryKey: quotaKeys.aiModelLimits,
+    queryFn: () => QuotasService.getAiModelLimits(),
+    enabled,
+    refetchOnWindowFocus: false,
+  });
+}
+
 export function useQuotaCacheUpdater() {
   const queryClient = useQueryClient();
   return {
     /** 全域預設存檔後直接換成回應，不必重抓 */
     setGlobal(config) {
       queryClient.setQueryData(quotaKeys.global, config);
+    },
+    /** 模型上限存檔後直接換成回應 */
+    setAiModelLimits(rows) {
+      queryClient.setQueryData(quotaKeys.aiModelLimits, rows);
     },
     /** 配額改了，用量與清單都重抓 */
     invalidate() {

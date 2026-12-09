@@ -369,12 +369,17 @@ def update_user(
         if existing and existing.id != user_id:
             raise ConflictError(t("user.emailExistsShort"))
 
+    previous_ai_rpm_override = db_user.ai_rpm_override
     db_user = user_repo.update_user(session=session, db_user=db_user, user_in=user_in)
 
     # 稽核紀錄絕不可寫入明文密碼；只記錄「密碼已變更」
     changed_fields = user_in.model_dump(exclude_unset=True)
     if "password" in changed_fields:
         changed_fields["password"] = "<changed>"
+    if "ai_rpm_override" in changed_fields:
+        changed_fields["ai_rpm_override"] = (
+            f"{previous_ai_rpm_override}->{changed_fields['ai_rpm_override']}"
+        )
     changes = ", ".join(f"{k}={v}" for k, v in changed_fields.items())
     try:
         audit_service.log_action(

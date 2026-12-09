@@ -102,7 +102,7 @@ async def test_ai_proxy_rate_limit_sets_retry_after(
     async def get_redis() -> None:
         return None
 
-    async def reject(**_kwargs: object) -> tuple[bool, dict[str, object]]:
+    async def reject(_redis: object, **_kwargs: object) -> tuple[bool, dict[str, object]]:
         return False, {
             "limit": 20,
             "current": 21,
@@ -111,15 +111,12 @@ async def test_ai_proxy_rate_limit_sets_retry_after(
         }
 
     monkeypatch.setattr(ai_proxy, "get_redis", get_redis)
-    monkeypatch.setattr(ai_proxy, "check_rate_limit_sliding_window", reject)
-    credential = SimpleNamespace(
-        request_id=uuid.uuid4(),
-        rate_limit=20,
-        _rate_limit_legacy_ids=(),
-    )
+    monkeypatch.setattr(ai_proxy, "check_rate_limit_by_key", reject)
 
     with pytest.raises(HTTPException) as exc_info:
-        await ai_proxy._enforce_rate_limit(credential=credential)
+        await ai_proxy._consume_window(
+            key=f"ai-quota:user:{uuid.uuid4()}", limit=20, scope="account"
+        )
 
     assert exc_info.value.status_code == 429
     assert exc_info.value.headers == {"Retry-After": "60"}

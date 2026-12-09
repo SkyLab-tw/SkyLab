@@ -16,7 +16,10 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core import metrics
 from app.core.config import settings
+from app.services.llm_gateway.relay_service import AI_INGRESS_RELEASE_KEY
 
+# 排隊前（認證＋額度檢查）的同時請求數；進入佇列後不再佔用（整體上限見
+# relay_service.AI_PROXY_MAX_IN_PROGRESS）
 MAX_INGRESS = 64
 MAX_DB_ACTIVE = 8
 T = TypeVar("T")
@@ -143,6 +146,18 @@ class AIIngressMiddleware:
             return
         self.active += 1
         metrics.AI_INGRESS_ACTIVE.set(self.active)
+        left = False
+
+        def leave() -> None:
+            # 只計排隊前（認證與額度檢查）；生成請求進入佇列時由 relay 提早歸還
+            nonlocal left
+            if left:
+                return
+            left = True
+            self.active -= 1
+            metrics.AI_INGRESS_ACTIVE.set(self.active)
+
+        scope[AI_INGRESS_RELEASE_KEY] = leave
         try:
             await self.app(scope, receive, send)
         except AIIngressBusy:
@@ -159,5 +174,4 @@ class AIIngressMiddleware:
                 headers={"Retry-After": "1"},
             )(scope, receive, send)
         finally:
-            self.active -= 1
-            metrics.AI_INGRESS_ACTIVE.set(self.active)
+            leave()

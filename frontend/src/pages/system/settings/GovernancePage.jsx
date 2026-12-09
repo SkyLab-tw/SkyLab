@@ -5,6 +5,7 @@ import ErrorState from "../../../components/ErrorState/ErrorState";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import PageHeader from "../../../components/PageHeader/PageHeader";
 import QuotasSection from "./QuotasSection";
+import AiModelLimitsSection from "./AiModelLimitsSection";
 import { GovernanceService } from "../../../services/governance";
 import { useGovernanceCacheUpdater, useGovernanceConfigQuery } from "../../../queries/governance";
 import { useToast } from "../../../hooks/useToast";
@@ -244,6 +245,7 @@ export default function GovernancePage() {
         <section className={styles.pageSection} aria-labelledby="quotas-section-title">
           <h2 id="quotas-section-title" className={styles.sectionHeading}>{t("SettingsPage.quotasTitle")}</h2>
           <QuotasSection />
+          <AiModelLimitsSection />
         </section>
       </div>
     </div>

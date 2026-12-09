@@ -198,6 +198,8 @@ set `"mode": "embedding"` (see `models.json.example`).
 The local launcher skips `remote` entries and does not consume local GPU. A fully remote deployment does
 not need to run the cluster launcher. Routing for both local and remote models is handled by LiteLLM.
 
+`litellm.rpm` is the **model capacity**: how many requests the whole model can handle per minute, shared by all users. Measure it with a benchmark before filling it in; the `10` in the examples is only a placeholder. It is **not** a per-user quota; per-user limits are set in the admin pages (see "Reading quotas and the queue" in §6). Every 60 seconds the backend reads each model's capacity from LiteLLM using `LITELLM_RUNTIME_API_KEY`. If that key is not set, or a model has no `litellm.rpm`, the capacity is taken as `AI_API_FALLBACK_MODEL_RPM` (default 30). Redeploy with `--start` after changing it.
+
 ## 4. Production launch and taking over an existing standalone gateway
 
 Requires Linux Docker Engine, Docker Compose 2.20 or later, and a Python with `PyYAML` and
@@ -355,7 +357,7 @@ extra `/v1` segment.
 | `POST /completions` | Prompt-based text generation; requires upstream support |
 | `POST /responses` | Responses format; requires upstream support |
 | `POST /embeddings` | Text embeddings; requires an embedding model in `/models` |
-| `GET /rate-limit/status` | Current quota of this key; does not use the generation quota |
+| `GET /rate-limit/status` | The account's current quota (shared by all its keys), per-model limits and in-progress count; does not use the generation quota |
 | `GET /usage/my` | Usage statistics of the key's owner (last 30 days by default) |
 
 SkyLab does not forward LiteLLM's admin, key, DB or health APIs. Other endpoints are currently outside
@@ -405,26 +407,39 @@ request = Request(
         "Content-Type": "application/json",
     },
 )
-with urlopen(request, timeout=120) as response:
+with urlopen(request, timeout=240) as response:
     payload = json.load(response)
 print(payload["choices"][0]["message"])
 ```
 
-### Reading the rate limits
+### Reading quotas and the queue
 
-| Layer | Default in code / contract | What it means |
+| Layer | Default | What it means |
 | --- | --- | --- |
-| SkyLab generation | 20 requests per 60-second sliding window for each approved request | The key's `rate_limit` takes precedence; the site-wide default (`AI_API_RATE_LIMIT_PER_MINUTE`) applies only when it is unset. Shared by all models and the three generation endpoints |
+| Account quota | Students 20, teachers 50 requests per 60-second sliding window; administrators are not limited | Shared by all of the account's keys, all models and the three generation endpoints; rotating a key does not reset it. Administrators change the role defaults under "Resource Policies → Quotas" and set a per-user override (1–1000) in User Management |
+| Per-model per-user limit | Unset = only the account quota applies | Administrators set it per model under "Resource Policies → AI model per-user limits"; each model is counted separately. `0` takes the model offline: new requests get 403 `model_not_allowed`, while requests already queued or in progress finish normally |
+| In-progress requests | 3 per account (queued + in progress) | Over the limit returns 429; administrators are not limited |
 | Model list | 30 requests per 60 seconds for each approved request | `/models` has its own quota and does not use the generation quota |
-| Rate-limit status | Does not use the generation quota | `/rate-limit/status` reports the credential's current quota; `disabled=true` and `error` have to be read separately |
-| Backend admission | Per process: 20 active globally, 10 active per model, 40 waiting | Concurrency and queueing limits, not RPM; the wait/cooldown budget is 70 seconds and the whole request has a 115-second deadline |
-| LiteLLM deployment | The generator gives each deployment `rpm` 10 by default | The source of truth is `litellm.rpm` in `vllm-service/models.json`; the generated config is only used at runtime |
+| Quota status | Does not use the generation quota | `/rate-limit/status` reports the account quota, per-model limits and in-progress count; `disabled=true` and `error` have to be read separately |
+| Fair queue | One queue per model, released at 90% of the model capacity | See below; administrators skip the quotas but still queue |
+| Model capacity | `litellm.rpm` in `models.json`; 30 when it cannot be read | How many requests the whole model handles per minute. It must be measured with a benchmark and is not a per-user quota (see §3) |
 | Built-in AI assistant | 30 messages per 60 seconds for each logged-in account | `/ai/assistant/chat` uses the `ai-assistant` scope; one message may call the model several times (reading help, answering, checking the answer) but counts once |
-| AI PVE assistant | The chat route sets no separate RPM dependency | This does not mean unlimited capacity: it is still bound by login permissions, the System AI transport and upstream limits, and the public API's 20 RPM does not apply to it |
+| AI PVE assistant | The chat route sets no separate RPM dependency | This does not mean unlimited capacity: it is still bound by login permissions, the System AI transport and upstream limits, and the public API's account quota does not apply to it |
 
-The generation quota is keyed by the approved request's `request_id`, so rotating the key of the same request does not reset it, and different models do not each get their own 20 requests. A normal call and a streaming call each count once; the rate-limit check runs before body and model validation, so some invalid requests use quota as well. Upstream retries are handled by the relay, and the same logical request does not consume SkyLab RPM again. The sliding window does not reset on the hour; the `reset_at` in the status response is the query time plus one window, not the exact moment the next slot frees up, so query again when you need the remaining value.
+Requests are checked in this order: account quota → parse the body → is the model offline → per-model limit → in-progress count → queue. A rejected request gets 429 with `detail.scope` naming the layer: `account` (account quota), `model` (per-model limit, with `detail.model`) or `in_progress` (in-progress count); retry after the `Retry-After` delay. The account quota is counted before the body is parsed, so a malformed request, or one later stopped by a per-model limit, still uses one unit of the account quota. A normal call and a streaming call each count once; upstream retries are handled by the relay, and the same logical request does not use quota again. The sliding window does not reset on the hour; the `reset_at` in the status response is the query time plus one window, not the exact moment the next slot frees up, so query again when you need the remaining value. When an administrator changes a quota, the next new request uses the new value; requests already queued or in progress are not affected.
 
-`20/60`, `30/60` and LiteLLM's `10 RPM` are code defaults, not measured capacity. The actual limit of a credential is whatever the status response reports. The status exposes neither the generation window length (`AI_API_RATE_LIMIT_WINDOW_SECONDS`) nor the LiteLLM RPM; ask the operator if a deployment changed them. With several backend processes the total concurrency adds up, so a single sequential check cannot prove capacity.
+How the fair queue works:
+
+- Each model releases one request every `60 ÷ (model capacity × 0.9)` seconds. The queue takes turns between users: everyone's **first** request goes ahead of anyone's **second** request, and one user's requests are handled in the order they were sent.
+- Each model queues at most "releases per minute × 2" requests (what can be released within 120 seconds). When the queue is full and the new request's user has fewer requests queued for this model than the user with the most, that user's **newest** request gives up its place (gets 503) and the new request goes in; otherwise the new request gets 503. Users who send many requests at once are the first to give way.
+- A request that waits more than 120 seconds gets 503 and is never sent to the model; if the client disconnects, the request leaves the queue.
+- At most 64 requests can be at the entrance before queueing at the same time, and at most 300 can be queued or in progress in total; beyond that the response is also 503.
+- The 503 has `code` `server_busy` and a `Retry-After` estimated from the queue length; wait for it before retrying instead of resending immediately.
+- Time limits: 120 seconds of queueing plus 110 seconds of generation, 235 seconds for the whole request. Set the client timeout to at least 240 seconds, or the client may cut off a request that is still queued.
+
+For example, with a model capacity of 60 the model releases 54 requests per minute and queues at most 108; if 100 users send one request each, all are accepted and the last one is released after about 111 seconds. For 100 users to queue for the same model at once, the model capacity must be at least 56.
+
+Students 20, teachers 50 and 3 in progress are defaults; the actual limits are whatever the status response reports. The backend releases only 90% of the model capacity, so LiteLLM normally does not return 429.
 
 ### Operational verification
 
@@ -464,9 +479,11 @@ are done.
 | New model missing from the model list | Redeploy with `--start`: it regenerates the config, recreates LiteLLM and syncs the service key allowlist |
 | `--start` stuck waiting for LiteLLM readiness | `docker compose logs litellm`; usually wrong `DATABASE_URL` credentials/host, or the first migration is still running |
 | Key issuance returns HTTP 400 | Another key already uses the alias `campus-ai-api-service`: put that key into `AI_API_API_KEY`, or revoke it in LiteLLM and rerun |
-| 429 | SkyLab rate limit or LiteLLM RPM limit; retry after the `Retry-After` delay |
+| 429 | Check `detail.scope`: `account` is the account quota, `model` the per-model limit, `in_progress` the in-progress count; retry after the `Retry-After` delay |
+| 403 `model_not_allowed` | The model is offline (an administrator set its per-user limit to `0`); use another model from `/models` |
 | 413 / 415 | Request exceeds `AI_API_MAX_REQUEST_BODY_BYTES`, or Content-Type is not JSON |
-| 502 / 503 | Check whether the gateway, upstream and DB are available, then read the backend/LiteLLM logs |
+| 503 `server_busy` | The queue is full, the request waited more than 120 seconds, or it gave way to another user; retry after the `Retry-After` delay |
+| 502 / other 503 | Check whether the gateway, upstream and DB are available, then read the backend/LiteLLM logs |
 | DB authentication / migration failure | Check the dedicated role, URL-encoded password, DB host and port; do not switch to the SkyLab DB |
 | Cannot decrypt after changing the salt | Restore the original salt and the matching DB backup; old ciphertext cannot be repaired with a new salt |
 | `.env` changes have no effect | Recreate the affected containers with `up -d --force-recreate` |

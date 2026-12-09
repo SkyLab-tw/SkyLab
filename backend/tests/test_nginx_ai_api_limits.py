@@ -31,16 +31,35 @@ def test_ai_routes_apply_limits_with_and_without_trailing_slash() -> None:
         encoding="utf-8"
     )
 
+    # ai-proxy 要等得比後端整筆時限（排隊 + 生成 + 5 秒）久；ai-api 管理端點不變
     expected = {
-        "location = /api/v1/ai-api {": "client_max_body_size 16k;",
-        "location ^~ /api/v1/ai-api/ {": "client_max_body_size 16k;",
-        "location = /api/v1/ai-proxy {": "client_max_body_size 1m;",
-        "location ^~ /api/v1/ai-proxy/ {": "client_max_body_size 1m;",
+        "location = /api/v1/ai-api {": ("client_max_body_size 16k;", "130s"),
+        "location ^~ /api/v1/ai-api/ {": ("client_max_body_size 16k;", "130s"),
+        "location = /api/v1/ai-proxy {": ("client_max_body_size 1m;", "250s"),
+        "location ^~ /api/v1/ai-proxy/ {": ("client_max_body_size 1m;", "250s"),
     }
-    for location, body_limit in expected.items():
+    for location, (body_limit, timeout) in expected.items():
         block = config.split(location, 1)[1].split("}", 1)[0]
         assert body_limit in block
         assert "client_body_timeout 10s;" in block
-        assert "proxy_read_timeout 130s;" in block
-        assert "proxy_send_timeout 130s;" in block
+        assert f"proxy_read_timeout {timeout};" in block
+        assert f"proxy_send_timeout {timeout};" in block
         assert "proxy_pass http://backend_pool;" in block
+
+
+def test_ai_proxy_deadlines_fit_inside_the_nginx_timeout() -> None:
+    from app.services.llm_gateway import relay_service as relay
+
+    config = (Path(__file__).parents[2] / "nginx" / "default.conf.template").read_text(
+        encoding="utf-8"
+    )
+    block = config.split("location ^~ /api/v1/ai-proxy/ {", 1)[1].split("}", 1)[0]
+    nginx_timeout = int(block.split("proxy_read_timeout ", 1)[1].split("s;", 1)[0])
+    assert (
+        relay.AI_PROXY_QUEUE_TIMEOUT_SECONDS
+        + relay.AI_PROXY_GENERATION_TIMEOUT_SECONDS
+        + 5
+        <= relay.AI_PROXY_REQUEST_TIMEOUT_SECONDS
+        < nginx_timeout
+    )
+    assert (relay.AI_PROXY_QUEUE_TIMEOUT_SECONDS, nginx_timeout) == (120.0, 250)

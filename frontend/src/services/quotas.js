@@ -22,6 +22,16 @@ export const QuotasService = {
     return apiPut("/api/v1/quotas/global", body);
   },
 
+  /** AI 模型每人上限：LiteLLM 模型清單合併後台設定（admin） */
+  getAiModelLimits() {
+    return apiGet("/api/v1/quotas/ai-model-limits");
+  },
+
+  /** 整批取代 AI 模型每人上限；沒列出的模型 = 不限（admin） */
+  updateAiModelLimits(body) {
+    return apiPut("/api/v1/quotas/ai-model-limits", body);
+  },
+
   /** 建立個人配額覆寫。 */
   create(body) {
     return apiPost("/api/v1/quotas", body);

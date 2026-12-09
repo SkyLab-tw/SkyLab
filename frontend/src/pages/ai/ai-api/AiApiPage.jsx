@@ -369,7 +369,7 @@ function KeyDetailDialog({ credential, apiKey, state, closing = false, onClose }
           <div><dt>{t("AiApiPage.colStatus")}</dt><dd>{t(CREDENTIAL_STATE_LABEL_KEYS[state])}</dd></div>
           <div><dt>{t("AiApiPage.colCreated")}</dt><dd>{formatDateTime(credential.created_at)}</dd></div>
           <div><dt>{t("AiApiPage.colExpiry")}</dt><dd>{credential.expires_at ? formatDateTime(credential.expires_at) : t("AiApiPage.durationOptionNever")}</dd></div>
-          <div><dt>{t("AiApiPage.keyDetailRateLimit")}</dt><dd>{credential.rate_limit == null ? "—" : t("AiApiPage.keyDetailRateValue", { count: credential.rate_limit })}</dd></div>
+          <div><dt>{t("AiApiPage.keyDetailRateLimit")}</dt><dd>{credential.rate_limit == null ? t("AiApiPage.keyDetailRateUnlimited") : t("AiApiPage.keyDetailRateValue", { count: credential.rate_limit })}</dd></div>
           {credential.revoked_at && <div><dt>{t("AiApiPage.keyDetailRevoked")}</dt><dd>{formatDateTime(credential.revoked_at)}</dd></div>}
         </div>
       </dl>

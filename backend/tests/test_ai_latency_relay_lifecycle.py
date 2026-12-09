@@ -33,7 +33,9 @@ async def test_terminal_queue_sample_and_summary_once(
     clock = helpers.Clock()
     if terminal in {"wait_cancel", "queue_deadline", "shutdown"}:
         admission.clock = clock
-        held = [await admission.acquire(), await admission.acquire()]
+        # 容量 1：放行後約 67 秒才放下一個，讓 generation 停在佇列中
+        admission.capacity = lambda _model: 1
+        held = [await admission.acquire(admission.ticket("A"))]
     if terminal == "queue_deadline":
         admission.wait_timeout_seconds = 0.01
 
@@ -59,7 +61,7 @@ async def test_terminal_queue_sample_and_summary_once(
             stream = terminal.startswith("stream_")
             task = asyncio.create_task(helpers.generation(request, stream=stream))
             if held:
-                await helpers.settle(lambda: bool(admission._waiters))
+                await helpers.settle(lambda: admission.waiting == 1)
                 clock.value = 5
             if terminal in {"wait_cancel", "shutdown"}:
                 if terminal == "shutdown":

@@ -34,7 +34,7 @@ Each row shows the **Requester** (name and email), **Key Name**, **Purpose**, **
 3. Optional: type review notes. The applicant sees them as the review comment.
 4. Click **Confirm Approval**.
 
-The key is issued at once and appears in the applicant's **API Keys** tab. Its validity period (the one chosen in the request) starts counting from the moment of approval, and it gets the default rate limit of 20 requests per minute.
+The key is issued at once and appears in the applicant's **API Keys** tab. Its validity period (the one chosen in the request) starts counting from the moment of approval. The per-minute quota is counted per applicant account (shared by all of its keys) and set in the quotas section of **Resource Policies** and in **User Management**.
 
 ![Approve a request (numbers match the steps above)](/manual-shots/en/ai-api-review/s03.webp)
 
@@ -59,7 +59,7 @@ The applicant sees the request as rejected, with your notes, in their **Request 
 
 - A review cannot be changed. Once a request is approved or rejected, the **Actions** column shows its review notes (or "—") instead of buttons.
 - To decide several pending requests at once, tick them in the left column and click **Approve** or **Reject** in the selection bar. The dialog lists the ticked requests, and the review notes you type there are saved on every one of them. Requests that fail stay ticked, with the reason shown on their row.
-- You cannot change the validity period or the rate limit during review. The key gets the period the applicant chose.
+- You cannot change the validity period during review. The key gets the period the applicant chose.
 - Approval is refused when the requested period is no longer allowed for the applicant's current role, for example a request for a key that never expires from someone who is now a student. Reject it and ask them to request a period they are allowed.
 - Approval fails if the public AI API URL is not set. Configure it first, then approve again.
 - If two administrators review the same request at the same time, only the first decision counts; the second gets an error.
