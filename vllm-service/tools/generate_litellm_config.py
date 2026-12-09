@@ -32,6 +32,12 @@ DEFAULT_TEMPLATE = PROJECT_ROOT / "litellm" / "config.template.yaml"
 DEFAULT_OUTPUT = PROJECT_ROOT / "litellm" / "config.yaml"
 # Matches extra_hosts in litellm/docker-compose.yml.
 LOCAL_ENGINE_HOST_FROM_GATEWAY = "host.docker.internal"
+# 預設值的唯一可調來源；Campus 後端 model_capacity 的後備常數（FALLBACK_RPM、
+# FALLBACK_SEATS）必須與這兩個值一致。
+DEFAULT_RPM = 20
+DEFAULT_REMOTE_PARALLEL = 16
+# litellm.rpm: false 時寫進 model_info，Campus 後端只認這個標記判定「不限制」。
+UNLIMITED_MARKER = "campus_unlimited"
 
 
 def _path(value: str) -> Path:
@@ -159,16 +165,26 @@ def load_models(path: Path) -> list[dict[str, Any]]:
         metadata = item.get("litellm", {})
         if not isinstance(metadata, dict):
             raise ValueError(f"模型 {alias} 的 litellm 必須為物件")
-        # 沒填時預設 10；填 false 代表不限制：不送 rpm 給 LiteLLM（LiteLLM 不設 rpm 即不限速），
-        # 後端排隊改用 AI_API_FALLBACK_MODEL_RPM 放行。
-        rpm = metadata.get("rpm", 10)
+        # 沒填時預設 DEFAULT_RPM。只有 false 代表不限制：不送 rpm 與同時處理數給 LiteLLM
+        # （LiteLLM 不設即不限），並在 model_info 加 campus_unlimited 標記，Campus 後端只認這個標記；
+        # 後端讀不到數字時一律用同樣的預設值，不會變成不限。
+        rpm = metadata.get("rpm", DEFAULT_RPM)
         if rpm is not False and (isinstance(rpm, bool) or not isinstance(rpm, int) or rpm < 1):
             raise ValueError(f"模型 {alias} 的 litellm.rpm 必須為正整數或 false")
-        # 同時處理數：本機模型預設等於 vLLM 的 max_num_seqs；遠端模型要明確設定。
+        unlimited = rpm is False
+        if unlimited and "max_parallel_requests" in metadata:
+            raise ValueError(
+                f"模型 {alias} 的 litellm.rpm 為 false（不限制）時不可設定 max_parallel_requests"
+            )
+        # 同時處理數：本機模型預設等於 vLLM 的 max_num_seqs；遠端模型預設 DEFAULT_REMOTE_PARALLEL。
         # Campus relay 依它限制處理中的請求數，LiteLLM 也據此擋超量。
-        parallel = metadata.get(
-            "max_parallel_requests",
-            item.get("max_num_seqs") if kind == "local" else None,
+        parallel = (
+            None
+            if unlimited
+            else metadata.get(
+                "max_parallel_requests",
+                item.get("max_num_seqs") if kind == "local" else DEFAULT_REMOTE_PARALLEL,
+            )
         )
         if parallel is not None and (
             isinstance(parallel, bool) or not isinstance(parallel, int) or parallel < 1
@@ -182,6 +198,10 @@ def load_models(path: Path) -> list[dict[str, Any]]:
             raise ValueError(f"模型 {alias} 的 model_info 必須為物件")
         if "capabilities" in model_info:
             raise ValueError(f"模型 {alias} 的 capabilities 請寫在頂層，不要放進 model_info")
+        if UNLIMITED_MARKER in model_info:
+            raise ValueError(
+                f"模型 {alias} 的 model_info 不可自行設定 {UNLIMITED_MARKER}，不限制請用 litellm.rpm: false"
+            )
         if "mode" in model_info and (
             not isinstance(model_info["mode"], str) or not model_info["mode"].strip()
         ):
@@ -195,11 +215,11 @@ def load_models(path: Path) -> list[dict[str, Any]]:
         model["api_key_env"] = key_name
         if "apikeys" in model:
             model["apikeys"] = model["apikeys"].strip()
-        model["litellm"] = {} if rpm is False else {"rpm": rpm}
+        model["litellm"] = {} if unlimited else {"rpm": rpm}
         if parallel is not None:
             model["litellm"]["max_parallel_requests"] = parallel
         model["capabilities"] = capabilities
-        model["model_info"] = model_info
+        model["model_info"] = {**model_info, UNLIMITED_MARKER: True} if unlimited else model_info
         model["_legacy_alias_names"] = _validate_legacy_aliases(
             item.get("legacy_aliases"), aliases, index
         )
