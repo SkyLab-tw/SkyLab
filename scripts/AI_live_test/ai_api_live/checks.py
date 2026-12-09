@@ -92,6 +92,10 @@ class WindowNotClean(RemoteAPIError):
     """等不到點數視窗乾淨的金鑰。"""
 
 
+class NoEligibleKey(RemoteAPIError):
+    """沒有任何金鑰符合這個檢查要的帳號類型（檢查據此 SKIP）。"""
+
+
 Sleep = Callable[[float], Awaitable[None]]
 
 
@@ -147,7 +151,7 @@ class HealthContext:
                 return credential, statuses[credential.index]
             eligible = [c for c in self.credentials if accept(statuses[c.index])]
             if not eligible:
-                raise RemoteAPIError("no key matches the account type this check needs")
+                raise NoEligibleKey("no key matches the account type this check needs")
             if self.clock() >= deadline:
                 raise WindowNotClean(
                     f"no key has a clean points window after {self.options.window_wait:g}s"

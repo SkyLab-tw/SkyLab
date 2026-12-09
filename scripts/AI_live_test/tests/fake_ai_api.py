@@ -89,7 +89,8 @@ class FakeProxy:
                         "current": used // cost if cost else 0,
                         "remaining": None
                         if budget is None or not cost
-                        else max(0, budget - used) // cost,
+                        else max(0, budget - used) // cost
+                        + (1 if "status_off_by_one" in self.bugs else 0),
                     }
                 )
         return {
@@ -176,6 +177,14 @@ class FakeProxy:
                         },
                     )
                 account.used.append((self.clock.now(), cost))
+        if "reject_unlimited" in self.bugs and (
+            account.points is None or account.admin
+        ):
+            self.generated += 1
+            if self.generated % 5 == 0:
+                return httpx.Response(
+                    429, json={"detail": {"scope": "account", "limit": 0}}
+                )
         cap = account.max_in_progress
         if (
             "no_in_progress_limit" not in self.bugs

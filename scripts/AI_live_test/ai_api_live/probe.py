@@ -16,6 +16,11 @@ from .core import DEFAULT_PROMPT, Credential, RemoteAPIError
 BASE_POINTS = 20
 POINT_SCALE = 1000
 WINDOW_SECONDS = 60
+# 要模型寫很長的回答，生成才會持續夠久（max_tokens 決定在哪裡截斷）
+LONG_PROMPT = (
+    "Write a very long, detailed essay about the history of computing. "
+    "Keep writing new paragraphs and do not stop before the length limit."
+)
 
 
 def call_cost(limit: int | None) -> int:
@@ -248,7 +253,7 @@ async def call_chat(
         async with client.stream(
             "POST", f"{proxy_url}/chat/completions", headers=headers, content=body
         ) as response:
-            raw = b"".join([chunk async for chunk in response.aiter_raw()])
+            raw = await response.aread()
             parsed: Any = None
             try:
                 parsed = json.loads(raw) if raw.strip() else None

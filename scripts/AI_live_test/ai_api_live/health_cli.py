@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 
-from . import pre_checks
+from . import points_checks, pre_checks
 from .checks import (
     MANUAL_ITEMS,
     PROFILES,
@@ -56,7 +56,7 @@ DEFAULT_TIMEOUT = 300.0
 
 def all_checks() -> list[Check]:
     """登錄表；順序即執行順序（pre → points → queue → keepalive → combo）。"""
-    return [*pre_checks.CHECKS]
+    return [*pre_checks.CHECKS, *points_checks.CHECKS]
 
 
 def format_list(checks: Sequence[Check]) -> str:
