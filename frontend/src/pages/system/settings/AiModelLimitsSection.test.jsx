@@ -29,6 +29,7 @@ const ROWS = [
   { model: "fable-a", capacity_rpm: 120, user_rpm: 6, online: true },
   { model: "fable-b", capacity_rpm: 60, user_rpm: null, online: true },
   { model: "retired-x", capacity_rpm: null, user_rpm: 0, online: false },
+  { model: "free-embed", capacity_rpm: null, user_rpm: null, online: true },
 ];
 
 let host;
@@ -78,10 +79,13 @@ test("列出模型與容量（唯讀），每人上限可編輯", async () => {
     "fable-a",
     "fable-b",
     "retired-x",
+    "free-embed",
   ]);
   const cells = (model) => [...row(model).querySelectorAll("td")];
   expect(cells("fable-a")[1].textContent).toBe("120");
   expect(cells("retired-x")[1].textContent).toBe("—");
+  /* 上線但容量為 null：litellm.rpm: false 的不限速模型 */
+  expect(cells("free-embed")[1].textContent).toBe("QuotasTab.aiCapacityUnlimited");
   /* 容量欄沒有輸入框，只有每人上限欄有 */
   expect(cells("fable-a")[1].querySelector("input")).toBeNull();
   expect(row("fable-a").querySelectorAll("input")).toHaveLength(1);

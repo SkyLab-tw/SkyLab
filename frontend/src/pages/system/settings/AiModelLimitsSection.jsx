@@ -13,6 +13,7 @@ import { useLoadFailureMessage } from "../../../hooks/useQueryLoadState";
  * AI 模型每人上限（資源政策頁，配額區塊下方）。
  * 清單以 LiteLLM 的模型為主合併後台設定；整批儲存（PUT），沒填的模型不送出 = 不限。
  * 每人上限：空白 = 不限；0 = 下線（停止接受新請求，已在排隊或處理中的會跑完）。
+ * 容量：上線模型為 null 表示不限速（models.json 的 litellm.rpm: false）。
  */
 
 const EMPTY = Object.freeze([]);
@@ -137,7 +138,9 @@ export default function AiModelLimitsSection() {
                 {form.map((row) => (
                   <tr key={row.model} data-model={row.model}>
                     <td className={styles.colTarget}>{row.model}</td>
-                    <td className={styles.num}>{row.capacity_rpm ?? "—"}</td>
+                    <td className={styles.num}>
+                      {row.capacity_rpm ?? (row.online ? t("QuotasTab.aiCapacityUnlimited") : "—")}
+                    </td>
                     <td className={styles.num}>
                       <div className={styles.field}>
                         <input
