@@ -198,9 +198,19 @@ set `"mode": "embedding"` (see `models.json.example`).
 The local launcher skips `remote` entries and does not consume local GPU. A fully remote deployment does
 not need to run the cluster launcher. Routing for both local and remote models is handled by LiteLLM.
 
-`litellm.rpm` is the **model capacity**: how many requests the whole model can handle per minute, shared by all users. Measure it with a benchmark before filling it in; the `10` in the examples is only a placeholder. It is **not** a per-user quota; per-user limits are set in the admin pages (see "Reading quotas and the queue" in §6). Every 60 seconds the backend reads each model's capacity from LiteLLM using `LITELLM_RUNTIME_API_KEY`. If `litellm.rpm` is omitted, the generator uses 10. Set it to `false` for no limit: the generator then leaves `rpm` out of the LiteLLM config, and LiteLLM does not rate-limit that model. If the key is not set, or a model has `litellm.rpm` set to `false`, the backend takes the capacity as `AI_API_FALLBACK_MODEL_RPM` (default 30) as a safeguard. Redeploy with `--start` after changing it.
+`litellm.rpm` is the **model capacity**: how many requests the whole model can handle per minute, shared by all users. Measure it with a benchmark before filling it in; the `10` in the examples is only a placeholder. It is **not** a per-user quota; per-user limits are set in the admin pages (see "Reading quotas and the queue" in §6). Every 60 seconds the backend reads each model's capacity from LiteLLM using `LITELLM_RUNTIME_API_KEY`.
 
-`litellm.max_parallel_requests` is the **processing seats**: how many requests the model processes at once. For a local model it defaults to `max_num_seqs`; for a remote model, fill in the remote vLLM's `max_num_seqs` yourself, otherwise the backend uses 16. Generation can take up to 30 minutes, and a rate limit alone would let in-progress requests pile up, so the backend releases requests by both values.
+| `litellm.rpm` | LiteLLM config | Backend queue |
+| --- | --- | --- |
+| Omitted | The generator fills in the default `20` | Released at capacity 20, in-progress count limited by the processing seats |
+| Positive integer | Used as given | Released at that capacity, limited by the processing seats |
+| `false` | `rpm` and `max_parallel_requests` are left out, and `campus_unlimited: true` is added to `model_info` | Unlimited: no release interval, processing seats or per-model queue limit; only the account quotas and the global limits (256 in progress, 300 in total) apply |
+
+LiteLLM itself does not rate-limit a model without `rpm`; Campus applies a default of 20 on top, and **only `false` means unlimited**. The backend recognises only the `campus_unlimited` marker, so do not put it in `model_info` yourself (the generator rejects it), and do not combine `rpm: false` with `max_parallel_requests`. When the backend has no `LITELLM_RUNTIME_API_KEY`, has never read the info successfully, or reads a missing or invalid value (without the marker), it uses a capacity of 20 and 16 processing seats. These fallbacks are fixed in code, must match the generator defaults, and cannot be changed through environment variables. Redeploy with `--start` after changing it.
+
+`litellm.max_parallel_requests` is the **processing seats**: how many requests the model processes at once. For a local model it defaults to `max_num_seqs`; for a remote model the generator fills in 16 when it is omitted, so set it to the remote vLLM's actual `max_num_seqs`. Generation can take up to 30 minutes, and a rate limit alone would let in-progress requests pile up, so the backend releases requests by both values.
+
+Rule of thumb: **keep chat models that generate for a long time limited** (with the `rpm` measured by benchmark). `false` only suits models that answer quickly and do not hold vLLM for long (embedding models, for example). An unlimited model has no backend queue protecting it when the upstream is overloaded; requests go straight into vLLM's internal queue. If the upstream returns 429, the backend still pauses the model and probes it with a single request before resuming.
 
 ## 4. Production launch and taking over an existing standalone gateway
 
@@ -389,6 +399,16 @@ and pass `--no-buffer` to curl to receive `data:` events line by line. Reasoning
 reasoning tokens first; if `content` comes back empty with `finish_reason=length`, increase the token
 budget and check the model parser first rather than concluding that the connection is broken.
 
+Embeddings can be sent in batches: pass an array of strings as `input` and one request returns the same number of vectors (match them by `index` in `data`), counted as **one call** against the quota; embeddings have no separate quota. A request body is limited to 1 MiB (`AI_API_MAX_REQUEST_BODY_BYTES`; larger bodies get 413), so split large data into batches below that size:
+
+```bash
+curl --fail --silent --show-error \
+  --config <(printf 'header = "Authorization: Bearer %s"\n' "$CAMPUS_AI_API_KEY") \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"BIRC-Embedding","input":["First passage","Second passage","Third passage"]}' \
+  "$CAMPUS_AI_BASE_URL/embeddings"
+```
+
 Python can call the API over plain HTTP without any particular SDK:
 
 ```python
@@ -424,8 +444,8 @@ print(payload["choices"][0]["message"])
 | Model list | 30 requests per 60 seconds for each approved request | `/models` has its own quota and does not use the generation quota |
 | Quota status | Does not use the generation quota | `/rate-limit/status` reports the account quota, per-model limits and in-progress count; `disabled=true` and `error` have to be read separately |
 | Fair queue | One queue per model, released at 90% of the model capacity | See below; administrators skip the quotas but still queue |
-| Model capacity | `litellm.rpm` in `models.json`; 30 when it cannot be read or is `false` | How many requests the whole model handles per minute. It must be measured with a benchmark and is not a per-user quota (see §3) |
-| Processing seats | `max_num_seqs` for local models; `litellm.max_parallel_requests` for remote models, 16 when it cannot be read | How many requests the model processes at once, regardless of length; at most 256 across all models (see §3) |
+| Model capacity | `litellm.rpm` in `models.json`; 20 when omitted or unreadable; `false` for unlimited | How many requests the whole model handles per minute. It must be measured with a benchmark and is not a per-user quota (see §3) |
+| Processing seats | `max_num_seqs` for local models; `litellm.max_parallel_requests` for remote models, 16 when omitted or unreadable; no limit for unlimited models | How many requests the model processes at once, regardless of length; at most 256 across all models (see §3) |
 | Built-in AI assistant | 30 messages per 60 seconds for each logged-in account | `/ai/assistant/chat` uses the `ai-assistant` scope; one message may call the model several times (reading help, answering, checking the answer) but counts once |
 | AI PVE assistant | The chat route sets no separate RPM dependency | This does not mean unlimited capacity: it is still bound by login permissions, the System AI transport and upstream limits, and the public API's account quota does not apply to it |
 
@@ -433,7 +453,7 @@ Requests are checked in this order: account quota → parse the body → is the 
 
 How the fair queue works:
 
-- Each model releases one request every `60 ÷ (model capacity × 0.9)` seconds, and never more requests in progress than its processing seats; when the seats are full, requests wait their turn until one finishes. The queue takes turns between users: everyone's **first** request goes ahead of anyone's **second** request, and one user's requests are handled in the order they were sent.
+- Each model releases one request every `60 ÷ (model capacity × 0.9)` seconds, and never more requests in progress than its processing seats; when the seats are full, requests wait their turn until one finishes. Unlimited models (`litellm.rpm: false`) skip the interval and the seats and only queue when 256 requests are in progress across all models. The queue takes turns between users: everyone's **first** request goes ahead of anyone's **second** request, and one user's requests are handled in the order they were sent.
 - Each model queues at most "releases per minute × 110 ÷ 60" requests (what can be released within 110 seconds, leaving 10 seconds for later users who move ahead under the turn-taking rule). When the queue is full and the new request's user has fewer requests queued for this model than the user with the most, that user's **newest** request gives up its place (gets 503) and the new request goes in; otherwise the new request gets 503. Users who send many requests at once are the first to give way.
 - A request that waits more than 120 seconds gets 503 and is never sent to the model; if the client disconnects, the request leaves the queue.
 - At most 64 requests can be at the entrance before queueing at the same time, and at most 300 can be queued or in progress in total; beyond that the response is also 503.

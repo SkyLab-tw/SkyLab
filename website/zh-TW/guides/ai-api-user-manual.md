@@ -183,14 +183,27 @@ embedding 模型要設 `"mode": "embedding"`（見 `models.json.example`）。
 
 `litellm.rpm` 是**模型容量**：整個模型每分鐘能處理的請求數，所有使用者共用，必須用 benchmark
 實測後填入；範例中的 `10` 只是佔位值。它**不是**使用者額度，每個人的上限在後台設定（見 §6
-「額度與排隊如何判讀」）。後端每 60 秒用 `LITELLM_RUNTIME_API_KEY` 向 LiteLLM 讀一次各模型容量，
-`litellm.rpm` 沒填時產生器預設 10；填 `false` 代表不限制：產生器不把 `rpm` 寫進 LiteLLM 設定，
-LiteLLM 對這個模型不限速。沒有設定這把 key、或模型的 `litellm.rpm` 為 `false` 時，後端為了防護，
-容量一律當成 `AI_API_FALLBACK_MODEL_RPM`（預設 30）。修改後用 `--start` 重新部署才會生效。
+「額度與排隊如何判讀」）。後端每 60 秒用 `LITELLM_RUNTIME_API_KEY` 向 LiteLLM 讀一次各模型容量。
+
+| `litellm.rpm` | LiteLLM 設定 | 後端排隊 |
+| --- | --- | --- |
+| 不填 | 產生器填入預設 `20` | 依容量 20 放行、依處理席位限制處理中數量 |
+| 正整數 | 照填 | 依填的容量放行、依處理席位限制 |
+| `false` | 不送 `rpm` 與 `max_parallel_requests`，並在 `model_info` 加上 `campus_unlimited: true` | 不限速：不看放行間隔、處理席位與模型排隊上限，只受帳號額度與全域上限（處理中 256、合計 300）限制 |
+
+LiteLLM 本身「不填 `rpm` 就不限速」；Campus 另外套預設 20，**只有 `false` 才是不限速**。後端只認
+`campus_unlimited` 這個標記，所以 `model_info` 不可自行填它（產生器會報錯），`rpm: false` 也不可同時
+填 `max_parallel_requests`。後端沒有設定 `LITELLM_RUNTIME_API_KEY`、從沒讀成功、或讀到的值缺漏或不合法
+（且沒有標記）時，容量一律用 20、處理席位用 16；這兩個後備值寫在程式裡，必須與產生器預設一致，
+不能用環境變數調整。修改後用 `--start` 重新部署才會生效。
 
 `litellm.max_parallel_requests` 是**處理席位**：這個模型同時最多處理幾個請求。本機模型不填時等於
-`max_num_seqs`；遠端模型要自行填上遠端 vLLM 的 `max_num_seqs`，沒填時後端用 16。生成可能長達
+`max_num_seqs`；遠端模型不填時產生器填入 16，請改成遠端 vLLM 實際的 `max_num_seqs`。生成可能長達
 30 分鐘，只靠 `rpm` 限速會讓處理中的請求一直累積，所以後端同時用這兩個值放行。
+
+原則：**會長時間生成的 chat 模型維持有限**（填 benchmark 測得的 `rpm`）。`false` 只適合處理很快、
+不會長時間佔住 vLLM 的模型（例如 embedding）；不限速模型在上游過載時沒有後端排隊保護，請求會直接
+進到 vLLM 內部排隊，上游回 429 時後端仍會暫停該模型並以單一請求試探恢復。
 
 ## 4. 正式啟動與既有獨立 gateway 接管
 
@@ -360,6 +373,18 @@ curl --fail --silent --show-error \
 `--no-buffer`，逐行接收 `data:` 事件。推理模型可能先耗用 reasoning tokens；若輸出
 `content` 為空且 `finish_reason=length`，先增加 token 預算並核對模型 parser，不能僅據此判定連線故障。
 
+embedding 可以批次送：`input` 填字串陣列，一次請求回傳同樣筆數的向量（`data` 依 `index` 對應），
+額度只算**一次呼叫**；embedding 沒有另外的額度。一次請求的內容上限是 1 MiB
+（`AI_API_MAX_REQUEST_BODY_BYTES`，超過回 413），資料量大時請分批，每批不超過這個大小：
+
+```bash
+curl --fail --silent --show-error \
+  --config <(printf 'header = "Authorization: Bearer %s"\n' "$CAMPUS_AI_API_KEY") \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"BIRC-Embedding","input":["第一段文字","第二段文字","第三段文字"]}' \
+  "$CAMPUS_AI_BASE_URL/embeddings"
+```
+
 Python 可直接透過 HTTP 呼叫，不依賴特定 SDK：
 
 ```python
@@ -395,8 +420,8 @@ print(payload["choices"][0]["message"])
 | 模型清單 | 每個核准申請 30 次／60 秒 | `/models` 獨立額度，不消耗生成額度 |
 | 額度狀態 | 不消耗生成額度 | `/rate-limit/status` 回報帳號額度、各模型每人上限與同時進行數；`disabled=true` 或 `error` 需分別判讀 |
 | 公平排隊 | 每個模型一個佇列，依模型容量的 90% 放行 | 見下方說明；管理員不受額度限制，但同樣要排隊 |
-| 模型容量 | `models.json` 的 `litellm.rpm`；讀不到或為 `false` 時 30 | 整個模型每分鐘能處理的請求數，必須用 benchmark 測定，不是使用者額度（見 §3） |
-| 處理席位 | 本機模型為 `max_num_seqs`；遠端模型讀 `litellm.max_parallel_requests`，讀不到時 16 | 這個模型同時處理的請求上限，不分長短請求；所有模型合計最多 256 個（見 §3） |
+| 模型容量 | `models.json` 的 `litellm.rpm`；不填或讀不到時 20；`false` 為不限速 | 整個模型每分鐘能處理的請求數，必須用 benchmark 測定，不是使用者額度（見 §3） |
+| 處理席位 | 本機模型為 `max_num_seqs`；遠端模型讀 `litellm.max_parallel_requests`，不填或讀不到時 16；不限速模型不限 | 這個模型同時處理的請求上限，不分長短請求；所有模型合計最多 256 個（見 §3） |
 | 內建 AI 助手 | 每個登入帳號 30 則訊息／60 秒 | `/ai/assistant/chat` 使用 `ai-assistant` scope；一則訊息可能呼叫模型好幾次（讀說明、回答、檢查回答），只算一次 |
 | AI PVE 助手 | chat route 沒有另外設定 RPM dependency | 不表示無限容量；仍受登入權限、System AI transport 與上游限制，不能套用公開 API 的帳號額度 |
 
@@ -412,7 +437,8 @@ print(payload["choices"][0]["message"])
 公平排隊的規則：
 
 - 每個模型每隔 `60 ÷ (模型容量 × 0.9)` 秒放行一個請求，而且處理中的請求不超過處理席位；席位滿時
-  照輪次等到有人完成。佇列依使用者輪流：每個人的**第一個**請求，
+  照輪次等到有人完成。不限速模型（`litellm.rpm: false`）不看間隔與席位，只有所有模型合計處理中達
+  256 個時才排隊。佇列依使用者輪流：每個人的**第一個**請求，
   都排在任何人的**第二個**請求之前；同一個人的請求依送出順序處理。
 - 每個模型最多排「每分鐘放行數 × 110 ÷ 60」個（110 秒內放得完的量，留 10 秒給後到的人依輪流規則插隊）。佇列滿時，如果新請求的使用者在
   這個模型排的數量比「排最多的人」少，就把那個人**最新**的一個請求讓出來（回 503），新請求進入；
