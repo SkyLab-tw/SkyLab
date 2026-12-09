@@ -184,8 +184,9 @@ embedding 模型要設 `"mode": "embedding"`（見 `models.json.example`）。
 `litellm.rpm` 是**模型容量**：整個模型每分鐘能處理的請求數，所有使用者共用，必須用 benchmark
 實測後填入；範例中的 `10` 只是佔位值。它**不是**使用者額度，每個人的上限在後台設定（見 §6
 「額度與排隊如何判讀」）。後端每 60 秒用 `LITELLM_RUNTIME_API_KEY` 向 LiteLLM 讀一次各模型容量，
-沒有設定這把 key、或某個模型沒設 `litellm.rpm` 時，容量一律當成 `AI_API_FALLBACK_MODEL_RPM`
-（預設 30）。修改後用 `--start` 重新部署才會生效。
+`litellm.rpm` 沒填時產生器預設 10；填 `false` 代表不限制：產生器不把 `rpm` 寫進 LiteLLM 設定，
+LiteLLM 對這個模型不限速。沒有設定這把 key、或模型的 `litellm.rpm` 為 `false` 時，後端為了防護，
+容量一律當成 `AI_API_FALLBACK_MODEL_RPM`（預設 30）。修改後用 `--start` 重新部署才會生效。
 
 `litellm.max_parallel_requests` 是**處理席位**：這個模型同時最多處理幾個請求。本機模型不填時等於
 `max_num_seqs`；遠端模型要自行填上遠端 vLLM 的 `max_num_seqs`，沒填時後端用 16。生成可能長達
@@ -394,7 +395,7 @@ print(payload["choices"][0]["message"])
 | 模型清單 | 每個核准申請 30 次／60 秒 | `/models` 獨立額度，不消耗生成額度 |
 | 額度狀態 | 不消耗生成額度 | `/rate-limit/status` 回報帳號額度、各模型每人上限與同時進行數；`disabled=true` 或 `error` 需分別判讀 |
 | 公平排隊 | 每個模型一個佇列，依模型容量的 90% 放行 | 見下方說明；管理員不受額度限制，但同樣要排隊 |
-| 模型容量 | `models.json` 的 `litellm.rpm`；讀不到時 30 | 整個模型每分鐘能處理的請求數，必須用 benchmark 測定，不是使用者額度（見 §3） |
+| 模型容量 | `models.json` 的 `litellm.rpm`；讀不到或為 `false` 時 30 | 整個模型每分鐘能處理的請求數，必須用 benchmark 測定，不是使用者額度（見 §3） |
 | 處理席位 | 本機模型為 `max_num_seqs`；遠端模型讀 `litellm.max_parallel_requests`，讀不到時 16 | 這個模型同時處理的請求上限，不分長短請求；所有模型合計最多 256 個（見 §3） |
 | 內建 AI 助手 | 每個登入帳號 30 則訊息／60 秒 | `/ai/assistant/chat` 使用 `ai-assistant` scope；一則訊息可能呼叫模型好幾次（讀說明、回答、檢查回答），只算一次 |
 | AI PVE 助手 | chat route 沒有另外設定 RPM dependency | 不表示無限容量；仍受登入權限、System AI transport 與上游限制，不能套用公開 API 的帳號額度 |

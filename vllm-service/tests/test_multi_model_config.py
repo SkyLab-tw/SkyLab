@@ -205,6 +205,49 @@ def test_litellm_generator_sets_parallel_limit_and_long_timeout(tmp_path: Path) 
     assert all(p["timeout"] == 1860 and p["rpm"] == 10 for p in params.values())
 
 
+def test_litellm_generator_omits_rpm_when_false(tmp_path: Path) -> None:
+    """rpm 填 false 代表不限制，不送給 LiteLLM；沒填仍預設 10。"""
+    models_path = tmp_path / "models.json"
+    output_path = tmp_path / "config.yaml"
+    models_path.write_text(
+        json.dumps(
+            [
+                {"alias": "unlimited", "served_model_name": "a", "model_name": "a", "api_port": 8103, "litellm": {"rpm": False}},
+                {"alias": "default", "served_model_name": "b", "model_name": "b", "api_port": 8104},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    generator = Path(__file__).resolve().parents[1] / "tools" / "generate_litellm_config.py"
+    template = Path(__file__).resolve().parents[1] / "litellm" / "config.template.yaml"
+    subprocess.run(
+        [sys.executable, str(generator), "--models", str(models_path), "--template", str(template), "--output", str(output_path)],
+        check=True,
+    )
+    params = {
+        entry["model_name"]: entry["litellm_params"]
+        for entry in yaml.safe_load(output_path.read_text(encoding="utf-8"))["model_list"]
+    }
+    assert "rpm" not in params["unlimited"]
+    assert params["default"]["rpm"] == 10
+
+
+@pytest.mark.parametrize("rpm", [True, 0, "10"])
+def test_litellm_generator_rejects_bad_rpm(tmp_path: Path, rpm: object) -> None:
+    models_path = tmp_path / "models.json"
+    models_path.write_text(
+        json.dumps([{"alias": "one", "served_model_name": "one", "model_name": "one", "api_port": 8103, "litellm": {"rpm": rpm}}]),
+        encoding="utf-8",
+    )
+    generator = Path(__file__).resolve().parents[1] / "tools" / "generate_litellm_config.py"
+    result = subprocess.run(
+        [sys.executable, str(generator), "--models", str(models_path), "--output", str(tmp_path / "out.yaml")],
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "litellm.rpm" in result.stderr.decode("utf-8")
+
+
 def test_litellm_generator_rejects_bad_parallel_limit(tmp_path: Path) -> None:
     models_path = tmp_path / "models.json"
     models_path.write_text(
