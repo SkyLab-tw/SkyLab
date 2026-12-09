@@ -716,7 +716,10 @@ async def test_overloaded_retry_after_with_limited_and_unlimited_waiting() -> No
         for i in range(3)
     ]
     await vt.advance(0)
-    assert {model for model, state in queue._models.items() if state.waiters} == {"A", "F"}
+    assert {model for model, state in queue._models.items() if state.waiters} == {
+        "A",
+        "F",
+    }
     retry_after = queue._overloaded_retry_after()
     assert isinstance(retry_after, int) and 1 <= retry_after <= 120
     for task in tasks:

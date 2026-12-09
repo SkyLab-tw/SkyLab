@@ -55,7 +55,11 @@ MODEL_INFO_SAMPLE = {
         {
             "model_name": "free",
             "litellm_params": {"model": "hosted_vllm/free"},
-            "model_info": {"id": "dep-f", "mode": "embedding", "campus_unlimited": True},
+            "model_info": {
+                "id": "dep-f",
+                "mode": "embedding",
+                "campus_unlimited": True,
+            },
         },
     ]
 }
@@ -158,9 +162,20 @@ def test_invalid_value_without_marker_is_not_unlimited(value: object) -> None:
 def test_marker_must_be_true_and_any_unlimited_deployment_wins() -> None:
     payload = {
         "data": [
-            {"model_name": "m", "litellm_params": {"rpm": 40, "max_parallel_requests": 8}},
-            {"model_name": "m", "litellm_params": {}, "model_info": {"campus_unlimited": True}},
-            {"model_name": "s", "litellm_params": {"rpm": 40}, "model_info": {"campus_unlimited": "true"}},
+            {
+                "model_name": "m",
+                "litellm_params": {"rpm": 40, "max_parallel_requests": 8},
+            },
+            {
+                "model_name": "m",
+                "litellm_params": {},
+                "model_info": {"campus_unlimited": True},
+            },
+            {
+                "model_name": "s",
+                "litellm_params": {"rpm": 40},
+                "model_info": {"campus_unlimited": "true"},
+            },
             {"model_name": "x", "litellm_params": {"rpm": 40}},
             {"model_name": "x", "litellm_params": {}},
         ]

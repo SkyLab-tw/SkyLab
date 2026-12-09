@@ -33,7 +33,9 @@ def clean_limits(db: Session) -> Generator[None, None, None]:
 def capacities(monkeypatch: pytest.MonkeyPatch) -> dict[str, int | None]:
     """gemma 沒設 rpm（容量走後備值 20），free 是 rpm: false 的不限速模型。"""
     table: dict[str, int | None] = {"fable-a": 60, "Fable-B": 30, "free": None}
-    monkeypatch.setattr(model_capacity, "aliases", ["fable-a", "Fable-B", "gemma", "free"])
+    monkeypatch.setattr(
+        model_capacity, "aliases", ["fable-a", "Fable-B", "gemma", "free"]
+    )
     monkeypatch.setattr(model_capacity, "capacities", table)
     monkeypatch.setattr(capacity_module, "FALLBACK_RPM", 20)
     return table
@@ -293,12 +295,17 @@ def test_user_ai_max_in_progress_override_set_clear_and_validate(
 ) -> None:
     user = create_random_user(db)
     url = f"{USERS}/{user.id}"
-    assert client.get(url, headers=superuser_token_headers).json()[
-        "ai_max_in_progress_override"
-    ] is None
+    assert (
+        client.get(url, headers=superuser_token_headers).json()[
+            "ai_max_in_progress_override"
+        ]
+        is None
+    )
     for value in (10, 0):
         response = client.patch(
-            url, headers=superuser_token_headers, json={"ai_max_in_progress_override": value}
+            url,
+            headers=superuser_token_headers,
+            json={"ai_max_in_progress_override": value},
         )
         assert response.status_code == 200
         assert response.json()["ai_max_in_progress_override"] == value
@@ -315,7 +322,9 @@ def test_user_ai_max_in_progress_override_set_clear_and_validate(
     assert cleared.json()["ai_max_in_progress_override"] is None
     assert (
         client.patch(
-            url, headers=superuser_token_headers, json={"ai_max_in_progress_override": -1}
+            url,
+            headers=superuser_token_headers,
+            json={"ai_max_in_progress_override": -1},
         ).status_code
         == 422
     )
