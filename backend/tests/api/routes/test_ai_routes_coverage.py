@@ -26,7 +26,11 @@ from app.api.routes import ai_template_recommendation as template_route
 
 _USER = SimpleNamespace(id=uuid.uuid4(), email="user@example.com")
 _AI_USER = SimpleNamespace(
-    id=uuid.uuid4(), email="student@example.com", role="student", ai_rpm_override=7
+    id=uuid.uuid4(),
+    email="student@example.com",
+    role="student",
+    ai_rpm_override=7,
+    ai_max_in_progress_override=None,
 )
 
 
@@ -255,7 +259,7 @@ async def test_proxy_relay_returns_payload_error_before_relaying(
     monkeypatch: pytest.MonkeyPatch, no_quota_settings_db: None
 ) -> None:
     relay = AsyncMock()
-    monkeypatch.setattr(proxy_route, "_consume_window", AsyncMock())
+    monkeypatch.setattr(proxy_route, "_consume_points", AsyncMock())
     monkeypatch.setattr(proxy_route.relay_service, "relay_generation", relay)
 
     response = await proxy_route._relay_generation(
@@ -272,7 +276,7 @@ async def test_proxy_relay_returns_model_error_before_relaying(
     monkeypatch: pytest.MonkeyPatch, no_quota_settings_db: None
 ) -> None:
     relay = AsyncMock()
-    monkeypatch.setattr(proxy_route, "_consume_window", AsyncMock())
+    monkeypatch.setattr(proxy_route, "_consume_points", AsyncMock())
     monkeypatch.setattr(proxy_route.relay_service, "relay_generation", relay)
 
     response = await proxy_route._relay_generation(
@@ -331,7 +335,7 @@ async def test_proxy_rate_limit_status_when_peek_fails(
 ) -> None:
     monkeypatch.setattr(proxy_route, "get_redis", AsyncMock(return_value=object()))
     monkeypatch.setattr(
-        proxy_route, "peek_rate_limit_by_key", AsyncMock(return_value=None)
+        proxy_route, "peek_weighted_rate_limit_by_key", AsyncMock(return_value=None)
     )
 
     status = await proxy_route.get_rate_limit_status(

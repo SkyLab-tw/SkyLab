@@ -13,7 +13,6 @@ Redis = redis_asyncio.Redis
 
 from app.infrastructure.redis.rate_limiter import (
     AI_PROXY_SCOPE,
-    ai_account_rate_limit_key,
     ai_points_rate_limit_key,
     check_rate_limit_by_key,
     check_weighted_rate_limit_by_key,
@@ -22,10 +21,10 @@ from app.infrastructure.redis.rate_limiter import (
 
 
 async def check_account_window(redis, user_id, limit=20, window_seconds=60):
-    """AI API 帳號總額度的滑動視窗（ai_proxy 路由的第 1 步）。"""
+    """通用滑動視窗；key 沿用舊版 AI 帳號次數視窗的格式（ai-quota:user:{id}）。"""
     return await check_rate_limit_by_key(
         redis,
-        key=ai_account_rate_limit_key(user_id),
+        key=f"ai-quota:user:{user_id}",
         limit=limit,
         window_seconds=window_seconds,
         scope=AI_PROXY_SCOPE,

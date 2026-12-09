@@ -123,19 +123,9 @@ return {allowed, total}
 def ai_points_rate_limit_key(user_id: str) -> str:
     """AI API 帳號扣點視窗：同帳號所有金鑰、所有模型共用，輪替金鑰不重置。
 
-    與舊的次數視窗（``ai_account_rate_limit_key``）分開，滾動部署或回滾時新舊計數互不干擾。
+    與舊版的次數視窗（``ai-quota:user:{id}``）分開，滾動部署或回滾時新舊計數互不干擾。
     """
     return f"ai-quota:pts:{user_id}"
-
-
-def ai_account_rate_limit_key(user_id: str) -> str:
-    """AI API 帳號總額度：同帳號所有金鑰共用，輪替金鑰不重置。"""
-    return f"ai-quota:user:{user_id}"
-
-
-def ai_model_rate_limit_key(user_id: str, model: str) -> str:
-    """AI API 模型每人上限：每個公開 alias（小寫）各自一個桶。"""
-    return f"ai-quota:user:{user_id}:model:{model.strip().lower()}"
 
 
 def _require_redis_or_fail_closed(scope: str) -> None:

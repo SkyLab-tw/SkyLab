@@ -77,16 +77,19 @@ class UsageRecordsPublic(BaseModel):
 
 # ===== 速率限制 =====
 class ModelLimitStatus(BaseModel):
-    """一個有設定每人上限的模型；limit 為 0 表示這個模型已下線。"""
+    """一個模型的每人每分鐘次數；limit 為 0 表示已下線、None 表示不限。
+
+    current／remaining 是由帳號已用點數換算的次數；帳號無限或模型不限時 remaining 為 None。
+    """
 
     model: str
-    limit: int
+    limit: int | None
     current: int
-    remaining: int
+    remaining: int | None
 
 
 class RateLimitStatusResponse(BaseModel):
-    """帳號額度狀態（同帳號所有金鑰共用）；管理員不受額度限制，額度欄位為 None。"""
+    """帳號額度狀態（同帳號所有金鑰共用）；額度無限（含管理員）時額度欄位為 None。"""
 
     limit_per_minute: int | None
     current_usage: int

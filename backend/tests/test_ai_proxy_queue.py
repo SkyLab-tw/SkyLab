@@ -297,8 +297,13 @@ async def test_account_quota_consumed_once_for_internal_retries(monkeypatch, run
             else httpx.Response(200, request=req, json={"model": "A"})
         )
 
-    monkeypatch.setattr(ai_proxy, "_consume_window", limiter)
-    student = SimpleNamespace(id="user", role="student", ai_rpm_override=None)
+    monkeypatch.setattr(ai_proxy, "_consume_points", limiter)
+    student = SimpleNamespace(
+        id="user",
+        role="student",
+        ai_rpm_override=None,
+        ai_max_in_progress_override=None,
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
         req, _ = request(payload={"model": "A", "messages": []})
@@ -330,7 +335,7 @@ async def test_in_progress_slot_is_held_until_the_relay_finishes(
     monkeypatch.setattr(
         ai_proxy.quota_service.ai_model_limits_cache, "get", no_settings
     )
-    monkeypatch.setattr(ai_proxy, "_consume_window", allow)
+    monkeypatch.setattr(ai_proxy, "_consume_points", allow)
     monkeypatch.setattr(relay, "in_progress", relay.InProgressCounter())
 
     class SSE(httpx.AsyncByteStream):
@@ -349,7 +354,12 @@ async def test_in_progress_slot_is_held_until_the_relay_finishes(
             )
         return httpx.Response(200, request=req, json={"model": "A"})
 
-    student = SimpleNamespace(id="user", role="student", ai_rpm_override=None)
+    student = SimpleNamespace(
+        id="user",
+        role="student",
+        ai_rpm_override=None,
+        ai_max_in_progress_override=None,
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
         req, _ = request(

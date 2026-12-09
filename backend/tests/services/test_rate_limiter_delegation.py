@@ -39,7 +39,7 @@ class _FakeRedis:
 
 
 async def _check(redis, key: str, limit: int = 20):
-    """AI API 帳號／模型額度在 ai_proxy 路由的呼叫方式。"""
+    """通用滑動視窗以 AI proxy scope 呼叫（舊版 AI 次數視窗的 key 格式）。"""
     return await rate_limiter.check_rate_limit_by_key(
         redis,
         key=key,
@@ -49,20 +49,10 @@ async def _check(redis, key: str, limit: int = 20):
     )
 
 
-def test_ai_quota_keys_are_per_account_and_model() -> None:
-    assert rate_limiter.ai_account_rate_limit_key("u1") == "ai-quota:user:u1"
-    assert (
-        rate_limiter.ai_model_rate_limit_key("u1", " Fable-A ")
-        == "ai-quota:user:u1:model:fable-a"
-    )
-
-
 async def test_ai_account_limit_uses_generic_key_limiter() -> None:
     redis = _FakeRedis()
 
-    allowed, info = await _check(
-        redis, rate_limiter.ai_account_rate_limit_key("user-1"), limit=2
-    )
+    allowed, info = await _check(redis, "ai-quota:user:user-1", limit=2)
 
     assert allowed is True
     assert info["current"] == 1
@@ -72,7 +62,7 @@ async def test_ai_account_limit_uses_generic_key_limiter() -> None:
 
 async def test_ai_account_limit_blocks_and_peek_does_not_consume() -> None:
     redis = _FakeRedis()
-    key = rate_limiter.ai_account_rate_limit_key("user-2")
+    key = "ai-quota:user:user-2"
     for _ in range(2):
         await _check(redis, key, limit=2)
 
@@ -89,16 +79,14 @@ async def test_ai_account_limit_blocks_and_peek_does_not_consume() -> None:
 
 async def test_ai_account_and_model_buckets_are_independent() -> None:
     redis = _FakeRedis()
-    account_a = rate_limiter.ai_account_rate_limit_key("user-a")
+    account_a = "ai-quota:user:user-a"
     for _ in range(2):
         await _check(redis, account_a, limit=2)
 
     blocked_a, _ = await _check(redis, account_a, limit=2)
-    allowed_b, info_b = await _check(
-        redis, rate_limiter.ai_account_rate_limit_key("user-b"), limit=2
-    )
+    allowed_b, info_b = await _check(redis, "ai-quota:user:user-b", limit=2)
     allowed_model, _ = await _check(
-        redis, rate_limiter.ai_model_rate_limit_key("user-a", "fable-a"), limit=2
+        redis, "ai-quota:user:user-a:model:fable-a", limit=2
     )
 
     assert blocked_a is False
@@ -120,7 +108,7 @@ async def test_ai_quota_fails_closed_without_redis_outside_local(
     monkeypatch.setattr(rate_limiter, "redis_failures_are_fatal", lambda: True)
 
     with pytest.raises(AppError) as excinfo:
-        await _check(None, rate_limiter.ai_account_rate_limit_key("user-3"))
+        await _check(None, "ai-quota:user:user-3")
     assert excinfo.value.status_code == 503
 
 
@@ -129,7 +117,7 @@ async def test_ai_quota_fails_open_without_redis_in_local(
 ) -> None:
     monkeypatch.setattr(rate_limiter, "redis_failures_are_fatal", lambda: False)
 
-    allowed, info = await _check(None, rate_limiter.ai_account_rate_limit_key("user-4"))
+    allowed, info = await _check(None, "ai-quota:user:user-4")
 
     assert allowed is True
     assert info["disabled"] is True
