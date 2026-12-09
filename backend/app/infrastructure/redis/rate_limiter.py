@@ -66,6 +66,68 @@ return redis.call('ZCARD', KEYS[1])
 """
 
 
+# 加權滑動視窗（AI API 扣點）：ZSET 成員為 ``{cost}:{now_ms}:{uuid}``、score 為毫秒時間戳，
+# 另存總和 ``{key}:sum``。過期成員從字串解析 cost 逐筆扣掉，只處理過期的，不必每次掃整個視窗；
+# 總和遺失（例如被淘汰）時以視窗內成員重算。peek（cost=0）也會清過期並寫回總和，
+# 否則被它移除的成員不會再從總和扣掉。
+_WEIGHTED_WINDOW_SCRIPT = """
+local key = KEYS[1]
+local sum_key = KEYS[2]
+local now_ms = tonumber(ARGV[1])
+local window_start_ms = tonumber(ARGV[2])
+local budget = tonumber(ARGV[3])
+local cost = tonumber(ARGV[4])
+local ttl = tonumber(ARGV[5])
+local member = ARGV[6]
+
+local function cost_of(m)
+    return tonumber(string.match(m, '^(%d+):')) or 0
+end
+
+local raw = redis.call('GET', sum_key)
+local total = 0
+if raw then
+    total = tonumber(raw) or 0
+    for _, m in ipairs(redis.call('ZRANGEBYSCORE', key, '-inf', window_start_ms)) do
+        total = total - cost_of(m)
+    end
+end
+redis.call('ZREMRANGEBYSCORE', key, '-inf', window_start_ms)
+if redis.call('ZCARD', key) == 0 then
+    total = 0
+elseif not raw then
+    for _, m in ipairs(redis.call('ZRANGE', key, 0, -1)) do
+        total = total + cost_of(m)
+    end
+end
+if total < 0 then
+    total = 0
+end
+
+local allowed = 0
+if cost > 0 and total + cost <= budget then
+    redis.call('ZADD', key, now_ms, member)
+    total = total + cost
+    allowed = 1
+end
+if redis.call('EXISTS', key) == 1 then
+    redis.call('SET', sum_key, total, 'EX', ttl)
+    redis.call('EXPIRE', key, ttl)
+else
+    redis.call('DEL', sum_key)
+end
+return {allowed, total}
+"""
+
+
+def ai_points_rate_limit_key(user_id: str) -> str:
+    """AI API 帳號扣點視窗：同帳號所有金鑰、所有模型共用，輪替金鑰不重置。
+
+    與舊的次數視窗（``ai_account_rate_limit_key``）分開，滾動部署或回滾時新舊計數互不干擾。
+    """
+    return f"ai-quota:pts:{user_id}"
+
+
 def ai_account_rate_limit_key(user_id: str) -> str:
     """AI API 帳號總額度：同帳號所有金鑰共用，輪替金鑰不重置。"""
     return f"ai-quota:user:{user_id}"
@@ -201,4 +263,103 @@ async def peek_rate_limit_by_key(
         )
     except Exception as exc:
         logger.error("Redis rate limit peek failed for key=%s: %s.", key, exc)
+        return None
+
+
+async def check_weighted_rate_limit_by_key(
+    redis: Redis | None,
+    *,
+    key: str,
+    budget: int,
+    cost: int,
+    window_seconds: int,
+    scope: str = "",
+) -> tuple[bool, dict[str, Any]]:
+    """加權滑動視窗：視窗內已扣的點數加上 ``cost`` 不超過 ``budget`` 才放行並扣點。
+
+    ``budget``、``cost`` 為正整數（呼叫端自訂單位，例如千分之一點）；扣點為 0 或不限額度時
+    呼叫端不應呼叫本函式。Redis 不可用時的政策與 :func:`check_rate_limit_by_key` 相同。
+    回傳的 ``limit``、``current``、``remaining`` 都是點數。
+    """
+    now_ms = int(time.time() * 1000)
+    reset_at = _reset_at(now_ms, window_seconds)
+
+    if redis is None:
+        _require_redis_or_fail_closed(scope)
+        return True, _bypass_info(
+            limit=budget,
+            window_seconds=window_seconds,
+            reset_at=reset_at,
+            disabled=True,
+        )
+
+    redis_key = f"{_KEY_PREFIX}{key}"
+    try:
+        result = await redis.eval(
+            _WEIGHTED_WINDOW_SCRIPT,
+            2,
+            redis_key,
+            f"{redis_key}:sum",
+            now_ms,
+            now_ms - window_seconds * 1000,
+            budget,
+            cost,
+            window_seconds * 2,
+            f"{cost}:{now_ms}:{uuid.uuid4().hex}",
+        )
+        allowed, total = result[0] == 1, int(result[1])
+        if not allowed:
+            logger.warning(
+                "Weighted rate limit exceeded for key=%s: %d+%d/%d in %ds",
+                key,
+                total,
+                cost,
+                budget,
+                window_seconds,
+            )
+        return allowed, {
+            "limit": budget,
+            "current": total,
+            "remaining": max(0, budget - total),
+            "reset_at": reset_at,
+            "window_seconds": window_seconds,
+        }
+    except Exception as exc:
+        logger.error("Redis weighted rate limit failed for key=%s: %s.", key, exc)
+        _require_redis_or_fail_closed(scope)
+        return True, _bypass_info(
+            limit=budget,
+            window_seconds=window_seconds,
+            reset_at=reset_at,
+            error=str(exc),
+        )
+
+
+async def peek_weighted_rate_limit_by_key(
+    redis: Redis | None,
+    *,
+    key: str,
+    window_seconds: int,
+) -> int | None:
+    """加權視窗目前已扣的點數，不扣點；Redis 不可用回 None。"""
+    if redis is None:
+        return None
+    now_ms = int(time.time() * 1000)
+    redis_key = f"{_KEY_PREFIX}{key}"
+    try:
+        result = await redis.eval(
+            _WEIGHTED_WINDOW_SCRIPT,
+            2,
+            redis_key,
+            f"{redis_key}:sum",
+            now_ms,
+            now_ms - window_seconds * 1000,
+            0,
+            0,
+            window_seconds * 2,
+            "",
+        )
+        return int(result[1])
+    except Exception as exc:
+        logger.error("Redis weighted rate limit peek failed for key=%s: %s.", key, exc)
         return None

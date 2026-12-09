@@ -133,3 +133,59 @@ async def test_ai_quota_fails_open_without_redis_in_local(
 
     assert allowed is True
     assert info["disabled"] is True
+
+
+async def _weighted(redis):
+    return await rate_limiter.check_weighted_rate_limit_by_key(
+        redis,
+        key=rate_limiter.ai_points_rate_limit_key("user-5"),
+        budget=20_000,
+        cost=1000,
+        window_seconds=60,
+        scope=rate_limiter.AI_PROXY_SCOPE,
+    )
+
+
+def test_ai_points_key_is_separate_from_count_key() -> None:
+    assert rate_limiter.ai_points_rate_limit_key("u1") == "ai-quota:pts:u1"
+
+
+async def test_weighted_limit_fails_closed_without_redis_outside_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(rate_limiter, "redis_failures_are_fatal", lambda: True)
+
+    with pytest.raises(AppError) as excinfo:
+        await _weighted(None)
+    assert excinfo.value.status_code == 503
+
+
+async def test_weighted_limit_fails_closed_when_redis_breaks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Broken:
+        async def eval(self, *_args):
+            raise ConnectionError("down")
+
+    monkeypatch.setattr(rate_limiter, "redis_failures_are_fatal", lambda: True)
+    with pytest.raises(AppError) as excinfo:
+        await _weighted(_Broken())
+    assert excinfo.value.status_code == 503
+    assert (
+        await rate_limiter.peek_weighted_rate_limit_by_key(
+            _Broken(), key="ai-quota:pts:x", window_seconds=60
+        )
+        is None
+    )
+
+
+async def test_weighted_limit_fails_open_without_redis_in_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(rate_limiter, "redis_failures_are_fatal", lambda: False)
+
+    allowed, info = await _weighted(None)
+
+    assert allowed is True
+    assert info["disabled"] is True
+    assert info["limit"] == 20_000
