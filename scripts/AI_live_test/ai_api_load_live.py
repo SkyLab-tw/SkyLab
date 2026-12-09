@@ -15,12 +15,15 @@ file):
     python scripts/AI_live_test/ai_api_load_live.py --requests 100 --concurrency 10
 
 Capacity scenarios send to one model; each key (one student account) carries at
-most 3 requests at once:
+most the account's ``max_in_progress`` requests at once, read from
+``/rate-limit/status`` before anything is sent.  The keys must belong to
+different non-admin accounts; every key is checked before and after a scenario.
+With model capacity C the queue holds floor(1.8 * C) requests (C = 10 -> 18):
 
-    python scripts/AI_live_test/ai_api_load_live.py --scenario burst --model M --total 100 --keys 34
+    python scripts/AI_live_test/ai_api_load_live.py --scenario burst --model M --total 18 --keys 10
     python scripts/AI_live_test/ai_api_load_live.py --scenario fairness --model M --keys 10
-    python scripts/AI_live_test/ai_api_load_live.py --scenario overflow --model M --total 118 --keys 40
-    python scripts/AI_live_test/ai_api_load_live.py --scenario retry-storm --model M --duration 60
+    python scripts/AI_live_test/ai_api_load_live.py --scenario overflow --model M --total 28 --keys 10
+    python scripts/AI_live_test/ai_api_load_live.py --scenario retry-storm --model M --duration 180
 
 The report is always written to ``test-results/ai-api-load/latest.json`` by
 default.  Secrets are never printed or written to the report.
@@ -57,8 +60,13 @@ CCAI_KEY_NAME_RE = re.compile(r"^CCAI_API_KEY_(\d+)$")
 CCAI_KEY_VALUE_RE = re.compile(r"^ccai_[A-Za-z0-9_-]+$")
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SCENARIOS = ("default", "burst", "fairness", "overflow", "retry-storm")
-# 學生預設的同時進行數：一把 key（一個帳號）同時最多 3 個
-MAX_PER_KEY = 3
+# fairness 情境 key 01 同時送的數量
+FAIRNESS_FIRST_KEY = 3
+# 後台同時進行數的上限（quota_config.ai_max_in_progress ≤ 50）
+MAX_IN_PROGRESS_CAP = 50
+# 壓測後等待每把 key 的同時進行數歸 0
+POSTFLIGHT_WAIT_SECONDS = 5.0
+POSTFLIGHT_POLL_SECONDS = 0.5
 RETRY_STATUSES = frozenset({429, 503})
 
 
@@ -713,6 +721,129 @@ async def preflight_models(
     return expected
 
 
+async def fetch_status(
+    client: httpx.AsyncClient,
+    proxy_url: str,
+    credential: Credential,
+) -> dict[str, Any]:
+    """帳號額度狀態（不消耗額度）；只保留報告要用的欄位。"""
+    label = f"key {credential.index:02d} rate-limit status"
+    try:
+        response = await client.get(
+            f"{proxy_url}/rate-limit/status",
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Bearer {credential.value}",
+            },
+        )
+    except httpx.HTTPError as exc:
+        raise RemoteAPIError(f"{label} failed: {type(exc).__name__}") from exc
+    if response.status_code != 200:
+        raise RemoteAPIError(f"{label} returned HTTP {response.status_code}")
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise RemoteAPIError(f"{label} returned invalid JSON") from exc
+    if not isinstance(body, dict):
+        raise RemoteAPIError(f"{label} returned invalid JSON")
+    limits = body.get("model_limits")
+    return {
+        "source": body.get("source"),
+        "limit_per_minute": body.get("limit_per_minute"),
+        "current_usage": body.get("current_usage"),
+        "remaining": body.get("remaining"),
+        "max_in_progress": body.get("max_in_progress"),
+        "in_progress": body.get("in_progress"),
+        "disabled": body.get("disabled"),
+        "error": body.get("error"),
+        "model_limits": {
+            item["model"]: item.get("limit")
+            for item in limits
+            if isinstance(item, dict) and isinstance(item.get("model"), str)
+        }
+        if isinstance(limits, list)
+        else {},
+    }
+
+
+async def preflight_status(
+    client: httpx.AsyncClient,
+    proxy_url: str,
+    credentials: Sequence[Credential],
+) -> dict[int, dict[str, Any]]:
+    """B-L1 前半：每把 key 都是一般帳號、額度功能有作用、沒有進行中的請求。"""
+    statuses: dict[int, dict[str, Any]] = {}
+    for credential in credentials:
+        status = await fetch_status(client, proxy_url, credential)
+        label = f"key {credential.index:02d}"
+        if status["disabled"] or status["error"]:
+            raise RemoteAPIError(f"{label}: rate limiting is unavailable")
+        if status["source"] == "admin":
+            raise RemoteAPIError(
+                f"{label} belongs to an admin account; admin keys bypass account limits"
+            )
+        if not isinstance(status["max_in_progress"], int) or not isinstance(
+            status["remaining"], int
+        ):
+            raise RemoteAPIError(f"{label}: status is missing account limits")
+        if status["in_progress"] != 0:
+            raise RemoteAPIError(
+                f"{label} already has {status['in_progress']} request(s) in progress"
+            )
+        statuses[credential.index] = status
+    return statuses
+
+
+def check_planned_load(
+    statuses: Mapping[int, Mapping[str, Any]],
+    model: str,
+    planned: Mapping[int, int],
+) -> None:
+    """B-L1 後半：每把 key 要送的數量不超過剩餘額度與模型每人上限。"""
+    for index, count in sorted(planned.items()):
+        status = statuses[index]
+        label = f"key {index:02d}"
+        if status["max_in_progress"] < count:
+            raise RemoteAPIError(
+                f"{label} allows {status['max_in_progress']} in progress, "
+                f"scenario needs {count}"
+            )
+        if status["remaining"] < count:
+            raise RemoteAPIError(
+                f"{label} has {status['remaining']} request(s) left this minute, "
+                f"scenario needs {count}"
+            )
+        model_limit = status["model_limits"].get(model)
+        if model_limit == 0:
+            raise RemoteAPIError(f"{label}: model is offline for this account: {model}")
+        if model_limit is not None and model_limit < count:
+            raise RemoteAPIError(
+                f"{label}: per-user model limit {model_limit} < scenario needs {count}"
+            )
+
+
+async def postflight_status(
+    client: httpx.AsyncClient,
+    proxy_url: str,
+    credentials: Sequence[Credential],
+) -> tuple[dict[int, dict[str, Any]], list[int]]:
+    """B-L3：所有請求結束後，每把 key 的同時進行數要歸 0（最多等 5 秒）。"""
+    deadline = time.perf_counter() + POSTFLIGHT_WAIT_SECONDS
+    while True:
+        statuses = {
+            credential.index: await fetch_status(client, proxy_url, credential)
+            for credential in credentials
+        }
+        leaked = [index for index, s in statuses.items() if s["in_progress"] != 0]
+        if not leaked or time.perf_counter() >= deadline:
+            return statuses, leaked
+        await asyncio.sleep(POSTFLIGHT_POLL_SECONDS)
+
+
+def _status_report(statuses: Mapping[int, Mapping[str, Any]]) -> dict[str, Any]:
+    return {f"{index:02d}": dict(status) for index, status in sorted(statuses.items())}
+
+
 def choose_models(
     available: Sequence[str], requested: Sequence[str]
 ) -> tuple[str, ...]:
@@ -761,20 +892,25 @@ def scenario_cases(
     *,
     total: int,
     stream: bool,
+    per_key: int = 3,
 ) -> tuple[LoadCase, ...]:
-    """burst／overflow：total 個平均分到各 key；fairness：key 01 送 3 個、其餘各 1 個。"""
+    """burst／overflow：total 個平均分到各 key；fairness：key 01 送 3 個、其餘各 1 個。
+
+    per_key 是帳號的同時進行上限（壓測前從 status 讀到的 max_in_progress）。
+    """
     if scenario == "fairness":
-        counts = [MAX_PER_KEY] + [1] * (len(credentials) - 1)
+        counts = [FAIRNESS_FIRST_KEY] + [1] * (len(credentials) - 1)
     elif scenario in {"burst", "overflow"}:
         base, extra = divmod(total, len(credentials))
         counts = [base + (index < extra) for index in range(len(credentials))]
     else:
         raise LoadConfigurationError(f"scenario has no fixed cases: {scenario}")
-    if max(counts) > MAX_PER_KEY:
+    if max(counts) > per_key:
         raise LoadConfigurationError(
             f"{scenario} would send {max(counts)} requests on one key; "
-            f"use at least {math.ceil(total / MAX_PER_KEY)} keys "
-            f"(each account allows {MAX_PER_KEY} at once)"
+            f"use at least {math.ceil(total / per_key)} keys "
+            f"(each account allows {per_key} at once) "
+            f"or raise the in-progress limit to {max(counts)}"
         )
     cases: list[LoadCase] = []
     for round_index in range(max(counts)):
@@ -828,8 +964,9 @@ async def run_retry_storm(
     secrets: Sequence[str],
     rows: list[RequestResult],
     prompt: str = DEFAULT_PROMPT,
+    per_key: int = 3,
 ) -> None:
-    """每把 key 3 個並行；被拒（429／503）就依 Retry-After（沒有則 1 秒）重送，到 duration 停止。"""
+    """每把 key per_key 個並行；被拒（429／503）就依 Retry-After（沒有則 1 秒）重送，到 duration 停止。"""
     started = time.perf_counter()
     deadline = started + duration
     sequence = itertools.count()
@@ -858,7 +995,7 @@ async def run_retry_storm(
     workers = [
         asyncio.create_task(worker(credential))
         for credential in credentials
-        for _ in range(MAX_PER_KEY)
+        for _ in range(per_key)
     ]
     try:
         await asyncio.gather(*workers)
@@ -1330,7 +1467,7 @@ def build_parser() -> argparse.ArgumentParser:
             "default：依 --requests／--arrival-rpm 固定到達（原行為）；"
             "burst／overflow：--total 個同時送、平均分到 --keys 把 key；"
             "fairness：key 01 送 3 個、其餘各 1 個；"
-            "retry-storm：每把 key 3 個並行，被拒依 Retry-After 重送，持續 --duration 秒。"
+            "retry-storm：每把 key 依帳號同時進行上限並行，被拒依 Retry-After 重送，持續 --duration 秒。"
             "非 default 情境只測 1 個模型（--model 指定一次）"
         ),
     )
@@ -1338,7 +1475,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--total",
         type=_positive_int,
         default=100,
-        help="burst／overflow 的總請求數，預設 100（每把 key 不可超過 3 個）",
+        help="burst／overflow 的總請求數，預設 100（每把 key 不可超過帳號的同時進行上限）",
     )
     parser.add_argument(
         "--keys",
@@ -1497,27 +1634,41 @@ async def run_scenario(
     credentials: Sequence[Credential],
     stream: bool,
 ) -> int:
-    """burst／fairness／overflow／retry-storm；排隊時間以後端指標與日誌為準。"""
+    """burst／fairness／overflow／retry-storm；排隊時間以後端指標與日誌為準。
+
+    閉環：壓測前檢查（B-L1）不過就一個生成請求都不送；壓測後檢查（B-L3）
+    每把 key 的同時進行數要歸 0。
+    """
     timeout = httpx.Timeout(args.timeout)
-    connections = len(credentials) * MAX_PER_KEY
+    # 每把 key 的同時數要等讀到 status 才知道，連線池先開到後台可設的上限
+    connections = len(credentials) * MAX_IN_PROGRESS_CAP
     limits = httpx.Limits(
         max_connections=connections, max_keepalive_connections=connections
     )
     secrets = tuple(credential.value for credential in credentials)
     started_at = datetime.now(timezone.utc)
     scenario: dict[str, Any] = {"name": args.scenario, "keys": len(credentials)}
+    leaked: list[int] = []
     async with httpx.AsyncClient(timeout=timeout, limits=limits) as client:
         available_models = await preflight_models(client, proxy_url, credentials)
         selected_models = choose_models(available_models, args.model)
         model = selected_models[0]
+        statuses = await preflight_status(client, proxy_url, credentials)
+        per_key = min(status["max_in_progress"] for status in statuses.values())
+        scenario["per_key"] = per_key
+        scenario["preflight"] = _status_report(statuses)
         interrupted = False
         if args.scenario == "retry-storm":
+            check_planned_load(statuses, model, dict.fromkeys(statuses, per_key))
             scenario["duration_seconds"] = args.duration
             cases: tuple[LoadCase, ...] = ()
             rows: list[RequestResult] = []
             print(
+                f"[PASS] preflight: {len(credentials)} keys, {per_key} in progress each"
+            )
+            print(
                 f"[PASS] scenario retry-storm: {len(credentials)} keys x "
-                f"{MAX_PER_KEY} for {args.duration:g}s"
+                f"{per_key} for {args.duration:g}s"
             )
             try:
                 await run_retry_storm(
@@ -1531,6 +1682,7 @@ async def run_scenario(
                     secrets=secrets,
                     rows=rows,
                     prompt=args.prompt,
+                    per_key=per_key,
                 )
             except asyncio.CancelledError:
                 interrupted = True
@@ -1539,7 +1691,18 @@ async def run_scenario(
             if args.scenario != "fairness":
                 scenario["total"] = args.total
             cases = scenario_cases(
-                args.scenario, model, credentials, total=args.total, stream=stream
+                args.scenario,
+                model,
+                credentials,
+                total=args.total,
+                stream=stream,
+                per_key=per_key,
+            )
+            check_planned_load(
+                statuses, model, Counter(case.credential.index for case in cases)
+            )
+            print(
+                f"[PASS] preflight: {len(credentials)} keys, {per_key} in progress each"
             )
             print(
                 f"[PASS] scenario {args.scenario}: {len(cases)} requests at once "
@@ -1562,6 +1725,10 @@ async def run_scenario(
                 row if row is not None else _not_sent(case, 0, 1.0)
                 for case, row in zip(cases, slots, strict=True)
             )
+        if not interrupted:
+            after, leaked = await postflight_status(client, proxy_url, credentials)
+            scenario["postflight"] = _status_report(after)
+            scenario["postflight_leaked_keys"] = [f"{index:02d}" for index in leaked]
     report = build_report(
         started_at=started_at,
         completed_at=datetime.now(timezone.utc),
@@ -1570,7 +1737,7 @@ async def run_scenario(
         selected_models=selected_models,
         credentials=credentials,
         requests_per_scenario=len(cases) or len(results),
-        concurrency=connections,
+        concurrency=len(credentials) * per_key,
         max_tokens=args.max_tokens,
         stream_modes=(stream,),
         results=results,
@@ -1590,6 +1757,14 @@ async def run_scenario(
     if interrupted:
         print("[ERROR] interrupted; partial results saved", file=sys.stderr)
         return 130
+    if leaked:
+        print(
+            "[FAIL] postflight: in-progress count did not return to 0 on key(s) "
+            + ", ".join(f"{index:02d}" for index in leaked),
+            file=sys.stderr,
+        )
+        return 1
+    print("[PASS] postflight: every key has 0 in progress")
     # overflow／retry-storm 本來就預期 429／503，只有連線層錯誤算失敗
     if args.scenario in {"overflow", "retry-storm"}:
         return 0 if summary["client_errors"] == 0 else 1

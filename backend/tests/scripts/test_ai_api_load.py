@@ -891,3 +891,197 @@ def test_scenario_cli_rejects_unsafe_combinations(tmp_path, argv, message) -> No
     args = ai_api_load.build_parser().parse_args(["--env-file", str(env_file), *argv])
     with pytest.raises(ai_api_load.LoadConfigurationError, match=re.escape(message)):
         asyncio.run(ai_api_load.async_main(args))
+
+
+def test_scenario_cases_follow_the_account_in_progress_limit() -> None:
+    cases = ai_api_load.scenario_cases(
+        "overflow", "model-a", _keys(10), total=118, stream=False, per_key=12
+    )
+    assert len(cases) == 118 and max(_per_key(cases).values()) == 12
+    with pytest.raises(
+        ai_api_load.LoadConfigurationError, match="raise the in-progress limit to 12"
+    ):
+        ai_api_load.scenario_cases(
+            "overflow", "model-a", _keys(10), total=118, stream=False, per_key=11
+        )
+
+
+OK_STATUS = {
+    "limit_per_minute": 20,
+    "current_usage": 0,
+    "remaining": 20,
+    "reset_at": "2026-12-09T00:01:00Z",
+    "source": "role_default",
+    "model_limits": [],
+    "max_in_progress": 3,
+    "in_progress": 0,
+    "disabled": False,
+    "error": None,
+}
+
+
+def _run_closed_loop(monkeypatch, tmp_path, status_for, argv):
+    """mock 遠端：/models、/rate-limit/status 依 key 編號回應，生成端點計數。"""
+    generated: list[int] = []
+    original_client = httpx.AsyncClient
+
+    def key_index(request: httpx.Request) -> int:
+        return int(request.headers["authorization"].removeprefix("Bearer ccai_key"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        index = key_index(request)
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "model-a"}]})
+        if request.url.path.endswith("/rate-limit/status"):
+            code, body = status_for(index, len(generated))
+            return httpx.Response(code, json=body)
+        generated.append(index)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}],
+                "usage": {"total_tokens": 6},
+            },
+        )
+
+    env_file = tmp_path / ".env.ai-api-load.local"
+    env_file.write_text(
+        "AI_API_PUBLIC_BASE_URL=https://campus.example/api/v1\n"
+        + "".join(f"CCAI_API_KEY_0{index}=ccai_key{index}\n" for index in (1, 2, 3))
+    )
+    monkeypatch.setattr(ai_api_load, "POSTFLIGHT_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(
+        ai_api_load.httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(
+            transport=httpx.MockTransport(handler), **kwargs
+        ),
+    )
+    report_file = tmp_path / "latest.json"
+    args = ai_api_load.build_parser().parse_args(
+        [
+            "--env-file",
+            str(env_file),
+            "--model",
+            "model-a",
+            "--report-file",
+            str(report_file),
+            *argv,
+        ]
+    )
+    return args, generated, report_file
+
+
+def test_closed_loop_checks_every_key_before_and_after(monkeypatch, tmp_path) -> None:
+    args, generated, report_file = _run_closed_loop(
+        monkeypatch,
+        tmp_path,
+        lambda index, sent: (200, OK_STATUS),
+        ["--scenario", "burst", "--total", "9"],
+    )
+    assert asyncio.run(ai_api_load.async_main(args)) == 0
+    assert sorted(generated) == [1, 1, 1, 2, 2, 2, 3, 3, 3]
+    report = json.loads(report_file.read_text())
+    scenario = report["config"]["scenario"]
+    assert scenario["per_key"] == 3
+    keys = {"01", "02", "03"}
+    assert set(scenario["preflight"]) == set(scenario["postflight"]) == keys
+    assert scenario["postflight"]["02"]["in_progress"] == 0
+    assert scenario["postflight_leaked_keys"] == []
+    assert "ccai_key" not in report_file.read_text()
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        ((401, {"detail": "invalid"}), "HTTP 401"),
+        ((200, {**OK_STATUS, "source": "admin", "max_in_progress": None}), "admin"),
+        ((200, {**OK_STATUS, "in_progress": 1}), "already has 1"),
+        ((200, {**OK_STATUS, "remaining": 2}), "2 request(s) left"),
+        ((200, {**OK_STATUS, "disabled": True}), "unavailable"),
+        (
+            (
+                200,
+                {
+                    **OK_STATUS,
+                    "model_limits": [
+                        {"model": "model-a", "limit": 0, "current": 0, "remaining": 0}
+                    ],
+                },
+            ),
+            "offline",
+        ),
+        (
+            (
+                200,
+                {
+                    **OK_STATUS,
+                    "model_limits": [
+                        {"model": "model-a", "limit": 2, "current": 0, "remaining": 2}
+                    ],
+                },
+            ),
+            "per-user model limit 2",
+        ),
+        ((200, {**OK_STATUS, "max_in_progress": 2}), "raise the in-progress limit"),
+    ],
+)
+def test_preflight_failure_sends_no_generation_request(
+    monkeypatch, tmp_path, status, message
+) -> None:
+    args, generated, report_file = _run_closed_loop(
+        monkeypatch,
+        tmp_path,
+        lambda index, sent: status if index == 2 else (200, OK_STATUS),
+        ["--scenario", "burst", "--total", "9"],
+    )
+    with pytest.raises(
+        (ai_api_load.RemoteAPIError, ai_api_load.LoadConfigurationError)
+    ) as caught:
+        asyncio.run(ai_api_load.async_main(args))
+    assert message in str(caught.value)
+    if "in-progress limit" not in message:
+        assert "key 02" in str(caught.value)
+    assert "ccai_key" not in str(caught.value)
+    assert generated == []
+    assert not report_file.exists()
+
+
+def test_postflight_fails_when_in_progress_does_not_return_to_zero(
+    monkeypatch, tmp_path
+) -> None:
+    args, generated, report_file = _run_closed_loop(
+        monkeypatch,
+        tmp_path,
+        lambda index, sent: (
+            200,
+            {**OK_STATUS, "in_progress": 1 if index == 1 and sent else 0},
+        ),
+        ["--scenario", "fairness"],
+    )
+    assert asyncio.run(ai_api_load.async_main(args)) == 1
+    assert len(generated) == 5
+    report = json.loads(report_file.read_text())
+    assert report["config"]["scenario"]["postflight_leaked_keys"] == ["01"]
+
+
+def test_retry_storm_runs_the_account_in_progress_limit_per_key(
+    monkeypatch, tmp_path
+) -> None:
+    seen: list[int] = []
+
+    async def storm(*args, per_key, **kwargs):
+        seen.append(per_key)
+
+    monkeypatch.setattr(ai_api_load, "run_retry_storm", storm)
+    args, generated, report_file = _run_closed_loop(
+        monkeypatch,
+        tmp_path,
+        lambda index, sent: (200, {**OK_STATUS, "max_in_progress": 12}),
+        ["--scenario", "retry-storm", "--duration", "1"],
+    )
+    assert asyncio.run(ai_api_load.async_main(args)) == 0
+    assert seen == [12]
+    report = json.loads(report_file.read_text())
+    assert report["config"]["scenario"]["per_key"] == 12
+    assert report["config"]["concurrency"] == 36
