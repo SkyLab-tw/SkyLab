@@ -39,7 +39,7 @@ Every signed-in user: students, teachers and administrators. Each person only se
 3. Use the copy buttons next to **API key**, **Key name** and **Base URL**.
 4. **Copy cURL command** copies a ready-to-run command that lists the available models with your key filled in. Run it in a terminal to check that the key works.
 
-The details also show the **Status**, **Created**, **Expires** and **Account quota** (requests per minute, shared by all keys of the account) of the key. The full key is only shown for keys that are **In Use**.
+The details also show the **Status**, **Created**, **Expires** and **Account quota** (points per minute, shared by all keys of the account; shown as Unlimited when there is no limit) of the key. The full key is only shown for keys that are **In Use**.
 
 ![View and copy your key (numbers match the steps above)](/manual-shots/en/ai-api/s03.webp)
 
@@ -144,7 +144,7 @@ Request statuses in **Request History**: **Pending Review**, **Approved**, **Rej
 ## Limits and behaviour to know
 
 - You can have at most 3 requests waiting for review at the same time.
-- The per-minute quota is counted per account and shared by all of its keys; it is shown in the key details (20 requests per minute for students and 50 for teachers by default). Administrators may also set a per-user limit for individual models or limit how many requests run at once. Going over a limit returns 429; wait for the `Retry-After` delay and try again.
+- The per-minute quota is counted in points per account and shared by all of its keys; it is shown in the key details (20 points for students and 50 for teachers by default; administrators can change it or set it to unlimited). Each call takes points according to the model: by default every model allows 20 calls per user per minute at 1 point each, and when an administrator sets a model's per-user calls per minute N, each call takes 20 ÷ N points instead; models without a call limit take no points, and offline models cannot be called. Running out of points, or going over the number of requests allowed at once, returns 429; wait for the `Retry-After` delay and try again. `GET /rate-limit/status` shows the remaining points and how many more calls each model allows.
 - When many people are using the API, requests queue for up to 120 seconds; a full queue or a long wait returns 503. Wait for the `Retry-After` delay and try again.
 - A request that is too large returns 413. A model that does not respond returns 502.
 - When a key expires it stops working and cannot be regenerated. The request record is kept.

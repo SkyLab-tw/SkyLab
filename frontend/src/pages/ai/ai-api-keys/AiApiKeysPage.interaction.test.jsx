@@ -284,6 +284,6 @@ test("每列在狀態底下顯示擁有者帳號的總額度；管理員顯示�
 
   const rowOf = (name) => [...host.querySelectorAll("tbody tr")].find((tr) => tr.textContent.includes(name));
   expect(rowOf("student-key").textContent).toContain("AiApiKeysPage.quotaPerMinute:20");
-  expect(rowOf("admin-key").textContent).toContain("AiApiKeysPage.quotaUnlimitedAdmin");
+  expect(rowOf("admin-key").textContent).toContain("AiApiKeysPage.quotaUnlimited");
   expect(rowOf("admin-key").textContent).not.toContain("AiApiKeysPage.quotaPerMinute");
 });
