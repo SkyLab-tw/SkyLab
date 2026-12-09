@@ -20,7 +20,6 @@ class AIAPIEnvSettings(BaseSettings):
 
     ai_api_base_url: str = "http://litellm:4000"
     ai_api_api_key: str = "ai-api-secret-key-change-me"
-    ai_api_timeout: int = 120
     ai_api_max_request_body_bytes: int = 1_048_576
 
     # Admin-only runtime observation uses the same restricted Campus service

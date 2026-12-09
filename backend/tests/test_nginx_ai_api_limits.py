@@ -47,7 +47,12 @@ def test_ai_routes_apply_limits_with_and_without_trailing_slash() -> None:
         assert "proxy_pass http://backend_pool;" in block
 
 
-def test_ai_proxy_deadlines_fit_inside_the_nginx_timeout() -> None:
+def test_ai_proxy_silent_gaps_fit_inside_the_nginx_timeout() -> None:
+    """nginx 看的是兩次收到資料的間隔，不是整筆時間。
+
+    放行前最長沉默是排隊時限；放行後最長沉默是開始保活前的 30 秒，之後每
+    15 秒有保活資料。整筆時限（含 30 分鐘生成）因此可以遠大於 nginx 時限。
+    """
     from app.services.llm_gateway import relay_service as relay
 
     config = (Path(__file__).parents[2] / "nginx" / "default.conf.template").read_text(
@@ -56,10 +61,35 @@ def test_ai_proxy_deadlines_fit_inside_the_nginx_timeout() -> None:
     block = config.split("location ^~ /api/v1/ai-proxy/ {", 1)[1].split("}", 1)[0]
     nginx_timeout = int(block.split("proxy_read_timeout ", 1)[1].split("s;", 1)[0])
     assert (
+        relay.AI_PROXY_QUEUE_TIMEOUT_SECONDS + relay.AI_PROXY_KEEPALIVE_AFTER_SECONDS
+        < nginx_timeout
+    )
+    assert relay.AI_PROXY_KEEPALIVE_INTERVAL_SECONDS < nginx_timeout
+    assert (
         relay.AI_PROXY_QUEUE_TIMEOUT_SECONDS
         + relay.AI_PROXY_GENERATION_TIMEOUT_SECONDS
         + 5
         <= relay.AI_PROXY_REQUEST_TIMEOUT_SECONDS
-        < nginx_timeout
     )
     assert (relay.AI_PROXY_QUEUE_TIMEOUT_SECONDS, nginx_timeout) == (120.0, 250)
+    assert relay.AI_PROXY_GENERATION_TIMEOUT_SECONDS == 1800.0
+
+
+def test_litellm_outlasts_the_relay_and_never_regenerates() -> None:
+    import yaml
+
+    from app.services.llm_gateway import relay_service as relay
+
+    config = yaml.safe_load(
+        (
+            Path(__file__).parents[2]
+            / "vllm-service"
+            / "litellm"
+            / "config.template.yaml"
+        ).read_text(encoding="utf-8")
+    )
+    generation = relay.AI_PROXY_GENERATION_TIMEOUT_SECONDS
+    assert config["router_settings"]["timeout"] > generation
+    assert config["litellm_settings"]["request_timeout"] > generation
+    assert config["router_settings"]["num_retries"] == 0
+    assert relay.AI_PROXY_UPSTREAM_TIMEOUT.read > generation

@@ -90,9 +90,25 @@ AI_PROXY_QUEUE_TIMEOUT_SECONDS = 120.0
 # 後到的人插到前面；沒有緩衝時，被收下的請求會在插隊後排滿 120 秒才逾時。
 # 依時限等比例（120 秒 → 10 秒），排隊時限較短的 AdmissionQueue 不會被扣到 0
 AI_PROXY_QUEUE_MARGIN_SECONDS = 10.0
-AI_PROXY_GENERATION_TIMEOUT_SECONDS = 110.0
-# 排隊 + 生成 + 5 秒回傳錯誤的餘裕；nginx 的 ai-proxy 時限（250 秒）必須更長。
-AI_PROXY_REQUEST_TIMEOUT_SECONDS = 235.0
+# 放行後跑到完成（慢速模型、長對話），只防卡死；從第一次放行起算，含重試。
+AI_PROXY_GENERATION_TIMEOUT_SECONDS = 1800.0
+# 排隊 + 生成 + 5 秒回傳錯誤的餘裕。比 nginx 的 ai-proxy 時限（250 秒）長：
+# nginx 看的是兩次收到資料的間隔，放行後由下面的保活每 15 秒送一次資料。
+AI_PROXY_REQUEST_TIMEOUT_SECONDS = 1925.0
+# 放行後 30 秒內有回應就照舊回；超過就先回 200 再保活（stream 送 SSE 註解，
+# non-stream 送 JSON 允許的前導換行），每 15 秒一次，讓沿路的閒置計時歸零。
+AI_PROXY_KEEPALIVE_AFTER_SECONDS = 30.0
+AI_PROXY_KEEPALIVE_INTERVAL_SECONDS = 15.0
+SSE_KEEPALIVE = b": keep-alive\n\n"
+JSON_KEEPALIVE = b"\n"
+# 上游 non-stream 在生成完之前不送任何 byte，讀取間隔要涵蓋整段生成；
+# 真正的上限是上面的生成時限。放行後不應在連線池等，等到就快速失敗。
+AI_PROXY_UPSTREAM_TIMEOUT = httpx.Timeout(
+    connect=10.0,
+    read=AI_PROXY_GENERATION_TIMEOUT_SECONDS + 30.0,
+    write=30.0,
+    pool=5.0,
+)
 # 整體同時進行（排隊＋處理中，所有使用者合計）：100 人 × 每人 3 個
 AI_PROXY_MAX_IN_PROGRESS = 300
 # 放行後不能再在連線池排隊：上游同時請求 ≈ 放行速率 × 生成時間
@@ -682,7 +698,7 @@ def _get_relay_http_client() -> httpx.AsyncClient:
     if client is None or getattr(client, "is_closed", False):
         client = _relay_http_client.bind(
             httpx.AsyncClient(
-                timeout=ai_api_settings.ai_api_timeout,
+                timeout=AI_PROXY_UPSTREAM_TIMEOUT,
                 limits=httpx.Limits(
                     max_connections=AI_PROXY_UPSTREAM_MAX_CONNECTIONS,
                     max_keepalive_connections=AI_PROXY_UPSTREAM_MAX_CONNECTIONS,
@@ -1188,6 +1204,9 @@ class RelayObservation:
     attempts: int = 0
     # 帳號同時進行數的名額；請求結束時歸還（見 InProgressCounter）
     release_in_progress: Callable[[], None] | None = None
+    # 第一次放行的時間；保活從這裡起算（見 AI_PROXY_KEEPALIVE_AFTER_SECONDS）
+    admitted_at: float | None = None
+    admitted: asyncio.Event = field(default_factory=asyncio.Event)
     usage: dict[str, Any] = field(
         default_factory=lambda: {
             "input_tokens": 0,
@@ -1488,12 +1507,24 @@ async def stream_upstream_response(
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     line_buffer = ""
     terminal = StreamTerminalState()
+    pending: asyncio.Task[bytes | None] | None = None
     try:
         iterator = upstream.aiter_raw().__aiter__()
         while True:
-            try:
-                chunk = await await_before(anext(iterator), deadline, deadline_reason)
-            except StopAsyncIteration:
+            if pending is None:
+                pending = asyncio.create_task(_next_chunk(iterator))
+            done, _ = await await_before(
+                asyncio.wait({pending}, timeout=AI_PROXY_KEEPALIVE_INTERVAL_SECONDS),
+                deadline,
+                deadline_reason,
+            )
+            if not done:
+                # 長 prompt 的首字或慢速模型：上游暫時沒資料，送 SSE 註解保活
+                yield SSE_KEEPALIVE
+                continue
+            reading, pending = pending, None
+            chunk = reading.result()
+            if chunk is None:
                 break
             line_buffer += decoder.decode(chunk)
             while parsed_line := pop_sse_line(line_buffer):
@@ -1540,11 +1571,22 @@ async def stream_upstream_response(
         logger.warning("AI API upstream stream failed: request_id=%s", request_id)
         raise
     finally:
+        if pending is not None:
+            pending.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(pending, return_exceptions=True)
         if managed:
             with anyio.CancelScope(shield=True):
                 await observation.close_attempt()
         else:
             await observation.finish()
+
+
+async def _next_chunk(iterator: Any) -> bytes | None:
+    try:
+        return await anext(iterator)
+    except StopAsyncIteration:
+        return None
 
 
 @dataclass
@@ -1671,28 +1713,32 @@ async def relay_generation(
     observation.ticket = ticket
     owner = asyncio.current_task()
     handed_off = False
+    response: Response | None = None
     if owner is not None:
         queue.requests.add(owner)
+    attempts = asyncio.create_task(
+        _relay_attempts(
+            endpoint=endpoint,
+            request=request,
+            payload=payload,
+            observation=observation,
+            queue=queue,
+            ticket=ticket,
+        )
+    )
     try:
         response = await until_disconnect(
-            request,
-            _relay_attempts(
-                endpoint=endpoint,
-                request=request,
-                payload=payload,
-                observation=observation,
-                queue=queue,
-                ticket=ticket,
-            ),
+            request, _response_or_keepalive(attempts, observation)
         )
-        if (
-            isinstance(response, RelayStreamingResponse)
-            and observation.lease is not None
-        ):
-            observation.lease.owner = owner
-        elif not isinstance(response, RelayStreamingResponse):
-            await observation.close_attempt()
-            response = RelayResponse(response, observation, queue, response_deadline)
+        if response is None:
+            # 放行後 30 秒還沒有回應：先回 200 保活，之後的結果由它接著送
+            response = RelayKeepAliveResponse(
+                attempts, observation, queue, ticket, response_deadline
+            )
+        else:
+            response = await _deliverable(
+                response, observation, queue, response_deadline, owner
+            )
         handed_off = True
         return response
     except asyncio.CancelledError:
@@ -1711,10 +1757,155 @@ async def relay_generation(
         if owner is not None:
             queue.requests.discard(owner)
         if not handed_off:
+            await _cancel_attempts(attempts)
             queue.discard(ticket)
             await observation.finish()
-        elif not isinstance(response, RelayStreamingResponse):
+        elif isinstance(response, RelayResponse):
             queue.discard(ticket)
+
+
+async def _response_or_keepalive(
+    attempts: asyncio.Task[Response], observation: RelayObservation
+) -> Response | None:
+    """等到有回應就回傳；放行後滿 30 秒仍沒有回應則回傳 None（改走保活）。"""
+    admitted = asyncio.create_task(observation.admitted.wait())
+    try:
+        await asyncio.wait({attempts, admitted}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        admitted.cancel()
+    if not attempts.done() and observation.admitted_at is not None:
+        remaining = (
+            observation.admitted_at
+            + AI_PROXY_KEEPALIVE_AFTER_SECONDS
+            - time.monotonic()
+        )
+        await asyncio.wait({attempts}, timeout=max(0.0, remaining))
+    if attempts.done():
+        return attempts.result()
+    return None
+
+
+async def _cancel_attempts(attempts: asyncio.Task[Response]) -> None:
+    if attempts.done():
+        return
+    attempts.cancel()
+    with anyio.CancelScope(shield=True):
+        await asyncio.gather(attempts, return_exceptions=True)
+
+
+async def _deliverable(
+    response: Response,
+    observation: RelayObservation,
+    queue: AdmissionQueue,
+    response_deadline: float,
+    owner: asyncio.Task[Any] | None,
+) -> RelayStreamingResponse | RelayResponse:
+    if isinstance(response, RelayStreamingResponse):
+        if observation.lease is not None:
+            observation.lease.owner = owner
+        return response
+    await observation.close_attempt()
+    return RelayResponse(response, observation, queue, response_deadline)
+
+
+class RelayKeepAliveResponse(Response):
+    """放行後 30 秒仍無回應的請求：先送 200 並定期保活，結果出來再接著送。
+
+    stream 送 SSE 註解，non-stream 送 JSON 允許的前導換行，讓沿路代理的閒置
+    計時歸零。200 已送出，之後的錯誤只能放在本文：non-stream 是 OpenAI 格式的
+    錯誤 JSON，stream 是一個 ``data:`` 錯誤事件。
+    """
+
+    def __init__(
+        self,
+        attempts: asyncio.Task[Response],
+        observation: RelayObservation,
+        queue: AdmissionQueue,
+        ticket: AdmissionTicket,
+        response_deadline: float,
+    ) -> None:
+        self.attempts = attempts
+        self.observation = observation
+        self.queue = queue
+        self.ticket = ticket
+        self.response_deadline = response_deadline
+        self.status_code = 200
+        self.media_type = (
+            "text/event-stream" if observation.stream else "application/json"
+        )
+        self.background = None
+        self.keepalive = SSE_KEEPALIVE if observation.stream else JSON_KEEPALIVE
+        self.init_headers(
+            {"x-request-id": observation.request_id, **_STREAM_RESPONSE_HEADERS}
+        )
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        observation = self.observation
+        owner = asyncio.current_task()
+        if owner is not None:
+            self.queue.requests.add(owner)
+        delivered: Response | None = None
+        try:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": self.status_code,
+                    "headers": self.raw_headers,
+                }
+            )
+            result = await until_receive_disconnect(receive, self._keep_alive(send))
+            delivered = await _deliverable(
+                result, observation, self.queue, self.response_deadline, owner
+            )
+            sse_error = observation.stream and isinstance(delivered, RelayResponse)
+            await delivered(scope, receive, _body_only(send, sse=sse_error))
+        except (asyncio.CancelledError, OSError, ClientDisconnect):
+            if delivered is None:
+                observation.record_status = "cancelled"
+                observation.error_message = (
+                    "backend_shutdown" if self.queue.closed else "client_disconnected"
+                )
+                observation.final_status = 503 if self.queue.closed else 499
+            raise
+        finally:
+            if owner is not None:
+                self.queue.requests.discard(owner)
+            if delivered is None:
+                await _cancel_attempts(self.attempts)
+                self.queue.discard(self.ticket)
+                await observation.finish()
+            elif isinstance(delivered, RelayResponse):
+                self.queue.discard(self.ticket)
+
+    async def _keep_alive(self, send: Any) -> Response:
+        while True:
+            done, _ = await asyncio.wait(
+                {self.attempts}, timeout=AI_PROXY_KEEPALIVE_INTERVAL_SECONDS
+            )
+            if done:
+                return self.attempts.result()
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": self.keepalive,
+                    "more_body": True,
+                }
+            )
+
+
+def _body_only(
+    send: Any, *, sse: bool
+) -> Callable[[Mapping[str, Any]], Awaitable[None]]:
+    """接手已送出 200 的回應：略過第二次 response.start；stream 的錯誤包成 SSE 事件。"""
+
+    async def forward(message: Mapping[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            return
+        if sse and message["type"] == "http.response.body" and message.get("body"):
+            message = {**message, "body": b"data: " + message["body"] + b"\n\n"}
+        await send(message)
+
+    return forward
 
 
 async def _relay_attempts(
@@ -1767,8 +1958,10 @@ async def _relay_attempts(
                 )
             observation.lease.owner = asyncio.current_task()
             if generation_deadline is None:
+                observation.admitted_at = time.monotonic()
+                observation.admitted.set()
                 generation_deadline = (
-                    time.monotonic() + AI_PROXY_GENERATION_TIMEOUT_SECONDS
+                    observation.admitted_at + AI_PROXY_GENERATION_TIMEOUT_SECONDS
                 )
             deadline = min(ticket.deadline, generation_deadline)
             deadline_reason = (
