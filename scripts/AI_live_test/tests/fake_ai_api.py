@@ -52,12 +52,15 @@ class FakeProxy:
         clock: FakeClock | None = None,
         bugs: set[str] | None = None,
         generation_delay: float = 0.0,
+        queue_capacity: int | None = None,
     ) -> None:
         self.keys = keys
         self.limits = limits if limits is not None else {"model-a": 20, "model-b": 10}
         self.clock = clock or FakeClock()
         self.bugs = bugs or set()
         self.generation_delay = generation_delay
+        self.queue_capacity = queue_capacity
+        self.active = 0
         self.generated = 0
         self.requests: list[tuple[str, str]] = []
 
@@ -199,6 +202,16 @@ class FakeProxy:
                 )
         account.in_progress += 1
         self.generated += 1
+        if self.queue_capacity is not None and self.active >= self.queue_capacity:
+            if "slow_reject" in self.bugs:
+                await asyncio.sleep(1.2)
+            account.in_progress -= 1
+            return httpx.Response(
+                503,
+                headers={} if "no_retry_after" in self.bugs else {"Retry-After": "5"},
+                json={"error": {"code": "queue_full"}},
+            )
+        self.active += 1
         try:
             if self.generation_delay:
                 await asyncio.sleep(self.generation_delay)
@@ -222,6 +235,7 @@ class FakeProxy:
                 },
             )
         finally:
+            self.active -= 1
             if "leak_in_progress" not in self.bugs:
                 account.in_progress -= 1
 

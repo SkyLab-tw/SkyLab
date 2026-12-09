@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 
-from . import keepalive_checks, points_checks, pre_checks
+from . import keepalive_checks, points_checks, pre_checks, queue_checks
 from .checks import (
     MANUAL_ITEMS,
     PROFILES,
@@ -59,7 +59,9 @@ def all_checks() -> list[Check]:
     return [
         *pre_checks.CHECKS,
         *points_checks.CHECKS,
+        *queue_checks.CHECKS,
         *keepalive_checks.CHECKS,
+        *queue_checks.COMBO_CHECKS,
     ]
 
 
