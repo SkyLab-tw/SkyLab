@@ -635,7 +635,7 @@ async def test_relay_attempts_generation_deadline_after_retry(
 
         async def aread(self) -> bytes:
             # 讀完 429 時 generation 預算已用完
-            FakeTime.now += 500
+            FakeTime.now += relay.AI_PROXY_GENERATION_TIMEOUT_SECONDS + 1
             return json.dumps(
                 {
                     "error": {

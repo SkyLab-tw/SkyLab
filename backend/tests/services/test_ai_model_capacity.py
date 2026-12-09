@@ -12,8 +12,10 @@ import pytest
 from app.features.ai.config import settings as ai_api_settings
 from app.services.llm_gateway import model_capacity as module
 from app.services.llm_gateway.model_capacity import (
+    FALLBACK_SEATS,
     ModelCapacityTable,
     parse_model_info,
+    parse_model_seats,
 )
 
 MODEL_INFO_SAMPLE = {
@@ -25,6 +27,7 @@ MODEL_INFO_SAMPLE = {
                 "api_base": "http://vllm-a:8000/v1",
                 "timeout": 300,
                 "rpm": 60,
+                "max_parallel_requests": 24,
             },
             "model_info": {"id": "dep-a", "mode": "chat", "db_model": False},
         },
@@ -115,6 +118,34 @@ def test_parse_sums_deployments_and_rejects_bad_payloads() -> None:
     assert parse_model_info(two) == {"m": 60, "n": None, "b": None}
     with pytest.raises(ValueError):
         parse_model_info({"error": "x"})
+
+
+def test_parse_seats_sums_deployments_like_rpm() -> None:
+    assert parse_model_seats(MODEL_INFO_SAMPLE) == {
+        "fable-a": 24,
+        "fable-a-legacy": None,
+        "gemma": None,
+        "embed": None,
+    }
+    two = {
+        "data": [
+            {"model_name": "m", "litellm_params": {"max_parallel_requests": 8}},
+            {"model_name": "m", "litellm_params": {"max_parallel_requests": 4}},
+            {"model_name": "b", "litellm_params": {"max_parallel_requests": 0}},
+        ]
+    }
+    assert parse_model_seats(two) == {"m": 12, "b": None}
+
+
+async def test_reads_seats_and_missing_uses_fallback(runtime_key) -> None:
+    upstream = Upstream()
+    upstream.responses = [httpx.Response(200, json=MODEL_INFO_SAMPLE)]
+    table, _clock = _table(upstream)
+    assert table.seats_for("fable-a") == FALLBACK_SEATS
+    await table.refresh_if_due()
+    assert table.seats_for("fable-a") == 24
+    assert table.seats_for("gemma") == FALLBACK_SEATS
+    assert table.seats_for(None) == FALLBACK_SEATS
 
 
 async def test_reads_capacity_and_missing_rpm_uses_fallback(runtime_key) -> None:

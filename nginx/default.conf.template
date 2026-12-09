@@ -146,7 +146,7 @@ server {
         proxy_send_timeout 130s;
     }
 
-    # 排隊 120s + 生成 110s + 5s = 後端整筆時限 235s；代理要更長才不會先斷線
+    # 看的是兩次收到資料的間隔：排隊最長 120s、放行後 30s 起每 15s 有保活資料
     location = /api/v1/ai-proxy {
         client_max_body_size 1m;
         client_body_timeout 10s;

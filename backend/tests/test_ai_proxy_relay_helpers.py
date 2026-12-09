@@ -276,10 +276,13 @@ async def test_shared_relay_client_is_reused_and_closed_on_shutdown(
     limits = init_kwargs["limits"]
     assert isinstance(limits, httpx.Limits)
     # 放行後不能在連線池再排一次隊
+    assert limits.max_connections == relay_service.AI_PROXY_UPSTREAM_MAX_CONNECTIONS
     assert (
-        limits.max_connections == relay_service.AI_PROXY_UPSTREAM_MAX_CONNECTIONS == 256
+        limits.max_connections
+        == relay_service.AI_PROXY_MAX_PROCESSING + 1
+        == limits.max_keepalive_connections
     )
-    assert limits.max_keepalive_connections == 256
+    assert init_kwargs["timeout"].pool == 5.0
     await relay_service.close_relay_runtime()
     assert first.is_closed is True  # type: ignore[attr-defined]
 

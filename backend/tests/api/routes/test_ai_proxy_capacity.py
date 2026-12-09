@@ -361,7 +361,8 @@ async def gated_upstream(
         await gate.wait()
         return httpx.Response(200, json=ok_body())
 
-    queue = relay.AdmissionQueue()
+    # 這裡要讓 300 個請求同時卡在上游；處理席位另有測試，這裡放寬到不限制
+    queue = relay.AdmissionQueue(seats=lambda _model: 1000, max_processing=1000)
     monkeypatch.setattr(relay, "_get_admission_queue", lambda: queue)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)

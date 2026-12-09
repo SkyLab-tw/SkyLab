@@ -76,16 +76,25 @@ def make_queue(
     *,
     timeout: float = 120.0,
     max_in_progress: int = 300,
+    seats: int | dict[str, int] = 1000,
+    max_processing: int = 1000,
 ) -> relay.AdmissionQueue:
     def capacity_for(model: str | None) -> int:
         if isinstance(capacity, dict):
             return capacity.get(model or "", 60)
         return capacity
 
+    def seats_for(model: str | None) -> int:
+        if isinstance(seats, dict):
+            return seats.get(model or "", 1000)
+        return seats
+
     return relay.AdmissionQueue(
         wait_timeout_seconds=timeout,
         max_in_progress=max_in_progress,
         capacity=capacity_for,
+        seats=seats_for,
+        max_processing=max_processing,
         clock=vt,
         call_later=vt.call_later,
     )
@@ -529,3 +538,60 @@ async def test_model_gauges_return_to_zero() -> None:
         gauge(metrics.AI_PROXY_MODEL_WAITING),
     ) == (0, 0)
     ai_metrics.reset_known_models()
+
+
+async def _hold(queue: relay.AdmissionQueue, model: str, user: str) -> Any:
+    return await queue.acquire(queue.ticket(model, user=user))
+
+
+async def test_seats_cap_processing_and_free_seat_admits_next() -> None:
+    """處理席位滿時，即使速率允許也不放行；有人結束就照輪次遞補。"""
+    vt = VirtualTime()
+    queue = make_queue(vt, capacity=600, seats=2)
+    tasks = [asyncio.create_task(_hold(queue, "A", f"u{i}")) for i in range(4)]
+    await vt.advance(10)
+    granted = [t for t in tasks if t.done()]
+    assert len(granted) == 2 and queue.active == 2 and queue.waiting == 2
+    granted[0].result().release()
+    await vt.advance(1)
+    assert queue.active == 2 and queue.waiting == 1
+    assert tasks[2].done() and not tasks[3].done()
+    for task in tasks[:3]:
+        task.result().release()
+    await vt.advance(1)
+    tasks[3].result().release()
+    assert queue.active == queue.waiting == 0
+
+
+async def test_seats_full_until_queue_timeout_rejects() -> None:
+    vt = VirtualTime()
+    queue = make_queue(vt, capacity=600, seats=1)
+    holder = asyncio.create_task(_hold(queue, "A", "long"))
+    waiter = asyncio.create_task(_hold(queue, "A", "short"))
+    await vt.advance(120)
+    assert isinstance(waiter.exception(), relay.AdmissionRejected)
+    assert waiter.exception().reason == "timeout"
+    holder.result().release()
+    assert queue.active == queue.waiting == 0
+
+
+async def test_seats_are_per_model_and_total_is_capped() -> None:
+    vt = VirtualTime()
+    queue = make_queue(vt, capacity=600, seats={"A": 1, "B": 5}, max_processing=3)
+    a = [asyncio.create_task(_hold(queue, "A", f"a{i}")) for i in range(2)]
+    b = [asyncio.create_task(_hold(queue, "B", f"b{i}")) for i in range(4)]
+    await vt.advance(10)
+    assert sum(t.done() for t in a) == 1
+    assert sum(t.done() for t in b) == 2
+    assert queue.active == 3
+    next(t for t in a if t.done()).result().release()
+    await vt.advance(1)
+    assert queue.active == 3
+    for task in [*a, *b]:
+        if task.done():
+            task.result().release()
+    await vt.advance(1)
+    for task in [*a, *b]:
+        if task.done() and not task.result().released:
+            task.result().release()
+    assert queue.active == queue.waiting == 0
