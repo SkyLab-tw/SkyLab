@@ -59,6 +59,7 @@ GENERATION_ENDPOINTS = {
     "completions": "completion",
     "responses": "response",
     "embeddings": "embedding",
+    "decisions": "decision",
 }
 _REQUEST_HEADER_ALLOWLIST = (
     "accept",
@@ -85,6 +86,10 @@ _STREAM_RESPONSE_HEADERS = {
 # 不是部署設定，避免不同環境各自漂移成無法比較的語意。
 AI_PROXY_RELEASE_RATIO = 0.9
 AI_PROXY_QUEUE_TIMEOUT_SECONDS = 120.0
+# 佇列上限的緩衝：排最後的請求預計在時限前 10 秒輪到，容得下輪流放行時
+# 後到的人插到前面；沒有緩衝時，被收下的請求會在插隊後排滿 120 秒才逾時。
+# 依時限等比例（120 秒 → 10 秒），排隊時限較短的 AdmissionQueue 不會被扣到 0
+AI_PROXY_QUEUE_MARGIN_SECONDS = 10.0
 AI_PROXY_GENERATION_TIMEOUT_SECONDS = 110.0
 # 排隊 + 生成 + 5 秒回傳錯誤的餘裕；nginx 的 ai-proxy 時限（250 秒）必須更長。
 AI_PROXY_REQUEST_TIMEOUT_SECONDS = 235.0
@@ -238,7 +243,7 @@ class AdmissionQueue:
     - 每個模型每隔 ``60 / (容量 × 0.9)`` 秒放行一個，不限制同時處理數。
     - 同一模型內依使用者輪流（輪次 tag）：每個人的第一個請求都排在任何人的第二個
       之前；同一使用者依送出順序。剛加入的人從目前輪次開始，不會排到已在等的人後面。
-    - 每個模型最多排 ``容量 × 0.9 × 排隊時限 / 60`` 個；滿了時，若新請求的使用者
+    - 每個模型最多排 ``容量 × 0.9 × 排隊時限 × 110/120 / 60`` 個（留 10 秒緩衝）；滿了時，若新請求的使用者
       排得比排最多的人少，就踢掉那個人最新的一個讓位，否則拒絕新請求。
     - LiteLLM 回 429（防線被觸發）時暫停該模型，之後先放一個 probe 確認恢復。
     """
@@ -286,7 +291,10 @@ class AdmissionQueue:
 
     def queue_limit(self, model: str | None) -> int:
         per_minute = max(1, self.capacity(model)) * AI_PROXY_RELEASE_RATIO
-        return max(1, math.floor(per_minute * self.wait_timeout_seconds / 60.0 + 1e-9))
+        budget = self.wait_timeout_seconds * (
+            1 - AI_PROXY_QUEUE_MARGIN_SECONDS / AI_PROXY_QUEUE_TIMEOUT_SECONDS
+        )
+        return max(1, math.floor(per_minute * budget / 60.0 + 1e-9))
 
     def retry_after(self, model: str | None, position: int) -> int:
         """排在第 position 個大約要等幾秒（1 至排隊時限）。"""

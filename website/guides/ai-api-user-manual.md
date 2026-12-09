@@ -431,13 +431,13 @@ Requests are checked in this order: account quota → parse the body → is the 
 How the fair queue works:
 
 - Each model releases one request every `60 ÷ (model capacity × 0.9)` seconds. The queue takes turns between users: everyone's **first** request goes ahead of anyone's **second** request, and one user's requests are handled in the order they were sent.
-- Each model queues at most "releases per minute × 2" requests (what can be released within 120 seconds). When the queue is full and the new request's user has fewer requests queued for this model than the user with the most, that user's **newest** request gives up its place (gets 503) and the new request goes in; otherwise the new request gets 503. Users who send many requests at once are the first to give way.
+- Each model queues at most "releases per minute × 110 ÷ 60" requests (what can be released within 110 seconds, leaving 10 seconds for later users who move ahead under the turn-taking rule). When the queue is full and the new request's user has fewer requests queued for this model than the user with the most, that user's **newest** request gives up its place (gets 503) and the new request goes in; otherwise the new request gets 503. Users who send many requests at once are the first to give way.
 - A request that waits more than 120 seconds gets 503 and is never sent to the model; if the client disconnects, the request leaves the queue.
 - At most 64 requests can be at the entrance before queueing at the same time, and at most 300 can be queued or in progress in total; beyond that the response is also 503.
 - The 503 has `code` `server_busy` and a `Retry-After` estimated from the queue length; wait for it before retrying instead of resending immediately.
 - Time limits: 120 seconds of queueing plus 110 seconds of generation, 235 seconds for the whole request. Set the client timeout to at least 240 seconds, or the client may cut off a request that is still queued.
 
-For example, with a model capacity of 60 the model releases 54 requests per minute and queues at most 108; if 100 users send one request each, all are accepted and the last one is released after about 111 seconds. For 100 users to queue for the same model at once, the model capacity must be at least 56.
+For example, with a model capacity of 60 the model releases 54 requests per minute and queues at most 99; if 100 users send one request each, all are accepted and the last one is released after about 110 seconds. For 100 users to queue for the same model at once, the model capacity must be at least 60.
 
 Students 20, teachers 50 and 3 in progress are defaults; the actual limits are whatever the status response reports. The backend releases only 90% of the model capacity, so LiteLLM normally does not return 429.
 
