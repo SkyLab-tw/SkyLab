@@ -8,6 +8,9 @@ LiteLLM 的 ``/model/info`` 回傳在 ``litellm_params.rpm``。後端在背景�
 - 暫時讀不到但之前讀到過：沿用最後一次成功讀到的值。
 - 同一 alias 有多個 deployment 時，LiteLLM 分別限制每個 deployment，所以加總；
   其中任何一個沒設 rpm 就當成沒設。
+
+處理席位（同時處理數）用同樣的方式讀 ``litellm_params.max_parallel_requests``：
+本機模型由產生器填入 vLLM 的 ``max_num_seqs``。讀不到時用 ``FALLBACK_SEATS``。
 """
 
 from __future__ import annotations
@@ -26,10 +29,21 @@ logger = logging.getLogger(__name__)
 
 REFRESH_SECONDS = 60.0
 REQUEST_TIMEOUT_SECONDS = 5.0
+# 讀不到 max_parallel_requests 時的處理席位；比 vLLM 預設的 max_num_seqs（64）保守
+FALLBACK_SEATS = 16
 
 
 def parse_model_info(payload: Any) -> dict[str, int | None]:
     """把 ``/model/info`` 的回應整理成 ``{alias: rpm}``；沒設 rpm 的 alias 為 None。"""
+    return _per_alias(payload, "rpm")
+
+
+def parse_model_seats(payload: Any) -> dict[str, int | None]:
+    """``{alias: max_parallel_requests}``；沒設的 alias 為 None。"""
+    return _per_alias(payload, "max_parallel_requests")
+
+
+def _per_alias(payload: Any, key: str) -> dict[str, int | None]:
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, list):
         raise ValueError("model/info response has no data list")
@@ -41,12 +55,12 @@ def parse_model_info(payload: Any) -> dict[str, int | None]:
         if not isinstance(alias, str) or not alias.strip():
             continue
         params = entry.get("litellm_params")
-        rpm = params.get("rpm") if isinstance(params, dict) else None
-        valid = isinstance(rpm, int) and not isinstance(rpm, bool) and rpm > 0
+        value = params.get(key) if isinstance(params, dict) else None
+        valid = isinstance(value, int) and not isinstance(value, bool) and value > 0
         if alias not in capacities:
-            capacities[alias] = rpm if valid else None
+            capacities[alias] = value if valid else None
         elif capacities[alias] is not None:
-            capacities[alias] = capacities[alias] + rpm if valid else None  # type: ignore[operator]
+            capacities[alias] = capacities[alias] + value if valid else None  # type: ignore[operator]
     return capacities
 
 
@@ -60,6 +74,7 @@ class ModelCapacityTable:
         self.clock = clock
         self.transport = transport
         self.capacities: dict[str, int | None] = {}
+        self.seats: dict[str, int | None] = {}
         self.loaded = False
         self.next_refresh = 0.0
         self._task: asyncio.Task[None] | None = None
@@ -75,6 +90,11 @@ class ModelCapacityTable:
             return self.fallback_rpm
         rpm = self.capacities.get(alias)
         return rpm if rpm is not None else self.fallback_rpm
+
+    def seats_for(self, alias: str | None) -> int:
+        """處理席位（同時處理數上限）；讀不到時用 FALLBACK_SEATS。"""
+        seats = self.seats.get(alias) if alias is not None else None
+        return seats if seats is not None else FALLBACK_SEATS
 
     def models(self) -> dict[str, int | None]:
         """LiteLLM 目前提供的模型與容量（沒設 rpm 為 None）；從沒讀到過時為空。"""
@@ -95,7 +115,9 @@ class ModelCapacityTable:
                     headers={"Authorization": f"Bearer {api_key}"},
                 )
             response.raise_for_status()
-            capacities = parse_model_info(response.json())
+            payload = response.json()
+            capacities = parse_model_info(payload)
+            seats = parse_model_seats(payload)
         except (httpx.HTTPError, ValueError, RecursionError):
             logger.warning(
                 "Reading model capacity from LiteLLM /model/info failed; %s",
@@ -104,6 +126,7 @@ class ModelCapacityTable:
             )
             return
         self.capacities = capacities
+        self.seats = seats
         self.loaded = True
 
     async def refresh_if_due(self) -> None:

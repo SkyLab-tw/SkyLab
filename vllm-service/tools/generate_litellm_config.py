@@ -162,6 +162,16 @@ def load_models(path: Path) -> list[dict[str, Any]]:
         rpm = metadata.get("rpm", 10)
         if isinstance(rpm, bool) or not isinstance(rpm, int) or rpm < 1:
             raise ValueError(f"模型 {alias} 的 litellm.rpm 必須為正整數")
+        # 同時處理數：本機模型預設等於 vLLM 的 max_num_seqs；遠端模型要明確設定。
+        # Campus relay 依它限制處理中的請求數，LiteLLM 也據此擋超量。
+        parallel = metadata.get(
+            "max_parallel_requests",
+            item.get("max_num_seqs") if kind == "local" else None,
+        )
+        if parallel is not None and (
+            isinstance(parallel, bool) or not isinstance(parallel, int) or parallel < 1
+        ):
+            raise ValueError(f"模型 {alias} 的 litellm.max_parallel_requests 必須為正整數")
         capabilities = item.get("capabilities", {})
         if not isinstance(capabilities, dict):
             raise ValueError(f"模型 {alias} 的 capabilities 必須為物件")
@@ -184,6 +194,8 @@ def load_models(path: Path) -> list[dict[str, Any]]:
         if "apikeys" in model:
             model["apikeys"] = model["apikeys"].strip()
         model["litellm"] = {"rpm": rpm}
+        if parallel is not None:
+            model["litellm"]["max_parallel_requests"] = parallel
         model["capabilities"] = capabilities
         model["model_info"] = model_info
         model["_legacy_alias_names"] = _validate_legacy_aliases(
@@ -253,8 +265,9 @@ def _deployment(model: dict[str, Any], public_name: str, mode: str) -> dict[str,
             # /v1, so the version prefix must be part of the generated base.
             "api_base": gateway_api_base(model, mode),
             "api_key": model.get("apikeys", f"os.environ/{model['api_key_env']}"),
-            "timeout": 300,
-            "rpm": model["litellm"]["rpm"],
+            # 比 Campus relay 的生成時限（1800 秒）長，避免 LiteLLM 先斷。
+            "timeout": 1860,
+            **model["litellm"],
         },
         # models.json 的 model_info（例如 mode: embedding）覆蓋預設值。
         "model_info": {
