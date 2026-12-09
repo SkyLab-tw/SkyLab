@@ -186,3 +186,23 @@ test("全域 AI 點數為 0 時顯示無限，取消勾選回填預設值", asyn
   await act(async () => teacher.parentElement.querySelector('input[type="checkbox"]').click());
   expect(host.querySelector("#global-ai_rpm_teacher").value).toBe("50");
 });
+
+test("全域卡片有未儲存的修改時回報給頁面（含 AI 欄位），改回原值或儲存後回到沒有修改", async () => {
+  mocks.updateGlobal.mockImplementation(async (body) => ({ ...GLOBAL, ...body }));
+  const onDirtyChange = vi.fn();
+  await act(async () => root.render(withQueryClient(<QuotasSection onDirtyChange={onDirtyChange} />)));
+  await flush();
+  expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+  await typeInto(host.querySelector("#global-max_cpu_cores"), "16");
+  expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+  await typeInto(host.querySelector("#global-max_cpu_cores"), "8");
+  expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+  await typeInto(host.querySelector("#global-ai_rpm_student"), "20");
+  expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+  const saveBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "QuotasTab.save");
+  await act(async () => saveBtn.click());
+  await flush();
+  expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+});

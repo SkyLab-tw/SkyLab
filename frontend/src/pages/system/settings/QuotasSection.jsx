@@ -301,7 +301,7 @@ function QuotaDialog({ mode, quota, candidates, loadingUsers, defaults, closing 
 }
 
 /* ── 全域預設配額卡片 ─────────────────────────────────────────────────── */
-function GlobalQuotaCard({ config, onSaved }) {
+function GlobalQuotaCard({ config, onSaved, onDirtyChange }) {
   const { t } = useTranslation("system");
   const toast = useToast();
   const NUMBER_FIELDS = useNumberFields();
@@ -317,6 +317,10 @@ function GlobalQuotaCard({ config, onSaved }) {
 
   const patch = changedFields(normNumbers(form, baseline, GLOBAL_KEYS), baseline, GLOBAL_KEYS);
   const dirty = Object.keys(patch).length > 0;
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   const handleSave = async () => {
     setSaving(true);
@@ -486,7 +490,9 @@ const quotaColumns = columnHelper.columns([
   }),
 ]);
 
-export default function QuotasSection() {
+/* onDirtyChange：全域預設卡有未儲存的修改時回報給資源政策頁，由頁面統一攔跳離（一頁一個守衛）；
+   個人覆寫走對話框，不在這裡算 */
+export default function QuotasSection({ onDirtyChange }) {
   const { t } = useTranslation("system");
   const toast = useToast();
   const confirm = useConfirm();
@@ -554,7 +560,13 @@ export default function QuotasSection() {
 
   return (
     <div className={styles.stack}>
-      {globalQuota && <GlobalQuotaCard config={globalQuota} onSaved={(updated) => quotaCache.setGlobal(updated)} />}
+      {globalQuota && (
+        <GlobalQuotaCard
+          config={globalQuota}
+          onSaved={(updated) => quotaCache.setGlobal(updated)}
+          onDirtyChange={onDirtyChange}
+        />
+      )}
 
       <section className={styles.card} data-guide="governance-quota-overrides">
         <header className={styles.cardHeader}>

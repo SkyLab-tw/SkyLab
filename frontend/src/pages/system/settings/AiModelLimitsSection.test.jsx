@@ -63,8 +63,8 @@ async function typeInto(input, value) {
   });
 }
 
-async function render() {
-  await act(async () => root.render(withQueryClient(<AiModelLimitsSection />)));
+async function render(props = {}) {
+  await act(async () => root.render(withQueryClient(<AiModelLimitsSection {...props} />)));
   await flush();
 }
 
@@ -169,4 +169,46 @@ test("buildModelLimitsBody 把字串轉數字，空白送 null（不限）", () 
     { model: "b", user_rpm: null },
     { model: "c", user_rpm: 0 },
   ]);
+});
+
+test("「加入」跟新增模型的輸入框在同一列，不被拆到另一欄", async () => {
+  await render();
+
+  const input = host.querySelector("#ai-model-new");
+  /* 鈕跟輸入框同一個父層（flex 列），不是格線的另一格 */
+  expect(input.parentElement.contains(button("QuotasTab.aiModelAdd"))).toBe(true);
+  expect(input.parentElement.className).toContain("inputWithAction");
+});
+
+test("有未儲存的修改時回報給頁面，還原、儲存或卸載後回到沒有修改", async () => {
+  /* 跟後端一樣：存過設定的新模型（LiteLLM 還沒有）也會列在回傳裡 */
+  mocks.updateAiModelLimits.mockImplementation(async (body) => [
+    ...ROWS.map((r) => ({ ...r, user_rpm: body.find((b) => b.model === r.model)?.user_rpm ?? null })),
+    ...body
+      .filter((b) => !ROWS.some((r) => r.model === b.model))
+      .map((b) => ({ model: b.model, capacity_rpm: null, user_rpm: b.user_rpm, online: false })),
+  ]);
+  const onDirtyChange = vi.fn();
+  await render({ onDirtyChange });
+  expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+  await typeInto(limitInput("fable-b"), "12");
+  expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+  await act(async () => button("QuotasTab.restore").click());
+  expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+  /* 只加了新模型也算修改 */
+  await typeInto(host.querySelector("#ai-model-new"), "fable-new");
+  await act(async () => button("QuotasTab.aiModelAdd").click());
+  expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+  await typeInto(limitInput("fable-new"), "3");
+  await act(async () => button("QuotasTab.save").click());
+  await flush();
+  expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+  await typeInto(limitInput("fable-a"), "9");
+  expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+  await act(async () => root.unmount());
+  expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  root = createRoot(host);
 });

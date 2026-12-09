@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import styles from "./settings.module.scss";
 import ErrorState from "../../../components/ErrorState/ErrorState";
@@ -112,7 +112,7 @@ function useSections(t) {
   ], [t]);
 }
 
-function GovernanceForm() {
+function GovernanceForm({ onDirtyChange }) {
   const { t } = useTranslation("system");
   const toast = useToast();
   const SECTIONS = useSections(t);
@@ -125,7 +125,10 @@ function GovernanceForm() {
   const [baseline, setBaseline] = useState(null);
   const [saving, setSaving] = useState(false);
   const dirty = Boolean(form && baseline && ALL_KEYS.some((key) => form[key] !== baseline[key]));
-  useUnsavedChangesGuard(dirty);
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   /* 設定走 TanStack Query 讀（不輪詢、不因切回分頁重抓）；表單只在第一次拿到資料時初始化，
      之後的背景重抓不會蓋掉正在編輯的欄位。載入失敗要看得見：改渲染重試區塊，不要停在轉圈畫面 */
@@ -234,18 +237,29 @@ function GovernanceForm() {
 /* ── Page ──────────────────────────────────────────── */
 export default function GovernancePage() {
   const { t } = useTranslation("system");
+  /* 這頁有三張各自儲存的表單（治理設定、全域預設配額、AI 模型每人上限），跳離守衛只有一個：
+     各自回報有沒有未儲存的修改，任何一張有就攔（同 AiJudgePanel 的 dirtyTabs） */
+  const [dirtyParts, setDirtyParts] = useState({ governance: false, globalQuota: false, aiModelLimits: false });
+  const reportDirty = useCallback((part, value) => {
+    setDirtyParts((current) => (current[part] === value ? current : { ...current, [part]: value }));
+  }, []);
+  const reportGovernanceDirty = useCallback((value) => reportDirty("governance", value), [reportDirty]);
+  const reportGlobalQuotaDirty = useCallback((value) => reportDirty("globalQuota", value), [reportDirty]);
+  const reportAiModelLimitsDirty = useCallback((value) => reportDirty("aiModelLimits", value), [reportDirty]);
+  useUnsavedChangesGuard(Object.values(dirtyParts).some(Boolean));
+
   return (
     <div className={styles.page}>
       <PageHeader title={t("SettingsPage.governanceTitle")} />
       <div className={styles.content}>
         <section className={styles.pageSection} aria-labelledby="governance-section-title">
           <h2 id="governance-section-title" className={styles.sectionHeading}>{t("SettingsPage.governanceSectionTitle")}</h2>
-          <GovernanceForm />
+          <GovernanceForm onDirtyChange={reportGovernanceDirty} />
         </section>
         <section className={styles.pageSection} aria-labelledby="quotas-section-title">
           <h2 id="quotas-section-title" className={styles.sectionHeading}>{t("SettingsPage.quotasTitle")}</h2>
-          <QuotasSection />
-          <AiModelLimitsSection />
+          <QuotasSection onDirtyChange={reportGlobalQuotaDirty} />
+          <AiModelLimitsSection onDirtyChange={reportAiModelLimitsDirty} />
         </section>
       </div>
     </div>

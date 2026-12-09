@@ -60,7 +60,8 @@ function StatusTags({ row }) {
   );
 }
 
-export default function AiModelLimitsSection() {
+/* onDirtyChange：有未儲存的修改時回報給資源政策頁，由頁面統一攔跳離（一頁一個守衛） */
+export default function AiModelLimitsSection({ onDirtyChange }) {
   const { t } = useTranslation("system");
   const toast = useToast();
   const query = useAiModelLimitsQuery();
@@ -80,6 +81,10 @@ export default function AiModelLimitsSection() {
   useEffect(() => setForm(baseline), [baselineKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const dirty = formKey(form) !== baselineKey;
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
   const trimmedNew = newModel.trim();
   const newModelValid =
     trimmedNew !== "" &&
@@ -170,10 +175,12 @@ export default function AiModelLimitsSection() {
 
         <p className={styles.hint}>{t("QuotasTab.aiModelLimitsHint")}</p>
 
+        {/* 「加入」緊貼在輸入框右邊、同一列（放進兩欄格線時會被分到另一欄、撐成整列高）；
+            不套兩欄格線：開著 AI 助手時卡片窄，半欄只剩 160px，改成限最大寬、窄時撐滿 */}
         {rows !== null && (
-          <div className={styles.formGrid}>
-            <div className={styles.field}>
-              <label htmlFor="ai-model-new">{t("QuotasTab.aiModelAddLabel")}</label>
+          <div className={`${styles.field} ${styles.addModelField}`}>
+            <label htmlFor="ai-model-new">{t("QuotasTab.aiModelAddLabel")}</label>
+            <div className={styles.inputWithAction}>
               <input
                 id="ai-model-new"
                 value={newModel}
@@ -187,8 +194,6 @@ export default function AiModelLimitsSection() {
                   }
                 }}
               />
-            </div>
-            <div className={styles.cardActions}>
               <button
                 type="button"
                 className={styles.btnSecondary}

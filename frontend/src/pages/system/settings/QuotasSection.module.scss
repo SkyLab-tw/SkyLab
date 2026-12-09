@@ -239,7 +239,8 @@
 
   > input,
   > select,
-  .picker > input {
+  .picker > input,
+  .inputWithAction > input {
     @include form-control;
 
     &::placeholder {
@@ -252,6 +253,28 @@
       cursor: not-allowed;
     }
   }
+}
+
+/* 欄位＋緊貼在右邊的動作鈕（AI 模型上限的「加入」）：輸入框撐滿，鈕跟欄位同高、不被拉伸 */
+.inputWithAction {
+  display: flex;
+  align-items: center;
+  gap: $spacing-8;
+
+  > input {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  > button {
+    flex: none;
+  }
+}
+
+/* 新增模型欄（輸入框＋「加入」）：寬卡片時不拉到整列那麼長，窄卡片（開著 AI 助手）時撐滿 */
+.addModelField {
+  width: 100%;
+  max-width: 480px;
 }
 
 /* 「無限制」勾選：同 PVE 對話框的勾選列（16px 勾選框、14px 文字），不撐滿整欄 */
