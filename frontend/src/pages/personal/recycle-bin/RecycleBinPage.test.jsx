@@ -1,0 +1,288 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import RecycleBinPage from "./RecycleBinPage";
+
+const mocks = vi.hoisted(() => ({
+  list: vi.fn(),
+  restore: vi.fn(),
+  purge: vi.fn(),
+  confirm: vi.fn(),
+  /* 帶參數時把參數接在 key 後面，斷言看得到筆數、原因這些值 */
+  t: (key, options) => {
+    if (!options) return key;
+    const { ns: _ns, defaultValue: _defaultValue, ...rest } = options;
+    return Object.keys(rest).length ? `${key} ${JSON.stringify(rest)}` : key;
+  },
+  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
+}));
+
+vi.mock("../../../services/recycleBin", () => ({
+  RecycleBinService: { list: mocks.list, restore: mocks.restore, purge: mocks.purge },
+}));
+vi.mock("react-i18next", async (importOriginal) => ({
+  ...await importOriginal(),
+  useTranslation: () => ({ t: mocks.t }),
+}));
+vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
+vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => mocks.confirm }));
+vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
+
+const DAY = 24 * 60 * 60 * 1000;
+
+function entry(kind, id, name, { detail = null, daysLeft = 20, by = null } = {}) {
+  const expires = Date.now() + daysLeft * DAY;
+  return {
+    kind,
+    id,
+    name,
+    detail,
+    trashed_at: new Date(expires - 30 * DAY).toISOString(),
+    expires_at: new Date(expires).toISOString(),
+    trashed_by_name: by?.name ?? null,
+    trashed_by_email: by?.email ?? null,
+  };
+}
+
+const ITEMS = [
+  entry("resource", "132", "web-lab-01", { detail: "VMID 132", daysLeft: 2.5 }),
+  entry("template", "t-1", "ubuntu-24", { daysLeft: 0.4 }),
+  entry("user_group", "g-1", "資管三甲", { daysLeft: 12.5 }),
+];
+
+const bin = (items, extra = {}) => ({ items, retention_days: 30, can_see_all: false, ...extra });
+
+let root;
+let host;
+
+async function settle() {
+  for (let round = 0; round < 3; round += 1) {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+}
+
+async function renderPage() {
+  await act(async () => { root.render(withQueryClient(<RecycleBinPage />, createTestQueryClient())); });
+  await act(settle);
+}
+
+const headers = () => [...host.querySelectorAll("thead th")].map((th) => th.textContent);
+const rows = () => [...host.querySelectorAll("tbody tr")];
+const rowFor = (name) => rows().find((row) => row.textContent.includes(name));
+const buttonIn = (scope, text) => [...scope.querySelectorAll("button")].find((button) => button.textContent === text);
+const batchButton = (text) => [...host.querySelectorAll('[role="region"] button')].find((button) => button.textContent.includes(text));
+const sourceSelect = () => host.querySelector("select");
+
+async function chooseSource(value) {
+  const select = sourceSelect();
+  await act(async () => {
+    select.value = value;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await act(settle);
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  mocks.list.mockResolvedValue(bin(ITEMS));
+  mocks.restore.mockResolvedValue({ message: "ok" });
+  mocks.purge.mockResolvedValue({ message: "ok" });
+  mocks.confirm.mockResolvedValue(true);
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+});
+
+describe("RecycleBinPage", () => {
+  test("lists each item with its detail line, a colored source badge and the days left", async () => {
+    await renderPage();
+
+    expect(rows()).toHaveLength(3);
+    const machine = rowFor("web-lab-01");
+    expect(machine.textContent).toContain("VMID 132");
+    const badge = [...machine.querySelectorAll("span")].find((span) => span.textContent === "RecycleBinPage.kind.resource");
+    expect(badge.className).toMatch(/tone_machine/);
+    const templateBadge = [...rowFor("ubuntu-24").querySelectorAll("span")].find((span) => span.textContent === "RecycleBinPage.kind.template");
+    expect(templateBadge.className).toMatch(/tone_template/);
+
+    /* 剩 2 天半算 2 天（只算完整的天數），3 天以內用警示色；不到一天另外寫 */
+    const machineLeft = [...machine.querySelectorAll("span")].find((span) => span.textContent.startsWith("RecycleBinPage.daysLeft"));
+    expect(machineLeft.textContent).toBe('RecycleBinPage.daysLeft {"count":2}');
+    expect(machineLeft.className).toMatch(/remainingWarn/);
+    expect(rowFor("ubuntu-24").textContent).toContain("RecycleBinPage.lessThanADay");
+    const groupLeft = [...rowFor("資管三甲").querySelectorAll("span")].find((span) => span.textContent.startsWith("RecycleBinPage.daysLeft"));
+    expect(groupLeft.textContent).toBe('RecycleBinPage.daysLeft {"count":12}');
+    expect(groupLeft.className).not.toMatch(/remainingWarn/);
+  });
+
+  test("only admins (can_see_all) get the deleted-by column, showing the name, else the email, else a dash", async () => {
+    await renderPage();
+    expect(headers()).not.toContain("RecycleBinPage.colTrashedBy");
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    mocks.list.mockResolvedValue(bin([
+      entry("resource", "132", "web-lab-01", { by: { name: "王小明", email: "a@example.com" } }),
+      entry("feedback", "f-1", "畫面跑版", { by: { email: "b@example.com" } }),
+      entry("user", "u-1", "c@example.com"),
+    ], { can_see_all: true }));
+    await renderPage();
+
+    const column = headers().indexOf("RecycleBinPage.colTrashedBy");
+    expect(column).toBeGreaterThan(-1);
+    const deleters = rows().map((row) => row.children[column].textContent);
+    expect(deleters).toEqual(["王小明", "b@example.com", "—"]);
+  });
+
+  test("the source filter lists All plus the sources present, in the fixed order, and narrows the list", async () => {
+    await renderPage();
+
+    const options = [...sourceSelect().options].map((option) => option.value);
+    expect(options).toEqual(["all", "resource", "template", "user_group"]);
+
+    await chooseSource("template");
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain("ubuntu-24");
+
+    await chooseSource("all");
+    expect(rows()).toHaveLength(3);
+  });
+
+  test("restoring a row calls the restore endpoint, toasts and refetches the list", async () => {
+    await renderPage();
+    expect(mocks.list).toHaveBeenCalledTimes(1);
+    mocks.list.mockResolvedValue(bin(ITEMS.slice(1)));
+
+    await act(async () => { buttonIn(rowFor("web-lab-01"), "RecycleBinPage.restore").click(); });
+    await act(settle);
+
+    expect(mocks.confirm).not.toHaveBeenCalled();
+    expect(mocks.restore).toHaveBeenCalledWith("resource", "132");
+    expect(mocks.toast.success).toHaveBeenCalledWith("RecycleBinPage.restored");
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(rowFor("web-lab-01")).toBeUndefined();
+  });
+
+  test("a refused restore shows the server's message", async () => {
+    mocks.restore.mockRejectedValue({ status: 409, message: "名稱已被新的範本使用" });
+    await renderPage();
+
+    await act(async () => { buttonIn(rowFor("ubuntu-24"), "RecycleBinPage.restore").click(); });
+    await act(settle);
+
+    expect(mocks.restore).toHaveBeenCalledWith("template", "t-1");
+    expect(mocks.toast.error).toHaveBeenCalledWith("名稱已被新的範本使用");
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+  });
+
+  test("purging asks first; machines get the PVE warning, other items the generic one", async () => {
+    await renderPage();
+
+    await act(async () => { buttonIn(rowFor("web-lab-01"), "RecycleBinPage.purge").click(); });
+    await act(settle);
+    expect(mocks.confirm).toHaveBeenLastCalledWith(expect.objectContaining({
+      message: "RecycleBinPage.purgeMessageResource",
+      danger: true,
+    }));
+    expect(mocks.purge).toHaveBeenCalledWith("resource", "132");
+    expect(mocks.toast.success).toHaveBeenCalledWith("RecycleBinPage.purged");
+
+    await act(async () => { buttonIn(rowFor("資管三甲"), "RecycleBinPage.purge").click(); });
+    await act(settle);
+    expect(mocks.confirm).toHaveBeenLastCalledWith(expect.objectContaining({ message: "RecycleBinPage.purgeMessage" }));
+    expect(mocks.purge).toHaveBeenLastCalledWith("user_group", "g-1");
+  });
+
+  test("cancelling the purge confirmation sends nothing", async () => {
+    mocks.confirm.mockResolvedValue(false);
+    await renderPage();
+
+    await act(async () => { buttonIn(rowFor("ubuntu-24"), "RecycleBinPage.purge").click(); });
+    await act(settle);
+
+    expect(mocks.confirm).toHaveBeenCalledTimes(1);
+    expect(mocks.purge).not.toHaveBeenCalled();
+  });
+
+  test("batch restore goes one request at a time, then toasts and clears the selection", async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    mocks.restore.mockImplementation(async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      inFlight -= 1;
+      return { message: "ok" };
+    });
+    await renderPage();
+
+    await act(async () => { host.querySelector('thead input[type="checkbox"]').click(); });
+    expect(host.textContent).toContain('RecycleBinPage.selectedCount {"count":3}');
+
+    await act(async () => { batchButton("RecycleBinPage.restore").click(); });
+    await act(settle);
+
+    expect(mocks.restore.mock.calls).toEqual([["resource", "132"], ["template", "t-1"], ["user_group", "g-1"]]);
+    expect(maxInFlight).toBe(1);
+    expect(mocks.toast.success).toHaveBeenCalledWith('RecycleBinPage.batchRestoredToast {"count":3}');
+    expect(host.querySelector('[role="region"]')).toBeNull();
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+  });
+
+  test("batch purge confirms with the count and machine note, reports partial failures with the first reason", async () => {
+    mocks.purge.mockImplementation(async (kind) => {
+      if (kind === "template") throw { status: 409, message: "範本仍在使用中" };
+      return { message: "ok" };
+    });
+    await renderPage();
+
+    const checkboxes = [...host.querySelectorAll('tbody input[type="checkbox"]')];
+    await act(async () => { checkboxes[0].click(); });
+    await act(async () => { checkboxes[1].click(); });
+    await act(async () => { batchButton("RecycleBinPage.purge").click(); });
+    await act(settle);
+
+    const options = mocks.confirm.mock.calls[0][0];
+    expect(options.title).toBe('RecycleBinPage.batchPurgeTitle {"count":2}');
+    expect(options.message).toContain('RecycleBinPage.batchPurgeMessage {"count":2}');
+    expect(options.message).toContain("RecycleBinPage.batchPurgeResourceNote");
+    expect(options.message).toContain("web-lab-01");
+    expect(options.danger).toBe(true);
+
+    expect(mocks.purge.mock.calls).toEqual([["resource", "132"], ["template", "t-1"]]);
+    expect(mocks.toast.error).toHaveBeenCalledWith(
+      'RecycleBinPage.batchPurgePartialToast {"succeeded":1,"failed":1,"reason":"範本仍在使用中"}',
+    );
+    expect(host.querySelector('[role="region"]')).toBeNull();
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+  });
+
+  test("an empty bin says how long deleted items are kept, using the server's retention", async () => {
+    mocks.list.mockResolvedValue(bin([], { retention_days: 14 }));
+    await renderPage();
+
+    expect(host.querySelector("table")).toBeNull();
+    expect(host.textContent).toContain("RecycleBinPage.emptyTitle");
+    expect(host.textContent).toContain('RecycleBinPage.emptyDescription {"days":14}');
+  });
+
+  test("a failed first load shows a retry and toasts once", async () => {
+    mocks.list.mockRejectedValue(new Error("gateway down"));
+    await renderPage();
+
+    expect(host.textContent).toContain("Error.retry");
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+    expect(mocks.toast.error).toHaveBeenCalledWith("gateway down");
+  });
+});

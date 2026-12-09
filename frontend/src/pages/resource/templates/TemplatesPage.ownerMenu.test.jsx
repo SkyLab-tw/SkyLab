@@ -16,6 +16,7 @@ import TemplatesPage from "./TemplatesPage";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
+  remove: vi.fn(),
   confirm: vi.fn(),
   t: (key) => key,
   toast: { success: vi.fn(), error: vi.fn() },
@@ -31,7 +32,7 @@ vi.mock("../../../services/templates", () => ({
     finishUpdateCycle: vi.fn(),
     cancelUpdateCycle: vi.fn(),
     retry: vi.fn(),
-    remove: vi.fn(),
+    remove: mocks.remove,
   },
 }));
 vi.mock("react-i18next", async (importOriginal) => ({
@@ -134,5 +135,26 @@ describe("TemplatesPage：範本選單依擁有者顯示管理動作", () => {
     const items = await openMenuOf("theirs");
     expect(items).toContain("TemplatesPage.menuEdit");
     expect(items).toContain("TemplatesPage.menuDelete");
+  });
+
+  /* 刪除範本改成立刻移到資源回收桶（回 { message }，不再排背景工作）：提示講回收桶、重抓清單 */
+  test("刪除範本：確認後移到資源回收桶並重抓清單", async () => {
+    mocks.list
+      .mockResolvedValueOnce({ data: [template({ id: 1, name: "mine" })] })
+      .mockResolvedValue({ data: [] });
+    mocks.confirm.mockResolvedValue(true);
+    mocks.remove.mockResolvedValue({ message: "Moved to recycle bin" });
+    await act(async () => { root.render(withQueryClient(<TemplatesPage />)); });
+    await flush();
+
+    await openMenuOf("mine");
+    const deleteItem = [...document.body.querySelectorAll("button")].find((b) => b.textContent.includes("TemplatesPage.menuDelete"));
+    await act(async () => { deleteItem.click(); });
+    await flush();
+
+    expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({ message: "TemplatesPage.deleteConfirmDesc", danger: true }));
+    expect(mocks.remove).toHaveBeenCalledWith(1);
+    expect(mocks.toast.success).toHaveBeenCalledWith("TemplatesPage.movedToRecycleBinToast");
+    expect(mocks.list).toHaveBeenCalledTimes(2);
   });
 });

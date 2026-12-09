@@ -1,0 +1,6 @@
+{
+  "recycleBin.itemNotFound": "この項目はごみ箱にありません。すでに復元されたか、完全に削除された可能性があります。",
+  "recycleBin.restoreConflict": "復元できません。元の名前または場所が、すでに別の項目で使われています。",
+  "recycleBin.restored": "復元しました",
+  "recycleBin.purged": "完全に削除しました"
+}

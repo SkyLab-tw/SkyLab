@@ -82,7 +82,7 @@ def test_attachment_model_is_registered() -> None:
     assert TeacherJudgeSessionAttachment.__tablename__ in SQLModel.metadata.tables
 
 
-def test_delete_session_data_removes_attachment_file(
+def test_purge_session_data_removes_attachment_file(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -102,6 +102,6 @@ def test_delete_session_data_removes_attachment_file(
     )
     path = attachment_service.storage_path(attachment)
 
-    session_service.delete_session_data(db, session)
+    session_service.purge_session_data(db, session)
 
     assert not path.exists()

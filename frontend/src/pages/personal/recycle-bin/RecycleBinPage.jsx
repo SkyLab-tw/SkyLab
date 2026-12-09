@@ -1,0 +1,550 @@
+import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { createColumnHelper, useTable } from "@tanstack/react-table";
+import styles from "./RecycleBinPage.module.scss";
+import PageHeader from "../../../components/PageHeader/PageHeader";
+import DataTable from "../../../components/DataTable/DataTable";
+import { baseFeatures } from "../../../components/DataTable/features";
+import { useTableFitContext } from "../../../components/DataTable/TableFitContext";
+import DataToolbar from "../../../components/DataToolbar/DataToolbar";
+import BatchBar, { BatchAction, BatchDivider } from "../../../components/DataToolbar/BatchBar";
+import SelectCheckbox from "../../../components/DataToolbar/SelectCheckbox";
+import LoadingState from "../../../components/LoadingState/LoadingState";
+import EmptyState from "../../../components/EmptyState/EmptyState";
+import ErrorState from "../../../components/ErrorState/ErrorState";
+import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
+import { RecycleBinService } from "../../../services/recycleBin";
+import { useRecycleBinCacheUpdater, useRecycleBinQuery } from "../../../queries/recycleBin";
+import { useLoadFailureMessage, useQueryView } from "../../../hooks/useQueryLoadState";
+import useRowSelection from "../../../hooks/useRowSelection";
+import useTableFit from "../../../hooks/useTableFit";
+import { useToast } from "../../../hooks/useToast";
+import { formatDate, formatDateTime } from "../../../utils/formatDate";
+import { joinList } from "../../../utils/joinList";
+import { runBatch } from "../../../utils/runBatch";
+
+/* 後端還沒回來時先用的保留天數（後端固定 30 天，以 API 的 retention_days 為準） */
+const DEFAULT_RETENTION_DAYS = 30;
+/* 剩這幾天以內（含不到一天）用警示色 */
+const WARN_DAYS = 3;
+const DAY_MS = 24 * 60 * 60 * 1000;
+/* 批量永久刪除的確認框最多列出幾筆名稱，其餘寫「等 N 筆」 */
+const BATCH_NAME_PREVIEW = 5;
+const EMPTY = Object.freeze([]);
+
+/** 來源（被刪的東西原本在哪個功能）：下拉選單的順序照這裡 */
+const KIND_ORDER = Object.freeze([
+  "resource",
+  "template",
+  "template_attachment",
+  "backup",
+  "course_environment",
+  "course_environment_file",
+  "class_week_file",
+  "user_group",
+  "user",
+  "feedback",
+  "judge_session",
+  "judge_script",
+]);
+
+/* 來源徽章的色系：同一類功能的東西同色（範本與它的附件、教學環境與它的檔案…），顏色定義在 SCSS 的 .tone_*。
+   主題色只有幾種，十二個來源各給一色會混成好幾個分不出來的藍綠，所以按功能分成六組 */
+const KIND_TONES = Object.freeze({
+  resource: "machine",
+  backup: "machine",
+  template: "template",
+  template_attachment: "template",
+  course_environment: "teaching",
+  course_environment_file: "teaching",
+  class_week_file: "teaching",
+  judge_session: "judge",
+  judge_script: "judge",
+  user_group: "account",
+  user: "account",
+  feedback: "feedback",
+});
+
+/** 列的 key：kind 不同的兩筆 id 可能一樣（例如兩種 UUID 表），所以一律帶 kind */
+function itemKey(item) {
+  return `${item.kind}:${item.id}`;
+}
+
+/**
+ * 距離自動永久刪除還有幾天：只算完整的天數（剩 29 天又 23 小時算 29 天），不把期限說得比實際長。
+ * 不到一天回 0；日期讀不懂回 null。
+ */
+function remainingDays(expiresAt, now) {
+  const ms = new Date(expiresAt).getTime() - now;
+  if (!Number.isFinite(ms)) return null;
+  return Math.max(0, Math.floor(ms / DAY_MS));
+}
+
+function kindLabel(t, kind) {
+  return t(`RecycleBinPage.kind.${kind}`, { defaultValue: kind });
+}
+
+function deleterName(item) {
+  return item.trashed_by_name || item.trashed_by_email || "—";
+}
+
+/* ── 窄版收欄（useTableFit，樣式規範「表格」規則四） ──
+   依序收起刪除時間、刪除者、來源；勾選、名稱、剩餘、操作永遠在。
+   來源徽章與刪除者收進名稱底下（這一筆是什麼、誰刪的），刪除時間收進剩餘底下（時間放一起）。
+   欄寬只寫在這裡：完整日期時間（2026/12/08 14:20:00）要 170px；操作欄兩顆淡底鈕，
+   中文、日文排得下一列，英文（Restore／Delete forever）在 190px 會換成上下兩顆。
+   管理員多刪除者一欄，全部 1028px：1366 筆電（約 944px）收掉刪除時間剩 858px；
+   1440 開著 AI 助手（約 567px）收到只剩勾選、名稱、剩餘、操作 548px 也放得下。
+   手機（約 448px）收到底仍放不下，橫捲並固定勾選框與名稱 */
+const BASE_FIT_COLUMNS = [
+  { id: "select", width: 48, pinNext: true },
+  { id: "name", width: 190 },
+  { id: "kind", width: 140, fold: 3 },
+  { id: "trashed_at", width: 170, fold: 1 },
+  { id: "remaining", width: 120 },
+  { id: "actions", width: 190 },
+];
+const FIT_COLUMNS = Object.freeze(BASE_FIT_COLUMNS);
+const ADMIN_FIT_COLUMNS = Object.freeze([
+  ...BASE_FIT_COLUMNS.slice(0, 3),
+  { id: "trashed_by", width: 170, fold: 2 },
+  ...BASE_FIT_COLUMNS.slice(3),
+]);
+
+/* ── 表格欄位（TanStack Table v9）──
+   欄位定義放模組層級：v9 的 FlexRender 把函式型的 header／cell 當元件掛載，render 裡新建會讓整格重新掛載。
+   會變的頁面狀態（勾選、操作中、目前時間）經 table meta 交給各欄，在 cell 的箭頭函式裡讀出來再傳給元件 */
+const columnHelper = createColumnHelper();
+
+function HeaderLabel({ column }) {
+  const { t } = useTranslation("personal");
+  return t(column.columnDef.meta.headerKey);
+}
+
+function KindBadge({ kind }) {
+  const { t } = useTranslation("personal");
+  const tone = KIND_TONES[kind] ?? "other";
+  return <span className={`${styles.kindBadge} ${styles[`tone_${tone}`]}`}>{kindLabel(t, kind)}</span>;
+}
+
+/* 名稱＋補充說明（VMID、所屬範本…）；窄版收起的來源與刪除者畫在底下 */
+function NameCell({ item }) {
+  const { t } = useTranslation("personal");
+  const fit = useTableFitContext();
+  return (
+    <>
+      <div className={styles.name}>{item.name}</div>
+      {item.detail && <div className={styles.subLine}>{item.detail}</div>}
+      {fit.isFolded("kind") && (
+        <div className={styles.foldedBadge}><KindBadge kind={item.kind} /></div>
+      )}
+      {fit.isFolded("trashed_by") && (
+        <div className={styles.subLine}>{t("RecycleBinPage.foldedTrashedBy", { name: deleterName(item) })}</div>
+      )}
+    </>
+  );
+}
+
+function TrashedByCell({ item }) {
+  const name = deleterName(item);
+  /* 有名稱時把信箱放進 title：同名的人分得出來 */
+  const title = item.trashed_by_name && item.trashed_by_email ? item.trashed_by_email : undefined;
+  return <span className={styles.wrap} title={title}>{name}</span>;
+}
+
+function TrashedAtCell({ value }) {
+  return formatDateTime(value);
+}
+
+/* 剩幾天：3 天以內用警示色；完整的到期時間在 title。窄版收起的刪除時間接在底下 */
+function RemainingCell({ item, now }) {
+  const { t } = useTranslation("personal");
+  const fit = useTableFitContext();
+  const days = remainingDays(item.expires_at, now);
+  const label = days == null
+    ? "—"
+    : days < 1
+      ? t("RecycleBinPage.lessThanADay")
+      : t("RecycleBinPage.daysLeft", { count: days });
+  const warn = days != null && days <= WARN_DAYS;
+  return (
+    <>
+      <span
+        className={warn ? styles.remainingWarn : styles.remaining}
+        title={days == null ? undefined : t("RecycleBinPage.expiresAtTitle", { time: formatDateTime(item.expires_at) })}
+      >
+        {label}
+      </span>
+      {fit.isFolded("trashed_at") && (
+        <div className={styles.subLine} title={formatDateTime(item.trashed_at)}>
+          {t("RecycleBinPage.foldedTrashedAt", { date: formatDate(item.trashed_at) })}
+        </div>
+      )}
+    </>
+  );
+}
+
+function RowActions({ item, busy, onRestore, onPurge }) {
+  const { t } = useTranslation("personal");
+  return (
+    <div className={styles.actions}>
+      <button
+        type="button"
+        className={styles.actionBtn}
+        disabled={busy}
+        onClick={() => onRestore(item)}
+        aria-label={t("RecycleBinPage.restoreAria", { name: item.name })}
+      >
+        {t("RecycleBinPage.restore")}
+      </button>
+      <button
+        type="button"
+        className={styles.actionBtnDanger}
+        disabled={busy}
+        onClick={() => onPurge(item)}
+        aria-label={t("RecycleBinPage.purgeAria", { name: item.name })}
+      >
+        {t("RecycleBinPage.purge")}
+      </button>
+    </div>
+  );
+}
+
+function SelectAllHeader({ checked, indeterminate, onToggle }) {
+  const { t } = useTranslation("personal");
+  return (
+    <SelectCheckbox
+      cell
+      checked={checked}
+      indeterminate={indeterminate}
+      onToggle={onToggle}
+      ariaLabel={t("RecycleBinPage.selectAllAria")}
+    />
+  );
+}
+
+function RowSelectCell({ item, selected, onToggle }) {
+  const { t } = useTranslation("personal");
+  return (
+    <SelectCheckbox
+      cell
+      checked={selected}
+      onToggle={(shiftKey) => onToggle(item.key, shiftKey)}
+      ariaLabel={t("RecycleBinPage.selectRowAria", { name: item.name })}
+    />
+  );
+}
+
+function columnMeta(headerKey, extra) {
+  return { headerKey, thClassName: styles.th, tdClassName: styles.td, ...extra };
+}
+
+const selectColumn = columnHelper.display({
+  id: "select",
+  header: ({ table }) => <SelectAllHeader {...table.options.meta.selectAll} />,
+  cell: ({ row, table }) => (
+    <RowSelectCell
+      item={row.original}
+      selected={table.options.meta.isSelected(row.original.key)}
+      onToggle={table.options.meta.onToggleSelect}
+    />
+  ),
+  meta: { thClassName: styles.th, tdClassName: styles.td },
+});
+
+const nameColumn = columnHelper.display({
+  id: "name",
+  header: HeaderLabel,
+  cell: ({ row }) => <NameCell item={row.original} />,
+  meta: columnMeta("RecycleBinPage.colName"),
+});
+
+const kindColumn = columnHelper.display({
+  id: "kind",
+  header: HeaderLabel,
+  cell: ({ row }) => <KindBadge kind={row.original.kind} />,
+  meta: columnMeta("RecycleBinPage.colSource"),
+});
+
+const trashedByColumn = columnHelper.display({
+  id: "trashed_by",
+  header: HeaderLabel,
+  cell: ({ row }) => <TrashedByCell item={row.original} />,
+  meta: columnMeta("RecycleBinPage.colTrashedBy"),
+});
+
+const tailColumns = [
+  columnHelper.display({
+    id: "trashed_at",
+    header: HeaderLabel,
+    cell: ({ row }) => <TrashedAtCell value={row.original.trashed_at} />,
+    meta: columnMeta("RecycleBinPage.colTrashedAt"),
+  }),
+  columnHelper.display({
+    id: "remaining",
+    header: HeaderLabel,
+    cell: ({ row, table }) => <RemainingCell item={row.original} now={table.options.meta.now} />,
+    meta: columnMeta("RecycleBinPage.colRemaining"),
+  }),
+  columnHelper.display({
+    id: "actions",
+    header: HeaderLabel,
+    cell: ({ row, table }) => {
+      const meta = table.options.meta;
+      return (
+        <RowActions
+          item={row.original}
+          busy={meta.isBusy(row.original.key)}
+          onRestore={meta.onRestore}
+          onPurge={meta.onPurge}
+        />
+      );
+    },
+    meta: columnMeta("RecycleBinPage.colActions"),
+  }),
+];
+
+/* 刪除者只有管理員（can_see_all）看得到；欄位順序要跟 FIT_COLUMNS／ADMIN_FIT_COLUMNS 一致 */
+const userColumns = columnHelper.columns([selectColumn, nameColumn, kindColumn, ...tailColumns]);
+const adminColumns = columnHelper.columns([selectColumn, nameColumn, kindColumn, trashedByColumn, ...tailColumns]);
+
+/* 回應裡的項目加上列的 key；模組層級的函式讓 useQuery 的 select 結果能被快取 */
+function selectBin(data) {
+  return {
+    items: (data?.items ?? EMPTY).map((item) => ({ ...item, key: itemKey(item) })),
+    retentionDays: data?.retention_days ?? DEFAULT_RETENTION_DAYS,
+    canSeeAll: Boolean(data?.can_see_all),
+  };
+}
+
+export default function RecycleBinPage() {
+  const { t } = useTranslation("personal");
+  const toast = useToast();
+  const confirm = useConfirm();
+  const binQuery = useRecycleBinQuery({ select: selectBin });
+  const binCache = useRecycleBinCacheUpdater();
+  const view = useQueryView(binQuery);
+  const items = binQuery.data?.items ?? EMPTY;
+  const canSeeAll = binQuery.data?.canSeeAll ?? false;
+  const retentionDays = binQuery.data?.retentionDays ?? DEFAULT_RETENTION_DAYS;
+  /* 剩幾天以這份資料抓回來的時間為準（有列時一定已經抓到過）：背景每 30 秒重抓一次，數字跟著更新 */
+  const now = binQuery.dataUpdatedAt;
+
+  /* 同一串讀取失敗只提示一次（背景重抓失敗沿用舊清單） */
+  const loadFailed = useLoadFailureMessage(binQuery, t("Error.generic", { ns: "common" }));
+  useEffect(() => {
+    if (loadFailed) toast.error(loadFailed);
+  }, [loadFailed, toast]);
+
+  /* 來源篩選：「全部」＋清單裡出現過的來源（照 KIND_ORDER；後端日後多的來源接在最後）。
+     選中的來源被清空了（最後一筆還原或永久刪除）就回到「全部」 */
+  const [source, setSource] = useState("all");
+  const counts = new Map();
+  items.forEach((item) => counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1));
+  const sourceOptions = [
+    ...KIND_ORDER.filter((kind) => counts.has(kind)),
+    ...[...counts.keys()].filter((kind) => !KIND_ORDER.includes(kind)),
+  ];
+  const activeSource = source !== "all" && counts.has(source) ? source : "all";
+  const shown = activeSource === "all" ? items : items.filter((item) => item.kind === activeSource);
+
+  /* 勾選：只認畫面上看得到的；換來源或重抓後消失的自動取消勾選 */
+  const selection = useRowSelection(shown.map((item) => item.key));
+  const selectedItems = shown.filter((item) => selection.isSelected(item.key));
+  const [batchProgress, setBatchProgress] = useState(null); // { action, done, total }
+  /* 單筆還原／永久刪除進行中的列（key）：那一列的按鈕先停用 */
+  const [pendingKeys, setPendingKeys] = useState(() => new Set());
+
+  function markPending(key, pending) {
+    setPendingKeys((prev) => {
+      const next = new Set(prev);
+      if (pending) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }
+
+  /* 成功後全站查詢一起失效：還原的東西要在原本的功能頁出現，永久刪除會釋放配額與 IP；
+     沒有一筆成功時只重抓回收桶（項目可能已經被別人處理或到期） */
+  function refreshAfter(succeeded) {
+    return succeeded > 0 ? binCache.invalidateEverything() : binCache.invalidate();
+  }
+
+  async function restoreOne(item) {
+    if (pendingKeys.has(item.key) || batchProgress) return;
+    markPending(item.key, true);
+    let succeeded = 0;
+    try {
+      await RecycleBinService.restore(item.kind, item.id);
+      succeeded = 1;
+      toast.success(t("RecycleBinPage.restored"));
+    } catch (e) {
+      toast.error(e?.message ?? t("Error.generic", { ns: "common" }));
+    }
+    await refreshAfter(succeeded);
+    markPending(item.key, false);
+  }
+
+  async function purgeOne(item) {
+    if (pendingKeys.has(item.key) || batchProgress) return;
+    /* 機器的永久刪除會動到 PVE（磁碟、IP、備份），講清楚 */
+    const ok = await confirm({
+      title: t("RecycleBinPage.purgeTitle", { name: item.name }),
+      message: t(item.kind === "resource" ? "RecycleBinPage.purgeMessageResource" : "RecycleBinPage.purgeMessage"),
+      confirmText: t("RecycleBinPage.purge"),
+      danger: true,
+    });
+    if (!ok) return;
+    markPending(item.key, true);
+    let succeeded = 0;
+    try {
+      await RecycleBinService.purge(item.kind, item.id);
+      succeeded = 1;
+      toast.success(t("RecycleBinPage.purged"));
+    } catch (e) {
+      toast.error(e?.message ?? t("Error.generic", { ns: "common" }));
+    }
+    await refreshAfter(succeeded);
+    markPending(item.key, false);
+  }
+
+  /* 批量：沒有後端批量 API，逐筆依序送出（concurrency 1，不會同時打幾十個請求）；
+     一筆失敗不影響其他筆，做完提示成功與失敗各幾筆（附第一個失敗原因），重抓清單並清掉勾選 */
+  async function runBatchAction(action) {
+    const targets = selectedItems;
+    if (!targets.length || batchProgress) return;
+    const restoring = action === "restore";
+    if (!restoring) {
+      /* 確認框寫筆數、勾到機器時補一句 PVE 會怎樣，最後列出名稱（最多 5 筆，其餘「等 N 筆」） */
+      const names = targets.map((item) => item.name);
+      const rest = names.length - BATCH_NAME_PREVIEW;
+      const lines = [t("RecycleBinPage.batchPurgeMessage", { count: targets.length })];
+      if (targets.some((item) => item.kind === "resource")) lines.push(t("RecycleBinPage.batchPurgeResourceNote"));
+      lines.push(`${joinList(names.slice(0, BATCH_NAME_PREVIEW))}${rest > 0 ? ` ${t("RecycleBinPage.batchNamesMore", { count: rest })}` : ""}`);
+      const ok = await confirm({
+        title: t("RecycleBinPage.batchPurgeTitle", { count: targets.length }),
+        message: lines.join("\n"),
+        confirmText: t("RecycleBinPage.batchPurgeConfirm", { count: targets.length }),
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    setBatchProgress({ action, done: 0, total: targets.length });
+    const res = await runBatch(
+      targets,
+      (item) => (restoring
+        ? RecycleBinService.restore(item.kind, item.id)
+        : RecycleBinService.purge(item.kind, item.id)),
+      {
+        concurrency: 1,
+        onProgress: ({ done, total }) => setBatchProgress({ action, done, total }),
+      },
+    );
+    if (res.failed === 0) {
+      toast.success(t(restoring ? "RecycleBinPage.batchRestoredToast" : "RecycleBinPage.batchPurgedToast", { count: res.succeeded }));
+    } else {
+      const firstError = res.results.find((result) => !result.ok)?.error;
+      toast.error(t(restoring ? "RecycleBinPage.batchRestorePartialToast" : "RecycleBinPage.batchPurgePartialToast", {
+        succeeded: res.succeeded,
+        failed: res.failed,
+        reason: firstError?.message ?? t("Error.generic", { ns: "common" }),
+      }));
+    }
+    selection.clear();
+    setBatchProgress(null);
+    await refreshAfter(res.succeeded);
+  }
+
+  const table = useTable({
+    features: baseFeatures,
+    columns: canSeeAll ? adminColumns : userColumns,
+    data: shown,
+    getRowId: (item) => item.key,
+    meta: {
+      now,
+      selectAll: {
+        checked: selection.allSelected,
+        indeterminate: selection.someSelected,
+        onToggle: selection.toggleAll,
+      },
+      isSelected: selection.isSelected,
+      onToggleSelect: selection.toggle,
+      isBusy: (key) => batchProgress != null || pendingKeys.has(key),
+      onRestore: restoreOne,
+      onPurge: purgeOne,
+    },
+  });
+  const fit = useTableFit(canSeeAll ? ADMIN_FIT_COLUMNS : FIT_COLUMNS);
+
+  /* 勾選狀態下（已勾了至少一筆）點整列也是勾選；列裡的按鈕照舊 */
+  const rowClassName = (row) => [
+    styles.tr,
+    selection.isSelected(row.original.key) ? styles.trSelected : "",
+    selection.selecting ? styles.trClickable : "",
+  ].filter(Boolean).join(" ");
+  const rowProps = (row) => ({
+    onClick: (event) => { selection.rowClick(row.original.key, event); },
+  });
+
+  return (
+    <div className={styles.page}>
+      <PageHeader title={t("RecycleBinPage.title")} />
+
+      {/* 平常是來源篩選；勾選後原地換成批量還原／永久刪除（同一個高度，表格不會跳） */}
+      <DataToolbar
+        selecting={selectedItems.length > 0}
+        batch={(
+          <BatchBar
+            countLabel={t("RecycleBinPage.selectedCount", { count: selectedItems.length })}
+            onClear={selection.clear}
+            progress={batchProgress && {
+              text: t(batchProgress.action === "restore" ? "RecycleBinPage.batchRestoring" : "RecycleBinPage.batchPurging", batchProgress),
+              done: batchProgress.done,
+              total: batchProgress.total,
+            }}
+          >
+            <BatchAction icon="restore_from_trash" label={t("RecycleBinPage.restore")} onClick={() => runBatchAction("restore")} />
+            <BatchDivider />
+            <BatchAction icon="delete_forever" label={t("RecycleBinPage.purge")} danger onClick={() => runBatchAction("purge")} />
+          </BatchBar>
+        )}
+      >
+        <label className={styles.sourceFilter}>
+          <span>{t("RecycleBinPage.sourceLabel")}</span>
+          <select value={activeSource} onChange={(event) => setSource(event.target.value)}>
+            <option value="all">{t("RecycleBinPage.sourceOption", { label: t("RecycleBinPage.sourceAll"), count: items.length })}</option>
+            {sourceOptions.map((kind) => (
+              <option key={kind} value={kind}>
+                {t("RecycleBinPage.sourceOption", { label: kindLabel(t, kind), count: counts.get(kind) })}
+              </option>
+            ))}
+          </select>
+        </label>
+      </DataToolbar>
+
+      <div className={styles.content}>
+        {view.loading ? (
+          <LoadingState fullPage />
+        ) : view.error ? (
+          <ErrorState onRetry={view.retry} />
+        ) : items.length === 0 ? (
+          <EmptyState
+            icon="delete_outline"
+            title={t("RecycleBinPage.emptyTitle")}
+            description={t("RecycleBinPage.emptyDescription", { days: retentionDays })}
+          />
+        ) : (
+          <div ref={fit.ref} className={styles.tableWrap}>
+            <DataTable
+              table={table}
+              fit={fit}
+              className={styles.table}
+              rowClassName={rowClassName}
+              rowProps={rowProps}
+            />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

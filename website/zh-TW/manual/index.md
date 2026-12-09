@@ -14,6 +14,7 @@
 - [我的申請](/zh-TW/manual/my-requests)：申請表單、使用時段、配額、申請單狀態
 - [我的資源](/zh-TW/manual/my-resources)：你的機器清單、主控台與電源操作
 - [資源詳情](/zh-TW/manual/resource-detail)：登入資料、監控、調整規格、快照、備份、防火牆、延期、密碼、共享
+- [資源回收桶](/zh-TW/manual/recycle-bin)：刪除的機器、範本、備份與檔案保留 30 天，可還原或永久刪除
 - [防火牆](/zh-TW/manual/firewall)：自己機器的規則，以及看得到別人的哪些部分
 - [快速練習](/zh-TW/manual/quick-practice)：不用申請就啟動老師發布的環境
 - [課程](/zh-TW/manual/courses)：每週內容、實驗機、進度

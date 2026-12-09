@@ -14,6 +14,7 @@ Everything you need from the first login to a running machine.
 - [My Requests](/manual/my-requests) — the request form, time windows, quotas, request states
 - [My Resources](/manual/my-resources) — the list of your machines, their consoles and power actions
 - [Resource Detail](/manual/resource-detail) — login details, monitoring, spec changes, snapshots, backups, firewall, extension, passwords, sharing
+- [Recycle Bin](/manual/recycle-bin) — deleted machines, templates, backups and files kept for 30 days, to restore or delete forever
 - [Firewall](/manual/firewall) — rules for your machines and what you can see of others
 - [Quick Practice](/manual/quick-practice) — launching a teacher-published environment without a request
 - [Courses](/manual/courses) — weekly content, lab machines, progress

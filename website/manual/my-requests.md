@@ -139,7 +139,7 @@ When you have spec change or expiry extension requests, a second table, **Spec C
 2. If it shows **Apply Failed** or **Apply Interrupted**, hover over the icon to read why, then click **Apply Again**.
 3. Click **Cancel** to withdraw a request that is pending or approved but not applied yet.
 
-An approved expiry extension, or an approved change to no expiry, takes effect immediately and shows **Applied**. If the machine was deleted, its open request is cancelled automatically (the info icon says so).
+An approved expiry extension, or an approved change to no expiry, takes effect immediately and shows **Applied**. If the machine is deleted permanently, its open request is cancelled automatically (the info icon says so). While the machine is in the [Recycle Bin](/manual/recycle-bin), an open request is kept but can be approved only after the machine is restored, and no new requests can be submitted in the meantime.
 
 ![Apply or cancel a spec change (numbers match the steps above)](/manual-shots/en/my-requests/s11.webp)
 
@@ -167,7 +167,7 @@ An approved expiry extension, or an approved change to no expiry, takes effect i
 - When the end time passes, the machine is shut down and cannot be started again, but it is not deleted. To keep using it, request an extension on the machine's detail page (**Advanced Settings › Lifecycle**) or submit a new request; teachers can also ask there to change the machine to no expiry.
 - A request with no end date shows its **Reserved Period** as the start time followed by "~ No end date". Such a machine is not shut down for reaching the end of a period; to take it back later, an administrator adjusts the expiry date on the machine's detail page.
 - A request still pending, or approved but never created, when its period ends becomes **Expired**.
-- Requests whose machine was deleted or converted to a template are no longer listed.
+- Requests whose machine was deleted (including moved to the Recycle Bin) or converted to a template are no longer listed; when the machine is restored from the Recycle Bin, its request is listed again.
 - You can submit at most 20 requests per minute.
 
 ## Related

@@ -124,7 +124,7 @@ The button looks dimmed while a proposal is waiting or the checklist is empty; c
 2. Choose:
    - **Move to another week** — pick an empty week and click **Save week**. Students then see the check in that week.
    - **Copy to another week** — pick an empty week and click **Duplicate**. Only the checklist is copied; the conversation, scripts and run results are not.
-   - **Delete** — confirm. The check, its scripts and its results are deleted and cannot be restored.
+   - **Delete** — confirm. The check moves to the [Recycle Bin](/manual/recycle-bin) together with its scripts and run results, and can be restored for 30 days. The week becomes empty, so you can create a new check for it; once the week has a new check, the old one can no longer be restored.
 3. Moving and copying are disabled when every week already has a check.
 
 ![Move, copy or delete a week's check (numbers match the steps above)](/manual-shots/en/ai-judge/s10.webp)

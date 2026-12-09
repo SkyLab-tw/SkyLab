@@ -8,9 +8,10 @@ from datetime import datetime
 from typing import Any
 
 import sqlalchemy as sa
-from sqlmodel import Column, Field, SQLModel
+from sqlmodel import Column, Field
 
 from .base import get_datetime_utc
+from .trash import Trashable
 
 
 class TeacherJudgeScriptStatus(str, enum.Enum):
@@ -32,7 +33,7 @@ class TeacherJudgeScriptLanguage(str, enum.Enum):
     bat = "bat"
 
 
-class TeacherJudgeScriptArtifact(SQLModel, table=True):
+class TeacherJudgeScriptArtifact(Trashable, table=True):
     """Reusable managed script generated from a rubric analysis snapshot."""
 
     __tablename__ = "teacher_judge_script_artifacts"

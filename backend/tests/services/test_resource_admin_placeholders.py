@@ -99,6 +99,10 @@ def pve(monkeypatch: pytest.MonkeyPatch):
             "get_resources_by_vmids",
             lambda *, session, vmids: {},
         )
+        # 這裡沒有機器在資源回收桶裡
+        monkeypatch.setattr(
+            resource_service.resource_repo, "trashed_vmids", lambda *, session: set()
+        )
         monkeypatch.setattr(
             resource_service.resource_repo,
             "sync_ip_cache_many",

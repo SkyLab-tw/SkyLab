@@ -32,6 +32,7 @@ from app.models import (
     TeachingClassStudentMachine,
     User,
 )
+from app.repositories import resource as resource_repo
 from app.schemas.classroom import ClassroomStudent, ClassroomVm
 from app.services.classroom.presence import classroom_presence_hub
 from app.services.classroom.vnc_session_manager import (
@@ -99,6 +100,10 @@ def require_can_watch_class(
     ).first()
     if machine is None:
         raise PermissionDeniedError(t("classroom.machine_not_in_class"))
+    # 被刪到資源回收桶的學生機器，建機紀錄還掛在班級名下（這裡查的不是資源列），
+    # 但它不能再被觀看或接管
+    if resource_repo.is_resource_trashed(session=session, vmid=vmid):
+        raise NotFoundError(t("classroom.resource_not_found", vmid=vmid))
     node = session.get(TeachingClassMachineNode, machine.machine_node_id)
     if node is None or node.resource_type.lower() == "lxc":
         raise BadRequestError(t("classroom.watch_vm_only"))
@@ -207,6 +212,8 @@ def list_class_students(
     machines_by_enrollment: dict[uuid.UUID, list[TeachingClassStudentMachine]] = {}
     for machine in machines:
         machines_by_enrollment.setdefault(machine.class_student_id, []).append(machine)
+    # 在資源回收桶裡的機器不列進監看牆：它已經關機，也不能觀看
+    trashed_vmids = resource_repo.trashed_vmids(session=session) if machines else set()
     listing = {
         int(row["vmid"]): row
         for row in cluster_resources
@@ -226,7 +233,7 @@ def list_class_students(
         vms: list[ClassroomVm] = []
         for machine in machines_by_enrollment.get(enrollment.id, []):
             node = nodes.get(machine.machine_node_id)
-            if machine.vmid is None or node is None:
+            if machine.vmid is None or node is None or machine.vmid in trashed_vmids:
                 continue
             info = listing.get(machine.vmid, {})
             vms.append(

@@ -24,7 +24,7 @@ Every signed-in user: students, teachers and administrators.
 2. Each meter reads "used / limit". When there is no limit (for example for administrators) it shows "(unlimited)".
 3. When any meter reaches 90% it turns red and a hint appears with a **View my requests** link. To get more resources, request a spec change on an existing machine or free up a machine you no longer need.
 
-Only personal machines count toward the quota. Class and course machines do not.
+Only personal machines count toward the quota. Class and course machines do not. A machine you deleted still counts while it is in the Recycle Bin, until it is deleted permanently (see [Recycle Bin](/manual/recycle-bin)).
 
 ![Check your quota (numbers match the steps above)](/manual-shots/en/my-resources/s01.webp)
 
@@ -106,8 +106,10 @@ Prefer **Shutdown** and **Reboot**; the forced actions can lose unsaved data ins
 ### Delete a machine
 
 1. Open **More actions** (⋮) and click **Delete**.
-2. Confirm in the dialog. Deletion cannot be undone.
-3. The deletion is queued. You can follow its progress on the [Background Jobs](/manual/jobs) page.
+2. The confirmation dialog explains that the machine will move to the Recycle Bin and be deleted permanently after 30 days. Click **Delete** if you are sure.
+3. A message reads **Moved "`<name>`" to the Recycle Bin** and the machine leaves the list.
+
+The machine is shut down and kept on PVE as it was. Within 30 days you can restore it from the [Recycle Bin](/manual/recycle-bin), with the same IP address and public services as before. Until then it still uses your quota, disk space and IP address; to free them right away, click **Delete forever** for it in the Recycle Bin. Moving a machine to the Recycle Bin doesn't create a background job: the deletion is queued only when the machine is deleted forever (or the 30 days are up), and you can then follow it on the [Background Jobs](/manual/jobs) page.
 
 **Delete** is not offered for class machines, for machines shared with you, or for single machines inside a course or quick practice environment.
 
@@ -139,7 +141,7 @@ The row shows the requested cores and memory and the expiry date (the end of the
 A row with **Provisioning Failed** (the machine could not be created) or **Start failed** (it was created but could not start) has a **More actions** (⋮) menu with two choices:
 
 1. **Rebuild** (provisioning failed) or **Restart** (start failed): tries again.
-2. **Delete**: removes the failed machine and cancels its request. Submit a new request if you still need one.
+2. **Delete**: removes the failed machine and cancels its request. If the machine already exists on PVE, it moves to the [Recycle Bin](/manual/recycle-bin); if it doesn't, it is removed right away. Submit a new request if you still need one.
 
 ![Retry or remove a machine that failed (numbers match the steps above)](/manual-shots/en/my-resources/s11.webp)
 
@@ -210,9 +212,9 @@ When you no longer need it, click **Remove Config**; the config file you downloa
 
 ## Limits and behaviour to know
 
-- Your personal machines count toward the quota shown at the top. The instance count also includes requests still waiting for review.
+- Your personal machines count toward the quota shown at the top. The instance count also includes requests still waiting for review and machines in the Recycle Bin.
 - **Start** is disabled outside the approved time window of a personal request. The menu explains why: "The time window hasn't started yet" or "The time window has ended, so it can't be started". To keep using a machine whose window has ended, request an expiry extension under **Advanced Settings › Lifecycle** on the detail page, or submit a new request.
-- When a time window ends, the machine is shut down but not deleted. When an expiry date passes, the machine is stopped first and then queued for deletion after a grace period set by the administrator (see [Resource Policies](/manual/governance)).
+- When a time window ends, the machine is shut down but not deleted. When an expiry date passes, the machine is stopped first and then queued for deletion after a grace period set by the administrator (see [Resource Policies](/manual/governance)). The platform carries out this deletion itself, and it skips the Recycle Bin.
 - Machines shared with you, and machines inside environments, cannot be deleted from this page.
 - Power actions are refused when you are not allowed to control the machine; in that case the **Actions** column only repeats the status.
 - **WireGuard Config** only reaches the machines listed on this page that are running and that you are allowed to control: SSH (port 22) on every machine, and Remote Desktop (port 3389) on virtual machines. A machine that has just started takes a minute or two to become reachable; a machine outside its time window or past its expiry date can't be reached.
@@ -223,5 +225,6 @@ When you no longer need it, click **Remove Config**; the config file you downloa
 - [Resource Detail](/manual/resource-detail) — everything you can do with one machine
 - [My Requests](/manual/my-requests) — request a new machine and follow its review
 - [Quick Practice](/manual/quick-practice) — start a ready-made practice environment
+- [Recycle Bin](/manual/recycle-bin) — restore or permanently delete machines you deleted
 - [Background Jobs](/manual/jobs) — follow queued deletions and other background jobs
 - [Concepts](/concepts) — VMs, containers, quotas and time windows explained

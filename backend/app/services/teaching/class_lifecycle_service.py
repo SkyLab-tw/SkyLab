@@ -17,6 +17,7 @@ from app.domain.class_schedule import Slot
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
     INSTRUCTOR_ENROLLMENT_STATUS,
+    AuditAction,
     BatchProvisionJob,
     BatchProvisionJobStatus,
     BatchProvisionTask,
@@ -32,14 +33,16 @@ from app.models import (
     UserRole,
 )
 from app.models.base import get_datetime_utc
+from app.models.trash import with_trashed
 from app.repositories import resource as resource_repo
 from app.schemas.teaching_class import ScheduleSlotIn
 from app.services.course import weekly_task_service
 from app.services.course_environment import upload_store
 from app.services.proxmox import proxmox_service
-from app.services.resource import deletion_service, resource_service
+from app.services.recycle_bin.core import mark_trashed
+from app.services.resource import deletion_service, machine_trash, resource_service
 from app.services.teaching import class_capacity_service, class_schedule_service
-from app.services.user import roster_invite_service
+from app.services.user import audit_service, roster_invite_service
 
 logger = logging.getLogger(__name__)
 
@@ -193,27 +196,54 @@ def remove_task_file_blob(storage_key: str | None) -> None:
     upload_store.remove_blob(weekly_task_service.TASK_FILE_ROOT, storage_key)
 
 
+def trash_task_file(
+    session: Session, task_file: TeachingClassTaskFile, *, actor_id: uuid.UUID
+) -> None:
+    """老師移除教材：移到資源回收桶（紀錄與磁碟上的檔案都留著）。不 commit。"""
+    mark_trashed(task_file, actor_id=actor_id)
+    session.add(task_file)
+    audit_service.log_action(
+        session=session,
+        user_id=actor_id,
+        action=AuditAction.recycle_bin_trash,
+        details=f"Moved class material {task_file.filename} to the recycle bin",
+        commit=False,
+    )
+
+
+def purge_task_file(session: Session, task_file: TeachingClassTaskFile) -> None:
+    """真正刪除教材：紀錄與磁碟上的檔案（回收桶的永久刪除與到期清除）。"""
+    storage_key = task_file.storage_key
+    session.delete(task_file)
+    session.commit()
+    remove_task_file_blob(storage_key)
+
+
 def _weeks_with_content(
-    session: Session, weeks: Sequence[TeachingClassWeek]
+    session: Session,
+    weeks: Sequence[TeachingClassWeek],
+    *,
+    include_trashed: bool = False,
 ) -> list[TeachingClassWeek]:
-    """這些課次裡已經有內容的：填了主題、發布了、有教材，或有 AI 導師檢查。"""
+    """這些課次裡已經有內容的：填了主題、發布了、有教材，或有 AI 導師檢查。
+
+    ``include_trashed=True`` 連資源回收桶裡的教材與對話也算：它們還掛在課次上，
+    課次一刪，教材的紀錄會跟著外鍵消失（磁碟上的檔案沒人收）、對話的外鍵則會擋下刪除。
+    """
     ids = [week.id for week in weeks]
     if not ids:
         return []
-    with_files = set(
-        session.exec(
-            select(TeachingClassTaskFile.week_id).where(
-                col(TeachingClassTaskFile.week_id).in_(ids)
-            )
-        ).all()
+    files_query = select(TeachingClassTaskFile.week_id).where(
+        col(TeachingClassTaskFile.week_id).in_(ids)
     )
-    with_judge_sessions = set(
-        session.exec(
-            select(TeacherJudgeSession.teaching_class_week_id).where(
-                col(TeacherJudgeSession.teaching_class_week_id).in_(ids)
-            )
-        ).all()
+    judge_query = select(TeacherJudgeSession.teaching_class_week_id).where(
+        col(TeacherJudgeSession.teaching_class_week_id).in_(ids)
     )
+    if include_trashed:
+        files_query = with_trashed(files_query)
+        judge_query = with_trashed(judge_query)
+    with_files = set(session.exec(files_query).all())
+    with_judge_sessions = set(session.exec(judge_query).all())
     return [
         week
         for week in weeks
@@ -307,6 +337,18 @@ def _sync_schedule(
                 "teachingClasses.weeksCannotBeRemoved",
                 weeks=", ".join(
                     sorted({week.session_date.isoformat() for week in blocked})
+                ),
+            )
+        )
+    # 看起來是空的課次，教材或對話可能還躺在資源回收桶裡：要老師先去處理，
+    # 不替他決定是還原還是永久刪除
+    holding_trash = _weeks_with_content(session, dropped, include_trashed=True)
+    if holding_trash:
+        raise BadRequestError(
+            t(
+                "teachingClasses.weeksHaveTrashedContent",
+                weeks=", ".join(
+                    sorted({week.session_date.isoformat() for week in holding_trash})
                 ),
             )
         )
@@ -469,10 +511,17 @@ def queue_reclaim(
     requested_by: uuid.UUID,
     force: bool,
 ) -> dict:
-    """Queue every remaining class resource for idempotent deletion."""
+    """Queue every remaining class resource for idempotent deletion.
+
+    資源回收桶裡的班級機器也一起回收（回收班級資源是系統刪除，不留 30 天）：
+    先移出回收桶，後面就和其他機器走同一條刪除路。
+    """
     resources = resource_repo.get_resources_by_teaching_class(
-        session=session, teaching_class_id=item.id
+        session=session, teaching_class_id=item.id, include_trashed=True
     )
+    for resource in resources:
+        if resource.trashed_at is not None:
+            machine_trash.restore_machine(session=session, resource=resource)
     active = deletion_service.list_active_for_vmids(
         session=session,
         vmids=[resource.vmid for resource in resources],
@@ -527,7 +576,7 @@ def queue_reclaim(
 
 
     if not resource_repo.get_resources_by_teaching_class(
-        session=session, teaching_class_id=item.id
+        session=session, teaching_class_id=item.id, include_trashed=True
     ):
         item.resources_reclaimed_at = get_datetime_utc()
         session.add(item)

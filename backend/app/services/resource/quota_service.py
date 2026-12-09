@@ -40,6 +40,7 @@ from app.models import (
     VMRequestStatus,
 )
 from app.models.base import get_datetime_utc
+from app.models.trash import with_trashed
 from app.schemas import ResourceQuotaCreate, ResourceQuotaUpdate
 from app.services.proxmox import proxmox_service
 from app.services.resource.quota_policy import (
@@ -195,12 +196,15 @@ def delete_user_quota(
 
 
 def _owned_vmids(session: Session, user_id: uuid.UUID) -> list[int]:
+    """算進配額的機器。資源回收桶裡的也算：磁碟還佔在 PVE 上，永久刪除才釋放。"""
     return [
         int(v)
         for v in session.exec(
-            select(Resource.vmid).where(
-                Resource.user_id == user_id,
-                Resource.allocation_scope == "personal",
+            with_trashed(
+                select(Resource.vmid).where(
+                    Resource.user_id == user_id,
+                    Resource.allocation_scope == "personal",
+                )
             )
         ).all()
     ]

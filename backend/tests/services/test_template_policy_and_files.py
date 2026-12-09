@@ -314,6 +314,11 @@ async def test_create_template_rejects_requires_gpu_for_lxc(
         "get_template_by_pve_vmid",
         lambda **kw: None,
     )
+    # 來源機器不在資源回收桶裡（不是回收桶裡範本的母機，也沒有被刪掉的資源列）
+    monkeypatch.setattr(
+        template_service.template_repo, "is_pve_vmid_in_trash", lambda **kw: False
+    )
+    session = SimpleNamespace(get=lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         template_service.proxmox_ops,
         "find_resource",
@@ -322,7 +327,7 @@ async def test_create_template_rejects_requires_gpu_for_lxc(
 
     with pytest.raises(BadRequestError, match="LXC"):
         await template_service.create_template(
-            session=None,  # type: ignore[arg-type]
+            session=session,  # type: ignore[arg-type]
             user=make_user("teacher"),
             data=VMTemplateCreate(
                 source_vmid=321, name="ct-tpl", requires_gpu=True
@@ -629,7 +634,7 @@ def test_lxc_templates_are_not_offered_as_vm_sources(
 # ---------------------------------------------------------------------------
 
 
-async def test_delete_template_refuses_while_an_environment_references_it(
+def test_delete_template_refuses_while_an_environment_references_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     template = make_template()
@@ -655,8 +660,10 @@ async def test_delete_template_refuses_while_an_environment_references_it(
     )
 
     with pytest.raises(ConflictError, match="Linux 三層式"):
-        await template_service.delete_template(
+        template_service.delete_template(
             session=None,  # type: ignore[arg-type]
             user=make_user("teacher"),
             template_id=template.id,
         )
+    # 擋下來時沒有進資源回收桶
+    assert template.trashed_at is None

@@ -1577,6 +1577,8 @@ def test_get_vm_topology_marks_who_can_manage_each_machine(
         lambda session, resources: {100: "personal", 200: "personal", 300: "quick_practice"},
     )
     monkeypatch.setattr(fw, "can_bypass_resource_ownership", lambda user: False)
+    trashed: set[int] = set()
+    monkeypatch.setattr(fw.resource_repo, "trashed_vmids", lambda *, session: trashed)
 
     resp = fw.get_vm_topology(100, object(), user=owner)  # type: ignore[arg-type]
 
@@ -1590,6 +1592,11 @@ def test_get_vm_topology_marks_who_can_manage_each_machine(
     monkeypatch.setattr(fw, "can_bypass_resource_ownership", lambda user: True)
     admin_view = fw.get_vm_topology(100, object(), user=owner)  # type: ignore[arg-type]
     assert {n.vmid: n.can_manage for n in admin_view.nodes if n.vmid is not None}[400] is True
+
+    # 資源回收桶裡的機器同樣讀不到 Resource 列，但它不是平台外建的：管理員也不能動
+    trashed.add(400)
+    admin_view = fw.get_vm_topology(100, object(), user=owner)  # type: ignore[arg-type]
+    assert {n.vmid: n.can_manage for n in admin_view.nodes if n.vmid is not None}[400] is False
 
 
 def test_get_vm_topology_places_peers_and_filters_unknown(

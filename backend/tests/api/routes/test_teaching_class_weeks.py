@@ -1,4 +1,5 @@
-"""每週教材的存檔規則：檔案只能以 id 指定，移除時連磁碟檔一起清掉。
+"""每週教材的存檔規則：檔案只能以 id 指定，移除時先進資源回收桶，永久刪除時
+連磁碟檔一起清掉。
 
 以前 ``PUT /weeks`` 直接把 client 送來的 ``storage_key`` 寫進資料庫，等於
 任何老師都可以把別的班級的檔案掛進自己的週次；而且整批刪掉重建的寫法
@@ -15,13 +16,16 @@ from sqlmodel import Session, SQLModel, create_engine, select
 from app.api.routes import teaching_classes as routes
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
+    AuditLog,
     TeachingClass,
     TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassTaskFile,
     TeachingClassWeek,
 )
+from app.models.trash import get_with_trashed, with_trashed
 from app.schemas.teaching_class import WeekFileIn
+from app.services.teaching import class_lifecycle_service
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 
@@ -36,6 +40,7 @@ def db():
             TeachingClassScheduleSlot.__table__,  # type: ignore[arg-type]
             TeachingClassWeek.__table__,  # type: ignore[arg-type]
             TeachingClassTaskFile.__table__,  # type: ignore[arg-type]
+            AuditLog.__table__,  # type: ignore[arg-type]
         ],
     )
     with Session(engine) as session:
@@ -150,7 +155,15 @@ def test_dropping_a_file_from_the_week_also_removes_it_from_disk(db, _task_file_
 
     routes.replace_weeks(item.id, _body(week), db, TEACHER)
 
+    # 移出清單只是移進資源回收桶：週次上看不到，紀錄與磁碟檔都留著，還原得回來
     assert db.exec(select(TeachingClassTaskFile)).all() == []
+    trashed = get_with_trashed(db, TeachingClassTaskFile, task_file.id)
+    assert trashed.trashed_by_id == TEACHER.id
+    assert blob.exists()
+
+    # 永久刪除才連磁碟檔一起清掉
+    class_lifecycle_service.purge_task_file(db, trashed)
+    assert db.exec(with_trashed(select(TeachingClassTaskFile))).all() == []
     assert not blob.exists()
 
 

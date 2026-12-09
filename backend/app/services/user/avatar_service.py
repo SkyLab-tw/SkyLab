@@ -29,7 +29,11 @@ def store_avatar(user_id: uuid.UUID, ext: str, data: bytes) -> None:
 
 
 def delete_avatar_files(user_id: uuid.UUID) -> None:
-    """帳號刪除後移除頭像檔：頭像端點不驗證身分，留著就會被任何知道 UUID 的人下載。"""
+    """帳號永久刪除（離開資源回收桶）後移除頭像檔。
+
+    帳號還在資源回收桶時檔案留著，還原後頭像才拿得回來；頭像端點不驗證身分，
+    所以它對已刪除的帳號一律回 404，不靠「檔案已經不在」來擋。
+    """
     for path in AVATAR_DIR.glob(f"{user_id}.*"):
         try:
             path.unlink(missing_ok=True)

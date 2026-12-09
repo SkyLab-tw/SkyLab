@@ -101,7 +101,10 @@ export default function BatchActionBar({ selected, onDone, onClear }) {
       const res = await ResourcesService.batchActionInChunks(targets, action, {
         onProgress: ({ done, total }) => setProgress((prev) => prev && { ...prev, done, total }),
       });
-      if (res.failed === 0) {
+      if (res.failed === 0 && action === "delete") {
+        /* 刪除不是「送出」：登記在平台上的機器已經移到資源回收桶（批量回應不分哪台進了回收桶） */
+        toast.success(t("ResourceMgmtPage.batchDeletedToast", { count: res.succeeded }));
+      } else if (res.failed === 0) {
         toast.success(skipped > 0
           ? t("ResourceMgmtPage.batchSuccessSkippedToast", { count: res.succeeded, label, skipped })
           : t("ResourceMgmtPage.batchSuccessToast", { count: res.succeeded, label }));

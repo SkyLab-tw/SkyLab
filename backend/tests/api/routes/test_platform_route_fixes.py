@@ -286,7 +286,7 @@ def _upload_avatar(client: TestClient, headers: dict[str, str]) -> None:
     assert r.status_code == 200, r.text
 
 
-def test_admin_delete_removes_avatar(
+def test_admin_delete_hides_avatar_and_purge_removes_it(
     client: TestClient,
     superuser_token_headers: dict[str, str],
     db: Session,
@@ -301,11 +301,19 @@ def test_admin_delete_removes_avatar(
     r = client.delete(f"{API}/users/{user_id}", headers=superuser_token_headers)
     assert r.status_code == 200, r.text
 
+    # 帳號在資源回收桶裡：檔案留著（還原要拿得回來），但頭像端點不再提供
+    assert len(list(tmp_path.glob(f"{user_id}.*"))) == 1
+    assert client.get(f"{API}/users/{user_id}/avatar").status_code == 404
+
+    r = client.delete(
+        f"{API}/recycle-bin/user/{user_id}", headers=superuser_token_headers
+    )
+    assert r.status_code == 200, r.text
     assert list(tmp_path.glob(f"{user_id}.*")) == []
     assert client.get(f"{API}/users/{user_id}/avatar").status_code == 404
 
 
-def test_self_delete_removes_avatar(
+def test_self_delete_hides_avatar_until_the_account_is_restored(
     client: TestClient,
     superuser_token_headers: dict[str, str],
     db: Session,
@@ -319,8 +327,15 @@ def test_self_delete_removes_avatar(
     r = client.delete(f"{API}/users/me", headers=headers)
     assert r.status_code == 200, r.text
 
-    assert list(tmp_path.glob(f"{user_id}.*")) == []
+    assert len(list(tmp_path.glob(f"{user_id}.*"))) == 1
     assert client.get(f"{API}/users/{user_id}/avatar").status_code == 404
+
+    # 管理員從資源回收桶還原帳號，頭像跟著回來
+    r = client.post(
+        f"{API}/recycle-bin/user/{user_id}/restore", headers=superuser_token_headers
+    )
+    assert r.status_code == 200, r.text
+    assert client.get(f"{API}/users/{user_id}/avatar").status_code == 200
 
 
 def test_orphaned_avatar_of_missing_user_is_not_served(

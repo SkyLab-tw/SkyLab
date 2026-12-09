@@ -647,19 +647,51 @@ def platform_template_vmids(*, db_engine: Any | None = None) -> set[int]:
 
     平台範本在 PVE 端不轉換，母機維持一般關機的 VM／CT（template=0）；
     範本身分以 DB 為準。先前轉成 PVE 範本的舊範本仍以 template=1 認得。
+
+    資源回收桶裡的範本也算：母機還在 PVE 上，少了這層身分它會被當成一般機器
+    列出來，可以開機、可以刪。
     """
     from sqlmodel import Session, col, select
 
     from app.models import VMTemplate, VMTemplateStatus
+    from app.models.trash import with_trashed
 
     if db_engine is None:
         from app.core.db import engine as db_engine
 
     with Session(db_engine) as session:
         rows = session.exec(
-            select(VMTemplate.pve_vmid).where(
-                col(VMTemplate.status).in_(
-                    [VMTemplateStatus.ready, VMTemplateStatus.updating]
+            with_trashed(
+                select(VMTemplate.pve_vmid).where(
+                    col(VMTemplate.status).in_(
+                        [VMTemplateStatus.ready, VMTemplateStatus.updating]
+                    )
+                )
+            )
+        ).all()
+    return {int(vmid) for vmid in rows}
+
+
+def trashed_template_vmids(*, db_engine: Any | None = None) -> set[int]:
+    """資源回收桶裡的範本的 VMID。
+
+    這些母機仍算範本（``platform_template_vmids`` 會列進去，才不會被當成一般機器），
+    但不能再當來源：找範本與列範本的地方都要扣掉它們，否則回收桶裡的範本照樣
+    出現在申請表單、照樣被拿去克隆。
+    """
+    from sqlmodel import Session, col, select
+
+    from app.models import VMTemplate
+    from app.models.trash import with_trashed
+
+    if db_engine is None:
+        from app.core.db import engine as db_engine
+
+    with Session(db_engine) as session:
+        rows = session.exec(
+            with_trashed(
+                select(VMTemplate.pve_vmid).where(
+                    col(VMTemplate.trashed_at).is_not(None)
                 )
             )
         ).all()
@@ -671,7 +703,13 @@ def _is_template_guest(vm: dict[str, Any], platform_vmids: set[int]) -> bool:
 
 
 def find_vm_template(template_id: int) -> dict[str, Any]:
-    """Find a template guest (PVE template or platform template) by VMID in its pool."""
+    """Find a template guest (PVE template or platform template) by VMID in its pool.
+
+    資源回收桶裡的範本找不到：這是所有以 VMID 克隆的路徑共用的入口，擋在這裡
+    回收桶裡的範本就不會被拿去建機。
+    """
+    if template_id in trashed_template_vmids():
+        raise NotFoundError(f"VM template {template_id} not found")
     platform_vmids = platform_template_vmids()
     for vm in _pool_vms():
         if vm["vmid"] == template_id and _is_template_guest(vm, platform_vmids):
@@ -1346,9 +1384,11 @@ def _db_claimed_vmids() -> set[int]:
 
     from app.core.db import engine
     from app.models import IpAllocation, Resource
+    from app.models.trash import with_trashed
 
     with Session(engine) as session:
-        claimed = set(session.exec(select(Resource.vmid)).all())
+        # 資源回收桶裡的機器照樣占著它的 VMID
+        claimed = set(session.exec(with_trashed(select(Resource.vmid))).all())
         claimed.update(
             vmid
             for vmid in session.exec(select(IpAllocation.vmid)).all()
@@ -1363,11 +1403,14 @@ def _db_template_vmids() -> set[int]:
 
     from app.core.db import engine
     from app.models import VMTemplate, VMTemplateStatus
+    from app.models.trash import with_trashed
 
     with Session(engine) as session:
         rows = session.exec(
-            select(VMTemplate.pve_vmid).where(
-                VMTemplate.status != VMTemplateStatus.deleted
+            with_trashed(
+                select(VMTemplate.pve_vmid).where(
+                    VMTemplate.status != VMTemplateStatus.deleted
+                )
             )
         ).all()
     return {int(vmid) for vmid in rows}
@@ -1461,9 +1504,17 @@ def get_lxc_templates(node: str) -> list[dict]:
 
 
 def get_vm_templates() -> list[dict[str, Any]]:
-    """Return every template guest (PVE template or platform template) in each pool."""
+    """Return every template guest (PVE template or platform template) in each pool.
+
+    資源回收桶裡的範本不列（見 ``trashed_template_vmids``）。
+    """
     platform_vmids = platform_template_vmids()
-    return [vm for vm in _pool_vms() if _is_template_guest(vm, platform_vmids)]
+    trashed = trashed_template_vmids()
+    return [
+        vm
+        for vm in _pool_vms()
+        if _is_template_guest(vm, platform_vmids) and int(vm["vmid"]) not in trashed
+    ]
 
 
 # OS 範本（vztmpl）是管理員在 PVE 上手動放的，很少變動，快取久一點，

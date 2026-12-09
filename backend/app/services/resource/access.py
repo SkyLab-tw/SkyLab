@@ -18,12 +18,25 @@ from app.core.authorizers import (
     require_teaching_access,
 )
 from app.core.i18n import t
-from app.exceptions import PermissionDeniedError
+from app.exceptions import NotFoundError, PermissionDeniedError
 from app.models import Resource, TeachingClass, TeachingClassStatus
 from app.repositories import resource as resource_repo
 from app.services.governance.lifecycle_policy import expiry_datetime
 
 logger = logging.getLogger(__name__)
+
+
+def ensure_not_in_recycle_bin(*, session: Session, vmid: int) -> None:
+    """資源回收桶裡的機器對每個人都不存在，管理員也一樣。
+
+    機器還在 PVE 上，管理員的檢查又不看資料列：少了這一步，管理員照樣能從
+    網址或 API 開機、開主控台、改設定。要用就先到資源回收桶還原。
+
+    「不看資料列就放行」的路都要呼叫：管理員放行、被分享的使用者。其他人的檢查
+    本來就要先讀到資料列，而回收桶裡的資料列讀不到，自然過不了。
+    """
+    if resource_repo.is_resource_trashed(session=session, vmid=vmid):
+        raise NotFoundError(t("access.resource_not_found", vmid=vmid))
 
 
 def require_resource_ownership(*, session: Session, user: Any, vmid: int) -> None:
@@ -33,6 +46,7 @@ def require_resource_ownership(*, session: Session, user: Any, vmid: int) -> Non
     個人機只看 ``user_id``。不符合時拋 PermissionDeniedError。
     """
     if can_bypass_resource_ownership(user):
+        ensure_not_in_recycle_bin(session=session, vmid=vmid)
         return
 
     # Check if the resource exists in the database
@@ -91,6 +105,9 @@ def require_resource_use(*, session: Session, user: Any, vmid: int) -> None:
     except PermissionDeniedError:
         from app.services.resource import sharing_service
 
+        # 分享紀錄不隨機器進資源回收桶移除，查分享時也不看機器的資料列：
+        # 不先擋，被分享的人照樣能開關回收桶裡的機器
+        ensure_not_in_recycle_bin(session=session, vmid=vmid)
         if sharing_service.user_has_share(session=session, vmid=vmid, user_id=user.id):
             return
         raise
@@ -126,6 +143,7 @@ def require_resource_management(
 ) -> None:
     """Require ownership-level control, not merely class-member use access."""
     if can_bypass_resource_ownership(user):
+        ensure_not_in_recycle_bin(session=session, vmid=vmid)
         return
     resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
     if resource is None:
@@ -204,6 +222,7 @@ def list_reachable_vmids(*, session: Session, user: Any) -> set[int]:
 
 __all__ = [
     "can_manage_resource",
+    "ensure_not_in_recycle_bin",
     "list_owned_teaching_class_ids",
     "list_reachable_resources",
     "list_reachable_vmids",

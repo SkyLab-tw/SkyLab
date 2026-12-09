@@ -198,6 +198,7 @@ export default function CourseTemplateManagementPage() {
     try {
       await CourseEnvironmentsService.remove(template.id);
       await envCache.remove(template.id);
+      toast.success(t("CourseTemplateManagementPage.movedToRecycleBin", { name: displayName(template, t) }));
     } catch (reason) {
       toast.error(reason?.message ?? t("CourseTemplateManagementPage.removeFailed"));
     } finally {

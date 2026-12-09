@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from app.exceptions import PermissionDeniedError
+from app.exceptions import NotFoundError, PermissionDeniedError
 from app.services.resource import access
 
 USER = SimpleNamespace(id=uuid.uuid4(), email="s@example.com")
@@ -51,9 +51,17 @@ class _FakeSession:
 
 @pytest.fixture()
 def state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    st: dict[str, Any] = {"resource": _resource(), "bypass": False, "teaching": []}
+    st: dict[str, Any] = {
+        "resource": _resource(),
+        "bypass": False,
+        "trashed": False,
+        "teaching": [],
+    }
     monkeypatch.setattr(
         access.resource_repo, "get_resource_by_vmid", lambda **_kw: st["resource"]
+    )
+    monkeypatch.setattr(
+        access.resource_repo, "is_resource_trashed", lambda **_kw: st["trashed"]
     )
     monkeypatch.setattr(
         access, "can_bypass_resource_ownership", lambda _u: st["bypass"]
@@ -126,6 +134,11 @@ def test_management_admin_bypass(state: dict[str, Any]) -> None:
     state["bypass"] = True
     state["resource"] = None
     _manage(state)
+
+    # 資源回收桶裡的機器對管理員也不存在：要用先還原
+    state["trashed"] = True
+    with pytest.raises(NotFoundError):
+        _manage(state)
 
 
 # ── listing helpers ────────────────────────────────────────────────────────

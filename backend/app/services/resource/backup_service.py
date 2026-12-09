@@ -12,6 +12,9 @@ volume-chain 快照都用不了），使用者沒有任何「動手前先存檔�
 - 備份與還原都要好幾分鐘，走 arq 背景任務（202），進度在任務中心看。
 - 機器刪除時由 ``purge_backups_for_removed_machine`` 一併清掉（PVE 的 purge
   不會刪備份檔）。
+- 使用者刪除備份是移到資源回收桶（``trashed_backups`` 記哪一份）：檔案留在 PVE
+  上，清單、還原都當它不存在，但仍然算在數量上限裡；30 天內可以放回清單，
+  永久刪除（``purge_backup``）才真的刪檔。
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ from app.core.permissions import is_admin
 from app.exceptions import ConflictError, NotFoundError, ProxmoxError
 from app.infrastructure.proxmox import get_proxmox_settings_for_node
 from app.infrastructure.queue import enqueue_task_sync
+from app.models import AuditAction, TrashedBackup
 from app.models.task_record import TaskRecord, TaskRecordStatus
 from app.repositories import governance as governance_repo
 from app.repositories import resource as resource_repo
@@ -164,11 +168,35 @@ def _owned_backups(
     return owned
 
 
+def _trashed_volids(session: Session, vmid: int) -> set[str]:
+    """這台機器在資源回收桶裡的備份。"""
+    return set(
+        session.exec(
+            select(TrashedBackup.volid).where(TrashedBackup.resource_vmid == vmid)
+        ).all()
+    )
+
+
+def _visible_backups(
+    session: Session, node: str, storage: str, vmid: int, owner_token: int
+) -> list[BackupInfoDict]:
+    """使用者看得到、用得到的備份：自己機器的、不在資源回收桶裡的。"""
+    trashed = _trashed_volids(session, vmid)
+    return [
+        backup
+        for backup in _owned_backups(node, storage, vmid, owner_token)
+        if backup["volid"] not in trashed
+    ]
+
+
 def _require_owned_backup(
-    node: str, storage: str, vmid: int, owner_token: int, volid: str
+    session: Session, node: str, storage: str, vmid: int, owner_token: int, volid: str
 ) -> BackupInfoDict:
-    """使用者送來的 volid 只拿來比對；之後一律用清單裡的那個值。"""
-    for backup in _owned_backups(node, storage, vmid, owner_token):
+    """使用者送來的 volid 只拿來比對；之後一律用清單裡的那個值。
+
+    在資源回收桶裡的備份當作不存在：不能拿來還原機器，也不能再刪一次。
+    """
+    for backup in _visible_backups(session, node, storage, vmid, owner_token):
         if backup["volid"] == volid:
             return backup
     raise NotFoundError(t("backup.not_found"))
@@ -235,7 +263,9 @@ def list_backups(
 ) -> list[BackupInfoDict]:
     node = str(resource_info["node"])
     storage = _require_storage(node)
-    return _owned_backups(node, storage, vmid, _require_owner_token(session, vmid))
+    return _visible_backups(
+        session, node, storage, vmid, _require_owner_token(session, vmid)
+    )
 
 
 # ─── 入列 ─────────────────────────────────────────────────────────────────────
@@ -314,8 +344,19 @@ def start_backup(
 
     limit = _max_count(session, user)
     if limit is not None:
+        # 資源回收桶裡的備份檔還在儲存空間上，照樣算在上限裡
         existing = _owned_backups(node, storage, vmid, owner_token)
         if len(existing) >= limit:
+            trashed = _trashed_volids(session, vmid)
+            in_trash = sum(1 for backup in existing if backup["volid"] in trashed)
+            if in_trash:
+                raise ConflictError(
+                    t(
+                        "backup.max_count_reached_with_trash",
+                        limit=limit,
+                        trashed=in_trash,
+                    )
+                )
             raise ConflictError(t("backup.max_count_reached", limit=limit))
 
     return _enqueue_exclusive(
@@ -349,7 +390,7 @@ def start_restore(
     rtype = resource_type(resource_info)
     storage = _require_storage(node)
     backup = _require_owned_backup(
-        node, storage, vmid, _require_owner_token(session, vmid), volid
+        session, node, storage, vmid, _require_owner_token(session, vmid), volid
     )
     return _enqueue_exclusive(
         session,
@@ -376,24 +417,85 @@ def delete_backup(
     user: Any,
     volid: str,
 ) -> dict[str, str]:
-    """刪除一份備份（同步）；備份／還原進行中時拒絕，避免刪到正在讀的檔案。"""
+    """使用者刪除一份備份：移到資源回收桶，檔案留在 PVE 上。"""
     node = str(resource_info["node"])
     storage = _require_storage(node)
     backup = _require_owned_backup(
-        node, storage, vmid, _require_owner_token(session, vmid), volid
+        session, node, storage, vmid, _require_owner_token(session, vmid), volid
     )
-    if _has_active_machine_task(session, vmid):
-        raise ConflictError(t("backup.task_running"))
-    proxmox_service.delete_backup(node, storage, backup["volid"])
+    created_at = backup["created_at"]
+    session.add(
+        TrashedBackup(
+            resource_vmid=vmid,
+            volid=backup["volid"],
+            description=backup["description"],
+            backup_created_at=(
+                datetime.fromtimestamp(created_at, tz=timezone.utc)
+                if created_at is not None
+                else None
+            ),
+            trashed_by_id=user.id,
+        )
+    )
     audit_service.log_action(
         session=session,
         user_id=user.id,
         vmid=vmid,
-        action="backup_delete",
-        details=f"Deleted backup '{backup['volid']}'",
+        action=AuditAction.recycle_bin_trash,
+        details=f"Moved backup '{backup['volid']}' to the recycle bin",
+        commit=False,
     )
-    logger.info("Backup '%s' deleted for vmid=%s", backup["volid"], vmid)
-    return {"message": "備份已刪除"}
+    session.commit()
+    logger.info("Backup '%s' moved to recycle bin for vmid=%s", backup["volid"], vmid)
+    return {"message": "備份已移到資源回收桶"}
+
+
+def restore_trashed_backup(session: Session, row: TrashedBackup) -> None:
+    """把備份從資源回收桶放回清單（不 commit）。"""
+    session.delete(row)
+
+
+def purge_backup(
+    *, session: Session, row: TrashedBackup, actor_id: uuid.UUID | None
+) -> None:
+    """真正刪除備份檔（回收桶的永久刪除與到期清除）。
+
+    備份／還原進行中時拒絕，避免刪到正在讀的檔案。備份檔已經不在 PVE 上
+    （被人直接從儲存空間刪掉）時只收掉回收桶裡的紀錄。
+    """
+    vmid = row.resource_vmid
+    resource = resource_repo.get_resource_with_trashed(session=session, vmid=vmid)
+    if resource is None:
+        raise NotFoundError(t("backup.resource_not_tracked"))
+    node = str(proxmox_service.find_resource(vmid)["node"])
+    storage = _require_storage(node)
+    if _has_active_machine_task(session, vmid):
+        raise ConflictError(t("backup.task_running"))
+    owned = {
+        backup["volid"]
+        for backup in _owned_backups(
+            node, storage, vmid, _owner_token(resource.created_at)
+        )
+    }
+    volid = row.volid
+    if volid in owned:
+        proxmox_service.delete_backup(node, storage, volid)
+        audit_service.log_action(
+            session=session,
+            user_id=actor_id,
+            vmid=vmid,
+            action="backup_delete",
+            details=f"Deleted backup '{volid}'",
+            commit=False,
+        )
+        logger.info("Backup '%s' deleted for vmid=%s", volid, vmid)
+    else:
+        logger.warning(
+            "Backup '%s' of vmid=%s is no longer on PVE; dropping its recycle bin entry",
+            volid, vmid,
+        )
+    session.delete(row)
+    session.commit()
 
 
 # ─── 背景任務本體（worker 端）─────────────────────────────────────────────────

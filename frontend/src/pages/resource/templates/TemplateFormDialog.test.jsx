@@ -334,5 +334,7 @@ describe("TemplateFormDialog 來源機器清單", () => {
     expect(attachmentCount()).toBe(1);
     expect(document.body.textContent).toContain("b.pdf");
     expect(mocks.listAttachments).toHaveBeenCalledTimes(1);
+    /* 附件刪了是移到資源回收桶，提示會講 */
+    expect(mocks.toast.success).toHaveBeenCalledWith(dict["TemplateFormDialog.attachmentMovedToRecycleBin"]);
   });
 });

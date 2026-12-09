@@ -16,6 +16,7 @@
   "backup.not_configured": "このマシンが属するクラスターにはバックアップ用ストレージが設定されていないため、バックアップを利用できません",
   "backup.storage_unavailable": "バックアップ用ストレージが現在利用できません。しばらくしてから再度お試しいただくか、管理者にお問い合わせください",
   "backup.max_count_reached": "バックアップ数が上限（{limit}）に達しています。先に古いバックアップを削除してから作成してください",
+  "backup.max_count_reached_with_trash": "バックアップ数が上限（{limit}）に達しています。そのうち {trashed} 件はごみ箱にあります。ごみ箱で完全に削除してから作成してください",
   "backup.not_found": "このバックアップが見つかりません。既に削除された可能性があります",
   "backup.resource_not_tracked": "このマシンは SkyLab のリソース一覧にないため、バックアップを利用できません",
   "backup.task_running": "このマシンのバックアップ、復元、またはリセットは既に待機中または実行中です。完了してから再度お試しください。",
@@ -56,5 +57,7 @@
   "resource.delete_outside_pool": "このマシンは Proxmox 上にまだ存在します（リソースプール外、または無効化された接続上）。管理者が確認してから削除してください。",
   "resource.delete_template_update_temp": "これはテンプレート「{name}」の更新用一時マシンです。テンプレートページから更新をキャンセルしてください",
   "resource.delete_platform_template": "このマシンはテンプレートの元マシンです。テンプレートページからテンプレートを削除してください",
+  "resource.delete_class_machine": "授業用マシンは 1 台ずつ削除できません。クラスをアーカイブするか、学生をクラスから削除すると、システムがまとめて回収します。",
+  "resource.delete_practice_machine": "クイック演習のマシンは 1 台ずつ削除できません。演習を終了すると、システムがまとめて回収します。",
   "resource.template_guest_power_blocked": "このマシンはテンプレートの元マシンのため、リソースページから起動できません。テンプレートを変更するにはテンプレートページの更新サイクルを使用してください"
 }

@@ -15,6 +15,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 from app.core.i18n import t
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
+    AuditLog,
     CourseEnvironment,
     CourseEnvironmentEdge,
     CourseEnvironmentFile,
@@ -28,6 +29,7 @@ from app.models import (
     VMTemplate,
     VMTemplateStatus,
 )
+from app.models.trash import get_with_trashed
 from app.models.vm_template import VMTemplateVisibility
 from app.schemas.course_environment import (
     EnvironmentCreate,
@@ -53,6 +55,7 @@ _TABLES = [
     CourseEnvironmentFile.__table__,  # type: ignore[attr-defined]
     TeachingClass.__table__,  # type: ignore[attr-defined]
     QuickPracticeSession.__table__,  # type: ignore[attr-defined]
+    AuditLog.__table__,  # type: ignore[attr-defined]
 ]
 
 
@@ -439,8 +442,16 @@ async def test_file_lifecycle(db: Session, file_root: Path) -> None:
     path = svc.stored_file_path(item)
     assert path.read_bytes() == b"hello"
 
-    after = svc.delete_file(db, environment, item)
+    item_id = item.id
+    after = svc.delete_file(db, environment, item, actor_id=TEACHER.id)
+    # 移進資源回收桶：清單上看不到，紀錄與磁碟上的檔案都留著，還原時才拿得回來
     assert after["files"] == []
+    assert item.trashed_by_id == TEACHER.id
+    assert path.read_bytes() == b"hello"
+
+    # 回收桶的永久刪除（或到期清除）才刪紀錄與檔案
+    svc.purge_file(db, item)
+    assert get_with_trashed(db, CourseEnvironmentFile, item_id) is None
     assert not path.exists()
 
 
@@ -507,7 +518,11 @@ def test_delete_environment_blocked_by_references(db: Session) -> None:
     environment, version = _environment(db)
     _teaching_class(db, version.id)
     with pytest.raises(BadRequestError):
-        svc.delete_environment(db, environment)
+        svc.delete_environment(db, environment, actor_id=TEACHER.id)
+    assert environment.trashed_at is None
+    # 永久刪除也再檢查一次：進回收桶之後才被引用的不能連帶刪掉
+    with pytest.raises(BadRequestError):
+        svc.purge_environment(db, environment)
 
 
 def test_delete_environment_removes_versions_and_files(
@@ -528,9 +543,17 @@ def test_delete_environment_removes_versions_and_files(
     db.commit()
     environment_id = environment.id
 
-    svc.delete_environment(db, environment)
+    svc.delete_environment(db, environment, actor_id=TEACHER.id)
 
+    # 移進資源回收桶：一般查詢看不到，版本與磁碟上的檔案都留著，還原得回來
+    db.expunge_all()
     assert db.get(CourseEnvironment, environment_id) is None
+    assert len(db.exec(select(CourseEnvironmentVersion)).all()) == 1
+    assert (file_root / "doc.bin").exists()
+
+    svc.purge_environment(db, get_with_trashed(db, CourseEnvironment, environment_id))
+
+    assert get_with_trashed(db, CourseEnvironment, environment_id) is None
     assert db.exec(select(CourseEnvironmentVersion)).all() == []
     assert db.exec(select(CourseEnvironmentNode)).all() == []
     assert not (file_root / "doc.bin").exists()

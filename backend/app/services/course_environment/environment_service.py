@@ -24,6 +24,7 @@ from app.core.i18n import t
 from app.core.permissions import is_admin
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
+    AuditAction,
     CourseEnvironment,
     CourseEnvironmentEdge,
     CourseEnvironmentFile,
@@ -38,6 +39,7 @@ from app.models import (
     VMTemplateStatus,
 )
 from app.models.base import get_datetime_utc
+from app.models.trash import with_trashed
 from app.repositories import vm_template as vm_template_repo
 from app.schemas.course_environment import (
     EnvironmentBasicsIn,
@@ -51,8 +53,10 @@ from app.services import quick_practice
 from app.services.course_environment import upload_store
 from app.services.course_environment.publish_errors import publish_validation_message
 from app.services.proxmox import proxmox_service
+from app.services.recycle_bin.core import mark_trashed
 from app.services.teaching import course_publication_service
 from app.services.teaching.class_network_service import network_segments
+from app.services.user import audit_service
 
 # 與班級任務檔同一套做法：檔案落在 data/ 底下，資料庫只存 storage_key
 ENVIRONMENT_FILE_ROOT = (
@@ -699,17 +703,39 @@ def stored_file_path(item: CourseEnvironmentFile) -> Path:
 
 
 def delete_file(
-    session: Session, environment: CourseEnvironment, item: CourseEnvironmentFile
+    session: Session,
+    environment: CourseEnvironment,
+    item: CourseEnvironmentFile,
+    *,
+    actor_id: uuid.UUID,
 ) -> dict[str, Any]:
-    storage_key = item.storage_key
-    session.delete(item)
+    """使用者按刪除：文件移到資源回收桶（紀錄與磁碟上的檔案都留著），30 天內可還原。"""
+    mark_trashed(item, actor_id=actor_id)
+    session.add(item)
     environment.updated_at = get_datetime_utc()
     session.add(environment)
+    audit_service.log_action(
+        session=session,
+        user_id=actor_id,
+        action=AuditAction.recycle_bin_trash,
+        details=(
+            f"Moved environment file {item.filename} "
+            f"({environment.name}) to the recycle bin"
+        ),
+        commit=False,
+    )
     session.commit()
-    remove_file_blob(storage_key)
     return serialize_version(
         session, environment, latest_version(session, environment)
     )
+
+
+def purge_file(session: Session, item: CourseEnvironmentFile) -> None:
+    """真正刪除環境文件：紀錄與磁碟上的檔案（回收桶的永久刪除與到期清除）。"""
+    storage_key = item.storage_key
+    session.delete(item)
+    session.commit()
+    remove_file_blob(storage_key)
 
 
 # --- 刪除 ----------------------------------------------------------------------
@@ -738,20 +764,49 @@ def environment_references(session: Session, environment_id: uuid.UUID) -> list[
     return reasons
 
 
-def delete_environment(session: Session, environment: CourseEnvironment) -> None:
-    """硬刪除；只允許沒有任何引用的環境。
-
-    沒有下架或封存狀態：被用過的環境不想再提供快速練習，只能把套用方式收窄。
-    """
+def _require_unreferenced(session: Session, environment: CourseEnvironment) -> None:
     reasons = environment_references(session, environment.id)
     if reasons:
         raise BadRequestError(
             t("course_env.delete_blocked", reasons="、".join(reasons))
         )
-    # 文件列會跟著 FK CASCADE 消失，磁碟上的檔案要在 commit 後自己收
-    removed_storage_keys = [
-        item.storage_key for item in list_files(session, environment.id)
-    ]
+
+
+def delete_environment(
+    session: Session, environment: CourseEnvironment, *, actor_id: uuid.UUID
+) -> None:
+    """使用者按刪除：環境移到資源回收桶，30 天內可還原；只允許沒有任何引用的環境。
+
+    沒有下架或封存狀態：被用過的環境不想再提供快速練習，只能把套用方式收窄。
+    在回收桶裡的環境到處都查不到（清單、快速練習、開課選環境），所以不會再多出引用。
+    """
+    _require_unreferenced(session, environment)
+    mark_trashed(environment, actor_id=actor_id)
+    session.add(environment)
+    audit_service.log_action(
+        session=session,
+        user_id=actor_id,
+        action=AuditAction.recycle_bin_trash,
+        details=f"Moved course environment {environment.name} to the recycle bin",
+        commit=False,
+    )
+    session.commit()
+
+
+def purge_environment(session: Session, environment: CourseEnvironment) -> None:
+    """硬刪除（回收桶的永久刪除與到期清除）；仍只允許沒有任何引用的環境。"""
+    _require_unreferenced(session, environment)
+    # 文件列會跟著 FK CASCADE 消失，磁碟上的檔案要在 commit 後自己收；
+    # 連同先前個別刪除、還躺在回收桶裡的文件一起收，否則檔案會留在磁碟上沒人管
+    removed_storage_keys = list(
+        session.exec(
+            with_trashed(
+                select(CourseEnvironmentFile.storage_key).where(
+                    CourseEnvironmentFile.environment_id == environment.id
+                )
+            )
+        ).all()
+    )
     version_ids = [version.id for version in list_versions(session, environment.id)]
     if version_ids:
         session.exec(

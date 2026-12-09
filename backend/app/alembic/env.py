@@ -25,6 +25,7 @@ fileConfig(config.config_file_name)
 # target_metadata = None
 
 from app.models import SQLModel  # noqa
+from app.models.trash import trash_filter_suspended  # noqa
 from app.core.config import settings # noqa
 
 target_metadata = SQLModel.metadata
@@ -37,6 +38,13 @@ target_metadata = SQLModel.metadata
 
 def get_url():
     return str(settings.SQLALCHEMY_DATABASE_URI)
+
+
+def _run_migrations():
+    # 有的舊版本 migration 用現行模型查資料（tjsrc01）：那個時間點資料表還沒有
+    # trashed_at，資源回收桶的自動過濾會讓查詢失敗。migration 一律看得到所有列。
+    with trash_filter_suspended():
+        context.run_migrations()
 
 
 def run_migrations_offline():
@@ -57,7 +65,7 @@ def run_migrations_offline():
     )
 
     with context.begin_transaction():
-        context.run_migrations()
+        _run_migrations()
 
 
 def run_migrations_online():
@@ -74,7 +82,7 @@ def run_migrations_online():
             connection=supplied_connection, target_metadata=target_metadata, compare_type=True
         )
         with context.begin_transaction():
-            context.run_migrations()
+            _run_migrations()
         return
 
     configuration = config.get_section(config.config_ini_section)
@@ -92,7 +100,7 @@ def run_migrations_online():
         )
 
         with context.begin_transaction():
-            context.run_migrations()
+            _run_migrations()
 
 
 if context.is_offline_mode():

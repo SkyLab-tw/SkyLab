@@ -344,7 +344,7 @@ def test_class_reclaim_queues_idempotent_deletion_with_retries(monkeypatch):
         reclaim_requested_at=None,
         resources_reclaimed_at=None,
     )
-    resource = SimpleNamespace(vmid=801)
+    resource = SimpleNamespace(vmid=801, trashed_at=None)  # 不在資源回收桶裡
     session = _Session()
     monkeypatch.setattr(
         class_lifecycle_service.resource_repo,
@@ -396,7 +396,7 @@ def test_class_reclaim_hides_infrastructure_exception(monkeypatch):
     monkeypatch.setattr(
         class_lifecycle_service.resource_repo,
         "get_resources_by_teaching_class",
-        lambda **_kwargs: [SimpleNamespace(vmid=802)],
+        lambda **_kwargs: [SimpleNamespace(vmid=802, trashed_at=None)],
     )
     monkeypatch.setattr(
         class_lifecycle_service.deletion_service,

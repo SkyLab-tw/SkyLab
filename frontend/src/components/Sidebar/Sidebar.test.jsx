@@ -192,6 +192,16 @@ test.each(["student", "teacher", "admin"])("%s 的側欄有回報問題入口，
   expect(confirmLeave).not.toHaveBeenCalled();
 });
 
+/* 每個人刪的東西都先進資源回收桶，所以每個角色都有入口 */
+test.each(["student", "teacher", "admin"])("%s 的側欄有資源回收桶入口", async (role) => {
+  auth.user = { ...auth.user, role };
+  confirmLeave.mockResolvedValue(true);
+  await renderAt("/my-resources");
+  expect(buttons("itemRecycleBin")).toHaveLength(1);
+  await act(async () => buttons("itemRecycleBin")[0].click());
+  expect(host.querySelector("output").textContent).toBe("/recycle-bin");
+});
+
 test("管理員設定的核心側欄也留著回報問題入口", async () => {
   auth.user = { ...auth.user, role: "admin" };
   await renderAt("/admin");

@@ -9,6 +9,7 @@ import sqlalchemy as sa
 from sqlmodel import Column, DateTime, Field, Relationship, SQLModel, UniqueConstraint
 
 from .base import get_datetime_utc
+from .trash import Trashable
 
 if TYPE_CHECKING:
     from .batch_provision import BatchProvisionTask
@@ -226,7 +227,7 @@ class TeachingClassWeek(SQLModel, table=True):
     status: str = Field(default="draft", max_length=24)
 
 
-class TeachingClassTaskFile(SQLModel, table=True):
+class TeachingClassTaskFile(Trashable, table=True):
     __tablename__ = "teaching_class_task_files"
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)

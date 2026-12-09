@@ -140,7 +140,14 @@ def orphan_delete_setup(
     monkeypatch.setattr(
         deletion_service.resource_repo,
         "get_resource_by_vmid",
-        lambda **_kw: SimpleNamespace(vmid=205, user_id=as_user.id),
+        # 個人機器：班級與快速練習的機器不能單台刪除，走不到孤兒清理
+        lambda **_kw: SimpleNamespace(
+            vmid=205,
+            user_id=as_user.id,
+            allocation_scope="personal",
+            teaching_class_id=None,
+            request_id=None,
+        ),
     )
     monkeypatch.setattr(
         deletion_service, "can_bypass_resource_ownership", lambda _u: False

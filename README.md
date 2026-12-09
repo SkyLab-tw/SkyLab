@@ -66,6 +66,7 @@ flowchart LR
 - Firewall topology, NAT, reverse proxy (domain) rules, IP management, and a gateway VM managed over SSH (nginx port forwarding / domain reverse proxy / administrator-supplied HTTPS certificate / WireGuard)
 - Multiple Proxmox connections (standalone nodes or clusters) with HA failover inside a cluster
 - Governance: TTL-based reclamation, idle detection, resource alerts, mining detection, quotas
+- Recycle bin: what users delete (machines, templates, backups, teaching material, accounts and more) is kept for 30 days and can be restored before it is deleted permanently
 - AI API: `ccai_*` credentials, request approval, Redis sliding-window rate limiting, and an OpenAI-compatible proxy at `/api/v1/ai-proxy/{models,chat/completions,completions,responses}` that forwards to a restricted LiteLLM service key
 - AI assistants for administrators (PVE operations) and for teaching workflows (navigation, contextual help, template recommendation)
 - Authentication: password, Google, LDAP/AD, optional per-account TOTP, Cloudflare Turnstile, login pre-flight service check

@@ -96,7 +96,9 @@ def test_historical_artifact_can_be_renamed_and_deleted() -> None:
         session=session,
         teaching_class_id=class_id,
         artifact_id=artifact.id,
+        actor_id=uuid.uuid4(),
     )
+    # 刪除＝移到資源回收桶：一般查詢從此查不到
     with pytest.raises(HTTPException) as exc_info:
         script_artifact_service.get_artifact(
             session=session,

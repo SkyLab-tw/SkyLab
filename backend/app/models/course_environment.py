@@ -17,6 +17,7 @@ from sqlmodel import (
 )
 
 from .base import get_datetime_utc
+from .trash import Trashable
 
 
 class CourseEnvironmentVersionStatus(str, enum.Enum):
@@ -24,7 +25,7 @@ class CourseEnvironmentVersionStatus(str, enum.Enum):
     published = "published"
 
 
-class CourseEnvironment(SQLModel, table=True):
+class CourseEnvironment(Trashable, table=True):
     """Stable identity for a reusable course environment."""
 
     __tablename__ = "course_environments"
@@ -70,7 +71,7 @@ class CourseEnvironment(SQLModel, table=True):
     )
 
 
-class CourseEnvironmentFile(SQLModel, table=True):
+class CourseEnvironmentFile(Trashable, table=True):
     """老師掛在環境上的說明文件。
 
     綁在環境身分而不是版本上：換版本是機器設定改了，講義不該跟著消失。

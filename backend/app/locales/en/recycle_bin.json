@@ -1,0 +1,6 @@
+{
+  "recycleBin.itemNotFound": "This item isn't in the Recycle Bin. It may already have been restored or permanently deleted.",
+  "recycleBin.restoreConflict": "This item can't be restored: its original name or place is now used by another item",
+  "recycleBin.restored": "Restored",
+  "recycleBin.purged": "Permanently deleted"
+}

@@ -32,6 +32,7 @@
   "session.file_not_in_class": "The selected rubric source does not belong to this class.",
   "session.fork_title_exhausted": "Unable to create a copy of this check. Please rename the original check first.",
   "session.fork_file_unavailable": "The original check's rubric can no longer be copied.",
+  "session.restore_week_taken": "This week already has another check, so this one can't be restored. Delete that check or move it to a different week first, then restore this one.",
 
   "run.status_lookup_failed": "Unable to confirm the live status of the VM/LXC. Please try again later.",
   "run.vmid_not_in_class": "VMID {vmid} does not belong to this class, or no usable machine has been created yet.",
@@ -63,6 +64,8 @@
   "artifact.not_reviewed": "Only scripts that have passed review can be approved.",
   "artifact.policy_check_failed": "The script did not pass the safety/quality check.",
   "artifact.ai_review_failed": "The script did not pass the AI reviewer.",
+  "artifact.restore_session_unavailable": "The check this script belongs to is in the Recycle Bin or no longer exists. Restore that check first, then restore the script.",
+  "artifact.restore_active_set_conflict": "This script belongs to the set of scripts the check is currently using. Restoring it would change the version in use, so it can't be restored.",
 
   "file.name_conflict": "A rubric with the same name already exists.",
   "file.copy_name_exhausted": "Unable to create a copy with the same name. Please rename the file.",

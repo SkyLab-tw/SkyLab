@@ -51,13 +51,15 @@ If the summary cannot be loaded, the row is hidden instead of showing old number
 | Field | Meaning | Notes |
 | --- | --- | --- |
 | Search | Part of the text in **Details** or **IP** | Not case-sensitive; runs automatically after a short pause in typing |
-| All Actions | One action type, shown as `[category] action` | Categories: auth, resource, request, user, firewall, gateway, system, ai, other |
+| All Actions | One action type, shown as `[category] action` | Categories: auth, resource, request, user, firewall, gateway, system, ai, recycle_bin, other |
 | All Users | One person who appears in the log | Automatic actions have no user |
 | Start date / End date | Date range, inclusive | Cannot be later than today |
 | Total Records | Number of records in the date range | Ignores search, action and user filters |
-| Dangerous Actions | Resource deletions and resets, snapshot deletions, backup restores and deletions, user deletions | Same date range |
+| Dangerous Actions | Resource deletions and resets, snapshot deletions, backup restores and deletions, user deletions | Same date range; machines and backups count only when they are actually deleted from PVE (deleted forever, or after 30 days), not when they move to the Recycle Bin |
 | Failed Logins | Failed password, Google, LDAP and two-step verification sign-ins | Same date range |
 | Active Users | Distinct users with records in the range | Same date range |
+
+Actions on the [Recycle Bin](/manual/recycle-bin) are in the recycle_bin category: `recycle_bin_trash` (moved to the Recycle Bin), `recycle_bin_restore` (restored from the Recycle Bin) and `recycle_bin_purge` (deleted permanently, including the automatic permanent deletion after 30 days). Deleting a user account is still recorded as `user_delete`.
 
 The CSV file contains the columns `id`, `created_at`, `action`, `user_email`, `user_full_name`, `vmid`, `ip_address`, `user_agent` and `details`, and opens correctly in Excel, including Chinese text.
 

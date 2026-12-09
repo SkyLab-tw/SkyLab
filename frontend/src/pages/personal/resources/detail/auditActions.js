@@ -3,8 +3,16 @@
  * 獨立成檔是因為元件檔只輸出元件，熱更新才不會壞。
  */
 
+/* 資源回收桶的三個動作：移入與永久刪除都是「刪」，還原比照建立 */
+const RECYCLE_BIN_BADGES = {
+  recycle_bin_trash: "badge_danger",
+  recycle_bin_purge: "badge_danger",
+  recycle_bin_restore: "badge_success",
+};
+
 /** 依動作類型決定 badge 色系（僅使用四種語意色） */
 export function actionBadgeClass(action) {
+  if (RECYCLE_BIN_BADGES[action]) return RECYCLE_BIN_BADGES[action];
   if (action.includes("create")) return "badge_success";
   if (action.includes("delete")) return "badge_danger";
   return "badge_info";

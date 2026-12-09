@@ -943,7 +943,13 @@ def test_run_scheduler_registers_all_tasks(monkeypatch) -> None:
     assert captured["observer"].loop == "scheduler"
     assert "process_due_request_starts" in names
     assert "process_system_health_alerts" in names
-    assert len(names) == 19
+    # 資源回收桶的到期清除、回收桶裡的機器保持關機：接在刪除佇列之後
+    at = names.index("process_pending_deletions")
+    assert names[at + 1 : at + 3] == [
+        "purge_expired_recycle_bin",
+        "keep_trashed_machines_stopped",
+    ]
+    assert len(names) == 21
 
 
 @pytest.mark.parametrize(
@@ -1003,6 +1009,11 @@ def test_run_scheduler_registers_all_tasks(monkeypatch) -> None:
             "process_snapshot_cleanup_task",
             "app.services.governance.snapshot_cleanup_service",
             "process_snapshot_cleanup",
+        ),
+        (
+            "purge_expired_recycle_bin_task",
+            "app.services.recycle_bin.service",
+            "purge_expired_task",
         ),
     ],
 )

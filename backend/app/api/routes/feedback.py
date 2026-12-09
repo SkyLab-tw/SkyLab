@@ -132,5 +132,7 @@ def delete_feedback(
     session: SessionDep,
     current_user: AdminUser,
 ):
-    feedback_service.delete(session=session, feedback_id=feedback_id)
+    feedback_service.delete(
+        session=session, feedback_id=feedback_id, actor_id=current_user.id
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

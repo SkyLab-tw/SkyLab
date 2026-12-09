@@ -36,7 +36,7 @@ elements:
   - id: aijudge.week_menu
     role: button
     label: 更多功能
-    help: 已建立檢查的週次才有的 ⋮ 按鈕：移到其他週、複製到其他週、刪除。每一週都已經有檢查時，移動與複製不能用。
+    help: 已建立檢查的週次才有的 ⋮ 按鈕：移到其他週、複製到其他週、刪除。每一週都已經有檢查時，移動與複製不能用。刪除會把檢查連同腳本與執行結果移到資源回收桶，30 天內可以還原；那一週空出來後可以重新建立檢查，但那一週有了新的檢查，舊的那份就無法還原。
     section: 週次
   - id: aijudge.tab_rubrics
     role: list
@@ -137,3 +137,5 @@ dialogs:
 related:
   - path: /class-management
     when: 回到班級清單
+  - path: /recycle-bin
+    when: 想救回刪掉的檢查

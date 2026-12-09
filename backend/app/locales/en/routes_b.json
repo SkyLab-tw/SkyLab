@@ -20,6 +20,7 @@
   "teachingClasses.weekTargetNodeUnknown": "Weekly target machine does not exist in this class: {keys}",
   "teachingClasses.weekDatesMustMatchSchedule": "Sessions are generated from the class schedule and cannot be added or removed manually. Refresh the page and try again.",
   "teachingClasses.weeksCannotBeRemoved": "This change would remove sessions that already have content ({weeks}). A session with a topic, materials or an AI Check can't be removed; choose a schedule that keeps them.",
+  "teachingClasses.weeksHaveTrashedContent": "The sessions this change would remove ({weeks}) still have materials or an AI Check in the Recycle Bin. Restore or permanently delete them in the Recycle Bin first, then change the schedule.",
   "teachingClasses.weekNotFound": "The specified week was not found.",
   "teachingClasses.invalidFileName": "Invalid file name.",
   "teachingClasses.taskFileNameTooLong": "Task file name must be 255 characters or fewer.",

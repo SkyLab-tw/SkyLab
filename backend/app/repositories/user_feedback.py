@@ -8,6 +8,7 @@ from sqlalchemy import delete, func, text
 from sqlalchemy.orm import selectinload
 from sqlmodel import Session, col, select
 
+from app.models.trash import with_trashed
 from app.models.user_feedback import (
     UserFeedback,
     UserFeedbackAttachment,
@@ -138,7 +139,10 @@ _ATTACHMENT_BYTES = func.coalesce(func.sum(func.length(UserFeedbackAttachment.da
 
 
 def sum_attachment_bytes(*, session: Session) -> int:
-    """全站已存的附圖總大小（位元組）"""
+    """全站已存的附圖總大小（位元組）。
+
+    資源回收桶裡的回饋，附圖還存在資料庫裡，照樣算；永久刪除才釋放。
+    """
     statement = select(_ATTACHMENT_BYTES).select_from(UserFeedbackAttachment)
     return int(session.exec(statement).one())
 
@@ -146,8 +150,12 @@ def sum_attachment_bytes(*, session: Session) -> int:
 def sum_user_attachment_bytes_since(
     *, session: Session, user_id: uuid.UUID, since: datetime
 ) -> int:
-    """這個人在 ``since`` 之後送出的回饋，附圖合計多大（位元組）"""
-    statement = (
+    """這個人在 ``since`` 之後送出的回饋，附圖合計多大（位元組）。
+
+    被管理員移到資源回收桶的回饋也算：這是「這段時間送了多少」的節流，
+    跟回饋後來怎麼被處理無關。
+    """
+    statement = with_trashed(
         select(_ATTACHMENT_BYTES)
         .select_from(UserFeedbackAttachment)
         .join(

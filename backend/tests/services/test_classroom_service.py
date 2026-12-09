@@ -174,6 +174,33 @@ class TestTeachingClassClassroom:
             (503, "Client", "running")
         ]
 
+    def test_machine_in_the_recycle_bin_cannot_be_watched_or_listed(
+        self, db: Session
+    ) -> None:
+        """建機紀錄還掛在班級名下，但機器已經被刪到資源回收桶。"""
+        teacher = _user(db, UserRole.teacher)
+        student = _user(db, UserRole.student)
+        teaching_class = _class(db, teacher, student)
+        _student_machine(db, teaching_class, student, 504)
+        resource = db.get(Resource, 504)
+        resource.trashed_at = datetime.now(UTC)
+        resource.trashed_by_id = teacher.id
+        db.add(resource)
+        db.commit()
+
+        with pytest.raises(NotFoundError):
+            classroom_service.require_can_watch_class(
+                db, teacher, teaching_class.id, 504
+            )
+        rows = classroom_service.list_class_students(
+            db,
+            teaching_class.id,
+            teacher,
+            cluster_resources=[{"vmid": 504, "status": "stopped", "type": "qemu"}],
+        )
+        # 學生還在名單上，只是那台機器不再出現在監看牆
+        assert [(row.email, row.vms) for row in rows] == [(student.email, [])]
+
     def test_instructor_machine_is_not_listed_as_a_student(self, db: Session) -> None:
         teacher = _user(db, UserRole.teacher)
         student = _user(db, UserRole.student)

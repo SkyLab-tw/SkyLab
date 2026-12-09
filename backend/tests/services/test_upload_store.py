@@ -116,12 +116,19 @@ class _FakeSession:
     def commit(self) -> None:
         self.commits += 1
 
+    # 移進回收桶時會寫一筆稽核（不 commit，先 flush 再 refresh）
+    def flush(self) -> None:
+        pass
+
+    def refresh(self, _row) -> None:
+        pass
+
 
 @pytest.mark.asyncio
 async def test_environment_file_upload_and_delete_use_shared_store(
     monkeypatch, tmp_path: Path
 ) -> None:
-    environment = SimpleNamespace(id=uuid.uuid4(), updated_at=None)
+    environment = SimpleNamespace(id=uuid.uuid4(), name="Linux Lab", updated_at=None)
     user = SimpleNamespace(id=uuid.uuid4())
     session = _FakeSession()
     monkeypatch.setattr(environment_service, "ENVIRONMENT_FILE_ROOT", tmp_path)
@@ -150,5 +157,12 @@ async def test_environment_file_upload_and_delete_use_shared_store(
     course_environments.delete_environment_file(
         environment.id, stored.id, session, user
     )
+    # 按刪除只是移進資源回收桶：紀錄與磁碟上的檔案都留著，30 天內還原得回來
+    assert session.deleted == []
+    assert stored.trashed_by_id == user.id
+    assert (tmp_path / stored.storage_key).read_bytes() == b"slides"
+
+    # 永久刪除才刪紀錄，並經共用的落地規則把檔案收掉
+    environment_service.purge_file(session, stored)
     assert session.deleted == [stored]
     assert not (tmp_path / stored.storage_key).exists()

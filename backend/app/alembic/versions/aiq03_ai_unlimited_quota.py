@@ -11,7 +11,7 @@
 帳號層值為 0（無限）的還原成舊版允許的最大值（點數 1000、同時數 50）；刪除新欄位。
 
 Revision ID: aiq03_ai_unlimited_quota
-Revises: aiq02_drop_ai_rate_limit
+Revises: trash01_recycle_bin
 Create Date: 2026-12-09
 """
 
@@ -21,7 +21,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "aiq03_ai_unlimited_quota"
-down_revision = "aiq02_drop_ai_rate_limit"
+down_revision = "trash01_recycle_bin"
 branch_labels = None
 depends_on = None
 

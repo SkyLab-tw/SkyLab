@@ -32,6 +32,7 @@
   "session.file_not_in_class": "選択した評価表のソースはこのクラスに属していません。",
   "session.fork_title_exhausted": "チェックの複製を作成できません。先に元のチェックの名前を変更してください。",
   "session.fork_file_unavailable": "元のチェックの評価表は複製できなくなりました。",
+  "session.restore_week_taken": "この週にはすでに別のチェックがあるため、復元できません。先にそのチェックを削除するか別の週に移動してから、このチェックを復元してください。",
 
   "run.status_lookup_failed": "VM/LXC のリアルタイム状態を確認できません。しばらくしてから再試行してください。",
   "run.vmid_not_in_class": "VMID {vmid} はこのクラスに属していないか、利用可能なマシンがまだ作成されていません。",
@@ -63,6 +64,8 @@
   "artifact.not_reviewed": "審査に合格したスクリプトのみ承認できます。",
   "artifact.policy_check_failed": "スクリプトが安全性・品質チェックに合格しませんでした。",
   "artifact.ai_review_failed": "スクリプトが AI レビューアーに合格しませんでした。",
+  "artifact.restore_session_unavailable": "このスクリプトが属するチェックはごみ箱にあるか、すでに存在しません。先にそのチェックを復元してから、スクリプトを復元してください。",
+  "artifact.restore_active_set_conflict": "このスクリプトは、チェックで現在使用中のスクリプト一式に含まれています。復元すると使用中のバージョンが変わるため、復元できません。",
 
   "file.name_conflict": "同じ名前の評価表がすでに存在します。",
   "file.copy_name_exhausted": "同名のコピーを作成できません。ファイル名を変更してください。",

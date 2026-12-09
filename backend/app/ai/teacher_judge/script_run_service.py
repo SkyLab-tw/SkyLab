@@ -39,6 +39,8 @@ from app.ai.teacher_judge.schemas import (
 )
 from app.ai.teacher_judge.script_artifact_service import (
     active_set_children,
+    artifact_session_in_trash,
+    artifact_session_not_trashed,
     get_artifact,
     latest_set_children,
     require_active_artifact,
@@ -283,11 +285,15 @@ def get_script_run_public(
     artifact_id: uuid.UUID,
     run_id: uuid.UUID,
 ) -> TeacherJudgeScriptRunPublic:
+    # run 以 inner join 帶出腳本：腳本在回收桶時 session.get 本來就查不到；
+    # 腳本所屬的對話在回收桶時要另外擋（班級層級的路由不經過對話）。
     run = session.get(TeacherJudgeScriptRun, run_id)
     if (
         run is None
+        or run.artifact is None
         or run.teaching_class_id != teaching_class_id
         or run.artifact_id != artifact_id
+        or artifact_session_in_trash(session, run.artifact)
     ):
         raise HTTPException(status_code=404, detail="Script run not found")
     return run_to_public(run)
@@ -343,7 +349,10 @@ def get_session_run_record(
     session_id: uuid.UUID,
     run_id: uuid.UUID,
 ) -> TeacherJudgeScriptRun:
-    """取得屬於這個 session（經由 script artifact）的執行紀錄，找不到就 404。"""
+    """取得屬於這個 session（經由 script artifact）的執行紀錄，找不到就 404。
+
+    對話在資源回收桶時也是 404：有的路由（逐台結果清單）沒有先查對話本身。
+    """
     run = session.exec(
         select(TeacherJudgeScriptRun)
         .join(TeacherJudgeScriptArtifact)
@@ -351,6 +360,7 @@ def get_session_run_record(
             TeacherJudgeScriptRun.id == run_id,
             TeacherJudgeScriptArtifact.teaching_class_id == teaching_class_id,
             TeacherJudgeScriptArtifact.session_id == session_id,
+            artifact_session_not_trashed(),
         )
     ).first()
     if run is None:

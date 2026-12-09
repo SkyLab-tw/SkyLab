@@ -20,6 +20,7 @@
   "teachingClasses.weekTargetNodeUnknown": "週の対象マシンがこのクラスに存在しません：{keys}",
   "teachingClasses.weekDatesMustMatchSchedule": "授業回はクラスの時間割から生成されるため、手動での追加・削除はできません。ページを再読み込みしてからやり直してください。",
   "teachingClasses.weeksCannotBeRemoved": "この変更では、すでに内容のある授業回（{weeks}）がなくなります。テーマ・教材・AI チェックのある授業回は削除できません。それらが残る時間割にしてください。",
+  "teachingClasses.weeksHaveTrashedContent": "この変更でなくなる授業回（{weeks}）には、ごみ箱に残っている教材または AI チェックがあります。先にごみ箱で復元するか完全に削除してから、時間割を変更してください。",
   "teachingClasses.weekNotFound": "指定された週が見つかりません。",
   "teachingClasses.invalidFileName": "ファイル名が無効です。",
   "teachingClasses.taskFileNameTooLong": "タスクファイル名は255文字以内にしてください。",

@@ -251,7 +251,7 @@ def test_require_selected_file_and_get_session_errors() -> None:
     assert session_service.message_attachments_by_message_ids(db, []) == {}
 
 
-def test_delete_session_data_rolls_back_on_failure(
+def test_purge_session_data_rolls_back_on_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db = make_session()
@@ -264,7 +264,7 @@ def test_delete_session_data_rolls_back_on_failure(
 
     monkeypatch.setattr(db, "commit", boom)
     with pytest.raises(RuntimeError, match="commit failed"):
-        session_service.delete_session_data(db, item)
+        session_service.purge_session_data(db, item)
     assert restored == [None]
 
 

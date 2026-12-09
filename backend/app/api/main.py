@@ -27,6 +27,7 @@ from app.api.routes import (
     push,
     quick_practice,
     quotas,
+    recycle_bin,
     resource_details,
     resource_settings,
     resources,
@@ -63,6 +64,7 @@ api_router.include_router(vm_requests.router)
 api_router.include_router(monitoring.router)
 api_router.include_router(governance.router)
 api_router.include_router(quotas.router)
+api_router.include_router(recycle_bin.router)
 api_router.include_router(teaching_classes.router)
 api_router.include_router(courses.router)
 api_router.include_router(course_environments.router)

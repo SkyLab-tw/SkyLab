@@ -404,8 +404,12 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, onRefresh }) {
     if (!ok) return;
     setDeleting(true);
     try {
-      await ResourcesService.delete(resource.vmid);
-      toast.success(t("ResourceRow.deleteQueued"));
+      /* trashed：移到資源回收桶（機器留在 PVE 上、清單上立刻消失，不會有刪除進度）；
+         false 是孤兒紀錄清理等舊流程，照舊排進刪除佇列 */
+      const result = await ResourcesService.delete(resource.vmid);
+      toast.success(result?.trashed
+        ? t("ResourceRow.movedToRecycleBin", { name: resource.name })
+        : t("ResourceRow.deleteQueued"));
       onDeleted(resource.vmid);
     } catch (err) {
       toast.error(err?.message ?? t("ResourceRow.deleteFailed"));
@@ -448,9 +452,10 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, onRefresh }) {
     setFailedAction("delete");
     try {
       /* 沒有 vmid：取消這張申請即可；少數已分到 vmid 的走資源刪除（後端會清掉 Proxmox 上不存在的孤兒紀錄） */
-      if (resource.vmid) await ResourcesService.delete(resource.vmid);
+      let trashed = false;
+      if (resource.vmid) trashed = Boolean((await ResourcesService.delete(resource.vmid))?.trashed);
       else await cancelVmRequest(resource.request_id);
-      toast.success(t("ResourceRow.failedDeleted", { name: resource.name }));
+      toast.success(t(trashed ? "ResourceRow.movedToRecycleBin" : "ResourceRow.failedDeleted", { name: resource.name }));
       onRefresh();
     } catch (err) {
       toast.error(err?.message ?? t("ResourceRow.deleteFailed"));

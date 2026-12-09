@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from app.exceptions import PermissionDeniedError, ProxmoxError
+from app.exceptions import NotFoundError, PermissionDeniedError, ProxmoxError
 from app.services.jobs import jobs_service
 from app.services.resource import (
     _guest_helpers,
@@ -352,6 +352,12 @@ def test_require_resource_use_falls_back_to_share(
         "user_has_share",
         lambda *, session, vmid, user_id: shared["value"],
     )
+    trashed = {"value": False}
+    monkeypatch.setattr(
+        access.resource_repo,
+        "is_resource_trashed",
+        lambda *, session, vmid: trashed["value"],
+    )
 
     with pytest.raises(PermissionDeniedError):
         access.require_resource_ownership(session=Mock(), user=user, vmid=7)
@@ -359,6 +365,15 @@ def test_require_resource_use_falls_back_to_share(
 
     shared["value"] = False
     with pytest.raises(PermissionDeniedError):
+        access.require_resource_use(session=Mock(), user=user, vmid=7)
+
+    # 分享紀錄還在、機器卻在資源回收桶裡：被分享的人也不能用
+    shared["value"] = True
+    trashed["value"] = True
+    monkeypatch.setattr(
+        access.resource_repo, "get_resource_by_vmid", lambda *, session, vmid: None
+    )
+    with pytest.raises(NotFoundError):
         access.require_resource_use(session=Mock(), user=user, vmid=7)
 
 
