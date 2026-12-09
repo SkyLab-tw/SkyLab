@@ -369,7 +369,7 @@ extra `/v1` segment.
 | `POST /completions` | Prompt-based text generation; requires upstream support |
 | `POST /responses` | Responses format; requires upstream support |
 | `POST /embeddings` | Text embeddings; requires an embedding model in `/models` |
-| `GET /rate-limit/status` | The account's current quota (shared by all its keys), per-model limits and in-progress count; does not use the generation quota |
+| `GET /rate-limit/status` | The account's points per minute (shared by all its keys), the remaining calls converted for each model, and the in-progress count; takes no points |
 | `GET /usage/my` | Usage statistics of the key's owner (last 30 days by default) |
 
 SkyLab does not forward LiteLLM's admin, key, DB or health APIs. Other endpoints are currently outside
@@ -438,18 +438,33 @@ print(payload["choices"][0]["message"])
 
 | Layer | Default | What it means |
 | --- | --- | --- |
-| Account quota | Students 20, teachers 50 requests per 60-second sliding window; administrators are not limited | Shared by all of the account's keys, all models and the three generation endpoints; rotating a key does not reset it. Administrators change the role defaults under "Resource Policies → Quotas" and set a per-user override (1–1000) in User Management |
-| Per-model per-user limit | Unset = only the account quota applies | Administrators set it per model under "Resource Policies → AI model per-user limits"; each model is counted separately. `0` takes the model offline: new requests get 403 `model_not_allowed`, while requests already queued or in progress finish normally |
-| In-progress requests | 3 per account (queued + in progress) | Over the limit returns 429; administrators are not limited |
+| Account points per minute | Students 20, teachers 50 points per 60-second sliding window; administrators are unlimited | One pool shared by all of the account's keys, all models and all generation endpoints (embeddings included); rotating a key does not reset it. Administrators change the role defaults (1–1000 or unlimited) under "Resource Policies → Quotas" and set a per-user override (role default / 1–1000 / unlimited) in User Management |
+| Per-model per-user limit N | Unset = 20 calls per user per minute | Administrators set calls per user per minute (1–1000) for each model under "Resource Policies → AI model per-user limits". Each call takes 20 ÷ N points; see the table below. Blank = no limit (no points taken). `0` takes the model offline: new requests get 403 `model_not_allowed`, while requests already queued or in progress finish normally |
+| In-progress requests | 3 per account (queued + in progress) | Over the limit returns 429. Administrators change the global default under "Resource Policies → Quotas" and set a per-user override (global default / a number / unlimited) in User Management; administrators are unlimited. Unlimited is still capped by the 300 queued-plus-in-progress total |
 | Model list | 30 requests per 60 seconds for each approved request | `/models` has its own quota and does not use the generation quota |
-| Quota status | Does not use the generation quota | `/rate-limit/status` reports the account quota, per-model limits and in-progress count; `disabled=true` and `error` have to be read separately |
+| Quota status | Takes no points | `/rate-limit/status` reports the account points, the calls converted for each model and the in-progress count; `disabled=true` and `error` have to be read separately |
 | Fair queue | One queue per model, released at 90% of the model capacity | See below; administrators skip the quotas but still queue |
 | Model capacity | `litellm.rpm` in `models.json`; 20 when omitted or unreadable; `false` for unlimited | How many requests the whole model handles per minute. It must be measured with a benchmark and is not a per-user quota (see §3) |
 | Processing seats | `max_num_seqs` for local models; `litellm.max_parallel_requests` for remote models, 16 when omitted or unreadable; no limit for unlimited models | How many requests the model processes at once, regardless of length; at most 256 across all models (see §3) |
 | Built-in AI assistant | 30 messages per 60 seconds for each logged-in account | `/ai/assistant/chat` uses the `ai-assistant` scope; one message may call the model several times (reading help, answering, checking the answer) but counts once |
 | AI PVE assistant | The chat route sets no separate RPM dependency | This does not mean unlimited capacity: it is still bound by login permissions, the System AI transport and upstream limits, and the public API's account quota does not apply to it |
 
-Requests are checked in this order: account quota → parse the body → is the model offline → per-model limit → in-progress count → queue. A rejected request gets 429 with `detail.scope` naming the layer: `account` (account quota), `model` (per-model limit, with `detail.model`) or `in_progress` (in-progress count); retry after the `Retry-After` delay. The account quota is counted before the body is parsed, so a malformed request, or one later stopped by a per-model limit, still uses one unit of the account quota. A normal call and a streaming call each count once; upstream retries are handled by the relay, and the same logical request does not use quota again. The sliding window does not reset on the hour; the `reset_at` in the status response is the query time plus one window, not the exact moment the next slot frees up, so query again when you need the remaining value. When an administrator changes a quota, the next new request uses the new value; requests already queued or in progress are not affected.
+How the two layers relate: the per-model limit N is set in calls, and the backend converts it to points taken from the account's points per minute. The base is 20 points: each call takes 20 ÷ N points (counted in thousandths of a point and rounded down, so exactly N calls use up 20 points). The account points are a cap for the whole account and override the per-model limits: whichever runs out first blocks first.
+
+| Model N | Points per call | Student (20 points) per minute | Teacher (50 points) | Account unlimited |
+| --- | --- | --- | --- | --- |
+| 100 | 0.2 | 100 calls | 250 calls | No limit |
+| 20 (unset) | 1 | 20 calls | 50 calls | No limit |
+| 10 | 2 | 10 calls | 25 calls | No limit |
+| 5 | 4 | 5 calls | 12 calls | No limit |
+| Blank (no limit) | 0 | No limit | No limit | No limit |
+| 0 | — | Offline 403 | Offline 403 | Offline 403 (except administrators) |
+
+All models share the same points: after a student calls a model with N=10 five times (10 points), a model with N=20 has only 10 calls left. With nothing configured, the limits are the same as before: 20 calls per minute for students and 50 for teachers.
+
+Requests are checked in this order: parse the body and get the model (400 if malformed) → is the model offline (403) → take the account points → in-progress count → queue. A rejected request gets 429 with `detail.scope` naming the layer: `account` (account points) or `in_progress` (in-progress count); retry after the `Retry-After` delay. Malformed requests (400) and offline models (403) take no points; a request stopped by the in-progress count has already taken its points. A normal call and a streaming call each take points once; upstream retries are handled by the relay, and the same logical request does not take points again.
+
+Reading `/rate-limit/status`: `limit_per_minute`, `current_usage` and `remaining` are account points (`limit_per_minute` and `remaining` are `null` when unlimited). `model_limits` lists the models currently online plus any model with a setting; `limit` is N (`null` = no limit, `0` = offline), and `current`/`remaining` convert the account's used points into calls of that model (rounded down, so the two may add up to less than N; `remaining` is `null` when the account or the model is unlimited). The sliding window does not reset on the hour; the `reset_at` in the status response is the query time plus one window, not the exact moment the next slot frees up, so query again when you need the remaining value. When an administrator changes a quota, the next new request uses the new value; requests already queued or in progress are not affected.
 
 How the fair queue works:
 
@@ -465,7 +480,7 @@ How the fair queue works:
 
 For example, with a model capacity of 60 the model releases 54 requests per minute and queues at most 99; if 100 users send one request each, all are accepted and the last one is released after about 110 seconds. For 100 users to queue for the same model at once, the model capacity must be at least 60.
 
-Students 20, teachers 50 and 3 in progress are defaults; the actual limits are whatever the status response reports. The backend releases only 90% of the model capacity, so LiteLLM normally does not return 429.
+Students 20 points, teachers 50 points, 20 calls per model and 3 in progress are defaults; the actual limits are whatever the status response reports. The backend releases only 90% of the model capacity, so LiteLLM normally does not return 429.
 
 ### Operational verification
 
@@ -505,7 +520,7 @@ are done.
 | New model missing from the model list | Redeploy with `--start`: it regenerates the config, recreates LiteLLM and syncs the service key allowlist |
 | `--start` stuck waiting for LiteLLM readiness | `docker compose logs litellm`; usually wrong `DATABASE_URL` credentials/host, or the first migration is still running |
 | Key issuance returns HTTP 400 | Another key already uses the alias `campus-ai-api-service`: put that key into `AI_API_API_KEY`, or revoke it in LiteLLM and rerun |
-| 429 | Check `detail.scope`: `account` is the account quota, `model` the per-model limit, `in_progress` the in-progress count; retry after the `Retry-After` delay |
+| 429 | Check `detail.scope`: `account` is the account points per minute (see §6 for the points each model takes), `in_progress` the in-progress count; retry after the `Retry-After` delay |
 | 403 `model_not_allowed` | The model is offline (an administrator set its per-user limit to `0`); use another model from `/models` |
 | 413 / 415 | Request exceeds `AI_API_MAX_REQUEST_BODY_BYTES`, or Content-Type is not JSON |
 | 503 `server_busy` | The queue is full, the request waited more than 120 seconds (including when the processing seats stay full), or it gave way to another user; retry after the `Retry-After` delay |
