@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-/* 使用者對話框的 AI 每分鐘額度覆寫：設定、清除（回到角色預設）、後端 422 時不關對話框 */
+/* 使用者對話框的 AI 覆寫（每分鐘點數、同時進行數）：依預設／自訂／無限、後端 422 時不關對話框 */
 
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -49,6 +49,7 @@ const STUDENT = {
   totp_required: false,
   auth_source: "local",
   ai_rpm_override: null,
+  ai_max_in_progress_override: null,
   created_at: "2026-09-02T00:00:00Z",
 };
 
@@ -80,12 +81,21 @@ afterEach(() => {
 
 const dialog = () => document.body.querySelector("[role='dialog']");
 const overrideInput = () => dialog().querySelector('input[data-field="ai_rpm_override"]');
+const modeSelect = (field = "ai_rpm_override") => dialog().querySelector(`select[data-field="${field}_mode"]`);
 const userRow = (email) => [...host.querySelectorAll("[data-guide='admin-user-row']")].find((tr) => tr.textContent.includes(email));
 
 function typeInto(input, value) {
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
   setter.call(input, value);
   input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+async function chooseMode(value, field = "ai_rpm_override") {
+  await act(async () => {
+    const select = modeSelect(field);
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, value);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
 }
 
 async function openEdit(user) {
@@ -107,8 +117,11 @@ describe("AdminPage：使用者 AI 額度覆寫", () => {
   test("設定覆寫：PATCH body 帶數字，列表顯示標記", async () => {
     mocks.update.mockImplementation(async (_id, body) => ({ ...STUDENT, ...body }));
     await openEdit(STUDENT);
-    expect(overrideInput().value).toBe("");
+    expect(modeSelect().value).toBe("inherit");
+    expect(overrideInput()).toBeNull();
 
+    await chooseMode("custom");
+    expect(overrideInput().value).toBe("");
     await act(async () => typeInto(overrideInput(), "25"));
     await submitDialog();
 
@@ -123,9 +136,10 @@ describe("AdminPage：使用者 AI 額度覆寫", () => {
     const withOverride = { ...STUDENT, ai_rpm_override: 40 };
     mocks.update.mockImplementation(async (_id, body) => ({ ...withOverride, ...body }));
     await openEdit(withOverride);
+    expect(modeSelect().value).toBe("custom");
     expect(overrideInput().value).toBe("40");
 
-    await act(async () => typeInto(overrideInput(), ""));
+    await chooseMode("inherit");
     await submitDialog();
 
     expect(mocks.update.mock.calls[0][1]).toHaveProperty("ai_rpm_override", null);
@@ -144,6 +158,7 @@ describe("AdminPage：使用者 AI 額度覆寫", () => {
     mocks.update.mockRejectedValue(new Error("ai_rpm_override: value rejected"));
     await openEdit(STUDENT);
 
+    await chooseMode("custom");
     await act(async () => typeInto(overrideInput(), "500"));
     await submitDialog();
 
@@ -166,5 +181,59 @@ describe("buildUserPayload 的 AI 額度覆寫", () => {
     expect(buildUserPayload({ ...form, ai_rpm_override: " 12 " }, { user }).ai_rpm_override).toBe(12);
     expect(buildUserPayload({ ...form, ai_rpm_override: "" }, { user }).ai_rpm_override).toBeNull();
     expect(buildUserPayload({ ...form, ai_rpm_override: "" }, { user: { ai_rpm_override: null } })).not.toHaveProperty("ai_rpm_override");
+  });
+});
+
+describe("AdminPage：AI 點數與同時進行數設為無限", () => {
+  test("選「無限」送 0，列表顯示無限標記", async () => {
+    mocks.update.mockImplementation(async (_id, body) => ({ ...STUDENT, ...body }));
+    await openEdit(STUDENT);
+
+    await chooseMode("unlimited");
+    await chooseMode("unlimited", "ai_max_in_progress_override");
+    expect(overrideInput()).toBeNull();
+    await submitDialog();
+
+    expect(mocks.update.mock.calls[0][1]).toMatchObject({
+      ai_rpm_override: 0,
+      ai_max_in_progress_override: 0,
+    });
+    const tags = userRow("student@example.edu").textContent;
+    expect(tags).toContain("AdminPage.aiRpmOverrideTagUnlimited");
+    expect(tags).toContain("AdminPage.aiInProgressOverrideTagUnlimited");
+  });
+
+  test("已是無限的帳號開啟時選單停在「無限」；個人同時進行數可自訂數字", async () => {
+    const unlimited = { ...STUDENT, ai_rpm_override: 0, ai_max_in_progress_override: null };
+    mocks.update.mockImplementation(async (_id, body) => ({ ...unlimited, ...body }));
+    await openEdit(unlimited);
+    expect(modeSelect().value).toBe("unlimited");
+    expect(modeSelect("ai_max_in_progress_override").value).toBe("inherit");
+
+    await chooseMode("custom", "ai_max_in_progress_override");
+    const input = dialog().querySelector('input[data-field="ai_max_in_progress_override"]');
+    expect(input.hasAttribute("max")).toBe(false);
+    await act(async () => typeInto(input, "8"));
+    await submitDialog();
+
+    expect(mocks.update.mock.calls[0][1]).toEqual(
+      expect.objectContaining({ ai_max_in_progress_override: 8 }),
+    );
+    expect(mocks.update.mock.calls[0][1]).not.toHaveProperty("ai_rpm_override");
+    expect(userRow("student@example.edu").textContent).toContain("AdminPage.aiInProgressOverrideTag:8");
+  });
+});
+
+describe("buildUserPayload 的三種狀態", () => {
+  const form = { email: "a@example.edu", full_name: "", password: "", role: "student", is_active: true, totp_required: false };
+  const user = { ai_rpm_override: 10, ai_max_in_progress_override: 5 };
+
+  test("依預設送 null、無限送 0、自訂留空視同依預設", () => {
+    expect(buildUserPayload({ ...form, ai_rpm_override_mode: "inherit", ai_rpm_override: "10" }, { user }).ai_rpm_override).toBeNull();
+    expect(buildUserPayload({ ...form, ai_rpm_override_mode: "unlimited" }, { user }).ai_rpm_override).toBe(0);
+    expect(buildUserPayload({ ...form, ai_rpm_override_mode: "custom", ai_rpm_override: " " }, { user }).ai_rpm_override).toBeNull();
+    expect(
+      buildUserPayload({ ...form, ai_max_in_progress_override_mode: "custom", ai_max_in_progress_override: "5" }, { user }),
+    ).not.toHaveProperty("ai_max_in_progress_override");
   });
 });

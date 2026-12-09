@@ -26,7 +26,7 @@ import { isAdminUser } from "../../../utils/roles";
  */
 
 const FIELD_KEYS = ["max_cpu_cores", "max_memory_mb", "max_disk_gb", "max_instances"];
-/* AI API 依角色的額度：只在全域預設，沒有「無限制」（管理員本來就不受限） */
+/* AI API 依角色的每分鐘點數與全域同時進行數：只在全域預設，0 = 無限（管理員本來就不受限） */
 const AI_FIELD_KEYS = ["ai_rpm_student", "ai_rpm_teacher", "ai_max_in_progress"];
 const GLOBAL_KEYS = [...FIELD_KEYS, ...AI_FIELD_KEYS];
 
@@ -110,29 +110,12 @@ function LimitField({ idPrefix, field, value, onChange }) {
 
 function useAiFields() {
   const { t } = useTranslation("system");
+  // fallback：取消「無限制」勾選時回填的預設值（與後端 quota_config 預設相同）
   return [
-    { key: "ai_rpm_student", label: t("QuotasTab.fieldAiRpmStudent"), min: 1, max: 1000 },
-    { key: "ai_rpm_teacher", label: t("QuotasTab.fieldAiRpmTeacher"), min: 1, max: 1000 },
-    { key: "ai_max_in_progress", label: t("QuotasTab.fieldAiMaxInProgress"), min: 1, max: 50 },
+    { key: "ai_rpm_student", label: t("QuotasTab.fieldAiRpmStudent"), min: 1, max: 1000, fallback: 20 },
+    { key: "ai_rpm_teacher", label: t("QuotasTab.fieldAiRpmTeacher"), min: 1, max: 1000, fallback: 50 },
+    { key: "ai_max_in_progress", label: t("QuotasTab.fieldAiMaxInProgress"), min: 1, fallback: 3 },
   ];
-}
-
-/** AI 額度輸入欄：一般數字輸入，沒有「無限制」 */
-function AiLimitField({ field, value, onChange }) {
-  const { key, label, min, max } = field;
-  return (
-    <div className={styles.field}>
-      <label htmlFor={`global-${key}`}>{label}</label>
-      <input
-        id={`global-${key}`}
-        type="number"
-        min={min}
-        max={max}
-        value={value}
-        onChange={(e) => onChange(e.target.value === "" ? "" : Number(e.target.value))}
-      />
-    </div>
-  );
 }
 
 function formatUser(user) {
@@ -386,8 +369,9 @@ function GlobalQuotaCard({ config, onSaved }) {
         </div>
         <div className={styles.formGrid}>
           {AI_FIELDS.map((field) => (
-            <AiLimitField
+            <LimitField
               key={field.key}
+              idPrefix="global"
               field={field}
               value={form[field.key]}
               onChange={(value) =>

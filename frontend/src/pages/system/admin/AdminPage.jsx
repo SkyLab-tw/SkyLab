@@ -71,7 +71,21 @@ const BATCH_NAME_PREVIEW = 5;
 
 const EMPTY = Object.freeze([]);
 
+/* AI 個人覆寫的三種狀態：inherit = 依角色／全域預設（API null）、custom = 數字、unlimited = 無限（API 0） */
+const AI_OVERRIDE_FIELDS = ["ai_rpm_override", "ai_max_in_progress_override"];
+
+function overrideMode(value) {
+  if (value == null) return "inherit";
+  return Number(value) === 0 ? "unlimited" : "custom";
+}
+
 function initialForm(user = null) {
+  const ai = {};
+  for (const field of AI_OVERRIDE_FIELDS) {
+    const value = user?.[field];
+    ai[`${field}_mode`] = overrideMode(value);
+    ai[field] = overrideMode(value) === "custom" ? String(value) : "";
+  }
   return {
     email: user?.email ?? "",
     full_name: user?.full_name ?? "",
@@ -79,8 +93,17 @@ function initialForm(user = null) {
     role: user?.role ?? "student",
     is_active: user?.is_active ?? true,
     totp_required: user?.totp_required ?? false,
-    ai_rpm_override: user?.ai_rpm_override == null ? "" : String(user.ai_rpm_override),
+    ...ai,
   };
+}
+
+/** 表單的覆寫欄位 → API 值：依預設 = null、無限 = 0；自訂但留空視同依預設 */
+function overrideValue(form, field) {
+  const mode = form[`${field}_mode`];
+  if (mode === "unlimited") return 0;
+  if (mode === "inherit") return null;
+  const raw = String(form[field] ?? "").trim();
+  return raw === "" ? null : Number(raw);
 }
 
 function userDisplayName(user) {
@@ -116,13 +139,47 @@ export function buildUserPayload(form, { isLdap = false, isSelf = false, user = 
     payload.is_active = form.is_active;
   }
   if (!isLdap && form.password.trim()) payload.password = form.password;
-  /* AI 每分鐘額度覆寫（只在編輯時）：有改才送；清空送 null = 回到角色預設 */
+  /* AI 每分鐘點數與同時進行數覆寫（只在編輯時）：有改才送；null = 回到預設、0 = 無限 */
   if (user) {
-    const raw = String(form.ai_rpm_override ?? "").trim();
-    const next = raw === "" ? null : Number(raw);
-    if (next !== (user.ai_rpm_override ?? null)) payload.ai_rpm_override = next;
+    for (const field of AI_OVERRIDE_FIELDS) {
+      const next = overrideValue(form, field);
+      if (next !== (user[field] ?? null)) payload[field] = next;
+    }
   }
   return payload;
+}
+
+/** AI 個人覆寫欄：依預設／自訂數字／無限，選「自訂」才出現數字輸入 */
+function AiOverrideField({ field, label, inheritLabel, hint, max, form, setField }) {
+  const { t } = useTranslation("system");
+  const mode = form[`${field}_mode`];
+  return (
+    <div className={styles.field}>
+      <span>{label}</span>
+      <select
+        value={mode}
+        onChange={(e) => setField(`${field}_mode`, e.target.value)}
+        aria-label={label}
+        data-field={`${field}_mode`}
+      >
+        <option value="inherit">{inheritLabel}</option>
+        <option value="custom">{t("AdminPage.aiOverrideCustom")}</option>
+        <option value="unlimited">{t("AdminPage.aiOverrideUnlimited")}</option>
+      </select>
+      {mode === "custom" && (
+        <input
+          type="number"
+          min={1}
+          max={max}
+          value={form[field]}
+          onChange={(e) => setField(field, e.target.value)}
+          aria-label={label}
+          data-field={field}
+        />
+      )}
+      <em className={styles.fieldHint}>{hint}</em>
+    </div>
+  );
 }
 
 function UserModal({ mode, user, isSelf = false, loading, closing = false, onClose, onSubmit, onResetTotp }) {
@@ -249,19 +306,25 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
         </label>
 
         {isEdit && (
-          <label className={styles.field}>
-            <span>{t("AdminPage.fieldAiRpmOverride")}</span>
-            <input
-              type="number"
-              min={1}
+          <>
+            <AiOverrideField
+              field="ai_rpm_override"
+              label={t("AdminPage.fieldAiRpmOverride")}
+              inheritLabel={t("AdminPage.fieldAiRpmOverridePlaceholder")}
+              hint={t("AdminPage.fieldAiRpmOverrideHint")}
               max={1000}
-              value={form.ai_rpm_override}
-              onChange={(e) => setField("ai_rpm_override", e.target.value)}
-              placeholder={t("AdminPage.fieldAiRpmOverridePlaceholder")}
-              data-field="ai_rpm_override"
+              form={form}
+              setField={setField}
             />
-            <em className={styles.fieldHint}>{t("AdminPage.fieldAiRpmOverrideHint")}</em>
-          </label>
+            <AiOverrideField
+              field="ai_max_in_progress_override"
+              label={t("AdminPage.fieldAiInProgressOverride")}
+              inheritLabel={t("AdminPage.fieldAiInProgressOverridePlaceholder")}
+              hint={t("AdminPage.fieldAiInProgressOverrideHint")}
+              form={form}
+              setField={setField}
+            />
+          </>
         )}
       </div>
 
@@ -357,7 +420,16 @@ function UserRow({ user, currentUserId, selected = false, selecting = false, onT
           )}
           {user.ai_rpm_override != null && (
             <span className={styles.ldapTag} title={t("AdminPage.aiRpmOverrideTagHint")}>
-              {t("AdminPage.aiRpmOverrideTag", { value: user.ai_rpm_override })}
+              {user.ai_rpm_override === 0
+                ? t("AdminPage.aiRpmOverrideTagUnlimited")
+                : t("AdminPage.aiRpmOverrideTag", { value: user.ai_rpm_override })}
+            </span>
+          )}
+          {user.ai_max_in_progress_override != null && (
+            <span className={styles.ldapTag} title={t("AdminPage.aiInProgressOverrideTagHint")}>
+              {user.ai_max_in_progress_override === 0
+                ? t("AdminPage.aiInProgressOverrideTagUnlimited")
+                : t("AdminPage.aiInProgressOverrideTag", { value: user.ai_max_in_progress_override })}
             </span>
           )}
         </span>

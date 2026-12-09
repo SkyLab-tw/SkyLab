@@ -106,7 +106,7 @@ test("0 顯示「已下線」並附說明；LiteLLM 沒提供的模型另有標�
   expect(row("fable-a").textContent).toContain("QuotasTab.aiModelOffline");
 });
 
-test("儲存送出整批 PUT：空白的模型不送出，新加的模型一起送", async () => {
+test("儲存送出整批 PUT：每一列都送、空白送 null，新加的模型預填 20 一起送", async () => {
   mocks.updateAiModelLimits.mockImplementation(async (body) =>
     ROWS.map((r) => ({ ...r, user_rpm: body.find((b) => b.model === r.model)?.user_rpm ?? null })),
   );
@@ -116,6 +116,7 @@ test("儲存送出整批 PUT：空白的模型不送出，新加的模型一起�
   await typeInto(limitInput("fable-b"), "12");
   await typeInto(host.querySelector("#ai-model-new"), "  fable-new  ");
   await act(async () => button("QuotasTab.aiModelAdd").click());
+  expect(limitInput("fable-new").value).toBe("20");
   await typeInto(limitInput("fable-new"), "3");
 
   await act(async () => button("QuotasTab.save").click());
@@ -123,8 +124,10 @@ test("儲存送出整批 PUT：空白的模型不送出，新加的模型一起�
 
   expect(mocks.updateAiModelLimits).toHaveBeenCalledTimes(1);
   expect(mocks.updateAiModelLimits).toHaveBeenCalledWith([
+    { model: "fable-a", user_rpm: null },
     { model: "fable-b", user_rpm: 12 },
     { model: "retired-x", user_rpm: 0 },
+    { model: "free-embed", user_rpm: null },
     { model: "fable-new", user_rpm: 3 },
   ]);
   expect(mocks.toast.success).toHaveBeenCalledWith("QuotasTab.toastAiModelLimitsUpdated");
@@ -154,7 +157,7 @@ test("後端回 422 時顯示錯誤，輸入保留", async () => {
   expect(button("QuotasTab.save").disabled).toBe(false);
 });
 
-test("buildModelLimitsBody 把字串轉數字並略過空白", () => {
+test("buildModelLimitsBody 把字串轉數字，空白送 null（不限）", () => {
   expect(
     buildModelLimitsBody([
       { model: "a", user_rpm: "7" },
@@ -163,6 +166,7 @@ test("buildModelLimitsBody 把字串轉數字並略過空白", () => {
     ]),
   ).toEqual([
     { model: "a", user_rpm: 7 },
+    { model: "b", user_rpm: null },
     { model: "c", user_rpm: 0 },
   ]);
 });
