@@ -151,7 +151,7 @@ export function TablesSection() {
                 <th className={styles.th}>狀態</th>
                 <th className={styles.th}>CPU</th>
                 <th className={styles.th}>記憶體</th>
-                <th className={`${styles.th} ${styles.tdActions}`}>操作</th>
+                <th className={styles.th} data-align="end">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -185,7 +185,7 @@ export function TablesSection() {
                     </td>
                     <td className={styles.td}>{row.cpu}</td>
                     <td className={styles.td}>{row.mem}</td>
-                    <td className={`${styles.td} ${styles.tdActions}`}>
+                    <td className={styles.td} data-align="end">
                       <button
                         type="button"
                         className={styles.menuBtn}

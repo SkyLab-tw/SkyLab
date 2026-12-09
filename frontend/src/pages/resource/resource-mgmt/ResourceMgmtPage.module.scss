@@ -321,11 +321,6 @@
   > * { flex-shrink: 0; }
 }
 
-/* 動作欄右側留白比其他欄多一階，內容不會貼著表格邊緣 */
-.td:last-child {
-  padding-right: $spacing-24;
-}
-
 /* ── Console button ── */
 .consoleBtn {
   display: inline-flex;

@@ -8,8 +8,10 @@ import { TableFitContext, useTableFitContext } from "./TableFitContext";
  * `<table><thead>…</thead><tbody>…</tbody></table>` 相同，換上來不改畫面。
  *
  * 欄位的樣式掛在 columnDef.meta：
- *   meta: { thClassName, tdClassName, thProps, tdProps }
+ *   meta: { thClassName, tdClassName, thProps, tdProps, align }
  *   tdClassName／tdProps 可以是 (row) => …（每列不同的 class、title）
+ *   align: "end" 讓表頭與儲存格靠右（操作欄一律這樣設），th／td 標 data-align="end"，樣式在 table-base；
+ *   自己畫 <td> 的列（群組列、建立中的列）要自己標 data-align="end"
  *
  * 會影響畫面的頁面狀態（操作中、展開、勾選、目前時間…）建議經 renderRow 的 rowState 或放進 data：
  * DataTableCells／DataTableHead 已退出 React Compiler 快取，預設列在 meta／columns 改變時會重算；
@@ -121,6 +123,7 @@ export function DataTableHead({ table, rowClassName }) {
                 key={header.id}
                 className={meta.thClassName}
                 colSpan={header.colSpan > 1 ? header.colSpan : undefined}
+                data-align={meta.align}
                 {...meta.thProps}
               >
                 {header.isPlaceholder ? null : flexRender(header.column.columnDef.header, { ...header.getContext(), lang })}
@@ -154,7 +157,7 @@ export function DataTableCells({ row, rowState }) {
     const tdClassName = typeof meta.tdClassName === "function" ? meta.tdClassName(row) : meta.tdClassName;
     const tdProps = typeof meta.tdProps === "function" ? meta.tdProps(row) : meta.tdProps;
     return (
-      <td key={cell.id} className={tdClassName} {...tdProps}>
+      <td key={cell.id} className={tdClassName} data-align={meta.align} {...tdProps}>
         {flexRender(cell.column.columnDef.cell, { ...cell.getContext(), rowState, lang })}
       </td>
     );

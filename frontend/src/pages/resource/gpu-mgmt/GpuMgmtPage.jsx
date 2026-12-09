@@ -405,7 +405,7 @@ const gpuColumns = columnHelper.columns([
     id: "actions",
     header: () => <ColumnTitle index={6} />,
     cell: ({ row, rowState }) => <GpuDeleteCell item={row.original} deleting={rowState.deleting} onDelete={rowState.onDelete} />,
-    meta: tdMeta({ "data-guide": "gpu-mgmt-delete" }),
+    meta: { ...tdMeta({ "data-guide": "gpu-mgmt-delete" }), align: "end" },
   }),
 ]);
 

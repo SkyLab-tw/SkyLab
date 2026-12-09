@@ -274,7 +274,7 @@ const incidentColumns = columnHelper.columns([
     header: () => <ColTitle name="colActions" />,
     /* busy 是面板的狀態：經 rowState 傳進來（只改 table meta 不會讓儲存格重繪） */
     cell: ({ row, table, rowState }) => <IncidentActions incident={row.original} busy={rowState.busy} table={table} />,
-    meta: { thClassName: styles.th, tdClassName: styles.td },
+    meta: { align: "end", thClassName: styles.th, tdClassName: styles.td },
   }),
 ]);
 

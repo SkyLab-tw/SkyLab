@@ -596,11 +596,7 @@
   @include text-truncate;
 }
 
-.tdActions {
-  text-align: right;
-}
-
-.colCheck   { width: 48px; }
+.colCheck  { width: 48px; }
 .colKind    { width: 150px; }
 .colStatus  { width: 100px; }
 .colNum     { width: 80px; }

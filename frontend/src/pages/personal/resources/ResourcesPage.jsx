@@ -248,7 +248,7 @@ function CreatingRow({ request, onCancelled }) {
       </td>
       {!fit.isFolded("ip") && <td className={styles.td}><span className={styles.muted}>N/A</span></td>}
       {!fit.isFolded("expiry") && <td className={styles.td}><CreatingExpiryValue request={request} /></td>}
-      <td className={styles.td}>
+      <td className={styles.td} data-align="end">
         <button type="button" className={styles.cancelBtn} disabled={cancelling} onClick={handleCancel}>
           <MIcon name="cancel" size={14} />{t("CreatingRow.cancelRequest")}
         </button>
@@ -582,7 +582,7 @@ function EnvironmentMachineRow({ machine, groupStatus, onUpdated }) {
       {fit.isFolded("ip") && machine.ip && <FoldedLine><MachineIpValue machine={machine} /></FoldedLine>}</td>
     {!fit.isFolded("ip") && <td className={styles.td}><MachineIpValue machine={machine} /></td>}
     {!fit.isFolded("expiry") && <td className={styles.td}><span className={styles.muted}>{t("EnvironmentMachineRow.managedByEnvironment")}</span></td>}
-    <td className={styles.td}><div className={styles.rowActions}>
+    <td className={styles.td} data-align="end"><div className={styles.rowActions}>
       <LaunchButton resource={resource} isLxc={isLxc} canControl={canControl} busy={Boolean(actionLoading)} launching={launcher.launching} onLaunch={launcher.launch} notReadyTitle={t("EnvironmentMachineRow.notReadyTitle")} />
       {actionLoading && <MIcon name="hourglass_empty" size={16} spin />}
       {canControl && <div className={styles.menuWrap}>
@@ -680,7 +680,7 @@ function EnvironmentGroupRows({ group, onUpdated, onEnded }) {
         {fit.isFolded("expiry") && group.timingLabel && <FoldedLine><strong className={styles.environmentTiming}>{group.timingLabel}</strong></FoldedLine>}</td>
       {!fit.isFolded("ip") && <td className={styles.td}><span className={styles.muted}>{runningLabel}</span></td>}
       {!fit.isFolded("expiry") && <td className={styles.td}><strong className={styles.environmentTiming}>{group.timingLabel}</strong></td>}
-      <td className={styles.td}><div className={styles.rowActions}>
+      <td className={styles.td} data-align="end"><div className={styles.rowActions}>
         {(groupAction || ending) && <MIcon name="hourglass_empty" size={16} spin />}
         {(controllableVmids.length > 0 || canEnd) && <div className={styles.menuWrap}>
           {menu.open && <PowerMenu
@@ -902,7 +902,7 @@ const RESOURCE_COLUMN_SPECS = [
   { id: "status", labelKey: "ResourcesPage.colStatus" },
   { id: "ip", labelKey: "ResourcesPage.colIp" },
   { id: "expiry", labelKey: "ResourcesPage.colExpiry" },
-  { id: "actions", labelKey: "ResourcesPage.colActions" },
+  { id: "actions", labelKey: "ResourcesPage.colActions", align: "end" },
 ];
 
 function ResourceHeader({ column }) {
@@ -911,11 +911,11 @@ function ResourceHeader({ column }) {
 }
 
 function buildResourceColumns(cells) {
-  return columnHelper.columns(RESOURCE_COLUMN_SPECS.map(({ id, labelKey }) => columnHelper.display({
+  return columnHelper.columns(RESOURCE_COLUMN_SPECS.map(({ id, labelKey, align }) => columnHelper.display({
     id,
     header: ResourceHeader,
     cell: cells[id],
-    meta: { labelKey, thClassName: styles.th, tdClassName: styles.td },
+    meta: { labelKey, align, thClassName: styles.th, tdClassName: styles.td },
   })));
 }
 

@@ -487,6 +487,7 @@ const quotaColumns = columnHelper.columns([
     cell: ({ row, table, rowState }) => (
       <QuotaRowActions quota={row.original} deleting={rowState.deleting} table={table} />
     ),
+    meta: { align: "end" },
   }),
 ]);
 

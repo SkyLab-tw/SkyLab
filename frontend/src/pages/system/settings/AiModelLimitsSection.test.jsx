@@ -434,7 +434,7 @@ describe("窄版收欄（樣式規範表格規則二、四）", () => {
     await render();
     expect(host.querySelector("table").className).toContain("fitTable");
     const before = colWidths();
-    expect(before).toEqual(["170px", "150px", "220px", "150px", "64px"]);
+    expect(before).toEqual(["170px", "150px", "220px", "150px", "72px"]);
 
     await typeInto(host.querySelector("#ai-model-new"), "a-very-long-model-name-that-would-push-columns");
     await act(async () => button("QuotasTab.aiModelAdd").click());

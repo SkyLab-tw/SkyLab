@@ -70,8 +70,8 @@ function capacityText(row, t) {
    表格區不夠寬時先收容量、再收狀態，都改畫在模型名稱底下；每人上限是要填的欄、操作是最後一欄，永遠在。
    欄寬只寫在這裡：模型欄放得下「qwen3-coder-30b」這類名稱，更長的名稱與「最少 1」提示換行；
    容量欄放得下表頭「模型容量（每分鐘）」；上限欄放得下 96px 輸入框＋「下線」勾選（英文「Offline」也同一行）；
-   狀態欄放得下一個狀態徽章（英文「Not online yet」）；操作欄放一顆 32px 圖示鈕。
-   全部 754px：1366 筆電（約 900px）不用收；1440 開著 AI 助手（約 520px）收掉容量、狀態剩 454px；
+   狀態欄放得下一個狀態徽章（英文「Not online yet」）；操作欄放一顆 32px 圖示鈕加左右內距（16＋24）。
+   全部 762px：1366 筆電（約 900px）不用收；1440 開著 AI 助手（約 520px）收掉容量、狀態剩 462px；
    再窄收到底仍放不下才橫捲並固定模型欄（中間留得下捲動空間時連操作欄也固定）。
    加入、移除模型會增減整列：欄寬由這裡固定（colgroup＋fixed layout），不跟著內容跳 */
 const MODEL_FIT_COLUMNS = Object.freeze([
@@ -79,7 +79,7 @@ const MODEL_FIT_COLUMNS = Object.freeze([
   { id: "capacity_rpm", width: 150, fold: 1 },
   { id: "user_rpm", width: 220 },
   { id: "status", width: 150, fold: 2 },
-  { id: "actions", width: 64 },
+  { id: "actions", width: 72 },
 ]);
 
 /** 表頭文字（header 是元件，可以直接用 hook） */
@@ -220,6 +220,7 @@ const modelColumns = columnHelper.columns([
     id: "actions",
     header: () => <ColTitle name="colActions" />,
     cell: ({ row, table }) => <RowActions row={row.original} table={table} />,
+    meta: { align: "end" },
   }),
 ]);
 

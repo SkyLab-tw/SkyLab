@@ -1151,7 +1151,7 @@ const rubricColumns = rubricColumnHelper.columns([
     cell: ({ row, rowState }) => (
       <RubricDeleteCell item={row.original} index={rowState.index} disabled={rowState.disabled} onDelete={rowState.onDelete} />
     ),
-    meta: { thProps: RUBRIC_TH_PROPS, tdClassName: styles.rubricActionsCell },
+    meta: { align: "end", thProps: RUBRIC_TH_PROPS, tdClassName: styles.rubricActionsCell },
   }),
 ]);
 

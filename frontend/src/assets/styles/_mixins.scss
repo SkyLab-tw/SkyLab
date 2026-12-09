@@ -195,6 +195,26 @@
   width: 100%;
   border-collapse: collapse;
   @include table-pin-edges;
+  @include table-align-end;
+}
+
+/* 靠右的欄（操作欄一律如此）：欄位 meta 設 align: "end"，DataTable 在 th／td 標 data-align="end"，
+   自己畫的 <td> 自己標。表頭與內容貼齊右緣，各列最右邊的按鈕（⋮）上下對齊。
+   在最後一欄時右側留白比其他欄多一階（24px），按鈕不貼著表格邊緣；表頭同一個內距，「操作」跟按鈕右緣對齊。
+   useTableFit 的欄寬要算進這 16＋24px 內距（32px 圖示鈕至少 72px）。
+   儲存格裡包一層 flex 的按鈕列（div）時，列裡的按鈕一起推到右邊；只對 div，不改按鈕本身的置中 */
+@mixin table-align-end {
+  > * > tr > [data-align="end"] {
+    text-align: right;
+  }
+
+  > * > tr > [data-align="end"]:last-child {
+    padding-right: $spacing-24;
+  }
+
+  > tbody > tr > [data-align="end"] > div {
+    justify-content: flex-end;
+  }
 }
 
 /* 收到底仍放不下（useTableFit 標 data-overflow）：固定第一欄，中間的欄位橫捲，捲到哪裡都看得到是哪一列；

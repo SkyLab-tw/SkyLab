@@ -594,7 +594,7 @@ const DEMO_SNAPSHOT_COLUMNS = columnHelper.columns([
     id: "actions",
     header: DemoHeader,
     cell: DemoSnapshotActionsCell,
-    meta: { labelKey: "SnapshotsTab.colActions", thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdActions}` },
+    meta: { labelKey: "SnapshotsTab.colActions", align: "end", thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdActions}` },
   }),
 ]);
 
@@ -735,7 +735,7 @@ const DEMO_RULE_COLUMNS = columnHelper.columns([
     id: "actions",
     header: DemoHeader,
     cell: DemoRuleActionsCell,
-    meta: { labelKey: "FirewallCard.actionsCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdActions}` },
+    meta: { labelKey: "FirewallCard.actionsCol", align: "end", thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdActions}` },
   }),
 ]);
 
