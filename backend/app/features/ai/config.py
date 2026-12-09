@@ -29,9 +29,6 @@ class AIAPIEnvSettings(BaseSettings):
 
     ai_api_public_base_url: str = "http://localhost:5000"
 
-    # 讀不到 LiteLLM 的 litellm.rpm 時，模型容量（每分鐘請求數）用這個值
-    ai_api_fallback_model_rpm: int = 30
-
     # Redis 的開關與連線字串一律以 core settings 為準（見 core/config.py）。
     # 這裡若再讀一次 .env，兩份設定就可能不一致：限流以為關著、arq 以為開著。
     @property

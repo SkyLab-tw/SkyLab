@@ -1,4 +1,4 @@
-"""模型容量：從 LiteLLM /model/info 讀 litellm_params.rpm（A14）。
+"""模型容量：從 LiteLLM /model/info 讀 litellm_params.rpm（A14、A2）。
 
 樣本依 LiteLLM 1.112.3 的 ``model_info_v1``：每個 deployment 一筆，
 ``litellm_params`` 已移除 api_key，``rpm`` 不屬於遮罩欄位而原樣回傳。
@@ -12,8 +12,10 @@ import pytest
 from app.features.ai.config import settings as ai_api_settings
 from app.services.llm_gateway import model_capacity as module
 from app.services.llm_gateway.model_capacity import (
+    FALLBACK_RPM,
     FALLBACK_SEATS,
     ModelCapacityTable,
+    parse_model_aliases,
     parse_model_info,
     parse_model_seats,
 )
@@ -50,6 +52,11 @@ MODEL_INFO_SAMPLE = {
             "litellm_params": {"model": "hosted_vllm/embed", "rpm": 120},
             "model_info": {"id": "dep-e", "mode": "embedding"},
         },
+        {
+            "model_name": "free",
+            "litellm_params": {"model": "hosted_vllm/free"},
+            "model_info": {"id": "dep-f", "mode": "embedding", "campus_unlimited": True},
+        },
     ]
 }
 
@@ -62,13 +69,22 @@ class FakeClock:
         return self.now
 
 
+@pytest.fixture(autouse=True)
+def _real_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """conftest 為了讓一般測試不等放行而拉高後備值；這裡要測真正的值。"""
+    monkeypatch.setattr(module, "FALLBACK_RPM", FALLBACK_RPM)
+
+
+def test_fallbacks_match_generator_defaults() -> None:
+    assert (FALLBACK_RPM, FALLBACK_SEATS) == (20, 16)
+
+
 @pytest.fixture
 def runtime_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ai_api_settings, "litellm_runtime_api_key", "sk-runtime")
     monkeypatch.setattr(
         ai_api_settings, "litellm_runtime_base_url", "http://litellm.test"
     )
-    monkeypatch.setattr(ai_api_settings, "ai_api_fallback_model_rpm", 30)
 
 
 class Upstream:
@@ -100,9 +116,16 @@ def test_parse_sample() -> None:
     assert parse_model_info(MODEL_INFO_SAMPLE) == {
         "fable-a": 60,
         "fable-a-legacy": 60,
-        "gemma": None,
         "embed": 120,
+        "free": None,
     }
+    assert parse_model_aliases(MODEL_INFO_SAMPLE) == [
+        "fable-a",
+        "fable-a-legacy",
+        "gemma",
+        "embed",
+        "free",
+    ]
 
 
 def test_parse_sums_deployments_and_rejects_bad_payloads() -> None:
@@ -115,18 +138,39 @@ def test_parse_sums_deployments_and_rejects_bad_payloads() -> None:
             {"model_name": "b", "litellm_params": {"rpm": True}},
         ]
     }
-    assert parse_model_info(two) == {"m": 60, "n": None, "b": None}
+    assert parse_model_info(two) == {"m": 60}
     with pytest.raises(ValueError):
         parse_model_info({"error": "x"})
 
 
-def test_parse_seats_sums_deployments_like_rpm() -> None:
-    assert parse_model_seats(MODEL_INFO_SAMPLE) == {
-        "fable-a": 24,
-        "fable-a-legacy": None,
-        "gemma": None,
-        "embed": None,
+@pytest.mark.parametrize("value", [0, -5, "30", True, None, 2.5])
+def test_invalid_value_without_marker_is_not_unlimited(value: object) -> None:
+    """缺值或不合法（沒有標記）一律走後備值，不會變成不限（D3）。"""
+    payload = {"data": [{"model_name": "m", "litellm_params": {"rpm": value}}]}
+    assert parse_model_info(payload) == {}
+    table = ModelCapacityTable()
+    table.aliases = parse_model_aliases(payload)
+    table.capacities = parse_model_info(payload)
+    assert table.capacity_for("m") == FALLBACK_RPM == 20
+    assert table.models() == {"m": 20}
+
+
+def test_marker_must_be_true_and_any_unlimited_deployment_wins() -> None:
+    payload = {
+        "data": [
+            {"model_name": "m", "litellm_params": {"rpm": 40, "max_parallel_requests": 8}},
+            {"model_name": "m", "litellm_params": {}, "model_info": {"campus_unlimited": True}},
+            {"model_name": "s", "litellm_params": {"rpm": 40}, "model_info": {"campus_unlimited": "true"}},
+            {"model_name": "x", "litellm_params": {"rpm": 40}},
+            {"model_name": "x", "litellm_params": {}},
+        ]
     }
+    assert parse_model_info(payload) == {"m": None, "s": 40}
+    assert parse_model_seats(payload) == {"m": None}
+
+
+def test_parse_seats_sums_deployments_like_rpm() -> None:
+    assert parse_model_seats(MODEL_INFO_SAMPLE) == {"fable-a": 24, "free": None}
     two = {
         "data": [
             {"model_name": "m", "litellm_params": {"max_parallel_requests": 8}},
@@ -134,7 +178,7 @@ def test_parse_seats_sums_deployments_like_rpm() -> None:
             {"model_name": "b", "litellm_params": {"max_parallel_requests": 0}},
         ]
     }
-    assert parse_model_seats(two) == {"m": 12, "b": None}
+    assert parse_model_seats(two) == {"m": 12}
 
 
 async def test_reads_seats_and_missing_uses_fallback(runtime_key) -> None:
@@ -145,6 +189,8 @@ async def test_reads_seats_and_missing_uses_fallback(runtime_key) -> None:
     await table.refresh_if_due()
     assert table.seats_for("fable-a") == 24
     assert table.seats_for("gemma") == FALLBACK_SEATS
+    assert table.seats_for("free") is None
+    assert table.seats_for("unknown") == FALLBACK_SEATS
     assert table.seats_for(None) == FALLBACK_SEATS
 
 
@@ -155,9 +201,17 @@ async def test_reads_capacity_and_missing_rpm_uses_fallback(runtime_key) -> None
     await table.refresh_if_due()
     assert table.capacity_for("fable-a") == 60
     assert table.capacity_for("embed") == 120
-    assert table.capacity_for("gemma") == 30
-    assert table.capacity_for("unknown") == 30
-    assert table.models()["gemma"] is None
+    assert table.capacity_for("gemma") == 20
+    assert table.capacity_for("free") is None
+    assert table.capacity_for("unknown") == 20
+    assert table.capacity_for(None) == 20
+    assert table.models() == {
+        "fable-a": 60,
+        "fable-a-legacy": 60,
+        "gemma": 20,
+        "embed": 120,
+        "free": None,
+    }
 
 
 async def test_failure_keeps_last_value(runtime_key) -> None:
@@ -184,25 +238,16 @@ async def test_never_loaded_uses_fallback_for_every_model(runtime_key) -> None:
     table, _clock = _table(upstream)
     await table.refresh_if_due()
     assert not table.loaded
-    assert table.capacity_for("fable-a") == 30
+    assert table.capacity_for("fable-a") == 20
+    assert table.seats_for("fable-a") == FALLBACK_SEATS
     assert table.models() == {}
 
 
-async def test_fallback_is_configurable(
-    runtime_key, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(ai_api_settings, "ai_api_fallback_model_rpm", 45)
-    upstream = Upstream()
-    upstream.responses = [httpx.Response(200, json=MODEL_INFO_SAMPLE)]
-    table, _clock = _table(upstream)
-    assert table.capacity_for("fable-a") == 45
-    await table.refresh_if_due()
-    assert table.capacity_for("gemma") == 45
-
-
-def test_fallback_reads_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fallback_env_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AI_API_FALLBACK_MODEL_RPM 已移除：設了也不影響後備值。"""
     monkeypatch.setenv("AI_API_FALLBACK_MODEL_RPM", "45")
-    assert type(ai_api_settings)().ai_api_fallback_model_rpm == 45
+    assert not hasattr(type(ai_api_settings)(), "ai_api_fallback_model_rpm")
+    assert ModelCapacityTable().capacity_for("m") == 20
 
 
 async def test_refreshes_only_after_60_seconds(runtime_key) -> None:
@@ -224,7 +269,7 @@ async def test_no_runtime_key_skips_network(monkeypatch: pytest.MonkeyPatch) -> 
     table, _clock = _table(upstream)
     await table.refresh_if_due()
     assert upstream.calls == 0
-    assert table.capacity_for("fable-a") == ai_api_settings.ai_api_fallback_model_rpm
+    assert table.capacity_for("fable-a") == FALLBACK_RPM
 
 
 async def test_background_task_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:

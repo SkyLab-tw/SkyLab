@@ -72,13 +72,13 @@ def _clear_ai_api_caches() -> Generator[None, None, None]:
 
 @pytest.fixture(autouse=True)
 def _fast_ai_proxy_release(monkeypatch: pytest.MonkeyPatch) -> None:
-    """AI API 依模型容量的速率放行（預設 30／分鐘，約 2.2 秒一個）。
+    """AI API 依模型容量的速率放行（預設 20／分鐘，約 3.3 秒一個）。
 
     一般測試不等放行間隔；測排隊速率的測試自行注入容量（AdmissionQueue(capacity=...)）。
     """
-    from app.features.ai.config import settings as ai_api_settings
+    from app.services.llm_gateway import model_capacity
 
-    monkeypatch.setattr(ai_api_settings, "ai_api_fallback_model_rpm", 6_000_000)
+    monkeypatch.setattr(model_capacity, "FALLBACK_RPM", 6_000_000)
 
 
 @pytest.fixture(autouse=True)
