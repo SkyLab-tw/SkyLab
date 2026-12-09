@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from starlette.requests import Request
+from starlette.responses import Response
 
 from app.api.routes import ai_proxy
 from app.features.ai.config import settings as ai_api_settings
@@ -782,6 +783,151 @@ def test_embeddings_relay_forwards_and_records_input_tokens(monkeypatch) -> None
     assert recorded["output_tokens"] == 0
     assert recorded["usage_reported"] is True
     assert admission_queue.active == 0
+
+
+def test_decisions_relay_forwards_and_records_usage(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeClient:
+        def build_request(self, method: str, url: str, **kwargs) -> httpx.Request:
+            captured["request"] = httpx.Request(method, url, **kwargs)
+            return captured["request"]  # type: ignore[return-value]
+
+        async def send(self, request: httpx.Request, *, stream: bool) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "decision-upstream",
+                    "answers": [{"index": 0, "answer": "yes"}],
+                    "usage": {
+                        "input_tokens": 12,
+                        "output_tokens": 1,
+                        "total_tokens": 13,
+                    },
+                },
+                headers={"content-type": "application/json"},
+                request=request,
+            )
+
+    async def no_redis():
+        return None
+
+    recorded: dict[str, object] = {}
+    admission_queue = relay_service.AdmissionQueue(wait_timeout_seconds=1)
+    monkeypatch.setattr(ai_proxy, "get_redis", no_redis)
+    monkeypatch.setattr(relay_service, "_get_relay_http_client", FakeClient)
+    monkeypatch.setattr(relay_service, "_get_admission_queue", lambda: admission_queue)
+    monkeypatch.setattr(
+        relay_service, "record_usage_safely", lambda **kwargs: recorded.update(kwargs)
+    )
+    monkeypatch.setattr(
+        ai_api_settings, "ai_api_base_url", "http://litellm.internal:4000"
+    )
+    monkeypatch.setattr(ai_api_settings, "ai_api_api_key", "restricted-service-key")
+
+    body = {
+        "model": "decision-model",
+        "input": "The sky is blue.",
+        "questions": [{"type": "boolean", "instructions": "Is the sky blue?"}],
+    }
+    request = _request(
+        body=json.dumps(body).encode(),
+        headers=[
+            (b"content-type", b"application/json"),
+            (b"authorization", b"Bearer ccai_user_key"),
+        ],
+    )
+    credential = SimpleNamespace(id="credential-1", request_id="request-1")
+
+    async def invoke():
+        response = await ai_proxy.decisions(
+            request=request,
+            user_and_credential=(_student(), credential),
+        )
+
+        async def send(_message):
+            return None
+
+        await response(request.scope, request.receive, send)
+        return response
+
+    response = asyncio.run(invoke())
+
+    outbound = captured["request"]
+    assert isinstance(outbound, httpx.Request)
+    assert str(outbound.url) == "http://litellm.internal:4000/v1/decisions"
+    assert outbound.headers["authorization"] == "Bearer restricted-service-key"
+    assert json.loads(outbound.content) == body
+    assert response.status_code == 200
+    assert recorded["request_type"] == "decision"
+    assert recorded["stream"] is False
+    assert recorded["input_tokens"] == 12
+    assert recorded["output_tokens"] == 1
+    assert recorded["usage_reported"] is True
+    assert recorded["response_model"] == "decision-upstream"
+    assert admission_queue.active == 0
+
+
+@pytest.mark.parametrize("handler", ["embeddings", "decisions"])
+@pytest.mark.parametrize("stream", [True, "true", 1])
+def test_non_streaming_endpoints_reject_stream_before_relaying(
+    monkeypatch, handler: str, stream: object
+) -> None:
+    async def no_redis():
+        return None
+
+    async def fail_relay(**_kwargs):
+        raise AssertionError("stream request must not be relayed")
+
+    monkeypatch.setattr(ai_proxy, "get_redis", no_redis)
+    monkeypatch.setattr(relay_service, "relay_generation", fail_relay)
+    request = _request(
+        body=json.dumps({"model": "m", "input": "x", "stream": stream}).encode(),
+        headers=[(b"content-type", b"application/json")],
+    )
+    credential = SimpleNamespace(id="credential-1", request_id="request-1")
+
+    response = asyncio.run(
+        getattr(ai_proxy, handler)(
+            request=request, user_and_credential=(_student(), credential)
+        )
+    )
+
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["code"] == "stream_not_supported"
+
+
+@pytest.mark.parametrize("handler", ["embeddings", "decisions"])
+@pytest.mark.parametrize("extra", [{}, {"stream": False}, {"stream": None}])
+def test_non_streaming_endpoints_accept_absent_or_false_stream(
+    monkeypatch, handler: str, extra: dict[str, object]
+) -> None:
+    async def no_redis():
+        return None
+
+    relayed: dict[str, object] = {}
+
+    async def fake_relay(**kwargs):
+        relayed.update(kwargs)
+        kwargs["release_in_progress"]()
+        return Response(status_code=200)
+
+    monkeypatch.setattr(ai_proxy, "get_redis", no_redis)
+    monkeypatch.setattr(relay_service, "relay_generation", fake_relay)
+    request = _request(
+        body=json.dumps({"model": "m", "input": "x", **extra}).encode(),
+        headers=[(b"content-type", b"application/json")],
+    )
+    credential = SimpleNamespace(id="credential-1", request_id="request-1")
+
+    response = asyncio.run(
+        getattr(ai_proxy, handler)(
+            request=request, user_and_credential=(_student(), credential)
+        )
+    )
+
+    assert response.status_code == 200
+    assert relayed["endpoint"] == handler
 
 
 @pytest.mark.parametrize("is_stream", [True, False])
