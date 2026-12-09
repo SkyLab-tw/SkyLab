@@ -120,9 +120,6 @@ class HealthContext:
         }
         return self.statuses
 
-    def credential(self, index: int) -> Credential:
-        return next(c for c in self.credentials if c.index == index)
-
     def mark_used(self, credential: Credential) -> None:
         self.used_keys[credential.index] = self.clock()
 

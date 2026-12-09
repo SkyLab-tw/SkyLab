@@ -134,7 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--long-model",
         default=None,
-        help="保活檢查用的模型；預設為有限模型中實測最慢者",
+        help="保活檢查用的模型；預設同 --model，兩者都沒給時取有限模型中實測最慢者",
     )
     parser.add_argument(
         "--queue-model", default=None, help="排隊檢查用的模型；預設同 --model"

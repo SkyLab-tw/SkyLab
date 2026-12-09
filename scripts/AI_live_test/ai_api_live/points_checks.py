@@ -350,6 +350,8 @@ async def check_in_progress(ctx: HealthContext) -> Outcome:
         )
     )
     ok = [c for c in calls if c.status == 200]
+    if any(not c.completed for c in ok):
+        return failed("有放行的串流沒有完整結束（沒收到 data: [DONE]）")
     limited = [c for c in calls if c.status == 429 and c.scope == "in_progress"]
     other = [c for c in calls if c not in ok and c not in limited]
     if other:

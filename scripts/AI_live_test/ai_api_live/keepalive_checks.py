@@ -38,7 +38,6 @@ LONG_PROMPT_REPLY_TOKENS = 48
 MIN_CALIBRATION_TOKENS = 8
 DISCONNECT_SETTLE_SECONDS = 5.0
 DISCONNECT_POLL_SECONDS = 0.5
-SSE_COMMENT = b": keep-alive"
 
 
 # ── SSE 解析 ────────────────────────────────────────────────

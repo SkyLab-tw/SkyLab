@@ -540,7 +540,7 @@ python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # firs
 | `--profile quick\|full` | quick: `pre`, `points` (except `exhaust`, `unlimited-account`), `queue.burst`/`fairness`, `keepalive.calibrate`/`nonstream`/`stream`; full: everything, and `combo.*` also needs `--yes` |
 | `--suite a,b` | Run only these groups (`pre`, `points`, `queue`, `keepalive`, `combo`) with every check in them; `pre` always runs first |
 | `--only P` / `--skip P` | Select / exclude by check ID, `*` allowed, repeatable; `--only` beats the profile; a mistyped ID is an error (exit 2) |
-| `--model`, `--long-model`, `--queue-model` | Model for general / keepalive / queue checks; `--model` defaults to the limited model with the smallest per-user limit N, `--long-model` to the slowest limited model as measured |
+| `--model`, `--long-model`, `--queue-model` | Model for general / keepalive / queue checks; `--model` defaults to the limited model with the smallest per-user limit N; `--long-model` defaults to `--model`, and when neither is given to the slowest limited model as measured; `--queue-model` defaults to `--model` |
 | `--long-seconds`, `--long-tokens-cap`, `--prompt-tokens` | Keepalive: seconds to generate (quick 45, full 330), `max_tokens` cap (4096), prompt size for the long-prompt check |
 | `--keepalive-after`, `--keepalive-interval` | Backend keepalive timing, default 30 / 15 s (matches `relay_service.py`); change only if the backend changed |
 | `--duration`, `--queue-slack` | `queue.retry-storm` duration (60) and the allowance added to the `queue.burst` time limit (30 s) |

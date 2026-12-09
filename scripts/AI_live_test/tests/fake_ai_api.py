@@ -53,6 +53,7 @@ class FakeProxy:
         bugs: set[str] | None = None,
         generation_delay: float = 0.0,
         queue_capacity: int | None = None,
+        window: float = WINDOW,
     ) -> None:
         self.keys = keys
         self.limits = limits if limits is not None else {"model-a": 20, "model-b": 10}
@@ -60,6 +61,7 @@ class FakeProxy:
         self.bugs = bugs or set()
         self.generation_delay = generation_delay
         self.queue_capacity = queue_capacity
+        self.window = window
         self.active = 0
         self.generated = 0
         self.requests: list[tuple[str, str]] = []
@@ -70,7 +72,7 @@ class FakeProxy:
 
     def used_points(self, account: FakeAccount) -> int:
         now = self.clock.now()
-        account.used = [(t, c) for t, c in account.used if now - t < WINDOW]
+        account.used = [(t, c) for t, c in account.used if now - t < self.window]
         return sum(c for _, c in account.used)
 
     def status_body(self, account: FakeAccount) -> dict[str, Any]:
@@ -123,6 +125,8 @@ class FakeProxy:
             return httpx.Response(
                 200, json={"data": [{"id": m} for m in sorted(self.limits)]}
             )
+        if path.endswith("/usage/my"):
+            return httpx.Response(200, json={"data": [], "count": 0})
         if path.endswith("/rate-limit/status"):
             return httpx.Response(200, json=self.status_body(account))
         if path.endswith("/chat/completions"):
@@ -138,21 +142,30 @@ class FakeProxy:
     async def chat(
         self, request: httpx.Request, account: FakeAccount
     ) -> httpx.Response:
+        payload, rejection = await self.admit(request, account)
+        if rejection is not None:
+            return rejection
+        return await self.generate(payload, account)
+
+    async def admit(
+        self, request: httpx.Request, account: FakeAccount
+    ) -> tuple[dict[str, Any], httpx.Response | None]:
+        """解析、模型下線、扣點、同時數、佇列；放行時 in_progress 已加 1。"""
         try:
             payload = json.loads(request.content)
         except ValueError:
             if "charge_on_400" in self.bugs and account.points is not None:
                 account.used.append((self.clock.now(), 1000))
-            return self.error(400, "invalid_json")
+            return {}, self.error(400, "invalid_json")
         model = payload.get("model") if isinstance(payload, dict) else None
         if not isinstance(model, str):
             if "charge_on_400" in self.bugs and account.points is not None:
                 account.used.append((self.clock.now(), 1000))
-            return self.error(400, "missing_model")
+            return {}, self.error(400, "missing_model")
         limit = self.limits.get(model, 20)
         if not account.admin:
             if limit == 0:
-                return self.error(403, "model_not_allowed")
+                return {}, self.error(403, "model_not_allowed")
             cost = cost_of(limit)
             if "under_charge" in self.bugs:
                 cost //= 2
@@ -163,13 +176,10 @@ class FakeProxy:
                 used = self.used_points(account)
                 if used + cost > budget:
                     scope = "model" if "wrong_scope" in self.bugs else "account"
-                    return httpx.Response(
+                    retry = "30" if "bad_retry_after" in self.bugs else "60"
+                    return {}, httpx.Response(
                         429,
-                        headers={
-                            "Retry-After": "30"
-                            if "bad_retry_after" in self.bugs
-                            else "60"
-                        },
+                        headers={"Retry-After": retry},
                         json={
                             "detail": {
                                 "error": "rate_limit_exceeded",
@@ -185,7 +195,7 @@ class FakeProxy:
         ):
             self.generated += 1
             if self.generated % 5 == 0:
-                return httpx.Response(
+                return {}, httpx.Response(
                     429, json={"detail": {"scope": "account", "limit": 0}}
                 )
         cap = account.max_in_progress
@@ -193,25 +203,35 @@ class FakeProxy:
             "no_in_progress_limit" not in self.bugs
             and not account.admin
             and cap is not None
+            and account.in_progress >= cap
         ):
-            if account.in_progress >= cap:
-                return httpx.Response(
-                    429,
-                    headers={"Retry-After": "1"},
-                    json={"detail": {"scope": "in_progress", "limit": cap}},
-                )
+            return {}, httpx.Response(
+                429,
+                headers={"Retry-After": "1"},
+                json={"detail": {"scope": "in_progress", "limit": cap}},
+            )
         account.in_progress += 1
         self.generated += 1
-        if self.queue_capacity is not None and self.active >= self.queue_capacity:
+        if (
+            self.queue_capacity is not None
+            and limit is not None
+            and self.active >= self.queue_capacity
+        ):
             if "slow_reject" in self.bugs:
                 await asyncio.sleep(1.2)
             account.in_progress -= 1
-            return httpx.Response(
+            return {}, httpx.Response(
                 503,
                 headers={} if "no_retry_after" in self.bugs else {"Retry-After": "5"},
                 json={"error": {"code": "queue_full"}},
             )
         self.active += 1
+        return payload, None
+
+    async def generate(
+        self, payload: dict[str, Any], account: FakeAccount
+    ) -> httpx.Response:
+        """一般短請求：照 generation_delay 睡一下，結束時釋放同時數。"""
         try:
             if self.generation_delay:
                 await asyncio.sleep(self.generation_delay)
@@ -219,11 +239,15 @@ class FakeProxy:
                 return httpx.Response(
                     200,
                     headers={"content-type": "text/event-stream"},
-                    content=b'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n',
+                    stream=Body(
+                        _once(
+                            b'data: {"choices":[{"delta":{"content":"OK"}}]}\n\n'
+                            b"data: [DONE]\n\n"
+                        )
+                    ),
                 )
-            return httpx.Response(
-                200,
-                json={
+            body = json.dumps(
+                {
                     "choices": [
                         {"message": {"content": "OK"}, "finish_reason": "stop"}
                     ],
@@ -232,8 +256,9 @@ class FakeProxy:
                         "completion_tokens": 1,
                         "total_tokens": 4,
                     },
-                },
-            )
+                }
+            ).encode()
+            return httpx.Response(200, stream=Body(_once(body)))
         finally:
             self.active -= 1
             if "leak_in_progress" not in self.bugs:
@@ -302,6 +327,11 @@ class KeepaliveProxy(FakeProxy):
         payload = json.loads(request.content)
         account.in_progress += 1
         self.generated += 1
+        return await self.serve(payload, account)
+
+    async def serve(
+        self, payload: dict[str, Any], account: FakeAccount
+    ) -> httpx.Response:
         if payload.get("max_tokens") == 64:
             return httpx.Response(
                 200,
@@ -409,3 +439,25 @@ class KeepaliveProxy(FakeProxy):
             headers={"content-type": "text/event-stream"},
             stream=Body(content()),
         )
+
+
+class FullProxy(KeepaliveProxy):
+    """端到端用：先照 FakeProxy 的額度與佇列規則放行，再依 max_tokens 分流。
+
+    max_tokens == 64 是校準、>= 100 或 prompt 很長是長生成（縮時情境），其餘是一般短請求。
+    """
+
+    async def chat(
+        self, request: httpx.Request, account: FakeAccount
+    ) -> httpx.Response:
+        payload, rejection = await self.admit(request, account)
+        if rejection is not None:
+            return rejection
+        tokens = payload.get("max_tokens")
+        content = str(payload.get("messages", [{}])[0].get("content", ""))
+        if (isinstance(tokens, int) and (tokens == 64 or tokens >= 100)) or len(
+            content
+        ) > 200:
+            self.active -= 1  # 長生成不計入「同時處理」，只由 in_progress 追蹤
+            return await self.serve(payload, account)
+        return await self.generate(payload, account)

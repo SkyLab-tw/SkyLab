@@ -535,7 +535,7 @@ python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # 合�
 | `--profile quick\|full` | quick：`pre`、`points`（除 `exhaust`、`unlimited-account`）、`queue.burst`／`fairness`、`keepalive.calibrate`／`nonstream`／`stream`；full：全部，`combo.*` 另需 `--yes` |
 | `--suite a,b` | 只跑這些組（`pre`、`points`、`queue`、`keepalive`、`combo`），組內全部檢查都跑；`pre` 一律先跑 |
 | `--only P`／`--skip P` | 依檢查 ID 選取／排除，支援 `*`，可重複；`--only` 優先於 profile；打錯 ID 會報錯（退出碼 2） |
-| `--model`、`--long-model`、`--queue-model` | 一般／保活／排隊檢查用的模型；`--model` 預設為有限模型中每人上限 N 最小者，`--long-model` 預設為實測最慢的有限模型 |
+| `--model`、`--long-model`、`--queue-model` | 一般／保活／排隊檢查用的模型；`--model` 預設為有限模型中每人上限 N 最小者；`--long-model` 預設同 `--model`，兩者都沒給時取實測最慢的有限模型；`--queue-model` 預設同 `--model` |
 | `--long-seconds`、`--long-tokens-cap`、`--prompt-tokens` | 保活：生成秒數（quick 45、full 330）、`max_tokens` 上限（4096）、長 prompt 的 token 數 |
 | `--keepalive-after`、`--keepalive-interval` | 後端保活時間點，預設 30／15 秒（對應 `relay_service.py`），改了後端才需要動 |
 | `--duration`、`--queue-slack` | `queue.retry-storm` 持續秒數（60）、`queue.burst` 耗時門檻的餘裕（30 秒） |

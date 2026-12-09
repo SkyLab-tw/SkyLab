@@ -15,7 +15,6 @@ from .core import DEFAULT_PROMPT, Credential, RemoteAPIError
 # 與後端 quota_policy 一致：每個模型每分鐘最多用 20 點，點數以千分之一點計
 BASE_POINTS = 20
 POINT_SCALE = 1000
-WINDOW_SECONDS = 60
 # 要模型寫很長的回答，生成才會持續夠久（max_tokens 決定在哪裡截斷）
 LONG_PROMPT = (
     "Write a very long, detailed essay about the history of computing. "
