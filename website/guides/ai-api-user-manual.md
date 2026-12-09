@@ -200,6 +200,8 @@ not need to run the cluster launcher. Routing for both local and remote models i
 
 `litellm.rpm` is the **model capacity**: how many requests the whole model can handle per minute, shared by all users. Measure it with a benchmark before filling it in; the `10` in the examples is only a placeholder. It is **not** a per-user quota; per-user limits are set in the admin pages (see "Reading quotas and the queue" in §6). Every 60 seconds the backend reads each model's capacity from LiteLLM using `LITELLM_RUNTIME_API_KEY`. If that key is not set, or a model has no `litellm.rpm`, the capacity is taken as `AI_API_FALLBACK_MODEL_RPM` (default 30). Redeploy with `--start` after changing it.
 
+`litellm.max_parallel_requests` is the **processing seats**: how many requests the model processes at once. For a local model it defaults to `max_num_seqs`; for a remote model, fill in the remote vLLM's `max_num_seqs` yourself, otherwise the backend uses 16. Generation can take up to 30 minutes, and a rate limit alone would let in-progress requests pile up, so the backend releases requests by both values.
+
 ## 4. Production launch and taking over an existing standalone gateway
 
 Requires Linux Docker Engine, Docker Compose 2.20 or later, and a Python with `PyYAML` and
@@ -423,6 +425,7 @@ print(payload["choices"][0]["message"])
 | Quota status | Does not use the generation quota | `/rate-limit/status` reports the account quota, per-model limits and in-progress count; `disabled=true` and `error` have to be read separately |
 | Fair queue | One queue per model, released at 90% of the model capacity | See below; administrators skip the quotas but still queue |
 | Model capacity | `litellm.rpm` in `models.json`; 30 when it cannot be read | How many requests the whole model handles per minute. It must be measured with a benchmark and is not a per-user quota (see §3) |
+| Processing seats | `max_num_seqs` for local models; `litellm.max_parallel_requests` for remote models, 16 when it cannot be read | How many requests the model processes at once, regardless of length; at most 256 across all models (see §3) |
 | Built-in AI assistant | 30 messages per 60 seconds for each logged-in account | `/ai/assistant/chat` uses the `ai-assistant` scope; one message may call the model several times (reading help, answering, checking the answer) but counts once |
 | AI PVE assistant | The chat route sets no separate RPM dependency | This does not mean unlimited capacity: it is still bound by login permissions, the System AI transport and upstream limits, and the public API's account quota does not apply to it |
 
@@ -430,12 +433,15 @@ Requests are checked in this order: account quota → parse the body → is the 
 
 How the fair queue works:
 
-- Each model releases one request every `60 ÷ (model capacity × 0.9)` seconds. The queue takes turns between users: everyone's **first** request goes ahead of anyone's **second** request, and one user's requests are handled in the order they were sent.
+- Each model releases one request every `60 ÷ (model capacity × 0.9)` seconds, and never more requests in progress than its processing seats; when the seats are full, requests wait their turn until one finishes. The queue takes turns between users: everyone's **first** request goes ahead of anyone's **second** request, and one user's requests are handled in the order they were sent.
 - Each model queues at most "releases per minute × 110 ÷ 60" requests (what can be released within 110 seconds, leaving 10 seconds for later users who move ahead under the turn-taking rule). When the queue is full and the new request's user has fewer requests queued for this model than the user with the most, that user's **newest** request gives up its place (gets 503) and the new request goes in; otherwise the new request gets 503. Users who send many requests at once are the first to give way.
 - A request that waits more than 120 seconds gets 503 and is never sent to the model; if the client disconnects, the request leaves the queue.
 - At most 64 requests can be at the entrance before queueing at the same time, and at most 300 can be queued or in progress in total; beyond that the response is also 503.
 - The 503 has `code` `server_busy` and a `Retry-After` estimated from the queue length; wait for it before retrying instead of resending immediately.
-- Time limits: 120 seconds of queueing plus 110 seconds of generation, 235 seconds for the whole request. Set the client timeout to at least 240 seconds, or the client may cut off a request that is still queued.
+- Time limits: at most 120 seconds of queueing; once released, a request runs to completion, with at most 30 minutes of generation.
+- If the result is ready within 30 seconds of release, the response is unchanged. After 30 seconds the backend first returns HTTP 200 and then sends keepalive data every 15 seconds, so proxies along the way do not drop an idle connection: an SSE comment `: keep-alive` for streaming, a newline before the JSON body for non-streaming. Standard SSE parsers and JSON parsers skip them; the OpenAI SDK needs nothing extra.
+- An error that happens after keepalive has started (generation over 30 minutes, an upstream error) can no longer change the status code: a non-streaming body is `{"error": {...}}`, and a stream ends with one `data: {"error": {...}}` event. Check the body for `error` instead of relying on the status code alone.
+- Set the client timeout as the gap between two reads (for example the read timeout of httpx or urllib), 240 seconds is recommended; do not set a total request timeout shorter than the expected generation time. Deploying or restarting the backend interrupts requests in progress.
 
 For example, with a model capacity of 60 the model releases 54 requests per minute and queues at most 99; if 100 users send one request each, all are accepted and the last one is released after about 110 seconds. For 100 users to queue for the same model at once, the model capacity must be at least 60.
 
@@ -482,7 +488,7 @@ are done.
 | 429 | Check `detail.scope`: `account` is the account quota, `model` the per-model limit, `in_progress` the in-progress count; retry after the `Retry-After` delay |
 | 403 `model_not_allowed` | The model is offline (an administrator set its per-user limit to `0`); use another model from `/models` |
 | 413 / 415 | Request exceeds `AI_API_MAX_REQUEST_BODY_BYTES`, or Content-Type is not JSON |
-| 503 `server_busy` | The queue is full, the request waited more than 120 seconds, or it gave way to another user; retry after the `Retry-After` delay |
+| 503 `server_busy` | The queue is full, the request waited more than 120 seconds (including when the processing seats stay full), or it gave way to another user; retry after the `Retry-After` delay |
 | 502 / other 503 | Check whether the gateway, upstream and DB are available, then read the backend/LiteLLM logs |
 | DB authentication / migration failure | Check the dedicated role, URL-encoded password, DB host and port; do not switch to the SkyLab DB |
 | Cannot decrypt after changing the salt | Restore the original salt and the matching DB backup; old ciphertext cannot be repaired with a new salt |
