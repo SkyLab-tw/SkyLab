@@ -14,9 +14,16 @@
 （``deleted_at``），到處都有明寫的條件，而且稽核紀錄與 AI 用量還要對得到人。
 
 過濾只套在 ``SELECT``；``UPDATE``／``DELETE`` 陳述式與資料庫的外鍵連動不受影響。
+
+Alembic 執行 migration 的期間整個不過濾（:func:`trash_filter_suspended`，由
+``alembic/env.py`` 包住）：舊版本的 migration 有用現行模型查資料的，那個時間點
+資料表還沒有 ``trashed_at``，加了條件查詢就會失敗。
 """
 
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Any, TypeVar
 
@@ -61,6 +68,26 @@ def with_trashed(statement: _S) -> _S:
 def get_with_trashed(session: Session, model: type[_T], ident: Any) -> _T | None:
     """``session.get`` 的回收桶版：在回收桶裡的列也拿得到。"""
     return session.get(model, ident, execution_options={INCLUDE_TRASHED: True})
+
+
+_filter_suspended: ContextVar[bool] = ContextVar(
+    "trash_filter_suspended", default=False
+)
+
+
+@contextmanager
+def trash_filter_suspended() -> Iterator[None]:
+    """這段期間的查詢不套回收桶過濾。只給 Alembic 用，應用程式的程式碼不要用。
+
+    migration 是照版本順序跑的：比 ``trash01_recycle_bin`` 早的版本執行時，
+    資料表還沒有 ``trashed_at``。要在一般程式裡讀回收桶的列用
+    :func:`with_trashed`，逐支查詢明講。
+    """
+    token = _filter_suspended.set(True)
+    try:
+        yield
+    finally:
+        _filter_suspended.reset(token)
 
 
 def trashable_models() -> tuple[type[Trashable], ...]:
@@ -108,6 +135,7 @@ def _hide_trashed_rows(state: ORMExecuteState) -> None:
         or state.is_column_load
         or state.is_relationship_load
         or state.execution_options.get(INCLUDE_TRASHED, False)
+        or _filter_suspended.get()
     ):
         return
     criteria = _hidden_row_criteria()
@@ -120,5 +148,6 @@ __all__ = [
     "TrashFields",
     "Trashable",
     "get_with_trashed",
+    "trash_filter_suspended",
     "with_trashed",
 ]

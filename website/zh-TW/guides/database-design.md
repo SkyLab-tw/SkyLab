@@ -184,6 +184,7 @@ batch 的 `timing.total_seconds` 為接受執行到所有 child runs 進入終�
 
 - 繼承 `Trashable`（`app/models/trash.py`）的表，ORM 的查詢、`session.get` 與關聯載入預設都讀不到回收桶裡的列，所以既有功能不必逐一加條件。要讀回收桶裡的列，用 `with_trashed(...)` 或 `get_with_trashed(...)`。
 - 這層過濾只作用在 ORM 的 SELECT。`update()`、`delete()` 與直接寫的 SQL 不會被過濾；同一個 session 已經載入過的物件，`session.get` 會直接回傳，不再查詢。
+- Alembic 執行 migration 的期間整個不過濾（`alembic/env.py` 用 `trash_filter_suspended()` 包住）：比 `trash01_recycle_bin` 早的版本執行時資料表還沒有 `trashed_at`，而有的舊版本會用現行模型查資料。這個開關只給 Alembic 用，應用程式的程式碼一律用 `with_trashed`。
 - `user` 表不套這層過濾：稽核紀錄、AI 用量等查詢都要對得到已刪除的帳號，照舊用 `deleted_at` 明寫條件。
 - 回收桶裡的列仍然存在，外鍵與其他唯一約束照樣算它。需要把回收桶裡的列算進去的查詢要明寫 `with_trashed`：配額、VMID 分配、平台範本的 VMID、刪除帳號或 PVE 連線之前「底下還有沒有機器」的檢查都是。漏掉的後果是把還在 PVE 上的東西當成不存在。
 - 機器、範本與備份在回收桶期間仍留在 PVE 上。不讀資料列就動得到它們的路徑，這層過濾幫不上忙，要各自檢查：不看擁有者就放行管理員的權限檢查、被分享的使用者、直接列舉 PVE 清單的排程，以及把 VMID 記在別張表上的功能（挖礦事件、班級的建機紀錄、規格調整申請）。機器用 `access.ensure_not_in_recycle_bin`、`resource_repo.is_resource_trashed` 或 `trashed_vmids`，範本用 `operations.trashed_template_vmids`。

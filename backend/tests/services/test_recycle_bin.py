@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, col, create_engine, func, select
 
@@ -59,7 +60,12 @@ from app.models import (
     VMTemplate,
     VMTemplateStatus,
 )
-from app.models.trash import get_with_trashed, trashable_models, with_trashed
+from app.models.trash import (
+    get_with_trashed,
+    trash_filter_suspended,
+    trashable_models,
+    with_trashed,
+)
 from app.repositories import resource_share as share_repo
 from app.repositories import vm_template as vm_template_repo
 from app.schemas.spec_change_request import SpecChangeRequestReview
@@ -226,6 +232,33 @@ def test_user_table_is_not_filtered_automatically() -> None:
     # 帳號刪除沿用 deleted_at 的明寫條件；被自動濾掉的話稽核、AI 用量會對不到人
     assert User not in trashable_models()
     assert Resource in trashable_models()
+
+
+def test_migrations_run_without_the_filter(db: Session, admin: User) -> None:
+    # 比 trash01 早的 migration 有用現行模型查資料的（tjsrc01，全新資料庫也會查
+    # 一次）：那時資料表還沒有 trashed_at，條件一加上去查詢就失敗
+    db.add(UserGroup(name="gone", trashed_at=NOW, trashed_by_id=admin.id))
+    db.commit()
+    _next_request(db)
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def record(_conn, _cursor, statement, *_rest) -> None:
+        statements.append(statement)
+
+    event.listen(bind, "before_cursor_execute", record)
+    try:
+        with trash_filter_suspended():
+            assert list(db.exec(select(UserGroup.name))) == ["gone"]
+        during = list(statements)
+        statements.clear()
+        # 離開之後照常過濾
+        assert list(db.exec(select(UserGroup.name))) == []
+    finally:
+        event.remove(bind, "before_cursor_execute", record)
+
+    assert during and all("trashed_at" not in sql for sql in during)
+    assert any("trashed_at" in sql for sql in statements)
 
 
 # ── 使用者群組 ───────────────────────────────────────────────────────────────

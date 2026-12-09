@@ -39,6 +39,7 @@ from app.models import (
     User,
     VMRequest,
 )
+from app.models.trash import with_trashed
 from tests.utils.user import authentication_token_from_email
 from tests.utils.utils import get_superuser_token_headers
 
@@ -277,8 +278,11 @@ def _cleanup_test_data(session: Session) -> None:
         Resource,
     ]
     for model in user_owned_models:
+        # 在資源回收桶裡的機器也要清，否則刪使用者時會被外鍵擋下
         rows = session.exec(  # type: ignore[call-overload]
-            select(model).where(col(model.user_id).in_(test_user_ids))  # type: ignore[attr-defined]
+            with_trashed(
+                select(model).where(col(model.user_id).in_(test_user_ids))  # type: ignore[attr-defined]
+            )
         ).all()
         for row in rows:
             session.delete(row)
