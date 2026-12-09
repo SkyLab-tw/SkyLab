@@ -1045,6 +1045,8 @@
   "QuotasTab.aiModelAddLabel": "新增尚未上線的模型",
   "QuotasTab.aiModelAddPlaceholder": "模型名稱（不含空白）",
   "QuotasTab.aiModelAdd": "加入",
+  "QuotasTab.aiModelRemoveNew": "移除這一列",
+  "QuotasTab.aiModelRemoveNewAria": "移除 {{model}}",
   "QuotasTab.toastAiModelLimitsUpdated": "AI 模型每人上限已更新",
   "AdminPage.fieldAiRpmOverride": "AI 每分鐘點數",
   "AdminPage.fieldAiRpmOverridePlaceholder": "依角色預設",

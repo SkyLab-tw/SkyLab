@@ -90,6 +90,14 @@
   background: color-mix(in srgb, var(--color-danger) 12%, transparent);
 }
 
+/* 模型上限表的狀態：標記與還沒存的新模型的移除鈕排一列，放不下才換行 */
+.statusCell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $spacing-8;
+}
+
 /* ── 表格：走共用 table mixin；列本身不可點，不給整列 hover ── */
 /* 表格嵌在卡片內（卡片 overflow: hidden 保圓角），橫向卷動由 .tableScroll 提供 */
 .tableScroll {

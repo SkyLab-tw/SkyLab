@@ -1045,6 +1045,8 @@
   "QuotasTab.aiModelAddLabel": "まだ提供されていないモデルを追加",
   "QuotasTab.aiModelAddPlaceholder": "モデル名（空白なし）",
   "QuotasTab.aiModelAdd": "追加",
+  "QuotasTab.aiModelRemoveNew": "この行を削除",
+  "QuotasTab.aiModelRemoveNewAria": "{{model}} を削除",
   "QuotasTab.toastAiModelLimitsUpdated": "AI モデルのユーザーごとの上限を更新しました",
   "AdminPage.fieldAiRpmOverride": "AI の1分あたりのポイント",
   "AdminPage.fieldAiRpmOverridePlaceholder": "ロールの既定値",

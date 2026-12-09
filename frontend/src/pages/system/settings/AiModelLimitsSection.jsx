@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import styles from "./QuotasSection.module.scss";
 import MIcon from "../../../components/MIcon";
@@ -42,10 +42,11 @@ function formKey(form) {
   return form.map((row) => `${row.model}=${row.user_rpm}`).join("|");
 }
 
-function StatusTags({ row }) {
+/* 狀態欄：標記之後，還沒存的新模型再接移除鈕 */
+function StatusCell({ row, isNew, onRemove }) {
   const { t } = useTranslation("system");
   return (
-    <span className={styles.rowActions}>
+    <span className={styles.statusCell}>
       {String(row.user_rpm).trim() === "0" && (
         <span className={`${styles.statusTag} ${styles.statusTagDanger}`}>
           {t("QuotasTab.aiModelOffline")}
@@ -55,6 +56,17 @@ function StatusTags({ row }) {
         <span className={styles.statusTag} title={t("QuotasTab.aiModelNotServedHint")}>
           {t("QuotasTab.aiModelNotServed")}
         </span>
+      )}
+      {isNew && (
+        <button
+          type="button"
+          className={styles.btnIcon}
+          aria-label={t("QuotasTab.aiModelRemoveNewAria", { model: row.model })}
+          title={t("QuotasTab.aiModelRemoveNew")}
+          onClick={onRemove}
+        >
+          <MIcon name="close" size={16} />
+        </button>
       )}
     </span>
   );
@@ -85,6 +97,22 @@ export default function AiModelLimitsSection({ onDirtyChange }) {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
+
+  /* 還沒存的新模型（預填 20，空白跟其他列一樣＝不限）可以單獨移除 */
+  const savedModels = useMemo(() => new Set(baseline.map((row) => row.model)), [baseline]);
+  const isNewRow = (row) => !savedModels.has(row.model);
+
+  /* 加入後游標直接到新列的上限欄 */
+  const newModelInput = useRef(null);
+  const limitInputs = useRef(new Map());
+  const focusModelRef = useRef(null);
+  useEffect(() => {
+    const model = focusModelRef.current;
+    if (model == null) return;
+    focusModelRef.current = null;
+    limitInputs.current.get(model)?.focus();
+  }, [form]);
+
   const trimmedNew = newModel.trim();
   const newModelValid =
     trimmedNew !== "" &&
@@ -100,7 +128,14 @@ export default function AiModelLimitsSection({ onDirtyChange }) {
       ...prev,
       { model: trimmedNew, capacity_rpm: null, online: false, user_rpm: String(DEFAULT_USER_RPM) },
     ]);
+    focusModelRef.current = trimmedNew;
     setNewModel("");
+  };
+
+  const removeNewRow = (model) => {
+    setForm((prev) => prev.filter((row) => row.model !== model));
+    /* 移掉的那列帶著焦點：交回新增欄，鍵盤使用者不會掉到頁首 */
+    newModelInput.current?.focus();
   };
 
   const handleSave = async () => {
@@ -144,30 +179,41 @@ export default function AiModelLimitsSection({ onDirtyChange }) {
                 </tr>
               </thead>
               <tbody>
-                {form.map((row) => (
-                  <tr key={row.model} data-model={row.model}>
-                    <td className={styles.colTarget}>{row.model}</td>
-                    <td className={styles.num}>
-                      {row.capacity_rpm ?? (row.online ? t("QuotasTab.aiCapacityUnlimited") : "—")}
-                    </td>
-                    <td className={styles.num}>
-                      <div className={styles.field}>
-                        <input
-                          type="number"
-                          min={0}
-                          max={1000}
-                          aria-label={t("QuotasTab.aiUserRpmAria", { model: row.model })}
-                          placeholder={t("QuotasTab.aiUserRpmUnlimited")}
-                          value={row.user_rpm}
-                          onChange={(e) => setLimit(row.model, e.target.value)}
+                {form.map((row) => {
+                  const isNew = isNewRow(row);
+                  return (
+                    <tr key={row.model} data-model={row.model}>
+                      <td className={styles.colTarget}>{row.model}</td>
+                      <td className={styles.num}>
+                        {row.capacity_rpm ?? (row.online ? t("QuotasTab.aiCapacityUnlimited") : "—")}
+                      </td>
+                      <td className={styles.num}>
+                        <div className={styles.field}>
+                          <input
+                            ref={(el) => {
+                              if (el) limitInputs.current.set(row.model, el);
+                              else limitInputs.current.delete(row.model);
+                            }}
+                            type="number"
+                            min={0}
+                            max={1000}
+                            aria-label={t("QuotasTab.aiUserRpmAria", { model: row.model })}
+                            placeholder={t("QuotasTab.aiUserRpmUnlimited")}
+                            value={row.user_rpm}
+                            onChange={(e) => setLimit(row.model, e.target.value)}
+                          />
+                        </div>
+                      </td>
+                      <td>
+                        <StatusCell
+                          row={row}
+                          isNew={isNew}
+                          onRemove={() => removeNewRow(row.model)}
                         />
-                      </div>
-                    </td>
-                    <td>
-                      <StatusTags row={row} />
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -182,6 +228,7 @@ export default function AiModelLimitsSection({ onDirtyChange }) {
             <label htmlFor="ai-model-new">{t("QuotasTab.aiModelAddLabel")}</label>
             <div className={styles.inputWithAction}>
               <input
+                ref={newModelInput}
                 id="ai-model-new"
                 value={newModel}
                 maxLength={100}

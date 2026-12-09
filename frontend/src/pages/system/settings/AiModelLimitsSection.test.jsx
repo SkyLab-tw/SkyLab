@@ -180,6 +180,51 @@ test("「加入」跟新增模型的輸入框在同一列，不被拆到另一�
   expect(input.parentElement.className).toContain("inputWithAction");
 });
 
+test("新加的模型預填 20、游標直接到上限欄；清空跟其他列一樣是不限，照樣可以存", async () => {
+  await render();
+
+  await typeInto(host.querySelector("#ai-model-new"), "fable-new");
+  await act(async () => button("QuotasTab.aiModelAdd").click());
+
+  const input = limitInput("fable-new");
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe("20");
+  expect(button("QuotasTab.save").disabled).toBe(false);
+
+  /* 空白送 null（不限），不會被略過 */
+  await typeInto(input, "");
+  expect(input.placeholder).toBe("QuotasTab.aiUserRpmUnlimited");
+  expect(button("QuotasTab.save").disabled).toBe(false);
+});
+
+test("還沒存的新模型可以單獨移除，已存的模型沒有移除鈕", async () => {
+  const onDirtyChange = vi.fn();
+  await render({ onDirtyChange });
+  const removeButton = (model) =>
+    host.querySelector(`button[aria-label="QuotasTab.aiModelRemoveNewAria:${model}"]`);
+
+  expect(removeButton("fable-a")).toBeNull();
+  expect(removeButton("retired-x")).toBeNull();
+
+  await typeInto(host.querySelector("#ai-model-new"), "fable-new");
+  await act(async () => button("QuotasTab.aiModelAdd").click());
+  expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+
+  await act(async () => removeButton("fable-new").click());
+  expect(row("fable-new")).toBeNull();
+  expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  /* 移掉的列帶著焦點，交回新增欄 */
+  expect(document.activeElement).toBe(host.querySelector("#ai-model-new"));
+});
+
+test("清空已存模型的上限照樣可以存（等於改回不限）", async () => {
+  await render();
+
+  await typeInto(limitInput("fable-a"), "");
+  expect(button("QuotasTab.save").disabled).toBe(false);
+  expect(limitInput("fable-a").placeholder).toBe("QuotasTab.aiUserRpmUnlimited");
+});
+
 test("有未儲存的修改時回報給頁面，還原、儲存或卸載後回到沒有修改", async () => {
   /* 跟後端一樣：存過設定的新模型（LiteLLM 還沒有）也會列在回傳裡 */
   mocks.updateAiModelLimits.mockImplementation(async (body) => [

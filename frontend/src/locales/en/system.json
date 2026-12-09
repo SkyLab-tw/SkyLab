@@ -1059,6 +1059,8 @@
   "QuotasTab.aiModelAddLabel": "Add a model that is not online yet",
   "QuotasTab.aiModelAddPlaceholder": "Model name (no spaces)",
   "QuotasTab.aiModelAdd": "Add",
+  "QuotasTab.aiModelRemoveNew": "Remove this row",
+  "QuotasTab.aiModelRemoveNewAria": "Remove {{model}}",
   "QuotasTab.toastAiModelLimitsUpdated": "AI model per-user limits updated",
   "AdminPage.fieldAiRpmOverride": "AI points per minute",
   "AdminPage.fieldAiRpmOverridePlaceholder": "Role default",
