@@ -251,11 +251,11 @@ class AdmissionLease:
         self._queue.release(self)
 
 
-def _default_capacity(model: str | None) -> int:
+def _default_capacity(model: str | None) -> int | None:
     return model_capacity.capacity_for(model)
 
 
-def _default_seats(model: str | None) -> int:
+def _default_seats(model: str | None) -> int | None:
     return model_capacity.seats_for(model)
 
 
@@ -271,6 +271,8 @@ class AdmissionQueue:
     - 每個模型最多排 ``容量 × 0.9 × 排隊時限 × 110/120 / 60`` 個（留 10 秒緩衝）；滿了時，若新請求的使用者
       排得比排最多的人少，就踢掉那個人最新的一個讓位，否則拒絕新請求。
     - LiteLLM 回 429（防線被觸發）時暫停該模型，之後先放一個 probe 確認恢復。
+    - 不限速模型（容量為 None，``litellm.rpm: false``）：不看放行間隔、處理席位與
+      模型排隊上限，只受全域處理中上限與 cooldown／probe 限制。
     """
 
     def __init__(
@@ -278,8 +280,8 @@ class AdmissionQueue:
         *,
         wait_timeout_seconds: float = AI_PROXY_QUEUE_TIMEOUT_SECONDS,
         max_in_progress: int = AI_PROXY_MAX_IN_PROGRESS,
-        capacity: Callable[[str | None], int] = _default_capacity,
-        seats: Callable[[str | None], int] = _default_seats,
+        capacity: Callable[[str | None], int | None] = _default_capacity,
+        seats: Callable[[str | None], int | None] = _default_seats,
         max_processing: int = AI_PROXY_MAX_PROCESSING,
         clock: Callable[[], float] = time.monotonic,
         call_later: Callable[[float, Callable[[], None]], Any] | None = None,
@@ -316,10 +318,16 @@ class AdmissionQueue:
         return len(self._retained) >= self.max_in_progress
 
     def release_interval(self, model: str | None) -> float:
-        return 60.0 / (max(1, self.capacity(model)) * AI_PROXY_RELEASE_RATIO)
+        capacity = self.capacity(model)
+        if capacity is None:
+            return 0.0
+        return 60.0 / (max(1, capacity) * AI_PROXY_RELEASE_RATIO)
 
     def queue_limit(self, model: str | None) -> int:
-        per_minute = max(1, self.capacity(model)) * AI_PROXY_RELEASE_RATIO
+        capacity = self.capacity(model)
+        if capacity is None:
+            return self.max_in_progress
+        per_minute = max(1, capacity) * AI_PROXY_RELEASE_RATIO
         budget = self.wait_timeout_seconds * (
             1 - AI_PROXY_QUEUE_MARGIN_SECONDS / AI_PROXY_QUEUE_TIMEOUT_SECONDS
         )
@@ -341,11 +349,13 @@ class AdmissionQueue:
             self._update_metrics()
 
     def _overloaded_retry_after(self) -> int:
-        rates = [
-            60.0 / self.release_interval(model)
+        # 不限速模型沒有放行速率可估，不列入
+        intervals = [
+            self.release_interval(model)
             for model, state in self._models.items()
             if state.waiters
         ]
+        rates = [60.0 / interval for interval in intervals if interval > 0]
         if not rates:
             return 1
         estimate = math.ceil(self.waiting * 60.0 / sum(rates))
@@ -463,12 +473,13 @@ class AdmissionQueue:
 
     def _eligible(self, model: str | None, state: ModelAdmission, now: float) -> bool:
         # 席位滿時不排計時器：處理中的請求結束 release() 時會再 dispatch
+        seats = self.seats(model)
         return (
             not self.closed
             and now >= state.next_release_at
             and now >= state.cooldown_until
             and (not state.recovering or state.probe is None)
-            and state.active < max(1, self.seats(model))
+            and (seats is None or state.active < max(1, seats))
             and self.active < self.max_processing
         )
 
@@ -550,7 +561,8 @@ class AdmissionQueue:
         wake: float | None = None
         for model, state in list(self._models.items()):
             state.waiters = [w for w in state.waiters if not w.future.done()]
-            if state.waiters and self._eligible(model, state, now):
+            # 有限模型放行一個後間隔未到就停；不限速模型間隔為 0，一次放到席位或全域滿
+            while state.waiters and self._eligible(model, state, now):
                 waiter = state.waiters.pop(0)
                 waiter.future.set_result(self._grant(waiter.ticket, state, now))
             if state.waiters and not self.closed:
