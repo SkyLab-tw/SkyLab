@@ -69,7 +69,7 @@ Only one connection is the default; the previous default loses its **Default** t
 1. Click the trash icon (**Delete**) on the row.
 2. Confirm in the **Delete PVE Connection** dialog. The connection's node and storage records are removed as well.
 
-The deletion is refused when the platform finds machines still on that connection; delete or move those machines first. It is also refused for the default connection while other connections exist; make another connection the default first.
+The deletion is refused when the platform finds machines still on that connection; delete or move those machines first. Machines in the [Recycle Bin](/manual/recycle-bin) count too; delete them forever there first. It is also refused for the default connection while other connections exist; make another connection the default first.
 
 ![Delete a connection (numbers match the steps above)](/manual-shots/en/pve-connections/s06.webp)
 

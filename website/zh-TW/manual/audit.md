@@ -51,13 +51,15 @@
 | 欄位 | 意義 | 備註 |
 | --- | --- | --- |
 | 搜尋 | 「內容」或「IP」中的部分文字 | 不分大小寫；停止打字片刻後自動查詢 |
-| 全部操作 | 一種操作類型，顯示為 `[分類] 操作` | 分類有 auth、resource、request、user、firewall、gateway、system、ai、other |
+| 全部操作 | 一種操作類型，顯示為 `[分類] 操作` | 分類有 auth、resource、request、user、firewall、gateway、system、ai、recycle_bin、other |
 | 全部使用者 | 曾出現在日誌中的某個人 | 自動執行的動作沒有使用者 |
 | 起始日期／結束日期 | 日期範圍，包含頭尾兩天 | 不能晚於今天 |
 | 總紀錄數 | 日期範圍內的紀錄數 | 不受搜尋、操作與使用者篩選影響 |
-| 危險操作 | 刪除與重置資源、刪除快照、還原與刪除備份、刪除使用者 | 同一日期範圍 |
+| 危險操作 | 刪除與重置資源、刪除快照、還原與刪除備份、刪除使用者 | 同一日期範圍；機器與備份要真的從 PVE 刪除（永久刪除或 30 天到期）才計入，移到資源回收桶不計入 |
 | 登入失敗 | 密碼、Google、LDAP 與兩步驟驗證的登入失敗 | 同一日期範圍 |
 | 活躍使用者 | 範圍內有紀錄的不重複使用者數 | 同一日期範圍 |
+
+[資源回收桶](/zh-TW/manual/recycle-bin)的操作歸在 recycle_bin 分類：`recycle_bin_trash`（移到資源回收桶）、`recycle_bin_restore`（從資源回收桶還原）與 `recycle_bin_purge`（永久刪除，包括 30 天到期時的自動永久刪除）。刪除使用者帳號仍記為 `user_delete`。
 
 CSV 檔包含 `id`、`created_at`、`action`、`user_email`、`user_full_name`、`vmid`、`ip_address`、`user_agent` 與 `details` 欄，用 Excel 開啟時中文也能正確顯示。
 

@@ -49,7 +49,7 @@ What the conversion does: the source machine is shut down, any GPU passed throug
 
 1. Open the **⋯** menu and choose **Edit / Visibility**.
 2. Change the name, description, visibility, GPU requirement or default CPU and memory.
-3. Upload or remove attachments. In this dialog uploads and removals take effect immediately.
+3. Upload or remove attachments. In this dialog uploads and removals take effect immediately; a removed attachment moves to the [Recycle Bin](/manual/recycle-bin), and a message reads "Attachment moved to the Recycle Bin; you can restore it within 30 days".
 4. Click **Save Changes**.
 
 Setting the visibility to **Private** removes the template from the request form; machines already made from it are not affected.
@@ -90,9 +90,9 @@ To abandon your changes, choose **Cancel Update Cycle**. The staging machine is 
 ### Delete a template
 
 1. Open the **⋯** menu and choose **Delete Template**.
-2. Click **Confirm Delete**. The deletion runs as a background job.
+2. Click **Confirm Delete**. The template moves to the Recycle Bin right away, and a message reads **Moved template "`<name>`" to the Recycle Bin**.
 
-The template's machine on PVE is deleted together with its disk, and the attachments are removed. This cannot be undone. The system refuses the deletion while:
+The template disappears from the list, the request form and the clone menus, but its machine and disk on PVE and its attachments are kept. Within 30 days you can restore it from the [Recycle Bin](/manual/recycle-bin) and use it as before. Only when it is deleted forever (or the 30 days are up) are the template's machine, disk and attachments deleted in the background, and that can't be undone. The system refuses the deletion while:
 
 - an update cycle is in progress;
 - any machine cloned from the template still exists (the message lists their VMIDs);
@@ -100,7 +100,7 @@ The template's machine on PVE is deleted together with its disk, and the attachm
 - a batch provisioning job that uses the template has not finished;
 - a teaching environment (including drafts) uses the template as a source.
 
-Remove or finish those first, then try again.
+Machines and teaching environments in the Recycle Bin count too. Remove or finish those first, then try again. The same conditions are checked again when the template is deleted forever.
 
 ![Delete a template (numbers match the steps above)](/manual-shots/en/templates/s07.webp)
 
@@ -150,6 +150,7 @@ If it cannot, the template shows the label **Platform can't set password**. The 
 - [My Requests](/manual/my-requests) — where students choose a template when they request a machine
 - [My Resources](/manual/my-resources) — where cloned machines and the update-cycle staging machine appear
 - [Resource detail](/manual/resource-detail) — console, login password and the template manual of a machine
+- [Recycle Bin](/manual/recycle-bin) — restore or permanently delete templates and attachments you deleted
 - [Background Jobs](/manual/jobs) — progress of conversions, clones and deletions
 - [GPU Management](/manual/gpu-management) — the GPUs that GPU templates can use
 - [Teaching Environments](/manual/course-templates) — environments that use templates as sources

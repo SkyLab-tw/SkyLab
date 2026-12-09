@@ -75,7 +75,7 @@ The button is disabled when an administrator requires two-factor authentication 
 2. In the dialog, type `DELETE` exactly as shown.
 3. Click **Confirm Delete**. You are signed out.
 
-Deleting stops sign-in and service access and revokes your AI API keys. Usage, request and audit records are kept. The account cannot be restored, and its email cannot be registered again.
+Deleting stops sign-in and service access and revokes your AI API keys. Usage, request and audit records are kept. The account is disabled and kept in the [Recycle Bin](/manual/recycle-bin) for 30 days. During that time only an administrator can restore it for you (revoked AI API keys don't come back); you can't undo it yourself, and after 30 days it can't be restored. Its email cannot be registered again.
 
 ![Delete your account (numbers match the steps above)](/manual-shots/en/account/s06.webp)
 
@@ -175,7 +175,7 @@ The **Feedback** card on the **About** tab is the same form, and you can send fr
 - One feedback takes up to 3 images, in PNG, JPEG, WebP or GIF, up to 5 MB each. Images in other formats and oversized images are converted and shrunk automatically first; one that is still over 5 MB afterwards cannot be attached.
 - Images are stored in the platform's database, so their total is capped. Images attached from one account may add up to 50 MB in any 24 hours; if a feedback would go over that, it is refused, and you can remove the images and send just the text, or attach them later. When the site-wide space for feedback images is full, images can be attached again only after an administrator deletes old feedback, so send text only until then. Feedback without images is never affected by either limit.
 - The email-change link is valid for 1 hour. Until you open it, your old email stays in use.
-- Deleting the account is refused while you still own machines (remove them first), and for a teacher who owns classes (ask an administrator to disable the account or reassign the class).
+- Deleting the account is refused while you still own machines (delete them first, then delete them forever in the [Recycle Bin](/manual/recycle-bin)), and for a teacher who owns classes (ask an administrator to disable the account or reassign the class).
 - Changing the password signs you out everywhere.
 
 ## Related

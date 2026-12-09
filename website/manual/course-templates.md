@@ -42,7 +42,7 @@ A teaching environment is the set of 1 to 3 machines each student gets, plus the
    - **Quick practice only** — offered on the Quick Practice page.
    - **Formal courses and quick practice** — offered in both places.
 3. Describe the **Environment purpose**.
-4. Under **Documents**, drop or choose one or more files. Uploads and deletions take effect immediately. A brand-new environment accepts uploads only after its first autosave has created it (**Documents can be uploaded once the environment exists.**). Click a file name to download it; click **×** to remove it after confirming.
+4. Under **Documents**, drop or choose one or more files. Uploads and deletions take effect immediately. A brand-new environment accepts uploads only after its first autosave has created it (**Documents can be uploaded once the environment exists.**). Click a file name to download it; click **×** to remove it after confirming. A removed document moves to the [Recycle Bin](/manual/recycle-bin) and can be restored within 30 days.
 5. Click **View machine configuration** to go to the next step.
 
 ![Fill in the basic info (numbers match the steps above)](/manual-shots/en/course-templates/s03.webp)
@@ -119,7 +119,7 @@ If you came here from class setup (a note reads **Class draft saved.**), publish
 ### Delete an environment
 
 1. Click the trash icon at the end of the row.
-2. Confirm **Delete "`<name>`"?**. Only environments that have never been used by a class or practice session can be deleted, and this cannot be undone.
+2. Confirm **Delete "`<name>`"?**. Only environments that have never been used by a class or practice session can be deleted. The environment moves to the [Recycle Bin](/manual/recycle-bin) and a message reads **Moved "`<name>`" to the Recycle Bin**; you can restore it within 30 days, after which it is deleted permanently together with its versions and documents.
 
 ![Delete an environment (numbers match the steps above)](/manual-shots/en/course-templates/s11.webp)
 

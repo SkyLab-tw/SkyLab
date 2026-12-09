@@ -65,6 +65,9 @@ schema 維持在第三正規化（3NF）。每個階段各解決一類問題：
 | vmid 快照加資源連結（`audit_logs`、`deletion_requests`、`spec_change_requests`、`ip_allocation`） | Proxmox 會回收 VMID。`vmid` 記下當時用的編號；`resource_vmid` 連到那一台資源，資源刪除後變成 `NULL`。`resource_vmid` 無法由 `vmid` 推導。 | `ck_<table>_resource_vmid_matches`；寫入一律經由 `linked_resource_vmid()`。 |
 | 快照欄位：`spec_change_requests.current_*`、`deletion_requests.name / node / resource_type`、`mining_incidents.node / resource_type`、`vm_requests.vmid` | 記錄申請或事件建立當下的狀態；來源之後可能改變或消失 | 只寫一次、之後不更新；它們是歷史紀錄，不是快取。 |
 | `wireguard_peers.config_fingerprint` | 使用者下載的 WireGuard 設定檔內容（通道位址、Gateway 公鑰、端點、路由、keepalive）的 SHA-256。這些設定存在別處（`.env`、IP 管理的子網、Gateway 本身），之後可能改變，這一欄就是拿來跟改變後的設定比對的 | 只由 `wireguard_manual_config_service.register` 寫入，和開出這份檔案的租約在同一個 commit；啟用時拿它來比對，從不更新。`wgcfgfp01` 之前的列是 `NULL`。 |
+| `resources.trash_snapshot` | 機器移到資源回收桶當下記下來的兩樣東西：PVE 上的名稱與類型（回收桶清單不必為每台機器去問 PVE），以及連結的申請單被標成「已消耗」之前的欄位值（還原時照這份寫回）。機器在回收桶期間 PVE 上的名稱不會變，申請單的原值之後也無法從現況推回 | 只由 `machine_trash.move_to_trash` 寫入一次；`machine_trash.restore_machine` 用完就清成 `NULL`。不在回收桶的機器一律是 `NULL`。 |
+| `trashed_backups.description / backup_created_at` | 備份移到資源回收桶當下，從 PVE 抄下來的說明與建立時間。真正的值在 PVE 的備份檔上，但回收桶清單不能為每一份備份去問一次 PVE | 只在 `backup_service.delete_backup` 寫入一次，之後不更新；備份在回收桶期間無法編輯說明。 |
+| `user.trash_was_active` | 帳號進資源回收桶之前的 `is_active`。刪除會把 `is_active` 改成 false，還原時無法從現況知道它原本是不是被停用的 | 只由 `user_service._prepare_user_delete` 寫入；`restore_deleted_user` 與 `forget_deleted_user` 清成 `NULL`。 |
 | `nat_rule.vm_ip`、`reverse_proxy_rule.vm_ip` | 已對照 IP 配發紀錄驗證過、並寫進 Gateway 的位址。若改成每次重新推導，就會再次信任 guest agent 回報的 IP，Gateway 同步也會依賴 Proxmox 連得上。`vmid → vm_ip` 在設計上本來就不成立。 | 建立時由 `publish_target_policy` 驗證。 |
 | `teaching_class_machine_nodes`（從課程環境節點複製） | 班級會調整版本的節點，例如把 `disk_gb` 拉到範本的大小、記下自己的建機工作 | 班級切換課程版本時整批重建。 |
 | `teaching_classes.first_active_at` | 班級第一次進入「可以上課」的時間。有值之後，名單上的學生就看得到這門課，之後班級狀態怎麼變（補機器、部分失敗、封存）都不影響，所以無法由目前的 `status` 推導。學生看得到課程的另一個條件是老師發布過任何一週的內容（由 `teaching_class_weeks` 即時查出，不另存欄位），兩個條件成立一個就夠 | 只在還沒有值時由 `mark_class_active`（`class_status_service`）寫入一次，之後不再變動。 |
@@ -164,3 +167,28 @@ batch 的 `timing.total_seconds` 為接受執行到所有 child runs 進入終�
 `wgcfgfp01_peer_config_fp` 加上 `wireguard_peers.config_fingerprint`（選填，64 字），也就是上表說明的、使用者下載的 WireGuard 設定檔的指紋。只有手動設定檔那幾列會寫；桌面 App 每次連線都拿到當下的設定，用不到它。既有的列不回填：已經發出去的檔案當時寫了什麼無從得知，`NULL` 代表「不知道、不提示」。降版會拿掉這個欄位，之後啟用時不再提示檔案過期，其他行為不變。
 
 移除手動設定檔不需要另外的欄位：那一筆會留著，改成停用、已撤銷，`device_id` 換成 `manual/removed/` 加一串隨機字元，跟撤銷的 App 裝置一樣過了 `WIREGUARD_REVOKED_RETENTION_DAYS` 天才由 reconciler 釋出（見 [WireGuard 架構](/zh-TW/guides/wireguard-desktop-architecture)）。
+
+## 資源回收桶（`trash01`）
+
+使用者刪除的東西先移到資源回收桶，30 天內可以還原，期滿由排程永久刪除（操作方式見[資源回收桶](/zh-TW/manual/recycle-bin)）。回收桶沒有自己的「項目表」：在不在回收桶是每一列自己的狀態。`trash01_recycle_bin` 為此做了下列變更。
+
+| 變更 | 原因 |
+| --- | --- |
+| 十一張表各加 `trashed_at` 與 `trashed_by_id`：`resources`、`vm_templates`、`template_attachments`、`course_environments`、`course_environment_files`、`teaching_class_task_files`、`user_groups`、`user`、`user_feedback`、`teacher_judge_sessions`、`teacher_judge_script_artifacts` | 移到回收桶的時間，以及按刪除的人（參照 `user.id`，`ON DELETE SET NULL`）。兩欄都是 `NULL` 代表不在回收桶，既有資料不用回填。到期時間不另外存，由 `trashed_at` 加上固定的 30 天算出（`recycle_bin.core.RETENTION_DAYS`）。 |
+| `resources.trash_snapshot`（選填，JSON）、`user.trash_was_active`（選填） | 還原時要寫回、但無法從現況推回的值，見上方「刻意保留的冗餘」。 |
+| `ck_user_trashed_deleted`：`trashed_at IS NULL OR deleted_at IS NOT NULL` | 帳號的刪除沿用原本的 `deleted_at`，帳號列永遠保留；`trashed_at` 只表示「還在可以還原的 30 天內」。在回收桶裡的帳號一定是已刪除的。期滿或永久刪除只清掉 `trashed_at`。 |
+| 新表 `trashed_backups`（`resource_vmid` 參照 `resources.vmid`，`ON DELETE CASCADE`；`uq_trashed_backups_resource_volid`） | 備份是 PVE 上的檔案，沒有資料列可以標記，所以另外記下哪一份備份在回收桶裡。機器刪除時跟著消失。 |
+| `uq_user_groups_name_lower` 與 `uq_teacher_judge_sessions_week` 改成不含回收桶裡的列（加上 `trashed_at IS NULL`） | 回收桶裡的東西不佔名稱與週次：刪掉群組後可以馬上建立同名的新群組，刪掉某一週的 AI 導師檢查後可以重新開始。還原時若已被新的佔用，由服務層拒絕，不會自動改名。 |
+
+讀取的規則：
+
+- 繼承 `Trashable`（`app/models/trash.py`）的表，ORM 的查詢、`session.get` 與關聯載入預設都讀不到回收桶裡的列，所以既有功能不必逐一加條件。要讀回收桶裡的列，用 `with_trashed(...)` 或 `get_with_trashed(...)`。
+- 這層過濾只作用在 ORM 的 SELECT。`update()`、`delete()` 與直接寫的 SQL 不會被過濾；同一個 session 已經載入過的物件，`session.get` 會直接回傳，不再查詢。
+- `user` 表不套這層過濾：稽核紀錄、AI 用量等查詢都要對得到已刪除的帳號，照舊用 `deleted_at` 明寫條件。
+- 回收桶裡的列仍然存在，外鍵與其他唯一約束照樣算它。需要把回收桶裡的列算進去的查詢要明寫 `with_trashed`：配額、VMID 分配、平台範本的 VMID、刪除帳號或 PVE 連線之前「底下還有沒有機器」的檢查都是。漏掉的後果是把還在 PVE 上的東西當成不存在。
+- 機器、範本與備份在回收桶期間仍留在 PVE 上。不讀資料列就動得到它們的路徑，這層過濾幫不上忙，要各自檢查：不看擁有者就放行管理員的權限檢查、被分享的使用者、直接列舉 PVE 清單的排程，以及把 VMID 記在別張表上的功能（挖礦事件、班級的建機紀錄、規格調整申請）。機器用 `access.ensure_not_in_recycle_bin`、`resource_repo.is_resource_trashed` 或 `trashed_vmids`，範本用 `operations.trashed_template_vmids`。
+- `trashed_at`／`trashed_by_id` 只由 `recycle_bin.core.mark_trashed` 與 `clear_trashed` 寫入。
+
+要讓另一種資料也能進回收桶：模型繼承 `Trashable` 並在 migration 加兩個欄位與外鍵；該功能的刪除改成 `mark_trashed`，原本的硬刪留成給永久刪除用的函式；在 `services/recycle_bin/handlers/` 加一個 handler 並登記到 `TrashKind` 與 `HANDLERS`；前端三個語系加 `RecycleBinPage.kind.<種類>`；最後逐一檢查讀這張表的查詢，哪些應該把回收桶裡的列算進去。
+
+降版會拿掉這些欄位與 `trashed_backups`，並把兩個索引改回原樣。當時還在回收桶裡的東西會變回一般資料重新出現（帳號除外，它的 `deleted_at` 還在），回收桶裡的備份回到備份清單。若回收桶裡的群組與現有群組同名，或同一週同時有回收桶裡的檢查與新的檢查，索引建不回去，降版會停下來並列出是哪些；先到資源回收桶還原或永久刪除再降版。
