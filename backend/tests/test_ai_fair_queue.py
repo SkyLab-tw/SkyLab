@@ -72,19 +72,19 @@ class VirtualTime:
 
 def make_queue(
     vt: VirtualTime,
-    capacity: int | dict[str, int] = 60,
+    capacity: int | dict[str, int | None] = 60,
     *,
     timeout: float = 120.0,
     max_in_progress: int = 300,
-    seats: int | dict[str, int] = 1000,
+    seats: int | dict[str, int | None] = 1000,
     max_processing: int = 1000,
 ) -> relay.AdmissionQueue:
-    def capacity_for(model: str | None) -> int:
+    def capacity_for(model: str | None) -> int | None:
         if isinstance(capacity, dict):
             return capacity.get(model or "", 60)
         return capacity
 
-    def seats_for(model: str | None) -> int:
+    def seats_for(model: str | None) -> int | None:
         if isinstance(seats, dict):
             return seats.get(model or "", 1000)
         return seats
@@ -595,3 +595,136 @@ async def test_seats_are_per_model_and_total_is_capped() -> None:
         if task.done() and not task.result().released:
             task.result().release()
     assert queue.active == queue.waiting == 0
+
+
+# ─── 不限速模型（litellm.rpm: false → 容量與席位為 None） ─────────────────────
+
+
+async def test_unlimited_model_admits_fifty_at_once() -> None:
+    vt = VirtualTime()
+    queue = make_queue(vt, capacity={"F": None}, seats={"F": None})
+    tasks = [asyncio.create_task(_hold(queue, "F", f"u{i % 5}")) for i in range(50)]
+    await vt.advance(0)
+    assert all(task.done() for task in tasks)
+    assert queue.active == 50 and queue.waiting == 0
+    assert queue.release_interval("F") == 0.0
+    assert queue.queue_limit("F") == queue.max_in_progress
+    for task in tasks:
+        task.result().release()
+    assert queue.active == queue.waiting == 0
+
+
+async def test_limited_model_seats_and_interval_unchanged() -> None:
+    """有限模型（容量 30、席位 3）同時送 5 個：3 個處理中、2 個排隊，間隔 60/27 秒。"""
+    vt = VirtualTime()
+    queue = make_queue(vt, capacity={"A": 30, "F": None}, seats={"A": 3, "F": None})
+    granted_at: dict[int, float] = {}
+
+    async def hold(index: int) -> Any:
+        lease = await queue.acquire(queue.ticket("A", user=f"u{index}"))
+        granted_at[index] = vt.now
+        return lease
+
+    tasks = [asyncio.create_task(hold(i)) for i in range(5)]
+    await vt.advance(30)
+    assert queue.release_interval("A") == pytest.approx(60 / 27)
+    assert sorted(granted_at.values()) == pytest.approx([0, 60 / 27, 120 / 27])
+    assert queue.active == 3 and queue.waiting == 2
+    for task in tasks:
+        if task.done():
+            task.result().release()
+    await vt.advance(30)
+    for task in tasks:
+        if not task.result().released:
+            task.result().release()
+    assert queue.active == queue.waiting == 0
+
+
+async def test_unlimited_model_keeps_cooldown_and_single_probe() -> None:
+    vt = VirtualTime()
+    queue = make_queue(vt, capacity={"F": None}, seats={"F": None})
+    ticket = queue.ticket("F")
+    first = await queue.acquire(ticket)
+    queue.rate_limited(first, "5")
+    retry = asyncio.create_task(queue.acquire(ticket))
+    fresh = [asyncio.create_task(queue.acquire(queue.ticket("F"))) for _ in range(3)]
+    await drain()
+    assert queue.waiting == 4
+    await vt.advance(4.9)
+    assert not retry.done()
+    await vt.advance(0.1)
+    probe = await retry
+    assert probe.probe and not any(task.done() for task in fresh)
+    queue.accepted(probe)
+    await drain()
+    assert all(task.done() for task in fresh)
+    for lease in [probe, *(task.result() for task in fresh)]:
+        lease.release()
+    assert queue.active == queue.waiting == 0
+
+
+async def test_unlimited_model_waits_for_global_processing_and_overloads() -> None:
+    vt = VirtualTime()
+    queue = make_queue(
+        vt,
+        capacity={"F": None},
+        seats={"F": None},
+        max_processing=2,
+        max_in_progress=3,
+    )
+    tickets = [queue.ticket("F", user=f"u{i}") for i in range(3)]
+    for ticket in tickets:
+        queue.reserve(ticket)
+    tasks = [asyncio.create_task(queue.acquire(ticket)) for ticket in tickets]
+    await vt.advance(0)
+    assert queue.active == 2 and queue.waiting == 1
+    with pytest.raises(relay.AdmissionRejected) as overloaded:
+        queue.reserve(queue.ticket("F", user="late"))
+    assert overloaded.value.reason == "overloaded"
+    assert overloaded.value.retry_after == 1
+    tasks[0].result().release()
+    await drain()
+    assert tasks[2].done()
+    for task in tasks[1:]:
+        task.result().release()
+    assert queue.active == queue.waiting == 0
+
+
+async def test_unlimited_waiter_times_out_when_processing_stays_full() -> None:
+    vt = VirtualTime()
+    queue = make_queue(vt, capacity={"F": None}, seats={"F": None}, max_processing=1)
+    holder = asyncio.create_task(_hold(queue, "F", "long"))
+    waiter = asyncio.create_task(_hold(queue, "F", "short"))
+    await vt.advance(120)
+    assert isinstance(waiter.exception(), relay.AdmissionRejected)
+    assert waiter.exception().reason == "timeout"
+    assert waiter.exception().retry_after == 1
+    holder.result().release()
+
+
+async def test_overloaded_retry_after_with_limited_and_unlimited_waiting() -> None:
+    vt = VirtualTime()
+    queue = make_queue(
+        vt,
+        capacity={"A": 60, "F": None},
+        seats={"A": 1, "F": None},
+        max_processing=2,
+    )
+    tasks = [
+        asyncio.create_task(_hold(queue, model, f"{model}{i}"))
+        for model in ("A", "F")
+        for i in range(3)
+    ]
+    await vt.advance(0)
+    assert {model for model, state in queue._models.items() if state.waiters} == {
+        "A",
+        "F",
+    }
+    retry_after = queue._overloaded_retry_after()
+    assert isinstance(retry_after, int) and 1 <= retry_after <= 120
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    for task in tasks:
+        if not task.cancelled() and task.exception() is None:
+            task.result().release()

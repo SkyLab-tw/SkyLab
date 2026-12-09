@@ -71,22 +71,31 @@ def sql() -> Generator[SQLCounter, None, None]:
 
 
 class Windows:
+    """加權視窗（扣點）的記憶體版本。"""
+
     def __init__(self) -> None:
         self.counts: dict[str, int] = {}
 
     async def check(
-        self, _redis: object, *, key: str, limit: int, window_seconds: int, scope: str
+        self,
+        _redis: object,
+        *,
+        key: str,
+        budget: int,
+        cost: int,
+        window_seconds: int,
+        scope: str,
     ) -> tuple[bool, dict[str, Any]]:
         del scope
         current = self.counts.get(key, 0)
-        allowed = current < limit
+        allowed = current + cost <= budget
         if allowed:
-            current += 1
+            current += cost
             self.counts[key] = current
         return allowed, {
-            "limit": limit,
+            "limit": budget,
             "current": current,
-            "remaining": max(0, limit - current),
+            "remaining": max(0, budget - current),
             "reset_at": get_datetime_utc(),
             "window_seconds": window_seconds,
         }
@@ -113,8 +122,8 @@ def upstream(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(ai_api_settings, "ai_api_base_url", "http://litellm.test:4000")
     monkeypatch.setattr(ai_api_settings, "ai_api_api_key", "restricted-service-key")
     monkeypatch.setattr(ai_proxy, "get_redis", get_redis)
-    monkeypatch.setattr(ai_proxy, "check_rate_limit_by_key", windows.check)
-    monkeypatch.setattr(ai_proxy, "peek_rate_limit_by_key", windows.peek)
+    monkeypatch.setattr(ai_proxy, "check_weighted_rate_limit_by_key", windows.check)
+    monkeypatch.setattr(ai_proxy, "peek_weighted_rate_limit_by_key", windows.peek)
     return captured
 
 
@@ -175,12 +184,14 @@ def test_hot_path_issues_no_sql_after_the_first_request(
     statuses += [_chat(client, api_key, "node-model-a") for _ in range(41)]
 
     assert len(statuses) == 50
-    assert statuses[:8] == [200, 200, 429, 403, 403, 403, 429, 429]
+    # 學生 20 點：fable-a（N=2）每次 10 點；gemma 下線不扣點；
+    # 同時進行數滿與排隊 503 的請求已扣點（各 1 點）
+    assert statuses[:8] == [200, 429, 429, 403, 403, 403, 429, 429]
     assert statuses[8] == 503
-    assert statuses[9:19] == [200] * 10  # 帳號第 20 個
-    assert set(statuses[19:]) == {429}
+    assert statuses[9:15] == [200] * 6  # 1 + 10 + 2 + 1 + 6 = 20 點
+    assert set(statuses[15:]) == {429}
     upstream_calls = len(upstream["chat_requests"]) - 1
-    assert upstream_calls == 12
+    assert upstream_calls == 7
     # 入帳：送到上游的各 1 筆，排隊被拒的那筆在 1 秒內以批次寫入
     deadline = time.monotonic() + 5
     while len(sql.usage_inserts()) < upstream_calls + 1:
@@ -206,6 +217,7 @@ def _identity(index: int = 0) -> tuple[AIAPIUserSnapshot, AIAPICredentialSnapsho
             role=UserRole.student,
             is_active=True,
             ai_rpm_override=None,
+            ai_max_in_progress_override=None,
         ),
         AIAPICredentialSnapshot(
             id=uuid.uuid4(), user_id=user_id, request_id=uuid.uuid4(), expires_at=None
@@ -377,6 +389,12 @@ def test_user_changes_apply_on_the_next_request(
     patch({"ai_rpm_override": None, "role": "teacher"})
     body = _status(client, api_key).json()
     assert (body["limit_per_minute"], body["source"]) == (50, "role_default")
+    patch({"ai_max_in_progress_override": 10})
+    assert _status(client, api_key).json()["max_in_progress"] == 10
+    patch({"ai_rpm_override": 0, "ai_max_in_progress_override": 0})
+    body = _status(client, api_key).json()
+    assert (body["limit_per_minute"], body["max_in_progress"]) == (None, None)
+    patch({"ai_rpm_override": None, "ai_max_in_progress_override": None})
     patch({"is_active": False})
     assert _status(client, api_key).status_code == 401
     patch({"is_active": True})

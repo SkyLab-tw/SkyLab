@@ -11,11 +11,15 @@ import { useLoadFailureMessage } from "../../../hooks/useQueryLoadState";
 
 /**
  * AI 模型每人上限（資源政策頁，配額區塊下方）。
- * 清單以 LiteLLM 的模型為主合併後台設定；整批儲存（PUT），沒填的模型不送出 = 不限。
- * 每人上限：空白 = 不限；0 = 下線（停止接受新請求，已在排隊或處理中的會跑完）。
+ * 清單以 LiteLLM 的模型為主合併後台設定；API 回的是生效值（沒設定的模型已由後端給 20）。
+ * 整批儲存（PUT 整批取代）：每一列都送，空白送 null = 不限；0 = 下線（停止接受新請求，已在排隊或處理中的會跑完）。
+ * 數字 N 是每人每分鐘次數，後端換算成每次扣 20 ÷ N 點，帳號每分鐘點數用完就擋。
+ * 容量：上線模型為 null 表示不限速（models.json 的 litellm.rpm: false）。
  */
 
 const EMPTY = Object.freeze([]);
+/* 手動新增的模型預填的每人每分鐘次數，與後端沒設定時的預設（quota_policy.AI_MODEL_DEFAULT_USER_RPM）相同 */
+const DEFAULT_USER_RPM = 20;
 
 function toForm(rows) {
   return rows.map((row) => ({
@@ -26,11 +30,12 @@ function toForm(rows) {
   }));
 }
 
-/** 送出的 body：只送有填的模型；模型名稱不分大小寫 */
+/** 送出的 body：每一列都送（沒送的列會被刪掉、回到預設 20），空白 = null（不限）；模型名稱不分大小寫 */
 export function buildModelLimitsBody(form) {
-  return form
-    .filter((row) => String(row.user_rpm).trim() !== "")
-    .map((row) => ({ model: row.model, user_rpm: Number(row.user_rpm) }));
+  return form.map((row) => {
+    const value = String(row.user_rpm).trim();
+    return { model: row.model, user_rpm: value === "" ? null : Number(value) };
+  });
 }
 
 function formKey(form) {
@@ -88,7 +93,7 @@ export default function AiModelLimitsSection() {
     if (!newModelValid) return;
     setForm((prev) => [
       ...prev,
-      { model: trimmedNew, capacity_rpm: null, online: false, user_rpm: "" },
+      { model: trimmedNew, capacity_rpm: null, online: false, user_rpm: String(DEFAULT_USER_RPM) },
     ]);
     setNewModel("");
   };
@@ -137,7 +142,9 @@ export default function AiModelLimitsSection() {
                 {form.map((row) => (
                   <tr key={row.model} data-model={row.model}>
                     <td className={styles.colTarget}>{row.model}</td>
-                    <td className={styles.num}>{row.capacity_rpm ?? "—"}</td>
+                    <td className={styles.num}>
+                      {row.capacity_rpm ?? (row.online ? t("QuotasTab.aiCapacityUnlimited") : "—")}
+                    </td>
                     <td className={styles.num}>
                       <div className={styles.field}>
                         <input

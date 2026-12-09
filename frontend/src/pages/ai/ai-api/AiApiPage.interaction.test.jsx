@@ -324,7 +324,7 @@ describe("AI API 帳號額度", () => {
     expect(detailText()).toBe("AiApiPage.keyDetailRateValue:20");
   });
 
-  test("管理員的金鑰沒有額度（rate_limit 為 null）顯示不受限", async () => {
+  test("帳號額度無限（管理員或點數設為無限，rate_limit 為 null）顯示無限", async () => {
     mocks.listMyCredentials.mockResolvedValue({ data: [{ ...oldCredential, rate_limit: null }] });
     mocks.getCredential.mockResolvedValue({ ...oldCredential, rate_limit: null, api_key: "ccai_old_example_secret" });
     await renderPage();

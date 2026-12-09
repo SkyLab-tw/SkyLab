@@ -153,3 +153,36 @@ test("編輯學生／導師 AI 額度與同時進行數，只送出有改的欄�
   });
   expect(mocks.toast.error).not.toHaveBeenCalled();
 });
+
+test("AI 點數與同時進行數可設為無限（送 0），同時進行數沒有上限 50", async () => {
+  mocks.updateGlobal.mockImplementation(async (body) => ({ ...GLOBAL, ...body }));
+  await act(async () => root.render(withQueryClient(<QuotasSection />)));
+  await flush();
+
+  const inProgress = host.querySelector("#global-ai_max_in_progress");
+  expect(inProgress.hasAttribute("max")).toBe(false);
+
+  const toggleFor = (id) =>
+    host.querySelector(`#${id}`).parentElement.querySelector('input[type="checkbox"]');
+  await act(async () => toggleFor("global-ai_rpm_student").click());
+  await act(async () => toggleFor("global-ai_max_in_progress").click());
+  expect(host.querySelector("#global-ai_rpm_student").disabled).toBe(true);
+
+  const saveBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "QuotasTab.save");
+  await act(async () => saveBtn.click());
+  await flush();
+
+  expect(mocks.updateGlobal).toHaveBeenCalledWith({ ai_rpm_student: 0, ai_max_in_progress: 0 });
+});
+
+test("全域 AI 點數為 0 時顯示無限，取消勾選回填預設值", async () => {
+  mocks.getGlobal.mockImplementation(async () => ({ ...GLOBAL, ai_rpm_teacher: 0 }));
+  await act(async () => root.render(withQueryClient(<QuotasSection />)));
+  await flush();
+
+  const teacher = host.querySelector("#global-ai_rpm_teacher");
+  expect(teacher.disabled).toBe(true);
+  expect(teacher.value).toBe("");
+  await act(async () => teacher.parentElement.querySelector('input[type="checkbox"]').click());
+  expect(host.querySelector("#global-ai_rpm_teacher").value).toBe("50");
+});

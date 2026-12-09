@@ -198,9 +198,19 @@ set `"mode": "embedding"` (see `models.json.example`).
 The local launcher skips `remote` entries and does not consume local GPU. A fully remote deployment does
 not need to run the cluster launcher. Routing for both local and remote models is handled by LiteLLM.
 
-`litellm.rpm` is the **model capacity**: how many requests the whole model can handle per minute, shared by all users. Measure it with a benchmark before filling it in; the `10` in the examples is only a placeholder. It is **not** a per-user quota; per-user limits are set in the admin pages (see "Reading quotas and the queue" in §6). Every 60 seconds the backend reads each model's capacity from LiteLLM using `LITELLM_RUNTIME_API_KEY`. If `litellm.rpm` is omitted, the generator uses 10. Set it to `false` for no limit: the generator then leaves `rpm` out of the LiteLLM config, and LiteLLM does not rate-limit that model. If the key is not set, or a model has `litellm.rpm` set to `false`, the backend takes the capacity as `AI_API_FALLBACK_MODEL_RPM` (default 30) as a safeguard. Redeploy with `--start` after changing it.
+`litellm.rpm` is the **model capacity**: how many requests the whole model can handle per minute, shared by all users. Measure it with a benchmark before filling it in; the `10` in the examples is only a placeholder. It is **not** a per-user quota; per-user limits are set in the admin pages (see "Reading quotas and the queue" in §6). Every 60 seconds the backend reads each model's capacity from LiteLLM using `LITELLM_RUNTIME_API_KEY`.
 
-`litellm.max_parallel_requests` is the **processing seats**: how many requests the model processes at once. For a local model it defaults to `max_num_seqs`; for a remote model, fill in the remote vLLM's `max_num_seqs` yourself, otherwise the backend uses 16. Generation can take up to 30 minutes, and a rate limit alone would let in-progress requests pile up, so the backend releases requests by both values.
+| `litellm.rpm` | LiteLLM config | Backend queue |
+| --- | --- | --- |
+| Omitted | The generator fills in the default `20` | Released at capacity 20, in-progress count limited by the processing seats |
+| Positive integer | Used as given | Released at that capacity, limited by the processing seats |
+| `false` | `rpm` and `max_parallel_requests` are left out, and `campus_unlimited: true` is added to `model_info` | Unlimited: no release interval, processing seats or per-model queue limit; only the account quotas and the global limits (256 in progress, 300 in total) apply |
+
+LiteLLM itself does not rate-limit a model without `rpm`; Campus applies a default of 20 on top, and **only `false` means unlimited**. The backend recognises only the `campus_unlimited` marker, so do not put it in `model_info` yourself (the generator rejects it), and do not combine `rpm: false` with `max_parallel_requests`. When the backend has no `LITELLM_RUNTIME_API_KEY`, has never read the info successfully, or reads a missing or invalid value (without the marker), it uses a capacity of 20 and 16 processing seats. These fallbacks are fixed in code, must match the generator defaults, and cannot be changed through environment variables. Redeploy with `--start` after changing it.
+
+`litellm.max_parallel_requests` is the **processing seats**: how many requests the model processes at once. For a local model it defaults to `max_num_seqs`; for a remote model the generator fills in 16 when it is omitted, so set it to the remote vLLM's actual `max_num_seqs`. Generation can take up to 30 minutes, and a rate limit alone would let in-progress requests pile up, so the backend releases requests by both values.
+
+Rule of thumb: **keep chat models that generate for a long time limited** (with the `rpm` measured by benchmark). `false` only suits models that answer quickly and do not hold vLLM for long (embedding models, for example). An unlimited model has no backend queue protecting it when the upstream is overloaded; requests go straight into vLLM's internal queue. If the upstream returns 429, the backend still pauses the model and probes it with a single request before resuming.
 
 ## 4. Production launch and taking over an existing standalone gateway
 
@@ -359,7 +369,7 @@ extra `/v1` segment.
 | `POST /completions` | Prompt-based text generation; requires upstream support |
 | `POST /responses` | Responses format; requires upstream support |
 | `POST /embeddings` | Text embeddings; requires an embedding model in `/models` |
-| `GET /rate-limit/status` | The account's current quota (shared by all its keys), per-model limits and in-progress count; does not use the generation quota |
+| `GET /rate-limit/status` | The account's points per minute (shared by all its keys), the remaining calls converted for each model, and the in-progress count; takes no points |
 | `GET /usage/my` | Usage statistics of the key's owner (last 30 days by default) |
 
 SkyLab does not forward LiteLLM's admin, key, DB or health APIs. Other endpoints are currently outside
@@ -388,6 +398,16 @@ streaming, add `"stream":true`
 and pass `--no-buffer` to curl to receive `data:` events line by line. Reasoning models may spend
 reasoning tokens first; if `content` comes back empty with `finish_reason=length`, increase the token
 budget and check the model parser first rather than concluding that the connection is broken.
+
+Embeddings can be sent in batches: pass an array of strings as `input` and one request returns the same number of vectors (match them by `index` in `data`), counted as **one call** against the quota; embeddings have no separate quota. A request body is limited to 1 MiB (`AI_API_MAX_REQUEST_BODY_BYTES`; larger bodies get 413), so split large data into batches below that size:
+
+```bash
+curl --fail --silent --show-error \
+  --config <(printf 'header = "Authorization: Bearer %s"\n' "$CAMPUS_AI_API_KEY") \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"BIRC-Embedding","input":["First passage","Second passage","Third passage"]}' \
+  "$CAMPUS_AI_BASE_URL/embeddings"
+```
 
 Python can call the API over plain HTTP without any particular SDK:
 
@@ -418,22 +438,37 @@ print(payload["choices"][0]["message"])
 
 | Layer | Default | What it means |
 | --- | --- | --- |
-| Account quota | Students 20, teachers 50 requests per 60-second sliding window; administrators are not limited | Shared by all of the account's keys, all models and the three generation endpoints; rotating a key does not reset it. Administrators change the role defaults under "Resource Policies → Quotas" and set a per-user override (1–1000) in User Management |
-| Per-model per-user limit | Unset = only the account quota applies | Administrators set it per model under "Resource Policies → AI model per-user limits"; each model is counted separately. `0` takes the model offline: new requests get 403 `model_not_allowed`, while requests already queued or in progress finish normally |
-| In-progress requests | 3 per account (queued + in progress) | Over the limit returns 429; administrators are not limited |
+| Account points per minute | Students 20, teachers 50 points per 60-second sliding window; administrators are unlimited | One pool shared by all of the account's keys, all models and all generation endpoints (embeddings included); rotating a key does not reset it. Administrators change the role defaults (1–1000 or unlimited) under "Resource Policies → Quotas" and set a per-user override (role default / 1–1000 / unlimited) in User Management |
+| Per-model per-user limit N | Unset = 20 calls per user per minute | Administrators set calls per user per minute (1–1000) for each model under "Resource Policies → AI model per-user limits". Each call takes 20 ÷ N points; see the table below. Blank = no limit (no points taken). `0` takes the model offline: new requests get 403 `model_not_allowed`, while requests already queued or in progress finish normally |
+| In-progress requests | 3 per account (queued + in progress) | Over the limit returns 429. Administrators change the global default under "Resource Policies → Quotas" and set a per-user override (global default / a number / unlimited) in User Management; administrators are unlimited. Unlimited is still capped by the 300 queued-plus-in-progress total |
 | Model list | 30 requests per 60 seconds for each approved request | `/models` has its own quota and does not use the generation quota |
-| Quota status | Does not use the generation quota | `/rate-limit/status` reports the account quota, per-model limits and in-progress count; `disabled=true` and `error` have to be read separately |
+| Quota status | Takes no points | `/rate-limit/status` reports the account points, the calls converted for each model and the in-progress count; `disabled=true` and `error` have to be read separately |
 | Fair queue | One queue per model, released at 90% of the model capacity | See below; administrators skip the quotas but still queue |
-| Model capacity | `litellm.rpm` in `models.json`; 30 when it cannot be read or is `false` | How many requests the whole model handles per minute. It must be measured with a benchmark and is not a per-user quota (see §3) |
-| Processing seats | `max_num_seqs` for local models; `litellm.max_parallel_requests` for remote models, 16 when it cannot be read | How many requests the model processes at once, regardless of length; at most 256 across all models (see §3) |
+| Model capacity | `litellm.rpm` in `models.json`; 20 when omitted or unreadable; `false` for unlimited | How many requests the whole model handles per minute. It must be measured with a benchmark and is not a per-user quota (see §3) |
+| Processing seats | `max_num_seqs` for local models; `litellm.max_parallel_requests` for remote models, 16 when omitted or unreadable; no limit for unlimited models | How many requests the model processes at once, regardless of length; at most 256 across all models (see §3) |
 | Built-in AI assistant | 30 messages per 60 seconds for each logged-in account | `/ai/assistant/chat` uses the `ai-assistant` scope; one message may call the model several times (reading help, answering, checking the answer) but counts once |
 | AI PVE assistant | The chat route sets no separate RPM dependency | This does not mean unlimited capacity: it is still bound by login permissions, the System AI transport and upstream limits, and the public API's account quota does not apply to it |
 
-Requests are checked in this order: account quota → parse the body → is the model offline → per-model limit → in-progress count → queue. A rejected request gets 429 with `detail.scope` naming the layer: `account` (account quota), `model` (per-model limit, with `detail.model`) or `in_progress` (in-progress count); retry after the `Retry-After` delay. The account quota is counted before the body is parsed, so a malformed request, or one later stopped by a per-model limit, still uses one unit of the account quota. A normal call and a streaming call each count once; upstream retries are handled by the relay, and the same logical request does not use quota again. The sliding window does not reset on the hour; the `reset_at` in the status response is the query time plus one window, not the exact moment the next slot frees up, so query again when you need the remaining value. When an administrator changes a quota, the next new request uses the new value; requests already queued or in progress are not affected.
+How the two layers relate: the per-model limit N is set in calls, and the backend converts it to points taken from the account's points per minute. The base is 20 points: each call takes 20 ÷ N points (counted in thousandths of a point and rounded down, so exactly N calls use up 20 points). The account points are a cap for the whole account and override the per-model limits: whichever runs out first blocks first.
+
+| Model N | Points per call | Student (20 points) per minute | Teacher (50 points) | Account unlimited |
+| --- | --- | --- | --- | --- |
+| 100 | 0.2 | 100 calls | 250 calls | No limit |
+| 20 (unset) | 1 | 20 calls | 50 calls | No limit |
+| 10 | 2 | 10 calls | 25 calls | No limit |
+| 5 | 4 | 5 calls | 12 calls | No limit |
+| Blank (no limit) | 0 | No limit | No limit | No limit |
+| 0 | — | Offline 403 | Offline 403 | Offline 403 (except administrators) |
+
+All models share the same points: after a student calls a model with N=10 five times (10 points), a model with N=20 has only 10 calls left. With nothing configured, the limits are the same as before: 20 calls per minute for students and 50 for teachers.
+
+Requests are checked in this order: parse the body and get the model (400 if malformed) → is the model offline (403) → take the account points → in-progress count → queue. A rejected request gets 429 with `detail.scope` naming the layer: `account` (account points) or `in_progress` (in-progress count); retry after the `Retry-After` delay. Malformed requests (400) and offline models (403) take no points; a request stopped by the in-progress count has already taken its points. A normal call and a streaming call each take points once; upstream retries are handled by the relay, and the same logical request does not take points again.
+
+Reading `/rate-limit/status`: `limit_per_minute`, `current_usage` and `remaining` are account points (`limit_per_minute` and `remaining` are `null` when unlimited). `model_limits` lists the models currently online plus any model with a setting; `limit` is N (`null` = no limit, `0` = offline), and `current`/`remaining` convert the account's used points into calls of that model (rounded down, so the two may add up to less than N; `remaining` is `null` when the account or the model is unlimited). The sliding window does not reset on the hour; the `reset_at` in the status response is the query time plus one window, not the exact moment the next slot frees up, so query again when you need the remaining value. When an administrator changes a quota, the next new request uses the new value; requests already queued or in progress are not affected.
 
 How the fair queue works:
 
-- Each model releases one request every `60 ÷ (model capacity × 0.9)` seconds, and never more requests in progress than its processing seats; when the seats are full, requests wait their turn until one finishes. The queue takes turns between users: everyone's **first** request goes ahead of anyone's **second** request, and one user's requests are handled in the order they were sent.
+- Each model releases one request every `60 ÷ (model capacity × 0.9)` seconds, and never more requests in progress than its processing seats; when the seats are full, requests wait their turn until one finishes. Unlimited models (`litellm.rpm: false`) skip the interval and the seats and only queue when 256 requests are in progress across all models. The queue takes turns between users: everyone's **first** request goes ahead of anyone's **second** request, and one user's requests are handled in the order they were sent.
 - Each model queues at most "releases per minute × 110 ÷ 60" requests (what can be released within 110 seconds, leaving 10 seconds for later users who move ahead under the turn-taking rule). When the queue is full and the new request's user has fewer requests queued for this model than the user with the most, that user's **newest** request gives up its place (gets 503) and the new request goes in; otherwise the new request gets 503. Users who send many requests at once are the first to give way.
 - A request that waits more than 120 seconds gets 503 and is never sent to the model; if the client disconnects, the request leaves the queue.
 - At most 64 requests can be at the entrance before queueing at the same time, and at most 300 can be queued or in progress in total; beyond that the response is also 503.
@@ -445,7 +480,7 @@ How the fair queue works:
 
 For example, with a model capacity of 60 the model releases 54 requests per minute and queues at most 99; if 100 users send one request each, all are accepted and the last one is released after about 110 seconds. For 100 users to queue for the same model at once, the model capacity must be at least 60.
 
-Students 20, teachers 50 and 3 in progress are defaults; the actual limits are whatever the status response reports. The backend releases only 90% of the model capacity, so LiteLLM normally does not return 429.
+Students 20 points, teachers 50 points, 20 calls per model and 3 in progress are defaults; the actual limits are whatever the status response reports. The backend releases only 90% of the model capacity, so LiteLLM normally does not return 429.
 
 ### Operational verification
 
@@ -472,6 +507,66 @@ short non-streaming chat completion to each, so it consumes a little model usage
 key). It does not test streaming, `/completions` or `/responses`. Run `unset CAMPUS_AI_API_KEY` when you
 are done.
 
+### Live health check (points, queueing, long-output keepalive)
+
+After deploying to a test environment, run `scripts/AI_live_test/ai_api_health_live.py` to verify the points
+limits, combined queueing and long-output keepalive in one pass. It is read-only by default: it changes no
+admin settings and creates no accounts or keys; it only calls the public API with the `ccai_*` keys you keep
+locally.
+
+**Prerequisites** (in the ignored local file `.env.ai-api-load.local`; template: `.env.ai-api-load.example`):
+
+- `AI_API_PUBLIC_BASE_URL` and at least 5 `CCAI_API_KEY_nn` keys that belong to different **non-admin**
+  accounts left at the default quota (student 20 points, 3 in progress). To test an unlimited model, add one
+  admin key and pass `--allow-admin`.
+- `AI_API_CAPACITY=model=C,...`: model capacity C (`litellm.rpm` in `models.json`; measure it with
+  `run_sharegpt_benchmark.sh`). The queue limit is Q = floor(1.65 x C). Models without a value make
+  `queue.burst`, `queue.fairness` and `queue.overflow` SKIP.
+- `AI_API_SEATS=model=S,...`: model processing seats (`max_num_seqs`), used by `combo.long-under-queue`.
+  Both can be overridden temporarily with `--capacity M=C` and `--seats M=S`; the CLI wins over the file.
+
+```bash
+python scripts/AI_live_test/ai_api_health_live.py --list                  # list every check, no network
+python scripts/AI_live_test/ai_api_health_live.py --dry-run               # what would run and how many requests
+python scripts/AI_live_test/ai_api_health_live.py --model M               # quick, about 8-12 minutes
+python scripts/AI_live_test/ai_api_health_live.py --only points.exhaust --only 'keepalive.*'
+python scripts/AI_live_test/ai_api_health_live.py --suite keepalive --long-seconds 330
+python scripts/AI_live_test/ai_api_health_live.py --profile full --yes --model M   # about 25-40 minutes
+python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # first formal acceptance after merge
+```
+
+| Flag | Meaning |
+|---|---|
+| `--profile quick\|full` | quick: `pre`, `points` (except `exhaust`, `unlimited-account`), `queue.burst`/`fairness`, `keepalive.calibrate`/`nonstream`/`stream`; full: everything, and `combo.*` also needs `--yes` |
+| `--suite a,b` | Run only these groups (`pre`, `points`, `queue`, `keepalive`, `combo`) with every check in them; `pre` always runs first |
+| `--only P` / `--skip P` | Select / exclude by check ID, `*` allowed, repeatable; `--only` beats the profile; a mistyped ID is an error (exit 2) |
+| `--model`, `--long-model`, `--queue-model` | Model for general / keepalive / queue checks; `--model` defaults to the limited model with the smallest per-user limit N; `--long-model` defaults to `--model`, and when neither is given to the slowest limited model as measured; `--queue-model` defaults to `--model` |
+| `--long-seconds`, `--long-tokens-cap`, `--prompt-tokens` | Keepalive: seconds to generate (quick 45, full 330), `max_tokens` cap (4096), prompt size for the long-prompt check |
+| `--keepalive-after`, `--keepalive-interval` | Backend keepalive timing, default 30 / 15 s (matches `relay_service.py`); change only if the backend changed |
+| `--duration`, `--queue-slack` | `queue.retry-storm` duration (60) and the allowance added to the `queue.burst` time limit (30 s) |
+| `--keys`, `--allow-admin`, `--env-file`, `--base-url`, `--timeout`, `--report-file` | Same names and meaning as `ai_api_load_live.py` |
+| `--max-calls N` | Most point-consuming requests one check may send (120); beyond that the check SKIPs |
+| `--dry-run` / `--fail-fast` / `--strict` / `--yes` | Send no generation requests / stop at the first FAIL / count SKIP as failure / allow heavy checks |
+
+**Reading the result**: each check prints `[PASS]`, `[FAIL]` or `[SKIP]` with the numbers it measured; the full
+detail is in `test-results/ai-api-health/latest.json` (keys masked, only the host name recorded). Exit codes:
+0 all PASS or only SKIP; 1 any FAIL (SKIP too with `--strict`); 2 configuration error; 130 interrupted.
+**SKIP is not a pass**: a keepalive check SKIPs with a reason when the response never crossed 30 seconds, so
+raise `--long-seconds` or use a slower model. A failing `pre.*` check stops the rest. Re-run one failing
+check with `--only <id>`; point-consuming checks prefer keys that have not been used yet and wait for the
+points window to clear (up to 65 s) when needed.
+
+**Items the script cannot see and you must confirm by hand** (also printed at the end):
+
+- vLLM aborts after a client disconnect and `num_requests_running` drops within 5 seconds.
+- LiteLLM 429 count is 0; the user_id in the backend `queue_full` / `queue_displaced` logs matches who was
+  rejected in the overflow run.
+- PgBouncer `cl_waiting` peak is 0 and `/api/v1/utils/health-check/ready` stays 200 during the run.
+- A change to a personal override, a model going offline or the role defaults takes effect on the next
+  request (confirm quickly with `--only points.status-math` after each change).
+- The admin AI usage page shows the duration and status of long requests; after the run the test accounts'
+  status is back to the defaults with `in_progress` 0.
+
 ## 7. Troubleshooting
 
 | Symptom | What to check / do |
@@ -485,7 +580,7 @@ are done.
 | New model missing from the model list | Redeploy with `--start`: it regenerates the config, recreates LiteLLM and syncs the service key allowlist |
 | `--start` stuck waiting for LiteLLM readiness | `docker compose logs litellm`; usually wrong `DATABASE_URL` credentials/host, or the first migration is still running |
 | Key issuance returns HTTP 400 | Another key already uses the alias `campus-ai-api-service`: put that key into `AI_API_API_KEY`, or revoke it in LiteLLM and rerun |
-| 429 | Check `detail.scope`: `account` is the account quota, `model` the per-model limit, `in_progress` the in-progress count; retry after the `Retry-After` delay |
+| 429 | Check `detail.scope`: `account` is the account points per minute (see §6 for the points each model takes), `in_progress` the in-progress count; retry after the `Retry-After` delay |
 | 403 `model_not_allowed` | The model is offline (an administrator set its per-user limit to `0`); use another model from `/models` |
 | 413 / 415 | Request exceeds `AI_API_MAX_REQUEST_BODY_BYTES`, or Content-Type is not JSON |
 | 503 `server_busy` | The queue is full, the request waited more than 120 seconds (including when the processing seats stay full), or it gave way to another user; retry after the `Retry-After` delay |

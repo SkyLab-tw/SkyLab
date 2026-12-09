@@ -13,8 +13,10 @@ from app.core import metrics
 from app.models import UserRole
 from app.services.resource import quota_service
 from app.services.resource.quota_policy import (
+    AI_MODEL_DEFAULT_USER_RPM,
     DEFAULT_AI_QUOTA_CONFIG,
     AIQuotaConfig,
+    ai_call_cost,
     resolve_ai_account_quota,
     resolve_ai_model_limit,
 )
@@ -96,11 +98,79 @@ def test_global_values_and_role_change_apply() -> None:
 
 
 def test_model_limit_lookup_is_case_insensitive() -> None:
-    limits = {"fable-a": 3, "gemma": 0}
+    limits: dict[str, int | None] = {"fable-a": 3, "gemma": 0, "free": None}
     assert resolve_ai_model_limit("Fable-A", limits) == 3
     assert resolve_ai_model_limit("gemma", limits) == 0
-    assert resolve_ai_model_limit("other", limits) is None
-    assert resolve_ai_model_limit("fable-a", None) is None
+    # NULL = 不限；沒有這筆或設定從未載入 = 預設 20
+    assert resolve_ai_model_limit("Free", limits) is None
+    assert resolve_ai_model_limit("other", limits) == AI_MODEL_DEFAULT_USER_RPM == 20
+    assert resolve_ai_model_limit("fable-a", None) == 20
+    assert resolve_ai_model_limit("fable-a", {}) == 20
+
+
+def test_unlimited_values_resolve_to_none_but_are_not_admin() -> None:
+    """帳號層 0 = 無限（None）；無限不是管理員，仍受模型下線限制（exempt 為 False）。"""
+    config = AIQuotaConfig(ai_rpm_student=0, ai_rpm_teacher=50, ai_max_in_progress=0)
+    student = resolve_ai_account_quota(
+        role=UserRole.student, admin=False, override=None, config=config
+    )
+    assert (student.source, student.rpm, student.max_in_progress) == (
+        "role_default",
+        None,
+        None,
+    )
+    assert not student.exempt
+    override = resolve_ai_account_quota(
+        role=UserRole.teacher,
+        admin=False,
+        override=0,
+        config=DEFAULT_AI_QUOTA_CONFIG,
+        in_progress_override=0,
+    )
+    assert (override.source, override.rpm, override.max_in_progress) == (
+        "user_override",
+        None,
+        None,
+    )
+    assert not override.exempt
+
+
+def test_in_progress_override_beats_global() -> None:
+    quota = resolve_ai_account_quota(
+        role=UserRole.student,
+        admin=False,
+        override=None,
+        config=AIQuotaConfig(
+            ai_rpm_student=20, ai_rpm_teacher=50, ai_max_in_progress=0
+        ),
+        in_progress_override=10,
+    )
+    assert (quota.source, quota.rpm, quota.max_in_progress) == ("role_default", 20, 10)
+
+
+@pytest.mark.parametrize(
+    ("model_limit", "cost", "calls_per_20_points"),
+    [
+        (None, 0, None),
+        (20, 1000, 20),
+        (10, 2000, 10),
+        (3, 6666, 3),
+        (7, 2857, 7),
+        (100, 200, 100),
+        (1000, 20, 1000),
+    ],
+)
+def test_call_cost_uses_whole_budget_exactly_n_times(
+    model_limit: int | None, cost: int, calls_per_20_points: int | None
+) -> None:
+    assert ai_call_cost(model_limit) == cost
+    if calls_per_20_points is not None:
+        assert 20_000 // cost == calls_per_20_points
+
+
+def test_call_cost_rejects_offline_model() -> None:
+    with pytest.raises(ValueError):
+        ai_call_cost(0)
 
 
 # ── 快取（A6、A7、A23 的設定快取部分） ────────────────────────────────────────
@@ -245,8 +315,13 @@ def test_loaders_read_database(db) -> None:
         assert quota_service.load_ai_quota_config(db) == AIQuotaConfig(25, 60, 4)
         db.add(AIModelLimit(model="fable-a", user_rpm=3))
         db.add(AIModelLimit(model="gemma", user_rpm=0))
+        db.add(AIModelLimit(model="free", user_rpm=None))
         db.commit()
-        assert quota_service.load_ai_model_limits(db) == {"fable-a": 3, "gemma": 0}
+        assert quota_service.load_ai_model_limits(db) == {
+            "fable-a": 3,
+            "gemma": 0,
+            "free": None,
+        }
     finally:
         db.exec(delete(AIModelLimit))
         if snapshot is not None:

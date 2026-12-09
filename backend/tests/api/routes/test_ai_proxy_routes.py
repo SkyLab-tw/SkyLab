@@ -267,7 +267,7 @@ def test_ai_proxy_chat_enforces_the_account_quota(
         relay_service, "_get_relay_http_client", lambda: fake_client
     )
     counts: dict[str, int] = {}
-    checked: list[tuple[str, int]] = []
+    checked: list[tuple[str, int, int]] = []
 
     async def fake_get_redis() -> object:
         return object()
@@ -276,27 +276,30 @@ def test_ai_proxy_chat_enforces_the_account_quota(
         redis: object,
         *,
         key: str,
-        limit: int,
+        budget: int,
+        cost: int,
         window_seconds: int,
         scope: str,
     ) -> tuple[bool, dict[str, Any]]:
         del redis, scope
-        checked.append((key, limit))
+        checked.append((key, budget, cost))
         current = counts.get(key, 0)
-        allowed = current < limit
+        allowed = current + cost <= budget
         if allowed:
-            current += 1
+            current += cost
             counts[key] = current
         return allowed, {
-            "limit": limit,
+            "limit": budget,
             "current": current,
-            "remaining": max(0, limit - current),
+            "remaining": max(0, budget - current),
             "reset_at": datetime.now(timezone.utc),
             "window_seconds": window_seconds,
         }
 
     monkeypatch.setattr(ai_proxy, "get_redis", fake_get_redis)
-    monkeypatch.setattr(ai_proxy, "check_rate_limit_by_key", fake_check_rate_limit)
+    monkeypatch.setattr(
+        ai_proxy, "check_weighted_rate_limit_by_key", fake_check_rate_limit
+    )
 
     request_kwargs: dict[str, Any] = {
         "headers": {
@@ -327,8 +330,9 @@ def test_ai_proxy_chat_enforces_the_account_quota(
     credential = db.get(AIAPICredential, credential_id)
     assert credential is not None
     db.refresh(credential)
-    account_key = f"ai-quota:user:{credential.user_id}"
-    assert checked == [(account_key, 1), (account_key, 1)]
+    account_key = f"ai-quota:pts:{credential.user_id}"
+    # 帳號 1 點（千分之一點為單位）；沒設定的模型每次扣 1 點
+    assert checked == [(account_key, 1000, 1000), (account_key, 1000, 1000)]
 
 
 def test_rate_limit_fields_show_the_account_quota(

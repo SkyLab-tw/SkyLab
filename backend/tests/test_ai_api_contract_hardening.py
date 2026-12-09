@@ -111,12 +111,10 @@ async def test_ai_proxy_rate_limit_sets_retry_after(
         }
 
     monkeypatch.setattr(ai_proxy, "get_redis", get_redis)
-    monkeypatch.setattr(ai_proxy, "check_rate_limit_by_key", reject)
+    monkeypatch.setattr(ai_proxy, "check_weighted_rate_limit_by_key", reject)
 
     with pytest.raises(HTTPException) as exc_info:
-        await ai_proxy._consume_window(
-            key=f"ai-quota:user:{uuid.uuid4()}", limit=20, scope="account"
-        )
+        await ai_proxy._consume_points(user_key=str(uuid.uuid4()), points=20, cost=1000)
 
     assert exc_info.value.status_code == 429
     assert exc_info.value.headers == {"Retry-After": "60"}

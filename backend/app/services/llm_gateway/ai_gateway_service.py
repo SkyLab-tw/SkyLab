@@ -173,7 +173,7 @@ def _audit_suffix(credential: AIAPICredential, current_user: Any) -> str:
 
 
 def _effective_rate_limit(owner: User | None) -> int | None:
-    """金鑰擁有者帳號生效的 AI 每分鐘總額度（所有金鑰共用）；管理員為 None。
+    """金鑰擁有者帳號生效的 AI 每分鐘點數（所有金鑰共用）；無限（含管理員）為 None。
 
     回應中的 ``rate_limit`` 欄位沿用舊名，改填帳號額度；角色預設讀同一個
     session 的 quota_config（identity map 讓整批清單只查一次）。

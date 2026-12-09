@@ -997,7 +997,7 @@ def test_closed_loop_checks_every_key_before_and_after(monkeypatch, tmp_path) ->
         ((401, {"detail": "invalid"}), "HTTP 401"),
         ((200, {**OK_STATUS, "source": "admin", "max_in_progress": None}), "admin"),
         ((200, {**OK_STATUS, "in_progress": 1}), "already has 1"),
-        ((200, {**OK_STATUS, "remaining": 2}), "2 request(s) left"),
+        ((200, {**OK_STATUS, "remaining": 2}), "2 request(s) of model-a left"),
         ((200, {**OK_STATUS, "disabled": True}), "unavailable"),
         (
             (
@@ -1017,11 +1017,11 @@ def test_closed_loop_checks_every_key_before_and_after(monkeypatch, tmp_path) ->
                 {
                     **OK_STATUS,
                     "model_limits": [
-                        {"model": "model-a", "limit": 2, "current": 0, "remaining": 2}
+                        {"model": "model-a", "limit": 10, "current": 8, "remaining": 2}
                     ],
                 },
             ),
-            "per-user model limit 2",
+            "2 request(s) of model-a left",
         ),
         ((200, {**OK_STATUS, "max_in_progress": 2}), "raise the in-progress limit"),
     ],
@@ -1107,3 +1107,49 @@ def test_allow_admin_runs_queue_scenarios_with_admin_keys(monkeypatch, tmp_path)
     assert scenario["per_key"] == ai_api_load.ADMIN_PER_KEY
     assert scenario["allow_admin"] is True
     assert scenario["postflight_leaked_keys"] == []
+
+
+def test_unlimited_account_passes_preflight_with_default_concurrency(
+    monkeypatch, tmp_path
+) -> None:
+    unlimited = {
+        **OK_STATUS,
+        "limit_per_minute": None,
+        "remaining": None,
+        "max_in_progress": None,
+        "source": "user_override",
+    }
+    args, generated, report_file = _run_closed_loop(
+        monkeypatch,
+        tmp_path,
+        lambda index, sent: (200, unlimited),
+        ["--scenario", "overflow", "--total", "9"],
+    )
+    assert asyncio.run(ai_api_load.async_main(args)) == 0
+    assert len(generated) == 9
+    scenario = json.loads(report_file.read_text())["config"]["scenario"]
+    assert scenario["per_key"] == ai_api_load.ADMIN_PER_KEY
+
+
+def test_model_remaining_counts_calls_not_account_points(monkeypatch, tmp_path) -> None:
+    """帳號只剩 2 點，但 N=100 的模型還能用 10 次：以模型的 remaining 為準。"""
+    status = {
+        **OK_STATUS,
+        "remaining": 2,
+        "model_limits": [
+            {"model": "model-a", "limit": 100, "current": 90, "remaining": 10}
+        ],
+    }
+    args, generated, _report_file = _run_closed_loop(
+        monkeypatch,
+        tmp_path,
+        lambda index, sent: (200, status),
+        ["--scenario", "burst", "--total", "9"],
+    )
+    assert asyncio.run(ai_api_load.async_main(args)) == 0
+    assert len(generated) == 9
+
+
+def test_per_key_is_capped_by_the_connection_pool() -> None:
+    statuses = {1: {**OK_STATUS, "max_in_progress": 200}}
+    assert ai_api_load._per_key(statuses) == ai_api_load.MAX_IN_PROGRESS_CAP

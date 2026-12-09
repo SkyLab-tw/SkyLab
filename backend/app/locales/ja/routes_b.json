@@ -111,6 +111,6 @@
   "aiMonitoring.runtimeUnavailable": "LiteLLM ランタイムは現在利用できません。",
 
   "aiProxy.rateLimitExceeded": "レート制限を超えました。制限：{window_seconds} 秒あたり {limit} 回のリクエスト。",
-  "aiProxy.modelRateLimitExceeded": "モデル {model} のユーザーごとのレート制限を超えました。制限：{window_seconds} 秒あたり {limit} 回のリクエスト。",
+  "aiProxy.pointsExceeded": "アカウントのポイント上限を超えました。制限：{window_seconds} 秒あたり {limit} ポイント（モデルごとに 1 回で消費するポイントは異なります。GET /rate-limit/status で残りを確認できます）。",
   "aiProxy.inProgressExceeded": "待機中または処理中のリクエストが上限の {limit} 件に達しています。前のリクエストが完了してから送信してください。"
 }

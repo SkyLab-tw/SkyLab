@@ -10,6 +10,7 @@ from sqlmodel import Session, delete, select
 
 from app.core.config import settings
 from app.models import AIModelLimit, AuditLog, QuotaConfig, User, UserRole
+from app.services.llm_gateway import model_capacity as capacity_module
 from app.services.llm_gateway.model_capacity import model_capacity
 from app.services.resource import quota_service
 from tests.utils.user import authentication_token_from_email, create_random_user
@@ -30,8 +31,13 @@ def clean_limits(db: Session) -> Generator[None, None, None]:
 
 @pytest.fixture
 def capacities(monkeypatch: pytest.MonkeyPatch) -> dict[str, int | None]:
-    table: dict[str, int | None] = {"fable-a": 60, "Fable-B": 30, "gemma": None}
+    """gemma 沒設 rpm（容量走後備值 20），free 是 rpm: false 的不限速模型。"""
+    table: dict[str, int | None] = {"fable-a": 60, "Fable-B": 30, "free": None}
+    monkeypatch.setattr(
+        model_capacity, "aliases", ["fable-a", "Fable-B", "gemma", "free"]
+    )
     monkeypatch.setattr(model_capacity, "capacities", table)
+    monkeypatch.setattr(capacity_module, "FALLBACK_RPM", 20)
     return table
 
 
@@ -50,13 +56,14 @@ def _put(client: TestClient, headers: dict[str, str], body: object):
     return client.put(LIMITS, headers=headers, json=body)
 
 
-@pytest.mark.parametrize("user_rpm", [0, 3, 1000])
+@pytest.mark.parametrize("user_rpm", [0, 3, 1000, None])
 def test_put_accepts_valid_values(
     client: TestClient,
     superuser_token_headers: dict[str, str],
     clean_limits: None,
     capacities: dict[str, int | None],
-    user_rpm: int,
+    db: Session,
+    user_rpm: int | None,
 ) -> None:
     response = _put(
         client, superuser_token_headers, [{"model": "fable-a", "user_rpm": user_rpm}]
@@ -68,6 +75,10 @@ def test_put_accepts_valid_values(
         "user_rpm": user_rpm,
         "capacity_rpm": 60,
         "online": True,
+    }
+    # null 存成 NULL（不限），不是刪掉這一列（刪掉＝預設 20）
+    assert {r.model: r.user_rpm for r in db.exec(select(AIModelLimit)).all()} == {
+        "fable-a": user_rpm
     }
 
 
@@ -127,9 +138,11 @@ def test_put_replaces_whole_set_and_get_merges_capacity(
     listing = client.get(LIMITS, headers=superuser_token_headers)
     assert listing.status_code == 200
     assert listing.json() == [
+        # 沒有設定的上線模型回生效值 20
         {"model": "Fable-B", "user_rpm": 4, "capacity_rpm": 30, "online": True},
-        {"model": "fable-a", "user_rpm": None, "capacity_rpm": 60, "online": True},
-        {"model": "gemma", "user_rpm": None, "capacity_rpm": None, "online": True},
+        {"model": "fable-a", "user_rpm": 20, "capacity_rpm": 60, "online": True},
+        {"model": "free", "user_rpm": 20, "capacity_rpm": None, "online": True},
+        {"model": "gemma", "user_rpm": 20, "capacity_rpm": 20, "online": True},
         {
             "model": "retired-model",
             "user_rpm": 5,
@@ -145,6 +158,7 @@ def test_get_without_capacity_table_still_returns_db_settings(
     clean_limits: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(model_capacity, "aliases", [])
     monkeypatch.setattr(model_capacity, "capacities", {})
     assert (
         _put(client, superuser_token_headers, [{"model": "fable-a", "user_rpm": 3}])
@@ -267,10 +281,56 @@ def test_user_ai_rpm_override_set_clear_and_validate(
     db.expire_all()
     assert db.get(User, user.id).ai_rpm_override is None
 
-    for value in (0, 1001):
+    for value in (-1, 1001):
         assert (
             client.patch(
                 url, headers=superuser_token_headers, json={"ai_rpm_override": value}
             ).status_code
             == 422
         )
+    # 0 = 無限
+    unlimited = client.patch(
+        url, headers=superuser_token_headers, json={"ai_rpm_override": 0}
+    )
+    assert unlimited.status_code == 200
+    assert unlimited.json()["ai_rpm_override"] == 0
+
+
+def test_user_ai_max_in_progress_override_set_clear_and_validate(
+    client: TestClient, superuser_token_headers: dict[str, str], db: Session
+) -> None:
+    user = create_random_user(db)
+    url = f"{USERS}/{user.id}"
+    assert (
+        client.get(url, headers=superuser_token_headers).json()[
+            "ai_max_in_progress_override"
+        ]
+        is None
+    )
+    for value in (10, 0):
+        response = client.patch(
+            url,
+            headers=superuser_token_headers,
+            json={"ai_max_in_progress_override": value},
+        )
+        assert response.status_code == 200
+        assert response.json()["ai_max_in_progress_override"] == value
+    db.expire_all()
+    latest = db.exec(
+        select(AuditLog).order_by(AuditLog.created_at.desc())  # type: ignore[attr-defined]
+    ).first()
+    assert latest is not None and "ai_max_in_progress_override=10->0" in latest.details
+
+    cleared = client.patch(
+        url, headers=superuser_token_headers, json={"ai_max_in_progress_override": None}
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["ai_max_in_progress_override"] is None
+    assert (
+        client.patch(
+            url,
+            headers=superuser_token_headers,
+            json={"ai_max_in_progress_override": -1},
+        ).status_code
+        == 422
+    )

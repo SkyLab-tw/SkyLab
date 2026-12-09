@@ -5,7 +5,8 @@
 - 成功 30 秒、錯誤的 key 10 秒；LRU 最多 5,000 筆。
 - 同一把 key 同時未命中只查一次（single-flight）；所有等待者都離開時才取消查詢，
   不留下沒人要的 DB 工作。
-- 撤銷／輪替／刪除金鑰、停用或刪除使用者、修改角色或 ``ai_rpm_override``：
+- 撤銷／輪替／刪除金鑰、停用或刪除使用者、修改角色或 AI 額度覆寫
+  （``ai_rpm_override``、``ai_max_in_progress_override``）：
   commit 後立即清掉該使用者的快取（SQLAlchemy session 事件，涵蓋所有寫入路徑）。
   後端只有一個程序，所以是即時的；TTL 是其他程序或批次 UPDATE 等漏網路徑的上限。
 """
@@ -45,6 +46,7 @@ class AIAPIUserSnapshot:
     role: UserRole
     is_active: bool
     ai_rpm_override: int | None
+    ai_max_in_progress_override: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +70,7 @@ def snapshot_identity(user: User, credential: AIAPICredential) -> AIAPIIdentity:
             role=UserRole(user.role),
             is_active=bool(user.is_active),
             ai_rpm_override=user.ai_rpm_override,
+            ai_max_in_progress_override=user.ai_max_in_progress_override,
         ),
         AIAPICredentialSnapshot(
             id=credential.id,
@@ -228,7 +231,13 @@ ai_auth_cache = AIAuthCache()
 
 _INFO_KEY = "ai_auth_cache_invalidate"
 _WATCHED: dict[type, tuple[str, ...]] = {
-    User: ("role", "is_active", "ai_rpm_override", "deleted_at"),
+    User: (
+        "role",
+        "is_active",
+        "ai_rpm_override",
+        "ai_max_in_progress_override",
+        "deleted_at",
+    ),
     AIAPICredential: ("revoked_at", "deleted_at", "expires_at", "api_key_encrypted"),
 }
 

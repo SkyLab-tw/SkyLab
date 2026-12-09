@@ -8,12 +8,12 @@ not a generic proxy to the LiteLLM administration or health APIs.
 路由只做驗證、額度與 body 檢查；轉送、串流與用量入帳在
 ``app.services.llm_gateway.relay_service``。
 
-生成請求依序檢查（額度以帳號為單位，管理員豁免 1、3、4、5）：
-1. 帳號總額度（60 秒滑動視窗；在解析 body 之前）→ 429 scope=account
-2. 解析 body、取得 model；不支援串流的端點帶 stream → 400
-3. 模型每人上限為 0（下線）→ 403 model_not_allowed
-4. 模型每人上限（60 秒滑動視窗）→ 429 scope=model
-5. 同時進行數（排隊＋處理中）→ 429 scope=in_progress
+生成請求依序檢查（額度以帳號為單位，管理員點數與同時進行數無限、不受模型下線限制）：
+1. 解析 body、取得 model；不支援串流的端點帶 stream → 400（不扣點）
+2. 模型每人上限為 0（下線）→ 403 model_not_allowed（不扣點）
+3. 帳號每分鐘點數（60 秒加權滑動視窗）：呼叫一次扣 20 ÷ N 點，N 是該模型的每人每分鐘
+   次數（沒設定 20、不限則不扣點）→ 429 scope=account。帳號點數無限或扣點為 0 時不碰 Redis
+4. 同時進行數（排隊＋處理中）→ 429 scope=in_progress
 """
 
 from __future__ import annotations
@@ -38,11 +38,11 @@ from app.core.permissions import is_admin
 from app.features.ai.config import settings as ai_api_settings
 from app.infrastructure.redis import (
     AI_PROXY_SCOPE,
-    ai_account_rate_limit_key,
-    ai_model_rate_limit_key,
+    ai_points_rate_limit_key,
     check_rate_limit_by_key,
+    check_weighted_rate_limit_by_key,
     get_redis,
-    peek_rate_limit_by_key,
+    peek_weighted_rate_limit_by_key,
 )
 from app.schemas.ai_proxy import (
     ModelLimitStatus,
@@ -50,9 +50,12 @@ from app.schemas.ai_proxy import (
     UsageStatsResponse,
 )
 from app.services.llm_gateway import ai_gateway_service, relay_service
+from app.services.llm_gateway.model_capacity import model_capacity
 from app.services.resource import quota_service
 from app.services.resource.quota_policy import (
+    AI_POINT_SCALE,
     AIAccountQuota,
+    ai_call_cost,
     resolve_ai_account_quota,
     resolve_ai_model_limit,
 )
@@ -86,11 +89,12 @@ async def _account_quota(user: Any) -> AIAccountQuota:
         admin=is_admin(user),
         override=user.ai_rpm_override,
         config=config,
+        in_progress_override=user.ai_max_in_progress_override,
     )
 
 
-async def _model_limits() -> dict[str, int] | None:
-    """模型每人上限；從未載入成功時為 None（不套模型上限，依後端計算）。"""
+async def _model_limits() -> dict[str, int | None] | None:
+    """模型每人上限；從未載入成功時為 None（每個模型都用預設 20）。"""
     return await quota_service.ai_model_limits_cache.get(run_ai_db)
 
 
@@ -101,7 +105,6 @@ def _quota_exceeded(
     current: int,
     retry_after: int,
     message: str,
-    model: str | None = None,
 ) -> HTTPException:
     detail: dict[str, Any] = {
         "error": "rate_limit_exceeded",
@@ -113,8 +116,6 @@ def _quota_exceeded(
             time.time() + retry_after, tz=timezone.utc
         ).isoformat(),
     }
-    if model is not None:
-        detail["model"] = model
     return HTTPException(
         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
         headers={"Retry-After": str(retry_after)},
@@ -122,40 +123,29 @@ def _quota_exceeded(
     )
 
 
-async def _consume_window(
-    *, key: str, limit: int, scope: str, model: str | None = None
-) -> None:
+async def _consume_points(*, user_key: str, points: int, cost: int) -> None:
+    """帳號每分鐘點數：扣 ``cost``（千分之一點）；超過 ``points`` 點回 429 scope=account。"""
     redis = await get_redis()
-    allowed, rate_info = await check_rate_limit_by_key(
+    allowed, rate_info = await check_weighted_rate_limit_by_key(
         redis,
-        key=key,
-        limit=limit,
+        key=ai_points_rate_limit_key(user_key),
+        budget=points * AI_POINT_SCALE,
+        cost=cost,
         window_seconds=AI_QUOTA_WINDOW_SECONDS,
         scope=AI_PROXY_SCOPE,
     )
     if allowed:
         return
-    message = (
-        t(
-            "aiProxy.modelRateLimitExceeded",
-            model=model,
-            limit=rate_info["limit"],
-            window_seconds=AI_QUOTA_WINDOW_SECONDS,
-        )
-        if scope == "model"
-        else t(
-            "aiProxy.rateLimitExceeded",
-            limit=rate_info["limit"],
-            window_seconds=AI_QUOTA_WINDOW_SECONDS,
-        )
-    )
     raise _quota_exceeded(
-        scope=scope,
-        limit=rate_info["limit"],
-        current=rate_info["current"],
+        scope="account",
+        limit=points,
+        current=rate_info["current"] // AI_POINT_SCALE,
         retry_after=AI_QUOTA_WINDOW_SECONDS,
-        message=message,
-        model=model,
+        message=t(
+            "aiProxy.pointsExceeded",
+            limit=points,
+            window_seconds=AI_QUOTA_WINDOW_SECONDS,
+        ),
     )
 
 
@@ -259,11 +249,6 @@ async def _relay_generation(
     user, credential = user_and_credential
     quota = await _account_quota(user)
     user_key = str(user.id)
-    if not quota.exempt:
-        assert quota.rpm is not None
-        await _consume_window(
-            key=ai_account_rate_limit_key(user_key), limit=quota.rpm, scope="account"
-        )
 
     payload = await _json_payload(request)
     if isinstance(payload, JSONResponse):
@@ -288,13 +273,9 @@ async def _relay_generation(
                 error_type="invalid_request_error",
                 code="model_not_allowed",
             )
-        if model_limit is not None:
-            await _consume_window(
-                key=ai_model_rate_limit_key(user_key, model_name),
-                limit=model_limit,
-                scope="model",
-                model=model_name,
-            )
+        cost = ai_call_cost(model_limit)
+        if quota.rpm is not None and cost > 0:
+            await _consume_points(user_key=user_key, points=quota.rpm, cost=cost)
 
     try:
         release = relay_service.in_progress.acquire(user_key, quota.max_in_progress)
@@ -448,62 +429,71 @@ async def get_my_usage_stats(
 async def get_rate_limit_status(
     user_and_credential: AIAPIUserDep,
 ) -> RateLimitStatusResponse:
-    """帳號額度、各模型每人上限與同時進行數；查詢本身不消耗額度。"""
+    """帳號額度、各模型每人上限與同時進行數；查詢本身不消耗額度。
+
+    帳號的 ``limit_per_minute``、``current_usage``、``remaining`` 是點數（等於預設
+    N=20 模型的次數）；模型的 ``current``、``remaining`` 換算成該模型的次數。
+    """
     user, _credential = user_and_credential
     quota = await _account_quota(user)
     user_key = str(user.id)
     reset_at = datetime.fromtimestamp(
         time.time() + AI_QUOTA_WINDOW_SECONDS, tz=timezone.utc
     )
-    base: dict[str, Any] = {
-        "limit_per_minute": quota.rpm,
-        "source": quota.source,
-        "max_in_progress": quota.max_in_progress,
-        "in_progress": relay_service.in_progress.count(user_key),
-        "reset_at": reset_at,
-    }
-    limits = {} if quota.exempt else (await _model_limits() or {})
+    budget = None if quota.rpm is None else quota.rpm * AI_POINT_SCALE
+    used: int | None = 0
     redis = await get_redis()
-    if redis is None:
-        return RateLimitStatusResponse(
-            **base,
-            current_usage=0,
-            remaining=quota.rpm,
-            model_limits=[
-                ModelLimitStatus(model=model, limit=limit, current=0, remaining=limit)
-                for model, limit in sorted(limits.items())
-            ],
-            disabled=True,
-        )
-
-    current_usage = await peek_rate_limit_by_key(
-        redis,
-        key=ai_account_rate_limit_key(user_key),
-        window_seconds=AI_QUOTA_WINDOW_SECONDS,
-    )
-    model_limits: list[ModelLimitStatus] = []
-    unavailable = current_usage is None
-    for model, limit in sorted(limits.items()):
-        current = await peek_rate_limit_by_key(
+    if redis is not None:
+        used = await peek_weighted_rate_limit_by_key(
             redis,
-            key=ai_model_rate_limit_key(user_key, model),
+            key=ai_points_rate_limit_key(user_key),
             window_seconds=AI_QUOTA_WINDOW_SECONDS,
         )
-        unavailable = unavailable or current is None
-        current = current or 0
-        model_limits.append(
+    unavailable = used is None
+    used = used or 0
+    model_limits = (
+        [] if quota.exempt else _model_limit_statuses(await _model_limits(), budget, used)
+    )
+    return RateLimitStatusResponse(
+        limit_per_minute=quota.rpm,
+        source=quota.source,
+        max_in_progress=quota.max_in_progress,
+        in_progress=relay_service.in_progress.count(user_key),
+        reset_at=reset_at,
+        current_usage=used // AI_POINT_SCALE,
+        remaining=None if budget is None else max(0, budget - used) // AI_POINT_SCALE,
+        model_limits=model_limits,
+        disabled=redis is None,
+        error="rate_limit_status_unavailable" if unavailable else None,
+    )
+
+
+def _model_limit_statuses(
+    limits: dict[str, int | None] | None, budget: int | None, used: int
+) -> list[ModelLimitStatus]:
+    """LiteLLM 上線的模型（從沒讀到時沒有）加上 DB 有設定但不上線的，換算成次數。"""
+    names: dict[str, str] = {}
+    for alias in model_capacity.models():
+        names.setdefault(alias.lower(), alias)
+    for model in limits or {}:
+        names.setdefault(model, model)
+    statuses: list[ModelLimitStatus] = []
+    for model in sorted(names.values(), key=str.lower):
+        limit = resolve_ai_model_limit(model, limits)
+        if limit == 0:
+            statuses.append(ModelLimitStatus(model=model, limit=0, current=0, remaining=0))
+            continue
+        cost = ai_call_cost(limit)
+        statuses.append(
             ModelLimitStatus(
                 model=model,
                 limit=limit,
-                current=current,
-                remaining=max(0, limit - current),
+                current=used // cost if cost else 0,
+                remaining=(
+                    None
+                    if budget is None or not cost
+                    else max(0, budget - used) // cost
+                ),
             )
         )
-    current_usage = current_usage or 0
-    return RateLimitStatusResponse(
-        **base,
-        current_usage=current_usage,
-        remaining=None if quota.rpm is None else max(0, quota.rpm - current_usage),
-        model_limits=model_limits,
-        error="rate_limit_status_unavailable" if unavailable else None,
-    )
+    return statuses

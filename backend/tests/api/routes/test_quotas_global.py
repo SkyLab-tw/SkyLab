@@ -184,12 +184,11 @@ def test_get_and_put_ai_fields(
 @pytest.mark.parametrize(
     "payload",
     [
-        {"ai_rpm_student": 0},
+        {"ai_rpm_student": -1},
         {"ai_rpm_student": 1001},
-        {"ai_rpm_teacher": 0},
+        {"ai_rpm_teacher": -1},
         {"ai_rpm_teacher": 1001},
-        {"ai_max_in_progress": 0},
-        {"ai_max_in_progress": 51},
+        {"ai_max_in_progress": -1},
     ],
 )
 def test_put_rejects_ai_values_out_of_range(
@@ -198,3 +197,23 @@ def test_put_rejects_ai_values_out_of_range(
     response = api_client.put(BASE, json=payload)
 
     assert response.status_code == 422
+
+
+def test_put_accepts_unlimited_ai_values(
+    api_client: TestClient,
+    as_admin: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AI 額度 0 = 無限；同時進行數不再有 50 的上限。"""
+    seen: dict[str, Any] = {}
+
+    def _fake_update(session: Any, data: dict[str, Any]) -> QuotaConfig:
+        seen.update(data)
+        return _config(**data)
+
+    monkeypatch.setattr(quota_service, "update_global_quota", _fake_update)
+    payload = {"ai_rpm_student": 0, "ai_rpm_teacher": 0, "ai_max_in_progress": 0}
+    response = api_client.put(BASE, json=payload)
+    assert response.status_code == 200
+    assert seen == payload
+    assert api_client.put(BASE, json={"ai_max_in_progress": 200}).status_code == 200

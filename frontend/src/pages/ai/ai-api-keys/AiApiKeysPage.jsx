@@ -165,13 +165,13 @@ function ActivityCell({ row }) {
   );
 }
 
-/* 擁有者帳號生效的 AI 每分鐘總額度（同帳號所有金鑰共用）；null = 管理員不受限 */
+/* 擁有者帳號生效的 AI 每分鐘點數（同帳號所有金鑰共用）；null = 無限（管理員或設為無限） */
 function QuotaLine({ item }) {
   const { t } = useTranslation("ai");
   return (
     <div className={styles.foldedLine} title={t("AiApiKeysPage.quotaHint")}>
       {item.rate_limit == null
-        ? t("AiApiKeysPage.quotaUnlimitedAdmin")
+        ? t("AiApiKeysPage.quotaUnlimited")
         : t("AiApiKeysPage.quotaPerMinute", { value: item.rate_limit })}
     </div>
   );

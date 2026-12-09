@@ -117,7 +117,7 @@ def test_auth_model_and_quota_rejections_write_no_rows(
         client=client,
         db=db,
         superuser_token_headers=superuser_token_headers,
-        ai_rpm_override=2,  # 200、403 各用 1 個，第 3 個 429
+        ai_rpm_override=1,  # 200 用掉 1 點；下線的 403 不扣點，之後回 429
     )
     assert _chat(client, api_key, "node-model-a") == 200
     before = _total_rows(db)

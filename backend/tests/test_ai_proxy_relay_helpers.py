@@ -32,7 +32,12 @@ def _no_quota_settings_db(monkeypatch) -> None:
 
 
 def _student(user_id: str = "user-1", override: int | None = None) -> SimpleNamespace:
-    return SimpleNamespace(id=user_id, role="student", ai_rpm_override=override)
+    return SimpleNamespace(
+        id=user_id,
+        role="student",
+        ai_rpm_override=override,
+        ai_max_in_progress_override=None,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -126,18 +131,16 @@ async def test_ai_proxy_account_quota_is_keyed_by_user(monkeypatch) -> None:
         return True, {}
 
     monkeypatch.setattr(ai_proxy, "get_redis", fake_redis)
-    monkeypatch.setattr(ai_proxy, "check_rate_limit_by_key", fake_check)
+    monkeypatch.setattr(ai_proxy, "check_weighted_rate_limit_by_key", fake_check)
 
     quota = await ai_proxy._account_quota(_student(override=7))
-    await ai_proxy._consume_window(
-        key=ai_proxy.ai_account_rate_limit_key("user-1"),
-        limit=quota.rpm,
-        scope="account",
-    )
+    assert quota.rpm == 7
+    await ai_proxy._consume_points(user_key="user-1", points=quota.rpm, cost=1000)
 
     assert captured == {
-        "key": "ai-quota:user:user-1",
-        "limit": 7,
+        "key": "ai-quota:pts:user-1",
+        "budget": 7000,
+        "cost": 1000,
         "window_seconds": 60,
         "scope": "ai-proxy",
     }
@@ -153,10 +156,10 @@ async def test_rate_limit_status_reads_the_account_bucket(monkeypatch) -> None:
     async def fake_peek(_redis, *, key: str, window_seconds: int) -> int:
         captured["key"] = key
         captured["window_seconds"] = window_seconds
-        return 3
+        return 3500
 
     monkeypatch.setattr(ai_proxy, "get_redis", fake_redis)
-    monkeypatch.setattr(ai_proxy, "peek_rate_limit_by_key", fake_peek)
+    monkeypatch.setattr(ai_proxy, "peek_weighted_rate_limit_by_key", fake_peek)
 
     result = await ai_proxy.get_rate_limit_status(
         (
@@ -165,9 +168,10 @@ async def test_rate_limit_status_reads_the_account_bucket(monkeypatch) -> None:
         )
     )
 
-    assert captured == {"key": "ai-quota:user:user-1", "window_seconds": 60}
+    assert captured == {"key": "ai-quota:pts:user-1", "window_seconds": 60}
+    # 已用 3.5 點：顯示無條件捨去
     assert result.current_usage == 3
-    assert result.remaining == 4
+    assert result.remaining == 3
     assert result.source == "user_override"
     assert result.max_in_progress == 3
 

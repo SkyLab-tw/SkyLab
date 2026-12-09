@@ -206,9 +206,17 @@ async def test_offline_model_keeps_queued_and_running_requests(
         return httpx.Response(200, json=ok_body("fable-a"))
 
     student = SimpleNamespace(
-        id=uuid.uuid4(), role=UserRole.student, ai_rpm_override=None
+        id=uuid.uuid4(),
+        role=UserRole.student,
+        ai_rpm_override=None,
+        ai_max_in_progress_override=None,
     )
-    admin = SimpleNamespace(id=uuid.uuid4(), role=UserRole.admin, ai_rpm_override=None)
+    admin = SimpleNamespace(
+        id=uuid.uuid4(),
+        role=UserRole.admin,
+        ai_rpm_override=None,
+        ai_max_in_progress_override=None,
+    )
 
     async def send(user: Any, request_id: str) -> tuple[int, bytes]:
         req = asgi_request(model="fable-a", request_id=request_id)
@@ -342,6 +350,7 @@ def _snapshot(name: str) -> tuple[AIAPIUserSnapshot, AIAPICredentialSnapshot]:
             role=UserRole.student,
             is_active=True,
             ai_rpm_override=None,
+            ai_max_in_progress_override=None,
         ),
         AIAPICredentialSnapshot(
             id=uuid.uuid4(), user_id=user_id, request_id=uuid.uuid4(), expires_at=None

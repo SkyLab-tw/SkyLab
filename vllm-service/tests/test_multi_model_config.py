@@ -160,7 +160,7 @@ def test_litellm_generator_matches_models_and_uses_env_references(tmp_path: Path
 
 
 def test_litellm_generator_sets_parallel_limit_and_long_timeout(tmp_path: Path) -> None:
-    """本機模型的同時處理數預設為 max_num_seqs；遠端要明確設定；逾時長於 relay 的 1800 秒。"""
+    """本機模型的同時處理數預設為 max_num_seqs；遠端預設 16；rpm 預設 20；逾時長於 relay 的 1800 秒。"""
     models_path = tmp_path / "models.json"
     output_path = tmp_path / "config.yaml"
     models_path.write_text(
@@ -201,18 +201,30 @@ def test_litellm_generator_sets_parallel_limit_and_long_timeout(tmp_path: Path) 
     assert params["local-default"]["max_parallel_requests"] == 24
     assert params["local-override"]["max_parallel_requests"] == 12
     assert "max_parallel_requests" not in params["local-unset"]
-    assert "max_parallel_requests" not in params["remote"]
-    assert all(p["timeout"] == 1860 and p["rpm"] == 10 for p in params.values())
+    assert params["remote"]["max_parallel_requests"] == 16
+    assert params["local-override"]["rpm"] == 10
+    assert all(
+        p["timeout"] == 1860 and p["rpm"] == 20
+        for name, p in params.items()
+        if name != "local-override"
+    )
 
 
 def test_litellm_generator_omits_rpm_when_false(tmp_path: Path) -> None:
-    """rpm 填 false 代表不限制，不送給 LiteLLM；沒填仍預設 10。"""
+    """rpm 填 false 代表不限制：rpm、同時處理數都不送，model_info 加標記；沒填預設 20、不加標記。"""
     models_path = tmp_path / "models.json"
     output_path = tmp_path / "config.yaml"
     models_path.write_text(
         json.dumps(
             [
-                {"alias": "unlimited", "served_model_name": "a", "model_name": "a", "api_port": 8103, "litellm": {"rpm": False}},
+                {
+                    "alias": "unlimited",
+                    "served_model_name": "a",
+                    "model_name": "a",
+                    "api_port": 8103,
+                    "max_num_seqs": 24,
+                    "litellm": {"rpm": False},
+                },
                 {"alias": "default", "served_model_name": "b", "model_name": "b", "api_port": 8104},
             ]
         ),
@@ -224,12 +236,39 @@ def test_litellm_generator_omits_rpm_when_false(tmp_path: Path) -> None:
         [sys.executable, str(generator), "--models", str(models_path), "--template", str(template), "--output", str(output_path)],
         check=True,
     )
-    params = {
-        entry["model_name"]: entry["litellm_params"]
+    entries = {
+        entry["model_name"]: entry
         for entry in yaml.safe_load(output_path.read_text(encoding="utf-8"))["model_list"]
     }
-    assert "rpm" not in params["unlimited"]
-    assert params["default"]["rpm"] == 10
+    unlimited = entries["unlimited"]
+    assert "rpm" not in unlimited["litellm_params"]
+    assert "max_parallel_requests" not in unlimited["litellm_params"]
+    assert unlimited["model_info"]["campus_unlimited"] is True
+    assert entries["default"]["litellm_params"]["rpm"] == 20
+    assert "campus_unlimited" not in entries["default"]["model_info"]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        {"litellm": {"rpm": False, "max_parallel_requests": 8}},
+        {"model_info": {"campus_unlimited": True}},
+    ],
+)
+def test_litellm_generator_rejects_unlimited_misuse(tmp_path: Path, model: dict) -> None:
+    """不限制只能用 rpm: false 表示，且不可同時設定同時處理數。"""
+    models_path = tmp_path / "models.json"
+    models_path.write_text(
+        json.dumps([{"alias": "one", "served_model_name": "one", "model_name": "one", "api_port": 8103, **model}]),
+        encoding="utf-8",
+    )
+    generator = Path(__file__).resolve().parents[1] / "tools" / "generate_litellm_config.py"
+    result = subprocess.run(
+        [sys.executable, str(generator), "--models", str(models_path), "--output", str(tmp_path / "out.yaml")],
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "rpm: false" in result.stderr.decode("utf-8") or "rpm 為 false" in result.stderr.decode("utf-8")
 
 
 @pytest.mark.parametrize("rpm", [True, 0, "10"])

@@ -80,7 +80,7 @@ async def test_ai_proxy_quota_rejects_without_redis(
     with pytest.raises(AppError):
         await rate_limiter.check_rate_limit_by_key(
             None,
-            key=rate_limiter.ai_account_rate_limit_key("user-1"),
+            key=rate_limiter.ai_points_rate_limit_key("user-1"),
             limit=20,
             window_seconds=60,
             scope=rate_limiter.AI_PROXY_SCOPE,
