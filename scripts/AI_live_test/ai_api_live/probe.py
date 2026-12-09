@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -271,3 +271,91 @@ async def call_chat(
             )
     except httpx.HTTPError as exc:
         return Call(None, time.perf_counter() - started, exception=type(exc).__name__)
+
+
+@dataclass(frozen=True)
+class Chunk:
+    """收到的一段 raw bytes 與收到的時間（距請求送出的秒數）。"""
+
+    at: float
+    data: bytes
+
+
+@dataclass(frozen=True)
+class TimedResponse:
+    """逐段記錄時間的回應：headers 何時到、每段資料何時到。"""
+
+    status: int | None
+    headers_at: float | None
+    chunks: tuple[Chunk, ...]
+    finished_at: float
+    retry_after: int | None = None
+    exception: str | None = None
+    # 讀到想要的位置就主動斷線（keepalive.disconnect 用）
+    aborted: bool = False
+
+    @property
+    def raw(self) -> bytes:
+        return b"".join(chunk.data for chunk in self.chunks)
+
+
+async def timed_request(
+    client: httpx.AsyncClient,
+    proxy_url: str,
+    credential: Credential,
+    payload: Mapping[str, Any],
+    *,
+    stop_when: Callable[[bytes], bool] | None = None,
+) -> TimedResponse:
+    """用串流 API 讀 raw bytes（非串流請求也一樣），記錄 headers 與每段資料的時間。
+
+    ``stop_when`` 收到「目前為止的全部 bytes」，回傳 True 就立刻關閉連線。
+    """
+    started = time.perf_counter()
+    stream = bool(payload.get("stream"))
+    headers = {
+        "Accept": "text/event-stream" if stream else "application/json",
+        "Authorization": f"Bearer {credential.value}",
+        "Content-Type": "application/json",
+    }
+    chunks: list[Chunk] = []
+    headers_at: float | None = None
+    status: int | None = None
+    retry_after: int | None = None
+    aborted = False
+    try:
+        async with client.stream(
+            "POST",
+            f"{proxy_url}/chat/completions",
+            headers=headers,
+            content=json.dumps(payload).encode(),
+        ) as response:
+            headers_at = time.perf_counter() - started
+            status = response.status_code
+            retry_after = _retry_after(response)
+            seen = b""
+            async for data in response.aiter_raw():
+                if not data:
+                    continue
+                chunks.append(Chunk(time.perf_counter() - started, data))
+                seen += data
+                if stop_when is not None and stop_when(seen):
+                    aborted = True
+                    break
+    except httpx.HTTPError as exc:
+        return TimedResponse(
+            status,
+            headers_at,
+            tuple(chunks),
+            time.perf_counter() - started,
+            retry_after,
+            type(exc).__name__,
+        )
+    return TimedResponse(
+        status,
+        headers_at,
+        tuple(chunks),
+        time.perf_counter() - started,
+        retry_after,
+        aborted=aborted,
+    )

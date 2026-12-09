@@ -227,3 +227,171 @@ class FakeProxy:
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handler)
+
+
+def _sse(event: dict[str, Any]) -> bytes:
+    return b"data: " + json.dumps(event).encode() + b"\n\n"
+
+
+def token_event(text: str = "x") -> bytes:
+    return _sse({"choices": [{"delta": {"content": text}, "finish_reason": None}]})
+
+
+def finish_event(reason: str = "stop") -> bytes:
+    return _sse({"choices": [{"delta": {}, "finish_reason": reason}]})
+
+
+class Body(httpx.AsyncByteStream):
+    """非同步產生器的回應本文；用戶端關閉連線時（aclose）也關掉產生器。"""
+
+    def __init__(self, generator) -> None:
+        self._generator = generator
+
+    async def __aiter__(self):
+        async for chunk in self._generator:
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._generator.aclose()
+
+
+async def _once(data: bytes):
+    yield data
+
+
+class KeepaliveProxy(FakeProxy):
+    """長生成的假代理：用縮小後的時間送「延遲 headers＋保活」或「SSE 註解」。
+
+    ``scenario`` 決定 /chat/completions 的行為；max_tokens == 64 的請求視為校準。
+    """
+
+    def __init__(
+        self,
+        *,
+        scenario: str = "ok",
+        after: float = 0.3,
+        interval: float = 0.15,
+        total: float = 0.9,
+        calibration_tokens: int = 64,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.scenario = scenario
+        self.after = after
+        self.interval = interval
+        self.total = total
+        self.calibration_tokens = calibration_tokens
+
+    async def chat(
+        self, request: httpx.Request, account: FakeAccount
+    ) -> httpx.Response:
+        payload = json.loads(request.content)
+        account.in_progress += 1
+        self.generated += 1
+        if payload.get("max_tokens") == 64:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=Body(self._calibration(account)),
+            )
+        if payload.get("stream"):
+            return await self._stream(account)
+        return await self._nonstream(account)
+
+    def _release(self, account: FakeAccount) -> None:
+        if "leak_in_progress" not in self.bugs:
+            account.in_progress -= 1
+
+    async def _calibration(self, account: FakeAccount):
+        try:
+            for _ in range(self.calibration_tokens):
+                await asyncio.sleep(0.001)
+                yield token_event()
+            yield finish_event("length")
+            yield b"data: [DONE]\n\n"
+        finally:
+            self._release(account)
+
+    async def _nonstream(self, account: FakeAccount) -> httpx.Response:
+        body = json.dumps(
+            {"error": {"message": "boom"}}
+            if self.scenario == "error_body"
+            else {
+                "choices": [{"message": {"content": "x"}, "finish_reason": "length"}],
+                **(
+                    {}
+                    if self.scenario == "no_usage"
+                    else {"usage": {"completion_tokens": 100}}
+                ),
+            }
+        ).encode()
+        if self.scenario == "fast":
+            self._release(account)
+            return httpx.Response(200, stream=Body(_once(body)))
+        if self.scenario == "no_keepalive":
+            await asyncio.sleep(self.total)
+            self._release(account)
+            return httpx.Response(200, stream=Body(_once(body)))
+        await asyncio.sleep(self.after)
+
+        async def content():
+            try:
+                if self.scenario == "gap":
+                    yield b"\n"
+                    await asyncio.sleep(self.total + 0.5)
+                else:
+                    elapsed = self.after
+                    while elapsed + self.interval < self.total:
+                        await asyncio.sleep(self.interval)
+                        elapsed += self.interval
+                        yield b"\n"
+                    await asyncio.sleep(max(0.0, self.total - elapsed))
+                yield body
+            finally:
+                self._release(account)
+
+        return httpx.Response(200, stream=Body(content()))
+
+    async def _stream(self, account: FakeAccount) -> httpx.Response:
+        role = _sse({"choices": [{"delta": {"role": "assistant", "content": ""}}]})
+
+        async def content():
+            try:
+                if self.scenario == "fast":
+                    yield token_event()
+                    yield finish_event()
+                    yield b"data: [DONE]\n\n"
+                    return
+                waited = 0.0
+                late = self.after + self.interval
+                while waited < late:
+                    await asyncio.sleep(self.interval)
+                    waited += self.interval
+                    if self.scenario == "gap":
+                        await asyncio.sleep(self.total)
+                        break
+                    yield (
+                        role
+                        if self.scenario == "late_no_comment"
+                        else b": keep-alive\n\n"
+                    )
+                while True:
+                    yield token_event()
+                    await asyncio.sleep(0.02)
+                    waited += 0.02
+                    if self.scenario != "endless" and waited >= self.total:
+                        break
+                if self.scenario == "error_event":
+                    yield _sse({"error": {"message": "boom"}})
+                if self.scenario != "no_finish":
+                    yield finish_event()
+                if self.scenario != "no_done":
+                    yield b"data: [DONE]\n\n"
+            finally:
+                self._release(account)
+
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=Body(content()),
+        )
