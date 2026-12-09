@@ -287,7 +287,8 @@ def _deployment(model: dict[str, Any], public_name: str, mode: str) -> dict[str,
             # /v1, so the version prefix must be part of the generated base.
             "api_base": gateway_api_base(model, mode),
             "api_key": model.get("apikeys", f"os.environ/{model['api_key_env']}"),
-            # 比 Campus relay 的生成時限（1800 秒）長，避免 LiteLLM 先斷。
+            # 比 Campus relay 的生成時限（1800 秒）長，避免 LiteLLM 先斷；
+            # 與 config.template.yaml 的兩處 timeout 同值，原因見該檔註解。
             "timeout": 1860,
             **model["litellm"],
         },
