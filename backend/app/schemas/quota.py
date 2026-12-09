@@ -55,16 +55,17 @@ class GlobalQuotaUpdate(BaseModel):
     max_memory_mb: int | None = Field(default=None, ge=0, le=1048576)
     max_disk_gb: int | None = Field(default=None, ge=0, le=65536)
     max_instances: int | None = Field(default=None, ge=0, le=100)
-    ai_rpm_student: int | None = Field(default=None, ge=1, le=1000)
-    ai_rpm_teacher: int | None = Field(default=None, ge=1, le=1000)
-    ai_max_in_progress: int | None = Field(default=None, ge=1, le=50)
+    # AI 額度 0 = 無限（與其他配額欄位相同）
+    ai_rpm_student: int | None = Field(default=None, ge=0, le=1000)
+    ai_rpm_teacher: int | None = Field(default=None, ge=0, le=1000)
+    ai_max_in_progress: int | None = Field(default=None, ge=0)
 
 
 class AIModelLimitUpdate(BaseModel):
-    """一個模型的每人每分鐘上限；0 = 對非管理員下線。"""
+    """一個模型的每人每分鐘次數；null = 不限（不扣點），0 = 對非管理員下線。"""
 
     model: str = Field(min_length=1, max_length=100, pattern=r"^\S+$")
-    user_rpm: int = Field(ge=0, le=1000)
+    user_rpm: int | None = Field(ge=0, le=1000)
 
 
 class AIModelLimitPublic(BaseModel):

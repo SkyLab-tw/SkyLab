@@ -273,10 +273,49 @@ def test_user_ai_rpm_override_set_clear_and_validate(
     db.expire_all()
     assert db.get(User, user.id).ai_rpm_override is None
 
-    for value in (0, 1001):
+    for value in (-1, 1001):
         assert (
             client.patch(
                 url, headers=superuser_token_headers, json={"ai_rpm_override": value}
             ).status_code
             == 422
         )
+    # 0 = 無限
+    unlimited = client.patch(
+        url, headers=superuser_token_headers, json={"ai_rpm_override": 0}
+    )
+    assert unlimited.status_code == 200
+    assert unlimited.json()["ai_rpm_override"] == 0
+
+
+def test_user_ai_max_in_progress_override_set_clear_and_validate(
+    client: TestClient, superuser_token_headers: dict[str, str], db: Session
+) -> None:
+    user = create_random_user(db)
+    url = f"{USERS}/{user.id}"
+    assert client.get(url, headers=superuser_token_headers).json()[
+        "ai_max_in_progress_override"
+    ] is None
+    for value in (10, 0):
+        response = client.patch(
+            url, headers=superuser_token_headers, json={"ai_max_in_progress_override": value}
+        )
+        assert response.status_code == 200
+        assert response.json()["ai_max_in_progress_override"] == value
+    db.expire_all()
+    latest = db.exec(
+        select(AuditLog).order_by(AuditLog.created_at.desc())  # type: ignore[attr-defined]
+    ).first()
+    assert latest is not None and "ai_max_in_progress_override=10->0" in latest.details
+
+    cleared = client.patch(
+        url, headers=superuser_token_headers, json={"ai_max_in_progress_override": None}
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["ai_max_in_progress_override"] is None
+    assert (
+        client.patch(
+            url, headers=superuser_token_headers, json={"ai_max_in_progress_override": -1}
+        ).status_code
+        == 422
+    )

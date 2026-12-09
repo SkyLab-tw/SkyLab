@@ -1,4 +1,4 @@
-"""AI 帳號額度遷移：在真實 Postgres 上從前一版升級，且不能降版。"""
+"""AI 帳號額度遷移：在真實 Postgres 上從前一版升級；aiq01／02 不能降版，aiq03 可降版。"""
 
 from __future__ import annotations
 
@@ -17,7 +17,8 @@ from app.core.db import engine
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 BEFORE = "cpathrm01_drop_learning_paths"
-NEW_REVISIONS = ("aiq01_ai_quota", "aiq02_drop_ai_rate_limit")
+IRREVERSIBLE_REVISIONS = ("aiq01_ai_quota", "aiq02_drop_ai_rate_limit")
+UNLIMITED_REVISION = "aiq03_ai_unlimited_quota"
 
 
 @pytest.fixture
@@ -142,9 +143,17 @@ def test_upgrade_from_previous_head_and_refuse_downgrade(
             "updated_at",
             "updated_by",
         }
+        assert (
+            connection.execute(
+                sa.text('SELECT ai_max_in_progress_override FROM "user" WHERE id = :id'),
+                {"id": user_id},
+            ).scalar_one()
+            is None
+        )
         head = _current(connection)
+    assert head == UNLIMITED_REVISION
 
-    for revision in NEW_REVISIONS:
+    for revision in IRREVERSIBLE_REVISIONS:
         # 逐一把每個新版本當成目前版本，確認它自己就拒絕降版
         assert _alembic(database, "stamp", revision).returncode == 0
         refused = _alembic(database, "downgrade", "-1")
@@ -153,3 +162,89 @@ def test_upgrade_from_previous_head_and_refuse_downgrade(
         with scratch_engine.connect() as connection:
             assert _current(connection) == revision
     assert _alembic(database, "stamp", head).returncode == 0
+
+
+def _user_columns(connection: sa.Connection) -> set[str]:
+    return {c["name"] for c in sa.inspect(connection).get_columns("user")}
+
+
+def test_aiq03_stores_unlimited_values_and_downgrades_back(
+    scratch_engine: sa.Engine,
+) -> None:
+    database = scratch_engine.url.database
+    assert database is not None
+    assert _alembic(database, "upgrade", BEFORE).returncode == 0
+    with scratch_engine.begin() as connection:
+        user_id = _seed_before(connection)
+    assert _alembic(database, "upgrade", "aiq02_drop_ai_rate_limit").returncode == 0
+    with scratch_engine.begin() as connection:
+        connection.execute(
+            sa.text(
+                "INSERT INTO ai_model_limits (model, user_rpm, updated_at) VALUES "
+                "('kept', 7, now()), ('offline', 0, now())"
+            )
+        )
+    upgraded = _alembic(database, "upgrade", UNLIMITED_REVISION)
+    assert upgraded.returncode == 0, upgraded.stderr
+
+    with scratch_engine.begin() as connection:
+        # 既有列不變；可以存 NULL（不限）與帳號層 0（無限）、新欄位
+        assert dict(
+            connection.execute(sa.text("SELECT model, user_rpm FROM ai_model_limits")).all()
+        ) == {"kept": 7, "offline": 0}
+        connection.execute(
+            sa.text(
+                "INSERT INTO ai_model_limits (model, user_rpm, updated_at) "
+                "VALUES ('free', NULL, now())"
+            )
+        )
+        connection.execute(
+            sa.text(
+                "UPDATE quota_config SET ai_rpm_student = 0, ai_rpm_teacher = 0, "
+                "ai_max_in_progress = 0 WHERE id = 1"
+            )
+        )
+        connection.execute(
+            sa.text(
+                'UPDATE "user" SET ai_rpm_override = 0, ai_max_in_progress_override = 0 '
+                "WHERE id = :id"
+            ),
+            {"id": user_id},
+        )
+
+    downgraded = _alembic(database, "downgrade", "aiq02_drop_ai_rate_limit")
+    assert downgraded.returncode == 0, downgraded.stderr
+    with scratch_engine.connect() as connection:
+        assert _current(connection) == "aiq02_drop_ai_rate_limit"
+        assert dict(
+            connection.execute(sa.text("SELECT model, user_rpm FROM ai_model_limits")).all()
+        ) == {"kept": 7, "offline": 0}
+        user_rpm = next(
+            c
+            for c in sa.inspect(connection).get_columns("ai_model_limits")
+            if c["name"] == "user_rpm"
+        )
+        assert user_rpm["nullable"] is False
+        assert connection.execute(
+            sa.text(
+                "SELECT ai_rpm_student, ai_rpm_teacher, ai_max_in_progress "
+                "FROM quota_config WHERE id = 1"
+            )
+        ).one() == (1000, 1000, 50)
+        assert (
+            connection.execute(
+                sa.text('SELECT ai_rpm_override FROM "user" WHERE id = :id'),
+                {"id": user_id},
+            ).scalar_one()
+            == 1000
+        )
+        assert "ai_max_in_progress_override" not in _user_columns(connection)
+
+    again = _alembic(database, "upgrade", "head")
+    assert again.returncode == 0, again.stderr
+    with scratch_engine.connect() as connection:
+        assert _current(connection) == UNLIMITED_REVISION
+        assert "ai_max_in_progress_override" in _user_columns(connection)
+    refused = _alembic(database, "downgrade", "aiq01_ai_quota")
+    assert refused.returncode != 0
+    assert "NotImplementedError" in refused.stderr
