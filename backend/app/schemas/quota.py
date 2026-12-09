@@ -33,12 +33,18 @@ class ResourceQuotaPublic(BaseModel):
 
 
 class GlobalQuotaPublic(BaseModel):
-    """全域預設配額（未設定個人覆寫者套用）。"""
+    """全域預設配額（未設定個人覆寫者套用）。
+
+    ai_* 是 AI API 依角色的每分鐘額度與同時進行數；管理員不受限，不在這裡。
+    """
 
     max_cpu_cores: int
     max_memory_mb: int
     max_disk_gb: int
     max_instances: int
+    ai_rpm_student: int
+    ai_rpm_teacher: int
+    ai_max_in_progress: int
     updated_at: datetime
 
 
@@ -49,6 +55,30 @@ class GlobalQuotaUpdate(BaseModel):
     max_memory_mb: int | None = Field(default=None, ge=0, le=1048576)
     max_disk_gb: int | None = Field(default=None, ge=0, le=65536)
     max_instances: int | None = Field(default=None, ge=0, le=100)
+    ai_rpm_student: int | None = Field(default=None, ge=1, le=1000)
+    ai_rpm_teacher: int | None = Field(default=None, ge=1, le=1000)
+    ai_max_in_progress: int | None = Field(default=None, ge=1, le=50)
+
+
+class AIModelLimitUpdate(BaseModel):
+    """一個模型的每人每分鐘上限；0 = 對非管理員下線。"""
+
+    model: str = Field(min_length=1, max_length=100, pattern=r"^\S+$")
+    user_rpm: int = Field(ge=0, le=1000)
+
+
+class AIModelLimitPublic(BaseModel):
+    """設定頁的一列：LiteLLM 的模型清單合併 DB 設定。
+
+    user_rpm 為 None = 沒有設定（只受帳號總額度限制）；capacity_rpm 是
+    models.json 的 litellm.rpm（LiteLLM 沒設或讀不到時為 None）；
+    online = LiteLLM 目前有這個模型。
+    """
+
+    model: str
+    user_rpm: int | None = None
+    capacity_rpm: int | None = None
+    online: bool
 
 
 class EffectiveQuotaPublic(BaseModel):

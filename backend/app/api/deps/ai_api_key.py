@@ -4,18 +4,16 @@ AI API Key 认证依赖
 
 import logging
 import secrets
-from datetime import timedelta
 from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException, status
-from sqlmodel import Session, col, or_, select
+from sqlmodel import Session, col, select
 
 from app.api.ai_capacity import run_ai_db
 from app.api.deps.database import SessionDep
 from app.core.db import end_read_transaction, engine
 from app.core.i18n import t
 from app.core.security import decrypt_value
-from app.features.ai.config import settings as ai_api_settings
 from app.models import (
     API_KEY_PREFIX_LENGTH,
     LEGACY_API_KEY_PREFIX_LENGTH,
@@ -23,8 +21,37 @@ from app.models import (
     User,
     get_datetime_utc,
 )
+from app.services.llm_gateway.auth_cache import (
+    AIAPICredentialSnapshot,
+    AIAPIUserSnapshot,
+    AuthResult,
+    ai_auth_cache,
+    snapshot_identity,
+)
 
 logger = logging.getLogger(__name__)
+
+
+class AIAPIKeyRejected(HTTPException):
+    """認證失敗（401）；``reason`` 是 ``ai_api_key.*`` 的訊息代碼，供快取記住原因。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=t(f"ai_api_key.{reason}"),
+        )
+        self.reason = reason
+
+
+def _bearer_api_key(authorization: str) -> str:
+    if not authorization.startswith("Bearer "):
+        raise AIAPIKeyRejected("invalid_auth_format")
+    # removeprefix 只切掉開頭那一個 "Bearer "；replace 會把金鑰內部同樣的
+    # 字串也一併刪掉，讓合法金鑰驗不過
+    api_key = authorization.removeprefix("Bearer ").strip()
+    if not api_key:
+        raise AIAPIKeyRejected("api_key_required")
+    return api_key
 
 
 def get_current_user_by_ai_api_key(
@@ -41,21 +68,7 @@ def get_current_user_by_ai_api_key(
         HTTPException: 401 如果认证失败
     """
     # 1. 提取 token
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=t("ai_api_key.invalid_auth_format"),
-        )
-
-    # removeprefix 只切掉開頭那一個 "Bearer "；replace 會把金鑰內部同樣的
-    # 字串也一併刪掉，讓合法金鑰驗不過
-    api_key = authorization.removeprefix("Bearer ").strip()
-
-    if not api_key:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=t("ai_api_key.api_key_required"),
-        )
+    api_key = _bearer_api_key(authorization)
 
     # 2. 用 prefix 縮小查詢範圍。新金鑰存 16 字元前綴，2026-09 之前核發的只有
     #    8 字元，兩種長度都要查，舊金鑰才不會在換算法後突然驗不過。
@@ -87,53 +100,19 @@ def get_current_user_by_ai_api_key(
             break
 
     if not credential:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=t("ai_api_key.invalid_or_revoked"),
-        )
+        raise AIAPIKeyRejected("invalid_or_revoked")
 
     # 4. 检查过期
     if credential.expires_at and credential.expires_at < get_datetime_utc():
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=t("ai_api_key.api_key_expired"),
-        )
+        raise AIAPIKeyRejected("api_key_expired")
 
     # 5. 获取用户并检查状态
     user = session.get(User, credential.user_id)
     if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=t("ai_api_key.user_not_found"),
-        )
+        raise AIAPIKeyRejected("user_not_found")
 
     if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=t("ai_api_key.user_inactive"),
-        )
-
-    # 輪替不改變核准額度。涵蓋部署前仍可能有 bucket 的 sibling，包括已撤銷
-    # 舊 key；TTL 是窗口兩倍，不讓已過期的歷史列無限增加 DB／Lua 工作量。
-    # 正式的 AIAPICredential 一定有 request_id；對仍使用舊 credential 物件的
-    # adapter 保持認證流程可用。
-    request_id = getattr(credential, "request_id", None)
-    if request_id is not None:
-        legacy_cutoff = get_datetime_utc() - timedelta(
-            seconds=ai_api_settings.ai_api_rate_limit_window_seconds * 2
-        )
-        legacy_ids = session.exec(
-            select(AIAPICredential.id).where(
-                AIAPICredential.request_id == request_id,
-                or_(
-                    col(AIAPICredential.revoked_at).is_(None),
-                    col(AIAPICredential.revoked_at) >= legacy_cutoff,
-                ),
-            )
-        ).all()
-        credential._rate_limit_legacy_ids = tuple(str(item) for item in legacy_ids)
-    else:
-        credential._rate_limit_legacy_ids = ()
+        raise AIAPIKeyRejected("user_inactive")
 
     # 認證只需要讀取資料；不要讓這個 transaction 跟著後續 Redis、
     # LiteLLM／vLLM I/O 一直持有 DB connection。
@@ -141,21 +120,35 @@ def get_current_user_by_ai_api_key(
     return user, credential
 
 
-# 类型标注（用于依赖注入）
-def _authenticate(authorization: str) -> tuple[User, AIAPICredential]:
+def _authenticate(authorization: str) -> AuthResult:
+    """查 DB 認證；成功回傳快照，失敗回傳原因代碼（由快取決定是否記住）。"""
     with Session(engine) as session:
-        return get_current_user_by_ai_api_key(
-            session=session, authorization=authorization
-        )
+        try:
+            user, credential = get_current_user_by_ai_api_key(
+                session=session, authorization=authorization
+            )
+        except AIAPIKeyRejected as exc:
+            return exc.reason
+        return snapshot_identity(user, credential)
 
 
 async def authenticate_ai_api_key(
     authorization: str = Header(..., description="Bearer ccai_xxx"),
-) -> tuple[User, AIAPICredential]:
-    return await run_ai_db(_authenticate, authorization)
+) -> tuple[AIAPIUserSnapshot, AIAPICredentialSnapshot]:
+    api_key = _bearer_api_key(authorization)
+    result = await ai_auth_cache.get(
+        api_key, lambda: run_ai_db(_authenticate, authorization)
+    )
+    if isinstance(result, str):
+        raise AIAPIKeyRejected(result)
+    return result
 
 
-AIAPIUserDep = Annotated[tuple[User, AIAPICredential], Depends(authenticate_ai_api_key)]
+# 类型标注（用于依赖注入）
+AIAPIUserDep = Annotated[
+    tuple[AIAPIUserSnapshot, AIAPICredentialSnapshot],
+    Depends(authenticate_ai_api_key),
+]
 
 
 __all__ = ["get_current_user_by_ai_api_key", "AIAPIUserDep"]

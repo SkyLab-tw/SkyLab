@@ -1,0 +1,476 @@
+"""AI API 帳號額度、模型每人上限、模型下線與同時進行數（不需 DB／Redis／模型）。
+
+視窗計數以記憶體假實作取代 Redis Lua（Lua 本身在 test_redis_rate_limiter 驗證）；
+relay 以假實作取代，結束時歸還名額，等同真實 RelayObservation.finish()。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse, Response
+
+from app.api.routes import ai_proxy
+from app.core import metrics
+from app.core.config import settings as core_settings
+from app.features.ai.config import AIAPIEnvSettings
+from app.models.user import UserRole
+from app.services.llm_gateway import relay_service
+from app.services.resource import quota_service
+from app.services.resource.quota_policy import AIQuotaConfig
+
+
+@pytest.fixture(scope="session")
+def _seed_first_superuser() -> None:
+    """Pure unit tests; no external database is required."""
+
+
+class Settings:
+    """可在測試中途改值的額度設定（等同管理員修改後快取已重新載入）。"""
+
+    def __init__(self) -> None:
+        self.config: AIQuotaConfig | None = None
+        self.model_limits: dict[str, int] | None = None
+
+
+class Windows:
+    """60 秒視窗的記憶體版本：測試在同一分鐘內完成，不需模擬過期。"""
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+
+    async def check(
+        self,
+        _redis: object,
+        *,
+        key: str,
+        limit: int,
+        window_seconds: int,
+        scope: str,
+    ) -> tuple[bool, dict[str, Any]]:
+        assert scope == "ai-proxy"
+        current = self.counts.get(key, 0)
+        if current >= limit:
+            allowed = False
+        else:
+            current += 1
+            self.counts[key] = current
+            allowed = True
+        return allowed, {
+            "limit": limit,
+            "current": current,
+            "remaining": max(0, limit - current),
+            "reset_at": datetime.now(timezone.utc),
+            "window_seconds": window_seconds,
+        }
+
+    async def peek(self, _redis: object, *, key: str, window_seconds: int) -> int:
+        del window_seconds
+        return self.counts.get(key, 0)
+
+
+class Relay:
+    """假 relay：可用 gate 讓請求停在處理中；結束時歸還同時進行數名額。"""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.gate: asyncio.Event | None = None
+
+    async def __call__(self, **kwargs: Any) -> Response:
+        self.calls.append(kwargs["model_name"])
+        try:
+            if self.gate is not None:
+                await self.gate.wait()
+            return Response(status_code=200)
+        finally:
+            kwargs["release_in_progress"]()
+
+
+@pytest.fixture
+def quota_env(monkeypatch: pytest.MonkeyPatch):
+    state = Settings()
+    windows = Windows()
+    relay = Relay()
+
+    async def config(_runner: Any) -> AIQuotaConfig | None:
+        return state.config
+
+    async def limits(_runner: Any) -> dict[str, int] | None:
+        return state.model_limits
+
+    async def get_redis() -> object:
+        return object()
+
+    monkeypatch.setattr(quota_service.ai_quota_config_cache, "get", config)
+    monkeypatch.setattr(quota_service.ai_model_limits_cache, "get", limits)
+    monkeypatch.setattr(ai_proxy, "get_redis", get_redis)
+    monkeypatch.setattr(ai_proxy, "check_rate_limit_by_key", windows.check)
+    monkeypatch.setattr(ai_proxy, "peek_rate_limit_by_key", windows.peek)
+    monkeypatch.setattr(relay_service, "relay_generation", relay)
+    monkeypatch.setattr(relay_service, "in_progress", relay_service.InProgressCounter())
+    return SimpleNamespace(state=state, windows=windows, relay=relay)
+
+
+async def _settle(predicate: Any) -> None:
+    for _ in range(100):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    assert predicate()
+
+
+def _user(role: UserRole = UserRole.student, override: int | None = None) -> Any:
+    return SimpleNamespace(
+        id=uuid.uuid4(), role=role, ai_rpm_override=override, is_superuser=False
+    )
+
+
+def _key() -> Any:
+    return SimpleNamespace(id=uuid.uuid4(), request_id=uuid.uuid4())
+
+
+def _request(model: str) -> Request:
+    body = json.dumps({"model": model, "messages": []}).encode()
+    sent = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/v1/ai-proxy/chat/completions",
+        "headers": [(b"content-type", b"application/json")],
+        "query_string": b"",
+    }
+    return Request(scope, receive)
+
+
+async def _send(user: Any, key: Any, model: str = "gemma") -> int | dict[str, Any]:
+    """回傳 200／403 狀態碼；429 回傳 detail 方便檢查 scope。"""
+    try:
+        response = await ai_proxy._relay_generation(
+            endpoint="chat/completions",
+            request=_request(model),
+            user_and_credential=(user, key),
+        )
+    except HTTPException as exc:
+        assert exc.status_code == 429
+        assert exc.headers is not None and "Retry-After" in exc.headers
+        return exc.detail
+    if isinstance(response, JSONResponse) and response.status_code == 403:
+        assert json.loads(response.body)["error"]["code"] == "model_not_allowed"
+    return response.status_code
+
+
+# ─── A2：.env 舊變數不生效 ────────────────────────────────────────────────────
+
+
+async def test_legacy_rate_limit_env_is_ignored(
+    quota_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AI_API_RATE_LIMIT_PER_MINUTE", "5")
+    monkeypatch.setenv("AI_API_RATE_LIMIT_WINDOW_SECONDS", "10")
+    loaded = AIAPIEnvSettings()
+    assert not hasattr(loaded, "ai_api_rate_limit_per_minute")
+    assert not hasattr(loaded, "ai_api_rate_limit_window_seconds")
+
+    quota = await ai_proxy._account_quota(_user())
+    assert (quota.source, quota.rpm) == ("role_default", 20)
+
+
+# ─── A8：帳號總額度 ───────────────────────────────────────────────────────────
+
+
+async def test_student_quota_is_shared_by_every_key_of_the_account(
+    quota_env: Any,
+) -> None:
+    student, other = _user(), _user()
+    key_a, key_b = _key(), _key()
+
+    results = [await _send(student, key_a if i % 2 else key_b) for i in range(20)]
+    assert results == [200] * 20
+    rejected = await _send(student, key_a)
+    assert isinstance(rejected, dict)
+    assert (rejected["scope"], rejected["limit"]) == ("account", 20)
+    assert await _send(other, _key()) == 200
+
+
+async def test_teacher_quota_and_admin_exemption(quota_env: Any) -> None:
+    teacher = _user(UserRole.teacher)
+    assert [await _send(teacher, _key()) for _ in range(50)] == [200] * 50
+    rejected = await _send(teacher, _key())
+    assert isinstance(rejected, dict) and rejected["scope"] == "account"
+
+    admin = _user(UserRole.admin)
+    assert [await _send(admin, _key()) for _ in range(200)] == [200] * 200
+    assert not any(
+        key.startswith(f"ai-quota:user:{admin.id}") for key in quota_env.windows.counts
+    )
+
+
+async def test_rotating_a_key_does_not_reset_the_account_quota(quota_env: Any) -> None:
+    student = _user()
+    old_key = _key()
+    assert [await _send(student, old_key) for _ in range(15)] == [200] * 15
+    rotated = SimpleNamespace(id=uuid.uuid4(), request_id=old_key.request_id)
+    assert [await _send(student, rotated) for _ in range(5)] == [200] * 5
+    rejected = await _send(student, rotated)
+    assert isinstance(rejected, dict) and rejected["scope"] == "account"
+
+
+async def test_role_defaults_follow_the_global_settings(quota_env: Any) -> None:
+    quota_env.state.config = AIQuotaConfig(
+        ai_rpm_student=2, ai_rpm_teacher=3, ai_max_in_progress=3
+    )
+    student = _user()
+    assert [await _send(student, _key()) for _ in range(2)] == [200, 200]
+    assert isinstance(await _send(student, _key()), dict)
+    overridden = _user(override=4)
+    assert [await _send(overridden, _key()) for _ in range(4)] == [200] * 4
+    assert isinstance(await _send(overridden, _key()), dict)
+
+
+# ─── A9：模型每人上限 ─────────────────────────────────────────────────────────
+
+
+async def test_model_limit_is_per_model_and_per_user(quota_env: Any) -> None:
+    quota_env.state.model_limits = {"fable-a": 3, "fable-b": 3}
+    student = _user()
+
+    assert [await _send(student, _key(), "fable-a") for _ in range(3)] == [200] * 3
+    rejected = await _send(student, _key(), "FABLE-A")
+    assert isinstance(rejected, dict)
+    assert (rejected["scope"], rejected["model"], rejected["limit"]) == (
+        "model",
+        "FABLE-A",
+        3,
+    )
+    assert await _send(student, _key(), "fable-b") == 200
+    assert await _send(student, _key(), "gemma") == 200
+    assert await _send(_user(), _key(), "fable-a") == 200
+
+
+async def test_model_limit_applies_even_with_a_personal_override(
+    quota_env: Any,
+) -> None:
+    quota_env.state.model_limits = {"fable-a": 3}
+    student = _user(override=120)
+    assert [await _send(student, _key(), "fable-a") for _ in range(3)] == [200] * 3
+    rejected = await _send(student, _key(), "fable-a")
+    assert isinstance(rejected, dict) and rejected["scope"] == "model"
+
+    admin = _user(UserRole.admin)
+    assert [await _send(admin, _key(), "fable-a") for _ in range(10)] == [200] * 10
+
+
+# ─── A10：模型下線（設 0） ────────────────────────────────────────────────────
+
+
+async def test_offline_model_rejects_new_requests_but_not_accepted_ones(
+    quota_env: Any,
+) -> None:
+    quota_env.state.model_limits = {"fable-a": 3}
+    student, teacher, admin = _user(), _user(UserRole.teacher), _user(UserRole.admin)
+    quota_env.relay.gate = asyncio.Event()
+    accepted = asyncio.create_task(_send(student, _key(), "fable-a"))
+    await _settle(lambda: quota_env.relay.calls == ["fable-a"])
+
+    quota_env.state.model_limits = {"fable-a": 0}
+    quota_env.relay.gate.set()
+    assert await accepted == 200
+
+    model_key = f"ai-quota:user:{student.id}:model:fable-a"
+    used = quota_env.windows.counts[model_key]
+    assert await _send(student, _key(), "fable-a") == 403
+    assert await _send(teacher, _key(), "Fable-A") == 403
+    assert quota_env.windows.counts[model_key] == used
+    assert f"ai-quota:user:{teacher.id}:model:fable-a" not in quota_env.windows.counts
+    assert await _send(admin, _key(), "fable-a") == 200
+
+    quota_env.state.model_limits = {"fable-a": 3}
+    assert await _send(student, _key(), "fable-a") == 200
+
+
+async def test_lowering_a_model_limit_keeps_accepted_requests(quota_env: Any) -> None:
+    quota_env.state.model_limits = {"fable-a": 5}
+    student = _user()
+    quota_env.relay.gate = asyncio.Event()
+    accepted = [
+        asyncio.create_task(_send(student, _key(), "fable-a")) for _ in range(3)
+    ]
+    await _settle(lambda: len(quota_env.relay.calls) == 3)
+    quota_env.state.model_limits = {"fable-a": 2}
+    quota_env.relay.gate.set()
+    assert await asyncio.gather(*accepted) == [200, 200, 200]
+    rejected = await _send(student, _key(), "fable-a")
+    assert isinstance(rejected, dict) and rejected["scope"] == "model"
+
+
+# ─── A11：同時進行數 ──────────────────────────────────────────────────────────
+
+
+async def test_in_progress_cap_per_account(quota_env: Any) -> None:
+    student = _user()
+    quota_env.relay.gate = asyncio.Event()
+    running = [asyncio.create_task(_send(student, _key())) for _ in range(3)]
+    await _settle(lambda: len(quota_env.relay.calls) == 3)
+    rejected = await _send(student, _key())
+    assert isinstance(rejected, dict)
+    assert (rejected["scope"], rejected["limit"], rejected["current"]) == (
+        "in_progress",
+        3,
+        3,
+    )
+
+    quota_env.relay.gate.set()
+    assert await asyncio.gather(*running) == [200, 200, 200]
+    assert relay_service.in_progress.count(str(student.id)) == 0
+    quota_env.relay.gate = None
+    assert await _send(student, _key()) == 200
+
+
+async def test_in_progress_cap_follows_global_setting_and_skips_admin(
+    quota_env: Any,
+) -> None:
+    quota_env.state.config = AIQuotaConfig(
+        ai_rpm_student=20, ai_rpm_teacher=50, ai_max_in_progress=5
+    )
+    student, admin = _user(), _user(UserRole.admin)
+    quota_env.relay.gate = asyncio.Event()
+    running = [asyncio.create_task(_send(student, _key())) for _ in range(5)]
+    running += [asyncio.create_task(_send(admin, _key())) for _ in range(10)]
+    await _settle(lambda: len(quota_env.relay.calls) == 15)
+    assert relay_service.in_progress.count(str(student.id)) == 5
+    assert relay_service.in_progress.count(str(admin.id)) == 10
+    rejected = await _send(student, _key())
+    assert isinstance(rejected, dict) and rejected["scope"] == "in_progress"
+    quota_env.relay.gate.set()
+    assert await asyncio.gather(*running) == [200] * 15
+
+
+async def test_in_progress_slot_is_returned_when_relay_fails_early(
+    quota_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken(**_kwargs: Any) -> Response:
+        raise RuntimeError("relay setup failed")
+
+    monkeypatch.setattr(relay_service, "relay_generation", broken)
+    student = _user()
+    with pytest.raises(RuntimeError):
+        await _send(student, _key())
+    assert relay_service.in_progress.count(str(student.id)) == 0
+
+
+# ─── A13：status ─────────────────────────────────────────────────────────────
+
+
+async def test_status_matches_usage_and_does_not_consume_quota(
+    quota_env: Any,
+) -> None:
+    quota_env.state.model_limits = {"fable-a": 3, "gemma": 0}
+    student = _user()
+    key_a, key_b = _key(), _key()
+    await _send(student, key_a, "fable-a")
+    await _send(student, key_b, "fable-a")
+    await _send(student, key_a, "other")
+
+    first = await ai_proxy.get_rate_limit_status(user_and_credential=(student, key_a))
+    second = await ai_proxy.get_rate_limit_status(user_and_credential=(student, key_b))
+    assert first.model_dump(exclude={"reset_at"}) == second.model_dump(
+        exclude={"reset_at"}
+    )
+    assert (first.limit_per_minute, first.current_usage, first.remaining) == (20, 3, 17)
+    assert first.source == "role_default"
+    assert (first.max_in_progress, first.in_progress) == (3, 0)
+    by_model = {item.model: item for item in first.model_limits}
+    assert (by_model["fable-a"].current, by_model["fable-a"].remaining) == (2, 1)
+    assert (by_model["gemma"].limit, by_model["gemma"].remaining) == (0, 0)
+    assert quota_env.windows.counts[f"ai-quota:user:{student.id}"] == 3
+
+
+async def test_status_for_admin_has_no_limit(quota_env: Any) -> None:
+    quota_env.state.model_limits = {"fable-a": 3}
+    status = await ai_proxy.get_rate_limit_status(
+        user_and_credential=(_user(UserRole.admin), _key())
+    )
+    assert (status.limit_per_minute, status.remaining, status.source) == (
+        None,
+        None,
+        "admin",
+    )
+    assert status.max_in_progress is None
+    assert status.model_limits == []
+
+
+# ─── A7：讀不到設定時 ─────────────────────────────────────────────────────────
+
+
+def _failure_count(setting: str) -> float:
+    return metrics.AI_QUOTA_SETTINGS_LOAD_FAILURES.labels(setting=setting)._value.get()
+
+
+async def _fail(_fn: Any) -> Any:
+    raise RuntimeError("database unavailable")
+
+
+async def _succeed(fn: Any) -> Any:
+    del fn
+    return {"fable-a": 3, "gemma": 0}
+
+
+async def test_never_loaded_settings_fall_back_to_backend_defaults(
+    quota_env: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config_cache = quota_service.AISettingsCache("quota_config", lambda _s: None)
+    limits_cache = quota_service.AISettingsCache("model_limits", lambda _s: None)
+    monkeypatch.setattr(quota_service, "ai_quota_config_cache", config_cache)
+    monkeypatch.setattr(quota_service, "ai_model_limits_cache", limits_cache)
+    monkeypatch.setattr(ai_proxy, "run_ai_db", _fail)
+    before = _failure_count("model_limits")
+
+    student = _user()
+    with caplog.at_level(logging.WARNING):
+        assert [await _send(student, _key(), "fable-a") for _ in range(4)] == [200] * 4
+    assert await _send(student, _key(), "gemma") == 200
+    assert _failure_count("model_limits") == before + 1
+    assert any("never loaded" in record.getMessage() for record in caplog.records)
+
+    quota = await ai_proxy._account_quota(_user(UserRole.teacher))
+    assert (quota.rpm, quota.max_in_progress) == (50, 3)
+    assert (await ai_proxy._account_quota(student)).rpm == 20
+
+
+async def test_failed_reload_keeps_the_last_model_limits(
+    quota_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limits_cache = quota_service.AISettingsCache("model_limits", lambda _s: None)
+    monkeypatch.setattr(quota_service, "ai_model_limits_cache", limits_cache)
+    monkeypatch.setattr(ai_proxy, "run_ai_db", _succeed)
+    assert await ai_proxy._model_limits() == {"fable-a": 3, "gemma": 0}
+
+    limits_cache.invalidate()
+    monkeypatch.setattr(ai_proxy, "run_ai_db", _fail)
+    student = _user()
+    assert [await _send(student, _key(), "fable-a") for _ in range(3)] == [200] * 3
+    rejected = await _send(student, _key(), "fable-a")
+    assert isinstance(rejected, dict) and rejected["scope"] == "model"
+    assert await _send(student, _key(), "gemma") == 403
+
+
+def test_core_settings_has_no_legacy_rate_limit() -> None:
+    assert not hasattr(core_settings, "ai_api_rate_limit_per_minute")

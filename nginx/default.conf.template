@@ -146,20 +146,21 @@ server {
         proxy_send_timeout 130s;
     }
 
+    # 看的是兩次收到資料的間隔：排隊最長 120s、放行後 30s 起每 15s 有保活資料
     location = /api/v1/ai-proxy {
         client_max_body_size 1m;
         client_body_timeout 10s;
         proxy_pass http://backend_pool;
-        proxy_read_timeout 130s;
-        proxy_send_timeout 130s;
+        proxy_read_timeout 250s;
+        proxy_send_timeout 250s;
     }
 
     location ^~ /api/v1/ai-proxy/ {
         client_max_body_size 1m;
         client_body_timeout 10s;
         proxy_pass http://backend_pool;
-        proxy_read_timeout 130s;
-        proxy_send_timeout 130s;
+        proxy_read_timeout 250s;
+        proxy_send_timeout 250s;
     }
 
     # 使用者回饋：送出時可附 3 張、每張 5 MB 的圖。上限壓在這個量級，不沿用 /api/ 的 256m

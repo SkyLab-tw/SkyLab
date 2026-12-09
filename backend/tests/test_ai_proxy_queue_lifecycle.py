@@ -26,30 +26,29 @@ from tests.test_ai_proxy_queue import (
 runtime = helpers.runtime
 
 
-async def test_retry_capacity_reserved_before_new_admission():
+async def test_retry_keeps_its_in_progress_reservation():
+    """LiteLLM 429 後重排的請求仍佔整體同時進行數，新請求不能搶走它的名額。"""
     clock = Clock()
-    admission = queue(active=2, waiting=3, clock=clock, timeout=100)
-    tickets = [admission.ticket("A") for _ in range(3)]
-    leases = [await admission.acquire(ticket) for ticket in tickets[:2]]
-    waiting = asyncio.create_task(admission.acquire(tickets[2]))
+    admission = queue(clock=clock, timeout=100, max_in_progress=2)
+    first, second = admission.ticket("A"), admission.ticket("B")
+    admission.reserve(first)
+    admission.reserve(second)
+    with pytest.raises(relay.AdmissionRejected, match="overloaded"):
+        admission.reserve(admission.ticket("C"))
+    lease = await admission.acquire(first)
+    admission.rate_limited(lease, "10")
+    retry = asyncio.create_task(admission.acquire(first))
     await settle(lambda: admission.waiting == 1)
-    with pytest.raises(relay.AdmissionRejected, match="queue_full"):
-        await admission.acquire(admission.ticket("B"))
-    for lease in leases:
-        admission.rate_limited(lease, "10")
-    retries = [asyncio.create_task(admission.acquire(ticket)) for ticket in tickets[:2]]
-    await settle(lambda: admission.waiting == 3)
-    assert admission.active == 0 and len(admission._retained) == 3
+    assert admission.active == 0 and len(admission._retained) == 2
+    with pytest.raises(relay.AdmissionRejected, match="overloaded"):
+        admission.reserve(admission.ticket("C"))
     clock.value = 10
     admission.dispatch()
-    probe = await retries[0]
-    assert not waiting.done() and not retries[1].done()
+    probe = await retry
+    assert probe.probe
     admission.accepted(probe)
-    second = await retries[1]
     probe.release()
-    third = await waiting
-    second.release()
-    third.release()
+    admission.discard(second)
     assert admission.active == admission.waiting == len(admission._retained) == 0
 
 
@@ -295,6 +294,7 @@ async def test_catalogue_discovery_uses_same_bounded_reservation(monkeypatch, ru
     # budget. With the fixture's 1 s a stalled CI runner let them time out in the
     # middle of the assertions, and their queue_timeout records came last.
     admission.wait_timeout_seconds = 60
+    admission.max_in_progress = 8
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -319,7 +319,7 @@ async def test_catalogue_discovery_uses_same_bounded_reservation(monkeypatch, ru
         assert rejected.status_code == 503
         assert json.loads(rejected.body)["error"]["code"] == "server_busy"
         # Only the rejected request has finished; the eight are still held.
-        assert [r["error_message"] for r in records] == ["queue_full"]
+        assert [r["error_message"] for r in records] == ["queue_overloaded"]
         release.set()
         assert all(
             response.status_code == 200 for response in await asyncio.gather(*tasks)
@@ -428,7 +428,7 @@ async def test_json_delivery_asgi_disconnect_is_terminal_once(monkeypatch, runti
 
 
 async def test_catalogue_reservation_is_counted_as_waiting_metric(monkeypatch):
-    admission = queue(active=2, waiting=2)
+    admission = queue()
     global_samples = []
     monkeypatch.setattr(
         ai_metrics,

@@ -1,7 +1,7 @@
 """資源回收桶：使用者刪除的東西先標記、30 天內可還原。
 
 Revision ID: trash01_recycle_bin
-Revises: wgcfgfp01_peer_config_fp
+Revises: aiq02_drop_ai_rate_limit
 
 - 十一張表各加 ``trashed_at``（進回收桶的時間）與 ``trashed_by_id``（按刪除的人，
   帳號刪除時 SET NULL）：機器、範本、範本附件、課程環境、環境文件、週次教材、
@@ -29,7 +29,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "trash01_recycle_bin"
-down_revision = "wgcfgfp01_peer_config_fp"
+down_revision = "aiq02_drop_ai_rate_limit"
 branch_labels = None
 depends_on = None
 

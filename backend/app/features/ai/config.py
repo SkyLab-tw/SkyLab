@@ -20,7 +20,6 @@ class AIAPIEnvSettings(BaseSettings):
 
     ai_api_base_url: str = "http://litellm:4000"
     ai_api_api_key: str = "ai-api-secret-key-change-me"
-    ai_api_timeout: int = 120
     ai_api_max_request_body_bytes: int = 1_048_576
 
     # Admin-only runtime observation uses the same restricted Campus service
@@ -28,10 +27,10 @@ class AIAPIEnvSettings(BaseSettings):
     litellm_runtime_base_url: str = "http://litellm:4000"
     litellm_runtime_api_key: str | None = None
 
-    ai_api_rate_limit_per_minute: int = 20
-    ai_api_rate_limit_window_seconds: int = 60
-
     ai_api_public_base_url: str = "http://localhost:5000"
+
+    # 讀不到 LiteLLM 的 litellm.rpm 時，模型容量（每分鐘請求數）用這個值
+    ai_api_fallback_model_rpm: int = 30
 
     # Redis 的開關與連線字串一律以 core settings 為準（見 core/config.py）。
     # 這裡若再讀一次 .env，兩份設定就可能不一致：限流以為關著、arq 以為開著。

@@ -37,7 +37,6 @@ def parse_args() -> argparse.Namespace:
         default="LITELLM_SERVICE_API_KEY",
         help="Environment variable containing the restricted LiteLLM service key",
     )
-    parser.add_argument("--timeout", type=int, default=320)
     parser.add_argument(
         "--allow-hostname",
         action="store_true",
@@ -113,8 +112,6 @@ def main() -> int:
     args = parse_args()
     if not args.env_file.is_file():
         raise ValueError(f"dotenv file does not exist: {args.env_file}")
-    if not 1 <= args.timeout <= 3_600:
-        raise ValueError("timeout must be between 1 and 3600 seconds")
 
     endpoint = validate_endpoint(args.endpoint, allow_hostname=args.allow_hostname)
     service_key = os.environ.get(args.service_key_env, "").strip()
@@ -125,7 +122,6 @@ def main() -> int:
     updates = {
         "AI_API_BASE_URL": endpoint,
         "AI_API_API_KEY": service_key,
-        "AI_API_TIMEOUT": str(args.timeout),
         # The admin-only runtime snapshot is deliberately separate from the
         # public data-plane routes. Reuse the same restricted service
         # identity, never the LiteLLM master key, and keep it on the internal
@@ -136,12 +132,12 @@ def main() -> int:
     rendered = update_dotenv(
         args.env_file,
         updates,
-        remove=frozenset({"AI_API_ALLOWED_MODELS"}),
+        remove=frozenset({"AI_API_ALLOWED_MODELS", "AI_API_TIMEOUT"}),
     )
     print("LiteLLM cutover preflight passed:")
     print(f"  dotenv: {args.env_file}")
     print(f"  endpoint: {endpoint}")
-    print(f"  timeout: {args.timeout}s")
+    print("  removed AI_API_TIMEOUT: relay timeouts are fixed in the backend")
     print("  models: managed by vllm-service/models.json via LiteLLM")
     print("  removed obsolete AI_API_ALLOWED_MODELS setting")
     print(f"  service key source: {args.service_key_env} (value redacted)")

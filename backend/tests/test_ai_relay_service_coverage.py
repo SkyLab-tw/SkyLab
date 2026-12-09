@@ -30,9 +30,6 @@ async def settle(predicate) -> None:
 
 def _queue(**overrides: Any) -> relay.AdmissionQueue:
     params: dict[str, Any] = {
-        "max_active": 2,
-        "max_waiting": 2,
-        "model_max_active": 2,
         "wait_timeout_seconds": 5,
     }
     params.update(overrides)
@@ -97,13 +94,14 @@ class _FakeObservation(SimpleNamespace):
 
 
 async def test_reserve_rejects_when_closed_or_full() -> None:
-    queue = _queue(max_active=1, max_waiting=1)
+    queue = _queue(max_in_progress=1)
     first = queue.ticket("A")
     queue.reserve(first)
     queue.reserve(first)  # 已保留的 ticket 再保留不佔額度
     with pytest.raises(relay.AdmissionRejected) as full:
         queue.reserve(queue.ticket("A"))
-    assert full.value.reason == "queue_full"
+    assert full.value.reason == "overloaded"
+    assert full.value.retry_after == 1  # 沒有人在排隊可估算
 
     queue.closed = True
     with pytest.raises(relay.AdmissionRejected) as shutdown:
@@ -125,14 +123,16 @@ async def test_acquire_rejects_expired_deadline_and_spent_budget() -> None:
 
 
 async def test_acquire_rejects_when_waiting_line_stays_full() -> None:
-    queue = _queue(max_active=3, max_waiting=1, model_max_active=1)
-    lease = await queue.acquire(queue.ticket("m"))
-    waiter = asyncio.create_task(queue.acquire(queue.ticket("m")))
+    # 容量 1、排隊時限 5 秒：放行間隔約 67 秒，佇列上限 1 個
+    queue = _queue(capacity=lambda _model: 1)
+    lease = await queue.acquire(queue.ticket("m", user="u"))
+    waiter = asyncio.create_task(queue.acquire(queue.ticket("m", user="u")))
     await settle(lambda: queue.waiting == 1)
 
     with pytest.raises(relay.AdmissionRejected) as rejected:
-        await queue.acquire(queue.ticket("m"))
+        await queue.acquire(queue.ticket("m", user="u"))
     assert rejected.value.reason == "queue_full"
+    assert rejected.value.retry_after == 5
 
     waiter.cancel()
     await asyncio.gather(waiter, return_exceptions=True)
@@ -152,10 +152,11 @@ async def test_dispatch_drops_already_resolved_waiters() -> None:
     queue = _queue()
     future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
     future.set_result(None)
-    queue._waiters.append((queue.ticket("A"), future))
+    state = queue._models.setdefault("A", relay.ModelAdmission())
+    state.waiters.append(relay._Waiter(queue.ticket("A"), future))
 
     queue.dispatch()
-    assert queue._waiters == []
+    assert "A" not in queue._models
 
 
 async def test_close_cancels_pending_timer() -> None:
@@ -527,13 +528,13 @@ async def test_public_models_rejects_when_too_many_waiters(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     state = relay._CatalogueState(
-        loop=asyncio.get_running_loop(), waiters=relay.AI_PROXY_MAX_WAITING
+        loop=asyncio.get_running_loop(), waiters=relay.AI_PROXY_MAX_IN_PROGRESS
     )
     monkeypatch.setattr(relay, "_catalogue", state)
 
     with pytest.raises(relay.AdmissionRejected) as rejected:
         await relay.public_models()
-    assert rejected.value.reason == "queue_full"
+    assert rejected.value.reason == "overloaded"
 
 
 @pytest.mark.parametrize(
@@ -634,7 +635,7 @@ async def test_relay_attempts_generation_deadline_after_retry(
 
         async def aread(self) -> bytes:
             # 讀完 429 時 generation 預算已用完
-            FakeTime.now += 500
+            FakeTime.now += relay.AI_PROXY_GENERATION_TIMEOUT_SECONDS + 1
             return json.dumps(
                 {
                     "error": {

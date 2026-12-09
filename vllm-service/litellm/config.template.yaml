@@ -2,8 +2,10 @@
 # generated from ../models.json; secrets are injected by LiteLLM at runtime.
 router_settings:
   routing_strategy: simple-shuffle
-  num_retries: 1
-  timeout: 300
+  # 重試會把整段重新生成一次；上游 429 由 Campus relay 重新排隊處理。
+  num_retries: 0
+  # 比 Campus relay 的生成時限（1800 秒）長，避免 LiteLLM 先斷。
+  timeout: 1860
   optional_pre_call_checks:
     - enforce_model_rate_limits
 
@@ -14,7 +16,7 @@ general_settings:
   health_check_details: false
 
 litellm_settings:
-  request_timeout: 300
+  request_timeout: 1860
   json_logs: true
   set_verbose: false
   # /metrics for the monitoring stack's Prometheus.  Without the flag below

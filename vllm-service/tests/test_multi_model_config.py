@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 import main as launcher_main
 from config.multi_model import load_model_instances
@@ -156,6 +157,120 @@ def test_litellm_generator_matches_models_and_uses_env_references(tmp_path: Path
     assert "api_key: os.environ/VLLM_UPSTREAM_API_KEY" in generated
     assert "master_key: os.environ/LITELLM_MASTER_KEY" in generated
     assert "database_url:" not in generated
+
+
+def test_litellm_generator_sets_parallel_limit_and_long_timeout(tmp_path: Path) -> None:
+    """本機模型的同時處理數預設為 max_num_seqs；遠端要明確設定；逾時長於 relay 的 1800 秒。"""
+    models_path = tmp_path / "models.json"
+    output_path = tmp_path / "config.yaml"
+    models_path.write_text(
+        json.dumps(
+            [
+                {"alias": "local-default", "served_model_name": "a", "model_name": "a", "api_port": 8103, "max_num_seqs": 24},
+                {
+                    "alias": "local-override",
+                    "served_model_name": "b",
+                    "model_name": "b",
+                    "api_port": 8104,
+                    "max_num_seqs": 24,
+                    "litellm": {"rpm": 10, "max_parallel_requests": 12},
+                },
+                {"alias": "local-unset", "served_model_name": "c", "model_name": "c", "api_port": 8105},
+                {
+                    "alias": "remote",
+                    "deployment": "remote",
+                    "served_model_name": "r",
+                    "api_base": "http://192.0.2.20:8103/v1",
+                    "api_key_env": "REMOTE_LAB_API_KEY",
+                    "max_num_seqs": 99,
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    generator = Path(__file__).resolve().parents[1] / "tools" / "generate_litellm_config.py"
+    template = Path(__file__).resolve().parents[1] / "litellm" / "config.template.yaml"
+    subprocess.run(
+        [sys.executable, str(generator), "--models", str(models_path), "--template", str(template), "--output", str(output_path)],
+        check=True,
+    )
+    params = {
+        entry["model_name"]: entry["litellm_params"]
+        for entry in yaml.safe_load(output_path.read_text(encoding="utf-8"))["model_list"]
+    }
+    assert params["local-default"]["max_parallel_requests"] == 24
+    assert params["local-override"]["max_parallel_requests"] == 12
+    assert "max_parallel_requests" not in params["local-unset"]
+    assert "max_parallel_requests" not in params["remote"]
+    assert all(p["timeout"] == 1860 and p["rpm"] == 10 for p in params.values())
+
+
+def test_litellm_generator_omits_rpm_when_false(tmp_path: Path) -> None:
+    """rpm 填 false 代表不限制，不送給 LiteLLM；沒填仍預設 10。"""
+    models_path = tmp_path / "models.json"
+    output_path = tmp_path / "config.yaml"
+    models_path.write_text(
+        json.dumps(
+            [
+                {"alias": "unlimited", "served_model_name": "a", "model_name": "a", "api_port": 8103, "litellm": {"rpm": False}},
+                {"alias": "default", "served_model_name": "b", "model_name": "b", "api_port": 8104},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    generator = Path(__file__).resolve().parents[1] / "tools" / "generate_litellm_config.py"
+    template = Path(__file__).resolve().parents[1] / "litellm" / "config.template.yaml"
+    subprocess.run(
+        [sys.executable, str(generator), "--models", str(models_path), "--template", str(template), "--output", str(output_path)],
+        check=True,
+    )
+    params = {
+        entry["model_name"]: entry["litellm_params"]
+        for entry in yaml.safe_load(output_path.read_text(encoding="utf-8"))["model_list"]
+    }
+    assert "rpm" not in params["unlimited"]
+    assert params["default"]["rpm"] == 10
+
+
+@pytest.mark.parametrize("rpm", [True, 0, "10"])
+def test_litellm_generator_rejects_bad_rpm(tmp_path: Path, rpm: object) -> None:
+    models_path = tmp_path / "models.json"
+    models_path.write_text(
+        json.dumps([{"alias": "one", "served_model_name": "one", "model_name": "one", "api_port": 8103, "litellm": {"rpm": rpm}}]),
+        encoding="utf-8",
+    )
+    generator = Path(__file__).resolve().parents[1] / "tools" / "generate_litellm_config.py"
+    result = subprocess.run(
+        [sys.executable, str(generator), "--models", str(models_path), "--output", str(tmp_path / "out.yaml")],
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "litellm.rpm" in result.stderr.decode("utf-8")
+
+
+def test_litellm_generator_rejects_bad_parallel_limit(tmp_path: Path) -> None:
+    models_path = tmp_path / "models.json"
+    models_path.write_text(
+        json.dumps(
+            [
+                {
+                    "alias": "one",
+                    "served_model_name": "one",
+                    "model_name": "one",
+                    "api_port": 8103,
+                    "litellm": {"max_parallel_requests": 0},
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    generator = Path(__file__).resolve().parents[1] / "tools" / "generate_litellm_config.py"
+    result = subprocess.run(
+        [sys.executable, str(generator), "--models", str(models_path), "--output", str(tmp_path / "out.yaml")],
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "max_parallel_requests" in result.stderr.decode("utf-8")
 
 
 def test_litellm_generator_rejects_duplicate_public_aliases(tmp_path: Path) -> None:

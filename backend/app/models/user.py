@@ -101,6 +101,8 @@ class User(UserBase, TrashFields, table=True):
     # 首次登入引導精靈（語言／外觀／兩步驟驗證）是否已走完或略過：
     # 新帳號一律 False，登入後前端只顯示引導畫面；既有帳號由 migration 標為 True
     onboarding_completed: bool = Field(default=False)
+    # AI API 每分鐘總額度的個人覆寫（1–1000）；None = 依角色預設（quota_config）
+    ai_rpm_override: int | None = Field(default=None, ge=1, le=1000)
     seen_user_guides: list[str] = Field(
         default_factory=list, sa_column=Column(sa.JSON, nullable=False)
     )

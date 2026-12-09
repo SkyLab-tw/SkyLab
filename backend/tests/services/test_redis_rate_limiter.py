@@ -10,7 +10,22 @@ import pytest
 redis_asyncio = pytest.importorskip("redis.asyncio")
 Redis = redis_asyncio.Redis
 
-from app.infrastructure.redis.rate_limiter import check_rate_limit_sliding_window
+from app.infrastructure.redis.rate_limiter import (
+    AI_PROXY_SCOPE,
+    ai_account_rate_limit_key,
+    check_rate_limit_by_key,
+)
+
+
+async def check_account_window(redis, user_id, limit=20, window_seconds=60):
+    """AI API 帳號總額度的滑動視窗（ai_proxy 路由的第 1 步）。"""
+    return await check_rate_limit_by_key(
+        redis,
+        key=ai_account_rate_limit_key(user_id),
+        limit=limit,
+        window_seconds=window_seconds,
+        scope=AI_PROXY_SCOPE,
+    )
 
 
 @pytest.fixture
@@ -37,7 +52,7 @@ async def test_rate_limit_allows_within_limit(redis_client: Redis):
 
     # 發送 19 個請求（限制 20）
     for i in range(19):
-        allowed, info = await check_rate_limit_sliding_window(
+        allowed, info = await check_account_window(
             redis_client, user_id, limit=20, window_seconds=60
         )
         assert allowed is True
@@ -53,14 +68,14 @@ async def test_rate_limit_blocks_over_limit(redis_client: Redis):
 
     # 發送 20 個請求
     for i in range(20):
-        allowed, info = await check_rate_limit_sliding_window(
+        allowed, info = await check_account_window(
             redis_client, user_id, limit=20, window_seconds=60
         )
         assert allowed is True
         assert info["current"] == i + 1
 
     # 第 21 個應該被拒絕
-    allowed, info = await check_rate_limit_sliding_window(
+    allowed, info = await check_account_window(
         redis_client, user_id, limit=20, window_seconds=60
     )
     assert allowed is False
@@ -75,13 +90,13 @@ async def test_sliding_window_accuracy(redis_client: Redis):
 
     # T0: 發送 20 個請求
     for _ in range(20):
-        allowed, _ = await check_rate_limit_sliding_window(
+        allowed, _ = await check_account_window(
             redis_client, user_id, limit=20, window_seconds=5
         )
         assert allowed is True
 
     # T0: 應該被拒絕
-    allowed, info = await check_rate_limit_sliding_window(
+    allowed, info = await check_account_window(
         redis_client, user_id, limit=20, window_seconds=5
     )
     assert allowed is False
@@ -91,7 +106,7 @@ async def test_sliding_window_accuracy(redis_client: Redis):
     time.sleep(5)
 
     # T+5s: 應該允許（舊請求已移出窗口）
-    allowed, info = await check_rate_limit_sliding_window(
+    allowed, info = await check_account_window(
         redis_client, user_id, limit=20, window_seconds=5
     )
     assert allowed is True
@@ -106,19 +121,19 @@ async def test_rate_limit_different_users(redis_client: Redis):
 
     # 用戶 1 發送 20 個請求
     for _ in range(20):
-        allowed, _ = await check_rate_limit_sliding_window(
+        allowed, _ = await check_account_window(
             redis_client, user1, limit=20, window_seconds=60
         )
         assert allowed is True
 
     # 用戶 1 應該被拒絕
-    allowed, _ = await check_rate_limit_sliding_window(
+    allowed, _ = await check_account_window(
         redis_client, user1, limit=20, window_seconds=60
     )
     assert allowed is False
 
     # 用戶 2 應該仍然可以發送
-    allowed, info = await check_rate_limit_sliding_window(
+    allowed, info = await check_account_window(
         redis_client, user2, limit=20, window_seconds=60
     )
     assert allowed is True
@@ -130,7 +145,7 @@ async def test_rate_limit_info_structure(redis_client: Redis):
     """測試：返回的資訊結構正確"""
     user_id = "test-user-7"
 
-    allowed, info = await check_rate_limit_sliding_window(
+    allowed, info = await check_account_window(
         redis_client, user_id, limit=20, window_seconds=60
     )
 
@@ -155,7 +170,7 @@ async def test_rate_limit_partial_window(redis_client: Redis):
 
     # T0: 發送 10 個請求
     for _ in range(10):
-        await check_rate_limit_sliding_window(
+        await check_account_window(
             redis_client, user_id, limit=20, window_seconds=3
         )
 
@@ -164,14 +179,14 @@ async def test_rate_limit_partial_window(redis_client: Redis):
 
     # T+1s: 再發送 10 個請求
     for i in range(10):
-        allowed, info = await check_rate_limit_sliding_window(
+        allowed, info = await check_account_window(
             redis_client, user_id, limit=20, window_seconds=3
         )
         assert allowed is True
         assert info["current"] == 10 + i + 1
 
     # T+1s: 應該被拒絕（20 個請求都在窗口內）
-    allowed, _ = await check_rate_limit_sliding_window(
+    allowed, _ = await check_account_window(
         redis_client, user_id, limit=20, window_seconds=3
     )
     assert allowed is False
@@ -180,7 +195,7 @@ async def test_rate_limit_partial_window(redis_client: Redis):
     time.sleep(3)
 
     # T+4s: 第一批 10 個請求已經移出，應該可以發送
-    allowed, info = await check_rate_limit_sliding_window(
+    allowed, info = await check_account_window(
         redis_client, user_id, limit=20, window_seconds=3
     )
     assert allowed is True

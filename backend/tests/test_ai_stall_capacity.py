@@ -223,7 +223,7 @@ async def test_relay_backlog_drop_is_counted_once(monkeypatch):
     from app.core import metrics
     from app.services.llm_gateway import relay_service as relay
 
-    monkeypatch.setattr(relay, "AI_PROXY_MAX_WAITING", 0)
+    monkeypatch.setattr(relay, "AI_PROXY_MAX_USAGE_TASKS", 0)
     counter = metrics.AI_USAGE_WRITES.labels(source="api_key", result="dropped")
     before = counter._value.get()
     observation = relay.RelayObservation(
@@ -355,7 +355,7 @@ async def test_full_asgi_ingress_rejects_before_auth_and_body(monkeypatch):
     def authenticate(_):
         entered.append(True)
         gate.wait(3)
-        return user(), SimpleNamespace()
+        return user(), SimpleNamespace(expires_at=None)
 
     monkeypatch.setattr(ai_api_key, "_authenticate", authenticate)
     app = FastAPI()
@@ -376,10 +376,11 @@ async def test_full_asgi_ingress_rejects_before_auth_and_body(monkeypatch):
             asyncio.create_task(
                 client.post(
                     "/api/v1/ai-proxy/chat/completions",
-                    headers={"Authorization": "Bearer fake"},
+                    # 不同 key：同一把 key 同時未命中只會查一次（認證快取 single-flight）
+                    headers={"Authorization": f"Bearer fake-{index}"},
                 )
             )
-            for _ in range(64)
+            for index in range(64)
         ]
         try:
             await settle(lambda: len(ai_capacity._pending) == 64)

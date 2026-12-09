@@ -25,6 +25,9 @@ from app.api.routes import ai_pve_log as pve_log_route
 from app.api.routes import ai_template_recommendation as template_route
 
 _USER = SimpleNamespace(id=uuid.uuid4(), email="user@example.com")
+_AI_USER = SimpleNamespace(
+    id=uuid.uuid4(), email="student@example.com", role="student", ai_rpm_override=7
+)
 
 
 # ─── ai_template_recommendation ──────────────────────────────────────────────
@@ -219,12 +222,19 @@ def _http_request(body: bytes, content_type: str = "application/json") -> Reques
     return Request(scope, receive)
 
 
-def _credential(rate_limit: int | None = None) -> SimpleNamespace:
-    return SimpleNamespace(
-        rate_limit=rate_limit,
-        request_id=uuid.uuid4(),
-        _rate_limit_legacy_ids=(),
-    )
+def _credential() -> SimpleNamespace:
+    return SimpleNamespace(request_id=uuid.uuid4())
+
+
+@pytest.fixture
+def no_quota_settings_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    """額度設定快取不查 DB：quota_config 用內建預設、不設模型每人上限。"""
+
+    async def none(_runner: Any) -> None:
+        return None
+
+    monkeypatch.setattr(proxy_route.quota_service.ai_quota_config_cache, "get", none)
+    monkeypatch.setattr(proxy_route.quota_service.ai_model_limits_cache, "get", none)
 
 
 async def test_proxy_json_payload_accepts_finite_floats() -> None:
@@ -242,16 +252,16 @@ async def test_proxy_json_payload_rejects_non_object() -> None:
 
 
 async def test_proxy_relay_returns_payload_error_before_relaying(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, no_quota_settings_db: None
 ) -> None:
     relay = AsyncMock()
-    monkeypatch.setattr(proxy_route, "_enforce_rate_limit", AsyncMock())
+    monkeypatch.setattr(proxy_route, "_consume_window", AsyncMock())
     monkeypatch.setattr(proxy_route.relay_service, "relay_generation", relay)
 
     response = await proxy_route._relay_generation(
         endpoint="chat/completions",
         request=_http_request(b"{}", content_type="text/plain"),
-        user_and_credential=(_USER, _credential()),
+        user_and_credential=(_AI_USER, _credential()),
     )
 
     assert response.status_code == 415
@@ -259,16 +269,16 @@ async def test_proxy_relay_returns_payload_error_before_relaying(
 
 
 async def test_proxy_relay_returns_model_error_before_relaying(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, no_quota_settings_db: None
 ) -> None:
     relay = AsyncMock()
-    monkeypatch.setattr(proxy_route, "_enforce_rate_limit", AsyncMock())
+    monkeypatch.setattr(proxy_route, "_consume_window", AsyncMock())
     monkeypatch.setattr(proxy_route.relay_service, "relay_generation", relay)
 
     response = await proxy_route._relay_generation(
         endpoint="chat/completions",
         request=_http_request(b'{"messages": []}'),
-        user_and_credential=(_USER, _credential()),
+        user_and_credential=(_AI_USER, _credential()),
     )
 
     assert response.status_code == 400
@@ -281,6 +291,7 @@ async def test_proxy_relay_returns_model_error_before_relaying(
         ("completions", "completions"),
         ("responses", "responses"),
         ("embeddings", "embeddings"),
+        ("decisions", "decisions"),
     ],
 )
 async def test_proxy_generation_endpoints_forward(
@@ -302,20 +313,21 @@ async def test_proxy_generation_endpoints_forward(
 
 
 async def test_proxy_rate_limit_status_when_redis_disabled(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, no_quota_settings_db: None
 ) -> None:
     monkeypatch.setattr(proxy_route, "get_redis", AsyncMock(return_value=None))
 
     status = await proxy_route.get_rate_limit_status(
-        user_and_credential=(_USER, _credential(rate_limit=7))
+        user_and_credential=(_AI_USER, _credential())
     )
 
     assert status.disabled is True
     assert (status.limit_per_minute, status.remaining) == (7, 7)
+    assert status.source == "user_override"
 
 
 async def test_proxy_rate_limit_status_when_peek_fails(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, no_quota_settings_db: None
 ) -> None:
     monkeypatch.setattr(proxy_route, "get_redis", AsyncMock(return_value=object()))
     monkeypatch.setattr(
@@ -323,11 +335,11 @@ async def test_proxy_rate_limit_status_when_peek_fails(
     )
 
     status = await proxy_route.get_rate_limit_status(
-        user_and_credential=(_USER, _credential(rate_limit=9))
+        user_and_credential=(_AI_USER, _credential())
     )
 
     assert status.error == "rate_limit_status_unavailable"
-    assert (status.current_usage, status.remaining) == (0, 9)
+    assert (status.current_usage, status.remaining) == (0, 7)
 
 
 # ─── ai_pve_log ──────────────────────────────────────────────────────────────

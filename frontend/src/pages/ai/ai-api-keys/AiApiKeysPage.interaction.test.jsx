@@ -55,8 +55,11 @@ function setTableWidth(width) {
   });
 }
 
+const plainT = mocks.t;
+
 beforeEach(() => {
   vi.resetAllMocks();
+  mocks.t = plainT;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   host = document.createElement("div");
@@ -264,4 +267,23 @@ describe("窄版收欄", () => {
     expect(headers()).toEqual(["AiApiKeysPage.colName", "AiApiKeysPage.colStatus", "AiApiKeysPage.colActions"]);
     expect(host.querySelector("table").getAttribute("data-overflow")).toBe("start");
   });
+});
+
+test("每列在狀態底下顯示擁有者帳號的總額度；管理員顯示不受限", async () => {
+  mocks.t = (key, opts) => (opts?.value != null ? `${key}:${opts.value}` : key);
+  mocks.listAllCredentials.mockResolvedValue({
+    data: [
+      { id: "s", api_key_name: "student-key", status: "active", rate_limit: 20, user_role: "student" },
+      { id: "a", api_key_name: "admin-key", status: "active", rate_limit: null, user_role: "admin" },
+    ],
+    count: 2,
+  });
+
+  await act(async () => root.render(withQueryClient(<AiApiKeysPage />, createTestQueryClient())));
+  await flush();
+
+  const rowOf = (name) => [...host.querySelectorAll("tbody tr")].find((tr) => tr.textContent.includes(name));
+  expect(rowOf("student-key").textContent).toContain("AiApiKeysPage.quotaPerMinute:20");
+  expect(rowOf("admin-key").textContent).toContain("AiApiKeysPage.quotaUnlimitedAdmin");
+  expect(rowOf("admin-key").textContent).not.toContain("AiApiKeysPage.quotaPerMinute");
 });

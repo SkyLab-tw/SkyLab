@@ -181,6 +181,17 @@ embedding 模型要設 `"mode": "embedding"`（見 `models.json.example`）。
 本機 launcher 會略過 `remote`，不消耗本機 GPU。全遠端部署不需跑 cluster launcher。
 本機與遠端模型的路由都由 LiteLLM 管理。
 
+`litellm.rpm` 是**模型容量**：整個模型每分鐘能處理的請求數，所有使用者共用，必須用 benchmark
+實測後填入；範例中的 `10` 只是佔位值。它**不是**使用者額度，每個人的上限在後台設定（見 §6
+「額度與排隊如何判讀」）。後端每 60 秒用 `LITELLM_RUNTIME_API_KEY` 向 LiteLLM 讀一次各模型容量，
+`litellm.rpm` 沒填時產生器預設 10；填 `false` 代表不限制：產生器不把 `rpm` 寫進 LiteLLM 設定，
+LiteLLM 對這個模型不限速。沒有設定這把 key、或模型的 `litellm.rpm` 為 `false` 時，後端為了防護，
+容量一律當成 `AI_API_FALLBACK_MODEL_RPM`（預設 30）。修改後用 `--start` 重新部署才會生效。
+
+`litellm.max_parallel_requests` 是**處理席位**：這個模型同時最多處理幾個請求。本機模型不填時等於
+`max_num_seqs`；遠端模型要自行填上遠端 vLLM 的 `max_num_seqs`，沒填時後端用 16。生成可能長達
+30 分鐘，只靠 `rpm` 限速會讓處理中的請求一直累積，所以後端同時用這兩個值放行。
+
 ## 4. 正式啟動與既有獨立 gateway 接管
 
 需要 Linux Docker Engine、Docker Compose 2.20 以上，以及包含 `PyYAML`、
@@ -321,7 +332,7 @@ LiteLLM 是唯一的 AI API gateway，沒有其他回退入口。
 | `POST /completions` | prompt 文字生成，需上游支援 |
 | `POST /responses` | Responses 格式，需上游支援 |
 | `POST /embeddings` | 文字向量（embedding），需 `/models` 中有 embedding 模型 |
-| `GET /rate-limit/status` | 這把 key 目前的額度；不消耗生成配額 |
+| `GET /rate-limit/status` | 帳號目前的額度（所有金鑰共用）、各模型每人上限與同時進行數；不消耗生成額度 |
 | `GET /usage/my` | key 擁有者的用量統計（預設最近 30 天） |
 
 SkyLab 不轉送 LiteLLM 的管理、key、DB 或 health API。其他 endpoint
@@ -369,32 +380,61 @@ request = Request(
         "Content-Type": "application/json",
     },
 )
-with urlopen(request, timeout=120) as response:
+with urlopen(request, timeout=240) as response:
     payload = json.load(response)
 print(payload["choices"][0]["message"])
 ```
 
-### 限流如何判讀
+### 額度與排隊如何判讀
 
-| 層級 | 程式預設／契約 | 實際含義 |
+| 層級 | 預設值 | 說明 |
 | --- | --- | --- |
-| SkyLab 生成 | 每個核准申請 20 次／60 秒滑動視窗 | 金鑰的 `rate_limit` 優先，未設定才用全站預設（`AI_API_RATE_LIMIT_PER_MINUTE`）；所有模型與三種生成 endpoint 共用 |
-| 模型清單 | 每個核准申請 30 次／60 秒 | `/models` 獨立額度，不消耗生成配額 |
-| 限流狀態 | 不消耗生成配額 | `/rate-limit/status` 回報憑證當下額度；`disabled=true` 或 `error` 需分別判讀 |
-| Backend admission | 每個 process 全域 active 20、每個模型 active 10、等待 40 | 併發與排隊限制，不是 RPM；等待／cooldown 預算 70 秒、整次請求 deadline 115 秒 |
-| LiteLLM deployment | generator 的每個 deployment `rpm` 預設 10 | source of truth 是 `vllm-service/models.json` 的 `litellm.rpm`；生成設定只供 runtime 使用 |
+| 帳號總額度 | 學生 20、導師 50 次／60 秒滑動視窗；管理員不受限 | 同一帳號的所有金鑰、所有模型與三種生成 endpoint 共用，輪替金鑰不會重置。管理員在「資源政策 → 配額」調整角色預設，在使用者管理對個人覆寫（1–1000） |
+| 模型每人上限 | 未設定 = 只受帳號總額度限制 | 管理員在「資源政策 → AI 模型每人上限」逐模型設定，每個模型各自計數。設 `0` = 下線：新請求回 403 `model_not_allowed`，已在排隊或處理中的請求照常跑完 |
+| 同時進行數 | 每個帳號 3 個（排隊＋處理中） | 超過回 429；管理員不受限 |
+| 模型清單 | 每個核准申請 30 次／60 秒 | `/models` 獨立額度，不消耗生成額度 |
+| 額度狀態 | 不消耗生成額度 | `/rate-limit/status` 回報帳號額度、各模型每人上限與同時進行數；`disabled=true` 或 `error` 需分別判讀 |
+| 公平排隊 | 每個模型一個佇列，依模型容量的 90% 放行 | 見下方說明；管理員不受額度限制，但同樣要排隊 |
+| 模型容量 | `models.json` 的 `litellm.rpm`；讀不到或為 `false` 時 30 | 整個模型每分鐘能處理的請求數，必須用 benchmark 測定，不是使用者額度（見 §3） |
+| 處理席位 | 本機模型為 `max_num_seqs`；遠端模型讀 `litellm.max_parallel_requests`，讀不到時 16 | 這個模型同時處理的請求上限，不分長短請求；所有模型合計最多 256 個（見 §3） |
 | 內建 AI 助手 | 每個登入帳號 30 則訊息／60 秒 | `/ai/assistant/chat` 使用 `ai-assistant` scope；一則訊息可能呼叫模型好幾次（讀說明、回答、檢查回答），只算一次 |
-| AI PVE 助手 | chat route 沒有另外設定 RPM dependency | 不表示無限容量；仍受登入權限、System AI transport 與上游限制，不能套用公開 API 的 20 RPM |
+| AI PVE 助手 | chat route 沒有另外設定 RPM dependency | 不表示無限容量；仍受登入權限、System AI transport 與上游限制，不能套用公開 API 的帳號額度 |
 
-生成配額 identity 是核准申請 `request_id`，同一申請輪替金鑰不會重置；不同模型也不會
-各自獲得 20 次。一般與串流各占一次；限流檢查在 body／model 驗證前，所以部分無效請求
-也會占用額度。上游重試由 relay 處理，同一 logical request 不再次消耗 SkyLab RPM。
-滑動視窗不是整點重置；目前 status 的 `reset_at` 是查詢時間加上一個視窗，不是精確的
-下一個 slot 釋放時間，需要剩餘值時請重新查詢。
+請求依序檢查：帳號總額度 → 解析 body → 模型是否下線 → 模型每人上限 → 同時進行數 → 排隊。
+被擋下時回 429，`detail.scope` 標出是哪一層：`account`（帳號總額度）、`model`（模型每人上限，
+另有 `detail.model`）、`in_progress`（同時進行數）；請依 `Retry-After` 延後重試。
+帳號總額度在解析 body 前就計入，所以格式錯誤、或之後被模型上限擋下的請求也會消耗一次總額度。
+一般與串流各占一次；上游重試由 relay 處理，同一 logical request 不再次消耗額度。
+滑動視窗不是整點重置；status 的 `reset_at` 是查詢時間加上一個視窗，不是精確的
+下一個 slot 釋放時間，需要剩餘值時請重新查詢。管理員修改額度後，下一個新請求就套用新值；
+已在排隊或處理中的請求不受影響。
 
-`20/60`、`30/60` 與 LiteLLM `10 RPM` 是程式預設值，不是實測容量。憑證的實際上限以 status 回應為準。
-status 不會揭露生成視窗秒數（`AI_API_RATE_LIMIT_WINDOW_SECONDS`）與 LiteLLM RPM，部署調整過時請向維運人員確認。
-backend 多 process 的總併發相加，單次順序檢查不能證明容量。
+公平排隊的規則：
+
+- 每個模型每隔 `60 ÷ (模型容量 × 0.9)` 秒放行一個請求，而且處理中的請求不超過處理席位；席位滿時
+  照輪次等到有人完成。佇列依使用者輪流：每個人的**第一個**請求，
+  都排在任何人的**第二個**請求之前；同一個人的請求依送出順序處理。
+- 每個模型最多排「每分鐘放行數 × 110 ÷ 60」個（110 秒內放得完的量，留 10 秒給後到的人依輪流規則插隊）。佇列滿時，如果新請求的使用者在
+  這個模型排的數量比「排最多的人」少，就把那個人**最新**的一個請求讓出來（回 503），新請求進入；
+  否則新請求收到 503。同時送很多個請求的人，最先被讓位。
+- 排隊超過 120 秒回 503，請求不會送到模型；客戶端斷線時請求會從佇列移除。
+- 排隊前的入口同一時間最多 64 個請求，排隊與處理中合計最多 300 個，超過也回 503。
+- 503 的 `code` 為 `server_busy`，`Retry-After` 依佇列長度估算；請依它延後重試，不要立即重送。
+- 時限：排隊最多 120 秒；放行後跑到完成，生成最多 30 分鐘。
+- 放行後 30 秒內有結果就照常回應。超過 30 秒，先回 HTTP 200，之後每 15 秒送一次保活資料，
+  讓沿路的代理不會因為閒置而斷線：串流是 SSE 註解 `: keep-alive`，非串流是 JSON 本文前面的換行。
+  標準 SSE parser 與 JSON 解析器都會略過它們，OpenAI SDK 不必另外處理。
+- 開始保活之後才發生的錯誤（生成超過 30 分鐘、上游錯誤）無法再改狀態碼：非串流的本文是
+  `{"error": {...}}`，串流是一個 `data: {"error": {...}}` 事件後結束。請檢查本文有沒有 `error`，
+  不要只看狀態碼。
+- 客戶端 timeout 設「兩次收到資料的間隔」即可（例如 httpx、urllib 的讀取 timeout），建議 240 秒；
+  不要把整個請求的總時限設得比預期的生成時間短。部署或重啟 backend 會中斷處理中的請求。
+
+例如模型容量 60：每分鐘放行 54 個，最多排 99 個；100 人各送 1 個會全部收下，最後一個大約等
+110 秒被放行。要讓 100 人同時排進同一個模型，模型容量至少要 60。
+
+學生 20、導師 50、同時進行 3 是預設值，實際上限以 status 回應為準。後端只放行模型容量的 90%，
+正常情況下 LiteLLM 不會回 429。
 
 ### 維運驗證
 
@@ -432,9 +472,11 @@ python3，會列出這把 key 看得到的模型，對每個模型送一次簡�
 | 模型清單少了新模型 | 用 `--start` 重新部署：會重產 config、重建 LiteLLM 並同步 service key 白名單 |
 | `--start` 卡在 LiteLLM 就緒 | `docker compose logs litellm`；多半是 `DATABASE_URL` 帳密／主機錯誤或首次 migration 仍在跑 |
 | key 核發回 HTTP 400 | 已有別把 key 用了別名 `campus-ai-api-service`：把那把 key 填進 `AI_API_API_KEY`，或在 LiteLLM 撤銷後重跑 |
-| 429 | SkyLab 限流或 LiteLLM RPM 限制；依 `Retry-After` 延後重試 |
+| 429 | 看 `detail.scope`：`account` 帳號總額度、`model` 模型每人上限、`in_progress` 同時進行數；依 `Retry-After` 延後重試 |
+| 403 `model_not_allowed` | 這個模型已下線（管理員把每人上限設為 `0`），改用 `/models` 中的其他模型 |
 | 413／415 | 請求超過 `AI_API_MAX_REQUEST_BODY_BYTES`，或 Content-Type 不是 JSON |
-| 502／503 | 檢查 gateway、上游與 DB 是否可用，再看 backend／LiteLLM 日誌 |
+| 503 `server_busy` | 排隊已滿、排隊逾時 120 秒（含處理席位一直滿），或被讓位；依 `Retry-After` 延後重試 |
+| 502／其他 503 | 檢查 gateway、上游與 DB 是否可用，再看 backend／LiteLLM 日誌 |
 | DB 認證／migration 失敗 | 核對專用角色、密碼 URL 編碼、DB 主機與埠；不要改用 SkyLab DB |
 | salt 更換後不能解密 | 還原原 salt 與對應 DB 備份，不能以新 salt 修復舊密文 |
 | 修改 `.env` 沒生效 | 用 `up -d --force-recreate` 重建相關容器 |

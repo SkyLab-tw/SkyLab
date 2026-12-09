@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import codecs
 import functools
 import json
@@ -38,6 +39,12 @@ from app.core.i18n import t
 from app.exceptions import AppError
 from app.features.ai.config import settings as ai_api_settings
 from app.services.llm_gateway import ai_gateway_service
+from app.services.llm_gateway.model_capacity import model_capacity
+from app.services.llm_gateway.usage_batch import (
+    close_rejection_buffer,
+    get_rejection_buffer,
+    start_rejection_buffer,
+)
 from app.services.llm_gateway.usage_writer import (
     close_usage_writer,
     start_usage_writer,
@@ -52,6 +59,7 @@ GENERATION_ENDPOINTS = {
     "completions": "completion",
     "responses": "response",
     "embeddings": "embedding",
+    "decisions": "decision",
 }
 _REQUEST_HEADER_ALLOWLIST = (
     "accept",
@@ -74,24 +82,108 @@ _STREAM_RESPONSE_HEADERS = {
     "x-accel-buffering": "no",
 }
 
-# 單一 backend process 的固定 admission contract。這些值同時限制送往
-# LiteLLM 的 active requests 與 shared HTTP connection pool；不是部署設定，
-# 避免不同環境各自漂移成無法比較的併發語意。
-AI_PROXY_MAX_ACTIVE = 20
-AI_PROXY_MODEL_MAX_ACTIVE = 10
-AI_PROXY_MAX_WAITING = 40
-AI_PROXY_QUEUE_TIMEOUT_SECONDS = 70.0
-# 留出既有 120 秒 client I/O timeout 的錯誤回傳餘裕；不修改外層設定。
-AI_PROXY_GENERATION_TIMEOUT_SECONDS = 110.0
-AI_PROXY_REQUEST_TIMEOUT_SECONDS = 115.0
+# 單一 backend process 的排隊與時限：放行依模型容量的速率與處理席位。
+# 不是部署設定，避免不同環境各自漂移成無法比較的語意。
+AI_PROXY_RELEASE_RATIO = 0.9
+AI_PROXY_QUEUE_TIMEOUT_SECONDS = 120.0
+# 佇列上限的緩衝：排最後的請求預計在時限前 10 秒輪到，容得下輪流放行時
+# 後到的人插到前面；沒有緩衝時，被收下的請求會在插隊後排滿 120 秒才逾時。
+# 依時限等比例（120 秒 → 10 秒），排隊時限較短的 AdmissionQueue 不會被扣到 0
+AI_PROXY_QUEUE_MARGIN_SECONDS = 10.0
+# 放行後跑到完成（慢速模型、長對話），只防卡死；從第一次放行起算，含重試。
+AI_PROXY_GENERATION_TIMEOUT_SECONDS = 1800.0
+# 排隊 + 生成 + 5 秒回傳錯誤的餘裕。比 nginx 的 ai-proxy 時限（250 秒）長：
+# nginx 看的是兩次收到資料的間隔，放行後由下面的保活每 15 秒送一次資料。
+AI_PROXY_REQUEST_TIMEOUT_SECONDS = 1925.0
+# 放行後 30 秒內有回應就照舊回；超過就先回 200 再保活（stream 送 SSE 註解，
+# non-stream 送 JSON 允許的前導換行），每 15 秒一次，讓沿路的閒置計時歸零。
+AI_PROXY_KEEPALIVE_AFTER_SECONDS = 30.0
+AI_PROXY_KEEPALIVE_INTERVAL_SECONDS = 15.0
+SSE_KEEPALIVE = b": keep-alive\n\n"
+JSON_KEEPALIVE = b"\n"
+# 上游 non-stream 在生成完之前不送任何 byte，讀取間隔要涵蓋整段生成；
+# 真正的上限是上面的生成時限。放行後不應在連線池等，等到就快速失敗。
+AI_PROXY_UPSTREAM_TIMEOUT = httpx.Timeout(
+    connect=10.0,
+    read=AI_PROXY_GENERATION_TIMEOUT_SECONDS + 30.0,
+    write=30.0,
+    pool=5.0,
+)
+# 整體同時進行（排隊＋處理中，所有使用者合計）：100 人 × 每人 3 個
+AI_PROXY_MAX_IN_PROGRESS = 300
+# 所有模型合計的處理中上限：放行後不能再在連線池排隊，所以不超過上游連線數
+AI_PROXY_MAX_PROCESSING = 256
+# 再多 1 條給模型目錄查詢（single-flight），不跟處理中的請求搶連線
+AI_PROXY_UPSTREAM_MAX_CONNECTIONS = AI_PROXY_MAX_PROCESSING + 1
+# relay 端等待入帳的 task 上限；滿了丟棄並記指標，不阻擋回應
+AI_PROXY_MAX_USAGE_TASKS = 40
 AI_PROXY_MAX_ATTEMPTS = 8
+# 沒有佇列可估算時（關機、模型目錄逾時）的建議重試秒數
 AI_PROXY_RETRY_AFTER_SECONDS = 5
+# 入口中介層放進 ASGI scope 的 callback：請求進入佇列後歸還排隊前的入口名額
+AI_INGRESS_RELEASE_KEY = "campus.ai_ingress_release"
+# 沒送到上游就結束的請求（排隊被拒、排隊中斷線）：用量紀錄改走批次寫入
+AI_QUEUE_REJECTION_CODES = frozenset(
+    {
+        "queue_timeout",
+        "queue_full",
+        "queue_displaced",
+        "queue_overloaded",
+        "queue_cancelled",
+    }
+)
+
+
+class InProgressLimitExceeded(Exception):
+    def __init__(self, limit: int, current: int) -> None:
+        super().__init__(limit, current)
+        self.limit = limit
+        self.current = current
+
+
+class InProgressCounter:
+    """每個帳號同時在排隊或處理中的生成請求數（程序內；後端只有一個程序）。
+
+    收下請求時 acquire，請求結束（含串流送完、斷線、被拒）時 release；
+    跨所有模型與金鑰合計。limit 為 None（管理員）只計數、不限制。
+    """
+
+    def __init__(self) -> None:
+        self._counts: dict[str, int] = {}
+
+    def count(self, key: str) -> int:
+        return self._counts.get(key, 0)
+
+    def acquire(self, key: str, limit: int | None) -> Callable[[], None]:
+        current = self._counts.get(key, 0)
+        if limit is not None and current >= limit:
+            raise InProgressLimitExceeded(limit, current)
+        self._counts[key] = current + 1
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            remaining = self._counts.get(key, 0) - 1
+            if remaining > 0:
+                self._counts[key] = remaining
+            else:
+                self._counts.pop(key, None)
+
+        return release
+
+
+in_progress = InProgressCounter()
 
 
 class AdmissionRejected(Exception):
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, retry_after: int | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
+        # 依佇列長度估算的建議重試秒數；None 時由呼叫端用預設值
+        self.retry_after = retry_after
 
 
 @dataclass(eq=False)
@@ -100,12 +192,36 @@ class AdmissionTicket:
     sequence: int
     deadline: float
     wait_remaining: float
+    # 帳號；None 時不參與使用者之間的輪流（每張票各自一份）
+    user: str | None = None
     waited_seconds: float = 0.0
+    # 公平排隊的輪次：越小越先放行，同輪依 sequence
+    tag: int = 0
+
+
+@dataclass(eq=False)
+class _Waiter:
+    ticket: AdmissionTicket
+    future: asyncio.Future[AdmissionLease]
+
+    @property
+    def order(self) -> tuple[int, int]:
+        return (self.ticket.tag, self.ticket.sequence)
+
+    @property
+    def owner(self) -> object:
+        return self.ticket.user if self.ticket.user is not None else self.ticket
 
 
 @dataclass
 class ModelAdmission:
     active: int = 0
+    next_release_at: float = float("-inf")
+    # 最近一次放行的輪次
+    virtual: int = 0
+    waiters: list[_Waiter] = field(default_factory=list)
+    # 各使用者最後一個請求（排隊中或已放行）的輪次；落後目前輪次的就不用記
+    user_tags: dict[str, int] = field(default_factory=dict)
     cooldown_until: float = 0.0
     epoch: int = 0
     failures: int = 0
@@ -135,32 +251,53 @@ class AdmissionLease:
         self._queue.release(self)
 
 
+def _default_capacity(model: str | None) -> int:
+    return model_capacity.capacity_for(model)
+
+
+def _default_seats(model: str | None) -> int:
+    return model_capacity.seats_for(model)
+
+
 class AdmissionQueue:
-    """Process-local bounded scheduling: model FIFO, completion-driven dispatch."""
+    """Process-local fair scheduling（每個模型一個佇列，依模型容量的速率放行）。
+
+    - 每個模型每隔 ``60 / (容量 × 0.9)`` 秒放行一個，而且處理中的請求數不超過
+      該模型的處理席位（vLLM ``max_num_seqs``）；所有模型合計不超過
+      ``AI_PROXY_MAX_PROCESSING``。生成可長達 30 分鐘，只限速率會讓處理中的請求
+      無限累積，在 vLLM 內部排隊、拖慢所有人。席位不分長短請求，滿了就照輪次等。
+    - 同一模型內依使用者輪流（輪次 tag）：每個人的第一個請求都排在任何人的第二個
+      之前；同一使用者依送出順序。剛加入的人從目前輪次開始，不會排到已在等的人後面。
+    - 每個模型最多排 ``容量 × 0.9 × 排隊時限 × 110/120 / 60`` 個（留 10 秒緩衝）；滿了時，若新請求的使用者
+      排得比排最多的人少，就踢掉那個人最新的一個讓位，否則拒絕新請求。
+    - LiteLLM 回 429（防線被觸發）時暫停該模型，之後先放一個 probe 確認恢復。
+    """
 
     def __init__(
         self,
         *,
-        max_active: int,
-        max_waiting: int,
-        wait_timeout_seconds: float,
-        model_max_active: int = AI_PROXY_MODEL_MAX_ACTIVE,
+        wait_timeout_seconds: float = AI_PROXY_QUEUE_TIMEOUT_SECONDS,
+        max_in_progress: int = AI_PROXY_MAX_IN_PROGRESS,
+        capacity: Callable[[str | None], int] = _default_capacity,
+        seats: Callable[[str | None], int] = _default_seats,
+        max_processing: int = AI_PROXY_MAX_PROCESSING,
         clock: Callable[[], float] = time.monotonic,
+        call_later: Callable[[float, Callable[[], None]], Any] | None = None,
     ) -> None:
-        self.max_active = max_active
-        self.max_waiting = max_waiting
         self.wait_timeout_seconds = wait_timeout_seconds
-        self.model_max_active = model_max_active
+        self.max_in_progress = max_in_progress
+        self.capacity = capacity
+        self.seats = seats
+        self.max_processing = max_processing
         self.clock = clock
+        self._call_later = call_later
         self._models: dict[str | None, ModelAdmission] = {}
-        self._waiters: list[tuple[AdmissionTicket, asyncio.Future[AdmissionLease]]] = []
         self._leases: set[AdmissionLease] = set()
-        # active request 也預留重排位置；避免 20 active + 40 waiter 同時 429
-        # 時，已准入 request 被迫因重排 queue full 失敗或突破 waiting 上限。
+        # 從收下到結束（排隊＋處理中）的請求；整體上限 max_in_progress
         self._retained: set[AdmissionTicket] = set()
         self.requests: set[asyncio.Task[Any]] = set()
         self._sequence = 0
-        self._timer: asyncio.TimerHandle | None = None
+        self._timer: Any = None
         self.closed = False
         # 上一次寫過的 per-model gauge label；這一輪消失的要歸零，否則停在舊值
         self._model_metric_labels: set[str] = set()
@@ -172,29 +309,65 @@ class AdmissionQueue:
 
     @property
     def waiting(self) -> int:
-        return len(self._waiters)
+        return sum(len(state.waiters) for state in self._models.values())
 
     @property
     def full(self) -> bool:
-        return len(self._retained) >= max(self.max_active, self.max_waiting)
+        return len(self._retained) >= self.max_in_progress
+
+    def release_interval(self, model: str | None) -> float:
+        return 60.0 / (max(1, self.capacity(model)) * AI_PROXY_RELEASE_RATIO)
+
+    def queue_limit(self, model: str | None) -> int:
+        per_minute = max(1, self.capacity(model)) * AI_PROXY_RELEASE_RATIO
+        budget = self.wait_timeout_seconds * (
+            1 - AI_PROXY_QUEUE_MARGIN_SECONDS / AI_PROXY_QUEUE_TIMEOUT_SECONDS
+        )
+        return max(1, math.floor(per_minute * budget / 60.0 + 1e-9))
+
+    def retry_after(self, model: str | None, position: int) -> int:
+        """排在第 position 個大約要等幾秒（1 至排隊時限）。"""
+        estimate = math.ceil(position * self.release_interval(model))
+        return max(1, min(math.ceil(self.wait_timeout_seconds), estimate))
+
+    def _schedule(self, delay: float, callback: Callable[[], None]) -> Any:
+        if self._call_later is not None:
+            return self._call_later(delay, callback)
+        return asyncio.get_running_loop().call_later(delay, callback)
 
     def discard(self, ticket: AdmissionTicket) -> None:
         if ticket in self._retained:
             self._retained.discard(ticket)
             self._update_metrics()
 
+    def _overloaded_retry_after(self) -> int:
+        rates = [
+            60.0 / self.release_interval(model)
+            for model, state in self._models.items()
+            if state.waiters
+        ]
+        if not rates:
+            return 1
+        estimate = math.ceil(self.waiting * 60.0 / sum(rates))
+        return max(1, min(math.ceil(self.wait_timeout_seconds), estimate))
+
     def reserve(self, ticket: AdmissionTicket) -> None:
         if self.closed:
             raise AdmissionRejected("shutdown")
-        if ticket not in self._retained and self.full:
-            ai_metrics.record_proxy_admission_rejection("queue_full")
-            raise AdmissionRejected("queue_full")
-        if ticket not in self._retained:
-            self._retained.add(ticket)
-            self._update_metrics()
+        if ticket in self._retained:
+            return
+        if self.full:
+            ai_metrics.record_proxy_admission_rejection("overloaded")
+            raise AdmissionRejected("overloaded", self._overloaded_retry_after())
+        self._retained.add(ticket)
+        self._update_metrics()
 
     def ticket(
-        self, model: str | None = None, *, deadline: float | None = None
+        self,
+        model: str | None = None,
+        *,
+        deadline: float | None = None,
+        user: str | None = None,
     ) -> AdmissionTicket:
         self._sequence += 1
         return AdmissionTicket(
@@ -202,6 +375,7 @@ class AdmissionQueue:
             self._sequence,
             deadline if deadline is not None else float("inf"),
             self.wait_timeout_seconds,
+            user,
         )
 
     async def acquire(self, ticket: AdmissionTicket | None = None) -> AdmissionLease:
@@ -213,36 +387,19 @@ class AdmissionQueue:
             raise AdmissionRejected("request_timeout")
         if ticket.wait_remaining <= 0:
             ai_metrics.record_proxy_admission_rejection("timeout")
-            raise AdmissionRejected("timeout")
+            raise AdmissionRejected("timeout", self.retry_after(ticket.model, 1))
         state = self._models.setdefault(ticket.model, ModelAdmission())
-        if ticket not in self._retained and self.full:
-            ai_metrics.record_proxy_admission_rejection("queue_full")
-            self._prune()
-            raise AdmissionRejected("queue_full")
-        earlier_waiting = any(
-            not f.done()
-            and t.sequence < ticket.sequence
-            and self._eligible(self._models[t.model])
-            for t, f in self._waiters
-        )
-        same_model_waiting = any(
-            not f.done() and t.model == ticket.model and t.sequence < ticket.sequence
-            for t, f in self._waiters
-        )
-        if not earlier_waiting and not same_model_waiting and self._eligible(state):
-            return self._grant(ticket, state)
-        if self.waiting >= self.max_waiting:
-            self.dispatch()
-        if self.waiting >= self.max_waiting:
-            ai_metrics.record_proxy_admission_rejection("queue_full")
-            self._prune()
-            raise AdmissionRejected("queue_full")
-        waiter: asyncio.Future[AdmissionLease] = (
-            asyncio.get_running_loop().create_future()
-        )
-        self._waiters.append((ticket, waiter))
+        last = state.user_tags.get(ticket.user, 0) if ticket.user is not None else 0
+        ticket.tag = max(state.virtual, last + 1)
+        if not state.waiters and self._eligible(ticket.model, state, started):
+            self._remember(state, ticket)
+            return self._grant(ticket, state, started)
+        if len(state.waiters) >= self.queue_limit(ticket.model):
+            self._make_room(ticket, state)
+        waiter = _Waiter(ticket, asyncio.get_running_loop().create_future())
+        self._remember(state, ticket)
+        bisect.insort(state.waiters, waiter, key=lambda item: item.order)
         self._retained.add(ticket)
-        self._waiters.sort(key=lambda item: item[0].sequence)
         self._update_metrics()
         timeout = min(ticket.wait_remaining, ticket.deadline - started)
         reason = (
@@ -250,17 +407,16 @@ class AdmissionQueue:
             if ticket.deadline - started <= ticket.wait_remaining
             else "timeout"
         )
-        handle = asyncio.get_running_loop().call_later(
-            timeout, self._expire, waiter, reason
-        )
+        handle = self._schedule(timeout, lambda: self._expire(waiter, reason))
         self.dispatch()
         try:
-            lease = await waiter
+            lease = await waiter.future
             lease.owner = asyncio.current_task()
             return lease
         except BaseException as exc:
-            if waiter.done() and not waiter.cancelled() and waiter.exception() is None:
-                waiter.result().release()
+            future = waiter.future
+            if future.done() and not future.cancelled() and future.exception() is None:
+                future.result().release()
             self._retained.discard(ticket)
             if isinstance(exc, asyncio.CancelledError):
                 ai_metrics.record_proxy_admission_rejection("cancelled")
@@ -268,25 +424,68 @@ class AdmissionQueue:
         finally:
             handle.cancel()
             with suppress(ValueError):
-                self._waiters.remove((ticket, waiter))
+                state.waiters.remove(waiter)
             elapsed = max(0.0, self.clock() - started)
             ticket.wait_remaining -= elapsed
             ticket.waited_seconds += elapsed
             self.dispatch()
 
-    def _eligible(self, state: ModelAdmission) -> bool:
+    def _make_room(self, ticket: AdmissionTicket, state: ModelAdmission) -> None:
+        """佇列已滿：從排最多的人身上讓位，或拒絕新請求。"""
+        counts: dict[object, int] = {}
+        newest: dict[object, _Waiter] = {}
+        for waiter in state.waiters:
+            counts[waiter.owner] = counts.get(waiter.owner, 0) + 1
+            current = newest.get(waiter.owner)
+            if current is None or waiter.ticket.sequence > current.ticket.sequence:
+                newest[waiter.owner] = waiter
+        mine = counts.get(ticket.user if ticket.user is not None else ticket, 0)
+        victim_owner = max(
+            counts, key=lambda owner: (counts[owner], newest[owner].ticket.sequence)
+        )
+        retry_after = self.retry_after(ticket.model, len(state.waiters))
+        if mine >= counts[victim_owner]:
+            ai_metrics.record_proxy_admission_rejection("queue_full")
+            raise AdmissionRejected("queue_full", retry_after)
+        victim = newest[victim_owner]
+        state.waiters.remove(victim)
+        if victim.ticket.user is not None:
+            # 被踢掉的是這個人最新的一個：他下一個請求沿用這一輪
+            state.user_tags[victim.ticket.user] = victim.ticket.tag - 1
+        if not victim.future.done():
+            ai_metrics.record_proxy_admission_rejection("displaced")
+            victim.future.set_exception(AdmissionRejected("displaced", retry_after))
+
+    @staticmethod
+    def _remember(state: ModelAdmission, ticket: AdmissionTicket) -> None:
+        if ticket.user is not None:
+            state.user_tags[ticket.user] = ticket.tag
+
+    def _eligible(self, model: str | None, state: ModelAdmission, now: float) -> bool:
+        # 席位滿時不排計時器：處理中的請求結束 release() 時會再 dispatch
         return (
-            self.active < self.max_active
-            and state.active < self.model_max_active
-            and self.clock() >= state.cooldown_until
+            not self.closed
+            and now >= state.next_release_at
+            and now >= state.cooldown_until
             and (not state.recovering or state.probe is None)
+            and state.active < max(1, self.seats(model))
+            and self.active < self.max_processing
         )
 
-    def _grant(self, ticket: AdmissionTicket, state: ModelAdmission) -> AdmissionLease:
+    def _grant(
+        self, ticket: AdmissionTicket, state: ModelAdmission, now: float
+    ) -> AdmissionLease:
         lease = AdmissionLease(self, ticket, state.epoch, probe=state.recovering)
         self._leases.add(lease)
         self._retained.add(ticket)
         state.active += 1
+        if ticket.tag > state.virtual:
+            state.virtual = ticket.tag
+            state.user_tags = {
+                user: tag for user, tag in state.user_tags.items() if tag >= ticket.tag
+            }
+        # 從實際放行時間起算，相鄰兩次放行至少隔一個間隔
+        state.next_release_at = now + self.release_interval(ticket.model)
         if lease.probe:
             state.probe = lease
         self._update_metrics()
@@ -334,7 +533,7 @@ class AdmissionQueue:
                 lease.ticket.model or "other", "probe_failure"
             )
         ai_metrics.observe_proxy_cooldown(lease.ticket.model or "other", delay)
-        # 先更新 cooldown 再釋放 slot，避免放出同模型 waiter。
+        # 先更新 cooldown 再釋放，避免放出同模型 waiter。
         # 不在這裡 dispatch；呼叫端緊接著以原 sequence acquire，才一起遞補。
         lease._released = True
         self._leases.remove(lease)
@@ -347,79 +546,57 @@ class AdmissionQueue:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
-        blocked: set[str | None] = set()
-        for ticket, waiter in list(self._waiters):
-            if waiter.done():
-                self._waiters.remove((ticket, waiter))
-                continue
-            if self.clock() >= ticket.deadline:
-                self._expire(waiter, "request_timeout")
-                continue
-            state = self._models[ticket.model]
-            if ticket.model in blocked or not self._eligible(state):
-                blocked.add(ticket.model)
-                continue
-            self._waiters.remove((ticket, waiter))
-            waiter.set_result(self._grant(ticket, state))
-        if not self.closed:
-            wakeups = [
-                self._models[t.model].cooldown_until
-                for t, f in self._waiters
-                if not f.done() and self._models[t.model].cooldown_until > self.clock()
-            ]
-            if wakeups:
-                self._timer = asyncio.get_running_loop().call_later(
-                    max(0.0, min(wakeups) - self.clock()), self.dispatch
-                )
-        self._update_metrics()
-        self._prune()
-
-    def _expire(
-        self, waiter: asyncio.Future[AdmissionLease], reason: str = "timeout"
-    ) -> None:
-        if not waiter.done():
-            ai_metrics.record_proxy_admission_rejection("timeout")
-            waiter.set_exception(AdmissionRejected(reason))
-
-    def _prune(self) -> None:
-        waiting_models = {t.model for t, f in self._waiters if not f.done()}
+        now = self.clock()
+        wake: float | None = None
         for model, state in list(self._models.items()):
+            state.waiters = [w for w in state.waiters if not w.future.done()]
+            if state.waiters and self._eligible(model, state, now):
+                waiter = state.waiters.pop(0)
+                waiter.future.set_result(self._grant(waiter.ticket, state, now))
+            if state.waiters and not self.closed:
+                due = max(state.next_release_at, state.cooldown_until)
+                if due > now and (not state.recovering or state.probe is None):
+                    wake = due if wake is None else min(wake, due)
+        if wake is not None:
+            self._timer = self._schedule(wake - now, self.dispatch)
+        self._update_metrics()
+        self._prune(now)
+
+    def _expire(self, waiter: _Waiter, reason: str = "timeout") -> None:
+        if not waiter.future.done():
+            ai_metrics.record_proxy_admission_rejection("timeout")
+            waiter.future.set_exception(
+                AdmissionRejected(reason, self.retry_after(waiter.ticket.model, 1))
+            )
+
+    def _prune(self, now: float) -> None:
+        for model, state in list(self._models.items()):
+            # 放行間隔與 cooldown 還沒過的模型要留著，否則下一個請求會插隊
             if (
                 not state.active
-                and model not in waiting_models
+                and not state.waiters
                 and not state.recovering
+                and now >= state.next_release_at
+                and now >= state.cooldown_until
             ):
                 del self._models[model]
 
     def _update_metrics(self) -> None:
-        active_tickets = {lease.ticket for lease in self._leases}
-        waiting_tickets = [
-            ticket
-            for ticket in self._retained
-            if ticket not in active_tickets
-        ]
+        # 全域 waiting：已收下、還沒放行（含查模型目錄中）；各模型只算佇列中的
+        granted = {lease.ticket for lease in self._leases}
         ai_metrics.update_proxy_admission(
-            active=self.active, waiting=len(waiting_tickets)
+            active=self.active, waiting=len(self._retained - granted)
         )
         counts: dict[str, tuple[int, int]] = {}
         for model, state in self._models.items():
             label = ai_metrics.model_label(model or "other", served=False)
-            active, waiting = counts.get(label, (0, 0))
-            counts[label] = (
-                active + state.active,
-                waiting,
-            )
-        for ticket in waiting_tickets:
-            label = ai_metrics.model_label(ticket.model or "other", served=False)
-            active, waiting = counts.get(label, (0, 0))
-            counts[label] = (active, waiting + 1)
-        # 入口 reserve 時 ticket 還沒對到模型（算在 other），對到後 other 就不在
-        # counts 裡；沒有歸零的話 other 的 waiting 會一直停在舊值。
+            active, queued = counts.get(label, (0, 0))
+            counts[label] = (active + state.active, queued + len(state.waiters))
         for label in self._model_metric_labels - counts.keys():
             counts[label] = (0, 0)
-        for label, (active, waiting) in counts.items():
+        for label, (active, queued) in counts.items():
             ai_metrics.update_proxy_model_admission(
-                label, active=active, waiting=waiting
+                label, active=active, waiting=queued
             )
         self._model_metric_labels = {
             label for label, value in counts.items() if value != (0, 0)
@@ -430,10 +607,11 @@ class AdmissionQueue:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
-        for _, waiter in self._waiters:
-            if not waiter.done():
-                waiter.set_exception(AdmissionRejected("shutdown"))
-        self._waiters.clear()
+        for state in self._models.values():
+            for waiter in state.waiters:
+                if not waiter.future.done():
+                    waiter.future.set_exception(AdmissionRejected("shutdown"))
+            state.waiters.clear()
         owners = self.requests | {
             lease.owner for lease in self._leases if lease.owner is not None
         }
@@ -526,6 +704,8 @@ def start_relay_runtime() -> None:
     global _relay_stopping
     _relay_stopping = False
     start_usage_writer()
+    start_rejection_buffer()
+    model_capacity.ensure_started()
 
 
 def _get_relay_http_client() -> httpx.AsyncClient:
@@ -534,10 +714,10 @@ def _get_relay_http_client() -> httpx.AsyncClient:
     if client is None or getattr(client, "is_closed", False):
         client = _relay_http_client.bind(
             httpx.AsyncClient(
-                timeout=ai_api_settings.ai_api_timeout,
+                timeout=AI_PROXY_UPSTREAM_TIMEOUT,
                 limits=httpx.Limits(
-                    max_connections=AI_PROXY_MAX_ACTIVE,
-                    max_keepalive_connections=AI_PROXY_MAX_ACTIVE,
+                    max_connections=AI_PROXY_UPSTREAM_MAX_CONNECTIONS,
+                    max_keepalive_connections=AI_PROXY_UPSTREAM_MAX_CONNECTIONS,
                 ),
             )
         )
@@ -547,13 +727,7 @@ def _get_relay_http_client() -> httpx.AsyncClient:
 def _get_admission_queue() -> AdmissionQueue:
     queue = _admission_queue.current()
     if queue is None:
-        queue = _admission_queue.bind(
-            AdmissionQueue(
-                max_active=AI_PROXY_MAX_ACTIVE,
-                max_waiting=AI_PROXY_MAX_WAITING,
-                wait_timeout_seconds=AI_PROXY_QUEUE_TIMEOUT_SECONDS,
-            )
-        )
+        queue = _admission_queue.bind(AdmissionQueue())
     if _relay_stopping:
         queue.closed = True
     return queue
@@ -568,6 +742,7 @@ async def close_relay_runtime() -> None:
     if _catalogue.task is not None:
         _catalogue.task.cancel()
         await asyncio.gather(_catalogue.task, return_exceptions=True)
+    await model_capacity.close()
     cache = _get_models_cache()
     if cache.task is not None:
         cache.task.cancel()
@@ -580,6 +755,7 @@ async def close_relay_runtime() -> None:
         for task in _usage_tasks
         if not task.done() and task.get_loop() is asyncio.get_running_loop()
     }
+    await close_rejection_buffer()
     await close_usage_writer()
     if pending_usage:
         _, pending_usage = await asyncio.wait(pending_usage, timeout=2.0)
@@ -906,7 +1082,9 @@ def record_usage_safely(
 
 async def record_usage_in_threadpool(**kwargs: Any) -> None:
     """Write one usage row without blocking the FastAPI event loop."""
-    await write_usage(functools.partial(record_usage_safely, **kwargs), source="api_key")
+    await write_usage(
+        functools.partial(record_usage_safely, **kwargs), source="api_key"
+    )
 
 
 def usage_task_done(task: asyncio.Task[None]) -> None:
@@ -1040,6 +1218,11 @@ class RelayObservation:
     ticket: AdmissionTicket | None = None
     catalogue_ms: float = 0.0
     attempts: int = 0
+    # 帳號同時進行數的名額；請求結束時歸還（見 InProgressCounter）
+    release_in_progress: Callable[[], None] | None = None
+    # 第一次放行的時間；保活從這裡起算（見 AI_PROXY_KEEPALIVE_AFTER_SECONDS）
+    admitted_at: float | None = None
+    admitted: asyncio.Event = field(default_factory=asyncio.Event)
     usage: dict[str, Any] = field(
         default_factory=lambda: {
             "input_tokens": 0,
@@ -1064,6 +1247,8 @@ class RelayObservation:
         if self.finished:
             return
         self.finished = True
+        if self.release_in_progress is not None:
+            self.release_in_progress()
         # Starlette 取消 scope 不能跳過 connection/slot 清理與最後一次入帳。
         with anyio.CancelScope(shield=True):
             try:
@@ -1073,33 +1258,73 @@ class RelayObservation:
             ai_metrics.record_proxy_final_status(self.model_name, self.final_status)
             duration_ms = int((time.monotonic() - self.started_at) * 1000)
             ai_metrics.observe_call(
-                source="api_key", model=self.model_name, request_type=self.request_type,
-                record_status=self.record_status, error_message=self.error_message,
+                source="api_key",
+                model=self.model_name,
+                request_type=self.request_type,
+                record_status=self.record_status,
+                error_message=self.error_message,
                 duration_ms=duration_ms,
                 first_token_ms=self.usage.get("first_token_ms"),
                 input_tokens=self.usage.get("input_tokens", 0),
-                output_tokens=self.usage.get("output_tokens", 0), stream=self.stream,
+                output_tokens=self.usage.get("output_tokens", 0),
+                stream=self.stream,
             )
             queue_seconds = self.ticket.waited_seconds if self.ticket else 0.0
             ai_metrics.observe_proxy_queue_wait(queue_seconds, model=self.model_name)
             try:
-                logger.info("AI relay finished", extra={
-        "route": "/ai-proxy/" + next((endpoint for endpoint, kind in GENERATION_ENDPOINTS.items() if kind == self.request_type), "unknown"),
-                    "event": "ai_relay_finished", "relay_request_id": self.request_id,
-                    "source": "api_key", "model": ai_metrics.model_label(self.model_name, served=False),
-                    "request_type": self.request_type, "stream": self.stream,
-                    "outcome": ai_metrics.outcome(self.record_status, self.error_message),
-                    "terminal_reason": self.error_message or self.record_status,
-                    "catalogue_ms": round(self.catalogue_ms, 3),
-                    "queue_ms": round(queue_seconds * 1000, 3), "attempts": self.attempts,
-                    "relay_duration_ms": duration_ms,
-                    "first_output_ms": self.usage.get("first_token_ms"),
-                })
+                logger.info(
+                    "AI relay finished",
+                    extra={
+                        "route": "/ai-proxy/"
+                        + next(
+                            (
+                                endpoint
+                                for endpoint, kind in GENERATION_ENDPOINTS.items()
+                                if kind == self.request_type
+                            ),
+                            "unknown",
+                        ),
+                        "event": "ai_relay_finished",
+                        "relay_request_id": self.request_id,
+                        "source": "api_key",
+                        "model": ai_metrics.model_label(self.model_name, served=False),
+                        "request_type": self.request_type,
+                        "stream": self.stream,
+                        "outcome": ai_metrics.outcome(
+                            self.record_status, self.error_message
+                        ),
+                        "terminal_reason": self.error_message or self.record_status,
+                        "catalogue_ms": round(self.catalogue_ms, 3),
+                        "queue_ms": round(queue_seconds * 1000, 3),
+                        "attempts": self.attempts,
+                        "relay_duration_ms": duration_ms,
+                        "first_output_ms": self.usage.get("first_token_ms"),
+                    },
+                )
             except Exception:
                 logger.exception(
                     "Failed to log AI relay summary: request_id=%s", self.request_id
                 )
-            if len(_usage_tasks) >= AI_PROXY_MAX_WAITING:
+            if self.error_message in AI_QUEUE_REJECTION_CODES:
+                get_rejection_buffer().add(
+                    {
+                        "user_id": self.user.id,
+                        "credential_id": self.credential.id,
+                        "model_name": self.model_name,
+                        "call_type": self.request_type,
+                        "request_id": self.request_id,
+                        "request_duration_ms": duration_ms,
+                        "stream": self.stream,
+                        "status": self.record_status,
+                        "error_message": self.error_message,
+                        "started_at": self.started_at_utc,
+                        "completed_at": datetime.now(timezone.utc),
+                        "input_tokens": self.usage["input_tokens"],
+                        "output_tokens": self.usage["output_tokens"],
+                    }
+                )
+                return
+            if len(_usage_tasks) >= AI_PROXY_MAX_USAGE_TASKS:
                 metrics.AI_USAGE_WRITES.labels(source="api_key", result="dropped").inc()
                 ai_metrics.record_proxy_event(self.model_name, "usage_backlog_full")
                 logger.warning(
@@ -1298,12 +1523,24 @@ async def stream_upstream_response(
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     line_buffer = ""
     terminal = StreamTerminalState()
+    pending: asyncio.Task[bytes | None] | None = None
     try:
         iterator = upstream.aiter_raw().__aiter__()
         while True:
-            try:
-                chunk = await await_before(anext(iterator), deadline, deadline_reason)
-            except StopAsyncIteration:
+            if pending is None:
+                pending = asyncio.create_task(_next_chunk(iterator))
+            done, _ = await await_before(
+                asyncio.wait({pending}, timeout=AI_PROXY_KEEPALIVE_INTERVAL_SECONDS),
+                deadline,
+                deadline_reason,
+            )
+            if not done:
+                # 長 prompt 的首字或慢速模型：上游暫時沒資料，送 SSE 註解保活
+                yield SSE_KEEPALIVE
+                continue
+            reading, pending = pending, None
+            chunk = reading.result()
+            if chunk is None:
                 break
             line_buffer += decoder.decode(chunk)
             while parsed_line := pop_sse_line(line_buffer):
@@ -1323,9 +1560,7 @@ async def stream_upstream_response(
             update_stream_terminal(line, terminal, request_type=request_type)
         if line_buffer:
             update_stream_usage(line_buffer, observation.usage, started_at=started_at)
-            update_stream_terminal(
-                line_buffer, terminal, request_type=request_type
-            )
+            update_stream_terminal(line_buffer, terminal, request_type=request_type)
         if terminal.failed:
             observation.record_status = "error"
             observation.error_message = "upstream_stream_error"
@@ -1352,11 +1587,22 @@ async def stream_upstream_response(
         logger.warning("AI API upstream stream failed: request_id=%s", request_id)
         raise
     finally:
+        if pending is not None:
+            pending.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(pending, return_exceptions=True)
         if managed:
             with anyio.CancelScope(shield=True):
                 await observation.close_attempt()
         else:
             await observation.finish()
+
+
+async def _next_chunk(iterator: Any) -> bytes | None:
+    try:
+        return await anext(iterator)
+    except StopAsyncIteration:
+        return None
 
 
 @dataclass
@@ -1430,8 +1676,8 @@ async def public_models() -> set[str]:
         state.loop = loop
     if time.monotonic() < state.until:
         return state.models
-    if state.waiters >= AI_PROXY_MAX_WAITING:
-        raise AdmissionRejected("queue_full")
+    if state.waiters >= AI_PROXY_MAX_IN_PROGRESS:
+        raise AdmissionRejected("overloaded")
     if state.task is None:
         state.task = asyncio.create_task(fetch_public_models())
     state.waiters += 1
@@ -1446,6 +1692,13 @@ async def public_models() -> set[str]:
             state.task = None
 
 
+def leave_ingress(request: Request) -> None:
+    """請求進入佇列後不再佔排隊前的入口名額（重複呼叫無害）。"""
+    release = request.scope.get(AI_INGRESS_RELEASE_KEY)
+    if release is not None:
+        release()
+
+
 async def relay_generation(
     *,
     endpoint: str,
@@ -1454,6 +1707,7 @@ async def relay_generation(
     model_name: str,
     user: Any,
     credential: Any,
+    release_in_progress: Callable[[], None] | None = None,
 ) -> Response:
     observation = RelayObservation(
         user,
@@ -1464,44 +1718,54 @@ async def relay_generation(
         time.monotonic(),
         datetime.now(timezone.utc),
         payload.get("stream") is True,
+        release_in_progress=release_in_progress,
     )
     queue = _get_admission_queue()
     response_deadline = observation.started_at + AI_PROXY_REQUEST_TIMEOUT_SECONDS
     # 為終止 JSON／best-effort 入帳保留最多 2 秒，整筆仍受原始 D 限制。
     deadline = response_deadline - min(2.0, AI_PROXY_REQUEST_TIMEOUT_SECONDS * 0.05)
     # 序號、等待預算與期限在入口建立，所有重排共用。
-    ticket = queue.ticket(deadline=deadline)
+    ticket = queue.ticket(deadline=deadline, user=str(user.id))
     observation.ticket = ticket
     owner = asyncio.current_task()
     handed_off = False
+    response: Response | None = None
     if owner is not None:
         queue.requests.add(owner)
+    attempts = asyncio.create_task(
+        _relay_attempts(
+            endpoint=endpoint,
+            request=request,
+            payload=payload,
+            observation=observation,
+            queue=queue,
+            ticket=ticket,
+        )
+    )
     try:
         response = await until_disconnect(
-            request,
-            _relay_attempts(
-                endpoint=endpoint,
-                request=request,
-                payload=payload,
-                observation=observation,
-                queue=queue,
-                ticket=ticket,
-            ),
+            request, _response_or_keepalive(attempts, observation)
         )
-        if (
-            isinstance(response, RelayStreamingResponse)
-            and observation.lease is not None
-        ):
-            observation.lease.owner = owner
-        elif not isinstance(response, RelayStreamingResponse):
-            await observation.close_attempt()
-            response = RelayResponse(response, observation, queue, response_deadline)
+        if response is None:
+            # 放行後 30 秒還沒有回應：先回 200 保活，之後的結果由它接著送
+            response = RelayKeepAliveResponse(
+                attempts, observation, queue, ticket, response_deadline
+            )
+        else:
+            response = await _deliverable(
+                response, observation, queue, response_deadline, owner
+            )
         handed_off = True
         return response
     except asyncio.CancelledError:
         observation.record_status = "cancelled"
         observation.error_message = (
-            "backend_shutdown" if queue.closed else "client_disconnected"
+            "backend_shutdown"
+            if queue.closed
+            # 還沒送出任何一次上游請求：排隊中（含模型目錄查詢）斷線
+            else "queue_cancelled"
+            if observation.attempts == 0
+            else "client_disconnected"
         )
         observation.final_status = 503 if queue.closed else 499
         raise
@@ -1509,10 +1773,155 @@ async def relay_generation(
         if owner is not None:
             queue.requests.discard(owner)
         if not handed_off:
+            await _cancel_attempts(attempts)
             queue.discard(ticket)
             await observation.finish()
-        elif not isinstance(response, RelayStreamingResponse):
+        elif isinstance(response, RelayResponse):
             queue.discard(ticket)
+
+
+async def _response_or_keepalive(
+    attempts: asyncio.Task[Response], observation: RelayObservation
+) -> Response | None:
+    """等到有回應就回傳；放行後滿 30 秒仍沒有回應則回傳 None（改走保活）。"""
+    admitted = asyncio.create_task(observation.admitted.wait())
+    try:
+        await asyncio.wait({attempts, admitted}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        admitted.cancel()
+    if not attempts.done() and observation.admitted_at is not None:
+        remaining = (
+            observation.admitted_at
+            + AI_PROXY_KEEPALIVE_AFTER_SECONDS
+            - time.monotonic()
+        )
+        await asyncio.wait({attempts}, timeout=max(0.0, remaining))
+    if attempts.done():
+        return attempts.result()
+    return None
+
+
+async def _cancel_attempts(attempts: asyncio.Task[Response]) -> None:
+    if attempts.done():
+        return
+    attempts.cancel()
+    with anyio.CancelScope(shield=True):
+        await asyncio.gather(attempts, return_exceptions=True)
+
+
+async def _deliverable(
+    response: Response,
+    observation: RelayObservation,
+    queue: AdmissionQueue,
+    response_deadline: float,
+    owner: asyncio.Task[Any] | None,
+) -> RelayStreamingResponse | RelayResponse:
+    if isinstance(response, RelayStreamingResponse):
+        if observation.lease is not None:
+            observation.lease.owner = owner
+        return response
+    await observation.close_attempt()
+    return RelayResponse(response, observation, queue, response_deadline)
+
+
+class RelayKeepAliveResponse(Response):
+    """放行後 30 秒仍無回應的請求：先送 200 並定期保活，結果出來再接著送。
+
+    stream 送 SSE 註解，non-stream 送 JSON 允許的前導換行，讓沿路代理的閒置
+    計時歸零。200 已送出，之後的錯誤只能放在本文：non-stream 是 OpenAI 格式的
+    錯誤 JSON，stream 是一個 ``data:`` 錯誤事件。
+    """
+
+    def __init__(
+        self,
+        attempts: asyncio.Task[Response],
+        observation: RelayObservation,
+        queue: AdmissionQueue,
+        ticket: AdmissionTicket,
+        response_deadline: float,
+    ) -> None:
+        self.attempts = attempts
+        self.observation = observation
+        self.queue = queue
+        self.ticket = ticket
+        self.response_deadline = response_deadline
+        self.status_code = 200
+        self.media_type = (
+            "text/event-stream" if observation.stream else "application/json"
+        )
+        self.background = None
+        self.keepalive = SSE_KEEPALIVE if observation.stream else JSON_KEEPALIVE
+        self.init_headers(
+            {"x-request-id": observation.request_id, **_STREAM_RESPONSE_HEADERS}
+        )
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        observation = self.observation
+        owner = asyncio.current_task()
+        if owner is not None:
+            self.queue.requests.add(owner)
+        delivered: Response | None = None
+        try:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": self.status_code,
+                    "headers": self.raw_headers,
+                }
+            )
+            result = await until_receive_disconnect(receive, self._keep_alive(send))
+            delivered = await _deliverable(
+                result, observation, self.queue, self.response_deadline, owner
+            )
+            sse_error = observation.stream and isinstance(delivered, RelayResponse)
+            await delivered(scope, receive, _body_only(send, sse=sse_error))
+        except (asyncio.CancelledError, OSError, ClientDisconnect):
+            if delivered is None:
+                observation.record_status = "cancelled"
+                observation.error_message = (
+                    "backend_shutdown" if self.queue.closed else "client_disconnected"
+                )
+                observation.final_status = 503 if self.queue.closed else 499
+            raise
+        finally:
+            if owner is not None:
+                self.queue.requests.discard(owner)
+            if delivered is None:
+                await _cancel_attempts(self.attempts)
+                self.queue.discard(self.ticket)
+                await observation.finish()
+            elif isinstance(delivered, RelayResponse):
+                self.queue.discard(self.ticket)
+
+    async def _keep_alive(self, send: Any) -> Response:
+        while True:
+            done, _ = await asyncio.wait(
+                {self.attempts}, timeout=AI_PROXY_KEEPALIVE_INTERVAL_SECONDS
+            )
+            if done:
+                return self.attempts.result()
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": self.keepalive,
+                    "more_body": True,
+                }
+            )
+
+
+def _body_only(
+    send: Any, *, sse: bool
+) -> Callable[[Mapping[str, Any]], Awaitable[None]]:
+    """接手已送出 200 的回應：略過第二次 response.start；stream 的錯誤包成 SSE 事件。"""
+
+    async def forward(message: Mapping[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            return
+        if sse and message["type"] == "http.response.body" and message.get("body"):
+            message = {**message, "body": b"data: " + message["body"] + b"\n\n"}
+        await send(message)
+
+    return forward
 
 
 async def _relay_attempts(
@@ -1527,14 +1936,8 @@ async def _relay_attempts(
     generation_deadline: float | None = None
     attempt = 0
     try:
-        if queue.closed:
-            raise AdmissionRejected("shutdown")
-        if queue.full or (
-            queue.active >= queue.max_active and queue.waiting >= queue.max_waiting
-        ):
-            ai_metrics.record_proxy_admission_rejection("queue_full")
-            raise AdmissionRejected("queue_full")
         queue.reserve(ticket)
+        leave_ingress(request)
         discovery_started = time.monotonic()
         try:
             names = await await_before(
@@ -1571,8 +1974,10 @@ async def _relay_attempts(
                 )
             observation.lease.owner = asyncio.current_task()
             if generation_deadline is None:
+                observation.admitted_at = time.monotonic()
+                observation.admitted.set()
                 generation_deadline = (
-                    time.monotonic() + AI_PROXY_GENERATION_TIMEOUT_SECONDS
+                    observation.admitted_at + AI_PROXY_GENERATION_TIMEOUT_SECONDS
                 )
             deadline = min(ticket.deadline, generation_deadline)
             deadline_reason = (
@@ -1688,16 +2093,15 @@ async def _relay_attempts(
                 code="upstream_unavailable",
             )
         observation.error_message = (
-            exc.reason
-            if exc.reason.startswith("queue_")
-            else f"queue_{exc.reason}"
+            exc.reason if exc.reason.startswith("queue_") else f"queue_{exc.reason}"
         )
+        retry_after = exc.retry_after or AI_PROXY_RETRY_AFTER_SECONDS
         return openai_error(
             503,
             "AI service is busy. Please retry shortly.",
             error_type="api_error",
             code="server_busy",
-            headers={"Retry-After": str(AI_PROXY_RETRY_AFTER_SECONDS)},
+            headers={"Retry-After": str(retry_after)},
         )
     except RelayDeadline as exc:
         if exc.reason == "catalogue_timeout":
@@ -1722,8 +2126,11 @@ async def _relay_attempts(
             error_type="api_connection_error",
             code="upstream_unavailable",
         )
-    except httpx.RequestError:
+    except httpx.RequestError as exc:
         observation.error_message = "upstream_unavailable"
+        if isinstance(exc, httpx.PoolTimeout):
+            # 放行後還在等連線：處理席位總和超過連線數，屬設定錯誤
+            ai_metrics.record_proxy_event(ticket.model or "other", "pool_timeout")
         logger.warning(
             "AI relay unavailable: reason=%s request_id=%s",
             observation.error_message,
@@ -1806,7 +2213,7 @@ async def _models_response(request: Request) -> Response:
         return _clone_models_response(cache.response)
     if cache.task is not None and cache.task.done():
         cache.task = None
-    if cache.waiters >= AI_PROXY_MAX_WAITING or (
+    if cache.waiters >= AI_PROXY_MAX_IN_PROGRESS or (
         cache.task is not None and cache.task_key != key
     ):
         return _models_busy()
@@ -1880,9 +2287,7 @@ async def _fetch_models_response(request: Request) -> Response:
     headers.pop("x-request-id", None)
     try:
         upstream = await await_before(
-            _get_relay_http_client().get(
-                target_url, headers=headers, timeout=10
-            ),
+            _get_relay_http_client().get(target_url, headers=headers, timeout=10),
             time.monotonic() + 10.0,
             "catalogue_timeout",
         )
