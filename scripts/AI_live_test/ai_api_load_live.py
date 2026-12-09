@@ -18,11 +18,11 @@ Capacity scenarios send to one model; each key (one student account) carries at
 most the account's ``max_in_progress`` requests at once, read from
 ``/rate-limit/status`` before anything is sent.  The keys must belong to
 different non-admin accounts; every key is checked before and after a scenario.
-With model capacity C the queue holds floor(1.8 * C) requests (C = 10 -> 18):
+With model capacity C the queue holds floor(1.65 * C) requests (C = 10 -> 16):
 
-    python scripts/AI_live_test/ai_api_load_live.py --scenario burst --model M --total 18 --keys 10
+    python scripts/AI_live_test/ai_api_load_live.py --scenario burst --model M --total 16 --keys 10
     python scripts/AI_live_test/ai_api_load_live.py --scenario fairness --model M --keys 10
-    python scripts/AI_live_test/ai_api_load_live.py --scenario overflow --model M --total 28 --keys 10
+    python scripts/AI_live_test/ai_api_load_live.py --scenario overflow --model M --total 26 --keys 10
     python scripts/AI_live_test/ai_api_load_live.py --scenario retry-storm --model M --duration 180
 
 The report is always written to ``test-results/ai-api-load/latest.json`` by
