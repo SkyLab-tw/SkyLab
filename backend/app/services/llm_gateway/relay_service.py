@@ -82,7 +82,7 @@ _STREAM_RESPONSE_HEADERS = {
     "x-accel-buffering": "no",
 }
 
-# 單一 backend process 的排隊與時限：放行依模型容量的速率，不限制同時處理數。
+# 單一 backend process 的排隊與時限：放行依模型容量的速率與處理席位。
 # 不是部署設定，避免不同環境各自漂移成無法比較的語意。
 AI_PROXY_RELEASE_RATIO = 0.9
 AI_PROXY_QUEUE_TIMEOUT_SECONDS = 120.0
@@ -111,8 +111,10 @@ AI_PROXY_UPSTREAM_TIMEOUT = httpx.Timeout(
 )
 # 整體同時進行（排隊＋處理中，所有使用者合計）：100 人 × 每人 3 個
 AI_PROXY_MAX_IN_PROGRESS = 300
-# 放行後不能再在連線池排隊：上游同時請求 ≈ 放行速率 × 生成時間
-AI_PROXY_UPSTREAM_MAX_CONNECTIONS = 256
+# 所有模型合計的處理中上限：放行後不能再在連線池排隊，所以不超過上游連線數
+AI_PROXY_MAX_PROCESSING = 256
+# 再多 1 條給模型目錄查詢（single-flight），不跟處理中的請求搶連線
+AI_PROXY_UPSTREAM_MAX_CONNECTIONS = AI_PROXY_MAX_PROCESSING + 1
 # relay 端等待入帳的 task 上限；滿了丟棄並記指標，不阻擋回應
 AI_PROXY_MAX_USAGE_TASKS = 40
 AI_PROXY_MAX_ATTEMPTS = 8
@@ -253,10 +255,17 @@ def _default_capacity(model: str | None) -> int:
     return model_capacity.capacity_for(model)
 
 
+def _default_seats(model: str | None) -> int:
+    return model_capacity.seats_for(model)
+
+
 class AdmissionQueue:
     """Process-local fair scheduling（每個模型一個佇列，依模型容量的速率放行）。
 
-    - 每個模型每隔 ``60 / (容量 × 0.9)`` 秒放行一個，不限制同時處理數。
+    - 每個模型每隔 ``60 / (容量 × 0.9)`` 秒放行一個，而且處理中的請求數不超過
+      該模型的處理席位（vLLM ``max_num_seqs``）；所有模型合計不超過
+      ``AI_PROXY_MAX_PROCESSING``。生成可長達 30 分鐘，只限速率會讓處理中的請求
+      無限累積，在 vLLM 內部排隊、拖慢所有人。席位不分長短請求，滿了就照輪次等。
     - 同一模型內依使用者輪流（輪次 tag）：每個人的第一個請求都排在任何人的第二個
       之前；同一使用者依送出順序。剛加入的人從目前輪次開始，不會排到已在等的人後面。
     - 每個模型最多排 ``容量 × 0.9 × 排隊時限 × 110/120 / 60`` 個（留 10 秒緩衝）；滿了時，若新請求的使用者
@@ -270,12 +279,16 @@ class AdmissionQueue:
         wait_timeout_seconds: float = AI_PROXY_QUEUE_TIMEOUT_SECONDS,
         max_in_progress: int = AI_PROXY_MAX_IN_PROGRESS,
         capacity: Callable[[str | None], int] = _default_capacity,
+        seats: Callable[[str | None], int] = _default_seats,
+        max_processing: int = AI_PROXY_MAX_PROCESSING,
         clock: Callable[[], float] = time.monotonic,
         call_later: Callable[[float, Callable[[], None]], Any] | None = None,
     ) -> None:
         self.wait_timeout_seconds = wait_timeout_seconds
         self.max_in_progress = max_in_progress
         self.capacity = capacity
+        self.seats = seats
+        self.max_processing = max_processing
         self.clock = clock
         self._call_later = call_later
         self._models: dict[str | None, ModelAdmission] = {}
@@ -378,7 +391,7 @@ class AdmissionQueue:
         state = self._models.setdefault(ticket.model, ModelAdmission())
         last = state.user_tags.get(ticket.user, 0) if ticket.user is not None else 0
         ticket.tag = max(state.virtual, last + 1)
-        if not state.waiters and self._eligible(state, started):
+        if not state.waiters and self._eligible(ticket.model, state, started):
             self._remember(state, ticket)
             return self._grant(ticket, state, started)
         if len(state.waiters) >= self.queue_limit(ticket.model):
@@ -448,12 +461,15 @@ class AdmissionQueue:
         if ticket.user is not None:
             state.user_tags[ticket.user] = ticket.tag
 
-    def _eligible(self, state: ModelAdmission, now: float) -> bool:
+    def _eligible(self, model: str | None, state: ModelAdmission, now: float) -> bool:
+        # 席位滿時不排計時器：處理中的請求結束 release() 時會再 dispatch
         return (
             not self.closed
             and now >= state.next_release_at
             and now >= state.cooldown_until
             and (not state.recovering or state.probe is None)
+            and state.active < max(1, self.seats(model))
+            and self.active < self.max_processing
         )
 
     def _grant(
@@ -532,9 +548,9 @@ class AdmissionQueue:
             self._timer = None
         now = self.clock()
         wake: float | None = None
-        for state in list(self._models.values()):
+        for model, state in list(self._models.items()):
             state.waiters = [w for w in state.waiters if not w.future.done()]
-            if state.waiters and self._eligible(state, now):
+            if state.waiters and self._eligible(model, state, now):
                 waiter = state.waiters.pop(0)
                 waiter.future.set_result(self._grant(waiter.ticket, state, now))
             if state.waiters and not self.closed:
@@ -2110,8 +2126,11 @@ async def _relay_attempts(
             error_type="api_connection_error",
             code="upstream_unavailable",
         )
-    except httpx.RequestError:
+    except httpx.RequestError as exc:
         observation.error_message = "upstream_unavailable"
+        if isinstance(exc, httpx.PoolTimeout):
+            # 放行後還在等連線：處理席位總和超過連線數，屬設定錯誤
+            ai_metrics.record_proxy_event(ticket.model or "other", "pool_timeout")
         logger.warning(
             "AI relay unavailable: reason=%s request_id=%s",
             observation.error_message,
