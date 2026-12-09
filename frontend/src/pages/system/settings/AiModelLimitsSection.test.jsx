@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import AiModelLimitsSection, { buildModelLimitsBody } from "./AiModelLimitsSection";
 import { withQueryClient } from "../../../queries/testing";
 
@@ -223,6 +223,98 @@ test("清空已存模型的上限照樣可以存（等於改回不限）", async
   await typeInto(limitInput("fable-a"), "");
   expect(button("QuotasTab.save").disabled).toBe(false);
   expect(limitInput("fable-a").placeholder).toBe("QuotasTab.aiUserRpmUnlimited");
+});
+
+describe("窄版收欄（樣式規範表格規則二、四）", () => {
+  /* happy-dom 沒有版面：表格區（.tableScroll）的寬度由測試指定 */
+  let tableWidth;
+  const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  beforeEach(() => {
+    tableWidth = 0;
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() { return String(this.className).includes("tableScroll") ? tableWidth : 0; },
+    });
+  });
+  afterEach(() => {
+    if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
+  });
+
+  const headers = () => [...host.querySelectorAll("thead th")].map((th) => th.textContent);
+  const colWidths = () => [...host.querySelectorAll("colgroup col")].map((col) => col.style.width);
+
+  test("筆電寬度每欄都在；開著 AI 助手時容量收進模型名稱底下，上限、狀態、操作照常", async () => {
+    tableWidth = 900;
+    await render();
+    expect(headers()).toEqual([
+      "QuotasTab.colAiModel",
+      "QuotasTab.colAiCapacity",
+      "QuotasTab.colAiUserRpm",
+      "QuotasTab.colAiStatus",
+      "QuotasTab.colActions",
+    ]);
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    tableWidth = 520;
+    await render();
+    expect(headers()).toEqual([
+      "QuotasTab.colAiModel",
+      "QuotasTab.colAiUserRpm",
+      "QuotasTab.colAiStatus",
+      "QuotasTab.colActions",
+    ]);
+    /* 收起的容量：光看數字看不出是什麼，帶欄名；沒有容量的模型不多寫一行 */
+    expect(row("fable-a").cells[0].textContent).toBe("fable-aQuotasTab.colAiCapacity 120");
+    expect(row("retired-x").cells[0].textContent).toBe("retired-x");
+    /* 上線但容量為 null：不限速，收起時照樣帶出來 */
+    expect(row("free-embed").cells[0].textContent).toBe(
+      "free-embedQuotasTab.colAiCapacity QuotasTab.aiCapacityUnlimited",
+    );
+    expect(host.querySelector("table").dataset.overflow).toBeUndefined();
+  });
+
+  test("再窄連狀態也收進模型名稱底下，移除鈕留在最後的操作欄", async () => {
+    tableWidth = 400;
+    await render();
+    expect(headers()).toEqual(["QuotasTab.colAiModel", "QuotasTab.colAiUserRpm", "QuotasTab.colActions"]);
+    expect(row("retired-x").cells[0].textContent).toContain("QuotasTab.aiModelOffline");
+    expect(row("retired-x").cells[0].textContent).toContain("QuotasTab.aiModelNotServed");
+
+    await typeInto(host.querySelector("#ai-model-new"), "fable-new");
+    await act(async () => button("QuotasTab.aiModelAdd").click());
+    const cells = row("fable-new").cells;
+    expect(cells[0].textContent).toContain("QuotasTab.aiModelNotServed");
+    const remove = cells[cells.length - 1].querySelector(
+      'button[aria-label="QuotasTab.aiModelRemoveNewAria:fable-new"]',
+    );
+    await act(async () => remove.click());
+    expect(row("fable-new")).toBeNull();
+  });
+
+  test("移除鈕在操作欄、不在狀態欄；已存的模型操作欄是空的", async () => {
+    tableWidth = 900;
+    await render();
+    await typeInto(host.querySelector("#ai-model-new"), "fable-new");
+    await act(async () => button("QuotasTab.aiModelAdd").click());
+
+    const [, , , status, actions] = row("fable-new").cells;
+    expect(status.querySelector("button")).toBeNull();
+    expect(actions.querySelector('button[aria-label="QuotasTab.aiModelRemoveNewAria:fable-new"]')).not.toBeNull();
+    expect(row("fable-a").cells[4].childElementCount).toBe(0);
+  });
+
+  test("加入、移除模型時欄寬固定，不跟著內容跳", async () => {
+    tableWidth = 900;
+    await render();
+    expect(host.querySelector("table").className).toContain("fitTable");
+    const before = colWidths();
+    expect(before).toEqual(["170px", "150px", "130px", "150px", "64px"]);
+
+    await typeInto(host.querySelector("#ai-model-new"), "a-very-long-model-name-that-would-push-columns");
+    await act(async () => button("QuotasTab.aiModelAdd").click());
+    expect(colWidths()).toEqual(before);
+  });
 });
 
 test("有未儲存的修改時回報給頁面，還原、儲存或卸載後回到沒有修改", async () => {

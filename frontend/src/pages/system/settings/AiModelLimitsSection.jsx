@@ -1,9 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { createColumnHelper, useTable } from "@tanstack/react-table";
 import styles from "./QuotasSection.module.scss";
 import MIcon from "../../../components/MIcon";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../components/EmptyState/EmptyState";
+import DataTable from "../../../components/DataTable/DataTable";
+import { useTableFitContext } from "../../../components/DataTable/TableFitContext";
+import { baseFeatures } from "../../../components/DataTable/features";
+import useTableFit from "../../../hooks/useTableFit";
 import { QuotasService } from "../../../services/quotas";
 import { useAiModelLimitsQuery, useQuotaCacheUpdater } from "../../../queries/quotas";
 import { useToast } from "../../../hooks/useToast";
@@ -42,12 +47,54 @@ function formKey(form) {
   return form.map((row) => `${row.model}=${row.user_rpm}`).join("|");
 }
 
-/* 狀態欄：標記之後，還沒存的新模型再接移除鈕 */
-function StatusCell({ row, isNew, onRemove }) {
+const isOffline = (row) => String(row.user_rpm).trim() === "0";
+
+/* 容量：有數字顯示數字；上線但沒有數字＝不限速（models.json 的 litellm.rpm: false）；模型服務沒提供＝null */
+function capacityText(row, t) {
+  if (row.capacity_rpm != null) return String(row.capacity_rpm);
+  return row.online ? t("QuotasTab.aiCapacityUnlimited") : null;
+}
+
+/* ── 窄版收欄（useTableFit，樣式規範表格規則二、四） ──
+   表格區不夠寬時先收容量、再收狀態，都改畫在模型名稱底下；每人上限是要填的欄、操作是最後一欄，永遠在。
+   欄寬只寫在這裡：模型欄放得下「qwen3-coder-30b」這類名稱，更長的名稱換行；
+   容量欄放得下表頭「模型容量（每分鐘）」；上限欄放得下輸入框，表頭較長時換行；
+   狀態欄放得下「LiteLLM 未提供」，「已下線」＋「LiteLLM 未提供」兩個時換行；操作欄放一顆 32px 圖示鈕。
+   全部 664px：1366 筆電（約 900px）不用收；1440 開著 AI 助手（約 520px）收掉容量剩 514px，狀態還在；
+   再窄才收狀態，收到底仍放不下才橫捲並固定模型欄（中間留得下捲動空間時連操作欄也固定）。
+   加入、移除模型會增減整列：欄寬由這裡固定（colgroup＋fixed layout），不跟著內容跳 */
+const MODEL_FIT_COLUMNS = Object.freeze([
+  { id: "model", width: 170 },
+  { id: "capacity_rpm", width: 150, fold: 1 },
+  { id: "user_rpm", width: 130 },
+  { id: "status", width: 150, fold: 2 },
+  { id: "actions", width: 64 },
+]);
+
+/** 表頭文字（header 是元件，可以直接用 hook） */
+function ColTitle({ name }) {
+  const { t } = useTranslation("system");
+  return t(`QuotasTab.${name}`);
+}
+
+function CapacityTitle() {
+  const { t } = useTranslation("system");
+  return <span title={t("QuotasTab.colAiCapacityHint")}>{t("QuotasTab.colAiCapacity")}</span>;
+}
+
+function CapacityCell({ row }) {
+  const { t } = useTranslation("system");
+  return capacityText(row, t) ?? "—";
+}
+
+/* 狀態標記；狀態欄收起時改畫在模型名稱底下 */
+const hasStatus = (row) => isOffline(row) || !row.online;
+
+function StatusContent({ row }) {
   const { t } = useTranslation("system");
   return (
     <span className={styles.statusCell}>
-      {String(row.user_rpm).trim() === "0" && (
+      {isOffline(row) && (
         <span className={`${styles.statusTag} ${styles.statusTagDanger}`}>
           {t("QuotasTab.aiModelOffline")}
         </span>
@@ -57,20 +104,100 @@ function StatusCell({ row, isNew, onRemove }) {
           {t("QuotasTab.aiModelNotServed")}
         </span>
       )}
-      {isNew && (
-        <button
-          type="button"
-          className={styles.btnIcon}
-          aria-label={t("QuotasTab.aiModelRemoveNewAria", { model: row.model })}
-          title={t("QuotasTab.aiModelRemoveNew")}
-          onClick={onRemove}
-        >
-          <MIcon name="close" size={16} />
-        </button>
-      )}
     </span>
   );
 }
+
+/* 操作欄：只有還沒存的新模型能移除（已存的模型清空上限＝改回不限，由儲存處理） */
+function RowActions({ row, table }) {
+  const { t } = useTranslation("system");
+  if (!row.isNew) return null;
+  return (
+    <button
+      type="button"
+      className={styles.btnIcon}
+      aria-label={t("QuotasTab.aiModelRemoveNewAria", { model: row.model })}
+      title={t("QuotasTab.aiModelRemoveNew")}
+      /* 處理函式在點擊當下才從 table meta 取，拿到的一定是區段最新的那一份 */
+      onClick={() => table.options.meta.removeNewRow(row.model)}
+    >
+      <MIcon name="close" size={16} />
+    </button>
+  );
+}
+
+/* 模型欄：名稱，接著是收起的容量、收起的狀態 */
+function ModelCell({ row }) {
+  const { t } = useTranslation("system");
+  const fit = useTableFitContext();
+  const capacity = capacityText(row, t);
+  return (
+    <>
+      {row.model}
+      {fit.isFolded("capacity_rpm") && capacity != null && (
+        <span className={styles.foldedLine}>
+          {t("QuotasTab.colAiCapacity")} {capacity}
+        </span>
+      )}
+      {fit.isFolded("status") && hasStatus(row) && (
+        <span className={styles.foldedStatus}>
+          <StatusContent row={row} />
+        </span>
+      )}
+    </>
+  );
+}
+
+function LimitCell({ row, table }) {
+  const { t } = useTranslation("system");
+  return (
+    <div className={`${styles.field} ${styles.limitField}`}>
+      <input
+        ref={(el) => table.options.meta.registerInput(row.model, el)}
+        type="number"
+        min={0}
+        max={1000}
+        aria-label={t("QuotasTab.aiUserRpmAria", { model: row.model })}
+        placeholder={t("QuotasTab.aiUserRpmUnlimited")}
+        value={row.user_rpm}
+        onChange={(e) => table.options.meta.setLimit(row.model, e.target.value)}
+      />
+    </div>
+  );
+}
+
+const columnHelper = createColumnHelper();
+
+/* 欄位定義放模組層級：FlexRender 把函式型的 header／cell 當元件掛載，render 裡新建會整格重新掛載。
+   欄寬與收合順序在 MODEL_FIT_COLUMNS（id 要對得上） */
+const modelColumns = columnHelper.columns([
+  columnHelper.accessor("model", {
+    header: () => <ColTitle name="colAiModel" />,
+    cell: ({ row }) => <ModelCell row={row.original} />,
+    meta: { tdClassName: styles.modelCell },
+  }),
+  columnHelper.accessor("capacity_rpm", {
+    header: () => <CapacityTitle />,
+    cell: ({ row }) => <CapacityCell row={row.original} />,
+    meta: { tdClassName: styles.numCell },
+  }),
+  columnHelper.accessor("user_rpm", {
+    header: () => <ColTitle name="colAiUserRpm" />,
+    cell: ({ row, table }) => <LimitCell row={row.original} table={table} />,
+  }),
+  columnHelper.display({
+    id: "status",
+    header: () => <ColTitle name="colAiStatus" />,
+    cell: ({ row }) => <StatusContent row={row.original} />,
+  }),
+  columnHelper.display({
+    id: "actions",
+    header: () => <ColTitle name="colActions" />,
+    cell: ({ row, table }) => <RowActions row={row.original} table={table} />,
+  }),
+]);
+
+const modelRowProps = (row) => ({ "data-model": row.original.model });
 
 /* onDirtyChange：有未儲存的修改時回報給資源政策頁，由頁面統一攔跳離（一頁一個守衛） */
 export default function AiModelLimitsSection({ onDirtyChange }) {
@@ -100,7 +227,11 @@ export default function AiModelLimitsSection({ onDirtyChange }) {
 
   /* 還沒存的新模型（預填 20，空白跟其他列一樣＝不限）可以單獨移除 */
   const savedModels = useMemo(() => new Set(baseline.map((row) => row.model)), [baseline]);
-  const isNewRow = (row) => !savedModels.has(row.model);
+  /* 表格的列：表單值＋是否為還沒存的新模型（儲存格要用的狀態都放進 data，資料一變就重畫） */
+  const tableRows = useMemo(
+    () => form.map((row) => ({ ...row, isNew: !savedModels.has(row.model) })),
+    [form, savedModels],
+  );
 
   /* 加入後游標直接到新列的上限欄 */
   const newModelInput = useRef(null);
@@ -138,6 +269,20 @@ export default function AiModelLimitsSection({ onDirtyChange }) {
     newModelInput.current?.focus();
   };
 
+  const registerInput = (model, el) => {
+    if (el) limitInputs.current.set(model, el);
+    else limitInputs.current.delete(model);
+  };
+
+  const table = useTable({
+    features: baseFeatures,
+    columns: modelColumns,
+    data: tableRows,
+    getRowId: (row) => row.model,
+    meta: { setLimit, removeNewRow, registerInput },
+  });
+  const fit = useTableFit(MODEL_FIT_COLUMNS);
+
   const handleSave = async () => {
     setSaving(true);
     try {
@@ -166,56 +311,13 @@ export default function AiModelLimitsSection({ onDirtyChange }) {
         ) : form.length === 0 ? (
           <EmptyState icon="smart_toy" title={t("QuotasTab.aiModelLimitsEmpty")} />
         ) : (
-          <div className={styles.tableScroll}>
-            <table className={styles.table}>
-              <thead>
-                <tr>
-                  <th className={styles.colTarget}>{t("QuotasTab.colAiModel")}</th>
-                  <th className={styles.num} title={t("QuotasTab.colAiCapacityHint")}>
-                    {t("QuotasTab.colAiCapacity")}
-                  </th>
-                  <th className={styles.num}>{t("QuotasTab.colAiUserRpm")}</th>
-                  <th>{t("QuotasTab.colAiStatus")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {form.map((row) => {
-                  const isNew = isNewRow(row);
-                  return (
-                    <tr key={row.model} data-model={row.model}>
-                      <td className={styles.colTarget}>{row.model}</td>
-                      <td className={styles.num}>
-                        {row.capacity_rpm ?? (row.online ? t("QuotasTab.aiCapacityUnlimited") : "—")}
-                      </td>
-                      <td className={styles.num}>
-                        <div className={styles.field}>
-                          <input
-                            ref={(el) => {
-                              if (el) limitInputs.current.set(row.model, el);
-                              else limitInputs.current.delete(row.model);
-                            }}
-                            type="number"
-                            min={0}
-                            max={1000}
-                            aria-label={t("QuotasTab.aiUserRpmAria", { model: row.model })}
-                            placeholder={t("QuotasTab.aiUserRpmUnlimited")}
-                            value={row.user_rpm}
-                            onChange={(e) => setLimit(row.model, e.target.value)}
-                          />
-                        </div>
-                      </td>
-                      <td>
-                        <StatusCell
-                          row={row}
-                          isNew={isNew}
-                          onRemove={() => removeNewRow(row.model)}
-                        />
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+          <div ref={fit.ref} className={styles.tableScroll}>
+            <DataTable
+              table={table}
+              fit={fit}
+              className={styles.fitTable}
+              rowProps={modelRowProps}
+            />
           </div>
         )}
 

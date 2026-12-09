@@ -90,7 +90,7 @@
   background: color-mix(in srgb, var(--color-danger) 12%, transparent);
 }
 
-/* 模型上限表的狀態：標記與還沒存的新模型的移除鈕排一列，放不下才換行 */
+/* 模型上限表的狀態標記排一列，放不下才換行（欄寬固定，不會去擠別欄） */
 .statusCell {
   display: flex;
   flex-wrap: wrap;
@@ -132,6 +132,54 @@
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
+}
+
+/* AI 模型上限表：欄寬與窄版收欄由 AiModelLimitsSection.jsx 的 MODEL_FIT_COLUMNS（useTableFit）決定，
+   DataTable 依它畫 colgroup 與 min-width；這裡只留 fixed layout（加入、移除模型時欄寬不跳） */
+.fitTable {
+  @include table-base;
+  table-layout: fixed;
+
+  th {
+    @include table-th;
+  }
+
+  td {
+    @include table-td;
+  }
+
+  tbody tr {
+    @include table-tr;
+  }
+}
+
+/* 模型名稱不截斷（這一列是誰全靠它），太長就換行 */
+.modelCell {
+  overflow-wrap: anywhere;
+}
+
+.numCell {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 窄版收起的容量，畫在模型名稱下一行 */
+.foldedLine {
+  display: block;
+  margin-top: 2px;
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
+}
+
+/* 窄版收起的狀態標記，畫在模型名稱底下 */
+.foldedStatus {
+  display: block;
+  margin-top: 4px;
+}
+
+/* 上限是 0～1000 的數字：欄位被剩餘寬度撐寬時不跟著拉長 */
+.limitField {
+  max-width: 104px;
 }
 
 /* 列上的淡底圖示鈕之間留 8px，同使用者管理、PVE 連線的列動作 */
