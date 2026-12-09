@@ -206,6 +206,7 @@ def _identity(index: int = 0) -> tuple[AIAPIUserSnapshot, AIAPICredentialSnapsho
             role=UserRole.student,
             is_active=True,
             ai_rpm_override=None,
+            ai_max_in_progress_override=None,
         ),
         AIAPICredentialSnapshot(
             id=uuid.uuid4(), user_id=user_id, request_id=uuid.uuid4(), expires_at=None

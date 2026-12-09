@@ -342,6 +342,7 @@ def _snapshot(name: str) -> tuple[AIAPIUserSnapshot, AIAPICredentialSnapshot]:
             role=UserRole.student,
             is_active=True,
             ai_rpm_override=None,
+            ai_max_in_progress_override=None,
         ),
         AIAPICredentialSnapshot(
             id=uuid.uuid4(), user_id=user_id, request_id=uuid.uuid4(), expires_at=None
