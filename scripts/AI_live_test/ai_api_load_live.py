@@ -62,9 +62,9 @@ ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SCENARIOS = ("default", "burst", "fairness", "overflow", "retry-storm")
 # fairness 情境 key 01 同時送的數量
 FAIRNESS_FIRST_KEY = 3
-# --allow-admin：管理員沒有同時進行上限，每把 key 同時送這麼多個
+# 同時進行數無限（管理員或設成無限的帳號）時，每把 key 同時送這麼多個
 ADMIN_PER_KEY = 3
-# 後台同時進行數的上限（quota_config.ai_max_in_progress ≤ 50）
+# 每把 key 最多同時送幾個（連線池依此配置）；帳號同時進行數設得更高時也只送這麼多
 MAX_IN_PROGRESS_CAP = 50
 # 壓測後等待每把 key 的同時進行數歸 0
 POSTFLIGHT_WAIT_SECONDS = 5.0
@@ -759,7 +759,10 @@ async def fetch_status(
         "disabled": body.get("disabled"),
         "error": body.get("error"),
         "model_limits": {
-            item["model"]: item.get("limit")
+            item["model"]: {
+                "limit": item.get("limit"),
+                "remaining": item.get("remaining"),
+            }
             for item in limits
             if isinstance(item, dict) and isinstance(item.get("model"), str)
         }
@@ -778,6 +781,7 @@ async def preflight_status(
     """B-L1 前半：每把 key 都是一般帳號、額度功能有作用、沒有進行中的請求。
 
     allow_admin 時接受管理員 key：只驗排隊與併發，帳號額度不適用。
+    一般帳號的點數與同時進行數可以是無限（null）。
     """
     statuses: dict[int, dict[str, Any]] = {}
     for credential in credentials:
@@ -791,8 +795,8 @@ async def preflight_status(
                     f"{label} belongs to an admin account; admin keys bypass "
                     "account limits (use --allow-admin to test queueing only)"
                 )
-        elif not isinstance(status["max_in_progress"], int) or not isinstance(
-            status["remaining"], int
+        elif not _int_or_unlimited(status["max_in_progress"]) or not _int_or_unlimited(
+            status["remaining"]
         ):
             raise RemoteAPIError(f"{label}: status is missing account limits")
         if not isinstance(status["in_progress"], int):
@@ -805,33 +809,40 @@ async def preflight_status(
     return statuses
 
 
+def _int_or_unlimited(value: Any) -> bool:
+    return value is None or (isinstance(value, int) and not isinstance(value, bool))
+
+
 def check_planned_load(
     statuses: Mapping[int, Mapping[str, Any]],
     model: str,
     planned: Mapping[int, int],
 ) -> None:
-    """B-L1 後半：每把 key 要送的數量不超過剩餘額度與模型每人上限（管理員不適用）。"""
+    """B-L1 後半：每把 key 要送的數量不超過同時進行數與該模型剩餘次數（管理員不適用）。
+
+    額度以點數扣：模型的 ``remaining`` 是帳號剩餘點數換算成該模型的次數；status 沒有
+    列出這個模型時，用帳號的 ``remaining``（等於預設 20 次的模型）。null 表示無限。
+    """
     for index, count in sorted(planned.items()):
         status = statuses[index]
         label = f"key {index:02d}"
         if status["source"] == "admin":
             continue
-        if status["max_in_progress"] < count:
+        max_in_progress = status["max_in_progress"]
+        if max_in_progress is not None and max_in_progress < count:
             raise RemoteAPIError(
-                f"{label} allows {status['max_in_progress']} in progress, "
-                f"scenario needs {count}"
+                f"{label} allows {max_in_progress} in progress, scenario needs {count}"
             )
-        if status["remaining"] < count:
-            raise RemoteAPIError(
-                f"{label} has {status['remaining']} request(s) left this minute, "
-                f"scenario needs {count}"
-            )
-        model_limit = status["model_limits"].get(model)
-        if model_limit == 0:
+        model_status = status["model_limits"].get(model)
+        if model_status is not None and model_status["limit"] == 0:
             raise RemoteAPIError(f"{label}: model is offline for this account: {model}")
-        if model_limit is not None and model_limit < count:
+        remaining = (
+            status["remaining"] if model_status is None else model_status["remaining"]
+        )
+        if remaining is not None and remaining < count:
             raise RemoteAPIError(
-                f"{label}: per-user model limit {model_limit} < scenario needs {count}"
+                f"{label} has {remaining} request(s) of {model} left this minute, "
+                f"scenario needs {count}"
             )
 
 
@@ -854,10 +865,15 @@ async def postflight_status(
 
 
 def _per_key(statuses: Mapping[int, Mapping[str, Any]]) -> int:
-    """所有 key 中最小的同時進行上限；管理員沒有上限，用 ADMIN_PER_KEY。"""
+    """所有 key 中最小的同時進行上限；無限（含管理員）用 ADMIN_PER_KEY，最多 MAX_IN_PROGRESS_CAP。"""
     return min(
-        ADMIN_PER_KEY if status["source"] == "admin" else status["max_in_progress"]
-        for status in statuses.values()
+        MAX_IN_PROGRESS_CAP,
+        *(
+            ADMIN_PER_KEY
+            if status["source"] == "admin" or status["max_in_progress"] is None
+            else status["max_in_progress"]
+            for status in statuses.values()
+        ),
     )
 
 
