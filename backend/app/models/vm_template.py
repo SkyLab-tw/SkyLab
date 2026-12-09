@@ -5,9 +5,10 @@ import uuid
 from datetime import datetime
 
 import sqlalchemy as sa
-from sqlmodel import Column, DateTime, Enum, Field, SQLModel
+from sqlmodel import Column, DateTime, Enum, Field
 
 from .base import get_datetime_utc
+from .trash import Trashable
 
 
 class VMTemplateStatus(str, enum.Enum):
@@ -23,7 +24,7 @@ class VMTemplateVisibility(str, enum.Enum):
     private = "private"
 
 
-class VMTemplate(SQLModel, table=True):
+class VMTemplate(Trashable, table=True):
     """PVE 範本的平台側 metadata（與 PVE 端以 pve_vmid 對照）"""
 
     __tablename__ = "vm_templates"
@@ -126,7 +127,7 @@ class VMTemplate(SQLModel, table=True):
     )
 
 
-class TemplateAttachment(SQLModel, table=True):
+class TemplateAttachment(Trashable, table=True):
     """範本附件（使用手冊等）。實體檔存 data/template_files/{template_id}/。"""
 
     __tablename__ = "template_attachments"

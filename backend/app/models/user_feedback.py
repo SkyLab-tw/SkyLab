@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Optional
 import sqlalchemy as sa
 from sqlmodel import Column, DateTime, Enum, Field, Relationship, SQLModel
 
+from .trash import Trashable
+
 if TYPE_CHECKING:
     from .user import User
 
@@ -44,7 +46,7 @@ USER_FEEDBACK_USER_DAILY_ATTACHMENT_BYTES = 50 * 1024 * 1024
 USER_FEEDBACK_TOTAL_ATTACHMENT_BYTES = 2 * 1024 * 1024 * 1024
 
 
-class UserFeedback(SQLModel, table=True):
+class UserFeedback(Trashable, table=True):
     """使用者回饋表"""
 
     __tablename__ = "user_feedback"

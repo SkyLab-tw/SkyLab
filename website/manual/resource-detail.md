@@ -111,9 +111,11 @@ When the machine's storage cannot take snapshots and the cluster has a backup st
 
 1. Click **Create Backup**, add an optional **Description** (up to 120 characters), and click **Create**. A backup saves the machine's whole disk contents and takes a few minutes. A container is shut down during its backup and started again afterwards.
 2. To restore, click **Restore** on a backup and confirm. The machine is shut down and fully restored to that point; all later changes are lost, and the machine is unavailable for a few minutes.
-3. To remove a backup, click **Delete** and confirm.
+3. To remove a backup, click **Delete** and confirm. The backup moves to the [Recycle Bin](/manual/recycle-bin) and a message reads "Backup moved to the Recycle Bin"; you can restore it within 30 days, after which it is deleted permanently.
 
 While a backup or restore runs, a notice says so and the buttons are disabled; the list refreshes when it finishes. **Create Backup** is disabled once you reach your backup limit ("Backup limit (`<n>`) reached; delete an old backup first").
+
+A backup in the Recycle Bin keeps its file on PVE and still counts toward this machine's backup limit; it just isn't listed and can't be used to restore. So **Create Backup** can be refused even though the list shows fewer backups than the limit; the message then says how many are in the Recycle Bin. Delete them forever in the Recycle Bin before creating a new one.
 
 ![Back up and restore (when snapshots are not available) (numbers match the steps above)](/manual-shots/en/resource-detail/s08.webp)
 

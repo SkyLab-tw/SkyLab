@@ -74,6 +74,11 @@ def test_spec_change_review_blocked_by_quota(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(
         spec_change_service.pending_capacity, "lock_allocation", lambda _s: None
     )
+    monkeypatch.setattr(
+        spec_change_service.resource_repo,
+        "is_resource_trashed",
+        lambda *, session, vmid: False,
+    )
     review_data = SimpleNamespace(
         status=spec_change_service.SpecChangeRequestStatus.approved,
         review_comment=None,

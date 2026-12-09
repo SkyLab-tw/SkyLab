@@ -1914,11 +1914,13 @@ def _mark_manageable_nodes(
         session=session, user=user
     )
     kinds = resource_kind.classify_many(session, list(rows.values()))
+    # 資源回收桶裡的機器資源列也查不到，但它不是平台外建的：誰都不能動
+    trashed_vmids = resource_repo.trashed_vmids(session=session)
     for node in vm_nodes:
         row = rows.get(node.vmid)
         # 沒有 Resource 列的機器（平台外建的）只有管理員能動
         node.can_manage = (
-            can_bypass_resource_ownership(user)
+            can_bypass_resource_ownership(user) and node.vmid not in trashed_vmids
             if row is None
             else kinds.get(node.vmid) != "quick_practice"
             and resource_access.can_manage_resource(

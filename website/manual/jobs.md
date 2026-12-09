@@ -68,6 +68,7 @@ The **Background Jobs** button with the bell icon in the sidebar is a quick view
 ## Limits and behaviour to know
 
 - Only the last 30 days are listed, and at most 200 tasks at a time.
+- Deleting a machine or a template only moves it to the [Recycle Bin](/manual/recycle-bin) and creates no task here; the deletion task appears here when it is deleted forever in the Recycle Bin or the 30 days are up.
 - The page has no retry or cancel button. To run a failed task again, start the operation again from its own page (for example the request, the resource or the class).
 - Background push (notifications after the tab is closed) only covers your own tasks, and only works when the site is opened over https or on localhost.
 - If the browser has blocked notifications for the site, the switch is disabled and the message tells you to allow them again in the site settings.
@@ -77,4 +78,5 @@ The **Background Jobs** button with the bell icon in the sidebar is a quick view
 - [My Requests](/manual/my-requests) — VM requests whose provisioning appears here
 - [Resource detail](/manual/resource-detail) — resets, backups, restores and spec changes
 - [Class Workspace](/manual/class-workspace) — batch provisioning of class machines
+- [Recycle Bin](/manual/recycle-bin) — delete machines and templates forever
 - [Account](/manual/account) — personal settings

@@ -340,7 +340,7 @@ describe("ResourceMgmtPage", () => {
       .mockResolvedValueOnce([vm(101), vm(102)])
       .mockReturnValueOnce(stale.promise);
     mocks.confirm.mockResolvedValue(true);
-    mocks.deleteResource.mockResolvedValue({});
+    mocks.deleteResource.mockResolvedValue({ trashed: true });
 
     await renderPage();
     let refresh;
@@ -351,6 +351,7 @@ describe("ResourceMgmtPage", () => {
     await act(async () => { host.querySelector('button[data-action="delete-row"]').click(); });
     await flush();
     expect(mocks.deleteResource).toHaveBeenCalledWith(102);
+    expect(mocks.toast.success).toHaveBeenCalledWith("ResourceMgmtPage.movedToRecycleBin");
     expect(rowOf("vm-102")).toBeUndefined();
 
     await act(async () => { stale.resolve([vm(101), vm(102)]); await refresh; });
@@ -630,6 +631,8 @@ describe("ResourceMgmtPage 搜尋與狀態篩選", () => {
     await flush();
     /* 執行中的 web 被篩掉了，刪除只送已關機的兩台 */
     expect(mocks.batchActionInChunks).toHaveBeenCalledWith([102, 103], "delete", expect.any(Object));
+    /* 刪除不是「送出」：講機器移到資源回收桶 */
+    expect(mocks.toast.success).toHaveBeenCalledWith("ResourceMgmtPage.batchDeletedToast:2");
   });
 
   test("篩不到東西時顯示清除鈕，按了回到全部", async () => {

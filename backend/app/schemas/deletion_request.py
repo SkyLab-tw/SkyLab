@@ -14,3 +14,10 @@ class DeletionRequestCreated(BaseModel):
     vmid: int
     status: DeletionRequestStatus
     message: str = Field(default="Deletion request queued")
+    trashed: bool = Field(
+        default=False,
+        description=(
+            "True：機器移到資源回收桶（留在 PVE 上、30 天內可還原），沒有排進刪除佇列；"
+            "False：排進刪除佇列或只清掉孤兒紀錄"
+        ),
+    )

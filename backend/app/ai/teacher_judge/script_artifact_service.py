@@ -6,6 +6,8 @@ import uuid
 from typing import Any, Literal
 
 from fastapi import HTTPException
+from sqlalchemy import exists
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, desc, select
 
 from app.ai.teacher_judge.automation_support import ensure_script_generation_supported
@@ -28,6 +30,8 @@ from app.ai.teacher_judge.schemas import (
 from app.ai.teacher_judge.script_policy import check_peer_runtime_policy
 from app.ai.teacher_judge.template_command_service import get_enabled_template_commands
 from app.core.i18n import t
+from app.exceptions import ConflictError
+from app.models.audit_log import AuditAction
 from app.models.base import get_datetime_utc as _now
 from app.models.teacher_judge_file import TeacherJudgeFile
 from app.models.teacher_judge_script_artifact import (
@@ -41,6 +45,38 @@ from app.models.teacher_judge_session import (
     TeacherJudgeSessionStatus,
 )
 from app.models.teacher_judge_template_command import TeacherJudgeTemplateCommand
+from app.models.trash import get_with_trashed
+from app.services.recycle_bin.core import mark_trashed
+from app.services.user import audit_service
+
+_SESSIONS_TABLE = TeacherJudgeSession.__table__  # type: ignore[attr-defined]
+
+
+def artifact_session_not_trashed() -> ColumnElement[bool]:
+    """查詢條件：腳本所屬的對話不在資源回收桶（沒有掛對話的舊腳本照常顯示）。
+
+    對話在回收桶時，底下的腳本本身沒有標記，以班級或腳本 id 直接查的地方
+    要加這個條件，才不會把回收桶裡對話的腳本與執行紀錄露出去。
+
+    子查詢刻意用資料表（不是 ORM 類別）：回收桶的全域過濾只套在 ORM 實體上，
+    用類別寫「在回收桶裡的對話」會被過濾成永遠查不到，條件就失效了。
+    """
+    return ~exists(
+        select(_SESSIONS_TABLE.c.id).where(
+            _SESSIONS_TABLE.c.id == col(TeacherJudgeScriptArtifact.session_id),
+            _SESSIONS_TABLE.c.trashed_at.is_not(None),
+        )
+    )
+
+
+def artifact_session_in_trash(
+    session: Session, artifact: TeacherJudgeScriptArtifact
+) -> bool:
+    """單筆版：這支腳本所屬的對話在資源回收桶裡。"""
+    if artifact.session_id is None:
+        return False
+    workspace = get_with_trashed(session, TeacherJudgeSession, artifact.session_id)
+    return workspace is not None and workspace.trashed_at is not None
 
 
 def lock_script_workspace(
@@ -287,7 +323,8 @@ def list_artifacts(
     session_id: uuid.UUID | None = None,
 ) -> list[TeacherJudgeScriptArtifactPublic]:
     query = select(TeacherJudgeScriptArtifact).where(
-        TeacherJudgeScriptArtifact.teaching_class_id == teaching_class_id
+        TeacherJudgeScriptArtifact.teaching_class_id == teaching_class_id,
+        artifact_session_not_trashed(),
     )
     if session_id is not None:
         query = query.where(TeacherJudgeScriptArtifact.session_id == session_id)
@@ -302,7 +339,13 @@ def get_artifact(
     *, session: Session, teaching_class_id: uuid.UUID, artifact_id: uuid.UUID
 ) -> TeacherJudgeScriptArtifact:
     artifact = session.get(TeacherJudgeScriptArtifact, artifact_id)
-    if artifact is None or artifact.teaching_class_id != teaching_class_id:
+    if (
+        artifact is None
+        or artifact.teaching_class_id != teaching_class_id
+        # 腳本在回收桶（一般查詢查不到），或所屬的對話在回收桶：都當作不存在
+        or artifact.trashed_at is not None
+        or artifact_session_in_trash(session, artifact)
+    ):
         raise HTTPException(status_code=404, detail="Script artifact not found")
     return artifact
 
@@ -446,6 +489,7 @@ def get_artifact_set(
     statement = select(TeacherJudgeScriptArtifact).where(
         TeacherJudgeScriptArtifact.teaching_class_id == teaching_class_id,
         TeacherJudgeScriptArtifact.artifact_set_id == artifact_set_id,
+        artifact_session_not_trashed(),
     )
     if session_id is not None:
         statement = statement.where(TeacherJudgeScriptArtifact.session_id == session_id)
@@ -846,14 +890,59 @@ def rename_artifact(
 
 
 def delete_artifact(
-    *, session: Session, teaching_class_id: uuid.UUID, artifact_id: uuid.UUID
+    *,
+    session: Session,
+    teaching_class_id: uuid.UUID,
+    artifact_id: uuid.UUID,
+    actor_id: uuid.UUID,
 ) -> None:
+    """老師按刪除：腳本移到資源回收桶，30 天內可還原。
+
+    能不能刪的規則照舊（正在使用的那組、已有執行紀錄或已受理批次的都不能刪），
+    所以回收桶裡的腳本一定沒有執行紀錄，也不會是對話正在使用的那組。
+    """
     artifact = get_artifact(
         session=session,
         teaching_class_id=teaching_class_id,
         artifact_id=artifact_id,
     )
     _ensure_artifact_can_retire(session, artifact)
+    mark_trashed(artifact, actor_id=actor_id)
+    session.add(artifact)
+    audit_service.log_action(
+        session=session,
+        user_id=actor_id,
+        action=AuditAction.recycle_bin_trash,
+        details=f"Moved Teacher Judge script {artifact.name} to the recycle bin",
+        commit=False,
+    )
+    session.commit()
+
+
+def ensure_artifact_restorable(
+    session: Session, artifact: TeacherJudgeScriptArtifact
+) -> None:
+    """還原前：所屬的對話必須還在、不在回收桶；也不能改動對話正在使用的那組。"""
+    if artifact.session_id is None:
+        return
+    workspace = get_with_trashed(session, TeacherJudgeSession, artifact.session_id)
+    if workspace is None or workspace.trashed_at is not None:
+        raise ConflictError(t("artifact.restore_session_unavailable"))
+    # 正在使用的那組腳本不能單獨刪除，製作新的一組時一律換新的組 id，所以
+    # 正常情況下回收桶裡的腳本不會屬於正在使用的那組；萬一是，還原會讓那組
+    # 多出（或換掉）一台機器的腳本，等於改了老師已經發布的版本。
+    if (
+        artifact.artifact_set_id is not None
+        and workspace.active_artifact_set_id == artifact.artifact_set_id
+    ):
+        raise ConflictError(t("artifact.restore_active_set_conflict"))
+
+
+def purge_artifact(session: Session, artifact: TeacherJudgeScriptArtifact) -> None:
+    """真正刪除腳本（資源回收桶的永久刪除與到期清除）。
+
+    進回收桶前已確認沒有執行紀錄；學生回報上的 ``artifact_id`` 由外鍵清成空值。
+    """
     session.delete(artifact)
     session.commit()
 

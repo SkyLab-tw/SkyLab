@@ -5,15 +5,21 @@ from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Optional
 
 import sqlalchemy as sa
-from sqlmodel import Column, DateTime, Field, Relationship, SQLModel
+from sqlmodel import Column, DateTime, Field, Relationship
+
+from .trash import Trashable
 
 if TYPE_CHECKING:
     from .user import User
     from .vm_request import VMRequest
 
 
-class Resource(SQLModel, table=True):
-    """SkyLab managed VM/LXC metadata."""
+class Resource(Trashable, table=True):
+    """SkyLab managed VM/LXC metadata.
+
+    在資源回收桶裡的機器（``trashed_at`` 有值）仍在 PVE 上、IP 與對外服務照舊保留，
+    只是關機並對平台其他功能隱形；配額照算，永久刪除才釋放。
+    """
 
     __tablename__ = "resources"
     __table_args__ = (
@@ -183,8 +189,23 @@ class Resource(SQLModel, table=True):
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=True),
     )
+    trash_snapshot: dict[str, Any] | None = Field(
+        default=None,
+        sa_column=Column(sa.JSON(none_as_null=True), nullable=True),
+        description=(
+            "進資源回收桶當下記下來的東西，不在回收桶時為 NULL："
+            "name／resource_type 是機器在 PVE 上的名稱與類型（回收桶清單用，"
+            "機器在回收桶期間改不了）；request 是連結的申請單被標成已消耗之前的"
+            "欄位值（provisioning_status／provisioning_error／resource_warning／"
+            "review_comment），還原時照這份寫回"
+        ),
+    )
 
-    user: Optional["User"] = Relationship(back_populates="resources")
+    # 指向 user 的外鍵有兩條（擁有者、把它丟進回收桶的人）：關聯只認擁有者
+    user: Optional["User"] = Relationship(
+        back_populates="resources",
+        sa_relationship_kwargs={"foreign_keys": "[Resource.user_id]"},
+    )
     request: Optional["VMRequest"] = Relationship()
 
 

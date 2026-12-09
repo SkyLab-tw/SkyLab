@@ -388,7 +388,11 @@ export function useTemplates(m) {
       return { template: t, task: task("template_convert") };
     }],
     ["PATCH", /^\/api\/v1\/templates\/([^/]+)$/, ({ mt, body }) => Object.assign(find(mt[1]) ?? {}, body ?? {})],
-    ["DELETE", /^\/api\/v1\/templates\/([^/]+)$/, () => ({ __status: 202, __body: { message: "queued", task_id: "task-tpl-del-1" } })],
+    // Deleting moves the template to the recycle bin right away; it leaves the list.
+    ["DELETE", /^\/api\/v1\/templates\/([^/]+)$/, ({ mt }) => {
+      st.templates = st.templates.filter((t) => t.id !== decodeURIComponent(mt[1]));
+      return { message: "Moved to the recycle bin" };
+    }],
     ["POST", /^\/api\/v1\/templates\/([^/]+)\/retry$/, ({ mt }) => { Object.assign(find(mt[1]) ?? {}, { status: "creating", error_message: null }); return { template: find(mt[1]), task: task("template_convert") }; }],
     ["POST", /^\/api\/v1\/templates\/([^/]+)\/clone$/, ({ body }) => ({ tasks: Array.from({ length: body?.count ?? 1 }, (_, i) => ({ ...task("template_clone"), id: `task-clone-${i}` })) })],
     ["POST", /^\/api\/v1\/templates\/([^/]+)\/update-cycle\/(start|finish|cancel)$/, ({ mt }) => {

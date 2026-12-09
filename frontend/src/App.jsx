@@ -41,6 +41,7 @@ const QuickCreatePage = lazy(() => import("./pages/personal/quick-practice/Quick
 const ResourcesPage = lazy(() => import("./pages/personal/resources/ResourcesPage"));
 const ResourceDetailPage = lazy(() => import("./pages/personal/resources/detail/ResourceDetailPage"));
 const RequestsPage = lazy(() => import("./pages/personal/requests/RequestsPage"));
+const RecycleBinPage = lazy(() => import("./pages/personal/recycle-bin/RecycleBinPage"));
 const AccountSettingsPage = lazy(() => import("./pages/personal/account/AccountSettingsPage"));
 
 // 資源
@@ -254,6 +255,8 @@ function App() {
           <Route path="/my-resources"         element={<ResourcesPage />} />
           <Route path="/my-resources/:vmid"   element={<ResourceDetailPage backTo="/my-resources" />} />
           <Route path="/my-requests"          element={<RequestsPage />} />
+          {/* 資源回收桶：所有角色都能進，一般使用者只看到自己刪的，管理員看到全部（由後端決定） */}
+          <Route path="/recycle-bin"          element={<RecycleBinPage />} />
           <Route path="/account"              element={<AccountSettingsPage />} />
 
           {/* 資源 */}

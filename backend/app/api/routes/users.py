@@ -341,9 +341,9 @@ def get_user_avatar(user_id: uuid.UUID, session: SessionDep) -> FileResponse:
 
 @router.delete("/me", response_model=Message)
 def delete_user_me(session: SessionDep, current_user: CurrentUser) -> Any:
-    user_id = current_user.id
+    # 頭像檔留到帳號離開資源回收桶才刪（30 天內還原要拿得回來）；
+    # 這段期間頭像端點對已刪除的帳號一律回 404
     user_service.delete_me(session=session, current_user=current_user)
-    avatar_service.delete_avatar_files(user_id)
     return Message(message="User deleted successfully")
 
 
@@ -419,7 +419,6 @@ def delete_user(
     user_service.delete_user(
         session=session, user_id=user_id, current_user=current_user
     )
-    avatar_service.delete_avatar_files(user_id)
     return Message(message="User deleted successfully")
 
 

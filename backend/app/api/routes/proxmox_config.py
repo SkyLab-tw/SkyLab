@@ -18,6 +18,7 @@ from app.infrastructure.proxmox import (
 from app.infrastructure.proxmox.operations import list_connection_vms
 from app.models import AuditAction, Resource
 from app.models.proxmox_storage import ProxmoxStorage
+from app.models.trash import with_trashed
 from app.repositories import proxmox_config as proxmox_config_repo
 from app.repositories import proxmox_connection as proxmox_connection_repo
 from app.repositories import proxmox_node as proxmox_node_repo
@@ -105,11 +106,15 @@ def _resource_vmids_on_connection(
     PVE 問不到時：DB 已確認有機器就直接回傳（照樣 400 擋下），否則視為
     不安全（丟 ``_ResourceCheckUnavailable``，回 503），以免把底下還有機器
     的連線刪掉、讓那些機器再也路由不到。
+
+    資源回收桶裡的機器也算：它還在 PVE 上，連線刪掉後還原不回來、也刪不掉。
     """
     recorded = {
         int(v)
         for v in session.exec(
-            select(Resource.vmid).where(Resource.connection_id == connection_id)
+            with_trashed(
+                select(Resource.vmid).where(Resource.connection_id == connection_id)
+            )
         ).all()
     }
     try:
@@ -151,7 +156,9 @@ def _resource_vmids_on_pve(
         return []
 
     rows = session.exec(
-        select(Resource.vmid).where(col(Resource.vmid).in_(candidate_vmids))
+        with_trashed(
+            select(Resource.vmid).where(col(Resource.vmid).in_(candidate_vmids))
+        )
     ).all()
     return sorted(int(vmid) for vmid in rows)
 

@@ -227,6 +227,10 @@ def _patch_request_deps(
         "get_resource_by_vmid",
         lambda **_kw: db_resource,
     )
+    # 查不到資料列時會先確認是不是在資源回收桶裡；這裡的機器都不在
+    monkeypatch.setattr(
+        deletion_service.resource_repo, "is_resource_trashed", lambda **_kw: False
+    )
     monkeypatch.setattr(
         deletion_service, "can_bypass_resource_ownership", lambda _u: is_admin
     )
@@ -304,6 +308,8 @@ def test_request_deletion_non_admin_without_management_rights_reraises(
 def test_request_deletion_queues_and_enqueues(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # 平台上登記的機器是移到資源回收桶；管理員刪 PVE 上有、平台沒登記的機器
+    # 沒有資料列可以標記，仍直接排進刪除佇列
     _patch_request_deps(
         monkeypatch,
         db_resource=None,

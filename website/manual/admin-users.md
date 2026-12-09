@@ -94,7 +94,7 @@ A disabled account cannot sign in until it is enabled again. **Enable account** 
 3. For **Disable** and **Delete**, confirm in the dialog, which lists the names of the affected accounts (up to five, then "and N more").
 4. A progress counter shows while the accounts are processed.
 
-Enable and Disable only change accounts that are not already in the target state; the others are skipped (hover the button to see how many apply). Delete follows the same rules as deleting a single user: the account cannot be restored, its email cannot register again, and accounts that still own provisioned resources are refused. If some operations fail, those accounts stay selected so you can try again. Selection only covers the current page, and you cannot select your own account.
+Enable and Disable only change accounts that are not already in the target state; the others are skipped (hover the button to see how many apply). Delete follows the same rules as deleting a single user: the account is disabled and kept in the Recycle Bin for 30 days, during which it can be restored, and after that it can't be; its email cannot register again, and accounts that still own provisioned resources are refused. If some operations fail, those accounts stay selected so you can try again. Selection only covers the current page, and you cannot select your own account.
 
 ![Enable, disable or delete several accounts at once (numbers match the steps above)](/manual-shots/en/admin-users/s08.webp)
 
@@ -105,7 +105,7 @@ A group is a named set of accounts, such as one school class (資管三甲). Tea
 1. Click **Groups** in the page header.
 2. Type a name under **New group** and click **Add**. Group names must be unique (case does not matter).
 3. To rename a group, click the pencil icon on its row, edit the name and press Enter (Esc cancels).
-4. To delete a group, click the trash icon and confirm. Only the group is removed: the accounts stay, and class rosters already imported from it do not change.
+4. To delete a group, click the trash icon and confirm. Only the group is removed: the accounts stay, and class rosters already imported from it do not change. The group moves to the [Recycle Bin](/manual/recycle-bin) with its member list and can be restored within 30 days. In the meantime its name is free, so a new group can take it; but to restore the old group later, rename or delete the new one first.
 
 When at least one group exists, a group menu appears next to the search box; choose a group to list only its members. Each row in **Groups** shows how many members and how many students the group has. A group can hold any role, but only its student accounts are added when a teacher imports it.
 
@@ -154,7 +154,7 @@ All of the user's sessions are signed out immediately. Their next sign-in only n
 1. Click the trash icon (**Delete**) on the row.
 2. Read the confirmation and click **Delete**.
 
-After deletion the account cannot sign in or use any service, and its AI API keys are revoked. Usage, request and audit records are kept. The account cannot be restored, and its email cannot be registered again. If the account is on the roster of a class still being set up, it is taken off that roster as well, so no machines are built for it when the class is submitted; rosters of classes already submitted or archived do not change. An account that still owns machines (class machines included) cannot be deleted; delete it after the machines are reclaimed, for example once its class has ended and been archived.
+After deletion the account cannot sign in or use any service, and its AI API keys are revoked. Usage, request and audit records are kept, and its email cannot be registered again. The account moves to the [Recycle Bin](/manual/recycle-bin) for 30 days and can be restored during that time: it goes back to being enabled or disabled as it was before the delete, but revoked AI API keys don't come back. After 30 days (or once it is deleted forever in the Recycle Bin) it can't be restored. If the account is on the roster of a class still being set up, it is taken off that roster as well, so no machines are built for it when the class is submitted, and restoring the account doesn't put it back; rosters of classes already submitted or archived do not change. An account that still owns machines (class machines included, as well as machines in the Recycle Bin) cannot be deleted; delete it after the machines are reclaimed or deleted forever, for example once its class has ended and been archived.
 
 Accounts a teacher added to a roster in advance (status **Email not verified**) can be used only after the student finishes registering with the same email, and administrators cannot enable them. If the platform turns off every way to register, these accounts can no longer finish registering; delete them with the steps above when they are no longer needed.
 
@@ -195,7 +195,8 @@ The summary cards above the list show **Total Users**, **Active**, **Teachers** 
 
 - You cannot delete, disable or change the role of your own account, and your own row has no selection box.
 - The last active administrator cannot be disabled or given another role, so the platform always keeps at least one administrator.
-- Deleting a user fails while the user still owns provisioned machines, or while a teacher still owns teaching classes (disable the account or hand the class over first).
+- Deleting a user fails while the user still owns provisioned machines (including machines in the Recycle Bin), or while a teacher still owns teaching classes (disable the account or hand the class over first).
+- Accounts that users delete themselves on [Account Settings](/manual/account) also go to the Recycle Bin, and only an administrator can restore them.
 - An account's email cannot be changed while its registration is not yet approved.
 - LDAP accounts get their role from directory groups at every LDAP sign-in when group mapping is configured, so a role you change here can be overwritten. See [LDAP](/manual/ldap).
 - Administrators are not limited by quotas; per-user quotas for other users are set on [Resource Policies](/manual/governance).

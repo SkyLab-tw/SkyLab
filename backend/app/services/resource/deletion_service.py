@@ -3,6 +3,9 @@
 提供「將刪除請求加入佇列並交給 arq worker」、「worker 端執行（含重試）」、
 「scheduler tick 安全網（撿回 pending 與殭屍 running）」三組能力。
 實際刪除邏輯仍委派給 `resource_service.delete`，本 service 只負責生命週期管理與 audit。
+使用者按刪除（``request_deletion``）的機器不進這個佇列，而是移到資源回收桶
+（``machine_trash``）；回收桶的永久刪除與到期清除由 ``purge_trashed_machine`` 送進來，
+系統自己發起的刪除（到期、封存回收、結束練習）照舊直接進佇列。
 進度與結果由 Jobs 顯示；``cancelled`` 只有一個寫入端：到期往後推或拿掉時，把 TTL
 排進去、還沒開始的單收回來（``cancel_pending``，由 ``expiry_service`` 呼叫）。
 """
@@ -16,7 +19,7 @@ from typing import Any
 
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from app.core.authorizers import can_bypass_resource_ownership
 from app.core.i18n import t
@@ -30,6 +33,8 @@ from app.infrastructure.queue import enqueue_task_sync
 from app.models import (
     DeletionRequest,
     DeletionRequestStatus,
+    QuickPracticeSession,
+    QuickPracticeSessionMachine,
     Resource,
     User,
 )
@@ -38,7 +43,7 @@ from app.repositories import resource as resource_repo
 from app.repositories import vm_template as template_repo
 from app.schemas.deletion_request import DeletionRequestCreated
 from app.services.proxmox import proxmox_service
-from app.services.resource import resource_service
+from app.services.resource import machine_trash, resource_service
 from app.services.resource.access import require_resource_management
 
 logger = logging.getLogger(__name__)
@@ -142,6 +147,35 @@ def _ensure_vm_absent_everywhere(session: Session, vmid: int) -> None:
         raise ConflictError(t("resource.delete_outside_pool"))
 
 
+def _ensure_deletable_on_its_own(session: Session, resource: Resource) -> None:
+    """班級與快速練習的機器不能單台刪除，由班級／練習整組回收。
+
+    介面本來就不給刪（``ResourcePublic.can_delete``、環境群組裡的機器沒有刪除），
+    守衛放在這裡，直接呼叫 API 才會同樣被擋下。封存班級、把學生移出班級、結束
+    練習這些系統回收不走 ``request_deletion``，不受影響。
+
+    快速練習只看還沒回收完的練習，和介面把機器收進練習群組的條件一致：練習已經
+    回收完卻留下來的機器，還是要能單獨刪掉。
+    """
+    if resource.allocation_scope == "teaching_class" or resource.teaching_class_id:
+        raise ConflictError(t("resource.delete_class_machine"))
+    if resource.request_id is None:
+        return
+    in_live_practice = session.exec(
+        select(QuickPracticeSessionMachine.id)
+        .join(
+            QuickPracticeSession,
+            col(QuickPracticeSession.id) == col(QuickPracticeSessionMachine.session_id),
+        )
+        .where(
+            QuickPracticeSessionMachine.vm_request_id == resource.request_id,
+            QuickPracticeSession.status != "reclaimed",
+        )
+    ).first()
+    if in_live_practice is not None:
+        raise ConflictError(t("resource.delete_practice_machine"))
+
+
 def _ensure_not_template_update_temp_vm(session: Session, resource: Resource) -> None:
     """範本更新循環進行中的暫存母機不能從資源頁刪，要從範本頁取消更新。
 
@@ -168,20 +202,25 @@ def request_deletion(
     purge: bool = True,
     force: bool = False,
 ) -> DeletionRequestCreated:
-    """``DELETE /resources/{vmid}`` 的本體：權限檢查、孤兒清理或排進刪除佇列。
+    """``DELETE /resources/{vmid}`` 的本體：權限檢查後移到資源回收桶。
 
-    - 主路徑：寫入 DeletionRequest 後入列 ``resource.delete`` 任務，worker
-      呼叫 ``process_one_request``，無需等 scheduler tick。
-    - 兜底：scheduler 每隔 ``SCHEDULER_POLL_SECONDS`` 仍會掃描 pending request，
-      涵蓋入列失敗 / worker 重啟的情況；pending→running 是條件式認領，不會重複執行。
+    - 主路徑：平台上登記的機器移到資源回收桶（``machine_trash.move_to_trash``），
+      機器留在 PVE 上，回應的 ``trashed`` 是 True。真正的刪除要等使用者在回收桶
+      按永久刪除，或 30 天到期（``purge_trashed_machine``）。
     - 孤兒清理：若 VM 在 Proxmox 已不存在但 DB 仍有記錄，直接清理 DB 並回
       completed 的合成回應。
+    - 管理員刪 PVE 上有、平台沒登記的機器：沒有資料列可以標記，照舊寫入
+      DeletionRequest 後入列 ``resource.delete`` 任務（scheduler tick 兜底）。
     """
     # Check DB ownership first (without requiring Proxmox to be available)
     db_resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
     is_admin = can_bypass_resource_ownership(user)
 
     if db_resource is None:
+        # 已經在資源回收桶裡的機器資料列查不到，但它不是孤兒：
+        # 不擋的話管理員會走到下面「PVE 有、平台沒登記」的路直接刪掉
+        if resource_repo.is_resource_trashed(session=session, vmid=vmid):
+            raise NotFoundError(f"Resource {vmid} not found")
         if not is_admin:
             raise NotFoundError(f"Resource {vmid} not found")
         # Admin deleting an orphan resource (exists in Proxmox but not in DB).
@@ -201,6 +240,7 @@ def request_deletion(
             raise
 
     if db_resource is not None:
+        _ensure_deletable_on_its_own(session, db_resource)
         _ensure_not_template_update_temp_vm(session, db_resource)
     elif vmid in proxmox_service.platform_template_vmids():
         # 平台範本的母機在 PVE 端是一般機器，從資源頁刪掉範本就壞了
@@ -233,6 +273,30 @@ def request_deletion(
             message="Orphan DB record cleaned up (VM already removed from Proxmox)",
         )
 
+    if db_resource is not None:
+        active = _find_active(session, vmid)
+        if active is not None:
+            # 系統已經在刪這台（到期、封存回收）：不搶，讓那張單跑完
+            return DeletionRequestCreated(
+                id=active.id,
+                vmid=active.vmid,
+                status=active.status,
+                message="Deletion request queued",
+            )
+        machine_trash.move_to_trash(
+            session=session,
+            resource=db_resource,
+            resource_info=resource_info,
+            actor_id=user.id,
+        )
+        return DeletionRequestCreated(
+            id=uuid.uuid4(),
+            vmid=vmid,
+            status=DeletionRequestStatus.completed,
+            message="Moved to recycle bin",
+            trashed=True,
+        )
+
     req = create_deletion_request(
         session=session,
         user_id=user.id,
@@ -242,6 +306,59 @@ def request_deletion(
         force=force,
     )
     # 只對剛建立的 pending 單入列；去重回傳的既有 pending/running 單已在處理中
+    enqueue_processing(session=session, req=req)
+    return DeletionRequestCreated(
+        id=req.id,
+        vmid=req.vmid,
+        status=req.status,
+        message="Deletion request queued",
+    )
+
+
+def purge_trashed_machine(
+    *, session: Session, resource: Resource, actor_id: uuid.UUID | None
+) -> DeletionRequestCreated:
+    """真正刪除資源回收桶裡的機器（永久刪除、到期清除、班級回收）。
+
+    先把機器移出回收桶，再排進平常的刪除佇列：之後就是和系統刪除完全相同的
+    流程，刪除失敗時機器回到清單上、刪除單在 Jobs 看得到，不會卡在看不到的地方。
+    PVE 查不到（連不上）時直接拋錯，機器留在回收桶。``actor_id`` 是 None
+    （到期清除）時刪除單記在擁有者名下。
+    """
+    vmid = resource.vmid
+    requested_by = actor_id or resource.user_id
+    try:
+        resource_info: dict[str, Any] | None = proxmox_service.find_resource(vmid)
+    except NotFoundError:
+        _ensure_vm_absent_everywhere(session, vmid)
+        resource_info = None
+
+    machine_trash.restore_machine(session=session, resource=resource)
+    session.commit()
+
+    if resource_info is None:
+        logger.warning(
+            "Trashed resource %s is no longer in Proxmox; cleaning up its DB record",
+            vmid,
+        )
+        resource_service.delete_orphan_db_record(
+            session=session, vmid=vmid, user_id=requested_by
+        )
+        return DeletionRequestCreated(
+            id=uuid.uuid4(),
+            vmid=vmid,
+            status=DeletionRequestStatus.completed,
+            message="Orphan DB record cleaned up (VM already removed from Proxmox)",
+        )
+
+    req = create_deletion_request(
+        session=session,
+        user_id=requested_by,
+        vmid=vmid,
+        resource_info=resource_info,
+        purge=True,
+        force=True,
+    )
     enqueue_processing(session=session, req=req)
     return DeletionRequestCreated(
         id=req.id,

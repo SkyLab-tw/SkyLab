@@ -319,6 +319,12 @@ def _validate_template_source(
         session=session, pve_vmid=template_vmid
     )
     if template is None:
+        # 資源回收桶裡的範本查不到，但它不是「未註冊的基礎映像」：母機還在 PVE 上，
+        # 不擋的話任何人都能拿它的 VMID 送出申請
+        if vm_template_repo.is_pve_vmid_in_trash(
+            session=session, pve_vmid=template_vmid
+        ):
+            raise BadRequestError(t("vm_request.template_not_ready"))
         if resource_type == "lxc":
             raise BadRequestError(t("vm_request.lxc_template_not_registered"))
         # 未註冊的 PVE template 就是平台基礎映像，任何人都能申請。

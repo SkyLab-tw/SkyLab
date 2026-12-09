@@ -118,8 +118,13 @@ def _commit_and_refresh(session: Session, user: User) -> User:
     return user
 
 
-def _prepare_user_delete(*, session: Session, user: User) -> None:
-    if resource_repo.get_resources_by_user(session=session, user_id=user.id):
+def _prepare_user_delete(
+    *, session: Session, user: User, actor_id: uuid.UUID
+) -> None:
+    # 資源回收桶裡的機器也算：它們還在 PVE 上、仍歸這個帳號所有
+    if resource_repo.get_resources_by_user(
+        session=session, user_id=user.id, include_trashed=True
+    ):
         raise BadRequestError(t("user.deleteHasResources"))
     teaching_class = session.exec(
         select(TeachingClass).where(TeachingClass.owner_id == user.id).limit(1)
@@ -134,8 +139,12 @@ def _prepare_user_delete(*, session: Session, user: User) -> None:
     class_roster_service.remove_from_planning_rosters(session, user.id)
 
     # 保留 user／credential 主鍵與所有紀錄，供已接受的 AI 呼叫收尾入帳。
+    # 回收桶欄位只代表「30 天內還能還原」；期滿或永久刪除時清掉，資料列照舊留著。
     deleted_at = get_datetime_utc()
     user.deleted_at = deleted_at
+    user.trashed_at = deleted_at
+    user.trashed_by_id = actor_id
+    user.trash_was_active = user.is_active
     user.is_active = False
     user.token_version += 1
     session.add(user)
@@ -410,18 +419,47 @@ def delete_user(*, session: Session, user_id: uuid.UUID, current_user: User) -> 
         return
 
     try:
-        _prepare_user_delete(session=session, user=user)
+        _prepare_user_delete(session=session, user=user, actor_id=current_user.id)
         audit_service.log_action(
             session=session,
             user_id=current_user.id,
             action="user_delete",
-            details=f"Deleted user (records retained): {user.email}",
+            details=(
+                "Deleted user (records retained, restorable from the recycle "
+                f"bin): {user.email}"
+            ),
             commit=False,
         )
         session.commit()
     except Exception:
         session.rollback()
         raise
+
+
+def restore_deleted_user(*, session: Session, user: User) -> None:
+    """從資源回收桶還原帳號（不 commit）。
+
+    還原的是帳號本身：刪除前啟用中的帳號恢復啟用，可以再登入。刪除時作廢的
+    AI API 金鑰、被拿掉的準備中班級名單不會回來，要重新申請／加入。
+    """
+    user.deleted_at = None
+    user.trashed_at = None
+    user.trashed_by_id = None
+    # 刪除前就被停用（停權、註冊未核准）的帳號，還原後仍然是停用的
+    user.is_active = bool(user.trash_was_active)
+    user.trash_was_active = None
+    session.add(user)
+
+
+def forget_deleted_user(*, session: Session, user: User) -> None:
+    """帳號離開資源回收桶、不能再還原（不 commit）。
+
+    資料列與 ``deleted_at`` 留著：稽核紀錄與 AI 用量還要對得到人。
+    """
+    user.trashed_at = None
+    user.trashed_by_id = None
+    user.trash_was_active = None
+    session.add(user)
 
 
 def update_me(*, session: Session, user_in: UserUpdateMe, current_user: User) -> User:
@@ -597,12 +635,15 @@ def delete_me(*, session: Session, current_user: User) -> None:
         return
 
     try:
-        _prepare_user_delete(session=session, user=user)
+        _prepare_user_delete(session=session, user=user, actor_id=user.id)
         audit_service.log_action(
             session=session,
             user_id=user.id,
             action="user_delete",
-            details=f"Deleted own account (records retained): {user.email}",
+            details=(
+                "Deleted own account (records retained, restorable from the "
+                f"recycle bin): {user.email}"
+            ),
             commit=False,
         )
         session.commit()

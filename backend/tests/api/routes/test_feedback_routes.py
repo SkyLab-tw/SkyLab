@@ -23,6 +23,7 @@ from app.models import User, UserFeedbackAttachment, UserFeedbackStatus, UserRol
 from app.services.system import feedback_service
 
 BASE = f"{settings.API_V1_STR}/feedback"
+RECYCLE_BIN = f"{settings.API_V1_STR}/recycle-bin"
 
 # 只有檔頭是真的：伺服器靠檔頭認格式，後面補什麼都可以
 PNG = b"\x89PNG\r\n\x1a\n" + b"png-body"
@@ -403,12 +404,18 @@ def test_deleting_feedback_removes_its_attachments(
     _login_as(admin)
     assert api_client.delete(f"{BASE}/{doomed['id']}").status_code == 204
 
-    remaining = _stored_attachments(session)
-    assert [str(a.feedback_id) for a in remaining] == [kept["id"]]
+    # 按刪除只是移進資源回收桶：附圖要留著才還原得回來，但已經讀不到
+    assert len(_stored_attachments(session)) == 3
     gone = api_client.get(
         f"{BASE}/{doomed['id']}/attachments/{doomed['attachments'][0]['id']}"
     )
     assert gone.status_code == 404
+
+    # 回收桶的永久刪除才把附圖一起刪掉，另一則的不受影響
+    purged = api_client.delete(f"{RECYCLE_BIN}/feedback/{doomed['id']}")
+    assert purged.status_code == 200, purged.text
+    remaining = _stored_attachments(session)
+    assert [str(a.feedback_id) for a in remaining] == [kept["id"]]
 
 
 def test_status_change_keeps_attachments_in_response(

@@ -46,7 +46,10 @@ from app.schemas import (
 from app.schemas.spec_change_request import SpecChangeApplyStatus
 from app.services.proxmox import proxmox_service
 from app.services.resource import expiry_service, quota_service, resource_service
-from app.services.resource.access import require_resource_management
+from app.services.resource.access import (
+    ensure_not_in_recycle_bin,
+    require_resource_management,
+)
 from app.services.user import audit_service
 from app.services.vm import pending_capacity, placement_service, placement_support
 from app.utils.timeutil import normalize_datetime
@@ -242,7 +245,10 @@ def _check_ownership_and_get_info(
     *, session: Session, user: Any, vmid: int
 ) -> dict[str, Any]:
     """Check resource ownership and return Proxmox resource info."""
-    if not can_bypass_resource_ownership(user):
+    if can_bypass_resource_ownership(user):
+        # 管理員不看資源列就放行；資源回收桶裡的機器要先還原才能申請調整
+        ensure_not_in_recycle_bin(session=session, vmid=vmid)
+    else:
         require_resource_management(session=session, user=user, vmid=vmid)
 
     return proxmox_service.find_resource(vmid)
@@ -716,6 +722,11 @@ def review(
             # 不能拿 vmid 直接去 Proxmox 找（會改到別人的機器）。
             if db_request.resource_vmid is None:
                 raise BadRequestError(t("spec_change.resource_gone_review"))
+            # 機器在資源回收桶裡：申請留著（還原後照樣能審），但現在不能核准
+            if resource_repo.is_resource_trashed(
+                session=session, vmid=db_request.resource_vmid
+            ):
+                raise BadRequestError(t("spec_change.resource_in_recycle_bin"))
             is_expiry = (
                 getattr(db_request, "change_type", None) == SpecChangeType.expiry
             )

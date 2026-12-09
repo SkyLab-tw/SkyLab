@@ -10,6 +10,7 @@ from app.models import (
     VMTemplateStatus,
     VMTemplateVisibility,
 )
+from app.models.trash import with_trashed
 
 
 def create_template(
@@ -65,6 +66,22 @@ def get_template_by_pve_vmid(
     if not include_deleted:
         stmt = stmt.where(VMTemplate.status != VMTemplateStatus.deleted)
     return session.exec(stmt).first()
+
+
+def is_pve_vmid_in_trash(*, session: Session, pve_vmid: int) -> bool:
+    """這個 VMID 是不是資源回收桶裡某個範本的母機（還在 PVE 上、平台上看不到）。"""
+    return (
+        session.exec(
+            with_trashed(
+                select(VMTemplate.id).where(
+                    VMTemplate.pve_vmid == pve_vmid,
+                    VMTemplate.status != VMTemplateStatus.deleted,
+                    col(VMTemplate.trashed_at).is_not(None),
+                )
+            )
+        ).first()
+        is not None
+    )
 
 
 def get_updating_template_by_source_vmid(
@@ -128,9 +145,15 @@ def list_student_catalog(*, session: Session) -> list[VMTemplate]:
 
 
 def registered_pve_vmids(*, session: Session) -> set[int]:
-    """PVE VMIDs already registered as platform templates (any live status)."""
-    stmt = select(VMTemplate.pve_vmid).where(
-        VMTemplate.status != VMTemplateStatus.deleted
+    """PVE VMIDs already registered as platform templates (any live status).
+
+    資源回收桶裡的範本也算已註冊：母機還在 PVE 上，漏掉它會被當成「未註冊的
+    基礎映像」，任何人都能拿去申請。
+    """
+    stmt = with_trashed(
+        select(VMTemplate.pve_vmid).where(
+            VMTemplate.status != VMTemplateStatus.deleted
+        )
     )
     return {int(vmid) for vmid in session.exec(stmt).all()}
 

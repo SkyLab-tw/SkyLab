@@ -41,7 +41,8 @@ export const TemplatesService = {
     return apiPost(`/api/v1/templates/${templateId}/retry`, {});
   },
 
-  /** 刪除範本（更新循環中，或仍有克隆機、未開通的申請、未完成的批次建機、引用它的教學環境時後端回 409） */
+  /** 刪除範本：立刻移到資源回收桶，回 { message }，不排背景工作
+      （更新循環中，或仍有克隆機、未開通的申請、未完成的批次建機、引用它的教學環境時後端回 409） */
   remove(templateId) {
     return apiDelete(`/api/v1/templates/${templateId}`);
   },

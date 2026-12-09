@@ -195,3 +195,67 @@ def test_lifecycle_deletes_the_machine_once_its_clone_lands(
     assert refreshed is not None
     assert refreshed.status == "reclaiming"
     assert refreshed.reclaimed_at is None
+
+
+def test_ending_a_practice_reclaims_a_machine_sitting_in_the_recycle_bin(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """練習的機器先被刪到資源回收桶、之後才結束練習：系統回收照樣把它收走。
+
+    結束練習是系統刪除，不進回收桶；漏掉回收桶裡那台的話，練習算回收完了，
+    機器卻還佔著 PVE 與 IP。
+    """
+    practice, requests = _session_graph(db)
+    for request in requests:
+        db.add(
+            Resource(
+                vmid=request.vmid,
+                request_id=request.id,
+                user_id=request.user_id,
+                environment_type="快速練習",
+                created_at=datetime.now(UTC),
+            )
+        )
+    db.commit()
+    binned = db.get(Resource, requests[0].vmid)
+    binned.trashed_at = datetime.now(UTC)
+    binned.trashed_by_id = practice.user_id
+    db.add(binned)
+    db.commit()
+    practice_id, binned_vmid = practice.id, binned.vmid
+    vmids = sorted(request.vmid for request in requests)
+    # 下一個請求：回收桶裡那台已經讀不到了
+    db.expunge_all()
+    assert db.get(Resource, binned_vmid) is None
+
+    from app.services.proxmox import proxmox_service
+    from app.services.resource import deletion_service
+
+    monkeypatch.setattr(
+        deletion_service, "list_active_for_vmids", lambda **_kwargs: {}
+    )
+    monkeypatch.setattr(
+        proxmox_service,
+        "find_resource",
+        lambda vmid: {"vmid": vmid, "node": "pve1", "type": "qemu"},
+    )
+    deleted: list[int] = []
+    monkeypatch.setattr(
+        deletion_service,
+        "create_deletion_request",
+        lambda **kwargs: deleted.append(kwargs["vmid"]) or SimpleNamespace(id=1),
+    )
+    monkeypatch.setattr(
+        deletion_service, "enqueue_processing", lambda *, session, req: None
+    )
+
+    queued = quick_practice._queue_session_reclaim(
+        db, practice=db.get(QuickPracticeSession, practice_id)
+    )
+
+    assert queued == 2
+    assert sorted(deleted) == vmids
+    db.expire_all()
+    # 先移出回收桶，再交給原本的刪除佇列
+    assert db.get(Resource, binned_vmid).trashed_at is None
+    assert db.get(QuickPracticeSession, practice_id).status == "reclaiming"

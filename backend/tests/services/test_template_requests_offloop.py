@@ -4,10 +4,14 @@
 配額）；PVE 一慢就會凍住整個 worker 的 event loop（VNC、終端機、教室 WS
 一起卡住）。這裡記錄同步步驟執行時的 thread，確認不在跑測試的 event loop
 thread 上，且入列本身仍在 loop 上。
+
+刪除改成移到資源回收桶之後不再入列，路由與服務整個是同步函式，由 FastAPI
+放到 threadpool 執行。
 """
 
 from __future__ import annotations
 
+import inspect
 import threading
 import uuid
 from types import SimpleNamespace
@@ -15,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from app.api.routes import templates as template_routes
 from app.models import VMTemplate, VMTemplateStatus
 from app.schemas.template import TemplateCloneRequest, VMTemplateCreate
 from app.services.template import clone_service, template_service
@@ -64,12 +69,17 @@ async def test_create_template_checks_pve_off_the_event_loop(
         "get_template_by_pve_vmid",
         lambda **_kw: None,
     )
+    # 來源不是資源回收桶裡範本的母機
+    monkeypatch.setattr(
+        template_service.template_repo, "is_pve_vmid_in_trash", lambda **_kw: False
+    )
     monkeypatch.setattr(
         template_service.template_repo,
         "create_template",
         lambda **kw: _template(VMTemplateStatus.creating),
     )
-    session = SimpleNamespace(get=lambda _model, _key: None)
+    # get 也會帶 execution_options 來查資源回收桶裡的機器
+    session = SimpleNamespace(get=lambda _model, _key, **_kw: None)
 
     public, _record = await template_service.create_template(
         session=session,  # type: ignore[arg-type]
@@ -102,20 +112,19 @@ async def test_retry_and_delete_run_checks_off_the_event_loop(
         template_service.template_repo, "touch", lambda **_kw: None
     )
 
-    await template_service.delete_template(
-        session=None,  # type: ignore[arg-type]
-        user=_user(),  # type: ignore[arg-type]
-        template_id=uuid.uuid4(),
-    )
     await template_service.start_update_cycle(
         session=None,  # type: ignore[arg-type]
         user=_user(),  # type: ignore[arg-type]
         template_id=uuid.uuid4(),
     )
 
-    assert len(seen) == 2
+    assert len(seen) == 1
     assert loop_thread not in seen
     assert threads["enqueue"] == loop_thread
+    # 刪除只標進資源回收桶、不入列：路由與服務都得是同步函式，才會整個跑在
+    # threadpool；哪天又改回 async，檢查就會回到 event loop 上
+    assert not inspect.iscoroutinefunction(template_service.delete_template)
+    assert not inspect.iscoroutinefunction(template_routes.delete_template)
 
 
 async def test_clone_request_resolves_gpu_nodes_off_the_event_loop(

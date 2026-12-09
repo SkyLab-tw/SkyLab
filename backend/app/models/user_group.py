@@ -11,11 +11,12 @@ import sqlalchemy as sa
 from sqlmodel import Column, DateTime, Field, SQLModel
 
 from .base import get_datetime_utc
+from .trash import Trashable
 
 USER_GROUP_NAME_MAX_LENGTH = 120
 
 
-class UserGroup(SQLModel, table=True):
+class UserGroup(Trashable, table=True):
     __tablename__ = "user_groups"
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
@@ -30,10 +31,13 @@ class UserGroup(SQLModel, table=True):
 
 # 名稱不分大小寫唯一（ClassA 與 classa 算同一個）。服務層會先查一次給友善訊息，
 # 兩個請求同時送出時兩邊都會通過預查，最後靠這個索引擋下其中一個。
+# 回收桶裡的群組不佔名稱：還原時名稱若已被新群組用掉，由服務層拒絕。
 sa.Index(
     "uq_user_groups_name_lower",
     sa.func.lower(UserGroup.__table__.c.name),  # type: ignore[attr-defined]
     unique=True,
+    postgresql_where=sa.text("trashed_at IS NULL"),
+    sqlite_where=sa.text("trashed_at IS NULL"),
 )
 
 

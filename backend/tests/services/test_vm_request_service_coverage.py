@@ -214,9 +214,13 @@ def _validate(
     user: Any = STUDENT,
     resource_type: str = "vm",
     visible: bool = True,
+    in_recycle_bin: bool = False,
 ) -> Any:
     monkeypatch.setattr(
         svc.vm_template_repo, "get_template_by_pve_vmid", lambda **_k: template
+    )
+    monkeypatch.setattr(
+        svc.vm_template_repo, "is_pve_vmid_in_trash", lambda **_k: in_recycle_bin
     )
     monkeypatch.setattr(
         svc.vm_template_repo, "is_template_visible_to_user", lambda **_k: visible
@@ -230,6 +234,9 @@ def test_validate_template_source_branches(monkeypatch: pytest.MonkeyPatch) -> N
     with pytest.raises(BadRequestError):
         _validate(monkeypatch, None, resource_type="lxc")
     assert _validate(monkeypatch, None) is None
+    # 資源回收桶裡的範本查不到，但不是未註冊的基礎映像
+    with pytest.raises(BadRequestError):
+        _validate(monkeypatch, None, in_recycle_bin=True)
     with pytest.raises(BadRequestError):
         _validate(monkeypatch, _template(resource_type="LXC"))
     with pytest.raises(BadRequestError):
@@ -255,6 +262,9 @@ def create_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(svc.quota_service, "check_quota", lambda *_a, **_k: None)
     monkeypatch.setattr(
         svc.vm_template_repo, "get_template_by_pve_vmid", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        svc.vm_template_repo, "is_pve_vmid_in_trash", lambda **_k: False
     )
 
 

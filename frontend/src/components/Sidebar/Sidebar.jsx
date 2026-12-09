@@ -32,6 +32,8 @@ const navGroups = [
     items: [
       { key: "my-resources",  labelKey: "Sidebar.itemMyResources",    icon: "inventory_2" },
       { key: "my-requests",   labelKey: "Sidebar.itemMyRequests",    icon: "assignment" },
+      /* 每個人刪掉的東西（機器、範本、檔案…）都先進這裡，所以所有角色都有；管理員在裡面看得到全部 */
+      { key: "recycle-bin",   labelKey: "Sidebar.itemRecycleBin",    icon: "delete" },
       { key: "resource-mgmt", labelKey: "Sidebar.itemResourceMgmt",    icon: "storage", adminOnly: true },
       { key: "templates",     labelKey: "Sidebar.itemTemplates",    icon: "library_books", instructorOnly: true },
     ],

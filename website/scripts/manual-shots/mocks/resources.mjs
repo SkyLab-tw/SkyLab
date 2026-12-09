@@ -306,9 +306,10 @@ export function registerResources(m) {
       st.status = { ...(st.status ?? {}), [vmidOf(mt)]: next };
       return { message: "ok" };
     }],
+    // A machine the platform knows goes to the recycle bin (trashed: true); the page then says so.
     ["DELETE", /^\/api\/v1\/resources\/(\d+)$/, ({ mt }) => {
       st.deleted = [...(st.deleted ?? []), vmidOf(mt)];
-      return json(202, { message: "queued", task_id: "task-del-1" });
+      return json(202, { id: "del-1", vmid: vmidOf(mt), status: "completed", message: "Moved to the recycle bin", trashed: true });
     }],
     ["GET", /^\/api\/v1\/vm\/(\d+)\/console$/, ({ mt }) => ({ vmid: vmidOf(mt), ws_url: `/ws/vnc/${mt[1]}/`, ticket: "PVEVNC:6F1A2B3C::skylab", port: "5900", message: "ok" })],
     ["GET", /^\/api\/v1\/wireguard\/manual-config$/, () => wireGuardStatus(m)],

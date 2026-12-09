@@ -1009,6 +1009,14 @@ async def run_scheduler(stop_event: asyncio.Event) -> None:
             ),
             ScheduledTask(name="process_pending_deletions", handler=process_pending_deletions_task),
             ScheduledTask(
+                name="purge_expired_recycle_bin",
+                handler=purge_expired_recycle_bin_task,
+            ),
+            ScheduledTask(
+                name="keep_trashed_machines_stopped",
+                handler=keep_trashed_machines_stopped_task,
+            ),
+            ScheduledTask(
                 name="reap_stale_script_runs", handler=reap_stale_script_runs_task
             ),
             ScheduledTask(
@@ -1192,6 +1200,28 @@ def reap_stale_script_runs_task() -> int:
     except Exception:
         logger.exception("reap_stale_script_runs_task failed")
         return 0
+
+
+def purge_expired_recycle_bin_task() -> int:
+    """Scheduler tick：資源回收桶裡保留期滿（30 天）的項目永久刪除。"""
+    from app.services.recycle_bin import service as recycle_bin_service
+
+    try:
+        return recycle_bin_service.purge_expired_task()
+    except Exception:
+        logger.exception("purge_expired_recycle_bin_task failed")
+        return 0
+
+
+def keep_trashed_machines_stopped_task() -> int:
+    """Scheduler tick：資源回收桶裡的機器若還在跑就停掉。"""
+    from app.services.resource import machine_trash
+
+    try:
+        machine_trash.keep_trashed_machines_stopped()
+    except Exception:
+        logger.exception("keep_trashed_machines_stopped_task failed")
+    return 0
 
 
 def process_pending_deletions_task() -> int:

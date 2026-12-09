@@ -72,6 +72,7 @@
   "spec_change.status_awaiting_apply": "承認済み・未適用",
   "spec_change.decision_only": "審査結果は approved または rejected のみ指定できます",
   "spec_change.resource_gone_review": "このマシンはすでに存在しないため承認できません。申請を却下してください",
+  "spec_change.resource_in_recycle_bin": "このマシンはごみ箱にあるため承認できません。復元されてからもう一度審査するか、申請を却下してください",
   "spec_change.resource_not_in_proxmox": "Proxmox に VMID {vmid} が見つからないため、この申請を処理できません",
   "spec_change.capacity_check_failed": "マシンが稼働しているノードの空き容量を確認できません。しばらくしてからもう一度お試しください。",
   "spec_change.node_unavailable": "マシンが稼働しているノード {node} は現在利用できないため、変更後のスペックを確認できません",

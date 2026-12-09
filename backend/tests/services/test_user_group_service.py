@@ -28,6 +28,7 @@ from app.models import (
     get_datetime_utc,
 )
 from app.models.registration_policy import RegistrationPolicy
+from app.models.trash import get_with_trashed
 from app.schemas.teaching_class import StudentGroupImport
 from app.schemas.user_group import UserGroupIn
 from app.services.user import user_group_service as service
@@ -93,10 +94,21 @@ def test_create_rename_delete_and_audit(db: Session) -> None:
     assert renamed.name == "資管三乙"
 
     service.delete_group(session=db, group_id=group.id, actor_id=ADMIN.id)
+    # 模擬下一個請求：identity map 裡已載入的物件不經過回收桶的過濾
+    db.expunge_all()
+    # 按刪除只是移進資源回收桶：一般查詢看不到，列還在、記得是誰刪的
     assert db.get(UserGroup, group.id) is None
+    trashed = get_with_trashed(db, UserGroup, group.id)
+    assert trashed is not None
+    assert trashed.trashed_by_id == ADMIN.id
+
+    # 真的刪掉是回收桶的永久刪除，那一步才寫原本的 user_group_delete
+    service.purge_group(session=db, group=trashed, actor_id=ADMIN.id)
+    assert get_with_trashed(db, UserGroup, group.id) is None
     assert _actions(db) == [
         AuditAction.user_group_create.value,
         AuditAction.user_group_update.value,
+        AuditAction.recycle_bin_trash.value,
         AuditAction.user_group_delete.value,
     ]
 
@@ -282,6 +294,12 @@ def test_deleting_a_group_drops_its_memberships(db: Session) -> None:
         session=db, group_id=group.id, user_ids=[stu.id], emails=[], actor_id=ADMIN.id
     )
     service.delete_group(session=db, group_id=group.id, actor_id=ADMIN.id)
+    # 在回收桶裡時成員名單要留著，還原才能原樣回來
+    assert [m.user_id for m in db.exec(select(UserGroupMember))] == [stu.id]
+
+    service.purge_group(
+        session=db, group=get_with_trashed(db, UserGroup, group.id), actor_id=ADMIN.id
+    )
     assert db.exec(select(UserGroupMember)).all() == []
     assert db.get(User, stu.id) is not None
 

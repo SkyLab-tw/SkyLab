@@ -12,6 +12,7 @@ from sqlmodel import Session
 
 from app.core.i18n import t
 from app.exceptions import AppError, BadRequestError, ConflictError, NotFoundError
+from app.models.audit_log import AuditAction
 from app.models.base import get_datetime_utc
 from app.models.user_feedback import (
     USER_FEEDBACK_ATTACHMENT_MAX_BYTES,
@@ -30,6 +31,8 @@ from app.schemas.user_feedback import (
     UserFeedbackPublic,
     UserFeedbacksPublic,
 )
+from app.services.recycle_bin.core import mark_trashed
+from app.services.user import audit_service
 from app.utils.image_type import sniff_image_content_type
 
 logger = logging.getLogger(__name__)
@@ -140,7 +143,8 @@ def _check_attachment_budget(
         logger.error(
             "Feedback image storage is full: %s bytes stored + %s incoming exceeds "
             "the %s-byte limit; refused images from user %s. Delete old feedback on "
-            "the User Feedback page (/feedback) to free space",
+            "the User Feedback page (/feedback), then delete it permanently from the "
+            "recycle bin (/recycle-bin) to free space",
             stored,
             incoming_bytes,
             USER_FEEDBACK_TOTAL_ATTACHMENT_BYTES,
@@ -228,6 +232,8 @@ def get_attachment(
     *, session: Session, feedback_id: uuid.UUID, attachment_id: uuid.UUID
 ) -> UserFeedbackAttachment:
     """單張附圖（含圖片內容）；回饋或附圖不存在都是 404"""
+    # 附圖查詢不經過回饋那張表：先確認回饋本身還看得到（不在資源回收桶裡）
+    _get_or_404(session=session, feedback_id=feedback_id)
     attachment = feedback_repo.get_attachment(
         session=session, feedback_id=feedback_id, attachment_id=attachment_id
     )
@@ -260,7 +266,24 @@ def update_status(
     return _public_or_404(session=session, feedback_id=feedback_id)
 
 
-def delete(*, session: Session, feedback_id: uuid.UUID) -> None:
-    """刪除回饋，附圖一起刪"""
+def delete(*, session: Session, feedback_id: uuid.UUID, actor_id: uuid.UUID) -> None:
+    """管理員按刪除：回饋連同附圖移到資源回收桶，30 天內可還原。
+
+    附圖仍佔全站的儲存量，要到永久刪除才會騰出空間。
+    """
     feedback = _get_or_404(session=session, feedback_id=feedback_id)
+    mark_trashed(feedback, actor_id=actor_id)
+    session.add(feedback)
+    audit_service.log_action(
+        session=session,
+        user_id=actor_id,
+        action=AuditAction.recycle_bin_trash,
+        details=f"Moved user feedback {feedback.id} to the recycle bin",
+        commit=False,
+    )
+    session.commit()
+
+
+def purge(*, session: Session, feedback: UserFeedback) -> None:
+    """真正刪除回饋，附圖一起刪（回收桶的永久刪除與到期清除）"""
     feedback_repo.delete_feedback(session=session, feedback=feedback)

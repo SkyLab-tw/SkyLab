@@ -72,7 +72,7 @@ Machines that belong to a course teaching environment or a quick practice enviro
 2. The toolbar turns into a batch bar showing how many machines are selected.
 3. Click **Start** or **Shutdown**, or open **More** for **Reboot**, **Force Stop** and **Force Reset**. **Delete** sits on the far right.
 4. Each action is sent only to the machines it applies to (for example, Shutdown only to running ones). Hover over a button to see how many will be skipped; a button is disabled when none of the selected machines can do it.
-5. **Force Stop**, **Force Reset** and **Delete** ask for confirmation first. The delete dialog lists up to five machine names and "and N more".
+5. **Force Stop**, **Force Reset** and **Delete** ask for confirmation first. The delete dialog explains that the machines will move to the Recycle Bin, and lists up to five machine names and "and N more".
 6. A progress line shows how far the batch has got. When it finishes, a message reports how many succeeded and how many were skipped. Machines that failed stay selected so you can retry.
 7. Click × next to the count (**Clear selection**), or press Esc, to leave the batch bar.
 
@@ -81,8 +81,10 @@ Machines that belong to a course teaching environment or a quick practice enviro
 ### Delete a machine
 
 1. Click ⋮ on the row and choose **Delete**.
-2. Confirm in **Delete this resource?**. The machine and all its data cannot be recovered.
-3. A deletion request is queued and the row disappears from the list. The deletion itself runs as a background job (see [Background Jobs](/manual/jobs)).
+2. The **Delete this resource?** dialog explains that the machine will move to the Recycle Bin and be deleted permanently after 30 days. Click **Delete** if you are sure.
+3. A message reads **Moved "`<name>`" to the Recycle Bin** and the row disappears from the list.
+
+The machine is shut down and kept on PVE as it was, and can be restored from the [Recycle Bin](/manual/recycle-bin) within 30 days. The owner's quota, disks and IP address are released only when it is deleted permanently, which is also when the deletion is queued on [Background Jobs](/manual/jobs). A machine you delete for someone else appears only in your Recycle Bin (and other administrators'), not in the owner's. A machine the platform has no record of (it exists only on PVE) skips the Recycle Bin and is deleted right away, which can't be undone; the message then reads **Deletion request sent (`<name>`)**.
 
 ![Delete a machine (numbers match the steps above)](/manual-shots/en/resource-management/s07.webp)
 
@@ -149,7 +151,7 @@ You can adjust the personal machines of teachers and students alike, and you can
 
 - Machines that are being deleted, and placeholder rows for requests that are still being provisioned, have no checkbox and no power menu.
 - Force stop and force reset cut power without a clean shutdown; unsaved data in the guest may be lost.
-- Deleting removes the machine from PVE and cannot be undone. Machines in a course or quick practice environment cannot be deleted from here one by one; the environment manages them as a group.
+- A deleted machine first moves to the [Recycle Bin](/manual/recycle-bin) and can be restored within 30 days; it is removed from PVE only when it is deleted forever or the 30 days are up, and that can't be undone. Machines the platform has no record of (they exist only on PVE) are the exception: deleting one removes it from PVE right away. Machines in a course or quick practice environment cannot be deleted from here one by one; the environment manages them as a group.
 - Selection only covers machines currently shown. Machines that disappear (filtered out or removed by a refresh) are unticked automatically.
 
 ## Related
@@ -157,5 +159,6 @@ You can adjust the personal machines of teachers and students alike, and you can
 - [Resource Detail](/manual/resource-detail) — the tabs on each machine's detail page
 - [Request Review](/manual/request-review) — approve the requests that create these machines
 - [Templates](/manual/templates) — what happens after Convert to template
+- [Recycle Bin](/manual/recycle-bin) — restore or permanently delete machines you deleted
 - [Background Jobs](/manual/jobs) — follow deletions and other queued work
 - [Class Review](/manual/batch-review) — approve class machines in bulk

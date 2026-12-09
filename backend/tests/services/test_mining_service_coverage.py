@@ -242,7 +242,10 @@ def test_dismiss_reports_snapshot_delete_failure(monkeypatch):
         svc.audit_service, "log_action", lambda **kw: audits.append(kw["action"])
     )
     monkeypatch.setattr(
-        svc.resource_repo, "get_resource_by_vmid", lambda *, session, vmid: None
+        svc.resource_repo, "get_resource_with_trashed", lambda *, session, vmid: None
+    )
+    monkeypatch.setattr(
+        svc.resource_repo, "is_resource_trashed", lambda *, session, vmid: False
     )
     result, warnings = svc.dismiss_incident(
         session=_FakeSession(),  # type: ignore[arg-type]

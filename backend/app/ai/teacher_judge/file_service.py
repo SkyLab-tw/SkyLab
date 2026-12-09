@@ -34,6 +34,7 @@ from app.models.base import get_datetime_utc as _now
 from app.models.teacher_judge_file import TeacherJudgeFile, TeacherJudgeFileStatus
 from app.models.teacher_judge_script_artifact import TeacherJudgeScriptArtifact
 from app.models.teacher_judge_session import TeacherJudgeSession
+from app.models.trash import with_trashed
 
 DATA_ROOT = Path(__file__).resolve().parents[4] / "data" / "teacher-judge" / "files"
 logger = logging.getLogger(__name__)
@@ -127,6 +128,27 @@ def _file_snapshot(file: TeacherJudgeFile | None) -> dict[str, Any]:
     }
 
 
+def held_by_trashed_session(session: Session, file_id: uuid.UUID) -> bool:
+    """這份檢查表是不是資源回收桶裡某個對話的評分來源。
+
+    來源檔是對話私有的（唯一索引連回收桶裡的對話也算），對話在回收桶時，
+    它的來源檔也當作不存在：不列出、不能下載或修改、別的對話不能拿去用。
+    """
+    return (
+        session.exec(
+            with_trashed(
+                select(TeacherJudgeSession.id)
+                .where(
+                    TeacherJudgeSession.selected_file_id == file_id,
+                    col(TeacherJudgeSession.trashed_at).is_not(None),
+                )
+                .limit(1)
+            )
+        ).first()
+        is not None
+    )
+
+
 def list_files(
     *,
     session: Session,
@@ -137,7 +159,18 @@ def list_files(
         .where(TeacherJudgeFile.teaching_class_id == teaching_class_id)
         .order_by(desc(TeacherJudgeFile.created_at))
     ).all()
-    return [_file_to_public(file) for file in files]
+    held_by_trash = set(
+        session.exec(
+            with_trashed(
+                select(TeacherJudgeSession.selected_file_id).where(
+                    TeacherJudgeSession.teaching_class_id == teaching_class_id,
+                    col(TeacherJudgeSession.selected_file_id).is_not(None),
+                    col(TeacherJudgeSession.trashed_at).is_not(None),
+                )
+            )
+        ).all()
+    )
+    return [_file_to_public(file) for file in files if file.id not in held_by_trash]
 
 
 def get_file(
@@ -147,7 +180,11 @@ def get_file(
     file_id: uuid.UUID,
 ) -> TeacherJudgeFile:
     file = session.get(TeacherJudgeFile, file_id)
-    if file is None or file.teaching_class_id != teaching_class_id:
+    if (
+        file is None
+        or file.teaching_class_id != teaching_class_id
+        or held_by_trashed_session(session, file.id)
+    ):
         raise HTTPException(status_code=404, detail=t("file.not_found"))
     return file
 
@@ -424,9 +461,12 @@ def stage_file_delete(
         _unlink_if_exists(deleted_path)
         os.replace(path, deleted_path)
 
+    # 資源回收桶裡的腳本與對話也指著這份檔案，一樣要清掉參照
     linked_artifacts = session.exec(
-        select(TeacherJudgeScriptArtifact).where(
-            TeacherJudgeScriptArtifact.source_file_id == file.id
+        with_trashed(
+            select(TeacherJudgeScriptArtifact).where(
+                TeacherJudgeScriptArtifact.source_file_id == file.id
+            )
         )
     ).all()
     for artifact in linked_artifacts:
@@ -436,8 +476,10 @@ def stage_file_delete(
     # Keep the DB consistent even when a backend is configured without
     # foreign-key enforcement (for example, SQLite test databases).
     linked_sessions = session.exec(
-        select(TeacherJudgeSession).where(
-            TeacherJudgeSession.selected_file_id == file.id
+        with_trashed(
+            select(TeacherJudgeSession).where(
+                TeacherJudgeSession.selected_file_id == file.id
+            )
         )
     ).all()
     for linked_session in linked_sessions:

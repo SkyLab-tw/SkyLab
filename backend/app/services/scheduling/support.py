@@ -14,6 +14,7 @@ from app.models import (
     VMTemplate,
     VMTemplateStatus,
 )
+from app.models.trash import with_trashed
 from app.repositories import resource as resource_repo
 from app.repositories import vm_request as vm_request_repo
 from app.services.proxmox import proxmox_service
@@ -42,10 +43,15 @@ def find_resource_strict(vmid: int) -> dict[str, Any]:
 
 
 def _template_vmids(session: Session) -> set[int]:
-    """平台登記中的範本相關 VMID（範本本身與更新循環的暫存母機）。"""
+    """平台登記中的範本相關 VMID（範本本身與更新循環的暫存母機）。
+
+    資源回收桶裡的範本也算：母機還在 PVE 上，一樣不能被申請單認領。
+    """
     vmids: set[int] = set()
     for template in session.exec(
-        select(VMTemplate).where(VMTemplate.status != VMTemplateStatus.deleted)
+        with_trashed(
+            select(VMTemplate).where(VMTemplate.status != VMTemplateStatus.deleted)
+        )
     ).all():
         for vmid in (
             getattr(template, "pve_vmid", None),
@@ -85,6 +91,9 @@ def find_existing_resource_for_request(
         if item.vmid is not None
     }
     template_vmids = _template_vmids(session)
+    # 資源回收桶裡的機器還在 PVE 上、資源列卻查不到，看起來也像「沒有主人」：
+    # 認領它會在補建資源列時撞上同一個 VMID，申請單每個 tick 重試卡住
+    trashed_vmids = resource_repo.trashed_vmids(session=session)
     for resource in proxmox_service.list_all_resources():
         if str(resource.get("type") or "") != expected_type:
             continue
@@ -95,7 +104,7 @@ def find_existing_resource_for_request(
         if resource.get("template") == 1:
             continue
         vmid = int(resource.get("vmid"))
-        if vmid in claimed_vmids or vmid in template_vmids:
+        if vmid in claimed_vmids or vmid in template_vmids or vmid in trashed_vmids:
             continue
         owner = _tracked_owner(session=session, vmid=vmid)
         if owner is not None and owner != request.user_id:

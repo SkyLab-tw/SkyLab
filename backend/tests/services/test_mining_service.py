@@ -242,6 +242,7 @@ def _patch_review_deps(
     incident: SimpleNamespace,
     *,
     owner_active: bool = True,
+    in_recycle_bin: bool = False,
 ) -> dict:
     calls: dict = {"control": [], "audit": []}
     owner = SimpleNamespace(id=incident.user_id, is_active=owner_active)
@@ -257,7 +258,17 @@ def _patch_review_deps(
     monkeypatch.setattr(
         mining_service.resource_repo,
         "get_resource_by_vmid",
+        lambda *, session, vmid: None if in_recycle_bin else resource,
+    )
+    monkeypatch.setattr(
+        mining_service.resource_repo,
+        "get_resource_with_trashed",
         lambda *, session, vmid: resource,
+    )
+    monkeypatch.setattr(
+        mining_service.resource_repo,
+        "is_resource_trashed",
+        lambda *, session, vmid: in_recycle_bin,
     )
     monkeypatch.setattr(
         mining_service.proxmox_service,
@@ -313,6 +324,28 @@ def test_dismiss_resumes_and_sets_exempt(
     assert result.review_note == "教授的模型訓練"
     assert "mining_dismiss" in calls["audit"]
     assert warnings == []
+
+
+def test_dismiss_leaves_a_machine_in_the_recycle_bin_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """擁有者把被暫停的機器刪到資源回收桶：解除事件只結案，不把它開起來。"""
+    incident = _incident(status=MiningIncidentStatus.suspended)
+    calls = _patch_review_deps(monkeypatch, incident, in_recycle_bin=True)
+    result, warnings = mining_service.dismiss_incident(
+        session=_FakeSession(),
+        incident_id=incident.id,
+        admin=_admin(),
+        exempt=True,
+        note="誤判",
+    )
+    assert result.status is MiningIncidentStatus.dismissed
+    assert calls["control"] == []
+    # 豁免照記：還原之後不該再被同一個誤判暫停
+    assert calls["resource"].mining_exempt is True
+    assert len(warnings) == 1
+    assert "資源回收桶" in warnings[0]
+    assert "資源回收桶" in (result.review_note or "")
 
 
 def test_dismiss_records_resume_failure_in_note(

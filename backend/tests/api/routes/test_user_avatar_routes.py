@@ -70,8 +70,15 @@ def test_upload_serve_replace_and_delete(
 
     r = client.delete(f"{API}/users/{user_id}", headers=superuser_token_headers)
     assert r.status_code == 200, r.text
-    assert list(avatar_dir.glob(f"{user_id}.*")) == []
+    # 帳號在資源回收桶裡：檔案留著，但頭像端點不再提供
+    assert [p.name for p in avatar_dir.glob(f"{user_id}.*")] == [f"{user_id}.gif"]
     assert client.get(f"{API}/users/{user_id}/avatar").status_code == 404
+
+    r = client.delete(
+        f"{API}/recycle-bin/user/{user_id}", headers=superuser_token_headers
+    )
+    assert r.status_code == 200, r.text
+    assert list(avatar_dir.glob(f"{user_id}.*")) == []
 
 
 def test_upload_rejects_unsupported_type_and_oversize(

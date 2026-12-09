@@ -783,7 +783,7 @@ def replace_weeks(
 
     以前是整批刪掉再重建：週次的 id 每存一次就換一組（掛在週次上的檢查
     session 會跟著斷），檔案列也跟著重建，磁碟上的舊檔沒人清。現在改成
-    就地更新，被移出清單的檔案走和單檔刪除同一段清檔邏輯。
+    就地更新，被移出清單的檔案和單檔刪除一樣移到資源回收桶。
 
     課次有哪幾列、各在哪一天由課表決定（``save_schedule``），這裡改不了：
     送來的清單必須剛好是班級現有的課次，一列不多一列不少。
@@ -856,17 +856,13 @@ def replace_weeks(
             session.add(task_file)
             kept_file_ids.add(task_file.id)
 
-    removed_storage_keys = [
-        row.storage_key
-        for row in files_by_id.values()
-        if row.id not in kept_file_ids
-    ]
+    # 被移出清單的教材和單檔刪除一樣，移到資源回收桶（30 天內可還原）
     for row in files_by_id.values():
         if row.id not in kept_file_ids:
-            session.delete(row)
+            class_lifecycle_service.trash_task_file(
+                session, row, actor_id=current_user.id
+            )
     session.commit()
-    for storage_key in removed_storage_keys:
-        class_lifecycle_service.remove_task_file_blob(storage_key)
     return _serialize(session, item)
 
 
@@ -966,10 +962,10 @@ def delete_week_file(
     ):
         raise NotFoundError(t("teachingClasses.taskFileNotFound"))
 
-    storage_key = task_file.storage_key
-    session.delete(task_file)
+    class_lifecycle_service.trash_task_file(
+        session, task_file, actor_id=current_user.id
+    )
     session.commit()
-    class_lifecycle_service.remove_task_file_blob(storage_key)
     return _serialize(session, item)
 
 

@@ -156,7 +156,9 @@ def delete_environment_file(
     environment, item = environment_service.get_environment_file(
         session, current_user, environment_id, file_id
     )
-    return environment_service.delete_file(session, environment, item)
+    return environment_service.delete_file(
+        session, environment, item, actor_id=current_user.id
+    )
 
 
 @router.post("/{environment_id}/publish")
@@ -177,9 +179,11 @@ def delete_environment(
     session: SessionDep,
     current_user: InstructorUser,
 ) -> dict[str, str]:
-    """硬刪除；只允許沒有任何引用的環境，其餘一律走下架。"""
+    """移到資源回收桶（30 天內可還原）；只允許沒有任何引用的環境，其餘一律走下架。"""
     environment = environment_service.get_environment(
         session, current_user, environment_id
     )
-    environment_service.delete_environment(session, environment)
+    environment_service.delete_environment(
+        session, environment, actor_id=current_user.id
+    )
     return {"status": "deleted"}
