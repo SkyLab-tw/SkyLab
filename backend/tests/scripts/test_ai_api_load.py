@@ -1085,3 +1085,25 @@ def test_retry_storm_runs_the_account_in_progress_limit_per_key(
     report = json.loads(report_file.read_text())
     assert report["config"]["scenario"]["per_key"] == 12
     assert report["config"]["concurrency"] == 36
+
+
+def test_allow_admin_runs_queue_scenarios_with_admin_keys(monkeypatch, tmp_path) -> None:
+    admin = {
+        **OK_STATUS,
+        "source": "admin",
+        "limit_per_minute": None,
+        "remaining": None,
+        "max_in_progress": None,
+    }
+    args, generated, report_file = _run_closed_loop(
+        monkeypatch,
+        tmp_path,
+        lambda index, sent: (200, admin),
+        ["--scenario", "overflow", "--total", "9", "--allow-admin"],
+    )
+    assert asyncio.run(ai_api_load.async_main(args)) == 0
+    assert len(generated) == 9
+    scenario = json.loads(report_file.read_text())["config"]["scenario"]
+    assert scenario["per_key"] == ai_api_load.ADMIN_PER_KEY
+    assert scenario["allow_admin"] is True
+    assert scenario["postflight_leaked_keys"] == []

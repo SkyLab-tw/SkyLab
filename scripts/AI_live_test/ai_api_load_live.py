@@ -62,6 +62,8 @@ ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SCENARIOS = ("default", "burst", "fairness", "overflow", "retry-storm")
 # fairness 情境 key 01 同時送的數量
 FAIRNESS_FIRST_KEY = 3
+# --allow-admin：管理員沒有同時進行上限，每把 key 同時送這麼多個
+ADMIN_PER_KEY = 3
 # 後台同時進行數的上限（quota_config.ai_max_in_progress ≤ 50）
 MAX_IN_PROGRESS_CAP = 50
 # 壓測後等待每把 key 的同時進行數歸 0
@@ -770,8 +772,13 @@ async def preflight_status(
     client: httpx.AsyncClient,
     proxy_url: str,
     credentials: Sequence[Credential],
+    *,
+    allow_admin: bool = False,
 ) -> dict[int, dict[str, Any]]:
-    """B-L1 前半：每把 key 都是一般帳號、額度功能有作用、沒有進行中的請求。"""
+    """B-L1 前半：每把 key 都是一般帳號、額度功能有作用、沒有進行中的請求。
+
+    allow_admin 時接受管理員 key：只驗排隊與併發，帳號額度不適用。
+    """
     statuses: dict[int, dict[str, Any]] = {}
     for credential in credentials:
         status = await fetch_status(client, proxy_url, credential)
@@ -779,13 +786,17 @@ async def preflight_status(
         if status["disabled"] or status["error"]:
             raise RemoteAPIError(f"{label}: rate limiting is unavailable")
         if status["source"] == "admin":
-            raise RemoteAPIError(
-                f"{label} belongs to an admin account; admin keys bypass account limits"
-            )
-        if not isinstance(status["max_in_progress"], int) or not isinstance(
+            if not allow_admin:
+                raise RemoteAPIError(
+                    f"{label} belongs to an admin account; admin keys bypass "
+                    "account limits (use --allow-admin to test queueing only)"
+                )
+        elif not isinstance(status["max_in_progress"], int) or not isinstance(
             status["remaining"], int
         ):
             raise RemoteAPIError(f"{label}: status is missing account limits")
+        if not isinstance(status["in_progress"], int):
+            raise RemoteAPIError(f"{label}: status is missing in_progress")
         if status["in_progress"] != 0:
             raise RemoteAPIError(
                 f"{label} already has {status['in_progress']} request(s) in progress"
@@ -799,10 +810,12 @@ def check_planned_load(
     model: str,
     planned: Mapping[int, int],
 ) -> None:
-    """B-L1 後半：每把 key 要送的數量不超過剩餘額度與模型每人上限。"""
+    """B-L1 後半：每把 key 要送的數量不超過剩餘額度與模型每人上限（管理員不適用）。"""
     for index, count in sorted(planned.items()):
         status = statuses[index]
         label = f"key {index:02d}"
+        if status["source"] == "admin":
+            continue
         if status["max_in_progress"] < count:
             raise RemoteAPIError(
                 f"{label} allows {status['max_in_progress']} in progress, "
@@ -838,6 +851,14 @@ async def postflight_status(
         if not leaked or time.perf_counter() >= deadline:
             return statuses, leaked
         await asyncio.sleep(POSTFLIGHT_POLL_SECONDS)
+
+
+def _per_key(statuses: Mapping[int, Mapping[str, Any]]) -> int:
+    """所有 key 中最小的同時進行上限；管理員沒有上限，用 ADMIN_PER_KEY。"""
+    return min(
+        ADMIN_PER_KEY if status["source"] == "admin" else status["max_in_progress"]
+        for status in statuses.values()
+    )
 
 
 def _status_report(statuses: Mapping[int, Mapping[str, Any]]) -> dict[str, Any]:
@@ -1484,6 +1505,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="使用前 N 把 key（依序號），預設全部",
     )
     parser.add_argument(
+        "--allow-admin",
+        action="store_true",
+        help=(
+            "接受管理員 key：管理員不受帳號額度限制，只驗排隊與併發；"
+            f"每把 key 同時 {ADMIN_PER_KEY} 個"
+        ),
+    )
+    parser.add_argument(
         "--duration",
         type=_positive_float,
         default=60.0,
@@ -1653,9 +1682,12 @@ async def run_scenario(
         available_models = await preflight_models(client, proxy_url, credentials)
         selected_models = choose_models(available_models, args.model)
         model = selected_models[0]
-        statuses = await preflight_status(client, proxy_url, credentials)
-        per_key = min(status["max_in_progress"] for status in statuses.values())
+        statuses = await preflight_status(
+            client, proxy_url, credentials, allow_admin=args.allow_admin
+        )
+        per_key = _per_key(statuses)
         scenario["per_key"] = per_key
+        scenario["allow_admin"] = args.allow_admin
         scenario["preflight"] = _status_report(statuses)
         interrupted = False
         if args.scenario == "retry-storm":
