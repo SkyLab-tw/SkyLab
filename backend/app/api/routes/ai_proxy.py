@@ -142,7 +142,7 @@ async def _consume_points(*, user_key: str, points: int, cost: int) -> None:
         current=rate_info["current"] // AI_POINT_SCALE,
         retry_after=AI_QUOTA_WINDOW_SECONDS,
         message=t(
-            "aiProxy.rateLimitExceeded",
+            "aiProxy.pointsExceeded",
             limit=points,
             window_seconds=AI_QUOTA_WINDOW_SECONDS,
         ),

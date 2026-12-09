@@ -228,6 +228,8 @@ async def test_student_quota_is_shared_by_every_key_of_the_account(
     rejected = await _send(student, key_a)
     assert isinstance(rejected, dict)
     assert (rejected["scope"], rejected["limit"]) == ("account", 20)
+    # 帳號 429 的訊息以點數表達（不再寫「次請求」）
+    assert "point" in rejected["message"].lower() or "點" in rejected["message"]
     assert await _send(other, _key()) == 200
 
 

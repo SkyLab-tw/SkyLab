@@ -110,5 +110,6 @@
   "aiMonitoring.runtimeUnavailable": "LiteLLM runtime is unavailable.",
 
   "aiProxy.rateLimitExceeded": "Rate limit exceeded. Limit: {limit} requests per {window_seconds} seconds.",
+  "aiProxy.pointsExceeded": "Account points exceeded. Limit: {limit} points per {window_seconds} seconds (each model takes a different number of points per call; GET /rate-limit/status shows what is left).",
   "aiProxy.inProgressExceeded": "You already have {limit} requests queued or in progress. Wait for one to finish before sending another."
 }
