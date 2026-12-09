@@ -49,6 +49,7 @@ from app.services.resource.quota_policy import (
     QuotaUsage,
     check_quota_delta,
     is_unlimited,
+    resolve_ai_model_limit,
     resolve_effective_quota,
 )
 from app.services.user import audit_service
@@ -507,10 +508,13 @@ def load_ai_quota_config(session: Session) -> AIQuotaConfig | None:
     )
 
 
-def load_ai_model_limits(session: Session) -> dict[str, int]:
-    """讀全部模型每人上限，key 為小寫 alias。"""
+def load_ai_model_limits(session: Session) -> dict[str, int | None]:
+    """讀全部模型每人上限，key 為小寫 alias；值為 None = 不限。"""
     rows = session.exec(select(AIModelLimit)).all()
-    return {row.model.lower(): int(row.user_rpm) for row in rows}
+    return {
+        row.model.lower(): None if row.user_rpm is None else int(row.user_rpm)
+        for row in rows
+    }
 
 
 class AISettingsCache(Generic[_T]):
@@ -612,7 +616,7 @@ class AISettingsCache(Generic[_T]):
 ai_quota_config_cache: AISettingsCache[AIQuotaConfig | None] = AISettingsCache(
     "quota_config", load_ai_quota_config
 )
-ai_model_limits_cache: AISettingsCache[dict[str, int]] = AISettingsCache(
+ai_model_limits_cache: AISettingsCache[dict[str, int | None]] = AISettingsCache(
     "model_limits", load_ai_model_limits
 )
 
@@ -621,20 +625,21 @@ ai_model_limits_cache: AISettingsCache[dict[str, int]] = AISettingsCache(
 
 
 def replace_ai_model_limits(
-    session: Session, items: list[tuple[str, int]], *, actor_id: uuid.UUID
-) -> tuple[dict[str, int], dict[str, int]]:
-    """整批取代模型每人上限（alias 存小寫，沒列出的刪除）；回傳 (舊值, 新值)。
+    session: Session, items: list[tuple[str, int | None]], *, actor_id: uuid.UUID
+) -> tuple[dict[str, int | None], dict[str, int | None]]:
+    """整批取代模型每人上限（alias 存小寫，沒列出的刪除＝回到預設）；回傳 (舊值, 新值)。
 
-    alias 不分大小寫不得重複（422）；呼叫端負責寫 audit 與清快取。
+    user_rpm 為 None 存成 NULL（不限）。alias 不分大小寫不得重複（422）；
+    呼叫端負責寫 audit 與清快取。
     """
-    new: dict[str, int] = {}
+    new: dict[str, int | None] = {}
     for model, user_rpm in items:
         key = model.strip().lower()
         if key in new:
             raise AppError(t("quotas.aiModelLimitDuplicate", model=model), 422)
         new[key] = user_rpm
     rows = {row.model: row for row in session.exec(select(AIModelLimit)).all()}
-    old = {model: int(row.user_rpm) for model, row in rows.items()}
+    old = {model: row.user_rpm for model, row in rows.items()}
     now = get_datetime_utc()
     for model, row in rows.items():
         if model not in new:
@@ -656,9 +661,13 @@ def replace_ai_model_limits(
 
 
 def merge_ai_model_limits(
-    limits: dict[str, int], capacities: dict[str, int | None]
+    limits: dict[str, int | None], capacities: dict[str, int | None]
 ) -> list[dict[str, Any]]:
-    """設定頁清單：以 LiteLLM 的模型為主合併 DB 設定；DB 有、LiteLLM 沒有的標下線。"""
+    """設定頁清單：以 LiteLLM 的模型為主合併 DB 設定；DB 有、LiteLLM 沒有的標下線。
+
+    ``user_rpm`` 是生效值：沒有列 → 預設 20，NULL → None（不限），預設值只由
+    ``resolve_ai_model_limit`` 決定。
+    """
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
     for alias, capacity in sorted(capacities.items()):
@@ -667,7 +676,7 @@ def merge_ai_model_limits(
         rows.append(
             {
                 "model": alias,
-                "user_rpm": limits.get(key),
+                "user_rpm": resolve_ai_model_limit(alias, limits),
                 "capacity_rpm": capacity,
                 "online": True,
             }

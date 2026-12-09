@@ -71,8 +71,8 @@ class AIModelLimitUpdate(BaseModel):
 class AIModelLimitPublic(BaseModel):
     """設定頁的一列：LiteLLM 的模型清單合併 DB 設定。
 
-    user_rpm 為 None = 沒有設定（只受帳號總額度限制）；capacity_rpm 是
-    models.json 的 litellm.rpm（LiteLLM 沒設或讀不到時為 None）；
+    user_rpm 是生效的每人每分鐘次數：沒有設定為預設 20，None = 不限（不扣點），
+    0 = 下線；capacity_rpm 是模型容量（不限速模型與不在 LiteLLM 的模型為 None）；
     online = LiteLLM 目前有這個模型。
     """
 

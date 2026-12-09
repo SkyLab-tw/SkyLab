@@ -315,8 +315,13 @@ def test_loaders_read_database(db) -> None:
         assert quota_service.load_ai_quota_config(db) == AIQuotaConfig(25, 60, 4)
         db.add(AIModelLimit(model="fable-a", user_rpm=3))
         db.add(AIModelLimit(model="gemma", user_rpm=0))
+        db.add(AIModelLimit(model="free", user_rpm=None))
         db.commit()
-        assert quota_service.load_ai_model_limits(db) == {"fable-a": 3, "gemma": 0}
+        assert quota_service.load_ai_model_limits(db) == {
+            "fable-a": 3,
+            "gemma": 0,
+            "free": None,
+        }
     finally:
         db.exec(delete(AIModelLimit))
         if snapshot is not None:

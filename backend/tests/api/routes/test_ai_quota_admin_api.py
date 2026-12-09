@@ -56,13 +56,14 @@ def _put(client: TestClient, headers: dict[str, str], body: object):
     return client.put(LIMITS, headers=headers, json=body)
 
 
-@pytest.mark.parametrize("user_rpm", [0, 3, 1000])
+@pytest.mark.parametrize("user_rpm", [0, 3, 1000, None])
 def test_put_accepts_valid_values(
     client: TestClient,
     superuser_token_headers: dict[str, str],
     clean_limits: None,
     capacities: dict[str, int | None],
-    user_rpm: int,
+    db: Session,
+    user_rpm: int | None,
 ) -> None:
     response = _put(
         client, superuser_token_headers, [{"model": "fable-a", "user_rpm": user_rpm}]
@@ -74,6 +75,10 @@ def test_put_accepts_valid_values(
         "user_rpm": user_rpm,
         "capacity_rpm": 60,
         "online": True,
+    }
+    # null 存成 NULL（不限），不是刪掉這一列（刪掉＝預設 20）
+    assert {r.model: r.user_rpm for r in db.exec(select(AIModelLimit)).all()} == {
+        "fable-a": user_rpm
     }
 
 
@@ -133,10 +138,11 @@ def test_put_replaces_whole_set_and_get_merges_capacity(
     listing = client.get(LIMITS, headers=superuser_token_headers)
     assert listing.status_code == 200
     assert listing.json() == [
+        # 沒有設定的上線模型回生效值 20
         {"model": "Fable-B", "user_rpm": 4, "capacity_rpm": 30, "online": True},
-        {"model": "fable-a", "user_rpm": None, "capacity_rpm": 60, "online": True},
-        {"model": "free", "user_rpm": None, "capacity_rpm": None, "online": True},
-        {"model": "gemma", "user_rpm": None, "capacity_rpm": 20, "online": True},
+        {"model": "fable-a", "user_rpm": 20, "capacity_rpm": 60, "online": True},
+        {"model": "free", "user_rpm": 20, "capacity_rpm": None, "online": True},
+        {"model": "gemma", "user_rpm": 20, "capacity_rpm": 20, "online": True},
         {
             "model": "retired-model",
             "user_rpm": 5,
