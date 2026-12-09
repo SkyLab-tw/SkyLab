@@ -165,6 +165,10 @@ class ResourcePublic(BaseModel):
         ),
     )
     expiry_date: date | None = None
+    created_at: datetime | None = Field(
+        default=None,
+        description="機器建立時間（佔位列是申請時間）；我的資源清單依此新到舊排",
+    )
     ip_address: str | None = None
     ssh_public_key: str | None = None
     has_login_password: bool = False

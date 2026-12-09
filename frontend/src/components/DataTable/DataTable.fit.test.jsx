@@ -145,7 +145,27 @@ describe("fitColumns", () => {
     expect(fitColumns(FIT_COLUMNS, 0)).toMatchObject({ minWidth: 700, overflow: null });
     expect([...fitColumns(FIT_COLUMNS, 0).folded]).toEqual([]);
   });
+
+  test("cards option: still too narrow after every fold turns into cards instead of scrolling", () => {
+    /* 放得下時跟沒開一樣 */
+    expect(fitColumns(FIT_COLUMNS, 500, { cards: true })).toMatchObject({ minWidth: 450, overflow: null, cards: false });
+    const tight = fitColumns(FIT_COLUMNS, 400, { cards: true });
+    expect([...tight.folded]).toEqual(["node", "ip"]);
+    expect(tight).toMatchObject({ minWidth: 0, overflow: null, cards: true });
+    /* 量不到寬度時不切卡片 */
+    expect(fitColumns(FIT_COLUMNS, 0, { cards: true })).toMatchObject({ cards: false });
+  });
 });
+
+function CardsTable() {
+  const fit = useTableFit(FIT_COLUMNS, { cards: true });
+  const table = useTable({ features: baseFeatures, columns, data: ITEMS, getRowId: (item) => item.id });
+  return (
+    <div ref={fit.ref} data-wrap>
+      <DataTable table={table} fit={fit} renderRow={(row) => <tr key={row.id} data-row><DataTableCells row={row} /></tr>} />
+    </div>
+  );
+}
 
 describe("DataTable fit", () => {
   test("wide enough: every column, colgroup from the fit widths, min-width is the total", async () => {
@@ -187,5 +207,21 @@ describe("DataTable fit", () => {
     const table = host.querySelector("table");
     expect(table.getAttribute("data-overflow")).toBe("start");
     expect(table.getAttribute("data-folded")).toBe("node ip");
+  });
+
+  test("cards option: marks data-layout=cards with no colgroup, min-width or pinning, and goes back to a table when it fits", async () => {
+    wrapWidth = 400;
+    await act(async () => { root.render(<CardsTable />); });
+    const table = host.querySelector("table");
+    expect(table.getAttribute("data-layout")).toBe("cards");
+    expect(table.hasAttribute("data-overflow")).toBe(false);
+    expect(table.style.minWidth).toBe("");
+    expect(host.querySelector("colgroup")).toBeNull();
+    expect([...host.querySelectorAll("tr[data-row] td")].map((td) => td.textContent)).toEqual(["web · pve-01", "running", "open"]);
+
+    wrapWidth = 500;
+    await act(async () => { resizeCallbacks.forEach((callback) => callback()); });
+    expect(table.hasAttribute("data-layout")).toBe(false);
+    expect(colWidths()).toEqual(["200px", "150px", "100px"]);
   });
 });

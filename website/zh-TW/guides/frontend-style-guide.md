@@ -547,7 +547,7 @@ if (!(await confirm({ title, message, confirmText, danger: true }))) return;
 ```
 
 - 欄寬、對齊、特殊儲存格（`.thRight`、`.tdNowrap`…）等頁面差異寫在 `@include` 之後
-- RWD：表格區變窄時**先收次要欄位，收到底仍放不下才容器橫向卷動**（見規則四）；不做表格轉卡片
+- RWD：表格區變窄時**先收次要欄位，收到底仍放不下才容器橫向卷動**（見規則四）；只有手機上也常用、操作鈕一定要按得到的表格（我的資源）收到底改成卡片
 - 表格嵌在既有卡片內時可只用 `table-base` / `table-th` / `table-tr` / `table-td`，省略外層 `table-wrap`
 - `<table>` 本身由 `components/DataTable`（TanStack Table，見[開發指南](/zh-TW/guides/development)）輸出，class 仍來自頁面自己的 SCSS Module：表格用 `className`、列用 `rowClassName(row)`、各欄在欄位定義的 `meta.thClassName`／`meta.tdClassName`
 
@@ -621,6 +621,7 @@ const fit = useTableFitContext();                 // components/DataTable/TableF
 - 至少算到兩個寬度：1366 筆電（944px）不用捲；1440 開著 AI 助手（567px）收到只剩主要欄也放得下
 - 固定欄由 `table-base` 內建（`data-overflow="start|both"` 時才生效）。有自己底色的列（群組列、hover）用 `@include table-row-bg(色)` 設底色，固定欄才會跟同一列同色
 - 第一欄是勾選框時，在它的欄位設 `pinNext: true`：橫捲時勾選框和後面的名稱欄一起固定。表身要自己組（例如群組列和虛擬化的列各一個 tbody）時用 `DataTableShell`，收欄的 colgroup、min-width 與 context 由它處理
+- **卡片模式**（`useTableFit(FIT_COLUMNS, { cards: true })`）：收到底仍放不下時不橫捲，改標 `data-layout="cards"`，一列一張卡片——第一行是第一欄（名稱＋一行說明）與第二欄（狀態徽章，靠右），最底下一整行是最後一欄（操作，按鈕靠右，左邊可以放 IP 這類連線資訊），表頭不顯示。卡片不是把表格內容照搬：儲存格用 `useTableFitContext().cards` 只畫主要資訊（我的資源拿掉類型、VMID、預設的「個人申請」徽章與「無期限」，詳情頁看得到）。樣式由 `table-base`／`table-wrap` 內建（外框改透明、每列自己是玻璃卡，列的 `table-row-bg` 照樣當卡片底色）。只給手機上也常用的表格：橫捲時固定的名稱欄會蓋住操作鈕。目前只有我的資源（群組列與展開的機器列接成同一張卡）
 - 目前用在：我的資源、資源管理、機器範本、GPU 管理、我的申請、AI API 金鑰與申請紀錄、AI 金鑰申請審核、AI 金鑰管理、AI 監控、課程環境範本管理、IP 管理、背景任務、稽核日誌、系統監控
 
 #### 規則五：資料多時依性質挑分頁、虛擬捲動或載入更多

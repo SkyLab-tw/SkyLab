@@ -189,12 +189,85 @@
   border-radius: $radius-16;
   overflow: hidden;
   overflow-x: auto;
+
+  /* 卡片模式（見 table-cards）：每列自己是卡片，外框不再是玻璃卡。
+     框線只改透明、內距不動：useTableFit 量的是這層的 clientWidth，切換前後寬度要一樣，不然會在門檻上來回切換 */
+  &:has(> table[data-layout="cards"]) {
+    background: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border-color: transparent;
+    box-shadow: none;
+    overflow: visible;
+  }
 }
 
 @mixin table-base {
   width: 100%;
   border-collapse: collapse;
   @include table-pin-edges;
+  @include table-cards;
+}
+
+/* 卡片模式：useTableFit(columns, { cards: true }) 收到底仍放不下時標 data-layout="cards"，一列排成一張卡片，不橫捲。
+   第一行：第一欄（名稱＋一行說明）在左、第二欄（狀態徽章）在右，先看到「是誰、好了沒」；
+   最底下一整行是最後一欄（操作），按鈕靠右，前面可以放一段靠左的資訊（例如 IP，給它 margin-right: auto）；
+   再多的中間欄各佔一整行。表頭不顯示。各列在卡片模式只畫該畫的（useTableFitContext 的 cards），版面交給這裡。
+   卡片底色沿用列自己的 table-row-bg（群組列、建立中的列、hover），沒有底色的列是玻璃卡 */
+@mixin table-cards {
+  &[data-layout="cards"] {
+    display: block;
+
+    > thead {
+      display: none;
+    }
+
+    > tbody {
+      display: block;
+    }
+
+    > tbody > tr {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: start;
+      gap: 12px $spacing-8;
+      padding: 12px $spacing-16;
+      @include glass-surface($shadow: var(--shadow-sm));
+      background: var(--table-row-bg, var(--color-surface-glass));
+      border-radius: $radius-16;
+    }
+
+    > tbody > tr + tr {
+      margin-top: 12px;
+    }
+
+    > tbody > tr > td {
+      display: block;
+      min-width: 0;
+      padding: 0;
+    }
+
+    > tbody > tr > td:only-child {
+      grid-column: 1 / -1;
+    }
+
+    > tbody > tr > td:nth-child(2):not(:last-child) {
+      grid-row: 1;
+      grid-column: 2;
+    }
+
+    > tbody > tr > td:nth-child(n + 3),
+    > tbody > tr > td:last-child:not(:first-child) {
+      grid-column: 1 / -1;
+    }
+
+    > tbody > tr > td:last-child:not(:first-child) {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: $spacing-8;
+    }
+  }
 }
 
 /* 收到底仍放不下（useTableFit 標 data-overflow）：固定第一欄，中間的欄位橫捲，捲到哪裡都看得到是哪一列；

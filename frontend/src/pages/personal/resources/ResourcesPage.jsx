@@ -12,11 +12,14 @@ import { baseFeatures } from "../../../components/DataTable/features";
 import { useTableFitContext } from "../../../components/DataTable/TableFitContext";
 import useTableFit from "../../../hooks/useTableFit";
 import MachineKindBadge from "../../../components/MachineKindBadge/MachineKindBadge";
+import { resolveKind } from "../../../components/MachineKindBadge/machineKind";
 import PowerMenu from "../../../components/PowerMenu/PowerMenu";
 import TemplateFormDialog from "../../resource/templates/TemplateFormDialog";
 import useDialogPresence from "../../../hooks/useDialogPresence";
 import usePersistedGroupExpansion from "../../../hooks/usePersistedGroupExpansion";
 import SharedEmptyState from "../../../components/EmptyState/EmptyState";
+import DataToolbar from "../../../components/DataToolbar/DataToolbar";
+import ToolbarSearch from "../../../components/DataToolbar/ToolbarSearch";
 import ErrorState from "../../../components/ErrorState/ErrorState";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import { ResourcesService } from "../../../services/resources";
@@ -38,9 +41,10 @@ import PageHeader from "../../../components/PageHeader/PageHeader";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { QuickPracticeService } from "../../../services/quickPractice";
 import { buildEnvironmentGroups, groupedResourceKeys } from "../../../utils/environmentGroups";
+import { filterGroups, filterRequests, filterResources } from "../../../utils/resourceFilters";
 import * as fmt from "../../../utils/formatDate";
 import { canTeachUser } from "../../../utils/roles";
-import { getDesktopClientDownloadUrl, getDesktopClientPlatform } from "../../../services/desktopClient";
+import { getDesktopClientDownloadUrl, getDesktopClientPlatform, isMobileDevice } from "../../../services/desktopClient";
 
 /* ── Constants ── */
 const STATUS_MAP = {
@@ -49,6 +53,8 @@ const STATUS_MAP = {
   starting:     { labelKey: "ResourcesPage.statusStarting",      color: "info",    icon: "hourglass_top"  },
   partial_failed:{ labelKey: "ResourcesPage.statusPartialFailed",color: "danger",  icon: "error_outline"  },
   running:      { labelKey: "ResourcesPage.statusRunning",       color: "success", icon: "play_circle"    },
+  /* 前端衍生：環境群組有開有關（後端給 active）；卡片模式直接寫「1/2 執行中」 */
+  partial_running: { labelKey: "ResourcesPage.statusPartialRunning", color: "muted", icon: "play_circle" },
   stopping:     { labelKey: "ResourcesPage.statusStopping",      color: "muted",   icon: "power_settings_new" },
   reclaiming:   { labelKey: "ResourcesPage.statusReclaiming",    color: "danger",  icon: "delete_sweep"   },
   stopped:      { labelKey: "ResourcesPage.statusStopped",       color: "muted",   icon: "stop_circle"    },
@@ -69,8 +75,9 @@ const TYPE_MAP = {
   qemu:  { labelKey: "ResourcesPage.typeQemu", icon: "computer" },
 };
 
+/* 下載連線 App：認得出系統就只給那一版；認不出（Linux 等）兩版都列；手機、平板裝不了桌面 App，不放 */
 const detectedDesktopPlatform = getDesktopClientPlatform();
-const desktopDownloads = (detectedDesktopPlatform ? [detectedDesktopPlatform] : ["windows", "macos"])
+const desktopDownloads = (isMobileDevice() ? [] : detectedDesktopPlatform ? [detectedDesktopPlatform] : ["windows", "macos"])
   .map((platform) => ({
     platform,
     label: platform === "macos" ? "macOS" : "Windows",
@@ -102,7 +109,9 @@ function ExpiryDateValue({ value, compact = false }) {
    不放節點欄：機器在哪台伺服器對使用者沒有用處，要看的話詳情頁的概覽有。
    欄寬只寫在這裡：英文的建立中狀態（Pending Review、Overdue (25 min)）要 150px，
    操作欄的「啟動並進入」加 ⋮ 與左右內距要 186px（日文、英文較長，放不下時按鈕文字折成兩行，見 .rowActions）。
-   收到只剩三欄合計 566px，1440 寬開著 AI 助手（表格區約 567px）也放得下；再窄才橫捲並固定首尾欄 */
+   收到只剩三欄合計 566px；再窄不橫捲，改成一台一張卡片（useTableFit 的 cards）：橫捲時固定的名稱欄會蓋住「進入機器」。
+   1440 寬開著 AI 助手時表格區約 567px，但 Windows 捲軸佔 15px 只剩 552px，會是卡片——這是定案，
+   不要為了留住表格把名稱欄縮到 215（名稱會更常折行） */
 const RESOURCE_FIT_COLUMNS = Object.freeze([
   { id: "name", width: 230 },
   { id: "kind", width: 190, fold: 3 },
@@ -244,7 +253,8 @@ function CreatingRow({ request, onCancelled }) {
         <span className={`${styles.badge} ${styles[`badge_${display.color}`]} ${styles.creatingBadge}`}>
           <span className={styles.badgeIcon}><MIcon name={display.spin ? "autorenew" : "error_outline"} size={12} spin={display.spin} /></span>{display.label}
         </span>
-        {fit.isFolded("expiry") && <FoldedLine label={t("ResourcesPage.colExpiry")}><CreatingExpiryValue request={request} compact /></FoldedLine>}
+        {/* 卡片只留名稱、規格、狀態與取消鈕：申請還沒開通，到期日等開通後再看 */}
+        {fit.isFolded("expiry") && !fit.cards && <FoldedLine label={t("ResourcesPage.colExpiry")}><CreatingExpiryValue request={request} compact /></FoldedLine>}
       </td>
       {!fit.isFolded("ip") && <td className={styles.td}><span className={styles.muted}>N/A</span></td>}
       {!fit.isFolded("expiry") && <td className={styles.td}><CreatingExpiryValue request={request} /></td>}
@@ -566,23 +576,30 @@ function EnvironmentMachineRow({ machine, groupStatus, onUpdated }) {
     navigate(`/my-resources/${resource.vmid}`);
   };
 
-  /* 窄版收欄：來源（佔位）與到期日（由環境管理）收起就不畫；環境收進名稱欄，IP 收進狀態欄 */
+  /* 課程機器的名稱本來就取自 os 欄（老師取的機器名），跟名稱一樣就不再寫 */
+  const extraOs = machine.os && machine.os !== machine.name ? machine.os : null;
+  const owner = machine.ownerName ? <><span className={styles.machineOwner}><MIcon name="person" size={11} />{machine.ownerName}</span> · </> : null;
+
+  /* 窄版收欄：來源（佔位）與到期日（由環境管理）收起就不畫；環境收進名稱欄，IP 收進狀態欄。
+     卡片只留一行說明（擁有者、角色、系統），類型與規格在詳情頁；IP 放到底下按鈕列的左邊 */
   return <>
     <tr
       className={`${styles.tr} ${styles.environmentMachineRow} ${canOpenDetail ? styles.trClickable : ""}`}
       onClick={canOpenDetail ? openDetail : undefined}
     >
-    <td className={styles.td}><div className={`${styles.nameCell} ${styles.environmentMachineName}`}><span className={styles.machineBranch}>└</span><div><strong>{machine.name}</strong><small>{machine.ownerName ? <><span className={styles.machineOwner}><MIcon name="person" size={11} />{machine.ownerName}</span> · </> : null}{joinMeta(machine.role, t(type.labelKey ?? type.label), specLabel)}</small>
-      {/* 課程機器的名稱本來就取自 os 欄（老師取的機器名），跟名稱一樣就不再寫一行 */}
-      {fit.isFolded("env") && machine.os && machine.os !== machine.name && <small>{machine.os}</small>}</div></div></td>
+    <td className={styles.td}><div className={`${styles.nameCell} ${styles.environmentMachineName}`}><span className={styles.machineBranch}>└</span><div><strong>{machine.name}</strong>
+      {fit.cards ? <small>{owner}{joinMeta(machine.role, extraOs)}</small> : <>
+        <small>{owner}{joinMeta(machine.role, t(type.labelKey ?? type.label), specLabel)}</small>
+        {fit.isFolded("env") && extraOs && <small>{extraOs}</small>}
+      </>}</div></div></td>
     {/* 「來源」欄佔位：群組標題列已標示來源，環境內機器不重複 */}
     {!fit.isFolded("kind") && <td className={styles.td}><span className={styles.muted}>—</span></td>}
     {!fit.isFolded("env") && <td className={styles.td}><div className={styles.envPrimary}>{machine.os}</div>{machine.resource ? <div className={styles.envSub}>{t("EnvironmentMachineRow.resourceConnected")}</div> : !groupTearingDown && <div className={styles.envSub}>{t("EnvironmentMachineRow.creating")}</div>}</td>}
     <td className={styles.td}><StatusBadge status={displayStatus} />
-      {fit.isFolded("ip") && machine.ip && <FoldedLine><MachineIpValue machine={machine} /></FoldedLine>}</td>
+      {fit.isFolded("ip") && !fit.cards && machine.ip && <FoldedLine><MachineIpValue machine={machine} /></FoldedLine>}</td>
     {!fit.isFolded("ip") && <td className={styles.td}><MachineIpValue machine={machine} /></td>}
     {!fit.isFolded("expiry") && <td className={styles.td}><span className={styles.muted}>{t("EnvironmentMachineRow.managedByEnvironment")}</span></td>}
-    <td className={styles.td}><div className={styles.rowActions}>
+    <td className={styles.td}>{fit.cards && machine.ip && <div className={styles.cardFootInfo}><MachineIpValue machine={machine} /></div>}<div className={styles.rowActions}>
       <LaunchButton resource={resource} isLxc={isLxc} canControl={canControl} busy={Boolean(actionLoading)} launching={launcher.launching} onLaunch={launcher.launch} notReadyTitle={t("EnvironmentMachineRow.notReadyTitle")} />
       {actionLoading && <MIcon name="hourglass_empty" size={16} spin />}
       {canControl && <div className={styles.menuWrap}>
@@ -596,7 +613,8 @@ function EnvironmentMachineRow({ machine, groupStatus, onUpdated }) {
   </>;
 }
 
-function EnvironmentGroupRows({ group, onUpdated, onEnded }) {
+/* machines：搜尋後要列出的那幾台（預設整組）；整組開關機、執行中台數仍看整組 */
+function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onEnded }) {
   const { t } = useTranslation("personal");
   const confirm = useConfirm();
   /* 開合記在本機：上次收起的群組回到頁面仍是收起的 */
@@ -618,6 +636,17 @@ function EnvironmentGroupRows({ group, onUpdated, onEnded }) {
   const runningLabel = t("EnvironmentGroupRows.runningCount", { running: runningCount, total: group.machines.length });
   const envLabel = group.kind === "course" ? t("EnvironmentGroupRows.courseEnv") : t("EnvironmentGroupRows.quickPracticeEnv");
   const kindBadge = <MachineKindBadge kind={group.kind === "quick_practice" ? "quick_practice" : "teaching_class"} classRelation={group.classRelation} teachingClassName={group.title} />;
+  const searching = machines.length < group.machines.length;
+  const countLabel = searching
+    ? t("EnvironmentGroupRows.matchCount", { shown: machines.length, count: group.machines.length })
+    : t("EnvironmentGroupRows.machineCount", { count: group.machines.length });
+  /* 後端只分「全部開著（running）」與「環境在（active）」：active 依實際台數寫成部分執行中或已關機，不把 active 原字印出來 */
+  const groupStatus = group.status === "active" ? (runningCount > 0 ? "partial_running" : "stopped") : group.status;
+  /* 卡片：說明一行寫來源與台數（「整組管理」「課程教學環境」與課程固定的「依課程時段管理」省略；快速練習的時限照留） */
+  const cardMeta = <>
+    <MachineKindBadge plain kind={group.kind === "quick_practice" ? "quick_practice" : "teaching_class"} classRelation={group.classRelation} teachingClassName={group.title} />
+    {` · ${joinMeta(searching ? countLabel : t("EnvironmentGroupRows.cardMachineCount", { count: group.machines.length }), group.kind !== "course" && group.timingLabel)}`}
+  </>;
 
   async function runGroupAction(action) {
     if (!controllableVmids.length || groupAction) return;
@@ -669,15 +698,21 @@ function EnvironmentGroupRows({ group, onUpdated, onEnded }) {
       <td className={styles.td}>
         <div className={styles.nameCell}>
           <button type="button" className={styles.environmentToggle} aria-expanded={expanded} aria-label={t("EnvironmentGroupRows.toggleAria", { name: group.title })} onClick={toggleExpanded}><MIcon name={expanded ? "expand_more" : "chevron_right"} size={20} /></button>
-          <div><NameLine badge={fit.isFolded("kind") && kindBadge}><strong>{group.title}</strong></NameLine><small>{joinMeta(t("EnvironmentGroupRows.machineCount", { count: group.machines.length }), fit.isFolded("env") && envLabel)}</small>
+          <div>{fit.cards ? <><strong>{group.title}</strong><small>{cardMeta}</small></> : <>
+            <NameLine badge={fit.isFolded("kind") && kindBadge}><strong>{group.title}</strong></NameLine><small>{joinMeta(countLabel, fit.isFolded("env") && envLabel)}</small>
+          </>}
             {group.publicationPending && <small className={styles.publicationPending}><MIcon name="schedule" size={12} />{t("EnvironmentGroupRows.publicationPending")}</small>}</div>
         </div>
       </td>
       {!fit.isFolded("kind") && <td className={styles.td}>{kindBadge}</td>}
       {!fit.isFolded("env") && <td className={styles.td}><div className={styles.envPrimary}>{envLabel}</div><div className={styles.envSub}>{t("EnvironmentGroupRows.groupOverview")}</div></td>}
-      <td className={styles.td}><StatusBadge status={group.status} />
-        {fit.isFolded("ip") && <FoldedLine>{runningLabel}</FoldedLine>}
-        {fit.isFolded("expiry") && group.timingLabel && <FoldedLine><strong className={styles.environmentTiming}>{group.timingLabel}</strong></FoldedLine>}</td>
+      <td className={styles.td}>
+        {/* 卡片沒有 IP 欄可以寫台數：部分執行中直接寫成「1/2 執行中」 */}
+        {fit.cards && groupStatus === "partial_running"
+          ? <span className={`${styles.badge} ${styles.badge_muted}`}>{runningLabel}</span>
+          : <StatusBadge status={groupStatus} />}
+        {fit.isFolded("ip") && !fit.cards && <FoldedLine>{runningLabel}</FoldedLine>}
+        {fit.isFolded("expiry") && !fit.cards && group.timingLabel && <FoldedLine><strong className={styles.environmentTiming}>{group.timingLabel}</strong></FoldedLine>}</td>
       {!fit.isFolded("ip") && <td className={styles.td}><span className={styles.muted}>{runningLabel}</span></td>}
       {!fit.isFolded("expiry") && <td className={styles.td}><strong className={styles.environmentTiming}>{group.timingLabel}</strong></td>}
       <td className={styles.td}><div className={styles.rowActions}>
@@ -702,7 +737,7 @@ function EnvironmentGroupRows({ group, onUpdated, onEnded }) {
         </div>}
       </div></td>
     </tr>
-    {expanded && group.machines.map((machine) => <EnvironmentMachineRow key={machine.id} machine={machine} groupStatus={group.status} onUpdated={onUpdated} />)}
+    {expanded && machines.map((machine) => <EnvironmentMachineRow key={machine.id} machine={machine} groupStatus={group.status} onUpdated={onUpdated} />)}
   </>;
 }
 
@@ -714,16 +749,27 @@ function ResourceNameCell({ rowState }) {
   const { resource, showVmid } = rowState;
   const type = TYPE_MAP[resource.type] ?? { label: resource.type, icon: "computer" };
   const typeLabel = `${t(type.labelKey)}${showVmid && resource.vmid > 0 ? t("ResourceRow.vmidSuffix", { vmid: resource.vmid }) : ""}`;
+  const envLabel = joinMeta(resource.environment_type || "Custom", resource.os_info);
+  /* 卡片：來源徽章只給「個人申請」以外的（共享、班級…），說明只剩一行「環境 · 系統」，有到期日才接在後面；
+     類型、VMID、無期限在詳情頁看 */
+  const kindShown = fit.cards
+    ? resolveKind({ kind: resource.machine_kind, classRelation: resource.class_relation }) !== "personal"
+    : fit.isFolded("kind");
+  const hasExpiry = Boolean(resource.expiry_date) || isExpiryFromWindow(resource);
   return (
     <div className={styles.nameCell}>
       <span className={styles.nameIcon}><MIcon name={type.icon} size={18} /></span>
       <div>
         {/* 導覽的 performSelector 會點這裡；點擊沿用整列點擊的 openDetail */}
-        <NameLine badge={fit.isFolded("kind") && <ResourceKindCell rowState={rowState} />}>
+        <NameLine badge={kindShown && <ResourceKindCell rowState={rowState} />}>
           <strong data-guide="resource-open-detail">{resource.name}</strong>
         </NameLine>
-        <small>{typeLabel}</small>
-        {fit.isFolded("env") && <small>{joinMeta(resource.environment_type || "Custom", resource.os_info)}</small>}
+        {fit.cards ? (
+          <small>{envLabel}{hasExpiry && <> · <span className={styles.metaChunk}>{t("ResourcesPage.colExpiry")} <ResourceExpiryCell rowState={rowState} compact /></span></>}</small>
+        ) : <>
+          <small>{typeLabel}</small>
+          {fit.isFolded("env") && <small>{envLabel}</small>}
+        </>}
       </div>
     </div>
   );
@@ -753,6 +799,8 @@ function ResourceStatusCell({ rowState }) {
   const fit = useTableFitContext();
   const { resource } = rowState;
   const hasConnection = resource.ip_address || (resource.public_urls ?? []).length > 0;
+  /* 卡片：狀態格只放徽章（在名稱右邊）；IP 在按鈕列、到期日在名稱底下的說明 */
+  if (fit.cards) return <StatusBadge status={rowState.displayStatus} />;
   return <>
     <StatusBadge status={rowState.displayStatus} />
     {fit.isFolded("ip") && hasConnection && <FoldedLine><ResourceIpCell rowState={rowState} /></FoldedLine>}
@@ -791,8 +839,19 @@ function ResourceExpiryCell({ rowState, compact = false }) {
     : <span className={styles.cardPeriodUnlimited}>{t("ResourceRow.unlimited")}</span>;
 }
 
-/* 選單開關與操作中狀態在 ResourceRow；⋮ 鈕與選單都畫在這一格，錨點 ref 就放這裡 */
 function ResourceActionsCell({ rowState }) {
+  const fit = useTableFitContext();
+  const { resource, isLive } = rowState;
+  const hasConnection = resource.ip_address || (resource.public_urls ?? []).length > 0;
+  /* 卡片：按鈕列左邊放 IP（連線要用的那一行） */
+  return <>
+    {fit.cards && isLive && hasConnection && <div className={styles.cardFootInfo}><ResourceIpCell rowState={rowState} /></div>}
+    <ResourceActionButtons rowState={rowState} />
+  </>;
+}
+
+/* 選單開關與操作中狀態在 ResourceRow；⋮ 鈕與選單都畫在這裡，錨點 ref 就放這裡 */
+function ResourceActionButtons({ rowState }) {
   const { t } = useTranslation("personal");
   const menuBtnRef = useRef(null);
   const {
@@ -842,8 +901,10 @@ function GuideDemoNameCell({ row }) {
       <span className={styles.nameIcon}><MIcon name="terminal" size={18} /></span>
       <div>
         <button type="button" className={styles.nameLink} onClick={() => navigate("/my-resources/demo")} data-guide="resource-open-detail">{demo.name}</button>
-        <small>{t("ResourcesPage.guideDemoMachineType")}</small>
-        {fit.isFolded("env") && <small>{joinMeta(demo.os, demo.stack)}</small>}
+        {fit.cards ? <small>{joinMeta(demo.stack, demo.os, `${t("ResourcesPage.colExpiry")} ${demo.expiry}`)}</small> : <>
+          <small>{t("ResourcesPage.guideDemoMachineType")}</small>
+          {fit.isFolded("env") && <small>{joinMeta(demo.os, demo.stack)}</small>}
+        </>}
       </div>
     </div>
   );
@@ -858,6 +919,7 @@ function GuideDemoStatusCell({ row }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
   const demo = row.original;
+  if (fit.cards) return <StatusBadge status="running" />;
   return <>
     <StatusBadge status="running" />
     {fit.isFolded("ip") && <FoldedLine><span className={styles.mono}>{demo.ip}</span></FoldedLine>}
@@ -865,10 +927,12 @@ function GuideDemoStatusCell({ row }) {
   </>;
 }
 
-function GuideDemoActionsCell({ rowState }) {
+function GuideDemoActionsCell({ row, rowState }) {
   const { t } = useTranslation("personal");
+  const fit = useTableFitContext();
   const { menuOpen, onToggleMenu } = rowState;
-  return (
+  return <>
+    {fit.cards && <div className={styles.cardFootInfo}><span className={styles.mono}>{row.original.ip}</span></div>}
     <div className={styles.rowActions}>
       <button type="button" className={styles.terminalBtn} data-guide="resource-console">
         <MIcon name="terminal" size={14} />{t("ResourceRow.launchEnter")}
@@ -886,7 +950,7 @@ function GuideDemoActionsCell({ rowState }) {
         )}
       </div>
     </div>
-  );
+  </>;
 }
 
 /* ── 欄位定義 ──
@@ -967,7 +1031,7 @@ function ResourceGuideDemoRow({ row }) {
 
 /* 導覽示範表：沒有機器可看時給導覽指的一列，欄位與窄版收欄都跟真正的資源表同一組 */
 function ResourceGuideDemoTable() {
-  const fit = useTableFit(RESOURCE_FIT_COLUMNS);
+  const fit = useTableFit(RESOURCE_FIT_COLUMNS, { cards: true });
   const table = useTable({
     features: baseFeatures,
     columns: GUIDE_DEMO_COLUMNS,
@@ -997,6 +1061,7 @@ export default function ResourcesPage() {
   const [guideDemo, setGuideDemo] = useState(false);
   const [wireGuardOpen, setWireGuardOpen] = useState(false);
   const wireGuardDialog = useDialogPresence(wireGuardOpen);
+  const [query, setQuery] = useState("");
 
   /* 清單與建立中的申請都走 TanStack Query：背景 30 秒刷新（開機中 5 秒、有建立中申請 5 秒）、
      分頁隱藏時暫停、切回來超過 5 秒才重抓，換頁回來先顯示快取再背景更新 */
@@ -1067,14 +1132,20 @@ export default function ResourcesPage() {
   ));
   const visiblePending = pending.filter((request) => !grouped.requestIds.has(String(request.id)));
   const resourceListEmpty = visibleResources.length === 0 && visiblePending.length === 0 && environmentGroups.length === 0;
+  /* 搜尋後實際列在表格上的；機器列的順序是後端給的（建立時間新到舊），篩選不改順序 */
+  const filters = { query };
+  const shownGroups = filterGroups(environmentGroups, filters);
+  const shownPending = filterRequests(visiblePending, filters);
+  const shownResources = filterResources(visibleResources, filters);
+  const noMatches = shownGroups.length === 0 && shownPending.length === 0 && shownResources.length === 0;
   /* 機器列是表格的資料列；環境群組列與建立中佔位列不是同一份資料，照原順序排在 tbody 最前面 */
   const resourceTable = useTable({
     features: baseFeatures,
     columns: RESOURCE_COLUMNS,
-    data: visibleResources,
+    data: shownResources,
     getRowId: getResourceRowId,
   });
-  const resourceFit = useTableFit(RESOURCE_FIT_COLUMNS);
+  const resourceFit = useTableFit(RESOURCE_FIT_COLUMNS, { cards: true });
   /* 頁首的「申請資源」等清單有東西才出現：空狀態那顆就是唯一入口，不要上下兩顆一樣的鈕。
      導覽示範列顯示時照常放（導覽要指它）；載入中也先不放，免得空清單的人看到它閃一下 */
   const showEmptyState = !error && !loading && resourceListEmpty && !guideDemo;
@@ -1148,6 +1219,23 @@ export default function ResourcesPage() {
             </div>
           ) : <EmptyState />
         ) : (
+          <>
+          <DataToolbar className={styles.toolbar}>
+            <ToolbarSearch value={query} onChange={setQuery} placeholder={t("ResourcesPage.searchPlaceholder")} clearable />
+          </DataToolbar>
+          {noMatches ? (
+            /* 有機器但搜不到：搜尋框留著讓人改字，下面給清除鈕 */
+            <SharedEmptyState
+              icon="search_off"
+              title={t("ResourcesPage.emptyFilteredTitle")}
+              action={(
+                <button type="button" className={styles.btnSecondary} onClick={() => setQuery("")}>
+                  <MIcon name="search_off" size={16} />
+                  {t("EmptyState.clearSearch", { ns: "common" })}
+                </button>
+              )}
+            />
+          ) : (
           <div ref={resourceFit.ref} className={styles.tableWrap}>
             <DataTable
               table={resourceTable}
@@ -1164,10 +1252,12 @@ export default function ResourcesPage() {
                 />
               )}
             >
-              {environmentGroups.map((group) => <EnvironmentGroupRows key={group.id} group={group} onUpdated={handleUpdated} onEnded={refreshResources} />)}
-              {visiblePending.map((req) => <CreatingRow key={`creating:${req.id}`} request={req} onCancelled={refreshPending} />)}
+              {shownGroups.map(({ group, machines }) => <EnvironmentGroupRows key={group.id} group={group} machines={machines} onUpdated={handleUpdated} onEnded={refreshResources} />)}
+              {shownPending.map((req) => <CreatingRow key={`creating:${req.id}`} request={req} onCancelled={refreshPending} />)}
             </DataTable>
           </div>
+          )}
+          </>
         )}
       </div>
 

@@ -5,10 +5,11 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 
-/* 頁首下載鈕的提示卡只給偵測到的 Windows 桌機；偵測不出系統（手機、平板）時兩顆鈕都列出，但不跳卡 */
+/* 頁首下載鈕的提示卡只給偵測到的 Windows 桌機；偵測不出系統的桌機（Linux 等）兩顆鈕都列出但不跳卡；手機、平板裝不了，不放下載鈕 */
 
 const mocks = vi.hoisted(() => ({
   platform: null,
+  mobile: false,
   list: vi.fn(),
   listMySessions: vi.fn(),
   listRequests: vi.fn(),
@@ -17,6 +18,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../../../services/desktopClient", () => ({
   getDesktopClientPlatform: () => mocks.platform,
+  isMobileDevice: () => mocks.mobile,
   getDesktopClientDownloadUrl: (platform) => `https://example.test/${platform}`,
 }));
 vi.mock("../../../services/resources", () => ({
@@ -43,8 +45,9 @@ let root;
 let host;
 
 /* desktopDownloads 在模組載入時就依平台算好，每個情境重新載入一次頁面模組 */
-async function renderPage(platform) {
+async function renderPage(platform, { mobile = false } = {}) {
   mocks.platform = platform;
+  mocks.mobile = mobile;
   vi.resetModules();
   const { default: ResourcesPage } = await import("./ResourcesPage");
   await act(async () => { root.render(withQueryClient(<ResourcesPage />)); });
@@ -79,7 +82,7 @@ describe("ResourcesPage 連線 App 提示卡", () => {
     expect(host.querySelector('[data-testid="desktop-prompt"] a')?.getAttribute("href")).toBe("https://example.test/windows");
   });
 
-  test("偵測不出系統（手機、平板）：兩顆下載鈕都列出，但不跳提示卡", async () => {
+  test("偵測不出系統的桌機（Linux 等）：兩顆下載鈕都列出，但不跳提示卡", async () => {
     await renderPage(null);
     expect(downloadLinks()).toEqual(["https://example.test/windows", "https://example.test/macos"]);
     expect(host.querySelector('[data-testid="desktop-prompt"]')).toBeNull();
@@ -88,6 +91,12 @@ describe("ResourcesPage 連線 App 提示卡", () => {
   test("macOS：只列 macOS 下載鈕，不跳提示卡", async () => {
     await renderPage("macos");
     expect(downloadLinks()).toEqual(["https://example.test/macos"]);
+    expect(host.querySelector('[data-testid="desktop-prompt"]')).toBeNull();
+  });
+
+  test("手機、平板：裝不了桌面 App，不放下載鈕也不跳提示卡", async () => {
+    await renderPage(null, { mobile: true });
+    expect(downloadLinks()).toEqual([]);
     expect(host.querySelector('[data-testid="desktop-prompt"]')).toBeNull();
   });
 });

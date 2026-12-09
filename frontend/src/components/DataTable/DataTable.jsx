@@ -28,6 +28,8 @@ import { TableFitContext, useTableFitContext } from "./TableFitContext";
  * 收起的欄寫在 `data-folded`（空白分隔，SCSS 用 `[data-folded~="id"]`）；
  * 收到底仍放不下時標 `data-overflow="start|both"`，table-base 會固定第一欄（both 連最後一欄）；
  * 第一欄是勾選框（欄位設 pinNext）時另標 `data-pin-lead="2"`，連後面的名稱欄一起固定。
+ * `useTableFit(columns, { cards: true })` 的表格收到底仍放不下時改標 `data-layout="cards"`（一列一張卡片），
+ * 不畫 colgroup 與 min-width，排版由 table-base／table-wrap 的卡片樣式接手。
  *
  * 表身要自己組的頁面（例如兩個 tbody：群組列一個、虛擬化的列一個）用 `DataTableShell`：
  * 它畫 <table>、收欄的 colgroup／min-width／data-* 屬性與 TableFitContext，表頭與表身由 children 給。
@@ -76,7 +78,12 @@ export default function DataTable({
 export function DataTableShell({ table, fit = null, className, style, colgroup = null, children, ...rest }) {
   "use no memo"; // fit 換了（收起的欄變了）整個外框要重畫
   const pinLead = fit?.overflow && fit.pinLead > 1 ? fit.pinLead : undefined;
-  const fitStyle = fit && { ...style, minWidth: fit.minWidth, ...(pinLead ? { "--table-pin-offset": `${fit.pinOffset}px` } : null) };
+  /* 卡片模式（fit.cards）：沒有欄寬可言，不畫 colgroup、不撐 min-width */
+  const fitStyle = fit && {
+    ...style,
+    ...(fit.cards ? null : { minWidth: fit.minWidth }),
+    ...(pinLead ? { "--table-pin-offset": `${fit.pinOffset}px` } : null),
+  };
   const content = (
     <table
       className={className}
@@ -84,9 +91,10 @@ export function DataTableShell({ table, fit = null, className, style, colgroup =
       data-overflow={fit?.overflow ?? undefined}
       data-folded={fit?.foldedIds.length ? fit.foldedIds.join(" ") : undefined}
       data-pin-lead={pinLead}
+      data-layout={fit?.cards ? "cards" : undefined}
       {...rest}
     >
-      {fit ? <FitColgroup table={table} fit={fit} /> : colgroup}
+      {fit ? (!fit.cards && <FitColgroup table={table} fit={fit} />) : colgroup}
       {children}
     </table>
   );

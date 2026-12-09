@@ -60,6 +60,11 @@
   @include flex-column;
 }
 
+/* 搜尋列（共用 DataToolbar）跟下方表格的間距，跟資源管理一樣 */
+.toolbar {
+  margin-bottom: $spacing-16;
+}
+
 /* ── Resource list ── */
 .tableWrap {
   @include table-wrap;
@@ -132,6 +137,74 @@
    名稱與小字行才不會每行都折兩行（類型已經寫在第二行） */
 .table[data-folded~="kind"] .nameIcon {
   display: none;
+}
+
+/* ── 卡片模式（手機：收到底仍放不下，useTableFit cards）──
+   卡片的格線在 table-base 的 table-cards（名稱與狀態同一行、按鈕列在最底下）；各列在卡片模式只畫精簡過的內容。
+   這裡放這張表自己的部分：主次（名稱 16px、一行灰色說明）、IP 靠按鈕列左邊、群組與機器接成同一張卡 */
+.table[data-layout="cards"] {
+  .nameCell {
+    align-items: flex-start;
+    gap: $spacing-8;
+
+    /* 名稱第一行撐到狀態徽章的高度（27.2px），名稱與右邊的徽章置中對齊 */
+    :is(strong, .nameLink) {
+      font-size: $font-size-16;
+      line-height: 27.2px;
+    }
+  }
+
+  .nameLine {
+    min-height: 27.2px;
+  }
+
+  /* 開合鈕 34px 比第一行高：往上下各借一點，箭頭跟群組名稱同一行 */
+  .environmentToggle {
+    margin-block: calc((27.2px - 34px) / 2);
+  }
+
+  .machineBranch {
+    line-height: 27.2px;
+  }
+
+  /* 說明行換行時「到期日 2027/01/31」整段一起換，不拆成兩行 */
+  .metaChunk {
+    white-space: nowrap;
+  }
+
+  /* 按鈕列左邊的資訊（IP、對外網址）；按鈕靠右 */
+  .cardFootInfo {
+    min-width: 0;
+    margin-right: auto;
+  }
+
+  /* 課程／快速練習群組：標題列和展開的機器列接成同一張卡，機器之間用分隔線 */
+  .environmentGroupRow:has(+ .environmentMachineRow) {
+    border-bottom-color: transparent;
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+
+  .environmentMachineRow {
+    margin-top: 0;
+    border-top-color: var(--color-divider);
+    border-radius: 0;
+  }
+
+  .environmentMachineRow:not(:has(+ .environmentMachineRow)) {
+    border-bottom-left-radius: $radius-16;
+    border-bottom-right-radius: $radius-16;
+  }
+
+  /* 卡片已經在群組裡，└ 就足以表示層級，不再多縮一段 */
+  .environmentMachineName {
+    padding-left: 0;
+  }
+
+  /* 開合鈕與 └ 佔住左邊一欄（34px＋間距）：按鈕列的 IP 跟著縮，跟名稱對齊 */
+  :is(.environmentGroupRow, .environmentMachineRow) > td:last-child {
+    padding-left: calc(34px + #{$spacing-8});
+  }
 }
 
 .th {

@@ -36,7 +36,7 @@ import SelectCheckbox from "../../../components/DataToolbar/SelectCheckbox";
 import ToolbarSearch from "../../../components/DataToolbar/ToolbarSearch";
 import useRowSelection from "../../../hooks/useRowSelection";
 import BatchActionBar from "./BatchActionBar";
-import { filterGroups, filterResources, statusCounts } from "./resourceFilters";
+import { filterGroups, filterResources, statusCounts } from "../../../utils/resourceFilters";
 
 /* ── Constants ── */
 function useStatusMap() {

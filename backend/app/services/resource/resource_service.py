@@ -360,6 +360,7 @@ def _placeholder_public(req: VMRequest) -> ResourcePublic:
         environment_type=req.environment_type,
         os_info=req.os_info,
         expiry_date=req.expiry_date,
+        created_at=_ensure_utc(req.created_at),
         maxcpu=req.cores,
         maxmem=req.memory * 1024 * 1024 if req.memory else None,
     )
@@ -824,6 +825,7 @@ def _build_resource_public(
         ),
         guest_os=getattr(db_resource, "guest_os", None) if db_resource else None,
         expiry_date=db_resource.expiry_date if db_resource else None,
+        created_at=_ensure_utc(getattr(db_resource, "created_at", None)),
         ip_address=ip_address,
         ssh_public_key=db_resource.ssh_public_key if db_resource else None,
         has_login_password=bool(
@@ -1095,6 +1097,20 @@ def _restore_after_failed_delete(
         )
 
 
+_OLDEST = datetime.min.replace(tzinfo=UTC)
+
+
+def _sort_newest_first(resources: list[ResourcePublic]) -> None:
+    """我的資源：建立時間新到舊，同一時間再比 VMID；查不到時間的排最後。
+
+    PVE ``/cluster/resources`` 不保證順序，照它排每次刷新列都可能換位置。
+    """
+    resources.sort(
+        key=lambda item: (item.created_at or _OLDEST, item.vmid or 0),
+        reverse=True,
+    )
+
+
 def list_by_user(
     *, session: Session, user_id: uuid.UUID
 ) -> list[ResourcePublic]:
@@ -1222,6 +1238,9 @@ def list_by_user(
                                 os_info=db_r.os_info or display_names.get(db_r.vmid),
                                 guest_os=getattr(db_r, "guest_os", None),
                                 expiry_date=db_r.expiry_date,
+                                created_at=_ensure_utc(
+                                    getattr(db_r, "created_at", None)
+                                ),
                                 ssh_public_key=db_r.ssh_public_key,
                                 has_login_password=bool(
                                     db_r.login_password_encrypted
@@ -1284,6 +1303,7 @@ def list_by_user(
                     item.status = "deleting"
                     item.can_control = False
 
+        _sort_newest_first(result)
         return result
     except Exception as e:
         logger.error(f"Failed to get user resources: {e}")
