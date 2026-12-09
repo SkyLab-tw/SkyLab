@@ -10,6 +10,7 @@ from sqlmodel import Session, delete, select
 
 from app.core.config import settings
 from app.models import AIModelLimit, AuditLog, QuotaConfig, User, UserRole
+from app.services.llm_gateway import model_capacity as capacity_module
 from app.services.llm_gateway.model_capacity import model_capacity
 from app.services.resource import quota_service
 from tests.utils.user import authentication_token_from_email, create_random_user
@@ -30,8 +31,11 @@ def clean_limits(db: Session) -> Generator[None, None, None]:
 
 @pytest.fixture
 def capacities(monkeypatch: pytest.MonkeyPatch) -> dict[str, int | None]:
-    table: dict[str, int | None] = {"fable-a": 60, "Fable-B": 30, "gemma": None}
+    """gemma 沒設 rpm（容量走後備值 20），free 是 rpm: false 的不限速模型。"""
+    table: dict[str, int | None] = {"fable-a": 60, "Fable-B": 30, "free": None}
+    monkeypatch.setattr(model_capacity, "aliases", ["fable-a", "Fable-B", "gemma", "free"])
     monkeypatch.setattr(model_capacity, "capacities", table)
+    monkeypatch.setattr(capacity_module, "FALLBACK_RPM", 20)
     return table
 
 
@@ -129,7 +133,8 @@ def test_put_replaces_whole_set_and_get_merges_capacity(
     assert listing.json() == [
         {"model": "Fable-B", "user_rpm": 4, "capacity_rpm": 30, "online": True},
         {"model": "fable-a", "user_rpm": None, "capacity_rpm": 60, "online": True},
-        {"model": "gemma", "user_rpm": None, "capacity_rpm": None, "online": True},
+        {"model": "free", "user_rpm": None, "capacity_rpm": None, "online": True},
+        {"model": "gemma", "user_rpm": None, "capacity_rpm": 20, "online": True},
         {
             "model": "retired-model",
             "user_rpm": 5,
@@ -145,6 +150,7 @@ def test_get_without_capacity_table_still_returns_db_settings(
     clean_limits: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(model_capacity, "aliases", [])
     monkeypatch.setattr(model_capacity, "capacities", {})
     assert (
         _put(client, superuser_token_headers, [{"model": "fable-a", "user_rpm": 3}])
