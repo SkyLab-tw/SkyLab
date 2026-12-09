@@ -59,6 +59,7 @@ GENERATION_ENDPOINTS = {
     "completions": "completion",
     "responses": "response",
     "embeddings": "embedding",
+    "decisions": "decision",
 }
 _REQUEST_HEADER_ALLOWLIST = (
     "accept",

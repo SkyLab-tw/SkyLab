@@ -10,7 +10,7 @@ not a generic proxy to the LiteLLM administration or health APIs.
 
 生成請求依序檢查（額度以帳號為單位，管理員豁免 1、3、4、5）：
 1. 帳號總額度（60 秒滑動視窗；在解析 body 之前）→ 429 scope=account
-2. 解析 body、取得 model → 400
+2. 解析 body、取得 model；不支援串流的端點帶 stream → 400
 3. 模型每人上限為 0（下線）→ 403 model_not_allowed
 4. 模型每人上限（60 秒滑動視窗）→ 429 scope=model
 5. 同時進行數（排隊＋處理中）→ 429 scope=in_progress
@@ -74,6 +74,8 @@ def _parse_finite_json_float(value: str) -> float:
 
 
 AI_QUOTA_WINDOW_SECONDS = 60
+# 上游只回單一 JSON；帶 stream 會被 relay 當成 SSE 轉送，用量也記不到。
+NON_STREAMING_ENDPOINTS = frozenset({"embeddings", "decisions"})
 
 
 async def _account_quota(user: Any) -> AIAccountQuota:
@@ -269,6 +271,13 @@ async def _relay_generation(
     model_name = _request_model(payload)
     if isinstance(model_name, JSONResponse):
         return model_name
+    if endpoint in NON_STREAMING_ENDPOINTS and payload.get("stream") not in (None, False):
+        return relay_service.openai_error(
+            status.HTTP_400_BAD_REQUEST,
+            "This endpoint does not support streaming.",
+            error_type="invalid_request_error",
+            code="stream_not_supported",
+        )
 
     if not quota.exempt:
         model_limit = resolve_ai_model_limit(model_name, await _model_limits())
@@ -372,6 +381,22 @@ async def embeddings(
 ) -> Response:
     return await _relay_generation(
         endpoint="embeddings",
+        request=request,
+        user_and_credential=user_and_credential,
+    )
+
+
+@router.post(
+    "/decisions",
+    summary="Decisions",
+    description="Relay an OpenAI-compatible Decisions API request to LiteLLM.",
+)
+async def decisions(
+    request: Request,
+    user_and_credential: AIAPIUserDep,
+) -> Response:
+    return await _relay_generation(
+        endpoint="decisions",
         request=request,
         user_and_credential=user_and_credential,
     )

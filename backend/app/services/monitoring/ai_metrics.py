@@ -23,7 +23,7 @@ MAX_MODEL_LABELS = 100
 OTHER_MODEL = "other"
 UNKNOWN_MODEL = "unknown"
 REQUEST_TYPES = frozenset({
-    "chat_completion", "completion", "response", "embedding",
+    "chat_completion", "completion", "response", "embedding", "decision",
     "ai_assistant", "ai_assistant_adherence",
     # 2026-11 之前的導覽與畫面說明；歷史紀錄仍用這幾個類型
     "ai_nav", "ai_help", "contextual_help_adherence",

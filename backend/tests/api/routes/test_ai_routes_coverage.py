@@ -291,6 +291,7 @@ async def test_proxy_relay_returns_model_error_before_relaying(
         ("completions", "completions"),
         ("responses", "responses"),
         ("embeddings", "embeddings"),
+        ("decisions", "decisions"),
     ],
 )
 async def test_proxy_generation_endpoints_forward(
