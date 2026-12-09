@@ -181,11 +181,21 @@ def _patch_delete_deps(
     return looked_up
 
 
+def _personal_machine(**fields: object) -> SimpleNamespace:
+    """一台個人機器的資源列：班級與快速練習的機器不能單台刪除，走不到這裡要測的檢查。"""
+    return SimpleNamespace(
+        vmid=501,
+        allocation_scope="personal",
+        teaching_class_id=None,
+        request_id=None,
+        **fields,
+    )
+
 def test_delete_refuses_temp_vm_of_running_template_update(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    resource = SimpleNamespace(
-        vmid=501, environment_type=template_service.UPDATE_TEMP_ENVIRONMENT_TYPE
+    resource = _personal_machine(
+        environment_type=template_service.UPDATE_TEMP_ENVIRONMENT_TYPE
     )
     looked_up = _patch_delete_deps(
         monkeypatch, resource=resource, template=SimpleNamespace(name="ubuntu")
@@ -200,8 +210,8 @@ def test_delete_refuses_temp_vm_of_running_template_update(
 def test_delete_allows_temp_vm_once_update_cycle_is_gone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    resource = SimpleNamespace(
-        vmid=501, environment_type=template_service.UPDATE_TEMP_ENVIRONMENT_TYPE
+    resource = _personal_machine(
+        environment_type=template_service.UPDATE_TEMP_ENVIRONMENT_TYPE
     )
     looked_up = _patch_delete_deps(monkeypatch, resource=resource, template=None)
 
@@ -214,7 +224,7 @@ def test_delete_allows_temp_vm_once_update_cycle_is_gone(
 def test_delete_ignores_template_lookup_for_regular_resources(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    resource = SimpleNamespace(vmid=501, environment_type="課程")
+    resource = _personal_machine(environment_type="課程")
     looked_up = _patch_delete_deps(
         monkeypatch, resource=resource, template=SimpleNamespace(name="ubuntu")
     )

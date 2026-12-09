@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse
 from app.api.deps import CurrentUser, SessionDep
 from app.core.i18n import t
 from app.exceptions import BadRequestError
+from app.schemas.common import Message
 from app.schemas.template import (
     TaskRecordPublic,
     TemplateAttachmentPublic,
@@ -109,15 +110,15 @@ async def retry_template_conversion(
     )
 
 
-@router.delete("/{template_id}", response_model=TaskRecordPublic)
-async def delete_template(
+@router.delete("/{template_id}", response_model=Message)
+def delete_template(
     session: SessionDep, current_user: CurrentUser, template_id: uuid.UUID
-) -> TaskRecordPublic:
-    """刪除範本；仍有 linked clone 子機時回 409。"""
-    record = await template_service.delete_template(
+) -> Message:
+    """刪除範本：移到資源回收桶（30 天內可還原）；仍有 linked clone 子機時回 409。"""
+    template_service.delete_template(
         session=session, user=current_user, template_id=template_id
     )
-    return TaskRecordPublic.from_record(record)
+    return Message(message="Template moved to recycle bin")
 
 
 @router.post("/{template_id}/clone", response_model=TemplateCloneResponse)

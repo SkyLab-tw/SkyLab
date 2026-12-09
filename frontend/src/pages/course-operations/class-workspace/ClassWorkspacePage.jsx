@@ -647,7 +647,11 @@ export function WeeklyContent({ item, onRefresh }) {
   async function removeFile(weekId, file) {
     if (!file.id) return;
     setUploadingWeek(weekId);
-    try { mergeUploadedFiles(await TeachingClassesService.deleteWeekFile(item.id, weekId, file.id)); }
+    try {
+      mergeUploadedFiles(await TeachingClassesService.deleteWeekFile(item.id, weekId, file.id));
+      /* 沒有確認框：檔案移到資源回收桶，提示一下要去哪裡找回 */
+      toast.success(t("ClassWorkspacePage.fileMovedToRecycleBin", { filename: file.filename }));
+    }
     catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.removeFileFailed")); }
     finally { setUploadingWeek(""); }
   }

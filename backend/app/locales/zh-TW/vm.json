@@ -72,6 +72,7 @@
   "spec_change.status_awaiting_apply": "已核准、尚未套用",
   "spec_change.decision_only": "審核結果只能是 approved 或 rejected",
   "spec_change.resource_gone_review": "這台機器已經不存在，無法核准；請駁回此申請",
+  "spec_change.resource_in_recycle_bin": "這台機器在資源回收桶裡，無法核准；請等它還原後再審核，或駁回此申請",
   "spec_change.resource_not_in_proxmox": "在 Proxmox 找不到 VMID {vmid}，無法處理此申請",
   "spec_change.capacity_check_failed": "無法確認機器所在節點的剩餘容量，請稍後再試",
   "spec_change.node_unavailable": "機器所在的節點 {node} 目前無法使用，無法確認是否放得下調整後的規格",

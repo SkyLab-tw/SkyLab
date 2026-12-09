@@ -29,6 +29,7 @@ from app.ai.teacher_judge.file_service import (
     clone_file_asset,
     discard_file_asset,
     finalize_file_delete,
+    held_by_trashed_session,
     restore_file_delete,
     stage_file_delete,
 )
@@ -42,7 +43,9 @@ from app.ai.teacher_judge.schemas import (
 from app.ai.teacher_judge.service import summarize_conversation
 from app.core.db import engine, run_db_in_threadpool
 from app.core.i18n import t
+from app.exceptions import ConflictError
 from app.infrastructure.worker import submit
+from app.models.audit_log import AuditAction
 from app.models.teacher_judge_attachment import (
     TeacherJudgeMessageAttachment,
     TeacherJudgeSessionAttachment,
@@ -58,6 +61,9 @@ from app.models.teacher_judge_session import (
     TeacherJudgeSessionStatus,
 )
 from app.models.teaching_class import PUBLISHED_WEEK_STATUSES, TeachingClassWeek
+from app.models.trash import with_trashed
+from app.services.recycle_bin.core import mark_trashed
+from app.services.user import audit_service
 
 logger = logging.getLogger(__name__)
 
@@ -759,13 +765,59 @@ def get_session(
     db: Session, class_id: uuid.UUID, session_id: uuid.UUID
 ) -> TeacherJudgeSession:
     item = db.get(TeacherJudgeSession, session_id)
-    if not item or item.teaching_class_id != class_id:
+    # 資源回收桶裡的對話一般查詢本來就查不到；同一個 session 先前若用 with_trashed
+    # 載入過，db.get 會直接從 identity map 拿到，所以再明確看一次標記。
+    if not item or item.teaching_class_id != class_id or item.trashed_at is not None:
         raise HTTPException(status_code=404, detail=t("session.not_found"))
     return item
 
 
-def delete_session_data(db: Session, item: TeacherJudgeSession) -> None:
-    """Delete a session and its private rubric, messages, scripts, and runs."""
+def trash_session(
+    db: Session, item: TeacherJudgeSession, *, actor_id: uuid.UUID
+) -> None:
+    """老師按刪除：對話移到資源回收桶，30 天內可還原。
+
+    訊息、附件、腳本、執行紀錄、學生回報與評分來源檔全部原樣留著；回收桶裡的
+    對話不佔週次（那一週可以開新對話），也查不到它底下的任何資料。執行中的
+    檢查不會被中斷（原本刪除時也沒有擋），結果照樣寫回這個對話。
+    """
+    mark_trashed(item, actor_id=actor_id)
+    db.add(item)
+    audit_service.log_action(
+        session=db,
+        user_id=actor_id,
+        action=AuditAction.recycle_bin_trash,
+        details=f"Moved Teacher Judge session {item.title} to the recycle bin",
+        commit=False,
+    )
+    db.commit()
+
+
+def ensure_session_restorable(db: Session, item: TeacherJudgeSession) -> None:
+    """還原前：所屬週次若已經有另一個（不在回收桶的）對話就拒絕。
+
+    週次的外鍵沒有 ondelete，對話還在時週次刪不掉；整個班級刪除時對話會被
+    連帶刪除。所以進到這裡的對話，週次與班級一定都還在，不用另外檢查。
+    """
+    if item.teaching_class_week_id is None:
+        return
+    taken = db.exec(
+        select(TeacherJudgeSession.id).where(
+            TeacherJudgeSession.teaching_class_week_id == item.teaching_class_week_id,
+            TeacherJudgeSession.id != item.id,
+            col(TeacherJudgeSession.trashed_at).is_(None),
+        )
+    ).first()
+    if taken is not None:
+        raise ConflictError(t("session.restore_week_taken"))
+
+
+def purge_session_data(db: Session, item: TeacherJudgeSession) -> None:
+    """Delete a session and its private rubric, messages, scripts, and runs.
+
+    資源回收桶的永久刪除與到期清除走這裡，進來時對話可能仍帶著回收桶標記；
+    底下已經各自進回收桶的腳本也要一起刪，所以查子資料一律 ``with_trashed``。
+    """
     source_file_stage: FileDeleteStage | None = None
     attachment_rows = list(
         db.exec(
@@ -784,10 +836,13 @@ def delete_session_data(db: Session, item: TeacherJudgeSession) -> None:
                 # A unique DB index prevents this for new data.  The guard keeps a
                 # legacy shared row from being removed underneath another session
                 # if deletion runs before the ownership migration is applied.
+                # 回收桶裡的對話也算持有者：它還原後要拿回自己的來源檔。
                 other_session = db.exec(
-                    select(TeacherJudgeSession).where(
-                        TeacherJudgeSession.selected_file_id == source_file.id,
-                        TeacherJudgeSession.id != item.id,
+                    with_trashed(
+                        select(TeacherJudgeSession).where(
+                            TeacherJudgeSession.selected_file_id == source_file.id,
+                            TeacherJudgeSession.id != item.id,
+                        )
                     )
                 ).first()
                 if other_session is None:
@@ -797,16 +852,21 @@ def delete_session_data(db: Session, item: TeacherJudgeSession) -> None:
 
         artifacts = list(
             db.exec(
-                select(TeacherJudgeScriptArtifact).where(
-                    TeacherJudgeScriptArtifact.session_id == item.id
+                with_trashed(
+                    select(TeacherJudgeScriptArtifact).where(
+                        TeacherJudgeScriptArtifact.session_id == item.id
+                    )
                 )
             )
         )
         for artifact in artifacts:
+            # run 以 inner join 帶出腳本：腳本在回收桶時不加 with_trashed 會查不到
             runs = list(
                 db.exec(
-                    select(TeacherJudgeScriptRun).where(
-                        TeacherJudgeScriptRun.artifact_id == artifact.id
+                    with_trashed(
+                        select(TeacherJudgeScriptRun).where(
+                            TeacherJudgeScriptRun.artifact_id == artifact.id
+                        )
                     )
                 )
             )
@@ -930,6 +990,10 @@ def ensure_selected_file_available(
 
 
 def ensure_active(item: TeacherJudgeSession) -> None:
+    # 寫入前的最後一道：請求進來後（例如等模型回覆時）對話才被移到回收桶，
+    # refresh 後會看到標記，當作已經不存在。
+    if item.trashed_at is not None:
+        raise HTTPException(status_code=404, detail=t("session.not_found"))
     if item.status == TeacherJudgeSessionStatus.archived:
         raise HTTPException(status_code=409, detail=t("session.archived_readonly"))
 
@@ -963,7 +1027,10 @@ def validate_selected_file(
     if file_id is None:
         return
     file = db.get(TeacherJudgeFile, file_id)
-    if not _is_active_class_file(file, class_id):
+    # 資源回收桶裡的對話仍握著自己的來源檔：當作這個班級沒有這份檔案
+    if not _is_active_class_file(file, class_id) or held_by_trashed_session(
+        db, file.id
+    ):
         raise HTTPException(
             status_code=400,
             detail=t("session.file_not_in_class"),
@@ -1514,6 +1581,8 @@ def _persist_summary_if_current(
     )
     statement = sa.update(TeacherJudgeSession).where(
         col(TeacherJudgeSession.id) == snapshot.session_id,
+        # UPDATE 不受回收桶過濾：摘要做到一半對話被移到回收桶就不寫了
+        col(TeacherJudgeSession.trashed_at).is_(None),
         source_condition,
         func.coalesce(TeacherJudgeSession.summary_through_assistant_count, 0)
         < snapshot.assistant_count,

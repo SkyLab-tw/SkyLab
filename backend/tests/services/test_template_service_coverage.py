@@ -31,6 +31,7 @@ from app.models import (
     VMTemplateStatus,
     VMTemplateVisibility,
 )
+from app.models.trash import get_with_trashed
 from app.schemas.template import VMTemplateCreate
 from app.services.network import ip_management_service, nat_service
 from app.services.proxmox import provisioning_service
@@ -470,12 +471,23 @@ def test_remove_attachment(sess: Session, files_dir: Path) -> None:
         )
     attachment = _attachment(sess, template)
     template_files.save_attachment(template.id, attachment.id, b"x")
-    attachment_id = attachment.id
+    template_id, attachment_id = template.id, attachment.id
     ts.remove_attachment(
-        session=sess, user=owner, template_id=template.id, attachment_id=attachment_id
+        session=sess, user=owner, template_id=template_id, attachment_id=attachment_id
     )
+    # 移進資源回收桶：一般查詢看不到，紀錄與檔案都留著，30 天內還原得回來
+    # （先清 identity map：已載入的物件 session.get 不經過回收桶的過濾）
+    sess.expunge_all()
     assert sess.get(TemplateAttachment, attachment_id) is None
-    assert template_files.attachment_path(template.id, attachment_id) is None
+    trashed = get_with_trashed(sess, TemplateAttachment, attachment_id)
+    assert trashed is not None
+    assert trashed.trashed_by_id == owner.id
+    assert template_files.attachment_path(template_id, attachment_id) is not None
+
+    # 永久刪除才刪紀錄與檔案
+    ts.purge_attachment(sess, trashed)
+    assert get_with_trashed(sess, TemplateAttachment, attachment_id) is None
+    assert template_files.attachment_path(template_id, attachment_id) is None
 
 
 # ---------------------------------------------------------------------------
@@ -487,7 +499,12 @@ def test_prepare_delete_blocks_during_update_cycle(sess: Session) -> None:
     owner = _user()
     template = _template(sess, owner_id=owner.id, status=VMTemplateStatus.updating)
     with pytest.raises(ConflictError):
-        ts._prepare_delete(sess, owner, template.id)
+        ts.delete_template(session=sess, user=owner, template_id=template.id)
+    # 擋下來時沒有進資源回收桶
+    assert template.trashed_at is None
+    # 永久刪除（真的排 PVE 工作）前也會再檢查一次
+    with pytest.raises(ConflictError):
+        ts.purge_template(session=sess, template=template, actor_id=owner.id)
 
 
 def test_prepare_delete_blocks_on_open_batch_jobs(sess: Session) -> None:
@@ -511,7 +528,8 @@ def test_prepare_delete_blocks_on_open_batch_jobs(sess: Session) -> None:
     sess.commit()
     assert ts._open_batch_job_count(sess, template.id) == 1
     with pytest.raises(ConflictError):
-        ts._prepare_delete(sess, owner, template.id)
+        ts.delete_template(session=sess, user=owner, template_id=template.id)
+    assert template.trashed_at is None
 
 
 # ---------------------------------------------------------------------------

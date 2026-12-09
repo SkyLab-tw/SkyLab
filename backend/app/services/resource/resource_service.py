@@ -942,10 +942,15 @@ def list_all(
     try:
         # 範本母機不是機器：PVE 範本看旗標，平台範本（PVE 端未轉換）看 DB
         template_vmids = proxmox_service.platform_template_vmids()
+        # 資源回收桶裡的機器還在 PVE 上，但資料列查不到：不排除的話會被當成
+        # 「PVE 上有、平台沒登記」的機器列出來
+        trashed_vmids = resource_repo.trashed_vmids(session=session)
         resources = [
             r
             for r in proxmox_service.list_all_resources()
-            if r.get("template") != 1 and r.get("vmid") not in template_vmids
+            if r.get("template") != 1
+            and r.get("vmid") not in template_vmids
+            and r.get("vmid") not in trashed_vmids
         ]
         known_practice_ids = resource_kind.practice_request_ids(session)
         public_urls = public_urls_by_vmid(
@@ -1765,8 +1770,9 @@ def _mark_class_reclaimed_if_empty(
     if teaching_class.status != TeachingClassStatus.archived and not late_join:
         teaching_class.status = TeachingClassStatus.partial_failed
         teaching_class.updated_at = _utc_now()
+    # 資源回收桶裡的班級機器還在 PVE 上，也算還沒回收完
     if resource_repo.get_resources_by_teaching_class(
-        session=session, teaching_class_id=teaching_class_id
+        session=session, teaching_class_id=teaching_class_id, include_trashed=True
     ):
         session.add(teaching_class)
         session.commit()
@@ -2137,8 +2143,8 @@ def batch_action(
     課堂機的 ``user_id`` 是學生，只比對 user_id 會讓學生刪掉老師佈建的班級機）：
     - 電源操作走使用層級 ``require_resource_use``（擁有者／管理員／
       班級老師／被分享者，與單機端點的 ``check_resource_control_access`` 同一份規則）。
-    - 刪除走管理層級 ``require_resource_management``，並和單機刪除一樣排進
-      DeletionRequest 佇列（可稽核、進度看 Jobs），不直接 purge/force。
+    - 刪除走管理層級 ``require_resource_management``，並和單機刪除走同一個入口
+      （``deletion_service.request_deletion``）：移到資源回收桶，不直接 purge/force。
     """
     from app.services.resource import deletion_service
 
@@ -2146,22 +2152,20 @@ def batch_action(
 
     for vmid in vmids:
         try:
-            resource_info = proxmox_service.find_resource(vmid)
-
             if action == "delete":
+                # 和單機刪除同一個入口：平台上登記的機器移到資源回收桶
                 require_resource_management(session=session, user=user, vmid=vmid)
-                req = deletion_service.create_deletion_request(
-                    session=session,
-                    user_id=user.id,
-                    vmid=vmid,
-                    resource_info=resource_info,
-                    purge=True,
-                    force=False,
+                created = deletion_service.request_deletion(
+                    session=session, user=user, vmid=vmid
                 )
-                deletion_service.enqueue_processing(session=session, req=req)
-                message = f"Resource {vmid} deletion queued"
+                message = (
+                    f"Resource {vmid} moved to recycle bin"
+                    if created.trashed
+                    else f"Resource {vmid} deletion queued"
+                )
 
             else:
+                resource_info = proxmox_service.find_resource(vmid)
                 require_resource_use(session=session, user=user, vmid=vmid)
                 control(
                     session=session,

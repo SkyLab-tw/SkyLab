@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import and_, or_
 from sqlalchemy import func as sa_func
 from sqlmodel import Session, col, select
 from starlette.concurrency import run_in_threadpool
@@ -38,8 +39,13 @@ from app.infrastructure.proxmox import (
     get_proxmox_settings_for_node,
 )
 from app.infrastructure.proxmox import operations as proxmox_ops
-from app.infrastructure.queue import enqueue_task, report_progress
+from app.infrastructure.queue import (
+    enqueue_task,
+    enqueue_task_sync,
+    report_progress,
+)
 from app.models import (
+    AuditAction,
     BatchProvisionJob,
     BatchProvisionJobStatus,
     CourseEnvironment,
@@ -55,6 +61,7 @@ from app.models import (
     VMTemplate,
     VMTemplateStatus,
 )
+from app.models.trash import get_with_trashed, with_trashed
 from app.repositories import batch_provision as batch_provision_repo
 from app.repositories import task_record as task_record_repo
 from app.repositories import vm_template as template_repo
@@ -64,7 +71,9 @@ from app.schemas.template import (
     VMTemplatePublic,
     VMTemplateUpdate,
 )
+from app.services.recycle_bin.core import clear_trashed, mark_trashed
 from app.services.template import template_files
+from app.services.user import audit_service
 
 logger = logging.getLogger(__name__)
 
@@ -387,6 +396,15 @@ def _prepare_create(session: Session, user: User, data: VMTemplateCreate) -> VMT
     )
     if existing is not None:
         raise ConflictError(t("template.vmidAlreadyRegistered", vmid=data.source_vmid))
+    # 資源回收桶裡的機器與範本還在 PVE 上，但對平台其他功能是不存在的：
+    # 不擋的話管理員能把回收桶裡的機器（或範本的母機）再登記成新範本
+    if template_repo.is_pve_vmid_in_trash(
+        session=session, pve_vmid=data.source_vmid
+    ):
+        raise NotFoundError(t("template.sourceVmNotFound", vmid=data.source_vmid))
+    trashed_source = get_with_trashed(session, Resource, data.source_vmid)
+    if trashed_source is not None and trashed_source.trashed_at is not None:
+        raise NotFoundError(t("template.sourceVmNotFound", vmid=data.source_vmid))
 
     try:
         pve_resource = proxmox_ops.find_resource(data.source_vmid)
@@ -590,15 +608,17 @@ def update_template(
 
 
 def _template_attachments(
-    session: Session, template_id: uuid.UUID
+    session: Session, template_id: uuid.UUID, *, include_trashed: bool = False
 ) -> list[TemplateAttachment]:
-    return list(
-        session.exec(
-            select(TemplateAttachment)
-            .where(TemplateAttachment.template_id == template_id)
-            .order_by(col(TemplateAttachment.created_at).asc())
-        ).all()
+    """範本的附件。``include_trashed=True`` 連資源回收桶裡的也拿（刪範本時要一起清）。"""
+    statement = (
+        select(TemplateAttachment)
+        .where(TemplateAttachment.template_id == template_id)
+        .order_by(col(TemplateAttachment.created_at).asc())
     )
+    if include_trashed:
+        statement = with_trashed(statement)
+    return list(session.exec(statement).all())
 
 
 def list_attachments(
@@ -725,9 +745,47 @@ def remove_attachment(
     attachment = session.get(TemplateAttachment, attachment_id)
     if attachment is None or attachment.template_id != template.id:
         raise NotFoundError(t("template.attachmentNotFound"))
+    # 移到資源回收桶：紀錄與檔案都留著，30 天內可以還原
+    mark_trashed(attachment, actor_id=user.id)
+    session.add(attachment)
+    audit_service.log_action(
+        session=session,
+        user_id=user.id,
+        action=AuditAction.recycle_bin_trash,
+        details=(
+            f"Moved template attachment {attachment.filename} "
+            f"(template {template.name}) to the recycle bin"
+        ),
+        commit=False,
+    )
+    session.commit()
+
+
+def ensure_attachment_restorable(
+    session: Session, attachment: TemplateAttachment
+) -> None:
+    """還原附件前的檢查：範本還在、附件數沒有超過上限。"""
+    template = get_with_trashed(session, VMTemplate, attachment.template_id)
+    if template is None or template.status == VMTemplateStatus.deleted:
+        raise NotFoundError(t("template.notFound"))
+    if (
+        len(_template_attachments(session, attachment.template_id))
+        >= template_files.ATTACHMENT_MAX_COUNT
+    ):
+        raise BadRequestError(
+            t(
+                "template.attachmentLimitReached",
+                limit=template_files.ATTACHMENT_MAX_COUNT,
+            )
+        )
+
+
+def purge_attachment(session: Session, attachment: TemplateAttachment) -> None:
+    """真正刪除附件：紀錄與檔案（回收桶的永久刪除與到期清除）。"""
+    template_id, attachment_id = attachment.template_id, attachment.id
     session.delete(attachment)
     session.commit()
-    template_files.delete_attachment(template.id, attachment_id)
+    template_files.delete_attachment(template_id, attachment_id)
 
 
 # ---------------------------------------------------------------------------
@@ -736,7 +794,8 @@ def remove_attachment(
 
 
 def _clone_children_vmids(session: Session, pve_vmid: int) -> list[int]:
-    stmt = select(Resource.vmid).where(Resource.template_id == pve_vmid)
+    # 資源回收桶裡的子機也算：它們還在 PVE 上，linked clone 的磁碟仍掛在範本上
+    stmt = with_trashed(select(Resource.vmid).where(Resource.template_id == pve_vmid))
     return list(session.exec(stmt).all())
 
 
@@ -787,36 +846,88 @@ def _open_batch_job_count(session: Session, template_id: uuid.UUID) -> int:
     return count
 
 
-def _environments_referencing(session: Session, template_id: uuid.UUID) -> list[str]:
+def _environments_referencing(session: Session, template: VMTemplate) -> list[str]:
     """引用這個母範本的教學環境名稱（不分版本狀態，草稿也算）。
 
     已發布的環境會在學生按下啟動時才用到來源範本，所以刪除前必須先盤點；
     草稿一樣要算，否則教師之後發布時會拿到空的來源。
+
+    引用有兩種寫法：節點選這個範本（``source_template_id``），或節點用「自訂來源」
+    直接填母機的 VMID（``custom_image_ref``，只有虛擬機這樣填）。兩種都要算，
+    不然後者引用的範本照樣刪得掉，環境之後建機才發現來源不見了。
     """
+    # 資源回收桶裡的環境也算：還原之後它仍然要用這個範本
     rows = session.exec(
-        select(CourseEnvironment.name)
-        .join(
-            CourseEnvironmentVersion,
-            col(CourseEnvironmentVersion.environment_id) == col(CourseEnvironment.id),
+        with_trashed(
+            select(CourseEnvironment.name)
+            .join(
+                CourseEnvironmentVersion,
+                col(CourseEnvironmentVersion.environment_id)
+                == col(CourseEnvironment.id),
+            )
+            .join(
+                CourseEnvironmentNode,
+                col(CourseEnvironmentNode.version_id)
+                == col(CourseEnvironmentVersion.id),
+            )
+            .where(
+                or_(
+                    col(CourseEnvironmentNode.source_template_id) == template.id,
+                    and_(
+                        col(CourseEnvironmentNode.source_type) == "custom",
+                        col(CourseEnvironmentNode.resource_type) == "qemu",
+                        col(CourseEnvironmentNode.custom_image_ref)
+                        == str(template.pve_vmid),
+                    ),
+                )
+            )
+            .distinct()
         )
-        .join(
-            CourseEnvironmentNode,
-            col(CourseEnvironmentNode.version_id) == col(CourseEnvironmentVersion.id),
-        )
-        .where(CourseEnvironmentNode.source_template_id == template_id)
-        .distinct()
     ).all()
     return [str(name) for name in rows]
 
 
-async def delete_template(
-    *, session: Session, user: User, template_id: uuid.UUID
-) -> TaskRecord:
-    template = await run_in_threadpool(_prepare_delete, session, user, template_id)
-    return await enqueue_task(
+def delete_template(*, session: Session, user: User, template_id: uuid.UUID) -> None:
+    """使用者刪除範本：檢查過後移到資源回收桶。
+
+    母機照舊留在 PVE 上（關機、受保護），範本從平台各處消失；30 天內可以還原，
+    永久刪除（``purge_template``）才真的排進 PVE 的刪除工作。
+    """
+    template = get_or_404(session, template_id)
+    _require_owner(user, template)
+    _ensure_deletable(session, template)
+    mark_trashed(template, actor_id=user.id)
+    session.add(template)
+    audit_service.log_action(
+        session=session,
+        user_id=user.id,
+        action=AuditAction.recycle_bin_trash,
+        details=(
+            f"Moved template {template.name} (VMID {template.pve_vmid}) "
+            "to the recycle bin"
+        ),
+        commit=False,
+    )
+    session.commit()
+
+
+def purge_template(
+    *, session: Session, template: VMTemplate, actor_id: uuid.UUID | None
+) -> TaskRecord | None:
+    """真正刪除範本（回收桶的永久刪除與到期清除）：排進 PVE 的刪除工作。
+
+    先把範本移出回收桶再入列：刪除工作失敗時範本帶著錯誤訊息回到範本清單，
+    不會卡在一個看不到的狀態。``actor_id`` 是 None（到期清除）時工作記在擁有者名下。
+    從同步的呼叫端（路由的 threadpool、排程的執行緒）呼叫。
+    """
+    _ensure_deletable(session, template)
+    clear_trashed(template)
+    session.add(template)
+    session.commit()
+    return enqueue_task_sync(
         session=session,
         task_type=TASK_DELETE,
-        user_id=user.id,
+        user_id=actor_id or template.owner_id,
         template_id=template.id,
         payload={
             "template_id": str(template.id),
@@ -827,10 +938,8 @@ async def delete_template(
     )
 
 
-def _prepare_delete(session: Session, user: User, template_id: uuid.UUID) -> VMTemplate:
-    """delete_template 的同步校驗：擁有者、更新中、仍被子機／申請／批量／環境引用。"""
-    template = get_or_404(session, template_id)
-    _require_owner(user, template)
+def _ensure_deletable(session: Session, template: VMTemplate) -> None:
+    """範本能不能刪：更新中、仍被子機／申請／批量／環境引用都不行。"""
     if template.status == VMTemplateStatus.updating:
         raise ConflictError(t("template.updateCycleInProgress"))
 
@@ -851,7 +960,7 @@ def _prepare_delete(session: Session, user: User, template_id: uuid.UUID) -> VMT
     if open_batch_jobs:
         raise ConflictError(t("template.referencedByBatchJobs", count=open_batch_jobs))
 
-    environments = _environments_referencing(session, template.id)
+    environments = _environments_referencing(session, template)
     if environments:
         shown = "、".join(environments[:3])
         more = (
@@ -862,7 +971,6 @@ def _prepare_delete(session: Session, user: User, template_id: uuid.UUID) -> VMT
         raise ConflictError(
             t("template.referencedByEnvironments", shown=shown, more=more)
         )
-    return template
 
 
 # ---------------------------------------------------------------------------
@@ -1461,7 +1569,10 @@ def run_delete_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, An
             template.status = VMTemplateStatus.deleted
             template.error_message = None
             template_repo.touch(session=session, template=template, commit=False)
-        for attachment in _template_attachments(session, template_id):
+        # 資源回收桶裡的附件也一起清：範本沒了，它們沒有地方可以還原
+        for attachment in _template_attachments(
+            session, template_id, include_trashed=True
+        ):
             session.delete(attachment)
         session.commit()
     template_files.delete_all_for_template(template_id)

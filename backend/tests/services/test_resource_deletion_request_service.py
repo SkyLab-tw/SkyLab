@@ -38,7 +38,14 @@ def orphan_state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(
         deletion_service.resource_repo,
         "get_resource_by_vmid",
-        lambda **_kw: SimpleNamespace(vmid=205, user_id=_USER.id),
+        # 個人機器：班級與快速練習的機器不能單台刪除，走不到孤兒清理
+        lambda **_kw: SimpleNamespace(
+            vmid=205,
+            user_id=_USER.id,
+            allocation_scope="personal",
+            teaching_class_id=None,
+            request_id=None,
+        ),
     )
     monkeypatch.setattr(
         deletion_service, "can_bypass_resource_ownership", lambda _u: False
@@ -120,6 +127,10 @@ def test_non_admin_without_db_record_gets_not_found(
 ) -> None:
     monkeypatch.setattr(
         deletion_service.resource_repo, "get_resource_by_vmid", lambda **_kw: None
+    )
+    # 不在資源回收桶裡：真的是平台沒登記的機器，不是管理員就不能刪
+    monkeypatch.setattr(
+        deletion_service.resource_repo, "is_resource_trashed", lambda **_kw: False
     )
     monkeypatch.setattr(
         deletion_service, "can_bypass_resource_ownership", lambda _u: False

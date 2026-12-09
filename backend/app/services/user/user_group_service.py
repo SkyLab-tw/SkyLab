@@ -22,6 +22,7 @@ from app.schemas.user_group import (
     UserGroupPublic,
     UserGroupsPublic,
 )
+from app.services.recycle_bin.core import mark_trashed
 from app.services.user import audit_service
 
 
@@ -150,8 +151,32 @@ def rename_group(
 
 
 def delete_group(*, session: Session, group_id: uuid.UUID, actor_id: uuid.UUID) -> None:
-    """刪群組只拿掉群組與成員對應；已從它匯入的班級名單不受影響。"""
+    """管理員按刪除：群組連同成員名單移到資源回收桶，30 天內可還原。
+
+    已從它匯入的班級名單不受影響（匯入是當下的快照）。
+    """
     group = get_group(session=session, group_id=group_id)
+    mark_trashed(group, actor_id=actor_id)
+    session.add(group)
+    audit_service.log_action(
+        session=session,
+        user_id=actor_id,
+        action=AuditAction.recycle_bin_trash,
+        details=f"Moved user group {group.name} to the recycle bin",
+        commit=False,
+    )
+    session.commit()
+
+
+def ensure_restorable(session: Session, group: UserGroup) -> None:
+    """還原前：名稱若已被新群組用掉就拒絕（回收桶裡的群組不佔名稱）。"""
+    _ensure_name_free(session, group.name, exclude_id=group.id)
+
+
+def purge_group(
+    *, session: Session, group: UserGroup, actor_id: uuid.UUID | None
+) -> None:
+    """真正刪除群組與成員對應（回收桶的永久刪除與到期清除）。"""
     name = group.name
     for member in session.exec(
         select(UserGroupMember).where(col(UserGroupMember.group_id) == group.id)

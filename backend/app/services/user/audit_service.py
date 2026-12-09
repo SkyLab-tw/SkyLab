@@ -97,6 +97,10 @@ ACTION_CATEGORY: dict[AuditAction, str] = {
     AuditAction.ai_api_credential_rotate: "ai",
     AuditAction.ai_api_credential_delete: "ai",
     AuditAction.ai_api_credential_update: "ai",
+    # 資源回收桶
+    AuditAction.recycle_bin_trash: "recycle_bin",
+    AuditAction.recycle_bin_restore: "recycle_bin",
+    AuditAction.recycle_bin_purge: "recycle_bin",
 }
 
 

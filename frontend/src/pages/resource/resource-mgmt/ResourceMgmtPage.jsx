@@ -692,8 +692,9 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, selected = false, se
     if (!ok) return;
     setDeleting(true);
     try {
-      await ResourcesService.delete(resource.vmid);
-      toast.success(t("ResourceMgmtPage.deleteRequestSent", { name: resource.name }));
+      /* trashed：移到資源回收桶；false 是 PVE 上有、平台沒登記的機器或孤兒紀錄，照舊直接刪除 */
+      const result = await ResourcesService.delete(resource.vmid);
+      toast.success(t(result?.trashed ? "ResourceMgmtPage.movedToRecycleBin" : "ResourceMgmtPage.deleteRequestSent", { name: resource.name }));
       onDeleted(resource.vmid);
     } catch (err) {
       toast.error(err?.message ?? t("ResourceMgmtPage.deleteFailed"));

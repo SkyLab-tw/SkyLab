@@ -461,8 +461,8 @@ export default function TemplatesPage() {
     }
   };
 
-  /* 刪除確認走共用 useConfirm（樣式規範：勿自建本地 ConfirmModal），
-     按下確認即關閉彈窗，進度以 toast 呈現 */
+  /* 刪除確認走共用 useConfirm（樣式規範：勿自建本地 ConfirmModal）。
+     範本立刻移到資源回收桶（不排背景工作），重抓清單它就不在了 */
   const handleDelete = async (template) => {
     const ok = await confirm({
       title: t("TemplatesPage.deleteConfirmTitle", { name: template.name }),
@@ -473,7 +473,7 @@ export default function TemplatesPage() {
     if (!ok) return;
     try {
       await TemplatesService.remove(template.id);
-      toast.success(t("TemplatesPage.deleteQueuedToast"));
+      toast.success(t("TemplatesPage.movedToRecycleBinToast", { name: template.name }));
       await reload();
     } catch (e) {
       toast.error(e?.message ?? t("TemplatesPage.deleteFailed"));

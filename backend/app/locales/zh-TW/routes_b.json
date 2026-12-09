@@ -20,6 +20,7 @@
   "teachingClasses.weekTargetNodeUnknown": "週次指定的機器不在此班級中：{keys}",
   "teachingClasses.weekDatesMustMatchSchedule": "課次由班級課表產生，不可手動新增或刪除；請重新整理頁面後再試",
   "teachingClasses.weeksCannotBeRemoved": "這樣調整會少掉已經有內容的課次（{weeks}）。已經有主題、教材或 AI 導師檢查的課次不能移除，請改成不會少掉它們的課表。",
+  "teachingClasses.weeksHaveTrashedContent": "這樣調整會少掉的課次（{weeks}）還有教材或 AI 導師檢查留在資源回收桶裡。請先到資源回收桶還原或永久刪除它們，再調整課表。",
   "teachingClasses.weekNotFound": "找不到指定週次",
   "teachingClasses.invalidFileName": "檔案名稱無效",
   "teachingClasses.taskFileNameTooLong": "任務檔案名稱不可超過 255 字元",

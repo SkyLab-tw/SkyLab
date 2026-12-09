@@ -140,7 +140,7 @@ def test_chat_can_start_without_selected_file() -> None:
     assert session_service.selected_file_for_chat(db, item) is None
 
 
-def test_delete_session_data_removes_owned_records_and_private_file() -> None:
+def test_purge_session_data_removes_owned_records_and_private_file() -> None:
     db = make_session()
     class_id = uuid.uuid4()
     rubric_file = make_teacher_judge_file(db, class_id)
@@ -177,7 +177,7 @@ def test_delete_session_data_removes_owned_records_and_private_file() -> None:
     )
     db.commit()
 
-    session_service.delete_session_data(db, item)
+    session_service.purge_session_data(db, item)
 
     assert db.get(TeacherJudgeSession, item.id) is None
     assert db.get(TeacherJudgeScriptArtifact, artifact.id) is None

@@ -370,16 +370,18 @@ def test_update_session_other_integrity_error_is_reraised(ctx, monkeypatch) -> N
 
 def test_archive_and_delete_session(ctx, monkeypatch) -> None:
     db, class_id, item = ctx
-    deleted: list[uuid.UUID] = []
+    trashed: list[tuple[uuid.UUID, uuid.UUID]] = []
     monkeypatch.setattr(
-        routes, "delete_session_data", lambda session, row: deleted.append(row.id)
+        routes,
+        "trash_session",
+        lambda session, row, *, actor_id: trashed.append((row.id, actor_id)),
     )
 
     archived = routes.archive_session(class_id, item.id, db, USER)
     routes.delete_session(class_id, item.id, db, USER)
 
     assert archived.status == "archived"
-    assert deleted == [item.id]
+    assert trashed == [(item.id, USER.id)]
 
 
 # ---------------------------------------------------------------------------

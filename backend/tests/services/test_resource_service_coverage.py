@@ -697,10 +697,16 @@ def test_mark_class_reclaimed_if_empty(monkeypatch) -> None:
     assert missing.commits == 0
 
     remaining: dict[str, list] = {"rows": [object()]}
+    asked: list[bool] = []
+
+    def class_machines(*, session, teaching_class_id, include_trashed=False):
+        asked.append(include_trashed)
+        return remaining["rows"]
+
     monkeypatch.setattr(
         resource_service.resource_repo,
         "get_resources_by_teaching_class",
-        lambda *, session, teaching_class_id: remaining["rows"],
+        class_machines,
     )
     cid = uuid.uuid4()
     active = SimpleNamespace(
@@ -727,6 +733,8 @@ def test_mark_class_reclaimed_if_empty(monkeypatch) -> None:
     assert archived.status == TeachingClassStatus.archived
     assert archived.resources_reclaimed_at == NOW
     assert session.commits == 1
+    # 資源回收桶裡的班級機器還在 PVE 上，也要算進「還沒回收完」
+    assert asked == [True, True]
 
 
 def test_ensure_stopped_before_delete_graceful_failure_falls_back(monkeypatch) -> None:
@@ -1235,17 +1243,17 @@ def test_batch_action_delete_control_and_errors(monkeypatch) -> None:
         resource_service, "require_resource_management", lambda **kw: None
     )
     monkeypatch.setattr(resource_service, "require_resource_use", lambda **kw: None)
-    queued = []
-    monkeypatch.setattr(
-        deletion_service,
-        "create_deletion_request",
-        lambda **kw: SimpleNamespace(vmid=kw["vmid"]),
-    )
-    monkeypatch.setattr(
-        deletion_service,
-        "enqueue_processing",
-        lambda *, session, req: queued.append(req.vmid),
-    )
+    requested = []
+
+    # 和單機刪除同一個入口：平台上登記的移到資源回收桶（1），
+    # 平台沒登記的由管理員排進刪除佇列（4），找不到的照樣記成失敗（3）
+    def request_deletion(*, session, user, vmid):
+        if vmid == 3:
+            raise RuntimeError("not found")
+        requested.append(vmid)
+        return SimpleNamespace(vmid=vmid, trashed=vmid == 1)
+
+    monkeypatch.setattr(deletion_service, "request_deletion", request_deletion)
     controlled = []
     monkeypatch.setattr(
         resource_service,
@@ -1255,12 +1263,16 @@ def test_batch_action_delete_control_and_errors(monkeypatch) -> None:
     user = SimpleNamespace(id=uuid.uuid4())
 
     out = resource_service.batch_action(
-        session=FakeSession(), vmids=[1, 3], action="delete", user=user
+        session=FakeSession(), vmids=[1, 4, 3], action="delete", user=user
     )
-    assert queued == [1]
-    assert out.succeeded == 1
+    assert requested == [1, 4]
+    assert out.succeeded == 2
     assert out.failed == 1
-    assert out.results[1].message == "not found"
+    assert [r.message for r in out.results] == [
+        "Resource 1 moved to recycle bin",
+        "Resource 4 deletion queued",
+        "not found",
+    ]
 
     out = resource_service.batch_action(
         session=FakeSession(), vmids=[2], action="start", user=user

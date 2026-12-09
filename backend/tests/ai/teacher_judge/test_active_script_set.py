@@ -263,11 +263,20 @@ def test_persistence_failure_rolls_back_children_and_active_pointer(context, mon
     assert len(db.exec(select(TeacherJudgeScriptArtifact)).all()) == 2
 
 
+def _retire_operations():
+    """封存與刪除（移到資源回收桶）共用同一套「能不能退役」的檢查。"""
+
+    def delete(**kwargs):
+        return artifacts.delete_artifact(**kwargs, actor_id=uuid.uuid4())
+
+    return (artifacts.archive_artifact, delete)
+
+
 def test_active_and_accepted_artifacts_cannot_be_retired(context, monkeypatch):
     db, workspace, _, build = context
     first = build()
     artifact_id = uuid.UUID(first.children[0].id)
-    for operation in (artifacts.archive_artifact, artifacts.delete_artifact):
+    for operation in _retire_operations():
         with pytest.raises(HTTPException) as error:
             operation(
                 session=db,
@@ -295,7 +304,7 @@ def test_active_and_accepted_artifacts_cannot_be_retired(context, monkeypatch):
         started_by=None,
     )
     build()
-    for operation in (artifacts.archive_artifact, artifacts.delete_artifact):
+    for operation in _retire_operations():
         with pytest.raises(HTTPException) as error:
             operation(
                 session=db,

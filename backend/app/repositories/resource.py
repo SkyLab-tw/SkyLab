@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 from sqlmodel import Session, col, select
 
 from app.models import IpAllocation, Resource, ResourceNetwork
+from app.models.trash import get_with_trashed, with_trashed
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +71,8 @@ def linked_resource_vmid(session: Session, vmid: int | None) -> int | None:
     「vmid 快照 + resource_vmid 外鍵（SET NULL）」：PVE 會回收 VMID，
     resource_vmid 標記的是「當時那台機器」，不是之後拿到同一個 VMID 的新機器。
     """
-    if vmid is None or session.get(Resource, vmid) is None:
+    # 資源回收桶裡的機器資料列還在，照樣連結（進出回收桶的稽核紀錄要對得到它）
+    if vmid is None or get_with_trashed(session, Resource, vmid) is None:
         return None
     return vmid
 
@@ -83,22 +85,66 @@ def get_all_resources(*, session: Session) -> list[Resource]:
     return list(session.exec(select(Resource)).all())
 
 
-def get_resources_by_user(*, session: Session, user_id: uuid.UUID) -> list[Resource]:
-    return list(
-        session.exec(select(Resource).where(Resource.user_id == user_id)).all()
+def get_resources_by_user(
+    *, session: Session, user_id: uuid.UUID, include_trashed: bool = False
+) -> list[Resource]:
+    """這個人名下的機器。
+
+    ``include_trashed=True`` 連資源回收桶裡的也算：那些機器還在 PVE 上、
+    仍然歸他所有（配額、能不能刪帳號都要算進去）。
+    """
+    statement = select(Resource).where(Resource.user_id == user_id)
+    if include_trashed:
+        statement = with_trashed(statement)
+    return list(session.exec(statement).all())
+
+
+def get_resource_with_trashed(*, session: Session, vmid: int) -> Resource | None:
+    """依 VMID 取資源列，在資源回收桶裡的也拿得到（回收桶與刪除流程用）。"""
+    return session.exec(
+        with_trashed(select(Resource).where(Resource.vmid == vmid))
+    ).first()
+
+
+def is_resource_trashed(*, session: Session, vmid: int) -> bool:
+    """這個 VMID 的機器是不是在資源回收桶裡。"""
+    return (
+        session.exec(
+            with_trashed(
+                select(Resource.vmid).where(
+                    Resource.vmid == vmid, col(Resource.trashed_at).is_not(None)
+                )
+            )
+        ).first()
+        is not None
     )
+
+
+def trashed_vmids(*, session: Session) -> set[int]:
+    """目前在資源回收桶裡的機器 VMID。
+
+    這些機器還在 PVE 上，但資源列預設查不到：直接列 PVE 清單的地方要用這份
+    名單把它們排除，否則會被當成「PVE 上有、平台沒登記」的機器。
+    """
+    rows = session.exec(
+        with_trashed(
+            select(Resource.vmid).where(col(Resource.trashed_at).is_not(None))
+        )
+    ).all()
+    return {int(vmid) for vmid in rows}
 
 
 def get_resources_by_teaching_class(
-    *, session: Session, teaching_class_id: uuid.UUID
+    *,
+    session: Session,
+    teaching_class_id: uuid.UUID,
+    include_trashed: bool = False,
 ) -> list[Resource]:
-    return list(
-        session.exec(
-            select(Resource).where(
-                Resource.teaching_class_id == teaching_class_id
-            )
-        ).all()
-    )
+    """班級底下的機器。``include_trashed=True`` 連資源回收桶裡的也拿（回收班級資源用）。"""
+    statement = select(Resource).where(Resource.teaching_class_id == teaching_class_id)
+    if include_trashed:
+        statement = with_trashed(statement)
+    return list(session.exec(statement).all())
 
 
 def get_resources_by_teaching_classes(

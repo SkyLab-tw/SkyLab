@@ -35,6 +35,7 @@ from app.models import (
     VMTemplateStatus,
 )
 from app.models.base import get_datetime_utc
+from app.models.trash import get_with_trashed
 from app.schemas.teaching_class import (
     ClassArchive,
     ClassCreate,
@@ -189,6 +190,16 @@ def _file(db: Session, week, name: str = "lab.txt") -> TeachingClassTaskFile:
     db.commit()
     db.refresh(row)
     return row
+
+
+def _listed_file(db: Session, file_id: uuid.UUID) -> TeachingClassTaskFile | None:
+    """一般查詢看得到的教材。用 select 而不是 session.get：
+
+    同一個 session 已載入的物件，get 會直接從 identity map 拿，不經過回收桶的過濾。
+    """
+    return db.exec(
+        select(TeachingClassTaskFile).where(TeachingClassTaskFile.id == file_id)
+    ).first()
 
 
 def _environment(db: Session, item: TeachingClass) -> CourseEnvironmentVersion:
@@ -748,7 +759,7 @@ def test_weekly_content_stays_editable_after_archive(db: Session) -> None:
     day = date(2026, 9, 1)
     week = _week(db, item, 1, day)
     kept = _file(db, week, "slides.pdf")
-    dropped = _file(db, week, "old.pdf")
+    dropped_id = _file(db, week, "old.pdf").id
 
     data = routes.replace_weeks(
         item.id,
@@ -767,8 +778,13 @@ def test_weekly_content_stays_editable_after_archive(db: Session) -> None:
     saved = data["weeks"][0]
     assert (saved["title"], saved["status"]) == ("Recap", "published")
     assert [row["filename"] for row in saved["files"]] == ["slides.pdf"]
-    assert db.get(TeachingClassTaskFile, dropped.id) is None
     assert data["status"] == TeachingClassStatus.archived
+    # 收掉的檔案移進資源回收桶：週次上看不到，紀錄還在、30 天內還原得回來
+    db.expunge_all()
+    assert db.get(TeachingClassTaskFile, dropped_id) is None
+    trashed = get_with_trashed(db, TeachingClassTaskFile, dropped_id)
+    assert trashed is not None
+    assert trashed.trashed_by_id == TEACHER.id
 
 
 def test_replace_weeks_never_drops_a_week(db: Session) -> None:
@@ -827,13 +843,21 @@ def test_delete_week_file_branches(db: Session, _stub_services) -> None:
     routes.delete_week_file(
         archived.id, archived_week.id, archived_file.id, db, TEACHER
     )
-    assert db.get(TeachingClassTaskFile, archived_file.id) is None
+    assert _listed_file(db, archived_file.id) is None
     item = _class(db, status=TeachingClassStatus.active)
     week = _week(db, item, 1, date(2026, 9, 1))
     with pytest.raises(NotFoundError):
         routes.delete_week_file(item.id, week.id, uuid.uuid4(), db, TEACHER)
     task_file = _file(db, week)
-    routes.delete_week_file(item.id, week.id, task_file.id, db, TEACHER)
-    assert db.get(TeachingClassTaskFile, task_file.id) is None
+    task_file_id, storage_key = task_file.id, task_file.storage_key
+    routes.delete_week_file(item.id, week.id, task_file_id, db, TEACHER)
+    # 刪除只是移進資源回收桶：看不到了，但紀錄與磁碟檔都留著，還原得回來
+    assert _listed_file(db, task_file_id) is None
+    assert task_file.trashed_by_id == TEACHER.id
+    assert "remove_task_file_blob" not in _stub_services
+
+    # 回收桶的永久刪除才刪紀錄並清磁碟檔
+    routes.class_lifecycle_service.purge_task_file(db, task_file)
+    assert get_with_trashed(db, TeachingClassTaskFile, task_file_id) is None
     (args, _kwargs) = _stub_services["remove_task_file_blob"][-1]
-    assert args == (task_file.storage_key,)
+    assert args == (storage_key,)

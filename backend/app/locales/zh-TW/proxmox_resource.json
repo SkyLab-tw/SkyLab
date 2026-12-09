@@ -16,6 +16,7 @@
   "backup.not_configured": "這台機器所在的叢集尚未設定備份儲存空間，無法使用備份",
   "backup.storage_unavailable": "備份儲存空間目前無法使用，請稍後再試或聯絡管理員",
   "backup.max_count_reached": "備份數量已達上限（{limit}），請先刪除舊備份再建立",
+  "backup.max_count_reached_with_trash": "備份數量已達上限（{limit}），其中 {trashed} 份在資源回收桶裡。到資源回收桶把它們永久刪除後才能再建立",
   "backup.not_found": "找不到這份備份，可能已被刪除",
   "backup.resource_not_tracked": "這台機器不在 SkyLab 資源清單中，無法使用備份",
   "backup.task_running": "這台機器已有備份、還原或重置任務在排隊或執行中，請等它完成後再試",
@@ -56,5 +57,7 @@
   "resource.delete_outside_pool": "這台機器仍存在於 PVE（不在資源池內，或位於停用中的連線），請由管理員確認後再刪除",
   "resource.delete_template_update_temp": "這台是範本「{name}」更新中的暫存母機，請到範本頁取消更新",
   "resource.delete_platform_template": "這台是範本的母機，請到範本頁刪除範本",
+  "resource.delete_class_machine": "班級的機器不能單台刪除；封存班級或把學生移出班級時，系統會一併回收",
+  "resource.delete_practice_machine": "快速練習的機器不能單台刪除；結束這次練習時，系統會一併回收",
   "resource.template_guest_power_blocked": "這台是範本的母機，不能從資源頁開機；要修改範本請到範本頁使用更新循環"
 }

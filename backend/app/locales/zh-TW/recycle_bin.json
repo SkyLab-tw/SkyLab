@@ -1,0 +1,6 @@
+{
+  "recycleBin.itemNotFound": "資源回收桶裡找不到這個項目，可能已經還原或永久刪除",
+  "recycleBin.restoreConflict": "無法還原：它原本的名稱或位置已經被別的項目使用",
+  "recycleBin.restored": "已還原",
+  "recycleBin.purged": "已永久刪除"
+}

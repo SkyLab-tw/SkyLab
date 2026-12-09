@@ -92,7 +92,6 @@ from app.ai.teacher_judge.session_chat_service import (
 from app.ai.teacher_judge.session_service import (
     analysis_revision_conflict,
     clear_session_messages,
-    delete_session_data,
     ensure_active,
     ensure_selected_file_available,
     ensure_week_published,
@@ -105,6 +104,7 @@ from app.ai.teacher_judge.session_service import (
     script_blocker_workflow_message,
     session_public,
     session_public_many,
+    trash_session,
     validate_selected_file,
     workflow_error_message,
 )
@@ -545,9 +545,10 @@ def delete_session(
     session: SessionDep,
     current_user: InstructorUser,
 ) -> None:
+    """移到資源回收桶（30 天內可還原），資料都留著。"""
     _access(session, teaching_class_id, current_user)
     item = get_session(session, teaching_class_id, session_id)
-    delete_session_data(session, item)
+    trash_session(session, item, actor_id=current_user.id)
 
 
 @router.post(

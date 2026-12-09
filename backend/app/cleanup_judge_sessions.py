@@ -4,8 +4,10 @@
 - 沒有掛週次的對話；
 - 同一週有兩個以上對話的週次——那一週的對話全部刪除，由老師重新建立。
 
-刪除走跟網頁上「刪除檢查」同一段邏輯（delete_session_data），檢查表、附件、
+刪除走跟資源回收桶「永久刪除」同一段邏輯（purge_session_data），檢查表、附件、
 訊息、腳本與執行紀錄一併清掉，磁碟上的檔案也會刪；學生回報隨腳本連帶刪除。
+這是系統的清理，直接刪除、不進資源回收桶；已經在資源回收桶裡的對話不會被列進來
+（它不佔週次，到期自己會清掉）。
 
 預設只列出會刪什麼，加 --apply 才真的刪除。先在 backend 容器內乾跑：
 
@@ -29,7 +31,7 @@ from dataclasses import dataclass
 from sqlalchemy import func
 from sqlmodel import Session, col, select
 
-from app.ai.teacher_judge.session_service import delete_session_data
+from app.ai.teacher_judge.session_service import purge_session_data
 from app.core.db import engine
 from app.models import TeachingClass, TeachingClassWeek
 from app.models.teacher_judge_script_artifact import (
@@ -173,7 +175,7 @@ def cleanup(*, class_id: uuid.UUID | None = None, apply: bool = False) -> int:
             if item is None:
                 continue
             try:
-                delete_session_data(session, item)
+                purge_session_data(session, item)
             except Exception as exc:  # noqa: BLE001 - 記下來繼續處理下一個
                 failed += 1
                 logger.error("刪除失敗 %s：%s", target.session_id, exc)

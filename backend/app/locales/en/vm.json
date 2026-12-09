@@ -72,6 +72,7 @@
   "spec_change.status_awaiting_apply": "approved, not yet applied",
   "spec_change.decision_only": "The review decision must be approved or rejected",
   "spec_change.resource_gone_review": "This machine no longer exists and the request cannot be approved; please reject it",
+  "spec_change.resource_in_recycle_bin": "This machine is in the Recycle Bin, so the request cannot be approved; review it again after the machine is restored, or reject it",
   "spec_change.resource_not_in_proxmox": "VMID {vmid} was not found in Proxmox; the request cannot be processed",
   "spec_change.capacity_check_failed": "Unable to verify the remaining capacity of the machine's node. Please try again later.",
   "spec_change.node_unavailable": "The machine's node {node} is currently unavailable, so the new specs cannot be verified",

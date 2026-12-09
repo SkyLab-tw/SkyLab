@@ -213,6 +213,8 @@ function TemplateFormDialogBody({
     try {
       await TemplatesService.removeAttachment(template.id, attachmentId);
       await templateCache.removeAttachment(template.id, attachmentId);
+      /* 附件沒有確認框：刪了會移到資源回收桶，提示一下要去哪裡找回 */
+      toast.success(t("TemplateFormDialog.attachmentMovedToRecycleBin"));
     } catch (e) {
       toast.error(e?.message ?? t("TemplateFormDialog.attachmentDeleteFailed"));
     } finally {

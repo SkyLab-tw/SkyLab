@@ -486,7 +486,13 @@ def dismiss_incident(
     """
     incident = _get_open_incident_for_review(session, incident_id)
     failures: list[str] = []
-    if incident.status is MiningIncidentStatus.suspended:
+    # 擁有者可以把被暫停的機器刪到資源回收桶；那裡的機器不能開機，只結案
+    in_recycle_bin = resource_repo.is_resource_trashed(
+        session=session, vmid=incident.vmid
+    )
+    if in_recycle_bin:
+        failures.append("機器在資源回收桶裡，沒有恢復執行；還原後請手動開機")
+    elif incident.status is MiningIncidentStatus.suspended:
         try:
             action = "resume" if incident.resource_type == "qemu" else "start"
             proxmox_service.control(
@@ -506,7 +512,8 @@ def dismiss_incident(
     if snapshot_error:
         failures.append(f"存證快照刪除失敗：{snapshot_error}")
     if exempt:
-        resource = resource_repo.get_resource_by_vmid(
+        # 回收桶裡的機器也記下豁免：還原之後不該再被同一個誤判暫停
+        resource = resource_repo.get_resource_with_trashed(
             session=session, vmid=incident.vmid
         )
         if resource is not None:

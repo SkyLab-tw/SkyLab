@@ -28,6 +28,7 @@ from app.models import (
     VMTemplate,
     VMTemplateStatus,
 )
+from app.models.trash import with_trashed
 from app.repositories import resource as resource_repo
 from app.schemas import VMRequestCreate
 from app.services.scheduling.recurrence import get_schedule_policy
@@ -382,18 +383,20 @@ def reconcile_for_request(session: Session, *, request_id: uuid.UUID) -> None:
 
 
 def _resources_for_session(
-    session: Session, *, practice_id: uuid.UUID
+    session: Session, *, practice_id: uuid.UUID, include_trashed: bool = False
 ) -> list[Resource]:
-    return list(
-        session.exec(
-            select(Resource)
-            .join(
-                QuickPracticeSessionMachine,
-                QuickPracticeSessionMachine.vm_request_id == Resource.request_id,
-            )
-            .where(QuickPracticeSessionMachine.session_id == practice_id)
-        ).all()
+    """這次練習的機器。回收時要連資源回收桶裡的一起算（``include_trashed``）。"""
+    statement = (
+        select(Resource)
+        .join(
+            QuickPracticeSessionMachine,
+            QuickPracticeSessionMachine.vm_request_id == Resource.request_id,
+        )
+        .where(QuickPracticeSessionMachine.session_id == practice_id)
     )
+    if include_trashed:
+        statement = with_trashed(statement)
+    return list(session.exec(statement).all())
 
 
 _UNSTARTED_PROVISIONING = {
@@ -486,11 +489,19 @@ def _queue_session_reclaim(
     from app.services.proxmox import proxmox_service
     from app.services.resource import (
         deletion_service,
+        machine_trash,
         resource_service,
     )
 
     in_flight = _settle_unstarted_machines(session, practice_id=practice.id)
-    resources = _resources_for_session(session, practice_id=practice.id)
+    # 結束練習是系統回收，直接刪：被管理員刪到資源回收桶的機器也一起收走，
+    # 不然它還佔著 PVE 與 IP，練習卻已經算回收完了
+    resources = _resources_for_session(
+        session, practice_id=practice.id, include_trashed=True
+    )
+    for resource in resources:
+        if resource.trashed_at is not None:
+            machine_trash.restore_machine(session=session, resource=resource)
     if not resources:
         if in_flight:
             # 還有機器在 clone：保留 IP 預留、停在 reclaiming，
@@ -550,7 +561,7 @@ def _queue_session_reclaim(
     refreshed = session.get(QuickPracticeSession, practice.id)
     if refreshed is not None:
         if not in_flight and not _resources_for_session(
-            session, practice_id=practice.id
+            session, practice_id=practice.id, include_trashed=True
         ):
             _mark_reclaimed(session, refreshed)
         elif errors:

@@ -150,12 +150,23 @@ def test_queue_reclaim_handles_each_resource_state(session, monkeypatch):
     item = _class()
     session.add(item)
     session.commit()
-    resources = [SimpleNamespace(vmid=v) for v in (101, 102, 103, 104)]
+    resources = [SimpleNamespace(vmid=v, trashed_at=None) for v in (101, 102, 103, 104)]
+    # 老師之前刪掉、還在資源回收桶裡的班級機：回收班級是系統刪除，不等 30 天，
+    # 先移出回收桶再和其他機器一起排進刪除佇列
+    resources.append(SimpleNamespace(vmid=105, trashed_at=get_datetime_utc()))
     lookups = iter([resources, []])
+    lookup_kwargs: list[dict] = []
+
+    def lookup(**kw):
+        lookup_kwargs.append(kw)
+        return next(lookups)
+
+    monkeypatch.setattr(svc.resource_repo, "get_resources_by_teaching_class", lookup)
+    restored: list[int] = []
     monkeypatch.setattr(
-        svc.resource_repo,
-        "get_resources_by_teaching_class",
-        lambda **kw: next(lookups),
+        svc.machine_trash,
+        "restore_machine",
+        lambda *, session, resource: restored.append(resource.vmid),
     )
     monkeypatch.setattr(
         svc.deletion_service, "list_active_for_vmids", lambda **kw: {101}
@@ -193,8 +204,11 @@ def test_queue_reclaim_handles_each_resource_state(session, monkeypatch):
     assert result["in_progress_vmids"] == [101]
     assert result["cleaned_vmids"] == [102]
     assert [f["vmid"] for f in result["failed"]] == [103]
-    assert result["queued_vmids"] == [104]
+    assert result["queued_vmids"] == [104, 105]
     assert orphans == [102]
-    assert enqueued == [104]
+    assert enqueued == [104, 105]
+    assert restored == [105]
+    # 兩次盤點都要算進回收桶裡的機器，否則會漏刪、或在它們還在時就標成回收完成
+    assert [kw["include_trashed"] for kw in lookup_kwargs] == [True, True]
     assert item.reclaim_requested_at is not None
     assert item.resources_reclaimed_at is not None

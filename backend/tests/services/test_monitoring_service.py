@@ -320,6 +320,11 @@ def test_get_vm_rrd_checks_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
     from app.services.resource import sharing_service
 
     monkeypatch.setattr(
+        monitoring_service.resource_repo,
+        "is_resource_trashed",
+        lambda *, session, vmid: False,
+    )
+    monkeypatch.setattr(
         sharing_service, "user_has_share", lambda *, session, vmid, user_id: False
     )
     with pytest.raises(PermissionDeniedError):

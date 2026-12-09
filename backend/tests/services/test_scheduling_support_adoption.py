@@ -43,6 +43,9 @@ def pve(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
         "list_all_resources",
         lambda: resources,
     )
+    monkeypatch.setattr(
+        scheduling_support.resource_repo, "trashed_vmids", lambda *, session: set()
+    )
     return resources
 
 
@@ -135,6 +138,22 @@ def test_machine_claimed_by_another_request_is_skipped(
     assert (
         scheduling_support.find_existing_resource_for_request(
             session=_FakeSession(claimed=[301]), request=_request()
+        )
+        is None
+    )
+
+
+def test_machine_in_the_recycle_bin_is_never_adopted(
+    monkeypatch: pytest.MonkeyPatch, pve: list[dict]
+) -> None:
+    """回收桶裡的機器資源列查不到，看起來像沒有主人，但不能被別的申請單認領。"""
+    _patch_owner(monkeypatch, None)
+    monkeypatch.setattr(
+        scheduling_support.resource_repo, "trashed_vmids", lambda *, session: {301}
+    )
+    assert (
+        scheduling_support.find_existing_resource_for_request(
+            session=_FakeSession(), request=_request()
         )
         is None
     )

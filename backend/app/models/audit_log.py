@@ -63,6 +63,11 @@ class AuditAction(str, enum.Enum):
     user_group_member_add = "user_group_member_add"
     user_group_member_remove = "user_group_member_remove"
 
+    # 資源回收桶：使用者按刪除是「移入」，真正刪掉的那一刻仍記各功能原本的 *_delete
+    recycle_bin_trash = "recycle_bin_trash"
+    recycle_bin_restore = "recycle_bin_restore"
+    recycle_bin_purge = "recycle_bin_purge"
+
     # 反挖礦（模組D）
     mining_detected = "mining_detected"
     mining_suspend = "mining_suspend"

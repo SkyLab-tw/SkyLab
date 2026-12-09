@@ -33,11 +33,14 @@ INSTITUTIONAL = "pbs-main:backup/ct/105/2026-09-15T04:00:00Z"
 
 
 class _Session:
+    def __init__(self, added: list[Any]) -> None:
+        self.added = added
+
     def exec(self, stmt: Any) -> Any:
         return SimpleNamespace(all=lambda: [])
 
     def add(self, obj: Any) -> None:
-        """測試替身。"""
+        self.added.append(obj)
 
     def commit(self) -> None:
         """測試替身。"""
@@ -54,7 +57,12 @@ def api_client() -> Iterator[TestClient]:
 
 @pytest.fixture()
 def env(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
-    state: dict[str, Any] = {"storage": "pbs-main", "enqueued": [], "deleted": []}
+    state: dict[str, Any] = {
+        "storage": "pbs-main",
+        "enqueued": [],
+        "deleted": [],
+        "added": [],
+    }
 
     def _enqueue(**kwargs: Any) -> Any:
         state["enqueued"].append(kwargs)
@@ -98,7 +106,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
         role=UserRole.admin,
     )
     app.dependency_overrides[get_current_user] = lambda: admin
-    app.dependency_overrides[get_db] = _Session
+    app.dependency_overrides[get_db] = lambda: _Session(state["added"])
     app.dependency_overrides[get_resource_info_teaching] = lambda: {
         "vmid": 105,
         "node": "pve1",
@@ -174,13 +182,16 @@ def test_restore_refuses_institutional_backup(api_client: TestClient, env: dict[
 def test_delete_takes_volid_from_query(api_client: TestClient, env: dict[str, Any]) -> None:
     response = api_client.delete(f"{BASE}/backups", params={"volid": OWN})
     assert response.status_code == 200
-    assert env["deleted"] == [OWN]
+    # 刪除是移到資源回收桶：PVE 上的檔案不動，只記下是哪台機器的哪一份
+    assert env["deleted"] == []
+    assert [(row.resource_vmid, row.volid) for row in env["added"]] == [(105, OWN)]
 
 
 def test_delete_refuses_institutional_backup(api_client: TestClient, env: dict[str, Any]) -> None:
     response = api_client.delete(f"{BASE}/backups", params={"volid": INSTITUTIONAL})
     assert response.status_code == 404
     assert env["deleted"] == []
+    assert env["added"] == []
 
 
 def test_delete_requires_volid(api_client: TestClient, env: dict[str, Any]) -> None:
@@ -192,6 +203,7 @@ BACKUP_MESSAGE_KEYS = [
     "backup.not_configured",
     "backup.storage_unavailable",
     "backup.max_count_reached",
+    "backup.max_count_reached_with_trash",
     "backup.not_found",
     "backup.resource_not_tracked",
     "backup.task_running",

@@ -111,10 +111,26 @@ async def test_retry_template_conversion(monkeypatch: pytest.MonkeyPatch) -> Non
     assert result.task.result is None
 
 
+def test_delete_template_moves_it_to_the_recycle_bin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 刪除不再排 PVE 工作：同步移到資源回收桶，永久刪除時才入列
+    seen: dict[str, Any] = {}
+
+    def _delete(*, session: Any, user: Any, template_id: uuid.UUID) -> None:
+        seen["template_id"] = template_id
+
+    monkeypatch.setattr(tr.template_service, "delete_template", _delete)
+    result = tr.delete_template(
+        session=SESSION, current_user=USER, template_id=TEMPLATE_ID
+    )
+    assert result.message == "Template moved to recycle bin"
+    assert seen["template_id"] == TEMPLATE_ID
+
+
 @pytest.mark.parametrize(
     ("route", "service_name"),
     [
-        ("delete_template", "delete_template"),
         ("start_update_cycle", "start_update_cycle"),
         ("finish_update_cycle", "finish_update_cycle"),
         ("cancel_update_cycle", "cancel_update_cycle"),

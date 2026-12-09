@@ -41,6 +41,7 @@ from app.schemas.user_feedback import UserFeedbackCreate
 from app.services.system import feedback_service
 
 BASE = f"{settings.API_V1_STR}/feedback"
+RECYCLE_BIN = f"{settings.API_V1_STR}/recycle-bin"
 
 # 檔頭是真的 PNG，補到剛好 100 bytes，上限的算術一看就懂
 PNG = b"\x89PNG\r\n\x1a\n" + b"x" * 92
@@ -236,7 +237,11 @@ def test_admin_deleting_feedback_frees_site_budget(
     session: Session,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """全站上限滿了以後，管理員刪掉舊回饋（附圖一起刪）就騰得出空間"""
+    """全站上限滿了以後，管理員把舊回饋永久刪除（附圖一起刪）就騰得出空間。
+
+    按刪除只是移進資源回收桶：30 天內還能還原，附圖還在資料庫裡，照樣佔全站的量；
+    要等回收桶的永久刪除才真的釋放。
+    """
     monkeypatch.setattr(feedback_service, "USER_FEEDBACK_TOTAL_ATTACHMENT_BYTES", 300)
     _login_as(student)
     first = _post(api_client, PNG, PNG, PNG).json()
@@ -248,6 +253,13 @@ def test_admin_deleting_feedback_frees_site_budget(
     session.commit()
     _login_as(admin)
     assert api_client.delete(f"{BASE}/{first['id']}").status_code == 204
+
+    _login_as(student)
+    assert _post(api_client, PNG).status_code == 409
+
+    _login_as(admin)
+    purged = api_client.delete(f"{RECYCLE_BIN}/feedback/{first['id']}")
+    assert purged.status_code == 200, purged.text
 
     _login_as(student)
     assert _post(api_client, PNG).status_code == 201

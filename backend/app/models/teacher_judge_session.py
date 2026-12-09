@@ -11,6 +11,7 @@ import sqlalchemy as sa
 from sqlmodel import Column, Field, SQLModel
 
 from .base import get_datetime_utc
+from .trash import Trashable
 
 
 class TeacherJudgeSessionStatus(str, enum.Enum):
@@ -29,7 +30,7 @@ class TeacherJudgeMessageType(str, enum.Enum):
     system_notice = "system_notice"
 
 
-class TeacherJudgeSession(SQLModel, table=True):
+class TeacherJudgeSession(Trashable, table=True):
     __tablename__ = "teacher_judge_sessions"
     __table_args__ = (
         sa.UniqueConstraint(
@@ -60,6 +61,8 @@ class TeacherJudgeSession(SQLModel, table=True):
         # A rubric source is session-owned.  Keep NULL available for legacy
         # chat-first sessions, but never allow two sessions to point at the
         # same active source.
+        # 回收桶裡的對話仍握著自己的評分來源（還原時要原樣回來），所以這條不排除
+        # 回收桶：別的對話不能接手它的來源檔。
         sa.Index(
             "uq_teacher_judge_sessions_selected_file",
             "selected_file_id",
@@ -68,13 +71,18 @@ class TeacherJudgeSession(SQLModel, table=True):
             sqlite_where=sa.text("selected_file_id IS NOT NULL"),
         ),
         # 一週一個對話。欄位仍可為空只是相容舊資料：建立／移動／複製都要求週次
-        # （見 teacher_judge_sessions 路由），週次本身也刪不掉
+        # （見 teacher_judge_sessions 路由），週次本身也刪不掉。
+        # 回收桶裡的對話不佔週次：那一週可以開新對話，還原時若已被佔用由服務層拒絕。
         sa.Index(
             "uq_teacher_judge_sessions_week",
             "teaching_class_week_id",
             unique=True,
-            postgresql_where=sa.text("teaching_class_week_id IS NOT NULL"),
-            sqlite_where=sa.text("teaching_class_week_id IS NOT NULL"),
+            postgresql_where=sa.text(
+                "teaching_class_week_id IS NOT NULL AND trashed_at IS NULL"
+            ),
+            sqlite_where=sa.text(
+                "teaching_class_week_id IS NOT NULL AND trashed_at IS NULL"
+            ),
         ),
     )
 

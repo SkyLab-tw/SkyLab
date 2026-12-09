@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from app.exceptions import ConflictError, NotFoundError, ProxmoxError
+from app.models import TrashedBackup
 from app.models.task_record import TaskRecord, TaskRecordStatus
 from app.services.resource import backup_service, reset_service
 
@@ -27,15 +28,28 @@ def _seed_first_superuser() -> None:
 
 
 class _Session:
-    def __init__(self, records: list[TaskRecord] | None = None) -> None:
+    def __init__(
+        self,
+        records: list[TaskRecord] | None = None,
+        trashed_volids: tuple[str, ...] = (),
+    ) -> None:
         self.records = records or []
+        self.trashed_volids = list(trashed_volids)
+        self.added: list[Any] = []
+        self.deleted: list[Any] = []
         self.rolled_back = False
 
     def exec(self, stmt: Any) -> Any:
-        return SimpleNamespace(all=lambda: self.records)
+        # 只有兩種查詢：這台機器在資源回收桶裡的備份，與進行中的任務
+        entity = stmt.column_descriptions[0]["entity"]
+        rows = self.trashed_volids if entity is TrashedBackup else self.records
+        return SimpleNamespace(all=lambda: rows)
 
     def add(self, obj: Any) -> None:
-        """測試替身。"""
+        self.added.append(obj)
+
+    def delete(self, obj: Any) -> None:
+        self.deleted.append(obj)
 
     def commit(self) -> None:
         """測試替身。"""
@@ -145,13 +159,18 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "get_config",
         lambda node, vmid, rtype: {"rootfs": state["rootfs"], **state["lxc_config"]},
     )
+
+    def _resource(**kw: Any) -> Any:
+        if state.get("untracked"):
+            return None
+        return SimpleNamespace(vmid=kw["vmid"], created_at=CREATED_AT)
+
+    monkeypatch.setattr(backup_service.resource_repo, "get_resource_by_vmid", _resource)
+    # 永久刪除時機器本身可能也在回收桶裡，走看得到回收桶的那一支
     monkeypatch.setattr(
-        backup_service.resource_repo,
-        "get_resource_by_vmid",
-        lambda **kw: None
-        if state.get("untracked")
-        else SimpleNamespace(vmid=kw["vmid"], created_at=CREATED_AT),
+        backup_service.resource_repo, "get_resource_with_trashed", _resource
     )
+    monkeypatch.setattr(pve, "find_resource", lambda vmid: {"vmid": vmid, **LXC})
     monkeypatch.setattr(
         backup_service.governance_repo,
         "get_governance_config",
@@ -427,10 +446,32 @@ def test_start_restore_refuses_backups_that_are_not_this_machines(
 
 
 def test_delete_owned_backup(env: dict[str, Any]) -> None:
+    session = _Session()
     backup_service.delete_backup(
-        session=_Session(), vmid=101, resource_info=LXC, user=USER, volid=OWN_NEW["volid"]
+        session=session, vmid=101, resource_info=LXC, user=USER, volid=OWN_NEW["volid"]
     )
+    # 刪除是移到資源回收桶：PVE 上的檔案不動（30 天內可放回清單），
+    # 只記下是哪一份；說明與建立時間一起抄下來，回收桶清單要顯示
+    assert env["deleted"] == []
+    (row,) = session.added
+    assert isinstance(row, TrashedBackup)
+    assert (row.resource_vmid, row.volid, row.description, row.trashed_by_id) == (
+        101,
+        OWN_NEW["volid"],
+        "升級前",
+        USER.id,
+    )
+    assert row.backup_created_at == datetime.fromtimestamp(200, tz=timezone.utc)
+    # 進了回收桶就從清單上消失
+    listed = backup_service.list_backups(
+        session=_Session(trashed_volids=(row.volid,)), vmid=101, resource_info=LXC
+    )
+    assert [b["volid"] for b in listed] == [OWN_OLD["volid"]]
+
+    # 永久刪除才真的刪 PVE 上的檔案，並收掉回收桶裡的紀錄
+    backup_service.purge_backup(session=session, row=row, actor_id=USER.id)
     assert env["deleted"] == [OWN_NEW["volid"]]
+    assert session.deleted == [row]
 
 
 @pytest.mark.parametrize(
@@ -447,21 +488,31 @@ def test_delete_refuses_backups_that_are_not_this_machines(
 
 
 def test_delete_rejected_while_task_active(env: dict[str, Any]) -> None:
+    """備份／還原進行中不能刪檔，免得刪到正在讀的檔案。
+
+    移進回收桶不動檔案，所以照常可以；要擋的是永久刪除。
+    """
     active = TaskRecord(
         task_type=backup_service.TASK_RESTORE,
         user_id=uuid.uuid4(),
         payload={"vmid": 101},
         status=TaskRecordStatus.queued,
     )
+    session = _Session([active])
+    backup_service.delete_backup(
+        session=session,
+        vmid=101,
+        resource_info=LXC,
+        user=USER,
+        volid=OWN_NEW["volid"],
+    )
+    (row,) = session.added
+
     with pytest.raises(ConflictError):
-        backup_service.delete_backup(
-            session=_Session([active]),
-            vmid=101,
-            resource_info=LXC,
-            user=USER,
-            volid=OWN_NEW["volid"],
-        )
+        backup_service.purge_backup(session=session, row=row, actor_id=USER.id)
     assert env["deleted"] == []
+    # 擋下來時回收桶裡的紀錄留著，任務跑完再刪
+    assert session.deleted == []
 
 
 # ─── worker：備份 ─────────────────────────────────────────────────────────────

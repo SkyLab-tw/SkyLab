@@ -217,6 +217,7 @@ def delete_class_teacher_judge_script(
     session: SessionDep,
     current_user: InstructorUser,
 ) -> None:
+    """移到資源回收桶（30 天內可還原）。"""
     _ensure_class_access(
         session=session, teaching_class_id=teaching_class_id, current_user=current_user
     )
@@ -224,4 +225,5 @@ def delete_class_teacher_judge_script(
         session=session,
         teaching_class_id=teaching_class_id,
         artifact_id=script_id,
+        actor_id=current_user.id,
     )

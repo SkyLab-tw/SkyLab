@@ -10,6 +10,7 @@ from pydantic import EmailStr
 from sqlmodel import Column, Enum, Field, Relationship, SQLModel
 
 from .base import get_datetime_utc
+from .trash import TrashFields
 
 if TYPE_CHECKING:
     from .ai_api_credential import AIAPICredential
@@ -41,8 +42,13 @@ class UserBase(SQLModel):
 
 
 # Database model, database table inferred from class name
-class User(UserBase, table=True):
-    """使用者資料庫模型"""
+class User(UserBase, TrashFields, table=True):
+    """使用者資料庫模型
+
+    回收桶欄位（``trashed_at``／``trashed_by_id``）只代表「還能從資源回收桶還原」：
+    帳號刪除本來就是標記刪除（``deleted_at``），保留期滿或永久刪除時只清掉回收桶
+    欄位，``deleted_at`` 與資料列照舊留著。不套自動過濾，讀取端仍看 ``deleted_at``。
+    """
 
     __table_args__ = (
         sa.CheckConstraint(
@@ -52,6 +58,11 @@ class User(UserBase, table=True):
         sa.CheckConstraint(
             "deleted_at IS NULL OR is_active = false",
             name="ck_user_deleted_inactive",
+        ),
+        # 只有已刪除的帳號才會在資源回收桶裡
+        sa.CheckConstraint(
+            "trashed_at IS NULL OR deleted_at IS NOT NULL",
+            name="ck_user_trashed_deleted",
         ),
         sa.CheckConstraint(
             "registration_status IN ('approved', 'pending_email', 'pending_review', 'rejected')",
@@ -70,6 +81,13 @@ class User(UserBase, table=True):
     token_version: int = Field(default=0, description="令牌版本，修改密碼時遞增以失效舊令牌")
     deleted_at: datetime | None = Field(
         default=None, sa_type=sa.DateTime(timezone=True)
+    )
+    trash_was_active: bool | None = Field(
+        default=None,
+        description=(
+            "帳號進資源回收桶前是不是啟用中；還原時照這個寫回 is_active"
+            "（刪除會把 is_active 改成 false）。不在回收桶時為 NULL"
+        ),
     )
     # 兩步驟驗證（TOTP，可綁定 Google Authenticator）：
     # - secret 以 Fernet 加密存放；setup 後、confirm 前處於「待確認」狀態（enabled=False）
@@ -93,7 +111,10 @@ class User(UserBase, table=True):
     )
 
     # Relationships
-    resources: list["Resource"] = Relationship(back_populates="user")
+    resources: list["Resource"] = Relationship(
+        back_populates="user",
+        sa_relationship_kwargs={"foreign_keys": "[Resource.user_id]"},
+    )
     vm_requests: list["VMRequest"] = Relationship(
         back_populates="user",
         sa_relationship_kwargs={

@@ -887,7 +887,7 @@ export default function CourseTemplateEditorPage() {
 
   async function removeFile(file) {
     if (saving) return;
-    /* 附件刪掉就救不回來（檔案本身也一併移除）：先確認 */
+    /* 文件刪掉會移到資源回收桶（30 天後永久刪除）：先確認 */
     const ok = await confirm({
       title: t("CourseTemplateEditorPage.fileDeleteConfirmTitle"),
       message: t("CourseTemplateEditorPage.fileDeleteConfirmMessage", { name: file.filename }),
@@ -901,6 +901,7 @@ export default function CourseTemplateEditorPage() {
       envCache.update(saved);
       templateRef.current = { ...templateRef.current, files: saved.files };
       setTemplate(templateRef.current);
+      toast.success(t("CourseTemplateEditorPage.fileMovedToRecycleBin", { name: file.filename }));
     } catch (reason) {
       toast.error(reason?.message ?? t("CourseTemplateEditorPage.fileDeleteFailed"));
     } finally {

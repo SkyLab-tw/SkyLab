@@ -130,6 +130,7 @@ def _no_platform_template_db_lookup(
     from app.infrastructure.proxmox import operations
 
     monkeypatch.setattr(operations, "platform_template_vmids", lambda **_: set())
+    monkeypatch.setattr(operations, "trashed_template_vmids", lambda **_: set())
     monkeypatch.setattr(
         operations, "clone_source_lock", lambda _vmid, **_: nullcontext()
     )

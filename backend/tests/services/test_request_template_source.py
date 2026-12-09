@@ -39,13 +39,23 @@ def make_template(**overrides: Any) -> VMTemplate:
 
 @pytest.fixture
 def registered(monkeypatch: pytest.MonkeyPatch):
-    """讓 repo 查詢回傳指定範本（None = 未註冊的基礎映像）。"""
+    """讓 repo 查詢回傳指定範本（None = 未註冊的基礎映像）。
 
-    def _install(template: VMTemplate | None) -> None:
+    ``in_recycle_bin``：這個 VMID 是資源回收桶裡的範本（一般查詢查不到它）。
+    """
+
+    def _install(
+        template: VMTemplate | None, *, in_recycle_bin: bool = False
+    ) -> None:
         monkeypatch.setattr(
             vm_request_service.vm_template_repo,
             "get_template_by_pve_vmid",
             lambda **kwargs: template,
+        )
+        monkeypatch.setattr(
+            vm_request_service.vm_template_repo,
+            "is_pve_vmid_in_trash",
+            lambda **kwargs: in_recycle_bin,
         )
 
     return _install
@@ -64,6 +74,14 @@ def test_unregistered_pve_template_is_a_plain_base_image(registered) -> None:
     registered(None)
 
     assert _validate(make_user("student")) is None
+
+
+def test_template_in_the_recycle_bin_is_not_a_base_image(registered) -> None:
+    """母機還在 PVE 上，但範本已經被刪到資源回收桶：不能拿它的 VMID 送申請。"""
+    registered(None, in_recycle_bin=True)
+
+    with pytest.raises(BadRequestError):
+        _validate(make_user("student"))
 
 
 def test_unregistered_source_is_rejected_for_lxc(registered) -> None:

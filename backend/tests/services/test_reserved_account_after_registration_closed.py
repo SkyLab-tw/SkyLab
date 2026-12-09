@@ -180,7 +180,7 @@ def test_reserved_account_with_class_machines_waits_for_normal_reclaim(
     monkeypatch.setattr(
         resource_repo,
         "get_resources_by_user",
-        lambda *, session, user_id: [SimpleNamespace(vmid=101)],
+        lambda *, session, user_id, include_trashed=False: [SimpleNamespace(vmid=101)],
     )
 
     with pytest.raises(BadRequestError):

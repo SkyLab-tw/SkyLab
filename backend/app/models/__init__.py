@@ -107,6 +107,8 @@ from .teaching_class import (
     TeachingClassTaskFile,
     TeachingClassWeek,
 )
+from .trash import Trashable, TrashFields, get_with_trashed, with_trashed
+from .trashed_backup import TrashedBackup
 from .user import User, UserBase, UserRole
 from .user_feedback import (
     USER_FEEDBACK_ATTACHMENT_MAX_BYTES,
@@ -139,6 +141,12 @@ __all__ = [
     "USER_GROUP_NAME_MAX_LENGTH",
     "UserGroup",
     "UserGroupMember",
+    # 資源回收桶
+    "TrashFields",
+    "Trashable",
+    "TrashedBackup",
+    "get_with_trashed",
+    "with_trashed",
     # User Feedback
     "USER_FEEDBACK_ATTACHMENT_MAX_BYTES",
     "USER_FEEDBACK_CONTENT_MAX_LENGTH",
