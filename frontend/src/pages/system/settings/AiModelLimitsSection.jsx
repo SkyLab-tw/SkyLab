@@ -17,7 +17,7 @@ import { useToast } from "../../../hooks/useToast";
 import { useLoadError, useLoadFailureMessage } from "../../../hooks/useQueryLoadState";
 
 /**
- * AI 模型每人上限（資源政策頁，配額區塊下方）。
+ * AI 模型每人上限（資源政策頁的「AI API」區塊，帳號額度下方）。
  * 清單以 LiteLLM 的模型為主合併後台設定；API 回的是生效值（沒設定的模型已由後端給 20）。
  * 整批儲存（PUT 整批取代）：每一列都送，空白送 null = 不限；勾「下線」＝送 0（後端的下線：停止接受新請求，
  * 已在排隊或處理中的會跑完）。上限欄只管數字（最少 1），下線另用勾選框，不再靠「填 0」這種要看說明才知道的寫法。

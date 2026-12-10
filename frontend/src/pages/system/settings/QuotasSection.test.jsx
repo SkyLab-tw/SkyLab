@@ -131,63 +131,25 @@ test("全域設定的數值真的變了才重設表單", async () => {
   expect(host.querySelector("#global-max_cpu_cores").value).toBe("12");
 });
 
-test("編輯學生／導師 AI 額度與同時進行數，只送出有改的欄位", async () => {
+test("全域卡片只放資源上限、只送出有改的欄位；AI 帳號額度在 AI API 區塊，不在這裡", async () => {
   mocks.updateGlobal.mockImplementation(async (body) => ({ ...GLOBAL, ...body }));
   await act(async () => root.render(withQueryClient(<QuotasSection />)));
   await flush();
 
-  expect(host.querySelector("#global-ai_rpm_student").value).toBe("10");
-  await typeInto(host.querySelector("#global-ai_rpm_student"), "20");
-  await typeInto(host.querySelector("#global-ai_rpm_teacher"), "60");
-  await typeInto(host.querySelector("#global-ai_max_in_progress"), "5");
+  expect(host.querySelector('[id$="ai_rpm_student"]')).toBeNull();
+  await typeInto(host.querySelector("#global-max_disk_gb"), "200");
 
   const saveBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "QuotasTab.save");
   await act(async () => saveBtn.click());
   await flush();
 
   expect(mocks.updateGlobal).toHaveBeenCalledTimes(1);
-  expect(mocks.updateGlobal).toHaveBeenCalledWith({
-    ai_rpm_student: 20,
-    ai_rpm_teacher: 60,
-    ai_max_in_progress: 5,
-  });
+  expect(mocks.updateGlobal).toHaveBeenCalledWith({ max_disk_gb: 200 });
+  expect(mocks.toast.success).toHaveBeenCalledWith("QuotasTab.toastGlobalUpdated");
   expect(mocks.toast.error).not.toHaveBeenCalled();
 });
 
-test("AI 點數與同時進行數可設為無限（送 0），同時進行數沒有上限 50", async () => {
-  mocks.updateGlobal.mockImplementation(async (body) => ({ ...GLOBAL, ...body }));
-  await act(async () => root.render(withQueryClient(<QuotasSection />)));
-  await flush();
-
-  const inProgress = host.querySelector("#global-ai_max_in_progress");
-  expect(inProgress.hasAttribute("max")).toBe(false);
-
-  const toggleFor = (id) =>
-    host.querySelector(`#${id}`).parentElement.querySelector('input[type="checkbox"]');
-  await act(async () => toggleFor("global-ai_rpm_student").click());
-  await act(async () => toggleFor("global-ai_max_in_progress").click());
-  expect(host.querySelector("#global-ai_rpm_student").disabled).toBe(true);
-
-  const saveBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "QuotasTab.save");
-  await act(async () => saveBtn.click());
-  await flush();
-
-  expect(mocks.updateGlobal).toHaveBeenCalledWith({ ai_rpm_student: 0, ai_max_in_progress: 0 });
-});
-
-test("全域 AI 點數為 0 時顯示無限，取消勾選回填預設值", async () => {
-  mocks.getGlobal.mockImplementation(async () => ({ ...GLOBAL, ai_rpm_teacher: 0 }));
-  await act(async () => root.render(withQueryClient(<QuotasSection />)));
-  await flush();
-
-  const teacher = host.querySelector("#global-ai_rpm_teacher");
-  expect(teacher.disabled).toBe(true);
-  expect(teacher.value).toBe("");
-  await act(async () => teacher.parentElement.querySelector('input[type="checkbox"]').click());
-  expect(host.querySelector("#global-ai_rpm_teacher").value).toBe("50");
-});
-
-test("全域卡片有未儲存的修改時回報給頁面（含 AI 欄位），改回原值或儲存後回到沒有修改", async () => {
+test("全域卡片有未儲存的修改時回報給頁面，改回原值或儲存後回到沒有修改", async () => {
   mocks.updateGlobal.mockImplementation(async (body) => ({ ...GLOBAL, ...body }));
   const onDirtyChange = vi.fn();
   await act(async () => root.render(withQueryClient(<QuotasSection onDirtyChange={onDirtyChange} />)));
@@ -199,10 +161,25 @@ test("全域卡片有未儲存的修改時回報給頁面（含 AI 欄位），�
   await typeInto(host.querySelector("#global-max_cpu_cores"), "8");
   expect(onDirtyChange).toHaveBeenLastCalledWith(false);
 
-  await typeInto(host.querySelector("#global-ai_rpm_student"), "20");
+  await typeInto(host.querySelector("#global-max_instances"), "6");
   expect(onDirtyChange).toHaveBeenLastCalledWith(true);
   const saveBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "QuotasTab.save");
   await act(async () => saveBtn.click());
   await flush();
   expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+});
+
+test("全域設定從沒載到就失敗：卡片裡顯示錯誤＋重試、不另外跳提示，按重試載到後顯示欄位", async () => {
+  mocks.getGlobal.mockRejectedValueOnce(new Error("boom"));
+  await act(async () => root.render(withQueryClient(<QuotasSection />)));
+  await flush();
+
+  const card = host.querySelector('[data-guide="governance-quota-global"]');
+  expect(card.querySelector("#global-max_cpu_cores")).toBeNull();
+  expect(mocks.toast.error).not.toHaveBeenCalled();
+
+  const retry = [...card.querySelectorAll("button")].find((b) => b.textContent.includes("Error.retry"));
+  await act(async () => retry.click());
+  await flush();
+  expect(host.querySelector("#global-max_cpu_cores").value).toBe("8");
 });

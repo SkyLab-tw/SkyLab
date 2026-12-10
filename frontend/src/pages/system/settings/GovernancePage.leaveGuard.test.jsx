@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 /*
- * 資源政策頁有三張各自儲存的表單：治理設定、全域預設配額、AI 模型每人上限。
+ * 資源政策頁有四張各自儲存的表單：治理設定、全域預設配額、AI 帳號額度、AI 模型每人上限。
  * 跳離守衛只有一個（UnsavedChangesContext 一頁一個 dirty），任何一張有未儲存的修改都要攔；
  * 之前只算治理設定，改了配額或模型上限直接離開，輸入就默默不見。
  */
@@ -15,9 +15,9 @@ const mocks = vi.hoisted(() => ({
   updateConfig: vi.fn(),
   t: (key) => key,
   toast: { success: vi.fn(), error: vi.fn() },
-  /* 守衛最後拿到的值，與兩張配額卡拿到的回報函式 */
+  /* 守衛最後拿到的值，與三張配額卡拿到的回報函式 */
   guard: { last: undefined },
-  report: { quotas: null, aiModelLimits: null },
+  report: { quotas: null, aiQuota: null, aiModelLimits: null },
 }));
 
 vi.mock("../../../services/governance", () => ({
@@ -26,6 +26,12 @@ vi.mock("../../../services/governance", () => ({
 vi.mock("./QuotasSection", () => ({
   default: ({ onDirtyChange }) => {
     mocks.report.quotas = onDirtyChange;
+    return null;
+  },
+}));
+vi.mock("./AiQuotaCard", () => ({
+  default: ({ onDirtyChange }) => {
+    mocks.report.aiQuota = onDirtyChange;
     return null;
   },
 }));
@@ -88,6 +94,7 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.guard.last = undefined;
   mocks.report.quotas = null;
+  mocks.report.aiQuota = null;
   mocks.report.aiModelLimits = null;
   mocks.getConfig.mockResolvedValue({ ...CONFIG });
   host = document.createElement("div");
@@ -135,7 +142,7 @@ test("nothing changed: leaving is not stopped", async () => {
   expect(mocks.guard.last).toBe(false);
 });
 
-test("unsaved edits in the global quota card or the AI model limits card stop leaving", async () => {
+test("unsaved edits in the global quota, AI account quota or AI model limits card stop leaving", async () => {
   await renderPage();
 
   await report("quotas", true);
@@ -143,8 +150,23 @@ test("unsaved edits in the global quota card or the AI model limits card stop le
   await report("quotas", false);
   expect(mocks.guard.last).toBe(false);
 
+  await report("aiQuota", true);
+  expect(mocks.guard.last).toBe(true);
+  await report("aiQuota", false);
+  expect(mocks.guard.last).toBe(false);
+
   await report("aiModelLimits", true);
   expect(mocks.guard.last).toBe(true);
+});
+
+test("the AI API section comes after quotas and holds the account quota and model limits cards", async () => {
+  await renderPage();
+  const headings = [...host.querySelectorAll("h2")].map((h) => h.textContent);
+  expect(headings).toEqual([
+    "SettingsPage.governanceSectionTitle",
+    "SettingsPage.quotasTitle",
+    "SettingsPage.aiApiSectionTitle",
+  ]);
 });
 
 test("one card going back to saved does not clear another card's unsaved edits", async () => {

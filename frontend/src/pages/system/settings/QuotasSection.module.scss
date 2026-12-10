@@ -66,13 +66,6 @@
   color: var(--color-text-muted);
 }
 
-/* 卡片內的小節標題（全域卡片的「AI API」） */
-.subTitle {
-  font-size: $font-size-14;
-  font-weight: $font-weight-700;
-  color: var(--color-text-primary);
-}
-
 /* 模型上限表某列還不能存的原因（上限小於 1），在模型名稱下一行：
    說明為什麼還不能存，不是錯誤，不用紅字 */
 .rowHint {

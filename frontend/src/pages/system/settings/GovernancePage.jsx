@@ -5,6 +5,7 @@ import ErrorState from "../../../components/ErrorState/ErrorState";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import PageHeader from "../../../components/PageHeader/PageHeader";
 import QuotasSection from "./QuotasSection";
+import AiQuotaCard from "./AiQuotaCard";
 import AiModelLimitsSection from "./AiModelLimitsSection";
 import { GovernanceService } from "../../../services/governance";
 import { useGovernanceCacheUpdater, useGovernanceConfigQuery } from "../../../queries/governance";
@@ -15,8 +16,10 @@ import { useUnsavedChangesGuard } from "../../../contexts/UnsavedChangesContext"
 /**
  * 資源政策（系統管理 → 資源政策）：上半是治理設定——閾值警告 / TTL 回收 / 閒置偵測 /
  * 自動判斷 / 反挖礦 / 快照治理 / 克隆併發 / 班級補加學生，單一儲存鍵送出全部欄位；
- * 下半是配額——全域預設上限與個別使用者覆寫（QuotasSection），各自儲存。
- * 2026-09 從「系統設定」的分頁拆成獨立頁面；2026-10 把原本獨立的「配額」頁併進來（/quotas 也導向這裡）。
+ * 中間是配額——全域預設上限與個別使用者覆寫（QuotasSection）；
+ * 最後是 AI API——依角色的帳號額度（AiQuotaCard）與各模型的每人上限（AiModelLimitsSection）。各卡各自儲存。
+ * 2026-09 從「系統設定」的分頁拆成獨立頁面；2026-10 把原本獨立的「配額」頁併進來（/quotas 也導向這裡）；
+ * 2026-12 AI 的額度從配額區塊搬出來，集中成「AI API」區塊。
  */
 
 function useSections(t) {
@@ -237,14 +240,15 @@ function GovernanceForm({ onDirtyChange }) {
 /* ── Page ──────────────────────────────────────────── */
 export default function GovernancePage() {
   const { t } = useTranslation("system");
-  /* 這頁有三張各自儲存的表單（治理設定、全域預設配額、AI 模型每人上限），跳離守衛只有一個：
+  /* 這頁有四張各自儲存的表單（治理設定、全域預設配額、AI 帳號額度、AI 模型每人上限），跳離守衛只有一個：
      各自回報有沒有未儲存的修改，任何一張有就攔（同 AiJudgePanel 的 dirtyTabs） */
-  const [dirtyParts, setDirtyParts] = useState({ governance: false, globalQuota: false, aiModelLimits: false });
+  const [dirtyParts, setDirtyParts] = useState({ governance: false, globalQuota: false, aiQuota: false, aiModelLimits: false });
   const reportDirty = useCallback((part, value) => {
     setDirtyParts((current) => (current[part] === value ? current : { ...current, [part]: value }));
   }, []);
   const reportGovernanceDirty = useCallback((value) => reportDirty("governance", value), [reportDirty]);
   const reportGlobalQuotaDirty = useCallback((value) => reportDirty("globalQuota", value), [reportDirty]);
+  const reportAiQuotaDirty = useCallback((value) => reportDirty("aiQuota", value), [reportDirty]);
   const reportAiModelLimitsDirty = useCallback((value) => reportDirty("aiModelLimits", value), [reportDirty]);
   useUnsavedChangesGuard(Object.values(dirtyParts).some(Boolean));
 
@@ -259,7 +263,13 @@ export default function GovernancePage() {
         <section className={styles.pageSection} aria-labelledby="quotas-section-title">
           <h2 id="quotas-section-title" className={styles.sectionHeading}>{t("SettingsPage.quotasTitle")}</h2>
           <QuotasSection onDirtyChange={reportGlobalQuotaDirty} />
-          <AiModelLimitsSection onDirtyChange={reportAiModelLimitsDirty} />
+        </section>
+        <section className={styles.pageSection} aria-labelledby="ai-api-section-title">
+          <h2 id="ai-api-section-title" className={styles.sectionHeading}>{t("SettingsPage.aiApiSectionTitle")}</h2>
+          <div className={styles.panelStack}>
+            <AiQuotaCard onDirtyChange={reportAiQuotaDirty} />
+            <AiModelLimitsSection onDirtyChange={reportAiModelLimitsDirty} />
+          </div>
         </section>
       </div>
     </div>
