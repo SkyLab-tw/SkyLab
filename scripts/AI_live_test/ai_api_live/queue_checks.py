@@ -230,7 +230,7 @@ async def _scenario(
         statuses = await preflight_status(
             ctx.client, ctx.proxy_url, credentials, allow_admin=ctx.options.allow_admin
         )
-        per_key = _per_key(statuses)
+        per_key = ctx.options.per_key or _per_key(statuses)
         secrets = ctx.secrets
         if scenario == "retry-storm":
             check_planned_load(statuses, model, dict.fromkeys(statuses, per_key))
@@ -403,7 +403,7 @@ async def check_long_under_queue(ctx: HealthContext) -> Outcome:
     statuses = await preflight_status(
         ctx.client, ctx.proxy_url, ctx.credentials, allow_admin=ctx.options.allow_admin
     )
-    per_key = _per_key(statuses)
+    per_key = ctx.options.per_key or _per_key(statuses)
     if len(ctx.credentials) * per_key < total:
         return skipped(
             f"{total} 個同時請求需要至少 {math.ceil(total / per_key)} 把金鑰"
