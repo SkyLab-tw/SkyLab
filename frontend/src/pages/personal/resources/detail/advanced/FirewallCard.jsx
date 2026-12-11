@@ -21,6 +21,8 @@ import styles from "../ResourceDetailPage.module.scss";
 import MIcon from "../../../../../components/MIcon";
 import DataTable, { DataTableCells } from "../../../../../components/DataTable/DataTable";
 import { baseFeatures } from "../../../../../components/DataTable/features";
+import { useTableFitContext } from "../../../../../components/DataTable/TableFitContext";
+import useTableFit from "../../../../../hooks/useTableFit";
 import Switch from "../../../../../components/Switch/Switch";
 import LoadingState from "../../../../../components/LoadingState/LoadingState";
 import ConnectionDialog from "../../../../../components/ConnectionDialog/ConnectionDialog";
@@ -42,6 +44,7 @@ import { LIST_REFRESH_INTERVAL } from "../../../../../queries/queryClient";
 import { useLoadError } from "../../../../../hooks/useQueryLoadState";
 import { formatTime } from "../../../../../utils/formatDate";
 import MiniTopology from "./MiniTopology";
+import { RULE_FIT_COLUMNS, RULE_FIT_COLUMNS_WITH_ACTIONS } from "../tableFit";
 
 const EMPTY = Object.freeze([]);
 
@@ -94,15 +97,54 @@ function RuleProtocolCell({ row }) {
   return proto ? proto.toUpperCase() : t("FirewallCard.any");
 }
 
+/* 進站規則看來源、出站規則看目的 */
+function rulePeer(rule, t) {
+  return (rule.type === "in" ? rule.source : rule.dest) ?? t("FirewallCard.any");
+}
+
+/* 收進 Port 欄或畫在卡片上時沒有表頭可看，帶上「來源」「目的」（「任意」單獨一個詞看不出指什麼） */
+function rulePeerLabel(rule, t) {
+  return t(rule.type === "in" ? "FirewallCard.peerSource" : "FirewallCard.peerDest", { value: rulePeer(rule, t) });
+}
+
+/* Port 欄是這張表的主欄：窄版收起的協定接在 Port 前面（「TCP 80, 443」；沒指定協定就只寫 Port），
+   來源／目的與備註各一行寫在底下。
+   卡片上這一格是標題：第一行方向徽章＋協定 Port，底下來源／目的；
+   連線管理的鎖定規則沒有開關與刪除鈕，在這裡標「由連線管理」，一般規則的備註在卡片展開區 */
 function RulePortCell({ row }) {
   const { t } = useTranslation("personal");
-  return formatPorts(row.original.dport, t);
+  const fit = useTableFitContext();
+  const rule = row.original;
+  const ports = formatPorts(rule.dport, t);
+  const withProtocol = fit.isFolded("protocol") && rule.proto ? `${rule.proto.toUpperCase()} ${ports}` : ports;
+  if (fit.cards) {
+    /* 卡片沒有「Port」表頭：協定與 Port 都沒指定時寫「所有流量」，不留一個單獨的「任意」 */
+    const title = !rule.proto && ports === t("FirewallCard.any") ? t("FirewallCard.allTraffic") : withProtocol;
+    return (
+      <>
+        <span className={styles.cardHead}>
+          <RuleDirectionCell row={row} />
+          <span className={styles.rowTitle}>{title}</span>
+        </span>
+        <span className={styles.foldedLine}>{rulePeerLabel(rule, t)}</span>
+        {rule.is_managed && <span className={styles.foldedLine}><RuleNoteCell row={row} /></span>}
+      </>
+    );
+  }
+  return (
+    <>
+      {withProtocol}
+      {fit.isFolded("source") && <span className={styles.foldedLine}>{rulePeerLabel(rule, t)}</span>}
+      {fit.isFolded("note") && (rule.is_managed || rule.comment) ? (
+        <span className={styles.foldedLine}><RuleNoteCell row={row} /></span>
+      ) : null}
+    </>
+  );
 }
 
 function RuleSourceCell({ row }) {
   const { t } = useTranslation("personal");
-  const rule = row.original;
-  return (rule.type === "in" ? rule.source : rule.dest) ?? t("FirewallCard.any");
+  return rulePeer(row.original, t);
 }
 
 function RuleActionCell({ row }) {
@@ -184,13 +226,13 @@ const RULE_COLUMNS = columnHelper.columns([
     id: "port",
     header: RuleHeader,
     cell: RulePortCell,
-    meta: { labelKey: "FirewallCard.port", thClassName: styles.th, tdClassName: `${styles.td} ${styles.nowrapCell}` },
+    meta: { labelKey: "FirewallCard.port", thClassName: styles.th, tdClassName: styles.td },
   }),
   columnHelper.display({
     id: "source",
     header: RuleHeader,
     cell: RuleSourceCell,
-    meta: { labelKey: "FirewallCard.sourceCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.monoText}` },
+    meta: { labelKey: "FirewallCard.sourceCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.monoText} ${styles.wrapCell}` },
   }),
   columnHelper.display({
     id: "action",
@@ -217,6 +259,14 @@ const RULE_COLUMNS_WITH_ACTIONS = columnHelper.columns([
 ]);
 
 const getRuleId = (rule) => String(rule.pos);
+
+/* 卡片點開後列出的項目：順序（表格的 # 欄）與備註；沒寫備註的規則不列備註 */
+function ruleCardDetails(t) {
+  return [
+    { id: "order", label: t("FirewallCard.orderCol"), render: ({ row }) => row.original.pos + 1 },
+    { id: "note", label: t("FirewallCard.noteCol"), render: ({ row }) => row.original.comment || null },
+  ];
+}
 
 /* 與 buildFlow 給邊的 id 同一個規則（只由兩端決定）：拓撲重抓後用它找回選取中的那條線 */
 const edgeIdOf = (edge) => `edge-${edge.source_vmid ?? GATEWAY_KEY}-${edge.target_vmid ?? GATEWAY_KEY}`;
@@ -434,6 +484,7 @@ export default function FirewallCard({ vmid, canManage, publicUrls = [], onChang
     data: rules,
     getRowId: getRuleId,
   });
+  const fit = useTableFit(showActionsCol ? RULE_FIT_COLUMNS_WITH_ACTIONS : RULE_FIT_COLUMNS);
 
   return (
     <div className={styles.card}>
@@ -539,10 +590,12 @@ export default function FirewallCard({ vmid, canManage, publicUrls = [], onChang
             {rules.length === 0 ? (
               <p className={styles.mutedText}>{t("FirewallCard.noRules")}</p>
             ) : (
-              <div className={styles.tableScroll}>
+              <div ref={fit.ref} className={styles.tableFit}>
                 <DataTable
                   table={ruleTable}
+                  fit={fit}
                   className={styles.table}
+                  cardDetails={ruleCardDetails(t)}
                   renderRow={(row) => (
                     <RuleRow
                       key={row.id}
