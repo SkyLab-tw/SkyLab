@@ -710,11 +710,11 @@ strong.reviewStatValue { font-size: $font-size-14; }
   overflow: hidden;
 }
 
+/* 這張表不橫捲：欄寬固定（table-layout: fixed），寬度跟著容器縮；容器窄於 700px 改成卡片
+   （見檔尾的 @container judge-rubric）。外框不設 overflow，黏性表頭才黏得住上一層的捲動容器 */
 .rubricTableWrap {
   min-width: 0;
   max-width: 100%;
-  overflow-x: auto;
-  margin: 0 (-$spacing-24) (-$spacing-24);
 }
 
 .rubricTable {
@@ -2168,18 +2168,13 @@ strong.reviewStatValue { font-size: $font-size-14; }
   padding: $spacing-8 0 $spacing-24;
 }
 
-/* 表格貼齊工作區左右邊緣（工作區本身沒有內距），表格外框不用負邊距——
-   負邊距放在會捲動的容器裡，多出來的寬度會變成一條橫向捲軸 */
+/* 表格貼齊工作區左右邊緣（工作區本身沒有內距） */
 .checkRubricBody {
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
 
   > .proposalPreview { margin: $spacing-16; }
-
-  .rubricTableWrap {
-    margin: 0;
-  }
 
   // 欄位標頭跟左右兩欄的標頭同高同底色；往下捲時標頭留在上面
   .rubricTable th {
@@ -2191,13 +2186,9 @@ strong.reviewStatValue { font-size: $font-size-14; }
     background: var(--judge-bar-bg);
   }
 
-  // 由這一層統一捲動：表格外框若自己也橫向捲動，會變成黏性標頭的捲動容器，標頭就黏不住
+  // 由這一層統一捲動（上下捲；表格本身不橫捲），黏性標頭黏在這一層
   @container judge-content (min-width: 780px) {
     overflow: auto;
-
-    .rubricTableWrap {
-      overflow: visible;
-    }
   }
 }
 
