@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
 import styles from "./QuotasSection.module.scss";
@@ -6,6 +6,8 @@ import MIcon from "../../../components/MIcon";
 import Modal from "../../../components/Modal/Modal";
 import DataTable, { DataTableCells } from "../../../components/DataTable/DataTable";
 import { baseFeatures } from "../../../components/DataTable/features";
+import { useTableFitContext } from "../../../components/DataTable/TableFitContext";
+import useTableFit from "../../../hooks/useTableFit";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../components/EmptyState/EmptyState";
 import { QuotasService } from "../../../services/quotas";
@@ -277,6 +279,52 @@ function LimitCell({ value }) {
   return fmtLimit(value, t);
 }
 
+/* ── 窄版收欄（useTableFit，樣式規範表格規則二、四） ──
+   表格區不夠寬時依序收磁碟、記憶體、台數、CPU，收起的上限改畫在對象底下一行；對象與操作永遠在。
+   欄寬只寫在這裡：對象放得下 student01@campus.edu.tw 這類信箱，更長的換行；數字欄放得下表頭
+   （英文「Memory (MB)」「Instances」）與「無限制」；操作欄放兩顆 32px 圖示鈕加左右內距（16＋24）。
+   全部 764px：1366 筆電不用收；1440 開著 AI 助手（約 550px）收掉磁碟、記憶體剩 532px；
+   再窄收到底仍放不下才橫捲並固定對象欄 */
+const QUOTA_FIT_COLUMNS = Object.freeze([
+  { id: "user_email", width: 220 },
+  { id: "max_cpu_cores", width: 96, fold: 4 },
+  { id: "max_memory_mb", width: 120, fold: 2 },
+  { id: "max_disk_gb", width: 112, fold: 1 },
+  { id: "max_instances", width: 104, fold: 3 },
+  { id: "actions", width: 112 },
+]);
+
+/* 收起時畫在對象底下的上限，照欄位順序；標題跟表頭同一個字 */
+const LIMIT_FOLDS = Object.freeze([
+  { id: "max_cpu_cores", title: () => "CPU" },
+  { id: "max_memory_mb", title: (t) => t("QuotasTab.fieldMemoryMb") },
+  { id: "max_disk_gb", title: (t) => t("QuotasTab.fieldDiskGb") },
+  { id: "max_instances", title: (t) => t("QuotasTab.colInstanceCount") },
+]);
+
+/* 對象欄：信箱，接著是窄版收起的上限（「記憶體 (MB) 32768 · 磁碟 (GB) 200」） */
+function TargetCell({ quota }) {
+  const { t } = useTranslation("system");
+  const fit = useTableFitContext();
+  const folded = LIMIT_FOLDS.filter(({ id }) => fit.isFolded(id));
+  return (
+    <>
+      {quota.user_email ?? "—"}
+      {folded.length > 0 && (
+        <span className={styles.foldedLine}>
+          {/* 每段「欄名 值」不從中間斷開，放不下時整段換行；「·」黏在前一段尾巴，不會落到行首 */}
+          {folded.map(({ id, title }, index) => (
+            <Fragment key={id}>
+              {index > 0 && " · "}
+              <span className={styles.foldedChunk}>{`${title(t)} ${fmtLimit(quota[id], t)}`}</span>
+            </Fragment>
+          ))}
+        </span>
+      )}
+    </>
+  );
+}
+
 /** 編輯／刪除；處理函式在點擊當下才從 table meta 取，拿到的一定是區段最新的那一份 */
 function QuotaRowActions({ quota, deleting, table }) {
   const { t } = useTranslation("system");
@@ -307,32 +355,33 @@ function QuotaRowActions({ quota, deleting, table }) {
 
 const columnHelper = createColumnHelper();
 
-/* 欄位定義放模組層級：FlexRender 把函式型的 header／cell 當元件掛載，render 裡新建會整格重新掛載 */
+/* 欄位定義放模組層級：FlexRender 把函式型的 header／cell 當元件掛載，render 裡新建會整格重新掛載；
+   欄寬與收合順序在 QUOTA_FIT_COLUMNS（id 要對得上） */
 const quotaColumns = columnHelper.columns([
   columnHelper.accessor("user_email", {
     header: () => <ColTitle name="colTarget" />,
-    cell: ({ row }) => row.original.user_email ?? "—",
-    meta: { thClassName: styles.colTarget },
+    cell: ({ row }) => <TargetCell quota={row.original} />,
+    meta: { tdClassName: styles.targetCell },
   }),
   columnHelper.accessor("max_cpu_cores", {
     header: "CPU",
     cell: ({ row }) => <LimitCell value={row.original.max_cpu_cores} />,
-    meta: { thClassName: styles.num, tdClassName: styles.num },
+    meta: { tdClassName: styles.numCell },
   }),
   columnHelper.accessor("max_memory_mb", {
     header: () => <ColTitle name="fieldMemoryMb" />,
     cell: ({ row }) => <LimitCell value={row.original.max_memory_mb} />,
-    meta: { thClassName: styles.num, tdClassName: styles.num },
+    meta: { tdClassName: styles.numCell },
   }),
   columnHelper.accessor("max_disk_gb", {
     header: () => <ColTitle name="fieldDiskGb" />,
     cell: ({ row }) => <LimitCell value={row.original.max_disk_gb} />,
-    meta: { thClassName: styles.num, tdClassName: styles.num },
+    meta: { tdClassName: styles.numCell },
   }),
   columnHelper.accessor("max_instances", {
     header: () => <ColTitle name="colInstanceCount" />,
     cell: ({ row }) => <LimitCell value={row.original.max_instances} />,
-    meta: { thClassName: styles.num, tdClassName: styles.num },
+    meta: { tdClassName: styles.numCell },
   }),
   columnHelper.display({
     id: "actions",
@@ -414,6 +463,7 @@ export default function QuotasSection({ onDirtyChange }) {
     getRowId: (q) => String(q.id),
     meta: { onEdit: (quota) => setDialog({ mode: "edit", quota }), onDelete: handleDelete },
   });
+  const fit = useTableFit(QUOTA_FIT_COLUMNS);
 
   return (
     <div className={styles.stack}>
@@ -445,10 +495,11 @@ export default function QuotasSection({ onDirtyChange }) {
           <EmptyState icon="data_usage" title={t("QuotasTab.emptyNoOverrides")}
             action={<button type="button" className={styles.btnPrimary} onClick={() => setDialog({ mode: "create" })}><MIcon name="add" size={16} />{t("QuotasTab.addQuota")}</button>} />
         ) : (
-          <div className={styles.tableScroll}>
+          <div ref={fit.ref} className={styles.tableScroll}>
             <DataTable
               table={table}
-              className={styles.table}
+              fit={fit}
+              className={styles.fitTable}
               renderRow={(row) => (
                 <tr key={row.id}>
                   <DataTableCells row={row} rowState={{ deleting: deleting === row.original.id }} />

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import QuotasSection from "./QuotasSection";
 import { withQueryClient } from "../../../queries/testing";
 
@@ -182,4 +182,77 @@ test("全域設定從沒載到就失敗：卡片裡顯示錯誤＋重試、不�
   await act(async () => retry.click());
   await flush();
   expect(host.querySelector("#global-max_cpu_cores").value).toBe("8");
+});
+
+describe("個別使用者覆寫表窄版收欄（樣式規範表格規則二、四）", () => {
+  /* happy-dom 沒有版面：表格區（.tableScroll）的寬度由測試指定 */
+  let tableWidth;
+  const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  beforeEach(() => {
+    tableWidth = 0;
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() { return String(this.className).includes("tableScroll") ? tableWidth : 0; },
+    });
+  });
+  afterEach(() => {
+    if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
+  });
+
+  const overrides = () => host.querySelector('[data-guide="governance-quota-overrides"]');
+  const headers = () => [...overrides().querySelectorAll("thead th")].map((th) => th.textContent);
+  const targetCell = () => overrides().querySelector("tbody td");
+  /* 收起的上限每段「欄名 值」各自一個不斷行的 span，段與段之間的「 · 」在 span 外 */
+  const foldedChunks = () => [...targetCell().querySelectorAll('[class*="foldedChunk"]')].map((el) => el.textContent);
+  const foldedLine = () => targetCell().querySelector('[class*="foldedLine"]')?.textContent;
+
+  async function renderAt(width) {
+    tableWidth = width;
+    await act(async () => root.render(withQueryClient(<QuotasSection />)));
+    await flush();
+  }
+
+  test("筆電寬度每欄都在，對象底下沒有收起的上限", async () => {
+    await renderAt(900);
+    expect(headers()).toEqual([
+      "QuotasTab.colTarget",
+      "CPU",
+      "QuotasTab.fieldMemoryMb",
+      "QuotasTab.fieldDiskGb",
+      "QuotasTab.colInstanceCount",
+      "QuotasTab.colActions",
+    ]);
+    expect(targetCell().textContent).toBe("a@example.edu");
+    expect(foldedLine()).toBeUndefined();
+    expect(overrides().querySelector("table").getAttribute("data-overflow")).toBeNull();
+  });
+
+  test("開著 AI 助手（約 550px）先收磁碟、記憶體，改畫在對象底下，不橫捲", async () => {
+    await renderAt(550);
+    expect(headers()).toEqual([
+      "QuotasTab.colTarget",
+      "CPU",
+      "QuotasTab.colInstanceCount",
+      "QuotasTab.colActions",
+    ]);
+    expect(foldedChunks()).toEqual(["QuotasTab.fieldMemoryMb 16384", "QuotasTab.fieldDiskGb 100"]);
+    /* 「·」前面是不斷行空白，黏在前一段尾巴 */
+    expect(foldedLine()).toBe("QuotasTab.fieldMemoryMb 16384 · QuotasTab.fieldDiskGb 100");
+    expect(overrides().querySelector("table").getAttribute("data-overflow")).toBeNull();
+  });
+
+  test("再窄四個上限都收進對象底下，照欄位順序；0 顯示無限制", async () => {
+    mocks.list.mockResolvedValue([
+      { id: "q1", user_id: "u1", user_email: "a@example.edu", ...GLOBAL, max_disk_gb: 0 },
+    ]);
+    await renderAt(340);
+    expect(headers()).toEqual(["QuotasTab.colTarget", "QuotasTab.colActions"]);
+    expect(foldedChunks()).toEqual([
+      "CPU 8",
+      "QuotasTab.fieldMemoryMb 16384",
+      "QuotasTab.fieldDiskGb QuotasTab.unlimited",
+      "QuotasTab.colInstanceCount 5",
+    ]);
+    expect(overrides().querySelector("table").getAttribute("data-overflow")).toBeNull();
+  });
 });
