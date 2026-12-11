@@ -6,6 +6,8 @@ import styles from "./ResourceDetailPage.module.scss";
 import MIcon from "../../../../components/MIcon";
 import DataTable, { DataTableCells } from "../../../../components/DataTable/DataTable";
 import { baseFeatures } from "../../../../components/DataTable/features";
+import { useTableFitContext } from "../../../../components/DataTable/TableFitContext";
+import useTableFit from "../../../../hooks/useTableFit";
 import Modal from "../../../../components/Modal/Modal";
 import LoadingState from "../../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../../components/EmptyState/EmptyState";
@@ -18,6 +20,7 @@ import { formatDateTime } from "../../../../utils/formatDate";
 import { useAuth } from "../../../../contexts/AuthContext";
 import { isAdminUser } from "../../../../utils/roles";
 import { useQueryErrorEffect, useSnapshotsQuery } from "../../../../queries/resourceDetail";
+import { SNAPSHOT_FIT_COLUMNS } from "./tableFit";
 
 const INIT_SNAPSHOT_NAME = "skylab-init";
 /* 反挖礦自動建立的存證快照（後端 MINING_SNAPSHOT_PREFIX）：只有管理員能刪，不佔快照配額 */
@@ -32,10 +35,13 @@ function SnapshotHeader({ column }) {
   return t(column.columnDef.meta.labelKey);
 }
 
+/* 名稱欄：名稱與徽章，接著是窄版收起的建立時間、描述（各一行）；卡片上也是這三行 */
 function SnapshotNameCell({ row }) {
   const { t } = useTranslation("personal");
-  const { name } = row.original;
+  const fit = useTableFitContext();
+  const { name, snaptime, description } = row.original;
   return (
+    <>
     <span className={styles.snapName}>
       {name}
       {name === INIT_SNAPSHOT_NAME && (
@@ -54,6 +60,13 @@ function SnapshotNameCell({ row }) {
         </span>
       )}
     </span>
+    {fit.isFolded("snaptime") && snaptime ? (
+      <span className={styles.foldedLine}>{formatDateTime(snaptime * 1000)}</span>
+    ) : null}
+    {fit.isFolded("description") && description ? (
+      <span className={styles.foldedLine}>{description}</span>
+    ) : null}
+    </>
   );
 }
 
@@ -165,6 +178,7 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
     data: snapshots ?? EMPTY,
     getRowId: getSnapshotId,
   });
+  const fit = useTableFit(SNAPSHOT_FIT_COLUMNS);
 
   const hasInitSnapshot = (snapshots ?? []).some((s) => s.name === INIT_SNAPSHOT_NAME);
 
@@ -284,9 +298,10 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
           <EmptyState icon="photo_camera" title={t("SnapshotsTab.emptyTitle")}
             action={<button type="button" className={styles.btnPrimary} onClick={() => { setNameInvalid(false); setCreateOpen(true); }}><MIcon name="add" size={14} />{t("SnapshotsTab.createSnapshot")}</button>} />
         ) : (
-          <div className={styles.tableScroll}>
+          <div ref={fit.ref} className={styles.tableFit}>
           <DataTable
             table={snapshotTable}
+            fit={fit}
             className={styles.table}
             renderRow={(row) => (
               <SnapshotRow

@@ -6,6 +6,8 @@ import styles from "./ResourceDetailPage.module.scss";
 import MIcon from "../../../../components/MIcon";
 import DataTable, { DataTableCells } from "../../../../components/DataTable/DataTable";
 import { baseFeatures } from "../../../../components/DataTable/features";
+import { useTableFitContext } from "../../../../components/DataTable/TableFitContext";
+import useTableFit from "../../../../hooks/useTableFit";
 import Modal from "../../../../components/Modal/Modal";
 import LoadingState from "../../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../../components/EmptyState/EmptyState";
@@ -17,6 +19,7 @@ import { useJobs } from "../../../../components/Jobs/JobsProvider";
 import { formatDateTime } from "../../../../utils/formatDate";
 import { findActiveBackupJob, formatBackupSize } from "./backupFormat";
 import { useBackupsQuery, useQueryErrorEffect } from "../../../../queries/resourceDetail";
+import { BACKUP_FIT_COLUMNS } from "./tableFit";
 
 /* 入列後到任務出現在「執行中任務」之間的空窗：超過這段時間還沒看到任務，就當它已經跑完 */
 const QUEUED_FALLBACK_MS = 20000;
@@ -27,6 +30,21 @@ const EMPTY = Object.freeze([]);
 function BackupHeader({ column }) {
   const { t } = useTranslation("personal");
   return t(column.columnDef.meta.labelKey);
+}
+
+/* 建立時間欄：時間，接著是窄版收起的大小、描述（各一行）；卡片上也是這三行 */
+function BackupCreatedCell({ row }) {
+  const fit = useTableFitContext();
+  const { created_at: createdAt, size, description } = row.original;
+  return (
+    <>
+      <span className={styles.rowTitle}>{createdAt ? formatDateTime(createdAt * 1000) : "—"}</span>
+      {fit.isFolded("size") && <span className={styles.foldedLine}>{formatBackupSize(size)}</span>}
+      {fit.isFolded("description") && description ? (
+        <span className={styles.foldedLine}>{description}</span>
+      ) : null}
+    </>
+  );
 }
 
 /* 操作鈕的鎖定狀態與處理函式是分頁層級的，經 BackupRow 的 rowState 傳進來 */
@@ -51,8 +69,8 @@ const columnHelper = createColumnHelper();
 const BACKUP_COLUMNS = columnHelper.columns([
   columnHelper.accessor("created_at", {
     header: BackupHeader,
-    cell: (info) => (info.getValue() ? formatDateTime(info.getValue() * 1000) : "—"),
-    meta: { labelKey: "BackupsTab.colCreatedAt", thClassName: styles.th, tdClassName: `${styles.td} ${styles.nowrapCell}` },
+    cell: BackupCreatedCell,
+    meta: { labelKey: "BackupsTab.colCreatedAt", thClassName: styles.th, tdClassName: styles.td },
   }),
   columnHelper.accessor("description", {
     header: BackupHeader,
@@ -124,6 +142,7 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
     data: backups ?? EMPTY,
     getRowId: getBackupId,
   });
+  const fit = useTableFit(BACKUP_FIT_COLUMNS);
 
   /* 這台機器的備份／還原任務跑完（從執行中清單消失）就重抓清單 */
   const taskActive = Boolean(findActiveBackupJob(jobs, vmid));
@@ -259,9 +278,10 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
             }
           />
         ) : (
-          <div className={styles.tableScroll}>
+          <div ref={fit.ref} className={styles.tableFit}>
             <DataTable
               table={backupTable}
+              fit={fit}
               className={styles.table}
               renderRow={(row) => (
                 <BackupRow

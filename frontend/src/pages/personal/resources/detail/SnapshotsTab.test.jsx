@@ -141,3 +141,56 @@ describe("SnapshotsTab 挖礦存證快照", () => {
     expect(buttonsByText(row, "SnapshotsTab.delete")).toHaveLength(1);
   });
 });
+
+describe("窄版收欄與卡片（樣式規範表格規則四）", () => {
+  /* happy-dom 沒有版面：表格區（.tableFit）的寬度由測試指定 */
+  let tableWidth;
+  const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  beforeEach(() => {
+    tableWidth = 0;
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() { return String(this.className).includes("tableFit") ? tableWidth : 0; },
+    });
+  });
+  afterEach(() => {
+    if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
+  });
+
+  const headers = () => [...host.querySelectorAll("thead th")].map((th) => th.textContent);
+  const foldedLines = (row) => [...row.cells[0].querySelectorAll('[class*="foldedLine"]')].map((el) => el.textContent);
+
+  test("筆電寬度四欄都在；開著 AI 助手時描述與建立時間收到名稱底下，不橫捲", async () => {
+    tableWidth = 900;
+    await renderTab();
+    expect(headers()).toEqual([
+      "SnapshotsTab.colName", "SnapshotsTab.colDesc", "SnapshotsTab.colCreatedAt", "SnapshotsTab.colActions",
+    ]);
+    expect(foldedLines(rowFor("before-upgrade"))).toEqual([]);
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    tableWidth = 552;
+    await renderTab();
+    expect(headers()).toEqual(["SnapshotsTab.colName", "SnapshotsTab.colActions"]);
+    expect(host.querySelector("table").dataset.layout).toBeUndefined();
+    /* 先時間、再描述；沒寫描述的快照只有時間一行 */
+    expect(foldedLines(rowFor("before-upgrade"))).toHaveLength(2);
+    expect(foldedLines(rowFor("before-upgrade"))[1]).toBe("升級前");
+    expect(foldedLines(rowFor("skylab-init"))).toHaveLength(1);
+  });
+
+  test("手機寬度改成卡片：名稱、建立時間、描述，還原與刪除照樣在卡片上", async () => {
+    tableWidth = 310;
+    await renderTab();
+    expect(host.querySelector("table").dataset.layout).toBe("cards");
+    const row = rowFor("before-upgrade");
+    expect(row.cells).toHaveLength(2);
+    expect(foldedLines(row)[1]).toBe("升級前");
+    const actions = row.querySelector('td[data-align="end"]');
+    expect(buttonsByText(actions, "SnapshotsTab.restore")).toHaveLength(1);
+    expect(buttonsByText(actions, "SnapshotsTab.delete")).toHaveLength(1);
+    /* 卡片上已經寫完全部資訊，不需要開合鈕 */
+    expect(row.querySelector('[data-card-part="toggle"]')).toBeNull();
+  });
+});
