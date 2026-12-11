@@ -93,7 +93,10 @@ function ColTitle({ name }) {
    欄寬只寫在這裡：完整時間（英文 11/17/2026, 14:30:15）要 170px；操作徽章 200px 放得下約 23 字元的代碼
    （更長的 vm_request_submit_auto_approved 在徽章內截斷，title 看全文）；內容兩行截斷，滑過看全文。
    全部欄 980px，1440 筆電（約 1003px）不用收；1366 筆電（約 929px）收掉 VMID 剩 900px；
-   1100 寬視窗（約 678px）與 1440 開著 AI 助手（約 567px）再收 IP、操作剩 560px；手機（約 448px）收掉使用者剩 370px */
+   1100 寬視窗（約 678px）與 1440 開著 AI 助手（約 567px）再收 IP、操作剩 560px；表格區 400px 收掉使用者剩 370px。
+   手機（約 325～380px）放不下就改成卡片：整張卡片寬的時間欄，第一行時間＋操作徽章（放不下時徽章換到下一行，
+   不擠進時間），底下使用者一行、內容兩行；內容欄在卡片上不畫（空格由 table-cards 藏起來，時間欄才拿得到整行寬）。
+   使用者 email、VMID、IP 點卡片展開（AUDIT_CARD_DETAILS），展開時內容也不再截兩行 */
 const AUDIT_FIT_COLUMNS = Object.freeze([
   { id: "created_at", width: 170 },
   { id: "user", width: 190, fold: 4 },
@@ -103,11 +106,20 @@ const AUDIT_FIT_COLUMNS = Object.freeze([
   { id: "ip_address", width: 140, fold: 2 },
 ]);
 
+/* 卡片點開後列出的欄（稽核沒有詳情頁，原地展開） */
+const AUDIT_CARD_DETAILS = Object.freeze(["user", "vmid", "ip_address"]);
+
+/* 卡片上的使用者一行：有姓名寫姓名、沒有就寫 email，都沒有是系統 */
+function userLabel(log, t) {
+  return log.user_full_name ?? log.user_email ?? t("AuditPage.systemUser");
+}
+
 function ActionBadge({ action }) {
   return <span className={styles.actionBadge} title={action}>{action}</span>;
 }
 
-/* 使用者欄：姓名＋email，收起的 IP 接在底下（IP 本身看得出是什麼，不加欄名） */
+/* 使用者欄：姓名＋email，收起的 IP 接在底下（IP 本身看得出是什麼，不加欄名）；
+   卡片展開區另有 IP 一行，這裡不重複 */
 function UserCell({ log }) {
   const { t } = useTranslation("system");
   const fit = useTableFitContext();
@@ -115,9 +127,28 @@ function UserCell({ log }) {
     <div className={styles.cellStack}>
       <span className={styles.userName}>{log.user_full_name ?? (log.user_email ? "—" : t("AuditPage.systemUser"))}</span>
       <span className={styles.subLine} title={log.user_email ?? undefined}>{log.user_email ?? ""}</span>
-      {fit.isFolded("ip_address") && log.ip_address && <span className={styles.subLine}>{log.ip_address}</span>}
+      {fit.isFolded("ip_address") && !fit.cards && log.ip_address && <span className={styles.subLine}>{log.ip_address}</span>}
     </div>
   );
+}
+
+/* 時間欄（第一欄）：卡片模式是卡片標題（時間＋操作徽章），底下接使用者一行與內容 */
+function TimeCell({ log }) {
+  const { t } = useTranslation("system");
+  const fit = useTableFitContext();
+  if (fit.cards) {
+    return (
+      <div className={styles.cellStack}>
+        <div className={styles.cardHead}>
+          <span className={styles.cardTitle}>{formatDateTime(log.created_at)}</span>
+          <ActionBadge action={log.action} />
+        </div>
+        <span className={styles.subLine}>{userLabel(log, t)}</span>
+        {log.details && <span className={styles.detailsText}>{log.details}</span>}
+      </div>
+    );
+  }
+  return <>{formatDateTime(log.created_at)}<FoldedUserLines log={log} /></>;
 }
 
 /* 收起的使用者（連同已收起的 IP）接在時間底下：只寫有的值，沒有姓名就不放「—」 */
@@ -135,9 +166,11 @@ function FoldedUserLines({ log }) {
   );
 }
 
-/* 內容欄：收起的操作徽章在上方、VMID 在下方（光看數字看不出是什麼，加欄名） */
+/* 內容欄：收起的操作徽章在上方、VMID 在下方（光看數字看不出是什麼，加欄名）。
+   卡片模式不畫（操作徽章與內容都在時間欄）：空格藏起來，時間欄佔滿卡片寬 */
 function DetailsCell({ log }) {
   const fit = useTableFitContext();
+  if (fit.cards) return null;
   return (
     <div className={styles.cellStack}>
       {fit.isFolded("action") && <ActionBadge action={log.action} />}
@@ -154,7 +187,7 @@ const columnHelper = createColumnHelper();
 const auditColumns = columnHelper.columns([
   columnHelper.accessor("created_at", {
     header: () => <ColTitle name="colTime" />,
-    cell: ({ row }) => <>{formatDateTime(row.original.created_at)}<FoldedUserLines log={row.original} /></>,
+    cell: ({ row }) => <TimeCell log={row.original} />,
     meta: { thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdNowrap}` },
   }),
   columnHelper.display({
@@ -423,7 +456,13 @@ export default function AuditPage() {
         ) : (
           <>
             <div ref={fit.ref} className={styles.tableWrap} data-guide="audit-table">
-              <DataTable table={table} className={styles.table} fit={fit} rowClassName={() => styles.tr} />
+              <DataTable
+                table={table}
+                className={styles.table}
+                fit={fit}
+                cardDetails={AUDIT_CARD_DETAILS}
+                rowClassName={() => styles.tr}
+              />
             </div>
 
             <Pagination

@@ -90,7 +90,9 @@ function ColTitle({ name }) {
    欄寬只寫在這裡：IP 欄放得下圖示＋「192.168.100.254」（Mac 的等寬字較寬，約 200px）；
    用途欄放得下英文最長的「Quick practice reserved」徽章（約 195px）；分配時間（英文 11/17/2026, 14:30:15）不換行要 180px。
    全部欄 860px：1366、1440 筆電（約 929～1018px）不用收；1100 寬視窗（約 678px）收掉備註剩 660px；
-   1440 開著 AI 助手（約 567px）再收分配時間剩 480px；手機（約 448px）連 VMID 也收，只剩 IP、用途 400px */
+   1440 開著 AI 助手（約 567px）再收分配時間剩 480px；表格區 448px 連 VMID 也收，只剩 IP、用途 400px。
+   手機（約 325～380px）放不下就改成卡片：IP＋用途徽章、有 VMID 時一行「VMID 101」（這個 IP 給誰用）；
+   分配時間與備註點卡片展開（ALLOCATION_CARD_DETAILS） */
 const ALLOCATION_FIT_COLUMNS = Object.freeze([
   { id: "ip_address", width: 200 },
   { id: "purpose", width: 200 },
@@ -99,18 +101,24 @@ const ALLOCATION_FIT_COLUMNS = Object.freeze([
   { id: "description", width: 200, fold: 1 },
 ]);
 
+/* 卡片點開後列出的欄（IP 配發沒有詳情頁，原地展開） */
+const ALLOCATION_CARD_DETAILS = Object.freeze(["allocated_at", "description"]);
+
 /* IP 欄：IP 單行（不從中間折開，title 看全文），收起的 VMID、備註依序接在底下，都是單行截斷。
-   兩欄都收起時，備註已經寫了「VMID 101」（系統配發的備註就是這樣寫）就不再另起一行重複 */
+   兩欄都收起時，備註已經寫了「VMID 101」（系統配發的備註就是這樣寫）就不再另起一行重複。
+   卡片只留 IP 與 VMID（圖示也拿掉，手機上讓 IP 寬一點），備註點卡片展開看 */
 function AddressCell({ allocation }) {
   const fit = useTableFitContext();
   const { ip_address: ip, vmid, description } = allocation;
-  const foldedDescription = fit.isFolded("description") ? description : null;
+  const foldedDescription = fit.isFolded("description") && !fit.cards ? description : null;
   const foldedVmid = fit.isFolded("vmid") && vmid != null && !foldedDescription?.includes(`VMID ${vmid}`);
   return (
     <div className={styles.nameCell}>
-      <div className={styles.nameIcon}>
-        <MIcon name="device_hub" size={18} />
-      </div>
+      {!fit.cards && (
+        <div className={styles.nameIcon}>
+          <MIcon name="device_hub" size={18} />
+        </div>
+      )}
       <div className={styles.nameText}>
         <div className={styles.namePrimary} title={ip}>{ip}</div>
         {foldedVmid && <div className={styles.nameSub}>VMID {vmid}</div>}
@@ -120,11 +128,13 @@ function AddressCell({ allocation }) {
   );
 }
 
-/* 用途欄：收起的分配時間接在徽章底下，只寫日期（光看日期看不出是什麼，加欄名），完整時間在 title */
+/* 用途欄：收起的分配時間接在徽章底下，只寫日期（光看日期看不出是什麼，加欄名），完整時間在 title。
+   卡片只畫徽章，分配時間在展開區 */
 function PurposeCell({ allocation }) {
   const { t } = useTranslation("system");
   const fit = useTableFitContext();
   const allocatedAt = allocation.allocated_at;
+  if (fit.cards) return <PurposeBadge purpose={allocation.purpose} />;
   return (
     <>
       <PurposeBadge purpose={allocation.purpose} />
@@ -430,6 +440,7 @@ export default function IpManagementPage() {
             <DataTable
               table={table}
               fit={fit}
+              cardDetails={ALLOCATION_CARD_DETAILS}
               className={styles.table}
               rowClassName={allocationRowClassName}
             />

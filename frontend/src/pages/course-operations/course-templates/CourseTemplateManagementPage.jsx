@@ -59,7 +59,8 @@ function ColumnTitle({ index }) {
    操作欄是兩顆 32px 圖示鈕。
    全部欄 1124px：1366、1440 筆電（約 929～1018px）收掉版本、資源合計剩 859px；
    1100 寬視窗（約 678px）再收機器數、使用班級剩 564px，1440 開著 AI 助手（約 567px）也還看得到提供方式；
-   手機（約 448px）連提供方式也收，只剩名稱、狀態、操作 424px */
+   連提供方式也收只剩名稱、狀態、操作 424px，手機（約 325～380px）還是放不下就改成卡片：
+   名稱＋版本、狀態徽章、操作鈕；其餘內容點卡片進編輯頁看（跟點整列一樣），卡片上不再列 */
 const ENV_FIT_COLUMNS = Object.freeze([
   { id: "name", width: 190 },
   { id: "machines", width: 170, fold: 3 },
@@ -74,11 +75,12 @@ const ENV_FIT_COLUMNS = Object.freeze([
 const usageLabelKey = (usageScope) => USAGE_LABEL_KEYS[usageScope] ?? USAGE_LABEL_KEYS.course;
 
 /* 名稱欄：收起的機器數、資源合計、版本依欄位順序接在名稱下一行；
-   每一項不從中間折開（「2 台／每位學生」「4 CPU · 8 GB RAM」），放不下時只在項目之間換行 */
+   每一項不從中間折開（「2 台／每位學生」「4 CPU · 8 GB RAM」），放不下時只在項目之間換行。
+   卡片只留版本（認得出是第幾版），機器數與資源合計點進編輯頁看 */
 function NameCell({ template }) {
   const { t } = useTranslation("teaching");
   const fit = useTableFitContext();
-  const folded = [
+  const folded = fit.cards ? [`v${template.version}`] : [
     fit.isFolded("machines") && t("CourseTemplateManagementPage.machinesPerStudentUnit", { count: template.nodes.length }),
     fit.isFolded("resources") && t("CourseTemplateManagementPage.resourceSummary", environmentSpecs(template.nodes)),
     fit.isFolded("version") && `v${template.version}`,
@@ -115,15 +117,15 @@ function ClassesCell({ count }) {
 }
 
 /* 狀態欄：收起的提供方式、使用班級依序接在徽章底下，一項一行
-   （英文「Course + quick practice」在窄欄裡自己換行，不跟班級數擠在同一行） */
+   （英文「Course + quick practice」在窄欄裡自己換行，不跟班級數擠在同一行）；卡片只畫徽章 */
 function StatusCell({ template }) {
   const { t } = useTranslation("teaching");
   const fit = useTableFitContext();
   const { status } = template;
   return <>
     <span className={`${styles.statusBadge} ${styles[`status_${status}`]}`}>{t(STATUS_LABEL_KEYS[status])}</span>
-    {fit.isFolded("usageScope") && <small>{t(usageLabelKey(template.usageScope))}</small>}
-    {fit.isFolded("classes") && <small>{t("CourseTemplateManagementPage.classesCount", { count: template.classes })}</small>}
+    {fit.isFolded("usageScope") && !fit.cards && <small>{t(usageLabelKey(template.usageScope))}</small>}
+    {fit.isFolded("classes") && !fit.cards && <small>{t("CourseTemplateManagementPage.classesCount", { count: template.classes })}</small>}
   </>;
 }
 

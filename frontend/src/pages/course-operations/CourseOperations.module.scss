@@ -2772,7 +2772,7 @@ button.heatAttentionChip {
 }
 
 /* 整列點下去開啟編輯頁：游標與 hover 用 table-tr-clickable，
-   hover 底色經 table-row-bg 設在列上，窄版橫捲時固定的名稱欄跟同一列同色 */
+   hover 底色經 table-row-bg 設在列上，收到底改成卡片時整張卡片也吃這個色 */
 .envTable tbody tr {
   @include table-tr;
   @include table-tr-clickable;

@@ -109,7 +109,9 @@ function KindCell({ kind }) {
    欄寬只寫在這裡：完整時間（英文 11/17/2026, 14:30:15）要 170px；類型欄要放得下日文的「バックアップから復元」；
    狀態欄 170px 是為了收進來的「Updated At 11/17, 14:30」一行放得下。
    全部欄 1320px；1366、1440 筆電（約 929～1018px）收掉類型、申請人剩 925px；1100 寬視窗（約 678px）再收兩個時間剩 585px；
-   1440 開著 AI 助手（約 567px）連進度也收，只剩任務、狀態 425px，手機（約 448px）也放得下 */
+   1440 開著 AI 助手（約 567px）連進度也收，只剩任務、狀態 425px。
+   手機（約 325～380px）放不下就改成卡片：任務名稱＋狀態徽章、一行「類型 · 更新時間」，進行中的另有進度條；
+   點卡片照樣開任務詳情（整列的 onClick），申請人、建立時間在詳情裡看 */
 const JOB_FIT_COLUMNS = Object.freeze([
   { id: "title", width: 255 },
   { id: "kind", width: 175, fold: 1 },
@@ -141,10 +143,24 @@ function FoldedOtherTime({ job, field }) {
   return fit.isFolded(other) ? <FoldedTimeLine job={job} field={other} /> : null;
 }
 
-/* 任務欄：標題＋任務 ID；收起的類型接在 ID 前面，收起的申請人是下一行（email 本身看得出是人，不加欄名） */
+/* 任務欄：標題＋任務 ID；收起的類型接在 ID 前面，收起的申請人是下一行（email 本身看得出是人，不加欄名）。
+   卡片只留名稱、「類型 · 更新時間」（任務 ID 在詳情裡看），進行中的任務多一條進度（進度才是這時候要看的） */
 function JobNameCell({ job }) {
   const KIND_LABELS = useKindLabels();
   const fit = useTableFitContext();
+  /* 卡片不畫圖示，不用 nameCell 的橫排：進度條跟著格子寬，每張卡片一樣長 */
+  if (fit.cards) {
+    return (
+      <div>
+        <div className={styles.namePrimary}>{job.title ?? job.id}</div>
+        <div className={styles.nameSub} title={formatDateTime(job.updated_at)}>
+          {KIND_LABELS[job.kind] ?? job.kind}
+          {job.updated_at && <> · {formatShortDateTime(job.updated_at)}</>}
+        </div>
+        {ACTIVE_STATUSES.has(job.status) && <Progress value={job.progress} className={styles.progressFolded} />}
+      </div>
+    );
+  }
   return (
     <div className={styles.nameCell}>
       <div className={styles.nameIcon}>
@@ -164,9 +180,10 @@ function JobNameCell({ job }) {
   );
 }
 
-/* 狀態欄：徽章底下依序接收起的進度、建立時間、更新時間 */
+/* 狀態欄：徽章底下依序接收起的進度、建立時間、更新時間；卡片只畫徽章 */
 function JobStatusCell({ job }) {
   const fit = useTableFitContext();
+  if (fit.cards) return <StatusBadge status={job.status} />;
   const timesFolded = fit.isFolded("created_at") && fit.isFolded("updated_at");
   return (
     <>

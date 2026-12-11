@@ -104,8 +104,9 @@
 
 /* 使用者下拉的選項是「姓名＋信箱」，220px 連一般長度的校園信箱都放不下；放寬到放得下，
    工具列本來就會換行（起訖日期整組換到下一行） */
+/* 手機 320 寬時工具列只有 272px：不超過工具列，選項太長照 .filterSelect 的省略號收尾 */
 .filterSelectWide {
-  max-width: 320px;
+  max-width: min(320px, 100%);
 }
 
 /* 起訖日期：欄位名稱常駐在框裡（iPad 上沒填的原生日期欄是一格空白，看不出是什麼），
@@ -233,5 +234,36 @@
   .cellStack > & {
     align-self: flex-start;
     margin-bottom: 2px;
+  }
+}
+
+/* ── 卡片模式（手機：收到底仍放不下，useTableFit cards）──
+   卡片的格線在 table-base 的 table-cards；這裡是這張表自己的部分：
+   時間欄佔滿卡片寬：時間＋操作徽章當標題、內容可以換行（時間欄在表格模式不換行） */
+.table[data-layout="cards"] {
+  .tdNowrap {
+    white-space: normal;
+  }
+
+  /* 時間＋操作徽章：放不下時徽章換到下一行，不疊在時間上 */
+  .cardHead {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px $spacing-8;
+    min-width: 0;
+  }
+
+  .cardTitle {
+    font-weight: $font-weight-500;
+    white-space: nowrap;
+  }
+
+  /* 點開卡片時內容不再截兩行：手機沒有滑過看全文（td 的 title）這回事 */
+  @include table-card-open {
+    .detailsText {
+      display: block;
+      overflow: visible;
+    }
   }
 }

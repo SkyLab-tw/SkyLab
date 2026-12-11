@@ -11,10 +11,15 @@
 
 /* 節點趨勢的時間範圍切換：只影響本卡展開列的趨勢圖，放在表格上方靠右 */
 /* ── 叢集用量卡片 ── */
+/* 手機單欄（同 AI 監控的指標卡）：兩欄時運行狀態卡最窄要 158px，320 寬放不下兩欄、會把整頁撐出橫捲 */
 .statRow {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr;
   gap: $spacing-16;
+
+  @include respond-to(sm) {
+    grid-template-columns: 1fr 1fr;
+  }
 
   @include respond-to(lg) {
     grid-template-columns: repeat(4, 1fr);
@@ -206,19 +211,32 @@
   padding: 0 $spacing-16 $spacing-16;
 }
 
+/* 說明和「確認」鈕一行放不下時，鈕換到下一行靠右；說明自己可以折行，不把鈕擠出卡片 */
 .alertRow {
   @include flex-between;
-  gap: $spacing-16;
+  flex-wrap: wrap;
+  gap: $spacing-8 $spacing-16;
   padding: $spacing-8 $spacing-16;
   border: 1px solid var(--color-border);
   border-radius: $radius-8;
+
+  > button {
+    flex-shrink: 0;
+    margin-left: auto;
+  }
 }
 
 .alertMain {
   display: flex;
+  flex: 1 1 200px;
+  min-width: 0;
   align-items: flex-start;
   gap: 12px;
   color: var(--color-danger);
+
+  > div {
+    min-width: 0;
+  }
 
   /* 圖示對齊第一行（alertHead）的垂直中線：head 行高約 23px、圖示 16px */
   > span:first-child {
@@ -281,11 +299,15 @@
 
 /* ── 表格 ── */
 /* 節點用量整卡收合：標題列即開關，收起時右側保留在線摘要 */
+/* 可開合的卡片標頭：左邊標題（＋狀態徽章或一行說明）、右邊摘要與箭頭。
+   窄版一行放不下時右邊那組換到下一行靠右；標題與徽章不折字（原本手機上「系統健康」「部分異常」被擠成一字一行），
+   標題底下的說明照樣可以折行 */
 .cardHeaderToggle {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: $spacing-16;
+  gap: $spacing-8 $spacing-16;
   width: 100%;
   padding: $spacing-16;
   border: 0;
@@ -298,17 +320,30 @@
   &:hover {
     background: var(--color-hover);
   }
+
+  /* 左邊那塊佔掉剩下的寬度，最窄縮到標題不折字的寬度（min-content），再窄右邊那組就換行 */
+  > :first-child {
+    flex: 1 1 0;
+    min-width: min-content;
+  }
+
+  .cardTitle {
+    white-space: nowrap;
+  }
 }
 
+/* 跟標題同一行時照自己的寬度、不折行（放不下就整組換到下一行）；
+   獨佔一行還比卡片寬（日文的「3 件のスケジュールタスクに異常があります」在 320 寬）才折字，不超出卡片 */
 .cardHeaderMeta {
   display: inline-flex;
   align-items: center;
   gap: $spacing-8;
-  flex-shrink: 0;
+  min-width: 0;
+  margin-left: auto;
   color: var(--color-text-secondary);
   font-size: $font-size-12;
   font-weight: $font-weight-500;
-  white-space: nowrap;
+  text-align: end;
 }
 
 /* 離線列的展開箭頭佔位（與 16px 的 MIcon 同寬），名稱欄才對得齊 */
@@ -317,9 +352,10 @@
   flex-shrink: 0;
 }
 
-/* 卡片內表格沒有 table-wrap，橫向卷動由 .tableScroll 提供（useTableFit 也量這一層） */
+/* 卡片內表格沒有 table-wrap，useTableFit 量這一層；表格貼齊卡片左右，改成卡片時四周留內距 */
 .tableScroll {
   overflow-x: auto;
+  @include table-nested-cards-inset;
 }
 
 /* 節點用量、挖礦事件、系統健康任務、Top 5 共用：欄寬、min-width 與窄版收欄由各表的
@@ -384,6 +420,52 @@
 .tdExpand {
   padding: $spacing-16;
   background: var(--color-surface);
+}
+
+/* ── 卡片模式（手機：收到底仍放不下，useTableFit cards）──
+   卡片的格線與白底細框在 table-base 的 table-cards（這幾張表嵌在監控卡片裡，沒有 table-wrap）；
+   這裡是幾張表自己的部分 */
+.table[data-layout="cards"] {
+  /* 卡片標題（Top 5 的名稱、節點名稱）：等寬字儲存格（VMID）裡也用一般字型 */
+  .cardRowTitle {
+    font-family: $font-family-base;
+    font-size: $font-size-14;
+    font-weight: $font-weight-500;
+    color: var(--color-text-primary);
+  }
+
+  /* 節點卡片展開區的趨勢圖：卡片窄，兩張圖上下排 */
+  .trendGrid {
+    grid-template-columns: 1fr;
+  }
+
+  /* 挖礦事件：VMID 是卡片標題，用一般字級（表格模式是 12px 等寬字） */
+  .vmLink {
+    font-size: $font-size-14;
+    font-weight: $font-weight-500;
+  }
+
+  /* 點開卡片時結案備註不再截兩行（已結案的事件沒有處置鈕，空的操作格由共用的 table-cards 藏起來） */
+  @include table-card-open {
+    .cardReviewNote {
+      display: block;
+      overflow: visible;
+    }
+  }
+}
+
+/* 挖礦事件卡片上的結案備註：平常最多兩行 */
+.cardReviewNote {
+  @include text-clamp(2);
+  margin-top: 4px;
+  font-family: $font-family-base;
+  font-size: $font-size-12;
+  overflow-wrap: anywhere;
+}
+
+/* 挖礦事件卡片的 ⋮（誤判解除收在這裡） */
+.menuBtn {
+  @include btn-icon-secondary;
 }
 
 .nodeCell {
@@ -458,6 +540,7 @@
   border-radius: $radius-pill;
   font-size: $font-size-12;
   font-weight: $font-weight-500;
+  white-space: nowrap;
 }
 
 .badge_success { background: color-mix(in srgb, var(--color-success) 12%, transparent); color: var(--color-success); }
@@ -596,7 +679,7 @@
   padding: 0 $spacing-16 $spacing-16;
 }
 
-/* 固定最小高度：沒有說明行的元件（例如 LLM）跟有延遲／說明的一樣高 */
+/* 固定最小高度：沒有說明行的元件（例如 LLM）跟有延遲／說明的一樣高；說明折行時這一格跟著長高 */
 .healthComponent {
   display: flex;
   align-items: center;
@@ -623,10 +706,12 @@
   @include text-truncate;
 }
 
+/* 延遲或出錯的說明：全文折行，不截斷（手機沒有滑過看全文，「連線逾時（10.20.0.5:8006，…」看不到後半）。
+   位址這類沒有空白的長字串也要能斷，才不會撐出格子 */
 .healthComponentMeta {
   font-size: $font-size-12;
   color: var(--color-text-muted);
-  @include text-truncate;
+  overflow-wrap: anywhere;
 }
 
 .healthNotice {
@@ -681,4 +766,20 @@
   font-size: $font-size-12;
   color: var(--color-danger);
   @include text-truncate;
+}
+
+/* 卡片展開區的最近錯誤：全文換行 */
+.healthErrorFull {
+  font-size: $font-size-12;
+  color: var(--color-danger);
+  overflow-wrap: anywhere;
+}
+
+/* 有問題的任務卡片上的最近錯誤：最多兩行 */
+.healthCardError {
+  @include text-clamp(2);
+  margin-top: 2px;
+  font-size: $font-size-12;
+  color: var(--color-danger);
+  overflow-wrap: anywhere;
 }

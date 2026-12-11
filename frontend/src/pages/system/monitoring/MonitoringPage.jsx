@@ -268,14 +268,19 @@ const columnHelper = createColumnHelper();
    兩張排行並排在半寬的卡片裡（卡片至少 440px 才並排，見 .topGrid），依序收起類型、節點，
    改寫在名稱底下一行小字；VMID、名稱、用量永遠在。全部欄 530px，卡片放得下就不收；
    1366／1440 並排時（卡片約 440～500px）收掉類型 450px、最窄再收節點 350px。
-   1440 開著 AI 助手（約 567px）、1100 寬視窗已改成上下排、一張佔滿寬，不用收；手機（448px）收掉類型與節點 */
+   1440 開著 AI 助手（約 567px）、1100 寬視窗已改成上下排、一張佔滿寬，不用收；手機（448px）收掉類型與節點。
+   手機（約 325～380px）放不下就改成卡片：名稱（標題）＋一行 VMID，用量在右上；節點、類型點卡片展開（TOP_VM_CARD_DETAILS）。
+   卡片依儲存格位置排（第一格標題、第二格右上），名稱欄在第二格會跑到右上，所以名稱欄卡片模式收起（cardFold）、
+   改畫在 VMID 格 */
 const TOP_VM_FIT_COLUMNS = Object.freeze([
   { id: "vmid", width: 80 },
-  { id: "name", width: 170 },
+  { id: "name", width: 170, cardFold: true },
   { id: "node", width: 100, fold: 2 },
   { id: "type", width: 80, fold: 1 },
   { id: "metric", width: 100 },
 ]);
+
+const TOP_VM_CARD_DETAILS = Object.freeze(["node", "type"]);
 
 /* 類型是分類、不是狀態：收進名稱底下時寫純文字，不做膠囊 */
 function vmTypeLabel(type) {
@@ -296,13 +301,25 @@ function TopVmNameCell({ vm }) {
   );
 }
 
+/* 表格只寫 VMID；卡片模式名稱欄收起，名稱當標題畫在這格、VMID 改成底下一行 */
+function TopVmIdCell({ vm }) {
+  const fit = useTableFitContext();
+  if (!fit.cards) return vm.vmid;
+  return (
+    <>
+      <span className={`${styles.truncateCell} ${styles.cardRowTitle}`} title={vm.name}>{vm.name}</span>
+      <FoldedLine label="VMID">{vm.vmid}</FoldedLine>
+    </>
+  );
+}
+
 /* 欄位定義放模組層級：FlexRender 把函式型的 header／cell 當元件掛載，render 裡新建會整格重新掛載。
    CPU 與記憶體兩張排行只差最後一欄，各建一份固定的欄位（最後一欄的 id 都叫 metric，共用同一份欄寬表） */
 function topVmColumns(metric) {
   return columnHelper.columns([
     columnHelper.accessor("vmid", {
       header: "VMID",
-      cell: ({ row }) => row.original.vmid,
+      cell: ({ row }) => <TopVmIdCell vm={row.original} />,
       meta: { thClassName: styles.th, tdClassName: `${styles.td} ${styles.monoCell}` },
     }),
     columnHelper.accessor("name", {
@@ -353,7 +370,13 @@ function TopVmTable({ title, entries, metric }) {
         <EmptyState icon="dns" title={t("MonitoringPage.emptyNoRunningResources")} />
       ) : (
         <div ref={fit.ref} className={styles.tableScroll}>
-        <DataTable table={table} className={styles.table} fit={fit} rowClassName={() => styles.tr} />
+        <DataTable
+          table={table}
+          className={styles.table}
+          fit={fit}
+          cardDetails={TOP_VM_CARD_DETAILS}
+          rowClassName={() => styles.tr}
+        />
         </div>
       )}
     </div>
@@ -367,7 +390,10 @@ function TopVmTable({ title, entries, metric }) {
    欄寬只寫在這裡：用量欄要放「45.2%　12.3 GB / 64.0 GB」一行。全部欄 1050px，
    1440（約 1003px）只收 VM／LXC 數，1366 筆電（約 929px）再收運行時間（840px）；
    1100 寬視窗（約 678px）收到磁碟、1440 開著 AI 助手（約 567px）收到記憶體（500px），
-   手機（448px）連 CPU 都收（350px），一律不用橫捲 */
+   手機（448px）連 CPU 都收（350px），一律不用橫捲。
+   手機（約 325～380px）放不下就改成卡片：節點名稱＋狀態徽章、一行「CPU · 記憶體」百分比；
+   點卡片展開 CPU、記憶體、磁碟（含用量條）、VM／LXC 數、運行時間，在線節點再加趨勢圖（nodeCardDetails）。
+   卡片模式不畫表格那種整列展開列：趨勢圖改放展開區最後（點開才抓） */
 const NODE_FIT_COLUMNS = Object.freeze([
   { id: "node", width: 200 },
   { id: "status", width: 150 },
@@ -378,8 +404,44 @@ const NODE_FIT_COLUMNS = Object.freeze([
   { id: "uptime", width: 120, fold: 2 },
 ]);
 
+function nodeCardDetails(t) {
+  return [
+    "cpu", "memory", "disk", "vm_count", "uptime",
+    {
+      id: "trends",
+      label: t("MonitoringPage.cardTrends"),
+      wide: true,
+      render: ({ row }) => (row.original.status === "online" ? <NodeTrends node={row.original.node} /> : null),
+    },
+  ];
+}
+
+/* 卡片：名稱（＋連線名稱）當標題，底下一行在線節點的 CPU、記憶體百分比；
+   展開箭頭與 dns 圖示不畫（卡片右上有自己的開合鈕） */
 function NodeNameCell({ node, online, expanded }) {
+  const { t } = useTranslation("system");
   const fit = useTableFitContext();
+  if (fit.cards) {
+    return (
+      <div className={styles.nodeText}>
+        <span className={styles.nodeNameLine}>
+          <strong className={styles.cardRowTitle} title={node.node}>{node.node}</strong>
+          {node.connection_name && (
+            <span className={styles.typeBadge}>{node.connection_name}</span>
+          )}
+        </span>
+        {online && (
+          <FoldedLine>
+            <span className={styles.foldedLabel}>CPU</span>
+            <UsagePct pct={nodeCpuPct(node)} />
+            {" · "}
+            <span className={styles.foldedLabel}>{t("MonitoringPage.memoryLabel")}</span>
+            <UsagePct pct={bytesPct(node.mem, node.maxmem)} />
+          </FoldedLine>
+        )}
+      </div>
+    );
+  }
   return (
     <div className={styles.nodeCell}>
       {/* 離線列沒有展開箭頭，補同寬佔位讓圖示與名稱跟其他列對齊 */}
@@ -410,27 +472,36 @@ function bytesPct(used, max) {
   return max > 0 ? (used / max) * 100 : 0;
 }
 
-/* 收進狀態欄的一項用量：只寫百分比，跟用量條一樣 ≥ 90% 標紅；已用／總量在 title */
+/* 收起的用量只寫百分比，跟用量條一樣 ≥ 90% 標紅 */
+function UsagePct({ pct }) {
+  return <span className={pct >= 90 ? styles.foldedDanger : undefined}>{pct.toFixed(1)}%</span>;
+}
+
+/* 收進狀態欄的一項用量；已用／總量在 title */
 function FoldedUsageLine({ label, pct, detail }) {
   return (
     <FoldedLine label={label} title={detail}>
-      <span className={pct >= 90 ? styles.foldedDanger : undefined}>{pct.toFixed(1)}%</span>
+      <UsagePct pct={pct} />
     </FoldedLine>
   );
 }
 
-/* 窄版收欄時狀態欄多畫：CPU、記憶體、磁碟用量（依欄位順序）、運行時間 */
+/* 窄版收欄時狀態欄多畫：CPU、記憶體、磁碟用量（依欄位順序）、運行時間；卡片只畫徽章 */
 function NodeStatusCell({ node }) {
   const { t } = useTranslation("system");
   const fit = useTableFitContext();
   const online = node.status === "online";
+  const badge = (
+    <span
+      className={`${styles.badge} ${online ? styles.badge_success : styles.badge_danger}`}
+    >
+      {online ? t("MonitoringPage.online") : node.status}
+    </span>
+  );
+  if (fit.cards) return badge;
   return (
     <>
-      <span
-        className={`${styles.badge} ${online ? styles.badge_success : styles.badge_danger}`}
-      >
-        {online ? t("MonitoringPage.online") : node.status}
-      </span>
+      {badge}
       {fit.isFolded("cpu") && (
         <FoldedUsageLine label="CPU" pct={nodeCpuPct(node)} detail={t("MonitoringPage.coresLabel", { count: node.maxcpu })} />
       )}
@@ -699,10 +770,19 @@ export default function MonitoringPage() {
           table={nodeTable}
           className={styles.table}
           fit={nodeFit}
+          cardDetails={nodeCardDetails(t)}
           renderRow={(row) => {
             const node = row.original;
             const online = node.status === "online";
-            /* 離線節點沒有趨勢可看：列不可展開，也不給可點的 hover 暗示 */
+            /* 離線節點沒有趨勢可看：列不可展開，也不給可點的 hover 暗示。
+               卡片模式點卡片是展開明細（DataTable 的 cardDetails），不再掛整列展開趨勢圖 */
+            if (nodeFit.cards) {
+              return (
+                <tr key={row.id} className={styles.tr}>
+                  <DataTableCells row={row} rowState={{ online, expanded: false }} />
+                </tr>
+              );
+            }
             const expanded = online && expandedNode === node.node;
             return (
               <Fragment key={row.id}>

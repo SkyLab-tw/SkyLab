@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
 import styles from "./MonitoringPage.module.scss";
 import MIcon from "../../../components/MIcon";
 import Modal from "../../../components/Modal/Modal";
+import ActionMenu from "../../../components/ActionMenu/ActionMenu";
 import DataTable, { DataTableCells } from "../../../components/DataTable/DataTable";
 import { baseFeatures } from "../../../components/DataTable/features";
 import { useTableFitContext } from "../../../components/DataTable/TableFitContext";
@@ -17,7 +18,7 @@ import { useToast } from "../../../hooks/useToast";
 import { useLoadError } from "../../../hooks/useQueryLoadState";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import useDialogPresence from "../../../hooks/useDialogPresence";
-import { formatDate, formatDateTime } from "../../../utils/formatDate";
+import { formatDate, formatDateTime, formatShortDateTime } from "../../../utils/formatDate";
 import { joinClauses } from "../../../utils/joinList";
 
 /** 待處理＝detected／suspended（與後端 open 定義相同）；banned／dismissed 為已結案 */
@@ -69,8 +70,9 @@ function ColTitle({ name }) {
    欄寬只寫在這裡：觀察視窗 140px 是為了英文表頭 Observation Window；操作欄放得下中文「停權＋誤判解除」，
    英文／日文放不下時兩顆換行。原本表格直接放在卡片裡（卡片 overflow: hidden），放不下的欄被裁掉也捲不到，
    現在包一層 .tableScroll。全部欄 1230px：1440（約 1003px）、1366 筆電（約 929px）收掉觀察視窗與存證快照（920px），
-   1100 寬視窗（約 678px）收到偵測時間（660px），1440 開著 AI 助手（約 567px）收到擁有者（490px）；
-   再窄才橫捲並固定 VMID 欄 */
+   1100 寬視窗（約 678px）收到偵測時間（660px），1440 開著 AI 助手（約 567px）收到擁有者（490px）。
+   手機（約 325～380px）放不下就改成卡片：VMID＋狀態徽章、一行「擁有者 · 偵測時間」（已結案的再加結案備註），
+   待處理的在右下放「停權」＋⋮（誤判解除）；平均 CPU、觀察視窗、存證快照點卡片展開（INCIDENT_CARD_DETAILS） */
 const INCIDENT_FIT_COLUMNS = Object.freeze([
   { id: "vmid", width: 90 },
   { id: "owner", width: 170, fold: 5 },
@@ -82,6 +84,13 @@ const INCIDENT_FIT_COLUMNS = Object.freeze([
   { id: "actions", width: 240 },
 ]);
 
+/* 卡片點開後列出的偵測證據（挖礦事件沒有詳情頁，原地展開） */
+const INCIDENT_CARD_DETAILS = Object.freeze(["avg_cpu", "window_hours", "snapshot_name"]);
+
+function ownerName(incident, t) {
+  return incident.owner_full_name || incident.owner_email || t("MiningIncidentsPanel.ownerUnknown");
+}
+
 /* 收起的欄在主欄裡的一行小字；label 給「光看值看不出是什麼」的欄（平均 CPU、偵測時間） */
 function FoldedLine({ label, title, truncate = false, children }) {
   return (
@@ -92,12 +101,37 @@ function FoldedLine({ label, title, truncate = false, children }) {
   );
 }
 
-/* 窄版收起擁有者時，姓名接在 VMID 底下 */
+/* 窄版收起擁有者時，姓名接在 VMID 底下。
+   卡片：VMID 底下一行「擁有者 · 偵測時間」；已結案的結案備註（可能是後端附加的失敗原因，例如 VM 恢復失敗要手動開機）
+   也接在這裡——狀態徽章在卡片右上，備註放那裡會把 VMID 擠掉，手機也沒有滑過看全文 */
 function VmidCell({ incident }) {
   const { t } = useTranslation("system");
   const fit = useTableFitContext();
   const { vmid } = incident;
   /* 判斷誤判要看機器用途、CPU 曲線與存證快照，直接連到資源詳情 */
+  const link = (
+    <Link
+      to={`/resource-mgmt/${vmid}`}
+      className={styles.vmLink}
+      title={t("MiningIncidentsPanel.openResourceDetail", { vmid })}
+    >
+      {vmid}
+      <MIcon name="open_in_new" size={12} />
+    </Link>
+  );
+  if (fit.cards) {
+    return (
+      <>
+        {link}
+        <FoldedLine title={formatDateTime(incident.detected_at)}>
+          {ownerName(incident, t)} · {formatShortDateTime(incident.detected_at)}
+        </FoldedLine>
+        {!isOpenIncident(incident.status) && incident.review_note && (
+          <div className={`${styles.mutedCell} ${styles.cardReviewNote}`}>{incident.review_note}</div>
+        )}
+      </>
+    );
+  }
   return (
     <>
       <Link
@@ -110,7 +144,7 @@ function VmidCell({ incident }) {
       </Link>
       {fit.isFolded("owner") && (
         <FoldedLine title={incident.owner_email || undefined} truncate>
-          {incident.owner_full_name || incident.owner_email || t("MiningIncidentsPanel.ownerUnknown")}
+          {ownerName(incident, t)}
         </FoldedLine>
       )}
     </>
@@ -140,13 +174,14 @@ function avgCpuText(incident) {
   return `${incident.avg_cpu.toFixed(1)}%`;
 }
 
-/* 只收起觀察視窗時，統計區間接在平均 CPU 底下（「98.5%／6 小時」看得出是幾小時的平均） */
+/* 只收起觀察視窗時，統計區間接在平均 CPU 底下（「98.5%／6 小時」看得出是幾小時的平均）；
+   卡片展開區裡觀察視窗自己有一行，不重複 */
 function AvgCpuCell({ incident }) {
   const fit = useTableFitContext();
   return (
     <>
       {avgCpuText(incident)}
-      {fit.isFolded("window_hours") && <FoldedLine><WindowCell hours={incident.window_hours} /></FoldedLine>}
+      {fit.isFolded("window_hours") && !fit.cards && <FoldedLine><WindowCell hours={incident.window_hours} /></FoldedLine>}
     </>
   );
 }
@@ -163,7 +198,7 @@ function SnapshotCell({ name }) {
   );
 }
 
-/* 窄版收欄時狀態欄多畫：平均 CPU（觀察視窗也收了就接在後面）、存證快照、偵測時間 */
+/* 窄版收欄時狀態欄多畫：平均 CPU（觀察視窗也收了就接在後面）、存證快照、偵測時間；卡片只畫徽章 */
 function StatusCell({ incident }) {
   const { t } = useTranslation("system");
   const fit = useTableFitContext();
@@ -173,11 +208,15 @@ function StatusCell({ incident }) {
     banned: t("MiningIncidentsPanel.statusBanned"),
     dismissed: t("MiningIncidentsPanel.statusDismissed"),
   };
+  const badge = (
+    <span className={`${styles.badge} ${styles[statusBadgeClass(incident.status)]}`}>
+      {STATUS_LABELS[incident.status] ?? incident.status}
+    </span>
+  );
+  if (fit.cards) return badge;
   return (
     <>
-      <span className={`${styles.badge} ${styles[statusBadgeClass(incident.status)]}`}>
-        {STATUS_LABELS[incident.status] ?? incident.status}
-      </span>
+      {badge}
       {/* 結案備註含後端附加的失敗原因（例如 VM 恢復失敗要手動開機），重新整理後仍要看得到 */}
       {!isOpenIncident(incident.status) && incident.review_note && (
         <div className={`${styles.mutedCell} ${styles.reviewNote}`} title={incident.review_note}>
@@ -201,10 +240,54 @@ function StatusCell({ incident }) {
   );
 }
 
-/** 停權／誤判解除；處理函式在點擊當下才從 table meta 取，拿到的一定是面板最新的那一份 */
-function IncidentActions({ incident, busy, table }) {
+/** 停權／誤判解除；處理函式在點擊當下才從 table meta 取，拿到的一定是面板最新的那一份。
+ *  卡片（手機）一張只放一顆主要處置：停權留著，誤判解除收進 ⋮ */
+function IncidentActions({ incident, busy, table, menu }) {
   const { t } = useTranslation("system");
+  const fit = useTableFitContext();
   if (!isOpenIncident(incident.status)) return null;
+  if (fit.cards) {
+    return (
+      <div className={styles.incidentActions}>
+        <button
+          type="button"
+          className={styles.btnDangerOutline}
+          disabled={busy}
+          onClick={() => table.options.meta.onBan(incident)}
+        >
+          <MIcon name="block" size={14} />
+          {t("MiningIncidentsPanel.ban")}
+        </button>
+        {menu.open && (
+          <ActionMenu
+            anchorRef={menu.buttonRef}
+            ariaLabel={t("MiningIncidentsPanel.moreActions")}
+            items={[{
+              key: "dismiss",
+              label: t("MiningIncidentsPanel.dismissMisjudged"),
+              icon: "undo",
+              disabled: busy,
+              onSelect: () => table.options.meta.onDismiss(incident),
+            }]}
+            onClose={menu.onClose}
+            closing={menu.closing}
+          />
+        )}
+        <button
+          ref={menu.buttonRef}
+          type="button"
+          className={styles.menuBtn}
+          onClick={menu.onToggle}
+          title={t("MiningIncidentsPanel.moreActions")}
+          aria-label={t("MiningIncidentsPanel.moreActions")}
+          aria-haspopup="menu"
+          aria-expanded={menu.open && !menu.closing}
+        >
+          <MIcon name="more_vert" size={18} />
+        </button>
+      </div>
+    );
+  }
   return (
     <div className={styles.incidentActions}>
       <button
@@ -272,11 +355,37 @@ const incidentColumns = columnHelper.columns([
   columnHelper.display({
     id: "actions",
     header: () => <ColTitle name="colActions" />,
-    /* busy 是面板的狀態：經 rowState 傳進來（只改 table meta 不會讓儲存格重繪） */
-    cell: ({ row, table, rowState }) => <IncidentActions incident={row.original} busy={rowState.busy} table={table} />,
+    /* busy 是面板的狀態、menu 是這一列的 ⋮ 選單：經 rowState 傳進來（只改 table meta 不會讓儲存格重繪） */
+    cell: ({ row, table, rowState }) => (
+      <IncidentActions incident={row.original} busy={rowState.busy} table={table} menu={rowState.menu} />
+    ),
     meta: { thClassName: styles.th, tdClassName: styles.td },
   }),
 ]);
+
+/* 一筆事件一列；⋮ 選單（卡片模式才有）的開關跟著列走 */
+function IncidentRow({ row, busy }) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menu = useDialogPresence(menuOpen, 130);
+  const buttonRef = useRef(null);
+  return (
+    <tr className={styles.tr}>
+      <DataTableCells
+        row={row}
+        rowState={{
+          busy,
+          menu: {
+            open: menu.open,
+            closing: menu.closing,
+            buttonRef,
+            onToggle: () => setMenuOpen((value) => !value),
+            onClose: () => setMenuOpen(false),
+          },
+        }}
+      />
+    </tr>
+  );
+}
 
 export default function MiningIncidentsPanel({ onCountChange }) {
   const { t } = useTranslation("system");
@@ -387,11 +496,8 @@ export default function MiningIncidentsPanel({ onCountChange }) {
             table={table}
             className={styles.table}
             fit={fit}
-            renderRow={(row) => (
-              <tr key={row.id} className={styles.tr}>
-                <DataTableCells row={row} rowState={{ busy }} />
-              </tr>
-            )}
+            cardDetails={INCIDENT_CARD_DETAILS}
+            renderRow={(row) => <IncidentRow key={row.id} row={row} busy={busy} />}
           />
         </div>
       )}
