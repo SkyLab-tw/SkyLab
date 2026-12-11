@@ -164,11 +164,61 @@ it("an admin can put an expiry date on a machine that has none", async () => {
   await renderTab(machine({ expiry_date: null }), { id: "a1", role: "admin" });
 
   await click(buttonWith("LifecycleCard.adjustExpiry"));
+  /* 原本就無期限：打開時勾著，取消勾選才有日期可填 */
+  await click(checkboxWith("LifecycleCard.adjustNoExpiry"));
   await type(document.querySelector("#adj-date"), "2099-06-30");
   await submitDialog();
 
   expect(resources.updateExpiryDirect).toHaveBeenCalledWith(105, { expiry_date: "2099-06-30", timezone: BROWSER_TZ() });
   expect(toast.success).toHaveBeenCalledWith("LifecycleCard.expiryUpdated");
+});
+
+describe("the adjust dialog opens on what the machine has now, and saving nothing changes nothing", () => {
+  const saveButton = () => buttonWith("LifecycleCard.save");
+
+  it("a machine with no expiry opens with no expiry ticked", async () => {
+    await renderTab(machine({ expiry_date: null }), { id: "a1", role: "admin" });
+
+    await click(buttonWith("LifecycleCard.adjustExpiry"));
+    expect(checkboxWith("LifecycleCard.adjustNoExpiry").checked).toBe(true);
+    expect(document.querySelector("#adj-date")).toBeNull();
+    /* 直接存不能把它改成明天到期 */
+    expect(saveButton().disabled).toBe(true);
+    await submitDialog();
+    expect(resources.updateExpiryDirect).not.toHaveBeenCalled();
+  });
+
+  it("a machine with an expiry opens on that day", async () => {
+    await renderTab(machine(), { id: "a1", role: "admin" });
+
+    await click(buttonWith("LifecycleCard.adjustExpiry"));
+    expect(checkboxWith("LifecycleCard.adjustNoExpiry").checked).toBe(false);
+    expect(document.querySelector("#adj-date").value).toBe("2099-01-01");
+    expect(saveButton().disabled).toBe(true);
+
+    /* 改了才能存；改回原本那天又不能存 */
+    await type(document.querySelector("#adj-date"), "2099-02-01");
+    expect(saveButton().disabled).toBe(false);
+    await type(document.querySelector("#adj-date"), "2099-01-01");
+    expect(saveButton().disabled).toBe(true);
+
+    /* 勾了無期限再取消，回到原本那天，也不算修改 */
+    await click(checkboxWith("LifecycleCard.adjustNoExpiry"));
+    expect(saveButton().disabled).toBe(false);
+    await click(checkboxWith("LifecycleCard.adjustNoExpiry"));
+    expect(document.querySelector("#adj-date").value).toBe("2099-01-01");
+    expect(saveButton().disabled).toBe(true);
+  });
+
+  it("an expired machine still shows its own day instead of quietly moving it to tomorrow", async () => {
+    await renderTab(machine({ expiry_date: "2000-01-01" }), { id: "a1", role: "admin" });
+
+    await click(buttonWith("LifecycleCard.adjustExpiry"));
+    expect(document.querySelector("#adj-date").value).toBe("2000-01-01");
+    expect(saveButton().disabled).toBe(true);
+    await submitDialog();
+    expect(resources.updateExpiryDirect).not.toHaveBeenCalled();
+  });
 });
 
 describe("the date an admin picks is a day where the admin is", () => {
@@ -180,7 +230,7 @@ describe("the date an admin picks is a day where the admin is", () => {
     else process.env.TZ = previousTz;
   });
 
-  it("in Taiwan a picked date shows as that day and saves back unchanged", async () => {
+  it("in Taiwan a picked date shows as that day and a new pick is sent as that day", async () => {
     /* 上次選 2099-12-20：後端存的是台灣那天的最後一刻（UTC 15:59:59） */
     await renderTab(
       machine({ expiry_date: null, window_end_at: "2099-12-20T15:59:59Z" }),
@@ -191,11 +241,13 @@ describe("the date an admin picks is a day where the admin is", () => {
     expect(host.textContent).not.toContain(new Date(2099, 11, 21).toLocaleDateString("zh-TW", opts));
 
     await click(buttonWith("LifecycleCard.adjustExpiry"));
+    /* 打開時就是台灣的那一天，不是 UTC 的前一天 */
     expect(document.querySelector("#adj-date").value).toBe("2099-12-20");
+    await type(document.querySelector("#adj-date"), "2099-12-27");
     await submitDialog();
 
-    /* 不改直接存：帶著時區送回同一天，後端存回同一個時刻 */
-    expect(resources.updateExpiryDirect).toHaveBeenCalledWith(105, { expiry_date: "2099-12-20", timezone: "Asia/Taipei" });
+    /* 帶著時區送出，後端存成台灣那天的最後一刻 */
+    expect(resources.updateExpiryDirect).toHaveBeenCalledWith(105, { expiry_date: "2099-12-27", timezone: "Asia/Taipei" });
   });
 
   it("just after midnight in Taiwan the earliest pick is tomorrow there, not today", async () => {
@@ -205,6 +257,8 @@ describe("the date an admin picks is a day where the admin is", () => {
     await renderTab(machine({ expiry_date: null }), { id: "a1", role: "admin" });
 
     await click(buttonWith("LifecycleCard.adjustExpiry"));
+    /* 原本無期限，取消勾選才有日期欄；預設帶當地的明天 */
+    await click(checkboxWith("LifecycleCard.adjustNoExpiry"));
     const input = document.querySelector("#adj-date");
     expect(input.min).toBe("2099-12-21");
     expect(input.value).toBe("2099-12-21");

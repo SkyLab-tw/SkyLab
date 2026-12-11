@@ -87,9 +87,9 @@ function HeaderLabel({ column }) {
    （只寫日期，完整時間在 title；沒用過的寫「尚未使用」，本身看得懂，不加欄名）。
    欄寬只寫在這裡：完整日期時間（英文 11/17/2026, 14:30:15）要 170px；狀態欄 160px 放得下收進來的
    「Activity 11/18/2026」「建立日期 2026/11/17」（日文的「アクティビティ」較長，會在日期前換行）；
-   英文的 Delete 鈕要 120px；金鑰欄含 40px 圖示，220px 留 140px 給名稱與 Email。
-   全部 1110px：1440（表格區約 1003～1018px）收掉建立日期剩 990px；1366 筆電（約 929～944px）再收擁有者剩 850px；
-   1100 寬視窗（約 678px）再收申請用途剩 670px；1440 開著 AI 助手（約 567px）再收活動，只剩金鑰、狀態、操作 500px。
+   英文的 Delete 鈕 81px＋操作欄左右內距（16＋24）要 124px；金鑰欄含 40px 圖示，220px 留 140px 給名稱與 Email。
+   全部 1114px：1440（表格區約 1003～1018px）收掉建立日期剩 994px；1366 筆電（約 929～944px）再收擁有者剩 854px；
+   1100 寬視窗（約 678px）再收申請用途剩 674px；1440 開著 AI 助手（約 567px）再收活動，只剩金鑰、狀態、操作 504px。
    手機（約 325～448px）收到底仍放不下，改成卡片：名稱＋一行「擁有者 · 活動」、狀態徽章、撤銷鈕；
    擁有者（含 Email）、申請用途、帳號額度、建立日期點卡片展開（credentialCardDetails，沒有詳細視窗） */
 const CREDENTIAL_FIT_COLUMNS = Object.freeze([
@@ -99,7 +99,7 @@ const CREDENTIAL_FIT_COLUMNS = Object.freeze([
   { id: "activity", width: 170, fold: 4 },
   { id: "status", width: 160 },
   { id: "created_at", width: 120, fold: 1 },
-  { id: "actions", width: 120 },
+  { id: "actions", width: 124 },
 ]);
 
 /* 卡片點開後列出的欄；帳號額度不是一欄（表格裡寫在狀態徽章底下），在展開區自成一項 */
@@ -278,7 +278,7 @@ const credentialColumns = columnHelper.columns([
   }),
   columnHelper.display({ id: "status", header: HeaderLabel, cell: StatusCell, meta: columnMeta("AiApiKeysPage.colStatus") }),
   columnHelper.accessor("created_at", { header: HeaderLabel, cell: CreatedAtCell, meta: columnMeta("AiApiKeysPage.colCreatedAt") }),
-  columnHelper.display({ id: "actions", header: HeaderLabel, cell: RevokeCell, meta: columnMeta("AiApiKeysPage.colActions") }),
+  columnHelper.display({ id: "actions", header: HeaderLabel, cell: RevokeCell, meta: columnMeta("AiApiKeysPage.colActions", { align: "end" }) }),
 ]);
 
 const credentialRowClassName = () => styles.tr;

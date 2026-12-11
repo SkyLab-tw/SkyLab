@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
 import styles from "./QuotasSection.module.scss";
@@ -6,6 +6,8 @@ import MIcon from "../../../components/MIcon";
 import Modal from "../../../components/Modal/Modal";
 import DataTable, { DataTableCells } from "../../../components/DataTable/DataTable";
 import { baseFeatures } from "../../../components/DataTable/features";
+import { useTableFitContext } from "../../../components/DataTable/TableFitContext";
+import useTableFit from "../../../hooks/useTableFit";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../components/EmptyState/EmptyState";
 import { QuotasService } from "../../../services/quotas";
@@ -16,19 +18,19 @@ import { useToast } from "../../../hooks/useToast";
 import { useLoadError, useLoadFailureMessage, useQueryView } from "../../../hooks/useQueryLoadState";
 import useDialogPresence from "../../../hooks/useDialogPresence";
 import useOutsideClick from "../../../hooks/useOutsideClick";
-import { formatDateTime } from "../../../utils/formatDate";
 import { isAdminUser } from "../../../utils/roles";
+import GlobalQuotaFormCard from "./GlobalQuotaFormCard";
+import LimitField from "./LimitField";
+import { changedFields, normNumbers, pickNumbers } from "./quotaForm";
 
 /**
- * 配額（資源政策頁的下半段）：全域預設上限 + 個別使用者覆寫。
+ * 配額（資源政策頁的「配額」區塊）：全域預設的資源上限 + 個別使用者覆寫。
  * 2026-09 曾短暫併入「系統設定」的分頁，同月隨系統設定拆分回到獨立的 /quotas；
  * 2026-10 與治理合併成「資源政策」一頁（/quotas 導向 /governance），這裡只輸出區段。
+ * AI API 的帳號額度也存在全域預設裡，但畫在「AI API」區塊（AiQuotaCard），不在這裡。
  */
 
 const FIELD_KEYS = ["max_cpu_cores", "max_memory_mb", "max_disk_gb", "max_instances"];
-/* AI API 依角色的每分鐘點數與全域同時進行數：只在全域預設，0 = 無限（管理員本來就不受限） */
-const AI_FIELD_KEYS = ["ai_rpm_student", "ai_rpm_teacher", "ai_max_in_progress"];
-const GLOBAL_KEYS = [...FIELD_KEYS, ...AI_FIELD_KEYS];
 
 const PICKER_MAX_ROWS = 50;
 
@@ -49,72 +51,6 @@ function useNumberFields() {
     { key: "max_memory_mb", label: t("QuotasTab.fieldMemoryMb"), min: 256, max: 1048576, fallback: 16384 },
     { key: "max_disk_gb", label: t("QuotasTab.fieldDiskGb"), min: 1, max: 65536, fallback: 100 },
     { key: "max_instances", label: t("QuotasTab.fieldInstances"), min: 1, max: 100, fallback: 5 },
-  ];
-}
-
-/** 只取出與基準值不同的欄位，配合後端 partial 更新。 */
-function changedFields(form, baseline, keys = FIELD_KEYS) {
-  return keys.reduce((acc, key) => {
-    if (Number(form[key]) !== Number(baseline[key])) acc[key] = Number(form[key]);
-    return acc;
-  }, {});
-}
-
-function pickNumbers(source, keys = FIELD_KEYS) {
-  return keys.reduce((acc, key) => {
-    acc[key] = Number(source?.[key] ?? 0);
-    return acc;
-  }, {});
-}
-
-/** 表單值正規化：清空的輸入框回退基準值，其餘轉數字。 */
-function normNumbers(form, baseline, keys = FIELD_KEYS) {
-  return keys.reduce((acc, key) => {
-    const v = form[key];
-    acc[key] = v === "" || Number.isNaN(Number(v)) ? Number(baseline[key]) : Number(v);
-    return acc;
-  }, {});
-}
-
-/** 上限輸入欄：數字輸入 + 無限制勾選（對應 0）。 */
-function LimitField({ idPrefix, field, value, onChange }) {
-  const { t } = useTranslation("system");
-  const { key, label, min, max, fallback } = field;
-  const unlimited = value === 0;
-  return (
-    <div className={styles.field}>
-      <label htmlFor={`${idPrefix}-${key}`}>{label}</label>
-      <input
-        id={`${idPrefix}-${key}`}
-        type="number"
-        min={min}
-        max={max}
-        value={unlimited ? "" : value}
-        placeholder={unlimited ? t("QuotasTab.unlimited") : undefined}
-        disabled={unlimited}
-        onChange={(e) =>
-          onChange(e.target.value === "" ? "" : Number(e.target.value))
-        }
-      />
-      <label className={styles.unlimitedToggle}>
-        <input
-          type="checkbox"
-          checked={unlimited}
-          onChange={(e) => onChange(e.target.checked ? 0 : fallback)}
-        />
-        {t("QuotasTab.unlimited")}
-      </label>
-    </div>
-  );
-}
-
-function useAiFields() {
-  const { t } = useTranslation("system");
-  // fallback：取消「無限制」勾選時回填的預設值（與後端 quota_config 預設相同）
-  return [
-    { key: "ai_rpm_student", label: t("QuotasTab.fieldAiRpmStudent"), min: 1, max: 1000, fallback: 20 },
-    { key: "ai_rpm_teacher", label: t("QuotasTab.fieldAiRpmTeacher"), min: 1, max: 1000, fallback: 50 },
-    { key: "ai_max_in_progress", label: t("QuotasTab.fieldAiMaxInProgress"), min: 1, fallback: 3 },
   ];
 }
 
@@ -205,7 +141,7 @@ function QuotaDialog({ mode, quota, candidates, loadingUsers, defaults, closing 
   const NUMBER_FIELDS = useNumberFields();
   const isEdit = mode === "edit";
   const baseline = useMemo(
-    () => pickNumbers(isEdit ? quota : defaults),
+    () => pickNumbers(isEdit ? quota : defaults, FIELD_KEYS),
     [isEdit, quota, defaults],
   );
   const [userId, setUserId] = useState("");
@@ -218,7 +154,7 @@ function QuotaDialog({ mode, quota, candidates, loadingUsers, defaults, closing 
     setSaving(true);
     try {
       if (isEdit) {
-        const patch = changedFields(normNumbers(form, baseline), baseline);
+        const patch = changedFields(normNumbers(form, baseline, FIELD_KEYS), baseline, FIELD_KEYS);
         if (Object.keys(patch).length === 0) {
           onClose();
           return;
@@ -228,7 +164,7 @@ function QuotaDialog({ mode, quota, candidates, loadingUsers, defaults, closing 
       } else {
         await QuotasService.create({
           user_id: userId,
-          ...normNumbers(form, baseline),
+          ...normNumbers(form, baseline, FIELD_KEYS),
         });
         toast.success(t("QuotasTab.toastCreated"));
       }
@@ -300,55 +236,20 @@ function QuotaDialog({ mode, quota, candidates, loadingUsers, defaults, closing 
   );
 }
 
-/* ── 全域預設配額卡片 ─────────────────────────────────────────────────── */
-function GlobalQuotaCard({ config, onSaved }) {
+/* ── 全域預設配額卡片（資源上限） ───────────────────────────────────────── */
+function GlobalLimitsCard({ onDirtyChange }) {
   const { t } = useTranslation("system");
-  const toast = useToast();
   const NUMBER_FIELDS = useNumberFields();
-  const AI_FIELDS = useAiFields();
-  /* 刪改個人覆寫後頁面會重抓全域設定（每次都是新物件）：只有數值真的變了才重設表單，
-     否則全域卡片上還沒儲存的修改會被默默洗掉 */
-  const baselineKey = GLOBAL_KEYS.map((key) => Number(config?.[key] ?? 0)).join(",");
-  const baseline = useMemo(() => pickNumbers(config, GLOBAL_KEYS), [baselineKey]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [form, setForm] = useState(baseline);
-  const [saving, setSaving] = useState(false);
-
-  useEffect(() => setForm(baseline), [baseline]);
-
-  const patch = changedFields(normNumbers(form, baseline, GLOBAL_KEYS), baseline, GLOBAL_KEYS);
-  const dirty = Object.keys(patch).length > 0;
-
-  const handleSave = async () => {
-    setSaving(true);
-    try {
-      onSaved(await QuotasService.updateGlobal(patch));
-      toast.success(t("QuotasTab.toastGlobalUpdated"));
-    } catch (e) {
-      toast.error(e?.message ?? t("QuotasTab.toastUpdateFailed"));
-    } finally {
-      setSaving(false);
-    }
-  };
-
   return (
-    <section className={styles.card} data-guide="governance-quota-global">
-      <header className={styles.cardHeader}>
-        <div className={styles.cardHeading}>
-          <span className={styles.cardTitle}>
-            {t("QuotasTab.globalQuotaTitle")}
-          </span>
-          <p className={styles.cardSubtitle}>
-            {t("QuotasTab.globalQuotaDesc")}
-          </p>
-        </div>
-        {config?.updated_at && (
-          <span className={styles.updatedAt}>
-            {t("QuotasTab.lastUpdated")} {formatDateTime(config.updated_at)}
-          </span>
-        )}
-      </header>
-
-      <div className={styles.cardBody}>
+    <GlobalQuotaFormCard
+      keys={FIELD_KEYS}
+      title={t("QuotasTab.globalQuotaTitle")}
+      desc={t("QuotasTab.globalQuotaDesc")}
+      guideProps={{ "data-guide": "governance-quota-global" }}
+      savedToast={t("QuotasTab.toastGlobalUpdated")}
+      showUpdatedAt
+      onDirtyChange={onDirtyChange}
+      renderFields={(form, setField) => (
         <div className={styles.formGrid}>
           {NUMBER_FIELDS.map((field) => (
             <LimitField
@@ -356,53 +257,12 @@ function GlobalQuotaCard({ config, onSaved }) {
               idPrefix="global"
               field={field}
               value={form[field.key]}
-              onChange={(value) =>
-                setForm((prev) => ({ ...prev, [field.key]: value }))
-              }
+              onChange={(value) => setField(field.key, value)}
             />
           ))}
         </div>
-
-        <div className={styles.cardHeading}>
-          <span className={styles.subTitle}>{t("QuotasTab.aiQuotaTitle")}</span>
-          <p className={styles.hint}>{t("QuotasTab.aiQuotaDesc")}</p>
-        </div>
-        <div className={styles.formGrid}>
-          {AI_FIELDS.map((field) => (
-            <LimitField
-              key={field.key}
-              idPrefix="global"
-              field={field}
-              value={form[field.key]}
-              onChange={(value) =>
-                setForm((prev) => ({ ...prev, [field.key]: value }))
-              }
-            />
-          ))}
-        </div>
-
-        <div className={styles.cardActions}>
-          {dirty && (
-            <button
-              type="button"
-              className={styles.btnSecondary}
-              disabled={saving}
-              onClick={() => setForm(baseline)}
-            >
-              {t("QuotasTab.restore")}
-            </button>
-          )}
-          <button
-            type="button"
-            className={styles.btnPrimary}
-            disabled={!dirty || saving}
-            onClick={handleSave}
-          >
-            {saving ? t("QuotasTab.saving") : t("QuotasTab.save")}
-          </button>
-        </div>
-      </div>
-    </section>
+      )}
+    />
   );
 }
 
@@ -417,6 +277,52 @@ function ColTitle({ name }) {
 function LimitCell({ value }) {
   const { t } = useTranslation("system");
   return fmtLimit(value, t);
+}
+
+/* ── 窄版收欄（useTableFit，樣式規範表格規則二、四） ──
+   表格區不夠寬時依序收磁碟、記憶體、台數、CPU，收起的上限改畫在對象底下一行；對象與操作永遠在。
+   欄寬只寫在這裡：對象放得下 student01@campus.edu.tw 這類信箱，更長的換行；數字欄放得下表頭
+   （英文「Memory (MB)」「Instances」）與「無限制」；操作欄放兩顆 32px 圖示鈕加左右內距（16＋24）。
+   全部 764px：1366 筆電不用收；1440 開著 AI 助手（約 550px）收掉磁碟、記憶體剩 532px；
+   再窄收到底仍放不下才橫捲並固定對象欄 */
+const QUOTA_FIT_COLUMNS = Object.freeze([
+  { id: "user_email", width: 220 },
+  { id: "max_cpu_cores", width: 96, fold: 4 },
+  { id: "max_memory_mb", width: 120, fold: 2 },
+  { id: "max_disk_gb", width: 112, fold: 1 },
+  { id: "max_instances", width: 104, fold: 3 },
+  { id: "actions", width: 112 },
+]);
+
+/* 收起時畫在對象底下的上限，照欄位順序；標題跟表頭同一個字 */
+const LIMIT_FOLDS = Object.freeze([
+  { id: "max_cpu_cores", title: () => "CPU" },
+  { id: "max_memory_mb", title: (t) => t("QuotasTab.fieldMemoryMb") },
+  { id: "max_disk_gb", title: (t) => t("QuotasTab.fieldDiskGb") },
+  { id: "max_instances", title: (t) => t("QuotasTab.colInstanceCount") },
+]);
+
+/* 對象欄：信箱，接著是窄版收起的上限（「記憶體 (MB) 32768 · 磁碟 (GB) 200」） */
+function TargetCell({ quota }) {
+  const { t } = useTranslation("system");
+  const fit = useTableFitContext();
+  const folded = LIMIT_FOLDS.filter(({ id }) => fit.isFolded(id));
+  return (
+    <>
+      {quota.user_email ?? "—"}
+      {folded.length > 0 && (
+        <span className={styles.foldedLine}>
+          {/* 每段「欄名 值」不從中間斷開，放不下時整段換行；「·」黏在前一段尾巴，不會落到行首 */}
+          {folded.map(({ id, title }, index) => (
+            <Fragment key={id}>
+              {index > 0 && " · "}
+              <span className={styles.foldedChunk}>{`${title(t)} ${fmtLimit(quota[id], t)}`}</span>
+            </Fragment>
+          ))}
+        </span>
+      )}
+    </>
+  );
 }
 
 /** 編輯／刪除；處理函式在點擊當下才從 table meta 取，拿到的一定是區段最新的那一份 */
@@ -449,32 +355,33 @@ function QuotaRowActions({ quota, deleting, table }) {
 
 const columnHelper = createColumnHelper();
 
-/* 欄位定義放模組層級：FlexRender 把函式型的 header／cell 當元件掛載，render 裡新建會整格重新掛載 */
+/* 欄位定義放模組層級：FlexRender 把函式型的 header／cell 當元件掛載，render 裡新建會整格重新掛載；
+   欄寬與收合順序在 QUOTA_FIT_COLUMNS（id 要對得上） */
 const quotaColumns = columnHelper.columns([
   columnHelper.accessor("user_email", {
     header: () => <ColTitle name="colTarget" />,
-    cell: ({ row }) => row.original.user_email ?? "—",
-    meta: { thClassName: styles.colTarget },
+    cell: ({ row }) => <TargetCell quota={row.original} />,
+    meta: { tdClassName: styles.targetCell },
   }),
   columnHelper.accessor("max_cpu_cores", {
     header: "CPU",
     cell: ({ row }) => <LimitCell value={row.original.max_cpu_cores} />,
-    meta: { thClassName: styles.num, tdClassName: styles.num },
+    meta: { tdClassName: styles.numCell },
   }),
   columnHelper.accessor("max_memory_mb", {
     header: () => <ColTitle name="fieldMemoryMb" />,
     cell: ({ row }) => <LimitCell value={row.original.max_memory_mb} />,
-    meta: { thClassName: styles.num, tdClassName: styles.num },
+    meta: { tdClassName: styles.numCell },
   }),
   columnHelper.accessor("max_disk_gb", {
     header: () => <ColTitle name="fieldDiskGb" />,
     cell: ({ row }) => <LimitCell value={row.original.max_disk_gb} />,
-    meta: { thClassName: styles.num, tdClassName: styles.num },
+    meta: { tdClassName: styles.numCell },
   }),
   columnHelper.accessor("max_instances", {
     header: () => <ColTitle name="colInstanceCount" />,
     cell: ({ row }) => <LimitCell value={row.original.max_instances} />,
-    meta: { thClassName: styles.num, tdClassName: styles.num },
+    meta: { tdClassName: styles.numCell },
   }),
   columnHelper.display({
     id: "actions",
@@ -483,10 +390,13 @@ const quotaColumns = columnHelper.columns([
     cell: ({ row, table, rowState }) => (
       <QuotaRowActions quota={row.original} deleting={rowState.deleting} table={table} />
     ),
+    meta: { align: "end" },
   }),
 ]);
 
-export default function QuotasSection() {
+/* onDirtyChange：全域預設卡有未儲存的修改時回報給資源政策頁，由頁面統一攔跳離（一頁一個守衛）；
+   個人覆寫走對話框，不在這裡算 */
+export default function QuotasSection({ onDirtyChange }) {
   const { t } = useTranslation("system");
   const toast = useToast();
   const confirm = useConfirm();
@@ -500,15 +410,17 @@ export default function QuotasSection() {
   const globalQuery = useGlobalQuotaQuery();
   const usersQuery = useAllUsersQuery({ refetchInterval: false });
   const quotaCache = useQuotaCacheUpdater();
-  /* 載入失敗：提示一次，覆寫清單改顯示空狀態（與原本相同），全域卡片沒資料就不顯示。
+  /* 載入失敗：覆寫清單提示一次並改顯示空狀態（與原本相同）。
      從沒載到就失敗時看 useLoadError：重抓期間維持空狀態、不閃回載入中 */
   const quotasLoad = useLoadError(quotasQuery);
   const quotas = quotasQuery.data ?? (quotasLoad.error ? EMPTY : null);
   const globalQuota = globalQuery.data ?? null;
-  /* 提示依訊息字串觸發（useLoadFailureMessage）：同一串失敗（含切回視窗重抓又失敗）只提示一次，成功過再失敗才再提示 */
+  /* 提示依訊息字串觸發（useLoadFailureMessage）：同一串失敗（含切回視窗重抓又失敗）只提示一次，成功過再失敗才再提示。
+     全域設定從沒載到就失敗時，兩張全域卡（資源上限、AI 帳號額度）各自顯示錯誤＋重試，不另外提示；
+     已有資料時背景重抓失敗，卡片照舊，由這裡提示一次（兩張卡共用同一份查詢，不各發一次） */
   const quotasFailedMessage = useLoadFailureMessage(quotasQuery, t("Error.generic", { ns: "common" }));
   const globalFailedMessage = useLoadFailureMessage(globalQuery, t("Error.generic", { ns: "common" }));
-  const loadFailedMessage = quotasFailedMessage ?? globalFailedMessage;
+  const loadFailedMessage = quotasFailedMessage ?? (globalQuota ? globalFailedMessage : null);
   useEffect(() => {
     if (loadFailedMessage) toast.error(loadFailedMessage);
   }, [loadFailedMessage, toast]);
@@ -551,10 +463,11 @@ export default function QuotasSection() {
     getRowId: (q) => String(q.id),
     meta: { onEdit: (quota) => setDialog({ mode: "edit", quota }), onDelete: handleDelete },
   });
+  const fit = useTableFit(QUOTA_FIT_COLUMNS);
 
   return (
     <div className={styles.stack}>
-      {globalQuota && <GlobalQuotaCard config={globalQuota} onSaved={(updated) => quotaCache.setGlobal(updated)} />}
+      <GlobalLimitsCard onDirtyChange={onDirtyChange} />
 
       <section className={styles.card} data-guide="governance-quota-overrides">
         <header className={styles.cardHeader}>
@@ -582,10 +495,11 @@ export default function QuotasSection() {
           <EmptyState icon="data_usage" title={t("QuotasTab.emptyNoOverrides")}
             action={<button type="button" className={styles.btnPrimary} onClick={() => setDialog({ mode: "create" })}><MIcon name="add" size={16} />{t("QuotasTab.addQuota")}</button>} />
         ) : (
-          <div className={styles.tableScroll}>
+          <div ref={fit.ref} className={styles.tableScroll}>
             <DataTable
               table={table}
-              className={styles.table}
+              fit={fit}
+              className={styles.fitTable}
               renderRow={(row) => (
                 <tr key={row.id}>
                   <DataTableCells row={row} rowState={{ deleting: deleting === row.original.id }} />

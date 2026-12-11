@@ -359,7 +359,7 @@ const incidentColumns = columnHelper.columns([
     cell: ({ row, table, rowState }) => (
       <IncidentActions incident={row.original} busy={rowState.busy} table={table} menu={rowState.menu} />
     ),
-    meta: { thClassName: styles.th, tdClassName: styles.td },
+    meta: { align: "end", thClassName: styles.th, tdClassName: styles.td },
   }),
 ]);
 

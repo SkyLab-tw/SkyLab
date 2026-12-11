@@ -387,10 +387,10 @@ function TopVmTable({ title, entries, metric }) {
    表格區不夠寬時依序收起 VM／LXC 數、運行時間、磁碟、記憶體、CPU；節點、狀態永遠在。
    VM／LXC 數收到節點名稱底下；運行時間與各項用量是節點的狀態，收到狀態徽章底下
    （用量只寫百分比、≥ 90% 紅字，跟用量條同一個門檻；已用／總量在 title）。
-   欄寬只寫在這裡：用量欄要放「45.2%　12.3 GB / 64.0 GB」一行。全部欄 1050px，
-   1440（約 1003px）只收 VM／LXC 數，1366 筆電（約 929px）再收運行時間（840px）；
-   1100 寬視窗（約 678px）收到磁碟、1440 開著 AI 助手（約 567px）收到記憶體（500px），
-   手機（448px）連 CPU 都收（350px），一律不用橫捲。
+   欄寬只寫在這裡：記憶體、磁碟欄要放「100.0%　401.0 GB / 512.0 GB」一行（百分比與已用／總量中間留 8px，
+   170px 時已用／總量會換到第二行）。全部欄 1110px，1440（約 1003px）與 1366 筆電（約 929px）
+   收 VM／LXC 數與運行時間（900px）；1100 寬視窗（約 678px）與 1440 開著 AI 助手（約 567px）
+   收到記憶體（500px），手機（448px）連 CPU 都收（350px），一律不用橫捲。
    手機（約 325～380px）放不下就改成卡片：節點名稱＋狀態徽章、一行「CPU · 記憶體」百分比；
    點卡片展開 CPU、記憶體、磁碟（含用量條）、VM／LXC 數、運行時間，在線節點再加趨勢圖（nodeCardDetails）。
    卡片模式不畫表格那種整列展開列：趨勢圖改放展開區最後（點開才抓） */
@@ -398,8 +398,8 @@ const NODE_FIT_COLUMNS = Object.freeze([
   { id: "node", width: 200 },
   { id: "status", width: 150 },
   { id: "cpu", width: 150, fold: 5 },
-  { id: "memory", width: 170, fold: 4 },
-  { id: "disk", width: 170, fold: 3 },
+  { id: "memory", width: 200, fold: 4 },
+  { id: "disk", width: 200, fold: 3 },
   { id: "vm_count", width: 90, fold: 1 },
   { id: "uptime", width: 120, fold: 2 },
 ]);
@@ -678,46 +678,48 @@ export default function MonitoringPage() {
           <p>{t("MonitoringPage.errorFetchOverview")}</p>
         </div>
       ) : (
-      /* 叢集用量卡片 */
-      <div className={styles.statRow} data-guide="monitoring-overview">
-        <OverviewCard
-          title={t("MonitoringPage.cpuUsage")}
-          pct={cpuPct}
-          detail={t("MonitoringPage.coresDetail", { used: overview.cpu_used.toFixed(1), total: overview.cpu_total })}
-        />
-        <OverviewCard
-          title={t("MonitoringPage.memoryUsage")}
-          pct={memPct}
-          detail={`${formatBytes(overview.mem_used)} / ${formatBytes(overview.mem_total)}`}
-        />
-        <OverviewCard
-          title={t("MonitoringPage.diskUsage")}
-          pct={diskPct}
-          detail={`${formatBytes(overview.disk_used)} / ${formatBytes(overview.disk_total)}`}
-        />
-        {/* 運行狀態：三個數字排三欄，不再擠成三行小字（#24） */}
-        <div className={styles.overviewCard}>
-          <div className={styles.statusGrid}>
-            <div>
-              <span>{t("MonitoringPage.nodesOnline")}</span>
-              <strong>
-                {overview.nodes_online}
-                <em>/{overview.nodes_total}</em>
-              </strong>
-            </div>
-            <div>
-              <span>{t("MonitoringPage.vmRunning")}</span>
-              <strong>
-                {overview.vms_running}
-                <em>/{overview.vms_running + overview.vms_stopped}</em>
-              </strong>
-            </div>
-            <div>
-              <span>{t("MonitoringPage.lxcRunning")}</span>
-              <strong>
-                {overview.lxc_running}
-                <em>/{overview.lxc_running + overview.lxc_stopped}</em>
-              </strong>
+      /* 叢集用量卡片：欄數看內容區寬度（外層是容器查詢的容器），不看視窗寬度 */
+      <div className={styles.statRowContainer}>
+        <div className={styles.statRow} data-guide="monitoring-overview">
+          <OverviewCard
+            title={t("MonitoringPage.cpuUsage")}
+            pct={cpuPct}
+            detail={t("MonitoringPage.coresDetail", { used: overview.cpu_used.toFixed(1), total: overview.cpu_total })}
+          />
+          <OverviewCard
+            title={t("MonitoringPage.memoryUsage")}
+            pct={memPct}
+            detail={`${formatBytes(overview.mem_used)} / ${formatBytes(overview.mem_total)}`}
+          />
+          <OverviewCard
+            title={t("MonitoringPage.diskUsage")}
+            pct={diskPct}
+            detail={`${formatBytes(overview.disk_used)} / ${formatBytes(overview.disk_total)}`}
+          />
+          {/* 運行狀態：三個數字排三欄，不再擠成三行小字（#24） */}
+          <div className={styles.overviewCard}>
+            <div className={styles.statusGrid}>
+              <div>
+                <span>{t("MonitoringPage.nodesOnline")}</span>
+                <strong>
+                  {overview.nodes_online}
+                  <em>/{overview.nodes_total}</em>
+                </strong>
+              </div>
+              <div>
+                <span>{t("MonitoringPage.vmRunning")}</span>
+                <strong>
+                  {overview.vms_running}
+                  <em>/{overview.vms_running + overview.vms_stopped}</em>
+                </strong>
+              </div>
+              <div>
+                <span>{t("MonitoringPage.lxcRunning")}</span>
+                <strong>
+                  {overview.lxc_running}
+                  <em>/{overview.lxc_running + overview.lxc_stopped}</em>
+                </strong>
+              </div>
             </div>
           </div>
         </div>

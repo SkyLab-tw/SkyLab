@@ -553,6 +553,7 @@ if (!(await confirm({ title, message, confirmText, danger: true }))) return;
 - RWD：表格區變窄時**先收次要欄位，收到底仍放不下就改成卡片**（見規則四）；全站表格不橫捲
 - 表格嵌在既有卡片內時可只用 `table-base` / `table-th` / `table-tr` / `table-td`，省略外層 `table-wrap`
 - `<table>` 本身由 `components/DataTable`（TanStack Table，見[開發指南](/zh-TW/guides/development)）輸出，class 仍來自頁面自己的 SCSS Module：表格用 `className`、列用 `rowClassName(row)`、各欄在欄位定義的 `meta.thClassName`／`meta.tdClassName`
+- **操作欄一律靠右**：欄位 `meta` 設 `align: "end"`，表頭與按鈕都貼齊右緣，各列最右邊的 ⋮ 上下對齊，有幾顆按鈕都一樣。在最後一欄時右側留白 24px（比其他欄多一階），表頭「操作」與按鈕右緣對齊；`useTableFit` 的欄寬要算進左 16＋右 24px 內距（一顆 32px 圖示鈕至少 72px）。樣式由 `table-base` 內建（`data-align="end"`），頁面不另寫 `text-align`／`justify-content`／`padding-right`；自己畫 `<td>` 的列（群組列、建立中的列）要自己標 `data-align="end"`
 
 #### 規則一：整列 hover 變色 = 這一列可以點
 

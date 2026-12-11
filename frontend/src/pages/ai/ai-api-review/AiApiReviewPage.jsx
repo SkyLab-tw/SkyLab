@@ -436,7 +436,7 @@ const dataColumns = [
   }),
   columnHelper.accessor("created_at", { header: HeaderLabel, cell: CreatedAtCell, meta: columnMeta("AiApiReviewPage.colAppliedAt") }),
   columnHelper.accessor("reviewed_at", { header: HeaderLabel, cell: DateTimeCell, meta: columnMeta("AiApiReviewPage.colReviewedAt") }),
-  columnHelper.display({ id: "actions", header: HeaderLabel, cell: ActionsCell, meta: columnMeta("AiApiReviewPage.colActions") }),
+  columnHelper.display({ id: "actions", header: HeaderLabel, cell: ActionsCell, meta: columnMeta("AiApiReviewPage.colActions", { align: "end" }) }),
 ];
 
 /* 這個分頁沒有待審的列（已通過／已拒絕）就不留一欄空的勾選欄 */

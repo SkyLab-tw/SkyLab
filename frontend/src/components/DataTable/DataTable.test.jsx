@@ -33,6 +33,7 @@ const columns = columnHelper.columns([
         {rowState?.busy ? "busy" : "pick"}
       </button>
     ),
+    meta: { align: "end" },
   }),
 ]);
 
@@ -130,6 +131,15 @@ describe("DataTable", () => {
     expect(rows[0].querySelector("td strong").textContent).toBe("alpha");
     expect([...rows[1].querySelectorAll("td")].map((td) => td.className)).toEqual(["td", "td big", ""]);
     expect(rows[1].querySelectorAll("td")[1].getAttribute("title")).toBe("size 20");
+  });
+
+  test("meta.align marks that column's th and td with data-align (actions column on the right)", async () => {
+    await act(async () => { root.render(<SimpleTable />); });
+    const alignOf = (cells) => [...cells].map((cell) => cell.getAttribute("data-align"));
+    expect(alignOf(host.querySelectorAll("thead th"))).toEqual([null, null, "end"]);
+    for (const row of host.querySelectorAll("tbody tr")) {
+      expect(alignOf(row.querySelectorAll("td"))).toEqual([null, null, "end"]);
+    }
   });
 
   test("table meta reaches the cells, and rowClassName/rowProps go on each <tr>", async () => {

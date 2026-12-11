@@ -68,7 +68,7 @@ const BACKUP_COLUMNS = columnHelper.columns([
     id: "actions",
     header: BackupHeader,
     cell: BackupActionsCell,
-    meta: { labelKey: "BackupsTab.colActions", thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdActions}` },
+    meta: { labelKey: "BackupsTab.colActions", align: "end", thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdActions}` },
   }),
 ]);
 

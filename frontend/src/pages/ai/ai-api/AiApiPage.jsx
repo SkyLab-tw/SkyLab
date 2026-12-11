@@ -603,7 +603,7 @@ const credentialColumns = columnHelper.columns([
     id: "actions",
     header: HeaderLabel,
     cell: CredentialActionsCell,
-    meta: columnMeta("AiApiPage.colActions", { thClassName: `${styles.th} ${styles.tdActions}`, tdClassName: `${styles.td} ${styles.tdActions}` }),
+    meta: columnMeta("AiApiPage.colActions", { align: "end", thClassName: `${styles.th} ${styles.tdActions}`, tdClassName: `${styles.td} ${styles.tdActions}` }),
   }),
 ]);
 

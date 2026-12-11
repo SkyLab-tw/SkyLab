@@ -56,20 +56,20 @@ function ColumnTitle({ index }) {
    一項一行排在狀態徽章底下（值本身看得出是什麼，不加欄名）。
    欄寬只寫在這裡：每位學生的機器要放得下日文表頭「学生 1 人あたりのマシン」與英文「2 machines/student」；
    資源合計放得下「16 CPU · 32 GB RAM」；版本欄寬給日文表頭「バージョン」；使用班級給英文表頭「Classes using it」；
-   操作欄是兩顆 32px 圖示鈕。
+   操作欄是兩顆 32px 圖示鈕加間距 6px，再加左右內距（16＋24）共 110px；名稱欄 184px（為了操作欄讓出 6px，總寬不變）。
    全部欄 1124px：1366、1440 筆電（約 929～1018px）收掉版本、資源合計剩 859px；
    1100 寬視窗（約 678px）再收機器數、使用班級剩 564px，1440 開著 AI 助手（約 567px）也還看得到提供方式；
    連提供方式也收只剩名稱、狀態、操作 424px，手機（約 325～380px）還是放不下就改成卡片：
    名稱＋版本、狀態徽章、操作鈕；其餘內容點卡片進編輯頁看（跟點整列一樣），卡片上不再列 */
 const ENV_FIT_COLUMNS = Object.freeze([
-  { id: "name", width: 190 },
+  { id: "name", width: 184 },
   { id: "machines", width: 170, fold: 3 },
   { id: "resources", width: 170, fold: 2 },
   { id: "version", width: 95, fold: 1 },
   { id: "usageScope", width: 140, fold: 5 },
   { id: "classes", width: 125, fold: 4 },
   { id: "status", width: 130 },
-  { id: "actions", width: 104 },
+  { id: "actions", width: 110 },
 ]);
 
 const usageLabelKey = (usageScope) => USAGE_LABEL_KEYS[usageScope] ?? USAGE_LABEL_KEYS.course;
@@ -151,7 +151,7 @@ const environmentColumns = columnHelper.columns([
     id: "actions",
     header: () => <ColumnTitle index={7} />,
     cell: ({ rowState }) => <ActionsCell busy={rowState.busy} onRemove={rowState.onRemove} onOpen={rowState.onOpen} />,
-    meta: { tdProps: { onClick: (event) => event.stopPropagation() } },
+    meta: { align: "end", tdProps: { onClick: (event) => event.stopPropagation() } },
   }),
 ]);
 

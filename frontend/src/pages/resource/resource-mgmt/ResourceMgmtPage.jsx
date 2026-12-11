@@ -244,7 +244,7 @@ function EnvironmentMachineRow({ machine, onUpdated }) {
       {!fit.isFolded("ip") && <td className={styles.td}><MachineIpValue machine={machine} /></td>}
       {!fit.isFolded("expiry") && <td className={styles.td}><span className={styles.noAction}>{t("ResourceMgmtPage.unifiedManagement")}</span></td>}
       {!fit.isFolded("node") && <td className={styles.td}>{machine.node}</td>}
-      <td className={styles.td}><div className={styles.actions}>
+      <td className={styles.td} data-align="end"><div className={styles.actions}>
         <button type="button" className={styles.consoleBtn} disabled={!canOpen} title={canOpen ? (isLxc ? t("ResourceMgmtPage.terminalTitle") : t("ResourceMgmtPage.consoleTitle")) : resource?.status === "starting" ? t("ResourceMgmtPage.consoleBootingTitle") : t("ResourceMgmtPage.machineNotReadyTitle")} onClick={() => setConsoleOpen(true)}>
           <MIcon name={isLxc ? "terminal" : "desktop_windows"} size={14} />
           {isLxc ? t("ResourceMgmtPage.terminalTitle") : t("ResourceMgmtPage.consoleTitle")}
@@ -358,7 +358,7 @@ function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onR
         {!fit.isFolded("ip") && <td className={styles.td}><span className={styles.noAction}>—</span></td>}
         {!fit.isFolded("expiry") && <td className={styles.td}><strong className={styles.environmentTiming}>{group.timingLabel}</strong></td>}
         {!fit.isFolded("node") && <td className={styles.td}>{group.nodeLabel}</td>}
-        <td className={styles.td}>{controllableVmids.length > 0
+        <td className={styles.td} data-align="end">{controllableVmids.length > 0
           ? <div className={styles.actions}>
               {groupAction && <MIcon name="hourglass_empty" size={16} spin />}
               <div className={styles.menuWrap}>
@@ -665,6 +665,7 @@ const resourceColumns = columnHelper.columns([
     header: () => <ColumnTitle index={7} />,
     cell: ({ row, rowState }) => <ResourceActionsCell resource={row.original} {...rowState} />,
     meta: {
+      align: "end",
       thClassName: styles.th,
       tdClassName: styles.td,
       tdProps: { "data-guide": "resource-mgmt-row-actions" },

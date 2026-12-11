@@ -66,28 +66,14 @@
   color: var(--color-text-muted);
 }
 
-/* 卡片內的小節標題（全域卡片的「AI API」） */
-.subTitle {
-  font-size: $font-size-14;
-  font-weight: $font-weight-700;
-  color: var(--color-text-primary);
-}
-
-/* 模型上限表的狀態標記（已下線、LiteLLM 未提供） */
-.statusTag {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px $spacing-8;
-  border-radius: $radius-pill;
+/* 模型上限表某列還不能存的原因（上限小於 1），在模型名稱下一行：
+   說明為什麼還不能存，不是錯誤，不用紅字 */
+.rowHint {
+  display: block;
+  margin-top: 2px;
   font-size: $font-size-12;
-  white-space: nowrap;
+  line-height: 1.5;
   color: var(--color-text-secondary);
-  background: var(--color-hover);
-}
-
-.statusTagDanger {
-  color: var(--color-danger);
-  background: color-mix(in srgb, var(--color-danger) 12%, transparent);
 }
 
 /* ── 表格：走共用 table mixin；列本身不可點，不給整列 hover ── */
@@ -96,9 +82,12 @@
   overflow-x: auto;
 }
 
-.table {
+/* 個別使用者覆寫表與 AI 模型上限表：欄寬與窄版收欄由各自的 FIT_COLUMNS（QuotasSection.jsx 的
+   QUOTA_FIT_COLUMNS、AiModelLimitsSection.jsx 的 MODEL_FIT_COLUMNS，useTableFit）決定，
+   DataTable 依它畫 colgroup 與 min-width；這裡只留 fixed layout（增減列時欄寬不跳） */
+.fitTable {
   @include table-base;
-  min-width: 640px;
+  table-layout: fixed;
 
   th {
     @include table-th;
@@ -111,19 +100,64 @@
   tbody tr {
     @include table-tr;
   }
+}
 
-  /* 欄寬：對象與數字欄固定，剩餘寬度全給最後的操作欄，
-     資料欄集中在左側，不會在對象與數字之間留一大段空白 */
-  .colTarget {
-    width: 280px;
-  }
+/* 表頭欄名下的說明（容量「依模型服務測定」）：比欄名細、可換行，觸控也看得到（不用 title） */
+.thSub {
+  display: block;
+  margin-top: 2px;
+  font-weight: $font-weight-400;
+  white-space: normal;
+}
 
-  /* 數字欄：等寬數字；與表頭一樣靠左（全站表格表頭與內容一律靠左對齊） */
-  .num {
-    width: 112px;
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
+/* 模型名稱、覆寫對象的信箱不截斷（這一列是誰全靠它），太長就換行 */
+.modelCell,
+.targetCell {
+  overflow-wrap: anywhere;
+}
+
+/* 數字欄：等寬數字；與表頭一樣靠左（全站表格表頭與內容一律靠左對齊） */
+.numCell {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 窄版收起的欄位，畫在第一欄下一行（模型的容量、覆寫對象的上限） */
+.foldedLine {
+  display: block;
+  margin-top: 2px;
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
+}
+
+/* 覆寫對象底下收起的上限：每段「欄名 值」整段換行，不從「無限制」中間斷開 */
+.foldedChunk {
+  white-space: nowrap;
+}
+
+/* 窄版收起的狀態標記，畫在模型名稱底下 */
+.foldedStatus {
+  display: block;
+  margin-top: 4px;
+}
+
+/* 上限欄：數字欄＋「下線」勾選排一列（欄寬放得下；更窄時勾選換到下一行） */
+.limitCell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $spacing-4 $spacing-16;
+}
+
+/* 上限是 1～1000 的數字：欄位被剩餘寬度撐寬時不跟著拉長 */
+.limitField {
+  flex: 0 1 96px;
+  min-width: 0;
+}
+
+/* 「下線」勾選跟數字欄同一列置中（共用勾選樣式是給直排表單的 flex-start） */
+.limitCell > .offlineToggle {
+  align-self: center;
 }
 
 /* 列上的淡底圖示鈕之間留 8px，同使用者管理、PVE 連線的列動作 */
@@ -239,7 +273,8 @@
 
   > input,
   > select,
-  .picker > input {
+  .picker > input,
+  .inputWithAction > input {
     @include form-control;
 
     &::placeholder {
@@ -254,8 +289,31 @@
   }
 }
 
-/* 「無限制」勾選：同 PVE 對話框的勾選列（16px 勾選框、14px 文字），不撐滿整欄 */
-.field .unlimitedToggle {
+/* 欄位＋緊貼在右邊的動作鈕（AI 模型上限的「加入」）：輸入框撐滿，鈕跟欄位同高、不被拉伸 */
+.inputWithAction {
+  display: flex;
+  align-items: center;
+  gap: $spacing-8;
+
+  > input {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  > button {
+    flex: none;
+  }
+}
+
+/* 新增模型欄（輸入框＋「加入」）：寬卡片時不拉到整列那麼長，窄卡片（開著 AI 助手）時撐滿 */
+.addModelField {
+  width: 100%;
+  max-width: 480px;
+}
+
+/* 「無限制」勾選、模型上限表的「下線」勾選：同 PVE 對話框的勾選列（16px 勾選框、14px 文字），不撐滿整欄 */
+.field .unlimitedToggle,
+.offlineToggle {
   display: inline-flex;
   align-self: flex-start;
   align-items: center;

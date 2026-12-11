@@ -796,8 +796,10 @@ function SpecActionsCell({ rowState }) {
 /* ── 欄位定義（模組層級：cell／header 會被當成元件掛載，render 裡新建會整格重掛） ── */
 const columnHelper = createColumnHelper();
 
+/* 操作欄靠右（align: "end"，見 DataTable） */
 function requestColumn(id, labelKey, cell) {
-  return columnHelper.display({ id, header: RequestHeader, cell, meta: { labelKey, thClassName: styles.th, tdClassName: styles.td } });
+  const align = id === "actions" ? "end" : undefined;
+  return columnHelper.display({ id, header: RequestHeader, cell, meta: { labelKey, align, thClassName: styles.th, tdClassName: styles.td } });
 }
 
 const REQUEST_COLUMNS = columnHelper.columns([

@@ -334,10 +334,6 @@ $card-meta-sep: 1.45em;
 /* 動作欄寬度固定，按鈕不換行也不壓縮，避免內容多寡影響版面。 */
 .rowActions { display: flex; align-items: center; gap: $spacing-8; flex-wrap: nowrap; > * { flex-shrink: 0; } }
 
-/* 動作欄右側留白比其他欄多一階，內容不會貼著表格邊緣 */
-.td:last-child {
-  padding-right: $spacing-24;
-}
 /* 有底色的列一律用 table-row-bg：底色同時給卡片模式用，改成卡片時整張卡片也是這個底色 */
 .pendingRow { @include table-row-bg(color-mix(in srgb, var(--color-info) 4%, var(--color-surface))); }
 

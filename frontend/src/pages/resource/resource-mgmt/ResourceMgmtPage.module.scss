@@ -344,11 +344,6 @@
   > * { flex-shrink: 0; }
 }
 
-/* 動作欄右側留白比其他欄多一階，內容不會貼著表格邊緣 */
-.td:last-child {
-  padding-right: $spacing-24;
-}
-
 /* ── Console button ──
    一般動作白底描邊；高度壓到 32px 跟旁邊的 ⋮ 等高，左右內距 10 讓英文 Terminal／Console 排得下 */
 .consoleBtn {

@@ -102,7 +102,7 @@ const SNAPSHOT_COLUMNS = columnHelper.columns([
     id: "actions",
     header: SnapshotHeader,
     cell: SnapshotActionsCell,
-    meta: { labelKey: "SnapshotsTab.colActions", thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdActions}` },
+    meta: { labelKey: "SnapshotsTab.colActions", align: "end", thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdActions}` },
   }),
 ]);
 

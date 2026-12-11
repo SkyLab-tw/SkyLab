@@ -212,7 +212,7 @@ const RULE_COLUMNS_WITH_ACTIONS = columnHelper.columns([
     id: "actions",
     header: RuleHeader,
     cell: RuleActionsCell,
-    meta: { labelKey: "FirewallCard.actionsCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdActions}` },
+    meta: { labelKey: "FirewallCard.actionsCol", align: "end", thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdActions}` },
   }),
 ]);
 

@@ -359,7 +359,7 @@ const templateColumns = columnHelper.columns([
     id: "actions",
     header: () => <ColumnTitle index={6} />,
     cell: ({ row, rowState }) => <TemplateMenuCell template={row.original} {...rowState} />,
-    meta: { thClassName: styles.th, tdClassName: styles.td },
+    meta: { align: "end", thClassName: styles.th, tdClassName: styles.td },
   }),
 ]);
 

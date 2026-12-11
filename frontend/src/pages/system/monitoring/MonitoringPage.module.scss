@@ -10,19 +10,33 @@
 }
 
 /* 節點趨勢的時間範圍切換：只影響本卡展開列的趨勢圖，放在表格上方靠右 */
-/* ── 叢集用量卡片 ── */
-/* 手機單欄（同 AI 監控的指標卡）：兩欄時運行狀態卡最窄要 158px，320 寬放不下兩欄、會把整頁撐出橫捲 */
+/* ── 叢集用量卡片 ──
+   欄數看內容區寬度（容器查詢），不看視窗：側欄、AI 助手開著時內容區可能只剩 600px，
+   用視窗寬度（≥ 992 就四欄）會硬排四欄，把標籤擠成一字一行、運行狀態的數字疊在一起。
+   門檻依實測（四欄 1:1:1:1.2）：
+   - 量測卡最窄約 207px（「記憶體用量」＋「100.0 %」一行，已用／總量換到下一行），整列 914px 以下就放不下；
+   - 運行狀態卡約 227px 以下「47/108」的分母會掉到下一行（整列 842px），比量測卡寬鬆；
+   1366、1440 筆電（930～1000px）四欄，AI 助手開著、1100 寬視窗與平板兩欄，手機一欄 */
+.statRowContainer {
+  container: overview-row / inline-size;
+}
+
 .statRow {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: $spacing-16;
+}
 
-  @include respond-to(sm) {
-    grid-template-columns: 1fr 1fr;
+@container overview-row (min-width: 440px) {
+  .statRow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
 
-  @include respond-to(lg) {
-    grid-template-columns: repeat(4, 1fr);
+/* 四欄時運行狀態卡比三張量測卡寬 1.2 倍：三個數字維持 24px、「47/108」一行放得下 */
+@container overview-row (min-width: 916px) {
+  .statRow {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.2fr);
   }
 }
 
@@ -32,33 +46,52 @@
   padding: $spacing-16;
   @include glass-surface($shadow: var(--shadow-sm));
   border-radius: $radius-16;
+  container: overview-card / inline-size;
 }
 
+/* 標籤、已用／總量、百分比：卡片窄（四欄的筆電寬度）時已用／總量換到下一行、用整張卡的寬度，
+   標籤與百分比對齊同一條基線；卡片寬時已用／總量回到標籤底下、百分比在右邊跨兩行（下方 @container） */
 .overviewTop {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: $spacing-8;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "label value"
+    "detail detail";
+  align-items: baseline;
+  gap: 2px $spacing-8;
   flex: 1;
 }
 
+/* 容器查詢量的是卡片內容寬（扣掉左右 16px 內距）：並排要「3.59 TB / 10.48 TB」＋「100.0 %」約 221px */
+@container overview-card (min-width: 230px) {
+  .overviewTop {
+    grid-template-areas:
+      "label value"
+      "detail value";
+    align-items: start;
+  }
+}
+
+/* 標籤與已用／總量直接當格線項目排（不另包一層） */
 .overviewInfo {
-  @include flex-column;
-  gap: 2px;
+  display: contents;
 }
 
 .overviewLabel {
+  grid-area: label;
   font-size: $font-size-12;
   color: var(--color-text-muted);
   font-weight: $font-weight-500;
 }
 
 .overviewValue {
+  grid-area: value;
   font-size: $font-size-32;
   font-weight: $font-weight-700;
   color: var(--color-text-primary);
   font-variant-numeric: tabular-nums;
   line-height: 1.1;
+  white-space: nowrap;
 }
 
 .overviewUnit {
@@ -69,6 +102,7 @@
 }
 
 .overviewDetail {
+  grid-area: detail;
   font-size: $font-size-12;
   color: var(--color-text-muted);
 }
@@ -503,12 +537,20 @@
 
 .usageCell {
   @include flex-column;
-  gap: 4px;
+  gap: 6px;
 }
 
+/* 百分比與「已用 / 總量」：中間至少留 8px；放不下時「已用 / 總量」整段換到下一行，
+   不會把單位（「GB」）單獨擠到下一行、貼在用量條上 */
 .usageMeta {
   @include flex-between;
+  flex-wrap: wrap;
+  gap: 2px $spacing-8;
   font-size: $font-size-12;
+
+  > span {
+    white-space: nowrap;
+  }
 }
 
 .mutedCell {

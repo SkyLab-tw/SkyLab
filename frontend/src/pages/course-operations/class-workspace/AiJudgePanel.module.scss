@@ -740,7 +740,7 @@ strong.reviewStatValue { font-size: $font-size-14; }
 
 .rubricTable th:nth-child(2) { width: 30%; }
 .rubricTable th:nth-child(4) { width: 136px; } /* 英文的 Supported／Not supported 徽章要約 100px，112 會被拆成 Supporte／d */
-.rubricTable th:last-child { width: 64px; } /* 32px 刪除鈕＋左右各 16px 內距；再窄按鈕會凸出表格右緣被裁掉 */
+.rubricTable th:last-child { width: 72px; } /* 32px 刪除鈕＋操作欄左 16、右 24px 內距；再窄按鈕會凸出表格右緣被裁掉 */
 
 /* 每一格都靠上對齊，第一行統一放在 36px 高的「首行」裡置中：
    標題欄、檢測方式的第一行字（上內距 7px＋行高約 20px）正好也落在這 36px 的中線，
