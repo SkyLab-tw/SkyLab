@@ -315,7 +315,7 @@ import MIcon from "../components/MIcon";
 | 後綴 | 用途 |
 |------|------|
 | `Out` | 元素離場動畫（如 `.powerMenuOut`） |
-| `Active` | 主動選中狀態（如 `.menuBtnActive`） |
+| `Active` | 主動選中狀態（如 `.tabActive`）；能用 `aria-selected`、`aria-expanded` 表達的狀態優先寫在屬性選擇器 |
 | `Disabled` | 禁用樣式（優先用 CSS `:disabled` 偽類） |
 
 ---
@@ -433,13 +433,16 @@ if (!(await confirm({ title, message, confirmText, danger: true }))) return;
 .btnGhostDanger   { @include btn-ghost($danger: true); }  // 淡紅底紅字變體（窄空間的刪除）
 .iconBtn          { @include btn-icon; }           // 32×32 圖示鈕，JSX 必帶 aria-label
 .iconBtnDanger    { @include btn-icon($danger: true); }   // 未 hover 前文字即為紅色
-.menuBtn          { @include btn-icon-secondary; } // 表格列的動作選單鈕（白底描邊），icon 一律 more_vert（⋮）
+.menuBtn          { @include btn-icon-secondary; } // 表格列的動作選單鈕（白底描邊），icon 一律 more_vert（⋮）；選單開著（aria-expanded="true"）時維持 hover 樣子
+.rowBtn           { @include btn-secondary; @include btn-row-compact; } // 表格列／卡片上跟 ⋮ 並排的文字鈕：高度壓到 32px，危險款換成 btn-danger-outline
 .dialogClose      { @include btn-dialog-close; }   // Dialog 專用右上關閉鈕：同 btn-icon($danger: true)，僅未 hover 無底色
 ```
 
 - 共用基底（mixin 內建）：高 36px、圓角 `$radius-8`、字級 14／500、
   hover 一律 `:not(:disabled)`、disabled 一律 `opacity: 0.5; cursor: not-allowed`
-- 頁面差異（寬度、margin、grid 位置）寫在 `@include` 之後；要更矮更小請先問是不是真的需要
+- 頁面差異（寬度、margin、grid 位置）寫在 `@include` 之後；要更矮更小請先問是不是真的需要。
+  唯一的例外是表格列／卡片上跟 ⋮ 並排的文字鈕：疊一層 `btn-row-compact`（32px、字級 13），不要自己寫高度
+- ⋮ 的「選單開著」不用另加 class：觸發鈕帶 `aria-expanded`，`btn-icon-secondary` 會自己顯示成按下的樣子
 - 既有頁面的「修飾類」家族（如表格列的 `.actionBtn.actionBtnDanger`）維持基類＋修飾寫法，
   但危險修飾類**未 hover 前文字就要是紅色**，且 hover 同樣必加 `:not(:disabled)`
 - 下拉選單裡的危險項（PowerMenu、頁首的 ⋮ ActionMenu）屬選單樣式，不在此六款之列
@@ -539,15 +542,15 @@ if (!(await confirm({ title, message, confirmText, danger: true }))) return;
 列表頁表格一律使用 `_mixins.scss` 的表格 mixin 組，**不要在頁面內重抄整組樣式**：
 
 ```scss
-.tableWrap { @include table-wrap; }        // 玻璃容器 + 圓角 + 橫向卷動
-.table     { @include table-base; min-width: 720px; }  // min-width 依內容自定，撐出卷動
+.tableWrap { @include table-wrap; }        // 玻璃容器 + 圓角
+.table     { @include table-base; }        // 內建卡片模式（規則四）
 .th        { @include table-th; }
 .tr        { @include table-tr; }          // 基底不含 hover，見下方規則
 .td        { @include table-td; }
 ```
 
 - 欄寬、對齊、特殊儲存格（`.thRight`、`.tdNowrap`…）等頁面差異寫在 `@include` 之後
-- RWD：表格區變窄時**先收次要欄位，收到底仍放不下才容器橫向卷動**（見規則四）；只有手機上也常用、操作鈕一定要按得到的表格（我的資源）收到底改成卡片
+- RWD：表格區變窄時**先收次要欄位，收到底仍放不下就改成卡片**（見規則四）；全站表格不橫捲
 - 表格嵌在既有卡片內時可只用 `table-base` / `table-th` / `table-tr` / `table-td`，省略外層 `table-wrap`
 - `<table>` 本身由 `components/DataTable`（TanStack Table，見[開發指南](/zh-TW/guides/development)）輸出，class 仍來自頁面自己的 SCSS Module：表格用 `className`、列用 `rowClassName(row)`、各欄在欄位定義的 `meta.thClassName`／`meta.tdClassName`
 
@@ -588,40 +591,51 @@ if (!(await confirm({ title, message, confirmText, danger: true }))) return;
 `MIcon` 一律 `aria-hidden`，螢幕閱讀器讀不到。若圖示編碼的資訊
 就寫在緊鄰的文字裡（型別、分類），它只是版面慣性，拿掉讓文字說話即可。
 
-#### 規則四：窄版先收欄，收到底才橫捲並固定首尾欄
+#### 規則四：窄版先收欄，收到底仍放不下就改成卡片
 
-筆電（1366 寬）的表格區約 944px，1440 寬開著 AI 助手時只剩約 567px。欄位多的表格整張橫捲時，
-第一欄（這一列是誰）會被捲出畫面。所以表格區變窄時：
+筆電（1366 寬）的表格區約 944px，1440 寬開著 AI 助手時只剩約 554～567px，手機只有約 325～380px。
+欄位多的表格整張橫捲時，第一欄（這一列是誰）與操作鈕會被捲出畫面、切掉一半。所以表格區變窄時：
 
 1. **依重要度收欄**：次要欄位收起，內容改畫在主欄裡的小字行（名稱欄第二行、狀態徽章底下）
-2. **收到底仍放不下才橫捲**，並固定第一欄（捲到哪都看得到是哪一列）；中間還留得下 160px 捲動空間時連最後一欄（操作）也固定
+2. **收到底仍放不下就改成卡片**（一列一張），任何寬度都一樣，**全站不橫捲**。不為了留住表格去縮欄寬（名稱會更常折行）：1440 開著 AI 助手放不下的表就是卡片
 
 ```jsx
 // 欄寬與收合順序只寫在這裡（模組層級常數）；fold 小的先收，沒有 fold 的欄永遠顯示
 const FIT_COLUMNS = Object.freeze([
+  { id: "select", width: 36, select: true },     // 勾選框欄：卡片模式放在卡片左上
   { id: "name", width: 230 },
   { id: "node", width: 85, fold: 1 },
   { id: "status", width: 150 },
   { id: "actions", width: 180 },
 ]);
+const CARD_DETAILS = Object.freeze(["node"]);     // 沒有詳情頁的表：點卡片原地展開列出的欄
 
 const fit = useTableFit(FIT_COLUMNS);             // hooks/useTableFit
-<div ref={fit.ref} className={styles.tableWrap}>  // 量會橫捲的那一層
-  <DataTable table={table} fit={fit} className={styles.table} />
+<div ref={fit.ref} className={styles.tableWrap}>  // 量表格外框
+  <DataTable table={table} fit={fit} cardDetails={CARD_DETAILS} className={styles.table} />
 </div>
 
-// 主欄（或自己畫 <td> 的列）用 context 判斷哪些欄收起了
+// 主欄（或自己畫 <td> 的列）用 context 判斷哪些欄收起了、是不是卡片
 const fit = useTableFitContext();                 // components/DataTable/TableFitContext
-{fit.isFolded("node") && <small>{resource.node}</small>}
+{fit.isFolded("node") && !fit.cards && <small>{resource.node}</small>}
 ```
 
 - `DataTable` 收到 `fit` 時自己畫 `<colgroup>` 與 `min-width`，跳過收起欄的表頭與儲存格；SCSS 只留 `table-layout: fixed`，**不再寫欄寬 class 與 min-width**
 - 自己畫 `<td>` 的列（群組列、建立中的列）要用 `useTableFitContext()` 跳過收起的欄，欄數才會對齊
 - 收起的內容放進「意思最近」的主欄：身分類（節點、環境、來源、VMID）進名稱欄，狀態類（IP、到期日、可見範圍）進狀態欄；光看值看不出是什麼的加欄名（「到期日 2026/12/31」）
-- 至少算到兩個寬度：1366 筆電（944px）不用捲；1440 開著 AI 助手（567px）收到只剩主要欄也放得下
-- 固定欄由 `table-base` 內建（`data-overflow="start|both"` 時才生效）。有自己底色的列（群組列、hover）用 `@include table-row-bg(色)` 設底色，固定欄才會跟同一列同色
-- 第一欄是勾選框時，在它的欄位設 `pinNext: true`：橫捲時勾選框和後面的名稱欄一起固定。表身要自己組（例如群組列和虛擬化的列各一個 tbody）時用 `DataTableShell`，收欄的 colgroup、min-width 與 context 由它處理
-- **卡片模式**（`useTableFit(FIT_COLUMNS, { cards: true })`）：收到底仍放不下時不橫捲，改標 `data-layout="cards"`，一列一張卡片——第一行是第一欄（名稱＋一行說明）與第二欄（狀態徽章，靠右），最底下一整行是最後一欄（操作，按鈕靠右，左邊可以放 IP 這類連線資訊），表頭不顯示。卡片不是把表格內容照搬：儲存格用 `useTableFitContext().cards` 只畫主要資訊（我的資源拿掉類型、VMID、預設的「個人申請」徽章與「無期限」，詳情頁看得到）。樣式由 `table-base`／`table-wrap` 內建（外框改透明、每列自己是玻璃卡，列的 `table-row-bg` 照樣當卡片底色）。只給手機上也常用的表格：橫捲時固定的名稱欄會蓋住操作鈕。目前只有我的資源（群組列與展開的機器列接成同一張卡）
+- 至少算到兩個寬度：1366 筆電（944px）不用收到底；1440 開著 AI 助手（約 554px）放不下就是卡片，要確認卡片看起來對
+- 有自己底色的列（群組列、hover、勾選）用 `@include table-row-bg(色)` 設底色，卡片模式整張卡片吃這個色
+- 表身要自己組（例如群組列和虛擬化的列各一個 tbody）時用 `DataTableShell`，收欄的 colgroup、min-width、卡片模式與 context 由它處理
+
+**卡片模式**（`data-layout="cards"`，樣式由 `table-base`／`table-wrap` 內建）：
+
+- **版面依「第幾個一般儲存格」排**：第 1 格（名稱＋一行灰色說明）在左上、第 2 格（狀態徽章或主要數值）靠右；第 3 格起各佔一整行；三格以上時最後一格是操作，排在最底下、按鈕靠右（左邊可以放 IP 這類資訊，給它 `margin-right: auto`；一行放不下時按鈕整組換到下一行，不擠壓按鈕）。表頭不顯示
+- **卡片不是把表格內容照搬**：只留「認得出是哪一列＋狀態＋1～2 項關鍵資訊」，儲存格用 `useTableFitContext().cards` 只畫主要資訊；收起欄的小字行在卡片上不畫。收到底後的欄位組合不適合這個排法（例如第二格是一大段文字）時，在欄位設 `cardFold: true`：表格模式照樣顯示、卡片模式才收，內容改畫進主欄
+- **其餘資訊點卡片看**：有詳情頁／詳情彈窗的表，點卡片走原本入口（列自己的 `onClick`）；沒有的傳 `cardDetails`（欄位 id 陣列），卡片右上多一顆開合鈕，點卡片（按鈕、連結、輸入框以外的地方）原地展開（共用 `Collapse`），依序列出「欄名：值」。欄名取表頭，表頭不是純文字時在欄位 `meta` 設 `cardLabel`；不是一欄的資訊（例如表格裡寫在名稱底下的說明）寫成 `{ id, label, render }`，render 回傳空值時那一項不列；儲存格在展開區收到 `cardDetail: true`，需要時畫完整版（例如位址全部列出、不再摺疊）；頁面自己的展開列在卡片模式不畫，內容改放展開區
+- **操作**：每張卡片只放一顆主要動作（保留文字）＋⋮（`ActionMenu`），其他動作進選單；核准／駁回這種成對的保留兩顆
+- **勾選框**：勾選欄在 `FIT_COLUMNS` 設 `select: true`，卡片模式放在卡片左上（儲存格標 `data-card-part="select"`）；自己畫的列在同一個位置放別的控制（群組開合鈕）或留空時也要標，名稱才不會被排到第二格。批量列（`BatchBar`）不變
+- 底色：外框是 `table-wrap` 時外框改透明、每列自己是玻璃卡；表格嵌在別的卡片裡（沒有 `table-wrap`）時卡片是白底細框（玻璃卡裡的內容區塊一律白底）
+- 我的資源：群組列與展開的機器列接成同一張卡；卡片上是「名稱＋狀態」、一行說明（系統，有環境名稱與到期日才多寫；預設的 Custom 不寫）、按鈕列左邊的 IP 與對外網址（機器開著才放）。說明行一段一個 `<span>`、分隔點由樣式畫（`CardMeta`／`.cardMeta`），折行時整段換行，行尾不會掛著一個點
 - 目前用在：我的資源、資源管理、機器範本、GPU 管理、我的申請、AI API 金鑰與申請紀錄、AI 金鑰申請審核、AI 金鑰管理、AI 監控、課程環境範本管理、IP 管理、背景任務、稽核日誌、系統監控
 
 #### 規則五：資料多時依性質挑分頁、虛擬捲動或載入更多
@@ -708,7 +722,7 @@ const selected = shown.filter((r) => selection.isSelected(r.id));
 - **回不去的動作**（刪除、移除、封存、拒絕）用 `danger`，放在 `BatchDivider` 後面的最右邊，先確認並列出名稱（最多 5 個，其餘「等 N」）
 - **批量審核（核准／拒絕）**用共用的 `components/BatchReviewDialog`：列出這次會處理的項目（最多 5 筆）＋一段共用的審核備註（選填，寫進每一筆）；`tone="reject"` 是紅色警告圖示＋危險鈕，`tone="approve"` 是主色圖示＋主要鈕。核准放一般動作、拒絕放 `BatchDivider` 後面。核准會佔用資源的（申請審核由後端挑節點並預留）`runBatch` 傳 `concurrency: 1` 一筆一筆送，失敗的保留勾選並把原因帶進提示
 - 沒有後端批量 API 時用 `utils/runBatch` 逐筆呼叫單筆 API（預設同時 4 筆，一筆失敗不影響其他筆）
-- 勾選中的列底色用 `@include row-selected;`（自己就是卡片的清單列傳 `var(--color-surface)`）
+- 勾選中的列底色：表格的 `<tr>` 用 `@include table-row-selected;`（表格模式疊在每一格上，改成卡片時淡主色疊在整張卡片的底色上，卡片不會變透）；自己就是卡片的清單列用 `@include row-selected(var(--color-surface));`
 - 導覽用的 `data-guide` 等屬性可以直接傳給 `DataToolbar`（掛在工具列外框），讓導覽步驟框住整條「篩選＋搜尋」；只想框住搜尋框時傳給 `ToolbarSearch`
 - **搜尋框**一律用 `ToolbarSearch`（36px，Esc 清除），不要手寫；需要明顯的清除鈕時加 `clearable`，有字時右側出現 ✕，清完游標留在框裡
 - **加了勾選欄要重算寬度**：清單列用 grid 時，一行排完或分兩行要看**容器寬度**（`container-type: inline-size`＋`@container`），不要看視窗——側邊欄出現（≥1024）後內容比 992 時還窄，用視窗切會在 1024～1180 之間撐出橫向捲動

@@ -314,7 +314,7 @@ Separate variants with an underscore `_` rather than BEM's `--`:
 | Suffix | Purpose |
 |------|------|
 | `Out` | Exit animation of an element (e.g. `.powerMenuOut`) |
-| `Active` | Actively selected state (e.g. `.menuBtnActive`) |
+| `Active` | Actively selected state (e.g. `.tabActive`); states that `aria-selected` or `aria-expanded` can express go in an attribute selector instead |
 | `Disabled` | Disabled styling (prefer the CSS `:disabled` pseudo-class) |
 
 ---
@@ -432,13 +432,16 @@ Buttons always use the button mixin family (six variants) from `_mixins.scss`; *
 .btnGhostDanger   { @include btn-ghost($danger: true); }  // light-red tint with red text (delete in tight spaces)
 .iconBtn          { @include btn-icon; }           // 32×32 icon button; the JSX must carry aria-label
 .iconBtnDanger    { @include btn-icon($danger: true); }   // text is red even before hover
-.menuBtn          { @include btn-icon-secondary; } // action menu button in table rows (white with outline); the icon is always more_vert (⋮)
+.menuBtn          { @include btn-icon-secondary; } // action menu button in table rows (white with outline); the icon is always more_vert (⋮); keeps its hover look while the menu is open (aria-expanded="true")
+.rowBtn           { @include btn-secondary; @include btn-row-compact; } // text button beside the ⋮ in a table row or card: 32px tall; use btn-danger-outline for the destructive one
 .dialogClose      { @include btn-dialog-close; }   // dialog-only top-right close button: same as btn-icon($danger: true) but with no background at rest
 ```
 
 - Shared base (built into the mixins): 36px tall, `$radius-8` corners, 14px / 500 text,
   hover always scoped to `:not(:disabled)`, disabled always `opacity: 0.5; cursor: not-allowed`
-- Page-specific differences (width, margin, grid placement) go after the `@include`; if you want something shorter or smaller, first ask whether it is really needed
+- Page-specific differences (width, margin, grid placement) go after the `@include`; if you want something shorter or smaller, first ask whether it is really needed.
+  The one exception is a text button beside the ⋮ in a table row or card: add `btn-row-compact` (32px, 13px text) instead of writing your own height
+- The ⋮ needs no extra class for "menu open": give the trigger `aria-expanded` and `btn-icon-secondary` shows it pressed
 - Existing "modifier class" families on some pages (such as `.actionBtn.actionBtnDanger` in table rows) keep the base + modifier form,
   but a danger modifier **must show red text before hover**, and its hover must also include `:not(:disabled)`
 - Danger items inside dropdown menus (PowerMenu, the ⋮ ActionMenu in page headers) are menu styles and are not among these six variants
@@ -538,15 +541,15 @@ Enable/disable toggles that **take effect immediately always use the shared `Swi
 List-page tables always use the table mixin family from `_mixins.scss`; **do not copy the whole set of styles into a page**:
 
 ```scss
-.tableWrap { @include table-wrap; }        // glass container + rounded corners + horizontal scrolling
-.table     { @include table-base; min-width: 720px; }  // set min-width to fit the content so it scrolls
+.tableWrap { @include table-wrap; }        // glass container + rounded corners
+.table     { @include table-base; }        // card mode built in (Rule 4)
 .th        { @include table-th; }
 .tr        { @include table-tr; }          // the base has no hover, see the rule below
 .td        { @include table-td; }
 ```
 
 - Page-specific differences such as column widths, alignment and special cells (`.thRight`, `.tdNowrap`, …) go after the `@include`
-- Responsive behaviour: when the table area gets narrow, **fold secondary columns first, and only scroll the container horizontally once even the folded table does not fit** (see Rule 4); only a table that is also used a lot on phones and whose action buttons must stay reachable (My resources) turns into cards once fully folded
+- Responsive behaviour: when the table area gets narrow, **fold secondary columns first, and turn into cards once even the folded table does not fit** (see Rule 4); no table on the site scrolls horizontally
 - When a table is embedded inside an existing card you may use only `table-base` / `table-th` / `table-tr` / `table-td` and omit the outer `table-wrap`
 - The `<table>` itself is rendered by `components/DataTable` (TanStack Table, see the [development guide](/guides/development)), and the classes still come from the page's SCSS Module: `className` for the table, `rowClassName(row)` for rows, and `meta.thClassName` / `meta.tdClassName` on each column
 
@@ -587,40 +590,51 @@ The default `table-layout: auto` computes column widths from **the content of ev
 `MIcon` is always `aria-hidden`, so screen readers cannot read it. If the information the icon encodes
 is already written in the adjacent text (type, category), it is just layout habit — remove it and let the text speak.
 
-#### Rule 4: fold columns first when narrow; scroll and pin the first and last columns only as a last resort
+#### Rule 4: fold columns first when narrow; turn into cards once even that does not fit
 
-On a 1366-wide laptop the table area is about 944px; at 1440 with the AI assistant open it is only about 567px. When a wide table scrolls as a whole,
-the first column (which row this is) scrolls out of view. So when the table area gets narrow:
+On a 1366-wide laptop the table area is about 944px; at 1440 with the AI assistant open it is only about 554–567px, and a phone has only about 325–380px.
+When a wide table scrolls as a whole, the first column (which row this is) and the action buttons scroll out of view or get cut in half. So when the table area gets narrow:
 
 1. **Fold columns by importance**: secondary columns are hidden and their content is drawn as small lines inside a main column (the second line of the name column, under the status badge)
-2. **Only when even the folded table does not fit**, scroll horizontally and pin the first column (you can always see which row it is); the last column (actions) is pinned too when the middle still keeps 160px to scroll
+2. **Once even the folded table does not fit, turn into cards** (one per row), at any width — **no table scrolls horizontally**. Do not shrink column widths to keep the table (names wrap more often): a table that does not fit at 1440 with the AI assistant open becomes cards
 
 ```jsx
 // Column widths and fold order live only here (a module-level constant); lower fold folds first, columns without fold always show
 const FIT_COLUMNS = Object.freeze([
+  { id: "select", width: 36, select: true },     // checkbox column: top left of the card in card mode
   { id: "name", width: 230 },
   { id: "node", width: 85, fold: 1 },
   { id: "status", width: 150 },
   { id: "actions", width: 180 },
 ]);
+const CARD_DETAILS = Object.freeze(["node"]);     // tables without a details page: columns listed when a card opens in place
 
 const fit = useTableFit(FIT_COLUMNS);             // hooks/useTableFit
-<div ref={fit.ref} className={styles.tableWrap}>  // measure the element that scrolls
-  <DataTable table={table} fit={fit} className={styles.table} />
+<div ref={fit.ref} className={styles.tableWrap}>  // measure the table wrapper
+  <DataTable table={table} fit={fit} cardDetails={CARD_DETAILS} className={styles.table} />
 </div>
 
-// Main cells (and rows that draw their own <td>) read which columns are folded from context
+// Main cells (and rows that draw their own <td>) read which columns are folded, and whether it is cards, from context
 const fit = useTableFitContext();                 // components/DataTable/TableFitContext
-{fit.isFolded("node") && <small>{resource.node}</small>}
+{fit.isFolded("node") && !fit.cards && <small>{resource.node}</small>}
 ```
 
 - With `fit`, `DataTable` draws the `<colgroup>` and `min-width` itself and skips the header and cells of folded columns; the SCSS keeps only `table-layout: fixed` — **no more column width classes or min-width**
 - Rows that draw their own `<td>` (group rows, rows still being created) must skip folded columns with `useTableFitContext()` so the column count lines up
 - Put folded content in the main column closest in meaning: identity (node, environment, source, VMID) goes into the name column, state (IP, expiry, visibility) goes under the status; add the column name when the value alone is unclear ("Expiry 2026/12/31")
-- Check at least two widths: a 1366 laptop (944px) does not scroll; 1440 with the AI assistant open (567px) fits once folded down to the main columns
-- Pinning is built into `table-base` (it only applies with `data-overflow="start|both"`). Rows with their own background (group rows, hover) set it with `@include table-row-bg(colour)` so the pinned cells match the rest of the row
-- When the first column is a checkbox, set `pinNext: true` on it: when scrolling, the checkbox and the name column after it stay pinned together. Pages that build their own body (for example one tbody for group rows and one for virtualized rows) use `DataTableShell`, which handles the fold colgroup, min-width and context
-- **Card mode** (`useTableFit(FIT_COLUMNS, { cards: true })`): when even the folded table does not fit it does not scroll; the table is marked `data-layout="cards"` and each row becomes a card — the first line holds the first column (name plus one line of detail) and the second column (status badge, on the right), the last column (actions) fills the bottom line with its buttons on the right and room for connection details such as the IP on the left, and the header is hidden. A card is not the table squeezed down: cells read `useTableFitContext().cards` and draw only the main details (My resources drops the type, VMID, the default "Personal" badge and "No expiry", all still on the details page). The styles are built into `table-base` / `table-wrap` (the wrapper turns transparent, each row is its own glass card, and a row's `table-row-bg` still becomes the card background). Only for tables that are used a lot on phones: when scrolling, the pinned name column covers the action buttons. Currently only My resources (a group row and its expanded machine rows join into one card)
+- Check at least two widths: a 1366 laptop (944px) does not fold all the way; at 1440 with the AI assistant open (about 554px) a table that does not fit is cards — make sure the cards look right
+- Rows with their own background (group rows, hover, selected) set it with `@include table-row-bg(colour)`; in card mode the whole card takes that colour
+- Pages that build their own body (for example one tbody for group rows and one for virtualized rows) use `DataTableShell`, which handles the fold colgroup, min-width, card mode and context
+
+**Card mode** (`data-layout="cards"`, styles built into `table-base` / `table-wrap`):
+
+- **Layout goes by the position among ordinary cells**: cell 1 (name plus one grey line) top left, cell 2 (status badge or main figure) on the right; from cell 3 on each takes a full line; with three or more cells the last one is the actions, placed at the bottom with the buttons on the right (room on the left for details such as the IP, give it `margin-right: auto`; when one line cannot hold both, the buttons move to the next line as a group instead of being squeezed). The header is hidden
+- **A card is not the table squeezed down**: keep only what identifies the row, its status and one or two key details; cells read `useTableFitContext().cards` and draw only the main details, and the small folded lines are not drawn on cards. When the columns left after folding do not suit this layout (for example cell 2 is a long text), set `cardFold: true` on that column: it still shows in the table and folds only in card mode, with its content drawn into the main cell
+- **The rest is one tap away**: tables with a details page or details dialog open it from the card as before (the row's own `onClick`); tables without one pass `cardDetails` (an array of column ids), which adds a toggle at the top right — tapping the card (anywhere except its buttons, links and inputs) opens it in place (the shared `Collapse`) and lists "column: value" in order. Labels come from the header; set `cardLabel` in the column `meta` when the header is not plain text. Information that is not a column (for example a description the table draws under the name) goes in as `{ id, label, render }`; an item whose render returns an empty value is left out. Cells in the details receive `cardDetail: true` and can draw a full version there (for example every address, not collapsed); a page's own expanded row is not drawn in card mode, its content goes into the details
+- **Actions**: each card has one primary action (with its text) plus ⋮ (`ActionMenu`), the rest go into the menu; paired actions such as approve / reject keep both buttons
+- **Checkboxes**: set `select: true` on the checkbox column in `FIT_COLUMNS` and it sits at the top left of the card (the cell is marked `data-card-part="select"`); rows drawn by hand that put another control there (a group toggle) or leave it empty must mark it too, so the name is not laid out as cell 2. The batch bar (`BatchBar`) is unchanged
+- Background: with a `table-wrap` the wrapper turns transparent and each row is its own glass card; a table embedded in another card (no `table-wrap`) gets white cards with a thin border (content blocks inside glass cards are always white)
+- My resources: a group row and its expanded machine rows join into one card; the card shows "name + status", one grey line (the system, plus the environment name and the expiry date when there is one; the default `Custom` environment is left out), and the IP and public URLs on the left of the button row while the machine is running. Each part of the grey line is its own `<span>` and the separator dots are drawn in CSS (`CardMeta` / `.cardMeta`), so a part wraps as a whole and no dot is left hanging at the end of a line
 - Currently used on: My resources, Resource management, Machine templates, GPU management, My requests, AI API keys and request history, AI key request review, AI key management, AI monitoring, Course environment templates, IP management, Background jobs, Audit logs, System monitoring
 
 #### Rule 5: with lots of rows, choose pagination, virtual scrolling or load more by the kind of data
@@ -707,7 +721,7 @@ const selected = shown.filter((r) => selection.isSelected(r.id));
 - **Irreversible actions** (delete, remove, archive, reject) use `danger`, sit at the far right after a `BatchDivider`, and confirm first with the names listed (up to 5, then "and N more")
 - **Batch review (approve / reject)** uses the shared `components/BatchReviewDialog`: it lists the items about to be processed (up to 5) plus one shared review note (optional, saved on every item). `tone="reject"` shows the red warning icon and a danger button; `tone="approve"` shows the primary-colour icon and a primary button. Approve sits with the normal actions, reject goes after a `BatchDivider`. When approving takes up resources (request review: the backend picks a node and reserves capacity), pass `concurrency: 1` to `runBatch` so requests go one at a time; the failed ones stay ticked and the reason goes into the toast
 - When there is no batch API on the backend, use `utils/runBatch` to call the single-item API one by one (4 at a time by default; one failure doesn't stop the rest)
-- Ticked rows get `@include row-selected;` for their background (list rows that are cards themselves pass `var(--color-surface)`)
+- Ticked rows: a table `<tr>` gets `@include table-row-selected;` (tints each cell as a table; as a card the tint sits on top of the card's own background, so the card never turns see-through); list rows that are cards themselves use `@include row-selected(var(--color-surface));`
 - Guide attributes such as `data-guide` can be passed straight to `DataToolbar` (attached to the toolbar's outer frame), so a tour step can spotlight the whole filters + search bar; pass them to `ToolbarSearch` to spotlight just the search box
 - **Search boxes** always use `ToolbarSearch` (36px, Esc clears) — don't hand-roll one. Add `clearable` when a visible clear button helps: an ✕ appears on the right while there is text, and focus stays in the box after clearing
 - **Re-check widths after adding a checkbox column**: when list rows use grid, decide between one line and two lines by the **container width** (`container-type: inline-size` + `@container`), not the viewport — once the sidebar appears (≥1024) the content area is narrower than at 992, so a viewport switch overflows sideways between 1024 and 1180

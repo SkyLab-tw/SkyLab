@@ -1,6 +1,9 @@
+import { useId, useState } from "react";
 import { flexRender } from "@tanstack/react-table";
 import { useTranslation } from "react-i18next";
-import { TableFitContext, useTableFitContext } from "./TableFitContext";
+import Collapse from "../Collapse/Collapse";
+import MIcon from "../MIcon";
+import { DataTableCardContext, TableFitContext, useDataTableCardContext, useTableFitContext } from "./TableFitContext";
 
 /**
  * TanStack Table 的共用渲染：表頭與列都從 table 實例來，樣式仍是各頁自己的 SCSS Module class
@@ -25,11 +28,18 @@ import { TableFitContext, useTableFitContext } from "./TableFitContext";
  *
  * 窄版收欄：傳 `fit`（hooks/useTableFit 的結果）時，`<colgroup>` 與 min-width 由 fit 的欄寬畫，
  * 收起的欄不畫表頭與儲存格；fit 也經 TableFitContext 交給列與儲存格（useTableFitContext）。
- * 收起的欄寫在 `data-folded`（空白分隔，SCSS 用 `[data-folded~="id"]`）；
- * 收到底仍放不下時標 `data-overflow="start|both"`，table-base 會固定第一欄（both 連最後一欄）；
- * 第一欄是勾選框（欄位設 pinNext）時另標 `data-pin-lead="2"`，連後面的名稱欄一起固定。
- * `useTableFit(columns, { cards: true })` 的表格收到底仍放不下時改標 `data-layout="cards"`（一列一張卡片），
- * 不畫 colgroup 與 min-width，排版由 table-base／table-wrap 的卡片樣式接手。
+ * 收起的欄寫在 `data-folded`（空白分隔，SCSS 用 `[data-folded~="id"]`）。
+ * 收到底仍放不下時標 `data-layout="cards"`（一列一張卡片，全站不橫捲），不畫 colgroup 與 min-width，
+ * 排版由 table-base／table-wrap 的卡片樣式接手；勾選框欄（fit 欄位設 select）的儲存格標 `data-card-part="select"`，放卡片左上。
+ *
+ * 卡片點了原地展開：沒有詳情頁的表格傳 `cardDetails`（欄位 id 陣列，例如 ["vmid", "ip_address"]），
+ * 卡片模式時每張卡片右上多一顆開合鈕、底下多一段展開區，依序列出這些欄的「表頭：儲存格」；
+ * 點卡片空白處也會開合（點按鈕、連結、輸入框與展開區本身不算）。展開區的標籤預設取表頭，
+ * 表頭不是純文字（排序鈕）時在欄位 meta 設 `cardLabel`（字串或 ({ lang }) => 字串）。
+ * 不是欄位的項目（例如表格裡跟名稱寫在同一格的描述）寫成 `{ id, label, render: ({ row, rowState }) => 內容 }`，
+ * render 回傳 null／空字串時那一項不列；加 `wide: true` 時欄名與內容各佔一整行（圖表這類放不進值那一欄的內容）。
+ * 展開過才畫，render 裡要抓資料的元件（趨勢圖）點開才會抓。
+ * 有詳情頁／詳情彈窗的表格不傳，列自己的 onClick（進詳情）照舊。
  *
  * 表身要自己組的頁面（例如兩個 tbody：群組列一個、虛擬化的列一個）用 `DataTableShell`：
  * 它畫 <table>、收欄的 colgroup／min-width／data-* 屬性與 TableFitContext，表頭與表身由 children 給。
@@ -50,13 +60,14 @@ export default function DataTable({
   after = null,
   rows,
   hideHeader = false,
+  cardDetails = null,
   ...rest
 }) {
   /* 同 DataTableCells：rows 陣列只在 data 變時換，Compiler 依它快取的話，只改 meta／columns 時整段列不會重畫 */
   "use no memo";
   const bodyRows = rows ?? table.getRowModel().rows;
   return (
-    <DataTableShell table={table} fit={fit} className={className} style={style} colgroup={colgroup} {...rest}>
+    <DataTableShell table={table} fit={fit} className={className} style={style} colgroup={colgroup} cardDetails={cardDetails} {...rest}>
       {!hideHeader && <DataTableHead table={table} rowClassName={headerRowClassName} />}
       <tbody {...bodyProps}>
         {children}
@@ -74,31 +85,58 @@ export default function DataTable({
   );
 }
 
+/* 點卡片開合時不算的地方：卡片上的按鈕、連結、輸入框、選單，以及展開區本身（裡面的字要能選取複製） */
+const CARD_CLICK_IGNORE = "a, button, input, select, textarea, label, summary, [role='button'], [role='menu'], [role='menuitem'], [role='checkbox'], [role='switch'], [data-card-part='details']";
+
 /** <table> 外框：收欄時畫 colgroup、min-width、data-* 屬性並提供 TableFitContext；沒傳 fit 就是一般的 <table> */
-export function DataTableShell({ table, fit = null, className, style, colgroup = null, children, ...rest }) {
+export function DataTableShell({ table, fit = null, className, style, colgroup = null, cardDetails = null, onClick, children, ...rest }) {
   "use no memo"; // fit 換了（收起的欄變了）整個外框要重畫
-  const pinLead = fit?.overflow && fit.pinLead > 1 ? fit.pinLead : undefined;
+  const [openCards, setOpenCards] = useState(() => new Set());
   /* 卡片模式（fit.cards）：沒有欄寬可言，不畫 colgroup、不撐 min-width */
-  const fitStyle = fit && {
-    ...style,
-    ...(fit.cards ? null : { minWidth: fit.minWidth }),
-    ...(pinLead ? { "--table-pin-offset": `${fit.pinOffset}px` } : null),
+  const fitStyle = fit && (fit.cards ? style : { ...style, minWidth: fit.minWidth });
+  const cardContext = fit?.cards && cardDetails?.length
+    ? {
+      details: cardDetails,
+      isOpen: (rowId) => openCards.has(rowId),
+      toggle: (rowId) => setOpenCards((previous) => {
+        const next = new Set(previous);
+        if (next.has(rowId)) next.delete(rowId);
+        else next.add(rowId);
+        return next;
+      }),
+    }
+    : null;
+  /* 點卡片空白處＝按那張卡片的開合鈕。用委派而不是每列掛 onClick：列可能是頁面自己畫的 <tr>（renderRow）。
+     只認 DOM 裡真的在表格內的點擊：從列裡開出的對話框、選單是 portal，React 事件會冒泡上來，不能算 */
+  const handleClick = (event) => {
+    onClick?.(event);
+    if (!cardContext || event.defaultPrevented) return;
+    const { target } = event;
+    if (!(target instanceof Element) || !event.currentTarget.contains(target)) return;
+    if (target.closest(CARD_CLICK_IGNORE)) return;
+    if (globalThis.getSelection?.()?.toString()) return; // 剛選取了一段字，不是要開合
+    const toggleCell = [...(target.closest("tr")?.children ?? [])].find((cell) => cell.dataset.cardPart === "toggle");
+    if (toggleCell) cardContext.toggle(toggleCell.dataset.rowId);
   };
   const content = (
     <table
       className={className}
       style={fit ? fitStyle : style}
-      data-overflow={fit?.overflow ?? undefined}
       data-folded={fit?.foldedIds.length ? fit.foldedIds.join(" ") : undefined}
-      data-pin-lead={pinLead}
       data-layout={fit?.cards ? "cards" : undefined}
+      onClick={cardContext || onClick ? handleClick : undefined}
       {...rest}
     >
       {fit ? (!fit.cards && <FitColgroup table={table} fit={fit} />) : colgroup}
       {children}
     </table>
   );
-  return fit ? <TableFitContext.Provider value={fit}>{content}</TableFitContext.Provider> : content;
+  if (!fit) return content;
+  return (
+    <TableFitContext.Provider value={fit}>
+      <DataTableCardContext.Provider value={cardContext}>{content}</DataTableCardContext.Provider>
+    </TableFitContext.Provider>
+  );
 }
 
 /* 收欄表格的欄寬：每個顯示中的欄一個 <col>，寬度取 fit（欄寬只寫在 useTableFit 的欄位表一處） */
@@ -157,14 +195,88 @@ export function DataTableCells({ row, rowState }) {
   const lang = i18n?.language;
   /* 收欄時跳過收起的欄；訂閱 context，視窗變寬變窄時即使列元件被快取，儲存格也會重畫 */
   const fit = useTableFitContext();
-  return row.getAllCells().filter((cell) => !fit.isFolded(cell.column.id)).map((cell) => {
+  const card = useDataTableCardContext();
+  const cells = row.getAllCells();
+  const shown = cells.filter((cell) => !fit.isFolded(cell.column.id)).map((cell) => {
     const meta = cell.column.columnDef.meta ?? {};
     const tdClassName = typeof meta.tdClassName === "function" ? meta.tdClassName(row) : meta.tdClassName;
     const tdProps = typeof meta.tdProps === "function" ? meta.tdProps(row) : meta.tdProps;
     return (
-      <td key={cell.id} className={tdClassName} {...tdProps}>
+      <td key={cell.id} className={tdClassName} data-card-part={cell.column.id === fit.selectId ? "select" : undefined} {...tdProps}>
         {flexRender(cell.column.columnDef.cell, { ...cell.getContext(), rowState, lang })}
       </td>
     );
   });
+  if (!card) return shown;
+  return (
+    <>
+      {shown}
+      <CardExpand row={row} cells={cells} card={card} rowState={rowState} lang={lang} />
+    </>
+  );
+}
+
+/* 卡片的開合鈕（右上）與展開區（按鈕列上方）：展開區依 cardDetails 的順序列出「表頭：儲存格」（或項目自己的 label 與 render）。
+   展開過才畫內容（收合時留著，動畫才播得完）；沒展開過的卡片不畫，長清單不用先算每一列的明細 */
+function CardExpand({ row, cells, card, rowState, lang }) {
+  "use no memo";
+  const { t } = useTranslation("components");
+  const detailsId = useId();
+  const open = card.isOpen(row.id);
+  const [rendered, setRendered] = useState(open);
+  if (open && !rendered) setRendered(true);
+  const table = cells[0]?.getContext().table;
+  const headers = rendered ? table?.getFlatHeaders() ?? [] : [];
+  /* 字串是欄位 id（找對應的儲存格），物件是不是欄位的項目（自己帶 label 與 render） */
+  const items = rendered
+    ? card.details
+        .map((detail) => (typeof detail === "string" ? cells.find((cell) => cell.column.id === detail) : detail))
+        .filter(Boolean)
+    : [];
+  const label = t("DataTable.cardDetails");
+  return (
+    <>
+      <td data-card-part="toggle" data-row-id={row.id}>
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={detailsId}
+          aria-label={label}
+          title={label}
+          onClick={() => card.toggle(row.id)}
+        >
+          <MIcon name="expand_more" size={20} />
+        </button>
+      </td>
+      <td data-card-part="details" id={detailsId}>
+        <Collapse open={open}>
+          {rendered && (
+            <dl>
+              {items.map((item) => {
+                if (!item.column) {
+                  const value = item.render({ row, rowState, lang });
+                  if (value == null || value === "") return null;
+                  return (
+                    <div key={item.id} data-wide={item.wide || undefined}>
+                      <dt>{item.label}</dt>
+                      <dd>{value}</dd>
+                    </div>
+                  );
+                }
+                const meta = item.column.columnDef.meta ?? {};
+                const header = headers.find((candidate) => candidate.column.id === item.column.id);
+                const cardLabel = typeof meta.cardLabel === "function" ? meta.cardLabel({ lang }) : meta.cardLabel;
+                return (
+                  <div key={item.id}>
+                    <dt>{cardLabel ?? (header ? flexRender(header.column.columnDef.header, { ...header.getContext(), lang }) : item.column.id)}</dt>
+                    <dd>{flexRender(item.column.columnDef.cell, { ...item.getContext(), rowState, lang, cardDetail: true })}</dd>
+                  </div>
+                );
+              })}
+            </dl>
+          )}
+        </Collapse>
+      </td>
+    </>
+  );
 }

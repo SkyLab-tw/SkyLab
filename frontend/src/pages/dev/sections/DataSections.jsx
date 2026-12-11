@@ -96,7 +96,7 @@ export function TablesSection() {
       id="tables"
       title="表格與清單工具列 Tables / DataToolbar"
       refs={["@include table-wrap / table-base / table-th / table-tr / table-tr-clickable / table-td", "@include row-selected", "components/DataToolbar（DataToolbar、BatchBar、BatchAction、BatchDivider、SelectCheckbox、ToolbarSearch）", "hooks/useRowSelection", "components/PowerMenu", "components/DataTable（TanStack 列渲染）"]}
-      intro="列表頁表格一律用表格 mixin 組；RWD 是容器橫向捲動，不轉卡片。整列 hover 變色＝這一列可以點（tr 自己有 onClick 才疊 table-tr-clickable）。勾選後工具列原地換成批量列；勾選狀態下點整列也是勾選。"
+      intro={'列表頁表格一律用表格 mixin 組；RWD 先收次要欄（useTableFit），收到底仍放不下就一列一張卡片（DataTable 的 data-layout="cards"），全站不橫捲。整列 hover 變色＝這一列可以點（tr 自己有 onClick 才疊 table-tr-clickable）。勾選後工具列原地換成批量列；勾選狀態下點整列也是勾選。'}
     >
       <Demo label="篩選＋搜尋，勾選後換成批量列；⋮ 開真的 PowerMenu（portal）" plain>
         <DataToolbar

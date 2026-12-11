@@ -499,6 +499,7 @@
   "Pagination.page": "第 {{page}} 頁",
   "Pagination.jump": "前往 <input/> 頁",
   "Pagination.jumpLabel": "前往頁數（共 {{totalPages}} 頁）",
+  "DataTable.cardDetails": "詳細資訊",
   "FeedbackDialog.title": "回報問題或建議",
   "FeedbackDialog.hint": "遇到問題或有想法？直接在這裡告訴我們，說不清楚就附上截圖。內容只有管理員看得到。",
   "FeedbackForm.category": "回饋類型",

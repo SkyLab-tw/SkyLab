@@ -439,6 +439,8 @@
 .iconBtnDanger    { @include btn-icon($danger: true); }
 .menuBtn          { @include btn-icon-secondary; }
 .dialogClose      { @include btn-dialog-close; }
+.rowBtn           { @include btn-secondary; @include btn-row-compact; }
+.rowBtnDanger     { @include btn-danger-outline; @include btn-row-compact; }
 
 /* 聊天面板共用組：AI 助手與檢查表助理同一套 */
 .chatHeaderBtn    { @include chat-header-btn; }

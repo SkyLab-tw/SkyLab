@@ -499,6 +499,7 @@
   "Pagination.page": "{{page}} ページ",
   "Pagination.jump": "<input/> ページへ",
   "Pagination.jumpLabel": "移動先のページ（全 {{totalPages}} ページ）",
+  "DataTable.cardDetails": "詳細",
   "FeedbackDialog.title": "問題の報告・ご提案",
   "FeedbackDialog.hint": "問題やご意見があれば、ここからお知らせください。説明しにくいときはスクリーンショットを添付できます。内容は管理者のみ閲覧できます。",
   "FeedbackForm.category": "フィードバックの種類",
