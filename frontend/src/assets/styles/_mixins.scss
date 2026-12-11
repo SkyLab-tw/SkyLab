@@ -243,6 +243,9 @@
      勾選框（data-card-part="select"）在名稱左邊，開合鈕（DataTable 的 cardDetails）在最右邊
    - 第三欄起各佔一整行；三欄以上時最後一欄是操作，排在最底下、按鈕靠右，
      前面可以放一段靠左的資訊（例如 IP，給它 margin-right: auto）；一行放不下時後面的按鈕整組換到下一行，不擠壓按鈕
+   - 只有名稱與操作兩欄的表（沒有狀態欄，操作欄標了 data-align="end"）：操作照樣排在最底下，不擠在名稱右邊
+   - 要整行寬度的內容格（可編輯的欄位這類放不進右上角的）：欄位 meta 的 tdProps 標 data-card-part="row"，
+     不算進名稱／狀態／操作的位置，自己佔一整行，排在第一行之後、展開區與操作之前
    - 展開區（data-card-part="details"）在操作上方，「欄名：值」兩欄排
    表頭不顯示。各列在卡片模式只畫該畫的（useTableFitContext 的 cards），版面交給這裡。
    卡片底色沿用列自己的 table-row-bg（群組列、建立中的列、hover）；沒有底色的列在 table-wrap 裡是玻璃卡，
@@ -325,7 +328,8 @@
 
     /* 三欄以上時最後一欄是操作：排在展開區後面（order），按鈕靠右。
        :not(:empty)：沒有能做的動作時整格交給上面的 td:empty 藏起來（這條權重較高，不排除會蓋掉它） */
-    > tbody > tr > :nth-child(n + 3 of #{$cell}):nth-last-child(1 of #{$cell}):not(:empty) {
+    > tbody > tr > :nth-child(n + 3 of #{$cell}):nth-last-child(1 of #{$cell}):not(:empty),
+    > tbody > tr > [data-align="end"]:nth-child(2 of #{$cell}):nth-last-child(1 of #{$cell}):not(:empty) {
       order: 1;
       display: flex;
       flex-wrap: wrap;
@@ -338,6 +342,19 @@
        沒有勾選框、開合鈕時那兩軌是 0 寬，等於整行；有開合鈕時不會疊在鈕底下 */
     > tbody > tr > :nth-child(1 of #{$cell}):nth-last-child(1 of #{$cell}) {
       grid-column: title / toggle;
+    }
+
+    /* 只有名稱與操作兩欄的表：第二欄是操作（data-align="end"）時不放右上角，跟其他表一樣排在最底下一行 */
+    > tbody > tr > [data-align="end"]:nth-child(2 of #{$cell}):nth-last-child(1 of #{$cell}) {
+      grid-row: auto;
+      grid-column: title / end;
+      margin: 12px 0 0;
+    }
+
+    /* 要整行寬度的內容格（data-card-part="row"）：佔一整行 */
+    > tbody > tr > [data-card-part="row"] {
+      grid-column: title / end;
+      margin-top: 12px;
     }
 
     > tbody > tr > [data-card-part="select"] {

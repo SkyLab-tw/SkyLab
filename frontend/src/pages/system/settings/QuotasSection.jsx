@@ -284,7 +284,8 @@ function LimitCell({ value }) {
    欄寬只寫在這裡：對象放得下 student01@campus.edu.tw 這類信箱，更長的換行；數字欄放得下表頭
    （英文「Memory (MB)」「Instances」）與「無限制」；操作欄放兩顆 32px 圖示鈕加左右內距（16＋24）。
    全部 764px：1366 筆電不用收；1440 開著 AI 助手（約 550px）收掉磁碟、記憶體剩 532px；
-   再窄收到底仍放不下才橫捲並固定對象欄 */
+   再窄（手機）收到底仍放不下就改成卡片：信箱、一行「CPU · 記憶體」，編輯、刪除兩顆在卡片底部；
+   磁碟與台數點卡片展開（QUOTA_CARD_DETAILS） */
 const QUOTA_FIT_COLUMNS = Object.freeze([
   { id: "user_email", width: 220 },
   { id: "max_cpu_cores", width: 96, fold: 4 },
@@ -302,11 +303,15 @@ const LIMIT_FOLDS = Object.freeze([
   { id: "max_instances", title: (t) => t("QuotasTab.colInstanceCount") },
 ]);
 
-/* 對象欄：信箱，接著是窄版收起的上限（「記憶體 (MB) 32768 · 磁碟 (GB) 200」） */
+/* 卡片上只寫 CPU 與記憶體（最常調的兩項），磁碟與台數在卡片展開區 */
+const CARD_LIMIT_IDS = Object.freeze(["max_cpu_cores", "max_memory_mb"]);
+const QUOTA_CARD_DETAILS = Object.freeze(["max_disk_gb", "max_instances"]);
+
+/* 對象欄：信箱，接著是窄版收起的上限（「記憶體 (MB) 32768 · 磁碟 (GB) 200」）；卡片上只接 CPU 與記憶體 */
 function TargetCell({ quota }) {
   const { t } = useTranslation("system");
   const fit = useTableFitContext();
-  const folded = LIMIT_FOLDS.filter(({ id }) => fit.isFolded(id));
+  const folded = LIMIT_FOLDS.filter(({ id }) => (fit.cards ? CARD_LIMIT_IDS.includes(id) : fit.isFolded(id)));
   return (
     <>
       {quota.user_email ?? "—"}
@@ -495,11 +500,12 @@ export default function QuotasSection({ onDirtyChange }) {
           <EmptyState icon="data_usage" title={t("QuotasTab.emptyNoOverrides")}
             action={<button type="button" className={styles.btnPrimary} onClick={() => setDialog({ mode: "create" })}><MIcon name="add" size={16} />{t("QuotasTab.addQuota")}</button>} />
         ) : (
-          <div ref={fit.ref} className={styles.tableScroll}>
+          <div ref={fit.ref} className={`${styles.tableScroll} ${styles.tableInset}`}>
             <DataTable
               table={table}
               fit={fit}
               className={styles.fitTable}
+              cardDetails={QUOTA_CARD_DETAILS}
               renderRow={(row) => (
                 <tr key={row.id}>
                   <DataTableCells row={row} rowState={{ deleting: deleting === row.original.id }} />

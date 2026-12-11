@@ -397,21 +397,37 @@ describe("窄版收欄（樣式規範表格規則二、四）", () => {
       "fable-aQuotasTab.colAiCapacity 120QuotasTab.aiModelOnline",
     );
     expect(row("retired-x").cells[0].textContent).toBe("retired-xQuotasTab.aiModelOffline");
-    expect(host.querySelector("table").dataset.overflow).toBeUndefined();
+    expect(host.querySelector("table").dataset.layout).toBeUndefined();
   });
 
-  test("再窄收到底，移除鈕留在最後的操作欄", async () => {
+  test("手機寬度收到底仍放不下改成卡片：模型＋狀態一行、上限欄整行照樣可改，容量點卡片展開，移除鈕在操作格", async () => {
     tableWidth = 400;
     await render();
-    expect(headers()).toEqual(["QuotasTab.colAiModel", "QuotasTab.colAiUserRpm", "QuotasTab.colActions"]);
-    expect(row("retired-x").cells[0].textContent).toContain("QuotasTab.aiModelOffline");
+    expect(host.querySelector("table").dataset.layout).toBe("cards");
+    /* 第一格：名稱＋狀態徽章，不寫容量 */
+    expect(row("fable-a").cells[0].textContent).toBe("fable-aQuotasTab.aiModelOnline");
+    expect(row("retired-x").cells[0].textContent).toBe("retired-xQuotasTab.aiModelOffline");
+    /* 上限欄佔一整行、寫出欄名，數字照樣可以改 */
+    const limitCell = limitInput("fable-a").closest("td");
+    expect(limitCell.dataset.cardPart).toBe("row");
+    expect(limitCell.textContent).toContain("QuotasTab.colAiUserRpm");
+    await typeInto(limitInput("fable-a"), "9");
+    expect(limitInput("fable-a").value).toBe("9");
+    /* 已存的模型操作格是空的（卡片上不佔位） */
+    expect(row("fable-a").querySelector('td[data-align="end"]').childElementCount).toBe(0);
+
+    /* 容量在展開區，只寫欄名、不帶表頭的說明小字 */
+    const toggle = row("fable-a").querySelector('[data-card-part="toggle"] button');
+    await act(async () => toggle.click());
+    const details = row("fable-a").querySelector('[data-card-part="details"]');
+    expect(details.querySelector("dt").textContent).toBe("QuotasTab.colAiCapacity");
+    expect(details.querySelector("dd").textContent).toBe("120");
 
     await typeInto(host.querySelector("#ai-model-new"), "fable-new");
     await act(async () => button("QuotasTab.aiModelAdd").click());
-    const cells = row("fable-new").cells;
-    expect(cells[0].textContent).toContain("QuotasTab.aiModelNotServed");
-    const remove = cells[cells.length - 1].querySelector(
-      'button[aria-label="QuotasTab.aiModelRemoveNewAria:fable-new"]',
+    expect(row("fable-new").cells[0].textContent).toContain("QuotasTab.aiModelNotServed");
+    const remove = row("fable-new").querySelector(
+      'td[data-align="end"] button[aria-label="QuotasTab.aiModelRemoveNewAria:fable-new"]',
     );
     await act(async () => remove.click());
     expect(row("fable-new")).toBeNull();

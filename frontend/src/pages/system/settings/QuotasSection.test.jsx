@@ -224,7 +224,7 @@ describe("個別使用者覆寫表窄版收欄（樣式規範表格規則二、�
     ]);
     expect(targetCell().textContent).toBe("a@example.edu");
     expect(foldedLine()).toBeUndefined();
-    expect(overrides().querySelector("table").getAttribute("data-overflow")).toBeNull();
+    expect(overrides().querySelector("table").getAttribute("data-layout")).toBeNull();
   });
 
   test("開著 AI 助手（約 550px）先收磁碟、記憶體，改畫在對象底下，不橫捲", async () => {
@@ -238,7 +238,7 @@ describe("個別使用者覆寫表窄版收欄（樣式規範表格規則二、�
     expect(foldedChunks()).toEqual(["QuotasTab.fieldMemoryMb 16384", "QuotasTab.fieldDiskGb 100"]);
     /* 「·」前面是不斷行空白，黏在前一段尾巴 */
     expect(foldedLine()).toBe("QuotasTab.fieldMemoryMb 16384 · QuotasTab.fieldDiskGb 100");
-    expect(overrides().querySelector("table").getAttribute("data-overflow")).toBeNull();
+    expect(overrides().querySelector("table").getAttribute("data-layout")).toBeNull();
   });
 
   test("再窄四個上限都收進對象底下，照欄位順序；0 顯示無限制", async () => {
@@ -253,6 +253,31 @@ describe("個別使用者覆寫表窄版收欄（樣式規範表格規則二、�
       "QuotasTab.fieldDiskGb QuotasTab.unlimited",
       "QuotasTab.colInstanceCount 5",
     ]);
-    expect(overrides().querySelector("table").getAttribute("data-overflow")).toBeNull();
+    expect(overrides().querySelector("table").getAttribute("data-layout")).toBeNull();
+  });
+
+  test("手機寬度收到底仍放不下改成卡片：信箱＋CPU／記憶體，磁碟與台數點卡片展開，編輯、刪除照樣在", async () => {
+    await renderAt(300);
+    expect(overrides().querySelector("table").getAttribute("data-layout")).toBe("cards");
+    expect(targetCell().textContent).toContain("a@example.edu");
+    expect(foldedChunks()).toEqual(["CPU 8", "QuotasTab.fieldMemoryMb 16384"]);
+
+    const card = overrides().querySelector("tbody tr");
+    const actions = card.querySelector('td[data-align="end"]');
+    expect([...actions.querySelectorAll("button")].map((b) => b.getAttribute("aria-label"))).toEqual([
+      "QuotasTab.editQuotaTitle",
+      "QuotasTab.deleteQuotaTitle",
+    ]);
+
+    const toggle = card.querySelector('[data-card-part="toggle"] button');
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const details = card.querySelector('[data-card-part="details"]');
+    expect([...details.querySelectorAll("dt")].map((el) => el.textContent)).toEqual([
+      "QuotasTab.fieldDiskGb",
+      "QuotasTab.colInstanceCount",
+    ]);
+    expect([...details.querySelectorAll("dd")].map((el) => el.textContent)).toEqual(["100", "5"]);
   });
 });

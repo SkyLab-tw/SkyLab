@@ -77,9 +77,15 @@
 }
 
 /* ── 表格：走共用 table mixin；列本身不可點，不給整列 hover ── */
-/* 表格嵌在卡片內（卡片 overflow: hidden 保圓角），橫向卷動由 .tableScroll 提供 */
+/* 表格嵌在卡片內（卡片 overflow: hidden 保圓角）；收到底仍放不下時改成卡片，不橫捲 */
 .tableScroll {
   overflow-x: auto;
+}
+
+/* 表格直接貼著卡片邊（個別使用者覆寫）：改成卡片時四周留內距。
+   只加內距不動框線，useTableFit 量的 clientWidth 不變，不會在門檻上來回切換 */
+.tableInset:has(> table[data-layout="cards"]) {
+  padding: $spacing-16;
 }
 
 /* 個別使用者覆寫表與 AI 模型上限表：欄寬與窄版收欄由各自的 FIT_COLUMNS（QuotasSection.jsx 的
@@ -147,6 +153,29 @@
   flex-wrap: wrap;
   align-items: center;
   gap: $spacing-4 $spacing-16;
+}
+
+/* 卡片上的第一行：模型名稱在左、狀態徽章靠右；名稱太長就換行，徽章不被擠壓 */
+.cardHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: $spacing-8;
+
+  > :first-child {
+    min-width: 0;
+  }
+
+  > :last-child {
+    flex-shrink: 0;
+  }
+}
+
+/* 卡片上的上限欄名：自己一行，數字欄與「下線」排下一行 */
+.limitLabel {
+  flex: 0 0 100%;
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
 }
 
 /* 上限是 1～1000 的數字：欄位被剩餘寬度撐寬時不跟著拉長 */

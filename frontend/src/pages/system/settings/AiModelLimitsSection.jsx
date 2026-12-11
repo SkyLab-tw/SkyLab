@@ -72,7 +72,8 @@ function capacityText(row, t) {
    容量欄放得下表頭「模型容量（每分鐘）」；上限欄放得下 96px 輸入框＋「下線」勾選（英文「Offline」也同一行）；
    狀態欄放得下一個狀態徽章（英文「Not online yet」）；操作欄放一顆 32px 圖示鈕加左右內距（16＋24）。
    全部 762px：1366 筆電（約 900px）不用收；1440 開著 AI 助手（約 520px）收掉容量、狀態剩 462px；
-   再窄收到底仍放不下才橫捲並固定模型欄（中間留得下捲動空間時連操作欄也固定）。
+   再窄（手機）收到底仍放不下就改成卡片：第一行模型名稱＋狀態徽章，下一行整行是上限欄
+   （欄名、數字欄與「下線」勾選，照樣可以直接改）；容量點卡片展開；還沒存的新模型多一顆移除鈕在卡片底部。
    加入、移除模型會增減整列：欄寬由這裡固定（colgroup＋fixed layout），不跟著內容跳 */
 const MODEL_FIT_COLUMNS = Object.freeze([
   { id: "model", width: 170 },
@@ -131,11 +132,27 @@ function RowActions({ row, table }) {
   );
 }
 
-/* 模型欄：名稱，接著是收起的容量、這一列還不能存的原因（第一欄一定看得到）、收起的狀態 */
+/* 模型欄：名稱，接著是收起的容量、這一列還不能存的原因（第一欄一定看得到）、收起的狀態。
+   卡片上名稱與狀態徽章排第一行（徽章靠右），容量不寫（在展開區） */
 function ModelCell({ row }) {
   const { t } = useTranslation("system");
   const fit = useTableFitContext();
   const capacity = capacityText(row, t);
+  if (fit.cards) {
+    return (
+      <>
+        <span className={styles.cardHead}>
+          <span>{row.model}</span>
+          <StatusContent row={row} />
+        </span>
+        {row.problem && (
+          <span id={row.hintId} className={styles.rowHint}>
+            {t(`QuotasTab.${row.problem}`)}
+          </span>
+        )}
+      </>
+    );
+  }
   return (
     <>
       {row.model}
@@ -159,11 +176,14 @@ function ModelCell({ row }) {
 }
 
 /* 上限欄：數字（最少 1，空白＝不限）＋「下線」勾選；勾了下線數字欄停用、清空顯示，取消勾選時數字還原
-   （同配額表單的「無限制」勾選）。都是按儲存才生效，所以用勾選框、不用 Switch */
+   （同配額表單的「無限制」勾選）。都是按儲存才生效，所以用勾選框、不用 Switch。
+   卡片上沒有表頭，欄名寫在數字欄上一行 */
 function LimitCell({ row, table }) {
   const { t } = useTranslation("system");
+  const fit = useTableFitContext();
   return (
     <div className={styles.limitCell}>
+      {fit.cards && <span className={styles.limitLabel}>{t("QuotasTab.colAiUserRpm")}</span>}
       <div className={`${styles.field} ${styles.limitField}`}>
         <input
           ref={(el) => table.options.meta.registerInput(row.model, el)}
@@ -210,6 +230,8 @@ const modelColumns = columnHelper.columns([
   columnHelper.accessor("user_rpm", {
     header: () => <ColTitle name="colAiUserRpm" />,
     cell: ({ row, table }) => <LimitCell row={row.original} table={table} />,
+    /* 卡片上佔一整行（table-cards 的 data-card-part="row"），不擠在右上角 */
+    meta: { tdProps: { "data-card-part": "row" } },
   }),
   columnHelper.display({
     id: "status",
@@ -225,6 +247,17 @@ const modelColumns = columnHelper.columns([
 ]);
 
 const modelRowProps = (row) => ({ "data-model": row.original.model });
+
+/* 卡片點開後列出的項目：容量（表頭帶說明小字，展開區只寫欄名） */
+function modelCardDetails(t) {
+  return [
+    {
+      id: "capacity",
+      label: t("QuotasTab.colAiCapacity"),
+      render: ({ row }) => capacityText(row.original, t) ?? "—",
+    },
+  ];
+}
 
 /* onDirtyChange：有未儲存的修改時回報給資源政策頁，由頁面統一攔跳離（一頁一個守衛） */
 export default function AiModelLimitsSection({ onDirtyChange }) {
@@ -355,6 +388,7 @@ export default function AiModelLimitsSection({ onDirtyChange }) {
               fit={fit}
               className={styles.fitTable}
               rowProps={modelRowProps}
+              cardDetails={modelCardDetails(t)}
             />
           </div>
         )}
