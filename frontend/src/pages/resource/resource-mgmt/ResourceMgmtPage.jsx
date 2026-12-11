@@ -94,10 +94,11 @@ function useColumns() {
    狀態欄 150px 是為了收進來的 IP 與「到期日 2026/12/31」一行放得下（英文的欄名較長，日期換到第二行）；
    操作欄的主控台／終端機鈕加 ⋮ 與右側留白約 175px（同「我的資源」），日文的「ターミナル」較寬，只吃掉一點右側留白。
    全部欄 1291px，1920 桌機不用收；1366／1440 筆電（表格區約 929～1018px）收掉節點、到期日、環境後 896px；
-   收到只剩勾選、名稱、狀態、操作合計 556px，1100 寬視窗（約 678px）、1440 開著 AI 助手（約 567px）都放得下；
-   手機（約 448px）才橫捲並固定首尾欄（勾選、操作） */
+   收到只剩勾選、名稱、狀態、操作合計 556px，1100 寬視窗（約 678px）放得下；
+   1440 開著 AI 助手（約 554～567px）、手機放不下就改成一台一張卡片（不橫捲）：勾選框在左上、名稱＋「節點 · 到期日」、
+   狀態徽章、主控台＋⋮；來源、環境、IP 點卡片進詳情頁看（整列本來就能點進詳情） */
 const RESOURCE_MGMT_FIT_COLUMNS = Object.freeze([
-  { id: "select", width: 36, pinNext: true },
+  { id: "select", width: 36, select: true },
   { id: "name", width: 190 },
   { id: "kind", width: 190, fold: 4 },
   { id: "env", width: 160, fold: 3 },
@@ -217,15 +218,17 @@ function EnvironmentMachineRow({ machine, onUpdated }) {
       className={`${styles.tr} ${styles.environmentMachineRow} ${canOpenDetail ? styles.trClickable : ""}`}
       onClick={canOpenDetail ? openDetail : undefined}
     >
-      <td className={styles.td} />
+      {/* 勾選欄的位置（機器列不能勾）：標成勾選格，卡片模式才不會被當成名稱 */}
+      <td className={styles.td} data-card-part="select" />
       <td className={styles.td}>
         <div className={`${styles.nameCell} ${styles.environmentMachineName}`}>
           <span className={styles.machineBranch} aria-hidden="true">└</span>
           <div>
             <div className={styles.namePrimary}>{machine.name}</div>
-            <div className={styles.nameSub}>{joinMeta(machine.role, type.label, specLabel, foldedNode)}</div>
+            {/* 卡片只留角色與類型，規格、節點、系統進詳情頁看 */}
+            <div className={styles.nameSub}>{fit.cards ? joinMeta(machine.role, type.label) : joinMeta(machine.role, type.label, specLabel, foldedNode)}</div>
             {/* 課程機器的名稱本來就取自 os 欄（老師取的機器名），跟名稱一樣就不再寫一行 */}
-            {foldedOs && <div className={styles.nameSub}>{foldedOs}</div>}
+            {foldedOs && !fit.cards && <div className={styles.nameSub}>{foldedOs}</div>}
           </div>
         </div>
       </td>
@@ -236,7 +239,7 @@ function EnvironmentMachineRow({ machine, onUpdated }) {
       </td>}
       <td className={styles.td}>
         <StatusBadge status={machine.status} />
-        {fit.isFolded("ip") && hasConnection && <FoldedLine><MachineIpValue machine={machine} /></FoldedLine>}
+        {fit.isFolded("ip") && !fit.cards && hasConnection && <FoldedLine><MachineIpValue machine={machine} /></FoldedLine>}
       </td>
       {!fit.isFolded("ip") && <td className={styles.td}><MachineIpValue machine={machine} /></td>}
       {!fit.isFolded("expiry") && <td className={styles.td}><span className={styles.noAction}>{t("ResourceMgmtPage.unifiedManagement")}</span></td>}
@@ -249,7 +252,7 @@ function EnvironmentMachineRow({ machine, onUpdated }) {
         {actionLoading && <MIcon name="hourglass_empty" size={16} spin />}
         {canControl && <div className={styles.menuWrap}>
           {menu.open && <PowerMenu resource={resource} actionLoading={actionLoading} onControl={handleControl} onClose={() => setMenuOpen(false)} anchorRef={menuBtnRef} closing={menu.closing} />}
-          <button ref={menuBtnRef} type="button" className={`${styles.menuBtn} ${menu.open ? styles.menuBtnActive : ""}`} onClick={() => setMenuOpen((value) => !value)} title={t("ResourceMgmtPage.powerControlTitle")} aria-label={t("ResourceMgmtPage.powerControlTitle")} aria-haspopup="menu" aria-expanded={menuOpen}><MIcon name="more_vert" size={18} /></button>
+          <button ref={menuBtnRef} type="button" className={styles.menuBtn} onClick={() => setMenuOpen((value) => !value)} title={t("ResourceMgmtPage.powerControlTitle")} aria-label={t("ResourceMgmtPage.powerControlTitle")} aria-haspopup="menu" aria-expanded={menuOpen}><MIcon name="more_vert" size={18} /></button>
         </div>}
       </div></td>
     </tr>
@@ -315,7 +318,8 @@ function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onR
           toggleExpanded();
         }}
       >
-        <td className={styles.td}>
+        {/* 開合鈕在勾選欄的位置：卡片模式跟勾選框一樣放在名稱左邊 */}
+        <td className={styles.td} data-card-part="select">
           <button
             type="button"
             className={styles.environmentToggle}
@@ -329,11 +333,14 @@ function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onR
         <td className={styles.td}>
           <div className={styles.nameCell}>
             <div>
-              <NameLine badge={fit.isFolded("kind") && kindBadge}>
+              <NameLine badge={fit.isFolded("kind") && !fit.cards && kindBadge}>
                 <div className={styles.namePrimary}>{group.title}</div>
               </NameLine>
+              {/* 卡片：台數＋時限（課程時段、快速練習剩餘時間）；來源、環境、節點不擠在卡片上 */}
               <div className={styles.nameSub}>
-                {joinMeta(countLabel, fit.isFolded("env") && envLabel, fit.isFolded("node") && group.nodeLabel)}
+                {fit.cards
+                  ? <>{countLabel}{group.timingLabel && <> · <span className={styles.metaChunk}>{group.timingLabel}</span></>}</>
+                  : joinMeta(countLabel, fit.isFolded("env") && envLabel, fit.isFolded("node") && group.nodeLabel)}
               </div>
             </div>
           </div>
@@ -345,7 +352,7 @@ function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onR
         </td>}
         <td className={styles.td}>
           <span className={`${styles.badge} ${styles[`badge_${allRunning ? "success" : "info"}`]}`}>{t("ResourceMgmtPage.runningCount", { running, total: group.machines.length })}</span>
-          {fit.isFolded("expiry") && group.timingLabel && <FoldedLine><strong className={styles.environmentTiming}>{group.timingLabel}</strong></FoldedLine>}
+          {fit.isFolded("expiry") && !fit.cards && group.timingLabel && <FoldedLine><strong className={styles.environmentTiming}>{group.timingLabel}</strong></FoldedLine>}
         </td>
         {/* IP 欄在群組列沒有內容，收起就不畫 */}
         {!fit.isFolded("ip") && <td className={styles.td}><span className={styles.noAction}>—</span></td>}
@@ -367,10 +374,10 @@ function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onR
                   anchorRef={menuBtnRef}
                   closing={menu.closing}
                 />}
-                <button ref={menuBtnRef} type="button" className={`${styles.menuBtn} ${menu.open ? styles.menuBtnActive : ""}`} onClick={() => setMenuOpen((value) => !value)} title={t("ResourceMgmtPage.groupPowerTitle")} aria-label={t("ResourceMgmtPage.groupPowerTitle")} aria-haspopup="menu" aria-expanded={menuOpen}><MIcon name="more_vert" size={18} /></button>
+                <button ref={menuBtnRef} type="button" className={styles.menuBtn} onClick={() => setMenuOpen((value) => !value)} title={t("ResourceMgmtPage.groupPowerTitle")} aria-label={t("ResourceMgmtPage.groupPowerTitle")} aria-haspopup="menu" aria-expanded={menuOpen}><MIcon name="more_vert" size={18} /></button>
               </div>
             </div>
-          : <span className={styles.noAction}>—</span>}</td>
+          : !fit.cards && <span className={styles.noAction}>—</span>}</td>
       </tr>
       {expanded && machines.map((machine) => (
         <EnvironmentMachineRow key={machine.id} machine={machine} onUpdated={onUpdated} />
@@ -417,13 +424,32 @@ function RowSelectCell({ resource, selected, canSelect, onToggleSelect }) {
   );
 }
 
-/* 窄版收欄時名稱欄多畫：來源徽章接在名稱後面、節點接在第二行後面、環境另起一行 */
+/* 窄版收欄時名稱欄多畫：來源徽章接在名稱後面、節點接在第二行後面、環境另起一行。
+   卡片只寫「節點 · 到期日」（有到期日才寫，「無期限」不佔位）；類型、來源、環境進詳情頁看 */
 function ResourceNameCell({ resource }) {
   const { t } = useTranslation("resource");
   const fit = useTableFitContext();
   const typeMap = useTypeMap();
   const type = typeMap[resource.type] ?? { label: resource.type, icon: "computer" };
   const typeLabel = `${type.label}${resource.vmid > 0 ? t("ResourceMgmtPage.vmidSuffix", { vmid: resource.vmid }) : ""}`;
+  if (fit.cards) {
+    const hasExpiry = isExpiryFromWindow(resource) || Boolean(resource.expiry_date);
+    const node = resource.node && resource.node !== "—" ? resource.node : null;
+    return (
+      <div className={styles.nameCell}>
+        <div>
+          <div className={styles.namePrimary}>{resource.name}</div>
+          {(node || hasExpiry) && (
+            <div className={styles.nameSub}>
+              {node}
+              {node && hasExpiry && " · "}
+              {hasExpiry && <span className={styles.metaChunk}>{t("ResourceMgmtPage.columnExpiry")} <ResourceExpiryCell resource={resource} compact /></span>}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className={styles.nameCell}>
       <div>
@@ -457,6 +483,7 @@ function ResourceStatusCell({ resource }) {
   const { t } = useTranslation("resource");
   const fit = useTableFitContext();
   const hasConnection = resource.ip_address || (resource.public_urls ?? []).length > 0;
+  if (fit.cards) return <StatusBadge status={resource.status} />;
   return <>
     <StatusBadge status={resource.status} />
     {fit.isFolded("ip") && hasConnection && <FoldedLine><ResourceIpValue resource={resource} /></FoldedLine>}
@@ -508,7 +535,10 @@ function ResourceActionsCell({
 }) {
   const { t } = useTranslation("resource");
   const statusMap = useStatusMap();
+  const fit = useTableFitContext();
   if (!isLive) {
+    /* 卡片右上已經有狀態徽章，不再寫一次；格子空著就不佔卡片底下那一行 */
+    if (fit.cards) return null;
     return (
       <span className={styles.noAction}>
         {statusMap[resource.status]?.label ?? "—"}
@@ -544,7 +574,7 @@ function ResourceActionsCell({
         <button
           ref={menuBtnRef}
           type="button"
-          className={`${styles.menuBtn} ${menuOpen ? styles.menuBtnActive : ""}`}
+          className={styles.menuBtn}
           onClick={onToggleMenu}
           title={t("ResourceMgmtPage.powerControlTitle")}
           aria-label={t("ResourceMgmtPage.powerControlTitle")}

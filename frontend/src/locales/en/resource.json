@@ -386,6 +386,7 @@
   "TemplatesPage.pageTitle": "Templates",
   "TemplatesPage.loadingTemplates": "Loading templates…",
   "TemplatesPage.emptyTitle": "No templates yet",
+  "TemplatesPage.cardDescription": "Description",
   "TemplatesPage.columnName": "Name",
   "TemplatesPage.columnVmid": "VMID",
   "TemplatesPage.columnType": "Type",

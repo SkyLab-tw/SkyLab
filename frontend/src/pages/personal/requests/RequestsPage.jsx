@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
@@ -24,6 +24,7 @@ import useDialogPresence from "../../../hooks/useDialogPresence";
 import { useQueryView } from "../../../hooks/useQueryLoadState";
 import RequestFormPage from "./RequestFormPage";
 import MIcon from "../../../components/MIcon";
+import ActionMenu from "../../../components/ActionMenu/ActionMenu";
 import Modal from "../../../components/Modal/Modal";
 import SharedEmptyState from "../../../components/EmptyState/EmptyState";
 import ErrorState from "../../../components/ErrorState/ErrorState";
@@ -144,11 +145,12 @@ function getSpecDisplay(req, t) {
    欄寬只寫在這裡：狀態欄要放「徽章＋旁邊的說明圖示」同一行，加寬不了（收到底的三欄 560px 已經貼著
    開著 AI 助手時的 567px），所以帶說明圖示的狀態英文要短：等待資源釋出寫 Waitlisted，
    原本的 Waiting for Resources 自己就佔滿整欄，沙漏會掉到下一行；收進預約期間底下的申請時間
-   （欄名＋日期）也要一行放得下，英文欄名寫 Requested 不寫 Requested At。操作欄的按鈕放不下時會換行，
-   寬度以最寬的單顆（英文 Go to My Resources）為準，中文的「重試＋撤銷」同一行放得下。
+   （欄名＋日期）也要一行放得下，英文欄名寫 Requested 不寫 Requested At。操作欄只放一顆主要動作＋⋮，
+   寬度以最寬的單顆（英文 Go to My Resources）為準。
    全部欄 1400px；1440（約 1003px）還留得下系統（970px），1366 筆電（約 929～944px）收到只剩
-   資源、規格、預約期間、狀態、操作（850px）；收到底只剩三欄 560px，1440 開著 AI 助手（約 567px）也放得下，
-   再窄才橫捲並固定資源欄 */
+   資源、規格、預約期間、狀態、操作（850px）；收到底只剩三欄 560px，1440 開著 AI 助手時沒有直向捲軸（約 567px）還放得下，
+   清單長到出現捲軸（約 552px）就放不下。再窄（手機）改成一筆一張卡片：資源名稱＋預約期間、狀態徽章、一顆主要動作（其餘進 ⋮）；
+   其他欄點卡片開申請詳情看（跟點整列一樣），卡片上不再列 */
 const REQUEST_FIT_COLUMNS = Object.freeze([
   { id: "resource", width: 210 },
   { id: "os", width: 120, fold: 5 },
@@ -164,8 +166,9 @@ const REQUEST_FIT_COLUMNS = Object.freeze([
 
 /* 規格調整表依序收起申請原因、申請時間、套用時間、變更內容；機器、狀態、操作永遠在。
    變更內容與申請原因收進機器欄，兩個時間收進狀態欄（只收申請時間時接在套用時間底下）。
-   狀態欄要放英文的 Approved · Ready to Apply 徽章；操作欄比照申請表，放不下時按鈕換行。
-   全部欄 1145px；1440 只收申請原因（995px），1366 筆電再收申請時間（895px），收到底只剩三欄 560px */
+   狀態欄要放英文的 Approved · Ready to Apply 徽章；操作欄比照申請表，一顆主要動作＋⋮。
+   全部欄 1145px；1440 只收申請原因（995px），1366 筆電再收申請時間（895px），收到底只剩三欄 560px；
+   再窄改成卡片：機器名稱＋變更內容、狀態徽章、一顆主要動作，其餘點卡片開詳情 */
 const SPEC_FIT_COLUMNS = Object.freeze([
   { id: "machine", width: 200 },
   { id: "change", width: 190, fold: 4 },
@@ -202,6 +205,40 @@ function FoldedReasonLine({ reason }) {
 function FoldedRequestedLine({ req }) {
   const { t } = useTranslation("personal");
   return <FoldedLine label={t("RequestsPage.colRequestedAt")}>{formatDate(req.created_at)}</FoldedLine>;
+}
+
+/* 操作欄的 ⋮（表格與卡片共用）：主要動作以外的動作（撤銷、卡片上的錯誤記錄）收在這裡；選單開關狀態各列自己管 */
+function RowMoreMenu({ items }) {
+  const { t } = useTranslation("personal");
+  const [open, setOpen] = useState(false);
+  const menu = useDialogPresence(open, 130);
+  const buttonRef = useRef(null);
+  const label = t("ResourceRow.moreActions");
+  return (
+    <>
+      {menu.open && (
+        <ActionMenu
+          anchorRef={buttonRef}
+          ariaLabel={label}
+          items={items}
+          onClose={() => setOpen(false)}
+          closing={menu.closing}
+        />
+      )}
+      <button
+        ref={buttonRef}
+        type="button"
+        className={styles.menuBtn}
+        title={label}
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={menu.open && !menu.closing}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <MIcon name="more_vert" size={18} />
+      </button>
+    </>
+  );
 }
 
 
@@ -418,13 +455,28 @@ function RequestCreatedCell({ rowState }) {
   return formatDate(rowState.req.created_at);
 }
 
+/* 卡片說明行的預約期間：只寫日期（時間在詳情），沒有結束時間寫「無期限」 */
+function cardPeriodText(req, t) {
+  return `${formatDate(req.start_at)} ~ ${formatDate(req.end_at, null) ?? t("RequestsPage.periodNoEnd")}`;
+}
+
 /* ── VM 申請表的儲存格 ── */
-/* 窄版收欄時資源欄多畫：系統、規格、GPU 接成一行（機器的組成），帳號、申請原因各一行 */
+/* 窄版收欄時資源欄多畫：系統、規格、GPU 接成一行（機器的組成），帳號、申請原因各一行。
+   卡片只留名稱與一行說明：有預約時段寫期間（什麼時候能用），立即開通的申請寫類型；
+   類型圖示也拿掉，手機上讓名稱寬一點 */
 function RequestResourceCell({ rowState }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
   const { req, showVmid, onOpenDetail } = rowState;
   const type = RESOURCE_TYPE_MAP[req.resource_type] ?? { label: req.resource_type, icon: "computer" };
+  if (fit.cards) {
+    return (
+      <div className={styles.nameMeta}>
+        <DetailNameButton name={req.hostname} onOpenDetail={onOpenDetail} />
+        <span className={styles.nameSub}>{hasPeriod(req) ? cardPeriodText(req, t) : t(type.labelKey ?? type.label)}</span>
+      </div>
+    );
+  }
   const machineLine = joinMeta(
     fit.isFolded("os") && getOsDisplay(req),
     fit.isFolded("spec") && getSpecDisplay(req, t),
@@ -519,6 +571,8 @@ function RequestStatusCell({ rowState }) {
   const { req, showFailureLog, onOpenLog } = rowState;
   const showRejection = req.status === "rejected" && req.review_comment;
   const showWaiting = isWaitingForResources(req);
+  /* 卡片只畫徽章：退件備註、等待資源說明在申請詳情；錯誤記錄（管理員）收進操作的 ⋮ */
+  if (fit.cards) return <StatusBadge req={req} />;
   return (
     <>
       <div className={styles.statusCell}>
@@ -552,42 +606,70 @@ function RequestStatusCell({ rowState }) {
   );
 }
 
+/* 操作：表格與卡片同一套，只留一顆主要動作（重試 → 前往我的資源 → 撤銷，依序取第一個能做的），
+   其餘（重試時的撤銷；卡片上還有管理員的錯誤記錄，表格把它掛在狀態徽章旁）進 ⋮。
+   什麼都不能做時表格畫「—」，卡片不畫，不留空的按鈕列。
+   重試與撤銷互斥：一邊送出中，另一邊也停用；重試中只轉圖示、字不換，按鈕寬度不變，⋮ 不會跳 */
 function RequestActionsCell({ rowState }) {
   const { t } = useTranslation("personal");
-  const { req, cancelling, retrying, onRetry, onCancel, onGoToResources } = rowState;
-  const hasAction = canRetry(req) || canCancel(req) || isProvisionedButFailed(req);
+  const fit = useTableFitContext();
+  const { req, cancelling, retrying, showFailureLog, onRetry, onCancel, onGoToResources, onOpenLog } = rowState;
+  const busy = cancelling || retrying;
+  const primary = canRetry(req) ? "retry" : isProvisionedButFailed(req) ? "goToResources" : canCancel(req) ? "cancel" : null;
+  const menuItems = [];
+  if (fit.cards && showFailureLog) {
+    menuItems.push({ key: "log", icon: "receipt_long", label: t("RequestRow.viewErrorLog"), onSelect: onOpenLog });
+  }
+  if (canCancel(req) && primary !== "cancel") {
+    menuItems.push({
+      key: "cancel", icon: "close", label: t("RequestRow.cancelRequest"), danger: true,
+      separatorBefore: menuItems.length > 0, disabled: busy, onSelect: onCancel,
+    });
+  }
+  if (!primary && menuItems.length === 0) {
+    return fit.cards ? null : <span className={styles.emptyAction}>—</span>;
+  }
   return (
     <div className={styles.rowActions}>
-      {!hasAction && <span className={styles.emptyAction}>—</span>}
-      {canRetry(req) && (
-        <button type="button" className={styles.retryBtn} disabled={retrying} onClick={onRetry}>
+      {primary === "retry" && (
+        <button type="button" className={styles.rowBtn} disabled={busy} aria-busy={retrying} onClick={onRetry}>
           <MIcon name="refresh" size={13} spin={retrying} />
-          {retrying ? "…" : t("RequestRow.retry")}
+          {t("RequestRow.retry")}
         </button>
       )}
-      {canCancel(req) && (
+      {primary === "goToResources" && (
+        <button type="button" className={styles.rowBtn} onClick={onGoToResources}>
+          <MIcon name="inventory_2" size={13} />
+          {t("RequestRow.goToResources")}
+        </button>
+      )}
+      {primary === "cancel" && (
         <button type="button" className={styles.cancelBtn} disabled={cancelling} onClick={onCancel}>
           <MIcon name="close" size={13} />
           {t("RequestRow.cancelRequest")}
         </button>
       )}
-      {isProvisionedButFailed(req) && (
-        <button type="button" className={styles.retryBtn} onClick={onGoToResources}>
-          <MIcon name="inventory_2" size={13} />
-          {t("RequestRow.goToResources")}
-        </button>
-      )}
+      {menuItems.length > 0 && <RowMoreMenu items={menuItems} />}
     </div>
   );
 }
 
 /* ── 規格調整申請表的儲存格 ── */
-/* 窄版收欄時機器欄多畫：變更內容（本身看得出是什麼，不加欄名）、申請原因 */
+/* 窄版收欄時機器欄多畫：變更內容（本身看得出是什麼，不加欄名）、申請原因。
+   卡片只留機器名稱與變更內容（要改成什麼），其餘點卡片開詳情 */
 function SpecMachineCell({ rowState }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
   const { req, showVmid, onOpenDetail } = rowState;
   const machineName = req.resource_name || t("SpecRequestRow.machineFallback", { vmid: req.vmid });
+  if (fit.cards) {
+    return (
+      <div className={styles.nameMeta}>
+        <DetailNameButton name={machineName} onOpenDetail={onOpenDetail} />
+        <span className={styles.nameSub}>{specRequestChangeLabel(req, t)}</span>
+      </div>
+    );
+  }
   return (
     <div className={styles.nameCell}>
       <div className={styles.nameIcon}>
@@ -648,6 +730,8 @@ function SpecStatusCell({ rowState }) {
       ? req.review_comment
       : null;
   const applyNote = req.apply_error || null;
+  /* 卡片只畫徽章：審核備註、套用失敗訊息在詳情 */
+  if (fit.cards) return <span className={`${styles.badge} ${styles[`badge_${display.color}`]}`}>{statusLabel}</span>;
   return (
     <>
       <div className={styles.statusCell}>
@@ -677,25 +761,33 @@ function SpecStatusCell({ rowState }) {
 
 function SpecActionsCell({ rowState }) {
   const { t } = useTranslation("personal");
+  const fit = useTableFitContext();
   const { req, busy, onApply, onCancel } = rowState;
   const display    = specRequestDisplayStatus(req);
   const showApply  = canApplySpecRequest(req);
   const showCancel = canCancelSpecRequest(req);
-  const hasAction  = showApply || showCancel;
+  /* 比照申請表：套用是主要動作，能套用時撤銷進 ⋮；只能撤銷（待審核）時撤銷就是那一顆；
+     都不能時表格畫「—」、卡片不畫 */
+  if (!showApply && !showCancel) {
+    return fit.cards ? null : <span className={styles.emptyAction}>—</span>;
+  }
   return (
     <div className={styles.rowActions}>
-      {!hasAction && <span className={styles.emptyAction}>—</span>}
-      {showApply && (
-        <button type="button" className={styles.applyBtn} disabled={busy} onClick={onApply}>
+      {showApply ? (
+        <button type="button" className={styles.rowBtn} disabled={busy} onClick={onApply}>
           <MIcon name="play_arrow" size={13} />
           {display.key === "ready" ? t("SpecRequestRow.apply") : t("SpecRequestRow.reapply")}
         </button>
-      )}
-      {showCancel && (
+      ) : (
         <button type="button" className={styles.cancelBtn} disabled={busy} onClick={onCancel}>
           <MIcon name="close" size={13} />
           {t("SpecRequestRow.cancel")}
         </button>
+      )}
+      {showApply && showCancel && (
+        <RowMoreMenu
+          items={[{ key: "cancel", icon: "close", label: t("SpecRequestRow.cancel"), danger: true, disabled: busy, onSelect: onCancel }]}
+        />
       )}
     </div>
   );
@@ -967,7 +1059,7 @@ export default function RequestsPage() {
     data: specRequests,
     getRowId: getRequestId,
   });
-  /* 兩張表各量各的（ref 掛在各自會橫捲的 .tableWrap） */
+  /* 兩張表各量各的（ref 掛在各自的 .tableWrap） */
   const requestFit = useTableFit(REQUEST_FIT_COLUMNS);
   const specFit = useTableFit(SPEC_FIT_COLUMNS);
 

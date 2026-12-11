@@ -509,7 +509,7 @@ describe("ResourceMgmtPage 窄版收欄", () => {
 
     const table = host.querySelector("table");
     expect(table.getAttribute("data-folded")).toBe("node expiry env");
-    expect(table.hasAttribute("data-overflow")).toBe(false);
+    expect(table.hasAttribute("data-layout")).toBe(false);
     expect(table.style.minWidth).toBe("896px");
     expect(headers()).toEqual([
       "",
@@ -544,7 +544,7 @@ describe("ResourceMgmtPage 窄版收欄", () => {
 
     const table = host.querySelector("table");
     expect(table.getAttribute("data-folded")).toBe("node expiry env kind ip");
-    expect(table.hasAttribute("data-overflow")).toBe(false);
+    expect(table.hasAttribute("data-layout")).toBe(false);
     expect(table.style.minWidth).toBe("556px");
     expect(headers()).toEqual([
       "",
@@ -560,13 +560,36 @@ describe("ResourceMgmtPage 窄版收欄", () => {
     expect(rowOf("vm-101").querySelector('[data-guide="resource-mgmt-row-actions"]')).not.toBeNull();
   });
 
-  test("手機寬度收到底還放不下才橫捲，勾選框與名稱欄一起固定", async () => {
+  test("收到底還放不下（手機、1440 開 AI 助手時的 554px）改成卡片：勾選框左上、名稱＋節點與到期日、狀態、主控台與 ⋮", async () => {
     wrapWidth = 448;
     await renderPage();
-    /* 勾選框＋名稱欄一起固定；加上操作欄後中間不到 160px，操作欄跟著捲 */
-    expect(host.querySelector("table").getAttribute("data-overflow")).toBe("start");
-    expect(host.querySelector("table").getAttribute("data-pin-lead")).toBe("2");
-    expect(cellCounts()).toEqual([4, 4, 4]);
+    const table = host.querySelector("table");
+    expect(table.getAttribute("data-layout")).toBe("cards");
+    expect(table.style.minWidth).toBe("");
+    expect(host.querySelector("colgroup")).toBeNull();
+
+    /* 散機：勾選格標成卡片左上的位置，其餘依序是名稱、狀態、操作 */
+    const row = rowOf("vm-101");
+    expect([...row.children].map((td) => td.getAttribute("data-card-part"))).toEqual(["select", null, null, null]);
+    expect(row.querySelector('input[type="checkbox"]')).not.toBeNull();
+    expect(cell("vm-101", 1)).toContain("pve-01");
+    expect(cell("vm-101", 1)).toContain("ResourceMgmtPage.columnExpiry 2026/12/31");
+    /* 類型、環境、IP 不擠在卡片上（點卡片進詳情頁看）；狀態欄只剩徽章 */
+    expect(cell("vm-101", 1)).not.toContain("Docker");
+    expect(cell("vm-101", 2)).not.toContain("10.0.0.5");
+    expect(cell("vm-101", 2)).not.toContain("ResourceMgmtPage.columnExpiry");
+    expect(row.querySelector('[data-guide="resource-mgmt-row-actions"] button')).not.toBeNull();
+
+    /* 群組列：開合鈕佔勾選框的位置，名稱下面是台數與時限；機器列的空勾選格也標成勾選位置，名稱才不會被排到第二格 */
+    expect(rowOf("課程 A").children[0].getAttribute("data-card-part")).toBe("select");
+    expect(cell("課程 A", 1)).toContain("依課程時段管理");
+    expect(cell("課程 A", 1)).not.toContain("ResourceMgmtPage.courseEnvironment");
+    expect(cell("課程 A", 2)).not.toContain("依課程時段管理");
+    expect(rowOf("lab-01").children[0].getAttribute("data-card-part")).toBe("select");
+    expect(cell("lab-01", 1)).not.toContain("Debian 12");
+    expect(cell("lab-01", 2)).not.toContain("10.0.1.1");
+    /* 有詳情頁：不加卡片開合鈕，點卡片照舊進詳情 */
+    expect(host.querySelector("[data-card-part='toggle']")).toBeNull();
   });
 
   test("視窗變窄時跟著收欄，自己畫 <td> 的群組列與機器列也一起變", async () => {

@@ -185,7 +185,9 @@ function ColumnTitle({ index }) {
    欄寬只寫在這裡：可見範圍只有「全部可見／私人」兩種，110px 放得下（英文 Visible to Everyone 折兩行），
    英文的 Actions 表頭要 80px；狀態徽章不換行，英文的 Update cycle in progress 放不下時在欄內截斷（title 看全文）。
    全部欄 830px，1366 筆電（表格區約 944px）不用捲；收掉 VMID、類型、版本後 560px，
-   1440 開著 AI 助手（約 567px）、窄視窗（約 600px）都還放得下可見範圍這一欄 */
+   1440 開著 AI 助手（約 567px）、窄視窗（約 600px）都還放得下可見範圍這一欄。
+   收到底（名稱、狀態、操作 450px）手機（約 325～380px）仍放不下就改成卡片：名稱＋VMID、狀態徽章、⋮；
+   類型、可見範圍、版本與描述點卡片展開（templateCardDetails，範本沒有詳情頁） */
 /* 類型是分類、不是狀態，寫純文字不做膠囊（整張表只留狀態一種膠囊）。
    qemu 是 Proxmox 內部名稱，對使用者寫 VM，跟「我的資源」的「虛擬機 (VM)」同一個說法；縮寫各語系通用 */
 const TEMPLATE_TYPE_LABELS = Object.freeze({ qemu: "VM", lxc: "LXC" });
@@ -204,10 +206,24 @@ const TEMPLATE_FIT_COLUMNS = Object.freeze([
   { id: "actions", width: 80 },
 ]);
 
+/* 卡片點開後列出的欄；描述不是一欄（表格裡寫在名稱底下），卡片上不擠，放在展開區最後 */
+function templateCardDetails(t) {
+  return [
+    "resource_type",
+    "visibility",
+    "version",
+    { id: "description", label: t("TemplatesPage.cardDescription"), render: ({ row }) => row.original.description },
+  ];
+}
+
+/* 卡片的說明行只留 VMID（克隆、對照 PVE 時認得出是哪一台）；描述與類型、版本不擠在卡片上（在展開區）。
+   範本壞掉（PVE 上找不到）、不能設密碼的提示與失敗原因照樣留：這些是「現在能不能用」，不是次要資訊 */
 function TemplateNameCell({ template }) {
   const { t } = useTranslation("resource");
   const fit = useTableFitContext();
-  const foldedMeta = [
+  /* 建立中的範本還沒有 VMID：卡片就不寫這一行 */
+  const cardMeta = template.pve_vmid != null ? `${t("TemplatesPage.columnVmid")} ${template.pve_vmid}` : "";
+  const foldedMeta = fit.cards ? cardMeta : [
     fit.isFolded("pve_vmid") && template.pve_vmid,
     fit.isFolded("resource_type") && templateTypeLabel(template.resource_type),
     fit.isFolded("version") && t("TemplatesPage.versionLabel", { version: template.version }),
@@ -233,7 +249,7 @@ function TemplateNameCell({ template }) {
         )}
       </div>
       {foldedMeta && <p className={`${styles.nameDesc} ${styles.monoMeta}`}>{foldedMeta}</p>}
-      {template.description && (
+      {template.description && !fit.cards && (
         <p className={styles.nameDesc}>{template.description}</p>
       )}
       {template.error_message && (
@@ -248,13 +264,13 @@ function VisibilityCell({ template }) {
   return visibilityLabel(template, t);
 }
 
-/* 窄版收起可見範圍時，改寫在狀態徽章底下 */
+/* 窄版收起可見範圍時，改寫在狀態徽章底下；卡片只畫徽章（可見範圍在展開區） */
 function TemplateStatusCell({ template }) {
   const { t } = useTranslation("resource");
   const fit = useTableFitContext();
   return <>
     <TemplateStatusBadge status={template.status} />
-    {fit.isFolded("visibility") && <p className={styles.foldedLine}>{visibilityLabel(template, t)}</p>}
+    {fit.isFolded("visibility") && !fit.cards && <p className={styles.foldedLine}>{visibilityLabel(template, t)}</p>}
   </>;
 }
 
@@ -524,6 +540,7 @@ export default function TemplatesPage() {
             table={table}
             className={styles.table}
             fit={fit}
+            cardDetails={templateCardDetails(t)}
             renderRow={(row) => (
               <ManagementRow
                 key={row.id}

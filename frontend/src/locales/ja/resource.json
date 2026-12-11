@@ -380,6 +380,7 @@
   "TemplatesPage.pageTitle": "マシンテンプレート",
   "TemplatesPage.loadingTemplates": "テンプレートを読み込み中…",
   "TemplatesPage.emptyTitle": "テンプレートはまだありません",
+  "TemplatesPage.cardDescription": "説明",
   "TemplatesPage.columnName": "名前",
   "TemplatesPage.columnVmid": "VMID",
   "TemplatesPage.columnType": "種類",

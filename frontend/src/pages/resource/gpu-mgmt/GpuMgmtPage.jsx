@@ -202,8 +202,9 @@ function ColumnTitle({ index }) {
    欄寬只寫在這裡：節點 / PCI 一筆是節點名＋「0000:41:00.0」，要 200px；
    可用 / 總數底下的 VRAM 行（VRAM 使用中 12 GB / 48 GB）要 180px；英文的 Actions 表頭要 80px。
    全部欄 1150px：1440 寬（表格區約 1003px）只收描述、1366 筆電（約 929～944px）再收節點 / PCI，
-   1100 寬視窗（約 678px）再收可用 / 總數；收到只剩三欄 440px，1440 開著 AI 助手（約 567px）、
-   手機（約 448px）都還放得下 */
+   1100 寬視窗（約 678px）再收可用 / 總數；收到只剩三欄 440px，1440 開著 AI 助手（約 567px）還放得下。
+   手機（約 325～380px）放不下就改成卡片：名稱＋類型、狀態徽章（已寫「2/4 使用中」）、刪除鈕；
+   描述、節點 / PCI、可用 / 總數、使用中 VM 點卡片展開（GPU_CARD_DETAILS） */
 const GPU_FIT_COLUMNS = Object.freeze([
   { id: "mapping", width: 210 },
   { id: "description", width: 160, fold: 1 },
@@ -214,15 +215,21 @@ const GPU_FIT_COLUMNS = Object.freeze([
   { id: "actions", width: 80 },
 ]);
 
-/* 窄版收欄時名稱欄多畫：描述（型號）一行、節點 / PCI 整塊（位址多時的展開鈕照樣能按） */
+/* 卡片點開後列出的欄（沒有詳情頁，原地展開） */
+const GPU_CARD_DETAILS = Object.freeze(["description", "pci", "capacity", "usage"]);
+
+/* 窄版收欄時名稱欄多畫：描述（型號）一行、節點 / PCI 整塊（位址多時的展開鈕照樣能按）。
+   卡片只留名稱與類型（圖示也拿掉，手機上讓名稱寬一點），其餘點卡片展開看 */
 function GpuNameCell({ item, rowState }) {
   const { t } = useTranslation("resource");
   const fit = useTableFitContext();
   return (
     <div className={styles.nameCell}>
-      <div className={styles.nameIcon}>
-        <MIcon name="memory" size={18} />
-      </div>
+      {!fit.cards && (
+        <div className={styles.nameIcon}>
+          <MIcon name="memory" size={18} />
+        </div>
+      )}
       <div className={styles.nameText}>
         <div className={styles.namePrimary}>{item.mapping}</div>
         <div className={styles.nameSub}>
@@ -232,10 +239,10 @@ function GpuNameCell({ item, rowState }) {
             ? t("GpuMgmtPage.perInstanceVram", { vram: formatVram(item.per_instance_vram_mb) })
             : ""}
         </div>
-        {fit.isFolded("description") && item.description && (
+        {fit.isFolded("description") && !fit.cards && item.description && (
           <div className={styles.foldedLine}>{item.description}</div>
         )}
-        {fit.isFolded("pci") && item.mapEntries.length > 0 && (
+        {fit.isFolded("pci") && !fit.cards && item.mapEntries.length > 0 && (
           <div className={styles.foldedBlock} data-guide="gpu-mgmt-pci">
             <GpuPciCell item={item} rowState={rowState} />
           </div>
@@ -324,6 +331,7 @@ function GpuCapacityCell({ item, folded = false }) {
    導覽錨點跟著內容搬過來，收欄後導覽照樣指得到 */
 function GpuStatusCell({ item }) {
   const fit = useTableFitContext();
+  if (fit.cards) return <StatusBadge used={item.used_count} total={item.capacity_count} />;
   return (
     <>
       <StatusBadge used={item.used_count} total={item.capacity_count} />
@@ -380,7 +388,10 @@ const gpuColumns = columnHelper.columns([
   columnHelper.display({
     id: "pci",
     header: () => <ColumnTitle index={2} />,
-    cell: ({ row, rowState }) => <GpuPciCell item={row.original} rowState={rowState} />,
+    /* 卡片展開區（cardDetail）直接列出全部位址：卡片模式沒有另外一列可以展開 */
+    cell: ({ row, rowState, cardDetail }) => (
+      <GpuPciCell item={row.original} rowState={cardDetail ? { ...rowState, collapsible: false } : rowState} />
+    ),
     meta: tdMeta({ "data-guide": "gpu-mgmt-pci" }),
   }),
   columnHelper.display({
@@ -411,7 +422,7 @@ const gpuColumns = columnHelper.columns([
 
 /* 一個對應一列；PCI 位址多的可以展開，下面多一列列出全部位址。
    inExpandedSet：頁面記著這筆展開了（位址不多的列沒有展開這回事）。
-   展開列橫跨目前顯示中的欄（窄版收起的欄不畫，colSpan 跟著少） */
+   展開列橫跨目前顯示中的欄（窄版收起的欄不畫，colSpan 跟著少）；卡片模式不畫，位址在卡片展開區 */
 function GpuMappingRow({ row, item, inExpandedSet, deleting, onToggleExpanded, onDelete }) {
   const { t } = useTranslation("resource");
   const fit = useTableFitContext();
@@ -435,7 +446,7 @@ function GpuMappingRow({ row, item, inExpandedSet, deleting, onToggleExpanded, o
         />
       </tr>
 
-      {expanded && (
+      {expanded && !fit.cards && (
         <tr className={styles.detailTr}>
           <td className={styles.detailTd} colSpan={shownColumnCount}>
             <div className={styles.detailBody}>
@@ -568,6 +579,7 @@ export default function GpuMgmtPage() {
             <DataTable
               table={table}
               fit={fit}
+              cardDetails={GPU_CARD_DETAILS}
               className={styles.table}
               renderRow={(row) => (
                 <GpuMappingRow

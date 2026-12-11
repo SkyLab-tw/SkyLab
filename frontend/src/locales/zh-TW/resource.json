@@ -380,6 +380,7 @@
   "TemplatesPage.pageTitle": "機器範本",
   "TemplatesPage.loadingTemplates": "載入範本中…",
   "TemplatesPage.emptyTitle": "還沒有任何範本",
+  "TemplatesPage.cardDescription": "說明",
   "TemplatesPage.columnName": "名稱",
   "TemplatesPage.columnVmid": "VMID",
   "TemplatesPage.columnType": "類型",
