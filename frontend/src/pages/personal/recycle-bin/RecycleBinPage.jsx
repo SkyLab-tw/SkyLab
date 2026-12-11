@@ -95,9 +95,10 @@ function deleterName(item) {
    中文、日文排得下一列，英文（Restore／Delete forever）在 190px 會換成上下兩顆。
    管理員多刪除者一欄，全部 1028px：1366 筆電（約 944px）收掉刪除時間剩 858px；
    1440 開著 AI 助手（約 567px）收到只剩勾選、名稱、剩餘、操作 548px 也放得下。
-   手機（約 448px）收到底仍放不下，橫捲並固定勾選框與名稱 */
+   手機（約 448px）收到底仍放不下，改成一筆一張卡片：勾選框在左上，第一行名稱＋剩餘天數，
+   名稱底下照樣是來源徽章與刪除者、剩餘底下是刪除日期，最底下一行還原／永久刪除 */
 const BASE_FIT_COLUMNS = [
-  { id: "select", width: 48, pinNext: true },
+  { id: "select", width: 48, select: true },
   { id: "name", width: 190 },
   { id: "kind", width: 140, fold: 3 },
   { id: "trashed_at", width: 170, fold: 1 },

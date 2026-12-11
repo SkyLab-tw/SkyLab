@@ -60,18 +60,14 @@
   @include table-td;
 }
 
-/* 勾選中的列：淡主色用 table-row-bg 設在列上，窄版橫捲時固定的勾選欄、名稱欄才跟同一列同色 */
+/* 勾選中的列：淡主色，卡片模式疊在整張卡片上 */
 .trSelected {
-  @include table-row-bg(color-mix(in srgb, var(--color-primary) 7%, transparent));
+  @include table-row-selected;
 }
 
 /* 勾選狀態下（已勾了至少一筆）點整列也是勾選 */
 .trClickable {
   @include table-tr-clickable;
-}
-
-.trSelected.trClickable:hover {
-  @include table-row-bg(color-mix(in srgb, var(--color-primary) 7%, var(--color-row-hover)));
 }
 
 /* 名稱、補充說明、刪除者常是沒有空白的長字串（主機名稱、檔名、信箱）：在欄內換行，不撐出欄外 */
