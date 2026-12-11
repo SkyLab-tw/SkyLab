@@ -16,6 +16,9 @@ import con from "../ConsoleDialog.module.scss";
 import MIcon from "../../../../components/MIcon";
 import DataTable, { DataTableCells } from "../../../../components/DataTable/DataTable";
 import { baseFeatures } from "../../../../components/DataTable/features";
+import { useTableFitContext } from "../../../../components/DataTable/TableFitContext";
+import useTableFit from "../../../../hooks/useTableFit";
+import { AUDIT_FIT_COLUMNS, RULE_FIT_COLUMNS_WITH_ACTIONS, SNAPSHOT_FIT_COLUMNS } from "./tableFit";
 import MachineKindBadge from "../../../../components/MachineKindBadge/MachineKindBadge";
 import RrdChart from "../../../../components/RrdChart/RrdChart";
 import SegmentedControl from "../../../../components/SegmentedControl/SegmentedControl";
@@ -529,7 +532,8 @@ function DemoSpecifications({ t }) {
 }
 
 /* ── 示範表格的欄位（模組層級：cell／header 會被當成元件掛載，render 裡新建會整格重掛）。
-   示範資料的欄位跟正式分頁不同（time、descKey、managed…），所以各自一份定義，class 與正式分頁相同 ── */
+   示範資料的欄位跟正式分頁不同（time、descKey、managed…），所以各自一份定義，class 與正式分頁相同；
+   欄位 id 與窄版收欄（tableFit.js 的 FIT_COLUMNS）跟正式分頁同一份，收欄與改卡片的寬度、畫法都一樣 ── */
 function DemoHeader({ column }) {
   const { t } = useTranslation("personal");
   return t(column.columnDef.meta.labelKey);
@@ -537,17 +541,22 @@ function DemoHeader({ column }) {
 
 function DemoSnapshotNameCell({ row }) {
   const { t } = useTranslation("personal");
+  const fit = useTableFitContext();
   const snap = row.original;
   return (
-    <span className={styles.snapName}>
-      {snap.name}
-      {snap.protected && (
-        <span className={`${styles.badge} ${styles.badge_info}`}>
-          <MIcon name="verified_user" size={12} />
-          {t("SnapshotsTab.protected")}
-        </span>
-      )}
-    </span>
+    <>
+      <span className={styles.snapName}>
+        {snap.name}
+        {snap.protected && (
+          <span className={`${styles.badge} ${styles.badge_info}`}>
+            <MIcon name="verified_user" size={12} />
+            {t("SnapshotsTab.protected")}
+          </span>
+        )}
+      </span>
+      {fit.isFolded("snaptime") && <span className={styles.foldedLine}>{formatDateTime(snap.time)}</span>}
+      {fit.isFolded("description") && <span className={styles.foldedLine}>{t(snap.descKey)}</span>}
+    </>
   );
 }
 
@@ -576,12 +585,13 @@ const DEMO_SNAPSHOT_COLUMNS = columnHelper.columns([
     meta: { labelKey: "SnapshotsTab.colName", thClassName: styles.th, tdClassName: styles.td },
   }),
   columnHelper.display({
-    id: "desc",
+    id: "description",
     header: DemoHeader,
     cell: DemoSnapshotDescCell,
     meta: { labelKey: "SnapshotsTab.colDesc", thClassName: styles.th, tdClassName: `${styles.td} ${styles.mutedCell}` },
   }),
   columnHelper.accessor("time", {
+    id: "snaptime",
     header: DemoHeader,
     cell: (info) => formatDateTime(info.getValue()),
     meta: {
@@ -602,17 +612,53 @@ function DemoAuditActionCell({ row }) {
   const { t } = useTranslation("personal");
   const { action } = row.original;
   return (
-    <span className={`${styles.badge} ${styles[actionBadgeClass(action)]}`}>
+    <span className={`${styles.badge} ${styles.badgeWrap} ${styles[actionBadgeClass(action)]}`}>
       {actionLabel(action, t)}
     </span>
   );
 }
 
+/* 同正式分頁的 AuditTimeCell／AuditDetailsCell：收起的操作者在時間底下、動作徽章在詳細上方，卡片整張由時間欄畫 */
+function DemoAuditTimeCell({ row }) {
+  const fit = useTableFitContext();
+  const log = row.original;
+  if (fit.cards) {
+    return (
+      <>
+        <span className={styles.cardHead}>
+          <span className={styles.rowTitle}>{formatDateTime(log.time)}</span>
+          <DemoAuditActionCell row={row} />
+        </span>
+        <span className={styles.foldedLine}>{DEMO_USER}</span>
+        <span className={styles.cardText}>{log.details}</span>
+      </>
+    );
+  }
+  return (
+    <>
+      {formatDateTime(log.time)}
+      {fit.isFolded("operator") && <span className={styles.foldedLine}>{DEMO_USER}</span>}
+    </>
+  );
+}
+
+function DemoAuditDetailsCell({ row }) {
+  const fit = useTableFitContext();
+  if (fit.cards) return null;
+  return (
+    <>
+      {fit.isFolded("action") && <span className={styles.foldedBadge}><DemoAuditActionCell row={row} /></span>}
+      <span className={styles.detailText}>{row.original.details}</span>
+    </>
+  );
+}
+
 const DEMO_AUDIT_COLUMNS = columnHelper.columns([
   columnHelper.accessor("time", {
+    id: "created_at",
     header: DemoHeader,
-    cell: (info) => formatDateTime(info.getValue()),
-    meta: { labelKey: "AuditLogsTab.colTime", thClassName: styles.th, tdClassName: `${styles.td} ${styles.nowrapCell}` },
+    cell: DemoAuditTimeCell,
+    meta: { labelKey: "AuditLogsTab.colTime", thClassName: styles.th, tdClassName: styles.td },
   }),
   columnHelper.display({
     id: "operator",
@@ -632,8 +678,13 @@ const DEMO_AUDIT_COLUMNS = columnHelper.columns([
   }),
   columnHelper.accessor("details", {
     header: DemoHeader,
-    cell: (info) => info.getValue(),
-    meta: { labelKey: "AuditLogsTab.colDetails", thClassName: styles.th, tdClassName: `${styles.td} ${styles.detailCell}` },
+    cell: DemoAuditDetailsCell,
+    meta: {
+      labelKey: "AuditLogsTab.colDetails",
+      thClassName: styles.th,
+      tdClassName: styles.td,
+      tdProps: (row) => ({ title: row.original.details }),
+    },
   }),
 ]);
 
@@ -650,6 +701,37 @@ function DemoRuleDirectionCell({ row }) {
 function DemoRulePeerCell({ row }) {
   const { t } = useTranslation("personal");
   return row.original.peer ?? t("FirewallCard.any");
+}
+
+/* 同正式卡片的 RulePortCell：Port 是主欄，收起的協定接在前面、來源／目的與備註寫在底下；
+   卡片上第一行方向徽章＋協定 Port，底下來源／目的，鎖定規則標「由連線管理」 */
+function DemoRulePortCell({ row }) {
+  const { t } = useTranslation("personal");
+  const fit = useTableFitContext();
+  const rule = row.original;
+  const withProtocol = fit.isFolded("protocol") ? `${rule.proto} ${rule.port}` : rule.port;
+  const peer = t(rule.type === "in" ? "FirewallCard.peerSource" : "FirewallCard.peerDest", { value: rule.peer ?? t("FirewallCard.any") });
+  if (fit.cards) {
+    return (
+      <>
+        <span className={styles.cardHead}>
+          <DemoRuleDirectionCell row={row} />
+          <span className={styles.rowTitle}>{withProtocol}</span>
+        </span>
+        <span className={styles.foldedLine}>{peer}</span>
+        {rule.managed && <span className={styles.foldedLine}><DemoRuleNoteCell row={row} /></span>}
+      </>
+    );
+  }
+  return (
+    <>
+      {withProtocol}
+      {fit.isFolded("source") && <span className={styles.foldedLine}>{peer}</span>}
+      {fit.isFolded("note") && (rule.managed || rule.comment) ? (
+        <span className={styles.foldedLine}><DemoRuleNoteCell row={row} /></span>
+      ) : null}
+    </>
+  );
 }
 
 /* 規則的開關狀態是示範頁自己的 state，經 DemoRuleRow 的 rowState 傳進來 */
@@ -704,20 +786,21 @@ const DEMO_RULE_COLUMNS = columnHelper.columns([
     meta: { labelKey: "FirewallCard.direction", thClassName: styles.th, tdClassName: styles.td },
   }),
   columnHelper.accessor("proto", {
+    id: "protocol",
     header: DemoHeader,
     cell: (info) => info.getValue(),
     meta: { labelKey: "FirewallCard.protocol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.nowrapCell}` },
   }),
   columnHelper.accessor("port", {
     header: DemoHeader,
-    cell: (info) => info.getValue(),
-    meta: { labelKey: "FirewallCard.port", thClassName: styles.th, tdClassName: `${styles.td} ${styles.nowrapCell}` },
+    cell: DemoRulePortCell,
+    meta: { labelKey: "FirewallCard.port", thClassName: styles.th, tdClassName: styles.td },
   }),
   columnHelper.display({
-    id: "peer",
+    id: "source",
     header: DemoHeader,
     cell: DemoRulePeerCell,
-    meta: { labelKey: "FirewallCard.sourceCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.monoText}` },
+    meta: { labelKey: "FirewallCard.sourceCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.monoText} ${styles.wrapCell}` },
   }),
   columnHelper.display({
     id: "action",
@@ -738,6 +821,15 @@ const DEMO_RULE_COLUMNS = columnHelper.columns([
     meta: { labelKey: "FirewallCard.actionsCol", align: "end", thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdActions}` },
   }),
 ]);
+
+/* 同正式卡片的 ruleCardDetails：卡片點開列出順序與備註 */
+function demoRuleCardDetails(t) {
+  return [
+    { id: "order", label: t("FirewallCard.orderCol"), render: ({ row }) => row.original.pos + 1 },
+    { id: "note", label: t("FirewallCard.noteCol"), render: ({ row }) => row.original.comment || null },
+  ];
+}
+const DEMO_AUDIT_CARD_DETAILS = Object.freeze(["operator"]);
 
 const getNameId = (item) => item.name;
 const getDemoAuditId = (log) => String(log.id);
@@ -761,6 +853,7 @@ function DemoSnapshots({ t, toolbar }) {
     data: DEMO_SNAPSHOTS,
     getRowId: getNameId,
   });
+  const fit = useTableFit(SNAPSHOT_FIT_COLUMNS);
   return (
     <div className={styles.tabStack}>
       {toolbar && createPortal(
@@ -771,8 +864,8 @@ function DemoSnapshots({ t, toolbar }) {
         toolbar,
       )}
       <div className={styles.card}>
-        <div className={styles.tableScroll}>
-          <DataTable table={snapshotTable} className={styles.table} rowClassName={demoRowClassName} />
+        <div ref={fit.ref} className={styles.tableFit}>
+          <DataTable table={snapshotTable} fit={fit} className={styles.table} rowClassName={demoRowClassName} />
         </div>
       </div>
     </div>
@@ -787,11 +880,18 @@ function DemoAuditLogs() {
     data: DEMO_AUDIT,
     getRowId: getDemoAuditId,
   });
+  const fit = useTableFit(AUDIT_FIT_COLUMNS);
   return (
     <div className={styles.tabStack}>
       <div className={styles.card}>
-        <div className={styles.tableScroll}>
-          <DataTable table={auditTable} className={styles.table} rowClassName={demoRowClassName} />
+        <div ref={fit.ref} className={styles.tableFit}>
+          <DataTable
+            table={auditTable}
+            fit={fit}
+            className={styles.table}
+            rowClassName={demoRowClassName}
+            cardDetails={DEMO_AUDIT_CARD_DETAILS}
+          />
         </div>
       </div>
     </div>
@@ -837,6 +937,7 @@ function DemoAdvanced({ t, lang, onShowOverview }) {
     data: DEMO_RULES,
     getRowId: getDemoRuleId,
   });
+  const ruleFit = useTableFit(RULE_FIT_COLUMNS_WITH_ACTIONS);
 
   return (
     <div className={styles.tabStack}>
@@ -888,10 +989,12 @@ function DemoAdvanced({ t, lang, onShowOverview }) {
             </div>
           </div>
           <div className={styles.cardBody}>
-            <div className={styles.tableScroll}>
+            <div ref={ruleFit.ref} className={styles.tableFit}>
               <DataTable
                 table={ruleTable}
+                fit={ruleFit}
                 className={styles.table}
+                cardDetails={demoRuleCardDetails(t)}
                 renderRow={(row) => (
                   <DemoRuleRow
                     key={row.id}
