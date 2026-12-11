@@ -72,6 +72,11 @@
   @include glass-surface($shadow: var(--shadow-sm));
   border-radius: $radius-16;
   overflow: hidden;
+  /* 卡片裡只有一張表（快照、備份、操作紀錄）而且表格改成卡片時：外層這張卡片變透明，
+     每筆自己是玻璃卡，跟我的資源那種清單一樣，不要卡片裡再疊卡片。
+     只認「表格外框是卡片的直接子層」：防火牆規則表在 .cardBody 裡（卡片還有標題與其他內容），不受影響；
+     空狀態時卡片裡沒有表格，卡片照常顯示 */
+  @include table-cards-bare("> .tableFit > table");
 }
 
 .cardHeader {
@@ -463,20 +468,16 @@
 /* ── 表格 ── */
 /* 表格嵌在卡片內、無 table-wrap。欄寬與窄版收欄由 detail/tableFit.js 的 FIT_COLUMNS（useTableFit）決定，
    DataTable 依它畫 colgroup 與 min-width；收到底仍放不下就改成卡片，不橫捲。
-   改成卡片時四周留內距：只加內距不動框線，useTableFit 量的 clientWidth 不變，不會在門檻上來回切換 */
+   這一層不加框線與內距：useTableFit 量的是它的 clientWidth，表格與卡片兩種版面量到的寬度要一樣，
+   不然會在門檻上來回切換。卡片的底見 .card（只裝表格時外層透明、玻璃卡）；
+   防火牆規則表在 .cardBody 裡，外層卡片照舊、小卡片是白底細框 */
 .tableFit {
   min-width: 0;
   overflow-x: auto;
 
   &:has(> table[data-layout="cards"]) {
-    padding: $spacing-16;
     overflow: visible;
   }
-}
-
-/* 防火牆規則表在 .cardBody 裡，四周已經有內距 */
-.cardBody > .tableFit:has(> table[data-layout="cards"]) {
-  padding: 0;
 }
 
 /* fixed layout 才會照 FIT_COLUMNS 的欄寬排，增減列時欄寬不跳 */

@@ -189,10 +189,17 @@
   border-radius: $radius-16;
   overflow: hidden;
   overflow-x: auto;
+  @include table-cards-bare;
+}
 
-  /* 卡片模式（見 table-cards）：每列自己是卡片，外框不再是玻璃卡，卡片改成玻璃（直接放在頁面背景上）。
-     框線只改透明、內距不動：useTableFit 量的是這層的 clientWidth，切換前後寬度要一樣，不然會在門檻上來回切換 */
-  &:has(> table[data-layout="cards"]) {
+/* 卡片模式（見 table-cards）時，只裝表格的外框不再是玻璃卡：外框變透明，每列自己是玻璃卡，直接放在頁面背景上。
+   用在 table-wrap，以及「外層卡片裡只有一張表」的頁面（資源詳情的快照、備份、操作紀錄）——
+   外層卡片有標題或其他內容時不要用，維持外層卡片＋白底細框的小卡片。
+   $table 是從外框到 <table> 的選擇器：外框和表格中間還有一層量寬用的 div 時傳 "> .那一層 > table"。
+   框線只改透明、內距不動：useTableFit 量的是外框（或裡面那一層）的 clientWidth，
+   切換前後寬度要一樣，不然會在門檻上來回切換。沒有表格（空狀態、載入中）時外框照常顯示 */
+@mixin table-cards-bare($table: "> table") {
+  &:has(#{$table}[data-layout="cards"]) {
     background: none;
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
@@ -200,7 +207,7 @@
     box-shadow: none;
     overflow: visible;
 
-    > table > tbody > tr {
+    #{$table} > tbody > tr {
       @include glass-surface($shadow: var(--shadow-sm));
       background-color: var(--table-row-bg, var(--color-surface-glass));
       background-image: linear-gradient(var(--table-row-tint, transparent), var(--table-row-tint, transparent));
