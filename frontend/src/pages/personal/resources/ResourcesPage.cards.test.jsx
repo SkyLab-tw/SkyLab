@@ -8,8 +8,9 @@ import { createTestQueryClient, withQueryClient } from "../../../queries/testing
 
 /**
  * 手機寬度（收到底仍放不下）：我的資源改成卡片，只留主要資訊——
- * 第一行名稱＋狀態徽章，一行「環境 · 系統（· 到期日）」，按鈕列左邊是 IP；
- * 類型、VMID、「個人申請」徽章不畫，群組有開有關時直接寫台數
+ * 第一行名稱＋狀態徽章，一行說明（系統；有環境名稱、到期日才多寫，一段一個 <span>、分隔點由樣式畫），
+ * 按鈕列左邊是連線資訊（IP、對外網址），機器開著才放；
+ * 類型、VMID、「個人申請」徽章、預設的 Custom 環境不畫，群組有開有關時直接寫台數
  */
 
 const mocks = vi.hoisted(() => ({
@@ -41,6 +42,9 @@ const RESOURCES = [
     environment_type: "Docker", os_info: "Ubuntu 24.04", ip_address: "10.20.0.18", expiry_date: "2027-01-31" },
   { vmid: 109, name: "shared-lab", type: "lxc", status: "running", request_id: "r109", machine_kind: "shared",
     owner_name: "李小華", environment_type: "Python", os_info: "Ubuntu 22.04", ip_address: "10.20.0.9" },
+  /* 沒選環境範本（後端存 Custom）、關機中 */
+  { vmid: 110, name: "api-off", type: "qemu", status: "stopped", request_id: "r110", machine_kind: "personal",
+    environment_type: "Custom", os_info: "Debian 12", ip_address: "10.20.0.10", public_urls: ["https://api-off.example.test"] },
   /* 同一個課程班級的兩台：一台開著、一台關著 */
   { vmid: 201, name: "c-1", type: "lxc", status: "running", request_id: "r201", machine_kind: "teaching_class",
     teaching_class_id: "class-1", teaching_class_name: "網路實務", os_info: "Kali" },
@@ -63,6 +67,9 @@ async function renderPage() {
 
 const rowNamed = (name) => [...host.querySelectorAll("tbody tr")]
   .find((tr) => tr.querySelector("td:first-child strong")?.textContent === name);
+
+/* 說明行的每一段（分隔點是樣式畫的，不在文字裡） */
+const metaChunks = (row) => [...row.querySelectorAll("td:first-child small > span")].map((chunk) => chunk.textContent);
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -94,9 +101,10 @@ describe("ResourcesPage 手機卡片", () => {
     const row = rowNamed("web-new");
     const cells = row.querySelectorAll(":scope > td");
     expect(cells).toHaveLength(3);
-    const meta = cells[0].querySelector("small").textContent;
-    expect(meta).toContain("Docker · Ubuntu 24.04");
-    expect(meta).toContain("ResourcesPage.colExpiry");
+    const meta = metaChunks(row);
+    expect(meta.slice(0, 2)).toEqual(["Docker", "Ubuntu 24.04"]);
+    expect(meta).toHaveLength(3);
+    expect(meta[2]).toContain("ResourcesPage.colExpiry");
     expect(cells[0].textContent).not.toContain("ResourcesPage.typeLxc");
     expect(cells[0].textContent).not.toContain("ResourceRow.vmidSuffix");
     expect(row.querySelector("[data-kind]")).toBeNull();
@@ -110,7 +118,29 @@ describe("ResourcesPage 手機卡片", () => {
     await renderPage();
     const row = rowNamed("shared-lab");
     expect(row.querySelector('[data-kind="shared"]')).not.toBeNull();
-    expect(row.querySelector("td:first-child small").textContent).toBe("Python · Ubuntu 22.04");
+    expect(metaChunks(row)).toEqual(["Python", "Ubuntu 22.04"]);
+  });
+
+  test("沒選環境範本的機器不寫 Custom；關機時按鈕列不放 IP 與對外網址", async () => {
+    await renderPage();
+    const row = rowNamed("api-off");
+    expect(metaChunks(row)).toEqual(["Debian 12"]);
+    const actions = row.querySelector(":scope > td:last-child");
+    expect(actions.textContent).not.toContain("10.20.0.10");
+    expect(actions.querySelector("a")).toBeNull();
+    expect(actions.textContent).toContain("ResourceRow.launchStartAndEnter");
+  });
+
+  test("群組裡的機器：開著的放 IP，關著的不放；預設的 Custom 角色不寫", async () => {
+    mocks.list.mockResolvedValue(RESOURCES.map((resource) => resource.teaching_class_id
+      ? { ...resource, environment_type: "Custom", ip_address: resource.vmid === 201 ? "10.40.1.11" : "10.40.1.12" }
+      : resource));
+    await renderPage();
+    const running = rowNamed("Kali");
+    const stopped = rowNamed("Ubuntu");
+    expect(running.querySelector(":scope > td:last-child").textContent).toContain("10.40.1.11");
+    expect(stopped.querySelector(":scope > td:last-child").textContent).not.toContain("10.40.1.12");
+    expect(metaChunks(running)).toEqual([]);
   });
 
   test("群組有開有關：徽章直接寫台數，說明行是來源與台數", async () => {
