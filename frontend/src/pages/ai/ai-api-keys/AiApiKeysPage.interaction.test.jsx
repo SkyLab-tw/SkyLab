@@ -226,7 +226,7 @@ describe("窄版收欄", () => {
     expect(name).toContain("王小明 · a@campus.edu.tw");
     expect(activity).toContain("AiApiKeysPage.colCreatedAt");
     expect(status).not.toContain("AiApiKeysPage.colCreatedAt");
-    expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+    expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
   });
 
   test("1100 寬視窗（約 678px）：申請用途也收進名稱底下，時間還在活動欄", async () => {
@@ -250,7 +250,7 @@ describe("窄版收欄", () => {
     expect(status.indexOf("AiApiKeysPage.colCreatedAt")).toBeGreaterThan(-1);
     expect(status.indexOf("AiApiKeysPage.detailActivity")).toBeGreaterThan(status.indexOf("AiApiKeysPage.colCreatedAt"));
     expect(statusCell.querySelector('[data-guide="ai-keys-admin-activity"]')).not.toBeNull();
-    expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+    expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
   });
 
   test("沒用過的金鑰收進狀態底下只寫「尚未使用」，不加欄名", async () => {
@@ -261,11 +261,54 @@ describe("窄版收欄", () => {
     expect(status).not.toContain("AiApiKeysPage.detailActivity");
   });
 
-  test("手機（約 448px）收到底仍放不下：橫捲並固定第一欄", async () => {
+  test("約 500 寬的手機（約 448px）收到底仍放不下：改成卡片，不橫捲", async () => {
     await renderAt(448);
 
-    expect(headers()).toEqual(["AiApiKeysPage.colName", "AiApiKeysPage.colStatus", "AiApiKeysPage.colActions"]);
-    expect(host.querySelector("table").getAttribute("data-overflow")).toBe("start");
+    expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+  });
+
+  describe("手機（約 325px）卡片", () => {
+    const regularCells = () => [...host.querySelector("tbody tr").children].filter((cell) => !cell.hasAttribute("data-card-part"));
+    const detailLabels = () => [...host.querySelectorAll("[data-card-part='details'] dt")].map((dt) => dt.textContent);
+    const detailValues = () => [...host.querySelectorAll("[data-card-part='details'] dd")].map((dd) => dd.textContent);
+
+    test("卡片：名稱＋「擁有者 · 活動」一行、狀態徽章、撤銷鈕；擁有者全名＋Email、用途、帳號額度、建立日期點卡片展開", async () => {
+      await renderAt(325, { ...detailed, rate_limit: 20 });
+
+      expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+      const [name, status, actions, ...rest] = regularCells();
+      expect(rest).toHaveLength(0);
+      expect(name.textContent).toContain("lab-key");
+      expect(name.textContent).toContain("王小明");
+      expect(name.textContent).toContain("AiApiKeysPage.detailActivity");
+      expect(name.textContent).not.toContain("a@campus.edu.tw");
+      expect(name.textContent).not.toContain("期末專題");
+      expect(name.querySelector('[data-guide="ai-keys-admin-activity"]')).not.toBeNull();
+      expect(status.textContent).toContain("AiApiKeysPage.statusActive");
+      expect(status.textContent).not.toContain("AiApiKeysPage.quotaPerMinute");
+      expect(status.textContent).not.toContain("AiApiKeysPage.colCreatedAt");
+      expect(actions.querySelector('[data-guide="ai-keys-admin-revoke"]').textContent).toContain("AiApiKeysPage.revokeAction");
+
+      await act(async () => { name.click(); });
+      expect(detailLabels()).toEqual([
+        "AiApiKeysPage.detailOwner", "AiApiKeysPage.detailPurpose",
+        "AiApiKeysPage.colQuota", "AiApiKeysPage.colCreatedAt",
+      ]);
+      const [owner, purpose, quota] = detailValues();
+      expect(owner).toBe("王小明 · a@campus.edu.tw");
+      expect(purpose).toBe("期末專題");
+      /* 欄名已經是「帳號額度」：只寫數值，不再畫狀態徽章 */
+      expect(quota).toBe("AiApiKeysPage.quotaPerMinuteValue");
+    });
+
+    test("沒用過的金鑰寫「尚未使用」；已停用的金鑰沒有撤銷鈕，卡片上不留「—」", async () => {
+      await renderAt(325, { ...detailed, status: "inactive", last_used_at: null });
+
+      const [name, , actions] = regularCells();
+      expect(name.textContent).toContain("AiApiKeysPage.detailNeverUsed");
+      expect(name.textContent).not.toContain("AiApiKeysPage.detailActivity");
+      expect(actions.textContent).toBe("");
+    });
   });
 });
 

@@ -403,7 +403,9 @@ function columnMeta(headerKey, extra) {
    只收建立時間時，它接在到期時間欄底下；兩個都收時，依先後（建立→到期）排在狀態徽章底下。
    收起後只寫日期，完整時間在 title。全部欄 830px，1366 筆電（約 896～944px）不用收；
    收到只剩金鑰、狀態、操作 440px，1440 開著 AI 助手（約 567px）、約 500 寬的手機（表格區 448px）都放得下。
-   狀態欄 150px 是為了收進來的「到期時間 2027/01/18」一行放得下 */
+   狀態欄 150px 是為了收進來的「到期時間 2027/01/18」一行放得下。
+   再窄（手機約 325～380px）改成卡片：名稱＋金鑰前綴、到期日各一行（兩項接成一行在手機上一定折行、分隔點會懸在行尾）、狀態徽章、⋮；
+   建立時間、失效時間在金鑰詳細視窗（點卡片開，同點名稱） */
 const KEY_FIT_COLUMNS = Object.freeze([
   { id: "key", width: 210 },
   { id: "status", width: 150 },
@@ -421,11 +423,26 @@ function credentialExpiryText(value, t, compact = false) {
   return isExpired(value) ? t("AiApiPage.expiredFormat", { date: label }) : label;
 }
 
+/* 卡片上名稱底下的到期日：有期限寫「到期時間 2027/01/18」（只寫日期，完整時間在 title），
+   沒有期限的「永不過期」本身看得懂，不加欄名；過期用紅字（狀態徽章已寫「已過期」） */
+function CardExpiryChunk({ item, state }) {
+  const { t } = useTranslation("ai");
+  return (
+    <span
+      className={`${styles.metaChunk} ${state === "expired" ? styles.cellSublineDanger : ""}`}
+      title={item.expires_at ? formatDateTime(item.expires_at) : undefined}
+    >
+      {item.expires_at ? `${t("AiApiPage.colExpiry")} ${credentialExpiryText(item.expires_at, t, true)}` : credentialExpiryText(null, t)}
+    </span>
+  );
+}
+
 /* 金鑰列的各欄：改名、選單、操作中等狀態由 CredentialRow 擁有，經 rowState 傳進來 */
 function CredentialNameCell({ row, rowState }) {
   const { t } = useTranslation("ai");
+  const fit = useTableFitContext();
   const item = row.original;
-  const { deprecated, busy, editing, nameInput, nameInvalid, onNameInput, onRename, onCancelRename, onShowDetails } = rowState;
+  const { state, deprecated, busy, editing, nameInput, nameInvalid, onNameInput, onRename, onCancelRename, onShowDetails } = rowState;
   return (
     <div className={styles.rowMain}>
       {editing ? (
@@ -461,12 +478,19 @@ function CredentialNameCell({ row, rowState }) {
           aria-label={t("AiApiPage.openKeyDetails", { name: item.api_key_name })}
         >{item.api_key_name}</button>
       )}
-      <span
-        className={`${styles.rowKey} ${deprecated ? styles.rowKeyDeprecated : ""}`}
-        title={deprecated ? undefined : t("AiApiPage.keyHiddenHint")}
-      >
-        {maskPrefix(item.api_key_prefix)}
-      </span>
+      {fit.cards ? (
+        <span className={styles.cardMeta}>
+          <span className={`${styles.rowKey} ${deprecated ? styles.rowKeyDeprecated : ""}`}>{maskPrefix(item.api_key_prefix)}</span>
+          <CardExpiryChunk item={item} state={state} />
+        </span>
+      ) : (
+        <span
+          className={`${styles.rowKey} ${deprecated ? styles.rowKeyDeprecated : ""}`}
+          title={deprecated ? undefined : t("AiApiPage.keyHiddenHint")}
+        >
+          {maskPrefix(item.api_key_prefix)}
+        </span>
+      )}
     </div>
   );
 }
@@ -490,12 +514,17 @@ function CredentialStatusCell({ row, rowState }) {
   const fit = useTableFitContext();
   const item = row.original;
   const { state, deprecated } = rowState;
+  const badge = (
+    <span className={`${styles.badge} ${deprecated ? styles.badge_muted : styles.badge_active}`}>
+      <span className={styles.dot} />
+      {t(CREDENTIAL_STATE_LABEL_KEYS[state])}
+    </span>
+  );
+  /* 卡片只放徽章：到期日在名稱底下那一行，其餘在詳細視窗 */
+  if (fit.cards) return badge;
   return (
     <>
-      <span className={`${styles.badge} ${deprecated ? styles.badge_muted : styles.badge_active}`}>
-        <span className={styles.dot} />
-        {t(CREDENTIAL_STATE_LABEL_KEYS[state])}
-      </span>
+      {badge}
       {fit.isFolded("expiry") && fit.isFolded("created_at") && <FoldedCreatedLine item={item} />}
       {fit.isFolded("expiry") && (
         <div
@@ -552,7 +581,7 @@ function CredentialActionsCell({ rowState }) {
       <button
         ref={menuBtnRef}
         type="button"
-        className={`${styles.menuBtn} ${menuOpen ? styles.menuBtnActive : ""}`}
+        className={styles.menuBtn}
         onClick={onToggleMenu}
         title={t("AiApiPage.moreActions")}
         aria-label={t("AiApiPage.moreActions")}
@@ -578,10 +607,15 @@ const credentialColumns = columnHelper.columns([
   }),
 ]);
 
+/* 卡片上的按鈕、連結、輸入框、選單：點它們不算「點卡片開詳細視窗」 */
+const CARD_CONTROLS = "a, button, input, select, textarea, label, [role='button'], [role='menu'], [role='menuitem']";
+
 /* ── Credential row：一把金鑰一列，名稱開詳細視窗，其餘動作收進 ⋮ ──
-   列自己畫 <tr> 並擁有改名、選單、操作中等狀態，儲存格由欄位定義畫（DataTableCells） */
+   列自己畫 <tr> 並擁有改名、選單、操作中等狀態，儲存格由欄位定義畫（DataTableCells）。
+   卡片模式整張卡都能點開詳細視窗（同點名稱）：手機上名稱那一小段字不好點 */
 function CredentialRow({ row, item, state, onRefresh, onDeleted, onShowDetails, onRotated }) {
   const { t } = useTranslation("ai");
+  const fit = useTableFitContext();
   const toast = useToast();
   const confirm = useConfirm();
   const [editing, setEditing] = useState(false);
@@ -660,8 +694,20 @@ function CredentialRow({ row, item, state, onRefresh, onDeleted, onShowDetails, 
   const startRename = () => { setNameInput(item.api_key_name); setNameInvalid(false); setEditing(true); };
   const cancelRename = () => { setNameInput(item.api_key_name); setNameInvalid(false); setEditing(false); };
 
+  /* 只認 DOM 裡真的在這張卡上的點擊：⋮ 選單、確認對話框是 portal，React 事件會冒泡上來；
+     剛選取一段字（例如複製金鑰前綴）也不算（同 DataTable 點卡片開合） */
+  const openFromCard = (event) => {
+    if (editing || !event.currentTarget.contains(event.target) || event.target.closest(CARD_CONTROLS)) return;
+    if (globalThis.getSelection?.()?.toString()) return;
+    onShowDetails(item);
+  };
+  const cardClickable = fit.cards && !editing;
+
   return (
-    <tr className={`${styles.tr} ${deprecated ? styles.trDeprecated : ""}`}>
+    <tr
+      className={`${styles.tr} ${deprecated ? styles.trDeprecated : ""} ${cardClickable ? styles.trClickable : ""}`}
+      onClick={cardClickable ? openFromCard : undefined}
+    >
       <DataTableCells
         row={row}
         rowState={{
@@ -873,7 +919,8 @@ function QuickStartModal({ closing = false, credentials, publicBaseUrl, onClose 
    申請用途收到名稱底下（最多兩行），審核意見收到狀態底下（整段顯示，被拒絕的原因是下一步的依據）。
    全部欄 1090px：1440（約 1003px）只收申請時間（920px），1366 筆電（約 929px）也是；
    收到只剩名稱、狀態、審核意見 540px，1440 開著 AI 助手（約 567px）還留著審核意見，
-   再收掉審核意見 330px，約 500 寬的手機（表格區 448px）也放得下 */
+   再收掉審核意見 330px，約 500 寬的手機（表格區 448px）也放得下。
+   再窄（手機約 325px）改成卡片：名稱、狀態徽章；用途、兩個時間、審核意見點卡片展開（RECORD_CARD_DETAILS） */
 const RECORD_FIT_COLUMNS = Object.freeze([
   { id: "name", width: 170 },
   { id: "purpose", width: 210, fold: 3 },
@@ -883,6 +930,9 @@ const RECORD_FIT_COLUMNS = Object.freeze([
   { id: "comment", width: 210, fold: 4 },
 ]);
 
+/* 卡片點開後列出的欄（申請紀錄沒有詳細視窗，原地展開） */
+const RECORD_CARD_DETAILS = Object.freeze(["purpose", "created_at", "reviewed", "comment"]);
+
 /* 窄版收起申請用途時，改寫在名稱底下（最多兩行，全文在 title） */
 function RequestNameCell({ row }) {
   const fit = useTableFitContext();
@@ -890,16 +940,17 @@ function RequestNameCell({ row }) {
   return (
     <div className={styles.rowMain}>
       <span className={styles.rowName} title={item.api_key_name || undefined}>{item.api_key_name || "—"}</span>
-      {fit.isFolded("purpose") && item.purpose && (
+      {fit.isFolded("purpose") && !fit.cards && item.purpose && (
         <span className={`${styles.cellSubline} ${styles.cellSublineClamp}`} title={item.purpose}>{item.purpose}</span>
       )}
     </div>
   );
 }
 
-function RequestPurposeCell({ row }) {
+/* 卡片展開區（cardDetail）寫全文：表格裡最多兩行是為了不撐高整列，展開區本來就是要看完整內容 */
+function RequestPurposeCell({ row, cardDetail }) {
   const item = row.original;
-  return <span className={styles.cellClamp} title={item.purpose || undefined}>{item.purpose || "—"}</span>;
+  return <span className={cardDetail ? styles.cellWrap : styles.cellClamp} title={item.purpose || undefined}>{item.purpose || "—"}</span>;
 }
 
 /* 窄版收欄時狀態欄多畫：審核意見（緊接狀態，是這個狀態的原因）、申請時間、審核時間（依先後） */
@@ -915,12 +966,17 @@ function RequestStatusCell({ row }) {
     return t("AiApiPage.statusPending");
   }
 
+  const badge = (
+    <span className={`${styles.badge} ${styles[`badge_${statusStyle(status)}`]}`}>
+      <span className={styles.dot} />
+      {statusLabel()}
+    </span>
+  );
+  /* 卡片只放徽章：審核意見、時間在卡片展開區 */
+  if (fit.cards) return badge;
   return (
     <>
-      <span className={`${styles.badge} ${styles[`badge_${statusStyle(status)}`]}`}>
-        <span className={styles.dot} />
-        {statusLabel()}
-      </span>
+      {badge}
       {fit.isFolded("comment") && item.review_comment && (
         <div className={`${styles.cellSubline} ${styles.cellSublineWrap} ${statusStyle(status) === "rejected" ? styles.cellSublineDanger : ""}`}>
           {t("AiApiPage.colComment")} {item.review_comment}
@@ -948,7 +1004,7 @@ function RequestReviewedCell({ row }) {
       {reviewedAt
         ? formatDateTime(reviewedAt)
         : <span className={styles.cellMuted}>{t("AiApiPage.requestNotReviewed")}</span>}
-      {fit.isFolded("created_at") && <FoldedDateLine labelKey="AiApiPage.colAppliedAt" value={item.created_at} />}
+      {fit.isFolded("created_at") && !fit.cards && <FoldedDateLine labelKey="AiApiPage.colAppliedAt" value={item.created_at} />}
     </>
   );
 }
@@ -1792,6 +1848,7 @@ export default function AiApiPage() {
                 table={requestsTable}
                 className={`${styles.table} ${styles.tableRecords}`}
                 fit={recordsFit}
+                cardDetails={RECORD_CARD_DETAILS}
                 rowClassName={requestRowClassName}
               />
             </div>

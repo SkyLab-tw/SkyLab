@@ -98,11 +98,6 @@
   @include btn-icon-secondary;
 }
 
-.menuBtnActive {
-  background: var(--color-hover);
-  color: var(--color-text);
-}
-
 /* ── 表格（金鑰、申請紀錄共用）：table-wrap 玻璃卡、標準 th/td；列本身不能點，所以沒有 hover ── */
 .keysSection {
   @include flex-column;
@@ -248,6 +243,36 @@
 .tdActions {
   width: 1%;
   white-space: nowrap;
+}
+
+/* ── 卡片模式（手機：收到底仍放不下，useTableFit cards）──
+   版面在 table-base 的 table-cards；這裡只放這兩張表自己的部分 */
+
+/* 金鑰卡片整張可點開詳細視窗（列自帶 onClick 才疊，規範表格規則一） */
+.trClickable {
+  @include table-tr-clickable;
+}
+
+/* 名稱底下「金鑰前綴 · 到期日」一行：放不下時到期日整段換到下一行，不拆開 */
+/* 卡片名稱底下：金鑰前綴、到期日各一行 */
+.cardMeta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
+}
+
+.metaChunk {
+  white-space: nowrap;
+}
+
+.table[data-layout="cards"] {
+  /* 名稱不再限 220px：卡片整行都是名稱的 */
+  .rowName,
+  .keyDetailLink {
+    max-width: 100%;
+  }
 }
 
 /* 可用模型：名稱照原樣顯示（要整串貼進程式），複製鈕緊跟在名稱後面，不推到表格最右邊 */
@@ -676,7 +701,7 @@
   color: var(--color-text-primary);
 }
 
-/* ── 細項呼叫紀錄：容器變窄時依序收欄，收起的欄畫在主欄底下（表格規則四：先收欄、不轉卡片、不橫捲） ──
+/* ── 細項呼叫紀錄：容器變窄時依序收欄，收起的欄畫在主欄底下（表格規則四：先收欄、不橫捲；自己排的格線收到底也放得下，不用轉卡片） ──
    寬度看容器（卡片會被側欄、AI 助手擠窄），不看視窗。各階段的欄位最小寬加間距、內距剛好是下一個斷點：
    862 以上全部欄；以下輸出 Tokens 收進輸入；782 以下模型收進日期；628 以下 API Key 來源也收進日期；460 以下 Tokens 也收進日期。
    每一列各自是一個 grid：欄寬只能用固定值或 fr，不能用 auto（會依各列內容算出不同寬，上下列對不齊） */

@@ -90,7 +90,8 @@ function HeaderLabel({ column }) {
    英文的 Delete 鈕要 120px；金鑰欄含 40px 圖示，220px 留 140px 給名稱與 Email。
    全部 1110px：1440（表格區約 1003～1018px）收掉建立日期剩 990px；1366 筆電（約 929～944px）再收擁有者剩 850px；
    1100 寬視窗（約 678px）再收申請用途剩 670px；1440 開著 AI 助手（約 567px）再收活動，只剩金鑰、狀態、操作 500px。
-   手機（約 448px）收到底仍放不下，橫捲並固定金鑰欄 */
+   手機（約 325～448px）收到底仍放不下，改成卡片：名稱＋一行「擁有者 · 活動」、狀態徽章、撤銷鈕；
+   擁有者（含 Email）、申請用途、帳號額度、建立日期點卡片展開（credentialCardDetails，沒有詳細視窗） */
 const CREDENTIAL_FIT_COLUMNS = Object.freeze([
   { id: "name", width: 220 },
   { id: "user_full_name", width: 140, fold: 2 },
@@ -101,15 +102,49 @@ const CREDENTIAL_FIT_COLUMNS = Object.freeze([
   { id: "actions", width: 120 },
 ]);
 
+/* 卡片點開後列出的欄；帳號額度不是一欄（表格裡寫在狀態徽章底下），在展開區自成一項 */
+function credentialCardDetails(t) {
+  return [
+    "user_full_name",
+    "request_purpose",
+    { id: "quota", label: t("AiApiKeysPage.colQuota"), render: ({ row }) => <QuotaLine item={row.original} valueOnly /> },
+    "created_at",
+  ];
+}
+
 /* 擁有者收起時，名稱底下那一行改成「姓名 · Email」（沒有姓名就只有 Email） */
 function ownerLine(item) {
   return [item.user_full_name, item.user_email].filter(Boolean).join(" · ");
+}
+
+/* 卡片上名稱底下那一行：擁有者（姓名，沒有姓名才寫 Email）· 活動（最後使用日期，沒用過寫「尚未使用」）。
+   活動那段不拆行，放不下時整段換到下一行；擁有者可能是很長的 Email，要能斷行 */
+function CardMetaLine({ item }) {
+  const { t } = useTranslation("ai");
+  const owner = item.user_full_name || item.user_email || "—";
+  return (
+    <span className={styles.cardMeta}>
+      <span title={ownerLine(item) || undefined}>{owner}</span>
+      {" · "}
+      <span className={styles.metaChunk} title={item.last_used_at ? formatDateTime(item.last_used_at) : undefined} data-guide="ai-keys-admin-activity">
+        {item.last_used_at ? `${t("AiApiKeysPage.detailActivity")} ${formatDate(item.last_used_at)}` : t("AiApiKeysPage.detailNeverUsed")}
+      </span>
+    </span>
+  );
 }
 
 function NameCell({ row }) {
   const fit = useTableFitContext();
   const item = row.original;
   const meta = fit.isFolded("user_full_name") ? ownerLine(item) : item.user_email;
+  if (fit.cards) {
+    return (
+      <div className={styles.rowMain}>
+        <span className={styles.rowName} title={item.api_key_name || undefined}>{item.api_key_name || "—"}</span>
+        <CardMetaLine item={item} />
+      </div>
+    );
+  }
   return (
     <div className={styles.nameCell}>
       <div className={styles.rowIcon}>
@@ -126,9 +161,16 @@ function NameCell({ row }) {
   );
 }
 
-function TextCell({ getValue }) {
+/* 卡片展開區（cardDetail）寫全文、可換行：表格裡單行截斷是為了不撐高整列 */
+function TextCell({ getValue, cardDetail }) {
   const value = getValue();
-  return <span className={styles.cellText} title={value || undefined}>{value || "—"}</span>;
+  return <span className={cardDetail ? styles.cellWrap : styles.cellText} title={value || undefined}>{value || "—"}</span>;
+}
+
+/* 擁有者：卡片展開區寫「姓名 · Email」（卡片上只寫了姓名） */
+function OwnerCell({ row, getValue, cardDetail }) {
+  if (cardDetail) return <span className={styles.cellWrap}>{ownerLine(row.original) || "—"}</span>;
+  return <TextCell getValue={getValue} />;
 }
 
 /* 收進其他欄的時間：欄名＋日期，完整時間在 title（同 AI API 頁金鑰表收起的建立時間） */
@@ -165,23 +207,26 @@ function ActivityCell({ row }) {
   );
 }
 
-/* 擁有者帳號生效的 AI 每分鐘點數（同帳號所有金鑰共用）；null = 無限（管理員或設為無限） */
-function QuotaLine({ item }) {
+/* 擁有者帳號生效的 AI 每分鐘點數（同帳號所有金鑰共用）；null = 無限（管理員或設為無限）。
+   卡片展開區（valueOnly）的欄名已經是「帳號額度」，只寫數值，字級跟其他值一樣（不用狀態欄底下的小字） */
+function QuotaLine({ item, valueOnly = false }) {
   const { t } = useTranslation("ai");
   return (
-    <div className={styles.foldedLine} title={t("AiApiKeysPage.quotaHint")}>
+    <div className={valueOnly ? undefined : styles.foldedLine} title={t("AiApiKeysPage.quotaHint")}>
       {item.rate_limit == null
-        ? t("AiApiKeysPage.quotaUnlimited")
-        : t("AiApiKeysPage.quotaPerMinute", { value: item.rate_limit })}
+        ? t(valueOnly ? "AiApiKeysPage.quotaUnlimitedValue" : "AiApiKeysPage.quotaUnlimited")
+        : t(valueOnly ? "AiApiKeysPage.quotaPerMinuteValue" : "AiApiKeysPage.quotaPerMinute", { value: item.rate_limit })}
     </div>
   );
 }
 
-/* 狀態；徽章底下是帳號額度；窄版兩個時間都收起時，依先後（建立→最後使用）接在額度底下 */
+/* 狀態；徽章底下是帳號額度；窄版兩個時間都收起時，依先後（建立→最後使用）接在額度底下。
+   卡片上只放徽章，額度在卡片展開區（credentialCardDetails） */
 function StatusCell({ row }) {
   const fit = useTableFitContext();
   const item = row.original;
   const timesFolded = fit.isFolded("activity") && fit.isFolded("created_at");
+  if (fit.cards) return <StatusBadge item={item} />;
   return (
     <>
       <StatusBadge item={item} />
@@ -199,8 +244,10 @@ function CreatedAtCell({ getValue }) {
 
 function RevokeCell({ row, table }) {
   const { t } = useTranslation("ai");
+  const fit = useTableFitContext();
   const item = row.original;
-  if (item.status !== "active") return "—";
+  /* 卡片上沒有欄名對齊，停用的金鑰不必寫「—」佔一行 */
+  if (item.status !== "active") return fit.cards ? null : "—";
   return (
     <button
       type="button"
@@ -221,7 +268,7 @@ function columnMeta(headerKey, extra) {
 /* 欄寬與收合順序在 CREDENTIAL_FIT_COLUMNS（id 要對得上） */
 const credentialColumns = columnHelper.columns([
   columnHelper.display({ id: "name", header: HeaderLabel, cell: NameCell, meta: columnMeta("AiApiKeysPage.colName") }),
-  columnHelper.accessor("user_full_name", { header: HeaderLabel, cell: TextCell, meta: columnMeta("AiApiKeysPage.detailOwner") }),
+  columnHelper.accessor("user_full_name", { header: HeaderLabel, cell: OwnerCell, meta: columnMeta("AiApiKeysPage.detailOwner") }),
   columnHelper.accessor("request_purpose", { header: HeaderLabel, cell: TextCell, meta: columnMeta("AiApiKeysPage.detailPurpose") }),
   columnHelper.display({
     id: "activity",
@@ -485,7 +532,7 @@ export default function AiApiKeysPage() {
           }} /> : (
             <>
               <div ref={fit.ref} className={styles.tableWrap} data-guide="ai-keys-admin-table">
-                <DataTable table={table} fit={fit} className={styles.table} rowClassName={credentialRowClassName} />
+                <DataTable table={table} fit={fit} cardDetails={credentialCardDetails(t)} className={styles.table} rowClassName={credentialRowClassName} />
               </div>
 
               {totalPages > 1 && (

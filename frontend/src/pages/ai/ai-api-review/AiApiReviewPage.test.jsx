@@ -342,7 +342,7 @@ describe("AiApiReviewPage", () => {
       await renderAt(567, [pending]);
 
       expect(headers()).toEqual(["", "AiApiReviewPage.colKeyName", "AiApiReviewPage.colStatus", "AiApiReviewPage.colActions"]);
-      expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+      expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
       const [selectCell, keyCell, statusCell, actionsCell] = firstRowCells();
       expect(selectCell.querySelector('input[type="checkbox"]')).not.toBeNull();
       /* 申請者、用途收進金鑰名稱底下，用途的導覽錨點跟著搬 */
@@ -374,12 +374,61 @@ describe("AiApiReviewPage", () => {
       expect(statusText.indexOf("AiApiReviewPage.colReviewedAt")).toBeGreaterThan(statusText.indexOf("AiApiReviewPage.colAppliedAt"));
     });
 
-    test("on a phone (448px) it scrolls with the checkbox and the key name pinned together", async () => {
+    test("on a ~500px phone (448px) the fully folded table still does not fit, so rows become cards instead of scrolling", async () => {
       await renderAt(448, [request("p1", "pending", "2026-09-02T00:00:00Z")]);
-      expect(headers()).toHaveLength(4);
-      /* 勾選框＋金鑰名稱一起固定；兩欄加操作欄後中間不到 160px，操作欄跟著捲 */
-      expect(host.querySelector("table").getAttribute("data-overflow")).toBe("start");
-      expect(host.querySelector("table").getAttribute("data-pin-lead")).toBe("2");
+      expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+    });
+
+    describe("phone cards (325px)", () => {
+      const regularCells = () => firstRowCells().filter((cell) => !cell.hasAttribute("data-card-part"));
+      const detailLabels = () => [...host.querySelectorAll("[data-card-part='details'] dt")].map((dt) => dt.textContent);
+      const detailValues = () => [...host.querySelectorAll("[data-card-part='details'] dd")].map((dd) => dd.textContent);
+      const toggle = () => host.querySelector("[data-card-part='toggle'] button");
+
+      test("a pending card: checkbox top-left, key name + 'applicant · applied date', status badge, approve/reject; purpose, reviewed time and comment expand in place", async () => {
+        const pending = { ...request("p1", "pending", "2026-09-02T00:00:00Z"), user_full_name: "王小明" };
+        await renderAt(325, [pending]);
+
+        expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+        expect(host.querySelector("[data-card-part='select'] input[type='checkbox']")).not.toBeNull();
+        const [keyCell, statusCell, actionsCell, ...rest] = regularCells();
+        expect(rest).toHaveLength(0);
+        expect(keyCell.textContent).toContain("key-p1");
+        expect(keyCell.textContent).toContain("王小明");
+        expect(keyCell.textContent).toContain("AiApiReviewPage.colAppliedAt");
+        expect(keyCell.textContent).not.toContain("p1@example.edu");
+        expect(keyCell.textContent).not.toContain("課堂作業");
+        expect(statusCell.textContent).toBe("AiApiReviewPage.statusPending");
+        expect(actionsCell.querySelectorAll('[data-guide="ai-review-actions"] button')).toHaveLength(2);
+
+        /* 勾選框不算點卡片 */
+        await act(async () => { host.querySelector("[data-card-part='select'] input").click(); });
+        expect(toggle().getAttribute("aria-expanded")).toBe("false");
+
+        await act(async () => { toggle().click(); });
+        expect(detailLabels()).toEqual([
+          "AiApiReviewPage.colPurpose", "AiApiReviewPage.colReviewedAt", "AiApiReviewPage.colComment",
+        ]);
+        expect(detailValues()).toEqual(["課堂作業", "AiApiReviewPage.notReviewed", "—"]);
+      });
+
+      test("a reviewed card has no buttons; its review comment is in the expanded details in full", async () => {
+        const approved = {
+          ...request("a1", "approved", "2026-09-01T00:00:00Z"),
+          reviewed_at: "2026-09-03T00:00:00Z",
+          review_comment: "已核准，請於期末前使用完畢",
+        };
+        await renderAt(325, [approved], "approved");
+
+        expect(host.querySelector("[data-card-part='select']")).toBeNull();
+        const [keyCell, statusCell, actionsCell] = regularCells();
+        expect(statusCell.textContent).toBe("AiApiReviewPage.statusApproved");
+        expect(actionsCell.textContent).toBe("");
+        expect(host.querySelector("tbody").textContent).not.toContain("已核准");
+
+        await act(async () => { keyCell.click(); });
+        expect(detailValues().at(-1)).toBe("已核准，請於期末前使用完畢");
+      });
     });
   });
 

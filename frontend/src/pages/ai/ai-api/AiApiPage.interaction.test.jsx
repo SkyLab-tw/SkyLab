@@ -466,3 +466,85 @@ describe("AI API 細項紀錄", () => {
     expect(recordsPanel.textContent).toContain("AiApiPage.recordDuration");
   });
 });
+
+/* 手機（約 325px 的表格區）收到底仍放不下：一列一張卡片，不橫捲 */
+describe("AI API 手機卡片（約 325px）", () => {
+  const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  const regularCells = () => [...host.querySelector("tbody tr").children].filter((cell) => !cell.hasAttribute("data-card-part"));
+  const detailLabels = () => [...host.querySelectorAll("[data-card-part='details'] dt")].map((dt) => dt.textContent);
+  const detailValues = () => [...host.querySelectorAll("[data-card-part='details'] dd")].map((dd) => dd.textContent);
+
+  beforeEach(() => {
+    /* happy-dom 沒有版面：直接包著 <table> 的表格區（金鑰、申請紀錄）寬 325px，useTableFit 才會改成卡片 */
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() { return this.firstElementChild?.tagName === "TABLE" ? 325 : 0; },
+    });
+  });
+
+  afterEach(() => {
+    if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
+    else delete HTMLElement.prototype.clientWidth;
+  });
+
+  test("金鑰卡片：名稱＋「前綴 · 到期日」一行、狀態徽章、⋮；建立時間不在卡片上，點卡片開詳細視窗", async () => {
+    mocks.listMyCredentials.mockResolvedValue({ data: [{ ...oldCredential, expires_at: "2099-01-18T00:00:00Z" }] });
+    await renderPage();
+
+    const table = host.querySelector("table");
+    expect(table.getAttribute("data-layout")).toBe("cards");
+    const [name, status, actions, ...rest] = regularCells();
+    expect(rest).toHaveLength(0);
+    expect(name.textContent).toContain("專案金鑰");
+    expect(name.textContent).toContain("ccai_old••••••");
+    expect(name.textContent).toContain("AiApiPage.colExpiry");
+    expect(name.textContent).not.toContain("AiApiPage.colCreated");
+    expect(status.textContent).toBe("AiApiPage.credStatusActive");
+    expect(actions.querySelector('[aria-label="AiApiPage.moreActions"]')).not.toBeNull();
+    /* 有詳細視窗的表格不原地展開 */
+    expect(table.querySelector("[data-card-part='toggle']")).toBeNull();
+
+    /* ⋮ 不算點卡片 */
+    await act(async () => actions.querySelector('[aria-label="AiApiPage.moreActions"]').click());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => actions.querySelector('[aria-label="AiApiPage.moreActions"]').click());
+
+    await clickAndSettle(status);
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog.textContent).toContain("ccai_old_example_secret");
+  });
+
+  test("申請紀錄卡片：名稱、狀態徽章；用途、兩個時間、審核意見點卡片原地展開", async () => {
+    mocks.listMyRequests.mockResolvedValue({
+      data: [{
+        id: "r1",
+        api_key_name: "期末專題",
+        purpose: "做期末專題的聊天機器人",
+        status: "rejected",
+        created_at: "2026-09-01T00:00:00Z",
+        reviewed_at: "2026-09-02T00:00:00Z",
+        review_comment: "請補上課程名稱",
+      }],
+    });
+    await renderPage();
+    await clickAndSettle(host.querySelector('[role="tab"][data-guide-tab="records"]'));
+
+    expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+    const [name, status, ...rest] = regularCells();
+    expect(rest).toHaveLength(0);
+    expect(name.textContent).toBe("期末專題");
+    expect(status.textContent).not.toContain("請補上課程名稱");
+    expect(status.textContent).not.toContain("AiApiPage.colAppliedAt");
+
+    await act(async () => name.click());
+    expect(detailLabels()).toEqual([
+      "AiApiPage.colPurpose", "AiApiPage.colAppliedAt", "AiApiPage.colReviewedAt", "AiApiPage.colComment",
+    ]);
+    const values = detailValues();
+    expect(values[0]).toBe("做期末專題的聊天機器人");
+    /* 展開區裡審核時間底下不再接申請時間（申請時間有自己一行） */
+    expect(values[2]).not.toContain("AiApiPage.colAppliedAt");
+    expect(values[3]).toBe("請補上課程名稱");
+  });
+});

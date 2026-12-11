@@ -107,19 +107,22 @@ function ReviewDialog({ open, onClose, request, action, onDone }) {
   );
 }
 
+/* 審核意見：表格裡單行截斷（全文在 title）；卡片展開區（full）整段換行 */
+function ReviewComment({ item, full = false }) {
+  return (
+    <span className={full ? styles.cellWrap : styles.reviewComment} title={full ? undefined : item.review_comment || undefined}>
+      {item.review_comment || "—"}
+    </span>
+  );
+}
+
 /* ── ReviewActions in table row ── */
 function ReviewActions({ item, onDone }) {
   const { t } = useTranslation("ai");
   const [approveOpen, setApproveOpen] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
 
-  if (item.status !== "pending") {
-    return (
-      <span className={styles.reviewComment} title={item.review_comment || undefined}>
-        {item.review_comment || "—"}
-      </span>
-    );
-  }
+  if (item.status !== "pending") return <ReviewComment item={item} />;
 
   return (
     <>
@@ -188,8 +191,9 @@ function HeaderLabel({ column }) {
    英文的 Approve／Reject 兩顆鈕並排要 200px；勾選框 16px 加左右內距是 48px。
    有勾選欄時全部 1258px：1440（表格區約 1003px）、1366 筆電（約 929～944px）收掉兩個時間剩 918px；
    1100 寬視窗（約 678px）再收申請者、用途剩 558px，1440 開著 AI 助手（約 567px）也放得下。
-   手機（約 448px）收到底仍放不下，橫捲並固定第一欄（勾選欄）與操作欄，金鑰名稱會跟著捲。
-   沒有待審的分頁不畫勾選欄，少 48px（收到底 510px）；手機上固定的第一欄就是金鑰名稱 */
+   沒有待審的分頁不畫勾選欄，少 48px（收到底 510px）。
+   手機（約 325～448px）收到底仍放不下，改成卡片：勾選框在左上，金鑰名稱＋一行「申請者 · 申請日期」、狀態徽章，
+   待審的通過／拒絕兩顆鈕；用途、審核時間、審核意見點卡片展開（requestCardDetails(t)，沒有詳細視窗） */
 const REQUEST_FIT_COLUMNS = Object.freeze([
   { id: "applicant", width: 180, fold: 3 },
   { id: "api_key_name", width: 150 },
@@ -200,7 +204,16 @@ const REQUEST_FIT_COLUMNS = Object.freeze([
   { id: "actions", width: 200 },
 ]);
 
-const SELECTABLE_FIT_COLUMNS = Object.freeze([{ id: "select", width: 48, pinNext: true }, ...REQUEST_FIT_COLUMNS]);
+const SELECTABLE_FIT_COLUMNS = Object.freeze([{ id: "select", width: 48, select: true }, ...REQUEST_FIT_COLUMNS]);
+
+/* 卡片點開後列出的欄；審核意見不是一欄（表格裡已審核的列寫在操作欄），在展開區自成一項 */
+function requestCardDetails(t) {
+  return [
+    "purpose",
+    "reviewed_at",
+    { id: "comment", label: t("AiApiReviewPage.colComment"), render: ({ row }) => <ReviewComment item={row.original} full /> },
+  ];
+}
 
 function applicantName(r) {
   return r.user_full_name || r.user_email;
@@ -229,10 +242,28 @@ function ApplicantCell({ row }) {
 }
 
 /* 窄版收欄時金鑰名稱底下多畫：申請者（姓名 · Email）一行、用途一行（單行截斷）；
-   用途的導覽錨點跟著搬過來，收欄後導覽照樣指得到 */
-function KeyNameCell({ row }) {
+   用途的導覽錨點跟著搬過來，收欄後導覽照樣指得到。
+   卡片只寫「申請者 · 申請日期」一行（日期不拆行，申請者可能是長 Email 可斷行）；上一次批量沒成功的原因也搬到這裡，
+   右上的狀態欄只放得下徽章 */
+function KeyNameCell({ row, table }) {
+  const { t } = useTranslation("ai");
   const fit = useTableFitContext();
   const r = row.original;
+  if (fit.cards) {
+    return (
+      <>
+        <div className={styles.keyName}>{r.api_key_name}</div>
+        <div className={styles.foldedLine}>
+          <span title={applicantLine(r)}>{applicantName(r)}</span>
+          {" · "}
+          <span className={styles.metaChunk} title={formatDateTime(r.created_at)}>
+            {t("AiApiReviewPage.colAppliedAt")} {formatDate(r.created_at)}
+          </span>
+        </div>
+        <BatchErrorLine error={table.options.meta.batchErrors[r.id]} />
+      </>
+    );
+  }
   return (
     <>
       <div className={styles.keyName}>{r.api_key_name}</div>
@@ -250,8 +281,10 @@ function KeyNameCell({ row }) {
   );
 }
 
-function PurposeCell({ row }) {
+function PurposeCell({ row, cardDetail }) {
   const r = row.original;
+  /* 卡片展開區寫全文：表格裡只放前 60 字是為了單行不撐高整列 */
+  if (cardDetail) return <span className={styles.cellWrap}>{r.purpose || "—"}</span>;
   return (
     <span className={styles.purposeCell} title={r.purpose}>
       {purposePreview(r.purpose)}
@@ -269,28 +302,38 @@ function FoldedTimeLine({ labelKey, value }) {
   );
 }
 
-/* error：上一次批量沒成功的那筆（{ action, reason }），原因標在狀態底下。
-   窄版兩個時間都收起時，依先後接在後面 */
+/* 上一次批量沒成功的那筆（{ action, reason }）：原因標在狀態底下（卡片標在名稱底下） */
+function BatchErrorLine({ error }) {
+  const { t } = useTranslation("ai");
+  if (!error) return null;
+  return (
+    <div className={styles.rowError}>
+      {t("AiApiReviewPage.batchFailedReason", {
+        action: t(error.action === "approved" ? "AiApiReviewPage.actionApprove" : "AiApiReviewPage.actionReject"),
+        reason: error.reason,
+      })}
+    </div>
+  );
+}
+
+/* 窄版兩個時間都收起時，依先後接在徽章（與批量失敗原因）後面；卡片只放徽章 */
 function StatusCell({ item, error }) {
   const { t } = useTranslation("ai");
   const fit = useTableFitContext();
   const status = item.status;
   const labelKey = STATUS_LABEL_KEYS[status];
   const timesFolded = fit.isFolded("created_at");
+  const badge = (
+    <span className={`${styles.badge} ${styles[`badge_${status}`]}`}>
+      <span className={styles.dot} />
+      {labelKey ? t(labelKey) : status}
+    </span>
+  );
+  if (fit.cards) return badge;
   return (
     <>
-      <span className={`${styles.badge} ${styles[`badge_${status}`]}`}>
-        <span className={styles.dot} />
-        {labelKey ? t(labelKey) : status}
-      </span>
-      {error && (
-        <div className={styles.rowError}>
-          {t("AiApiReviewPage.batchFailedReason", {
-            action: t(error.action === "approved" ? "AiApiReviewPage.actionApprove" : "AiApiReviewPage.actionReject"),
-            reason: error.reason,
-          })}
-        </div>
-      )}
+      {badge}
+      <BatchErrorLine error={error} />
       {timesFolded && <FoldedTimeLine labelKey="AiApiReviewPage.colAppliedAt" value={item.created_at} />}
       {timesFolded && fit.isFolded("reviewed_at") && item.reviewed_at && (
         <FoldedTimeLine labelKey="AiApiReviewPage.colReviewedAt" value={item.reviewed_at} />
@@ -318,9 +361,13 @@ function CreatedAtCell({ row, getValue }) {
   );
 }
 
+/* 卡片：待審的放通過／拒絕兩顆（成對的動作不收進選單）；已審核的意見改在卡片展開區（requestCardDetails）整段顯示 */
 function ActionsCell({ row, table }) {
+  const fit = useTableFitContext();
+  const item = row.original;
+  if (fit.cards && item.status !== "pending") return null;
   /* 審核完成時才讀 meta，拿到的是頁面當下的重抓函式 */
-  return <ReviewActions item={row.original} onDone={() => table.options.meta.onReviewed()} />;
+  return <ReviewActions item={item} onDone={() => table.options.meta.onReviewed()} />;
 }
 
 function SelectAllHeader({ checked, indeterminate, onToggle }) {
@@ -614,6 +661,7 @@ export default function AiApiReviewPage() {
             <DataTable
               table={table}
               fit={fit}
+              cardDetails={requestCardDetails(t)}
               className={styles.table}
               rowClassName={requestRowClassName}
               rowProps={requestRowProps}
