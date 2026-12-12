@@ -1,7 +1,7 @@
-"""逐筆 API 呼叫紀錄的「只看失敗」篩選：不碰資料庫，只驗查詢條件。
+"""逐筆 API 呼叫紀錄的狀態篩選（全部／成功／失敗）：不碰資料庫，只驗查詢條件。
 
-路由層的行為（含真資料）在 tests/api/routes/test_ai_api.py；這裡確認 failed_only
-會讓「算總筆數」與「抓這一頁」兩道查詢都加上同一個狀態條件，沒開時兩道都不加。
+路由層的行為（含真資料）在 tests/api/routes/test_ai_api.py；這裡確認 status
+會讓「算總筆數」與「抓這一頁」兩道查詢都加上同一個狀態條件，沒帶時兩道都不加。
 """
 
 import uuid
@@ -32,7 +32,7 @@ class _RecordingSession:
         return _Result()
 
 
-def _list(*, failed_only: bool) -> list[str]:
+def _list(*, status: str | None) -> list[str]:
     session = _RecordingSession()
     now = datetime.now(UTC)
     result = ai_gateway_service.list_user_usage_records(
@@ -42,26 +42,33 @@ def _list(*, failed_only: bool) -> list[str]:
         end_date=now,
         skip=20,
         limit=10,
-        failed_only=failed_only,
+        status=status,
     )
     assert result == {"data": [], "count": 0}
     return session.statements
 
 
-def test_failed_only_filters_both_the_count_and_the_page() -> None:
-    count_sql, page_sql = _list(failed_only=True)
+def test_failed_filters_both_the_count_and_the_page() -> None:
+    count_sql, page_sql = _list(status="failed")
     for sql in (count_sql, page_sql):
         assert "ai_api_usage.status NOT IN" in sql
     # 分頁條件照舊
     assert "LIMIT" in page_sql and "OFFSET" in page_sql
 
 
-def test_without_failed_only_no_status_condition_is_added() -> None:
-    count_sql, page_sql = _list(failed_only=False)
+def test_success_filters_both_the_count_and_the_page() -> None:
+    count_sql, page_sql = _list(status="success")
     for sql in (count_sql, page_sql):
-        assert "status NOT IN" not in sql
+        assert "ai_api_usage.status IN" in sql
+        assert "NOT IN" not in sql
 
 
-def test_failed_only_uses_the_same_success_statuses_as_monitoring() -> None:
-    """失敗＝不在監控認定的成功狀態裡（error、cancelled 都算），兩邊同一份定義。"""
+def test_without_status_no_status_condition_is_added() -> None:
+    count_sql, page_sql = _list(status=None)
+    for sql in (count_sql, page_sql):
+        assert "ai_api_usage.status" not in sql.split("WHERE", 1)[1]
+
+
+def test_success_and_failed_use_the_same_success_statuses_as_monitoring() -> None:
+    """成功＝監控認定的成功狀態，失敗＝其餘（error、cancelled 都算），兩種加起來剛好是全部。"""
     assert ai_gateway_service.MONITORING_SUCCESS_STATUSES == ("success", "ok", "200")

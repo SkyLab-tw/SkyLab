@@ -223,7 +223,7 @@ describe("AiApiPage my usage", () => {
     expect(chart.dataset.value).toBe("125,405");
   });
 
-  describe("細項紀錄的分頁與「只看失敗」篩選", () => {
+  describe("細項紀錄的分頁與「全部／成功／失敗」篩選", () => {
     const record = (id, status) => ({
       id,
       route: "model",
@@ -251,18 +251,21 @@ describe("AiApiPage my usage", () => {
       await flush();
     }
 
-    test("每頁 10 筆；切到「只看失敗」帶 failed_only 並回到第一頁，切回全部就不帶", async () => {
+    test("每頁 10 筆；切到成功或失敗帶 status 並回到第一頁，切回全部就不帶", async () => {
       mocks.getMyUsage.mockResolvedValue(usage(30));
-      mocks.getMyUsageRecords.mockImplementation(async (params) => (
-        params.failed_only
-          ? { data: [record("failed-1", "error")], count: 1 }
-          : { data: [record(`ok-${params.skip}`, "success")], count: 30 }
-      ));
+      mocks.getMyUsageRecords.mockImplementation(async (params) => {
+        if (params.status === "failed") return { data: [record("failed-1", "error")], count: 1 };
+        if (params.status === "success") return { data: [record("ok-1", "success")], count: 29 };
+        return { data: [record(`ok-${params.skip}`, "success")], count: 30 };
+      });
       await openUsageTab();
 
       expect(lastParams()).toMatchObject({ skip: 0, limit: 10 });
-      expect(lastParams()).not.toHaveProperty("failed_only");
+      expect(lastParams()).not.toHaveProperty("status");
       expect(filterButton("all").getAttribute("aria-pressed")).toBe("true");
+      /* 三段：全部、成功、失敗 */
+      expect([...panel().querySelectorAll('[data-group="AiApiPage.recordFilterLabel"] button')].map((b) => b.dataset.value))
+        .toEqual(["all", "success", "failed"]);
 
       /* 先翻到第 2 頁，再開篩選：要回到第一頁（skip 0） */
       const pageTwo = [...panel().querySelectorAll("button")].find((button) => button.textContent.trim() === "2");
@@ -272,25 +275,38 @@ describe("AiApiPage my usage", () => {
 
       await act(async () => { filterButton("failed").click(); });
       await flush();
-      expect(lastParams()).toMatchObject({ skip: 0, limit: 10, failed_only: true });
+      expect(lastParams()).toMatchObject({ skip: 0, limit: 10, status: "failed" });
       expect(panel().textContent).toContain("AiApiPage.recordStatusError");
+
+      await act(async () => { filterButton("success").click(); });
+      await flush();
+      expect(lastParams()).toMatchObject({ skip: 0, limit: 10, status: "success" });
+      expect(panel().textContent).not.toContain("AiApiPage.recordStatusError");
 
       await act(async () => { filterButton("all").click(); });
       await flush();
       expect(lastParams()).toMatchObject({ skip: 0, limit: 10 });
-      expect(lastParams()).not.toHaveProperty("failed_only");
+      expect(lastParams()).not.toHaveProperty("status");
     });
 
-    test("篩不到失敗的呼叫時只說結果，篩選還在、可以切回全部", async () => {
+    test("篩不到時依篩選說結果，篩選還在、可以切回全部", async () => {
       mocks.getMyUsage.mockResolvedValue(usage(1));
-      mocks.getMyUsageRecords.mockImplementation(async (params) => (
-        params.failed_only ? { data: [], count: 0 } : { data: [record("ok-1", "success")], count: 1 }
-      ));
+      mocks.getMyUsageRecords.mockImplementation(async (params) => {
+        if (params.status === "failed") return { data: [], count: 0 };
+        if (params.status === "success") return { data: [], count: 0 };
+        return { data: [record("ok-1", "success")], count: 1 };
+      });
       await openUsageTab();
+
+      await act(async () => { filterButton("success").click(); });
+      await flush();
+      expect(panel().textContent).toContain("AiApiPage.usageRecordsNoSuccess");
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsNoFailed");
 
       await act(async () => { filterButton("failed").click(); });
       await flush();
       expect(panel().textContent).toContain("AiApiPage.usageRecordsNoFailed");
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsNoSuccess");
       expect(panel().textContent).not.toContain("AiApiPage.usageRecordsEmpty");
       expect(filterButton("failed").getAttribute("aria-pressed")).toBe("true");
 

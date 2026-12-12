@@ -129,11 +129,14 @@ describe("AiApiService 金鑰 API 用量", () => {
     );
   });
 
-  test("getMyUsageRecords 只在開了「只看失敗」時帶 failed_only", async () => {
-    await AiApiService.getMyUsageRecords({ skip: 0, limit: 10, failed_only: true });
-    expect(apiGetMock).toHaveBeenLastCalledWith("/api/v1/ai-api/usage/records/my?skip=0&limit=10&failed_only=true");
+  test("getMyUsageRecords 選了成功或失敗才帶 status，全部時不帶", async () => {
+    await AiApiService.getMyUsageRecords({ skip: 0, limit: 10, status: "failed" });
+    expect(apiGetMock).toHaveBeenLastCalledWith("/api/v1/ai-api/usage/records/my?skip=0&limit=10&status=failed");
 
-    await AiApiService.getMyUsageRecords({ skip: 0, limit: 10, failed_only: false });
+    await AiApiService.getMyUsageRecords({ skip: 0, limit: 10, status: "success" });
+    expect(apiGetMock).toHaveBeenLastCalledWith("/api/v1/ai-api/usage/records/my?skip=0&limit=10&status=success");
+
+    await AiApiService.getMyUsageRecords({ skip: 0, limit: 10 });
     expect(apiGetMock).toHaveBeenLastCalledWith("/api/v1/ai-api/usage/records/my?skip=0&limit=10");
   });
 });
