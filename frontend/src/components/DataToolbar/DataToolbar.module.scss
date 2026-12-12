@@ -110,8 +110,10 @@
   }
 }
 
-/* ── 批量列：數量與清除在左、動作靠右 ── */
+/* ── 批量列：數量與清除在左、動作靠右 ──
+   用容器寬度判斷（不看視窗）：同樣是手機，開在對話框或窄欄裡的批量列也會跟著收 */
 .batchBar {
+  container: batch-bar / inline-size;
   display: flex;
   flex: 1;
   flex-wrap: wrap;
@@ -120,8 +122,26 @@
   min-width: 0;
 }
 
-.batchSpacer {
-  flex: 1;
+/* 動作一組：margin-left: auto 推到最右；整組換到下一行時同樣靠右 */
+.batchActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: $spacing-8;
+  margin-left: auto;
+  min-width: 0;
+}
+
+/* 窄的時候（手機約 300px）：動作自己一行、撐滿整列靠右，分隔線拿掉 */
+@container batch-bar (max-width: 480px) {
+  .batchActions {
+    flex-basis: 100%;
+  }
+
+  .batchDivider {
+    display: none;
+  }
 }
 
 .batchCount {

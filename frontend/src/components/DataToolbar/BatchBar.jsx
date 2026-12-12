@@ -6,6 +6,7 @@ import styles from "./DataToolbar.module.scss";
 
 /**
  * 批量列：DataToolbar 有勾選時換上的內容。「已選 N 筆 ✕」在左、動作靠右；
+ * 窄的時候（手機）動作整組換到下一行靠右，分隔線拿掉（換行後掛在行尾很突兀）；
  * 送出時整條換成進度（第幾筆／共幾筆）。按 Esc 清除選取（有對話框開著時不搶它的 Esc）。
  *
  * 動作的慣例：
@@ -66,8 +67,8 @@ export default function BatchBar({ countLabel, onClear, selectAll, progress, esc
           >
             <MIcon name="close" size={16} />
           </button>
-          <span className={styles.batchSpacer} />
-          {children}
+          {/* 動作包成一組：放不下時整組換到下一行靠右，不會一顆在上、一顆在下 */}
+          <div className={styles.batchActions}>{children}</div>
         </>
       )}
     </div>
