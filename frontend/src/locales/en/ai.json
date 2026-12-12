@@ -444,5 +444,8 @@
   "AiApiKeysPage.colName": "Key",
   "AiApiKeysPage.colStatus": "Status",
   "AiApiKeysPage.colCreatedAt": "Created",
+  "AiApiKeysPage.colExpiry": "Expires",
+  "AiApiKeysPage.expiryNever": "Never expires",
+  "AiApiKeysPage.expiryExpired": "Expired",
   "AiApiKeysPage.colActions": "Actions"
 }

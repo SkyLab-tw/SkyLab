@@ -513,7 +513,7 @@
   "UserGuide.aiApiKeys.search.title": "特定のキーを探す",
   "UserGuide.aiApiKeys.search.text": "キー名、使用者名、Email、キーの Prefix で検索できます。キーの流出が報告されたときは、Prefix からどのキーかを特定できます。",
   "UserGuide.aiApiKeys.table.title": "キー一覧",
-  "UserGuide.aiApiKeys.table.text": "各行にキー名と所有者の Email、所有者の名前、申請目的、アクティビティ、状態、作成日が新しい順に表示されます。50 件を超えると下にページ切り替えボタンが表示されます。",
+  "UserGuide.aiApiKeys.table.text": "各行にキー名と所有者の Email、所有者の名前、申請目的、アクティビティ、状態、作成日、有効期限が新しい順に表示されます。期限切れで無効になったキーは、有効期限に「期限切れ」と表示されます。50 件を超えると下にページ切り替えボタンが表示されます。",
   "UserGuide.aiApiKeys.activity.title": "アクティビティ列で利用状況を確認",
   "UserGuide.aiApiKeys.activity.text": "「アクティビティ」はそのキーで最後に呼び出した日時で、一度も使われていなければ「未使用」と表示されます。長い間使われていないキーは削除を検討してください。",
   "UserGuide.aiApiKeys.revoke.title": "有効なキーを削除",

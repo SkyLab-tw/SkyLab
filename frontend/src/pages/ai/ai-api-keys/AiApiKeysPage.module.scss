@@ -266,6 +266,11 @@
   color: var(--color-text-muted);
 }
 
+/* 已過期的到期日期：只換紅字，字級跟著所在的那一行（要排在 .foldedLine 後面才蓋得過它的灰字） */
+.textDanger {
+  color: var(--color-danger);
+}
+
 .rowIcon {
   width: 40px;
   height: 40px;

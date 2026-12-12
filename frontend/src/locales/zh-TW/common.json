@@ -513,7 +513,7 @@
   "UserGuide.aiApiKeys.search.title": "搜尋特定金鑰",
   "UserGuide.aiApiKeys.search.text": "可以用金鑰名稱、使用者姓名、Email 或金鑰前綴搜尋。有人回報金鑰外流時，用前綴就能找出是哪一把。",
   "UserGuide.aiApiKeys.table.title": "金鑰清單",
-  "UserGuide.aiApiKeys.table.text": "每列顯示金鑰名稱與持有者 Email、擁有者姓名、申請用途、活動、狀態與建立日期，依建立時間由新到舊排列；超過 50 筆時下方會出現換頁按鈕。",
+  "UserGuide.aiApiKeys.table.text": "每列顯示金鑰名稱與持有者 Email、擁有者姓名、申請用途、活動、狀態、建立日期與到期日期，依建立時間由新到舊排列。因為過期而停用的金鑰，到期日期會標成「已過期」。超過 50 筆時下方會出現換頁按鈕。",
   "UserGuide.aiApiKeys.activity.title": "從活動欄看使用情形",
   "UserGuide.aiApiKeys.activity.text": "「活動」是這把金鑰最近一次呼叫的時間，從沒用過會顯示「尚未使用」。長期沒在用的金鑰可以考慮刪除。",
   "UserGuide.aiApiKeys.revoke.title": "刪除啟用中的金鑰",

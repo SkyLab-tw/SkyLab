@@ -1,6 +1,6 @@
 # Key Management
 
-See every AI API key issued on the platform: who holds it, what it was requested for, when it was last used and whether it still works, and delete keys that should no longer be used. Sidebar: AI Services → Key Management. Path: `/ai-api-keys`.
+See every AI API key issued on the platform: who holds it, what it was requested for, when it was last used, when it expires and whether it still works, and delete keys that should no longer be used. Sidebar: AI Services → Key Management. Path: `/ai-api-keys`.
 
 ## Who can use it
 
@@ -16,7 +16,7 @@ Administrators only. Other roles do not see the page in the sidebar.
 ### Switch between active and disabled keys
 
 1. The **Active** tab is selected when you open the page.
-2. Choose **Disabled** to see keys that expired, were revoked or were deleted, or **All** to ignore the status.
+2. Choose **Disabled** to see keys that expired, were revoked or were deleted, or **All** to ignore the status. A key that is disabled because it expired has its expiry date marked **Expired** in red.
 3. The number on each tab follows the current search and filters.
 
 ![Switch between active and disabled keys (numbers match the steps above)](/manual-shots/en/ai-api-keys/s01.webp)
@@ -71,6 +71,7 @@ The list shows 50 keys per page, newest first. When there are more, use the page
 | Activity | Time of the most recent call | **Never used** if the key was never called |
 | Status | **Active**, **Disabled** or **Deleted** | Disabled covers expired and revoked keys |
 | Created | Date the key was issued | When the window is not wide enough for every column, it is shown under **Activity** instead |
+| Expires | Date the key stops working, set by the validity period chosen in the request | **Never expires** for a key with no end date; a key that is disabled because it expired is marked **Expired**. When the window is not wide enough for every column, it is shown under **Status** instead |
 | Actions | **Delete** | Only on active keys; other rows show "—" |
 
 ## Limits and behaviour to know

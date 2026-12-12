@@ -440,5 +440,8 @@
   "AiApiKeysPage.colName": "キー",
   "AiApiKeysPage.colStatus": "状態",
   "AiApiKeysPage.colCreatedAt": "作成日",
+  "AiApiKeysPage.colExpiry": "有効期限",
+  "AiApiKeysPage.expiryNever": "無期限",
+  "AiApiKeysPage.expiryExpired": "期限切れ",
   "AiApiKeysPage.colActions": "操作"
 }

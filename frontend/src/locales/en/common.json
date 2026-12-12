@@ -513,7 +513,7 @@
   "UserGuide.aiApiKeys.search.title": "Find a specific key",
   "UserGuide.aiApiKeys.search.text": "Search by key name, user name, email, or key prefix. If someone reports a leaked key, the prefix tells you exactly which one it is.",
   "UserGuide.aiApiKeys.table.title": "Key list",
-  "UserGuide.aiApiKeys.table.text": "Each row shows the key name with the holder's email, the owner's name, the requested purpose, activity, status, and creation date, newest first. Paging buttons appear below once there are more than 50 keys.",
+  "UserGuide.aiApiKeys.table.text": "Each row shows the key name with the holder's email, the owner's name, the requested purpose, activity, status, creation date, and expiry date, newest first. A key that is disabled because it expired has its expiry date marked \"Expired\". Paging buttons appear below once there are more than 50 keys.",
   "UserGuide.aiApiKeys.activity.title": "Check usage in the Activity column",
   "UserGuide.aiApiKeys.activity.text": "\"Activity\" is the time of the key's most recent call; keys that were never called show \"Never used\". Consider deleting keys that have sat unused for a long time.",
   "UserGuide.aiApiKeys.revoke.title": "Delete an active key",

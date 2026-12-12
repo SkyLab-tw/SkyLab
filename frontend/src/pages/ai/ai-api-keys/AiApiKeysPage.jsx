@@ -80,24 +80,28 @@ function HeaderLabel({ column }) {
 }
 
 /* ── 窄版收欄（useTableFit，樣式規範「表格」規則四） ──
-   表格區不夠寬時依序收起建立日期、擁有者、申請用途、活動；金鑰、狀態、操作永遠在。
+   表格區不夠寬時依序收起建立日期、到期日期、擁有者、申請用途、活動；金鑰、狀態、操作永遠在。
    擁有者、申請用途是「誰的、為什麼要」，收進金鑰名稱底下：擁有者併進原本的 Email 那一行（姓名 · Email），
    用途另起一行，兩行都單行截斷、全文在 title（Email 不會被從中間折成兩行）。
-   兩個時間一律排在一起：只收建立日期時接在活動（最後使用時間）底下；兩個都收時依先後排在狀態徽章底下
+   建立日期、最後使用時間排在一起：只收建立日期時接在活動（最後使用時間）底下；兩個都收時依先後排在狀態徽章底下
    （只寫日期，完整時間在 title；沒用過的寫「尚未使用」，本身看得懂，不加欄名）。
+   到期日期說的是這把金鑰還能用到什麼時候，收起時一律排在狀態徽章底下（規則四：到期日屬於狀態類），
+   排在收進來的建立日期、最後使用時間後面，三個時間依先後（建立→最後使用→到期）。
    欄寬只寫在這裡：完整日期時間（英文 11/17/2026, 14:30:15）要 170px；狀態欄 160px 放得下收進來的
-   「Activity 11/18/2026」「建立日期 2026/11/17」（日文的「アクティビティ」較長，會在日期前換行）；
-   英文的 Delete 鈕要 120px；金鑰欄含 40px 圖示，220px 留 140px 給名稱與 Email。
-   全部 1110px：1440（表格區約 1003～1018px）收掉建立日期剩 990px；1366 筆電（約 929～944px）再收擁有者剩 850px；
-   1100 寬視窗（約 678px）再收申請用途剩 670px；1440 開著 AI 助手（約 567px）再收活動，只剩金鑰、狀態、操作 500px。
+   「Activity 11/18/2026」「建立日期 2026/11/17」「Expired 11/02/2026」（日文的「アクティビティ」較長，會在日期前換行）；
+   到期日期欄 130px 放得下英文的 Never expires；英文的 Delete 鈕要 120px；金鑰欄含 40px 圖示，220px 留 140px 給名稱與 Email。
+   全部 1240px，寬螢幕才排得下；收掉建立日期剩 1120px；1440（表格區約 1003～1018px）再收到期日期剩 990px；
+   1366 筆電（約 929～944px）再收擁有者剩 850px；1100 寬視窗（約 678px）再收申請用途剩 670px；
+   1440 開著 AI 助手（約 567px）再收活動，只剩金鑰、狀態、操作 500px。
    手機（約 448px）收到底仍放不下，橫捲並固定金鑰欄 */
 const CREDENTIAL_FIT_COLUMNS = Object.freeze([
   { id: "name", width: 220 },
-  { id: "user_full_name", width: 140, fold: 2 },
-  { id: "request_purpose", width: 180, fold: 3 },
-  { id: "activity", width: 170, fold: 4 },
+  { id: "user_full_name", width: 140, fold: 3 },
+  { id: "request_purpose", width: 180, fold: 4 },
+  { id: "activity", width: 170, fold: 5 },
   { id: "status", width: 160 },
   { id: "created_at", width: 120, fold: 1 },
+  { id: "expiry", width: 130, fold: 2 },
   { id: "actions", width: 120 },
 ]);
 
@@ -177,7 +181,30 @@ function QuotaLine({ item }) {
   );
 }
 
-/* 狀態；徽章底下是帳號額度；窄版兩個時間都收起時，依先後（建立→最後使用）接在額度底下 */
+/* 「已過期」只標在因為過期才停用的金鑰上（後端的 inactive_reason）。
+   撤銷、刪除的金鑰停用原因不是過期，到期日期就算已經過了也照常寫，免得看成是過期造成的 */
+function isExpiredKey(item) {
+  return item.inactive_reason === "expired";
+}
+
+/* 收進狀態底下的到期日期：欄名＋日期，完整時間在 title。
+   永不過期本身看得懂，不加欄名；已過期的用「已過期」取代欄名並標紅字（徽章只寫「已停用」，看不出原因） */
+function FoldedExpiryLine({ item }) {
+  const { t } = useTranslation("ai");
+  if (!item.expires_at) return <div className={styles.foldedLine}>{t("AiApiKeysPage.expiryNever")}</div>;
+  const expired = isExpiredKey(item);
+  return (
+    <div
+      className={expired ? `${styles.foldedLine} ${styles.textDanger}` : styles.foldedLine}
+      title={formatDateTime(item.expires_at)}
+    >
+      {t(expired ? "AiApiKeysPage.expiryExpired" : "AiApiKeysPage.colExpiry")} {formatDate(item.expires_at)}
+    </div>
+  );
+}
+
+/* 狀態；徽章底下是帳號額度；窄版兩個時間都收起時，依先後（建立→最後使用）接在額度底下；
+   到期日期收起時排在最後（比活動先收，所以前兩個時間收進來時它一定也在這裡） */
 function StatusCell({ row }) {
   const fit = useTableFitContext();
   const item = row.original;
@@ -188,6 +215,7 @@ function StatusCell({ row }) {
       <QuotaLine item={item} />
       {timesFolded && <FoldedDateLine labelKey="AiApiKeysPage.colCreatedAt" value={item.created_at} />}
       {timesFolded && <FoldedActivityLine item={item} />}
+      {fit.isFolded("expiry") && <FoldedExpiryLine item={item} />}
     </>
   );
 }
@@ -195,6 +223,22 @@ function StatusCell({ row }) {
 function CreatedAtCell({ getValue }) {
   useTranslation("ai");
   return formatDate(getValue());
+}
+
+/* 到期日期：只寫日期（同建立日期），完整時間在 title；已過期的在日期底下標出來 */
+function ExpiryCell({ row }) {
+  const { t } = useTranslation("ai");
+  const item = row.original;
+  if (!item.expires_at) return t("AiApiKeysPage.expiryNever");
+  const expired = isExpiredKey(item);
+  return (
+    <>
+      <span className={expired ? styles.textDanger : undefined} title={formatDateTime(item.expires_at)}>
+        {formatDate(item.expires_at)}
+      </span>
+      {expired && <div className={`${styles.foldedLine} ${styles.textDanger}`}>{t("AiApiKeysPage.expiryExpired")}</div>}
+    </>
+  );
 }
 
 function RevokeCell({ row, table }) {
@@ -231,6 +275,7 @@ const credentialColumns = columnHelper.columns([
   }),
   columnHelper.display({ id: "status", header: HeaderLabel, cell: StatusCell, meta: columnMeta("AiApiKeysPage.colStatus") }),
   columnHelper.accessor("created_at", { header: HeaderLabel, cell: CreatedAtCell, meta: columnMeta("AiApiKeysPage.colCreatedAt") }),
+  columnHelper.display({ id: "expiry", header: HeaderLabel, cell: ExpiryCell, meta: columnMeta("AiApiKeysPage.colExpiry") }),
   columnHelper.display({ id: "actions", header: HeaderLabel, cell: RevokeCell, meta: columnMeta("AiApiKeysPage.colActions") }),
 ]);
 

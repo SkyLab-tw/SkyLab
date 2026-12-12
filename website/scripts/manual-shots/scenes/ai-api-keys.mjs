@@ -4,8 +4,8 @@ import { adminCredentials, adminKeyMocks } from "../mocks/ai.mjs";
 const statusGroup = (s) => s.page.locator('[data-guide="ai-keys-admin-status"]').getByRole("group");
 const tabBtn = (s, en, zh) => statusGroup(s).getByRole("button", { name: new RegExp(`^${s.t(en, zh)}`) });
 const row = (s, text) => s.page.locator("tr", { hasText: text }).first();
-// The top of the page down to just below the fifth table row.
-const TOP = { x: 0, y: 0, width: 1440, height: 535 };
+// The top of the page down to just below the fourth table row (rows are 93px: badge, quota and expiry date).
+const TOP = { x: 0, y: 0, width: 1440, height: 570 };
 
 export default {
   page: "ai-api-keys",
@@ -61,7 +61,8 @@ export default {
     async (s) => {
       await s.go("/ai-api-keys");
       const name = adminCredentials(s.m)[5].api_key_name;
-      await s.shot(1, row(s, name).locator('[data-guide="ai-keys-admin-revoke"]'), { crop: { x: 0, y: 0, width: 1440, height: 680 } });
+      // Down to just below the sixth row, the one being deleted.
+      await s.shot(1, row(s, name).locator('[data-guide="ai-keys-admin-revoke"]'), { crop: { x: 0, y: 0, width: 1440, height: 760 } });
       await s.click(row(s, name).locator('[data-guide="ai-keys-admin-revoke"]'), { wait: 600 });
       await s.shot(2, s.page.locator('[role="alertdialog"]').getByRole("button", { name: s.t("Confirm delete", "確認刪除") }));
     },
