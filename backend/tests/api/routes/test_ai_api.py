@@ -284,6 +284,46 @@ def test_ai_api_my_usage_and_records_only_include_key_calls(
     assert len(paged["data"]) == 1
     assert paged["data"][0]["route"] == "model"
 
+    # 只看失敗：目前唯一一筆金鑰呼叫是成功的，篩完是空的；平台功能的失敗呼叫不算進來
+    failed_response = client.get(
+        f"{settings.API_V1_STR}/ai-api/usage/records/my",
+        headers=user_headers,
+        params={"failed_only": "true"},
+    )
+    assert failed_response.status_code == 200
+    assert failed_response.json() == {"data": [], "count": 0}
+
+    db.add(
+        AIAPIUsage(
+            user_id=user.id,
+            credential_id=credential_id,
+            call_type="chat_completion",
+            model_name="Qwen/Qwen3-14B-FP8",
+            input_tokens=0,
+            output_tokens=0,
+            status="error",
+            error_message="upstream timeout",
+            created_at=now - timedelta(minutes=30),
+        )
+    )
+    db.commit()
+
+    failed_response = client.get(
+        f"{settings.API_V1_STR}/ai-api/usage/records/my",
+        headers=user_headers,
+        params={"failed_only": "true"},
+    )
+    failed = failed_response.json()
+    assert failed["count"] == 1
+    assert [record["status"] for record in failed["data"]] == ["error"]
+    assert failed["data"][0]["error_message"] == "upstream timeout"
+
+    all_response = client.get(
+        f"{settings.API_V1_STR}/ai-api/usage/records/my",
+        headers=user_headers,
+    )
+    assert all_response.json()["count"] == 2
+
 
 def test_ai_api_requests_require_admin_for_review(
     client: TestClient,

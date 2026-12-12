@@ -661,6 +661,17 @@
   gap: $spacing-4;
 }
 
+/* 標題與右邊的控制項同一列（細項紀錄的狀態篩選）；放不下時控制項換到下一行 */
+.usagePanelHeaderRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-8 $spacing-16;
+  /* 沒有篩選時這一列只有標題：高度照樣留 36px，篩選出現、消失時底下的清單不跳 */
+  min-height: 36px;
+}
+
 .usagePanelTitle {
   font-size: $font-size-16;
   font-weight: $font-weight-700;

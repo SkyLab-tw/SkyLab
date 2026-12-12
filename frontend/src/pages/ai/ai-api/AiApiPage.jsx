@@ -1213,14 +1213,19 @@ function UsageRecordRow({ item }) {
 }
 
 /* ── My Usage Tab ── */
-/* 細項紀錄分頁：每頁 50 筆，跟稽核日誌等管理清單一樣（表格規則五） */
-const USAGE_RECORD_PAGE_SIZE = 50;
+/* 細項紀錄分頁：每頁 10 筆。這張清單排在統計與圖表底下，一頁 50 筆在桌機約 3600px、手機約 5700px 高，
+   分頁列要捲到最底才按得到；管理清單（稽核日誌等）是整頁只有一張表，才用 50 筆。
+   頁數變多，所以配一個「只看失敗」的篩選：最常要找的就是失敗那幾筆，不用一頁一頁翻 */
+const USAGE_RECORD_PAGE_SIZE = 10;
 const NO_RECORDS = Object.freeze([]);
 
 function MyUsageTab() {
   const { t } = useTranslation("ai");
   const [preset, setPreset] = useState("30d");
   const [recordPage, setRecordPage] = useState(0);
+  /* 細項紀錄的狀態篩選："all" 全部、"failed" 只看失敗（錯誤與取消，後端的 failed_only） */
+  const [recordFilter, setRecordFilter] = useState("all");
+  const failedOnly = recordFilter === "failed";
   const recordsPanelRef = useRef(null);
 
   const { startDate: start, endDate: end } = useMemo(() => presetToRange(preset), [preset]);
@@ -1229,8 +1234,14 @@ function MyUsageTab() {
      不會蓋掉新的。換區間或換頁時先沿用上一份資料（不閃回載入動畫），背景刷新失敗保留畫面上的資料。 */
   const range = useMemo(() => ({ start_date: start, end_date: end }), [start, end]);
   const recordParams = useMemo(
-    () => ({ ...range, skip: recordPage * USAGE_RECORD_PAGE_SIZE, limit: USAGE_RECORD_PAGE_SIZE }),
-    [range, recordPage],
+    () => ({
+      ...range,
+      skip: recordPage * USAGE_RECORD_PAGE_SIZE,
+      limit: USAGE_RECORD_PAGE_SIZE,
+      /* 沒開篩選時不帶這個鍵：快取的 key 跟原本一樣 */
+      ...(failedOnly ? { failed_only: true } : null),
+    }),
+    [range, recordPage, failedOnly],
   );
   const usageQuery = useMyAiUsageQuery(range);
   const recordsQuery = useMyAiUsageRecordsQuery(recordParams);
@@ -1269,10 +1280,20 @@ function MyUsageTab() {
     setRecordPage(0);
   }
 
+  /* 換篩選回到第一頁：筆數不同，舊頁碼可能已經超出範圍 */
+  function changeRecordFilter(next) {
+    setRecordFilter(next);
+    setRecordPage(0);
+  }
+
   const PRESETS = [
     { value: "7d", label: t("AiApiPage.preset7d") },
     { value: "30d", label: t("AiApiPage.preset30d") },
     { value: "90d", label: t("AiApiPage.preset90d") },
+  ];
+  const RECORD_FILTERS = [
+    { value: "all", label: t("AiApiPage.recordFilterAll") },
+    { value: "failed", label: t("AiApiPage.recordFilterFailed") },
   ];
 
   return (
@@ -1317,11 +1338,23 @@ function MyUsageTab() {
 
           {/* ── 細項呼叫紀錄：沒有資料時只在這裡說一次 ── */}
           <div ref={recordsPanelRef} className={styles.usagePanel} data-guide="ai-usage-records">
-            <div className={styles.usagePanelHeader}>
+            <div className={styles.usagePanelHeaderRow}>
               <h3 className={styles.usagePanelTitle}>{t("AiApiPage.usageRecordsTitle")}</h3>
+              {/* 有紀錄（或正在篩選）才放篩選；這段期間完全沒有呼叫時沒有東西可篩 */}
+              {!recordsError && (failedOnly || records.length > 0) && (
+                <SegmentedControl
+                  options={RECORD_FILTERS}
+                  value={recordFilter}
+                  onChange={changeRecordFilter}
+                  ariaLabel={t("AiApiPage.recordFilterLabel")}
+                />
+              )}
             </div>
             {recordsError ? (
               <ErrorState onRetry={retryLoad} />
+            ) : records.length === 0 && failedOnly ? (
+              /* 篩到沒有失敗的呼叫：只說結果；要看全部，上面的切換就在旁邊，不重複放一顆鈕 */
+              <SharedEmptyState icon="task_alt" title={t("AiApiPage.usageRecordsNoFailed")} />
             ) : records.length === 0 ? (
               <SharedEmptyState
                 icon="receipt_long"

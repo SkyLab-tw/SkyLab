@@ -76,12 +76,14 @@ export const AiApiService = {
     const qs = q.toString();
     return apiGet(`${BASE}/usage/my${qs ? `?${qs}` : ""}`);
   },
-  getMyUsageRecords({ start_date, end_date, skip = 0, limit = 50 }) {
+  /** failed_only：只列沒有成功的呼叫（錯誤、取消），回傳的 count 也只算這些 */
+  getMyUsageRecords({ start_date, end_date, skip = 0, limit = 50, failed_only = false }) {
     const q = new URLSearchParams();
     if (start_date) q.set("start_date", start_date);
     if (end_date) q.set("end_date", end_date);
     q.set("skip", String(skip));
     q.set("limit", String(limit));
+    if (failed_only) q.set("failed_only", "true");
     return apiGet(`${BASE}/usage/records/my?${q.toString()}`);
   },
 };

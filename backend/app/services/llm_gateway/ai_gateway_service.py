@@ -1160,14 +1160,25 @@ def list_user_usage_records(
     end_date: datetime,
     skip: int = 0,
     limit: int = 50,
+    failed_only: bool = False,
 ) -> dict[str, Any]:
-    """查詢使用者透過申請金鑰發出的逐筆 API 呼叫紀錄。"""
-    filters = (
+    """查詢使用者透過申請金鑰發出的逐筆 API 呼叫紀錄。
+
+    failed_only：只列沒有成功的呼叫（錯誤、取消）；成功與否同監控，以
+    MONITORING_SUCCESS_STATUSES 判斷。篩選走 (user_id, source, created_at) 索引後再看狀態，
+    筆數只跟這個人這段期間的呼叫數有關。
+    """
+    filters: tuple[Any, ...] = (
         AIAPIUsage.user_id == user_id,
         AIAPIUsage.source == USAGE_SOURCE_API_KEY,
         AIAPIUsage.created_at >= start_date,
         AIAPIUsage.created_at <= end_date,
     )
+    if failed_only:
+        filters = (
+            *filters,
+            col(AIAPIUsage.status).notin_(MONITORING_SUCCESS_STATUSES),
+        )
     count = int(
         session.exec(select(func.count()).select_from(AIAPIUsage).where(*filters)).one()
         or 0

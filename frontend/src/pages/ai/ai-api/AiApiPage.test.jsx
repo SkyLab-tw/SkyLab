@@ -223,6 +223,93 @@ describe("AiApiPage my usage", () => {
     expect(chart.dataset.value).toBe("125,405");
   });
 
+  describe("細項紀錄的分頁與「只看失敗」篩選", () => {
+    const record = (id, status) => ({
+      id,
+      route: "model",
+      api_key_name: "課堂金鑰",
+      api_key_prefix: "ccai_demo",
+      model_name: "demo-model",
+      call_type: "chat_completion",
+      input_tokens: 3,
+      output_tokens: 4,
+      total_tokens: 7,
+      request_duration_ms: 100,
+      status,
+      error_message: status === "success" ? null : "upstream timeout",
+      created_at: "2026-09-25T09:09:00Z",
+    });
+    const panel = () => host.querySelector('[data-guide="ai-usage-records"]');
+    const filterButton = (value) => panel().querySelector(`[data-group="AiApiPage.recordFilterLabel"] [data-value="${value}"]`);
+    const lastParams = () => mocks.getMyUsageRecords.mock.calls.at(-1)[0];
+
+    async function openUsageTab() {
+      await renderPage();
+      await flush();
+      const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
+      await act(async () => { usageTab.click(); });
+      await flush();
+    }
+
+    test("每頁 10 筆；切到「只看失敗」帶 failed_only 並回到第一頁，切回全部就不帶", async () => {
+      mocks.getMyUsage.mockResolvedValue(usage(30));
+      mocks.getMyUsageRecords.mockImplementation(async (params) => (
+        params.failed_only
+          ? { data: [record("failed-1", "error")], count: 1 }
+          : { data: [record(`ok-${params.skip}`, "success")], count: 30 }
+      ));
+      await openUsageTab();
+
+      expect(lastParams()).toMatchObject({ skip: 0, limit: 10 });
+      expect(lastParams()).not.toHaveProperty("failed_only");
+      expect(filterButton("all").getAttribute("aria-pressed")).toBe("true");
+
+      /* 先翻到第 2 頁，再開篩選：要回到第一頁（skip 0） */
+      const pageTwo = [...panel().querySelectorAll("button")].find((button) => button.textContent.trim() === "2");
+      await act(async () => { pageTwo.click(); });
+      await flush();
+      expect(lastParams()).toMatchObject({ skip: 10, limit: 10 });
+
+      await act(async () => { filterButton("failed").click(); });
+      await flush();
+      expect(lastParams()).toMatchObject({ skip: 0, limit: 10, failed_only: true });
+      expect(panel().textContent).toContain("AiApiPage.recordStatusError");
+
+      await act(async () => { filterButton("all").click(); });
+      await flush();
+      expect(lastParams()).toMatchObject({ skip: 0, limit: 10 });
+      expect(lastParams()).not.toHaveProperty("failed_only");
+    });
+
+    test("篩不到失敗的呼叫時只說結果，篩選還在、可以切回全部", async () => {
+      mocks.getMyUsage.mockResolvedValue(usage(1));
+      mocks.getMyUsageRecords.mockImplementation(async (params) => (
+        params.failed_only ? { data: [], count: 0 } : { data: [record("ok-1", "success")], count: 1 }
+      ));
+      await openUsageTab();
+
+      await act(async () => { filterButton("failed").click(); });
+      await flush();
+      expect(panel().textContent).toContain("AiApiPage.usageRecordsNoFailed");
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsEmpty");
+      expect(filterButton("failed").getAttribute("aria-pressed")).toBe("true");
+
+      await act(async () => { filterButton("all").click(); });
+      await flush();
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsNoFailed");
+      expect(panel().querySelector('[aria-expanded="false"]')).not.toBeNull();
+    });
+
+    test("這段期間完全沒有呼叫時不放篩選", async () => {
+      mocks.getMyUsage.mockResolvedValue(usage(0));
+      mocks.getMyUsageRecords.mockResolvedValue({ data: [], count: 0 });
+      await openUsageTab();
+
+      expect(panel().textContent).toContain("AiApiPage.usageRecordsEmpty");
+      expect(panel().querySelector('[data-group="AiApiPage.recordFilterLabel"]')).toBeNull();
+    });
+  });
+
   test("按模型統計：模型名稱帶 title（截斷時看得到全名），輸入、輸出前面有窄版才顯示的字樣", async () => {
     mocks.getMyUsage.mockResolvedValue({
       ...usage(249),
