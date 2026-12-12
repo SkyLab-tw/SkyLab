@@ -15,10 +15,44 @@
 
   textarea {
     @include form-control;
+    /* block：textarea 預設是 inline-block，底下會多出一段行高的空隙，右下角的字數會貼到框線 */
+    display: block;
     min-height: 132px;
+    /* 底下留一行給右下角的字數，打到最後一行也不會壓在字數上 */
+    padding-bottom: 28px;
     line-height: $line-height-base;
     resize: vertical;
   }
+}
+
+/* 輸入框與框內右下角的字數 */
+.textareaWrap {
+  position: relative;
+  display: block;
+}
+
+/* 字數：右邊讓出拖拉調高度的角（約 16px）；點擊穿透到輸入框。
+   內容捲動時會從字數底下經過，所以自己帶跟輸入框同色的底（平常淡底、聚焦時白底，同 form-control），字才看得清楚 */
+.count {
+  position: absolute;
+  right: 20px;
+  bottom: 6px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--color-hover) 22%, var(--color-surface));
+  font-size: $font-size-12;
+  line-height: 18px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.textareaWrap:focus-within .count {
+  background: var(--color-surface);
+}
+
+.countFull {
+  color: var(--color-danger);
 }
 
 .fieldError {
@@ -110,17 +144,12 @@
   color: var(--color-text-muted);
 }
 
+/* 送出鈕靠右（字數已經搬進輸入框） */
 .foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: $spacing-16;
-}
-
-.count {
-  font-size: $font-size-12;
-  color: var(--color-text-muted);
-  font-variant-numeric: tabular-nums;
 }
 
 .btnPrimary {
