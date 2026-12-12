@@ -394,6 +394,7 @@ const presence = useDialogPresence(show);
 - The terminal and the VNC console are split into a frame and a body: `TerminalDialog` / `VncDialog` are only the `Modal` frame, while `TerminalConsole` / `VncConsole` (title bar plus screen, no frame of their own) are also embedded in the **Screen** tab of the resource detail page. Put new console behaviour in the body so both places get it. Whatever frames a body must be a column flex container with a height
 - Guide attributes such as `data-guide` are passed straight to `Modal` (attached to the dialog body); for the × and the button row use `closeProps` and `actionsProps` respectively
 - Every dialog in the frontend is built on `Modal`, including `useConfirm`, `ConnectionDialog` and the terminal / VNC / classroom watch screens; do not bring back a hand-written backdrop
+- Esc (only the top layer closes when several are stacked), the Tab trap, and moving focus in and back out live in `hooks/useDialogKeyboard`, which `Modal` uses. Things that are not a `Modal` but still cover the page (the AI assistant's overlay mode) use the same hook instead of their own key handling
 - Width tiers (`size`): confirmation / naming boxes `sm` 400px; small single-column forms `md` 640px; regular `lg` 1100px; wide (such as VNC) `xl` 1280px; wide content such as error logs `log` 560px
 - Height: a `Modal` card is at most `90vh` tall; the screen dialogs (VNC / terminal console, classroom watch) fix their own height at `88vh`
 - Fullscreen: the dialog that can go fullscreen styles the `:fullscreen` pseudo-class with `max-width: 100%; height: 100%; border-radius: 0` (see `ConsoleDialog.module.scss`)
@@ -491,6 +492,13 @@ Both chat panels share one mixin family for the header icon buttons, the rounded
 .send      { @include chat-composer-btn; }                    // 36px solid primary send button
 .attach    { @include chat-composer-btn($primary: false); }   // 36px attach button with no background
 ```
+
+- AI reply markdown always goes through `components/Markdown` (shared by the AI assistant, the PVE diagnosis assistant and the AI API chat); do not import `react-markdown` in a page or hand-write another `.markdown` style block. List markers, code, tables and quotes live in the component; the surrounding message box only sets font size, line height and text colour. `variant="compact"` (default) is for chats in a side panel or a card, `variant="page"` for a full-page chat (graded headings, dark code blocks). Assistants read the screen and machine data and can be steered by injected content, so they never pass `trusted`: images are not shown and external links are not clickable. Only the user's own model (the AI API chat) passes `trusted`, and its external links open in a new tab
+- An icon-only "New chat" button uses `add_comment`, not `refresh` (that reads as reload, and the site has no reload buttons)
+- Clickable cards under a reply (related pages, flow steps) share one style: white background with a thin border, (step number +) title and one line of detail, and a trailing icon that says what a click does (→ goes to the page, ⚙ is done right in the assistant). Hover only tints the background; disabled matches buttons (`.5` + `not-allowed`). Flow steps are always numbered 1, 2, 3, including steps done in the assistant
+- Only the latest reply's quick-reply chips are clickable; once the user asks something else, older chips are disabled so an old answer is not sent again
+- "Viewing …" is a single 12px muted line with no background; when the page name is unknown the whole line is hidden instead of saying "SkyLab"
+- In overlay mode (< 1440, or when the page asks for an overlay) the AI assistant covers the page and behaves like a dialog: `role="dialog"` + `aria-modal`, Esc closes it, Tab stays inside the panel, and focus returns to the octopus button after closing. The key handling comes from `hooks/useDialogKeyboard` (see "Dialog / Modal"). When docked beside the page nothing is trapped
 
 ### Forms
 

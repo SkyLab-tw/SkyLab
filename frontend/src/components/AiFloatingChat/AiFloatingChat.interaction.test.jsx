@@ -5,6 +5,7 @@ import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import AiFloatingChat from "./AiFloatingChat";
 import { LayoutContext } from "../../layout/layoutContext";
+import { FOCUSABLE } from "../../hooks/useDialogKeyboard";
 import { AiAssistantService, MAX_ASSISTANT_QUESTION_CHARS } from "../../services/aiAssistant";
 import { AiTemplateRecommendationApi } from "../../services/aiTemplateRecommendation";
 import { executeGuideCommand, listGuideSteps, requestGuideOnArrival } from "../UserGuide/guideCommands";
@@ -393,6 +394,23 @@ describe("回覆下方的卡片", () => {
     expect(AiAssistantService.chat).toHaveBeenCalledTimes(1);
   });
 
+  test("序號一律從 1 起算；就地完成的那一步不佔掉序號，改在右邊標 ⚙", async () => {
+    AiAssistantService.chat.mockResolvedValueOnce({
+      reply: "申請一台機器分三步。",
+      flow: {
+        flow_id: "request_machine", title: "申請一台機器",
+        steps: [
+          { index: 0, title: "規劃配置", detail: "", path: "/my-requests", action: "recommend" },
+          { index: 1, title: "填寫申請單", detail: "", path: "/my-requests", action: null },
+        ],
+      },
+    });
+    await send("申請機器的流程");
+    const steps = [...host.querySelectorAll("ol button")];
+    expect(steps.map((step) => step.firstElementChild.textContent)).toEqual(["1", "2"]);
+    expect(steps.map((step) => step.lastElementChild.textContent)).toEqual(["tune", "arrow_forward"]);
+  });
+
   test("「AI 協助填寫」那一步不換頁，等於請助手規劃配置", async () => {
     AiAssistantService.chat.mockResolvedValueOnce({
       reply: "申請流程如下。",
@@ -418,6 +436,74 @@ describe("回覆下方的卡片", () => {
   });
 });
 
+describe("正在查看哪一頁", () => {
+  const viewingPrefix = () => translate("AiFloatingChat.contextViewingPage", { page: "" }).split("「")[0];
+
+  test("畫面定義有這一頁就寫出頁名", async () => {
+    await settle();
+    expect(host.textContent).toContain(translate("AiFloatingChat.contextViewingPage", { page: "我的資源" }));
+  });
+
+  test("查不到頁名就不顯示，不寫「SkyLab」", async () => {
+    await act(async () => root.unmount());
+    await mount("/somewhere-unknown");
+    await settle();
+    expect(host.textContent).not.toContain(viewingPrefix());
+  });
+});
+
+describe("覆蓋模式像對話框", () => {
+  const panel = () => host.querySelector('[data-guide="request-ai-helper-panel"]');
+  function press(target, key, options = {}) {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
+    target.dispatchEvent(event);
+    return event;
+  }
+  async function remountOverlay() {
+    await act(async () => root.unmount());
+    overlay = true;
+    await mount();
+    await settle();
+  }
+
+  test("Tab 從最後一個繞回第一個，不會跑到被蓋住的頁面", async () => {
+    await remountOverlay();
+    expect(panel().getAttribute("role")).toBe("dialog");
+    expect(panel().getAttribute("aria-modal")).toBe("true");
+    /* happy-dom 沒有版面，getClientRects 一律為空；測試裡當成都看得到 */
+    for (const el of panel().querySelectorAll("*")) el.getClientRects = () => [{}];
+    const items = [...panel().querySelectorAll(FOCUSABLE)];
+    items.at(-1).focus();
+    let event;
+    await act(async () => { event = press(items.at(-1), "Tab"); });
+    expect(event.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(items[0]);
+  });
+
+  test("Esc 關掉助手：焦點在面板裡或已經掉到頁面上都一樣", async () => {
+    await remountOverlay();
+    await act(async () => { press(host.querySelector("textarea"), "Escape"); });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+
+    onOpenChange.mockClear();
+    await act(async () => { press(document.body, "Escape"); });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  test("注音選字中的 Esc 只取消選字，不關助手", async () => {
+    await remountOverlay();
+    await act(async () => { press(host.querySelector("textarea"), "Escape", { isComposing: true }); });
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  test("並排停靠時頁面還能用，不是對話框：Esc 不關", async () => {
+    expect(panel().getAttribute("aria-modal")).toBeNull();
+    await act(async () => { press(host.querySelector("textarea"), "Escape"); });
+    await act(async () => { press(document.body, "Escape"); });
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+});
+
 describe("配置規劃", () => {
   const ask = {
     reply: "這台機器大概要用多久？",
@@ -435,6 +521,16 @@ describe("配置規劃", () => {
 
     await click("2周");
     expect(lastRequest().messages.at(-1)).toEqual({ role: "user", content: "2周" });
+
+    /* 已經往下問了：舊回覆的晶片停用，不會把舊答案再送一次 */
+    const stale = (text) => [...host.querySelectorAll("button")].find((button) => button.textContent.trim() === text);
+    expect(stale("3天").disabled).toBe(true);
+    expect(stale(translate("AiFloatingChat.choiceSkipButton")).disabled).toBe(true);
+  });
+
+  test("「直接產生配置」點了就是送出那句話", async () => {
+    AiAssistantService.chat.mockResolvedValueOnce(ask);
+    await send("我想放 Node.js 網站並上線");
     await click(translate("AiFloatingChat.choiceSkipButton"));
     expect(lastRequest().messages.at(-1)).toEqual({ role: "user", content: translate("AiFloatingChat.choiceSkipButton") });
   });

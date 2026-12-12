@@ -395,6 +395,7 @@ const presence = useDialogPresence(show);
 - 終端機與 VNC 控制台拆成外框與本體：`TerminalDialog`／`VncDialog` 只是 `Modal` 外框，`TerminalConsole`／`VncConsole`（標題列加畫面，自己沒有外框）同時嵌在資源詳情頁的「畫面」分頁。主控台的新行為要寫在本體，兩邊才會一起有。包住本體的外框要是直欄的 flex 容器並給定高度
 - 導覽用的 `data-guide` 等屬性直接傳給 `Modal`（掛在對話框本體），×、按鈕列分別用 `closeProps`、`actionsProps`
 - 前端所有對話框都建在 `Modal` 上，包括 `useConfirm`、`ConnectionDialog` 與終端機／VNC／課堂觀看畫面；不要再手寫遮罩
+- Esc（疊好幾層只關最上層）、Tab 鎖定、焦點移入與還原寫在 `hooks/useDialogKeyboard`，`Modal` 用的就是它。不是 `Modal` 但會蓋住整頁的東西（AI 助手的覆蓋模式）也用這個 hook，不要自己寫按鍵處理
 - 寬度分級（`size`）：確認框／命名框 `sm` 400px；小型單欄表單 `md` 640px；一般 `lg` 1100px；寬版（如 VNC）`xl` 1280px；錯誤 log 等寬內容 `log` 560px
 - 高度：`Modal` 卡片最高 `90vh`；畫面型對話框（VNC／終端機主控台、課堂觀看）自己把高度固定在 `88vh`
 - 全螢幕：可以全螢幕的對話框用 `:fullscreen` 偽類設 `max-width: 100%; height: 100%; border-radius: 0`（見 `ConsoleDialog.module.scss`）
@@ -492,6 +493,13 @@ trashedToast({ items: [{ kind: "template", id: template.id }], name: template.na
 .send      { @include chat-composer-btn; }                    // 36px 主色實心送出鈕
 .attach    { @include chat-composer-btn($primary: false); }   // 36px 無底色附件鈕
 ```
+
+- AI 回覆的 markdown 一律用 `components/Markdown`（AI 助手、PVE 診斷助手、AI API 聊天共用），不要在頁面裡再 import `react-markdown` 或手寫一份 `.markdown` 樣式。清單符號、程式碼、表格、引用都在元件裡；外層訊息框只管字級、行高與文字顏色。`variant="compact"`（預設）給側欄與卡片裡的聊天，`variant="page"` 給整頁聊天（標題分級、深色程式碼區塊）。助手類讀得到畫面與機器資料、可能被帶歪，一律不傳 `trusted`：圖片不顯示、外部連結不能點；只有使用者自己的模型（AI API 聊天）傳 `trusted`，外部連結開新分頁
+- 標頭只有圖示的「新對話」鈕用 `add_comment`，不要用 `refresh`（看起來像重新整理，全站也不放重新整理鈕）
+- 回覆下方可點的卡片（相關頁面、流程步驟）共用同一款：白底細框、（序號）＋標題與一行說明，右邊的圖示說點了會怎樣（→ 換頁、⚙ 在助手裡就地完成）；hover 只換淡底，停用跟按鈕一樣 `.5`＋`not-allowed`。流程步驟的序號一律 1、2、3，就地完成的步驟也照排
+- 快速回覆晶片只有最新一則回覆的能按；使用者往下問了之後，舊回覆的晶片停用，避免把舊答案重送一次
+- 「正在查看○○」是一行 12px 的淡色小字，不加底色；查不到頁名就整行不顯示，不寫「SkyLab」
+- AI 助手的覆蓋模式（< 1440 或頁面要求覆蓋）蓋住整頁，行為跟對話框一樣：`role="dialog"`＋`aria-modal`、Esc 關閉、Tab 鎖在面板裡、關閉後焦點回到章魚按鈕；鍵盤處理用 `hooks/useDialogKeyboard`（見「Dialog / Modal」）。並排停靠時頁面還能用，不鎖
 
 ### 表單（Form）
 

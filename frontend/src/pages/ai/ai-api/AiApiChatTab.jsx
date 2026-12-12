@@ -1,12 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import rehypeSanitize from "rehype-sanitize";
 import { useAuth } from "../../../contexts/AuthContext";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import MIcon from "../../../components/MIcon";
 import EmptyState from "../../../components/EmptyState/EmptyState";
+import Markdown from "../../../components/Markdown/Markdown";
 import { useAiCredentialQuery } from "../../../queries/aiApi";
 import { useAiModelsQuery } from "../../../queries/aiApiChat";
 import useAutoGrowTextarea from "../../../hooks/useAutoGrowTextarea";
@@ -43,9 +41,10 @@ function Message({ message, t, streaming = false }) {
           {t(visibleContent ? "AiApiChat.streaming" : "AiApiChat.thinking")}
         </span>}
       </div>
-      <div className={user ? styles.userContent : `${styles.markdown} ${streaming && visibleContent ? styles.markdownStreaming : ""}`}>
+      <div className={user ? styles.userContent : styles.assistantContent}>
+        {/* 使用者自己的模型（trusted）：外部連結可點、圖片照常顯示 */}
         {user ? visibleContent : visibleContent
-          ? <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeSanitize]}>{visibleContent}</ReactMarkdown>
+          ? <Markdown variant="page" trusted className={streaming ? styles.markdownStreaming : ""}>{visibleContent}</Markdown>
           : <div className={styles.thinking} aria-hidden="true"><span /><span /><span /></div>}
       </div>
     </div>

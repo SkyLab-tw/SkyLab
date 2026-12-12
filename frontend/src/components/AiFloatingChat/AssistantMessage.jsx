@@ -7,13 +7,14 @@ import { describePlan } from "./planText";
 import styles from "./AiFloatingChat.module.scss";
 
 // markdown 解析器很大，等真的有 AI 回覆要顯示時才載入
-const MarkdownContent = lazy(() => import("./MarkdownContent"));
+const Markdown = lazy(() => import("../Markdown/Markdown"));
 
 const pathOnly = (path) => String(path ?? "").split(/[?#]/)[0];
 
 /* 流程卡：步驟由伺服器的流程定義組出來，這裡只負責排版。
    不標「做到哪一步」——換到某一頁不代表那一步做完了，助手也沒有別的依據；
-   只標出哪些步驟就在目前這一頁（aria-current），其餘靠由上而下的順序表達。 */
+   只標出哪些步驟就在目前這一頁（aria-current），其餘靠由上而下的順序表達。
+   序號一律 1、2、3；右邊的圖示說點了會怎樣：→ 換到那一頁、⚙ 在助手裡就地完成。 */
 function FlowCard({ flow, currentPath, busy, onStep }) {
   return (
     <div className={styles.flowCard}>
@@ -27,17 +28,17 @@ function FlowCard({ flow, currentPath, busy, onStep }) {
               {/* action 步驟由助手就地完成（規劃配置），不換頁 */}
               <button
                 type="button"
+                className={styles.actionCard}
                 disabled={recommend && busy}
                 aria-current={!recommend && pathOnly(step.path) === currentPath ? "location" : undefined}
                 onClick={() => onStep(flow, { ...step, index })}
               >
-                {recommend
-                  ? <MIcon name="tune" size={17} />
-                  : <span className={styles.stepIndex} aria-hidden="true">{position + 1}</span>}
-                <span>
+                <span className={styles.stepIndex} aria-hidden="true">{position + 1}</span>
+                <span className={styles.actionCardText}>
                   <strong>{step.title}</strong>
                   {step.detail && <small>{step.detail}</small>}
                 </span>
+                <MIcon name={recommend ? "tune" : "arrow_forward"} size={17} className={styles.actionCardGo} />
               </button>
             </li>
           );
@@ -69,8 +70,9 @@ function PlanCard({ prefill, onOpenPage }) {
   );
 }
 
-/* 快速回覆晶片：點一下就等於打了那句話。配置問卷進行中多一顆「直接產生配置」與進度。 */
-function ChoiceRow({ choices, asking, busy, onSend }) {
+/* 快速回覆晶片：點一下就等於打了那句話。配置問卷進行中多一顆「直接產生配置」與進度。
+   之後又問了別的（stale），舊回覆的晶片就停用：再按會把舊答案重送一次，接不上現在的對話。 */
+function ChoiceRow({ choices, asking, busy, stale, onSend }) {
   const { t } = useTranslation("components");
   return (
     <div className={styles.choiceBlock}>
@@ -81,7 +83,7 @@ function ChoiceRow({ choices, asking, busy, onSend }) {
       )}
       <div className={styles.choiceRow}>
         {choices.map((choice) => (
-          <button key={choice} type="button" disabled={busy} onClick={() => onSend(choice)}>
+          <button key={choice} type="button" disabled={busy || stale} onClick={() => onSend(choice)}>
             {choice}
           </button>
         ))}
@@ -89,7 +91,7 @@ function ChoiceRow({ choices, asking, busy, onSend }) {
           <button
             type="button"
             className={styles.choiceSkip}
-            disabled={busy}
+            disabled={busy || stale}
             onClick={() => onSend(t("AiFloatingChat.choiceSkipButton"))}
           >
             {t("AiFloatingChat.choiceSkipButton")}
@@ -108,14 +110,14 @@ function PageList({ pages, onOpenPage }) {
         <button
           key={`${page.path}:${JSON.stringify(page.state ?? null)}`}
           type="button"
-          className={styles.actionMain}
+          className={styles.actionCard}
           onClick={() => onOpenPage(page)}
         >
-          <span>
+          <span className={styles.actionCardText}>
             <strong>{page.title}</strong>
             {page.reason && <small>{page.reason}</small>}
           </span>
-          <MIcon name="arrow_forward" size={17} />
+          <MIcon name="arrow_forward" size={17} className={styles.actionCardGo} />
         </button>
       ))}
     </div>
@@ -127,7 +129,7 @@ function PageList({ pages, onOpenPage }) {
  * 「在畫面上指給我看」、頁面按鈕——先給結果，再給接下來可以做的事。
  */
 export default function AssistantMessage({
-  message, live = false, currentPath, busy = false, onSend, onOpenPage, onFlowStep, onPointAt,
+  message, live = false, stale = false, currentPath, busy = false, onSend, onOpenPage, onFlowStep, onPointAt,
 }) {
   const { t } = useTranslation("components");
   const isUser = message.role === "user";
@@ -153,9 +155,9 @@ export default function AssistantMessage({
         {isUser ? (
           <div className={styles.messageText}>{message.content}</div>
         ) : (
-          <div className={`${styles.messageText} ${styles.markdown}`}>
+          <div className={styles.messageText}>
             <Suspense fallback={message.content}>
-              <MarkdownContent>{message.content}</MarkdownContent>
+              <Markdown>{message.content}</Markdown>
             </Suspense>
           </div>
         )}
@@ -164,7 +166,7 @@ export default function AssistantMessage({
           <FlowCard flow={message.flow} currentPath={currentPath} busy={busy} onStep={onFlowStep} />
         )}
         {(choices.length > 0 || asking) && (
-          <ChoiceRow choices={choices} asking={asking} busy={busy} onSend={onSend} />
+          <ChoiceRow choices={choices} asking={asking} busy={busy} stale={stale} onSend={onSend} />
         )}
         {message.spotlight && (
           <button type="button" className={styles.pointBtn} onClick={() => onPointAt(message)}>
