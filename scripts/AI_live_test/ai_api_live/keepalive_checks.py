@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import zlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,7 +34,7 @@ from .settings import HealthOptions
 
 # 估算 max_tokens 時放大的倍數：實測 tokens/秒會有誤差，寧可長一點
 TOKENS_MARGIN = 1.3
-CALIBRATION_TOKENS = 64
+CALIBRATION_TOKENS = 256
 LONG_PROMPT_REPLY_TOKENS = 48
 MIN_CALIBRATION_TOKENS = 8
 DISCONNECT_SETTLE_SECONDS = 5.0
@@ -92,7 +93,14 @@ def parse_sse(chunks: tuple[Any, ...]) -> SSEInfo:
                     if not isinstance(choice, dict):
                         continue
                     delta = choice.get("delta") or {}
-                    text = delta.get("content") if isinstance(delta, dict) else None
+                    text = None
+                    if isinstance(delta, dict):
+                        # 推理模型先吐 reasoning_content／reasoning，之後才有 content
+                        text = (
+                            delta.get("content")
+                            or delta.get("reasoning_content")
+                            or delta.get("reasoning")
+                        )
                     if isinstance(text, str) and text:
                         tokens += 1
                         if first_token is None:
@@ -129,6 +137,16 @@ def _untriggered(tr: TimedResponse, options: HealthOptions) -> Outcome:
     )
 
 
+def _gunzip(body: bytes) -> bytes:
+    """代理可能把非串流本文 gzip 壓縮（保活換行在壓縮層內）；用魔術位元組判斷後解壓。"""
+    if not body.startswith(b"\x1f\x8b"):
+        return body
+    try:
+        return zlib.decompressobj(31).decompress(body)
+    except zlib.error:
+        return body
+
+
 def judge_nonstream(tr: TimedResponse, options: HealthOptions) -> Outcome:
     if tr.exception is not None:
         return failed(f"連線中斷：{tr.exception}（{tr.finished_at:.1f} 秒）")
@@ -153,7 +171,7 @@ def judge_nonstream(tr: TimedResponse, options: HealthOptions) -> Outcome:
             f"兩次收到資料最長間隔 {gap:.1f} 秒，超過 {limit:g} 秒（保活沒有持續送出）",
             max_gap=round(gap, 1),
         )
-    body = tr.raw
+    body = _gunzip(tr.raw)
     newlines = body[: len(body) - len(body.lstrip())].count(b"\n")
     try:
         parsed = json.loads(body.lstrip())
@@ -445,7 +463,7 @@ CHECKS = (
         "量出模型 tokens/秒與首字時間，算出生成 --long-seconds 秒要的 max_tokens",
         "1–N 個短請求",
         plan=lambda ctx: (
-            "每個有限模型 1 個 64 tokens 的串流請求（--long-model 則只量 1 個）"
+            "每個有限模型 1 個 256 tokens 的串流請求（--long-model 則只量 1 個）"
         ),
     ),
     Check(
