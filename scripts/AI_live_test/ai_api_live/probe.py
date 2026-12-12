@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -215,9 +216,11 @@ class Call:
 def chat_payload(
     model: str, *, max_tokens: int, stream: bool, prompt: str = DEFAULT_PROMPT
 ) -> dict[str, Any]:
+    # 代理會快取完全相同的請求並瞬間重放；每次加隨機前綴，確保測到的是真的生成
+    nonce = uuid.uuid4().hex
     return {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user", "content": f"[run {nonce}] {prompt}"}],
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": stream,
