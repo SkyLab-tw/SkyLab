@@ -39,6 +39,9 @@
   padding: $spacing-24;
   border-radius: $radius-16;
   align-items: flex-start;
+
+  /* 手機：內距 24 → 16，內容多一點寬度 */
+  @include respond-below(sm) { padding: $spacing-16; }
 }
 
 .templateLogo {
@@ -110,6 +113,8 @@
   gap: $spacing-16;
   padding: $spacing-24;
   border-radius: $radius-16;
+
+  @include respond-below(sm) { padding: $spacing-16; }
 }
 
 .sectionTitle {
@@ -119,8 +124,11 @@
   margin: 0;
 }
 
-/* 機器清單：玻璃卡內的內容區塊一律白底細框 */
+/* 機器清單：玻璃卡內的內容區塊一律白底細框。
+   欄寬看清單自己的寬度（容器查詢）：寬的時候「序號、圖示、名稱、規格」排一行；
+   窄於 460px（手機、開著 AI 助手）規格換到名稱底下，名稱那一欄才不會被擠到一字一行 */
 .machineList {
+  container: quick-machine-list / inline-size;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -143,17 +151,62 @@
 .machineList article small { color: var(--color-text-muted); font-size: $font-size-12; }
 .machineIndex { color: var(--color-text-muted); font-size: $font-size-12; text-align: center; font-variant-numeric: tabular-nums; }
 .machineIcon { display: grid; width: 36px; height: 36px; place-items: center; border-radius: $radius-8; color: var(--color-primary); background: var(--color-hover); }
-.machineSpec { color: var(--color-text-secondary); font-size: $font-size-12; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.machineSpec { color: var(--color-text-secondary); font-size: $font-size-12; font-variant-numeric: tabular-nums; }
+
+/* 規格的分段：一段一個 span，段與段之間的「·」由 ::before 畫在段的前面；
+   整行往左推一個分隔寬、再用 clip-path 切掉，行首那一段的點就看不到（同我的資源卡片的說明行） */
+$spec-sep: 1.45em;
+
+.specChunks {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: inherit;
+  margin-left: -$spec-sep;
+  clip-path: inset(0 0 0 $spec-sep);
+
+  > span {
+    padding-left: $spec-sep;
+    white-space: nowrap;
+
+    &::before {
+      content: "·";
+      display: inline-block;
+      width: $spec-sep;
+      margin-left: -$spec-sep;
+      text-align: center;
+    }
+  }
+}
+
+@container quick-machine-list (max-width: 459px) {
+  .machineList article {
+    grid-template-columns: 16px 36px minmax(0, 1fr);
+    gap: 4px 10px;
+    padding: 12px;
+  }
+
+  /* 序號與圖示跨兩行置中，名稱一行、規格一行 */
+  .machineIndex,
+  .machineIcon { grid-row: span 2; }
+
+  .machineList article > div { grid-column: 3; }
+
+  .machineSpec { grid-column: 3; }
+}
 
 .environmentTotal {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  /* 多台機器的合計比較長，放不下時換到「環境合計」下一行靠右，不擠出卡片 */
+  gap: 4px 12px;
   color: var(--color-text-muted);
   font-size: $font-size-12;
 
   strong {
+    margin-left: auto;
+    justify-content: flex-end;
     color: var(--color-text-primary);
     font-size: $font-size-14;
     font-variant-numeric: tabular-nums;
