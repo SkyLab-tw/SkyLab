@@ -1479,7 +1479,6 @@
   "RecycleBinPage.paginationInfo": "共 {{count}} 筆",
   "RecycleBinPage.sourceLabel": "來源",
   "RecycleBinPage.sourceAll": "全部",
-  "RecycleBinPage.sourceOption": "{{label}}（{{count}}）",
   "RecycleBinPage.kind.resource": "機器",
   "RecycleBinPage.kind.template": "機器範本",
   "RecycleBinPage.kind.template_attachment": "範本附件",

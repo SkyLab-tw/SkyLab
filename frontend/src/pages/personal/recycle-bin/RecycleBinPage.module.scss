@@ -7,31 +7,6 @@
   @media (min-width: $breakpoint-sidebar) { padding: 0; }
 }
 
-/* ── 工具列：來源篩選（標籤＋下拉，跟搜尋框、按鈕同為 36px 高） ── */
-.sourceFilter {
-  display: inline-flex;
-  align-items: center;
-  gap: $spacing-8;
-  min-width: 0;
-  max-width: 100%;
-  font-size: $font-size-14;
-  font-weight: $font-weight-500;
-  color: var(--color-text);
-
-  > span {
-    flex-shrink: 0;
-  }
-
-  select {
-    @include form-control;
-    width: auto;
-    min-width: 0;
-    max-width: 100%;
-    background: var(--color-surface);
-    cursor: pointer;
-  }
-}
-
 /* 搜尋或篩選沒有結果時的「清除篩選」 */
 .clearBtn {
   @include btn-secondary;
@@ -108,17 +83,21 @@
   color: var(--color-danger);
 }
 
-/* ── 操作：還原、永久刪除兩顆淡底鈕；欄寬不夠（英文）時換成上下兩顆 ── */
+/* ── 操作：靠右（欄位 meta align: "end"）；欄寬不夠（日文、英文）時換成上下兩顆，一樣靠右 ── */
 .actions {
   display: flex;
   flex-wrap: wrap;
   gap: $spacing-8;
 }
 
-.actionBtn {
-  @include btn-ghost;
+/* 表格列上的文字鈕（樣式規範「按鈕」）：還原＝白底描邊；永久刪除是破壞性動作的入口（點了才跳確認）＝白底淡紅框紅字。
+   都壓到 32px（btn-row-compact），跟其他表格頁的列按鈕同高 */
+.rowBtn {
+  @include btn-secondary;
+  @include btn-row-compact;
 }
 
-.actionBtnDanger {
-  @include btn-ghost($danger: true);
+.rowBtnDanger {
+  @include btn-danger-outline;
+  @include btn-row-compact;
 }

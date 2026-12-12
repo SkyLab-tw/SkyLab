@@ -15,6 +15,7 @@ import MIcon from "../../../components/MIcon";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../components/EmptyState/EmptyState";
 import StatusBadge from "../../../components/StatusBadge/StatusBadge";
+import SegmentedControl from "../../../components/SegmentedControl/SegmentedControl";
 import ErrorState from "../../../components/ErrorState/ErrorState";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { RecycleBinService } from "../../../services/recycleBin";
@@ -88,10 +89,10 @@ function matchesQuery(item, needle, withDeleter) {
 /* ── 窄版收欄（useTableFit，樣式規範「表格」規則四） ──
    依序收起刪除時間、刪除者、來源；勾選、名稱、剩餘、操作永遠在。
    來源徽章與刪除者收進名稱底下（這一筆是什麼、誰刪的），刪除時間收進剩餘底下（時間放一起）。
-   欄寬只寫在這裡：完整日期時間（2026/12/08 14:20:00）要 170px；操作欄兩顆淡底鈕，
-   中文、日文排得下一列，英文（Restore／Delete forever）在 190px 會換成上下兩顆。
-   管理員多刪除者一欄，全部 1028px：1366 筆電（約 944px）收掉刪除時間剩 858px；
-   1440 開著 AI 助手（約 567px）收到只剩勾選、名稱、剩餘、操作 548px 也放得下。
+   欄寬只寫在這裡：完整日期時間（2026/12/08 14:20:00）要 170px；操作欄靠右，兩顆 32px 列按鈕加左 16＋右 24px 內距，
+   中文排得下一列，日文、英文（Restore／Delete forever）在 180px 會換成上下兩顆。
+   管理員多刪除者一欄，全部 1018px：1366 筆電（約 944px）收掉刪除時間剩 848px；
+   1440 開著 AI 助手（約 567px）收到只剩勾選、名稱、剩餘、操作 538px 也放得下。
    手機（約 448px）收到底仍放不下，改成一筆一張卡片：勾選框在左上，第一行名稱＋剩餘天數，
    名稱底下照樣是來源徽章與刪除者、剩餘底下是刪除日期，最底下一行還原／永久刪除 */
 const BASE_FIT_COLUMNS = [
@@ -100,7 +101,7 @@ const BASE_FIT_COLUMNS = [
   { id: "kind", width: 140, fold: 3 },
   { id: "trashed_at", width: 170, fold: 1 },
   { id: "remaining", width: 120 },
-  { id: "actions", width: 190 },
+  { id: "actions", width: 180 },
 ];
 const FIT_COLUMNS = Object.freeze(BASE_FIT_COLUMNS);
 const ADMIN_FIT_COLUMNS = Object.freeze([
@@ -188,7 +189,7 @@ function RowActions({ item, busy, onRestore, onPurge }) {
     <div className={styles.actions}>
       <button
         type="button"
-        className={styles.actionBtn}
+        className={styles.rowBtn}
         disabled={busy}
         onClick={() => onRestore(item)}
         aria-label={t("RecycleBinPage.restoreAria", { name: item.name })}
@@ -197,7 +198,7 @@ function RowActions({ item, busy, onRestore, onPurge }) {
       </button>
       <button
         type="button"
-        className={styles.actionBtnDanger}
+        className={styles.rowBtnDanger}
         disabled={busy}
         onClick={() => onPurge(item)}
         aria-label={t("RecycleBinPage.purgeAria", { name: item.name })}
@@ -298,7 +299,7 @@ const tailColumns = [
         />
       );
     },
-    meta: columnMeta("RecycleBinPage.colActions"),
+    meta: columnMeta("RecycleBinPage.colActions", { align: "end" }),
   }),
 ];
 
@@ -539,18 +540,17 @@ export default function RecycleBinPage() {
             </BatchBar>
           )}
         >
+          {/* 清單篩選一律分段切換＋數量徽章；來源多到放不下（管理員）時元件自己收成共用的下拉清單 */}
           {sourceOptions.length > 1 && (
-            <label className={styles.sourceFilter}>
-              <span>{t("RecycleBinPage.sourceLabel")}</span>
-              <select value={activeSource} onChange={(event) => changeSource(event.target.value)}>
-                <option value="all">{t("RecycleBinPage.sourceOption", { label: t("RecycleBinPage.sourceAll"), count: items.length })}</option>
-                {sourceOptions.map((kind) => (
-                  <option key={kind} value={kind}>
-                    {t("RecycleBinPage.sourceOption", { label: kindLabel(t, kind), count: counts.get(kind) })}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <SegmentedControl
+              options={[
+                { value: "all", label: t("RecycleBinPage.sourceAll"), badge: items.length },
+                ...sourceOptions.map((kind) => ({ value: kind, label: kindLabel(t, kind), badge: counts.get(kind) })),
+              ]}
+              value={activeSource}
+              onChange={changeSource}
+              ariaLabel={t("RecycleBinPage.sourceLabel")}
+            />
           )}
           <ToolbarSearch
             value={query}

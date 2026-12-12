@@ -76,14 +76,16 @@ const rows = () => [...host.querySelectorAll("tbody tr")];
 const rowFor = (name) => rows().find((row) => row.textContent.includes(name));
 const buttonIn = (scope, text) => [...scope.querySelectorAll("button")].find((button) => button.textContent === text);
 const batchButton = (text) => [...host.querySelectorAll('[role="region"] button')].find((button) => button.textContent.includes(text));
-const sourceSelect = () => host.querySelector("select");
+/* 來源篩選是 SegmentedControl：每段＝來源名稱＋數量徽章（happy-dom 沒有版面，不會收成下拉） */
+const sourceFilter = () => host.querySelector('[role="group"][aria-label="RecycleBinPage.sourceLabel"]');
+const sourceLabelKey = (value) => (value === "all" ? "RecycleBinPage.sourceAll" : `RecycleBinPage.kind.${value}`);
+const segmentText = (button) => [...button.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent).join("");
+const sourceSegments = () => [...sourceFilter().querySelectorAll("button")]
+  .map((button) => ({ label: segmentText(button), count: button.querySelector("span")?.textContent, pressed: button.getAttribute("aria-pressed") }));
 
 async function chooseSource(value) {
-  const select = sourceSelect();
-  await act(async () => {
-    select.value = value;
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-  });
+  const button = [...sourceFilter().querySelectorAll("button")].find((segment) => segmentText(segment) === sourceLabelKey(value));
+  await act(async () => { button.click(); });
   await act(settle);
 }
 
@@ -116,6 +118,9 @@ describe("RecycleBinPage", () => {
     expect(badge.className).toMatch(/muted/);
     const templateBadge = [...rowFor("ubuntu-24").querySelectorAll("span")].find((span) => span.textContent === "RecycleBinPage.kind.template");
     expect(templateBadge.className).toBe(badge.className);
+    /* 操作欄一律靠右（樣式規範「表格」）：表頭與按鈕都標 data-align="end" */
+    expect(host.querySelector("thead th:last-child").getAttribute("data-align")).toBe("end");
+    expect(machine.querySelector("td:last-child").getAttribute("data-align")).toBe("end");
 
     /* 剩 2 天半算 2 天（只算完整的天數），3 天以內用警示色；不到一天另外寫 */
     const machineLeft = [...machine.querySelectorAll("span")].find((span) => span.textContent.startsWith("RecycleBinPage.daysLeft"));
@@ -149,8 +154,12 @@ describe("RecycleBinPage", () => {
   test("the source filter lists All plus the sources present, in the fixed order, and narrows the list", async () => {
     await renderPage();
 
-    const options = [...sourceSelect().options].map((option) => option.value);
-    expect(options).toEqual(["all", "resource", "template", "user_group"]);
+    expect(sourceSegments()).toEqual([
+      { label: "RecycleBinPage.sourceAll", count: "3", pressed: "true" },
+      { label: "RecycleBinPage.kind.resource", count: "1", pressed: "false" },
+      { label: "RecycleBinPage.kind.template", count: "1", pressed: "false" },
+      { label: "RecycleBinPage.kind.user_group", count: "1", pressed: "false" },
+    ]);
 
     await chooseSource("template");
     expect(rows()).toHaveLength(1);
@@ -326,7 +335,7 @@ describe("RecycleBinPage", () => {
       entry("resource", "133", "web-lab-02"),
     ]));
     await renderPage();
-    expect(sourceSelect()).toBeNull();
+    expect(sourceFilter()).toBeNull();
     expect(host.querySelector("input[aria-label^='RecycleBinPage.search']").placeholder).toBe("RecycleBinPage.searchPlaceholder");
   });
 

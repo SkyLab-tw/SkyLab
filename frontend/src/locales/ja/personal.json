@@ -1479,7 +1479,6 @@
   "RecycleBinPage.paginationInfo": "全 {{count}} 件",
   "RecycleBinPage.sourceLabel": "削除元",
   "RecycleBinPage.sourceAll": "すべて",
-  "RecycleBinPage.sourceOption": "{{label}}（{{count}}）",
   "RecycleBinPage.kind.resource": "マシン",
   "RecycleBinPage.kind.template": "テンプレート",
   "RecycleBinPage.kind.template_attachment": "テンプレートの添付ファイル",

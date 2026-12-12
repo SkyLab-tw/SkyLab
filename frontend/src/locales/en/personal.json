@@ -1509,7 +1509,6 @@
   "RecycleBinPage.paginationInfo": "{{count}} items",
   "RecycleBinPage.sourceLabel": "Source",
   "RecycleBinPage.sourceAll": "All",
-  "RecycleBinPage.sourceOption": "{{label}} ({{count}})",
   "RecycleBinPage.kind.resource": "Machine",
   "RecycleBinPage.kind.template": "Template",
   "RecycleBinPage.kind.template_attachment": "Template attachment",
