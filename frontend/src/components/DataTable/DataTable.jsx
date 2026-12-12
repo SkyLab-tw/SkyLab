@@ -142,12 +142,15 @@ export function DataTableShell({ table, fit = null, className, style, colgroup =
 }
 
 /* 收欄表格的欄寬：每個顯示中的欄一個 <col>，寬度取 fit（欄寬只寫在 useTableFit 的欄位表一處） */
+/* grow 的欄不寫寬度：fixed layout 把表格多出來的寬度全給沒寫寬度的欄，min-width 保證它不小於設定值 */
 function FitColgroup({ table, fit }) {
   return (
     <colgroup>
       {table.getAllLeafColumns()
         .filter((column) => !fit.isFolded(column.id))
-        .map((column) => <col key={column.id} style={{ width: fit.widthOf(column.id) }} />)}
+        .map((column) => (
+          <col key={column.id} style={fit.grows?.(column.id) ? undefined : { width: fit.widthOf(column.id) }} />
+        ))}
     </colgroup>
   );
 }

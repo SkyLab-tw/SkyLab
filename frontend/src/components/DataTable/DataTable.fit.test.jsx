@@ -53,8 +53,11 @@ function HandWrittenRow() {
   );
 }
 
-function FitTable() {
-  const fit = useTableFit(FIT_COLUMNS);
+/* 名稱欄吸收多出來的寬度（grow）：其他欄固定 */
+const GROW_FIT_COLUMNS = Object.freeze(FIT_COLUMNS.map((column) => (column.id === "name" ? { ...column, grow: true } : column)));
+
+function FitTable({ fitColumns = FIT_COLUMNS }) {
+  const fit = useTableFit(fitColumns);
   const table = useTable({ features: baseFeatures, columns, data: ITEMS, getRowId: (item) => item.id });
   return (
     <div ref={fit.ref} data-wrap>
@@ -173,6 +176,18 @@ describe("DataTable fit", () => {
     expect(table.style.minWidth).toBe("700px");
     expect(table.hasAttribute("data-layout")).toBe(false);
     expect(handCells()).toEqual(["group", "pve-02", "ok", "2/3", ""]);
+  });
+
+  test("grow: that column's <col> has no width so it takes the extra space; its width still counts for min-width and folding", async () => {
+    wrapWidth = 900;
+    await act(async () => { root.render(<FitTable fitColumns={GROW_FIT_COLUMNS} />); });
+    expect(colWidths()).toEqual(["", "100px", "150px", "150px", "100px"]);
+    expect(host.querySelector("table").style.minWidth).toBe("700px");
+
+    wrapWidth = 500;
+    await act(async () => { resizeCallbacks.forEach((callback) => callback()); });
+    expect(colWidths()).toEqual(["", "150px", "100px"]);
+    expect(host.querySelector("table").style.minWidth).toBe("450px");
   });
 
   test("narrow: folded columns drop out of header, colgroup, data rows and hand-written rows; the main cell shows the folded value", async () => {

@@ -9,6 +9,9 @@ import { useLayoutEffect, useState } from "react";
  *   fold      小的先收；沒有 fold 的欄永遠顯示（名稱、狀態、操作這類）
  *   select    勾選框欄（第一欄）：卡片模式放在卡片左上，不算進名稱／狀態／操作的位置
  *   cardFold  表格模式照樣顯示、卡片模式才收起：內容已經畫進卡片主欄的欄（例如監控頁 VM 的名稱欄）
+ *   grow      表格比欄寬合計寬時，多出來的寬度全給這欄（通常是會換行的名稱欄），其他欄固定在設定的寬度；
+ *             不設的話多出的寬度按比例分給每一欄，操作欄、徽章欄會空出一截、名稱反而照樣折行。
+ *             width 仍是它的最小寬度，收欄照算
  *   columns 要放模組層級（常數），每次 render 新建的話會一直重新量。
  *
  * 回傳的 fit 交給 `<DataTable fit={fit}>`，ref 掛在表格外框（.tableWrap）：
@@ -17,6 +20,7 @@ import { useLayoutEffect, useState } from "react";
  *   foldedIds     收起的欄。DataTable 寫在 <table data-folded="node env">，
  *                 SCSS 可用 [data-folded~="env"] 調整窄版樣式
  *   widthOf(id)   欄寬，DataTable 用來畫 <colgroup>
+ *   grows(id)     這欄是否吸收多出來的寬度（grow）：<col> 不寫寬度
  *   minWidth      目前顯示中各欄的寬度合計，給 <table> 的 min-width
  *   cards         收到底仍放不下：一列一張卡片。DataTable 寫 data-layout="cards"，
  *                 table-base／table-wrap 依它排版（第一行名稱＋狀態、最底下一行操作靠右，見 table-cards）；
@@ -47,6 +51,7 @@ export function fitColumns(columns, available) {
 function buildFit(columns, available, ref) {
   const { folded, minWidth, cards } = fitColumns(columns, available);
   const widths = new Map(columns.map((column) => [column.id, column.width]));
+  const growing = new Set(columns.filter((column) => column.grow).map((column) => column.id));
   return {
     /* 收起哪些欄、寬度、是否卡片都一樣時沿用同一個物件，拖拉視窗不會每一像素都重畫整張表 */
     key: `${[...folded].join()}|${minWidth}|${cards}`,
@@ -54,6 +59,7 @@ function buildFit(columns, available, ref) {
     foldedIds: [...folded],
     isFolded: (id) => folded.has(id),
     widthOf: (id) => widths.get(id),
+    grows: (id) => growing.has(id),
     minWidth,
     cards,
     selectId: columns.find((column) => column.select)?.id ?? null,

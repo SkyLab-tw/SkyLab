@@ -91,13 +91,14 @@ function matchesQuery(item, needle, withDeleter) {
    來源徽章與刪除者收進名稱底下（這一筆是什麼、誰刪的），刪除時間收進剩餘底下（時間放一起）。
    欄寬只寫在這裡：完整日期時間（2026/12/08 14:20:00）要 170px；操作欄靠右，兩顆 32px 列按鈕加左 16＋右 24px 內距，
    中文排得下一列，日文、英文（Restore／Delete forever）在 180px 會換成上下兩顆。
+   名稱欄 grow：表格比欄寬合計寬時多出來的寬度全給名稱（長主機名稱、檔名少折幾行），其他欄固定。
    管理員多刪除者一欄，全部 1018px：1366 筆電（約 944px）收掉刪除時間剩 848px；
    1440 開著 AI 助手（約 567px）收到只剩勾選、名稱、剩餘、操作 538px 也放得下。
    手機（約 448px）收到底仍放不下，改成一筆一張卡片：勾選框在左上，第一行名稱＋剩餘天數，
    名稱底下照樣是來源徽章與刪除者、剩餘底下是刪除日期，最底下一行還原／永久刪除 */
 const BASE_FIT_COLUMNS = [
   { id: "select", width: 48, select: true },
-  { id: "name", width: 190 },
+  { id: "name", width: 190, grow: true },
   { id: "kind", width: 140, fold: 3 },
   { id: "trashed_at", width: 170, fold: 1 },
   { id: "remaining", width: 120 },

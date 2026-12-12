@@ -636,6 +636,7 @@ const fit = useTableFitContext();                 // components/DataTable/TableF
 ```
 
 - With `fit`, `DataTable` draws the `<colgroup>` and `min-width` itself and skips the header and cells of folded columns; the SCSS keeps only `table-layout: fixed` — **no more column width classes or min-width**
+- When the table is wider than the column widths add up to, the extra width is by default shared out in proportion, which leaves gaps in the actions and badge columns while long names still wrap. Give a column that wraps (usually the name) `grow: true`: it takes all the extra width and the other columns stay at their set widths; its `width` is still its minimum and still counts for folding (recycle bin)
 - Rows that draw their own `<td>` (group rows, rows still being created) must skip folded columns with `useTableFitContext()` so the column count lines up
 - Put folded content in the main column closest in meaning: identity (node, environment, source, VMID) goes into the name column, state (IP, expiry, visibility) goes under the status; add the column name when the value alone is unclear ("Expiry 2026/12/31")
 - Check at least two widths: a 1366 laptop (944px) does not fold all the way; at 1440 with the AI assistant open (about 554px) a table that does not fit is cards — make sure the cards look right
