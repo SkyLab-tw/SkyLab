@@ -959,10 +959,13 @@
   background: var(--color-surface);
 }
 
+/* 展開的明細：寬的時候四項並排，Request ID 是 36 個字的 UUID，給它兩份寬度（筆電上才不會折成兩行）。
+   容器窄於 628px（手機、開著 AI 助手）改成一項一列「欄名在左、值在右」，
+   跟全站卡片展開區同一個排法；四欄硬擠的話每欄不到 50px，UUID 會被折成一字一行 */
 .usageRecordDetails {
   margin: 0;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr));
   gap: $spacing-16 $spacing-24;
 
   > div {
@@ -991,6 +994,19 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: $font-size-12;
   line-height: 1.5;
+}
+
+@container usage-records (max-width: 627px) {
+  .usageRecordDetails {
+    grid-template-columns: fit-content(40%) minmax(0, 1fr);
+    align-items: baseline;
+    gap: 6px $spacing-16;
+
+    /* 每一項的欄名與值直接排進兩欄格線 */
+    > div {
+      display: contents;
+    }
+  }
 }
 
 .usageRecordError {
