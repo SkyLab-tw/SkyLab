@@ -38,7 +38,7 @@ import PageHeader from "../../../components/PageHeader/PageHeader";
 import RrdChart from "../../../components/RrdChart/RrdChart";
 import { formatDate, formatDateTime, formatMonthDay } from "../../../utils/formatDate";
 import useAnchoredMenu from "../../../hooks/useAnchoredMenu";
-import { formatModelDisplay, formatTokens, isOkStatus, presetToRange } from "../aiFormat";
+import { formatModelDisplay, formatTokens, formatTokensAxis, isOkStatus, presetToRange } from "../aiFormat";
 
 const ReadOnlyCode = lazy(() => import("../../../components/ReadOnlyCode/ReadOnlyCode"));
 const AiApiChatTab = lazy(() => import("./AiApiChatTab"));
@@ -1060,8 +1060,18 @@ function DailyUsageChart({ daily }) {
         { key: "output", label: t("AiApiPage.usageStatOutputTokens"), color: "--color-success" },
       ]}
       height={180}
+      /* 兩條線要有圖例；Tokens 是整數：刻度寫 45K（跟上面的統計一樣的寫法）、上限取整，滑過顯示完整數字 */
+      legend
+      niceScale
+      formatTick={formatTokensAxis}
+      formatValue={formatWholeNumber}
     />
   );
+}
+
+/* 圖表 tooltip 的 Tokens：完整數字加千分位，不帶小數 */
+function formatWholeNumber(value) {
+  return Math.round(Number(value) || 0).toLocaleString("en-US");
 }
 
 /* ── Usage: 按模型統計；欄位要有標題，箭頭符號學生看不懂 ── */
@@ -1076,14 +1086,27 @@ function UsageBreakdown({ entries, formatter }) {
         <span>{t("AiApiPage.usageStatInputTokens")}</span>
         <span>{t("AiApiPage.usageStatOutputTokens")}</span>
       </div>
-      {Object.entries(entries).map(([key, stats]) => (
-        <div key={key} className={styles.usageBreakdownRow}>
-          <span className={styles.usageBreakdownKey}>{formatter ? formatter(key) : key}</span>
-          <span>{t("AiApiPage.callCount", { count: stats.calls ?? stats.requests ?? 0 })}</span>
-          <span>{formatTokens(stats.input_tokens)}</span>
-          <span>{formatTokens(stats.output_tokens)}</span>
-        </div>
-      ))}
+      {Object.entries(entries).map(([key, stats]) => {
+        const name = formatter ? formatter(key) : key;
+        return (
+          <div key={key} className={styles.usageBreakdownRow}>
+            <span className={styles.usageBreakdownKey} title={name}>{name}</span>
+            {/* 寬的時候三個數字各佔一欄（這層 display: contents）；容器窄時模型名稱自己一行，
+                三個數字接成第二行，沒有表頭可看，輸入、輸出前面帶上字（.usageBreakdownLabel） */}
+            <span className={styles.usageBreakdownStats}>
+              <span>{t("AiApiPage.callCount", { count: stats.calls ?? stats.requests ?? 0 })}</span>
+              <span>
+                <span className={styles.usageBreakdownLabel}>{t("AiApiPage.usageInputShort")} </span>
+                {formatTokens(stats.input_tokens)}
+              </span>
+              <span>
+                <span className={styles.usageBreakdownLabel}>{t("AiApiPage.usageOutputShort")} </span>
+                {formatTokens(stats.output_tokens)}
+              </span>
+            </span>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1122,8 +1145,9 @@ function UsageRecordRow({ item }) {
         })}
         onClick={() => setExpanded((value) => !value)}
       >
-        {/* 容器變窄時依序收欄（見 .usageRecordScroll 的 @container）：收起的欄改畫在主欄底下（.usageRecordFold*） */}
-        <span className={styles.usageRecordCell}>
+        {/* 容器變窄時依序收欄（見 .usageRecordScroll 的 @container）：收起的欄改畫在主欄底下（.usageRecordFold*）。
+            最窄時（手機）主欄拆開排：第一行日期＋狀態徽章，底下模型、金鑰、Tokens 各佔整行 */}
+        <span className={`${styles.usageRecordCell} ${styles.usageRecordMain}`}>
           <span className={styles.usageRecordPrimary}>{createdAt}</span>
           <span className={`${styles.usageRecordMeta} ${styles.usageRecordFoldModel}`} title={model}>{model}</span>
           <span className={`${styles.usageRecordSub} ${styles.usageRecordFoldKey}`} title={item.api_key_name || undefined}>

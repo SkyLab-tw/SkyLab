@@ -36,7 +36,17 @@ vi.mock("react-i18next", async (importOriginal) => ({
 }));
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => null }));
 vi.mock("../../../components/RrdChart/RrdChart", () => ({
-  default: ({ data = [] }) => <div data-testid="daily-chart">{data.map((point) => point.time).join("|")}</div>,
+  default: ({ data = [], legend, niceScale, formatTick, formatValue }) => (
+    <div
+      data-testid="daily-chart"
+      data-legend={String(Boolean(legend))}
+      data-nice-scale={String(Boolean(niceScale))}
+      data-tick={formatTick?.(40000)}
+      data-value={formatValue?.(125405)}
+    >
+      {data.map((point) => point.time).join("|")}
+    </div>
+  ),
 }));
 vi.mock("../../../components/SegmentedControl/SegmentedControl", () => ({
   default: ({ options = [], value, onChange, ariaLabel }) => (
@@ -193,6 +203,50 @@ describe("AiApiPage my usage", () => {
       if (previousTz === undefined) delete process.env.TZ;
       else process.env.TZ = previousTz;
     }
+  });
+
+  test("逐日用量圖有圖例、刻度用 K 寫法且上限取整、滑過的數值不帶小數", async () => {
+    mocks.getMyUsage.mockResolvedValue({
+      ...usage(3),
+      daily: [{ date: "2026-10-10", input_tokens: 125405, output_tokens: 40000 }],
+    });
+    await renderPage();
+    await flush();
+    const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
+    await act(async () => { usageTab.click(); });
+    await flush();
+
+    const chart = host.querySelector('[data-testid="daily-chart"]');
+    expect(chart.dataset.legend).toBe("true");
+    expect(chart.dataset.niceScale).toBe("true");
+    expect(chart.dataset.tick).toBe("40K");
+    expect(chart.dataset.value).toBe("125,405");
+  });
+
+  test("按模型統計：模型名稱帶 title（截斷時看得到全名），輸入、輸出前面有窄版才顯示的字樣", async () => {
+    mocks.getMyUsage.mockResolvedValue({
+      ...usage(249),
+      by_model: { "gemma4-26b-a4b-it": { calls: 202, input_tokens: 380000, output_tokens: 101700 } },
+    });
+    await renderPage();
+    await flush();
+    const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
+    await act(async () => { usageTab.click(); });
+    await flush();
+
+    const row = [...host.querySelectorAll('[data-guide="ai-route-usage"] [class*="usageBreakdownRow"]')]
+      .find((el) => !String(el.className).includes("usageBreakdownHead"));
+    const name = row.querySelector('[class*="usageBreakdownKey"]');
+    expect(name.textContent).toBe("gemma4-26b-a4b-it");
+    expect(name.getAttribute("title")).toBe("gemma4-26b-a4b-it");
+    const stats = [...row.querySelectorAll('[class*="usageBreakdownStats"] > span')].map((el) => el.textContent.trim());
+    expect(stats).toEqual([
+      "AiApiPage.callCount",
+      "AiApiPage.usageInputShort 380.0K",
+      "AiApiPage.usageOutputShort 101.7K",
+    ]);
+    /* 標籤是獨立的 span，寬版用樣式藏起來，數字本身不變 */
+    expect(row.querySelectorAll('[class*="usageBreakdownLabel"]')).toHaveLength(2);
   });
 });
 

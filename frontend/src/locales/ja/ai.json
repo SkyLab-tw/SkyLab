@@ -135,6 +135,8 @@
   "AiApiPage.usageStatTotalCalls": "総呼び出し回数",
   "AiApiPage.usageStatInputTokens": "入力Tokens",
   "AiApiPage.usageStatOutputTokens": "出力Tokens",
+  "AiApiPage.usageInputShort": "入力",
+  "AiApiPage.usageOutputShort": "出力",
   "AiApiPage.usageRecordsTitle": "詳細記録",
   "AiApiPage.usageRecordsEmpty": "この期間に API の呼び出しはありません",
   "AiApiPage.recordsPaginationInfo": "全 {{total}} 件",

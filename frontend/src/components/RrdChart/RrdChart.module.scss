@@ -10,11 +10,46 @@
   }
 }
 
-.chartTitle {
+/* 小標與圖例同一列：小標在左、圖例靠右；放不下時圖例換到下一行 */
+.chartHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px $spacing-16;
   margin-bottom: $spacing-4;
+}
+
+.chartTitle {
   font-size: $font-size-12;
   font-weight: $font-weight-500;
   color: var(--color-text-secondary);
+}
+
+/* 圖例：色點＋名稱，色點的顏色跟線同一個 */
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: $font-size-12;
+  color: var(--color-text-secondary);
+
+  li {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
+  i {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
 }
 
 .empty {

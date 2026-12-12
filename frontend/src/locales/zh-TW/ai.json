@@ -135,6 +135,8 @@
   "AiApiPage.usageStatTotalCalls": "總呼叫次數",
   "AiApiPage.usageStatInputTokens": "輸入 Tokens",
   "AiApiPage.usageStatOutputTokens": "輸出 Tokens",
+  "AiApiPage.usageInputShort": "輸入",
+  "AiApiPage.usageOutputShort": "輸出",
   "AiApiPage.usageRecordsTitle": "細項紀錄",
   "AiApiPage.usageRecordsEmpty": "這段期間沒有 API 呼叫",
   "AiApiPage.recordsPaginationInfo": "共 {{total}} 筆",
