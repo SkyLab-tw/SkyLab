@@ -54,7 +54,7 @@ elements:
   - id: recycle.col_source
     role: table
     label: 來源
-    help: 彩色徽章，表示這一筆是從哪個功能刪的。
+    help: 灰色徽章，表示這一筆是從哪個功能刪的（機器、範本、備份等）。
     section: 回收桶清單
   - id: recycle.col_trashed_by
     role: table

@@ -434,6 +434,7 @@ trashedToast({ items: [{ kind: "template", id: template.id }], name: template.na
 - 按「復原」直接從回收桶還原（逐筆），成功後全站查詢失效、東西回到原本的清單；畫面自己存了一份資料的（編輯器、對話框）傳 `onRestored` 重抓
 - `kind`／`id` 跟資源回收桶 API 一致；後端刪除回應沒帶回收桶 id 的（例如備份要回 `trash_id`），先讓後端回傳再接
 - 直接刪除、不進回收桶的（平台沒登記的機器、快照）照舊用一般 toast，不放「復原」
+- toast 上的按鈕配色（`global.scss`）：結果型 toast（success／error／warning／info）的動作鈕跟著 toast 的語意色走——語意色字＋同色 14% 淡底，不放實心主色鈕（綠色成功提示裡一顆實心藍鈕會撞色）；無型別的詢問型 toast（桌面通知「允許」）要使用者做決定，維持實心主要鈕
 
 ### 按鈕
 

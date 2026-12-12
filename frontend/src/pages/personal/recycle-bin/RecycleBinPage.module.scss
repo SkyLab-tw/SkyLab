@@ -97,33 +97,6 @@
   margin-top: $spacing-4;
 }
 
-/* ── 來源徽章：狀態色 12% 淡底＋同色字、不加外框（樣式規範「狀態 Badge」）──
-   同一個功能的東西同色；沒有對應的主題色時用兩個主題色混出來（例如藍＋紅＝紫），
-   深淺色主題的狀態色本身就各有一組，混出來的顏色在兩個主題都看得清楚 */
-@mixin kind-tone($color) {
-  color: $color;
-  background: color-mix(in srgb, #{$color} 12%, transparent);
-}
-
-.kindBadge {
-  @include badge-base;
-  padding: 2px 10px;
-}
-
-/* 機器、備份 */
-.tone_machine { @include kind-tone(var(--color-info)); }
-/* 範本、範本附件 */
-.tone_template { @include kind-tone(color-mix(in srgb, var(--color-info) 50%, var(--color-danger))); }
-/* 教學環境與它的檔案、課程教材 */
-.tone_teaching { @include kind-tone(var(--color-success)); }
-/* AI 導師檢查與檢查腳本 */
-.tone_judge { @include kind-tone(color-mix(in srgb, var(--color-success) 50%, var(--color-info))); }
-/* 使用者、使用者群組 */
-.tone_account { @include kind-tone(color-mix(in srgb, var(--color-success) 50%, var(--color-pending))); }
-/* 使用者回饋，以及前端還不認得的來源 */
-.tone_feedback,
-.tone_other { @include kind-tone(var(--color-status-neutral)); }
-
 /* ── 剩餘天數：3 天以內用警示色（警示一律紅色） ── */
 .remaining {
   overflow-wrap: anywhere;

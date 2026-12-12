@@ -105,16 +105,17 @@ afterEach(() => {
 });
 
 describe("RecycleBinPage", () => {
-  test("lists each item with its detail line, a colored source badge and the days left", async () => {
+  test("lists each item with its detail line, a neutral source badge and the days left", async () => {
     await renderPage();
 
     expect(rows()).toHaveLength(3);
     const machine = rowFor("web-lab-01");
     expect(machine.textContent).toContain("VMID 132");
     const badge = [...machine.querySelectorAll("span")].find((span) => span.textContent === "RecycleBinPage.kind.resource");
-    expect(badge.className).toMatch(/tone_machine/);
+    /* 來源是分類不是狀態：每種來源都是同一個中性灰 */
+    expect(badge.className).toMatch(/muted/);
     const templateBadge = [...rowFor("ubuntu-24").querySelectorAll("span")].find((span) => span.textContent === "RecycleBinPage.kind.template");
-    expect(templateBadge.className).toMatch(/tone_template/);
+    expect(templateBadge.className).toBe(badge.className);
 
     /* 剩 2 天半算 2 天（只算完整的天數），3 天以內用警示色；不到一天另外寫 */
     const machineLeft = [...machine.querySelectorAll("span")].find((span) => span.textContent.startsWith("RecycleBinPage.daysLeft"));

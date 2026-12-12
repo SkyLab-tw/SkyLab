@@ -433,6 +433,7 @@ trashedToast({ items: [{ kind: "template", id: template.id }], name: template.na
 - "Undo" restores straight from the recycle bin (one item at a time); on success every query is invalidated so the item reappears in its list. Screens that keep their own copy of the data (editors, dialogs) pass `onRestored` to reload it
 - `kind` / `id` match the recycle bin API; when the backend's delete response has no recycle bin id (backups return `trash_id`), have the backend return it first
 - Deletes that skip the recycle bin (machines not registered on the platform, snapshots) keep the plain toast with no "Undo"
+- Toast button colours (`global.scss`): on result toasts (success / error / warning / info) the action button follows the toast's semantic colour — that colour as text on a 14% tint of it — never a solid primary button (a solid blue button inside a green success toast clashes). Untyped question toasts (the desktop-notification "Allow") ask the user to decide, so they keep the solid primary button
 
 ### Buttons
 

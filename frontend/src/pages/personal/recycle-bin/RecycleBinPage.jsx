@@ -14,6 +14,7 @@ import Pagination from "../../../components/Pagination/Pagination";
 import MIcon from "../../../components/MIcon";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../components/EmptyState/EmptyState";
+import StatusBadge from "../../../components/StatusBadge/StatusBadge";
 import ErrorState from "../../../components/ErrorState/ErrorState";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { RecycleBinService } from "../../../services/recycleBin";
@@ -52,23 +53,6 @@ const KIND_ORDER = Object.freeze([
   "judge_session",
   "judge_script",
 ]);
-
-/* 來源徽章的色系：同一類功能的東西同色（範本與它的附件、教學環境與它的檔案…），顏色定義在 SCSS 的 .tone_*。
-   主題色只有幾種，十二個來源各給一色會混成好幾個分不出來的藍綠，所以按功能分成六組 */
-const KIND_TONES = Object.freeze({
-  resource: "machine",
-  backup: "machine",
-  template: "template",
-  template_attachment: "template",
-  course_environment: "teaching",
-  course_environment_file: "teaching",
-  class_week_file: "teaching",
-  judge_session: "judge",
-  judge_script: "judge",
-  user_group: "account",
-  user: "account",
-  feedback: "feedback",
-});
 
 /** 列的 key：kind 不同的兩筆 id 可能一樣（例如兩種 UUID 表），所以一律帶 kind */
 function itemKey(item) {
@@ -135,10 +119,10 @@ function HeaderLabel({ column }) {
   return t(column.columnDef.meta.headerKey);
 }
 
+/* 來源是分類、不是狀態：一律中性灰徽章（樣式規範「非狀態的中性標籤用 badge_muted」），不按來源上色 */
 function KindBadge({ kind }) {
   const { t } = useTranslation("personal");
-  const tone = KIND_TONES[kind] ?? "other";
-  return <span className={`${styles.kindBadge} ${styles[`tone_${tone}`]}`}>{kindLabel(t, kind)}</span>;
+  return <StatusBadge tone="muted">{kindLabel(t, kind)}</StatusBadge>;
 }
 
 /* 名稱＋補充說明（VMID、所屬範本…）；窄版收起的來源與刪除者畫在底下 */
