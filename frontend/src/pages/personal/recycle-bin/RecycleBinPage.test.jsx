@@ -268,13 +268,16 @@ describe("RecycleBinPage", () => {
     expect(mocks.list).toHaveBeenCalledTimes(2);
   });
 
-  test("an empty bin says how long deleted items are kept, using the server's retention", async () => {
+  test("the header says how long deleted items are kept (server's retention); an empty bin only says it is empty", async () => {
     mocks.list.mockResolvedValue(bin([], { retention_days: 14 }));
     await renderPage();
 
     expect(host.querySelector("table")).toBeNull();
+    expect(host.textContent).toContain('RecycleBinPage.subtitle {"days":14}');
     expect(host.textContent).toContain("RecycleBinPage.emptyTitle");
-    expect(host.textContent).toContain('RecycleBinPage.emptyDescription {"days":14}');
+    /* 空的時候沒有東西可篩：不出現來源篩選與搜尋 */
+    expect(host.querySelector("select")).toBeNull();
+    expect(host.querySelector("input[aria-label^='RecycleBinPage.search']")).toBeNull();
   });
 
   test("a failed first load shows a retry and toasts once", async () => {
@@ -284,5 +287,60 @@ describe("RecycleBinPage", () => {
     expect(host.textContent).toContain("Error.retry");
     expect(mocks.toast.error).toHaveBeenCalledTimes(1);
     expect(mocks.toast.error).toHaveBeenCalledWith("gateway down");
+  });
+
+  test("search matches name and detail; admins can also search by who deleted it", async () => {
+    mocks.list.mockResolvedValue(bin([
+      entry("resource", "132", "web-lab-01", { detail: "VMID 132", by: { name: "王小明", email: "wang@campus.edu.tw" } }),
+      entry("template", "t-1", "ubuntu-24", { by: { name: "陳美玲", email: "chen@campus.edu.tw" } }),
+    ], { can_see_all: true }));
+    await renderPage();
+    const search = host.querySelector("input[aria-label^='RecycleBinPage.search']");
+    expect(search.placeholder).toBe("RecycleBinPage.searchPlaceholderAdmin");
+
+    const type = async (value) => {
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        setter.call(search, value);
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(settle);
+    };
+    await type("132");
+    expect(rows().map((row) => row.textContent.includes("web-lab-01"))).toEqual([true]);
+    await type("chen@");
+    expect(rows().map((row) => row.textContent.includes("ubuntu-24"))).toEqual([true]);
+    await type("沒有這個");
+    expect(rows()).toHaveLength(0);
+    expect(host.textContent).toContain("RecycleBinPage.noMatch");
+    await act(async () => { buttonIn(host, "search_offEmptyState.clearFilters").click(); });
+    await act(settle);
+    expect(rows()).toHaveLength(2);
+    expect(search.value).toBe("");
+  });
+
+  test("the source filter only appears when there are at least two sources", async () => {
+    mocks.list.mockResolvedValue(bin([
+      entry("resource", "132", "web-lab-01"),
+      entry("resource", "133", "web-lab-02"),
+    ]));
+    await renderPage();
+    expect(sourceSelect()).toBeNull();
+    expect(host.querySelector("input[aria-label^='RecycleBinPage.search']").placeholder).toBe("RecycleBinPage.searchPlaceholder");
+  });
+
+  test("long bins are paged 50 at a time; select-all only takes the page on screen", async () => {
+    mocks.list.mockResolvedValue(bin(
+      Array.from({ length: 120 }, (_, index) => entry("resource", String(7000 + index), `lab-vm-${index}`)),
+      { can_see_all: true },
+    ));
+    await renderPage();
+    expect(rows()).toHaveLength(50);
+    expect(host.textContent).toContain('RecycleBinPage.paginationInfo {"count":120}');
+
+    const selectAll = host.querySelector('thead [role="checkbox"], thead input[type="checkbox"]');
+    await act(async () => { selectAll.click(); });
+    await act(settle);
+    expect(host.textContent).toContain('RecycleBinPage.selectedCount {"count":50}');
   });
 });

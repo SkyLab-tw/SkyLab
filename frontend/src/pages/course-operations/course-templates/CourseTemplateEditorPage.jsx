@@ -23,6 +23,7 @@ import { focusInvalidField } from "../../../utils/focusField";
 import { joinList } from "../../../utils/joinList";
 import { uploadSequentially } from "../../../utils/uploadSequentially";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useLoadError } from "../../../hooks/useQueryLoadState";
 import useDialogPresence from "../../../hooks/useDialogPresence";
 import EmptyState from "../../../components/EmptyState/EmptyState";
@@ -620,6 +621,7 @@ export default function CourseTemplateEditorPage() {
   const { t } = useTranslation("teaching");
   const confirm = useConfirm();
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const { templateId } = useParams();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
@@ -901,7 +903,20 @@ export default function CourseTemplateEditorPage() {
       envCache.update(saved);
       templateRef.current = { ...templateRef.current, files: saved.files };
       setTemplate(templateRef.current);
-      toast.success(t("CourseTemplateEditorPage.fileMovedToRecycleBin", { name: file.filename }));
+      /* 復原後只把伺服器的文件清單併回編輯中的內容，其他還沒存的修改不動 */
+      const environmentId = template.id;
+      trashedToast({
+        items: [{ kind: "course_environment_file", id: file.id }],
+        name: file.filename,
+        onRestored: async () => {
+          try {
+            const fresh = await CourseEnvironmentsService.get(environmentId);
+            if (templateRef.current?.id !== environmentId) return;
+            templateRef.current = { ...templateRef.current, files: fresh.files };
+            setTemplate(templateRef.current);
+          } catch { /* 清單下次進頁就會是最新的 */ }
+        },
+      });
     } catch (reason) {
       toast.error(reason?.message ?? t("CourseTemplateEditorPage.fileDeleteFailed"));
     } finally {

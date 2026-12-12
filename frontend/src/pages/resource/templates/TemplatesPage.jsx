@@ -20,6 +20,7 @@ import { downloadBlob } from "../../../services/api";
 import { useAuth } from "../../../contexts/AuthContext";
 import { isAdminUser } from "../../../utils/roles";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import useDialogPresence from "../../../hooks/useDialogPresence";
 import { useLoadError, useLoadFailureMessage } from "../../../hooks/useQueryLoadState";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
@@ -396,6 +397,7 @@ function ManagementRow({ row, template, canManage, cycleBusy, onClone, onEdit, o
 export default function TemplatesPage() {
   const { t } = useTranslation("resource");
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const confirm = useConfirm();
   /* 管理動作（編輯／更新循環／重新轉換／刪除）只給擁有者與管理員看：後端 require_template_owner 本來就會擋，
      但老師看到別人的全域範本選單裡有「刪除」按了才 403（2026-11-06 ntub 實測） */
@@ -489,7 +491,7 @@ export default function TemplatesPage() {
     if (!ok) return;
     try {
       await TemplatesService.remove(template.id);
-      toast.success(t("TemplatesPage.movedToRecycleBinToast", { name: template.name }));
+      trashedToast({ items: [{ kind: "template", id: template.id }], name: template.name });
       await reload();
     } catch (e) {
       toast.error(e?.message ?? t("TemplatesPage.deleteFailed"));

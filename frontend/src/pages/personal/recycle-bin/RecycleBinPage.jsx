@@ -9,6 +9,9 @@ import { useTableFitContext } from "../../../components/DataTable/TableFitContex
 import DataToolbar from "../../../components/DataToolbar/DataToolbar";
 import BatchBar, { BatchAction, BatchDivider } from "../../../components/DataToolbar/BatchBar";
 import SelectCheckbox from "../../../components/DataToolbar/SelectCheckbox";
+import ToolbarSearch from "../../../components/DataToolbar/ToolbarSearch";
+import Pagination from "../../../components/Pagination/Pagination";
+import MIcon from "../../../components/MIcon";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../components/EmptyState/EmptyState";
 import ErrorState from "../../../components/ErrorState/ErrorState";
@@ -30,6 +33,8 @@ const WARN_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
 /* 批量永久刪除的確認框最多列出幾筆名稱，其餘寫「等 N 筆」 */
 const BATCH_NAME_PREVIEW = 5;
+/* 一頁幾筆：管理員看得到所有人刪的東西，量大時分頁（跟使用者管理、稽核日誌一樣 50 筆） */
+const PAGE_SIZE = 50;
 const EMPTY = Object.freeze([]);
 
 /** 來源（被刪的東西原本在哪個功能）：下拉選單的順序照這裡 */
@@ -86,6 +91,14 @@ function kindLabel(t, kind) {
 
 function deleterName(item) {
   return item.trashed_by_name || item.trashed_by_email || "—";
+}
+
+/* 搜尋比對：名稱、補充說明（VMID、所屬範本…）；管理員另外比對刪除者的姓名與信箱 */
+function matchesQuery(item, needle, withDeleter) {
+  if (!needle) return true;
+  const fields = [item.name, item.detail];
+  if (withDeleter) fields.push(item.trashed_by_name, item.trashed_by_email);
+  return fields.some((field) => String(field ?? "").toLowerCase().includes(needle));
 }
 
 /* ── 窄版收欄（useTableFit，樣式規範「表格」規則四） ──
@@ -338,8 +351,10 @@ export default function RecycleBinPage() {
   }, [loadFailed, toast]);
 
   /* 來源篩選：「全部」＋清單裡出現過的來源（照 KIND_ORDER；後端日後多的來源接在最後）。
-     選中的來源被清空了（最後一筆還原或永久刪除）就回到「全部」 */
+     選中的來源被清空了（最後一筆還原或永久刪除）就回到「全部」；只有一種來源時不顯示（篩了也一樣） */
   const [source, setSource] = useState("all");
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(0);
   const counts = new Map();
   items.forEach((item) => counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1));
   const sourceOptions = [
@@ -347,11 +362,35 @@ export default function RecycleBinPage() {
     ...[...counts.keys()].filter((kind) => !KIND_ORDER.includes(kind)),
   ];
   const activeSource = source !== "all" && counts.has(source) ? source : "all";
-  const shown = activeSource === "all" ? items : items.filter((item) => item.kind === activeSource);
+  const needle = query.trim().toLowerCase();
+  const shown = items.filter((item) => (activeSource === "all" || item.kind === activeSource)
+    && matchesQuery(item, needle, canSeeAll));
+  const filtering = activeSource !== "all" || needle !== "";
 
-  /* 勾選：只認畫面上看得到的；換來源或重抓後消失的自動取消勾選 */
-  const selection = useRowSelection(shown.map((item) => item.key));
-  const selectedItems = shown.filter((item) => selection.isSelected(item.key));
+  /* 分頁：篩選或搜尋一改就回第一頁；還原或刪掉最後一頁的最後幾筆時退回最後一頁 */
+  const totalPages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages - 1);
+  const paged = shown.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
+
+  function changeSource(value) {
+    setSource(value);
+    setPage(0);
+  }
+
+  function changeQuery(value) {
+    setQuery(value);
+    setPage(0);
+  }
+
+  function clearFilters() {
+    setSource("all");
+    setQuery("");
+    setPage(0);
+  }
+
+  /* 勾選：只認畫面上看得到的（這一頁）；換來源、搜尋、換頁或重抓後消失的自動取消勾選 */
+  const selection = useRowSelection(paged.map((item) => item.key));
+  const selectedItems = paged.filter((item) => selection.isSelected(item.key));
   const [batchProgress, setBatchProgress] = useState(null); // { action, done, total }
   /* 單筆還原／永久刪除進行中的列（key）：那一列的按鈕先停用 */
   const [pendingKeys, setPendingKeys] = useState(() => new Set());
@@ -459,7 +498,7 @@ export default function RecycleBinPage() {
   const table = useTable({
     features: baseFeatures,
     columns: canSeeAll ? adminColumns : userColumns,
-    data: shown,
+    data: paged,
     getRowId: (item) => item.key,
     meta: {
       now,
@@ -489,39 +528,53 @@ export default function RecycleBinPage() {
 
   return (
     <div className={styles.page}>
-      <PageHeader title={t("RecycleBinPage.title")} />
+      {/* 保留天數寫在標題下：有東西時也看得到（剩餘天數的 title 只有滑鼠看得到） */}
+      <PageHeader
+        title={t("RecycleBinPage.title")}
+        subtitle={t("RecycleBinPage.subtitle", { days: retentionDays })}
+      />
 
-      {/* 平常是來源篩選；勾選後原地換成批量還原／永久刪除（同一個高度，表格不會跳） */}
-      <DataToolbar
-        selecting={selectedItems.length > 0}
-        batch={(
-          <BatchBar
-            countLabel={t("RecycleBinPage.selectedCount", { count: selectedItems.length })}
-            onClear={selection.clear}
-            progress={batchProgress && {
-              text: t(batchProgress.action === "restore" ? "RecycleBinPage.batchRestoring" : "RecycleBinPage.batchPurging", batchProgress),
-              done: batchProgress.done,
-              total: batchProgress.total,
-            }}
-          >
-            <BatchAction icon="restore_from_trash" label={t("RecycleBinPage.restore")} onClick={() => runBatchAction("restore")} />
-            <BatchDivider />
-            <BatchAction icon="delete_forever" label={t("RecycleBinPage.purge")} danger onClick={() => runBatchAction("purge")} />
-          </BatchBar>
-        )}
-      >
-        <label className={styles.sourceFilter}>
-          <span>{t("RecycleBinPage.sourceLabel")}</span>
-          <select value={activeSource} onChange={(event) => setSource(event.target.value)}>
-            <option value="all">{t("RecycleBinPage.sourceOption", { label: t("RecycleBinPage.sourceAll"), count: items.length })}</option>
-            {sourceOptions.map((kind) => (
-              <option key={kind} value={kind}>
-                {t("RecycleBinPage.sourceOption", { label: kindLabel(t, kind), count: counts.get(kind) })}
-              </option>
-            ))}
-          </select>
-        </label>
-      </DataToolbar>
+      {/* 平常是來源篩選＋搜尋；勾選後原地換成批量還原／永久刪除（同一個高度，表格不會跳）。
+          回收桶是空的就不出現（沒有東西可篩） */}
+      {items.length > 0 && (
+        <DataToolbar
+          selecting={selectedItems.length > 0}
+          batch={(
+            <BatchBar
+              countLabel={t("RecycleBinPage.selectedCount", { count: selectedItems.length })}
+              onClear={selection.clear}
+              progress={batchProgress && {
+                text: t(batchProgress.action === "restore" ? "RecycleBinPage.batchRestoring" : "RecycleBinPage.batchPurging", batchProgress),
+                done: batchProgress.done,
+                total: batchProgress.total,
+              }}
+            >
+              <BatchAction icon="restore_from_trash" label={t("RecycleBinPage.restore")} onClick={() => runBatchAction("restore")} />
+              <BatchDivider />
+              <BatchAction icon="delete_forever" label={t("RecycleBinPage.purge")} danger onClick={() => runBatchAction("purge")} />
+            </BatchBar>
+          )}
+        >
+          {sourceOptions.length > 1 && (
+            <label className={styles.sourceFilter}>
+              <span>{t("RecycleBinPage.sourceLabel")}</span>
+              <select value={activeSource} onChange={(event) => changeSource(event.target.value)}>
+                <option value="all">{t("RecycleBinPage.sourceOption", { label: t("RecycleBinPage.sourceAll"), count: items.length })}</option>
+                {sourceOptions.map((kind) => (
+                  <option key={kind} value={kind}>
+                    {t("RecycleBinPage.sourceOption", { label: kindLabel(t, kind), count: counts.get(kind) })}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <ToolbarSearch
+            value={query}
+            onChange={changeQuery}
+            placeholder={t(canSeeAll ? "RecycleBinPage.searchPlaceholderAdmin" : "RecycleBinPage.searchPlaceholder")}
+          />
+        </DataToolbar>
+      )}
 
       <div className={styles.content}>
         {view.loading ? (
@@ -529,21 +582,39 @@ export default function RecycleBinPage() {
         ) : view.error ? (
           <ErrorState onRetry={view.retry} />
         ) : items.length === 0 ? (
+          /* 保留多久已經寫在標題下，這裡只說是空的 */
+          <EmptyState icon="delete_outline" title={t("RecycleBinPage.emptyTitle")} />
+        ) : shown.length === 0 ? (
           <EmptyState
-            icon="delete_outline"
-            title={t("RecycleBinPage.emptyTitle")}
-            description={t("RecycleBinPage.emptyDescription", { days: retentionDays })}
+            icon="search_off"
+            title={t("RecycleBinPage.noMatch")}
+            action={filtering && (
+              <button type="button" className={styles.clearBtn} onClick={clearFilters}>
+                <MIcon name="search_off" size={16} />
+                {t("EmptyState.clearFilters", { ns: "common" })}
+              </button>
+            )}
           />
         ) : (
-          <div ref={fit.ref} className={styles.tableWrap}>
-            <DataTable
-              table={table}
-              fit={fit}
-              className={styles.table}
-              rowClassName={rowClassName}
-              rowProps={rowProps}
-            />
-          </div>
+          <>
+            <div ref={fit.ref} className={styles.tableWrap}>
+              <DataTable
+                table={table}
+                fit={fit}
+                className={styles.table}
+                rowClassName={rowClassName}
+                rowProps={rowProps}
+              />
+            </div>
+            {totalPages > 1 && (
+              <Pagination
+                page={currentPage}
+                totalPages={totalPages}
+                info={t("RecycleBinPage.paginationInfo", { count: shown.length })}
+                onChange={setPage}
+              />
+            )}
+          </>
         )}
       </div>
     </div>

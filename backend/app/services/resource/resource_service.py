@@ -2171,6 +2171,7 @@ def batch_action(
     results: list[BatchActionResultItem] = []
 
     for vmid in vmids:
+        trashed = False
         try:
             if action == "delete":
                 # 和單機刪除同一個入口：平台上登記的機器移到資源回收桶
@@ -2178,9 +2179,10 @@ def batch_action(
                 created = deletion_service.request_deletion(
                     session=session, user=user, vmid=vmid
                 )
+                trashed = bool(created.trashed)
                 message = (
                     f"Resource {vmid} moved to recycle bin"
-                    if created.trashed
+                    if trashed
                     else f"Resource {vmid} deletion queued"
                 )
 
@@ -2197,7 +2199,9 @@ def batch_action(
                 message = f"Resource {vmid} {action} succeeded"
 
             results.append(
-                BatchActionResultItem(vmid=vmid, success=True, message=message)
+                BatchActionResultItem(
+                    vmid=vmid, success=True, message=message, trashed=trashed
+                )
             )
         except PermissionDeniedError:
             results.append(

@@ -382,7 +382,6 @@
   "ResourceRow.confirmDeleteDescNoVmid": "「{{name}}」會移到資源回收桶，30 天後自動永久刪除。機器會關機並保留在 PVE 上；配額、磁碟與 IP 要到永久刪除才會釋放。",
   "ResourceRow.confirmDeleteLabel": "刪除",
   "ResourceRow.controlFailed": "操作失敗，請稍後再試",
-  "ResourceRow.movedToRecycleBin": "已將「{{name}}」移到資源回收桶",
   "ResourceRow.deleteQueued": "已排入刪除佇列，可在「背景任務」頁追蹤或取消",
   "ResourceRow.deleteFailed": "刪除失敗，請稍後再試",
   "ResourceRow.rebuild": "重建",
@@ -1205,6 +1204,7 @@
   "BackupsTab.deleteConfirmTitle": "刪除這份備份？",
   "BackupsTab.deleteConfirmDesc": "備份會移到資源回收桶，30 天後自動永久刪除。在那之前備份檔仍留在 PVE 上，也仍算在這台機器的備份數量上限內。",
   "BackupsTab.backupDeleted": "備份已移到資源回收桶",
+  "BackupsTab.backupToastName": "{{time}} 的備份",
   "SnapshotsTab.operationFailed": "操作失敗",
   "SnapshotsTab.snapshotCreating": "快照建立中",
   "SnapshotsTab.noInitSnapshotHint": "尚未建立初始快照，無法一鍵重置",
@@ -1472,6 +1472,11 @@
   "EnvironmentGroupRows.toggleAria": "展開或收合 {{name}}",
   "EnvironmentGroupRows.groupPowerTitle": "整組電源",
   "RecycleBinPage.title": "資源回收桶",
+  "RecycleBinPage.subtitle": "刪除的項目會在這裡保留 {{days}} 天，期間可以還原，之後自動永久刪除。",
+  "RecycleBinPage.searchPlaceholder": "搜尋名稱",
+  "RecycleBinPage.searchPlaceholderAdmin": "搜尋名稱或刪除者",
+  "RecycleBinPage.noMatch": "沒有符合的項目",
+  "RecycleBinPage.paginationInfo": "共 {{count}} 筆",
   "RecycleBinPage.sourceLabel": "來源",
   "RecycleBinPage.sourceAll": "全部",
   "RecycleBinPage.sourceOption": "{{label}}（{{count}}）",
@@ -1521,6 +1526,5 @@
   "RecycleBinPage.batchPurgedToast": "已永久刪除 {{count}} 筆",
   "RecycleBinPage.batchRestorePartialToast": "還原成功 {{succeeded}} 筆、失敗 {{failed}} 筆：{{reason}}",
   "RecycleBinPage.batchPurgePartialToast": "永久刪除成功 {{succeeded}} 筆、失敗 {{failed}} 筆：{{reason}}",
-  "RecycleBinPage.emptyTitle": "資源回收桶是空的",
-  "RecycleBinPage.emptyDescription": "刪除的項目會在這裡保留 {{days}} 天，之後自動永久刪除。"
+  "RecycleBinPage.emptyTitle": "資源回收桶是空的"
 }

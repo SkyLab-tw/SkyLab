@@ -19,6 +19,7 @@ import { useQueryView } from "../../../hooks/useQueryLoadState";
 import SharedEmptyState from "../../../components/EmptyState/EmptyState";
 import ErrorState from "../../../components/ErrorState/ErrorState";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import { ResourcesService } from "../../../services/resources";
 import { resourceKeys, useAllResourcesQuery, useResourceCacheUpdater } from "../../../queries/resources";
@@ -678,6 +679,7 @@ const resourceColumns = columnHelper.columns([
 function ResourceRow({ row, resource, onUpdated, onDeleted, selected = false, selecting = false, onToggleSelect = null, onRowClick = null, rowRef = undefined, rowIndex = undefined }) {
   const { t } = useTranslation("resource");
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const navigate = useNavigate();
   const actionLabel = useActionLabel();
   const confirm = useConfirm();
@@ -725,7 +727,8 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, selected = false, se
     try {
       /* trashed：移到資源回收桶；false 是 PVE 上有、平台沒登記的機器或孤兒紀錄，照舊直接刪除 */
       const result = await ResourcesService.delete(resource.vmid);
-      toast.success(t(result?.trashed ? "ResourceMgmtPage.movedToRecycleBin" : "ResourceMgmtPage.deleteRequestSent", { name: resource.name }));
+      if (result?.trashed) trashedToast({ items: [{ kind: "resource", id: resource.vmid }], name: resource.name });
+      else toast.success(t("ResourceMgmtPage.deleteRequestSent", { name: resource.name }));
       onDeleted(resource.vmid);
     } catch (err) {
       toast.error(err?.message ?? t("ResourceMgmtPage.deleteFailed"));

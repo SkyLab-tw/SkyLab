@@ -19,6 +19,7 @@ import OctoAvatar from "../../../components/OctoPet/OctoAvatar";
 import SegmentedControl from "../../../components/SegmentedControl/SegmentedControl";
 import StatusBadge from "../../../components/StatusBadge/StatusBadge";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { useUnsavedChanges, useUnsavedChangesGuard } from "../../../contexts/UnsavedChangesContext";
 import { LayoutContext } from "../../../layout/layoutContext";
@@ -4680,6 +4681,7 @@ const NO_VISITED_TABS = new Set();
 function TeacherWorkspacePanel({ classId, members, weeks = [], machineNodes = [] }) {
   const { t } = useTranslation("teaching");
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const confirm = useConfirm();
   const { confirmLeave } = useUnsavedChanges();
   const navigate = useNavigate();
@@ -4932,7 +4934,7 @@ function TeacherWorkspacePanel({ classId, members, weeks = [], machineNodes = []
       await AiJudgeService.deleteSession(classId, entry.id);
       return { ...entry, status: "deleted" };
     });
-    if (deleted) toast.success(t("AiJudgePanel.checkDeleted", { title: item.title }));
+    if (deleted) trashedToast({ items: [{ kind: "judge_session", id: item.id }], name: item.title });
   }
 
   function toggleSessionMenu(event, sessionId) {

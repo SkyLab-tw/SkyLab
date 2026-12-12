@@ -102,7 +102,7 @@ describe("ResourcesPage delete", () => {
       danger: true,
     }));
     expect(mocks.remove).toHaveBeenCalledWith(132);
-    expect(mocks.toast.success).toHaveBeenCalledWith("ResourceRow.movedToRecycleBin");
+    expect(mocks.toast.success).toHaveBeenCalledWith("TrashToast.moved", expect.objectContaining({ action: expect.objectContaining({ label: "TrashToast.undo" }) }));
     expect(rowOf("web-lab-01")).toBeUndefined();
   });
 

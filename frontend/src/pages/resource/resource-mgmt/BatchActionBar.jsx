@@ -5,6 +5,7 @@ import PowerMenu from "../../../components/PowerMenu/PowerMenu";
 import BatchBar, { BatchAction, BatchDivider } from "../../../components/DataToolbar/BatchBar";
 import useDialogPresence from "../../../hooks/useDialogPresence";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { ResourcesService } from "../../../services/resources";
 import { joinList } from "../../../utils/joinList";
@@ -38,6 +39,7 @@ function useActions() {
 export default function BatchActionBar({ selected, onDone, onClear }) {
   const { t } = useTranslation("resource");
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const confirm = useConfirm();
   const actions = useActions();
   const [progress, setProgress] = useState(null); // { label, done, total }
@@ -102,8 +104,11 @@ export default function BatchActionBar({ selected, onDone, onClear }) {
         onProgress: ({ done, total }) => setProgress((prev) => prev && { ...prev, done, total }),
       });
       if (res.failed === 0 && action === "delete") {
-        /* 刪除不是「送出」：登記在平台上的機器已經移到資源回收桶（批量回應不分哪台進了回收桶） */
-        toast.success(t("ResourceMgmtPage.batchDeletedToast", { count: res.succeeded }));
+        /* 登記在平台上的機器移到資源回收桶（提示上可以復原）；平台沒登記的直接排進刪除佇列 */
+        const trashed = (res.results ?? []).filter((item) => item.success && item.trashed);
+        if (trashed.length) trashedToast({ items: trashed.map((item) => ({ kind: "resource", id: item.vmid })) });
+        const queued = res.succeeded - trashed.length;
+        if (queued > 0) toast.success(t("ResourceMgmtPage.batchSuccessToast", { count: queued, label }));
       } else if (res.failed === 0) {
         toast.success(skipped > 0
           ? t("ResourceMgmtPage.batchSuccessSkippedToast", { count: res.succeeded, label, skipped })

@@ -419,6 +419,21 @@ The look comes from `Modal`'s compact card: a 400px frosted-glass card with `$sp
 - Body: `$font-size-14` in the secondary colour with `overflow-wrap: anywhere` (long unbroken strings such as hostnames are often inserted)
 - Enter / exit: backdrop fadeIn 0.15s, card slideUp 0.18s, Esc closes
 
+#### Toast after moving to the recycle bin
+
+When deleting means "move to the recycle bin", report success **with the shared `useTrashedToast()`** (`hooks/useTrashedToast`); do not write `toast.success("Moved to the recycle bin")` page by page:
+
+```jsx
+const trashedToast = useTrashedToast();
+trashedToast({ items: [{ kind: "template", id: template.id }], name: template.name });
+// batch: pass every item that went to the recycle bin and no name; the toast says "Moved N items to the recycle bin"
+```
+
+- The text is always "Moved “name” to the recycle bin", with an "Undo" button next to it; the toast stays 8 seconds (hovering pauses the countdown)
+- "Undo" restores straight from the recycle bin (one item at a time); on success every query is invalidated so the item reappears in its list. Screens that keep their own copy of the data (editors, dialogs) pass `onRestored` to reload it
+- `kind` / `id` match the recycle bin API; when the backend's delete response has no recycle bin id (backups return `trash_id`), have the backend return it first
+- Deletes that skip the recycle bin (machines not registered on the platform, snapshots) keep the plain toast with no "Undo"
+
 ### Buttons
 
 Buttons always use the button mixin family (six variants) from `_mixins.scss`; **do not copy the whole set of styles into a page**:
@@ -725,6 +740,7 @@ const selected = shown.filter((r) => selection.isSelected(r.id));
 - **Only visible rows can be ticked**: `useRowSelection` only knows the ids you pass in; rows that disappear after a filter change, a page change or a refresh are unticked automatically, so nobody switches back later and finds a hidden row still ticked and acted on
 - **Actions**: send them only to the rows they apply to (disable only goes to enabled accounts…); if none apply, disable the button and use `title` to say how many will be skipped. While sending, `progress` turns the bar into "…ing 3 / 10"; afterwards refresh silently, untick the rows that succeeded and **keep the failed ones ticked** (`selection.replace`) so they can be retried straight away
 - **Irreversible actions** (delete, remove, archive, reject) use `danger`, sit at the far right after a `BatchDivider`, and confirm first with the names listed (up to 5, then "and N more")
+- **When narrow** (batch bar at 480px or less, judged by container width) the actions move together to the next line, right-aligned, and `BatchDivider` is hidden, so one button never stays on the first line while another drops below
 - **Batch review (approve / reject)** uses the shared `components/BatchReviewDialog`: it lists the items about to be processed (up to 5) plus one shared review note (optional, saved on every item). `tone="reject"` shows the red warning icon and a danger button; `tone="approve"` shows the primary-colour icon and a primary button. Approve sits with the normal actions, reject goes after a `BatchDivider`. When approving takes up resources (request review: the backend picks a node and reserves capacity), pass `concurrency: 1` to `runBatch` so requests go one at a time; the failed ones stay ticked and the reason goes into the toast
 - When there is no batch API on the backend, use `utils/runBatch` to call the single-item API one by one (4 at a time by default; one failure doesn't stop the rest)
 - Ticked rows: a table `<tr>` gets `@include table-row-selected;` (tints each cell as a table; as a card the tint sits on top of the card's own background, so the card never turns see-through); list rows that are cards themselves use `@include row-selected(var(--color-surface));`

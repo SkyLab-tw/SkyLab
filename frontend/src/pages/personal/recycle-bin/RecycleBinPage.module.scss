@@ -32,6 +32,11 @@
   }
 }
 
+/* 搜尋或篩選沒有結果時的「清除篩選」 */
+.clearBtn {
+  @include btn-secondary;
+}
+
 .content {
   flex: 1;
   @include flex-column;

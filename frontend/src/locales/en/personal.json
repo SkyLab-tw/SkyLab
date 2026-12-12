@@ -386,7 +386,6 @@
   "ResourceRow.confirmDeleteDescNoVmid": "\"{{name}}\" will move to the Recycle Bin and be deleted permanently after 30 days. The machine is shut down and kept on PVE; its quota, disks and IP address are released only when it is deleted permanently.",
   "ResourceRow.confirmDeleteLabel": "Delete",
   "ResourceRow.controlFailed": "The operation failed. Please try again later",
-  "ResourceRow.movedToRecycleBin": "Moved \"{{name}}\" to the Recycle Bin",
   "ResourceRow.deleteQueued": "Queued for deletion. Track or cancel it under \"Background Jobs\"",
   "ResourceRow.deleteFailed": "Deletion failed. Please try again later",
   "ResourceRow.rebuild": "Rebuild",
@@ -1231,6 +1230,7 @@
   "BackupsTab.deleteConfirmTitle": "Delete this backup?",
   "BackupsTab.deleteConfirmDesc": "The backup will move to the Recycle Bin and be deleted permanently after 30 days. Until then, the backup file stays on PVE and still counts toward this machine's backup limit.",
   "BackupsTab.backupDeleted": "Backup moved to the Recycle Bin",
+  "BackupsTab.backupToastName": "Backup from {{time}}",
   "SnapshotsTab.operationFailed": "Operation failed",
   "SnapshotsTab.snapshotCreating": "Creating snapshot",
   "SnapshotsTab.noInitSnapshotHint": "No initial snapshot has been created yet; one-click reset is unavailable",
@@ -1501,6 +1501,12 @@
   "EnvironmentGroupRows.toggleAria": "Expand or collapse {{name}}",
   "EnvironmentGroupRows.groupPowerTitle": "Group power",
   "RecycleBinPage.title": "Recycle Bin",
+  "RecycleBinPage.subtitle": "Deleted items stay here for {{days}} days and can be restored until then; after that they are deleted permanently.",
+  "RecycleBinPage.searchPlaceholder": "Search by name",
+  "RecycleBinPage.searchPlaceholderAdmin": "Search by name or deleted by",
+  "RecycleBinPage.noMatch": "No matching items",
+  "RecycleBinPage.paginationInfo_one": "{{count}} item",
+  "RecycleBinPage.paginationInfo": "{{count}} items",
   "RecycleBinPage.sourceLabel": "Source",
   "RecycleBinPage.sourceAll": "All",
   "RecycleBinPage.sourceOption": "{{label}} ({{count}})",
@@ -1555,6 +1561,5 @@
   "RecycleBinPage.batchPurgedToast": "Permanently deleted {{count}} items",
   "RecycleBinPage.batchRestorePartialToast": "Restored {{succeeded}}, failed {{failed}}: {{reason}}",
   "RecycleBinPage.batchPurgePartialToast": "Permanently deleted {{succeeded}}, failed {{failed}}: {{reason}}",
-  "RecycleBinPage.emptyTitle": "The Recycle Bin is empty",
-  "RecycleBinPage.emptyDescription": "Deleted items stay here for {{days}} days, then they are deleted permanently."
+  "RecycleBinPage.emptyTitle": "The Recycle Bin is empty"
 }

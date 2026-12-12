@@ -382,7 +382,6 @@
   "ResourceRow.confirmDeleteDescNoVmid": "「{{name}}」はごみ箱に移動し、30 日後に自動で完全に削除されます。マシンはシャットダウンされて PVE 上に残ります。クォータ、ディスク、IP は完全に削除したときに解放されます。",
   "ResourceRow.confirmDeleteLabel": "削除",
   "ResourceRow.controlFailed": "操作に失敗しました。しばらくしてからもう一度お試しください",
-  "ResourceRow.movedToRecycleBin": "「{{name}}」をごみ箱に移動しました",
   "ResourceRow.deleteQueued": "削除キューに追加しました。「バックグラウンドタスク」ページで追跡または取り消しできます",
   "ResourceRow.deleteFailed": "削除に失敗しました。しばらくしてからもう一度お試しください",
   "ResourceRow.rebuild": "再作成",
@@ -1205,6 +1204,7 @@
   "BackupsTab.deleteConfirmTitle": "このバックアップを削除しますか？",
   "BackupsTab.deleteConfirmDesc": "バックアップはごみ箱に移動し、30 日後に自動で完全に削除されます。それまではバックアップファイルが PVE 上に残り、このマシンのバックアップ数の上限にも含まれます。",
   "BackupsTab.backupDeleted": "バックアップをごみ箱に移動しました",
+  "BackupsTab.backupToastName": "{{time}} のバックアップ",
   "SnapshotsTab.operationFailed": "操作に失敗しました",
   "SnapshotsTab.snapshotCreating": "スナップショット作成中",
   "SnapshotsTab.noInitSnapshotHint": "初期スナップショットが未作成のため、ワンクリックリセットは利用できません",
@@ -1472,6 +1472,11 @@
   "EnvironmentGroupRows.toggleAria": "{{name}} を展開または折りたたむ",
   "EnvironmentGroupRows.groupPowerTitle": "グループ電源",
   "RecycleBinPage.title": "ごみ箱",
+  "RecycleBinPage.subtitle": "削除した項目はここに {{days}} 日間保管され、その間は元に戻せます。期限を過ぎると完全に削除されます。",
+  "RecycleBinPage.searchPlaceholder": "名前で検索",
+  "RecycleBinPage.searchPlaceholderAdmin": "名前または削除した人で検索",
+  "RecycleBinPage.noMatch": "該当する項目はありません",
+  "RecycleBinPage.paginationInfo": "全 {{count}} 件",
   "RecycleBinPage.sourceLabel": "削除元",
   "RecycleBinPage.sourceAll": "すべて",
   "RecycleBinPage.sourceOption": "{{label}}（{{count}}）",
@@ -1521,6 +1526,5 @@
   "RecycleBinPage.batchPurgedToast": "{{count}} 件を完全に削除しました",
   "RecycleBinPage.batchRestorePartialToast": "{{succeeded}} 件を元に戻し、{{failed}} 件は失敗しました：{{reason}}",
   "RecycleBinPage.batchPurgePartialToast": "{{succeeded}} 件を完全に削除し、{{failed}} 件は失敗しました：{{reason}}",
-  "RecycleBinPage.emptyTitle": "ごみ箱は空です",
-  "RecycleBinPage.emptyDescription": "削除した項目はここに {{days}} 日間保存され、その後自動で完全に削除されます。"
+  "RecycleBinPage.emptyTitle": "ごみ箱は空です"
 }

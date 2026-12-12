@@ -11,6 +11,7 @@ import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { CourseEnvironmentsService } from "../../../services/courseEnvironments";
 import { useCourseEnvironmentCacheUpdater, useCourseEnvironmentsQuery } from "../../../queries/courseEnvironments";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useQueryView } from "../../../hooks/useQueryLoadState";
 import useTableFit from "../../../hooks/useTableFit";
 import EmptyState from "../../../components/EmptyState/EmptyState";
@@ -174,6 +175,7 @@ export default function CourseTemplateManagementPage() {
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("all");
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   /* 教學環境清單走 TanStack Query：首次載不到才提示，背景刷新失敗沿用上一份 */
   const templatesQuery = useCourseEnvironmentsQuery();
   const envCache = useCourseEnvironmentCacheUpdater();
@@ -200,7 +202,7 @@ export default function CourseTemplateManagementPage() {
     try {
       await CourseEnvironmentsService.remove(template.id);
       await envCache.remove(template.id);
-      toast.success(t("CourseTemplateManagementPage.movedToRecycleBin", { name: displayName(template, t) }));
+      trashedToast({ items: [{ kind: "course_environment", id: template.id }], name: displayName(template, t) });
     } catch (reason) {
       toast.error(reason?.message ?? t("CourseTemplateManagementPage.removeFailed"));
     } finally {

@@ -334,6 +334,10 @@ class SnapshotResponse(BaseModel):
 
     message: str
     task_id: str | None = None
+    trash_id: str | None = Field(
+        default=None,
+        description="刪除備份時：這份備份在資源回收桶的項目 id（前端「復原」用）",
+    )
 
 
 class SnapshotCapability(BaseModel):
@@ -476,6 +480,10 @@ class BatchActionResultItem(BaseModel):
     vmid: int
     success: bool
     message: str
+    trashed: bool = Field(
+        default=False,
+        description="批次刪除時：這台移到了資源回收桶（可以還原）；false 是直接刪除的",
+    )
 
 
 class BatchActionResponse(BaseModel):

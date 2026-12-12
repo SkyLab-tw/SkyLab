@@ -16,6 +16,7 @@ import TerminalDialog from "../../personal/resources/TerminalDialog";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { useAuth } from "../../../contexts/AuthContext";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useLoadError, useQueryView } from "../../../hooks/useQueryLoadState";
 import useRouteMessageToast from "../../../hooks/useRouteMessageToast";
 import { ClassroomService } from "../../../services/classroom";
@@ -595,6 +596,7 @@ export function Students({ item, isAdmin, onRefresh }) {
 export function WeeklyContent({ item, onRefresh }) {
   const { t } = useTranslation("teaching");
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const [weeks, setWeeks] = useState(item.weeks);
   const [saving, setSaving] = useState(false);
   const [uploadingWeek, setUploadingWeek] = useState("");
@@ -649,8 +651,8 @@ export function WeeklyContent({ item, onRefresh }) {
     setUploadingWeek(weekId);
     try {
       mergeUploadedFiles(await TeachingClassesService.deleteWeekFile(item.id, weekId, file.id));
-      /* 沒有確認框：檔案移到資源回收桶，提示一下要去哪裡找回 */
-      toast.success(t("ClassWorkspacePage.fileMovedToRecycleBin", { filename: file.filename }));
+      /* 沒有確認框：檔案移到資源回收桶，提示上可以直接復原（復原後重抓班級，檔案回到這一週） */
+      trashedToast({ items: [{ kind: "class_week_file", id: file.id }], name: file.filename });
     }
     catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.removeFileFailed")); }
     finally { setUploadingWeek(""); }

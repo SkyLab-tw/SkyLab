@@ -1273,6 +1273,8 @@ def test_batch_action_delete_control_and_errors(monkeypatch) -> None:
         "Resource 4 deletion queued",
         "not found",
     ]
+    # 前端刪除提示的「復原」只還原真的進了回收桶的那幾台
+    assert [r.trashed for r in out.results] == [True, False, False]
 
     out = resource_service.batch_action(
         session=FakeSession(), vmids=[2], action="start", user=user

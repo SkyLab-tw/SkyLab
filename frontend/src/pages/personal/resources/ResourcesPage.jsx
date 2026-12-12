@@ -29,6 +29,7 @@ import { cancelVmRequest, pendingSignature } from "../../../services/pendingReso
 import { resourceKeys, useMyResourcesQuery, useResourceCacheUpdater } from "../../../queries/resources";
 import { usePendingVmRequestsQuery, useVmRequestCacheUpdater } from "../../../queries/vmRequests";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useQueryView } from "../../../hooks/useQueryLoadState";
 import TerminalDialog from "./TerminalDialog";
 import VncDialog from "./VncDialog";
@@ -388,6 +389,7 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, onRefresh }) {
     && resource.vmid > 0;
   const confirm = useConfirm();
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const [actionLoading, setActionLoading] = useState(null);
   const [deleting, setDeleting]            = useState(false);
   const [menuOpen, setMenuOpen]            = useState(false);
@@ -432,9 +434,8 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, onRefresh }) {
       /* trashed：移到資源回收桶（機器留在 PVE 上、清單上立刻消失，不會有刪除進度）；
          false 是孤兒紀錄清理等舊流程，照舊排進刪除佇列 */
       const result = await ResourcesService.delete(resource.vmid);
-      toast.success(result?.trashed
-        ? t("ResourceRow.movedToRecycleBin", { name: resource.name })
-        : t("ResourceRow.deleteQueued"));
+      if (result?.trashed) trashedToast({ items: [{ kind: "resource", id: resource.vmid }], name: resource.name });
+      else toast.success(t("ResourceRow.deleteQueued"));
       onDeleted(resource.vmid);
     } catch (err) {
       toast.error(err?.message ?? t("ResourceRow.deleteFailed"));
@@ -480,7 +481,8 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, onRefresh }) {
       let trashed = false;
       if (resource.vmid) trashed = Boolean((await ResourcesService.delete(resource.vmid))?.trashed);
       else await cancelVmRequest(resource.request_id);
-      toast.success(t(trashed ? "ResourceRow.movedToRecycleBin" : "ResourceRow.failedDeleted", { name: resource.name }));
+      if (trashed) trashedToast({ items: [{ kind: "resource", id: resource.vmid }], name: resource.name });
+      else toast.success(t("ResourceRow.failedDeleted", { name: resource.name }));
       onRefresh();
     } catch (err) {
       toast.error(err?.message ?? t("ResourceRow.deleteFailed"));

@@ -420,6 +420,21 @@ if (!(await confirm({ title, message, confirmText, danger: true }))) return;
 - 內文：`$font-size-14` 次要色，加 `overflow-wrap: anywhere`（常插入主機名稱等連續長字串）
 - 進出場：遮罩 fadeIn 0.15s、卡片 slideUp 0.18s，Esc 可關閉
 
+#### 移到資源回收桶之後的提示
+
+刪除是「移到資源回收桶」的功能，成功後**一律用共用的 `useTrashedToast()`**（`hooks/useTrashedToast`），不要各頁自己寫 `toast.success("已移到資源回收桶")`：
+
+```jsx
+const trashedToast = useTrashedToast();
+trashedToast({ items: [{ kind: "template", id: template.id }], name: template.name });
+// 批量：items 放所有成功移進回收桶的項目，不給 name，提示寫「已將 N 筆移到資源回收桶」
+```
+
+- 文字統一成「已將「名稱」移到資源回收桶」，旁邊一顆「復原」；提示停 8 秒（滑鼠停在上面暫停倒數）
+- 按「復原」直接從回收桶還原（逐筆），成功後全站查詢失效、東西回到原本的清單；畫面自己存了一份資料的（編輯器、對話框）傳 `onRestored` 重抓
+- `kind`／`id` 跟資源回收桶 API 一致；後端刪除回應沒帶回收桶 id 的（例如備份要回 `trash_id`），先讓後端回傳再接
+- 直接刪除、不進回收桶的（平台沒登記的機器、快照）照舊用一般 toast，不放「復原」
+
 ### 按鈕
 
 按鈕一律使用 `_mixins.scss` 的按鈕 mixin 組（六款），**不要在頁面內重抄整組樣式**：
@@ -727,6 +742,7 @@ const selected = shown.filter((r) => selection.isSelected(r.id));
 - **只勾得到看得見的**：`useRowSelection` 只認傳進去的那些 id；換篩選、翻頁、刷新後消失的自動取消勾選，免得切回來才發現它還勾著、被一起操作
 - **動作**：只送給適用的那幾筆（停用只送啟用中的…），全都不適用就停用按鈕，`title` 說明會略過幾筆；送出時 `progress` 讓整條換成「正在…  3 / 10」；做完靜默刷新，成功的取消勾選、**失敗的保留勾選**（`selection.replace`）可以直接再試
 - **回不去的動作**（刪除、移除、封存、拒絕）用 `danger`，放在 `BatchDivider` 後面的最右邊，先確認並列出名稱（最多 5 個，其餘「等 N」）
+- **窄的時候**（批量列 480px 以下，以容器寬度判斷）動作整組換到下一行靠右，`BatchDivider` 隱藏，不會一顆在上一行、一顆掉到下一行
 - **批量審核（核准／拒絕）**用共用的 `components/BatchReviewDialog`：列出這次會處理的項目（最多 5 筆）＋一段共用的審核備註（選填，寫進每一筆）；`tone="reject"` 是紅色警告圖示＋危險鈕，`tone="approve"` 是主色圖示＋主要鈕。核准放一般動作、拒絕放 `BatchDivider` 後面。核准會佔用資源的（申請審核由後端挑節點並預留）`runBatch` 傳 `concurrency: 1` 一筆一筆送，失敗的保留勾選並把原因帶進提示
 - 沒有後端批量 API 時用 `utils/runBatch` 逐筆呼叫單筆 API（預設同時 4 筆，一筆失敗不影響其他筆）
 - 勾選中的列底色：表格的 `<tr>` 用 `@include table-row-selected;`（表格模式疊在每一格上，改成卡片時淡主色疊在整張卡片的底色上，卡片不會變透）；自己就是卡片的清單列用 `@include row-selected(var(--color-surface));`

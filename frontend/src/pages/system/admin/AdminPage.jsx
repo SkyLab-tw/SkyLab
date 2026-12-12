@@ -8,6 +8,7 @@ import LoadingState from "../../../components/LoadingState/LoadingState";
 import SharedEmptyState from "../../../components/EmptyState/EmptyState";
 import { useAuth } from "../../../contexts/AuthContext";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useLoadError, useQueryErrorEffect, useQueryView } from "../../../hooks/useQueryLoadState";
 import useDialogPresence from "../../../hooks/useDialogPresence";
 import usePersistedGroupExpansion from "../../../hooks/usePersistedGroupExpansion";
@@ -473,6 +474,7 @@ export default function AdminPage() {
   const { t } = useTranslation("system");
   const { user: currentUser } = useAuth();
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const confirm = useConfirm();
   const [policySaving, setPolicySaving] = useState(false);
   /* 註冊設定對話框：開著時存的是開啟序號（0＝關），當 key 用——離場動畫還沒播完就再開，
@@ -692,7 +694,7 @@ export default function AdminPage() {
     userCache.invalidate();
     groupCache.invalidate();
     if (res.failed === 0) {
-      toast.success(t("AdminPage.batchDoneToast", { count: res.succeeded, label }));
+      trashedToast({ items: res.results.map((r) => ({ kind: "user", id: r.item.id })) });
     } else {
       const firstError = res.results.find((r) => !r.ok)?.error;
       toast.error(t("AdminPage.batchFailedKeptToast", { label, succeeded: res.succeeded, failed: res.failed })
@@ -758,7 +760,7 @@ export default function AdminPage() {
       await UsersService.delete(user.id);
       await userCache.remove(user.id);
       groupCache.invalidate();
-      toast.success(t("AdminPage.toastDeleted"));
+      trashedToast({ items: [{ kind: "user", id: user.id }], name: userDisplayName(user) });
     } catch (err) {
       toast.error(err?.message ?? t("AdminPage.toastDeleteFailed"));
     }

@@ -355,4 +355,4 @@ def delete_backup(
         user=current_user,
         volid=volid,
     )
-    return SnapshotResponse(message=result["message"])
+    return SnapshotResponse(message=result["message"], trash_id=result.get("trash_id"))
