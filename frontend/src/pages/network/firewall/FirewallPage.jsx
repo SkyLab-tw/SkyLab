@@ -71,6 +71,10 @@ const FIT_PADDING = { top: "104px", bottom: "120px", x: "48px" };
 const FIT_MAX_ZOOM = 1.1;
 /* 右上篩選列與左上工具列之間至少要留的距離 */
 const FILTER_PANEL_GAP = 12;
+/* 畫布（不是視窗）窄到這個寬度以下算窄版：小地圖預設不顯示、操作提示收成一行。
+   1440 寬開著 AI 助手時畫布約 567px，仍算桌機版。
+   SCSS 的 @container firewall-canvas (max-width: 520px) 是同一個門檻，要一起改 */
+const NARROW_CANVAS = 520;
 
 /* 分組模式的群組框、框內機器、網際網路節點位置：自動排好的版面只是預設，
    使用者拖過的位置存在瀏覽器本機（後端只存不分組時的單機位置，分組框是純前端的檢視） */
@@ -134,7 +138,15 @@ export default function FirewallPage() {
   const [indexingBusy, setIndexingBusy] = useState(false);
   /* 預設開啟：標籤本身就是「這條線在開什麼」的答案，不該要使用者自己去翻開 */
   const [showLabels,   setShowLabels]   = useState(true);
-  const [showMiniMap,  setShowMiniMap]  = useState(true);
+  /* 小地圖：null＝照預設（桌機顯示、窄版不顯示，窄畫布上它會蓋住圖例）；
+     使用者按過工具列的開關後記住那個選擇，之後畫布變寬變窄都不蓋回去 */
+  const [miniMapPref, setMiniMapPref] = useState(null);
+  const [narrow, setNarrow] = useState(false);
+  const showMiniMap = miniMapPref ?? !narrow;
+  /* 窄版的操作提示收成一行，點一下展開全文 */
+  const [hintOpen, setHintOpen] = useState(false);
+  /* 工具列放不下時會折成兩三行：篩選列排在它下方時要跟著實際高度往下讓 */
+  const [toolbarHeight, setToolbarHeight] = useState(0);
   /* 篩選列放不放得進右上角要看實際寬度：工具列與篩選列的字串長度隨語言變（英文工具列比中文寬近 200px），
      固定的 container query 門檻在 1440 寬的英文畫面會讓搜尋框蓋住 Mini Map／Exposed only */
   const [flowWrapEl, setFlowWrapEl] = useState(null);
@@ -146,16 +158,23 @@ export default function FirewallPage() {
   const [showInternet, setShowInternet] = useState(false);
   const [connecting,   setConnecting]   = useState(false);
   useEffect(() => {
-    if (!flowWrapEl || !toolbarEl || !filterBarEl || typeof ResizeObserver === "undefined") return undefined;
+    if (!flowWrapEl || typeof ResizeObserver === "undefined") return undefined;
     const check = () => {
+      /* 量不到寬度（還沒排版）時不當成窄版 */
+      const canvasWidth = flowWrapEl.clientWidth;
+      setNarrow(canvasWidth > 0 && canvasWidth <= NARROW_CANVAS);
+      if (!toolbarEl) return;
+      const toolbar = toolbarEl.getBoundingClientRect();
+      setToolbarHeight(Math.round(toolbar.height));
+      if (!filterBarEl) return;
       const wrap = flowWrapEl.getBoundingClientRect();
       /* 工具列右緣＋間距＋篩選列寬＋右側留白（react-flow panel 的 15px 外距）超過畫布寬就排到工具列下方 */
-      const needed = toolbarEl.getBoundingClientRect().right - wrap.left + FILTER_PANEL_GAP + filterBarEl.getBoundingClientRect().width + 15;
+      const needed = toolbar.right - wrap.left + FILTER_PANEL_GAP + filterBarEl.getBoundingClientRect().width + 15;
       setFilterCramped(needed > wrap.width);
     };
     check();
     const observer = new ResizeObserver(check);
-    [flowWrapEl, toolbarEl, filterBarEl].forEach((el) => observer.observe(el));
+    [flowWrapEl, toolbarEl, filterBarEl].filter(Boolean).forEach((el) => observer.observe(el));
     return () => observer.disconnect();
   }, [flowWrapEl, toolbarEl, filterBarEl]);
   const connDialog    = useDialogPresence(showDialog);
@@ -582,6 +601,9 @@ export default function FirewallPage() {
             ref={setFlowWrapEl}
             className={`${styles.flowWrap} ${connecting || guideActive ? styles.connecting : ""}`}
             data-guide="firewall-map"
+            /* 小地圖在畫布右下角時，左下的圖例與提示要讓出那一塊（見 .bottomStack） */
+            data-minimap={showMiniMap && !narrow && nodes.length > 0 ? "corner" : undefined}
+            style={toolbarHeight > 0 ? { "--firewall-toolbar-h": `${toolbarHeight}px` } : undefined}
           >
             {guideActive && nodes.length === 0 && (
               <div className={styles.guideTopologyDemo} aria-label={t("FirewallPage.guideDemoAriaLabel")}>
@@ -622,7 +644,8 @@ export default function FirewallPage() {
             >
               <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
               <Controls />
-              {showMiniMap && nodes.length > 0 && <MiniMap zoomable pannable />}
+              {/* 桌機：小地圖在右下角。窄版手動打開時改排在圖例上方（見左下的 bottomStack） */}
+              {showMiniMap && !narrow && nodes.length > 0 && <MiniMap zoomable pannable />}
 
 
               <Panel position="top-left">
@@ -666,7 +689,8 @@ export default function FirewallPage() {
                     <button
                       type="button"
                       className={`${styles.toolbarBtn} ${showMiniMap ? styles.toolbarBtnActive : ""}`}
-                      onClick={() => setShowMiniMap((v) => !v)}
+                      aria-pressed={showMiniMap}
+                      onClick={() => setMiniMapPref(!showMiniMap)}
                     >
                       <MIcon name={showMiniMap ? "map" : "location_off"} size={16} />
                       {t("FirewallPage.miniMap")}
@@ -722,6 +746,10 @@ export default function FirewallPage() {
 
               <Panel position="bottom-left" style={{ marginLeft: 60 }}>
                 <div className={styles.bottomStack}>
+                  {/* 窄版手動打開的小地圖：排在圖例上方，跟圖例、提示同一疊，不互相遮住 */}
+                  {showMiniMap && narrow && nodes.length > 0 && (
+                    <MiniMap zoomable pannable className={styles.miniMapInline} />
+                  )}
                   {/* 有機器被篩掉時講出台數，不然會以為機器不見了 */}
                   {filtersActive && viewSummary.visible > 0 && viewSummary.visible < viewSummary.total && (
                     <div className={styles.canvasNote}>
@@ -754,9 +782,22 @@ export default function FirewallPage() {
                       {t("FirewallPage.legendInternal")}
                     </span>
                   </div>
-                  <p className={styles.hint}>
-                    {t("FirewallPage.hint")}
-                  </p>
+                  {narrow ? (
+                    /* 窄版：提示收成一行、寫不下的截掉，點一下展開全文，再點收起 */
+                    <button
+                      type="button"
+                      className={`${styles.hint} ${styles.hintToggle} ${hintOpen ? styles.hintOpen : ""}`}
+                      aria-expanded={hintOpen}
+                      onClick={() => setHintOpen((open) => !open)}
+                    >
+                      <span className={styles.hintText}>{t("FirewallPage.hint")}</span>
+                      <MIcon name="expand_more" size={16} />
+                    </button>
+                  ) : (
+                    <p className={styles.hint}>
+                      {t("FirewallPage.hint")}
+                    </p>
+                  )}
                 </div>
               </Panel>
             </ReactFlow>
