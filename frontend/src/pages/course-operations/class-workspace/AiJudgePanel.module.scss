@@ -973,7 +973,7 @@ strong.reviewStatValue { font-size: $font-size-14; }
 .methodInfoPopover {
   @include popover-glass;
   position: fixed;
-  z-index: 150; // 同 ActionMenu：高於 sticky header(100)，低於 Dialog / Modal(200+)
+  z-index: 150; // 同 ActionMenu：高於 sticky header(100)，低於 Dialog / Modal(300)；從對話框裡打開時 useAnchoredMenu 會疊到對話框之上
   box-sizing: border-box;
   padding: $spacing-8 12px;
   border-radius: $radius-8;

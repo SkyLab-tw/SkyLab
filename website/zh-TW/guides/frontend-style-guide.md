@@ -857,7 +857,7 @@ function closeMenu() {
 | 基礎卡片 | 1 | 一般卡片 |
 | 卡片 hover / 選單 | 50 | 容器內的 Dropdown 選單 |
 | 側邊欄／Sticky Header | 100 | 側邊欄與頁面頂部的列 |
-| Portal 浮層 | 150 | portal 到 body 的 Dropdown（如 `components/PowerMenu`）；AI 助手的章魚 FAB 與提示泡泡也在這層 |
+| Portal 浮層 | 150 | portal 到 body 的 Dropdown（如 `components/PowerMenu`）；AI 助手的章魚 FAB 與提示泡泡也在這層。用 `useAnchoredMenu` 的選單從對話框、AI 助手這類較高的浮層裡打開時，會自動疊到那一層之上（不然被畫在對話框後面、點不到），頁面不用自己調 |
 | Dialog / Modal | 300 | 全頁覆蓋 Dialog |
 | AI 助手 | 2000（`$z-ai-assistant`） | 高於一般對話框，對話框開著時仍可使用 |
 | 畫面型對話框 | 2100（`$z-screen-dialog`） | `Modal layer="screen"`（VNC、終端機、課堂觀看）：AI 讀不到的內容直接蓋過助手 |

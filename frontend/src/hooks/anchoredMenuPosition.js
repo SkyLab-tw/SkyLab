@@ -84,3 +84,17 @@ export function computeSidePosition(rect, edgeRight, menuHeight, viewport, menuW
 export function isAnchorOffscreen(rect, viewport) {
   return rect.bottom < 0 || rect.top > viewport.height;
 }
+
+/**
+ * 錨點所在的浮層有多高：往上找祖先裡最大的數字 z-index（對話框遮罩 300、AI 助手 2000、畫面型對話框 2100…）。
+ * 都沒有（錨點在一般頁面內容裡）回 null。
+ * portal 到 body 的選單自己是 z-index 150：從對話框裡打開時要疊到這個值之上，不然會被畫在對話框後面、點不到。
+ */
+export function anchorLayer(anchor) {
+  let layer = null;
+  for (let el = anchor; el && el !== document.body && el.nodeType === 1; el = el.parentElement) {
+    const z = Number.parseInt(getComputedStyle(el).zIndex, 10);
+    if (Number.isFinite(z) && (layer === null || z > layer)) layer = z;
+  }
+  return layer;
+}

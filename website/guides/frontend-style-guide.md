@@ -855,7 +855,7 @@ If a component has special dark-mode needs, scope the override under `body.dark`
 | Base card | 1 | Regular cards |
 | Card hover / menus | 50 | Dropdown menus inside a container |
 | Sidebar / sticky header | 100 | Sidebar and page-top bars |
-| Portalled floating layers | 150 | Dropdowns portalled to body (such as `components/PowerMenu`); the AI assistant's octopus FAB and its page hint sit here too |
+| Portalled floating layers | 150 | Dropdowns portalled to body (such as `components/PowerMenu`); the AI assistant's octopus FAB and its page hint sit here too. A menu built on `useAnchoredMenu` that opens from inside a higher layer (a dialog, the AI assistant) is lifted above that layer automatically (otherwise it is drawn behind the dialog and cannot be tapped); pages need not adjust it |
 | Dialog / Modal | 300 | Full-page overlay dialogs |
 | AI assistant | 2000 (`$z-ai-assistant`) | Stays above regular dialogs so it remains usable while one is open |
 | Screen dialogs | 2100 (`$z-screen-dialog`) | `Modal layer="screen"` (VNC, terminal, classroom watch): content the AI cannot read covers the assistant |
