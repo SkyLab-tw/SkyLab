@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useTranslation } from "react-i18next";
+import { Trans, useTranslation } from "react-i18next";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
 import styles from "./RecycleBinPage.module.scss";
 import PageHeader from "../../../components/PageHeader/PageHeader";
@@ -127,19 +127,32 @@ function KindBadge({ kind }) {
   return <StatusBadge tone="muted">{kindLabel(t, kind)}</StatusBadge>;
 }
 
-/* 名稱＋補充說明（VMID、所屬範本…）；窄版收起的來源與刪除者畫在底下 */
+/* 信箱在 @ 後面給一個換行點（<wbr>）：窄欄放不下時整段「帳號@」留在上一行、網域換到下一行，
+   不會從帳號中間隨便折開；<wbr> 不是字元，複製出來的信箱不受影響 */
+function BreakAtSign({ text }) {
+  const at = text.indexOf("@");
+  if (at < 0) return text;
+  return <>{text.slice(0, at + 1)}<wbr />{text.slice(at + 1)}</>;
+}
+
+/* 名稱＋補充說明（VMID、所屬範本…）；窄版收起的來源與刪除者畫在底下。
+   來源收進來時徽章跟補充說明排同一行（[備份] 專題-後端API），放不下時說明換到徽章下一行 */
 function NameCell({ item }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
   return (
     <>
-      <div className={styles.name}>{item.name}</div>
-      {item.detail && <div className={styles.subLine}>{item.detail}</div>}
-      {fit.isFolded("kind") && (
-        <div className={styles.foldedBadge}><KindBadge kind={item.kind} /></div>
-      )}
+      <div className={styles.name}><BreakAtSign text={item.name} /></div>
+      {fit.isFolded("kind") ? (
+        <div className={styles.metaRow}>
+          <KindBadge kind={item.kind} />
+          {item.detail && <span className={styles.metaText}>{item.detail}</span>}
+        </div>
+      ) : item.detail && <div className={styles.subLine}>{item.detail}</div>}
       {fit.isFolded("trashed_by") && (
-        <div className={styles.subLine}>{t("RecycleBinPage.foldedTrashedBy", { name: deleterName(item) })}</div>
+        <div className={styles.subLine}>
+          <Trans t={t} i18nKey="RecycleBinPage.foldedTrashedBy" components={{ name: <BreakAtSign text={deleterName(item)} /> }} />
+        </div>
       )}
     </>
   );
@@ -149,14 +162,15 @@ function TrashedByCell({ item }) {
   const name = deleterName(item);
   /* 有名稱時把信箱放進 title：同名的人分得出來 */
   const title = item.trashed_by_name && item.trashed_by_email ? item.trashed_by_email : undefined;
-  return <span className={styles.wrap} title={title}>{name}</span>;
+  return <span className={styles.wrap} title={title}><BreakAtSign text={name} /></span>;
 }
 
 function TrashedAtCell({ value }) {
   return formatDateTime(value);
 }
 
-/* 剩幾天：3 天以內用警示色；完整的到期時間在 title。窄版收起的刪除時間接在底下 */
+/* 剩幾天：3 天以內用警示色；完整的到期時間在 title。窄版收起的刪除時間接在底下；
+   卡片不畫刪除日期：剩餘天數就是這一格要看的，右上角只放它，左邊的名稱才有寬度 */
 function RemainingCell({ item, now }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
@@ -175,7 +189,7 @@ function RemainingCell({ item, now }) {
       >
         {label}
       </span>
-      {fit.isFolded("trashed_at") && (
+      {fit.isFolded("trashed_at") && !fit.cards && (
         <div className={styles.subLine} title={formatDateTime(item.trashed_at)}>
           {t("RecycleBinPage.foldedTrashedAt", { date: formatDate(item.trashed_at) })}
         </div>

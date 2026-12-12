@@ -68,8 +68,21 @@
   overflow-wrap: anywhere;
 }
 
-.foldedBadge {
+/* 來源收進名稱欄：徽章＋補充說明同一行，放不下時說明換到下一行 */
+.metaRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px $spacing-8;
   margin-top: $spacing-4;
+  min-width: 0;
+}
+
+.metaText {
+  min-width: 0;
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
 }
 
 /* ── 剩餘天數：3 天以內用警示色（警示一律紅色） ── */

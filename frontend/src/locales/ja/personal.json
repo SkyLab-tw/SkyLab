@@ -1501,7 +1501,7 @@
   "RecycleBinPage.lessThanADay": "1 日未満",
   "RecycleBinPage.expiresAtTitle": "{{time}} に自動で完全に削除されます",
   "RecycleBinPage.foldedTrashedAt": "削除日 {{date}}",
-  "RecycleBinPage.foldedTrashedBy": "削除した人：{{name}}",
+  "RecycleBinPage.foldedTrashedBy": "削除した人：<name/>",
   "RecycleBinPage.restore": "元に戻す",
   "RecycleBinPage.purge": "完全に削除",
   "RecycleBinPage.restoreAria": "「{{name}}」を元に戻す",

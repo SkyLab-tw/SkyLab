@@ -1501,7 +1501,7 @@
   "RecycleBinPage.lessThanADay": "不到 1 天",
   "RecycleBinPage.expiresAtTitle": "{{time}} 自動永久刪除",
   "RecycleBinPage.foldedTrashedAt": "刪除於 {{date}}",
-  "RecycleBinPage.foldedTrashedBy": "刪除者 {{name}}",
+  "RecycleBinPage.foldedTrashedBy": "刪除者 <name/>",
   "RecycleBinPage.restore": "還原",
   "RecycleBinPage.purge": "永久刪除",
   "RecycleBinPage.restoreAria": "還原「{{name}}」",

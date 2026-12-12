@@ -1532,7 +1532,7 @@
   "RecycleBinPage.lessThanADay": "Less than 1 day",
   "RecycleBinPage.expiresAtTitle": "Deleted permanently at {{time}}",
   "RecycleBinPage.foldedTrashedAt": "Deleted {{date}}",
-  "RecycleBinPage.foldedTrashedBy": "Deleted by {{name}}",
+  "RecycleBinPage.foldedTrashedBy": "Deleted by <name/>",
   "RecycleBinPage.restore": "Restore",
   "RecycleBinPage.purge": "Delete forever",
   "RecycleBinPage.restoreAria": "Restore “{{name}}”",
