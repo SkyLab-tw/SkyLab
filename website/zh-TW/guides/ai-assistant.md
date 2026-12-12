@@ -67,7 +67,7 @@ description: "內建 AI 助手的設計：邊寫邊送出回答的單一對話�
 | 模型契約 | `backend/config/llm-model-profiles.yaml` | 模型名稱一定要有對應的項目 |
 | 助手行為 | `backend/config/system-ai.json` 的 `assistant` 區塊 | `thinking`、`max_rounds`、`timeout`、`temperature`、`top_p`、`max_tokens` |
 
-`assistant.thinking`（預設 `medium`）是助手每次呼叫模型要求的推理強度，會覆寫模型設定檔裡的全模型預設。只有開／關的模型把 `low`、`medium`、`high` 都當成開。
+`assistant.thinking`（預設 `none`）是助手每次呼叫模型要求的推理強度，會覆寫模型設定檔裡的全模型預設。只有開／關的模型把 `low`、`medium`、`high` 都當成開。
 
 模型設定檔裡的 `check_thinking: "none"` 讓回答檢查在關閉推理的狀態下執行。推理會超出檢查的 128 個輸出 token 上限的模型要設這一項。
 

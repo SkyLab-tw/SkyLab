@@ -67,7 +67,7 @@ Writing rules, enforced by `backend/tests/test_ai_assistant_knowledge.py`:
 | Model contract | `backend/config/llm-model-profiles.yaml` | The model name must have an entry |
 | Assistant behaviour | `assistant` block in `backend/config/system-ai.json` | `thinking`, `max_rounds`, `timeout`, `temperature`, `top_p`, `max_tokens` |
 
-`assistant.thinking` (default `medium`) is the reasoning level requested on every assistant call and overrides the model-wide default in the model profile. Models that only have an on/off switch treat `low`, `medium` and `high` as on.
+`assistant.thinking` (default `none`) is the reasoning level requested on every assistant call and overrides the model-wide default in the model profile. Models that only have an on/off switch treat `low`, `medium` and `high` as on.
 
 `check_thinking: "none"` in a model profile runs the answer guard with reasoning off. Set it for models whose reasoning would overrun the guard's 128-token output limit.
 

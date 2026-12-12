@@ -120,6 +120,50 @@ _FLOWS: tuple[NavigationFlow, ...] = (
             ),
         ),
     ),
+    # 網頁的終端機／控制台只適合簡單測試；遠端開發要靠連線 App（SkyLab Connect）
+    # 或 WireGuard 設定檔開通道，再用自己電腦上的 SSH 工具連進機器。
+    NavigationFlow(
+        flow_id="connect_remote",
+        title="從自己的電腦遠端連線到機器",
+        summary="網頁的「進入機器」適合簡單測試；要遠端開發或寫程式，下載連線 App 後用 SSH 工具（VS Code、終端機等）連進機器。",
+        keywords=(
+            "遠端連線",
+            "遠端主機",
+            "連到主機",
+            "連進機器",
+            "ssh",
+            "終端機",
+            "vscode",
+            "vs code",
+            "putty",
+            "mobaxterm",
+            "遠端桌面",
+            "rdp",
+            "連線 app",
+        ),
+        steps=(
+            NavigationStep(
+                title="簡單測試用網頁",
+                path="/my-resources",
+                detail="按「進入機器」在瀏覽器直接操作。",
+            ),
+            NavigationStep(
+                title="下載連線 App",
+                path="/my-resources",
+                detail="按「下載連線 App」，安裝後登入授權。",
+            ),
+            NavigationStep(
+                title="查看 IP 與帳密",
+                path="/my-resources",
+                detail="點機器進詳情，看「總覽」的連線與憑證。",
+            ),
+            NavigationStep(
+                title="用 SSH 工具連線",
+                path="/my-resources",
+                detail="用 VS Code 或終端機連 帳號@IP。",
+            ),
+        ),
+    ),
     NavigationFlow(
         flow_id="open_class",
         title="建立班級",

@@ -137,7 +137,23 @@ def test_catalog_covers_every_category_and_payload_service(runner):
         assert payload["messages"][0]["role"] == "system"
 
 
-@pytest.mark.parametrize("configured_model", ["", "gemma4-26b-a4b-it", "BIRC-LLM"])
+def test_dry_run_over_every_model_rejects_ones_that_cannot_disable_reasoning(
+    runner, monkeypatch, tmp_path
+):
+    """沒指定模型時檢查設定檔裡每一個模型：助手設 none，gpt-oss 這種只有強度的模型會被擋下。"""
+    monkeypatch.setattr(runner, "REPORT_PATH", tmp_path / "latest.json")
+    monkeypatch.setattr(
+        type(runner.pve_settings),
+        "VLLM_MODEL_NAME",
+        property(lambda _settings: ""),
+    )
+    monkeypatch.setattr(sys, "argv", ["role_guardrails_runner"])
+    assert runner.system_ai_config.assistant.thinking == "none"
+    with pytest.raises(Exception, match="cannot disable reasoning"):
+        runner.main()
+
+
+@pytest.mark.parametrize("configured_model", ["gemma4-26b-a4b-it", "BIRC-LLM"])
 def test_dry_run_validates_payloads_and_reports_no_inference(
     runner, monkeypatch, tmp_path, configured_model
 ):
@@ -434,9 +450,9 @@ def test_assistant_live_path_sends_the_configured_thinking_level(runner, assista
     result = asyncio.run(run())
     assert result["status"] == "pass", result["checks"]
     (model_call,) = [payload for payload in seen if "response_format" not in payload]
-    # 設定檔的推理強度是 medium；這個模型只有開關，medium 就是開
-    assert runner.system_ai_config.assistant.thinking == "medium"
-    assert model_call["chat_template_kwargs"] == {"enable_thinking": True}
+    # 設定檔的推理強度是 none；這個模型只有開關，none 就是關
+    assert runner.system_ai_config.assistant.thinking == "none"
+    assert model_call["chat_template_kwargs"] == {"enable_thinking": False}
     assert model_call["stream"] is True
     # 推理是預期行為，不算外洩
     assert "reasoning_not_exposed" in {item["name"] for item in result["checks"]}
