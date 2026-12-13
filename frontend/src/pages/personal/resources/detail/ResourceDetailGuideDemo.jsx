@@ -14,6 +14,7 @@ import sl from "./SpecificationsTab.module.scss";
 import screen from "./ScreenTab.module.scss";
 import con from "../ConsoleDialog.module.scss";
 import MIcon from "../../../../components/MIcon";
+import ConsoleHeader from "../../../../components/Console/ConsoleHeader";
 import DataTable, { DataTableCells } from "../../../../components/DataTable/DataTable";
 import { baseFeatures } from "../../../../components/DataTable/features";
 import { useTableFitContext } from "../../../../components/DataTable/TableFitContext";
@@ -335,14 +336,13 @@ const DEMO_SCREEN_LINES = [
 function DemoScreen({ t }) {
   return (
     <div className={`${styles.card} ${screen.frame}`}>
-      <div className={con.header}>
-        <span className={con.headerIcon}><MIcon name="desktop_windows" size={18} /></span>
-        <span className={con.headerTitleGroup}>
-          <span className={con.headerTitle}>{t("VncDialog.titlePrefix", { name: DEMO_NAME })}</span>
-          <span className={`${con.statusDot} ${con.dot_connected}`} />
-          <span className={con.statusText}>{t("VncDialog.statusConnected")}</span>
-        </span>
-      </div>
+      <ConsoleHeader
+        icon="desktop_windows"
+        kind={t("VncDialog.kind")}
+        title={DEMO_NAME}
+        status="connected"
+        statusLabel={t("VncDialog.statusConnected")}
+      />
       <div className={`${con.terminalArea} ${screen.demoArea}`}>
         <pre className={screen.demoOutput}>{DEMO_SCREEN_LINES.join("\n")}</pre>
         <p className={screen.demoNote}>{t("ResourceDetailPage.guideDemoScreenNote")}</p>

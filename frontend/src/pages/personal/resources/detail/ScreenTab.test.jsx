@@ -8,8 +8,10 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import ScreenTab from "./ScreenTab";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), terminal: [], vnc: [] }));
+const mocks = vi.hoisted(() => ({ get: vi.fn(), ensure: vi.fn(), toast: { error: vi.fn() }, terminal: [], vnc: [] }));
 vi.mock("../../../../services/resources", () => ({ ResourcesService: { get: mocks.get } }));
+vi.mock("../../../../services/machineLaunch", () => ({ ensureMachineRunning: mocks.ensure }));
+vi.mock("../../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
   useTranslation: () => ({ t: (key) => key }),
@@ -102,4 +104,54 @@ test("機器資料載不到時顯示錯誤，不連線", async () => {
   /* 是載入失敗的畫面，不是「機器沒有在執行」那幾種說明 */
   expect(host.textContent).not.toBe("");
   expect(host.textContent).not.toContain("ScreenTab.");
+});
+
+/* ── 機器關著：在這裡開機（同我的資源「啟動並進入」的流程），開好畫面自己出現 ── */
+
+const powerOnButton = () => [...host.querySelectorAll("button")].find((b) => b.textContent.includes("ScreenTab.powerOn"));
+
+test("關機中、有開機權限：放「開機」，按了等開機完成後換成畫面", async () => {
+  let finish;
+  mocks.ensure.mockImplementation(async (_vmid, { onStarting }) => {
+    onStarting({ vmid: 105, name: "lab", type: "lxc", status: "stopped" });
+    return new Promise((resolve) => { finish = resolve; });
+  });
+  await renderTab({ type: "lxc", status: "stopped" });
+
+  /* 有下一步就不寫「去清單開機」那句說明 */
+  expect(host.textContent).not.toContain("ScreenTab.notRunningDesc");
+  await act(async () => powerOnButton().click());
+  await flush();
+
+  expect(mocks.ensure).toHaveBeenCalledWith(105, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  expect(host.textContent).toContain("ScreenTab.startingTitle");
+  expect(consoles()).toHaveLength(0);
+
+  await act(async () => finish({ vmid: 105, name: "lab", type: "lxc", status: "running" }));
+  await flush();
+  expect(host.querySelector('[data-testid="terminal-console"]')).not.toBeNull();
+});
+
+test("沒有開機權限（例如被共享的人）：不放按鈕，只說明", async () => {
+  await renderTab({ type: "lxc", status: "stopped", can_control: false });
+
+  expect(powerOnButton()).toBeUndefined();
+  expect(host.textContent).toContain("ScreenTab.notRunningDesc");
+});
+
+test("暫停中不是在這裡開機：不放按鈕", async () => {
+  await renderTab({ type: "qemu", status: "paused" });
+
+  expect(powerOnButton()).toBeUndefined();
+});
+
+test("開機失敗跳錯誤提示，按鈕回到可按", async () => {
+  mocks.ensure.mockRejectedValue(new Error("no quota"));
+  await renderTab({ type: "lxc", status: "stopped" });
+
+  await act(async () => powerOnButton().click());
+  await flush();
+
+  expect(mocks.toast.error).toHaveBeenCalledWith("no quota");
+  expect(powerOnButton().disabled).toBe(false);
 });

@@ -18,7 +18,7 @@ The VMID is shown only to teachers and administrators.
 
 ## Before you start
 
-- Power actions (start, shut down, reboot) and deletion are on the [My Resources](/manual/my-resources) list, not on this page. The console is in both places: a button on the list, and the **Screen** tab here.
+- Power actions (start, shut down, reboot) and deletion are on the [My Resources](/manual/my-resources) list. The only one on this page is **Start** on the **Screen** tab when the machine is off. The console is in both places: a button on the list, and the **Screen** tab here.
 - Many actions run in the background. Their progress is visible on the [Background Jobs](/manual/jobs) page.
 
 ## Step by step
@@ -198,9 +198,9 @@ Class machines cannot be shared or transferred. The new owner's quota must have 
 ### Use the machine's screen
 
 1. Open the **Screen** tab. A VM shows its remote desktop and a container its terminal: the same screen the **Enter** button on My Resources opens, placed in the page instead of a window.
-2. The bar above the screen shows the connection status and the screen's own buttons: **Ctrl+Alt+Del** and **Paste text** for a VM, **Clear** and **Reset** for a terminal, and the fullscreen icon.
+2. The bar above the screen shows the machine's name, the connection status and the screen's own buttons: **Ctrl+Alt+Del** and **Paste text** for a VM, **Clear screen** and **Reset terminal** for a terminal, and the fullscreen icon. When it is too narrow, the buttons other than fullscreen move into **More actions** (⋮). If the screen can't connect or the connection drops, it offers **Reconnect**.
 3. Click inside the screen to give it the keyboard, then work as usual.
-4. When the machine cannot be used, the tab says why instead of connecting: it is not running, it is still starting, or it is outside its approved time window. The screen appears by itself once the machine is running.
+4. When the machine cannot be used, the tab says why instead of connecting: it is not running, it is still starting, or it is outside its approved time window. When the machine is off you can click **Start** right there; the screen appears by itself once the machine is running.
 
 The tab has its own address (`?tab=screen`), so you can reload it, or open it in another browser tab to see two machines side by side. Leaving the tab disconnects. A container's terminal is kept for a while (15 minutes by default), so coming back brings its screen back.
 

@@ -205,6 +205,7 @@
   "ClassroomWatchDialog.statusConnecting": "接続中",
   "ClassroomWatchDialog.statusTakenOverSuffix": "・引き継ぎ中",
   "ClassroomWatchDialog.takeControl": "制御を引き継ぐ",
+  "ConsoleHeader.moreActions": "その他の操作",
   "ConnectionDialog.actionAccept": "許可",
   "ConnectionDialog.actionDrop": "破棄",
   "ConnectionDialog.actionReject": "拒否",

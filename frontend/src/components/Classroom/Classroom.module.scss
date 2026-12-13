@@ -7,98 +7,13 @@
   height: 88vh;
 }
 
-/* ── Header ── */
-.header {
-  display: flex;
-  align-items: center;
-  gap: $spacing-8;
-  padding: $spacing-8 $spacing-8;
-  border-bottom: 1px solid var(--color-border);
-  flex-shrink: 0;
-}
-
-.headerIcon {
-  @include flex-center;
-  width: 28px;
-  height: 28px;
-  border-radius: $radius-8;
-  background: color-mix(in srgb, var(--color-success) 12%, transparent);
-  color: var(--color-success);
-  flex-shrink: 0;
-}
-
-.headerTitleGroup {
-  display: flex;
-  align-items: center;
-  gap: $spacing-8;
-  flex: 1;
-  min-width: 0;
-}
-
-.headerTitle {
-  font-size: $font-size-14;
-  font-weight: $font-weight-700;
-  color: var(--color-text-primary);
-  @include text-truncate;
-}
-
-.statusDot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.dot_connecting { background: var(--color-info); }
-.dot_connected  { background: var(--color-success); }
-
-.statusText {
-  font-size: $font-size-12;
-  color: var(--color-text-muted);
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-.headerBtn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 8px;
-  border-radius: $radius-8;
-  font-size: $font-size-12;
-  color: var(--color-text-secondary);
-  border: 1px solid var(--color-border);
-  background: var(--color-surface);
-  cursor: pointer;
-  transition: background $transition-base;
-
-  &:hover:not(:disabled) {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
-
-  &:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
-  }
-}
-
-.headerBtnActive {
-  color: var(--color-primary);
-  border-color: color-mix(in srgb, var(--color-primary) 40%, var(--color-border));
-  background: color-mix(in srgb, var(--color-primary) 8%, transparent);
-}
-
-.closeBtn {
-  @include btn-dialog-close;
-  flex-shrink: 0;
-}
+/* 標題列是共用的 components/Console/ConsoleHeader */
 
 /* ── VNC 區 ── */
 .vncWrap {
   flex: 1;
   overflow: hidden;
-  background: #1e1e1e;
+  background: var(--color-code-bg);
   display: flex;
   position: relative;
 
@@ -124,8 +39,8 @@
   align-items: center;
   justify-content: center;
   gap: $spacing-8;
-  background: #1e1e1e;
-  color: rgba(255, 255, 255, 0.6);
+  background: var(--color-code-bg);
+  color: var(--color-code-muted);
   font-size: $font-size-14;
 }
 

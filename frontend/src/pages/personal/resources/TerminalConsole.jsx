@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -8,7 +8,8 @@ import { AuthStorage } from "../../../services/auth";
 import { useAuth } from "../../../contexts/AuthContext";
 import { recordMachineUse } from "../../../services/recentMachines";
 import { wsBaseUrl } from "../../../utils/wsUrl";
-import MIcon from "../../../components/MIcon";
+import ConsoleHeader from "../../../components/Console/ConsoleHeader";
+import ConsoleOverlay from "../../../components/Console/ConsoleOverlay";
 import useConsoleKeyboard, { isKeyboardLockSupported } from "../../../hooks/useConsoleKeyboard";
 import { useToast } from "../../../hooks/useToast";
 import styles from "./ConsoleDialog.module.scss";
@@ -19,6 +20,17 @@ function keepsBrowserClipboard(event) {
   if (event.altKey || event.metaKey) return false;
   if (event.key === "Insert") return event.ctrlKey || event.shiftKey;
   return event.ctrlKey && event.shiftKey && event.code === "KeyV";
+}
+
+/* xterm 的配色要在程式裡給：從色票讀，跟程式碼區塊同一組深底（亮暗主題都一樣） */
+function codeTheme() {
+  const css = getComputedStyle(document.documentElement);
+  const token = (name) => css.getPropertyValue(name).trim() || undefined;
+  return {
+    background: token("--color-code-bg"),
+    foreground: token("--color-code-text"),
+    cursor: token("--color-code-text"),
+  };
 }
 
 /* 終端機慣例的 Ctrl+Shift+C（Chrome 原本是檢查元素） */
@@ -43,12 +55,13 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
   const [status, setStatus]       = useState("connecting");
   const [error, setError]         = useState("");
   const [isFullscreen, setIsFullscreen] = useState(false);
+  /* 每按一次「重新連線」加一，連線的 effect 跟著重跑 */
+  const [attempt, setAttempt] = useState(0);
   /* 終端目前的格數是別人調的：畫面可能比自己的視窗大，外框要能捲動 */
   const [sharedSize, setSharedSize] = useState(false);
 
   const termDivRef  = useRef(null);
   const termRef     = useRef(null);
-  const ownTitleId  = useId();
 
   useConsoleKeyboard(termDivRef, { active: status === "connected", allowDefault: keepsBrowserClipboard });
 
@@ -68,6 +81,8 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
     if (!el || !resource?.vmid) return;
 
     let isAlive = true;
+    setStatus("connecting");
+    setError("");
     let pingInterval = null;
     let isReady = false;
     /* 套用別人調的大小、或自己正要明講大小時，不讓 onResize 再送一次 */
@@ -79,7 +94,7 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
       cursorBlink: true,
       fontSize: 14,
       fontFamily: 'Menlo, Monaco, "Courier New", monospace',
-      theme: { background: "#1e1e1e", foreground: "#d4d4d4", cursor: "#ffffff" },
+      theme: codeTheme(),
       scrollback: 5000,
       convertEol: true,
     });
@@ -209,8 +224,18 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
       else takeOver();
     };
 
-    ws.onerror = () => { if (isAlive) { setStatus("error"); setError(t("TerminalDialog.connectFailed")); } };
-    ws.onclose = (e) => { if (isAlive) { setStatus("disconnected"); setError(e.code === 1000 ? t("TerminalDialog.connectionClosed") : t("TerminalDialog.connectionLost")); } };
+    /* 還沒連上就斷：當成連不上；連上之後才斷：斷線（後端會替機器保留畫面，重新連線會接回來） */
+    ws.onerror = () => { if (isAlive && !isReady) { setStatus("error"); setError(t("TerminalDialog.connectFailed")); } };
+    ws.onclose = (e) => {
+      if (!isAlive) return;
+      if (!isReady) {
+        setStatus("error");
+        setError(t("TerminalDialog.connectFailed"));
+        return;
+      }
+      setStatus("disconnected");
+      setError(e.code === 1000 ? t("TerminalDialog.connectionClosed") : t("TerminalDialog.connectionLost"));
+    };
 
     term.onData((d) => {
       if (ws.readyState !== WebSocket.OPEN || !isReady) return;
@@ -243,63 +268,67 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
       term.dispose();
       ws.close();
     };
-  }, [resource?.vmid]);
+  }, [resource?.vmid, attempt]);
+
+  /* 清掉、重設之後焦點留在終端，可以直接繼續打字 */
+  function clearScreen() {
+    termRef.current?.clear();
+    termRef.current?.focus();
+  }
+
+  function resetTerminal() {
+    termRef.current?.reset();
+    termRef.current?.focus();
+  }
+
+  const actions = [
+    status === "connected" && {
+      key: "clear", icon: "delete_sweep", label: t("TerminalDialog.clear"), title: t("TerminalDialog.clearHint"),
+      collapsible: true, onClick: clearScreen,
+    },
+    status === "connected" && {
+      key: "reset", icon: "restart_alt", label: t("TerminalDialog.reset"), title: t("TerminalDialog.resetHint"),
+      collapsible: true, onClick: resetTerminal,
+    },
+    {
+      key: "fullscreen",
+      icon: isFullscreen ? "fullscreen_exit" : "fullscreen",
+      label: t(isFullscreen ? "TerminalDialog.exitFullscreen" : "TerminalDialog.fullscreen"),
+      title: isFullscreen ? undefined : t(isKeyboardLockSupported() ? "TerminalDialog.fullscreenKeyboardHint" : "TerminalDialog.fullscreen"),
+      onClick: toggleFullscreen,
+    },
+  ].filter(Boolean);
+
+  const reconnect = { label: t("TerminalDialog.reconnect"), onClick: () => setAttempt((n) => n + 1) };
 
   return (
     <>
-      <div className={styles.header}>
-        <span className={styles.headerIcon}><MIcon name="terminal" size={18} /></span>
-        <span className={styles.headerTitleGroup}>
-          <span id={titleId ?? ownTitleId} className={styles.headerTitle}>{t("TerminalDialog.titlePrefix", { name: resource.name })}</span>
-          <span className={`${styles.statusDot} ${styles[`dot_${status}`]}`} />
-          <span className={styles.statusText}>{t(STATUS_LABEL[status])}</span>
-        </span>
-        {status === "connected" && (
-          <>
-            <button type="button" className={`${styles.headerBtn} ${styles.headerBtnDanger}`} title={t("TerminalDialog.clear")} onClick={() => termRef.current?.clear()}>
-              <MIcon name="delete_sweep" size={16} />
-            </button>
-            <button type="button" className={`${styles.headerBtn} ${styles.headerBtnDanger}`} title={t("TerminalDialog.reset")} onClick={() => termRef.current?.reset()}>
-              <MIcon name="restart_alt" size={16} />
-            </button>
-          </>
-        )}
-        <button type="button" className={styles.headerBtn} title={isFullscreen ? t("TerminalDialog.exitFullscreen") : t(isKeyboardLockSupported() ? "TerminalDialog.fullscreenKeyboardHint" : "TerminalDialog.fullscreen")} onClick={toggleFullscreen}>
-          <MIcon name={isFullscreen ? "fullscreen_exit" : "fullscreen"} size={16} />
-        </button>
-        {onClose && (
-          <button type="button" className={styles.closeBtn} onClick={onClose} aria-label={t("Modal.close", { ns: "common" })}>
-            <MIcon name="close" size={18} />
-          </button>
-        )}
-      </div>
+      <ConsoleHeader
+        icon="terminal"
+        kind={t("TerminalDialog.kind")}
+        title={resource.name}
+        titleId={titleId}
+        status={status}
+        statusLabel={t(STATUS_LABEL[status])}
+        actions={actions}
+        keepFocus
+        onClose={onClose}
+      />
 
       <div className={styles.terminalArea}>
         <div ref={termDivRef} className={styles.terminalWrap} data-shared-size={sharedSize ? "" : undefined} />
-        {status !== "connected" && (
-          <div className={styles.terminalOverlay}>
-            {status === "connecting" && (
-              <>
-                <span className={styles.terminalOverlayIcon}><MIcon name="terminal" size={40} /></span>
-                <span className={styles.terminalOverlayTitle}>{t("TerminalDialog.connecting")}</span>
-                <span className={styles.terminalOverlayDesc}>{t("TerminalDialog.connectingDesc", { name: resource.name })}</span>
-              </>
-            )}
-            {status === "error" && (
-              <>
-                <span className={`${styles.terminalOverlayIcon} ${styles.terminalOverlayIconError}`}><MIcon name="error_outline" size={40} /></span>
-                <span className={styles.terminalOverlayTitle}>{t("TerminalDialog.connectFailedTitle")}</span>
-                <span className={styles.terminalOverlayDesc}>{error}</span>
-              </>
-            )}
-            {status === "disconnected" && (
-              <>
-                <span className={`${styles.terminalOverlayIcon} ${styles.terminalOverlayIconMuted}`}><MIcon name="link_off" size={40} /></span>
-                <span className={styles.terminalOverlayTitle}>{t("TerminalDialog.disconnectedTitle")}</span>
-                <span className={styles.terminalOverlayDesc}>{error}</span>
-              </>
-            )}
-          </div>
+        {status === "connecting" && (
+          <ConsoleOverlay
+            icon="terminal"
+            title={t("TerminalDialog.connecting")}
+            description={t("TerminalDialog.connectingDesc", { name: resource.name })}
+          />
+        )}
+        {status === "error" && (
+          <ConsoleOverlay icon="error_outline" tone="error" title={t("TerminalDialog.connectFailedTitle")} description={error} action={reconnect} />
+        )}
+        {status === "disconnected" && (
+          <ConsoleOverlay icon="link_off" tone="muted" title={t("TerminalDialog.disconnectedTitle")} description={error} action={reconnect} />
         )}
       </div>
     </>

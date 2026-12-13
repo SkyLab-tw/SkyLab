@@ -62,7 +62,7 @@ If the machine is still not up after about 90 seconds, you are asked to click **
 
 ### Use the VM console
 
-The **Console — `<name>`** window shows the VM's screen. Its title bar shows **Connecting** or **Connected**. Once connected it offers these buttons:
+The console window shows the VM's screen, titled with the machine's name. Its title bar shows **Connecting** or **Connected**. Once connected it offers these buttons:
 
 1. **Ctrl+Alt+Del**: sends the key combination to the VM (for example to reach the Windows sign-in screen).
 2. **Paste text**: types the text on your computer's clipboard into the VM. You can also press Ctrl+Shift+V on the screen.
@@ -73,18 +73,20 @@ The **Console — `<name>`** window shows the VM's screen. Its title bar shows *
    5. Text only goes from your computer into the VM; text copied inside the VM can't be copied out. For copy and paste in both directions, use the [connection app](#download-the-connection-app).
 3. The fullscreen icon (tooltip **Fullscreen** / **Exit Fullscreen**). Where the browser supports it, fullscreen also sends browser shortcuts such as Ctrl+W and Ctrl+T to the VM; hold Esc to leave fullscreen.
 
+When the window is too narrow for the machine's name, **Ctrl+Alt+Del** and **Paste text** move into **More actions** (⋮) on the title bar. If the screen can't connect or the connection drops, it says why and offers a **Reconnect** button, so you don't need to reload the page.
+
 During a class, if the teacher takes over your screen, an overlay reads "The teacher is taking over this screen" and your keyboard and mouse are disabled until the teacher releases it.
 
 ![Use the VM console (numbers match the steps above)](/manual-shots/en/my-resources/s05.webp)
 
 ### Use the container terminal
 
-The **Terminal — `<name>`** window is a shell inside the container. Closing the window does not end what you were doing: SkyLab keeps the terminal connected for a while (15 minutes by default), and opening it again within that time brings back what was on the screen. A teacher or administrator who opens the same container sees the same screen and can type in it. Clicking beside the window does not close it; use the × in its title bar.
+The terminal window is a shell inside the container, titled with the machine's name. Closing the window does not end what you were doing: SkyLab keeps the terminal connected for a while (15 minutes by default), and opening it again within that time brings back what was on the screen. A teacher or administrator who opens the same container sees the same screen and can type in it. Clicking beside the window does not close it; use the × in its title bar.
 
 1. Select text and press Ctrl+Shift+C (or Ctrl+Insert) to copy it. Paste with Ctrl+Shift+V or Shift+Insert.
-2. The **Clear** button empties the screen; the **Reset** button resets the terminal.
+2. **Clear screen** clears the output on screen. If the display gets garbled (stray characters or stuck colors), use **Reset terminal**; programs on the machine aren't affected. When the window is too narrow, both move into **More actions** (⋮).
 3. The fullscreen icon works as in the VM console.
-4. If the connection drops, the window shows **Connection Lost**. Close it and open the terminal again.
+4. If the connection drops, the screen shows **Connection Lost**. Click **Reconnect** to get the same screen back.
 
 ![Use the container terminal (numbers match the steps above)](/manual-shots/en/my-resources/s06.webp)
 

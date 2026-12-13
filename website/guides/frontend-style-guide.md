@@ -500,6 +500,17 @@ Both chat panels share one mixin family for the header icon buttons, the rounded
 - "Viewing …" is a single 12px muted line with no background; when the page name is unknown the whole line is hidden instead of saying "SkyLab"
 - In overlay mode (< 1440, or when the page asks for an overlay) the AI assistant covers the page and behaves like a dialog: `role="dialog"` + `aria-modal`, Esc closes it, Tab stays inside the panel, and focus returns to the octopus button after closing. The key handling comes from `hooks/useDialogKeyboard` (see "Dialog / Modal"). When docked beside the page nothing is trapped
 
+#### Remote screen title bars (terminal, console, classroom watch)
+
+The web terminal, VM console and classroom watch screens share `components/Console`; don't hand-copy the title bar:
+
+- `ConsoleHeader`: type icon, machine name, connection status (dot + text), action buttons, ×. The title is just the machine name; the icon carries the type (hovering it shows "Terminal", and screen readers hear it before the name)
+- Action buttons are the standard ones: icon-only buttons use `btn-icon-secondary` (32×32 with `aria-label`), buttons with text use `btn-secondary` + `btn-row-compact` (32px). No red: clearing the screen or resetting the terminal only affects what you see, so they aren't destructive
+- When it gets too narrow (the machine name would have to be truncated), actions marked `collapsible` move into a trailing ⋮ (the shared ActionMenu) while fullscreen stays out; they expand again once there is room. There is no fixed breakpoint, since the point depends on the name's length
+- `keepFocus`: clicking a button doesn't take keyboard focus away from the screen, so you can keep typing
+- `ConsoleOverlay`: the centered message while there is nothing to see yet (connecting, connection failed, connection lost). Failed and lost connections always offer **Reconnect** instead of "please reload"
+- The screen area is dark; colors always come from `--color-code-*`. xterm's colors have to be given in code, so read them from the tokens
+
 ### Forms
 
 Form fields always use the form mixin family from `_mixins.scss`; **do not invent another set of font sizes and paddings inside a page**:
