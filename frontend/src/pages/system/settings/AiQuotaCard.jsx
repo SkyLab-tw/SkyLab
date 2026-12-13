@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import styles from "./QuotasSection.module.scss";
 import GlobalQuotaFormCard from "./GlobalQuotaFormCard";
-import LimitField from "./LimitField";
+import LimitField from "../../../components/LimitField/LimitField";
 
 /**
  * 帳號額度（資源政策頁的「AI API」區塊，AI 模型每人上限上方）：依角色的 AI API 每分鐘點數

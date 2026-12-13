@@ -340,8 +340,7 @@
   max-width: 480px;
 }
 
-/* 「無限制」勾選、模型上限表的「下線」勾選：同 PVE 對話框的勾選列（16px 勾選框、14px 文字），不撐滿整欄 */
-.field .unlimitedToggle,
+/* 模型上限表的「下線」勾選：同 LimitField 的「無限制」勾選（16px 勾選框、14px 文字），不撐滿整欄 */
 .offlineToggle {
   display: inline-flex;
   align-self: flex-start;

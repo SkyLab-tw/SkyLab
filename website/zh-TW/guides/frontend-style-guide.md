@@ -541,6 +541,7 @@ trashedToast({ items: [{ kind: "template", id: template.id }], name: template.na
 - 展開的內容不接在收合列下面時（例如「顯示已失效的金鑰」把列併進上方表格，包不進收合元件裡），用按鈕版 `components/Disclosure/DisclosureToggle`（`open`＋`onToggle`），樣子同行內收合。「顯示更多／已失效」這類切換放在頁面底上，不要用淡底鈕：淡底鈕的色階是給白色卡片用的，低飽和主題（奶茶等）的頁面背景跟它的 hover 色幾乎一樣，滑過去按鈕會像消失
 - 自己控制開合的區塊（卡片標題列收合、「預覽」晶片展開的清單）一律包 `components/Collapse/Collapse`（`open`），高度用 grid 0fr↔1fr 過渡、內容同時淡入淡出，收合後內容仍掛著但 `inert`；不要寫 `{open && …}` 直接掛載／卸載，那樣沒有動畫。放在有 gap 的 flex 欄裡要傳 `gap`（px），收合時才不會多留一段空白
 - 成對的起訖時間（`input type="time"`）每格要約 130px 才放得下「下午 01:10」＋時鐘圖示；半欄放不下時讓那一列各佔整列（用卡片的 `@container`，不要讓時間欄縮到字被切掉）
+- 上限、配額這類「數字或不限」的欄位用共用 `components/LimitField`：數字欄＋下面的「無限制」勾選（值 0，勾了數字欄停用、灰字寫「無限制」）。可以留空回到預設的欄位（使用者管理的個人覆寫）把 `fallback` 設成 `""`，`placeholder` 寫出留空時實際套用的值（「依角色預設（20）」），不要做「依預設／自訂／無限」三選一下拉。選填 `unit`（填了數字才在欄位右側顯示）與 `hint`（欄位下一行說明）。資源政策頁、使用者管理的 AI API 額度在用
 > 放進 240px 以下的窄容器（側邊欄分頁）時用它的 `compact`（各段內距 8px）與 `fullWidth`（撐滿、各段平分）prop，
 > 不要在頁面 SCSS 覆寫元件內部的按鈕。
 

@@ -20,7 +20,7 @@ import useDialogPresence from "../../../hooks/useDialogPresence";
 import useOutsideClick from "../../../hooks/useOutsideClick";
 import { isAdminUser } from "../../../utils/roles";
 import GlobalQuotaFormCard from "./GlobalQuotaFormCard";
-import LimitField from "./LimitField";
+import LimitField from "../../../components/LimitField/LimitField";
 import { changedFields, normNumbers, pickNumbers } from "./quotaForm";
 
 /**

@@ -102,7 +102,7 @@ test("編輯學生／教師每分鐘點數與同時進行數，只送出有改�
 });
 
 const unlimitedToggle = (id) =>
-  host.querySelector(`#${id}`).parentElement.querySelector('input[type="checkbox"]');
+  host.querySelector(`#${id}`).closest("div").querySelector('input[type="checkbox"]');
 
 test("點數與同時進行數可設為無限（送 0），同時進行數沒有上限 50", async () => {
   await act(async () => root.render(withQueryClient(<AiQuotaCard />)));

@@ -518,5 +518,6 @@
   "FeedbackForm.imageAlt": "Image {{index}}",
   "FeedbackForm.removeImage": "Remove image {{index}}",
   "FeedbackForm.tooManyImages": "You can attach at most {{max}} images to one feedback",
-  "FeedbackForm.imageTooLarge": "The image is too large: still over {{max}} MB after shrinking"
+  "FeedbackForm.imageTooLarge": "The image is too large: still over {{max}} MB after shrinking",
+  "LimitField.unlimited": "Unlimited"
 }

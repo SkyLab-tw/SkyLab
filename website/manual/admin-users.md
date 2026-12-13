@@ -75,6 +75,8 @@ An account created here needs no email verification and no approval. The passwor
 
 For an LDAP account the password field shows "Managed by LDAP" and is locked; change that password in the directory instead.
 
+To change this person's AI API limits, expand **AI API quota** before clicking **Save**, then type a number in **Points per minute** or **Requests in progress**, or tick **Unlimited**; leave a field blank to use the default. The grey text in each field is the default that applies when it is blank: points per minute follow the role, requests in progress follow the global default, and both are set under **AI API** in [Resource Policies](/manual/governance). **AI API quota** is collapsed and shows **Defaults** on the right; when the person has a personal override it is already expanded when the dialog opens, and the right side shows the override. The section is hidden when the role is Administrator, since administrators are not limited anyway.
+
 ![Edit a user (numbers match the steps above)](/manual-shots/en/admin-users/s06.webp)
 
 ### Disable or enable an account
@@ -179,13 +181,15 @@ The list shows 50 users per page; use the page numbers or the arrows (**Previous
 | Role | Student, Teacher or Administrator | You cannot change your own role |
 | Enable account | Whether the account may sign in | You cannot disable your own account; locked until registration is complete |
 | Require two-factor authentication | Forces the user to set up and keep an authenticator app | Shown with an explanation when ticked |
+| Points per minute | AI API points this account can use per minute, shared by all its keys; each model costs a different number of points per call | Under **AI API quota**, only when editing; blank uses the role default, otherwise 1–1000 or **Unlimited**; hidden when the role is Administrator |
+| Requests in progress | Maximum queued plus processing AI API requests for this account | Under **AI API quota**, only when editing; blank uses the global default, otherwise at least 1 or **Unlimited** (still capped by the system-wide limit); hidden when the role is Administrator |
 | Allow self-registration | Lets anyone register from the login page | Saved when you click **Save** in Registration settings |
 | Require administrator approval | New registrations wait in Pending registrations | Saved when you click **Save** in Registration settings |
 | Allow account creation on first Google login | Lets a Google address without an account create a student account at its first sign-in | Saved when you click **Save** in Registration settings; independent of self-registration |
 | Student email domain | Domain added after a bare student ID in class roster and group CSV files, for example `school.edu.tw` | Saved when you click **Save** in Registration settings; a leading `@` and upper case are dropped; leave it empty to require full email addresses in every roster |
 | Group name | Name of a group in **Groups** | Required, up to 120 characters, unique regardless of case |
 
-Each row shows the name and email, an **LDAP** tag for directory-managed accounts, a **2FA** tag when two-factor authentication is set up, the role badge, the status (**Active**, **Inactive**, **Email not verified**, **Awaiting approval** or **Registration rejected**) and the creation date.
+Each row shows the name and email, an **LDAP** tag for directory-managed accounts, a **2FA** tag when two-factor authentication is set up, an **AI** tag when the account has a personal AI API quota override (for example "AI 60 pts/min · unlimited at once"; anything not listed uses the default), the role badge, the status (**Active**, **Inactive**, **Email not verified**, **Awaiting approval** or **Registration rejected**) and the creation date.
 
 **Email not verified** covers two cases: someone who registered and has not followed the verification link yet, and a student a teacher added to a class roster before they registered (see [Registration settings and Google login](/guides/registration-and-google-login#students-a-teacher-added-to-a-class-roster-in-advance)). The latter may already own class machines, and turns **Active** once the student finishes registering with the same email.
 

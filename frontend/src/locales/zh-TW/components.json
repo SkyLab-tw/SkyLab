@@ -518,5 +518,6 @@
   "FeedbackForm.imageAlt": "附圖 {{index}}",
   "FeedbackForm.removeImage": "移除附圖 {{index}}",
   "FeedbackForm.tooManyImages": "一則回饋最多附 {{max}} 張圖片",
-  "FeedbackForm.imageTooLarge": "圖片太大，縮小後仍超過 {{max}} MB"
+  "FeedbackForm.imageTooLarge": "圖片太大，縮小後仍超過 {{max}} MB",
+  "LimitField.unlimited": "無限制"
 }

@@ -518,5 +518,6 @@
   "FeedbackForm.imageAlt": "添付画像 {{index}}",
   "FeedbackForm.removeImage": "添付画像 {{index}} を削除",
   "FeedbackForm.tooManyImages": "1 件のフィードバックに添付できる画像は {{max}} 枚までです",
-  "FeedbackForm.imageTooLarge": "画像が大きすぎます。縮小しても {{max}} MB を超えています"
+  "FeedbackForm.imageTooLarge": "画像が大きすぎます。縮小しても {{max}} MB を超えています",
+  "LimitField.unlimited": "無制限"
 }

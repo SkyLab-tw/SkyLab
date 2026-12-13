@@ -280,23 +280,36 @@
   min-width: 0;
 }
 
+/* 名字＋標記（LDAP、2FA、AI API 額度）：放得下排同一行；放不下時標記整顆換到下一行，
+   名字自己太長才截字，標記不會跟著被切掉一半 */
 .rowName {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 6px;
+  row-gap: 2px;
+  min-width: 0;
   font-size: $font-size-14;
   font-weight: $font-weight-500;
   color: var(--color-text-primary);
+}
+
+.rowNameText {
+  min-width: 0;
+  max-width: 100%;
   @include text-truncate;
 }
 
-/* LDAP 帳號來源小標（稽核 #9）：密碼歸目錄管，編輯時本地密碼欄位鎖住 */
+/* 帳號標記：LDAP（稽核 #9，密碼歸目錄管）、2FA、AI API 額度的個人覆寫 */
 .ldapTag {
-  margin-left: 6px;
+  flex: none;
   padding: 1px 6px;
   border-radius: $radius-pill;
   background: color-mix(in srgb, var(--color-info) 12%, transparent);
   color: var(--color-info);
   font-size: $font-size-10;
   font-weight: $font-weight-500;
-  vertical-align: 1px;
+  white-space: nowrap;
 }
 
 /* 欄位下的一行說明（LDAP 密碼鎖定原因） */
