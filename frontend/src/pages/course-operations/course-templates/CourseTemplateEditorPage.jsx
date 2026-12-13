@@ -1038,12 +1038,12 @@ export default function CourseTemplateEditorPage() {
   </div>;
   return <div className={`${styles.page} ${tab === "machines" ? styles.editorPageLocked : ""} ${closing ? styles.animSlideOutRight : styles.animSlideInRight}`}>
     <PageHeader title={isNew ? t("CourseTemplateEditorPage.createTemplateTitle") : (template.name.trim() || t("CourseTemplateEditorPage.unnamedEnv"))} subtitle={isNew ? undefined : `v${template.version} · ${template.updatedAt}`}><div className={styles.pageActions}><button type="button" className={`${styles.btnSecondary} ${styles.backBtn}`} onClick={() => leaveTo(returnTo ?? "/course-template-management")}><MIcon name="arrow_back" size={18} />{t("CourseTemplateEditorPage.backBtn")}</button></div></PageHeader>
-    {template.status === "draft" && saveState === "error" && <p className={styles.persistentFeedback} role="alert">
+    {template.status === "draft" && saveState === "error" && <p className={styles.saveErrorNotice} role="alert">
       <MIcon name="cloud_off" size={17} />
       <span>{t("CourseTemplateEditorPage.autosave.error")}{saveError && ` ${saveError}`}</span>
       <button type="button" className={styles.btnSecondary} disabled={saving} onClick={() => autosaveRef.current?.flush()}>{t("CourseTemplateEditorPage.retryAutosave")}</button>
     </p>}
-    {returnTo && <p className={styles.persistentFeedback}><MIcon name="bookmark_added" size={17} /><span><strong>{t("CourseTemplateEditorPage.classDraftSavedTitle")}</strong>{t("CourseTemplateEditorPage.classDraftSavedDesc")}</span></p>}
+    {returnTo && <p className={`${styles.persistentFeedback} ${styles.pageNotice}`}><MIcon name="bookmark_added" size={17} /><span><strong>{t("CourseTemplateEditorPage.classDraftSavedTitle")}</strong>{t("CourseTemplateEditorPage.classDraftSavedDesc")}</span></p>}
     <Stepper
       ariaLabel={t("CourseTemplateEditorPage.stepperAriaLabel")}
       steps={TABS.map(([key, labelKey], index) => ({ key, label: t(labelKey), done: index < TABS.findIndex(([k]) => k === tab) }))}

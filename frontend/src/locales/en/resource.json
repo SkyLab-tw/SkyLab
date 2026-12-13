@@ -191,7 +191,7 @@
   "ResourceMgmtPage.statusRunning": "Running",
   "ResourceMgmtPage.statusStopped": "Stopped",
   "ResourceMgmtPage.statusPaused": "Paused",
-  "ResourceMgmtPage.statusFailed": "Provisioning Failed",
+  "ResourceMgmtPage.statusFailed": "Setup Failed",
   "ResourceMgmtPage.statusDeleted": "Deleted",
   "ResourceMgmtPage.statusUnknown": "Unknown Status",
   "ResourceMgmtPage.typeLxc": "Container (LXC)",

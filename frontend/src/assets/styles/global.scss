@@ -82,6 +82,14 @@
   }
 }
 
+/* 帶動作鈕的結果通知（刪除後的「復原」）：36px 的按鈕把通知撐到約 70px，文字與按鈕都垂直置中，
+   固定 top 14px 的叉叉會比它們高一截；這種通知的叉叉也改垂直置中，跟按鈕同一條線。
+   一般通知維持右上（多行時對齊第一行） */
+:root [data-sonner-toaster] [data-sonner-toast][data-styled]:has([data-action]) [data-close-button] {
+  top: 50%;
+  transform: translateY(-50%);
+}
+
 /* ===== AI 助手面板開著時 toast 讓位 =====
    面板停在右側時會把佔掉的寬度寫進 --ai-panel-inset（對話框的 dialog-overlay-avoid-ai 也用它），
    toast 往左讓出這段寬度，不再蓋住面板標頭的關閉鈕。多一層 :root 才蓋得過 sonner 自己的 right；

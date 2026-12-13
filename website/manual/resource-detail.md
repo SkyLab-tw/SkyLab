@@ -70,7 +70,7 @@ In **Connection & Credentials** on the Overview tab:
 1. Open **Specifications**. The card shows the current CPU cores, memory and disk, each with a slider and a number box; a marker on each slider shows the current value.
 2. Move the sliders or type values. Below each slider you see the change compared with the current value.
 3. Fill in **Reason for Request** (at least 10 characters).
-4. Click **Submit Request**. A notice "Spec change request · Pending Review" appears and the form locks until the request is finished or cancelled.
+4. Click **Submit Request**. A notice "Spec change request · In Review" appears and the form locks until the request is finished or cancelled.
 5. An administrator reviews it on [Request Review](/manual/request-review).
 6. When the notice turns to "Approved · Ready to Apply", click **Apply New Specs** and confirm **Shut down and apply**. A running VM is shut down, reconfigured and started again (about 1–3 minutes). Container CPU and memory changes apply live without a restart. Save your work inside the machine first.
 7. While the change is being applied the notice reads **Applying** and updates by itself.
