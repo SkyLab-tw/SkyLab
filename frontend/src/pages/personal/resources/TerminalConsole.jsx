@@ -284,11 +284,11 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
   const actions = [
     status === "connected" && {
       key: "clear", icon: "delete_sweep", label: t("TerminalDialog.clear"), title: t("TerminalDialog.clearHint"),
-      collapsible: true, onClick: clearScreen,
+      collapsible: true, danger: true, onClick: clearScreen,
     },
     status === "connected" && {
       key: "reset", icon: "restart_alt", label: t("TerminalDialog.reset"), title: t("TerminalDialog.resetHint"),
-      collapsible: true, onClick: resetTerminal,
+      collapsible: true, danger: true, onClick: resetTerminal,
     },
     {
       key: "fullscreen",

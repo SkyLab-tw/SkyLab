@@ -68,8 +68,8 @@ async function render() {
       statusLabel="已連線"
       keepFocus
       actions={[
-        { key: "clear", icon: "delete_sweep", label: "清除畫面", collapsible: true, onClick: actions.clear },
-        { key: "reset", icon: "restart_alt", label: "重設終端機", collapsible: true, onClick: actions.reset },
+        { key: "clear", icon: "delete_sweep", label: "清除畫面", collapsible: true, danger: true, onClick: actions.clear },
+        { key: "reset", icon: "restart_alt", label: "重設終端機", collapsible: true, danger: true, onClick: actions.reset },
         { key: "fullscreen", icon: "fullscreen", label: "全螢幕", onClick: actions.fullscreen },
       ]}
     />,
@@ -130,4 +130,22 @@ test("按鈕用滑鼠按下時不搶走畫面的焦點", async () => {
   button("清除畫面").dispatchEvent(mousedown);
 
   expect(mousedown.defaultPrevented).toBe(true);
+});
+
+test("標了 danger 的動作是紅色款，收進 ⋮ 時選項也是紅色；全螢幕與 ⋮ 不是", async () => {
+  await render();
+  const dangerClass = button("清除畫面").className.split(" ").find((name) => !button("全螢幕").className.split(" ").includes(name));
+
+  expect(dangerClass).toBeTruthy();
+  expect(button("重設終端機").classList.contains(dangerClass)).toBe(true);
+  expect(button("全螢幕").classList.contains(dangerClass)).toBe(false);
+
+  layout.cramped = true;
+  await resizeTo(300);
+  expect(moreButton().classList.contains(dangerClass)).toBe(false);
+  await act(async () => moreButton().click());
+  const items = [...document.querySelectorAll('[role="menuitem"]')];
+  /* 兩項都是紅色：同一款，中間不隔線 */
+  expect(new Set(items.map((item) => item.className)).size).toBe(1);
+  expect(document.querySelectorAll('[role="menu"] [role="separator"]')).toHaveLength(0);
 });

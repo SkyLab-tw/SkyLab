@@ -505,7 +505,7 @@ Both chat panels share one mixin family for the header icon buttons, the rounded
 The web terminal, VM console and classroom watch screens share `components/Console`; don't hand-copy the title bar:
 
 - `ConsoleHeader`: type icon, machine name, connection status (dot + text), action buttons, ×. The title is just the machine name; the icon carries the type (hovering it shows "Terminal", and screen readers hear it before the name)
-- Action buttons are the standard ones: icon-only buttons use `btn-icon-secondary` (32×32 with `aria-label`), buttons with text use `btn-secondary` + `btn-row-compact` (32px). No red: clearing the screen or resetting the terminal only affects what you see, so they aren't destructive
+- Action buttons are the standard ones: icon-only buttons use `btn-icon-secondary` (32×32 with `aria-label`), buttons with text use `btn-secondary` + `btn-row-compact` (32px). The terminal's **Clear screen** and **Reset terminal** are marked `danger` and stay red with a thin red border (the `btn-danger-outline` colors at the same size); in the ⋮ menu they are red items too
 - When it gets too narrow (the machine name would have to be truncated), actions marked `collapsible` move into a trailing ⋮ (the shared ActionMenu) while fullscreen stays out; they expand again once there is room. There is no fixed breakpoint, since the point depends on the name's length
 - `keepFocus`: clicking a button doesn't take keyboard focus away from the screen, so you can keep typing
 - `ConsoleOverlay`: the centered message while there is nothing to see yet (connecting, connection failed, connection lost). Failed and lost connections always offer **Reconnect** instead of "please reload"

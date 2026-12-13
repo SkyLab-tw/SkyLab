@@ -506,7 +506,7 @@ trashedToast({ items: [{ kind: "template", id: template.id }], name: template.na
 網頁終端機、VM 控制台、教室觀看三種畫面共用 `components/Console`，不要各自手抄標題列：
 
 - `ConsoleHeader`：類型圖示、機器名稱、連線狀態（圓點＋文字）、動作鈕、×。標題只寫機器名稱，類型由圖示帶（滑過圖示看得到「終端機」，報讀時接在名稱前面）
-- 動作鈕一律規範款：只有圖示的用 `btn-icon-secondary`（32×32、帶 `aria-label`），帶字的用 `btn-secondary`＋`btn-row-compact`（32px）。不用紅色：清除畫面、重設終端機只動到自己看到的畫面，不是破壞性動作
+- 動作鈕一律規範款：只有圖示的用 `btn-icon-secondary`（32×32、帶 `aria-label`），帶字的用 `btn-secondary`＋`btn-row-compact`（32px）。終端機的「清除畫面」「重設終端機」標 `danger`，維持紅字細框（同 `btn-danger-outline` 的配色、尺寸不變）；收進 ⋮ 時選項也是紅字
 - 寬度不夠時（機器名稱被擠到要截字），標了 `collapsible` 的動作收進最後一顆 ⋮（共用 ActionMenu），全螢幕留在外面；放得下再自動展開。不用固定斷點，名稱長短不同收合時機也不同
 - `keepFocus`：按鈕用滑鼠按時不搶走畫面的鍵盤焦點，按完直接繼續打字
 - `ConsoleOverlay`：畫面還沒能看時的置中說明（連線中、連線失敗、連線已中斷），連不上與斷線一律帶「重新連線」，不寫「請重新整理」

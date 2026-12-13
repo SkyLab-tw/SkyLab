@@ -311,7 +311,7 @@ it("treats a socket that closes before connecting as a failed connection", async
   expect(buttonWithText("TerminalDialog.reconnect")).toBeDefined();
 });
 
-it("uses neutral icon buttons with accessible names for clear and reset", async () => {
+it("uses red icon buttons with accessible names for clear and reset", async () => {
   await openConnected();
   const clear = host.querySelector('button[aria-label="TerminalDialog.clear"]');
   const reset = host.querySelector('button[aria-label="TerminalDialog.reset"]');

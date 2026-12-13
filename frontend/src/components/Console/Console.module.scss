@@ -82,6 +82,21 @@
   flex-shrink: 0;
 }
 
+/* 紅色鈕（終端機的清除畫面、重設終端機）：紅字細框白底，hover 淡紅；跟上面兩款同尺寸，只換顏色。
+   基底的 hover 是 :hover:not(:disabled)，這裡要寫一樣的權重才蓋得過 */
+.btnDanger {
+  border-color: color-mix(in srgb, var(--color-danger) 35%, var(--color-border));
+  color: var(--color-danger);
+  background: var(--color-surface);
+}
+
+.btnDanger:hover:not(:disabled),
+.btnDanger[aria-expanded="true"] {
+  border-color: color-mix(in srgb, var(--color-danger) 55%, var(--color-border));
+  color: var(--color-danger);
+  background: color-mix(in srgb, var(--color-danger) 8%, var(--color-surface));
+}
+
 /* 按下中的切換鈕（老師接管學生畫面中）：主色淡底。
    基底的 hover 是 :hover:not(:disabled)，這裡要寫一樣的權重才蓋得過 */
 .btnActive,
