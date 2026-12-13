@@ -197,7 +197,7 @@
   "SetupPage.retestHint": "Connection fields changed. Test again before saving.",
   "SetupPage.detectedNodes": "Detected nodes",
   "SetupPage.resourceTitle": "Resource defaults",
-  "SetupPage.resourceDesc": "Default node and storages used when creating machines. You can change them later on the PVE connections page.",
+  "SetupPage.resourceDesc": "Default node and storages used when creating machines. You can change them later on the PVE Management page.",
   "SetupPage.poolName": "Resource pool name",
   "SetupPage.defaultNode": "Default node",
   "SetupPage.autoChoose": "Choose automatically",

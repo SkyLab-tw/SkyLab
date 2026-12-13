@@ -27,6 +27,8 @@ export function loadChatHistory(userId) {
         return {
           id: message.id, role: message.role, content: message.content, createdAt: message.createdAt,
           ...(message.role === "assistant" && typeof message.model === "string" ? { model: message.model } : {}),
+          // 按停止留下的半截回覆
+          ...(message.role === "assistant" && message.stopped === true ? { stopped: true } : {}),
         };
       }),
     };

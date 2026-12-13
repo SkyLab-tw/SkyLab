@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
 import MIcon from "../../../../components/MIcon";
 import EmptyState from "../../../../components/EmptyState/EmptyState";
+import NotFoundState from "../../../../components/ErrorState/NotFoundState";
 import LoadingState from "../../../../components/LoadingState/LoadingState";
 import PageHeader from "../../../../components/PageHeader/PageHeader";
 import TeacherReplyNote from "../../../../components/TeacherReplyNote/TeacherReplyNote";
@@ -28,7 +29,6 @@ import {
   buildPracticeMachines,
   formatAssignmentDate,
   normalizeSchedule,
-  pickCurrentCourse,
   pickCurrentWeek,
   practiceMachineActionLabel,
 } from "./studentDashboard";
@@ -119,17 +119,15 @@ export default function StudentCoursePage() {
   const resourcesView = useQueryView(resourcesQuery);
   const scheduleView = useQueryView(scheduleQuery);
 
-  // 網址指定的課程優先；找不到時退回課表上排最前面的那一門（見 pickCurrentCourse）。
-  // 退回要看課表，所以課表還在首次載入時先不挑，免得先抓錯一門課的任務再換。
-  // 退回時畫面顯示的是另一門課，後續導覽與寫入一律用 activeCourse.id，不要用網址的 classId。
+  // 只顯示網址指定的那門課。不在我的班級清單裡（退選、舊連結、打錯網址）就顯示找不到，
+  // 不換成別門課——標題、任務、機器都換成另一門會讓學生以為點錯。
+  // 後續導覽與寫入用 activeCourse.id（班級清單回來的型別），不用網址字串。
   const myCourses = asArray(classesQuery.data);
-  const requestedCourse = live && classId
+  const activeCourse = live && classId
     ? myCourses.find((course) => String(course.id) === String(classId)) ?? null
     : null;
-  const fallbackCourse = live && !requestedCourse && !scheduleView.loading
-    ? pickCurrentCourse(myCourses, asArray(scheduleQuery.data))
-    : null;
-  const activeCourse = requestedCourse ?? fallbackCourse;
+  /* 清單讀取失敗時看不出在不在名單裡，改顯示載入失敗提示（hasError），不判成找不到 */
+  const courseMissing = live && !classesView.loading && !classesView.error && !activeCourse;
   const activeClassId = activeCourse?.id ?? null;
   const detailEnabled = live && activeClassId != null;
   /* 課程詳情這頁沒有用到，照原本一起抓、放進快取給週任務頁（頁首的課程名稱） */
@@ -314,17 +312,34 @@ export default function StudentCoursePage() {
     );
   }
 
+  const backButton = (
+    <button
+      type="button"
+      className={styles.backBtn}
+      onClick={() => navigate(location.state?.from ?? "/courses")}
+    >
+      <MIcon name="arrow_back" size={18} />
+      {t("StudentCoursePage.backToCourses")}
+    </button>
+  );
+
+  /* 頁首已有「返回我的課程」，找不到的空狀態不再放同一顆鈕 */
+  if (courseMissing) {
+    return (
+      <div className={styles.page}>
+        <PageHeader title={t("StudentCoursePage.defaultCourseTitle")}>{backButton}</PageHeader>
+        <NotFoundState
+          title={t("StudentCoursePage.notFoundTitle")}
+          description={t("StudentCoursePage.notFoundDesc")}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className={styles.page}>
       <PageHeader title={view.activeCourse?.title ?? t("StudentCoursePage.defaultCourseTitle")}>
-        <button
-          type="button"
-          className={styles.backBtn}
-          onClick={() => navigate(location.state?.from ?? "/courses")}
-        >
-          <MIcon name="arrow_back" size={18} />
-          {t("StudentCoursePage.backToCourses")}
-        </button>
+        {backButton}
       </PageHeader>
 
       {isGuideDemo && (

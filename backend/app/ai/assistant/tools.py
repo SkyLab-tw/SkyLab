@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.ai.assistant.catalog import NavigationRoute
-from app.ai.assistant.flows import NavigationFlow, find_flow_by_id
+from app.ai.assistant.flows import NavigationFlow, find_flow_by_id, localize_flow
 from app.ai.assistant.knowledge import page_target, render_help
 from app.ai.assistant.machine_plan import (
     DISPLAY_ANSWERS,
@@ -117,7 +117,7 @@ class Toolbox:
         self._targets = {
             surface.id: target
             for surface in self.surfaces
-            if (target := page_target(surface, self.routes)) is not None
+            if (target := page_target(surface, self.routes, self.lang)) is not None
         }
 
     # ------------------------------------------------------------ 定義
@@ -357,6 +357,8 @@ class Toolbox:
             return ToolOutcome(
                 {"error": "flow_id 必須是流程清單裡的 id。"}, needs_reply=True
             )
+        # 卡片照使用者的介面語言顯示；回給模型的步驟也用同一種語言，回答引用時才對得上卡片
+        flow = localize_flow(flow, self.lang)
         self.flow = FlowCard(
             flow_id=flow.flow_id,
             title=flow.title,

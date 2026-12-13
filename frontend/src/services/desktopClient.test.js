@@ -43,6 +43,22 @@ test.each([
   expect(getDesktopClientPlatform(browser)).toBe(expected);
 });
 
+test.each([
+  [{ platform: "iPhone", userAgent: "iPhone" }, true],
+  [{ userAgentData: { platform: "Android", mobile: true } }, true],
+  [{ platform: "Linux armv8l", userAgent: "Android" }, true],
+  /* iPadOS 要桌面版網站時自稱 Mac，靠觸控點認出來 */
+  [{ platform: "MacIntel", userAgent: "Macintosh", maxTouchPoints: 5 }, true],
+  [{ platform: "MacIntel", userAgent: "Macintosh", maxTouchPoints: 0 }, false],
+  [{ platform: "Win32", userAgent: "Windows NT 10.0" }, false],
+  /* 認不出系統的桌機（Linux）不是手機：下載鈕兩版都列 */
+  [{ platform: "Linux x86_64", userAgent: "Linux" }, false],
+  [undefined, false],
+])("tells phones and tablets apart from desktops (%j)", async (browser, expected) => {
+  const { isMobileDevice } = await import("./desktopClient.js");
+  expect(isMobileDevice(browser ?? null)).toBe(expected);
+});
+
 test("platform downloads use the configured API origin", async () => {
   await downloadUrl("https://api.example.org///");
   const { getDesktopClientDownloadUrl } = await import("./desktopClient.js");

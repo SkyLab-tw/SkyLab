@@ -37,6 +37,14 @@
   &:hover:not(:disabled) {
     background: color-mix(in srgb, var(--color-primary) 6%, var(--color-surface));
   }
+
+  /* 暫時不能選（例如已達上限）：標題與圖示轉淡，說明改寫成原因，維持可讀 */
+  &:disabled {
+    cursor: not-allowed;
+    color: var(--color-text-muted);
+
+    strong { color: var(--color-text-muted); }
+  }
 }
 
 /* 選定的意圖列：「選中＝不透明主色淡染」語言（混 surface，不混 transparent 以免在玻璃上透底） */

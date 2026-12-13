@@ -98,6 +98,8 @@ export default function FeedbackForm({ draft, appVersion, onSent, autoFocus = fa
         ariaLabel={t("FeedbackForm.category")}
       />
       <label className={styles.field}>
+        {/* 字數放在輸入框裡的右下角：跟著輸入框，不在底下另佔一行 */}
+        <span className={styles.textareaWrap}>
         <textarea
           ref={textareaRef}
           className={invalid ? styles.fieldInvalid : undefined}
@@ -114,6 +116,11 @@ export default function FeedbackForm({ draft, appVersion, onSent, autoFocus = fa
             if (invalid && e.target.value.trim().length >= FEEDBACK_CONTENT_MIN) setInvalid(false);
           }}
         />
+          {/* 打滿時變紅，讓人知道為什麼打不進去了 */}
+          <span className={`${styles.count} ${content.length >= FEEDBACK_CONTENT_MAX ? styles.countFull : ""}`}>
+            {content.length} / {FEEDBACK_CONTENT_MAX}
+          </span>
+        </span>
         {invalid && (
           <em className={styles.fieldError}>
             {t("FeedbackForm.tooShort", { min: FEEDBACK_CONTENT_MIN })}
@@ -171,9 +178,6 @@ export default function FeedbackForm({ draft, appVersion, onSent, autoFocus = fa
       </div>
 
       <div className={styles.foot}>
-        <span className={styles.count}>
-          {content.length} / {FEEDBACK_CONTENT_MAX}
-        </span>
         <button type="submit" className={styles.btnPrimary} disabled={sending || preparing > 0}>
           {sending ? t("FeedbackForm.sending") : t("FeedbackForm.submit")}
         </button>

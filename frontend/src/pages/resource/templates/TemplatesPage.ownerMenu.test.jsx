@@ -154,7 +154,7 @@ describe("TemplatesPage：範本選單依擁有者顯示管理動作", () => {
 
     expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({ message: "TemplatesPage.deleteConfirmDesc", danger: true }));
     expect(mocks.remove).toHaveBeenCalledWith(1);
-    expect(mocks.toast.success).toHaveBeenCalledWith("TemplatesPage.movedToRecycleBinToast");
+    expect(mocks.toast.success).toHaveBeenCalledWith("TrashToast.moved", expect.objectContaining({ action: expect.objectContaining({ label: "TrashToast.undo" }) }));
     expect(mocks.list).toHaveBeenCalledTimes(2);
   });
 });

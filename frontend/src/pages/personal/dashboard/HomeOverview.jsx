@@ -19,8 +19,8 @@ function SectionHeading({ id, title, action, onAction }) {
 }
 
 /* 區塊空狀態：全站共用的 EmptyState（置中圖示＋灰字）；要建機器走頁底「建立自己的研究環境」 */
-function EmptyPanel({ icon, title }) {
-  return <EmptyState icon={icon} title={title} className={styles.sectionEmpty} />;
+function EmptyPanel({ icon, title, description }) {
+  return <EmptyState icon={icon} title={title} description={description} className={styles.sectionEmpty} />;
 }
 
 /* 這個瀏覽器的連線紀錄（主控台連上時 recordMachineUse 會寫入並發事件），vmid → usedAt */
@@ -77,7 +77,8 @@ export default function HomeOverview({ courses, resources, resourcesError, cours
         : courses.length ? <div className={styles.courseGrid}>
           {courses.map((course) => <CourseTicket key={course.id} course={course}
             onOpen={() => navigate(`/courses/${course.id}`, { state: { from: "/dashboard" } })} />)}
-        </div> : <EmptyPanel icon="school" title={t("StudentHomePage.noPublishedCoursesTitle")} />}
+        </div> : <EmptyPanel icon="school" title={t("StudentCoursesPage.emptyTitle")}
+          description={t("StudentCoursesPage.emptyDescription")} />}
     </section>
 
     <section className={styles.section} aria-labelledby="quick-template-title" data-guide="home-quick-templates">

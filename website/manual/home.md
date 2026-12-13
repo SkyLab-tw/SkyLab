@@ -139,7 +139,7 @@ If the machine is still starting after a while, the page asks you to try again s
 
 ### Open a class
 
-**Current classes** shows a ticket for each of your classes. The ticket shows its status (**In class now**, **Later today**, **Open for practice**, **Done for today**), the course title, teacher, date, time and room. Each course is one of your classes, and the barcode on the stub is only decoration; it does not show progress.
+**Current classes** shows a ticket for each of your classes. The ticket shows its status (**In class now**, **Later today**, **Open for practice**, **Done for today**), the course title, teacher, date, time and room. Each course is one of your classes. The stub reads **Open course**; the barcode next to it is only decoration and does not show progress. Until there is a course you see **No courses yet**, and courses appear once your teacher opens them.
 
 1. Click a ticket to open that course.
 2. Click **View all courses** to see all your courses.

@@ -763,12 +763,15 @@ export default function RequestReviewPage() {
                     )}
                     {approveBlock && (
                       <div className={styles.blockedHint} role="status">
-                        <strong>{approveBlock.summary}</strong>
-                        {approveBlock.reasons.length > 0 && (
-                          <ul>
-                            {approveBlock.reasons.map((reason) => <li key={reason}>{reason}</li>)}
-                          </ul>
-                        )}
+                        <MIcon name="warning" size={16} />
+                        <div>
+                          <strong>{approveBlock.summary}</strong>
+                          {approveBlock.reasons.length > 0 && (
+                            <ul>
+                              {approveBlock.reasons.map((reason) => <li key={reason}>{reason}</li>)}
+                            </ul>
+                          )}
+                        </div>
                       </div>
                     )}
                     <label className={styles.commentField}>

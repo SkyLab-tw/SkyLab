@@ -447,7 +447,7 @@ def test_start_restore_refuses_backups_that_are_not_this_machines(
 
 def test_delete_owned_backup(env: dict[str, Any]) -> None:
     session = _Session()
-    backup_service.delete_backup(
+    result = backup_service.delete_backup(
         session=session, vmid=101, resource_info=LXC, user=USER, volid=OWN_NEW["volid"]
     )
     # 刪除是移到資源回收桶：PVE 上的檔案不動（30 天內可放回清單），
@@ -462,6 +462,8 @@ def test_delete_owned_backup(env: dict[str, Any]) -> None:
         USER.id,
     )
     assert row.backup_created_at == datetime.fromtimestamp(200, tz=timezone.utc)
+    # 回傳回收桶項目的 id：前端刪除提示的「復原」直接拿它還原
+    assert result["trash_id"] == str(row.id)
     # 進了回收桶就從清單上消失
     listed = backup_service.list_backups(
         session=_Session(trashed_volids=(row.volid,)), vmid=101, resource_info=LXC

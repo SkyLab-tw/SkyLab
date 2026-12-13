@@ -24,6 +24,8 @@ vi.mock("../../../services/governance", () => ({
   GovernanceService: { getConfig: mocks.getConfig, updateConfig: mocks.updateConfig },
 }));
 vi.mock("./QuotasSection", () => ({ default: () => null }));
+vi.mock("./AiQuotaCard", () => ({ default: () => null }));
+vi.mock("./AiModelLimitsSection", () => ({ default: () => null }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 vi.mock("../../../contexts/UnsavedChangesContext", () => ({ useUnsavedChangesGuard: () => {} }));
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => null }));

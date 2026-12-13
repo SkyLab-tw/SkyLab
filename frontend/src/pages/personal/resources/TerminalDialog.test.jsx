@@ -274,3 +274,51 @@ it("writes terminal output that arrives after connecting", async () => {
 
   expect(state.term.written.at(-1).text).toBe("ls\r\n");
 });
+
+/* ── 連不上、斷線：畫面上直接重新連線，不必重新整理整頁 ── */
+
+function buttonWithText(text) {
+  return [...host.querySelectorAll("button")].find((button) => button.textContent.includes(text));
+}
+
+it("offers reconnect after the connection drops, and reconnecting opens a new socket", async () => {
+  const socket = await openConnected();
+  await act(async () => socket.onclose({ code: 1006 }));
+
+  expect(host.textContent).toContain("TerminalDialog.disconnectedTitle");
+  expect(host.textContent).toContain("TerminalDialog.connectionLost");
+  expect(host.textContent).toContain("TerminalDialog.statusDisconnected");
+
+  await act(async () => buttonWithText("TerminalDialog.reconnect").click());
+
+  expect(state.sockets).toHaveLength(2);
+  expect(host.textContent).toContain("TerminalDialog.statusConnecting");
+  await receive(state.sockets[1], binary("OK"));
+  await settle();
+  expect(host.textContent).toContain("TerminalDialog.statusConnected");
+  expect(buttonWithText("TerminalDialog.reconnect")).toBeUndefined();
+});
+
+it("treats a socket that closes before connecting as a failed connection", async () => {
+  const socket = await open();
+  await act(async () => {
+    socket.onerror?.({});
+    socket.onclose({ code: 1006 });
+  });
+
+  expect(host.textContent).toContain("TerminalDialog.connectFailedTitle");
+  expect(host.textContent).toContain("TerminalDialog.connectFailed");
+  expect(buttonWithText("TerminalDialog.reconnect")).toBeDefined();
+});
+
+it("uses red icon buttons with accessible names for clear and reset", async () => {
+  await openConnected();
+  const clear = host.querySelector('button[aria-label="TerminalDialog.clear"]');
+  const reset = host.querySelector('button[aria-label="TerminalDialog.reset"]');
+
+  expect(clear).not.toBeNull();
+  expect(reset).not.toBeNull();
+  /* 標題只寫機器名稱，類型給報讀與滑過圖示 */
+  expect(host.textContent).not.toContain("titlePrefix");
+  expect(host.textContent).toContain("lab");
+});

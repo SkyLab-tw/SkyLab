@@ -26,14 +26,14 @@
   font-family: Menlo, Monaco, "Courier New", monospace;
   font-size: $font-size-14;
   line-height: 1.4;
-  color: #d4d4d4;
+  color: var(--color-code-text);
   white-space: pre-wrap;
 }
 
 .demoNote {
   margin: 0;
   font-size: $font-size-12;
-  color: rgba(255, 255, 255, 0.5);
+  color: var(--color-code-muted);
 }
 
 /* 機器現在不能用畫面時的說明：跟畫面外框佔同樣的位置，切換時版面不跳 */

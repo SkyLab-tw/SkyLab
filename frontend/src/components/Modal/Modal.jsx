@@ -34,19 +34,8 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import MIcon from "../MIcon";
 import useBodyScrollLock from "../../hooks/useBodyScrollLock";
+import useDialogKeyboard from "../../hooks/useDialogKeyboard";
 import styles from "./Modal.module.scss";
-
-/* 目前開著的 Modal（依開啟順序）；疊了兩層時 Esc 只關最上面那層 */
-const openStack = [];
-
-const FOCUSABLE = [
-  "a[href]",
-  "button:not([disabled])",
-  "input:not([disabled]):not([type='hidden'])",
-  "select:not([disabled])",
-  "textarea:not([disabled])",
-  "[tabindex]:not([tabindex='-1'])",
-].join(",");
 
 const SIZE_CLASS = {
   sm: styles.sizeSm,
@@ -104,54 +93,18 @@ export default function Modal({
     else if (ref) ref.current = node;
   };
 
-  /* Esc 關閉；掛在 window，焦點不在對話框裡時也關得掉 */
-  useEffect(() => {
-    const token = {};
-    openStack.push(token);
-    const handleKey = (event) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      if (openStack[openStack.length - 1] !== token) return;
-      const state = latest.current;
-      if (state.isScreen) return;
-      if (!state.busy && !state.closing) state.onClose?.();
-    };
-    window.addEventListener("keydown", handleKey);
-    return () => {
-      window.removeEventListener("keydown", handleKey);
-      openStack.splice(openStack.indexOf(token), 1);
-    };
-  }, []);
+  /* Esc 關閉（疊了兩層只關最上面那層）、焦點移進來並在關閉後還原、Tab 鎖在對話框內。
+     畫面型（終端機、VNC）鍵盤全部交給畫面：Esc 不關、Tab 不鎖 */
+  const trapKeys = useDialogKeyboard(dialogRef, {
+    onEscape: () => {
+      if (!latest.current.isScreen) requestClose();
+    },
+    trapTab: !isScreen,
+  });
 
-  /* 焦點移進對話框（內容有 autoFocus 就尊重它），關閉後還給原本的按鈕 */
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    const previous = document.activeElement;
-    if (dialog && !dialog.contains(document.activeElement)) dialog.focus({ preventScroll: true });
-    return () => {
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
-    };
-  }, []);
-
-  /* Tab 在對話框內循環，不會跑到被遮住的頁面上（畫面型不鎖，Tab 要留給終端機） */
   const handleKeyDown = (event) => {
     onKeyDown?.(event);
-    if (isScreen || event.key !== "Tab" || event.defaultPrevented) return;
-    const dialog = dialogRef.current;
-    const items = [...dialog.querySelectorAll(FOCUSABLE)].filter((el) => el.getClientRects().length > 0);
-    if (items.length === 0) {
-      event.preventDefault();
-      return;
-    }
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    if (event.shiftKey && (active === first || active === dialog)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && active === last) {
-      event.preventDefault();
-      first.focus();
-    }
+    trapKeys(event);
   };
 
   const heading = title != null && (

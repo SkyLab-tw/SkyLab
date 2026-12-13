@@ -44,6 +44,14 @@
   @include btn-secondary;
 }
 
+/* 頁首的按鈕：單顆比視窗還寬時（英文、日文的「下載連線 App (Windows)」遇到 340px 以下的視窗）讓字折行，
+   不把整頁撐出橫捲。按鈕會先各自換行，獨佔一行還放不下才折字，平常的排版不變 */
+.pageActions .btnPrimary,
+.pageActions .btnSecondary {
+  white-space: normal;
+  text-align: start;
+}
+
 
 /* 老師看學生機器：機器名下方的學生姓名，用「別人的機器」群色 */
 .machineOwner {
@@ -58,6 +66,11 @@
 .content {
   flex: 1;
   @include flex-column;
+}
+
+/* 搜尋列（共用 DataToolbar）跟下方表格的間距，跟資源管理一樣 */
+.toolbar {
+  margin-bottom: $spacing-16;
 }
 
 /* ── Resource list ── */
@@ -132,6 +145,111 @@
    名稱與小字行才不會每行都折兩行（類型已經寫在第二行） */
 .table[data-folded~="kind"] .nameIcon {
   display: none;
+}
+
+/* ── 卡片模式（手機：收到底仍放不下，useTableFit cards）──
+   卡片的格線在 table-base 的 table-cards（名稱與狀態同一行、按鈕列在最底下）；各列在卡片模式只畫精簡過的內容。
+   這裡放這張表自己的部分：主次（名稱 16px、一行灰色說明）、IP 靠按鈕列左邊、群組與機器接成同一張卡 */
+/* 分隔點佔的寬度：跟文字版的「 · 」（半形空白＋間隔號＋半形空白，12px 字約 17.4px）一樣寬 */
+$card-meta-sep: 1.45em;
+
+.table[data-layout="cards"] {
+  .nameCell {
+    align-items: flex-start;
+    gap: $spacing-8;
+
+    /* 名稱第一行撐到狀態徽章的高度（27.2px），名稱與右邊的徽章置中對齊 */
+    :is(strong, .nameLink) {
+      font-size: $font-size-16;
+      line-height: 27.2px;
+    }
+  }
+
+  .nameLine {
+    min-height: 27.2px;
+  }
+
+  /* 開合鈕 34px 比第一行高：往上下各借一點，箭頭跟群組名稱同一行 */
+  .environmentToggle {
+    margin-block: calc((27.2px - 34px) / 2);
+  }
+
+  .machineBranch {
+    line-height: 27.2px;
+  }
+
+  /* 說明行（CardMeta）：每段各自不折行，一行放不下時整段換到下一行，單獨一段比卡片還寬才截斷。
+     分隔點畫在每段左邊的內距裡；整行往左退一段內距再裁掉，每一行行首那一點就看不到，
+     折行後不會有點掛在行尾或行首 */
+  .cardMeta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    margin-left: -$card-meta-sep;
+    clip-path: inset(0 0 0 $card-meta-sep);
+
+    > span {
+      max-width: 100%;
+      padding-left: $card-meta-sep;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+
+      /* 帶圖示的內容（來源、擁有者）是 inline-flex，照基線排會把這一段撐高、字比隔壁那段低：
+         改貼齊行頂，每段第一行都是同一個行高，字就在同一條線上 */
+      > * {
+        vertical-align: top;
+      }
+
+      &::before {
+        content: "·";
+        display: inline-block;
+        width: $card-meta-sep;
+        margin-left: -$card-meta-sep;
+        text-align: center;
+      }
+    }
+  }
+
+  /* 按鈕列左邊的資訊（IP、對外網址、對外 port）：跟按鈕同一行、佔掉剩下的寬度；
+     一行放不下時按鈕整組換到下一行靠右（操作格可折行，見 table-cards），按鈕不會被擠到折字。
+     放不放得下只看 IP：對外網址可以截斷，不算進這一格的寬度（contain），留多少寬就顯示多少 */
+  .cardFootInfo {
+    flex: 1 1 auto;
+    min-width: 0;
+
+    .publicUrlList {
+      contain: inline-size;
+    }
+  }
+
+  /* 課程／快速練習群組：標題列和展開的機器列接成同一張卡，機器之間用分隔線 */
+  .environmentGroupRow:has(+ .environmentMachineRow) {
+    border-bottom-color: transparent;
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+
+  .environmentMachineRow {
+    margin-top: 0;
+    border-top-color: var(--color-divider);
+    border-radius: 0;
+  }
+
+  .environmentMachineRow:not(:has(+ .environmentMachineRow)) {
+    border-bottom-left-radius: $radius-16;
+    border-bottom-right-radius: $radius-16;
+  }
+
+  /* 卡片已經在群組裡，└ 就足以表示層級，不再多縮一段 */
+  .environmentMachineName {
+    padding-left: 0;
+  }
+
+  /* 開合鈕與 └ 佔住左邊一欄（34px＋間距）：按鈕列的 IP 跟著縮，跟名稱對齊 */
+  :is(.environmentGroupRow, .environmentMachineRow) > td:last-child {
+    padding-left: calc(34px + #{$spacing-8});
+  }
 }
 
 .th {
@@ -216,11 +334,7 @@
 /* 動作欄寬度固定，按鈕不換行也不壓縮，避免內容多寡影響版面。 */
 .rowActions { display: flex; align-items: center; gap: $spacing-8; flex-wrap: nowrap; > * { flex-shrink: 0; } }
 
-/* 動作欄右側留白比其他欄多一階，內容不會貼著表格邊緣 */
-.td:last-child {
-  padding-right: $spacing-24;
-}
-/* 有底色的列一律用 table-row-bg：底色也給橫捲時的固定欄用，固定欄才會跟同一列同色 */
+/* 有底色的列一律用 table-row-bg：底色同時給卡片模式用，改成卡片時整張卡片也是這個底色 */
 .pendingRow { @include table-row-bg(color-mix(in srgb, var(--color-info) 4%, var(--color-surface))); }
 
 /* 群組列整列可開合，是這張表唯一可點的列。
@@ -344,10 +458,7 @@
    字級 13、左右內距 10 是為了讓中文「啟動並進入」在 186px 的操作欄排得下一行 */
 .terminalBtn {
   @include btn-secondary;
-  min-height: 32px;
-  padding: 4px 10px;
-  gap: 5px;
-  font-size: 13px;
+  @include btn-row-compact(10px);
 }
 
 /* 中文放得下一行；日文、英文在最窄的欄寬放不下時讓按鈕縮、文字折兩行，
@@ -372,11 +483,6 @@
 
 .menuBtn {
   @include btn-icon-secondary;
-}
-
-.menuBtnActive {
-  background: var(--color-hover);
-  color: var(--color-text);
 }
 
 .guideDemo {

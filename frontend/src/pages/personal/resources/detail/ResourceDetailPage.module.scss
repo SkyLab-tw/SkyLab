@@ -72,6 +72,11 @@
   @include glass-surface($shadow: var(--shadow-sm));
   border-radius: $radius-16;
   overflow: hidden;
+  /* 卡片裡只有一張表（快照、備份、操作紀錄）而且表格改成卡片時：外層這張卡片變透明，
+     每筆自己是玻璃卡，跟我的資源那種清單一樣，不要卡片裡再疊卡片。
+     只認「表格外框是卡片的直接子層」：防火牆規則表在 .cardBody 裡（卡片還有標題與其他內容），不受影響；
+     空狀態時卡片裡沒有表格，卡片照常顯示 */
+  @include table-cards-bare("> .tableFit > table");
 }
 
 .cardHeader {
@@ -461,14 +466,73 @@
 }
 
 /* ── 表格 ── */
-/* 表格嵌在卡片內、無 table-wrap，橫向卷動由 .tableScroll 提供 */
-.tableScroll {
+/* 表格嵌在卡片內、無 table-wrap。欄寬與窄版收欄由 detail/tableFit.js 的 FIT_COLUMNS（useTableFit）決定，
+   DataTable 依它畫 colgroup 與 min-width；收到底仍放不下就改成卡片，不橫捲。
+   這一層不加框線與內距：useTableFit 量的是它的 clientWidth，表格與卡片兩種版面量到的寬度要一樣，
+   不然會在門檻上來回切換。卡片的底見 .card（只裝表格時外層透明、玻璃卡）；
+   防火牆規則表在 .cardBody 裡，外層卡片照舊、小卡片是白底細框 */
+.tableFit {
+  min-width: 0;
   overflow-x: auto;
+
+  &:has(> table[data-layout="cards"]) {
+    overflow: visible;
+  }
 }
 
+/* fixed layout 才會照 FIT_COLUMNS 的欄寬排，增減列時欄寬不跳 */
 .table {
   @include table-base;
-  min-width: 640px;
+  table-layout: fixed;
+}
+
+/* 卡片上兩顆文字鈕之間的間距交給卡片操作列的 gap */
+.table[data-layout="cards"] .tdActions button + button {
+  margin-left: 0;
+}
+
+/* 窄版收起的欄位，畫在主欄下一行（快照的建立時間與描述、備份的大小與描述、操作紀錄的操作者…） */
+.foldedLine {
+  display: block;
+  margin-top: 2px;
+  font-size: $font-size-12;
+  line-height: 1.5;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+/* 窄版收起的徽章，畫在內容上方 */
+.foldedBadge {
+  display: block;
+  margin-bottom: 4px;
+}
+
+/* 主欄第一行（備份的建立時間、卡片上的時間）：跟快照名稱同樣的字重 */
+.rowTitle {
+  font-weight: $font-weight-500;
+}
+
+/* 卡片第一行：左邊這一筆是什麼、右邊接徽章；放不下時徽章換到下一行，不擠壓 */
+.cardHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px $spacing-8;
+  min-width: 0;
+}
+
+/* 卡片上的內文（操作紀錄的詳細）：全文折行，手機沒有滑過看全文這回事 */
+.cardText {
+  display: block;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+/* 表格裡的單行內文：截斷，全文在 td 的 title */
+.detailText {
+  display: block;
+  @include text-truncate;
 }
 
 .th {
@@ -495,22 +559,28 @@
   color: var(--color-text-muted);
 }
 
+/* 長字串（IPv6、CIDR）在固定欄寬裡折行，不蓋到隔壁欄 */
+.wrapCell {
+  overflow-wrap: anywhere;
+}
+
 .nowrapCell {
   white-space: nowrap;
 }
 
 .detailCell {
-  max-width: 420px;
   @include text-truncate;
 }
 
-/* 名稱與「受保護」徽章不斷行：窄寬度時表格本來就能橫向捲動，斷行反而把徽章拆成兩行 */
+/* 名稱太長就折行（欄寬固定，不折會蓋到隔壁欄）；徽章自己不斷行，放不下時整顆換到下一行 */
 .snapName {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: $spacing-8;
+  gap: 4px $spacing-8;
+  max-width: 100%;
   font-weight: $font-weight-500;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .userCell {
@@ -521,13 +591,27 @@
 .userName {
   font-weight: $font-weight-500;
   color: var(--color-text-primary);
+  /* 沒有姓名時這裡寫的是 email：欄寬固定，太長就折行，不蓋到隔壁欄 */
+  overflow-wrap: anywhere;
 }
 
-/* 操作者欄不斷行：break-all 會在欄寬被詳細欄擠窄時把 email 拆成一字一行，表格本來就能橫向捲動 */
+/* 操作者的 email 單行截斷（欄寬固定），全文在 title；卡片展開區裡折行顯示全文 */
 .userEmail {
   font-size: $font-size-12;
   color: var(--color-text-muted);
-  white-space: nowrap;
+  @include text-truncate;
+}
+
+.table[data-layout="cards"] .userEmail {
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* 徽章文字很長（英文的動作名稱）時可以折行，不凸出欄位 */
+.badge.badgeWrap {
+  white-space: normal;
+  text-align: left;
 }
 
 /* ── Badge ── */

@@ -315,7 +315,7 @@ import MIcon from "../components/MIcon";
 | 後綴 | 用途 |
 |------|------|
 | `Out` | 元素離場動畫（如 `.powerMenuOut`） |
-| `Active` | 主動選中狀態（如 `.menuBtnActive`） |
+| `Active` | 主動選中狀態（如 `.tabActive`）；能用 `aria-selected`、`aria-expanded` 表達的狀態優先寫在屬性選擇器 |
 | `Disabled` | 禁用樣式（優先用 CSS `:disabled` 偽類） |
 
 ---
@@ -395,6 +395,7 @@ const presence = useDialogPresence(show);
 - 終端機與 VNC 控制台拆成外框與本體：`TerminalDialog`／`VncDialog` 只是 `Modal` 外框，`TerminalConsole`／`VncConsole`（標題列加畫面，自己沒有外框）同時嵌在資源詳情頁的「畫面」分頁。主控台的新行為要寫在本體，兩邊才會一起有。包住本體的外框要是直欄的 flex 容器並給定高度
 - 導覽用的 `data-guide` 等屬性直接傳給 `Modal`（掛在對話框本體），×、按鈕列分別用 `closeProps`、`actionsProps`
 - 前端所有對話框都建在 `Modal` 上，包括 `useConfirm`、`ConnectionDialog` 與終端機／VNC／課堂觀看畫面；不要再手寫遮罩
+- Esc（疊好幾層只關最上層）、Tab 鎖定、焦點移入與還原寫在 `hooks/useDialogKeyboard`，`Modal` 用的就是它。不是 `Modal` 但會蓋住整頁的東西（AI 助手的覆蓋模式）也用這個 hook，不要自己寫按鍵處理
 - 寬度分級（`size`）：確認框／命名框 `sm` 400px；小型單欄表單 `md` 640px；一般 `lg` 1100px；寬版（如 VNC）`xl` 1280px；錯誤 log 等寬內容 `log` 560px
 - 高度：`Modal` 卡片最高 `90vh`；畫面型對話框（VNC／終端機主控台、課堂觀看）自己把高度固定在 `88vh`
 - 全螢幕：可以全螢幕的對話框用 `:fullscreen` 偽類設 `max-width: 100%; height: 100%; border-radius: 0`（見 `ConsoleDialog.module.scss`）
@@ -420,6 +421,22 @@ if (!(await confirm({ title, message, confirmText, danger: true }))) return;
 - 內文：`$font-size-14` 次要色，加 `overflow-wrap: anywhere`（常插入主機名稱等連續長字串）
 - 進出場：遮罩 fadeIn 0.15s、卡片 slideUp 0.18s，Esc 可關閉
 
+#### 移到資源回收桶之後的提示
+
+刪除是「移到資源回收桶」的功能，成功後**一律用共用的 `useTrashedToast()`**（`hooks/useTrashedToast`），不要各頁自己寫 `toast.success("已移到資源回收桶")`：
+
+```jsx
+const trashedToast = useTrashedToast();
+trashedToast({ items: [{ kind: "template", id: template.id }], name: template.name });
+// 批量：items 放所有成功移進回收桶的項目，不給 name，提示寫「已將 N 筆移到資源回收桶」
+```
+
+- 文字統一成「已將「名稱」移到資源回收桶」，旁邊一顆「復原」；提示停 8 秒（滑鼠停在上面暫停倒數）
+- 按「復原」直接從回收桶還原（逐筆），成功後全站查詢失效、東西回到原本的清單；畫面自己存了一份資料的（編輯器、對話框）傳 `onRestored` 重抓
+- `kind`／`id` 跟資源回收桶 API 一致；後端刪除回應沒帶回收桶 id 的（例如備份要回 `trash_id`），先讓後端回傳再接
+- 直接刪除、不進回收桶的（平台沒登記的機器、快照）照舊用一般 toast，不放「復原」
+- toast 上的按鈕配色（`global.scss`）：結果型 toast（success／error／warning／info）的動作鈕跟著 toast 的語意色走——語意色字＋同色 14% 淡底，不放實心主色鈕（綠色成功提示裡一顆實心藍鈕會撞色）；無型別的詢問型 toast（桌面通知「允許」）要使用者做決定，維持實心主要鈕
+
 ### 按鈕
 
 按鈕一律使用 `_mixins.scss` 的按鈕 mixin 組（六款），**不要在頁面內重抄整組樣式**：
@@ -433,13 +450,16 @@ if (!(await confirm({ title, message, confirmText, danger: true }))) return;
 .btnGhostDanger   { @include btn-ghost($danger: true); }  // 淡紅底紅字變體（窄空間的刪除）
 .iconBtn          { @include btn-icon; }           // 32×32 圖示鈕，JSX 必帶 aria-label
 .iconBtnDanger    { @include btn-icon($danger: true); }   // 未 hover 前文字即為紅色
-.menuBtn          { @include btn-icon-secondary; } // 表格列的動作選單鈕（白底描邊），icon 一律 more_vert（⋮）
+.menuBtn          { @include btn-icon-secondary; } // 表格列的動作選單鈕（白底描邊），icon 一律 more_vert（⋮）；選單開著（aria-expanded="true"）時維持 hover 樣子
+.rowBtn           { @include btn-secondary; @include btn-row-compact; } // 表格列／卡片上跟 ⋮ 並排的文字鈕：高度壓到 32px，危險款換成 btn-danger-outline
 .dialogClose      { @include btn-dialog-close; }   // Dialog 專用右上關閉鈕：同 btn-icon($danger: true)，僅未 hover 無底色
 ```
 
 - 共用基底（mixin 內建）：高 36px、圓角 `$radius-8`、字級 14／500、
   hover 一律 `:not(:disabled)`、disabled 一律 `opacity: 0.5; cursor: not-allowed`
-- 頁面差異（寬度、margin、grid 位置）寫在 `@include` 之後；要更矮更小請先問是不是真的需要
+- 頁面差異（寬度、margin、grid 位置）寫在 `@include` 之後；要更矮更小請先問是不是真的需要。
+  唯一的例外是表格列／卡片上跟 ⋮ 並排的文字鈕：疊一層 `btn-row-compact`（32px、字級 13），不要自己寫高度
+- ⋮ 的「選單開著」不用另加 class：觸發鈕帶 `aria-expanded`，`btn-icon-secondary` 會自己顯示成按下的樣子
 - 既有頁面的「修飾類」家族（如表格列的 `.actionBtn.actionBtnDanger`）維持基類＋修飾寫法，
   但危險修飾類**未 hover 前文字就要是紅色**，且 hover 同樣必加 `:not(:disabled)`
 - 下拉選單裡的危險項（PowerMenu、頁首的 ⋮ ActionMenu）屬選單樣式，不在此六款之列
@@ -474,6 +494,26 @@ if (!(await confirm({ title, message, confirmText, danger: true }))) return;
 .attach    { @include chat-composer-btn($primary: false); }   // 36px 無底色附件鈕
 ```
 
+- AI 回覆的 markdown 一律用 `components/Markdown`（AI 助手、PVE 診斷助手、AI API 聊天共用），不要在頁面裡再 import `react-markdown` 或手寫一份 `.markdown` 樣式。清單符號、程式碼、表格、引用都在元件裡；外層訊息框只管字級、行高與文字顏色。`variant="compact"`（預設）給側欄與卡片裡的聊天，`variant="page"` 給整頁聊天（標題分級、深色程式碼區塊）。助手類讀得到畫面與機器資料、可能被帶歪，一律不傳 `trusted`：圖片不顯示、外部連結不能點；只有使用者自己的模型（AI API 聊天）傳 `trusted`，外部連結開新分頁
+- 程式碼區塊要能複製時傳 `copyCode`（目前是 AI API 聊天）：右上角放複製鈕，滑過或聚焦區塊才浮出、觸控裝置常駐，鈕放在 `<pre>` 外層，程式碼橫向捲動時不跟著跑
+- 複製一段文字一律用 `components/CopyButton`（28px 圖示鈕、平常無底色）：按下圖示換成打勾約 2 秒，名稱同時換成「已複製」，失敗才跳 toast；不另外跳成功 toast。深色程式碼區塊上傳 `tone="onCode"`
+- 標頭只有圖示的「新對話」鈕用 `add_comment`，不要用 `refresh`（看起來像重新整理，全站也不放重新整理鈕）
+- 回覆下方可點的卡片（相關頁面、流程步驟）共用同一款：白底細框、（序號）＋標題與一行說明，右邊的圖示說點了會怎樣（→ 換頁、⚙ 在助手裡就地完成）；hover 只換淡底，停用跟按鈕一樣 `.5`＋`not-allowed`。流程步驟的序號一律 1、2、3，就地完成的步驟也照排
+- 快速回覆晶片只有最新一則回覆的能按；使用者往下問了之後，舊回覆的晶片停用，避免把舊答案重送一次
+- 「正在查看○○」是一行 12px 的淡色小字，不加底色；查不到頁名就整行不顯示，不寫「SkyLab」
+- AI 助手的覆蓋模式（< 1440 或頁面要求覆蓋）蓋住整頁，行為跟對話框一樣：`role="dialog"`＋`aria-modal`、Esc 關閉、Tab 鎖在面板裡、關閉後焦點回到章魚按鈕；鍵盤處理用 `hooks/useDialogKeyboard`（見「Dialog / Modal」）。並排停靠時頁面還能用，不鎖
+
+#### 遠端畫面的標題列（終端機、控制台、教室觀看）
+
+網頁終端機、VM 控制台、教室觀看三種畫面共用 `components/Console`，不要各自手抄標題列：
+
+- `ConsoleHeader`：類型圖示、機器名稱、連線狀態（圓點＋文字）、動作鈕、×。標題只寫機器名稱，類型由圖示帶（滑過圖示看得到「終端機」，報讀時接在名稱前面）
+- 動作鈕一律規範款：只有圖示的用 `btn-icon-secondary`（32×32、帶 `aria-label`），帶字的用 `btn-secondary`＋`btn-row-compact`（32px）。終端機的「清除畫面」「重設終端機」標 `danger`，維持紅字細框（同 `btn-danger-outline` 的配色、尺寸不變）；收進 ⋮ 時選項也是紅字
+- 寬度不夠時（機器名稱被擠到要截字），標了 `collapsible` 的動作收進最後一顆 ⋮（共用 ActionMenu），全螢幕留在外面；放得下再自動展開。不用固定斷點，名稱長短不同收合時機也不同
+- `keepFocus`：按鈕用滑鼠按時不搶走畫面的鍵盤焦點，按完直接繼續打字
+- `ConsoleOverlay`：畫面還沒能看時的置中說明（連線中、連線失敗、連線已中斷），連不上與斷線一律帶「重新連線」，不寫「請重新整理」
+- 畫面區是深底，顏色一律用 `--color-code-*`；xterm 的配色要在程式裡給，從色票讀出來
+
 ### 表單（Form）
 
 表單欄位一律使用 `_mixins.scss` 的表單 mixin 組，**不要在頁面內另立一套字級與內距**：
@@ -503,6 +543,7 @@ if (!(await confirm({ title, message, confirmText, danger: true }))) return;
 - 展開的內容不接在收合列下面時（例如「顯示已失效的金鑰」把列併進上方表格，包不進收合元件裡），用按鈕版 `components/Disclosure/DisclosureToggle`（`open`＋`onToggle`），樣子同行內收合。「顯示更多／已失效」這類切換放在頁面底上，不要用淡底鈕：淡底鈕的色階是給白色卡片用的，低飽和主題（奶茶等）的頁面背景跟它的 hover 色幾乎一樣，滑過去按鈕會像消失
 - 自己控制開合的區塊（卡片標題列收合、「預覽」晶片展開的清單）一律包 `components/Collapse/Collapse`（`open`），高度用 grid 0fr↔1fr 過渡、內容同時淡入淡出，收合後內容仍掛著但 `inert`；不要寫 `{open && …}` 直接掛載／卸載，那樣沒有動畫。放在有 gap 的 flex 欄裡要傳 `gap`（px），收合時才不會多留一段空白
 - 成對的起訖時間（`input type="time"`）每格要約 130px 才放得下「下午 01:10」＋時鐘圖示；半欄放不下時讓那一列各佔整列（用卡片的 `@container`，不要讓時間欄縮到字被切掉）
+- 上限、配額這類「數字或不限」的欄位用共用 `components/LimitField`：數字欄＋下面的「無限制」勾選（值 0，勾了數字欄停用、灰字寫「無限制」）。可以留空回到預設的欄位（使用者管理的個人覆寫）把 `fallback` 設成 `""`，`placeholder` 寫出留空時實際套用的值（「依角色預設（20）」），不要做「依預設／自訂／無限」三選一下拉。選填 `unit`（填了數字才在欄位右側顯示）與 `hint`（欄位下一行說明）。資源政策頁、使用者管理的 AI API 額度在用
 > 放進 240px 以下的窄容器（側邊欄分頁）時用它的 `compact`（各段內距 8px）與 `fullWidth`（撐滿、各段平分）prop，
 > 不要在頁面 SCSS 覆寫元件內部的按鈕。
 
@@ -539,17 +580,18 @@ if (!(await confirm({ title, message, confirmText, danger: true }))) return;
 列表頁表格一律使用 `_mixins.scss` 的表格 mixin 組，**不要在頁面內重抄整組樣式**：
 
 ```scss
-.tableWrap { @include table-wrap; }        // 玻璃容器 + 圓角 + 橫向卷動
-.table     { @include table-base; min-width: 720px; }  // min-width 依內容自定，撐出卷動
+.tableWrap { @include table-wrap; }        // 玻璃容器 + 圓角
+.table     { @include table-base; }        // 內建卡片模式（規則四）
 .th        { @include table-th; }
 .tr        { @include table-tr; }          // 基底不含 hover，見下方規則
 .td        { @include table-td; }
 ```
 
 - 欄寬、對齊、特殊儲存格（`.thRight`、`.tdNowrap`…）等頁面差異寫在 `@include` 之後
-- RWD：表格區變窄時**先收次要欄位，收到底仍放不下才容器橫向卷動**（見規則四）；不做表格轉卡片
+- RWD：表格區變窄時**先收次要欄位，收到底仍放不下就改成卡片**（見規則四）；全站表格不橫捲
 - 表格嵌在既有卡片內時可只用 `table-base` / `table-th` / `table-tr` / `table-td`，省略外層 `table-wrap`
 - `<table>` 本身由 `components/DataTable`（TanStack Table，見[開發指南](/zh-TW/guides/development)）輸出，class 仍來自頁面自己的 SCSS Module：表格用 `className`、列用 `rowClassName(row)`、各欄在欄位定義的 `meta.thClassName`／`meta.tdClassName`
+- **操作欄一律靠右**：欄位 `meta` 設 `align: "end"`，表頭與按鈕都貼齊右緣，各列最右邊的 ⋮ 上下對齊，有幾顆按鈕都一樣。在最後一欄時右側留白 24px（比其他欄多一階），表頭「操作」與按鈕右緣對齊；`useTableFit` 的欄寬要算進左 16＋右 24px 內距（一顆 32px 圖示鈕至少 72px）。樣式由 `table-base` 內建（`data-align="end"`），頁面不另寫 `text-align`／`justify-content`／`padding-right`；自己畫 `<td>` 的列（群組列、建立中的列）要自己標 `data-align="end"`
 
 #### 規則一：整列 hover 變色 = 這一列可以點
 
@@ -588,40 +630,58 @@ if (!(await confirm({ title, message, confirmText, danger: true }))) return;
 `MIcon` 一律 `aria-hidden`，螢幕閱讀器讀不到。若圖示編碼的資訊
 就寫在緊鄰的文字裡（型別、分類），它只是版面慣性，拿掉讓文字說話即可。
 
-#### 規則四：窄版先收欄，收到底才橫捲並固定首尾欄
+#### 規則四：窄版先收欄，收到底仍放不下就改成卡片
 
-筆電（1366 寬）的表格區約 944px，1440 寬開著 AI 助手時只剩約 567px。欄位多的表格整張橫捲時，
-第一欄（這一列是誰）會被捲出畫面。所以表格區變窄時：
+筆電（1366 寬）的表格區約 944px，1440 寬開著 AI 助手時只剩約 554～567px，手機只有約 325～380px。
+欄位多的表格整張橫捲時，第一欄（這一列是誰）與操作鈕會被捲出畫面、切掉一半。所以表格區變窄時：
 
 1. **依重要度收欄**：次要欄位收起，內容改畫在主欄裡的小字行（名稱欄第二行、狀態徽章底下）
-2. **收到底仍放不下才橫捲**，並固定第一欄（捲到哪都看得到是哪一列）；中間還留得下 160px 捲動空間時連最後一欄（操作）也固定
+2. **收到底仍放不下就改成卡片**（一列一張），任何寬度都一樣，**全站不橫捲**。不為了留住表格去縮欄寬（名稱會更常折行）：1440 開著 AI 助手放不下的表就是卡片
 
 ```jsx
 // 欄寬與收合順序只寫在這裡（模組層級常數）；fold 小的先收，沒有 fold 的欄永遠顯示
 const FIT_COLUMNS = Object.freeze([
+  { id: "select", width: 36, select: true },     // 勾選框欄：卡片模式放在卡片左上
   { id: "name", width: 230 },
   { id: "node", width: 85, fold: 1 },
   { id: "status", width: 150 },
   { id: "actions", width: 180 },
 ]);
+const CARD_DETAILS = Object.freeze(["node"]);     // 沒有詳情頁的表：點卡片原地展開列出的欄
 
 const fit = useTableFit(FIT_COLUMNS);             // hooks/useTableFit
-<div ref={fit.ref} className={styles.tableWrap}>  // 量會橫捲的那一層
-  <DataTable table={table} fit={fit} className={styles.table} />
+<div ref={fit.ref} className={styles.tableWrap}>  // 量表格外框
+  <DataTable table={table} fit={fit} cardDetails={CARD_DETAILS} className={styles.table} />
 </div>
 
-// 主欄（或自己畫 <td> 的列）用 context 判斷哪些欄收起了
+// 主欄（或自己畫 <td> 的列）用 context 判斷哪些欄收起了、是不是卡片
 const fit = useTableFitContext();                 // components/DataTable/TableFitContext
-{fit.isFolded("node") && <small>{resource.node}</small>}
+{fit.isFolded("node") && !fit.cards && <small>{resource.node}</small>}
 ```
 
 - `DataTable` 收到 `fit` 時自己畫 `<colgroup>` 與 `min-width`，跳過收起欄的表頭與儲存格；SCSS 只留 `table-layout: fixed`，**不再寫欄寬 class 與 min-width**
+- 表格比欄寬合計寬時，多出來的寬度預設按比例分給每一欄，操作欄、徽章欄會空出一截，長名稱照樣折行。名稱這類會換行的欄設 `grow: true`：多出的寬度全給它，其他欄固定在設定值；`width` 仍是它的最小寬度，收欄照算（資源回收桶）
 - 自己畫 `<td>` 的列（群組列、建立中的列）要用 `useTableFitContext()` 跳過收起的欄，欄數才會對齊
 - 收起的內容放進「意思最近」的主欄：身分類（節點、環境、來源、VMID）進名稱欄，狀態類（IP、到期日、可見範圍）進狀態欄；光看值看不出是什麼的加欄名（「到期日 2026/12/31」）
-- 至少算到兩個寬度：1366 筆電（944px）不用捲；1440 開著 AI 助手（567px）收到只剩主要欄也放得下
-- 固定欄由 `table-base` 內建（`data-overflow="start|both"` 時才生效）。有自己底色的列（群組列、hover）用 `@include table-row-bg(色)` 設底色，固定欄才會跟同一列同色
-- 第一欄是勾選框時，在它的欄位設 `pinNext: true`：橫捲時勾選框和後面的名稱欄一起固定。表身要自己組（例如群組列和虛擬化的列各一個 tbody）時用 `DataTableShell`，收欄的 colgroup、min-width 與 context 由它處理
-- 目前用在：我的資源、資源管理、機器範本、GPU 管理、我的申請、AI API 金鑰與申請紀錄、AI 金鑰申請審核、AI 金鑰管理、AI 監控、課程環境範本管理、IP 管理、背景任務、稽核日誌、系統監控
+- 至少算到兩個寬度：1366 筆電（944px）不用收到底；1440 開著 AI 助手（約 554px）放不下就是卡片，要確認卡片看起來對
+- 有自己底色的列（群組列、hover、勾選）用 `@include table-row-bg(色)` 設底色，卡片模式整張卡片吃這個色
+- 表身要自己組（例如群組列和虛擬化的列各一個 tbody）時用 `DataTableShell`，收欄的 colgroup、min-width、卡片模式與 context 由它處理
+
+**卡片模式**（`data-layout="cards"`，樣式由 `table-base`／`table-wrap` 內建）：
+
+- **版面依「第幾個一般儲存格」排**：第 1 格（名稱＋一行灰色說明）在左上、第 2 格（狀態徽章或主要數值）靠右；第 3 格起各佔一整行；三格以上時最後一格是操作，排在最底下、按鈕靠右（左邊可以放 IP 這類資訊，給它 `margin-right: auto`；一行放不下時按鈕整組換到下一行，不擠壓按鈕）。只有名稱與操作兩格（沒有狀態欄）時，操作欄標了 `align: "end"` 就照樣排在最底下，不擠在名稱右邊。表頭不顯示
+- **卡片不是把表格內容照搬**：只留「認得出是哪一列＋狀態＋1～2 項關鍵資訊」，儲存格用 `useTableFitContext().cards` 只畫主要資訊；收起欄的小字行在卡片上不畫。收到底後的欄位組合不適合這個排法（例如第二格是一大段文字）時，在欄位設 `cardFold: true`：表格模式照樣顯示、卡片模式才收，內容改畫進主欄
+- **其餘資訊點卡片看**：有詳情頁／詳情彈窗的表，點卡片走原本入口（列自己的 `onClick`）；沒有的傳 `cardDetails`（欄位 id 陣列），卡片右上多一顆開合鈕，點卡片（按鈕、連結、輸入框以外的地方）原地展開（共用 `Collapse`），依序列出「欄名：值」。欄名取表頭，表頭不是純文字時在欄位 `meta` 設 `cardLabel`；不是一欄的資訊（例如表格裡寫在名稱底下的說明）寫成 `{ id, label, render }`，render 回傳空值時那一項不列；儲存格在展開區收到 `cardDetail: true`，需要時畫完整版（例如位址全部列出、不再摺疊）；頁面自己的展開列在卡片模式不畫，內容改放展開區
+- **要直接改的欄位**（表格裡可編輯的輸入欄）：卡片上照樣可以改，在欄位 `meta` 設 `tdProps: { "data-card-part": "row" }`，那一格不算進名稱／狀態／操作的位置、自己佔一整行；卡片沒有表頭，欄名寫在輸入欄上一行。狀態欄排在它後面時，徽章改畫在名稱那一格的右邊（資源政策頁的 AI 模型每人上限）
+- **操作**：每張卡片只放一顆主要動作（保留文字）＋⋮（`ActionMenu`），其他動作進選單；核准／駁回、編輯／刪除兩顆圖示鈕這種成對的保留兩顆
+- **勾選框**：勾選欄在 `FIT_COLUMNS` 設 `select: true`，卡片模式放在卡片左上（儲存格標 `data-card-part="select"`）；自己畫的列在同一個位置放別的控制（群組開合鈕）或留空時也要標，名稱才不會被排到第二格。批量列（`BatchBar`）不變
+- 底色分兩種，看外層那張卡片裡除了表格還有沒有別的東西：
+  - **外層只裝表格**（`table-wrap`，或外層卡片裡只有一張表，例如資源詳情的快照、備份、操作紀錄）：卡片模式時外層變透明（背景、框線、陰影、模糊都拿掉），每列自己是玻璃卡，直接放在頁面背景上，不要卡片裡再疊卡片。`table-wrap` 內建；自己的外層卡片加 `@include table-cards-bare("> .量寬那一層 > table")`。框線只改透明、內距不動，`useTableFit` 量到的寬度切換前後才會一樣；空狀態、載入中沒有表格，外層照常顯示
+  - **外層還有標題或其他內容**（資源監控的節點用量、Top 5、挖礦事件、系統健康任務，資源政策的兩張表，資源詳情的防火牆規則）：外層卡片照舊，小卡片是白底細框（玻璃卡裡的內容區塊一律白底）
+- 我的資源：群組列與展開的機器列接成同一張卡；卡片上是「名稱＋狀態」、一行說明（系統，有環境名稱與到期日才多寫；預設的 Custom 不寫）、按鈕列左邊的 IP 與對外網址（機器開著才放）。說明行一段一個 `<span>`、分隔點由樣式畫（`CardMeta`／`.cardMeta`），折行時整段換行，行尾不會掛著一個點
+- 目前用在：我的資源、資源管理、機器範本、GPU 管理、我的申請、AI API 金鑰與申請紀錄、AI 金鑰申請審核、AI 金鑰管理、AI 監控、課程環境範本管理、IP 管理、背景任務、稽核日誌、系統監控、資源回收桶、資源政策（個別使用者覆寫、AI 模型每人上限）、資源詳情（快照、備份、操作紀錄、防火牆規則；欄寬集中在 `detail/tableFit.js`，使用導覽的示範表共用同一份）
+- 主欄不是第一欄的表（防火牆規則的主欄是 Port，前面還有順序與方向）：前面的欄設 `fold`／`cardFold`，卡片上由主欄那一格畫成標題（方向徽章＋協定 Port）；沒有表頭可看的值帶上欄名（「來源 10.0.0.0/24」），不留一個單獨的「任意」
+- 例外：AI 導師檢查的檢查項目表有自己的卡片版（依工作區寬度的容器查詢，窄於 700px 改卡片），不走 `useTableFit`；它一樣不橫捲
 
 #### 規則五：資料多時依性質挑分頁、虛擬捲動或載入更多
 
@@ -631,6 +691,7 @@ const fit = useTableFitContext();                 // components/DataTable/TableF
 | 虛擬捲動：`hooks/useVirtualRows`（滿 60 列才啟動） | 要一次看全部、上下捲著比較，不想切頁 | 資源管理 |
 | 載入更多（每次 20 筆） | 依時間排序、幾乎只看最近幾筆的紀錄 | 目前沒有（AI API 我的用量明細原本是，近 90 天動輒上百筆、要往前翻，2026-11 改成分頁） |
 
+- 每頁 50 筆是給「整頁只有這張表」的管理清單。清單排在別的內容底下時（AI API 我的用量的細項紀錄，上面還有統計與圖表）改成每頁 10 筆，分頁列才不用捲好幾個螢幕才按得到；頁數變多，要配一個最常用的篩選（那張表是「全部／成功／失敗」），不要讓人一頁一頁翻著找
 - 使用者自己的少量資料（自己的金鑰、機器）全部列出就好，次要的（已失效）摺疊起來
 - 分頁列一律用 `components/Pagination`，不要在頁面裡手抄。頁面只傳「共 N 筆」（`info`），目前頁由頁碼標示，不再寫「第 x / y 頁」；箭頭與頁碼的文字由元件自己翻譯
 - 頁碼固定 7 格（頭尾各一、目前頁前後各一，靠近頭尾改連續五格），換頁時寬度不跳；目前頁主色實心白字，其他頁碼沒底沒框、hover 淡底
@@ -705,9 +766,10 @@ const selected = shown.filter((r) => selection.isSelected(r.id));
 - **只勾得到看得見的**：`useRowSelection` 只認傳進去的那些 id；換篩選、翻頁、刷新後消失的自動取消勾選，免得切回來才發現它還勾著、被一起操作
 - **動作**：只送給適用的那幾筆（停用只送啟用中的…），全都不適用就停用按鈕，`title` 說明會略過幾筆；送出時 `progress` 讓整條換成「正在…  3 / 10」；做完靜默刷新，成功的取消勾選、**失敗的保留勾選**（`selection.replace`）可以直接再試
 - **回不去的動作**（刪除、移除、封存、拒絕）用 `danger`，放在 `BatchDivider` 後面的最右邊，先確認並列出名稱（最多 5 個，其餘「等 N」）
+- **窄的時候**（批量列 480px 以下，以容器寬度判斷）動作整組換到下一行靠右，`BatchDivider` 隱藏，不會一顆在上一行、一顆掉到下一行
 - **批量審核（核准／拒絕）**用共用的 `components/BatchReviewDialog`：列出這次會處理的項目（最多 5 筆）＋一段共用的審核備註（選填，寫進每一筆）；`tone="reject"` 是紅色警告圖示＋危險鈕，`tone="approve"` 是主色圖示＋主要鈕。核准放一般動作、拒絕放 `BatchDivider` 後面。核准會佔用資源的（申請審核由後端挑節點並預留）`runBatch` 傳 `concurrency: 1` 一筆一筆送，失敗的保留勾選並把原因帶進提示
 - 沒有後端批量 API 時用 `utils/runBatch` 逐筆呼叫單筆 API（預設同時 4 筆，一筆失敗不影響其他筆）
-- 勾選中的列底色用 `@include row-selected;`（自己就是卡片的清單列傳 `var(--color-surface)`）
+- 勾選中的列底色：表格的 `<tr>` 用 `@include table-row-selected;`（表格模式疊在每一格上，改成卡片時淡主色疊在整張卡片的底色上，卡片不會變透）；自己就是卡片的清單列用 `@include row-selected(var(--color-surface));`
 - 導覽用的 `data-guide` 等屬性可以直接傳給 `DataToolbar`（掛在工具列外框），讓導覽步驟框住整條「篩選＋搜尋」；只想框住搜尋框時傳給 `ToolbarSearch`
 - **搜尋框**一律用 `ToolbarSearch`（36px，Esc 清除），不要手寫；需要明顯的清除鈕時加 `clearable`，有字時右側出現 ✕，清完游標留在框裡
 - **加了勾選欄要重算寬度**：清單列用 grid 時，一行排完或分兩行要看**容器寬度**（`container-type: inline-size`＋`@container`），不要看視窗——側邊欄出現（≥1024）後內容比 992 時還窄，用視窗切會在 1024～1180 之間撐出橫向捲動
@@ -835,7 +897,7 @@ function closeMenu() {
 | 基礎卡片 | 1 | 一般卡片 |
 | 卡片 hover / 選單 | 50 | 容器內的 Dropdown 選單 |
 | 側邊欄／Sticky Header | 100 | 側邊欄與頁面頂部的列 |
-| Portal 浮層 | 150 | portal 到 body 的 Dropdown（如 `components/PowerMenu`）；AI 助手的章魚 FAB 與提示泡泡也在這層 |
+| Portal 浮層 | 150 | portal 到 body 的 Dropdown（如 `components/PowerMenu`）；AI 助手的章魚 FAB 與提示泡泡也在這層。用 `useAnchoredMenu` 的選單從對話框、AI 助手這類較高的浮層裡打開時，會自動疊到那一層之上（不然被畫在對話框後面、點不到），頁面不用自己調 |
 | Dialog / Modal | 300 | 全頁覆蓋 Dialog |
 | AI 助手 | 2000（`$z-ai-assistant`） | 高於一般對話框，對話框開著時仍可使用 |
 | 畫面型對話框 | 2100（`$z-screen-dialog`） | `Modal layer="screen"`（VNC、終端機、課堂觀看）：AI 讀不到的內容直接蓋過助手 |

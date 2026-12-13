@@ -31,7 +31,7 @@ const allCoursesButton = () => [...host.querySelectorAll("button")].find((button
 it("shows real empty states and hides all courses when there is no course", async () => {
   await render();
   expect(host.textContent).toContain("HomeOverview.noMachines");
-  expect(host.textContent).toContain("StudentHomePage.noPublishedCoursesTitle");
+  expect(host.textContent).toContain("StudentCoursesPage.emptyTitle");
   expect(host.textContent).toContain("StudentHomePage.noQuickTemplatesTitle");
   expect(allCoursesButton()).toBeUndefined();
 });
@@ -116,7 +116,7 @@ it("disables unavailable machines and distinguishes failed loads from empty data
   expect(launch.disabled).toBe(true);
   expect(host.textContent).toContain("StudentHomePage.errorTitle");
   expect(host.textContent).toContain("HomeOverview.templatesFailed");
-  expect(host.textContent).not.toContain("StudentHomePage.noPublishedCoursesTitle");
+  expect(host.textContent).not.toContain("StudentCoursesPage.emptyTitle");
 });
 
 it("shows only the first four machines in resource order", async () => {
@@ -175,8 +175,9 @@ it("prints each course as a ticket with only the schedule fields the API has", a
   expect(live.textContent).toContain("CourseTicket.teacher");
   expect(live.textContent).toContain("今天");
   expect(live.textContent).toContain("E301");
-  /* 票根只有條碼花紋（固定 24 條加上中間 23 個間隔），沒有題數或進度文字 */
-  expect(live.querySelector('[aria-hidden="true"]').children).toHaveLength(47);
+  /* 票根左邊寫明入口，右半是條碼花紋（固定 24 條加上中間 23 個間隔），沒有題數或進度文字 */
+  expect(live.querySelector('[class*="open"]').textContent).toContain("CourseTicket.open");
+  expect(live.querySelector('[class*="barcode"]').children).toHaveLength(47);
   expect(live.textContent).not.toContain("StudentCoursesPage.questions");
   expect(live.textContent).not.toContain("CourseTicket.solved");
 
@@ -188,8 +189,8 @@ it("prints each course as a ticket with only the schedule fields the API has", a
   expect(practice.textContent).not.toContain("CourseTicket.room");
   expect(practice.textContent).not.toContain("CourseTicket.noQuestions");
   /* 每張票都有條碼，花紋依課程 id 而不同 */
-  const pattern = (node) => [...node.querySelector('[aria-hidden="true"]').children].map((bar) => bar.style.flexGrow).join(",");
-  expect(practice.querySelector('[aria-hidden="true"]').children).toHaveLength(47);
+  const pattern = (node) => [...node.querySelector('[class*="barcode"]').children].map((bar) => bar.style.flexGrow).join(",");
+  expect(practice.querySelector('[class*="barcode"]').children).toHaveLength(47);
   expect(pattern(practice)).not.toBe(pattern(live));
 });
 

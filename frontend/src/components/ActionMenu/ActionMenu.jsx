@@ -21,6 +21,7 @@ const ITEM_SELECTOR = '[role="menuitem"]:not(:disabled)';
  * - header 是選項上方的說明區（例如帳號選單的頭像、姓名），不能聚焦，下面自動接一條分隔線。
  * - placement="side" 給側欄底部的選單，貼著側欄外緣彈出（見 useAnchoredMenu）。
  * - 底色一律是 popover-glass（跟側欄彈出同一套玻璃，隨介面風格與主題色變）。
+ * - 平常 portal 到 body；觸發鈕在全螢幕的元素裡時改放進那個元素（全螢幕只畫得出它底下的東西）。
  *
  * items: [{ key, label, icon?, onSelect, danger?, disabled?, title?, separatorBefore? }]
  * 危險項（刪除、封存）放最後並加 separatorBefore，跟一般動作用分隔線隔開。
@@ -90,6 +91,12 @@ export default function ActionMenu({
         </Fragment>
       ))}
     </div>,
-    document.body,
+    portalTarget(anchorRef?.current),
   );
+}
+
+/* 觸發鈕在全螢幕的元素裡（終端機、控制台全螢幕）時選單要放進那個元素：全螢幕只畫得出它底下的東西 */
+function portalTarget(anchor) {
+  const fullscreen = typeof document !== "undefined" ? document.fullscreenElement : null;
+  return fullscreen && anchor && fullscreen.contains(anchor) ? fullscreen : document.body;
 }

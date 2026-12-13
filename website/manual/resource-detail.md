@@ -18,7 +18,7 @@ The VMID is shown only to teachers and administrators.
 
 ## Before you start
 
-- Power actions (start, shut down, reboot) and deletion are on the [My Resources](/manual/my-resources) list, not on this page. The console is in both places: a button on the list, and the **Screen** tab here.
+- Power actions (start, shut down, reboot) and deletion are on the [My Resources](/manual/my-resources) list. The only one on this page is **Start** on the **Screen** tab when the machine is off. The console is in both places: a button on the list, and the **Screen** tab here.
 - Many actions run in the background. Their progress is visible on the [Background Jobs](/manual/jobs) page.
 
 ## Step by step
@@ -70,7 +70,7 @@ In **Connection & Credentials** on the Overview tab:
 1. Open **Specifications**. The card shows the current CPU cores, memory and disk, each with a slider and a number box; a marker on each slider shows the current value.
 2. Move the sliders or type values. Below each slider you see the change compared with the current value.
 3. Fill in **Reason for Request** (at least 10 characters).
-4. Click **Submit Request**. A notice "Spec change request · Pending Review" appears and the form locks until the request is finished or cancelled.
+4. Click **Submit Request**. A notice "Spec change request · In Review" appears and the form locks until the request is finished or cancelled.
 5. An administrator reviews it on [Request Review](/manual/request-review).
 6. When the notice turns to "Approved · Ready to Apply", click **Apply New Specs** and confirm **Shut down and apply**. A running VM is shut down, reconfigured and started again (about 1–3 minutes). Container CPU and memory changes apply live without a restart. Save your work inside the machine first.
 7. While the change is being applied the notice reads **Applying** and updates by itself.
@@ -198,9 +198,9 @@ Class machines cannot be shared or transferred. The new owner's quota must have 
 ### Use the machine's screen
 
 1. Open the **Screen** tab. A VM shows its remote desktop and a container its terminal: the same screen the **Enter** button on My Resources opens, placed in the page instead of a window.
-2. The bar above the screen shows the connection status and the screen's own buttons: **Ctrl+Alt+Del** and **Paste text** for a VM, **Clear** and **Reset** for a terminal, and the fullscreen icon.
+2. The bar above the screen shows the machine's name, the connection status and the screen's own buttons: **Ctrl+Alt+Del** and **Paste text** for a VM, **Clear screen** and **Reset terminal** for a terminal, and the fullscreen icon. When it is too narrow, the buttons other than fullscreen move into **More actions** (⋮). If the screen can't connect or the connection drops, it offers **Reconnect**.
 3. Click inside the screen to give it the keyboard, then work as usual.
-4. When the machine cannot be used, the tab says why instead of connecting: it is not running, it is still starting, or it is outside its approved time window. The screen appears by itself once the machine is running.
+4. When the machine cannot be used, the tab says why instead of connecting: it is not running, it is still starting, or it is outside its approved time window. When the machine is off you can click **Start** right there; the screen appears by itself once the machine is running.
 
 The tab has its own address (`?tab=screen`), so you can reload it, or open it in another browser tab to see two machines side by side. Leaving the tab disconnects. A container's terminal is kept for a while (15 minutes by default), so coming back brings its screen back.
 

@@ -1,4 +1,7 @@
 {
+  "CopyButton.copied": "Copied",
+  "CopyButton.failed": "Couldn't copy. Select the text manually.",
+  "Markdown.copyCode": "Copy code",
   "TotpEnrollment.step1": "Install Google Authenticator (or another authenticator app such as Microsoft Authenticator or Authy) on your phone.",
   "TotpEnrollment.step2": "In the app, choose \"Scan a QR code\" and scan the image below. If you cannot scan it, enter the key manually instead.",
   "TotpEnrollment.step3": "Enter the 6-digit code shown in the app to finish setup.",
@@ -67,7 +70,6 @@
   "AiFloatingChat.pageDefaultSuggestion1": "Recommend a machine spec for me",
   "AiFloatingChat.pageDefaultSuggestion2": "I want to request a machine",
   "AiFloatingChat.pageDefaultSuggestion3": "What features are available?",
-  "AiFloatingChat.pageDefaultTitle": "SkyLab",
   "AiFloatingChat.pageGuideButton": "Page guide",
   "AiFloatingChat.pageGuideQuestion": "How do I use this page?",
   "AiFloatingChat.pointAtButton": "Show me on screen",
@@ -206,6 +208,7 @@
   "ClassroomWatchDialog.statusConnecting": "Connecting",
   "ClassroomWatchDialog.statusTakenOverSuffix": " · Taken over",
   "ClassroomWatchDialog.takeControl": "Take control",
+  "ConsoleHeader.moreActions": "More actions",
   "ConnectionDialog.actionAccept": "Allow",
   "ConnectionDialog.actionDrop": "Drop",
   "ConnectionDialog.actionReject": "Reject",
@@ -499,6 +502,7 @@
   "Pagination.page": "Page {{page}}",
   "Pagination.jump": "Go to page <input/>",
   "Pagination.jumpLabel": "Go to page (1–{{totalPages}})",
+  "DataTable.cardDetails": "Details",
   "FeedbackDialog.title": "Report a problem or suggestion",
   "FeedbackDialog.hint": "Found a problem or have an idea? Tell us here, and attach a screenshot if it's hard to describe. Only administrators can see it.",
   "FeedbackForm.category": "Feedback type",
@@ -517,5 +521,6 @@
   "FeedbackForm.imageAlt": "Image {{index}}",
   "FeedbackForm.removeImage": "Remove image {{index}}",
   "FeedbackForm.tooManyImages": "You can attach at most {{max}} images to one feedback",
-  "FeedbackForm.imageTooLarge": "The image is too large: still over {{max}} MB after shrinking"
+  "FeedbackForm.imageTooLarge": "The image is too large: still over {{max}} MB after shrinking",
+  "LimitField.unlimited": "Unlimited"
 }

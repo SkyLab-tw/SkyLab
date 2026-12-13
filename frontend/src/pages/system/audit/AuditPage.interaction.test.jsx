@@ -216,6 +216,31 @@ describe("窄版收欄", () => {
     expect(time).toContain("10.0.0.8");
     expect(details.indexOf("resource_start")).toBe(0);
     expect(details).toContain("Started VM");
-    expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+    expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
+  });
+
+  test("手機（約 325px）：一筆一張卡片，時間＋操作徽章、使用者、內容；email、VMID、IP 點卡片展開", async () => {
+    await renderAt(325);
+
+    expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+    const cardCells = [...host.querySelectorAll("tbody tr > td:not([data-card-part])")];
+    expect(cardCells).toHaveLength(2);
+    const [time, content] = cardCells;
+    /* 時間欄佔滿卡片：時間＋操作徽章、使用者、內容都在這一格；內容欄空著（table-cards 藏起來） */
+    expect(time.textContent).toContain("resource_start");
+    expect(time.textContent).toContain("王小明");
+    expect(time.textContent).toContain("Started VM");
+    expect(time.textContent).not.toContain("a@campus.edu.tw");
+    expect(time.textContent).not.toContain("10.0.0.8");
+    expect(content.childNodes).toHaveLength(0);
+
+    await act(async () => { time.click(); });
+    const details = host.querySelector("[data-card-part='details']");
+    expect([...details.querySelectorAll("dt")].map((dt) => dt.textContent)).toEqual(["AuditPage.colUser", "VMID", "IP"]);
+    const values = [...details.querySelectorAll("dd")].map((dd) => dd.textContent);
+    expect(values[0]).toContain("a@campus.edu.tw");
+    /* IP 在自己那一行，使用者底下不重複 */
+    expect(values[0]).not.toContain("10.0.0.8");
+    expect(values.slice(1)).toEqual(["101", "10.0.0.8"]);
   });
 });

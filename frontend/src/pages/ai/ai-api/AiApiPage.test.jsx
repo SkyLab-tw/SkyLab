@@ -36,7 +36,17 @@ vi.mock("react-i18next", async (importOriginal) => ({
 }));
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => null }));
 vi.mock("../../../components/RrdChart/RrdChart", () => ({
-  default: ({ data = [] }) => <div data-testid="daily-chart">{data.map((point) => point.time).join("|")}</div>,
+  default: ({ data = [], legend, niceScale, formatTick, formatValue }) => (
+    <div
+      data-testid="daily-chart"
+      data-legend={String(Boolean(legend))}
+      data-nice-scale={String(Boolean(niceScale))}
+      data-tick={formatTick?.(40000)}
+      data-value={formatValue?.(125405)}
+    >
+      {data.map((point) => point.time).join("|")}
+    </div>
+  ),
 }));
 vi.mock("../../../components/SegmentedControl/SegmentedControl", () => ({
   default: ({ options = [], value, onChange, ariaLabel }) => (
@@ -193,6 +203,153 @@ describe("AiApiPage my usage", () => {
       if (previousTz === undefined) delete process.env.TZ;
       else process.env.TZ = previousTz;
     }
+  });
+
+  test("逐日用量圖有圖例、刻度用 K 寫法且上限取整、滑過的數值不帶小數", async () => {
+    mocks.getMyUsage.mockResolvedValue({
+      ...usage(3),
+      daily: [{ date: "2026-10-10", input_tokens: 125405, output_tokens: 40000 }],
+    });
+    await renderPage();
+    await flush();
+    const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
+    await act(async () => { usageTab.click(); });
+    await flush();
+
+    const chart = host.querySelector('[data-testid="daily-chart"]');
+    expect(chart.dataset.legend).toBe("true");
+    expect(chart.dataset.niceScale).toBe("true");
+    expect(chart.dataset.tick).toBe("40K");
+    expect(chart.dataset.value).toBe("125,405");
+  });
+
+  describe("細項紀錄的分頁與「全部／成功／失敗」篩選", () => {
+    const record = (id, status) => ({
+      id,
+      route: "model",
+      api_key_name: "課堂金鑰",
+      api_key_prefix: "ccai_demo",
+      model_name: "demo-model",
+      call_type: "chat_completion",
+      input_tokens: 3,
+      output_tokens: 4,
+      total_tokens: 7,
+      request_duration_ms: 100,
+      status,
+      error_message: status === "success" ? null : "upstream timeout",
+      created_at: "2026-09-25T09:09:00Z",
+    });
+    const panel = () => host.querySelector('[data-guide="ai-usage-records"]');
+    const filterButton = (value) => panel().querySelector(`[data-group="AiApiPage.recordFilterLabel"] [data-value="${value}"]`);
+    const lastParams = () => mocks.getMyUsageRecords.mock.calls.at(-1)[0];
+
+    async function openUsageTab() {
+      await renderPage();
+      await flush();
+      const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
+      await act(async () => { usageTab.click(); });
+      await flush();
+    }
+
+    test("每頁 10 筆；切到成功或失敗帶 status 並回到第一頁，切回全部就不帶", async () => {
+      mocks.getMyUsage.mockResolvedValue(usage(30));
+      mocks.getMyUsageRecords.mockImplementation(async (params) => {
+        if (params.status === "failed") return { data: [record("failed-1", "error")], count: 1 };
+        if (params.status === "success") return { data: [record("ok-1", "success")], count: 29 };
+        return { data: [record(`ok-${params.skip}`, "success")], count: 30 };
+      });
+      await openUsageTab();
+
+      expect(lastParams()).toMatchObject({ skip: 0, limit: 10 });
+      expect(lastParams()).not.toHaveProperty("status");
+      expect(filterButton("all").getAttribute("aria-pressed")).toBe("true");
+      /* 三段：全部、成功、失敗 */
+      expect([...panel().querySelectorAll('[data-group="AiApiPage.recordFilterLabel"] button')].map((b) => b.dataset.value))
+        .toEqual(["all", "success", "failed"]);
+
+      /* 先翻到第 2 頁，再開篩選：要回到第一頁（skip 0） */
+      const pageTwo = [...panel().querySelectorAll("button")].find((button) => button.textContent.trim() === "2");
+      await act(async () => { pageTwo.click(); });
+      await flush();
+      expect(lastParams()).toMatchObject({ skip: 10, limit: 10 });
+
+      await act(async () => { filterButton("failed").click(); });
+      await flush();
+      expect(lastParams()).toMatchObject({ skip: 0, limit: 10, status: "failed" });
+      expect(panel().textContent).toContain("AiApiPage.recordStatusError");
+
+      await act(async () => { filterButton("success").click(); });
+      await flush();
+      expect(lastParams()).toMatchObject({ skip: 0, limit: 10, status: "success" });
+      expect(panel().textContent).not.toContain("AiApiPage.recordStatusError");
+
+      await act(async () => { filterButton("all").click(); });
+      await flush();
+      expect(lastParams()).toMatchObject({ skip: 0, limit: 10 });
+      expect(lastParams()).not.toHaveProperty("status");
+    });
+
+    test("篩不到時依篩選說結果，篩選還在、可以切回全部", async () => {
+      mocks.getMyUsage.mockResolvedValue(usage(1));
+      mocks.getMyUsageRecords.mockImplementation(async (params) => {
+        if (params.status === "failed") return { data: [], count: 0 };
+        if (params.status === "success") return { data: [], count: 0 };
+        return { data: [record("ok-1", "success")], count: 1 };
+      });
+      await openUsageTab();
+
+      await act(async () => { filterButton("success").click(); });
+      await flush();
+      expect(panel().textContent).toContain("AiApiPage.usageRecordsNoSuccess");
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsNoFailed");
+
+      await act(async () => { filterButton("failed").click(); });
+      await flush();
+      expect(panel().textContent).toContain("AiApiPage.usageRecordsNoFailed");
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsNoSuccess");
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsEmpty");
+      expect(filterButton("failed").getAttribute("aria-pressed")).toBe("true");
+
+      await act(async () => { filterButton("all").click(); });
+      await flush();
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsNoFailed");
+      expect(panel().querySelector('[aria-expanded="false"]')).not.toBeNull();
+    });
+
+    test("這段期間完全沒有呼叫時不放篩選", async () => {
+      mocks.getMyUsage.mockResolvedValue(usage(0));
+      mocks.getMyUsageRecords.mockResolvedValue({ data: [], count: 0 });
+      await openUsageTab();
+
+      expect(panel().textContent).toContain("AiApiPage.usageRecordsEmpty");
+      expect(panel().querySelector('[data-group="AiApiPage.recordFilterLabel"]')).toBeNull();
+    });
+  });
+
+  test("按模型統計：模型名稱帶 title（截斷時看得到全名），輸入、輸出前面有窄版才顯示的字樣", async () => {
+    mocks.getMyUsage.mockResolvedValue({
+      ...usage(249),
+      by_model: { "gemma4-26b-a4b-it": { calls: 202, input_tokens: 380000, output_tokens: 101700 } },
+    });
+    await renderPage();
+    await flush();
+    const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
+    await act(async () => { usageTab.click(); });
+    await flush();
+
+    const row = [...host.querySelectorAll('[data-guide="ai-route-usage"] [class*="usageBreakdownRow"]')]
+      .find((el) => !String(el.className).includes("usageBreakdownHead"));
+    const name = row.querySelector('[class*="usageBreakdownKey"]');
+    expect(name.textContent).toBe("gemma4-26b-a4b-it");
+    expect(name.getAttribute("title")).toBe("gemma4-26b-a4b-it");
+    const stats = [...row.querySelectorAll('[class*="usageBreakdownStats"] > span')].map((el) => el.textContent.trim());
+    expect(stats).toEqual([
+      "AiApiPage.callCount",
+      "AiApiPage.usageInputShort 380.0K",
+      "AiApiPage.usageOutputShort 101.7K",
+    ]);
+    /* 標籤是獨立的 span，寬版用樣式藏起來，數字本身不變 */
+    expect(row.querySelectorAll('[class*="usageBreakdownLabel"]')).toHaveLength(2);
   });
 });
 

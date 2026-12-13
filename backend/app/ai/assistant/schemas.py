@@ -116,7 +116,8 @@ class FlowStepPublic(BaseModel):
     index: int
     title: str
     detail: str = ""
-    path: str
+    # None = 這一步不在平台上做（例如在自己電腦的 SSH 工具裡），卡片上只寫說明、不能點
+    path: str | None = None
     state: dict[str, Any] | None = None
     # "recommend" 代表這一步由助手就地完成（規劃配置），而不是導到某一頁
     action: str | None = None

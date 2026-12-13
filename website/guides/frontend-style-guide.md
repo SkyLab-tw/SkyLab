@@ -314,7 +314,7 @@ Separate variants with an underscore `_` rather than BEM's `--`:
 | Suffix | Purpose |
 |------|------|
 | `Out` | Exit animation of an element (e.g. `.powerMenuOut`) |
-| `Active` | Actively selected state (e.g. `.menuBtnActive`) |
+| `Active` | Actively selected state (e.g. `.tabActive`); states that `aria-selected` or `aria-expanded` can express go in an attribute selector instead |
 | `Disabled` | Disabled styling (prefer the CSS `:disabled` pseudo-class) |
 
 ---
@@ -394,6 +394,7 @@ const presence = useDialogPresence(show);
 - The terminal and the VNC console are split into a frame and a body: `TerminalDialog` / `VncDialog` are only the `Modal` frame, while `TerminalConsole` / `VncConsole` (title bar plus screen, no frame of their own) are also embedded in the **Screen** tab of the resource detail page. Put new console behaviour in the body so both places get it. Whatever frames a body must be a column flex container with a height
 - Guide attributes such as `data-guide` are passed straight to `Modal` (attached to the dialog body); for the × and the button row use `closeProps` and `actionsProps` respectively
 - Every dialog in the frontend is built on `Modal`, including `useConfirm`, `ConnectionDialog` and the terminal / VNC / classroom watch screens; do not bring back a hand-written backdrop
+- Esc (only the top layer closes when several are stacked), the Tab trap, and moving focus in and back out live in `hooks/useDialogKeyboard`, which `Modal` uses. Things that are not a `Modal` but still cover the page (the AI assistant's overlay mode) use the same hook instead of their own key handling
 - Width tiers (`size`): confirmation / naming boxes `sm` 400px; small single-column forms `md` 640px; regular `lg` 1100px; wide (such as VNC) `xl` 1280px; wide content such as error logs `log` 560px
 - Height: a `Modal` card is at most `90vh` tall; the screen dialogs (VNC / terminal console, classroom watch) fix their own height at `88vh`
 - Fullscreen: the dialog that can go fullscreen styles the `:fullscreen` pseudo-class with `max-width: 100%; height: 100%; border-radius: 0` (see `ConsoleDialog.module.scss`)
@@ -419,6 +420,22 @@ The look comes from `Modal`'s compact card: a 400px frosted-glass card with `$sp
 - Body: `$font-size-14` in the secondary colour with `overflow-wrap: anywhere` (long unbroken strings such as hostnames are often inserted)
 - Enter / exit: backdrop fadeIn 0.15s, card slideUp 0.18s, Esc closes
 
+#### Toast after moving to the recycle bin
+
+When deleting means "move to the recycle bin", report success **with the shared `useTrashedToast()`** (`hooks/useTrashedToast`); do not write `toast.success("Moved to the recycle bin")` page by page:
+
+```jsx
+const trashedToast = useTrashedToast();
+trashedToast({ items: [{ kind: "template", id: template.id }], name: template.name });
+// batch: pass every item that went to the recycle bin and no name; the toast says "Moved N items to the recycle bin"
+```
+
+- The text is always "Moved “name” to the recycle bin", with an "Undo" button next to it; the toast stays 8 seconds (hovering pauses the countdown)
+- "Undo" restores straight from the recycle bin (one item at a time); on success every query is invalidated so the item reappears in its list. Screens that keep their own copy of the data (editors, dialogs) pass `onRestored` to reload it
+- `kind` / `id` match the recycle bin API; when the backend's delete response has no recycle bin id (backups return `trash_id`), have the backend return it first
+- Deletes that skip the recycle bin (machines not registered on the platform, snapshots) keep the plain toast with no "Undo"
+- Toast button colours (`global.scss`): on result toasts (success / error / warning / info) the action button follows the toast's semantic colour — that colour as text on a 14% tint of it — never a solid primary button (a solid blue button inside a green success toast clashes). Untyped question toasts (the desktop-notification "Allow") ask the user to decide, so they keep the solid primary button
+
 ### Buttons
 
 Buttons always use the button mixin family (six variants) from `_mixins.scss`; **do not copy the whole set of styles into a page**:
@@ -432,13 +449,16 @@ Buttons always use the button mixin family (six variants) from `_mixins.scss`; *
 .btnGhostDanger   { @include btn-ghost($danger: true); }  // light-red tint with red text (delete in tight spaces)
 .iconBtn          { @include btn-icon; }           // 32×32 icon button; the JSX must carry aria-label
 .iconBtnDanger    { @include btn-icon($danger: true); }   // text is red even before hover
-.menuBtn          { @include btn-icon-secondary; } // action menu button in table rows (white with outline); the icon is always more_vert (⋮)
+.menuBtn          { @include btn-icon-secondary; } // action menu button in table rows (white with outline); the icon is always more_vert (⋮); keeps its hover look while the menu is open (aria-expanded="true")
+.rowBtn           { @include btn-secondary; @include btn-row-compact; } // text button beside the ⋮ in a table row or card: 32px tall; use btn-danger-outline for the destructive one
 .dialogClose      { @include btn-dialog-close; }   // dialog-only top-right close button: same as btn-icon($danger: true) but with no background at rest
 ```
 
 - Shared base (built into the mixins): 36px tall, `$radius-8` corners, 14px / 500 text,
   hover always scoped to `:not(:disabled)`, disabled always `opacity: 0.5; cursor: not-allowed`
-- Page-specific differences (width, margin, grid placement) go after the `@include`; if you want something shorter or smaller, first ask whether it is really needed
+- Page-specific differences (width, margin, grid placement) go after the `@include`; if you want something shorter or smaller, first ask whether it is really needed.
+  The one exception is a text button beside the ⋮ in a table row or card: add `btn-row-compact` (32px, 13px text) instead of writing your own height
+- The ⋮ needs no extra class for "menu open": give the trigger `aria-expanded` and `btn-icon-secondary` shows it pressed
 - Existing "modifier class" families on some pages (such as `.actionBtn.actionBtnDanger` in table rows) keep the base + modifier form,
   but a danger modifier **must show red text before hover**, and its hover must also include `:not(:disabled)`
 - Danger items inside dropdown menus (PowerMenu, the ⋮ ActionMenu in page headers) are menu styles and are not among these six variants
@@ -473,6 +493,26 @@ Both chat panels share one mixin family for the header icon buttons, the rounded
 .attach    { @include chat-composer-btn($primary: false); }   // 36px attach button with no background
 ```
 
+- AI reply markdown always goes through `components/Markdown` (shared by the AI assistant, the PVE diagnosis assistant and the AI API chat); do not import `react-markdown` in a page or hand-write another `.markdown` style block. List markers, code, tables and quotes live in the component; the surrounding message box only sets font size, line height and text colour. `variant="compact"` (default) is for chats in a side panel or a card, `variant="page"` for a full-page chat (graded headings, dark code blocks). Assistants read the screen and machine data and can be steered by injected content, so they never pass `trusted`: images are not shown and external links are not clickable. Only the user's own model (the AI API chat) passes `trusted`, and its external links open in a new tab
+- Pass `copyCode` when code blocks should be copyable (currently the AI API chat): a copy button sits in the top-right corner, appears on hover or focus of the block and stays visible on touch devices; it lives outside the `<pre>`, so it does not scroll away with wide code
+- Copying a piece of text always uses `components/CopyButton` (28px icon button, no background at rest): after a click the icon turns into a check mark for about 2 seconds and its name changes to “Copied”; only a failure shows a toast, success does not. Pass `tone="onCode"` on dark code blocks
+- An icon-only "New chat" button uses `add_comment`, not `refresh` (that reads as reload, and the site has no reload buttons)
+- Clickable cards under a reply (related pages, flow steps) share one style: white background with a thin border, (step number +) title and one line of detail, and a trailing icon that says what a click does (→ goes to the page, ⚙ is done right in the assistant). Hover only tints the background; disabled matches buttons (`.5` + `not-allowed`). Flow steps are always numbered 1, 2, 3, including steps done in the assistant
+- Only the latest reply's quick-reply chips are clickable; once the user asks something else, older chips are disabled so an old answer is not sent again
+- "Viewing …" is a single 12px muted line with no background; when the page name is unknown the whole line is hidden instead of saying "SkyLab"
+- In overlay mode (< 1440, or when the page asks for an overlay) the AI assistant covers the page and behaves like a dialog: `role="dialog"` + `aria-modal`, Esc closes it, Tab stays inside the panel, and focus returns to the octopus button after closing. The key handling comes from `hooks/useDialogKeyboard` (see "Dialog / Modal"). When docked beside the page nothing is trapped
+
+#### Remote screen title bars (terminal, console, classroom watch)
+
+The web terminal, VM console and classroom watch screens share `components/Console`; don't hand-copy the title bar:
+
+- `ConsoleHeader`: type icon, machine name, connection status (dot + text), action buttons, ×. The title is just the machine name; the icon carries the type (hovering it shows "Terminal", and screen readers hear it before the name)
+- Action buttons are the standard ones: icon-only buttons use `btn-icon-secondary` (32×32 with `aria-label`), buttons with text use `btn-secondary` + `btn-row-compact` (32px). The terminal's **Clear screen** and **Reset terminal** are marked `danger` and stay red with a thin red border (the `btn-danger-outline` colors at the same size); in the ⋮ menu they are red items too
+- When it gets too narrow (the machine name would have to be truncated), actions marked `collapsible` move into a trailing ⋮ (the shared ActionMenu) while fullscreen stays out; they expand again once there is room. There is no fixed breakpoint, since the point depends on the name's length
+- `keepFocus`: clicking a button doesn't take keyboard focus away from the screen, so you can keep typing
+- `ConsoleOverlay`: the centered message while there is nothing to see yet (connecting, connection failed, connection lost). Failed and lost connections always offer **Reconnect** instead of "please reload"
+- The screen area is dark; colors always come from `--color-code-*`. xterm's colors have to be given in code, so read them from the tokens
+
 ### Forms
 
 Form fields always use the form mixin family from `_mixins.scss`; **do not invent another set of font sizes and paddings inside a page**:
@@ -502,6 +542,7 @@ Form fields always use the form mixin family from `_mixins.scss`; **do not inven
 - When the expanded content doesn't follow the toggle (for example "Show inactive keys" merges rows into the table above, so it can't sit inside the disclosure), use the button version `components/Disclosure/DisclosureToggle` (`open` + `onToggle`), which looks the same as the inline disclosure. Don't use a ghost button for a "show more / inactive" toggle that sits on the page background: the ghost tints are meant for white cards, and on low-saturation themes (Milk Tea and similar) the page background is nearly the same color as the ghost hover, so the button seems to vanish on hover
 - A region whose open state you control yourself (a card collapsed from its title row, a list opened by a "Preview" chip) always goes in `components/Collapse/Collapse` (`open`): its height transitions with grid 0fr↔1fr while the content fades in and out, and collapsed content stays mounted but `inert`. Don't mount and unmount it with `{open && …}`, which has no animation. Inside a flex column with a gap, pass `gap` (px) so no extra blank strip is left when it is collapsed
 - A start / end pair of `input type="time"` needs about 130px per box to show "1:10 PM" plus the clock icon; when half a column is too narrow, let that row take the full width (with the card's `@container`) rather than shrinking the inputs until the text is cut off
+- Limit and quota fields ("a number or no limit") use the shared `components/LimitField`: a number box with an **Unlimited** check box under it (value 0; when ticked the box is disabled and its grey text says Unlimited). A field that can be left blank to fall back to a default (personal overrides in User Management) sets `fallback` to `""` and puts the value that applies when blank in `placeholder` ("Role default (20)"); don't build a "default / custom / unlimited" dropdown. Optional `unit` (shown at the right of the box once a number is typed) and `hint` (one line under the field). Used by Resource Policies and the AI API quota in User Management
 > Inside a container narrower than 240px (sidebar tabs) use its `compact` (8px segment padding) and `fullWidth` (fills the container, segments share the width) props
 > instead of overriding the component's internal buttons from page SCSS.
 
@@ -538,15 +579,15 @@ Enable/disable toggles that **take effect immediately always use the shared `Swi
 List-page tables always use the table mixin family from `_mixins.scss`; **do not copy the whole set of styles into a page**:
 
 ```scss
-.tableWrap { @include table-wrap; }        // glass container + rounded corners + horizontal scrolling
-.table     { @include table-base; min-width: 720px; }  // set min-width to fit the content so it scrolls
+.tableWrap { @include table-wrap; }        // glass container + rounded corners
+.table     { @include table-base; }        // card mode built in (Rule 4)
 .th        { @include table-th; }
 .tr        { @include table-tr; }          // the base has no hover, see the rule below
 .td        { @include table-td; }
 ```
 
 - Page-specific differences such as column widths, alignment and special cells (`.thRight`, `.tdNowrap`, …) go after the `@include`
-- Responsive behaviour: when the table area gets narrow, **fold secondary columns first, and only scroll the container horizontally once even the folded table does not fit** (see Rule 4); tables are not turned into cards
+- Responsive behaviour: when the table area gets narrow, **fold secondary columns first, and turn into cards once even the folded table does not fit** (see Rule 4); no table on the site scrolls horizontally
 - When a table is embedded inside an existing card you may use only `table-base` / `table-th` / `table-tr` / `table-td` and omit the outer `table-wrap`
 - The `<table>` itself is rendered by `components/DataTable` (TanStack Table, see the [development guide](/guides/development)), and the classes still come from the page's SCSS Module: `className` for the table, `rowClassName(row)` for rows, and `meta.thClassName` / `meta.tdClassName` on each column
 
@@ -587,40 +628,58 @@ The default `table-layout: auto` computes column widths from **the content of ev
 `MIcon` is always `aria-hidden`, so screen readers cannot read it. If the information the icon encodes
 is already written in the adjacent text (type, category), it is just layout habit — remove it and let the text speak.
 
-#### Rule 4: fold columns first when narrow; scroll and pin the first and last columns only as a last resort
+#### Rule 4: fold columns first when narrow; turn into cards once even that does not fit
 
-On a 1366-wide laptop the table area is about 944px; at 1440 with the AI assistant open it is only about 567px. When a wide table scrolls as a whole,
-the first column (which row this is) scrolls out of view. So when the table area gets narrow:
+On a 1366-wide laptop the table area is about 944px; at 1440 with the AI assistant open it is only about 554–567px, and a phone has only about 325–380px.
+When a wide table scrolls as a whole, the first column (which row this is) and the action buttons scroll out of view or get cut in half. So when the table area gets narrow:
 
 1. **Fold columns by importance**: secondary columns are hidden and their content is drawn as small lines inside a main column (the second line of the name column, under the status badge)
-2. **Only when even the folded table does not fit**, scroll horizontally and pin the first column (you can always see which row it is); the last column (actions) is pinned too when the middle still keeps 160px to scroll
+2. **Once even the folded table does not fit, turn into cards** (one per row), at any width — **no table scrolls horizontally**. Do not shrink column widths to keep the table (names wrap more often): a table that does not fit at 1440 with the AI assistant open becomes cards
 
 ```jsx
 // Column widths and fold order live only here (a module-level constant); lower fold folds first, columns without fold always show
 const FIT_COLUMNS = Object.freeze([
+  { id: "select", width: 36, select: true },     // checkbox column: top left of the card in card mode
   { id: "name", width: 230 },
   { id: "node", width: 85, fold: 1 },
   { id: "status", width: 150 },
   { id: "actions", width: 180 },
 ]);
+const CARD_DETAILS = Object.freeze(["node"]);     // tables without a details page: columns listed when a card opens in place
 
 const fit = useTableFit(FIT_COLUMNS);             // hooks/useTableFit
-<div ref={fit.ref} className={styles.tableWrap}>  // measure the element that scrolls
-  <DataTable table={table} fit={fit} className={styles.table} />
+<div ref={fit.ref} className={styles.tableWrap}>  // measure the table wrapper
+  <DataTable table={table} fit={fit} cardDetails={CARD_DETAILS} className={styles.table} />
 </div>
 
-// Main cells (and rows that draw their own <td>) read which columns are folded from context
+// Main cells (and rows that draw their own <td>) read which columns are folded, and whether it is cards, from context
 const fit = useTableFitContext();                 // components/DataTable/TableFitContext
-{fit.isFolded("node") && <small>{resource.node}</small>}
+{fit.isFolded("node") && !fit.cards && <small>{resource.node}</small>}
 ```
 
 - With `fit`, `DataTable` draws the `<colgroup>` and `min-width` itself and skips the header and cells of folded columns; the SCSS keeps only `table-layout: fixed` — **no more column width classes or min-width**
+- When the table is wider than the column widths add up to, the extra width is by default shared out in proportion, which leaves gaps in the actions and badge columns while long names still wrap. Give a column that wraps (usually the name) `grow: true`: it takes all the extra width and the other columns stay at their set widths; its `width` is still its minimum and still counts for folding (recycle bin)
 - Rows that draw their own `<td>` (group rows, rows still being created) must skip folded columns with `useTableFitContext()` so the column count lines up
 - Put folded content in the main column closest in meaning: identity (node, environment, source, VMID) goes into the name column, state (IP, expiry, visibility) goes under the status; add the column name when the value alone is unclear ("Expiry 2026/12/31")
-- Check at least two widths: a 1366 laptop (944px) does not scroll; 1440 with the AI assistant open (567px) fits once folded down to the main columns
-- Pinning is built into `table-base` (it only applies with `data-overflow="start|both"`). Rows with their own background (group rows, hover) set it with `@include table-row-bg(colour)` so the pinned cells match the rest of the row
-- When the first column is a checkbox, set `pinNext: true` on it: when scrolling, the checkbox and the name column after it stay pinned together. Pages that build their own body (for example one tbody for group rows and one for virtualized rows) use `DataTableShell`, which handles the fold colgroup, min-width and context
-- Currently used on: My resources, Resource management, Machine templates, GPU management, My requests, AI API keys and request history, AI key request review, AI key management, AI monitoring, Course environment templates, IP management, Background jobs, Audit logs, System monitoring
+- Check at least two widths: a 1366 laptop (944px) does not fold all the way; at 1440 with the AI assistant open (about 554px) a table that does not fit is cards — make sure the cards look right
+- Rows with their own background (group rows, hover, selected) set it with `@include table-row-bg(colour)`; in card mode the whole card takes that colour
+- Pages that build their own body (for example one tbody for group rows and one for virtualized rows) use `DataTableShell`, which handles the fold colgroup, min-width, card mode and context
+
+**Card mode** (`data-layout="cards"`, styles built into `table-base` / `table-wrap`):
+
+- **Layout goes by the position among ordinary cells**: cell 1 (name plus one grey line) top left, cell 2 (status badge or main figure) on the right; from cell 3 on each takes a full line; with three or more cells the last one is the actions, placed at the bottom with the buttons on the right (room on the left for details such as the IP, give it `margin-right: auto`; when one line cannot hold both, the buttons move to the next line as a group instead of being squeezed). With only a name cell and an actions cell (no status column), an actions column marked `align: "end"` still goes to the bottom instead of sitting next to the name. The header is hidden
+- **A card is not the table squeezed down**: keep only what identifies the row, its status and one or two key details; cells read `useTableFitContext().cards` and draw only the main details, and the small folded lines are not drawn on cards. When the columns left after folding do not suit this layout (for example cell 2 is a long text), set `cardFold: true` on that column: it still shows in the table and folds only in card mode, with its content drawn into the main cell
+- **The rest is one tap away**: tables with a details page or details dialog open it from the card as before (the row's own `onClick`); tables without one pass `cardDetails` (an array of column ids), which adds a toggle at the top right — tapping the card (anywhere except its buttons, links and inputs) opens it in place (the shared `Collapse`) and lists "column: value" in order. Labels come from the header; set `cardLabel` in the column `meta` when the header is not plain text. Information that is not a column (for example a description the table draws under the name) goes in as `{ id, label, render }`; an item whose render returns an empty value is left out. Cells in the details receive `cardDetail: true` and can draw a full version there (for example every address, not collapsed); a page's own expanded row is not drawn in card mode, its content goes into the details
+- **Actions**: each card has one primary action (with its text) plus ⋮ (`ActionMenu`), the rest go into the menu; paired actions such as approve / reject, or an edit / delete pair of icon buttons, keep both buttons
+- **Fields edited in place** (an editable input column): the card keeps them editable. Set `tdProps: { "data-card-part": "row" }` in the column `meta`; that cell is left out of the name / status / actions positions and takes a full line of its own. A card has no header, so write the column name on the line above the input. When the status column comes after it, draw the badge on the right of the name cell instead (AI per-user model limits on the Resource policy page)
+- **Checkboxes**: set `select: true` on the checkbox column in `FIT_COLUMNS` and it sits at the top left of the card (the cell is marked `data-card-part="select"`); rows drawn by hand that put another control there (a group toggle) or leave it empty must mark it too, so the name is not laid out as cell 2. The batch bar (`BatchBar`) is unchanged
+- Background, two cases, depending on whether the outer card holds anything besides the table:
+  - **The outer card holds only the table** (`table-wrap`, or a card whose only content is one table, such as the snapshots, backups and activity log tabs of Resource detail): in card mode the outer card turns transparent (no background, border, shadow or blur) and each row is its own glass card sitting directly on the page background, so cards are not nested in a card. Built into `table-wrap`; on your own outer card add `@include table-cards-bare("> .the-measured-wrapper > table")`. The border only turns transparent and the padding stays, so the width `useTableFit` measures is the same before and after the switch; with no table (empty state, loading) the outer card shows as usual
+  - **The outer card also has a title or other content** (node usage, Top 5, mining incidents and health tasks on System monitoring, the two tables on Resource policy, the firewall rules in Resource detail): the outer card stays and the row cards are white with a thin border (content blocks inside glass cards are always white)
+- My resources: a group row and its expanded machine rows join into one card; the card shows "name + status", one grey line (the system, plus the environment name and the expiry date when there is one; the default `Custom` environment is left out), and the IP and public URLs on the left of the button row while the machine is running. Each part of the grey line is its own `<span>` and the separator dots are drawn in CSS (`CardMeta` / `.cardMeta`), so a part wraps as a whole and no dot is left hanging at the end of a line
+- Currently used on: My resources, Resource management, Machine templates, GPU management, My requests, AI API keys and request history, AI key request review, AI key management, AI monitoring, Course environment templates, IP management, Background jobs, Audit logs, System monitoring, Recycle bin, Resource policy (per-user overrides, AI per-user model limits), Resource detail (snapshots, backups, activity log, firewall rules; the column widths live in `detail/tableFit.js` and the user-guide demo tables share them)
+- A table whose main column is not the first one (the firewall rules' main column is Port, after the order and direction columns): give the columns before it `fold` / `cardFold` and let the main cell draw the card title (direction badge plus protocol and port); a value that has lost its header carries the column name ("From 10.0.0.0/24") instead of a bare "Any"
+- Exception: the check-item table of AI tutor checks has its own card layout (a container query on the workspace width, cards below 700px) and does not use `useTableFit`; it does not scroll horizontally either
 
 #### Rule 5: with lots of rows, choose pagination, virtual scrolling or load more by the kind of data
 
@@ -630,6 +689,7 @@ const fit = useTableFitContext();                 // components/DataTable/TableF
 | Virtual scrolling: `hooks/useVirtualRows` (kicks in from 60 rows) | Everything needs to be seen at once and compared by scrolling, without switching pages | Resource management |
 | Load more (20 at a time) | Records ordered by time where almost only the latest few matter | None at the moment (AI API usage details used it until 2026-11; with hundreds of calls over 90 days people page back, so it switched to pagination) |
 
+- 50 per page is for management lists where the table is the whole page. When the list sits under other content (the call details on AI API "My usage", below the totals and the chart) use 10 per page, so the pagination bar is not several screens away; with more pages, add the one filter people need most (there it is "All / Succeeded / Failed") instead of making them page through to find a row
 - A user's own small set of data (their keys, their machines) is simply listed in full, with secondary items (expired) collapsed
 - Pagination bars always use `components/Pagination`, never a hand-written copy in the page. Pages pass only "N total" (`info`); the current page is shown by the page numbers, so don't write "Page x of y". The component translates the arrow and page-number labels itself
 - Page numbers always take 7 slots (first and last, plus one on each side of the current page; near either end, five in a row), so the bar doesn't change width when you switch pages. The current page is solid primary with white text; other page numbers have no fill or border and get a light fill on hover
@@ -704,9 +764,10 @@ const selected = shown.filter((r) => selection.isSelected(r.id));
 - **Only visible rows can be ticked**: `useRowSelection` only knows the ids you pass in; rows that disappear after a filter change, a page change or a refresh are unticked automatically, so nobody switches back later and finds a hidden row still ticked and acted on
 - **Actions**: send them only to the rows they apply to (disable only goes to enabled accounts…); if none apply, disable the button and use `title` to say how many will be skipped. While sending, `progress` turns the bar into "…ing 3 / 10"; afterwards refresh silently, untick the rows that succeeded and **keep the failed ones ticked** (`selection.replace`) so they can be retried straight away
 - **Irreversible actions** (delete, remove, archive, reject) use `danger`, sit at the far right after a `BatchDivider`, and confirm first with the names listed (up to 5, then "and N more")
+- **When narrow** (batch bar at 480px or less, judged by container width) the actions move together to the next line, right-aligned, and `BatchDivider` is hidden, so one button never stays on the first line while another drops below
 - **Batch review (approve / reject)** uses the shared `components/BatchReviewDialog`: it lists the items about to be processed (up to 5) plus one shared review note (optional, saved on every item). `tone="reject"` shows the red warning icon and a danger button; `tone="approve"` shows the primary-colour icon and a primary button. Approve sits with the normal actions, reject goes after a `BatchDivider`. When approving takes up resources (request review: the backend picks a node and reserves capacity), pass `concurrency: 1` to `runBatch` so requests go one at a time; the failed ones stay ticked and the reason goes into the toast
 - When there is no batch API on the backend, use `utils/runBatch` to call the single-item API one by one (4 at a time by default; one failure doesn't stop the rest)
-- Ticked rows get `@include row-selected;` for their background (list rows that are cards themselves pass `var(--color-surface)`)
+- Ticked rows: a table `<tr>` gets `@include table-row-selected;` (tints each cell as a table; as a card the tint sits on top of the card's own background, so the card never turns see-through); list rows that are cards themselves use `@include row-selected(var(--color-surface));`
 - Guide attributes such as `data-guide` can be passed straight to `DataToolbar` (attached to the toolbar's outer frame), so a tour step can spotlight the whole filters + search bar; pass them to `ToolbarSearch` to spotlight just the search box
 - **Search boxes** always use `ToolbarSearch` (36px, Esc clears) — don't hand-roll one. Add `clearable` when a visible clear button helps: an ✕ appears on the right while there is text, and focus stays in the box after clearing
 - **Re-check widths after adding a checkbox column**: when list rows use grid, decide between one line and two lines by the **container width** (`container-type: inline-size` + `@container`), not the viewport — once the sidebar appears (≥1024) the content area is narrower than at 992, so a viewport switch overflows sideways between 1024 and 1180
@@ -834,7 +895,7 @@ If a component has special dark-mode needs, scope the override under `body.dark`
 | Base card | 1 | Regular cards |
 | Card hover / menus | 50 | Dropdown menus inside a container |
 | Sidebar / sticky header | 100 | Sidebar and page-top bars |
-| Portalled floating layers | 150 | Dropdowns portalled to body (such as `components/PowerMenu`); the AI assistant's octopus FAB and its page hint sit here too |
+| Portalled floating layers | 150 | Dropdowns portalled to body (such as `components/PowerMenu`); the AI assistant's octopus FAB and its page hint sit here too. A menu built on `useAnchoredMenu` that opens from inside a higher layer (a dialog, the AI assistant) is lifted above that layer automatically (otherwise it is drawn behind the dialog and cannot be tapped); pages need not adjust it |
 | Dialog / Modal | 300 | Full-page overlay dialogs |
 | AI assistant | 2000 (`$z-ai-assistant`) | Stays above regular dialogs so it remains usable while one is open |
 | Screen dialogs | 2100 (`$z-screen-dialog`) | `Modal layer="screen"` (VNC, terminal, classroom watch): content the AI cannot read covers the assistant |

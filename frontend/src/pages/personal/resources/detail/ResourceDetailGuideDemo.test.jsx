@@ -102,4 +102,58 @@ describe("ResourceDetailGuideDemo", () => {
     await act(async () => link.click());
     expect(onShowOverview).toHaveBeenCalledTimes(1);
   });
+
+  describe("示範表格跟正式分頁一樣收欄、改卡片（樣式規範表格規則四）", () => {
+    /* happy-dom 沒有版面：表格區（.tableFit）的寬度由測試指定 */
+    let tableWidth;
+    const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    beforeEach(() => {
+      tableWidth = 0;
+      Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+        configurable: true,
+        get() { return String(this.className).includes("tableFit") ? tableWidth : 0; },
+      });
+    });
+    afterEach(() => {
+      if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
+    });
+    const headers = () => [...host.querySelectorAll("thead th")].map((th) => th.textContent);
+
+    test("快照：開著 AI 助手時只剩名稱與操作；手機寬度是卡片", async () => {
+      tableWidth = 552;
+      await render("snapshots");
+      expect(headers()).toEqual(["SnapshotsTab.colName", "SnapshotsTab.colActions"]);
+      expect(host.querySelector("table").dataset.layout).toBeUndefined();
+      expect(host.querySelector("tbody tr").cells[0].querySelectorAll('[class*="foldedLine"]')).toHaveLength(2);
+
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      tableWidth = 310;
+      await render("snapshots");
+      expect(host.querySelector("table").dataset.layout).toBe("cards");
+    });
+
+    test("操作紀錄：手機寬度是卡片，時間欄畫出動作徽章與詳細", async () => {
+      tableWidth = 310;
+      await render("auditLogs");
+      expect(host.querySelector("table").dataset.layout).toBe("cards");
+      const [main, details] = host.querySelector("tbody tr").cells;
+      expect(main.querySelector('[class*="badge"]')).not.toBeNull();
+      expect(details.childNodes).toHaveLength(0);
+    });
+
+    test("防火牆規則：手機寬度是卡片，啟用開關照樣能切換，導覽錨點還在", async () => {
+      tableWidth = 278;
+      await render("advanced");
+      const card = host.querySelector('[data-guide="resource-setting-firewall"]');
+      expect(card.querySelector("table").dataset.layout).toBe("cards");
+      const row = card.querySelector("tbody tr");
+      expect(row.textContent).toContain("FirewallCard.peerSource");
+      const toggle = row.querySelector('[role="switch"]');
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      await act(async () => toggle.click());
+      expect(row.querySelector('[role="switch"]').getAttribute("aria-checked")).toBe("false");
+      expect(row.textContent).toContain("FirewallCard.ruleDisabled");
+    });
+  });
 });

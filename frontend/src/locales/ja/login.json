@@ -196,7 +196,7 @@
   "SetupPage.retestHint": "接続の項目が変更されました。保存する前にもう一度テストしてください。",
   "SetupPage.detectedNodes": "検出されたノード",
   "SetupPage.resourceTitle": "リソースの既定値",
-  "SetupPage.resourceDesc": "マシン作成時に使う既定のノードとストレージです。あとから「PVE 接続」ページで変更できます。",
+  "SetupPage.resourceDesc": "マシン作成時に使う既定のノードとストレージです。あとから「PVE 管理」ページで変更できます。",
   "SetupPage.poolName": "リソースプール名",
   "SetupPage.defaultNode": "既定のノード",
   "SetupPage.autoChoose": "自動で選択",

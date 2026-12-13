@@ -492,30 +492,29 @@
   overflow-wrap: anywhere;
 }
 
-/* 「核准」不能按的原因：審核列裡獨佔一列，排在備註與按鈕上方，不必捲回詳情去找 */
+/* 「核准」不能按的原因：審核列裡獨佔一列，排在備註與按鈕上方。
+   用共用警示提示塊（白底細框、紅色只在圖示），語氣不壓過旁邊的核准／拒絕鈕 */
 .blockedHint {
-  @include flex-column;
-  gap: $spacing-4;
-  padding: $spacing-8 $spacing-16;
-  border: 1px solid color-mix(in srgb, var(--color-danger) 35%, var(--color-border));
-  border-radius: $radius-8;
-  background: color-mix(in srgb, var(--color-danger) 8%, var(--color-surface));
-  color: var(--color-text-primary);
-  font-size: $font-size-14;
-  line-height: $line-height-base;
-  overflow-wrap: anywhere;
+  @include warn-notice;
 
   @include respond-to(md) {
     flex: 1 0 100%;
+  }
+
+  > div {
+    @include flex-column;
+    gap: $spacing-4;
+    min-width: 0;
   }
 
   strong {
     font-weight: $font-weight-500;
   }
 
+  /* 全站清單沒有項目符號，原因直接對齊標題，用次要文字色分層 */
   ul {
     margin: 0;
-    padding-left: $spacing-16;
+    padding: 0;
     color: var(--color-text-secondary);
   }
 }

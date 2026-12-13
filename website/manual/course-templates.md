@@ -140,7 +140,7 @@ If you came here from class setup (a note reads **Class draft saved.**), publish
 
 ## Limits and behaviour to know
 
-- 1 to 3 machines per student; at most 6 machine-to-machine connections and 6 published services per environment.
+- 1 to 3 machines per student; at most 6 machine-to-machine connections and 6 published services per environment. Once one kind is full, its card in **Add connection** is greyed out with the reason; when both are full the button reads **Limit reached**.
 - Every connection needs a port; portless protocols such as ICMP are not supported.
 - A connection already covered by another one (a bidirectional line includes the reverse direction) is rejected.
 - The same port on the same machine can be published only once.

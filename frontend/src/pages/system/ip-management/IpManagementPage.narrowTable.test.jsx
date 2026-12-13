@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 /* 窄版收欄（useTableFit）：表格區變窄時依序收起備註、分配時間、VMID；
-   VMID、備註收進 IP 底下（單行截斷），分配時間收到用途徽章底下（只寫日期，完整時間在 title） */
+   VMID、備註收進 IP 底下（單行截斷），分配時間收到用途徽章底下（只寫日期，完整時間在 title）；
+   收到底仍放不下（手機）改成卡片，分配時間與備註點卡片展開 */
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -111,7 +112,7 @@ test("1100 寬視窗（約 678px）：備註收進 IP 底下，其他欄照舊",
   expect(host.querySelectorAll("colgroup col")).toHaveLength(4);
   const [address] = rowCells(1);
   expect(addressLines(address)).toEqual(["192.168.100.10", "印表機"]);
-  expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+  expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
 });
 
 test("1440 開著 AI 助手（約 567px）：分配時間收到用途徽章底下，只寫日期、完整時間在 title", async () => {
@@ -122,13 +123,13 @@ test("1440 開著 AI 助手（約 567px）：分配時間收到用途徽章底�
   const line = purpose.lastElementChild;
   expect(line.textContent).toBe(`IpManagementPage.colAllocatedAt ${formatDate(ALLOCATED_AT)}`);
   expect(line.getAttribute("title")).toBe(formatDateTime(ALLOCATED_AT));
-  expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+  expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
 });
 
-test("手機（約 448px）：VMID 也收進 IP 底下；備註已經寫了 VMID 就不重複，全部收完不用橫捲", async () => {
+test("表格區 448px：VMID 也收進 IP 底下；備註已經寫了 VMID 就不重複，全部收完還放得下", async () => {
   await renderAt(448);
   expect(headers()).toEqual(["IpManagementPage.colIpAddress", "IpManagementPage.colPurpose"]);
-  expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+  expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
 
   /* VM：備註「VMID 101」已經說了 VMID，只留一行 */
   const [vmAddress] = rowCells(0);
@@ -151,4 +152,28 @@ test("備註跟 VMID 不同時兩行都留：VMID 一行、備註一行", async 
 
   const [address] = rowCells(0);
   expect(addressLines(address)).toEqual(["192.168.100.254", "VMID 101", "期末專題 web 伺服器"]);
+});
+
+test("手機（約 325px）：一個 IP 一張卡片，IP＋用途徽章＋VMID；分配時間與備註點卡片展開", async () => {
+  await renderAt(325);
+  expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+  const cardCells = (index) => rowCells(index).filter((cell) => !cell.hasAttribute("data-card-part"));
+
+  const [vmAddress, vmPurpose] = cardCells(0);
+  expect(cardCells(0)).toHaveLength(2);
+  expect(vmAddress.textContent).toContain("192.168.100.254");
+  expect(vmAddress.textContent).toContain("VMID 101");
+  expect(vmPurpose.textContent).toBe("VM");
+
+  /* 手動保留：卡片上只有 IP，備註在展開區 */
+  const [reservedAddress] = cardCells(1);
+  expect(reservedAddress.textContent).toBe("192.168.100.10");
+
+  await act(async () => { reservedAddress.click(); });
+  const details = host.querySelectorAll("[data-card-part='details']")[1];
+  expect([...details.querySelectorAll("dt")].map((dt) => dt.textContent)).toEqual([
+    "IpManagementPage.colAllocatedAt",
+    "IpManagementPage.colDescription",
+  ]);
+  expect([...details.querySelectorAll("dd")].map((dd) => dd.textContent)).toEqual([formatDateTime(ALLOCATED_AT), "印表機"]);
 });

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { computeFittedPosition, computePosition, computeSidePosition, isAnchorOffscreen } from "./anchoredMenuPosition";
+import { anchorLayer, computeFittedPosition, computePosition, computeSidePosition, isAnchorOffscreen } from "./anchoredMenuPosition";
 import useOutsideClick from "./useOutsideClick";
 
 /**
@@ -10,6 +10,10 @@ import useOutsideClick from "./useOutsideClick";
  * align 為 "left" 時選單左緣對齊錨點（輸入框的建議選單），預設右緣對齊（按鈕選單）。
  * maxHeight 給可捲動的長清單：放不下時把清單縮到剩下的空間，不往上推蓋住錨點；pos.maxHeight 要寫回選單的 style。
  * placement 為 "side" 時給側欄底部的選單（語言、帳號、背景任務）：貼著錨點所在的 <aside> 外緣往右彈出、底緣對齊錨點。
+ *
+ * 圖層：選單平常用自己 SCSS 的 z-index（150，高於頁面、低於對話框）。錨點在對話框、AI 助手這類較高的浮層裡時，
+ * 選單改疊到那一層之上（寫進 style.zIndex），不然會被畫在對話框後面、手指點下去點到的是後面的東西。
+ * 判斷在這裡統一做，用這支 hook 的選單（單選清單、⋮ 選單、開關機選單…）不用各自處理。
  */
 export default function useAnchoredMenu({ anchorRef, onClose, width, align = "right", maxHeight, placement = "below" }) {
   const ref = useRef(null);
@@ -51,6 +55,17 @@ export default function useAnchoredMenu({ anchorRef, onClose, width, align = "ri
 
   // 要先量到選單實際高度才知道往上或往下翻，定位完成前保持隱形
   useLayoutEffect(() => { reposition(); }, [reposition]);
+
+  // 錨點在比選單高的浮層裡（對話框、AI 助手）時，選單疊到那一層之上
+  useLayoutEffect(() => {
+    const anchor = anchorRef?.current;
+    const menu = ref.current;
+    if (!anchor || !menu) return;
+    menu.style.zIndex = "";
+    const own = Number.parseInt(getComputedStyle(menu).zIndex, 10);
+    const layer = anchorLayer(anchor);
+    if (layer !== null && !(Number.isFinite(own) && own > layer)) menu.style.zIndex = String(layer + 1);
+  }, [anchorRef]);
 
   // fixed 選單不會跟著錨點捲動，捲動／縮放時重算（capture 才收得到內層容器的 scroll）
   useEffect(() => {

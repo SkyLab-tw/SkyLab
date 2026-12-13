@@ -47,7 +47,7 @@ elements:
     label: 審核備註
     help: 選填，可填核准原因或退回說明，核准或駁回時一起送出。
     constraints:
-      - 最多 500 字（輸入框打到 500 字就不能再打）
+      - 最多 500 字（輸入框打到 500 字就不能再打）；超過 450 字時標籤旁顯示目前字數，到 500 字轉紅
     section: 待審核
   - id: batchreview.approve
     role: button

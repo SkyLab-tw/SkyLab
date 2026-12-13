@@ -75,6 +75,21 @@
   display: none;
 }
 
+/* ── 卡片模式（手機：收到底仍放不下，useTableFit cards）──
+   卡片的格線在 table-base 的 table-cards（名稱與狀態同一行、按鈕列在最底下）；這裡放這兩張表自己的部分 */
+.table[data-layout="cards"] {
+  /* 名稱在卡片上是標題：16px，第一行撐到狀態徽章的高度，名稱與右邊的徽章置中對齊 */
+  .nameButton {
+    font-size: $font-size-16;
+    line-height: 27.2px;
+  }
+}
+
+/* 操作欄的 ⋮（主要動作以外的動作；表格與卡片共用） */
+.menuBtn {
+  @include btn-icon-secondary;
+}
+
 /* 10 欄較擠，水平 padding 收窄一點（預設 16px）。 */
 .th {
   @include table-th;
@@ -210,7 +225,7 @@
 }
 
 /* 內容靠左對齊「操作」表頭；靠右會在表頭與按鈕之間留下一大片空白。
-   欄寬固定，英文／日文兩顆按鈕放不下同一行時換到下一行，不撐出欄外 */
+   一顆主要動作＋⋮；欄寬固定，英文／日文放不下同一行時 ⋮ 換到下一行，不撐出欄外 */
 .rowActions {
   display: flex;
   align-items: center;
@@ -351,54 +366,20 @@
   user-select: text;
 }
 
-/* ── Row action buttons ── */
-%rowBtn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 12px;
-  border-radius: $radius-8;
-  font-size: 13px;
-  font-weight: $font-weight-500;
-  cursor: pointer;
-  white-space: nowrap;
-  border: 1px solid var(--color-border);
-  transition: background $transition-base, border-color $transition-base;
-}
+/* ── Row action buttons ──
+   高度一律壓到 32px（btn-row-compact），跟旁邊的 ⋮ 等高 */
 
+/* 撤銷：頁面內破壞性動作的入口（點了才跳確認），白底淡紅框紅字；實心紅只給確認彈窗 */
 .cancelBtn {
-  @extend %rowBtn;
-  background: color-mix(in srgb, var(--color-danger) 80%, var(--color-border));
-  color: var(--color-text-on-primary);
-  border-color: color-mix(in srgb, var(--color-danger) 80%, var(--color-border));
-
-  &:hover {
-    background: color-mix(in srgb, var(--color-danger) 12%, transparent);
-    color: color-mix(in srgb, var(--color-danger) 80%, var(--color-border));;
-    border-color: color-mix(in srgb, var(--color-danger) 40%, var(--color-border));
-  }
+  @include btn-danger-outline;
+  @include btn-row-compact;
 }
 
-/* ── Retry button ── */
-.retryBtn {
-  @extend %rowBtn;
-  background: var(--color-surface);
-  color: var(--color-text);
-  border-color: var(--color-border);
-
-  &:disabled { opacity: 0.5; cursor: not-allowed; }
-  &:not(:disabled):hover { background: var(--color-hover); }
-}
-
-/* 規格調整申請的「套用」：主要動作，用主色 */
-.applyBtn {
-  @extend %rowBtn;
-  background: var(--color-primary);
-  color: var(--color-text-on-primary);
-  border-color: var(--color-primary);
-
-  &:disabled { opacity: 0.5; cursor: not-allowed; }
-  &:not(:disabled):hover { background: var(--color-primary-dark); border-color: var(--color-primary-dark); }
+/* 重試、前往我的資源、套用：一般動作，白底描邊。
+   套用不用主色：主色鈕一個畫面至多一顆，頁首已經有「申請資源」 */
+.rowBtn {
+  @include btn-secondary;
+  @include btn-row-compact;
 }
 
 /* ── 規格調整申請區塊 ── */

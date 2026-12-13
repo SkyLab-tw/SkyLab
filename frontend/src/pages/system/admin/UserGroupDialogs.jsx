@@ -5,6 +5,7 @@ import MIcon from "../../../components/MIcon";
 import Modal from "../../../components/Modal/Modal";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { UserGroupsService } from "../../../services/userGroups";
 import { joinClauses } from "../../../utils/joinList";
 
@@ -70,6 +71,7 @@ function GroupRow({ group, busy, onRename, onImport, onDelete }) {
 export function GroupManagerDialog({ groups, closing, onClose, onChanged }) {
   const { t } = useTranslation("system");
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const confirm = useConfirm();
   const [newName, setNewName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -117,7 +119,7 @@ export function GroupManagerDialog({ groups, closing, onClose, onChanged }) {
     });
     if (!confirmed) return;
     const ok = await run(() => UserGroupsService.delete(group.id), t("UserGroups.deleteFailed"));
-    if (ok) toast.success(t("UserGroups.deleted", { name: group.name }));
+    if (ok) trashedToast({ items: [{ kind: "user_group", id: group.id }], name: group.name });
   }
 
   function pickCsv(group) {

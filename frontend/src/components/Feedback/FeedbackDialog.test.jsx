@@ -55,7 +55,20 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-test("關著的時候不佔畫面；打開後焦點在內容欄", async () => {
+/* 裝置有沒有滑鼠：(hover: hover) and (pointer: fine) 是否成立 */
+function stubPointer(fine) {
+  vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+    matches: fine && query.includes("pointer: fine"),
+    media: query,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+  }));
+}
+
+test("關著的時候不佔畫面；有滑鼠的裝置打開後焦點在內容欄", async () => {
+  stubPointer(true);
   expect(dialog()).toBeNull();
 
   await setOpen(true);
@@ -63,6 +76,15 @@ test("關著的時候不佔畫面；打開後焦點在內容欄", async () => {
   expect(dialog().textContent).toContain("FeedbackDialog.title");
   expect(dialog().textContent).toContain("FeedbackDialog.hint");
   expect(document.activeElement).toBe(textarea());
+});
+
+test("觸控裝置打開時不把焦點放進內容欄（不然鍵盤會立刻彈出蓋住送出鈕）", async () => {
+  stubPointer(false);
+
+  await setOpen(true);
+
+  expect(textarea()).not.toBeNull();
+  expect(document.activeElement).not.toBe(textarea());
 });
 
 test("關掉再開，打到一半的內容與附圖都還在", async () => {

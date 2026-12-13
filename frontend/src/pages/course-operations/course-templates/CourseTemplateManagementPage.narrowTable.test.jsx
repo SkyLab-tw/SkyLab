@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 /* 窄版收欄（useTableFit）：表格區變窄時，機器數、資源合計、版本收進名稱底下，使用班級、提供方式收到狀態徽章底下；
-   名稱、狀態、操作永遠在，整列點下去照樣開啟、操作鈕的導覽錨點還在 */
+   名稱、狀態、操作永遠在，整列點下去照樣開啟、操作鈕的導覽錨點還在；
+   收到底仍放不下（手機）改成卡片：名稱＋版本、狀態、操作，點卡片進編輯頁 */
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
@@ -105,7 +106,7 @@ test("1366 筆電（約 929px）：版本、資源合計收進名稱底下，依
   expect(cols()).toBe(6);
   const folded = firstRowCells()[0].querySelector("small").textContent;
   expect(folded).toBe("CourseTemplateManagementPage.resourceSummary · v3");
-  expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+  expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
 });
 
 test.each([
@@ -126,17 +127,17 @@ test.each([
   expect(usage.textContent).toBe("CourseTemplateManagementPage.usageBoth");
   /* 使用班級收到狀態徽章底下；提供方式還有自己的欄，不重複寫 */
   expect([...status.querySelectorAll("small")].map((line) => line.textContent)).toEqual(["CourseTemplateManagementPage.classesCount:2"]);
-  expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+  expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
 });
 
-test("手機（約 448px）：提供方式也收進狀態底下，全部收完不用橫捲；整列與操作照樣能用", async () => {
+test("約 448px：提供方式也收進狀態底下，全部收完放得下；整列與操作照樣能用", async () => {
   await renderAt(448);
   expect(headers()).toEqual([
     "CourseTemplateManagementPage.thName",
     "CourseTemplateManagementPage.thStatus",
     "CourseTemplateManagementPage.thActions",
   ]);
-  expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+  expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
 
   const [, status, actions] = firstRowCells();
   expect(status.firstElementChild.textContent).toBe("CourseTemplateManagementPage.statusPublished");
@@ -148,4 +149,28 @@ test("手機（約 448px）：提供方式也收進狀態底下，全部收完�
 
   await act(async () => { host.querySelector("tbody tr").click(); });
   expect(mocks.navigate).toHaveBeenCalledWith("/course-template-management/7");
+});
+
+test("手機（表格區約 325px）：改成卡片，只留名稱＋版本、狀態徽章、操作；點卡片照樣進編輯頁", async () => {
+  await renderAt(325);
+  const table = host.querySelector("table");
+  expect(table.getAttribute("data-layout")).toBe("cards");
+  expect(host.querySelector("[data-card-part]")).toBeNull();
+
+  const [name, status, actions] = firstRowCells();
+  expect(firstRowCells()).toHaveLength(3);
+  expect(name.querySelector("strong").textContent).toBe("Linux 實驗環境");
+  /* 機器數、資源合計不擠在卡片上，只留版本 */
+  expect(name.querySelector("small").textContent).toBe("v3");
+  expect(status.textContent).toBe("CourseTemplateManagementPage.statusPublished");
+  expect(status.querySelector("small")).toBeNull();
+  expect(actions.querySelector('[data-guide="course-tpl-row-actions"]')).not.toBeNull();
+
+  await act(async () => { name.click(); });
+  expect(mocks.navigate).toHaveBeenCalledWith("/course-template-management/7");
+
+  /* 刪除鈕不會順便開啟 */
+  mocks.navigate.mockClear();
+  await act(async () => { actions.querySelector("button").click(); });
+  expect(mocks.navigate).not.toHaveBeenCalled();
 });

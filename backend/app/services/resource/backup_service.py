@@ -417,26 +417,25 @@ def delete_backup(
     user: Any,
     volid: str,
 ) -> dict[str, str]:
-    """使用者刪除一份備份：移到資源回收桶，檔案留在 PVE 上。"""
+    """使用者刪除一份備份：移到資源回收桶，檔案留在 PVE 上。回傳訊息與回收桶項目的 id。"""
     node = str(resource_info["node"])
     storage = _require_storage(node)
     backup = _require_owned_backup(
         session, node, storage, vmid, _require_owner_token(session, vmid), volid
     )
     created_at = backup["created_at"]
-    session.add(
-        TrashedBackup(
-            resource_vmid=vmid,
-            volid=backup["volid"],
-            description=backup["description"],
-            backup_created_at=(
-                datetime.fromtimestamp(created_at, tz=timezone.utc)
-                if created_at is not None
-                else None
-            ),
-            trashed_by_id=user.id,
-        )
+    trashed = TrashedBackup(
+        resource_vmid=vmid,
+        volid=backup["volid"],
+        description=backup["description"],
+        backup_created_at=(
+            datetime.fromtimestamp(created_at, tz=timezone.utc)
+            if created_at is not None
+            else None
+        ),
+        trashed_by_id=user.id,
     )
+    session.add(trashed)
     audit_service.log_action(
         session=session,
         user_id=user.id,
@@ -447,7 +446,8 @@ def delete_backup(
     )
     session.commit()
     logger.info("Backup '%s' moved to recycle bin for vmid=%s", backup["volid"], vmid)
-    return {"message": "備份已移到資源回收桶"}
+    # trash_id：前端刪除後的提示有「復原」鈕，直接用這個 id 從資源回收桶還原
+    return {"message": "備份已移到資源回收桶", "trash_id": str(trashed.id)}
 
 
 def restore_trashed_backup(session: Session, row: TrashedBackup) -> None:

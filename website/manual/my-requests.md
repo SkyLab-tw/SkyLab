@@ -93,7 +93,7 @@ Teachers and administrators in **Immediate Mode** see **Immediate Mode Settings*
 1. Under **Reason for Request**, describe what the machine is for (at least 10 characters). The character count is shown below the box.
 2. Check the summary card on the right: type, name, operating system, username, cores, memory, disk and period.
 3. Click **Submit Request**. Before sending, the platform checks again that the GPU is still free and that the period has enough capacity; if not, a message asks you to choose another period or adjust the specs.
-4. You return to the list, where the request shows **Pending Review**.
+4. You return to the list, where the request shows **In Review**.
 
 ![Explain the reason and submit (numbers match the steps above)](/manual-shots/en/my-requests/s07.webp)
 
@@ -101,12 +101,12 @@ Teachers and administrators in **Immediate Mode** see **Immediate Mode Settings*
 
 The table lists every request with **Resource**, **OS**, **Account**, **Specs**, **GPU**, **Reason**, **Requested**, **Reserved Period**, **Status** and **Actions**. It refreshes by itself. When the window is too narrow for every column, some of them fold into small lines in the other columns (for example the account and reason under the resource name, the request time under the period).
 
-1. **Pending Review**: waiting for an administrator.
+1. **In Review**: waiting for an administrator.
 2. **Approved**: approved; the machine will be created when the period starts.
 3. **Provisioning**: the machine is being created.
 4. **Provisioned**: the machine exists. Use it from [My Resources](/manual/my-resources).
 5. **Waitlisted**: the machine exists but cannot start yet (for example, not enough GPU memory). The platform keeps trying; hover over the hourglass icon to read why.
-6. **Provisioning Failed** / **Machine Error**: see "Retry a failed creation" below.
+6. **Setup Failed** / **Machine Error**: see "Retry a failed creation" below.
 7. **Rejected**: hover over the comment icon next to the status to read the reviewer's note.
 8. **Cancelled**: you (or the system) cancelled it.
 9. **Expired**: the period ended before the request was approved or before a machine was created.
@@ -124,7 +124,7 @@ You can cancel while a request is pending, or approved but not yet created. Once
 
 ### Retry a failed creation
 
-1. A request showing **Provisioning Failed** has a **Retry** button.
+1. A request showing **Setup Failed** has a **Retry** button.
 2. Click it; creation starts again and the status updates by itself.
 
 If the status is **Machine Error**, the machine was created but something went wrong afterwards. Retry is not possible: click **Go to My Resources** and start or delete the machine there.

@@ -17,7 +17,14 @@ function fitTrack(track) {
   track.style.width = "0";
   const needed = track.scrollWidth;
   track.style.width = width;
-  if (needed > track.clientWidth + 1) track.setAttribute("data-compact", "");
+  const compact = needed > track.clientWidth + 1;
+  if (compact) track.setAttribute("data-compact", "");
+  /* 精簡時其他步驟只剩圓點：滑鼠移上去用 title 說出是哪一步（標籤仍留給螢幕報讀）。
+     標籤看得到時不放，免得同一段字再跳一次提示 */
+  track.querySelectorAll("button[data-step-label]").forEach((button) => {
+    if (compact && !button.hasAttribute("aria-current")) button.title = button.dataset.stepLabel;
+    else button.removeAttribute("title");
+  });
 }
 
 /**
@@ -75,6 +82,7 @@ export default function Stepper({ steps, extras = [], activeKey, onSelect, ariaL
                   type="button"
                   className={`${styles.step} ${active ? styles.stepActive : ""} ${step.done ? styles.stepDone : ""}`}
                   aria-current={active ? "step" : undefined}
+                  data-step-label={step.label}
                   disabled={step.disabled}
                   onClick={() => onSelect(step.key)}
                 >
@@ -99,6 +107,7 @@ export default function Stepper({ steps, extras = [], activeKey, onSelect, ariaL
                 type="button"
                 className={`${styles.step} ${active ? styles.stepActive : ""}`}
                 aria-current={active ? "page" : undefined}
+                data-step-label={extra.label}
                 onClick={() => onSelect(extra.key)}
               >
                 <span className={styles.dot} aria-hidden="true">

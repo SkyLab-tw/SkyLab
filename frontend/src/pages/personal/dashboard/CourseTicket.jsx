@@ -1,5 +1,6 @@
 import { Fragment } from "react";
 import { useTranslation } from "react-i18next";
+import MIcon from "../../../components/MIcon";
 import { formatTime } from "../../../utils/formatDate";
 import { taipeiDateKey } from "./taipeiDate";
 import { ticketBarcode } from "./ticketBarcode";
@@ -9,7 +10,7 @@ import styles from "./CourseTicket.module.scss";
 const STATES = new Set(["now", "later", "available", "ended", "unscheduled"]);
 const DAY = 86_400_000;
 
-/* 票根的條碼固定畫這麼多條：它只是票券的花紋，條寬與間距由課程 id 決定，每門課不一樣 */
+/* 票根右半的條碼固定畫這麼多條：它只是票券的花紋，條寬與間距由課程 id 決定，每門課不一樣 */
 const BARS = 24;
 
 /* 課表的 session_date 是課程時區（預設台北）的日曆日，今天也用同一個時區取 */
@@ -35,7 +36,7 @@ export function sessionDayLabel(sessionDate, now, lang) {
 
 /**
  * 課程票券（首頁「目前加入的課堂」與「我的課程」頁共用）：整張卡是一張票。兩側缺口與撕線把票面（何時、何地、誰教）和票根分開，
- * 票根只有一排條碼當花紋（不代表進度）。
+ * 票根左邊是「進入課程 →」（整張票都能按，票根把入口寫明白），右半一排條碼當花紋（不代表進度）。
  * 課程就是學生所在的班級：id 是班級 id、title 是班級名稱。
  * 時間地點欄位來自 /courses/schedule；沒有的資料（例如未設定教室）就不畫那一格。
  *
@@ -83,6 +84,10 @@ export default function CourseTicket({ course, onOpen, now = Date.now(), demo = 
         </span>
 
         <span className={styles.stub} data-guide={openGuide}>
+          <span className={styles.open}>
+            {t("CourseTicket.open")}
+            <MIcon name="arrow_forward" size={16} />
+          </span>
           <span className={styles.barcode} aria-hidden="true">
             {bars.map((bar, index) => (
               <Fragment key={index}>

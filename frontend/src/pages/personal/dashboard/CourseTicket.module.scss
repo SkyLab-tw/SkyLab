@@ -172,11 +172,32 @@
   }
 }
 
+/* 入口文字：跟票面的狀態色無關，一律主色；hover 整張票時箭頭往前推一點 */
+.open {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  font-size: $font-size-14;
+  font-weight: $font-weight-500;
+  color: var(--color-primary-on-surface);
+
+  > :last-child { transition: transform $transition-base; }
+}
+
+.ticket:hover .open > :last-child { transform: translateX(2px); }
+
+@media (prefers-reduced-motion: reduce) {
+  .ticket:hover .open > :last-child { transform: none; }
+}
+
+/* 條碼縮到票根右半，入口文字放得下時不會被擠 */
 .barcode {
   display: flex;
-  flex: 1;
+  flex: 0 1 50%;
   min-width: 0;
   height: 28px;
+  margin-left: auto;
 
   > span { flex-basis: 0; }
 }

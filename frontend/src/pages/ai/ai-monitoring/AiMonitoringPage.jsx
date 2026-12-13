@@ -352,7 +352,8 @@ function FoldedMetricLine({ labelKey, value, format }) {
    呼叫次數 150px 放得下收進來的「Total Tokens 1.2M」「Avg. Latency 1.2s」。
    明細區在卡片裡（左右各少 17px 內距與框線），表格區比其他頁窄約 34px。全部 1040px：
    1440（約 970px）、1366 筆電（約 895～910px）收掉部署狀態剩 860px；1100 寬視窗（約 644px）再收 Tokens、延遲剩 630px；
-   1440 開著 AI 助手（約 533px）再收失敗率剩 520px；手機（約 422px）再收呼叫次數，只剩模型、狀態 370px */
+   1440 開著 AI 助手（約 533px）再收失敗率剩 520px；約 500 寬（約 422px）再收呼叫次數，只剩模型、狀態 370px。
+   再窄（手機約 290～350px）改成卡片：模型＋一行「呼叫次數」、Runtime 狀態徽章；部署狀態、Tokens、失敗率、延遲點卡片展開 */
 const MODEL_FIT_COLUMNS = Object.freeze([
   { id: "model", width: 200 },
   { id: "runtime", width: 170 },
@@ -363,18 +364,33 @@ const MODEL_FIT_COLUMNS = Object.freeze([
   { id: "avg_latency_ms", width: 120, fold: 3 },
 ]);
 
+/* 卡片點開後列出的欄（三張明細表都沒有詳細頁，原地展開；呼叫次數已經寫在卡片上） */
+const MODEL_CARD_DETAILS = Object.freeze(["deployments", "total_tokens", "error_rate", "avg_latency_ms"]);
+
 /* 模型名稱多半是沒有空白的長字串（Qwen/Qwen2.5-7B-Instruct）：單行截斷，全名在 title（可點的在「查看呼叫紀錄」說明裡） */
 function ModelNameCell({ row, table }) {
   const { t } = useTranslation("ai");
+  const fit = useTableFitContext();
   const model = row.original;
   const name = formatModelDisplay(model.model_name);
-  if (!(model.total_calls > 0)) return <span className={styles.truncate} title={name}>{name}</span>;
-  return (
-    <button type="button" className={styles.modelDrilldown} onClick={() => table.options.meta.onModelSelect(model.model_name)} title={t("AiMonitoringPage.viewModelCalls", { model: name })}>
-      <span className={styles.modelDrilldownName}>{name}</span>
-      <MIcon name="arrow_forward" size={15} />
-    </button>
-  );
+  const nameElement = !(model.total_calls > 0)
+    ? <span className={styles.truncate} title={name}>{name}</span>
+    : (
+      <button type="button" className={styles.modelDrilldown} onClick={() => table.options.meta.onModelSelect(model.model_name)} title={t("AiMonitoringPage.viewModelCalls", { model: name })}>
+        <span className={styles.modelDrilldownName}>{name}</span>
+        <MIcon name="arrow_forward" size={15} />
+      </button>
+    );
+  /* 卡片：名稱底下一行呼叫次數（這段區間有沒有人在用），其餘統計點卡片展開 */
+  if (fit.cards) {
+    return (
+      <>
+        {nameElement}
+        <FoldedMetricLine labelKey="AiMonitoringPage.colCallCount" value={model.total_calls} format={formatNumber} />
+      </>
+    );
+  }
+  return nameElement;
 }
 
 function deploymentText(model, t) {
@@ -393,11 +409,12 @@ function ModelStatLines({ model }) {
   );
 }
 
-/* Runtime 狀態；窄版收起的部署狀態接在徽章底下，手機上呼叫次數與其他統計也接在這裡 */
+/* Runtime 狀態；窄版收起的部署狀態接在徽章底下，手機上呼叫次數與其他統計也接在這裡；卡片只放徽章 */
 function ModelRuntimeCell({ row }) {
   const { t } = useTranslation("ai");
   const fit = useTableFitContext();
   const model = row.original;
+  if (fit.cards) return <ModelRuntimeBadge status={model.runtime_status} t={t} />;
   return (
     <>
       <ModelRuntimeBadge status={model.runtime_status} t={t} />
@@ -454,7 +471,8 @@ function userTotalTokens(user) {
 /* ── 使用者表窄版收欄 ──
    依序收起 Tokens 總計、平均延遲、失敗率，收到呼叫次數底下（同模型表）；使用者、呼叫次數永遠在。
    全部 710px，1366、1440 筆電都不用收；1100 寬視窗（明細區約 644px）收 Tokens 剩 600px；
-   1440 開著 AI 助手（約 533px）再收延遲剩 480px；手機（約 422px）再收失敗率，只剩使用者、呼叫次數 370px */
+   1440 開著 AI 助手（約 533px）再收延遲剩 480px；約 500 寬（約 422px）再收失敗率，只剩使用者、呼叫次數 370px。
+   再窄（手機）改成卡片：使用者（姓名、Email）、右邊呼叫次數；Tokens、延遲、失敗率點卡片展開 */
 const USER_FIT_COLUMNS = Object.freeze([
   { id: "user", width: 220 },
   { id: "calls", width: 150 },
@@ -463,11 +481,21 @@ const USER_FIT_COLUMNS = Object.freeze([
   { id: "error_rate", width: 110, fold: 3 },
 ]);
 
-/* 呼叫次數；窄版收起的 Tokens、延遲、失敗率依欄位順序接在底下 */
+const USER_CARD_DETAILS = Object.freeze(["tokens", "avg_latency_ms", "error_rate"]);
+
+/* 呼叫次數；窄版收起的 Tokens、延遲、失敗率依欄位順序接在底下。
+   卡片上沒有表頭，數字前面加欄名（光看「1,234」看不出是什麼），其餘統計在卡片展開區 */
 function UserCallsCell({ row }) {
-  useTranslation("ai");
+  const { t } = useTranslation("ai");
   const fit = useTableFitContext();
   const user = row.original;
+  if (fit.cards) {
+    return (
+      <span className={styles.cardMetric}>
+        <span className={styles.cardMetricLabel}>{t("AiMonitoringPage.colCallCount")}</span> {formatNumber(userTotalCalls(user))}
+      </span>
+    );
+  }
   return (
     <>
       {formatNumber(userTotalCalls(user))}
@@ -503,7 +531,8 @@ const userColumns = columnHelper.columns([
    「Reported upstream」「First token 350ms」；呼叫類型（contextual_help_adherence）會截斷、全文在 title。
    明細區在卡片裡，表格區比其他頁窄約 34px。全部 1560px：1440（約 970px）收到剩 950px（時間、使用者、模型、輸入、耗時、狀態）；
    1366 筆電（約 895～910px）再收輸入剩 810px；1100 寬視窗（約 644px）再收模型剩 630px；
-   1440 開著 AI 助手（約 533px）再收使用者剩 470px；手機（約 422px）再收耗時，只剩時間、狀態 330px */
+   1440 開著 AI 助手（約 533px）再收使用者剩 470px；約 500 寬（約 422px）再收耗時，只剩時間、狀態 330px。
+   再窄（手機）改成卡片：時間＋Request ID＋一行使用者、狀態徽章；模型、類型、Token、耗時與速度點卡片展開 */
 const CALL_FIT_COLUMNS = Object.freeze([
   { id: "time", width: 170 },
   { id: "user", width: 160, fold: 8 },
@@ -516,6 +545,17 @@ const CALL_FIT_COLUMNS = Object.freeze([
   { id: "e2e_output_tokens_per_second", width: 130, fold: 2 },
   { id: "usage", width: 160, fold: 1 },
   { id: "status", width: 160 },
+]);
+
+const CALL_CARD_DETAILS = Object.freeze([
+  "model",
+  "type",
+  "input",
+  "output",
+  "request_duration_ms",
+  "first_token_ms",
+  "e2e_output_tokens_per_second",
+  "usage",
 ]);
 
 function callModelText(call) {
@@ -545,22 +585,25 @@ function CallTimeCell({ row }) {
       {fit.isFolded("user") && (
         <div className={`${styles.foldedLine} ${styles.truncate}`} title={userLine(call)}>{userLine(call)}</div>
       )}
-      {fit.isFolded("model") && (
+      {fit.isFolded("model") && !fit.cards && (
         <div className={`${styles.foldedLine} ${styles.truncate} ${styles.monoCell}`} title={callModelTitle(call)}>{callModelText(call)}</div>
       )}
-      {fit.isFolded("type") && (
+      {fit.isFolded("type") && !fit.cards && (
         <div className={`${styles.foldedLine} ${styles.truncate}`} title={callTypeText(call)}>{callTypeText(call)}</div>
       )}
     </>
   );
 }
 
-function CallModelCell({ row }) {
+/* 卡片展開區（cardDetail）寫全名、可換行：表格裡單行截斷是為了欄寬固定 */
+function CallModelCell({ row, cardDetail }) {
+  if (cardDetail) return <span className={`${styles.monoCell} ${styles.cellWrap}`}>{callModelText(row.original)}</span>;
   return <span className={styles.truncate}>{callModelText(row.original)}</span>;
 }
 
-function CallTypeCell({ row }) {
+function CallTypeCell({ row, cardDetail }) {
   const type = callTypeText(row.original);
+  if (cardDetail) return <span className={styles.cellWrap}>{type}</span>;
   return <span className={styles.truncate} title={type}>{type}</span>;
 }
 
@@ -594,8 +637,9 @@ function CallInputCell({ row }) {
   return (
     <>
       {formatTokens(call.input_tokens ?? 0)}
-      {fit.isFolded("output") && <FoldedMetricLine labelKey="AiMonitoringPage.colOutput" value={call.output_tokens ?? 0} format={formatTokens} />}
-      {fit.isFolded("usage") && <FoldedUsageLine call={call} />}
+      {/* 卡片展開區裡輸出、Token 證據各有自己一行，不再接在輸入底下 */}
+      {fit.isFolded("output") && !fit.cards && <FoldedMetricLine labelKey="AiMonitoringPage.colOutput" value={call.output_tokens ?? 0} format={formatTokens} />}
+      {fit.isFolded("usage") && !fit.cards && <FoldedUsageLine call={call} />}
     </>
   );
 }
@@ -605,6 +649,8 @@ function CallInputCell({ row }) {
 function CallSpeedLines({ call }) {
   const fit = useTableFitContext();
   const rate = formatTokenRate(call.e2e_output_tokens_per_second);
+  /* 卡片展開區裡首 Token、輸出速度各有自己一行 */
+  if (fit.cards) return null;
   return (
     <>
       {fit.isFolded("first_token_ms") && <FoldedMetricLine labelKey="AiMonitoringPage.colFirstToken" value={call.first_token_ms} format={formatDuration} />}
@@ -628,6 +674,7 @@ function CallStatusCell({ row }) {
   const { t } = useTranslation("ai");
   const fit = useTableFitContext();
   const call = row.original;
+  if (fit.cards) return <StatusBadge status={call.status} />;
   return (
     <>
       <StatusBadge status={call.status} />
@@ -683,7 +730,7 @@ const callColumns = columnHelper.columns([
 
 const detailRowClassName = () => styles.tr;
 
-/* 三張表各自量自己的表格區（useTableFit 的 ref 掛在會橫捲的 .tableWrap） */
+/* 三張表各自量自己的表格區（useTableFit 的 ref 掛在 .tableWrap） */
 function ModelsTable({ models, onModelSelect }) {
   const table = useTable({
     features: baseFeatures,
@@ -695,7 +742,7 @@ function ModelsTable({ models, onModelSelect }) {
   const fit = useTableFit(MODEL_FIT_COLUMNS);
   return (
     <div ref={fit.ref} className={styles.tableWrap}>
-      <DataTable table={table} fit={fit} className={styles.table} rowClassName={detailRowClassName} />
+      <DataTable table={table} fit={fit} cardDetails={MODEL_CARD_DETAILS} className={styles.table} rowClassName={detailRowClassName} />
     </div>
   );
 }
@@ -705,7 +752,7 @@ function UsersTable({ users }) {
   const fit = useTableFit(USER_FIT_COLUMNS);
   return (
     <div ref={fit.ref} className={styles.tableWrap}>
-      <DataTable table={table} fit={fit} className={styles.table} rowClassName={detailRowClassName} />
+      <DataTable table={table} fit={fit} cardDetails={USER_CARD_DETAILS} className={styles.table} rowClassName={detailRowClassName} />
     </div>
   );
 }
@@ -715,7 +762,7 @@ function CallsTable({ calls }) {
   const fit = useTableFit(CALL_FIT_COLUMNS);
   return (
     <div ref={fit.ref} className={styles.tableWrap}>
-      <DataTable table={table} fit={fit} className={styles.table} rowClassName={detailRowClassName} />
+      <DataTable table={table} fit={fit} cardDetails={CALL_CARD_DETAILS} className={styles.table} rowClassName={detailRowClassName} />
     </div>
   );
 }

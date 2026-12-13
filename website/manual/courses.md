@@ -24,10 +24,12 @@ The student side of a class: the list of courses you are enrolled in, one course
    - A status label: **In class now**, **Later today**, **Open for practice**, **Done for today** or **Ready to start** (no session scheduled).
    - The course title and the teacher.
    - **Date**, **Time** and **Room** of the next session, when the teacher has set them.
-   - On the stub, a barcode. It is only decoration and does not show progress.
+   - On the stub, **Open course**; the barcode next to it is only decoration and does not show progress.
 3. Click a ticket to open the course.
 
 If you see **No courses yet**, none of your classes has published any week's content or become ready for class yet, or your teacher has not added you to a class roster.
+
+If you open a course link that is not one of your classes (a mistyped link, or a class you are not in), the page shows **Course not found**. Click **Back to My Courses** to return to the list.
 
 ![Find your course (numbers match the steps above)](/manual-shots/en/courses/s01.webp)
 
@@ -102,9 +104,9 @@ Opening the page only shows results; it does not run a check again.
 
 1. **Class machines** lists all machines available in the course, with role and VMID.
    - **Open website** opens a service the teacher published at a URL.
-   - A `host:port` entry is an external port forwarded into the machine (hover it to see the inner port). If only the port is known you see **External port N (ask your teacher for the entry host)**.
+   - A `host:port` entry is an external port forwarded into the machine (hover it to see the inner port). The copy button next to it copies `host:port`, ready to paste into SSH or another client. If only the port is known you see **External port N (ask your teacher for the entry host)**, without a copy button.
    - **URL not published** means the machine has no public URL or port.
-   - **Machine and console** opens My Resources, where you can power the machine on or off and open its console.
+   - **Machine and console** opens the **Screen** tab of the machine's resource page. If the machine is off you can start it there; once it is running the console or terminal appears.
 2. **Week materials** lists the files for the week. Click a file to open it in a new tab.
 
 ![Use the machines and materials of a week (numbers match the steps above)](/manual-shots/en/courses/s08.webp)
@@ -114,6 +116,7 @@ Opening the page only shows results; it does not run a check again.
 | Field | Meaning | Notes |
 | --- | --- | --- |
 | Ticket status | Where the course is today | **In class now**, **Later today**, **Open for practice**, **Done for today**, **Ready to start** |
+| Open course | Entry on the ticket stub | Clicking anywhere on the ticket opens the course |
 | Ticket barcode | Decoration on the ticket stub | Does not show progress |
 | Check items | Number of items in the week's tasks | Shown on each week row |
 | Checks passed | Checkpoints of the current week that passed | Moves only after a check runs |

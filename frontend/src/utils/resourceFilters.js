@@ -1,5 +1,5 @@
 /**
- * 資源管理的搜尋與狀態篩選。管理員清單本來就一次載入全部機器，在前端篩就好；
+ * 機器清單的搜尋與狀態篩選（資源管理、我的資源共用）。兩頁都一次載入全部機器，在前端篩就好；
  * 機器多到要分頁時再改成後端查詢。
  */
 
@@ -27,11 +27,11 @@ function statusMatches(status, filter) {
   return !allowed || allowed.includes(status);
 }
 
-/** 單台列：比對名稱、VMID、IP、擁有者姓名與信箱 */
+/** 單台列：比對名稱、VMID、IP、擁有者姓名與信箱、環境與作業系統 */
 export function filterResources(resources, { query = "", status = "all" } = {}) {
   const terms = words(query);
   return resources.filter((r) => statusMatches(r.status, status)
-    && hits([r.name, r.vmid, r.ip_address, r.owner_name, r.owner_email], terms));
+    && hits([r.name, r.vmid, r.ip_address, r.owner_name, r.owner_email, r.environment_type, r.os_info], terms));
 }
 
 /**
@@ -42,9 +42,15 @@ export function filterGroups(groups, { query = "", status = "all" } = {}) {
   const terms = words(query);
   return groups.flatMap((group) => {
     const machines = group.machines.filter((m) => statusMatches(m.status, status)
-      && hits([group.title, m.name, m.vmid, m.ip, m.ownerName, m.resource?.name, m.resource?.owner_email], terms));
+      && hits([group.title, m.name, m.vmid, m.ip, m.ownerName, m.role, m.os, m.resource?.name, m.resource?.owner_email], terms));
     return machines.length ? [{ group, machines }] : [];
   });
+}
+
+/** 建立中的申請（我的資源的佔位列）：比對主機名稱、環境與作業系統 */
+export function filterRequests(requests, { query = "" } = {}) {
+  const terms = words(query);
+  return requests.filter((request) => hits([request.hostname, request.environment_type, request.os_info], terms));
 }
 
 /** 狀態切換上的台數徽章（不受搜尋影響，跟班級管理頁一樣） */

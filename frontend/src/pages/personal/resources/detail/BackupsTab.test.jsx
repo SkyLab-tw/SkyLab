@@ -220,3 +220,46 @@ describe("BackupsTab", () => {
     expect(onOperationFailed).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("窄版收欄與卡片（樣式規範表格規則四）", () => {
+  /* happy-dom 沒有版面：表格區（.tableFit）的寬度由測試指定 */
+  let tableWidth;
+  const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  beforeEach(() => {
+    tableWidth = 0;
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() { return String(this.className).includes("tableFit") ? tableWidth : 0; },
+    });
+  });
+  afterEach(() => {
+    if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
+  });
+
+  const headers = () => [...host.querySelectorAll("thead th")].map((th) => th.textContent);
+  const foldedLines = (row) => [...row.cells[0].querySelectorAll('[class*="foldedLine"]')].map((el) => el.textContent);
+
+  test("開著 AI 助手時大小與描述收到建立時間底下，不橫捲", async () => {
+    tableWidth = 552;
+    await renderTab();
+    expect(headers()).toEqual(["BackupsTab.colCreatedAt", "BackupsTab.colActions"]);
+    expect(host.querySelector("table").dataset.layout).toBeUndefined();
+    /* NEW 有描述：大小、描述兩行；OLD 沒描述：只有大小 */
+    expect(foldedLines(rows()[0])).toHaveLength(2);
+    expect(foldedLines(rows()[0])[1]).toBe("升級前");
+    expect(foldedLines(rows()[1])).toHaveLength(1);
+  });
+
+  test("手機寬度改成卡片：建立時間、大小、描述，還原與刪除照樣在卡片上", async () => {
+    tableWidth = 310;
+    await renderTab();
+    expect(host.querySelector("table").dataset.layout).toBe("cards");
+    const [card] = rows();
+    expect(card.cells).toHaveLength(2);
+    expect(foldedLines(card)[1]).toBe("升級前");
+    const actions = card.querySelector('td[data-align="end"]');
+    expect(buttonsByText(actions, "BackupsTab.restore")).toHaveLength(1);
+    expect(buttonsByText(actions, "BackupsTab.delete")).toHaveLength(1);
+    expect(card.querySelector('[data-card-part="toggle"]')).toBeNull();
+  });
+});

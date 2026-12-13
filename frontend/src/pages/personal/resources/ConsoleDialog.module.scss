@@ -15,107 +15,14 @@
   }
 }
 
-/* ── Header ── */
-.header {
-  display: flex;
-  align-items: center;
-  gap: $spacing-8;
-  padding: $spacing-8 $spacing-8;
-  border-bottom: 1px solid var(--color-border);
-  flex-shrink: 0;
-}
-
-.headerIcon {
-  @include flex-center;
-  width: 28px;
-  height: 28px;
-  border-radius: $radius-8;
-  background: color-mix(in srgb, var(--color-primary) 12%, transparent);
-  color: var(--color-primary);
-  flex-shrink: 0;
-}
-
-.headerTitleGroup {
-  display: flex;
-  align-items: center;
-  gap: $spacing-8;
-  flex: 1;
-  min-width: 0;
-}
-
-.headerTitle {
-  font-size: $font-size-14;
-  font-weight: $font-weight-700;
-  color: var(--color-text-primary);
-  @include text-truncate;
-}
-
-.statusDot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.dot_connecting   { background: var(--color-info); }
-.dot_connected    { background: var(--color-success); }
-.dot_disconnected { background: var(--color-text-muted); }
-.dot_error        { background: var(--color-danger); }
-
-.statusText {
-  font-size: $font-size-12;
-  color: var(--color-text-muted);
-  flex-shrink: 0;
-}
-
-.headerBtn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 8px;
-  border-radius: $radius-8;
-  font-size: $font-size-12;
-  color: var(--color-text-secondary);
-  border: 1px solid var(--color-border);
-  background: var(--color-surface);
-  cursor: pointer;
-  transition: background $transition-base;
-  &:hover { background: var(--color-hover); color: var(--color-text); }
-}
-
-.headerBtnDanger {
-  color: var(--color-danger);
-  border-color: color-mix(in srgb, var(--color-danger) 30%, var(--color-border));
-  &:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--color-danger) 10%, transparent);
-    color: var(--color-danger);
-  }
-}
-
-.closeBtn {
-  @include btn-dialog-close;
-  flex-shrink: 0;
-}
-
-/* ── Status banner ── */
-.statusBanner {
-  display: flex;
-  align-items: center;
-  gap: $spacing-8;
-  padding: $spacing-8 $spacing-8;
-  font-size: $font-size-12;
-  color: var(--color-text-secondary);
-  border-bottom: 1px solid var(--color-border);
-  background: var(--color-hover);
-  flex-shrink: 0;
-}
+/* 標題列與連線中／斷線的置中說明是共用的 components/Console（ConsoleHeader、ConsoleOverlay） */
 
 /* ── Terminal ── */
 .terminalArea {
   flex: 1;
   position: relative;
   overflow: hidden;
-  background: #1e1e1e;
+  background: var(--color-code-bg);
   display: flex;
   padding: $spacing-8;
 }
@@ -130,7 +37,7 @@
 
   :global(.xterm) { height: 100%; }
   /* 底色跟終端一致：格數比視窗小時（別人調的大小、或除不盡剩下的那幾 px）露出來的部分才不會是一塊純黑 */
-  :global(.xterm-viewport) { overflow-y: auto !important; background-color: #1e1e1e !important; }
+  :global(.xterm-viewport) { overflow-y: auto !important; background-color: var(--color-code-bg) !important; }
 
   /* 終端的格數是另一位正在看的人調的時候，畫面可能比這個視窗大：改成可以捲動，不把超出的行列切掉。
      xterm 的隱藏輸入框是絕對定位在游標上，格數變小後會暫時留在畫面外，裁掉才不會撐出多餘的捲動範圍 */
@@ -141,51 +48,13 @@
   }
 }
 
-.terminalOverlay {
-  position: absolute;
-  inset: 0;
-  background: #1e1e1e;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: $spacing-8;
-  z-index: 10;
-}
-
-.terminalOverlayIcon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 72px;
-  height: 72px;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(255, 255, 255, 0.35);
-  margin-bottom: $spacing-8;
-}
-
-.terminalOverlayIconError { color: var(--color-danger); }
-.terminalOverlayIconMuted { color: rgba(255, 255, 255, 0.25); }
-
-.terminalOverlayTitle {
-  font-size: $font-size-16;
-  font-weight: $font-weight-700;
-  color: rgba(255, 255, 255, 0.85);
-}
-
-.terminalOverlayDesc {
-  font-size: $font-size-12;
-  color: var(--color-text-muted);
-}
-
 /* ── VNC ── */
 .vncWrap {
   flex: 1;
   overflow: hidden;
-  background: #1e1e1e;
+  background: var(--color-code-bg);
   display: flex;
-  /* 教室接管覆蓋層需要定位基準 */
+  /* 連線中／斷線的說明、教室接管覆蓋層需要定位基準 */
   position: relative;
 
   :global(canvas) { display: block; }

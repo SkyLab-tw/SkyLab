@@ -1,15 +1,17 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import rehypeSanitize from "rehype-sanitize";
 import { useAuth } from "../../../contexts/AuthContext";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import MIcon from "../../../components/MIcon";
 import EmptyState from "../../../components/EmptyState/EmptyState";
+import Markdown from "../../../components/Markdown/Markdown";
+import CopyButton from "../../../components/CopyButton/CopyButton";
+import ListboxPopover from "../../../components/ListboxPopover/ListboxPopover";
 import { useAiCredentialQuery } from "../../../queries/aiApi";
 import { useAiModelsQuery } from "../../../queries/aiApiChat";
 import useAutoGrowTextarea from "../../../hooks/useAutoGrowTextarea";
+import useDialogPresence from "../../../hooks/useDialogPresence";
+import useElementWidth from "../../../hooks/useElementWidth";
 import { useQueryView } from "../../../hooks/useQueryLoadState";
 import { AiApiChatService, stripThinkingContent } from "../../../services/aiApiChat";
 import { formatShortDateTime } from "../../../utils/formatDate";
@@ -38,14 +40,18 @@ function Message({ message, t, streaming = false }) {
       <div className={styles.messageMeta}>
         <strong>{user ? t("AiApiChat.you") : message.model}</strong>
         {!streaming && <time dateTime={message.createdAt}>{formatShortDateTime(message.createdAt)}</time>}
+        {/* 按停止留下的半截回覆：標出來，不讓人當成完整答案 */}
+        {message.stopped && <span className={styles.stoppedTag}><MIcon name="stop_circle" size={14} />{t("AiApiChat.stopped")}</span>}
         {streaming && <span className={styles.streamStatus} role="status">
           <span className={styles.statusDot} />
           {t(visibleContent ? "AiApiChat.streaming" : "AiApiChat.thinking")}
         </span>}
+        {!user && !streaming && visibleContent && <CopyButton text={visibleContent} label={t("AiApiChat.copyReply")} />}
       </div>
-      <div className={user ? styles.userContent : `${styles.markdown} ${streaming && visibleContent ? styles.markdownStreaming : ""}`}>
+      <div className={user ? styles.userContent : styles.assistantContent}>
+        {/* 使用者自己的模型（trusted）：外部連結可點、圖片照常顯示 */}
         {user ? visibleContent : visibleContent
-          ? <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeSanitize]}>{visibleContent}</ReactMarkdown>
+          ? <Markdown variant="page" trusted copyCode className={streaming ? styles.markdownStreaming : ""}>{visibleContent}</Markdown>
           : <div className={styles.thinking} aria-hidden="true"><span /><span /><span /></div>}
       </div>
     </div>
@@ -53,6 +59,10 @@ function Message({ message, t, streaming = false }) {
 }
 
 const EMPTY_MODELS = Object.freeze([]);
+
+/* 聊天卡比這窄就改單欄：對話清單收成「本機對話」下拉，整張卡一屏高、輸入框貼底
+   （跟原本 767px 以下的版面同一個分界：側欄收起後卡片約 720px 寬） */
+const COMPACT_MAX_WIDTH = 720;
 
 function credentialOptionLabel(credential) {
   const prefix = credential.api_key_prefix ? ` (${credential.api_key_prefix}…)` : "";
@@ -87,7 +97,7 @@ function useChatApiKey(credentials) {
   return { selected, selectCredential: setSelectedId, apiKey: apiKey || null, loadingKey, keyError };
 }
 
-function ChatWorkspace({ userId, credentials, credentialsLoading }) {
+function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
   const { t } = useTranslation("ai");
   const confirm = useConfirm();
   const { selected: selectedCredential, selectCredential, apiKey: credentialKey, loadingKey, keyError } = useChatApiKey(credentials);
@@ -113,6 +123,16 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
   const inputRef = useRef(null);
   const logRef = useRef(null);
   const followReplyRef = useRef(true);
+  /* 回覆結束後要把焦點放回輸入框：送出期間輸入框是停用的，當下 focus() 不會生效，等 pending 清掉再放 */
+  const focusAfterReplyRef = useRef(false);
+  const [showJump, setShowJump] = useState(false);
+  const sectionRef = useRef(null);
+  const workspaceWidth = useElementWidth(sectionRef);
+  const compact = workspaceWidth !== null && workspaceWidth < COMPACT_MAX_WIDTH;
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const historyMenu = useDialogPresence(historyOpen && compact, 130);
+  const historyTriggerRef = useRef(null);
+  const historyListId = useId();
   const lastSavedRef = useRef({ conversations, activeId });
   const manualKeyMode = !credentialsLoading && credentials.length === 0;
   const apiKey = manualKeyMode ? manualApiKey : credentialKey;
@@ -156,10 +176,19 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
 
   useEffect(() => () => { chatRequestRef.current?.abort(); }, []);
 
+  /* 跟著回覆捲到底；使用者往上捲就停（followReplyRef），切回這個分頁或換版面時再對齊一次 */
   useLayoutEffect(() => {
     const log = logRef.current;
-    if (log && followReplyRef.current) log.scrollTop = log.scrollHeight;
-  }, [activeId, conversation?.messages.length, pending, streamedReply]);
+    if (active && log && followReplyRef.current) log.scrollTop = log.scrollHeight;
+  }, [active, compact, activeId, conversation?.messages.length, pending, streamedReply]);
+
+  useEffect(() => {
+    if (pending || !focusAfterReplyRef.current) return;
+    focusAfterReplyRef.current = false;
+    // 回覆期間使用者若把焦點移到別處（例如頁首按鈕），不搶回來
+    const focused = document.activeElement;
+    if (!focused || focused === document.body || sectionRef.current?.contains(focused)) inputRef.current?.focus();
+  }, [pending]);
 
   // 輸入框隨內容長高，到上限（.composer textarea 的 max-height）就停，之後框內捲動
   useAutoGrowTextarea(inputRef, draft);
@@ -173,6 +202,7 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
   function newChat() {
     if (chatRequestRef.current) return;
     followReplyRef.current = true;
+    setShowJump(false);
     setActiveId(null);
     setDraft("");
     setReplyError(null);
@@ -183,6 +213,7 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
   function openChat(id) {
     if (chatRequestRef.current) return;
     followReplyRef.current = true;
+    setShowJump(false);
     setActiveId(id);
     setDraft("");
     setReplyError(null);
@@ -199,12 +230,13 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
     if (id === activeId) newChat();
   }
 
-  function saveReply(userMessage, reply) {
+  function saveReply(userMessage, reply, stopped = false) {
     const target = conversation ?? createConversation(model);
     const updated = {
       ...target, model, title: target.title || userMessage.content.replace(/\s+/g, " ").slice(0, 40),
       messages: [...target.messages, userMessage, {
         id: crypto.randomUUID(), role: "assistant", content: reply, model, createdAt: new Date().toISOString(),
+        ...(stopped ? { stopped: true } : {}),
       }],
     };
     setConversations((items) => [updated, ...items.filter((item) => item.id !== target.id)]);
@@ -216,6 +248,7 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
     const content = draft.trim();
     if (!content || !modelAvailable || chatRequestRef.current || !configured || busy) return;
     followReplyRef.current = true;
+    setShowJump(false);
     const userMessage = { id: crypto.randomUUID(), role: "user", content, createdAt: new Date().toISOString() };
     const controller = new AbortController();
     chatRequestRef.current = controller;
@@ -238,9 +271,9 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
     } finally {
       if (chatRequestRef.current === controller && !controller.signal.aborted) {
         chatRequestRef.current = null;
+        focusAfterReplyRef.current = true;
         setPending(null);
         setStreamedReply("");
-        inputRef.current?.focus();
       }
     }
   }
@@ -251,12 +284,29 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
     if (!chatRequestRef.current || !pending) return;
     chatRequestRef.current.abort();
     chatRequestRef.current = null;
-    if (streamedReply) saveReply(pending, streamedReply);
+    // 已經吐出看得到的字才存成（標「已停止」的）回覆；只有思考內容或還沒開始，問題放回輸入框
+    if (stripThinkingContent(streamedReply).trim()) saveReply(pending, streamedReply, true);
     else setDraft(pending.content);
+    focusAfterReplyRef.current = true;
     setPending(null);
     setStreamedReply("");
     setReplyError(null);
-    inputRef.current?.focus();
+  }
+
+  function handleLogScroll({ currentTarget: log }) {
+    // 分頁切走時訊息區是 display: none，捲動位置歸零也不算使用者往上捲
+    if (!log.clientHeight) return;
+    const following = log.scrollHeight - log.clientHeight - log.scrollTop <= 2;
+    followReplyRef.current = following;
+    setShowJump(!following);
+  }
+
+  function jumpToLatest() {
+    const log = logRef.current;
+    if (!log) return;
+    followReplyRef.current = true;
+    setShowJump(false);
+    log.scrollTop = log.scrollHeight;
   }
 
   // 送出按鈕停用時，把原因寫在按鈕旁（取代鍵盤提示）
@@ -264,8 +314,35 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
     ? t("AiApiChat.loadingModels")
     : configured && !modelAvailable ? t("AiApiChat.sendNeedsModel") : null;
 
-  return <section className={styles.workspace} aria-label={t("AiApiPage.tabChat")}>
-    <aside className={styles.history} aria-label={t("AiApiChat.history")}>
+  const activeTitle = conversation?.title || t("AiApiChat.newChat");
+
+  return <section ref={sectionRef} className={`${styles.workspace} ${compact ? styles.compact : ""}`} aria-label={t("AiApiPage.tabChat")}>
+    {compact ? <div className={styles.historyBar}>
+      {/* 窄版：對話清單收成下拉（標題＋第二行模型），刪除的是目前這段對話 */}
+      <button type="button" ref={historyTriggerRef} className={styles.historyTrigger}
+        aria-haspopup="listbox" aria-expanded={historyOpen} aria-controls={historyOpen ? historyListId : undefined}
+        aria-label={t("AiApiChat.historyTrigger", { title: activeTitle })} title={t("AiApiChat.history")}
+        disabled={Boolean(pending) || conversations.length === 0}
+        onClick={() => setHistoryOpen((open) => !open)}
+        onKeyDown={(event) => {
+          // 跟原生下拉一樣：上下鍵直接展開
+          if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+          event.preventDefault();
+          setHistoryOpen(true);
+        }}>
+        <MIcon name="history" size={18} className={styles.historyTriggerIcon} />
+        <span className={styles.historyTitle}>{activeTitle}</span>
+        <MIcon name="expand_more" size={18} className={styles.historyTriggerIcon} />
+      </button>
+      {conversation && <button type="button" className={styles.deleteCurrent} onClick={() => deleteChat(conversation.id)}
+        disabled={Boolean(pending)} aria-label={t("AiApiChat.deleteConversation", { title: conversation.title })} title={t("AiApiChat.delete")}>
+        <MIcon name="delete_outline" size={18} />
+      </button>}
+      <button type="button" className={styles.newChatIcon} onClick={newChat} disabled={Boolean(pending)}
+        aria-label={t("AiApiChat.newChat")} title={t("AiApiChat.newChat")}>
+        <MIcon name="add" size={20} />
+      </button>
+    </div> : <aside className={styles.history} aria-label={t("AiApiChat.history")}>
       <button type="button" className={styles.newChat} onClick={newChat} disabled={Boolean(pending)}>
         <MIcon name="add" size={18} />{t("AiApiChat.newChat")}
       </button>
@@ -273,7 +350,8 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
       {conversations.length === 0 ? <p className={styles.historyEmpty}>{t("AiApiChat.noHistory")}</p>
         : <ul className={styles.historyList}>{conversations.map((item) => <li key={item.id}>
           <button type="button" className={`${styles.historyEntry} ${item.id === activeId ? styles.activeEntry : ""}`}
-            aria-current={item.id === activeId ? "true" : undefined} onClick={() => openChat(item.id)} disabled={Boolean(pending)}>
+            aria-current={item.id === activeId ? "true" : undefined} onClick={() => openChat(item.id)} disabled={Boolean(pending)}
+            title={item.title || undefined}>
             <span>{item.title || t("AiApiChat.newChat")}</span><small>{item.model}</small>
           </button>
           <button type="button" className={styles.deleteChat} onClick={() => deleteChat(item.id)} disabled={Boolean(pending)}
@@ -283,7 +361,7 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
         </li>)}</ul>}
       <p className={styles.localNotice}>{t("AiApiChat.localNotice")}</p>
       {storageWarning && <p className={styles.warning} role="status">{t(`AiApiChat.${storageWarning}`)}</p>}
-    </aside>
+    </aside>}
     <div className={styles.chat}>
       <div className={styles.toolbar}>
         {manualKeyMode && <form className={styles.manualKeyControl} onSubmit={(event) => {
@@ -302,6 +380,7 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
           </button>
         </form>}
         <div className={styles.modelControl}>
+          <div className={styles.modelIcon} aria-hidden="true"><MIcon name="model_training" size={19} /></div>
           <div className={styles.modelField}>
             <label className={styles.srOnly} htmlFor="api-chat-model">{t("AiApiChat.model")}</label>
             <select id="api-chat-model" value={model} onChange={(event) => chooseModel(event.target.value)}
@@ -324,6 +403,7 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
           </div>
         </div>}
       </div>
+      {compact && storageWarning && <p className={styles.warning} role="status">{t(`AiApiChat.${storageWarning}`)}</p>}
       {keyError && <p className={styles.error} role="alert">{t(`AiApiChat.${keyError}`)}</p>}
       {/* 讀不到模型或沒有模型時，重試放在說明旁邊，不另外常駐一顆重新載入鈕 */}
       {(modelError || (configured && !busy && models.length === 0)) && <div className={modelError ? styles.error : styles.warning} role={modelError ? "alert" : "status"}>
@@ -332,21 +412,25 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
           <MIcon name="refresh" size={16} />{t("AiApiChat.retry")}
         </button>
       </div>}
-      <div ref={logRef} className={styles.log} role="log" aria-label={t("AiApiChat.messages")} aria-live="polite" aria-busy={Boolean(pending)}
-        onScroll={({ currentTarget: log }) => {
-          followReplyRef.current = log.scrollHeight - log.clientHeight - log.scrollTop <= 2;
-        }}>
-        {!conversation?.messages.length && !pending
-          ? <EmptyState icon="auto_awesome" title={t("AiApiChat.emptyTitle")} description={t("AiApiChat.emptyDescription")} />
-          : <div className={styles.messages}>
-          {conversation?.messages.map((message) => <Message key={message.id} message={message} t={t} />)}
-          {pending && <>
-            <Message message={pending} t={t} />
-            <Message message={{
-              id: "streaming-reply", role: "assistant", content: streamedReply, model, createdAt: pending.createdAt,
-            }} t={t} streaming />
-          </>}
-        </div>}
+      <div className={styles.logArea}>
+        <div ref={logRef} className={styles.log} role="log" aria-label={t("AiApiChat.messages")} aria-live="polite" aria-busy={Boolean(pending)}
+          onScroll={handleLogScroll}>
+          {!conversation?.messages.length && !pending
+            ? <EmptyState icon="auto_awesome" title={t("AiApiChat.emptyTitle")} />
+            : <div className={styles.messages}>
+            {conversation?.messages.map((message) => <Message key={message.id} message={message} t={t} />)}
+            {pending && <>
+              <Message message={pending} t={t} />
+              <Message message={{
+                id: "streaming-reply", role: "assistant", content: streamedReply, model, createdAt: pending.createdAt,
+              }} t={t} streaming />
+            </>}
+          </div>}
+        </div>
+        {/* 往上捲離開底部時才出現；按了捲到最新並恢復跟著回覆捲動 */}
+        {showJump && <button type="button" className={styles.jumpLatest} onClick={jumpToLatest}>
+          <MIcon name="arrow_downward" size={16} />{t("AiApiChat.jumpToLatest")}
+        </button>}
       </div>
       {replyError && <p className={styles.error} role="alert">{t(`AiApiChat.${replyError}`)}</p>}
       <form className={styles.composer} onSubmit={send}>
@@ -367,15 +451,26 @@ function ChatWorkspace({ userId, credentials, credentialsLoading }) {
         </div>
       </form>
     </div>
+    {historyMenu.open && <ListboxPopover
+      id={historyListId}
+      anchorRef={historyTriggerRef}
+      ariaLabel={t("AiApiChat.history")}
+      options={conversations.map((item) => ({ value: item.id, label: item.title || t("AiApiChat.newChat"), description: item.model }))}
+      value={activeId}
+      onSelect={openChat}
+      onClose={() => setHistoryOpen(false)}
+      closing={historyMenu.closing}
+    />}
   </section>;
 }
 
 /**
  * @param {object[]} credentials        登入者目前可用（未撤銷、未過期）的金鑰清單
  * @param {boolean}  credentialsLoading 清單是否仍在載入
+ * @param {boolean}  active             分頁目前看得到（切走時保持掛著、只隱藏，草稿與進行中的回覆都還在）
  */
-export default function AiApiChatTab({ credentials = [], credentialsLoading = false }) {
+export default function AiApiChatTab({ credentials = [], credentialsLoading = false, active = true }) {
   const { user } = useAuth();
   return <ChatWorkspace key={user?.id ?? "anonymous"} userId={user?.id}
-    credentials={credentials} credentialsLoading={credentialsLoading} />;
+    credentials={credentials} credentialsLoading={credentialsLoading} active={active} />;
 }

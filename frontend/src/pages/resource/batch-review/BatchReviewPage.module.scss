@@ -466,6 +466,24 @@
     flex: 1 1 240px;
   }
 
+  /* 標籤與字數同一行：字數只在接近上限時出現，放這裡不會把輸入框往下推 */
+  .commentHead {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: $spacing-8;
+  }
+
+  .commentCount,
+  .commentCountFull {
+    font-size: $font-size-12;
+    font-weight: $font-weight-400;
+    font-variant-numeric: tabular-nums;
+    color: var(--color-text-muted);
+  }
+
+  .commentCountFull { color: var(--color-danger); }
+
   textarea {
     min-height: 56px;
     padding: 10px 12px;

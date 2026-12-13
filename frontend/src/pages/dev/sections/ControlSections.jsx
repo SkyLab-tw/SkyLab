@@ -28,7 +28,7 @@ export function ButtonsSection() {
     <Section
       id="buttons"
       title="按鈕 Buttons"
-      refs={["frontend/src/assets/styles/_mixins.scss", "@include btn-primary / btn-secondary / btn-danger / btn-danger-outline / btn-ghost / btn-icon", "@include btn-icon-secondary", "@include btn-dialog-close"]}
+      refs={["frontend/src/assets/styles/_mixins.scss", "@include btn-primary / btn-secondary / btn-danger / btn-danger-outline / btn-ghost / btn-icon", "@include btn-icon-secondary", "@include btn-row-compact", "@include btn-dialog-close"]}
       intro="全站按鈕一律 @include btn-*，不在頁面重抄整組。基底高 36px（行高 22.4＋內距 6×2＋1px 透明框×2）、圓角 8、字級 14/500；hover 一律 :not(:disabled)，disabled 一律 opacity .5。"
     >
       <div className={styles.demoGrid}>
@@ -55,6 +55,14 @@ export function ButtonsSection() {
               "頁面差異（寬度、margin、grid 位置）寫在 @include 之後；覆寫 padding 要把 1px 框算進去。",
             ]}
           />
+        </Demo>
+        <Demo label="列操作鈕 32px" refs={["btn-secondary + btn-row-compact", "btn-danger-outline + btn-row-compact", "btn-icon-secondary"]} note={'表格列、卡片上跟 ⋮ 並排的文字鈕疊一層 btn-row-compact，跟 ⋮ 一樣 32px 高；一列只放一顆主要動作，其餘進 ⋮。⋮ 的選單開著時（aria-expanded="true"）維持 hover 樣子，頁面不用另加 class。'}>
+          <div className={styles.row}>
+            <button type="button" className={styles.rowBtn} onClick={click}><MIcon name="refresh" size={13} />重試</button>
+            <button type="button" className={styles.menuBtn} aria-label="更多操作（選單開著）" title={'aria-expanded="true"'} aria-expanded="true" onClick={click}><MIcon name="more_vert" size={18} /></button>
+            <button type="button" className={styles.rowBtnDanger} onClick={click}><MIcon name="close" size={13} />撤銷</button>
+            <button type="button" className={styles.rowBtn} disabled><MIcon name="play_arrow" size={13} />套用</button>
+          </div>
         </Demo>
         <Demo label="圖示鈕 32×32" refs={["btn-icon", "btn-icon($danger: true)", "btn-icon-secondary", "btn-dialog-close"]} note="JSX 必帶 aria-label。表格列的更多操作鈕一律 btn-icon-secondary＋more_vert；btn-dialog-close 只給 Dialog 右上角。">
           <div className={styles.row}>
