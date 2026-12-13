@@ -14,7 +14,8 @@ const pathOnly = (path) => String(path ?? "").split(/[?#]/)[0];
 /* 流程卡：步驟由伺服器的流程定義組出來，這裡只負責排版。
    不標「做到哪一步」——換到某一頁不代表那一步做完了，助手也沒有別的依據；
    只標出哪些步驟就在目前這一頁（aria-current），其餘靠由上而下的順序表達。
-   序號一律 1、2、3；右邊的圖示說點了會怎樣：→ 換到那一頁、⚙ 在助手裡就地完成。 */
+   序號一律 1、2、3；右邊的圖示說點了會怎樣：→ 換到那一頁、⚙ 在助手裡就地完成。
+   沒有頁面的步驟（例如在自己電腦的 SSH 工具裡連線）只寫說明、不做成按鈕，免得點了沒反應。 */
 function FlowCard({ flow, currentPath, busy, onStep }) {
   return (
     <div className={styles.flowCard}>
@@ -23,6 +24,19 @@ function FlowCard({ flow, currentPath, busy, onStep }) {
         {flow.steps.map((step, position) => {
           const index = step.index ?? position;
           const recommend = step.action === "recommend";
+          if (!step.path && !recommend) {
+            return (
+              <li key={index}>
+                <div className={styles.infoStep}>
+                  <span className={styles.stepIndex} aria-hidden="true">{position + 1}</span>
+                  <span className={styles.actionCardText}>
+                    <strong>{step.title}</strong>
+                    {step.detail && <small>{step.detail}</small>}
+                  </span>
+                </div>
+              </li>
+            );
+          }
           return (
             <li key={index}>
               {/* action 步驟由助手就地完成（規劃配置），不換頁 */}

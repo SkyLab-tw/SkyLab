@@ -411,6 +411,34 @@ describe("回覆下方的卡片", () => {
     expect(steps.map((step) => step.lastElementChild.textContent)).toEqual(["tune", "arrow_forward"]);
   });
 
+  test("沒有頁面的步驟只寫說明、不做成按鈕；在同一頁點有錨點的步驟直接亮出來", async () => {
+    AiAssistantService.chat.mockResolvedValueOnce({
+      reply: "從自己的電腦連線分三步。",
+      flow: {
+        flow_id: "connect_remote", title: "從自己的電腦遠端連線到機器",
+        steps: [
+          { index: 0, title: "安裝連線 App 並連線", detail: "", path: "/my-resources", action: null },
+          { index: 1, title: "查看 IP 與帳密", detail: "", path: "/my-resources", action: null },
+          { index: 2, title: "用 SSH 工具連線", detail: "在終端機輸入 ssh 帳號@IP 位址。", path: null, action: null },
+        ],
+      },
+    });
+    await send("怎麼用 VS Code 連進機器");
+    const items = [...host.querySelectorAll("ol li")];
+    expect(items.map((item) => Boolean(item.querySelector("button")))).toEqual([true, true, false]);
+    // 序號照樣接下去，說明照寫，但沒有「換頁」箭頭
+    expect(items[2].textContent).toContain("3");
+    expect(items[2].textContent).toContain("在終端機輸入 ssh 帳號@IP 位址。");
+    expect(items[2].textContent).not.toContain("arrow_forward");
+
+    await act(async () => items[0].querySelector("button").click());
+    await settle();
+    expect(path()).toBe("/my-resources");
+    expect(executeGuideCommand).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: "spot", selector: '[data-guide="resource-desktop-download"]',
+    }));
+  });
+
   test("「AI 協助填寫」那一步不換頁，等於請助手規劃配置", async () => {
     AiAssistantService.chat.mockResolvedValueOnce({
       reply: "申請流程如下。",

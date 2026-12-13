@@ -401,6 +401,38 @@ async def test_start_flow_builds_the_card_from_the_server_definition() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("lang", "title", "first_step"),
+    [
+        ("en", "Connect to your machine from your own computer", "Install the Connection App and connect"),
+        ("ja", "自分のパソコンからマシンにリモート接続する", "接続アプリを入れて接続する"),
+    ],
+)
+async def test_start_flow_speaks_the_interface_language(
+    lang: str, title: str, first_step: str
+) -> None:
+    """英日文介面看到的卡片是英日文；回給模型的步驟用同一種語言，回答引用時才對得上卡片。
+    去哪一頁、帶什麼狀態不跟著語言變。"""
+    toolbox = _toolbox(lang=lang)
+    outcome = await toolbox.run("start_flow", {"flow_id": "connect_remote"})
+    card = toolbox.flow
+    assert card is not None
+    assert card.title == title == outcome.result["attached_flow"]
+    assert card.steps[0].title == first_step
+    assert outcome.result["steps"][0].startswith(first_step)
+    definition = next(flow for flow in all_flows() if flow.flow_id == "connect_remote")
+    assert [step.path for step in card.steps] == [step.path for step in definition.steps]
+    # 最後一步在自己的電腦上做，沒有頁面可去
+    assert card.steps[-1].path is None
+
+
+async def test_start_flow_falls_back_to_chinese_for_an_unknown_language() -> None:
+    toolbox = _toolbox(lang="ko")
+    await toolbox.run("start_flow", {"flow_id": "request_machine"})
+    definition = next(flow for flow in all_flows() if flow.flow_id == "request_machine")
+    assert toolbox.flow is not None and toolbox.flow.title == definition.title
+
+
 @pytest.mark.parametrize("flow_id", ["open_class", "review_requests", "nope", "", None])
 async def test_start_flow_rejects_flows_the_user_may_not_use(flow_id: Any) -> None:
     toolbox = _toolbox(UserRole.student)

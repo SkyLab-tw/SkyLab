@@ -8,16 +8,18 @@ confidently sends the user to a route that redirects them away.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
 import pytest
 
 from app.ai.assistant.catalog import all_routes, can_access
-from app.ai.assistant.flows import all_flows
+from app.ai.assistant.flows import all_flows, flow_text_key
 from app.models.user import UserRole
 
 _APP_JSX = Path(__file__).resolve().parents[2] / "frontend" / "src" / "App.jsx"
+_LOCALES = Path(__file__).resolve().parents[1] / "app" / "locales"
 _PATH_ATTR = re.compile(r'path="([^"]+)"')
 
 
@@ -48,6 +50,8 @@ def test_every_catalog_path_exists_in_the_router(route) -> None:
 def test_every_flow_step_points_at_a_catalog_route(flow) -> None:
     catalog_paths = {route.path for route in all_routes()}
     for step in flow.steps:
+        if step.path is None:  # 只說明的步驟（在自己電腦上做的事），沒有頁面
+            continue
         assert step.path in catalog_paths, (
             f"流程 {flow.flow_id} 的步驟「{step.title}」指向未登錄的 {step.path}"
         )
@@ -64,6 +68,8 @@ def test_flow_steps_are_reachable_by_everyone_allowed_into_the_flow(flow) -> Non
     allowed_roles = [role for role in UserRole if can_access(flow.access, role)]
     assert allowed_roles, f"流程 {flow.flow_id} 沒有任何身分用得到"
     for step in flow.steps:
+        if step.path is None:
+            continue
         step_access = routes[step.path].access
         for role in allowed_roles:
             assert can_access(step_access, role), (
@@ -125,3 +131,29 @@ def test_flow_step_actions_are_known() -> None:
     for flow in all_flows():
         for step in flow.steps:
             assert step.action in {None, "recommend"}, (flow.flow_id, step.title)
+
+
+def test_steps_without_a_page_are_explanations_only() -> None:
+    """沒有 path 的步驟在卡片上不是按鈕：不能帶狀態或要助手做事，也不能整張卡都沒地方可去。"""
+    for flow in all_flows():
+        assert any(step.path for step in flow.steps), flow.flow_id
+        for step in flow.steps:
+            if step.path is None:
+                assert step.state is None and step.action is None, (flow.flow_id, step.title)
+
+
+@pytest.mark.parametrize("lang", ["en", "ja"])
+def test_every_flow_card_is_translated(lang: str) -> None:
+    """卡片照介面語言顯示：每張卡的標題與每一步的標題、說明都要有翻譯，也不能留著
+    已經拿掉的流程或步驟（步驟增減時語系檔要一起改）。"""
+    path = _LOCALES / lang / "ai_assistant_flows.json"
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    expected = set()
+    for flow in all_flows():
+        expected.add(flow_text_key(flow.flow_id, None, "title"))
+        for index, _step in enumerate(flow.steps):
+            expected.add(flow_text_key(flow.flow_id, index, "title"))
+            expected.add(flow_text_key(flow.flow_id, index, "detail"))
+    assert sorted(expected - catalog.keys()) == [], "缺翻譯"
+    assert sorted(catalog.keys() - expected) == [], "語系檔有用不到的鍵"
+    assert all(value.strip() for value in catalog.values())

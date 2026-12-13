@@ -448,6 +448,17 @@
   }
 }
 
+/* 沒有頁面可去的步驟（在自己電腦上做的事）：不是按鈕，所以不給卡片的框與底、沒有箭頭；
+   內距含 1px 透明框跟 .actionCard 一樣，序號與文字跟上面的步驟對齊 */
+.infoStep {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  color: var(--color-text-primary);
+}
+
 /* 回覆中的章魚（跟浮動按鈕同尺寸 60×48）：上方留空間給飄出來的 0 和 1 */
 .typing {
   display: flex;

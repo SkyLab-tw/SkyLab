@@ -1189,6 +1189,7 @@ export default function ResourcesPage() {
                 key={download.platform}
                 className={styles.btnSecondary}
                 href={download.url}
+                data-guide="resource-desktop-download"
               >
                 <MIcon name="download" size={16} />
                 {t("ResourcesPage.downloadDesktopClient")} ({download.label})
