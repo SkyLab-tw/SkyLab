@@ -383,6 +383,12 @@
     min-width: 0;
   }
 
+  /* 勾選框放左上，跟姓名第一行對齊（行高 22.4、框 16，上面留 3px），不跟頭像一起垂直置中 */
+  .rowCheck {
+    align-self: start;
+    margin-top: 3px;
+  }
+
   /* 跟上半隔 12px（列距 2＋10） */
   .rowBadges,
   .rowActions {
