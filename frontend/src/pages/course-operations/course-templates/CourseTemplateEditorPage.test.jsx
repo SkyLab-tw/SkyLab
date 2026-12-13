@@ -158,24 +158,41 @@ it.each([
   expect(mocks.publish).not.toHaveBeenCalled();
 });
 
-it("stops the connection dialog from adding a connection past the limit", async () => {
-  vi.useFakeTimers();
-  try {
-    await renderNew({ ...initial, nodes: [initial.nodes[0], dbNode], edges: peerEdges(6) });
-    const addConnection = [...host.querySelectorAll("button")].find((button) => button.textContent.includes("CourseTemplateEditorPage.addConnectionBtn"));
-    await act(async () => addConnection.click());
-    const peer = [...document.querySelectorAll("[data-guide='connection-dialog-endpoints'] button")].find((button) => button.textContent.includes("ConnectionDialog.intentPeer"));
-    await act(async () => peer.click());
-    const port = document.querySelector("[data-guide='connection-dialog'] [data-port-input]");
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(port, "3306");
-      port.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await act(async () => document.querySelector("[data-guide='connection-dialog'] button[type='submit']").click());
-    await act(async () => vi.advanceTimersByTimeAsync(700));
-    expect(document.querySelector("[data-guide='connection-dialog']").textContent).toContain("CourseTemplateEditorPage.tooManyConnections");
-    expect(mocks.saveDraft.mock.calls.every(([, item]) => item.edges.length === 6)).toBe(true);
-  } finally { vi.useRealTimers(); }
+/* 連線上限在開對話框前就知道：滿了的那一種卡片反灰並寫原因，兩種都滿時按鈕直接停用 */
+const publications = (count) => Array.from({ length: count }, (_, index) => ({ id: `pub-${index}`, nodeKey: "web", mode: "port_forward", port: 8000 + index, protocol: "tcp" }));
+const addConnectionBtn = () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("CourseTemplateEditorPage.addConnectionBtn") || button.textContent.includes("CourseTemplateEditorPage.atLimitBtn"));
+
+it("greys out the full kind of connection in the dialog and says why", async () => {
+  await renderNew({ ...initial, nodes: [initial.nodes[0], dbNode], edges: peerEdges(6) });
+  expect(addConnectionBtn().disabled).toBe(false);
+  await act(async () => addConnectionBtn().click());
+  const cards = [...document.querySelectorAll("[data-guide='connection-dialog-endpoints'] button")];
+  const peer = cards.find((button) => button.textContent.includes("ConnectionDialog.intentPeer"));
+  const publish = cards.find((button) => button.textContent.includes("ConnectionDialog.intentPublish"));
+  expect(peer.disabled).toBe(true);
+  expect(peer.textContent).toContain("CourseTemplateEditorPage.tooManyConnections");
+  expect(publish.disabled).toBe(false);
+});
+
+it("turns Add connection into a disabled limit button when both kinds are full", async () => {
+  await renderNew({ ...initial, nodes: [initial.nodes[0], dbNode], edges: peerEdges(6), publications: publications(6) });
+  const button = addConnectionBtn();
+  expect(button.textContent).toContain("CourseTemplateEditorPage.atLimitBtn");
+  expect(button.disabled).toBe(true);
+});
+
+it.each([
+  ["name", { ...dbNode, name: "  " }, "CourseTemplateEditorPage.fieldName"],
+  ["role", { ...dbNode, role: "" }, "CourseTemplateEditorPage.fieldRole"],
+])("a publish blocked by a missing %s selects that machine and focuses the field", async (_field, broken, label) => {
+  await renderNew({ ...initial, nodes: [initial.nodes[0], broken] });
+  await act(async () => publishBtn().click());
+  await flush();
+  const input = [...host.querySelectorAll("label")].find((node) => node.textContent.startsWith(label))?.querySelector("input");
+  expect(input).toBeTruthy();
+  expect(document.activeElement).toBe(input);
+  expect(input.getAttribute("aria-invalid")).toBe("true");
+  expect(input.className).toContain("fieldInvalid");
 });
 
 it("removes manual save and publishes a new environment with the latest draft", async () => {

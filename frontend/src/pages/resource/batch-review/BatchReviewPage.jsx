@@ -198,8 +198,10 @@ const RECENT_PARAMS = Object.freeze({ limit: BATCH_LIST_LIMIT });
 const PENDING_PARAMS = Object.freeze({ status: "pending_review", limit: BATCH_LIST_LIMIT });
 /* 週期排程預覽取幾段時段（與 service 預設相同） */
 const PREVIEW_COUNT = 5;
-/* 後端的上限（schemas/batch_provision.py 的 review_comment）；輸入時就擋住，不必等送出才報錯 */
+/* 後端的上限（schemas/batch_provision.py 的 review_comment）；輸入時就擋住，不必等送出才報錯。
+   接近上限才在標籤右側顯示字數（比照 AI 導師檢查的回覆），貼上長文被截掉時看得出來 */
 const REVIEW_COMMENT_MAX_LENGTH = 500;
+const REVIEW_COMMENT_COUNTER_FROM = 450;
 const NO_JOBS = Object.freeze([]);
 
 function filterByTab(rows, tab) {
@@ -576,7 +578,14 @@ export default function BatchReviewPage() {
                 {isPending && (
                   <div className={styles.reviewBar} data-guide="batch-review-decision">
                     <label className={styles.commentField}>
-                      <span>{t("BatchReviewPage.commentLabel")}</span>
+                      <span className={styles.commentHead}>
+                        {t("BatchReviewPage.commentLabel")}
+                        {comment.length > REVIEW_COMMENT_COUNTER_FROM && (
+                          <small className={comment.length >= REVIEW_COMMENT_MAX_LENGTH ? styles.commentCountFull : styles.commentCount}>
+                            {comment.length} / {REVIEW_COMMENT_MAX_LENGTH}
+                          </small>
+                        )}
+                      </span>
                       <textarea
                         value={comment}
                         onChange={(event) => setComment(event.target.value)}

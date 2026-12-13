@@ -229,6 +229,30 @@ describe("BatchReviewPage", () => {
     expect(mocks.reviewClass).toHaveBeenCalledWith("class-db", expect.objectContaining({ decision: "rejected" }));
   });
 
+  test("the review comment shows its length only near the 500-character limit", async () => {
+    mocks.listAll.mockResolvedValue([job("solo", "pending_review", "2026-09-19T00:00:00Z", "class-db")]);
+    await renderPage();
+    await flush();
+    await act(async () => { host.querySelector('[data-guide="batch-review-row"]').click(); });
+    await flush();
+
+    const textarea = host.querySelector('[data-guide="batch-review-decision"] textarea');
+    expect(textarea.maxLength).toBe(500);
+    const type = async (text) => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+      await act(async () => {
+        setter.call(textarea, text);
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    const counter = () => host.querySelector('[data-guide="batch-review-decision"] small');
+
+    await type("x".repeat(450));
+    expect(counter()).toBeNull();
+    await type("x".repeat(451));
+    expect(counter().textContent).toBe("451 / 500");
+  });
+
   test("a class batch lists every weekly slot of the class and when its machines power on and off", async () => {
     const t = vi.spyOn(mocks, "t");
     mocks.listAll.mockResolvedValue([{
