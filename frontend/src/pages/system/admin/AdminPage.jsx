@@ -4,6 +4,7 @@ import styles from "./AdminPage.module.scss";
 import MIcon from "../../../components/MIcon";
 import Modal from "../../../components/Modal/Modal";
 import Collapse from "../../../components/Collapse/Collapse";
+import BreakAtSign from "../../../components/BreakAtSign/BreakAtSign";
 import Disclosure from "../../../components/Disclosure/Disclosure";
 import LimitField from "../../../components/LimitField/LimitField";
 import LoadingState from "../../../components/LoadingState/LoadingState";
@@ -452,21 +453,24 @@ function UserRow({ user, currentUserId, selected = false, selecting = false, onT
             </span>
           )}
         </span>
-        <span className={styles.rowMeta}>{user.email}</span>
+        <span className={styles.rowMeta}><BreakAtSign text={user.email} /></span>
       </div>
+      {/* 角色＋狀態徽章包一層：手機卡片時兩顆跟操作鈕排在最下面一行，建立日期接在信箱下面 */}
       <div className={styles.rowTags}>
-        <span className={`${styles.badge} ${styles[`badge_${user.role}`]}`}>
-          <MIcon name={role.icon} size={13} />
-          {role.label}
-        </span>
-        <span className={`${styles.statusBadge} ${user.is_active ? styles.statusActive : styles.statusInactive}`}>
-          {user.registration_status === "pending_email"
-            ? t("AdminPage.statusPendingEmail")
-            : user.registration_status === "pending_review"
-              ? t("AdminPage.statusPendingReview")
-              : user.registration_status === "rejected"
-                ? t("AdminPage.statusRejected")
-                : user.is_active ? t("AdminPage.statusActive") : t("AdminPage.statusInactive")}
+        <span className={styles.rowBadges}>
+          <span className={`${styles.badge} ${styles[`badge_${user.role}`]}`}>
+            <MIcon name={role.icon} size={13} />
+            {role.label}
+          </span>
+          <span className={`${styles.statusBadge} ${user.is_active ? styles.statusActive : styles.statusInactive}`}>
+            {user.registration_status === "pending_email"
+              ? t("AdminPage.statusPendingEmail")
+              : user.registration_status === "pending_review"
+                ? t("AdminPage.statusPendingReview")
+                : user.registration_status === "rejected"
+                  ? t("AdminPage.statusRejected")
+                  : user.is_active ? t("AdminPage.statusActive") : t("AdminPage.statusInactive")}
+          </span>
         </span>
         <span className={styles.createdAt}>{t("AdminPage.createdOn", { date: formatDate(user.created_at) })}</span>
       </div>

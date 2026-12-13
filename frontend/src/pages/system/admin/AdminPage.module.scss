@@ -219,7 +219,7 @@
 }
 
 /* 每一格都用具名區域明確擺放，不靠自動排版：
-   窄時勾選框、頭像與操作鈕跨兩行置中，姓名信箱在上、角色狀態在下；
+   中等寬度時勾選框、頭像與操作鈕跨兩行置中，姓名信箱在上、角色狀態在下（手機卡片另排，見 .rowTags 下方）；
    寬時一行排完，角色／狀態／日期各自固定欄寬——每一列都是獨立的 grid，
    只有固定寬度才能讓徽章在不同列之間對齊。
    一行排完的最小寬度：內距 32＋框 2＋勾選 16＋頭像 40＋姓名 220＋124＋150＋112＋操作 80＋間距 16×6 = 872 */
@@ -325,8 +325,9 @@
   @include text-truncate;
 }
 
-/* 角色＋狀態徽章＋建立日期：窄螢幕同一行排在姓名下方（日期接在徽章後面，不藏起來）；
-   寬螢幕 display: contents 解開外層，三樣各自落到 role / status / date 欄 */
+/* 角色＋狀態徽章＋建立日期：中等寬度同一行排在姓名下方（日期接在徽章後面，不藏起來）；
+   寬螢幕 display: contents 解開外層，三樣各自落到 role / status / date 欄；
+   手機卡片也解開，徽章排到最下面一行、日期接在信箱下面（見下方 .row 的窄版） */
 .rowTags {
   grid-area: tags;
   display: flex;
@@ -335,22 +336,68 @@
   gap: $spacing-8;
   min-width: 0;
 
-  @container (min-width: 880px) {
+  @container (min-width: 880px), (max-width: 519px) {
     display: contents;
+  }
+}
 
-    > .badge {
-      grid-area: role;
-      justify-self: start;
-    }
+/* 兩顆徽章的外層：中、寬版不佔版面（徽章直接排進上一層），只有手機卡片才是一個區塊 */
+.rowBadges {
+  display: contents;
+}
 
-    > .statusBadge {
-      grid-area: status;
-      justify-self: start;
-    }
+@container (min-width: 880px) {
+  .rowBadges > .badge {
+    grid-area: role;
+    justify-self: start;
+  }
 
-    > .createdAt {
-      grid-area: date;
-    }
+  .rowBadges > .statusBadge {
+    grid-area: status;
+    justify-self: start;
+  }
+
+  .rowTags > .createdAt {
+    grid-area: date;
+  }
+}
+
+/* 手機卡片（清單不到 520px）：上半是勾選＋頭像＋姓名／信箱／建立日期，下半一整行是角色、狀態徽章與操作鈕。
+   操作鈕不再跨兩行佔住右側，姓名、信箱寬到卡片右緣；徽章那一行從卡片左緣排起，兩顆放得下同一行。
+   信箱放不下時從 @ 換行（BreakAtSign），不截字 */
+@container (max-width: 519px) {
+  .row {
+    grid-template-areas:
+      "check  avatar main   main"
+      "check  avatar date   date"
+      "badges badges badges actions";
+    row-gap: 2px;
+  }
+
+  .rowBadges {
+    grid-area: badges;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: $spacing-8;
+    min-width: 0;
+  }
+
+  /* 跟上半隔 12px（列距 2＋10） */
+  .rowBadges,
+  .rowActions {
+    margin-top: 10px;
+  }
+
+  .rowTags > .createdAt {
+    grid-area: date;
+  }
+
+  .rowMeta {
+    overflow: visible;
+    white-space: normal;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
   }
 }
 
