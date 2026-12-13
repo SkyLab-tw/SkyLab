@@ -117,7 +117,7 @@ class Toolbox:
         self._targets = {
             surface.id: target
             for surface in self.surfaces
-            if (target := page_target(surface, self.routes)) is not None
+            if (target := page_target(surface, self.routes, self.lang)) is not None
         }
 
     # ------------------------------------------------------------ 定義

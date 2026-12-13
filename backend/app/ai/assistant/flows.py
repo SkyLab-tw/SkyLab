@@ -20,7 +20,8 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from app.ai.assistant.catalog import RouteAccess, can_access, resolve_user_role
-from app.core.i18n import DEFAULT_LANGUAGE, translate
+from app.ai.assistant.localize import localized
+from app.core.i18n import DEFAULT_LANGUAGE
 from app.models import User
 
 
@@ -355,19 +356,17 @@ def localize_flow(flow: NavigationFlow, lang: str) -> NavigationFlow:
     """
     if lang == DEFAULT_LANGUAGE:
         return flow
-
-    def text(key: str, fallback: str) -> str:
-        value = translate(key, lang)
-        return fallback if value == key else value
-
+    flow_id = flow.flow_id
     return replace(
         flow,
-        title=text(flow_text_key(flow.flow_id, None, "title"), flow.title),
+        title=localized(flow_text_key(flow_id, None, "title"), lang, flow.title),
         steps=tuple(
             replace(
                 step,
-                title=text(flow_text_key(flow.flow_id, index, "title"), step.title),
-                detail=text(flow_text_key(flow.flow_id, index, "detail"), step.detail),
+                title=localized(flow_text_key(flow_id, index, "title"), lang, step.title),
+                detail=localized(
+                    flow_text_key(flow_id, index, "detail"), lang, step.detail
+                ),
             )
             for index, step in enumerate(flow.steps)
         ),

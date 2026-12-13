@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -255,6 +257,73 @@ async def test_show_pages_does_not_repeat_the_same_destination() -> None:
         ("/my-requests", None),
         ("/my-requests", {"create": True}),
     ]
+
+
+@pytest.mark.parametrize(
+    ("lang", "title", "reason_start", "child_reason"),
+    [
+        ("en", "My Resources", "Use machines that are already set up", 'Open "Resource Detail" from "My Resources".'),
+        ("ja", "マイリソース", "作成済みのマシンを使うとき", "「マイリソース」から「リソース詳細」を開きます。"),
+    ],
+)
+async def test_page_buttons_speak_the_interface_language(
+    lang: str, title: str, reason_start: str, child_reason: str
+) -> None:
+    """按鈕的名稱與說明照介面語言顯示；去哪一頁、帶什麼狀態不變。"""
+    toolbox = _toolbox(lang=lang)
+    outcome = await toolbox.run("show_pages", {"page_ids": ["my-resources", "request-form"]})
+    first, form = toolbox.pages
+    assert (first.title, first.path) == (title, "/my-resources")
+    assert first.reason.startswith(reason_start)
+    assert (form.path, form.state) == ("/my-requests", {"create": True})
+    # 回給模型的按鈕名稱跟畫面上一樣，回答提到時才對得上
+    assert outcome.result["attached_buttons"] == [first.title, form.title]
+    # 帶參數的畫面退到上一層清單，說明也照語言組
+    routes = get_routes_for_user(_user(UserRole.student))
+    detail = next(
+        surface
+        for surface in get_surfaces_for_user(_user(UserRole.student))
+        if surface.id == "resource-detail"
+    )
+    target = page_target(detail, routes, lang)
+    assert target is not None and (target.title, target.reason) == (title, child_reason)
+
+
+@pytest.mark.parametrize("lang", ["en", "ja"])
+def test_every_page_button_is_translated(lang: str, monkeypatch) -> None:
+    """每個身分看得到的每顆頁面按鈕都要有英日文，語系檔也不能留著用不到的鍵
+    （畫面改名、拿掉或改 when_to_use 時要一起改）。"""
+    import app.ai.assistant.localize as localize_module
+
+    requested: set[str] = set()
+    real_translate = localize_module.translate
+
+    def recording(key: str, language: str, **params: object) -> str:
+        requested.add(key)
+        return real_translate(key, language, **params)
+
+    monkeypatch.setattr(localize_module, "translate", recording)
+    for role in UserRole:
+        _toolbox(role, lang=lang)
+    page_keys = {
+        key for key in requested if key.startswith(("aiAssistant.page.", "aiAssistant.route."))
+    }
+    path = Path(__file__).resolve().parents[1] / "app" / "locales" / lang / "ai_assistant_pages.json"
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    assert sorted(page_keys - catalog.keys()) == [], "缺翻譯"
+    assert sorted(catalog.keys() - page_keys) == [], "語系檔有用不到的鍵"
+    assert all(value.strip() for value in catalog.values())
+
+
+def test_page_buttons_stay_chinese_for_the_default_language() -> None:
+    toolbox = _toolbox()
+    student = _user(UserRole.student)
+    mine = next(
+        surface for surface in get_surfaces_for_user(student) if surface.id == "my-resources"
+    )
+    target = page_target(mine, get_routes_for_user(student))
+    assert target is not None and target.title == mine.title == "我的資源"
+    assert toolbox._targets["my-resources"].reason == mine.when_to_use
 
 
 def test_the_page_the_user_is_on_is_not_offered_as_a_button() -> None:
