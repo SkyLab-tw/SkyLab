@@ -336,7 +336,12 @@
   gap: $spacing-8;
   min-width: 0;
 
-  @container (min-width: 880px), (max-width: 519px) {
+  /* 寬版與手機卡片都不佔版面；條件分兩段寫（lightningcss 不吃逗號串起來的 @container 條件，建置會失敗） */
+  @container (min-width: 880px) {
+    display: contents;
+  }
+
+  @container (max-width: 519px) {
     display: contents;
   }
 }
