@@ -7,28 +7,6 @@ import { taipeiClock, taipeiDateKey } from "../taipeiDate";
 
 const defaultT = (key) => i18n.t(key, { ns: "personal" });
 
-/* 課表狀態的先後：正在上課 → 今天稍後 → 可課後練習 → 今天已結束 */
-const SCHEDULE_STATE_ORDER = { now: 0, later: 1, available: 2, ended: 3 };
-
-/**
- * 網址沒有指定課程（或指定的不在我的課程裡）時，挑出「現在該看的那一門」。
- * 依課表狀態挑：正在上課的優先，其次今天稍後、可課後練習、今天已結束，同狀態取開始時間較早的；
- * 課表裡一門都對不上（例如都不在學期內）就取我的課程的第一門。
- * courses 與 schedule 的 id 都是班級 id。
- */
-export function pickCurrentCourse(courses, schedule) {
-  const list = courses ?? [];
-  const byId = new Map(list.map((course) => [String(course.id), course]));
-  const rank = (row) => SCHEDULE_STATE_ORDER[row.state] ?? Object.keys(SCHEDULE_STATE_ORDER).length;
-  const scheduled = (schedule ?? [])
-    .filter((row) => byId.has(String(row.id)))
-    .sort((left, right) => (
-      rank(left) - rank(right)
-      || String(left.start_at ?? "").localeCompare(String(right.start_at ?? ""))
-    ));
-  return (scheduled.length ? byId.get(String(scheduled[0].id)) : list[0]) ?? null;
-}
-
 /**
  * 本週：上課日期在今天（含，台北日曆日）以前的最後一次上課；學期還沒開始時取第一次。
  * 一週上好幾次的課每次上課各是一筆；同一天有兩段時，下一段開始了才換過去（規則在 currentMeeting）。

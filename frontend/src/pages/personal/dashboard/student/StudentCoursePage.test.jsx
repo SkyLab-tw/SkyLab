@@ -80,10 +80,26 @@ it("shows the load-failure notice when only the course list fails", async () => 
   expect(host.textContent).toContain("StudentCoursePage.noticeTitle");
 });
 
-it("opens weeks of the course actually shown after falling back from an unknown course id", async () => {
+it("shows not-found for a course id that is not in my classes, without loading another course", async () => {
+  courses.listClasses.mockResolvedValue([{ id: 2, title: "Course B" }, { id: 3, title: "Course C" }]);
+  courses.listSchedule.mockResolvedValue([
+    { id: 3, title: "Course C", state: "now", start_at: "2026-09-09T03:00:00Z", end_at: "2026-09-09T05:00:00Z" },
+  ]);
+  await render("/courses/1");
+  expect(host.textContent).toContain("StudentCoursePage.notFoundTitle");
+  expect(host.textContent).not.toContain("Course B");
+  expect(host.textContent).not.toContain("Course C");
+  expect(courses.getWeeklyTasks).not.toHaveBeenCalled();
+  expect(courses.getAiAssignments).not.toHaveBeenCalled();
+  /* 頁首的「返回我的課程」還在，空狀態不重複放同一顆鈕 */
+  const back = [...host.querySelectorAll("button")].filter((button) => button.textContent.includes("StudentCoursePage.backToCourses"));
+  expect(back).toHaveLength(1);
+});
+
+it("opens weeks with the class id from my class list", async () => {
   courses.listClasses.mockResolvedValue([{ id: 2, title: "Course B" }]);
   courses.getWeeklyTasks.mockResolvedValue([{ id: 9, week_number: 1, title: "Week one", session_date: "2026-09-09", checkpoints: [], files: [] }]);
-  await render("/courses/1");
+  await render("/courses/2");
   expect(host.textContent).toContain("Course B");
   expect(courses.getWeeklyTasks).toHaveBeenCalledWith(2);
 
@@ -91,19 +107,6 @@ it("opens weeks of the course actually shown after falling back from an unknown 
   await act(async () => weekButton.click());
   expect(host.querySelector("output").textContent).toBe("/courses/2/weeks/9");
 });
-
-it("falls back to the course in session, and never loads another course's tasks first", async () => {
-  courses.listClasses.mockResolvedValue([{ id: 2, title: "Course B" }, { id: 3, title: "Course C" }]);
-  courses.listSchedule.mockResolvedValue([
-    { id: 2, title: "Course B", state: "later", start_at: "2026-09-09T06:00:00Z", end_at: "2026-09-09T08:00:00Z" },
-    { id: 3, title: "Course C", state: "now", start_at: "2026-09-09T03:00:00Z", end_at: "2026-09-09T05:00:00Z" },
-  ]);
-  await render("/courses/1");
-  expect(host.textContent).toContain("Course C");
-  expect(courses.getWeeklyTasks).toHaveBeenCalledWith(3);
-  expect(courses.getWeeklyTasks).not.toHaveBeenCalledWith(2);
-});
-
 
 it("opens the current week's approved task content from the course overview", async () => {
   const items = [{ id: "backup", title: "Configure daily backups", description: "Run pg_dump at 02:00", detectable: "auto" }];
