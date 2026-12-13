@@ -1574,6 +1574,12 @@ export default function AiApiPage() {
   const defaultDuration = isStudent ? "30d" : "never";
   const toast = useToast();
   const [activeTab, setActiveTab] = useState("keys");
+  /* API 聊天看過一次就保持掛著（切走只隱藏）：打到一半的草稿、正在產生的回覆不會因為切分頁而消失 */
+  const [chatVisited, setChatVisited] = useState(false);
+  function selectTab(key) {
+    setActiveTab(key);
+    if (key === "chat") setChatVisited(true);
+  }
 
   const DURATION_OPTIONS = [
     { value: "1d", label: t("AiApiPage.durationOption1d") },
@@ -1780,7 +1786,7 @@ export default function AiApiPage() {
         <Tabs
           ariaLabel={t("AiApiPage.tabsAriaLabel")}
           value={activeTab}
-          onChange={setActiveTab}
+          onChange={selectTab}
           options={TABS.map((tab) => ({
             value: tab.key,
             label: tab.label,
@@ -1919,7 +1925,11 @@ export default function AiApiPage() {
         {activeTab === "usage" && <MyUsageTab />}
         {/* ---- Tab: 可用模型 ---- */}
         {activeTab === "models" && <ModelsTab />}
-        {activeTab === "chat" && <Suspense fallback={<LoadingState />}><AiApiChatTab credentials={activeCredentials} credentialsLoading={loading} /></Suspense>}
+        {(activeTab === "chat" || chatVisited) && <div hidden={activeTab !== "chat"}>
+          <Suspense fallback={<LoadingState />}>
+            <AiApiChatTab credentials={activeCredentials} credentialsLoading={loading} active={activeTab === "chat"} />
+          </Suspense>
+        </div>}
       </div>
 
       {detailCredential && (

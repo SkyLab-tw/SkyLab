@@ -495,6 +495,8 @@ trashedToast({ items: [{ kind: "template", id: template.id }], name: template.na
 ```
 
 - AI 回覆的 markdown 一律用 `components/Markdown`（AI 助手、PVE 診斷助手、AI API 聊天共用），不要在頁面裡再 import `react-markdown` 或手寫一份 `.markdown` 樣式。清單符號、程式碼、表格、引用都在元件裡；外層訊息框只管字級、行高與文字顏色。`variant="compact"`（預設）給側欄與卡片裡的聊天，`variant="page"` 給整頁聊天（標題分級、深色程式碼區塊）。助手類讀得到畫面與機器資料、可能被帶歪，一律不傳 `trusted`：圖片不顯示、外部連結不能點；只有使用者自己的模型（AI API 聊天）傳 `trusted`，外部連結開新分頁
+- 程式碼區塊要能複製時傳 `copyCode`（目前是 AI API 聊天）：右上角放複製鈕，滑過或聚焦區塊才浮出、觸控裝置常駐，鈕放在 `<pre>` 外層，程式碼橫向捲動時不跟著跑
+- 複製一段文字一律用 `components/CopyButton`（28px 圖示鈕、平常無底色）：按下圖示換成打勾約 2 秒，名稱同時換成「已複製」，失敗才跳 toast；不另外跳成功 toast。深色程式碼區塊上傳 `tone="onCode"`
 - 標頭只有圖示的「新對話」鈕用 `add_comment`，不要用 `refresh`（看起來像重新整理，全站也不放重新整理鈕）
 - 回覆下方可點的卡片（相關頁面、流程步驟）共用同一款：白底細框、（序號）＋標題與一行說明，右邊的圖示說點了會怎樣（→ 換頁、⚙ 在助手裡就地完成）；hover 只換淡底，停用跟按鈕一樣 `.5`＋`not-allowed`。流程步驟的序號一律 1、2、3，就地完成的步驟也照排
 - 快速回覆晶片只有最新一則回覆的能按；使用者往下問了之後，舊回覆的晶片停用，避免把舊答案重送一次

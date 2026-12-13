@@ -1,4 +1,7 @@
 {
+  "CopyButton.copied": "コピーしました",
+  "CopyButton.failed": "コピーできませんでした。テキストを手動で選択してください。",
+  "Markdown.copyCode": "コードをコピー",
   "TotpEnrollment.step1": "スマートフォンに Google Authenticator（または Microsoft Authenticator、Authy などの認証アプリ）をインストールします。",
   "TotpEnrollment.step2": "アプリで「QR コードをスキャン」を選び、下の画像を読み取ります。読み取れない場合はキーを手動で入力してください。",
   "TotpEnrollment.step3": "アプリに表示される 6 桁のコードを入力して設定を完了します。",

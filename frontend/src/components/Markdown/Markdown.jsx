@@ -1,6 +1,9 @@
+import { useRef } from "react";
+import { useTranslation } from "react-i18next";
 import ReactMarkdown from "react-markdown";
 import rehypeSanitize from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
+import CopyButton from "../CopyButton/CopyButton";
 import styles from "./Markdown.module.scss";
 
 /* 站內路徑（/my-resources）才可以點；「//evil.com」是協定相對網址，等於外站 */
@@ -30,6 +33,29 @@ function TrustedLink({ href, children }) {
   return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
 }
 
+/* 程式碼區塊右上角的複製鈕（copyCode）：滑過或聚焦區塊才浮出，觸控裝置常駐。
+   鈕放在外層，不放進 <pre>：程式碼橫向捲動時鈕不跟著捲走 */
+function codeBlock(tone) {
+  return function CodeBlock({ children, node: _node, ...rest }) {
+    const { t } = useTranslation("components");
+    const preRef = useRef(null);
+    return (
+      <div className={styles.codeBlock}>
+        <pre ref={preRef} {...rest}>{children}</pre>
+        <CopyButton
+          text={() => preRef.current?.textContent ?? ""}
+          label={t("Markdown.copyCode")}
+          tone={tone}
+          className={styles.codeCopy}
+        />
+      </div>
+    );
+  };
+}
+
+/* page 的程式碼區塊是深色底，compact 是白底 */
+const CODE_BLOCKS = { page: codeBlock("onCode"), compact: codeBlock("default") };
+
 const SAFE_COMPONENTS = { a: SafeLink };
 const TRUSTED_COMPONENTS = { a: TrustedLink };
 const NO_IMAGES = ["img"];
@@ -47,11 +73,13 @@ const NO_IMAGES = ["img"];
  *               "page"：整頁的聊天（標題分級、段落間距大、深色程式碼區塊）
  * - trusted     使用者自己的模型（AI API 聊天）：外部連結可點、顯示圖片。
  *               助手類讀得到畫面與機器裡的資料，可能被帶歪，一律 false
+ * - copyCode    程式碼區塊右上角放複製鈕（AI API 聊天）
  * - components  額外的元素渲染（例如 PVE 診斷表格的格子轉成徽章），會蓋過預設的連結處理以外的元素
  * - className   外層 class
  */
-export default function Markdown({ children, variant = "compact", trusted = false, components, className = "" }) {
-  const base = trusted ? TRUSTED_COMPONENTS : SAFE_COMPONENTS;
+export default function Markdown({ children, variant = "compact", trusted = false, copyCode = false, components, className = "" }) {
+  const links = trusted ? TRUSTED_COMPONENTS : SAFE_COMPONENTS;
+  const base = copyCode ? { ...links, pre: CODE_BLOCKS[variant] ?? CODE_BLOCKS.compact } : links;
   return (
     <div className={[styles.markdown, styles[variant], className].filter(Boolean).join(" ")}>
       <ReactMarkdown

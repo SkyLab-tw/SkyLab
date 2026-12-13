@@ -41,6 +41,10 @@ vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
   useTranslation: () => ({ t: mocks.t }),
 }));
+/* API 聊天換成一個不受控的輸入框：看切分頁後它是不是同一個元素、打的字還在不在 */
+vi.mock("./AiApiChatTab", () => ({
+  default: ({ active }) => <textarea data-testid="chat-draft" data-active={String(active)} />,
+}));
 /* 頁首只留 children：「申請金鑰」「API 快速開始」在頁首右側 */
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: ({ children }) => <div>{children}</div> }));
 vi.mock("../../../components/SegmentedControl/SegmentedControl", () => ({
@@ -546,5 +550,27 @@ describe("AI API 手機卡片（約 325px）", () => {
     /* 展開區裡審核時間底下不再接申請時間（申請時間有自己一行） */
     expect(values[2]).not.toContain("AiApiPage.colAppliedAt");
     expect(values[3]).toBe("請補上課程名稱");
+  });
+});
+
+describe("API 聊天分頁", () => {
+  test("看過就保持掛著：切到別的分頁只隱藏，回來時打到一半的草稿還在", async () => {
+    await renderPage();
+    const chatTab = () => host.querySelector('[role="tab"][data-guide-tab="chat"]');
+    await clickAndSettle(chatTab());
+    await flush();
+    const draft = host.querySelector('[data-testid="chat-draft"]');
+    expect(draft.dataset.active).toBe("true");
+    draft.value = "還沒送出";
+
+    await clickAndSettle(host.querySelector('[role="tab"][data-guide-tab="keys"]'));
+    expect(draft.isConnected).toBe(true);
+    expect(draft.closest("[hidden]")).not.toBeNull();
+    expect(draft.dataset.active).toBe("false");
+
+    await clickAndSettle(chatTab());
+    expect(host.querySelector('[data-testid="chat-draft"]')).toBe(draft);
+    expect(draft.value).toBe("還沒送出");
+    expect(draft.closest("[hidden]")).toBeNull();
   });
 });

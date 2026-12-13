@@ -1,4 +1,7 @@
 {
+  "CopyButton.copied": "Copied",
+  "CopyButton.failed": "Couldn't copy. Select the text manually.",
+  "Markdown.copyCode": "Copy code",
   "TotpEnrollment.step1": "Install Google Authenticator (or another authenticator app such as Microsoft Authenticator or Authy) on your phone.",
   "TotpEnrollment.step2": "In the app, choose \"Scan a QR code\" and scan the image below. If you cannot scan it, enter the key manually instead.",
   "TotpEnrollment.step3": "Enter the 6-digit code shown in the app to finish setup.",

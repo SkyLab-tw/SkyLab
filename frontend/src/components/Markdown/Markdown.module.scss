@@ -87,6 +87,27 @@
     }
   }
 
+  /* copyCode：外層接手 <pre> 的外距（用 :where 壓低權重，首尾元素歸零的規則照樣管得到），
+     複製鈕貼右上角；程式碼右側留位置，第一行不被鈕蓋住 */
+  :where(.codeBlock) {
+    position: relative;
+    margin: 0 0 $spacing-8;
+  }
+
+  .codeBlock pre {
+    margin: 0;
+    padding-right: 40px;
+  }
+
+  .codeCopy {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    @include reveal-on-hover;
+  }
+
+  .codeBlock:is(:hover, :focus-within) .codeCopy { opacity: 1; }
+
   /* 表格：欄多就在自己的框裡橫向捲，表頭釘住 */
   table {
     display: block;
@@ -172,7 +193,8 @@
 
   pre,
   table,
-  blockquote { margin: $spacing-16 0; }
+  blockquote,
+  :where(.codeBlock) { margin: $spacing-16 0; }
 
   pre {
     padding: 14px $spacing-16;

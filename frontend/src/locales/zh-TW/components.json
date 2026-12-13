@@ -1,4 +1,7 @@
 {
+  "CopyButton.copied": "已複製",
+  "CopyButton.failed": "複製失敗，請手動選取文字。",
+  "Markdown.copyCode": "複製程式碼",
   "TotpEnrollment.step1": "在手機安裝 Google Authenticator（或 Microsoft Authenticator、Authy 等驗證 App）。",
   "TotpEnrollment.step2": "在 App 內選擇「掃描 QR code」，掃描下方圖片；無法掃描時改用手動輸入金鑰。",
   "TotpEnrollment.step3": "輸入 App 顯示的 6 位數驗證碼完成綁定。",

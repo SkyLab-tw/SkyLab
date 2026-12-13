@@ -2,8 +2,8 @@
   --chat-accent-soft: color-mix(in srgb, var(--color-primary) 10%, var(--color-surface));
   display: grid;
   grid-template-columns: 248px minmax(0, 1fr);
-  height: clamp(580px, calc(100dvh - 220px), 760px);
-  min-height: 580px;
+  /* 跟著視窗高度走（扣掉頁首、分頁列與頁尾），大螢幕不在下方空一截；矮螢幕最少 580px */
+  height: max(580px, calc(100dvh - 220px));
   /* 跟同頁的金鑰表格、用量區塊同一種玻璃卡（table-wrap／usagePanel），不用實心白底 */
   @include glass-surface($shadow: var(--shadow-sm));
   border-radius: $radius-16;
@@ -109,15 +109,27 @@
     cursor: not-allowed;
   }
 
+  /* 目前這段對話：清單目前項目一律 item-current（淡底＋左側主色條、不圍框） */
   &.activeEntry {
-    background: var(--chat-accent-soft);
+    @include item-current;
     color: var(--color-primary-on-surface);
   }
 }
 
+/* 刪除鈕滑過或聚焦那一列才浮出（位置先留著、鍵盤照樣聚焦得到），觸控裝置常駐；
+   回覆產生中停用時不浮出 */
 .deleteChat {
   @include btn-icon($danger: true);
+  @include reveal-on-hover;
   flex-shrink: 0;
+  transition: opacity $transition-base, background $transition-base;
+}
+
+.historyList li:is(:hover, :focus-within) .deleteChat:not(:disabled) { opacity: 1; }
+
+/* 停用的按鈕本來是半透明（btn-base），會蓋過上面的隱形；能滑過的裝置上停用時照樣不顯示 */
+@media (hover: hover) {
+  .deleteChat:disabled { opacity: 0; }
 }
 
 .chat {
@@ -138,12 +150,14 @@
 }
 
 /* 圖示與下拉選單同為 36px，標籤只給螢幕閱讀器（.srOnly），兩者直接置中對齊 */
+/* 寬螢幕不把選單拉到半張卡寬：模型名稱、金鑰名稱 360px 內放得下 */
 .modelControl {
   display: flex;
   align-items: center;
-  flex: 1;
+  flex: 1 1 220px;
   gap: 10px;
   min-width: 220px;
+  max-width: 360px;
 }
 
 .manualKeyControl {
@@ -152,6 +166,7 @@
   flex: 1 1 320px;
   gap: 10px;
   min-width: 0;
+  max-width: 480px;
 }
 
 .modelIcon {
@@ -184,6 +199,26 @@
     @include form-control;
     text-overflow: ellipsis;
   }
+}
+
+/* 訊息區外層：「最新訊息」鈕浮在訊息區上，不跟著內容捲走 */
+.logArea {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.jumpLatest {
+  @include btn-secondary;
+  position: absolute;
+  right: $spacing-24;
+  bottom: 12px;
+  min-height: 32px;
+  padding: 4px 14px 4px 10px;
+  border-radius: $radius-pill;
+  box-shadow: var(--shadow-md);
 }
 
 .log {
@@ -255,6 +290,13 @@
   time { font-variant-numeric: tabular-nums; }
 }
 
+.stoppedTag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--color-text-secondary);
+}
+
 .userMessage {
   grid-template-columns: minmax(0, 1fr) 32px;
   align-self: flex-end;
@@ -290,7 +332,11 @@
   line-height: 1.75;
 }
 
-.markdownStreaming::after {
+/* 回覆中的游標接在最後一段文字的結尾（段落、標題、清單最後一項、引用最後一段），不自己佔一行；
+   結尾是程式碼或表格時不畫，名稱旁的「正在回覆」照樣看得到 */
+.markdownStreaming > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+.markdownStreaming > :is(ul, ol):last-child > li:last-child::after,
+.markdownStreaming > blockquote:last-child > p:last-child::after {
   display: inline-block;
   width: 2px;
   height: 1em;
@@ -463,39 +509,71 @@
   100% { opacity: 0.2; }
 }
 
-@media (max-width: 767px) {
-  .workspace {
-    grid-template-columns: minmax(0, 1fr);
-    height: auto;
-    min-height: 0;
-    overflow: visible;
-  }
+/* ── 窄版（卡片 < 720px，見 COMPACT_MAX_WIDTH）──
+   整張卡一屏高：捲到聊天卡後，訊息區吃剩下的高度、輸入框貼底，不會頁面與訊息兩層捲動。
+   對話清單收成頁首一列：「本機對話」下拉、刪除目前對話、新對話 */
+.workspace.compact {
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+  /* 扣掉頁尾（約 90px）與左上角選單鈕的高度：捲到底時整張卡連頂端的對話列都在畫面內 */
+  height: max(440px, calc(100dvh - 150px));
+}
 
-  .history {
-    gap: $spacing-8;
-    padding: 12px;
-    overflow: hidden;
-    border-right: 0;
-    border-bottom: 1px solid var(--color-divider);
+.historyBar {
+  display: flex;
+  align-items: center;
+  gap: $spacing-8;
+  padding: 12px $spacing-16;
+  border-bottom: 1px solid var(--color-divider);
+}
 
-    h2 { display: none; }
-  }
+/* 長得像下拉欄位（同 36px 欄位外觀），內容是目前對話的標題 */
+.historyTrigger {
+  @include form-control;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: $spacing-8;
+  min-width: 0;
+  text-align: left;
+  cursor: pointer;
 
-  .historyList {
-    display: flex;
-    gap: $spacing-8;
-    overflow-x: auto;
+}
 
-    li {
-      flex: 0 0 min(220px, 72vw);
-      margin: 0;
-    }
-  }
+.historyTitle {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
-  .localNotice { display: none; }
-  .newChat { align-self: flex-start; }
+.historyTriggerIcon {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+
+.deleteCurrent {
+  @include btn-icon($danger: true);
+  flex: 0 0 36px;
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+}
+
+.newChatIcon {
+  @include btn-secondary;
+  flex: 0 0 36px;
+  width: 36px;
+  padding: 0;
+}
+
+.compact {
   .toolbar { padding: 12px $spacing-16; }
-  .log { min-height: 420px; max-height: 62dvh; padding: $spacing-24 $spacing-16; }
+  .modelControl,
+  .manualKeyControl { max-width: none; }
+  .log { padding: $spacing-24 $spacing-16; }
+  .jumpLatest { right: $spacing-16; }
   .messages { gap: $spacing-24; }
   .userMessage { width: 92%; }
   .composer { padding: 10px $spacing-16 $spacing-16; }
