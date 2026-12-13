@@ -539,6 +539,7 @@ python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # 合�
 | `--long-seconds`、`--long-tokens-cap`、`--prompt-tokens` | 保活：生成秒數（quick 45、full 330）、`max_tokens` 上限（4096）、長 prompt 的 token 數 |
 | `--keepalive-after`、`--keepalive-interval` | 後端保活時間點，預設 30／15 秒（對應 `relay_service.py`），改了後端才需要動 |
 | `--duration`、`--queue-slack` | `queue.retry-storm` 持續秒數（60）、`queue.burst` 耗時門檻的餘裕（30 秒） |
+| `--per-key` | 每把 key 同時送幾個請求，取代預設的保守值 3；只在確定帳號同時數不受限（例如管理員）時使用，讓 `queue.burst`／`queue.overflow` 用少量 key 就能送滿 |
 | `--keys`、`--allow-admin`、`--env-file`、`--base-url`、`--timeout`、`--report-file` | 與 `ai_api_load_live.py` 同名同義 |
 | `--max-calls N` | 單一檢查最多送幾個耗點請求（120）；超過就 SKIP |
 | `--dry-run`／`--fail-fast`／`--strict`／`--yes` | 不送生成請求／第一個 FAIL 就停／SKIP 也算失敗／允許重負載 |

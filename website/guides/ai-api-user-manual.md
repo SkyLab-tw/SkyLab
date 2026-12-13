@@ -544,6 +544,7 @@ python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # firs
 | `--long-seconds`, `--long-tokens-cap`, `--prompt-tokens` | Keepalive: seconds to generate (quick 45, full 330), `max_tokens` cap (4096), prompt size for the long-prompt check |
 | `--keepalive-after`, `--keepalive-interval` | Backend keepalive timing, default 30 / 15 s (matches `relay_service.py`); change only if the backend changed |
 | `--duration`, `--queue-slack` | `queue.retry-storm` duration (60) and the allowance added to the `queue.burst` time limit (30 s) |
+| `--per-key` | Requests in flight per key, replacing the conservative default of 3; use only when the account's concurrency is known to be unlimited (e.g. admins), so `queue.burst` and `queue.overflow` can be filled with few keys |
 | `--keys`, `--allow-admin`, `--env-file`, `--base-url`, `--timeout`, `--report-file` | Same names and meaning as `ai_api_load_live.py` |
 | `--max-calls N` | Most point-consuming requests one check may send (120); beyond that the check SKIPs |
 | `--dry-run` / `--fail-fast` / `--strict` / `--yes` | Send no generation requests / stop at the first FAIL / count SKIP as failure / allow heavy checks |

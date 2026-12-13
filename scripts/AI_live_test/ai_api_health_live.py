@@ -53,7 +53,7 @@
     combo.long-under-queue (full, --yes)     席位數＋2 個長生成同時送（需 AI_API_SEATS）
 
 --suite 會跑該組全部檢查（不看 profile）；--only 優先於 profile。其餘旗標（--capacity、
---seats、--long-model、--max-calls、--keys、--env-file…）見 --help 與手冊「真實環境健檢」。
+--seats、--long-model、--max-calls、--per-key、--keys、--env-file…）見 --help 與手冊「真實環境健檢」。
 
 退出碼：0 全 PASS（或只有 SKIP）、1 有 FAIL（--strict 時 SKIP 也算）、2 設定錯誤、130 中斷。
 報告：``test-results/ai-api-health/latest.json``；金鑰一律遮蔽，只記主機名稱。

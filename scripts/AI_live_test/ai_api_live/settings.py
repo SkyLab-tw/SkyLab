@@ -78,6 +78,7 @@ class HealthOptions:
     keepalive_slack: float = 8.0
     max_calls: int = 120
     allow_admin: bool = False
+    per_key: int | None = None
     yes: bool = False
     duration: float = 60.0
     queue_slack: float = 30.0

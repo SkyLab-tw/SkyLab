@@ -196,6 +196,25 @@ async def test_burst_wrapper_skips_when_keys_are_not_enough():
     assert "前提不成立" in out.evidence
 
 
+async def test_per_key_override_lets_admin_keys_carry_a_bigger_burst():
+    def admin_proxy():
+        px = proxy(3)
+        for key in px.keys.values():
+            key.admin = True
+        return px
+
+    options = {
+        "capacity": {"model-a": 10},
+        "allow_admin": True,
+        "queue_model": "model-a",
+    }
+    out, _ = await run(qc.check_burst, admin_proxy(), **options)
+    assert out.status == SKIP and "前提不成立" in out.evidence
+    out, _ = await run(qc.check_burst, admin_proxy(), per_key=6, **options)
+    assert out.status == PASS, out.evidence
+    assert out.details["total"] == 16
+
+
 async def test_overflow_wrapper_passes_and_fails_like_the_real_contract():
     px = proxy(9, queue_capacity=10)
     out, _ = await run(qc.check_overflow, px, capacity={"model-a": 10})

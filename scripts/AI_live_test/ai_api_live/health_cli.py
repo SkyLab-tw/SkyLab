@@ -196,6 +196,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="queue.burst 的耗時門檻 = 120 秒 + 這個值（單次生成時間），預設 30",
     )
     parser.add_argument(
+        "--per-key",
+        type=_positive_int,
+        default=None,
+        help="每把 key 同時送幾個請求，取代預設的保守值 3（只在確定帳號同時數不受限，"
+        "例如管理員時使用）",
+    )
+    parser.add_argument(
         "--keys", type=_positive_int, default=None, help="使用前 N 把 key，預設全部"
     )
     parser.add_argument(
@@ -277,6 +284,7 @@ def build_options(args: argparse.Namespace, values: dict[str, str]) -> HealthOpt
         yes=args.yes,
         duration=args.duration if args.duration is not None else 60.0,
         queue_slack=args.queue_slack,
+        per_key=args.per_key,
         dry_run=args.dry_run,
     )
 
