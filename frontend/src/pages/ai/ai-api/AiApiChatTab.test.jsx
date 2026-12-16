@@ -143,9 +143,12 @@ test("首個 token 前顯示思考中，收到串流內容後即時套用 Markdo
   await act(async () => finish("**即時** 回覆"));
   expect(host.textContent).not.toContain("AiApiChat.thinking");
   expect(loadChatHistory("user-a").conversations[0].messages[1].content).toBe("**即時** 回覆");
+  expect(loadChatHistory("user-a").conversations[0].messages[1].stopped).toBeUndefined();
+  // 送出期間輸入框停用；回覆結束、輸入框恢復後焦點放回去
+  expect(document.activeElement).toBe(host.querySelector("textarea"));
 });
 
-test("停止等待忽略遲到回覆，離開頁面也會取消請求", async () => {
+test("沒吐出內容就停止：忽略遲到回覆，離開頁面也會取消請求", async () => {
   let resolveChat;
   mocks.chat.mockImplementation(() => new Promise((resolve) => { resolveChat = resolve; }));
   await render();
@@ -176,6 +179,10 @@ test("停止後保留已顯示的回答，遲到的片段不會覆蓋下一輪",
   expect(mocks.chat).toHaveBeenCalledTimes(1);
   expect(host.querySelector("textarea").value).toBe("");
   expect(loadChatHistory("user-a").conversations[0].messages.map((m) => m.content)).toEqual(["第一題", "部分回答"]);
+  // 半截回覆標「已停止」，重新整理後照樣看得到；焦點回到輸入框
+  expect(loadChatHistory("user-a").conversations[0].messages[1].stopped).toBe(true);
+  expect(host.querySelector('[role="log"]').textContent).toContain("AiApiChat.stopped");
+  expect(document.activeElement).toBe(host.querySelector("textarea"));
 
   let finishSecond;
   mocks.chat.mockImplementationOnce(() => new Promise((resolve) => { finishSecond = resolve; }));
@@ -191,6 +198,83 @@ test("停止後保留已顯示的回答，遲到的片段不會覆蓋下一輪",
   expect(log.textContent).not.toContain("過期");
   expect(log.getAttribute("aria-busy")).toBe("true");
   await act(async () => finishSecond("新的完整回答"));
+});
+
+test("只吐出思考內容就停止：問題放回輸入框，不存成回覆", async () => {
+  mocks.chat.mockImplementationOnce(() => new Promise(() => {}));
+  await render();
+  await send("先想一下");
+  await act(async () => mocks.chat.mock.calls[0][2].onDelta("<think>推理中"));
+  await act(async () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("AiApiChat.stop")).click());
+  expect(host.querySelector("textarea").value).toBe("先想一下");
+  expect(loadChatHistory("user-a").conversations).toEqual([]);
+});
+
+test("往上捲離開底部時出現「最新訊息」，按了回到最底並恢復跟著回覆捲動", async () => {
+  mocks.chat.mockImplementation(() => new Promise(() => {}));
+  await render();
+  const log = host.querySelector('[role="log"]');
+  let height = 600;
+  let top = 0;
+  Object.defineProperties(log, {
+    scrollHeight: { get: () => height },
+    clientHeight: { get: () => 200 },
+    scrollTop: { get: () => top, set: (value) => { top = Math.min(value, height - 200); } },
+  });
+  const jumpButton = () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("AiApiChat.jumpToLatest"));
+  await send("長回答");
+  const { onDelta } = mocks.chat.mock.calls[0][2];
+  height = 750;
+  await act(async () => onDelta("一"));
+  expect(jumpButton()).toBeUndefined();
+  await act(async () => { log.scrollTop = 100; log.dispatchEvent(new Event("scroll")); });
+  expect(jumpButton()).toBeDefined();
+  await act(async () => jumpButton().click());
+  expect(top).toBe(550);
+  expect(jumpButton()).toBeUndefined();
+  height = 900;
+  await act(async () => onDelta("一二"));
+  expect(top).toBe(700);
+});
+
+test("每則回覆可以複製整段，程式碼區塊另有複製鈕", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  mocks.chat.mockResolvedValue("說明\n\n```bash\nls -la\n```");
+  await render();
+  await send("怎麼列出檔案");
+  const copyReply = host.querySelector('button[aria-label="AiApiChat.copyReply"]');
+  await act(async () => copyReply.click());
+  expect(writeText).toHaveBeenLastCalledWith("說明\n\n```bash\nls -la\n```");
+  expect(copyReply.getAttribute("aria-label")).toBe("CopyButton.copied");
+  await act(async () => host.querySelector('button[aria-label="Markdown.copyCode"]').click());
+  expect(writeText.mock.calls.at(-1)[0].trim()).toBe("ls -la");
+  // 使用者自己的訊息不放複製鈕
+  expect(host.querySelector('[role="log"] article').querySelector("button")).toBeNull();
+});
+
+test("聊天卡窄時對話清單收成下拉：切換對話、刪除目前對話", async () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => ({
+    width: 360, height: 700, top: 0, left: 0, right: 360, bottom: 700, x: 0, y: 0, toJSON() {},
+  }));
+  saveChatHistory("user-a", { activeId: "b", conversations: [
+    { id: "a", title: "第一段", model: "model-a", messages: [{ id: "1", role: "user", content: "A 的問題", createdAt: "2026-12-01T00:00:00Z" }] },
+    { id: "b", title: "第二段", model: "model-b", messages: [{ id: "2", role: "user", content: "B 的問題", createdAt: "2026-12-02T00:00:00Z" }] },
+  ] });
+  await render();
+  expect(host.querySelector("aside")).toBeNull();
+  const trigger = host.querySelector('[aria-haspopup="listbox"]');
+  expect(trigger.textContent).toContain("第二段");
+  await act(async () => trigger.click());
+  const option = [...document.querySelectorAll('[role="option"]')].find((item) => item.textContent.includes("第一段"));
+  expect(option.textContent).toContain("model-a");
+  await act(async () => option.click());
+  expect(host.querySelector('[role="log"]').textContent).toContain("A 的問題");
+  expect(trigger.textContent).toContain("第一段");
+  await act(async () => host.querySelector('button[aria-label="AiApiChat.deleteConversation"]').click());
+  expect(mocks.confirm).toHaveBeenCalledOnce();
+  expect(loadChatHistory("user-a").conversations.map((item) => item.id)).toEqual(["b"]);
+  expect(trigger.textContent).toContain("AiApiChat.newChat");
 });
 
 test("串流時只在底部跟隨，往上閱讀、回到底部與回覆結束都保留閱讀位置", async () => {

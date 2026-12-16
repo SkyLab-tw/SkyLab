@@ -1,4 +1,7 @@
 {
+  "CopyButton.copied": "コピーしました",
+  "CopyButton.failed": "コピーできませんでした。テキストを手動で選択してください。",
+  "Markdown.copyCode": "コードをコピー",
   "TotpEnrollment.step1": "スマートフォンに Google Authenticator（または Microsoft Authenticator、Authy などの認証アプリ）をインストールします。",
   "TotpEnrollment.step2": "アプリで「QR コードをスキャン」を選び、下の画像を読み取ります。読み取れない場合はキーを手動で入力してください。",
   "TotpEnrollment.step3": "アプリに表示される 6 桁のコードを入力して設定を完了します。",
@@ -67,7 +70,6 @@
   "AiFloatingChat.pageDefaultSuggestion1": "自分に合ったマシン構成を推薦して",
   "AiFloatingChat.pageDefaultSuggestion2": "マシンを申請したい",
   "AiFloatingChat.pageDefaultSuggestion3": "どんな機能が使えるの？",
-  "AiFloatingChat.pageDefaultTitle": "SkyLab",
   "AiFloatingChat.pageGuideButton": "ページガイド",
   "AiFloatingChat.pageGuideQuestion": "このページの使い方は？",
   "AiFloatingChat.pointAtButton": "画面上で示して",
@@ -206,6 +208,7 @@
   "ClassroomWatchDialog.statusConnecting": "接続中",
   "ClassroomWatchDialog.statusTakenOverSuffix": "・引き継ぎ中",
   "ClassroomWatchDialog.takeControl": "制御を引き継ぐ",
+  "ConsoleHeader.moreActions": "その他の操作",
   "ConnectionDialog.actionAccept": "許可",
   "ConnectionDialog.actionDrop": "破棄",
   "ConnectionDialog.actionReject": "拒否",
@@ -499,6 +502,7 @@
   "Pagination.page": "{{page}} ページ",
   "Pagination.jump": "<input/> ページへ",
   "Pagination.jumpLabel": "移動先のページ（全 {{totalPages}} ページ）",
+  "DataTable.cardDetails": "詳細",
   "FeedbackDialog.title": "問題の報告・ご提案",
   "FeedbackDialog.hint": "問題やご意見があれば、ここからお知らせください。説明しにくいときはスクリーンショットを添付できます。内容は管理者のみ閲覧できます。",
   "FeedbackForm.category": "フィードバックの種類",
@@ -517,5 +521,6 @@
   "FeedbackForm.imageAlt": "添付画像 {{index}}",
   "FeedbackForm.removeImage": "添付画像 {{index}} を削除",
   "FeedbackForm.tooManyImages": "1 件のフィードバックに添付できる画像は {{max}} 枚までです",
-  "FeedbackForm.imageTooLarge": "画像が大きすぎます。縮小しても {{max}} MB を超えています"
+  "FeedbackForm.imageTooLarge": "画像が大きすぎます。縮小しても {{max}} MB を超えています",
+  "LimitField.unlimited": "無制限"
 }

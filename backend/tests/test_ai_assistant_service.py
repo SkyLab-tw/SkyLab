@@ -243,7 +243,7 @@ async def test_a_plain_answer_takes_one_model_call(use_model: Any) -> None:
     sent = model.calls[0]
     config = service.system_ai_config.assistant
     assert sent["profile"] is VLLMRequestProfile.COMPLEX_AGENT
-    assert sent["thinking"] == config.thinking == "medium"
+    assert sent["thinking"] == config.thinking == "none"
     assert sent["timeout"] == float(config.timeout)
     assert sent["request_id"]
     payload = sent["payload"]
@@ -1641,7 +1641,7 @@ def test_assistant_config_defaults_and_bounds() -> None:
     from app.ai.system_config import AssistantConfig
 
     config = AssistantConfig()
-    assert (config.thinking, config.max_rounds) == ("medium", 4)
+    assert (config.thinking, config.max_rounds) == ("none", 4)
     assert config.max_tokens >= 2048, "推理的 token 也算在上限裡，太小回答會被截斷"
     for bad in (
         {"thinking": "xhigh"},
@@ -1665,8 +1665,8 @@ def test_shipped_config_files_carry_a_valid_assistant_block(name: str) -> None:
     payload = json.loads((CONFIG_FILE.parent / name).read_text(encoding="utf-8"))
     assert "assistant" in payload
     config = SystemAIConfig.model_validate(payload)
-    # 助手每次呼叫模型都開推理、強度 medium
-    assert config.assistant.thinking == "medium"
+    # 助手的推理強度是 none：目前的模型閘道不收 medium，送了整輪對話都會降級
+    assert config.assistant.thinking == "none"
 
 
 def test_the_assistant_client_uses_the_assistant_timeout() -> None:

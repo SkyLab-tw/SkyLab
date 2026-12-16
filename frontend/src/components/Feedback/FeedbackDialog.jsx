@@ -5,6 +5,12 @@ import { useFeedbackDraft } from "./useFeedbackDraft";
 import useDialogPresence from "../../hooks/useDialogPresence";
 import { aboutInfo } from "../../utils/aboutInfo";
 
+/* 只在有滑鼠的裝置一打開就把游標放進輸入框：觸控裝置聚焦會立刻彈出鍵盤，蓋掉下半部的附加圖片與送出鈕，
+   使用者還沒選回饋類型就得先收鍵盤 */
+function prefersAutoFocus() {
+  return typeof window !== "undefined" && Boolean(window.matchMedia?.("(hover: hover) and (pointer: fine)").matches);
+}
+
 /**
  * 回報問題對話框：側欄的「回報問題」開啟，任何頁面都能用，不必先走到帳號設定。
  * 表單本體與「關於」分頁的卡片共用（FeedbackForm）。
@@ -31,7 +37,7 @@ export default function FeedbackDialog({ open, onClose }) {
       dividers={false}
       size="md"
     >
-      <FeedbackForm draft={draft} appVersion={aboutInfo.version} onSent={onClose} autoFocus />
+      <FeedbackForm draft={draft} appVersion={aboutInfo.version} onSent={onClose} autoFocus={prefersAutoFocus()} />
     </Modal>
   );
 }

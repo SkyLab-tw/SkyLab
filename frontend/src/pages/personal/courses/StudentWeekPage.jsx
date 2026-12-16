@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
+import CopyButton from "../../../components/CopyButton/CopyButton";
 import EmptyState from "../../../components/EmptyState/EmptyState";
 import ErrorState from "../../../components/ErrorState/ErrorState";
 import LoadingState from "../../../components/LoadingState/LoadingState";
@@ -211,10 +212,16 @@ export default function StudentWeekPage() {
             <div className={styles.machineCopy}><span><MIcon name={machine.resource_type === "lxc" ? "terminal" : "desktop_windows"} size={20} /></span><div><strong>{machine.name}</strong><small>{machine.role}{machine.vmid ? ` · VMID ${machine.vmid}` : ""}</small></div></div>
             <div className={styles.machineActions}>
               {machine.public_url ? <a href={machine.public_url} target="_blank" rel="noreferrer"><MIcon name="language" size={17} />{t("StudentWeekPage.openWebsite")}</a> : (machine.forward_endpoints ?? []).length === 0 && <span className={styles.urlPending}><MIcon name="link_off" size={16} />{t("StudentWeekPage.urlPending")}</span>}
-              {/* 對外 port：SSH / 資料庫這類不是網頁的服務，學生用 host:port 連 */}
-              {(machine.forward_endpoints ?? []).map((endpoint) => <code key={`${endpoint.protocol}-${endpoint.external_port}`} title={t("StudentWeekPage.forwardEndpointTitle", { port: endpoint.internal_port, protocol: endpoint.protocol })}><MIcon name="swap_horiz" size={15} />{endpoint.host ? `${endpoint.host}:${endpoint.external_port}` : t("StudentWeekPage.forwardPortOnly", { port: endpoint.external_port })}</code>)}
-              {/* 主控台與電源操作在「我的資源」清單；單台的資源詳情頁沒有這兩樣 */}
-              {machine.vmid && <button type="button" onClick={() => navigate("/my-resources")}><MIcon name="tune" size={17} />{t("StudentWeekPage.openMachine")}</button>}
+              {/* 對外 port：SSH / 資料庫這類不是網頁的服務，學生用 host:port 連；有入口主機才給複製鈕 */}
+              {(machine.forward_endpoints ?? []).map((endpoint) => {
+                const address = endpoint.host ? `${endpoint.host}:${endpoint.external_port}` : null;
+                return <span key={`${endpoint.protocol}-${endpoint.external_port}`} className={styles.endpoint}>
+                  <code title={t("StudentWeekPage.forwardEndpointTitle", { port: endpoint.internal_port, protocol: endpoint.protocol })}><MIcon name="swap_horiz" size={15} />{address ?? t("StudentWeekPage.forwardPortOnly", { port: endpoint.external_port })}</code>
+                  {address && <CopyButton text={address} label={t("StudentWeekPage.copyAddress", { address })} />}
+                </span>;
+              })}
+              {/* 資源詳情頁的「畫面」分頁可以開機、看主控台，也看得到完整設定 */}
+              {machine.vmid && <button type="button" onClick={() => navigate(`/my-resources/${machine.vmid}?tab=screen`)}><MIcon name={machine.resource_type === "lxc" ? "terminal" : "desktop_windows"} size={17} />{t("StudentWeekPage.openMachine")}</button>}
             </div>
           </article>)}</div> : <EmptyState icon="dns" title={t("StudentWeekPage.noMachineTitle")} description={t("StudentWeekPage.noMachineDesc")} />}
         </section>

@@ -7,23 +7,31 @@ steps -- so the card stays correct even when the model is weak.
 
 Every ``path`` must exist in :mod:`app.ai.assistant.catalog`; the catalog test
 checks both against the real router table.
+
+中文寫在這裡；卡片照使用者的介面語言顯示，英日文在
+``app/locales/{en,ja}/ai_assistant_flows.json``（見 :func:`localize_flow`）。
+改了這裡的流程或步驟，兩個語系檔要一起改，測試會檢查鍵對得上。
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from app.ai.assistant.catalog import RouteAccess, can_access, resolve_user_role
+from app.ai.assistant.localize import localized
+from app.core.i18n import DEFAULT_LANGUAGE
 from app.models import User
 
 
 @dataclass(frozen=True)
 class NavigationStep:
     title: str
-    path: str
     detail: str
+    # 這一步在哪一頁；None 代表這一步不在平台上做（例如在自己電腦的 SSH 工具裡連線），
+    # 卡片上只寫說明、不做成可以點的按鈕，免得點了換到不相干的頁面。
+    path: str | None = None
     # 傳給 react-router 的 location state，讓落地頁直接進到正確的視圖，
     # 例如 {"create": True} 會讓 /my-requests 直接開啟申請表單。
     state: dict[str, Any] | None = None
@@ -117,6 +125,46 @@ _FLOWS: tuple[NavigationFlow, ...] = (
                 title="發布對外網址",
                 path="/firewall",
                 detail="按「新增連線」選「開放服務給外部」與「用網址」。",
+            ),
+        ),
+    ),
+    # 網頁的終端機／控制台只適合簡單測試；遠端開發要靠連線 App（SkyLab Connect）
+    # 或 WireGuard 設定檔開通道，再用自己電腦上的 SSH 工具連進機器。
+    # 「用網頁就好」是另一條路，寫在摘要裡，不當成第 1 步。
+    NavigationFlow(
+        flow_id="connect_remote",
+        title="從自己的電腦遠端連線到機器",
+        summary="網頁的「進入機器」只適合簡單測試；要遠端開發或寫程式，先用連線 App（或 WireGuard 設定檔）連上，再用自己電腦上的 SSH 工具（VS Code、終端機等）連進機器。",
+        keywords=(
+            "遠端連線",
+            "遠端主機",
+            "連到主機",
+            "連進機器",
+            "ssh",
+            "終端機",
+            "vscode",
+            "vs code",
+            "putty",
+            "mobaxterm",
+            "遠端桌面",
+            "rdp",
+            "連線 app",
+        ),
+        steps=(
+            NavigationStep(
+                title="安裝連線 App 並連線",
+                path="/my-resources",
+                detail="不想安裝可改按「WireGuard 設定檔」。",
+            ),
+            NavigationStep(
+                title="查看 IP 與帳密",
+                path="/my-resources",
+                detail="點機器名稱，看「總覽」的「連線與憑證」。",
+            ),
+            # 在自己電腦上做的事，沒有頁面可去
+            NavigationStep(
+                title="用 SSH 工具連線",
+                detail="在終端機輸入 ssh 帳號@IP 位址。",
             ),
         ),
     ),
@@ -290,6 +338,39 @@ def get_flows_for_user(user: User) -> tuple[NavigationFlow, ...]:
 
 def all_flows() -> tuple[NavigationFlow, ...]:
     return _FLOWS
+
+
+def flow_text_key(flow_id: str, step_index: int | None, field: str) -> str:
+    """英日文翻譯的鍵：``aiAssistant.flow.<flow_id>.title`` 與
+    ``aiAssistant.flow.<flow_id>.<步驟序號>.title／detail``（序號從 0 起，調換步驟順序時
+    語系檔的序號要一起調）。"""
+    if step_index is None:
+        return f"aiAssistant.flow.{flow_id}.{field}"
+    return f"aiAssistant.flow.{flow_id}.{step_index}.{field}"
+
+
+def localize_flow(flow: NavigationFlow, lang: str) -> NavigationFlow:
+    """換成使用者介面語言的卡片文字（標題與每一步的標題、說明）。
+
+    摘要只給模型挑流程用、不顯示在卡片上，維持中文。找不到翻譯的字沿用中文。
+    """
+    if lang == DEFAULT_LANGUAGE:
+        return flow
+    flow_id = flow.flow_id
+    return replace(
+        flow,
+        title=localized(flow_text_key(flow_id, None, "title"), lang, flow.title),
+        steps=tuple(
+            replace(
+                step,
+                title=localized(flow_text_key(flow_id, index, "title"), lang, step.title),
+                detail=localized(
+                    flow_text_key(flow_id, index, "detail"), lang, step.detail
+                ),
+            )
+            for index, step in enumerate(flow.steps)
+        ),
+    )
 
 
 def find_flow_by_id(

@@ -6,6 +6,8 @@ import styles from "./ResourceDetailPage.module.scss";
 import MIcon from "../../../../components/MIcon";
 import DataTable, { DataTableCells } from "../../../../components/DataTable/DataTable";
 import { baseFeatures } from "../../../../components/DataTable/features";
+import { useTableFitContext } from "../../../../components/DataTable/TableFitContext";
+import useTableFit from "../../../../hooks/useTableFit";
 import Modal from "../../../../components/Modal/Modal";
 import LoadingState from "../../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../../components/EmptyState/EmptyState";
@@ -15,8 +17,10 @@ import useDialogPresence from "../../../../hooks/useDialogPresence";
 import { useConfirm } from "../../../../components/ConfirmDialog/ConfirmProvider";
 import { useJobs } from "../../../../components/Jobs/JobsProvider";
 import { formatDateTime } from "../../../../utils/formatDate";
+import { useTrashedToast } from "../../../../hooks/useTrashedToast";
 import { findActiveBackupJob, formatBackupSize } from "./backupFormat";
 import { useBackupsQuery, useQueryErrorEffect } from "../../../../queries/resourceDetail";
+import { BACKUP_FIT_COLUMNS } from "./tableFit";
 
 /* 入列後到任務出現在「執行中任務」之間的空窗：超過這段時間還沒看到任務，就當它已經跑完 */
 const QUEUED_FALLBACK_MS = 20000;
@@ -27,6 +31,21 @@ const EMPTY = Object.freeze([]);
 function BackupHeader({ column }) {
   const { t } = useTranslation("personal");
   return t(column.columnDef.meta.labelKey);
+}
+
+/* 建立時間欄：時間，接著是窄版收起的大小、描述（各一行）；卡片上也是這三行 */
+function BackupCreatedCell({ row }) {
+  const fit = useTableFitContext();
+  const { created_at: createdAt, size, description } = row.original;
+  return (
+    <>
+      <span className={styles.rowTitle}>{createdAt ? formatDateTime(createdAt * 1000) : "—"}</span>
+      {fit.isFolded("size") && <span className={styles.foldedLine}>{formatBackupSize(size)}</span>}
+      {fit.isFolded("description") && description ? (
+        <span className={styles.foldedLine}>{description}</span>
+      ) : null}
+    </>
+  );
 }
 
 /* 操作鈕的鎖定狀態與處理函式是分頁層級的，經 BackupRow 的 rowState 傳進來 */
@@ -51,8 +70,8 @@ const columnHelper = createColumnHelper();
 const BACKUP_COLUMNS = columnHelper.columns([
   columnHelper.accessor("created_at", {
     header: BackupHeader,
-    cell: (info) => (info.getValue() ? formatDateTime(info.getValue() * 1000) : "—"),
-    meta: { labelKey: "BackupsTab.colCreatedAt", thClassName: styles.th, tdClassName: `${styles.td} ${styles.nowrapCell}` },
+    cell: BackupCreatedCell,
+    meta: { labelKey: "BackupsTab.colCreatedAt", thClassName: styles.th, tdClassName: styles.td },
   }),
   columnHelper.accessor("description", {
     header: BackupHeader,
@@ -68,7 +87,7 @@ const BACKUP_COLUMNS = columnHelper.columns([
     id: "actions",
     header: BackupHeader,
     cell: BackupActionsCell,
-    meta: { labelKey: "BackupsTab.colActions", thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdActions}` },
+    meta: { labelKey: "BackupsTab.colActions", align: "end", thClassName: styles.th, tdClassName: `${styles.td} ${styles.tdActions}` },
   }),
 ]);
 
@@ -97,6 +116,7 @@ function BackupRow({ row, backup, locked, onRestore, onDelete }) {
 export default function BackupsTab({ vmid, toolbar, capability, onOperationFailed }) {
   const { t } = useTranslation("personal");
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const confirm = useConfirm();
   const jobs = useJobs()?.items;
   const [createOpen, setCreateOpen] = useState(false);
@@ -124,6 +144,7 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
     data: backups ?? EMPTY,
     getRowId: getBackupId,
   });
+  const fit = useTableFit(BACKUP_FIT_COLUMNS);
 
   /* 這台機器的備份／還原任務跑完（從執行中清單消失）就重抓清單 */
   const taskActive = Boolean(findActiveBackupJob(jobs, vmid));
@@ -148,11 +169,13 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
   const limit = capability?.max_count ?? null;
   const atLimit = limit != null && (backups?.length ?? 0) >= limit;
 
+  /* successMsg 可以是函式：拿到回應自己決定怎麼提示（刪除要帶「復原」鈕） */
   const run = async (fn, successMsg, { queuesTask = false, after } = {}) => {
     setBusy(true);
     try {
-      await fn();
-      toast.success(successMsg);
+      const result = await fn();
+      if (typeof successMsg === "function") successMsg(result);
+      else toast.success(successMsg);
       after?.();
       if (queuesTask) setQueued(true);
       else await refetch();
@@ -187,7 +210,15 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
       confirmText: t("BackupsTab.delete"),
       danger: true,
     });
-    if (ok) run(() => ResourcesService.deleteBackup(vmid, backup.volid), t("BackupsTab.backupDeleted"));
+    if (!ok) return;
+    const name = t("BackupsTab.backupToastName", {
+      time: backup.created_at ? formatDateTime(backup.created_at * 1000) : "—",
+    });
+    run(() => ResourcesService.deleteBackup(vmid, backup.volid), (result) => {
+      /* trash_id：這份備份在回收桶的 id，提示上按「復原」直接放回來（舊版後端沒回就只提示） */
+      if (result?.trash_id) trashedToast({ items: [{ kind: "backup", id: result.trash_id }], name, onRestored: refetch });
+      else toast.success(t("BackupsTab.backupDeleted"));
+    });
   }
 
   /* 取消或點背景關閉時一併清空表單，下次開啟不會殘留上一輪填到一半的內容 */
@@ -259,9 +290,10 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
             }
           />
         ) : (
-          <div className={styles.tableScroll}>
+          <div ref={fit.ref} className={styles.tableFit}>
             <DataTable
               table={backupTable}
+              fit={fit}
               className={styles.table}
               renderRow={(row) => (
                 <BackupRow

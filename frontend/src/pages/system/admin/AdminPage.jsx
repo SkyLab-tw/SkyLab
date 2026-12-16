@@ -4,10 +4,14 @@ import styles from "./AdminPage.module.scss";
 import MIcon from "../../../components/MIcon";
 import Modal from "../../../components/Modal/Modal";
 import Collapse from "../../../components/Collapse/Collapse";
+import BreakAtSign from "../../../components/BreakAtSign/BreakAtSign";
+import Disclosure from "../../../components/Disclosure/Disclosure";
+import LimitField from "../../../components/LimitField/LimitField";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import SharedEmptyState from "../../../components/EmptyState/EmptyState";
 import { useAuth } from "../../../contexts/AuthContext";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useLoadError, useQueryErrorEffect, useQueryView } from "../../../hooks/useQueryLoadState";
 import useDialogPresence from "../../../hooks/useDialogPresence";
 import usePersistedGroupExpansion from "../../../hooks/usePersistedGroupExpansion";
@@ -21,6 +25,7 @@ import {
   useUserCacheUpdater,
 } from "../../../queries/users";
 import { LIST_REFRESH_INTERVAL } from "../../../queries/queryClient";
+import { useGlobalQuotaQuery } from "../../../queries/quotas";
 import { useUserGroupCacheUpdater, useUserGroupMembersQuery, useUserGroupsQuery } from "../../../queries/userGroups";
 import PageHeader from "../../../components/PageHeader/PageHeader";
 import PasswordInput from "../../../components/PasswordInput/PasswordInput";
@@ -71,21 +76,11 @@ const BATCH_NAME_PREVIEW = 5;
 
 const EMPTY = Object.freeze([]);
 
-/* AI 個人覆寫的三種狀態：inherit = 依角色／全域預設（API null）、custom = 數字、unlimited = 無限（API 0） */
+/* AI API 額度的個人覆寫（每分鐘點數、同時進行數）。表單值跟資源政策頁的 LimitField 同一套：
+   "" = 留空＝依預設（API null）、0 = 無限制、正整數 = 這個人自己的上限 */
 const AI_OVERRIDE_FIELDS = ["ai_rpm_override", "ai_max_in_progress_override"];
 
-function overrideMode(value) {
-  if (value == null) return "inherit";
-  return Number(value) === 0 ? "unlimited" : "custom";
-}
-
 function initialForm(user = null) {
-  const ai = {};
-  for (const field of AI_OVERRIDE_FIELDS) {
-    const value = user?.[field];
-    ai[`${field}_mode`] = overrideMode(value);
-    ai[field] = overrideMode(value) === "custom" ? String(value) : "";
-  }
   return {
     email: user?.email ?? "",
     full_name: user?.full_name ?? "",
@@ -93,17 +88,39 @@ function initialForm(user = null) {
     role: user?.role ?? "student",
     is_active: user?.is_active ?? true,
     totp_required: user?.totp_required ?? false,
-    ...ai,
+    ai_rpm_override: user?.ai_rpm_override ?? "",
+    ai_max_in_progress_override: user?.ai_max_in_progress_override ?? "",
   };
 }
 
-/** 表單的覆寫欄位 → API 值：依預設 = null、無限 = 0；自訂但留空視同依預設 */
-function overrideValue(form, field) {
-  const mode = form[`${field}_mode`];
-  if (mode === "unlimited") return 0;
-  if (mode === "inherit") return null;
-  const raw = String(form[field] ?? "").trim();
-  return raw === "" ? null : Number(raw);
+/** 表單的覆寫欄位 → API 值：留空 = null（依預設）、0 = 無限制 */
+function overrideValue(raw) {
+  const text = String(raw ?? "").trim();
+  return text === "" ? null : Number(text);
+}
+
+/** 有沒有任何 AI API 額度的個人覆寫 */
+function hasAiOverride(values) {
+  return AI_OVERRIDE_FIELDS.some((field) => overrideValue(values?.[field]) !== null);
+}
+
+/**
+ * AI API 額度覆寫的摘要（清單那一列的標記、編輯視窗收合列右側共用）：
+ * 「60 點/分・同時無限制」，只列有覆寫的那一項；都依預設回空字串
+ */
+export function aiOverrideSummary(values, t) {
+  const rpm = overrideValue(values?.ai_rpm_override);
+  const inProgress = overrideValue(values?.ai_max_in_progress_override);
+  const parts = [];
+  if (rpm !== null) {
+    parts.push(rpm === 0 ? t("AdminPage.aiSummaryRpmUnlimited") : t("AdminPage.aiSummaryRpm", { value: rpm }));
+  }
+  if (inProgress !== null) {
+    parts.push(inProgress === 0
+      ? t("AdminPage.aiSummaryInProgressUnlimited")
+      : t("AdminPage.aiSummaryInProgress", { value: inProgress }));
+  }
+  return parts.join(t("AdminPage.aiSummaryJoin"));
 }
 
 function userDisplayName(user) {
@@ -139,46 +156,76 @@ export function buildUserPayload(form, { isLdap = false, isSelf = false, user = 
     payload.is_active = form.is_active;
   }
   if (!isLdap && form.password.trim()) payload.password = form.password;
-  /* AI 每分鐘點數與同時進行數覆寫（只在編輯時）：有改才送；null = 回到預設、0 = 無限 */
-  if (user) {
+  /* AI API 額度覆寫（只在編輯時）：有改才送；null = 回到預設、0 = 無限制。
+     管理員本來就不受限、欄位也不顯示，角色是管理者時不送 */
+  if (user && form.role !== "admin") {
     for (const field of AI_OVERRIDE_FIELDS) {
-      const next = overrideValue(form, field);
+      const next = overrideValue(form[field]);
       if (next !== (user[field] ?? null)) payload[field] = next;
     }
   }
   return payload;
 }
 
-/** AI 個人覆寫欄：依預設／自訂數字／無限，選「自訂」才出現數字輸入 */
-function AiOverrideField({ field, label, inheritLabel, hint, max, form, setField }) {
+/**
+ * 編輯視窗的「AI API 額度」：收合在最下面（多數人都依預設），這個人有覆寫時一打開就展開，
+ * 收合列右側寫目前的覆寫摘要。欄位同資源政策頁（LimitField：數字＋「無限制」），留空＝依預設，
+ * 提示字寫出留空時實際套用的值（每分鐘點數跟著表單裡選的角色，同時進行數是全域預設）。
+ * 管理員不受限，角色是管理者時整塊不顯示（由呼叫端決定）。
+ */
+function AiQuotaSection({ form, setField }) {
   const { t } = useTranslation("system");
-  const mode = form[`${field}_mode`];
+  const { data: quotaDefaults } = useGlobalQuotaQuery();
+  /* 出現當下有覆寫就展開：剛打開視窗時看帳號原本的值；角色切去管理者再切回來時看表單裡已填的值 */
+  const [initiallyOpen] = useState(() => hasAiOverride(form));
+
+  /* 依預設的說明：「依角色預設（20）」；預設是 0 寫「無限制」；預設還沒載到就只寫「依角色預設」 */
+  const defaultHint = (key, value) => {
+    if (value == null) return t(`${key}Plain`);
+    return t(key, { value: Number(value) === 0 ? t("QuotasTab.unlimited") : value });
+  };
+  const roleDefault = quotaDefaults?.[form.role === "teacher" ? "ai_rpm_teacher" : "ai_rpm_student"];
+  const fields = [
+    {
+      key: "ai_rpm_override",
+      label: t("AdminPage.fieldAiRpm"),
+      min: 1,
+      max: 1000,
+      fallback: "",
+      unit: t("AdminPage.aiRpmUnit"),
+      placeholder: defaultHint("AdminPage.aiRpmDefault", roleDefault),
+      hint: t("AdminPage.fieldAiRpmHint"),
+    },
+    {
+      key: "ai_max_in_progress_override",
+      label: t("AdminPage.fieldAiInProgress"),
+      min: 1,
+      fallback: "",
+      unit: t("AdminPage.aiInProgressUnit"),
+      placeholder: defaultHint("AdminPage.aiInProgressDefault", quotaDefaults?.ai_max_in_progress),
+      hint: t("AdminPage.fieldAiInProgressHint"),
+    },
+  ];
+
   return (
-    <div className={styles.field}>
-      <span>{label}</span>
-      <select
-        value={mode}
-        onChange={(e) => setField(`${field}_mode`, e.target.value)}
-        aria-label={label}
-        data-field={`${field}_mode`}
-      >
-        <option value="inherit">{inheritLabel}</option>
-        <option value="custom">{t("AdminPage.aiOverrideCustom")}</option>
-        <option value="unlimited">{t("AdminPage.aiOverrideUnlimited")}</option>
-      </select>
-      {mode === "custom" && (
-        <input
-          type="number"
-          min={1}
-          max={max}
-          value={form[field]}
-          onChange={(e) => setField(field, e.target.value)}
-          aria-label={label}
-          data-field={field}
+    <Disclosure
+      icon="speed"
+      label={t("AdminPage.aiQuotaSection")}
+      meta={aiOverrideSummary(form, t) || t("AdminPage.aiQuotaAllDefault")}
+      defaultOpen={initiallyOpen}
+      bodyClassName={styles.formGrid}
+      data-guide="admin-user-ai-quota"
+    >
+      {fields.map((field) => (
+        <LimitField
+          key={field.key}
+          idPrefix="admin-user"
+          field={field}
+          value={form[field.key]}
+          onChange={(value) => setField(field.key, value)}
         />
-      )}
-      <em className={styles.fieldHint}>{hint}</em>
-    </div>
+      ))}
+    </Disclosure>
   );
 }
 
@@ -305,27 +352,6 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
           </select>
         </label>
 
-        {isEdit && (
-          <>
-            <AiOverrideField
-              field="ai_rpm_override"
-              label={t("AdminPage.fieldAiRpmOverride")}
-              inheritLabel={t("AdminPage.fieldAiRpmOverridePlaceholder")}
-              hint={t("AdminPage.fieldAiRpmOverrideHint")}
-              max={1000}
-              form={form}
-              setField={setField}
-            />
-            <AiOverrideField
-              field="ai_max_in_progress_override"
-              label={t("AdminPage.fieldAiInProgressOverride")}
-              inheritLabel={t("AdminPage.fieldAiInProgressOverridePlaceholder")}
-              hint={t("AdminPage.fieldAiInProgressOverrideHint")}
-              form={form}
-              setField={setField}
-            />
-          </>
-        )}
       </div>
 
       <div className={styles.toggleGrid} data-guide="admin-user-security">
@@ -381,6 +407,8 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
           )}
         </div>
       )}
+
+      {isEdit && form.role !== "admin" && <AiQuotaSection form={form} setField={setField} />}
     </Modal>
   );
 }
@@ -410,44 +438,39 @@ function UserRow({ user, currentUserId, selected = false, selecting = false, onT
       </div>
       <div className={styles.rowAvatar}>{userDisplayName(user).slice(0, 1).toUpperCase()}</div>
       <div className={styles.rowMain}>
+        {/* 名字＋標記：放不下時標記整顆換到下一行，不跟名字一起被截 */}
         <span className={styles.rowName}>
-          {userDisplayName(user)}
+          <span className={styles.rowNameText}>{userDisplayName(user)}</span>
           {user.auth_source === "ldap" && (
             <span className={styles.ldapTag} title={t("AdminPage.ldapManagedHint")}>LDAP</span>
           )}
           {user.totp_enabled && (
             <span className={styles.ldapTag} title={t("AdminPage.totpEnabledHint")}>2FA</span>
           )}
-          {user.ai_rpm_override != null && (
-            <span className={styles.ldapTag} title={t("AdminPage.aiRpmOverrideTagHint")}>
-              {user.ai_rpm_override === 0
-                ? t("AdminPage.aiRpmOverrideTagUnlimited")
-                : t("AdminPage.aiRpmOverrideTag", { value: user.ai_rpm_override })}
-            </span>
-          )}
-          {user.ai_max_in_progress_override != null && (
-            <span className={styles.ldapTag} title={t("AdminPage.aiInProgressOverrideTagHint")}>
-              {user.ai_max_in_progress_override === 0
-                ? t("AdminPage.aiInProgressOverrideTagUnlimited")
-                : t("AdminPage.aiInProgressOverrideTag", { value: user.ai_max_in_progress_override })}
+          {user.role !== "admin" && hasAiOverride(user) && (
+            <span className={styles.ldapTag} title={t("AdminPage.aiOverrideTagHint")}>
+              {t("AdminPage.aiOverrideTag", { summary: aiOverrideSummary(user, t) })}
             </span>
           )}
         </span>
-        <span className={styles.rowMeta}>{user.email}</span>
+        <span className={styles.rowMeta}><BreakAtSign text={user.email} /></span>
       </div>
+      {/* 角色＋狀態徽章包一層：手機卡片時兩顆跟操作鈕排在最下面一行，建立日期接在信箱下面 */}
       <div className={styles.rowTags}>
-        <span className={`${styles.badge} ${styles[`badge_${user.role}`]}`}>
-          <MIcon name={role.icon} size={13} />
-          {role.label}
-        </span>
-        <span className={`${styles.statusBadge} ${user.is_active ? styles.statusActive : styles.statusInactive}`}>
-          {user.registration_status === "pending_email"
-            ? t("AdminPage.statusPendingEmail")
-            : user.registration_status === "pending_review"
-              ? t("AdminPage.statusPendingReview")
-              : user.registration_status === "rejected"
-                ? t("AdminPage.statusRejected")
-                : user.is_active ? t("AdminPage.statusActive") : t("AdminPage.statusInactive")}
+        <span className={styles.rowBadges}>
+          <span className={`${styles.badge} ${styles[`badge_${user.role}`]}`}>
+            <MIcon name={role.icon} size={13} />
+            {role.label}
+          </span>
+          <span className={`${styles.statusBadge} ${user.is_active ? styles.statusActive : styles.statusInactive}`}>
+            {user.registration_status === "pending_email"
+              ? t("AdminPage.statusPendingEmail")
+              : user.registration_status === "pending_review"
+                ? t("AdminPage.statusPendingReview")
+                : user.registration_status === "rejected"
+                  ? t("AdminPage.statusRejected")
+                  : user.is_active ? t("AdminPage.statusActive") : t("AdminPage.statusInactive")}
+          </span>
         </span>
         <span className={styles.createdAt}>{t("AdminPage.createdOn", { date: formatDate(user.created_at) })}</span>
       </div>
@@ -473,6 +496,7 @@ export default function AdminPage() {
   const { t } = useTranslation("system");
   const { user: currentUser } = useAuth();
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const confirm = useConfirm();
   const [policySaving, setPolicySaving] = useState(false);
   /* 註冊設定對話框：開著時存的是開啟序號（0＝關），當 key 用——離場動畫還沒播完就再開，
@@ -692,7 +716,7 @@ export default function AdminPage() {
     userCache.invalidate();
     groupCache.invalidate();
     if (res.failed === 0) {
-      toast.success(t("AdminPage.batchDoneToast", { count: res.succeeded, label }));
+      trashedToast({ items: res.results.map((r) => ({ kind: "user", id: r.item.id })) });
     } else {
       const firstError = res.results.find((r) => !r.ok)?.error;
       toast.error(t("AdminPage.batchFailedKeptToast", { label, succeeded: res.succeeded, failed: res.failed })
@@ -758,7 +782,7 @@ export default function AdminPage() {
       await UsersService.delete(user.id);
       await userCache.remove(user.id);
       groupCache.invalidate();
-      toast.success(t("AdminPage.toastDeleted"));
+      trashedToast({ items: [{ kind: "user", id: user.id }], name: userDisplayName(user) });
     } catch (err) {
       toast.error(err?.message ?? t("AdminPage.toastDeleteFailed"));
     }

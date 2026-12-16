@@ -16,9 +16,9 @@ sections:
   - 服務狀態
 features:
   - 頁面分成「連線設定」「安裝服務」「HTTPS 憑證」「平台入口」「nginx」「WireGuard VPN」六個分頁；畫面太窄放不下時，排不下的分頁會收進「更多」，點開再選，選中的分頁一定排在外面。
-  - 「連線設定」：填 Host / IP、SSH Port 與 SSH 使用者後按「儲存設定」；按「測試連線」會用已儲存的設定實際 SSH 連一次，改了欄位要先儲存。
+  - 「連線設定」：填主機位址、SSH 連接埠與 SSH 使用者後按「儲存設定」；按「測試連線」會用已儲存的設定實際 SSH 連一次，改了欄位要先儲存。
   - 「連線設定」：按「重新產生 Keypair」產生平台專用的金鑰，再按「複製」把公鑰加到 Gateway 的 ~/.ssh/authorized_keys；Gateway 重灌或換機後 host key 變了，按「重設 Host Key」。
-  - 其他分頁要等 Host / IP 已儲存、Keypair 已產生才能用，否則顯示「尚未設定 Gateway 連線」（「安裝服務」分頁顯示「請先在「連線設定」填入 Gateway IP 並產生 SSH 金鑰」），按「前往連線設定」回去設定。
+  - 其他分頁要等主機位址已儲存、Keypair 已產生才能用，否則顯示「尚未設定 Gateway 連線」（「安裝服務」分頁顯示「請先在「連線設定」填入主機位址並產生 SSH 金鑰」），按「前往連線設定」回去設定。
   - 「安裝服務」：確認安裝參數後按「一鍵安裝」（nginx 或 WireGuard 已裝過時按鈕是「重新安裝」），確認後會在 Gateway 背景安裝 nginx、WireGuard 與監控 exporter、重寫 nginx.conf 並啟用 UFW，約需數分鐘、可以離開此頁；安裝中「安裝日誌」每 3 秒更新，安裝完成後會自動把網域與 Port 轉發規則同步回 Gateway。
   - 「安裝服務」：顯示安裝狀態（尚未安裝、安裝中、安裝完成、安裝失敗、安裝中斷）、nginx／WireGuard／UFW 是否已安裝、作業系統與上次安裝的起訖時間。SSH 帳號必須是 root 或能免密碼 sudo 才能安裝；安裝完成後可以按「同步規則到 Gateway」手動再同步一次規則；按「套用偵測值」把安裝參數換回平台依 Gateway 網卡與 IP 管理設定推出的預設值。
   - 「HTTPS 憑證」：系統不會自動簽發憑證，請自行簽好放到 Gateway 主機上，填「憑證路徑（fullchain）」與「私鑰路徑」後按「儲存並套用」，會先在 Gateway 上檢查通過才套用；換新憑證但路徑不變時按「重新套用」；兩個路徑都清空再儲存會改用自簽憑證。
@@ -35,19 +35,19 @@ elements:
   - id: gateway.ssh_connection
     role: list
     label: SSH 連線設定
-    help: 平台要透過 SSH 管理 Gateway VM 上的服務。填 Host / IP、SSH Port、SSH 使用者後按「儲存設定」。
+    help: 平台要透過 SSH 管理 Gateway VM 上的服務。填主機位址、SSH 連接埠、SSH 使用者後按「儲存設定」。
     section: 連線設定
   - id: gateway.host
     role: text
-    label: Host / IP
+    label: 主機位址
     help: Gateway VM 的 IP 或主機名稱，例：192.168.100.143。
     constraints:
       - 必填
     section: 連線設定
   - id: gateway.ssh_port
     role: number
-    label: SSH Port
-    help: Gateway 的 SSH Port，預設 22。
+    label: SSH 連接埠
+    help: Gateway 的 SSH 連接埠，預設 22。
     constraints:
       - 1–65535
     section: 連線設定

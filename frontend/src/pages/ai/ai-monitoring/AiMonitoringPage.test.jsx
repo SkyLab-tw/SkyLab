@@ -288,7 +288,7 @@ describe("AiMonitoringPage 窄版收欄", () => {
       "AiMonitoringPage.colTokensTotal", "AiMonitoringPage.colFailRate", "AiMonitoringPage.colAvgLatency",
     ]);
     expect(cells()[1]).toContain("AiMonitoringPage.deploymentCount");
-    expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+    expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
   });
 
   test("模型表在手機（約 400px）只剩模型與狀態，呼叫統計依欄位順序接在狀態底下", async () => {
@@ -303,7 +303,7 @@ describe("AiMonitoringPage 窄版收欄", () => {
     const order = ["colCallCount", "colTokensTotal 3.4K", "colFailRate 8.3%", "colAvgLatency 900ms"].map((key) => runtime.indexOf(`AiMonitoringPage.${key}`));
     expect(order.every((index) => index > -1)).toBe(true);
     expect(order).toEqual([...order].sort((a, b) => a - b));
-    expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+    expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
   });
 
   test("呼叫紀錄在 1440（約 960px）：Token 證據、輸出接在輸入底下，速度接在耗時底下，類型收進時間欄", async () => {
@@ -352,7 +352,7 @@ describe("AiMonitoringPage 窄版收欄", () => {
     const order = ["AiMonitoringPage.colInput", "AiMonitoringPage.colDuration 1.2s", "AiMonitoringPage.colFirstToken 350ms", "12.35 tok/s"].map((text) => status.indexOf(text));
     expect(order.every((index) => index > -1)).toBe(true);
     expect(order).toEqual([...order].sort((a, b) => a - b));
-    expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+    expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
   });
 
   test("使用者表在手機（約 400px）只剩使用者與呼叫次數，Tokens、延遲、失敗率接在呼叫次數底下", async () => {
@@ -376,5 +376,87 @@ describe("AiMonitoringPage 窄版收欄", () => {
     await openTab("users");
 
     expect(headers()).toHaveLength(5);
+  });
+
+  /* 手機（約 325px 的表格區；明細表包在卡片裡，再少約 34px）收到底仍放不下：一列一張卡片，
+     卡片只放認得出是哪一列＋狀態＋一項關鍵數字，其餘點卡片原地展開（三張表都沒有詳細頁） */
+  describe("手機（約 290px）改成卡片", () => {
+    const regularCells = () => [...host.querySelector("tbody tr").children].filter((cell) => !cell.hasAttribute("data-card-part"));
+    const detailLabels = () => [...host.querySelectorAll("[data-card-part='details'] dt")].map((dt) => dt.textContent);
+    const detailValues = () => [...host.querySelectorAll("[data-card-part='details'] dd")].map((dd) => dd.textContent);
+
+    test("模型卡片：模型＋呼叫次數、Runtime 徽章；部署狀態與其他統計點卡片展開", async () => {
+      setTableWidth(290);
+      await renderPage();
+      await flush();
+
+      expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+      const [model, runtime, ...rest] = regularCells();
+      expect(rest).toHaveLength(0);
+      expect(model.textContent).toContain("Qwen2.5-7B");
+      expect(model.textContent).toContain("AiMonitoringPage.colCallCount 12");
+      expect(model.textContent).not.toContain("AiMonitoringPage.colTokensTotal");
+      expect(runtime.textContent).toContain("AiMonitoringPage.modelStatus_online");
+      expect(runtime.textContent).not.toContain("AiMonitoringPage.deploymentCount");
+      expect(runtime.textContent).not.toContain("AiMonitoringPage.colCallCount");
+
+      /* 點徽章（不是按鈕）＝點卡片；模型名稱是看呼叫紀錄的按鈕，點它不展開 */
+      await act(async () => { runtime.click(); });
+      expect(detailLabels()).toEqual([
+        "AiMonitoringPage.colDeployments", "AiMonitoringPage.colTokensTotal",
+        "AiMonitoringPage.colFailRate", "AiMonitoringPage.colAvgLatency",
+      ]);
+      expect(detailValues()).toEqual(["AiMonitoringPage.deploymentCount", "3.4K", "8.3%", "900ms"]);
+    });
+
+    test("呼叫紀錄卡片：時間、Request ID、使用者、狀態；模型、類型、Token、耗時與速度點卡片展開", async () => {
+      setTableWidth(290);
+      await renderPage();
+      await flush();
+      await openTab("proxy");
+
+      expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+      const [time, status, ...rest] = regularCells();
+      expect(rest).toHaveLength(0);
+      expect(time.textContent).toContain("7443be10");
+      expect(time.textContent).toContain("王小明 · a@campus.edu.tw");
+      expect(time.textContent).not.toContain("Qwen/Qwen2.5-7B");
+      expect(time.textContent).not.toContain("chat_completion");
+      expect(status.textContent).not.toContain("AiMonitoringPage.colInput");
+      expect(status.textContent).not.toContain("AiMonitoringPage.colDuration");
+
+      await act(async () => { time.click(); });
+      expect(detailLabels()).toEqual([
+        "AiMonitoringPage.colModel", "AiMonitoringPage.colType", "AiMonitoringPage.colInput", "AiMonitoringPage.colOutput",
+        "AiMonitoringPage.colDuration", "AiMonitoringPage.colFirstToken", "AiMonitoringPage.colOutputRate",
+        "AiMonitoringPage.colUsageEvidence",
+      ]);
+      const values = detailValues();
+      expect(values[0]).toBe("Qwen/Qwen2.5-7B");
+      expect(values[1]).toContain("chat_completion");
+      /* 展開區裡每項各自一行：輸入底下不再接輸出與 Token 證據、耗時底下不再接速度 */
+      expect(values[2]).toBe("1.2K");
+      expect(values[3]).toBe("345");
+      expect(values[4]).toBe("1.2s");
+      expect(values[7]).toContain("success");
+    });
+
+    test("使用者卡片：使用者（姓名、Email）、右邊「呼叫次數 12」；Tokens、延遲、失敗率點卡片展開", async () => {
+      setTableWidth(290);
+      await renderPage();
+      await flush();
+      await openTab("users");
+
+      expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+      const [user, calls, ...rest] = regularCells();
+      expect(rest).toHaveLength(0);
+      expect(user.textContent).toContain("王小明");
+      expect(user.textContent).toContain("a@campus.edu.tw");
+      expect(calls.textContent).toBe("AiMonitoringPage.colCallCount 12");
+
+      await act(async () => { user.click(); });
+      expect(detailLabels()).toEqual(["AiMonitoringPage.colTokensTotal", "AiMonitoringPage.colAvgLatency", "AiMonitoringPage.colFailRate"]);
+      expect(detailValues()).toEqual(["1.5K", "800ms", "5%"]);
+    });
   });
 });

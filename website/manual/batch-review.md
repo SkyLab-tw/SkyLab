@@ -99,7 +99,7 @@ Administrators only. Teachers submit the batches from their class (see [Class Se
 | Failed | Provisioning failed | Listed under Approved; see the failed count |
 | Rejected | Rejected by an administrator | |
 | Cancelled | Withdrawn | Only under All |
-| Review Notes | Your note to the teacher | Optional |
+| Review Notes | Your note to the teacher | Optional, up to 500 characters; past 450 the current count appears next to the label |
 
 ## Limits and behaviour to know
 

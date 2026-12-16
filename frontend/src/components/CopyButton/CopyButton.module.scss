@@ -1,0 +1,32 @@
+/* 28px 圖示鈕、平常無底色（貼在訊息名稱列或程式碼角落，不搶內容）；hover 淡底。
+   打勾後轉成功色，hover 也維持，不閃回一般色 */
+.copy {
+  @include btn-base;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  color: var(--color-text-muted);
+  background: transparent;
+  transition: background $transition-base, color $transition-base, opacity $transition-base;
+
+  &:hover:not(:disabled) {
+    color: var(--color-text-primary);
+    background: var(--color-hover);
+  }
+}
+
+/* 深色程式碼區塊固定用 --color-code-*，不跟主題的一般文字色 */
+.onCode {
+  color: color-mix(in srgb, var(--color-code-text) 70%, transparent);
+
+  &:hover:not(:disabled) {
+    color: var(--color-code-text);
+    background: color-mix(in srgb, var(--color-code-text) 14%, transparent);
+  }
+}
+
+.done,
+.done:hover:not(:disabled) {
+  color: var(--color-success);
+}

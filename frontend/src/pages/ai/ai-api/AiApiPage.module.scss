@@ -98,11 +98,6 @@
   @include btn-icon-secondary;
 }
 
-.menuBtnActive {
-  background: var(--color-hover);
-  color: var(--color-text);
-}
-
 /* ── 表格（金鑰、申請紀錄共用）：table-wrap 玻璃卡、標準 th/td；列本身不能點，所以沒有 hover ── */
 .keysSection {
   @include flex-column;
@@ -248,6 +243,36 @@
 .tdActions {
   width: 1%;
   white-space: nowrap;
+}
+
+/* ── 卡片模式（手機：收到底仍放不下，useTableFit cards）──
+   版面在 table-base 的 table-cards；這裡只放這兩張表自己的部分 */
+
+/* 金鑰卡片整張可點開詳細視窗（列自帶 onClick 才疊，規範表格規則一） */
+.trClickable {
+  @include table-tr-clickable;
+}
+
+/* 名稱底下「金鑰前綴 · 到期日」一行：放不下時到期日整段換到下一行，不拆開 */
+/* 卡片名稱底下：金鑰前綴、到期日各一行 */
+.cardMeta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
+}
+
+.metaChunk {
+  white-space: nowrap;
+}
+
+.table[data-layout="cards"] {
+  /* 名稱不再限 220px：卡片整行都是名稱的 */
+  .rowName,
+  .keyDetailLink {
+    max-width: 100%;
+  }
 }
 
 /* 可用模型：名稱照原樣顯示（要整串貼進程式），複製鈕緊跟在名稱後面，不推到表格最右邊 */
@@ -636,6 +661,17 @@
   gap: $spacing-4;
 }
 
+/* 標題與右邊的控制項同一列（細項紀錄的狀態篩選）；放不下時控制項換到下一行 */
+.usagePanelHeaderRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-8 $spacing-16;
+  /* 沒有篩選時這一列只有標題：高度照樣留 36px，篩選出現、消失時底下的清單不跳 */
+  min-height: 36px;
+}
+
 .usagePanelTitle {
   font-size: $font-size-16;
   font-weight: $font-weight-700;
@@ -674,9 +710,40 @@
   font-size: $font-size-24;
   font-weight: $font-weight-700;
   color: var(--color-text-primary);
+  font-variant-numeric: tabular-nums;
 }
 
-/* ── 細項呼叫紀錄：容器變窄時依序收欄，收起的欄畫在主欄底下（表格規則四：先收欄、不轉卡片、不橫捲） ──
+/* 手機：三張卡片一張一列會佔掉半個螢幕，合成一張、三列「標籤在左、數字在右」 */
+@include respond-below(sm) {
+  .usageStatsGrid {
+    gap: 0;
+    border: 1px solid var(--color-border);
+    border-radius: $radius-12;
+    background: var(--color-surface);
+    overflow: hidden;
+  }
+
+  .usageStatCard {
+    flex-direction: row;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px $spacing-16;
+    border: 0;
+    border-radius: 0;
+    background: none;
+
+    & + & {
+      border-top: 1px solid var(--color-divider);
+    }
+  }
+
+  .usageStatValue {
+    font-size: $font-size-18;
+  }
+}
+
+/* ── 細項呼叫紀錄：容器變窄時依序收欄，收起的欄畫在主欄底下（表格規則四：先收欄、不橫捲；自己排的格線收到底也放得下，不用轉卡片） ──
    寬度看容器（卡片會被側欄、AI 助手擠窄），不看視窗。各階段的欄位最小寬加間距、內距剛好是下一個斷點：
    862 以上全部欄；以下輸出 Tokens 收進輸入；782 以下模型收進日期；628 以下 API Key 來源也收進日期；460 以下 Tokens 也收進日期。
    每一列各自是一個 grid：欄寬只能用固定值或 fr，不能用 auto（會依各列內容算出不同寬，上下列對不齊） */
@@ -814,11 +881,44 @@
   .usageRecordFoldKey { display: block; }
 }
 
+/* 最窄（手機）：不再是「日期欄＋狀態欄」兩欄——日期欄只剩 90～130px，日期時間、模型、金鑰全被截掉。
+   改成一筆一塊：第一行日期時間＋狀態徽章（放不下時徽章換到下一行，日期不截斷），
+   底下模型、金鑰、Tokens 各佔整行寬；展開箭頭固定在右上角。沒有欄可以對，表頭列不顯示 */
 @container usage-records (max-width: 459px) {
-  .usageRecordHeader,
+  .usageRecordHeader { display: none; }
+
   .usageRecordSummary {
-    grid-template-columns: minmax(0, 1fr) 72px 20px;
-    gap: 12px;
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px $spacing-8;
+    padding-right: 44px;
+  }
+
+  /* 主欄拆開：裡面的日期與各行直接排進上面的 flex */
+  .usageRecordMain { display: contents; }
+
+  .usageRecordMain > .usageRecordPrimary {
+    flex: 1 0 auto;
+    overflow: visible;
+  }
+
+  .usageRecordStatusCell {
+    flex: 0 0 auto;
+    order: 1;
+  }
+
+  .usageRecordMain > .usageRecordMeta,
+  .usageRecordMain > .usageRecordSub {
+    flex: 0 0 100%;
+    order: 2;
+  }
+
+  .usageRecordChevron {
+    position: absolute;
+    top: 13px;
+    right: $spacing-16;
   }
 
   .usageRecordColInput { display: none; }
@@ -870,10 +970,13 @@
   background: var(--color-surface);
 }
 
+/* 展開的明細：寬的時候四項並排，Request ID 是 36 個字的 UUID，給它兩份寬度（筆電上才不會折成兩行）。
+   容器窄於 628px（手機、開著 AI 助手）改成一項一列「欄名在左、值在右」，
+   跟全站卡片展開區同一個排法；四欄硬擠的話每欄不到 50px，UUID 會被折成一字一行 */
 .usageRecordDetails {
   margin: 0;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr));
   gap: $spacing-16 $spacing-24;
 
   > div {
@@ -904,6 +1007,19 @@
   line-height: 1.5;
 }
 
+@container usage-records (max-width: 627px) {
+  .usageRecordDetails {
+    grid-template-columns: fit-content(40%) minmax(0, 1fr);
+    align-items: baseline;
+    gap: 6px $spacing-16;
+
+    /* 每一項的欄名與值直接排進兩欄格線 */
+    > div {
+      display: contents;
+    }
+  }
+}
+
 .usageRecordError {
   display: flex;
   align-items: flex-start;
@@ -918,7 +1034,13 @@
 }
 
 /* 按模型統計：白底細框的小表，第一列是欄位標題 */
+/* 按模型統計：欄寬看這張表自己的寬度（卡片會被側欄、AI 助手擠窄），不看視窗。
+   600px 以下數字欄縮窄，把寬度留給模型名稱；492px 以下模型名稱放不下一欄（gemma4-26b-a4b-it 約 130px），
+   改成一個模型兩行：名稱整行、底下「202 次 · 輸入 380.0K · 輸出 101.7K」 */
+$breakdown-sep: 1.45em;
+
 .usageBreakdownList {
+  container: usage-breakdown / inline-size;
   border: 1px solid var(--color-border);
   border-radius: $radius-8;
   overflow: hidden;
@@ -936,16 +1058,74 @@
   border-bottom: 1px solid var(--color-divider);
 
   &:last-child { border-bottom: none; }
+}
 
-  span:not(:first-child) {
-    text-align: right;
-    font-variant-numeric: tabular-nums;
+/* 數字欄靠右、等寬數字 */
+.usageBreakdownHead > span:not(:first-child),
+.usageBreakdownStats > span {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 三個數字平常各佔一欄：這層不佔格子 */
+.usageBreakdownStats {
+  display: contents;
+}
+
+/* 兩行排法才出現的「輸入」「輸出」字樣 */
+.usageBreakdownLabel {
+  display: none;
+}
+
+@container usage-breakdown (max-width: 600px) {
+  .usageBreakdownRow {
+    grid-template-columns: minmax(0, 1fr) repeat(3, 92px);
+  }
+}
+
+@container usage-breakdown (max-width: 492px) {
+  .usageBreakdownRow {
+    display: block;
+    padding: 10px $spacing-16;
   }
 
-  @media (max-width: $breakpoint-sm) {
-    grid-template-columns: minmax(0, 1fr) repeat(3, 72px);
-    gap: $spacing-8;
+  /* 表頭列也帶 .usageBreakdownRow：寫在上面那條之後才蓋得過它的 display */
+  .usageBreakdownHead { display: none; }
+
+  /* 疊一層 .usageBreakdownRow：壓過後面 .usageBreakdownKey 的單行截斷 */
+  .usageBreakdownRow .usageBreakdownKey {
+    display: block;
+    color: var(--color-text-primary);
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
+
+  /* 一段一個 span、分隔點由樣式畫：折行時整段換行，行首的點被裁掉，不會掛著一個「·」 */
+  .usageBreakdownStats {
+    display: flex;
+    flex-wrap: wrap;
+    margin-top: 2px;
+    margin-left: -$breakdown-sep;
+    clip-path: inset(0 0 0 $breakdown-sep);
+    font-size: $font-size-12;
+    color: var(--color-text-muted);
+
+    > span {
+      padding-left: $breakdown-sep;
+      text-align: left;
+      white-space: nowrap;
+
+      &::before {
+        content: "·";
+        display: inline-block;
+        width: $breakdown-sep;
+        margin-left: -$breakdown-sep;
+        text-align: center;
+      }
+    }
+  }
+
+  .usageBreakdownLabel { display: inline; }
 }
 
 .usageBreakdownHead {

@@ -21,6 +21,11 @@ export const FLOW_ANCHORS = {
     0: '[data-guide="resource-card"]',
     1: '[data-guide="firewall-create"]',
   },
+  /* 最後一步「用 SSH 工具連線」在自己的電腦上做，沒有頁面也沒有錨點 */
+  connect_remote: {
+    0: '[data-guide="resource-desktop-download"]',
+    1: '[data-guide="resource-open-detail"]',
+  },
   /* 建立班級是分步精靈，一次只顯示一步：錨點只有走到那一步才在畫面上 */
   open_class: {
     0: '[data-guide="class-setup-basic"]',

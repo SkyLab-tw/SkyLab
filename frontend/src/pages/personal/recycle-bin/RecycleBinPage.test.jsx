@@ -76,14 +76,16 @@ const rows = () => [...host.querySelectorAll("tbody tr")];
 const rowFor = (name) => rows().find((row) => row.textContent.includes(name));
 const buttonIn = (scope, text) => [...scope.querySelectorAll("button")].find((button) => button.textContent === text);
 const batchButton = (text) => [...host.querySelectorAll('[role="region"] button')].find((button) => button.textContent.includes(text));
-const sourceSelect = () => host.querySelector("select");
+/* 來源篩選是 SegmentedControl：每段＝來源名稱＋數量徽章（happy-dom 沒有版面，不會收成下拉） */
+const sourceFilter = () => host.querySelector('[role="group"][aria-label="RecycleBinPage.sourceLabel"]');
+const sourceLabelKey = (value) => (value === "all" ? "RecycleBinPage.sourceAll" : `RecycleBinPage.kind.${value}`);
+const segmentText = (button) => [...button.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent).join("");
+const sourceSegments = () => [...sourceFilter().querySelectorAll("button")]
+  .map((button) => ({ label: segmentText(button), count: button.querySelector("span")?.textContent, pressed: button.getAttribute("aria-pressed") }));
 
 async function chooseSource(value) {
-  const select = sourceSelect();
-  await act(async () => {
-    select.value = value;
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-  });
+  const button = [...sourceFilter().querySelectorAll("button")].find((segment) => segmentText(segment) === sourceLabelKey(value));
+  await act(async () => { button.click(); });
   await act(settle);
 }
 
@@ -105,16 +107,20 @@ afterEach(() => {
 });
 
 describe("RecycleBinPage", () => {
-  test("lists each item with its detail line, a colored source badge and the days left", async () => {
+  test("lists each item with its detail line, a neutral source badge and the days left", async () => {
     await renderPage();
 
     expect(rows()).toHaveLength(3);
     const machine = rowFor("web-lab-01");
     expect(machine.textContent).toContain("VMID 132");
     const badge = [...machine.querySelectorAll("span")].find((span) => span.textContent === "RecycleBinPage.kind.resource");
-    expect(badge.className).toMatch(/tone_machine/);
+    /* 來源是分類不是狀態：每種來源都是同一個中性灰 */
+    expect(badge.className).toMatch(/muted/);
     const templateBadge = [...rowFor("ubuntu-24").querySelectorAll("span")].find((span) => span.textContent === "RecycleBinPage.kind.template");
-    expect(templateBadge.className).toMatch(/tone_template/);
+    expect(templateBadge.className).toBe(badge.className);
+    /* 操作欄一律靠右（樣式規範「表格」）：表頭與按鈕都標 data-align="end" */
+    expect(host.querySelector("thead th:last-child").getAttribute("data-align")).toBe("end");
+    expect(machine.querySelector("td:last-child").getAttribute("data-align")).toBe("end");
 
     /* 剩 2 天半算 2 天（只算完整的天數），3 天以內用警示色；不到一天另外寫 */
     const machineLeft = [...machine.querySelectorAll("span")].find((span) => span.textContent.startsWith("RecycleBinPage.daysLeft"));
@@ -148,8 +154,12 @@ describe("RecycleBinPage", () => {
   test("the source filter lists All plus the sources present, in the fixed order, and narrows the list", async () => {
     await renderPage();
 
-    const options = [...sourceSelect().options].map((option) => option.value);
-    expect(options).toEqual(["all", "resource", "template", "user_group"]);
+    expect(sourceSegments()).toEqual([
+      { label: "RecycleBinPage.sourceAll", count: "3", pressed: "true" },
+      { label: "RecycleBinPage.kind.resource", count: "1", pressed: "false" },
+      { label: "RecycleBinPage.kind.template", count: "1", pressed: "false" },
+      { label: "RecycleBinPage.kind.user_group", count: "1", pressed: "false" },
+    ]);
 
     await chooseSource("template");
     expect(rows()).toHaveLength(1);
@@ -268,13 +278,16 @@ describe("RecycleBinPage", () => {
     expect(mocks.list).toHaveBeenCalledTimes(2);
   });
 
-  test("an empty bin says how long deleted items are kept, using the server's retention", async () => {
+  test("the header says how long deleted items are kept (server's retention); an empty bin only says it is empty", async () => {
     mocks.list.mockResolvedValue(bin([], { retention_days: 14 }));
     await renderPage();
 
     expect(host.querySelector("table")).toBeNull();
+    expect(host.textContent).toContain('RecycleBinPage.subtitle {"days":14}');
     expect(host.textContent).toContain("RecycleBinPage.emptyTitle");
-    expect(host.textContent).toContain('RecycleBinPage.emptyDescription {"days":14}');
+    /* 空的時候沒有東西可篩：不出現來源篩選與搜尋 */
+    expect(host.querySelector("select")).toBeNull();
+    expect(host.querySelector("input[aria-label^='RecycleBinPage.search']")).toBeNull();
   });
 
   test("a failed first load shows a retry and toasts once", async () => {
@@ -284,5 +297,60 @@ describe("RecycleBinPage", () => {
     expect(host.textContent).toContain("Error.retry");
     expect(mocks.toast.error).toHaveBeenCalledTimes(1);
     expect(mocks.toast.error).toHaveBeenCalledWith("gateway down");
+  });
+
+  test("search matches name and detail; admins can also search by who deleted it", async () => {
+    mocks.list.mockResolvedValue(bin([
+      entry("resource", "132", "web-lab-01", { detail: "VMID 132", by: { name: "王小明", email: "wang@campus.edu.tw" } }),
+      entry("template", "t-1", "ubuntu-24", { by: { name: "陳美玲", email: "chen@campus.edu.tw" } }),
+    ], { can_see_all: true }));
+    await renderPage();
+    const search = host.querySelector("input[aria-label^='RecycleBinPage.search']");
+    expect(search.placeholder).toBe("RecycleBinPage.searchPlaceholderAdmin");
+
+    const type = async (value) => {
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        setter.call(search, value);
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(settle);
+    };
+    await type("132");
+    expect(rows().map((row) => row.textContent.includes("web-lab-01"))).toEqual([true]);
+    await type("chen@");
+    expect(rows().map((row) => row.textContent.includes("ubuntu-24"))).toEqual([true]);
+    await type("沒有這個");
+    expect(rows()).toHaveLength(0);
+    expect(host.textContent).toContain("RecycleBinPage.noMatch");
+    await act(async () => { buttonIn(host, "search_offEmptyState.clearFilters").click(); });
+    await act(settle);
+    expect(rows()).toHaveLength(2);
+    expect(search.value).toBe("");
+  });
+
+  test("the source filter only appears when there are at least two sources", async () => {
+    mocks.list.mockResolvedValue(bin([
+      entry("resource", "132", "web-lab-01"),
+      entry("resource", "133", "web-lab-02"),
+    ]));
+    await renderPage();
+    expect(sourceFilter()).toBeNull();
+    expect(host.querySelector("input[aria-label^='RecycleBinPage.search']").placeholder).toBe("RecycleBinPage.searchPlaceholder");
+  });
+
+  test("long bins are paged 50 at a time; select-all only takes the page on screen", async () => {
+    mocks.list.mockResolvedValue(bin(
+      Array.from({ length: 120 }, (_, index) => entry("resource", String(7000 + index), `lab-vm-${index}`)),
+      { can_see_all: true },
+    ));
+    await renderPage();
+    expect(rows()).toHaveLength(50);
+    expect(host.textContent).toContain('RecycleBinPage.paginationInfo {"count":120}');
+
+    const selectAll = host.querySelector('thead [role="checkbox"], thead input[type="checkbox"]');
+    await act(async () => { selectAll.click(); });
+    await act(settle);
+    expect(host.textContent).toContain('RecycleBinPage.selectedCount {"count":50}');
   });
 });

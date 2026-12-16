@@ -87,7 +87,9 @@ function ColTitle({ i18nKey }) {
    現在給 190（fixed layout 下表格比欄寬合計寬時，多的寬度依比例分給各欄）。
    全部欄 970px：1440（約 1003px）不用收，1366 筆電（約 929px）收掉耗時（880px），
    1100 寬視窗（約 678px）收到上次執行（670px），1440 開著 AI 助手（約 567px）收到上次成功（560px），
-   手機（448px）連最近錯誤都收（370px），一律不用橫捲 */
+   手機（448px）連最近錯誤都收（370px），一律不用橫捲。
+   手機（約 325～380px）放不下就改成卡片：任務名稱＋狀態徽章、一行「迴圈 · 上次執行」，有問題的任務多一行紅字最近錯誤；
+   上次成功、連續失敗、耗時、最近錯誤全文點卡片展開（TASK_CARD_DETAILS） */
 const TASK_FIT_COLUMNS = Object.freeze([
   { id: "task", width: 240 },
   { id: "status", width: 130 },
@@ -97,6 +99,11 @@ const TASK_FIT_COLUMNS = Object.freeze([
   { id: "last_duration_ms", width: 90, fold: 1 },
   { id: "last_error", width: 190, fold: 5 },
 ]);
+
+const TASK_CARD_DETAILS = Object.freeze(["last_success_at", "consecutive_failures", "last_duration_ms", "last_error"]);
+
+/* 這幾種狀態卡片上直接帶出最近錯誤（同頁首「有問題的任務」的定義） */
+const PROBLEM_STATUSES = new Set(["failing", "stale", "warning"]);
 
 /* 收起的欄在狀態底下的一行小字；欄名一律寫（光看「3 分鐘前」「120 ms」看不出是什麼） */
 function FoldedLine({ label, title, className, children }) {
@@ -112,22 +119,36 @@ function durationText(ms) {
   return ms != null ? `${Math.round(ms)} ms` : "—";
 }
 
-function TaskNameCell({ task }) {
+/* 卡片：迴圈後面接上次執行（看得出任務還有沒有在跑）；有問題的任務多一行最近錯誤，最多兩行，全文在展開區 */
+function TaskNameCell({ task, now }) {
   const { t } = useTranslation("system");
+  const fit = useTableFitContext();
+  const loop = t(`SystemHealth.loop.${task.loop}`, { defaultValue: task.loop });
   return (
     <>
       <span className={styles.healthTaskName} title={task.task}>{task.task}</span>
-      <span className={styles.healthTaskLoop}>
-        {t(`SystemHealth.loop.${task.loop}`, { defaultValue: task.loop })}
-      </span>
+      {fit.cards ? (
+        <>
+          <span className={styles.healthTaskLoop}>
+            {loop} · {t("SystemHealth.colLastRun")} <Ago ts={task.last_run_at} now={now} t={t} />
+          </span>
+          {PROBLEM_STATUSES.has(task.status) && task.last_error && (
+            <span className={styles.healthCardError}>{task.last_error}</span>
+          )}
+        </>
+      ) : (
+        <span className={styles.healthTaskLoop}>{loop}</span>
+      )}
     </>
   );
 }
 
-/* 窄版收欄時狀態欄多畫（依欄位順序）：上次執行、上次成功、連續失敗（0 次不寫）、耗時、最近錯誤（紅字一行，全文在 title） */
+/* 窄版收欄時狀態欄多畫（依欄位順序）：上次執行、上次成功、連續失敗（0 次不寫）、耗時、最近錯誤（紅字一行，全文在 title）；
+   卡片只畫徽章 */
 function TaskStatusCell({ task, now }) {
   const { t } = useTranslation("system");
   const fit = useTableFitContext();
+  if (fit.cards) return <StatusBadge status={task.status} t={t} />;
   return (
     <>
       <StatusBadge status={task.status} t={t} />
@@ -161,14 +182,14 @@ function TaskAgoCell({ ts, now }) {
   return <Ago ts={ts} now={now} t={t} />;
 }
 
-/* 只收起上次執行時，它接在上次成功底下 */
+/* 只收起上次執行時，它接在上次成功底下（卡片的上次執行已經寫在任務名稱底下） */
 function TaskLastSuccessCell({ task, now }) {
   const { t } = useTranslation("system");
   const fit = useTableFitContext();
   return (
     <>
       <Ago ts={task.last_success_at} now={now} t={t} />
-      {fit.isFolded("last_run_at") && (
+      {fit.isFolded("last_run_at") && !fit.cards && (
         <FoldedLine label={t("SystemHealth.colLastRun")}><Ago ts={task.last_run_at} now={now} t={t} /></FoldedLine>
       )}
     </>
@@ -182,7 +203,7 @@ const columnHelper = createColumnHelper();
 const taskColumns = columnHelper.columns([
   columnHelper.accessor("task", {
     header: () => <ColTitle i18nKey="SystemHealth.colTask" />,
-    cell: ({ row }) => <TaskNameCell task={row.original} />,
+    cell: ({ row, rowState }) => <TaskNameCell task={row.original} now={rowState.now} />,
     meta: { thClassName: styles.th, tdClassName: styles.td },
   }),
   columnHelper.accessor("status", {
@@ -212,8 +233,9 @@ const taskColumns = columnHelper.columns([
   }),
   columnHelper.accessor("last_error", {
     header: () => <ColTitle i18nKey="SystemHealth.colLastError" />,
-    cell: ({ row }) => (row.original.last_error ? (
-      <span className={styles.healthError} title={row.original.last_error}>
+    /* 卡片展開區（cardDetail）寫全文、可換行：手機沒有滑過看 title 這回事 */
+    cell: ({ row, cardDetail }) => (row.original.last_error ? (
+      <span className={cardDetail ? styles.healthErrorFull : styles.healthError} title={row.original.last_error}>
         {row.original.last_error}
       </span>
     ) : (
@@ -345,6 +367,7 @@ export default function SystemHealthCard() {
               table={table}
               className={styles.table}
               fit={fit}
+              cardDetails={TASK_CARD_DETAILS}
               renderRow={(row) => (
                 <tr key={row.id} className={styles.tr}>
                   <DataTableCells row={row} rowState={{ now }} />

@@ -99,3 +99,21 @@ test("換成較長的標籤（換語言）後重新判斷", async () => {
   await render({ steps: STEPS.map((step) => ({ ...step, label: `${step.label} (long)` })) });
   expect(track().hasAttribute("data-compact")).toBe(true);
 });
+
+test("精簡時只剩圓點的步驟帶 title 說出名稱；目前步驟與恢復完整標籤後不帶", async () => {
+  available = 560;
+  await render({ activeKey: "students" });
+  const titleOf = (label) => track().querySelector(`button[data-step-label="${label}"]`).getAttribute("title");
+  expect(titleOf("Class & Schedule")).toBe("Class & Schedule");
+  expect(titleOf("Confirm")).toBe("Confirm");
+  expect(titleOf("Student List")).toBeNull();
+
+  /* 換到下一步：新的目前步驟拿掉 title，剛離開的那一步補上 */
+  await render({ activeKey: "environment" });
+  expect(titleOf("Teaching Environment")).toBeNull();
+  expect(titleOf("Student List")).toBe("Student List");
+
+  available = 1000;
+  await act(async () => resize());
+  expect(track().querySelectorAll("button[title]")).toHaveLength(0);
+});

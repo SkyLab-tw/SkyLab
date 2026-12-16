@@ -19,7 +19,8 @@ const PAGE_CONTEXTS = [
 ];
 
 const DEFAULT_CONTEXT = {
-  titleKey: "AiFloatingChat.pageDefaultTitle",
+  /* 沒有專屬設定的頁面不給頁名：「正在查看」那行改靠畫面定義的標題，查不到就不顯示 */
+  titleKey: null,
   suggestionKeys: ["AiFloatingChat.pageDefaultSuggestion1", "AiFloatingChat.pageDefaultSuggestion2", "AiFloatingChat.pageDefaultSuggestion3"],
 };
 

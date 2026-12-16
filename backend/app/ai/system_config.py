@@ -63,7 +63,7 @@ class AssistantConfig(BaseModel):
     預設；只有開／關的模型把 low／medium／high 都當成「開」。
     """
 
-    thinking: Literal["none", "low", "medium", "high"] = "medium"
+    thinking: Literal["none", "low", "medium", "high"] = "none"
     # 一次回答最多呼叫幾次模型（含讀說明的那幾輪）
     max_rounds: int = Field(default=4, ge=2, le=6)
     timeout: int = Field(default=60, ge=1, le=300)

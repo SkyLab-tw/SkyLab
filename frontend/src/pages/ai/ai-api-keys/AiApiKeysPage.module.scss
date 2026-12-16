@@ -254,6 +254,24 @@
   @include text-truncate;
 }
 
+/* 卡片展開區的申請用途、擁有者：整段換行，長網址也不撐出卡片 */
+.cellWrap {
+  font-size: $font-size-14;
+  overflow-wrap: anywhere;
+}
+
+/* ── 卡片模式（手機：收到底仍放不下，useTableFit cards）──
+   版面在 table-base 的 table-cards；名稱底下「擁有者 · 活動」一行：活動不拆行，擁有者（可能是長 Email）可斷行 */
+.cardMeta {
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.metaChunk {
+  white-space: nowrap;
+}
+
 /* 窄版收起的欄（useTableFit）：時間改畫在活動或狀態徽章底下。
    「欄名 日期」放不下時在空白處換行，不從日期中間折 */
 .foldedLine {

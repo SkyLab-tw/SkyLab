@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import styles from "./TemplatesPage.module.scss";
 import MIcon from "../../../components/MIcon";
@@ -10,6 +10,7 @@ import { useGpuOptionsQuery } from "../../../queries/gpu";
 import { useTemplateQuery } from "../../../queries/templates";
 import { useToast } from "../../../hooks/useToast";
 import { useLoadError } from "../../../hooks/useQueryLoadState";
+import { focusInvalidField } from "../../../utils/focusField";
 
 const CORE_MIN = 1;
 const MEMORY_MIN = 512;
@@ -47,8 +48,9 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
   const [password, setPassword] = useState("");
   const [start, setStart] = useState(true);
   const [busy, setBusy] = useState(false);
-  /* 送出時密碼不合規則：把沒滿足的項目標紅，改了密碼就收起來 */
+  /* 送出時密碼不合規則：欄位與沒滿足的項目標紅、游標移回密碼欄，改了密碼就收起來 */
   const [passwordFlagged, setPasswordFlagged] = useState(false);
+  const passwordRef = useRef(null);
 
   const needsGpu = Boolean(template?.requires_gpu) && template?.resource_type === "qemu";
   /* 範本沒有 cloud-init 時平台設不了密碼，克隆機沿用範本內的帳密 */
@@ -104,13 +106,18 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
   const countOutOfRange = count !== "" && String(clampedCount) !== String(count).trim();
 
   const handleSubmit = async () => {
-    if (allowPassword && password && isWindows && windowsPasswordIssues(password).length > 0) {
+    /* 對話框內容會捲動，密碼欄可能不在畫面裡：聚焦會把它捲進來，標出來的項目才看得到 */
+    const flagPassword = (message) => {
       setPasswordFlagged(true);
-      toast.error(t("TemplateCloneDialog.passwordWindowsInvalid"));
+      focusInvalidField(passwordRef.current);
+      toast.error(message);
+    };
+    if (allowPassword && password && isWindows && windowsPasswordIssues(password).length > 0) {
+      flagPassword(t("TemplateCloneDialog.passwordWindowsInvalid"));
       return;
     }
     if (allowPassword && password && password.length < 8) {
-      toast.error(t("TemplateCloneDialog.passwordTooShort"));
+      flagPassword(t("TemplateCloneDialog.passwordTooShort"));
       return;
     }
     if (needsGpu && !gpuMappingId) {
@@ -266,9 +273,10 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
       </div>
 
       {allowPassword ? (
-        <div className={styles.field}>
+        <div className={`${styles.field} ${passwordFlagged ? styles.fieldInvalid : ""}`}>
           <label htmlFor="clone-password">{t("TemplateCloneDialog.passwordLabel")}</label>
           <input
+            ref={passwordRef}
             id="clone-password"
             type="password"
             maxLength={64}

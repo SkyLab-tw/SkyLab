@@ -9,6 +9,8 @@
   right: $spacing-16;
   max-height: calc(100% - #{$spacing-16 * 2});
   width: 320px;
+  /* 畫布比面板窄時（手機）跟著縮，不凸出畫布左緣被裁掉；同連線內容面板 */
+  max-width: calc(100% - #{$spacing-16 * 2});
   @include glass-surface($shadow: var(--shadow-sm));
   border-radius: $radius-16;
   @include flex-column;

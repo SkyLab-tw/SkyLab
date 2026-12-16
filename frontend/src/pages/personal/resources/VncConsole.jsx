@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AuthStorage } from "../../../services/auth";
 import { useAuth } from "../../../contexts/AuthContext";
@@ -6,7 +6,8 @@ import { useToast } from "../../../hooks/useToast";
 import { releaseModifiers, textToKeystrokes, typeKeystrokes } from "../../../utils/vncTypeText";
 import { recordMachineUse } from "../../../services/recentMachines";
 import { ResourcesService } from "../../../services/resources";
-import MIcon from "../../../components/MIcon";
+import ConsoleHeader from "../../../components/Console/ConsoleHeader";
+import ConsoleOverlay from "../../../components/Console/ConsoleOverlay";
 import NoVncScreen from "../../../components/NoVncScreen/NoVncScreen";
 import { useClassroomTakeover } from "../../../components/Classroom/ClassroomStudentLayer";
 import useConsoleKeyboard, { isKeyboardLockSupported } from "../../../hooks/useConsoleKeyboard";
@@ -54,8 +55,14 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
   const vncRef      = useRef(null);
   const surfaceRef  = useRef(null);
   const mountedRef  = useRef(true);
-  const ownTitleId  = useId();
   const [connected, setConnected]       = useState(false);
+  /* 畫面斷掉的原因：null 沒斷；"failed" 還沒連上就斷（連不上）；"lost" 連上之後才斷 */
+  const [dropped, setDropped]           = useState(null);
+  const everConnectedRef = useRef(false);
+  /* 每按一次「重新連線」加一：重新拿一次連線資訊（票證只能用一次） */
+  const [attempt, setAttempt]           = useState(0);
+  /* 每拿到一次新的連線資訊加一：畫面照這個重建，網址剛好一樣也會重新連線；不能跟著 attempt 換，那時新票證還沒到 */
+  const [screenKey, setScreenKey]       = useState(0);
   const [wsUrl, setWsUrl]               = useState("");
   const [vncTicket, setVncTicket]       = useState("");
   const [error, setError]               = useState("");
@@ -236,6 +243,8 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
     let cancelled = false;
 
     setConnected(false);
+    setDropped(null);
+    everConnectedRef.current = false;
     setWsUrl("");
     setVncTicket("");
     setError("");
@@ -262,6 +271,7 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
         setError("");
         setVncTicket(ticket);
         setWsUrl(url);
+        setScreenKey((n) => n + 1);
       })
       .catch((e) => {
         if (cancelled) return;
@@ -273,75 +283,89 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
       cancelled = true;
       window.clearTimeout(timeoutId);
     };
-  }, [resource?.vmid]);
+  }, [resource?.vmid, attempt]);
 
   function toggleFullscreen() {
     if (!document.fullscreenElement) frameRef?.current?.requestFullscreen?.();
     else document.exitFullscreen?.();
   }
 
-  /* 工具列按鈕用滑鼠按時不搶走遠端畫面的鍵盤焦點：按完直接繼續打字，不必再點畫面 */
-  function keepScreenFocus(event) {
-    event.preventDefault();
-  }
+  const status = error || dropped === "failed" ? "error"
+    : dropped === "lost" ? "disconnected"
+      : connected ? "connected" : "connecting";
+
+  const actions = [
+    connected && {
+      key: "cad",
+      icon: "keyboard",
+      label: "Ctrl+Alt+Del",
+      title: "Ctrl+Alt+Del",
+      showLabel: true,
+      collapsible: true,
+      onClick: () => {
+        vncRef.current?.sendCtrlAltDel?.();
+        vncRef.current?.focus?.();
+      },
+    },
+    canPaste && {
+      key: "paste",
+      icon: typing ? "stop_circle" : "content_paste",
+      label: typing
+        ? t("VncDialog.pasteTyping", { percent: Math.floor((typing.sent / typing.total) * 100) })
+        : t("VncDialog.pasteText"),
+      title: typing ? t("VncDialog.pasteStop") : t("VncDialog.pasteTextHint"),
+      showLabel: true,
+      collapsible: true,
+      testId: "vnc-paste-text",
+      onClick: handlePasteButton,
+    },
+    {
+      key: "fullscreen",
+      icon: isFullscreen ? "fullscreen_exit" : "fullscreen",
+      label: t(isFullscreen ? "VncDialog.exitFullscreen" : "VncDialog.fullscreen"),
+      title: isFullscreen ? undefined : t(isKeyboardLockSupported() ? "VncDialog.fullscreenKeyboardHint" : "VncDialog.fullscreen"),
+      onClick: toggleFullscreen,
+    },
+  ].filter(Boolean);
+
+  const reconnect = { label: t("VncDialog.reconnect"), onClick: () => setAttempt((n) => n + 1) };
 
   return (
     <>
-      <div className={styles.header}>
-        <span className={styles.headerIcon}><MIcon name="desktop_windows" size={18} /></span>
-        <span className={styles.headerTitleGroup}>
-          <span id={titleId ?? ownTitleId} className={styles.headerTitle}>{t("VncDialog.titlePrefix", { name: resource.name })}</span>
-          <span className={`${styles.statusDot} ${connected ? styles.dot_connected : styles.dot_connecting}`} />
-          <span className={styles.statusText}>{connected ? t("VncDialog.statusConnected") : t("VncDialog.statusConnecting")}</span>
-        </span>
-        {connected && (
-          <button type="button" className={styles.headerBtn} title="Ctrl+Alt+Del" onMouseDown={keepScreenFocus} onClick={() => vncRef.current?.sendCtrlAltDel?.()}>
-            <MIcon name="keyboard" size={16} />
-            <span style={{ fontSize: 11 }}>Ctrl+Alt+Del</span>
-          </button>
-        )}
-        {canPaste && (
-          <button
-            type="button"
-            className={styles.headerBtn}
-            data-testid="vnc-paste-text"
-            title={typing ? t("VncDialog.pasteStop") : t("VncDialog.pasteTextHint")}
-            onMouseDown={keepScreenFocus}
-            onClick={handlePasteButton}
-          >
-            <MIcon name={typing ? "stop_circle" : "content_paste"} size={16} />
-            <span style={{ fontSize: 11 }}>
-              {typing
-                ? t("VncDialog.pasteTyping", { percent: Math.floor((typing.sent / typing.total) * 100) })
-                : t("VncDialog.pasteText")}
-            </span>
-          </button>
-        )}
-        <button type="button" className={styles.headerBtn} title={isFullscreen ? t("VncDialog.exitFullscreen") : t(isKeyboardLockSupported() ? "VncDialog.fullscreenKeyboardHint" : "VncDialog.fullscreen")} onMouseDown={keepScreenFocus} onClick={toggleFullscreen}>
-          <MIcon name={isFullscreen ? "fullscreen_exit" : "fullscreen"} size={16} />
-        </button>
-        {onClose && (
-          <button type="button" className={styles.closeBtn} onClick={onClose} aria-label={t("Modal.close", { ns: "common" })}>
-            <MIcon name="close" size={18} />
-          </button>
-        )}
-      </div>
+      <ConsoleHeader
+        icon="desktop_windows"
+        kind={t("VncDialog.kind")}
+        title={resource.name}
+        titleId={titleId}
+        status={status}
+        statusLabel={t(STATUS_LABEL[status])}
+        actions={actions}
+        keepFocus
+        onClose={onClose}
+      />
 
-      {error && (
-        <div className={styles.statusBanner}>
-          <MIcon name="error_outline" size={16} />{error}
-        </div>
-      )}
-
-      {!error && !wsUrl && (
-        <div className={styles.statusBanner}>
-          <MIcon name="hourglass_empty" size={16} spin />{t("VncDialog.fetchingInfo")}
-        </div>
-      )}
-
-      {wsUrl && (
-        <div className={styles.vncWrap}>
-          {takeover.open && <TakeoverOverlay closing={takeover.closing} />}
+      <div className={styles.vncWrap}>
+        {status === "connecting" && (
+          <ConsoleOverlay
+            icon="desktop_windows"
+            title={t("VncDialog.connecting")}
+            description={t("VncDialog.connectingDesc", { name: resource.name })}
+          />
+        )}
+        {status === "error" && (
+          <ConsoleOverlay
+            icon="error_outline"
+            tone="error"
+            title={t("VncDialog.connectFailedTitle")}
+            description={error || t("VncDialog.connectFailed")}
+            action={reconnect}
+          />
+        )}
+        {status === "disconnected" && (
+          <ConsoleOverlay icon="link_off" tone="muted" title={t("VncDialog.disconnectedTitle")} description={t("VncDialog.connectionLost")} action={reconnect} />
+        )}
+        {takeover.open && <TakeoverOverlay closing={takeover.closing} />}
+        {wsUrl && (
           <div ref={surfaceRef} className={styles.vncSurface}>
             <textarea
               ref={pasteCatcherRef}
@@ -353,6 +377,7 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
               onBlur={() => window.clearTimeout(pasteCatchTimerRef.current)}
             />
             <NoVncScreen
+              key={screenKey}
               ref={vncRef}
               url={wsUrl}
               password={vncTicket}
@@ -360,17 +385,29 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
               /* 對話框常開在游標底下，連上就主動給焦點；之後點畫面拿焦點，游標離開不收回 */
               onConnect={() => {
                 if (!mountedRef.current) return;
+                everConnectedRef.current = true;
                 setConnected(true);
                 recordMachineUse(user?.id, resource.vmid);
                 vncRef.current?.focus?.();
               }}
-              onDisconnect={() => mountedRef.current && setConnected(false)}
+              onDisconnect={() => {
+                if (!mountedRef.current) return;
+                setConnected(false);
+                setDropped(everConnectedRef.current ? "lost" : "failed");
+              }}
               scaleViewport
-              background="#1e1e1e"
+              background="var(--color-code-bg)"
             />
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </>
   );
 }
+
+const STATUS_LABEL = {
+  connecting:   "VncDialog.statusConnecting",
+  connected:    "VncDialog.statusConnected",
+  disconnected: "VncDialog.statusDisconnected",
+  error:        "VncDialog.statusError",
+};

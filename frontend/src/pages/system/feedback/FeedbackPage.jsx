@@ -8,6 +8,7 @@ import LoadingState from "../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../components/EmptyState/EmptyState";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useLoadFailureMessage, useQueryView } from "../../../hooks/useQueryLoadState";
 import { useFeedbackCacheUpdater, useFeedbackListQuery } from "../../../queries/feedback";
 import { FEEDBACK_CATEGORIES, FeedbackService, feedbackCategoryMeta } from "../../../services/feedback";
@@ -17,6 +18,13 @@ import FeedbackAttachments from "./FeedbackAttachments";
 
 const PAGE_SIZE = 20;
 const EMPTY = Object.freeze([]);
+/* 刪除提示裡的名稱：回饋沒有標題，取內容開頭（跟資源回收桶清單上的名稱一樣，最多 60 字） */
+const FEEDBACK_NAME_CHARS = 60;
+
+function feedbackName(content) {
+  const text = String(content ?? "").split(/\s+/).filter(Boolean).join(" ");
+  return text.length <= FEEDBACK_NAME_CHARS ? text : `${text.slice(0, FEEDBACK_NAME_CHARS)}…`;
+}
 
 /** 狀態篩選：預設只看待處理，處理完的收進「已處理」 */
 const STATUS_OPTIONS = [
@@ -115,6 +123,7 @@ function FeedbackItem({ item, busy, onToggleStatus, onDelete }) {
 export default function FeedbackPage() {
   const { t } = useTranslation("system");
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const confirm = useConfirm();
   const cache = useFeedbackCacheUpdater();
   const [status, setStatus] = useState("open");
@@ -191,7 +200,7 @@ export default function FeedbackPage() {
     setBusyId(item.id);
     try {
       await FeedbackService.remove(item.id);
-      toast.success(t("FeedbackPage.toastDeleted"));
+      trashedToast({ items: [{ kind: "feedback", id: item.id }], name: feedbackName(item.content) });
       await cache.invalidate();
     } catch (err) {
       toast.error(err?.message ?? t("FeedbackPage.toastDeleteFailed"));

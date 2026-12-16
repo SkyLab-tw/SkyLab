@@ -1,0 +1,70 @@
+/* 上限輸入欄（LimitField）：標籤、數字欄、「無限制」勾選、選填說明，一律走表單 mixin（36px 欄位） */
+.field {
+  @include form-field;
+
+  /* 標籤是 <label for>，補上 form-field 給 span 標籤的間距 */
+  > label:first-child {
+    margin-bottom: 3px;
+  }
+}
+
+/* 數字欄＋右側單位：單位疊在欄位裡、不佔版面，填了數字才出現 */
+.control {
+  position: relative;
+  display: block;
+
+  input {
+    @include form-control;
+
+    &:disabled {
+      color: var(--color-text-muted);
+      background: var(--color-hover);
+      cursor: not-allowed;
+    }
+  }
+
+  /* 留給單位的空間；Chrome 的數字增減鈕會排在這段內距左邊，不會蓋到單位 */
+  .hasUnit {
+    padding-right: 56px;
+  }
+}
+
+.unit {
+  position: absolute;
+  top: 50%;
+  right: $form-control-padding-x;
+  transform: translateY(-50%);
+  color: var(--color-text-muted);
+  font-size: $font-size-14;
+  font-weight: $font-weight-400;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/* 「無限制」勾選：同 PVE 對話框的勾選列（16px 勾選框、14px 文字），不撐滿整欄 */
+.unlimitedToggle {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: $spacing-8;
+  color: var(--color-text-primary);
+  font-size: $font-size-14;
+  font-weight: $font-weight-400;
+  cursor: pointer;
+  user-select: none;
+
+  input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--color-primary);
+    cursor: pointer;
+  }
+}
+
+.hint {
+  font-style: normal;
+  font-size: $font-size-12;
+  font-weight: $font-weight-400;
+  color: var(--color-text-muted);
+}

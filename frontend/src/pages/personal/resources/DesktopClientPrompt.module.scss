@@ -7,13 +7,16 @@
   display: inline-flex;
 }
 
-/* 不加遮罩的提示卡：跟動作選單同一套玻璃浮層，箭頭對準下載鈕中心 */
+/* 不加遮罩的提示卡：跟動作選單同一套玻璃浮層，箭頭對準下載鈕中心。
+   寬度（--prompt-width）、水平位置（--prompt-left，相對錨點左緣）與箭頭位置（--prompt-arrow，相對卡片左緣）
+   都由元件量好帶進來：卡片一律留在視窗內、兩側各留 16px */
 .card {
   @include popover-glass;
   position: absolute;
   top: calc(100% + 12px);
+  left: var(--prompt-left, 0px);
   z-index: 150;
-  width: min(340px, calc(100vw - 32px));
+  width: var(--prompt-width, min(340px, calc(100vw - 32px)));
   padding: $spacing-16;
   border-radius: $radius-12;
   color: var(--color-text-primary);
@@ -26,6 +29,7 @@
     content: "";
     position: absolute;
     top: -6px;
+    left: calc(var(--prompt-arrow, 20px) - 6px);
     width: 10px;
     height: 10px;
     border-top: 1px solid var(--color-surface-glass-border);
@@ -33,16 +37,6 @@
     background: inherit;
     transform: rotate(45deg);
   }
-}
-
-.alignEnd {
-  right: 0;
-  &::before { right: calc(var(--prompt-arrow) - 6px); }
-}
-
-.alignStart {
-  left: 0;
-  &::before { left: calc(var(--prompt-arrow) - 6px); }
 }
 
 .head {
@@ -95,8 +89,12 @@
   line-height: 1.6;
 }
 
+/* 兩顆放得下同一行就並排（中文、卡片 340px 時剛好）；放不下（視窗窄，或英文、日文字比較長）就換行：
+   wrap-reverse 讓主要的下載鈕在上、「不再提醒」在下，各佔一整行。
+   按鈕字可以折行，再窄也不會擠出卡片 */
 .actions {
   display: flex;
+  flex-wrap: wrap-reverse;
   justify-content: flex-end;
   align-items: center;
   gap: $spacing-8;
@@ -110,6 +108,15 @@
 .download {
   @include btn-primary;
   text-decoration: none;
+}
+
+/* 寫在 @include 之後才蓋得過按鈕基底的 white-space: nowrap */
+.later,
+.download {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  text-align: center;
 }
 
 @keyframes promptIn {

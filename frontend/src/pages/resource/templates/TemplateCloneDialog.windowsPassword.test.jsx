@@ -94,6 +94,9 @@ describe("TemplateCloneDialog：Windows 範本的自訂密碼", () => {
     expect(mocks.clone).not.toHaveBeenCalled();
     expect(mocks.toast.error).toHaveBeenCalledWith("TemplateCloneDialog.passwordWindowsInvalid");
     expect(passwordInput().getAttribute("aria-invalid")).toBe("true");
+    /* 對話框會捲動：游標移回密碼欄（聚焦會把它捲進畫面），欄位外框標紅 */
+    expect(document.activeElement).toBe(passwordInput());
+    expect(passwordInput().closest('[class*="fieldInvalid"]')).not.toBeNull();
 
     /* 改了密碼就收起紅字；合規則的密碼照常送出 */
     await typePassword("Lab#2026ok");

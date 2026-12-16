@@ -105,9 +105,11 @@
 }
 
 /* ── Toolbar（在 Panel 內） ── */
-/* 工具列外框 36px（跟右上的搜尋框、下拉同高，兩邊才對得齊）：內距 3＋按鈕 28＋框 1，同 SegmentedControl 的算法 */
+/* 工具列外框 36px（跟右上的搜尋框、下拉同高，兩邊才對得齊）：內距 3＋按鈕 28＋框 1，同 SegmentedControl 的算法。
+   畫布放不下一行時按鈕換到下一行（文字都保留，不縮成只剩圖示） */
 .toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: $spacing-4;
   min-height: 36px;
@@ -148,13 +150,20 @@
   @include flex-column;
   align-items: flex-start;
   gap: 6px;
+  /* 寬度照內容（一行排完的寬度），最寬到畫布寬扣掉面板左邊 15px 的外距與右邊 6px。
+     要寫 max-content：面板是絕對定位，預設可用寬度是畫布寬扣掉左右各 15px，
+     1440 寬開著 AI 助手（畫布約 567px）時中文工具列 544px 會差 7px 被折成兩行；
+     右邊少留一點、維持一行 */
+  width: max-content;
+  max-width: calc(100cqw - 21px);
 }
 
 /* 篩選列的面板：預設在畫布右上。右上被規則面板佔住（.filterPanelBelow），
    或畫布太窄、會跟左上工具列撞在一起時，改排到工具列下方。
    選擇器疊三個 class 壓過 react-flow 的 .react-flow__panel.right（載入順序不保證） */
+/* 工具列折成幾行就讓幾行：--firewall-toolbar-h 是量到的工具列高度（FirewallPage.jsx），一行時是 36px */
 @mixin filter-panel-below {
-  top: 48px;
+  top: calc(var(--firewall-toolbar-h, 36px) + 12px);
   right: auto;
   left: 0;
 }
@@ -170,11 +179,30 @@
 }
 
 /* ── 篩選列：搜尋名稱／IP、群組下拉、只看有規則 ── */
-/* 搜尋框與群組下拉各自成框、並排，兩者都是 36px（跟按鈕、表單欄位同高） */
+/* 搜尋框與群組下拉各自成框、並排，兩者都是 36px（跟按鈕、表單欄位同高）。
+   畫布放不下兩個並排時群組下拉換到下一行；最寬到畫布寬扣掉面板左右各 15px 的外距 */
 .filterBar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: $spacing-8;
+  max-width: calc(100cqw - 30px);
+}
+
+/* 窄版（門檻同 FirewallPage.jsx 的 NARROW_CANVAS）：篩選列撐滿畫布寬，搜尋框跟著畫布縮放；
+   工具列左右一樣留 15px，右緣跟搜尋框對齊 */
+@container firewall-canvas (max-width: 520px) {
+  .toolbarStack {
+    max-width: calc(100cqw - 30px);
+  }
+
+  .filterBar {
+    width: calc(100cqw - 30px);
+  }
+
+  .filterSearch {
+    flex: 1 1 200px;
+  }
 }
 
 /* 搜尋框：外框在容器上（min-height 36），輸入框本身 34px */
@@ -189,9 +217,13 @@
   background: var(--color-surface);
   color: var(--color-text-muted);
   transition: border-color $transition-base, box-shadow $transition-base;
+  min-width: 0;
 
+  /* 平常 180px；搜尋框被拉寬或擠窄時輸入框跟著伸縮，不寫死寬度 */
   input {
+    flex: 1 1 180px;
     width: 180px;
+    min-width: 0;
     height: 34px;
     border: 0;
     outline: none;
@@ -213,7 +245,7 @@
 .filterSelect {
   @include form-control;
   width: auto;
-  max-width: 200px;
+  max-width: min(200px, 100%);
   background: var(--color-surface);
   cursor: pointer;
 }
@@ -230,6 +262,10 @@
   backdrop-filter: blur(4px);
   color: var(--color-text-secondary);
   font-size: $font-size-12;
+  /* 機器名稱很長或畫布很窄時折行，不凸出畫布 */
+  flex-wrap: wrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 
   button {
     padding: 0;
@@ -348,11 +384,34 @@
   pointer-events: none;
 }
 
-/* ── 圖例 + 操作提示（畫布左下） ── */
+/* ── 圖例 + 操作提示（畫布左下） ──
+   這一疊由上到下：窄版手動打開的小地圖、狀態提示、圖例、操作提示。
+   左邊讓出縮放控制（面板的 margin-left 60px），右邊留 15px；
+   小地圖在右下角時（桌機，.flowWrap[data-minimap="corner"]）再讓出小地圖的 202px＋外距 15px＋間距 12px，
+   提示放不下就折行，不鑽到小地圖底下 */
 .bottomStack {
   @include flex-column;
   align-items: flex-start;
   gap: 6px;
+  max-width: calc(100cqw - 75px);
+}
+
+.flowWrap[data-minimap="corner"] .bottomStack {
+  max-width: calc(100cqw - 289px);
+}
+
+/* 窄版手動打開的小地圖：不放右下角（會蓋住圖例），排在這一疊的最上面。
+   疊兩次 class 壓過 react-flow 的 .react-flow__panel 定位（載入順序不保證） */
+.miniMapInline.miniMapInline:global(.react-flow__panel) {
+  position: static;
+  margin: 0;
+  max-width: 100%;
+
+  svg {
+    display: block;
+    max-width: 100%;
+    height: auto;
+  }
 }
 
 /* 畫布角落的輕薄浮層：blur(4px) 沿用 Dialog 遮罩的標準濾鏡值（非玻璃卡，不吃 glass-surface） */
@@ -404,6 +463,47 @@
   border-radius: $radius-8;
   padding: 5px $spacing-16;
   backdrop-filter: blur(4px);
+}
+
+/* 窄版的操作提示是一顆按鈕：收合時一行、寫不下的截掉；點一下展開全文，再點收起 */
+.hintToggle {
+  display: flex;
+  align-items: center;
+  gap: $spacing-4;
+  max-width: 100%;
+  padding-right: $spacing-8;
+  text-align: left;
+  line-height: 1.5;
+  cursor: pointer;
+
+  .hintText {
+    flex: 1 1 auto;
+    min-width: 0;
+    @include text-truncate;
+  }
+
+  > :last-child {
+    flex-shrink: 0;
+    transition: transform $transition-base;
+  }
+
+  &.hintOpen {
+    align-items: flex-start;
+
+    .hintText {
+      overflow: visible;
+      white-space: normal;
+    }
+
+    > :last-child {
+      transform: rotate(180deg);
+    }
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+  }
 }
 
 /* ── Handle（節點連接點） ──

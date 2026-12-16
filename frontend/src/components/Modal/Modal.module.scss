@@ -98,6 +98,13 @@
   .actions { border-top: 0; }
 }
 
+/* 不畫分隔線又有說明文字時，說明是標題的補充：貼著標題（約 8px），不再隔著標題列下內距＋內容區上內距（原本 45px，
+   比說明到底下表單的 16px 還遠，看起來像屬於表單）。標題列下內距留 4px，關閉鈕不會碰到說明 */
+.noDividers:has(> .body > .description:first-child) {
+  .header { padding-bottom: 4px; }
+  .body { padding-top: 0; }
+}
+
 .closeBtn {
   @include btn-dialog-close;
   flex-shrink: 0;

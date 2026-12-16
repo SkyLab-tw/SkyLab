@@ -11,7 +11,7 @@ import useTableFit, { fitColumns } from "../../hooks/useTableFit";
 
 /*
  * 表格窄版收欄（樣式規範「表格」規則四）：表格區不夠寬時依 fold 順序收起次要欄位，
- * 收到底仍放不下才標 data-overflow（table-base 會固定首尾欄、橫捲）。
+ * 收到底仍放不下就改成卡片（data-layout="cards"），全站不橫捲；沒有詳情頁的表點卡片原地展開（cardDetails）。
  */
 
 const FIT_COLUMNS = Object.freeze([
@@ -53,8 +53,11 @@ function HandWrittenRow() {
   );
 }
 
-function FitTable() {
-  const fit = useTableFit(FIT_COLUMNS);
+/* 名稱欄吸收多出來的寬度（grow）：其他欄固定 */
+const GROW_FIT_COLUMNS = Object.freeze(FIT_COLUMNS.map((column) => (column.id === "name" ? { ...column, grow: true } : column)));
+
+function FitTable({ fitColumns = FIT_COLUMNS }) {
+  const fit = useTableFit(fitColumns);
   const table = useTable({ features: baseFeatures, columns, data: ITEMS, getRowId: (item) => item.id });
   return (
     <div ref={fit.ref} data-wrap>
@@ -108,44 +111,59 @@ const handCells = () => [...host.querySelectorAll("tr[data-hand] td")].map((td) 
 
 describe("fitColumns", () => {
   test("folds columns in fold order only until the rest fits", () => {
-    expect(fitColumns(FIT_COLUMNS, 800)).toMatchObject({ minWidth: 700, overflow: null });
+    expect(fitColumns(FIT_COLUMNS, 800)).toMatchObject({ minWidth: 700, cards: false });
     expect([...fitColumns(FIT_COLUMNS, 800).folded]).toEqual([]);
 
     const narrow = fitColumns(FIT_COLUMNS, 650);
     expect([...narrow.folded]).toEqual(["node"]);
-    expect(narrow).toMatchObject({ minWidth: 600, overflow: null });
+    expect(narrow).toMatchObject({ minWidth: 600, cards: false });
 
     const narrower = fitColumns(FIT_COLUMNS, 500);
     expect([...narrower.folded]).toEqual(["node", "ip"]);
-    expect(narrower).toMatchObject({ minWidth: 450, overflow: null });
+    expect(narrower).toMatchObject({ minWidth: 450, cards: false });
   });
 
-  test("still too narrow after every fold: scroll with the first column pinned; the last one too only when the middle keeps room to scroll", () => {
-    /* 名稱 200＋操作 100 一起固定後中間只剩 100px：只固定第一欄 */
+  test("still too narrow after every fold: cards instead of scrolling (no min-width)", () => {
     const tight = fitColumns(FIT_COLUMNS, 400);
     expect([...tight.folded]).toEqual(["node", "ip"]);
-    expect(tight).toMatchObject({ minWidth: 450, overflow: "start" });
-
-    /* 中間欄很寬、首尾欄窄：固定兩欄後還留 180px 可捲，首尾都固定 */
-    const wideMiddle = [{ id: "a", width: 100 }, { id: "b", width: 300 }, { id: "c", width: 100 }];
-    expect(fitColumns(wideMiddle, 380)).toMatchObject({ minWidth: 500, overflow: "both" });
+    expect(tight).toMatchObject({ minWidth: 0, cards: true });
   });
 
-  test("a leading checkbox column (pinNext) pins the next visible column with it", () => {
-    const withSelect = [{ id: "select", width: 40, pinNext: true }, { id: "name", width: 200 }, { id: "status", width: 150 }, { id: "actions", width: 100 }];
-    /* 放得下：不橫捲，但仍算出固定兩欄與第二欄的位移，給收到底時用 */
-    expect(fitColumns(withSelect, 600)).toMatchObject({ overflow: null, pinLead: 2, pinOffset: 40 });
-    /* 勾選＋名稱 240、操作 100，中間只剩 60px：只固定前兩欄 */
-    expect(fitColumns(withSelect, 400)).toMatchObject({ overflow: "start", pinLead: 2, pinOffset: 40 });
-    /* 沒有 pinNext 時照舊只固定第一欄 */
-    expect(fitColumns(FIT_COLUMNS, 400)).toMatchObject({ pinLead: 1, pinOffset: 0 });
+  test("cardFold columns stay in the table and fold only in cards", () => {
+    /* 監控頁 VM 名稱這類：表格模式照樣顯示，卡片模式才收（內容已畫進主欄） */
+    const withCardFold = [{ id: "vmid", width: 80 }, { id: "name", width: 170, cardFold: true }, { id: "metric", width: 100 }];
+    expect([...fitColumns(withCardFold, 400).folded]).toEqual([]);
+    expect(fitColumns(withCardFold, 300)).toMatchObject({ cards: true });
+    expect([...fitColumns(withCardFold, 300).folded]).toEqual(["name"]);
   });
 
-  test("no width measured yet (not mounted, tests): nothing folds", () => {
-    expect(fitColumns(FIT_COLUMNS, 0)).toMatchObject({ minWidth: 700, overflow: null });
+  test("no width measured yet (not mounted, tests): nothing folds, never cards", () => {
+    expect(fitColumns(FIT_COLUMNS, 0)).toMatchObject({ minWidth: 700, cards: false });
     expect([...fitColumns(FIT_COLUMNS, 0).folded]).toEqual([]);
   });
 });
+
+const SELECT_FIT_COLUMNS = Object.freeze([{ id: "select", width: 40, select: true }, ...FIT_COLUMNS]);
+
+const selectColumns = columnHelper.columns([
+  columnHelper.display({ id: "select", header: "", cell: () => <input type="checkbox" aria-label="pick" /> }),
+  ...columns,
+]);
+
+function CardsTable({ cardDetails = null, onRowClick }) {
+  const fit = useTableFit(SELECT_FIT_COLUMNS);
+  const table = useTable({ features: baseFeatures, columns: selectColumns, data: ITEMS, getRowId: (item) => item.id });
+  return (
+    <div ref={fit.ref} data-wrap>
+      <DataTable
+        table={table}
+        fit={fit}
+        cardDetails={cardDetails}
+        renderRow={(row) => <tr key={row.id} data-row onClick={onRowClick}><DataTableCells row={row} /></tr>}
+      />
+    </div>
+  );
+}
 
 describe("DataTable fit", () => {
   test("wide enough: every column, colgroup from the fit widths, min-width is the total", async () => {
@@ -156,8 +174,20 @@ describe("DataTable fit", () => {
     expect(colWidths()).toEqual(["200px", "100px", "150px", "150px", "100px"]);
     const table = host.querySelector("table");
     expect(table.style.minWidth).toBe("700px");
-    expect(table.hasAttribute("data-overflow")).toBe(false);
+    expect(table.hasAttribute("data-layout")).toBe(false);
     expect(handCells()).toEqual(["group", "pve-02", "ok", "2/3", ""]);
+  });
+
+  test("grow: that column's <col> has no width so it takes the extra space; its width still counts for min-width and folding", async () => {
+    wrapWidth = 900;
+    await act(async () => { root.render(<FitTable fitColumns={GROW_FIT_COLUMNS} />); });
+    expect(colWidths()).toEqual(["", "100px", "150px", "150px", "100px"]);
+    expect(host.querySelector("table").style.minWidth).toBe("700px");
+
+    wrapWidth = 500;
+    await act(async () => { resizeCallbacks.forEach((callback) => callback()); });
+    expect(colWidths()).toEqual(["", "150px", "100px"]);
+    expect(host.querySelector("table").style.minWidth).toBe("450px");
   });
 
   test("narrow: folded columns drop out of header, colgroup, data rows and hand-written rows; the main cell shows the folded value", async () => {
@@ -172,7 +202,7 @@ describe("DataTable fit", () => {
     expect(handCells()).toEqual(["group", "ok", ""]);
   });
 
-  test("follows the container when it is resized; marks data-overflow once even the folded table does not fit", async () => {
+  test("follows the container when it is resized; turns into cards once even the folded table does not fit", async () => {
     wrapWidth = 900;
     await act(async () => { root.render(<FitTable />); });
     expect(headers()).toHaveLength(5);
@@ -183,9 +213,74 @@ describe("DataTable fit", () => {
 
     wrapWidth = 400;
     await act(async () => { resizeCallbacks.forEach((callback) => callback()); });
-    expect(headers()).toEqual(["Name", "Status", ""]);
     const table = host.querySelector("table");
-    expect(table.getAttribute("data-overflow")).toBe("start");
+    expect(table.getAttribute("data-layout")).toBe("cards");
     expect(table.getAttribute("data-folded")).toBe("node ip");
+    expect(table.style.minWidth).toBe("");
+    expect(host.querySelector("colgroup")).toBeNull();
+
+    wrapWidth = 500;
+    await act(async () => { resizeCallbacks.forEach((callback) => callback()); });
+    expect(table.hasAttribute("data-layout")).toBe(false);
+    expect(colWidths()).toEqual(["200px", "150px", "100px"]);
+  });
+
+  test("cards: the checkbox cell is marked as the select part; no cardDetails means no toggle or details", async () => {
+    wrapWidth = 400;
+    await act(async () => { root.render(<CardsTable />); });
+    const cells = [...host.querySelectorAll("tr[data-row] td")];
+    expect(cells.map((td) => td.getAttribute("data-card-part"))).toEqual(["select", null, null, null]);
+    expect(cells.map((td) => td.textContent)).toEqual(["", "web · pve-01", "running", "open"]);
+    expect(host.querySelector("[data-card-part='toggle']")).toBeNull();
+  });
+
+  test("cardDetails: a toggle and a details part per card; clicking the card (not its buttons) opens the listed columns", async () => {
+    wrapWidth = 400;
+    let rowClicks = 0;
+    await act(async () => { root.render(<CardsTable cardDetails={["ip", "node"]} onRowClick={() => { rowClicks += 1; }} />); });
+    const toggle = host.querySelector("[data-card-part='toggle'] button");
+    const details = host.querySelector("[data-card-part='details']");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.getAttribute("aria-controls")).toBe(details.id);
+    /* 沒展開過不畫明細 */
+    expect(details.querySelector("dl")).toBeNull();
+
+    /* 點卡片上的按鈕、勾選框：不開合 */
+    const openButton = [...host.querySelectorAll("tr[data-row] button")].find((button) => button.textContent === "open");
+    await act(async () => { openButton.click(); });
+    await act(async () => { host.querySelector("tr[data-row] input[type='checkbox']").click(); });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    /* 點卡片空白處（名稱）：展開，依 cardDetails 的順序列出「表頭：值」；列自己的 onClick 照樣收得到 */
+    await act(async () => { host.querySelectorAll("tr[data-row] td")[1].click(); });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect([...details.querySelectorAll("dt")].map((dt) => dt.textContent)).toEqual(["IP", "Node"]);
+    expect([...details.querySelectorAll("dd")].map((dd) => dd.textContent)).toEqual(["10.0.0.1", "pve-01"]);
+    expect(rowClicks).toBe(3);
+
+    /* 點展開區不收合（裡面的字要能選取）；按開合鈕收合，內容留著給收合動畫 */
+    await act(async () => { details.querySelector("dd").click(); });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => { toggle.click(); });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(details.querySelector("dl")).not.toBeNull();
+  });
+
+  test("cardDetails items that are not columns: their own label and render; empty values are skipped", async () => {
+    wrapWidth = 400;
+    const note = { id: "note", label: "Note", render: ({ row }) => `${row.original.name} server` };
+    const empty = { id: "empty", label: "Empty", render: () => null };
+    await act(async () => { root.render(<CardsTable cardDetails={["ip", note, empty]} />); });
+    await act(async () => { host.querySelector("[data-card-part='toggle'] button").click(); });
+    const details = host.querySelector("[data-card-part='details']");
+    expect([...details.querySelectorAll("dt")].map((dt) => dt.textContent)).toEqual(["IP", "Note"]);
+    expect([...details.querySelectorAll("dd")].map((dd) => dd.textContent)).toEqual(["10.0.0.1", "web server"]);
+  });
+
+  test("cardDetails only applies to cards: a table that fits has no toggle or details", async () => {
+    wrapWidth = 900;
+    await act(async () => { root.render(<CardsTable cardDetails={["ip"]} />); });
+    expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
+    expect(host.querySelector("[data-card-part='toggle'], [data-card-part='details']")).toBeNull();
   });
 });

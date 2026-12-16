@@ -85,15 +85,14 @@
   margin: 12px $spacing-16 0;
 }
 
-.contextBar {
+/* 助手看得到哪一頁：一行小字（跟「已掌握 1/4」同級），不加底色 */
+.contextLine {
   min-width: 0;
-  padding: 8px 11px;
   display: flex;
   align-items: center;
-  gap: $spacing-8;
-  border-radius: $radius-pill;
-  background: color-mix(in srgb, var(--color-primary) 7%, var(--color-surface));
-  color: var(--color-text-secondary);
+  gap: 6px;
+  margin: 0;
+  color: var(--color-text-muted);
   font-size: $font-size-12;
 
   > span { @include text-truncate; }
@@ -225,85 +224,7 @@
   line-height: 1.65;
 }
 
-/* 模型回的是 markdown，這裡把它排成正常的段落、清單與程式碼 */
-.markdown {
-  white-space: normal;
-
-  > :first-child { margin-top: 0; }
-  > :last-child { margin-bottom: 0; }
-
-  p { margin: 0 0 $spacing-8; }
-
-  ul, ol {
-    margin: 0 0 $spacing-8;
-    padding-left: 1.35em;
-  }
-
-  li { margin-bottom: 4px; }
-
-  h1, h2, h3, h4 {
-    margin: 14px 0 $spacing-8;
-    font-size: $font-size-14;
-    font-weight: $font-weight-700;
-    color: var(--color-text-primary);
-  }
-
-  strong { font-weight: $font-weight-700; }
-
-  code {
-    padding: 1px 5px;
-    border-radius: 4px;
-    background: var(--color-hover);
-    font-family: $font-family-mono;
-    font-size: $font-size-12;
-  }
-
-  pre {
-    margin: 0 0 $spacing-8;
-    padding: 10px 12px;
-    overflow-x: auto;
-    border-radius: $radius-8;
-    border: 1px solid var(--color-border);
-    background: var(--color-surface);
-
-    code {
-      padding: 0;
-      background: none;
-    }
-  }
-
-  a {
-    color: var(--color-primary);
-    text-decoration: underline;
-  }
-
-  table {
-    width: 100%;
-    margin-bottom: $spacing-8;
-    border-collapse: collapse;
-    font-size: $font-size-12;
-
-    th, td {
-      padding: 5px 8px;
-      border: 1px solid var(--color-border);
-      text-align: left;
-    }
-  }
-
-  /* 引用：白底細框的內容區塊，不用左側色條 */
-  blockquote {
-    margin: 0 0 $spacing-8;
-    padding: $spacing-8 12px;
-    border: 1px solid var(--color-border);
-    border-radius: $radius-8;
-    background: var(--color-surface);
-    color: var(--color-text-secondary);
-
-    > :last-child { margin-bottom: 0; }
-  }
-}
-
-/* 相關頁面：可點的卡片（標題＋原因＋箭頭）。hover 只換淡底，不改框色 */
+/* 相關頁面 */
 .actionList {
   display: flex;
   flex-direction: column;
@@ -311,12 +232,15 @@
   margin-top: 12px;
 }
 
-.actionMain {
+/* 回覆裡可點的卡片：相關頁面、流程步驟共用同一款。
+   （序號）＋標題與一行說明，右邊的圖示說點了會怎樣。
+   hover 只換淡底、不改框色；停用跟按鈕一樣 .5＋not-allowed */
+.actionCard {
+  width: 100%;
   min-width: 0;
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   padding: 10px 12px;
   border: 1px solid var(--color-border);
   border-radius: $radius-12;
@@ -327,12 +251,34 @@
   cursor: pointer;
   transition: background $transition-base;
 
-  &:hover { background: var(--color-hover); }
+  &:hover:not(:disabled) { background: var(--color-hover); }
   &:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
 
-  span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-  strong { font-size: $font-size-14; }
-  small { color: var(--color-text-muted); font-size: $font-size-12; }
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+}
+
+.actionCardText {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+
+  strong { font-size: $font-size-14; line-height: 1.45; }
+
+  small {
+    color: var(--color-text-muted);
+    font-size: $font-size-12;
+    line-height: 1.5;
+  }
+}
+
+.actionCardGo {
+  flex: none;
+  color: var(--color-text-secondary);
 }
 
 /* 「在畫面上指給我看」：把助手說的那個地方用聚光燈亮出來 */
@@ -462,8 +408,8 @@
   color: var(--color-text-secondary);
 }
 
-/* 流程卡：標題＋依序的步驟。不標「做到哪一步」——換到某一頁不代表那一步做完了；
-   每一步前面是序號，步驟就在目前這一頁時序號換主色 */
+/* 流程卡：標題＋依序的步驟（卡片樣式同 .actionCard）。不標「做到哪一步」——換到某一頁
+   不代表那一步做完了；每一步前面是序號，步驟就在目前這一頁時序號換主色 */
 .flowCard {
   margin-top: 14px;
 }
@@ -491,46 +437,26 @@
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: $spacing-8;
   margin: 10px 0 0;
   padding: 0;
 
-  button {
-    width: 100%;
-    display: flex;
-    align-items: flex-start;
-    gap: 11px;
-    padding: 13px 14px;
-    border: 1px solid var(--color-border);
-    border-radius: $radius-12;
-    background: var(--color-surface);
-    color: var(--color-text-primary);
-    font: inherit;
-    text-align: left;
-    cursor: pointer;
-    transition: background $transition-base;
-
-    /* 可點的卡片：hover 只換淡底，不改框色 */
-    &:hover { background: var(--color-hover); }
-    &:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
-
-    &:disabled { cursor: default; opacity: 0.6; }
-
-    /* 文字欄（標題＋說明）；序號那個 span 有自己的 class，不吃這組排版 */
-    > span:not(.stepIndex) { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-    strong { font-size: $font-size-14; line-height: 1.45; }
-    small {
-      color: var(--color-text-muted);
-      font-size: $font-size-12;
-      line-height: 1.7;
-    }
-
-    /* 這一步就在目前這一頁：序號換主色，不改框也不加色條 */
-    &[aria-current="location"] .stepIndex {
-      background: color-mix(in srgb, var(--color-primary) 14%, var(--color-surface));
-      color: var(--color-primary-on-surface);
-    }
+  /* 這一步就在目前這一頁：序號換主色，不改框也不加色條 */
+  [aria-current="location"] .stepIndex {
+    background: color-mix(in srgb, var(--color-primary) 14%, var(--color-surface));
+    color: var(--color-primary-on-surface);
   }
+}
+
+/* 沒有頁面可去的步驟（在自己電腦上做的事）：不是按鈕，所以不給卡片的框與底、沒有箭頭；
+   內距含 1px 透明框跟 .actionCard 一樣，序號與文字跟上面的步驟對齊 */
+.infoStep {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  color: var(--color-text-primary);
 }
 
 /* 回覆中的章魚（跟浮動按鈕同尺寸 60×48）：上方留空間給飄出來的 0 和 1 */

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -257,6 +259,73 @@ async def test_show_pages_does_not_repeat_the_same_destination() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("lang", "title", "reason_start", "child_reason"),
+    [
+        ("en", "My Resources", "Use machines that are already set up", 'Open "Resource Detail" from "My Resources".'),
+        ("ja", "マイリソース", "作成済みのマシンを使うとき", "「マイリソース」から「リソース詳細」を開きます。"),
+    ],
+)
+async def test_page_buttons_speak_the_interface_language(
+    lang: str, title: str, reason_start: str, child_reason: str
+) -> None:
+    """按鈕的名稱與說明照介面語言顯示；去哪一頁、帶什麼狀態不變。"""
+    toolbox = _toolbox(lang=lang)
+    outcome = await toolbox.run("show_pages", {"page_ids": ["my-resources", "request-form"]})
+    first, form = toolbox.pages
+    assert (first.title, first.path) == (title, "/my-resources")
+    assert first.reason.startswith(reason_start)
+    assert (form.path, form.state) == ("/my-requests", {"create": True})
+    # 回給模型的按鈕名稱跟畫面上一樣，回答提到時才對得上
+    assert outcome.result["attached_buttons"] == [first.title, form.title]
+    # 帶參數的畫面退到上一層清單，說明也照語言組
+    routes = get_routes_for_user(_user(UserRole.student))
+    detail = next(
+        surface
+        for surface in get_surfaces_for_user(_user(UserRole.student))
+        if surface.id == "resource-detail"
+    )
+    target = page_target(detail, routes, lang)
+    assert target is not None and (target.title, target.reason) == (title, child_reason)
+
+
+@pytest.mark.parametrize("lang", ["en", "ja"])
+def test_every_page_button_is_translated(lang: str, monkeypatch) -> None:
+    """每個身分看得到的每顆頁面按鈕都要有英日文，語系檔也不能留著用不到的鍵
+    （畫面改名、拿掉或改 when_to_use 時要一起改）。"""
+    import app.ai.assistant.localize as localize_module
+
+    requested: set[str] = set()
+    real_translate = localize_module.translate
+
+    def recording(key: str, language: str, **params: object) -> str:
+        requested.add(key)
+        return real_translate(key, language, **params)
+
+    monkeypatch.setattr(localize_module, "translate", recording)
+    for role in UserRole:
+        _toolbox(role, lang=lang)
+    page_keys = {
+        key for key in requested if key.startswith(("aiAssistant.page.", "aiAssistant.route."))
+    }
+    path = Path(__file__).resolve().parents[1] / "app" / "locales" / lang / "ai_assistant_pages.json"
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    assert sorted(page_keys - catalog.keys()) == [], "缺翻譯"
+    assert sorted(catalog.keys() - page_keys) == [], "語系檔有用不到的鍵"
+    assert all(value.strip() for value in catalog.values())
+
+
+def test_page_buttons_stay_chinese_for_the_default_language() -> None:
+    toolbox = _toolbox()
+    student = _user(UserRole.student)
+    mine = next(
+        surface for surface in get_surfaces_for_user(student) if surface.id == "my-resources"
+    )
+    target = page_target(mine, get_routes_for_user(student))
+    assert target is not None and target.title == mine.title == "我的資源"
+    assert toolbox._targets["my-resources"].reason == mine.when_to_use
+
+
 def test_the_page_the_user_is_on_is_not_offered_as_a_button() -> None:
     """選不到就不會附：模型附了指向目前這一頁的按鈕，寫好的回答就得收回重寫。"""
 
@@ -399,6 +468,38 @@ async def test_start_flow_builds_the_card_from_the_server_definition() -> None:
         (step.title, step.detail, step.path, step.state, step.action)
         for step in definition.steps
     ]
+
+
+@pytest.mark.parametrize(
+    ("lang", "title", "first_step"),
+    [
+        ("en", "Connect to your machine from your own computer", "Install the Connection App and connect"),
+        ("ja", "自分のパソコンからマシンにリモート接続する", "接続アプリを入れて接続する"),
+    ],
+)
+async def test_start_flow_speaks_the_interface_language(
+    lang: str, title: str, first_step: str
+) -> None:
+    """英日文介面看到的卡片是英日文；回給模型的步驟用同一種語言，回答引用時才對得上卡片。
+    去哪一頁、帶什麼狀態不跟著語言變。"""
+    toolbox = _toolbox(lang=lang)
+    outcome = await toolbox.run("start_flow", {"flow_id": "connect_remote"})
+    card = toolbox.flow
+    assert card is not None
+    assert card.title == title == outcome.result["attached_flow"]
+    assert card.steps[0].title == first_step
+    assert outcome.result["steps"][0].startswith(first_step)
+    definition = next(flow for flow in all_flows() if flow.flow_id == "connect_remote")
+    assert [step.path for step in card.steps] == [step.path for step in definition.steps]
+    # 最後一步在自己的電腦上做，沒有頁面可去
+    assert card.steps[-1].path is None
+
+
+async def test_start_flow_falls_back_to_chinese_for_an_unknown_language() -> None:
+    toolbox = _toolbox(lang="ko")
+    await toolbox.run("start_flow", {"flow_id": "request_machine"})
+    definition = next(flow for flow in all_flows() if flow.flow_id == "request_machine")
+    assert toolbox.flow is not None and toolbox.flow.title == definition.title
 
 
 @pytest.mark.parametrize("flow_id", ["open_class", "review_requests", "nope", "", None])

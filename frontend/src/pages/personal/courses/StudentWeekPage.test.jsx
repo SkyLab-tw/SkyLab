@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { toast } from "sonner";
 import { CoursesService } from "../../../services/courses";
@@ -93,26 +93,46 @@ test("每週任務載不到時顯示錯誤狀態，不當成找不到這週", as
   expect(host.textContent).toContain("StudentWeekPage.back");
 });
 
-test("「機器與主控台」帶到我的資源清單，不是沒有主控台的資源詳情頁", async () => {
+test("「機器與主控台」帶到資源詳情的「畫面」分頁（可以開機、看主控台）", async () => {
   CoursesService.getPracticeMachines.mockResolvedValue([
     { machine_node_id: "node-1", node_key: "main", name: "web", role: "server", resource_type: "lxc", vmid: 321, public_url: null },
   ]);
   vi.spyOn(CoursesService, "getWeeklyTasks").mockResolvedValue([week()]);
+  function Where() { const location = useLocation(); return <output>{location.pathname + location.search}</output>; }
   await act(async () => {
     root.render(withQueryClient(<MemoryRouter initialEntries={["/courses/class-1/weeks/week-1"]}>
       <Routes>
         <Route path="/courses/:classId/weeks/:weekId" element={<StudentWeekPage />} />
-        <Route path="/my-resources" element={<p>resources-list</p>} />
-        <Route path="/my-resources/:vmid" element={<p>resource-detail</p>} />
+        <Route path="*" element={null} />
       </Routes>
+      <Where />
     </MemoryRouter>));
   });
   await flush();
   const button = [...host.querySelectorAll('[data-guide="course-week-machine"] button')]
     .find((item) => item.textContent.includes("StudentWeekPage.openMachine"));
   await act(async () => button.click());
-  expect(host.textContent).toContain("resources-list");
-  expect(host.textContent).not.toContain("resource-detail");
+  expect(host.querySelector("output").textContent).toBe("/my-resources/321?tab=screen");
+});
+
+test("對外連線有入口主機時可以複製 host:port；只有 port 時不給複製鈕", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  CoursesService.getPracticeMachines.mockResolvedValue([
+    { machine_node_id: "node-1", node_key: "db", name: "db", role: "database", resource_type: "qemu", vmid: 322, public_url: null,
+      forward_endpoints: [
+        { protocol: "tcp", external_port: 40022, internal_port: 22, host: "gw.example.edu" },
+        { protocol: "tcp", external_port: 40306, internal_port: 3306, host: null },
+      ] },
+  ]);
+  await render();
+  const machine = host.querySelector('[data-guide="course-week-machine"]');
+  const copyButtons = [...machine.querySelectorAll("button")].filter((item) => item.getAttribute("aria-label") === "StudentWeekPage.copyAddress");
+  expect(copyButtons).toHaveLength(1);
+  expect(machine.textContent).toContain("gw.example.edu:40022");
+  expect(machine.textContent).toContain("StudentWeekPage.forwardPortOnly");
+  await act(async () => copyButtons[0].click());
+  expect(writeText).toHaveBeenCalledWith("gw.example.edu:40022");
 });
 
 test("PDF 無法開啟時關閉空白預覽並恢復按鈕", async () => {

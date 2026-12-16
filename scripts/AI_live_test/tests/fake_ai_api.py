@@ -301,7 +301,7 @@ async def _once(data: bytes):
 class KeepaliveProxy(FakeProxy):
     """長生成的假代理：用縮小後的時間送「延遲 headers＋保活」或「SSE 註解」。
 
-    ``scenario`` 決定 /chat/completions 的行為；max_tokens == 64 的請求視為校準。
+    ``scenario`` 決定 /chat/completions 的行為；max_tokens == 256 的請求視為校準。
     """
 
     def __init__(
@@ -332,7 +332,7 @@ class KeepaliveProxy(FakeProxy):
     async def serve(
         self, payload: dict[str, Any], account: FakeAccount
     ) -> httpx.Response:
-        if payload.get("max_tokens") == 64:
+        if payload.get("max_tokens") == 256:
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
@@ -444,7 +444,7 @@ class KeepaliveProxy(FakeProxy):
 class FullProxy(KeepaliveProxy):
     """端到端用：先照 FakeProxy 的額度與佇列規則放行，再依 max_tokens 分流。
 
-    max_tokens == 64 是校準、>= 100 或 prompt 很長是長生成（縮時情境），其餘是一般短請求。
+    max_tokens == 256 是校準、>= 100 或 prompt 很長是長生成（縮時情境），其餘是一般短請求。
     """
 
     async def chat(
@@ -455,7 +455,7 @@ class FullProxy(KeepaliveProxy):
             return rejection
         tokens = payload.get("max_tokens")
         content = str(payload.get("messages", [{}])[0].get("content", ""))
-        if (isinstance(tokens, int) and (tokens == 64 or tokens >= 100)) or len(
+        if (isinstance(tokens, int) and (tokens == 256 or tokens >= 300)) or len(
             content
         ) > 200:
             self.active -= 1  # 長生成不計入「同時處理」，只由 in_progress 追蹤

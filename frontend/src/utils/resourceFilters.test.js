@@ -1,9 +1,9 @@
 import { describe, expect, test } from "vitest";
-import { filterGroups, filterResources, statusCounts } from "./resourceFilters";
+import { filterGroups, filterRequests, filterResources, statusCounts } from "./resourceFilters";
 
 const list = [
-  { vmid: 101, name: "web-01", status: "running", ip_address: "10.0.0.5", owner_name: "王小明", owner_email: "ming@example.com" },
-  { vmid: 102, name: "db-01", status: "stopped", ip_address: "10.0.0.6", owner_name: "李小華", owner_email: "hua@example.com" },
+  { vmid: 101, name: "web-01", status: "running", ip_address: "10.0.0.5", owner_name: "王小明", owner_email: "ming@example.com", environment_type: "Docker", os_info: "Ubuntu 24.04" },
+  { vmid: 102, name: "db-01", status: "stopped", ip_address: "10.0.0.6", owner_name: "李小華", owner_email: "hua@example.com", environment_type: "PostgreSQL", os_info: "Debian 12" },
   { vmid: 203, name: "lab", status: "paused", ip_address: null, owner_name: "王小明" },
 ];
 
@@ -20,6 +20,12 @@ describe("filterResources", () => {
     expect(vmids("10.0.0.6")).toEqual([102]);
     expect(vmids("王小明")).toEqual([101, 203]);
     expect(vmids("hua@")).toEqual([102]);
+  });
+
+  test("環境與作業系統也算進比對", () => {
+    const vmids = (query) => filterResources(list, { query }).map((r) => r.vmid);
+    expect(vmids("docker")).toEqual([101]);
+    expect(vmids("debian")).toEqual([102]);
   });
 
   test("多個詞都要命中", () => {
@@ -57,6 +63,35 @@ describe("filterGroups", () => {
 
   test("沒有機器符合的群組不列", () => {
     expect(filterGroups(groups, { query: "web" })).toEqual([]);
+  });
+
+  test("機器的環境與作業系統也算進比對", () => {
+    const withEnv = [{
+      ...groups[0],
+      machines: [
+        { vmid: 303, name: "c-1", status: "running", role: "Kali", os: "Kali 2026.3" },
+        { vmid: 304, name: "c-2", status: "running", role: "Web", os: "Ubuntu 24.04" },
+      ],
+    }];
+    expect(filterGroups(withEnv, { query: "kali" })[0].machines.map((m) => m.vmid)).toEqual([303]);
+  });
+});
+
+describe("filterRequests", () => {
+  const requests = [
+    { id: "r1", hostname: "web-new", environment_type: "Docker", os_info: "Ubuntu 24.04" },
+    { id: "r2", hostname: "db-new", environment_type: null, os_info: null },
+  ];
+
+  test("沒條件時全部保留", () => {
+    expect(filterRequests(requests)).toHaveLength(2);
+  });
+
+  test("比對主機名稱、環境與作業系統", () => {
+    const ids = (query) => filterRequests(requests, { query }).map((r) => r.id);
+    expect(ids("DB-")).toEqual(["r2"]);
+    expect(ids("ubuntu")).toEqual(["r1"]);
+    expect(ids("windows")).toEqual([]);
   });
 });
 

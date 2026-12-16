@@ -236,6 +236,21 @@ describe("FeedbackForm", () => {
     expect(thumbs()).toHaveLength(1);
   });
 
+  test("字數在輸入框裡的右下角，打滿時變紅；送出列只剩送出鈕", async () => {
+    const count = () => textarea().parentElement.querySelector('[class*="count"]');
+    expect(count()).not.toBeNull();
+    expect(count().textContent).toBe("0 / 2000");
+    expect(host.querySelector('[class*="foot"]').textContent).not.toContain("2000");
+
+    await typeInto("說明一下狀況");
+    expect(count().textContent).toBe("6 / 2000");
+    expect(count().className).not.toContain("countFull");
+
+    await typeInto("字".repeat(2000));
+    expect(count().textContent).toBe("2000 / 2000");
+    expect(count().className).toContain("countFull");
+  });
+
   test("卸載時釋放還沒送出的附圖", async () => {
     await pick([png("1.png"), png("2.png")]);
 

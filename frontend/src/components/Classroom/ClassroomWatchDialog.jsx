@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import styles from "./Classroom.module.scss";
 import MIcon from "../MIcon";
 import Modal from "../Modal/Modal";
+import ConsoleHeader from "../Console/ConsoleHeader";
 import NoVncScreen from "../NoVncScreen/NoVncScreen";
 import { AuthStorage } from "../../services/auth";
 import { ClassroomService } from "../../services/classroom";
@@ -77,11 +78,6 @@ export default function ClassroomWatchDialog({
     else document.exitFullscreen?.();
   }
 
-  /* 工具列按鈕用滑鼠按時不搶走學生畫面的鍵盤焦點 */
-  function keepScreenFocus(event) {
-    event.preventDefault();
-  }
-
   const handleControl = async () => {
     const action = controlling ? "release" : "take";
     setControlBusy(true);
@@ -123,49 +119,39 @@ export default function ClassroomWatchDialog({
       onClose={handleClose}
       aria-labelledby={titleId}
     >
-      <div className={styles.header}>
-        <span className={styles.headerIcon}>
-          <MIcon name="cast" size={16} />
-        </span>
-        <span className={styles.headerTitleGroup}>
-          <span id={titleId} className={styles.headerTitle}>{title || t("ClassroomWatchDialog.defaultTitle")}</span>
-          <span
-            className={`${styles.statusDot} ${connected ? styles.dot_connected : styles.dot_connecting}`}
-          />
-          <span className={styles.statusText}>
-            {connected ? t("ClassroomWatchDialog.statusConnected") : t("ClassroomWatchDialog.statusConnecting")}
-            {!viewOnly && t("ClassroomWatchDialog.statusTakenOverSuffix")}
-          </span>
-        </span>
-
-        {canControl && (
-          <button
-            type="button"
-            className={`${styles.headerBtn} ${controlling ? styles.headerBtnActive : ""}`}
-            disabled={!connected || controlBusy}
-            onMouseDown={keepScreenFocus}
-            onClick={handleControl}
-          >
-            <MIcon name="back_hand" size={14} />
-            {controlling ? t("ClassroomWatchDialog.releaseControl") : t("ClassroomWatchDialog.takeControl")}
-          </button>
-        )}
-        <button
-          type="button"
-          className={styles.headerBtn}
-          title={isFullscreen
-            ? t("ClassroomWatchDialog.exitFullscreen")
-            : t(isKeyboardLockSupported() ? "ClassroomWatchDialog.fullscreenKeyboardHint" : "ClassroomWatchDialog.fullscreen")}
-          aria-label={isFullscreen ? t("ClassroomWatchDialog.exitFullscreen") : t("ClassroomWatchDialog.fullscreen")}
-          onMouseDown={keepScreenFocus}
-          onClick={toggleFullscreen}
-        >
-          <MIcon name={isFullscreen ? "fullscreen_exit" : "fullscreen"} size={14} />
-        </button>
-        <button type="button" className={styles.closeBtn} onClick={handleClose} title={t("ClassroomWatchDialog.closeTitle")} aria-label={t("ClassroomWatchDialog.closeTitle")}>
-          <MIcon name="close" size={18} />
-        </button>
-      </div>
+      {/* 按鈕用滑鼠按時不搶走學生畫面的鍵盤焦點（keepFocus） */}
+      <ConsoleHeader
+        icon="cast"
+        tone="success"
+        title={title || t("ClassroomWatchDialog.defaultTitle")}
+        titleId={titleId}
+        status={connected ? "connected" : "connecting"}
+        statusLabel={`${connected ? t("ClassroomWatchDialog.statusConnected") : t("ClassroomWatchDialog.statusConnecting")}${viewOnly ? "" : t("ClassroomWatchDialog.statusTakenOverSuffix")}`}
+        actions={[
+          canControl && {
+            key: "control",
+            icon: "back_hand",
+            label: controlling ? t("ClassroomWatchDialog.releaseControl") : t("ClassroomWatchDialog.takeControl"),
+            showLabel: true,
+            collapsible: true,
+            active: controlling,
+            disabled: !connected || controlBusy,
+            onClick: handleControl,
+          },
+          {
+            key: "fullscreen",
+            icon: isFullscreen ? "fullscreen_exit" : "fullscreen",
+            label: isFullscreen ? t("ClassroomWatchDialog.exitFullscreen") : t("ClassroomWatchDialog.fullscreen"),
+            title: isFullscreen
+              ? undefined
+              : t(isKeyboardLockSupported() ? "ClassroomWatchDialog.fullscreenKeyboardHint" : "ClassroomWatchDialog.fullscreen"),
+            onClick: toggleFullscreen,
+          },
+        ].filter(Boolean)}
+        keepFocus
+        onClose={handleClose}
+        closeLabel={t("ClassroomWatchDialog.closeTitle")}
+      />
 
       <div className={styles.vncWrap}>
         {!connected && wsUrl && (

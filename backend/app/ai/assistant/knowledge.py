@@ -16,9 +16,11 @@ from app.ai.assistant.catalog import (
     can_access,
     find_route_by_path,
 )
+from app.ai.assistant.localize import localized
 from app.ai.assistant.schemas import PageTarget
 from app.ai.assistant.specs import DialogSpec, ElementState, SurfaceSpec
 from app.ai.assistant.surfaces import find_element
+from app.core.i18n import DEFAULT_LANGUAGE
 from app.models.user import UserRole
 
 # 同一個路徑上的第二個畫面要帶什麼 location state 才會直接打開。
@@ -179,21 +181,40 @@ def live_state(
     return result
 
 
+def page_text_key(surface_id: str, field: str) -> str:
+    """頁面按鈕英日文的鍵：``aiAssistant.page.<畫面 id>.title／reason``。"""
+    return f"aiAssistant.page.{surface_id}.{field}"
+
+
+def route_text_key(path: str) -> str:
+    """上一層清單頁名稱的鍵（帶參數的畫面改帶到那裡）：``aiAssistant.route.<路徑>.title``。"""
+    return f"aiAssistant.route.{path.strip('/')}.title"
+
+
+OPEN_FROM_KEY = "aiAssistant.page.openFrom"
+
+
 def page_target(
-    surface: SurfaceSpec, routes: Iterable[NavigationRoute]
+    surface: SurfaceSpec,
+    routes: Iterable[NavigationRoute],
+    lang: str = DEFAULT_LANGUAGE,
 ) -> PageTarget | None:
     """畫面對應到哪顆可以點的頁面按鈕；去不了就回 None。
 
     帶參數的畫面（某一台機器、某一個班級）沒辦法直接前往，改帶到它的上一層
-    清單，並說明要從那裡點進去。
+    清單，並說明要從那裡點進去。按鈕的字照 ``lang`` 顯示，去哪一頁不變。
     """
     allowed = list(routes)
     route = find_route_by_path(surface.path, allowed)
     if route is not None:
         return PageTarget(
-            title=surface.title,
+            title=localized(page_text_key(surface.id, "title"), lang, surface.title),
             path=route.path,
-            reason=surface.when_to_use or route.summary,
+            reason=localized(
+                page_text_key(surface.id, "reason"),
+                lang,
+                surface.when_to_use or route.summary,
+            ),
             state=_NAV_STATE.get(surface.id),
         )
     path = surface.path
@@ -201,10 +222,18 @@ def page_target(
         path = path.rsplit("/", 1)[0]
         route = find_route_by_path(path, allowed)
         if route is not None:
+            parent = localized(route_text_key(route.path), lang, route.title)
+            page = localized(page_text_key(surface.id, "title"), lang, surface.title)
             return PageTarget(
-                title=route.title,
+                title=parent,
                 path=route.path,
-                reason=f"從「{route.title}」點進去就是「{surface.title}」。",
+                reason=localized(
+                    OPEN_FROM_KEY,
+                    lang,
+                    f"從「{route.title}」點進去就是「{surface.title}」。",
+                    parent=parent,
+                    page=page,
+                ),
             )
     return None
 

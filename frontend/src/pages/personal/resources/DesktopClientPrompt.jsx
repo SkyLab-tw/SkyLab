@@ -4,7 +4,11 @@ import MIcon from "../../../components/MIcon";
 import styles from "./DesktopClientPrompt.module.scss";
 
 const SHOW_DELAY_MS = 600;
+/* 卡片最寬 340px；視窗窄時縮到兩側各留 16px */
+const CARD_MAX_WIDTH = 340;
 const VIEWPORT_GUTTER = 16;
+/* 箭頭中心離卡片左右緣至少這麼遠，不會跑到圓角上 */
+const ARROW_INSET = 20;
 
 function readStorage(storage, key) {
   try { return storage.getItem(key); } catch { return null; }
@@ -23,7 +27,7 @@ export default function DesktopClientPrompt({ enabled, userId, downloadUrl, chil
   const { t } = useTranslation("personal");
   const anchorRef = useRef(null);
   const [visible, setVisible] = useState(false);
-  const [placement, setPlacement] = useState({ align: "end", arrow: 0 });
+  const [placement, setPlacement] = useState({ width: CARD_MAX_WIDTH, left: 0, arrow: ARROW_INSET });
   const dismissKey = userId ? `skylab:desktop-client-prompt:${userId}` : null;
 
   useEffect(() => {
@@ -36,16 +40,20 @@ export default function DesktopClientPrompt({ enabled, userId, downloadUrl, chil
     return () => window.clearTimeout(timer);
   }, [enabled, dismissKey]);
 
-  /* 預設跟按鈕右緣對齊往左長；按鈕換到左邊（窄版頁首換行）左側放不下時，改跟左緣對齊往右長 */
+  /* 預設跟按鈕右緣對齊往左長；左側放不下（窄版頁首換行、按鈕到了左邊）就往右推。
+     不管按鈕在哪，整張卡片都留在視窗內、兩側各留 16px；箭頭照樣對準按鈕中心（不超出卡片圓角）。
+     寬度用 clientWidth 算（不含直向捲軸）：用 100vw 的話，有捲軸時卡片右緣會貼到捲軸 */
   useLayoutEffect(() => {
     if (!visible) return undefined;
     const measure = () => {
       const anchor = anchorRef.current;
       if (!anchor) return;
       const rect = anchor.getBoundingClientRect();
-      const cardWidth = Math.min(340, window.innerWidth - VIEWPORT_GUTTER * 2);
-      const align = rect.right - cardWidth < VIEWPORT_GUTTER ? "start" : "end";
-      setPlacement({ align, arrow: rect.width / 2 });
+      const viewport = document.documentElement.clientWidth;
+      const width = Math.max(0, Math.min(CARD_MAX_WIDTH, viewport - VIEWPORT_GUTTER * 2));
+      const cardLeft = Math.max(VIEWPORT_GUTTER, Math.min(rect.right - width, viewport - VIEWPORT_GUTTER - width));
+      const arrow = Math.max(ARROW_INSET, Math.min(rect.left + rect.width / 2 - cardLeft, width - ARROW_INSET));
+      setPlacement({ width, left: cardLeft - rect.left, arrow });
     };
     measure();
     window.addEventListener("resize", measure);
@@ -78,8 +86,12 @@ export default function DesktopClientPrompt({ enabled, userId, downloadUrl, chil
           role="dialog"
           aria-labelledby="desktop-client-prompt-title"
           aria-describedby="desktop-client-prompt-desc"
-          className={`${styles.card} ${placement.align === "start" ? styles.alignStart : styles.alignEnd}`}
-          style={{ "--prompt-arrow": `${placement.arrow}px` }}
+          className={styles.card}
+          style={{
+            "--prompt-width": `${placement.width}px`,
+            "--prompt-left": `${placement.left}px`,
+            "--prompt-arrow": `${placement.arrow}px`,
+          }}
         >
           <div className={styles.head}>
             <span className={styles.icon} aria-hidden="true">

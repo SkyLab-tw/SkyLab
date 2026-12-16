@@ -63,18 +63,33 @@
 }
 
 /* ── 勾選欄（勾選框是共用 SelectCheckbox）；勾選狀態下待審的列整列可點 ── */
-/* 勾選中的列：淡主色（同 row-selected 的 7%）用 table-row-bg 設在列上，窄版橫捲時固定的勾選欄才跟同一列同色；
-   勾選狀態下滑過時，淡主色疊在 hover 色上（跟不固定的欄看起來一樣） */
+/* 勾選中的列：淡主色，滑過時疊在 hover 色上；卡片模式疊在整張卡片上（同資源管理頁） */
 .trSelected {
-  @include table-row-bg(color-mix(in srgb, var(--color-primary) 7%, transparent));
+  @include table-row-selected;
 }
 
 .trClickable {
   @include table-tr-clickable;
 }
 
-.trSelected.trClickable:hover {
-  @include table-row-bg(color-mix(in srgb, var(--color-primary) 7%, var(--color-row-hover)));
+/* ── 卡片模式（手機：收到底仍放不下，useTableFit cards）──
+   版面在 table-base 的 table-cards；這裡只放這張表自己的部分 */
+.table[data-layout="cards"] {
+  /* 勾選框（16px）對齊名稱第一行（14px 字、行高約 21px）的中線；
+     勾選的淡主色由 table-row-selected 疊在整張卡片上（同資源管理頁） */
+  > tbody > tr > td[data-card-part="select"] {
+    padding-top: 3px;
+  }
+}
+
+/* 卡片名稱底下「申請者 · 申請日期」：日期不拆行，放不下時整段換到下一行（申請者沿用 .foldedLine 的斷行） */
+.metaChunk {
+  white-space: nowrap;
+}
+
+/* 卡片展開區的用途、審核意見：整段換行，長網址也不撐出卡片 */
+.cellWrap {
+  overflow-wrap: anywhere;
 }
 
 /* 欄寬固定：姓名、Email、金鑰名稱常是沒有空白的長字串，在欄內換行，不撐出欄外 */
