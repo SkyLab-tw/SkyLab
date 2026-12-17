@@ -14,7 +14,9 @@ class PveHistoryValidationError(ValueError):
 _VALID_ROLES = frozenset({"system", "user", "assistant", "tool"})
 _MAX_HISTORY_MESSAGES = 40
 _MAX_HISTORY_CHARS = 64 * 1024
-_MAX_TOOL_RESULT_CHARS = 8 * 1024
+# 單一唯讀工具結果的上限。清單型工具（tool_pages）依這個數字自己分頁，
+# 正常情況下不會走到 compact_tool_result 的截尾。
+MAX_TOOL_RESULT_CHARS = 8 * 1024
 
 
 def _bounded_value(value: Any, budget: int) -> Any:
@@ -45,16 +47,21 @@ def _bounded_value(value: Any, budget: int) -> Any:
     return None
 
 
+def tool_result_chars(result: Any) -> int:
+    """工具結果放進對話時的字元數（與 chat 寫進 tool message 的序列化方式相同）。"""
+    return len(json.dumps(result, ensure_ascii=False, default=str))
+
+
 def compact_tool_result(result: Any) -> Any:
     """Bound read-tool evidence for the model, checker and resumable transcript."""
     serialized = json.dumps(result, ensure_ascii=False, default=str)
-    if len(serialized) <= _MAX_TOOL_RESULT_CHARS:
+    if len(serialized) <= MAX_TOOL_RESULT_CHARS:
         return result
     return {
         "truncated": True,
         "original_chars": len(serialized),
         "partial_result": _bounded_value(
-            json.loads(serialized), _MAX_TOOL_RESULT_CHARS - 256
+            json.loads(serialized), MAX_TOOL_RESULT_CHARS - 256
         ),
     }
 
@@ -217,7 +224,7 @@ def _validate_history(
                         ensure_ascii=False,
                         default=str,
                     )
-                    if len(content_text) > _MAX_TOOL_RESULT_CHARS
+                    if len(content_text) > MAX_TOOL_RESULT_CHARS
                     else content_text
                 )
             active_calls.pop(tool_call_id)
@@ -291,4 +298,10 @@ def merge_pve_messages(
     return messages
 
 
-__all__ = ["PveHistoryValidationError", "compact_tool_result", "merge_pve_messages"]
+__all__ = [
+    "MAX_TOOL_RESULT_CHARS",
+    "PveHistoryValidationError",
+    "compact_tool_result",
+    "merge_pve_messages",
+    "tool_result_chars",
+]

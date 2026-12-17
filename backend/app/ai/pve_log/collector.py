@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, ParamSpec, TypeVar
@@ -20,6 +21,7 @@ from app.ai.pve_log.schemas import (
     ResourceSummary,
     StorageInfo,
 )
+from app.ai.pve_log.tool_pages import ToolArgumentError, table_page
 from app.ai.utils import safe_bool, safe_float, safe_int
 from app.core.i18n import t
 from app.infrastructure.proxmox import (
@@ -31,6 +33,42 @@ from app.infrastructure.proxmox import (
 logger = logging.getLogger(__name__)
 _Args = ParamSpec("_Args")
 _Result = TypeVar("_Result")
+
+# get_resources 每一列的欄位。pool、流量累計與 is_template（範本本來就不列）不放：
+# 一列越短，一頁放得下的機器越多；需要時 get_resource_detail 查得到。
+RESOURCE_COLUMNS: tuple[str, ...] = (
+    "vmid",
+    "name",
+    "resource_type",
+    "node",
+    "status",
+    "cpu_usage",
+    "cpu_cores",
+    "mem_used_bytes",
+    "mem_total_bytes",
+    "mem_used_pct",
+    "disk_used_bytes",
+    "disk_total_bytes",
+    "disk_used_pct",
+    "uptime_seconds",
+)
+STORAGE_COLUMNS: tuple[str, ...] = tuple(StorageInfo.model_fields)
+# 用這些欄位排序時，沒指定方向就由大到小（問的多半是「最高的是誰」）。
+_RESOURCE_DESCENDING = frozenset(RESOURCE_COLUMNS) - {
+    "vmid",
+    "name",
+    "resource_type",
+    "node",
+    "status",
+}
+_STORAGE_DESCENDING = frozenset(
+    {"avail_bytes", "used_bytes", "total_bytes", "used_pct"}
+)
+# get_resources 沒指定 limit 時一頁的列數：整體狀況看統計就夠，列只是附帶的。
+_RESOURCE_PAGE_ROWS = 20
+# 節點多到這個數字以上就不附各節點統計，免得統計本身擠掉列的空間。
+_MAX_NODES_IN_STATISTICS = 40
+
 
 def _usage_pct(used: int, total: int) -> float:
     return round(used / total, 4) if total > 0 else 0.0
@@ -256,6 +294,39 @@ def _fetch_resource_summaries(proxmox: ProxmoxAPI) -> list[ResourceSummary]:
         for item in raw_resources
         if not safe_bool(item.get("template", 0))
     ]
+
+
+def _resource_statistics(
+    resources: Sequence[ResourceSummary], *, per_node: bool
+) -> dict[str, Any]:
+    """整份（篩選後）資源清單的統計；不受分頁影響，模型靠它判斷整體狀況。"""
+    statistics: dict[str, Any] = {
+        "by_status": dict(Counter(item.status for item in resources).most_common()),
+        "by_type": dict(
+            sorted(Counter(item.resource_type for item in resources).items())
+        ),
+    }
+    if per_node:
+        by_node: dict[str, Counter[str]] = {}
+        for item in resources:
+            by_node.setdefault(item.node, Counter())[item.status] += 1
+        if len(by_node) <= _MAX_NODES_IN_STATISTICS:
+            statistics["by_node"] = {
+                node: dict(sorted(by_node[node].items())) for node in sorted(by_node)
+            }
+    return statistics
+
+
+def _list_result(
+    items: Sequence[Mapping[str, Any]],
+    columns: Sequence[str],
+    args: Mapping[str, Any],
+    **options: Any,
+) -> dict[str, Any]:
+    try:
+        return table_page(items, columns, args, **options)
+    except ToolArgumentError as exc:
+        return {"error": str(exc)}
 
 
 def _empty_cluster_info() -> ClusterInfo:
@@ -528,17 +599,23 @@ class PveToolContext:
         *,
         allowed_vmids: set[int] | None = None,
     ) -> Any:
-        """依 tool 需求載入資料並回傳與既有工具相同的 shape。"""
+        """依 tool 需求載入資料。
+
+        get_storage 與 get_resources 的筆數跟著叢集大小長，回傳 tool_pages 的分頁
+        表格（get_resources 另附整份清單的統計），不把整份清單一次交出去。
+        """
         if name == "get_cluster":
             return self._load_cluster().model_dump(mode="json")
         if name == "get_nodes":
             return [node.model_dump(mode="json") for node in self._load_nodes()]
         if name == "get_storage":
             node = str(args["node"]) if args.get("node") else None
-            return [
-                item.model_dump(mode="json")
-                for item in self._load_storages(node)
-            ]
+            return _list_result(
+                [item.model_dump(mode="json") for item in self._load_storages(node)],
+                STORAGE_COLUMNS,
+                args,
+                descending=_STORAGE_DESCENDING,
+            )
         if name == "get_resources":
             result = self._load_resources()
             if args.get("node"):
@@ -551,7 +628,17 @@ class PveToolContext:
                 result = [item for item in result if item.status == args["status"]]
             if allowed_vmids is not None:
                 result = [item for item in result if item.vmid in allowed_vmids]
-            return [item.model_dump(mode="json") for item in result]
+            # PVE 回傳的順序不固定；先依 vmid 排好，翻頁與同分時的先後才穩定。
+            result = sorted(result, key=lambda item: item.vmid)
+            return _list_result(
+                [item.model_dump(mode="json") for item in result],
+                RESOURCE_COLUMNS,
+                args,
+                default_limit=_RESOURCE_PAGE_ROWS,
+                default_sort="vmid",
+                descending=_RESOURCE_DESCENDING,
+                statistics=_resource_statistics(result, per_node=not args.get("node")),
+            )
         if name == "get_resource_detail":
             try:
                 vmid = int(args["vmid"])

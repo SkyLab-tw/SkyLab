@@ -31,6 +31,11 @@ class _FakeResourceEndpoint:
         ]
 
 
+def _rows(page):
+    """分頁表格的每一列還原成 {欄位: 值}。"""
+    return [dict(zip(page["columns"], row, strict=True)) for row in page["rows"]]
+
+
 def test_tool_context_resources_use_single_query_and_include_lxc():
     resources = _FakeResourceEndpoint()
     proxmox = SimpleNamespace(
@@ -43,11 +48,13 @@ def test_tool_context_resources_use_single_query_and_include_lxc():
 
     # 同一 request 內只查一次 cluster.resources，且 VM 與 LXC 都收進來
     assert resources.calls == [{"type": "vm"}]
-    assert [(item["vmid"], item["resource_type"]) for item in first] == [
+    assert first["total"] == 2
+    assert first["by_type"] == {"lxc": 1, "qemu": 1}
+    assert [(item["vmid"], item["resource_type"]) for item in _rows(first)] == [
         (101, "qemu"),
         (102, "lxc"),
     ]
-    assert [item["vmid"] for item in second] == [102]
+    assert [item["vmid"] for item in _rows(second)] == [102]
     assert context.errors == []
 
 
