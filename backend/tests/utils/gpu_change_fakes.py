@@ -104,10 +104,13 @@ class FakeGpus:
         self.excluded: list[uuid.UUID | None] = []
         # 用量掃描裡有機器設定讀不到的節點：和真的一樣，那裡的空位一律回 0
         self.unreadable: set[str] = set()
+        # ``usage_unreadable_nodes`` 每次被問時帶的節點（機器所在的節點）
+        self.unreadable_asked: list[str] = []
         # mapping → 有名額的節點；沒列的 mapping 用 ``free`` 裡列到的節點
         self.capacity: dict[str, set[str]] = {}
 
-    def usage_unreadable_nodes(self) -> frozenset[str]:
+    def usage_unreadable_nodes(self, node: str) -> frozenset[str]:
+        self.unreadable_asked.append(node)
         return frozenset(self.unreadable)
 
     def nodes_with_capacity(self, mapping_id: str) -> frozenset[str]:

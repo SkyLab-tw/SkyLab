@@ -906,10 +906,24 @@ def test_unreadable_node_blocks_attach_and_restores_original(world: World) -> No
 
     assert str(err) == t("gpu_change.usage_unreadable", node="pve-a")
     assert err.node == "pve-a"
+    assert world.gpus.unreadable_asked == ["pve-a"]
     assert world.pve.updates() == [
         ("pve-a", {"delete": "hostpci0"}),
         ("pve-a", {"hostpci0": "mapping=gpu0,pcie=1"}),
     ]
+
+
+def test_unreadable_target_node_after_move_is_asked_about_the_target(
+    world: World,
+) -> None:
+    """搬過去之後才發現目標節點讀不到：問的是搬移後機器所在的節點。"""
+    world.gpus.unreadable = {"pve-b"}
+
+    err = _apply_error([GpuSpec("gpu1")], target_node="pve-b")
+
+    assert t("gpu_change.usage_unreadable", node="pve-b") in str(err)
+    assert err.node == "pve-b"
+    assert world.gpus.unreadable_asked == ["pve-b"]
 
 
 def test_two_cards_of_one_mapping_with_one_free_slot_restores_original(

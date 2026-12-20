@@ -15,8 +15,8 @@
 - 否則依 ``proxmox_nodes`` 的 (priority, 名稱) 挑第一個搬得過去的
   （``gpu_move_check.move_blockers``）。停用的節點不挑；只有停用的節點有空位
   也算沒有空位。
-- 用量掃描裡用量不明的節點（有機器設定讀不到（含節點離線），或所屬連線這次列不出
-  機器），空位一律算 0（``free_slots_by_node``）：
+- 用量掃描裡用量不明的節點（有機器設定讀不到（含節點離線），或這台所在的連線這次
+  列不出機器），空位一律算 0（``free_slots_by_node``）：
   不挑它當搬移目標；目前節點有這些卡但讀不到時不搬，回「讀不到、請稍後再試」
   （不為了一次讀取失敗把機器搬走）；只有讀不到的節點可能有空位時也回這句，不說成
   沒有空位。
@@ -128,7 +128,7 @@ class _Lookups:
         """用量掃描裡用量不明的節點（那裡的空位一律算 0，見
         ``gpu_assignment_service.usage_unreadable_nodes``）。"""
         if self.unreadable is None:
-            self.unreadable = gpu_assignment_service.usage_unreadable_nodes()
+            self.unreadable = gpu_assignment_service.usage_unreadable_nodes(self.node)
         return self.unreadable
 
     def could_host(self, needed: Counter[str], node: str) -> bool:

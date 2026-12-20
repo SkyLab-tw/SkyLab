@@ -482,13 +482,14 @@ def _used_by_others(
     mapping_id: str, *, node: str, vmid: int
 ) -> tuple[dict[str, int], frozenset[str]]:
     """PVE 上這張卡各節點已被佔用的數量，扣掉這台機器自己（掛在 ``node`` 上）的；
-    以及用量不明的節點：有機器設定讀不到（含節點離線），或所屬連線這次列不出機器。
+    以及用量不明的節點：有機器設定讀不到（含節點離線），或這台所在的連線這次
+    列不出機器（``node`` 不知道在哪條連線上時見
+    ``gpu_service._unlisted_nodes_around``）。
 
-    用嚴格的 ``gpu_service.usage_scan``：整次掃描失敗、或列不出機器的連線連節點
-    名稱都拿不到時例外往上拋，不可當成沒人在用（``get_gpu_used_slots_by_node``
-    會吞掉錯誤回空的）。
+    用嚴格的 ``gpu_service.usage_scan``：整次掃描失敗時例外往上拋，不可當成沒人
+    在用（``get_gpu_used_slots_by_node`` 會吞掉錯誤回空的）。
     """
-    scan = gpu_service.usage_scan()
+    scan = gpu_service.usage_scan(node)
     used: Counter[str] = Counter()
     own = 0
     for info in scan.usage.get(mapping_id, []):
@@ -501,11 +502,12 @@ def _used_by_others(
     return dict(used), scan.unreadable_nodes
 
 
-def usage_unreadable_nodes() -> frozenset[str]:
-    """最近一次顯卡用量掃描裡用量不明的節點（有機器設定讀不到（含節點離線），或
-    所屬連線這次列不出機器；``free_slots_by_node`` 在這些節點一律回 0）；給挑
-    節點與套用流程說明原因用。"""
-    return gpu_service.usage_unreadable_nodes()
+def usage_unreadable_nodes(node: str) -> frozenset[str]:
+    """最近一次顯卡用量掃描裡，對 ``node`` 上的機器來說用量不明的節點（有機器
+    設定讀不到（含節點離線），或 ``node`` 所在的連線這次列不出機器；``node``
+    不知道在哪條連線上時，只要有連線列不出機器也算。``free_slots_by_node`` 在
+    這些節點一律回 0）；給挑節點與套用流程說明原因用。"""
+    return gpu_service.usage_unreadable_nodes(node)
 
 
 def nodes_with_capacity(mapping_id: str) -> frozenset[str]:
@@ -554,9 +556,10 @@ def free_slots_by_node(
     的顯卡調整預留（``exclude_request_id`` 那張不算），不低於 0。
 
     用量不明的節點不知道還剩多少，一律回 0（不可當成那些機器沒掛卡）：有機器
-    設定讀不到的（含節點離線），以及所屬連線這次列不出機器（連不上或列清單失敗）
-    時那個連線的每個節點。用量掃描整次失敗、或列不出機器的連線連節點名稱都
-    拿不到時例外往上拋。
+    設定讀不到的（含節點離線），以及這台所在的連線這次列不出機器（連不上或列
+    清單失敗）時那條連線的每個節點；``node`` 不在平台的節點紀錄裡、或紀錄沒有
+    歸屬的連線，而有任何連線列不出機器時，``node`` 和沒有歸屬連線的節點也算。
+    別的連線列不出機器不影響這台。用量掃描整次失敗時例外往上拋。
     """
     nodes = sorted(get_nodes_for_connection(get_connection_id_for_node(node)) | {node})
     capacity = gpu_service.get_gpu_node_counts(mapping_id)

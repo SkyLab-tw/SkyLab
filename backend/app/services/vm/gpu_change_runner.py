@@ -646,11 +646,11 @@ def _ensure_available(run: _Run, spec: GpuSpec, count: int) -> None:
     """這張卡在機器的節點上還有空位、指定的 vGPU 規格建得出來。
 
     ``free_slots_by_node`` 不含這台自己掛的，所以要和這台總共要的張數
-    （``count``）比，和 planner 的判斷一致。節點上有機器設定讀不到時空位算 0，
-    訊息改說讀不到、請稍後再試。
+    （``count``）比，和 planner 的判斷一致。節點的用量不明（有機器設定讀不到，
+    或它所在的連線這次列不出機器）時空位算 0，訊息改說讀不到、請稍後再試。
     """
     if _free_slots(run, spec.mapping_id).get(run.node, 0) < count:
-        if run.node in gpu_assignment_service.usage_unreadable_nodes():
+        if run.node in gpu_assignment_service.usage_unreadable_nodes(run.node):
             raise _Refused(t("gpu_change.usage_unreadable", node=run.node))
         raise _Refused(t("gpu_change.slot_taken", mapping_id=spec.mapping_id))
     if spec.mdev_profile:

@@ -848,7 +848,7 @@ def _slots_env(
     monkeypatch.setattr(
         gpu_service,
         "usage_scan",
-        lambda: gpu_service.UsageScan(usage, frozenset(unreadable or ())),
+        lambda node: gpu_service.UsageScan(usage, frozenset(unreadable or ())),
     )
     monkeypatch.setattr(gas, "get_connection_id_for_node", lambda node: 7)
     monkeypatch.setattr(
@@ -964,7 +964,7 @@ def test_free_slots_raise_when_whole_scan_fails(
     """整次用量掃描失敗時例外往上拋，不當成沒人在用。"""
     _slots_env(monkeypatch, capacity={"pve-a": 2, "pve-b": 2}, used={})
 
-    def boom() -> gpu_service.UsageScan:
+    def boom(node: str) -> gpu_service.UsageScan:
         raise ProxmoxError("cluster unreachable")
 
     monkeypatch.setattr(gpu_service, "usage_scan", boom)
@@ -993,6 +993,8 @@ def _scan_two_connections(
     monkeypatch.setattr(
         gpu_service, "get_nodes_for_connection", lambda key: set(nodes.get(key, ()))
     )
+    owner = {name: key for key, names in nodes.items() for name in names}
+    monkeypatch.setattr(gpu_service, "get_connection_id_for_node", owner.get)
     machines = {
         7: [{"type": "qemu", "vmid": 9001, "node": "pve-b", "status": "running"}],
         8: [{"type": "qemu", "vmid": 9002, "node": "pve-x", "status": "running"}],
@@ -1041,9 +1043,11 @@ def test_free_slots_zero_on_every_node_of_a_connection_that_listed_nothing(
     assert _free(session) == expected
 
 
-def test_free_slots_raise_when_unlisted_connection_has_no_known_nodes(
+def test_free_slots_unaffected_by_unlisted_connection_without_node_records(
     monkeypatch: pytest.MonkeyPatch, session: Session
 ) -> None:
+    """別的連線列不出機器、平台上也還沒有它的節點紀錄（剛新增、連不上）：這台的
+    連線照常算，不拋錯。"""
     _slots_env(monkeypatch, capacity={"pve-a": 2, "pve-b": 2}, used={})
     _scan_two_connections(monkeypatch, reachable=(7, 8), failing=8)
     monkeypatch.setattr(
@@ -1052,8 +1056,40 @@ def test_free_slots_raise_when_unlisted_connection_has_no_known_nodes(
         lambda key: {"pve-a", "pve-b"} if key == 7 else set(),
     )
 
-    with pytest.raises(ProxmoxError):
-        _free(session)
+    assert _free(session) == {"pve-a": 2, "pve-b": 1}
+
+
+@pytest.mark.parametrize(
+    ("unassigned", "expected"),
+    [
+        (set(), {"pve-a": 0}),
+        ({"pve-old"}, {"pve-a": 0, "pve-old": 0}),
+    ],
+    ids=["alone", "with-unassigned-nodes"],
+)
+def test_free_slots_zero_on_unrecorded_node_when_a_connection_listed_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    session: Session,
+    unassigned: set[str],
+    expected: dict[str, int],
+) -> None:
+    """機器的節點不在平台的節點紀錄裡（剛加進叢集）而有連線列不出機器：不知道
+    它屬於哪條連線，它和沒有歸屬連線的舊節點（同一組候選）都算 0。"""
+    _slots_env(monkeypatch, capacity={"pve-a": 2, "pve-b": 2, "pve-old": 2}, used={})
+    _scan_two_connections(monkeypatch, reachable=(7, 8), failing=8)
+
+    # 兩個模組讀的是同一份節點紀錄：pve-a 不在裡面
+    def connection_of(node: str) -> int | None:
+        return 7 if node == "pve-b" else None
+
+    def nodes_of(key: int | None) -> set[str]:
+        return {"pve-b"} if key == 7 else set(unassigned) if key is None else set()
+
+    for module in (gas, gpu_service):
+        monkeypatch.setattr(module, "get_connection_id_for_node", connection_of)
+        monkeypatch.setattr(module, "get_nodes_for_connection", nodes_of)
+
+    assert _free(session) == expected
 
 
 def test_nodes_with_capacity_lists_nodes_that_have_the_card(

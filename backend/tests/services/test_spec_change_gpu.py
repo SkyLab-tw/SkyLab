@@ -482,7 +482,9 @@ def test_review_approve_fails_when_slot_reserved_by_other_approved_change(
     monkeypatch.setattr(
         gpu_service, "get_gpu_node_counts", lambda _mapping_id=None: {"pve-a": 1}
     )
-    monkeypatch.setattr(gpu_service, "usage_scan", lambda: gpu_service.UsageScan({}))
+    monkeypatch.setattr(
+        gpu_service, "usage_scan", lambda _node: gpu_service.UsageScan({})
+    )
     monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
     monkeypatch.setattr(
         gas,

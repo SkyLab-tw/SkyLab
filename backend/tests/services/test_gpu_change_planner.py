@@ -521,6 +521,8 @@ def test_unreadable_current_node_is_refused_without_moving(
         None, False, t("gpu_change.usage_unreadable", node="pve-a")
     )
     assert blockers.calls == []
+    # 問的是機器所在的節點（讀不到的範圍依它所在的連線決定）
+    assert world.gpus.unreadable_asked == ["pve-a"]
     with pytest.raises(BadRequestError) as excinfo:
         _validate(world.session, GpuSpec("gpu0"))
     assert excinfo.value.message == t("gpu_change.usage_unreadable", node="pve-a")
@@ -874,7 +876,7 @@ def test_options_add_mode_counts_existing_cards(
     monkeypatch.setattr(
         gpu_service,
         "usage_scan",
-        lambda: gpu_service.UsageScan(
+        lambda node: gpu_service.UsageScan(
             {"gpu0": [GPUUsageInfo(vmid=VMID, vm_name="gpu-vm", node="pve-a")]}
         ),
     )

@@ -250,7 +250,7 @@ If the apply fails before the machine has moved, or the move itself fails, the p
 No one, administrators included, can change the GPUs of these machines; the card shows the reason instead of the form:
 
 - Class and quick practice machines: "This machine's GPUs cannot be changed individually".
-- The source machine of a template, including a machine that is being converted to a template: "The source machine of a template cannot have its GPUs changed".
+- The source machine of a template, including a machine that is being converted to a template and the staging machine of an update cycle in progress: "The source machine of a template cannot have its GPUs changed".
 - A machine that exists only on PVE and is not registered on the platform: "This machine is not registered on the platform, so its GPUs cannot be changed".
 
 A machine in the [Recycle Bin](/manual/recycle-bin) cannot have its GPUs changed either. If the machine still ends up in the Recycle Bin before a change finishes, the change is completed but the machine is not started again. When the platform has no GPU to offer and the machine has none, the card has no form and only says "No GPUs are available right now" under "No GPU at the moment".

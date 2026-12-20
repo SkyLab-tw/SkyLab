@@ -65,8 +65,8 @@ class UsageScan(NamedTuple):
 
     ``listed_connections``：這次有列出機器清單的連線。連不上（被
     ``iter_connection_clients`` 略過）或列清單失敗的連線不在裡面，它們的 VM 整個
-    沒掃到；掃描本身不去查那些連線有哪些節點，由嚴格版 ``usage_scan`` 補進
-    ``unreadable_nodes``。
+    沒掃到；掃描本身不去查那些連線有哪些節點，由嚴格版 ``usage_scan`` 依要調整
+    的機器所在的節點補進 ``unreadable_nodes``。
     """
 
     usage: dict[str, list[GPUUsageInfo]]
@@ -1051,48 +1051,55 @@ def _build_usage_map() -> dict[str, list[GPUUsageInfo]]:
     return _cached_usage_scan().usage
 
 
-def _unlisted_connection_nodes(listed: frozenset[int | None]) -> frozenset[str]:
-    """這次掃描沒列出機器的連線（連不上被略過、或列清單失敗）的所有節點。
+def _unlisted_nodes_around(node: str, listed: frozenset[int | None]) -> frozenset[str]:
+    """對 ``node`` 上的機器來說，哪些節點因為「機器清單沒列出來」而用量不明。
 
-    節點名稱讀平台自己的節點紀錄（``get_nodes_for_connection``），不問 PVE；
-    某個這樣的連線連節點名稱都拿不到時拋 ``ProxmoxError``，不可當成那裡沒人在用。
+    ``listed`` 是掃描當下真的列出過機器的連線。節點屬於哪條連線讀平台自己的
+    節點紀錄（``get_connection_id_for_node``、``get_nodes_for_connection``），
+    不問 PVE。
+
+    - ``node`` 在紀錄裡、有歸屬的連線：那條連線有列出過就回空的，沒有（連不上
+      被略過、列清單失敗、或連線已停用所以根本沒掃）就回它的每個節點。要有
+      「列出過」的證據才算讀得到，不看它在不在事後另外查的連線清單裡。別的
+      連線列不出機器不影響這台：顯卡的空位只算機器自己那條連線的節點。
+    - 其餘的不知道在哪條連線上（``node`` 不在紀錄裡：剛加進叢集還沒同步；或
+      紀錄沒有歸屬連線的舊節點）：每條連線都列出過就回空的，否則回 ``node``
+      加上所有沒有歸屬連線的節點（``free_slots_by_node`` 這時的候選就是這
+      一組），不可當成那裡沒人在用。
     """
-    nodes: set[str] = set()
-    for key in list_connection_keys():
-        if key in listed:
-            continue
-        names = get_nodes_for_connection(key)
-        if not names:
-            raise ProxmoxError(
-                f"Proxmox connection {key} could not list its VMs and its nodes "
-                "are unknown; GPU usage cannot be checked"
-            )
-        nodes |= names
-    return frozenset(nodes)
+    connection_id = get_connection_id_for_node(node)
+    members = get_nodes_for_connection(connection_id)
+    if connection_id is not None and node in members:
+        return frozenset() if connection_id in listed else frozenset(members)
+    if all(key in listed for key in list_connection_keys()):
+        return frozenset()
+    return frozenset(members | {node})
 
 
-def usage_scan() -> UsageScan:
-    """顯卡調整算空位用的嚴格版：用量，加上用量不明的節點。
+def usage_scan(node: str) -> UsageScan:
+    """顯卡調整算空位用的嚴格版：用量，加上用量不明的節點。``node`` 是要調整的
+    機器所在的節點。
 
     ``unreadable_nodes`` 含：有 VM 設定讀不到的節點（節點離線時上面的 VM 都讀
-    不到），以及這次列不出機器的連線（連不上或列清單失敗）的每個節點；最後
-    那種連節點名稱都拿不到時拋錯。整次掃描失敗時例外也往上拋，不像
-    ``get_gpu_used_slots_by_node`` 那樣當成沒人在用。呼叫端要把
-    ``unreadable_nodes`` 上的空位當成 0。
+    不到），以及 ``node`` 所在的連線這次沒列出機器（連不上或列清單失敗）時那條
+    連線的每個節點（別的連線列不出機器不算；``node`` 不知道在哪條連線上時的
+    算法見 ``_unlisted_nodes_around``）。
+    整次掃描失敗時例外往上拋，不像 ``get_gpu_used_slots_by_node`` 那樣當成沒人
+    在用。呼叫端要把 ``unreadable_nodes`` 上的空位當成 0。
 
-    用量和 ``_build_usage_map`` 同一份快取；列不出機器的連線有哪些節點每次呼叫
-    時另外查（連線清單與節點紀錄各有自己的短期快取）。
+    用量和 ``_build_usage_map`` 同一份快取；哪些連線沒列出機器、``node`` 屬於
+    哪條連線每次呼叫時另外查（連線清單與節點紀錄各有自己的短期快取）。
     """
     scan = _cached_usage_scan()
-    unlisted = _unlisted_connection_nodes(scan.listed_connections)
+    unlisted = _unlisted_nodes_around(node, scan.listed_connections)
     if not unlisted:
         return scan
     return scan._replace(unreadable_nodes=scan.unreadable_nodes | unlisted)
 
 
-def usage_unreadable_nodes() -> frozenset[str]:
+def usage_unreadable_nodes(node: str) -> frozenset[str]:
     """嚴格版 ``usage_scan`` 的 ``unreadable_nodes``（同一份快取、同樣會拋錯）。"""
-    return usage_scan().unreadable_nodes
+    return usage_scan(node).unreadable_nodes
 
 
 def invalidate_caches() -> None:

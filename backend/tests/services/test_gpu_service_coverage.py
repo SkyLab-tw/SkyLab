@@ -506,8 +506,12 @@ def test_scan_usage_map_collects_hostpci(monkeypatch, caplog) -> None:
     assert second["gpu0"][0].allocated_vram_mb == 0
     # 讀不到的節點和用量在同一份快取；唯一的連線 a 有列出機器，不另外加節點
     monkeypatch.setattr(gpu_service, "list_connection_keys", lambda: ["a"])
-    assert gpu_service.usage_unreadable_nodes() == frozenset({"pve1"})
-    assert gpu_service.usage_scan().unreadable_nodes == frozenset({"pve1"})
+    monkeypatch.setattr(gpu_service, "get_connection_id_for_node", lambda node: "a")
+    monkeypatch.setattr(
+        gpu_service, "get_nodes_for_connection", lambda key: {"pve1", "pve2"}
+    )
+    assert gpu_service.usage_unreadable_nodes("pve1") == frozenset({"pve1"})
+    assert gpu_service.usage_scan("pve1").unreadable_nodes == frozenset({"pve1"})
 
 
 def test_scan_usage_map_one_error_for_many_unreadable_vms(
@@ -550,9 +554,9 @@ def test_whole_scan_failure_strict_raises_but_placement_view_stays_empty(
 
     monkeypatch.setattr(gpu_service, "iter_connection_clients", broken)
     with pytest.raises(RuntimeError):
-        gpu_service.usage_scan()
+        gpu_service.usage_scan("pve1")
     with pytest.raises(RuntimeError):
-        gpu_service.usage_unreadable_nodes()
+        gpu_service.usage_unreadable_nodes("pve1")
     assert gpu_service.get_gpu_used_slots_by_node("gpu0") == {}
 
 
@@ -579,6 +583,9 @@ def _two_connections(
     monkeypatch.setattr(
         gpu_service, "get_nodes_for_connection", lambda key: set(known.get(key, ()))
     )
+    # 節點 → 所屬連線；節點紀錄裡沒有的節點查不到，回 None（和真的一樣）
+    owner = {name: key for key, names in known.items() for name in names}
+    monkeypatch.setattr(gpu_service, "get_connection_id_for_node", owner.get)
     machines = {
         "client-a": [
             {"type": "qemu", "vmid": 100, "node": "pve1", "status": "running"}
@@ -613,33 +620,89 @@ def test_strict_scan_counts_every_node_of_a_connection_that_listed_nothing(
     monkeypatch, reachable, failing
 ) -> None:
     """連線 b 列不出機器（列清單失敗，或連不上被 ``iter_connection_clients``
-    略過）：嚴格版把 b 的每個節點都算成讀不到，a 照常。"""
+    略過）：機器在 b 上時，嚴格版把 b 的每個節點都算成讀不到；機器在 a 上時
+    不受影響。"""
     _two_connections(monkeypatch, reachable=reachable, failing=failing)
 
-    scan = gpu_service.usage_scan()
+    scan = gpu_service.usage_scan("pve3")
 
     assert scan.unreadable_nodes == frozenset({"pve3", "pve4"})
-    assert gpu_service.usage_unreadable_nodes() == frozenset({"pve3", "pve4"})
+    assert gpu_service.usage_unreadable_nodes("pve4") == frozenset({"pve3", "pve4"})
+    assert gpu_service.usage_unreadable_nodes("pve1") == frozenset()
     assert [item.vmid for item in scan.usage["gpu0"]] == [100]
     assert "gpu1" not in scan.usage
 
 
-def test_strict_scan_raises_when_nodes_of_unlisted_connection_are_unknown(
+def test_strict_scan_unlisted_connection_without_node_records_spares_other_connections(
     monkeypatch,
 ) -> None:
-    """列不出機器的連線連節點名稱也拿不到：拋錯，不當成那裡沒人在用。"""
+    """列不出機器的連線 b 在平台上還沒有節點紀錄（剛新增、連不上）：a 上的機器
+    不受影響、不拋錯。不在節點紀錄裡的節點不知道屬於哪條連線，算成讀不到。"""
     _two_connections(monkeypatch, failing=("b",), nodes={"a": {"pve1", "pve2"}})
 
-    with pytest.raises(ProxmoxError, match="b"):
-        gpu_service.usage_scan()
-    with pytest.raises(ProxmoxError):
-        gpu_service.usage_unreadable_nodes()
+    assert gpu_service.usage_unreadable_nodes("pve1") == frozenset()
+    assert gpu_service.usage_scan("pve2").unreadable_nodes == frozenset()
+    assert gpu_service.usage_unreadable_nodes("pve9") == frozenset({"pve9"})
+
+
+_WITH_UNASSIGNED = {**_CONNECTION_NODES, None: {"old1", "old2"}}
+
+
+def test_strict_scan_unassigned_nodes_are_unknown_when_any_connection_listed_nothing(
+    monkeypatch,
+) -> None:
+    """節點紀錄沒有歸屬連線的舊節點（``connection_id`` 是 NULL）不知道在哪條連線
+    上：有連線列不出機器時，這些節點全部算讀不到；不在紀錄裡的節點連同它們
+    一起算（``free_slots_by_node`` 的候選就是這一組）。"""
+    _two_connections(monkeypatch, failing=("a",), nodes=_WITH_UNASSIGNED)
+
+    assert gpu_service.usage_unreadable_nodes("old1") == frozenset({"old1", "old2"})
+    assert gpu_service.usage_unreadable_nodes("pve9") == frozenset(
+        {"pve9", "old1", "old2"}
+    )
+    assert gpu_service.usage_unreadable_nodes("pve3") == frozenset()
+
+
+def test_strict_scan_unassigned_nodes_are_fine_when_every_connection_listed(
+    monkeypatch,
+) -> None:
+    _two_connections(monkeypatch, nodes=_WITH_UNASSIGNED)
+
+    assert gpu_service.usage_unreadable_nodes("old1") == frozenset()
+
+
+def test_strict_scan_needs_proof_that_the_machines_connection_listed(
+    monkeypatch,
+) -> None:
+    """連線清單事後讀不到（退回單一的 ``None``）時，不能因為機器的連線「不在
+    沒列出的清單裡」就當成讀得到：要掃描當下真的列出過那條連線才算。"""
+    _two_connections(monkeypatch, failing=("b",))
+    assert gpu_service.usage_unreadable_nodes("pve3") == frozenset({"pve3", "pve4"})
+
+    # 掃描結果還在快取裡；這時連線清單讀取失敗、退回 [None]
+    monkeypatch.setattr(gpu_service, "list_connection_keys", lambda: [None])
+
+    assert gpu_service.usage_unreadable_nodes("pve3") == frozenset({"pve3", "pve4"})
+    assert gpu_service.usage_unreadable_nodes("pve1") == frozenset()
+    assert gpu_service.usage_unreadable_nodes("pve9") == frozenset({"pve9"})
+
+
+def test_strict_scan_node_of_a_connection_that_is_never_scanned(monkeypatch) -> None:
+    """停用的連線不在掃描範圍裡：它的節點沒有「列出過」的證據，算讀不到。"""
+    _two_connections(
+        monkeypatch, nodes={**_CONNECTION_NODES, "c": {"pve5", "pve6"}}
+    )
+
+    assert gpu_service.usage_unreadable_nodes("pve5") == frozenset({"pve5", "pve6"})
+    assert gpu_service.usage_unreadable_nodes("pve1") == frozenset()
 
 
 def test_strict_scan_all_connections_listed_has_no_extra_nodes(monkeypatch) -> None:
     _two_connections(monkeypatch)
 
-    assert gpu_service.usage_unreadable_nodes() == frozenset()
+    assert gpu_service.usage_unreadable_nodes("pve1") == frozenset()
+    # 每條連線都列得出機器時，不在節點紀錄裡的節點也照常算
+    assert gpu_service.usage_unreadable_nodes("pve9") == frozenset()
 
 
 @pytest.mark.parametrize(
@@ -659,6 +722,7 @@ def test_lenient_callers_unchanged_when_a_connection_lists_nothing(
 
     monkeypatch.setattr(gpu_service, "list_connection_keys", forbidden)
     monkeypatch.setattr(gpu_service, "get_nodes_for_connection", forbidden)
+    monkeypatch.setattr(gpu_service, "get_connection_id_for_node", forbidden)
 
     usage = gpu_service._build_usage_map()
     assert set(usage) == {"gpu0"}
