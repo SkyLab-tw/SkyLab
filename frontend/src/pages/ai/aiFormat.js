@@ -7,9 +7,12 @@ export function presetToBucket(preset) {
   return preset === "7d" ? "hour" : "day";
 }
 
+/* 999,950 以上四捨五入到一位小數會變成「1000.0K」，直接寫成 M */
+const usesMillions = (n) => n >= 1_000_000 || (n / 1_000).toFixed(1) === "1000.0";
+
 export function formatTokens(n) {
   if (n == null) return "—";
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (usesMillions(n)) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(n);
 }
@@ -17,7 +20,7 @@ export function formatTokens(n) {
 /* 圖表 y 軸刻度用：同 formatTokens 的 K／M 寫法，但整數不帶「.0」（45K、1.5K、2M） */
 export function formatTokensAxis(n) {
   const trim = (value) => String(Number(value.toFixed(1)));
-  if (n >= 1_000_000) return `${trim(n / 1_000_000)}M`;
+  if (usesMillions(n)) return `${trim(n / 1_000_000)}M`;
   if (n >= 1_000) return `${trim(n / 1_000)}K`;
   return String(Math.round(n));
 }

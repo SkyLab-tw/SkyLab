@@ -60,9 +60,10 @@ class PlacementRequest(BaseModel):
         if memory_gb is not None and "memory_mb" not in data and "ram_mb" not in data:
             try:
                 data["memory_mb"] = int(float(memory_gb) * 1024)
-            except (TypeError, ValueError):
-                # 無法換算時保留原始輸入，交由後續欄位驗證處理
-                pass
+            except (TypeError, ValueError, OverflowError) as exc:
+                # 換算不了就擋下：memory_gb 不是模型欄位，留著不處理等於默默改用
+                # 預設的記憶體大小（inf 則是 int() 拋 OverflowError）
+                raise ValueError("memory_gb must be a finite number") from exc
         return data
 
 

@@ -903,7 +903,8 @@ def usage_details(payload: Any) -> tuple[int, int, bool, str | None]:
             True,
             str(model)[:255] if model else None,
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError：JSON 的 1e999 會被讀成無限大，int() 拋的不是 ValueError
         return 0, 0, True, str(model)[:255] if model else None
 
 

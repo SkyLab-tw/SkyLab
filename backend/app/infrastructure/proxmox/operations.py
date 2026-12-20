@@ -1227,6 +1227,9 @@ def delete_resource(
 # ---------------------------------------------------------------------------
 
 
+_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+
+
 def _is_usable_ipv4(ip: str) -> bool:
     """過濾 loopback、link-local、multicast 等不可用的 IPv4 位址。
 
@@ -1246,6 +1249,8 @@ def _is_usable_ipv4(ip: str) -> bool:
         or addr.is_unspecified
         or addr.is_multicast
         or addr.is_reserved
+        # 0.0.0.0/8（RFC 1122 this network）：is_unspecified 只涵蓋 0.0.0.0 一個位址
+        or addr in _THIS_NETWORK
     )
 
 

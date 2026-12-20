@@ -52,7 +52,7 @@ export function rosterProblemNotices(result, t) {
   if (invalid.length) notices.push(t("RosterRefusal.invalidEmail", { list: joinList(invalid) }));
   const byKey = new Map();
   for (const { email, reason } of result?.unavailable ?? []) {
-    const key = REFUSAL_KEYS[reason] ?? "RosterRefusal.other";
+    const key = Object.hasOwn(REFUSAL_KEYS, reason) ? REFUSAL_KEYS[reason] : "RosterRefusal.other";
     byKey.set(key, [...(byKey.get(key) ?? []), email]);
   }
   for (const [key, emails] of byKey) notices.push(t(key, { list: joinList(emails) }));

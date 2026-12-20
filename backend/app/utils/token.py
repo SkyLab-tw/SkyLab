@@ -48,7 +48,10 @@ def decode_password_reset_token(token: str) -> tuple[str, int] | None:
         version = int(decoded_token.get("ver", 0))
     except (TypeError, ValueError):
         return None
-    return str(decoded_token["sub"]), version
+    subject = decoded_token.get("sub")
+    if not isinstance(subject, str):
+        return None
+    return subject, version
 
 
 __all__ = [

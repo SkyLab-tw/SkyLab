@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from app.domain.placement import advisor
 from app.domain.placement import config as placement_config
@@ -224,8 +225,10 @@ def test_node_balance_score_zero_totals() -> None:
 # ---------------------------------------------------------------- schemas
 
 
-def test_placement_request_memory_gb_unparseable_keeps_default() -> None:
-    assert PlacementRequest.model_validate({"memory_gb": "lots"}).memory_mb == 2048
+def test_placement_request_memory_gb_unparseable_is_rejected() -> None:
+    # 換算不了就擋下，不默默改用預設的 2048 MB
+    with pytest.raises(ValidationError):
+        PlacementRequest.model_validate({"memory_gb": "lots"})
 
 
 def test_placement_request_non_dict_raw_passthrough() -> None:
