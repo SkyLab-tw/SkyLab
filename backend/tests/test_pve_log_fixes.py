@@ -609,6 +609,12 @@ class _FakeProxmox:
         return _FakeProxmox._Nodes(self)
 
 
+def _page_vmids(page: dict[str, Any]) -> list[int]:
+    """分頁表格這一頁的 vmid（工具依 vmid 排好）。"""
+    column = page["columns"].index("vmid")
+    return [row[column] for row in page["rows"]]
+
+
 def _patch_collector_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(collector.settings, "collector_retry_attempts", 1)
     monkeypatch.setattr(collector.settings, "collector_retry_backoff", 0)
@@ -635,7 +641,8 @@ def test_tool_context_aggregates_all_connections(
 
     context = collector.PveToolContext()
     resources = context.execute("get_resources", {})
-    assert sorted(item["vmid"] for item in resources) == [101, 201]
+    assert _page_vmids(resources) == [101, 201]
+    assert resources["by_node"] == {"pve-a": {"running": 1}, "pve-b": {"running": 1}}
     assert sorted(item["node"] for item in context.execute("get_nodes", {})) == [
         "pve-a",
         "pve-b",
@@ -673,7 +680,7 @@ def test_unreachable_connection_is_reported_not_treated_as_missing(
     assert "不存在" in result["error"]
     assert "201" not in result["error"]
     assert context.errors
-    assert [item["vmid"] for item in context.execute("get_resources", {})] == [101]
+    assert _page_vmids(context.execute("get_resources", {})) == [101]
 
 
 def test_single_default_connection_fallback(
@@ -686,7 +693,7 @@ def test_single_default_connection_fallback(
 
     context = collector.PveToolContext()
     assert context.execute("get_cluster", {})["cluster_name"] == "a"
-    assert [item["vmid"] for item in context.execute("get_resources", {})] == [101]
+    assert _page_vmids(context.execute("get_resources", {})) == [101]
 
 
 # ---------------------------------------------------------------------------
