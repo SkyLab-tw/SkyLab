@@ -18,6 +18,7 @@ cloudbase-init 設的密碼不到三類會被系統拒絕，機器就登不進�
 
 import re
 import secrets
+import unicodedata
 
 from app.utils.sha512_crypt import sha512_crypt
 
@@ -46,17 +47,34 @@ def generate_login_password() -> str:
             return password
 
 
-def _char_category(ch: str) -> str:
-    if ch.isupper():
-        return "upper"
-    if ch.islower():
-        return "lower"
-    if ch.isdigit():
+# 微軟文件「Password must meet complexity requirements」列出的特殊字元。清單
+# 以外的符號（空白、反斜線、€、£、表情符號…）Windows 不算任何一類，所以這裡
+# 也不算：寧可多要求一類，也不要放行一組 Windows 會拒絕的密碼。
+_WINDOWS_SPECIAL_CHARS = frozenset("'-!\"#$%&()*,./:;?@[]^_`{|}~+<=>")
+_WINDOWS_DIGITS = frozenset("0123456789")
+
+
+def _char_category(ch: str) -> str | None:
+    """Windows 把這個字元算成哪一類；不算任何一類回 ``None``。
+
+    以 Unicode 一般類別判斷，前端 `utils/windowsPassword.js` 的 `charCategory`
+    用同一份定義（``\\p{Lu}``／``\\p{Ll}``／``\\p{L}``）。不要改回
+    ``str.isupper()``／``isdigit()``：它們和 JavaScript 的大小寫轉換對不上
+    （``ª`` 算小寫、``²`` 算數字），兩邊會對同一組密碼給出不同結果。
+    """
+    if ch in _WINDOWS_DIGITS:
         return "digit"
-    if ch.isalpha():
+    if ch in _WINDOWS_SPECIAL_CHARS:
+        return "symbol"
+    category = unicodedata.category(ch)
+    if category == "Lu":
+        return "upper"
+    if category == "Ll":
+        return "lower"
+    if category.startswith("L"):
         # 沒有大小寫之分的字母（中日文等），Windows 另算一類
         return "letter"
-    return "symbol"
+    return None
 
 
 def windows_password_issues(
@@ -64,13 +82,14 @@ def windows_password_issues(
 ) -> list[str]:
     """Windows 密碼複雜度（passfilt）不滿足的項目；空清單代表通過。
 
-    - ``categories``：大寫、小寫、數字、符號、其他字母五類至少三類
+    - ``categories``：大寫、小寫、數字（0–9）、符號（微軟列出的那 31 個）、
+      其他字母五類至少三類；不屬於這五類的字元不計
     - ``username``：不可包含帳號名稱（不分大小寫；帳號名稱 3 字以上才檢查）
 
     最短長度是另一條原則，由各入口的 schema 管（至少 8 碼）。
     """
     issues: list[str] = []
-    if len({_char_category(ch) for ch in password}) < 3:
+    if len({_char_category(ch) for ch in password} - {None}) < 3:
         issues.append("categories")
     if len(username) >= 3 and username.lower() in password.lower():
         issues.append("username")

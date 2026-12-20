@@ -1,3 +1,4 @@
+import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   WINDOWS_PASSWORD_RULES,
@@ -51,6 +52,75 @@ describe("windowsCategoryShortfall", () => {
       need: 1,
       missing: ["uppercase", "digit", "symbol"],
     });
+  });
+});
+
+/* 後端 `backend/tests/properties/test_login_password_properties.py` 有同一張表；改一邊要改另一邊。
+ * 後半是兩邊曾經分到不同類、或 Windows 根本不計的字元。 */
+const CATEGORY_SAMPLES = [
+  ["A", "uppercase"], ["É", "uppercase"], ["Ω", "uppercase"], ["Я", "uppercase"], ["ϒ", "uppercase"],
+  ["a", "lowercase"], ["ß", "lowercase"], ["é", "lowercase"], ["ω", "lowercase"], ["я", "lowercase"],
+  ["0", "digit"], ["5", "digit"], ["9", "digit"],
+  ["!", "symbol"], ["#", "symbol"], ["_", "symbol"], ["~", "symbol"], ["`", "symbol"],
+  ["學", "letter"], ["あ", "letter"], ["한", "letter"], ["ª", "letter"], ["ǅ", "letter"],
+  [" ", null], ["\\", null], ["€", null], ["£", null], ["²", null], ["１", null],
+  ["٣", null], ["🄰", null], ["😀", null], ["\t", null],
+];
+
+const SUGGESTED = ["uppercase", "lowercase", "digit", "symbol"];
+
+/* charCategory 沒有匯出：從單一字元的 shortfall 還原它被算成哪一類 */
+function categoryOf(ch) {
+  const { need, missing } = windowsCategoryShortfall(ch);
+  const present = SUGGESTED.filter((name) => !missing.includes(name));
+  if (present.length > 0) return present[0];
+  return need === 3 ? null : "letter";
+}
+
+describe("character categories", () => {
+  it.each(CATEGORY_SAMPLES)("classifies %j as %s", (ch, expected) => {
+    expect(categoryOf(ch)).toBe(expected);
+  });
+
+  it("counts every documented special character as a symbol and 0-9 as digits", () => {
+    const documented = "'-!\"#$%&()*,./:;?@[]^_`{|}~+<=>";
+    expect(new Set(documented).size).toBe(31);
+    expect(new Set([...documented].map(categoryOf))).toEqual(new Set(["symbol"]));
+    expect(new Set([..."0123456789"].map(categoryOf))).toEqual(new Set(["digit"]));
+  });
+
+  it.each(["abcdefg1€", "abcdefg1 ", "ABCDEFG1\\", "abcdefg１!", "abcdefg²!"])(
+    "rejects %s: characters Windows ignores do not count as a category",
+    (password) => {
+      expect(windowsPasswordIssues(password)).toEqual(["windowsCategories"]);
+    },
+  );
+
+  it("agrees with the count of distinct categories for any text", async () => {
+    await fc.assert(
+      fc.property(fc.string({ unit: "binary", maxLength: 40 }), (password) => {
+        const categories = new Set([...password].map(categoryOf).filter(Boolean));
+        const { need } = windowsCategoryShortfall(password);
+        expect(need).toBe(Math.max(0, 3 - categories.size));
+        expect(windowsPasswordIssues(password).includes("windowsCategories")).toBe(
+          categories.size < 3,
+        );
+      }),
+    );
+  });
+
+  it("never needs more categories after characters are added", async () => {
+    await fc.assert(
+      fc.property(
+        fc.string({ unit: "binary", maxLength: 30 }),
+        fc.string({ unit: "binary", maxLength: 30 }),
+        fc.string({ unit: "binary", maxLength: 30 }),
+        (before, password, after) => {
+          const { need } = windowsCategoryShortfall(password);
+          expect(windowsCategoryShortfall(before + password + after).need).toBeLessThanOrEqual(need);
+        },
+      ),
+    );
   });
 });
 
