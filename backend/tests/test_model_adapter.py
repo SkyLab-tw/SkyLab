@@ -121,13 +121,18 @@ def test_qwen_overrides_xhigh_and_preserves_other_template_settings(legacy_bool)
     assert adapter.adapt_chat_request(wire) == wire
 
 
-def test_birc_llm_turns_thinking_off_with_top_level_effort() -> None:
+def test_birc_llm_reasons_at_low_with_a_reasoning_reserve() -> None:
     profile = adapter.load_model_profiles().models["BIRC-LLM"]
-    assert (profile.thinking, profile.thinking_parameter) == ("none", "reasoning_effort")
-    wire = adapter.adapt_chat_request(_payload("BIRC-LLM"))
-    assert wire["reasoning_effort"] == "none"
+    assert (profile.thinking, profile.thinking_parameter) == ("low", "reasoning_effort")
+    assert profile.reasoning_reserve_tokens == 2048
+    payload = _payload("BIRC-LLM")
+    original = copy.deepcopy(payload)
+    wire = adapter.adapt_chat_request(payload)
+    assert payload == original
+    assert wire["reasoning_effort"] == "low"
+    # 推理也算在 max_tokens 裡：功能給的輸出預算之外再加上預留
+    assert wire["max_tokens"] == 128 + 2048
     assert wire["chat_template_kwargs"] == {"custom": "keep"}
-    assert adapter.adapt_chat_request(wire) == wire
     tools = _payload("BIRC-LLM")
     tools.update(tools=[{"type": "function"}], tool_choice="auto")
     assert adapter.adapt_chat_request(tools)["tool_choice"] == "auto"
@@ -303,7 +308,7 @@ GATEWAY = "BIRC-LLM"
 
 @pytest.mark.parametrize("level", ["low", "medium", "high"])
 def test_explicit_thinking_level_overrides_the_model_default(level: str) -> None:
-    # 頂層 reasoning_effort 的模型：全模型預設是關的閘道模型也一樣照要求的強度送
+    # 頂層 reasoning_effort 的模型：照要求的強度送
     for model in (GPT, GATEWAY):
         wire = adapter.adapt_chat_request(_payload(model), thinking=level)
         assert wire["reasoning_effort"] == level
@@ -337,11 +342,10 @@ def test_effort_only_models_refuse_to_disable_reasoning() -> None:
         adapter.adapt_chat_request(_payload(GPT), thinking="none")
 
 
-def test_top_level_effort_none_is_sent_where_the_profile_says_the_model_takes_it() -> None:
-    """設定檔寫了 "none" 的頂層 reasoning_effort 模型收得下關閉，照送不改寫。"""
-    wire = adapter.adapt_chat_request(_payload(GATEWAY), thinking="none")
-    assert wire["reasoning_effort"] == "none"
-    assert wire["chat_template_kwargs"] == {"custom": "keep"}
+def test_birc_llm_refuses_to_disable_reasoning() -> None:
+    """NemoChonk 只有 low／high／max，沒有關閉；要求關閉直接拒絕。"""
+    with pytest.raises(adapter.ModelAdapterError, match="cannot disable reasoning"):
+        adapter.adapt_chat_request(_payload(GATEWAY), thinking="none")
 
 
 def test_explicit_level_still_ignores_legacy_payload_fields() -> None:
@@ -357,9 +361,8 @@ def test_unknown_thinking_level_is_rejected() -> None:
 
 
 def test_check_thinking_is_declared_per_model() -> None:
-    # 只有設定檔明講的模型才覆寫遵循檢查的 thinking；其餘沿用全模型預設
-    assert adapter.check_thinking_override(GATEWAY) == "none"
-    for model in (GPT, GEMMA, QWEN, "not-registered"):
+    # 只有設定檔明講的模型才覆寫遵循檢查的 thinking；目前登錄的模型都沿用全模型預設
+    for model in (GPT, GEMMA, QWEN, GATEWAY, "not-registered"):
         assert adapter.check_thinking_override(model) is None
 
 
@@ -377,3 +380,25 @@ def test_declaring_check_thinking_none_lets_a_top_level_effort_model_switch_off(
     assert adapter.check_thinking_override(GPT) == "none"
     wire = adapter.adapt_chat_request(_payload(GPT), thinking="none")
     assert wire["reasoning_effort"] == "none"
+
+
+def test_reasoning_reserve_is_added_only_while_reasoning(monkeypatch, tmp_path) -> None:
+    """預留只在推理開著時加；關掉推理、沒設預留或 max_tokens 不是整數都照原樣送。"""
+    config = _config()
+    config["models"][GATEWAY]["check_thinking"] = "none"
+    _config_file(monkeypatch, tmp_path, config)
+    assert adapter.adapt_chat_request(_payload(GATEWAY), thinking="none")["max_tokens"] == 128
+    assert adapter.adapt_chat_request(_payload(GATEWAY), thinking="high")["max_tokens"] == 2176
+    assert adapter.adapt_chat_request(_payload(GPT))["max_tokens"] == 128
+    no_budget = _payload(GATEWAY)
+    del no_budget["max_tokens"]
+    assert "max_tokens" not in adapter.adapt_chat_request(no_budget)
+
+
+@pytest.mark.parametrize("reserve", [-1, 8193, "2048"])
+def test_reasoning_reserve_must_be_a_bounded_int(monkeypatch, tmp_path, reserve) -> None:
+    config = _config()
+    config["models"][GATEWAY]["reasoning_reserve_tokens"] = reserve
+    _config_file(monkeypatch, tmp_path, config)
+    with pytest.raises(adapter.ModelAdapterError):
+        adapter.load_model_profiles()

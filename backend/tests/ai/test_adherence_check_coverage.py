@@ -193,17 +193,20 @@ async def test_an_overridden_check_still_fails_closed() -> None:
     assert result.reason_code is AdherenceReason.CHECK_FAILED
 
 
-async def test_models_that_declare_check_thinking_get_it_passed_explicitly() -> None:
+async def test_models_that_declare_check_thinking_get_it_passed_explicitly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """推理比較多話的模型在 128 token 內寫不完結果；設定檔指定檢查時關掉推理。"""
+    monkeypatch.setattr(adherence_check, "check_thinking_override", lambda _model: "none")
     client = _Recorder(_ALLOWED)
-    await _check(client, model="BIRC-LLM")
+    await _check(client, model="declares-check-thinking")
     _payload, kwargs = client.calls[0]
     assert kwargs["thinking"] == "none"
 
 
 @pytest.mark.parametrize(
     "model",
-    ["gpt-oss-120B", "gemma4-26b-a4b-it", "Qwen/Qwen3.8-27B", "not-registered"],
+    ["gpt-oss-120B", "gemma4-26b-a4b-it", "Qwen/Qwen3.8-27B", "BIRC-LLM", "not-registered"],
 )
 async def test_other_models_keep_their_model_wide_thinking(model: str) -> None:
     client = _Recorder(_ALLOWED)

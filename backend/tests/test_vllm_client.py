@@ -594,7 +594,7 @@ async def test_real_checker_uses_model_low_with_unchanged_schema_and_budget(
             "reasoning_effort": "low",
         }
     assert wire["response_format"]["json_schema"]["schema"] == adherence_result_schema()
-    assert seen[0].extensions["timeout"]["read"] == 20.0
+    assert seen[0].extensions["timeout"]["read"] == 40.0
     if expected_reason == "check_failed":
         assert result.completion_tokens == 128
 
@@ -718,8 +718,9 @@ async def test_without_an_explicit_level_the_model_default_still_applies():
         _agent_payload("BIRC-LLM"), profile=VLLMRequestProfile.COMPLEX_AGENT
     )
     wire = json.loads(seen[0].content)
-    # BIRC-LLM 的全模型預設是關閉推理，用頂層 reasoning_effort="none" 送
-    assert wire["reasoning_effort"] == "none"
+    # BIRC-LLM 的全模型預設是 low，推理預留加在功能的輸出預算上
+    assert wire["reasoning_effort"] == "low"
+    assert wire["max_tokens"] == 4096 + 2048
     assert "chat_template_kwargs" not in wire
 
 
@@ -744,8 +745,8 @@ async def test_invalid_thinking_level_is_rejected_before_transport():
         )
 
 
-async def test_real_checker_turns_thinking_off_where_the_profile_says_so():
-    """BIRC-LLM 的推理在 128 token 內寫不完檢查結果；設定檔指定檢查關掉推理。"""
+async def test_real_checker_keeps_its_output_budget_and_adds_the_reasoning_reserve():
+    """BIRC-LLM 關不掉推理，檢查在 128 token 輸出之外另有推理預留。"""
     from app.ai.adherence_check import check_adherence
     from app.ai.role_contracts import OutputMode, RoleContract, adherence_result_schema
 
@@ -786,8 +787,8 @@ async def test_real_checker_turns_thinking_off_where_the_profile_says_so():
     assert len(seen) == 1
     wire = json.loads(seen[0].content)
     assert wire["model"] == "BIRC-LLM"
-    assert wire["max_tokens"] == 128
-    assert wire["reasoning_effort"] == "none"
+    assert wire["max_tokens"] == 128 + 2048
+    assert wire["reasoning_effort"] == "low"
     assert "chat_template_kwargs" not in wire
     assert wire["messages"][0] == {"role": "system", "content": "只擋三種情況。"}
     assert json.loads(wire["messages"][1]["content"]) == {

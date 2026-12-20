@@ -1,6 +1,8 @@
 # System AI request contracts, keyed by the exact VLLM_MODEL_NAME / served-model-name.
 # Thinking is model-wide and overrides legacy enable_thinking/reasoning_effort inputs.
-# Sampling, token budgets, timeouts and checker policy remain in the existing backend.
+# Sampling, token budgets, timeouts and checker policy remain in the existing backend;
+# reasoning_reserve_tokens (models whose thinking cannot be turned off) is added to
+# max_tokens whenever thinking is not "none", so feature budgets stay output-only.
 # Restart the backend after editing this file; no automatic model-family fallback.
 # A feature may request a different thinking level per call (the assistant uses
 # its own level from system-ai.json); models with only an on/off switch treat
@@ -38,22 +40,20 @@ models:
     native_tool_calls: true
     tool_choice_modes: ["auto", "none", "required", "named"]
 
-  # BIRC-LLM is an OpenAI-compatible gateway alias (LiteLLM) serving
-  # Qwen3.8-Flash-Next; left alone, the served default is high effort. The official
-  # card lists reasoning_effort xhigh/medium/low and enable_thinking via
-  # chat_template_kwargs, but this deployment keeps thinking on under json_schema
-  # (the adherence check then truncates at 128 tokens and fails closed) regardless
-  # of enable_thinking=false or effort=low. The top-level reasoning_effort is the
-  # field that works: "none" turns thinking off and low/medium/high grade it
-  # (verified live). Model-wide thinking is off; the assistant asks for its own
-  # level per call, and checks state "none" explicitly so they stay off even if
-  # the model-wide level is raised later.
-  # vLLM recipe: --reasoning-parser qwen3 --enable-auto-tool-choice
-  # --tool-call-parser qwen3_coder, so native tool calls are available.
+  # BIRC-LLM is an OpenAI-compatible gateway alias (LiteLLM). Since 2026-12 it
+  # serves mistralai/NemoChonk-Nano-95B-A7B-Preview. The card offers top-level
+  # reasoning_effort low/high/max (default high) and no way to turn thinking off;
+  # live, "none" is accepted but still reasons. Reasoning comes back in
+  # reasoning_content (--reasoning-parser mistral), so content holds only the
+  # answer. Reasoning counts against max_tokens: at low, the 128-token adherence
+  # check needed up to ~1350 reasoning tokens (verified live 2026-12-20), so the
+  # reserve below is added on top of every feature's output budget.
+  # Card sampling: temperature=1.0, top_p=1.0, min_p=0.005 (set per feature).
+  # vLLM recipe: --tool-call-parser mistral --enable-auto-tool-choice.
   "BIRC-LLM":
-    thinking: "none"
+    thinking: "low"
     thinking_parameter: reasoning_effort
-    check_thinking: "none"
+    reasoning_reserve_tokens: 2048
     response_formats: ["json_object", "json_schema"]
     native_tool_calls: true
     tool_choice_modes: ["auto", "none", "required", "named"]

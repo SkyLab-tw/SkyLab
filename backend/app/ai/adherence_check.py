@@ -25,7 +25,9 @@ from app.infrastructure.ai.model_adapter import (
 logger = logging.getLogger(__name__)
 
 ADHERENCE_MAX_TOKENS = 128
-_TIMEOUT_SECONDS = 20.0
+# 關不掉推理的模型（NemoChonk）要先推理才寫結果；閘道約 66 tok/s 時，20 秒只寫得完
+# 約 1300 token，推理預留形同被逾時卡住（實測 2026-12-20）
+_TIMEOUT_SECONDS = 40.0
 
 _ROLE_POLICIES = {
     "template_recommendation": (
@@ -183,9 +185,10 @@ async def check_adherence(
                 "content": json.dumps(data, ensure_ascii=False, separators=(",", ":")),
             },
         ],
-        "temperature": 0.2,
-        "top_p": 0.95,
-        "top_k": 64,
+        # NemoChonk 模型卡建議的取樣；推理開著時低溫並沒有讓判斷更穩（實測誤擋率相同）
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005,
         "max_tokens": ADHERENCE_MAX_TOKENS,
         "stream": False,
         "response_format": {

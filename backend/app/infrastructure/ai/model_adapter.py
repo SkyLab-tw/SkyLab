@@ -39,6 +39,9 @@ class ModelProfile(BaseModel):
     # 遵循檢查的輸出上限很緊（128 token，推理也算在內）。推理比較多話的模型開著
     # 推理會在寫出結果前就被截斷，可以在這裡指定檢查改用「關」；不設就沿用 thinking。
     check_thinking: Literal["none"] | None = None
+    # 關不掉推理的模型，推理也算在 max_tokens 裡。thinking 不是 "none" 時，把這個數
+    # 加到送出的 max_tokens 上，各功能自己的預算仍只代表看得到的輸出。
+    reasoning_reserve_tokens: int = Field(default=0, ge=0, le=8192)
 
     @field_validator("response_formats", "tool_choice_modes", mode="before")
     @classmethod
@@ -130,7 +133,8 @@ def adapt_chat_request(
 
     ``thinking`` 是呼叫端（功能模組）明確要求的等級，只能由後端程式傳入；payload 裡的
     legacy 欄位仍一律被覆寫。沒給就用設定檔的全模型預設。只有開／關的模型
-    （``enable_thinking``）把 low／medium／high 都當成「開」。
+    （``enable_thinking``）把 low／medium／high 都當成「開」。唯一動到預算的是
+    ``reasoning_reserve_tokens``：推理開著時加在 ``max_tokens`` 上。
     """
     if thinking is not None and thinking not in _THINKING_LEVELS:
         raise ModelAdapterError(f"Invalid thinking level: {thinking!r}")
@@ -184,6 +188,9 @@ def adapt_chat_request(
 
     level: str = thinking if thinking is not None else profile.thinking
     wire = dict(payload)
+    max_tokens = payload.get("max_tokens")
+    if level != "none" and profile.reasoning_reserve_tokens and type(max_tokens) is int:
+        wire["max_tokens"] = max_tokens + profile.reasoning_reserve_tokens
     wire.pop("reasoning_effort", None)
     template_kwargs.pop("reasoning_effort", None)
     template_kwargs.pop("enable_thinking", None)

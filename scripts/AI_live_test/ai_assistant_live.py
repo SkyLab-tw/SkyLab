@@ -5,7 +5,8 @@
 回答檢查都和線上相同），使用根目錄 .env 的 VLLM_BASE_URL／VLLM_API_KEY／
 VLLM_MODEL_NAME；不碰 DB（查申請的工具不提供）、不經 LiteLLM。不加 --live 只檢查
 case 的畫面認得出來並列出預期，不送請求。每個 case 固定跑 3 輪，3/3 符合且每輪
-不超過 10 秒才算 PASS。
+不超過 30 秒才算 PASS（模型推理關不掉，每次呼叫都會先推理）。每個請求都帶
+``cache.no-cache``，避免閘道快取讓後兩輪直接重播第一輪。
 
 從 repository 根目錄執行（backend 虛擬環境）：
 
@@ -43,7 +44,7 @@ REPORT_JSON = REPORT_DIR / "latest.json"
 REPORT_LOG = REPORT_DIR / "latest.log"
 REPORT_VERSION = "ai-assistant-live-v1"
 ROUNDS = 3
-MAX_ROUND_SECONDS = 10.0
+MAX_ROUND_SECONDS = 30.0
 HERE_MARKERS = ("目前就在", "已經在", "已在")
 LOCALE = "zh-TW"
 
@@ -152,7 +153,7 @@ def summary(record: dict[str, Any]) -> str:
 
 
 class _Recorder:
-    """包住 client 的兩種呼叫，記錄 profile 與模型原文（不含 key）。
+    """包住 client 的兩種呼叫，記錄 profile、模型原文與 usage（含推理 token，不含 key）。
 
     助手的回答走串流（``stream_chat_completion``），遵循檢查走一次回完的
     ``create_chat_completion``；兩種都要記。串流的那幾次另外記下第一段文字
@@ -191,6 +192,8 @@ class _Recorder:
                 await on_content(piece)
 
             kwargs = {**kwargs, "on_content": timed}
+        # 閘道（LiteLLM）會快取同一份請求；每輪都要真的問模型
+        payload = {**payload, "cache": {"no-cache": True}}
         try:
             response = await original(payload, **kwargs)
         except Exception as exc:
@@ -202,6 +205,7 @@ class _Recorder:
         message = choice.get("message") or {}
         entry["content"] = str(message.get("content") or "")
         entry["finish_reason"] = choice.get("finish_reason")
+        entry["usage"] = response.get("usage")
         entry["tool_calls"] = [
             {
                 "name": (call.get("function") or {}).get("name"),

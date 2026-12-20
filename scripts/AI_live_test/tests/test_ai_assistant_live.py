@@ -59,7 +59,7 @@ def _record(**overrides: Any) -> dict[str, Any]:
     ("overrides", "expected_note"),
     [
         ({}, None),
-        ({"elapsed_seconds": 10.5}, "超過 10s"),
+        ({"elapsed_seconds": 30.5}, "超過 30s"),
         ({"pages": [_page("/firewall")]}, "指向目前頁"),
         ({"pages": [_page("/firewall/?tab=rules")]}, "指向目前頁"),
         # 帶開啟方式的按鈕在目前頁也會做事，線上照樣附上
