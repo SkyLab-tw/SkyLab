@@ -81,7 +81,7 @@ elements:
   - id: domain.proxied
     role: toggle
     label: 經由 Cloudflare Proxy（橘色雲）
-    help: 清單上顯示為 Proxied；不勾選時顯示 DNS only。
+    help: 清單上顯示為 Proxied；不勾選時顯示 DNS only。A、AAAA、CNAME 紀錄的名稱在 Zone 底下有兩層以上（例如 a.b.example.com）時，Cloudflare 免費憑證涵蓋不到、經代理會連不上，勾選後表單會提醒；在 Cloudflare 買了進階憑證就不受影響，仍可儲存。
     section: DNS record
   - id: domain.ttl
     role: number

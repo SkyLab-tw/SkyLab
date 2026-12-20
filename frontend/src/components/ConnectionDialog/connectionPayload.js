@@ -18,6 +18,13 @@ export const isPortless = (proto) => proto === "icmp" || proto === "icmpv6";
  */
 export const HOSTNAME_PREFIX_MAX_LENGTH = 40;
 export const HOSTNAME_PREFIX_RE = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
+/**
+ * 一般發布的網址開頭只能一段：對外網址一律經 Cloudflare 代理，Cloudflare 免費憑證
+ * 只涵蓋主網域下一層，a.b.example.com 這種紀錄建得出來卻連不上。
+ * 後端 reverse_proxy_service.is_multi_level_prefix 是同一條規則（頭尾的「.」不算）。
+ */
+export const isMultiLevelPrefix = (prefix) =>
+  String(prefix ?? "").trim().replace(/^\.+|\.+$/g, "").includes(".");
 /** 示範用的亂碼片段（長度與後端 HOSTNAME_SUFFIX_LENGTH 一致） */
 export const SAMPLE_HOSTNAME_SUFFIX = "3f2a9c1e4b7d4e8f";
 
@@ -100,6 +107,7 @@ export function buildInboundPayload({
     const port = Number(domainPort);
     if (!validPort(port)) return fail("ConnectionDialog.portRangeError");
     if (!fullDomain) return fail("ConnectionDialog.domainRequired");
+    if (isMultiLevelPrefix(hostnamePrefix)) return fail("ConnectionDialog.prefixMultiLevel");
     if (domainTaken) return fail("ConnectionDialog.domainTaken", domainTakenText);
     return {
       publish: [{

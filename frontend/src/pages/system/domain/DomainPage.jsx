@@ -18,12 +18,15 @@ import {
 import PageHeader from "../../../components/PageHeader/PageHeader";
 import PasswordInput from "../../../components/PasswordInput/PasswordInput";
 import { formatDateTime, formatShortDateTime } from "../../../utils/formatDate";
+import { beyondUniversalSsl, relativeToZone } from "../../../utils/cloudflareSslCoverage";
 
 /* SRV 需要結構化 data（service/proto/weight/port/target），表單與後端都沒有，所以不提供 */
 export const DNS_TYPES = ["A", "AAAA", "CNAME", "TXT", "MX", "NS"];
 /* Cloudflare 對 MX 要求 priority；後端 schema 範圍 0–65535 */
 const PRIORITY_TYPES = new Set(["MX"]);
 const DEFAULT_MX_PRIORITY = 10;
+/* 只有這幾種紀錄能經 Cloudflare 代理（同後端 _PROXIABLE_RECORD_TYPES） */
+const PROXIABLE_TYPES = new Set(["A", "AAAA", "CNAME"]);
 
 /** 編輯既有紀錄時，類型不在清單內（例如外部建立的 SRV）也要列出，避免下拉框顯示成別的類型 */
 export function recordTypeOptions(currentType) {
@@ -180,7 +183,7 @@ function ConfigModal({ config, loading, closing = false, onClose, onSubmit }) {
 
 /* ── DNS record 編輯 Modal ─────────────────────────────── */
 
-function RecordModal({ record, loading, closing = false, onClose, onSubmit }) {
+function RecordModal({ record, zoneName, loading, closing = false, onClose, onSubmit }) {
   const { t } = useTranslation("system");
   const isEdit = Boolean(record);
   const [form, setForm] = useState({
@@ -201,6 +204,9 @@ function RecordModal({ record, loading, closing = false, onClose, onSubmit }) {
     e.preventDefault();
     onSubmit(buildRecordBody(form, isEdit));
   }
+
+  /* 經代理且在 zone 底下兩層以上：免費憑證涵蓋不到，只提醒（學校可能買了進階憑證） */
+  const deepSubdomain = form.proxied && PROXIABLE_TYPES.has(form.type) && beyondUniversalSsl(form.name, zoneName);
 
   return (
     <Modal
@@ -289,6 +295,18 @@ function RecordModal({ record, loading, closing = false, onClose, onSubmit }) {
         />
         <span>{t("DomainPage.proxiedLabel")}</span>
       </label>
+
+      {deepSubdomain && (
+        <p className={styles.deepSubdomainNote}>
+          <MIcon name="warning" size={16} />
+          <span>
+            {t("CloudflareSsl.deepSubdomainHint", {
+              name: `${relativeToZone(form.name, zoneName)}.${zoneName}`,
+              zone: zoneName,
+            })}
+          </span>
+        </p>
+      )}
     </Modal>
   );
 }
@@ -630,6 +648,7 @@ export default function DomainPage() {
       {modalPresence.item?.kind === "record" && (
         <RecordModal
           record={modalPresence.item.record}
+          zoneName={selectedZone?.name ?? ""}
           loading={saving}
           closing={modalPresence.closing}
           onClose={() => setModal(null)}
