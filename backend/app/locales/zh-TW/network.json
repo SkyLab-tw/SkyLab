@@ -9,6 +9,7 @@
 
   "reverseProxy.zoneNameInvalid": "Zone 名稱格式不正確",
   "reverseProxy.subdomainInvalid": "子網域格式不正確",
+  "reverseProxy.subdomainMultiLevel": "網址開頭只能有一段，不能有「.」；要分隔請用「-」，例如 my-app",
   "reverseProxy.domainNameTooLong": "網域名稱過長",
   "reverseProxy.gatewayNotConfigured": "Gateway VM 尚未設定",
   "reverseProxy.cloudflareApiTokenNotConfigured": "Cloudflare API Token 尚未設定",

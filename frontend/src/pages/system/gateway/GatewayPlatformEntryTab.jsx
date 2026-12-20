@@ -14,6 +14,8 @@ import {
   usePlatformEntryQuery,
   usePlatformEntryStatusQuery,
 } from "../../../queries/gateway";
+import { useReverseProxySetupContextQuery } from "../../../queries/reverseProxy";
+import { beyondUniversalSsl, matchZone } from "../../../utils/cloudflareSslCoverage";
 import {
   isPlatformFormDirty,
   toPlatformForm,
@@ -208,6 +210,15 @@ export default function GatewayPlatformEntryTab({ gatewayReady, onGoToConnection
   const statusLoading = statusQuery.isFetching;
   const refreshStatus = () => gatewayCache.refreshPlatformEntryStatus();
 
+  /* 經 Cloudflare 代理時，平台網域在 zone 底下兩層以上，免費憑證涵蓋不到：只提醒（學校可能買了進階憑證）。
+     zone 清單跟連線對話框共用一份，勾了代理才抓 */
+  const proxied = Boolean(form?.dns_proxied);
+  const zonesQuery = useReverseProxySetupContextQuery({ enabled: gatewayReady && proxied });
+  const platformZone = proxied
+    ? matchZone(form?.domain, (zonesQuery.data?.zones ?? []).map((zone) => zone.name))
+    : null;
+  const deepSubdomain = Boolean(platformZone && beyondUniversalSsl(form?.domain, platformZone));
+
   const dirty = Boolean(form && config && isPlatformFormDirty(form, config));
 
   // 把 dirty 回報給 GatewayPage，切換分頁前才會跳「尚未儲存」的確認
@@ -386,6 +397,15 @@ export default function GatewayPlatformEntryTab({ gatewayReady, onGoToConnection
               <span>{t("GatewayPage.platformCloudflareProxyHint")}</span>
             </div>
           </div>
+        )}
+
+        {deepSubdomain && (
+          <p className={styles.deepSubdomainNote}>
+            <MIcon name="warning" size={16} />
+            <span>
+              {t("CloudflareSsl.deepSubdomainHint", { name: form.domain.trim().toLowerCase(), zone: platformZone })}
+            </span>
+          </p>
         )}
 
         {formError && (

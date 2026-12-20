@@ -43,6 +43,14 @@ def build_runtime_name(vmid: int, domain: str) -> str:
     return nginx.http_server_name(vmid, domain)
 
 
+# 對外網址的 DNS 紀錄一律經 Cloudflare 代理（橘色雲），Cloudflare 免費憑證只涵蓋
+# 主網域與下一層（*.zone）。網址開頭有兩段以上時紀錄建得出來，連線卻會在 Cloudflare
+# 握手失敗、使用者看不到原因，所以網址開頭限一段。課程環境的前綴本來就是一段
+# （schemas/course_environment.py 的 HOSTNAME_PREFIX_PATTERN）。
+def is_multi_level_prefix(hostname_prefix: str) -> bool:
+    return "." in hostname_prefix.strip().strip(".")
+
+
 def build_full_domain(*, zone_name: str, hostname_prefix: str) -> str:
     clean_zone_name = zone_name.strip().lower().rstrip(".")
     if not is_valid_hostname(clean_zone_name):
@@ -52,8 +60,9 @@ def build_full_domain(*, zone_name: str, hostname_prefix: str) -> str:
     if not clean_hostname_prefix:
         return clean_zone_name
 
-    labels = clean_hostname_prefix.split(".")
-    if not all(HOSTNAME_LABEL_PATTERN.fullmatch(label) for label in labels):
+    if is_multi_level_prefix(clean_hostname_prefix):
+        raise BadRequestError(t("reverseProxy.subdomainMultiLevel"))
+    if not HOSTNAME_LABEL_PATTERN.fullmatch(clean_hostname_prefix):
         raise BadRequestError(t("reverseProxy.subdomainInvalid"))
 
     full_domain = f"{clean_hostname_prefix}.{clean_zone_name}"
@@ -391,7 +400,7 @@ def check_domain_availability(
 
     if zone_id is None:
         try:
-            zone_id, _prefix = resolve_zone_for_domain(session, clean)
+            zone_id, prefix = resolve_zone_for_domain(session, clean)
         except BadRequestError as exc:
             return DomainAvailability(
                 domain=clean,
@@ -406,6 +415,14 @@ def check_domain_availability(
                 available=True,
                 reason="unverified",
                 message=t("reverseProxy.domainConflictUnverified", domain=clean),
+            )
+        # 帶 zone_id 的呼叫端是用 build_full_domain 組的網域，那裡已經擋過多段
+        if is_multi_level_prefix(prefix):
+            return DomainAvailability(
+                domain=clean,
+                available=False,
+                reason="invalid",
+                message=t("reverseProxy.subdomainMultiLevel"),
             )
 
     excluded_record_id: str | None = None

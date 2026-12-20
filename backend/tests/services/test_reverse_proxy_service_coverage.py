@@ -55,10 +55,11 @@ def test_build_full_domain_rejects_bad_zone_and_long_domain() -> None:
             zone_name="bad zone", hostname_prefix="a"
         )
 
-    long_prefix = ".".join(["a" * 60] * 5)
-    with pytest.raises(BadRequestError):
+    # 網址開頭只能一段（最長 63 字），要超過 255 字得靠很長的 zone
+    long_zone = ".".join(["b" * 60] * 4) + ".com"
+    with pytest.raises(BadRequestError, match="too long|過長|長すぎ"):
         reverse_proxy_service.build_full_domain(
-            zone_name="example.com", hostname_prefix=long_prefix
+            zone_name=long_zone, hostname_prefix="a" * 63
         )
 
 

@@ -9,6 +9,7 @@
 
   "reverseProxy.zoneNameInvalid": "Zone name format is invalid",
   "reverseProxy.subdomainInvalid": "Subdomain format is invalid",
+  "reverseProxy.subdomainMultiLevel": "The hostname prefix must be a single part without \".\"; use \"-\" to separate words, e.g. my-app",
   "reverseProxy.domainNameTooLong": "Domain name is too long",
   "reverseProxy.gatewayNotConfigured": "Gateway VM is not configured",
   "reverseProxy.cloudflareApiTokenNotConfigured": "Cloudflare API Token is not configured",

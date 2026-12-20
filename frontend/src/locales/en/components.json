@@ -269,6 +269,7 @@
   "ConnectionDialog.portsRequired": "Enter at least one port",
   "ConnectionDialog.prefixLabel": "Hostname prefix (your choice)",
   "ConnectionDialog.prefixPlaceholder": "e.g. myapp; leave blank to use the bare domain",
+  "ConnectionDialog.prefixMultiLevel": "The hostname prefix must be a single part without \".\"; use \"-\" to separate words, e.g. my-app",
   "ConnectionDialog.protocol": "Protocol",
   "ConnectionDialog.publish": "Publish",
   "ConnectionDialog.publishMethod": "How to expose it",

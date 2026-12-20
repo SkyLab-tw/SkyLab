@@ -129,4 +129,23 @@ describe("DomainPage DNS records", () => {
     expect(mocks.listDnsRecords.mock.calls.length).toBeGreaterThan(calls);
     expect(mocks.listDnsRecords).toHaveBeenLastCalledWith("z1", { per_page: 100, search: "www" });
   });
+
+  test("a proxied record two levels under the zone warns that the free certificate won't cover it", async () => {
+    mocks.listDnsRecords.mockResolvedValue({
+      items: [{ ...record("r1", "x.y.a.example.edu"), proxied: true }],
+    });
+
+    await act(async () => { root.render(withQueryClient(<DomainPage />)); });
+    await flush();
+    await act(async () => { host.querySelector('button[title="DomainPage.edit"]').click(); });
+    await flush();
+    const hint = () => document.body.textContent.includes("CloudflareSsl.deepSubdomainHint");
+    expect(hint()).toBe(true);
+
+    /* 取消代理就不提醒：只有經代理時才用得到 Cloudflare 的憑證 */
+    const proxied = [...document.querySelectorAll('input[type="checkbox"]')]
+      .find((box) => box.closest("label")?.textContent.includes("DomainPage.proxiedLabel"));
+    await act(async () => { proxied.click(); });
+    expect(hint()).toBe(false);
+  });
 });

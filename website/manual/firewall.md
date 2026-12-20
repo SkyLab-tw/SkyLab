@@ -71,7 +71,7 @@ The map refreshes on its own about every 30 seconds.
 
 1. Choose **Expose a service** and pick the machine in **Which machine**.
 2. Under **How to expose it**, choose one of:
-   - **URL**: enter **Which port does your service run on?** (default 80), keep or untick **Enable HTTPS**, type a **Hostname prefix** (leave it blank to use the bare domain) and choose the **Domain suffix**. The dialog checks right away whether the address is free and blocks it if it is taken, whether by SkyLab or by a record that already exists in Cloudflare. Tick **Allow search engines such as Google to index this URL** only if you want the site to turn up in search results, for example a personal site; it is off by default.
+   - **URL**: enter **Which port does your service run on?** (default 80), keep or untick **Enable HTTPS**, type a **Hostname prefix** (leave it blank to use the bare domain; it must be a single part with no ".", so use "-" to separate words) and choose the **Domain suffix**. The dialog checks right away whether the address is free and blocks it if it is taken, whether by SkyLab or by a record that already exists in Cloudflare. Tick **Allow search engines such as Google to index this URL** only if you want the site to turn up in search results, for example a personal site; it is off by default.
    - **External port**: for each row enter the **External port** others will use, the **Internal port** the service listens on and the **Protocol** (tcp or udp); use **Add mapping** for more. Others connect through "campus gateway IP:external port". If an external port is already taken you are asked to choose another.
    - **Firewall only**: enter the ports and protocols to open in the machine's firewall, with no URL or port forwarding.
 3. Click **Publish**.
@@ -136,7 +136,7 @@ None of these buttons change any firewall rule.
 | How to expose it | **URL**, **External port** or **Firewall only** | **URL** only when the administrator has finished the domain and Gateway setup |
 | Enable HTTPS | Serve the URL over HTTPS with the administrator's certificate | On by default |
 | Allow search engines to index | Let Google and other search engines list the URL in their results | Off by default; while off, the Gateway sends `X-Robots-Tag: noindex` with every response |
-| Hostname prefix / Domain suffix | The published address is prefix + suffix, for example `myapp.example.com` | The suffixes are the active Cloudflare zones |
+| Hostname prefix / Domain suffix | The published address is prefix + suffix, for example `myapp.example.com`; the prefix must be a single part (Cloudflare's free certificate covers only one level) | The suffixes are the active Cloudflare zones |
 | Action (raw rule) | **Allow**, **Drop** or **Reject** | — |
 | Source / Destination IP or subnet | Limits a raw rule to an address or subnet | Blank means any |
 

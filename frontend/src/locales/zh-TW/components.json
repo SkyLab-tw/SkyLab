@@ -269,6 +269,7 @@
   "ConnectionDialog.portsRequired": "至少要填一個 port",
   "ConnectionDialog.prefixLabel": "網址開頭（自己取名）",
   "ConnectionDialog.prefixPlaceholder": "例如 myapp，留空代表直接用主網址",
+  "ConnectionDialog.prefixMultiLevel": "網址開頭只能有一段，不能有「.」；要分隔請用「-」，例如 my-app",
   "ConnectionDialog.protocol": "協定",
   "ConnectionDialog.publish": "發布",
   "ConnectionDialog.publishMethod": "怎麼開放",

@@ -11,6 +11,7 @@ import {
   buildOutboundPorts,
   buildPeerPortsPayload,
   buildRulePayload,
+  isMultiLevelPrefix,
   isPortless,
   previewTemplateHostname,
   validPort,
@@ -37,6 +38,15 @@ describe("helpers", () => {
     expect(validPort(65536)).toBe(false);
     expect(validPort(80.5)).toBe(false);
     expect(validPort(Number("abc"))).toBe(false);
+  });
+
+  test("網址開頭只認一段：中間有「.」才算多段，頭尾的不算", () => {
+    expect(isMultiLevelPrefix("a.b")).toBe(true);
+    expect(isMultiLevelPrefix(" a.b.c.d.e.g ")).toBe(true);
+    expect(isMultiLevelPrefix("my-app")).toBe(false);
+    expect(isMultiLevelPrefix(".app.")).toBe(false);
+    expect(isMultiLevelPrefix("")).toBe(false);
+    expect(isMultiLevelPrefix(null)).toBe(false);
   });
 
   test("出站不限 port", () => {
@@ -74,6 +84,19 @@ describe("buildInboundPayload：網址模式", () => {
   test("沒有網域就擋下", () => {
     expect(buildInboundPayload({ ...base, fullDomain: "" }).error.key)
       .toBe("ConnectionDialog.domainRequired");
+  });
+
+  test("網址開頭有兩段以上就擋下（Cloudflare 免費憑證只涵蓋一層）", () => {
+    const out = buildInboundPayload({
+      ...base, hostnamePrefix: "a.b.c.d.e.g", fullDomain: "a.b.c.d.e.g.skylab-tw.com",
+    });
+    expect(out.error.key).toBe("ConnectionDialog.prefixMultiLevel");
+    expect(out.publish).toBeUndefined();
+  });
+
+  test("一段的網址開頭照常發布，頭尾多打的「.」不算", () => {
+    const out = buildInboundPayload({ ...base, hostnamePrefix: " lab. ", fullDomain: "lab.example.edu" });
+    expect(out.publish[0].domain).toBe("lab.example.edu");
   });
 
   test("網域被占用時優先顯示後端給的原因", () => {
