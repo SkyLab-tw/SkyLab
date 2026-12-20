@@ -12,7 +12,7 @@ import json
 import posixpath
 import re
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from app.ai.teacher_judge.execution_paths import (
     absolute_execution_path,
@@ -1117,7 +1117,16 @@ def _db_host_issue(args: list[str]) -> str | None:
             return message
         if "://" in arg:
             try:
-                hosts.append(urlparse(arg).hostname or "")
+                parsed = urlparse(arg)
+                hosts.append(parsed.hostname or "")
+                # libpq 的 URI 可以在查詢字串另外指定主機（?host=、?hostaddr=，
+                # 可用逗號列多台），會補上或蓋過網址裡的主機
+                for key, values in parse_qs(
+                    parsed.query, keep_blank_values=True
+                ).items():
+                    if key.lower() in {"host", "hostaddr"}:
+                        for value in values:
+                            hosts.extend(value.split(","))
             except ValueError:
                 return message
             continue
