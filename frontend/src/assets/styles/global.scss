@@ -22,6 +22,23 @@
   height: auto;
 }
 
+/* 結果型 toast（success／error／warning／info）上的動作鈕（例如刪除後的「復原」）：
+   跟著 toast 的語意色走——語意色字＋同色淡底，不放實心主色鈕（綠色成功提示裡一顆實心藍鈕會撞色）。
+   無型別的詢問型 toast（桌面通知「允許」）是要使用者做決定，維持上面的實心主要鈕 */
+[data-sonner-toast][data-styled][data-type="success"] { --toast-accent: var(--color-success); }
+[data-sonner-toast][data-styled][data-type="error"] { --toast-accent: var(--color-danger); }
+[data-sonner-toast][data-styled][data-type="warning"] { --toast-accent: var(--color-pending); }
+[data-sonner-toast][data-styled][data-type="info"] { --toast-accent: var(--color-info); }
+
+[data-sonner-toast][data-styled][data-type] [data-button][data-action] {
+  color: var(--toast-accent, var(--color-primary));
+  background: color-mix(in srgb, var(--toast-accent, var(--color-primary)) 14%, transparent);
+
+  &:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--toast-accent, var(--color-primary)) 24%, transparent);
+  }
+}
+
 /* ===== sonner toast 關閉鈕 =====
    sonner 預設把關閉鈕做成壓在左上角外緣的小圓鈕；這裡改放在通知內側的右上角，
    無框無底、顏色跟著通知的文字色（成功綠、錯誤紅…），hover 才出現淡底。
@@ -63,6 +80,14 @@
     box-shadow: none;
     opacity: 1;
   }
+}
+
+/* 帶動作鈕的結果通知（刪除後的「復原」）：36px 的按鈕把通知撐到約 70px，文字與按鈕都垂直置中，
+   固定 top 14px 的叉叉會比它們高一截；這種通知的叉叉也改垂直置中，跟按鈕同一條線。
+   一般通知維持右上（多行時對齊第一行） */
+:root [data-sonner-toaster] [data-sonner-toast][data-styled]:has([data-action]) [data-close-button] {
+  top: 50%;
+  transform: translateY(-50%);
 }
 
 /* ===== AI 助手面板開著時 toast 讓位 =====

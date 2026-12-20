@@ -13,7 +13,9 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../../../services/jobs", () => ({ JobsService: { list: mocks.list } }));
-vi.mock("../../../components/Jobs/JobDetailDialog", () => ({ default: () => null }));
+vi.mock("../../../components/Jobs/JobDetailDialog", () => ({
+  default: ({ jobId }) => (jobId ? <div data-testid="job-detail">{jobId}</div> : null),
+}));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => null }));
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
@@ -190,7 +192,32 @@ describe("窄版收欄", () => {
     expect(status).toContain("100%");
     expect(status.indexOf("JobsPage.colCreatedAt")).toBeGreaterThan(-1);
     expect(status.indexOf("JobsPage.colUpdatedAt")).toBeGreaterThan(status.indexOf("JobsPage.colCreatedAt"));
-    expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+    expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
+  });
+
+  test("手機（約 325px）：一個任務一張卡片，名稱＋狀態＋「類型 · 時間」；點卡片照樣開詳情，不另外展開", async () => {
+    const running = { ...detailed, id: "vm_request:2", title: "job-running", status: "running", progress: 40 };
+    mocks.list.mockResolvedValue({ items: [detailed, running] });
+    setTableWidth(325);
+    await act(async () => root.render(withQueryClient(<JobsPage />)));
+    await flush();
+
+    expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+    /* 有詳情對話框：不畫開合鈕與展開區 */
+    expect(host.querySelector("[data-card-part]")).toBeNull();
+    const [doneCard, runningCard] = [...host.querySelectorAll("tbody tr")];
+    const [name, status] = [...doneCard.children].map((td) => td.textContent);
+    expect(doneCard.children).toHaveLength(2);
+    expect(name).toContain("job-vm_request:1");
+    expect(name).toContain("JobsPage.kindVmRequest · ");
+    /* 任務 ID、申請人、時間行、已完成的進度不擠在卡片上 */
+    expect(name).not.toContain("a@campus.edu.tw");
+    expect(name).not.toContain("100%");
+    expect(status).toBe("JobsPage.statusCompleted");
+    expect(runningCard.children[0].textContent).toContain("40%");
+
+    await act(async () => { doneCard.children[0].click(); });
+    expect(host.querySelector("[data-testid='job-detail']").textContent).toBe("vm_request:1");
   });
 });
 

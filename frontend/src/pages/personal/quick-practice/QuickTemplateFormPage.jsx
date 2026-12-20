@@ -12,6 +12,17 @@ import PageHeader from "../../../components/PageHeader/PageHeader";
 import { folderTotals, nodeMemoryGb } from "./templateFolder";
 import styles from "./QuickTemplateFormPage.module.scss";
 
+/* 規格「2 CPU · 2 GB RAM · 20 GB」：一段一個 span、分隔點由樣式畫（.specChunks），
+   放不下時整段換行（不會把「20 GB」拆成兩行），行首也不會掛著一個「·」 */
+function SpecChunks({ text, className, as: Tag = "span" }) {
+  const chunks = String(text).split(" · ");
+  return (
+    <Tag className={[styles.specChunks, className].filter(Boolean).join(" ")}>
+      {chunks.map((chunk, index) => <span key={index}>{chunk}</span>)}
+    </Tag>
+  );
+}
+
 export default function QuickTemplateFormPage() {
   const { t } = useTranslation("personal");
   const { id } = useParams();
@@ -97,10 +108,10 @@ export default function QuickTemplateFormPage() {
             <span className={styles.machineIndex}>{index + 1}</span>
             <span className={styles.machineIcon}><MIcon name={node.type === "lxc" ? "terminal" : "desktop_windows"} size={18} /></span>
             <div><strong>{node.name}</strong><small>{node.role} · {String(node.type).toUpperCase()}</small></div>
-            <span className={styles.machineSpec}>{t("QuickTemplateFormPage.machineSpec", { cpu: node.cpu, memory: nodeMemoryGb(node), disk: node.disk })}</span>
+            <SpecChunks className={styles.machineSpec} text={t("QuickTemplateFormPage.machineSpec", { cpu: node.cpu, memory: nodeMemoryGb(node), disk: node.disk })} />
           </article>)}
         </div>
-        <div className={styles.environmentTotal}><span>{t("QuickTemplateFormPage.environmentTotal")}</span><strong>{t("QuickTemplateFormPage.environmentTotalSpec", { cpu: totalCpu, memory: totalMemory, disk: totalDisk })}</strong></div>
+        <div className={styles.environmentTotal}><span>{t("QuickTemplateFormPage.environmentTotal")}</span><SpecChunks as="strong" text={t("QuickTemplateFormPage.environmentTotalSpec", { cpu: totalCpu, memory: totalMemory, disk: totalDisk })} /></div>
       </section>
 
       <section className={styles.section} data-guide="quick-launch-rules">

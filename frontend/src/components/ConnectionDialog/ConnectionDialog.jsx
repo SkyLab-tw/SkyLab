@@ -16,6 +16,7 @@
  * props：
  * - nodes            可選，[{ key, vmid, name }]；沒給就自己抓拓撲（useFirewallTopologyQuery，與防火牆頁共用快取）
  * - intents          可選，要出現哪些意圖（預設四種）；課程環境模板只留「開放服務」與「互通」
+ * - unavailableIntents 可選，{ 意圖: 原因 }：卡片照樣列出但反灰、說明換成原因（課程模板的連線／對外服務已達上限）
  * - templateMode     課程環境模板：機器沒有 vmid、網址只填前綴（開課時逐人接亂碼）、對外 port 開課時才配、
  *                    不做網域即時檢查；送出一律交給 onSubmit，不打 API
  * - onSubmit(req)    可選，取代預設的送出（submitRequest）；收到 { kind: "rule"|"inbound"|"edge", ... }，
@@ -207,6 +208,7 @@ export default function ConnectionDialog({
   onClose,
   closing = false,
   intents = INTENT_ORDER,
+  unavailableIntents,
   templateMode = false,
   onSubmit,
   zones: zonesProp,
@@ -591,7 +593,7 @@ export default function ConnectionDialog({
         </>
       }
     >
-      <IntentPicker value={intent} onChange={setIntent} locked={editing} intents={intents} />
+      <IntentPicker value={intent} onChange={setIntent} locked={editing} intents={intents} unavailable={unavailableIntents} />
 
       {/* 讓機器能上網：選好機器就能送 */}
       {isOutbound && (

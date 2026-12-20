@@ -23,6 +23,7 @@ import { focusInvalidField } from "../../../utils/focusField";
 import { joinList } from "../../../utils/joinList";
 import { uploadSequentially } from "../../../utils/uploadSequentially";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useLoadError } from "../../../hooks/useQueryLoadState";
 import useDialogPresence from "../../../hooks/useDialogPresence";
 import EmptyState from "../../../components/EmptyState/EmptyState";
@@ -160,7 +161,8 @@ function formatFileSize(bytes) {
 }
 
 /* locked：暫時不能改（含草稿儲存中）；frozen：已發布、機器設定凍結，畫布當唯讀圖顯示 */
-function MachineEditor({ value, edges, publications, onChange, onEdgesChange, onPublicationsChange, pveTemplates, vmImages, lxcImages, zones, sourceNotice, locked = false, frozen = false, actions = null }) {
+/* focusRequest：發布前檢查擋下時由頁面送來 { nodeId, field: "name" | "role", key }，選中那台並把游標放進該欄位 */
+function MachineEditor({ value, edges, publications, onChange, onEdgesChange, onPublicationsChange, pveTemplates, vmImages, lxcImages, zones, sourceNotice, locked = false, frozen = false, actions = null, focusRequest = null }) {
   const { t } = useTranslation("teaching");
   const [sourceMode, setSourceMode] = useState("template");
   const [sourceId, setSourceId] = useState("");
@@ -182,6 +184,17 @@ function MachineEditor({ value, edges, publications, onChange, onEdgesChange, on
   const theme = useContext(ThemeContext)?.theme ?? "light";
   const sourceOptions = sourceMode === "template" ? pveTemplates : (customType === "lxc" ? lxcImages : vmImages);
   const atLimit = value.length >= MAX_MACHINES;
+  /* 連線與對外服務各有上限，共用同一個「新增連線」對話框：滿了的那種在選意圖時就反灰並寫原因，
+     兩種都滿才把按鈕整顆停用（比照機器的「已達上限」），不必填完對話框才被擋 */
+  const edgesFull = edges.length >= MAX_CONNECTIONS;
+  const publicationsFull = publications.length >= MAX_PUBLICATIONS;
+  const connectionsAtLimit = edgesFull && publicationsFull;
+  const unavailableIntents = useMemo(() => ({
+    ...(edgesFull ? { [INTENT.PEER]: t("CourseTemplateEditorPage.tooManyConnections", { max: MAX_CONNECTIONS }) } : {}),
+    ...(publicationsFull ? { [INTENT.PUBLISH]: t("CourseTemplateEditorPage.tooManyPublications", { max: MAX_PUBLICATIONS }) } : {}),
+  }), [edgesFull, publicationsFull, t]);
+  const nameInputRef = useRef(null);
+  const roleInputRef = useRef(null);
   /* 對話框的機器清單：模板沒有 vmid，只認 node key */
   const dialogNodes = useMemo(() => value.map((node) => ({ key: String(node.id), vmid: null, name: node.name })), [value]);
 
@@ -189,6 +202,22 @@ function MachineEditor({ value, edges, publications, onChange, onEdgesChange, on
   function selectEdge(edgeId) { setSelectedEdgeId(edgeId); setSelectedNodeId(""); setSelectedPublicationId(""); setSelectedOutboundKey(""); }
   function selectPublication(publicationId) { setSelectedPublicationId(publicationId); setSelectedNodeId(""); setSelectedEdgeId(""); setSelectedOutboundKey(""); }
   function selectOutbound(nodeKey) { setSelectedOutboundKey(nodeKey); setSelectedNodeId(""); setSelectedEdgeId(""); setSelectedPublicationId(""); }
+  /* 發布前檢查擋下：先選中那台（檢查器換成它），下一次畫完再把游標放進缺的欄位 */
+  const handledFocusKeyRef = useRef(null);
+  useEffect(() => {
+    if (!focusRequest) return;
+    setSelectedNodeId(focusRequest.nodeId);
+    setSelectedEdgeId("");
+    setSelectedPublicationId("");
+    setSelectedOutboundKey("");
+  }, [focusRequest]);
+  useEffect(() => {
+    if (!focusRequest || handledFocusKeyRef.current === focusRequest.key) return;
+    if (selectedNodeId !== focusRequest.nodeId) return;
+    handledFocusKeyRef.current = focusRequest.key;
+    focusInvalidField(focusRequest.field === "role" ? roleInputRef.current : nameInputRef.current);
+  }, [focusRequest, selectedNodeId]);
+
   function toggleInternet() {
     const next = !showInternet;
     setShowInternet(next);
@@ -243,6 +272,8 @@ function MachineEditor({ value, edges, publications, onChange, onEdgesChange, on
     if (locked || connection.source === connection.target) return;
     const touchesInternet = connection.source === INTERNET_KEY || connection.target === INTERNET_KEY;
     const machine = connection.source === INTERNET_KEY ? connection.target : connection.source;
+    const blocked = unavailableIntents[touchesInternet ? INTENT.PUBLISH : INTENT.PEER];
+    if (blocked) { setTopologyNotice(blocked); return; }
     setDialog(touchesInternet
       ? { initialSource: INTERNET_KEY, initialTarget: String(machine) }
       : { initialSource: String(connection.source), initialTarget: String(connection.target) });
@@ -505,7 +536,7 @@ function MachineEditor({ value, edges, publications, onChange, onEdgesChange, on
         {sourceMode === "custom" && <label className={styles.field}><span>{t("CourseTemplateEditorPage.fieldMachineType")}</span><select value={customType} disabled={locked || atLimit} onChange={(event) => { setCustomType(event.target.value); setSourceId(""); }}><option value="qemu">VM</option><option value="lxc">LXC</option></select></label>}
         <label className={styles.field}><span>{sourceMode === "template" ? t("CourseTemplateEditorPage.sourceExistingTemplate") : t("CourseTemplateEditorPage.fieldBaseImage")}</span><select value={sourceId} disabled={locked || atLimit} onChange={(event) => setSourceId(event.target.value)}><option value="">{locked ? t("CourseTemplateEditorPage.publishedLockedOption") : atLimit ? t("CourseTemplateEditorPage.atLimitOption") : sourceOptions.length === 0 ? t("CourseTemplateEditorPage.noSourceOption") : t("CourseTemplateEditorPage.pleaseSelectOption")}</option>{sourceMode === "template" ? sourceOptions.map((source) => <option key={source.id} value={source.id}>{source.name} · {source.resource_type ?? "VM"}</option>) : sourceOptions.map((source) => <option key={source.value} value={source.value}>{source.label}</option>)}</select></label>
         <button type="button" className={styles.btnPrimary} disabled={locked || atLimit || !sourceId} onClick={addMachine}><MIcon name={atLimit ? "check" : "add"} size={16} />{atLimit ? t("CourseTemplateEditorPage.atLimitBtn") : t("CourseTemplateEditorPage.addMachineBtn")}</button>
-        <button type="button" className={styles.btnSecondary} disabled={locked || value.length === 0} onClick={() => setDialog({})}><MIcon name="add_link" size={16} />{t("CourseTemplateEditorPage.addConnectionBtn")}</button>
+        <button type="button" className={styles.btnSecondary} disabled={locked || value.length === 0 || connectionsAtLimit} onClick={() => setDialog({})}><MIcon name={connectionsAtLimit ? "check" : "add_link"} size={16} />{connectionsAtLimit ? t("CourseTemplateEditorPage.atLimitBtn") : t("CourseTemplateEditorPage.addConnectionBtn")}</button>
       </div>
       {value.length ? <>
         <div className={styles.topologyWorkspace} data-guide="course-tpl-editor-topology">
@@ -573,8 +604,16 @@ function MachineEditor({ value, edges, publications, onChange, onEdgesChange, on
                 <div><strong>{selectedNode.sourceType === "custom" ? t("CourseTemplateEditorPage.sourceCustomSpec") : t("CourseTemplateEditorPage.sourceExistingTemplate")}</strong><small>{selectedNode.type === "lxc" ? t("CourseTemplateEditorPage.typeContainerLxc") : t("CourseTemplateEditorPage.typeVm")}</small></div>
                 {!locked && <button type="button" className={styles.inspectorTitleAction} onClick={() => removeMachine(selectedNode.id)}>{t("CourseTemplateEditorPage.removeNodeBtn")}</button>}
               </div>
-              <label>{t("CourseTemplateEditorPage.fieldName")}<input disabled={locked} maxLength={MACHINE_NAME_MAX_LENGTH} value={selectedNode.name} onChange={(event) => patchNode(selectedNode.id, { name: event.target.value })} /></label>
-              <label>{t("CourseTemplateEditorPage.fieldRole")}<input disabled={locked} maxLength={MACHINE_ROLE_MAX_LENGTH} value={selectedNode.role} onChange={(event) => patchNode(selectedNode.id, { role: event.target.value })} /></label>
+              {/* 發布前檢查指到這台時，缺的那一欄標紅；填了字就恢復 */}
+              {(() => {
+                const flagged = focusRequest?.nodeId === selectedNode.id ? focusRequest.field : null;
+                const nameMissing = flagged === "name" && !String(selectedNode.name ?? "").trim();
+                const roleMissing = flagged === "role" && !String(selectedNode.role ?? "").trim();
+                return <>
+                  <label>{t("CourseTemplateEditorPage.fieldName")}<input ref={nameInputRef} className={nameMissing ? styles.fieldInvalid : undefined} aria-invalid={nameMissing || undefined} disabled={locked} maxLength={MACHINE_NAME_MAX_LENGTH} value={selectedNode.name} onChange={(event) => patchNode(selectedNode.id, { name: event.target.value })} /></label>
+                  <label>{t("CourseTemplateEditorPage.fieldRole")}<input ref={roleInputRef} className={roleMissing ? styles.fieldInvalid : undefined} aria-invalid={roleMissing || undefined} disabled={locked} maxLength={MACHINE_ROLE_MAX_LENGTH} value={selectedNode.role} onChange={(event) => patchNode(selectedNode.id, { role: event.target.value })} /></label>
+                </>;
+              })()}
               <div className={styles.inspectorSliders}>
                 <label><span className={styles.sliderLabel}>CPU<em>{t("CourseTemplateEditorPage.cpuValue", { count: selectedNode.cpu })}</em></span><input disabled={specLocked} type="range" step="1" min={Math.min(cpuRange[0], selectedNode.cpu)} max={Math.max(cpuRange[1], selectedNode.cpu)} value={selectedNode.cpu} onChange={(event) => patchNode(selectedNode.id, { cpu: Number(event.target.value) })} /></label>
                 <label><span className={styles.sliderLabel}>RAM<em>{t("CourseTemplateEditorPage.memoryValue", { count: selectedNode.memory })}</em></span><input disabled={specLocked} type="range" step="1" min={Math.min(memoryRange[0], selectedNode.memory)} max={Math.max(memoryRange[1], selectedNode.memory)} value={selectedNode.memory} onChange={(event) => patchNode(selectedNode.id, { memory: Number(event.target.value) })} /></label>
@@ -589,6 +628,7 @@ function MachineEditor({ value, edges, publications, onChange, onEdgesChange, on
         key={dialogPresence.item?.publicationId ?? `${dialogPresence.item?.initialSource ?? ""}-${dialogPresence.item?.initialTarget ?? ""}`}
         templateMode
         intents={COURSE_INTENTS}
+        unavailableIntents={unavailableIntents}
         nodes={dialogNodes}
         zones={zones}
         initialSource={dialogPresence.item?.initialSource}
@@ -620,6 +660,7 @@ export default function CourseTemplateEditorPage() {
   const { t } = useTranslation("teaching");
   const confirm = useConfirm();
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const { templateId } = useParams();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
@@ -641,6 +682,8 @@ export default function CourseTemplateEditorPage() {
   const [closing, setClosing] = useState(false);
   /* 儲存檢查：未填欄位反紅＋聚焦 */
   const [invalidField, setInvalidField] = useState("");
+  /* 機器分頁要定位的欄位（發布前檢查擋下時設定），見 MachineEditor 的 focusRequest */
+  const [machineFocus, setMachineFocus] = useState(null);
   const nameRef = useRef(null);
   /* 已發布的環境不能自動儲存，基本資訊改完要按按鈕才送出 */
   const [basicsDirty, setBasicsDirty] = useState(false);
@@ -901,7 +944,20 @@ export default function CourseTemplateEditorPage() {
       envCache.update(saved);
       templateRef.current = { ...templateRef.current, files: saved.files };
       setTemplate(templateRef.current);
-      toast.success(t("CourseTemplateEditorPage.fileMovedToRecycleBin", { name: file.filename }));
+      /* 復原後只把伺服器的文件清單併回編輯中的內容，其他還沒存的修改不動 */
+      const environmentId = template.id;
+      trashedToast({
+        items: [{ kind: "course_environment_file", id: file.id }],
+        name: file.filename,
+        onRestored: async () => {
+          try {
+            const fresh = await CourseEnvironmentsService.get(environmentId);
+            if (templateRef.current?.id !== environmentId) return;
+            templateRef.current = { ...templateRef.current, files: fresh.files };
+            setTemplate(templateRef.current);
+          } catch { /* 清單下次進頁就會是最新的 */ }
+        },
+      });
     } catch (reason) {
       toast.error(reason?.message ?? t("CourseTemplateEditorPage.fileDeleteFailed"));
     } finally {
@@ -924,9 +980,20 @@ export default function CourseTemplateEditorPage() {
     if (template.nodes.length > MAX_MACHINES) { changeTab("machines"); toast.error(t("CourseTemplateEditorPage.maxThreeMachinesReason")); return false; }
     /* 以下幾項後端發布時也會擋；先在這裡說清楚是哪一台、哪一項 */
     const unnamedIndex = template.nodes.findIndex((node) => !String(node.name ?? "").trim());
-    if (unnamedIndex >= 0) { changeTab("machines"); toast.error(t("CourseTemplateEditorPage.machineNameRequiredReason", { index: unnamedIndex + 1 })); return false; }
+    /* 缺名稱／角色：切到機器分頁時選中那台、游標放進缺的欄位並標紅（見 MachineEditor 的 focusRequest） */
+    if (unnamedIndex >= 0) {
+      changeTab("machines");
+      setMachineFocus({ nodeId: template.nodes[unnamedIndex].id, field: "name", key: Date.now() });
+      toast.error(t("CourseTemplateEditorPage.machineNameRequiredReason", { index: unnamedIndex + 1 }));
+      return false;
+    }
     const roleless = template.nodes.find((node) => !String(node.role ?? "").trim());
-    if (roleless) { changeTab("machines"); toast.error(t("CourseTemplateEditorPage.machineRoleRequiredReason", { name: String(roleless.name).trim() })); return false; }
+    if (roleless) {
+      changeTab("machines");
+      setMachineFocus({ nodeId: roleless.id, field: "role", key: Date.now() });
+      toast.error(t("CourseTemplateEditorPage.machineRoleRequiredReason", { name: String(roleless.name).trim() }));
+      return false;
+    }
     if ((template.edges ?? []).length > MAX_CONNECTIONS) { changeTab("machines"); toast.error(t("CourseTemplateEditorPage.tooManyConnections", { max: MAX_CONNECTIONS })); return false; }
     if ((template.publications ?? []).length > MAX_PUBLICATIONS) { changeTab("machines"); toast.error(t("CourseTemplateEditorPage.tooManyPublications", { max: MAX_PUBLICATIONS })); return false; }
     if (invalidTopology) { changeTab("machines"); toast.error(t("CourseTemplateEditorPage.fixPortReason")); return false; }
@@ -971,12 +1038,12 @@ export default function CourseTemplateEditorPage() {
   </div>;
   return <div className={`${styles.page} ${tab === "machines" ? styles.editorPageLocked : ""} ${closing ? styles.animSlideOutRight : styles.animSlideInRight}`}>
     <PageHeader title={isNew ? t("CourseTemplateEditorPage.createTemplateTitle") : (template.name.trim() || t("CourseTemplateEditorPage.unnamedEnv"))} subtitle={isNew ? undefined : `v${template.version} · ${template.updatedAt}`}><div className={styles.pageActions}><button type="button" className={`${styles.btnSecondary} ${styles.backBtn}`} onClick={() => leaveTo(returnTo ?? "/course-template-management")}><MIcon name="arrow_back" size={18} />{t("CourseTemplateEditorPage.backBtn")}</button></div></PageHeader>
-    {template.status === "draft" && saveState === "error" && <p className={styles.persistentFeedback} role="alert">
+    {template.status === "draft" && saveState === "error" && <p className={styles.saveErrorNotice} role="alert">
       <MIcon name="cloud_off" size={17} />
       <span>{t("CourseTemplateEditorPage.autosave.error")}{saveError && ` ${saveError}`}</span>
       <button type="button" className={styles.btnSecondary} disabled={saving} onClick={() => autosaveRef.current?.flush()}>{t("CourseTemplateEditorPage.retryAutosave")}</button>
     </p>}
-    {returnTo && <p className={styles.persistentFeedback}><MIcon name="bookmark_added" size={17} /><span><strong>{t("CourseTemplateEditorPage.classDraftSavedTitle")}</strong>{t("CourseTemplateEditorPage.classDraftSavedDesc")}</span></p>}
+    {returnTo && <p className={`${styles.persistentFeedback} ${styles.pageNotice}`}><MIcon name="bookmark_added" size={17} /><span><strong>{t("CourseTemplateEditorPage.classDraftSavedTitle")}</strong>{t("CourseTemplateEditorPage.classDraftSavedDesc")}</span></p>}
     <Stepper
       ariaLabel={t("CourseTemplateEditorPage.stepperAriaLabel")}
       steps={TABS.map(([key, labelKey], index) => ({ key, label: t(labelKey), done: index < TABS.findIndex(([k]) => k === tab) }))}
@@ -1011,6 +1078,6 @@ export default function CourseTemplateEditorPage() {
       {template.status !== "draft" && <p className={`${styles.inspectorHint} ${styles.fieldFull}`}>{t("CourseTemplateEditorPage.basicsEditableHint")}</p>}
       </div>
 <div className={styles.actionFooter}>{template.status !== "draft" && <button type="button" className={styles.btnPrimary} data-guide="course-tpl-editor-save-basics" disabled={saving || !basicsDirty} onClick={saveBasics}><MIcon name="save" size={16} />{t("CourseTemplateEditorPage.saveBasicsBtn")}</button>}<button type="button" className={template.status === "draft" ? styles.btnPrimary : styles.btnSecondary} {...(template.status === "draft" ? { "data-guide": "course-tpl-editor-to-machines" } : { "data-guide": "course-tpl-editor-view-machines" })} onClick={() => changeTab("machines")}>{t("CourseTemplateEditorPage.viewMachineConfigBtn")}<MIcon name="arrow_forward" size={16} /></button></div></section>}
-    {tab === "machines" && <MachineEditor value={template.nodes} edges={template.edges ?? []} publications={template.publications ?? []} onChange={(nodes) => update({ nodes })} onEdgesChange={(edges) => update({ edges })} onPublicationsChange={(publications) => update({ publications })} pveTemplates={pveTemplates} vmImages={vmImages} lxcImages={lxcImages} zones={zones} sourceNotice={sourceNotice} locked={locked} frozen={template.status !== "draft"} actions={template.status === "draft" && <button type="button" className={styles.btnPrimary} data-guide="course-tpl-editor-publish" disabled={saving || closing} onClick={publish}><MIcon name="publish" size={16} />{saving ? t("CourseTemplateEditorPage.publishing") : t("CourseTemplateEditorPage.publishLabel")}</button>} />}
+    {tab === "machines" && <MachineEditor value={template.nodes} edges={template.edges ?? []} publications={template.publications ?? []} onChange={(nodes) => update({ nodes })} onEdgesChange={(edges) => update({ edges })} onPublicationsChange={(publications) => update({ publications })} pveTemplates={pveTemplates} vmImages={vmImages} lxcImages={lxcImages} zones={zones} sourceNotice={sourceNotice} locked={locked} frozen={template.status !== "draft"} focusRequest={machineFocus} actions={template.status === "draft" && <button type="button" className={styles.btnPrimary} data-guide="course-tpl-editor-publish" disabled={saving || closing} onClick={publish}><MIcon name="publish" size={16} />{saving ? t("CourseTemplateEditorPage.publishing") : t("CourseTemplateEditorPage.publishLabel")}</button>} />}
   </div>;
 }

@@ -1,4 +1,7 @@
 {
+  "CopyButton.copied": "已複製",
+  "CopyButton.failed": "複製失敗，請手動選取文字。",
+  "Markdown.copyCode": "複製程式碼",
   "TotpEnrollment.step1": "在手機安裝 Google Authenticator（或 Microsoft Authenticator、Authy 等驗證 App）。",
   "TotpEnrollment.step2": "在 App 內選擇「掃描 QR code」，掃描下方圖片；無法掃描時改用手動輸入金鑰。",
   "TotpEnrollment.step3": "輸入 App 顯示的 6 位數驗證碼完成綁定。",
@@ -67,7 +70,6 @@
   "AiFloatingChat.pageDefaultSuggestion1": "推薦適合我的機器規格",
   "AiFloatingChat.pageDefaultSuggestion2": "我要申請一台機器",
   "AiFloatingChat.pageDefaultSuggestion3": "有哪些功能可以使用？",
-  "AiFloatingChat.pageDefaultTitle": "SkyLab",
   "AiFloatingChat.pageGuideButton": "頁面導覽",
   "AiFloatingChat.pageGuideQuestion": "這個頁面怎麼用？",
   "AiFloatingChat.pointAtButton": "在畫面上指給我看",
@@ -195,7 +197,7 @@
   "AvailabilityPanel.refreshingHint": "正在依新規格更新可用時段…",
   "ClassroomStudentLayer.watchDialogTitle": "老師直播",
   "ClassroomWatchDialog.closeTitle": "關閉",
-  "ClassroomWatchDialog.connecting": "正在連接畫面…",
+  "ClassroomWatchDialog.connecting": "正在連線到畫面…",
   "ClassroomWatchDialog.controlToggleFailed": "控制權切換失敗",
   "ClassroomWatchDialog.defaultTitle": "教室觀看",
   "ClassroomWatchDialog.exitFullscreen": "離開全螢幕",
@@ -206,6 +208,7 @@
   "ClassroomWatchDialog.statusConnecting": "連線中",
   "ClassroomWatchDialog.statusTakenOverSuffix": "・接管中",
   "ClassroomWatchDialog.takeControl": "接管",
+  "ConsoleHeader.moreActions": "更多動作",
   "ConnectionDialog.actionAccept": "允許",
   "ConnectionDialog.actionDrop": "丟棄",
   "ConnectionDialog.actionReject": "拒絕",
@@ -499,6 +502,7 @@
   "Pagination.page": "第 {{page}} 頁",
   "Pagination.jump": "前往 <input/> 頁",
   "Pagination.jumpLabel": "前往頁數（共 {{totalPages}} 頁）",
+  "DataTable.cardDetails": "詳細資訊",
   "FeedbackDialog.title": "回報問題或建議",
   "FeedbackDialog.hint": "遇到問題或有想法？直接在這裡告訴我們，說不清楚就附上截圖。內容只有管理員看得到。",
   "FeedbackForm.category": "回饋類型",
@@ -517,5 +521,6 @@
   "FeedbackForm.imageAlt": "附圖 {{index}}",
   "FeedbackForm.removeImage": "移除附圖 {{index}}",
   "FeedbackForm.tooManyImages": "一則回饋最多附 {{max}} 張圖片",
-  "FeedbackForm.imageTooLarge": "圖片太大，縮小後仍超過 {{max}} MB"
+  "FeedbackForm.imageTooLarge": "圖片太大，縮小後仍超過 {{max}} MB",
+  "LimitField.unlimited": "無限制"
 }

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const { service, i18n, vnc, toast } = vi.hoisted(() => ({
   service: { getConsole: vi.fn() },
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
-  vnc: { focus: vi.fn(), props: null, rfb: null },
+  vnc: { focus: vi.fn(), props: null, rfb: null, autoConnect: true },
   toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() },
 }));
 
@@ -18,7 +18,7 @@ vi.mock("../../../components/NoVncScreen/NoVncScreen", () => ({
     /* 真的 NoVncScreen 只在連上時叫一次 onConnect，之後 re-render 不會再叫 */
     const onConnectRef = useRef(props.onConnect);
     useEffect(() => {
-      onConnectRef.current?.();
+      if (vnc.autoConnect) onConnectRef.current?.();
     }, []);
     return <div data-testid="vnc-screen" />;
   }),
@@ -40,6 +40,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vnc.focus.mockReset();
   vnc.props = null;
+  vnc.autoConnect = true;
   vnc.rfb = { _rfbConnectionState: "connected", sendKey: vi.fn() };
   Object.values(toast).forEach((fn) => fn.mockReset());
   host = document.createElement("div");
@@ -198,4 +199,55 @@ it("warns instead of typing when nothing on the clipboard can be typed", async (
   await act(async () => catcher.dispatchEvent(pasteEvent("中文")));
   expect(toast.warning).toHaveBeenCalledWith("VncDialog.pasteUnsupported");
   expect(typedCodes()).toEqual([]);
+});
+
+/* ── 連不上、斷線：跟終端機同一套置中說明，帶重新連線 ── */
+
+function buttonWithText(text) {
+  return [...host.querySelectorAll("button")].find((button) => button.textContent.includes(text));
+}
+
+it("shows a lost-connection notice with reconnect when the screen drops after connecting", async () => {
+  await renderConnected();
+  expect(host.textContent).toContain("VncDialog.statusConnected");
+
+  await act(async () => vnc.props.onDisconnect());
+
+  expect(host.textContent).toContain("VncDialog.statusDisconnected");
+  expect(host.textContent).toContain("VncDialog.disconnectedTitle");
+  expect(ctrlAltDelButton()).toBeNull();
+
+  service.getConsole.mockClear();
+  await act(async () => buttonWithText("VncDialog.reconnect").click());
+  await act(async () => {});
+
+  /* 票證只能用一次：重新拿連線資訊、重建畫面 */
+  expect(service.getConsole).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain("VncDialog.statusConnected");
+  expect(buttonWithText("VncDialog.reconnect")).toBeUndefined();
+});
+
+it("treats a drop before ever connecting as a failed connection", async () => {
+  vnc.autoConnect = false;
+  await renderConnected();
+  expect(host.textContent).toContain("VncDialog.connecting");
+
+  await act(async () => vnc.props.onDisconnect());
+
+  expect(host.textContent).toContain("VncDialog.connectFailedTitle");
+  expect(host.textContent).toContain("VncDialog.connectFailed");
+  expect(buttonWithText("VncDialog.reconnect")).toBeDefined();
+});
+
+it("offers reconnect when the console information can't be fetched", async () => {
+  service.getConsole.mockRejectedValue(new Error("boom"));
+  await act(async () => root.render(<VncDialog resource={{ vmid: 105, name: "lab" }} onClose={() => {}} />));
+
+  expect(host.textContent).toContain("VncDialog.connectFailedTitle");
+  expect(host.textContent).toContain("boom");
+
+  service.getConsole.mockResolvedValue({ ticket: "PVEVNC:abc", port: "5900" });
+  await act(async () => buttonWithText("VncDialog.reconnect").click());
+  await act(async () => {});
+  expect(host.querySelector('[data-testid="vnc-screen"]')).not.toBeNull();
 });

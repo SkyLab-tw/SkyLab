@@ -1,0 +1,160 @@
+/* 遠端畫面（網頁終端機、VM 控制台、教室觀看）共用：標題列（ConsoleHeader）與畫面區上的置中說明（ConsoleOverlay）。
+   畫面區一律是深底，顏色用 --color-code-*（亮暗主題都一樣，跟程式碼區塊同一組） */
+
+/* ── 標題列 ── */
+.header {
+  display: flex;
+  align-items: center;
+  gap: $spacing-8;
+  padding: $spacing-8;
+  border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
+
+.icon {
+  @include flex-center;
+  width: 28px;
+  height: 28px;
+  border-radius: $radius-8;
+  background: color-mix(in srgb, var(--color-primary) 12%, transparent);
+  color: var(--color-primary);
+  flex-shrink: 0;
+}
+
+.iconSuccess {
+  background: color-mix(in srgb, var(--color-success) 12%, transparent);
+  color: var(--color-success);
+}
+
+.titleGroup {
+  display: flex;
+  align-items: center;
+  gap: $spacing-8;
+  flex: 1;
+  min-width: 0;
+}
+
+.title {
+  font-size: $font-size-14;
+  font-weight: $font-weight-700;
+  color: var(--color-text-primary);
+  @include text-truncate;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.dot_connecting   { background: var(--color-info); }
+.dot_connected    { background: var(--color-success); }
+.dot_disconnected { background: var(--color-text-muted); }
+.dot_error        { background: var(--color-danger); }
+
+.statusText {
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* 只有圖示：同表格列的 ⋮，32×32 有框 */
+.iconBtn {
+  @include btn-icon-secondary;
+  flex-shrink: 0;
+}
+
+/* 圖示加字：跟 ⋮ 並排的 32px 次要鈕 */
+.textBtn {
+  @include btn-secondary;
+  @include btn-row-compact;
+  flex-shrink: 0;
+}
+
+/* 紅色鈕（終端機的清除畫面、重設終端機）：紅字細框白底，hover 淡紅；跟上面兩款同尺寸，只換顏色。
+   基底的 hover 是 :hover:not(:disabled)，這裡要寫一樣的權重才蓋得過 */
+.btnDanger {
+  border-color: color-mix(in srgb, var(--color-danger) 35%, var(--color-border));
+  color: var(--color-danger);
+  background: var(--color-surface);
+}
+
+.btnDanger:hover:not(:disabled),
+.btnDanger[aria-expanded="true"] {
+  border-color: color-mix(in srgb, var(--color-danger) 55%, var(--color-border));
+  color: var(--color-danger);
+  background: color-mix(in srgb, var(--color-danger) 8%, var(--color-surface));
+}
+
+/* 按下中的切換鈕（老師接管學生畫面中）：主色淡底。
+   基底的 hover 是 :hover:not(:disabled)，這裡要寫一樣的權重才蓋得過 */
+.btnActive,
+.btnActive:hover:not(:disabled) {
+  color: var(--color-primary);
+  border-color: color-mix(in srgb, var(--color-primary) 40%, var(--color-border));
+  background: color-mix(in srgb, var(--color-primary) 8%, var(--color-surface));
+}
+
+.btnActive:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-primary) 14%, var(--color-surface));
+}
+
+.closeBtn {
+  @include btn-dialog-close;
+  flex-shrink: 0;
+}
+
+/* ── 畫面區上的置中說明 ── */
+.overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  @include flex-column;
+  align-items: center;
+  justify-content: center;
+  gap: $spacing-8;
+  padding: $spacing-16;
+  background: var(--color-code-bg);
+  text-align: center;
+}
+
+.overlayIcon {
+  @include flex-center;
+  width: 72px;
+  height: 72px;
+  margin-bottom: $spacing-8;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--color-code-text) 6%, transparent);
+  color: color-mix(in srgb, var(--color-code-muted) 55%, transparent);
+}
+
+.overlayIconError { color: var(--color-danger); }
+.overlayIconMuted { color: color-mix(in srgb, var(--color-code-muted) 40%, transparent); }
+
+.overlayTitle {
+  font-size: $font-size-16;
+  font-weight: $font-weight-700;
+  color: var(--color-code-text);
+}
+
+.overlayDesc {
+  max-width: 420px;
+  font-size: $font-size-12;
+  color: var(--color-code-muted);
+}
+
+.overlayBtn {
+  @include btn-primary;
+  margin-top: $spacing-8;
+}

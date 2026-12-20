@@ -63,18 +63,9 @@
 }
 
 /* ── 勾選欄（勾選框是共用 SelectCheckbox；欄寬在 RESOURCE_MGMT_FIT_COLUMNS） ── */
-.trSelected > td {
-  @include row-selected;
-}
-
-/* 橫捲時固定的首尾欄（table-pin-edges）蓋掉儲存格自己的底色，改疊列上的 --table-row-bg：
-   勾選列也給同一個色（同 row-selected），hover 時疊在 hover 色上，固定欄才跟同一列其他欄同色 */
+/* 勾選中的列：淡主色，卡片模式疊在整張卡片上 */
 .trSelected {
-  --table-row-bg: color-mix(in srgb, var(--color-primary) 7%, transparent);
-
-  &.trClickable:hover {
-    --table-row-bg: color-mix(in srgb, var(--color-primary) 7%, var(--color-row-hover));
-  }
+  @include table-row-selected;
 }
 
 /* ── Content ── */
@@ -140,6 +131,38 @@
   margin-right: 4px;
 }
 
+/* ── 卡片模式（收到底仍放不下，useTableFit cards）──
+   格線在 table-base 的 table-cards（勾選框／群組開合鈕在名稱左邊、狀態靠右、主控台與 ⋮ 在最底下）；
+   這裡放這張表自己的部分：群組與展開的機器接成同一張卡（同「我的資源」） */
+.table[data-layout="cards"] {
+  /* 說明行換行時「到期日 2027/01/31」整段一起換，不拆成兩行 */
+  .metaChunk {
+    white-space: nowrap;
+  }
+
+  .environmentGroupRow:has(+ .environmentMachineRow) {
+    border-bottom-color: transparent;
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+
+  .environmentMachineRow {
+    margin-top: 0;
+    border-top-color: var(--color-divider);
+    border-radius: 0;
+  }
+
+  .environmentMachineRow:not(:has(+ .environmentMachineRow)) {
+    border-bottom-left-radius: $radius-16;
+    border-bottom-right-radius: $radius-16;
+  }
+
+  /* 卡片已經在群組裡，└ 就足以表示層級，不再多縮一段 */
+  .environmentMachineName {
+    padding-left: 0;
+  }
+}
+
 /* 收起來源欄時，來源徽章接在名稱後面同一行；名稱加徽章放不下時徽章換到下一行。
    左右留 10px，徽章不會像黏在名稱上 */
 .nameLine {
@@ -178,7 +201,7 @@
   @include table-tr-clickable;
 }
 
-/* 有底色的列一律用 table-row-bg：底色也給橫捲時的固定欄用，固定欄才會跟同一列同色 */
+/* 有底色的列一律用 table-row-bg：底色同時給卡片模式用，改成卡片時整張卡片也是這個底色 */
 .environmentMachineRow {
   @include table-row-bg(var(--color-surface));
 }
@@ -321,29 +344,11 @@
   > * { flex-shrink: 0; }
 }
 
-/* 動作欄右側留白比其他欄多一階，內容不會貼著表格邊緣 */
-.td:last-child {
-  padding-right: $spacing-24;
-}
-
-/* ── Console button ── */
+/* ── Console button ──
+   一般動作白底描邊；高度壓到 32px 跟旁邊的 ⋮ 等高，左右內距 10 讓英文 Terminal／Console 排得下 */
 .consoleBtn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 10px;
-  border-radius: $radius-8;
-  font-size: 13px;
-  font-weight: $font-weight-500;
-  cursor: pointer;
-  white-space: nowrap;
-  border: 1px solid var(--color-border);
-  background: var(--color-surface);
-  color: var(--color-text);
-  transition: background $transition-base;
-
-  &:hover:not(:disabled) { background: var(--color-hover); }
-  &:disabled { opacity: 0.4; cursor: not-allowed; color: var(--color-text-muted); }
+  @include btn-secondary;
+  @include btn-row-compact(10px);
 }
 
 /* ── ⋮ Menu ──
@@ -355,11 +360,6 @@
 
 .menuBtn {
   @include btn-icon-secondary;
-}
-
-.menuBtnActive {
-  background: var(--color-hover);
-  color: var(--color-text);
 }
 
 /* ── Empty error tint ── */

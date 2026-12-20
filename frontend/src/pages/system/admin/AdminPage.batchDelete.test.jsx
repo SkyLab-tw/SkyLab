@@ -122,7 +122,7 @@ describe("AdminPage batch delete", () => {
     expect(mocks.deleteUser.mock.calls.map(([id]) => id).sort()).toEqual(["a", "b"]);
     expect(host.textContent).not.toContain("user-a");
     expect(host.textContent).not.toContain("user-b");
-    expect(mocks.toast.success).toHaveBeenCalledWith("AdminPage.batchDoneToast:2");
+    expect(mocks.toast.success).toHaveBeenCalledWith("TrashToast.movedCount:2", expect.objectContaining({ action: expect.objectContaining({ label: "TrashToast.undo" }) }));
     expect(buttonByText("AdminPage.delete")).toBeUndefined();
     /* 刪完整份重抓一次 */
     expect(mocks.listAll).toHaveBeenCalledTimes(2);

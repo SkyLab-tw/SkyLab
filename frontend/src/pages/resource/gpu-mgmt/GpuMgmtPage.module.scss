@@ -60,8 +60,10 @@
   border-radius: $radius-8;
   background: var(--color-surface);
   color: var(--color-text-muted);
-  /* 英文 placeholder（Search by node, model or PCI address）要約 300px 才不會被截 */
-  min-width: 320px;
+  /* 英文 placeholder（Search by node, model or PCI address）要約 300px 才不會被截；
+     工具列比 320px 窄（手機 320 寬只有 272px）時跟著工具列縮，不把整頁撐出橫捲。
+     寫成 min()：min-width 會贏過 max-width，分開寫擋不住 */
+  min-width: min(320px, 100%);
   max-width: 100%;
   box-shadow: var(--shadow-sm);
 }
@@ -233,7 +235,7 @@
 }
 
 /* ── 展開列（完整 PCI 清單） ── */
-/* 有底色的列一律用 table-row-bg：底色也給橫捲時的固定欄用，固定欄才會跟同一列同色 */
+/* 有底色的列一律用 table-row-bg：底色同時給卡片模式用，改成卡片時整張卡片也是這個底色 */
 .trExpanded {
   @include table-row-bg(color-mix(in srgb, var(--color-primary) 6%, transparent));
 

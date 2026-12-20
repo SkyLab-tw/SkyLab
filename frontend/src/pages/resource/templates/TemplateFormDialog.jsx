@@ -8,6 +8,7 @@ import { TemplatesService } from "../../../services/templates";
 import { useAllResourcesQuery, useMyResourcesQuery } from "../../../queries/resources";
 import { useTemplateAttachmentsQuery, useTemplateCacheUpdater } from "../../../queries/templates";
 import { useToast } from "../../../hooks/useToast";
+import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { focusInvalidField } from "../../../utils/focusField";
 import { joinList } from "../../../utils/joinList";
@@ -99,6 +100,7 @@ function TemplateFormDialogBody({
 }) {
   const { t } = useTranslation("resource");
   const toast = useToast();
+  const trashedToast = useTrashedToast();
   const confirm = useConfirm();
   const templateCache = useTemplateCacheUpdater();
   const isEdit = Boolean(template);
@@ -209,12 +211,16 @@ function TemplateFormDialogBody({
   };
 
   const handleAttachmentRemove = async (attachmentId) => {
+    const attachmentName = attachments.find((a) => a.id === attachmentId)?.filename;
     setAttachBusy(true);
     try {
       await TemplatesService.removeAttachment(template.id, attachmentId);
       await templateCache.removeAttachment(template.id, attachmentId);
-      /* 附件沒有確認框：刪了會移到資源回收桶，提示一下要去哪裡找回 */
-      toast.success(t("TemplateFormDialog.attachmentMovedToRecycleBin"));
+      /* 附件沒有確認框：刪了會移到資源回收桶，提示上可以直接復原 */
+      trashedToast({
+        items: [{ kind: "template_attachment", id: attachmentId }],
+        name: attachmentName,
+      });
     } catch (e) {
       toast.error(e?.message ?? t("TemplateFormDialog.attachmentDeleteFailed"));
     } finally {

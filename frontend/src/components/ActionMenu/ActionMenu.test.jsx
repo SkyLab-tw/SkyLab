@@ -106,3 +106,15 @@ test("Tab 關閉並把焦點交回觸發鈕；點外面也關閉，點觸發鈕�
   expect(onClose).toHaveBeenCalledTimes(1);
   expect(document.activeElement).toBe(anchor());
 });
+
+test("觸發鈕在全螢幕的元素裡時，選單放進那個元素（全螢幕只畫得出它底下的東西）", () => {
+  const fullscreen = Object.getOwnPropertyDescriptor(Document.prototype, "fullscreenElement");
+  Object.defineProperty(document, "fullscreenElement", { configurable: true, get: () => host });
+  try {
+    act(() => { root.render(<Harness />); });
+    expect(menu().parentElement).toBe(host);
+  } finally {
+    delete document.fullscreenElement;
+    if (fullscreen) Object.defineProperty(Document.prototype, "fullscreenElement", fullscreen);
+  }
+});

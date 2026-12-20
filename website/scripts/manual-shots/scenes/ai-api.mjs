@@ -202,8 +202,8 @@ export default {
       const input = s.page.locator("#api-chat-input");
       await s.fill(input, CHAT_Q[s.lang === "en" ? 0 : 1]);
       await s.press("Enter", { wait: 800 });
-      await s.page.getByRole("button", { name: s.t("Stop waiting", "停止等待") }).waitFor();
-      await s.shot(3, [s.page.locator("article").last(), s.page.getByRole("button", { name: s.t("Stop waiting", "停止等待") })], { crop: MAIN(0, 828), newFrame: true });
+      await s.page.getByRole("button", { name: s.t("Stop responding", "停止回覆") }).waitFor();
+      await s.shot(3, [s.page.locator("article").last(), s.page.getByRole("button", { name: s.t("Stop responding", "停止回覆") })], { crop: MAIN(0, 828), newFrame: true });
       await s.page.evaluate(() => window.__chatRelease());
       await s.page.getByRole("button", { name: s.t("Send", "送出"), exact: true }).waitFor();
       await s.settle(500);

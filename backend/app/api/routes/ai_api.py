@@ -179,8 +179,13 @@ def get_my_usage_records(
     end_date: datetime | None = None,
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=200),
+    status: Literal["success", "failed"] | None = Query(default=None),
 ) -> Any:
-    """申請金鑰的逐筆 API 呼叫紀錄（依時間新→舊排序）。"""
+    """申請金鑰的逐筆 API 呼叫紀錄（依時間新→舊排序）。
+
+    status：success 只列成功的呼叫、failed 只列沒有成功的（錯誤、取消）；不帶就是全部。
+    count 也只算篩出來的。
+    """
     start_date, end_date = ai_gateway_service.default_usage_window(
         start_date, end_date
     )
@@ -191,6 +196,7 @@ def get_my_usage_records(
         end_date=end_date,
         skip=skip,
         limit=limit,
+        status=status,
     )
 
 

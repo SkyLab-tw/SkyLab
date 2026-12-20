@@ -3,6 +3,7 @@
  * 對話框第一步：「你要做什麼？」四張卡；呼叫端可用 intents 只留一部分
  * （課程環境模板沒有「上網」與「自己寫規則」）。
  * 選定後收合成一行，留一顆「更改」可以回頭；編輯既有發布時意圖鎖死不給改。
+ * unavailable（{ 意圖: 原因 }）：暫時不能選的卡片反灰，說明改寫成原因（例如課程模板的連線已達上限）。
  * data-guide="connection-dialog-endpoints" 是防火牆導覽「表單」步驟的聚光目標（兩種狀態都掛）。
  */
 
@@ -11,7 +12,7 @@ import MIcon from "../MIcon";
 import { INTENT_META, INTENT_ORDER } from "./intents";
 import styles from "./ConnectionDialog.module.scss";
 
-export default function IntentPicker({ value, onChange, locked = false, intents = INTENT_ORDER }) {
+export default function IntentPicker({ value, onChange, locked = false, intents = INTENT_ORDER, unavailable = {} }) {
   const { t } = useTranslation("components");
 
   if (value) {
@@ -46,16 +47,18 @@ export default function IntentPicker({ value, onChange, locked = false, intents 
       <div className={styles.intentGrid} role="group" aria-label={t("ConnectionDialog.intentPrompt")}>
         {intents.map((intent) => {
           const meta = INTENT_META[intent];
+          const reason = unavailable[intent];
           return (
             <button
               key={intent}
               type="button"
               className={styles.intentCard}
               onClick={() => onChange(intent)}
+              disabled={Boolean(reason)}
             >
               <MIcon name={meta.icon} size={22} />
               <strong>{t(meta.labelKey)}</strong>
-              <span>{t(meta.descKey)}</span>
+              <span>{reason || t(meta.descKey)}</span>
             </button>
           );
         })}

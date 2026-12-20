@@ -59,12 +59,14 @@ The Base URL ends with `/api/v1/ai-proxy`. The examples use the official OpenAI 
 
 1. Open the **API Chat** tab. It uses your own usable keys.
 2. Choose a model. If you have more than one usable key, you can also choose the key.
-3. Type a question and press Enter (Shift + Enter for a new line), or click **Send**. The reply appears as it is generated; click **Stop waiting** to stop it.
-4. Click **New conversation** to start over. Previous conversations are listed under **Local conversations**; click one to reopen it, or the delete icon to remove it.
+3. Type a question and press Enter (Shift + Enter for a new line), or click **Send**. The reply appears as it is generated; click **Stop responding** to stop it. The part already shown is kept and marked **Stopped**.
+4. Click **New conversation** to start over. Previous conversations are listed under **Local conversations**; click one to reopen it. Hover over a conversation to show its delete icon. On narrow screens such as phones, **Local conversations** becomes a drop-down list, next to buttons for deleting the current conversation and starting a new one.
+
+If you scroll up to read earlier messages while a reply is coming in, the view stays where you are; click **Jump to latest** to return to the newest reply. Each reply has a copy icon for copying the whole reply, and code blocks show a copy button in their top-right corner when you hover over them. If you switch to another tab and come back, your unsent message and any reply still being generated are kept.
 
 If you have no usable key, the tab shows an **API key** field where you can paste a key and click **Use key**.
 
-Conversations are stored only in this browser. They do not move to other devices and are lost when you clear the browser data. Calls made here count toward your usage like any other call.
+Conversations are stored only in this browser and are lost when you clear the browser data. Calls made here count toward your usage like any other call.
 
 ![Chat with a model in the browser (numbers match the steps above)](/manual-shots/en/ai-api/s05.webp)
 

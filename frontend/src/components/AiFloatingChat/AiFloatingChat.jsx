@@ -14,6 +14,7 @@ import { getRouteGuide, USER_GUIDE_START_EVENT } from "../UserGuide/routeGuides"
 import useAutoGrowTextarea from "../../hooks/useAutoGrowTextarea";
 import useDialogPresence from "../../hooks/useDialogPresence";
 import useBodyScrollLock from "../../hooks/useBodyScrollLock";
+import useDialogKeyboard from "../../hooks/useDialogKeyboard";
 import { useUnsavedChanges } from "../../contexts/UnsavedChangesContext";
 import styles from "./AiFloatingChat.module.scss";
 
@@ -115,7 +116,28 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
   const confirmLeave = useConfirmLeave();
   const { user } = useAuth();
   const { t } = useTranslation("components");
-  const close = () => onOpenChange(false);
+  /* 關掉時焦點在面板裡，就還給重新出現的章魚按鈕（面板開著時按鈕不在畫面上，沒辦法交給 Modal 那套還原） */
+  const fabRef = useRef(null);
+  const refocusFabRef = useRef(false);
+  const close = () => {
+    refocusFabRef.current = Boolean(rootRef.current?.contains(document.activeElement));
+    onOpenChange(false);
+  };
+  useEffect(() => {
+    if (presence.open || !refocusFabRef.current) return;
+    refocusFabRef.current = false;
+    /* 關掉之後焦點已經被別的東西接走（例如導覽指到的欄位）就不搶 */
+    const current = document.activeElement;
+    if (!current || current === document.body) fabRef.current?.focus({ preventScroll: true });
+  }, [presence.open]);
+  /* 覆蓋模式蓋住整頁，行為跟對話框一樣：Esc 關閉、Tab 鎖在面板裡。
+     並排停靠時頁面還在旁邊可以用，不鎖。焦點由下方的輸入框與章魚按鈕自己管 */
+  const panelRef = useRef(null);
+  const trapKeys = useDialogKeyboard(panelRef, {
+    active: panelOpen && overlayMode,
+    onEscape: close,
+    manageFocus: false,
+  });
   const assistant = useAssistantChat({ overlayMode, onClose: close, confirmLeave });
   const { messages, loading, streaming, failedRef, activeSurface, activeSurfaceId } = assistant;
   /* 回答邊寫邊顯示：寫出字之前是敲筆電的章魚，有字之後就是一則正在變長的回覆。
@@ -155,9 +177,14 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
   const scrollRef = useRef(null);
 
   const pageContext = pageContextFor(location.pathname);
-  /* 頁名優先用畫面定義的標題：它涵蓋每一頁，pageContexts 只列了一部分，
-     沒列到的會落到「SkyLab」，等於沒講。 */
-  const currentPageName = activeSurface?.title ?? t(pageContext.titleKey);
+  /* 頁名優先用畫面定義的標題：它涵蓋每一頁，pageContexts 只列了一部分。
+     兩邊都查不到就不顯示「正在查看」：寫「SkyLab」等於沒講。 */
+  const currentPageName = activeSurface?.title ?? (pageContext.titleKey ? t(pageContext.titleKey) : null);
+  /* 最後一句提問之前的回覆，晶片已經接不上現在的對話 */
+  let lastUserIndex = -1;
+  for (let i = shownMessages.length - 1; i >= 0; i--) {
+    if (shownMessages[i].role === "user") { lastUserIndex = i; break; }
+  }
 
   useEffect(() => {
     if (open) window.setTimeout(() => inputRef.current?.focus(), 120);
@@ -254,46 +281,69 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
       ref={rootRef}
       className={[styles.root, presence.open ? styles.rootOpen : "", forceOverlay ? styles.rootOverlay : ""].filter(Boolean).join(" ")}
       /* 助手浮在對話框之上時，在這裡按的鍵（Esc、Enter…）只屬於助手：
-         對話框的 Esc 關閉監聽掛在 window/document，不擋會把底下的對話框一起關掉 */
-      onKeyDown={(e) => e.stopPropagation()}
+         對話框的 Esc 關閉監聽掛在 window/document，不擋會把底下的對話框一起關掉。
+         所以覆蓋模式的 Esc 在這裡直接關助手（選字中的 Esc 是取消選字，不關） */
+      onKeyDown={(e) => {
+        if (overlayMode && e.key === "Escape" && !e.defaultPrevented && !e.nativeEvent.isComposing) {
+          e.preventDefault();
+          close();
+        } else {
+          trapKeys(e);
+        }
+        e.stopPropagation();
+      }}
     >
       {presence.open && (
         <button
           type="button"
           className={`${styles.backdrop} ${presence.closing ? styles.backdropOut : ""}`}
           onClick={close}
+          /* 鍵盤有 × 與 Esc，遮罩不必再排進 Tab 順序 */
+          tabIndex={-1}
           aria-label={t("AiFloatingChat.closeAssistantAriaLabel")}
         />
       )}
 
       {presence.open && (
-        <aside className={`${styles.panel} ${presence.closing ? styles.panelOut : ""}`} aria-label={t("AiFloatingChat.assistantName")} data-guide="request-ai-helper-panel">
+        <aside
+          ref={panelRef}
+          className={`${styles.panel} ${presence.closing ? styles.panelOut : ""}`}
+          aria-label={t("AiFloatingChat.assistantName")}
+          /* 覆蓋模式是對話框：告訴輔助科技底下的頁面暫時不能用；點到面板空白處焦點也留在面板 */
+          {...(overlayMode ? { role: "dialog", "aria-modal": "true", tabIndex: -1 } : {})}
+          data-guide="request-ai-helper-panel"
+        >
           <header className={styles.header}>
             {/* 標頭只放名稱：原本的副標「SkyLab 智慧協作」只是標語，不帶資訊 */}
             <div className={styles.headerText}>
               <strong>{t("AiFloatingChat.assistantName")}</strong>
             </div>
             <button type="button" onClick={clearChat} disabled={loading} title={t("AiFloatingChat.newChatLabel")} aria-label={t("AiFloatingChat.newChatLabel")}>
-              <MIcon name="refresh" size={19} />
+              <MIcon name="add_comment" size={19} />
             </button>
             <button type="button" onClick={close} title={t("AiFloatingChat.closeLabel")} aria-label={t("AiFloatingChat.closeLabel")}>
               <MIcon name="close" size={21} />
             </button>
           </header>
 
-          <div className={styles.contextRow}>
-            <div className={styles.contextBar}>
-              <MIcon name="web_asset" size={16} />
-              <span>{t("AiFloatingChat.contextViewingPage", { page: currentPageName })}</span>
+          {(currentPageName || canShowPageGuide) && (
+            <div className={styles.contextRow}>
+              {/* 一行小字說明助手看得到哪一頁（不是徽章、不是內容區塊，不加底色） */}
+              {currentPageName && (
+                <p className={styles.contextLine}>
+                  <MIcon name="web_asset" size={15} />
+                  <span>{t("AiFloatingChat.contextViewingPage", { page: currentPageName })}</span>
+                </p>
+              )}
+              {/* 隨時可以叫出這一頁的導覽 */}
+              {canShowPageGuide && (
+                <button type="button" className={styles.pageGuideBtn} onClick={showPageGuide} disabled={loading}>
+                  <MIcon name="tour" size={16} />
+                  {t("AiFloatingChat.pageGuideButton")}
+                </button>
+              )}
             </div>
-            {/* 隨時可以叫出這一頁的導覽 */}
-            {canShowPageGuide && (
-              <button type="button" className={styles.pageGuideBtn} onClick={showPageGuide} disabled={loading}>
-                <MIcon name="tour" size={16} />
-                {t("AiFloatingChat.pageGuideButton")}
-              </button>
-            )}
-          </div>
+          )}
 
           <div className={styles.messages} ref={scrollRef}>
             {messages.length === 0 ? (
@@ -330,6 +380,7 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
                   key={`${message.role}-${index}`}
                   message={message}
                   live={index === liveReplyIndex}
+                  stale={index < lastUserIndex}
                   currentPath={location.pathname}
                   busy={loading}
                   onSend={submit}
@@ -390,6 +441,7 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
       {!presence.open && (
         /* 章魚學士本身就是按鈕：點擊只負責打開助手，章魚只回應游標移上去與摸頭 */
         <button
+          ref={fabRef}
           type="button"
           className={styles.fab}
           onClick={() => onOpenChange(true)}

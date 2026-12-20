@@ -113,16 +113,21 @@ function ExtendModal({ resource, allowNoExpiry, closing, loading, onClose, onSub
   );
 }
 
-/* 管理員直接調整：不用填原因、不受「只能往後延、最多一年」限制，儲存就生效 */
+/* 管理員直接調整：不用填原因、不受「只能往後延、最多一年」限制，儲存就生效。
+   打開時照機器現在的狀態帶入（無期限就勾著、有到期日就帶那天），沒改任何東西不能存：
+   不然在無期限的機器上直接按儲存，會被預設的明天改成明天到期 */
 function AdjustExpiryModal({ resource, closing, loading, onClose, onSubmit }) {
   const { t } = useTranslation("personal");
   const currentExpiry = effectiveExpiryIso(resource);
   const minDate = localTomorrowIso();
-  const [date, setDate] = useState(currentExpiry && currentExpiry >= minDate ? currentExpiry : minDate);
-  const [noExpiry, setNoExpiry] = useState(false);
+  /* 已經到期或今天到期的機器，原本那天比下限早：照樣顯示原值，要改才得挑明天以後 */
+  const [date, setDate] = useState(currentExpiry ?? minDate);
+  const [noExpiry, setNoExpiry] = useState(!currentExpiry);
+  const dirty = noExpiry ? Boolean(currentExpiry) : date !== currentExpiry;
 
   function submit(e) {
     e.preventDefault();
+    if (!dirty) return;
     onSubmit({ expiry_date: noExpiry ? null : date });
   }
 
@@ -140,7 +145,7 @@ function AdjustExpiryModal({ resource, closing, loading, onClose, onSubmit }) {
           <button type="button" className={styles.btnSecondary} onClick={onClose} disabled={loading}>
             {t("LifecycleCard.cancel")}
           </button>
-          <button type="submit" className={styles.btnPrimary} disabled={loading}>
+          <button type="submit" className={styles.btnPrimary} disabled={loading || !dirty}>
             {loading ? t("LifecycleCard.saving") : t("LifecycleCard.save")}
           </button>
         </>

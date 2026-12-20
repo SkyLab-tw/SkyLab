@@ -14,6 +14,14 @@ export function formatTokens(n) {
   return String(n);
 }
 
+/* 圖表 y 軸刻度用：同 formatTokens 的 K／M 寫法，但整數不帶「.0」（45K、1.5K、2M） */
+export function formatTokensAxis(n) {
+  const trim = (value) => String(Number(value.toFixed(1)));
+  if (n >= 1_000_000) return `${trim(n / 1_000_000)}M`;
+  if (n >= 1_000) return `${trim(n / 1_000)}K`;
+  return String(Math.round(n));
+}
+
 export function formatDuration(ms) {
   if (ms == null) return "—";
   if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;

@@ -185,6 +185,8 @@ def test_delete_takes_volid_from_query(api_client: TestClient, env: dict[str, An
     # 刪除是移到資源回收桶：PVE 上的檔案不動，只記下是哪台機器的哪一份
     assert env["deleted"] == []
     assert [(row.resource_vmid, row.volid) for row in env["added"]] == [(105, OWN)]
+    # 回應帶回收桶項目的 id，前端刪除提示的「復原」用它還原
+    assert response.json()["trash_id"] == str(env["added"][0].id)
 
 
 def test_delete_refuses_institutional_backup(api_client: TestClient, env: dict[str, Any]) -> None:

@@ -176,86 +176,318 @@
 
 /* ── 標準列表表格 ──
    全站列表頁的表格一律用這組 mixin（詳見 docs/frontend-style-guide.zh-TW.md「表格」段）：
-   .tableWrap { @include table-wrap; }   外層玻璃容器＋橫向卷動
-   .table     { @include table-base; }   可加 min-width 撐出卷動
+   .tableWrap { @include table-wrap; }   外層玻璃容器
+   .table     { @include table-base; }
    .th        { @include table-th; }
    .tr        { @include table-tr; }     整列可點時再疊 table-tr-clickable
                                          列數會變的表格要 table-layout: fixed（見樣式規範文件規則二）
    .td        { @include table-td; }
    欄寬、對齊、特殊儲存格等頁面差異寫在 @include 之後。
-   窄版要收欄的表格用 hooks/useTableFit（規則四），欄寬寫在它的欄位表、不寫在這裡。 */
+   窄版用 hooks/useTableFit（規則四）：先收欄，收到底仍放不下改成卡片（table-cards），不橫捲；欄寬寫在它的欄位表、不寫在這裡。 */
 @mixin table-wrap {
   @include glass-surface($shadow: var(--shadow-sm));
   border-radius: $radius-16;
   overflow: hidden;
   overflow-x: auto;
+  @include table-cards-bare;
+}
+
+/* 卡片模式（見 table-cards）時，只裝表格的外框不再是玻璃卡：外框變透明，每列自己是玻璃卡，直接放在頁面背景上。
+   用在 table-wrap，以及「外層卡片裡只有一張表」的頁面（資源詳情的快照、備份、操作紀錄）——
+   外層卡片有標題或其他內容時不要用，維持外層卡片＋白底細框的小卡片。
+   $table 是從外框到 <table> 的選擇器：外框和表格中間還有一層量寬用的 div 時傳 "> .那一層 > table"。
+   框線只改透明、內距不動：useTableFit 量的是外框（或裡面那一層）的 clientWidth，
+   切換前後寬度要一樣，不然會在門檻上來回切換。沒有表格（空狀態、載入中）時外框照常顯示 */
+@mixin table-cards-bare($table: "> table") {
+  &:has(#{$table}[data-layout="cards"]) {
+    background: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border-color: transparent;
+    box-shadow: none;
+    overflow: visible;
+
+    #{$table} > tbody > tr {
+      @include glass-surface($shadow: var(--shadow-sm));
+      background-color: var(--table-row-bg, var(--color-surface-glass));
+      background-image: linear-gradient(var(--table-row-tint, transparent), var(--table-row-tint, transparent));
+    }
+  }
 }
 
 @mixin table-base {
   width: 100%;
   border-collapse: collapse;
-  @include table-pin-edges;
+  @include table-cards;
+  @include table-align-end;
 }
 
-/* 收到底仍放不下（useTableFit 標 data-overflow）：固定第一欄，中間的欄位橫捲，捲到哪裡都看得到是哪一列；
-   data-overflow="both"（中間還留得下捲動空間）時連最後一欄也固定，按得到操作。
-   固定欄要不透明，否則捲過去的字會透出來：底色是 surface，上面疊列自己的 --table-row-bg
-   （table-row-bg 設的 hover、群組列底色），跟同一列其他欄一樣色。分隔線＋淡陰影提示旁邊還有欄。 */
-@mixin table-pin-edges {
-  $pinned: "> * > tr > :first-child";
-  $pinned-end: "> * > tr > :last-child";
+/* 靠右的欄（操作欄一律如此）：欄位 meta 設 align: "end"，DataTable 在 th／td 標 data-align="end"，
+   自己畫的 <td> 自己標。表頭與內容貼齊右緣，各列最右邊的按鈕（⋮）上下對齊。
+   在最後一欄時右側留白比其他欄多一階（24px），按鈕不貼著表格邊緣；表頭同一個內距，「操作」跟按鈕右緣對齊。
+   useTableFit 的欄寬要算進這 16＋24px 內距（32px 圖示鈕至少 72px）。
+   儲存格裡包一層 flex 的按鈕列（div）時，列裡的按鈕一起推到右邊；只對 div，不改按鈕本身的置中。
+   卡片模式不套：卡片的格子沒有內距，操作列靠右下由 table-cards 排 */
+@mixin table-align-end {
+  &:not([data-layout="cards"]) {
+    > * > tr > [data-align="end"] {
+      text-align: right;
+    }
 
-  &[data-overflow] #{$pinned},
-  &[data-overflow="both"] #{$pinned-end} {
-    position: sticky;
-    z-index: 1;
-    background-color: var(--color-surface);
-  }
+    > * > tr > [data-align="end"]:last-child {
+      padding-right: $spacing-24;
+    }
 
-  &[data-overflow] > thead > tr > :first-child,
-  &[data-overflow="both"] > thead > tr > :last-child {
-    background-image: linear-gradient(var(--color-hover), var(--color-hover));
-  }
-
-  &[data-overflow] > tbody > tr > :first-child,
-  &[data-overflow="both"] > tbody > tr > :last-child {
-    background-image: linear-gradient(var(--table-row-bg, transparent), var(--table-row-bg, transparent));
-  }
-
-  &[data-overflow] #{$pinned} {
-    left: 0;
-    box-shadow: inset -1px 0 0 var(--color-divider), 6px 0 8px -6px color-mix(in srgb, var(--shadow-color) 22%, transparent);
-  }
-
-  &[data-overflow="both"] #{$pinned-end} {
-    right: 0;
-    box-shadow: inset 1px 0 0 var(--color-divider), -6px 0 8px -6px color-mix(in srgb, var(--shadow-color) 22%, transparent);
-  }
-
-  /* 第一欄是勾選框（data-pin-lead="2"）：後面的名稱欄一起固定，貼在勾選框右邊；
-     分隔線與陰影移到名稱欄右側，勾選框與名稱之間不畫線 */
-  &[data-overflow][data-pin-lead="2"] > * > tr > :nth-child(2) {
-    position: sticky;
-    z-index: 1;
-    left: var(--table-pin-offset, 0px);
-    background-color: var(--color-surface);
-    box-shadow: inset -1px 0 0 var(--color-divider), 6px 0 8px -6px color-mix(in srgb, var(--shadow-color) 22%, transparent);
-  }
-
-  &[data-overflow][data-pin-lead="2"] > thead > tr > :nth-child(2) {
-    background-image: linear-gradient(var(--color-hover), var(--color-hover));
-  }
-
-  &[data-overflow][data-pin-lead="2"] > tbody > tr > :nth-child(2) {
-    background-image: linear-gradient(var(--table-row-bg, transparent), var(--table-row-bg, transparent));
-  }
-
-  &[data-overflow][data-pin-lead="2"] #{$pinned} {
-    box-shadow: none;
+    > tbody > tr > [data-align="end"] > div {
+      justify-content: flex-end;
+    }
   }
 }
 
-/* 有自己底色的列（hover、群組列、示範列）：底色同時給固定欄用，橫捲時固定欄跟同一列同色 */
+/* 卡片模式：useTableFit 收到底仍放不下時標 data-layout="cards"，一列排成一張卡片，全站不橫捲。
+   位置依「第幾個一般儲存格」排（不算 data-card-part 的勾選框、開合鈕、展開區），自己畫 <td> 的列（群組列）照樣排得好：
+   - 第一行：第一欄（名稱＋一行說明）在左、第二欄（狀態徽章或主要數值）靠右；
+     勾選框（data-card-part="select"）在名稱左邊，開合鈕（DataTable 的 cardDetails）在最右邊
+   - 第三欄起各佔一整行；三欄以上時最後一欄是操作，排在最底下、按鈕靠右，
+     前面可以放一段靠左的資訊（例如 IP，給它 margin-right: auto）；一行放不下時後面的按鈕整組換到下一行，不擠壓按鈕
+   - 只有名稱與操作兩欄的表（沒有狀態欄，操作欄標了 data-align="end"）：操作照樣排在最底下，不擠在名稱右邊
+   - 要整行寬度的內容格（可編輯的欄位這類放不進右上角的）：欄位 meta 的 tdProps 標 data-card-part="row"，
+     不算進名稱／狀態／操作的位置，自己佔一整行，排在第一行之後、展開區與操作之前
+   - 展開區（data-card-part="details"）在操作上方，「欄名：值」兩欄排
+   表頭不顯示。各列在卡片模式只畫該畫的（useTableFitContext 的 cards），版面交給這裡。
+   卡片底色沿用列自己的 table-row-bg（群組列、建立中的列、hover）；沒有底色的列在 table-wrap 裡是玻璃卡，
+   嵌在別的卡片裡（沒有 table-wrap，例如監控頁）是白底細框（玻璃卡裡的內容區塊一律白底）。
+   勾選中的列（table-row-selected）的淡主色疊在這層底色上（--table-row-tint），卡片不會因此變透 */
+@mixin table-cards {
+  $cell: "td:not([data-card-part])";
+
+  &[data-layout="cards"] {
+    display: block;
+
+    > thead {
+      display: none;
+    }
+
+    > tbody {
+      display: block;
+    }
+
+    > tbody > tr {
+      display: grid;
+      /* 沒有勾選框、開合鈕時那一軌是 0 寬；間距寫在儲存格的 margin，空軌才不會多出一段 gap */
+      grid-template-columns: [select] auto [title] minmax(0, 1fr) [aside] auto [toggle] auto [end];
+      align-items: start;
+      padding: 12px $spacing-16;
+      border: 1px solid var(--color-border);
+      border-radius: $radius-16;
+      background-color: var(--table-row-bg, var(--color-surface));
+      background-image: linear-gradient(var(--table-row-tint, transparent), var(--table-row-tint, transparent));
+      transition: background-color $transition-base, box-shadow $transition-base;
+    }
+
+    > tbody > tr + tr,
+    > tbody:has(> tr) + tbody > tr:first-child {
+      margin-top: 12px;
+    }
+
+    /* 虛擬捲動撐高度用的空白列（aria-hidden）不是卡片：不畫框線、底色與內距 */
+    > tbody > tr[aria-hidden="true"] {
+      display: block;
+      padding: 0;
+      border: 0;
+      background: none;
+      box-shadow: none;
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+
+    /* 格子不上底色（勾選的淡主色改由整張卡片吃）；表格模式的欄寬設定（操作欄的 width: 1%、max-width）
+       在卡片裡不算，格子寬度交給卡片的格線 */
+    > tbody > tr > td {
+      display: block;
+      width: auto;
+      min-width: 0;
+      max-width: none;
+      padding: 0;
+      background: none;
+    }
+
+    /* 卡片上沒內容的格（不能勾的列的勾選格、沒有操作的列）不佔位，卡片底部不會多一段空白 */
+    > tbody > tr > td:empty {
+      display: none;
+    }
+
+    > tbody > tr > :nth-child(1 of #{$cell}) {
+      grid-row: 1;
+      grid-column: title;
+    }
+
+    > tbody > tr > :nth-child(2 of #{$cell}) {
+      grid-row: 1;
+      grid-column: aside;
+      margin-left: $spacing-8;
+    }
+
+    > tbody > tr > :nth-child(n + 3 of #{$cell}) {
+      grid-column: title / end;
+      margin-top: 12px;
+    }
+
+    /* 三欄以上時最後一欄是操作：排在展開區後面（order），按鈕靠右。
+       :not(:empty)：沒有能做的動作時整格交給上面的 td:empty 藏起來（這條權重較高，不排除會蓋掉它） */
+    > tbody > tr > :nth-child(n + 3 of #{$cell}):nth-last-child(1 of #{$cell}):not(:empty),
+    > tbody > tr > [data-align="end"]:nth-child(2 of #{$cell}):nth-last-child(1 of #{$cell}):not(:empty) {
+      order: 1;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: flex-end;
+      gap: $spacing-8;
+    }
+
+    /* 只有一格的列（colSpan 的提示列、只留一格的卡片）佔滿標題到開合鈕之間：
+       沒有勾選框、開合鈕時那兩軌是 0 寬，等於整行；有開合鈕時不會疊在鈕底下 */
+    > tbody > tr > :nth-child(1 of #{$cell}):nth-last-child(1 of #{$cell}) {
+      grid-column: title / toggle;
+    }
+
+    /* 只有名稱與操作兩欄的表：第二欄是操作（data-align="end"）時不放右上角，跟其他表一樣排在最底下一行 */
+    > tbody > tr > [data-align="end"]:nth-child(2 of #{$cell}):nth-last-child(1 of #{$cell}) {
+      grid-row: auto;
+      grid-column: title / end;
+      margin: 12px 0 0;
+    }
+
+    /* 要整行寬度的內容格（data-card-part="row"）：佔一整行 */
+    > tbody > tr > [data-card-part="row"] {
+      grid-column: title / end;
+      margin-top: 12px;
+    }
+
+    > tbody > tr > [data-card-part="select"] {
+      grid-row: 1;
+      grid-column: select;
+      margin-right: 12px;
+    }
+
+    > tbody > tr > [data-card-part="toggle"] {
+      grid-row: 1;
+      grid-column: toggle;
+      margin-left: 4px;
+    }
+
+    > tbody > tr > [data-card-part="details"] {
+      grid-column: title / end;
+    }
+
+    /* 點卡片開合：游標＋淡底，跟整列可點的表格同一個訊號（規則一）；不改框線色 */
+    > tbody > tr:has(> [data-card-part="toggle"]) {
+      cursor: pointer;
+
+      &:hover {
+        --table-row-bg: var(--color-row-hover);
+      }
+    }
+
+    /* 開合鈕 32px 比第一行（狀態徽章 27.2px）高：上下各借一點，箭頭跟名稱同一行、第一行不被撐高 */
+    > tbody > tr > [data-card-part="toggle"] > button {
+      @include flex-center;
+      width: 32px;
+      height: 32px;
+      margin-block: calc((27.2px - 32px) / 2);
+      padding: 0;
+      border: 0;
+      border-radius: $radius-8;
+      color: var(--color-text-muted);
+      background: transparent;
+      cursor: pointer;
+      transition: background $transition-base, color $transition-base;
+
+      &:hover {
+        color: var(--color-text-primary);
+        background: var(--color-hover);
+      }
+
+      &:focus-visible {
+        outline: 2px solid var(--color-primary);
+        outline-offset: 2px;
+      }
+
+      > * {
+        transition: transform $transition-base;
+      }
+
+      &[aria-expanded="true"] > * {
+        transform: rotate(180deg);
+      }
+    }
+
+    /* 展開區：上面一條分隔線，「欄名：值」兩欄；欄名最多佔四成，值太長就換行。
+       間距放在 Collapse 裡面（margin＋padding），收起來時一起收到 0，卡片底部不會多一段空白 */
+    > tbody > tr > [data-card-part="details"] dl {
+      display: grid;
+      grid-template-columns: fit-content(40%) minmax(0, 1fr);
+      align-items: baseline;
+      gap: 6px $spacing-16;
+      margin: 12px 0 0;
+      padding-top: 12px;
+      border-top: 1px solid var(--color-divider);
+      cursor: auto;
+
+      > div {
+        display: contents;
+      }
+
+      /* wide 的項目（圖表）：欄名、內容各佔一整行 */
+      > div[data-wide] > dt,
+      > div[data-wide] > dd {
+        grid-column: 1 / -1;
+      }
+
+      dt {
+        color: var(--color-text-muted);
+        font-size: $font-size-12;
+      }
+
+      dd {
+        min-width: 0;
+        margin: 0;
+        color: var(--color-text-primary);
+        font-size: $font-size-14;
+        overflow-wrap: anywhere;
+      }
+    }
+  }
+}
+
+/* 嵌在卡片裡、沒有 table-wrap 的表（表格貼齊外層卡片左右）的外層（useTableFit 量的那一層）：
+   改成卡片時左右下留內距，一張張卡片不貼著外層卡片的框。clientWidth 含內距，切換前後量到的寬度一樣，不會在門檻上來回切 */
+@mixin table-nested-cards-inset($pad: $spacing-16) {
+  &:has(> table[data-layout="cards"]) {
+    padding: 0 $pad $pad;
+  }
+}
+
+/* 卡片點開時（DataTable cardDetails 的開合鈕 aria-expanded="true"）才套的樣式，寫在 .table[data-layout="cards"] 裡：
+   例如平常截兩行的文字，點開卡片後顯示全文（手機沒有滑過看全文這回事）
+   .table[data-layout="cards"] { @include table-card-open { .note { display: block; } } } */
+@mixin table-card-open {
+  > tbody > tr:has(> [data-card-part="toggle"] > button[aria-expanded="true"]) {
+    @content;
+  }
+}
+
+/* 勾選中的列（用在 <tr>）：淡主色 7%。表格模式疊在每一格上（hover 時疊在 hover 色上）；
+   卡片模式疊在整張卡片原本的底色（玻璃、白底、hover）上，不換掉底色，卡片才不會變透 */
+@mixin table-row-selected {
+  --table-row-tint: color-mix(in srgb, var(--color-primary) 7%, transparent);
+
+  > td {
+    @include row-selected;
+  }
+}
+
+/* 有自己底色的列（hover、群組列、示範列）：底色同時給卡片模式用，卡片照樣是這個底色 */
 @mixin table-row-bg($color) {
   --table-row-bg: #{$color};
   background: $color;
@@ -507,7 +739,9 @@
 }
 
 /* 表格列的動作選單鈕（⋮ more_vert）：白底描邊，與 btn-secondary 同一套視覺語言；
-   全專案表格的更多操作鈕一律用這款，icon 統一 more_vert */
+   全專案表格的更多操作鈕一律用這款，icon 統一 more_vert。
+   選單開著時（觸發鈕 aria-expanded="true"）維持 hover 的樣子，看得出選單是從哪一顆開的；
+   頁面不用再自己加「開啟中」的 class */
 @mixin btn-icon-secondary {
   @include btn-base;
   width: 32px;
@@ -518,10 +752,20 @@
   color: var(--color-text-secondary);
   background: var(--color-surface);
 
-  &:hover:not(:disabled) {
+  &:hover:not(:disabled),
+  &[aria-expanded="true"] {
     color: var(--color-text);
     background: var(--color-hover);
   }
+}
+
+/* 表格列／卡片上跟 ⋮（btn-icon-secondary）並排的文字鈕：接在 btn-secondary／btn-danger-outline 後面，
+   高度壓到跟 ⋮ 一樣 32px、字級 13。$padding-x 給操作欄特別窄、要多擠幾個字的頁面調 */
+@mixin btn-row-compact($padding-x: 12px) {
+  min-height: 32px;
+  padding: 4px $padding-x;
+  gap: 5px;
+  font-size: 13px;
 }
 
 /* 圖示鈕與 ghost 同一套淡底邏輯：平常即有淡底（一般款 --color-hover、

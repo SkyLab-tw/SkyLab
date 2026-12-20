@@ -31,7 +31,11 @@
 .machineCopy strong, .machineCopy small { @include text-truncate; }
 .machineCopy small { color: var(--color-text-muted); font-size: $font-size-12; }
 .machineActions { display: flex; flex-wrap: wrap; gap: 7px; }
-.machineActions a, .machineActions button { display: inline-flex; min-height: 34px; align-items: center; justify-content: center; gap: 6px; padding: 0 10px; border: 1px solid color-mix(in srgb, var(--color-primary) 35%, var(--color-border)); border-radius: $radius-8; color: var(--color-primary); background: color-mix(in srgb, var(--color-primary) 7%, var(--color-surface)); font: inherit; font-size: $font-size-12; font-weight: $font-weight-700; text-decoration: none; cursor: pointer; }
+/* 只套直接子層的動作鈕；連線位址裡的複製鈕是共用 CopyButton，維持自己的樣式 */
+.machineActions > a, .machineActions > button { display: inline-flex; min-height: 34px; align-items: center; justify-content: center; gap: 6px; padding: 0 10px; border: 1px solid color-mix(in srgb, var(--color-primary) 35%, var(--color-border)); border-radius: $radius-8; color: var(--color-primary); background: color-mix(in srgb, var(--color-primary) 7%, var(--color-surface)); font: inherit; font-size: $font-size-12; font-weight: $font-weight-700; text-decoration: none; cursor: pointer; }
+.endpoint { display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 100%; }
+.endpoint code { display: inline-flex; align-items: center; gap: 5px; min-width: 0; color: var(--color-text-primary); font-size: $font-size-14; overflow-wrap: anywhere; }
+.endpoint code > :first-child { flex: none; color: var(--color-text-muted); }
 .urlPending { display: inline-flex; align-items: center; gap: 5px; color: var(--color-text-muted); font-size: $font-size-12; }
 .fileList button { display: grid; grid-template-columns: 20px minmax(0, 1fr) 18px; align-items: center; gap: 8px; width: 100%; padding: 10px; border: 1px solid var(--color-border); border-radius: $radius-8; color: var(--color-text-primary); background: var(--color-surface); font: inherit; text-align: left; cursor: pointer; }
 .fileList button span { @include text-truncate; font-size: $font-size-12; }

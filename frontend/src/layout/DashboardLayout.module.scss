@@ -110,19 +110,25 @@
   color: var(--color-text);
 }
 
-/* Footer */
+/* Footer
+   窄版（側欄收成抽屜）時底部多留 52px，整條撐到約 84px：章魚鈕上緣離視窗底 70～76px，
+   頁面捲到底時最後一張卡片右下的按鈕（卡片的操作一律在右下）才不會被章魚壓到。
+   桌機版內容右側有留白，章魚碰不到按鈕，不必多留 */
 .footer {
   font-size: 11px;
   color: var(--color-text-muted);
   text-align: left;
   margin-top: auto;
-  padding: $spacing-16 0 $spacing-8;
+  padding: $spacing-16 0 52px;
 
   @media (min-width: $breakpoint-sidebar) {
     padding: $spacing-16 0 0;
   }
 }
 
+/* 表單頁（申請表、啟動快速練習）：頁尾不留上方空白。
+   底部的 52px 任何寬度都留：表單最後一列就是送出鈕、靠右下，章魚鈕就在那個角落
+   （1366 寬時送出鈕右緣伸到章魚鈕底下 28px），不留的話捲到底章魚會壓在送出鈕上 */
 .footerCompact {
-  padding: 0;
+  padding: 0 0 52px;
 }

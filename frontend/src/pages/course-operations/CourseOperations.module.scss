@@ -1625,22 +1625,33 @@ button.heatAttentionChip {
   background: color-mix(in srgb, var(--color-primary) 7%, var(--color-surface));
   font-size: $font-size-12;
   line-height: 1.5;
+}
 
-  /* 說明後面帶按鈕的那一種（草稿同步失敗的「重試」）：說明撐滿、按鈕靠右並垂直置中，
-     否則按鈕緊貼在句尾、像是句子的一部分 */
-  &:has(> button) {
-    align-items: center;
+/* 放在頁面層（頁首與步驟列之間）的提示：左右外距是給機器配置卡片內用的，
+   這裡要跟步驟列、卡片同寬；上下間距交給 .page 的 gap。手機那組 margin-inline 也一起蓋掉 */
+.persistentFeedback.pageNotice {
+  margin: 0;
+}
 
-    /* 圖示（MIcon）也是 span，只挑說明那一個 */
-    > span:not([aria-hidden]) {
-      flex: 1;
-      min-width: 0;
-    }
+/* 教學環境草稿同步失敗：是錯誤，不用一般提示的藍底，改共用警示提示塊（白底細框、紅色只在圖示）。
+   說明撐滿、「重試」靠右並垂直置中，否則按鈕緊貼在句尾、像是句子的一部分 */
+.saveErrorNotice {
+  @include warn-notice;
+  align-items: center;
 
-    > button {
-      flex: none;
-      margin-left: $spacing-8;
-    }
+  /* 垂直置中時圖示不必再往下推去對第一行 */
+  > :first-child {
+    margin-top: 0;
+  }
+
+  > span:not(:first-child) {
+    flex: 1;
+    min-width: 0;
+  }
+
+  > button {
+    flex: none;
+    margin-left: $spacing-8;
   }
 }
 
@@ -2772,7 +2783,7 @@ button.heatAttentionChip {
 }
 
 /* 整列點下去開啟編輯頁：游標與 hover 用 table-tr-clickable，
-   hover 底色經 table-row-bg 設在列上，窄版橫捲時固定的名稱欄跟同一列同色 */
+   hover 底色經 table-row-bg 設在列上，收到底改成卡片時整張卡片也吃這個色 */
 .envTable tbody tr {
   @include table-tr;
   @include table-tr-clickable;

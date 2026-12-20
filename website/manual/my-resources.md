@@ -53,7 +53,7 @@ Each row is one machine and shows the items below. When the window is too narrow
 
 1. Click the main button in the **Actions** column. Its label follows the machine's state:
    - Running: **Enter** connects right away.
-   - Stopped: **Start & Enter** starts the machine and connects once it is running; the button reads **Starting…** while you wait.
+   - Stopped: **Launch** starts the machine and connects once it is running; the button reads **Starting…** while you wait.
 2. A window opens over the page: a terminal for containers, a remote desktop (console) for VMs. Close it with the × in its title bar. The same screen is also on the machine's [detail page](/manual/resource-detail), on the **Screen** tab.
 
 If the machine is still not up after about 90 seconds, you are asked to click **Enter** again later. Choosing a power action from the ⋮ menu while you wait cancels the automatic connect. Outside the machine's approved time window the button is disabled; hover over it to see why.
@@ -62,7 +62,7 @@ If the machine is still not up after about 90 seconds, you are asked to click **
 
 ### Use the VM console
 
-The **Console — `<name>`** window shows the VM's screen. Its title bar shows **Connecting** or **Connected**. Once connected it offers these buttons:
+The console window shows the VM's screen, titled with the machine's name. Its title bar shows **Connecting** or **Connected**. Once connected it offers these buttons:
 
 1. **Ctrl+Alt+Del**: sends the key combination to the VM (for example to reach the Windows sign-in screen).
 2. **Paste text**: types the text on your computer's clipboard into the VM. You can also press Ctrl+Shift+V on the screen.
@@ -73,18 +73,20 @@ The **Console — `<name>`** window shows the VM's screen. Its title bar shows *
    5. Text only goes from your computer into the VM; text copied inside the VM can't be copied out. For copy and paste in both directions, use the [connection app](#download-the-connection-app).
 3. The fullscreen icon (tooltip **Fullscreen** / **Exit Fullscreen**). Where the browser supports it, fullscreen also sends browser shortcuts such as Ctrl+W and Ctrl+T to the VM; hold Esc to leave fullscreen.
 
+When the window is too narrow for the machine's name, **Ctrl+Alt+Del** and **Paste text** move into **More actions** (⋮) on the title bar. If the screen can't connect or the connection drops, it says why and offers a **Reconnect** button, so you don't need to reload the page.
+
 During a class, if the teacher takes over your screen, an overlay reads "The teacher is taking over this screen" and your keyboard and mouse are disabled until the teacher releases it.
 
 ![Use the VM console (numbers match the steps above)](/manual-shots/en/my-resources/s05.webp)
 
 ### Use the container terminal
 
-The **Terminal — `<name>`** window is a shell inside the container. Closing the window does not end what you were doing: SkyLab keeps the terminal connected for a while (15 minutes by default), and opening it again within that time brings back what was on the screen. A teacher or administrator who opens the same container sees the same screen and can type in it. Clicking beside the window does not close it; use the × in its title bar.
+The terminal window is a shell inside the container, titled with the machine's name. Closing the window does not end what you were doing: SkyLab keeps the terminal connected for a while (15 minutes by default), and opening it again within that time brings back what was on the screen. A teacher or administrator who opens the same container sees the same screen and can type in it. Clicking beside the window does not close it; use the × in its title bar.
 
 1. Select text and press Ctrl+Shift+C (or Ctrl+Insert) to copy it. Paste with Ctrl+Shift+V or Shift+Insert.
-2. The **Clear** button empties the screen; the **Reset** button resets the terminal.
+2. **Clear screen** clears the output on screen. If the display gets garbled (stray characters or stuck colors), use **Reset terminal**; programs on the machine aren't affected. When the window is too narrow, both move into **More actions** (⋮).
 3. The fullscreen icon works as in the VM console.
-4. If the connection drops, the window shows **Connection Lost**. Close it and open the terminal again.
+4. If the connection drops, the screen shows **Connection Lost**. Click **Reconnect** to get the same screen back.
 
 ![Use the container terminal (numbers match the steps above)](/manual-shots/en/my-resources/s06.webp)
 
@@ -126,11 +128,11 @@ The machine is shut down and kept on PVE as it was. Within 30 days you can resto
 
 A request you submitted appears as a greyed row until the machine exists. When the window is wide enough, its **Environment / OS** column reads **Resource Request** (with **Provisioning** once it is approved). Its status shows where it is:
 
-1. **Pending Review**: an administrator has not reviewed it yet.
+1. **In Review**: an administrator has not reviewed it yet.
 2. **Scheduling**: approved, waiting for its start time.
 3. **Provisioning**: the machine is being created now.
 4. **Overdue (`<n>` min / `<n>` hr)**: the start time has passed but creation has not begun. It usually starts on the next scheduler pass; tell an administrator if it stays overdue.
-5. **Provisioning Failed**: creation failed.
+5. **Setup Failed**: creation failed.
 
 The row shows the requested cores and memory and the expiry date (the end of the time window). To withdraw the request, click **Cancel Request** and confirm. You will need a new request if you change your mind.
 
@@ -138,7 +140,7 @@ The row shows the requested cores and memory and the expiry date (the end of the
 
 ### Retry or remove a machine that failed
 
-A row with **Provisioning Failed** (the machine could not be created) or **Start failed** (it was created but could not start) has a **More actions** (⋮) menu with two choices:
+A row with **Setup Failed** (the machine could not be created) or **Start failed** (it was created but could not start) has a **More actions** (⋮) menu with two choices:
 
 1. **Rebuild** (provisioning failed) or **Restart** (start failed): tries again.
 2. **Delete**: removes the failed machine and cancels its request. If the machine already exists on PVE, it moves to the [Recycle Bin](/manual/recycle-bin); if it doesn't, it is removed right away. Submit a new request if you still need one.
@@ -204,7 +206,7 @@ When you no longer need it, click **Remove Config**; the config file you downloa
 | Status: **Running** / **Stopped** / **Paused** | Current power state | |
 | Status: **Starting** | Boot is in progress | You can't enter the machine until boot finishes |
 | Status: **Scheduled** / **Provisioning** | Not created yet / being created | |
-| Status: **Provisioning Failed** / **Start failed** | Creation or first boot failed | Use **Rebuild**, **Restart** or **Delete** |
+| Status: **Setup Failed** / **Start failed** | Creation or first boot failed | Use **Rebuild**, **Restart** or **Delete** |
 | Status: **Deleting** / **Deleted** | Being removed / removed | |
 | Status: **Preparing to Reclaim** / **Reclaiming** | A practice or course environment is ending | |
 | Status: **Needs Attention** | Part of an environment failed | |

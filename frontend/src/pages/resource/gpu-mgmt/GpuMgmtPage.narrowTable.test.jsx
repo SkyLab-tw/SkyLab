@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 /* 窄版收欄（useTableFit）：表格區變窄時，次要欄收進名稱欄與狀態欄，導覽錨點與 PCI 展開鈕跟著搬，
-   展開的完整位址列橫跨目前顯示中的欄 */
+   展開的完整位址列橫跨目前顯示中的欄；收到底仍放不下（手機）改成卡片，其餘欄點卡片展開 */
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -85,7 +85,7 @@ test("at 1440 (about 1003px) only the description folds, under the mapping name"
 test("at 1440 with the AI assistant open (567px) PCI goes under the name and capacity/VMs under the status", async () => {
   await renderAt(567);
   expect(headers()).toEqual(["GpuMgmtPage.columnMapping", "GpuMgmtPage.columnStatus", "GpuMgmtPage.columnActions"]);
-  expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+  expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
 
   const [nameCell, statusCell, actionsCell] = firstRowCells();
   expect(nameCell.querySelector('[data-guide="gpu-mgmt-pci"]')).not.toBeNull();
@@ -100,10 +100,40 @@ test("at 1440 with the AI assistant open (567px) PCI goes under the name and cap
   expect(detailCell.textContent).toContain("0000:41:00.4");
 });
 
-test("on a phone (448px) the fully folded table still fits without scrolling", async () => {
+test("a 448px table area still fits the fully folded table", async () => {
   await renderAt(448);
   expect(headers()).toHaveLength(3);
-  expect(host.querySelector("table").hasAttribute("data-overflow")).toBe(false);
+  expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
+});
+
+test("on a phone (325px) each mapping is a card: name, type, status and delete; the rest opens in place", async () => {
+  await renderAt(325);
+  expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+  const cells = firstRowCells().filter((cell) => !cell.hasAttribute("data-card-part"));
+  expect(cells).toHaveLength(3);
+  const [nameCell, statusCell, actionsCell] = cells;
+  expect(nameCell.textContent).toContain("a100-lab");
+  expect(nameCell.textContent).toContain("GpuMgmtPage.typeSriov");
+  /* 描述、PCI、可用量、使用中 VM 不擠在卡片上 */
+  expect(nameCell.textContent).not.toContain("NVIDIA A100");
+  expect(nameCell.querySelector('[data-guide="gpu-mgmt-pci"]')).toBeNull();
+  expect(statusCell.querySelector('[data-guide="gpu-mgmt-capacity"]')).toBeNull();
+  expect(actionsCell.querySelector("button").getAttribute("title")).toBe("GpuMgmtPage.removeMappingTitle");
+
+  /* 點卡片展開：描述、全部 PCI 位址（不用再按位址展開鈕）、可用量、使用中 VM；不另外多一列 */
+  await act(async () => { nameCell.click(); });
+  const details = host.querySelector("[data-card-part='details']");
+  expect([...details.querySelectorAll("dt")].map((dt) => dt.textContent)).toEqual([
+    "GpuMgmtPage.columnDescription",
+    "GpuMgmtPage.columnNodePci",
+    "GpuMgmtPage.columnAvailableTotal",
+    "GpuMgmtPage.columnVmInUse",
+  ]);
+  expect(details.textContent).toContain("NVIDIA A100");
+  expect(details.textContent).toContain("0000:41:00.4");
+  expect(details.querySelector("button[aria-expanded]")).toBeNull();
+  expect(details.textContent).toContain("train-01");
+  expect(host.querySelectorAll("tbody tr")).toHaveLength(1);
 });
 
 /* 整張卡直通的八張卡：位址不連續、壓不成區段，摘要只留節點，位址展開才看得到 */

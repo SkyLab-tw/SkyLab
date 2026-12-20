@@ -7,29 +7,9 @@
   @media (min-width: $breakpoint-sidebar) { padding: 0; }
 }
 
-/* ── 工具列：來源篩選（標籤＋下拉，跟搜尋框、按鈕同為 36px 高） ── */
-.sourceFilter {
-  display: inline-flex;
-  align-items: center;
-  gap: $spacing-8;
-  min-width: 0;
-  max-width: 100%;
-  font-size: $font-size-14;
-  font-weight: $font-weight-500;
-  color: var(--color-text);
-
-  > span {
-    flex-shrink: 0;
-  }
-
-  select {
-    @include form-control;
-    width: auto;
-    min-width: 0;
-    max-width: 100%;
-    background: var(--color-surface);
-    cursor: pointer;
-  }
+/* 搜尋或篩選沒有結果時的「清除篩選」 */
+.clearBtn {
+  @include btn-secondary;
 }
 
 .content {
@@ -60,18 +40,14 @@
   @include table-td;
 }
 
-/* 勾選中的列：淡主色用 table-row-bg 設在列上，窄版橫捲時固定的勾選欄、名稱欄才跟同一列同色 */
+/* 勾選中的列：淡主色，卡片模式疊在整張卡片上 */
 .trSelected {
-  @include table-row-bg(color-mix(in srgb, var(--color-primary) 7%, transparent));
+  @include table-row-selected;
 }
 
 /* 勾選狀態下（已勾了至少一筆）點整列也是勾選 */
 .trClickable {
   @include table-tr-clickable;
-}
-
-.trSelected.trClickable:hover {
-  @include table-row-bg(color-mix(in srgb, var(--color-primary) 7%, var(--color-row-hover)));
 }
 
 /* 名稱、補充說明、刪除者常是沒有空白的長字串（主機名稱、檔名、信箱）：在欄內換行，不撐出欄外 */
@@ -92,36 +68,22 @@
   overflow-wrap: anywhere;
 }
 
-.foldedBadge {
+/* 來源收進名稱欄：徽章＋補充說明同一行，放不下時說明換到下一行 */
+.metaRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px $spacing-8;
   margin-top: $spacing-4;
+  min-width: 0;
 }
 
-/* ── 來源徽章：狀態色 12% 淡底＋同色字、不加外框（樣式規範「狀態 Badge」）──
-   同一個功能的東西同色；沒有對應的主題色時用兩個主題色混出來（例如藍＋紅＝紫），
-   深淺色主題的狀態色本身就各有一組，混出來的顏色在兩個主題都看得清楚 */
-@mixin kind-tone($color) {
-  color: $color;
-  background: color-mix(in srgb, #{$color} 12%, transparent);
+.metaText {
+  min-width: 0;
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
 }
-
-.kindBadge {
-  @include badge-base;
-  padding: 2px 10px;
-}
-
-/* 機器、備份 */
-.tone_machine { @include kind-tone(var(--color-info)); }
-/* 範本、範本附件 */
-.tone_template { @include kind-tone(color-mix(in srgb, var(--color-info) 50%, var(--color-danger))); }
-/* 教學環境與它的檔案、課程教材 */
-.tone_teaching { @include kind-tone(var(--color-success)); }
-/* AI 導師檢查與檢查腳本 */
-.tone_judge { @include kind-tone(color-mix(in srgb, var(--color-success) 50%, var(--color-info))); }
-/* 使用者、使用者群組 */
-.tone_account { @include kind-tone(color-mix(in srgb, var(--color-success) 50%, var(--color-pending))); }
-/* 使用者回饋，以及前端還不認得的來源 */
-.tone_feedback,
-.tone_other { @include kind-tone(var(--color-status-neutral)); }
 
 /* ── 剩餘天數：3 天以內用警示色（警示一律紅色） ── */
 .remaining {
@@ -134,17 +96,21 @@
   color: var(--color-danger);
 }
 
-/* ── 操作：還原、永久刪除兩顆淡底鈕；欄寬不夠（英文）時換成上下兩顆 ── */
+/* ── 操作：靠右（欄位 meta align: "end"）；欄寬不夠（日文、英文）時換成上下兩顆，一樣靠右 ── */
 .actions {
   display: flex;
   flex-wrap: wrap;
   gap: $spacing-8;
 }
 
-.actionBtn {
-  @include btn-ghost;
+/* 表格列上的文字鈕（樣式規範「按鈕」）：還原＝白底描邊；永久刪除是破壞性動作的入口（點了才跳確認）＝白底淡紅框紅字。
+   都壓到 32px（btn-row-compact），跟其他表格頁的列按鈕同高 */
+.rowBtn {
+  @include btn-secondary;
+  @include btn-row-compact;
 }
 
-.actionBtnDanger {
-  @include btn-ghost($danger: true);
+.rowBtnDanger {
+  @include btn-danger-outline;
+  @include btn-row-compact;
 }

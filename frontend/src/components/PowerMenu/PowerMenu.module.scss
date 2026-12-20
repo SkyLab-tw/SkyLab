@@ -11,7 +11,7 @@
   border-radius: $radius-12;
   @include popover-glass;
   padding: $spacing-8 0;
-  z-index: 150; // 高於 Sticky Header(100)，低於 Dialog / Modal(200+)
+  z-index: 150; // 高於 Sticky Header(100)，低於 Dialog / Modal(300)；從對話框裡打開時 useAnchoredMenu 會疊到對話框之上
   opacity: 1;
   transform: translateY(0);
   transition: opacity 0.12s ease, transform 0.12s ease;

@@ -128,4 +128,15 @@ describe("AiApiService 金鑰 API 用量", () => {
       "/api/v1/ai-api/usage/records/my?start_date=2026-09-01&end_date=2026-09-11&skip=20&limit=20",
     );
   });
+
+  test("getMyUsageRecords 選了成功或失敗才帶 status，全部時不帶", async () => {
+    await AiApiService.getMyUsageRecords({ skip: 0, limit: 10, status: "failed" });
+    expect(apiGetMock).toHaveBeenLastCalledWith("/api/v1/ai-api/usage/records/my?skip=0&limit=10&status=failed");
+
+    await AiApiService.getMyUsageRecords({ skip: 0, limit: 10, status: "success" });
+    expect(apiGetMock).toHaveBeenLastCalledWith("/api/v1/ai-api/usage/records/my?skip=0&limit=10&status=success");
+
+    await AiApiService.getMyUsageRecords({ skip: 0, limit: 10 });
+    expect(apiGetMock).toHaveBeenLastCalledWith("/api/v1/ai-api/usage/records/my?skip=0&limit=10");
+  });
 });
