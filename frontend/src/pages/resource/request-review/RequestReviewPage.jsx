@@ -6,7 +6,12 @@ import SharedEmptyState from "../../../components/EmptyState/EmptyState";
 import { useToast } from "../../../hooks/useToast";
 import { useLoadError } from "../../../hooks/useQueryLoadState";
 import LoadingState from "../../../components/LoadingState/LoadingState";
-import { SpecChangeRequestsService } from "../../../services/specChangeRequests";
+import {
+  SpecChangeRequestsService,
+  gpuListLabel,
+  gpuMoveTargetNode,
+  isDirectSpecRequest,
+} from "../../../services/specChangeRequests";
 import { VmRequestsService } from "../../../services/vmRequests";
 import { CONSUMED_REQUEST_MARKERS } from "../../../services/pendingResources";
 import {
@@ -132,6 +137,7 @@ const CHANGE_TYPE_KEYS = {
   disk: "RequestReviewPage.changeTypeDisk",
   combined: "RequestReviewPage.changeTypeCombined",
   expiry: "RequestReviewPage.changeTypeExpiry",
+  gpu: "RequestReviewPage.changeTypeGpu",
 };
 
 /** 規格調整的類型：後端的 enum 值換成三語標籤，沒見過的值照原樣顯示 */
@@ -141,6 +147,20 @@ export function changeTypeLabel(type, t) {
 
 /* 記憶體跟建立申請的規格一樣以 GB 顯示（後端存 MB） */
 const memoryGb = (mb) => (mb == null ? "-" : (mb / 1024).toFixed(1));
+
+/* 顯卡清單的文字（含沒有顯卡時的「無」）和「我的申請」共用，key 在 personal 命名空間；
+   這頁的 t 是 resource 命名空間，呼叫時改指 personal */
+function gpuListText(gpus, t) {
+  return gpuListLabel(gpus, (key, options) => t(key, { ...options, ns: "personal" }));
+}
+
+/* 顯卡申請要搬移時寫「目前節點 → 目標節點」；不知道目前節點（駁回、撤銷的回應）寫「→ 目標節點」，
+   只寫節點名稱會被讀成機器現在就在那裡 */
+function gpuNodeText(request) {
+  const target = gpuMoveTargetNode(request);
+  if (!target) return null;
+  return request.current_node ? `${request.current_node} → ${target}` : `→ ${target}`;
+}
 
 export function specChangeLabel(request, t) {
   const parts = [
@@ -160,6 +180,13 @@ export function specChangeLabel(request, t) {
           to: request.requested_no_expiry
             ? t("RequestReviewPage.expiryUnlimited")
             : request.requested_expiry_date,
+        })
+      : "",
+    /* 顯卡申請（可能多張、可能拔光）：目前的 → 申請的 */
+    request.change_type === "gpu"
+      ? t("RequestReviewPage.specChangeGpu", {
+          from: gpuListText(request.current_gpus, t),
+          to: gpuListText(request.requested_gpus, t),
         })
       : "",
   ].filter(Boolean);
@@ -193,6 +220,7 @@ function normalizeVmRequest(request, t) {
     title: request.hostname || request.name || t("RequestReviewPage.unnamedRequest"),
     user: request.user_full_name || request.user_email || t("RequestReviewPage.unknownUser"),
     userSubtext: request.user_email || request.user_id || "-",
+    directText: null,
     timeText: formatRange(request.start_at, request.end_at, t),
     specText: vmSpecLabel(request, t),
     reason: request.reason,
@@ -229,7 +257,15 @@ function reviewSpecChange(requestId, body) {
   return SpecChangeRequestsService.review(requestId, { ...body, timezone: browserTimeZone() });
 }
 
-function normalizeSpecRequest(request, t) {
+export function normalizeSpecRequest(request, t) {
+  const isGpu = request.change_type === "gpu";
+  /* 管理員直接調整的單：申請人照舊是機器擁有者，這一句另外寫是哪位管理員做的
+     （清單列接在申請人後面，詳情放在理由框）；不是直接調整的單為 null */
+  const directText = isDirectSpecRequest(request)
+    ? t("RequestReviewPage.directByAdmin", {
+        name: request.reviewer_name || t("RequestReviewPage.unknownUser"),
+      })
+    : null;
   return {
     id: `spec:${request.id}`,
     rawId: request.id,
@@ -241,13 +277,15 @@ function normalizeSpecRequest(request, t) {
     title: specRequestTitle(request, t),
     user: request.user_full_name || request.user_email || t("RequestReviewPage.unknownUser"),
     userSubtext: request.user_email || request.user_id || "-",
+    directText,
     timeText: shortTime(request.created_at, t),
     specText: specChangeLabel(request, t),
-    reason: request.reason,
+    /* 直接調整的理由是後端固定的英文句子，理由框改寫是哪位管理員做的 */
+    reason: directText ?? request.reason,
     paramLabel: t("RequestReviewPage.paramLabelChangeType"),
     paramText: changeTypeLabel(request.change_type, t),
-    gpuText: "-",
-    nodeText: `VMID ${request.vmid}`,
+    gpuText: isGpu ? gpuListText(request.requested_gpus, t) : "-",
+    nodeText: (isGpu && gpuNodeText(request)) || `VMID ${request.vmid}`,
     createdAt: request.created_at,
     reviewedAt: request.reviewed_at,
   };
@@ -471,6 +509,7 @@ export default function RequestReviewPage() {
         request.title,
         request.user,
         request.userSubtext,
+        request.directText,
         /* 比對畫面上顯示的狀態文字（跟徽章同一份），不是後端的英文代碼 */
         statusMeta[request.status]?.label ?? request.status,
         request.progressText,
@@ -665,6 +704,7 @@ export default function RequestReviewPage() {
                         <span className={styles.rowName}>{request.title}</span>
                         <span className={styles.rowMeta}>
                           {sourceLabel(request.source, t)}・{request.user}
+                          {request.directText && `・${request.directText}`}
                         </span>
                         {batchErrors[request.id] && (
                           <span className={styles.rowError}>
@@ -723,7 +763,8 @@ export default function RequestReviewPage() {
                   )}
                   {!isPending && (
                     <>
-                      {(reviewNote || selected.reviewedAt) && (
+                      {/* 管理員直接調整的單沒有審核過程（reviewed_at 是建單時間），不顯示審核備註那一塊 */}
+                      {!selected.directText && (reviewNote || selected.reviewedAt) && (
                         <div className={styles.reasonBox}>
                           <span>
                             {t("RequestReviewPage.commentLabel")}

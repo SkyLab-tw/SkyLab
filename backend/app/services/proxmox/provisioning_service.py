@@ -34,7 +34,11 @@ from app.services.network import firewall_service, ip_management_service, nic_co
 from app.services.os_identity_service import (
     initial_guest_os as initial_guest_os_identity,
 )
-from app.services.proxmox import gpu_service, proxmox_service
+from app.services.proxmox import (
+    gpu_assignment_service,
+    gpu_service,
+    proxmox_service,
+)
 from app.services.resource import guest_ssh_login
 from app.services.template import password_policy
 from app.services.user import audit_service
@@ -217,15 +221,17 @@ def _is_windows_ostype(ostype: str | None) -> bool:
 
 
 # PVE mdev 型別名稱只會是 nvidia-123 / i915-GVTg_V5_4 這類 token，
-# 不含逗號、等號或空白（那些字元在 hostpci 字串裡是選項分隔符）
-_MDEV_PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# 不含逗號、等號或空白（那些字元在 hostpci 字串裡是選項分隔符）。
+# 和顯卡調整共用 gpu_service 的同一條，這裡保留舊名
+_MDEV_PROFILE_RE = gpu_service.MDEV_PROFILE_RE
 
 
 def _build_gpu_hostpci(mapping_id: str, mdev_profile: str | None) -> str:
     """驗證 GPU 可用額度與 vGPU 規格，回傳 hostpci 設定字串。
 
     profile 的 creatable 是即時的（NVIDIA 只回報還放得下的規格），
-    克隆前這裡是最後一道防線。
+    克隆前這裡是最後一道防線。可用額度要再扣掉已核准、還沒套用的顯卡調整
+    預留的名額，克隆才不會把已經答應給顯卡調整的卡拿走。
 
     vGPU 卡（profiles 非空）未指定規格時，自動配「最小可建規格」——
     不帶 mdev 的裸 VF 對 NVIDIA vGPU 是不可用的，不能落回 raw passthrough。
@@ -245,12 +251,16 @@ def _build_gpu_hostpci(mapping_id: str, mdev_profile: str | None) -> str:
 
     try:
         gpu_detail = gpu_service.get_gpu_mapping(mapping_id)
-        if gpu_detail.available_count <= 0:
+        reserved = gpu_assignment_service.reserved_total(mapping_id)
+        if gpu_detail.available_count - reserved <= 0:
+            # 已用數含顯卡調整的預留，被預留擋下時才看得出原因
             raise ProxmoxError(
                 t(
                     "provisioning.gpu_no_available_quota",
                     mapping_id=mapping_id,
-                    used=gpu_detail.used_count,
+                    used=min(
+                        gpu_detail.capacity_count, gpu_detail.used_count + reserved
+                    ),
                     capacity=gpu_detail.capacity_count,
                 )
             )
@@ -302,21 +312,8 @@ def _build_gpu_hostpci(mapping_id: str, mdev_profile: str | None) -> str:
     return f"mapping={mapping_id}"
 
 
-def _is_q35_machine(machine: object) -> bool:
-    """VM config 的 ``machine`` 是不是 q35 機型。
-
-    格式是 ``[type=]<機型>[,viommu=…]``，q35 的機型寫成 ``q35`` 或
-    ``pc-q35-9.0+pve1``；沒設定時 PVE 用 i440fx。
-    """
-    if not machine:
-        return False
-    for part in str(machine).split(","):
-        key, has_value, value = part.strip().partition("=")
-        if not has_value:
-            return "q35" in key
-        if key == "type":
-            return "q35" in value
-    return False
+# 判斷移到 gpu_assignment_service（顯卡調整也要用），這裡保留舊名
+_is_q35_machine = gpu_assignment_service.is_q35_machine
 
 
 def build_gpu_hostpci_for_vm(

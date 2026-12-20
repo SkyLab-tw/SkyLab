@@ -23,7 +23,7 @@ from app.core.permissions import Permission, has_permission
 from app.models import User
 from app.repositories import vm_template as vm_template_repo
 from app.schemas.gpu import GPUSummary
-from app.services.proxmox import gpu_service
+from app.services.proxmox import gpu_assignment_service, gpu_service
 from app.services.template import template_service
 
 logger = logging.getLogger(__name__)
@@ -213,20 +213,22 @@ def _window_adjusted_gpu_options(
 ) -> list[dict[str, Any]]:
     """伺服器端的 GPU 清單，表單已選時段時扣掉該時段已被預約的額度。
 
-    不採用前端送來的 gpu_options：那份清單可能過期，也沒扣掉預約。
+    已核准、還沒套用的顯卡調整核准時就佔住名額、沒有時段，不論有沒有選
+    時段都扣掉。不採用前端送來的 gpu_options：那份清單可能過期，也沒扣掉預約。
     """
     # 20 秒快取只留在這裡：/gpu/options 直接查 PVE，不共用這份快取
-    options = get_base_gpu_options_cached()
+    options = [
+        GPUSummary.model_validate(option) for option in get_base_gpu_options_cached()
+    ]
     form_context = request.form_context
-    if not form_context or not form_context.start_at or not form_context.end_at:
-        return options
-
-    adjusted = gpu_service.apply_reservation_window(
-        session,
-        [GPUSummary.model_validate(option) for option in options],
-        start_at=form_context.start_at,
-        end_at=form_context.end_at,
-    )
+    if form_context and form_context.start_at and form_context.end_at:
+        options = gpu_service.apply_reservation_window(
+            session,
+            options,
+            start_at=form_context.start_at,
+            end_at=form_context.end_at,
+        )
+    adjusted = gpu_assignment_service.apply_change_reservations(session, options)
     return [option.model_dump(mode="json") for option in adjusted]
 
 

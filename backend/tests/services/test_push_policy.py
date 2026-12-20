@@ -36,6 +36,7 @@ def _job(
     kind: JobKind = JobKind.template,
     completed: datetime | None = None,
     message: str | None = None,
+    warning: str | None = None,
 ) -> JobItem:
     return JobItem(
         id=job_id,
@@ -43,6 +44,7 @@ def _job(
         title=f"任務 {job_id}",
         status=status,
         message=message,
+        warning=warning,
         user_id=uuid.uuid4(),
         created_at=touched - timedelta(seconds=5),
         updated_at=touched,
@@ -177,6 +179,33 @@ def test_job_message_zh_tw(status: JobStatus, expected_title: str) -> None:
         assert message.body == "磁碟不足"
     else:
         assert message.body == "任務 template:1"
+
+
+def test_job_message_completed_with_warning_uses_the_warning_as_body() -> None:
+    """成功但有要注意的事（例如重置後顯卡沒恢復）：推播內文是那句提醒，與頁面的警告通知一致；
+    標題照舊是「已完成」。只有 message、沒有 warning 的完成任務仍用任務名稱"""
+    warned = _job(
+        "resource_reset:1",
+        JobStatus.completed,
+        touched=_T0,
+        message="已重置，但顯卡未恢復：boom",
+        warning="已重置，但顯卡未恢復：boom",
+    )
+    message = job_message(warned, "zh-TW")
+    assert message is not None
+    assert message.title == "範本任務已完成"
+    assert message.body == "已重置，但顯卡未恢復：boom"
+
+    plain = _job("spec_change:1", JobStatus.completed, touched=_T0, message="審核意見")
+    message = job_message(plain, "zh-TW")
+    assert message is not None
+    assert message.body == "任務 spec_change:1"
+
+    # 失敗、取消的內文規則不受 warning 影響（正常不會同時有值，這裡只確認沒有被拿去用）
+    failed = _job("f", JobStatus.failed, touched=_T0, message="磁碟不足", warning="x")
+    assert job_message(failed, "zh-TW").body == "磁碟不足"
+    cancelled = _job("c", JobStatus.cancelled, touched=_T0, warning="x")
+    assert job_message(cancelled, "zh-TW").body == "任務 c"
 
 
 def test_job_message_en_and_non_terminal() -> None:

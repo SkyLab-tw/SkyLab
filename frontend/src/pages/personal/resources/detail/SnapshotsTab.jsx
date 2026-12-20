@@ -182,12 +182,13 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
 
   const hasInitSnapshot = (snapshots ?? []).some((s) => s.name === INIT_SNAPSHOT_NAME);
 
+  /* after 拿到操作的回應（例如還原快照的 warning） */
   const run = async (fn, successMsg, after) => {
     setBusy(true);
     try {
-      await fn();
+      const res = await fn();
       toast.success(successMsg);
-      after?.();
+      after?.(res);
       await load();
     } catch (e) {
       toast.error(e?.message ?? t("SnapshotsTab.operationFailed"));
@@ -214,7 +215,15 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
       confirmText: t("SnapshotsTab.restore"),
       danger: true,
     });
-    if (ok) run(() => ResourcesService.rollbackSnapshot(vmid, name), t("SnapshotsTab.rollbackStarted"));
+    /* 還原成功、但顯卡沒有恢復成最近一次調整的樣子時，後端在 warning 放一句說明（已在地化）：
+       成功通知之外再跳一則警告 */
+    if (ok) {
+      run(
+        () => ResourcesService.rollbackSnapshot(vmid, name),
+        t("SnapshotsTab.rollbackStarted"),
+        (res) => { if (res?.warning) toast.warning(res.warning); },
+      );
+    }
   }
 
   async function handleDeleteSnap(name) {

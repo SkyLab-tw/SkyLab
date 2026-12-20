@@ -38,6 +38,7 @@ from app.services.resource._guest_helpers import (
 )
 from app.services.template import password_policy
 from app.services.user import audit_service
+from app.services.vm import gpu_change_guard
 from app.utils.login_password import (
     generate_login_password,
     hash_login_password,
@@ -306,6 +307,8 @@ def reset_password(
     user_id: uuid.UUID,
     password: str | None,
 ) -> PasswordResetResponse:
+    # 寫 cipassword、執行中的 VM 還會重開機：顯卡調整套用中一律擋下
+    gpu_change_guard.ensure_not_applying(session, vmid)
     db_resource = _get_db_resource(session, vmid)
     rtype = resource_type(resource_info)
     new_password = password or generate_login_password()
@@ -389,6 +392,7 @@ def regenerate_ssh_key(
     resource_info: dict[str, Any],
     user_id: uuid.UUID,
 ) -> SshKeyRegenerateResponse:
+    gpu_change_guard.ensure_not_applying(session, vmid)
     db_resource = _get_db_resource(session, vmid)
     rtype = resource_type(resource_info)
     old_public = db_resource.ssh_public_key
@@ -458,6 +462,7 @@ def add_authorized_key(
     user_id: uuid.UUID,
     public_key: str,
 ) -> AuthorizedKeysResponse:
+    gpu_change_guard.ensure_not_applying(session, vmid)
     _get_db_resource(session, vmid)
     rtype = resource_type(resource_info)
     keys = _current_keys(resource_info, vmid, rtype)
@@ -488,6 +493,7 @@ def remove_authorized_key(
     user_id: uuid.UUID,
     public_key: str,
 ) -> AuthorizedKeysResponse:
+    gpu_change_guard.ensure_not_applying(session, vmid)
     db_resource = _get_db_resource(session, vmid)
     rtype = resource_type(resource_info)
     ident = _key_identity(public_key)

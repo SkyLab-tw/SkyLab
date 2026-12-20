@@ -26,6 +26,7 @@ from app.services.resource import guest_ssh_login
 from app.services.resource._guest_helpers import resource_type
 from app.services.resource.snapshot_capability import require_snapshot_available
 from app.services.user import audit_service
+from app.services.vm import gpu_change_guard
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +105,12 @@ def ensure_init_snapshot(vmid: int) -> bool:
 def create_init_snapshot(
     session: Session, *, vmid: int, resource_info: dict[str, Any], user: Any
 ) -> dict[str, str]:
-    """老師/admin 為舊 VM 補建初始快照；已存在回 409。"""
+    """老師/admin 為舊 VM 補建初始快照；已存在回 409。
+
+    顯卡調整套用中也回 409（和建立一般快照一樣）。建機流程走的是
+    ``ensure_init_snapshot``，不經這裡，不受影響。
+    """
+    gpu_change_guard.ensure_not_applying(session, vmid)
     node = str(resource_info["node"])
     rtype = resource_type(resource_info)
     require_snapshot_available(node, vmid, rtype)
@@ -189,39 +195,94 @@ def _sync_lxc_platform_key_after_start(
         )
 
 
+def restore_gpus_after_rollback(
+    node: str, vmid: int, rtype: Literal["qemu", "lxc"]
+) -> str | None:
+    """回滾或還原把機器設定整個換回舊的（``hostpci`` 也是）之後、開機之前呼叫：
+    把顯卡恢復成最近一次已套用的顯卡調整。只有 QEMU 有顯卡。
+
+    重置、備份還原、快照回滾共用。回傳給使用者看的警告（沒有是 None）；不拋
+    例外，有警告時操作照樣算成功、照樣開機，警告只是帶出去。
+    """
+    if rtype != "qemu":
+        return None
+    # gpu_change_runner 經 gpu_move_check 匯入 backup_service，backup_service 又
+    # 匯入本模組：只能在這裡延後匯入。經模組屬性呼叫，測試替身才換得到
+    from app.services.vm import gpu_change_runner
+
+    return gpu_change_runner.restore_intended_gpus(node, vmid)
+
+
+def gpu_warning_note(warning: str | None) -> str:
+    """接在稽核內容與錯誤訊息後面的顯卡警告；沒有警告是空字串。"""
+    return f"; GPU not restored: {warning}" if warning else ""
+
+
+class StartAfterRollbackError(Exception):
+    """重置或還原之後開機失敗，而且顯卡沒有恢復。
+
+    設定可能還指向舊的卡，這正是最可能開不了機的原因：訊息是原本的錯誤接上
+    ``gpu_warning_note``，背景任務頁（顯示例外訊息）才看得到。原本的例外在
+    ``__cause__``。沒有顯卡警告時不用它，原本的例外照舊往上。
+    """
+
+
 def _run_reset(
     vmid: int, node: str, rtype: Literal["qemu", "lxc"], user_id: uuid.UUID
-) -> None:
-    """背景任務本體：記電源狀態 → 強制停機 → rollback → 原狀態恢復。"""
+) -> str | None:
+    """背景任務本體：記電源狀態 → 強制停機 → rollback → 恢復顯卡 → 原狀態恢復。
+
+    回傳顯卡沒恢復的警告（沒有是 None）。原本沒開機的機器設定一樣被 rollback
+    換回舊的，所以不論電源狀態都恢復顯卡。恢復之後開機失敗時，顯卡警告接在
+    稽核與錯誤訊息後面（``StartAfterRollbackError``）。
+    """
+    gpu_warning: str | None = None
     try:
         status = proxmox_service.get_status(node, vmid, rtype)
         was_running = str(status.get("status") or "").lower() == "running"
         if was_running:
             proxmox_service.control(node, vmid, rtype, "stop")
         proxmox_service.rollback_snapshot(node, vmid, rtype, INIT_SNAPSHOT_NAME)
+        gpu_warning = restore_gpus_after_rollback(node, vmid, rtype)
         if was_running:
             proxmox_service.control(node, vmid, rtype, "start")
             _sync_lxc_platform_key_after_start(node, vmid, rtype)
         _audit_reset(
             vmid, user_id, ok=True,
-            detail=f"Reset to {INIT_SNAPSHOT_NAME} (was_running={was_running})",
+            detail=(
+                f"Reset to {INIT_SNAPSHOT_NAME} (was_running={was_running})"
+                + gpu_warning_note(gpu_warning)
+            ),
         )
         logger.info("Reset vmid=%s to init snapshot", vmid)
+        return gpu_warning
     except Exception as exc:
-        _audit_reset(vmid, user_id, ok=False, detail=f"Reset failed: {exc}")
+        # gpu_warning 只有在恢復顯卡之後才會有值：之前的失敗與原本一樣
+        note = gpu_warning_note(gpu_warning)
+        _audit_reset(vmid, user_id, ok=False, detail=f"Reset failed: {exc}{note}")
         logger.exception("Reset failed for vmid=%s", vmid)
+        if note:
+            raise StartAfterRollbackError(
+                f"{str(exc) or type(exc).__name__}{note}"
+            ) from exc
         raise
 
 
 def run_reset_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
-    """worker 端 handler：解包 payload 後執行重置，回傳結果寫入 TaskRecord。"""
+    """worker 端 handler：解包 payload 後執行重置，回傳結果寫入 TaskRecord。
+
+    顯卡沒恢復時結果帶 ``warning``（背景任務頁顯示），沒有警告就不帶這個鍵。
+    """
     vmid = int(payload["vmid"])
     node = str(payload["node"])
     rtype: Literal["qemu", "lxc"] = "lxc" if payload.get("rtype") == "lxc" else "qemu"
     user_id = uuid.UUID(str(payload["user_id"]))
     logger.info("Reset task %s started for vmid=%s", task_id, vmid)
-    _run_reset(vmid, node, rtype, user_id)
-    return {"vmid": vmid}
+    warning = _run_reset(vmid, node, rtype, user_id)
+    result: dict[str, Any] = {"vmid": vmid}
+    if warning:
+        result["warning"] = warning
+    return result
 
 
 def _lock_reset_enqueue(session: Session, vmid: int) -> None:
@@ -277,6 +338,9 @@ def start_reset(
     同一台機器已有排隊中／執行中的重置時回 409：兩個重置並行會讓後者在
     前者關機期間讀到 stopped，之後的 rollback 又把已開回來的機器關掉。
     檢查與寫入 TaskRecord 在同一個交易裡，並以 advisory xact lock 序列化。
+    顯卡調整套用中也回 409：重置會關機、rollback，和套用的關機／搬移互相打斷。
+    顯卡調整開始套用時會拿同一把鎖，所以「檢查沒有套用中」與「寫入 TaskRecord」
+    對「開始套用」是序列化的；這項檢查因此放在拿鎖之後。
     """
     node = str(resource_info["node"])
     rtype = resource_type(resource_info)
@@ -284,6 +348,7 @@ def start_reset(
     if not _has_init_snapshot(node, vmid, rtype):
         raise BadRequestError(t("reset.no_init_snapshot"))
     _lock_reset_enqueue(session, vmid)
+    gpu_change_guard.ensure_not_applying(session, vmid, rollback=True)
     if _has_active_reset(session, vmid):
         session.rollback()
         raise ConflictError(t("reset.already_running"))

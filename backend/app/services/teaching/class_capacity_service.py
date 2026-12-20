@@ -989,12 +989,14 @@ def _pending_load(
     - 已核准、還沒 clone 完、在 ``until`` 之前開始的申請單（快速練習、一般
       申請）。這些不在班級預留裡，不扣的話，排隊中的機器會被當成空位分出去。
     - 已核准、還沒套用的規格調整增量。
+    - 已核准、還沒套用的顯卡調整（顯卡名額、要搬移時的整台機器）。
     """
     now = datetime.now(UTC)
     return [
         *pending_capacity.class_reservation_machines(session, active_at=now),
         *pending_capacity.unbuilt_request_machines(session, now=now, until=until),
         *pending_capacity.approved_spec_change_machines(session),
+        *pending_capacity.approved_gpu_change_machines(session),
     ]
 
 

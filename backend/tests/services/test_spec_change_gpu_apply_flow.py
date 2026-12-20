@@ -1,0 +1,500 @@
+"""顯卡調整的背景套用（``spec_change_service._run_gpu_apply``／``_finish_gpu_apply``）。
+
+拔卡、搬移、掛卡在 ``gpu_change_runner``（它自己的測試在 ``test_gpu_change_runner.py``），
+這裡換成替身，只看電源怎麼動、失敗時在哪個節點開回來、結果怎麼寫回。測試經
+``_run_apply`` 進來，順便確認依 ``change_type`` 分出去。
+"""
+
+from __future__ import annotations
+
+import time
+import uuid
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from sqlmodel import Session
+
+from app.core.i18n import t
+from app.exceptions import NotFoundError, ProxmoxError
+from app.models import (
+    AuditAction,
+    Resource,
+    SpecChangeGpuSide,
+    SpecChangeRequestStatus,
+)
+from app.repositories import spec_change_request as spec_repo
+from app.services.proxmox.gpu_assignment_service import GpuSpec
+from app.services.vm import spec_change_service as svc
+from app.services.vm.gpu_change_runner import GpuApplyError, GpuApplyResult
+from tests.services.test_spec_change_gpu import (
+    VMID,
+    Env,
+    audits,
+    gpu,
+    gpu_request,
+    make_env,
+    memory_session,
+    reload,
+)
+
+PVE_A = {"vmid": VMID, "node": "pve-a", "type": "qemu", "name": "gpu-vm"}
+
+
+@pytest.fixture()
+def session() -> Iterator[Session]:
+    yield from memory_session()
+
+
+@pytest.fixture()
+def env(monkeypatch: pytest.MonkeyPatch, session: Session) -> Env:
+    environment = make_env(monkeypatch, session)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    return environment
+
+
+class FakeRunner:
+    """``gpu_change_runner.apply_gpu_change`` 的替身；呼叫也記進 ``pve.calls``。"""
+
+    def __init__(self, env: Env) -> None:
+        self.env = env
+        self.calls: list[dict[str, Any]] = []
+        self.result = GpuApplyResult(
+            node="pve-a",
+            gpus=[gpu(0, "gpu0")],
+            changes=["Attached gpu0 at hostpci0"],
+            moved_from=None,
+        )
+        self.error: Exception | None = None
+
+    def __call__(self, **kwargs: Any) -> GpuApplyResult:
+        self.env.pve.calls.append(f"apply_gpu_change@{kwargs['node']}")
+        self.calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+@pytest.fixture()
+def runner(env: Env, monkeypatch: pytest.MonkeyPatch) -> FakeRunner:
+    fake = FakeRunner(env)
+    monkeypatch.setattr(svc.gpu_change_runner, "apply_gpu_change", fake)
+    return fake
+
+
+def _applying(env: Env, **fields: Any):
+    """已核准、剛開始套用的顯卡調整（``fields`` 可以覆寫狀態等欄位）。"""
+    fields.setdefault("status", SpecChangeRequestStatus.approved)
+    return gpu_request(
+        env.session,
+        user_id=env.owner.id,
+        reviewer_id=env.admin.id,
+        apply_started_at=datetime.now(UTC),
+        **fields,
+    )
+
+
+def _run(env: Env, request, resource_info: dict | None = None) -> None:
+    svc._run_apply(
+        request.id, svc._snapshot(request), dict(resource_info or PVE_A), env.owner.id
+    )
+
+
+# ---------------------------------------------------------------------------
+# 成功
+# ---------------------------------------------------------------------------
+
+
+def test_run_gpu_apply_power_cycles_and_starts_on_new_node(
+    env: Env, runner: FakeRunner
+) -> None:
+    request = _applying(env, target_node="pve-b")
+    env.pve.statuses = ["running", "stopped"]
+    runner.result = GpuApplyResult(
+        node="pve-b",
+        gpus=[gpu(0, "gpu0")],
+        changes=["Moved pve-a -> pve-b", "Attached gpu0 at hostpci0"],
+        moved_from="pve-a",
+    )
+
+    _run(env, request)
+
+    assert env.pve.calls == [
+        "get_status@pve-a",
+        "control:shutdown@pve-a",
+        "get_status@pve-a",
+        "apply_gpu_change@pve-a",
+        "control:start@pve-b",
+    ]
+    [call] = runner.calls
+    assert call == {
+        "node": "pve-a",
+        "vmid": VMID,
+        "requested": [GpuSpec("gpu0", None)],
+        "target_node": "pve-b",
+        "user_id": env.owner.id,
+        "request_id": request.id,
+    }
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is not None
+    assert stored.apply_error is None
+    [log] = audits(env.session, AuditAction.gpu_change)
+    assert log.details == (
+        f"Applied GPU change request {request.id}: "
+        "Moved pve-a -> pve-b, Attached gpu0 at hostpci0; now on pve-b: [gpu0]"
+    )
+    assert log.user_id == env.owner.id
+
+
+def test_run_gpu_apply_keeps_stopped_machine_stopped(
+    env: Env, runner: FakeRunner
+) -> None:
+    request = _applying(env)
+    env.pve.statuses = ["stopped"]
+
+    _run(env, request)
+
+    assert not any(call.startswith("control:") for call in env.pve.calls)
+    assert reload(env.session, request.id).applied_at is not None
+
+
+def test_run_gpu_apply_start_failure_is_warning(env: Env, runner: FakeRunner) -> None:
+    request = _applying(env)
+    env.pve.statuses = ["running", "stopped"]
+    env.pve.start_error = RuntimeError("vGPU out of memory")
+
+    _run(env, request)
+
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is not None
+    assert stored.apply_error == t(
+        "spec_change.applied_but_start_failed", error="vGPU out of memory"
+    )
+    [log] = audits(env.session, AuditAction.gpu_change)
+    assert "warning:" in log.details
+
+
+# ---------------------------------------------------------------------------
+# 失敗
+# ---------------------------------------------------------------------------
+
+
+def test_run_gpu_apply_failure_restarts_where_machine_is(
+    env: Env, runner: FakeRunner, caplog: pytest.LogCaptureFixture
+) -> None:
+    request = _applying(env, target_node="pve-b")
+    env.pve.statuses = ["running", "stopped"]
+    message = t("gpu_change.moved_but_attach_failed", node="pve-b", error="no slot")
+    runner.error = GpuApplyError(message, node="pve-b")
+
+    with caplog.at_level("ERROR", logger=svc.__name__), pytest.raises(GpuApplyError):
+        _run(env, request)
+
+    # 開機前先在機器現在的節點讀一次電源（已停機才開）
+    assert env.pve.calls[-2:] == ["get_status@pve-b", "control:start@pve-b"]
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is None
+    assert message in stored.apply_error
+    assert stored.apply_error == message + t("spec_change.restarted_after_failure")
+    [log] = audits(env.session, AuditAction.spec_change_apply)
+    assert log.details.startswith(f"Failed to apply GPU change request {request.id}")
+    assert audits(env.session, AuditAction.gpu_change) == []
+    assert any(
+        record.levelname == "ERROR"
+        and record.getMessage().startswith(
+            f"Failed to apply GPU change request {request.id}"
+        )
+        for record in caplog.records
+    )
+
+
+def _trash_machine(env: Env) -> None:
+    resource = env.session.get(Resource, VMID)
+    resource.trashed_at = datetime.now(UTC)
+    resource.trashed_by_id = env.admin.id
+    env.session.add(resource)
+    env.session.commit()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        NotFoundError("in the recycle bin"),
+        GpuApplyError("migrate failed", node="pve-b"),
+    ],
+    ids=["runner-refused-trashed", "gpu-apply-error"],
+)
+def test_run_gpu_apply_failure_does_not_start_trashed_machine(
+    env: Env,
+    runner: FakeRunner,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+) -> None:
+    """套用途中機器被丟進回收桶（兩者沒有共用的鎖）：失敗後不可以把它開回來。"""
+    request = _applying(env, target_node="pve-b")
+    env.pve.statuses = ["running", "stopped"]
+    runner.error = error
+    _trash_machine(env)
+
+    with caplog.at_level("ERROR", logger=svc.__name__), pytest.raises(type(error)):
+        _run(env, request)
+
+    assert not any(call.startswith("control:start") for call in env.pve.calls)
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is None
+    assert stored.apply_error == str(error)
+    assert "it is in the recycle bin" in caplog.text
+
+
+def test_run_gpu_apply_failure_does_not_start_when_trash_check_fails(
+    env: Env,
+    runner: FakeRunner,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """查不到回收桶狀態：寧可不開，並請使用者手動開機。"""
+    request = _applying(env)
+    env.pve.statuses = ["running", "stopped"]
+    runner.error = GpuApplyError("attach failed", node="pve-a")
+
+    def broken(**_kwargs: Any) -> bool:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(svc.resource_repo, "is_resource_trashed", broken)
+
+    with caplog.at_level("ERROR", logger=svc.__name__), pytest.raises(GpuApplyError):
+        _run(env, request)
+
+    assert not any(call.startswith("control:start") for call in env.pve.calls)
+    assert reload(env.session, request.id).apply_error == "attach failed" + t(
+        "spec_change.restart_failed_after_failure", error="db down"
+    )
+    assert "recycle bin check failed" in caplog.text
+
+
+def test_run_gpu_apply_failure_does_not_start_machine_already_running(
+    env: Env, runner: FakeRunner, caplog: pytest.LogCaptureFixture
+) -> None:
+    """套用途中機器被開機：已經在跑就不再送開機，錯誤後面也不接開機的字。"""
+    request = _applying(env)
+    env.pve.statuses = ["running", "stopped", "running"]
+    message = t("gpu_change.started_during_apply")
+    runner.error = GpuApplyError(message, node="pve-a")
+
+    with caplog.at_level("ERROR", logger=svc.__name__), pytest.raises(GpuApplyError):
+        _run(env, request)
+
+    assert not any(call.startswith("control:start") for call in env.pve.calls)
+    assert reload(env.session, request.id).apply_error == message
+    # 只看開機那兩句日誌（固定英文）；失敗訊息本身跟著測試語系，可能含 "start"
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert not any("Failed to start VMID" in text for text in errors)
+    assert not any("starting it anyway" in text for text in errors)
+
+
+def test_run_gpu_apply_failure_starts_when_power_state_unreadable(
+    env: Env, runner: FakeRunner, caplog: pytest.LogCaptureFixture
+) -> None:
+    request = _applying(env)
+    env.pve.statuses = ["running", "stopped"]
+    runner.error = GpuApplyError("attach failed", node="pve-a")
+    real_get_status = env.pve.get_status
+    reads: list[int] = []
+
+    def get_status(node: str, vmid: int, resource_type: str) -> dict:
+        reads.append(1)
+        if len(reads) == 3:
+            env.pve.calls.append(f"get_status@{node}")
+            raise RuntimeError("status timeout")
+        return real_get_status(node, vmid, resource_type)
+
+    env.pve.get_status = get_status  # type: ignore[method-assign]
+
+    with caplog.at_level("ERROR", logger=svc.__name__), pytest.raises(GpuApplyError):
+        _run(env, request)
+
+    assert env.pve.calls[-1] == "control:start@pve-a"
+    assert reload(env.session, request.id).apply_error == "attach failed" + t(
+        "spec_change.restarted_after_failure"
+    )
+    assert "Failed to read the power state" in caplog.text
+
+
+def test_run_gpu_apply_success_does_not_start_trashed_machine(
+    env: Env, runner: FakeRunner, caplog: pytest.LogCaptureFixture
+) -> None:
+    request = _applying(env)
+    env.pve.statuses = ["running", "stopped"]
+    _trash_machine(env)
+
+    with caplog.at_level("ERROR", logger=svc.__name__):
+        _run(env, request)
+
+    assert not any(call.startswith("control:start") for call in env.pve.calls)
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is not None
+    assert stored.apply_error == t("gpu_change.not_started_in_recycle_bin")
+    assert "it is in the recycle bin" in caplog.text
+
+
+def test_run_gpu_apply_failure_restart_failure_is_reported(
+    env: Env, runner: FakeRunner
+) -> None:
+    request = _applying(env)
+    env.pve.statuses = ["running", "stopped"]
+    env.pve.start_error = RuntimeError("start boom")
+    runner.error = GpuApplyError(t("gpu_change.no_free_slot"), node="pve-a")
+
+    with pytest.raises(GpuApplyError):
+        _run(env, request)
+
+    assert reload(env.session, request.id).apply_error == t(
+        "gpu_change.no_free_slot"
+    ) + t("spec_change.restart_failed_after_failure", error="start boom")
+
+
+def test_run_gpu_apply_unexpected_error_restarts_on_original_node(
+    env: Env, runner: FakeRunner, caplog: pytest.LogCaptureFixture
+) -> None:
+    """動設定之前的例外（讀設定、回收桶、同步節點紀錄）：機器還在原本的節點。"""
+    request = _applying(env, target_node="pve-b")
+    env.pve.statuses = ["running", "stopped"]
+    runner.error = ProxmoxError("config read failed")
+
+    with caplog.at_level("ERROR", logger=svc.__name__), pytest.raises(ProxmoxError):
+        _run(env, request)
+
+    assert env.pve.calls[-1] == "control:start@pve-a"
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is None
+    assert stored.apply_error == "config read failed" + t(
+        "spec_change.restarted_after_failure"
+    )
+    assert any(record.levelname == "ERROR" for record in caplog.records)
+
+
+def test_run_gpu_apply_database_error_text_stays_in_the_log(
+    env: Env, runner: FakeRunner, caplog: pytest.LogCaptureFixture
+) -> None:
+    """資料庫錯誤的原文（SQL、主機名稱）只進 ERROR log，申請上只寫類別名稱。"""
+    from sqlalchemy.exc import OperationalError
+
+    request = _applying(env)
+    runner.error = OperationalError(
+        "UPDATE vm_requests SET ...", {}, Exception("server closed the connection")
+    )
+
+    with caplog.at_level("ERROR", logger=svc.__name__), pytest.raises(OperationalError):
+        _run(env, request)
+
+    assert reload(env.session, request.id).apply_error == "OperationalError"
+    assert "server closed the connection" in caplog.text
+
+
+def test_run_gpu_apply_shutdown_failure_does_not_start(
+    env: Env, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _applying(env)
+    env.pve.statuses = ["running"]
+
+    def stuck(node: str, vmid: int, resource_type: str) -> None:
+        raise ProxmoxError(t("spec_change.stop_timeout", vmid=vmid))
+
+    monkeypatch.setattr(svc, "_ensure_stopped", stuck)
+
+    with pytest.raises(ProxmoxError):
+        _run(env, request)
+
+    assert runner.calls == []
+    assert not any(call.startswith("control:") for call in env.pve.calls)
+    assert reload(env.session, request.id).apply_error == t(
+        "spec_change.stop_timeout", vmid=VMID
+    )
+
+
+# ---------------------------------------------------------------------------
+# 寫回結果
+# ---------------------------------------------------------------------------
+
+
+def test_finish_gpu_apply_keeps_pre_apply_current_rows(env: Env) -> None:
+    request = _applying(env, current=(), requested=(("gpu0", None),))
+
+    svc._finish_gpu_apply(
+        request.id,
+        env.owner.id,
+        VMID,
+        result=GpuApplyResult(
+            node="pve-a",
+            gpus=[gpu(0, "gpu0"), gpu(1, "gpu1", "nvidia-4")],
+            changes=["Attached gpu0 at hostpci0"],
+            moved_from=None,
+        ),
+    )
+
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is not None
+    # 「目前」維持調整前的樣子，歷史紀錄才看得出從什麼改成什麼
+    assert spec_repo.gpu_rows(stored, SpecChangeGpuSide.current) == []
+    assert spec_repo.gpu_rows(stored, SpecChangeGpuSide.requested) == [("gpu0", None)]
+    [log] = audits(env.session, AuditAction.gpu_change)
+    assert log.details == (
+        f"Applied GPU change request {request.id}: Attached gpu0 at hostpci0; "
+        "now on pve-a: [gpu0, gpu1 (nvidia-4)]"
+    )
+
+
+def test_finish_gpu_apply_without_changes_says_so(env: Env) -> None:
+    request = _applying(env)
+    svc._finish_gpu_apply(
+        request.id,
+        env.owner.id,
+        VMID,
+        result=GpuApplyResult(
+            node="pve-a", gpus=[gpu(0, "gpu0")], changes=[], moved_from=None
+        ),
+    )
+    [log] = audits(env.session, AuditAction.gpu_change)
+    assert log.details == (
+        f"Applied GPU change request {request.id}: no change; now on pve-a: [gpu0]"
+    )
+
+
+def test_finish_gpu_apply_on_cancelled_request_matches_other_changes(
+    env: Env,
+) -> None:
+    """套用途中機器被系統刪掉、申請被作廢：和 CPU／記憶體／磁碟的 _finish_apply 一樣，
+    照實寫下 PVE 上發生的事（狀態維持 cancelled），不比它寬鬆。"""
+    gpu_change = _applying(env, status=SpecChangeRequestStatus.cancelled)
+    cpu_change = _applying(env)
+    cpu_change.change_type = svc.SpecChangeType.cpu
+    cpu_change.status = SpecChangeRequestStatus.cancelled
+    env.session.add(cpu_change)
+    env.session.commit()
+
+    svc._finish_gpu_apply(
+        gpu_change.id,
+        env.owner.id,
+        VMID,
+        result=GpuApplyResult(
+            node="pve-a", gpus=[gpu(0, "gpu0")], changes=[], moved_from=None
+        ),
+    )
+    svc._finish_apply(cpu_change.id, env.owner.id, VMID, changes=["CPU: 2 -> 4 cores"])
+
+    for request_id in (gpu_change.id, cpu_change.id):
+        stored = reload(env.session, request_id)
+        assert stored.status == SpecChangeRequestStatus.cancelled
+        assert stored.applied_at is not None
+
+
+def test_finish_gpu_apply_logs_when_db_write_fails(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken() -> Session:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(svc, "_open_session", broken)
+    svc._finish_gpu_apply(uuid.uuid4(), uuid.uuid4(), VMID, error="boom")
+    assert "Failed to record apply result" in caplog.text

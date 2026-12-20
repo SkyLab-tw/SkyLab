@@ -19,7 +19,28 @@ SpecChangeApplyStatus = Literal[
     "interrupted",  # 標記為套用中但背景任務已不存在（服務重啟），可重試
 ]
 
+# 一台機器最多掛 16 張（hostpci0..15）
+MAX_GPUS_PER_MACHINE = 16
+
 # ===== Request Schemas =====
+
+
+class GpuSelection(BaseModel):
+    """選一張顯卡：PVE resource mapping，vGPU 再帶 mdev 規格。"""
+
+    mapping_id: str = Field(min_length=1, max_length=128)
+    mdev_profile: str | None = Field(
+        default=None, max_length=64, description="vGPU 的 mdev type；passthrough 不帶"
+    )
+
+    @field_validator("mdev_profile", mode="before")
+    @classmethod
+    def _blank_profile_is_none(cls, value: object) -> object:
+        # 既有的 GPUSummary.mdev_profile 用 "" 表示直通卡，選項會原樣帶進來；
+        # 一律存成 None，和 PVE 現況比對時才不會被當成有變更
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
 
 class SpecChangeRequestCreate(BaseModel):
@@ -37,6 +58,11 @@ class SpecChangeRequestCreate(BaseModel):
     requested_no_expiry: bool = Field(
         default=False, description="change_type=expiry：不延到某一天，改成無期限"
     )
+    requested_gpus: list[GpuSelection] | None = Field(
+        default=None,
+        max_length=MAX_GPUS_PER_MACHINE,
+        description="change_type=gpu：調整後要掛的顯卡（空清單＝不要顯卡）",
+    )
 
     @model_validator(mode="after")
     def _no_expiry_stands_alone(self) -> "SpecChangeRequestCreate":
@@ -46,6 +72,24 @@ class SpecChangeRequestCreate(BaseModel):
             raise ValueError("只有延期申請（change_type=expiry）可以申請改成無期限")
         if self.requested_expiry_date is not None:
             raise ValueError("改成無期限時不能同時指定到期日")
+        return self
+
+    @model_validator(mode="after")
+    def _gpus_stand_alone(self) -> "SpecChangeRequestCreate":
+        if self.change_type != SpecChangeType.gpu:
+            if self.requested_gpus is not None:
+                raise ValueError("只有顯卡調整申請（change_type=gpu）可以指定顯卡")
+            return self
+        if self.requested_gpus is None:
+            raise ValueError("顯卡調整申請必須帶顯卡清單（不要顯卡時傳空清單）")
+        if (
+            self.requested_cpu is not None
+            or self.requested_memory is not None
+            or self.requested_disk is not None
+            or self.requested_expiry_date is not None
+            or self.requested_no_expiry
+        ):
+            raise ValueError("顯卡調整申請不能同時調整 CPU、記憶體、磁碟或到期日")
         return self
 
 
@@ -78,6 +122,14 @@ class SpecChangeRequestReview(BaseModel):
 # ===== Response Schemas =====
 
 
+class SpecChangeGpuPublic(BaseModel):
+    """申請單上的一張顯卡"""
+
+    mapping_id: str
+    mdev_profile: str | None = None
+    label: str = Field(description="顯示用：型號，有 vGPU 規格時接「 · 規格名稱」")
+
+
 class SpecChangeRequestPublic(BaseModel):
     """公開的規格調整申請資訊"""
 
@@ -108,6 +160,13 @@ class SpecChangeRequestPublic(BaseModel):
     apply_error: str | None = None
     apply_status: SpecChangeApplyStatus | None = None
     created_at: datetime
+    # 顯卡調整（change_type=gpu）
+    current_gpus: list[SpecChangeGpuPublic] = Field(default_factory=list)
+    requested_gpus: list[SpecChangeGpuPublic] = Field(default_factory=list)
+    current_node: str | None = None
+    target_node: str | None = None
+    direct: bool = False
+    reviewer_name: str | None = None
 
 
 class SpecChangeRequestsPublic(BaseModel):

@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from app.exceptions import BadRequestError
-from app.models import MiningIncidentStatus
+from app.exceptions import BadRequestError, ProxmoxError
+from app.models import AlertEvent, MiningIncidentStatus
+from app.services.proxmox import gpu_assignment_service
 from app.services.security import mining_service
 
 NOW = datetime(2026, 7, 4, 12, 0, 0, tzinfo=timezone.utc)
@@ -104,12 +106,16 @@ def pve_calls(monkeypatch: pytest.MonkeyPatch) -> dict:
     monkeypatch.setattr(
         mining_service,
         "_notify_incident",
-        lambda session, incident, resource: calls["emails"].append(incident.vmid),
+        lambda session, incident, resource, **_kw: calls["emails"].append(
+            incident.vmid
+        ),
     )
     monkeypatch.setattr(
         mining_service,
         "_create_alert_event",
-        lambda session, incident, config: calls["alerts"].append(incident.vmid),
+        lambda session, incident, config, **_kw: calls["alerts"].append(
+            incident.vmid
+        ),
     )
     monkeypatch.setattr(
         mining_service.audit_service,
@@ -199,19 +205,258 @@ def test_respond_class_machine_snapshots_but_never_suspends(
     assert pve_calls["emails"] == [101]
 
 
-def test_respond_gpu_machine_never_suspends(pve_calls: dict) -> None:
+def test_respond_gpu_machine_never_suspends(
+    pve_calls: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """掛 GPU 的機器多半在跑訓練，暫停的代價遠大於誤放。"""
+    _attached(monkeypatch, {101: ["h200-vgpu"]})
     incident = _incident()
     mining_service.respond_to_incident(
         _FakeSession(),
         incident,
-        _resource(request=SimpleNamespace(gpu_mapping_id="h200-vgpu")),
+        _resource(),
         _config(),
         now=NOW,
     )
     assert len(pve_calls["snapshot"]) == 1
     assert pve_calls["control"] == []
     assert incident.status is MiningIncidentStatus.detected
+
+
+# ── 有沒有顯卡看 PVE 上實際掛的，不看開通它的申請單 ──────────────────────────
+
+
+def _attached(
+    monkeypatch: pytest.MonkeyPatch, by_vmid: dict[int, list[str]]
+) -> list[int]:
+    """PVE 上各台實際掛的顯卡；回傳被查過的 vmid。"""
+    asked: list[int] = []
+
+    def attached_mapping_ids(vmid: int) -> list[str]:
+        asked.append(vmid)
+        return list(by_vmid.get(vmid, []))
+
+    monkeypatch.setattr(
+        gpu_assignment_service, "attached_mapping_ids", attached_mapping_ids
+    )
+    return asked
+
+
+def test_mining_protects_machine_with_card_added_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """建機時沒申請顯卡、事後才加的：申請單上沒有，PVE 上掛著就受保護。"""
+    _attached(monkeypatch, {101: ["gpu0"]})
+    resource = _resource(request=SimpleNamespace(gpu_mapping_id=None))
+
+    assert mining_service._suspend_protected(resource, resource_type="qemu") == "gpu"
+
+
+def test_mining_no_longer_protects_after_card_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """申請單記著顯卡、但卡已經拔掉：不再受保護。"""
+    _attached(monkeypatch, {})
+    resource = _resource(request=SimpleNamespace(gpu_mapping_id="gpu0"))
+
+    assert mining_service._suspend_protected(resource, resource_type="qemu") is None
+
+
+def test_mining_class_machine_is_protected_without_reading_pve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """課程機光看資料列就受保護，不去讀 PVE（也不受 PVE 讀不到影響）。"""
+    asked = _attached(monkeypatch, {})
+
+    for resource in (
+        _resource(allocation_scope="teaching_class"),
+        _resource(teaching_class_id=uuid.uuid4()),
+    ):
+        assert (
+            mining_service._suspend_protected(resource, resource_type="qemu")
+            == "class"
+        )
+    assert asked == []
+
+
+def test_mining_lxc_has_no_cards_and_does_not_read_pve(
+    pve_calls: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LXC 不會掛顯卡：不去讀 PVE，照常自動停止（PVE 讀不到也不影響）。"""
+
+    def unexpected(vmid: int) -> list[str]:
+        raise AssertionError("LXC must not read the GPUs from PVE")
+
+    monkeypatch.setattr(gpu_assignment_service, "attached_mapping_ids", unexpected)
+    incident = _incident(resource_type="lxc")
+
+    mining_service.respond_to_incident(
+        _FakeSession(), incident, _resource(), _config(), now=NOW
+    )
+
+    assert pve_calls["control"] == [("pve1", 101, "lxc", "stop")]
+    assert incident.status is MiningIncidentStatus.suspended
+
+
+def test_respond_decides_protection_before_the_evidence_snapshot(
+    pve_calls: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order: list[str] = []
+
+    def attached_mapping_ids(vmid: int) -> list[str]:
+        order.append("gpus")
+        return []
+
+    def create_snapshot(*_args: object, **_kwargs: object) -> None:
+        order.append("snapshot")
+
+    monkeypatch.setattr(
+        gpu_assignment_service, "attached_mapping_ids", attached_mapping_ids
+    )
+    monkeypatch.setattr(
+        mining_service.proxmox_service, "create_snapshot", create_snapshot
+    )
+
+    mining_service.respond_to_incident(
+        _FakeSession(), _incident(), _resource(), _config(), now=NOW
+    )
+
+    assert order == ["gpus", "snapshot"]
+
+
+def test_respond_does_not_suspend_when_the_cards_cannot_be_read(
+    pve_calls: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """讀不到 PVE 上掛了哪些卡：不能確定有沒有顯卡，這一次不自動暫停（絕不當成
+    沒掛卡而暫停）；存證、警告與通知照做，交給管理員判斷。"""
+
+    def unreadable(vmid: int) -> list[str]:
+        raise ProxmoxError("config unavailable")
+
+    monkeypatch.setattr(gpu_assignment_service, "attached_mapping_ids", unreadable)
+    incident = _incident()
+
+    with caplog.at_level(logging.ERROR, logger=mining_service.__name__):
+        mining_service.respond_to_incident(
+            _FakeSession(), incident, _resource(), _config(), now=NOW
+        )
+
+    assert pve_calls["control"] == []
+    assert incident.status is MiningIncidentStatus.detected
+    assert incident.suspended_at is None
+    assert len(pve_calls["snapshot"]) == 1
+    assert incident.snapshot_name is not None
+    assert pve_calls["alerts"] == [101]
+    assert pve_calls["emails"] == [101]
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "101" in errors[0].getMessage()
+    assert errors[0].exc_info is not None
+
+
+# ── 警告與通知信：讀不到顯卡狀態時要寫出為什麼沒暫停 ─────────────────────────
+
+_ALERT_TEXT = "疑似挖礦：VMID 101 過去 6 小時平均 CPU 97.5%，已觸發自動處置"
+
+
+def _email_text(snapshot_name: str, done: str) -> str:
+    """改這次之前的通知信內容（擁有者是 ``_resource`` 的「學生」）。"""
+    return (
+        "<p>系統偵測到 VMID 101（擁有者：學生）過去 6 小時平均 CPU 97.5%，"
+        "疑似挖礦行為。</p>"
+        f"<p>已執行：存證快照（{snapshot_name}）、{done}。</p>"
+        "<p>請管理員至「資源監控 → 挖礦事件」確認後決定停權或解除。</p>"
+    )
+
+
+@pytest.fixture()
+def notices(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """真的組警告與通知信；只換掉 PVE、稽核、收件人、連線查詢與寄信。"""
+    from app.services.monitoring import alert_service
+
+    captured: dict = {"control": [], "emails": []}
+    monkeypatch.setattr(
+        mining_service.proxmox_service, "create_snapshot", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        mining_service.proxmox_service,
+        "control",
+        lambda node, vmid, rtype, action: captured["control"].append(action),
+    )
+    monkeypatch.setattr(mining_service.audit_service, "log_action", lambda **kw: None)
+    monkeypatch.setattr(alert_service, "connection_id_for_node", lambda s, node: 1)
+    monkeypatch.setattr(
+        alert_service, "list_active_admin_emails", lambda s: ["admin@campus.edu"]
+    )
+    monkeypatch.setattr(mining_service, "_teacher_emails", lambda s, user_id: [])
+    monkeypatch.setattr(
+        mining_service,
+        "send_email",
+        lambda *, email_to, subject, html_content: captured["emails"].append(
+            html_content
+        ),
+    )
+    return captured
+
+
+def _alert_messages(session: _FakeSession) -> list[str]:
+    return [obj.message for obj in session.added if isinstance(obj, AlertEvent)]
+
+
+@pytest.mark.parametrize(
+    ("resource_fields", "attached", "done"),
+    [
+        ({}, [], "暫停 VM"),
+        ({"allocation_scope": "teaching_class"}, [], "（未暫停）"),
+        ({}, ["gpu0"], "（未暫停）"),
+    ],
+    ids=["ordinary", "class", "gpu"],
+)
+def test_alert_and_email_text_unchanged_for_ordinary_class_and_gpu_machines(
+    notices: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    resource_fields: dict,
+    attached: list[str],
+    done: str,
+) -> None:
+    _attached(monkeypatch, {101: attached})
+    session = _FakeSession()
+    incident = _incident()
+
+    mining_service.respond_to_incident(
+        session, incident, _resource(**resource_fields), _config(), now=NOW
+    )
+
+    assert _alert_messages(session) == [_ALERT_TEXT]
+    assert notices["emails"] == [_email_text(incident.snapshot_name, done)]
+
+
+def test_alert_and_email_say_the_cards_could_not_be_read(
+    notices: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """讀不到顯卡狀態而沒暫停：管理員要看得出這台可能其實沒有顯卡、該人工確認。"""
+
+    def unreadable(vmid: int) -> list[str]:
+        raise ProxmoxError("config unavailable")
+
+    monkeypatch.setattr(gpu_assignment_service, "attached_mapping_ids", unreadable)
+    session = _FakeSession()
+    incident = _incident()
+
+    mining_service.respond_to_incident(
+        session, incident, _resource(), _config(), now=NOW
+    )
+
+    note = "讀不到顯卡狀態，未自動暫停，請人工確認"
+    assert notices["control"] == []
+    assert _alert_messages(session) == [f"{_ALERT_TEXT}；{note}"]
+    [html] = notices["emails"]
+    assert f"<p>{note}。</p>" in html
+    assert html.replace(f"<p>{note}。</p>", "") == _email_text(
+        incident.snapshot_name, "（未暫停）"
+    )
 
 
 def test_respond_auto_suspend_disabled_only_alerts(pve_calls: dict) -> None:

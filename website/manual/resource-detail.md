@@ -12,7 +12,7 @@ Anyone who can see the machine on [My Resources](/manual/my-resources). What you
 | **Shared with you** | **Overview**, **Screen**, **Monitoring**, **Advanced Settings** | Nothing; a notice says you can start, stop and use the console but not change settings. Credentials are not shown, and Advanced Settings shows only the lifecycle |
 | **Class member** (your class machine) | All tabs | Settings managed by the teacher are read-only or hidden; specs are fixed and the expiry cannot be extended |
 | **Class teacher** | All tabs | Manages the students' class machines |
-| **Administrator** | All tabs | Applies spec changes and adjusts the expiry date directly instead of requesting them. Administrators usually open this page from [Resource Management](/manual/resource-management), at `/resource-mgmt/<vmid>` |
+| **Administrator** | All tabs | Applies spec changes, adds or removes GPUs, and adjusts the expiry date directly instead of requesting them. Administrators usually open this page from [Resource Management](/manual/resource-management), at `/resource-mgmt/<vmid>` |
 
 The VMID is shown only to teachers and administrators.
 
@@ -79,6 +79,8 @@ If the apply fails or is interrupted by a service restart, the notice shows the 
 
 Administrators see **Apply Changes** instead: the change is applied at once without a request (a running VM needs a reboot before CPU and memory changes take effect).
 
+GPUs are requested separately, on the **GPU** card under this form; see "Request or change GPUs" below.
+
 ![Request a spec change (numbers match the steps above)](/manual-shots/en/resource-detail/s05.webp)
 
 ### Take and restore snapshots
@@ -94,6 +96,8 @@ Badges on the list:
 - **Protected**: the initial snapshot `skylab-init`, used by one-click reset. Only an administrator can delete it.
 - **Evidence**: a snapshot taken automatically when suspected mining was detected. Only an administrator can delete it, and it does not count toward your snapshot limit.
 
+If the machine's GPUs have been changed through the platform, restoring a snapshot does not bring back the GPUs it had then: they are put back as they were after the latest GPU change. When that is not possible the restore still finishes, and a warning says so: "The machine is running, so its GPUs were not reattached" (a snapshot that includes the machine's memory leaves it running, and its GPUs are not touched), or "The machine was restored, but its GPUs were not reattached" with the reason.
+
 ![Take and restore snapshots (numbers match the steps above)](/manual-shots/en/resource-detail/s06.webp)
 
 ### Reset the machine to its initial state
@@ -102,6 +106,8 @@ Badges on the list:
 2. Confirm **Reset**. The machine is restored to the initial snapshot and rebooted; every change since then is lost. The reset runs in the background.
 
 **One-Click Reset** is disabled when the machine has no initial snapshot. Teachers and administrators can create one with **Create Initial Snapshot**.
+
+If the machine's GPUs have been changed through the platform, the reset puts them back as they were after the latest GPU change before the machine starts. If that fails, the reset still completes, but its completion notification is a warning that gives the reason; the machine may have no GPU until it is fixed.
 
 ![Reset the machine to its initial state (numbers match the steps above)](/manual-shots/en/resource-detail/s07.webp)
 
@@ -115,6 +121,8 @@ When the machine's storage cannot take snapshots and the cluster has a backup st
 
 While a backup or restore runs, a notice says so and the buttons are disabled; the list refreshes when it finishes. **Create Backup** is disabled once you reach your backup limit ("Backup limit (`<n>`) reached; delete an old backup first").
 
+Restoring a backup treats GPUs the same way as a reset: if the machine's GPUs have been changed through the platform, they are put back as they were after the latest GPU change, and if that fails the restore still completes with a warning notification that gives the reason.
+
 A backup in the Recycle Bin keeps its file on PVE and still counts toward this machine's backup limit; it just isn't listed and can't be used to restore. So **Create Backup** can be refused even though the list shows fewer backups than the limit; the message then says how many are in the Recycle Bin. Delete them forever in the Recycle Bin before creating a new one.
 
 ![Back up and restore (when snapshots are not available) (numbers match the steps above)](/manual-shots/en/resource-detail/s08.webp)
@@ -122,7 +130,7 @@ A backup in the Recycle Bin keeps its file on PVE and still counts toward this m
 ### Review the Audit Log
 
 1. Open **Audit Log**. The number on the tab is the total count of records for this machine.
-2. The table lists the latest 100 records with **Time**, **Operator** (**System** for automatic actions), **Action** and **Details**: power actions, spec changes, snapshots and backups, firewall changes, credential updates, sharing and transfers, and more.
+2. The table lists the latest 100 records with **Time**, **Operator** (**System** for automatic actions), **Action** and **Details**: power actions, spec changes, GPU changes (**GPUs changed**) and moves to another node (**Moved to another node**), snapshots and backups, firewall changes, credential updates, sharing and transfers, and more.
 
 ![Review the Audit Log (numbers match the steps above)](/manual-shots/en/resource-detail/s09.webp)
 
@@ -134,7 +142,7 @@ A backup in the Recycle Bin keeps its file on PVE and still counts toward this m
 4. Click **Submit request**. The card shows "Extension request under review" with **Withdraw request**.
 5. When an administrator approves it, the expiry date and the approved time window of your request are both extended at once; no further action is needed.
 
-The button appears only when the machine has an expiry date or a time window, and not for class machines. The extension is refused if the new period overlaps another approved GPU reservation.
+The button appears only when the machine has an expiry date or a time window, and not for class machines. On a machine with GPUs, the extension is refused if someone else's approved GPU request, not started yet, needs one of its GPUs in the added period; the message says from which day. The check looks at every GPU actually attached to the machine on PVE, including ones added later through a GPU change, and runs again when an administrator approves the request.
 
 Teachers get one more option in this dialog, **Change to no expiry**: tick it and there is no date to pick, because the request is to remove the expiry date altogether. It is still reviewed by an administrator; while it is pending the card reads "Requested to change the expiry date from … to no expiry; waiting for an administrator to review." Once approved, the machine no longer has an expiry date and is not stopped for expiring. Students do not have this option.
 
@@ -206,6 +214,53 @@ The tab has its own address (`?tab=screen`), so you can reload it, or open it in
 
 ![Use the machine's screen (numbers match the steps above)](/manual-shots/en/resource-detail/s16.webp)
 
+### Request or change GPUs
+
+Only VMs can have GPUs; a container has no GPU card. You can ask for a GPU on any VM, even one made from a template that does not need a GPU.
+
+1. Open **Specifications**. Under the CPU, memory and disk card, the **GPU** card shows what the machine has now, for example "Current: NVIDIA RTX A4000", or "No GPU at the moment".
+2. Choose a GPU under **Select GPU**. Each entry shows the model, its memory and how many are free ("[available/total available]"). Only GPUs in the machine's own PVE cluster are listed, and those you can't have right now are greyed out, for example when there is no free slot or the machine cannot be moved to the GPU's node. If the machine already has a GPU, **No GPU** asks for it to be removed. When the GPU offers several sizes, also pick a **vGPU Profile**; the smallest one that can be created is chosen for you.
+3. If the GPU is on another node, a note under the list says so: when the change is applied, the machine shuts down, moves to that node and starts again, and the larger the disk, the longer the move takes.
+4. Fill in **Reason for Request** (at least 10 characters) and click **Submit Request**. The notice "Spec change request · In Review" appears with the change, for example "GPU: NVIDIA RTX A4000 → NVIDIA GeForce RTX 4090; move to pve-03", and the whole tab locks until the request is finished or cancelled.
+5. An administrator reviews it on [Request Review](/manual/request-review). When the notice turns to "Approved · Ready to Apply", click **Apply New Specs** and confirm **Shut down and apply**. Save your work inside the machine first.
+6. While the change is being applied the notice reads **Applying** and updates by itself. The machine is shut down if it is running, the GPU it no longer needs is removed, the machine moves to the new node if it has to, the new GPU is attached, and the machine starts again if it was running before.
+
+The machine needs the matching GPU driver to use the GPU. If the driver is not installed, install it inside the machine yourself.
+
+A GPU change is a request of its own: it can't be combined with a CPU, memory, disk or expiry change, and a machine has only one open request at a time. You can ask for one GPU per machine. A machine with two or more GPUs is managed by an administrator: the card only lists them, with "Multiple GPUs are managed by an administrator".
+
+Once approved, the request holds the GPU's slot for you and, when the machine has to move, room for it on the new node. The reservation does not expire: it lasts until you apply the change or the request is cancelled.
+
+The machine is moved only when a GPU change is applied, and only between nodes of the same PVE cluster. It is moved while shut down, together with its disks, so a large disk takes longer; the platform waits for the move for two hours by default (set by `GPU_MIGRATE_TIMEOUT_SECONDS`). A move that takes longer counts as a failed apply, but the move task on PVE is not cancelled: the message says it is still running in PVE and to check again later, and once it finishes the machine may be on the new node. The GPUs taken off for the move stay off in that case; once the move has finished, click **Apply Again**: a machine already on the new node is not moved again, and only the missing GPU is attached. Snapshots and backups are never deleted to make a move possible. A machine that cannot be moved can't get a GPU on another node; the check is made when you choose, again when the request is approved and again when it is applied, and the message gives the reasons:
+
+- The machine has passthrough devices configured outside the platform.
+- It has an open mining incident.
+- A deletion, reset, backup or restore is in progress.
+- Its backups are stored locally on the node and would no longer be readable after the move.
+- It has backups, and the new node has no storage with the same name for its disks, so those backups could no longer be restored after the move.
+- The new node does not have enough CPU or memory for the machine, or has no storage with enough room for its disks.
+- PVE does not allow the move; PVE's own reason is shown.
+
+When the settings of some machines on a node cannot be read at the moment, the platform cannot tell how many GPUs that node still has free, so for now it counts the node as having no free slots: any GPU change that leaves the machine with a GPU on that node, including removing one of several, is refused with a message saying so, and you can try again later. Removing all GPUs is not affected.
+
+While a GPU change is being applied, these actions on the machine are refused with "A GPU change is being applied; please wait for it to finish": start, shut down, reboot and the other power actions, reset, backup and restore, deleting the machine, creating, deleting or restoring snapshots, resetting the login password or SSH keys, changing the boot order or mounting an ISO, transferring ownership, converting it to a template, an administrator's direct spec change, and cancelling the request. A machine with a recurring usage window is not started by its schedule during that time.
+
+If the apply fails before the machine has moved, or the move itself fails, the platform tries to attach the original GPU again; a move that took too long is the exception, as described above. If it fails after the machine has already moved, the machine stays on the new node and the original GPU is not attached again, so the machine may have no GPU for now; **Apply Again** then only attaches what is missing. Either way, the platform tries to start a machine that was running again; if starting it fails, the error says so and asks you to start it yourself; a machine that is in the Recycle Bin by then is not started. The notice shows the error and **Apply Again**, so you can try again. If an earlier attempt was cut off, **Apply Again** may be refused for a while; the message says after how many minutes to try.
+
+No one, administrators included, can change the GPUs of these machines; the card shows the reason instead of the form:
+
+- Class and quick practice machines: "This machine's GPUs cannot be changed individually".
+- The source machine of a template, including a machine that is being converted to a template: "The source machine of a template cannot have its GPUs changed".
+- A machine that exists only on PVE and is not registered on the platform: "This machine is not registered on the platform, so its GPUs cannot be changed".
+
+A machine in the [Recycle Bin](/manual/recycle-bin) cannot have its GPUs changed either. If the machine still ends up in the Recycle Bin before a change finishes, the change is completed but the machine is not started again. When the platform has no GPU to offer and the machine has none, the card has no form and only says "No GPUs are available right now" under "No GPU at the moment".
+
+A reset, a snapshot restore or a backup restore keeps the GPUs as they were after the latest GPU change; see the sections above for the warning you get when that is not possible.
+
+Administrators change GPUs directly on this card. Each GPU the machine has gets its own row with **Remove**, and **Add GPU** under the list attaches the GPU chosen in **Select GPU**. There is no reason to write and no review, and a machine can have several GPUs, up to 16. When the new GPU is on another node, every GPU the machine keeps needs a free slot on that node too. Both buttons ask for confirmation first ("If the machine is running, it shuts down first and starts again after the change.", plus the node when the machine has to move), and the change starts at once. If the GPUs on the card are out of date, for example because they were changed in another tab, the change is refused with "The GPUs attached to this machine have just changed. Check the list and try again." and the card loads the current GPUs again; check them and try again. The owner sees it on this tab, on [My Requests](/manual/my-requests) marked **Direct admin change**, and in [Background Jobs](/manual/jobs). If it fails, the owner or an administrator can click **Apply Again**; only an administrator can cancel it.
+
+![Request or change GPUs (numbers match the steps above)](/manual-shots/en/resource-detail/s17.webp)
+
 ## Fields and options
 
 | Field | Meaning | Notes |
@@ -214,6 +269,9 @@ The tab has its own address (`?tab=screen`), so you can reload it, or open it in
 | Specifications: **Memory** | RAM in GB | 0.5–64 GB in 0.5 GB steps |
 | Specifications: **Disk** | Disk size in GB | Can only grow, up to 1000 GB |
 | Specifications: **Reason for Request** | Why you need the change | At least 10 characters |
+| GPU: **Select GPU** | The GPU you ask for | VMs only; only GPUs in the machine's PVE cluster. **No GPU** asks to remove the current one |
+| GPU: **vGPU Profile** | The size of a vGPU | Only for GPUs that offer several sizes; the smallest that can be created is preselected |
+| GPU: **Reason for Request** | Why you need the GPU | At least 10 characters; administrators have no reason field |
 | Snapshot **Name** | Snapshot identifier | Required, up to 40 characters; `skylab-init` and names starting with `mining-` are reserved |
 | Snapshot **Description** | Free text | Up to 255 characters |
 | Backup **Description** | Free text | Up to 120 characters |
@@ -226,7 +284,7 @@ The tab has its own address (`?tab=screen`), so you can reload it, or open it in
 
 - Your requested spec changes must fit in your remaining quota: each slider's maximum is your current value plus what is left. When the quota is used up you can only keep or lower the value. Administrators have no quota.
 - A machine can have only one open spec change or extension request at a time.
-- Class and quick practice machines are built from an environment version; their specs cannot be changed individually.
+- Class and quick practice machines are built from an environment version; their specs and GPUs cannot be changed individually.
 - The number of snapshots you can keep is limited by the administrator; `skylab-init` and evidence snapshots do not count. Backups have their own limit.
 - If a snapshot or backup action fails because the storage no longer supports it, the page checks again and may hide the tab.
 - A personal machine whose approved time window has ended is shut down and cannot be started, but it is not deleted; extend it from **Lifecycle** or submit a new request. A machine past its expiry date is stopped, then queued for deletion after a grace period.

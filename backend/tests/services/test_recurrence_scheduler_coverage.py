@@ -536,6 +536,9 @@ def test_filter_due_for_boot(monkeypatch) -> None:
 @pytest.mark.parametrize("in_window", [False, True])
 def test_boot_one_qemu_sets_auto_stop(monkeypatch, in_window: bool) -> None:
     _use_session(monkeypatch, _FakeSession())
+    monkeypatch.setattr(
+        rs.proxmox_service, "find_resource", lambda vmid: {"vmid": vmid, "node": "pve1"}
+    )
     monkeypatch.setattr(rs.proxmox_service, "control", lambda *a: None)
     stops: list[dict] = []
     monkeypatch.setattr(

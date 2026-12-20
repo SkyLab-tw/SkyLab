@@ -436,7 +436,7 @@ def test_scan_usage_map_no_resources(monkeypatch) -> None:
         raise RuntimeError("down")
 
     monkeypatch.setattr(gpu_service, "list_cluster_vm_resources", boom)
-    assert gpu_service._scan_usage_map() == {}
+    assert gpu_service._scan_usage_map() == gpu_service.UsageScan({})
 
 
 def test_scan_usage_map_no_qemu_targets(monkeypatch) -> None:
@@ -450,10 +450,12 @@ def test_scan_usage_map_no_qemu_targets(monkeypatch) -> None:
             {"type": "qemu", "vmid": None, "node": "pve1"},
         ],
     )
-    assert gpu_service._scan_usage_map() == {}
+    assert gpu_service._scan_usage_map() == gpu_service.UsageScan(
+        {}, frozenset(), frozenset({"a"})
+    )
 
 
-def test_scan_usage_map_collects_hostpci(monkeypatch) -> None:
+def test_scan_usage_map_collects_hostpci(monkeypatch, caplog) -> None:
     monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients("a"))
     monkeypatch.setattr(
         gpu_service,
@@ -483,15 +485,269 @@ def test_scan_usage_map_collects_hostpci(monkeypatch) -> None:
         }
 
     monkeypatch.setattr(gpu_service, "get_qemu_config_via", config)
-    usage = gpu_service._scan_usage_map()
+    with caplog.at_level("ERROR", logger=gpu_service.__name__):
+        scan = gpu_service._scan_usage_map()
+    usage = scan.usage
     assert set(usage) == {"gpu0", "gpu1"}
     assert usage["gpu0"][0].mdev_type == "nvidia-1436"
     assert usage["gpu0"][0].vm_name == "vm100"
     assert usage["gpu1"][0].mdev_type == ""
+    # 101 讀不到：它的節點記下來，整次掃描只記一則 ERROR（含 VMID 與節點）
+    assert scan.unreadable_nodes == frozenset({"pve1"})
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert "101@pve1" in errors[0]
 
     # _build_usage_map 走快取並回傳複本
-    monkeypatch.setattr(gpu_service, "_scan_usage_map", lambda: usage)
+    monkeypatch.setattr(gpu_service, "_scan_usage_map", lambda: scan)
     first = gpu_service._build_usage_map()
     first["gpu0"][0].allocated_vram_mb = 999
     second = gpu_service._build_usage_map()
     assert second["gpu0"][0].allocated_vram_mb == 0
+    # 讀不到的節點和用量在同一份快取；唯一的連線 a 有列出機器，不另外加節點
+    monkeypatch.setattr(gpu_service, "list_connection_keys", lambda: ["a"])
+    assert gpu_service.usage_unreadable_nodes() == frozenset({"pve1"})
+    assert gpu_service.usage_scan().unreadable_nodes == frozenset({"pve1"})
+
+
+def test_scan_usage_map_one_error_for_many_unreadable_vms(
+    monkeypatch, caplog
+) -> None:
+    monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients("a"))
+    monkeypatch.setattr(
+        gpu_service,
+        "list_cluster_vm_resources",
+        lambda proxmox: [
+            {"type": "qemu", "vmid": 200, "node": "pve1"},
+            {"type": "qemu", "vmid": 201, "node": "pve2"},
+            {"type": "qemu", "vmid": 202, "node": "pve3"},
+        ],
+    )
+
+    def config(proxmox, node, vmid):
+        if vmid == 202:
+            return {"hostpci0": "mapping=gpu0"}
+        raise RuntimeError("596 timeout")
+
+    monkeypatch.setattr(gpu_service, "get_qemu_config_via", config)
+    with caplog.at_level("ERROR", logger=gpu_service.__name__):
+        scan = gpu_service._scan_usage_map()
+
+    assert scan.unreadable_nodes == frozenset({"pve1", "pve2"})
+    assert [item.vmid for item in scan.usage["gpu0"]] == [202]
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert "200@pve1" in errors[0] and "201@pve2" in errors[0]
+
+
+def test_whole_scan_failure_strict_raises_but_placement_view_stays_empty(
+    monkeypatch,
+) -> None:
+    """整次掃描失敗：顯卡調整用的嚴格版往上拋；既有的非嚴格呼叫端照舊回空的。"""
+
+    def broken():
+        raise RuntimeError("database down")
+
+    monkeypatch.setattr(gpu_service, "iter_connection_clients", broken)
+    with pytest.raises(RuntimeError):
+        gpu_service.usage_scan()
+    with pytest.raises(RuntimeError):
+        gpu_service.usage_unreadable_nodes()
+    assert gpu_service.get_gpu_used_slots_by_node("gpu0") == {}
+
+
+# ---------------------------------------------------------------------------
+# 列不出機器的連線、離線節點
+# ---------------------------------------------------------------------------
+
+_CONNECTION_NODES = {"a": {"pve1", "pve2"}, "b": {"pve3", "pve4"}}
+
+
+def _two_connections(
+    monkeypatch,
+    *,
+    reachable=("a", "b"),
+    failing=(),
+    nodes=None,
+) -> list[tuple[str, int]]:
+    """連線 a（pve1、pve2）與 b（pve3、pve4）；a 的 VM 100 在 pve1 掛 gpu0，
+    b 的 VM 200 在 pve3 掛 gpu1。``reachable`` 是 ``iter_connection_clients``
+    交得出 client 的連線，``failing`` 是列機器清單會失敗的連線。回傳讀過的設定。"""
+    known = _CONNECTION_NODES if nodes is None else nodes
+    monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients(*reachable))
+    monkeypatch.setattr(gpu_service, "list_connection_keys", lambda: ["a", "b"])
+    monkeypatch.setattr(
+        gpu_service, "get_nodes_for_connection", lambda key: set(known.get(key, ()))
+    )
+    machines = {
+        "client-a": [
+            {"type": "qemu", "vmid": 100, "node": "pve1", "status": "running"}
+        ],
+        "client-b": [
+            {"type": "qemu", "vmid": 200, "node": "pve3", "status": "running"}
+        ],
+    }
+
+    def list_vms(proxmox):
+        if proxmox.removeprefix("client-") in failing:
+            raise RuntimeError("596 connection timed out")
+        return machines[proxmox]
+
+    read: list[tuple[str, int]] = []
+
+    def config(proxmox, node, vmid):
+        read.append((node, vmid))
+        return {"hostpci0": "mapping=gpu0" if vmid == 100 else "mapping=gpu1"}
+
+    monkeypatch.setattr(gpu_service, "list_cluster_vm_resources", list_vms)
+    monkeypatch.setattr(gpu_service, "get_qemu_config_via", config)
+    return read
+
+
+@pytest.mark.parametrize(
+    ("reachable", "failing"),
+    [(("a", "b"), ("b",)), (("a",), ())],
+    ids=["listing-failed", "skipped-as-unreachable"],
+)
+def test_strict_scan_counts_every_node_of_a_connection_that_listed_nothing(
+    monkeypatch, reachable, failing
+) -> None:
+    """連線 b 列不出機器（列清單失敗，或連不上被 ``iter_connection_clients``
+    略過）：嚴格版把 b 的每個節點都算成讀不到，a 照常。"""
+    _two_connections(monkeypatch, reachable=reachable, failing=failing)
+
+    scan = gpu_service.usage_scan()
+
+    assert scan.unreadable_nodes == frozenset({"pve3", "pve4"})
+    assert gpu_service.usage_unreadable_nodes() == frozenset({"pve3", "pve4"})
+    assert [item.vmid for item in scan.usage["gpu0"]] == [100]
+    assert "gpu1" not in scan.usage
+
+
+def test_strict_scan_raises_when_nodes_of_unlisted_connection_are_unknown(
+    monkeypatch,
+) -> None:
+    """列不出機器的連線連節點名稱也拿不到：拋錯，不當成那裡沒人在用。"""
+    _two_connections(monkeypatch, failing=("b",), nodes={"a": {"pve1", "pve2"}})
+
+    with pytest.raises(ProxmoxError, match="b"):
+        gpu_service.usage_scan()
+    with pytest.raises(ProxmoxError):
+        gpu_service.usage_unreadable_nodes()
+
+
+def test_strict_scan_all_connections_listed_has_no_extra_nodes(monkeypatch) -> None:
+    _two_connections(monkeypatch)
+
+    assert gpu_service.usage_unreadable_nodes() == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("reachable", "failing"),
+    [(("a", "b"), ("b",)), (("a",), ())],
+    ids=["listing-failed", "skipped-as-unreachable"],
+)
+def test_lenient_callers_unchanged_when_a_connection_lists_nothing(
+    monkeypatch, reachable, failing
+) -> None:
+    """新機建置、GPU 管理頁、月曆讀的非嚴格版照舊：只少了 b 的機器，不查連線
+    清單與節點名稱、不拋錯。"""
+    _two_connections(monkeypatch, reachable=reachable, failing=failing)
+
+    def forbidden(*_args):
+        raise AssertionError("lenient callers must not look up connection nodes")
+
+    monkeypatch.setattr(gpu_service, "list_connection_keys", forbidden)
+    monkeypatch.setattr(gpu_service, "get_nodes_for_connection", forbidden)
+
+    usage = gpu_service._build_usage_map()
+    assert set(usage) == {"gpu0"}
+    assert [(item.vmid, item.node) for item in usage["gpu0"]] == [(100, "pve1")]
+    assert gpu_service.get_gpu_used_slots_by_node("gpu0") == {"pve1": 1}
+    assert gpu_service.get_gpu_used_slots_by_node("gpu1") == {}
+    assert gpu_service.mappings_by_vmid() == {100: ["gpu0"]}
+
+
+def _unknown_status_scan(monkeypatch, config) -> None:
+    """VM 100 在 pve1 執行中；300、301 在 pve2，``/cluster/resources`` 說狀態 unknown
+    （節點離線，或只是節點的狀態回報卡住、設定其實讀得到）。"""
+    monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients("a"))
+    monkeypatch.setattr(
+        gpu_service,
+        "list_cluster_vm_resources",
+        lambda proxmox: [
+            {"type": "qemu", "vmid": 100, "node": "pve1", "status": "running"},
+            {"type": "qemu", "vmid": 300, "node": "pve2", "status": "unknown"},
+            {"type": "qemu", "vmid": 301, "node": "pve2", "status": "unknown"},
+        ],
+    )
+    monkeypatch.setattr(gpu_service, "get_qemu_config_via", config)
+
+
+def _logged(caplog, level: str) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelname == level]
+
+
+def test_scan_reads_config_of_unknown_status_vms(monkeypatch, caplog) -> None:
+    """狀態 unknown 的 VM 照樣讀設定：讀得到就計入用量，節點不算讀不到，也不記
+    日誌（非嚴格呼叫端的用量和以前一樣）。"""
+    read: list[int] = []
+
+    def config(proxmox, node, vmid):
+        read.append(vmid)
+        return {"hostpci0": "mapping=gpu0"}
+
+    _unknown_status_scan(monkeypatch, config)
+    with caplog.at_level("WARNING", logger=gpu_service.__name__):
+        scan = gpu_service._scan_usage_map()
+
+    assert sorted(read) == [100, 300, 301]
+    assert sorted(item.vmid for item in scan.usage["gpu0"]) == [100, 300, 301]
+    assert scan.unreadable_nodes == frozenset()
+    assert _logged(caplog, "WARNING") == []
+    assert _logged(caplog, "ERROR") == []
+
+
+def test_scan_unknown_status_read_failure_warns_without_error(
+    monkeypatch, caplog
+) -> None:
+    """狀態 unknown 又讀不到設定（多半是節點離線）：節點算讀不到，整次掃描合併
+    成一則 WARNING，沒有 ERROR。"""
+
+    def config(proxmox, node, vmid):
+        if vmid == 100:
+            return {"hostpci0": "mapping=gpu0"}
+        raise RuntimeError("595 no route to host")
+
+    _unknown_status_scan(monkeypatch, config)
+    with caplog.at_level("WARNING", logger=gpu_service.__name__):
+        scan = gpu_service._scan_usage_map()
+
+    assert scan.unreadable_nodes == frozenset({"pve2"})
+    assert [item.vmid for item in scan.usage["gpu0"]] == [100]
+    warnings = _logged(caplog, "WARNING")
+    assert len(warnings) == 1
+    assert "300@pve2" in warnings[0] and "301@pve2" in warnings[0]
+    assert _logged(caplog, "ERROR") == []
+
+
+def test_scan_read_failures_log_warning_and_error_by_status(
+    monkeypatch, caplog
+) -> None:
+    """同一次掃描裡兩種都有：狀態 unknown 的合併一則 WARNING，其他狀態的合併一則
+    ERROR。"""
+
+    def config(proxmox, node, vmid):
+        raise RuntimeError("500 config read failed")
+
+    _unknown_status_scan(monkeypatch, config)
+    with caplog.at_level("WARNING", logger=gpu_service.__name__):
+        scan = gpu_service._scan_usage_map()
+
+    assert scan.unreadable_nodes == frozenset({"pve1", "pve2"})
+    errors = _logged(caplog, "ERROR")
+    warnings = _logged(caplog, "WARNING")
+    assert len(errors) == 1 and "100@pve1" in errors[0]
+    assert "300@pve2" not in errors[0]
+    assert len(warnings) == 1 and "300@pve2" in warnings[0]
+    assert "100@pve1" not in warnings[0]

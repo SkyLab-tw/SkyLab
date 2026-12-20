@@ -37,6 +37,7 @@ from app.models import (
     QuickPracticeSessionMachine,
     Resource,
     User,
+    VMTemplate,
 )
 from app.repositories import proxmox_connection as proxmox_connection_repo
 from app.repositories import resource as resource_repo
@@ -45,6 +46,7 @@ from app.schemas.deletion_request import DeletionRequestCreated
 from app.services.proxmox import proxmox_service
 from app.services.resource import machine_trash, resource_service
 from app.services.resource.access import require_resource_management
+from app.services.vm import gpu_change_guard
 
 logger = logging.getLogger(__name__)
 
@@ -176,18 +178,30 @@ def _ensure_deletable_on_its_own(session: Session, resource: Resource) -> None:
         raise ConflictError(t("resource.delete_practice_machine"))
 
 
+def updating_template_of_temp_vm(
+    session: Session, resource: Resource
+) -> VMTemplate | None:
+    """``resource`` 是範本更新循環進行中的暫存母機時，回傳正在更新的那個範本。
+
+    條件：資源列登記成 ``UPDATE_TEMP_ENVIRONMENT_TYPE``，而且有範本在 ``updating``、
+    ``source_vmid`` 指向這台。刪除的防護與顯卡調整（``gpu_change_planner``，把它
+    當成範本的母機）共用這個判斷，兩邊不要各寫一份。
+    """
+    from app.services.template.template_service import UPDATE_TEMP_ENVIRONMENT_TYPE
+
+    if getattr(resource, "environment_type", None) != UPDATE_TEMP_ENVIRONMENT_TYPE:
+        return None
+    return template_repo.get_updating_template_by_source_vmid(
+        session=session, source_vmid=resource.vmid
+    )
+
+
 def _ensure_not_template_update_temp_vm(session: Session, resource: Resource) -> None:
     """範本更新循環進行中的暫存母機不能從資源頁刪，要從範本頁取消更新。
 
     直接刪掉的話，範本會一直卡在 updating，直到使用者自己去按取消。
     """
-    from app.services.template.template_service import UPDATE_TEMP_ENVIRONMENT_TYPE
-
-    if getattr(resource, "environment_type", None) != UPDATE_TEMP_ENVIRONMENT_TYPE:
-        return
-    template = template_repo.get_updating_template_by_source_vmid(
-        session=session, source_vmid=resource.vmid
-    )
+    template = updating_template_of_temp_vm(session, resource)
     if template is not None:
         raise ConflictError(
             t("resource.delete_template_update_temp", name=template.name)
@@ -238,6 +252,10 @@ def request_deletion(
                 user.email, vmid,
             )
             raise
+
+    # 顯卡調整套用中（關機、搬移最長兩小時、掛卡）不能移進回收桶或排進刪除；
+    # 權限檢查之後、讀 PVE 之前擋下
+    gpu_change_guard.ensure_not_applying(session, vmid)
 
     if db_resource is not None:
         _ensure_deletable_on_its_own(session, db_resource)

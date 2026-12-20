@@ -58,7 +58,9 @@ from .resource_quota import ResourceQuota
 from .resource_share import ResourceShare
 from .reverse_proxy_rule import ReverseProxyRule
 from .spec_change_request import (
+    SpecChangeGpuSide,
     SpecChangeRequest,
+    SpecChangeRequestGpu,
     SpecChangeRequestStatus,
     SpecChangeType,
 )
@@ -195,7 +197,9 @@ __all__ = [
     "PushSubscription",
     "WebPushConfig",
     # Spec Change Request
+    "SpecChangeGpuSide",
     "SpecChangeRequest",
+    "SpecChangeRequestGpu",
     "SpecChangeRequestStatus",
     "SpecChangeType",
     # Proxmox Config

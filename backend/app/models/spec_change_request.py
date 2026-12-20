@@ -29,6 +29,14 @@ class SpecChangeType(str, enum.Enum):
     disk = "disk"
     combined = "combined"  # 同時調整多項
     expiry = "expiry"  # 延長到期日或改成無期限：核准即生效，不需要申請人再套用
+    gpu = "gpu"  # 換掉機器掛的顯卡（清單在 spec_change_request_gpus）
+
+
+class SpecChangeGpuSide(str, enum.Enum):
+    """顯卡清單屬於申請單的哪一側"""
+
+    current = "current"  # 調整前掛的（快照）
+    requested = "requested"  # 調整後要掛的
 
 
 class SpecChangeRequest(SQLModel, table=True):
@@ -130,6 +138,19 @@ class SpecChangeRequest(SQLModel, table=True):
         default=None, description="最近一次套用失敗的原因（成功後清空）"
     )
 
+    # 顯卡調整（change_type=gpu）：機器要先搬到哪個節點才放得下；None＝不搬
+    target_node: str | None = Field(
+        default=None,
+        sa_column=Column(sa.String(255), nullable=True),
+        description="顯卡調整要搬去的節點",
+    )
+    # 管理員直接調整：建單時就是已核准，不經申請人送出與審核
+    direct: bool = Field(
+        default=False,
+        sa_column=Column(sa.Boolean, nullable=False, server_default=sa.false()),
+        description="管理員直接調整",
+    )
+
     created_at: datetime = Field(
         sa_column=Column(DateTime(timezone=True), nullable=False),
         description="申請時間",
@@ -143,10 +164,64 @@ class SpecChangeRequest(SQLModel, table=True):
     reviewer: Optional["User"] = Relationship(
         sa_relationship_kwargs={"foreign_keys": "[SpecChangeRequest.reviewer_id]"}
     )
+    # 顯卡調整的清單（兩側都在這裡，用 side 分）；讀取一律經
+    # repositories.spec_change_request.gpu_rows
+    gpus: list["SpecChangeRequestGpu"] = Relationship(
+        sa_relationship_kwargs={
+            "cascade": "all, delete-orphan",
+            "order_by": "SpecChangeRequestGpu.position",
+        }
+    )
+
+
+class SpecChangeRequestGpu(SQLModel, table=True):
+    """顯卡調整申請的顯卡清單（一列一張卡，position 決定順序）。
+
+    ``current`` 是調整前掛的（核准與開始套用時用 PVE 現況重寫），``requested``
+    是申請人要的；一台機器最多 16 張（hostpci0..15）。
+    """
+
+    __tablename__ = "spec_change_request_gpus"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "side IN ('current', 'requested')",
+            name="ck_spec_change_request_gpus_side",
+        ),
+        sa.CheckConstraint(
+            "position >= 0", name="ck_spec_change_request_gpus_position"
+        ),
+        sa.UniqueConstraint(
+            "request_id", "side", "position", name="uq_spec_change_request_gpus_slot"
+        ),
+    )
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    request_id: uuid.UUID = Field(
+        sa_column=Column(
+            sa.Uuid,
+            sa.ForeignKey("spec_change_requests.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
+    # 值是 SpecChangeGpuSide；資料庫用字串＋CHECK，不另建 PG enum
+    side: str = Field(sa_column=Column(sa.String(16), nullable=False))
+    position: int = Field(sa_column=Column(sa.Integer, nullable=False))
+    mapping_id: str = Field(
+        sa_column=Column(sa.String(128), nullable=False),
+        description="PVE PCI resource mapping 名稱",
+    )
+    mdev_profile: str | None = Field(
+        default=None,
+        sa_column=Column(sa.String(64), nullable=True),
+        description="vGPU 的 mdev type；passthrough 為空",
+    )
 
 
 __all__ = [
+    "SpecChangeGpuSide",
     "SpecChangeRequestStatus",
     "SpecChangeType",
     "SpecChangeRequest",
+    "SpecChangeRequestGpu",
 ]

@@ -51,6 +51,10 @@ dev = [
 asyncio_mode = "auto"
 markers = [
     "performance: 併發壓力測試（層1 需測試 DB；層2 無外部依賴）",
+    "real_gpu_reservations: 不換掉 gpu_assignment_service.reserved_total（測試自己準備顯卡調整的預留）",
+    "real_gpu_change_guard: 不換掉 gpu_change_guard.is_applying（測試自己準備套用中的顯卡調整）",
+    "real_gpu_restore: 不換掉 gpu_change_runner.restore_intended_gpus（測試自己準備已套用的顯卡調整與 PVE 替身）",
+    "real_gpu_attachments: 不換掉 gpu_assignment_service.attached_mapping_ids（測試自己準備 PVE 替身）",
 ]
 
 [build-system]

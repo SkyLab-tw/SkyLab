@@ -338,6 +338,10 @@ class SnapshotResponse(BaseModel):
         default=None,
         description="刪除備份時：這份備份在資源回收桶的項目 id（前端「復原」用）",
     )
+    warning: str | None = Field(
+        default=None,
+        description="快照回滾成功、但顯卡沒有恢復成最近一次已套用的顯卡調整時的說明",
+    )
 
 
 class SnapshotCapability(BaseModel):

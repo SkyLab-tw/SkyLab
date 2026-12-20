@@ -24,6 +24,8 @@ from app.models import (
     VMRequestStatus,
 )
 from app.services import quick_practice
+from app.services.proxmox import gpu_assignment_service as gas
+from app.services.proxmox.gpu_assignment_service import PendingGpuChange
 from app.services.teaching import class_capacity_service
 from app.services.vm import pending_capacity, placement_service, placement_support
 from app.services.vm.pending_capacity import PendingMachine
@@ -66,10 +68,13 @@ def _request(**overrides) -> VMRequest:
     return VMRequest(**defaults)
 
 
-def _capacity(name: str, *, cores: float = 16.0, memory_gb: int = 32) -> NodeCapacity:
+def _capacity(
+    name: str, *, cores: float = 16.0, memory_gb: int = 32, gpus: int = 0
+) -> NodeCapacity:
     return NodeCapacity(
         node=name,
         status="online",
+        gpu_count=gpus,
         running_resources=0,
         guest_soft_limit=100,
         total_cpu_cores=cores,
@@ -203,6 +208,141 @@ def test_subtract_from_capacities_clamps_and_clears_candidate():
 def test_lock_allocation_is_a_noop_without_postgres(session):
     pending_capacity.lock_allocation(session)
     pending_capacity.lock_allocation(session)
+
+
+# ------------------------------------------------ approved GPU changes
+
+
+def _gpu_change(**overrides) -> PendingGpuChange:
+    """預設是一張要把 150（4 核、8 GB、32 GB）從 pve-a 搬到 pve-b、掛一張 gpu0
+    的顯卡調整。"""
+    values = dict(
+        request_id=uuid.uuid4(),
+        vmid=150,
+        node="pve-b",
+        source_node="pve-a",
+        moving=True,
+        slots={"gpu0": 1},
+        cpu_cores=4.0,
+        memory_bytes=8192 * MIB,
+        disk_gb=32,
+    )
+    values.update(overrides)
+    return PendingGpuChange(**values)
+
+
+@pytest.fixture
+def gpu_changes(monkeypatch):
+    """換掉 pending_gpu_changes；回傳的 dict 記下呼叫時帶的排除參數。
+
+    共用帳本不可逐台讀 PVE 設定：``machine_footprint`` 一被呼叫就讓測試失敗。
+    """
+    state = {"changes": [], "excluded": []}
+
+    def pending_gpu_changes(_session, *, exclude_request_id=None):
+        state["excluded"].append(exclude_request_id)
+        return list(state["changes"])
+
+    def machine_footprint(node, vmid, *, session):
+        raise AssertionError(f"ledger read the config of {vmid} on {node}")
+
+    monkeypatch.setattr(gas, "pending_gpu_changes", pending_gpu_changes)
+    monkeypatch.setattr(gas, "machine_footprint", machine_footprint)
+    return state
+
+
+def test_approved_gpu_change_reserves_whole_machine_on_target(session, gpu_changes):
+    gpu_changes["changes"] = [_gpu_change()]
+    excluded = uuid.uuid4()
+
+    machines = pending_capacity.approved_gpu_change_machines(
+        session, exclude_request_id=excluded
+    )
+
+    assert machines == [
+        PendingMachine(
+            node="pve-b",
+            cpu_cores=4.0,
+            memory_bytes=8192 * MIB,
+            disk_gb=32,
+            resource_type="vm",
+            gpu_slots=1,
+        )
+    ]
+    assert gpu_changes["excluded"] == [excluded]
+
+
+def test_approved_gpu_change_staying_reserves_only_slot(session, gpu_changes):
+    # 留在原節點：申請帶的整台大小不算，機器本身已在 PVE 的已分配量裡
+    gpu_changes["changes"] = [
+        _gpu_change(node="pve-a", moving=False, slots={"gpu0": 1})
+    ]
+
+    [machine] = pending_capacity.approved_gpu_change_machines(session)
+
+    assert machine.cpu_cores == 0.0
+    assert machine.memory_bytes == 0
+    assert machine.disk_gb == 0
+    assert machine.gpu_slots == 1
+    assert machine.node == "pve-a"
+
+
+def test_approved_gpu_change_ledger_does_not_read_machine_footprint(
+    session, gpu_changes
+):
+    """來源節點離線、設定讀不到時，帳本照樣算得出來（不逐台讀 PVE 設定）。"""
+    gpu_changes["changes"] = [
+        _gpu_change(),
+        _gpu_change(vmid=151, cpu_cores=0.0, memory_bytes=0, disk_gb=0),
+    ]
+
+    machines = pending_capacity.approved_gpu_change_machines(session)
+
+    assert [(m.node, m.cpu_cores, m.gpu_slots) for m in machines] == [
+        ("pve-b", 4.0, 1),
+        ("pve-b", 0.0, 1),
+    ]
+
+
+def test_subtract_from_capacities_takes_gpu_slots():
+    capacities = [_capacity("pve1", gpus=2)]
+    assert capacities[0].allocatable_gpu_slots == 2
+
+    pending_capacity.subtract_from_capacities(
+        capacities,
+        [
+            PendingMachine("pve1", 0.0, 0, 0, "vm", gpu_slots=1),
+            # 沒帶顯卡名額的既有寫法不動 GPU
+            PendingMachine("pve1", 1.0, GIB, 0, "vm"),
+        ],
+    )
+    assert capacities[0].allocatable_gpu_slots == 1
+    assert capacities[0].allocatable_cpu_cores == 15.0
+    assert capacities[0].candidate is True
+
+    pending_capacity.subtract_from_capacities(
+        capacities, [PendingMachine("pve1", 0.0, 0, 0, "vm", gpu_slots=5)]
+    )
+    assert capacities[0].allocatable_gpu_slots == 0
+
+
+def test_request_external_load_includes_gpu_changes(session, gpu_changes):
+    gpu_changes["changes"] = [_gpu_change()]
+
+    load = pending_capacity.request_external_load(session, active_at=NOW)
+
+    assert (
+        PendingMachine(
+            node="pve-b",
+            cpu_cores=4.0,
+            memory_bytes=8192 * MIB,
+            disk_gb=32,
+            resource_type="vm",
+            gpu_slots=1,
+        )
+        in load
+    )
+    assert gpu_changes["excluded"] == [None]
 
 
 # ------------------------------------------------- class capacity precheck

@@ -16,6 +16,8 @@ import {
   useQueryErrorEffect,
   useRefreshResourceDetail,
   useResourceDetailCacheUpdater,
+  useResourceGpuOptionsQuery,
+  useResourceGpusQuery,
   useResourceQuery,
   useResourceStatsQuery,
   useSharesQuery,
@@ -34,6 +36,8 @@ const mocks = vi.hoisted(() => ({
   listShares: vi.fn(),
   getSnapshotCapability: vi.fn(),
   getSpecs: vi.fn(),
+  getGpus: vi.fn(),
+  getGpuOptions: vi.fn(),
 }));
 vi.mock("../services/resources", () => ({ ResourcesService: mocks }));
 
@@ -81,6 +85,91 @@ describe("resourceDetailKeys", () => {
     }
     expect(resourceDetailKeys.stats(101, "day")).toEqual(["resourceDetail", "101", "stats", "day"]);
     expect(Object.isFrozen(resourceDetailKeys)).toBe(true);
+  });
+
+  test("GPU keys: the options key without a mode is the prefix of every mode", () => {
+    expect(resourceDetailKeys.gpus(150)).toEqual(["resourceDetail", "150", "gpus"]);
+    expect(resourceDetailKeys.gpuOptions(150, "add")).toEqual(["resourceDetail", "150", "gpuOptions", "add"]);
+    expect(resourceDetailKeys.gpuOptions("150", "replace")).toEqual(["resourceDetail", "150", "gpuOptions", "replace"]);
+    const prefix = resourceDetailKeys.gpuOptions(150);
+    expect(prefix).toEqual(["resourceDetail", "150", "gpuOptions"]);
+    for (const mode of ["add", "replace"]) {
+      expect(resourceDetailKeys.gpuOptions(150, mode).slice(0, prefix.length)).toEqual(prefix);
+    }
+  });
+});
+
+describe("GPU reads", () => {
+  test("useResourceGpusQuery loads the attached GPUs and skips without a vmid", async () => {
+    const body = { data: [], node: "pve-a", adjustable: true, locked_reason: null };
+    mocks.getGpus.mockResolvedValue(body);
+    function Probe({ vmid }) {
+      const q = useResourceGpusQuery(vmid);
+      seen = { data: q.data };
+      return null;
+    }
+    await render(<Probe vmid={null} />);
+    expect(mocks.getGpus).not.toHaveBeenCalled();
+
+    await render(<Probe vmid={150} />);
+    expect(mocks.getGpus).toHaveBeenCalledWith(150);
+    expect(seen.data).toEqual(body);
+    expect(client.getQueryData(resourceDetailKeys.gpus(150))).toEqual(body);
+  });
+
+  test("useResourceGpuOptionsQuery passes the mode to the service and keys the cache by a concrete mode", async () => {
+    mocks.getGpuOptions.mockImplementation((_vmid, { mode }) => Promise.resolve({ data: [{ mode }], current_node: "pve-a" }));
+    function Probe() {
+      const add = useResourceGpuOptionsQuery(150, "add");
+      const fallback = useResourceGpuOptionsQuery(150, undefined);
+      seen = { add: add.data, fallback: fallback.data };
+      return null;
+    }
+    await render(<Probe />);
+
+    expect(mocks.getGpuOptions).toHaveBeenCalledWith(150, { mode: "add" });
+    /* 沒給模式時用後端的預設 replace，查詢本身不用三格的前綴 key */
+    expect(mocks.getGpuOptions).toHaveBeenCalledWith(150, { mode: "replace" });
+    expect(seen.add).toEqual({ data: [{ mode: "add" }], current_node: "pve-a" });
+    expect(client.getQueryData(resourceDetailKeys.gpuOptions(150, "replace"))).toEqual({ data: [{ mode: "replace" }], current_node: "pve-a" });
+    expect(client.getQueryData(resourceDetailKeys.gpuOptions(150))).toBeUndefined();
+  });
+
+  test("invalidating the options prefix refetches every mode", async () => {
+    mocks.getGpuOptions.mockResolvedValue({ data: [], current_node: "pve-a" });
+    function Probe() {
+      useResourceGpuOptionsQuery(150, "add");
+      useResourceGpuOptionsQuery(150, "replace");
+      return null;
+    }
+    await render(<Probe />);
+    expect(mocks.getGpuOptions).toHaveBeenCalledTimes(2);
+
+    await act(async () => { await client.invalidateQueries({ queryKey: resourceDetailKeys.gpuOptions(150) }); });
+    await flush();
+
+    expect(mocks.getGpuOptions.mock.calls.map(([, options]) => options.mode).sort()).toEqual(["add", "add", "replace", "replace"]);
+  });
+
+  test("GPU reads do not refetch when the window regains focus", async () => {
+    mocks.getGpus.mockResolvedValue({ data: [], node: "pve-a", adjustable: true, locked_reason: null });
+    mocks.getGpuOptions.mockResolvedValue({ data: [], current_node: "pve-a" });
+    mocks.get.mockResolvedValue({ vmid: 150 });
+    function Probe() {
+      useResourceGpusQuery(150);
+      useResourceGpuOptionsQuery(150, "replace");
+      useResourceQuery(150, { refetchInterval: false });
+      return null;
+    }
+    /* 正式環境的 client 切回視窗會重抓過期的查詢；詳情照常重抓（對照組），顯卡的兩支要例外 */
+    client.setDefaultOptions({ queries: { ...client.getDefaultOptions().queries, refetchOnWindowFocus: true } });
+    await render(<Probe />);
+    await act(async () => { window.dispatchEvent(new Event("visibilitychange")); });
+    await flush();
+
+    expect(mocks.get).toHaveBeenCalledTimes(2);
+    expect(mocks.getGpus).toHaveBeenCalledTimes(1);
+    expect(mocks.getGpuOptions).toHaveBeenCalledTimes(1);
   });
 });
 

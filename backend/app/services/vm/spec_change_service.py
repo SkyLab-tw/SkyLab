@@ -8,15 +8,22 @@
 節點容量：機器不會搬家，調大的 CPU／RAM 一定落在它現在所在的節點、磁碟一定
 長在它現在的儲存區。核准與套用都會檢查那裡放不放得下「增加的部分」，並先扣掉
 其他帳本還沒反映在 PVE 上的量（見 ``pending_capacity``）。
+
+顯卡調整（``change_type=gpu``）走同一條送單 → 核准 → 套用，但不查規格、配額與
+節點容量，改由 ``gpu_change_planner.validate_gpu_change`` 檢查顯卡名額與要不要
+搬到別的節點；套用時由 ``gpu_change_runner`` 拔卡／搬移／掛卡。管理員也可以不經
+申請直接調整（``set_gpus_direct``：建一張已核准的單並馬上開始套用）。
 """
 
 import logging
 import time
 import uuid
+from collections.abc import Iterable, Sequence
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Literal
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
 from app.core.authorizers import (
@@ -25,33 +32,62 @@ from app.core.authorizers import (
     require_resource_access,
 )
 from app.core.i18n import t
+from app.core.permissions import is_admin
 from app.exceptions import (
     AppError,
     BadRequestError,
     ConflictError,
     NotFoundError,
+    PermissionDeniedError,
     ProxmoxError,
 )
 from app.infrastructure.worker import background_tasks
-from app.models import Resource, SpecChangeRequestStatus, SpecChangeType
+from app.models import (
+    AuditAction,
+    Resource,
+    SpecChangeGpuSide,
+    SpecChangeRequestStatus,
+    SpecChangeType,
+)
 from app.repositories import resource as resource_repo
 from app.repositories import spec_change_request as spec_request_repo
+from app.repositories.spec_change_request import GpuRow
 from app.schemas import (
+    GpuSelection,
     SpecChangeApplyAccepted,
+    SpecChangeGpuPublic,
     SpecChangeRequestCreate,
     SpecChangeRequestPublic,
     SpecChangeRequestReview,
     SpecChangeRequestsPublic,
+    VmGpuOptionsPublic,
+    VmGpusPublic,
 )
 from app.schemas.spec_change_request import SpecChangeApplyStatus
-from app.services.proxmox import proxmox_service
-from app.services.resource import expiry_service, quota_service, resource_service
+from app.services.proxmox import gpu_assignment_service, gpu_service, proxmox_service
+from app.services.proxmox.gpu_assignment_service import GpuSpec, VmGpu
+from app.services.resource import (
+    expiry_service,
+    quota_service,
+    reset_service,
+    resource_service,
+)
 from app.services.resource.access import (
     ensure_not_in_recycle_bin,
     require_resource_management,
 )
 from app.services.user import audit_service
-from app.services.vm import pending_capacity, placement_service, placement_support
+from app.services.vm import (
+    gpu_change_guard,
+    gpu_change_planner,
+    gpu_change_runner,
+    gpu_move_check,
+    pending_capacity,
+    placement_service,
+    placement_support,
+)
+from app.services.vm.gpu_change_planner import ValidatedGpuChange
+from app.services.vm.gpu_change_runner import GpuApplyError, GpuApplyResult
 from app.utils.timeutil import normalize_datetime
 
 logger = logging.getLogger(__name__)
@@ -63,8 +99,11 @@ _POLL_INTERVAL_SECONDS = 2.0
 
 # apply_started_at 在這段時間內視為「還在跑」：background_tasks.is_active 只認
 # 本行程，服務重啟或多開 worker 時擋不住第二次套用，而磁碟 resize 是增量操作，
-# 重複執行會把磁碟擴成兩倍。
-APPLY_LOCK_MINUTES = 30
+# 重複執行會把磁碟擴成兩倍。不搬移的顯卡調整也一樣，規則在 gpu_change_guard。
+APPLY_LOCK_MINUTES = gpu_change_guard.APPLY_LOCK_MINUTES
+
+# 管理員直接調整顯卡時，自動建立的申請單上的理由（英文，比照稽核）
+DIRECT_GPU_REASON = "Direct GPU change by admin"
 
 ResourceType = Literal["qemu", "lxc"]
 
@@ -105,6 +144,18 @@ def _apply_task_id(request_id: uuid.UUID) -> str:
     return f"spec-apply-{request_id}"
 
 
+def _is_gpu(request: Any) -> bool:
+    return getattr(request, "change_type", None) == SpecChangeType.gpu
+
+
+def _apply_lock_minutes(request: Any) -> int:
+    """這張申請的套用鎖定期：要整台搬移的顯卡調整跟著搬移上限，其他（含不搬移
+    的顯卡調整）是 ``APPLY_LOCK_MINUTES``。``target_node`` 在開始套用時已重寫。"""
+    if _is_gpu(request):
+        return gpu_change_guard.apply_lock_minutes(getattr(request, "target_node", None))
+    return APPLY_LOCK_MINUTES
+
+
 def _apply_recently_started(request: Any) -> bool:
     """這張申請單是否有一次尚未結束、且還在鎖定期內的套用。"""
     if request.applied_at is not None or request.apply_error:
@@ -114,8 +165,17 @@ def _apply_recently_started(request: Any) -> bool:
     if started is None:
         return False
     return datetime.now(timezone.utc) - started < timedelta(
-        minutes=APPLY_LOCK_MINUTES
+        minutes=_apply_lock_minutes(request)
     )
+
+
+def _apply_recently_started_message(request: Any) -> str:
+    # 原本那句寫死 30 分鐘，要搬移的顯卡調整鎖得比較久，寫這張實際的分鐘數
+    if _is_gpu(request):
+        return t(
+            "gpu_change.apply_recently_started", minutes=_apply_lock_minutes(request)
+        )
+    return t("spec_change.apply_recently_started")
 
 
 def _rtype(resource_info: dict[str, Any]) -> ResourceType:
@@ -178,12 +238,83 @@ def _describe_changes(request: Any) -> list[str]:
             f"Expiry: {current_expiry.isoformat() if current_expiry else 'unlimited'} "
             f"-> {'unlimited' if no_expiry else requested_expiry.isoformat()}"
         )
+    if _is_gpu(request):
+        current = spec_request_repo.gpu_rows(request, SpecChangeGpuSide.current)
+        requested = spec_request_repo.gpu_rows(request, SpecChangeGpuSide.requested)
+        changes.append(f"GPU: [{_gpu_text(current)}] -> [{_gpu_text(requested)}]")
+        if request.target_node:
+            changes.append(f"Move to {request.target_node}")
     return changes
 
 
+def _gpu_row_list(gpus: Iterable[GpuSpec | VmGpu]) -> list[GpuRow]:
+    return [(gpu.mapping_id, gpu.mdev_profile or None) for gpu in gpus]
+
+
+def _gpu_text(rows: Iterable[GpuRow]) -> str:
+    """稽核用：``gpu0, gpu1 (nvidia-4)``。"""
+    return ", ".join(
+        f"{mapping_id} ({profile})" if profile else mapping_id
+        for mapping_id, profile in rows
+    )
+
+
+# mapping id → （型號, vGPU 規格代碼 → 規格名稱）
+GpuLabels = dict[str, tuple[str, dict[str, str]]]
+
+
+def _gpu_labels(requests: Sequence[Any]) -> GpuLabels:
+    """顯卡型號與 vGPU 規格名稱，給申請單顯示用；清單裡沒有顯卡調整就不查 PVE。
+
+    查不到時記 ERROR、標籤退回 mapping id（列表不能因為 PVE 掛了就 500）。
+    """
+    if not any(_is_gpu(request) for request in requests):
+        return {}
+    try:
+        mappings = gpu_service.list_gpu_mappings()
+    except Exception:
+        logger.error(
+            "Failed to list GPU mappings for spec change labels; showing mapping ids",
+            exc_info=True,
+        )
+        return {}
+    return {
+        mapping.id: (
+            mapping.description or mapping.id,
+            {profile.mdev_type: profile.name for profile in mapping.profiles},
+        )
+        for mapping in mappings
+    }
+
+
+def _gpu_public(
+    request: Any, side: SpecChangeGpuSide, labels: GpuLabels
+) -> list[SpecChangeGpuPublic]:
+    items: list[SpecChangeGpuPublic] = []
+    for mapping_id, profile in spec_request_repo.gpu_rows(request, side):
+        model, profile_names = labels.get(mapping_id, (mapping_id, {}))
+        label = model
+        if profile:
+            label += f" · {profile_names.get(profile) or profile}"
+        items.append(
+            SpecChangeGpuPublic(mapping_id=mapping_id, mdev_profile=profile, label=label)
+        )
+    return items
+
+
 def _to_public(
-    request: Any, *, resource_name: str | None = None
+    request: Any,
+    *,
+    resource_name: str | None = None,
+    current_node: str | None = None,
+    gpu_labels: GpuLabels | None = None,
 ) -> SpecChangeRequestPublic:
+    """``current_node`` 只用在顯卡調整（機器現在所在的節點，呼叫端查好帶進來）；
+    ``gpu_labels`` 沒帶時，顯卡調整自己查一次。"""
+    is_gpu = _is_gpu(request)
+    if is_gpu and gpu_labels is None:
+        gpu_labels = _gpu_labels([request])
+    reviewer = getattr(request, "reviewer", None)
     return SpecChangeRequestPublic(
         id=request.id,
         vmid=request.vmid,
@@ -212,28 +343,60 @@ def _to_public(
         apply_error=request.apply_error,
         apply_status=_apply_status(request),
         created_at=request.created_at,
+        current_gpus=(
+            _gpu_public(request, SpecChangeGpuSide.current, gpu_labels or {})
+            if is_gpu
+            else []
+        ),
+        requested_gpus=(
+            _gpu_public(request, SpecChangeGpuSide.requested, gpu_labels or {})
+            if is_gpu
+            else []
+        ),
+        current_node=current_node if is_gpu else None,
+        target_node=getattr(request, "target_node", None),
+        direct=bool(getattr(request, "direct", False)),
+        reviewer_name=(reviewer.full_name or reviewer.email) if reviewer else None,
     )
 
 
-def _resource_names() -> dict[int, str]:
-    """vmid → 機器名稱，給列表顯示用。best-effort：Proxmox 掛了列表也不能 500。"""
+def _resource_index() -> dict[int, tuple[str, str | None]]:
+    """vmid → （機器名稱, 所在節點），給列表顯示用。best-effort：Proxmox 掛了列表也不能 500。"""
     try:
         listing = proxmox_service.list_all_resources()
     except Exception:
         logger.warning("Failed to list resources for spec change names", exc_info=True)
         return {}
-    names: dict[int, str] = {}
+    index: dict[int, tuple[str, str | None]] = {}
     for item in listing:
         vmid = item.get("vmid")
         if vmid is None:
             continue
-        names[int(vmid)] = str(item.get("name") or "")
-    return names
+        node = item.get("node")
+        index[int(vmid)] = (str(item.get("name") or ""), str(node) if node else None)
+    return index
+
+
+def _resource_names() -> dict[int, str]:
+    """vmid → 機器名稱。"""
+    return {vmid: name for vmid, (name, _node) in _resource_index().items()}
 
 
 def _to_public_list(requests: list[Any]) -> list[SpecChangeRequestPublic]:
-    names = _resource_names() if requests else {}
-    return [_to_public(r, resource_name=names.get(r.vmid) or None) for r in requests]
+    index = _resource_index() if requests else {}
+    labels = _gpu_labels(requests)
+    public: list[SpecChangeRequestPublic] = []
+    for request in requests:
+        name, node = index.get(request.vmid, ("", None))
+        public.append(
+            _to_public(
+                request,
+                resource_name=name or None,
+                current_node=node,
+                gpu_labels=labels,
+            )
+        )
+    return public
 
 
 # ---------------------------------------------------------------------------
@@ -260,13 +423,26 @@ def _reject_fixed_spec_resource(*, session: Session, vmid: int) -> None:
     ``ResourcePublic.can_request_spec_change`` 一直有算這件事，但沒有任何地方
     讀它——所以旗標說不行、API 還是收單。守衛放在這裡才算數。
     """
+    message = _fixed_spec_message(session=session, vmid=vmid)
+    if message is not None:
+        raise BadRequestError(message)
+
+
+def _fixed_spec_message(*, session: Session, vmid: int) -> str | None:
+    """規格固定的機器（課堂、快速練習）回擋下時的訊息，其他回 None。"""
     resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
     if resource is None:
-        return
+        return None
     if resource.allocation_scope == "teaching_class":
-        raise BadRequestError(t("spec_change.class_machine_spec_fixed"))
+        return t("spec_change.class_machine_spec_fixed")
     if resource_service._is_practice_resource(session, resource, None):
-        raise BadRequestError(t("spec_change.practice_machine_spec_fixed"))
+        return t("spec_change.practice_machine_spec_fixed")
+    return None
+
+
+def is_fixed_spec_resource(*, session: Session, vmid: int) -> bool:
+    """課堂與快速練習的機器：規格（含顯卡）不接受個別調整。"""
+    return _fixed_spec_message(session=session, vmid=vmid) is not None
 
 
 # 到期日最多一次延到一年後，超過的交給管理員直接改
@@ -285,12 +461,22 @@ def _validate_expiry_request(
     resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
     window_request = expiry_service.window_request(session, vmid)
     current_expiry = expiry_service.effective_expiry(resource, window_request)
+    # 顯卡預約送單時就檢查，規則和核准時（extend／remove）同一套，見
+    # expiry_service.ensure_expiry_request_gpu_free；要排除的是這台自己的申請，
+    # 不論它有沒有結束時間，所以傳 machine_request 而不是 window_request
+    own_request = expiry_service.machine_request(session, vmid)
+    expiry_date = resource.expiry_date if resource is not None else None
 
     if request_in.requested_no_expiry:
         if current_expiry is None:
             raise BadRequestError(t("spec_change.already_no_expiry"))
-        if window_request is not None:
-            expiry_service.ensure_gpu_window_free(session, window_request, None)
+        expiry_service.ensure_expiry_request_gpu_free(
+            session,
+            vmid=vmid,
+            request=own_request,
+            expiry_date=expiry_date,
+            requested=None,
+        )
         return current_expiry
 
     requested = request_in.requested_expiry_date
@@ -307,10 +493,13 @@ def _validate_expiry_request(
         raise BadRequestError(
             t("spec_change.expiry_too_far", days=EXPIRY_MAX_EXTENSION_DAYS)
         )
-    if window_request is not None:
-        new_end_at = expiry_service.end_of_day(requested)
-        if new_end_at > normalize_datetime(window_request.end_at):  # type: ignore[operator]
-            expiry_service.ensure_gpu_window_free(session, window_request, new_end_at)
+    expiry_service.ensure_expiry_request_gpu_free(
+        session,
+        vmid=vmid,
+        request=own_request,
+        expiry_date=expiry_date,
+        requested=requested,
+    )
     return current_expiry
 
 
@@ -352,6 +541,10 @@ def create(
     if existing is not None:
         raise ConflictError(
             t("spec_change.duplicate_open_request", status=_describe_status(existing))
+        )
+    if request_in.change_type == SpecChangeType.gpu:
+        return _create_gpu_request(
+            session=session, request_in=request_in, user=user, resource_info=resource_info
         )
 
     node = resource_info["node"]
@@ -465,6 +658,61 @@ def create(
         f"User {user.email} created spec change request for VMID {vmid}"
     )
     return _to_public(db_request, resource_name=resource_info.get("name"))
+
+
+def _gpu_specs(selections: Iterable[GpuSelection]) -> list[GpuSpec]:
+    return [GpuSpec(item.mapping_id, item.mdev_profile) for item in selections]
+
+
+def _gpu_change_text(validated: ValidatedGpuChange) -> str:
+    """稽核用：``[目前] -> [申請]; target_node=<節點或 none>``。"""
+    current = _gpu_text(_gpu_row_list(validated.current))
+    requested = _gpu_text(_gpu_row_list(validated.requested))
+    return f"[{current}] -> [{requested}]; target_node={validated.target_node or 'none'}"
+
+
+def _create_gpu_request(
+    *,
+    session: Session,
+    request_in: SpecChangeRequestCreate,
+    user: Any,
+    resource_info: dict[str, Any],
+) -> SpecChangeRequestPublic:
+    """顯卡調整的送單：不查規格與配額，檢查顯卡名額與要不要搬（一般使用者只能一張）。"""
+    vmid = request_in.vmid
+    validated = gpu_change_planner.validate_gpu_change(
+        session,
+        vmid=vmid,
+        resource_info=resource_info,
+        requested=_gpu_specs(request_in.requested_gpus or []),
+        enforce_single=not is_admin(user),
+    )
+    db_request = spec_request_repo.create_spec_change_request(
+        session=session,
+        user_id=user.id,
+        vmid=vmid,
+        change_type=SpecChangeType.gpu,
+        reason=request_in.reason,
+        target_node=validated.target_node,
+        current_gpus=_gpu_row_list(validated.current),
+        requested_gpus=_gpu_row_list(validated.requested),
+        commit=False,
+    )
+    audit_service.log_action(
+        session=session,
+        user_id=user.id,
+        vmid=vmid,
+        action="spec_change_request",
+        details=f"Requested gpu change: {_gpu_change_text(validated)}",
+        commit=False,
+    )
+    session.commit()
+    logger.info("User %s created GPU change request for VMID %s", user.email, vmid)
+    return _to_public(
+        db_request,
+        resource_name=resource_info.get("name"),
+        current_node=str(resource_info["node"]),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -597,6 +845,9 @@ def _node_capacity_issues(
         *pending_capacity.approved_spec_change_machines(
             session, exclude_request_id=db_request.id
         ),
+        *pending_capacity.approved_gpu_change_machines(
+            session, exclude_request_id=db_request.id
+        ),
     ]
     pending_capacity.subtract_from_capacities(capacities, ledger)
     capacity = next((item for item in capacities if item.node == node), None)
@@ -716,6 +967,9 @@ def review(
     ):
         raise BadRequestError(t("spec_change.decision_only"))
 
+    # 顯卡調整核准時才有：稽核用的節點變更說明、機器現在所在的節點
+    gpu_note: str | None = None
+    current_node: str | None = None
     try:
         if review_data.status == SpecChangeRequestStatus.approved:
             # resource_vmid 隨資源刪除 SET NULL；VMID 會被新機器回收，
@@ -730,7 +984,9 @@ def review(
             is_expiry = (
                 getattr(db_request, "change_type", None) == SpecChangeType.expiry
             )
-            if not is_expiry:
+            if _is_gpu(db_request):
+                gpu_note, current_node = _review_gpu_approval(session, db_request)
+            elif not is_expiry:
                 db_request = _refresh_current_specs(session, db_request, strict=False)
                 _check_quota_delta(session, db_request)
                 _check_node_capacity(session, db_request)
@@ -754,6 +1010,7 @@ def review(
                     f"Approved spec change request {request_id} "
                     f"({', '.join(_describe_changes(db_request))}); "
                     + ("applied immediately" if is_expiry else "awaiting requester to apply")
+                    + (f"; {gpu_note}" if gpu_note else "")
                 ),
                 commit=False,
             )
@@ -794,12 +1051,84 @@ def review(
     refreshed = spec_request_repo.get_spec_change_request_by_id(
         session=session, request_id=db_request.id
     )
-    return _to_public(refreshed)
+    return _to_public(refreshed, current_node=current_node)
+
+
+def _requested_gpu_specs(request: Any) -> list[GpuSpec]:
+    return [
+        GpuSpec(mapping_id, profile)
+        for mapping_id, profile in spec_request_repo.gpu_rows(
+            request, SpecChangeGpuSide.requested
+        )
+    ]
+
+
+def _store_gpu_validation(
+    session: Session, request_id: uuid.UUID, validated: ValidatedGpuChange
+) -> None:
+    """把「目前」與要搬去的節點改成最新檢查的結果（不 commit；呼叫端已拿
+    ``lock_allocation``，這兩個寫入會鎖申請單列）。"""
+    spec_request_repo.replace_spec_change_gpus(
+        session=session,
+        request_id=request_id,
+        side=SpecChangeGpuSide.current,
+        gpus=_gpu_row_list(validated.current),
+        commit=False,
+    )
+    spec_request_repo.set_spec_change_target_node(
+        session=session,
+        request_id=request_id,
+        target_node=validated.target_node,
+        commit=False,
+    )
+
+
+def _review_gpu_approval(session: Session, db_request: Any) -> tuple[str | None, str]:
+    """核准顯卡調整：用機器現況再檢查一次（這張自己的預留不算），改寫「目前」
+    與要搬去的節點。回傳（節點變了時給稽核的說明, 機器現在所在的節點）。"""
+    try:
+        resource_info = proxmox_service.find_resource(db_request.vmid)
+    except NotFoundError:
+        raise BadRequestError(
+            t("spec_change.resource_not_in_proxmox", vmid=db_request.vmid)
+        ) from None
+    validated = gpu_change_planner.validate_gpu_change(
+        session,
+        vmid=db_request.vmid,
+        resource_info=resource_info,
+        requested=_requested_gpu_specs(db_request),
+        enforce_single=False,
+        exclude_request_id=db_request.id,
+    )
+    previous = db_request.target_node
+    _store_gpu_validation(session, db_request.id, validated)
+    note = None
+    if previous != validated.target_node:
+        note = (
+            f"target node changed {previous or 'none'} -> "
+            f"{validated.target_node or 'none'}"
+        )
+    return note, str(resource_info["node"])
 
 
 # ---------------------------------------------------------------------------
 # 撤銷
 # ---------------------------------------------------------------------------
+
+
+def _gpu_apply_in_flight(session: Session, request: Any) -> bool:
+    """依資料庫判斷這張顯卡調整是否還在套用中（和 ``gpu_change_guard`` 用同一支
+    查詢 ``gpu_change_guard.applying_request``，鎖定期同一套規則）。
+
+    ``background_tasks.is_active`` 只看得到本行程；後端重啟或多副本時，PVE 上
+    可能還在搬移。這時撤銷會讓 ``gpu_change_guard`` 的互斥提早失效，所以不准。
+    失敗（``apply_error`` 有值）或超過鎖定時間的照舊可以撤銷；機器已刪除
+    （``resource_vmid`` 是 NULL）的申請不算在任何機器頭上。
+    """
+    if not _is_gpu(request):
+        return False
+    applying = gpu_change_guard.applying_request(session, request.vmid)
+    return applying is not None and applying.id == request.id
 
 
 def cancel(
@@ -815,12 +1144,17 @@ def cancel(
         session=session, user=user, db_request=db_request,
         detail=t("spec_change.cancel_forbidden"),
     )
+    # 管理員直接調整的申請掛在機器擁有者名下（擁有者可以重新套用），但撤銷只留給管理員
+    if db_request.direct and not is_admin(user):
+        raise PermissionDeniedError(t("gpu_change.direct_cancel_admin_only"))
 
     if (
         db_request.status == SpecChangeRequestStatus.approved
         and db_request.applied_at is None
     ):
-        if background_tasks.is_active(_apply_task_id(db_request.id)):
+        if background_tasks.is_active(
+            _apply_task_id(db_request.id)
+        ) or _gpu_apply_in_flight(session, db_request):
             raise ConflictError(t("spec_change.cancel_in_progress"))
     elif db_request.status != SpecChangeRequestStatus.pending:
         raise BadRequestError(
@@ -917,16 +1251,20 @@ def apply(
     # 才是唯一的共用證據。鎖定期內不讓第二次套用進來（磁碟 resize 是增量，
     # 重跑會把磁碟擴成兩倍）；失敗（apply_error 有值）則不受限，可直接重試。
     if _apply_recently_started(db_request):
-        raise ConflictError(t("spec_change.apply_recently_started"))
+        raise ConflictError(_apply_recently_started_message(db_request))
 
+    # 每次套用都重新定位機器（顯卡調整上一次可能已經搬到別的節點）
     resource_info = proxmox_service.find_resource(db_request.vmid)
-    db_request = _refresh_current_specs(
-        session, db_request, resource_info=resource_info, strict=True
-    )
-    # 核准到套用之間使用者可能又拿到新機器，套用才是真正消耗資源的時點
-    _check_quota_delta(session, db_request)
-    # 節點容量同理：核准後到現在，同一台節點可能又被分出去
-    _check_node_capacity(session, db_request, resource_info=resource_info)
+    if _is_gpu(db_request):
+        _prepare_gpu_apply(session, db_request, resource_info)
+    else:
+        db_request = _refresh_current_specs(
+            session, db_request, resource_info=resource_info, strict=True
+        )
+        # 核准到套用之間使用者可能又拿到新機器，套用才是真正消耗資源的時點
+        _check_quota_delta(session, db_request)
+        # 節點容量同理：核准後到現在，同一台節點可能又被分出去
+        _check_node_capacity(session, db_request, resource_info=resource_info)
 
     db_request = spec_request_repo.mark_spec_change_apply_started(
         session=session, request_id=db_request.id, commit=False
@@ -967,21 +1305,71 @@ def apply(
     return SpecChangeApplyAccepted(
         message=t("spec_change.apply_accepted"),
         task_id=submitted,
-        request=_to_public(refreshed, resource_name=resource_info.get("name")),
+        request=_to_public(
+            refreshed,
+            resource_name=resource_info.get("name"),
+            current_node=str(resource_info["node"]),
+        ),
     )
+
+
+def _prepare_gpu_apply(
+    session: Session, db_request: Any, resource_info: dict[str, Any]
+) -> None:
+    """顯卡調整開始套用前的檢查，並把「目前」與要搬去的節點改成最新的。
+
+    呼叫端已拿 ``lock_allocation``。這裡再拿重置／備份／還原入列共用的那把每台
+    機器的交易鎖，所以「重置入列」和「開始套用顯卡調整」不會同時通過彼此的檢查；
+    從拿鎖到呼叫端標記開始套用的那次 commit 之間不可以 commit（會放掉交易鎖）。
+    被擋下時先 rollback 放掉鎖再拋錯。
+
+    現況已經等於申請時不擋（``allow_no_change``）：上一次可能已經套用、只是讀回
+    失敗，重試交給 runner，它不會再動設定、直接回報成功。
+    """
+    vmid = db_request.vmid
+    try:
+        reset_service._lock_reset_enqueue(session, vmid)
+        # 同一台另一張顯卡調整還在套用中（這張自己在鎖定期內的，呼叫端已用
+        # _apply_recently_started 擋下；失敗或逾時的不算套用中，可以重按套用）
+        gpu_change_guard.ensure_not_applying(session, vmid, rollback=True)
+        if gpu_move_check.machine_busy(session, vmid):
+            raise ConflictError(t("gpu_change.machine_busy"))
+        config = proxmox_service.get_config(
+            str(resource_info["node"]), vmid, _rtype(resource_info)
+        )
+        lock = config.get("lock")
+        if lock:
+            raise ConflictError(t("gpu_change.pve_locked", lock=lock))
+        validated = gpu_change_planner.validate_gpu_change(
+            session,
+            vmid=vmid,
+            resource_info=resource_info,
+            requested=_requested_gpu_specs(db_request),
+            enforce_single=False,
+            exclude_request_id=db_request.id,
+            allow_no_change=True,
+        )
+        _store_gpu_validation(session, db_request.id, validated)
+    except Exception:
+        session.rollback()
+        raise
 
 
 def _snapshot(db_request: Any) -> SimpleNamespace:
     """背景執行緒不共用 request 的 session，先把要用的欄位抄成普通物件。"""
+    is_gpu = _is_gpu(db_request)
     return SimpleNamespace(
         id=db_request.id,
         vmid=db_request.vmid,
+        change_type=getattr(db_request, "change_type", None),
         current_cpu=db_request.current_cpu,
         current_memory=db_request.current_memory,
         current_disk=db_request.current_disk,
         requested_cpu=db_request.requested_cpu,
         requested_memory=db_request.requested_memory,
         requested_disk=db_request.requested_disk,
+        target_node=getattr(db_request, "target_node", None),
+        requested_gpus=_requested_gpu_specs(db_request) if is_gpu else [],
     )
 
 
@@ -1026,6 +1414,8 @@ def _run_apply(
     透過 ``asyncio.to_thread`` 執行時會帶著申請人請求的 contextvars，
     所以 ``t()`` 產生的錯誤／警告文字會是申請人當時的語言。
     """
+    if _is_gpu(request):
+        return _run_gpu_apply(request_id, request, resource_info, user_id)
     node = str(resource_info["node"])
     vmid = int(request.vmid)
     resource_type = _rtype(resource_info)
@@ -1149,6 +1539,218 @@ def _finish_apply(
         )
 
 
+def _run_gpu_apply(
+    request_id: uuid.UUID,
+    request: Any,
+    resource_info: dict[str, Any],
+    user_id: uuid.UUID,
+) -> None:
+    """顯卡調整的背景任務：（執行中就）關機 → 拔卡／搬移／掛卡 →（是我們關的就）
+    開機 → 寫回結果。
+
+    在哪個節點開回來：成功看 ``result.node``；``GpuApplyError`` 看 ``exc.node``
+    （可能已經搬到目標節點）；其他例外發生在 runner 動設定之前，機器還在原本的
+    ``node``。
+    """
+    node = str(resource_info["node"])
+    vmid = int(request.vmid)
+    resource_type = _rtype(resource_info)
+    stopped_by_us = False
+    try:
+        status = proxmox_service.get_status(node, vmid, resource_type)
+        if str(status.get("status") or "").lower() == "running":
+            _ensure_stopped(node, vmid, resource_type)
+            stopped_by_us = True
+        result = gpu_change_runner.apply_gpu_change(
+            node=node,
+            vmid=vmid,
+            requested=list(request.requested_gpus),
+            target_node=request.target_node,
+            user_id=user_id,
+            request_id=request_id,
+        )
+    except Exception as exc:
+        if isinstance(exc, GpuApplyError):
+            error, where = str(exc), exc.node
+        else:
+            logger.error(
+                "GPU change request %s for VMID %s failed before its config changed",
+                request_id,
+                vmid,
+                exc_info=True,
+            )
+            error, where = _unexpected_error_text(exc), node
+        if stopped_by_us:
+            # 是我們把機器關掉的，套用失敗也要把機器還給使用者
+            error += _start_after_failure(where, vmid, resource_type)
+        _finish_gpu_apply(request_id, user_id, vmid, error=error)
+        raise
+
+    warning: str | None = None
+    if stopped_by_us:
+        warning = _start_after_apply(result.node, vmid, resource_type)
+    _finish_gpu_apply(request_id, user_id, vmid, result=result, warning=warning)
+
+
+def _unexpected_error_text(exc: Exception) -> str:
+    """寫在申請單上給使用者看的錯誤；資料庫錯誤的原文（SQL、主機）只留在 log。"""
+    if isinstance(exc, SQLAlchemyError):
+        return type(exc).__name__
+    return str(exc) or type(exc).__name__
+
+
+def _is_trashed_for_start(vmid: int) -> bool:
+    """開機前確認機器不在資源回收桶裡：套用途中機器可能被丟進回收桶（兩者沒有
+    共用的鎖），回收桶裡的機器不可以被開起來。查詢失敗時往上拋，呼叫端記 ERROR
+    並且不開機。"""
+    with _open_session() as session:
+        return resource_repo.is_resource_trashed(session=session, vmid=vmid)
+
+
+def _start_after_apply(node: str, vmid: int, resource_type: ResourceType) -> str | None:
+    """套用成功、機器是我們關的：開回來。回傳要寫在申請單上的警告（沒有是 None）。"""
+    try:
+        trashed = _is_trashed_for_start(vmid)
+    except Exception as exc:
+        logger.error(
+            "Not starting VMID %s after its GPU change: recycle bin check failed",
+            vmid,
+            exc_info=True,
+        )
+        return t("spec_change.applied_but_start_failed", error=_unexpected_error_text(exc))
+    if trashed:
+        logger.error(
+            "Not starting VMID %s after its GPU change: it is in the recycle bin", vmid
+        )
+        return t("gpu_change.not_started_in_recycle_bin")
+    try:
+        proxmox_service.control(node, vmid, resource_type, "start")
+    except Exception as exc:
+        logger.error(
+            "Failed to start VMID %s on %s after its GPU change",
+            vmid,
+            node,
+            exc_info=True,
+        )
+        return t("spec_change.applied_but_start_failed", error=exc)
+    return None
+
+
+def _start_after_failure(node: str, vmid: int, resource_type: ResourceType) -> str:
+    """套用失敗、機器是我們關的：開回來。回傳要接在錯誤訊息後面的說明。
+
+    回收桶裡的機器不開（只記 ERROR）；已經在跑（例如套用途中被別人開機）就不再
+    送開機、也不接任何字。
+    """
+    try:
+        trashed = _is_trashed_for_start(vmid)
+    except Exception as exc:
+        logger.error(
+            "Not starting VMID %s after its GPU change failed: recycle bin check failed",
+            vmid,
+            exc_info=True,
+        )
+        return t(
+            "spec_change.restart_failed_after_failure",
+            error=_unexpected_error_text(exc),
+        )
+    if trashed:
+        logger.error(
+            "Not starting VMID %s after its GPU change failed: it is in the recycle bin",
+            vmid,
+        )
+        return ""
+    try:
+        status = proxmox_service.get_status(node, vmid, resource_type)
+    except Exception:
+        logger.error(
+            "Failed to read the power state of VMID %s on %s; starting it anyway",
+            vmid,
+            node,
+            exc_info=True,
+        )
+    else:
+        if str(status.get("status") or "").lower() == "running":
+            logger.info(
+                "VMID %s on %s is already running after its GPU change failed", vmid, node
+            )
+            return ""
+    try:
+        proxmox_service.control(node, vmid, resource_type, "start")
+    except Exception as exc:
+        logger.error(
+            "Failed to start VMID %s on %s after its GPU change failed",
+            vmid,
+            node,
+            exc_info=True,
+        )
+        return t("spec_change.restart_failed_after_failure", error=exc)
+    return t("spec_change.restarted_after_failure")
+
+
+def _finish_gpu_apply(
+    request_id: uuid.UUID,
+    user_id: uuid.UUID,
+    vmid: int,
+    *,
+    result: GpuApplyResult | None = None,
+    error: str | None = None,
+    warning: str | None = None,
+) -> None:
+    """顯卡調整寫回結果（獨立 session）。``result`` 與 ``error`` 恰好給一個。
+
+    「目前」那一側不改，維持調整前的樣子（歷史紀錄看得出從什麼改成什麼）。申請
+    已被作廢時照 ``_finish_apply`` 的做法照實寫下結果、狀態不動。DB 寫失敗只記
+    log：PVE 上已經改了。
+    """
+    if (result is None) == (error is None):
+        raise ValueError("Give exactly one of result and error")
+    if result is not None:
+        action = AuditAction.gpu_change
+        detail = (
+            f"Applied GPU change request {request_id}: "
+            f"{', '.join(result.changes) or 'no change'}; "
+            f"now on {result.node}: [{_gpu_text(_gpu_row_list(result.gpus))}]"
+        )
+        if warning:
+            detail += f"; warning: {warning}"
+        logger.info("%s", detail)
+    else:
+        action = AuditAction.spec_change_apply
+        detail = f"Failed to apply GPU change request {request_id}: {error}"
+        logger.error("%s", detail)
+
+    try:
+        with _open_session() as session:
+            if result is not None:
+                spec_request_repo.mark_spec_change_applied(
+                    session=session,
+                    request_id=request_id,
+                    warning=warning,
+                    commit=False,
+                )
+            else:
+                spec_request_repo.mark_spec_change_apply_failed(
+                    session=session,
+                    request_id=request_id,
+                    error=str(error),
+                    commit=False,
+                )
+            audit_service.log_action(
+                session=session,
+                user_id=user_id,
+                vmid=vmid,
+                action=action,
+                details=detail,
+                commit=False,
+            )
+            session.commit()
+    except Exception:
+        logger.exception(
+            "Failed to record apply result for GPU change request %s", request_id
+        )
+
+
 def _apply_spec_changes(
     *, db_request: Any, resource_info: dict[str, Any] | None = None
 ) -> list[str]:
@@ -1239,3 +1841,144 @@ def _apply_spec_changes(
     except Exception as e:
         logger.error(f"Failed to apply spec changes: {e}")
         raise ProxmoxError(t("spec_change.apply_failed", error=e))
+
+
+# ---------------------------------------------------------------------------
+# 機器的顯卡（資源設定頁）與管理員直接調整
+# ---------------------------------------------------------------------------
+
+
+def get_vm_gpus(
+    *, session: Session, vmid: int, resource_info: dict[str, Any]
+) -> VmGpusPublic:
+    """機器目前掛的顯卡，以及能不能調整。
+
+    沒有登記在平台（``resources`` 沒有資料列）的機器照常列出掛著的卡，但不能
+    調整（``locked_reason="not_registered"``）；``lxc``／``template``／``fixed_spec``
+    先判斷。
+    """
+    # 不經資料列拿 vmid 動 PVE：回收桶裡的機器要自己擋
+    ensure_not_in_recycle_bin(session=session, vmid=vmid)
+    result = gpu_change_planner.vm_gpus_public(
+        session,
+        vmid=vmid,
+        resource_info=resource_info,
+        fixed_spec=is_fixed_spec_resource(session=session, vmid=vmid),
+    )
+    if (
+        result.locked_reason is None
+        and resource_repo.get_resource_by_vmid(session=session, vmid=vmid) is None
+    ):
+        result.adjustable = False
+        result.locked_reason = "not_registered"
+    return result
+
+
+def get_gpu_options(
+    *,
+    session: Session,
+    vmid: int,
+    resource_info: dict[str, Any],
+    mode: Literal["replace", "add"],
+) -> VmGpuOptionsPublic:
+    """這台機器可以選的顯卡；``add``＝目前掛的再加一張。"""
+    ensure_not_in_recycle_bin(session=session, vmid=vmid)
+    return gpu_change_planner.gpu_options(
+        session, vmid=vmid, resource_info=resource_info, mode=mode
+    )
+
+
+def _ensure_expected_gpus(
+    *, vmid: int, resource_info: dict[str, Any], expected: list[GpuSelection] | None
+) -> None:
+    """管理員畫面上的「目前掛的」和 PVE 現況不同就拒絕（409）。
+
+    ``expected`` 是 None 時不比對；空清單表示畫面上這台沒掛卡，照樣比對。比的是
+    (mapping, 規格) 的多重集合，不看順序與 slot。LXC 不掛顯卡，留給
+    ``validate_gpu_change`` 回「只有 VM 可以」。讀不到 PVE 設定時例外往上拋。
+    """
+    if expected is None or resource_info.get("type") != "qemu":
+        return
+    attached = gpu_assignment_service.list_vm_gpus(str(resource_info["node"]), vmid)
+    if not gpu_assignment_service.same_gpus(attached, _gpu_specs(expected)):
+        raise ConflictError(t("gpu_change.current_changed"))
+
+
+def set_gpus_direct(
+    *,
+    session: Session,
+    vmid: int,
+    gpus_in: list[GpuSelection],
+    admin: Any,
+    expected: list[GpuSelection] | None = None,
+) -> SpecChangeApplyAccepted:
+    """管理員直接設定機器要掛的顯卡：建一張已核准的顯卡調整（擁有者是機器的
+    擁有者），馬上開始套用。
+
+    ``expected`` 是管理員畫面上看到的「目前掛的顯卡」：和 PVE 現況不同（畫面
+    過期，例如擁有者的申請剛套用完）就回 409，不建單；None 表示不比對。
+
+    建單和開始套用是同一個交易：``apply()`` 在它唯一那次 commit 之前的檢查擋下
+    （機器忙、PVE 上鎖、名額不足等）時整個 rollback，不留下等待套用的單與它佔
+    的預留。commit 之後才發生的「背景執行器不可用」（503）會留下一張已核准、
+    帶 ``apply_error`` 的直接調整單，和一般申請的既有行為一致：管理員可以重按
+    套用或撤銷。
+    """
+    try:
+        pending_capacity.lock_allocation(session)
+        ensure_not_in_recycle_bin(session=session, vmid=vmid)
+        resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
+        if resource is None:
+            # 申請連不到機器（resource_vmid 為 None）就套用不了
+            raise BadRequestError(t("gpu_change.not_registered"))
+        _reject_fixed_spec_resource(session=session, vmid=vmid)
+        existing = spec_request_repo.get_open_spec_change_request_by_vmid(
+            session=session, vmid=vmid
+        )
+        if existing is not None:
+            raise ConflictError(
+                t(
+                    "spec_change.duplicate_open_request",
+                    status=_describe_status(existing),
+                )
+            )
+        resource_info = proxmox_service.find_resource(vmid)
+        # 在「沒有變更」、名額、搬移這些檢查之前：畫面過期時要先說清單變了
+        _ensure_expected_gpus(vmid=vmid, resource_info=resource_info, expected=expected)
+        validated = gpu_change_planner.validate_gpu_change(
+            session,
+            vmid=vmid,
+            resource_info=resource_info,
+            requested=_gpu_specs(gpus_in),
+            enforce_single=False,
+        )
+        db_request = spec_request_repo.create_spec_change_request(
+            session=session,
+            user_id=resource.user_id,
+            vmid=vmid,
+            change_type=SpecChangeType.gpu,
+            reason=DIRECT_GPU_REASON,
+            target_node=validated.target_node,
+            direct=True,
+            status=SpecChangeRequestStatus.approved,
+            reviewer_id=admin.id,
+            current_gpus=_gpu_row_list(validated.current),
+            requested_gpus=_gpu_row_list(validated.requested),
+            commit=False,
+        )
+        audit_service.log_action(
+            session=session,
+            user_id=admin.id,
+            vmid=vmid,
+            action="spec_change_request",
+            details=(
+                f"Direct GPU change request {db_request.id}: "
+                f"{_gpu_change_text(validated)}"
+            ),
+            commit=False,
+        )
+        # 不先 commit：apply() 最後那次 commit 連同這張單一起寫入
+        return apply(session=session, request_id=db_request.id, user=admin)
+    except Exception:
+        session.rollback()
+        raise

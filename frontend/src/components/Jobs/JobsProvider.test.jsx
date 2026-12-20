@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { toast } from "sonner";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import { jobKeys } from "../../queries/jobs";
 import JobsProvider, { useJobs } from "./JobsProvider";
@@ -165,6 +166,36 @@ describe("REST fallback for running jobs", () => {
     await act(async () => { await client.refetchQueries({ queryKey: RUNNING_KEY }); });
     await flush();
     expect(ctx.items).toEqual([running("a")]);
+  });
+});
+
+describe("job completion toasts", () => {
+  /* 第一份快照只建基準；第二份同一個任務變成 completed 才通知 */
+  async function finish(job) {
+    mocks.list.mockResolvedValue({ items: [] });
+    await mount();
+    await act(async () => ws.onSnapshot({ items: [{ ...running("job-1"), kind: "resource_reset" }] }));
+    await act(async () => ws.onSnapshot({ items: [{ id: "job-1", kind: "resource_reset", status: "completed", ...job }] }));
+  }
+
+  test("a completed job with a warning shows a warning toast with that text", async () => {
+    await finish({ title: "重置：VMID 101", message: "顯卡沒有恢復", warning: "顯卡沒有恢復" });
+
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.warning).toHaveBeenCalledTimes(1);
+    const [title, options] = toast.warning.mock.calls[0];
+    expect(title).toBe("JobsProvider.jobCompleted");
+    expect(options.description).toBe("顯卡沒有恢復");
+  });
+
+  test("a completed job with only a message (no warning) keeps the plain success toast", async () => {
+    await finish({ title: "規格變更：VMID 101（cpu）", message: "need more cores", warning: null });
+
+    expect(toast.warning).not.toHaveBeenCalled();
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    const [title, options] = toast.success.mock.calls[0];
+    expect(title).toBe("JobsProvider.jobCompleted");
+    expect(options.description).toBe("規格變更：VMID 101（cpu）");
   });
 });
 

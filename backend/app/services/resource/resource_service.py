@@ -72,6 +72,7 @@ from app.services.scheduling.recurrence import (
     is_in_window,
 )
 from app.services.user import audit_service
+from app.services.vm import gpu_change_guard
 from app.utils.hostname import from_punycode_hostname
 
 logger = logging.getLogger(__name__)
@@ -1389,6 +1390,9 @@ def control(
     valid_actions = {"start", "stop", "reboot", "shutdown", "reset"}
     if action not in valid_actions:
         raise BadRequestError(f"Invalid action: {action}")
+    # 顯卡調整套用中（關機、拔卡、搬移、掛卡、開機）任何電源操作都會打斷它；
+    # 放在 try 之外，ConflictError 才不會被包成 ProxmoxError
+    gpu_change_guard.ensure_not_applying(session, vmid)
     if (
         action in {"start", "reboot", "reset"}
         and vmid in proxmox_service.platform_template_vmids()
@@ -1855,6 +1859,9 @@ def direct_update_spec(
     disk_size: str | None = None,
 ) -> dict:
     """Admin direct spec update (no approval needed)."""
+    # 顯卡調整套用中機器可能正在搬移；放在 try 之外，
+    # ConflictError 才不會被包成 ProxmoxError
+    gpu_change_guard.ensure_not_applying(session, vmid)
     try:
         node = resource_info["node"]
         resource_type = resource_info["type"]

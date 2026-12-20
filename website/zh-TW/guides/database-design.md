@@ -64,6 +64,7 @@ schema 維持在第三正規化（3NF）。每個階段各解決一類問題：
 | 金鑰呼叫的 `ai_api_usage.user_id` | 用量表資料量大，查詢都依使用者過濾 | `fk_ai_api_usage_credential_owner`。 |
 | vmid 快照加資源連結（`audit_logs`、`deletion_requests`、`spec_change_requests`、`ip_allocation`） | Proxmox 會回收 VMID。`vmid` 記下當時用的編號；`resource_vmid` 連到那一台資源，資源刪除後變成 `NULL`。`resource_vmid` 無法由 `vmid` 推導。 | `ck_<table>_resource_vmid_matches`；寫入一律經由 `linked_resource_vmid()`。 |
 | 快照欄位：`spec_change_requests.current_*`、`deletion_requests.name / node / resource_type`、`mining_incidents.node / resource_type`、`vm_requests.vmid` | 記錄申請或事件建立當下的狀態；來源之後可能改變或消失 | 只寫一次、之後不更新；它們是歷史紀錄，不是快取。 |
+| 顯卡調整：`spec_change_request_gpus` 中 `current` 那一側的列，以及 `spec_change_requests.target_node` | 機器原本掛的顯卡、要搬去的節點，都是最近一次對照 PVE 的結果。實際狀態在 PVE 上，但申請審核、我的申請與背景任務要顯示「調整前 → 調整後」，不能每一列都去問 PVE；已核准的調整佔的名額也是算在 `target_node` 上。和上面的快照欄位不同，申請還沒結束時這些會重寫，因為從送出到套用之間機器可能變了 | 只由 `spec_change_service` 寫入：建立申請時寫一次，之後在核准時、以及每次開始套用時（包括重新套用）經由 `_store_gpu_validation` 再寫，每次都照當下 PVE 回報的狀態。套用完成後就不再動。`requested` 那一側只在建立申請時寫一次。寫入它們的 repository 函式（`replace_spec_change_gpus`、`set_spec_change_target_node`）沒有其他呼叫端。 |
 | `wireguard_peers.config_fingerprint` | 使用者下載的 WireGuard 設定檔內容（通道位址、Gateway 公鑰、端點、路由、keepalive）的 SHA-256。這些設定存在別處（`.env`、IP 管理的子網、Gateway 本身），之後可能改變，這一欄就是拿來跟改變後的設定比對的 | 只由 `wireguard_manual_config_service.register` 寫入，和開出這份檔案的租約在同一個 commit；啟用時拿它來比對，從不更新。`wgcfgfp01` 之前的列是 `NULL`。 |
 | `resources.trash_snapshot` | 機器移到資源回收桶當下記下來的兩樣東西：PVE 上的名稱與類型（回收桶清單不必為每台機器去問 PVE），以及連結的申請單被標成「已消耗」之前的欄位值（還原時照這份寫回）。機器在回收桶期間 PVE 上的名稱不會變，申請單的原值之後也無法從現況推回 | 只由 `machine_trash.move_to_trash` 寫入一次；`machine_trash.restore_machine` 用完就清成 `NULL`。不在回收桶的機器一律是 `NULL`。 |
 | `trashed_backups.description / backup_created_at` | 備份移到資源回收桶當下，從 PVE 抄下來的說明與建立時間。真正的值在 PVE 的備份檔上，但回收桶清單不能為每一份備份去問一次 PVE | 只在 `backup_service.delete_backup` 寫入一次，之後不更新；備份在回收桶期間無法編輯說明。 |
@@ -193,3 +194,18 @@ batch 的 `timing.total_seconds` 為接受執行到所有 child runs 進入終�
 要讓另一種資料也能進回收桶：模型繼承 `Trashable` 並在 migration 加兩個欄位與外鍵；該功能的刪除改成 `mark_trashed`，原本的硬刪留成給永久刪除用的函式；在 `services/recycle_bin/handlers/` 加一個 handler 並登記到 `TrashKind` 與 `HANDLERS`；前端三個語系加 `RecycleBinPage.kind.<種類>`；最後逐一檢查讀這張表的查詢，哪些應該把回收桶裡的列算進去。
 
 降版會拿掉這些欄位與 `trashed_backups`，並把兩個索引改回原樣。當時還在回收桶裡的東西會變回一般資料重新出現（帳號除外，它的 `deleted_at` 還在），回收桶裡的備份回到備份清單。若回收桶裡的群組與現有群組同名，或同一週同時有回收桶裡的檢查與新的檢查，索引建不回去，降版會停下來並列出是哪些；先到資源回收桶還原或永久刪除再降版。
+
+## 顯卡調整（`gpuchg01`）
+
+虛擬機的顯卡經由自己的一種規格調整申請來改：擁有者申請一張（或不要顯卡），管理員可以直接加上或移除好幾張，一台最多 16 張（用法見[資源詳情](/zh-TW/manual/resource-detail)的「申請或調整顯卡」）。管理員直接調整也存成一張申請，建立時就是已核准，擁有者才看得到進度、也能重新套用。`gpuchg01_spec_change_gpu` 做了下面這些變更。
+
+| 變更 | 原因 |
+| --- | --- |
+| `specchangetype` 多一個值 `gpu` | 顯卡調整是另一種申請；它的 CPU、記憶體、磁碟與到期日欄位都是 `NULL`。 |
+| `spec_change_requests.target_node`（選填，最多 255 字元） | 機器要搬去哪個節點，申請的每一張顯卡在那裡才都有空位。`NULL` 表示不搬。什麼時候會重寫見上面的「刻意保留的冗餘」。 |
+| `spec_change_requests.direct`（布林值，`NOT NULL`，預設 `false`；既有的列補 `false`） | 標示管理員直接做的調整。建立時就是已核准，擁有者可以重新套用，只有管理員可以撤銷。 |
+| 新表 `spec_change_request_gpus`：`id`；`request_id`（參照 `spec_change_requests.id`，`ON DELETE CASCADE`，索引 `ix_spec_change_request_gpus_request_id`）；`side`；`position`；`mapping_id`（最多 128 字元）；`mdev_profile`（選填，最多 64 字元，直通時為空） | 申請的顯卡清單，一張顯卡一列，一台機器才能有好幾張。`side` 是 `current`（機器原本掛的）或 `requested`（調整後要掛的），存成字串並以 `ck_spec_change_request_gpus_side` 檢查，不另建 PostgreSQL enum；`position`（`ck_spec_change_request_gpus_position`：`>= 0`）決定順序，`uq_spec_change_request_gpus_slot` 讓 `(request_id, side, position)` 不重複。最多 16 張由服務層檢查，資料庫不檢查。 |
+
+機器實際掛著哪些顯卡一律讀 PVE；這些列只描述申請。重置、快照回滾或從備份還原之後，機器應該掛的是它最近一次已套用的顯卡調整的 `requested` 清單。
+
+這個 migration 升版、降版都可以重複執行。降版會先刪掉所有顯卡調整（比對的是 `change_type::text`，所以從沒有這個值的資料庫也能跑），它們的顯卡列經由 cascade 一起刪除，再拿掉這張表與那兩個欄位。`gpu` 這個 enum 值會留著，因為 PostgreSQL 不能刪除 enum 值；降版後的程式不會用到它。PVE 上已經掛著的顯卡不受影響。

@@ -12,8 +12,9 @@ import { withQueryClient } from "../../../../queries/testing";
 const mocks = vi.hoisted(() => ({
   listSnapshots: vi.fn(),
   deleteSnapshot: vi.fn(),
+  rollbackSnapshot: vi.fn(),
   confirm: vi.fn(),
-  toast: { success: vi.fn(), error: vi.fn() },
+  toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
   user: { id: "u1", role: "student" },
   t: (key) => key,
 }));
@@ -21,6 +22,7 @@ vi.mock("../../../../services/resources", () => ({
   ResourcesService: {
     listSnapshots: mocks.listSnapshots,
     deleteSnapshot: mocks.deleteSnapshot,
+    rollbackSnapshot: mocks.rollbackSnapshot,
   },
 }));
 vi.mock("../../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
@@ -139,6 +141,39 @@ describe("SnapshotsTab 挖礦存證快照", () => {
     const row = rowFor("pre-mining-check");
     expect(row.textContent).not.toContain("SnapshotsTab.evidence");
     expect(buttonsByText(row, "SnapshotsTab.delete")).toHaveLength(1);
+  });
+});
+
+describe("還原快照", () => {
+  /* 後端 SnapshotResponse：還原成功、但顯卡沒有恢復成最近一次調整的樣子時，warning 是在地化好的句子 */
+  const restore = async () => {
+    await renderTab();
+    const [button] = buttonsByText(rowFor(OWN.name), "SnapshotsTab.restore");
+    await act(async () => button.click());
+    await flush();
+  };
+
+  test("回滾回應帶 warning 時顯示警告", async () => {
+    mocks.rollbackSnapshot.mockResolvedValue({
+      message: "ok", task_id: "UPID:pve:1", trash_id: null, warning: "快照已還原，但顯卡沒有恢復",
+    });
+    await restore();
+
+    expect(mocks.rollbackSnapshot).toHaveBeenCalledWith(105, OWN.name);
+    expect(mocks.toast.success).toHaveBeenCalledWith("SnapshotsTab.rollbackStarted");
+    expect(mocks.toast.warning).toHaveBeenCalledTimes(1);
+    expect(mocks.toast.warning).toHaveBeenCalledWith("快照已還原，但顯卡沒有恢復");
+  });
+
+  test.each([
+    ["warning 是 null", { message: "ok", task_id: "UPID:pve:1", trash_id: null, warning: null }],
+    ["沒有 warning 這個鍵", { message: "ok", task_id: "UPID:pve:1" }],
+  ])("回滾回應沒有警告時只跳成功通知（%s）", async (_label, response) => {
+    mocks.rollbackSnapshot.mockResolvedValue(response);
+    await restore();
+
+    expect(mocks.toast.success).toHaveBeenCalledWith("SnapshotsTab.rollbackStarted");
+    expect(mocks.toast.warning).not.toHaveBeenCalled();
   });
 });
 

@@ -1,0 +1,588 @@
+"""顯卡調整的決定：能不能做、要不要搬到別的節點、搬不動的原因、畫面上每張卡可不可選。
+
+送單、核准、套用與顯卡選項的 API 都經過這裡。這個模組只讀 PVE 與資料庫、不改
+任何東西；拔卡、搬移、掛卡在 ``gpu_change_runner``；機器能不能整台搬到某個節點
+在 ``gpu_move_check``。這裡不可匯入 ``spec_change_service``、
+``gpu_change_runner``（它們會匯入這裡）；``gpu_change_guard`` 不匯入這裡，
+也不可以匯入（它只依賴 repository，會被各入口的 service 匯入）。
+
+挑節點（``resolve_node``）：
+
+- 候選是機器所在連線上的節點：每張卡在那裡都有空位、指定的 vGPU 規格建得出來。
+  留在目前節點時，機器已經掛著、這次保留的卡不必再建一次，只檢查新掛的；搬到
+  別的節點時每張都要重新掛，全部檢查（和套用流程只檢查「缺的」卡一致）。
+- 目前節點合格就不搬（停用的也一樣：停用只是不接新機器）。
+- 否則依 ``proxmox_nodes`` 的 (priority, 名稱) 挑第一個搬得過去的
+  （``gpu_move_check.move_blockers``）。停用的節點不挑；只有停用的節點有空位
+  也算沒有空位。
+- 用量掃描裡用量不明的節點（有機器設定讀不到（含節點離線），或所屬連線這次列不出
+  機器），空位一律算 0（``free_slots_by_node``）：
+  不挑它當搬移目標；目前節點有這些卡但讀不到時不搬，回「讀不到、請稍後再試」
+  （不為了一次讀取失敗把機器搬走）；只有讀不到的節點可能有空位時也回這句，不說成
+  沒有空位。
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from sqlmodel import Session, select
+
+from app.core.i18n import t
+from app.domain.placement.window import open_ended_window_end
+from app.exceptions import BadRequestError
+from app.infrastructure.proxmox import get_proxmox_api_for_node
+from app.infrastructure.proxmox import operations as proxmox_service
+from app.models import VMTemplate, VMTemplateStatus
+from app.models.trash import with_trashed
+from app.repositories import proxmox_node as proxmox_node_repo
+from app.repositories import resource as resource_repo
+from app.schemas.gpu import GPUSummary, VmGpuOption, VmGpuOptionsPublic, VmGpusPublic
+from app.services.proxmox import gpu_assignment_service, gpu_service
+from app.services.proxmox.gpu_assignment_service import GpuSpec, VmGpu
+from app.services.resource import access, deletion_service, expiry_service
+from app.services.vm import gpu_move_check
+
+# 節點不在 proxmox_nodes 時的優先序（和 placement 的預設一致）
+_DEFAULT_PRIORITY = 5
+
+GpuKey = tuple[str, str | None]
+
+
+@dataclass(frozen=True)
+class NodeResolution:
+    """挑節點的結果：``node`` 是套用後機器所在的節點；挑不到時是 None，原因在 ``reason``。"""
+
+    node: str | None
+    needs_move: bool
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class ValidatedGpuChange:
+    """通過檢查的顯卡調整：``target_node`` 是要搬去的節點，None＝不搬。"""
+
+    current: list[VmGpu]
+    requested: list[GpuSpec]
+    target_node: str | None
+
+
+def _key(gpu: GpuSpec | VmGpu) -> GpuKey:
+    return gpu.mapping_id, gpu.mdev_profile or None
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+# ---------------------------------------------------------------------------
+# 時段
+# ---------------------------------------------------------------------------
+
+
+def occupancy_window(session: Session, vmid: int) -> tuple[datetime, datetime]:
+    """這台機器佔著顯卡的時段：現在到實際到期當天的最後一刻（UTC）；無期限用
+    ``open_ended_window_end``。"""
+    now = _utc_now()
+    resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
+    expiry = expiry_service.effective_expiry(
+        resource, expiry_service.window_request(session, vmid)
+    )
+    if expiry is None:
+        return now, open_ended_window_end(now)
+    return now, expiry_service.end_of_day(expiry)
+
+
+# ---------------------------------------------------------------------------
+# 挑節點
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Lookups:
+    """一次挑節點或列選項共用的查詢結果，每一項只問一次 PVE 或資料庫。
+
+    ``free``：mapping → 各節點的空位；``profiles``：(mapping, 節點) → 建得出來的
+    規格；``blockers``：目標節點 → 搬不過去的原因；``current``：機器目前的卡。
+    """
+
+    session: Session
+    vmid: int
+    node: str
+    exclude_request_id: uuid.UUID | None = None
+    blockers: dict[str, list[str]] = field(default_factory=dict)
+    current: list[VmGpu] | None = None
+    window: tuple[datetime, datetime] | None = None
+    nodes: dict[str, tuple[int, bool]] | None = None
+    free: dict[str, dict[str, int]] = field(default_factory=dict)
+    profiles: dict[tuple[str, str], list[str] | None] = field(default_factory=dict)
+    unreadable: frozenset[str] | None = None
+    capacity: dict[str, frozenset[str]] = field(default_factory=dict)
+
+    def unreadable_nodes(self) -> frozenset[str]:
+        """用量掃描裡用量不明的節點（那裡的空位一律算 0，見
+        ``gpu_assignment_service.usage_unreadable_nodes``）。"""
+        if self.unreadable is None:
+            self.unreadable = gpu_assignment_service.usage_unreadable_nodes()
+        return self.unreadable
+
+    def could_host(self, needed: Counter[str], node: str) -> bool:
+        """``node`` 上是不是每一種要的卡都有名額（不管現在用掉多少）。"""
+        for mapping_id in needed:
+            if mapping_id not in self.capacity:
+                self.capacity[mapping_id] = gpu_assignment_service.nodes_with_capacity(
+                    mapping_id
+                )
+            if node not in self.capacity[mapping_id]:
+                return False
+        return True
+
+    def attached(self) -> list[VmGpu]:
+        if self.current is None:
+            self.current = gpu_assignment_service.list_vm_gpus(self.node, self.vmid)
+        return self.current
+
+    def free_slots(self, mapping_id: str) -> dict[str, int]:
+        if mapping_id not in self.free:
+            if self.window is None:
+                self.window = occupancy_window(self.session, self.vmid)
+            self.free[mapping_id] = gpu_assignment_service.free_slots_by_node(
+                mapping_id,
+                session=self.session,
+                node=self.node,
+                vmid=self.vmid,
+                window=self.window,
+                exclude_request_id=self.exclude_request_id,
+            )
+        return self.free[mapping_id]
+
+    def creatable(self, mapping_id: str, node: str) -> list[str] | None:
+        key = (mapping_id, node)
+        if key not in self.profiles:
+            self.profiles[key] = gpu_assignment_service.creatable_profiles_on(
+                node, mapping_id
+            )
+        return self.profiles[key]
+
+    def node_rows(self) -> dict[str, tuple[int, bool]]:
+        """節點名稱 → (priority, enabled)；不在 proxmox_nodes 的節點當成啟用。"""
+        if self.nodes is None:
+            self.nodes = {
+                row.name: (int(row.priority), bool(row.enabled))
+                for row in proxmox_node_repo.get_all_nodes(self.session)
+            }
+        return self.nodes
+
+    def blockers_for(self, target: str) -> list[str]:
+        if target not in self.blockers:
+            # 經模組屬性呼叫，測試才換得到替身
+            self.blockers[target] = gpu_move_check.move_blockers(
+                self.session,
+                vmid=self.vmid,
+                source_node=self.node,
+                target_node=target,
+                exclude_request_id=self.exclude_request_id,
+            )
+        return self.blockers[target]
+
+
+def resolve_node(
+    session: Session,
+    *,
+    vmid: int,
+    node: str,
+    requested: Sequence[GpuSpec],
+    exclude_request_id: uuid.UUID | None = None,
+    blockers_cache: dict[str, list[str]] | None = None,
+) -> NodeResolution:
+    """機器（在 ``node`` 上）要掛 ``requested`` 這組卡時，套用後要在哪個節點。
+
+    ``blockers_cache``：目標節點 → ``gpu_move_check.move_blockers`` 的結果，同一次呼叫的多組
+    申請可以共用，每個目標節點只算一次。
+    """
+    lookups = _Lookups(
+        session=session,
+        vmid=vmid,
+        node=node,
+        exclude_request_id=exclude_request_id,
+        blockers=blockers_cache if blockers_cache is not None else {},
+    )
+    return _resolve(lookups, requested)
+
+
+def _resolve(lookups: _Lookups, requested: Sequence[GpuSpec]) -> NodeResolution:
+    node = lookups.node
+    if not requested:
+        return NodeResolution(node, False, None)
+    needed = Counter(spec.mapping_id for spec in requested)
+    eligible = _eligible_nodes(lookups, needed)
+    fits = {
+        mapping_id: {
+            name
+            for name in eligible
+            if _mapping_fits(lookups, requested, mapping_id, count, name)
+        }
+        for mapping_id, count in needed.items()
+    }
+    qualifying = set.intersection(*fits.values())
+    if node in qualifying:
+        return NodeResolution(node, False, None)
+    unreadable = lookups.unreadable_nodes()
+    if node in unreadable and lookups.could_host(needed, node):
+        # 目前節點有這些卡、但讀不到用量，不確定放不放得下：不為了一次讀取失敗
+        # 把機器搬走，請稍後再試
+        return NodeResolution(None, False, t("gpu_change.usage_unreadable", node=node))
+    candidates = sorted(
+        qualifying - {node} - unreadable, key=lambda name: _priority(lookups, name)
+    )
+    for target in candidates:
+        if not lookups.blockers_for(target):
+            return NodeResolution(target, True, None)
+    if candidates:
+        first = candidates[0]
+        reasons = t("gpu_change.reason_separator").join(lookups.blockers_for(first))
+        return NodeResolution(
+            None, False, t("gpu_change.move_blocked", node=first, reasons=reasons)
+        )
+    # 只有讀不到的節點可能有空位：說讀不到，不說沒有空位
+    unknown = sorted(
+        (
+            name
+            for name in eligible
+            if name in unreadable and lookups.could_host(needed, name)
+        ),
+        key=lambda name: _priority(lookups, name),
+    )
+    if unknown:
+        return NodeResolution(
+            None, False, t("gpu_change.usage_unreadable", node=unknown[0])
+        )
+    # Counter 保留插入順序：取申請清單裡第一個哪裡都放不下的卡
+    full = next((mapping_id for mapping_id in needed if not fits[mapping_id]), None)
+    if full is not None:
+        return NodeResolution(None, False, t("gpu_change.gpu_full", mapping_id=full))
+    return NodeResolution(None, False, t("gpu_change.no_node_fits"))
+
+
+def _eligible_nodes(lookups: _Lookups, needed: Counter[str]) -> list[str]:
+    """機器所在連線上可以選的節點：啟用的，加上目前節點（停用了也算）。"""
+    names = {lookups.node}
+    for mapping_id in needed:
+        names.update(lookups.free_slots(mapping_id))
+    rows = lookups.node_rows()
+    return sorted(
+        name
+        for name in names
+        if name == lookups.node or rows.get(name, (_DEFAULT_PRIORITY, True))[1]
+    )
+
+
+def _priority(lookups: _Lookups, name: str) -> tuple[int, str]:
+    return lookups.node_rows().get(name, (_DEFAULT_PRIORITY, True))[0], name
+
+
+def _new_cards(
+    lookups: _Lookups, requested: Sequence[GpuSpec], node: str
+) -> list[bool]:
+    """``requested`` 每一張在 ``node`` 上要不要新掛。
+
+    留在目前節點時，已經掛著的（同 mapping、同規格，依多重集合）保留不動；搬到
+    別的節點時每一張都要重新掛。
+    """
+    if node != lookups.node:
+        return [True] * len(requested)
+    kept = Counter(_key(gpu) for gpu in lookups.attached())
+    flags: list[bool] = []
+    for spec in requested:
+        key = _key(spec)
+        flags.append(kept[key] <= 0)
+        kept[key] -= 1
+    return flags
+
+
+def _profile_ok(creatable: list[str] | None, spec: GpuSpec) -> bool:
+    if creatable is None:
+        # 裸直通卡沒有 vGPU 規格可選
+        return not spec.mdev_profile
+    if spec.mdev_profile:
+        return spec.mdev_profile in creatable
+    return bool(creatable)
+
+
+def _mapping_fits(
+    lookups: _Lookups,
+    requested: Sequence[GpuSpec],
+    mapping_id: str,
+    count: int,
+    node: str,
+) -> bool:
+    """這個 mapping 要的張數在 ``node`` 上有沒有空位、要新掛的規格建不建得出來。"""
+    if lookups.free_slots(mapping_id).get(node, 0) < count:
+        return False
+    checked = [
+        spec
+        for spec, new in zip(
+            requested, _new_cards(lookups, requested, node), strict=True
+        )
+        if new and spec.mapping_id == mapping_id
+    ]
+    if not checked:
+        return True
+    creatable = lookups.creatable(mapping_id, node)
+    return all(_profile_ok(creatable, spec) for spec in checked)
+
+
+# ---------------------------------------------------------------------------
+# 送單、核准、套用共用的檢查
+# ---------------------------------------------------------------------------
+
+
+def _is_qemu(resource_info: Mapping[str, Any]) -> bool:
+    return resource_info.get("type") == "qemu"
+
+
+def _require_qemu(resource_info: Mapping[str, Any]) -> None:
+    if not _is_qemu(resource_info):
+        raise BadRequestError(t("gpu_change.vm_only"))
+
+
+def _is_converting_to_template(session: Session, vmid: int) -> bool:
+    """這台機器正在轉成範本（範本列是 ``creating``，含資源回收桶裡的）。
+
+    ``platform_template_vmids`` 只認 ready／updating，轉換中的母機要另外查；
+    轉換失敗（``failed``）的機器照舊是一般機器。轉範本那邊在同一把交易鎖裡先查
+    「顯卡調整套用中」再把範本列寫成 ``creating``（``template_service``）。
+    """
+    statement = with_trashed(
+        select(VMTemplate.id)
+        .where(VMTemplate.pve_vmid == vmid)
+        .where(VMTemplate.status == VMTemplateStatus.creating)
+    )
+    return session.exec(statement).first() is not None
+
+
+def _is_template(
+    session: Session, *, vmid: int, resource_info: Mapping[str, Any]
+) -> bool:
+    """PVE 範本、平台範本的母機（含資源回收桶裡的範本）、正在轉成範本的機器，
+    或範本更新循環進行中的暫存母機（和刪除共用 ``deletion_service`` 的判斷）。"""
+    if resource_info.get("template") == 1:
+        return True
+    if vmid in proxmox_service.platform_template_vmids(db_engine=session.get_bind()):
+        return True
+    if _is_converting_to_template(session, vmid):
+        return True
+    resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
+    return (
+        resource is not None
+        and deletion_service.updating_template_of_temp_vm(session, resource) is not None
+    )
+
+
+def _require_valid_format(requested: Sequence[GpuSpec]) -> None:
+    # mapping id 與 mdev 會被組進 hostpci 的值、mapping id 還會當成 URL 路徑片段
+    for spec in requested:
+        if not gpu_service.is_valid_mapping_id(spec.mapping_id):
+            raise BadRequestError(
+                t("provisioning.gpu_mapping_id_invalid", mapping_id=spec.mapping_id)
+            )
+        if spec.mdev_profile and not gpu_service.is_valid_mdev_profile(
+            spec.mdev_profile
+        ):
+            raise BadRequestError(
+                t("provisioning.gpu_mdev_profile_invalid", profile=spec.mdev_profile)
+            )
+
+
+def _require_mappings_exist(node: str, requested: Sequence[GpuSpec]) -> None:
+    """每個 mapping 都要在機器所在的連線上（同名 mapping 可能在別的連線也有）。
+
+    連線上的 mapping 只列一次。列不出來（連線、認證、逾時）時例外原樣往上，
+    不說成「找不到顯卡」。
+    """
+    if not requested:
+        return
+    mappings = proxmox_service.list_pci_mappings(get_proxmox_api_for_node(node))
+    existing = {str(mapping.get("id", "")) for mapping in mappings}
+    for mapping_id in dict.fromkeys(spec.mapping_id for spec in requested):
+        if mapping_id not in existing:
+            raise BadRequestError(
+                t("gpu_change.mapping_not_found", mapping_id=mapping_id)
+            )
+
+
+def _require_single(requested: Sequence[GpuSpec], current: Sequence[VmGpu]) -> None:
+    if len(requested) > 1:
+        raise BadRequestError(t("gpu_change.single_gpu_only"))
+    if len(current) >= 2:
+        raise BadRequestError(t("gpu_change.multi_gpu_admin_only"))
+
+
+def _fill_profiles(
+    lookups: _Lookups, requested: Sequence[GpuSpec], chosen: str
+) -> list[GpuSpec]:
+    """沒指定規格的 vGPU 卡補成選定節點上 VRAM 最小的規格。
+
+    只補 ``_resolve`` 在這個節點上檢查過的卡，用同一次的查詢結果：那時已確認
+    沒指定規格的 vGPU 卡建得出至少一種，所以清單不會是空的。保留不動的卡原樣留著。
+    """
+    filled: list[GpuSpec] = []
+    flags = _new_cards(lookups, requested, chosen)
+    for spec, new in zip(requested, flags, strict=True):
+        if new and not spec.mdev_profile:
+            creatable = lookups.creatable(spec.mapping_id, chosen)
+            if creatable is not None:
+                spec = GpuSpec(spec.mapping_id, creatable[0])
+        filled.append(spec)
+    return filled
+
+
+def validate_gpu_change(
+    session: Session,
+    *,
+    vmid: int,
+    resource_info: dict[str, Any],
+    requested: Sequence[GpuSpec],
+    enforce_single: bool,
+    exclude_request_id: uuid.UUID | None = None,
+    allow_no_change: bool = False,
+) -> ValidatedGpuChange:
+    """送單、核准、套用共用的檢查，不通過拋 BadRequestError（回收桶裡的機器照
+    ``ensure_not_in_recycle_bin`` 拋的例外）。
+
+    ``enforce_single``：一般使用者只能申請一張、機器已有多張時不能送。通過後
+    ``requested`` 是補好 vGPU 規格的清單，``target_node`` 是要搬去的節點。
+
+    ``allow_no_change``：只跳過「和目前一樣」那一項，其餘照查。只有開始套用時
+    傳 True：上一次可能已經套用、只是讀回失敗，重試要交給 runner 直接成功。
+    """
+    _require_qemu(resource_info)
+    access.ensure_not_in_recycle_bin(session=session, vmid=vmid)
+    if _is_template(session, vmid=vmid, resource_info=resource_info):
+        raise BadRequestError(t("gpu_change.template_not_allowed"))
+    _require_valid_format(requested)
+    node = str(resource_info["node"])
+    _require_mappings_exist(node, requested)
+    current = gpu_assignment_service.list_vm_gpus(node, vmid)
+    if enforce_single:
+        _require_single(requested, current)
+    if not allow_no_change and gpu_assignment_service.same_gpus(current, requested):
+        raise BadRequestError(t("gpu_change.no_change"))
+    lookups = _Lookups(
+        session=session,
+        vmid=vmid,
+        node=node,
+        exclude_request_id=exclude_request_id,
+        current=current,
+    )
+    resolution = _resolve(lookups, requested)
+    if resolution.node is None:
+        assert resolution.reason is not None
+        raise BadRequestError(resolution.reason)
+    filled = _fill_profiles(lookups, requested, resolution.node)
+    # 補出來的規格可能剛好就是現在掛的（只寫 gpu0、補出來也是目前的 nvidia-4）
+    if not allow_no_change and gpu_assignment_service.same_gpus(current, filled):
+        raise BadRequestError(t("gpu_change.no_change"))
+    return ValidatedGpuChange(
+        current=current,
+        requested=filled,
+        target_node=resolution.node if resolution.needs_move else None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 畫面用
+# ---------------------------------------------------------------------------
+
+
+def vm_gpus_public(
+    session: Session, *, vmid: int, resource_info: dict[str, Any], fixed_spec: bool
+) -> VmGpusPublic:
+    """機器目前掛的顯卡（型號與 vGPU 規格名稱），以及能不能調整。
+
+    LXC 沒有顯卡、不讀設定；範本的母機與規格固定的機器照樣列出掛著的卡。
+    """
+    node = str(resource_info["node"])
+    if not _is_qemu(resource_info):
+        return VmGpusPublic(data=[], node=node, adjustable=False, locked_reason="lxc")
+    data = gpu_assignment_service.describe_gpus(
+        node, gpu_assignment_service.list_vm_gpus(node, vmid)
+    )
+    locked_reason: Literal["template", "fixed_spec"] | None = None
+    if _is_template(session, vmid=vmid, resource_info=resource_info):
+        locked_reason = "template"
+    elif fixed_spec:
+        locked_reason = "fixed_spec"
+    return VmGpusPublic(
+        data=data,
+        node=node,
+        adjustable=locked_reason is None,
+        locked_reason=locked_reason,
+    )
+
+
+def gpu_options(
+    session: Session,
+    *,
+    vmid: int,
+    resource_info: dict[str, Any],
+    mode: Literal["replace", "add"],
+) -> VmGpuOptionsPublic:
+    """這台機器可以選的顯卡，來源是 ``list_gpu_options(node)``（已限同連線）。
+
+    ``replace``：只要這一張；``add``：目前掛的（照原規格）再加這一張。每張卡各挑
+    一次節點，同一次呼叫內空位、規格與搬移阻礙都只查一次。
+    """
+    _require_qemu(resource_info)
+    node = str(resource_info["node"])
+    lookups = _Lookups(session=session, vmid=vmid, node=node)
+    base = (
+        [GpuSpec(gpu.mapping_id, gpu.mdev_profile) for gpu in lookups.attached()]
+        if mode == "add"
+        else []
+    )
+    data = [
+        _option(lookups, option, base) for option in gpu_service.list_gpu_options(node)
+    ]
+    return VmGpuOptionsPublic(data=data, current_node=node)
+
+
+def _option(
+    lookups: _Lookups, option: GPUSummary, base: Sequence[GpuSpec]
+) -> VmGpuOption:
+    resolution = _resolve(lookups, [*base, GpuSpec(option.mapping_id)])
+    chosen = resolution.node
+    creatable = lookups.creatable(option.mapping_id, chosen) if chosen else None
+    profiles = [
+        profile.model_copy(
+            update={
+                "creatable": creatable is not None and profile.mdev_type in creatable
+            }
+        )
+        for profile in option.profiles
+    ]
+    return VmGpuOption(
+        **option.model_dump(exclude={"profiles"}),
+        profiles=profiles,
+        selectable=chosen is not None,
+        blocked_reason=resolution.reason,
+        needs_move=resolution.needs_move,
+        target_node=chosen if resolution.needs_move else None,
+        node_free=lookups.free_slots(option.mapping_id).get(chosen, 0) if chosen else 0,
+    )
+
+
+__all__ = [
+    "NodeResolution",
+    "ValidatedGpuChange",
+    "gpu_options",
+    "occupancy_window",
+    "resolve_node",
+    "validate_gpu_change",
+    "vm_gpus_public",
+]

@@ -164,6 +164,14 @@ def _connection_keys() -> list[int | None]:
     return [None]
 
 
+def list_connection_keys() -> list[int | None]:
+    """``iter_connection_clients`` 會走的所有連線 key，連不上而被它略過的也在內。
+
+    呼叫端拿它和實際交得出 client 的連線比對，找出這次被略過的連線。
+    """
+    return _connection_keys()
+
+
 def iter_connection_clients():
     """Yield (connection_key, client) for every enabled connection.
 
@@ -1132,6 +1140,53 @@ def delete_backup(
     result = volume.delete()
     if isinstance(result, str) and result.startswith("UPID:"):
         basic_blocking_task_status(node, result, timeout_seconds=wait_timeout_seconds)
+
+
+# ---------------------------------------------------------------------------
+# Offline migration (same cluster)
+# ---------------------------------------------------------------------------
+
+
+def migrate_vm(
+    node: str,
+    vmid: int,
+    target: str,
+    *,
+    with_local_disks: bool,
+    targetstorage: str | None = None,
+    timeout_seconds: float,
+) -> None:
+    """POST /nodes/{node}/qemu/{vmid}/migrate：把關機的 VM 離線搬到同叢集的 ``target``。
+
+    - 一律 ``online=0``；機器要先關機，不做線上搬移。
+    - ``with_local_disks``：磁碟在節點本機 storage 時要帶，PVE 才會連磁碟一起複製；
+      ``targetstorage`` 有值時磁碟放到目標節點的這個 storage。
+    - 等待照 ``restore_backup``：任務失敗時 ``basic_blocking_task_status`` 拋的
+      ``ProxmoxError`` 已含 UPID 與 exitstatus，原樣往上拋；逾時（``TimeoutError``）
+      轉成 ``ProxmoxError``。逾時不會取消 PVE 端的任務，機器可能還在搬。
+    """
+    params: dict[str, Any] = {"target": target, "online": 0}
+    if with_local_disks:
+        params["with-local-disks"] = 1
+    if targetstorage:
+        params["targetstorage"] = targetstorage
+    try:
+        task = _resource_api(node, vmid, "qemu").migrate.post(**params)
+        try:
+            basic_blocking_task_status(node, task, timeout_seconds=timeout_seconds)
+        except TimeoutError as exc:
+            raise ProxmoxError(
+                f"Migration of VM {vmid} from {node} to {target} (task {task}) "
+                f"did not finish: {exc}"
+            ) from exc
+    finally:
+        # 搬移會改機器所在的節點：成功或半途失敗，快取的叢集清單都不可信
+        invalidate_cluster_resources_cache()
+
+
+def migrate_precheck(node: str, vmid: int, target: str) -> dict:
+    """GET /nodes/{node}/qemu/{vmid}/migrate?target=…：PVE 的搬移前檢查，原樣回傳。"""
+    return _resource_api(node, vmid, "qemu").migrate.get(target=target)
 
 
 # ---------------------------------------------------------------------------

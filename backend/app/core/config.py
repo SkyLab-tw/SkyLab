@@ -111,6 +111,10 @@ class Settings(BaseSettings):
     # LXC 終端機：沒有瀏覽器接著的保留連線上限，超過就先收最久沒人接的那個
     TERMINAL_MAX_DETACHED_SESSIONS: int = 100
 
+    # 顯卡調整需要換節點時，離線搬移（含複製本機磁碟）最多等幾秒；逾時當成失敗，
+    # PVE 端的搬移任務不會被取消
+    GPU_MIGRATE_TIMEOUT_SECONDS: float = 7200.0
+
     BACKEND_CORS_ORIGINS: Annotated[
         list[AnyUrl] | str, BeforeValidator(parse_cors)
     ] = []

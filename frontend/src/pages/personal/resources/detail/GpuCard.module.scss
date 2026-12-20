@@ -1,0 +1,81 @@
+/* GpuCard — 規格分頁的顯卡卡片。
+   卡片外框、標題、欄位、按鈕、清單列沿用 ResourceDetailPage／SpecificationsTab 的 class
+   （.card、.field、.btnPrimary、.keyList／.keyItem），和 CPU／記憶體／磁碟卡片是同一組；
+   這裡只放顯卡卡片自己的幾行文字與列內元素。 */
+
+.current {
+  margin: 0;
+  font-size: $font-size-14;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.gpuList {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+
+  /* 圖示跟著次要文字色 */
+  > li {
+    color: var(--color-text-secondary);
+  }
+}
+
+/* 名稱可以很長（型號 · vGPU 規格）：吃掉剩下的寬度、放不下截斷，完整名稱在 title */
+.gpuName {
+  flex: 1;
+  min-width: 0;
+  @include text-truncate;
+  font-size: $font-size-14;
+  font-weight: $font-weight-500;
+  color: var(--color-text-primary);
+}
+
+/* 列上的移除：破壞性動作的入口（點了才進確認框），壓到 32px 放進列裡 */
+.removeBtn {
+  @include btn-danger-outline;
+  @include btn-row-compact;
+  flex-shrink: 0;
+}
+
+/* 不能調整、多張由管理員管理：一般字級的說明列，圖示對齊第一行 */
+.note {
+  display: flex;
+  align-items: flex-start;
+  gap: $spacing-8;
+  margin: 0;
+  font-size: $font-size-14;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+
+  > :first-child {
+    flex-shrink: 0;
+    margin-top: 3px;
+  }
+}
+
+/* 選到要搬移的顯卡：講按下去會發生什麼（關機、搬移、再開機） */
+.moveNotice {
+  @include warn-notice;
+}
+
+/* 驅動提醒：淡色小字 */
+.hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+
+  > :first-child {
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+}
+
+/* 確認框內文的一句一行（會關機；要搬移時下一行說搬到哪） */
+.confirmLine {
+  display: block;
+}

@@ -1,0 +1,179 @@
+"""顯卡調整的三個端點（``resource_settings``）：權限與回應形狀。
+
+不用 conftest 的 ``client``／``db``（要真的 PostgreSQL）：建一個只掛這個 router 的
+FastAPI app，用 ``dependency_overrides`` 換掉「目前使用者」「資料庫 session」與
+「資源資訊」（後者原本會做擁有者檢查再查 PVE；換掉之後，擋人的只剩路由自己呼叫的
+``require_resource_management`` 與 ``AdminUser``，測得到路由有沒有呼叫它們）。
+service 以下走真的程式，PVE 換成 ``tests/services/test_spec_change_gpu`` 的替身。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from datetime import UTC, datetime
+
+import pytest
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+from sqlmodel import Session, select
+
+from app.api.deps.auth import get_current_user
+from app.api.deps.database import get_db
+from app.api.deps.proxmox import get_resource_info
+from app.api.routes import resource_settings
+from app.core.i18n import t
+from app.exceptions import AppError
+from app.models import Resource, SpecChangeRequest, User
+from tests.services.test_spec_change_gpu import (
+    VMID,
+    Env,
+    gpu,
+    make_env,
+    memory_session,
+)
+
+BASE = f"/api/v1/resources/{VMID}"
+
+
+@pytest.fixture()
+def session() -> Iterator[Session]:
+    yield from memory_session()
+
+
+@pytest.fixture()
+def env(monkeypatch: pytest.MonkeyPatch, session: Session) -> Env:
+    environment = make_env(monkeypatch, session)
+    environment.world.gpus.attached = [gpu(0, "gpu0")]
+    environment.world.gpus.free = {"gpu0": {"pve-a": 1}, "gpu1": {"pve-a": 1}}
+    environment.world.gpus.profiles = {("gpu1", "pve-a"): ["nvidia-4"]}
+    return environment
+
+
+def _client(env: Env, user: User) -> TestClient:
+    app = FastAPI()
+    app.include_router(resource_settings.router, prefix="/api/v1")
+
+    @app.exception_handler(AppError)
+    async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
+        # 和 app.main 的全域 handler 一樣
+        return JSONResponse(
+            status_code=exc.status_code, content={"detail": exc.message}
+        )
+
+    def db() -> Iterator[Session]:
+        yield env.session
+
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_db] = db
+    app.dependency_overrides[get_resource_info] = lambda vmid: {
+        "vmid": vmid,
+        "node": "pve-a",
+        "type": "qemu",
+        "name": "gpu-vm",
+    }
+    return TestClient(app)
+
+
+def _requests(env: Env) -> list[SpecChangeRequest]:
+    env.session.expire_all()
+    return list(env.session.exec(select(SpecChangeRequest)).all())
+
+
+def test_put_gpus_requires_admin(env: Env) -> None:
+    body = {"gpus": [{"mapping_id": "gpu1", "mdev_profile": None}]}
+    for user in (env.owner, env.stranger):
+        response = _client(env, user).put(f"{BASE}/gpus", json=body)
+        assert response.status_code == 403, response.text
+    assert _requests(env) == []
+    assert env.pve.calls == []
+
+
+def test_put_gpus_by_admin_is_accepted(env: Env) -> None:
+    body = {
+        "gpus": [
+            {"mapping_id": "gpu0", "mdev_profile": None},
+            {"mapping_id": "gpu1", "mdev_profile": ""},
+        ]
+    }
+    response = _client(env, env.admin).put(f"{BASE}/gpus", json=body)
+
+    assert response.status_code == 202, response.text
+    payload = response.json()
+    assert payload["task_id"] == f"spec-apply-{payload['request']['id']}"
+    request = payload["request"]
+    assert request["change_type"] == "gpu"
+    assert request["direct"] is True
+    assert request["user_id"] == str(env.owner.id)
+    assert request["reviewer_name"] == "Admin A"
+    assert request["apply_started_at"] is not None
+    assert [item["label"] for item in request["requested_gpus"]] == [
+        "RTX 4090",
+        "NVIDIA A100 80GB · A100-4C",
+    ]
+    assert [item["mapping_id"] for item in request["current_gpus"]] == ["gpu0"]
+    assert request["current_node"] == "pve-a"
+    assert len(env.submitted) == 1
+
+
+def test_put_gpus_validates_body(env: Env) -> None:
+    client = _client(env, env.admin)
+    too_many = {"gpus": [{"mapping_id": "gpu0"}] * 17}
+    assert client.put(f"{BASE}/gpus", json=too_many).status_code == 422
+    assert client.put(f"{BASE}/gpus", json={}).status_code == 422
+    expected_too_many = {"gpus": [], "expected": [{"mapping_id": "gpu0"}] * 17}
+    assert client.put(f"{BASE}/gpus", json=expected_too_many).status_code == 422
+    assert _requests(env) == []
+
+
+def test_put_gpus_passes_expected_to_service(env: Env) -> None:
+    """畫面上的「目前掛的」和 PVE 不同：路由把 ``expected`` 交給 service，回 409。"""
+    client = _client(env, env.admin)
+    body = {
+        "gpus": [{"mapping_id": "gpu1", "mdev_profile": "nvidia-4"}],
+        "expected": [],
+    }
+
+    response = client.put(f"{BASE}/gpus", json=body)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == t("gpu_change.current_changed")
+    assert _requests(env) == []
+
+    body["expected"] = [{"mapping_id": "gpu0", "mdev_profile": None}]
+    assert client.put(f"{BASE}/gpus", json=body).status_code == 202
+
+
+def test_get_gpus_and_options_require_management(env: Env) -> None:
+    stranger = _client(env, env.stranger)
+    assert stranger.get(f"{BASE}/gpus").status_code == 403
+    assert stranger.get(f"{BASE}/gpu-options").status_code == 403
+    assert env.vm_gpu_calls == []
+
+    owner = _client(env, env.owner)
+    gpus = owner.get(f"{BASE}/gpus")
+    assert gpus.status_code == 200, gpus.text
+    assert gpus.json()["adjustable"] is True
+    assert [item["mapping_id"] for item in gpus.json()["data"]] == ["gpu0"]
+
+    options = owner.get(f"{BASE}/gpu-options")
+    assert options.status_code == 200, options.text
+    assert options.json()["current_node"] == "pve-a"
+    # 兩種模式權限相同；模式只影響清單怎麼算
+    assert owner.get(f"{BASE}/gpu-options", params={"mode": "add"}).status_code == 200
+    assert owner.get(f"{BASE}/gpu-options", params={"mode": "bogus"}).status_code == 422
+
+
+def test_gpu_routes_hide_trashed_machine_from_admin(env: Env) -> None:
+    resource = env.session.get(Resource, VMID)
+    resource.trashed_at = datetime.now(UTC)
+    resource.trashed_by_id = env.admin.id
+    env.session.add(resource)
+    env.session.commit()
+    admin = _client(env, env.admin)
+
+    assert admin.get(f"{BASE}/gpus").status_code == 404
+    assert admin.get(f"{BASE}/gpu-options").status_code == 404
+    assert admin.put(f"{BASE}/gpus", json={"gpus": []}).status_code == 404
+    assert env.vm_gpu_calls == []
+    assert env.pve.calls == []

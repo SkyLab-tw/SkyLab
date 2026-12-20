@@ -1,6 +1,6 @@
 # Request Review
 
-Request Review is where an administrator approves or rejects the two kinds of requests users submit: **Creation Request** (a new VM or LXC container for a usage window) and **Spec Change** (more CPU, memory or disk, a later expiry date, or a teacher's request to change an existing machine to no expiry). Sidebar: Review → Request Review. Path: `/request-review`.
+Request Review is where an administrator approves or rejects the two kinds of requests users submit: **Creation Request** (a new VM or LXC container for a usage window) and **Spec Change** (more CPU, memory or disk, a GPU change, a later expiry date, or a teacher's request to change an existing machine to no expiry). Sidebar: Review → Request Review. Path: `/request-review`.
 
 AI API key requests are handled separately in [AI API review](/manual/ai-api-review). Machine deletions are carried out automatically by background jobs and never appear here.
 
@@ -94,6 +94,18 @@ Administrators only. Listing all requests, loading the resource assessment and s
 
 ![Check a past decision (numbers match the steps above)](/manual-shots/en/request-review/s08.webp)
 
+### Approve a GPU change
+
+A GPU change asks to give a VM a GPU, to change its GPU for another one, or to remove it. Users submit it from the machine's **Specifications** tab (see [Resource Detail](/manual/resource-detail)), and it is reviewed like other spec changes, with these differences.
+
+1. Click the pending GPU change. **Change Type** reads **GPU**, **Spec / Summary** shows "GPU `<now>` → `<requested>`" ("None" when there is no GPU on that side), and **GPU** lists the GPUs requested.
+2. **Node / VMID** shows two nodes, for example "pve-02 → pve-03", when the machine has to move to the node with that GPU: the node the machine is on now, and the node it will be moved to when the change is applied. Without a move it shows the VMID.
+3. Click **Approve**. The platform checks again, with the machine as it is now, that the GPU still has a free slot and that the machine can still be moved; if not, the approval is refused and the message says why. The node to move to is worked out again at this point, so it can differ from the one shown before. GPU changes are not checked against quotas.
+4. Once approved, the GPU's slot is reserved for the request and, when the machine has to move, so are the CPU, memory and disk it needs on the new node. The reservation does not expire: it lasts until the requester applies the change on the machine's **Specifications** tab or the request is cancelled, and until then the request shows **Awaiting apply**. The requester can cancel it too; to release a change nobody is going to apply, cancel it yourself with **Cancel Request** on that tab.
+5. GPU changes an administrator made directly on a machine's **Specifications** tab are listed here too, already approved. The requester is the machine's owner; "Changed directly by an administrator (`<name>`)" follows the owner's name and replaces the reason. There was no review, so it has no **Review Notes** box.
+
+![Approve a GPU change (numbers match the steps above)](/manual-shots/en/request-review/s09.webp)
+
 ## Fields and options
 
 | Field | Meaning | Notes |
@@ -104,7 +116,7 @@ Administrators only. Listing all requests, loading the resource assessment and s
 | Cancelled | Withdrawn by the requester | Appears under All |
 | Expired | The usage window ended before the request was decided, or before a machine was created | Creation requests only |
 | Review Notes | Your note to the requester | Optional; cleared when you pick another request |
-| Node / VMID | Projected node (creation) or VMID (spec change) | The projected node comes from the assessment |
+| Node / VMID | Projected node (creation) or VMID (spec change) | The projected node comes from the assessment. A GPU change that moves the machine shows "current node → new node" instead |
 
 ## Limits and behaviour to know
 
@@ -112,7 +124,7 @@ Administrators only. Listing all requests, loading the resource assessment and s
 - A creation request whose usage window has already ended cannot be approved.
 - A request that someone else has already reviewed cannot be reviewed again; reload the list.
 - Pending requests whose window ends without a decision are marked **Expired** automatically, and so are approved requests whose window ends before a machine is created.
-- Spec change approval checks the requester's quota. When an administrator changes specs or the expiry date directly on a machine's detail page, no request is created and nothing appears here; a direct expiry change also closes that machine's pending extension request, which then leaves **Pending**.
+- Spec change approval checks the requester's quota; GPU changes are not checked against quotas. When an administrator changes CPU, memory, disk or the expiry date directly on a machine's detail page, no request is created and nothing appears here; a direct expiry change also closes that machine's pending extension request, which then leaves **Pending**. A GPU change an administrator makes directly does create a request, already approved, so its progress can be followed here, on the owner's My Requests and in Background Jobs.
 - A creation request with no end date, once approved, holds the node's resources and the requested GPU from its start time onward, and the resource assessment is calculated over that range. Before approving, make sure the machine really has to run long term.
 - When an expiry is extended or removed, the approval is refused if someone else's approved GPU request, not started yet, falls in the added period; the message says from which day that request starts.
 

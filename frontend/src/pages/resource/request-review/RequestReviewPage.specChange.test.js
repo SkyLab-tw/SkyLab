@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, test } from "vitest";
 
 import i18n from "../../../i18n";
-import { changeTypeLabel, specChangeLabel, specRequestTitle } from "./RequestReviewPage";
+import { changeTypeLabel, normalizeSpecRequest, specChangeLabel, specRequestTitle } from "./RequestReviewPage";
 
 // en／ja 語系檔改為用到才載入；三語都要有譯文
 beforeAll(() => i18n.loadLanguages(["en", "ja"]));
@@ -12,7 +12,7 @@ describe("規格調整的審核欄位", () => {
   test("變更類型顯示三語標籤，不是後端的 enum 值", () => {
     for (const lng of ["zh-TW", "en", "ja"]) {
       const t = tFor(lng);
-      for (const type of ["cpu", "memory", "disk", "combined", "expiry"]) {
+      for (const type of ["cpu", "memory", "disk", "combined", "expiry", "gpu"]) {
         const label = changeTypeLabel(type, t);
         expect(label, `${lng} ${type}`).not.toBe(type === "cpu" ? "cpu" : type);
         expect(label, `${lng} ${type}`).not.toContain("RequestReviewPage.");
@@ -24,8 +24,14 @@ describe("規格調整的審核欄位", () => {
 
   test("沒見過的類型照原樣顯示，沒有類型顯示 -", () => {
     const t = tFor("zh-TW");
-    expect(changeTypeLabel("gpu", t)).toBe("gpu");
+    expect(changeTypeLabel("somethingElse", t)).toBe("somethingElse");
     expect(changeTypeLabel(null, t)).toBe("-");
+  });
+
+  test("changeTypeLabel(\"gpu\") 是「顯卡」", () => {
+    expect(changeTypeLabel("gpu", tFor("zh-TW"))).toBe("顯卡");
+    expect(changeTypeLabel("gpu", tFor("en"))).not.toBe("顯卡");
+    expect(changeTypeLabel("gpu", tFor("ja"))).not.toBe("顯卡");
   });
 
   test("記憶體跟建立申請一樣以 GB 顯示，箭頭與到期日一致", () => {
@@ -71,5 +77,148 @@ describe("規格調整的審核欄位", () => {
       expect(specChangeLabel(request, tFor(lng)), lng).not.toContain("RequestReviewPage.");
       expect(specChangeLabel(request, tFor(lng)), lng).not.toContain("null");
     }
+  });
+});
+
+describe("顯卡申請的審核欄位", () => {
+  /* 形狀照後端 SpecChangeRequestPublic（task-8 報告擷取的實際回應） */
+  const gpuRequest = (overrides = {}) => ({
+    id: "d0393e07",
+    vmid: 150,
+    resource_name: "gpu-vm",
+    resource_exists: true,
+    user_id: "owner-id",
+    user_email: "owner@example.com",
+    user_full_name: "Owner O",
+    change_type: "gpu",
+    reason: "Need a GPU for the deep learning course",
+    current_cpu: null,
+    current_memory: null,
+    current_disk: null,
+    requested_cpu: null,
+    requested_memory: null,
+    requested_disk: null,
+    current_expiry_date: null,
+    requested_expiry_date: null,
+    requested_no_expiry: false,
+    status: "pending",
+    reviewer_id: null,
+    review_comment: null,
+    reviewed_at: null,
+    applied_at: null,
+    apply_started_at: null,
+    apply_error: null,
+    apply_status: null,
+    created_at: "2026-12-17T04:01:29.792881",
+    current_gpus: [{ mapping_id: "gpu1", mdev_profile: "nvidia-4", label: "NVIDIA A100 80GB · A100-4C" }],
+    requested_gpus: [{ mapping_id: "gpu0", mdev_profile: null, label: "RTX 4090" }],
+    current_node: "pve-a",
+    target_node: "pve-b",
+    direct: false,
+    reviewer_name: null,
+    ...overrides,
+  });
+
+  test("normalizeSpecRequest 顯卡申請", () => {
+    const t = tFor("zh-TW");
+    const row = normalizeSpecRequest(gpuRequest(), t);
+    expect(row.gpuText).toBe("RTX 4090");
+    expect(row.nodeText).toBe("pve-a → pve-b");
+    expect(row.paramText).toBe("顯卡");
+    expect(row.user).toBe("Owner O");
+    expect(row.directText).toBeNull();
+    expect(row.reason).toBe("Need a GPU for the deep learning course");
+
+    const direct = normalizeSpecRequest(
+      gpuRequest({
+        direct: true,
+        status: "approved",
+        reason: "Direct GPU change by admin",
+        reviewer_name: "Admin A",
+        target_node: null,
+      }),
+      t,
+    );
+    /* 申請人照舊是機器擁有者，另外一欄寫是哪位管理員做的 */
+    expect(direct.user).toBe("Owner O");
+    expect(direct.userSubtext).toBe("owner@example.com");
+    expect(direct.directText).toBe("管理員直接調整（執行者：Admin A）");
+    /* 後端固定的英文理由不顯示，理由框改寫這一句 */
+    expect(direct.reason).toBe("管理員直接調整（執行者：Admin A）");
+    /* 不用搬：節點欄照舊是 VMID */
+    expect(direct.nodeText).toBe("VMID 150");
+  });
+
+  test("normalizeSpecRequest 不知道目前節點但要搬時寫「→ 目標節點」，不寫 null", () => {
+    const row = normalizeSpecRequest(gpuRequest({ current_node: null }), tFor("zh-TW"));
+    expect(row.nodeText).toBe("→ pve-b");
+    expect(row.nodeText).not.toContain("null");
+  });
+
+  test("normalizeSpecRequest 目標節點就是目前節點時不算搬移", () => {
+    const row = normalizeSpecRequest(gpuRequest({ target_node: "pve-a" }), tFor("zh-TW"));
+    expect(row.nodeText).toBe("VMID 150");
+  });
+
+  test("拔掉全部顯卡時顯示「無」，不是語系 key（「無」在 personal 命名空間）", () => {
+    const request = gpuRequest({ requested_gpus: [], target_node: null });
+    expect(normalizeSpecRequest(request, tFor("zh-TW")).gpuText).toBe("無");
+    expect(specChangeLabel(request, tFor("zh-TW"))).toBe("顯卡 NVIDIA A100 80GB · A100-4C → 無");
+    for (const lng of ["en", "ja"]) {
+      const row = normalizeSpecRequest(request, tFor(lng));
+      expect(row.gpuText, lng).not.toContain("SpecRequest.");
+      expect(row.gpuText, lng).not.toBe("無");
+      expect(specChangeLabel(request, tFor(lng)), lng).not.toContain("SpecRequest.");
+    }
+  });
+
+  test("specChangeLabel 寫出多張顯卡的變化", () => {
+    const request = gpuRequest({
+      current_gpus: [{ mapping_id: "gpu0", mdev_profile: null, label: "RTX 4090" }],
+      requested_gpus: [
+        { mapping_id: "gpu0", mdev_profile: null, label: "RTX 4090" },
+        { mapping_id: "gpu1", mdev_profile: "nvidia-4", label: "NVIDIA A100 80GB · A100-4C" },
+      ],
+    });
+    expect(specChangeLabel(request, tFor("zh-TW")))
+      .toBe("顯卡 RTX 4090 → RTX 4090 + NVIDIA A100 80GB · A100-4C");
+    for (const lng of ["en", "ja"]) {
+      const text = specChangeLabel(request, tFor(lng));
+      expect(text, lng).not.toContain("RequestReviewPage.");
+      expect(text, lng).not.toContain("顯卡");
+      expect(text, lng).toContain("RTX 4090 + NVIDIA A100 80GB · A100-4C");
+      const direct = normalizeSpecRequest({ ...request, direct: true, reviewer_name: "Admin A" }, tFor(lng));
+      expect(direct.user, lng).toBe("Owner O");
+      expect(direct.directText, lng).toContain("Admin A");
+      expect(direct.directText, lng).not.toContain("RequestReviewPage.");
+      expect(direct.directText, lng).not.toContain("管理員");
+    }
+  });
+
+  test("非顯卡申請的 GPU、節點、申請人欄位照舊", () => {
+    const row = normalizeSpecRequest(
+      {
+        id: "x",
+        vmid: 223,
+        change_type: "cpu",
+        current_cpu: 2,
+        requested_cpu: 4,
+        user_full_name: "Student S",
+        user_email: "s@example.com",
+        status: "pending",
+        current_gpus: [],
+        requested_gpus: [],
+        current_node: null,
+        target_node: null,
+        direct: false,
+        reviewer_name: null,
+      },
+      tFor("zh-TW"),
+    );
+    expect(row.gpuText).toBe("-");
+    expect(row.nodeText).toBe("VMID 223");
+    expect(row.user).toBe("Student S");
+    expect(row.directText).toBeNull();
+    expect(row.specText).toBe("CPU 2 → 4");
   });
 });

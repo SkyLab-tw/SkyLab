@@ -32,6 +32,18 @@ function useColumns() {
 /* 超過此數量的 PCI 位址改以「範圍摘要 + 展開列」顯示，避免 SR-IOV 撐爆列高 */
 const PCI_COLLAPSE_THRESHOLD = 3;
 
+/* used_by 是一張一筆（一個 hostpci 一筆）：同一台 VM 在這個對應上掛了幾張就有幾筆同 vmid。
+   合併成一台一筆、記張數，標籤才不會重複（React key 也才不會撞）；順序照第一次出現 */
+function mergeVmUsage(usedBy) {
+  const byVmid = new Map();
+  for (const u of usedBy ?? []) {
+    const seen = byVmid.get(u.vmid);
+    if (seen) seen.count += 1;
+    else byVmid.set(u.vmid, { vmid: u.vmid, name: u.vm_name, status: u.status, count: 1 });
+  }
+  return [...byVmid.values()];
+}
+
 /* 將 backend GPUMappingDetail 攤平為前端列 */
 function flattenMappings(mappings) {
   return mappings.map((m) => {
@@ -61,11 +73,7 @@ function flattenMappings(mappings) {
       per_instance_vram_mb: m.per_instance_vram_mb,
       mdev_profile: m.mdev_profile,
       is_sriov: m.is_sriov,
-      vms: (m.used_by ?? []).map((u) => ({
-        vmid: u.vmid,
-        name: u.vm_name,
-        status: u.status,
-      })),
+      vms: mergeVmUsage(m.used_by),
     };
   });
 }
@@ -177,6 +185,7 @@ function VmChips({ vms }) {
         <span key={vm.vmid} className={styles.vmChip} title={t("GpuMgmtPage.vmidTitle", { vmid: vm.vmid })}>
           <MIcon name="computer" size={14} />
           <span>{vm.name || t("GpuMgmtPage.vmFallbackName", { vmid: vm.vmid })}</span>
+          {vm.count > 1 && <span className={styles.vmChipCount}>{t("GpuMgmtPage.vmChipCount", { count: vm.count })}</span>}
           <span
             className={`${styles.dot} ${vm.status === "running" ? styles.dotRunning : styles.dotStopped}`}
           />

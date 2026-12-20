@@ -58,6 +58,7 @@ from app.services.scheduling.recurrence import (
     get_schedule_policy,
 )
 from app.services.teaching import class_lifecycle_service, class_schedule_service
+from app.services.vm import gpu_change_guard
 
 logger = logging.getLogger(__name__)
 
@@ -564,8 +565,26 @@ def _boot_one(
     if not spec.node:
         logger.warning("Cannot boot vmid=%s: no node assigned", spec.vmid)
         return
-    proxmox_service.control(spec.node, spec.vmid, spec.resource_type, "start")
-    logger.info("Scheduled boot triggered: vmid=%s node=%s", spec.vmid, spec.node)
+    # 顯卡調整套用中（關機、搬移、掛卡）開機會打斷它：這次不開、記一筆就好
+    with Session(engine) as session:
+        applying = gpu_change_guard.is_applying(session, spec.vmid)
+    if applying:
+        logger.info("Skip scheduled boot: GPU change applying vmid=%s", spec.vmid)
+        return
+    # 申請單上的節點可能已經過時（顯卡調整會把機器搬到別的節點）：以 PVE 上
+    # 實際所在的節點為準；查不到時例外往上拋，不用舊節點硬開
+    node = str(proxmox_service.find_resource(spec.vmid)["node"])
+    if node != spec.node:
+        logger.warning(
+            "Scheduled boot: vmid=%s is on node %s, not %s as recorded; "
+            "booting it on %s",
+            spec.vmid,
+            node,
+            spec.node,
+            node,
+        )
+    proxmox_service.control(node, spec.vmid, spec.resource_type, "start")
+    logger.info("Scheduled boot triggered: vmid=%s node=%s", spec.vmid, node)
 
     if spec.resource_type == "lxc":
         from app.services.resource import resource_service
@@ -573,12 +592,12 @@ def _boot_one(
         with Session(engine) as session:
             resource_service.ensure_lxc_platform_key(
                 session=session,
-                node=spec.node,
+                node=node,
                 vmid=spec.vmid,
             )
             resource_service.ensure_lxc_login_password(
                 session=session,
-                node=spec.node,
+                node=node,
                 vmid=spec.vmid,
             )
 

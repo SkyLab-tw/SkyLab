@@ -421,6 +421,12 @@ def test_gpu_options_with_and_without_reservation_window(
     service.list_gpu_options.return_value = ["gpu-a"]
     service.apply_reservation_window.return_value = ["gpu-a-windowed"]
     monkeypatch.setattr(gpu_route, "gpu_service", service)
+    # 顯卡調整預留的扣除另有測試（test_gpu_change_reservations），這裡原樣回傳
+    monkeypatch.setattr(
+        gpu_route,
+        "gpu_assignment_service",
+        SimpleNamespace(apply_change_reservations=lambda _session, options: options),
+    )
     session = MagicMock()
 
     assert gpu_route.list_gpu_options(

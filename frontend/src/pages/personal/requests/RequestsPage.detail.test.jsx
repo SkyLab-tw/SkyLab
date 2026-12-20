@@ -14,7 +14,8 @@ vi.mock("react-i18next", async (original) => ({ ...await original(),
 vi.mock("../../../services/vmRequests", () => ({
   VmRequestsService: { list: (...args) => listMock(...args) },
 }));
-vi.mock("../../../services/specChangeRequests", () => ({
+vi.mock("../../../services/specChangeRequests", async (original) => ({
+  ...await original(),
   SpecChangeRequestsService: { listMy: (...args) => listMyMock(...args) },
   canApplySpecRequest: () => false,
   canCancelSpecRequest: () => false,
@@ -126,4 +127,18 @@ it("opens the spec change request detail with the change and the reason", async 
   expect(open.textContent).toContain("CPU 2 → 4");
   expect(open.textContent).toContain("跑模型記憶體不夠");
   expect(open.textContent).toContain("spec.pending");
+});
+
+it("does not show the system marker of a request cancelled by an ownership transfer as a review note", async () => {
+  /* 後端 sharing_service.TRANSFER_CANCEL_MARKER：轉移擁有者時作廢的申請，不是審核人留的備註 */
+  const marker = "Cancelled: resource ownership transferred";
+  await renderPage({ requests: [], specs: [{ ...SPEC_REQUEST, status: "cancelled", review_comment: marker }] });
+
+  expect(host.textContent).not.toContain(marker);
+  await click(rowOf("stayscope").querySelector("td:last-child"));
+
+  const open = dialog();
+  expect(open?.textContent).toContain("stayscope");
+  expect(open.textContent).not.toContain(marker);
+  expect(open.textContent).not.toContain("RequestDetail.reviewComment");
 });

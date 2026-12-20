@@ -153,6 +153,45 @@ describe("ResourcesService 詳情端點", () => {
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ expiry_date: "2027-06-30", timezone: "Asia/Taipei" });
   });
 
+  test("getGpus／getGpuOptions／setGpus 打對的端點", async () => {
+    const accepted = {
+      message: "ok",
+      task_id: "spec-apply-abc",
+      request: { id: "abc", change_type: "gpu", direct: true },
+    };
+    fetchMock
+      .mockResolvedValueOnce(jsonRes(200, { data: [], node: "pve-a", adjustable: true, locked_reason: null }))
+      .mockResolvedValueOnce(jsonRes(200, { data: [], current_node: "pve-a" }))
+      .mockResolvedValueOnce(jsonRes(200, { data: [], current_node: "pve-a" }))
+      .mockResolvedValueOnce(jsonRes(202, accepted));
+
+    await ResourcesService.getGpus(150);
+    await ResourcesService.getGpuOptions(150, { mode: "add" });
+    await ResourcesService.getGpuOptions(150);
+    const result = await ResourcesService.setGpus(
+      150,
+      [{ mapping_id: "gpu0", mdev_profile: null }],
+      [{ mapping_id: "gpu1", mdev_profile: "nvidia-4" }],
+    );
+
+    const [gpusUrl, gpusInit] = fetchMock.mock.calls[0];
+    expect(gpusUrl).toMatch(/\/api\/v1\/resources\/150\/gpus$/);
+    expect(gpusInit.method).toBe("GET");
+    expect(fetchMock.mock.calls[1][0]).toMatch(/\/api\/v1\/resources\/150\/gpu-options\?mode=add$/);
+    /* 沒給 mode 時不帶查詢字串，由後端用預設的 replace */
+    expect(fetchMock.mock.calls[2][0]).toMatch(/\/api\/v1\/resources\/150\/gpu-options$/);
+    const [putUrl, putInit] = fetchMock.mock.calls[3];
+    expect(putUrl).toMatch(/\/api\/v1\/resources\/150\/gpus$/);
+    expect(putInit.method).toBe("PUT");
+    /* expected：畫面上的那份清單，後端拿它和 PVE 現況比對，不同就 409 */
+    expect(JSON.parse(putInit.body)).toEqual({
+      gpus: [{ mapping_id: "gpu0", mdev_profile: null }],
+      expected: [{ mapping_id: "gpu1", mdev_profile: "nvidia-4" }],
+    });
+    /* 202 的回應原樣交回 */
+    expect(result).toEqual(accepted);
+  });
+
   test("mySessionStatuses 一次取回本人所有機器的 session 狀態", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes(200, [{ vmid: 105, should_warn: true }]));
 

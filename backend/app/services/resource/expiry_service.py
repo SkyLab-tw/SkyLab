@@ -12,6 +12,7 @@
 """
 
 import logging
+import uuid
 from collections.abc import Iterable
 from datetime import date, datetime, timezone, tzinfo
 from datetime import time as dt_time
@@ -29,6 +30,7 @@ from app.repositories import resource as resource_repo
 from app.repositories import spec_change_request as spec_request_repo
 from app.repositories import vm_request as vm_request_repo
 from app.schemas.resource import ResourceExpiryPublic
+from app.services.proxmox import gpu_assignment_service
 from app.services.resource import deletion_service, resource_service
 from app.services.user import audit_service
 from app.services.vm import pending_capacity
@@ -117,37 +119,179 @@ def effective_expiry(resource: Any | None, request: Any | None) -> date | None:
 
 
 def ensure_gpu_window_free(
-    session: Session, request: Any, new_end_at: datetime | None
+    session: Session,
+    *,
+    vmid: int,
+    old_end_at: datetime,
+    new_end_at: datetime | None,
+    exclude_request_id: uuid.UUID | None = None,
 ) -> None:
-    """GPU 機器的時段往後延（``new_end_at`` 為 None＝延成沒有結束時間）：多出來的
-    那段不能撞到別人已核准、尚未開機的同一張 GPU 預約。
+    """機器的使用時間從 ``old_end_at`` 往後延到 ``new_end_at``（None＝延成沒有結束
+    時間）：多出來的那段不能撞到別人已核准、尚未開機的同一張 GPU 預約。
+
+    看的是 PVE 上這台現在掛的每一張卡（``gpu_assignment_service.attached_mapping_ids``），
+    不看開通它的申請單：顯卡可以事後加、換、拔。讀不到 PVE 時例外往上拋，不可當成
+    沒掛卡而放行。``exclude_request_id`` 是這台自己的申請。
 
     CPU／記憶體容量交給管理員判斷（機器本來就佔著實體資源）；GPU 是獨占資源，
-    被排進去的人到時會開不了機，所以申請、核准、管理員直接調整都擋。
+    被排進去的人到時會開不了機，所以申請、核准、管理員直接調整都擋。要從哪裡開始
+    算由 ``ensure_extension_gpu_free`` 決定，呼叫端一律經過它。
     """
-    mapping_id = str(getattr(request, "gpu_mapping_id", "") or "").strip()
-    if not mapping_id:
+    mapping_ids = sorted(set(gpu_assignment_service.attached_mapping_ids(vmid)))
+    if not mapping_ids:
         return
-    old_end_at = normalize_datetime(request.end_at)
-    assert old_end_at is not None
-    conflicts = vm_request_repo.get_unprovisioned_gpu_requests_overlapping_window(
-        session=session,
-        gpu_mapping_id=mapping_id,
-        window_start=old_end_at,
-        window_end=new_end_at or open_ended_window_end(old_end_at),
-        exclude_request_id=request.id,
-    )
-    if not conflicts:
+    window_start = normalize_datetime(old_end_at)
+    assert window_start is not None
+    window_end = new_end_at or open_ended_window_end(window_start)
+    # 對方的時段可能沒有結束時間，所以告訴使用者的是對方從哪一天開始用；
+    # 掛了好幾張卡時報最早撞到的那一筆（每張卡的查詢依開始時間排序）
+    starts_on: date | None = None
+    for mapping_id in mapping_ids:
+        conflicts = vm_request_repo.get_unprovisioned_gpu_requests_overlapping_window(
+            session=session,
+            gpu_mapping_id=mapping_id,
+            window_start=window_start,
+            window_end=window_end,
+            exclude_request_id=exclude_request_id,
+        )
+        if not conflicts:
+            continue
+        first_start = normalize_datetime(conflicts[0].start_at)
+        assert first_start is not None
+        if starts_on is None or first_start.date() < starts_on:
+            starts_on = first_start.date()
+    if starts_on is None:
         return
-    # 對方的時段可能沒有結束時間，所以告訴使用者的是對方從哪一天開始用
-    starts_on = normalize_datetime(conflicts[0].start_at)
-    assert starts_on is not None
     key = (
         "spec_change.no_expiry_gpu_reserved"
         if new_end_at is None
         else "spec_change.expiry_gpu_reserved"
     )
-    raise BadRequestError(t(key, date=starts_on.date().isoformat()))
+    raise BadRequestError(t(key, date=starts_on.isoformat()))
+
+
+def _window_end_at(request: Any | None) -> datetime | None:
+    """申請的時段迄點；沒有申請或時段沒有結束時間時 None。"""
+    return normalize_datetime(request.end_at) if request is not None else None
+
+
+def _expiry_day_end(day: date, tz: str | None, *, latest: bool) -> datetime:
+    """到期日那天結束的時刻（顯卡預約檢查用）。
+
+    事後加上的卡，佔用（``gpu_change_planner.occupancy_window``）算到 UTC 那天的
+    最後一刻（``end_of_day(day)``）；操作者選的卻是他當地的那一天
+    （``end_of_day(day, tz)``），兩者最多差十幾個小時。起點（修改前）取較早的：
+    比佔用的結束晚的話（時區在 UTC 以西時帶 ``tz`` 的那個比較晚），中間那幾個小時
+    就沒人檢查；早一點只是多查一段本來就被這台佔著、不可能有別人預約的時間。終點
+    （修改後）取較晚的：比延期後的佔用早的話（時區在 UTC 以東時）一樣會漏；晚一點
+    只是保守。
+    """
+    ends = (end_of_day(day, tz), end_of_day(day))
+    return max(ends) if latest else min(ends)
+
+
+def ensure_extension_gpu_free(
+    session: Session,
+    *,
+    vmid: int,
+    request: Any | None,
+    expiry_date: date | None,
+    new_window_end_at: datetime | None,
+    new_expiry_date: date | None,
+    tz: str | None = None,
+) -> None:
+    """這台機器的結束時間要改了：實際生效的結束往後延的話，先確認多出來的那段
+    沒撞到別人的顯卡預約（規則見 ``ensure_gpu_window_free``）。
+
+    ``request`` 是這台的申請（``machine_request`` 的結果，不論有沒有結束時間），
+    ``expiry_date`` 是修改前的到期日；``new_window_end_at``／``new_expiry_date`` 是
+    呼叫端接下來要寫的時段迄點與到期日（沒有就是 None）。
+
+    實際生效的結束＝時段迄點與到期日那天結束的時刻取較早者，兩者都沒有＝無期限（同
+    ``effective_expiry`` 與 ``gpu_change_planner.occupancy_window``）。事後用顯卡
+    調整加上的卡只佔到這個時刻，之後到時段迄點之間別人可以預約，所以到期日在時段
+    之內往後延也要查。到期日怎麼換成時刻見 ``_expiry_day_end``；到期日沒改時前後用
+    同一個時刻，不會因為換算方式不同而多查。
+
+    修改後沒有變晚（縮短或不變）、或本來就無期限，就不查、不讀 PVE。排除這台自己的
+    申請（起點來自到期日時也一樣），不會撞到自己建機時的預約。延期送單與核准（經
+    ``ensure_expiry_request_gpu_free``）、管理員直接調整（``set_date``）都經過這裡。
+    """
+    old_ends: list[datetime] = []
+    window_end_at = _window_end_at(request)
+    if window_end_at is not None:
+        old_ends.append(window_end_at)
+    if expiry_date is not None:
+        old_ends.append(_expiry_day_end(expiry_date, tz, latest=False))
+    if not old_ends:
+        return
+    old_end_at = min(old_ends)
+
+    new_ends: list[datetime] = []
+    if new_window_end_at is not None:
+        new_end = normalize_datetime(new_window_end_at)
+        assert new_end is not None
+        new_ends.append(new_end)
+    if new_expiry_date is not None:
+        new_ends.append(
+            _expiry_day_end(new_expiry_date, tz, latest=new_expiry_date != expiry_date)
+        )
+    new_end_at = min(new_ends) if new_ends else None
+    if new_end_at is not None and new_end_at <= old_end_at:
+        return
+    ensure_gpu_window_free(
+        session,
+        vmid=vmid,
+        old_end_at=old_end_at,
+        new_end_at=new_end_at,
+        exclude_request_id=request.id if request is not None else None,
+    )
+
+
+def _extended_ends(
+    request: Any | None, expiry_date: date | None, requested: date, tz: str | None
+) -> tuple[datetime | None, date | None]:
+    """延到 ``requested`` 之後的時段迄點與到期日（``extend`` 會寫的值）。
+
+    只往後不往前：已經比 ``requested`` 晚的不動；本來沒有的（時段沒有結束時間、沒有
+    到期日）也不補。
+    """
+    window_end_at = _window_end_at(request)
+    if window_end_at is not None:
+        window_end_at = max(window_end_at, end_of_day(requested, tz))
+    if expiry_date is not None:
+        expiry_date = max(expiry_date, requested)
+    return window_end_at, expiry_date
+
+
+def ensure_expiry_request_gpu_free(
+    session: Session,
+    *,
+    vmid: int,
+    request: Any | None,
+    expiry_date: date | None,
+    requested: date | None,
+    tz: str | None = None,
+) -> None:
+    """延期申請（延到 ``requested``，None＝改成無期限）核准後兩個時鐘會變成怎樣，
+    就照那樣檢查顯卡預約。送單時與核准時（``extend``／``remove``）共用，兩邊才不會
+    一邊放行、一邊擋下；送單時沒有核准者的時區，``tz`` 不帶。
+    """
+    if requested is None:
+        new_window_end_at, new_expiry_date = None, None
+    else:
+        new_window_end_at, new_expiry_date = _extended_ends(
+            request, expiry_date, requested, tz
+        )
+    ensure_extension_gpu_free(
+        session,
+        vmid=vmid,
+        request=request,
+        expiry_date=expiry_date,
+        new_window_end_at=new_window_end_at,
+        new_expiry_date=new_expiry_date,
+        tz=tz,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -206,10 +350,12 @@ def _clear_expired_state(session: Session, resource: Any) -> None:
 def _move_window_end(
     session: Session, resource: Any, request: Any, new_end_at: datetime | None
 ) -> None:
-    """改核准使用時段的迄點（None＝沒有結束時間）。往後延之前先確認 GPU 沒被預約。"""
+    """改核准使用時段的迄點（None＝沒有結束時間）。
+
+    不在這裡檢查顯卡預約：呼叫端（``extend``／``remove``／``set_date``）要先用
+    ``ensure_extension_gpu_free`` 連同到期日一起檢查，只看時段算不出實際生效的結束。
+    """
     old_end_at = normalize_datetime(request.end_at)
-    if old_end_at is not None and (new_end_at is None or new_end_at > old_end_at):
-        ensure_gpu_window_free(session, request, new_end_at)
     request.end_at = new_end_at
     session.add(request)
     # 時段結束時排程器會排一次關機，期限就是舊的迄點（見
@@ -232,21 +378,36 @@ def extend(
     只往後不往前：已經比 ``requested`` 晚的那個不動；本來沒有到期日的機器也不補上
     （補了會把它拉進 TTL 的寬限刪除流程）。``tz`` 是核准者的時區，見 ``end_of_day``。
     """
-    request = window_request(session, resource.vmid)
-    if request is not None:
-        new_end_at = end_of_day(requested, tz)
-        if new_end_at > normalize_datetime(request.end_at):  # type: ignore[operator]
-            _move_window_end(session, resource, request, new_end_at)
-    if resource.expiry_date is not None and requested > resource.expiry_date:
-        resource.expiry_date = requested
+    request = machine_request(session, resource.vmid)
+    ensure_expiry_request_gpu_free(
+        session,
+        vmid=resource.vmid,
+        request=request,
+        expiry_date=resource.expiry_date,
+        requested=requested,
+        tz=tz,
+    )
+    new_window_end_at, new_expiry_date = _extended_ends(
+        request, resource.expiry_date, requested, tz
+    )
+    if request is not None and new_window_end_at != _window_end_at(request):
+        _move_window_end(session, resource, request, new_window_end_at)
+    resource.expiry_date = new_expiry_date
     _clear_expired_state(session, resource)
     session.add(resource)
 
 
 def remove(session: Session, resource: Any) -> None:
     """改成無期限：到期日拿掉，核准使用時段也不再有結束時間。"""
-    request = window_request(session, resource.vmid)
-    if request is not None:
+    request = machine_request(session, resource.vmid)
+    ensure_expiry_request_gpu_free(
+        session,
+        vmid=resource.vmid,
+        request=request,
+        expiry_date=resource.expiry_date,
+        requested=None,
+    )
+    if request is not None and request.end_at is not None:
         _move_window_end(session, resource, request, None)
     resource.expiry_date = None
     _clear_expired_state(session, resource)
@@ -263,12 +424,28 @@ def set_date(
     東西會讓它過期。
     """
     request = machine_request(session, resource.vmid)
-    if request is not None and request.start_at is not None:
-        _move_window_end(session, resource, request, end_of_day(requested, tz))
-        if resource.expiry_date is not None:
-            resource.expiry_date = requested
+    on_window = request is not None and request.start_at is not None
+    new_window_end_at: datetime | None
+    new_expiry_date: date | None
+    if on_window:
+        new_window_end_at = end_of_day(requested, tz)
+        new_expiry_date = requested if resource.expiry_date is not None else None
     else:
-        resource.expiry_date = requested
+        new_window_end_at = _window_end_at(request)
+        new_expiry_date = requested
+    # 往後延（含時段沒有結束時間、靠到期日結束的機器）要確認顯卡沒被預約；提前不用查
+    ensure_extension_gpu_free(
+        session,
+        vmid=resource.vmid,
+        request=request,
+        expiry_date=resource.expiry_date,
+        new_window_end_at=new_window_end_at,
+        new_expiry_date=new_expiry_date,
+        tz=tz,
+    )
+    if on_window:
+        _move_window_end(session, resource, request, new_window_end_at)
+    resource.expiry_date = new_expiry_date
     _clear_expired_state(session, resource)
     session.add(resource)
 
@@ -281,6 +458,9 @@ def extend_class_machines(
     TTL 排了刪除、還沒開始的收回來；已經在刪的收不回來，那幾台維持原狀（到期欄位
     不動），回傳它們的 vmid。不像單台調整整筆拒絕：一個班有很多台，不能因為其中
     幾台已經在刪，整個班級就延長不了。不 commit，交給呼叫端跟班級的修改一起成立。
+
+    這裡刻意不做 ``ensure_extension_gpu_free`` 的顯卡預約檢查：課程機不會有平台管的
+    顯卡（班級建置不掛卡，顯卡調整也不接受課程機）。之後如果讓課程機掛卡，這裡要補。
     """
     deleting: list[int] = []
     for resource in resources:

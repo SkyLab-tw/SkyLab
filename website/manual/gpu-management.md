@@ -27,7 +27,7 @@ Administrators only. The page lives in the administrator settings sidebar, and t
 2. **Description**: the description set in PVE.
 3. **Node / PCI**: each node with the PCI addresses in this mapping.
 4. **Available / Total**: how many instances can still be assigned, out of the total capacity.
-5. **VMs In Use**: one chip per VM attached to this mapping. A green dot means the VM is running; hover over a chip to see its VMID.
+5. **VMs In Use**: one chip per VM attached to this mapping. A green dot means the VM is running; hover over a chip to see its VMID. A VM can have more than one GPU (an administrator adds them on the machine's **Specifications** tab, see [Resource Detail](/manual/resource-detail)); when it has several from this mapping, its chip shows how many, for example "×2", and each of those GPUs counts as one instance in use.
 6. **Status**: **Available** (none in use), **x/y in use**, **Full**, or **Unknown** when the total is 0.
 
 ![Read a mapping row (numbers match the steps above)](/manual-shots/en/gpu-management/s02.webp)
@@ -70,7 +70,7 @@ Administrators only. The page lives in the administrator settings sidebar, and t
 
 - Removing a mapping does not check whether any VM is using it. VMs still configured with that GPU will fail to start afterwards.
 - If several PVE connections have a mapping with the same name, the deletion is refused rather than removing it on every cluster.
-- The counts on this page reflect VMs that exist on PVE now. Approved requests whose machines have not been created yet are not counted here; they are deducted from the GPU choices users see in the request form for the overlapping time window, and request approval only places a GPU request on a node that still has a free slot for that mapping.
+- The counts on this page reflect VMs that exist on PVE now. Approved requests whose machines have not been created yet are not counted here; they are deducted from the GPU choices users see in the request form for the overlapping time window, and request approval only places a GPU request on a node that still has a free slot for that mapping. GPU changes that are approved but not applied yet hold their slots too, with no time window: they are deducted from the GPU choices whatever period is chosen, but not from the counts on this page.
 - When SkyLab attaches a GPU to a machine it creates, it also turns on PCI-Express (`pcie=1`) if that machine's machine type is q35. PVE only supports PCI-Express on q35, so on any other machine type (PVE defaults to i440fx) the GPU is attached as a plain PCI device. A created machine keeps the machine type of the template it is cloned from.
 - The page refreshes automatically in the background.
 

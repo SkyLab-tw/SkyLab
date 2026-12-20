@@ -7,7 +7,8 @@
 - 班級容量預留（``ClassCapacityReservation``）：整班送出時就定好每位學生每台
   機器的落點，管理員審核通過後才由批次建機照落點建。
 - 規格調整（``SpecChangeRequest``）：核准後由申請人自己挑時間套用，機器已經
-  在 PVE 上，但增加的 CPU／RAM／磁碟要等套用才會寫進去。
+  在 PVE 上，但增加的 CPU／RAM／磁碟要等套用才會寫進去。顯卡調整也一樣：
+  要掛的顯卡名額、要搬到別的節點時的整台機器，都要等套用才會出現在目標節點。
 
 機器建出來（規格套用）之後，都會出現在 PVE 的已分配量裡
 （``apply_committed_allocations``）；在那之前 PVE 上看不到，只能從對方的帳本讀。
@@ -52,6 +53,7 @@ from app.models import (
     VMRequestStatus,
     VMTemplate,
 )
+from app.services.proxmox import gpu_assignment_service
 from app.services.teaching import class_schedule_service
 from app.services.teaching.student_machine_mapping import late_join_user_ids
 from app.services.vm import placement_support
@@ -75,6 +77,8 @@ class PendingMachine:
     resource_type: str
     #: 平台範本的母機節點：落在別的節點時只能放共享儲存；None = 不限
     template_node: str | None = None
+    #: 要佔用這個節點的顯卡名額（目前只有已核准未套用的顯卡調整會帶）
+    gpu_slots: int = 0
 
 
 def lock_allocation(session: Session) -> None:
@@ -363,27 +367,59 @@ def approved_spec_change_machines(
     return pending
 
 
+def approved_gpu_change_machines(
+    session: Session, *, exclude_request_id: uuid.UUID | None = None
+) -> list[PendingMachine]:
+    """已核准、還沒套用的顯卡調整：每張一台，落在套用後機器所在的節點。
+
+    ``gpu_slots`` 是要在那個節點預留的顯卡名額。要搬到別的節點時，目標節點
+    還要放得下整台機器：用 ``PendingGpuChange`` 從 cluster/resources 條目帶來的
+    近似大小（CPU、記憶體、開機碟），不逐台讀 PVE 設定。這份帳本是全平台選點、
+    月曆、班級預檢與規格調整共用的，某個來源節點離線也不能讓它整個失敗；
+    搬移前的精確檢查由套用流程自己用 ``machine_footprint`` 做。留在原節點的
+    機器本身已在 PVE 的已分配量裡，只預留顯卡名額。
+    """
+    pending: list[PendingMachine] = []
+    for change in gpu_assignment_service.pending_gpu_changes(
+        session, exclude_request_id=exclude_request_id
+    ):
+        moving = change.moving
+        pending.append(
+            PendingMachine(
+                node=change.node,
+                cpu_cores=change.cpu_cores if moving else 0.0,
+                memory_bytes=change.memory_bytes if moving else 0,
+                disk_gb=change.disk_gb if moving else 0,
+                resource_type="vm",
+                gpu_slots=sum(change.slots.values()),
+            )
+        )
+    return pending
+
+
 def request_external_load(
     session: Session, *, active_at: datetime
 ) -> list[PendingMachine]:
     """申請單選點要另外扣的量：申請單帳本以外、PVE 上還看不到的部分。
 
     班級已預留未建（到 ``active_at`` 還沒結束的班級），加上已核准未套用的
-    規格調整增量。其他已核准的申請單由選點自己依重疊時段扣。
+    規格調整增量與顯卡調整（顯卡名額、搬移的整台機器）。其他已核准的申請單
+    由選點自己依重疊時段扣。
     """
     return [
         *class_reservation_machines(session, active_at=active_at),
         *approved_spec_change_machines(session),
+        *approved_gpu_change_machines(session),
     ]
 
 
 def subtract_from_capacities(
     capacities: Iterable[NodeCapacity], machines: Iterable[PendingMachine]
 ) -> None:
-    """把待建機器的 CPU／RAM 從所在節點的可用量扣掉（就地修改）。
+    """把待建機器的 CPU／RAM 與顯卡名額從所在節點的可用量扣掉（就地修改）。
 
     磁碟不在這裡扣：節點層的 disk 是 PVE 主機系統碟，磁碟由 ``preplace_storage``
-    依儲存區處理。
+    依儲存區處理。顯卡名額不影響 ``candidate``（不需要顯卡的機器照樣能放）。
     """
     by_node = {item.node: item for item in capacities}
     for machine in machines:
@@ -395,6 +431,9 @@ def subtract_from_capacities(
         )
         capacity.allocatable_memory_bytes = max(
             0, int(capacity.allocatable_memory_bytes) - machine.memory_bytes
+        )
+        capacity.allocatable_gpu_slots = max(
+            0, int(capacity.allocatable_gpu_slots) - machine.gpu_slots
         )
         capacity.candidate = (
             capacity.candidate
@@ -498,6 +537,7 @@ def preplace_storage(
 
 __all__ = [
     "PendingMachine",
+    "approved_gpu_change_machines",
     "approved_spec_change_machines",
     "class_end_at",
     "class_reservation_machines",

@@ -41,6 +41,7 @@ from app.services.proxmox import proxmox_service
 from app.services.resource import reset_service
 from app.services.resource._guest_helpers import GuestType, resource_type
 from app.services.user import audit_service
+from app.services.vm import gpu_change_guard
 
 logger = logging.getLogger(__name__)
 
@@ -306,9 +307,13 @@ def _enqueue_exclusive(
     """交易鎖內檢查「沒有進行中的任務」再入列；回傳 TaskRecord id。
 
     與重置共用同一把 advisory xact lock（見 reset_service._lock_reset_enqueue），
-    稽核紀錄跟著寫入 TaskRecord 的那次 commit 一起落地。
+    稽核紀錄跟著寫入 TaskRecord 的那次 commit 一起落地。備份與還原都經過這裡：
+    顯卡調整套用中（關機、搬移、掛卡）不入列，回 409。顯卡調整開始套用時會拿
+    同一把鎖，所以「檢查沒有套用中」與「寫入 TaskRecord」對「開始套用」是序列化
+    的；這項檢查因此放在拿鎖之後。
     """
     reset_service._lock_reset_enqueue(session, vmid)
+    gpu_change_guard.ensure_not_applying(session, vmid, rollback=True)
     if _has_active_machine_task(session, vmid):
         session.rollback()
         raise ConflictError(t("backup.task_running"))
@@ -577,7 +582,12 @@ def _lxc_restore_target(node: str, vmid: int) -> tuple[str | None, bool]:
 
 
 def run_restore_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
-    """worker 端 handler：記電源狀態 → 停機 → 以備份覆蓋還原 → 原狀態恢復。"""
+    """worker 端 handler：記電源狀態 → 停機 → 以備份覆蓋還原 → 恢復顯卡 → 原狀態恢復。
+
+    還原把設定換回備份時的樣子（``hostpci`` 也是），所以不論電源狀態都把顯卡
+    恢復成最近一次已套用的顯卡調整；沒恢復時結果帶 ``warning``（背景任務頁
+    顯示），沒有警告就不帶這個鍵。還原失敗時不恢復顯卡。
+    """
     vmid = int(payload["vmid"])
     node = str(payload["node"])
     rtype = _payload_rtype(payload)
@@ -623,14 +633,38 @@ def run_restore_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, A
                 )
         raise
 
+    gpu_warning = reset_service.restore_gpus_after_rollback(node, vmid, rtype)
     if was_running:
-        proxmox_service.control(node, vmid, rtype, "start")
+        try:
+            proxmox_service.control(node, vmid, rtype, "start")
+        except Exception as exc:
+            # 沒有顯卡警告時照舊：例外原樣往上、不寫稽核。有的話設定可能還指向
+            # 舊卡（最可能開不了機的原因），接進稽核與背景任務頁的錯誤訊息
+            note = reset_service.gpu_warning_note(gpu_warning)
+            if not note:
+                raise
+            _audit_task(
+                vmid, user_id, action="backup_restore", ok=False,
+                detail=(
+                    f"Restored from backup '{volid}', but starting the machine "
+                    f"failed: {exc}{note}"
+                ),
+            )
+            raise reset_service.StartAfterRollbackError(
+                f"{str(exc) or type(exc).__name__}{note}"
+            ) from exc
         reset_service._sync_lxc_platform_key_after_start(node, vmid, rtype)
     _audit_task(
         vmid, user_id, action="backup_restore", ok=True,
-        detail=f"Restored from backup '{volid}' (was_running={was_running})",
+        detail=(
+            f"Restored from backup '{volid}' (was_running={was_running})"
+            + reset_service.gpu_warning_note(gpu_warning)
+        ),
     )
-    return {"vmid": vmid}
+    result: dict[str, Any] = {"vmid": vmid}
+    if gpu_warning:
+        result["warning"] = gpu_warning
+    return result
 
 
 # ─── 機器刪除時的清理 ─────────────────────────────────────────────────────────

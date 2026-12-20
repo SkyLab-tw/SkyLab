@@ -29,6 +29,7 @@ from app.schemas.resource_settings import (
 from app.services.proxmox import proxmox_service
 from app.services.resource import quota_service
 from app.services.user import audit_service
+from app.services.vm import gpu_change_guard
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +164,9 @@ def transfer_ownership(
     keep_access: bool,
     resource_info: dict[str, Any] | None = None,
 ) -> ResourceTransferResponse:
+    # 轉移會作廢這台處理中的規格調整（含套用中的顯卡調整），作廢後互斥就失效：
+    # 套用中一律擋下
+    gpu_change_guard.ensure_not_applying(session, vmid)
     resource = _get_personal_resource(session, vmid)
     target = _find_target_user(session, email)
     if target.id == resource.user_id:

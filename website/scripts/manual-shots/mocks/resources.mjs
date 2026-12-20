@@ -9,6 +9,7 @@
 //   status         { [vmid]: status } overrides set by power actions
 //   patch          { [vmid]: {...} } merged into a resource
 //   specRequests   spec change requests returned by /spec-change-requests/my
+//   gpus           { [vmid]: [...] } GPUs attached to a machine (see VM_GPUS)
 //   snapshots, backups, rules, shares, boot, credentials ... (see the handlers)
 import { D, H, MIN, NOW, ago, iso, later } from "../lib/mock.mjs";
 
@@ -285,6 +286,54 @@ function wireGuardConfig(m) {
   };
 }
 
+// GPUs on the Specifications tab (the GPU card; VMs only). The main VM has one RTX A4000 on its
+// own node (pve-02); an RTX 4090 is free on pve-03 (choosing it moves the machine) and the A100 is full.
+// m.state.gpus: { [vmid]: [...] } overrides what a machine has attached.
+export const VM_GPUS = Object.freeze([
+  { slot: 0, mapping_id: "rtx-a4000", mdev_profile: null, model: "NVIDIA RTX A4000", profile_name: "", vram_mb: 16384 },
+]);
+
+export function gpuOptions(m) {
+  const opt = (o) => ({
+    description: "", model: "", vram: "", node: "", physical_gpu_count: 1, device_count: 1, capacity_count: 1,
+    used_count: 0, available_count: 1, is_sriov: false, has_mdev: false, total_vram_mb: 0, used_vram_mb: 0,
+    used_vram_known: true, per_instance_vram_mb: 0, mdev_profile: "", profiles: [],
+    selectable: true, blocked_reason: null, needs_move: false, target_node: null, node_free: 1, ...o,
+  });
+  return [
+    opt({
+      mapping_id: "rtx-a4000", description: "NVIDIA RTX A4000 16GB", model: "NVIDIA RTX A4000", vram: "16 GB", node: "pve-02",
+      physical_gpu_count: 4, device_count: 4, capacity_count: 4, used_count: 3, available_count: 1, node_free: 1,
+    }),
+    opt({
+      mapping_id: "rtx-4090", description: "NVIDIA GeForce RTX 4090 24GB", model: "NVIDIA GeForce RTX 4090", vram: "24 GB", node: "pve-03",
+      physical_gpu_count: 2, device_count: 2, capacity_count: 2, used_count: 1, available_count: 1, node_free: 1,
+      needs_move: true, target_node: "pve-03",
+    }),
+    opt({
+      mapping_id: "a100-80g", description: "NVIDIA A100 80GB", model: "NVIDIA A100 80GB", vram: "80 GB", node: "pve-04",
+      used_count: 1, available_count: 0, node_free: 0, selectable: false,
+      blocked_reason: m.L('GPU "a100-80g" has no free slot right now', "顯卡「a100-80g」目前沒有空位"),
+    }),
+  ];
+}
+
+// The GPU fields of a spec change request (SpecChangeRequestPublic) asking for `requested`
+// on a machine that now has `current` on `node`. The target node is the one a chosen GPU
+// needs the machine moved to.
+export function gpuRequestFields(m, { requested, current = VM_GPUS, node = "pve-02" }) {
+  const opts = gpuOptions(m);
+  const label = (g) => opts.find((o) => o.mapping_id === g.mapping_id)?.model || g.mapping_id;
+  const move = requested.map((g) => opts.find((o) => o.mapping_id === g.mapping_id)).find((o) => o?.needs_move);
+  return {
+    change_type: "gpu",
+    current_cpu: null, requested_cpu: null, current_memory: null, requested_memory: null, current_disk: null, requested_disk: null,
+    current_gpus: current.map((g) => ({ mapping_id: g.mapping_id, mdev_profile: g.mdev_profile ?? null, label: g.model || g.mapping_id })),
+    requested_gpus: requested.map((g) => ({ mapping_id: g.mapping_id, mdev_profile: g.mdev_profile ?? null, label: label(g) })),
+    current_node: node, target_node: move?.target_node ?? null, direct: false, reviewer_name: null,
+  };
+}
+
 export function registerResources(m) {
   const st = m.state;
   const json = (status, body) => ({ __status: status, __body: body });
@@ -356,6 +405,13 @@ export function registerResources(m) {
       const r = findResource(m, vmidOf(mt));
       return { cpu_cores: r?.maxcpu ?? 4, memory_mb: Math.round((r?.maxmem ?? 8 * GB) / MB), disk_gb: 32, resource_type: r?.type ?? "qemu" };
     }],
+    ["GET", /^\/api\/v1\/resources\/(\d+)\/gpus$/, ({ mt }) => {
+      const r = findResource(m, vmidOf(mt));
+      if (r?.type === "lxc") return { data: [], node: r.node, adjustable: false, locked_reason: "lxc" };
+      const data = st.gpus?.[vmidOf(mt)] ?? (vmidOf(mt) === VM ? VM_GPUS : []);
+      return { data, node: r?.node ?? "pve-02", adjustable: true, locked_reason: null };
+    }],
+    ["GET", /^\/api\/v1\/resources\/(\d+)\/gpu-options$/, ({ mt }) => ({ data: gpuOptions(m), current_node: findResource(m, vmidOf(mt))?.node ?? "pve-02" })],
     ["GET", /^\/api\/v1\/spec-change-requests\/my$/, () => { const d = st.specRequests ?? []; return { data: d, count: d.length }; }],
     ["POST", /^\/api\/v1\/spec-change-requests\/$/, ({ body }) => {
       const r = findResource(m, body.vmid);
@@ -365,6 +421,9 @@ export function registerResources(m) {
         current_memory: r ? Math.round(r.maxmem / MB) : null, requested_memory: body.requested_memory ?? null,
         current_disk: 32, requested_disk: body.requested_disk ?? null,
         current_expiry_date: r?.expiry_date ?? null, requested_expiry_date: body.requested_expiry_date ?? null,
+        ...(body.change_type === "gpu"
+          ? gpuRequestFields(m, { requested: body.requested_gpus ?? [], current: st.gpus?.[body.vmid] ?? (body.vmid === VM ? VM_GPUS : []), node: r?.node })
+          : {}),
         created_at: iso(NOW),
       };
       st.specRequests = [created];

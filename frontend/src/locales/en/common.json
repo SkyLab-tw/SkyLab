@@ -304,8 +304,8 @@
   "UserGuide.resourceDetail.step2.text": "Find power state, IP, usage, expiry, and SSH or service links here. This is normally the first place to check.",
   "UserGuide.resourceDetail.step3.title": "Monitoring: live and historical usage",
   "UserGuide.resourceDetail.step3.text": "Review CPU, memory, disk, and network traffic, then change the time range to decide whether resources need adjustment.",
-  "UserGuide.resourceDetail.step4.title": "Specifications: CPU, memory, and disk",
-  "UserGuide.resourceDetail.step4.text": "Use the controls to request a specification change. Regular users submit for review; administrators can apply changes directly.",
+  "UserGuide.resourceDetail.step4.title": "Specifications: CPU, memory, disk, and GPU",
+  "UserGuide.resourceDetail.step4.text": "Use the controls to request a specification change. Regular users submit for review; administrators can apply changes directly. For a VM, you can also request or change a GPU here.",
   "UserGuide.resourceDetail.step5.title": "Snapshots: recoverable points in time",
   "UserGuide.resourceDetail.step5.text": "Create a snapshot before upgrades or experiments and restore it when needed. The guide never creates, restores, or deletes one.",
   "UserGuide.resourceDetail.step6.title": "Audit logs: who changed what and when",
@@ -881,5 +881,13 @@
   "ClassSchedule.slotNextCompact": "{{weekday}} {{start}}",
   "ClassSchedule.meetingWeek": "Week {{week}}",
   "ClassSchedule.meetingWeekday": "Week {{week}} · {{weekday}}",
-  "ClassSchedule.meetingWeekdayTime": "Week {{week}} · {{weekday}} {{time}}"
+  "ClassSchedule.meetingWeekdayTime": "Week {{week}} · {{weekday}} {{time}}",
+  "GpuPicker.placeholder": "Please select a GPU",
+  "GpuPicker.none": "No GPU",
+  "GpuPicker.option": "{{model}} ({{vram}}) [{{available}}/{{capacity}} available]",
+  "GpuPicker.optionNoVram": "{{model}} [{{available}}/{{capacity}} available]",
+  "GpuPicker.profileLabel": "vGPU Profile",
+  "GpuPicker.profilePlaceholder": "Please select a vGPU profile",
+  "GpuPicker.noCreatableProfile": "No creatable profile (insufficient memory)",
+  "GpuPicker.insufficientMemorySuffix": " (Insufficient memory)"
 }

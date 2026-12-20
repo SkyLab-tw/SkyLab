@@ -33,6 +33,7 @@ from app.services.resource._guest_helpers import (
     resource_type,
 )
 from app.services.user import audit_service
+from app.services.vm import gpu_change_guard
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +207,9 @@ def update_boot_options(
     user_id: uuid.UUID,
     data: BootOptionsUpdate,
 ) -> BootOptionsPublic:
+    # 改開機順序、掛 ISO 都寫 VM 設定；顯卡調整套用中（搬移前掛上本機 ISO
+    # 會讓離線搬移失敗）一律擋下
+    gpu_change_guard.ensure_not_applying(session, vmid)
     rtype = resource_type(resource_info)
     node = resource_info["node"]
 

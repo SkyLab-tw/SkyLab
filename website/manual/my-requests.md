@@ -137,7 +137,10 @@ When you have spec change or expiry extension requests, a second table, **Spec C
 
 1. When a spec change shows **Approved · Ready to Apply**, click **Apply** and confirm **Shut down and apply**. A running VM shuts down, gets the new specs and starts again (about 1–3 minutes); container CPU and memory change live.
 2. If it shows **Apply Failed** or **Apply Interrupted**, hover over the icon to read why, then click **Apply Again**.
-3. Click **Cancel** to withdraw a request that is pending or approved but not applied yet.
+3. Click **Cancel** to withdraw a request that is still pending. A request that is approved but not applied yet, including one whose apply failed, has **Cancel** in the **More actions** (⋮) menu beside **Apply** or **Apply Again**.
+4. A GPU change reads "GPU: `<now>` → `<requested>`" under **Change** ("None" when there is no GPU on that side), followed by "; move to `<node>`" when the machine has to move to another node. A GPU change an administrator made directly on your machine has the **Direct admin change** badge under it, and its **Reason** reads "Direct admin change": you did not submit it, but it is listed so you can follow it. If it fails, you can click **Apply Again**, but only an administrator can cancel it.
+
+When you apply a GPU change, the confirmation gives no time estimate: if the machine has to move, it names the node and warns that the larger the disk, the longer the move takes. See "Request or change GPUs" in [Resource Detail](/manual/resource-detail).
 
 An approved expiry extension, or an approved change to no expiry, takes effect immediately and shows **Applied**. If the machine is deleted permanently, its open request is cancelled automatically (the info icon says so). While the machine is in the [Recycle Bin](/manual/recycle-bin), an open request is kept but can be approved only after the machine is restored, and no new requests can be submitted in the meantime.
 

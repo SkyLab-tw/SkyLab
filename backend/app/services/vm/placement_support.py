@@ -215,6 +215,13 @@ def _set_cached_cluster_state(
         )
 
 
+def invalidate_cluster_cache() -> None:
+    """丟掉 PVE 節點與 guest 的快照快取；機器換節點之後呼叫，下一次 placement 重新讀。"""
+    global _cluster_cache
+    with _cluster_cache_lock:
+        _cluster_cache = None
+
+
 def utc_now() -> datetime:
     return datetime.now(UTC)
 

@@ -50,12 +50,16 @@ def _clear_proxmox_caches() -> Generator[None, None, None]:
     from app.infrastructure.proxmox.operations import invalidate_cluster_resources_cache
     from app.infrastructure.proxmox.settings import invalidate_proxmox_settings_cache
     from app.services.jobs.jobs_service import clear_recent_jobs_cache
+    from app.services.proxmox import gpu_service
     from app.services.resource.live_ip import clear_live_ip_cache
+    from app.services.vm import placement_support
 
     invalidate_proxmox_settings_cache()
     invalidate_cluster_resources_cache()
     clear_recent_jobs_cache()
     clear_live_ip_cache()
+    gpu_service.invalidate_caches()
+    placement_support.invalidate_cluster_cache()
     yield
 
 
@@ -157,6 +161,96 @@ def _no_platform_template_db_lookup(
     monkeypatch.setattr(operations, "trashed_template_vmids", lambda **_: set())
     monkeypatch.setattr(
         operations, "clone_source_lock", lambda _vmid, **_: nullcontext()
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_gpu_reservation_db_lookup(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """建機掛顯卡前要扣已核准未套用的顯卡調整預留，查詢會自己開應用程式 DB。
+
+    單元測試預設沒有這項預留；要測它的測試標 ``real_gpu_reservations``，
+    自己準備資料或替身。
+    """
+    if _uses_application_db(request.node) or request.node.get_closest_marker(
+        "real_gpu_reservations"
+    ):
+        return
+    from app.services.proxmox import gpu_assignment_service
+
+    monkeypatch.setattr(
+        gpu_assignment_service, "reserved_total", lambda _mapping_id: 0
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_gpu_change_guard_db_lookup(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """電源、改規格、重置、備份、還原、刪除、快照回滾與定期開機會先查這台機器
+    有沒有顯卡調整正在套用。
+
+    很多單元測試傳假的 session（``MagicMock()``、``object()``），查詢結果是
+    truthy 的替身，會被當成「套用中」。預設當成沒有套用中的調整；要測這項
+    檢查的測試標 ``real_gpu_change_guard``，自己準備資料。
+    """
+    if _uses_application_db(request.node) or request.node.get_closest_marker(
+        "real_gpu_change_guard"
+    ):
+        return
+    from app.services.vm import gpu_change_guard
+
+    monkeypatch.setattr(
+        gpu_change_guard, "is_applying", lambda *_args, **_kwargs: False
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_gpu_restore_db_lookup(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """重置、備份還原、快照回滾之後要把顯卡恢復成最近一次已套用的顯卡調整，
+    查詢會自己開應用程式 DB。
+
+    單元測試裡應用程式 DB 被 ``_block_unrequested_application_db`` 擋著：不換掉
+    的話，每次重置／還原／回滾都會撞上它，記一筆 ERROR、回傳多一則「顯卡沒恢復」
+    的警告（目前既有測試沒有斷言完整回傳值，所以不會變紅，只是多了雜訊與一次
+    DB 存取的嘗試）。預設當成沒事；要測這項恢復的測試標 ``real_gpu_restore``，
+    自己準備資料或替身。
+    """
+    if _uses_application_db(request.node) or request.node.get_closest_marker(
+        "real_gpu_restore"
+    ):
+        return
+    from app.services.vm import gpu_change_runner
+
+    monkeypatch.setattr(
+        gpu_change_runner, "restore_intended_gpus", lambda *_args, **_kwargs: None
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_gpu_attachment_pve_lookup(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """反挖礦的暫停保護與延期的顯卡預約檢查會讀 PVE 上這台實際掛的顯卡
+    （``find_resource`` 加上讀設定）。
+
+    沒換掉的話，單元測試會去打真的 PVE client：延期與管理員直接調整到期的測試
+    因 ProxmoxError 變紅，反挖礦的測試因讀不到顯卡狀態而不暫停。預設當成沒掛卡；
+    要測這項讀取的測試標 ``real_gpu_attachments``，自己準備 PVE 替身，要模擬掛著
+    卡的測試在測試裡再換一次。
+
+    和上面幾個不同，用真資料庫（``db`` fixture）的測試也一樣換掉：它們有資料庫，
+    但一樣沒有 PVE。
+    """
+    if request.node.get_closest_marker("real_gpu_attachments"):
+        return
+    from app.services.proxmox import gpu_assignment_service
+
+    monkeypatch.setattr(
+        gpu_assignment_service, "attached_mapping_ids", lambda _vmid: []
     )
 
 

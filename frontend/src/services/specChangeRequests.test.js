@@ -3,15 +3,26 @@
  * 驗證規格調整申請 service 的 URL／method，以及前端共用的狀態判斷 helper。
  */
 
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import i18n from "../i18n";
 import {
   SpecChangeRequestsService,
   canApplySpecRequest,
   canCancelSpecRequest,
+  gpuApplyConfirmMessage,
+  gpuListLabel,
+  gpuMoveTargetNode,
+  isDirectSpecRequest,
   isOpenSpecRequest,
   specRequestChangeLabel,
   specRequestDisplayStatus,
 } from "./specChangeRequests";
+
+// en／ja 語系檔改為用到才載入；顯卡文字三語都要有譯文
+beforeAll(() => i18n.loadLanguages(["en", "ja"]));
+
+/* 真正的 personal 命名空間翻譯（顯卡申請的斷言用實際文字） */
+const personalT = (lng = "zh-TW") => i18n.getFixedT(lng, "personal");
 
 function fakeStorage() {
   const m = new Map();
@@ -139,6 +150,30 @@ describe("spec request display helpers", () => {
     expect(canCancelSpecRequest(approved("applied"))).toBe(false);
   });
 
+  test("撤銷：管理員直接調整的申請只有管理員能撤（擁有者只能重新套用）", () => {
+    const direct = (apply_status) => ({ ...approved(apply_status), direct: true });
+    /* 不是管理員（沒傳第二個參數也當成不是） */
+    for (const req of [direct("ready"), direct("failed"), direct("interrupted")]) {
+      expect(canCancelSpecRequest(req)).toBe(false);
+      expect(canCancelSpecRequest(req, { isAdmin: false })).toBe(false);
+      expect(canApplySpecRequest(req)).toBe(true);
+    }
+    /* 管理員：照原本的狀態判斷 */
+    expect(canCancelSpecRequest(direct("ready"), { isAdmin: true })).toBe(true);
+    expect(canCancelSpecRequest(direct("failed"), { isAdmin: true })).toBe(true);
+    expect(canCancelSpecRequest(direct("applying"), { isAdmin: true })).toBe(false);
+    expect(canCancelSpecRequest(direct("applied"), { isAdmin: true })).toBe(false);
+  });
+
+  test("撤銷：一般申請不分是不是管理員", () => {
+    for (const isAdmin of [false, true]) {
+      expect(canCancelSpecRequest({ status: "pending", direct: false }, { isAdmin })).toBe(true);
+      expect(canCancelSpecRequest({ ...approved("failed"), direct: false }, { isAdmin })).toBe(true);
+      expect(canCancelSpecRequest({ ...approved("applying"), direct: false }, { isAdmin })).toBe(false);
+    }
+    expect(canCancelSpecRequest(null, { isAdmin: true })).toBe(false);
+  });
+
   test("狀態徽章依 apply_status 細分，文案交給 labelKey", () => {
     expect(specRequestDisplayStatus(approved("ready"))).toEqual({
       key: "ready", color: "warning", labelKey: "SpecRequest.statusReady",
@@ -177,5 +212,125 @@ describe("spec request display helpers", () => {
         fakeT,
       ),
     ).toBe("SpecRequest.changeExpiry(from=2026-11-01,to=SpecRequest.expiryUnlimited)");
+  });
+});
+
+describe("顯卡申請的文字", () => {
+  /* 形狀照後端 SpecChangeRequestPublic：每張 { mapping_id, mdev_profile, label }，label 已是「型號 · 規格名稱」 */
+  const gpuRequest = (overrides = {}) => ({
+    change_type: "gpu",
+    current_cpu: null,
+    requested_cpu: null,
+    current_memory: null,
+    requested_memory: null,
+    current_disk: null,
+    requested_disk: null,
+    current_expiry_date: null,
+    requested_expiry_date: null,
+    requested_no_expiry: false,
+    current_gpus: [],
+    requested_gpus: [{ mapping_id: "gpu0", mdev_profile: null, label: "RTX 4090" }],
+    current_node: null,
+    target_node: null,
+    direct: false,
+    reviewer_name: null,
+    ...overrides,
+  });
+
+  test("specRequestChangeLabel 寫出顯卡變化", () => {
+    expect(specRequestChangeLabel(gpuRequest(), personalT())).toBe("顯卡：無 → RTX 4090");
+  });
+
+  test("specRequestChangeLabel 需要搬移時接上節點", () => {
+    const req = gpuRequest({ current_node: "pve-a", target_node: "pve-b" });
+    expect(specRequestChangeLabel(req, personalT())).toBe("顯卡：無 → RTX 4090；搬移到 pve-b");
+  });
+
+  test("specRequestChangeLabel 目標就是目前的節點時不寫搬移", () => {
+    const req = gpuRequest({ current_node: "pve-a", target_node: "pve-a" });
+    expect(specRequestChangeLabel(req, personalT())).toBe("顯卡：無 → RTX 4090");
+  });
+
+  test("specRequestChangeLabel 不知道目前節點（駁回、撤銷的回應）但有目標時照樣寫搬移，不寫 null", () => {
+    const req = gpuRequest({ current_node: null, target_node: "pve-b" });
+    const text = specRequestChangeLabel(req, personalT());
+    expect(text).toBe("顯卡：無 → RTX 4090；搬移到 pve-b");
+    expect(text).not.toContain("null");
+  });
+
+  test("specRequestChangeLabel 拔掉全部顯卡時寫「無」", () => {
+    const req = gpuRequest({
+      current_gpus: [{ mapping_id: "gpu0", mdev_profile: null, label: "RTX 4090" }],
+      requested_gpus: [],
+    });
+    expect(specRequestChangeLabel(req, personalT())).toBe("顯卡：RTX 4090 → 無");
+  });
+
+  test("gpuListLabel 多張以加號相連", () => {
+    const gpus = [
+      { mapping_id: "gpu0", mdev_profile: null, label: "RTX 4090" },
+      { mapping_id: "h200", mdev_profile: "nvidia-4", label: "H200 vGPU · NVIDIA H200-4C" },
+    ];
+    expect(gpuListLabel(gpus, personalT())).toBe("RTX 4090 + H200 vGPU · NVIDIA H200-4C");
+    expect(gpuListLabel([], personalT())).toBe("無");
+    expect(gpuListLabel(null, personalT())).toBe("無");
+  });
+
+  test("gpuListLabel 某一張沒有 label 時用 mapping id，不留空白", () => {
+    const gpus = [
+      { mapping_id: "gpu1", mdev_profile: "nvidia-4" },
+      { mapping_id: "gpu0", mdev_profile: null, label: "RTX 4090" },
+    ];
+    expect(gpuListLabel(gpus, personalT())).toBe("gpu1 + RTX 4090");
+    const req = { change_type: "gpu", current_gpus: [{ mapping_id: "gpu1" }], requested_gpus: gpus.slice(1) };
+    expect(specRequestChangeLabel(req, personalT())).toBe("顯卡：gpu1 → RTX 4090");
+  });
+
+  test("gpuMoveTargetNode 只在目標節點和目前不同時回傳目標", () => {
+    expect(gpuMoveTargetNode(gpuRequest({ current_node: "pve-a", target_node: "pve-b" }))).toBe("pve-b");
+    expect(gpuMoveTargetNode(gpuRequest({ current_node: null, target_node: "pve-b" }))).toBe("pve-b");
+    expect(gpuMoveTargetNode(gpuRequest({ current_node: "pve-a", target_node: "pve-a" }))).toBeNull();
+    expect(gpuMoveTargetNode(gpuRequest({ current_node: "pve-a", target_node: null }))).toBeNull();
+    expect(gpuMoveTargetNode(undefined)).toBeNull();
+  });
+
+  test("gpuApplyConfirmMessage：顯卡申請不寫時間，要搬移時說搬到哪；其他類型回 null", () => {
+    const t = personalT();
+    expect(gpuApplyConfirmMessage(gpuRequest({ current_node: "pve-a", target_node: null }), t))
+      .toBe(t("SpecificationsTab.confirmApplyGpuMessage"));
+    expect(gpuApplyConfirmMessage(gpuRequest({ current_node: "pve-a", target_node: "pve-a" }), t))
+      .toBe(t("SpecificationsTab.confirmApplyGpuMessage"));
+    const moving = gpuApplyConfirmMessage(gpuRequest({ current_node: "pve-a", target_node: "pve-b" }), t);
+    expect(moving).toBe(t("SpecificationsTab.confirmApplyGpuMoveMessage", { node: "pve-b" }));
+    expect(moving).toContain("pve-b");
+    /* 不提「約 1～3 分鐘」 */
+    expect(moving).not.toContain("1～3");
+    expect(gpuApplyConfirmMessage({ change_type: "combined", requested_cpu: 4 }, t)).toBeNull();
+    expect(gpuApplyConfirmMessage({ change_type: "expiry" }, t)).toBeNull();
+  });
+
+  test("isDirectSpecRequest 只認 direct === true", () => {
+    expect(isDirectSpecRequest(gpuRequest({ direct: true }))).toBe(true);
+    expect(isDirectSpecRequest(gpuRequest({ direct: false }))).toBe(false);
+    expect(isDirectSpecRequest({ status: "pending" })).toBe(false);
+    expect(isDirectSpecRequest(null)).toBe(false);
+  });
+
+  test("顯卡的文字三語都有譯文", () => {
+    /* 缺譯文時 i18next 退回 zh-TW，所以除了不是 key，也要和中文不同 */
+    const req = gpuRequest({ current_node: "pve-a", target_node: "pve-b" });
+    const zhText = specRequestChangeLabel(req, personalT());
+    const zhDirect = personalT()("SpecRequest.directByAdmin");
+    for (const lng of ["en", "ja"]) {
+      const text = specRequestChangeLabel(req, personalT(lng));
+      expect(text, lng).not.toContain("SpecRequest.");
+      expect(text, lng).not.toBe(zhText);
+      expect(text, lng).toContain("RTX 4090");
+      expect(text, lng).toContain("pve-b");
+      expect(gpuListLabel([], personalT(lng)), lng).not.toBe("無");
+      const direct = personalT(lng)("SpecRequest.directByAdmin");
+      expect(direct, lng).not.toContain("SpecRequest.");
+      expect(direct, lng).not.toBe(zhDirect);
+    }
   });
 });

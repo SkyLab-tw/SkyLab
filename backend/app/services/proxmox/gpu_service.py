@@ -31,6 +31,7 @@ from app.infrastructure.proxmox.operations import (
     get_qemu_config_via,
     iter_connection_clients,
     list_cluster_vm_resources,
+    list_connection_keys,
     list_pci_mappings,
     list_pci_mdev_types,
 )
@@ -55,10 +56,31 @@ _VM_CONFIG_FETCH_WORKERS = 12
 _USAGE_MAP_CACHE_TTL_SECONDS = 15
 
 
-class _UsageMapCache:
-    """模組層快取狀態；用屬性而非 global 重新綁定，測試可直接重置 ``entry``。"""
+class UsageScan(NamedTuple):
+    """一次顯卡用量掃描的結果。
 
-    entry: tuple[float, dict[str, list[GPUUsageInfo]]] | None = None
+    ``usage``：mapping id → 掛著它的 VM。``unreadable_nodes``：有 VM 設定讀不到
+    的節點（狀態 unknown 的 VM 也照樣去讀，讀得到就照常計入）；那些 VM 掛了什麼
+    不知道，``usage`` 裡沒有它們，所以這些節點上的用量可能少算。
+
+    ``listed_connections``：這次有列出機器清單的連線。連不上（被
+    ``iter_connection_clients`` 略過）或列清單失敗的連線不在裡面，它們的 VM 整個
+    沒掃到；掃描本身不去查那些連線有哪些節點，由嚴格版 ``usage_scan`` 補進
+    ``unreadable_nodes``。
+    """
+
+    usage: dict[str, list[GPUUsageInfo]]
+    unreadable_nodes: frozenset[str] = frozenset()
+    listed_connections: frozenset[int | None] = frozenset()
+
+
+class _UsageMapCache:
+    """模組層快取狀態；用屬性而非 global 重新綁定，測試可直接重置 ``entry``。
+
+    讀不到的節點和用量放在同一筆，同一個時間過期。
+    """
+
+    entry: tuple[float, UsageScan] | None = None
 
 
 _usage_map_cache = _UsageMapCache()
@@ -83,6 +105,15 @@ _MAPPING_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 
 def is_valid_mapping_id(mapping_id: object) -> bool:
     return isinstance(mapping_id, str) and bool(_MAPPING_ID_RE.fullmatch(mapping_id))
+
+
+# vGPU（mdev）profile 名稱也會被組進 hostpci 的 ``mdev=<profile>`` 逗號分隔字串，
+# 白名單擋掉逗號、等號，避免夾帶其他 hostpci 選項（例如 ``rombar=0``）。
+MDEV_PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def is_valid_mdev_profile(value: object) -> bool:
+    return isinstance(value, str) and bool(MDEV_PROFILE_RE.fullmatch(value))
 
 
 def _get_managed_vmids() -> set[int]:
@@ -868,16 +899,29 @@ def apply_reservation_window(
     return adjusted
 
 
-def _scan_usage_map() -> dict[str, list[GPUUsageInfo]]:
+def _describe_failures(failures: list[tuple[dict[str, Any], Exception]]) -> str:
+    return ", ".join(
+        f"{resource['vmid']}@{resource['node']} ({error})"
+        for resource, error in failures
+    )
+
+
+def _scan_usage_map() -> UsageScan:
     """Scan all VMs to find which ones are using PCI resource mappings.
 
-    Returns a dict mapping mapping_id → list of GPUUsageInfo.
+    Returns mapping_id → list of GPUUsageInfo, the nodes whose GPU usage is
+    unknown (some VM's config could not be read), and the connections that
+    listed their VMs this time. Every listed VM's config is read, including
+    VMs whose status is ``unknown``. Read failures are logged once per scan:
+    one WARNING for VMs with status ``unknown`` (node probably offline) and
+    one ERROR for the rest.
     """
     usage: dict[str, list[GPUUsageInfo]] = {}
 
     # (resource, 所屬連線 client)：VM 設定必須用資源所在連線查詢，
     # 不能沿用迴圈跑完後殘留的最後一個 client
     all_resources: list[tuple[dict[str, Any], Any]] = []
+    listed: set[int | None] = set()
     for _key, proxmox in iter_connection_clients():
         try:
             all_resources.extend(
@@ -888,8 +932,9 @@ def _scan_usage_map() -> dict[str, list[GPUUsageInfo]]:
                 "Failed to scan VM resources for GPU usage on connection %s: %s",
                 _key, e,
             )
-    if not all_resources:
-        return usage
+            continue
+        listed.add(_key)
+    listed_connections = frozenset(listed)
 
     targets: list[tuple[dict[str, Any], Any]] = []
     for resource, proxmox in all_resources:
@@ -899,22 +944,49 @@ def _scan_usage_map() -> dict[str, list[GPUUsageInfo]]:
             continue
         targets.append((resource, proxmox))
     if not targets:
-        return usage
+        return UsageScan(usage, frozenset(), listed_connections)
 
-    def fetch(item: tuple[dict[str, Any], Any]) -> tuple[dict[str, Any], dict | None]:
+    def fetch(
+        item: tuple[dict[str, Any], Any],
+    ) -> tuple[dict[str, Any], dict | None, Exception | None]:
         resource, proxmox = item
         try:
             config = get_qemu_config_via(proxmox, resource["node"], resource["vmid"])
-        except Exception:
-            return resource, None
-        return resource, config
+        except Exception as exc:
+            return resource, None, exc
+        return resource, config, None
 
     # 每台 VM 各一次 HTTP，序列跑會讓整頁隨叢集規模線性變慢，改為併發送出。
     workers = min(len(targets), _VM_CONFIG_FETCH_WORKERS)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         fetched = list(pool.map(fetch, targets))
 
-    for resource, config in fetched:
+    # 讀不到設定的 VM 不知道掛了什麼，節點交給呼叫端決定怎麼處理（顯卡調整把那些
+    # 節點當成沒有空位，見 usage_scan）。狀態 unknown 的多半是節點離線，讀不到是
+    # 預料中的，合併記一則 WARNING；其他狀態的讀不到合併記一則 ERROR。狀態
+    # unknown 不一定是離線（節點的狀態回報卡住時設定照樣讀得到），所以照樣去讀。
+    failures = [
+        (resource, error) for resource, _config, error in fetched if error is not None
+    ]
+    unknown_status = [item for item in failures if item[0].get("status") == "unknown"]
+    other_status = [item for item in failures if item[0].get("status") != "unknown"]
+    if unknown_status:
+        logger.warning(
+            "Failed to read the config of %s VM(s) with unknown status (node "
+            "probably offline) while scanning GPU usage; their GPUs are unknown: %s",
+            len(unknown_status),
+            _describe_failures(unknown_status),
+        )
+    if other_status:
+        logger.error(
+            "Failed to read the config of %s VM(s) while scanning GPU usage; "
+            "their GPUs are unknown: %s",
+            len(other_status),
+            _describe_failures(other_status),
+        )
+    unreadable = frozenset(str(resource["node"]) for resource, _error in failures)
+
+    for resource, config, _error in fetched:
         if not config:
             continue
 
@@ -948,11 +1020,11 @@ def _scan_usage_map() -> dict[str, list[GPUUsageInfo]]:
                     )
                 )
 
-    return usage
+    return UsageScan(usage, unreadable, listed_connections)
 
 
-def _build_usage_map() -> dict[str, list[GPUUsageInfo]]:
-    """TTL 快取版的 VM → mapping 使用狀況掃描。
+def _cached_usage_scan() -> UsageScan:
+    """TTL 快取版的 ``_scan_usage_map``；整次掃描失敗時例外往上拋。
 
     掃描成本正比於叢集 VM 數，而列表頁與 /gpu/options 會在短時間內重複要同
     一份資料（自動刷新、申請表單），因此快取數秒。回傳深拷貝，避免呼叫端
@@ -962,9 +1034,89 @@ def _build_usage_map() -> dict[str, list[GPUUsageInfo]]:
     with _usage_map_cache_lock:
         cached = _usage_map_cache.entry
     if cached and now - cached[0] < _USAGE_MAP_CACHE_TTL_SECONDS:
-        return {mid: [u.model_copy() for u in items] for mid, items in cached[1].items()}
+        scan = cached[1]
+    else:
+        scan = _scan_usage_map()
+        with _usage_map_cache_lock:
+            _usage_map_cache.entry = (time.time(), scan)
+    return scan._replace(
+        usage={
+            mid: [u.model_copy() for u in items] for mid, items in scan.usage.items()
+        }
+    )
 
-    usage = _scan_usage_map()
+
+def _build_usage_map() -> dict[str, list[GPUUsageInfo]]:
+    """TTL 快取版的 VM → mapping 使用狀況掃描（只有用量，回傳深拷貝）。"""
+    return _cached_usage_scan().usage
+
+
+def _unlisted_connection_nodes(listed: frozenset[int | None]) -> frozenset[str]:
+    """這次掃描沒列出機器的連線（連不上被略過、或列清單失敗）的所有節點。
+
+    節點名稱讀平台自己的節點紀錄（``get_nodes_for_connection``），不問 PVE；
+    某個這樣的連線連節點名稱都拿不到時拋 ``ProxmoxError``，不可當成那裡沒人在用。
+    """
+    nodes: set[str] = set()
+    for key in list_connection_keys():
+        if key in listed:
+            continue
+        names = get_nodes_for_connection(key)
+        if not names:
+            raise ProxmoxError(
+                f"Proxmox connection {key} could not list its VMs and its nodes "
+                "are unknown; GPU usage cannot be checked"
+            )
+        nodes |= names
+    return frozenset(nodes)
+
+
+def usage_scan() -> UsageScan:
+    """顯卡調整算空位用的嚴格版：用量，加上用量不明的節點。
+
+    ``unreadable_nodes`` 含：有 VM 設定讀不到的節點（節點離線時上面的 VM 都讀
+    不到），以及這次列不出機器的連線（連不上或列清單失敗）的每個節點；最後
+    那種連節點名稱都拿不到時拋錯。整次掃描失敗時例外也往上拋，不像
+    ``get_gpu_used_slots_by_node`` 那樣當成沒人在用。呼叫端要把
+    ``unreadable_nodes`` 上的空位當成 0。
+
+    用量和 ``_build_usage_map`` 同一份快取；列不出機器的連線有哪些節點每次呼叫
+    時另外查（連線清單與節點紀錄各有自己的短期快取）。
+    """
+    scan = _cached_usage_scan()
+    unlisted = _unlisted_connection_nodes(scan.listed_connections)
+    if not unlisted:
+        return scan
+    return scan._replace(unreadable_nodes=scan.unreadable_nodes | unlisted)
+
+
+def usage_unreadable_nodes() -> frozenset[str]:
+    """嚴格版 ``usage_scan`` 的 ``unreadable_nodes``（同一份快取、同樣會拋錯）。"""
+    return usage_scan().unreadable_nodes
+
+
+def invalidate_caches() -> None:
+    """清掉顯卡用量、各節點顯卡數與 mdev 探測的短期快取。
+
+    掛上或拔掉顯卡、把機器搬到別的節點之後呼叫，下一次讀取就重新向 PVE 查。
+    累積式的 profile 目錄 ``_mdev_profile_catalog`` 是驅動的靜態規格，不清。
+    """
     with _usage_map_cache_lock:
-        _usage_map_cache.entry = (time.time(), usage)
-    return {mid: [u.model_copy() for u in items] for mid, items in usage.items()}
+        _usage_map_cache.entry = None
+    with _gpu_node_counts_cache_lock:
+        _gpu_node_counts_cache.clear()
+    with _mdev_types_cache_lock:
+        _mdev_types_cache.clear()
+
+
+def mappings_by_vmid() -> dict[int, list[str]]:
+    """每台 VM 目前在 hostpci 掛了哪些 PCI mapping（來源同 ``_build_usage_map``）。
+
+    同一台掛兩張同一個 mapping 時，那個 id 在它的清單裡出現兩次；每份清單依
+    mapping id 排序。沒掛任何 mapping 的機器不會出現在結果裡。
+    """
+    by_vmid: dict[int, list[str]] = {}
+    for mapping_id, users in _build_usage_map().items():
+        for info in users:
+            by_vmid.setdefault(int(info.vmid), []).append(mapping_id)
+    return {vmid: sorted(ids) for vmid, ids in by_vmid.items()}

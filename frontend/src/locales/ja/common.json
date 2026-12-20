@@ -302,8 +302,8 @@
   "UserGuide.resourceDetail.step2.text": "電源状態、IP、使用量、期限、SSH やサービスリンクを確認する最初の画面です。",
   "UserGuide.resourceDetail.step3.title": "監視：現在と過去の使用量",
   "UserGuide.resourceDetail.step3.text": "CPU、メモリ、ディスク、ネットワークを確認し、期間を切り替えて調整が必要か判断します。",
-  "UserGuide.resourceDetail.step4.title": "スペック：CPU・メモリ・ディスク",
-  "UserGuide.resourceDetail.step4.text": "コントロールを使って変更を申請します。一般ユーザーは審査へ送信し、管理者は直接適用できます。",
+  "UserGuide.resourceDetail.step4.title": "スペック：CPU・メモリ・ディスク・GPU",
+  "UserGuide.resourceDetail.step4.text": "コントロールを使って変更を申請します。一般ユーザーは審査へ送信し、管理者は直接適用できます。VM では GPU の申請や変更もここで行えます。",
   "UserGuide.resourceDetail.step5.title": "スナップショット：復元できる時点",
   "UserGuide.resourceDetail.step5.text": "更新や実験の前に作成し、必要時に復元します。ガイドが作成・復元・削除することはありません。",
   "UserGuide.resourceDetail.step6.title": "操作履歴：誰がいつ何を変更したか",
@@ -879,5 +879,13 @@
   "ClassSchedule.slotNextCompact": "{{weekday}} {{start}}",
   "ClassSchedule.meetingWeek": "第 {{week}} 週",
   "ClassSchedule.meetingWeekday": "第 {{week}} 週 · {{weekday}}",
-  "ClassSchedule.meetingWeekdayTime": "第 {{week}} 週 · {{weekday}} {{time}}"
+  "ClassSchedule.meetingWeekdayTime": "第 {{week}} 週 · {{weekday}} {{time}}",
+  "GpuPicker.placeholder": "GPUを選択してください",
+  "GpuPicker.none": "GPUを使用しない",
+  "GpuPicker.option": "{{model}}（{{vram}}）[{{available}}/{{capacity}} 利用可能]",
+  "GpuPicker.optionNoVram": "{{model}} [{{available}}/{{capacity}} 利用可能]",
+  "GpuPicker.profileLabel": "vGPUスペック",
+  "GpuPicker.profilePlaceholder": "vGPUスペックを選択してください",
+  "GpuPicker.noCreatableProfile": "作成可能なスペックがありません（メモリ不足）",
+  "GpuPicker.insufficientMemorySuffix": "（メモリ不足）"
 }
