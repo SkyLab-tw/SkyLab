@@ -51,6 +51,7 @@ import {
   buildOutboundPorts,
   buildPeerPortsPayload,
   buildRulePayload,
+  isMultiLevelPrefix,
   isPortless,
   previewTemplateHostname,
   removePublishedRows,
@@ -328,11 +329,13 @@ export default function ConnectionDialog({
   const fullDomain = templateMode
     ? (selectedZone && cleanPrefix ? previewTemplateHostname(cleanPrefix, selectedZone.name) : "")
     : selectedZone ? (cleanPrefix ? `${cleanPrefix}.${selectedZone.name}` : selectedZone.name) : "";
+  /* 網址開頭有「.」就當場說明、不送即時檢查（課程模板的前綴送出時另外檢查） */
+  const prefixMultiLevel = !templateMode && isMultiLevelPrefix(prefix);
 
   /* 網域即時檢查：本系統建的或 Cloudflare 上原本就有的，撞名都提醒。
      模板模式只有前綴，網址開課時才逐人接亂碼組出來，這裡沒有東西可查 */
   useEffect(() => {
-    if (templateMode || !isInbound || mode !== "domain" || !fullDomain) {
+    if (templateMode || !isInbound || mode !== "domain" || !fullDomain || prefixMultiLevel) {
       setAvailability(null);
       return undefined;
     }
@@ -344,7 +347,7 @@ export default function ConnectionDialog({
         .catch(() => !cancelled && setAvailability(null));
     }, AVAILABILITY_DEBOUNCE_MS);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [templateMode, isInbound, mode, fullDomain]);
+  }, [templateMode, isInbound, mode, fullDomain, prefixMultiLevel]);
 
   /* port 列 */
   /* 模板模式的對外 port 只填內部 port 與協定：對外 port 開課時逐位學生配號 */
@@ -506,9 +509,12 @@ export default function ConnectionDialog({
     ? isVmKey(peerSourceKey) && isVmKey(peerTargetKey)
     : isVmKey(vmKey);
   const submitDisabled = submitting || nodesLoading || !intent || !machineReady
-    || (!templateMode && isInbound && mode === "domain" && (availability?.checking || availability?.available === false));
+    || (!templateMode && isInbound && mode === "domain"
+      && (prefixMultiLevel || availability?.checking || availability?.available === false));
 
-  const availabilityTone = availability?.checking
+  const availabilityTone = prefixMultiLevel
+    ? styles.hintBad
+    : availability?.checking
     ? ""
     : availability?.available === false
       ? styles.hintBad
@@ -517,14 +523,18 @@ export default function ConnectionDialog({
         : availability?.available
           ? styles.hintOk
           : "";
-  const availabilityIcon = availability?.checking
+  const availabilityIcon = prefixMultiLevel
+    ? "error"
+    : availability?.checking
     ? "hourglass_empty"
     : availability?.available === false
       ? "error"
       : availability?.available
         ? "check_circle"
         : "language";
-  const availabilityText = availability?.checking
+  const availabilityText = prefixMultiLevel
+    ? t("ConnectionDialog.prefixMultiLevel")
+    : availability?.checking
     ? t("ConnectionDialog.checkingDomain", { domain: fullDomain })
     : availability?.message
       ? availability.message
@@ -660,7 +670,9 @@ export default function ConnectionDialog({
                   </label>
                   <input
                     id="cd-prefix"
-                    className={styles.textInput}
+                    className={`${styles.textInput} ${prefixMultiLevel ? styles.fieldInvalid : ""}`}
+                    aria-invalid={prefixMultiLevel || undefined}
+                    aria-describedby={!templateMode && fullDomain ? "cd-domain-hint" : undefined}
                     value={prefix}
                     onChange={(e) => { setError(""); setPrefix(e.target.value); }}
                     placeholder={templateMode ? t("ConnectionDialog.templateHostnamePlaceholder") : t("ConnectionDialog.prefixPlaceholder")}
@@ -678,7 +690,7 @@ export default function ConnectionDialog({
                   {t("ConnectionDialog.templateHostnameHint", { example: fullDomain || previewTemplateHostname("app", selectedZone?.name) })}
                 </span>
               ) : fullDomain && (
-                <span className={`${styles.hintLine} ${availabilityTone}`}>
+                <span id="cd-domain-hint" className={`${styles.hintLine} ${availabilityTone}`}>
                   {/* 確認網址可用性時沙漏轉圈（全站處理中圖示統一 MIcon spin） */}
                   <MIcon name={availabilityIcon} size={14} spin={Boolean(availability?.checking)} />
                   {availabilityText}

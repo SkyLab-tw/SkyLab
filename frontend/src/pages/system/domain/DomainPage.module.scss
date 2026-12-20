@@ -337,3 +337,8 @@
     cursor: pointer;
   }
 }
+
+/* 經 Cloudflare 代理、免費憑證涵蓋不到的網域提醒（共用警示塊） */
+.deepSubdomainNote {
+  @include warn-notice;
+}

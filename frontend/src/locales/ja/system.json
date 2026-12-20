@@ -198,6 +198,7 @@
   "DomainPage.optional": "任意",
   "DomainPage.pageTitle": "ドメイン管理",
   "DomainPage.proxiedLabel": "Cloudflare プロキシ経由（オレンジ色の雲）",
+  "CloudflareSsl.deepSubdomainHint": "Cloudflare の無料証明書の対象は {{zone}} の 1 階層下までです。{{name}} は 2 階層以上あるため、プロキシ経由では接続できません。Cloudflare で上位の証明書を購入していない場合は、1 階層にするかプロキシをオフにしてください。",
   "DomainPage.recordComment": "コメント",
   "DomainPage.recordContent": "内容 *",
   "DomainPage.recordContentPlaceholder": "例：140.131.x.x",

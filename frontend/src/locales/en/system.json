@@ -203,6 +203,7 @@
   "DomainPage.optional": "Optional",
   "DomainPage.pageTitle": "Domain Management",
   "DomainPage.proxiedLabel": "Proxied through Cloudflare (orange cloud)",
+  "CloudflareSsl.deepSubdomainHint": "Cloudflare's free certificate only covers one level under {{zone}}. {{name}} is two or more levels deep, so it won't connect through the proxy. Unless you've bought an advanced certificate on Cloudflare, use a single level or turn off the proxy.",
   "DomainPage.recordComment": "Comment",
   "DomainPage.recordContent": "Content *",
   "DomainPage.recordContentPlaceholder": "e.g. 140.131.x.x",

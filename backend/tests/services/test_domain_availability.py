@@ -84,6 +84,23 @@ def test_cloudflare_unreachable_is_unverified(env: SimpleNamespace) -> None:
     assert result.reason == "unverified"
 
 
+def test_multi_level_prefix_is_invalid(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """網址開頭兩段以上：即時檢查就說明原因，建立前也擋下（不會先撤掉舊規則）。"""
+    monkeypatch.setattr(
+        rps,
+        "resolve_zone_for_domain",
+        lambda session, domain: ("zone-1", "a.b.c.d.e.g"),
+    )
+    result = rps.check_domain_availability(None, "a.b.c.d.e.g.skylab-tw.com")
+    assert result.available is False
+    assert result.reason == "invalid"
+    assert result.message is not None and "網址開頭只能有一段" in result.message
+    with pytest.raises(BadRequestError, match="網址開頭只能有一段"):
+        rps.assert_domain_available(None, "a.b.c.d.e.g.skylab-tw.com")
+
+
 def test_invalid_hostname(env: SimpleNamespace) -> None:
     result = rps.check_domain_availability(None, "bad host!.example.com")
     assert result.available is False

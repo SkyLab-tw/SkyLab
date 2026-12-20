@@ -86,7 +86,7 @@
 | TTL | 存活時間（秒） | 1 代表 Auto |
 | 優先順序 | MX 優先順序 | 只有 MX 需要，0–65535，預設 10 |
 | 備註 | 隨紀錄存在 Cloudflare 的文字 | 選填 |
-| 經由 Cloudflare Proxy（橘色雲） | 讓紀錄經 Cloudflare 提供服務 | 預設不勾選 |
+| 經由 Cloudflare Proxy（橘色雲） | 讓紀錄經 Cloudflare 提供服務；名稱在 Zone 底下有兩層以上時，Cloudflare 免費憑證涵蓋不到，表單會提醒 | 預設不勾選 |
 
 ## 限制與注意事項
 
