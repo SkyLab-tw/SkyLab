@@ -43,6 +43,8 @@ dev = [
     "prek>=0.5.7,<1.0.0",
     "coverage<8.0.0,>=7.17.0",
     "types-ldap3>=2.9.13.20260827",
+    "hypothesis>=6.177.1,<7.0.0",
+    "pytest-xdist>=3.9.0,<4.0.0",
 ]
 
 [tool.pytest.ini_options]
