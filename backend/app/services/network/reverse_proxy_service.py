@@ -1,4 +1,4 @@
-﻿"""反向代理服務 — 透過 Gateway 主機上的 nginx 管理 domain → VM 映射。
+"""反向代理服務 — 透過 Gateway 主機上的 nginx 管理 domain → VM 映射。
 
 設計原則：
 - DB 為 source of truth

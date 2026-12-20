@@ -1,4 +1,4 @@
-﻿"""跨連線共用的放置／排程策略（singleton）"""
+"""跨連線共用的放置／排程策略（singleton）"""
 
 from datetime import datetime
 

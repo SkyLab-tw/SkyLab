@@ -97,8 +97,6 @@
   "SessionWarningDialog.autoStopPrefix": "VM #{{vmid}} 將在約 ",
   "SessionWarningDialog.autoStopMinutes": "{{minutes}} 分鐘",
   "SessionWarningDialog.autoStopSuffix": " 後自動關機。需要繼續使用嗎？",
-  "SessionWarningDialog.doNotShowUntilStop": "這次關機前不再提醒",
-  "SessionWarningDialog.doNotShowUntilExpiry": "這次到期前不再提醒",
   "SessionWarningDialog.gotIt": "知道了",
   "SessionWarningDialog.later": "稍後再說",
   "SessionWarningDialog.extendUsageTime": "延長使用時間",

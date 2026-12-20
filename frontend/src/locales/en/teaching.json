@@ -1149,7 +1149,5 @@
   "CourseTemplateEditorPage.fileDeleteConfirmTitle": "Remove this document?",
   "CourseTemplateEditorPage.fileDeleteConfirmMessage": "\"{{name}}\" will be removed from this course environment and moved to the Recycle Bin, where it is deleted permanently after 30 days.",
   "CourseTemplateEditorPage.fileDeleteConfirmAction": "Remove",
-  "CourseTemplateEditorPage.fileDownloadFailed": "Couldn't download the file.",
-  "AiJudgePage.backToWorkspaceBtn": "Back to class workspace",
-  "AiJudgePage.loadingMachinesText": "Loading class machines…"
+  "CourseTemplateEditorPage.fileDownloadFailed": "Couldn't download the file."
 }

@@ -97,8 +97,6 @@
   "SessionWarningDialog.autoStopPrefix": "VM #{{vmid}} はあと約 ",
   "SessionWarningDialog.autoStopMinutes": "{{minutes}} 分",
   "SessionWarningDialog.autoStopSuffix": "で自動的にシャットダウンします。続けて使用しますか？",
-  "SessionWarningDialog.doNotShowUntilStop": "今回の停止まで通知しない",
-  "SessionWarningDialog.doNotShowUntilExpiry": "今回の期限まで通知しない",
   "SessionWarningDialog.gotIt": "了解しました",
   "SessionWarningDialog.later": "後で",
   "SessionWarningDialog.extendUsageTime": "利用時間を延長",

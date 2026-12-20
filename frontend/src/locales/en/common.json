@@ -99,8 +99,6 @@
   "SessionWarningDialog.autoStopPrefix": "VM #{{vmid}} will automatically shut down in about ",
   "SessionWarningDialog.autoStopMinutes": "{{minutes}} minutes",
   "SessionWarningDialog.autoStopSuffix": ". Do you want to keep using it?",
-  "SessionWarningDialog.doNotShowUntilStop": "Don’t remind me again before this shutdown",
-  "SessionWarningDialog.doNotShowUntilExpiry": "Don’t remind me again before this expiry",
   "SessionWarningDialog.gotIt": "Got it",
   "SessionWarningDialog.later": "Later",
   "SessionWarningDialog.extendUsageTime": "Extend usage time",

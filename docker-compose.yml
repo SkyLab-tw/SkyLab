@@ -1,4 +1,4 @@
-﻿# SkyLab — Docker Compose
+# SkyLab — Docker Compose
 
 # Keep the service definition and its secrets in the original directory.
 # Requires Docker Compose >= 2.20; included relative paths resolve there.
