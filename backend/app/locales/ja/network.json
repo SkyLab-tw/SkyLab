@@ -93,6 +93,7 @@
   "firewall.deleteRuleFailed": "ファイアウォールルール pos={pos} の削除に失敗しました: {error}",
   "firewall.setOptionsFailed": "ファイアウォールオプションの設定に失敗しました: {error}",
   "firewall.setupDefaultRulesFailed": "VM {vmid} のデフォルトファイアウォールルールの設定に失敗しました: {error}",
+  "firewall.commentPrefixReserved": "メモを「SkyLab:」で始めることはできません。この接頭辞はプラットフォームが管理するルール用に予約されています",
   "firewall.atLeastOnePortRequired": "少なくとも 1 つのポートを指定してください",
   "firewall.sourceAndTargetCannotBothBeGateway": "送信元と宛先を両方ともゲートウェイにすることはできません",
   "firewall.sourceAndTargetMustDiffer": "送信元と宛先を同じマシンにすることはできません",

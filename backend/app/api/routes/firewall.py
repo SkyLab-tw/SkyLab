@@ -241,8 +241,9 @@ def create_rule(
     current_user: CurrentUser,
     resource_info: ResourceInfoDep,
 ):
-    """在 VM 上建立防火牆規則"""
+    """在 VM 上建立防火牆規則（備註不可用 SkyLab: 開頭，那是平台管理的規則）"""
     require_resource_management(session=session, user=current_user, vmid=vmid)
+    firewall_service.ensure_comment_not_reserved(rule.comment)
     try:
         rule_dict = {k: v for k, v in rule.model_dump().items() if v is not None}
         firewall_service.create_rule(resource_info["node"], vmid, resource_info["type"], rule_dict)
@@ -267,8 +268,9 @@ def update_rule(
     current_user: CurrentUser,
     resource_info: ResourceInfoDep,
 ):
-    """更新 VM 防火牆規則（不可修改 SkyLab 管理的規則）"""
+    """更新 VM 防火牆規則（不可修改 SkyLab 管理的規則，也不可把備註改成 SkyLab: 開頭）"""
     require_resource_management(session=session, user=current_user, vmid=vmid)
+    firewall_service.ensure_comment_not_reserved(rule.comment)
     try:
         if _is_managed_rule(_get_rule_at(resource_info, vmid, pos)):
             raise HTTPException(

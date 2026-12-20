@@ -93,6 +93,7 @@
   "firewall.deleteRuleFailed": "Failed to delete firewall rule pos={pos}: {error}",
   "firewall.setOptionsFailed": "Failed to set firewall options: {error}",
   "firewall.setupDefaultRulesFailed": "Failed to configure default firewall rules for VM {vmid}: {error}",
+  "firewall.commentPrefixReserved": "A note cannot start with \"SkyLab:\"; that prefix is reserved for rules managed by the platform",
   "firewall.atLeastOnePortRequired": "At least one port must be specified",
   "firewall.sourceAndTargetCannotBothBeGateway": "Source and target cannot both be the gateway",
   "firewall.sourceAndTargetMustDiffer": "Source and target cannot be the same machine",

@@ -23,7 +23,7 @@ from app.api.routes import gateway as gateway_route
 from app.api.routes import jobs as jobs_route
 from app.api.routes import proxmox_config as proxmox_config_route
 from app.exceptions import BadRequestError, NotFoundError
-from app.schemas.firewall import FirewallRuleUpdate
+from app.schemas.firewall import FirewallRuleCreate, FirewallRuleUpdate
 from app.schemas.jobs import JobKind, JobStatus
 from app.schemas.proxmox_config import ProxmoxConfigPublic
 from app.services.proxmox import connection_sync_service, tls_helpers
@@ -71,6 +71,7 @@ def firewall_rules(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             {"pos": 1, "type": "in", "action": "ACCEPT", "comment": "my rule"},
             {"pos": 2, "type": "in", "action": "DROP"},
         ],
+        "created": [],
         "updated": [],
         "deleted": [],
     }
@@ -81,6 +82,11 @@ def firewall_rules(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         firewall_route.firewall_service,
         "get_vm_firewall_rules",
         lambda *_a: list(state["rules"]),
+    )
+    monkeypatch.setattr(
+        firewall_route.firewall_service,
+        "create_rule",
+        lambda _n, _v, _t, rule: state["created"].append(rule),
     )
     monkeypatch.setattr(
         firewall_route.firewall_service,
@@ -124,6 +130,48 @@ def test_update_and_delete_reject_managed_rule(firewall_rules: dict[str, Any]) -
     assert update_exc.value.detail != delete_exc.value.detail
     assert firewall_rules["updated"] == []
     assert firewall_rules["deleted"] == []
+
+
+@pytest.mark.parametrize(
+    "comment",
+    ["SkyLab:1->2:22/tcp", "SkyLab:anything", "  SkyLab:gateway:default", "\tSkyLab:"],
+)
+def test_create_and_update_reject_reserved_comment_prefix(
+    firewall_rules: dict[str, Any], comment: str
+) -> None:
+    # 使用者自己寫出 SkyLab: 開頭的備註，那條規則之後改不了也刪不掉
+    with pytest.raises(BadRequestError):
+        firewall_route.create_rule(
+            100,
+            FirewallRuleCreate(type="in", action="ACCEPT", comment=comment),
+            None,
+            _user(),
+            _RESOURCE_INFO,
+        )
+    with pytest.raises(BadRequestError):
+        firewall_route.update_rule(
+            100, 1, FirewallRuleUpdate(comment=comment), None, _user(), _RESOURCE_INFO
+        )
+    assert firewall_rules["created"] == []
+    assert firewall_rules["updated"] == []
+
+
+@pytest.mark.parametrize("comment", [None, "", "my rule", "skylab: lower case", "about SkyLab: x"])
+def test_create_and_update_accept_other_comments(
+    firewall_rules: dict[str, Any], comment: str | None
+) -> None:
+    firewall_route.create_rule(
+        100,
+        FirewallRuleCreate(type="in", action="ACCEPT", comment=comment),
+        None,
+        _user(),
+        _RESOURCE_INFO,
+    )
+    firewall_route.update_rule(
+        100, 1, FirewallRuleUpdate(action="DROP", comment=comment), None, _user(), _RESOURCE_INFO
+    )
+    assert len(firewall_rules["created"]) == 1
+    assert len(firewall_rules["updated"]) == 1
 
 
 def test_update_and_delete_missing_position_is_not_found(
