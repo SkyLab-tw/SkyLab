@@ -377,6 +377,53 @@ def test_resolve_checks_vgpu_profiles(
         assert result.reason == t("gpu_change.gpu_full", mapping_id="gpu0")
 
 
+def test_resolve_uses_profile_aware_remaining_capacity(
+    world: World, blockers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.gpus.free = {"gpu0": {"pve-a": 1, "pve-b": 1}}
+    world.gpus.profiles = {
+        ("gpu0", "pve-a"): ["nvidia-35"],
+        ("gpu0", "pve-b"): ["nvidia-35"],
+    }
+
+    def fake_free_slots(
+        mapping_id: str,
+        *,
+        session: Session,
+        node: str,
+        vmid: int,
+        window: tuple[datetime, datetime],
+        exclude_request_id: uuid.UUID | None = None,
+        mdev_profile: str | None = None,
+        requested: list[GpuSpec] | None = None,
+    ) -> dict[str, int]:
+        if requested is not None:
+            return {"pve-a": -1, "pve-b": 0}
+        return {"pve-a": 1, "pve-b": 1}
+
+    monkeypatch.setattr(gas, "free_slots_by_node", fake_free_slots)
+
+    # pve-a 的 profile-aware剩余量為負；不能因為 generic slot 數還有 1 就留在原節點。
+    assert _resolve(world.session, GpuSpec("gpu0", "nvidia-35")) == planner.NodeResolution(
+        "pve-b", True, None
+    )
+
+
+def test_fill_profiles_rejects_empty_catalog_instead_of_raw_mapping(
+    world: World, blockers
+) -> None:
+    lookups = planner._Lookups(
+        session=world.session,
+        vmid=VMID,
+        node=NODE,
+        current=[],
+        profiles={("gpu0", NODE): []},
+    )
+
+    with pytest.raises(BadRequestError):
+        planner._fill_profiles(lookups, [GpuSpec("gpu0")], NODE)
+
+
 def test_resolve_does_not_recheck_cards_kept_on_current_node(
     world: World, blockers
 ) -> None:

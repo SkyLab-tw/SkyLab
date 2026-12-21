@@ -275,7 +275,7 @@ def test_list_gpu_mappings_builds_details(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_get_gpu_node_counts_skips_failures_and_blank_nodes(monkeypatch) -> None:
+def test_get_gpu_node_counts_probe_failure_is_zero_and_skips_blank_nodes(monkeypatch) -> None:
     monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients("a", "b"))
 
     def list_maps(proxmox):
@@ -293,7 +293,7 @@ def test_get_gpu_node_counts_skips_failures_and_blank_nodes(monkeypatch) -> None
 
     monkeypatch.setattr(gpu_service, "list_pci_mappings", list_maps)
     monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda n, p: None)
-    assert gpu_service.get_gpu_node_counts() == {"pve1": 1}
+    assert gpu_service.get_gpu_node_counts() == {"pve1": 0}
 
 
 def test_get_gpu_used_slots_by_node(monkeypatch) -> None:

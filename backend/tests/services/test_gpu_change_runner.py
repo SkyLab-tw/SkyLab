@@ -1023,6 +1023,15 @@ def test_unavailable_profile_is_slot_taken(world: World) -> None:
     assert world.pve.updates() == []
 
 
+def test_empty_profile_catalog_cannot_attach_raw_mapping(world: World) -> None:
+    world.gpus.profiles[("gpu0", "pve-a")] = []
+
+    err = _apply_error([GpuSpec("gpu0")])
+
+    assert str(err) == t("gpu_change.slot_taken", mapping_id="gpu0")
+    assert world.pve.updates() == []
+
+
 def test_attach_failure_undoes_new_cards_and_reattaches_old(world: World) -> None:
     world.pve.config = {"hostpci0": "mapping=gpu0"}
     world.pve.fail_update = lambda node, params: (

@@ -87,8 +87,17 @@ export default function GpuCard({ vmid, isAdmin, openRequest, onChanged }) {
   const selected = selection?.mapping_id ? options.find((o) => o.mapping_id === selection.mapping_id) : undefined;
   /* vGPU 卡要選到一個現在建得出來的規格：還沒補上、沒有可建的規格，或選項重抓後
      原本選的規格變成建不出來，都還不能送 */
-  const profileOk = !selected?.profiles?.length
-    || selected.profiles.some((p) => p.mdev_type === selection.mdev_profile && p.creatable);
+  const selectedIsMdev = Boolean(
+    selected && (
+      selected.has_mdev
+      || selected.mdev_status === "mdev"
+      || selected.mdev_status === "unknown"
+      || selected.profiles?.length
+    ),
+  );
+  const profileOk = selected
+    ? (!selectedIsMdev || (selected.profiles ?? []).some((p) => p.mdev_type === selection.mdev_profile && p.creatable))
+    : false;
   const selectionReady = choosingNone
     ? !isAdmin && current.length > 0
     : Boolean(selected) && selected.selectable !== false && profileOk;

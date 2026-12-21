@@ -170,6 +170,19 @@ function catalogLxcTemplates(rows) {
     }));
 }
 const formatVramMb = (mb) => (mb >= 1024 ? `${Number.isInteger(mb / 1024) ? mb / 1024 : (mb / 1024).toFixed(1)} GB` : `${mb} MB`);
+const isMdevGpu = (gpu) => Boolean(
+  gpu && (gpu.has_mdev || gpu.mdev_status === "mdev" || gpu.mdev_status === "unknown" || gpu.profiles?.length),
+);
+const emptyMdevGpu = (gpu) => Boolean(
+  isMdevGpu(gpu) && (!gpu.profiles || gpu.profiles.length === 0),
+);
+const gpuUsable = (gpu, profile = "") => {
+  if (!gpu || gpu.available_count <= 0 || emptyMdevGpu(gpu)) return false;
+  if (!isMdevGpu(gpu)) return true;
+  const profiles = gpu.profiles ?? [];
+  if (profile) return profiles.some((p) => p.mdev_type === profile && p.creatable);
+  return profiles.some((p) => p.creatable && p.vram_mb > 0);
+};
 const gpuLabel = (gpu) => {
   const t = (key, opts) => i18n.t(key, { ns: "personal", ...opts });
   /* SR-IOV vGPU 以 framebuffer 可切數為上限（capacity_count），非 VF 插槽數 */
@@ -567,6 +580,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
   const activeGpuRequest = canLoadGpu ? gpuRequest : null;
   const gpuQuery = useGpuOptionsQuery(activeGpuRequest?.params, { enabled: activeGpuRequest != null });
   const gpuOptions = activeGpuRequest ? asArray(gpuQuery.data) : EMPTY;
+  const usableGpuOptions = gpuOptions.filter((gpu) => gpuUsable(gpu));
   const gpuLoading = activeGpuRequest != null && gpuQuery.isFetching;
   const gpuOptionsKey = activeGpuRequest && !gpuQuery.isFetching
     && (gpuQuery.data !== undefined || gpuQuery.isError)
@@ -625,7 +639,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     if (gpuLoading) return;
     if (gpuOptionsKey !== gpuOptionsRequestKey) return;
     const selected = gpuOptions.find((gpu) => gpu.mapping_id === form.gpu_mapping_id);
-    if (!selected || selected.available_count <= 0) {
+    if (!selected || !gpuUsable(selected, form.gpu_mdev_profile)) {
       setForm((prev) => ({ ...prev, gpu_mapping_id: "", gpu_mdev_profile: "" }));
     }
   }, [
@@ -634,6 +648,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     mode,
     resourceType,
     form.gpu_mapping_id,
+    form.gpu_mdev_profile,
     gpuLoading,
     gpuOptions,
     gpuOptionsKey,
@@ -804,7 +819,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     if (gpuOptionsKey !== gpuOptionsRequestKey) return;    // 等這個時段的清單回來
 
     const match = gpuOptions.find((gpu) => gpu.mapping_id === pendingGpu);
-    if (match && match.available_count > 0) {
+    if (match && gpuUsable(match)) {
       setForm((prev) => ({ ...prev, gpu_mapping_id: pendingGpu }));
     } else {
       toast.error(t("RequestFormPage.aiGpuUnavailable"));
@@ -943,6 +958,12 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
       else if (!isWindowsVm && currentUsernameViolations.some((v) => v.severity === "error"))
         errs.username = t("RequestFormPage.msgUsernamePolicy");
       if (gpuNeeded && !form.gpu_mapping_id) errs.gpu_mapping_id = t(MSG.gpuRequired);
+      else if (form.gpu_mapping_id) {
+        const selected = gpuOptions.find((gpu) => gpu.mapping_id === form.gpu_mapping_id);
+        if (selected && !gpuUsable(selected, form.gpu_mdev_profile)) {
+          errs.gpu_mapping_id = t("RequestFormPage.gpuNoLongerAvailable");
+        }
+      }
     }
 
     /* 剩餘配額不夠開這台：送出去後端一定擋，先在表單上講清楚 */
@@ -1006,9 +1027,8 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
           ...(selectedTemplateNode ? { node: selectedTemplateNode } : {}),
         };
         const latestOptions = await GpuService.listOptions(params);
-        const gpuStillAvailable = latestOptions.some(
-          (g) => g.mapping_id === selectedGpuId && g.available_count > 0,
-        );
+        const selectedGpu = latestOptions.find((g) => g.mapping_id === selectedGpuId);
+        const gpuStillAvailable = gpuUsable(selectedGpu, form.gpu_mdev_profile);
         if (!gpuStillAvailable) {
           toast.error(t("RequestFormPage.gpuNoLongerAvailable"));
           setSubmitting(false);
@@ -1492,7 +1512,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
                     {t("RequestFormPage.gpuRecalculatingHint")}
                   </p>
                 )}
-                {!gpuLoading && gpuOptions.length === 0 && (
+                {!gpuLoading && usableGpuOptions.length === 0 && (
                   <p className={styles.fieldHint}>{t("RequestFormPage.noGpuAvailableHint")}</p>
                 )}
 
@@ -1513,11 +1533,11 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
                       }));
                       if (errors.gpu_mapping_id) setErrors((prev) => ({ ...prev, gpu_mapping_id: "" }));
                     }}
-                    disabled={gpuLoading || gpuOptions.length === 0}
+                    disabled={gpuLoading || usableGpuOptions.length === 0}
                   >
                     <option value="__none__">{t("RequestFormPage.selectGpuPlaceholder")}</option>
                     {gpuOptions.map((gpu) => (
-                      <option key={gpu.mapping_id} value={gpu.mapping_id} disabled={gpu.available_count <= 0}>
+                      <option key={gpu.mapping_id} value={gpu.mapping_id} disabled={!gpuUsable(gpu)}>
                         {gpuLabel(gpu)}
                       </option>
                     ))}

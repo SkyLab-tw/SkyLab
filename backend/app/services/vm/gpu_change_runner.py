@@ -168,7 +168,7 @@ class _Run:
     detached: list[VmGpu] = field(default_factory=list)
     attached_slots: list[int] = field(default_factory=list)
     window: tuple[datetime, datetime] | None = None
-    free: dict[str, dict[str, int]] = field(default_factory=dict)
+    free: dict[Any, dict[str, int]] = field(default_factory=dict)
 
 
 def _open_session() -> Session:
@@ -654,7 +654,7 @@ def _attach_missing(
         if present[key] > 0:
             present[key] -= 1
             continue
-        _ensure_available(run, spec, needed[spec.mapping_id])
+        _ensure_available(run, spec, needed[spec.mapping_id], requested=requested)
         slot = gpu_assignment_service.first_free_slot(config)
         if slot is None:
             raise _Refused(t("gpu_change.no_free_slot"))
@@ -668,38 +668,61 @@ def _attach_missing(
         run.changes.append(f"Attached {spec.mapping_id}{profile} at hostpci{slot}")
 
 
-def _free_slots(run: _Run, mapping_id: str) -> dict[str, int]:
-    if mapping_id not in run.free:
+def _free_slots(
+    run: _Run, mapping_id: str, requested: Sequence[GpuSpec] | None = None
+) -> dict[str, int]:
+    key: Any = mapping_id
+    if requested is not None:
+        key = (
+            mapping_id,
+            tuple((spec.mapping_id, spec.mdev_profile or None) for spec in requested),
+        )
+    if key not in run.free:
         if run.window is None:
             run.window = gpu_change_planner.occupancy_window(run.session, run.vmid)
-        run.free[mapping_id] = gpu_assignment_service.free_slots_by_node(
+        run.free[key] = gpu_assignment_service.free_slots_by_node(
             mapping_id,
             session=run.session,
             node=run.node,
             vmid=run.vmid,
             window=run.window,
             exclude_request_id=run.request_id,
+            requested=requested,
         )
-    return run.free[mapping_id]
+    return run.free[key]
 
 
-def _ensure_available(run: _Run, spec: GpuSpec, count: int) -> None:
-    """這張卡在機器的節點上還有空位、指定的 vGPU 規格建得出來。
+def _ensure_available(
+    run: _Run,
+    spec: GpuSpec,
+    count: int,
+    *,
+    requested: Sequence[GpuSpec] | None = None,
+) -> None:
+    """掛卡前重新檢查整組需求的容量與 vGPU 可建立規格。
 
-    ``free_slots_by_node`` 不含這台自己掛的，所以要和這台總共要的張數
-    （``count``）比，和 planner 的判斷一致。節點的用量不明（有機器設定讀不到，
-    或它所在的連線這次列不出機器）時空位算 0，訊息改說讀不到、請稍後再試。
+    requested 存在時，回傳值是扣掉整組需求後的剩餘量，負數代表容量不足；
+    否則沿用舊的單一 mapping 張數檢查。空 profile catalog 不得落回 raw mapping。
     """
-    if _free_slots(run, spec.mapping_id).get(run.node, 0) < count:
+    remaining = _free_slots(run, spec.mapping_id, requested).get(run.node, 0)
+    if (requested is None and remaining < count) or (
+        requested is not None and remaining < 0
+    ):
         if run.node in gpu_assignment_service.usage_unreadable_nodes(run.node):
             raise _Refused(t("gpu_change.usage_unreadable", node=run.node))
         raise _Refused(t("gpu_change.slot_taken", mapping_id=spec.mapping_id))
-    if spec.mdev_profile:
-        creatable = gpu_assignment_service.creatable_profiles_on(
-            run.node, spec.mapping_id
-        )
-        if creatable is None or spec.mdev_profile not in creatable:
+
+    creatable = gpu_assignment_service.creatable_profiles_on(
+        run.node, spec.mapping_id
+    )
+    if creatable is None:
+        if spec.mdev_profile:
             raise _Refused(t("gpu_change.slot_taken", mapping_id=spec.mapping_id))
+    elif spec.mdev_profile:
+        if spec.mdev_profile not in creatable:
+            raise _Refused(t("gpu_change.slot_taken", mapping_id=spec.mapping_id))
+    elif not creatable:
+        raise _Refused(t("gpu_change.slot_taken", mapping_id=spec.mapping_id))
 
 
 def _attach_failure(run: _Run, exc: Exception, *, moved: bool) -> GpuApplyError:

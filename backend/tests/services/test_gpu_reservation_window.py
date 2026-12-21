@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from app.schemas.gpu import GPUSummary
+from app.schemas.gpu import GPUProfileOption, GPUSummary
 from app.services.proxmox import gpu_service
 
 _START = datetime(2026, 9, 28, 8, tzinfo=timezone.utc)
@@ -47,6 +47,16 @@ def test_mdev_reservations_are_capped_by_capacity_not_device_count(
         available_count=6,
         is_sriov=True,
         has_mdev=True,
+        mdev_status="mdev",
+        total_vram_mb=8 * 4096,
+        profiles=[
+            GPUProfileOption(
+                mdev_type="nvidia-4",
+                vram_mb=4096,
+                max_instances=8,
+                creatable=True,
+            )
+        ],
     )
     _patch_overlapping(
         monkeypatch,

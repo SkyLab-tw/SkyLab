@@ -25,7 +25,14 @@ from app.models import (
     SpecChangeRequestStatus,
     SpecChangeType,
 )
-from app.schemas.gpu import GPUProfileOption, GPUSummary, GPUUsageInfo, VmGpuPublic
+from app.schemas.gpu import (
+    GPUDeviceMap,
+    GPUMappingDetail,
+    GPUProfileOption,
+    GPUSummary,
+    GPUUsageInfo,
+    VmGpuPublic,
+)
 from app.services.proxmox import gpu_assignment_service as gas
 from app.services.proxmox import gpu_service
 from app.services.proxmox.gpu_assignment_service import (
@@ -693,6 +700,7 @@ def test_reserved_slots_groups_by_mapping_and_node(
         ),
     )
     monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {152: ["gpu0"]})
+    monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 7)
     first = _approved_gpu_request(
         session, vmid=150, requested=(("gpu0", None), ("gpu1", None))
     )
@@ -705,12 +713,77 @@ def test_reserved_slots_groups_by_mapping_and_node(
     _approved_gpu_request(session, vmid=153, requested=(("gpu0", None),))
 
     assert gas.reserved_slots(session) == {
-        ("gpu0", "pve-a"): 1,
-        ("gpu1", "pve-a"): 1,
-        ("gpu0", "pve-b"): 1,
+        (7, "pve-a", "gpu0", None): 1,
+        (7, "pve-a", "gpu1", None): 1,
+        (7, "pve-b", "gpu0", "nvidia-4"): 1,
     }
     assert gas.reserved_slots(session, exclude_request_id=first.id) == {
-        ("gpu0", "pve-b"): 1
+        (7, "pve-b", "gpu0", "nvidia-4"): 1
+    }
+
+
+def test_reserved_slots_use_connection_node_and_profile_keys(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> None:
+    _install(
+        monkeypatch,
+        FakeProxmox(
+            resources={
+                150: _entry(vmid=150, node="pve-a"),
+                151: _entry(vmid=151, node="pve-a"),
+            }
+        ),
+    )
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    monkeypatch.setattr(
+        gas,
+        "get_connection_id_for_node",
+        lambda node: {"pve-a": 1, "pve-b": 1, "pve-c": 2}.get(node),
+    )
+    _approved_gpu_request(
+        session,
+        vmid=150,
+        requested=(("gpu0", "nvidia-35"),),
+        target_node="pve-b",
+    )
+    _approved_gpu_request(
+        session,
+        vmid=151,
+        requested=(("gpu0", "nvidia-4"),),
+        target_node="pve-b",
+    )
+
+    assert gas.reserved_slots(session) == {
+        (1, "pve-b", "gpu0", "nvidia-35"): 1,
+        (1, "pve-b", "gpu0", "nvidia-4"): 1,
+    }
+
+
+def test_pending_change_does_not_reserve_retained_profile(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> None:
+    _install(monkeypatch, FakeProxmox(resources={150: _entry()}))
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {150: ["gpu0"]})
+    monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
+    request = _approved_gpu_request(
+        session,
+        vmid=150,
+        requested=(("gpu0", "nvidia-4"), ("gpu1", "nvidia-35")),
+    )
+    request.gpus.append(
+        SpecChangeRequestGpu(
+            request_id=request.id,
+            side=SpecChangeGpuSide.current.value,
+            position=0,
+            mapping_id="gpu0",
+            mdev_profile="nvidia-4",
+        )
+    )
+    session.add(request)
+    session.commit()
+
+    assert gas.reserved_slots(session) == {
+        (1, "pve-a", "gpu1", "nvidia-35"): 1,
     }
 
 
@@ -731,6 +804,35 @@ def test_reserved_total_sums_every_node(monkeypatch: pytest.MonkeyPatch) -> None
     assert gas.reserved_total("gpu0") == 3
     assert gas.reserved_total("gpu9") == 0
     assert all(isinstance(s, Session) and excluded is None for s, excluded in sessions)
+
+
+@pytest.mark.real_gpu_reservations
+def test_reserved_total_filters_connection_node_and_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        gas,
+        "reserved_slots",
+        lambda _session: {
+            (1, "pve-a", "gpu0", "nvidia-35"): 2,
+            (1, "pve-b", "gpu0", "nvidia-35"): 3,
+            (2, "pve-a", "gpu0", "nvidia-35"): 5,
+            (1, "pve-a", "gpu0", "nvidia-4"): 7,
+        },
+    )
+
+    assert gas.reserved_total(
+        "gpu0", node="pve-a", connection_id=1, mdev_profile="nvidia-35"
+    ) == 2
+    assert gas.reserved_total(
+        "gpu0", node="pve-b", connection_id=1, mdev_profile="nvidia-35"
+    ) == 3
+    assert gas.reserved_total(
+        "gpu0", node="pve-a", connection_id=2, mdev_profile="nvidia-35"
+    ) == 5
+    assert gas.reserved_total(
+        "gpu0", node="pve-a", connection_id=1, mdev_profile="nvidia-4"
+    ) == 7
 
 
 def test_apply_change_reservations_never_negative(
@@ -887,6 +989,133 @@ def _free(session: Session, **fields: Any) -> dict[str, int]:
     return gas.free_slots_by_node(
         "gpu0", session=session, node="pve-a", vmid=150, window=WINDOW, **fields
     )
+
+
+def _patch_mixed_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """140 GB card with 4 GB/32-instance and 35 GB/4-instance profiles."""
+    profiles = [
+        GPUProfileOption(
+            mdev_type="nvidia-4",
+            name="NVIDIA H200-4C",
+            vram_mb=4 * 1024,
+            max_instances=32,
+            creatable=True,
+        ),
+        GPUProfileOption(
+            mdev_type="nvidia-35",
+            name="NVIDIA H200-35C",
+            vram_mb=35 * 1024,
+            max_instances=4,
+            creatable=True,
+        ),
+    ]
+
+    def detail(node: str | None = None) -> GPUMappingDetail:
+        maps = [
+            GPUDeviceMap(
+                node=name,
+                path=f"0000:{15 if name == 'pve-a' else 81}:{i // 8:02d}.{i % 8}",
+            )
+            for name in ((node,) if node else ("pve-a", "pve-b"))
+            for i in range(32)
+        ]
+        return GPUMappingDetail(
+            id="gpu0",
+            maps=maps,
+            physical_gpu_count=1 if node else 2,
+            device_count=32 if node else 64,
+            capacity_count=32 if node else 64,
+            available_count=32 if node else 64,
+            has_mdev=True,
+            mdev_status="mdev",
+            total_vram_mb=140 * 1024 if node else 280 * 1024,
+            used_vram_mb=0,
+            used_vram_known=True,
+            profiles=profiles,
+        )
+
+    monkeypatch.setattr(
+        gpu_service,
+        "get_gpu_mapping",
+        lambda _mapping_id, node=None: detail(node),
+    )
+
+
+def test_auto_profile_resolution_is_conservative_for_existing_requests() -> None:
+    detail = GPUMappingDetail(
+        id="gpu0",
+        has_mdev=True,
+        mdev_status="mdev",
+        profiles=[
+            GPUProfileOption(
+                mdev_type="nvidia-4", vram_mb=4096, max_instances=32, creatable=True
+            ),
+            GPUProfileOption(
+                mdev_type="nvidia-35", vram_mb=35840, max_instances=4, creatable=False
+            ),
+        ],
+    )
+
+    assert gas._resolve_demand_profile(detail, None, allow_auto=True)[0] == "nvidia-35"
+    assert gas._resolve_demand_profile(
+        detail, None, allow_auto=True, auto_for_new=True
+    )[0] == "nvidia-4"
+
+
+def test_free_slots_accounts_used_and_reserved_mixed_profile_vram(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> None:
+    _slots_env(
+        monkeypatch,
+        capacity={"pve-a": 32, "pve-b": 32},
+        used={},
+        reserved={(7, "pve-a", "gpu0", "nvidia-35"): 2},
+    )
+    _patch_mixed_profiles(monkeypatch)
+    monkeypatch.setattr(
+        gpu_service,
+        "usage_scan",
+        lambda _node: gpu_service.UsageScan(
+            {
+                "gpu0": [
+                    GPUUsageInfo(
+                        vmid=9000 + index,
+                        node="pve-a",
+                        status="running",
+                        mdev_type="nvidia-35",
+                    )
+                    for index in range(2)
+                ]
+            },
+            frozenset(),
+        )
+    )
+
+    # 2 used + 2 reserved 35 GB instances consume all 140 GB and all four
+    # big-profile slots; counting only four VF slots would incorrectly leave 28.
+    assert _free(session) == {"pve-a": 0, "pve-b": 32}
+
+
+def test_free_slots_accounts_unbuilt_mixed_profile_vram(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> None:
+    _slots_env(
+        monkeypatch,
+        capacity={"pve-a": 32, "pve-b": 32},
+        used={},
+        unbuilt=[
+            SimpleNamespace(
+                assigned_node="pve-a",
+                desired_node="pve-a",
+                gpu_mdev_profile="nvidia-35",
+            )
+            for _ in range(4)
+        ],
+    )
+    _patch_mixed_profiles(monkeypatch)
+
+    # Four unbuilt 35 GB requests reserve the whole card, not four of 32 VFs.
+    assert _free(session) == {"pve-a": 0, "pve-b": 32}
 
 
 def test_free_slots_by_node_is_scoped_to_machines_connection(

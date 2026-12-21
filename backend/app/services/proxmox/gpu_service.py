@@ -10,6 +10,7 @@ import re
 import threading
 import time
 from collections import Counter
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, NamedTuple
@@ -43,6 +44,7 @@ from app.schemas.gpu import (
     GPUProfileOption,
     GPUSummary,
     GPUUsageInfo,
+    MdevStatus,
 )
 
 logger = logging.getLogger(__name__)
@@ -289,7 +291,7 @@ def _fetch_mdev_types(node: str, pci_path: str) -> dict[str, MdevProfile] | None
     try:
         mdev_list = list_pci_mdev_types(node, pci_path)
     except Exception as e:
-        logger.debug("Cannot get mdev types for %s on %s: %s", pci_path, node, e)
+        logger.error("Cannot get mdev types for %s on %s: %s", pci_path, node, e)
         return None
 
     result: dict[str, MdevProfile] = {}
@@ -348,9 +350,31 @@ class MappingVramInfo(NamedTuple):
     instance_capacity: int      # max assignable vGPU instances (0 = unknown / N/A)
     per_instance_vram_mb: int   # framebuffer per vGPU instance (0 = unknown / 混合)
     mdev_profile: str           # 顯示用 profile 名稱；混合 profile 時為空字串
-    has_mdev: bool              # True if this mapping operates in vGPU/mdev mode
+    has_mdev: bool              # True if this mapping operates in vGPU/mdev mode; unknown is not passthrough
     available_override: int | None  # 混合 profile 時以剩餘 VRAM 推得的可用數
     profiles: list[GPUProfileOption]  # 可選 profile 清單（creatable 標記即時性）
+    # None 與成功空 dict 必須分開：None 代表探測失敗，unknown 一律 fail closed。
+    # default 是為了舊呼叫端安全；新建立的結果都會明確指定。
+    mdev_status: MdevStatus = "unknown"
+
+
+def _unknown_vram_info(total_vram_mb: int = 0) -> MappingVramInfo:
+    """探測不明時的保守結果：容量為 0，也不接受寫入。
+
+    description 可能仍知道實體卡大小，保留給顯示，但不推論可指派容量。
+    """
+    return MappingVramInfo(
+        total_vram_mb=total_vram_mb,
+        used_vram_mb=0,
+        used_vram_known=False,
+        instance_capacity=0,
+        per_instance_vram_mb=0,
+        mdev_profile="",
+        has_mdev=True,
+        available_override=None,
+        profiles=[],
+        mdev_status="unknown",
+    )
 
 
 def _resolve_vram_for_mapping(
@@ -371,24 +395,31 @@ def _resolve_vram_for_mapping(
     Also sets allocated_vram_mb on each used_by entry.
 
     mdev 模式判定：PVE 的 map entry 通常**不帶** mdev 旗標，必須實際查詢
-    mdev endpoint（回非空清單即為 vGPU 裝置），或看已掛載 VM 是否帶 mdev type。
+    mdev endpoint，或看 map／已掛載 VM 是否帶 mdev type。probe 失敗回 unknown，
+    成功空清單且沒有其他訊號才視為 passthrough。
     """
     _, _, per_card_vram_mb = _extract_gpu_info(description, mapping_id)
 
-    # Query mdev types from the first available device on the first node
+    # Query mdev types from the first available device on the first node.
+    # None（探測失敗）與 {}（查詢成功但沒有可建立 profile）不能混為一談。
     probed: dict[str, MdevProfile] | None = None
     if maps:
         first_map = maps[0]
         probed = _get_mdev_types(first_map.node, first_map.path)
-    profiles = probed or {}
+    if probed is None or not maps:
+        return _unknown_vram_info(per_card_vram_mb * physical_gpu_count)
+    profiles = probed
 
-    has_mdev = (
+    mdev_signal = (
         bool(profiles)
         or any(m.is_mdev for m in maps)
         or any(u.mdev_type for u in used_by)
     )
+    # 成功空 dict 且沒有其他 mdev 訊號時，代表非 vGPU 裝置，才是 passthrough。
+    # 有 map／VM 訊號時則是 mdev，即使目前沒有可建立的 profile。
+    has_mdev = mdev_signal
 
-    if has_mdev and maps:
+    if has_mdev:
         # 累積目錄補足規格：creatable 清單可能已隱藏被佔滿的大 profile
         catalog = {**_mdev_profile_catalog, **profiles}
 
@@ -400,7 +431,7 @@ def _resolve_vram_for_mapping(
             if profile and profile.vram_mb > 0:
                 u.allocated_vram_mb = profile.vram_mb
             if u.status == "running":
-                if u.mdev_type and u.allocated_vram_mb <= 0:
+                if not u.mdev_type or u.allocated_vram_mb <= 0:
                     used_vram_known = False
                 used_vram_mb += u.allocated_vram_mb
 
@@ -438,7 +469,7 @@ def _resolve_vram_for_mapping(
         if probed is not None and not probed:
             # 查詢成功但驅動回報無任何可建立的 profile：
             # 記憶體已滿（NVIDIA 只列出「還放得下」的 profile），不可再指派
-            instance_capacity = max(len(used_by), 1)
+            instance_capacity = len(used_by)
         elif capacity_profile is not None:
             instance_capacity = capacity_profile.max_instances * physical_gpu_count
         else:
@@ -479,6 +510,7 @@ def _resolve_vram_for_mapping(
             has_mdev=True,
             available_override=available_override,
             profiles=profile_options,
+            mdev_status="mdev",
         )
 
     # Passthrough: each used device consumes the full card VRAM
@@ -496,6 +528,7 @@ def _resolve_vram_for_mapping(
         has_mdev=False,
         available_override=None,
         profiles=[],
+        mdev_status="passthrough",
     )
 
 
@@ -558,6 +591,8 @@ def _build_mapping_detail(
     else:
         capacity_count = _effective_capacity(device_count, vram_info)
         available_count = max(0, capacity_count - used_count)
+    if vram_info.has_mdev and not vram_info.used_vram_known:
+        available_count = 0
 
     return GPUMappingDetail(
         id=mapping_id,
@@ -570,6 +605,7 @@ def _build_mapping_detail(
         available_count=available_count,
         is_sriov=is_sriov,
         has_mdev=vram_info.has_mdev,
+        mdev_status=vram_info.mdev_status,
         total_vram_mb=vram_info.total_vram_mb,
         used_vram_mb=vram_info.used_vram_mb,
         used_vram_known=vram_info.used_vram_known,
@@ -586,23 +622,31 @@ def _effective_capacity(device_count: int, vram_info: MappingVramInfo) -> int:
 
     VF 插槽數只是掛載點上限；vGPU 實例數同時受 profile 的 max-instances
     （= 卡上 framebuffer ÷ profile 大小）限制，取兩者較小值。
-    查不到 profile 資訊時退回 VF 數。
+    unknown 或 used VRAM 不明時回 0，不可退回 VF 數。
     """
-    if vram_info.has_mdev and vram_info.instance_capacity > 0:
-        return min(device_count, vram_info.instance_capacity)
+    if vram_info.mdev_status == "unknown":
+        return 0
+    if vram_info.has_mdev and not vram_info.used_vram_known:
+        return 0
+    if vram_info.has_mdev:
+        # mdev 但沒有可計算的 profile 上限時，不可退回完整 VF 數。
+        return min(device_count, vram_info.instance_capacity) if vram_info.instance_capacity > 0 else 0
     return device_count
 
 
-def get_gpu_node_counts(mapping_id: str | None = None) -> dict[str, int]:
-    """Return assignable GPU mapping slots by PVE node.
+def get_gpu_node_counts(
+    mapping_id: str | None = None, *, mdev_profile: str | None = None
+) -> dict[str, int]:
+    """Return assignable GPU capacity by node, optionally for one mdev profile.
 
-    Placement uses this lightweight view instead of a hand-maintained config
-    so node GPU capacity follows Proxmox PCI resource mappings.
+    Each node is probed independently. For mdev, VF slots, physical-card
+    ``max_instances`` and aggregate VRAM are all upper bounds; an unknown probe
+    returns zero instead of treating every VF as assignable.
     """
-    cache_key = str(mapping_id or "")
-    if mapping_id and not is_valid_mapping_id(cache_key):
+    if mapping_id and not is_valid_mapping_id(mapping_id):
         logger.warning("Rejected malformed GPU mapping id: %r", mapping_id)
         return {}
+    cache_key = f"{mapping_id or ''}\\0{mdev_profile or ''}"
     now = time.monotonic()
     with _gpu_node_counts_cache_lock:
         cached = _gpu_node_counts_cache.get(cache_key)
@@ -626,33 +670,47 @@ def get_gpu_node_counts(mapping_id: str | None = None) -> dict[str, int]:
 
     counts: dict[str, int] = {}
     for mapping in raw_mappings:
-        parsed_maps = _parse_mapping_maps(mapping)
-
-        # 各節點的 VF/裝置插槽數與實體卡數（同 bus = 同一張卡）
-        node_slots: dict[str, int] = {}
+        node_maps: dict[str, list[GPUDeviceMap]] = {}
         node_buses: dict[str, set[str]] = {}
-        for parsed in parsed_maps:
+        for parsed in _parse_mapping_maps(mapping):
             node = str(parsed.node or "").strip()
             if not node:
                 continue
-            node_slots[node] = node_slots.get(node, 0) + 1
+            node_maps.setdefault(node, []).append(parsed)
             node_buses.setdefault(node, set()).add(_bus_key(parsed.path))
 
-        # SR-IOV vGPU：插槽數再受 profile max-instances × 實體卡數限制。
-        # map entry 不帶 mdev 旗標，一律探測 mdev endpoint（非 vGPU 裝置回空清單）
-        max_instances = 0
-        if parsed_maps:
-            first = parsed_maps[0]
-            profiles = _get_mdev_types(first.node, first.path) or {}
-            usable = [p for p in profiles.values() if p.max_instances > 0]
-            if usable:
-                # 樂觀上限：取實例數最多（最小）的 profile
-                max_instances = max(p.max_instances for p in usable)
-
-        for node, slots in node_slots.items():
-            capacity = slots
-            if max_instances > 0:
-                capacity = min(slots, max_instances * len(node_buses[node]))
+        for node, maps in node_maps.items():
+            physical_count = len(node_buses[node])
+            info = _resolve_vram_for_mapping(
+                maps,
+                physical_count,
+                mapping.get("description", ""),
+                str(mapping.get("id", mapping_id or "")),
+                [],
+            )
+            if info.mdev_status == "unknown":
+                capacity = 0
+            elif info.mdev_status == "passthrough":
+                capacity = 0 if mdev_profile is not None else len(maps)
+            else:
+                candidates = [
+                    profile
+                    for profile in info.profiles
+                    if profile.vram_mb > 0
+                    and profile.max_instances > 0
+                    and (mdev_profile is None or profile.mdev_type == mdev_profile)
+                    and (mdev_profile is not None or profile.creatable)
+                ]
+                capacities = [
+                    min(
+                        len(maps),
+                        physical_count * profile.max_instances,
+                        info.total_vram_mb // profile.vram_mb,
+                    )
+                    for profile in candidates
+                    if info.total_vram_mb > 0
+                ]
+                capacity = max(capacities, default=0)
             counts[node] = counts.get(node, 0) + capacity
 
     with _gpu_node_counts_cache_lock:
@@ -688,10 +746,33 @@ def get_gpu_used_slots_by_node(mapping_id: str | None = None) -> dict[str, int]:
     return used
 
 
-def get_gpu_mapping(mapping_id: str) -> GPUMappingDetail:
-    """Get a single PCI mapping by ID (searched across all connections)."""
+def get_gpu_mapping(mapping_id: str, *, node: str | None = None) -> GPUMappingDetail:
+    """Get a PCI mapping, optionally restricted to one node and its connection."""
     if not is_valid_mapping_id(mapping_id):
         raise NotFoundError(f"GPU mapping '{mapping_id}' not found")
+    mapping: dict[str, Any] | None = None
+    if node is not None:
+        try:
+            mapping = get_pci_mapping(get_proxmox_api_for_node(node), mapping_id)
+        except Exception as e:
+            logger.error("Failed to get PCI mapping '%s' on node %s: %s", mapping_id, node, e)
+            raise NotFoundError(f"GPU mapping '{mapping_id}' not found on node '{node}'") from e
+        maps = [
+            item for item in _parse_mapping_maps(mapping) if item.node == node
+        ]
+        used_by = [
+            item
+            for item in _build_usage_map().get(mapping_id, [])
+            if item.node == node
+        ]
+        return _build_mapping_detail(
+            mapping_id=mapping_id,
+            description=mapping.get("description", ""),
+            maps=maps,
+            used_by=used_by,
+            managed_vmids=_get_managed_vmids(),
+        )
+
     mapping = None
     for _key, proxmox in iter_connection_clients():
         try:
@@ -839,6 +920,7 @@ def list_gpu_options(node: str | None = None) -> list[GPUSummary]:
                 available_count=mapping.available_count,
                 is_sriov=mapping.is_sriov,
                 has_mdev=mapping.has_mdev,
+                mdev_status=mapping.mdev_status,
                 total_vram_mb=mapping.total_vram_mb,
                 used_vram_mb=mapping.used_vram_mb,
                 used_vram_known=mapping.used_vram_known,
@@ -849,6 +931,169 @@ def list_gpu_options(node: str | None = None) -> list[GPUSummary]:
         )
 
     return options
+
+
+def _reservation_parts(key: tuple[Any, ...]) -> tuple[int | None, str, str, str | None]:
+    if len(key) == 4:
+        connection_id, node, mapping_id, profile = key
+        return connection_id, str(node), str(mapping_id), profile or None
+    if len(key) == 2:
+        mapping_id, node = key
+        return None, str(node), str(mapping_id), None
+    if len(key) == 3:
+        node, mapping_id, profile = key
+        return None, str(node), str(mapping_id), profile or None
+    raise ValueError(f"Invalid GPU reservation key: {key!r}")
+
+
+def _without_gpu_availability(option: GPUSummary) -> GPUSummary:
+    return option.model_copy(
+        update={
+            "available_count": 0,
+            "profiles": [
+                profile.model_copy(update={"creatable": False})
+                for profile in option.profiles
+            ],
+        }
+    )
+
+
+def apply_profile_reservations(
+    options: list[GPUSummary],
+    reservations: Iterable[tuple[tuple[Any, ...], int]],
+    *,
+    connection_ids: dict[str, int | None] | None = None,
+) -> list[GPUSummary]:
+    """Apply reservation counts with profile/VRAM-aware capacity accounting."""
+    reservation_list = [(_reservation_parts(key), count) for key, count in reservations]
+    adjusted: list[GPUSummary] = []
+    for option in options:
+        option_nodes = {
+            part.strip() for part in option.node.split(",") if part.strip()
+        }
+        matching = [
+            (key, count)
+            for key, count in reservation_list
+            if key[2] == option.mapping_id
+            and (not key[1] or not option_nodes or key[1] in option_nodes)
+            and (
+                not key[1]
+                or not option_nodes
+                or connection_ids is None
+                or key[0] is None
+                or key[1] not in connection_ids
+                or connection_ids[key[1]] is None
+                or connection_ids[key[1]] == key[0]
+            )
+        ]
+        status = option.mdev_status
+        if status == "unknown" or (
+            (status == "mdev" or (status is None and option.has_mdev))
+            and not option.profiles
+        ):
+            adjusted.append(_without_gpu_availability(option))
+            continue
+        if (
+            status == "mdev"
+            or (status is None and option.has_mdev)
+        ) and not option.used_vram_known:
+            adjusted.append(_without_gpu_availability(option))
+            continue
+
+        if not option.profiles:
+            # Older producers could omit mdev_status and profiles. Keep their
+            # original slot-based behavior; new mdev responses set the status.
+            reserved = sum(count for _key, count in matching)
+            if reserved <= 0:
+                adjusted.append(option)
+                continue
+            available = max(0, option.available_count - reserved)
+            taken = max(0, option.available_count - available)
+            capacity = option.capacity_count or option.device_count
+            adjusted.append(
+                option.model_copy(
+                    update={
+                        "used_count": min(capacity, option.used_count + taken),
+                        "available_count": available,
+                    }
+                )
+            )
+            continue
+
+        if not matching:
+            adjusted.append(option)
+            continue
+
+        specs = {
+            profile.mdev_type: profile
+            for profile in option.profiles
+            if profile.vram_mb > 0 and profile.max_instances > 0
+        }
+        profile_counts: Counter[str] = Counter()
+        reserved_vram = 0
+        valid = True
+        for (_connection, _node, _mapping, reserved_profile), count in matching:
+            if reserved_profile is not None:
+                spec = specs.get(reserved_profile)
+                if spec is None:
+                    valid = False
+                    break
+            else:
+                if not specs:
+                    valid = False
+                    break
+                # Existing auto reservations did not store a profile; use the
+                # largest known framebuffer rather than under-reserving VRAM.
+                spec = max(specs.values(), key=lambda item: (item.vram_mb, item.mdev_type))
+                reserved_profile = spec.mdev_type
+            profile_counts[reserved_profile] += count
+            reserved_vram += spec.vram_mb * count
+        if not valid:
+            adjusted.append(_without_gpu_availability(option))
+            continue
+
+        remaining_slots = option.available_count - sum(profile_counts.values())
+        remaining_vram = (
+            option.total_vram_mb - option.used_vram_mb
+            if option.used_vram_known
+            else 0
+        ) - reserved_vram
+        free_by_profile: dict[str, int] = {}
+        new_profiles: list[GPUProfileOption] = []
+        for profile in option.profiles:
+            spec = specs.get(profile.mdev_type)
+            if spec is None:
+                free = 0
+            else:
+                # GPUSummary does not carry per-VM profile usage. Counting all
+                # used instances against each profile is deliberately conservative
+                # and never overstates the remaining profile capacity.
+                profile_used = option.used_count + profile_counts[profile.mdev_type]
+                free = min(
+                    remaining_slots,
+                    profile.max_instances * option.physical_gpu_count - profile_used,
+                    remaining_vram // spec.vram_mb,
+                )
+            free = max(0, free)
+            free_by_profile[profile.mdev_type] = free
+            new_profiles.append(
+                profile.model_copy(
+                    update={"creatable": profile.creatable and free > 0}
+                )
+            )
+        available = max(free_by_profile.values(), default=0)
+        taken = max(0, option.available_count - available)
+        capacity = option.capacity_count or option.device_count
+        adjusted.append(
+            option.model_copy(
+                update={
+                    "used_count": min(capacity, option.used_count + taken),
+                    "available_count": available,
+                    "profiles": new_profiles,
+                }
+            )
+        )
+    return adjusted
 
 
 def apply_reservation_window(
@@ -875,28 +1120,38 @@ def apply_reservation_window(
         window_start=start_at,
         window_end=end_at,
     )
-    reserved_counts = Counter(
-        str(item.gpu_mapping_id)
-        for item in overlapping
-        if item.gpu_mapping_id and item.vmid is None
-    )
-
-    adjusted: list[GPUSummary] = []
-    for option in options:
-        reserved = int(reserved_counts.get(option.mapping_id, 0))
-        if reserved <= 0:
-            adjusted.append(option)
+    reservations: list[tuple[tuple[Any, ...], int]] = []
+    for item in overlapping:
+        if not item.gpu_mapping_id or item.vmid is not None:
             continue
-        capacity = option.capacity_count or option.device_count
-        adjusted.append(
-            option.model_copy(
-                update={
-                    "used_count": min(capacity, option.used_count + reserved),
-                    "available_count": max(0, option.available_count - reserved),
-                }
+        target = getattr(item, "assigned_node", None) or getattr(
+            item, "desired_node", None
+        )
+        connection_id = get_connection_id_for_node(target) if target else None
+        reservations.append(
+            (
+                (
+                    connection_id,
+                    str(target or ""),
+                    str(item.gpu_mapping_id),
+                    getattr(item, "gpu_mdev_profile", None) or None,
+                ),
+                1,
             )
         )
-    return adjusted
+    connection_ids = (
+        {
+            name.strip(): get_connection_id_for_node(name.strip())
+            for option in options
+            for name in option.node.split(",")
+            if name.strip()
+        }
+        if reservations
+        else None
+    )
+    return apply_profile_reservations(
+        options, reservations, connection_ids=connection_ids
+    )
 
 
 def _describe_failures(failures: list[tuple[dict[str, Any], Exception]]) -> str:

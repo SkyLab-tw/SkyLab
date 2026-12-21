@@ -119,7 +119,10 @@ class _Lookups:
     current: list[VmGpu] | None = None
     window: tuple[datetime, datetime] | None = None
     nodes: dict[str, tuple[int, bool]] | None = None
-    free: dict[str, dict[str, int]] = field(default_factory=dict)
+    free: dict[Any, dict[str, int]] = field(default_factory=dict)
+    requested_free: dict[
+        tuple[str, str | None, tuple[tuple[str, str | None], ...]], dict[str, int]
+    ] = field(default_factory=dict)
     profiles: dict[tuple[str, str], list[str] | None] = field(default_factory=dict)
     unreadable: frozenset[str] | None = None
     capacity: dict[str, frozenset[str]] = field(default_factory=dict)
@@ -147,19 +150,63 @@ class _Lookups:
             self.current = gpu_assignment_service.list_vm_gpus(self.node, self.vmid)
         return self.current
 
-    def free_slots(self, mapping_id: str) -> dict[str, int]:
-        if mapping_id not in self.free:
+    def free_slots(
+        self,
+        mapping_id: str,
+        *,
+        mdev_profile: str | None = None,
+        requested: Sequence[GpuSpec] | None = None,
+    ) -> dict[str, int]:
+        if requested is not None:
+            request_key = (
+                mapping_id,
+                mdev_profile,
+                tuple((spec.mapping_id, spec.mdev_profile or None) for spec in requested),
+            )
+            if request_key in self.requested_free:
+                return self.requested_free[request_key]
+            # String-keyed free entries are precomputed mapping-level data used
+            # by pure lookup callers. Convert them to the signed remaining
+            # capacity contract used by profile-aware requested checks.
+            legacy = self.free.get(mapping_id)
+            if legacy is not None:
+                count = sum(spec.mapping_id == mapping_id for spec in requested)
+                result = {name: value - count for name, value in legacy.items()}
+                self.requested_free[request_key] = result
+                return result
             if self.window is None:
                 self.window = occupancy_window(self.session, self.vmid)
-            self.free[mapping_id] = gpu_assignment_service.free_slots_by_node(
+            result = gpu_assignment_service.free_slots_by_node(
                 mapping_id,
                 session=self.session,
                 node=self.node,
                 vmid=self.vmid,
                 window=self.window,
                 exclude_request_id=self.exclude_request_id,
+                mdev_profile=mdev_profile,
+                requested=requested,
             )
-        return self.free[mapping_id]
+            self.requested_free[request_key] = result
+            return result
+
+        key = (mapping_id, mdev_profile)
+        if key in self.free:
+            return self.free[key]
+        # Backward-compatible precomputed mapping-level lookup data.
+        if mapping_id in self.free:
+            return self.free[mapping_id]
+        if self.window is None:
+            self.window = occupancy_window(self.session, self.vmid)
+        self.free[key] = gpu_assignment_service.free_slots_by_node(
+            mapping_id,
+            session=self.session,
+            node=self.node,
+            vmid=self.vmid,
+            window=self.window,
+            exclude_request_id=self.exclude_request_id,
+            mdev_profile=mdev_profile,
+        )
+        return self.free[key]
 
     def creatable(self, mapping_id: str, node: str) -> list[str] | None:
         key = (mapping_id, node)
@@ -321,19 +368,35 @@ def _mapping_fits(
     count: int,
     node: str,
 ) -> bool:
-    """這個 mapping 要的張數在 ``node`` 上有沒有空位、要新掛的規格建不建得出來。"""
-    if lookups.free_slots(mapping_id).get(node, 0) < count:
-        return False
+    """這個 mapping 的整組需求在 ``node`` 上是否放得下且規格可建立。"""
+    group = [spec for spec in requested if spec.mapping_id == mapping_id]
+    assert len(group) == count
+    new_flags = _new_cards(lookups, requested, node)
     checked = [
         spec
-        for spec, new in zip(
-            requested, _new_cards(lookups, requested, node), strict=True
-        )
+        for spec, new in zip(requested, new_flags, strict=True)
         if new and spec.mapping_id == mapping_id
     ]
+    needs_probe = any(
+        new and not spec.mdev_profile
+        for spec, new in zip(requested, new_flags, strict=True)
+        if spec.mapping_id == mapping_id
+    )
+    creatable = (
+        lookups.creatable(mapping_id, node) if checked or needs_probe else None
+    )
+    profile_requested = any(spec.mdev_profile for spec in group) or (
+        creatable is not None and needs_probe
+    )
+    if profile_requested:
+        # requested 模式回傳扣掉這組需求後的剩餘量；負數代表 VRAM、profile
+        # max-instances 或共同 VF 插槽不足。舊的 precomputed lookup 也會轉成同一個契約。
+        if lookups.free_slots(mapping_id, requested=group).get(node, -count) < 0:
+            return False
+    elif lookups.free_slots(mapping_id).get(node, 0) < count:
+        return False
     if not checked:
         return True
-    creatable = lookups.creatable(mapping_id, node)
     return all(_profile_ok(creatable, spec) for spec in checked)
 
 
@@ -437,6 +500,10 @@ def _fill_profiles(
         if new and not spec.mdev_profile:
             creatable = lookups.creatable(spec.mapping_id, chosen)
             if creatable is not None:
+                if not creatable:
+                    raise BadRequestError(
+                        t("gpu_change.gpu_full", mapping_id=spec.mapping_id)
+                    )
                 spec = GpuSpec(spec.mapping_id, creatable[0])
         filled.append(spec)
     return filled

@@ -318,6 +318,23 @@ test("裸直通卡不顯示規格下拉", async () => {
   expect(onChange).not.toHaveBeenCalled();
 });
 
+test("has_mdev 但沒有 profile catalog 時不能當成裸直通卡", async () => {
+  const onChange = vi.fn();
+  const empty = option({ mapping_id: "empty-mdev", has_mdev: true, profiles: [] });
+  await render(
+    <GpuPicker
+      idPrefix="p"
+      options={[empty]}
+      value={{ mapping_id: "empty-mdev", mdev_profile: null }}
+      onChange={onChange}
+    />,
+  );
+
+  expect(optionOf(gpuSelect(), "empty-mdev").disabled).toBe(true);
+  expect(profileSelect()).toBeNull();
+  expect(onChange).not.toHaveBeenCalled();
+});
+
 test("value 指到的卡不在選項裡：顯示成還沒選，不拋錯也不自己清掉", async () => {
   const onChange = vi.fn();
   await render(<GpuPicker idPrefix="p" options={OPTIONS} value={{ mapping_id: "gone", mdev_profile: "nvidia-4" }} onChange={onChange} allowNone />);

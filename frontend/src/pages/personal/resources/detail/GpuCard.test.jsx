@@ -353,6 +353,18 @@ describe("一般使用者", () => {
     expect(submitButton().disabled).toBe(true);
   });
 
+  it("has_mdev 但 profile catalog 為空時不能送出 raw mapping", async () => {
+    const empty = option({ mapping_id: "empty-mdev", has_mdev: true, profiles: [] });
+    resources.getGpuOptions.mockResolvedValue({ data: [empty], current_node: "pve-a" });
+    await render();
+    await typeReason(REASON);
+    await pickGpu("empty-mdev");
+
+    expect(submitButton().disabled).toBe(true);
+    await click(submitButton());
+    expect(specRequests.create).not.toHaveBeenCalled();
+  });
+
   it("選好的規格在選項重抓後變成建不出來時不能送出", async () => {
     const client = createTestQueryClient();
     await render({}, client);

@@ -6,6 +6,8 @@ from pydantic import BaseModel, Field
 
 from app.schemas.spec_change_request import MAX_GPUS_PER_MACHINE, GpuSelection
 
+MdevStatus = Literal["passthrough", "mdev", "unknown"]
+
 
 class GPUProfileOption(BaseModel):
     """一種 vGPU profile 選項（供申請表單選擇規格）。"""
@@ -46,7 +48,13 @@ class GPUMappingDetail(GPUMappingPublic):
     used_count: int = 0
     available_count: int = 0
     is_sriov: bool = Field(default=False, description="True if SR-IOV detected (multiple devices on same PCI bus)")
-    has_mdev: bool = Field(default=False, description="True if any device uses mediated devices")
+    has_mdev: bool = Field(default=False, description="True if any device uses mediated devices; unknown is not passthrough")
+    # None is kept only for compatibility with older API producers. New responses
+    # always set one of passthrough/mdev/unknown explicitly.
+    mdev_status: MdevStatus | None = Field(
+        default=None,
+        description="passthrough、mdev 或 unknown；unknown 不得指派或寫入",
+    )
     total_vram_mb: int = Field(default=0, description="Total usable VRAM in MB (vGPU: framebuffer × max-instances × 卡數)")
     used_vram_mb: int = Field(default=0, description="Allocated VRAM in MB (sum of assigned vGPU/passthrough)")
     used_vram_known: bool = Field(default=True, description="False 表示部分已掛載 profile 規格查不到，used_vram_mb 為低估")
@@ -100,6 +108,10 @@ class GPUSummary(BaseModel):
     available_count: int = 1
     is_sriov: bool = False
     has_mdev: bool = False
+    mdev_status: MdevStatus | None = Field(
+        default=None,
+        description="passthrough、mdev 或 unknown；unknown 不得指派或寫入",
+    )
     total_vram_mb: int = 0
     used_vram_mb: int = 0
     used_vram_known: bool = True

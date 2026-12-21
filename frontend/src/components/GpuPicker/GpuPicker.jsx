@@ -63,12 +63,16 @@ export default function GpuPicker({ options, value, onChange, allowNone, disable
   const selected = mappingId ? list.find((option) => option.mapping_id === mappingId) : undefined;
   const profiles = selected?.profiles ?? [];
   const smallest = smallestCreatable(profiles);
+  const emptyMdev = (option) => Boolean(
+    (option?.has_mdev || option?.mdev_status === "mdev" || option?.mdev_status === "unknown")
+    && (!option?.profiles || option.profiles.length === 0),
+  );
   /* 卡本身不能選時（例如搬不過去）規格一律建不出來，原因由 blocked_reason 說明，不再標「記憶體不足」 */
-  const cardSelectable = selected?.selectable !== false;
+  const cardSelectable = selected?.selectable !== false && !emptyMdev(selected);
 
   const gpuValue = allowNone && mappingId === "" ? NONE : selected ? selected.mapping_id : "";
   const profileValue = profiles.some((profile) => profile.mdev_type === mdevProfile) ? mdevProfile : "";
-  const reason = selected?.blocked_reason || "";
+  const reason = selected?.blocked_reason || (emptyMdev(selected) ? t("GpuPicker.noCreatableProfile") : "");
 
   /* 換到 vGPU 卡、規格還是空的：把最小的可建規格寫回。依賴只有這兩個字串，
      父層寫回 value 之後 fillMapping 變成 null 就停；父層沒寫回、或每次渲染都給新的 onChange
@@ -114,8 +118,8 @@ export default function GpuPicker({ options, value, onChange, allowNone, disable
             <option
               key={option.mapping_id}
               value={option.mapping_id}
-              disabled={option.selectable === false}
-              title={option.blocked_reason || undefined}
+              disabled={option.selectable === false || emptyMdev(option)}
+              title={option.blocked_reason || (emptyMdev(option) ? t("GpuPicker.noCreatableProfile") : undefined)}
             >
               {optionLabel(option)}
             </option>

@@ -14,8 +14,9 @@ import re
 import uuid
 from collections import Counter
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 from sqlmodel import Session
 
@@ -31,13 +32,18 @@ from app.models import SpecChangeGpuSide, SpecChangeRequest
 from app.repositories import proxmox_storage as proxmox_storage_repo
 from app.repositories import spec_change_request as spec_change_repo
 from app.repositories import vm_request as vm_request_repo
-from app.schemas.gpu import GPUSummary, VmGpuPublic
+from app.schemas.gpu import GPUMappingDetail, GPUProfileOption, GPUSummary, VmGpuPublic
 from app.services.proxmox import gpu_service
 
 logger = logging.getLogger(__name__)
 
 # PVE 的 hostpci0..hostpci15
 HOSTPCI_SLOTS = 16
+
+# 容量帳本的完整維度。connection_id 可以是 None（尚未建立連線紀錄的舊環境），
+# 但 node、mapping、profile 都不能省略；profile=None 代表直通或尚未解析的自動規格。
+ReservationKey = tuple[int | None, str, str, str | None]
+_ANY_PROFILE = object()
 
 _HOSTPCI_KEY_RE = re.compile(r"hostpci(\d+)")
 _USB_KEY_RE = re.compile(r"usb\d+")
@@ -92,6 +98,12 @@ class PendingGpuChange:
     cpu_cores: float
     memory_bytes: int
     disk_gb: int
+    # slots 保留給既有 pending Capacity 顯示；reservations 是容量帳本使用的
+    # 完整 key。compare=False 是為了讓舊呼叫端比較機器足跡時不受影響。
+    connection_id: int | None = field(default=None, compare=False)
+    reservations: dict[ReservationKey, int] = field(
+        default_factory=dict, compare=False
+    )
 
 
 @dataclass(frozen=True)
@@ -353,12 +365,13 @@ def _pending_change(
     request: SpecChangeRequest, resource: dict, attached: list[str]
 ) -> PendingGpuChange:
     source_node = str(resource["node"])
-    requested = Counter(
-        mapping_id
-        for mapping_id, _profile in spec_change_repo.gpu_rows(
+    requested_rows = [
+        (mapping_id, profile or None)
+        for mapping_id, profile in spec_change_repo.gpu_rows(
             request, SpecChangeGpuSide.requested
         )
-    )
+    ]
+    requested = Counter(mapping_id for mapping_id, _profile in requested_rows)
     moving = bool(request.target_node) and request.target_node != source_node
     if moving:
         slots = dict(requested)
@@ -370,6 +383,49 @@ def _pending_change(
             for mapping_id, count in requested.items()
             if count > have[mapping_id]
         }
+
+    target_node = request.target_node or source_node
+    # connection ID 在 reserved_slots 建帳本時才解析，避免單純讀取
+    # PendingGpuChange 足跡時觸發不必要的節點／DB 查詢。
+    connection_id = None
+    reservations: Counter[ReservationKey] = Counter()
+    if moving:
+        # 搬移後所有 requested 卡都要在目標節點重新建立。
+        for mapping_id, profile in requested_rows:
+            reservations[(connection_id, target_node, mapping_id, profile)] += 1
+    else:
+        current_rows = [
+            (mapping_id, profile or None)
+            for mapping_id, profile in spec_change_repo.gpu_rows(
+                request, SpecChangeGpuSide.current
+            )
+        ]
+        snapshot_matches = bool(current_rows) and Counter(
+            mapping_id for mapping_id, _profile in current_rows
+        ) == Counter(attached)
+        if snapshot_matches:
+            # 現況快照含 profile，因此只預留 requested 和 current 的 multiset 差。
+            additional_rows = Counter(requested_rows) - Counter(current_rows)
+            for (mapping_id, profile), count in additional_rows.items():
+                reservations[(connection_id, target_node, mapping_id, profile)] += count
+        else:
+            # attached 目前只保存 mapping ID，無法確認保留的是哪種 profile。
+            # explicit profile 為了 fail closed 而全部預留；未指定規格的卡才使用
+            # 原本的增量數，避免把 profile 盲扣成另一種規格。
+            for mapping_id in dict.fromkeys(mapping_id for mapping_id, _ in requested_rows):
+                rows = [row for row in requested_rows if row[0] == mapping_id]
+                additional = slots.get(mapping_id, 0)
+                explicit = [row for row in rows if row[1] is not None]
+                if explicit:
+                    for mapping, profile in explicit:
+                        reservations[(connection_id, target_node, mapping, profile)] += 1
+                    rows = [row for row in rows if row[1] is None]
+                for mapping, profile in rows:
+                    if additional <= 0:
+                        break
+                    reservations[(connection_id, target_node, mapping, profile)] += 1
+                    additional -= 1
+
     # 只有要搬移的才在目標節點佔 CPU／記憶體／磁碟；不搬移的不讀，條目缺欄位
     # 也不必記 warning
     size = {
@@ -383,13 +439,15 @@ def _pending_change(
     return PendingGpuChange(
         request_id=request.id,
         vmid=request.vmid,
-        node=request.target_node or source_node,
+        node=target_node,
         source_node=source_node,
         moving=moving,
         slots=slots,
         cpu_cores=float(size["maxcpu"]),
         memory_bytes=int(size["maxmem"]),
         disk_gb=math.ceil(size["maxdisk"] / _GIB),
+        connection_id=connection_id,
+        reservations=dict(reservations),
     )
 
 
@@ -419,29 +477,75 @@ def pending_gpu_changes(
     return changes
 
 
+def _coerce_reservation_key(key: tuple[Any, ...]) -> ReservationKey:
+    """接受新 four-part key，也接受舊的 (mapping, node) 測試／呼叫端資料。"""
+    if len(key) == 4:
+        connection_id, node, mapping_id, profile = key
+        return connection_id, str(node), str(mapping_id), profile or None
+    if len(key) == 2:
+        mapping_id, node = key
+        return None, str(node), str(mapping_id), None
+    if len(key) == 3:
+        node, mapping_id, profile = key
+        return None, str(node), str(mapping_id), profile or None
+    raise ValueError(f"Invalid GPU reservation key: {key!r}")
+
+
 def reserved_slots(
     session: Session, *, exclude_request_id: uuid.UUID | None = None
-) -> dict[tuple[str, str], int]:
-    """(mapping_id, node) → 已核准未套用的顯卡調整在那裡預留的張數。"""
-    reserved: Counter[tuple[str, str]] = Counter()
+) -> dict[ReservationKey, int]:
+    """(connection_id, node, mapping_id, mdev_profile) → 預留張數。"""
+    reserved: Counter[ReservationKey] = Counter()
     for change in pending_gpu_changes(session, exclude_request_id=exclude_request_id):
-        for mapping_id, count in change.slots.items():
-            reserved[(mapping_id, change.node)] += count
+        resolved_connection = None
+        if not change.reservations or any(
+            _coerce_reservation_key(key)[0] is None for key in change.reservations
+        ):
+            resolved_connection = get_connection_id_for_node(change.node)
+        if change.reservations:
+            for key, count in change.reservations.items():
+                old_connection, node, mapping_id, profile = _coerce_reservation_key(key)
+                connection_id = (
+                    old_connection if old_connection is not None else resolved_connection
+                )
+                reserved[(connection_id, node, mapping_id, profile)] += count
+        else:
+            # 相容舊的 PendingGpuChange 構造者；新資料永遠走 reservations。
+            connection_id = (
+                change.connection_id
+                if change.connection_id is not None
+                else resolved_connection
+            )
+            for mapping_id, count in change.slots.items():
+                reserved[(connection_id, change.node, mapping_id, None)] += count
     return dict(reserved)
 
 
-def reserved_total(mapping_id: str) -> int:
-    """這張卡被已核准未套用的顯卡調整預留了幾張（所有節點加總）。
-
-    給手上沒有 session 的建機流程用，自己開一個。
-    """
+def reserved_total(
+    mapping_id: str,
+    *,
+    node: str | None = None,
+    connection_id: int | None = None,
+    mdev_profile: str | None | object = _ANY_PROFILE,
+) -> int:
+    """依 connection／node／profile 過濾已核准未套用的預留張數。"""
     with Session(engine) as session:
         reserved = reserved_slots(session)
-    return sum(
-        count
-        for (reserved_id, _node), count in reserved.items()
-        if reserved_id == mapping_id
-    )
+    total = 0
+    for key, count in reserved.items():
+        reserved_connection, reserved_node, reserved_mapping, profile = (
+            _coerce_reservation_key(key)
+        )
+        if reserved_mapping != mapping_id:
+            continue
+        if node is not None and reserved_node != node:
+            continue
+        if connection_id is not None and reserved_connection != connection_id:
+            continue
+        if mdev_profile is not _ANY_PROFILE and profile != mdev_profile:
+            continue
+        total += count
+    return total
 
 
 def apply_change_reservations(
@@ -455,31 +559,24 @@ def apply_change_reservations(
     """
     if not options:
         return []
-    per_mapping: Counter[str] = Counter()
-    for (mapping_id, _node), count in reserved_slots(session).items():
-        per_mapping[mapping_id] += count
-    adjusted: list[GPUSummary] = []
-    for option in options:
-        reserved = per_mapping[option.mapping_id]
-        if reserved <= 0:
-            adjusted.append(option)
-            continue
-        available = max(0, option.available_count - reserved)
-        taken = max(0, option.available_count - available)
-        capacity = option.capacity_count or option.device_count
-        adjusted.append(
-            option.model_copy(
-                update={
-                    "used_count": min(capacity, option.used_count + taken),
-                    "available_count": available,
-                }
-            )
-        )
-    return adjusted
+    reserved = reserved_slots(session)
+    if not reserved:
+        return options
+    connection_ids = {
+        name.strip(): get_connection_id_for_node(name.strip())
+        for option in options
+        for name in option.node.split(",")
+        if name.strip()
+    }
+    return gpu_service.apply_profile_reservations(
+        options,
+        reserved.items(),
+        connection_ids=connection_ids,
+    )
 
 
 def _used_by_others(
-    mapping_id: str, *, node: str, vmid: int
+    mapping_id: str, *, node: str, vmid: int, scan=None
 ) -> tuple[dict[str, int], frozenset[str]]:
     """PVE 上這張卡各節點已被佔用的數量，扣掉這台機器自己（掛在 ``node`` 上）的；
     以及用量不明的節點：有機器設定讀不到（含節點離線），或這台所在的連線這次
@@ -489,7 +586,8 @@ def _used_by_others(
     用嚴格的 ``gpu_service.usage_scan``：整次掃描失敗時例外往上拋，不可當成沒人
     在用（``get_gpu_used_slots_by_node`` 會吞掉錯誤回空的）。
     """
-    scan = gpu_service.usage_scan(node)
+    if scan is None:
+        scan = gpu_service.usage_scan(node)
     used: Counter[str] = Counter()
     own = 0
     for info in scan.usage.get(mapping_id, []):
@@ -510,17 +608,18 @@ def usage_unreadable_nodes(node: str) -> frozenset[str]:
     return gpu_service.usage_unreadable_nodes(node)
 
 
-def nodes_with_capacity(mapping_id: str) -> frozenset[str]:
-    """這張卡在哪些節點上有名額（PVE 的 mapping 有那個節點、容量大於 0）。
-
-    和 ``free_slots_by_node`` 用同一個容量來源；給挑節點判斷「讀不到的節點
-    本來有沒有這張卡」用。
-    """
-    return frozenset(
-        name
-        for name, count in gpu_service.get_gpu_node_counts(mapping_id).items()
-        if count > 0
+def nodes_with_capacity(
+    mapping_id: str, *, mdev_profile: str | None = None
+) -> frozenset[str]:
+    """這張卡（可選指定 profile）在哪些節點上有名額。"""
+    counts = (
+        gpu_service.get_gpu_node_counts(mapping_id)
+        if mdev_profile is None
+        else gpu_service.get_gpu_node_counts(
+            mapping_id, mdev_profile=mdev_profile
+        )
     )
+    return frozenset(name for name, count in counts.items() if count > 0)
 
 
 def _unbuilt_by_node(
@@ -528,17 +627,282 @@ def _unbuilt_by_node(
     mapping_id: str,
     window: tuple[datetime, datetime],
     nodes: Sequence[str],
+    requests: Sequence[Any] | None = None,
 ) -> Counter[str]:
     """時段內已核准、還沒建機的新機申請要用掉的這張卡（依節點）。"""
     start, end = window
     taken: Counter[str] = Counter()
-    for request in vm_request_repo.get_unprovisioned_gpu_requests_overlapping_window(
-        session=session, gpu_mapping_id=mapping_id, window_start=start, window_end=end
-    ):
+    if requests is None:
+        requests = vm_request_repo.get_unprovisioned_gpu_requests_overlapping_window(
+            session=session, gpu_mapping_id=mapping_id, window_start=start, window_end=end
+        )
+    for request in requests:
         target = request.assigned_node or request.desired_node
         # 還沒排到節點的申請可能落在任何一個節點，每個都先扣 1
         taken.update([target] if target else nodes)
     return taken
+
+
+def _mdev_status(detail: GPUMappingDetail) -> str:
+    if detail.mdev_status is not None:
+        return detail.mdev_status
+    return "mdev" if detail.has_mdev or detail.profiles else "passthrough"
+
+
+def _valid_profile(profile: GPUProfileOption) -> bool:
+    return profile.vram_mb > 0 and profile.max_instances > 0
+
+
+def _resolve_demand_profile(
+    detail: GPUMappingDetail,
+    profile: str | None,
+    *,
+    allow_auto: bool,
+    auto_for_new: bool = False,
+) -> tuple[str | None, GPUProfileOption | None, bool]:
+    """Resolve a demand to a known profile; False means capacity is unknown."""
+    profile = profile or None
+    status = _mdev_status(detail)
+    if status == "unknown":
+        return None, None, False
+    if status == "passthrough":
+        return None, None, profile is None
+    specs = {item.mdev_type: item for item in detail.profiles}
+    if profile is not None:
+        spec = specs.get(profile)
+        return profile, spec, spec is not None and _valid_profile(spec)
+    if not allow_auto:
+        return None, None, False
+    candidates = [item for item in specs.values() if _valid_profile(item)]
+    if not candidates:
+        return None, None, False
+    if auto_for_new:
+        # New automatic allocation follows provisioning's smallest-creatable rule.
+        creatable = [item for item in candidates if item.creatable]
+        if not creatable:
+            return None, None, False
+        chosen = min(creatable, key=lambda item: (item.vram_mb, item.mdev_type))
+    else:
+        # Existing approved auto requests did not store a profile. Use the
+        # largest known framebuffer so a later smaller profile cannot under-reserve.
+        chosen = max(candidates, key=lambda item: (item.vram_mb, item.mdev_type))
+    return chosen.mdev_type, chosen, True
+
+
+def _profile_free_slots(
+    mapping_id: str,
+    *,
+    node: str,
+    vmid: int,
+    nodes: Sequence[str],
+    unreadable: frozenset[str],
+    scan: gpu_service.UsageScan,
+    unbuilt_requests: Sequence[Any],
+    reserved: dict[ReservationKey, int],
+    mdev_profile: str | None,
+    requested: Sequence[GpuSpec] | None = None,
+) -> dict[str, int]:
+    """Profile-aware free slots, including aggregate VRAM and max-instances."""
+    connection_id = get_connection_id_for_node(node)
+    result: dict[str, int] = {}
+    for name in nodes:
+        failure_value = -1 if requested is not None else 0
+        if name in unreadable:
+            result[name] = failure_value
+            continue
+        try:
+            detail = gpu_service.get_gpu_mapping(mapping_id, node=name)
+        except Exception as exc:
+            logger.error(
+                "Failed to read GPU mapping %s on node %s for profile capacity: %s",
+                mapping_id,
+                name,
+                exc,
+            )
+            result[name] = failure_value
+            continue
+        status = _mdev_status(detail)
+        if status == "unknown":
+            result[name] = failure_value
+            continue
+
+        specs = {
+            item.mdev_type: item for item in detail.profiles if _valid_profile(item)
+        }
+        used: Counter[str | None] = Counter()
+        unbuilt: Counter[str | None] = Counter()
+        reserved_counts: Counter[str | None] = Counter()
+        used_vram = 0
+        other_vram = 0
+        valid = True
+
+        for info in scan.usage.get(mapping_id, []):
+            if info.node != name or (name == node and int(info.vmid) == vmid):
+                continue
+            profile, spec, ok = _resolve_demand_profile(
+                detail, info.mdev_type, allow_auto=False
+            )
+            if not ok:
+                valid = False
+                break
+            used[profile] += 1
+            if status == "mdev" and info.status == "running":
+                if spec is None:
+                    valid = False
+                    break
+                used_vram += spec.vram_mb
+        if not valid:
+            result[name] = failure_value
+            continue
+
+        for request in unbuilt_requests:
+            target = getattr(request, "assigned_node", None) or getattr(
+                request, "desired_node", None
+            )
+            if target and target != name:
+                continue
+            if target:
+                target_connection = get_connection_id_for_node(str(target))
+                if (
+                    target_connection is not None
+                    and connection_id is not None
+                    and target_connection != connection_id
+                ):
+                    continue
+            profile, spec, ok = _resolve_demand_profile(
+                detail, getattr(request, "gpu_mdev_profile", None), allow_auto=True
+            )
+            if not ok:
+                valid = False
+                break
+            unbuilt[profile] += 1
+            if status == "mdev":
+                if spec is None:
+                    valid = False
+                    break
+                other_vram += spec.vram_mb
+        if not valid:
+            result[name] = failure_value
+            continue
+
+        for key, count in reserved.items():
+            reserved_connection, reserved_node, reserved_mapping, profile = (
+                _coerce_reservation_key(key)
+            )
+            if reserved_mapping != mapping_id or reserved_node != name:
+                continue
+            if (
+                reserved_connection is not None
+                and connection_id is not None
+                and reserved_connection != connection_id
+            ):
+                continue
+            profile, spec, ok = _resolve_demand_profile(
+                detail, profile, allow_auto=True
+            )
+            if not ok:
+                valid = False
+                break
+            reserved_counts[profile] += count
+            if status == "mdev":
+                if spec is None:
+                    valid = False
+                    break
+                other_vram += spec.vram_mb * count
+        if not valid:
+            result[name] = failure_value
+            continue
+
+        additional: Counter[str | None] = Counter()
+        additional_vram = 0
+        if requested is not None:
+            for requested_spec in requested:
+                if requested_spec.mapping_id != mapping_id:
+                    continue
+                profile, profile_spec, ok = _resolve_demand_profile(
+                    detail, requested_spec.mdev_profile, allow_auto=True, auto_for_new=True
+                )
+                if not ok:
+                    valid = False
+                    break
+                additional[profile] += 1
+                if status == "mdev":
+                    if profile_spec is None:
+                        valid = False
+                        break
+                    additional_vram += profile_spec.vram_mb
+            if not valid:
+                result[name] = failure_value
+                continue
+
+        device_count = len(detail.maps) or detail.device_count
+        if status == "passthrough":
+            if mdev_profile is not None:
+                result[name] = failure_value
+            else:
+                remaining = (
+                    device_count
+                    - sum(used.values())
+                    - sum(unbuilt.values())
+                    - sum(reserved_counts.values())
+                    - sum(additional.values())
+                )
+                result[name] = remaining if requested is not None else max(0, remaining)
+            continue
+        if not detail.used_vram_known or detail.total_vram_mb <= 0:
+            result[name] = failure_value
+            continue
+
+        if mdev_profile is not None:
+            profile, spec, ok = _resolve_demand_profile(
+                detail, mdev_profile, allow_auto=False
+            )
+            candidates = [(profile, spec)] if ok and spec is not None else []
+        else:
+            candidates = list(specs.items())
+        if requested is not None and additional and mdev_profile is None:
+            candidates = [
+                (profile, specs[profile])
+                for profile in dict.fromkeys(additional)
+                if profile in specs
+            ]
+        if not candidates:
+            result[name] = failure_value
+            continue
+
+        remaining_slots = (
+            device_count
+            - sum(used.values())
+            - sum(unbuilt.values())
+            - sum(reserved_counts.values())
+            - sum(additional.values())
+        )
+        remaining_vram = (
+            detail.total_vram_mb - used_vram - other_vram - additional_vram
+        )
+        free_values: list[int] = []
+        for profile, spec in candidates:
+            if spec is None:
+                continue
+            profile_used = (
+                used[profile]
+                + unbuilt[profile]
+                + reserved_counts[profile]
+                + additional[profile]
+            )
+            profile_capacity = detail.physical_gpu_count * spec.max_instances
+            value = min(
+                remaining_slots,
+                profile_capacity - profile_used,
+                remaining_vram // spec.vram_mb,
+            )
+            free_values.append(value if requested is not None else max(0, value))
+        result[name] = (
+            min(free_values, default=0)
+            if requested is not None
+            else max(free_values, default=0)
+        )
+    return result
 
 
 def free_slots_by_node(
@@ -549,6 +913,8 @@ def free_slots_by_node(
     vmid: int,
     window: tuple[datetime, datetime],
     exclude_request_id: uuid.UUID | None = None,
+    mdev_profile: str | None = None,
+    requested: Sequence[GpuSpec] | None = None,
 ) -> dict[str, int]:
     """機器（在 ``node`` 上）所在連線的每個節點，這張卡還能再給它幾張。
 
@@ -562,10 +928,55 @@ def free_slots_by_node(
     別的連線列不出機器不影響這台。用量掃描整次失敗時例外往上拋。
     """
     nodes = sorted(get_nodes_for_connection(get_connection_id_for_node(node)) | {node})
-    capacity = gpu_service.get_gpu_node_counts(mapping_id)
-    used, unreadable = _used_by_others(mapping_id, node=node, vmid=vmid)
-    unbuilt = _unbuilt_by_node(session, mapping_id, window, nodes)
+    scan = gpu_service.usage_scan(node)
+    start, end = window
+    unbuilt_requests = list(
+        vm_request_repo.get_unprovisioned_gpu_requests_overlapping_window(
+            session=session,
+            gpu_mapping_id=mapping_id,
+            window_start=start,
+            window_end=end,
+        )
+    )
     reserved = reserved_slots(session, exclude_request_id=exclude_request_id)
+    has_profile_dimension = (
+        requested is not None
+        or mdev_profile is not None
+        or any(info.mdev_type for info in scan.usage.get(mapping_id, []))
+        or any(hasattr(request, "gpu_mdev_profile") for request in unbuilt_requests)
+        or any(
+            isinstance(key, tuple)
+            and len(key) == 4
+            and _coerce_reservation_key(key)[2] == mapping_id
+            for key in reserved
+        )
+    )
+    if has_profile_dimension:
+        return _profile_free_slots(
+            mapping_id,
+            node=node,
+            vmid=vmid,
+            nodes=nodes,
+            unreadable=scan.unreadable_nodes,
+            scan=scan,
+            unbuilt_requests=unbuilt_requests,
+            reserved=reserved,
+            mdev_profile=mdev_profile,
+            requested=requested,
+        )
+
+    capacity = gpu_service.get_gpu_node_counts(mapping_id)
+    used, unreadable = _used_by_others(
+        mapping_id, node=node, vmid=vmid, scan=scan
+    )
+    unbuilt = _unbuilt_by_node(
+        session, mapping_id, window, nodes, requests=unbuilt_requests
+    )
+    reserved_by_mapping_node: Counter[tuple[str, str]] = Counter()
+    for key, count in reserved.items():
+        _connection_id, reserved_node, reserved_mapping, _profile = _coerce_reservation_key(key)
+        if reserved_mapping == mapping_id:
+            reserved_by_mapping_node[(reserved_mapping, reserved_node)] += count
     return {
         name: 0
         if name in unreadable
@@ -574,7 +985,7 @@ def free_slots_by_node(
             capacity.get(name, 0)
             - used.get(name, 0)
             - unbuilt[name]
-            - reserved.get((mapping_id, name), 0),
+            - reserved_by_mapping_node[(mapping_id, name)],
         )
         for name in nodes
     }

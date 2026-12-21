@@ -13,7 +13,7 @@ from app.core.i18n import t
 from app.core.security import decrypt_value, encrypt_value
 from app.domain import username_policy
 from app.domain.placement import advisor as placement_advisor
-from app.domain.placement.window import occupancy_window
+from app.domain.placement.window import occupancy_window, open_ended_window_end
 from app.exceptions import ProxmoxError, UsernamePolicyError
 from app.infrastructure.proxmox import (
     get_connection_id_for_node,
@@ -226,7 +226,9 @@ def _is_windows_ostype(ostype: str | None) -> bool:
 _MDEV_PROFILE_RE = gpu_service.MDEV_PROFILE_RE
 
 
-def _build_gpu_hostpci(mapping_id: str, mdev_profile: str | None) -> str:
+def _build_gpu_hostpci(
+    mapping_id: str, mdev_profile: str | None, *, node: str | None = None
+) -> str:
     """驗證 GPU 可用額度與 vGPU 規格，回傳 hostpci 設定字串。
 
     profile 的 creatable 是即時的（NVIDIA 只回報還放得下的規格），
@@ -251,8 +253,37 @@ def _build_gpu_hostpci(mapping_id: str, mdev_profile: str | None) -> str:
 
     try:
         gpu_detail = gpu_service.get_gpu_mapping(mapping_id)
-        reserved = gpu_assignment_service.reserved_total(mapping_id)
-        if gpu_detail.available_count - reserved <= 0:
+        if node is not None and hasattr(gpu_detail, "mdev_status"):
+            # 新 schema 會明確帶三態；舊的 SimpleNamespace/舊 producer 則保留
+            # 原來的 lookup contract，node 層的容量檢查仍會 fail closed。
+            gpu_detail = gpu_service.get_gpu_mapping(mapping_id, node=node)
+        mdev_status = getattr(gpu_detail, "mdev_status", None)
+        has_mdev = getattr(gpu_detail, "has_mdev", False)
+        is_mdev = (
+            mdev_status == "mdev"
+            or (mdev_status is None and has_mdev)
+            or bool(gpu_detail.profiles)
+        )
+        profile_aware = node is not None and (mdev_status == "mdev" or has_mdev)
+        if mdev_status == "unknown":
+            raise ProxmoxError(
+                t(
+                    "provisioning.gpu_verification_failed",
+                    mapping_id=mapping_id,
+                    error="mdev status is unknown",
+                )
+            )
+        if is_mdev and not gpu_detail.profiles:
+            # has_mdev=true但沒有 profile catalog：不可退回 raw mapping=。
+            raise ProxmoxError(
+                t("provisioning.gpu_memory_full", mapping_id=mapping_id)
+            )
+        reserved = (
+            0
+            if profile_aware
+            else gpu_assignment_service.reserved_total(mapping_id)
+        )
+        if not profile_aware and gpu_detail.available_count - reserved <= 0:
             # 已用數含顯卡調整的預留，被預留擋下時才看得出原因
             raise ProxmoxError(
                 t(
@@ -299,6 +330,29 @@ def _build_gpu_hostpci(mapping_id: str, mdev_profile: str | None) -> str:
                 mapping_id, auto.name or auto.mdev_type, auto.mdev_type,
             )
             mdev_profile = auto.mdev_type
+        if profile_aware:
+            assert node is not None
+            now = _utc_now()
+            with Session(gpu_assignment_service.engine) as session:
+                remaining = gpu_assignment_service.free_slots_by_node(
+                    mapping_id,
+                    session=session,
+                    node=node,
+                    vmid=-1,
+                    window=(now, open_ended_window_end(now)),
+                    requested=[
+                        gpu_assignment_service.GpuSpec(mapping_id, mdev_profile)
+                    ],
+                ).get(node, -1)
+            if remaining < 0:
+                raise ProxmoxError(
+                    t(
+                        "provisioning.gpu_no_available_quota",
+                        mapping_id=mapping_id,
+                        used=gpu_detail.used_count,
+                        capacity=gpu_detail.capacity_count,
+                    )
+                )
     except ProxmoxError:
         raise
     except Exception as e:
@@ -325,7 +379,7 @@ def build_gpu_hostpci_for_vm(
     （克隆後沿用範本的機型）實際的 ``machine`` 決定。機型讀不到就讓建機
     失敗，不猜。
     """
-    hostpci = _build_gpu_hostpci(mapping_id, mdev_profile)
+    hostpci = _build_gpu_hostpci(mapping_id, mdev_profile, node=node)
     machine = proxmox_service.get_config(node, vmid, "qemu").get("machine")
     if _is_q35_machine(machine):
         return f"{hostpci},pcie=1"

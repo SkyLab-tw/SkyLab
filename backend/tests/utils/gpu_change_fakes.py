@@ -21,7 +21,7 @@ from app.domain.placement.schemas import NodeCapacity
 from app.exceptions import ProxmoxError
 from app.models import ProxmoxNode
 from app.services.proxmox import gpu_assignment_service as gas
-from app.services.proxmox.gpu_assignment_service import MachineFootprint, VmGpu
+from app.services.proxmox.gpu_assignment_service import GpuSpec, MachineFootprint, VmGpu
 from app.services.vm import (
     gpu_change_planner,
     gpu_move_check,
@@ -99,6 +99,7 @@ class FakeGpus:
         self.profiles: dict[tuple[str, str], list[str] | None] = {}
         self.attached: list[VmGpu] = []
         self.free_calls: list[str] = []
+        self.requested_calls: list[tuple[str, tuple[tuple[str, str | None], ...]]] = []
         self.profile_calls: list[tuple[str, str]] = []
         self.windows: list[tuple[datetime, datetime]] = []
         self.excluded: list[uuid.UUID | None] = []
@@ -127,14 +128,33 @@ class FakeGpus:
         vmid: int,
         window: tuple[datetime, datetime],
         exclude_request_id: uuid.UUID | None = None,
+        mdev_profile: str | None = None,
+        requested: list[GpuSpec] | None = None,
     ) -> dict[str, int]:
-        self.free_calls.append(mapping_id)
+        if requested is None:
+            self.free_calls.append(mapping_id)
+        else:
+            self.requested_calls.append(
+                (
+                    mapping_id,
+                    tuple((spec.mapping_id, spec.mdev_profile or None) for spec in requested),
+                )
+            )
         self.windows.append(window)
         self.excluded.append(exclude_request_id)
         per_node = self.free.get(mapping_id, {})
         nodes = {"pve-a", "pve-b", "pve-c"} | set(per_node) | {node}
+        count = (
+            sum(spec.mapping_id == mapping_id for spec in requested)
+            if requested is not None
+            else 0
+        )
         return {
-            name: 0 if name in self.unreadable else per_node.get(name, 0)
+            name: (
+                -1
+                if requested is not None and name in self.unreadable
+                else (0 if name in self.unreadable else per_node.get(name, 0) - count)
+            )
             for name in sorted(nodes)
         }
 
