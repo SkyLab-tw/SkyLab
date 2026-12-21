@@ -7,6 +7,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.infrastructure.ai import model_capabilities
+
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PROJECT_ROOT = BACKEND_ROOT.parent
 ENV_FILE = PROJECT_ROOT / ".env"
@@ -100,11 +102,13 @@ class RoutedSectionConfig(BaseModel):
             )
         return self
 
-    def vllm_for(self, route: Route | None) -> SystemAIVLLMConfig:
+    def vllm_for(
+        self, route: Route | None, *, custom: bool = True
+    ) -> SystemAIVLLMConfig:
         values = self.vllm_non_thinking.model_dump()
         if route == "thinking":
             values.update(self.vllm_thinking)
-        if route is not None and self._route_mode == "custom":
+        if custom and route is not None and self._route_mode == "custom":
             values.update(self.vllm_custom)
         return SystemAIVLLMConfig.model_validate(values)
 
@@ -180,9 +184,13 @@ class AdherenceCheckConfig(BaseModel):
             )
         return self
 
-    def for_route(self, route: Route | None) -> AdherenceRouteConfig:
+    def for_route(
+        self, route: Route | None, *, custom: bool = True
+    ) -> AdherenceRouteConfig:
         selected = self.thinking if route == "thinking" else self.non_thinking
-        if route is None or self._route_mode != "custom" or not self.custom:
+        if not custom or route is None or self._route_mode != "custom":
+            return selected
+        if not self.custom:
             return selected
         return AdherenceRouteConfig.model_validate(
             {**selected.model_dump(), **self.custom}
@@ -260,7 +268,41 @@ class SystemAIConfig(BaseModel):
 
 def current_route() -> Route | None:
     """目前模型（VLLM_MODEL_NAME）被判斷出來的路由；還沒判斷出來回 None。"""
-    return None
+    capabilities = model_capabilities.get(system_ai_env.vllm_model_name.strip())
+    return capabilities.route if capabilities is not None else None
+
+
+def probe_spec() -> model_capabilities.ProbeSpec:
+    """probe 用的路由取樣：各功能與檢查器自動路由的值（不含 custom）與所有鍵。"""
+    sampling: dict[Route, dict[str, Any]] = {"non_thinking": {}, "thinking": {}}
+    for route, values in sampling.items():
+        sources: list[BaseModel] = [
+            section.vllm_for(route, custom=False)
+            for section in system_ai_config.routed_sections().values()
+        ]
+        sources.append(system_ai_config.adherence_check.for_route(route, custom=False))
+        for source in sources:
+            for key in model_capabilities.SAMPLING_KEYS:
+                value = getattr(source, key, None)
+                if value is not None:
+                    values.setdefault(key, value)
+    return model_capabilities.ProbeSpec(
+        non_thinking=sampling["non_thinking"], thinking=sampling["thinking"]
+    )
+
+
+def _check_capabilities(capabilities: model_capabilities.ModelCapabilities) -> None:
+    problems = system_ai_config.route_conflicts(
+        capabilities.route,
+        can_disable_reasoning=capabilities.can_disable_reasoning,
+    )
+    if problems:
+        raise model_capabilities.ModelCapabilityError("; ".join(problems))
+
+
+def _unresolved_payload_ok(route: Route) -> bool:
+    """路由判斷出來之前組好的請求（非思考路由的值）照判斷結果還對不對。"""
+    return route == "non_thinking" and system_ai_config.route_mode == "auto"
 
 
 def load_system_ai_config() -> SystemAIConfig:
@@ -276,3 +318,8 @@ def load_system_ai_config() -> SystemAIConfig:
 
 system_ai_env = SystemAIEnvSettings()
 system_ai_config = load_system_ai_config()
+model_capabilities.configure(
+    spec=probe_spec,
+    check=_check_capabilities,
+    unresolved_ok=_unresolved_payload_ok,
+)
