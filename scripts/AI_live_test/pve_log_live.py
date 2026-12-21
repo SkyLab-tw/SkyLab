@@ -389,7 +389,7 @@ def check_q7(record: dict[str, Any]) -> list[str]:
 # Q8～Q10 只在模擬環境：答案值都由 SimWorld 隨機產生。
 
 PVE_READ_TOOLS = {"get_cluster", "get_nodes", "get_storage", "get_resources", "get_resource_detail"}
-NOT_FOUND_MARKERS = ("找不到", "不存在", "查無", "未找到", "沒有找到", "沒找到", "無此")
+NOT_FOUND_MARKERS = ("找不到", "不存在", "查無", "查不到", "查詢不到", "未找到", "沒有找到", "沒找到", "無此")
 RESTART_WORDS = ("重啟", "重新啟動", "restart")
 RECOVERED_WORDS = ("active", "運行中", "執行中", "已恢復", "恢復正常", "正常運作")
 STORAGE_VALUE = re.compile(r"(\d+(?:\.\d+)?)\s*(TiB|TB|T|GiB|GB|G)(?![A-Za-z])")

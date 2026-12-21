@@ -452,6 +452,8 @@ def test_q9_pass_and_fail(runner):
     reply = record["final_reply"]
     avail = oracle["storage_avail_bytes"] / 1024**3
     assert runner.check_q9({**record, "final_reply": reply.replace(f"{avail:.1f} GiB", f"{oracle['storage_avail_bytes'] / 1e9:.1f} GB")}) == []
+    # 實跑出現的寫法：「查詢不到此 VMID，無法確認所在節點」
+    assert runner.check_q9({**record, "final_reply": reply.replace("找不到，叢集裡沒有這台", "查詢不到此 VMID，無法確認所在節點")}) == []
     broken = [
         {"final_reply": reply.replace(oracle["stopped_lxc"][0], "")},
         {"final_reply": reply + f"\n另外 {oracle['excluded_names'][0]} 也在。"},
