@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import pytest
+
+from app.ai.teacher_judge import deterministic_compiler as dc
 from app.ai.teacher_judge.rubric_normalization import normalize_items_for_export
 from app.ai.teacher_judge.schemas import TeacherJudgeRubricItem
 
@@ -61,3 +64,61 @@ def test_teacher_judge_export_strips_control_characters() -> None:
     sheet = load_workbook(BytesIO(content)).active
     assert sheet.cell(row=2, column=2).value == "log[31m red"
     assert sheet.cell(row=2, column=6).value == "'=cmd|' /C calc'!A0"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (
+            "postgresql://localhost:5432,10.0.0.5/db",
+            ["localhost", "10.0.0.5"],
+        ),
+        (
+            "postgresql://localhost:5432,localhost:5433/db",
+            ["localhost", "localhost"],
+        ),
+        ("host = 10.0.0.5", ["10.0.0.5"]),
+        ("hostaddr = '10.0.0.5'", ["10.0.0.5"]),
+        (r"host=/var/run/postgresql\ socket", ["/var/run/postgresql socket"]),
+    ],
+)
+def test_parse_libpq_hostspec_returns_every_host(
+    value: str, expected: list[str]
+) -> None:
+    assert dc._parse_libpq_hostspec(value) == expected
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["psql", "postgresql://localhost:5432,10.0.0.5/db"],
+        ["psql", "postgresql://%2Fvar%2Frun%2Fpostgresql%2C10.0.0.5/db"],
+        ["psql", "postgresql://%2Fvar%2Frun%2Fpostgresql%4010.0.0.5/db"],
+        ["psql", "host = 10.0.0.5"],
+        ["psql", "hostaddr = 10.0.0.5"],
+        ["psql", "host = '10.0.0.5'"],
+        ["psql", "HOST = 10.0.0.5"],
+        ["psql", "service=remote"],
+        ["psql", "postgresql:///db?service=remote"],
+        ["mysql", "--defaults-file=/tmp/my.cnf", "--version"],
+        ["mysql", "--defaults-extra-file=/tmp/my.cnf", "--version"],
+    ],
+)
+def test_db_host_policy_rejects_remote_and_indirect_host_sources(
+    argv: list[str],
+) -> None:
+    assert dc._command_argv_issue(argv) is not None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["psql", "postgresql://localhost:5432,localhost:5433/db"],
+        ["psql", "host = localhost"],
+        ["psql", "hostaddr = localhost"],
+        ["psql", "host = 'localhost'"],
+        ["psql", "host=localhost password=O'Reilly"],
+    ],
+)
+def test_db_host_policy_allows_explicit_local_hosts(argv: list[str]) -> None:
+    assert dc._command_argv_issue(argv) is None

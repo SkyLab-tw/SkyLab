@@ -12,7 +12,7 @@ import json
 import posixpath
 import re
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 from app.ai.teacher_judge.execution_paths import (
     absolute_execution_path,
@@ -217,7 +217,34 @@ _ZONE_TRANSFER_MARKERS = ("axfr", "ixfr")
 _HOST_VALUE_FLAGS = frozenset({"-c", "-N", "-p", "-R", "-t", "-W", "-m"})
 _DB_CLIENT_COMMANDS = frozenset({"psql", "pg_isready", "mysql", "mariadb", "redis-cli"})
 _DB_HOST_FLAGS = frozenset({"-h", "--host", "--hostaddr"})
-_DB_CONNINFO_HOST = re.compile(r"\bhost(?:addr)?=([^\s]+)")
+_DB_HOST_KEYS = frozenset({"host", "hostaddr"})
+_DB_INDIRECT_HOST_KEYS = frozenset(
+    {
+        "service",
+        "servicefile",
+        "defaults-file",
+        "defaults-extra-file",
+        "defaults-group-suffix",
+        "defaults_group_suffix",
+        "login-path",
+        "login_path",
+    }
+)
+_DB_INDIRECT_HOST_FLAGS = frozenset(
+    {
+        "--service",
+        "--servicefile",
+        "--defaults-file",
+        "--defaults-extra-file",
+        "--defaults-group-suffix",
+        "--login-path",
+    }
+)
+_CONNINFO_KEY = r"[A-Za-z_][A-Za-z0-9_-]*"
+_CONNINFO_KEY_RE = re.compile(rf"^{_CONNINFO_KEY}$")
+_CONNINFO_START = re.compile(rf"^\s*{_CONNINFO_KEY}\s*=")
+_CONNINFO_NEXT = re.compile(rf"\s+{_CONNINFO_KEY}\s*=")
+_URI_START = re.compile(r"^\s*[A-Za-z][A-Za-z0-9+.-]*://")
 
 # curl／wget 旗標白名單（其餘旗標一律拒絕）
 _CURL_SHORT_FLAGS = "sSfIiLkvgGNq46"
@@ -1091,49 +1118,229 @@ def _dns_probe_issue(command: str, args: list[str], lowered: list[str]) -> str |
     return None
 
 
+def _looks_like_conninfo(value: str) -> bool:
+    return bool(_CONNINFO_START.match(value) or _CONNINFO_NEXT.search(value))
+
+
+def _parse_conninfo(value: str) -> list[tuple[str, str]]:
+    """Parse libpq key/value pairs without losing repeated host parameters."""
+
+    items: list[tuple[str, str]] = []
+    index = 0
+    while index < len(value):
+        while index < len(value) and value[index].isspace():
+            index += 1
+        if index >= len(value):
+            break
+        key_start = index
+        while index < len(value) and not value[index].isspace() and value[index] != "=":
+            index += 1
+        key = value[key_start:index]
+        if not _CONNINFO_KEY_RE.fullmatch(key):
+            raise ValueError("invalid libpq conninfo key")
+        while index < len(value) and value[index].isspace():
+            index += 1
+        if index >= len(value) or value[index] != "=":
+            raise ValueError("invalid libpq conninfo assignment")
+        index += 1
+        while index < len(value) and value[index].isspace():
+            index += 1
+
+        chars: list[str] = []
+        if index < len(value) and value[index] == "'":
+            index += 1
+            closed = False
+            while index < len(value):
+                char = value[index]
+                index += 1
+                if char == "\\":
+                    if index >= len(value):
+                        raise ValueError("unfinished libpq conninfo escape")
+                    chars.append(value[index])
+                    index += 1
+                elif char == "'":
+                    closed = True
+                    break
+                else:
+                    chars.append(char)
+            if not closed or (index < len(value) and not value[index].isspace()):
+                raise ValueError("invalid quoted libpq conninfo value")
+        else:
+            while index < len(value) and not value[index].isspace():
+                char = value[index]
+                index += 1
+                if char == "\\":
+                    if index >= len(value):
+                        raise ValueError("unfinished libpq conninfo escape")
+                    chars.append(value[index])
+                    index += 1
+                else:
+                    chars.append(char)
+        items.append((key.lower(), "".join(chars)))
+    return items
+
+
+def _split_hostspec(value: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    bracketed = False
+    for index, char in enumerate(value):
+        if char == "[" and not bracketed:
+            bracketed = True
+        elif char == "]" and bracketed:
+            bracketed = False
+        elif char == "," and not bracketed:
+            parts.append(value[start:index])
+            start = index + 1
+    if bracketed:
+        raise ValueError("unclosed libpq host bracket")
+    parts.append(value[start:])
+    return parts
+
+
+def _parse_host_list(value: str, *, authority: bool = False) -> list[str]:
+    hosts: list[str] = []
+    for part in _split_hostspec(value):
+        if not part or (authority and any(char.isspace() for char in part)):
+            raise ValueError("empty or malformed libpq host")
+        if part.startswith("["):
+            end = part.find("]")
+            if end < 0:
+                raise ValueError("unclosed libpq host bracket")
+            host = part[1:end]
+            remainder = part[end + 1 :]
+            if "[" in host or "]" in host:
+                raise ValueError("invalid libpq host bracket")
+            if remainder and (
+                not remainder.startswith(":") or not remainder[1:].isdigit()
+            ):
+                raise ValueError("invalid libpq host port")
+        else:
+            if "[" in part or "]" in part:
+                raise ValueError("invalid libpq host bracket")
+            host = part
+            if authority:
+                if host.count(":") > 1:
+                    raise ValueError("IPv6 libpq hosts must be bracketed")
+                if ":" in host:
+                    host, port = host.rsplit(":", 1)
+                    if not port.isdigit():
+                        raise ValueError("invalid libpq host port")
+            elif host.count(":") == 1:
+                possible_host, port = host.rsplit(":", 1)
+                if possible_host and port.isdigit():
+                    host = possible_host
+        if not host:
+            raise ValueError("empty libpq host")
+        hosts.append(host)
+    return hosts
+
+
+def _parse_libpq_uri_hostspec(value: str) -> list[str]:
+    parsed = urlparse(value.strip())
+    raw_authority = parsed.netloc.rsplit("@", 1)[-1]
+    if parsed.netloc and not raw_authority:
+        raise ValueError("missing libpq URI host")
+    if re.search(r"%(?![0-9A-Fa-f]{2})", raw_authority):
+        raise ValueError("invalid libpq URI host escape")
+    authority = unquote(raw_authority)
+    if any(char in authority for char in "@?#") or any(
+        ord(char) < 32 or ord(char) == 127 for char in authority
+    ):
+        raise ValueError("encoded libpq host delimiter")
+    hosts = _parse_host_list(authority, authority=True) if authority else []
+    for key, item_value in parse_qsl(
+        parsed.query, keep_blank_values=True, strict_parsing=True
+    ):
+        normalized = key.strip().lower()
+        if normalized in _DB_INDIRECT_HOST_KEYS:
+            raise ValueError("indirect libpq host source")
+        if normalized in _DB_HOST_KEYS:
+            hosts.extend(_parse_host_list(item_value))
+    return hosts
+
+
+def _parse_libpq_hostspec(value: str) -> list[str]:
+    """Return every host explicitly named by a libpq URI or conninfo string.
+
+    Indirect host sources (service files and similar defaults) raise
+    ``ValueError`` so callers fail closed instead of assuming a local host.
+    """
+
+    if _URI_START.match(value):
+        return _parse_libpq_uri_hostspec(value)
+    if "=" not in value:
+        return []
+    hosts: list[str] = []
+    for key, item_value in _parse_conninfo(value):
+        if key in _DB_INDIRECT_HOST_KEYS:
+            raise ValueError("indirect libpq host source")
+        if key in _DB_HOST_KEYS:
+            hosts.extend(_parse_host_list(item_value))
+    return hosts
+
+
+def _parse_direct_host(value: str) -> list[str]:
+    """Parse a host option value using the same quoting and escape rules."""
+
+    hosts: list[str] = []
+    for key, item_value in _parse_conninfo(f"host={value}"):
+        if key != "host":
+            raise ValueError("invalid direct libpq host option")
+        hosts.extend(_parse_host_list(item_value))
+    return hosts
+
+
+def _db_connection_spec(arg: str) -> str:
+    name, has_value, value = arg.partition("=")
+    normalized = name.strip().lower()
+    if has_value and normalized in {"-d", "--dbname", "-u", "--uri"}:
+        return value
+    if not arg.startswith("--") and len(arg) > 2 and arg[:2].lower() in {"-d", "-u"}:
+        return arg[2:]
+    return arg
+
+
 def _db_host_issue(args: list[str]) -> str | None:
     """資料庫客戶端只能連本機（localhost 或 unix socket），不能當連外跳板。"""
 
     message = "command collector 的資料庫客戶端只允許連本機"
     hosts: list[str] = []
     expect_host = False
-    for arg in args:
-        if expect_host:
-            hosts.append(arg)
-            expect_host = False
-            continue
-        name, has_value, value = arg.partition("=")
-        if name in _DB_HOST_FLAGS:
-            if has_value:
-                hosts.append(value)
-            else:
-                expect_host = True
-            continue
-        if arg.startswith("-h") and not arg.startswith("--") and len(arg) > 2:
-            hosts.append(arg[2:])
-            continue
-        if arg.startswith("--cluster"):
-            # redis-cli --cluster <子命令> host:port 會連到指定節點
-            return message
-        if "://" in arg:
-            try:
-                parsed = urlparse(arg)
-                hosts.append(parsed.hostname or "")
-                # libpq 的 URI 可以在查詢字串另外指定主機（?host=、?hostaddr=，
-                # 可用逗號列多台），會補上或蓋過網址裡的主機
-                for key, values in parse_qs(
-                    parsed.query, keep_blank_values=True
-                ).items():
-                    if key.lower() in {"host", "hostaddr"}:
-                        for value in values:
-                            hosts.extend(value.split(","))
-            except ValueError:
+    try:
+        for arg in args:
+            if expect_host:
+                hosts.extend(_parse_direct_host(arg))
+                expect_host = False
+                continue
+            name, has_value, value = arg.partition("=")
+            normalized_name = name.strip().lower()
+            if (
+                normalized_name in _DB_INDIRECT_HOST_FLAGS
+                or arg.strip().lower() in _DB_INDIRECT_HOST_FLAGS
+            ):
                 return message
-            continue
-        hosts.extend(_DB_CONNINFO_HOST.findall(arg))
+            if normalized_name in _DB_HOST_FLAGS:
+                if has_value:
+                    hosts.extend(_parse_direct_host(value))
+                else:
+                    expect_host = True
+                continue
+            if arg.startswith("-h") and not arg.startswith("--") and len(arg) > 2:
+                hosts.extend(_parse_direct_host(arg[2:]))
+                continue
+            if arg.strip().lower().startswith("--cluster"):
+                # redis-cli --cluster <子命令> host:port 會連到指定節點
+                return message
+            candidate = _db_connection_spec(arg)
+            if _looks_like_conninfo(candidate) or _URI_START.match(candidate):
+                hosts.extend(_parse_libpq_hostspec(candidate))
+    except ValueError:
+        return message
+    if expect_host:
+        return message
     if any(
-        host and not host.startswith("/") and not _is_local_probe_host(host)
-        for host in hosts
+        not host.startswith("/") and not _is_local_probe_host(host) for host in hosts
     ):
         return message
     return None
