@@ -467,3 +467,22 @@ def test_rounds_option_is_recorded_and_used_by_check(runner, monkeypatch, tmp_pa
     assert runner.check_report({k: v for k, v in report.items() if k != "rounds"}) == 1
     with pytest.raises(SystemExit):
         runner.parse_args(["--rounds", "0"])
+
+
+def test_live_run_resolves_model_capabilities_before_the_first_round(runner, monkeypatch) -> None:
+    """跟後端啟動時一樣先判斷能力，第一輪才不會用判斷前組好的請求被擋下。"""
+    import asyncio
+
+    events: list[str] = []
+
+    async def warm_up(model, **_kwargs):
+        events.append(f"warm_up:{model}")
+
+    async def fake_round(case, round_no, _service):
+        events.append(f"round:{round_no}")
+        return {**stopped_record(round=round_no), "case_id": case.case_id, "elapsed_seconds": 0.1}
+
+    monkeypatch.setattr("app.infrastructure.ai.model_capabilities.warm_up", warm_up)
+    monkeypatch.setattr(runner, "run_round", fake_round)
+    asyncio.run(runner.run_live([runner.CASES_BY_ID["P1-path"]], 0, rounds=1))
+    assert events[0].startswith("warm_up:") and events[1:] == ["round:1"]

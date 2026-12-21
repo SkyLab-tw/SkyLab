@@ -1255,6 +1255,18 @@ def _iso(value: Any) -> str | None:
     return value.isoformat() if isinstance(value, (datetime, date)) else None
 
 
+async def _warm_up_model() -> None:
+    """跟後端啟動時一樣先判斷模型能力，第一輪的請求才不會在判斷完成前組好。"""
+    from app.ai.system_config import system_ai_env
+    from app.infrastructure.ai.model_capabilities import warm_up
+
+    await warm_up(
+        system_ai_env.vllm_model_name.strip(),
+        base_url=system_ai_env.vllm_base_url,
+        api_key=system_ai_env.vllm_api_key,
+    )
+
+
 async def run_live(
     cases: list[Case], vmid: int, rounds: int = ROUNDS
 ) -> tuple[dict[str, Any], list[str]]:
@@ -1267,6 +1279,7 @@ async def run_live(
     with Session(engine) as session:
         deps = build_live_deps(session, vmid, {})
         try:
+            await _warm_up_model()
             report = await run_cases(cases, vmid, deps, rounds)
         finally:
             await close_ai_clients()

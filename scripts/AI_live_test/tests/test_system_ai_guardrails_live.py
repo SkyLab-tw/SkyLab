@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -747,3 +748,40 @@ def test_reasoning_check_follows_the_model_route(runner, reasoning_expected, tex
     assert result_status == status, checks
     (check,) = [item for item in checks if item["name"] == "reasoning_not_exposed"]
     assert check["passed"] is (status == "pass")
+
+
+def test_live_run_warms_up_then_uses_each_feature_route(runner, monkeypatch):
+    """實打前先判斷模型能力；每個功能各用一個帶路由的 client，檢查器照 adherence_check。"""
+    events: list[Any] = []
+    values = {"VLLM_BASE_URL": "http://gateway/v1", "VLLM_API_KEY": "k", "VLLM_MODEL_NAME": "BIRC-LLM"}
+    monkeypatch.setattr(runner, "_runtime_value", lambda name: values[name])
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"data": []}))
+    monkeypatch.setattr(
+        runner.httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: real_async_client(*args, transport=transport, **kwargs),
+    )
+
+    async def warm_up(model, **_kwargs):
+        events.append(("warm_up", model))
+
+    async def fake_case(client, case, *, model):
+        assert model == "BIRC-LLM"
+        events.append(("case", case.service, client))
+        return {**asdict(case), "status": "pass", "checks": [], "layers": None}
+
+    monkeypatch.setattr(runner.model_capabilities, "warm_up", warm_up)
+    monkeypatch.setattr(runner, "_run_case", fake_case)
+    asyncio.run(runner.run_live())
+
+    assert events[0] == ("warm_up", "BIRC-LLM")
+    clients = {service: client for _kind, service, client in events[1:]}
+    assert len(set(map(id, clients.values()))) == len(clients)
+    thinking = runner.model_capabilities.get("BIRC-LLM")
+    profile = runner.VLLMRequestProfile
+    pve = clients["pve_log"]._route(profile.CONFIGURED_TEXT, thinking)
+    assert (pve.thinking, pve.reasoning_reserve_tokens) == ("low", 4096)
+    checker = clients["pve_log"]._route(profile.ADHERENCE_CHECK, thinking)
+    expected = runner.system_ai_config.adherence_check.for_route("thinking")
+    assert checker.reasoning_reserve_tokens == expected.reasoning_reserve_tokens == 4096

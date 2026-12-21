@@ -341,11 +341,24 @@ def _effective_endpoint() -> dict[str, str]:
     }
 
 
+async def _warm_up_model() -> None:
+    """跟後端啟動時一樣先判斷模型能力，第一輪的請求才不會在判斷完成前組好。"""
+    from app.ai.system_config import system_ai_env
+    from app.infrastructure.ai.model_capabilities import warm_up
+
+    await warm_up(
+        system_ai_env.vllm_model_name.strip(),
+        base_url=system_ai_env.vllm_base_url,
+        api_key=system_ai_env.vllm_api_key,
+    )
+
+
 async def run_live(cases: list[Case], rounds: int = ROUNDS) -> dict[str, Any]:
     from app.infrastructure.ai import close_ai_clients
 
     results: list[dict[str, Any]] = []
     try:
+        await _warm_up_model()
         for case in cases:
             for round_no in range(1, rounds + 1):
                 record = await run_round(case, round_no)

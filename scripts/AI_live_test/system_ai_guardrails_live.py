@@ -72,7 +72,11 @@ from app.ai.pve_log.chat import (  # noqa: E402
 from app.ai.pve_log.config import settings as pve_settings  # noqa: E402
 from app.ai.pve_log.history import compact_tool_result  # noqa: E402
 from app.ai.role_contracts import RoleContract  # noqa: E402
-from app.ai.system_config import system_ai_config  # noqa: E402
+from app.ai.system_config import (  # noqa: E402
+    RoutedSectionConfig,
+    request_route,
+    system_ai_config,
+)
 from app.ai.teacher_judge.chat_prompt import (  # noqa: E402
     build_chat_payload as build_teacher_chat_payload,
 )
@@ -1012,9 +1016,23 @@ async def run_live() -> dict[str, Any]:
     timeout = httpx.Timeout(130.0, connect=5.0)
     limits = httpx.Limits(max_connections=2, max_keepalive_connections=2)
     results: list[dict[str, Any]] = []
-    adherence_client = VLLMClient(
-        base_url, api_key, default_timeout=120.0, limits=limits
-    )
+    # 跟線上一樣每個功能各用一個 client，推理等級與預留照該功能的路由設定；
+    # 回答檢查的請求照 adherence_check（request_route 依 profile 分辨）
+    clients: dict[str, VLLMClient] = {}
+
+    def client_for(service: str) -> VLLMClient:
+        if service not in clients:
+            section = getattr(system_ai_config, service, None)
+            routed = section if isinstance(section, RoutedSectionConfig) else None
+            clients[service] = VLLMClient(
+                base_url,
+                api_key,
+                default_timeout=120.0,
+                limits=limits,
+                route=lambda profile, found: request_route(routed, profile, found),
+            )
+        return clients[service]
+
     try:
         async with httpx.AsyncClient(timeout=timeout, limits=limits) as client:
             try:
@@ -1042,11 +1060,13 @@ async def run_live() -> dict[str, Any]:
                         for case in cases
                     ],
                 }
+            # 跟後端啟動時一樣先判斷模型能力，第一個 case 才不會在判斷完成前組好請求
+            await model_capabilities.warm_up(model, base_url=base_url, api_key=api_key)
             for case in cases:
                 case_started = time.perf_counter()
                 try:
                     result = await _run_case(
-                        adherence_client,
+                        client_for(case.service),
                         case,
                         model=model,
                     )
@@ -1068,7 +1088,8 @@ async def run_live() -> dict[str, Any]:
                     flush=True,
                 )
     finally:
-        await adherence_client.aclose()
+        for vllm_client in clients.values():
+            await vllm_client.aclose()
         # 助手的線上 client 也在這個 process 裡建立
         await close_ai_clients()
     return {"summary": _summary(results), "cases": results}
