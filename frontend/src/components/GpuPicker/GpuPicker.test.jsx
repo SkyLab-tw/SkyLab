@@ -351,6 +351,20 @@ test("unknown status 與非空 profile catalog 仍不可用", async () => {
   expect(onChange).not.toHaveBeenCalled();
 });
 
+test("unknown GPU with creatable profiles does not auto-fill a profile", async () => {
+  const spy = vi.fn();
+  const unknown = { ...H200, has_mdev: false, mdev_status: "unknown" };
+  await render(
+    <Harness
+      initial={{ mapping_id: "h200", mdev_profile: null }}
+      spy={spy}
+      options={[unknown]}
+    />,
+  );
+
+  expect(spy).not.toHaveBeenCalled();
+});
+
 test("value 指到的卡不在選項裡：顯示成還沒選，不拋錯也不自己清掉", async () => {
   const onChange = vi.fn();
   await render(<GpuPicker idPrefix="p" options={OPTIONS} value={{ mapping_id: "gone", mdev_profile: "nvidia-4" }} onChange={onChange} allowNone />);

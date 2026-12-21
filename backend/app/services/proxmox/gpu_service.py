@@ -978,8 +978,10 @@ def _node_option_for_reservation(option: GPUSummary, node: str) -> GPUSummary | 
         profile = profiles.get(item.mdev_type)
         if profile is not None and profile.vram_mb > 0:
             item.allocated_vram_mb = profile.vram_mb
+        if status == "mdev" and not item.mdev_type:
+            used_vram_known = False
         if status == "mdev" and item.status == "running":
-            if not item.mdev_type or item.allocated_vram_mb <= 0:
+            if item.allocated_vram_mb <= 0:
                 used_vram_known = False
             used_vram += item.allocated_vram_mb
         elif status == "passthrough":
@@ -1023,45 +1025,24 @@ def _apply_profile_reservations_multi_node(
 ) -> GPUSummary:
     """Calculate each node independently, then expose the best usable node."""
     nodes = sorted({part.strip() for part in option.node.split(",") if part.strip()})
-    initial: list[GPUSummary] = []
     adjusted: list[GPUSummary] = []
     for node in nodes:
         node_option = _node_option_for_reservation(option, node)
         if node_option is None:
             node_option = _without_gpu_availability(option.model_copy(update={"node": node}))
             node_option = node_option.model_copy(update={"used_vram_known": False})
-        initial.append(node_option)
         (changed,) = apply_profile_reservations(
             [node_option], reservations, connection_ids=connection_ids
         )
         adjusted.append(changed)
 
-    taken = sum(
-        max(0, changed.used_count - before.used_count)
-        for before, changed in zip(initial, adjusted, strict=True)
-    )
-    capacity = option.capacity_count or option.device_count
-    profiles = []
-    for profile in option.profiles:
-        creatable = any(
-            any(
-                changed_profile.mdev_type == profile.mdev_type
-                and changed_profile.creatable
-                for changed_profile in changed.profiles
-            )
-            for changed in adjusted
-        )
-        profiles.append(profile.model_copy(update={"creatable": creatable}))
-    return option.model_copy(
-        update={
-            "used_count": min(capacity, option.used_count + taken),
-            "available_count": max((item.available_count for item in adjusted), default=0),
-            "total_vram_mb": sum(item.total_vram_mb for item in initial),
-            "used_vram_mb": sum(item.used_vram_mb for item in adjusted),
-            "used_vram_known": all(item.used_vram_known for item in adjusted),
-            "profiles": profiles,
-        }
-    )
+    best = adjusted[0] if adjusted else _without_gpu_availability(option)
+    for candidate in adjusted[1:]:
+        if candidate.available_count > best.available_count:
+            best = candidate
+    if hasattr(best, "node_free"):
+        return best.model_copy(update={"node_free": best.available_count})
+    return best
 
 
 def apply_profile_reservations(

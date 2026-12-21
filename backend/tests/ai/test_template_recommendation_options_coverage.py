@@ -311,7 +311,9 @@ def test_resolve_recommend_gpu_options_branches(
     monkeypatch.setattr(
         options_service,
         "gpu_assignment_service",
-        SimpleNamespace(apply_change_reservations=lambda _session, options: options),
+        SimpleNamespace(
+            apply_change_reservations=lambda _session, options, **_kwargs: options
+        ),
     )
     assert options_service.resolve_recommend_gpu_options(
         _request(), session, requires_gpu=True

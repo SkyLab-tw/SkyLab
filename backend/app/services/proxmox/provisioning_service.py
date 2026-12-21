@@ -260,10 +260,10 @@ def _build_gpu_hostpci(
             gpu_detail = gpu_service.get_gpu_mapping(mapping_id, node=node)
         mdev_status = mdev_status_of(gpu_detail)
         is_mdev = mdev_status == "mdev"
-        profile_aware = (
-            node is not None
-            and hasattr(gpu_detail, "mdev_status")
-            and mdev_status == "mdev"
+        has_status = hasattr(gpu_detail, "mdev_status")
+        profile_aware = node is not None and (
+            (has_status and mdev_status == "mdev")
+            or (not has_status and bool(getattr(gpu_detail, "has_mdev", False)))
         )
         if mdev_status == "unknown":
             raise ProxmoxError(
@@ -280,7 +280,7 @@ def _build_gpu_hostpci(
             )
         if profile_aware:
             reserved = 0
-        elif node is not None and hasattr(gpu_detail, "mdev_status"):
+        elif node is not None:
             reserved = gpu_assignment_service.reserved_total(
                 mapping_id,
                 node=node,

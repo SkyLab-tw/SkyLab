@@ -182,7 +182,7 @@ def _no_gpu_reservation_db_lookup(
     from app.services.proxmox import gpu_assignment_service
 
     monkeypatch.setattr(
-        gpu_assignment_service, "reserved_total", lambda _mapping_id: 0
+        gpu_assignment_service, "reserved_total", lambda _mapping_id, **_kwargs: 0
     )
 
 

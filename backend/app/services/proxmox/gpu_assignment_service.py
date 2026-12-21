@@ -947,18 +947,18 @@ def get_gpu_free_slots_by_node(
     reserved: Counter[ReservationKey] = Counter()
     for key, count in reservations or []:
         reserved[_coerce_reservation_key(key)] += count
-    usage = gpu_service._build_usage_map()
     result: dict[str, int] = {}
     for mapping in gpu_service.list_gpu_mappings():
         nodes = sorted({item.node for item in mapping.maps if item.node})
         for node in nodes:
+            scan = gpu_service.usage_scan(node)
             free = _profile_free_slots(
                 mapping.id,
                 node=node,
                 vmid=-1,
                 nodes=[node],
-                unreadable=frozenset(),
-                scan=gpu_service.UsageScan(usage=usage),
+                unreadable=scan.unreadable_nodes,
+                scan=scan,
                 unbuilt_requests=[],
                 reserved=dict(reserved),
                 mdev_profile=None,

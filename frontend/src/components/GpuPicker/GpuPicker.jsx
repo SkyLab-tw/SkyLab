@@ -74,7 +74,7 @@ export default function GpuPicker({ options, value, onChange, allowNone, disable
   /* 換到 vGPU 卡、規格還是空的：把最小的可建規格寫回。依賴只有這兩個字串，
      父層寫回 value 之後 fillMapping 變成 null 就停；父層沒寫回、或每次渲染都給新的 onChange
      也不會再觸發 */
-  const fillMapping = selected && smallest && !mdevProfile ? selected.mapping_id : null;
+  const fillMapping = selected && cardSelectable && !isGpuUnavailable(selected) && smallest && !mdevProfile ? selected.mapping_id : null;
   const fillProfile = fillMapping ? smallest.mdev_type : null;
   const writeProfile = useEffectEvent((mapping_id, mdev_profile) => onChange({ mapping_id, mdev_profile }));
   useEffect(() => {

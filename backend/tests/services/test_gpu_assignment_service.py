@@ -1187,6 +1187,31 @@ def test_free_slots_by_node_raw_mdev_usage_fails_closed(
     assert _free(session) == {"pve-a": 0, "pve-b": 32}
 
 
+def test_shared_free_slots_honor_unreadable_nodes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_mixed_profiles(monkeypatch)
+    detail_a = gpu_service.get_gpu_mapping("gpu0", node="pve-a")
+    detail_b = gpu_service.get_gpu_mapping("gpu0", node="pve-b")
+    combined = detail_a.model_copy(
+        update={"maps": [*detail_a.maps, *detail_b.maps]}
+    )
+    monkeypatch.setattr(gpu_service, "list_gpu_mappings", lambda: [combined])
+    monkeypatch.setattr(gpu_service, "_build_usage_map", lambda: {"gpu0": []})
+    monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
+    monkeypatch.setattr(gpu_service, "get_connection_id_for_node", lambda _node: 1)
+
+    def scan(node: str) -> gpu_service.UsageScan:
+        return gpu_service.UsageScan(
+            usage={"gpu0": []},
+            unreadable_nodes=frozenset({"pve-a"} if node == "pve-a" else set()),
+        )
+
+    monkeypatch.setattr(gpu_service, "usage_scan", scan)
+
+    assert gas.get_gpu_free_slots_by_node() == {"pve-a": 0, "pve-b": 32}
+
+
 def test_free_slots_running_big_profiles_leave_small_profile_capacity(
     monkeypatch: pytest.MonkeyPatch, session: Session
 ) -> None:

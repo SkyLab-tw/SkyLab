@@ -419,13 +419,19 @@ def test_gpu_options_with_and_without_reservation_window(
 ) -> None:
     service = MagicMock()
     service.list_gpu_options.return_value = ["gpu-a"]
-    service.apply_reservation_window.return_value = ["gpu-a-windowed"]
     monkeypatch.setattr(gpu_route, "gpu_service", service)
-    # 顯卡調整預留的扣除另有測試（test_gpu_change_reservations），這裡原樣回傳
+    calls = []
+
+    def apply_change_reservations(_session, options, **kwargs):
+        calls.append(kwargs)
+        if kwargs.get("start_at") is not None:
+            return ["gpu-a-combined"]
+        return options
+
     monkeypatch.setattr(
         gpu_route,
         "gpu_assignment_service",
-        SimpleNamespace(apply_change_reservations=lambda _session, options: options),
+        SimpleNamespace(apply_change_reservations=apply_change_reservations),
     )
     session = MagicMock()
 
@@ -436,13 +442,15 @@ def test_gpu_options_with_and_without_reservation_window(
 
     assert gpu_route.list_gpu_options(
         current_user=_USER, session=session, start_at=_NOW, end_at=_NOW, node=None
-    ) == ["gpu-a-windowed"]
-    service.apply_reservation_window.assert_called_once_with(
-        session, ["gpu-a"], start_at=_NOW, end_at=_NOW
-    )
+    ) == ["gpu-a-combined"]
+    assert calls[-1] == {
+        "start_at": _NOW,
+        "end_at": _NOW,
+        "open_ended": False,
+    }
+    service.apply_reservation_window.assert_not_called()
 
     # 無期限的申請只有開始時間：照樣要扣之後的預約
-    service.apply_reservation_window.reset_mock()
     assert gpu_route.list_gpu_options(
         current_user=_USER,
         session=session,
@@ -450,10 +458,13 @@ def test_gpu_options_with_and_without_reservation_window(
         end_at=None,
         node=None,
         open_ended=True,
-    ) == ["gpu-a-windowed"]
-    service.apply_reservation_window.assert_called_once_with(
-        session, ["gpu-a"], start_at=_NOW, end_at=None
-    )
+    ) == ["gpu-a-combined"]
+    assert calls[-1] == {
+        "start_at": _NOW,
+        "end_at": None,
+        "open_ended": True,
+    }
+    service.apply_reservation_window.assert_not_called()
 
 
 # ─── lxc ─────────────────────────────────────────────────────────────────────

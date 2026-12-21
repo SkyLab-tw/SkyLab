@@ -376,6 +376,13 @@ def test_pending_gpu_reservations_use_profile_vram(monkeypatch) -> None:
             ]
         },
     )
+    monkeypatch.setattr(
+        gpu_service,
+        "usage_scan",
+        lambda _node: gpu_service.UsageScan(
+            usage=gpu_service._build_usage_map()
+        ),
+    )
     monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
     monkeypatch.setattr(gpu_service, "get_connection_id_for_node", lambda _node: 1)
     capacity = _capacity("pve-a", gpus=32)
