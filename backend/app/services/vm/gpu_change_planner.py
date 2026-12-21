@@ -453,6 +453,16 @@ def _is_template(
     )
 
 
+def _require_machine_adjustable(
+    session: Session, *, vmid: int, resource_info: Mapping[str, Any]
+) -> None:
+    """Apply the machine-level GPU policy shared by reads and writes."""
+    _require_qemu(resource_info)
+    access.ensure_not_in_recycle_bin(session=session, vmid=vmid)
+    if _is_template(session, vmid=vmid, resource_info=resource_info):
+        raise BadRequestError(t("gpu_change.template_not_allowed"))
+
+
 def _require_valid_format(requested: Sequence[GpuSpec]) -> None:
     # mapping id 與 mdev 會被組進 hostpci 的值、mapping id 還會當成 URL 路徑片段
     for spec in requested:
@@ -534,10 +544,7 @@ def validate_gpu_change(
     ``allow_no_change``：只跳過「和目前一樣」那一項，其餘照查。只有開始套用時
     傳 True：上一次可能已經套用、只是讀回失敗，重試要交給 runner 直接成功。
     """
-    _require_qemu(resource_info)
-    access.ensure_not_in_recycle_bin(session=session, vmid=vmid)
-    if _is_template(session, vmid=vmid, resource_info=resource_info):
-        raise BadRequestError(t("gpu_change.template_not_allowed"))
+    _require_machine_adjustable(session, vmid=vmid, resource_info=resource_info)
     _require_valid_format(requested)
     node = str(resource_info["node"])
     _require_mappings_exist(node, requested)
@@ -606,31 +613,76 @@ def gpu_options(
     vmid: int,
     resource_info: dict[str, Any],
     mode: Literal["replace", "add"],
+    enforce_single: bool = False,
 ) -> VmGpuOptionsPublic:
     """這台機器可以選的顯卡，來源是 ``list_gpu_options(node)``（已限同連線）。
 
     ``replace``：只要這一張；``add``：目前掛的（照原規格）再加這一張。每張卡各挑
-    一次節點，同一次呼叫內空位、規格與搬移阻礙都只查一次。
+    一次節點，同一次呼叫內空位、規格與搬移阻礙都只查一次。``enforce_single``
+    與送單的非管理員單卡規則一致；被擋下的項目保留阻擋原因，不回傳可選項目。
     """
-    _require_qemu(resource_info)
+    _require_machine_adjustable(session, vmid=vmid, resource_info=resource_info)
     node = str(resource_info["node"])
     lookups = _Lookups(session=session, vmid=vmid, node=node)
+    current = lookups.attached()
     base = (
-        [GpuSpec(gpu.mapping_id, gpu.mdev_profile) for gpu in lookups.attached()]
+        [GpuSpec(gpu.mapping_id, gpu.mdev_profile) for gpu in current]
         if mode == "add"
         else []
     )
     data = [
-        _option(lookups, option, base) for option in gpu_service.list_gpu_options(node)
+        _option(
+            lookups,
+            option,
+            base,
+            current=current,
+            enforce_single=enforce_single,
+        )
+        for option in gpu_service.list_gpu_options(node)
     ]
     return VmGpuOptionsPublic(data=data, current_node=node)
 
 
 def _option(
-    lookups: _Lookups, option: GPUSummary, base: Sequence[GpuSpec]
+    lookups: _Lookups,
+    option: GPUSummary,
+    base: Sequence[GpuSpec],
+    *,
+    current: Sequence[VmGpu],
+    enforce_single: bool,
 ) -> VmGpuOption:
-    resolution = _resolve(lookups, [*base, GpuSpec(option.mapping_id)])
-    chosen = resolution.node
+    requested = [*base, GpuSpec(option.mapping_id)]
+    policy_reason: str | None = None
+    if enforce_single:
+        try:
+            _require_single(requested, current)
+        except BadRequestError as exc:
+            policy_reason = exc.message
+    if policy_reason is None and gpu_assignment_service.same_gpus(current, requested):
+        # validate_gpu_change rejects this before doing any capacity planning.
+        policy_reason = t("gpu_change.no_change")
+
+    # A per-request policy rejection must not be hidden by a capacity result;
+    # it is the same rule the write validation applies before planning.
+    resolution = (
+        None if policy_reason is not None else _resolve(lookups, requested)
+    )
+    if resolution is not None and resolution.node is not None:
+        # The write path fills an unspecified vGPU profile before its final
+        # no-change check. Do the same here instead of advertising a no-op.
+        try:
+            filled = _fill_profiles(lookups, requested, resolution.node)
+        except BadRequestError as exc:
+            policy_reason = exc.message
+        else:
+            if gpu_assignment_service.same_gpus(current, filled):
+                policy_reason = t("gpu_change.no_change")
+
+    chosen = (
+        resolution.node
+        if resolution is not None and policy_reason is None
+        else None
+    )
     creatable = lookups.creatable(option.mapping_id, chosen) if chosen else None
     profiles = [
         profile.model_copy(
@@ -643,10 +695,24 @@ def _option(
     return VmGpuOption(
         **option.model_dump(exclude={"profiles"}),
         profiles=profiles,
-        selectable=chosen is not None,
-        blocked_reason=resolution.reason,
-        needs_move=resolution.needs_move,
-        target_node=chosen if resolution.needs_move else None,
+        selectable=policy_reason is None and chosen is not None,
+        blocked_reason=(
+            policy_reason
+            if policy_reason is not None
+            else resolution.reason if resolution is not None else None
+        ),
+        needs_move=(
+            resolution.needs_move
+            if resolution is not None and policy_reason is None
+            else False
+        ),
+        target_node=(
+            chosen
+            if resolution is not None
+            and resolution.needs_move
+            and policy_reason is None
+            else None
+        ),
         node_free=lookups.free_slots(option.mapping_id).get(chosen, 0) if chosen else 0,
     )
 

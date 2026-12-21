@@ -23,14 +23,19 @@ from app.api.deps.database import get_db
 from app.api.deps.proxmox import check_resource_ownership, get_resource_info
 from app.api.routes import resource_settings
 from app.core.i18n import t
-from app.exceptions import AppError
+from app.exceptions import AppError, BadRequestError
 from app.models import (
     Resource,
     SpecChangeRequest,
+    SpecChangeType,
     TeachingClass,
     TeachingClassStatus,
     User,
 )
+from app.schemas import GpuSelection, SpecChangeRequestCreate
+from app.schemas.gpu import GPUProfileOption, GPUSummary
+from app.services.proxmox import gpu_service
+from app.services.vm import spec_change_service as svc
 from tests.services.test_spec_change_gpu import (
     VMID,
     Env,
@@ -207,6 +212,123 @@ def test_class_member_gets_fixed_spec_gpu_card_but_not_options_or_writes(env: En
     assert [item["mapping_id"] for item in response.json()["data"]] == ["gpu0"]
     assert member.get(f"{BASE}/gpu-options").status_code == 403
     assert member.put(f"{BASE}/gpus", json={"gpus": []}).status_code == 403
+
+
+def test_fixed_spec_gpu_options_reject_like_write(env: Env) -> None:
+    resource = env.session.get(Resource, VMID)
+    resource.allocation_scope = "teaching_class"
+    env.session.add(resource)
+    env.session.commit()
+
+    options = _client(env, env.admin).get(f"{BASE}/gpu-options")
+    direct_write = _client(env, env.admin).put(f"{BASE}/gpus", json={"gpus": []})
+
+    assert options.status_code == direct_write.status_code == 400
+    assert options.json()["detail"] == direct_write.json()["detail"] == t(
+        "spec_change.class_machine_spec_fixed"
+    )
+
+
+def test_non_admin_gpu_options_mark_single_gpu_rule_unselectable(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        gpu_service,
+        "list_gpu_options",
+        lambda _node=None: [
+            GPUSummary(
+                mapping_id="gpu1",
+                has_mdev=True,
+                profiles=[GPUProfileOption(mdev_type="nvidia-4")],
+            )
+        ],
+    )
+
+    response = _client(env, env.owner).get(f"{BASE}/gpu-options", params={"mode": "add"})
+
+    assert response.status_code == 200, response.text
+    (option,) = response.json()["data"]
+    assert option["selectable"] is False
+    assert option["blocked_reason"] == t("gpu_change.single_gpu_only")
+
+    # The same requested two-card change is rejected by the write service for
+    # this non-admin owner; the read model must not offer it as selectable.
+    with pytest.raises(BadRequestError) as excinfo:
+        svc.create(
+            session=env.session,
+            request_in=SpecChangeRequestCreate(
+                vmid=VMID,
+                change_type=SpecChangeType.gpu,
+                reason="Need two GPU cards for a course",
+                requested_gpus=[
+                    GpuSelection(mapping_id="gpu0"),
+                    GpuSelection(mapping_id="gpu1", mdev_profile="nvidia-4"),
+                ],
+            ),
+            user=env.owner,
+        )
+    assert excinfo.value.message == t("gpu_change.single_gpu_only")
+
+
+def test_replace_option_matching_current_gpu_is_not_selectable(env: Env) -> None:
+    response = _client(env, env.owner).get(f"{BASE}/gpu-options")
+
+    assert response.status_code == 200, response.text
+    (option,) = response.json()["data"]
+    assert option["selectable"] is False
+    assert option["blocked_reason"] == t("gpu_change.no_change")
+
+    with pytest.raises(BadRequestError) as excinfo:
+        svc.create(
+            session=env.session,
+            request_in=SpecChangeRequestCreate(
+                vmid=VMID,
+                change_type=SpecChangeType.gpu,
+                reason="Keep the currently attached GPU",
+                requested_gpus=[GpuSelection(mapping_id="gpu0")],
+            ),
+            user=env.owner,
+        )
+    assert excinfo.value.message == t("gpu_change.no_change")
+
+
+def test_option_filling_to_current_profile_is_not_selectable(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.world.gpus.attached = [gpu(0, "gpu0", "nvidia-4")]
+    env.world.gpus.free = {"gpu0": {"pve-a": 1}}
+    env.world.gpus.profiles = {("gpu0", "pve-a"): ["nvidia-4"]}
+    monkeypatch.setattr(
+        gpu_service,
+        "list_gpu_options",
+        lambda _node=None: [
+            GPUSummary(
+                mapping_id="gpu0",
+                has_mdev=True,
+                profiles=[GPUProfileOption(mdev_type="nvidia-4")],
+            )
+        ],
+    )
+
+    response = _client(env, env.owner).get(f"{BASE}/gpu-options")
+
+    assert response.status_code == 200, response.text
+    (option,) = response.json()["data"]
+    assert option["selectable"] is False
+    assert option["blocked_reason"] == t("gpu_change.no_change")
+
+    with pytest.raises(BadRequestError) as excinfo:
+        svc.create(
+            session=env.session,
+            request_in=SpecChangeRequestCreate(
+                vmid=VMID,
+                change_type=SpecChangeType.gpu,
+                reason="Keep the current GPU profile",
+                requested_gpus=[GpuSelection(mapping_id="gpu0")],
+            ),
+            user=env.owner,
+        )
+    assert excinfo.value.message == t("gpu_change.no_change")
 
 
 def test_gpu_routes_hide_trashed_machine_from_admin(env: Env) -> None:

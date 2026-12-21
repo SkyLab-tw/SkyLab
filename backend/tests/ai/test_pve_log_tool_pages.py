@@ -96,6 +96,37 @@ def _storage_context(nodes: int, storages: int) -> collector.PveToolContext:
     )
 
 
+def _fresh_storage_context(rows: list[dict[str, Any]]) -> collector.PveToolContext:
+    """Build a fresh collection whose node and storage order is the input order."""
+    node_names = list(dict.fromkeys(row["node"] for row in rows))
+
+    class Nodes:
+        def get(self) -> list[dict[str, str]]:
+            return [{"node": name} for name in node_names]
+
+        def __call__(self, node: str) -> Any:
+            items = [row for row in rows if row["node"] == node]
+            return SimpleNamespace(
+                storage=SimpleNamespace(get=lambda: items)
+            )
+
+    return collector.PveToolContext(proxmox=SimpleNamespace(nodes=Nodes()))
+
+
+def _storage_row(node: str, storage: str) -> dict[str, Any]:
+    return {
+        "node": node,
+        "storage": storage,
+        "type": "nfs",
+        "content": "images",
+        "avail": 1,
+        "used": 1,
+        "total": 2,
+        "active": 1,
+        "shared": 1,
+    }
+
+
 @pytest.fixture(autouse=True)
 def _fast_collector(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(collector.settings, "collector_retry_attempts", 1)
@@ -211,8 +242,20 @@ def test_statistics_only_request_returns_no_rows() -> None:
     assert result["rows"] == []
     assert result["returned"] == 0
     assert result["total"] == 40
-    assert result["next_offset"] == 0
+    assert result["next_offset"] is None
     assert sum(result["by_status"].values()) == 40
+
+
+def test_zero_row_table_page_does_not_offer_a_repeated_offset() -> None:
+    result = table_page(
+        [{"id": 1}, {"id": 2}],
+        ("id",),
+        {"limit": 0, "offset": 1},
+        statistics={"by_status": {"running": 2}},
+    )
+
+    assert result["rows"] == []
+    assert result["next_offset"] is None
 
 
 def test_small_cluster_fits_one_page_with_the_useful_columns() -> None:
@@ -457,6 +500,38 @@ def test_storage_pages_continue_with_offset_and_can_be_ranked() -> None:
     assert _records(fullest)[0]["node"] == "pve-node40"
     assert _records(fullest)[0]["storage"] == "store-4"
     assert fullest["next_offset"] == 1
+
+
+def test_storage_pages_are_stable_across_fresh_reordered_collections() -> None:
+    rows = [
+        _storage_row("node-b", "store-b"),
+        _storage_row("node-b", "store-a"),
+        _storage_row("node-a", "store-z"),
+        _storage_row("node-a", "store-y"),
+    ]
+    orders = [rows, list(reversed(rows)), [rows[2], rows[0], rows[3], rows[1]]]
+    seen: list[tuple[str, str]] = []
+    offset: int | None = 0
+    page_number = 0
+
+    while offset is not None:
+        # Every page is a new request/collection. All usage values tie, so the
+        # stable (node, storage) pre-order is the only deterministic tie-breaker.
+        context = _fresh_storage_context(orders[page_number % len(orders)])
+        page = context.execute(
+            "get_storage", {"sort_by": "used_pct", "limit": 1, "offset": offset}
+        )
+        seen.extend((item["node"], item["storage"]) for item in _records(page))
+        offset = page["next_offset"]
+        page_number += 1
+
+    assert seen == [
+        ("node-a", "store-y"),
+        ("node-a", "store-z"),
+        ("node-b", "store-a"),
+        ("node-b", "store-b"),
+    ]
+    assert len(seen) == len(set(seen)) == 4
 
 
 def test_storage_node_filter_and_unknown_node() -> None:

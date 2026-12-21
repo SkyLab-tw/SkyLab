@@ -658,6 +658,9 @@ def _get_publishable_vm_ip(vmid: int, session: object = None) -> str | None:
 # 回來，否則規則看不到也刪不掉。
 _CC_PROTOCOL = r"[a-z0-9-]{1,16}"
 _CC_MAX_PORT = 65535
+_CC_BLOCK_EXTRA_COMMENT = re.compile(
+    rf"{re.escape(_BLOCK_EXTRA_PREFIX)}[0-9a-f]{{8}}"
+)
 _CC_CONNECTION = re.compile(
     r"(?P<source>[0-9]{1,9}|gateway)->(?P<target>[0-9]{1,9}|gateway)"
     rf":(?:(?P<port>[0-9]{{1,5}})/)?(?P<protocol>{_CC_PROTOCOL})"
@@ -739,13 +742,43 @@ def _parse_topology_comment(comment: str) -> dict | None:
     )
 
 
+def is_reserved_comment(comment: str | None) -> bool:
+    """Whether an existing comment uses the reserved prefix at position zero.
+
+    Do not strip here: leading whitespace is not a platform marker and must
+    remain an ordinary, manageable rule. New comments are checked separately
+    by ``ensure_comment_not_reserved``.
+    """
+    return bool(comment and comment.startswith(_CC_PREFIX))
+
+
+def is_recognized_managed_comment(comment: str | None) -> bool:
+    """Recognize rules that a platform-owned management path can handle.
+
+    The topology parser is intentionally strict so malformed legacy values
+    cannot become invalid ``PortSpec`` objects. Platform-owned marker families
+    are included separately because their sync paths can still remove or
+    update them even when the topology parser does not recognize their payload.
+    Other reserved-prefix comments are malformed/legacy and need an audited
+    administrator recovery path instead of an indefinite managed lock.
+    """
+    if not is_reserved_comment(comment):
+        return False
+    assert comment is not None
+    if _parse_topology_comment(comment) is not None:
+        return True
+    if comment in {_GATEWAY_FULL_ACCESS_COMMENT, _PLATFORM_SSH_COMMENT}:
+        return True
+    return _CC_BLOCK_EXTRA_COMMENT.fullmatch(comment) is not None
+
+
 def ensure_comment_not_reserved(comment: str | None) -> None:
     """使用者自己寫的規則備註不可用平台保留的開頭。
 
-    SkyLab: 開頭的規則一律當成平台管理的規則：規則 API 不給改也不給刪，只能從
-    連線介面動。使用者自己寫出這種備註的話，那條規則之後就改不了也刪不掉（格式不是
-    平台寫的那種時，連線介面也認不得它）。先去掉前後空白再比，免得備註存進 PVE 再讀
-    回來時少了開頭的空白，變成保留的開頭。
+    新規則不能自己帶這個保留開頭：平台會以它識別受管規則，使用者自行建立
+    不可由連線介面認得的格式會永遠鎖住。既有格式不認得的 reserved comment
+    只能由管理員經稽核 recovery 處理。先去掉前後空白再比，免得備註存進 PVE
+    再讀回來時少了開頭的空白，變成保留的開頭。
     """
     if comment is not None and comment.strip().startswith(_CC_PREFIX):
         raise BadRequestError(t("firewall.commentPrefixReserved"))

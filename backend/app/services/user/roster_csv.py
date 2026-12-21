@@ -103,24 +103,29 @@ def parse_roster_csv(raw: bytes, *, student_email_domain: str | None) -> list[st
     emails = []
     bare_ids = []
     first_value = True
-    for row in csv.reader(io.StringIO(content)):
-        if not row:
-            continue
-        value = row[0].strip().lstrip("﻿").strip()
-        if not value:
-            continue
-        # 標題列＝第一個有內容的列，不是檔案的第 0 列：開頭多了空白列時
-        # 標題照樣要跳過，否則「email」會被當成一位學生
-        if first_value:
-            first_value = False
-            if value.lower() in _HEADER_VALUES:
+    try:
+        for row in csv.reader(io.StringIO(content)):
+            if not row:
                 continue
-        if "@" in value:
-            emails.append(value)
-        elif student_email_domain:
-            emails.append(f"{value}@{student_email_domain}")
-        else:
-            bare_ids.append(value)
+            value = row[0].strip().lstrip("﻿").strip()
+            if not value:
+                continue
+            # 標題列＝第一個有內容的列，不是檔案的第 0 列：開頭多了空白列時
+            # 標題照樣要跳過，否則「email」會被當成一位學生
+            if first_value:
+                first_value = False
+                if value.lower() in _HEADER_VALUES:
+                    continue
+            if "@" in value:
+                emails.append(value)
+            elif student_email_domain:
+                emails.append(f"{value}@{student_email_domain}")
+            else:
+                bare_ids.append(value)
+    except csv.Error as exc:
+        # csv.reader is lazy: oversized fields and other CSV errors surface
+        # during iteration, not when the reader is constructed.
+        raise BadRequestError(t("teachingClasses.csvDecodeFailed")) from exc
     # 沒設定網域就不猜：整份退回，讓老師改填完整信箱或請管理員設定網域
     if bare_ids:
         raise BadRequestError(

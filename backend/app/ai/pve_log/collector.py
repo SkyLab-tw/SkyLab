@@ -498,6 +498,10 @@ class PveToolContext:
         result: list[StorageInfo] = []
         for node_name in requested_nodes:
             result.extend(self._storages_by_node.get(node_name, []))
+        # PVE does not guarantee collection order. Keep a stable unique
+        # pre-order so offset paging and requested-sort ties do not depend on
+        # a fresh collection's node/storage order.
+        result.sort(key=lambda item: (item.node, item.storage))
         return result
 
     def _load_resources(self) -> list[ResourceSummary]:

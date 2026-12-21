@@ -10,7 +10,12 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.routes import firewall as fw
-from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
+from app.exceptions import (
+    BadRequestError,
+    NotFoundError,
+    PermissionDeniedError,
+    ProxmoxError,
+)
 from app.schemas.firewall import (
     ConnectionCreate,
     ConnectionDelete,
@@ -31,6 +36,10 @@ RESOURCE = {"node": "pve1", "type": "qemu"}
 
 def _user() -> Any:
     return SimpleNamespace(id=uuid.uuid4())
+
+
+def _admin() -> Any:
+    return SimpleNamespace(id=uuid.uuid4(), role="admin")
 
 
 def _raiser(exc: Exception):
@@ -273,6 +282,100 @@ def test_delete_rule_proxmox_error(
             resource_info=RESOURCE,
         )
     assert info.value.status_code == 500
+
+
+def test_managed_rule_classification_distinguishes_malformed_reserved_comments() -> None:
+    assert fw._is_managed_rule({"comment": "SkyLab:1->2:22/tcp"})
+    assert fw._is_managed_rule({"comment": "SkyLab:gateway:full-access"})
+    assert fw._is_managed_rule({"comment": "SkyLab:platform:ssh"})
+    assert fw._is_managed_rule({"comment": "SkyLab:block-extra:1234abcd"})
+    assert not fw._is_managed_rule({"comment": "SkyLab:block-extra:not-a-hash"})
+    assert not fw._is_managed_rule({"comment": "SkyLab:class-net:malformed"})
+    assert not fw._is_managed_rule({"comment": "SkyLab:not-a-known-shape"})
+    assert not fw._is_managed_rule({"comment": "SkyLab:1->2:22/TCP"})
+    # Reserved-prefix recovery is deliberately limited to position zero.
+    assert not fw._is_managed_rule({"comment": "  SkyLab:not-a-known-shape"})
+
+
+def test_admin_can_recover_malformed_reserved_rule_with_audit(
+    monkeypatch: pytest.MonkeyPatch, audits: list, access: list
+) -> None:
+    _rules(monkeypatch, [{"pos": 1, "comment": "SkyLab:not-a-known-shape"}])
+    updated: list[tuple[int, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        fw.firewall_service,
+        "update_rule",
+        lambda _node, _vmid, _rtype, pos, rule: updated.append((pos, rule)),
+    )
+
+    result = fw.update_rule(
+        vmid=100,
+        pos=1,
+        rule=FirewallRuleUpdate(comment="legacy note"),
+        session=SESSION,
+        current_user=_admin(),
+        resource_info=RESOURCE,
+    )
+
+    assert result.message
+    assert updated == [(1, {"comment": "legacy note"})]
+    assert audits[0]["action"] == fw.AuditAction.firewall_rule_update
+    assert "malformed" in audits[0]["details"].lower()
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "SkyLab:not-a-known-shape",
+        "SkyLab:1->2:22/TCP",
+        "SkyLab:block-extra:not-a-hash",
+    ],
+)
+def test_admin_can_delete_malformed_reserved_rule_with_audit(
+    monkeypatch: pytest.MonkeyPatch, audits: list, access: list, comment: str
+) -> None:
+    _rules(monkeypatch, [{"pos": 1, "comment": comment}])
+    deleted: list[int] = []
+    monkeypatch.setattr(
+        fw.firewall_service,
+        "delete_rule_by_pos",
+        lambda _node, _vmid, _rtype, pos: deleted.append(pos),
+    )
+
+    result = fw.delete_rule(
+        vmid=100,
+        pos=1,
+        session=SESSION,
+        current_user=_admin(),
+        resource_info=RESOURCE,
+    )
+
+    assert result.message
+    assert deleted == [1]
+    assert audits[0]["action"] == fw.AuditAction.firewall_rule_delete
+    assert "malformed" in audits[0]["details"].lower()
+
+
+def test_non_admin_cannot_recover_malformed_reserved_rule(
+    monkeypatch: pytest.MonkeyPatch, access: list
+) -> None:
+    _rules(monkeypatch, [{"pos": 1, "comment": "SkyLab:not-a-known-shape"}])
+    deleted: list[int] = []
+    monkeypatch.setattr(
+        fw.firewall_service,
+        "delete_rule_by_pos",
+        lambda _node, _vmid, _rtype, pos: deleted.append(pos),
+    )
+
+    with pytest.raises(PermissionDeniedError):
+        fw.delete_rule(
+            vmid=100,
+            pos=1,
+            session=SESSION,
+            current_user=_user(),
+            resource_info=RESOURCE,
+        )
+    assert deleted == []
 
 
 # ─── 迷你拓撲與對外服務 ────────────────────────────────────────────────────────

@@ -472,6 +472,15 @@ def is_fixed_spec_resource(*, session: Session, vmid: int) -> bool:
     return _fixed_spec_message(session=session, vmid=vmid) is not None
 
 
+def _require_gpu_adjustable_resource(*, session: Session, vmid: int) -> Resource:
+    """Shared GPU write/read policy for fixed-spec and unregistered machines."""
+    _reject_fixed_spec_resource(session=session, vmid=vmid)
+    resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
+    if resource is None:
+        raise BadRequestError(t("gpu_change.not_registered"))
+    return resource
+
+
 # 到期日最多一次延到一年後，超過的交給管理員直接改
 EXPIRY_MAX_EXTENSION_DAYS = 366
 
@@ -561,7 +570,10 @@ def create(
     resource_info = _check_ownership_and_get_info(
         session=session, user=user, vmid=vmid
     )
-    _reject_fixed_spec_resource(session=session, vmid=vmid)
+    if request_in.change_type == SpecChangeType.gpu:
+        _require_gpu_adjustable_resource(session=session, vmid=vmid)
+    else:
+        _reject_fixed_spec_resource(session=session, vmid=vmid)
 
     # 同一台機器同時只能有一張處理中的申請：磁碟增量以建立時的快照計算，
     # 兩張都核准會疊加（A 100→200 套用後，B 100→150 再 +50 變 250）。
@@ -2290,11 +2302,17 @@ def get_gpu_options(
     vmid: int,
     resource_info: dict[str, Any],
     mode: Literal["replace", "add"],
+    user: Any | None = None,
 ) -> VmGpuOptionsPublic:
     """這台機器可以選的顯卡；``add``＝目前掛的再加一張。"""
     ensure_not_in_recycle_bin(session=session, vmid=vmid)
+    _require_gpu_adjustable_resource(session=session, vmid=vmid)
     return gpu_change_planner.gpu_options(
-        session, vmid=vmid, resource_info=resource_info, mode=mode
+        session,
+        vmid=vmid,
+        resource_info=resource_info,
+        mode=mode,
+        enforce_single=user is not None and not is_admin(user),
     )
 
 
@@ -2337,11 +2355,7 @@ def set_gpus_direct(
     try:
         pending_capacity.lock_allocation(session)
         ensure_not_in_recycle_bin(session=session, vmid=vmid)
-        resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
-        if resource is None:
-            # 申請連不到機器（resource_vmid 為 None）就套用不了
-            raise BadRequestError(t("gpu_change.not_registered"))
-        _reject_fixed_spec_resource(session=session, vmid=vmid)
+        resource = _require_gpu_adjustable_resource(session=session, vmid=vmid)
         existing = spec_request_repo.get_open_spec_change_request_by_vmid(
             session=session, vmid=vmid
         )

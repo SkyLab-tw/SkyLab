@@ -135,7 +135,9 @@ def table_page(
     end = start + len(rows)
     page.update(
         returned=len(rows),
-        next_offset=end if end < total else None,
+        # A statistics-only/empty page has no continuation to fetch. In
+        # particular, limit=0 must not return the same offset forever.
+        next_offset=end if rows and end < total else None,
         rows=rows,
     )
     return page

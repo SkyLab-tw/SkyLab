@@ -114,7 +114,11 @@ def get_gpu_options(
 ) -> VmGpuOptionsPublic:
     require_resource_management(session=session, user=current_user, vmid=vmid)
     return spec_change_service.get_gpu_options(
-        session=session, vmid=vmid, resource_info=resource_info, mode=mode
+        session=session,
+        vmid=vmid,
+        resource_info=resource_info,
+        mode=mode,
+        user=current_user,
     )
 
 
