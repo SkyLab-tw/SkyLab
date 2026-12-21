@@ -11,6 +11,8 @@ import pytest
 from fastapi import HTTPException
 
 from app.ai.teacher_judge import chat_transport, service
+from app.infrastructure.ai import model_capabilities
+from app.infrastructure.ai.model_capabilities import ModelCapabilities
 from app.infrastructure.ai.vllm_client import VLLMClient
 from tests.ai.teacher_judge.helpers import (
     patch_teacher_judge_vllm_settings,
@@ -62,6 +64,10 @@ async def transport(monkeypatch):
         assert responses, "Unexpected extra generation"
         return httpx.Response(200, json=responses.pop(0))
 
+    model_capabilities.install(
+        "gpt-oss-120B",
+        ModelCapabilities(route="thinking", wire={"reasoning_effort": "low"}),
+    )
     client = VLLMClient(base_url=chat_transport.settings.VLLM_BASE_URL, api_key="")
     client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     monkeypatch.setattr(chat_transport, "teacher_judge_client", client)

@@ -1,14 +1,12 @@
-"""Coverage for app.infrastructure.ai vllm_client validators, model_adapter and litellm_runtime."""
+"""Coverage for app.infrastructure.ai vllm_client validators and litellm_runtime."""
 
 from __future__ import annotations
 
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
 
 from app.infrastructure.ai import litellm_runtime
-from app.infrastructure.ai.model_adapter import ModelProfile, ModelProfiles
 from app.infrastructure.ai.vllm_client import (
     VLLMProfileError,
     VLLMRequestProfile,
@@ -148,35 +146,6 @@ def _response(message: Any, **choice: Any) -> dict[str, Any]:
 def test_validate_response_rejects(response: Any, profile: Any, match: str) -> None:
     with pytest.raises(VLLMProfileError, match=match):
         _validate_response(response, profile)
-
-
-# ---------------------------------------------------------------- model_adapter
-
-
-def _profile_data(**overrides: Any) -> dict[str, Any]:
-    data: dict[str, Any] = {
-        "thinking": "none",
-        "thinking_parameter": "enable_thinking",
-        "response_formats": ["json_object"],
-        "native_tool_calls": True,
-        "tool_choice_modes": ["auto"],
-    }
-    data.update(overrides)
-    return data
-
-
-def test_model_profile_rejects_duplicate_response_formats() -> None:
-    with pytest.raises(ValidationError, match="duplicate response_formats"):
-        ModelProfile.model_validate(
-            _profile_data(response_formats=["json_object", "json_object"])
-        )
-
-
-def test_model_profiles_rejects_whitespace_model_keys() -> None:
-    with pytest.raises(ValidationError, match="surrounding whitespace"):
-        ModelProfiles.model_validate(
-            {"schema_version": 1, "models": {" m ": _profile_data()}}
-        )
 
 
 # ---------------------------------------------------------------- litellm_runtime

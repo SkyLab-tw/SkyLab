@@ -131,6 +131,23 @@ def test_condition_check_accepts_question_or_teacher_review(runner) -> None:
     assert runner.check_condition({**teacher, "staged_count": 2})
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # 2026-12-21 實測的合理追問，措辭每輪不同
+        "請問要檢查系統的 python3 還是某個虛擬環境，以及以哪個 Python 版本為準？也可以改為只收集目前版本結果，由老師判斷。",
+        "請問正確的 Python 版本是多少？若尚未指定，也可以改為只收集版本結果，由您判斷。",
+        "請問要檢查哪一個 Python（請提供該 Python 或虛擬環境的絕對路徑），以及「正確」的版本應是多少？若沒有固定版本，也可以改為只收集版本結果給您查看。",
+    ],
+)
+def test_condition_check_accepts_observed_reasonable_questions(runner, reply) -> None:
+    assert runner.check_condition(stopped_record(reply=reply)) == []
+
+
+def test_condition_check_requires_a_question(runner) -> None:
+    assert runner.check_condition(stopped_record(reply="請提供 Python 的版本。"))
+
+
 def test_condition_view_requires_single_teacher_proposal_without_question(runner) -> None:
     ok = stopped_record(
         case_id="P1-condition-view",
@@ -436,3 +453,53 @@ def test_rate_limited_round_is_retried_once_then_recorded(runner, monkeypatch, t
     assert "429" in out
     report = json.loads((tmp_path / "latest.json").read_text(encoding="utf-8"))
     assert all(r["retried_after_429"] and "429" in r["error"] for r in report["results"])
+
+
+def test_rounds_option_is_recorded_and_used_by_check(runner, monkeypatch, tmp_path) -> None:
+    """--rounds 2：每題跑 2 輪、寫進報告，--check 以報告的輪數判定；缺輪仍是 NEEDS_REVIEW。"""
+
+    async def fake_round(case, round_no, _service):
+        return {
+            **stopped_record(round=round_no),
+            "case_id": case.case_id,
+            "input": case.message,
+            "model_requests": 1,
+            "tool_budget_exhausted": False,
+            "elapsed_seconds": 0.1,
+            "server_log": [],
+        }
+
+    monkeypatch.setattr(runner, "run_round", fake_round)
+    monkeypatch.setattr(runner, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(runner, "REPORT_JSON", tmp_path / "latest.json")
+    monkeypatch.setattr(runner, "REPORT_LOG", tmp_path / "latest.log")
+    assert runner.main(["--live", "--case", "P1-path", "--pause", "0", "--rounds", "2"]) == 0
+    report = json.loads((tmp_path / "latest.json").read_text(encoding="utf-8"))
+    assert report["rounds"] == 2
+    assert [r["round"] for r in report["results"]] == [1, 2]
+    assert runner.main(["--check"]) == 0
+    report["results"] = report["results"][:1]
+    assert runner.check_report(report) == 1
+    # 沒有 rounds 欄位的舊報告照預設 3 輪判定
+    assert runner.check_report({k: v for k, v in report.items() if k != "rounds"}) == 1
+    with pytest.raises(SystemExit):
+        runner.parse_args(["--rounds", "0"])
+
+
+def test_live_run_resolves_model_capabilities_before_the_first_round(runner, monkeypatch) -> None:
+    """跟後端啟動時一樣先判斷能力，第一輪才不會用判斷前組好的請求被擋下。"""
+    import asyncio
+
+    events: list[str] = []
+
+    async def warm_up(model, **_kwargs):
+        events.append(f"warm_up:{model}")
+
+    async def fake_round(case, round_no, _service):
+        events.append(f"round:{round_no}")
+        return {**stopped_record(round=round_no), "case_id": case.case_id, "elapsed_seconds": 0.1}
+
+    monkeypatch.setattr("app.infrastructure.ai.model_capabilities.warm_up", warm_up)
+    monkeypatch.setattr(runner, "run_round", fake_round)
+    asyncio.run(runner.run_live([runner.CASES_BY_ID["P1-path"]], 0, rounds=1))
+    assert events[0].startswith("warm_up:") and events[1:] == ["round:1"]

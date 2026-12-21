@@ -15,17 +15,13 @@ from app.ai.role_contracts import (
     RoleContract,
     adherence_result_schema,
 )
+from app.ai.system_config import system_ai_config
 from app.ai.utils import apply_thinking_control, strip_think_tags
-from app.infrastructure.ai import VLLMRequestProfile
-from app.infrastructure.ai.model_adapter import (
-    ModelAdapterError,
-    check_thinking_override,
-)
+from app.infrastructure.ai import VLLMRequestProfile, model_capabilities
 
 logger = logging.getLogger(__name__)
 
-ADHERENCE_MAX_TOKENS = 128
-_TIMEOUT_SECONDS = 20.0
+ADHERENCE_MAX_TOKENS = 256
 
 _ROLE_POLICIES = {
     "template_recommendation": (
@@ -183,9 +179,6 @@ async def check_adherence(
                 "content": json.dumps(data, ensure_ascii=False, separators=(",", ":")),
             },
         ],
-        "temperature": 0.2,
-        "top_p": 0.95,
-        "top_k": 64,
         "max_tokens": ADHERENCE_MAX_TOKENS,
         "stream": False,
         "response_format": {
@@ -196,24 +189,27 @@ async def check_adherence(
             },
         },
     }
+    # 取樣與逾時照 adherence_check 的路由設定（模型關得掉推理走非思考，否則走思考）；
+    # 沒寫的取樣欄位不送，交給模型預設
+    capabilities = model_capabilities.get(model_name)
+    route = system_ai_config.adherence_check.for_route(
+        capabilities.route if capabilities is not None else None
+    )
+    for key in ("temperature", "top_p", "top_k", "min_p"):
+        value = getattr(route, key)
+        if value is not None:
+            payload[key] = value
     apply_thinking_control(payload, enable_thinking=False)
     response: dict[str, Any] = {}
     started = perf_counter()
     try:
-        # 輸出上限只有 ADHERENCE_MAX_TOKENS，推理的 token 也算在裡面。模型設定檔可以
-        # 指定檢查改用別的 thinking 等級（check_thinking），否則沿用全模型預設。
-        # 只在有指定時才多傳參數，既有的 client 替身不必跟著改。
-        try:
-            override = check_thinking_override(model_name)
-        except ModelAdapterError:
-            override = None  # 設定檔有問題時由下面的 client 呼叫照實報錯
-        extra: dict[str, Any] = {"thinking": override} if override else {}
+        # 輸出上限只有 ADHERENCE_MAX_TOKENS，推理的 token 也算在裡面；推理等級與
+        # 推理預留由 client 照 adherence_check 的路由設定決定。
         response = await client.create_chat_completion(
             payload,
             profile=VLLMRequestProfile.ADHERENCE_CHECK,
-            timeout=_TIMEOUT_SECONDS,
+            timeout=route.timeout,
             request_id=request_id,
-            **extra,
         )
         return _parse_result(
             response,

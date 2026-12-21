@@ -1,4 +1,5 @@
 {
+  "route_mode": "auto",
   "template_recommendation": {
     "backend_node_gpu_map": {},
     "vllm": {
@@ -13,6 +14,14 @@
       "chat_max_tokens": 2048,
       "presence_penalty": 0.0,
       "repetition_penalty": 1.0
+    },
+    "vllm_thinking": {
+      "thinking": "low",
+      "temperature": 1.0,
+      "chat_temperature": 1.0,
+      "top_p": 1.0,
+      "top_k": -1,
+      "reasoning_reserve_tokens": 8192
     }
   },
   "pve_log": {
@@ -28,6 +37,14 @@
       "chat_max_tokens": 4096,
       "presence_penalty": 0.0,
       "repetition_penalty": 1.0
+    },
+    "vllm_thinking": {
+      "thinking": "low",
+      "temperature": 1.0,
+      "chat_temperature": 1.0,
+      "top_p": 1.0,
+      "top_k": -1,
+      "reasoning_reserve_tokens": 8192
     }
   },
   "teacher_judge": {
@@ -44,7 +61,33 @@
       "chat_max_tokens": 4096,
       "chat_max_tool_rounds": 6,
       "presence_penalty": 0.0,
-      "repetition_penalty": 1.0
+      "repetition_penalty": 1.0,
+      "max_request_tokens": 20000
+    },
+    "vllm_thinking": {
+      "thinking": "low",
+      "temperature": 0.82,
+      "chat_temperature": 0.82,
+      "top_p": 1.0,
+      "top_k": -1,
+      "reasoning_reserve_tokens": 8192
+    }
+  },
+  "adherence_check": {
+    "non_thinking": {
+      "thinking": "none",
+      "temperature": 0.2,
+      "top_p": 0.95,
+      "top_k": 64,
+      "timeout": 20
+    },
+    "thinking": {
+      "thinking": "low",
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "min_p": 0.005,
+      "timeout": 60,
+      "reasoning_reserve_tokens": 8192
     }
   },
   "assistant": {

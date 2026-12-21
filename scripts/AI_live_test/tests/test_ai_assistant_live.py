@@ -59,7 +59,7 @@ def _record(**overrides: Any) -> dict[str, Any]:
     ("overrides", "expected_note"),
     [
         ({}, None),
-        ({"elapsed_seconds": 10.5}, "超過 10s"),
+        ({"elapsed_seconds": 30.5}, "超過 30s"),
         ({"pages": [_page("/firewall")]}, "指向目前頁"),
         ({"pages": [_page("/firewall/?tab=rules")]}, "指向目前頁"),
         # 帶開啟方式的按鈕在目前頁也會做事，線上照樣附上
@@ -251,3 +251,50 @@ def test_log_lists_the_reply_buttons_and_tool_calls(runner) -> None:
     assert "pages=['/my-resources']" in log
     assert "-> show_pages(" in log
     assert "自動判定：符合" in log
+
+
+def test_rounds_option_is_recorded_and_used_by_check(runner, monkeypatch, tmp_path) -> None:
+    """--rounds 2：每個 case 跑 2 輪、寫進報告，--check 以報告的輪數判定。"""
+    case = runner.CASES_BY_ID["same-page-howto"]
+    assert runner.evaluate_rounds(case, [_record(round=1), _record(round=2)], 2)[0] == "PASS"
+    assert runner.evaluate_rounds(case, [_record(round=1)], 2)[0] == "NEEDS_REVIEW"
+
+    async def fake_round(case, round_no):
+        return _record(case_id=case.case_id, round=round_no)
+
+    async def no_clients():
+        return None
+
+    monkeypatch.setattr(runner, "run_round", fake_round)
+    monkeypatch.setattr("app.infrastructure.ai.close_ai_clients", no_clients)
+    monkeypatch.setattr(runner, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(runner, "REPORT_JSON", tmp_path / "latest.json")
+    monkeypatch.setattr(runner, "REPORT_LOG", tmp_path / "latest.log")
+    assert runner.main(["--live", "--case", "same-page-howto", "--rounds", "2"]) == 0
+    report = json.loads((tmp_path / "latest.json").read_text(encoding="utf-8"))
+    assert report["rounds"] == 2
+    assert [r["round"] for r in report["results"]] == [1, 2]
+    assert runner.main(["--check"]) == 0
+    with pytest.raises(SystemExit):
+        runner.parse_args(["--rounds", "0"])
+
+
+def test_live_run_resolves_model_capabilities_before_the_first_round(runner, monkeypatch) -> None:
+    """跟後端啟動時一樣先判斷能力，第一輪才不會用判斷前組好的請求被擋下。"""
+    events: list[str] = []
+
+    async def warm_up(model, **_kwargs):
+        events.append(f"warm_up:{model}")
+
+    async def fake_round(case, round_no):
+        events.append(f"round:{round_no}")
+        return _record(case_id=case.case_id, round=round_no)
+
+    async def no_clients():
+        return None
+
+    monkeypatch.setattr("app.infrastructure.ai.model_capabilities.warm_up", warm_up)
+    monkeypatch.setattr(runner, "run_round", fake_round)
+    monkeypatch.setattr("app.infrastructure.ai.close_ai_clients", no_clients)
+    asyncio.run(runner.run_live([runner.CASES_BY_ID["same-page-howto"]], rounds=1))
+    assert events[0].startswith("warm_up:") and events[1:] == ["round:1"]

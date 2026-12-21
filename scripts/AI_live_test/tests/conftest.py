@@ -23,3 +23,25 @@ def pytest_pyfunc_call(pyfuncitem):
     }
     asyncio.run(pyfuncitem.obj(**kwargs))
     return True
+
+
+@pytest.fixture(autouse=True)
+def _offline_model_capabilities(tmp_path, monkeypatch):
+    """腳本載入 backend 後，模型能力判斷不連真的閘道、不讀寫本機生成檔。
+
+    需要判斷結果的測試用 ``model_capabilities.install`` 自己指定。
+    """
+    module = sys.modules.get("app.infrastructure.ai.model_capabilities")
+    if module is None:
+        yield
+        return
+    import httpx
+
+    def refuse(request):
+        raise httpx.ConnectError("model capabilities are offline in tests", request=request)
+
+    monkeypatch.setattr(module, "_default_transport", httpx.MockTransport(refuse))
+    monkeypatch.setattr(module, "CAPABILITIES_FILE", tmp_path / "model-capabilities.json")
+    module.reset()
+    yield
+    module.reset()

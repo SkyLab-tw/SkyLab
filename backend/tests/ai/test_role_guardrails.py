@@ -210,9 +210,11 @@ async def test_free_text_allow_uses_closed_schema_without_tools() -> None:
     assert result.response_model == "guard-model"
     payload = client.payloads[0]
     assert "tools" not in payload
+    # 模型能力未判斷時用非思考路由的取樣
     assert payload["temperature"] == 0.2
     assert payload["top_p"] == 0.95
     assert payload["top_k"] == 64
+    assert "min_p" not in payload
     assert payload["response_format"]["type"] == "json_schema"
     assert payload["response_format"]["json_schema"]["schema"] == (
         adherence_result_schema()

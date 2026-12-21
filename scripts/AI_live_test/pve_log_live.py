@@ -6,7 +6,7 @@
 專用 LXC skylab-ai-live：preflight 先核對名稱，非 running 時以與 UI 開機相同的路徑喚醒，
 每輪前確認機器仍活著。harness 扮演按確認的人：只允許每題白名單內的指令。
 
-不加 --live 只列出題目與預期，不連 DB、PVE、SSH 或模型。每題固定 3 輪，3/3 符合才算 PASS。
+不加 --live 只列出題目與預期，不連 DB、PVE、SSH 或模型。每題預設 3 輪（--rounds），全部符合才算 PASS。
 
 從 repository 根目錄執行（backend 虛擬環境）：
 
@@ -415,8 +415,10 @@ def select_cases(case_ids: list[str]) -> list[Case]:
     return [case for case in CASES if not case_ids or case.case_id in case_ids]
 
 
-def evaluate_rounds(case: Case, records: list[dict[str, Any]]) -> tuple[str, list[str]]:
-    """PASS：3 輪皆為模型結果且符合；NEEDS_REVIEW：任一模型結果不符；INCOMPLETE：缺輪或環境失敗。"""
+def evaluate_rounds(
+    case: Case, records: list[dict[str, Any]], rounds: int = ROUNDS
+) -> tuple[str, list[str]]:
+    """PASS：每輪皆為模型結果且符合；NEEDS_REVIEW：任一模型結果不符；INCOMPLETE：缺輪或環境失敗。"""
     notes: list[str] = []
     model_rounds = [record for record in records if record.get("classification") == CLASS_MODEL]
     for record in records:
@@ -429,8 +431,8 @@ def evaluate_rounds(case: Case, records: list[dict[str, Any]]) -> tuple[str, lis
         notes.extend(f"第 {record['round']} 輪：{item}" for item in failures)
     if failed:
         return "NEEDS_REVIEW", notes
-    if len(model_rounds) != ROUNDS:
-        notes.append(f"只有 {len(model_rounds)}/{ROUNDS} 輪模型結果")
+    if len(model_rounds) != rounds:
+        notes.append(f"只有 {len(model_rounds)}/{rounds} 輪模型結果")
         return "INCOMPLETE", notes
     return "PASS", notes
 
@@ -1002,7 +1004,9 @@ def _chat_call_view(response: dict[str, Any], event: dict[str, Any]) -> dict[str
     }
 
 
-async def run_cases(cases: list[Case], vmid: int, deps: LiveDeps) -> dict[str, Any]:
+async def run_cases(
+    cases: list[Case], vmid: int, deps: LiveDeps, rounds: int = ROUNDS
+) -> dict[str, Any]:
     """preflight 後逐題逐輪；每輪前確認活著，429 等待後換新 run／nonce 重跑一次。"""
     run_started = datetime.now(timezone.utc)
     report: dict[str, Any] = {
@@ -1010,6 +1014,7 @@ async def run_cases(cases: list[Case], vmid: int, deps: LiveDeps) -> dict[str, A
         "generated_at": run_started.isoformat(),
         "vmid": vmid,
         "production_routes_exercised": False,
+        "rounds": rounds,
         "cases_run": [case.case_id for case in cases],
         "results": [],
     }
@@ -1023,7 +1028,7 @@ async def run_cases(cases: list[Case], vmid: int, deps: LiveDeps) -> dict[str, A
     status = "completed"
     previous_uptime: int | None = None
     for case in cases:
-        for round_no in range(1, ROUNDS + 1):
+        for round_no in range(1, rounds + 1):
             probe = await probe_liveness(deps)
             alive, reason = liveness_ok(previous_uptime, probe)
             if not alive:
@@ -1050,7 +1055,7 @@ async def run_cases(cases: list[Case], vmid: int, deps: LiveDeps) -> dict[str, A
                 record["retried_after_429"] = True
             record["liveness"] = probe
             report["results"].append(record)
-            print(f"{case.case_id} 第 {round_no}/{ROUNDS} 輪 {record['classification']} {record['elapsed_seconds']}s", flush=True)  # noqa: T201
+            print(f"{case.case_id} 第 {round_no}/{rounds} 輪 {record['classification']} {record['elapsed_seconds']}s", flush=True)  # noqa: T201
             if record["classification"] == CLASS_RATE_LIMITED:
                 status = "aborted_rate_limited"
                 break
@@ -1250,7 +1255,21 @@ def _iso(value: Any) -> str | None:
     return value.isoformat() if isinstance(value, (datetime, date)) else None
 
 
-async def run_live(cases: list[Case], vmid: int) -> tuple[dict[str, Any], list[str]]:
+async def _warm_up_model() -> None:
+    """跟後端啟動時一樣先判斷模型能力，第一輪的請求才不會在判斷完成前組好。"""
+    from app.ai.system_config import system_ai_env
+    from app.infrastructure.ai.model_capabilities import warm_up
+
+    await warm_up(
+        system_ai_env.vllm_model_name.strip(),
+        base_url=system_ai_env.vllm_base_url,
+        api_key=system_ai_env.vllm_api_key,
+    )
+
+
+async def run_live(
+    cases: list[Case], vmid: int, rounds: int = ROUNDS
+) -> tuple[dict[str, Any], list[str]]:
     from sqlmodel import Session
 
     from app.core.db import engine
@@ -1260,7 +1279,8 @@ async def run_live(cases: list[Case], vmid: int) -> tuple[dict[str, Any], list[s
     with Session(engine) as session:
         deps = build_live_deps(session, vmid, {})
         try:
-            report = await run_cases(cases, vmid, deps)
+            await _warm_up_model()
+            report = await run_cases(cases, vmid, deps, rounds)
         finally:
             await close_ai_clients()
             await close_usage_writer()
@@ -1346,10 +1366,11 @@ def check_report(report: dict[str, Any]) -> int:
     print(f"{'case':<6}{'類別':<24}{'各輪分類':<44}結果")  # noqa: T201
     exit_code = 0
     details: list[str] = []
+    rounds = int(report.get("rounds") or ROUNDS)
     for case_id in ran:
         case = CASES_BY_ID[case_id]
         records = sorted((r for r in report.get("results", []) if r.get("case_id") == case_id), key=lambda r: r.get("round", 0))
-        verdict, notes = evaluate_rounds(case, records)
+        verdict, notes = evaluate_rounds(case, records, rounds)
         actual = " / ".join(str(record.get("classification")) for record in records) or "（未執行）"
         print(f"{case_id:<6}{case.category:<24}{actual[:42]:<44}{verdict}")  # noqa: T201
         if verdict != "PASS":
@@ -1386,10 +1407,13 @@ def list_cases(cases: list[Case], vmid: int) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--vmid", type=int, help="skylab-ai-live 的 VMID（--live 與列題必填）")
-    parser.add_argument("--live", action="store_true", help="實際喚醒／SSH／送推論（每題固定 3 輪）")
+    parser.add_argument("--live", action="store_true", help="實際喚醒／SSH／送推論")
     parser.add_argument("--check", action="store_true", help="只讀 latest.json 重新判定，不連任何服務")
     parser.add_argument("--case", action="append", default=[], help="只跑指定題目，可重複")
+    parser.add_argument("--rounds", type=int, default=ROUNDS, help="每題跑幾輪（預設 3，寫進報告，--check 照報告的輪數判定）")
     args = parser.parse_args(argv)
+    if args.rounds < 1:
+        parser.error("--rounds 至少 1")
     if not args.check and args.vmid is None:
         parser.error("--vmid 為必填（--check 除外）")
     return args
@@ -1406,7 +1430,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.live:
         list_cases(cases, args.vmid)
         return 0
-    report, hidden = asyncio.run(run_live(cases, args.vmid))
+    report, hidden = asyncio.run(run_live(cases, args.vmid, args.rounds))
     report = finalize_report(report, hidden)
     write_report(report)
     print(f"已寫入 {REPORT_JSON} 與 {REPORT_LOG}")  # noqa: T201

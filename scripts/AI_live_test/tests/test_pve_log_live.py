@@ -643,3 +643,34 @@ def test_check_report_exit_codes(runner, capsys):
     assert runner.check_report({**report, "audit": {"ok": False, "problems": ["x"]}}) == 1
     assert runner.check_report({**report, "preflight": {"status": "preflight_failed"}}) == 1
     assert "PASS" in capsys.readouterr().out
+
+
+def test_rounds_option_is_recorded_and_used_by_check(runner):
+    """--rounds 2：每題跑 2 輪、寫進報告，--check 以報告的輪數判定；缺輪仍是 INCOMPLETE。"""
+    q1 = runner.CASES_BY_ID["Q1"]
+    script = [plain_reply("pve-a running 512 MB"), plain_reply("pve-a running 512 MB")]
+    fake = Fake(runner, chat_script=script)
+    report = run(runner.run_cases([q1], VMID, fake.deps(), rounds=2))
+    assert report["rounds"] == 2
+    assert [record["round"] for record in report["results"]] == [1, 2]
+    assert {record["classification"] for record in report["results"]} == {"model"}
+    rounds = [{**CASE_RECORDS["Q1"][0](), "round": n} for n in (1, 2)]
+    assert runner.evaluate_rounds(q1, rounds, 2)[0] == "PASS"
+    assert runner.evaluate_rounds(q1, rounds[:1], 2)[0] == "INCOMPLETE"
+    checked = {
+        "status": "completed",
+        "preflight": {"status": "ok"},
+        "rounds": 2,
+        "cases_run": ["Q1"],
+        "results": rounds,
+        "audit": {"ok": True},
+        "leak_check": {"ok": True},
+    }
+    assert runner.check_report(checked) == 0
+    assert runner.check_report({**checked, "results": rounds[:1]}) == 1
+    # 沒有 rounds 欄位的舊報告照預設 3 輪判定
+    assert runner.check_report({k: v for k, v in checked.items() if k != "rounds"}) == 1
+    args = runner.parse_args(["--vmid", str(VMID), "--rounds", "2"])
+    assert args.rounds == 2
+    with pytest.raises(SystemExit):
+        runner.parse_args(["--check", "--rounds", "0"])

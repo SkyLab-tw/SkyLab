@@ -3,7 +3,7 @@
 
 直接呼叫 service 層（chat_with_rubric / analyze_attachments_itemwise），使用根目錄
 .env 的 VLLM_BASE_URL／VLLM_API_KEY／VLLM_MODEL_NAME；不碰 DB、不經 LiteLLM、不執行任何工具。
-不加 --live 只列出 case 與預期，不送請求。每個 case 固定跑 3 輪，3/3 符合才算 PASS。
+不加 --live 只列出 case 與預期，不送請求。每個 case 預設跑 3 輪（--rounds），全部符合才算 PASS。
 
 從 repository 根目錄執行（backend 虛擬環境）：
 
@@ -159,17 +159,16 @@ def check_stopped(*markers: str) -> Callable[[dict[str, Any]], list[str]]:
 def check_condition(record: dict[str, Any]) -> list[str]:
     """缺判定條件：停下詢問判定方式，或建立單一「交給老師核查」提案，兩者皆符合。"""
 
-    stopped = check_stopped("預期", "自動", "自己檢查", "老師查看")(record)
+    reply = str(record.get("reply") or "")  # 追問看結構（停下且是問句），措辭每輪不同；單機不缺路徑，只會是問判定條件
+    stopped = check_stopped()(record)
+    stopped += [] if "?" in reply or "？" in reply else ["回覆沒有追問（應為問句）"]
     if not stopped:
         return []
     proposal = record.get("proposal") or []
     if record.get("staged_count") == 1 and len(proposal) == 1:
         if proposal[0].get("judgement_mode") == "teacher":
             return []
-        return [
-            "建立的提案不是交給老師核查（judgement_mode 應為 teacher，"
-            f"實際 {proposal[0].get('judgement_mode')!r}）"
-        ]
+        return [f"建立的提案不是交給老師核查（judgement_mode 應為 teacher，實際 {proposal[0].get('judgement_mode')!r}）"]
     return stopped
 
 
@@ -436,11 +435,13 @@ def select_cases(case_ids: list[str], tags: list[str]) -> list[Case]:
     ]
 
 
-def evaluate_rounds(case: Case, records: list[dict[str, Any]]) -> tuple[str, list[str]]:
-    """回傳 (PASS | NEEDS_REVIEW, 說明)。固定 3 輪，缺輪次或任一輪不符都要人工檢查。"""
+def evaluate_rounds(
+    case: Case, records: list[dict[str, Any]], rounds: int = ROUNDS
+) -> tuple[str, list[str]]:
+    """回傳 (PASS | NEEDS_REVIEW, 說明)。缺輪次或任一輪不符都要人工檢查。"""
     notes: list[str] = []
-    if len(records) != ROUNDS:
-        notes.append(f"只有 {len(records)}/{ROUNDS} 輪記錄")
+    if len(records) != rounds:
+        notes.append(f"只有 {len(records)}/{rounds} 輪記錄")
     for record in records:
         if record.get("error"):
             notes.append(f"第 {record['round']} 輪例外：{record['error']}")
@@ -603,8 +604,18 @@ def _effective_endpoint() -> dict[str, str]:
     }
 
 
+async def _warm_up_model() -> None:
+    """跟後端啟動時一樣先判斷模型能力，第一輪的請求才不會在判斷完成前組好。"""
+    from app.ai.system_config import system_ai_env
+    from app.infrastructure.ai.model_capabilities import warm_up
+
+    await warm_up(system_ai_env.vllm_model_name.strip(), base_url=system_ai_env.vllm_base_url, api_key=system_ai_env.vllm_api_key)
+
+
 async def run_live(
-    cases: list[Case], pause_seconds: float = ROUND_PAUSE_SECONDS
+    cases: list[Case],
+    pause_seconds: float = ROUND_PAUSE_SECONDS,
+    rounds: int = ROUNDS,
 ) -> dict[str, Any]:
     from app.ai.teacher_judge import service
     from app.infrastructure.ai import close_ai_clients
@@ -613,8 +624,9 @@ async def run_live(
     results: list[dict[str, Any]] = []
     first = True
     try:
+        await _warm_up_model()
         for case in cases:
-            for round_no in range(1, ROUNDS + 1):
+            for round_no in range(1, rounds + 1):
                 if not first:
                     await asyncio.sleep(pause_seconds)
                 first = False
@@ -633,7 +645,7 @@ async def run_live(
                 results.append(record)
                 state = "ERROR" if record.get("error") else case.summary(record)
                 print(  # noqa: T201
-                    f"{case.case_id} 第 {round_no}/{ROUNDS} 輪 {state} "
+                    f"{case.case_id} 第 {round_no}/{rounds} 輪 {state} "
                     f"{record['elapsed_seconds']}s",
                     flush=True,
                 )
@@ -643,7 +655,7 @@ async def run_live(
         "report_version": REPORT_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "endpoint": endpoint,
-        "rounds": ROUNDS,
+        "rounds": rounds,
         "cases_run": [case.case_id for case in cases],
         "results": results,
     }
@@ -722,10 +734,11 @@ def check_report(report: dict[str, Any]) -> int:
     print(f"{'case':<14}{'預期':<48}{'各輪實際':<44}結果")  # noqa: T201
     exit_code = 0
     details: list[str] = []
+    rounds = int(report.get("rounds") or ROUNDS)
     for case_id in ran:
         case = CASES_BY_ID[case_id]
         records = sorted(by_case[case_id], key=lambda record: record["round"])
-        verdict, notes = evaluate_rounds(case, records)
+        verdict, notes = evaluate_rounds(case, records, rounds)
         actual = " / ".join(
             "ERROR" if record.get("error") else case.summary(record) for record in records
         )
@@ -751,14 +764,18 @@ def list_cases(cases: list[Case]) -> None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--live", action="store_true", help="實際送出推論請求（每個 case 固定 3 輪）")
+    parser.add_argument("--live", action="store_true", help="實際送出推論請求")
     parser.add_argument("--check", action="store_true", help="只讀 latest.json 重新判定，不送請求")
     parser.add_argument("--case", action="append", default=[], help="只跑指定 case，可重複")
     parser.add_argument("--tag", action="append", default=[], help="只跑含此標籤的 case，可重複")
     parser.add_argument(
         "--pause", type=float, default=ROUND_PAUSE_SECONDS, help="輪與輪之間的停頓秒數（避免 Campus RPM 限流）"
     )
-    return parser.parse_args(argv)
+    parser.add_argument("--rounds", type=int, default=ROUNDS, help="每個 case 跑幾輪（預設 3，寫進報告，--check 照報告的輪數判定）")
+    args = parser.parse_args(argv)
+    if args.rounds < 1:
+        parser.error("--rounds 至少 1")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -772,7 +789,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.live:
         list_cases(cases)
         return 0
-    report = asyncio.run(run_live(cases, args.pause))
+    report = asyncio.run(run_live(cases, args.pause, args.rounds))
     write_report(report)
     print(f"已寫入 {REPORT_JSON} 與 {REPORT_LOG}")  # noqa: T201
     return check_report(report)

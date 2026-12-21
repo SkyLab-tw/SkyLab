@@ -78,3 +78,6 @@ monitoring/prometheus/targets/*.json
 # Project reports, posters and manuals kept next to the checkout (not source)
 /專題文件/
 /115501-觀摩展海報/
+
+# System AI 模型能力判斷的生成檔與寫檔用的鎖檔、暫存檔（後端自動寫入，每個環境各自判斷）
+backend/config/model-capabilities.json*

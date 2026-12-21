@@ -70,8 +70,8 @@ VLLM_API_KEY=<.env.interface 的 API_KEY>
 VLLM_MODEL_NAME=<該 instance 提供的模型 ID>
 ```
 
-`VLLM_MODEL_NAME` 是 instance 提供的模型 ID（`SERVED_MODEL_NAME`，未設定時為模型路徑），且必須與
-`backend/config/llm-model-profiles.yaml` 的 model key 完全一致。在 Compose stack 內 `localhost` 指的是
+`VLLM_MODEL_NAME` 是 instance 提供的模型 ID（`SERVED_MODEL_NAME`，未設定時為模型路徑）；backend
+啟動時會判斷這個模型能不能關閉推理（見 [System AI 模型路由](/zh-TW/guides/deployment#system-ai-模型路由)）。在 Compose stack 內 `localhost` 指的是
 backend 容器自己，請改用該容器連得到的推論主機位址。
 
 ## 啟動多模型 vLLM cluster
