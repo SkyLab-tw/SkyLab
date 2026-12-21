@@ -715,10 +715,10 @@ def _stop_one(*, resource: Resource) -> None:
             "scheduled_stop",
             ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
         ):
-            return _stop_one_unlocked(resource=resource)
+            return _stop_one_unlocked(resource=resource, lease_session=session)
 
 
-def _stop_one_unlocked(*, resource: Resource) -> None:
+def _stop_one_unlocked(*, resource: Resource, lease_session: Session) -> None:
     """先送優雅關機；超過 FORCE_STOP_AFTER_SECONDS 仍在跑就強制斷電。
 
     proxmox_service.control 不等 PVE 任務結果，送出 shutdown 不代表機器
@@ -759,9 +759,11 @@ def _stop_one_unlocked(*, resource: Resource) -> None:
             "Auto-stop: vmid=%s ignored shutdown for %ss; forcing stop",
             resource.vmid, FORCE_STOP_AFTER_SECONDS,
         )
+        operation_lease_service.ensure_current_owner(lease_session, resource.vmid)
         proxmox_service.control(node, resource.vmid, rtype, "stop")
         return
     try:
+        operation_lease_service.ensure_current_owner(lease_session, resource.vmid)
         proxmox_service.control(node, resource.vmid, rtype, "shutdown")
         logger.info("Auto-stop graceful shutdown: vmid=%s", resource.vmid)
     except Exception:
@@ -769,6 +771,7 @@ def _stop_one_unlocked(*, resource: Resource) -> None:
             "Graceful shutdown failed; forcing stop for vmid=%s", resource.vmid
         )
         try:
+            operation_lease_service.ensure_current_owner(lease_session, resource.vmid)
             proxmox_service.control(node, resource.vmid, rtype, "stop")
         except Exception:
             logger.exception("Hard stop also failed for vmid=%s", resource.vmid)

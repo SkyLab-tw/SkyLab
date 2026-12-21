@@ -25,6 +25,7 @@ from sqlmodel import Session, col, select
 
 from app.core.db import engine
 from app.domain.resource_markers import RESOURCE_DELETED_BY_USER_MARKER
+from app.exceptions import ConflictError
 from app.models import AuditAction, Resource, VMProvisioningStatus, VMRequest
 from app.models.trash import with_trashed
 from app.services.proxmox import proxmox_service
@@ -107,9 +108,12 @@ def move_to_trash(
             "trash_shutdown",
             ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
         ):
+            operation_lease_service.ensure_current_owner(session, vmid)
             proxmox_service.control(
                 str(resource_info["node"]), vmid, resource_info["type"], "shutdown"
             )
+    except ConflictError:
+        raise
     except Exception:
         logger.error(
             "Failed to shut down vmid=%s after moving it to the recycle bin; "
@@ -173,6 +177,7 @@ def keep_trashed_machines_stopped() -> None:
                     "trash_keep_stopped",
                     ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
                 ):
+                    operation_lease_service.ensure_current_owner(session, int(vmid))
                     proxmox_service.control(
                         str(info["node"]), int(vmid), info["type"], "stop"
                     )

@@ -160,6 +160,7 @@ def _adopt_existing_resource(
         status = proxmox_service.get_status(actual_node, vmid, resource_type)
         started = False
         if str(status.get("status") or "").lower() != "running":
+            operation_lease_service.ensure_current_owner(session, vmid)
             proxmox_service.control(actual_node, vmid, resource_type, "start")
             started = True
         _sync_lxc_platform_key(
@@ -614,6 +615,9 @@ def _ensure_request_running(
             ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
         ):
             try:
+                operation_lease_service.ensure_current_owner(
+                    session, int(request.vmid)
+                )
                 proxmox_service.control(
                     actual_node,
                     request.vmid,
@@ -959,6 +963,7 @@ def process_due_request_stops() -> int:
                     "coordinator_shutdown",
                     ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
                 ):
+                    operation_lease_service.ensure_current_owner(session, vmid)
                     proxmox_service.control(node, vmid, resource_type, "shutdown")
                 audit_service.log_action(
                     session=session,

@@ -230,6 +230,7 @@ def _snapshot_evidence(incident: MiningIncident, *, now: datetime) -> str | None
                 "mining_evidence",
                 ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
             ):
+                operation_lease_service.ensure_current_owner(session, incident.vmid)
                 proxmox_service.create_snapshot(
                     incident.node,
                     incident.vmid,
@@ -318,6 +319,7 @@ def _delete_evidence_snapshot(
             "mining_evidence_delete",
             ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
         ):
+            operation_lease_service.ensure_current_owner(session, incident.vmid)
             proxmox_service.delete_snapshot(
                 incident.node,
                 incident.vmid,
@@ -490,6 +492,7 @@ def respond_to_incident(
         else:
             try:
                 action = "suspend" if incident.resource_type == "qemu" else "stop"
+                operation_lease_service.ensure_current_owner(session, incident.vmid)
                 proxmox_service.control(
                     incident.node,
                     incident.vmid,
@@ -603,6 +606,7 @@ def dismiss_incident(
     elif incident.status is MiningIncidentStatus.suspended:
         try:
             action = "resume" if incident.resource_type == "qemu" else "start"
+            operation_lease_service.ensure_current_owner(session, incident.vmid)
             proxmox_service.control(
                 incident.node,
                 incident.vmid,

@@ -206,6 +206,9 @@ def process_snapshot_cleanup() -> int:
                             "snapshot_cleanup",
                             ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
                         ):
+                            operation_lease_service.ensure_current_owner(
+                                session, resource.vmid
+                            )
                             proxmox_service.delete_snapshot(
                                 node, resource.vmid, rtype, str(snap.get("name"))
                             )

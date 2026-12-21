@@ -17,7 +17,7 @@ from typing import Any
 from sqlmodel import Session
 
 from app.core.i18n import t
-from app.exceptions import BadRequestError, ProxmoxError
+from app.exceptions import BadRequestError, ConflictError, ProxmoxError
 from app.infrastructure.proxmox import get_proxmox_settings_for_node
 from app.schemas.resource_settings import (
     BootDevicePublic,
@@ -263,7 +263,10 @@ def update_boot_options(
     try:
         if to_delete:
             params["delete"] = ",".join(to_delete)
+        operation_lease_service.ensure_current_owner(session, vmid)
         proxmox_service.update_config(node, vmid, rtype, **params)
+    except ConflictError:
+        raise
     except Exception as exc:
         logger.error("Failed to update boot options for %s: %s", vmid, exc)
         raise ProxmoxError(

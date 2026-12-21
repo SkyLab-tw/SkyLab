@@ -490,6 +490,7 @@ def purge_backup(
             "backup_purge",
             ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
         ):
+            operation_lease_service.ensure_current_owner(session, vmid)
             proxmox_service.delete_backup(node, storage, volid)
         audit_service.log_action(
             session=session,

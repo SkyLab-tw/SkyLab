@@ -180,10 +180,13 @@ def ensure_lxc_platform_key(*, session: Session, node: str, vmid: int) -> bool:
             inject_lxc_platform_key,
         )
 
+        operation_lease_service.ensure_current_owner(session, vmid)
         synced = inject_lxc_platform_key(node, vmid, public_key)
         if not synced:
             logger.warning("Platform SSH key sync did not complete for LXC %s", vmid)
         return synced
+    except ConflictError:
+        raise
     except Exception:
         logger.warning(
             "Platform SSH key sync failed for LXC %s", vmid, exc_info=True
@@ -239,6 +242,7 @@ def ensure_lxc_login_password(
             set_lxc_root_password,
         )
 
+        operation_lease_service.ensure_current_owner(session, vmid)
         if not set_lxc_root_password(node, vmid, secret, hashed=hashed):
             logger.warning("Login password was not applied to LXC %s", vmid)
             return False
@@ -249,6 +253,8 @@ def ensure_lxc_login_password(
                 return False
             logger.info("Applied pending login password to LXC %s", vmid)
         return True
+    except ConflictError:
+        raise
     except Exception:
         logger.warning(
             "Login password sync failed for LXC %s", vmid, exc_info=True
@@ -1422,6 +1428,7 @@ def control(
         if action in {"start", "reboot", "reset"}:
             _enforce_start_window(session=session, vmid=vmid)
 
+        operation_lease_service.ensure_current_owner(session, vmid)
         proxmox_service.control(node, vmid, resource_type, action)
 
         if action == "start" and resource_type == "lxc":
@@ -1464,7 +1471,7 @@ def control(
 
         logger.info(f"Resource {vmid} {action}")
         return {"message": f"Resource {vmid} {action}"}
-    except BadRequestError:
+    except (BadRequestError, ConflictError):
         raise
     except Exception as e:
         logger.error(f"Failed to {action} resource {vmid}: {e}")
@@ -1995,11 +2002,13 @@ def direct_update_spec(
                 raise ProxmoxError(f"Resource {vmid} has no boot disk to resize")
 
         if config_params:
+            operation_lease_service.ensure_current_owner(session, vmid)
             proxmox_service.update_config(
                 node, vmid, resource_type, **config_params
             )
 
         if disk_size and disk_name:
+            operation_lease_service.ensure_current_owner(session, vmid)
             proxmox_service.resize_disk(
                 node, vmid, resource_type, disk_name, disk_size
             )
@@ -2014,7 +2023,7 @@ def direct_update_spec(
         )
 
         return {"message": f"Spec updated: {', '.join(changes)}"}
-    except (BadRequestError, ProxmoxError):
+    except (BadRequestError, ConflictError, ProxmoxError):
         raise
     except Exception as e:
         logger.error(f"Failed to update spec for {vmid}: {e}")

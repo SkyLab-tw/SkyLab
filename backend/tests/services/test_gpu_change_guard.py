@@ -1283,6 +1283,103 @@ def test_recycle_bin_keep_stopped_is_blocked_by_operation_lease(
         operation_leases.release(session, VMID, "snapshot", "lease-holder")
 
 
+def test_direct_spec_rechecks_lease_before_pve_write(
+    session: Session,
+    admin: User,
+    guest: dict[str, Any],
+    pve: dict[str, list[Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def take_over(**_kwargs: Any) -> None:
+        owner = operation_leases.current_owner()
+        assert owner is not None
+        operation_leases.release(session, VMID, "spec_direct_update", owner)
+        assert operation_leases.acquire(session, VMID, "gpu_apply", "new-owner", 60)
+
+    monkeypatch.setattr(
+        resource_service.spec_request_repo,
+        "get_open_spec_change_request_by_vmid",
+        take_over,
+    )
+    try:
+        with pytest.raises(ConflictError):
+            resource_service.direct_update_spec(
+                session=session,
+                vmid=VMID,
+                resource_info=INFO,
+                user_id=admin.id,
+                cores=4,
+            )
+        assert pve["update_config"] == []
+    finally:
+        operation_leases.release(session, VMID, "gpu_apply", "new-owner")
+
+
+def test_boot_options_recheck_lease_before_pve_write(
+    session: Session,
+    owner: User,
+    guest: dict[str, Any],
+    pve: dict[str, list[Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_read = settings_service.read_config
+
+    def read_and_take_over(resource_info: dict[str, Any], vmid: int, rtype: str):
+        config = original_read(resource_info, vmid, rtype)
+        current = operation_leases.current_owner()
+        assert current is not None
+        operation_leases.release(session, VMID, "boot_options", current)
+        assert operation_leases.acquire(session, VMID, "gpu_apply", "new-owner", 60)
+        return config
+
+    monkeypatch.setattr(settings_service, "read_config", read_and_take_over)
+    try:
+        with pytest.raises(ConflictError):
+            settings_service.update_boot_options(
+                session=session,
+                vmid=VMID,
+                resource_info=INFO,
+                user_id=owner.id,
+                data=BootOptionsUpdate(boot_order=["net0", "scsi0"]),
+            )
+        assert pve["update_config"] == []
+    finally:
+        operation_leases.release(session, VMID, "gpu_apply", "new-owner")
+
+
+def test_credential_rechecks_lease_before_pve_write(
+    session: Session,
+    owner: User,
+    guest: dict[str, Any],
+    pve: dict[str, list[Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_get = credentials_service._get_db_resource
+
+    def get_and_take_over(session_arg: Session, vmid: int):
+        db_resource = original_get(session_arg, vmid)
+        current = operation_leases.current_owner()
+        assert current is not None
+        operation_leases.release(session, VMID, "credential_reset_password", current)
+        assert operation_leases.acquire(session, VMID, "gpu_apply", "new-owner", 60)
+        return db_resource
+
+    monkeypatch.setattr(credentials_service, "_get_db_resource", get_and_take_over)
+    try:
+        with pytest.raises(ConflictError):
+            credentials_service.reset_password(
+                session=session,
+                vmid=VMID,
+                resource_info=INFO,
+                user_id=owner.id,
+                password="Lab-Passw0rd-2026",
+            )
+        assert pve["update_config"] == []
+        assert pve["control"] == []
+    finally:
+        operation_leases.release(session, VMID, "gpu_apply", "new-owner")
+
+
 # ─── Final review I-01: every existing PVE writer uses the operation lease ───
 
 
