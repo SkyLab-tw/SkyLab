@@ -1183,7 +1183,7 @@ async def test_custom_mode_never_sends_a_request_built_before_resolution(monkeyp
     assert seen == []
 
 
-async def test_feature_clients_follow_their_section_route():
+async def test_feature_clients_follow_their_section_route(monkeypatch):
     """正式的功能 client：思考路由帶 low 與功能的推理預留，檢查器照 adherence_check。"""
     from app.infrastructure.ai.pve_log import client
 
@@ -1205,7 +1205,11 @@ async def test_feature_clients_follow_their_section_route():
             },
         )
 
-    client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(
+        client,
+        "_http_client",
+        httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
     try:
         await client.create_chat_completion(
             {**_text_payload(max_tokens=100), "model": "BIRC-LLM"},
@@ -1221,3 +1225,59 @@ async def test_feature_clients_follow_their_section_route():
     assert seen[0]["max_tokens"] == 100 + 2048
     assert seen[1]["chat_template_kwargs"] == {"enable_thinking": False}
     assert seen[1]["max_tokens"] == 100
+
+
+async def test_custom_reasoning_reaches_the_wire_in_the_verified_form(monkeypatch):
+    """custom 的 thinking／推理預留會送出去；寫法與 drop_params 仍照能力判斷結果。"""
+    from app.ai import system_config
+    from app.ai.pve_log import config as pve_config
+    from app.infrastructure.ai import model_capabilities
+    from app.infrastructure.ai.model_capabilities import ModelCapabilities
+    from app.infrastructure.ai.pve_log import client
+
+    custom = system_config.SystemAIConfig.model_validate(
+        {
+            "route_mode": "custom",
+            "pve_log": {
+                "vllm_custom": {"thinking": "medium", "reasoning_reserve_tokens": 512}
+            },
+        }
+    )
+    monkeypatch.setattr(pve_config, "system_ai_config", custom)
+    model_capabilities.install(
+        "template-model",
+        ModelCapabilities(
+            route="non_thinking",
+            wire={
+                "reasoning_effort": "none",
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            drop_params=("top_k",),
+        ),
+    )
+    seen = []
+
+    def respond(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]},
+        )
+
+    monkeypatch.setattr(
+        client,
+        "_http_client",
+        httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        await client.create_chat_completion(
+            {**_text_payload(max_tokens=100), "model": "template-model", "top_k": 40},
+            profile=VLLMRequestProfile.CONFIGURED_TEXT,
+        )
+    finally:
+        await client.aclose()
+    (wire,) = seen
+    assert wire["reasoning_effort"] == "medium"
+    assert wire["chat_template_kwargs"] == {"enable_thinking": True}
+    assert wire["max_tokens"] == 100 + 512
+    assert "top_k" not in wire
