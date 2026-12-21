@@ -172,11 +172,11 @@ def _apply_allowed_differences(baseline: dict[str, Any]) -> dict[str, Any]:
         sampling={"temperature": 0.2, "top_p": 0.95, "top_k": 64}, timeout=20.0
     )
     # 6. teacher judge 思考路由的 temperature／chat_temperature 依使用者 2026-12-21
-    #    決定從 1.0 改成 0.8
+    #    決定從 1.0 改成 0.7
     expected["features"][BIRC]["teacher_judge"].update(
-        temperature=0.8, chat_temperature=0.8
+        temperature=0.7, chat_temperature=0.7
     )
-    expected["wire"][BIRC]["teacher_judge"]["body"]["temperature"] = 0.8
+    expected["wire"][BIRC]["teacher_judge"]["body"]["temperature"] = 0.7
     return expected
 
 
