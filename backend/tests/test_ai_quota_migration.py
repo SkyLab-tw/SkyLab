@@ -63,6 +63,9 @@ def _current(connection: sa.Connection) -> str:
 
 def _current_head() -> str:
     config = Config(str(BACKEND_ROOT / "alembic.ini"))
+    config.set_main_option(
+        "script_location", str(BACKEND_ROOT / "app" / "alembic")
+    )
     return ScriptDirectory.from_config(config).get_current_head()
 
 
@@ -255,3 +258,13 @@ def test_aiq03_stores_unlimited_values_and_downgrades_back(
     refused = _alembic(database, "downgrade", "aiq01_ai_quota")
     assert refused.returncode != 0
     assert "NotImplementedError" in refused.stderr
+
+
+def test_current_head_is_independent_of_working_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(BACKEND_ROOT)
+    from_backend = _current_head()
+    monkeypatch.chdir(BACKEND_ROOT.parent)
+    from_root = _current_head()
+    assert from_root == from_backend
