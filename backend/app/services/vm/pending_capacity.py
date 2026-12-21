@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -409,7 +409,11 @@ def approved_spec_change_machines(
 
 
 def approved_gpu_change_machines(
-    session: Session, *, exclude_request_id: uuid.UUID | None = None
+    session: Session,
+    *,
+    exclude_request_id: uuid.UUID | None = None,
+    exclude_request_ids: Collection[uuid.UUID] = (),
+    disk_gb_overrides: Mapping[uuid.UUID, int] | None = None,
 ) -> list[PendingMachine]:
     """已核准、還沒套用的顯卡調整：每張一台，落在套用後機器所在的節點。
 
@@ -418,19 +422,33 @@ def approved_gpu_change_machines(
     近似大小（CPU、記憶體、開機碟），不逐台讀 PVE 設定。這份帳本是全平台選點、
     月曆、班級預檢與規格調整共用的，某個來源節點離線也不能讓它整個失敗；
     搬移前的精確檢查由套用流程自己用 ``machine_footprint`` 做。留在原節點的
-    機器本身已在 PVE 的已分配量裡，只預留顯卡名額。
+    機器本身已在 PVE 的已分配量裡，只預留顯卡名額。backfill 可透過
+    ``disk_gb_overrides`` 對自己已讀取 exact footprint 的 row 覆寫磁碟值；
+    ``exclude_request_ids`` 則用於 caller 正在重新驗證的 request。
     """
     pending: list[PendingMachine] = []
-    for change in gpu_assignment_service.pending_gpu_changes(
+    changes = gpu_assignment_service.pending_gpu_changes(
         session, exclude_request_id=exclude_request_id
-    ):
+    )
+    if exclude_request_ids:
+        changes = [
+            change
+            for change in changes
+            if change.request_id not in exclude_request_ids
+        ]
+    overrides = disk_gb_overrides or {}
+    for change in changes:
         moving = change.moving
         pending.append(
             PendingMachine(
                 node=change.node,
                 cpu_cores=change.cpu_cores if moving else 0.0,
                 memory_bytes=change.memory_bytes if moving else 0,
-                disk_gb=change.disk_gb if moving else 0,
+                disk_gb=(
+                    overrides.get(change.request_id, change.disk_gb)
+                    if moving
+                    else 0
+                ),
                 resource_type="vm",
                 gpu_slots=(
                     sum(change.reservations.values())
@@ -451,12 +469,15 @@ def gpu_move_capacity_ledger(
     session: Session,
     *,
     exclude_request_id: uuid.UUID | None = None,
+    exclude_request_ids: Collection[uuid.UUID] = (),
+    disk_gb_overrides: Mapping[uuid.UUID, int] | None = None,
     active_at: datetime | None = None,
 ) -> list[PendingMachine]:
     """GPU 搬移預檢共用的待建容量帳本。
 
     CPU／RAM 與儲存區都要看同一批其他已核准的機器，才不會把另一張已核准的
-    GPU 搬移當成尚未佔用的空間。呼叫端排除自己的申請單，避免重複扣自己的預留。
+    GPU 搬移當成尚未佔用的空間。呼叫端排除自己的申請單，避免重複扣自己的預留；
+    也可再傳入 exclusion set 與 backfill 的 exact disk override。
     """
     now = active_at if active_at is not None else datetime.now(UTC)
     return [
@@ -464,7 +485,10 @@ def gpu_move_capacity_ledger(
         *unbuilt_request_machines(session, now=now),
         *approved_spec_change_machines(session),
         *approved_gpu_change_machines(
-            session, exclude_request_id=exclude_request_id
+            session,
+            exclude_request_id=exclude_request_id,
+            exclude_request_ids=exclude_request_ids,
+            disk_gb_overrides=disk_gb_overrides,
         ),
     ]
 

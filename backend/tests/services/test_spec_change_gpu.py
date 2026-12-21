@@ -34,6 +34,7 @@ from app.models import (
     AuditAction,
     AuditLog,
     ProxmoxNode,
+    ProxmoxStorage,
     Resource,
     SpecChangeGpuSide,
     SpecChangeRequest,
@@ -51,7 +52,7 @@ from app.schemas import GpuSelection, SpecChangeRequestCreate, SpecChangeRequest
 from app.schemas.gpu import GPUMappingDetail, GPUProfileOption, GPUSummary
 from app.services.proxmox import gpu_assignment_service as gas
 from app.services.proxmox import gpu_service
-from app.services.proxmox.gpu_assignment_service import GpuSpec, VmGpu
+from app.services.proxmox.gpu_assignment_service import GpuSpec, MachineFootprint, VmGpu
 from app.services.resource import operation_lease_service as operation_leases
 from app.services.resource import reset_service
 from app.services.template import template_service
@@ -533,6 +534,114 @@ def test_review_approve_persists_selected_target_storage(
     assert stored.target_storage == "local-lvm"
 
 
+def _seed_overfull_legacy_moves(
+    env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    create_current: bool = True,
+    legacy_vmids: tuple[int, ...] = (151, 152),
+    current_target_node: str | None = None,
+    resource_disk_gb: int = 60,
+) -> tuple[SpecChangeRequest | None, list[SpecChangeRequest]]:
+    for vmid in legacy_vmids:
+        env.session.add(
+            Resource(
+                vmid=vmid,
+                user_id=env.owner.id,
+                environment_type="Owned VM",
+                created_at=datetime.now(UTC),
+            )
+        )
+    env.session.add(
+        ProxmoxStorage(
+            node_name="pve-b",
+            storage="local-lvm",
+            total_gb=100,
+            avail_gb=100,
+            can_vm=True,
+        )
+    )
+    env.session.commit()
+    legacy = [
+        gpu_request(
+            env.session,
+            user_id=env.owner.id,
+            vmid=vmid,
+            status=SpecChangeRequestStatus.approved,
+            current=(),
+            requested=(),
+            target_node="pve-b",
+            target_storage=None,
+        )
+        for vmid in legacy_vmids
+    ]
+    current = None
+    if create_current:
+        current = gpu_request(
+            env.session,
+            user_id=env.owner.id,
+            current=(("gpu9", None),),
+            requested=(("gpu0", None),),
+            target_node=current_target_node,
+        )
+    env.world.gpus.attached = [gpu(0, "gpu9")]
+    env.world.gpus.free = {"gpu0": {"pve-a": 1}}
+    env.world.footprint = MachineFootprint(
+        cores=2,
+        memory_mb=4096,
+        local_disk_gb=60,
+        local_storages=frozenset({"local-lvm"}),
+    )
+    resources = {
+        vmid: {
+            "vmid": vmid,
+            "node": "pve-a",
+            "type": "qemu",
+            "maxcpu": 4,
+            "maxmem": 8 * 1024**3,
+            "maxdisk": resource_disk_gb * 1024**3,
+        }
+        for vmid in (150, 151, 152)
+    }
+    monkeypatch.setattr(
+        gas,
+        "proxmox_service",
+        SimpleNamespace(list_all_resources_by_vmid=lambda: resources),
+    )
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    monkeypatch.setattr(
+        gpu_move_check,
+        "proxmox_service",
+        SimpleNamespace(
+            find_resource=lambda vmid: {
+                "vmid": vmid,
+                "node": "pve-a",
+                "type": "qemu",
+            },
+            resolve_target_storage=lambda _node, storage, *, required_content: storage,
+        ),
+    )
+    return current, legacy
+
+
+@pytest.mark.parametrize("resource_disk_gb", [60, 0], ids=["reported-disk", "zero-disk-size"])
+def test_review_backfill_rejects_overfull_legacy_moves(
+    env: Env, monkeypatch: pytest.MonkeyPatch, resource_disk_gb: int
+) -> None:
+    current, legacy = _seed_overfull_legacy_moves(
+        env, monkeypatch, resource_disk_gb=resource_disk_gb
+    )
+    assert current is not None
+
+    with pytest.raises(BadRequestError) as exc_info:
+        _approve(env, current.id)
+
+    assert exc_info.value.message == t("gpu_change.move_blocked_storage", node="pve-b")
+    assert reload(env.session, current.id).status == SpecChangeRequestStatus.pending
+    for request in legacy:
+        assert reload(env.session, request.id).target_storage is None
+
+
 def test_review_approve_excludes_its_own_reservation(env: Env) -> None:
     created = _create(env, "gpu0")
     env.world.gpus.excluded.clear()
@@ -688,6 +797,52 @@ def test_apply_gpu_starts_background_task_with_fresh_node(env: Env) -> None:
     started = audits(env.session, AuditAction.spec_change_apply)
     assert len(started) == 1
     assert "GPU: [] -> [gpu0]" in started[0].details
+
+
+def test_apply_backfill_rejects_overfull_legacy_moves(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current, legacy = _seed_overfull_legacy_moves(env, monkeypatch)
+    assert current is not None
+    current.status = SpecChangeRequestStatus.approved
+    current.reviewer_id = env.admin.id
+    env.session.add(current)
+    env.session.commit()
+
+    with pytest.raises(BadRequestError) as exc_info:
+        svc.apply(session=env.session, request_id=current.id, user=env.owner)
+
+    assert exc_info.value.message == t("gpu_change.move_blocked_storage", node="pve-b")
+    assert reload(env.session, current.id).apply_started_at is None
+    assert env.submitted == []
+    for request in legacy:
+        assert reload(env.session, request.id).target_storage is None
+
+
+def test_apply_no_move_ignores_stale_current_storage_reservation(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current, legacy = _seed_overfull_legacy_moves(
+        env,
+        monkeypatch,
+        legacy_vmids=(151,),
+        current_target_node="pve-b",
+    )
+    assert current is not None
+    current.status = SpecChangeRequestStatus.approved
+    current.reviewer_id = env.admin.id
+    env.session.add(current)
+    env.session.commit()
+
+    accepted = svc.apply(session=env.session, request_id=current.id, user=env.owner)
+
+    assert accepted.request.target_node is None
+    stored = reload(env.session, current.id)
+    assert stored.target_node is None
+    assert stored.target_storage is None
+    assert stored.apply_started_at is not None
+    assert reload(env.session, legacy[0].id).target_storage == "local-lvm"
+    assert len(env.submitted) == 1
 
 
 def test_apply_gpu_rewrites_current_with_pve_state(env: Env) -> None:
@@ -1142,6 +1297,26 @@ def _direct(env: Env, *specs: tuple[str, str | None]):
         gpus_in=[GpuSelection(mapping_id=m, mdev_profile=p) for m, p in specs],
         admin=env.admin,
     )
+
+
+def test_direct_backfill_rejects_overfull_legacy_moves(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current, legacy = _seed_overfull_legacy_moves(
+        env, monkeypatch, create_current=False
+    )
+    assert current is None
+
+    with pytest.raises(BadRequestError) as exc_info:
+        _direct(env, ("gpu0", None))
+
+    assert exc_info.value.message == t("gpu_change.move_blocked_storage", node="pve-b")
+    assert env.submitted == []
+    assert not env.session.exec(
+        select(SpecChangeRequest).where(SpecChangeRequest.vmid == VMID)
+    ).all()
+    for request in legacy:
+        assert reload(env.session, request.id).target_storage is None
 
 
 def test_direct_change_creates_approved_request_owned_by_machine_owner(
