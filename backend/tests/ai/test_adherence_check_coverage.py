@@ -12,7 +12,6 @@ from app.ai.role_contracts import (
     RoleContract,
     adherence_result_schema,
 )
-from app.infrastructure.ai.model_adapter import ModelAdapterError
 
 _CONTRACT = RoleContract(
     role_id="pve_log",
@@ -193,17 +192,6 @@ async def test_an_overridden_check_still_fails_closed() -> None:
     assert result.reason_code is AdherenceReason.CHECK_FAILED
 
 
-async def test_models_that_declare_check_thinking_get_it_passed_explicitly(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """推理比較多話的模型在 128 token 內寫不完結果；設定檔指定檢查時關掉推理。"""
-    monkeypatch.setattr(adherence_check, "check_thinking_override", lambda _model: "none")
-    client = _Recorder(_ALLOWED)
-    await _check(client, model="declares-check-thinking")
-    _payload, kwargs = client.calls[0]
-    assert kwargs["thinking"] == "none"
-
-
 @pytest.mark.parametrize(
     "model",
     ["gpt-oss-120B", "gemma4-26b-a4b-it", "Qwen/Qwen3.8-27B", "BIRC-LLM", "not-registered"],
@@ -213,18 +201,3 @@ async def test_other_models_keep_their_model_wide_thinking(model: str) -> None:
     await _check(client, model=model)
     _payload, kwargs = client.calls[0]
     assert "thinking" not in kwargs
-
-
-async def test_a_broken_profile_file_does_not_hide_behind_the_override(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """讀不到模型設定檔時不覆寫，讓真正的 client 呼叫照實報錯。"""
-
-    def broken(_model: str):
-        raise ModelAdapterError("bad yaml")
-
-    monkeypatch.setattr(adherence_check, "check_thinking_override", broken)
-    client = _Recorder(_ALLOWED)
-    result = await _check(client)
-    assert result.allowed
-    assert "thinking" not in client.calls[0][1]

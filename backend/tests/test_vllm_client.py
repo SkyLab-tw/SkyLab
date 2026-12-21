@@ -44,6 +44,40 @@ class _FakeAsyncClient:
 
 
 @pytest.fixture(autouse=True)
+def _resolved_models():
+    """這裡測的是傳輸與轉譯：直接指定各模型判斷出來的能力，不走 probe。"""
+    from app.infrastructure.ai import model_capabilities
+    from app.infrastructure.ai.model_capabilities import ModelCapabilities
+
+    for model, route, wire in (
+        (
+            "gemma4-26b-a4b-it",
+            "non_thinking",
+            {"chat_template_kwargs": {"enable_thinking": False}},
+        ),
+        ("gpt-oss-120B", "thinking", {"reasoning_effort": "low"}),
+        (
+            "Qwen/Qwen3.8-27B",
+            "thinking",
+            {
+                "chat_template_kwargs": {
+                    "enable_thinking": True,
+                    "reasoning_effort": "low",
+                }
+            },
+        ),
+        ("BIRC-LLM", "thinking", {"reasoning_effort": "low"}),
+    ):
+        model_capabilities.install(model, ModelCapabilities(route=route, wire=wire))
+
+
+def _assistant_route(profile, capabilities):
+    from app.ai.system_config import request_route
+
+    return request_route(None, profile, capabilities)
+
+
+@pytest.fixture(autouse=True)
 async def _close_clients_after_test():
     yield
     await close_all_vllm_clients()
@@ -302,7 +336,6 @@ async def test_unavailable_or_invalid_token_count_preserves_original_error(
         {"chat_template_kwargs": []},
         {"stream": True},
         {"max_tokens": 0},
-        {"model": "unknown-model"},
         {"reasoning_effort": {"unexpected": "object"}},
     ],
 )
@@ -319,6 +352,21 @@ async def test_profile_rejects_invalid_request_before_transport(
         )
 
     assert not _FakeAsyncClient.instances
+
+
+async def test_unresolved_model_fails_closed_without_a_completion() -> None:
+    """判斷不出能力（測試裡閘道離線）的模型不送推論請求。"""
+    client = VLLMClient("http://offline/v1", "")
+    client._http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: pytest.fail("completion must not be sent")
+        )
+    )
+    with pytest.raises(VLLMProfileError, match="unknown-model: .*offline"):
+        await client.create_chat_completion(
+            {**_text_payload(), "model": "unknown-model"},
+            profile=VLLMRequestProfile.CONFIGURED_TEXT,
+        )
 
 
 async def test_json_schema_profile_rejects_wrong_request_shape(
@@ -466,16 +514,11 @@ async def test_complex_agent_accepts_native_tool_call() -> None:
     ],
 )
 async def test_all_request_profiles_use_model_contract_on_the_wire(
-    profile, model, thinking, monkeypatch
+    profile, model, thinking
 ):
     from app.ai.role_contracts import adherence_result_schema
-    from app.infrastructure.ai import model_adapter
     from app.infrastructure.ai.vllm_client import validate_request_profile
 
-    config = model_adapter.load_model_profiles().model_dump()
-    config["models"][model]["thinking"] = thinking
-    profiles = model_adapter.ModelProfiles.model_validate(config)
-    monkeypatch.setattr(model_adapter, "load_model_profiles", lambda: profiles)
     seen = []
     body = {
         "choices": [{"finish_reason": "stop", "message": {"content": '{"ok":true}'}}]
@@ -511,7 +554,10 @@ async def test_all_request_profiles_use_model_contract_on_the_wire(
     assert seen == []
     client = VLLMClient("http://offline/v1", "", default_timeout=20.0)
     client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    assert await client.create_chat_completion(payload, profile=profile) == body
+    assert (
+        await client.create_chat_completion(payload, profile=profile, thinking=thinking)
+        == body
+    )
     wire = json.loads(seen[0].content)
     if model == "gpt-oss-120B":
         assert wire["reasoning_effort"] == "low"
@@ -675,7 +721,7 @@ def _agent_payload(model: str) -> dict:
                 }
             },
         ),
-        # 閘道模型全模型預設是關的，功能要求 medium 時用頂層 reasoning_effort 送
+        # 思考路由的模型，功能要求 medium 時照驗證過的頂層 reasoning_effort 寫法送
         ("BIRC-LLM", {"reasoning_effort": "medium"}),
         # 只有開關的模型沒有強度，medium 就是「開」
         ("gemma4-26b-a4b-it", {"chat_template_kwargs": {"enable_thinking": True}}),
@@ -705,20 +751,20 @@ async def test_explicit_thinking_level_reaches_the_wire(model: str, expected: di
     assert payload == original
 
 
-async def test_without_an_explicit_level_the_model_default_still_applies():
+async def test_without_an_explicit_level_the_route_level_still_applies():
     seen = []
 
     def respond(request):
         seen.append(request)
         return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
-    client = VLLMClient("http://offline/v1", "")
+    client = VLLMClient("http://offline/v1", "", route=_assistant_route)
     client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     await client.create_chat_completion(
         _agent_payload("BIRC-LLM"), profile=VLLMRequestProfile.COMPLEX_AGENT
     )
     wire = json.loads(seen[0].content)
-    # BIRC-LLM 的全模型預設是 low，推理預留加在功能的輸出預算上
+    # 思考路由的等級是 low，推理預留跟著路由加在功能的輸出預算上
     assert wire["reasoning_effort"] == "low"
     assert wire["max_tokens"] == 4096 + 2048
     assert "chat_template_kwargs" not in wire
@@ -768,7 +814,9 @@ async def test_real_checker_keeps_its_output_budget_and_adds_the_reasoning_reser
             },
         )
 
-    client = VLLMClient("http://offline/v1", "", default_timeout=99.0)
+    client = VLLMClient(
+        "http://offline/v1", "", default_timeout=99.0, route=_assistant_route
+    )
     client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     result = await check_adherence(
         client,
@@ -1056,3 +1104,120 @@ async def test_stream_rejects_a_payload_that_asks_for_streaming_itself() -> None
             _stream_client(lambda _request: httpx.Response(500)),
             {**_text_payload(), "stream": True},
         )
+
+
+# ── 請求進來時模型能力還沒判斷：先等判斷，判斷結果跟組好的請求不符就不送 ──────
+
+
+def _gateway(model: str, model_info: dict, seen: list) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/model/info"):
+            return httpx.Response(
+                200, json={"data": [{"model_name": model, "model_info": model_info}]}
+            )
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    return httpx.MockTransport(respond)
+
+
+@pytest.mark.parametrize(
+    ("model_info", "sent"),
+    [
+        # 判斷為非思考路由：判斷前用非思考路由組好的請求照樣正確，等完就送
+        ({"supports_none_reasoning_effort": True}, True),
+        # 判斷為思考路由：請求是用猜的參數組的，這次不送，下一次照判斷結果送
+        (
+            {
+                "supports_none_reasoning_effort": False,
+                "supports_low_reasoning_effort": True,
+            },
+            False,
+        ),
+    ],
+)
+async def test_request_waits_for_resolution_and_never_sends_guessed_params(
+    monkeypatch, model_info, sent
+):
+    from app.infrastructure.ai import model_capabilities
+
+    seen: list = []
+    transport = _gateway("fresh-model", model_info, seen)
+    monkeypatch.setattr(model_capabilities, "_default_transport", transport)
+    client = VLLMClient("http://gateway/v1", "")
+    client._http_client = httpx.AsyncClient(transport=transport)
+    payload = {**_text_payload(), "model": "fresh-model"}
+    if sent:
+        await client.create_chat_completion(
+            payload, profile=VLLMRequestProfile.CONFIGURED_TEXT
+        )
+        assert seen[0]["reasoning_effort"] == "none"
+    else:
+        with pytest.raises(VLLMProfileError, match="resolved after this request"):
+            await client.create_chat_completion(
+                payload, profile=VLLMRequestProfile.CONFIGURED_TEXT
+            )
+        assert seen == []
+        await client.create_chat_completion(
+            payload, profile=VLLMRequestProfile.CONFIGURED_TEXT
+        )
+        assert seen[0]["reasoning_effort"] == "low"
+    assert model_capabilities.get("fresh-model") is not None
+
+
+async def test_custom_mode_never_sends_a_request_built_before_resolution(monkeypatch):
+    from app.ai import system_config
+    from app.infrastructure.ai import model_capabilities
+
+    seen: list = []
+    transport = _gateway("fresh-model", {"supports_none_reasoning_effort": True}, seen)
+    monkeypatch.setattr(model_capabilities, "_default_transport", transport)
+    monkeypatch.setattr(system_config.system_ai_config, "route_mode", "custom")
+    client = VLLMClient("http://gateway/v1", "")
+    client._http_client = httpx.AsyncClient(transport=transport)
+    with pytest.raises(VLLMProfileError, match="resolved after this request"):
+        await client.create_chat_completion(
+            {**_text_payload(), "model": "fresh-model"},
+            profile=VLLMRequestProfile.CONFIGURED_TEXT,
+        )
+    assert seen == []
+
+
+async def test_feature_clients_follow_their_section_route():
+    """正式的功能 client：思考路由帶 low 與功能的推理預留，檢查器照 adherence_check。"""
+    from app.infrastructure.ai.pve_log import client
+
+    seen = []
+
+    def respond(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": '{"verdict":"allow","reason_code":"none"}'
+                        },
+                    }
+                ]
+            },
+        )
+
+    client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    try:
+        await client.create_chat_completion(
+            {**_text_payload(max_tokens=100), "model": "BIRC-LLM"},
+            profile=VLLMRequestProfile.CONFIGURED_TEXT,
+        )
+        await client.create_chat_completion(
+            {**_text_payload(max_tokens=100), "model": "gemma4-26b-a4b-it"},
+            profile=VLLMRequestProfile.CONFIGURED_TEXT,
+        )
+    finally:
+        await client.aclose()
+    assert seen[0]["reasoning_effort"] == "low"
+    assert seen[0]["max_tokens"] == 100 + 2048
+    assert seen[1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert seen[1]["max_tokens"] == 100

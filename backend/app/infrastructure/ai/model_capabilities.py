@@ -96,7 +96,7 @@ class ModelCapabilities(BaseModel):
         """要求某個推理等級時要送的推理參數；做不到（關不掉推理）就丟錯。"""
         if self.route == "thinking":
             if level == "none":
-                raise ModelCapabilityError("model cannot disable reasoning")
+                raise ModelCapabilityError("cannot disable reasoning")
             return (
                 self.wire if level == THINKING_LEVEL else _with_level(self.wire, level)
             )
@@ -236,7 +236,9 @@ def _file_lock(path: Path) -> Iterator[None]:
                     lock.unlink()
                     continue
             if time.monotonic() > deadline:
-                raise ModelCapabilityError(f"timed out waiting for {lock.name}")
+                raise ModelCapabilityError(
+                    f"timed out waiting for {lock.name}"
+                ) from None
             time.sleep(0.02)
     try:
         yield
@@ -624,6 +626,10 @@ def get(model: str) -> ModelCapabilities | None:
     return _resolved.get(model)
 
 
+def resolved() -> dict[str, ModelCapabilities]:
+    return dict(_resolved)
+
+
 def install(model: str, capabilities: ModelCapabilities) -> None:
     """直接指定判斷結果（測試與解析完成時用）。"""
     _resolved[model] = capabilities
@@ -672,8 +678,12 @@ async def ensure(
             assert report.capabilities is not None
             if _hooks.check is not None:
                 _hooks.check(report.capabilities)
-        except (ModelCapabilityError, ValueError) as exc:
-            message = str(exc)
+        except Exception as exc:  # 任何錯誤都 fail closed，訊息留給之後的請求
+            message = (
+                str(exc)
+                if isinstance(exc, ModelCapabilityError)
+                else (f"{model}: {type(exc).__name__}: {exc}")
+            )
             _failures[model] = (time.monotonic(), message)
             logger.error("System AI model capabilities unavailable: %s", message)
             raise ModelCapabilityError(message) from exc
@@ -688,20 +698,34 @@ async def ensure(
         return report.capabilities
 
 
+async def ensure_within(
+    model: str, *, base_url: str, api_key: str, wait_seconds: float
+) -> ModelCapabilities:
+    """``ensure`` 加上等待上限；超過上限判斷仍在背景繼續，這次丟錯（fail closed）。"""
+    cached = _resolved.get(model)
+    if cached is not None:
+        return cached
+    task = asyncio.ensure_future(ensure(model, base_url=base_url, api_key=api_key))
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), wait_seconds)
+    except TimeoutError as exc:
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        raise ModelCapabilityError(f"{model}: still resolving capabilities") from exc
+
+
 async def warm_up(
     model: str, *, base_url: str, api_key: str, wait_seconds: float = 30.0
 ) -> None:
     """啟動時先判斷一次；超過等待時間就讓判斷在背景繼續，不擋住啟動。"""
     if not model.strip():
         return
-    task = asyncio.ensure_future(ensure(model, base_url=base_url, api_key=api_key))
     try:
-        await asyncio.wait_for(asyncio.shield(task), wait_seconds)
-    except ModelCapabilityError:
-        pass  # 已記錄；System AI 對這個模型 fail closed，之後由請求觸發重試
-    except TimeoutError:
-        logger.warning("System AI model capabilities still resolving: model=%s", model)
-        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        await ensure_within(
+            model, base_url=base_url, api_key=api_key, wait_seconds=wait_seconds
+        )
+    except ModelCapabilityError as exc:
+        # 已記錄；System AI 對這個模型 fail closed，之後由請求觸發重試
+        logger.warning("System AI model capabilities not ready at startup: %s", exc)
 
 
 # -------------------------------------------------------------------- CLI

@@ -8,6 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.infrastructure.ai import model_capabilities
+from app.infrastructure.ai.model_adapter import RequestRoute
+from app.infrastructure.ai.vllm_client import VLLMRequestProfile
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PROJECT_ROOT = BACKEND_ROOT.parent
@@ -54,9 +56,11 @@ class SystemAIVLLMConfig(BaseModel):
 
 
 # 思考路由只寫要覆寫的欄位；取樣跟內建助手一樣用 1.0／1.0、不限 top_k
+# （對話流程讀 chat_temperature，也要一起蓋掉，否則仍是功能原本的低溫）
 DEFAULT_VLLM_THINKING: dict[str, Any] = {
     "thinking": "low",
     "temperature": 1.0,
+    "chat_temperature": 1.0,
     "top_p": 1.0,
     "top_k": -1,
     "reasoning_reserve_tokens": 2048,
@@ -270,6 +274,26 @@ def current_route() -> Route | None:
     """目前模型（VLLM_MODEL_NAME）被判斷出來的路由；還沒判斷出來回 None。"""
     capabilities = model_capabilities.get(system_ai_env.vllm_model_name.strip())
     return capabilities.route if capabilities is not None else None
+
+
+def request_route(
+    section: RoutedSectionConfig | None,
+    profile: VLLMRequestProfile,
+    capabilities: model_capabilities.ModelCapabilities,
+) -> RequestRoute:
+    """一個請求要的推理等級與推理預留：檢查器照 adherence_check，其餘照所屬功能。
+
+    ``section`` 為 None 是內建助手：等級由每次呼叫自己帶，預留跟著路由走。
+    """
+    route = capabilities.route
+    if profile is VLLMRequestProfile.ADHERENCE_CHECK:
+        checker = system_ai_config.adherence_check.for_route(route)
+        return RequestRoute(checker.thinking, checker.reasoning_reserve_tokens)
+    if section is None:
+        reserve = DEFAULT_VLLM_THINKING["reasoning_reserve_tokens"]
+        return RequestRoute(None, reserve if route == "thinking" else 0)
+    vllm = section.vllm_for(route)
+    return RequestRoute(vllm.thinking, vllm.reasoning_reserve_tokens)
 
 
 def probe_spec() -> model_capabilities.ProbeSpec:

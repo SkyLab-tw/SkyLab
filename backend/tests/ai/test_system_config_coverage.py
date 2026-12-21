@@ -37,6 +37,7 @@ def test_shipped_configs_validate_with_both_routes(monkeypatch, name) -> None:
             1.0,
             1.0,
         )
+        assert thinking.chat_temperature == 1.0
         assert (thinking.top_k, thinking.reasoning_reserve_tokens) == (-1, 2048)
         base = section.vllm_for("non_thinking")
         assert base == section.vllm_non_thinking

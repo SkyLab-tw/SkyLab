@@ -25,6 +25,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.ai.system_config import system_ai_env
 from app.ai.teacher_judge.script_executor_service import shutdown_script_executor
 from app.api.ai_capacity import (
     AIIngressMiddleware,
@@ -56,6 +57,7 @@ from app.core.request_context import RequestContextMiddleware
 from app.core.sentry import init_sentry
 from app.exceptions import AppError
 from app.infrastructure.ai import close_ai_clients
+from app.infrastructure.ai.model_capabilities import warm_up as warm_up_ai_model
 from app.infrastructure.queue import close_arq_pool, init_arq_pool
 from app.infrastructure.redis import close_redis, init_redis
 from app.infrastructure.worker import init_background_runner, shutdown_background_runner
@@ -175,6 +177,12 @@ async def lifespan(app: FastAPI):
     await init_redis()
     await init_arq_pool()
     init_background_runner()
+    # System AI 先判斷模型能力再開始服務（最多等 30 秒；判斷不出來時 System AI fail closed）
+    await warm_up_ai_model(
+        system_ai_env.vllm_model_name.strip(),
+        base_url=system_ai_env.vllm_base_url,
+        api_key=system_ai_env.vllm_api_key,
+    )
     observation_task = asyncio.create_task(_observe_runtime())
     stop_event = asyncio.Event()
     scheduler_task: asyncio.Task[None] | None = None

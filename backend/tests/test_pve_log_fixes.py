@@ -481,6 +481,16 @@ async def test_large_tool_result_is_bounded_for_agent_checker_and_resume(
             },
         )
 
+    from app.infrastructure.ai import model_capabilities
+    from app.infrastructure.ai.model_capabilities import ModelCapabilities
+
+    model_capabilities.install(
+        "gemma4-26b-a4b-it",
+        ModelCapabilities(
+            route="non_thinking",
+            wire={"chat_template_kwargs": {"enable_thinking": False}},
+        ),
+    )
     client = VLLMClient("http://offline/v1", "dummy")
     client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     monkeypatch.setattr(pve_chat_module, "vllm_client", client)

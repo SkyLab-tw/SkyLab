@@ -7,6 +7,7 @@ client 物件與 ``httpx.MockTransport``，看到的就是真正會送出的 JSO
 
 from __future__ import annotations
 
+import copy
 import json
 from typing import Any
 
@@ -15,8 +16,9 @@ import pytest
 
 from app.ai.adherence_check import check_adherence
 from app.ai.role_contracts import OutputMode, RoleContract
-from app.ai.system_config import system_ai_config
-from app.infrastructure.ai import VLLMRequestProfile, model_adapter
+from app.ai.system_config import system_ai_config, system_ai_env
+from app.infrastructure.ai import VLLMRequestProfile, model_capabilities
+from app.infrastructure.ai.model_capabilities import OFF_WIRE, ModelCapabilities
 
 BIRC = "BIRC-LLM"
 QWEN4 = "qwen4-35b-a3b"
@@ -97,10 +99,11 @@ _QWEN4_ON = {"chat_template_kwargs": {"enable_thinking": True}}
 
 _CHECKER_THINKING = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
 
-# 改動前的快照。BIRC-LLM 與 qwen4 讀到的功能參數相同（還沒有路由）；qwen4 不在
-# 舊的 llm-model-profiles.yaml 裡，基準用混合模型「非思考」的契約（enable_thinking）。
+# 改動前（68452cff）的快照，在該 commit 上實際跑過。BIRC-LLM 與 qwen4 讀到的功能
+# 參數相同（還沒有路由）；qwen4 不在舊的 llm-model-profiles.yaml 裡，基準用混合模型
+# 「非思考」的契約（enable_thinking）。
 BASELINE: dict[str, Any] = {
-    "features": dict.fromkeys((BIRC, QWEN4), _FEATURE_SETTINGS),
+    "features": {model: copy.deepcopy(_FEATURE_SETTINGS) for model in (BIRC, QWEN4)},
     "wire": {
         BIRC: {
             **{
@@ -134,30 +137,55 @@ BASELINE: dict[str, Any] = {
     },
 }
 
-EXPECTED = BASELINE
+
+def _apply_allowed_differences(baseline: dict[str, Any]) -> dict[str, Any]:
+    """改動後只允許的差異，逐項寫明；其他都要跟 BASELINE 逐字相同。"""
+    expected = copy.deepcopy(baseline)
+    # 1. BIRC-LLM（關不掉推理）的功能參數改用思考路由：low／1.0／1.0／不限 top_k；
+    #    對話用的 chat_temperature 也一起改成 1.0
+    for feature in FEATURES:
+        expected["features"][BIRC][feature].update(
+            temperature=1.0, chat_temperature=1.0, top_p=1.0, top_k=-1
+        )
+        expected["wire"][BIRC][feature]["body"].update(
+            temperature=1.0, top_p=1.0, top_k=-1
+        )
+    # 2. 預留從模型設定改成路由設定，數值仍是 2048（BASELINE 已是 +2048，不必改）
+    # 3. qwen4 的推理寫法改用 probe 定下的雙慣例（§3.3：reasoning_effort 加
+    #    chat_template_kwargs.enable_thinking），開關的意思不變
+    for feature in FEATURES:
+        expected["wire"][QWEN4][feature]["body"].update(_QWEN4_OFF_PROBED)
+    expected["wire"][QWEN4]["assistant"]["reasoning"] = _QWEN4_ON_PROBED
+    expected["wire"][QWEN4]["checker"]["reasoning"] = _QWEN4_OFF_PROBED
+    return expected
+
+
+_QWEN4_OFF_PROBED = {
+    "reasoning_effort": "none",
+    "chat_template_kwargs": {"enable_thinking": False},
+}
+_QWEN4_ON_PROBED = {
+    "reasoning_effort": "low",
+    "chat_template_kwargs": {"enable_thinking": True},
+}
+EXPECTED = _apply_allowed_differences(BASELINE)
 
 
 # ------------------------------------------------------------------ setup
 
+_RESOLVED = {
+    BIRC: ModelCapabilities(route="thinking", wire={"reasoning_effort": "low"}),
+    QWEN4: ModelCapabilities(route="non_thinking", wire=dict(OFF_WIRE)),
+}
+
 
 @pytest.fixture
 def model_setup(monkeypatch):
-    """讓轉譯層認得 BIRC-LLM 與 qwen4（改動前：qwen4 另外補一筆非思考契約）。"""
-    adapter = model_adapter
-    adapter.load_model_profiles.cache_clear()
-    config = adapter.load_model_profiles().model_dump()
-    config["models"][QWEN4] = {
-        "thinking": "none",
-        "thinking_parameter": "enable_thinking",
-        "response_formats": ["json_object", "json_schema"],
-        "native_tool_calls": True,
-        "tool_choice_modes": ["auto", "none", "required", "named"],
-    }
-    profiles = adapter.ModelProfiles.model_validate(config)
-    monkeypatch.setattr(adapter, "load_model_profiles", lambda: profiles)
+    """選定的模型就是 VLLM_MODEL_NAME，能力用 probe 對兩者會得出的結果。"""
 
     def select(model: str) -> None:
-        del model
+        monkeypatch.setattr(system_ai_env, "vllm_model_name", model)
+        model_capabilities.install(model, _RESOLVED[model])
 
     return select
 
