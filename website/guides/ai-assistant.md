@@ -68,7 +68,7 @@ Writing rules, enforced by `backend/tests/test_ai_assistant_knowledge.py`:
 | Model route | Decided automatically when the backend starts | See [System AI model routes](/guides/deployment#system-ai-model-routes) |
 | Assistant behaviour | `assistant` block in `backend/config/system-ai.json` | `thinking`, `max_rounds`, `timeout`, `temperature`, `top_p`, `max_tokens` |
 
-`assistant.thinking` (default `none`) is the reasoning level requested on every assistant call, on either route. Models that only have an on/off switch treat `low`, `medium` and `high` as on; `none` fails on a model that cannot disable reasoning. On the thinking route a 4096-token reasoning reserve is added to `max_tokens`.
+`assistant.thinking` (default `none`) is the reasoning level requested on every assistant call, on either route. Models that only have an on/off switch treat `low`, `medium` and `high` as on; `none` fails on a model that cannot disable reasoning. On the thinking route an 8192-token reasoning reserve is added to `max_tokens`.
 
 The answer guard follows the `adherence_check` block: with reasoning off on models that can disable it, and at `low` with a longer timeout and a reasoning reserve on models that cannot.
 

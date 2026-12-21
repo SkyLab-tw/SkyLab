@@ -53,6 +53,8 @@ class SystemAIVLLMConfig(BaseModel):
     thinking: ThinkingLevel = "none"
     # 推理開著時加在送出的 max_tokens 上（推理也算在上限裡），各功能預算仍只代表輸出
     reasoning_reserve_tokens: int = Field(default=0, ge=0, le=8192)
+    # 送出的 max_tokens（輸出預算加推理預留）不超過這個值；null 表示不限
+    max_request_tokens: int | None = Field(default=None, ge=1, le=32768)
 
 
 # 思考路由只寫要覆寫的欄位；取樣跟內建助手一樣用 1.0／1.0、不限 top_k
@@ -63,7 +65,7 @@ DEFAULT_VLLM_THINKING: dict[str, Any] = {
     "chat_temperature": 1.0,
     "top_p": 1.0,
     "top_k": -1,
-    "reasoning_reserve_tokens": 4096,
+    "reasoning_reserve_tokens": 8192,
 }
 
 
@@ -166,8 +168,8 @@ class AdherenceCheckConfig(BaseModel):
             temperature=0.2, top_p=0.95, top_k=64, timeout=20.0
         )
     )
-    # 關不掉推理的模型要先推理才寫結果，逾時與預留都要放寬。預留 2048 時實測仍會截斷
-    # （2026-12-21），改 4096；閘道最慢約 66 tok/s，逾時跟著放到 60 秒
+    # 關不掉推理的模型要先推理才寫結果，逾時與預留都要放寬。預留 2048、4096 時實測
+    # 仍會截斷（2026-12-21），改 8192；逾時 60 秒
     thinking: AdherenceRouteConfig = Field(
         default_factory=lambda: AdherenceRouteConfig(
             thinking="low",
@@ -175,7 +177,7 @@ class AdherenceCheckConfig(BaseModel):
             top_p=1.0,
             min_p=0.005,
             timeout=60.0,
-            reasoning_reserve_tokens=4096,
+            reasoning_reserve_tokens=8192,
         )
     )
     custom: dict[str, Any] = Field(default_factory=dict)
@@ -294,7 +296,9 @@ def request_route(
         reserve = DEFAULT_VLLM_THINKING["reasoning_reserve_tokens"]
         return RequestRoute(None, reserve if route == "thinking" else 0)
     vllm = section.vllm_for(route)
-    return RequestRoute(vllm.thinking, vllm.reasoning_reserve_tokens)
+    return RequestRoute(
+        vllm.thinking, vllm.reasoning_reserve_tokens, vllm.max_request_tokens
+    )
 
 
 def probe_spec() -> model_capabilities.ProbeSpec:

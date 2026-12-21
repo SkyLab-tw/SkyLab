@@ -32,6 +32,7 @@ class RequestRoute:
 
     thinking: ThinkingLevel | None = None
     reasoning_reserve_tokens: int = 0
+    max_request_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,7 @@ def adapt_chat_request(
     *,
     thinking: ThinkingLevel | None = None,
     reasoning_reserve_tokens: int = 0,
+    max_request_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Copy and adapt only model-owned fields; leave budgets and business data alone.
 
@@ -122,6 +124,9 @@ def adapt_chat_request(
         and type(max_tokens) is int
     ):
         wire["max_tokens"] = max_tokens + reasoning_reserve_tokens
+    if max_request_tokens is not None and type(wire.get("max_tokens")) is int:
+        # 功能設定的送出總量上限（輸出預算加推理預留）
+        wire["max_tokens"] = min(wire["max_tokens"], max_request_tokens)
     wire.pop("reasoning_effort", None)
     template_kwargs.pop("reasoning_effort", None)
     template_kwargs.pop("enable_thinking", None)

@@ -781,7 +781,7 @@ def test_live_run_warms_up_then_uses_each_feature_route(runner, monkeypatch):
     thinking = runner.model_capabilities.get("BIRC-LLM")
     profile = runner.VLLMRequestProfile
     pve = clients["pve_log"]._route(profile.CONFIGURED_TEXT, thinking)
-    assert (pve.thinking, pve.reasoning_reserve_tokens) == ("low", 4096)
+    assert (pve.thinking, pve.reasoning_reserve_tokens) == ("low", 8192)
     checker = clients["pve_log"]._route(profile.ADHERENCE_CHECK, thinking)
     expected = runner.system_ai_config.adherence_check.for_route("thinking")
-    assert checker.reasoning_reserve_tokens == expected.reasoning_reserve_tokens == 4096
+    assert checker.reasoning_reserve_tokens == expected.reasoning_reserve_tokens == 8192

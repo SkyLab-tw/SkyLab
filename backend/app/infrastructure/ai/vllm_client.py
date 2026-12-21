@@ -98,7 +98,7 @@ _PROFILE_POLICIES: Final[dict[VLLMRequestProfile, _ProfilePolicy]] = {
         ),
     ),
     VLLMRequestProfile.ADHERENCE_CHECK: _ProfilePolicy(
-        max_tokens=128,
+        max_tokens=256,
         capabilities=frozenset(
             {VLLMCapability.THINKING_CONTROL, VLLMCapability.JSON_SCHEMA}
         ),
@@ -255,6 +255,7 @@ def _prepare_request(
             payload,
             thinking=thinking if thinking is not None else route.thinking,
             reasoning_reserve_tokens=route.reasoning_reserve_tokens,
+            max_request_tokens=route.max_request_tokens,
         )
     except ModelAdapterError as exc:
         raise VLLMProfileError(str(exc)) from exc

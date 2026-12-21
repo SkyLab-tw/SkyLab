@@ -3,6 +3,8 @@
 import pytest
 
 from app.ai import system_config
+from app.infrastructure.ai.model_capabilities import ModelCapabilities
+from app.infrastructure.ai.vllm_client import VLLMRequestProfile
 
 
 def test_missing_config_file_returns_defaults(monkeypatch, tmp_path) -> None:
@@ -38,7 +40,7 @@ def test_shipped_configs_validate_with_both_routes(monkeypatch, name) -> None:
             1.0,
         )
         assert thinking.chat_temperature == 1.0
-        assert (thinking.top_k, thinking.reasoning_reserve_tokens) == (-1, 4096)
+        assert (thinking.top_k, thinking.reasoning_reserve_tokens) == (-1, 8192)
         base = section.vllm_for("non_thinking")
         assert base == section.vllm_non_thinking
         # 思考路由只覆寫推理與取樣，逾時與預算沿用功能原本的值
@@ -63,7 +65,7 @@ def test_shipped_configs_validate_with_both_routes(monkeypatch, name) -> None:
         "top_k": None,
         "min_p": 0.005,
         "timeout": 60.0,
-        "reasoning_reserve_tokens": 4096,
+        "reasoning_reserve_tokens": 8192,
     }
 
 
@@ -188,3 +190,24 @@ def test_route_conflicts_name_the_section_and_field() -> None:
     assert bad_route.route_conflicts("thinking", can_disable_reasoning=False) == [
         "pve_log.vllm_thinking.thinking='none': model cannot disable reasoning"
     ]
+
+
+def test_teacher_judge_request_cap_reaches_both_routes() -> None:
+    config = system_config.load_system_ai_config()
+    section = config.teacher_judge
+    for route in ("non_thinking", "thinking"):
+        assert section.vllm_for(route).max_request_tokens == 20000
+    assert config.pve_log.vllm_for("thinking").max_request_tokens is None
+    thinking = ModelCapabilities(route="thinking", wire={"reasoning_effort": "low"})
+    found = system_config.request_route(
+        system_config.system_ai_config.teacher_judge,
+        VLLMRequestProfile.COMPLEX_AGENT,
+        thinking,
+    )
+    assert (found.reasoning_reserve_tokens, found.max_request_tokens) == (8192, 20000)
+    checker = system_config.request_route(
+        system_config.system_ai_config.teacher_judge,
+        VLLMRequestProfile.ADHERENCE_CHECK,
+        thinking,
+    )
+    assert checker.max_request_tokens is None

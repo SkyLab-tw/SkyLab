@@ -150,13 +150,16 @@ def _apply_allowed_differences(baseline: dict[str, Any]) -> dict[str, Any]:
         expected["wire"][BIRC][feature]["body"].update(
             temperature=1.0, top_p=1.0, top_k=-1
         )
-    # 2. 預留從模型設定改成路由設定；數值依使用者 2026-12-21 決定從 2048 放大到 4096，
-    #    思考路由檢查器的逾時跟著從 40 秒放到 60 秒（實測 2048 仍會截斷）
+    # 2. 預留從模型設定改成路由設定；數值依使用者 2026-12-21 決定從 2048 放大到 8192，
+    #    思考路由檢查器的逾時從 40 秒放到 60 秒（實測 2048、4096 仍會截斷）
     for feature in FEATURES:
-        expected["wire"][BIRC][feature]["body"]["max_tokens"] += 4096 - 2048
-    expected["wire"][BIRC]["assistant"]["max_tokens"] += 4096 - 2048
-    expected["wire"][BIRC]["checker"]["max_tokens"] += 4096 - 2048
+        expected["wire"][BIRC][feature]["body"]["max_tokens"] += 8192 - 2048
+    expected["wire"][BIRC]["assistant"]["max_tokens"] += 8192 - 2048
+    expected["wire"][BIRC]["checker"]["max_tokens"] += 8192 - 2048
     expected["wire"][BIRC]["checker"]["timeout"] = 60.0
+    # 5. 檢查器輸出上限依使用者 2026-12-21 決定從 128 放大到 256，兩個模型都適用
+    for model in (BIRC, QWEN4):
+        expected["wire"][model]["checker"]["max_tokens"] += 256 - 128
     # 3. qwen4 的推理寫法改用 probe 定下的雙慣例（§3.3：reasoning_effort 加
     #    chat_template_kwargs.enable_thinking），開關的意思不變
     for feature in FEATURES:

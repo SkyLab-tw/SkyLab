@@ -21,7 +21,7 @@ from app.infrastructure.ai import VLLMRequestProfile, model_capabilities
 
 logger = logging.getLogger(__name__)
 
-ADHERENCE_MAX_TOKENS = 128
+ADHERENCE_MAX_TOKENS = 256
 
 _ROLE_POLICIES = {
     "template_recommendation": (

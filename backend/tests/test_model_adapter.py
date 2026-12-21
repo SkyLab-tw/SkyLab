@@ -283,3 +283,15 @@ def test_bad_requests_fail_locally(change, message) -> None:
 
 def test_load_model_profiles_lists_the_resolved_models() -> None:
     assert set(adapter.load_model_profiles().models) == set(_CAPABILITIES)
+
+
+def test_request_cap_limits_output_budget_plus_reasoning_reserve() -> None:
+    payload = {**_payload(THINKING), "max_tokens": 16000}
+    capped = adapter.adapt_chat_request(
+        payload, reasoning_reserve_tokens=8192, max_request_tokens=20000
+    )
+    assert capped["max_tokens"] == 20000
+    under = adapter.adapt_chat_request(
+        _payload(THINKING), reasoning_reserve_tokens=8192, max_request_tokens=20000
+    )
+    assert under["max_tokens"] == 128 + 8192
