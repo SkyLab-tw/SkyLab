@@ -20,8 +20,11 @@ export const GpuService = {
     return apiGet("/api/v1/gpu/mappings");
   },
 
-  /** 刪除 mapping */
-  deleteMapping(mappingId) {
-    return apiDelete(`/api/v1/gpu/mappings/${encodeURIComponent(mappingId)}`);
+  /** 刪除 mapping；node 用來明確指定 mapping 所屬的 PVE 連線。 */
+  deleteMapping(mappingId, node) {
+    const query = node ? `?node=${encodeURIComponent(node)}` : "";
+    return apiDelete(
+      `/api/v1/gpu/mappings/${encodeURIComponent(mappingId)}${query}`,
+    );
   },
 };

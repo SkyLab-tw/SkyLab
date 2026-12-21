@@ -452,7 +452,7 @@ function GpuMappingRow({ row, item, inExpandedSet, deleting, onToggleExpanded, o
             unitLabel,
             onToggleExpanded: () => onToggleExpanded(item.id),
             deleting,
-            onDelete: () => onDelete(item.id),
+            onDelete: () => onDelete(item.id, item.mapEntries[0]?.node),
           }}
         />
       </tr>
@@ -517,7 +517,7 @@ export default function GpuMgmtPage() {
     });
   };
 
-  const handleDelete = async (id) => {
+  const handleDelete = async (id, node) => {
     if (deleting) return;
     const ok = await confirm({
       title: t("GpuMgmtPage.deleteMappingTitle"),
@@ -528,7 +528,13 @@ export default function GpuMgmtPage() {
     if (!ok) return;
     setDeleting(true);
     try {
-      await GpuService.deleteMapping(id);
+      if (node) {
+        await GpuService.deleteMapping(id, node);
+      } else {
+        // Empty/malformed mapping rows cannot be scoped safely; the backend
+        // rejects the unscoped request instead of guessing a cluster.
+        await GpuService.deleteMapping(id);
+      }
       toast.success(t("GpuMgmtPage.deletedToast"));
       /* 等清單重新載入完才解鎖，避免使用者對已刪掉的舊列再按一次（重抓失敗沿用舊清單、不提示） */
       await gpuCache.invalidate();

@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlmodel import Session, SQLModel, create_engine
@@ -345,6 +346,28 @@ def test_exact_gpu_move_ledger_fails_closed_when_footprint_is_unreadable(
     gpu_changes["changes"] = [
         _gpu_change(disk_gb=10, target_storage="local-lvm")
     ]
+
+    with pytest.raises(CapacityError, match="exact storage footprint"):
+        pending_capacity.approved_gpu_change_machines(
+            session, exact_disk_gb=True
+        )
+
+
+def test_exact_gpu_move_ledger_rejects_unknown_disk_for_every_move(
+    session, gpu_changes, monkeypatch
+):
+    gpu_changes["changes"] = [
+        _gpu_change(target_storage="local-lvm"),
+        _gpu_change(vmid=151, target_storage="local-lvm"),
+    ]
+    monkeypatch.setattr(
+        gas,
+        "machine_footprint",
+        lambda _node, _vmid, *, session: SimpleNamespace(
+            local_disk_gb=1,
+            local_disk_known=False,
+        ),
+    )
 
     with pytest.raises(CapacityError, match="exact storage footprint"):
         pending_capacity.approved_gpu_change_machines(

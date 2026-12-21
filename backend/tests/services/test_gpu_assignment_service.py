@@ -1697,3 +1697,4 @@ def test_machine_footprint_unknown_storage_counts_as_local(
 
     assert footprint.local_disk_gb == 1024
     assert footprint.local_storages == frozenset({"nfs-x", "local-zfs"})
+    assert getattr(footprint, "local_disk_known", True) is False

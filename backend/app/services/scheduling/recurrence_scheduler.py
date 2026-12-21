@@ -708,6 +708,17 @@ def _clear_auto_stop(resource: Resource) -> None:
 
 
 def _stop_one(*, resource: Resource) -> None:
+    with Session(engine) as session:
+        with operation_lease_service.lease(
+            session,
+            resource.vmid,
+            "scheduled_stop",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            return _stop_one_unlocked(resource=resource)
+
+
+def _stop_one_unlocked(*, resource: Resource) -> None:
     """先送優雅關機；超過 FORCE_STOP_AFTER_SECONDS 仍在跑就強制斷電。
 
     proxmox_service.control 不等 PVE 任務結果，送出 shutdown 不代表機器

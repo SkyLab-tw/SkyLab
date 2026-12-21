@@ -40,7 +40,7 @@ from app.services.proxmox import (
     gpu_service,
     proxmox_service,
 )
-from app.services.resource import guest_ssh_login
+from app.services.resource import guest_ssh_login, operation_lease_service
 from app.services.template import password_policy
 from app.services.user import audit_service
 from app.services.vm import placement_support, vm_request_placement_service
@@ -258,7 +258,8 @@ def _build_gpu_hostpci(
             # 連線上重新讀 mapping 與用量，不能先拿其他叢集的同名 mapping。
             gpu_detail = gpu_service.get_gpu_mapping(mapping_id, node=node)
         else:
-            # 保留舊呼叫端的相容預設；有實際 node 時絕不走 node-blind 查詢。
+            # The service rejects this legacy unscoped form instead of guessing
+            # a cluster; older test doubles may still provide a scoped detail.
             gpu_detail = gpu_service.get_gpu_mapping(mapping_id)
         mdev_status = mdev_status_of(gpu_detail)
         is_mdev = mdev_status == "mdev"
@@ -406,6 +407,8 @@ def _gpu_mapping_nodes(
         return set()
 
     if node is None:
+        # The service rejects this legacy unscoped form instead of guessing a
+        # cluster; older test doubles may still provide a scoped detail.
         mapping = gpu_service.get_gpu_mapping(str(mapping_id))
     else:
         # 同名 mapping 可能存在於多個叢集；指定 node 時只查它的連線。
@@ -797,11 +800,17 @@ def create_lxc(
             result = proxmox_service.create_lxc(target_node, **config)
             created = True
 
-        firewall_service.setup_default_rules(target_node, vmid, "lxc")
-        if lxc_data.start:
-            # 開機失敗走下方 except 整台回滾，與範本克隆路徑一致
-            proxmox_service.control(target_node, vmid, "lxc", "start")
-            _open_lxc_ssh_login(target_node, vmid, public_key)
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "provision_lxc",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            firewall_service.setup_default_rules(target_node, vmid, "lxc")
+            if lxc_data.start:
+                # 開機失敗走下方 except 整台回滾，與範本克隆路徑一致
+                proxmox_service.control(target_node, vmid, "lxc", "start")
+                _open_lxc_ssh_login(target_node, vmid, public_key)
 
         db_lxc_resource = resource_repo.create_resource(
             session=session,
@@ -984,37 +993,45 @@ def create_vm(
             )
             created = True
 
-        config_updates = {
-            "cores": vm_data.cores,
-            "memory": vm_data.memory,
-            "cipassword": vm_data.password,
-            "sshkeys": quote(public_key, safe=""),
-            "ciupgrade": 0,
-            **_vm_net_config(net_cfg, allocated_ip),
-        }
-        # Windows 範本不帶 username（帳號由 cloudbase-init 設定檔固定）
-        if vm_data.username:
-            config_updates["ciuser"] = vm_data.username
-        gpu_mapping_id = getattr(vm_data, "gpu_mapping_id", None)
-        if gpu_mapping_id:
-            config_updates["hostpci0"] = build_gpu_hostpci_for_vm(
-                target_node,
-                new_vmid,
-                gpu_mapping_id,
-                getattr(vm_data, "gpu_mdev_profile", None),
+        with operation_lease_service.lease(
+            session,
+            new_vmid,
+            "provision_vm",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            config_updates = {
+                "cores": vm_data.cores,
+                "memory": vm_data.memory,
+                "cipassword": vm_data.password,
+                "sshkeys": quote(public_key, safe=""),
+                "ciupgrade": 0,
+                **_vm_net_config(net_cfg, allocated_ip),
+            }
+            # Windows 範本不帶 username（帳號由 cloudbase-init 設定檔固定）
+            if vm_data.username:
+                config_updates["ciuser"] = vm_data.username
+            gpu_mapping_id = getattr(vm_data, "gpu_mapping_id", None)
+            if gpu_mapping_id:
+                config_updates["hostpci0"] = build_gpu_hostpci_for_vm(
+                    target_node,
+                    new_vmid,
+                    gpu_mapping_id,
+                    getattr(vm_data, "gpu_mdev_profile", None),
+                )
+            _ensure_resource_stopped(target_node, new_vmid, "qemu")
+            proxmox_service.update_config(
+                target_node, new_vmid, "qemu", **config_updates
             )
-        _ensure_resource_stopped(target_node, new_vmid, "qemu")
-        proxmox_service.update_config(target_node, new_vmid, "qemu", **config_updates)
 
-        _resize_clone_disk_if_needed(
-            target_node, new_vmid, vm_data.template_id, vm_data.disk_size
-        )
+            _resize_clone_disk_if_needed(
+                target_node, new_vmid, vm_data.template_id, vm_data.disk_size
+            )
 
-        firewall_service.setup_default_rules(target_node, new_vmid, "qemu")
+            firewall_service.setup_default_rules(target_node, new_vmid, "qemu")
 
-        if vm_data.start:
-            proxmox_service.control(target_node, new_vmid, "qemu", "start")
-            guest_ssh_login.schedule_after_start(target_node, new_vmid, "qemu")
+            if vm_data.start:
+                proxmox_service.control(target_node, new_vmid, "qemu", "start")
+                guest_ssh_login.schedule_after_start(target_node, new_vmid, "qemu")
 
         db_vm_resource = resource_repo.create_resource(
             session=session,

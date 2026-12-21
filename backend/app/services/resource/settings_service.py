@@ -27,6 +27,7 @@ from app.schemas.resource_settings import (
     ResourceSpecsPublic,
 )
 from app.services.proxmox import proxmox_service
+from app.services.resource import operation_lease_service
 from app.services.resource._guest_helpers import (
     is_running,
     read_config,
@@ -199,6 +200,7 @@ def _pick_cdrom_slot(config: dict[str, Any], current_slot: str | None) -> str:
     raise BadRequestError(t("resource_settings.noFreeCdromSlot"))
 
 
+@operation_lease_service.leased_writer("boot_options")
 def update_boot_options(
     *,
     session: Session,

@@ -8,17 +8,22 @@ short transaction, while Proxmox calls happen after acquire has committed.
 
 from __future__ import annotations
 
+import logging
+import threading
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
+from functools import wraps
+from typing import ParamSpec, TypeVar
 
 from sqlmodel import Session
 
 from app.core.config import settings
 from app.core.i18n import t
-from app.exceptions import ConflictError
+from app.exceptions import ConflictError, PveTaskFailedError
 from app.models.resource_operation_lease import ResourceOperationLease
 from app.repositories import resource_operation_lease as lease_repo
 
@@ -34,6 +39,11 @@ _current_owner: ContextVar[str | None] = ContextVar(
 _current_lease_details: ContextVar[tuple[str, str, int] | None] = ContextVar(
     "resource_operation_lease_details", default=None
 )
+_current_unresolved_check: ContextVar[Callable[[], bool] | None] = ContextVar(
+    "resource_operation_lease_unresolved", default=None
+)
+
+logger = logging.getLogger(__name__)
 
 
 def new_owner(operation: str) -> str:
@@ -184,6 +194,9 @@ def ensure_current_owner(
     ttl_seconds: int | None = None,
 ) -> None:
     """Require and renew the current operation's lease with its original TTL."""
+    unresolved_check = _current_unresolved_check.get()
+    if unresolved_check is not None and unresolved_check():
+        raise _busy()
     details = _current_lease_details.get()
     if details is None:
         raise _busy()
@@ -225,12 +238,161 @@ def lease(
         raise _busy()
     token = _current_owner.set(owner)
     details_token = _current_lease_details.set((owner, operation, ttl_seconds))
+    unresolved: set[str] = set()
+    unresolved_lock = threading.Lock()
+
+    def has_unresolved() -> bool:
+        with unresolved_lock:
+            return bool(unresolved)
+
+    unresolved_token = _current_unresolved_check.set(has_unresolved)
+
+    def open_lease_session() -> Session:
+        if isinstance(session, Session):
+            bind = session.get_bind()
+            engine = getattr(bind, "engine", bind)
+            return Session(bind=engine)
+        # Production callers always provide a real Session.  This branch keeps
+        # the existing session-like test doubles usable without sharing a
+        # SQLAlchemy session between threads.
+        return session
+
+    def release_lease() -> None:
+        lease_session = open_lease_session()
+        try:
+            release(lease_session, vmid, operation, owner)
+        finally:
+            if lease_session is not session:
+                lease_session.close()
+
+    def finish_task(task_id: str) -> None:
+        # Keep retrying a failed release rather than dropping the fencing
+        # record and allowing a new owner while the old UPID is still live.
+        while True:
+            with unresolved_lock:
+                unresolved.discard(task_id)
+                done = not unresolved
+            if not done:
+                return
+            try:
+                release_lease()
+                return
+            except Exception:
+                with unresolved_lock:
+                    # A failed release must keep subsequent owner checks fenced
+                    # while the watcher retries; do not reopen the VM early.
+                    unresolved.add(task_id)
+                logger.exception(
+                    "Failed to release operation lease for vmid=%s after task %s",
+                    vmid,
+                    task_id,
+                )
+                time.sleep(1)
+
+    def watch_task(task_id: str, wait: Callable[[], object]) -> None:
+        while True:
+            try:
+                wait()
+            except PveTaskFailedError:
+                # A non-OK exit status still proves that the UPID stopped.
+                break
+            except ConflictError:
+                # The owner token was lost or expired.  Do not release or
+                # renew somebody else's lease; leave the fencing record in
+                # place and fail closed for this attempt.
+                logger.error(
+                    "Lease ownership was lost while watching task %s for vmid=%s",
+                    task_id,
+                    vmid,
+                )
+                return
+            except Exception as exc:
+                logger.warning(
+                    "Task %s is still unresolved for vmid=%s: %s",
+                    task_id,
+                    vmid,
+                    exc,
+                )
+                time.sleep(0.1)
+                continue
+            else:
+                break
+        finish_task(task_id)
+
+    def retain_task(task_id: str, wait: Callable[[], object]) -> None:
+        with unresolved_lock:
+            if task_id in unresolved:
+                return
+            unresolved.add(task_id)
+        threading.Thread(
+            target=watch_task,
+            args=(task_id, wait),
+            name=f"pve-lease-watch-{vmid}",
+            daemon=True,
+        ).start()
+
+    # Import lazily to keep the lease repository independent of Proxmox client
+    # initialization.  The callback uses short independent transactions just
+    # like the initial acquire and the final release.
+    from app.infrastructure.proxmox import operations as proxmox_operations
+
+    def renew_during_poll() -> float:
+        ensure_owner(
+            session,
+            vmid,
+            owner,
+            operation=operation,
+            ttl_seconds=ttl_seconds,
+        )
+        # Poll often enough that the next renewal happens before expiry, even
+        # when PVE's configured task interval is longer than the lease TTL.
+        return max(0.05, ttl_seconds / 3)
+
+    policy = proxmox_operations.TaskWaitPolicy(
+        renew=renew_during_poll, on_unresolved=retain_task
+    )
     try:
-        yield owner
+        with proxmox_operations.task_wait_policy(policy):
+            yield owner
     finally:
+        pending = has_unresolved()
         _current_owner.reset(token)
         _current_lease_details.reset(details_token)
-        release(session, vmid, operation, owner)
+        _current_unresolved_check.reset(unresolved_token)
+        if not pending:
+            release(session, vmid, operation, owner)
+
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def leased_writer(
+    operation: str, *, ttl_seconds: int = DEFAULT_TTL_SECONDS
+) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Run a keyword-called resource writer under the shared per-VM lease.
+
+    The decorator deliberately requires ``session`` and ``vmid`` keyword
+    arguments.  Resource writer entry points already use that calling
+    convention; failing loudly here is safer than silently skipping the mutex
+    for a compatibility caller.
+    """
+
+    def decorator(func: Callable[P, R]) -> Callable[P, R]:
+        @wraps(func)
+        def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+            if "session" not in kwargs or "vmid" not in kwargs:
+                raise ValueError(
+                    f"{func.__name__} must be called with session and vmid keywords"
+                )
+            session = kwargs["session"]
+            vmid = int(kwargs["vmid"])
+            with lease(session, vmid, operation, ttl_seconds=ttl_seconds):
+                return func(*args, **kwargs)
+
+        return wrapped
+
+    return decorator
 
 
 __all__ = [
@@ -242,6 +404,7 @@ __all__ = [
     "ensure_current_owner",
     "ensure_owner",
     "is_held",
+    "leased_writer",
     "lease",
     "new_owner",
     "release",

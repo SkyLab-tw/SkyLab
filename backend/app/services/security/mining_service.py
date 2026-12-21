@@ -13,6 +13,7 @@ import html as html_lib
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from typing import Any, Literal
 
 from sqlmodel import Session, select
@@ -38,6 +39,7 @@ from app.repositories import mining as mining_repo
 from app.repositories import resource as resource_repo
 from app.services.governance.snapshot_cleanup_policy import MINING_SNAPSHOT_PREFIX
 from app.services.proxmox import gpu_assignment_service, proxmox_service
+from app.services.resource import operation_lease_service
 from app.services.security.mining_policy import (
     MiningAction,
     cpu_stats,
@@ -221,17 +223,24 @@ def _snapshot_evidence(incident: MiningIncident, *, now: datetime) -> str | None
     """存證快照 — best-effort：逾時/失敗回 None，絕不拋出。"""
     snapname = f"{MINING_SNAPSHOT_PREFIX}{now:%Y%m%d%H%M}"
     try:
-        proxmox_service.create_snapshot(
-            incident.node,
-            incident.vmid,
-            _resource_type(incident.resource_type),
-            wait_timeout_seconds=SNAPSHOT_WAIT_TIMEOUT_SECONDS,
-            snapname=snapname,
-            description=(
-                f"Mining evidence (auto) — avg CPU {incident.avg_cpu:.1f}% "
-                f"over {incident.window_hours}h"
-            ),
-        )
+        with Session(engine) as session:
+            with operation_lease_service.lease(
+                session,
+                incident.vmid,
+                "mining_evidence",
+                ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+            ):
+                proxmox_service.create_snapshot(
+                    incident.node,
+                    incident.vmid,
+                    _resource_type(incident.resource_type),
+                    wait_timeout_seconds=SNAPSHOT_WAIT_TIMEOUT_SECONDS,
+                    snapname=snapname,
+                    description=(
+                        f"Mining evidence (auto) — avg CPU {incident.avg_cpu:.1f}% "
+                        f"over {incident.window_hours}h"
+                    ),
+                )
         return snapname
     except Exception:
         logger.warning(
@@ -303,12 +312,18 @@ def _delete_evidence_snapshot(
     if not snapname:
         return None
     try:
-        proxmox_service.delete_snapshot(
-            incident.node,
+        with operation_lease_service.lease(
+            session,
             incident.vmid,
-            _resource_type(incident.resource_type),
-            snapname,
-        )
+            "mining_evidence_delete",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            proxmox_service.delete_snapshot(
+                incident.node,
+                incident.vmid,
+                _resource_type(incident.resource_type),
+                snapname,
+            )
     except Exception as exc:
         logger.warning(
             "Failed to delete mining evidence snapshot '%s' for vmid=%s: %s",
@@ -424,6 +439,25 @@ def _notify_incident(
             )
 
 
+def _leased_mining_response(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        session = kwargs.get("session", args[0] if args else None)
+        incident = kwargs.get("incident", args[1] if len(args) > 1 else None)
+        if session is None or incident is None:
+            raise ValueError("mining response requires session and incident")
+        with operation_lease_service.lease(
+            session,
+            incident.vmid,
+            "mining_response",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            return func(*args, **kwargs)
+
+    return wrapped
+
+
+@_leased_mining_response
 def respond_to_incident(
     session: Session,
     incident: MiningIncident,
@@ -524,6 +558,25 @@ def ban_incident(
     return incident
 
 
+def _leased_mining_dismiss(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        session = kwargs["session"]
+        incident = _get_open_incident_for_review(
+            session, kwargs["incident_id"]
+        )
+        with operation_lease_service.lease(
+            session,
+            incident.vmid,
+            "mining_dismiss",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            return func(*args, **kwargs)
+
+    return wrapped
+
+
+@_leased_mining_dismiss
 def dismiss_incident(
     *,
     session: Session,

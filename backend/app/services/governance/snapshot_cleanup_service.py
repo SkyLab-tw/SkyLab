@@ -22,6 +22,7 @@ from app.services.governance.snapshot_cleanup_policy import (
     is_cleanup_eligible,
 )
 from app.services.proxmox import proxmox_service
+from app.services.resource import operation_lease_service
 from app.services.user import audit_service
 from app.utils import send_email
 
@@ -199,9 +200,15 @@ def process_snapshot_cleanup() -> int:
                             mining_closed_at=(closed_incidents or {}).get(snap_name),
                         ):
                             continue
-                        proxmox_service.delete_snapshot(
-                            node, resource.vmid, rtype, str(snap.get("name"))
-                        )
+                        with operation_lease_service.lease(
+                            session,
+                            resource.vmid,
+                            "snapshot_cleanup",
+                            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+                        ):
+                            proxmox_service.delete_snapshot(
+                                node, resource.vmid, rtype, str(snap.get("name"))
+                            )
                         is_evidence = snap_name.startswith(MINING_SNAPSHOT_PREFIX)
                         _audit_and_notify(
                             session,

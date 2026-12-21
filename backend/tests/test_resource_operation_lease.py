@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
@@ -14,6 +15,8 @@ from sqlmodel import Session, SQLModel, create_engine
 
 import app.models  # noqa: F401  (register every table for create_all)
 from app.exceptions import ConflictError
+from app.infrastructure.proxmox import client as proxmox_client
+from app.infrastructure.proxmox import operations
 from app.models import (
     Resource,
     ResourceOperationLease,
@@ -323,3 +326,203 @@ def test_concurrent_acquire_has_single_winner(tmp_path) -> None:
 
     assert all(isinstance(result, bool) for result in results), results
     assert sum(result is True for result in results) == 1, results
+
+
+# ---------------------------------------------------------------------------
+# I-02: a lease covers the PVE UPID, not just the Python function call.
+# ---------------------------------------------------------------------------
+
+
+class _FakeTaskResource:
+    def __init__(self, upid: str, statuses: list[dict], on_running) -> None:
+        self.upid = upid
+        self._statuses = list(statuses)
+        self._on_running = on_running
+        self.status_calls = 0
+        self.config_writes: list[dict] = []
+        self.snapshot_calls: list[str] = []
+        self.status = SimpleNamespace(
+            start=SimpleNamespace(post=lambda: self.upid),
+            reboot=SimpleNamespace(post=lambda: self.upid),
+            stop=SimpleNamespace(post=lambda: self.upid),
+            shutdown=SimpleNamespace(post=lambda: self.upid),
+            reset=SimpleNamespace(post=lambda: self.upid),
+        )
+        self.config = SimpleNamespace(put=lambda **params: self.config_writes.append(params))
+        self.snapshot = SimpleNamespace(post=lambda **params: self.upid)
+
+    def get_task_status(self) -> dict:
+        self.status_calls += 1
+        result = self._statuses.pop(0) if self._statuses else {
+            "status": "stopped",
+            "exitstatus": "OK",
+        }
+        if result.get("status") == "running":
+            self._on_running()
+        return result
+
+
+class _FakePve:
+    def __init__(self, resource: _FakeTaskResource) -> None:
+        self.resource = resource
+        self.task = SimpleNamespace(
+            status=SimpleNamespace(get=resource.get_task_status),
+            log=SimpleNamespace(get=lambda: []),
+        )
+
+    def nodes(self, _node: str):
+        return self
+
+    def qemu(self, _vmid: int):
+        return self.resource
+
+    def tasks(self, _upid: str):
+        return self.task
+
+
+def _install_fake_pve(monkeypatch: pytest.MonkeyPatch, fake: _FakePve, interval: float) -> None:
+    monkeypatch.setattr(operations, "get_proxmox_api_for_node", lambda _node: fake)
+    monkeypatch.setattr(proxmox_client, "get_proxmox_api_for_node", lambda _node: fake)
+    monkeypatch.setattr(proxmox_client, "get_connection_id_for_node", lambda _node: 1)
+    monkeypatch.setattr(
+        proxmox_client,
+        "get_proxmox_settings",
+        lambda _connection_id: SimpleNamespace(task_check_interval=interval),
+    )
+
+
+def _lease_engine(tmp_path):
+    from sqlmodel import create_engine
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'task-lease.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    SQLModel.metadata.create_all(engine)
+    return engine
+
+
+def test_control_without_timeout_waits_for_upid_inside_lease(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = _lease_engine(tmp_path)
+    resource = _FakeTaskResource(
+        "UPID:start",
+        [{"status": "stopped", "exitstatus": "OK"}],
+        lambda: None,
+    )
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+
+    with Session(engine) as session:
+        with leases.lease(session, 150, "resource_control", ttl_seconds=60):
+            operations.control("pve", 150, "qemu", "start")
+
+    assert resource.status_calls == 1
+    assert resource.config_writes == [{"onboot": 1}]
+
+
+def test_delayed_upid_renews_lease_beyond_ttl(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = _lease_engine(tmp_path)
+    competitor_results: list[bool] = []
+
+    def competing_acquire() -> None:
+        with Session(engine) as other:
+            competitor_results.append(
+                leases.acquire(other, 150, "snapshot", "competitor", 60)
+            )
+
+    resource = _FakeTaskResource(
+        "UPID:start",
+        [
+            {"status": "running"},
+            {"status": "running"},
+            {"status": "stopped", "exitstatus": "OK"},
+        ],
+        competing_acquire,
+    )
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 1.05)
+
+    with Session(engine) as session:
+        with leases.lease(session, 150, "resource_control", ttl_seconds=1):
+            operations.control(
+                "pve", 150, "qemu", "start", wait_timeout_seconds=5
+            )
+
+    assert resource.status_calls == 3
+    assert competitor_results == [False, False]
+    with Session(engine) as other:
+        assert leases.acquire(other, 150, "snapshot", "competitor", 60) is True
+
+
+def test_snapshot_wait_renews_lease_beyond_ttl(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = _lease_engine(tmp_path)
+    competitor_results: list[bool] = []
+
+    def competing_acquire() -> None:
+        with Session(engine) as other:
+            competitor_results.append(
+                leases.acquire(other, 150, "gpu_apply", "competitor", 60)
+            )
+
+    resource = _FakeTaskResource(
+        "UPID:snapshot",
+        [{"status": "running"}, {"status": "running"}, {"status": "stopped", "exitstatus": "OK"}],
+        competing_acquire,
+    )
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 1.05)
+
+    with Session(engine) as session:
+        with leases.lease(session, 150, "snapshot", ttl_seconds=1):
+            operations.create_snapshot("pve", 150, "qemu", snapname="lab1")
+
+    assert resource.status_calls == 3
+    assert competitor_results == [False, False]
+    with Session(engine) as other:
+        assert leases.acquire(other, 150, "gpu_apply", "competitor", 60) is True
+
+
+def test_timeout_leaves_lease_fenced_until_task_completes(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    engine = _lease_engine(tmp_path)
+    resource = _FakeTaskResource(
+        "UPID:start",
+        [{"status": "running"} for _ in range(100)],
+        lambda: None,
+    )
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.01)
+
+    with Session(engine) as session:
+        with pytest.raises(TimeoutError):
+            with leases.lease(session, 150, "resource_control", ttl_seconds=60):
+                operations.control(
+                    "pve", 150, "qemu", "start", wait_timeout_seconds=0.05
+                )
+        with Session(engine) as other:
+            assert leases.acquire(other, 150, "snapshot", "competitor", 60) is False
+
+        # The original task is still running.  Once PVE confirms completion,
+        # the fencing watcher releases only the original owner's lease.
+        resource._statuses = [{"status": "stopped", "exitstatus": "OK"}]
+        deadline = time.monotonic() + 3
+        acquired = False
+        while time.monotonic() < deadline and not acquired:
+            with Session(engine) as other:
+                acquired = leases.acquire(
+                    other, 150, "snapshot", "competitor", 60
+                )
+            if not acquired:
+                time.sleep(0.02)
+        assert acquired is True
+        with Session(engine) as other:
+            leases.release(other, 150, "snapshot", "competitor")

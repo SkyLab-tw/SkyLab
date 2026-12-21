@@ -24,26 +24,57 @@ def list_gpu_mappings(current_user: AdminUser):
 
 
 @router.get("/mappings/{mapping_id}", response_model=GPUMappingDetail)
-def get_gpu_mapping(mapping_id: str, current_user: AdminUser):
-    """Get details of a specific GPU mapping (admin only)."""
-    return gpu_service.get_gpu_mapping(mapping_id)
+def get_gpu_mapping(
+    mapping_id: str,
+    current_user: AdminUser,
+    node: str | None = None,
+    connection_id: int | None = None,
+):
+    """Get details within an explicit node/connection scope (admin only)."""
+    scope = {}
+    if node is not None:
+        scope["node"] = node
+    if connection_id is not None:
+        scope["connection_id"] = connection_id
+    return gpu_service.get_gpu_mapping(mapping_id, **scope)
 
 
 @router.post("/mappings", status_code=201)
-def create_gpu_mapping(body: GPUMappingCreate, current_user: AdminUser):
-    """Create a new PCI resource mapping (admin only)."""
+def create_gpu_mapping(
+    body: GPUMappingCreate,
+    current_user: AdminUser,
+    node: str | None = None,
+    connection_id: int | None = None,
+):
+    """Create a new PCI resource mapping in an explicit scope (admin only)."""
+    scope = {}
+    if node is not None:
+        scope["node"] = node
+    if connection_id is not None:
+        scope["connection_id"] = connection_id
     gpu_service.create_gpu_mapping(
         mapping_id=body.id,
         description=body.description,
         map_entries=body.map,
+        **scope,
     )
     return {"message": f"GPU mapping '{body.id}' created"}
 
 
 @router.delete("/mappings/{mapping_id}")
-def delete_gpu_mapping(mapping_id: str, current_user: AdminUser):
-    """Delete a PCI resource mapping (admin only)."""
-    gpu_service.delete_gpu_mapping(mapping_id)
+def delete_gpu_mapping(
+    mapping_id: str,
+    current_user: AdminUser,
+    node: str | None = None,
+    connection_id: int | None = None,
+):
+    """Delete a PCI resource mapping in an explicit scope (admin only)."""
+    scope = {}
+    if node is not None:
+        scope["node"] = node
+    if connection_id is not None:
+        scope["connection_id"] = connection_id
+    gpu_service.delete_gpu_mapping(mapping_id, **scope)
     return {"message": f"GPU mapping '{mapping_id}' deleted"}
 
 

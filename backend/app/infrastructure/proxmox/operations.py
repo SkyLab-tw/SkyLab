@@ -14,13 +14,19 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx
 from sqlalchemy import text
 
-from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
+from app.exceptions import (
+    BadRequestError,
+    NotFoundError,
+    ProxmoxError,
+    PveTaskFailedError,
+)
 from app.infrastructure.proxmox import (
     ProxmoxSettings,
     basic_blocking_task_status,
@@ -38,6 +44,74 @@ from app.infrastructure.proxmox import (
 logger = logging.getLogger(__name__)
 
 ResourceType = Literal["qemu", "lxc"]
+
+
+@dataclass(frozen=True)
+class TaskWaitPolicy:
+    """Lease-aware task waiting supplied by the service layer.
+
+    Infrastructure remains independent of the lease database: the service
+    supplies a renewal callback, and this module only asks for it while a PVE
+    task is being polled.  Outside such a context the original fire-and-forget
+    and timeout behavior is unchanged.
+    """
+
+    renew: Callable[[], float | None]
+    on_unresolved: Callable[[str, Callable[[], Any]], None] | None = None
+
+
+_task_wait_policy: ContextVar[TaskWaitPolicy | None] = ContextVar(
+    "proxmox_task_wait_policy", default=None
+)
+
+
+@contextmanager
+def task_wait_policy(policy: TaskWaitPolicy) -> Iterator[None]:
+    token = _task_wait_policy.set(policy)
+    try:
+        yield
+    finally:
+        _task_wait_policy.reset(token)
+
+
+def _wait_for_task(
+    node: str,
+    task: str,
+    *,
+    timeout_seconds: float | None = None,
+    always: bool = False,
+) -> dict:
+    """Wait for a UPID, renewing the current operation lease when present."""
+    policy = _task_wait_policy.get()
+    if policy is not None and task:
+        def wait_for_completion() -> dict:
+            return basic_blocking_task_status(
+                node, task, wait_callback=policy.renew
+            )
+
+        try:
+            return basic_blocking_task_status(
+                node,
+                task,
+                timeout_seconds=timeout_seconds,
+                wait_callback=policy.renew,
+            )
+        except PveTaskFailedError:
+            # The task is already stopped; there is no live UPID to fence.
+            raise
+        except Exception:
+            # Timeout, outage, or an unknown HTTP result does not prove task
+            # completion.  The lease service starts an owner-checked watcher.
+            if policy.on_unresolved is not None:
+                policy.on_unresolved(task, wait_for_completion)
+            raise
+    if always and timeout_seconds is None:
+        return basic_blocking_task_status(node, task)
+    if timeout_seconds is not None:
+        return basic_blocking_task_status(
+            node, task, timeout_seconds=timeout_seconds
+        )
+    return basic_blocking_task_status(node, task)
 
 
 class ProxmoxConnectionUnavailableError(ProxmoxError):
@@ -839,9 +913,14 @@ def control(
     stop/shutdown/suspend → 0），見 :func:`sync_onboot`。
     """
     upid = getattr(_resource_api(node, vmid, resource_type).status, action).post()
-    if wait_timeout_seconds is not None and upid:
-        basic_blocking_task_status(
-            node, str(upid), timeout_seconds=wait_timeout_seconds
+    if upid and (
+        wait_timeout_seconds is not None or _task_wait_policy.get() is not None
+    ):
+        _wait_for_task(
+            node,
+            str(upid),
+            timeout_seconds=wait_timeout_seconds,
+            always=True,
         )
     sync_onboot(node, vmid, resource_type, action)
 
@@ -990,7 +1069,9 @@ def create_snapshot(
 ) -> str:
     _validate_snapname(params.get("snapname"))
     task = _resource_api(node, vmid, resource_type).snapshot.post(**params)
-    basic_blocking_task_status(node, task, timeout_seconds=wait_timeout_seconds)
+    _wait_for_task(
+        node, task, timeout_seconds=wait_timeout_seconds, always=True
+    )
     return task
 
 
@@ -999,7 +1080,7 @@ def delete_snapshot(
 ) -> str:
     _validate_snapname(snapname)
     task = _resource_api(node, vmid, resource_type).snapshot(snapname).delete()
-    basic_blocking_task_status(node, task)
+    _wait_for_task(node, task, always=True)
     return task
 
 
@@ -1008,7 +1089,7 @@ def rollback_snapshot(
 ) -> str:
     _validate_snapname(snapname)
     task = _resource_api(node, vmid, resource_type).snapshot(snapname).rollback.post()
-    basic_blocking_task_status(node, task)
+    _wait_for_task(node, task, always=True)
     return task
 
 
@@ -1073,7 +1154,9 @@ def create_backup(
         "notes-template": notes,
     }
     task = get_proxmox_api_for_node(node).nodes(node).vzdump.post(**params)
-    basic_blocking_task_status(node, task, timeout_seconds=wait_timeout_seconds)
+    _wait_for_task(
+        node, task, timeout_seconds=wait_timeout_seconds, always=True
+    )
     return task
 
 
@@ -1112,7 +1195,9 @@ def restore_backup(
             if unprivileged is not None:
                 params["unprivileged"] = 1 if unprivileged else 0
             task = proxmox.nodes(node).lxc.post(**params)
-        basic_blocking_task_status(node, task, timeout_seconds=wait_timeout_seconds)
+        _wait_for_task(
+            node, task, timeout_seconds=wait_timeout_seconds, always=True
+        )
     finally:
         # 還原會重建機器：成功或半途失敗，快取的叢集清單都不可信
         invalidate_cluster_resources_cache()
@@ -1139,7 +1224,9 @@ def delete_backup(
         logger.debug("Could not clear protection on backup %s", volid, exc_info=True)
     result = volume.delete()
     if isinstance(result, str) and result.startswith("UPID:"):
-        basic_blocking_task_status(node, result, timeout_seconds=wait_timeout_seconds)
+        _wait_for_task(
+            node, result, timeout_seconds=wait_timeout_seconds, always=True
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1173,7 +1260,9 @@ def migrate_vm(
     try:
         task = _resource_api(node, vmid, "qemu").migrate.post(**params)
         try:
-            basic_blocking_task_status(node, task, timeout_seconds=timeout_seconds)
+            _wait_for_task(
+                node, task, timeout_seconds=timeout_seconds, always=True
+            )
         except TimeoutError as exc:
             raise ProxmoxError(
                 f"Migration of VM {vmid} from {node} to {target} (task {task}) "
@@ -1216,7 +1305,7 @@ def delete_resource(
 ) -> str:
     task = _resource_api(node, vmid, resource_type).delete(**params)
     try:
-        basic_blocking_task_status(node, task)
+        _wait_for_task(node, task, always=True)
     finally:
         invalidate_cluster_resources_cache()
     return task
@@ -1324,7 +1413,7 @@ def create_lxc(node: str, **config) -> str:
     proxmox = get_proxmox_api_for_node(node)
     task = proxmox.nodes(node).lxc.create(**config)
     try:
-        basic_blocking_task_status(node, task)
+        _wait_for_task(node, task, always=True)
     finally:
         invalidate_cluster_resources_cache()
     return task
@@ -1340,7 +1429,7 @@ def clone_vm(node: str, template_id: int, **clone_config) -> str:
     proxmox = get_proxmox_api_for_node(node)
     task = proxmox.nodes(node).qemu(template_id).clone.post(**clone_config)
     try:
-        basic_blocking_task_status(node, task)
+        _wait_for_task(node, task, always=True)
         _clear_inherited_template_marks(
             str(clone_config.get("target") or node), int(clone_config["newid"]), "qemu"
         )
@@ -1358,7 +1447,7 @@ def clone_lxc(node: str, template_id: int, **clone_config) -> str:
     with clone_source_lock(template_id):
         task = proxmox.nodes(node).lxc(template_id).clone.post(**clone_config)
         try:
-            basic_blocking_task_status(node, task)
+            _wait_for_task(node, task, always=True)
             _clear_inherited_template_marks(
                 str(clone_config.get("target") or node),
                 int(clone_config["newid"]),

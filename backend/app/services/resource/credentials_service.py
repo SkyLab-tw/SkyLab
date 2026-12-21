@@ -31,6 +31,7 @@ from app.schemas.resource_settings import (
     SshKeyRegenerateResponse,
 )
 from app.services.proxmox import proxmox_service
+from app.services.resource import operation_lease_service
 from app.services.resource._guest_helpers import (
     is_running,
     read_config,
@@ -299,6 +300,7 @@ def get_ssh_key(
     )
 
 
+@operation_lease_service.leased_writer("credential_reset_password")
 def reset_password(
     *,
     session: Session,
@@ -385,6 +387,7 @@ def reset_password(
     )
 
 
+@operation_lease_service.leased_writer("credential_regenerate_key")
 def regenerate_ssh_key(
     *,
     session: Session,
@@ -454,6 +457,7 @@ def _keys_message(applied: bool) -> str:
     )
 
 
+@operation_lease_service.leased_writer("credential_add_key")
 def add_authorized_key(
     *,
     session: Session,
@@ -485,6 +489,7 @@ def add_authorized_key(
     )
 
 
+@operation_lease_service.leased_writer("credential_remove_key")
 def remove_authorized_key(
     *,
     session: Session,

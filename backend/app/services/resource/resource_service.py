@@ -156,6 +156,7 @@ def start_window_state(
     return None, start_at, end_at
 
 
+@operation_lease_service.leased_writer("lxc_platform_key")
 def ensure_lxc_platform_key(*, session: Session, node: str, vmid: int) -> bool:
     """Ensure the DB-managed platform key is present after an LXC start.
 
@@ -190,6 +191,7 @@ def ensure_lxc_platform_key(*, session: Session, node: str, vmid: int) -> bool:
         return False
 
 
+@operation_lease_service.leased_writer("lxc_login_password")
 def ensure_lxc_login_password(
     *,
     session: Session,
@@ -1389,6 +1391,7 @@ def get_config(*, vmid: int, resource_info: dict) -> dict:
     return _filter_config(raw)
 
 
+@operation_lease_service.leased_writer("resource_control")
 def control(
     *,
     session: Session,
@@ -1897,6 +1900,27 @@ def get_rrd_stats(
         raise ProxmoxError(f"Failed to get RRD stats for resource {vmid}: {e}")
 
 
+def _leased_direct_spec_update(func: Callable[P, R]) -> Callable[P, R]:
+    @wraps(func)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        session = kwargs["session"]
+        vmid = int(kwargs["vmid"])
+        # Keep the established lock order: allocation transaction first, then
+        # the independent short-transaction per-VM lease.
+        pending_capacity.lock_allocation(session)
+        gpu_change_guard.ensure_not_applying(session, vmid)
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "spec_direct_update",
+            ttl_seconds=operation_lease_service.DEFAULT_TTL_SECONDS,
+        ):
+            return func(*args, **kwargs)
+
+    return wrapped
+
+
+@_leased_direct_spec_update
 def direct_update_spec(
     *,
     session: Session,
@@ -1914,11 +1938,8 @@ def direct_update_spec(
     the current disk immediately before calculating Proxmox's incremental
     resize, instead of trusting a possibly stale browser increment.
     """
-    # Serialize with open-request creation and the other allocation writers.
-    # Keep these guards outside the broad Proxmox error wrapper so ConflictError
-    # retains its 409 response.
-    pending_capacity.lock_allocation(session)
-    gpu_change_guard.ensure_not_applying(session, vmid)
+    # The decorator took the allocation lock and GPU guard before acquiring
+    # the per-VM lease, preserving the established lock order.
     existing = spec_request_repo.get_open_spec_change_request_by_vmid(
         session=session, vmid=vmid
     )

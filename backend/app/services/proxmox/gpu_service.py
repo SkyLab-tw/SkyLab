@@ -19,10 +19,11 @@ from sqlmodel import Session, select
 
 from app.core.db import engine
 from app.domain.placement.window import open_ended_window_end
-from app.exceptions import ConflictError, NotFoundError, ProxmoxError
+from app.exceptions import BadRequestError, ConflictError, NotFoundError, ProxmoxError
 from app.infrastructure.proxmox import (
     get_connection_id_for_node,
     get_nodes_for_connection,
+    get_proxmox_api,
     get_proxmox_api_for_node,
 )
 from app.infrastructure.proxmox.operations import (
@@ -533,19 +534,127 @@ def _resolve_vram_for_mapping(
     )
 
 
+def _all_mapping_clients() -> list[tuple[int | None, Any]]:
+    """Return clients for every enabled connection, or fail closed."""
+    keys = list_connection_keys()
+    if not keys:
+        raise ProxmoxError("No enabled Proxmox connections to inspect")
+    clients: list[tuple[int | None, Any]] = []
+    errors: list[str] = []
+    for key in keys:
+        try:
+            clients.append((key, get_proxmox_api(key)))
+        except Exception as exc:
+            errors.append(f"connection {key}: {exc}")
+    if errors:
+        raise ProxmoxError(
+            "Cannot inspect every Proxmox connection; " + "; ".join(errors)
+        )
+    return clients
+
+
+def _is_mapping_not_found(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status == 404:
+        return True
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in ("404", "not found", "no such", "does not exist")
+    )
+
+
+def _mapping_owners(mapping_id: str) -> list[tuple[int | None, Any, dict]]:
+    """Find mapping owners without hiding an unavailable or duplicate cluster."""
+    owners: list[tuple[int | None, Any, dict]] = []
+    errors: list[str] = []
+    for key, proxmox in _all_mapping_clients():
+        try:
+            mapping = get_pci_mapping(proxmox, mapping_id)
+        except Exception as exc:
+            if _is_mapping_not_found(exc):
+                continue
+            errors.append(f"connection {key}: {exc}")
+            continue
+        if mapping:
+            owners.append((key, proxmox, mapping))
+    if errors:
+        raise ProxmoxError(
+            f"Cannot determine every owner of GPU mapping '{mapping_id}'; "
+            + "; ".join(errors)
+        )
+    if len(owners) > 1:
+        raise ConflictError(
+            f"GPU mapping '{mapping_id}' exists on {len(owners)} Proxmox connections"
+        )
+    return owners
+
+
+def _resolve_mapping_scope(
+    *, node: str | None, connection_id: int | None
+) -> tuple[int | None, Any, set[str]]:
+    if node is not None and connection_id is not None:
+        raise BadRequestError("Specify only one of node or connection_id")
+    if node is None and connection_id is None:
+        raise BadRequestError("GPU mapping administration requires node or connection_id")
+    if connection_id is not None:
+        nodes = get_nodes_for_connection(connection_id)
+        if not nodes:
+            raise BadRequestError(
+                f"Proxmox connection {connection_id} has no registered nodes"
+            )
+        return connection_id, get_proxmox_api(connection_id), nodes
+
+    assert node is not None
+    key = get_connection_id_for_node(node)
+    nodes = get_nodes_for_connection(key)
+    if node not in nodes:
+        raise BadRequestError(f"Unknown Proxmox node '{node}'")
+    return key, get_proxmox_api_for_node(node), nodes
+
+
+def _validate_mapping_entries(
+    map_entries: list[str], *, connection_id: int | None, nodes: set[str]
+) -> list[GPUDeviceMap]:
+    if not map_entries:
+        raise BadRequestError("GPU mapping requires at least one map entry")
+    parsed = [_parse_map_entry(str(entry)) for entry in map_entries]
+    for entry in parsed:
+        if not entry.node or entry.node not in nodes:
+            raise BadRequestError(
+                f"GPU map entry node '{entry.node}' is outside the selected connection"
+            )
+        if get_connection_id_for_node(entry.node) != connection_id:
+            raise BadRequestError(
+                f"GPU map entry node '{entry.node}' belongs to another connection"
+            )
+    return parsed
+
+
 def list_gpu_mappings() -> list[GPUMappingDetail]:
     """List all PCI hardware mappings across all Proxmox connections."""
     raw_mappings: list[dict] = []
-    reached_any = False
-    for _key, proxmox in iter_connection_clients():
+    errors: list[str] = []
+    owners: dict[str, int | None] = {}
+    for key, proxmox in _all_mapping_clients():
         try:
-            raw_mappings.extend(list_pci_mappings(proxmox))
-            reached_any = True
-        except Exception as e:
-            logger.warning("Failed to list PCI mappings on connection %s: %s", _key, e)
-    if not reached_any:
-        logger.error("Failed to list PCI mappings: no reachable connection")
-        raise ProxmoxError("Failed to list GPU mappings from Proxmox")
+            mappings = list_pci_mappings(proxmox)
+        except Exception as exc:
+            errors.append(f"connection {key}: {exc}")
+            continue
+        for mapping in mappings:
+            mapping_id = str(mapping.get("id", ""))
+            if mapping_id in owners:
+                raise ConflictError(
+                    f"GPU mapping '{mapping_id}' exists on multiple Proxmox connections"
+                )
+            owners[mapping_id] = key
+            raw_mappings.append(mapping)
+    if errors:
+        raise ProxmoxError(
+            "Failed to list GPU mappings from every Proxmox connection; "
+            + "; ".join(errors)
+        )
 
     # Get all VM configs to find GPU usage
     usage_map = _build_usage_map()
@@ -747,74 +856,61 @@ def get_gpu_used_slots_by_node(mapping_id: str | None = None) -> dict[str, int]:
     return used
 
 
-def get_gpu_mapping(mapping_id: str, *, node: str | None = None) -> GPUMappingDetail:
-    """Get a PCI mapping, optionally restricted to one node and its connection."""
+def get_gpu_mapping(
+    mapping_id: str,
+    *,
+    node: str | None = None,
+    connection_id: int | None = None,
+) -> GPUMappingDetail:
+    """Get a mapping only within an explicit, fully checked connection scope."""
     if not is_valid_mapping_id(mapping_id):
         raise NotFoundError(f"GPU mapping '{mapping_id}' not found")
-    mapping: dict[str, Any] | None = None
-    if node is not None:
-        try:
-            mapping = get_pci_mapping(get_proxmox_api_for_node(node), mapping_id)
-        except Exception as e:
-            logger.error("Failed to get PCI mapping '%s' on node %s: %s", mapping_id, node, e)
-            raise NotFoundError(f"GPU mapping '{mapping_id}' not found on node '{node}'") from e
-        maps = [
-            item for item in _parse_mapping_maps(mapping) if item.node == node
-        ]
-        used_by = [
-            item
-            for item in _build_usage_map().get(mapping_id, [])
-            if item.node == node
-        ]
-        return _build_mapping_detail(
-            mapping_id=mapping_id,
-            description=mapping.get("description", ""),
-            maps=maps,
-            used_by=used_by,
-            managed_vmids=_get_managed_vmids(),
+    scope_id, _scoped_client, scope_nodes = _resolve_mapping_scope(
+        node=node, connection_id=connection_id
+    )
+    owners = _mapping_owners(mapping_id)
+    if not owners or owners[0][0] != scope_id:
+        raise NotFoundError(
+            f"GPU mapping '{mapping_id}' not found in the selected connection"
         )
-
-    mapping = None
-    for _key, proxmox in iter_connection_clients():
-        try:
-            mapping = get_pci_mapping(proxmox, mapping_id)
-            break
-        except Exception as e:
-            logger.debug(
-                "PCI mapping '%s' not found on connection %s: %s", mapping_id, _key, e
-            )
-    if mapping is None:
-        logger.error("Failed to get PCI mapping '%s'", mapping_id)
-        raise NotFoundError(f"GPU mapping '{mapping_id}' not found")
-
+    _owner_id, _owner_client, mapping = owners[0]
+    maps = _parse_mapping_maps(mapping)
+    if node is not None:
+        maps = [item for item in maps if item.node == node]
+    used_by = _build_usage_map().get(mapping_id, [])
+    if node is not None:
+        used_by = [item for item in used_by if item.node == node]
+    else:
+        used_by = [item for item in used_by if item.node in scope_nodes]
     return _build_mapping_detail(
         mapping_id=mapping_id,
         description=mapping.get("description", ""),
-        maps=_parse_mapping_maps(mapping),
-        used_by=_build_usage_map().get(mapping_id, []),
+        maps=maps,
+        used_by=used_by,
         managed_vmids=_get_managed_vmids(),
     )
 
 
-def _mapping_target_node(map_entries: list[str]) -> str | None:
-    """從 map entry（``node=pve1,path=...``）解析出目標節點名稱。"""
-    return next(
-        (m.node for m in (_parse_map_entry(str(e)) for e in map_entries) if m.node),
-        None,
-    )
-
-
 def create_gpu_mapping(
-    *, mapping_id: str, description: str = "", map_entries: list[str]
+    *,
+    mapping_id: str,
+    description: str = "",
+    map_entries: list[str],
+    node: str | None = None,
+    connection_id: int | None = None,
 ) -> None:
-    """Create a new PCI resource mapping（在 map entry 指定節點所屬的連線上建立）。"""
+    """Create a mapping after validating its complete connection scope."""
+    if not is_valid_mapping_id(mapping_id):
+        raise BadRequestError(f"Invalid GPU mapping id '{mapping_id}'")
+    scope_id, proxmox, scope_nodes = _resolve_mapping_scope(
+        node=node, connection_id=connection_id
+    )
+    _validate_mapping_entries(
+        map_entries, connection_id=scope_id, nodes=scope_nodes
+    )
+    if _mapping_owners(mapping_id):
+        raise ConflictError(f"GPU mapping '{mapping_id}' already exists")
     try:
-        node = _mapping_target_node(map_entries)
-        proxmox = (
-            get_proxmox_api_for_node(node) if node else next(
-                client for _key, client in iter_connection_clients()
-            )
-        )
         create_pci_mapping(
             proxmox,
             mapping_id=mapping_id,
@@ -826,46 +922,32 @@ def create_gpu_mapping(
         raise ProxmoxError(f"Failed to create GPU mapping: {e}")
 
 
-def delete_gpu_mapping(mapping_id: str) -> None:
-    """Delete a PCI resource mapping（只刪擁有該 id 的那一個連線）。
-
-    mapping id 只在單一叢集內唯一；兩個連線可能都有 ``gpu0``。以前逐一連線
-    全部 delete，會連帶刪掉另一個叢集的 mapping，讓那邊的直通 VM 開不了機。
-    所以先找出哪些連線有這個 id：剛好一個才刪，多個就拒絕。
-    """
+def delete_gpu_mapping(
+    mapping_id: str,
+    *,
+    node: str | None = None,
+    connection_id: int | None = None,
+) -> None:
+    """Delete only the explicitly scoped owner after a complete ownership scan."""
     if not is_valid_mapping_id(mapping_id):
         raise NotFoundError(f"GPU mapping '{mapping_id}' not found")
-
-    owners: list[tuple[Any, Any]] = []
-    last_error: Exception | None = None
-    for _key, proxmox in iter_connection_clients():
-        try:
-            get_pci_mapping(proxmox, mapping_id)
-        except Exception as e:
-            last_error = e
-            logger.debug(
-                "PCI mapping '%s' not found on connection %s: %s",
-                mapping_id, _key, e,
-            )
-            continue
-        owners.append((_key, proxmox))
-
-    if len(owners) > 1:
-        raise ConflictError(
-            f"GPU mapping '{mapping_id}' exists on {len(owners)} Proxmox "
-            "connections; refusing to delete it on all of them"
+    scope_id, _scoped_client, _scope_nodes = _resolve_mapping_scope(
+        node=node, connection_id=connection_id
+    )
+    owners = _mapping_owners(mapping_id)
+    if not owners or owners[0][0] != scope_id:
+        raise NotFoundError(
+            f"GPU mapping '{mapping_id}' not found in the selected connection"
         )
-    if not owners:
-        logger.error("Failed to delete PCI mapping '%s': %s", mapping_id, last_error)
-        raise ProxmoxError(f"Failed to delete GPU mapping: {last_error}")
-
-    owner_key, proxmox = owners[0]
+    owner_key, proxmox, _mapping = owners[0]
     try:
         delete_pci_mapping(proxmox, mapping_id)
     except Exception as e:
         logger.error(
             "Failed to delete PCI mapping '%s' on connection %s: %s",
-            mapping_id, owner_key, e,
+            mapping_id,
+            owner_key,
+            e,
         )
         raise ProxmoxError(f"Failed to delete GPU mapping: {e}")
 

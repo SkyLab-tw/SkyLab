@@ -45,6 +45,7 @@ from app.services.resource import (
     backup_service,
     credentials_service,
     deletion_service,
+    machine_trash,
     reset_service,
     resource_service,
     settings_service,
@@ -1251,3 +1252,152 @@ def test_transfer_ownership_allowed_when_not_applying(
     assert machine is not None
     assert machine.user_id == target.id
     assert pve["audit"] == ["resource_transfer"]
+
+
+def test_recycle_bin_keep_stopped_is_blocked_by_operation_lease(
+    engine: Engine,
+    session: Session,
+    owner: User,
+    pve: dict[str, list[Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resource = session.get(Resource, VMID)
+    assert resource is not None
+    resource.trashed_at = datetime.now(timezone.utc) - timedelta(minutes=10)
+    resource.trashed_by_id = owner.id
+    session.add(resource)
+    session.commit()
+    monkeypatch.setattr(machine_trash, "engine", engine)
+    monkeypatch.setattr(
+        machine_trash.proxmox_service,
+        "list_all_resources_by_vmid",
+        lambda: {
+            VMID: {"node": NODE, "type": "qemu", "status": "running"}
+        },
+    )
+    assert operation_leases.acquire(session, VMID, "snapshot", "lease-holder", 60)
+    try:
+        machine_trash.keep_trashed_machines_stopped()
+        assert pve["control"] == []
+    finally:
+        operation_leases.release(session, VMID, "snapshot", "lease-holder")
+
+
+# ─── Final review I-01: every existing PVE writer uses the operation lease ───
+
+
+def test_power_and_batch_are_rejected_while_operation_lease_is_held(
+    session: Session,
+    owner: User,
+    pve: dict[str, list[Any]],
+    power_side_effects: None,
+) -> None:
+    assert operation_leases.acquire(session, VMID, "snapshot", "lease-holder", 60)
+    try:
+        for action in ("start", "stop", "reboot", "shutdown", "reset"):
+            with pytest.raises(ConflictError):
+                resource_service.control(
+                    session=session,
+                    vmid=VMID,
+                    action=action,
+                    resource_info=INFO,
+                    user_id=owner.id,
+                )
+        batch = resource_service.batch_action(
+            session=session, vmids=[VMID], action="start", user=owner
+        )
+        assert batch.failed == 1
+        assert pve["control"] == []
+    finally:
+        operation_leases.release(session, VMID, "snapshot", "lease-holder")
+
+
+def test_direct_spec_is_rejected_while_operation_lease_is_held(
+    session: Session,
+    admin: User,
+    guest: dict[str, Any],
+    pve: dict[str, list[Any]],
+) -> None:
+    assert operation_leases.acquire(session, VMID, "reset", "lease-holder", 60)
+    try:
+        with pytest.raises(ConflictError):
+            resource_service.direct_update_spec(
+                session=session,
+                vmid=VMID,
+                resource_info=INFO,
+                user_id=admin.id,
+                cores=4,
+            )
+        assert pve["update_config"] == []
+        assert pve["resize_disk"] == []
+    finally:
+        operation_leases.release(session, VMID, "reset", "lease-holder")
+
+
+def test_boot_options_are_rejected_while_operation_lease_is_held(
+    session: Session,
+    owner: User,
+    guest: dict[str, Any],
+    pve: dict[str, list[Any]],
+) -> None:
+    assert operation_leases.acquire(session, VMID, "backup", "lease-holder", 60)
+    try:
+        with pytest.raises(ConflictError):
+            settings_service.update_boot_options(
+                session=session,
+                vmid=VMID,
+                resource_info=INFO,
+                user_id=owner.id,
+                data=BootOptionsUpdate(boot_order=["net0", "scsi0"]),
+            )
+        assert pve["update_config"] == []
+    finally:
+        operation_leases.release(session, VMID, "backup", "lease-holder")
+
+
+@pytest.mark.parametrize("credential_operation", ["reset", "regenerate", "add", "remove"])
+def test_credential_writers_are_rejected_while_operation_lease_is_held(
+    credential_operation: str,
+    session: Session,
+    owner: User,
+    guest: dict[str, Any],
+    pve: dict[str, list[Any]],
+) -> None:
+    assert operation_leases.acquire(session, VMID, "restore", "lease-holder", 60)
+    try:
+        with pytest.raises(ConflictError):
+            if credential_operation == "reset":
+                credentials_service.reset_password(
+                    session=session,
+                    vmid=VMID,
+                    resource_info=INFO,
+                    user_id=owner.id,
+                    password="Lab-Passw0rd-2026",
+                )
+            elif credential_operation == "regenerate":
+                credentials_service.regenerate_ssh_key(
+                    session=session,
+                    vmid=VMID,
+                    resource_info=INFO,
+                    user_id=owner.id,
+                )
+            elif credential_operation == "add":
+                credentials_service.add_authorized_key(
+                    session=session,
+                    vmid=VMID,
+                    resource_info=INFO,
+                    user_id=owner.id,
+                    public_key="ssh-ed25519 AAAAnewkey student@desktop",
+                )
+            else:
+                credentials_service.remove_authorized_key(
+                    session=session,
+                    vmid=VMID,
+                    resource_info=INFO,
+                    user_id=owner.id,
+                    public_key=USER_KEY,
+                )
+        assert pve["update_config"] == []
+        assert pve["control"] == []
+    finally:
+        operation_leases.release(session, VMID, "restore", "lease-holder")

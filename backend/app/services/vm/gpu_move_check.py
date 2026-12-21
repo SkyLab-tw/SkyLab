@@ -247,6 +247,13 @@ def _fits(capacity: NodeCapacity, footprint: MachineFootprint) -> bool:
     )
 
 
+def _require_known_move_footprint(
+    footprint: MachineFootprint, *, target_node: str
+) -> None:
+    if not getattr(footprint, "local_disk_known", True):
+        raise BadRequestError(t("gpu_change.move_blocked_storage", node=target_node))
+
+
 def _ensure_target_storage_capacity(
     session: Session,
     *,
@@ -272,6 +279,7 @@ def _ensure_target_storage_capacity(
     """
     if storage is None:
         return
+    _require_known_move_footprint(footprint, target_node=target_node)
     required_gb = max(footprint.local_disk_gb, 1)
     _cpu_ratio, disk_ratio = placement_service.get_overcommit_ratios(session)
     room = pending_capacity.storage_room_gb(
@@ -325,6 +333,7 @@ def backfill_gpu_move_storage_requests(
         footprint = gpu_assignment_service.machine_footprint(
             source_node, request.vmid, session=session
         )
+        _require_known_move_footprint(footprint, target_node=request.target_node)
         # maxdisk 只是近似值，可能只含開機碟。NULL／舊 sentinel 與已持久化
         # 的 row 都要使用這次讀到的 exact footprint，不能只修正新 backfill 的 row。
         disk_gb_overrides[request.id] = max(footprint.local_disk_gb, 1)
@@ -389,6 +398,7 @@ def pick_target_storage(
     """
     if not footprint.local_storages:
         return None
+    _require_known_move_footprint(footprint, target_node=target_node)
     disk_gb = max(footprint.local_disk_gb, 1)
     storage: str | None
     if required_storage:

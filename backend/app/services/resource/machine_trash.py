@@ -29,7 +29,7 @@ from app.models import AuditAction, Resource, VMProvisioningStatus, VMRequest
 from app.models.trash import with_trashed
 from app.services.proxmox import proxmox_service
 from app.services.recycle_bin.core import aware, clear_trashed, mark_trashed
-from app.services.resource import resource_service
+from app.services.resource import operation_lease_service, resource_service
 from app.services.user import audit_service
 
 logger = logging.getLogger(__name__)
@@ -101,9 +101,15 @@ def move_to_trash(
     if resource_info.get("status") != "running":
         return
     try:
-        proxmox_service.control(
-            str(resource_info["node"]), vmid, resource_info["type"], "shutdown"
-        )
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "trash_shutdown",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            proxmox_service.control(
+                str(resource_info["node"]), vmid, resource_info["type"], "shutdown"
+            )
     except Exception:
         logger.error(
             "Failed to shut down vmid=%s after moving it to the recycle bin; "
@@ -160,7 +166,16 @@ def keep_trashed_machines_stopped() -> None:
             # 剛進回收桶：一般關機還在進行
             continue
         try:
-            proxmox_service.control(str(info["node"]), int(vmid), info["type"], "stop")
+            with Session(engine) as session:
+                with operation_lease_service.lease(
+                    session,
+                    int(vmid),
+                    "trash_keep_stopped",
+                    ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+                ):
+                    proxmox_service.control(
+                        str(info["node"]), int(vmid), info["type"], "stop"
+                    )
             logger.info("Stopped vmid=%s because it is in the recycle bin", vmid)
         except Exception:
             logger.error(

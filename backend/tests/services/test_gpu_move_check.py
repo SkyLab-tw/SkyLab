@@ -865,3 +865,72 @@ def test_move_footprint_failure_propagates(
     monkeypatch.setattr(gas, "machine_footprint", broken)
     with pytest.raises(ProxmoxError):
         _blockers(world.session)
+
+
+def test_two_moves_with_unknown_unused_disk_are_rejected_before_reservation(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _storage(world.session, "pve-b", "local-lvm", avail_gb=2)
+    first = _approved_move(world.session, vmid=151)
+    second = _approved_move(world.session, vmid=152)
+    resources = {
+        vmid: {
+            "vmid": vmid,
+            "node": NODE,
+            "type": "qemu",
+            "maxcpu": 2,
+            "maxmem": 4 * GIB,
+            "maxdisk": GIB,
+        }
+        for vmid in (151, 152)
+    }
+    monkeypatch.setattr(
+        move_check.proxmox_service,
+        "find_resource",
+        lambda vmid: resources[vmid],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        gas.proxmox_service,
+        "list_all_resources_by_vmid",
+        lambda: resources,
+    )
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    monkeypatch.setattr(
+        gas,
+        "machine_footprint",
+        lambda _node, _vmid, *, session: SimpleNamespace(
+            cores=2,
+            memory_mb=4096,
+            local_disk_gb=1,
+            local_storages=frozenset({"local-lvm"}),
+            local_disk_known=False,
+        ),
+    )
+
+    with pytest.raises(BadRequestError):
+        move_check.backfill_gpu_move_storage_requests(world.session)
+    world.session.rollback()
+    world.session.expire_all()
+    assert world.session.get(SpecChangeRequest, first.id).target_storage is None
+    assert world.session.get(SpecChangeRequest, second.id).target_storage is None
+
+
+def test_unknown_unused_disk_footprint_fails_closed(world: World) -> None:
+    _storage(world.session, "pve-b", "local-zfs", avail_gb=100)
+    footprint = SimpleNamespace(
+        cores=2,
+        memory_mb=4096,
+        local_disk_gb=1,
+        local_storages=frozenset({"local-zfs"}),
+        local_disk_known=False,
+    )
+
+    with pytest.raises(BadRequestError):
+        move_check._ensure_target_storage_capacity(
+            world.session,
+            footprint=footprint,
+            target_node="pve-b",
+            storage="local-zfs",
+            exclude_request_id=None,
+        )

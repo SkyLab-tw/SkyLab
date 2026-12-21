@@ -484,7 +484,13 @@ def purge_backup(
     }
     volid = row.volid
     if volid in owned:
-        proxmox_service.delete_backup(node, storage, volid)
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "backup_purge",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            proxmox_service.delete_backup(node, storage, volid)
         audit_service.log_action(
             session=session,
             user_id=actor_id,

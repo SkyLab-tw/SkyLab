@@ -122,15 +122,16 @@ class MachineFootprint:
     ``local_storages`` 是機器在本機儲存上的所有 volume 所在的儲存（含 cloud-init、
     EFI、``unused<n>``）：非空就要帶 ``with-local-disks``。
 
-    ``local_disk_gb`` 只加總設定裡有 ``size=`` 的本機磁碟，不含 ``unused<n>``
-    （它們沒有 ``size=``），所以目標節點實際需要的空間可能比這個數字大；
-    空間不夠時由 PVE 的搬移任務回報失敗。
+    ``local_disk_gb`` 只加總設定裡有 ``size=`` 的本機磁碟。若任何本機
+    ``unused<n>`` 或其他磁碟缺少 ``size=``，``local_disk_known`` 是 False；
+    精確搬移驗證必須拒絕這種足跡，不可把未知大小當成 0。
     """
 
     cores: int
     memory_mb: int
     local_disk_gb: int
     local_storages: frozenset[str]
+    local_disk_known: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -1092,11 +1093,12 @@ def _size_gb(size: str | None) -> int:
     return size_bytes // _GIB
 
 
-def _volume(value: object) -> tuple[str, int] | None:
-    """磁碟設定值 → (儲存, 要複製的 GB)。
+def _volume(value: object) -> tuple[str, int, bool] | None:
+    """磁碟設定值 → (儲存, 要複製的 GB, 大小是否已知)。
 
     不是 ``storage:volume`` 的（光碟機的 ``none``／``cdrom``、實體磁碟路徑）回
-    None。光碟（cloud-init、ISO）不必複製大小，但它的儲存仍算進來。
+    None。光碟（cloud-init、ISO）不必複製大小，但它的儲存仍算進來；一般磁碟
+    缺少 ``size=`` 時大小標記為未知，不得當成 0。
     """
     first = str(value).split(",", 1)[0].strip()
     options = _options(value)
@@ -1106,8 +1108,9 @@ def _volume(value: object) -> tuple[str, int] | None:
     if not has_volume or not storage or not name or storage.startswith("/"):
         return None
     if options.get("media") == "cdrom":
-        return storage, 0
-    return storage, _size_gb(options.get("size"))
+        return storage, 0, True
+    size = options.get("size")
+    return storage, _size_gb(size), bool(size)
 
 
 def _shared_storages(session: Session, node: str) -> set[str]:
@@ -1143,6 +1146,7 @@ def machine_footprint(node: str, vmid: int, *, session: Session) -> MachineFootp
     cores = int(cores_value) * int(config.get("sockets") or 1)
     shared = _shared_storages(session, node)
     local_gb = 0
+    local_disk_known = True
     local_storages: set[str] = set()
     for key, value in config.items():
         volume = _volume(value) if _DISK_KEY_RE.fullmatch(str(key)) else None
@@ -1150,9 +1154,11 @@ def machine_footprint(node: str, vmid: int, *, session: Session) -> MachineFootp
             continue
         local_storages.add(volume[0])
         local_gb += volume[1]
+        local_disk_known = local_disk_known and volume[2]
     return MachineFootprint(
         cores=cores,
         memory_mb=_required_spec(specs, "memory", node=node, vmid=vmid),
         local_disk_gb=local_gb,
         local_storages=frozenset(local_storages),
+        local_disk_known=local_disk_known,
     )

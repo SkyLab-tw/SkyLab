@@ -11,7 +11,7 @@ from proxmoxer import ProxmoxAPI
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from app.exceptions import ProxmoxError
+from app.exceptions import ProxmoxError, PveTaskFailedError
 from app.infrastructure.proxmox.router import (
     get_nodes_for_ha,
     try_connect,
@@ -407,6 +407,7 @@ def basic_blocking_task_status(
     progress_callback: Callable[[dict], None] | None = None,
     task_log_tail_lines: int = 8,
     timeout_seconds: float | None = None,
+    wait_callback: Callable[[], float | None] | None = None,
 ) -> dict:
     """阻塞等待 PVE 任務完成。
 
@@ -425,6 +426,16 @@ def basic_blocking_task_status(
     )
 
     outage_started: float | None = None
+    renewal_interval: float | None = None
+
+    def sleep_before_next_poll() -> None:
+        delay = check_interval
+        if renewal_interval is not None:
+            # Do not let the next poll happen after the lease expires.  The
+            # callback returns a safe fraction of its TTL (or None for callers
+            # that do not need renewal).
+            delay = min(delay, max(0.001, renewal_interval))
+        time.sleep(delay)
 
     while True:
         if deadline is not None and time.monotonic() > deadline:
@@ -432,6 +443,12 @@ def basic_blocking_task_status(
                 f"PVE task {task_id} on {node_name} did not finish within "
                 f"{timeout_seconds:.0f}s"
             )
+        renewal_interval = None
+        if wait_callback is not None:
+            # Renew before every status request.  A renewal failure must
+            # propagate: continuing with an expired or taken-over lease would
+            # fence no further PVE writes safely.
+            renewal_interval = wait_callback()
         try:
             data = proxmox.nodes(node_name).tasks(task_id).status.get()
         except OSError as exc:
@@ -457,7 +474,7 @@ def basic_blocking_task_status(
                 exc,
                 unreachable_for,
             )
-            time.sleep(check_interval)
+            sleep_before_next_poll()
             # 入口節點斷線時 _watch_connection_errors 已丟掉快取的 client；
             # 一直拿舊 client 重試就切不到同叢集其他 HA 節點，只能等滿容忍時間。
             try:
@@ -516,6 +533,6 @@ def basic_blocking_task_status(
             if log_tail:
                 error_msg = f"{error_msg}. Task log tail: {' | '.join(log_tail)}"
             logger.error(error_msg)
-            raise ProxmoxError(error_msg)
+            raise PveTaskFailedError(error_msg)
 
-        time.sleep(check_interval)
+        sleep_before_next_poll()

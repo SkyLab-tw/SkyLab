@@ -460,6 +460,12 @@ def approved_gpu_change_machines(
                     f"GPU move {change.request_id} on {change.vmid} has no exact "
                     "storage footprint; refusing approximate capacity accounting"
                 ) from exc
+            if not getattr(footprint, "local_disk_known", True):
+                raise CapacityError(
+                    f"GPU move {change.request_id} on {change.vmid} has no exact "
+                    "storage footprint because a disk size is unknown; refusing "
+                    "approximate capacity accounting"
+                )
             overrides[change.request_id] = max(footprint.local_disk_gb, 1)
     for change in changes:
         moving = change.moving
