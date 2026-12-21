@@ -17,3 +17,173 @@ def test_non_object_config_is_rejected(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(system_config, "CONFIG_FILE", path)
     with pytest.raises(ValueError, match="JSON object"):
         system_config.load_system_ai_config()
+
+
+# ------------------------------------------------- 思考／非思考路由與 custom
+
+
+@pytest.mark.parametrize("name", ["system-ai.json", "system-ai.example.json"])
+def test_shipped_configs_validate_with_both_routes(monkeypatch, name) -> None:
+    monkeypatch.setattr(
+        system_config, "CONFIG_FILE", system_config.BACKEND_ROOT / "config" / name
+    )
+    config = system_config.load_system_ai_config()
+    assert config.route_mode == "auto"
+    for section in config.routed_sections().values():
+        assert section.vllm_custom == {}
+        thinking = section.vllm_for("thinking")
+        assert (thinking.thinking, thinking.temperature, thinking.top_p) == (
+            "low",
+            1.0,
+            1.0,
+        )
+        assert (thinking.top_k, thinking.reasoning_reserve_tokens) == (-1, 2048)
+        base = section.vllm_for("non_thinking")
+        assert base == section.vllm_non_thinking
+        # 思考路由只覆寫推理與取樣，逾時與預算沿用功能原本的值
+        assert (thinking.timeout, thinking.max_tokens) == (
+            base.timeout,
+            base.max_tokens,
+        )
+    checker = config.adherence_check
+    assert checker.for_route("non_thinking").model_dump() == {
+        "thinking": "none",
+        "temperature": 0.2,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": None,
+        "timeout": 20.0,
+        "reasoning_reserve_tokens": 0,
+    }
+    assert checker.for_route("thinking").model_dump() == {
+        "thinking": "low",
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": None,
+        "min_p": 0.005,
+        "timeout": 40.0,
+        "reasoning_reserve_tokens": 2048,
+    }
+
+
+def test_assistant_section_is_untouched_by_routes() -> None:
+    config = system_config.SystemAIConfig.model_validate(
+        {"route_mode": "custom", "assistant": {"thinking": "low"}}
+    )
+    assert config.assistant == system_config.AssistantConfig(thinking="low")
+
+
+def _load(payload, monkeypatch, tmp_path):
+    import json
+
+    path = tmp_path / "system-ai.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(system_config, "CONFIG_FILE", path)
+    return system_config.load_system_ai_config()
+
+
+def test_unresolved_route_reads_the_non_thinking_values(monkeypatch, tmp_path) -> None:
+    config = _load({"pve_log": {"vllm": {"temperature": 0.1}}}, monkeypatch, tmp_path)
+    monkeypatch.setattr(system_config, "current_route", lambda: None)
+    assert config.pve_log.vllm == config.pve_log.vllm_non_thinking
+    monkeypatch.setattr(system_config, "current_route", lambda: "thinking")
+    assert config.pve_log.vllm.temperature == 1.0
+    assert config.adherence_check.effective.thinking == "low"
+
+
+@pytest.mark.parametrize("route", ["thinking", "non_thinking"])
+def test_auto_mode_ignores_custom_overrides(monkeypatch, tmp_path, route) -> None:
+    config = _load(
+        {
+            "teacher_judge": {"vllm_custom": {"temperature": 0.7}},
+            "adherence_check": {"custom": {"timeout": 99}},
+        },
+        monkeypatch,
+        tmp_path,
+    )
+    section = config.teacher_judge
+    assert section.vllm_for(route) == system_config.TeacherJudgeConfig().vllm_for(route)
+    assert config.adherence_check.for_route(route).timeout != 99
+
+
+@pytest.mark.parametrize("route", ["thinking", "non_thinking"])
+def test_custom_mode_overrides_only_the_written_fields(
+    monkeypatch, tmp_path, route
+) -> None:
+    config = _load(
+        {
+            "route_mode": "custom",
+            "teacher_judge": {"vllm_custom": {"temperature": 0.7, "thinking": "high"}},
+            "adherence_check": {"custom": {"timeout": 99}},
+        },
+        monkeypatch,
+        tmp_path,
+    )
+    auto = system_config.TeacherJudgeConfig().vllm_for(route).model_dump()
+    custom = config.teacher_judge.vllm_for(route).model_dump()
+    assert custom == {**auto, "temperature": 0.7, "thinking": "high"}
+    # 沒寫 custom 的功能照自動路由
+    assert config.pve_log.vllm_for(route) == system_config.PVELogConfig().vllm_for(
+        route
+    )
+    checker_auto = system_config.AdherenceCheckConfig().for_route(route).model_dump()
+    assert config.adherence_check.for_route(route).model_dump() == {
+        **checker_auto,
+        "timeout": 99.0,
+    }
+    # 路由還沒判斷出來時不套用 custom（轉譯層也不會送出這種請求）
+    assert config.teacher_judge.vllm_for(None) == config.teacher_judge.vllm_non_thinking
+
+
+def test_custom_reasoning_fields_are_accepted(monkeypatch, tmp_path) -> None:
+    config = _load(
+        {
+            "route_mode": "custom",
+            "pve_log": {
+                "vllm_custom": {"thinking": "medium", "reasoning_reserve_tokens": 512}
+            },
+        },
+        monkeypatch,
+        tmp_path,
+    )
+    effective = config.pve_log.vllm_for("non_thinking")
+    assert (effective.thinking, effective.reasoning_reserve_tokens) == ("medium", 512)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"route_mode": "manual"},
+        {"pve_log": {"vllm_custom": {"temprature": 0.5}}},
+        {"pve_log": {"vllm_custom": {"thinking": "max"}}},
+        {"pve_log": {"vllm_thinking": {"reasoning_reserve_tokens": 9000}}},
+        {"adherence_check": {"custom": {"top_q": 1}}},
+        {"adherence_check": {"thinking": {"timeout": 0}}},
+    ],
+)
+def test_invalid_route_settings_fail_validation(monkeypatch, tmp_path, payload) -> None:
+    with pytest.raises(ValueError):
+        _load(payload, monkeypatch, tmp_path)
+
+
+def test_route_conflicts_name_the_section_and_field() -> None:
+    config = system_config.SystemAIConfig.model_validate(
+        {
+            "route_mode": "custom",
+            "teacher_judge": {"vllm_custom": {"thinking": "none"}},
+            "adherence_check": {"custom": {"thinking": "none"}},
+        }
+    )
+    assert config.route_conflicts("thinking", can_disable_reasoning=False) == [
+        "teacher_judge.vllm_custom.thinking='none': model cannot disable reasoning",
+        "adherence_check.custom.thinking='none': model cannot disable reasoning",
+    ]
+    assert config.route_conflicts("thinking", can_disable_reasoning=True) == []
+    auto = system_config.SystemAIConfig()
+    assert auto.route_conflicts("thinking", can_disable_reasoning=False) == []
+    bad_route = system_config.SystemAIConfig.model_validate(
+        {"pve_log": {"vllm_thinking": {"thinking": "none"}}}
+    )
+    assert bad_route.route_conflicts("thinking", can_disable_reasoning=False) == [
+        "pve_log.vllm_thinking.thinking='none': model cannot disable reasoning"
+    ]
