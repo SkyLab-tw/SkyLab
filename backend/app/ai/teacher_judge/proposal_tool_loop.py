@@ -50,31 +50,30 @@ logger = logging.getLogger(__name__)
 
 
 _JSON_REPLY_REPAIR_INSTRUCTION = (
-    "上一則回覆不是規定的 JSON。請把它的內容原意改寫成「最終回覆格式」指定的 JSON 物件，只輸出 JSON。"
-    "reply 保留原本要對老師說的話；proposal_status 依本輪工具結果：有 staged 提案為 ready，"
-    "正在請老師補充資訊為 needs_information，平台不支援為 unsupported，其他為 none。"
+    "上一則回覆不是 JSON，未被採用。把同一內容改寫成「最終回覆格式」規定的 JSON 物件，只輸出 JSON；"
+    "reply 保留原本要對老師說的話，proposal_status 依本輪工具結果填寫。"
 )
 
 
 _READY_REMINDER_INSTRUCTION = (
-    "你在上一則回覆宣稱 Ready 或已建立提案，但沒有成功呼叫任何提案工具。"
-    "若需求資料完整，請立即呼叫 create_checklist_item（新增）或 "
-    "edit_checklist_item（修改既有項目，需先取得正式 ID）。"
-    "若缺少老師才能補充的資訊，請將 proposal_status 改為 needs_information，"
-    "並在 reply 逐項說明缺少的內容；不支援取證時改為 unsupported。"
-    "不得在沒有提案的情況下宣稱已建立提案。"
+    "上一則回覆標示 ready 或寫成已建立提案，但本輪沒有任何成功的提案工具呼叫，未被採用。"
+    "下一步三選一：需求完整時呼叫 create_checklist_item 或 edit_checklist_item；"
+    "缺資訊時把 proposal_status 改為 needs_information，並在 reply 說明缺什麼；"
+    "不支援取證時改為 unsupported。"
 )
 
 
 _MAX_READY_REMINDERS = 2
 
 _PLAIN_REPLY_INSTRUCTION = (
-    "本次工具階段已結束，請停止呼叫工具，依已取得的資料輸出非空的 reply "
-    "與 proposal_status。說明已建立的修改提案、需要補充的資訊或無須修改的依據。"
-    "若尚未完成細查，明確說明未完成；沒有修改候選不代表檢查通過。"
+    "工具階段已結束，本輪不再提供工具。依已取得的資料輸出非空的 reply 與 proposal_status，"
+    "說明已建立的提案、要老師補充的資訊或無須修改的依據；尚未細查的項目寫明未完成，不寫成檢查通過。"
 )
 
-_PENDING_ERROR_INSTRUCTION = "工具修改尚未成功；請依工具的 issues 與 repair_hint 修正參數後重新呼叫，不要宣稱完成或承諾背景重試。"
+_PENDING_ERROR_INSTRUCTION = (
+    "上一則回覆是文字，但仍有 retryable=true 的工具錯誤未修正，未被採用。"
+    "依該工具結果的 issues 與 repair_hint 修正參數，再呼叫一次工具。"
+)
 
 
 def _empty_metrics() -> VLLMMetrics:
@@ -201,10 +200,10 @@ def _repair_finalizer_candidate(state: LoopState) -> bool:
         {
             "role": "system",
             "content": (
-                "Finalizer 的 server-side candidate 尚未通過 typed "
-                "Check Plan 驗證。不要只用 reply 宣稱完成；請立即呼叫 "
-                "get_checklist_item 讀取尚未讀過的項目，再依下列問題呼叫 "
-                "edit_checklist_item 修正對應欄位；保留已有效的步驟與已知路徑。"
+                "Finalizer 候選內容仍未通過 typed Check Plan 驗證，"
+                "上一則文字回覆不算完成。下一步：尚未讀過的項目先呼叫 "
+                "get_checklist_item，再依下列問題呼叫 edit_checklist_item "
+                "修正對應欄位，已有效的步驟與已知路徑照留。"
                 + TYPED_STEP_REPAIR_HINT
                 + "\n"
                 + json.dumps(
