@@ -38,7 +38,7 @@ def test_shipped_configs_validate_with_both_routes(monkeypatch, name) -> None:
             1.0,
         )
         assert thinking.chat_temperature == 1.0
-        assert (thinking.top_k, thinking.reasoning_reserve_tokens) == (-1, 2048)
+        assert (thinking.top_k, thinking.reasoning_reserve_tokens) == (-1, 4096)
         base = section.vllm_for("non_thinking")
         assert base == section.vllm_non_thinking
         # 思考路由只覆寫推理與取樣，逾時與預算沿用功能原本的值
@@ -62,8 +62,8 @@ def test_shipped_configs_validate_with_both_routes(monkeypatch, name) -> None:
         "top_p": 1.0,
         "top_k": None,
         "min_p": 0.005,
-        "timeout": 40.0,
-        "reasoning_reserve_tokens": 2048,
+        "timeout": 60.0,
+        "reasoning_reserve_tokens": 4096,
     }
 
 

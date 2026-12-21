@@ -78,9 +78,9 @@ Nothing has to be registered per model. When the backend starts, it works out on
 | Route | When | Parameters |
 |---|---|---|
 | Non-thinking | The model can disable reasoning (Gemma, Qwen and other hybrid models) | Each feature's `vllm` block in `backend/config/system-ai.json` |
-| Thinking | The model always reasons (GPT-OSS, NemoChonk / `BIRC-LLM`) | `vllm` with the feature's `vllm_thinking` block on top: `thinking: low`, `temperature`/`top_p` 1.0, `top_k: -1` and a 2048-token reasoning reserve added to `max_tokens` |
+| Thinking | The model always reasons (GPT-OSS, NemoChonk / `BIRC-LLM`) | `vllm` with the feature's `vllm_thinking` block on top: `thinking: low`, `temperature`/`top_p` 1.0, `top_k: -1` and a 4096-token reasoning reserve added to `max_tokens` |
 
-The adherence check has the same two routes in the `adherence_check` block (non-thinking 0.2 / 0.95 / `top_k` 64 with a 20 s timeout; thinking `low` / 1.0 / 1.0 / `min_p` 0.005 with a 40 s timeout and the 2048-token reserve).
+The adherence check has the same two routes in the `adherence_check` block (non-thinking 0.2 / 0.95 / `top_k` 64 with a 20 s timeout; thinking `low` / 1.0 / 1.0 / `min_p` 0.005 with a 60 s timeout and the 4096-token reserve).
 
 How the route is decided, in order:
 

@@ -68,7 +68,7 @@ description: "內建 AI 助手的設計：邊寫邊送出回答的單一對話�
 | 模型路由 | backend 啟動時自動判斷 | 見 [System AI 模型路由](/zh-TW/guides/deployment#system-ai-模型路由) |
 | 助手行為 | `backend/config/system-ai.json` 的 `assistant` 區塊 | `thinking`、`max_rounds`、`timeout`、`temperature`、`top_p`、`max_tokens` |
 
-`assistant.thinking`（預設 `none`）是助手每次呼叫模型要求的推理強度，兩條路由都適用。只有開／關的模型把 `low`、`medium`、`high` 都當成開；關不掉推理的模型設 `none` 會失敗。思考路由會在 `max_tokens` 上加 2048 token 推理預留。
+`assistant.thinking`（預設 `none`）是助手每次呼叫模型要求的推理強度，兩條路由都適用。只有開／關的模型把 `low`、`medium`、`high` 都當成開；關不掉推理的模型設 `none` 會失敗。思考路由會在 `max_tokens` 上加 4096 token 推理預留。
 
 回答檢查照 `adherence_check` 區塊：關得掉推理的模型關閉推理執行，關不掉的用 `low`，並放寬逾時、加上推理預留。
 

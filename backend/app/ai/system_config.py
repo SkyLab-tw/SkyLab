@@ -63,7 +63,7 @@ DEFAULT_VLLM_THINKING: dict[str, Any] = {
     "chat_temperature": 1.0,
     "top_p": 1.0,
     "top_k": -1,
-    "reasoning_reserve_tokens": 2048,
+    "reasoning_reserve_tokens": 4096,
 }
 
 
@@ -166,15 +166,16 @@ class AdherenceCheckConfig(BaseModel):
             temperature=0.2, top_p=0.95, top_k=64, timeout=20.0
         )
     )
-    # 關不掉推理的模型要先推理才寫結果，逾時與預留都要放寬
+    # 關不掉推理的模型要先推理才寫結果，逾時與預留都要放寬。預留 2048 時實測仍會截斷
+    # （2026-12-21），改 4096；閘道最慢約 66 tok/s，逾時跟著放到 60 秒
     thinking: AdherenceRouteConfig = Field(
         default_factory=lambda: AdherenceRouteConfig(
             thinking="low",
             temperature=1.0,
             top_p=1.0,
             min_p=0.005,
-            timeout=40.0,
-            reasoning_reserve_tokens=2048,
+            timeout=60.0,
+            reasoning_reserve_tokens=4096,
         )
     )
     custom: dict[str, Any] = Field(default_factory=dict)

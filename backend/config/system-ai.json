@@ -23,7 +23,7 @@
       "chat_temperature": 1.0,
       "top_p": 1.0,
       "top_k": -1,
-      "reasoning_reserve_tokens": 2048
+      "reasoning_reserve_tokens": 4096
     }
   },
   "pve_log": {
@@ -46,7 +46,7 @@
       "chat_temperature": 1.0,
       "top_p": 1.0,
       "top_k": -1,
-      "reasoning_reserve_tokens": 2048
+      "reasoning_reserve_tokens": 4096
     }
   },
   "teacher_judge": {
@@ -72,7 +72,7 @@
       "chat_temperature": 1.0,
       "top_p": 1.0,
       "top_k": -1,
-      "reasoning_reserve_tokens": 2048
+      "reasoning_reserve_tokens": 4096
     }
   },
   "adherence_check": {
@@ -88,8 +88,8 @@
       "temperature": 1.0,
       "top_p": 1.0,
       "min_p": 0.005,
-      "timeout": 40,
-      "reasoning_reserve_tokens": 2048
+      "timeout": 60,
+      "reasoning_reserve_tokens": 4096
     }
   },
   "assistant": {

@@ -640,7 +640,7 @@ async def test_real_checker_uses_model_low_with_unchanged_schema_and_budget(
             "reasoning_effort": "low",
         }
     assert wire["response_format"]["json_schema"]["schema"] == adherence_result_schema()
-    assert seen[0].extensions["timeout"]["read"] == 40.0
+    assert seen[0].extensions["timeout"]["read"] == 60.0
     if expected_reason == "check_failed":
         assert result.completion_tokens == 128
 
@@ -766,7 +766,7 @@ async def test_without_an_explicit_level_the_route_level_still_applies():
     wire = json.loads(seen[0].content)
     # 思考路由的等級是 low，推理預留跟著路由加在功能的輸出預算上
     assert wire["reasoning_effort"] == "low"
-    assert wire["max_tokens"] == 4096 + 2048
+    assert wire["max_tokens"] == 4096 + 4096
     assert "chat_template_kwargs" not in wire
 
 
@@ -835,7 +835,7 @@ async def test_real_checker_keeps_its_output_budget_and_adds_the_reasoning_reser
     assert len(seen) == 1
     wire = json.loads(seen[0].content)
     assert wire["model"] == "BIRC-LLM"
-    assert wire["max_tokens"] == 128 + 2048
+    assert wire["max_tokens"] == 128 + 4096
     assert wire["reasoning_effort"] == "low"
     assert "chat_template_kwargs" not in wire
     assert wire["messages"][0] == {"role": "system", "content": "只擋三種情況。"}
@@ -1222,7 +1222,7 @@ async def test_feature_clients_follow_their_section_route(monkeypatch):
     finally:
         await client.aclose()
     assert seen[0]["reasoning_effort"] == "low"
-    assert seen[0]["max_tokens"] == 100 + 2048
+    assert seen[0]["max_tokens"] == 100 + 4096
     assert seen[1]["chat_template_kwargs"] == {"enable_thinking": False}
     assert seen[1]["max_tokens"] == 100
 

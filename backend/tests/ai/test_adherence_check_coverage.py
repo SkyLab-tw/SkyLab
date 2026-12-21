@@ -199,7 +199,7 @@ async def test_an_overridden_check_still_fails_closed() -> None:
     [
         (None, {"temperature": 0.2, "top_p": 0.95, "top_k": 64}, 20.0),
         ("non_thinking", {"temperature": 0.2, "top_p": 0.95, "top_k": 64}, 20.0),
-        ("thinking", {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, 40.0),
+        ("thinking", {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, 60.0),
     ],
 )
 async def test_sampling_and_timeout_follow_the_model_route(
