@@ -14,6 +14,9 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlparse
 
+from psycopg import ProgrammingError
+from psycopg.conninfo import conninfo_to_dict
+
 from app.ai.teacher_judge.execution_paths import (
     absolute_execution_path,
 )
@@ -258,7 +261,7 @@ _DB_SHORT_VALUE_OPTIONS = {
     "psql": frozenset(
         {"c", "d", "f", "F", "h", "L", "o", "p", "P", "R", "T", "U", "v"}
     ),
-    "pg_isready": frozenset({"d", "h", "p", "U"}),
+    "pg_isready": frozenset({"d", "h", "p", "t", "U"}),
 }
 _DB_SHORT_NO_ARG_DEFAULT = frozenset({"w", "q"})
 _DB_SHORT_VALUE_DEFAULT = frozenset({"h", "d", "u"})
@@ -1253,55 +1256,124 @@ def _parse_host_list(value: str, *, authority: bool = False) -> list[str]:
     return hosts
 
 
-def _reject_ambiguous_libpq_uri(value: str) -> None:
-    """Reject URI forms whose delimiters libpq and urlparse interpret differently."""
+def _libpq_params(value: str) -> dict[str, str]:
+    try:
+        return conninfo_to_dict(value)
+    except (ProgrammingError, ValueError) as exc:
+        raise ValueError("invalid libpq URI") from exc
 
-    if "#" in value or re.search(r"%(?![0-9A-Fa-f]{2})", value):
-        raise ValueError("ambiguous libpq URI")
-    # Reject encoded query/userinfo delimiters and nested percent encoding.
-    if re.search(r"%(?:23|25|26|3b|3d|3f|40)", value, re.IGNORECASE):
-        raise ValueError("ambiguous libpq URI delimiter")
+
+def _reject_indirect_libpq_params(params: dict[str, str]) -> None:
+    if any(key.lower() in _DB_INDIRECT_HOST_KEYS for key in params):
+        raise ValueError("indirect libpq host source")
+
+
+def _libpq_hosts(params: dict[str, str]) -> list[str]:
+    hosts: list[str] = []
+    for key in ("host", "hostaddr"):
+        if key in params:
+            hosts.extend(_parse_host_list(params[key]))
+    return hosts
+
+
+def _raw_libpq_query_params(value: str) -> list[tuple[str, str]]:
+    if "?" not in value:
+        return []
+    try:
+        return parse_qsl(
+            value.split("?", 1)[1], keep_blank_values=True, strict_parsing=True
+        )
+    except ValueError as exc:
+        raise ValueError("invalid libpq URI query") from exc
+
+
+def _reject_libpq_authority_ambiguity(value: str) -> None:
     remainder = value[value.find("://") + 3 :]
-    slash = remainder.find("/")
-    query = remainder.find("?")
-    authority_end = min(
-        (position for position in (slash, query) if position >= 0),
-        default=len(remainder),
-    )
-    if re.search(r"%2f|%5c", remainder[:authority_end], re.IGNORECASE):
-        raise ValueError("ambiguous libpq URI host delimiter")
-    at = remainder.find("@")
-    if at < 0:
-        return
-    if remainder.count("@") > 1:
-        raise ValueError("ambiguous libpq URI userinfo")
-    if (slash >= 0 and at > slash) or (query >= 0 and at > query):
-        raise ValueError("ambiguous libpq URI userinfo")
+    ends = [
+        position
+        for position in (remainder.find("/"), remainder.find("?"), remainder.find("#"))
+        if position >= 0
+    ]
+    authority = remainder[: min(ends, default=len(remainder))]
+    if re.search(r"%(?:23|25|26|3b|3d|3f|40|5c)", authority, re.IGNORECASE):
+        raise ValueError("ambiguous libpq URI authority delimiter")
+    if "@" in authority and re.search(r"%2f", authority, re.IGNORECASE):
+        raise ValueError("ambiguous libpq URI authority delimiter")
 
 
-def _parse_libpq_uri_hostspec(value: str) -> list[str]:
-    _reject_ambiguous_libpq_uri(value)
+def _parse_generic_uri_hostspec(value: str) -> list[str]:
     parsed = urlparse(value.strip())
     raw_authority = parsed.netloc.rsplit("@", 1)[-1]
     if parsed.netloc and not raw_authority:
         raise ValueError("missing libpq URI host")
-    if re.search(r"%(?![0-9A-Fa-f]{2})", raw_authority):
-        raise ValueError("invalid libpq URI host escape")
     authority = unquote(raw_authority)
     if any(char in authority for char in "@?#") or any(
         ord(char) < 32 or ord(char) == 127 for char in authority
     ):
         raise ValueError("encoded libpq host delimiter")
     hosts = _parse_host_list(authority, authority=True) if authority else []
-    for key, item_value in parse_qsl(
-        parsed.query, keep_blank_values=True, strict_parsing=True
-    ):
+    for key, item_value in _raw_libpq_query_params(value):
         normalized = key.strip().lower()
         if normalized in _DB_INDIRECT_HOST_KEYS:
             raise ValueError("indirect libpq host source")
         if normalized in _DB_HOST_KEYS:
             hosts.extend(_parse_host_list(item_value))
     return hosts
+
+
+def _parse_libpq_uri_with_driver(value: str) -> list[str]:
+    _reject_libpq_authority_ambiguity(value)
+    full_params = _libpq_params(value)
+    base_value = value.split("?", 1)[0]
+    base_params = full_params if base_value == value else _libpq_params(base_value)
+    _reject_indirect_libpq_params(full_params)
+    _reject_indirect_libpq_params(base_params)
+    raw_params = _raw_libpq_query_params(value)
+
+    raw_host_keys = {
+        key.strip().lower()
+        for key, _item_value in raw_params
+        if key.strip().lower() in _DB_HOST_KEYS
+    }
+    base_hosts = _libpq_hosts(base_params) if base_value != value else []
+    raw_hosts: list[str] = []
+    for key, item_value in raw_params:
+        normalized = key.strip().lower()
+        if normalized in _DB_INDIRECT_HOST_KEYS:
+            raise ValueError("indirect libpq host source")
+        if normalized in _DB_HOST_KEYS:
+            raw_hosts.extend(_parse_host_list(item_value))
+
+    if raw_host_keys:
+        hosts = base_hosts + raw_hosts
+        for host in _libpq_hosts(full_params):
+            if host not in hosts:
+                hosts.append(host)
+    else:
+        hosts = _libpq_hosts(full_params)
+        for host in base_hosts:
+            if host not in hosts:
+                hosts.append(host)
+
+    query = value.split("?", 1)[1] if "?" in value else ""
+    ambiguous_query = any(char in query for char in "@#") or re.search(
+        r"%(?:23|25|26|2c|3a|3b|3d|3f|40|5b|5d)", query, re.IGNORECASE
+    )
+    if ambiguous_query and (
+        any(
+            not host.startswith("/") and not _is_local_probe_host(host)
+            for host in hosts
+        )
+        or full_params.get("user") != base_params.get("user")
+    ):
+        raise ValueError("ambiguous libpq URI query delimiter")
+    return hosts
+
+
+def _parse_libpq_uri_hostspec(value: str) -> list[str]:
+    if re.match(r"^\s*postgres(?:ql)?://", value, re.IGNORECASE):
+        return _parse_libpq_uri_with_driver(value)
+    return _parse_generic_uri_hostspec(value)
 
 
 def _parse_libpq_hostspec(value: str) -> list[str]:

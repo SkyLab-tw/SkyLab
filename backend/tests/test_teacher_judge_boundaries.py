@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import pytest
+from psycopg import ProgrammingError
+from psycopg.conninfo import conninfo_to_dict
 
 from app.ai.teacher_judge import deterministic_compiler as dc
 from app.ai.teacher_judge.rubric_normalization import normalize_items_for_export
@@ -80,6 +82,8 @@ def test_teacher_judge_export_strips_control_characters() -> None:
         ("host = 10.0.0.5", ["10.0.0.5"]),
         ("hostaddr = '10.0.0.5'", ["10.0.0.5"]),
         (r"host=/var/run/postgresql\ socket", ["/var/run/postgresql socket"]),
+        ("postgresql://localhost/db?application_name=user@example.com", ["localhost"]),
+        ("postgresql://%2Fvar%2Frun%2Fpostgresql/db", ["/var/run/postgresql"]),
     ],
 )
 def test_parse_libpq_hostspec_returns_every_host(
@@ -96,7 +100,6 @@ def test_parse_libpq_hostspec_returns_every_host(
         "postgresql://localhost/db?application_name=bar#&service=remote",
         "postgresql://localhost/db?application_name=bar%23&host=10.0.0.5",
         "postgresql://10.0.0.5%2Fdb@localhost",
-        "postgresql://%2Fvar%2Frun%2Fpostgresql/db",
     ],
 )
 def test_parse_libpq_hostspec_rejects_ambiguous_uri(value: str) -> None:
@@ -143,9 +146,71 @@ def test_db_host_policy_rejects_remote_and_indirect_host_sources(
         ["psql", "hostaddr = localhost"],
         ["psql", "host = 'localhost'"],
         ["psql", "host=localhost password=O'Reilly"],
+        ["psql", "postgresql://localhost/db?application_name=user@example.com"],
+        ["psql", "postgresql://%2Fvar%2Frun%2Fpostgresql/db"],
+        ["pg_isready", "-qt", "1"],
         ["psql", "-wh", "localhost"],
         ["psql", "-qhlocalhost"],
     ],
 )
 def test_db_host_policy_allows_explicit_local_hosts(argv: list[str]) -> None:
     assert dc._command_argv_issue(argv) is None
+
+
+_REFERENCE_INDIRECT_HOST_KEYS = {
+    "service",
+    "servicefile",
+    "defaults-file",
+    "defaults-extra-file",
+    "defaults-group-suffix",
+    "login-path",
+}
+
+
+def _reference_libpq_allows(value: str) -> bool:
+    """Evaluate a URI with libpq's parser, without making a connection."""
+
+    try:
+        params = conninfo_to_dict(value)
+    except ProgrammingError:
+        return False
+    if any(key in _REFERENCE_INDIRECT_HOST_KEYS for key in params):
+        return False
+    hosts = [
+        host
+        for key in ("host", "hostaddr")
+        for host in params.get(key, "").split(",")
+        if host
+    ]
+    return all(
+        host.startswith("/")
+        or host.strip("[]").lower() in {"localhost", "127.0.0.1", "::1"}
+        for host in hosts
+    )
+
+
+@pytest.mark.parametrize("delimiter", ["", "@", "%40", "#", "%23"])
+@pytest.mark.parametrize(
+    "parameter",
+    ["host=10.0.0.5", "service=remote", "application_name=user@example.com"],
+)
+def test_libpq_uri_delimiter_matrix_matches_libpq(
+    delimiter: str, parameter: str
+) -> None:
+    value = f"postgresql://localhost/db?application_name=bar{delimiter}&{parameter}"
+    expected = _reference_libpq_allows(value)
+    assert (dc._command_argv_issue(["psql", value]) is None) == expected
+
+
+@pytest.mark.parametrize("prefix", ["-w", "-q", "-wq"])
+@pytest.mark.parametrize("host", ["10.0.0.5", "localhost"])
+def test_db_short_cluster_matrix(prefix: str, host: str) -> None:
+    issue = dc._command_argv_issue(["psql", f"{prefix}h", host])
+    assert (issue is None) == (host == "localhost")
+
+
+@pytest.mark.parametrize("prefix", ["-w", "-q", "-wq"])
+@pytest.mark.parametrize("host", ["10.0.0.5", "localhost"])
+def test_db_short_cluster_attached_matrix(prefix: str, host: str) -> None:
+    issue = dc._command_argv_issue(["psql", f"{prefix}h{host}"])
+    assert (issue is None) == (host == "localhost")
