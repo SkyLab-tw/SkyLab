@@ -89,9 +89,34 @@ def test_parse_libpq_hostspec_returns_every_host(
 
 
 @pytest.mark.parametrize(
+    "value",
+    [
+        "postgresql://localhost?application_name=x@10.0.0.5",
+        "postgresql://localhost/db?application_name=bar#&host=10.0.0.5",
+        "postgresql://localhost/db?application_name=bar#&service=remote",
+        "postgresql://localhost/db?application_name=bar%23&host=10.0.0.5",
+        "postgresql://10.0.0.5%2Fdb@localhost",
+        "postgresql://%2Fvar%2Frun%2Fpostgresql/db",
+    ],
+)
+def test_parse_libpq_hostspec_rejects_ambiguous_uri(value: str) -> None:
+    with pytest.raises(ValueError):
+        dc._parse_libpq_hostspec(value)
+
+
+@pytest.mark.parametrize(
     "argv",
     [
         ["psql", "postgresql://localhost:5432,10.0.0.5/db"],
+        ["psql", "postgresql://localhost?application_name=x@10.0.0.5"],
+        ["psql", "postgresql://localhost/db?application_name=bar#&host=10.0.0.5"],
+        ["psql", "postgresql://localhost/db?application_name=bar#&service=remote"],
+        ["psql", "-wh", "10.0.0.5"],
+        ["psql", "-qh", "10.0.0.5"],
+        ["psql", "-wh10.0.0.5"],
+        ["psql", "-qh10.0.0.5"],
+        ["psql", "-zh", "10.0.0.5"],
+        ["psql", "-wd", "-h", "10.0.0.5"],
         ["psql", "postgresql://%2Fvar%2Frun%2Fpostgresql%2C10.0.0.5/db"],
         ["psql", "postgresql://%2Fvar%2Frun%2Fpostgresql%4010.0.0.5/db"],
         ["psql", "host = 10.0.0.5"],
@@ -118,6 +143,8 @@ def test_db_host_policy_rejects_remote_and_indirect_host_sources(
         ["psql", "hostaddr = localhost"],
         ["psql", "host = 'localhost'"],
         ["psql", "host=localhost password=O'Reilly"],
+        ["psql", "-wh", "localhost"],
+        ["psql", "-qhlocalhost"],
     ],
 )
 def test_db_host_policy_allows_explicit_local_hosts(argv: list[str]) -> None:

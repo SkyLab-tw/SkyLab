@@ -245,6 +245,23 @@ _CONNINFO_KEY_RE = re.compile(rf"^{_CONNINFO_KEY}$")
 _CONNINFO_START = re.compile(rf"^\s*{_CONNINFO_KEY}\s*=")
 _CONNINFO_NEXT = re.compile(rf"\s+{_CONNINFO_KEY}\s*=")
 _URI_START = re.compile(r"^\s*[A-Za-z][A-Za-z0-9+.-]*://")
+_DB_SHORT_NO_ARG_OPTIONS = {
+    "psql": frozenset(
+        {
+            "a", "A", "b", "e", "E", "H", "l", "n", "q", "s", "S", "t", "V",
+            "w", "W", "x", "X", "z", "0", "1",
+        }
+    ),
+    "pg_isready": frozenset({"q", "V"}),
+}
+_DB_SHORT_VALUE_OPTIONS = {
+    "psql": frozenset(
+        {"c", "d", "f", "F", "h", "L", "o", "p", "P", "R", "T", "U", "v"}
+    ),
+    "pg_isready": frozenset({"d", "h", "p", "U"}),
+}
+_DB_SHORT_NO_ARG_DEFAULT = frozenset({"w", "q"})
+_DB_SHORT_VALUE_DEFAULT = frozenset({"h", "d", "u"})
 
 # curl／wget 旗標白名單（其餘旗標一律拒絕）
 _CURL_SHORT_FLAGS = "sSfIiLkvgGNq46"
@@ -1236,7 +1253,34 @@ def _parse_host_list(value: str, *, authority: bool = False) -> list[str]:
     return hosts
 
 
+def _reject_ambiguous_libpq_uri(value: str) -> None:
+    """Reject URI forms whose delimiters libpq and urlparse interpret differently."""
+
+    if "#" in value or re.search(r"%(?![0-9A-Fa-f]{2})", value):
+        raise ValueError("ambiguous libpq URI")
+    # Reject encoded query/userinfo delimiters and nested percent encoding.
+    if re.search(r"%(?:23|25|26|3b|3d|3f|40)", value, re.IGNORECASE):
+        raise ValueError("ambiguous libpq URI delimiter")
+    remainder = value[value.find("://") + 3 :]
+    slash = remainder.find("/")
+    query = remainder.find("?")
+    authority_end = min(
+        (position for position in (slash, query) if position >= 0),
+        default=len(remainder),
+    )
+    if re.search(r"%2f|%5c", remainder[:authority_end], re.IGNORECASE):
+        raise ValueError("ambiguous libpq URI host delimiter")
+    at = remainder.find("@")
+    if at < 0:
+        return
+    if remainder.count("@") > 1:
+        raise ValueError("ambiguous libpq URI userinfo")
+    if (slash >= 0 and at > slash) or (query >= 0 and at > query):
+        raise ValueError("ambiguous libpq URI userinfo")
+
+
 def _parse_libpq_uri_hostspec(value: str) -> list[str]:
+    _reject_ambiguous_libpq_uri(value)
     parsed = urlparse(value.strip())
     raw_authority = parsed.netloc.rsplit("@", 1)[-1]
     if parsed.netloc and not raw_authority:
@@ -1301,17 +1345,72 @@ def _db_connection_spec(arg: str) -> str:
     return arg
 
 
-def _db_host_issue(args: list[str]) -> str | None:
+def _parse_db_short_cluster(
+    arg: str, next_arg: str | None, command: str | None
+) -> tuple[list[str], list[str], bool]:
+    """Return hosts, connection specs, and whether the next argv was consumed."""
+
+    no_arg = _DB_SHORT_NO_ARG_OPTIONS.get(command, _DB_SHORT_NO_ARG_DEFAULT)
+    value_options = _DB_SHORT_VALUE_OPTIONS.get(command, _DB_SHORT_VALUE_DEFAULT)
+    letters = arg[1:]
+    hosts: list[str] = []
+    specs: list[str] = []
+    position = 0
+    while position < len(letters):
+        letter = letters[position]
+        if letter in no_arg:
+            position += 1
+            continue
+        if letter not in value_options:
+            raise ValueError("unknown or ambiguous DB short-option cluster")
+        attached = letters[position + 1 :]
+        consumed_next = not attached
+        value = attached if attached else next_arg
+        if value is None:
+            raise ValueError("missing DB short-option value")
+        if not attached and next_arg is not None and next_arg.startswith("-"):
+            raise ValueError("ambiguous DB short-option value")
+        if letter == "h":
+            hosts.extend(_parse_direct_host(value))
+        elif letter in {"d", "u"}:
+            specs.append(value)
+        # Other value-taking options consume the rest of the cluster or next argv.
+        return hosts, specs, consumed_next
+    return hosts, specs, False
+
+
+def _db_host_issue(args: list[str], command: str | None = None) -> str | None:
     """資料庫客戶端只能連本機（localhost 或 unix socket），不能當連外跳板。"""
 
     message = "command collector 的資料庫客戶端只允許連本機"
     hosts: list[str] = []
     expect_host = False
+    index = 0
     try:
-        for arg in args:
+        while index < len(args):
+            arg = args[index]
+            index += 1
             if expect_host:
                 hosts.extend(_parse_direct_host(arg))
                 expect_host = False
+                continue
+            is_short_cluster = (
+                arg.startswith("-") and not arg.startswith("--") and len(arg) > 2
+            )
+            if is_short_cluster and (
+                command in {"psql", "pg_isready"}
+                or any(marker in arg for marker in ("h", "d", "u", "://", "="))
+            ):
+                next_arg = args[index] if index < len(args) else None
+                cluster_hosts, specs, consumed_next = _parse_db_short_cluster(
+                    arg, next_arg, command
+                )
+                hosts.extend(cluster_hosts)
+                for spec in specs:
+                    if _looks_like_conninfo(spec) or _URI_START.match(spec):
+                        hosts.extend(_parse_libpq_hostspec(spec))
+                if consumed_next:
+                    index += 1
                 continue
             name, has_value, value = arg.partition("=")
             normalized_name = name.strip().lower()
@@ -1717,7 +1816,7 @@ def _command_argv_issue(argv: list[str]) -> str | None:
         if issue := _dns_probe_issue(command, args, lowered):
             return issue
     if command in _DB_CLIENT_COMMANDS:
-        if issue := _db_host_issue(args):
+        if issue := _db_host_issue(args, command):
             return issue
     if command == "ip":
         sub = next((part for part in lowered if not part.startswith("-")), "")
