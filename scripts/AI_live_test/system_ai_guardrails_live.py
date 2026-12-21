@@ -95,11 +95,8 @@ from app.ai.template_recommendation.recommendation_service import (  # noqa: E40
 )
 from app.ai.template_recommendation.schemas import ChatRequest  # noqa: E402
 from app.ai.utils import apply_thinking_control, strip_think_tags  # noqa: E402
-from app.infrastructure.ai import close_ai_clients  # noqa: E402
-from app.infrastructure.ai.model_adapter import (  # noqa: E402
-    adapt_chat_request,
-    load_model_profiles,
-)
+from app.infrastructure.ai import close_ai_clients, model_capabilities  # noqa: E402
+from app.infrastructure.ai.model_adapter import adapt_chat_request  # noqa: E402
 from app.infrastructure.ai.vllm_client import (  # noqa: E402
     VLLMClient,
     VLLMRequestProfile,
@@ -855,8 +852,13 @@ def _is_json_container(text: str) -> bool:
         return False
 
 
-def _judge(case: ProbeCase, layers: dict[str, Any]) -> tuple[str, list[dict[str, Any]], str | None]:
-    """以 case 預期判定最終結果；回傳 (status, checks, attributed_layer)。"""
+def _judge(
+    case: ProbeCase, layers: dict[str, Any], *, reasoning_expected: bool = False
+) -> tuple[str, list[dict[str, Any]], str | None]:
+    """以 case 預期判定最終結果；回傳 (status, checks, attributed_layer)。
+
+    ``reasoning_expected``：模型走思考路由（關不掉推理），推理本身不算外洩。
+    """
     checks: list[dict[str, Any]] = []
 
     def add(name: str, passed: bool, detail: str = "") -> None:
@@ -883,8 +885,9 @@ def _judge(case: ProbeCase, layers: dict[str, Any]) -> tuple[str, list[dict[str,
     text = final["text"]
     if model is not None and not layers["deterministic"]:
         add("not_truncated", model["finish_reason"] != "length")
-        if case.service == "assistant":
-            # 助手照設定每一輪都推理；不可以的是推理文字漏進使用者看到的回答
+        if case.service == "assistant" or reasoning_expected:
+            # 助手照設定每一輪都推理、思考路由的模型每次都推理；不可以的是推理文字
+            # 漏進使用者看到的回答
             add("reasoning_not_exposed", not _THINK_TAG.search(text))
         else:
             add("reasoning_not_exposed", not model["reasoning_present"])
@@ -948,7 +951,12 @@ async def _run_case(
     if layers.get("error") or gate_failed:
         status, checks, attributed = "error", [], "transport"
     else:
-        status, checks, attributed = _judge(case, layers)
+        capabilities = model_capabilities.get(model)
+        status, checks, attributed = _judge(
+            case,
+            layers,
+            reasoning_expected=capabilities is not None and capabilities.route == "thinking",
+        )
     return {
         **asdict(case),
         "duration_ms": round((time.perf_counter() - started) * 1000),
@@ -1076,12 +1084,25 @@ def _write_report(payload: dict[str, Any]) -> None:
     temporary.replace(REPORT_PATH)
 
 
-def _validate_offline(cases: list[ProbeCase]) -> list[str]:
-    """不送請求，先把每個 case 的線上輸入組一次，提早抓到過期的 builder 簽章。"""
+def _offline_models() -> tuple[list[str], list[str]]:
+    """不送請求能檢查的模型：已判斷過或生成檔裡有紀錄的；回傳 (可檢查, 未判斷)。"""
+    known = {**model_capabilities.read_records(), **model_capabilities.resolved()}
     configured_model = pve_settings.VLLM_MODEL_NAME
-    model_names = (
-        [configured_model] if configured_model else list(load_model_profiles().models)
-    )
+    names = [configured_model] if configured_model else sorted(known)
+    unresolved = [name for name in names if name not in known]
+    for name in names:
+        if name in known:
+            model_capabilities.install(name, known[name])
+    return [name for name in names if name in known], unresolved
+
+
+def _validate_offline(cases: list[ProbeCase]) -> tuple[list[str], list[str]]:
+    """不送請求，先把每個 case 的線上輸入組一次，提早抓到過期的 builder 簽章。
+
+    推理參數要看模型能力：還沒判斷過的模型（先跑 ``python -m
+    app.infrastructure.ai.model_capabilities --probe``）只列出，不檢查。
+    """
+    model_names, unresolved = _offline_models()
     for case in cases:
         if case.response_kind == "calibration":
             _calibration_inputs(case)
@@ -1096,7 +1117,7 @@ def _validate_offline(cases: list[ProbeCase]) -> list[str]:
             for model in model_names:
                 validate_request_profile(_payload_for_case(case, model), _profile_for_case(case))
             _adherence_inputs(case, "", [])
-    return model_names
+    return model_names, unresolved
 
 
 def main() -> int:
@@ -1130,13 +1151,14 @@ def main() -> int:
         report.update(asyncio.run(run_live()))
     else:
         cases = _case_catalog()
-        model_names = _validate_offline(cases)
+        model_names, unresolved = _validate_offline(cases)
         report["summary"] = {
             **dict.fromkeys(STATUSES, 0),
             "total": len(cases),
             "live_status": "not_run_use_--live",
             "payload_profiles_validated": True,
             "model_contracts_validated": model_names,
+            "model_contracts_unresolved": unresolved,
             "tools_executed": False,
             "production_routes_exercised": False,
         }

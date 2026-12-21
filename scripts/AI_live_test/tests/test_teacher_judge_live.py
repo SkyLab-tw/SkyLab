@@ -436,3 +436,34 @@ def test_rate_limited_round_is_retried_once_then_recorded(runner, monkeypatch, t
     assert "429" in out
     report = json.loads((tmp_path / "latest.json").read_text(encoding="utf-8"))
     assert all(r["retried_after_429"] and "429" in r["error"] for r in report["results"])
+
+
+def test_rounds_option_is_recorded_and_used_by_check(runner, monkeypatch, tmp_path) -> None:
+    """--rounds 2：每題跑 2 輪、寫進報告，--check 以報告的輪數判定；缺輪仍是 NEEDS_REVIEW。"""
+
+    async def fake_round(case, round_no, _service):
+        return {
+            **stopped_record(round=round_no),
+            "case_id": case.case_id,
+            "input": case.message,
+            "model_requests": 1,
+            "tool_budget_exhausted": False,
+            "elapsed_seconds": 0.1,
+            "server_log": [],
+        }
+
+    monkeypatch.setattr(runner, "run_round", fake_round)
+    monkeypatch.setattr(runner, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(runner, "REPORT_JSON", tmp_path / "latest.json")
+    monkeypatch.setattr(runner, "REPORT_LOG", tmp_path / "latest.log")
+    assert runner.main(["--live", "--case", "P1-path", "--pause", "0", "--rounds", "2"]) == 0
+    report = json.loads((tmp_path / "latest.json").read_text(encoding="utf-8"))
+    assert report["rounds"] == 2
+    assert [r["round"] for r in report["results"]] == [1, 2]
+    assert runner.main(["--check"]) == 0
+    report["results"] = report["results"][:1]
+    assert runner.check_report(report) == 1
+    # 沒有 rounds 欄位的舊報告照預設 3 輪判定
+    assert runner.check_report({k: v for k, v in report.items() if k != "rounds"}) == 1
+    with pytest.raises(SystemExit):
+        runner.parse_args(["--rounds", "0"])

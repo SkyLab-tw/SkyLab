@@ -4,7 +4,7 @@
 直接呼叫線上入口 ``app.ai.assistant.service.chat``（提示詞、工具迴圈、推理強度與
 回答檢查都和線上相同），使用根目錄 .env 的 VLLM_BASE_URL／VLLM_API_KEY／
 VLLM_MODEL_NAME；不碰 DB（查申請的工具不提供）、不經 LiteLLM。不加 --live 只檢查
-case 的畫面認得出來並列出預期，不送請求。每個 case 固定跑 3 輪，3/3 符合且每輪
+case 的畫面認得出來並列出預期，不送請求。每個 case 預設跑 3 輪（--rounds），全部符合且每輪
 不超過 30 秒才算 PASS（模型推理關不掉，每次呼叫都會先推理）。每個請求都帶
 ``cache.no-cache``，避免閘道快取讓後兩輪直接重播第一輪。
 
@@ -133,10 +133,12 @@ def round_failures(case: Case, record: dict[str, Any]) -> list[str]:
     return failures
 
 
-def evaluate_rounds(case: Case, records: list[dict[str, Any]]) -> tuple[str, list[str]]:
+def evaluate_rounds(
+    case: Case, records: list[dict[str, Any]], rounds: int = ROUNDS
+) -> tuple[str, list[str]]:
     notes = [f"第 {r['round']} 輪：{'；'.join(f)}" for r in records if (f := round_failures(case, r))]
-    if len(records) != ROUNDS:
-        notes.append(f"只有 {len(records)}/{ROUNDS} 輪")
+    if len(records) != rounds:
+        notes.append(f"只有 {len(records)}/{rounds} 輪")
     return ("PASS" if not notes else "NEEDS_REVIEW"), notes
 
 
@@ -339,23 +341,23 @@ def _effective_endpoint() -> dict[str, str]:
     }
 
 
-async def run_live(cases: list[Case]) -> dict[str, Any]:
+async def run_live(cases: list[Case], rounds: int = ROUNDS) -> dict[str, Any]:
     from app.infrastructure.ai import close_ai_clients
 
     results: list[dict[str, Any]] = []
     try:
         for case in cases:
-            for round_no in range(1, ROUNDS + 1):
+            for round_no in range(1, rounds + 1):
                 record = await run_round(case, round_no)
                 results.append(record)
-                print(f"{case.case_id} 第 {round_no}/{ROUNDS} 輪 {summary(record)}", flush=True)  # noqa: T201
+                print(f"{case.case_id} 第 {round_no}/{rounds} 輪 {summary(record)}", flush=True)  # noqa: T201
     finally:
         await close_ai_clients()
     return {
         "report_version": REPORT_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "endpoint": _effective_endpoint(),
-        "rounds": ROUNDS,
+        "rounds": rounds,
         "max_round_seconds": MAX_ROUND_SECONDS,
         "cases_run": [case.case_id for case in cases],
         "results": results,
@@ -413,13 +415,14 @@ def check_report(report: dict[str, Any]) -> int:
     """依已存的 report 判定；回傳結束碼（有任何 NEEDS_REVIEW 為 1）。"""
     exit_code = 0
     details: list[str] = []
+    rounds = int(report.get("rounds") or ROUNDS)
     for case_id in [cid for cid in report.get("cases_run", []) if cid in CASES_BY_ID]:
         case = CASES_BY_ID[case_id]
         records = sorted(
             (r for r in report.get("results", []) if r["case_id"] == case_id),
             key=lambda r: r["round"],
         )
-        verdict, notes = evaluate_rounds(case, records)
+        verdict, notes = evaluate_rounds(case, records, rounds)
         actual = " / ".join(summary(record) for record in records)
         print(f"{case_id:<20}{actual:<60}{verdict}")  # noqa: T201
         if verdict != "PASS":
@@ -440,10 +443,14 @@ def select_cases(case_ids: list[str]) -> list[Case]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--live", action="store_true", help="實際送出推論請求（每個 case 固定 3 輪）")
+    parser.add_argument("--live", action="store_true", help="實際送出推論請求")
     parser.add_argument("--check", action="store_true", help="只讀 latest.json 重新判定，不送請求")
     parser.add_argument("--case", action="append", default=[], help="只跑指定 case，可重複")
-    return parser.parse_args(argv)
+    parser.add_argument("--rounds", type=int, default=ROUNDS, help="每個 case 跑幾輪（預設 3，寫進報告，--check 照報告的輪數判定）")
+    args = parser.parse_args(argv)
+    if args.rounds < 1:
+        parser.error("--rounds 至少 1")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -461,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
         for case in cases:
             print(f"- {case.case_id:<20} {case.current_path} 問「{case.question}」\n    預期：{case.describe()}")  # noqa: T201
         return 0
-    report = asyncio.run(run_live(cases))
+    report = asyncio.run(run_live(cases, args.rounds))
     write_report(report)
     print(f"已寫入 {REPORT_JSON} 與 {REPORT_LOG}")  # noqa: T201
     return check_report(report)

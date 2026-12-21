@@ -271,6 +271,16 @@ def read_record(model: str, path: Path | None = None) -> ModelCapabilities | Non
         return None
 
 
+def read_records(path: Path | None = None) -> dict[str, ModelCapabilities]:
+    """生成檔裡所有讀得懂的紀錄（離線檢查用，不送任何請求）。"""
+    records: dict[str, ModelCapabilities] = {}
+    for model in _read_file(path or CAPABILITIES_FILE):
+        record = read_record(model, path)
+        if record is not None:
+            records[model] = record
+    return records
+
+
 def write_record(
     model: str, capabilities: ModelCapabilities, path: Path | None = None
 ) -> None:

@@ -658,6 +658,17 @@ def test_invalid_records_are_ignored(tmp_path) -> None:
     assert caps.read_record(MODEL, path) is None
 
 
+def test_read_records_returns_only_valid_entries(tmp_path) -> None:
+    path = tmp_path / "model-capabilities.json"
+    good = ModelCapabilities(route="thinking", wire={"reasoning_effort": "low"})
+    caps.write_record("good", good, path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["models"]["bad"] = {"route": "sideways"}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert caps.read_records(path) == {"good": good}
+    assert caps.read_records(tmp_path / "missing.json") == {}
+
+
 def test_cli_requires_the_probe_flag(capsys) -> None:
     assert caps._main([]) == 2
 
