@@ -27,6 +27,7 @@ import { WINDOWS_PASSWORD_RULES, windowsPasswordIssues } from "../../../utils/wi
 import { focusInvalidField } from "../../../utils/focusField";
 import { formatShortDateTime } from "../../../utils/formatDate";
 import { canTeachUser } from "../../../utils/roles";
+import { isGpuUnavailable, isMdevGpu } from "../../../utils/gpuStatus";
 
 /* Hostname normalization — preserves alphanumeric, replaces others with hyphen */
 function normalizeHostname(value) {
@@ -170,14 +171,8 @@ function catalogLxcTemplates(rows) {
     }));
 }
 const formatVramMb = (mb) => (mb >= 1024 ? `${Number.isInteger(mb / 1024) ? mb / 1024 : (mb / 1024).toFixed(1)} GB` : `${mb} MB`);
-const isMdevGpu = (gpu) => Boolean(
-  gpu && (gpu.has_mdev || gpu.mdev_status === "mdev" || gpu.mdev_status === "unknown" || gpu.profiles?.length),
-);
-const emptyMdevGpu = (gpu) => Boolean(
-  isMdevGpu(gpu) && (!gpu.profiles || gpu.profiles.length === 0),
-);
 const gpuUsable = (gpu, profile = "") => {
-  if (!gpu || gpu.available_count <= 0 || emptyMdevGpu(gpu)) return false;
+  if (!gpu || gpu.available_count <= 0 || isGpuUnavailable(gpu)) return false;
   if (!isMdevGpu(gpu)) return true;
   const profiles = gpu.profiles ?? [];
   if (profile) return profiles.some((p) => p.mdev_type === profile && p.creatable);

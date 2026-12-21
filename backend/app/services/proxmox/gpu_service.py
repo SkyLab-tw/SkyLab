@@ -45,6 +45,7 @@ from app.schemas.gpu import (
     GPUSummary,
     GPUUsageInfo,
     MdevStatus,
+    mdev_status_of,
 )
 
 logger = logging.getLogger(__name__)
@@ -958,6 +959,111 @@ def _without_gpu_availability(option: GPUSummary) -> GPUSummary:
     )
 
 
+def _node_option_for_reservation(option: GPUSummary, node: str) -> GPUSummary | None:
+    """Build one node's option from PVE data and the full usage scan."""
+    try:
+        detail = get_gpu_mapping(option.mapping_id, node=node)
+    except Exception:
+        return None
+    usage = [
+        item
+        for item in _build_usage_map().get(option.mapping_id, [])
+        if item.node == node
+    ]
+    status = mdev_status_of(detail)
+    profiles = {profile.mdev_type: profile for profile in detail.profiles}
+    used_vram = 0
+    used_vram_known = True
+    for item in usage:
+        profile = profiles.get(item.mdev_type)
+        if profile is not None and profile.vram_mb > 0:
+            item.allocated_vram_mb = profile.vram_mb
+        if status == "mdev" and item.status == "running":
+            if not item.mdev_type or item.allocated_vram_mb <= 0:
+                used_vram_known = False
+            used_vram += item.allocated_vram_mb
+        elif status == "passthrough":
+            per_card = (
+                detail.total_vram_mb / detail.physical_gpu_count
+                if detail.physical_gpu_count
+                else 0
+            )
+            used_vram += int(per_card)
+    device_count = len(detail.maps) or detail.device_count
+    used_count = len(usage)
+    capacity = detail.capacity_count
+    available = max(0, capacity - used_count)
+    if status == "unknown" or (status == "mdev" and not used_vram_known):
+        available = 0
+        used_vram_known = False
+    return option.model_copy(
+        update={
+            "node": node,
+            "physical_gpu_count": detail.physical_gpu_count,
+            "device_count": device_count,
+            "capacity_count": capacity,
+            "used_count": used_count,
+            "available_count": available,
+            "has_mdev": status != "passthrough",
+            "mdev_status": status,
+            "total_vram_mb": detail.total_vram_mb,
+            "used_vram_mb": used_vram,
+            "used_vram_known": used_vram_known,
+            "per_instance_vram_mb": detail.per_instance_vram_mb,
+            "mdev_profile": detail.mdev_profile,
+            "profiles": detail.profiles,
+        }
+    )
+
+
+def _apply_profile_reservations_multi_node(
+    option: GPUSummary,
+    reservations: list[tuple[tuple[Any, ...], int]],
+    connection_ids: dict[str, int | None] | None,
+) -> GPUSummary:
+    """Calculate each node independently, then expose the best usable node."""
+    nodes = sorted({part.strip() for part in option.node.split(",") if part.strip()})
+    initial: list[GPUSummary] = []
+    adjusted: list[GPUSummary] = []
+    for node in nodes:
+        node_option = _node_option_for_reservation(option, node)
+        if node_option is None:
+            node_option = _without_gpu_availability(option.model_copy(update={"node": node}))
+            node_option = node_option.model_copy(update={"used_vram_known": False})
+        initial.append(node_option)
+        (changed,) = apply_profile_reservations(
+            [node_option], reservations, connection_ids=connection_ids
+        )
+        adjusted.append(changed)
+
+    taken = sum(
+        max(0, changed.used_count - before.used_count)
+        for before, changed in zip(initial, adjusted, strict=True)
+    )
+    capacity = option.capacity_count or option.device_count
+    profiles = []
+    for profile in option.profiles:
+        creatable = any(
+            any(
+                changed_profile.mdev_type == profile.mdev_type
+                and changed_profile.creatable
+                for changed_profile in changed.profiles
+            )
+            for changed in adjusted
+        )
+        profiles.append(profile.model_copy(update={"creatable": creatable}))
+    return option.model_copy(
+        update={
+            "used_count": min(capacity, option.used_count + taken),
+            "available_count": max((item.available_count for item in adjusted), default=0),
+            "total_vram_mb": sum(item.total_vram_mb for item in initial),
+            "used_vram_mb": sum(item.used_vram_mb for item in adjusted),
+            "used_vram_known": all(item.used_vram_known for item in adjusted),
+            "profiles": profiles,
+        }
+    )
+
+
 def apply_profile_reservations(
     options: list[GPUSummary],
     reservations: Iterable[tuple[tuple[Any, ...], int]],
@@ -986,7 +1092,7 @@ def apply_profile_reservations(
                 or connection_ids[key[1]] == key[0]
             )
         ]
-        status = option.mdev_status
+        status = mdev_status_of(option)
         if status == "unknown" or (
             (status == "mdev" or (status is None and option.has_mdev))
             and not option.profiles
@@ -1022,6 +1128,13 @@ def apply_profile_reservations(
 
         if not matching:
             adjusted.append(option)
+            continue
+        if len(option_nodes) > 1 and option.profiles:
+            adjusted.append(
+                _apply_profile_reservations_multi_node(
+                    option, reservation_list, connection_ids
+                )
+            )
             continue
 
         specs = {
@@ -1088,6 +1201,7 @@ def apply_profile_reservations(
             option.model_copy(
                 update={
                     "used_count": min(capacity, option.used_count + taken),
+                    "used_vram_mb": option.used_vram_mb + reserved_vram,
                     "available_count": available,
                     "profiles": new_profiles,
                 }
@@ -1096,25 +1210,17 @@ def apply_profile_reservations(
     return adjusted
 
 
-def apply_reservation_window(
+def reservation_window_reservations(
     session: Session,
-    options: list[GPUSummary],
     *,
     start_at: datetime,
     end_at: datetime | None,
-) -> list[GPUSummary]:
-    """把時段內「已核准但尚未開機」的申請預留扣進 GPU 可用量。
-
-    已 provision（有 vmid）的申請已經反映在 PVE 的實際使用量裡，不再重複扣。
-    used_count 上限用 capacity_count（SR-IOV vGPU 一張卡可切多份），沒有才退回
-    device_count；時段無效（結束早於開始）時原樣回傳。``end_at`` 為 None 表示
-    沒有結束時間（無期限）：從 ``start_at`` 起之後的預約都算重疊。
-    """
+) -> list[tuple[tuple[Any, ...], int]]:
+    """回傳時段內未建機申請的完整 reservation key 清單。"""
     if end_at is None:
         end_at = open_ended_window_end(start_at)
     if end_at <= start_at:
-        return options
-
+        return []
     overlapping = vm_request_repo.get_approved_vm_requests_overlapping_window(
         session=session,
         window_start=start_at,
@@ -1139,6 +1245,22 @@ def apply_reservation_window(
                 1,
             )
         )
+    return reservations
+
+
+def apply_reservation_window(
+    session: Session,
+    options: list[GPUSummary],
+    *,
+    start_at: datetime,
+    end_at: datetime | None,
+) -> list[GPUSummary]:
+    """把時段內「已核准但尚未開機」的申請預留扣進 GPU 可用量。"""
+    if end_at is not None and end_at <= start_at:
+        return options
+    reservations = reservation_window_reservations(
+        session, start_at=start_at, end_at=end_at
+    )
     connection_ids = (
         {
             name.strip(): get_connection_id_for_node(name.strip())
@@ -1369,6 +1491,24 @@ def invalidate_caches() -> None:
         _gpu_node_counts_cache.clear()
     with _mdev_types_cache_lock:
         _mdev_types_cache.clear()
+
+
+def gpu_rows_by_vmid() -> dict[int, list[tuple[str, str | None]]]:
+    """每台 VM 目前掛的 ``(mapping_id, mdev_profile)`` 全行。
+
+    與 ``mappings_by_vmid`` 不同，這裡保留 profile，供申請單快照與 PVE 現況
+    做完整比對；找不到的 VM 或讀不到的設定會缺席，呼叫端必須保守處理。
+    """
+    by_vmid: dict[int, list[tuple[str, str | None]]] = {}
+    for mapping_id, users in _build_usage_map().items():
+        for info in users:
+            by_vmid.setdefault(int(info.vmid), []).append(
+                (mapping_id, info.mdev_type or None)
+            )
+    return {
+        vmid: sorted(rows, key=lambda row: (row[0], row[1] or ""))
+        for vmid, rows in by_vmid.items()
+    }
 
 
 def mappings_by_vmid() -> dict[int, list[str]]:

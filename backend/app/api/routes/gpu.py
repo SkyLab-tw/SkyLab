@@ -67,8 +67,10 @@ def list_gpu_options(
     選時段都扣掉。
     """
     options = gpu_service.list_gpu_options(node=node)
-    if start_at and (end_at is not None or open_ended):
-        options = gpu_service.apply_reservation_window(
-            session, options, start_at=start_at, end_at=end_at
-        )
-    return gpu_assignment_service.apply_change_reservations(session, options)
+    return gpu_assignment_service.apply_change_reservations(
+        session,
+        options,
+        start_at=start_at if start_at and (end_at is not None or open_ended) else None,
+        end_at=end_at,
+        open_ended=open_ended,
+    )

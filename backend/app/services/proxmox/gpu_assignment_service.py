@@ -21,6 +21,7 @@ from typing import Any
 from sqlmodel import Session
 
 from app.core.db import engine
+from app.domain.placement.window import open_ended_window_end
 from app.exceptions import NotFoundError, ProxmoxError
 from app.infrastructure.proxmox import (
     get_connection_id_for_node,
@@ -32,7 +33,13 @@ from app.models import SpecChangeGpuSide, SpecChangeRequest
 from app.repositories import proxmox_storage as proxmox_storage_repo
 from app.repositories import spec_change_request as spec_change_repo
 from app.repositories import vm_request as vm_request_repo
-from app.schemas.gpu import GPUMappingDetail, GPUProfileOption, GPUSummary, VmGpuPublic
+from app.schemas.gpu import (
+    GPUMappingDetail,
+    GPUProfileOption,
+    GPUSummary,
+    VmGpuPublic,
+    mdev_status_of,
+)
 from app.services.proxmox import gpu_service
 
 logger = logging.getLogger(__name__)
@@ -286,8 +293,11 @@ def creatable_profiles_on(node: str, mapping_id: str) -> list[str] | None:
     會是空的。不帶規格的裸 VF 對 NVIDIA vGPU 不能用，所以探測失敗時回空清單，
     不可當成裸直通。
     """
-    if not _gpu_option(node, mapping_id).has_mdev:
+    status = mdev_status_of(_gpu_option(node, mapping_id))
+    if status == "passthrough":
         return None
+    if status == "unknown":
+        return []
     path = _device_path_on(node, mapping_id)
     if path is None:
         return []
@@ -362,9 +372,14 @@ def _entry_number(resource: dict, key: str, *, vmid: int, node: str) -> float:
 
 
 def _pending_change(
-    request: SpecChangeRequest, resource: dict, attached: list[str]
+    request: SpecChangeRequest, resource: dict, attached: list[Any]
 ) -> PendingGpuChange:
     source_node = str(resource["node"])
+    attached_rows = [
+        (item, None) if isinstance(item, str) else (item[0], item[1] or None)
+        for item in attached
+    ]
+    attached_ids = [mapping_id for mapping_id, _profile in attached_rows]
     requested_rows = [
         (mapping_id, profile or None)
         for mapping_id, profile in spec_change_repo.gpu_rows(
@@ -377,7 +392,7 @@ def _pending_change(
         slots = dict(requested)
     else:
         # 留在原節點：目前掛的已算在 PVE 用量裡，只預留多出來的
-        have = Counter(attached)
+        have = Counter(attached_ids)
         slots = {
             mapping_id: count - have[mapping_id]
             for mapping_id, count in requested.items()
@@ -400,9 +415,9 @@ def _pending_change(
                 request, SpecChangeGpuSide.current
             )
         ]
-        snapshot_matches = bool(current_rows) and Counter(
-            mapping_id for mapping_id, _profile in current_rows
-        ) == Counter(attached)
+        snapshot_matches = bool(current_rows) and Counter(current_rows) == Counter(
+            attached_rows
+        )
         if snapshot_matches:
             # 現況快照含 profile，因此只預留 requested 和 current 的 multiset 差。
             additional_rows = Counter(requested_rows) - Counter(current_rows)
@@ -463,17 +478,24 @@ def pending_gpu_changes(
     # 連不上的連線上的機器不會出現在這裡，它們的申請這一輪不預留
     # （那條連線本來也排不進新東西）
     resources = proxmox_service.list_all_resources_by_vmid()
-    # 讀某台設定失敗時 mappings_by_vmid 會漏掉那台：沒出現就當 0 張，
-    # 結果是多預留，偏安全
-    attached = gpu_service.mappings_by_vmid()
+    attached_ids = None
+    attached_rows = None
     changes: list[PendingGpuChange] = []
     for request in requests:
         resource = resources.get(request.vmid)
         if resource is None:
             continue
-        changes.append(
-            _pending_change(request, resource, attached.get(request.vmid, []))
-        )
+        current_rows = spec_change_repo.gpu_rows(request, SpecChangeGpuSide.current)
+        attached: list[Any]
+        if current_rows:
+            if attached_rows is None:
+                attached_rows = gpu_service.gpu_rows_by_vmid()
+            attached = attached_rows.get(request.vmid, [])
+        else:
+            if attached_ids is None:
+                attached_ids = gpu_service.mappings_by_vmid()
+            attached = attached_ids.get(request.vmid, [])
+        changes.append(_pending_change(request, resource, attached))
     return changes
 
 
@@ -540,7 +562,11 @@ def reserved_total(
             continue
         if node is not None and reserved_node != node:
             continue
-        if connection_id is not None and reserved_connection != connection_id:
+        if (
+            connection_id is not None
+            and reserved_connection is not None
+            and reserved_connection != connection_id
+        ):
             continue
         if mdev_profile is not _ANY_PROFILE and profile != mdev_profile:
             continue
@@ -549,18 +575,25 @@ def reserved_total(
 
 
 def apply_change_reservations(
-    session: Session, options: list[GPUSummary]
+    session: Session,
+    options: list[GPUSummary],
+    *,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    open_ended: bool = False,
 ) -> list[GPUSummary]:
-    """把已核准未套用的顯卡調整預留扣進選項的可用數。
-
-    和 ``gpu_service.apply_reservation_window`` 同一套：``available_count`` 扣掉
-    預留（不低於 0），實際扣掉的張數加進 ``used_count``（上限是
-    ``capacity_count``，沒有才退回 ``device_count``）。原本的物件不改。
-    """
+    """一次性扣掉 window 與 spec-change 的完整 profile reservation。"""
     if not options:
         return []
-    reserved = reserved_slots(session)
-    if not reserved:
+    reservations = list(reserved_slots(session).items())
+    if start_at is not None and (end_at is not None or open_ended):
+        window_end = end_at or open_ended_window_end(start_at)
+        reservations.extend(
+            gpu_service.reservation_window_reservations(
+                session, start_at=start_at, end_at=window_end
+            )
+        )
+    if not reservations:
         return options
     connection_ids = {
         name.strip(): get_connection_id_for_node(name.strip())
@@ -570,7 +603,7 @@ def apply_change_reservations(
     }
     return gpu_service.apply_profile_reservations(
         options,
-        reserved.items(),
+        reservations,
         connection_ids=connection_ids,
     )
 
@@ -644,9 +677,7 @@ def _unbuilt_by_node(
 
 
 def _mdev_status(detail: GPUMappingDetail) -> str:
-    if detail.mdev_status is not None:
-        return detail.mdev_status
-    return "mdev" if detail.has_mdev or detail.profiles else "passthrough"
+    return mdev_status_of(detail)
 
 
 def _valid_profile(profile: GPUProfileOption) -> bool:
@@ -905,6 +936,37 @@ def _profile_free_slots(
     return result
 
 
+def get_gpu_free_slots_by_node(
+    reservations: Iterable[tuple[tuple[Any, ...], int]] | None = None,
+) -> dict[str, int]:
+    """各節點目前可用的 GPU 實例數，可再扣掉指定的 profile reservation。
+
+    用完整 usage scan 與 mapping 的 profile catalog，逐節點、逐 profile 計算；
+    回傳值是所有 mapping 在該節點可指派實例數的總和。
+    """
+    reserved: Counter[ReservationKey] = Counter()
+    for key, count in reservations or []:
+        reserved[_coerce_reservation_key(key)] += count
+    usage = gpu_service._build_usage_map()
+    result: dict[str, int] = {}
+    for mapping in gpu_service.list_gpu_mappings():
+        nodes = sorted({item.node for item in mapping.maps if item.node})
+        for node in nodes:
+            free = _profile_free_slots(
+                mapping.id,
+                node=node,
+                vmid=-1,
+                nodes=[node],
+                unreadable=frozenset(),
+                scan=gpu_service.UsageScan(usage=usage),
+                unbuilt_requests=[],
+                reserved=dict(reserved),
+                mdev_profile=None,
+            )
+            result[node] = result.get(node, 0) + free.get(node, 0)
+    return result
+
+
 def free_slots_by_node(
     mapping_id: str,
     *,
@@ -942,7 +1004,7 @@ def free_slots_by_node(
     has_profile_dimension = (
         requested is not None
         or mdev_profile is not None
-        or any(info.mdev_type for info in scan.usage.get(mapping_id, []))
+        or bool(scan.usage.get(mapping_id))
         or any(hasattr(request, "gpu_mdev_profile") for request in unbuilt_requests)
         or any(
             isinstance(key, tuple)

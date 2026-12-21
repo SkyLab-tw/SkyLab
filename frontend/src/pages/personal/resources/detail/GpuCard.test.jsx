@@ -365,6 +365,18 @@ describe("一般使用者", () => {
     expect(specRequests.create).not.toHaveBeenCalled();
   });
 
+  it("unknown status with a non-empty catalog still cannot submit", async () => {
+    const unknown = { ...H200, has_mdev: false, mdev_status: "unknown" };
+    resources.getGpuOptions.mockResolvedValue({ data: [unknown], current_node: "pve-a" });
+    await render();
+    await typeReason(REASON);
+    await pickGpu("h200");
+
+    expect(submitButton().disabled).toBe(true);
+    await click(submitButton());
+    expect(specRequests.create).not.toHaveBeenCalled();
+  });
+
   it("選好的規格在選項重抓後變成建不出來時不能送出", async () => {
     const client = createTestQueryClient();
     await render({}, client);

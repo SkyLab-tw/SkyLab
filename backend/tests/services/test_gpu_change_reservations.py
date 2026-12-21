@@ -147,6 +147,11 @@ def test_placement_capacities_lose_gpu_slot_for_pending_change(
     monkeypatch.setattr(policy, "get_overcommit_ratios", lambda _s: (1.0, 1.0))
     monkeypatch.setattr(policy, "get_memory_overcommit_ratio", lambda _s: 1.0)
     now = datetime.now(UTC)
+    monkeypatch.setattr(
+        gas,
+        "get_gpu_free_slots_by_node",
+        lambda _reservations=None: {"pve-a": 1},
+    )
 
     def gpu_slots() -> int:
         capacities = placement_service._live_capacities(

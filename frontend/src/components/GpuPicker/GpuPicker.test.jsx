@@ -335,6 +335,22 @@ test("has_mdev 但沒有 profile catalog 時不能當成裸直通卡", async () 
   expect(onChange).not.toHaveBeenCalled();
 });
 
+test("unknown status 與非空 profile catalog 仍不可用", async () => {
+  const onChange = vi.fn();
+  const unknown = { ...H200, has_mdev: false, mdev_status: "unknown" };
+  await render(
+    <GpuPicker
+      idPrefix="p"
+      options={[unknown]}
+      value={{ mapping_id: "h200", mdev_profile: "nvidia-4" }}
+      onChange={onChange}
+    />,
+  );
+
+  expect(optionOf(gpuSelect(), "h200").disabled).toBe(true);
+  expect(onChange).not.toHaveBeenCalled();
+});
+
 test("value 指到的卡不在選項裡：顯示成還沒選，不拋錯也不自己清掉", async () => {
   const onChange = vi.fn();
   await render(<GpuPicker idPrefix="p" options={OPTIONS} value={{ mapping_id: "gone", mdev_profile: "nvidia-4" }} onChange={onChange} allowNone />);

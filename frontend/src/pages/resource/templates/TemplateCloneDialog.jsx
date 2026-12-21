@@ -11,6 +11,7 @@ import { useTemplateQuery } from "../../../queries/templates";
 import { useToast } from "../../../hooks/useToast";
 import { useLoadError } from "../../../hooks/useQueryLoadState";
 import { focusInvalidField } from "../../../utils/focusField";
+import { isGpuUnavailable, isMdevGpu } from "../../../utils/gpuStatus";
 
 const CORE_MIN = 1;
 const MEMORY_MIN = 512;
@@ -28,14 +29,8 @@ const NO_GPU_OPTIONS = Object.freeze([]);
 const formatVram = (mb) =>
   mb >= 1024 ? `${Math.round(mb / 1024)}G` : `${mb}M`;
 
-const isMdevGpu = (gpu) => Boolean(
-  gpu && (gpu.has_mdev || gpu.mdev_status === "mdev" || gpu.mdev_status === "unknown" || gpu.profiles?.length),
-);
-const emptyMdevGpu = (gpu) => Boolean(
-  isMdevGpu(gpu) && (!gpu.profiles || gpu.profiles.length === 0),
-);
 const gpuUsable = (gpu) => {
-  if (!gpu || gpu.available_count <= 0 || emptyMdevGpu(gpu)) return false;
+  if (!gpu || gpu.available_count <= 0 || isGpuUnavailable(gpu)) return false;
   return !isMdevGpu(gpu) || (gpu.profiles ?? []).some((p) => p.creatable && p.vram_mb > 0);
 };
 

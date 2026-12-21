@@ -23,8 +23,15 @@ from app.models import (
     VMRequest,
     VMRequestStatus,
 )
+from app.schemas.gpu import (
+    GPUDeviceMap,
+    GPUMappingDetail,
+    GPUProfileOption,
+    GPUUsageInfo,
+)
 from app.services import quick_practice
 from app.services.proxmox import gpu_assignment_service as gas
+from app.services.proxmox import gpu_service
 from app.services.proxmox.gpu_assignment_service import PendingGpuChange
 from app.services.teaching import class_capacity_service
 from app.services.vm import pending_capacity, placement_service, placement_support
@@ -324,6 +331,68 @@ def test_subtract_from_capacities_takes_gpu_slots():
         capacities, [PendingMachine("pve1", 0.0, 0, 0, "vm", gpu_slots=5)]
     )
     assert capacities[0].allocatable_gpu_slots == 0
+
+
+def test_pending_gpu_reservations_use_profile_vram(monkeypatch) -> None:
+    profiles = [
+        GPUProfileOption(
+            mdev_type="nvidia-4", vram_mb=4096, max_instances=32, creatable=True
+        ),
+        GPUProfileOption(
+            mdev_type="nvidia-35", vram_mb=35840, max_instances=4, creatable=True
+        ),
+    ]
+    detail = GPUMappingDetail(
+        id="gpu0",
+        maps=[
+            GPUDeviceMap(node="pve-a", path=f"0000:15:{i // 8:02d}.{i % 8}")
+            for i in range(32)
+        ],
+        physical_gpu_count=1,
+        device_count=32,
+        capacity_count=32,
+        available_count=32,
+        has_mdev=True,
+        mdev_status="mdev",
+        total_vram_mb=140 * 1024,
+        profiles=profiles,
+    )
+    monkeypatch.setattr(gpu_service, "list_gpu_mappings", lambda: [detail])
+    monkeypatch.setattr(
+        gpu_service, "get_gpu_mapping", lambda _mapping_id, node=None: detail
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "_build_usage_map",
+        lambda: {
+            "gpu0": [
+                GPUUsageInfo(
+                    vmid=9000 + index,
+                    node="pve-a",
+                    status="running",
+                    mdev_type="nvidia-35",
+                )
+                for index in range(1)
+            ]
+        },
+    )
+    monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
+    monkeypatch.setattr(gpu_service, "get_connection_id_for_node", lambda _node: 1)
+    capacity = _capacity("pve-a", gpus=32)
+    machine = PendingMachine(
+        node="pve-a",
+        cpu_cores=0,
+        memory_bytes=0,
+        disk_gb=0,
+        resource_type="vm",
+        gpu_slots=1,
+        gpu_reservations={(1, "pve-a", "gpu0", "nvidia-35"): 1},
+    )
+
+    pending_capacity.subtract_from_capacities([capacity], [machine])
+
+    # One running + one pending 35 GB profile leaves 70 GB, or 17 4 GB instances.
+    assert capacity.allocatable_gpu_slots == 17
 
 
 def test_request_external_load_includes_gpu_changes(session, gpu_changes):

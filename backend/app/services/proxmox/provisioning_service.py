@@ -30,6 +30,7 @@ from app.schemas import (
     VMCreateResponse,
     VMTemplateSchema,
 )
+from app.schemas.gpu import mdev_status_of
 from app.services.network import firewall_service, ip_management_service, nic_config
 from app.services.os_identity_service import (
     initial_guest_os as initial_guest_os_identity,
@@ -257,14 +258,13 @@ def _build_gpu_hostpci(
             # 新 schema 會明確帶三態；舊的 SimpleNamespace/舊 producer 則保留
             # 原來的 lookup contract，node 層的容量檢查仍會 fail closed。
             gpu_detail = gpu_service.get_gpu_mapping(mapping_id, node=node)
-        mdev_status = getattr(gpu_detail, "mdev_status", None)
-        has_mdev = getattr(gpu_detail, "has_mdev", False)
-        is_mdev = (
-            mdev_status == "mdev"
-            or (mdev_status is None and has_mdev)
-            or bool(gpu_detail.profiles)
+        mdev_status = mdev_status_of(gpu_detail)
+        is_mdev = mdev_status == "mdev"
+        profile_aware = (
+            node is not None
+            and hasattr(gpu_detail, "mdev_status")
+            and mdev_status == "mdev"
         )
-        profile_aware = node is not None and (mdev_status == "mdev" or has_mdev)
         if mdev_status == "unknown":
             raise ProxmoxError(
                 t(
@@ -278,11 +278,16 @@ def _build_gpu_hostpci(
             raise ProxmoxError(
                 t("provisioning.gpu_memory_full", mapping_id=mapping_id)
             )
-        reserved = (
-            0
-            if profile_aware
-            else gpu_assignment_service.reserved_total(mapping_id)
-        )
+        if profile_aware:
+            reserved = 0
+        elif node is not None and hasattr(gpu_detail, "mdev_status"):
+            reserved = gpu_assignment_service.reserved_total(
+                mapping_id,
+                node=node,
+                connection_id=get_connection_id_for_node(node),
+            )
+        else:
+            reserved = gpu_assignment_service.reserved_total(mapping_id)
         if not profile_aware and gpu_detail.available_count - reserved <= 0:
             # 已用數含顯卡調整的預留，被預留擋下時才看得出原因
             raise ProxmoxError(

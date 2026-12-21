@@ -692,6 +692,11 @@ def test_move_capacity_excludes_own_pending_request(
         ),
     )
     monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    monkeypatch.setattr(
+        gas,
+        "get_gpu_free_slots_by_node",
+        lambda _reservations=None: {"pve-b": 0},
+    )
     world.footprint = MachineFootprint(
         cores=4,
         memory_mb=8192,

@@ -9,6 +9,21 @@ from app.schemas.spec_change_request import MAX_GPUS_PER_MACHINE, GpuSelection
 MdevStatus = Literal["passthrough", "mdev", "unknown"]
 
 
+def mdev_status_of(value: object) -> MdevStatus:
+    """Return one fail-closed status for mixed API producer states."""
+    status = getattr(value, "mdev_status", None)
+    has_mdev = bool(getattr(value, "has_mdev", False))
+    has_profiles = bool(getattr(value, "profiles", None))
+    if status == "unknown":
+        return "unknown"
+    if status == "mdev":
+        return "mdev"
+    if status == "passthrough":
+        # A contradictory boolean/catalog must not make an unknown device usable.
+        return "unknown" if has_mdev or has_profiles else "passthrough"
+    return "mdev" if has_mdev or has_profiles else "passthrough"
+
+
 class GPUProfileOption(BaseModel):
     """一種 vGPU profile 選項（供申請表單選擇規格）。"""
 

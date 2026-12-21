@@ -45,6 +45,23 @@ def _h200_vf_maps(count: int = 32, *, is_mdev: bool = False) -> list[GPUDeviceMa
     ]
 
 
+def test_mdev_status_of_handles_mixed_fields() -> None:
+    from app.schemas.gpu import GPUMappingDetail, mdev_status_of
+
+    unknown = GPUMappingDetail(
+        id="gpu0",
+        has_mdev=False,
+        mdev_status="unknown",
+        profiles=[GPUProfileOption(mdev_type="nvidia-4", vram_mb=4096)],
+    )
+    contradictory = GPUMappingDetail(
+        id="gpu1", has_mdev=True, mdev_status="passthrough", profiles=[]
+    )
+
+    assert mdev_status_of(unknown) == "unknown"
+    assert mdev_status_of(contradictory) == "unknown"
+
+
 class TestParseMdevEntry:
     def test_h200_keyvalue_description(self) -> None:
         profile = gpu_service._parse_mdev_entry(H200_MDEV)
@@ -480,6 +497,127 @@ class TestReservationWindowProfiles:
         assert adjusted.available_count == 0
 
 
+    def test_gpu_options_compose_window_and_change_reservations(
+        self, monkeypatch
+    ) -> None:
+        from app.services.proxmox import gpu_assignment_service as gas
+
+        option = GPUSummary(
+            mapping_id="gpu0",
+            node="pve-a",
+            physical_gpu_count=1,
+            device_count=32,
+            capacity_count=32,
+            available_count=32,
+            has_mdev=True,
+            mdev_status="mdev",
+            total_vram_mb=140 * 1024,
+            profiles=[
+                GPUProfileOption(
+                    mdev_type="nvidia-4",
+                    vram_mb=4 * 1024,
+                    max_instances=32,
+                    creatable=True,
+                ),
+                GPUProfileOption(
+                    mdev_type="nvidia-35",
+                    vram_mb=35 * 1024,
+                    max_instances=4,
+                    creatable=True,
+                ),
+            ],
+        )
+        window_request = SimpleNamespace(
+            gpu_mapping_id="gpu0",
+            gpu_mdev_profile="nvidia-35",
+            assigned_node="pve-a",
+            desired_node=None,
+            vmid=None,
+        )
+        monkeypatch.setattr(
+            gpu_service.vm_request_repo,
+            "get_approved_vm_requests_overlapping_window",
+            lambda **_kwargs: [window_request],
+        )
+        monkeypatch.setattr(
+            gas,
+            "reserved_slots",
+            lambda _session: {(1, "pve-a", "gpu0", "nvidia-35"): 3},
+        )
+        monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
+        monkeypatch.setattr(gpu_service, "get_connection_id_for_node", lambda _node: 1)
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+
+        (adjusted,) = gas.apply_change_reservations(
+            object(), [option], start_at=start, end_at=start + timedelta(hours=1)
+        )
+
+        # 1 window reservation + 3 spec-change reservations = 140 GB total.
+        assert adjusted.available_count == 0
+
+    def test_apply_profile_reservations_multi_node(self, monkeypatch) -> None:
+        from app.schemas.gpu import GPUMappingDetail
+
+        profiles = [
+            GPUProfileOption(
+                mdev_type="nvidia-4",
+                vram_mb=4 * 1024,
+                max_instances=32,
+                creatable=True,
+            ),
+            GPUProfileOption(
+                mdev_type="nvidia-35",
+                vram_mb=35 * 1024,
+                max_instances=4,
+                creatable=True,
+            ),
+        ]
+
+        def detail(node: str) -> GPUMappingDetail:
+            return GPUMappingDetail(
+                id="gpu0",
+                maps=[
+                    GPUDeviceMap(node=node, path=f"0000:15:{i // 8:02d}.{i % 8}")
+                    for i in range(32)
+                ],
+                physical_gpu_count=1,
+                device_count=32,
+                capacity_count=32,
+                available_count=32,
+                has_mdev=True,
+                mdev_status="mdev",
+                total_vram_mb=140 * 1024,
+                profiles=profiles,
+            )
+
+        monkeypatch.setattr(
+            gpu_service, "get_gpu_mapping", lambda _mapping_id, node=None: detail(node)
+        )
+        monkeypatch.setattr(gpu_service, "_build_usage_map", lambda: {"gpu0": []})
+        option = GPUSummary(
+            mapping_id="gpu0",
+            node="pve-a, pve-b",
+            physical_gpu_count=2,
+            device_count=64,
+            capacity_count=64,
+            available_count=64,
+            has_mdev=True,
+            mdev_status="mdev",
+            total_vram_mb=280 * 1024,
+            profiles=profiles,
+        )
+        reservations = [((1, "pve-a", "gpu0", "nvidia-35"), 4)]
+
+        (adjusted,) = gpu_service.apply_profile_reservations(
+            [option],
+            reservations,
+            connection_ids={"pve-a": 1, "pve-b": 1},
+        )
+
+        # pve-a is exhausted; pve-b still has 32 small-profile instances.
+        assert adjusted.available_count == 32
+
+
 class TestBuildGpuHostpci:
     """provisioning 的 GPU 掛載字串：vGPU 未指定規格時自動配最小可建者。"""
 
@@ -566,6 +704,47 @@ class TestBuildGpuHostpci:
 
         with pytest.raises(ProxmoxError):
             _build_gpu_hostpci("H200", None)
+
+    def test_passthrough_status_with_mdev_signal_fails_closed(self, monkeypatch) -> None:
+        import pytest
+
+        from app.exceptions import ProxmoxError
+        from app.services.proxmox.provisioning_service import _build_gpu_hostpci
+
+        detail = self._detail([], available=1)
+        detail.has_mdev = True
+        detail.mdev_status = "passthrough"
+        self._patch(monkeypatch, detail)
+
+        with pytest.raises(ProxmoxError):
+            _build_gpu_hostpci("H200", None)
+
+    def test_node_scoped_passthrough_uses_scoped_reservation_total(
+        self, monkeypatch
+    ) -> None:
+        from app.services.proxmox import gpu_assignment_service, provisioning_service
+
+        detail = self._detail([], available=2)
+        detail.has_mdev = False
+        detail.mdev_status = "passthrough"
+        self._patch(monkeypatch, detail)
+        calls = []
+
+        def reserved_total(mapping_id, **kwargs):
+            calls.append((mapping_id, kwargs))
+            return 0
+
+        monkeypatch.setattr(gpu_assignment_service, "reserved_total", reserved_total)
+        monkeypatch.setattr(
+            provisioning_service, "get_connection_id_for_node", lambda _node: 7
+        )
+
+        assert provisioning_service._build_gpu_hostpci(
+            "TeslaM60", None, node="pve1"
+        ) == "mapping=TeslaM60"
+        assert calls == [
+            ("TeslaM60", {"node": "pve1", "connection_id": 7})
+        ]
 
     def test_node_scoped_provisioning_uses_profile_aware_capacity(
         self, monkeypatch

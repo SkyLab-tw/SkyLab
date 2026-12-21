@@ -26,7 +26,13 @@ from app.models import (
     VMTemplate,
     VMTemplateStatus,
 )
-from app.schemas.gpu import GPUProfileOption, GPUSummary, GPUUsageInfo
+from app.schemas.gpu import (
+    GPUDeviceMap,
+    GPUMappingDetail,
+    GPUProfileOption,
+    GPUSummary,
+    GPUUsageInfo,
+)
 from app.services.proxmox import gpu_assignment_service as gas
 from app.services.proxmox import gpu_service
 from app.services.proxmox.gpu_assignment_service import GpuSpec, VmGpu
@@ -926,6 +932,30 @@ def test_options_add_mode_counts_existing_cards(
         lambda node: gpu_service.UsageScan(
             {"gpu0": [GPUUsageInfo(vmid=VMID, vm_name="gpu-vm", node="pve-a")]}
         ),
+    )
+
+    def passthrough_detail(node: str | None = None) -> GPUMappingDetail:
+        name = node or "pve-a"
+        count = capacity if name == "pve-a" else 0
+        return GPUMappingDetail(
+            id="gpu0",
+            maps=[
+                GPUDeviceMap(node=name, path=f"0000:15:{index:02d}.0")
+                for index in range(count)
+            ],
+            physical_gpu_count=count,
+            device_count=count,
+            capacity_count=count,
+            available_count=count,
+            has_mdev=False,
+            mdev_status="passthrough",
+            total_vram_mb=count * 1024,
+        )
+
+    monkeypatch.setattr(
+        gpu_service,
+        "get_gpu_mapping",
+        lambda _mapping_id, node=None: passthrough_detail(node),
     )
     _offer(monkeypatch, GPUSummary(mapping_id="gpu0"))
     world.gpus.attached = [_gpu(0, "gpu0")]

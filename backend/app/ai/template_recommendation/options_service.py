@@ -221,14 +221,17 @@ def _window_adjusted_gpu_options(
         GPUSummary.model_validate(option) for option in get_base_gpu_options_cached()
     ]
     form_context = request.form_context
-    if form_context and form_context.start_at and form_context.end_at:
-        options = gpu_service.apply_reservation_window(
-            session,
-            options,
-            start_at=form_context.start_at,
-            end_at=form_context.end_at,
-        )
-    adjusted = gpu_assignment_service.apply_change_reservations(session, options)
+    adjusted = gpu_assignment_service.apply_change_reservations(
+        session,
+        options,
+        start_at=(
+            form_context.start_at
+            if form_context and form_context.start_at and form_context.end_at
+            else None
+        ),
+        end_at=form_context.end_at if form_context else None,
+        open_ended=False,
+    )
     return [option.model_dump(mode="json") for option in adjusted]
 
 

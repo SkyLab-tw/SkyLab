@@ -467,6 +467,29 @@ def test_creatable_profiles_probes_vgpu_card_even_without_profile_catalog(
     assert probes == [("pve-b", "0000:81:00.0")]
 
 
+def test_creatable_profiles_unknown_status_fails_closed_with_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        gpu_service,
+        "list_gpu_options",
+        lambda node=None: [
+            _vgpu_option(
+                has_mdev=False,
+                mdev_status="unknown",
+                profiles=[GPUProfileOption(mdev_type="nvidia-4", vram_mb=4096)],
+            )
+        ],
+    )
+
+    def unexpected_probe(_node: str, _path: str):
+        raise AssertionError("unknown status must not probe or become usable")
+
+    monkeypatch.setattr(gpu_service, "_get_mdev_types", unexpected_probe)
+
+    assert gas.creatable_profiles_on("pve-a", "gpu0") == []
+
+
 def test_describe_gpus_fills_model_and_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     option_nodes: list[str | None] = []
 
@@ -764,6 +787,12 @@ def test_pending_change_does_not_reserve_retained_profile(
 ) -> None:
     _install(monkeypatch, FakeProxmox(resources={150: _entry()}))
     monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {150: ["gpu0"]})
+    monkeypatch.setattr(
+        gpu_service,
+        "gpu_rows_by_vmid",
+        lambda: {150: [("gpu0", "nvidia-4")]},
+        raising=False,
+    )
     monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
     request = _approved_gpu_request(
         session,
@@ -785,6 +814,42 @@ def test_pending_change_does_not_reserve_retained_profile(
     assert gas.reserved_slots(session) == {
         (1, "pve-a", "gpu1", "nvidia-35"): 1,
     }
+
+
+def test_pending_change_profile_drift_falls_back_conservatively(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> None:
+    _install(monkeypatch, FakeProxmox(resources={150: _entry()}))
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {150: ["gpu0"]})
+    monkeypatch.setattr(
+        gpu_service,
+        "gpu_rows_by_vmid",
+        lambda: {150: [("gpu0", "nvidia-35")]},
+        raising=False,
+    )
+    monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
+    request = _approved_gpu_request(
+        session,
+        vmid=150,
+        requested=(("gpu0", "nvidia-4"), ("gpu1", "nvidia-35")),
+    )
+    request.gpus.append(
+        SpecChangeRequestGpu(
+            request_id=request.id,
+            side=SpecChangeGpuSide.current.value,
+            position=0,
+            mapping_id="gpu0",
+            mdev_profile="nvidia-4",
+        )
+    )
+    session.add(request)
+    session.commit()
+
+    reserved = gas.reserved_slots(session)
+
+    # PVE currently has nvidia-35, so the nvidia-4 snapshot cannot be trusted.
+    # The fallback must still reserve the profile required by the request.
+    assert (1, "pve-a", "gpu0", "nvidia-4") in reserved
 
 
 @pytest.mark.real_gpu_reservations
@@ -833,6 +898,24 @@ def test_reserved_total_filters_connection_node_and_profile(
     assert gas.reserved_total(
         "gpu0", node="pve-a", connection_id=1, mdev_profile="nvidia-4"
     ) == 7
+
+
+@pytest.mark.real_gpu_reservations
+def test_reserved_total_includes_unknown_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        gas,
+        "reserved_slots",
+        lambda _session: {
+            (None, "pve-a", "gpu0", "nvidia-35"): 2,
+            (1, "pve-b", "gpu0", "nvidia-35"): 3,
+        },
+    )
+
+    assert gas.reserved_total(
+        "gpu0", node="pve-a", connection_id=1, mdev_profile="nvidia-35"
+    ) == 2
 
 
 def test_apply_change_reservations_never_negative(
@@ -982,6 +1065,33 @@ def _slots_env(
         unbuilt_requests,
     )
     monkeypatch.setattr(gas, "reserved_slots", reserved_slots)
+
+    def passthrough_detail(node: str | None = None) -> GPUMappingDetail:
+        names = (node,) if node else tuple(capacity)
+        maps = [
+            GPUDeviceMap(node=name, path=f"0000:15:{index:02d}.0")
+            for name in names
+            for index in range(capacity.get(name, 0))
+        ]
+        count = len(maps)
+        return GPUMappingDetail(
+            id="gpu0",
+            maps=maps,
+            physical_gpu_count=count,
+            device_count=count,
+            capacity_count=count,
+            available_count=count,
+            has_mdev=False,
+            mdev_status="passthrough",
+            total_vram_mb=count * 1024,
+            used_vram_known=True,
+        )
+
+    monkeypatch.setattr(
+        gpu_service,
+        "get_gpu_mapping",
+        lambda _mapping_id, node=None: passthrough_detail(node),
+    )
     return seen
 
 
@@ -1060,6 +1170,52 @@ def test_auto_profile_resolution_is_conservative_for_existing_requests() -> None
     assert gas._resolve_demand_profile(
         detail, None, allow_auto=True, auto_for_new=True
     )[0] == "nvidia-4"
+
+
+def test_free_slots_by_node_raw_mdev_usage_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> None:
+    _slots_env(
+        monkeypatch,
+        capacity={"pve-a": 32, "pve-b": 32},
+        used={"pve-a": 1},
+    )
+    _patch_mixed_profiles(monkeypatch)
+
+    # The sole attached VM has raw mapping= with no mdev type. A valid profile
+    # catalog does not make that usage safe to ignore.
+    assert _free(session) == {"pve-a": 0, "pve-b": 32}
+
+
+def test_free_slots_running_big_profiles_leave_small_profile_capacity(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> None:
+    _slots_env(
+        monkeypatch,
+        capacity={"pve-a": 32, "pve-b": 32},
+        used={},
+    )
+    _patch_mixed_profiles(monkeypatch)
+    monkeypatch.setattr(
+        gpu_service,
+        "usage_scan",
+        lambda _node: gpu_service.UsageScan(
+            {
+                "gpu0": [
+                    GPUUsageInfo(
+                        vmid=9000 + index,
+                        node="pve-a",
+                        status="running",
+                        mdev_type="nvidia-35",
+                    )
+                    for index in range(2)
+                ]
+            },
+            frozenset(),
+        )
+    )
+
+    assert _free(session) == {"pve-a": 17, "pve-b": 32}
 
 
 def test_free_slots_accounts_used_and_reserved_mixed_profile_vram(

@@ -26,9 +26,11 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
@@ -38,6 +40,7 @@ from app.domain import class_schedule
 from app.domain.placement import storage as placement_storage
 from app.domain.placement.models import PlacementTuning, WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity
+from app.infrastructure.proxmox import get_connection_id_for_node
 from app.models import (
     BatchProvisionJob,
     ClassCapacityReservation,
@@ -79,6 +82,10 @@ class PendingMachine:
     template_node: str | None = None
     #: 要佔用這個節點的顯卡名額（目前只有已核准未套用的顯卡調整會帶）
     gpu_slots: int = 0
+    #: 完整 profile reservation；有值時以 profile-aware ledger 計算，而非 gpu_slots
+    gpu_reservations: dict[tuple[Any, ...], int] = field(
+        default_factory=dict, compare=False
+    )
 
 
 def lock_allocation(session: Session) -> None:
@@ -298,6 +305,16 @@ def unbuilt_request_machines(
         cpu_cores, memory_bytes, _disk_bytes = placement_support.request_capacity_tuple(
             request
         )
+        gpu_reservations = {}
+        if request.gpu_mapping_id:
+            gpu_reservations[
+                (
+                    get_connection_id_for_node(node),
+                    node,
+                    str(request.gpu_mapping_id),
+                    request.gpu_mdev_profile or None,
+                )
+            ] = 1
         pending.append(
             PendingMachine(
                 node=node,
@@ -309,6 +326,8 @@ def unbuilt_request_machines(
                     rootfs_size=request.rootfs_size,
                 ),
                 resource_type="lxc" if request.resource_type == "lxc" else "vm",
+                gpu_slots=1 if gpu_reservations else 0,
+                gpu_reservations=gpu_reservations,
             )
         )
     return pending
@@ -391,7 +410,12 @@ def approved_gpu_change_machines(
                 memory_bytes=change.memory_bytes if moving else 0,
                 disk_gb=change.disk_gb if moving else 0,
                 resource_type="vm",
-                gpu_slots=sum(change.slots.values()),
+                gpu_slots=(
+                    sum(change.reservations.values())
+                    if change.reservations
+                    else sum(change.slots.values())
+                ),
+                gpu_reservations=dict(change.reservations),
             )
         )
     return pending
@@ -422,6 +446,31 @@ def subtract_from_capacities(
     依儲存區處理。顯卡名額不影響 ``candidate``（不需要顯卡的機器照樣能放）。
     """
     by_node = {item.node: item for item in capacities}
+    machines = list(machines)
+    profile_by_node: dict[str, Counter] = {}
+    for machine in machines:
+        if machine.gpu_reservations:
+            profile_by_node.setdefault(machine.node, Counter()).update(
+                machine.gpu_reservations
+            )
+
+    # Profile reservations are aggregated before converting them to the scalar
+    # placement slot count. Other scalar GPU demands are still subtracted below.
+    for node, reservations in profile_by_node.items():
+        capacity = by_node.get(node)
+        if capacity is None:
+            continue
+        try:
+            free = gpu_assignment_service.get_gpu_free_slots_by_node(
+                reservations.items()
+            )
+            capacity.allocatable_gpu_slots = min(
+                capacity.allocatable_gpu_slots, free.get(node, 0)
+            )
+        except Exception:
+            capacity.allocatable_gpu_slots = 0
+            raise
+
     for machine in machines:
         capacity = by_node.get(machine.node)
         if capacity is None:
@@ -432,9 +481,10 @@ def subtract_from_capacities(
         capacity.allocatable_memory_bytes = max(
             0, int(capacity.allocatable_memory_bytes) - machine.memory_bytes
         )
-        capacity.allocatable_gpu_slots = max(
-            0, int(capacity.allocatable_gpu_slots) - machine.gpu_slots
-        )
+        if not machine.gpu_reservations:
+            capacity.allocatable_gpu_slots = max(
+                0, int(capacity.allocatable_gpu_slots) - machine.gpu_slots
+            )
         capacity.candidate = (
             capacity.candidate
             and capacity.allocatable_cpu_cores > 0
