@@ -17,7 +17,7 @@ import pytest
 from sqlmodel import Session
 
 from app.core.i18n import t
-from app.exceptions import NotFoundError, ProxmoxError
+from app.exceptions import BadRequestError, ConflictError, NotFoundError, ProxmoxError
 from app.models import (
     AuditAction,
     Resource,
@@ -26,6 +26,7 @@ from app.models import (
 )
 from app.repositories import spec_change_request as spec_repo
 from app.services.proxmox.gpu_assignment_service import GpuSpec
+from app.services.resource import operation_lease_service as operation_leases
 from app.services.vm import spec_change_service as svc
 from app.services.vm.gpu_change_runner import GpuApplyError, GpuApplyResult
 from tests.services.test_spec_change_gpu import (
@@ -99,6 +100,23 @@ def _run(env: Env, request, resource_info: dict | None = None) -> None:
     svc._run_apply(
         request.id, svc._snapshot(request), dict(resource_info or PVE_A), env.owner.id
     )
+
+
+def test_background_apply_rechecks_fixed_spec_before_pve(
+    env: Env, runner: FakeRunner
+) -> None:
+    request = _applying(env)
+    resource = env.session.get(Resource, VMID)
+    resource.allocation_scope = "teaching_class"
+    env.session.add(resource)
+    env.session.commit()
+
+    with pytest.raises(BadRequestError) as excinfo:
+        _run(env, request)
+
+    assert excinfo.value.message == t("spec_change.class_machine_spec_fixed")
+    assert runner.calls == []
+    assert not any(call.startswith("control:") for call in env.pve.calls)
 
 
 # ---------------------------------------------------------------------------
@@ -461,11 +479,34 @@ def test_finish_gpu_apply_without_changes_says_so(env: Env) -> None:
     )
 
 
-def test_finish_gpu_apply_on_cancelled_request_matches_other_changes(
+def test_lease_takeover_prevents_apply_result_write(env: Env) -> None:
+    request = _applying(env)
+    with operation_leases.lease(
+        env.session, VMID, "spec_apply", owner="owner-a", ttl_seconds=60
+    ):
+        operation_leases.release(env.session, VMID, "spec_apply", "owner-a")
+        assert operation_leases.acquire(
+            env.session, VMID, "snapshot", "new-owner", 60
+        )
+        try:
+            with pytest.raises(ConflictError):
+                svc._finish_gpu_apply(
+                    request.id,
+                    env.owner.id,
+                    VMID,
+                    result=GpuApplyResult(
+                        node="pve-a", gpus=[gpu(0, "gpu0")], changes=[], moved_from=None
+                    ),
+                )
+            assert reload(env.session, request.id).applied_at is None
+        finally:
+            operation_leases.release(env.session, VMID, "snapshot", "new-owner")
+
+
+def test_finish_apply_on_cancelled_request_does_not_overwrite_cancellation(
     env: Env,
 ) -> None:
-    """套用途中機器被系統刪掉、申請被作廢：和 CPU／記憶體／磁碟的 _finish_apply 一樣，
-    照實寫下 PVE 上發生的事（狀態維持 cancelled），不比它寬鬆。"""
+    """申請已被作廢時，結果寫回必須失閉，不能把 cancelled 單改成 applied。"""
     gpu_change = _applying(env, status=SpecChangeRequestStatus.cancelled)
     cpu_change = _applying(env)
     cpu_change.change_type = svc.SpecChangeType.cpu
@@ -473,20 +514,26 @@ def test_finish_gpu_apply_on_cancelled_request_matches_other_changes(
     env.session.add(cpu_change)
     env.session.commit()
 
-    svc._finish_gpu_apply(
-        gpu_change.id,
-        env.owner.id,
-        VMID,
-        result=GpuApplyResult(
-            node="pve-a", gpus=[gpu(0, "gpu0")], changes=[], moved_from=None
-        ),
-    )
-    svc._finish_apply(cpu_change.id, env.owner.id, VMID, changes=["CPU: 2 -> 4 cores"])
+    with pytest.raises(ConflictError):
+        svc._finish_gpu_apply(
+            gpu_change.id,
+            env.owner.id,
+            VMID,
+            result=GpuApplyResult(
+                node="pve-a", gpus=[gpu(0, "gpu0")], changes=[], moved_from=None
+            ),
+        )
+    with pytest.raises(ConflictError):
+        svc._finish_apply(
+            cpu_change.id, env.owner.id, VMID, changes=["CPU: 2 -> 4 cores"]
+        )
 
     for request_id in (gpu_change.id, cpu_change.id):
         stored = reload(env.session, request_id)
         assert stored.status == SpecChangeRequestStatus.cancelled
-        assert stored.applied_at is not None
+        assert stored.applied_at is None
+    assert audits(env.session, AuditAction.gpu_change) == []
+    assert audits(env.session, AuditAction.spec_change_apply) == []
 
 
 def test_finish_gpu_apply_logs_when_db_write_fails(

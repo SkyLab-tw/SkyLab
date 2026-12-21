@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import Any
+from collections.abc import Callable
+from functools import wraps
+from typing import Any, ParamSpec, TypeVar
 
 from sqlmodel import Session
 
 from app.core.authorizers import can_bypass_resource_ownership
+from app.core.db import end_read_transaction
 from app.core.i18n import t
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import User
@@ -27,7 +30,7 @@ from app.schemas.resource_settings import (
     ResourceTransferResponse,
 )
 from app.services.proxmox import proxmox_service
-from app.services.resource import quota_service
+from app.services.resource import operation_lease_service, quota_service
 from app.services.user import audit_service
 from app.services.vm import gpu_change_guard
 
@@ -35,6 +38,26 @@ logger = logging.getLogger(__name__)
 
 # 轉移時作廢的規格調整申請，會把這句寫進 review_comment（稽核用英文，不在地化）
 TRANSFER_CANCEL_MARKER = "Cancelled: resource ownership transferred"
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def _leased_transfer(func: Callable[P, R]) -> Callable[P, R]:
+    @wraps(func)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        options: dict[str, Any] = dict(kwargs)
+        session = options["session"]
+        vmid = options["vmid"]
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "transfer",
+            ttl_seconds=operation_lease_service.DEFAULT_TTL_SECONDS,
+        ):
+            return func(*args, **kwargs)
+
+    return wrapped
 
 
 def _get_personal_resource(session: Session, vmid: int):
@@ -155,6 +178,7 @@ def _check_target_quota(
     quota_service.check_quota_for_existing_resource(session, target_id, info)
 
 
+@_leased_transfer
 def transfer_ownership(
     *,
     session: Session,
@@ -171,6 +195,8 @@ def transfer_ownership(
     target = _find_target_user(session, email)
     if target.id == resource.user_id:
         raise BadRequestError(t("resource_settings.alreadyOwner", email=target.email))
+    if isinstance(session, Session):
+        end_read_transaction(session)
     _check_target_quota(
         session,
         vmid=vmid,

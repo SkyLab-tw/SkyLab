@@ -18,10 +18,11 @@
 import logging
 import time
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import date, datetime, timedelta, timezone
+from functools import wraps
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, ParamSpec, TypeVar
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
@@ -48,6 +49,7 @@ from app.models import (
     SpecChangeGpuSide,
     SpecChangeRequestStatus,
     SpecChangeType,
+    User,
 )
 from app.repositories import resource as resource_repo
 from app.repositories import spec_change_request as spec_request_repo
@@ -68,6 +70,7 @@ from app.services.proxmox import gpu_assignment_service, gpu_service, proxmox_se
 from app.services.proxmox.gpu_assignment_service import GpuSpec, VmGpu
 from app.services.resource import (
     expiry_service,
+    operation_lease_service,
     quota_service,
     reset_service,
     resource_service,
@@ -91,6 +94,9 @@ from app.services.vm.gpu_change_runner import GpuApplyError, GpuApplyResult
 from app.utils.timeutil import normalize_datetime
 
 logger = logging.getLogger(__name__)
+
+P = ParamSpec("P")
+R = TypeVar("R")
 
 # 優雅關機等待；逾時改強制斷電再等一段（比照 template_service._ensure_stopped）
 SHUTDOWN_TIMEOUT_SECONDS = 90.0
@@ -981,6 +987,12 @@ def review(
                 session=session, vmid=db_request.resource_vmid
             ):
                 raise BadRequestError(t("spec_change.resource_in_recycle_bin"))
+            # A class retry may have reassigned the VM after this request was
+            # created.  Never approve an individual spec change for a VM whose
+            # specification is now fixed by its class environment.
+            _reject_fixed_spec_resource(
+                session=session, vmid=db_request.resource_vmid
+            )
             is_expiry = (
                 getattr(db_request, "change_type", None) == SpecChangeType.expiry
             )
@@ -1131,6 +1143,47 @@ def _gpu_apply_in_flight(session: Session, request: Any) -> bool:
     return applying is not None and applying.id == request.id
 
 
+def _apply_in_flight(session: Session, request: Any) -> bool:
+    """Whether any spec-change apply still owns the right to change the VM."""
+    if _is_gpu(request):
+        return _gpu_apply_in_flight(session, request)
+    # CPU/memory/disk applies used to be cancellable based only on the local
+    # background-task registry.  The database timestamp is the shared evidence
+    # after a restart or in another worker, so use the same lock period here.
+    return _apply_recently_started(request)
+
+
+def _leased_cancel(func: Callable[P, R]) -> Callable[P, R]:
+    @wraps(func)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        options: dict[str, Any] = dict(kwargs)
+        session = options["session"]
+        request_id = options["request_id"]
+        # The request row is needed for the VMID, but taking it with FOR UPDATE
+        # before the lease could deadlock with a background apply.  The service
+        # reads it once without the lock, then rechecks it under the lease below.
+        request = spec_request_repo.get_spec_change_request_by_id(
+            session=session, request_id=request_id
+        )
+        if request is None:
+            return func(*args, **kwargs)
+        try:
+            with operation_lease_service.lease(
+                session,
+                request.vmid,
+                "cancel",
+                ttl_seconds=operation_lease_service.DEFAULT_TTL_SECONDS,
+            ):
+                return func(*args, **kwargs)
+        except Exception:
+            # Release any row lock/transaction left by a rejected cancellation.
+            session.rollback()
+            raise
+
+    return wrapped
+
+
+@_leased_cancel
 def cancel(
     *, session: Session, request_id: uuid.UUID, user: Any
 ) -> SpecChangeRequestPublic:
@@ -1154,7 +1207,7 @@ def cancel(
     ):
         if background_tasks.is_active(
             _apply_task_id(db_request.id)
-        ) or _gpu_apply_in_flight(session, db_request):
+        ) or _apply_in_flight(session, db_request):
             raise ConflictError(t("spec_change.cancel_in_progress"))
     elif db_request.status != SpecChangeRequestStatus.pending:
         raise BadRequestError(
@@ -1244,6 +1297,8 @@ def apply(
         raise BadRequestError(t("spec_change.already_applied"))
     if db_request.resource_vmid is None:
         raise BadRequestError(t("spec_change.resource_gone_apply"))
+    # Recheck at the execution boundary, not only when the request was created.
+    _reject_fixed_spec_resource(session=session, vmid=db_request.resource_vmid)
     task_id = _apply_task_id(db_request.id)
     if background_tasks.is_active(task_id):
         raise ConflictError(t("spec_change.apply_in_progress"))
@@ -1389,21 +1444,87 @@ def _wait_until_stopped(
     return False
 
 
+def _assert_apply_lease(vmid: int, *, required: bool = False) -> None:
+    """Recheck the current apply lease before another PVE write.
+
+    Private helpers also have focused unit tests that call them without the
+    high-level wrapper; those tests intentionally exercise the helper itself.
+    The background wrapper marks the lease as required at its entry point.
+    """
+    owner = operation_lease_service.current_owner()
+    if owner is None:
+        if required:
+            raise ConflictError(t("spec_change.apply_in_progress"))
+        return
+    with _open_session() as session:
+        operation_lease_service.ensure_owner(session, vmid, owner)
+
+
 def _ensure_stopped(node: str, vmid: int, resource_type: ResourceType) -> None:
     """優雅關機，逾時強制斷電；仍停不下來就放棄（不能在開機狀態下改 QEMU 規格）。"""
+    _assert_apply_lease(vmid)
     proxmox_service.control(node, vmid, resource_type, "shutdown")
     if _wait_until_stopped(node, vmid, resource_type, SHUTDOWN_TIMEOUT_SECONDS):
         return
     logger.warning(
         "Graceful shutdown of %s %s timed out; forcing stop", resource_type, vmid
     )
+    _assert_apply_lease(vmid)
     proxmox_service.control(node, vmid, resource_type, "stop")
     if _wait_until_stopped(node, vmid, resource_type, STOP_TIMEOUT_SECONDS):
         return
     raise ProxmoxError(t("spec_change.stop_timeout", vmid=vmid))
 
 
+def _check_background_apply(request: Any, user_id: uuid.UUID) -> None:
+    """Recheck the request immediately before background PVE work starts."""
+    with _open_session() as session:
+        current = spec_request_repo.get_spec_change_request_by_id(
+            session=session, request_id=request.id
+        )
+        if current is None:
+            raise NotFoundError(t("spec_change.not_found"))
+        if current.status != SpecChangeRequestStatus.approved:
+            raise ConflictError(t("spec_change.apply_in_progress"))
+        if current.resource_vmid != request.vmid:
+            raise BadRequestError(t("spec_change.resource_gone_apply"))
+        resource = resource_repo.get_resource_by_vmid(
+            session=session, vmid=request.vmid
+        )
+        if resource is not None and resource.user_id != current.user_id:
+            raise PermissionDeniedError(t("spec_change.apply_forbidden"))
+        if user_id != current.user_id:
+            user = session.get(User, user_id)
+            if user is None or not is_admin(user):
+                raise PermissionDeniedError(t("spec_change.apply_forbidden"))
+        _reject_fixed_spec_resource(session=session, vmid=request.vmid)
+
+
 def _run_apply(
+    request_id: uuid.UUID,
+    request: Any,
+    resource_info: dict[str, Any],
+    user_id: uuid.UUID,
+) -> None:
+    """Serialize the complete background apply, including its result write."""
+    vmid = int(request.vmid)
+    ttl_seconds = (
+        _apply_lock_minutes(request) * 60
+        if _is_gpu(request)
+        else APPLY_LOCK_MINUTES * 60
+    )
+    with _open_session() as session:
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "spec_apply",
+            ttl_seconds=ttl_seconds,
+        ):
+            _check_background_apply(request, user_id)
+            return _run_apply_locked(request_id, request, resource_info, user_id)
+
+
+def _run_apply_locked(
     request_id: uuid.UUID,
     request: Any,
     resource_info: dict[str, Any],
@@ -1414,6 +1535,7 @@ def _run_apply(
     透過 ``asyncio.to_thread`` 執行時會帶著申請人請求的 contextvars，
     所以 ``t()`` 產生的錯誤／警告文字會是申請人當時的語言。
     """
+    _assert_apply_lease(int(request.vmid), required=True)
     if _is_gpu(request):
         return _run_gpu_apply(request_id, request, resource_info, user_id)
     node = str(resource_info["node"])
@@ -1444,6 +1566,7 @@ def _run_apply(
         if stopped_by_us:
             # 是我們把機器關掉的，套用失敗也要把機器還給使用者
             try:
+                _assert_apply_lease(vmid)
                 proxmox_service.control(node, vmid, resource_type, "start")
                 error += t("spec_change.restarted_after_failure")
             except Exception as start_exc:
@@ -1456,6 +1579,7 @@ def _run_apply(
     warning: str | None = None
     if power_cycle:
         try:
+            _assert_apply_lease(vmid)
             proxmox_service.control(node, vmid, resource_type, "start")
         except Exception as exc:
             warning = t("spec_change.applied_but_start_failed", error=exc)
@@ -1476,6 +1600,65 @@ def _open_session() -> Session:
     return Session(engine)
 
 
+def _check_apply_result(
+    session: Session, request_id: uuid.UUID, vmid: int, user_id: uuid.UUID
+) -> None:
+    """Validate status, current ownership, and lease before writing a result."""
+    current = spec_request_repo.get_spec_change_request_by_id(
+        session=session, request_id=request_id, for_update=True
+    )
+    if current is None:
+        raise NotFoundError(t("spec_change.not_found"))
+    if current.status != SpecChangeRequestStatus.approved:
+        raise ConflictError(t("spec_change.apply_in_progress"))
+    if current.resource_vmid != vmid:
+        raise BadRequestError(t("spec_change.resource_gone_apply"))
+    resource = resource_repo.get_resource_with_trashed(session=session, vmid=vmid)
+    if resource is None:
+        raise BadRequestError(t("spec_change.resource_gone_apply"))
+    if resource.user_id != current.user_id:
+        raise PermissionDeniedError(t("spec_change.apply_forbidden"))
+    _reject_fixed_spec_resource(session=session, vmid=vmid)
+    if user_id != current.user_id:
+        user = session.get(User, user_id)
+        if user is None or not is_admin(user):
+            raise PermissionDeniedError(t("spec_change.apply_forbidden"))
+    owner = operation_lease_service.current_owner()
+    if owner is None:
+        raise ConflictError(t("spec_change.apply_in_progress"))
+    operation_lease_service.ensure_owner(session, vmid, owner)
+
+
+def _leased_result(func: Callable[P, None]) -> Callable[P, None]:
+    """Give direct/internal result writes the same lease protection."""
+
+    @wraps(func)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> None:
+        options: dict[str, Any] = dict(kwargs)
+        request_id = options.get("request_id", args[0] if args else None)
+        vmid = options.get("vmid", args[2] if len(args) > 2 else None)
+        if vmid is None:
+            raise ValueError("vmid is required")
+        try:
+            with _open_session() as session:
+                with operation_lease_service.lease(
+                    session,
+                    int(vmid),
+                    "spec_apply_result",
+                    ttl_seconds=operation_lease_service.DEFAULT_TTL_SECONDS,
+                ):
+                    return func(*args, **kwargs)
+        except AppError:
+            raise
+        except Exception:
+            logger.exception(
+                "Failed to record apply result for spec change request %s", request_id
+            )
+
+    return wrapped
+
+
+@_leased_result
 def _finish_apply(
     request_id: uuid.UUID,
     user_id: uuid.UUID,
@@ -1502,6 +1685,7 @@ def _finish_apply(
 
     try:
         with _open_session() as session:
+            _check_apply_result(session, request_id, vmid, user_id)
             if error is None:
                 spec_request_repo.mark_spec_change_applied(
                     session=session,
@@ -1533,6 +1717,8 @@ def _finish_apply(
                 commit=False,
             )
             session.commit()
+    except AppError:
+        raise
     except Exception:
         logger.exception(
             "Failed to record apply result for spec change request %s", request_id
@@ -1624,6 +1810,7 @@ def _start_after_apply(node: str, vmid: int, resource_type: ResourceType) -> str
         )
         return t("gpu_change.not_started_in_recycle_bin")
     try:
+        _assert_apply_lease(vmid)
         proxmox_service.control(node, vmid, resource_type, "start")
     except Exception as exc:
         logger.error(
@@ -1676,6 +1863,7 @@ def _start_after_failure(node: str, vmid: int, resource_type: ResourceType) -> s
             )
             return ""
     try:
+        _assert_apply_lease(vmid)
         proxmox_service.control(node, vmid, resource_type, "start")
     except Exception as exc:
         logger.error(
@@ -1688,6 +1876,7 @@ def _start_after_failure(node: str, vmid: int, resource_type: ResourceType) -> s
     return t("spec_change.restarted_after_failure")
 
 
+@_leased_result
 def _finish_gpu_apply(
     request_id: uuid.UUID,
     user_id: uuid.UUID,
@@ -1700,7 +1889,7 @@ def _finish_gpu_apply(
     """顯卡調整寫回結果（獨立 session）。``result`` 與 ``error`` 恰好給一個。
 
     「目前」那一側不改，維持調整前的樣子（歷史紀錄看得出從什麼改成什麼）。申請
-    已被作廢時照 ``_finish_apply`` 的做法照實寫下結果、狀態不動。DB 寫失敗只記
+    申請已被作廢或 lease 已轉移時不寫結果，避免蓋掉較新的操作狀態。DB 寫失敗只記
     log：PVE 上已經改了。
     """
     if (result is None) == (error is None):
@@ -1722,6 +1911,7 @@ def _finish_gpu_apply(
 
     try:
         with _open_session() as session:
+            _check_apply_result(session, request_id, vmid, user_id)
             if result is not None:
                 spec_request_repo.mark_spec_change_applied(
                     session=session,
@@ -1745,6 +1935,8 @@ def _finish_gpu_apply(
                 commit=False,
             )
             session.commit()
+    except AppError:
+        raise
     except Exception:
         logger.exception(
             "Failed to record apply result for GPU change request %s", request_id
@@ -1781,6 +1973,7 @@ def _apply_spec_changes(
 
         config_applied = False
         if config_params:
+            _assert_apply_lease(int(db_request.vmid))
             proxmox_service.update_config(
                 node, db_request.vmid, resource_type, **config_params
             )
@@ -1815,6 +2008,7 @@ def _apply_spec_changes(
                     raise ProxmoxError(
                         t("spec_change.boot_disk_not_found", vmid=db_request.vmid)
                     )
+                _assert_apply_lease(int(db_request.vmid))
                 proxmox_service.resize_disk(
                     node, db_request.vmid, resource_type, disk_name, size_param
                 )

@@ -57,6 +57,7 @@ markers = [
     "real_gpu_change_guard: 不換掉 gpu_change_guard.is_applying（測試自己準備套用中的顯卡調整）",
     "real_gpu_restore: 不換掉 gpu_change_runner.restore_intended_gpus（測試自己準備已套用的顯卡調整與 PVE 替身）",
     "real_gpu_attachments: 不換掉 gpu_assignment_service.attached_mapping_ids（測試自己準備 PVE 替身）",
+    "real_operation_lease: 使用真實的 per-VM operation lease（測試自己準備隔離資料庫）",
 ]
 
 [build-system]

@@ -21,6 +21,13 @@ from app.models import SpecChangeRequestStatus
 from app.services.vm import spec_change_service as scs
 
 
+@pytest.fixture(autouse=True)
+def _isolate_background_lease_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """This module intentionally tests PVE flow without a database."""
+    monkeypatch.setattr(scs, "_check_background_apply", lambda *_args: None)
+    monkeypatch.setattr(scs, "_assert_apply_lease", lambda *_args, **_kwargs: None)
+
+
 class FakeProxmox:
     """Records calls; ``statuses`` is consumed by successive get_status calls."""
 

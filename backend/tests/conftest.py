@@ -43,6 +43,8 @@ from app.models.trash import with_trashed
 from tests.utils.user import authentication_token_from_email
 from tests.utils.utils import get_superuser_token_headers
 
+_APPLICATION_ENGINE_CONNECT = engine.connect
+
 
 @pytest.fixture(autouse=True)
 def _clear_proxmox_caches() -> Generator[None, None, None]:
@@ -204,6 +206,55 @@ def _no_gpu_change_guard_db_lookup(
     monkeypatch.setattr(
         gpu_change_guard, "is_applying", lambda *_args, **_kwargs: False
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_operation_lease_for_test_doubles(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep unrelated unit tests isolated from the new persistent lease.
+
+    Real lease tests use an isolated SQLModel engine, an available application
+    DB, or the explicit ``real_operation_lease`` marker.  Fake sessions and
+    the guarded/blocked unit-test engine use a no-op context here; production
+    code always uses a real Session and never takes this test-only branch.
+    """
+    from contextlib import contextmanager
+
+    from app.services.resource import operation_lease_service as leases
+
+    real_lease = leases.lease
+    marked_real = request.node.get_closest_marker("real_operation_lease") is not None
+
+    @contextmanager
+    def lease(session, vmid, operation, *, owner=None, ttl_seconds=None):
+        use_real = marked_real
+        if isinstance(session, Session) and not use_real:
+            bind = session.get_bind()
+            bind_engine = getattr(bind, "engine", bind)
+            if bind_engine is not engine:
+                use_real = True
+            else:
+                current_connect = getattr(engine.connect, "__func__", engine.connect)
+                original_connect = getattr(
+                    _APPLICATION_ENGINE_CONNECT, "__func__", _APPLICATION_ENGINE_CONNECT
+                )
+                # The unit-test guard replaces connect with blocked_connect.
+                # A real DB-backed test leaves it intact and therefore uses
+                # the real lease table just like production.
+                use_real = current_connect is original_connect
+        if use_real:
+            kwargs = {} if ttl_seconds is None else {"ttl_seconds": ttl_seconds}
+            with real_lease(
+                session, vmid, operation, owner=owner, **kwargs
+            ):
+                yield owner or leases.current_owner()
+            return
+        # The outer context is only a test double; do not touch a database or
+        # the application engine. Nested calls remain isolated as well.
+        yield owner or leases.current_owner() or leases.new_owner(operation)
+
+    monkeypatch.setattr(leases, "lease", lease)
 
 
 @pytest.fixture(autouse=True)

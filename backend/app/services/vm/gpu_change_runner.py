@@ -98,9 +98,9 @@ from typing import Any
 from sqlmodel import Session
 
 from app.core.config import settings
-from app.core.db import engine
+from app.core.db import end_read_transaction, engine
 from app.core.i18n import t
-from app.exceptions import BadRequestError
+from app.exceptions import BadRequestError, ConflictError
 from app.infrastructure.proxmox import operations as proxmox_service
 from app.models import AuditAction, SpecChangeGpuSide
 from app.repositories import spec_change_request as spec_change_repo
@@ -110,7 +110,7 @@ from app.services.proxmox.gpu_assignment_service import (
     MachineFootprint,
     VmGpu,
 )
-from app.services.resource import access, expiry_service
+from app.services.resource import access, expiry_service, operation_lease_service
 from app.services.user import audit_service
 from app.services.vm import gpu_change_planner, gpu_move_check, placement_support
 
@@ -177,6 +177,33 @@ def _open_session() -> Session:
 
 
 def apply_gpu_change(
+    *,
+    node: str,
+    vmid: int,
+    requested: Sequence[GpuSpec],
+    target_node: str | None,
+    user_id: uuid.UUID,
+    request_id: uuid.UUID | None = None,
+) -> GpuApplyResult:
+    """Apply GPUs while holding the per-VM operation lease."""
+    with _open_session() as session:
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "gpu_apply",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            return _apply_gpu_change_unlocked(
+                node=node,
+                vmid=vmid,
+                requested=requested,
+                target_node=target_node,
+                user_id=user_id,
+                request_id=request_id,
+            )
+
+
+def _apply_gpu_change_unlocked(
     *,
     node: str,
     vmid: int,
@@ -302,9 +329,23 @@ def _require_stopped(run: _Run) -> None:
         raise _MachineStarted(f"VM {run.vmid} on {run.node} is {state or 'unknown'}")
 
 
+def _assert_lease(run: _Run) -> None:
+    """Fail closed before PVE I/O if this attempt lost its lease."""
+    owner = operation_lease_service.current_owner()
+    if owner is None:
+        raise ConflictError(t("spec_change.apply_in_progress"))
+    operation_lease_service.ensure_owner(run.session, run.vmid, owner)
+    # Do not leave a read transaction (or a pooled connection) open across a
+    # Proxmox call.  Dirty caller work is never committed by this helper.
+    end_read_transaction(run.session)
+
+
 def _write_config(run: _Run, params: dict[str, str]) -> None:
-    """寫 hostpci 設定；寫之前確認機器還是關機。"""
+    """寫 hostpci 設定；寫之前確認 lease 與機器還是關機。"""
+    _assert_lease(run)
     _require_stopped(run)
+    # The status call is PVE I/O too; recheck immediately before the write.
+    _assert_lease(run)
     run.wrote_hostpci = True
     proxmox_service.update_config(run.node, run.vmid, "qemu", **params)
 
@@ -470,6 +511,7 @@ def _move(run: _Run, config: dict[str, Any], target_node: str) -> None:
     source = run.node
     footprint, storage = _prepare_move(run, target_node)
     _release_connection(run, target_node)
+    _assert_lease(run)
     gpus = gpu_assignment_service.parse_vm_gpus(config)
     try:
         _detach(run, config, gpus)
@@ -480,6 +522,7 @@ def _move(run: _Run, config: dict[str, Any], target_node: str) -> None:
         raise _failed_before_migrate(run, target_node, exc, []) from exc
     try:
         _require_stopped(run)
+        _assert_lease(run)
     except _MachineStarted:
         raise
     except Exception as exc:
@@ -715,6 +758,18 @@ def _restore(run: _Run) -> str | None:
 
 
 def restore_intended_gpus(node: str, vmid: int) -> str | None:
+    """Restore GPUs without dropping the snapshot/reset operation's lease."""
+    with _open_session() as session:
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "gpu_restore",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            return _restore_intended_gpus_unlocked(node, vmid)
+
+
+def _restore_intended_gpus_unlocked(node: str, vmid: int) -> str | None:
     """重置、快照回滾、備份還原把設定換回舊的之後，把機器（在 ``node`` 上）掛的
     卡恢復成最近一次已套用的顯卡調整的 ``requested``。
 

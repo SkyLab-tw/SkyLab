@@ -34,7 +34,7 @@ from sqlmodel import Session, col, select
 
 from app.core.db import engine
 from app.domain import class_schedule
-from app.exceptions import NotFoundError, ProxmoxError
+from app.exceptions import ConflictError, NotFoundError, ProxmoxError
 from app.models import (
     BatchProvisionJob,
     BatchProvisionJobStatus,
@@ -50,6 +50,7 @@ from app.models import (
 )
 from app.repositories import resource as resource_repo
 from app.services.proxmox import proxmox_service
+from app.services.resource import operation_lease_service
 from app.services.scheduling import policy as scheduling_policy
 from app.services.scheduling import support as scheduling_support
 from app.services.scheduling.recurrence import (
@@ -558,6 +559,32 @@ def _filter_due_for_boot(
 
 
 def _boot_one(
+    *,
+    spec: _BootSpec,
+    grace: timedelta,
+) -> None:
+    """Boot only after acquiring the same per-VM lease as other PVE writers."""
+    if not spec.node:
+        return _boot_one_unlocked(spec=spec, grace=grace)
+    entered = False
+    try:
+        with Session(engine) as session:
+            with operation_lease_service.lease(
+                session,
+                spec.vmid,
+                "scheduled_boot",
+                ttl_seconds=operation_lease_service.DEFAULT_TTL_SECONDS,
+            ):
+                entered = True
+                return _boot_one_unlocked(spec=spec, grace=grace)
+    except ConflictError:
+        if entered:
+            raise
+        logger.info("Skip scheduled boot: operation lease held vmid=%s", spec.vmid)
+        return
+
+
+def _boot_one_unlocked(
     *,
     spec: _BootSpec,
     grace: timedelta,

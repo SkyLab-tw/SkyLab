@@ -154,6 +154,16 @@ def cancel_open_spec_change_requests_for_vmid(
         select(SpecChangeRequest)
         .where(SpecChangeRequest.vmid == vmid)
         .where(_open_request_filter())
+        # An apply that has started but has not recorded a result is still
+        # using the VM.  Transfer/deletion must not cancel it and thereby
+        # remove the old gpu_change_guard while PVE is still being written.
+        # A failed attempt is retryable and remains cancellable.
+        .where(
+            or_(
+                col(SpecChangeRequest.apply_started_at).is_(None),
+                col(SpecChangeRequest.apply_error).is_not(None),
+            )
+        )
     )
     rows = list(session.exec(statement).all())
     now = datetime.now(timezone.utc)

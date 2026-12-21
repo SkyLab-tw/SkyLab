@@ -18,7 +18,7 @@ from sqlmodel import Session, select
 
 from app.core.i18n import t
 from app.domain.resource_markers import RESOURCE_DELETED_BY_USER_MARKER
-from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
+from app.exceptions import BadRequestError, ConflictError, NotFoundError, ProxmoxError
 from app.models import (
     AuditAction,
     AuditLog,
@@ -33,6 +33,7 @@ from app.services.proxmox.gpu_assignment_service import (
     MachineFootprint,
     VmGpu,
 )
+from app.services.resource import operation_lease_service as operation_leases
 from app.services.vm import (
     gpu_change_planner,
     gpu_change_runner,
@@ -321,6 +322,42 @@ def test_attach_first_card_same_node(world: World) -> None:
     # 名額以這台佔用的時段計，這張單自己的預留不算
     assert world.gpus.windows == [WINDOW]
     assert world.gpus.excluded == [request_id]
+
+
+def test_apply_cannot_overwrite_hostpci_while_another_lease_is_held(
+    world: World, session: Session
+) -> None:
+    assert operation_leases.acquire(session, VMID, "snapshot", "lease-holder", 60)
+    try:
+        with pytest.raises(ConflictError):
+            _apply([GpuSpec("gpu1")])
+        assert world.pve.updates() == []
+    finally:
+        operation_leases.release(session, VMID, "snapshot", "lease-holder")
+
+
+def test_lease_takeover_during_power_check_prevents_hostpci_write(
+    world: World, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with operation_leases.lease(
+        session, VMID, "gpu_apply", owner="owner-a", ttl_seconds=60
+    ):
+        real_get_status = world.pve.get_status
+
+        def take_over_lease(*args: Any) -> dict[str, Any]:
+            operation_leases.release(session, VMID, "gpu_apply", "owner-a")
+            assert operation_leases.acquire(
+                session, VMID, "snapshot", "new-owner", 60
+            )
+            return real_get_status(*args)
+
+        monkeypatch.setattr(world.pve, "get_status", take_over_lease)
+        try:
+            with pytest.raises(GpuApplyError):
+                _apply([GpuSpec("gpu1")])
+            assert world.pve.updates() == []
+        finally:
+            operation_leases.release(session, VMID, "snapshot", "new-owner")
 
 
 def test_swap_detaches_then_attaches(world: World) -> None:

@@ -54,6 +54,7 @@ from .quota_config import QuotaConfig
 from .registration_policy import RegistrationPolicy
 from .resource import Resource
 from .resource_network import ResourceNetwork
+from .resource_operation_lease import ResourceOperationLease
 from .resource_quota import ResourceQuota
 from .resource_share import ResourceShare
 from .reverse_proxy_rule import ReverseProxyRule
@@ -172,6 +173,7 @@ __all__ = [
     # Resource
     "Resource",
     "ResourceNetwork",
+    "ResourceOperationLease",
     "ResourceQuota",
     "ResourceShare",
     "QuotaConfig",

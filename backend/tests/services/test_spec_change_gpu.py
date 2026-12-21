@@ -52,6 +52,7 @@ from app.schemas.gpu import GPUMappingDetail, GPUProfileOption, GPUSummary
 from app.services.proxmox import gpu_assignment_service as gas
 from app.services.proxmox import gpu_service
 from app.services.proxmox.gpu_assignment_service import GpuSpec, VmGpu
+from app.services.resource import operation_lease_service as operation_leases
 from app.services.resource import reset_service
 from app.services.template import template_service
 from app.services.user import audit_service
@@ -381,6 +382,35 @@ def test_create_gpu_request_rejected_for_class_machine(env: Env) -> None:
         _create(env, "gpu0", user=env.admin)
     assert excinfo.value.message == t("spec_change.class_machine_spec_fixed")
     assert _request_count(env.session) == 0
+
+
+def test_review_rechecks_fixed_spec_after_class_reassignment(env: Env) -> None:
+    created = _create(env, "gpu0")
+    resource = env.session.get(Resource, VMID)
+    resource.allocation_scope = "teaching_class"
+    env.session.add(resource)
+    env.session.commit()
+
+    with pytest.raises(BadRequestError) as excinfo:
+        _approve(env, created.id)
+
+    assert excinfo.value.message == t("spec_change.class_machine_spec_fixed")
+    assert reload(env.session, created.id).status == SpecChangeRequestStatus.pending
+
+
+def test_apply_rechecks_fixed_spec_after_class_reassignment(env: Env) -> None:
+    created = _create(env, "gpu0")
+    _approve(env, created.id)
+    resource = env.session.get(Resource, VMID)
+    resource.allocation_scope = "teaching_class"
+    env.session.add(resource)
+    env.session.commit()
+
+    with pytest.raises(BadRequestError) as excinfo:
+        svc.apply(session=env.session, request_id=created.id, user=env.admin)
+
+    assert excinfo.value.message == t("spec_change.class_machine_spec_fixed")
+    assert env.submitted == []
 
 
 def test_gpu_and_cpu_requests_exclude_each_other(env: Env) -> None:
@@ -905,6 +935,17 @@ def _cancel(env: Env, request_id: uuid.UUID, user: User | None = None):
     )
 
 
+def test_cancel_refused_while_operation_lease_is_held(env: Env) -> None:
+    request = _approved(env)
+    assert operation_leases.acquire(env.session, VMID, "snapshot", "lease-holder", 60)
+    try:
+        with pytest.raises(ConflictError):
+            _cancel(env, request.id)
+        assert reload(env.session, request.id).status == SpecChangeRequestStatus.approved
+    finally:
+        operation_leases.release(env.session, VMID, "snapshot", "lease-holder")
+
+
 def test_cancel_refused_while_gpu_apply_in_flight_per_database(env: Env) -> None:
     """本行程沒有這個背景任務（重啟過、或在別的副本跑），但資料庫顯示還在套用中：
     PVE 上可能還在搬移，撤銷會讓套用中的互斥提早失效。"""
@@ -940,9 +981,8 @@ def test_cancel_allowed_when_gpu_apply_failed_or_lock_expired(
     assert reload(env.session, request.id).status == SpecChangeRequestStatus.cancelled
 
 
-def test_cancel_cpu_request_keeps_existing_rule(env: Env) -> None:
-    """CPU 申請同樣狀態（10 分鐘前開始、沒有結果、本行程沒有背景任務）照舊可以
-    撤銷：既有規則只看本行程的背景任務。"""
+def test_cancel_cpu_request_refused_while_apply_is_in_flight(env: Env) -> None:
+    """CPU 申請已開始但尚未記錄結果時，也不能撤銷並解除互斥。"""
     cpu = SpecChangeRequest(
         vmid=VMID,
         resource_vmid=VMID,
@@ -957,7 +997,10 @@ def test_cancel_cpu_request_keeps_existing_rule(env: Env) -> None:
     )
     env.session.add(cpu)
     env.session.commit()
-    assert _cancel(env, cpu.id).status == SpecChangeRequestStatus.cancelled
+    with pytest.raises(ConflictError) as excinfo:
+        _cancel(env, cpu.id)
+    assert excinfo.value.message == t("spec_change.cancel_in_progress")
+    assert reload(env.session, cpu.id).status == SpecChangeRequestStatus.approved
 
 
 def test_cancel_refused_while_background_task_runs_here(
