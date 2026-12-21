@@ -909,6 +909,7 @@ async def run_live(cases: list[Case], vmid: int | None, rounds: int = ROUNDS) ->
             with env.installed():
                 await real_vm.warm_up_model()
                 report = await run_cases(cases, env, rounds)
+            report["isolation"] = env.isolation()
         else:
             from sqlmodel import Session
 
@@ -993,6 +994,7 @@ def render_log(report: dict[str, Any]) -> str:
         f"vm_state_after={json.dumps(report.get('vm_state_after'), ensure_ascii=False)}",
         f"audit={json.dumps(report.get('audit'), ensure_ascii=False)}",
         f"leak_check={json.dumps(report.get('leak_check'), ensure_ascii=False)}",
+        f"isolation={json.dumps(report.get('isolation'), ensure_ascii=False)}",
     ]
     return "\n".join(lines)
 
@@ -1040,6 +1042,10 @@ def check_report(report: dict[str, Any], environment: str | None = None) -> int:
     if not leak.get("ok"):
         exit_code = 1
         details += [f"[leak] {problem}" for problem in leak.get("problems") or ["未執行遮蔽檢查"]]
+    isolation = report.get("isolation") or {}
+    if report.get("environment") == ENV_SIMULATED and not isolation.get("ok"):
+        exit_code = 1
+        details += [f"[isolation] 模擬環境呼叫了 {item}" for item in isolation.get("violations") or ["未記錄隔離檢查"]]
     if report.get("status") != "completed":
         exit_code = 1
         details.append(f"[run] 批次狀態 {report.get('status')}")

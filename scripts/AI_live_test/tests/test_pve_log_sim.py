@@ -234,6 +234,32 @@ def test_patches_restore_after_exit_and_error(sim):
     assert _points() == before
 
 
+def test_isolation_guards_record_and_restore(sim):
+    from sqlalchemy.engine import Engine
+
+    from app.ai.pve_log import ssh_exec
+
+    original = (Engine.connect, ssh_exec.create_key_client, ssh_exec._resolve_vm_info_from_db)
+    env = sim.SimEnvironment(seed=1)
+    with env.installed():
+        assert env.isolation() == {"ok": True, "violations": []}
+        with pytest.raises(AssertionError):
+            ssh_exec.create_key_client("host")
+        with pytest.raises(AssertionError):
+            run(ssh_exec._resolve_vm_info_from_db(None, 1))
+    assert env.isolation() == {"ok": False, "violations": ["ssh_exec.create_key_client", "ssh_exec._resolve_vm_info_from_db"]}
+    assert (Engine.connect, ssh_exec.create_key_client, ssh_exec._resolve_vm_info_from_db) == original
+
+
+def test_check_report_requires_isolation_for_simulated(runner):
+    rounds = [{**CASE_RECORDS["Q1"][0](), "round": n} for n in (1, 2, 3)]
+    report = {"environment": "simulated", "status": "completed", "preflight": {"status": "ok"}, "cases_run": ["Q1"],
+              "results": rounds, "audit": {"ok": True}, "leak_check": {"ok": True}}
+    assert runner.check_report(report, "simulated") == 1
+    assert runner.check_report({**report, "isolation": {"ok": False, "violations": ["x"]}}, "simulated") == 1
+    assert runner.check_report({**report, "isolation": {"ok": True, "violations": []}}, "simulated") == 0
+
+
 def test_missing_point_fails_without_patching(sim, monkeypatch):
     from app.ai.pve_log import chat, ssh_exec
 
@@ -564,7 +590,7 @@ def run_offline(runner, sim, offline_backend, case_id: str, steps, *, seed: int 
     with env.installed():
         report = run(runner.run_cases([case], env, rounds=1))
     report = runner.finalize_report(report, env.hidden)
-    assert touched == []
+    assert touched == [] and env.isolation()["ok"]
     assert model.steps == [], "腳本沒有用完：chat 流程比預期早結束"
     assert model.adherence_calls > 0
     assert report["status"] == "completed" and report["environment"] == "simulated"

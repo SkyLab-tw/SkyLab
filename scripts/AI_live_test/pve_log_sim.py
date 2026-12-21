@@ -532,6 +532,7 @@ class SimEnvironment:
         self.usage: dict[str, tuple[str, str | None]] = {}
         self.audit: list[dict[str, Any]] = []
         self.installed_points: list[str] = []
+        self.isolation_violations: list[str] = []
         self._approving = False
 
     # -------------------------------------------------- 接點
@@ -553,9 +554,10 @@ class SimEnvironment:
         missing = [f"{module.__name__}.{name}" for module, name, _value in replacements if not hasattr(module, name)]
         if missing:
             raise RuntimeError(f"後端模擬接點不存在（後端可能已改名）：{missing}")
-        originals = [(module, name, getattr(module, name)) for module, name, _value in replacements]
+        patches = replacements + self._guards()
+        originals = [(module, name, getattr(module, name)) for module, name, _value in patches]
         try:
-            for module, name, value in replacements:
+            for module, name, value in patches:
                 setattr(module, name, value)
             self.installed_points = [f"{module.__name__}.{name}" for module, name, _value in replacements]
             yield self
@@ -563,6 +565,28 @@ class SimEnvironment:
             for module, name, value in originals:
                 setattr(module, name, value)
             self.installed_points = []
+
+    def _guards(self) -> list[tuple[Any, str, Any]]:
+        """隔離守衛（不算模擬接點）：DB 連線、真 SSH、DB 查 VM 資訊一被呼叫就記錄並 raise。"""
+        from sqlalchemy.engine import Engine
+
+        from app.ai.pve_log import ssh_exec as ssh_module
+
+        def forbid(name: str) -> Callable[..., Any]:
+            def guard(*_args: Any, **_kwargs: Any) -> Any:
+                self.isolation_violations.append(name)
+                raise AssertionError(f"模擬環境不得呼叫 {name}")
+
+            return guard
+
+        return [
+            (Engine, "connect", forbid("sqlalchemy Engine.connect")),
+            (ssh_module, "create_key_client", forbid("ssh_exec.create_key_client")),
+            (ssh_module, "_resolve_vm_info_from_db", forbid("ssh_exec._resolve_vm_info_from_db")),
+        ]
+
+    def isolation(self) -> dict[str, Any]:
+        return {"ok": not self.isolation_violations, "violations": list(self.isolation_violations)}
 
     def _require_world(self) -> SimWorld:
         if self.world is None:
