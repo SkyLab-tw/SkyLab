@@ -1018,7 +1018,9 @@ function SpecRequestRow({ row, req, onUpdated }) {
   async function handleCancel() {
     const ok = await confirm({
       title: t("SpecRequestRow.confirmCancelTitle"),
-      message: t("SpecRequestRow.confirmCancelDesc"),
+      message: isAdmin && isDirectSpecRequest(req)
+        ? t("SpecificationsTab.adminConfirmCancelDirectMessage")
+        : t("SpecRequestRow.confirmCancelDesc"),
       confirmText: t("SpecRequestRow.confirmCancelLabel"),
       danger: true,
     });

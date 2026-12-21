@@ -885,5 +885,6 @@
   "GpuPicker.profileLabel": "vGPU 規格",
   "GpuPicker.profilePlaceholder": "請選擇 vGPU 規格",
   "GpuPicker.noCreatableProfile": "無可建立的規格（記憶體不足）",
+  "GpuPicker.blocked": "此顯卡目前無法選擇",
   "GpuPicker.insufficientMemorySuffix": "（記憶體不足）"
 }

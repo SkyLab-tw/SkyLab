@@ -187,6 +187,17 @@ describe("管理員直接調整的申請", () => {
   });
 });
 
+test("管理員撤銷 direct 申請時使用 direct-specific confirmation", async () => {
+  mocks.auth.user = { role: "admin" };
+  await renderPage({ specs: [directRequest({ apply_status: "failed", apply_error: "boom" })] });
+  const row = rowOf("train-01");
+
+  await click(moreMenuButton(row));
+  await click(document.body.querySelector("[role='menuitem']"));
+
+  expect(mocks.confirm.mock.calls[0][0].message).toBe("SpecificationsTab.adminConfirmCancelDirectMessage");
+});
+
 describe("按「套用」的確認訊息", () => {
   test("顯卡申請要搬移時說搬到哪個節點，不用寫了約 1～3 分鐘的那句", async () => {
     await renderPage({ specs: [gpuRequest({ target_node: "pve-b" })] });

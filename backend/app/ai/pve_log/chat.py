@@ -42,6 +42,7 @@ from app.ai.monitoring import (
     usage_metrics,
 )
 from app.ai.pve_log.collector import (
+    NODE_COLUMNS,
     RESOURCE_COLUMNS,
     STORAGE_COLUMNS,
     PveToolContext,
@@ -114,6 +115,10 @@ _SYSTEM_PROMPT = """\
 - get_resources 的 by_status、by_type、by_node 是全部符合條件資源的統計，不受分頁影響。判斷整體
   有沒有異常狀態或回答數量時以統計為準，不必取回每一列；by_status 出現 running、stopped 以外的
   狀態時，用 status 參數查出那些資源再判斷。
+- get_nodes 同樣回傳分頁表格；要查看全部節點時，依 next_offset 續查到最後一頁，
+  不能只根據第一頁下完整清單的結論。
+- get_resources 的 by_node_truncated=true 表示 by_node 因節點過多而省略，不是完整統計；
+  要查特定節點時改用 get_resources 的 node 參數，或續查 get_nodes。
 
 異常判定：
 - 節點只有在 status 顯示離線，或節點 CPU、記憶體、磁碟使用率達 100% 滿載時，才視為異常；
@@ -212,7 +217,7 @@ Guest 廣度診斷工具（get_guest_diagnostic_summary）使用原則：
 def _paging_properties(
     columns: tuple[str, ...], *, sort_hint: str, limit_hint: str
 ) -> dict[str, Any]:
-    """get_resources 與 get_storage 共用的排序、分頁參數（實作在 tool_pages）。"""
+    """get_resources、get_storage 與 get_nodes 共用的排序、分頁參數。"""
     return {
         "sort_by": {
             "type": "string",
@@ -253,6 +258,7 @@ _TOOLS: list[dict[str, Any]] = [
                 "條件資源的統計，不受分頁影響）、columns 與 rows（這一頁的每一列：vmid、"
                 "名稱、類型、節點、狀態、CPU/記憶體/磁碟用量與使用率、開機時間）、"
                 "next_offset（下一頁的起點，null 表示沒有下一頁）。"
+                "by_node_truncated=true 時 by_node 被省略；可用 node 參數逐節點查。"
             ),
             "parameters": {
                 "type": "object",
@@ -291,10 +297,25 @@ _TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "get_nodes",
             "description": (
-                "取得所有 PVE 節點的清單，包含每個節點的"
+                "取得 PVE 節點清單，以分頁表格回傳，包含每個節點的"
                 "CPU 使用率、核心數、記憶體使用量、磁碟使用量、開機時間。"
+                "回傳：total、columns 與 rows（這一頁的每一列）、"
+                "next_offset（下一頁的起點，null 表示沒有下一頁）。"
             ),
-            "parameters": {"type": "object", "properties": {}, "required": []},
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    **_paging_properties(
+                        NODE_COLUMNS,
+                        sort_hint=(
+                            "預設 node。找使用率最高或最低時使用，"
+                            "例如 cpu_usage、mem_used_pct、disk_used_pct。"
+                        ),
+                        limit_hint="預設 20；只需要節點數量時傳 0。",
+                    ),
+                },
+                "required": [],
+            },
         },
     },
     {

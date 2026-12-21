@@ -615,7 +615,10 @@ def test_cpu_preview_preserves_raw_availability_for_frontend_shortage_check(
     )
 
     assert plan["a1"]["available_cpu_cores"] == pytest.approx(3.96)
-    assert any("CPU" in issue for issue in issues)
+    cpu_issue = next(issue for issue in issues if "CPU" in issue)
+    # The user-facing message must not round 3.96 up to the required 4.0.
+    assert "3.96" in cpu_issue
+    assert "可用 4.0" not in cpu_issue
 
 
 def test_ram_shortage_message_keeps_one_decimal(session, monkeypatch, cluster_state):

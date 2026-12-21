@@ -951,7 +951,7 @@ def _evaluate_cluster_capacity(
                     "class_capacity.cpu_insufficient",
                     node=node_name,
                     required=values["cpu_cores"],
-                    available=f"{capacity.allocatable_cpu_cores:.1f}",
+                    available=values["available_cpu_cores"],
                 )
             )
         if capacity.allocatable_memory_bytes < values["memory_bytes"]:

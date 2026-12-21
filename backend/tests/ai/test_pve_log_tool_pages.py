@@ -64,6 +64,28 @@ def _resource_context(guests: list[dict[str, Any]]) -> collector.PveToolContext:
     return collector.PveToolContext(proxmox=proxmox)
 
 
+def _node_context(nodes: int, *, reverse: bool = False) -> collector.PveToolContext:
+    items = [
+        {
+            "node": f"pve-node{index + 1:03d}",
+            "status": "online",
+            "cpu": index / 1000,
+            "maxcpu": 8,
+            "mem": index * _GB,
+            "maxmem": 64 * _GB,
+            "disk": index * 2 * _GB,
+            "maxdisk": 1024 * _GB,
+            "uptime": 86400 + index,
+        }
+        for index in range(nodes)
+    ]
+    if reverse:
+        items.reverse()
+    return collector.PveToolContext(
+        proxmox=SimpleNamespace(nodes=SimpleNamespace(get=lambda: items))
+    )
+
+
 class _StorageNodes:
     def __init__(self, nodes: int, storages: int) -> None:
         self._names = [f"pve-node{index + 1}" for index in range(nodes)]
@@ -376,6 +398,7 @@ def test_per_node_statistics_are_left_out_when_there_are_too_many_nodes() -> Non
 
     assert result["total"] == nodes
     assert "by_node" not in result
+    assert result["by_node_truncated"] is True
     assert sum(result["by_status"].values()) == nodes
 
 
@@ -433,6 +456,47 @@ def test_order_without_a_sort_column_is_rejected() -> None:
         table_page([{"id": 1}], ("id",), {"order": "desc"})
     with pytest.raises(ToolArgumentError, match="limit"):
         table_page([{"id": 1}], ("id",), {"limit": [1]})
+
+
+# ---------------------------------------------------------------------------
+# get_nodes
+# ---------------------------------------------------------------------------
+
+
+def test_node_pages_cover_every_node_exactly_once() -> None:
+    context = _node_context(75, reverse=True)
+    seen: list[str] = []
+    offset: int | None = 0
+    pages = 0
+
+    while offset is not None:
+        page = context.execute("get_nodes", {"offset": offset})
+        assert isinstance(page, dict), "get_nodes must return a paged table"
+        assert page["total"] == 75
+        assert page["returned"] == len(page["rows"]) > 0
+        node_column = page["columns"].index("node")
+        seen.extend(row[node_column] for row in page["rows"])
+        offset = page["next_offset"]
+        pages += 1
+
+    assert pages > 1
+    assert seen == [f"pve-node{index + 1:03d}" for index in range(75)]
+    assert len(seen) == len(set(seen)) == 75
+
+
+def test_node_tool_exposes_paging_and_truncation_follow_up() -> None:
+    tools = {
+        tool["function"]["name"]: tool["function"]
+        for tool in pve_chat_module._TOOLS
+    }
+    nodes = tools["get_nodes"]["parameters"]["properties"]
+
+    assert set(nodes) == {"sort_by", "order", "limit", "offset"}
+    assert nodes["sort_by"]["enum"] == list(collector.NODE_COLUMNS)
+    assert "next_offset" in tools["get_nodes"]["description"]
+    prompt = pve_chat_module._SYSTEM_PROMPT
+    assert "by_node_truncated" in prompt
+    assert "get_nodes" in prompt
 
 
 # ---------------------------------------------------------------------------

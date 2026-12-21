@@ -27,7 +27,8 @@ import styles from "./GpuPicker.module.scss";
  *
  * 無障礙：顯卡下拉沒有自己的標籤，父層要放 <label htmlFor={`${idPrefix}-gpu`}>（例如「選擇顯卡」）；
  * 規格下拉只在選到 vGPU 卡時出現，標籤「vGPU 規格」由元件自己畫。目前選到的卡不能選時，
- * blocked_reason 顯示在顯卡下拉下方，並以 aria-describedby 掛在顯卡下拉上。
+ * blocked_reason 顯示在顯卡下拉下方，並以 aria-describedby 掛在顯卡下拉上；
+ * 全部選項都不可選時也直接列出各卡原因。
  *
  * value 指到的卡不在 options 裡（清單重新整理後那張卡不見了）時顯示成還沒選，
  * 不會自己呼叫 onChange 清掉，由父層決定怎麼處理。
@@ -59,9 +60,19 @@ export default function GpuPicker({ options, value, onChange, allowNone, disable
   const reasonId = `${prefix}-reason`;
 
   const list = options ?? [];
+  const optionSelectable = (option) => option.selectable !== false && !isGpuUnavailable(option);
+  const blockedReason = (option) => {
+    if (option?.blocked_reason) return option.blocked_reason;
+    if (option?.selectable === false) return t("GpuPicker.blocked");
+    if (isGpuUnavailable(option)) return t("GpuPicker.noCreatableProfile");
+    return "";
+  };
   const mappingId = value?.mapping_id;
   const mdevProfile = value?.mdev_profile;
   const selected = mappingId ? list.find((option) => option.mapping_id === mappingId) : undefined;
+  const hasSelectableOption = list.some(optionSelectable);
+  /* 全部卡都不可選時直接列出原因；混合清單維持原有的 selected reason＋tooltip 行為。 */
+  const blockedOptions = !hasSelectableOption ? list.filter((option) => option !== selected) : [];
   const profiles = selected?.profiles ?? [];
   const smallest = smallestCreatable(profiles);
   /* 卡本身不能選時（例如搬不過去）規格一律建不出來，原因由 blocked_reason 說明，不再標「記憶體不足」 */
@@ -69,7 +80,7 @@ export default function GpuPicker({ options, value, onChange, allowNone, disable
 
   const gpuValue = allowNone && mappingId === "" ? NONE : selected ? selected.mapping_id : "";
   const profileValue = profiles.some((profile) => profile.mdev_type === mdevProfile) ? mdevProfile : "";
-  const reason = selected?.blocked_reason || (isGpuUnavailable(selected) ? t("GpuPicker.noCreatableProfile") : "");
+  const reason = selected ? blockedReason(selected) : "";
 
   /* 換到 vGPU 卡、規格還是空的：把最小的可建規格寫回。依賴只有這兩個字串，
      父層寫回 value 之後 fillMapping 變成 null 就停；父層沒寫回、或每次渲染都給新的 onChange
@@ -115,14 +126,19 @@ export default function GpuPicker({ options, value, onChange, allowNone, disable
             <option
               key={option.mapping_id}
               value={option.mapping_id}
-              disabled={option.selectable === false || isGpuUnavailable(option)}
-              title={option.blocked_reason || (isGpuUnavailable(option) ? t("GpuPicker.noCreatableProfile") : undefined)}
+              disabled={!optionSelectable(option)}
+              title={blockedReason(option) || undefined}
             >
               {optionLabel(option)}
             </option>
           ))}
         </select>
         {reason && <p id={reasonId} className={styles.reason}>{reason}</p>}
+        {blockedOptions.map((option) => (
+          <p key={option.mapping_id} className={styles.reason}>
+            {optionLabel(option)}：{blockedReason(option)}
+          </p>
+        ))}
       </div>
 
       {profiles.length > 0 && (

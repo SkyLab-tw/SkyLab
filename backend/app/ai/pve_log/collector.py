@@ -53,6 +53,7 @@ RESOURCE_COLUMNS: tuple[str, ...] = (
     "uptime_seconds",
 )
 STORAGE_COLUMNS: tuple[str, ...] = tuple(StorageInfo.model_fields)
+NODE_COLUMNS: tuple[str, ...] = tuple(NodeInfo.model_fields)
 # 用這些欄位排序時，沒指定方向就由大到小（問的多半是「最高的是誰」）。
 _RESOURCE_DESCENDING = frozenset(RESOURCE_COLUMNS) - {
     "vmid",
@@ -64,8 +65,14 @@ _RESOURCE_DESCENDING = frozenset(RESOURCE_COLUMNS) - {
 _STORAGE_DESCENDING = frozenset(
     {"avail_bytes", "used_bytes", "total_bytes", "used_pct"}
 )
+_NODE_DESCENDING = frozenset({
+    "cpu_usage", "cpu_cores", "mem_used_bytes", "mem_total_bytes",
+    "mem_used_pct", "disk_used_bytes", "disk_total_bytes", "disk_used_pct",
+    "uptime_seconds",
+})
 # get_resources 沒指定 limit 時一頁的列數：整體狀況看統計就夠，列只是附帶的。
 _RESOURCE_PAGE_ROWS = 20
+_NODE_PAGE_ROWS = 20
 # 節點多到這個數字以上就不附各節點統計，免得統計本身擠掉列的空間。
 _MAX_NODES_IN_STATISTICS = 40
 
@@ -314,6 +321,10 @@ def _resource_statistics(
             statistics["by_node"] = {
                 node: dict(sorted(by_node[node].items())) for node in sorted(by_node)
             }
+        else:
+            # Not silently dropping the per-node view: the model must ask a
+            # follow-up node query instead of treating the overview as complete.
+            statistics["by_node_truncated"] = True
     return statistics
 
 
@@ -605,13 +616,23 @@ class PveToolContext:
     ) -> Any:
         """依 tool 需求載入資料。
 
-        get_storage 與 get_resources 的筆數跟著叢集大小長，回傳 tool_pages 的分頁
+        get_nodes、get_storage 與 get_resources 的筆數跟著叢集大小長，回傳 tool_pages 的分頁
         表格（get_resources 另附整份清單的統計），不把整份清單一次交出去。
         """
         if name == "get_cluster":
             return self._load_cluster().model_dump(mode="json")
         if name == "get_nodes":
-            return [node.model_dump(mode="json") for node in self._load_nodes()]
+            # PVE does not guarantee collection order. Pre-sort by the unique
+            # node name so offset pages and requested-sort ties are stable.
+            nodes = sorted(self._load_nodes(), key=lambda item: item.node)
+            return _list_result(
+                [item.model_dump(mode="json") for item in nodes],
+                NODE_COLUMNS,
+                args,
+                default_limit=_NODE_PAGE_ROWS,
+                default_sort="node",
+                descending=_NODE_DESCENDING,
+            )
         if name == "get_storage":
             node = str(args["node"]) if args.get("node") else None
             return _list_result(

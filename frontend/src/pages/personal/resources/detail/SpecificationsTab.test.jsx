@@ -232,6 +232,18 @@ describe("已設核心上限", () => {
       cores: undefined, memory: undefined, requested_disk: 110,
     });
   });
+
+  it("申請原因以 code point 計數，astral 字元不能靠 UTF-16 長度通過", async () => {
+    await render();
+    await slide("spec-memory", 2048);
+    await typeReason("😀".repeat(9));
+    await submit();
+    expect(specRequests.create).not.toHaveBeenCalled();
+
+    await typeReason(`${"😀".repeat(9)}a`);
+    await submit();
+    expect(specRequests.create).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("規格調整申請的進度", () => {
@@ -748,6 +760,30 @@ describe("顯卡", () => {
     await act(async () => buttonByText("SpecificationsTab.applyNewSpec").click());
     await flush();
     expect(confirmFn.mock.calls[0][0].message).toBe("SpecificationsTab.confirmApplyMessage");
+  });
+
+  it("最新已套用的申請成功後不再顯示舊警告", async () => {
+    auth.user = { id: "a1", role: "admin" };
+    const oldWarning = gpuRequest({
+      id: "old-warning",
+      apply_status: "applied",
+      apply_error: "舊的開機警告",
+      created_at: "2026-12-01T00:00:00Z",
+      applied_at: "2026-12-01T00:10:00Z",
+    });
+    const newerSuccess = gpuRequest({
+      id: "newer-success",
+      apply_status: "applied",
+      apply_error: null,
+      created_at: "2026-12-02T00:00:00Z",
+      applied_at: "2026-12-02T00:10:00Z",
+    });
+    specRequests.listAll.mockResolvedValue({ data: [oldWarning, newerSuccess], count: 2 });
+
+    await render();
+
+    expect(host.textContent).not.toContain("SpecificationsTab.appliedWarningTitle");
+    expect(host.textContent).not.toContain("舊的開機警告");
   });
 
   it("管理員也看得到直接調整完成時的警告", async () => {

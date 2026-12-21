@@ -134,6 +134,21 @@ test("沒有空位的顯卡不能選並說明原因", async () => {
   expect(rtx.textContent).toBe("RTX 4090 24GB（24 GB）[1/2 可用]");
 });
 
+test("所有不可選的卡都顯示阻擋原因，不只停在 tooltip", async () => {
+  const withoutReason = option({ mapping_id: "blocked", selectable: false, blocked_reason: null });
+  await render(
+    <GpuPicker
+      idPrefix="p"
+      options={[FULL, withoutReason]}
+      value={null}
+      onChange={vi.fn()}
+    />,
+  );
+
+  expect(host.textContent).toContain("顯卡「a100」目前沒有空位");
+  expect(host.textContent).toContain("無法選擇");
+});
+
 test("選項的 VRAM 是空的時不印空括號", async () => {
   await render(<GpuPicker idPrefix="p" options={OPTIONS} value={null} onChange={vi.fn()} />);
 

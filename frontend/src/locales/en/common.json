@@ -887,5 +887,6 @@
   "GpuPicker.profileLabel": "vGPU Profile",
   "GpuPicker.profilePlaceholder": "Please select a vGPU profile",
   "GpuPicker.noCreatableProfile": "No creatable profile (insufficient memory)",
+  "GpuPicker.blocked": "This GPU cannot be selected right now",
   "GpuPicker.insufficientMemorySuffix": " (Insufficient memory)"
 }

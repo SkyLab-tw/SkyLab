@@ -615,6 +615,11 @@ def _page_vmids(page: dict[str, Any]) -> list[int]:
     return [row[column] for row in page["rows"]]
 
 
+def _page_node_names(page: dict[str, Any]) -> list[str]:
+    column = page["columns"].index("node")
+    return [row[column] for row in page["rows"]]
+
+
 def _patch_collector_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(collector.settings, "collector_retry_attempts", 1)
     monkeypatch.setattr(collector.settings, "collector_retry_backoff", 0)
@@ -643,7 +648,7 @@ def test_tool_context_aggregates_all_connections(
     resources = context.execute("get_resources", {})
     assert _page_vmids(resources) == [101, 201]
     assert resources["by_node"] == {"pve-a": {"running": 1}, "pve-b": {"running": 1}}
-    assert sorted(item["node"] for item in context.execute("get_nodes", {})) == [
+    assert _page_node_names(context.execute("get_nodes", {})) == [
         "pve-a",
         "pve-b",
     ]

@@ -264,6 +264,17 @@ describe("一般使用者", () => {
     expect(host.textContent).not.toContain(DRIVER_NOTICE);
   });
 
+  it("所有選項都不可選時仍顯示阻擋原因", async () => {
+    resources.getGpuOptions.mockResolvedValue({
+      data: [{ ...RTX, selectable: false, blocked_reason: null }],
+      current_node: "pve-a",
+    });
+    await render();
+
+    expect(host.textContent).toContain("此顯卡目前無法選擇");
+    expect(gpuSelect()).not.toBeNull();
+  });
+
   it("沒有可用的顯卡但機器掛著一張時照樣給表單（可以申請拿掉）", async () => {
     resources.getGpus.mockResolvedValue(gpus([mounted()]));
     resources.getGpuOptions.mockResolvedValue({ data: [], current_node: "pve-a" });
@@ -293,6 +304,16 @@ describe("一般使用者", () => {
     await typeReason("   123456789   ");
     expect(submitButton().disabled).toBe(true);
     await typeReason("1234567890");
+    expect(submitButton().disabled).toBe(false);
+  });
+
+  it("申請原因依 Unicode code point 計數，astral 字元不能靠 UTF-16 長度通過", async () => {
+    await render();
+    await pickGpu("rtx4090");
+    await typeReason("😀".repeat(9));
+    expect(submitButton().disabled).toBe(true);
+
+    await typeReason(`${"😀".repeat(9)}a`);
     expect(submitButton().disabled).toBe(false);
   });
 
@@ -583,6 +604,19 @@ describe("管理員", () => {
     /* 顯卡清單與選項都重抓 */
     expect(resources.getGpus).toHaveBeenCalledTimes(2);
     expect(resources.getGpuOptions).toHaveBeenCalledTimes(2);
+  });
+
+  it("16 張 GPU 時停用 Add，不開確認框也不送出", async () => {
+    resources.getGpus.mockResolvedValue(gpus(
+      Array.from({ length: 16 }, (_, index) => mounted({ slot: index, mapping_id: `gpu-${index}` })),
+    ));
+    await render({ isAdmin: true });
+    await pickGpu("rtx4090");
+
+    expect(addButton().disabled).toBe(true);
+    await click(addButton());
+    expect(dialog()).toBeNull();
+    expect(resources.setGpus).not.toHaveBeenCalled();
   });
 
   it("新增要搬移的顯卡時確認框說明會搬到哪個節點", async () => {

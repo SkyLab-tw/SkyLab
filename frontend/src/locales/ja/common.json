@@ -885,5 +885,6 @@
   "GpuPicker.profileLabel": "vGPUスペック",
   "GpuPicker.profilePlaceholder": "vGPUスペックを選択してください",
   "GpuPicker.noCreatableProfile": "作成可能なスペックがありません（メモリ不足）",
+  "GpuPicker.blocked": "この GPU は現在選択できません",
   "GpuPicker.insufficientMemorySuffix": "（メモリ不足）"
 }

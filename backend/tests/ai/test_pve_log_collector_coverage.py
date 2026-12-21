@@ -51,6 +51,12 @@ def _vmids(page: dict[str, Any]) -> list[int]:
     return [row[column] for row in page["rows"]]
 
 
+def _node_names(page: dict[str, Any]) -> list[str]:
+    """分頁表格這一頁的節點名稱。"""
+    column = page["columns"].index("node")
+    return [row[column] for row in page["rows"]]
+
+
 def test_retry_sleeps_with_backoff(monkeypatch) -> None:
     monkeypatch.setattr(collector.settings, "collector_retry_attempts", 2)
     monkeypatch.setattr(collector.settings, "collector_retry_backoff", 0.5)
@@ -157,7 +163,7 @@ def test_multi_connection_failures_are_partial(monkeypatch) -> None:
     context = collector.PveToolContext()
 
     nodes = context.execute("get_nodes", {})
-    assert [item["node"] for item in nodes] == ["pve"]
+    assert _node_names(nodes) == ["pve"]
     assert any("連線 2 節點清單" in item for item in context.errors)
 
     ghost = context.execute("get_storage", {"node": "ghost"})
@@ -181,7 +187,7 @@ def test_default_connection_failures_use_generic_labels(monkeypatch) -> None:
     monkeypatch.setattr(collector, "list_enabled_connection_ids", lambda: [])
     monkeypatch.setattr(collector, "get_proxmox_api", lambda *_a: broken)
     context = collector.PveToolContext()
-    assert context.execute("get_nodes", {}) == []
+    assert _node_names(context.execute("get_nodes", {})) == []
     resources = context.execute("get_resources", {})
     assert (resources["total"], resources["rows"]) == (0, [])
     assert resources["by_status"] == {}

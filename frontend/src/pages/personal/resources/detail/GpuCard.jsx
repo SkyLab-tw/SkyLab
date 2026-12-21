@@ -27,6 +27,7 @@ import { useConfirm } from "../../../../components/ConfirmDialog/ConfirmProvider
 import { useToast } from "../../../../hooks/useToast";
 import { useQueryView } from "../../../../hooks/useQueryLoadState";
 import { isGpuUnavailable, isMdevGpu } from "../../../../utils/gpuStatus";
+import { codePointLength } from "../../../../utils/passwordChars";
 import { ResourcesService } from "../../../../services/resources";
 import { SpecChangeRequestsService, gpuListLabel } from "../../../../services/specChangeRequests";
 import {
@@ -39,6 +40,8 @@ import { useSpecChangeRequestCacheUpdater } from "../../../../queries/specChange
 const EMPTY = Object.freeze([]);
 /* 申請原因的最少字數（去掉頭尾空白），同 CPU／記憶體表單與後端 SpecChangeRequestCreate */
 const REASON_MIN = 10;
+/* PVE 的 hostpci slot 有 16 個；管理員直接新增時也要在前端擋住。 */
+const MAX_GPUS_PER_MACHINE = 16;
 /* GpuPicker 的顯卡下拉是 spec-gpu-gpu、規格下拉是 spec-gpu-profile；
    它把不能選的原因放在 spec-gpu-reason，所以申請原因欄另取名字 */
 const PICKER_ID = "spec-gpu";
@@ -99,9 +102,10 @@ export default function GpuCard({ vmid, isAdmin, openRequest, requestStateUnknow
   const sameAsCurrent = !isAdmin && !choosingNone && current.length === 1
     && current[0].mapping_id === selection?.mapping_id
     && (current[0].mdev_profile || null) === (selection?.mdev_profile || null);
-  const reasonOk = reason.trim().length >= REASON_MIN;
+  const reasonOk = codePointLength(reason.trim()) >= REASON_MIN;
   const canSubmit = !locked && !busy && selectionReady && !sameAsCurrent && reasonOk;
-  const canAdd = !locked && !busy && selectionReady && !choosingNone;
+  const atGpuLimit = isAdmin && current.length >= MAX_GPUS_PER_MACHINE;
+  const canAdd = !locked && !busy && selectionReady && !choosingNone && !atGpuLimit;
   const moveTo = selected?.needs_move ? selected.target_node : null;
   /* 選項讀好了、清單是空的，機器也沒掛顯卡：沒有東西可以申請或新增。
      機器掛著顯卡時照樣給表單（使用者可以申請拿掉、管理員可以移除） */

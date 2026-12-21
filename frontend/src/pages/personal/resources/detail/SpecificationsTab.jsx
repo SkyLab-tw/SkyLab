@@ -43,6 +43,7 @@ import {
 import { useToast } from "../../../../hooks/useToast";
 import { focusInvalidField } from "../../../../utils/focusField";
 import { isAdminUser } from "../../../../utils/roles";
+import { codePointLength } from "../../../../utils/passwordChars";
 
 /* 拉桿範圍與後端 SpecChangeRequestCreate 的限制一致 */
 const CORE_MIN = 1;
@@ -91,9 +92,17 @@ function findOpenRequest(list, vmid) {
 
 /** 最近一張已套用但自動開機失敗的申請：規格已改，但機器還關著要提醒 */
 function findAppliedWithWarning(list, vmid) {
-  return (list ?? []).find(
-    (r) => r.vmid === vmid && r.status === "approved" && r.apply_status === "applied" && r.apply_error,
-  ) ?? null;
+  const time = (value) => {
+    const parsed = value ? Date.parse(value) : 0;
+    return Number.isNaN(parsed) ? 0 : parsed;
+  };
+  const applied = (list ?? [])
+    .filter((r) => r.vmid === vmid && r.status === "approved" && r.apply_status === "applied")
+    .sort((a, b) => time(b.applied_at ?? b.created_at) - time(a.applied_at ?? a.created_at)
+      || time(b.created_at) - time(a.created_at));
+  /* 只看最新已套用的那一筆 outcome；較新的成功套用不能遺留舊警告。 */
+  const latest = applied[0];
+  return latest?.apply_error ? latest : null;
 }
 
 /** 這台最新一張顯卡調整申請的簽章（id|status|apply_status|applied_at）；沒有顯卡申請是空字串 */
@@ -487,7 +496,7 @@ export default function SpecificationsTab({ vmid }) {
       return;
     }
 
-    if (reason.trim().length < 10) {
+    if (codePointLength(reason.trim()) < 10) {
       setReasonInvalid(true);
       focusInvalidField(reasonRef.current);
       return;
