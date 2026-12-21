@@ -81,7 +81,9 @@ async def test_teacher_judge_policy_allows_partial_action_coverage() -> None:
     sent: list[dict] = []
 
     class _Recording(_Client):
-        async def create_chat_completion(self, payload, *, profile, timeout, request_id):
+        async def create_chat_completion(
+            self, payload, *, profile, timeout, request_id
+        ):
             sent.append(payload)
             return await super().create_chat_completion(
                 payload, profile=profile, timeout=timeout, request_id=request_id
@@ -157,7 +159,7 @@ async def test_default_prompt_and_document_are_built_from_the_contract() -> None
     assert document["contract"]["role_id"] == "pve_log"
     assert document["contract"]["role_policy"]
     assert document["facts"] == {"k": 1}
-    # 沒登錄的模型不覆寫 thinking，既有的 client 替身不必認得這個參數
+    # 推理等級由 client 照路由決定，檢查器不另外傳
     assert "thinking" not in kwargs
 
 
@@ -193,11 +195,57 @@ async def test_an_overridden_check_still_fails_closed() -> None:
 
 
 @pytest.mark.parametrize(
-    "model",
-    ["gpt-oss-120B", "gemma4-26b-a4b-it", "Qwen/Qwen3.8-27B", "BIRC-LLM", "not-registered"],
+    ("route", "sampling", "timeout"),
+    [
+        (None, {"temperature": 0.2, "top_p": 0.95, "top_k": 64}, 20.0),
+        ("non_thinking", {"temperature": 0.2, "top_p": 0.95, "top_k": 64}, 20.0),
+        ("thinking", {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, 40.0),
+    ],
 )
-async def test_other_models_keep_their_model_wide_thinking(model: str) -> None:
+async def test_sampling_and_timeout_follow_the_model_route(
+    route, sampling, timeout
+) -> None:
+    """關得掉推理的模型走非思考的低溫；關不掉的走思考路由並放寬逾時；未判斷走非思考。"""
+    from app.infrastructure.ai import model_capabilities
+    from app.infrastructure.ai.model_capabilities import ModelCapabilities
+
+    if route is not None:
+        model_capabilities.install(
+            "routed-model", ModelCapabilities(route=route, wire={})
+        )
     client = _Recorder(_ALLOWED)
-    await _check(client, model=model)
-    _payload, kwargs = client.calls[0]
+    await _check(client, model="routed-model")
+    payload, kwargs = client.calls[0]
+    assert {
+        key: payload[key]
+        for key in ("temperature", "top_p", "top_k", "min_p")
+        if key in payload
+    } == sampling
+    assert kwargs["timeout"] == timeout
     assert "thinking" not in kwargs
+
+
+async def test_custom_checker_values_apply_in_custom_mode(monkeypatch) -> None:
+    from app.ai import system_config
+    from app.infrastructure.ai import model_capabilities
+    from app.infrastructure.ai.model_capabilities import ModelCapabilities
+
+    config = system_config.SystemAIConfig.model_validate(
+        {
+            "route_mode": "custom",
+            "adherence_check": {"custom": {"temperature": 0.5, "timeout": 30}},
+        }
+    )
+    monkeypatch.setattr(adherence_check, "system_ai_config", config)
+    model_capabilities.install(
+        "routed-model", ModelCapabilities(route="non_thinking", wire={})
+    )
+    client = _Recorder(_ALLOWED)
+    await _check(client, model="routed-model")
+    payload, kwargs = client.calls[0]
+    assert (payload["temperature"], payload["top_p"], payload["top_k"]) == (
+        0.5,
+        0.95,
+        64,
+    )
+    assert kwargs["timeout"] == 30.0

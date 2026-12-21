@@ -157,6 +157,11 @@ def _apply_allowed_differences(baseline: dict[str, Any]) -> dict[str, Any]:
         expected["wire"][QWEN4][feature]["body"].update(_QWEN4_OFF_PROBED)
     expected["wire"][QWEN4]["assistant"]["reasoning"] = _QWEN4_ON_PROBED
     expected["wire"][QWEN4]["checker"]["reasoning"] = _QWEN4_OFF_PROBED
+    # 4. 檢查器照路由取樣：關得掉推理的 qwen4 回到非思考的 0.2／0.95／top_k 64、
+    #    逾時 20 秒；BIRC-LLM 走思考路由，跟改動前相同
+    expected["wire"][QWEN4]["checker"].update(
+        sampling={"temperature": 0.2, "top_p": 0.95, "top_k": 64}, timeout=20.0
+    )
     return expected
 
 

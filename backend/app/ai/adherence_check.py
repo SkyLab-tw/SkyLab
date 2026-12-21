@@ -15,15 +15,13 @@ from app.ai.role_contracts import (
     RoleContract,
     adherence_result_schema,
 )
+from app.ai.system_config import system_ai_config
 from app.ai.utils import apply_thinking_control, strip_think_tags
-from app.infrastructure.ai import VLLMRequestProfile
+from app.infrastructure.ai import VLLMRequestProfile, model_capabilities
 
 logger = logging.getLogger(__name__)
 
 ADHERENCE_MAX_TOKENS = 128
-# 關不掉推理的模型（NemoChonk）要先推理才寫結果；閘道約 66 tok/s 時，20 秒只寫得完
-# 約 1300 token，推理預留形同被逾時卡住（實測 2026-12-20）
-_TIMEOUT_SECONDS = 40.0
 
 _ROLE_POLICIES = {
     "template_recommendation": (
@@ -181,10 +179,6 @@ async def check_adherence(
                 "content": json.dumps(data, ensure_ascii=False, separators=(",", ":")),
             },
         ],
-        # NemoChonk 模型卡建議的取樣；推理開著時低溫並沒有讓判斷更穩（實測誤擋率相同）
-        "temperature": 1.0,
-        "top_p": 1.0,
-        "min_p": 0.005,
         "max_tokens": ADHERENCE_MAX_TOKENS,
         "stream": False,
         "response_format": {
@@ -195,6 +189,16 @@ async def check_adherence(
             },
         },
     }
+    # 取樣與逾時照 adherence_check 的路由設定（模型關得掉推理走非思考，否則走思考）；
+    # 沒寫的取樣欄位不送，交給模型預設
+    capabilities = model_capabilities.get(model_name)
+    route = system_ai_config.adherence_check.for_route(
+        capabilities.route if capabilities is not None else None
+    )
+    for key in ("temperature", "top_p", "top_k", "min_p"):
+        value = getattr(route, key)
+        if value is not None:
+            payload[key] = value
     apply_thinking_control(payload, enable_thinking=False)
     response: dict[str, Any] = {}
     started = perf_counter()
@@ -204,7 +208,7 @@ async def check_adherence(
         response = await client.create_chat_completion(
             payload,
             profile=VLLMRequestProfile.ADHERENCE_CHECK,
-            timeout=_TIMEOUT_SECONDS,
+            timeout=route.timeout,
             request_id=request_id,
         )
         return _parse_result(
