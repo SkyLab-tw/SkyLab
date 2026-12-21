@@ -280,6 +280,24 @@ async def test_probe_prompts_are_unique(capability_file) -> None:
     assert len(set(prompts)) == len(prompts) == 2
 
 
+@pytest.mark.parametrize(
+    "error", [OSError("read-only file system"), ModelCapabilityError("timed out")]
+)
+async def test_unwritable_file_keeps_the_decision(
+    capability_file, monkeypatch, error
+) -> None:
+    """生成檔只是快取：寫不進去時照樣用這次判斷出的結果，下次啟動再 probe。"""
+
+    def refuse(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(caps, "write_record", refuse)
+    gateway = Gateway(nemochonk, info=copy.deepcopy([BIRC_MODEL_INFO]))
+    report = await _resolve(gateway)
+    assert report.capabilities.route == "thinking"
+    assert not capability_file.exists()
+
+
 async def test_changed_upstream_model_probes_again(capability_file) -> None:
     await _resolve(Gateway(nemochonk, info=copy.deepcopy([BIRC_MODEL_INFO])))
     changed = copy.deepcopy([BIRC_MODEL_INFO])

@@ -590,7 +590,11 @@ async def resolve(
                 resolved_at=now,
                 route_keys_hash=spec.route_keys_hash,
             )
-            write_record(model, capabilities, path)
+            try:
+                write_record(model, capabilities, path)
+            except (OSError, ModelCapabilityError) as exc:
+                # 生成檔只是快取：寫不進去（唯讀、權限、鎖逾時）不影響這次的判斷結果
+                logger.warning("Could not save capabilities for %s: %s", model, exc)
             report.capabilities = capabilities
             return report
     except ModelCapabilityError as exc:
