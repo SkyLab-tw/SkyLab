@@ -732,7 +732,7 @@ def test_preplace_gpu_move_zero_disk_reserves_one_gb() -> None:
     assert pool.avail_gb == 99
 
 
-def test_preplace_gpu_move_with_approximate_disk_fails_closed() -> None:
+def test_exact_preplace_gpu_move_with_approximate_disk_fails_closed() -> None:
     machine = PendingMachine(
         "pve-b",
         0,
@@ -750,6 +750,7 @@ def test_preplace_gpu_move_with_approximate_disk_fails_closed() -> None:
             [machine],
             disk_overcommit_ratio=1.0,
             tuning=_tuning(),
+            require_exact_gpu_move_disk=True,
         )
 
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -19,8 +19,17 @@ from sqlmodel import Session, SQLModel, create_engine
 
 from app.domain.placement.schemas import NodeCapacity
 from app.exceptions import ProxmoxError
-from app.models import ProxmoxNode
+from app.models import (
+    ProxmoxNode,
+    Resource,
+    SpecChangeRequest,
+    SpecChangeRequestStatus,
+    SpecChangeType,
+    User,
+    UserRole,
+)
 from app.services.proxmox import gpu_assignment_service as gas
+from app.services.proxmox import gpu_service
 from app.services.proxmox.gpu_assignment_service import GpuSpec, MachineFootprint, VmGpu
 from app.services.vm import (
     gpu_change_planner,
@@ -194,6 +203,64 @@ def memory_session() -> Iterator[Session]:
             s.add(ProxmoxNode(name=name, host=f"{name}.example"))
         s.commit()
         yield s
+
+
+def persist_approved_gpu_move(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    vmid: int = VMID,
+    source_node: str = NODE,
+    target_node: str,
+    target_storage: str = "local-lvm",
+    disk_gb: int = 10,
+) -> SpecChangeRequest:
+    """Persist a real approved move and provide its approximate PVE resource row."""
+    now = datetime.now(UTC)
+    user = User(
+        email=f"gpu-move-{uuid.uuid4().hex}@example.com",
+        hashed_password="x",
+        role=UserRole.student,
+    )
+    session.add(user)
+    session.flush()
+    session.add(
+        Resource(
+            vmid=vmid,
+            user_id=user.id,
+            environment_type="Owned VM",
+            created_at=now,
+        )
+    )
+    request = SpecChangeRequest(
+        user_id=user.id,
+        vmid=vmid,
+        resource_vmid=vmid,
+        change_type=SpecChangeType.gpu,
+        reason="persisted GPU move",
+        status=SpecChangeRequestStatus.approved,
+        target_node=target_node,
+        target_storage=target_storage,
+        created_at=now,
+    )
+    session.add(request)
+    session.commit()
+    monkeypatch.setattr(
+        gas.proxmox_service,
+        "list_all_resources_by_vmid",
+        lambda: {
+            vmid: {
+                "vmid": vmid,
+                "node": source_node,
+                "type": "qemu",
+                "maxcpu": 4,
+                "maxmem": 8 * GIB,
+                "maxdisk": disk_gb * GIB,
+            }
+        },
+    )
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    return request
 
 
 def install_world(monkeypatch: pytest.MonkeyPatch, session: Session) -> World:

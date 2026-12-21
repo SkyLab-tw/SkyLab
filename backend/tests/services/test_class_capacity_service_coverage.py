@@ -17,7 +17,9 @@ from app.models import (
     TeachingClassStudentMachine,
 )
 from app.services.teaching import class_capacity_service as svc
+from app.services.vm import placement_support
 from app.services.vm.pending_capacity import CapacityError, PendingMachine
+from tests.utils.gpu_change_fakes import persist_approved_gpu_move
 
 GIB = 1024**3
 
@@ -722,6 +724,34 @@ def test_overfull_reservation_is_structured_capacity_error(session):
         svc._storage_placer(
             session, node_names=["pve1"], pending_machines=[machine]
         )
+
+
+def test_persisted_gpu_move_with_approximate_disk_does_not_block_class_storage(
+    session, monkeypatch
+):
+    persist_approved_gpu_move(session, monkeypatch, target_node="pve1")
+    session.add(
+        ProxmoxStorage(
+            node_name="pve1",
+            storage="local-lvm",
+            total_gb=100,
+            avail_gb=100,
+            can_vm=True,
+        )
+    )
+    session.commit()
+    monkeypatch.setattr(placement_support, "load_cluster_state", lambda: ([], []))
+    machines = svc._pending_load(session, until=None)
+    assert len(machines) == 1
+    assert machines[0].target_storage == "local-lvm"
+    assert machines[0].gpu_move_disk_exact is False
+
+    place = svc._storage_placer(
+        session, node_names=["pve1"], pending_machines=machines
+    )
+
+    assert place is not None
+    assert place("pve1", _machine(resource_type="vm", disk_gb=10)) is True
 
 
 def test_storage_pool_issues_without_targets(session):

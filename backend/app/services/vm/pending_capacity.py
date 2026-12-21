@@ -96,7 +96,7 @@ class PendingMachine:
     #: 是否為整台機器搬移的 GPU 調整；這類預留不能落回 best-storage。
     gpu_move: bool = field(default=False, compare=False)
     #: GPU move 的 disk_gb 是否已有 exact footprint；手動建立的舊 PendingMachine
-    #: 值視為 exact，共用帳本會明確標記近似 row，storage 層不能再靜默低估。
+    #: 值視為 exact。共用帳本會標記近似 row，只有要求 exact 的 storage 檢查才拒絕它。
     gpu_move_disk_exact: bool = field(default=True, compare=False)
 
 
@@ -646,11 +646,14 @@ def storage_room_gb(
     machines: Iterable[PendingMachine],
     disk_overcommit_ratio: float,
     tuning: PlacementTuning,
+    require_exact_gpu_move_disk: bool = False,
 ) -> float | None:
     """節點上指定儲存區先扣掉待建機器後，還能放多少 GB。
 
     沒有受管儲存紀錄、或這個儲存區沒有納管時回 None（無從判斷，交給呼叫端
-    放行，與 placement「沒有受管儲存池時不判斷磁碟」一致）。
+    放行，與 placement「沒有受管儲存池時不判斷磁碟」一致）。一般容量 caller
+    保留近似的 cluster ``maxdisk``；只有 GPU move 的 exact storage validation
+    才開啟 ``require_exact_gpu_move_disk``，拒絕沒有 exact footprint 的 row。
     """
     with_disk = [machine for machine in machines if machine_needs_storage(machine)]
     pools_by_node, has_managed_storage = placement_support.build_storage_pool_state(
@@ -670,6 +673,7 @@ def storage_room_gb(
         with_disk,
         disk_overcommit_ratio=disk_overcommit_ratio,
         tuning=tuning,
+        require_exact_gpu_move_disk=require_exact_gpu_move_disk,
     )
     return placement_storage.remaining_gb(pool, disk_overcommit_ratio)
 
@@ -680,12 +684,14 @@ def preplace_storage(
     *,
     disk_overcommit_ratio: float,
     tuning: PlacementTuning,
+    require_exact_gpu_move_disk: bool = False,
 ) -> None:
     """先把待建機器的磁碟放進儲存區，後面試放的才看得到剩下多少。
 
     別人放不下是別人的問題，這裡只是先把它的份占掉，所以結果不回報；
     不過帶 ``target_storage`` 的 GPU move 若指定的 pool 放不下，會直接拋錯，
-    避免把 reservation 靜默略過。
+    避免把 reservation 靜默略過。一般 caller 使用近似磁碟值；只有 exact
+    GPU move storage validation 會要求每個佔 pool 的 row 都有 exact footprint。
     """
     for machine in machines:
         if machine.target_storage == "":
@@ -693,7 +699,11 @@ def preplace_storage(
             continue
         if not machine_needs_storage(machine):
             continue
-        if machine.gpu_move and not machine.gpu_move_disk_exact:
+        if (
+            require_exact_gpu_move_disk
+            and machine.gpu_move
+            and not machine.gpu_move_disk_exact
+        ):
             raise CapacityError(
                 f"GPU move on {machine.node} has no exact disk footprint; "
                 "refusing approximate storage reservation"

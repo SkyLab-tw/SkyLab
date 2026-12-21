@@ -287,6 +287,7 @@ def _ensure_target_storage_capacity(
         ),
         disk_overcommit_ratio=disk_ratio,
         tuning=placement_service.get_placement_tuning(session=session),
+        require_exact_gpu_move_disk=True,
     )
     if room is not None and room + 1e-9 < required_gb:
         raise BadRequestError(t("gpu_change.move_blocked_storage", node=target_node))
