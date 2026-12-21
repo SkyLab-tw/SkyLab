@@ -853,7 +853,7 @@ async def test_teacher_judge_summary_uses_dedicated_low_budget_prompt(monkeypatc
     assert metrics == {}
     assert payload["max_tokens"] <= 768
     assert "response_format" not in payload
-    assert "不要新增、刪除或修改任何檢查項目" in payload["messages"][0]["content"]
+    assert "不新增、刪除或修改任何檢查項目" in payload["messages"][0]["content"]
     assert "舊方向" in payload["messages"][1]["content"]
     assert payload["messages"][-1]["role"] == "user"
 
