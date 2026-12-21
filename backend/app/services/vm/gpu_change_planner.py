@@ -61,6 +61,7 @@ class NodeResolution:
     node: str | None
     needs_move: bool
     reason: str | None
+    target_storage: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,7 @@ class ValidatedGpuChange:
     current: list[VmGpu]
     requested: list[GpuSpec]
     target_node: str | None
+    target_storage: str | None = field(default=None, compare=False)
 
 
 def _key(gpu: GpuSpec | VmGpu) -> GpuKey:
@@ -116,6 +118,7 @@ class _Lookups:
     node: str
     exclude_request_id: uuid.UUID | None = None
     blockers: dict[str, list[str]] = field(default_factory=dict)
+    target_storage: dict[str, str | None] = field(default_factory=dict)
     current: list[VmGpu] | None = None
     window: tuple[datetime, datetime] | None = None
     nodes: dict[str, tuple[int, bool]] | None = None
@@ -234,6 +237,7 @@ class _Lookups:
                 source_node=self.node,
                 target_node=target,
                 exclude_request_id=self.exclude_request_id,
+                storage_sink=self.target_storage,
             )
         return self.blockers[target]
 
@@ -289,7 +293,9 @@ def _resolve(lookups: _Lookups, requested: Sequence[GpuSpec]) -> NodeResolution:
     )
     for target in candidates:
         if not lookups.blockers_for(target):
-            return NodeResolution(target, True, None)
+            return NodeResolution(
+                target, True, None, lookups.target_storage.get(target)
+            )
     if candidates:
         first = candidates[0]
         reasons = t("gpu_change.reason_separator").join(lookups.blockers_for(first))
@@ -559,6 +565,7 @@ def validate_gpu_change(
         current=current,
         requested=filled,
         target_node=resolution.node if resolution.needs_move else None,
+        target_storage=resolution.target_storage if resolution.needs_move else None,
     )
 
 

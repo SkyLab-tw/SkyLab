@@ -166,6 +166,7 @@ class _Run:
     node: str
     user_id: uuid.UUID
     request_id: uuid.UUID | None
+    target_storage: str | None = None
     changes: list[str] = field(default_factory=list)
     # 這次寫過 hostpci（拔或掛）：結束時要清顯卡用量的快取
     wrote_hostpci: bool = False
@@ -189,6 +190,7 @@ def apply_gpu_change(
     target_node: str | None,
     user_id: uuid.UUID,
     request_id: uuid.UUID | None = None,
+    target_storage: str | None = None,
 ) -> GpuApplyResult:
     """Apply GPUs while holding the per-VM operation lease."""
     with _open_session() as session:
@@ -205,6 +207,7 @@ def apply_gpu_change(
                 target_node=target_node,
                 user_id=user_id,
                 request_id=request_id,
+                target_storage=target_storage,
             )
 
 
@@ -216,6 +219,7 @@ def _apply_gpu_change_unlocked(
     target_node: str | None,
     user_id: uuid.UUID,
     request_id: uuid.UUID | None = None,
+    target_storage: str | None = None,
 ) -> GpuApplyResult:
     """把機器（在 ``node`` 上、已關機）掛的卡換成 ``requested``；``target_node``
     有值而且不是 ``node`` 時先整台搬過去。
@@ -238,6 +242,7 @@ def _apply_gpu_change_unlocked(
             node=node,
             user_id=user_id,
             request_id=request_id,
+            target_storage=target_storage,
         )
         try:
             return _apply(run, wanted, target_node)
@@ -452,9 +457,13 @@ def _prepare_move(run: _Run, target_node: str) -> tuple[MachineFootprint, str | 
         footprint = gpu_assignment_service.machine_footprint(
             run.node, run.vmid, session=run.session
         )
-        storage = gpu_move_check.pick_target_storage(
-            run.session, footprint=footprint, target_node=target_node
-        )
+        storage = run.target_storage if footprint.local_storages else None
+        if storage is None and footprint.local_storages:
+            # 舊申請單沒有 target_storage 時才重新選擇；
+            # 新申請單必須沿用核准時檢查過的 pool，不能讓 ledger 重新挑一個 pool。
+            storage = gpu_move_check.pick_target_storage(
+                run.session, footprint=footprint, target_node=target_node
+            )
         gpu_move_check._ensure_target_storage_capacity(
             run.session,
             footprint=footprint,
@@ -462,6 +471,19 @@ def _prepare_move(run: _Run, target_node: str) -> tuple[MachineFootprint, str | 
             storage=storage,
             exclude_request_id=run.request_id,
         )
+        if (
+            run.request_id is not None
+            and run.target_storage is None
+            and storage is not None
+        ):
+            # Legacy retry：在同一個 allocation transaction 中補寫選定的 pool，
+            # _release_connection 會一並 commit，之後其他申請單看得到它。
+            spec_change_repo.set_spec_change_target_storage(
+                session=run.session,
+                request_id=run.request_id,
+                target_storage=storage,
+                commit=False,
+            )
     except Exception as exc:
         if not isinstance(exc, BadRequestError):
             logger.error(

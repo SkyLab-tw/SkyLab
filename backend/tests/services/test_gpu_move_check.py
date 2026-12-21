@@ -37,7 +37,8 @@ from app.models import (
 )
 from app.services.proxmox import gpu_assignment_service as gas
 from app.services.proxmox import gpu_service
-from app.services.proxmox.gpu_assignment_service import MachineFootprint
+from app.services.proxmox.gpu_assignment_service import GpuSpec, MachineFootprint
+from app.services.vm import gpu_change_planner
 from app.services.vm import gpu_move_check as move_check
 from tests.utils.gpu_change_fakes import (
     GIB,
@@ -62,7 +63,14 @@ def world(monkeypatch: pytest.MonkeyPatch, session: Session) -> World:
     return install_world(monkeypatch, session)
 
 
-def _storage(session: Session, node: str, storage: str, *, avail_gb: float) -> None:
+def _storage(
+    session: Session,
+    node: str,
+    storage: str,
+    *,
+    avail_gb: float,
+    speed_tier: str = "unknown",
+) -> None:
     session.add(
         ProxmoxStorage(
             node_name=node,
@@ -70,6 +78,7 @@ def _storage(session: Session, node: str, storage: str, *, avail_gb: float) -> N
             total_gb=avail_gb,
             avail_gb=avail_gb,
             can_vm=True,
+            speed_tier=speed_tier,
         )
     )
     session.commit()
@@ -96,6 +105,26 @@ def _errors(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
 
 def test_move_allowed_when_nothing_blocks(world: World) -> None:
     assert _blockers(world.session) == []
+
+
+def test_read_only_node_planning_does_not_hold_allocation_lock(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.gpus.free = {"gpu0": {"pve-b": 1}}
+
+    def unexpected_lock(_session: Session) -> None:
+        raise AssertionError("read-only planning must not hold the allocation lock")
+
+    monkeypatch.setattr(move_check.pending_capacity, "lock_allocation", unexpected_lock)
+
+    resolution = gpu_change_planner.resolve_node(
+        world.session,
+        vmid=VMID,
+        node=NODE,
+        requested=[GpuSpec("gpu0")],
+    )
+
+    assert resolution.node == "pve-b"
 
 
 def test_move_blocked_by_foreign_passthrough(world: World) -> None:
@@ -746,6 +775,51 @@ def test_second_move_reserves_target_storage_in_existing_ledger(
     )
 
     # The first approved 60 GB move leaves only 40 GB for this second move.
+    assert t("gpu_change.move_blocked_storage", node="pve-b") in _blockers(
+        world.session
+    )
+
+
+def test_second_move_charges_the_first_selected_storage_pool(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _storage(world.session, "pve-b", "local-lvm", avail_gb=100, speed_tier="hdd")
+    _storage(world.session, "pve-b", "local-zfs", avail_gb=500, speed_tier="ssd")
+    world.footprint = MachineFootprint(
+        cores=2,
+        memory_mb=4096,
+        local_disk_gb=60,
+        local_storages=frozenset({"local-lvm"}),
+    )
+    world.best_storage = "local-lvm"
+    first = _approved_move(world.session, vmid=151)
+    # The request was pinned to local-lvm by the same-name preference.
+    first.target_storage = "local-lvm"
+    world.session.add(first)
+    world.session.commit()
+    monkeypatch.setattr(
+        gas,
+        "proxmox_service",
+        SimpleNamespace(
+            list_all_resources_by_vmid=lambda: {
+                151: {
+                    "vmid": 151,
+                    "node": NODE,
+                    "type": "qemu",
+                    "maxcpu": 4,
+                    "maxmem": 8 * GIB,
+                    "maxdisk": 60 * GIB,
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    monkeypatch.setattr(
+        gas, "get_gpu_free_slots_by_node", lambda _reservations=None: {"pve-b": 1}
+    )
+
+    # Both moves need local-lvm.  Charging the first move to local-zfs would
+    # incorrectly leave local-lvm at 100 GB and let this second move pass.
     assert t("gpu_change.move_blocked_storage", node="pve-b") in _blockers(
         world.session
     )

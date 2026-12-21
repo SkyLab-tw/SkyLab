@@ -105,6 +105,8 @@ class PendingGpuChange:
     cpu_cores: float
     memory_bytes: int
     disk_gb: int
+    # 實際選定的目標 storage；只有搬移申請有值。
+    target_storage: str | None = None
     # slots 保留給既有 pending Capacity 顯示；reservations 是容量帳本使用的
     # 完整 key。compare=False 是為了讓舊呼叫端比較機器足跡時不受影響。
     connection_id: int | None = field(default=None, compare=False)
@@ -481,6 +483,7 @@ def _pending_change(
         cpu_cores=float(size["maxcpu"]),
         memory_bytes=int(size["maxmem"]),
         disk_gb=math.ceil(size["maxdisk"] / _GIB),
+        target_storage=(getattr(request, "target_storage", None) if moving else None),
         connection_id=connection_id,
         reservations=dict(reservations),
     )
@@ -1129,7 +1132,7 @@ def machine_footprint(node: str, vmid: int, *, session: Session) -> MachineFootp
     本機（寧可多帶）。
     """
     specs = proxmox_service.get_current_specs(node, vmid, "qemu")
-    config = proxmox_service.get_config(node, vmid, "qemu")
+    config = proxmox_service.get_config(node, vmid, "qemu", current=True)
     # QEMU 的 cores 是每個 socket 的核心數；total vCPU 必須乘上 sockets。
     # 舊的測試／producer 可能只提供 get_current_specs 的 cpu，保留該相容來源。
     cores_value = config.get("cores", config.get("cpus"))

@@ -144,6 +144,12 @@ class SpecChangeRequest(SQLModel, table=True):
         sa_column=Column(sa.String(255), nullable=True),
         description="顯卡調整要搬去的節點",
     )
+    # 搬移時實際選定的目標 storage；NULL 表示尚未選定或不需要本機磁碟。
+    target_storage: str | None = Field(
+        default=None,
+        sa_column=Column(sa.String(255), nullable=True),
+        description="GPU 搬移實際使用的目標 storage",
+    )
     # 管理員直接調整：建單時就是已核准，不經申請人送出與審核
     direct: bool = Field(
         default=False,

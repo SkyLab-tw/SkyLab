@@ -87,9 +87,12 @@ class Blockers:
         source_node: str,
         target_node: str,
         exclude_request_id: uuid.UUID | None = None,
+        storage_sink: dict[str, str | None] | None = None,
     ) -> list[str]:
         assert (vmid, source_node) == (VMID, NODE)
         self.calls.append(target_node)
+        if storage_sink is not None:
+            storage_sink[target_node] = None
         return list(self.table.get(target_node, []))
 
 
@@ -179,6 +182,15 @@ def test_resolve_moves_by_priority_then_name(world: World, blockers) -> None:
     # 同優先序時依名稱
     _set_node(world.session, "pve-c", priority=5)
     assert _resolve(world.session, GpuSpec("gpu0")).node == "pve-b"
+
+
+def test_validate_carries_selected_target_storage(world: World) -> None:
+    world.gpus.free = {"gpu0": {"pve-b": 1}}
+
+    result = _validate(world.session, GpuSpec("gpu0"))
+
+    assert result.target_node == "pve-b"
+    assert result.target_storage == "local-lvm"
 
 
 def test_resolve_skips_disabled_nodes(world: World, blockers) -> None:

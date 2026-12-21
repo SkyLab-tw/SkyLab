@@ -445,11 +445,31 @@ def create(
     if request_in.gpu_mapping_id and request_in.gpu_mdev_profile:
         from app.services.proxmox import gpu_service
 
-        try:
-            gpu_detail = gpu_service.get_gpu_mapping(request_in.gpu_mapping_id)
-        except Exception:
-            gpu_detail = None  # PVE 暫時查不到時不擋單，provision 前會再驗
-        if gpu_detail is not None and gpu_detail.profiles:
+        target_node = (
+            getattr(request_in, "desired_node", None)
+            or getattr(request_in, "assigned_node", None)
+            or getattr(source_template, "node", None)
+        )
+        if not target_node and request_in.template_id:
+            # 未登記的基礎映像沒有 platform template 物件，但 PVE 仍知道它
+            # 在哪個 node；不能因此退回 node-blind lookup。
+            target_node = proxmox_service.find_vm_template(
+                request_in.template_id
+            ).get("node")
+        if not target_node:
+            raise BadRequestError(
+                t(
+                    "provisioning.gpu_verification_failed",
+                    mapping_id=request_in.gpu_mapping_id,
+                    error="target node is unknown",
+                )
+            )
+        # mapping ID 可能在多個叢集重複；只能在實際目標節點的連線上驗證。
+        # 查詢錯誤必須往上拋，不能當成「沒有規格」而放行。
+        gpu_detail = gpu_service.get_gpu_mapping(
+            request_in.gpu_mapping_id, node=target_node
+        )
+        if gpu_detail.profiles:
             known = {p.mdev_type for p in gpu_detail.profiles}
             if request_in.gpu_mdev_profile not in known:
                 raise BadRequestError(

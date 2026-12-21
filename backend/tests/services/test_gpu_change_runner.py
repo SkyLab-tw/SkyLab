@@ -23,6 +23,9 @@ from app.models import (
     AuditAction,
     AuditLog,
     Resource,
+    SpecChangeRequest,
+    SpecChangeRequestStatus,
+    SpecChangeType,
     VMRequest,
     VMRequestStatus,
 )
@@ -467,6 +470,85 @@ def test_move_detaches_all_migrates_then_attaches(
         "Moved pve-a -> pve-b",
         "Attached gpu1 at hostpci0",
     ]
+
+
+def test_prepare_move_reuses_selected_storage_and_releases_lock(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = gpu_change_runner._Run(
+        session=world.session,
+        vmid=VMID,
+        node="pve-a",
+        user_id=USER_ID,
+        request_id=None,
+    )
+    run.target_storage = "local-lvm"
+    events: list[Any] = []
+    monkeypatch.setattr(
+        gpu_change_runner.pending_capacity,
+        "lock_allocation",
+        lambda _session: events.append("lock"),
+    )
+
+    def unexpected_pick(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("the selected storage must not be reselected")
+
+    monkeypatch.setattr(gpu_move_check, "pick_target_storage", unexpected_pick)
+    monkeypatch.setattr(
+        gpu_move_check,
+        "_ensure_target_storage_capacity",
+        lambda _session, **kwargs: events.append(("ensure", kwargs["storage"])),
+    )
+
+    def release(run: gpu_change_runner._Run, _target: str) -> None:
+        run.session.commit()
+        events.append("commit")
+
+    monkeypatch.setattr(gpu_change_runner, "_release_connection", release)
+
+    _footprint, storage = gpu_change_runner._prepare_move(run, "pve-b")
+    gpu_change_runner._release_connection(run, "pve-b")
+
+    assert storage == "local-lvm"
+    assert events == ["lock", ("ensure", "local-lvm"), "commit"]
+
+
+def test_prepare_move_persists_legacy_selected_storage(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = SpecChangeRequest(
+        vmid=VMID,
+        resource_vmid=VMID,
+        user_id=USER_ID,
+        change_type=SpecChangeType.gpu,
+        reason="legacy GPU move",
+        status=SpecChangeRequestStatus.approved,
+        target_node="pve-b",
+        created_at=datetime.now(UTC),
+    )
+    world.session.add(request)
+    world.session.commit()
+    run = gpu_change_runner._Run(
+        session=world.session,
+        vmid=VMID,
+        node="pve-a",
+        user_id=USER_ID,
+        request_id=request.id,
+    )
+    monkeypatch.setattr(
+        gpu_move_check,
+        "_ensure_target_storage_capacity",
+        lambda *_args, **_kwargs: None,
+    )
+
+    _footprint, storage = gpu_change_runner._prepare_move(run, "pve-b")
+    gpu_change_runner._release_connection(run, "pve-b")
+
+    assert storage == "local-lvm"
+    world.session.expire_all()
+    stored = world.session.get(SpecChangeRequest, request.id)
+    assert stored is not None
+    assert stored.target_storage == "local-lvm"
 
 
 def test_move_shared_disks_omits_local_disk_flags(world: World) -> None:

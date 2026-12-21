@@ -86,6 +86,8 @@ class PendingMachine:
     gpu_reservations: dict[tuple[Any, ...], int] = field(
         default_factory=dict, compare=False
     )
+    #: GPU 搬移實際選定的目標 storage；有值時必須扣這個 pool，不能重選。
+    target_storage: str | None = None
 
 
 def lock_allocation(session: Session) -> None:
@@ -416,6 +418,9 @@ def approved_gpu_change_machines(
                     else sum(change.slots.values())
                 ),
                 gpu_reservations=dict(change.reservations),
+                target_storage=(
+                    getattr(change, "target_storage", None) if moving else None
+                ),
             )
         )
     return pending
@@ -523,12 +528,17 @@ def place_on_storage(
     template_node: str | None,
     disk_overcommit_ratio: float,
     tuning: PlacementTuning,
+    storage: str | None = None,
 ) -> bool:
     """照 placement 的規則在節點上挑一個儲存區並扣掉空間；放不下回 False。"""
     pools = pools_by_node.get(node, [])
     if template_node is not None and node != template_node:
         # 範本 clone 到其他節點只能放共享儲存
         pools = [pool for pool in pools if pool.is_shared]
+    if storage is not None:
+        # 已核准的 GPU move 必須扣原本選定的 pool；找不到就失敗，
+        # 不落回 best-storage 選擇。
+        pools = [pool for pool in pools if pool.storage == storage]
     selection = placement_storage.select_best_storage_for_request(
         storage_pools=pools,
         resource_type=resource_type,  # type: ignore[arg-type]
@@ -591,12 +601,14 @@ def preplace_storage(
 ) -> None:
     """先把待建機器的磁碟放進儲存區，後面試放的才看得到剩下多少。
 
-    別人放不下是別人的問題，這裡只是先把它的份占掉，所以結果不回報。
+    別人放不下是別人的問題，這裡只是先把它的份占掉，所以結果不回報；
+    不過帶 ``target_storage`` 的 GPU move 若指定的 pool 放不下，會直接拋錯，
+    避免把 reservation 靜默略過。
     """
     for machine in machines:
         if machine.disk_gb <= 0:
             continue
-        place_on_storage(
+        placed = place_on_storage(
             pools_by_node,
             node=machine.node,
             disk_gb=machine.disk_gb,
@@ -604,7 +616,15 @@ def preplace_storage(
             template_node=machine.template_node,
             disk_overcommit_ratio=disk_overcommit_ratio,
             tuning=tuning,
+            storage=machine.target_storage,
         )
+        if machine.target_storage is not None and not placed:
+            # 已核准的 storage reservation 必須 fail closed；不能因為 pool
+            # 缺席或已滿就略過扣量，讓後續 move 看到虛假的剩餘空間。
+            raise ValueError(
+                f"Reserved storage pool {machine.target_storage} on {machine.node} "
+                f"cannot fit {machine.disk_gb} GB"
+            )
 
 
 __all__ = [

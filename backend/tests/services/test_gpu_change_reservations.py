@@ -214,9 +214,45 @@ def test_build_gpu_hostpci_rejects_when_reservation_takes_last_slot(
     assert provisioning_service._build_gpu_hostpci("gpu0", None) == "mapping=gpu0"
 
 
+@pytest.mark.real_gpu_reservations
 def test_node_scoped_provisioning_does_not_use_cross_cluster_mapping(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, session: Session
 ) -> None:
+    resources = {
+        150: {"vmid": 150, "node": "a1", "type": "qemu"},
+        151: {"vmid": 151, "node": "b1", "type": "qemu"},
+    }
+    for vmid in resources:
+        request = SpecChangeRequest(
+            vmid=vmid,
+            resource_vmid=vmid,
+            user_id=uuid.uuid4(),
+            change_type=SpecChangeType.gpu,
+            reason=REASON,
+            status=SpecChangeRequestStatus.approved,
+            created_at=START - timedelta(days=1),
+        )
+        request.gpus = [
+            SpecChangeRequestGpu(
+                request_id=request.id,
+                side=SpecChangeGpuSide.requested.value,
+                position=0,
+                mapping_id="gpu0",
+                mdev_profile=None,
+            )
+        ]
+        session.add(request)
+    session.commit()
+    monkeypatch.setattr(
+        gas,
+        "proxmox_service",
+        SimpleNamespace(list_all_resources_by_vmid=lambda: resources),
+    )
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    monkeypatch.setattr(gas, "engine", session.get_bind())
+    monkeypatch.setattr(
+        gas, "get_connection_id_for_node", lambda node: {"a1": 1, "b1": 2}[node]
+    )
     detail = SimpleNamespace(
         available_count=2,
         used_count=0,
@@ -225,7 +261,6 @@ def test_node_scoped_provisioning_does_not_use_cross_cluster_mapping(
         has_mdev=False,
     )
     mapping_calls: list[str | None] = []
-    reservation_calls: list[dict] = []
 
     def get_gpu_mapping(mapping_id: str, *, node: str | None = None):
         assert mapping_id == "gpu0"
@@ -246,20 +281,13 @@ def test_node_scoped_provisioning_does_not_use_cross_cluster_mapping(
         provisioning_service, "get_connection_id_for_node", lambda _node: 1
     )
 
-    def reserved_total(mapping_id: str, **kwargs):
-        reservation_calls.append({"mapping_id": mapping_id, **kwargs})
-        return 0
-
-    monkeypatch.setattr(gas, "reserved_total", reserved_total)
-
+    assert gas.reserved_total("gpu0", node="a1", connection_id=1) == 1
+    assert gas.reserved_total("gpu0", node="b1", connection_id=2) == 1
     assert (
-        provisioning_service._build_gpu_hostpci("gpu0", None, node="pve-a")
+        provisioning_service._build_gpu_hostpci("gpu0", None, node="a1")
         == "mapping=gpu0"
     )
-    assert mapping_calls == ["pve-a"]
-    assert reservation_calls == [
-        {"mapping_id": "gpu0", "node": "pve-a", "connection_id": 1}
-    ]
+    assert mapping_calls == ["a1"]
 
 
 def test_template_gpu_fallback_uses_template_node_mapping(
@@ -293,6 +321,69 @@ def test_gpu_reservation_lookup_is_stubbed_without_marker() -> None:
     """沒標 real_gpu_reservations 的測試不會因為建機檢查而連應用程式資料庫。"""
     assert gas.reserved_total is not _REAL_RESERVED_TOTAL
     assert gas.reserved_total("gpu0") == 0
+
+
+def test_two_cluster_reservations_are_not_deducted_from_each_other(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> None:
+    resources = {
+        150: {"vmid": 150, "node": "a1", "type": "qemu"},
+        151: {"vmid": 151, "node": "b1", "type": "qemu"},
+    }
+    for vmid in resources:
+        request = SpecChangeRequest(
+            vmid=vmid,
+            resource_vmid=vmid,
+            user_id=uuid.uuid4(),
+            change_type=SpecChangeType.gpu,
+            reason=REASON,
+            status=SpecChangeRequestStatus.approved,
+            created_at=START - timedelta(days=1),
+        )
+        request.gpus = [
+            SpecChangeRequestGpu(
+                request_id=request.id,
+                side=SpecChangeGpuSide.requested.value,
+                position=0,
+                mapping_id="gpu0",
+                mdev_profile=None,
+            )
+        ]
+        session.add(request)
+    session.commit()
+    monkeypatch.setattr(
+        gas,
+        "proxmox_service",
+        SimpleNamespace(list_all_resources_by_vmid=lambda: resources),
+    )
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    monkeypatch.setattr(
+        gas, "get_connection_id_for_node", lambda node: {"a1": 1, "b1": 2}[node]
+    )
+
+    reserved = gas.reserved_slots(session)
+    assert reserved[(1, "a1", "gpu0", None)] == 1
+    assert reserved[(2, "b1", "gpu0", None)] == 1
+
+    options = [
+        GPUSummary(
+            mapping_id="gpu0",
+            node=node,
+            device_count=2,
+            capacity_count=2,
+            used_count=0,
+            available_count=2,
+        )
+        for node in ("a1", "b1")
+    ]
+    adjusted = gas.apply_change_reservations(session, options)
+
+    # Each cluster loses only its own approved reservation.  In particular,
+    # B's gpu0 reservation must not take A's last available slot.
+    assert [(item.node, item.available_count, item.used_count) for item in adjusted] == [
+        ("a1", 1, 1),
+        ("b1", 1, 1),
+    ]
 
 
 # ------------------------------------------------------- GPU options lists

@@ -513,6 +513,25 @@ def test_review_approve_refreshes_current_and_target_node(env: Env) -> None:
     assert "GPU: [gpu9, gpu2] -> [gpu0]" in approved[0]
 
 
+def test_review_approve_persists_selected_target_storage(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def move_with_storage(*_args: Any, target_node: str, storage_sink=None, **_kwargs: Any):
+        if storage_sink is not None:
+            storage_sink[target_node] = "local-lvm"
+        return []
+
+    monkeypatch.setattr(gpu_move_check, "move_blockers", move_with_storage)
+    env.world.gpus.free = {"gpu0": {"pve-b": 1}}
+    created = _create(env, "gpu0")
+
+    _approve(env, created.id)
+
+    stored = reload(env.session, created.id)
+    assert stored.target_node == "pve-b"
+    assert stored.target_storage == "local-lvm"
+
+
 def test_review_approve_excludes_its_own_reservation(env: Env) -> None:
     created = _create(env, "gpu0")
     env.world.gpus.excluded.clear()

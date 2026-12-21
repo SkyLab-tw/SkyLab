@@ -362,12 +362,15 @@ def test_create_vgpu_profile_checks(
 ) -> None:
     from app.services.proxmox import gpu_service
 
-    def unavailable(_mapping: str) -> Any:
+    def unavailable(_mapping: str, node: str | None = None) -> Any:
         raise RuntimeError("pve down")
 
     monkeypatch.setattr(gpu_service, "get_gpu_mapping", unavailable)
-    # 查不到 GPU 時不擋，繼續到模式驗證（quick_template 已停用）
-    with pytest.raises(BadRequestError):
+    monkeypatch.setattr(
+        svc.proxmox_service, "find_vm_template", lambda _vmid: {"node": "pve-a"}
+    )
+    # lookup 錯誤必須往上拋，不能當成沒有規格而放行
+    with pytest.raises(RuntimeError, match="pve down"):
         _create(
             _create_in(
                 gpu_mapping_id="gpu-a", gpu_mdev_profile="nv-1", mode="quick_template"
@@ -377,11 +380,83 @@ def test_create_vgpu_profile_checks(
     monkeypatch.setattr(
         gpu_service,
         "get_gpu_mapping",
-        lambda _m: SimpleNamespace(profiles=[SimpleNamespace(mdev_type="nv-2")]),
+        lambda _m, node=None: SimpleNamespace(
+            profiles=[SimpleNamespace(mdev_type="nv-2")]
+        ),
+    )
+    template = SimpleNamespace(
+        resource_type="qemu",
+        status=VMTemplateStatus.ready,
+        visibility=VMTemplateVisibility.global_,
+        default_disk=None,
+        requires_gpu=False,
+        node="pve-a",
+    )
+    monkeypatch.setattr(
+        svc.vm_template_repo, "get_template_by_pve_vmid", lambda **_k: template
+    )
+    monkeypatch.setattr(
+        svc.vm_template_repo, "is_template_visible_to_user", lambda **_k: True
     )
     with pytest.raises(BadRequestError) as exc_info:
         _create(_create_in(gpu_mapping_id="gpu-a", gpu_mdev_profile="nv-1"))
     assert "nv-1" in str(exc_info.value.message)
+
+
+def test_create_vgpu_profile_uses_source_template_node(
+    monkeypatch: pytest.MonkeyPatch, create_env: None
+) -> None:
+    from app.services.proxmox import gpu_service
+
+    template = SimpleNamespace(
+        resource_type="qemu",
+        status=VMTemplateStatus.ready,
+        visibility=VMTemplateVisibility.global_,
+        default_disk=None,
+        requires_gpu=False,
+        node="pve-b",
+    )
+    monkeypatch.setattr(
+        svc.vm_template_repo, "get_template_by_pve_vmid", lambda **_k: template
+    )
+    monkeypatch.setattr(
+        svc.vm_template_repo, "is_template_visible_to_user", lambda **_k: True
+    )
+    monkeypatch.setattr(
+        svc.vm_request_availability_service,
+        "validate_request_window",
+        lambda **_k: None,
+    )
+    mapping_calls: list[str | None] = []
+
+    def get_gpu_mapping(mapping_id: str, *, node: str | None = None):
+        assert mapping_id == "gpu-a"
+        mapping_calls.append(node)
+        if node is None:
+            raise AssertionError("node-blind vGPU validation")
+        return SimpleNamespace(
+            profiles=[SimpleNamespace(mdev_type="nv-2")]
+        )
+
+    monkeypatch.setattr(gpu_service, "get_gpu_mapping", get_gpu_mapping)
+    monkeypatch.setattr(
+        svc,
+        "_seal_request_password",
+        lambda *_a, **_k: SimpleNamespace(encrypted=None, crypt_hash=None),
+    )
+
+    class Stop(Exception):
+        pass
+
+    def stop(**_k: Any) -> None:
+        raise Stop
+
+    monkeypatch.setattr(svc.vm_request_repo, "create_vm_request", stop)
+
+    with pytest.raises(Stop):
+        _create(_create_in(gpu_mapping_id="gpu-a", gpu_mdev_profile="nv-2"))
+
+    assert mapping_calls == ["pve-b"]
 
 
 def test_create_immediate_window_checks(

@@ -55,6 +55,7 @@ def move_blockers(
     source_node: str,
     target_node: str,
     exclude_request_id: uuid.UUID | None = None,
+    storage_sink: dict[str, str | None] | None = None,
 ) -> list[str]:
     """把機器從 ``source_node`` 整台搬到 ``target_node`` 會被擋下的原因（在地化）。
 
@@ -66,7 +67,6 @@ def move_blockers(
     整次挑節點。本機磁碟要放到不同名稱的儲存（分在多個本機儲存時一定有）、而這台
     有備份時也擋下：備份記的是原本的儲存名稱，搬過去之後還原不了。
     """
-    pending_capacity.lock_allocation(session)
     reasons: list[str] = []
     backups = _BackupLookup(session, vmid=vmid, node=source_node)
     config = proxmox_service.get_config(source_node, vmid, "qemu")
@@ -100,6 +100,8 @@ def move_blockers(
             storage=storage,
             exclude_request_id=exclude_request_id,
         )
+        if storage_sink is not None:
+            storage_sink[target_node] = storage
     except BadRequestError:
         reasons.append(t("gpu_change.move_blocked_storage", node=target_node))
     except Exception as exc:
@@ -256,8 +258,9 @@ def _ensure_target_storage_capacity(
     ``pick_target_storage`` 只看目前的 PVE 容量；這裡再把其他已核准、還沒
     建出來／套用的機器先放進同一個 ledger。自己的申請單排除，避免把自己的
     預留當成另一台機器。沒有受管 storage 紀錄時回 ``None``，保留既有 PVE
-    檢查行為，不把未知容量當成已確認不足。呼叫端（``move_blockers`` 與
-    runner 的 ``_prepare_move``）已持有 allocation transaction lock。
+    檢查行為，不把未知容量當成已確認不足。approval／apply 與 runner 的
+    ``_prepare_move`` 會持有 allocation transaction lock；read-only preview
+    不持有鎖，只做容量試算。
     """
     if storage is None:
         return

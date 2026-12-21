@@ -57,15 +57,18 @@ class FakeProxmox:
         resources: dict[int, dict] | None = None,
         configs: dict[tuple[str, int], Any] | None = None,
         specs: dict[tuple[str, int], dict] | None = None,
+        current_configs: dict[tuple[str, int], Any] | None = None,
         mappings: dict[str, dict] | None = None,
         lookup_errors: dict[int, Exception] | None = None,
     ) -> None:
         self.resources = resources or {}
         self.lookup_errors = lookup_errors or {}
         self.configs = configs or {}
+        self.current_configs = current_configs or {}
         self.specs = specs or {}
         self.mappings = mappings or {}
         self.calls: list[tuple[Any, ...]] = []
+        self.config_current_calls: list[bool] = []
 
     def list_all_resources_by_vmid(self) -> dict[int, dict]:
         self.calls.append(("list_all_resources_by_vmid",))
@@ -83,7 +86,12 @@ class FakeProxmox:
         self, node: str, vmid: int, resource_type: str, *, current: bool = False
     ) -> dict:
         self.calls.append(("get_config", node, vmid, resource_type))
-        config = self.configs[(node, vmid)]
+        self.config_current_calls.append(current)
+        config = (
+            self.current_configs.get((node, vmid), self.configs[(node, vmid)])
+            if current
+            else self.configs[(node, vmid)]
+        )
         if isinstance(config, Exception):
             raise config
         return dict(config)
@@ -1606,6 +1614,28 @@ def test_machine_footprint_counts_all_sockets(
     footprint = gas.machine_footprint("pve-a", 150, session=session)
 
     assert footprint.cores == 8
+
+
+def test_machine_footprint_uses_effective_cpu_topology(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> None:
+    fake = _install(
+        monkeypatch,
+        FakeProxmox(
+            configs={
+                ("pve-a", 150): {"cores": 4, "sockets": 1, "memory": 8192}
+            },
+            current_configs={
+                ("pve-a", 150): {"cores": 4, "sockets": 2, "memory": 8192}
+            },
+            specs={("pve-a", 150): {"cpu": 4, "memory": 8192, "disk": 32}},
+        ),
+    )
+
+    footprint = gas.machine_footprint("pve-a", 150, session=session)
+
+    assert footprint.cores == 8
+    assert fake.config_current_calls == [True]
 
 
 def test_machine_footprint_all_shared_has_no_local_storages(

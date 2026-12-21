@@ -236,7 +236,7 @@ def stubs(eng: Engine, monkeypatch: pytest.MonkeyPatch) -> dict[str, list]:
     monkeypatch.setattr(
         provisioning_service,
         "_build_gpu_hostpci",
-        lambda mapping, profile: f"mapping={mapping},mdev={profile}",
+        lambda mapping, profile, node=None: f"mapping={mapping},mdev={profile}",
     )
     monkeypatch.setattr(
         provisioning_service,
@@ -408,7 +408,7 @@ def test_run_clone_task_qemu_windows_plaintext_not_started(
     monkeypatch.setattr(
         provisioning_service,
         "_build_gpu_hostpci",
-        lambda mapping, profile: gpu_without_profile.append(profile) or "m",
+        lambda mapping, profile, node=None: gpu_without_profile.append(profile) or "m",
     )
     monkeypatch.setattr(cs, "_scrub_task_password", lambda task_id: None)
 

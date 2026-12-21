@@ -700,6 +700,7 @@ def _create_gpu_request(
         change_type=SpecChangeType.gpu,
         reason=request_in.reason,
         target_node=validated.target_node,
+        target_storage=getattr(validated, "target_storage", None),
         current_gpus=_gpu_row_list(validated.current),
         requested_gpus=_gpu_row_list(validated.requested),
         commit=False,
@@ -1093,6 +1094,12 @@ def _store_gpu_validation(
         target_node=validated.target_node,
         commit=False,
     )
+    spec_request_repo.set_spec_change_target_storage(
+        session=session,
+        request_id=request_id,
+        target_storage=getattr(validated, "target_storage", None),
+        commit=False,
+    )
 
 
 def _review_gpu_approval(session: Session, db_request: Any) -> tuple[str | None, str]:
@@ -1431,6 +1438,7 @@ def _snapshot(db_request: Any) -> SimpleNamespace:
         requested_memory=db_request.requested_memory,
         requested_disk=db_request.requested_disk,
         target_node=getattr(db_request, "target_node", None),
+        target_storage=getattr(db_request, "target_storage", None),
         requested_gpus=_requested_gpu_specs(db_request) if is_gpu else [],
     )
 
@@ -1849,14 +1857,17 @@ def _run_gpu_apply(
             _ensure_stopped(node, vmid, resource_type)
             stopped_by_us = True
         _assert_apply_lease(vmid)
-        result = gpu_change_runner.apply_gpu_change(
-            node=node,
-            vmid=vmid,
-            requested=list(request.requested_gpus),
-            target_node=request.target_node,
-            user_id=user_id,
-            request_id=request_id,
-        )
+        runner_options: dict[str, Any] = {
+            "node": node,
+            "vmid": vmid,
+            "requested": list(request.requested_gpus),
+            "target_node": request.target_node,
+            "user_id": user_id,
+            "request_id": request_id,
+        }
+        if getattr(request, "target_storage", None) is not None:
+            runner_options["target_storage"] = request.target_storage
+        result = gpu_change_runner.apply_gpu_change(**runner_options)
     except Exception as exc:
         if isinstance(exc, GpuApplyError):
             error, where = str(exc), exc.node
@@ -2255,6 +2266,7 @@ def set_gpus_direct(
             change_type=SpecChangeType.gpu,
             reason=DIRECT_GPU_REASON,
             target_node=validated.target_node,
+            target_storage=getattr(validated, "target_storage", None),
             direct=True,
             status=SpecChangeRequestStatus.approved,
             reviewer_id=admin.id,

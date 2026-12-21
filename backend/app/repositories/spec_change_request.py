@@ -61,6 +61,7 @@ def create_spec_change_request(
     requested_expiry_date: date | None = None,
     requested_no_expiry: bool = False,
     target_node: str | None = None,
+    target_storage: str | None = None,
     direct: bool = False,
     status: SpecChangeRequestStatus = SpecChangeRequestStatus.pending,
     reviewer_id: uuid.UUID | None = None,
@@ -87,6 +88,7 @@ def create_spec_change_request(
         requested_expiry_date=requested_expiry_date,
         requested_no_expiry=requested_no_expiry,
         target_node=target_node,
+        target_storage=target_storage,
         direct=direct,
         status=status,
         reviewer_id=reviewer_id,
@@ -414,6 +416,26 @@ def set_spec_change_target_node(
     if not db_request:
         raise ValueError(f"Spec change request {request_id} not found")
     db_request.target_node = target_node
+    session.add(db_request)
+    if commit:
+        session.commit()
+    else:
+        session.flush()
+
+
+def set_spec_change_target_storage(
+    *,
+    session: Session,
+    request_id: uuid.UUID,
+    target_storage: str | None,
+    commit: bool = True,
+) -> None:
+    db_request = get_spec_change_request_by_id(
+        session=session, request_id=request_id, for_update=True
+    )
+    if not db_request:
+        raise ValueError(f"Spec change request {request_id} not found")
+    db_request.target_storage = target_storage
     session.add(db_request)
     if commit:
         session.commit()

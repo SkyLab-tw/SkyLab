@@ -166,7 +166,7 @@ def _prepare_clone(
             _gpu_mapping_nodes,
         )
 
-        gpu_nodes = _gpu_mapping_nodes(data.gpu_mapping_id)
+        gpu_nodes = _gpu_mapping_nodes(data.gpu_mapping_id, node=template.node)
         if template.node not in gpu_nodes:
             raise BadRequestError(
                 t("clone.gpuNodeMismatch", node=template.node)
