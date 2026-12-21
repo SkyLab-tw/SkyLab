@@ -12,6 +12,7 @@ from app.domain.placement.models import PlacementTuning, WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity, PlacementRequest
 from app.models import VMProvisioningStatus, VMRequest, VMRequestStatus
 from app.services.vm import placement_service, placement_support
+from app.services.vm.pending_capacity import CapacityError, PendingMachine
 
 GIB = 1024**3
 START = datetime(2026, 10, 1, 8, 0, tzinfo=UTC)
@@ -188,6 +189,35 @@ def test_select_reserved_target_node_with_no_feasible_node(env) -> None:
 # ---------------------------------------------------------------------------
 # 無期限（沒有結束時間）的申請
 # ---------------------------------------------------------------------------
+
+
+def test_overfull_reservation_is_structured_capacity_error(env) -> None:
+    env.managed = True
+    env.pools = {
+        "pve1": [_pool("local-lvm", total_gb=100, avail_gb=40)],
+    }
+    machine = PendingMachine(
+        "pve1", 0, 0, 60, "vm", target_storage="local-lvm"
+    )
+
+    with pytest.raises(CapacityError):
+        placement_service._storage_pool_state_with_machines(
+            session=None, node_names=["pve1"], machines=[machine]
+        )
+
+
+def test_gpu_move_without_selected_pool_is_structured_error_even_with_zero_disk(
+    env,
+) -> None:
+    env.managed = True
+    machine = PendingMachine(
+        "pve1", 0, 0, 0, "vm", target_storage=None, gpu_move=True
+    )
+
+    with pytest.raises(CapacityError):
+        placement_service._storage_pool_state_with_machines(
+            session=None, node_names=["pve1"], machines=[machine]
+        )
 
 
 def test_open_ended_request_window_runs_from_its_start() -> None:

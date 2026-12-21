@@ -40,6 +40,7 @@ from app.domain import class_schedule
 from app.domain.placement import storage as placement_storage
 from app.domain.placement.models import PlacementTuning, WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity
+from app.exceptions import BadRequestError
 from app.infrastructure.proxmox import get_connection_id_for_node
 from app.models import (
     BatchProvisionJob,
@@ -68,6 +69,10 @@ GIB = 1024**3
 _ALLOCATION_LOCK_KEY = 0x5C1A_B0C0_0001
 
 
+class CapacityError(BadRequestError, ValueError):
+    """容量預留失敗；同時相容既有 ValueError 與 structured HTTP 錯誤處理。"""
+
+
 @dataclass(frozen=True)
 class PendingMachine:
     """一台已經定好落點、還沒建出來的機器。"""
@@ -88,6 +93,21 @@ class PendingMachine:
     )
     #: GPU 搬移實際選定的目標 storage；非空值時必須扣這個 pool，空字串代表共用磁碟不扣 pool。
     target_storage: str | None = None
+    #: 是否為整台機器搬移的 GPU 調整；這類預留不能落回 best-storage。
+    gpu_move: bool = field(default=False, compare=False)
+
+
+def machine_needs_storage(machine: PendingMachine) -> bool:
+    """Whether this pending machine must consume a storage pool.
+
+    Ordinary legacy aggregate reservations use ``disk_gb == 0`` to mean
+    "no per-machine disk".  A GPU move is different: even a zero/unknown
+    disk footprint still needs a selected pool (or an explicit shared-disk
+    sentinel), so it must not disappear from the ledger.
+    """
+    return machine.disk_gb > 0 or (
+        machine.gpu_move and machine.target_storage != ""
+    )
 
 
 def lock_allocation(session: Session) -> None:
@@ -421,6 +441,7 @@ def approved_gpu_change_machines(
                 target_storage=(
                     getattr(change, "target_storage", None) if moving else None
                 ),
+                gpu_move=moving,
             )
         )
     return pending
@@ -529,8 +550,13 @@ def place_on_storage(
     disk_overcommit_ratio: float,
     tuning: PlacementTuning,
     storage: str | None = None,
+    require_selected_storage: bool = False,
 ) -> bool:
     """照 placement 的規則在節點上挑一個儲存區並扣掉空間；放不下回 False。"""
+    if require_selected_storage and storage is None:
+        raise CapacityError(
+            f"GPU move on {node} has no selected target storage; approval backfill is required"
+        )
     pools = pools_by_node.get(node, [])
     if template_node is not None and node != template_node:
         # 範本 clone 到其他節點只能放共享儲存
@@ -570,7 +596,7 @@ def storage_room_gb(
     沒有受管儲存紀錄、或這個儲存區沒有納管時回 None（無從判斷，交給呼叫端
     放行，與 placement「沒有受管儲存池時不判斷磁碟」一致）。
     """
-    with_disk = [machine for machine in machines if machine.disk_gb > 0]
+    with_disk = [machine for machine in machines if machine_needs_storage(machine)]
     pools_by_node, has_managed_storage = placement_support.build_storage_pool_state(
         session=session,
         node_names=sorted({node} | {machine.node for machine in with_disk}),
@@ -609,28 +635,31 @@ def preplace_storage(
         if machine.target_storage == "":
             # 已確認全部磁碟都在共用 storage，搬移不複製它們，不扣任何 pool。
             continue
-        if machine.disk_gb <= 0:
+        if not machine_needs_storage(machine):
             continue
+        disk_gb = max(machine.disk_gb, 1) if machine.gpu_move else machine.disk_gb
         placed = place_on_storage(
             pools_by_node,
             node=machine.node,
-            disk_gb=machine.disk_gb,
+            disk_gb=disk_gb,
             resource_type=machine.resource_type,
             template_node=machine.template_node,
             disk_overcommit_ratio=disk_overcommit_ratio,
             tuning=tuning,
             storage=machine.target_storage,
+            require_selected_storage=machine.gpu_move,
         )
         if machine.target_storage is not None and not placed:
             # 已核准的 storage reservation 必須 fail closed；不能因為 pool
             # 缺席或已滿就略過扣量，讓後續 move 看到虛假的剩餘空間。
-            raise ValueError(
+            raise CapacityError(
                 f"Reserved storage pool {machine.target_storage} on {machine.node} "
-                f"cannot fit {machine.disk_gb} GB"
+                f"cannot fit {disk_gb} GB"
             )
 
 
 __all__ = [
+    "CapacityError",
     "PendingMachine",
     "approved_gpu_change_machines",
     "approved_spec_change_machines",
@@ -638,6 +667,7 @@ __all__ = [
     "class_end_at",
     "class_reservation_machines",
     "lock_allocation",
+    "machine_needs_storage",
     "place_on_storage",
     "preplace_storage",
     "request_external_load",

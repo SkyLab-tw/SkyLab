@@ -9,6 +9,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,6 +23,7 @@ from app.exceptions import BadRequestError, ConflictError, NotFoundError, Proxmo
 from app.models import (
     AuditAction,
     AuditLog,
+    ProxmoxStorage,
     Resource,
     SpecChangeRequest,
     SpecChangeRequestStatus,
@@ -48,6 +50,7 @@ from tests.utils.gpu_change_fakes import VMID, FakeGpus, World, memory_session
 
 # 模組載入時拿到的是真的函式（個別測試會換成替身）
 _REAL_LIST_VM_GPUS = gas.list_vm_gpus
+_REAL_PICK_TARGET_STORAGE = gpu_move_check.pick_target_storage
 
 USER_ID = uuid.uuid4()
 WINDOW = (
@@ -191,6 +194,7 @@ def world(monkeypatch: pytest.MonkeyPatch, session: Session) -> World:
     engine = session.get_bind()
     monkeypatch.setattr(gpu_change_runner, "_open_session", lambda: Session(engine))
     monkeypatch.setattr(gpu_change_runner, "proxmox_service", pve)
+    monkeypatch.setattr(gpu_move_check, "proxmox_service", pve)
     # 結果的 gpus 由真的 list_vm_gpus 讀替身的設定
     monkeypatch.setattr(gas, "proxmox_service", pve)
     monkeypatch.setattr(gas, "free_slots_by_node", gpus.free_slots_by_node)
@@ -207,12 +211,16 @@ def world(monkeypatch: pytest.MonkeyPatch, session: Session) -> World:
     monkeypatch.setattr(gas, "machine_footprint", machine_footprint)
 
     def pick_target_storage(
-        session: Session, *, footprint: MachineFootprint, target_node: str
+        session: Session,
+        *,
+        footprint: MachineFootprint,
+        target_node: str,
+        required_storage: str | None = None,
     ) -> str | None:
         w.storage_calls.append((footprint, target_node))
         if w.storage_error is not None:
             raise w.storage_error
-        storage: str | None = w.storage
+        storage: str | None = required_storage or w.storage
         return storage
 
     monkeypatch.setattr(gpu_move_check, "pick_target_storage", pick_target_storage)
@@ -238,6 +246,7 @@ def _apply(
     node: str = "pve-a",
     target_node: str | None = None,
     request_id: uuid.UUID | None = None,
+    target_storage: str | None = "local-lvm",
 ) -> gpu_change_runner.GpuApplyResult:
     return gpu_change_runner.apply_gpu_change(
         node=node,
@@ -246,6 +255,7 @@ def _apply(
         target_node=target_node,
         user_id=USER_ID,
         request_id=request_id,
+        target_storage=target_storage,
     )
 
 
@@ -472,6 +482,124 @@ def test_move_detaches_all_migrates_then_attaches(
     ]
 
 
+def test_runner_recheck_rejects_second_move_with_legacy_null_storage(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = SpecChangeRequest(
+        vmid=151,
+        resource_vmid=151,
+        user_id=USER_ID,
+        change_type=SpecChangeType.gpu,
+        reason="first legacy GPU move",
+        status=SpecChangeRequestStatus.approved,
+        target_node="pve-b",
+        target_storage=None,
+        created_at=datetime.now(UTC),
+    )
+    second = SpecChangeRequest(
+        vmid=VMID,
+        resource_vmid=VMID,
+        user_id=USER_ID,
+        change_type=SpecChangeType.gpu,
+        reason="second GPU move",
+        status=SpecChangeRequestStatus.approved,
+        target_node="pve-b",
+        target_storage="local-lvm",
+        created_at=datetime.now(UTC),
+    )
+    world.session.add_all([first, second])
+    world.session.add_all(
+        [
+            ProxmoxStorage(
+                node_name="pve-b",
+                storage="local-lvm",
+                total_gb=100,
+                avail_gb=100,
+                can_vm=True,
+                speed_tier="hdd",
+            ),
+            ProxmoxStorage(
+                node_name="pve-b",
+                storage="local-zfs",
+                total_gb=500,
+                avail_gb=500,
+                can_vm=True,
+                speed_tier="ssd",
+            ),
+        ]
+    )
+    world.session.commit()
+    world.footprint = MachineFootprint(
+        cores=2,
+        memory_mb=4096,
+        local_disk_gb=60,
+        local_storages=frozenset({"local-lvm"}),
+    )
+    resources = {
+        vmid: {
+            "vmid": vmid,
+            "node": "pve-a",
+            "type": "qemu",
+            "maxcpu": 4,
+            "maxmem": 8 * 1024**3,
+            "maxdisk": 60 * 1024**3,
+        }
+        for vmid in (150, 151)
+    }
+    monkeypatch.setattr(
+        gas,
+        "proxmox_service",
+        SimpleNamespace(list_all_resources_by_vmid=lambda: resources),
+    )
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    monkeypatch.setattr(placement_support, "load_cluster_state", lambda: ([], []))
+    monkeypatch.setattr(gpu_move_check, "proxmox_service", world.pve)
+    monkeypatch.setattr(gpu_move_check, "pick_target_storage", _REAL_PICK_TARGET_STORAGE)
+    monkeypatch.setattr(
+        world.pve,
+        "resolve_target_storage",
+        lambda _node, storage, *, required_content: storage,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        gas, "get_gpu_free_slots_by_node", lambda _reservations=None: {"pve-b": 1}
+    )
+    run = gpu_change_runner._Run(
+        session=world.session,
+        vmid=VMID,
+        node="pve-a",
+        user_id=USER_ID,
+        request_id=second.id,
+        target_storage="local-lvm",
+    )
+
+    with pytest.raises(GpuApplyError) as exc_info:
+        gpu_change_runner._prepare_move(run, "pve-b")
+
+    assert isinstance(exc_info.value.__cause__, BadRequestError)
+    assert exc_info.value.__cause__.message == t(
+        "gpu_change.move_blocked_storage", node="pve-b"
+    )
+    world.session.expire_all()
+    stored_first = world.session.get(SpecChangeRequest, first.id)
+    assert stored_first is not None
+    assert stored_first.target_storage == "local-lvm"
+
+
+def test_prepare_move_fails_closed_without_selected_storage(world: World) -> None:
+    run = gpu_change_runner._Run(
+        session=world.session,
+        vmid=VMID,
+        node="pve-a",
+        user_id=USER_ID,
+        request_id=None,
+        target_storage=None,
+    )
+
+    with pytest.raises(GpuApplyError):
+        gpu_change_runner._prepare_move(run, "pve-b")
+
+
 def test_prepare_move_reuses_selected_storage_and_releases_lock(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -490,10 +618,11 @@ def test_prepare_move_reuses_selected_storage_and_releases_lock(
         lambda _session: events.append("lock"),
     )
 
-    def unexpected_pick(*_args: Any, **_kwargs: Any) -> None:
-        raise AssertionError("the selected storage must not be reselected")
+    def recording_pick(*_args: Any, required_storage: str | None = None, **_kwargs: Any) -> str:
+        events.append(("pick", required_storage))
+        return "local-lvm"
 
-    monkeypatch.setattr(gpu_move_check, "pick_target_storage", unexpected_pick)
+    monkeypatch.setattr(gpu_move_check, "pick_target_storage", recording_pick)
     monkeypatch.setattr(
         gpu_move_check,
         "_ensure_target_storage_capacity",
@@ -510,7 +639,12 @@ def test_prepare_move_reuses_selected_storage_and_releases_lock(
     gpu_change_runner._release_connection(run, "pve-b")
 
     assert storage == "local-lvm"
-    assert events == ["lock", ("ensure", "local-lvm"), "commit"]
+    assert events == [
+        "lock",
+        ("pick", "local-lvm"),
+        ("ensure", "local-lvm"),
+        "commit",
+    ]
 
 
 def test_prepare_move_persists_legacy_selected_storage(
@@ -549,6 +683,37 @@ def test_prepare_move_persists_legacy_selected_storage(
     stored = world.session.get(SpecChangeRequest, request.id)
     assert stored is not None
     assert stored.target_storage == "local-lvm"
+
+
+def test_prepare_move_selects_pool_when_shared_sentinel_becomes_local(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = gpu_change_runner._Run(
+        session=world.session,
+        vmid=VMID,
+        node="pve-a",
+        user_id=USER_ID,
+        request_id=None,
+        target_storage="",
+    )
+    world.footprint = MachineFootprint(
+        cores=2,
+        memory_mb=4096,
+        local_disk_gb=60,
+        local_storages=frozenset({"local-lvm"}),
+    )
+    world.storage = "local-lvm"
+    checked: list[str | None] = []
+    monkeypatch.setattr(
+        gpu_move_check,
+        "_ensure_target_storage_capacity",
+        lambda _session, **kwargs: checked.append(kwargs["storage"]),
+    )
+
+    _footprint, storage = gpu_change_runner._prepare_move(run, "pve-b")
+
+    assert storage == "local-lvm"
+    assert checked == ["local-lvm"]
 
 
 def test_prepare_move_persists_legacy_shared_move_as_no_pool(
@@ -601,7 +766,7 @@ def test_move_shared_disks_omits_local_disk_flags(world: World) -> None:
     )
     world.storage = None
 
-    _apply([GpuSpec("gpu1")], target_node="pve-b")
+    _apply([GpuSpec("gpu1")], target_node="pve-b", target_storage="")
 
     [migrate] = world.pve.migrations()
     assert migrate[2]["with_local_disks"] is False

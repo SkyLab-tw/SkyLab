@@ -35,7 +35,7 @@ from app.services.proxmox import gpu_service
 from app.services.proxmox.gpu_assignment_service import PendingGpuChange
 from app.services.teaching import class_capacity_service
 from app.services.vm import pending_capacity, placement_service, placement_support
-from app.services.vm.pending_capacity import PendingMachine
+from app.services.vm.pending_capacity import CapacityError, PendingMachine
 
 GIB = 1024**3
 MIB = 1024**2
@@ -659,6 +659,36 @@ def test_preplace_storage_skips_explicit_shared_move() -> None:
     )
 
     assert pool.avail_gb == 100
+
+
+def test_preplace_gpu_move_without_selected_pool_fails_even_with_zero_disk() -> None:
+    machine = PendingMachine(
+        "pve-b", 0, 0, 0, "vm", target_storage=None, gpu_move=True
+    )
+
+    with pytest.raises(CapacityError):
+        pending_capacity.preplace_storage(
+            {"pve-b": [_pool("local-lvm", avail_gb=100)]},
+            [machine],
+            disk_overcommit_ratio=1.0,
+            tuning=_tuning(),
+        )
+
+
+def test_preplace_gpu_move_zero_disk_reserves_one_gb() -> None:
+    pool = _pool("local-lvm", avail_gb=100)
+    machine = PendingMachine(
+        "pve-b", 0, 0, 0, "vm", target_storage="local-lvm", gpu_move=True
+    )
+
+    pending_capacity.preplace_storage(
+        {"pve-b": [pool]},
+        [machine],
+        disk_overcommit_ratio=1.0,
+        tuning=_tuning(),
+    )
+
+    assert pool.avail_gb == 99
 
 
 def test_request_placement_skips_capacity_reserved_by_a_class(placement_env):

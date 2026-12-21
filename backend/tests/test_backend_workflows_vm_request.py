@@ -129,6 +129,83 @@ def test_vm_request_create_preserves_environment_type(
     assert hash_matches("strongpass123", saved.password_hash)
 
 
+def test_gpu_profile_is_validated_against_placement_target(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.proxmox import gpu_service
+
+    user = _create_user(db)
+    admin = _create_user(db, role=UserRole.admin)
+    template = VMTemplate(
+        pve_vmid=9000,
+        name="gpu-template",
+        node="a1",
+        resource_type="qemu",
+        status=VMTemplateStatus.ready,
+        visibility=VMTemplateVisibility.global_,
+    )
+    db.add(template)
+    db.commit()
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(
+        "app.services.vm.vm_request_service.vm_request_availability_service.validate_request_window",
+        lambda **kwargs: None,
+    )
+    monkeypatch.setattr(
+        vm_request_service.quota_service, "check_quota", lambda *_args, **_kwargs: None
+    )
+    mapping_calls: list[str | None] = []
+
+    def get_gpu_mapping(mapping_id: str, *, node: str | None = None):
+        assert mapping_id == "gpu0"
+        mapping_calls.append(node)
+        profile = "nv-1" if node == "a1" else "nv-2"
+        return SimpleNamespace(profiles=[SimpleNamespace(mdev_type=profile)])
+
+    monkeypatch.setattr(gpu_service, "get_gpu_mapping", get_gpu_mapping)
+
+    def fake_rebuild(*, session, requests):
+        request = requests[-1]
+        return {
+            request.id: SimpleNamespace(
+                node="b1", strategy="test", plan=SimpleNamespace(feasible=True)
+            )
+        }
+
+    monkeypatch.setattr(
+        vm_request_service.vm_request_placement_service,
+        "rebuild_reserved_assignments",
+        fake_rebuild,
+    )
+    request_in = VMRequestCreate(
+        reason="Need a GPU only available on the placement target",
+        resource_type="vm",
+        hostname="gpu-target",
+        cores=2,
+        memory=2048,
+        password="strongpass123",
+        storage="fast-ssd",
+        template_id=template.pve_vmid,
+        disk_size=32,
+        username="student",
+        gpu_mapping_id="gpu0",
+        gpu_mdev_profile="nv-2",
+        start_at=now + timedelta(hours=1),
+        end_at=now + timedelta(hours=3),
+    )
+
+    created = vm_request_service.create(session=db, request_in=request_in, user=user)
+    reviewed = vm_request_service.review(
+        session=db,
+        request_id=created.id,
+        review_data=VMRequestReview(status="approved"),
+        reviewer=admin,
+    )
+
+    assert reviewed.assigned_node == "b1"
+    assert mapping_calls == ["b1"]
+
+
 def test_windows_vm_request_keeps_the_password_encrypted_until_provisioning(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -11,11 +11,13 @@ from app.models import (
     BatchProvisionTask,
     BatchProvisionTaskStatus,
     ClassCapacityReservation,
+    ProxmoxStorage,
     TeachingClassMachineNode,
     TeachingClassStudent,
     TeachingClassStudentMachine,
 )
 from app.services.teaching import class_capacity_service as svc
+from app.services.vm.pending_capacity import CapacityError, PendingMachine
 
 GIB = 1024**3
 
@@ -699,6 +701,27 @@ def test_reserve_does_not_store_preview_availability(session, monkeypatch):
     assert svc._json_dict(reservation.placement_plan) == {
         "a1": {"cpu_cores": 2, "memory_bytes": 1, "disk_bytes": 1, "machines": 1}
     }
+
+
+def test_overfull_reservation_is_structured_capacity_error(session):
+    session.add(
+        ProxmoxStorage(
+            node_name="pve1",
+            storage="local-lvm",
+            total_gb=100,
+            avail_gb=40,
+            can_vm=True,
+        )
+    )
+    session.commit()
+    machine = PendingMachine(
+        "pve1", 0, 0, 60, "vm", target_storage="local-lvm"
+    )
+
+    with pytest.raises(CapacityError):
+        svc._storage_placer(
+            session, node_names=["pve1"], pending_machines=[machine]
+        )
 
 
 def test_storage_pool_issues_without_targets(session):

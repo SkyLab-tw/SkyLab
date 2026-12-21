@@ -17,12 +17,13 @@ from sqlmodel import Session, select
 from app.core.i18n import t
 from app.domain.placement import storage as placement_storage
 from app.domain.placement.schemas import NodeCapacity
-from app.exceptions import BadRequestError
+from app.exceptions import BadRequestError, NotFoundError
 from app.infrastructure.proxmox import get_proxmox_settings_for_node
 from app.infrastructure.proxmox import operations as proxmox_service
 from app.models import TrashedBackup
 from app.repositories import mining as mining_repo
 from app.repositories import proxmox_storage as proxmox_storage_repo
+from app.repositories import spec_change_request as spec_change_repo
 from app.services.proxmox import gpu_assignment_service
 from app.services.proxmox.gpu_assignment_service import MachineFootprint
 from app.services.resource import backup_service, deletion_service
@@ -281,8 +282,52 @@ def _ensure_target_storage_capacity(
         raise BadRequestError(t("gpu_change.move_blocked_storage", node=target_node))
 
 
+def backfill_gpu_move_storage_requests(session: Session) -> None:
+    """Backfill approved GPU moves with NULL or shared-sentinel storage.
+
+    The caller holds the allocation transaction. Selection only reads the
+    current footprint and PVE pools; the normal move validation afterwards
+    performs the ledger capacity check, so this helper does not recursively
+    call it. Non-empty persisted pools are left untouched.
+    """
+    for request in spec_change_repo.get_approved_unapplied_gpu_requests(
+        session=session
+    ):
+        # NULL 是舊資料；空字串則可能是「共用磁碟」 sentinel。兩者都要
+        # 依目前 footprint 再確認，只有非空 pool 才沿用既有預留。
+        if getattr(request, "target_storage", None):
+            continue
+        if not request.target_node:
+            continue
+        try:
+            resource = proxmox_service.find_resource(request.vmid)
+        except NotFoundError:
+            # The machine is already gone; pending_gpu_changes will skip it too.
+            continue
+        source_node = str(resource["node"])
+        if request.target_node == source_node:
+            continue
+        footprint = gpu_assignment_service.machine_footprint(
+            source_node, request.vmid, session=session
+        )
+        storage = pick_target_storage(
+            session, footprint=footprint, target_node=request.target_node
+        )
+        selected_storage = storage if footprint.local_storages else ""
+        spec_change_repo.set_spec_change_target_storage(
+            session=session,
+            request_id=request.id,
+            target_storage=selected_storage,
+            commit=False,
+        )
+
+
 def pick_target_storage(
-    session: Session, *, footprint: MachineFootprint, target_node: str
+    session: Session,
+    *,
+    footprint: MachineFootprint,
+    target_node: str,
+    required_storage: str | None = None,
 ) -> str | None:
     """搬到 ``target_node`` 時本機磁碟要放的儲存；磁碟都在共用儲存上時回 None。
 
@@ -297,11 +342,16 @@ def pick_target_storage(
     if not footprint.local_storages:
         return None
     disk_gb = max(footprint.local_disk_gb, 1)
-    storage = _same_name_storage(
-        session, footprint=footprint, target_node=target_node, disk_gb=disk_gb
-    ) or placement_service.select_best_storage_name(
-        session=session, node_name=target_node, resource_type="vm", disk_gb=disk_gb
-    )
+    storage: str | None
+    if required_storage:
+        # Persisted reservations are validated, never replaced by a best pool.
+        storage = required_storage
+    else:
+        storage = _same_name_storage(
+            session, footprint=footprint, target_node=target_node, disk_gb=disk_gb
+        ) or placement_service.select_best_storage_name(
+            session=session, node_name=target_node, resource_type="vm", disk_gb=disk_gb
+        )
     error = t("gpu_change.move_blocked_storage", node=target_node)
     if storage is None:
         raise BadRequestError(error)

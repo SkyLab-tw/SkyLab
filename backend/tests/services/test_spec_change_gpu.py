@@ -191,6 +191,7 @@ def make_env(monkeypatch: pytest.MonkeyPatch, session: Session) -> Env:
     world.gpus.free = {"gpu0": {"pve-a": 1}}
     pve = SvcPve(world)
     monkeypatch.setattr(svc, "proxmox_service", pve)
+    monkeypatch.setattr(gpu_move_check, "proxmox_service", pve)
     monkeypatch.setattr(gpu_move_check, "move_blockers", lambda *_a, **_k: [])
     monkeypatch.setattr(gpu_service, "list_gpu_mappings", lambda: list(MAPPINGS))
     engine = session.get_bind()

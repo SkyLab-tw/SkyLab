@@ -500,10 +500,13 @@ def allowed_gpu_nodes_for_request(request: PlacementRequest) -> set[str] | None:
     mapping_id = str(request.gpu_mapping_id or "").strip()
     if not mapping_id:
         return None
+    # mapping ID 可能在多個叢集重複；只保留範本所在連線的節點，
+    # 不以範本節點本身取代後續實際選點的 profile 檢查。
+    allowed_nodes = allowed_template_nodes_for_request(request)
     return {
         node
         for node, count in gpu_service.get_gpu_node_counts(mapping_id=mapping_id).items()
-        if count > 0
+        if count > 0 and (allowed_nodes is None or node in allowed_nodes)
     }
 
 

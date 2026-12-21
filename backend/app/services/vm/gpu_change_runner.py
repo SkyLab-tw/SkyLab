@@ -454,16 +454,44 @@ def _prepare_move(run: _Run, target_node: str) -> tuple[MachineFootprint, str | 
     # _release_connection 會在進入長時間 PVE 搬移前 commit，釋放這把 xact lock。
     pending_capacity.lock_allocation(run.session)
     try:
+        # Approval／review 已負責 backfill；runner 再做一次，避免背景任務使用
+        # 舊 snapshot 或舊資料直接重新挑 pool。重新讀取當前 request，確保使用
+        # backfill 後的持久化值，而不是 call site 的舊 snapshot。
+        gpu_move_check.backfill_gpu_move_storage_requests(run.session)
+        if run.request_id is not None:
+            request = spec_change_repo.get_spec_change_request_by_id(
+                session=run.session, request_id=run.request_id
+            )
+            if request is None:
+                raise BadRequestError(
+                    t("gpu_change.move_blocked_storage", node=target_node)
+                )
+            run.target_storage = request.target_storage
+
         footprint = gpu_assignment_service.machine_footprint(
             run.node, run.vmid, session=run.session
         )
-        storage = run.target_storage if footprint.local_storages else None
-        if storage is None and footprint.local_storages:
-            # 舊申請單沒有 target_storage 時才重新選擇；
-            # 新申請單必須沿用核准時檢查過的 pool，不能讓 ledger 重新挑一個 pool。
-            storage = gpu_move_check.pick_target_storage(
-                run.session, footprint=footprint, target_node=target_node
-            )
+        storage = None
+        if footprint.local_storages:
+            if run.target_storage is None:
+                # NULL 表示舊資料尚未 backfill；不能在 runner 再 silently 選 best pool。
+                raise BadRequestError(
+                    t("gpu_change.move_blocked_storage", node=target_node)
+                )
+            if run.target_storage == "":
+                # 共用磁碟的 sentinel 後來變成本機磁碟時，必須重新選 pool；
+                # 這不是 NULL 的 fallback，而是 topology 變更的明確轉換。
+                storage = gpu_move_check.pick_target_storage(
+                    run.session, footprint=footprint, target_node=target_node
+                )
+            else:
+                # 非空的既有預留必須重新驗證，不能 silently 換成 best pool。
+                storage = gpu_move_check.pick_target_storage(
+                    run.session,
+                    footprint=footprint,
+                    target_node=target_node,
+                    required_storage=run.target_storage,
+                )
         gpu_move_check._ensure_target_storage_capacity(
             run.session,
             footprint=footprint,
@@ -471,18 +499,18 @@ def _prepare_move(run: _Run, target_node: str) -> tuple[MachineFootprint, str | 
             storage=storage,
             exclude_request_id=run.request_id,
         )
-        if run.request_id is not None and run.target_storage is None:
-            # Legacy retry：在同一個 allocation transaction 中補寫選定的 pool；
-            # 共用磁碟則補寫空字串，代表「不需要目標 pool」。_release_connection
-            # 會一並 commit，之後其他申請單看得到它。
-            selected_storage = storage if footprint.local_storages else ""
-            if selected_storage is not None:
+        desired_storage = storage if footprint.local_storages else ""
+        if run.target_storage != desired_storage:
+            # Legacy retry 或 topology 變更都在同一個 allocation transaction
+            # 補寫；_release_connection 會一並 commit，之後其他申請單看得到它。
+            if run.request_id is not None:
                 spec_change_repo.set_spec_change_target_storage(
                     session=run.session,
                     request_id=run.request_id,
-                    target_storage=selected_storage,
+                    target_storage=desired_storage,
                     commit=False,
                 )
+            run.target_storage = desired_storage
     except Exception as exc:
         if not isinstance(exc, BadRequestError):
             logger.error(

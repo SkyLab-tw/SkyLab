@@ -141,6 +141,34 @@ def _to_public(req: VMRequest, user_override=None) -> VMRequestPublic:
     )
 
 
+def _validate_gpu_profile_for_request(request: Any, node: str) -> None:
+    """Validate a vGPU profile against the actual placement target.
+
+    Public creation does not have a target node yet.  This runs only after
+    placement has chosen one, so a source template node can never be used as a
+    substitute for the eventual target.
+    """
+    if request.vmid is not None:
+        return
+    mapping_id = getattr(request, "gpu_mapping_id", None)
+    profile = getattr(request, "gpu_mdev_profile", None)
+    if not mapping_id or not profile:
+        return
+    from app.services.proxmox import gpu_service
+
+    gpu_detail = gpu_service.get_gpu_mapping(mapping_id, node=node)
+    if gpu_detail.profiles:
+        known = {item.mdev_type for item in gpu_detail.profiles}
+        if profile not in known:
+            raise BadRequestError(
+                t(
+                    "vm_request.gpu_profile_not_found",
+                    gpu=mapping_id,
+                    profile=profile,
+                )
+            )
+
+
 def _approve_and_place(
     *,
     session: Session,
@@ -211,6 +239,7 @@ def _approve_and_place(
             raise BadRequestError(
                 t("vm_request.no_node_for_window")
             )
+        _validate_gpu_profile_for_request(db_request, selection.node)
         vm_request_repo.update_vm_request_provisioning(
             session=session,
             db_request=db_request,
@@ -243,6 +272,10 @@ def _approve_and_place(
             session=session,
             requests=approved_requests,
         )
+    except pending_capacity.CapacityError:
+        # 已指定的 storage reservation 必須保留 structured 400，不能被
+        # ValueError 相容層包成「沒有節點」的泛型錯誤。
+        raise
     except ValueError as exc:
         # 重排保留時任何一張已核准申請（含本張）放不下都會丟 ValueError；
         # 轉成在地化的 400，避免自動核准路徑回 500、審核路徑外洩內部 UUID
@@ -277,6 +310,7 @@ def _approve_and_place(
             raise BadRequestError(
                 t("vm_request.no_node_after_reservations")
             )
+        _validate_gpu_profile_for_request(request, selection.node)
         next_status = (
             VMProvisioningStatus.pending
             if request.vmid is not None
@@ -442,44 +476,6 @@ def create(
     # ---------- GPU / vGPU 規格 ----------
     if request_in.gpu_mdev_profile and not request_in.gpu_mapping_id:
         raise BadRequestError(t("vm_request.vgpu_requires_gpu"))
-    if request_in.gpu_mapping_id and request_in.gpu_mdev_profile:
-        from app.services.proxmox import gpu_service
-
-        target_node = (
-            getattr(request_in, "desired_node", None)
-            or getattr(request_in, "assigned_node", None)
-            or getattr(source_template, "node", None)
-        )
-        if not target_node and request_in.template_id:
-            # 未登記的基礎映像沒有 platform template 物件，但 PVE 仍知道它
-            # 在哪個 node；不能因此退回 node-blind lookup。
-            target_node = proxmox_service.find_vm_template(
-                request_in.template_id
-            ).get("node")
-        if not target_node:
-            raise BadRequestError(
-                t(
-                    "provisioning.gpu_verification_failed",
-                    mapping_id=request_in.gpu_mapping_id,
-                    error="target node is unknown",
-                )
-            )
-        # mapping ID 可能在多個叢集重複；只能在實際目標節點的連線上驗證。
-        # 查詢錯誤必須往上拋，不能當成「沒有規格」而放行。
-        gpu_detail = gpu_service.get_gpu_mapping(
-            request_in.gpu_mapping_id, node=target_node
-        )
-        if gpu_detail.profiles:
-            known = {p.mdev_type for p in gpu_detail.profiles}
-            if request_in.gpu_mdev_profile not in known:
-                raise BadRequestError(
-                    t(
-                        "vm_request.gpu_profile_not_found",
-                        gpu=request_in.gpu_mapping_id,
-                        profile=request_in.gpu_mdev_profile,
-                    )
-                )
-
     # ---------- mode validation ----------
     mode = getattr(request_in, "mode", "scheduled") or "scheduled"
 

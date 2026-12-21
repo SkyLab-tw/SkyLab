@@ -59,6 +59,24 @@ def _isolate_module_caches(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def test_allowed_gpu_nodes_stay_in_template_connection(monkeypatch) -> None:
+    request = PlacementRequest(
+        resource_type="vm", template_vmid=100, gpu_mapping_id="gpu0"
+    )
+    monkeypatch.setattr(
+        placement_support,
+        "allowed_template_nodes_for_request",
+        lambda _request: {"a1", "a2"},
+    )
+    monkeypatch.setattr(
+        placement_support.gpu_service,
+        "get_gpu_node_counts",
+        lambda mapping_id=None: {"a1": 1, "a2": 1, "b1": 5},
+    )
+
+    assert placement_support.allowed_gpu_nodes_for_request(request) == {"a1", "a2"}
+
+
 def test_gpu_used_slots_propagates_failure(monkeypatch) -> None:
     def _boom():
         raise RuntimeError("pve down")

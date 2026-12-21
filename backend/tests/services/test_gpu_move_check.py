@@ -410,6 +410,37 @@ def _pick(world: World) -> str | None:
     )
 
 
+def test_backfill_replaces_shared_sentinel_when_disks_are_local(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = SpecChangeRequest(
+        vmid=VMID,
+        resource_vmid=VMID,
+        user_id=uuid.uuid4(),
+        change_type=SpecChangeType.gpu,
+        reason="shared-to-local GPU move",
+        status=SpecChangeRequestStatus.approved,
+        target_node="pve-b",
+        target_storage="",
+        created_at=datetime.now(UTC),
+    )
+    world.session.add(request)
+    world.session.commit()
+    monkeypatch.setattr(
+        world.pve,
+        "find_resource",
+        lambda vmid: {"vmid": vmid, "node": NODE, "type": "qemu"},
+        raising=False,
+    )
+
+    move_check.backfill_gpu_move_storage_requests(world.session)
+
+    world.session.expire_all()
+    stored = world.session.get(SpecChangeRequest, request.id)
+    assert stored is not None
+    assert stored.target_storage == "local-lvm"
+
+
 def test_pick_target_storage_returns_selected_storage(world: World) -> None:
     world.best_storage = "fast-ssd"
     assert _pick(world) == "fast-ssd"

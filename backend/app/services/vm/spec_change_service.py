@@ -1107,6 +1107,7 @@ def _review_gpu_approval(session: Session, db_request: Any) -> tuple[str | None,
     與要搬去的節點。回傳（節點變了時給稽核的說明, 機器現在所在的節點）。"""
     try:
         resource_info = proxmox_service.find_resource(db_request.vmid)
+        gpu_move_check.backfill_gpu_move_storage_requests(session)
     except NotFoundError:
         raise BadRequestError(
             t("spec_change.resource_not_in_proxmox", vmid=db_request.vmid)
@@ -1397,6 +1398,7 @@ def _prepare_gpu_apply(
     vmid = db_request.vmid
     try:
         reset_service._lock_reset_enqueue(session, vmid)
+        gpu_move_check.backfill_gpu_move_storage_requests(session)
         # 同一台另一張顯卡調整還在套用中（這張自己在鎖定期內的，呼叫端已用
         # _apply_recently_started 擋下；失敗或逾時的不算套用中，可以重按套用）
         gpu_change_guard.ensure_not_applying(session, vmid, rollback=True)
@@ -2252,6 +2254,7 @@ def set_gpus_direct(
         resource_info = proxmox_service.find_resource(vmid)
         # 在「沒有變更」、名額、搬移這些檢查之前：畫面過期時要先說清單變了
         _ensure_expected_gpus(vmid=vmid, resource_info=resource_info, expected=expected)
+        gpu_move_check.backfill_gpu_move_storage_requests(session)
         validated = gpu_change_planner.validate_gpu_change(
             session,
             vmid=vmid,
