@@ -665,6 +665,9 @@ _CC_CONNECTION = re.compile(
     r"(?P<source>[0-9]{1,9}|gateway)->(?P<target>[0-9]{1,9}|gateway)"
     rf":(?:(?P<port>[0-9]{{1,5}})/)?(?P<protocol>{_CC_PROTOCOL})"
 )
+# The scope is opaque legacy data, not necessarily a UUID: the original
+# parser and existing rules accept forms such as ``abc`` and ``c1``. Current
+# producers write an eight-character UUID prefix, but must not invalidate them.
 _CC_ENVIRONMENT_NETWORK = re.compile(
     r"SkyLab:(?:class|practice)-net:[^:]+:([0-9]{1,9})>([0-9]{1,9}):"
     r"([a-z][a-z0-9-]{0,15})(?:/([0-9]{1,5}))?"

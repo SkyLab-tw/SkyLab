@@ -938,6 +938,100 @@ def test_options_profiles_creatable_on_chosen_node(
     ]
 
 
+def test_options_evaluate_each_profile_for_no_change_and_alternatives(
+    world: World, blockers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _offer(
+        monkeypatch,
+        GPUSummary(
+            mapping_id="gpu0",
+            has_mdev=True,
+            profiles=[
+                GPUProfileOption(mdev_type="nvidia-4", vram_mb=4096),
+                GPUProfileOption(mdev_type="nvidia-8", vram_mb=8192),
+            ],
+        ),
+    )
+    world.gpus.attached = [_gpu(0, "gpu0", "nvidia-4")]
+    world.gpus.free = {"gpu0": {"pve-a": 2}}
+    world.gpus.profiles = {("gpu0", "pve-a"): ["nvidia-4", "nvidia-8"]}
+
+    (option,) = planner.gpu_options(
+        world.session, vmid=VMID, resource_info=QEMU, mode="replace"
+    ).data
+
+    # The blank default fills to the current nvidia-4 and is a no-op, but the
+    # concrete nvidia-8 request is a valid alternative and must stay actionable.
+    assert option.selectable is True
+    assert option.blocked_reason is None
+    assert [(p.mdev_type, p.creatable) for p in option.profiles] == [
+        ("nvidia-4", False),
+        ("nvidia-8", True),
+    ]
+
+    with pytest.raises(BadRequestError) as excinfo:
+        planner.validate_gpu_change(
+            world.session,
+            vmid=VMID,
+            resource_info=QEMU,
+            requested=[GpuSpec("gpu0", "nvidia-4")],
+            enforce_single=False,
+        )
+    assert excinfo.value.message == t("gpu_change.no_change")
+
+    validated = planner.validate_gpu_change(
+        world.session,
+        vmid=VMID,
+        resource_info=QEMU,
+        requested=[GpuSpec("gpu0", "nvidia-8")],
+        enforce_single=False,
+    )
+    assert [(spec.mapping_id, spec.mdev_profile) for spec in validated.requested] == [
+        ("gpu0", "nvidia-8")
+    ]
+
+
+def test_options_reject_explicit_current_profile_when_default_differs(
+    world: World, blockers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _offer(
+        monkeypatch,
+        GPUSummary(
+            mapping_id="gpu0",
+            has_mdev=True,
+            profiles=[
+                GPUProfileOption(mdev_type="nvidia-8", vram_mb=8192),
+                GPUProfileOption(mdev_type="nvidia-4", vram_mb=4096),
+            ],
+        ),
+    )
+    world.gpus.attached = [_gpu(0, "gpu0", "nvidia-4")]
+    world.gpus.free = {"gpu0": {"pve-a": 2}}
+    # The blank default is nvidia-8, which differs from the current nvidia-4.
+    world.gpus.profiles = {("gpu0", "pve-a"): ["nvidia-8", "nvidia-4"]}
+
+    (option,) = planner.gpu_options(
+        world.session, vmid=VMID, resource_info=QEMU, mode="replace"
+    ).data
+
+    assert option.selectable is True
+    assert option.blocked_reason is None
+    assert [(p.mdev_type, p.creatable) for p in option.profiles] == [
+        ("nvidia-8", True),
+        ("nvidia-4", False),
+    ]
+
+    with pytest.raises(BadRequestError) as excinfo:
+        planner.validate_gpu_change(
+            world.session,
+            vmid=VMID,
+            resource_info=QEMU,
+            requested=[GpuSpec("gpu0", "nvidia-4")],
+            enforce_single=False,
+        )
+    assert excinfo.value.message == t("gpu_change.no_change")
+
+
 @pytest.mark.parametrize(("capacity", "selectable"), [(2, True), (1, False)])
 def test_options_add_mode_counts_existing_cards(
     world: World,

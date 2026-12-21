@@ -331,6 +331,68 @@ def test_option_filling_to_current_profile_is_not_selectable(
     assert excinfo.value.message == t("gpu_change.no_change")
 
 
+def test_two_profile_options_keep_valid_alternate_actionable(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.world.gpus.attached = [gpu(0, "gpu0", "nvidia-4")]
+    env.world.gpus.free = {"gpu0": {"pve-a": 2}}
+    env.world.gpus.profiles = {("gpu0", "pve-a"): ["nvidia-4", "nvidia-8"]}
+    monkeypatch.setattr(
+        gpu_service,
+        "list_gpu_options",
+        lambda _node=None: [
+            GPUSummary(
+                mapping_id="gpu0",
+                has_mdev=True,
+                profiles=[
+                    GPUProfileOption(mdev_type="nvidia-4", vram_mb=4096),
+                    GPUProfileOption(mdev_type="nvidia-8", vram_mb=8192),
+                ],
+            )
+        ],
+    )
+
+    response = _client(env, env.owner).get(f"{BASE}/gpu-options")
+
+    assert response.status_code == 200, response.text
+    (option,) = response.json()["data"]
+    assert option["selectable"] is True
+    assert option["blocked_reason"] is None
+    assert [(p["mdev_type"], p["creatable"]) for p in option["profiles"]] == [
+        ("nvidia-4", False),
+        ("nvidia-8", True),
+    ]
+
+    with pytest.raises(BadRequestError) as excinfo:
+        svc.create(
+            session=env.session,
+            request_in=SpecChangeRequestCreate(
+                vmid=VMID,
+                change_type=SpecChangeType.gpu,
+                reason="Keep the current GPU profile",
+                requested_gpus=[
+                    GpuSelection(mapping_id="gpu0", mdev_profile="nvidia-4")
+                ],
+            ),
+            user=env.owner,
+        )
+    assert excinfo.value.message == t("gpu_change.no_change")
+
+    created = svc.create(
+        session=env.session,
+        request_in=SpecChangeRequestCreate(
+            vmid=VMID,
+            change_type=SpecChangeType.gpu,
+            reason="Move to the alternate GPU profile",
+            requested_gpus=[
+                GpuSelection(mapping_id="gpu0", mdev_profile="nvidia-8")
+            ],
+        ),
+        user=env.owner,
+    )
+    assert created.requested_gpus[0].mdev_profile == "nvidia-8"
+
+
 def test_gpu_routes_hide_trashed_machine_from_admin(env: Env) -> None:
     resource = env.session.get(Resource, VMID)
     resource.trashed_at = datetime.now(UTC)
