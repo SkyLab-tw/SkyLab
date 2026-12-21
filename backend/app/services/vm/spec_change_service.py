@@ -1567,6 +1567,8 @@ def _finalize_apply_failure(
     untouched.
     """
     expected_started = normalize_datetime(getattr(request, "apply_started_at", None))
+    if expected_started is None:
+        return
     with _open_session() as session:
         current = spec_request_repo.get_spec_change_request_by_id(
             session=session, request_id=request.id, for_update=True
@@ -1580,12 +1582,7 @@ def _finalize_apply_failure(
         ):
             return
         current_started = normalize_datetime(current.apply_started_at)
-        if expected_started is None:
-            # Snapshots queued before this field was added have no attempt
-            # timestamp.  The row lock and status checks still make this a
-            # narrowly scoped finalization of the current attempt.
-            expected_started = current_started
-        if expected_started is None or current_started != expected_started:
+        if current_started != expected_started:
             return
         error = _unexpected_error_text(exc)
         spec_request_repo.mark_spec_change_apply_failed(

@@ -132,21 +132,6 @@ def test_lease_contention_finalizes_apply_request(env: Env) -> None:
         operation_leases.release(env.session, VMID, "snapshot", "other-owner")
 
 
-def test_legacy_snapshot_without_apply_timestamp_is_finalized(env: Env) -> None:
-    request = _applying(env)
-    snapshot = svc._snapshot(request)
-    del snapshot.apply_started_at
-    resource = env.session.get(Resource, VMID)
-    resource.allocation_scope = "teaching_class"
-    env.session.add(resource)
-    env.session.commit()
-
-    with pytest.raises(BadRequestError):
-        svc._run_apply(request.id, snapshot, PVE_A, env.owner.id)
-
-    assert reload(env.session, request.id).apply_error is not None
-
-
 def test_trashed_cpu_apply_is_rejected_before_pve_and_finalized(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
