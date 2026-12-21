@@ -31,6 +31,9 @@ GPU_APPLY_TTL_SECONDS = max(
 _current_owner: ContextVar[str | None] = ContextVar(
     "resource_operation_lease_owner", default=None
 )
+_current_lease_details: ContextVar[tuple[str, str, int] | None] = ContextVar(
+    "resource_operation_lease_details", default=None
+)
 
 
 def new_owner(operation: str) -> str:
@@ -143,18 +146,55 @@ def ensure_owner(
     owner: str,
     *,
     operation: str | None = None,
+    ttl_seconds: int,
 ) -> None:
-    """Fail closed if this call no longer owns the VM's active lease."""
-    lease = _get_lease(session, vmid)
-    if lease is None or lease.owner != owner:
+    """Atomically verify and renew an active owner lease.
+
+    The renewal predicate includes owner, optional operation, and expiry.  An
+    expired or taken-over lease cannot be resurrected by the old owner.
+    """
+    if ttl_seconds <= 0:
+        raise ValueError("ttl_seconds must be positive")
+    lease_session, close = _lease_session(session)
+    now = datetime.now(UTC)
+    try:
+        renewed = lease_repo.renew(
+            lease_session,
+            vmid=vmid,
+            operation=operation,
+            owner=owner,
+            expires_at=now + timedelta(seconds=ttl_seconds),
+            now=now,
+        )
+        lease_session.commit()
+        if not renewed:
+            raise _busy()
+    except Exception:
+        lease_session.rollback()
+        raise
+    finally:
+        if close:
+            lease_session.close()
+
+
+def ensure_current_owner(
+    session: Session,
+    vmid: int,
+    *,
+    ttl_seconds: int | None = None,
+) -> None:
+    """Require and renew the current operation's lease with its original TTL."""
+    details = _current_lease_details.get()
+    if details is None:
         raise _busy()
-    if operation is not None and lease.operation != operation:
-        raise _busy()
-    expires_at = lease.expires_at
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=UTC)
-    if expires_at <= datetime.now(UTC):
-        raise _busy()
+    owner, operation, context_ttl = details
+    ensure_owner(
+        session,
+        vmid,
+        owner,
+        operation=operation,
+        ttl_seconds=context_ttl if ttl_seconds is None else ttl_seconds,
+    )
 
 
 @contextmanager
@@ -176,7 +216,7 @@ def lease(
     if existing_owner is not None:
         if owner is not None and owner != existing_owner:
             raise _busy()
-        ensure_owner(session, vmid, existing_owner)
+        ensure_current_owner(session, vmid)
         yield existing_owner
         return
 
@@ -184,10 +224,12 @@ def lease(
     if not acquire(session, vmid, operation, owner, ttl_seconds):
         raise _busy()
     token = _current_owner.set(owner)
+    details_token = _current_lease_details.set((owner, operation, ttl_seconds))
     try:
         yield owner
     finally:
         _current_owner.reset(token)
+        _current_lease_details.reset(details_token)
         release(session, vmid, operation, owner)
 
 
@@ -197,6 +239,7 @@ __all__ = [
     "acquire",
     "current_owner",
     "ensure_free",
+    "ensure_current_owner",
     "ensure_owner",
     "is_held",
     "lease",

@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from functools import wraps
+from typing import Any, ParamSpec, TypeVar
 
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
@@ -44,7 +46,11 @@ from app.repositories import resource as resource_repo
 from app.repositories import vm_template as template_repo
 from app.schemas.deletion_request import DeletionRequestCreated
 from app.services.proxmox import proxmox_service
-from app.services.resource import machine_trash, resource_service
+from app.services.resource import (
+    machine_trash,
+    operation_lease_service,
+    resource_service,
+)
 from app.services.resource.access import require_resource_management
 from app.services.vm import gpu_change_guard
 
@@ -208,6 +214,29 @@ def _ensure_not_template_update_temp_vm(session: Session, resource: Resource) ->
         )
 
 
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def _leased_deletion(func: Callable[P, R]) -> Callable[P, R]:
+    @wraps(func)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        options: dict[str, Any] = dict(kwargs)
+        session = options["session"]
+        vmid = options["vmid"]
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "delete",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            operation_lease_service.ensure_current_owner(session, vmid)
+            return func(*args, **kwargs)
+
+    return wrapped
+
+
+@_leased_deletion
 def request_deletion(
     *,
     session: Session,
@@ -268,6 +297,7 @@ def request_deletion(
     # - If gone and DB record exists → clean up orphan DB record.
     # - If gone and no DB record → nothing to do.
     try:
+        operation_lease_service.ensure_current_owner(session, vmid)
         resource_info = proxmox_service.find_resource(vmid)
     except NotFoundError:
         if db_resource is not None:
@@ -301,6 +331,7 @@ def request_deletion(
                 status=active.status,
                 message="Deletion request queued",
             )
+        operation_lease_service.ensure_current_owner(session, vmid)
         machine_trash.move_to_trash(
             session=session,
             resource=db_resource,

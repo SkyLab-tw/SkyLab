@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session
 
 from app.core.i18n import t
@@ -117,6 +118,58 @@ def test_background_apply_rechecks_fixed_spec_before_pve(
     assert excinfo.value.message == t("spec_change.class_machine_spec_fixed")
     assert runner.calls == []
     assert not any(call.startswith("control:") for call in env.pve.calls)
+    assert reload(env.session, request.id).apply_error is not None
+
+
+def test_lease_contention_finalizes_apply_request(env: Env) -> None:
+    request = _applying(env)
+    assert operation_leases.acquire(env.session, VMID, "snapshot", "other-owner", 60)
+    try:
+        with pytest.raises(ConflictError):
+            _run(env, request)
+        assert reload(env.session, request.id).apply_error is not None
+    finally:
+        operation_leases.release(env.session, VMID, "snapshot", "other-owner")
+
+
+def test_legacy_snapshot_without_apply_timestamp_is_finalized(env: Env) -> None:
+    request = _applying(env)
+    snapshot = svc._snapshot(request)
+    del snapshot.apply_started_at
+    resource = env.session.get(Resource, VMID)
+    resource.allocation_scope = "teaching_class"
+    env.session.add(resource)
+    env.session.commit()
+
+    with pytest.raises(BadRequestError):
+        svc._run_apply(request.id, snapshot, PVE_A, env.owner.id)
+
+    assert reload(env.session, request.id).apply_error is not None
+
+
+def test_trashed_cpu_apply_is_rejected_before_pve_and_finalized(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _applying(
+        env,
+        change_type=svc.SpecChangeType.cpu,
+        current_cpu=2,
+        requested_cpu=4,
+        requested_memory=None,
+        requested_disk=None,
+    )
+    _trash_machine(env)
+    env.pve.statuses = ["stopped"]
+
+    def update_config(*_args: Any, **_kwargs: Any) -> None:
+        env.pve.calls.append("update_config")
+
+    monkeypatch.setattr(env.pve, "update_config", update_config, raising=False)
+    with pytest.raises(NotFoundError):
+        _run(env, request)
+
+    assert not any(call.startswith("update_config") for call in env.pve.calls)
+    assert reload(env.session, request.id).apply_error is not None
 
 
 # ---------------------------------------------------------------------------
@@ -536,12 +589,48 @@ def test_finish_apply_on_cancelled_request_does_not_overwrite_cancellation(
     assert audits(env.session, AuditAction.spec_change_apply) == []
 
 
-def test_finish_gpu_apply_logs_when_db_write_fails(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    def broken() -> Session:
-        raise RuntimeError("db down")
+def test_invalid_gpu_result_propagates(env: Env) -> None:
+    request = _applying(env)
+    with pytest.raises(ValueError, match="exactly one"):
+        svc._finish_gpu_apply(request.id, env.owner.id, VMID)
 
-    monkeypatch.setattr(svc, "_open_session", broken)
-    svc._finish_gpu_apply(uuid.uuid4(), uuid.uuid4(), VMID, error="boom")
+
+def test_lease_setup_error_propagates(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _applying(env)
+
+    def broken_lease(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("lease setup failed")
+
+    monkeypatch.setattr(svc.operation_lease_service, "lease", broken_lease)
+    with pytest.raises(RuntimeError, match="lease setup failed"):
+        svc._finish_gpu_apply(request.id, env.owner.id, VMID, error="boom")
+
+
+def test_lease_renewal_error_propagates(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _applying(env)
+
+    def broken_renew(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("lease renewal failed")
+
+    monkeypatch.setattr(svc.operation_lease_service.lease_repo, "renew", broken_renew)
+    with pytest.raises(RuntimeError, match="lease renewal failed"):
+        svc._finish_gpu_apply(request.id, env.owner.id, VMID, error="boom")
+
+
+def test_finish_gpu_apply_logs_when_db_write_fails(
+    env: Env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    request = _applying(env)
+
+    def broken_write(*_args: Any, **_kwargs: Any) -> None:
+        raise OperationalError("write failed", {}, Exception("db down"))
+
+    monkeypatch.setattr(
+        svc.spec_request_repo, "mark_spec_change_apply_failed", broken_write
+    )
+    svc._finish_gpu_apply(request.id, env.owner.id, VMID, error="boom")
     assert "Failed to record apply result" in caplog.text

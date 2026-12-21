@@ -2,12 +2,13 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, ParamSpec, TypeVar
 
 from sqlmodel import Session, col, select
 
@@ -59,7 +60,7 @@ from app.schemas.resource import (
 from app.services.governance.lifecycle_policy import expiry_datetime
 from app.services.network import firewall_service
 from app.services.proxmox import proxmox_service
-from app.services.resource import guest_ssh_login, live_ip
+from app.services.resource import guest_ssh_login, live_ip, operation_lease_service
 from app.services.resource import kind as resource_kind
 from app.services.resource.access import (
     list_owned_teaching_class_ids,
@@ -1056,7 +1057,11 @@ def _cancel_open_spec_change_requests(
     try:
         with _savepoint(session):
             cancelled = spec_request_repo.cancel_open_spec_change_requests_for_vmid(
-                session=session, vmid=vmid, comment=marker, commit=False
+                session=session,
+                vmid=vmid,
+                comment=marker,
+                commit=False,
+                lock_minutes=gpu_change_guard.apply_lock_minutes,
             )
         if cancelled:
             logger.info(
@@ -1532,6 +1537,29 @@ def _ensure_stopped_before_delete(
         )
 
 
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def _leased_resource_delete(func: Callable[P, R]) -> Callable[P, R]:
+    @wraps(func)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        options: dict[str, Any] = dict(kwargs)
+        session = options["session"]
+        vmid = options["vmid"]
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "delete",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            operation_lease_service.ensure_current_owner(session, vmid)
+            return func(*args, **kwargs)
+
+    return wrapped
+
+
+@_leased_resource_delete
 def delete(
     *,
     session: Session,
@@ -1578,6 +1606,7 @@ def delete(
                 current_status = resource_info.get("status", "")
 
             if current_status == "running":
+                operation_lease_service.ensure_current_owner(session, vmid)
                 _ensure_stopped_before_delete(
                     node, vmid, resource_type, force=force
                 )
@@ -1589,6 +1618,7 @@ def delete(
                 if resource_type == "qemu":
                     delete_params["destroy-unreferenced-disks"] = 1
 
+            operation_lease_service.ensure_current_owner(session, vmid)
             proxmox_service.delete_resource(
                 node, vmid, resource_type, **delete_params
             )

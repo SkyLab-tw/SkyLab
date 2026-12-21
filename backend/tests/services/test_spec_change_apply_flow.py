@@ -15,17 +15,33 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.exceptions import ProxmoxError
-from app.models import SpecChangeRequestStatus
+from app.models import (
+    Resource,
+    SpecChangeRequest,
+    SpecChangeRequestStatus,
+    SpecChangeType,
+    User,
+    UserRole,
+)
+from app.services.resource import operation_lease_service
 from app.services.vm import spec_change_service as scs
 
 
 @pytest.fixture(autouse=True)
-def _isolate_background_lease_checks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """This module intentionally tests PVE flow without a database."""
-    monkeypatch.setattr(scs, "_check_background_apply", lambda *_args: None)
-    monkeypatch.setattr(scs, "_assert_apply_lease", lambda *_args, **_kwargs: None)
+def _background_database(monkeypatch: pytest.MonkeyPatch):
+    """Provide an isolated DB for the real background prechecks and lease."""
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(scs, "_open_session", lambda: Session(engine))
+    return engine
 
 
 class FakeProxmox:
@@ -93,12 +109,68 @@ def finish_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return calls
 
 
-def _run(fake: FakeProxmox, req: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
-         rtype: str = "qemu") -> None:
+def _run(
+    fake: FakeProxmox,
+    req: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    rtype: str = "qemu",
+) -> None:
     monkeypatch.setattr(scs, "proxmox_service", fake)
+    with scs._open_session() as session:
+        owner = session.exec(
+            select(User).where(User.email == "owner@example.com")
+        ).first()
+        if owner is None:
+            owner = User(
+                email="owner@example.com", hashed_password="x", role=UserRole.student
+            )
+            session.add(owner)
+            session.commit()
+            session.refresh(owner)
+        if session.get(Resource, req.vmid) is None:
+            session.add(
+                Resource(
+                    vmid=req.vmid,
+                    user_id=owner.id,
+                    environment_type="Owned VM",
+                    created_at=datetime.now(timezone.utc),
+                )
+            )
+        started = getattr(req, "apply_started_at", None) or datetime.now(timezone.utc)
+        db_request = session.get(SpecChangeRequest, req.id)
+        if db_request is None:
+            change_type = getattr(req, "change_type", SpecChangeType.cpu) or SpecChangeType.cpu
+            db_request = SpecChangeRequest(
+                id=req.id,
+                vmid=req.vmid,
+                resource_vmid=req.vmid,
+                user_id=owner.id,
+                change_type=change_type,
+                reason="apply flow test",
+                current_cpu=getattr(req, "current_cpu", None),
+                requested_cpu=getattr(req, "requested_cpu", None),
+                current_memory=getattr(req, "current_memory", None),
+                requested_memory=getattr(req, "requested_memory", None),
+                current_disk=getattr(req, "current_disk", None),
+                requested_disk=getattr(req, "requested_disk", None),
+                status=SpecChangeRequestStatus.approved,
+                apply_started_at=started,
+                created_at=datetime.now(timezone.utc),
+            )
+            session.add(db_request)
+        session.commit()
+        req.user_id = db_request.user_id
+        req.apply_started_at = db_request.apply_started_at
+        req.change_type = db_request.change_type
     scs._run_apply(
-        req.id, req, {"node": "pve1", "type": rtype, "vmid": req.vmid}, uuid.uuid4()
+        req.id, req, {"node": "pve1", "type": rtype, "vmid": req.vmid}, req.user_id
     )
+
+
+def _ensure_stopped_with_lease(node: str, vmid: int, rtype: str) -> None:
+    with scs._open_session() as session:
+        with operation_lease_service.lease(session, vmid, "test"):
+            scs._ensure_stopped(node, vmid, rtype)
 
 
 # ── needs_power_cycle ─────────────────────────────────────────────────────
@@ -219,7 +291,7 @@ def test_graceful_shutdown_timeout_falls_back_to_force_stop(
     monkeypatch.setattr(scs, "_POLL_INTERVAL_SECONDS", 0.0)
     monkeypatch.setattr(time, "sleep", lambda _s: None)
 
-    scs._ensure_stopped("pve1", 150, "qemu")
+    _ensure_stopped_with_lease("pve1", 150, "qemu")
 
     control_actions = [a for a in fake.actions() if a.startswith("control:")]
     assert control_actions == ["control:shutdown", "control:stop"]
@@ -234,7 +306,7 @@ def test_unstoppable_machine_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(time, "sleep", lambda _s: None)
 
     with pytest.raises(ProxmoxError):
-        scs._ensure_stopped("pve1", 150, "qemu")
+        _ensure_stopped_with_lease("pve1", 150, "qemu")
 
 
 # ── _apply_status ─────────────────────────────────────────────────────────

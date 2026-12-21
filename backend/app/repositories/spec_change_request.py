@@ -146,38 +146,54 @@ def get_open_spec_change_request_by_vmid(
 
 
 def cancel_open_spec_change_requests_for_vmid(
-    *, session: Session, vmid: int, comment: str, commit: bool = True
+    *,
+    session: Session,
+    vmid: int,
+    comment: str,
+    commit: bool = True,
+    lock_minutes: Callable[[str | None], int] | None = None,
 ) -> int:
-    """機器刪除時把該 vmid 的處理中申請全部標成 cancelled，避免日後 VMID 被
-    新機器回收後，舊申請被核准／套用到別人的機器上。回傳筆數。"""
+    """Cancel open requests except attempts still inside their apply lock.
+
+    ``apply_started_at`` alone does not prove that PVE work is still running:
+    crashed and lock-expired attempts must remain cancellable.  GPU move requests
+    can supply their longer lock period through ``lock_minutes``.
+    """
+    if lock_minutes is None:
+        def default_lock_minutes(_target_node: str | None) -> int:
+            return 30
+
+        lock_minutes = default_lock_minutes
     statement = (
         select(SpecChangeRequest)
         .where(SpecChangeRequest.vmid == vmid)
         .where(_open_request_filter())
-        # An apply that has started but has not recorded a result is still
-        # using the VM.  Transfer/deletion must not cancel it and thereby
-        # remove the old gpu_change_guard while PVE is still being written.
-        # A failed attempt is retryable and remains cancellable.
-        .where(
-            or_(
-                col(SpecChangeRequest.apply_started_at).is_(None),
-                col(SpecChangeRequest.apply_error).is_not(None),
-            )
-        )
     )
     rows = list(session.exec(statement).all())
     now = datetime.now(timezone.utc)
+    cancellable = []
     for row in rows:
+        started = row.apply_started_at
+        in_flight = False
+        if started is not None and row.apply_error is None:
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+            in_flight = now - started < timedelta(
+                minutes=lock_minutes(row.target_node)
+            )
+        if not in_flight:
+            cancellable.append(row)
+    for row in cancellable:
         row.status = SpecChangeRequestStatus.cancelled
         row.review_comment = comment
         row.reviewed_at = now
         session.add(row)
-    if rows:
+    if cancellable:
         if commit:
             session.commit()
         else:
             session.flush()
-    return len(rows)
+    return len(cancellable)
 
 
 def get_spec_change_requests_by_user(

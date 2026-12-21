@@ -85,7 +85,7 @@ def ensure_init_snapshot(vmid: int) -> bool:
                 ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
             ):
                 entered = True
-                return _ensure_init_snapshot_unlocked(vmid)
+                return _ensure_init_snapshot_unlocked(vmid, lease_session=session)
     except ConflictError:
         if entered:
             raise
@@ -93,7 +93,7 @@ def ensure_init_snapshot(vmid: int) -> bool:
         return False
 
 
-def _ensure_init_snapshot_unlocked(vmid: int) -> bool:
+def _ensure_init_snapshot_unlocked(vmid: int, *, lease_session: Session) -> bool:
     """Provision 完成點 hook；失敗不阻斷 provision。
 
     provision 尾聲常伴隨剛下發的 start（qmstart 持有 config lock），
@@ -104,6 +104,7 @@ def _ensure_init_snapshot_unlocked(vmid: int) -> bool:
     """
     for attempt in range(1, INIT_SNAPSHOT_ATTEMPTS + 1):
         try:
+            operation_lease_service.ensure_current_owner(lease_session, vmid)
             info = proxmox_service.find_resource(vmid)
             node = str(info["node"])
             rtype = resource_type(info)
@@ -116,6 +117,7 @@ def _ensure_init_snapshot_unlocked(vmid: int) -> bool:
                 return False
             if _has_init_snapshot(node, vmid, rtype):
                 return True
+            operation_lease_service.ensure_current_owner(lease_session, vmid)
             proxmox_service.create_snapshot(
                 node,
                 vmid,
@@ -164,6 +166,7 @@ def create_init_snapshot(
     require_snapshot_available(node, vmid, rtype)
     if _has_init_snapshot(node, vmid, rtype):
         raise ConflictError(t("reset.init_snapshot_exists"))
+    operation_lease_service.ensure_current_owner(session, vmid)
     proxmox_service.create_snapshot(
         node,
         vmid,
@@ -292,11 +295,18 @@ def _run_reset(
             "reset",
             ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
         ):
-            return _run_reset_unlocked(vmid, node, rtype, user_id)
+            return _run_reset_unlocked(
+                vmid, node, rtype, user_id, lease_session=session
+            )
 
 
 def _run_reset_unlocked(
-    vmid: int, node: str, rtype: Literal["qemu", "lxc"], user_id: uuid.UUID
+    vmid: int,
+    node: str,
+    rtype: Literal["qemu", "lxc"],
+    user_id: uuid.UUID,
+    *,
+    lease_session: Session,
 ) -> str | None:
     """背景任務本體：記電源狀態 → 強制停機 → rollback → 恢復顯卡 → 原狀態恢復。
 
@@ -306,13 +316,18 @@ def _run_reset_unlocked(
     """
     gpu_warning: str | None = None
     try:
+        operation_lease_service.ensure_current_owner(lease_session, vmid)
         status = proxmox_service.get_status(node, vmid, rtype)
         was_running = str(status.get("status") or "").lower() == "running"
         if was_running:
+            operation_lease_service.ensure_current_owner(lease_session, vmid)
             proxmox_service.control(node, vmid, rtype, "stop")
+        operation_lease_service.ensure_current_owner(lease_session, vmid)
         proxmox_service.rollback_snapshot(node, vmid, rtype, INIT_SNAPSHOT_NAME)
+        operation_lease_service.ensure_current_owner(lease_session, vmid)
         gpu_warning = restore_gpus_after_rollback(node, vmid, rtype)
         if was_running:
+            operation_lease_service.ensure_current_owner(lease_session, vmid)
             proxmox_service.control(node, vmid, rtype, "start")
             _sync_lxc_platform_key_after_start(node, vmid, rtype)
         _audit_reset(

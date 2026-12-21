@@ -373,6 +373,32 @@ def test_create_gpu_request_admin_may_ask_for_several_cards(env: Env) -> None:
     assert [item.mapping_id for item in result.requested_gpus] == ["gpu0", "gpu1"]
 
 
+@pytest.mark.parametrize("actor", ["admin", "owner"])
+def test_admin_created_request_can_complete_background_apply(
+    env: Env, monkeypatch: pytest.MonkeyPatch, actor: str
+) -> None:
+    created = _create(env, "gpu0", user=env.admin)
+    _approve(env, created.id)
+    acting_user = env.admin if actor == "admin" else env.owner
+    svc.apply(session=env.session, request_id=created.id, user=acting_user)
+    [task] = env.submitted
+
+    def fake_apply(**kwargs: Any) -> svc.GpuApplyResult:
+        return svc.GpuApplyResult(
+            node=kwargs["node"],
+            gpus=[gpu(0, "gpu0")],
+            changes=[],
+            moved_from=None,
+        )
+
+    monkeypatch.setattr(svc.gpu_change_runner, "apply_gpu_change", fake_apply)
+    task["func"](*task["args"])
+
+    stored = reload(env.session, created.id)
+    assert stored.applied_at is not None
+    assert stored.apply_error is None
+
+
 def test_create_gpu_request_rejected_for_class_machine(env: Env) -> None:
     resource = env.session.get(Resource, VMID)
     resource.allocation_scope = "teaching_class"
@@ -411,6 +437,14 @@ def test_apply_rechecks_fixed_spec_after_class_reassignment(env: Env) -> None:
 
     assert excinfo.value.message == t("spec_change.class_machine_spec_fixed")
     assert env.submitted == []
+
+
+def test_apply_lease_is_required_without_current_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(svc.operation_lease_service, "current_owner", lambda: None)
+    with pytest.raises(ConflictError):
+        svc._assert_apply_lease(VMID)
 
 
 def test_gpu_and_cpu_requests_exclude_each_other(env: Env) -> None:
@@ -944,6 +978,30 @@ def test_cancel_refused_while_operation_lease_is_held(env: Env) -> None:
         assert reload(env.session, request.id).status == SpecChangeRequestStatus.approved
     finally:
         operation_leases.release(env.session, VMID, "snapshot", "lease-holder")
+
+
+def test_cancel_deleted_request_does_not_lease_reused_vmid(env: Env) -> None:
+    request = _approved(env)
+    _unregister(env)
+    request.resource_vmid = None
+    env.session.add(request)
+    env.session.commit()
+    env.session.add(
+        Resource(
+            vmid=VMID,
+            user_id=env.stranger.id,
+            environment_type="reused VM",
+            created_at=datetime.now(UTC),
+        )
+    )
+    env.session.commit()
+    assert operation_leases.acquire(env.session, VMID, "snapshot", "new-owner", 60)
+    try:
+        result = _cancel(env, request.id)
+        assert result.status == SpecChangeRequestStatus.cancelled
+        assert operation_leases.is_held(env.session, VMID)
+    finally:
+        operation_leases.release(env.session, VMID, "snapshot", "new-owner")
 
 
 def test_cancel_refused_while_gpu_apply_in_flight_per_database(env: Env) -> None:

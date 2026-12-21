@@ -86,6 +86,36 @@ def acquire(
     return result.rowcount == 1
 
 
+def renew(
+    session: Session,
+    *,
+    vmid: int,
+    operation: str | None,
+    owner: str,
+    expires_at: datetime,
+    now: datetime,
+) -> bool:
+    """Renew only a currently active lease owned by this exact attempt."""
+    dialect = session.get_bind().dialect.name
+    if dialect not in {"postgresql", "sqlite"}:
+        raise RuntimeError(f"Unsupported lease database dialect: {dialect}")
+    conditions = [
+        col(ResourceOperationLease.vmid) == vmid,
+        col(ResourceOperationLease.owner) == owner,
+        col(ResourceOperationLease.expires_at) > now,
+    ]
+    if operation is not None:
+        conditions.append(col(ResourceOperationLease.operation) == operation)
+    result = session.execute(
+        sa.update(ResourceOperationLease)
+        .where(*conditions)
+        .values(expires_at=expires_at)
+    )
+    if not isinstance(result, CursorResult):
+        raise RuntimeError("Lease renewal did not return a cursor result")
+    return result.rowcount == 1
+
+
 def release(session: Session, *, vmid: int, operation: str, owner: str) -> None:
     """Delete only the lease owned by this exact operation attempt."""
     session.execute(
@@ -97,4 +127,4 @@ def release(session: Session, *, vmid: int, operation: str, owner: str) -> None:
     )
 
 
-__all__ = ["acquire", "get_active_lease", "get_lease", "release"]
+__all__ = ["acquire", "get_active_lease", "get_lease", "renew", "release"]

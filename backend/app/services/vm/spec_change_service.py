@@ -1167,10 +1167,16 @@ def _leased_cancel(func: Callable[P, R]) -> Callable[P, R]:
         )
         if request is None:
             return func(*args, **kwargs)
+        # resource_vmid is nulled when the original resource is deleted.  In
+        # that case there is no live VM to fence; taking request.vmid could
+        # incorrectly block or take a lease on a newer VM that reused the ID.
+        lease_vmid = request.resource_vmid
+        if lease_vmid is None:
+            return func(*args, **kwargs)
         try:
             with operation_lease_service.lease(
                 session,
-                request.vmid,
+                lease_vmid,
                 "cancel",
                 ttl_seconds=operation_lease_service.DEFAULT_TTL_SECONDS,
             ):
@@ -1416,6 +1422,7 @@ def _snapshot(db_request: Any) -> SimpleNamespace:
     return SimpleNamespace(
         id=db_request.id,
         vmid=db_request.vmid,
+        apply_started_at=db_request.apply_started_at,
         change_type=getattr(db_request, "change_type", None),
         current_cpu=db_request.current_cpu,
         current_memory=db_request.current_memory,
@@ -1444,20 +1451,10 @@ def _wait_until_stopped(
     return False
 
 
-def _assert_apply_lease(vmid: int, *, required: bool = False) -> None:
-    """Recheck the current apply lease before another PVE write.
-
-    Private helpers also have focused unit tests that call them without the
-    high-level wrapper; those tests intentionally exercise the helper itself.
-    The background wrapper marks the lease as required at its entry point.
-    """
-    owner = operation_lease_service.current_owner()
-    if owner is None:
-        if required:
-            raise ConflictError(t("spec_change.apply_in_progress"))
-        return
+def _assert_apply_lease(vmid: int) -> None:
+    """Require and renew the current apply lease before another PVE write."""
     with _open_session() as session:
-        operation_lease_service.ensure_owner(session, vmid, owner)
+        operation_lease_service.ensure_current_owner(session, vmid)
 
 
 def _ensure_stopped(node: str, vmid: int, resource_type: ResourceType) -> None:
@@ -1476,6 +1473,64 @@ def _ensure_stopped(node: str, vmid: int, resource_type: ResourceType) -> None:
     raise ProxmoxError(t("spec_change.stop_timeout", vmid=vmid))
 
 
+def _get_apply_resource(
+    session: Session, vmid: int, *, allow_trashed_gpu: bool = False
+) -> Resource:
+    """Return the resource needed for an apply, failing closed when required.
+
+    GPU runners already enforce ``ensure_not_in_recycle_bin`` immediately before
+    touching PVE.  Preserve their established trash error/result behavior while
+    making non-GPU applies reject a trashed resource before any PVE call.
+    """
+    if allow_trashed_gpu:
+        resource = resource_repo.get_resource_with_trashed(session=session, vmid=vmid)
+    else:
+        ensure_not_in_recycle_bin(session=session, vmid=vmid)
+        resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
+    if resource is None:
+        raise BadRequestError(t("spec_change.resource_gone_apply"))
+    return resource
+
+
+def _check_apply_actor(
+    session: Session,
+    current: Any,
+    resource: Resource,
+    actor_id: uuid.UUID,
+    *,
+    allow_trashed_gpu: bool = False,
+) -> None:
+    """Authorize the actor without assuming the requester owns the VM.
+
+    Administrator-created requests have ``current.user_id`` set to the admin,
+    while ordinary requests have the resource owner.  A non-admin requester
+    whose VM changed owners is stale; an administrator-created request remains
+    completable by either an administrator or the current resource owner.
+    """
+    if allow_trashed_gpu and resource.trashed_at is not None:
+        # The GPU runner performs the authoritative recycle-bin check before
+        # PVE.  Keep its existing error/result semantics without weakening the
+        # non-GPU guard or allowing a different non-admin actor through.
+        if resource.user_id != current.user_id:
+            creator = session.get(User, current.user_id)
+            if creator is None or not is_admin(creator):
+                raise PermissionDeniedError(t("spec_change.apply_forbidden"))
+        actor = session.get(User, actor_id)
+        if actor is None:
+            raise PermissionDeniedError(t("spec_change.apply_forbidden"))
+        if actor_id != current.user_id and not is_admin(actor):
+            raise PermissionDeniedError(t("spec_change.apply_forbidden"))
+        return
+    if resource.user_id != current.user_id:
+        creator = session.get(User, current.user_id)
+        if creator is None or not is_admin(creator):
+            raise PermissionDeniedError(t("spec_change.apply_forbidden"))
+    actor = session.get(User, actor_id)
+    if actor is None:
+        raise PermissionDeniedError(t("spec_change.apply_forbidden"))
+    require_resource_management(session=session, user=actor, vmid=resource.vmid)
+
+
 def _check_background_apply(request: Any, user_id: uuid.UUID) -> None:
     """Recheck the request immediately before background PVE work starts."""
     with _open_session() as session:
@@ -1488,16 +1543,63 @@ def _check_background_apply(request: Any, user_id: uuid.UUID) -> None:
             raise ConflictError(t("spec_change.apply_in_progress"))
         if current.resource_vmid != request.vmid:
             raise BadRequestError(t("spec_change.resource_gone_apply"))
-        resource = resource_repo.get_resource_by_vmid(
-            session=session, vmid=request.vmid
+        allow_trashed_gpu = _is_gpu(current)
+        resource = _get_apply_resource(
+            session, request.vmid, allow_trashed_gpu=allow_trashed_gpu
         )
-        if resource is not None and resource.user_id != current.user_id:
-            raise PermissionDeniedError(t("spec_change.apply_forbidden"))
-        if user_id != current.user_id:
-            user = session.get(User, user_id)
-            if user is None or not is_admin(user):
-                raise PermissionDeniedError(t("spec_change.apply_forbidden"))
         _reject_fixed_spec_resource(session=session, vmid=request.vmid)
+        _check_apply_actor(
+            session,
+            current,
+            resource,
+            user_id,
+            allow_trashed_gpu=allow_trashed_gpu,
+        )
+
+
+def _finalize_apply_failure(
+    request: Any, user_id: uuid.UUID, exc: Exception
+) -> None:
+    """Finalize a failed apply without taking the contested VM lease.
+
+    The attempt timestamp prevents a late worker from overwriting a newer
+    attempt's result.  Cancellation and an already recorded result are left
+    untouched.
+    """
+    expected_started = normalize_datetime(getattr(request, "apply_started_at", None))
+    with _open_session() as session:
+        current = spec_request_repo.get_spec_change_request_by_id(
+            session=session, request_id=request.id, for_update=True
+        )
+        if current is None:
+            return
+        if (
+            current.status != SpecChangeRequestStatus.approved
+            or current.applied_at is not None
+            or current.apply_error is not None
+        ):
+            return
+        current_started = normalize_datetime(current.apply_started_at)
+        if expected_started is None:
+            # Snapshots queued before this field was added have no attempt
+            # timestamp.  The row lock and status checks still make this a
+            # narrowly scoped finalization of the current attempt.
+            expected_started = current_started
+        if expected_started is None or current_started != expected_started:
+            return
+        error = _unexpected_error_text(exc)
+        spec_request_repo.mark_spec_change_apply_failed(
+            session=session, request_id=request.id, error=error, commit=False
+        )
+        audit_service.log_action(
+            session=session,
+            user_id=user_id,
+            vmid=request.vmid,
+            action=AuditAction.spec_change_apply,
+            details=f"Failed to start spec change request {request.id}: {error}",
+            commit=False,
+        )
+        session.commit()
 
 
 def _run_apply(
@@ -1513,15 +1615,20 @@ def _run_apply(
         if _is_gpu(request)
         else APPLY_LOCK_MINUTES * 60
     )
-    with _open_session() as session:
-        with operation_lease_service.lease(
-            session,
-            vmid,
-            "spec_apply",
-            ttl_seconds=ttl_seconds,
-        ):
-            _check_background_apply(request, user_id)
-            return _run_apply_locked(request_id, request, resource_info, user_id)
+    try:
+        with _open_session() as session:
+            with operation_lease_service.lease(
+                session,
+                vmid,
+                "spec_apply",
+                ttl_seconds=ttl_seconds,
+            ):
+                _assert_apply_lease(vmid)
+                _check_background_apply(request, user_id)
+                return _run_apply_locked(request_id, request, resource_info, user_id)
+    except Exception as exc:
+        _finalize_apply_failure(request, user_id, exc)
+        raise
 
 
 def _run_apply_locked(
@@ -1535,7 +1642,6 @@ def _run_apply_locked(
     透過 ``asyncio.to_thread`` 執行時會帶著申請人請求的 contextvars，
     所以 ``t()`` 產生的錯誤／警告文字會是申請人當時的語言。
     """
-    _assert_apply_lease(int(request.vmid), required=True)
     if _is_gpu(request):
         return _run_gpu_apply(request_id, request, resource_info, user_id)
     node = str(resource_info["node"])
@@ -1613,20 +1719,17 @@ def _check_apply_result(
         raise ConflictError(t("spec_change.apply_in_progress"))
     if current.resource_vmid != vmid:
         raise BadRequestError(t("spec_change.resource_gone_apply"))
-    resource = resource_repo.get_resource_with_trashed(session=session, vmid=vmid)
-    if resource is None:
-        raise BadRequestError(t("spec_change.resource_gone_apply"))
-    if resource.user_id != current.user_id:
-        raise PermissionDeniedError(t("spec_change.apply_forbidden"))
+    allow_trashed_gpu = _is_gpu(current)
+    resource = _get_apply_resource(session, vmid, allow_trashed_gpu=allow_trashed_gpu)
     _reject_fixed_spec_resource(session=session, vmid=vmid)
-    if user_id != current.user_id:
-        user = session.get(User, user_id)
-        if user is None or not is_admin(user):
-            raise PermissionDeniedError(t("spec_change.apply_forbidden"))
-    owner = operation_lease_service.current_owner()
-    if owner is None:
-        raise ConflictError(t("spec_change.apply_in_progress"))
-    operation_lease_service.ensure_owner(session, vmid, owner)
+    _check_apply_actor(
+        session,
+        current,
+        resource,
+        user_id,
+        allow_trashed_gpu=allow_trashed_gpu,
+    )
+    operation_lease_service.ensure_current_owner(session, vmid)
 
 
 def _leased_result(func: Callable[P, None]) -> Callable[P, None]:
@@ -1635,25 +1738,17 @@ def _leased_result(func: Callable[P, None]) -> Callable[P, None]:
     @wraps(func)
     def wrapped(*args: P.args, **kwargs: P.kwargs) -> None:
         options: dict[str, Any] = dict(kwargs)
-        request_id = options.get("request_id", args[0] if args else None)
         vmid = options.get("vmid", args[2] if len(args) > 2 else None)
         if vmid is None:
             raise ValueError("vmid is required")
-        try:
-            with _open_session() as session:
-                with operation_lease_service.lease(
-                    session,
-                    int(vmid),
-                    "spec_apply_result",
-                    ttl_seconds=operation_lease_service.DEFAULT_TTL_SECONDS,
-                ):
-                    return func(*args, **kwargs)
-        except AppError:
-            raise
-        except Exception:
-            logger.exception(
-                "Failed to record apply result for spec change request %s", request_id
-            )
+        with _open_session() as session:
+            with operation_lease_service.lease(
+                session,
+                int(vmid),
+                "spec_apply_result",
+                ttl_seconds=operation_lease_service.DEFAULT_TTL_SECONDS,
+            ):
+                return func(*args, **kwargs)
 
     return wrapped
 
@@ -1719,7 +1814,7 @@ def _finish_apply(
             session.commit()
     except AppError:
         raise
-    except Exception:
+    except SQLAlchemyError:
         logger.exception(
             "Failed to record apply result for spec change request %s", request_id
         )
@@ -1937,7 +2032,7 @@ def _finish_gpu_apply(
             session.commit()
     except AppError:
         raise
-    except Exception:
+    except SQLAlchemyError:
         logger.exception(
             "Failed to record apply result for GPU change request %s", request_id
         )

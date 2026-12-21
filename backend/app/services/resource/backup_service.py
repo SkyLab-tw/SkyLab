@@ -38,7 +38,7 @@ from app.models.task_record import TaskRecord, TaskRecordStatus
 from app.repositories import governance as governance_repo
 from app.repositories import resource as resource_repo
 from app.services.proxmox import proxmox_service
-from app.services.resource import reset_service
+from app.services.resource import operation_lease_service, reset_service
 from app.services.resource._guest_helpers import GuestType, resource_type
 from app.services.user import audit_service
 from app.services.vm import gpu_change_guard
@@ -532,19 +532,42 @@ def _payload_rtype(payload: dict[str, Any]) -> GuestType:
     return "lxc" if payload.get("rtype") == "lxc" else "qemu"
 
 
+def _open_lease_session() -> Session:
+    from app.core.db import engine
+
+    return Session(engine)
+
+
 def run_backup_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
+    """Run backup creation while holding the per-VM operation lease."""
+    vmid = int(payload["vmid"])
+    with _open_lease_session() as session:
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "backup",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            return _run_backup_task_unlocked(task_id, payload, lease_session=session)
+
+
+def _run_backup_task_unlocked(
+    task_id: uuid.UUID, payload: dict[str, Any], *, lease_session: Session
+) -> dict[str, Any]:
     """worker 端 handler：對這台機器做一次備份。"""
     vmid = int(payload["vmid"])
     node = str(payload["node"])
     rtype = _payload_rtype(payload)
     storage = str(payload["storage"])
     user_id = uuid.UUID(str(payload["user_id"]))
+    operation_lease_service.ensure_current_owner(lease_session, vmid)
     mode = _backup_mode(node, vmid, rtype)
     logger.info(
         "Backup task %s started for vmid=%s (storage=%s, mode=%s)",
         task_id, vmid, storage, mode,
     )
     try:
+        operation_lease_service.ensure_current_owner(lease_session, vmid)
         proxmox_service.create_backup(
             node,
             vmid,
@@ -582,6 +605,21 @@ def _lxc_restore_target(node: str, vmid: int) -> tuple[str | None, bool]:
 
 
 def run_restore_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
+    """Run restore while holding the per-VM operation lease."""
+    vmid = int(payload["vmid"])
+    with _open_lease_session() as session:
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "restore",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            return _run_restore_task_unlocked(task_id, payload, lease_session=session)
+
+
+def _run_restore_task_unlocked(
+    task_id: uuid.UUID, payload: dict[str, Any], *, lease_session: Session
+) -> dict[str, Any]:
     """worker 端 handler：記電源狀態 → 停機 → 以備份覆蓋還原 → 恢復顯卡 → 原狀態恢復。
 
     還原把設定換回備份時的樣子（``hostpci`` 也是），所以不論電源狀態都把顯卡
@@ -597,6 +635,7 @@ def run_restore_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, A
 
     was_running = False
     try:
+        operation_lease_service.ensure_current_owner(lease_session, vmid)
         status = proxmox_service.get_status(node, vmid, rtype)
         was_running = str(status.get("status") or "").lower() == "running"
         restore_storage: str | None = None
@@ -604,9 +643,11 @@ def run_restore_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, A
         if rtype == "lxc":
             restore_storage, unprivileged = _lxc_restore_target(node, vmid)
         if was_running:
+            operation_lease_service.ensure_current_owner(lease_session, vmid)
             proxmox_service.control(
                 node, vmid, rtype, "stop", wait_timeout_seconds=STOP_WAIT_SECONDS
             )
+        operation_lease_service.ensure_current_owner(lease_session, vmid)
         proxmox_service.restore_backup(
             node,
             vmid,
@@ -625,6 +666,7 @@ def run_restore_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, A
         if was_running:
             # 還原沒做成：盡量把機器開回原本的狀態（已被還原弄壞的話這步也會失敗）
             try:
+                operation_lease_service.ensure_current_owner(lease_session, vmid)
                 proxmox_service.control(node, vmid, rtype, "start")
             except Exception:
                 logger.warning(
@@ -633,9 +675,11 @@ def run_restore_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, A
                 )
         raise
 
+    operation_lease_service.ensure_current_owner(lease_session, vmid)
     gpu_warning = reset_service.restore_gpus_after_rollback(node, vmid, rtype)
     if was_running:
         try:
+            operation_lease_service.ensure_current_owner(lease_session, vmid)
             proxmox_service.control(node, vmid, rtype, "start")
         except Exception as exc:
             # 沒有顯卡警告時照舊：例外原樣往上、不寫稽核。有的話設定可能還指向

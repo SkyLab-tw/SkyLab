@@ -505,6 +505,59 @@ def test_reset_backup_restore_delete_enqueue_blocked_while_applying(
     assert pve["control"] == []
 
 
+def test_request_deletion_blocked_by_operation_lease(
+    session: Session,
+    owner: User,
+    admin: User,
+    pve: dict[str, list[Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        deletion_service.machine_trash,
+        "move_to_trash",
+        lambda **_kwargs: calls.append("trash"),
+    )
+    assert operation_leases.acquire(session, VMID, "gpu_apply", "lease-holder", 60)
+    try:
+        with pytest.raises(ConflictError):
+            deletion_service.request_deletion(session=session, user=admin, vmid=VMID)
+        assert calls == []
+    finally:
+        operation_leases.release(session, VMID, "gpu_apply", "lease-holder")
+
+
+def test_resource_delete_blocked_by_operation_lease(
+    session: Session,
+    owner: User,
+    pve: dict[str, list[Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(resource_service, "proxmox_service", operations)
+    monkeypatch.setattr(
+        operations, "get_status", lambda *_args: {"status": "stopped"}
+    )
+    monkeypatch.setattr(
+        operations,
+        "delete_resource",
+        lambda *_args, **_kwargs: calls.append("delete"),
+        raising=False,
+    )
+    assert operation_leases.acquire(session, VMID, "gpu_apply", "lease-holder", 60)
+    try:
+        with pytest.raises(ConflictError):
+            resource_service.delete(
+                session=session,
+                vmid=VMID,
+                resource_info=INFO,
+                user_id=owner.id,
+            )
+        assert calls == []
+    finally:
+        operation_leases.release(session, VMID, "gpu_apply", "lease-holder")
+
+
 def test_request_deletion_blocked_while_applying_keeps_machine_out_of_bin(
     session: Session,
     owner: User,
@@ -584,6 +637,36 @@ def test_scheduled_boot_skipped_while_applying(
     assert pve["control"] == []
     assert stops == []
     assert f"Skip scheduled boot: GPU change applying vmid={VMID}" in caplog.text
+
+
+def test_scheduled_boot_rechecks_lease_before_start(
+    engine: Engine,
+    session: Session,
+    pve: dict[str, list[Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(recurrence_scheduler, "engine", engine)
+    with operation_leases.lease(
+        session, VMID, "scheduled_boot", owner="old-owner", ttl_seconds=60
+    ):
+        def find_and_take_over(vmid: int) -> dict[str, Any]:
+            operation_leases.release(session, VMID, "scheduled_boot", "old-owner")
+            assert operation_leases.acquire(
+                session, VMID, "gpu_apply", "new-owner", 60
+            )
+            return dict(INFO)
+
+        monkeypatch.setattr(
+            recurrence_scheduler.proxmox_service, "find_resource", find_and_take_over
+        )
+        try:
+            with pytest.raises(ConflictError):
+                recurrence_scheduler._boot_one(
+                    spec=_boot_spec(), grace=timedelta(minutes=5)
+                )
+            assert pve["control"] == []
+        finally:
+            operation_leases.release(session, VMID, "gpu_apply", "new-owner")
 
 
 def test_scheduled_boot_runs_when_not_applying(
@@ -774,6 +857,40 @@ def test_boot_options_update_blocked_while_applying(
     assert pve["audit"] == []
 
 
+def test_snapshot_write_rechecks_lease_before_pve(
+    session: Session,
+    admin: User,
+    pve: dict[str, list[Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with operation_leases.lease(
+        session, VMID, "snapshot", owner="old-owner", ttl_seconds=60
+    ):
+        def take_over_lease(*_args: Any, **_kwargs: Any) -> None:
+            operation_leases.release(session, VMID, "snapshot", "old-owner")
+            assert operation_leases.acquire(
+                session, VMID, "gpu_apply", "new-owner", 60
+            )
+
+        monkeypatch.setattr(
+            snapshot_service, "require_snapshot_available", take_over_lease
+        )
+        try:
+            with pytest.raises(ConflictError):
+                snapshot_service.create_snapshot(
+                    session=session,
+                    vmid=VMID,
+                    snapname="before-exam",
+                    description=None,
+                    vmstate=False,
+                    resource_info=INFO,
+                    user=admin,
+                )
+            assert pve["create_snapshot"] == []
+        finally:
+            operation_leases.release(session, VMID, "gpu_apply", "new-owner")
+
+
 def test_snapshot_create_blocked_while_applying(
     session: Session, admin: User, pve: dict[str, list[Any]]
 ) -> None:
@@ -863,6 +980,51 @@ def test_background_reset_blocked_by_operation_lease(
         assert pve["rollback_snapshot"] == []
     finally:
         operation_leases.release(session, VMID, "gpu_apply", "lease-holder")
+
+
+def test_reset_rechecks_lease_before_rollback(
+    engine: Engine,
+    session: Session,
+    owner: User,
+    pve: dict[str, list[Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        reset_service, "_open_lease_session", lambda: Session(engine), raising=False
+    )
+    monkeypatch.setattr(reset_service, "proxmox_service", operations)
+    monkeypatch.setattr(
+        operations, "get_status", lambda *_args: {"status": "running"}
+    )
+    monkeypatch.setattr(reset_service, "_audit_reset", lambda *_args, **_kwargs: None)
+    real_control = operations.control
+
+    def control_and_take_over(node: str, vmid: int, rtype: str, action: str, **kwargs: Any) -> None:
+        real_control(node, vmid, rtype, action, **kwargs)
+        if action == "stop":
+            operation_leases.release(session, VMID, "reset", "old-owner")
+            assert operation_leases.acquire(
+                session, VMID, "gpu_apply", "new-owner", 60
+            )
+
+    monkeypatch.setattr(operations, "control", control_and_take_over)
+    with operation_leases.lease(
+        session, VMID, "reset", owner="old-owner", ttl_seconds=60
+    ):
+        try:
+            with pytest.raises(ConflictError):
+                reset_service.run_reset_task(
+                    uuid.uuid4(),
+                    {
+                        "vmid": VMID,
+                        "node": NODE,
+                        "rtype": "qemu",
+                        "user_id": str(owner.id),
+                    },
+                )
+            assert pve["rollback_snapshot"] == []
+        finally:
+            operation_leases.release(session, VMID, "gpu_apply", "new-owner")
 
 
 def test_provisioning_init_snapshot_skips_while_lease_is_held(

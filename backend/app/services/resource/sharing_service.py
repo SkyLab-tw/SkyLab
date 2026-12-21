@@ -197,6 +197,7 @@ def transfer_ownership(
         raise BadRequestError(t("resource_settings.alreadyOwner", email=target.email))
     if isinstance(session, Session):
         end_read_transaction(session)
+    operation_lease_service.ensure_current_owner(session, vmid)
     _check_target_quota(
         session,
         vmid=vmid,
@@ -228,7 +229,11 @@ def transfer_ownership(
     # 前擁有者送出的規格調整申請不能跟著機器走：核准／套用都會動到現在已經
     # 屬於別人的機器，配額也還算在前擁有者頭上。轉移時一併作廢。
     cancelled = spec_request_repo.cancel_open_spec_change_requests_for_vmid(
-        session=session, vmid=vmid, comment=TRANSFER_CANCEL_MARKER, commit=False
+        session=session,
+        vmid=vmid,
+        comment=TRANSFER_CANCEL_MARKER,
+        commit=False,
+        lock_minutes=gpu_change_guard.apply_lock_minutes,
     )
     if cancelled:
         logger.info(

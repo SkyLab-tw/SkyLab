@@ -212,49 +212,127 @@ def _no_gpu_change_guard_db_lookup(
 def _no_operation_lease_for_test_doubles(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Keep unrelated unit tests isolated from the new persistent lease.
+    """Use real lease logic with an explicit in-memory repository for test doubles.
 
-    Real lease tests use an isolated SQLModel engine, an available application
-    DB, or the explicit ``real_operation_lease`` marker.  Fake sessions and
-    the guarded/blocked unit-test engine use a no-op context here; production
-    code always uses a real Session and never takes this test-only branch.
+    Isolated SQLModel engines and available application DBs use the real
+    repository.  Fake sessions and the blocked unit-test engine use a small
+    in-memory implementation of the same repository contract; acquire, renewal,
+    release, ownership, and expiry are still exercised rather than skipped.
     """
-    from contextlib import contextmanager
+    from datetime import UTC
+    from types import SimpleNamespace
 
+    from app.models.resource_operation_lease import ResourceOperationLease
+    from app.repositories import resource_operation_lease as lease_repo
     from app.services.resource import operation_lease_service as leases
 
-    real_lease = leases.lease
+    names = ("acquire", "renew", "release", "get_lease", "get_active_lease")
+    real = {name: getattr(lease_repo, name) for name in names}
+    store: dict[int, ResourceOperationLease] = {}
     marked_real = request.node.get_closest_marker("real_operation_lease") is not None
 
-    @contextmanager
-    def lease(session, vmid, operation, *, owner=None, ttl_seconds=None):
-        use_real = marked_real
-        if isinstance(session, Session) and not use_real:
-            bind = session.get_bind()
-            bind_engine = getattr(bind, "engine", bind)
-            if bind_engine is not engine:
-                use_real = True
-            else:
-                current_connect = getattr(engine.connect, "__func__", engine.connect)
-                original_connect = getattr(
-                    _APPLICATION_ENGINE_CONNECT, "__func__", _APPLICATION_ENGINE_CONNECT
-                )
-                # The unit-test guard replaces connect with blocked_connect.
-                # A real DB-backed test leaves it intact and therefore uses
-                # the real lease table just like production.
-                use_real = current_connect is original_connect
-        if use_real:
-            kwargs = {} if ttl_seconds is None else {"ttl_seconds": ttl_seconds}
-            with real_lease(
-                session, vmid, operation, owner=owner, **kwargs
-            ):
-                yield owner or leases.current_owner()
-            return
-        # The outer context is only a test double; do not touch a database or
-        # the application engine. Nested calls remain isolated as well.
-        yield owner or leases.current_owner() or leases.new_owner(operation)
+    def as_utc(value):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
-    monkeypatch.setattr(leases, "lease", lease)
+    def use_real(session) -> bool:
+        if marked_real:
+            return True
+        if not isinstance(session, Session):
+            return False
+        bind = session.get_bind()
+        bind_engine = getattr(bind, "engine", bind)
+        if bind_engine is not engine:
+            return True
+        current_connect = getattr(engine.connect, "__func__", engine.connect)
+        original_connect = getattr(
+            _APPLICATION_ENGINE_CONNECT, "__func__", _APPLICATION_ENGINE_CONNECT
+        )
+        return current_connect is original_connect
+
+    real_lease_session = leases._lease_session
+
+    def lease_session(session):
+        if use_real(session):
+            return real_lease_session(session)
+        return (
+            SimpleNamespace(
+                commit=lambda: None, rollback=lambda: None, close=lambda: None
+            ),
+            False,
+        )
+
+    monkeypatch.setattr(leases, "_lease_session", lease_session)
+
+    def acquire(session, *, vmid, operation, owner, expires_at, now):
+        if use_real(session):
+            return real["acquire"](
+                session,
+                vmid=vmid,
+                operation=operation,
+                owner=owner,
+                expires_at=expires_at,
+                now=now,
+            )
+        existing = store.get(vmid)
+        if existing is not None and as_utc(existing.expires_at) > now:
+            same_owner = existing.operation == operation and existing.owner == owner
+            if not same_owner:
+                return False
+        store[vmid] = ResourceOperationLease(
+            vmid=vmid, operation=operation, owner=owner, expires_at=expires_at
+        )
+        return True
+
+    def renew(session, *, vmid, operation, owner, expires_at, now):
+        if use_real(session):
+            return real["renew"](
+                session,
+                vmid=vmid,
+                operation=operation,
+                owner=owner,
+                expires_at=expires_at,
+                now=now,
+            )
+        existing = store.get(vmid)
+        if (
+            existing is None
+            or existing.owner != owner
+            or as_utc(existing.expires_at) <= now
+            or (operation is not None and existing.operation != operation)
+        ):
+            return False
+        existing.expires_at = expires_at
+        return True
+
+    def release(session, *, vmid, operation, owner):
+        if use_real(session):
+            return real["release"](session, vmid=vmid, operation=operation, owner=owner)
+        existing = store.get(vmid)
+        if (
+            existing is not None
+            and existing.operation == operation
+            and existing.owner == owner
+        ):
+            store.pop(vmid, None)
+
+    def get_lease(session, vmid):
+        if use_real(session):
+            return real["get_lease"](session, vmid)
+        return store.get(vmid)
+
+    def get_active_lease(session, vmid, *, now):
+        if use_real(session):
+            return real["get_active_lease"](session, vmid, now=now)
+        existing = store.get(vmid)
+        if existing is not None and as_utc(existing.expires_at) > now:
+            return existing
+        return None
+
+    monkeypatch.setattr(lease_repo, "acquire", acquire)
+    monkeypatch.setattr(lease_repo, "renew", renew)
+    monkeypatch.setattr(lease_repo, "release", release)
+    monkeypatch.setattr(lease_repo, "get_lease", get_lease)
+    monkeypatch.setattr(lease_repo, "get_active_lease", get_active_lease)
 
 
 @pytest.fixture(autouse=True)

@@ -139,6 +139,7 @@ def create_snapshot(
         params["vmstate"] = 1
 
     _end_read_transaction(session)
+    operation_lease_service.ensure_current_owner(session, vmid)
     task = proxmox_service.create_snapshot(node, vmid, resource_type, **params)
 
     audit_service.log_action(
@@ -176,6 +177,7 @@ def delete_snapshot(
     if _is_mining_evidence(snapname) and not _is_admin(user):
         raise PermissionDeniedError(t("snapshot.miningEvidenceProtected"))
 
+    operation_lease_service.ensure_current_owner(session, vmid)
     task = proxmox_service.delete_snapshot(node, vmid, resource_type, snapname)
 
     audit_service.log_action(
@@ -209,6 +211,7 @@ def rollback_snapshot(
 
     _end_read_transaction(session)
     require_snapshot_available(node, vmid, resource_type)
+    operation_lease_service.ensure_current_owner(session, vmid)
     task = proxmox_service.rollback_snapshot(node, vmid, resource_type, snapname)
     # 回滾把 hostpci 也換回快照時的樣子：恢復成最近一次已套用的顯卡調整。快照含
     # 記憶體狀態時機器回滾後是執行中，會拿到「執行中，顯卡未恢復」的警告

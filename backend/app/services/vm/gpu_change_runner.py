@@ -100,7 +100,7 @@ from sqlmodel import Session
 from app.core.config import settings
 from app.core.db import end_read_transaction, engine
 from app.core.i18n import t
-from app.exceptions import BadRequestError, ConflictError
+from app.exceptions import BadRequestError
 from app.infrastructure.proxmox import operations as proxmox_service
 from app.models import AuditAction, SpecChangeGpuSide
 from app.repositories import spec_change_request as spec_change_repo
@@ -331,10 +331,7 @@ def _require_stopped(run: _Run) -> None:
 
 def _assert_lease(run: _Run) -> None:
     """Fail closed before PVE I/O if this attempt lost its lease."""
-    owner = operation_lease_service.current_owner()
-    if owner is None:
-        raise ConflictError(t("spec_change.apply_in_progress"))
-    operation_lease_service.ensure_owner(run.session, run.vmid, owner)
+    operation_lease_service.ensure_current_owner(run.session, run.vmid)
     # Do not leave a read transaction (or a pooled connection) open across a
     # Proxmox call.  Dirty caller work is never committed by this helper.
     end_read_transaction(run.session)

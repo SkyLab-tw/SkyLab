@@ -565,7 +565,8 @@ def _boot_one(
 ) -> None:
     """Boot only after acquiring the same per-VM lease as other PVE writers."""
     if not spec.node:
-        return _boot_one_unlocked(spec=spec, grace=grace)
+        logger.warning("Cannot boot vmid=%s: no node assigned", spec.vmid)
+        return
     entered = False
     try:
         with Session(engine) as session:
@@ -576,7 +577,9 @@ def _boot_one(
                 ttl_seconds=operation_lease_service.DEFAULT_TTL_SECONDS,
             ):
                 entered = True
-                return _boot_one_unlocked(spec=spec, grace=grace)
+                return _boot_one_unlocked(
+                    spec=spec, grace=grace, lease_session=session
+                )
     except ConflictError:
         if entered:
             raise
@@ -588,6 +591,7 @@ def _boot_one_unlocked(
     *,
     spec: _BootSpec,
     grace: timedelta,
+    lease_session: Session,
 ) -> None:
     if not spec.node:
         logger.warning("Cannot boot vmid=%s: no node assigned", spec.vmid)
@@ -600,6 +604,7 @@ def _boot_one_unlocked(
         return
     # 申請單上的節點可能已經過時（顯卡調整會把機器搬到別的節點）：以 PVE 上
     # 實際所在的節點為準；查不到時例外往上拋，不用舊節點硬開
+    operation_lease_service.ensure_current_owner(lease_session, spec.vmid)
     node = str(proxmox_service.find_resource(spec.vmid)["node"])
     if node != spec.node:
         logger.warning(
@@ -610,12 +615,14 @@ def _boot_one_unlocked(
             spec.node,
             node,
         )
+    operation_lease_service.ensure_current_owner(lease_session, spec.vmid)
     proxmox_service.control(node, spec.vmid, spec.resource_type, "start")
     logger.info("Scheduled boot triggered: vmid=%s node=%s", spec.vmid, node)
 
     if spec.resource_type == "lxc":
         from app.services.resource import resource_service
 
+        operation_lease_service.ensure_current_owner(lease_session, spec.vmid)
         with Session(engine) as session:
             resource_service.ensure_lxc_platform_key(
                 session=session,

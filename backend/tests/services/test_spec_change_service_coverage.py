@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.exceptions import (
@@ -663,13 +664,26 @@ def test_run_apply_success_with_start_warning(
 
 
 def test_finish_apply_logs_when_db_write_fails(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    db: Session, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def broken() -> Session:
-        raise RuntimeError("db down")
+    user = _user(db)
+    vmid = _vmid()
+    _resource(db, user=user, vmid=vmid)
+    request = _request(
+        db,
+        user=user,
+        vmid=vmid,
+        status=SpecChangeRequestStatus.approved,
+        apply_started_at=datetime.now(timezone.utc),
+    )
 
-    monkeypatch.setattr(svc, "_open_session", broken)
-    svc._finish_apply(uuid.uuid4(), uuid.uuid4(), 1, changes=["x"])
+    def broken_write(*_args: Any, **_kwargs: Any) -> None:
+        raise OperationalError("write failed", {}, Exception("db down"))
+
+    monkeypatch.setattr(
+        svc.spec_request_repo, "mark_spec_change_apply_failed", broken_write
+    )
+    svc._finish_apply(request.id, user.id, vmid, error="boom")
     assert "Failed to record apply result" in caplog.text
 
 

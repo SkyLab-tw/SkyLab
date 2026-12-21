@@ -25,7 +25,7 @@ from app.api.deps.proxmox import get_resource_info_teaching
 from app.api.routes import resource_details
 from app.core.config import settings
 from app.core.i18n import t
-from app.exceptions import ProxmoxError
+from app.exceptions import ConflictError, ProxmoxError
 from app.main import app
 from app.models import (
     Resource,
@@ -44,6 +44,7 @@ from app.services.network import snapshot_service
 from app.services.proxmox import gpu_assignment_service as gas
 from app.services.proxmox import gpu_service
 from app.services.resource import backup_service, reset_service
+from app.services.resource import operation_lease_service as operation_leases
 from app.services.vm import gpu_change_planner, gpu_change_runner
 from tests.utils.gpu_change_fakes import VMID, FakeGpus, World, memory_session
 
@@ -403,6 +404,45 @@ def _restore_payload() -> dict[str, Any]:
         "volid": "backup:backup/vzdump-qemu-150-2026_12_01-00_00_00.vma.zst",
         "user_id": str(USER_ID),
     }
+
+
+def test_backup_task_blocked_by_real_lease(
+    hooks: SimpleNamespace, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = session.get_bind()
+    monkeypatch.setattr(
+        backup_service, "_open_lease_session", lambda: Session(engine), raising=False
+    )
+    monkeypatch.setattr(backup_service, "_backup_mode", lambda *_args: "stop")
+    calls: list[str] = []
+    monkeypatch.setattr(
+        hooks.pve, "create_backup", lambda *_args, **_kwargs: calls.append("backup"), raising=False
+    )
+    assert operation_leases.acquire(session, VMID, "snapshot", "lease-holder", 60)
+    payload = _reset_payload()
+    payload.update({"storage": "nfs", "notes": "backup"})
+    try:
+        with pytest.raises(ConflictError):
+            backup_service.run_backup_task(uuid.uuid4(), payload)
+        assert calls == []
+    finally:
+        operation_leases.release(session, VMID, "snapshot", "lease-holder")
+
+
+def test_restore_task_blocked_by_real_lease(
+    hooks: SimpleNamespace, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = session.get_bind()
+    monkeypatch.setattr(
+        backup_service, "_open_lease_session", lambda: Session(engine), raising=False
+    )
+    assert operation_leases.acquire(session, VMID, "snapshot", "lease-holder", 60)
+    try:
+        with pytest.raises(ConflictError):
+            backup_service.run_restore_task(uuid.uuid4(), _restore_payload())
+        assert hooks.calls == []
+    finally:
+        operation_leases.release(session, VMID, "snapshot", "lease-holder")
 
 
 def test_reset_restores_gpus_before_starting(hooks: SimpleNamespace) -> None:
