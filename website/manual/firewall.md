@@ -150,6 +150,12 @@ None of these buttons change any firewall rule.
 - Published URLs are not indexed by search engines unless their owner turns indexing on, and URLs published before this option existed start with it off. URLs that a course environment creates for students are never indexed. Leaving indexing off only asks search engines not to list the site: anyone with the URL can still open it, so use the firewall to keep a service private. A site that was already listed drops out of search results after the search engine next visits it.
 - Group positions and collapsed groups are stored in this browser; single-machine positions are stored on the server.
 
+### Reserved comments and administrator recovery
+
+New user comments cannot begin with `SkyLab:` after surrounding whitespace is trimmed. Existing comments are checked for the reserved marker at the start of the string: recognized platform-managed formats remain protected through their normal management path, while a malformed reserved comment at the start of the string can be updated or deleted by an administrator through the rule APIs, with successful recovery audited. Non-admin resource managers cannot use that recovery path; leading whitespace does not make an existing comment a reserved platform marker.
+
+Class and quick-practice network comments use an opaque scope, which is not necessarily a UUID: forms such as `abc`, `c1`, `legacy-scope` and the current eight-character UUID prefix remain recognized managed rules. The regular connection parser does not treat those environment comments as ordinary connections; the topology parser handles them separately.
+
 ## Related
 
 - [Resource detail](/manual/resource-detail) — the same connection dialog and the machine's published services

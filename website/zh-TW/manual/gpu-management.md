@@ -74,6 +74,12 @@ GPU 管理列出各 PVE 連線上設定好的 PCI 資源映射（GPU 映射）�
 - SkyLab 把 GPU 掛到它建立的機器時，如果那台機器的機型是 q35，會一併開啟 PCI-Express（`pcie=1`）。PVE 只有 q35 支援 PCI-Express，其他機型（PVE 預設是 i440fx）仍以一般 PCI 裝置掛載。建立出來的機器沿用克隆來源範本的機型。
 - 頁面會在背景自動更新。
 
+## 選項與預留
+
+GPU 選項讀取與寫入驗證共用同一個機器層級調整政策。會依每個 concrete vGPU profile 個別評估，因此空白預設若會變成 no-op，也不會遮住其他有效的替代 profile。預留以 `(connection_id, node, mapping_id, mdev_profile)` 為範圍；已核准的 GPU 搬移也會預留實際選定的目標 storage。移動驗證時若讀不到 exact storage 足跡，操作會 fail closed。
+
+對 fixed-spec 課堂機器，課堂成員可以讀取目前的 GPU 卡，回應為 `adjustable=false` 與 `locked_reason="fixed_spec"`；但不能讀取 `/gpu-options` 或執行 GPU 寫入。只要刪除 mapping 的請求已送出，無論成功或失敗，`finally` 區塊都會使所有資源詳情的 GPU／選項快取失效。
+
 ## 相關頁面
 
 - [申請審核](/zh-TW/manual/request-review) — GPU 申請只會放到還有空位的節點

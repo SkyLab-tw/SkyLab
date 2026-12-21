@@ -209,3 +209,13 @@ A VM's GPUs are changed through a spec change request of their own: the owner as
 The GPUs a machine actually has are always read from PVE; these rows only describe a request. What a machine should have after a reset, a snapshot rollback or a backup restore is the `requested` list of its most recently applied GPU change.
 
 The migration is idempotent in both directions. The downgrade deletes every GPU change first (comparing `change_type::text`, so it also works on a database that never had the value), which removes their GPU rows through the cascade, then drops the table and the two columns. The `gpu` enum value stays, because PostgreSQL cannot remove an enum value; nothing uses it once the code is downgraded. The GPUs attached on PVE are not touched.
+
+## Operation leases and GPU move reservations (`oplease01_vm_ops`, `gpustor01_gpu_move_storage`)
+
+`resource_operation_leases` is the cross-process per-VM mutex for PVE configuration changes. Its columns are `vmid` (primary key), `operation`, `owner` (the unique token for this operation attempt), and `expires_at` (timezone-aware), with `ix_resource_operation_leases_expires_at`. Acquire and release are short transactions; the PVE call happens after the acquire transaction commits. An expired row may be taken by another operation, and the owner check prevents an old owner from releasing a replacement lease.
+
+`spec_change_requests.target_storage` is nullable text (up to 255 characters). For a GPU move, `NULL` is the legacy/unbackfilled state (non-moving requests also leave it `NULL`); `""` is the explicit shared-disk sentinel for a move with no local disks and no target pool; a non-empty value is the selected target storage. Approval/backfill and apply revalidate move rows in the allocation transaction. GPU reservations are scoped by `(connection_id, node, mapping_id, mdev_profile)`. GPU move storage validation uses exact VM footprints and fails closed when they are unreadable; general placement previews retain their existing approximate semantics.
+
+## Cancellation metadata (`cancel01_spec_change`)
+
+`cancel01_spec_change` adds the nullable columns `cancelled_by_id` (FK to `user.id`, `ON DELETE SET NULL`, indexed), `cancelled_at` (timezone-aware), and `cancel_comment`. The explicit cancellation path records the canceller, timestamp, and note without replacing `reviewer_id` or `reviewed_at`. It also writes the legacy `review_comment` cancellation marker for older clients; that marker is not a preserved original review note. Some automatic cancellation paths leave `cancelled_by_id` NULL. The migration is idempotent and its parent is `gpustor01_gpu_move_storage`.

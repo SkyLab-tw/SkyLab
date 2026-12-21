@@ -173,6 +173,12 @@ An approved expiry extension, or an approved change to no expiry, takes effect i
 - Requests whose machine was deleted (including moved to the Recycle Bin) or converted to a template are no longer listed; when the machine is restored from the Recycle Bin, its request is listed again.
 - You can submit at most 20 requests per minute.
 
+### Request status and cancellation details
+
+`can_apply` and `can_cancel` come from the backend and include database apply locks and background-task state. For an interrupted request, the frontend fails closed when the corresponding flag is missing. On the resource detail page, if the request list cannot be refreshed, apply and cancel actions are also disabled; refresh before trying again.
+
+The detail view shows the canceller, cancellation time and cancellation note separately from the original review fields. The request keeps the original reviewer and review timestamp; the legacy `review_comment` cancellation marker is not an original review note. Disk changes use an absolute `requested_disk` target in GB; the backend rechecks the current disk before calculating the increment, and the deprecated relative `disk_size` `+NG` field is rejected by the admin update API.
+
 ## Related
 
 - [My Resources](/manual/my-resources) — use the machines your requests created

@@ -74,6 +74,12 @@ Administrators only. The page lives in the administrator settings sidebar, and t
 - When SkyLab attaches a GPU to a machine it creates, it also turns on PCI-Express (`pcie=1`) if that machine's machine type is q35. PVE only supports PCI-Express on q35, so on any other machine type (PVE defaults to i440fx) the GPU is attached as a plain PCI device. A created machine keeps the machine type of the template it is cloned from.
 - The page refreshes automatically in the background.
 
+## Options and reservations
+
+GPU option reads and write validation share the same machine-level adjustability policy. Options are evaluated per concrete vGPU profile, so a blank default that would be a no-op does not hide a valid alternate profile. Reservations are scoped by `(connection_id, node, mapping_id, mdev_profile)`; approved GPU moves also reserve the selected target storage. If exact storage footprints cannot be read during move validation, the operation fails closed.
+
+For fixed-spec class machines, class members can read the current GPU card with `adjustable=false` and `locked_reason="fixed_spec"`; they cannot read `/gpu-options` or perform GPU writes. Once a mapping delete request is sent, all cached resource-detail GPU and option reads are invalidated in a `finally` block, whether the request succeeds or fails.
+
 ## Related
 
 - [Request Review](/manual/request-review) — GPU requests are placed on nodes that still have a free slot

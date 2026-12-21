@@ -128,6 +128,10 @@ A GPU change asks to give a VM a GPU, to change its GPU for another one, or to r
 - A creation request with no end date, once approved, holds the node's resources and the requested GPU from its start time onward, and the resource assessment is calculated over that range. Before approving, make sure the machine really has to run long term.
 - When an expiry is extended or removed, the approval is refused if someone else's approved GPU request, not started yet, falls in the added period; the message says from which day that request starts.
 
+### Cancellation and direct changes
+
+An administrator cancelling a direct GPU change does not overwrite the original reviewer or review timestamp. The request separately records `cancelled_by_id`, `cancelled_at` and `cancel_comment`, and the UI shows the canceller and cancellation details in their own section. For compatibility with older clients, `review_comment` is also set to the cancellation marker; it is not a preserved original review note. Direct-specific confirmation is used for administrator cancellation; ordinary cancellation behavior is unchanged.
+
 ## Related
 
 - [My Requests](/manual/my-requests) — where users submit creation requests and follow them

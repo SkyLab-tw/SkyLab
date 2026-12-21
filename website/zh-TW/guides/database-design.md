@@ -209,3 +209,13 @@ batch 的 `timing.total_seconds` 為接受執行到所有 child runs 進入終�
 機器實際掛著哪些顯卡一律讀 PVE；這些列只描述申請。重置、快照回滾或從備份還原之後，機器應該掛的是它最近一次已套用的顯卡調整的 `requested` 清單。
 
 這個 migration 升版、降版都可以重複執行。降版會先刪掉所有顯卡調整（比對的是 `change_type::text`，所以從沒有這個值的資料庫也能跑），它們的顯卡列經由 cascade 一起刪除，再拿掉這張表與那兩個欄位。`gpu` 這個 enum 值會留著，因為 PostgreSQL 不能刪除 enum 值；降版後的程式不會用到它。PVE 上已經掛著的顯卡不受影響。
+
+## 操作租約與 GPU 搬移預留（`oplease01_vm_ops`、`gpustor01_gpu_move_storage`）
+
+`resource_operation_leases` 是跨程式、以 VM 為範圍的 PVE 設定變更互斥鎖。欄位為 `vmid`（主鍵）、`operation`、`owner`（本次操作的唯一 token）與 `expires_at`（帶時區），並有 `ix_resource_operation_leases_expires_at` 索引。取得與釋放都是短交易，PVE 呼叫在取得交易 commit 後執行；過期列可由其他操作接管，舊擁有者也不能釋放別人的租約。
+
+`spec_change_requests.target_storage` 是可為 NULL、最長 255 字元的文字欄位。對 GPU 搬移而言，`NULL` 是舊資料尚未 backfill 的狀態（不搬移的申請也會維持 NULL）；`""` 是明確的共用磁碟 sentinel，表示搬移沒有本機磁碟、也不需要目標 pool；非空值是實際選定的目標 storage。核准／backfill 與套用會在 allocation transaction 中重新驗證搬移申請。GPU 預留以 `(connection_id, node, mapping_id, mdev_profile)` 為範圍；GPU 搬移的 storage 檢查使用 exact VM 足跡，讀不到時 fail closed，不退回只有開機碟的 `maxdisk`；一般 placement 預覽仍保留既有近似語意。
+
+## 取消元資料（`cancel01_spec_change`）
+
+`cancel01_spec_change` 新增可為 NULL 的 `cancelled_by_id`（參照 `user.id`、`ON DELETE SET NULL` 並建立索引）、帶時區的 `cancelled_at` 與 `cancel_comment`。透過取消 API 會紀錄取消者、時間與備註，但不取代 `reviewer_id` 或 `reviewed_at`；為相容舊版用戶端，也會把 `review_comment` 寫成取消標記，它不是保留的原始審核備註。部分自動取消路徑可能沒有取消者，因此 `cancelled_by_id` 可為 NULL。migration 可重複執行，父版本是 `gpustor01_gpu_move_storage`。

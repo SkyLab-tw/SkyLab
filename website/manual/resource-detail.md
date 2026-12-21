@@ -291,6 +291,12 @@ Administrators change GPUs directly on this card. Each GPU the machine has gets 
 - A machine with no expiry shows **Unlimited** as its **Expiry date** on the **Lifecycle** card and has no **Request extension** button; to give it an expiry date, ask an administrator to adjust it.
 - Idle machines (CPU stays low for a long time) are shut down after a grace period; **Idle detection** shows how long the machine has been idle.
 
+### Request state, disk targets and cancellation
+
+Disk changes use an absolute `requested_disk` target in GB. The backend reads the current disk again before calculating the increment and rejects a target that is not larger; the deprecated relative `disk_size` `+NG` field is rejected by the admin update API. On this page, if the request list cannot be refreshed, apply and cancel actions are disabled until the state is known; interrupted requests also fail closed when their action flags are missing.
+
+Cancellation is recorded separately from the original review. My Requests and Request Review show the canceller, cancellation time and note; the request keeps the original reviewer and review timestamp, while the legacy `review_comment` cancellation marker is not an original review note. GPU move requests also preserve the selected target storage and recheck it before applying; legacy requests are backfilled and capacity-checked in the same allocation transaction.
+
 ## Related
 
 - [My Resources](/manual/my-resources) — power actions, console and deletion
