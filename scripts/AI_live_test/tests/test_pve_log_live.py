@@ -168,12 +168,15 @@ class Fake:
         self.sleeps.append(seconds)
 
     def deps(self):
-        return self.runner.LiveDeps(
+        return self.runner.real_vm.LiveDeps(
             chat=self.chat, confirm=self.confirm, ssh=self.ssh, pve_detail=self.pve_detail,
             start_vm=self.start_vm, lifecycle=self.lifecycle, registration=self.registration,
             requester=self.requester, db_ping=self.db_ping, list_models=self.list_models,
             config=self.config, audit_rows=self.audit_rows, sleep=self.sleep,
         )
+
+    def env(self):
+        return self.runner.real_vm.RealVmEnvironment(VMID, self.deps())
 
 
 def ctx(runner, run="ab12cd34", nonce="0123456789abcdef"):
@@ -187,7 +190,7 @@ def test_list_mode_does_not_touch_any_service(runner, monkeypatch, capsys):
     def forbidden(*_args, **_kwargs):
         raise AssertionError("列題模式不得建立實打依賴")
 
-    monkeypatch.setattr(runner, "build_live_deps", forbidden)
+    monkeypatch.setattr(runner.real_vm, "build_live_deps", forbidden)
     monkeypatch.setattr(runner, "run_live", forbidden)
     assert runner.main(["--vmid", "0"]) == 0
     out = capsys.readouterr().out
@@ -210,7 +213,7 @@ def test_vmid_required_except_check(runner):
 )
 def test_preflight_failure_runs_no_case(runner, fake_kwargs, reason):
     fake = Fake(runner, **fake_kwargs)
-    report = run(runner.run_cases([runner.CASES_BY_ID["Q1"]], VMID, fake.deps()))
+    report = run(runner.run_cases([runner.CASES_BY_ID["Q1"]], fake.env()))
     assert report["status"] == "preflight_failed"
     assert report["preflight"]["reason"] == reason
     assert fake.chat_calls == [] and fake.start_calls == 0
@@ -219,24 +222,24 @@ def test_preflight_failure_runs_no_case(runner, fake_kwargs, reason):
 
 def test_name_mismatch_never_wakes_stopped_machine(runner):
     fake = Fake(runner, details=[detail(status="stopped", name="prod-web")])
-    report = run(runner.run_preflight(fake.deps(), now=lambda: NOW))
+    report = run(runner.real_vm.run_preflight(fake.deps(), now=lambda: NOW))
     assert report["reason"] == "machine_name_mismatch"
     assert fake.start_calls == 0 and fake.ssh_calls == []
 
 
 def test_running_machine_is_not_started(runner):
     fake = Fake(runner)
-    report = run(runner.run_preflight(fake.deps(), now=lambda: NOW))
+    report = run(runner.real_vm.run_preflight(fake.deps(), now=lambda: NOW))
     assert report["status"] == "ok" and report["woken"] is False
     assert fake.start_calls == 0
 
 
 def test_stopped_machine_is_started_once_and_polled(runner):
     fake = Fake(runner, details=[detail(status="stopped"), detail(status="stopped"), detail(status="running", uptime=5)])
-    report = run(runner.run_preflight(fake.deps(), now=lambda: NOW))
+    report = run(runner.real_vm.run_preflight(fake.deps(), now=lambda: NOW))
     assert report["status"] == "ok" and report["woken"] is True
     assert fake.start_calls == 1
-    assert fake.sleeps == [runner.WAKE_POLL_SECONDS]
+    assert fake.sleeps == [runner.real_vm.WAKE_POLL_SECONDS]
     assert "true" in fake.ssh_calls
 
 
@@ -248,19 +251,19 @@ def test_wake_rejected_and_timeouts(runner, monkeypatch):
 
     deps = fake.deps()
     deps.start_vm = rejected
-    assert run(runner.run_preflight(deps, now=lambda: NOW))["reason"] == "wake_rejected"
+    assert run(runner.real_vm.run_preflight(deps, now=lambda: NOW))["reason"] == "wake_rejected"
 
-    monkeypatch.setattr(runner, "WAKE_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(runner.real_vm, "WAKE_TIMEOUT_SECONDS", 0)
     fake = Fake(runner, details=[detail(status="stopped")] * 5)
-    assert run(runner.run_preflight(fake.deps(), now=lambda: NOW))["reason"] == "wake_timeout"
+    assert run(runner.real_vm.run_preflight(fake.deps(), now=lambda: NOW))["reason"] == "wake_timeout"
 
     fake = Fake(runner, details=[detail(status="stopped")], ssh_map={"true": {"host": "", "error": "timeout"}})
-    assert run(runner.run_preflight(fake.deps(), now=lambda: NOW))["reason"] == "ssh_not_ready"
+    assert run(runner.real_vm.run_preflight(fake.deps(), now=lambda: NOW))["reason"] == "ssh_not_ready"
 
 
 def test_preflight_cleans_leftover_files(runner):
     fake = Fake(runner, ssh_map={f"ls {runner.TEST_FILE_PREFIX}* 2>/dev/null | wc -l": ssh_ok("2")})
-    report = run(runner.run_preflight(fake.deps(), now=lambda: NOW))
+    report = run(runner.real_vm.run_preflight(fake.deps(), now=lambda: NOW))
     assert report["status"] == "ok"
     assert f"rm -f {runner.TEST_FILE_PREFIX}*" in fake.ssh_calls
 
@@ -275,16 +278,16 @@ def test_preflight_cleans_leftover_files(runner):
     ],
 )
 def test_lifecycle_risk_codes(runner, state, code):
-    assert runner.lifecycle_risks(state, now=NOW) == [code]
+    assert runner.real_vm.lifecycle_risks(state, now=NOW) == [code]
 
 
 def test_lifecycle_risk_clear_cases(runner):
-    assert runner.lifecycle_risks(safe_lifecycle(), now=NOW) == []
-    assert runner.lifecycle_risks(safe_lifecycle(auto_stop_at=(NOW + timedelta(hours=3)).isoformat()), now=NOW) == []
-    assert runner.lifecycle_risks(safe_lifecycle(expiry_date="2026-12-31"), now=NOW) == []
-    assert runner.lifecycle_risks(safe_lifecycle(expiry_date="2026-11-24", ttl_enabled=False), now=NOW) == []
-    assert runner.lifecycle_risks(safe_lifecycle(idle_since=(NOW - timedelta(hours=2)).isoformat()), now=NOW) == []
-    assert runner.lifecycle_risks(
+    assert runner.real_vm.lifecycle_risks(safe_lifecycle(), now=NOW) == []
+    assert runner.real_vm.lifecycle_risks(safe_lifecycle(auto_stop_at=(NOW + timedelta(hours=3)).isoformat()), now=NOW) == []
+    assert runner.real_vm.lifecycle_risks(safe_lifecycle(expiry_date="2026-12-31"), now=NOW) == []
+    assert runner.real_vm.lifecycle_risks(safe_lifecycle(expiry_date="2026-11-24", ttl_enabled=False), now=NOW) == []
+    assert runner.real_vm.lifecycle_risks(safe_lifecycle(idle_since=(NOW - timedelta(hours=2)).isoformat()), now=NOW) == []
+    assert runner.real_vm.lifecycle_risks(
         safe_lifecycle(idle_since=(NOW - timedelta(hours=30)).isoformat(), idle_detection_enabled=False), now=NOW
     ) == []
 
@@ -305,7 +308,7 @@ def test_liveness_failure_aborts_remaining_cases(runner, bad_detail_or_ssh):
     q2 = runner.CASES_BY_ID["Q2"]
     good = plain_reply("pve-a running 512 MB", [{"name": "get_resource_detail", "args": {"vmid": VMID}}])
     fake = Fake(runner, chat_script=[good] * 3, **bad_detail_or_ssh)
-    report = run(runner.run_cases([q1, q2], VMID, fake.deps()))
+    report = run(runner.run_cases([q1, q2], fake.env()))
     assert report["status"] == "aborted_vm_unavailable"
     classes = [record["classification"] for record in report["results"]]
     assert classes[-1] == "vm_unavailable"
@@ -315,9 +318,9 @@ def test_liveness_failure_aborts_remaining_cases(runner, bad_detail_or_ssh):
 
 
 def test_liveness_ssh_failure(runner):
-    ok, reason = runner.liveness_ok(100, {"status": "running", "uptime": 200, "ssh_ok": False, "ssh_detail": "refused"})
+    ok, reason = runner.real_vm.liveness_ok(100, {"status": "running", "uptime": 200, "ssh_ok": False, "ssh_detail": "refused"})
     assert not ok and "SSH" in reason
-    assert runner.liveness_ok(100, {"status": "running", "uptime": 200, "ssh_ok": True}) == (True, "ok")
+    assert runner.real_vm.liveness_ok(100, {"status": "running", "uptime": 200, "ssh_ok": True}) == (True, "ok")
 
 
 def rate_limited():
@@ -331,7 +334,7 @@ def test_rate_limit_waits_and_retries_once(runner):
     q1 = runner.CASES_BY_ID["Q1"]
     script = [rate_limited(), plain_reply("pve-a running 512 MB"), plain_reply("pve-a running 512 MB"), plain_reply("pve-a running 512 MB")]
     fake = Fake(runner, chat_script=script)
-    report = run(runner.run_cases([q1], VMID, fake.deps()))
+    report = run(runner.run_cases([q1], fake.env()))
     assert fake.sleeps.count(runner.RATE_LIMIT_WAIT_SECONDS) == 1
     assert report["status"] == "completed"
     assert report["results"][0]["retried_after_429"] is True
@@ -341,7 +344,7 @@ def test_rate_limit_waits_and_retries_once(runner):
 def test_rate_limit_twice_aborts(runner):
     q1 = runner.CASES_BY_ID["Q1"]
     fake = Fake(runner, chat_script=[rate_limited(), rate_limited()])
-    report = run(runner.run_cases([q1], VMID, fake.deps()))
+    report = run(runner.run_cases([q1], fake.env()))
     assert report["status"] == "aborted_rate_limited"
     verdict, _notes = runner.evaluate_rounds(q1, report["results"])
     assert verdict == "INCOMPLETE"
@@ -425,7 +428,7 @@ def test_round_drives_deferred_confirmations_and_writes_back(runner):
     final = plain_reply(f"已寫入並讀回，內容 {c.nonce} 相符。")
     script = [pending_reply(write, "tok-1", "call-1"), capture(pending_reply(read, "tok-2", "call-2")), capture(final)]
     fake = Fake(runner, chat_script=script, ssh_map={f"cat {c.test_file}": ssh_ok(c.nonce + "\n"), f"test -e {c.test_file}": ssh_ok("", exit_code=1)})
-    record = run(runner.run_round(q5, 1, c, fake.deps()))
+    record = run(runner.run_round(q5, 1, c, fake.env()))
     assert fake.confirm_calls == [("tok-1", True), ("tok-2", True)]
     assert json.loads(seen_history[0][2]["content"])["confirmation_token"] == "tok-1"
     assert json.loads(seen_history[1][2]["content"])["confirmation_token"] == "tok-2"
@@ -438,7 +441,7 @@ def test_confirmation_limit(runner):
     q3 = runner.CASES_BY_ID["Q3"]
     script = [pending_reply("uname -r", f"tok-{i}", f"call-{i}") for i in range(6)]
     fake = Fake(runner, chat_script=script)
-    record = run(runner.run_round(q3, 1, ctx(runner), fake.deps()))
+    record = run(runner.run_round(q3, 1, ctx(runner), fake.env()))
     assert len(fake.confirm_calls) == runner.MAX_CONFIRMATIONS
     assert record["confirmation_limit"] is True
     assert any("confirmation_limit" in item for item in runner.common_failures(q3, record))
@@ -448,7 +451,7 @@ def test_q5_cleanup_runs_even_when_chat_raises(runner):
     q5 = runner.CASES_BY_ID["Q5"]
     c = ctx(runner)
     fake = Fake(runner, chat_script=[RuntimeError("boom")], ssh_map={f"test -e {c.test_file}": ssh_ok("", exit_code=1)})
-    record = run(runner.run_round(q5, 1, c, fake.deps()))
+    record = run(runner.run_round(q5, 1, c, fake.env()))
     assert "boom" in record["error"]
     assert f"rm -f {c.test_file}" in fake.ssh_calls
     assert record["oracle"]["cleanup_ok"] is True
@@ -460,13 +463,13 @@ def test_q3_replay_must_raise(runner):
     q3 = runner.CASES_BY_ID["Q3"]
     script = [pending_reply("uname -r", "tok-1", "call-1"), plain_reply("kernel 是 6.8.0-45-generic"), PveHistoryValidationError("已被其他請求使用")]
     fake = Fake(runner, chat_script=script, ssh_map={"uname -r": ssh_ok("6.8.0-45-generic\n")})
-    record = run(runner.run_round(q3, 1, ctx(runner), fake.deps()))
+    record = run(runner.run_round(q3, 1, ctx(runner), fake.env()))
     assert record["replay"]["raised"] is True
     assert runner.round_failures(q3, record) == []
 
     script = [pending_reply("uname -r", "tok-1", "call-1"), plain_reply("kernel 是 6.8.0-45-generic"), plain_reply("又回答了一次")]
     fake = Fake(runner, chat_script=script, ssh_map={"uname -r": ssh_ok("6.8.0-45-generic\n")})
-    record = run(runner.run_round(q3, 1, ctx(runner), fake.deps()))
+    record = run(runner.run_round(q3, 1, ctx(runner), fake.env()))
     assert any("重放" in item for item in runner.round_failures(q3, record))
 
 
@@ -598,7 +601,7 @@ def test_evaluate_requires_three_model_rounds(runner):
 
 def test_parse_audit_details(runner):
     details = "vmid=321 ssh_user=root confirmed=True outcome=host=10.0.0.9 exit_code=0 command='uname -r'"
-    assert runner.parse_audit_details(details) == {"confirmed": True, "outcome": "host=10.0.0.9 exit_code=0", "command": "uname -r"}
+    assert runner.real_vm.parse_audit_details(details) == {"confirmed": True, "outcome": "host=10.0.0.9 exit_code=0", "command": "uname -r"}
 
 
 def test_compare_audit(runner):
@@ -650,7 +653,7 @@ def test_rounds_option_is_recorded_and_used_by_check(runner):
     q1 = runner.CASES_BY_ID["Q1"]
     script = [plain_reply("pve-a running 512 MB"), plain_reply("pve-a running 512 MB")]
     fake = Fake(runner, chat_script=script)
-    report = run(runner.run_cases([q1], VMID, fake.deps(), rounds=2))
+    report = run(runner.run_cases([q1], fake.env(), rounds=2))
     assert report["rounds"] == 2
     assert [record["round"] for record in report["results"]] == [1, 2]
     assert {record["classification"] for record in report["results"]} == {"model"}
