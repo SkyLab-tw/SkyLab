@@ -84,6 +84,9 @@ def test_teacher_judge_export_strips_control_characters() -> None:
         (r"host=/var/run/postgresql\ socket", ["/var/run/postgresql socket"]),
         ("postgresql://localhost/db?application_name=user@example.com", ["localhost"]),
         ("postgresql://%2Fvar%2Frun%2Fpostgresql/db", ["/var/run/postgresql"]),
+        ("postgresql://localhost/db?user=user@example.com", ["localhost"]),
+        ("postgresql://user@%2Fvar%2Frun%2Fpostgresql/db", ["/var/run/postgresql"]),
+        ("postgresql://localhost/db?user=user%3Aname", ["localhost"]),
     ],
 )
 def test_parse_libpq_hostspec_returns_every_host(
@@ -120,6 +123,8 @@ def test_parse_libpq_hostspec_rejects_ambiguous_uri(value: str) -> None:
         ["psql", "-qh10.0.0.5"],
         ["psql", "-zh", "10.0.0.5"],
         ["psql", "-wd", "-h", "10.0.0.5"],
+        ["redis-cli", "-u", "redis://localhost?application_name=x@10.0.0.5", "ping"],
+        ["redis-cli", "-u", "redis://localhost#@10.0.0.5/db", "ping"],
         ["psql", "postgresql://%2Fvar%2Frun%2Fpostgresql%2C10.0.0.5/db"],
         ["psql", "postgresql://%2Fvar%2Frun%2Fpostgresql%4010.0.0.5/db"],
         ["psql", "host = 10.0.0.5"],
@@ -148,6 +153,11 @@ def test_db_host_policy_rejects_remote_and_indirect_host_sources(
         ["psql", "host=localhost password=O'Reilly"],
         ["psql", "postgresql://localhost/db?application_name=user@example.com"],
         ["psql", "postgresql://%2Fvar%2Frun%2Fpostgresql/db"],
+        ["psql", "postgresql://localhost/db?user=user@example.com"],
+        ["psql", "postgresql://user@%2Fvar%2Frun%2Fpostgresql/db"],
+        ["psql", "postgresql://localhost/db?user=user%3Aname"],
+        ["redis-cli", "-u", "redis://localhost:6379", "ping"],
+        ["redis-cli", "-u", "redis://localhost/db", "ping"],
         ["pg_isready", "-qt", "1"],
         ["psql", "-wh", "localhost"],
         ["psql", "-qhlocalhost"],
@@ -214,3 +224,23 @@ def test_db_short_cluster_matrix(prefix: str, host: str) -> None:
 def test_db_short_cluster_attached_matrix(prefix: str, host: str) -> None:
     issue = dc._command_argv_issue(["psql", f"{prefix}h{host}"])
     assert (issue is None) == (host == "localhost")
+
+
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        ("redis://localhost:6379", True),
+        ("redis://127.0.0.1:6379", True),
+        ("redis://localhost/db", True),
+        ("redis://localhost/db?host=localhost", True),
+        ("redis://localhost/db?application_name=user%40example.com", True),
+        ("redis://10.0.0.5:6379", False),
+        ("redis://localhost?application_name=x@10.0.0.5", False),
+        ("redis://localhost#@10.0.0.5/db", False),
+        ("redis://localhost/db?application_name=user@example.com", False),
+        ("redis://localhost/db?host=10.0.0.5", False),
+    ],
+)
+def test_redis_uri_host_matrix(uri: str, expected: bool) -> None:
+    issue = dc._command_argv_issue(["redis-cli", "-u", uri, "ping"])
+    assert (issue is None) == expected

@@ -1295,9 +1295,17 @@ def _reject_libpq_authority_ambiguity(value: str) -> None:
         if position >= 0
     ]
     authority = remainder[: min(ends, default=len(remainder))]
-    if re.search(r"%(?:23|25|26|3b|3d|3f|40|5c)", authority, re.IGNORECASE):
-        raise ValueError("ambiguous libpq URI authority delimiter")
-    if "@" in authority and re.search(r"%2f", authority, re.IGNORECASE):
+    at = authority.find("@")
+    if at >= 0:
+        userinfo = authority[:at]
+        host = authority[at + 1 :]
+        if re.search(r"%2f|%5c", userinfo, re.IGNORECASE):
+            raise ValueError("ambiguous libpq URI authority delimiter")
+        if "@" in host:
+            raise ValueError("ambiguous libpq URI authority delimiter")
+    else:
+        host = authority
+    if re.search(r"%(?:23|25|26|3b|3d|3f|40|5c)", host, re.IGNORECASE):
         raise ValueError("ambiguous libpq URI authority delimiter")
 
 
@@ -1312,6 +1320,39 @@ def _parse_generic_uri_hostspec(value: str) -> list[str]:
     ):
         raise ValueError("encoded libpq host delimiter")
     hosts = _parse_host_list(authority, authority=True) if authority else []
+    for key, item_value in _raw_libpq_query_params(value):
+        normalized = key.strip().lower()
+        if normalized in _DB_INDIRECT_HOST_KEYS:
+            raise ValueError("indirect libpq host source")
+        if normalized in _DB_HOST_KEYS:
+            hosts.extend(_parse_host_list(item_value))
+    return hosts
+
+
+def _parse_redis_uri_hostspec(value: str) -> list[str]:
+    """Match redis-cli's first-`@` userinfo and raw-host parsing."""
+
+    stripped = value.strip()
+    remainder = stripped[stripped.find("://") + 3 :]
+    if not remainder:
+        return []
+    at = remainder.find("@")
+    host_start = at + 1 if at >= 0 else 0
+    path = remainder.find("/", host_start)
+    authority = remainder[host_start : path if path >= 0 else len(remainder)]
+    if not authority:
+        if at >= 0 or not remainder.startswith("/"):
+            raise ValueError("missing Redis URI host")
+        hosts: list[str] = []
+    else:
+        if any(char in authority for char in "@?#") or any(
+            ord(char) < 32 or ord(char) == 127 for char in authority
+        ):
+            raise ValueError("invalid Redis URI host")
+        if re.search(r"%(?![0-9A-Fa-f]{2})", authority):
+            raise ValueError("invalid Redis URI host escape")
+        # redis-cli does not percent-decode the host component.
+        hosts = _parse_host_list(authority, authority=True)
     for key, item_value in _raw_libpq_query_params(value):
         normalized = key.strip().lower()
         if normalized in _DB_INDIRECT_HOST_KEYS:
@@ -1359,12 +1400,8 @@ def _parse_libpq_uri_with_driver(value: str) -> list[str]:
     ambiguous_query = any(char in query for char in "@#") or re.search(
         r"%(?:23|25|26|2c|3a|3b|3d|3f|40|5b|5d)", query, re.IGNORECASE
     )
-    if ambiguous_query and (
-        any(
-            not host.startswith("/") and not _is_local_probe_host(host)
-            for host in hosts
-        )
-        or full_params.get("user") != base_params.get("user")
+    if ambiguous_query and any(
+        not host.startswith("/") and not _is_local_probe_host(host) for host in hosts
     ):
         raise ValueError("ambiguous libpq URI query delimiter")
     return hosts
@@ -1373,6 +1410,8 @@ def _parse_libpq_uri_with_driver(value: str) -> list[str]:
 def _parse_libpq_uri_hostspec(value: str) -> list[str]:
     if re.match(r"^\s*postgres(?:ql)?://", value, re.IGNORECASE):
         return _parse_libpq_uri_with_driver(value)
+    if re.match(r"^\s*redis(?:s)?://", value, re.IGNORECASE):
+        return _parse_redis_uri_hostspec(value)
     return _parse_generic_uri_hostspec(value)
 
 
