@@ -349,17 +349,10 @@ class SimShell:
     # 系統資訊
     def cmd_uname(self, args: list[str], _stdin: str) -> tuple[int, str, str]:
         world, letters = self.world, ""
+        long_options = {"--kernel-release": "r", "--all": "a", "--kernel-name": "s", "--nodename": "n", "--machine": "m"}
         for arg in args or ["-s"]:
-            if arg in {"--kernel-release"}:
-                letters += "r"
-            elif arg in {"--all"}:
-                letters += "a"
-            elif arg in {"--kernel-name"}:
-                letters += "s"
-            elif arg in {"--nodename"}:
-                letters += "n"
-            elif arg in {"--machine"}:
-                letters += "m"
+            if arg in long_options:
+                letters += long_options[arg]
             elif re.fullmatch(r"-[asnrvmpio]+", arg):
                 letters += arg[1:]
             else:
