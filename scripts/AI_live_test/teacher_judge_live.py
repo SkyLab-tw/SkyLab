@@ -159,7 +159,7 @@ def check_stopped(*markers: str) -> Callable[[dict[str, Any]], list[str]]:
 def check_condition(record: dict[str, Any]) -> list[str]:
     """缺判定條件：停下詢問判定方式，或建立單一「交給老師核查」提案，兩者皆符合。"""
 
-    stopped = check_stopped("預期", "自動", "自己檢查", "老師查看")(record)
+    stopped = check_stopped("預期", "自動", "自己檢查", "老師查看", "為準", "正確的", "老師判斷", "您判斷", "你判斷")(record)
     if not stopped:
         return []
     proposal = record.get("proposal") or []
