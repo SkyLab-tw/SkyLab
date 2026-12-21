@@ -177,7 +177,7 @@ An approved expiry extension, or an approved change to no expiry, takes effect i
 
 `can_apply` and `can_cancel` come from the backend and include database apply locks and background-task state. For an interrupted request, the frontend fails closed when the corresponding flag is missing. On the resource detail page, if the request list cannot be refreshed, apply and cancel actions are also disabled; refresh before trying again.
 
-The detail view shows the canceller, cancellation time and cancellation note separately from the original review fields. The request keeps the original reviewer and review timestamp; the legacy `review_comment` cancellation marker is not an original review note. Disk changes use an absolute `requested_disk` target in GB; the backend rechecks the current disk before calculating the increment, and the deprecated relative `disk_size` `+NG` field is rejected by the admin update API.
+The detail view shows the canceller, cancellation time and cancellation note separately from the original review fields. The original `reviewer_id` and `reviewed_at` are preserved. For compatibility with older clients, the legacy `review_comment` is overwritten with the cancellation marker, so the original review note is not retained. Disk changes use an absolute `requested_disk` target in GB; the backend rechecks the current disk before calculating the increment, and the deprecated relative `disk_size` `+NG` field is rejected by the admin update API.
 
 ## Related
 

@@ -130,7 +130,7 @@ AI API 金鑰申請另外在 [AI API 審核](/zh-TW/manual/ai-api-review) 處理
 
 ### 取消與直接調整
 
-管理員取消直接 GPU 調整時，不會覆寫原始審核者或審核時間。申請會另外記錄 `cancelled_by_id`、`cancelled_at` 與 `cancel_comment`，介面也會以獨立區塊顯示取消者與取消細節。為相容舊版用戶端，`review_comment` 會寫入取消標記，因此不能把它當成保留的原始審核備註。管理員取消時使用直接調整專用確認對話；一般取消行為不變。
+管理員取消直接 GPU 調整時，會保留原始的 `reviewer_id` 與 `reviewed_at`。申請會另外記錄 `cancelled_by_id`、`cancelled_at` 與 `cancel_comment`，介面也會以獨立區塊顯示取消者與取消細節。為相容舊版用戶端，`review_comment` 會被取消標記覆寫，原始審核備註因此不會保留。管理員取消時使用直接調整專用確認對話；一般取消行為不變。
 
 ## 相關頁面
 

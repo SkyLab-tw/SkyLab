@@ -218,4 +218,4 @@ batch 的 `timing.total_seconds` 為接受執行到所有 child runs 進入終�
 
 ## 取消元資料（`cancel01_spec_change`）
 
-`cancel01_spec_change` 新增可為 NULL 的 `cancelled_by_id`（參照 `user.id`、`ON DELETE SET NULL` 並建立索引）、帶時區的 `cancelled_at` 與 `cancel_comment`。透過取消 API 會紀錄取消者、時間與備註，但不取代 `reviewer_id` 或 `reviewed_at`；為相容舊版用戶端，也會把 `review_comment` 寫成取消標記，它不是保留的原始審核備註。部分自動取消路徑可能沒有取消者，因此 `cancelled_by_id` 可為 NULL。migration 可重複執行，父版本是 `gpustor01_gpu_move_storage`。
+`cancel01_spec_change` 新增可為 NULL 的 `cancelled_by_id`（參照 `user.id`、`ON DELETE SET NULL` 並建立索引）、帶時區的 `cancelled_at` 與 `cancel_comment`。透過取消 API 會紀錄取消者、取消時間與取消備註，同時保留原始的 `reviewer_id` 與 `reviewed_at`；為相容舊版用戶端，`review_comment` 會被取消標記覆寫，原始審核備註因此不會保留。部分自動取消路徑可能沒有取消者，因此 `cancelled_by_id` 可為 NULL。migration 可重複執行，父版本是 `gpustor01_gpu_move_storage`。

@@ -130,7 +130,7 @@ A GPU change asks to give a VM a GPU, to change its GPU for another one, or to r
 
 ### Cancellation and direct changes
 
-An administrator cancelling a direct GPU change does not overwrite the original reviewer or review timestamp. The request separately records `cancelled_by_id`, `cancelled_at` and `cancel_comment`, and the UI shows the canceller and cancellation details in their own section. For compatibility with older clients, `review_comment` is also set to the cancellation marker; it is not a preserved original review note. Direct-specific confirmation is used for administrator cancellation; ordinary cancellation behavior is unchanged.
+An administrator cancelling a direct GPU change preserves the original `reviewer_id` and `reviewed_at`. The request separately records `cancelled_by_id`, `cancelled_at` and `cancel_comment`, and the UI shows the canceller and cancellation details in their own section. For compatibility with older clients, the legacy `review_comment` is overwritten with the cancellation marker, so the original review note is not retained. Direct-specific confirmation is used for administrator cancellation; ordinary cancellation behavior is unchanged.
 
 ## Related
 
