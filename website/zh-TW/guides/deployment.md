@@ -78,7 +78,7 @@ Proxmox 連線**不是**環境變數：在初始化精靈或「PVE 管理」頁�
 | 路由 | 適用 | 參數 |
 |---|---|---|
 | 非思考 | 關得掉推理的模型（Gemma、Qwen 等混合模型） | `backend/config/system-ai.json` 各功能的 `vllm` 區塊 |
-| 思考 | 關不掉推理的模型（GPT-OSS、NemoChonk／`BIRC-LLM`） | `vllm` 再套上該功能的 `vllm_thinking`：`thinking: low`、`temperature`／`top_p` 1.0、`top_k: -1`，並在 `max_tokens` 上加 8192 token 推理預留 |
+| 思考 | 關不掉推理的模型（GPT-OSS、NemoChonk／`BIRC-LLM`） | `vllm` 再套上該功能的 `vllm_thinking`：`thinking: low`、`temperature`／`top_p` 1.0（`teacher_judge` 的 `temperature` 用 0.8）、`top_k: -1`，並在 `max_tokens` 上加 8192 token 推理預留 |
 
 回答檢查在 `adherence_check` 區塊也有同樣兩條路由（非思考 0.2／0.95／`top_k` 64、逾時 20 秒；思考 `low`／1.0／1.0／`min_p` 0.005、逾時 60 秒、推理預留 8192）。功能的 `vllm.max_request_tokens` 是實際送出的 `max_tokens`（輸出預算加推理預留）上限；`teacher_judge` 設為 20000，其他功能為 `null`（不限）。
 

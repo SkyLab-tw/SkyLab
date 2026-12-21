@@ -31,15 +31,17 @@ def test_shipped_configs_validate_with_both_routes(monkeypatch, name) -> None:
     )
     config = system_config.load_system_ai_config()
     assert config.route_mode == "auto"
-    for section in config.routed_sections().values():
+    for name, section in config.routed_sections().items():
         assert section.vllm_custom == {}
         thinking = section.vllm_for("thinking")
+        # teacher judge 的思考路由依使用者 2026-12-21 決定用 0.8
+        temperature = 0.8 if name == "teacher_judge" else 1.0
         assert (thinking.thinking, thinking.temperature, thinking.top_p) == (
             "low",
-            1.0,
+            temperature,
             1.0,
         )
-        assert thinking.chat_temperature == 1.0
+        assert thinking.chat_temperature == temperature
         assert (thinking.top_k, thinking.reasoning_reserve_tokens) == (-1, 8192)
         base = section.vllm_for("non_thinking")
         assert base == section.vllm_non_thinking
