@@ -1452,9 +1452,10 @@ def _wait_until_stopped(
 
 
 def _assert_apply_lease(vmid: int) -> None:
-    """Require and renew the current apply lease before another PVE write."""
+    """Require a live resource and renew its lease before another PVE write."""
     with _open_session() as session:
         operation_lease_service.ensure_current_owner(session, vmid)
+        ensure_not_in_recycle_bin(session=session, vmid=vmid)
 
 
 def _ensure_stopped(node: str, vmid: int, resource_type: ResourceType) -> None:
@@ -1473,20 +1474,27 @@ def _ensure_stopped(node: str, vmid: int, resource_type: ResourceType) -> None:
     raise ProxmoxError(t("spec_change.stop_timeout", vmid=vmid))
 
 
-def _get_apply_resource(
-    session: Session, vmid: int, *, allow_trashed_gpu: bool = False
-) -> Resource:
-    """Return the resource needed for an apply, failing closed when required.
+def _get_apply_resource(session: Session, vmid: int) -> Resource:
+    """Return a live, non-trashed resource or fail before any PVE call."""
+    ensure_not_in_recycle_bin(session=session, vmid=vmid)
+    resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
+    if resource is None:
+        raise BadRequestError(t("spec_change.resource_gone_apply"))
+    return resource
 
-    GPU runners already enforce ``ensure_not_in_recycle_bin`` immediately before
-    touching PVE.  Preserve their established trash error/result behavior while
-    making non-GPU applies reject a trashed resource before any PVE call.
+
+def _get_apply_result_resource(
+    session: Session, vmid: int, *, gpu: bool
+) -> Resource:
+    """Read a result resource without authorizing any further PVE write.
+
+    A GPU apply may already have touched PVE before its resource was trashed.
+    Only this result-only path reads that trashed row; background prechecks use
+    ``_get_apply_resource`` and therefore fail closed.
     """
-    if allow_trashed_gpu:
-        resource = resource_repo.get_resource_with_trashed(session=session, vmid=vmid)
-    else:
-        ensure_not_in_recycle_bin(session=session, vmid=vmid)
-        resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
+    if not gpu:
+        return _get_apply_resource(session, vmid)
+    resource = resource_repo.get_resource_with_trashed(session=session, vmid=vmid)
     if resource is None:
         raise BadRequestError(t("spec_change.resource_gone_apply"))
     return resource
@@ -1508,9 +1516,8 @@ def _check_apply_actor(
     completable by either an administrator or the current resource owner.
     """
     if allow_trashed_gpu and resource.trashed_at is not None:
-        # The GPU runner performs the authoritative recycle-bin check before
-        # PVE.  Keep its existing error/result semantics without weakening the
-        # non-GPU guard or allowing a different non-admin actor through.
+        # Only the result writer may use this compatibility path.  It performs
+        # no PVE I/O; background prechecks and write guards reject trash first.
         if resource.user_id != current.user_id:
             creator = session.get(User, current.user_id)
             if creator is None or not is_admin(creator):
@@ -1519,7 +1526,14 @@ def _check_apply_actor(
         if actor is None:
             raise PermissionDeniedError(t("spec_change.apply_forbidden"))
         if actor_id != current.user_id and not is_admin(actor):
-            raise PermissionDeniedError(t("spec_change.apply_forbidden"))
+            # An administrator-created request remains completable by the
+            # current resource owner, even when the result is written after
+            # that owner moved the machine to the recycle bin.
+            current_owner_of_admin_request = (
+                resource.user_id != current.user_id and actor_id == resource.user_id
+            )
+            if not current_owner_of_admin_request:
+                raise PermissionDeniedError(t("spec_change.apply_forbidden"))
         return
     if resource.user_id != current.user_id:
         creator = session.get(User, current.user_id)
@@ -1543,18 +1557,9 @@ def _check_background_apply(request: Any, user_id: uuid.UUID) -> None:
             raise ConflictError(t("spec_change.apply_in_progress"))
         if current.resource_vmid != request.vmid:
             raise BadRequestError(t("spec_change.resource_gone_apply"))
-        allow_trashed_gpu = _is_gpu(current)
-        resource = _get_apply_resource(
-            session, request.vmid, allow_trashed_gpu=allow_trashed_gpu
-        )
+        resource = _get_apply_resource(session, request.vmid)
         _reject_fixed_spec_resource(session=session, vmid=request.vmid)
-        _check_apply_actor(
-            session,
-            current,
-            resource,
-            user_id,
-            allow_trashed_gpu=allow_trashed_gpu,
-        )
+        _check_apply_actor(session, current, resource, user_id)
 
 
 def _finalize_apply_failure(
@@ -1717,7 +1722,7 @@ def _check_apply_result(
     if current.resource_vmid != vmid:
         raise BadRequestError(t("spec_change.resource_gone_apply"))
     allow_trashed_gpu = _is_gpu(current)
-    resource = _get_apply_resource(session, vmid, allow_trashed_gpu=allow_trashed_gpu)
+    resource = _get_apply_result_resource(session, vmid, gpu=allow_trashed_gpu)
     _reject_fixed_spec_resource(session=session, vmid=vmid)
     _check_apply_actor(
         session,
@@ -1762,7 +1767,9 @@ def _finish_apply(
     power_cycled: bool = False,
     partial: _PartialApplyError | None = None,
 ) -> None:
-    """背景任務寫回結果（獨立 session）。DB 寫失敗只記 log：規格已在 Proxmox 生效。"""
+    """背景任務寫回結果（獨立 session）。結果檢查與 lease 錯誤會往上拋；
+    只有結果寫入本身的 DB 錯誤只記 log：規格已在 Proxmox 生效。
+    """
     if error is None:
         detail = (
             f"Applied spec change request {request_id}: "
@@ -1775,9 +1782,9 @@ def _finish_apply(
         detail = f"Failed to apply spec change request {request_id}: {error}"
         logger.warning(detail)
 
-    try:
-        with _open_session() as session:
-            _check_apply_result(session, request_id, vmid, user_id)
+    with _open_session() as session:
+        _check_apply_result(session, request_id, vmid, user_id)
+        try:
             if error is None:
                 spec_request_repo.mark_spec_change_applied(
                     session=session,
@@ -1809,12 +1816,12 @@ def _finish_apply(
                 commit=False,
             )
             session.commit()
-    except AppError:
-        raise
-    except SQLAlchemyError:
-        logger.exception(
-            "Failed to record apply result for spec change request %s", request_id
-        )
+        except AppError:
+            raise
+        except SQLAlchemyError:
+            logger.exception(
+                "Failed to record apply result for spec change request %s", request_id
+            )
 
 
 def _run_gpu_apply(
@@ -1830,8 +1837,10 @@ def _run_gpu_apply(
     （可能已經搬到目標節點）；其他例外發生在 runner 動設定之前，機器還在原本的
     ``node``。
     """
-    node = str(resource_info["node"])
     vmid = int(request.vmid)
+    with _open_session() as session:
+        ensure_not_in_recycle_bin(session=session, vmid=vmid)
+    node = str(resource_info["node"])
     resource_type = _rtype(resource_info)
     stopped_by_us = False
     try:
@@ -1839,6 +1848,7 @@ def _run_gpu_apply(
         if str(status.get("status") or "").lower() == "running":
             _ensure_stopped(node, vmid, resource_type)
             stopped_by_us = True
+        _assert_apply_lease(vmid)
         result = gpu_change_runner.apply_gpu_change(
             node=node,
             vmid=vmid,
@@ -1981,8 +1991,8 @@ def _finish_gpu_apply(
     """顯卡調整寫回結果（獨立 session）。``result`` 與 ``error`` 恰好給一個。
 
     「目前」那一側不改，維持調整前的樣子（歷史紀錄看得出從什麼改成什麼）。申請
-    申請已被作廢或 lease 已轉移時不寫結果，避免蓋掉較新的操作狀態。DB 寫失敗只記
-    log：PVE 上已經改了。
+    申請已被作廢或 lease 已轉移時會擋下結果寫入，避免蓋掉較新的操作狀態；
+    結果檢查與 lease 錯誤會往上拋。只有結果寫入本身的 DB 錯誤只記 log：PVE 上已經改了。
     """
     if (result is None) == (error is None):
         raise ValueError("Give exactly one of result and error")
@@ -2001,9 +2011,9 @@ def _finish_gpu_apply(
         detail = f"Failed to apply GPU change request {request_id}: {error}"
         logger.error("%s", detail)
 
-    try:
-        with _open_session() as session:
-            _check_apply_result(session, request_id, vmid, user_id)
+    with _open_session() as session:
+        _check_apply_result(session, request_id, vmid, user_id)
+        try:
             if result is not None:
                 spec_request_repo.mark_spec_change_applied(
                     session=session,
@@ -2027,12 +2037,12 @@ def _finish_gpu_apply(
                 commit=False,
             )
             session.commit()
-    except AppError:
-        raise
-    except SQLAlchemyError:
-        logger.exception(
-            "Failed to record apply result for GPU change request %s", request_id
-        )
+        except AppError:
+            raise
+        except SQLAlchemyError:
+            logger.exception(
+                "Failed to record apply result for GPU change request %s", request_id
+            )
 
 
 def _apply_spec_changes(

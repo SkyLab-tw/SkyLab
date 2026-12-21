@@ -697,6 +697,7 @@ def _run_restore_task_unlocked(
             raise reset_service.StartAfterRollbackError(
                 f"{str(exc) or type(exc).__name__}{note}"
             ) from exc
+        operation_lease_service.ensure_current_owner(lease_session, vmid)
         reset_service._sync_lxc_platform_key_after_start(node, vmid, rtype)
     _audit_task(
         vmid, user_id, action="backup_restore", ok=True,

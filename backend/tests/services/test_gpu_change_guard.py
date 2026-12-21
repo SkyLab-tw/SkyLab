@@ -1027,6 +1027,59 @@ def test_reset_rechecks_lease_before_rollback(
             operation_leases.release(session, VMID, "gpu_apply", "new-owner")
 
 
+def test_reset_rechecks_lease_before_lxc_key_sync(
+    engine: Engine,
+    session: Session,
+    owner: User,
+    pve: dict[str, list[Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        reset_service, "_open_lease_session", lambda: Session(engine), raising=False
+    )
+    monkeypatch.setattr(reset_service, "proxmox_service", operations)
+    monkeypatch.setattr(
+        operations, "get_status", lambda *_args: {"status": "running"}
+    )
+    monkeypatch.setattr(reset_service, "_audit_reset", lambda *_args, **_kwargs: None)
+    sync_calls: list[str] = []
+    monkeypatch.setattr(
+        reset_service,
+        "_sync_lxc_platform_key_after_start",
+        lambda *_args: sync_calls.append("sync"),
+    )
+    real_control = operations.control
+
+    def control_and_take_over(
+        node: str, vmid: int, rtype: str, action: str, **kwargs: Any
+    ) -> None:
+        real_control(node, vmid, rtype, action, **kwargs)
+        if action == "start":
+            operation_leases.release(session, VMID, "reset", "old-owner")
+            assert operation_leases.acquire(
+                session, VMID, "gpu_apply", "new-owner", 60
+            )
+
+    monkeypatch.setattr(operations, "control", control_and_take_over)
+    with operation_leases.lease(
+        session, VMID, "reset", owner="old-owner", ttl_seconds=60
+    ):
+        try:
+            with pytest.raises(ConflictError):
+                reset_service.run_reset_task(
+                    uuid.uuid4(),
+                    {
+                        "vmid": VMID,
+                        "node": NODE,
+                        "rtype": "lxc",
+                        "user_id": str(owner.id),
+                    },
+                )
+            assert sync_calls == []
+        finally:
+            operation_leases.release(session, VMID, "gpu_apply", "new-owner")
+
+
 def test_provisioning_init_snapshot_skips_while_lease_is_held(
     engine: Engine,
     session: Session,

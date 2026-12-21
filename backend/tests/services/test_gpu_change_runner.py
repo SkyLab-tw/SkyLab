@@ -874,6 +874,40 @@ def test_refuses_trashed_machine_without_pve_writes(
     assert world.pve.calls == []
 
 
+def test_refuses_trash_after_initial_check_before_config_write(
+    world: World, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session.add(
+        Resource(
+            vmid=VMID,
+            user_id=USER_ID,
+            environment_type="Owned VM",
+            created_at=datetime.now(UTC),
+        )
+    )
+    session.commit()
+    real_get_config = world.pve.get_config
+    trashed = False
+
+    def trash_then_get_config(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal trashed
+        if not trashed:
+            resource = session.get(Resource, VMID)
+            resource.trashed_at = datetime.now(UTC)
+            session.add(resource)
+            session.commit()
+            trashed = True
+        return real_get_config(*args, **kwargs)
+
+    monkeypatch.setattr(world.pve, "get_config", trash_then_get_config)
+
+    with pytest.raises(GpuApplyError):
+        _apply([GpuSpec("gpu1")])
+
+    assert world.pve.updates() == []
+    assert world.pve.migrations() == []
+
+
 def test_refuses_when_machine_was_started_midway(world: World) -> None:
     world.pve.config = {"hostpci0": "mapping=gpu0"}
     world.pve.statuses = ["stopped", "running"]

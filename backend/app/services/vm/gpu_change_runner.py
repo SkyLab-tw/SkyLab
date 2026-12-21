@@ -330,8 +330,9 @@ def _require_stopped(run: _Run) -> None:
 
 
 def _assert_lease(run: _Run) -> None:
-    """Fail closed before PVE I/O if this attempt lost its lease."""
+    """Fail closed before PVE I/O if the attempt lost its lease or was trashed."""
     operation_lease_service.ensure_current_owner(run.session, run.vmid)
+    access.ensure_not_in_recycle_bin(session=run.session, vmid=run.vmid)
     # Do not leave a read transaction (or a pooled connection) open across a
     # Proxmox call.  Dirty caller work is never committed by this helper.
     end_read_transaction(run.session)

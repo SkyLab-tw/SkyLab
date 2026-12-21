@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from app.domain.resource_markers import RESOURCE_DELETED_BY_USER_MARKER
 from app.exceptions import (
@@ -24,7 +25,11 @@ from app.services.network import (
     nat_service,
     reverse_proxy_service,
 )
-from app.services.resource import deletion_service, resource_service
+from app.services.resource import (
+    deletion_service,
+    operation_lease_service,
+    resource_service,
+)
 from app.services.template import clone_service
 
 NOW = datetime(2026, 10, 14, 12, 0, tzinfo=UTC)
@@ -747,8 +752,71 @@ def test_ensure_stopped_before_delete_graceful_failure_falls_back(monkeypatch) -
 
     monkeypatch.setattr(resource_service.proxmox_service, "control", control)
     monkeypatch.setattr(resource_service, "_wait_until_stopped", lambda *a, **kw: True)
-    resource_service._ensure_stopped_before_delete("n", 1, "qemu", force=False)
+    with operation_lease_service.lease(FakeSession(), 1, "delete"):
+        resource_service._ensure_stopped_before_delete("n", 1, "qemu", force=False)
     assert actions == ["shutdown", "stop"]
+
+
+def test_hard_stop_rechecks_lease_after_takeover(monkeypatch) -> None:
+    session = FakeSession()
+    actions: list[str] = []
+
+    with operation_lease_service.lease(session, 1, "delete") as owner:
+        def control(node, vmid, rtype, action):
+            actions.append(action)
+            if action == "shutdown":
+                operation_lease_service.release(session, 1, "delete", owner)
+                assert operation_lease_service.acquire(
+                    session, 1, "snapshot", "new-owner", 60
+                )
+                raise RuntimeError("agent missing")
+
+        monkeypatch.setattr(resource_service.proxmox_service, "control", control)
+        monkeypatch.setattr(
+            resource_service, "_wait_until_stopped", lambda *a, **kw: True
+        )
+        try:
+            with pytest.raises(ConflictError):
+                resource_service._ensure_stopped_before_delete(
+                    "n", 1, "qemu", force=False
+                )
+            assert actions == ["shutdown"]
+        finally:
+            operation_lease_service.release(session, 1, "snapshot", "new-owner")
+
+
+def test_delete_lease_error_does_not_fall_back_to_hard_stop(monkeypatch) -> None:
+    session = FakeSession()
+    actions: list[str] = []
+    real_ensure = operation_lease_service.ensure_current_owner
+    calls = 0
+
+    def fail_first_renewal(*args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OperationalError("renewal failed", {}, Exception("db down"))
+        real_ensure(*args, **kwargs)
+
+    monkeypatch.setattr(
+        operation_lease_service, "ensure_current_owner", fail_first_renewal
+    )
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "control",
+        lambda node, vmid, rtype, action: actions.append(action),
+    )
+    monkeypatch.setattr(
+        resource_service, "_wait_until_stopped", lambda *a, **kw: True
+    )
+
+    with operation_lease_service.lease(session, 1, "delete"):
+        with pytest.raises(OperationalError, match="renewal failed"):
+            resource_service._ensure_stopped_before_delete(
+                "n", 1, "qemu", force=False
+            )
+
+    assert actions == []
 
 
 def test_delete_unexpected_error_wrapped(monkeypatch) -> None:

@@ -88,13 +88,10 @@ def runner(env: Env, monkeypatch: pytest.MonkeyPatch) -> FakeRunner:
 def _applying(env: Env, **fields: Any):
     """已核准、剛開始套用的顯卡調整（``fields`` 可以覆寫狀態等欄位）。"""
     fields.setdefault("status", SpecChangeRequestStatus.approved)
-    return gpu_request(
-        env.session,
-        user_id=env.owner.id,
-        reviewer_id=env.admin.id,
-        apply_started_at=datetime.now(UTC),
-        **fields,
-    )
+    fields.setdefault("user_id", env.owner.id)
+    fields.setdefault("reviewer_id", env.admin.id)
+    fields.setdefault("apply_started_at", datetime.now(UTC))
+    return gpu_request(env.session, **fields)
 
 
 def _run(env: Env, request, resource_info: dict | None = None) -> None:
@@ -285,13 +282,24 @@ def test_run_gpu_apply_failure_does_not_start_trashed_machine(
     env: Env,
     runner: FakeRunner,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
     error: Exception,
 ) -> None:
-    """套用途中機器被丟進回收桶（兩者沒有共用的鎖）：失敗後不可以把它開回來。"""
+    """runner 完成後才進回收桶：失敗結果可以寫回，但不可以再開機。"""
     request = _applying(env, target_node="pve-b")
     env.pve.statuses = ["running", "stopped"]
     runner.error = error
-    _trash_machine(env)
+    real_apply = runner
+
+    def apply_then_trash(**kwargs: Any):
+        try:
+            return real_apply(**kwargs)
+        finally:
+            _trash_machine(env)
+
+    monkeypatch.setattr(
+        svc.gpu_change_runner, "apply_gpu_change", apply_then_trash
+    )
 
     with caplog.at_level("ERROR", logger=svc.__name__), pytest.raises(type(error)):
         _run(env, request)
@@ -309,14 +317,29 @@ def test_run_gpu_apply_failure_does_not_start_when_trash_check_fails(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """查不到回收桶狀態：寧可不開，並請使用者手動開機。"""
+    """開機前查不到回收桶狀態：寧可不開，並請使用者手動開機。"""
     request = _applying(env)
     env.pve.statuses = ["running", "stopped"]
     runner.error = GpuApplyError("attach failed", node="pve-a")
+    real_apply = runner
+    real_is_trashed = svc.resource_repo.is_resource_trashed
+    armed = False
 
-    def broken(**_kwargs: Any) -> bool:
-        raise RuntimeError("db down")
+    def apply_and_arm(**kwargs: Any):
+        nonlocal armed
+        try:
+            return real_apply(**kwargs)
+        finally:
+            armed = True
 
+    def broken(**kwargs: Any) -> bool:
+        if armed:
+            raise RuntimeError("db down")
+        return real_is_trashed(**kwargs)
+
+    monkeypatch.setattr(
+        svc.gpu_change_runner, "apply_gpu_change", apply_and_arm
+    )
     monkeypatch.setattr(svc.resource_repo, "is_resource_trashed", broken)
 
     with caplog.at_level("ERROR", logger=svc.__name__), pytest.raises(GpuApplyError):
@@ -378,11 +401,23 @@ def test_run_gpu_apply_failure_starts_when_power_state_unreadable(
 
 
 def test_run_gpu_apply_success_does_not_start_trashed_machine(
-    env: Env, runner: FakeRunner, caplog: pytest.LogCaptureFixture
+    env: Env,
+    runner: FakeRunner,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request = _applying(env)
     env.pve.statuses = ["running", "stopped"]
-    _trash_machine(env)
+    real_apply = runner
+
+    def apply_then_trash(**kwargs: Any) -> GpuApplyResult:
+        result = real_apply(**kwargs)
+        _trash_machine(env)
+        return result
+
+    monkeypatch.setattr(
+        svc.gpu_change_runner, "apply_gpu_change", apply_then_trash
+    )
 
     with caplog.at_level("ERROR", logger=svc.__name__):
         _run(env, request)
@@ -392,6 +427,29 @@ def test_run_gpu_apply_success_does_not_start_trashed_machine(
     assert stored.applied_at is not None
     assert stored.apply_error == t("gpu_change.not_started_in_recycle_bin")
     assert "it is in the recycle bin" in caplog.text
+
+
+def test_admin_created_gpu_result_allows_current_owner_after_trash(
+    env: Env, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _applying(env, user_id=env.admin.id)
+    env.pve.statuses = ["running", "stopped"]
+    real_apply = runner
+
+    def apply_then_trash(**kwargs: Any) -> GpuApplyResult:
+        result = real_apply(**kwargs)
+        _trash_machine(env)
+        return result
+
+    monkeypatch.setattr(
+        svc.gpu_change_runner, "apply_gpu_change", apply_then_trash
+    )
+
+    _run(env, request)
+
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is not None
+    assert stored.apply_error == t("gpu_change.not_started_in_recycle_bin")
 
 
 def test_run_gpu_apply_failure_restart_failure_is_reported(
@@ -604,6 +662,97 @@ def test_lease_renewal_error_propagates(
     monkeypatch.setattr(svc.operation_lease_service.lease_repo, "renew", broken_renew)
     with pytest.raises(RuntimeError, match="lease renewal failed"):
         svc._finish_gpu_apply(request.id, env.owner.id, VMID, error="boom")
+
+
+@pytest.mark.parametrize("kind", ["gpu", "cpu"])
+def test_result_renewal_operational_error_propagates(
+    env: Env, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    request = _applying(
+        env,
+        change_type=(svc.SpecChangeType.gpu if kind == "gpu" else svc.SpecChangeType.cpu),
+    )
+    real_renew = svc.operation_lease_service.lease_repo.renew
+    calls = 0
+
+    def fail_first_renewal(*args: Any, **kwargs: Any):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OperationalError("renewal failed", {}, Exception("db down"))
+        return real_renew(*args, **kwargs)
+
+    monkeypatch.setattr(
+        svc.operation_lease_service.lease_repo, "renew", fail_first_renewal
+    )
+    with pytest.raises(OperationalError, match="renewal failed"):
+        if kind == "gpu":
+            svc._finish_gpu_apply(request.id, env.owner.id, VMID, error="boom")
+        else:
+            svc._finish_apply(request.id, env.owner.id, VMID, error="boom")
+
+
+def test_operational_error_during_result_check_finalizes_apply(
+    env: Env, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _applying(env)
+    env.pve.statuses = ["stopped"]
+
+    def fail_result_check(*args: Any, **kwargs: Any) -> None:
+        raise OperationalError("result check failed", {}, Exception("db down"))
+
+    monkeypatch.setattr(svc, "_check_apply_result", fail_result_check)
+    with pytest.raises(OperationalError, match="result check failed"):
+        _run(env, request)
+
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is None
+    assert stored.apply_error == "OperationalError"
+
+
+def test_trashed_gpu_apply_never_calls_pve(env: Env) -> None:
+    request = _applying(env)
+    _trash_machine(env)
+
+    with pytest.raises(NotFoundError):
+        _run(env, request)
+
+    assert env.pve.calls == []
+    assert reload(env.session, request.id).apply_error is not None
+
+
+@pytest.mark.parametrize("initial_status", ["running", "stopped"])
+def test_gpu_apply_rechecks_trash_before_pve_writes(
+    env: Env,
+    runner: FakeRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    initial_status: str,
+) -> None:
+    request = _applying(env)
+    env.pve.statuses = [initial_status, "stopped"]
+    real_get_status = env.pve.get_status
+    trashed = False
+
+    def trash_then_get_status(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal trashed
+        if not trashed:
+            resource = env.session.get(Resource, VMID)
+            resource.trashed_at = datetime.now(UTC)
+            resource.trashed_by_id = env.admin.id
+            env.session.add(resource)
+            env.session.commit()
+            trashed = True
+        return real_get_status(*args, **kwargs)
+
+    monkeypatch.setattr(env.pve, "get_status", trash_then_get_status)
+    monkeypatch.setattr(svc, "_wait_until_stopped", lambda *args, **kwargs: True)
+
+    with pytest.raises(NotFoundError):
+        _run(env, request)
+
+    assert not any(call.startswith("control:") for call in env.pve.calls)
+    assert runner.calls == []
+    assert reload(env.session, request.id).apply_error is not None
 
 
 def test_finish_gpu_apply_logs_when_db_write_fails(

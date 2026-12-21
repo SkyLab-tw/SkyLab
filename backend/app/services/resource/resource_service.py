@@ -1491,6 +1491,14 @@ def _wait_until_stopped(
     return False
 
 
+def _ensure_delete_lease(vmid: int) -> None:
+    """Renew the current deletion lease in a short independent transaction."""
+    from app.core.db import engine
+
+    with Session(engine) as session:
+        operation_lease_service.ensure_current_owner(session, vmid)
+
+
 def _ensure_stopped_before_delete(
     node: str,
     vmid: int,
@@ -1509,6 +1517,9 @@ def _ensure_stopped_before_delete(
     a running resource.
     """
     if not force:
+        # A lease error is not a guest shutdown failure: never silently fall
+        # back to a hard stop after the lease cannot be renewed.
+        _ensure_delete_lease(vmid)
         try:
             proxmox_service.control(node, vmid, resource_type, "shutdown")
             if _wait_until_stopped(
@@ -1527,6 +1538,7 @@ def _ensure_stopped_before_delete(
                 vmid, exc,
             )
 
+    _ensure_delete_lease(vmid)
     proxmox_service.control(node, vmid, resource_type, "stop")
     if not _wait_until_stopped(
         node, vmid, resource_type, timeout_seconds=stop_timeout

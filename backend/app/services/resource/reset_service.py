@@ -329,6 +329,7 @@ def _run_reset_unlocked(
         if was_running:
             operation_lease_service.ensure_current_owner(lease_session, vmid)
             proxmox_service.control(node, vmid, rtype, "start")
+            operation_lease_service.ensure_current_owner(lease_session, vmid)
             _sync_lxc_platform_key_after_start(node, vmid, rtype)
         _audit_reset(
             vmid, user_id, ok=True,
