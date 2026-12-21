@@ -155,6 +155,16 @@ class SpecChangeRequestPublic(BaseModel):
     reviewer_id: uuid.UUID | None
     review_comment: str | None
     reviewed_at: datetime | None
+    cancelled_by_id: uuid.UUID | None = None
+    cancelled_by_name: str | None = None
+    cancelled_at: datetime | None = None
+    cancel_comment: str | None = None
+    # State eligibility for the current request, including the direct-change
+    # admin-only cancellation rule. Other authorization is still enforced by
+    # the apply/cancel endpoints; the UI uses these flags to fail closed when
+    # a database apply lock is still valid but the local task looks interrupted.
+    can_apply: bool | None = None
+    can_cancel: bool | None = None
     applied_at: datetime | None
     apply_started_at: datetime | None = None
     apply_error: str | None = None

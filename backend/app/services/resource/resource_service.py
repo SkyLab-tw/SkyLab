@@ -73,7 +73,7 @@ from app.services.scheduling.recurrence import (
     is_in_window,
 )
 from app.services.user import audit_service
-from app.services.vm import gpu_change_guard
+from app.services.vm import gpu_change_guard, pending_capacity
 from app.utils.hostname import from_punycode_hostname
 
 logger = logging.getLogger(__name__)
@@ -1899,14 +1899,47 @@ def direct_update_spec(
     cores: int | None = None,
     memory: int | None = None,
     disk_size: str | None = None,
+    requested_disk: int | None = None,
 ) -> dict:
-    """Admin direct spec update (no approval needed)."""
-    # 顯卡調整套用中機器可能正在搬移；放在 try 之外，
-    # ConflictError 才不會被包成 ProxmoxError
+    """Admin direct spec update (no approval needed).
+
+    ``requested_disk`` is an absolute target in GB.  It lets the backend read
+    the current disk immediately before calculating Proxmox's incremental
+    resize, instead of trusting a possibly stale browser increment.
+    """
+    # Serialize with open-request creation and the other allocation writers.
+    # Keep these guards outside the broad Proxmox error wrapper so ConflictError
+    # retains its 409 response.
+    pending_capacity.lock_allocation(session)
     gpu_change_guard.ensure_not_applying(session, vmid)
+    existing = spec_request_repo.get_open_spec_change_request_by_vmid(
+        session=session, vmid=vmid
+    )
+    if existing is not None:
+        raise ConflictError(
+            t(
+                "spec_change.duplicate_open_request",
+                status=getattr(existing.status, "value", existing.status),
+            )
+        )
     try:
         node = resource_info["node"]
         resource_type = resource_info["type"]
+
+        if requested_disk is not None and disk_size is not None:
+            raise BadRequestError("Disk target and increment are mutually exclusive")
+        if requested_disk is not None:
+            specs = proxmox_service.get_current_specs(node, vmid, resource_type)
+            current_disk = specs.get("disk")
+            if current_disk is None:
+                raise ProxmoxError(
+                    t("spec_change.disk_current_unknown", vmid=vmid)
+                )
+            if requested_disk <= current_disk:
+                raise BadRequestError(
+                    t("spec_change.disk_increase_only", current=current_disk)
+                )
+            disk_size = f"+{requested_disk - current_disk}G"
 
         changes = []
         config_params = {}

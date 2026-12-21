@@ -107,10 +107,13 @@ function gpuRequestSignature(list, vmid) {
 /** 管理員那份清單（listAll 回 { data, count }）只取申請本身，和「我的申請」同一個形狀 */
 const selectRequestRows = (res) => res?.data ?? [];
 
-/** 管理員：這台有申請套用中才 5 秒追一次；其他時候不輪詢（申請由管理員自己操作，操作後就重抓） */
-const adminRequestsPollInterval = (query) => (
-  isApplying(query.state.data?.data) ? SPEC_APPLY_POLL_INTERVAL : false
-);
+/** 管理員：套用中、interrupted 或狀態不明時 5 秒重試；其他時候不輪詢 */
+const adminRequestsPollInterval = (query) => {
+  const rows = query.state.data?.data;
+  const unknown = query.state.data === undefined || Boolean(query.state.error);
+  const interrupted = (rows ?? []).some((request) => request.apply_status === "interrupted");
+  return unknown || isApplying(rows) || interrupted ? SPEC_APPLY_POLL_INTERVAL : false;
+};
 
 /** 套用確認的內文：顯卡調整可能要搬移、時間差很多，不沿用寫了「約 1～3 分鐘」的那一句（「我的申請」同一套） */
 function applyConfirmMessage(request, t) {
@@ -298,6 +301,9 @@ export default function SpecificationsTab({ vmid }) {
     select: selectRequestRows,
   });
   const requests = isAdmin ? adminRequestsQuery.data : requestsQuery.data;
+  const activeRequestsQuery = isAdmin ? adminRequestsQuery : requestsQuery;
+  /* 無法確認是否已有開單時關閉表單，避免使用者送出會被後端拒絕的重複申請。 */
+  const requestsUnknown = requests === undefined || activeRequestsQuery.isError;
   const openRequest = findOpenRequest(requests, vmid);
   const appliedWarning = findAppliedWithWarning(requests, vmid);
   /* 寫入後重抓申請：管理員看的是這台的全部申請那份，一般使用者是「我的申請」 */
@@ -366,7 +372,7 @@ export default function SpecificationsTab({ vmid }) {
       toast.success(t("SpecificationsTab.applyStarted"));
     } catch (e) {
       toast.error(e?.message ?? t("SpecificationsTab.applyFailed"));
-      await invalidateRequests();
+      await Promise.all([invalidateRequests(), detailCache.invalidateGpus(vmid)]);
     } finally {
       setBusy(false);
     }
@@ -462,13 +468,18 @@ export default function SpecificationsTab({ vmid }) {
         await ResourcesService.updateSpecDirect(vmid, {
           cores: coresChanged ? cores : undefined,
           memory: memory !== config.memory_mb ? memory : undefined,
-          disk_size: diskChanged ? `+${disk - currentDisk}G` : undefined,
+          requested_disk: diskChanged ? disk : undefined,
         });
         toast.success(t("SpecificationsTab.updateSuccess"));
         /* 規格與詳情一起重抓（總覽的核心數、記憶體與機器清單跟著換）；表單隨新規格回到目前值 */
         await Promise.all([detailCache.invalidateSpecs(vmid), refreshDetail(vmid)]);
       } catch (e) {
         toast.error(e?.message ?? t("SpecificationsTab.updateFailed"));
+        await Promise.all([
+          invalidateRequests(),
+          detailCache.invalidateSpecs(vmid),
+          refreshDetail(vmid),
+        ]);
       } finally {
         setBusy(false);
       }
@@ -497,10 +508,11 @@ export default function SpecificationsTab({ vmid }) {
       });
       toast.success(t("SpecificationsTab.requestSubmitted"));
       setReason("");
-      /* 新申請要出現在通知列並鎖住表單：重抓「我的申請」（期間 busy 擋住重複送出） */
-      await requestCache.invalidate();
+      /* 新申請要出現在通知列並鎖住表單；同時讓 GPU/options 不保留舊快取。 */
+      await Promise.all([requestCache.invalidate(), detailCache.invalidateGpus(vmid)]);
     } catch (e) {
       toast.error(e?.message ?? t("SpecificationsTab.submitFailed"));
+      await Promise.all([requestCache.invalidate(), detailCache.invalidateGpus(vmid)]);
     } finally {
       setBusy(false);
     }
@@ -510,7 +522,7 @@ export default function SpecificationsTab({ vmid }) {
   if (!config) return <LoadingState />;
 
   /* 一張處理中就不能再送、也不能再直接改（後端都擋），管理員也一樣等它處理完或撤銷 */
-  const formLocked = Boolean(openRequest);
+  const formLocked = Boolean(openRequest) || requestsUnknown;
   const inputsDisabled = specFixed || formLocked;
 
   let desc;
@@ -661,6 +673,7 @@ export default function SpecificationsTab({ vmid }) {
           vmid={vmid}
           isAdmin={isAdmin}
           openRequest={openRequest}
+          requestStateUnknown={requestsUnknown}
           onChanged={() => refreshDetail(vmid)}
         />
       )}

@@ -62,6 +62,9 @@ class FakeSession:
     def get(self, _model, key):
         return self._get.get(key)
 
+    def get_bind(self):
+        return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
+
     def add(self, obj):
         self.added.append(obj)
 

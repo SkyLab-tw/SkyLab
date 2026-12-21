@@ -208,7 +208,7 @@ describe("一般使用者", () => {
     expect(gpuSelect().value).toBe("");
   });
 
-  it("送出申請只重抓申請清單，不重抓顯卡清單與選項", async () => {
+  it("送出申請後重抓申請清單、顯卡清單與選項", async () => {
     const client = createTestQueryClient();
     const invalidate = vi.spyOn(client, "invalidateQueries");
     await render({}, client);
@@ -219,9 +219,10 @@ describe("一般使用者", () => {
     expect(specRequests.create).toHaveBeenCalledTimes(1);
     const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
     expect(keys).toContainEqual(specChangeRequestKeys.mine);
-    expect(keys.some((key) => key[0] === "resourceDetail")).toBe(false);
-    expect(resources.getGpus).toHaveBeenCalledTimes(1);
-    expect(resources.getGpuOptions).toHaveBeenCalledTimes(1);
+    expect(keys).toContainEqual(resourceDetailKeys.gpus(150));
+    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(150));
+    expect(resources.getGpus).toHaveBeenCalledTimes(2);
+    expect(resources.getGpuOptions).toHaveBeenCalledTimes(2);
   });
 
   it("選不使用顯卡送出空清單", async () => {
@@ -390,6 +391,15 @@ describe("一般使用者", () => {
     expect(submitButton().disabled).toBe(true);
   });
 
+  it("申請狀態不明時表單也鎖住", async () => {
+    resources.getGpus.mockResolvedValue(gpus([mounted()]));
+    await render({ requestStateUnknown: true });
+
+    expect(gpuSelect().disabled).toBe(true);
+    expect(reasonBox().disabled).toBe(true);
+    expect(submitButton().disabled).toBe(true);
+  });
+
   it("有處理中的申請時表單鎖住", async () => {
     const openRequest = { id: "r9", vmid: 150, status: "pending", change_type: "combined", created_at: "2026-12-01T00:00:00Z" };
     await render({ openRequest });
@@ -423,6 +433,23 @@ describe("一般使用者", () => {
     expect(gpuSelect().value).toBe("rtx4090");
     expect(reasonBox().value).toBe(REASON);
     expect(onChanged).not.toHaveBeenCalled();
+  });
+
+  it("送出申請失敗時也重抓申請與顯卡快取", async () => {
+    const client = createTestQueryClient();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    specRequests.create.mockRejectedValueOnce(new Error("duplicate"));
+    await render({}, client);
+    await pickGpu("rtx4090");
+    await typeReason(REASON);
+    await click(submitButton());
+
+    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
+    expect(keys).toContainEqual(specChangeRequestKeys.mine);
+    expect(keys).toContainEqual(resourceDetailKeys.gpus(150));
+    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(150));
+    expect(resources.getGpus).toHaveBeenCalledTimes(2);
+    expect(resources.getGpuOptions).toHaveBeenCalledTimes(2);
   });
 
   it("多張顯卡的機器對使用者只列出不給申請", async () => {

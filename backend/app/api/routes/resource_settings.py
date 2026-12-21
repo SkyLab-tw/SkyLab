@@ -96,7 +96,9 @@ def get_vm_gpus(
     session: SessionDep,
     current_user: CurrentUser,
 ) -> VmGpusPublic:
-    require_resource_management(session=session, user=current_user, vmid=vmid)
+    # ResourceInfoDep already allows the owner/class member to read the current
+    # card list.  Only options and writes require management; fixed-spec class
+    # machines must still be able to see why their GPUs cannot be adjusted.
     return spec_change_service.get_vm_gpus(
         session=session, vmid=vmid, resource_info=resource_info
     )

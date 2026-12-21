@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
 import styles from "./GpuMgmtPage.module.scss";
@@ -10,6 +11,7 @@ import useTableFit from "../../../hooks/useTableFit";
 import SharedEmptyState from "../../../components/EmptyState/EmptyState";
 import { GpuService } from "../../../services/gpu";
 import { useGpuCacheUpdater, useGpuMappingsQuery } from "../../../queries/gpu";
+import { invalidateAllResourceGpuCaches } from "../../../queries/resourceDetail";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { useToast } from "../../../hooks/useToast";
 import { useQueryView } from "../../../hooks/useQueryLoadState";
@@ -488,6 +490,7 @@ export default function GpuMgmtPage() {
      首次載不到才提示，背景刷新失敗沿用上一份（與原本靜默刷新相同） */
   const mappingsQuery = useGpuMappingsQuery();
   const gpuCache = useGpuCacheUpdater();
+  const queryClient = useQueryClient();
   const mappingsData = mappingsQuery.data;
   const rows = useMemo(() => flattenMappings(mappingsData?.data ?? []), [mappingsData]);
   /* 只有第一次載入時顯示載入畫面；首載失敗後顯示空清單（與原本相同），輪詢重試時不閃回載入畫面。
@@ -532,6 +535,7 @@ export default function GpuMgmtPage() {
     } catch (e) {
       toast.error(e?.message ?? t("GpuMgmtPage.deleteFailed"));
     } finally {
+      await invalidateAllResourceGpuCaches(queryClient);
       setDeleting(false);
     }
   };

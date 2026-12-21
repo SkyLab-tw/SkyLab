@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
+import { useQueryClient } from "@tanstack/react-query";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
 import styles from "./ResourceDetailPage.module.scss";
 import MIcon from "../../../../components/MIcon";
@@ -19,7 +20,7 @@ import { useJobs } from "../../../../components/Jobs/JobsProvider";
 import { formatDateTime } from "../../../../utils/formatDate";
 import { useTrashedToast } from "../../../../hooks/useTrashedToast";
 import { findActiveBackupJob, formatBackupSize } from "./backupFormat";
-import { useBackupsQuery, useQueryErrorEffect } from "../../../../queries/resourceDetail";
+import { invalidateResourceGpuCaches, useBackupsQuery, useQueryErrorEffect } from "../../../../queries/resourceDetail";
 import { BACKUP_FIT_COLUMNS } from "./tableFit";
 
 /* 入列後到任務出現在「執行中任務」之間的空窗：超過這段時間還沒看到任務，就當它已經跑完 */
@@ -118,6 +119,7 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
   const toast = useToast();
   const trashedToast = useTrashedToast();
   const confirm = useConfirm();
+  const queryClient = useQueryClient();
   const jobs = useJobs()?.items;
   const [createOpen, setCreateOpen] = useState(false);
   const [description, setDescription] = useState("");
@@ -151,18 +153,22 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
   const wasActiveRef = useRef(false);
   useEffect(() => {
     if (taskActive) setQueued(false);
-    if (wasActiveRef.current && !taskActive) refetch();
+    if (wasActiveRef.current && !taskActive) {
+      refetch();
+      invalidateResourceGpuCaches(queryClient, vmid);
+    }
     wasActiveRef.current = taskActive;
-  }, [taskActive, refetch]);
+  }, [taskActive, refetch, queryClient, vmid]);
 
   useEffect(() => {
     if (!queued) return undefined;
     const timer = window.setTimeout(() => {
       setQueued(false);
       refetch();
+      invalidateResourceGpuCaches(queryClient, vmid);
     }, QUEUED_FALLBACK_MS);
     return () => window.clearTimeout(timer);
-  }, [queued, refetch]);
+  }, [queued, refetch, queryClient, vmid]);
 
   const taskRunning = taskActive || queued;
   const locked = busy || taskRunning;
@@ -182,6 +188,7 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
     } catch (e) {
       toast.error(e?.message ?? t("BackupsTab.operationFailed"));
       onOperationFailedRef.current?.();
+      if (queuesTask) invalidateResourceGpuCaches(queryClient, vmid);
     } finally {
       setBusy(false);
     }

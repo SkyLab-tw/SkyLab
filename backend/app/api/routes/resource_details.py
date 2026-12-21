@@ -211,6 +211,7 @@ def direct_update_spec(
         cores=request.cores,
         memory=request.memory,
         disk_size=request.disk_size,
+        requested_disk=getattr(request, "requested_disk", None),
     )
 
 

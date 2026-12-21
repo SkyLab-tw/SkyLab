@@ -129,6 +129,30 @@ it("opens the spec change request detail with the change and the reason", async 
   expect(open.textContent).toContain("spec.pending");
 });
 
+it("shows cancellation metadata separately from the original reviewer", async () => {
+  await renderPage({
+    requests: [],
+    specs: [{
+      ...SPEC_REQUEST,
+      status: "cancelled",
+      reviewer_name: "Admin A",
+      cancelled_by_name: "Admin B",
+      cancelled_at: "2026-12-21T06:00:00Z",
+      cancel_comment: "Cancelled by admin",
+    }],
+  });
+
+  await click(rowOf("stayscope").querySelector("td:last-child"));
+
+  const open = dialog();
+  expect(open?.textContent).toContain("SpecRequest.cancelledBy");
+  expect(open?.textContent).toContain("Admin B");
+  expect(open?.textContent).toContain("SpecRequest.cancelledAt");
+  expect(open?.textContent).toContain("SpecRequest.cancelComment");
+  expect(open?.textContent).toContain("Cancelled by admin");
+  expect(open?.textContent).not.toContain("RequestDetail.reviewComment");
+});
+
 it("does not show the system marker of a request cancelled by an ownership transfer as a review note", async () => {
   /* 後端 sharing_service.TRANSFER_CANCEL_MARKER：轉移擁有者時作廢的申請，不是審核人留的備註 */
   const marker = "Cancelled: resource ownership transferred";

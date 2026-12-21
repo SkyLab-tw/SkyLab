@@ -10,6 +10,7 @@
  *   vmid         這台機器
  *   isAdmin      管理員直接調整；否則走申請
  *   openRequest  這台機器進行中的申請（任何類型）；有的話整張表單鎖住，後端也擋重複送單
+ *   requestStateUnknown 申請清單還沒載好或讀失敗時鎖住表單，fail closed
  *   onChanged    送出申請或開始直接調整之後呼叫（規格分頁用它重抓詳情）
  */
 import { useState } from "react";
@@ -58,7 +59,7 @@ const mountedLabel = (gpu) => gpuLabel(gpu.model, gpu.mapping_id, gpu.profile_na
 /** 送給後端的一張：只留 mapping_id 與 mdev_profile（沒有規格是 null） */
 const toSelection = (gpu) => ({ mapping_id: gpu.mapping_id, mdev_profile: gpu.mdev_profile || null });
 
-export default function GpuCard({ vmid, isAdmin, openRequest, onChanged }) {
+export default function GpuCard({ vmid, isAdmin, openRequest, requestStateUnknown = false, onChanged }) {
   const { t } = useTranslation("personal");
   const toast = useToast();
   const confirm = useConfirm();
@@ -83,7 +84,7 @@ export default function GpuCard({ vmid, isAdmin, openRequest, onChanged }) {
 
   if (info?.locked_reason === "lxc") return null;
 
-  const locked = Boolean(openRequest);
+  const locked = Boolean(openRequest) || requestStateUnknown;
   const choosingNone = selection?.mapping_id === "";
   const selected = selection?.mapping_id ? options.find((o) => o.mapping_id === selection.mapping_id) : undefined;
   /* vGPU 卡要選到一個現在建得出來的規格：還沒補上、沒有可建的規格，或選項重抓後
@@ -130,10 +131,11 @@ export default function GpuCard({ vmid, isAdmin, openRequest, onChanged }) {
       toast.success(t("GpuCard.submitted"));
       setReason("");
       setSelection(null);
-      await refreshRequests();
+      await Promise.all([refreshGpus(), refreshRequests()]);
       onChanged?.();
     } catch (e) {
       toast.error(e?.message ?? t("SpecificationsTab.submitFailed"));
+      await Promise.all([refreshGpus(), refreshRequests()]);
     } finally {
       setBusy(false);
     }

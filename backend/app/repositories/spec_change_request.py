@@ -115,6 +115,7 @@ def get_spec_change_request_by_id(
         select(SpecChangeRequest)
         .options(selectinload(SpecChangeRequest.user))
         .options(selectinload(SpecChangeRequest.reviewer))
+        .options(selectinload(SpecChangeRequest.cancelled_by))
         .where(SpecChangeRequest.id == request_id)
     )
     if for_update:
@@ -187,8 +188,12 @@ def cancel_open_spec_change_requests_for_vmid(
             cancellable.append(row)
     for row in cancellable:
         row.status = SpecChangeRequestStatus.cancelled
+        # Keep the original review actor and timestamp.  The cancellation marker
+        # remains in review_comment for older clients, while the new fields give
+        # current clients an explicit, separate cancellation record.
         row.review_comment = comment
-        row.reviewed_at = now
+        row.cancelled_at = now
+        row.cancel_comment = comment
         session.add(row)
     if cancellable:
         if commit:
@@ -210,6 +215,7 @@ def get_spec_change_requests_by_user(
         select(SpecChangeRequest)
         .options(selectinload(SpecChangeRequest.user))
         .options(selectinload(SpecChangeRequest.reviewer))
+        .options(selectinload(SpecChangeRequest.cancelled_by))
         .options(selectinload(SpecChangeRequest.gpus))
         .where(SpecChangeRequest.user_id == user_id)
         .order_by(SpecChangeRequest.created_at.desc())
@@ -244,6 +250,7 @@ def get_all_spec_change_requests(
         select(SpecChangeRequest)
         .options(selectinload(SpecChangeRequest.user))
         .options(selectinload(SpecChangeRequest.reviewer))
+        .options(selectinload(SpecChangeRequest.cancelled_by))
         .options(selectinload(SpecChangeRequest.gpus))
         .order_by(SpecChangeRequest.created_at.desc())
     )

@@ -327,6 +327,9 @@ def test_admin_change_supersedes_the_pending_expiry_request(db: Session) -> None
     row = db.get(SpecChangeRequest, pending.id)
     assert row.status == SpecChangeRequestStatus.cancelled
     assert row.review_comment == "Superseded: an admin changed the expiry directly"
+    assert row.cancelled_by_id == admin.id
+    assert row.cancelled_at is not None
+    assert row.cancel_comment == "Superseded: an admin changed the expiry directly"
 
 
 def test_admin_change_leaves_other_spec_requests_alone(db: Session) -> None:

@@ -311,6 +311,8 @@ def _gpu_public(
 def _to_public(
     request: Any,
     *,
+    session: Session | None = None,
+    viewer_is_admin: bool = False,
     resource_name: str | None = None,
     current_node: str | None = None,
     gpu_labels: GpuLabels | None = None,
@@ -321,6 +323,10 @@ def _to_public(
     if is_gpu and gpu_labels is None:
         gpu_labels = _gpu_labels([request])
     reviewer = getattr(request, "reviewer", None)
+    cancelled_by = getattr(request, "cancelled_by", None)
+    can_apply, can_cancel = _action_flags(
+        request, session, viewer_is_admin=viewer_is_admin
+    )
     return SpecChangeRequestPublic(
         id=request.id,
         vmid=request.vmid,
@@ -344,6 +350,14 @@ def _to_public(
         reviewer_id=request.reviewer_id,
         review_comment=request.review_comment,
         reviewed_at=request.reviewed_at,
+        cancelled_by_id=getattr(request, "cancelled_by_id", None),
+        cancelled_by_name=(
+            (cancelled_by.full_name or cancelled_by.email) if cancelled_by else None
+        ),
+        cancelled_at=getattr(request, "cancelled_at", None),
+        cancel_comment=getattr(request, "cancel_comment", None),
+        can_apply=can_apply,
+        can_cancel=can_cancel,
         applied_at=request.applied_at,
         apply_started_at=request.apply_started_at,
         apply_error=request.apply_error,
@@ -388,7 +402,12 @@ def _resource_names() -> dict[int, str]:
     return {vmid: name for vmid, (name, _node) in _resource_index().items()}
 
 
-def _to_public_list(requests: list[Any]) -> list[SpecChangeRequestPublic]:
+def _to_public_list(
+    requests: list[Any],
+    *,
+    session: Session | None = None,
+    viewer_is_admin: bool = False,
+) -> list[SpecChangeRequestPublic]:
     index = _resource_index() if requests else {}
     labels = _gpu_labels(requests)
     public: list[SpecChangeRequestPublic] = []
@@ -397,6 +416,8 @@ def _to_public_list(requests: list[Any]) -> list[SpecChangeRequestPublic]:
         public.append(
             _to_public(
                 request,
+                session=session,
+                viewer_is_admin=viewer_is_admin,
                 resource_name=name or None,
                 current_node=node,
                 gpu_labels=labels,
@@ -534,6 +555,9 @@ def create(
     *, session: Session, request_in: SpecChangeRequestCreate, user: Any
 ) -> SpecChangeRequestPublic:
     vmid = request_in.vmid
+    # Serialize the open-request check and insert with every other allocation
+    # writer.  The frontend busy flag is only a convenience, not a lock.
+    pending_capacity.lock_allocation(session)
     resource_info = _check_ownership_and_get_info(
         session=session, user=user, vmid=vmid
     )
@@ -663,7 +687,12 @@ def create(
     logger.info(
         f"User {user.email} created spec change request for VMID {vmid}"
     )
-    return _to_public(db_request, resource_name=resource_info.get("name"))
+    return _to_public(
+        db_request,
+        session=session,
+        viewer_is_admin=is_admin(user),
+        resource_name=resource_info.get("name"),
+    )
 
 
 def _gpu_specs(selections: Iterable[GpuSelection]) -> list[GpuSpec]:
@@ -717,6 +746,8 @@ def _create_gpu_request(
     logger.info("User %s created GPU change request for VMID %s", user.email, vmid)
     return _to_public(
         db_request,
+        session=session,
+        viewer_is_admin=is_admin(user),
         resource_name=resource_info.get("name"),
         current_node=str(resource_info["node"]),
     )
@@ -733,7 +764,15 @@ def list_by_user(
     requests, count = spec_request_repo.get_spec_change_requests_by_user(
         session=session, user_id=user_id, skip=skip, limit=limit
     )
-    return SpecChangeRequestsPublic(data=_to_public_list(requests), count=count)
+    viewer = session.get(User, user_id)
+    return SpecChangeRequestsPublic(
+        data=_to_public_list(
+            requests,
+            session=session,
+            viewer_is_admin=is_admin(viewer) if viewer is not None else False,
+        ),
+        count=count,
+    )
 
 
 def list_all(
@@ -747,7 +786,11 @@ def list_all(
     requests, count = spec_request_repo.get_all_spec_change_requests(
         session=session, skip=skip, limit=limit, status=status, vmid=vmid
     )
-    return SpecChangeRequestsPublic(data=_to_public_list(requests), count=count)
+    # This service is called by the admin-only list route.
+    return SpecChangeRequestsPublic(
+        data=_to_public_list(requests, session=session, viewer_is_admin=True),
+        count=count,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1064,7 +1107,9 @@ def review(
     refreshed = spec_request_repo.get_spec_change_request_by_id(
         session=session, request_id=db_request.id
     )
-    return _to_public(refreshed, current_node=current_node)
+    return _to_public(
+        refreshed, session=session, viewer_is_admin=True, current_node=current_node
+    )
 
 
 def _requested_gpu_specs(request: Any) -> list[GpuSpec]:
@@ -1163,6 +1208,50 @@ def _apply_in_flight(session: Session, request: Any) -> bool:
     return _apply_recently_started(request)
 
 
+def _action_flags(
+    request: Any, session: Session | None, *, viewer_is_admin: bool = False
+) -> tuple[bool, bool]:
+    """Return state eligibility for apply/cancel, including shared DB locks.
+
+    ``interrupted`` only means that this process has no local task.  A database
+    apply timestamp or GPU guard can still be valid in another worker, so the
+    public response must not offer actions that the endpoints will reject.
+    The direct-change admin-only rule is included; all other authorization is
+    still enforced by the apply/cancel endpoints.  Without a session, an
+    in-flight GPU request is treated as busy because its shared guard is unknown.
+    """
+    local_active = background_tasks.is_active(_apply_task_id(request.id))
+    recently_started = _apply_recently_started(request)
+    gpu_in_flight = False
+    if (
+        request.status == SpecChangeRequestStatus.approved
+        and _is_gpu(request)
+        and request.apply_started_at is not None
+        and request.applied_at is None
+        and not request.apply_error
+    ):
+        # Without a session we cannot inspect the shared GPU guard.  Treat an
+        # in-flight request as busy rather than offering an unsafe retry.
+        gpu_in_flight = session is None or _gpu_apply_in_flight(session, request)
+
+    approved_unapplied = (
+        request.status == SpecChangeRequestStatus.approved
+        and request.applied_at is None
+    )
+    can_apply = approved_unapplied and not (
+        local_active or recently_started or gpu_in_flight
+    )
+    cancel_in_flight = local_active or (
+        gpu_in_flight if _is_gpu(request) else recently_started
+    )
+    can_cancel = request.status == SpecChangeRequestStatus.pending or (
+        approved_unapplied and not cancel_in_flight
+    )
+    if getattr(request, "direct", False) and not viewer_is_admin:
+        can_cancel = False
+    return can_apply, can_cancel
+
+
 def _leased_cancel(func: Callable[P, R]) -> Callable[P, R]:
     @wraps(func)
     def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
@@ -1231,14 +1320,18 @@ def cancel(
         )
 
     by_requester = db_request.user_id == user.id
-    db_request = spec_request_repo.update_spec_change_request_status(
-        session=session,
-        request_id=request_id,
-        status=SpecChangeRequestStatus.cancelled,
-        reviewer_id=user.id,
-        review_comment="Cancelled by requester" if by_requester else "Cancelled by admin",
-        commit=False,
-    )
+    comment = "Cancelled by requester" if by_requester else "Cancelled by admin"
+    now = datetime.now(timezone.utc)
+    # Do not use update_spec_change_request_status here: it is for review
+    # decisions and would overwrite the original reviewer.  Keep the legacy
+    # review_comment marker for older clients, but record cancellation separately.
+    db_request.status = SpecChangeRequestStatus.cancelled
+    db_request.review_comment = comment
+    db_request.cancelled_by_id = user.id
+    db_request.cancelled_at = now
+    db_request.cancel_comment = comment
+    session.add(db_request)
+    session.flush()
     audit_service.log_action(
         session=session,
         user_id=user.id,
@@ -1252,7 +1345,9 @@ def cancel(
     refreshed = spec_request_repo.get_spec_change_request_by_id(
         session=session, request_id=db_request.id
     )
-    return _to_public(refreshed)
+    return _to_public(
+        refreshed, session=session, viewer_is_admin=is_admin(user)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1378,6 +1473,8 @@ def apply(
         task_id=submitted,
         request=_to_public(
             refreshed,
+            session=session,
+            viewer_is_admin=is_admin(user),
             resource_name=resource_info.get("name"),
             current_node=str(resource_info["node"]),
         ),

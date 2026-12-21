@@ -7,15 +7,19 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import SnapshotsTab from "./SnapshotsTab";
-import { withQueryClient } from "../../../../queries/testing";
+import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
+import { resourceDetailKeys } from "../../../../queries/resourceDetail";
 
 const mocks = vi.hoisted(() => ({
   listSnapshots: vi.fn(),
   deleteSnapshot: vi.fn(),
   rollbackSnapshot: vi.fn(),
+  resetToInit: vi.fn(),
+  createSnapshot: vi.fn(),
   confirm: vi.fn(),
   toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
   user: { id: "u1", role: "student" },
+  jobs: { items: [] },
   t: (key) => key,
 }));
 vi.mock("../../../../services/resources", () => ({
@@ -23,11 +27,14 @@ vi.mock("../../../../services/resources", () => ({
     listSnapshots: mocks.listSnapshots,
     deleteSnapshot: mocks.deleteSnapshot,
     rollbackSnapshot: mocks.rollbackSnapshot,
+    resetToInit: mocks.resetToInit,
+    createSnapshot: mocks.createSnapshot,
   },
 }));
 vi.mock("../../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 vi.mock("../../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => mocks.confirm }));
 vi.mock("../../../../contexts/AuthContext", () => ({ useAuth: () => ({ user: mocks.user }) }));
+vi.mock("../../../../components/Jobs/JobsProvider", () => ({ useJobs: () => mocks.jobs }));
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
   useTranslation: () => ({ t: mocks.t }),
@@ -45,9 +52,12 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   mocks.user = { id: "u1", role: "student" };
+  mocks.jobs = { items: [] };
   mocks.listSnapshots.mockResolvedValue([EVIDENCE, OWN, INIT]);
   mocks.confirm.mockResolvedValue(true);
   mocks.deleteSnapshot.mockResolvedValue({ message: "ok", task_id: "t1" });
+  mocks.resetToInit.mockResolvedValue({ message: "ok", task_id: "reset-1" });
+  mocks.createSnapshot.mockResolvedValue({ message: "ok", task_id: "snap-1" });
   host = document.createElement("div");
   toolbar = document.createElement("div");
   document.body.append(host, toolbar);
@@ -68,9 +78,9 @@ async function flush() {
   });
 }
 
-async function renderTab(onOperationFailed = vi.fn()) {
+async function renderTab(onOperationFailed = vi.fn(), client = createTestQueryClient()) {
   await act(async () => {
-    root.render(withQueryClient(<SnapshotsTab vmid={105} toolbar={toolbar} onOperationFailed={onOperationFailed} />));
+    root.render(withQueryClient(<SnapshotsTab vmid={105} toolbar={toolbar} onOperationFailed={onOperationFailed} />, client));
   });
   await flush();
 }
@@ -146,8 +156,8 @@ describe("SnapshotsTab 挖礦存證快照", () => {
 
 describe("還原快照", () => {
   /* 後端 SnapshotResponse：還原成功、但顯卡沒有恢復成最近一次調整的樣子時，warning 是在地化好的句子 */
-  const restore = async () => {
-    await renderTab();
+  const restore = async (client) => {
+    await renderTab(vi.fn(), client);
     const [button] = buttonsByText(rowFor(OWN.name), "SnapshotsTab.restore");
     await act(async () => button.click());
     await flush();
@@ -165,6 +175,28 @@ describe("還原快照", () => {
     expect(mocks.toast.warning).toHaveBeenCalledWith("快照已還原，但顯卡沒有恢復");
   });
 
+  test("回滾成功時使資源詳情的 GPU 快取失效", async () => {
+    const client = createTestQueryClient();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    mocks.rollbackSnapshot.mockResolvedValue({ message: "ok", task_id: "UPID:pve:1" });
+    await restore(client);
+
+    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
+    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
+    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
+  });
+
+  test("回滾失敗時也使資源詳情的 GPU 快取失效", async () => {
+    const client = createTestQueryClient();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    mocks.rollbackSnapshot.mockRejectedValue(new Error("rollback failed"));
+    await restore(client);
+
+    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
+    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
+    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
+  });
+
   test.each([
     ["warning 是 null", { message: "ok", task_id: "UPID:pve:1", trash_id: null, warning: null }],
     ["沒有 warning 這個鍵", { message: "ok", task_id: "UPID:pve:1" }],
@@ -174,6 +206,48 @@ describe("還原快照", () => {
 
     expect(mocks.toast.success).toHaveBeenCalledWith("SnapshotsTab.rollbackStarted");
     expect(mocks.toast.warning).not.toHaveBeenCalled();
+  });
+});
+
+describe("重設到初始快照", () => {
+  test("重設送出後使 GPU 快取失效", async () => {
+    const client = createTestQueryClient();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    await renderTab(vi.fn(), client);
+    await act(async () => buttonsByText(toolbar, "SnapshotsTab.oneClickReset")[0].click());
+    await flush();
+
+    expect(mocks.resetToInit).toHaveBeenCalledWith(105);
+    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
+    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
+    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
+  });
+
+  test("重設失敗時也使 GPU 快取失效", async () => {
+    const client = createTestQueryClient();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    mocks.resetToInit.mockRejectedValue(new Error("reset failed"));
+    await renderTab(vi.fn(), client);
+    await act(async () => buttonsByText(toolbar, "SnapshotsTab.oneClickReset")[0].click());
+    await flush();
+
+    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
+    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
+    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
+  });
+
+  test("重設背景任務結束時再次使 GPU 快取失效", async () => {
+    const client = createTestQueryClient();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    mocks.jobs = { items: [{ id: "reset-1", kind: "resource_reset", meta: { vmid: 105 } }] };
+    await renderTab(vi.fn(), client);
+
+    mocks.jobs = { items: [] };
+    await renderTab(vi.fn(), client);
+
+    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
+    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
+    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
   });
 });
 

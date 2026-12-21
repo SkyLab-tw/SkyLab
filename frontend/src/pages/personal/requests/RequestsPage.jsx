@@ -390,11 +390,21 @@ function SpecRequestDetailDialog({ req, showVmid, closing, onClose }) {
   const { t } = useTranslation("personal");
   const machineName = req.resource_name || t("SpecRequestRow.machineFallback", { vmid: req.vmid });
   const display = specRequestDisplayStatus(req);
-  const deletedByMachine = CONSUMED_REQUEST_MARKERS.includes(req.review_comment);
+  const deletedByMachine = [req.review_comment, req.cancel_comment].some((marker) =>
+    CONSUMED_REQUEST_MARKERS.includes(marker),
+  );
   const reviewNote =
-    !deletedByMachine && req.review_comment && !SPEC_CANCEL_MARKERS.includes(req.review_comment)
+    !deletedByMachine
+    && req.review_comment
+    && req.review_comment !== req.cancel_comment
+    && !SPEC_CANCEL_MARKERS.includes(req.review_comment)
       ? req.review_comment
       : null;
+  const cancellationComment = req.cancel_comment
+    && req.cancel_comment !== "Cancelled: resource ownership transferred"
+    && !CONSUMED_REQUEST_MARKERS.includes(req.cancel_comment)
+    ? req.cancel_comment
+    : null;
   return (
     <Modal
       size="md"
@@ -428,9 +438,18 @@ function SpecRequestDetailDialog({ req, showVmid, closing, onClose }) {
           {req.applied_at && (
             <DetailField label={t("RequestsPage.specColAppliedAt")}>{formatDateTime(req.applied_at)}</DetailField>
           )}
+          {req.cancelled_at && (
+            <DetailField label={t("SpecRequest.cancelledAt")}>{formatDateTime(req.cancelled_at)}</DetailField>
+          )}
+          {req.cancelled_by_name && (
+            <DetailField label={t("SpecRequest.cancelledBy")}>{req.cancelled_by_name}</DetailField>
+          )}
         </dl>
         <DetailText label={t("RequestsPage.colReason")}>{specReasonText(req, t) || "—"}</DetailText>
         {reviewNote && <DetailText label={t("RequestDetail.reviewComment")}>{reviewNote}</DetailText>}
+        {cancellationComment && (
+          <DetailText label={t("SpecRequest.cancelComment")}>{cancellationComment}</DetailText>
+        )}
       </div>
     </Modal>
   );
@@ -763,9 +782,14 @@ function SpecStatusCell({ rowState }) {
   const display     = specRequestDisplayStatus(req);
   const statusLabel = display.labelKey ? t(display.labelKey) : display.key;
   /* 機器刪除時系統會把處理中的申請自動取消，備註是系統標記不是審核人留言 */
-  const deletedByMachine = CONSUMED_REQUEST_MARKERS.includes(req.review_comment);
+  const deletedByMachine = [req.review_comment, req.cancel_comment].some((marker) =>
+    CONSUMED_REQUEST_MARKERS.includes(marker),
+  );
   const reviewNote =
-    !deletedByMachine && req.review_comment && !SPEC_CANCEL_MARKERS.includes(req.review_comment)
+    !deletedByMachine
+    && req.review_comment
+    && req.review_comment !== req.cancel_comment
+    && !SPEC_CANCEL_MARKERS.includes(req.review_comment)
       ? req.review_comment
       : null;
   const applyNote = req.apply_error || null;

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
+import { useQueryClient } from "@tanstack/react-query";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
 import styles from "./ResourceDetailPage.module.scss";
 import MIcon from "../../../../components/MIcon";
@@ -19,7 +20,8 @@ import { useConfirm } from "../../../../components/ConfirmDialog/ConfirmProvider
 import { formatDateTime } from "../../../../utils/formatDate";
 import { useAuth } from "../../../../contexts/AuthContext";
 import { isAdminUser } from "../../../../utils/roles";
-import { useQueryErrorEffect, useSnapshotsQuery } from "../../../../queries/resourceDetail";
+import { invalidateResourceGpuCaches, useQueryErrorEffect, useSnapshotsQuery } from "../../../../queries/resourceDetail";
+import { useJobs } from "../../../../components/Jobs/JobsProvider";
 import { SNAPSHOT_FIT_COLUMNS } from "./tableFit";
 
 const INIT_SNAPSHOT_NAME = "skylab-init";
@@ -151,6 +153,8 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
   const confirm = useConfirm();
   const { user } = useAuth();
   const isAdmin = isAdminUser(user);
+  const queryClient = useQueryClient();
+  const jobs = useJobs()?.items;
   /* 用 ref 持有 callback：不讓它的 identity 進 effect 的依賴 */
   const onOperationFailedRef = useRef(onOperationFailed);
   useEffect(() => {
@@ -182,8 +186,21 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
 
   const hasInitSnapshot = (snapshots ?? []).some((s) => s.name === INIT_SNAPSHOT_NAME);
 
+  /* reset-to-init 是背景任務：送出時先失效，任務從執行中消失時再失效一次，
+     避免第一份重抓剛好落在背景寫入前、又把舊 GPU 資料標成 fresh。 */
+  const resetTaskActive = (jobs ?? []).some(
+    (job) => job?.kind === "resource_reset" && Number(job?.meta?.vmid) === Number(vmid),
+  );
+  const wasResetTaskActiveRef = useRef(false);
+  useEffect(() => {
+    if (wasResetTaskActiveRef.current && !resetTaskActive) {
+      invalidateResourceGpuCaches(queryClient, vmid);
+    }
+    wasResetTaskActiveRef.current = resetTaskActive;
+  }, [resetTaskActive, queryClient, vmid]);
+
   /* after 拿到操作的回應（例如還原快照的 warning） */
-  const run = async (fn, successMsg, after) => {
+  const run = async (fn, successMsg, after, invalidateGpu = false) => {
     setBusy(true);
     try {
       const res = await fn();
@@ -194,6 +211,7 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
       toast.error(e?.message ?? t("SnapshotsTab.operationFailed"));
       onOperationFailedRef.current?.();
     } finally {
+      if (invalidateGpu) await invalidateResourceGpuCaches(queryClient, vmid);
       setBusy(false);
     }
   };
@@ -205,7 +223,7 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
       confirmText: t("SnapshotsTab.reset"),
       danger: true,
     });
-    if (ok) run(() => ResourcesService.resetToInit(vmid), t("SnapshotsTab.resetTaskQueued"));
+    if (ok) run(() => ResourcesService.resetToInit(vmid), t("SnapshotsTab.resetTaskQueued"), undefined, true);
   }
 
   async function handleRollback(name) {
@@ -222,6 +240,7 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
         () => ResourcesService.rollbackSnapshot(vmid, name),
         t("SnapshotsTab.rollbackStarted"),
         (res) => { if (res?.warning) toast.warning(res.warning); },
+        true,
       );
     }
   }

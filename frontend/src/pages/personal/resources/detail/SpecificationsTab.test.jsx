@@ -165,7 +165,7 @@ describe("LXC 沒設核心上限", () => {
     await slide("spec-memory", 2048);
     await submit();
     expect(resources.updateSpecDirect).toHaveBeenCalledWith(300, {
-      cores: undefined, memory: 2048, disk_size: undefined,
+      cores: undefined, memory: 2048, requested_disk: undefined,
     });
   });
 });
@@ -207,6 +207,30 @@ describe("已設核心上限", () => {
     expect(resources.updateSpecDirect).toHaveBeenCalledTimes(1);
     expect(resources.getSpecs).toHaveBeenCalledTimes(2);
     expect(host.textContent).toContain("SpecificationsTab.currentMemoryLabel:2");
+  });
+
+  it("管理員直接調整失敗時重抓目前規格", async () => {
+    auth.user = { id: "a1", role: "admin" };
+    resources.updateSpecDirect.mockRejectedValueOnce(new Error("stale disk"));
+    await render();
+    await slide("spec-memory", 2048);
+    await submit();
+
+    expect(resources.getSpecs).toHaveBeenCalledTimes(2);
+  });
+
+  it("管理員磁碟送絕對目標，讓後端用最新磁碟計算增量", async () => {
+    auth.user = { id: "a1", role: "admin" };
+    resources.getSpecs.mockResolvedValue({
+      vmid: 300, resource_type: "lxc", cpu_cores: 2, memory_mb: 1024, disk_gb: 100,
+    });
+    await render();
+    await slide("spec-disk", 110);
+    await submit();
+
+    expect(resources.updateSpecDirect).toHaveBeenCalledWith(300, {
+      cores: undefined, memory: undefined, requested_disk: 110,
+    });
   });
 });
 
@@ -397,6 +421,23 @@ describe("顯卡", () => {
     });
     await render();
     expect(buttonByText("SpecificationsTab.cancelRequest")).toBeTruthy();
+  });
+
+  it("interrupted 但後端 DB 鎖仍有效時不顯示會被 409 拒絕的動作", async () => {
+    specRequests.listMy.mockResolvedValue({
+      data: [gpuRequest({
+        direct: false,
+        apply_status: "interrupted",
+        can_apply: false,
+        can_cancel: false,
+        reason: "深度學習課程要用顯卡",
+      })],
+    });
+    await render();
+
+    expect(host.textContent).toContain("SpecificationsTab.noticeInterrupted");
+    expect(buttonByText("SpecificationsTab.reapply")).toBeUndefined();
+    expect(buttonByText("SpecificationsTab.cancelRequest")).toBeUndefined();
   });
 
   it("擁有者看得到管理員的直接調整", async () => {
@@ -610,6 +651,19 @@ describe("顯卡", () => {
     await flush();
     expect(resources.getSpecs).toHaveBeenCalledTimes(2);
     expect(resources.getGpus).toHaveBeenCalledTimes(1);
+  });
+
+  it("管理員申請狀態讀不到時表單 fail closed 並持續重試", async () => {
+    auth.user = { id: "a1", role: "admin" };
+    specRequests.listAll.mockRejectedValue(new Error("request list unavailable"));
+    const client = createTestQueryClient();
+    await render(client);
+
+    expect(host.querySelector("#spec-cores").disabled).toBe(true);
+    expect(buttonByText("SpecificationsTab.applyChanges").disabled).toBe(true);
+    const query = client.getQueryCache().find({ queryKey: specChangeRequestKeys.everyone({ vmid: 300 }) });
+    const interval = query.observers[0].options.refetchInterval;
+    expect(typeof interval === "function" ? interval(query) : interval).toBe(SPEC_APPLY_POLL_INTERVAL);
   });
 
   it("管理員的申請清單只在套用中才 5 秒輪詢", async () => {

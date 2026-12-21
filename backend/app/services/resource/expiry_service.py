@@ -495,7 +495,7 @@ def _reject_fixed_lifetime(session: Session, resource: Any) -> None:
         raise BadRequestError(t("resource_expiry.practice_machine_fixed"))
 
 
-def _supersede_pending_requests(session: Session, vmid: int) -> None:
+def _supersede_pending_requests(session: Session, vmid: int, admin: Any) -> None:
     """管理員已經直接決定到期，這台機器還在等審核的延期申請就不用再審了。"""
     pending = spec_request_repo.get_open_spec_change_request_by_vmid(
         session=session, vmid=vmid
@@ -506,9 +506,12 @@ def _supersede_pending_requests(session: Session, vmid: int) -> None:
         or pending.status != SpecChangeRequestStatus.pending
     ):
         return
+    comment = "Superseded: an admin changed the expiry directly"
     pending.status = SpecChangeRequestStatus.cancelled
-    pending.review_comment = "Superseded: an admin changed the expiry directly"
-    pending.reviewed_at = datetime.now(timezone.utc)
+    pending.review_comment = comment
+    pending.cancelled_by_id = admin.id
+    pending.cancelled_at = datetime.now(timezone.utc)
+    pending.cancel_comment = comment
     session.add(pending)
 
 
@@ -541,7 +544,7 @@ def set_by_admin(
             remove(session, resource)
         else:
             set_date(session, resource, expiry_date, tz)
-        _supersede_pending_requests(session, vmid)
+        _supersede_pending_requests(session, vmid, admin)
         audit_service.log_action(
             session=session,
             user_id=admin.id,

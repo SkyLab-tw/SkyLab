@@ -601,6 +601,23 @@ def test_cpu_commitment_uses_overcommit_ratio(session, monkeypatch, cluster_stat
     assert plan["a1"]["available_cpu_cores"] == pytest.approx(4.8)
 
 
+def test_cpu_preview_preserves_raw_availability_for_frontend_shortage_check(
+    session, monkeypatch, cluster_state
+):
+    machine = _machine(cpu=4, memory_mb=1024)
+    _eligible(monkeypatch, machine, ["a1"])
+    capacity = _capacity("a1", cores=4, memory_gb=64)
+    capacity.allocatable_cpu_cores = 3.96
+    cluster_state["capacities"] = [capacity]
+
+    plan, _placements, issues = svc._evaluate_cluster_capacity(
+        session, nodes=[machine], student_ids=[uuid.uuid4()]
+    )
+
+    assert plan["a1"]["available_cpu_cores"] == pytest.approx(3.96)
+    assert any("CPU" in issue for issue in issues)
+
+
 def test_ram_shortage_message_keeps_one_decimal(session, monkeypatch, cluster_state):
     machine = _machine(cpu=1, memory_mb=7680)  # 7.5 GB
     _eligible(monkeypatch, machine, ["a1"])

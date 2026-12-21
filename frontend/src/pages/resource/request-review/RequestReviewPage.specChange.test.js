@@ -149,6 +149,23 @@ describe("顯卡申請的審核欄位", () => {
     expect(direct.nodeText).toBe("VMID 150");
   });
 
+  test("direct cancellation preserves the original executor and exposes the canceller", () => {
+    const row = normalizeSpecRequest(gpuRequest({
+      direct: true,
+      status: "cancelled",
+      reviewer_name: "Admin A",
+      cancelled_by_name: "Admin B",
+      cancelled_at: "2026-12-21T06:00:00Z",
+      cancel_comment: "Cancelled by admin",
+    }), tFor("zh-TW"));
+
+    expect(row.directText).toContain("Admin A");
+    expect(row.directText).not.toContain("Admin B");
+    expect(row.cancelledByName).toBe("Admin B");
+    expect(row.cancelledAt).toBe("2026-12-21T06:00:00Z");
+    expect(row.cancelComment).toBe("Cancelled by admin");
+  });
+
   test("normalizeSpecRequest 不知道目前節點但要搬時寫「→ 目標節點」，不寫 null", () => {
     const row = normalizeSpecRequest(gpuRequest({ current_node: null }), tFor("zh-TW"));
     expect(row.nodeText).toBe("→ pve-b");

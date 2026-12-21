@@ -32,6 +32,24 @@ export const resourceDetailKeys = Object.freeze({
   ),
 });
 
+/** Invalidate the attached-card and option reads for one resource. */
+export function invalidateResourceGpuCaches(queryClient, vmid) {
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: resourceDetailKeys.gpus(vmid) }),
+    queryClient.invalidateQueries({ queryKey: resourceDetailKeys.gpuOptions(vmid) }),
+  ]);
+}
+
+/** Invalidate GPU reads for every resource after a global mapping change. */
+export function invalidateAllResourceGpuCaches(queryClient) {
+  return queryClient.invalidateQueries({
+    predicate: (query) => {
+      const key = query.queryKey;
+      return key[0] === "resourceDetail" && (key[2] === "gpus" || key[2] === "gpuOptions");
+    },
+  });
+}
+
 /** 即時用量的預設輪詢（監控分頁 5 秒；總覽分頁執行中才 10 秒） */
 export const CURRENT_STATS_INTERVAL = 5_000;
 /** RRD 趨勢的輪詢 */
@@ -298,6 +316,10 @@ export function useResourceDetailCacheUpdater() {
     },
     invalidateSpecs(vmid) {
       return invalidateKey(resourceDetailKeys.specs(vmid));
+    },
+    /** Reset/restore/mapping changes can alter both the attached cards and options. */
+    invalidateGpus(vmid) {
+      return invalidateResourceGpuCaches(queryClient, vmid);
     },
   };
 }

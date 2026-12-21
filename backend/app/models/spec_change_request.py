@@ -123,6 +123,21 @@ class SpecChangeRequest(SQLModel, table=True):
         sa_column=Column(DateTime(timezone=True), nullable=True),
         description="審核時間",
     )
+    # Cancellation is separate from the original review. In particular, an
+    # administrator cancelling a direct change must not replace its executor.
+    cancelled_by_id: uuid.UUID | None = Field(
+        default=None,
+        foreign_key="user.id",
+        ondelete="SET NULL",
+        index=True,
+        description="取消者ID",
+    )
+    cancelled_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
+        description="取消時間",
+    )
+    cancel_comment: str | None = Field(default=None, description="取消備註")
     applied_at: datetime | None = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=True),
@@ -169,6 +184,9 @@ class SpecChangeRequest(SQLModel, table=True):
     )
     reviewer: Optional["User"] = Relationship(
         sa_relationship_kwargs={"foreign_keys": "[SpecChangeRequest.reviewer_id]"}
+    )
+    cancelled_by: Optional["User"] = Relationship(
+        sa_relationship_kwargs={"foreign_keys": "[SpecChangeRequest.cancelled_by_id]"}
     )
     # 顯卡調整的清單（兩側都在這裡，用 side 分）；讀取一律經
     # repositories.spec_change_request.gpu_rows

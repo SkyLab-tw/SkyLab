@@ -171,7 +171,7 @@ export const ResourcesService = {
     );
   },
 
-  /** 管理員直改規格（body: { cores, memory, disk_size }） */
+  /** 管理員直改規格（body: { cores, memory, disk_size?, requested_disk? }） */
   updateSpecDirect(vmid, body) {
     return apiPut(`/api/v1/resources/${vmid}/spec/direct`, body);
   },

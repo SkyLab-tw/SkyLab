@@ -54,7 +54,7 @@ from app.services.proxmox import gpu_assignment_service as gas
 from app.services.proxmox import gpu_service
 from app.services.proxmox.gpu_assignment_service import GpuSpec, MachineFootprint, VmGpu
 from app.services.resource import operation_lease_service as operation_leases
-from app.services.resource import reset_service
+from app.services.resource import reset_service, resource_service
 from app.services.template import template_service
 from app.services.user import audit_service
 from app.services.vm import gpu_change_guard, gpu_move_check, pending_capacity
@@ -348,6 +348,83 @@ def test_create_gpu_request_stores_rows_and_target_node(env: Env) -> None:
     assert not any(call.startswith("get_current_specs") for call in env.pve.calls)
     [log] = audits(env.session, AuditAction.spec_change_request)
     assert log.details == "Requested gpu change: [] -> [gpu0]; target_node=pve-b"
+
+
+def test_concurrent_create_has_single_winner(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two creates serialize on the allocation lock; the loser sees the winner's row."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock, local
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'concurrent-spec.db'}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    SQLModel.metadata.create_all(engine)
+    # Keep the setup session open: the worker threads only read the detached
+    # user's scalar fields, and closing it would make SQLAlchemy refresh fail.
+    setup = Session(engine)
+    for name in NODES:
+        setup.add(ProxmoxNode(name=name, host=f"{name}.example"))
+    setup.commit()
+    env = make_env(monkeypatch, setup)
+
+    # Do not share an ORM User between threads/sessions. The service only needs
+    # these scalar identity fields.
+    owner = SimpleNamespace(
+        id=env.owner.id,
+        email=env.owner.email,
+        full_name=env.owner.full_name,
+        role=env.owner.role,
+        is_superuser=False,
+    )
+    allocation_lock = Lock()
+    thread_state = local()
+    real_get_open = spec_repo.get_open_spec_change_request_by_vmid
+
+    def delayed_get_open(*args, **kwargs):
+        # Without the allocation lock both transactions read before either commits.
+        time.sleep(0.15)
+        return real_get_open(*args, **kwargs)
+
+    def fake_lock(_session):
+        allocation_lock.acquire()
+        thread_state.acquired = True
+
+    monkeypatch.setattr(spec_repo, "get_open_spec_change_request_by_vmid", delayed_get_open)
+    monkeypatch.setattr(pending_capacity, "lock_allocation", fake_lock)
+
+    def create_one(_index):
+        with Session(engine) as session:
+            try:
+                return svc.create(
+                    session=session,
+                    request_in=SpecChangeRequestCreate(
+                        vmid=VMID,
+                        change_type=SpecChangeType.gpu,
+                        reason=REASON,
+                        requested_gpus=[GpuSelection(mapping_id="gpu0")],
+                    ),
+                    user=owner,
+                )
+            except Exception as exc:  # surfaced by the assertions below
+                return exc
+            finally:
+                if getattr(thread_state, "acquired", False):
+                    allocation_lock.release()
+                    thread_state.acquired = False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(create_one, range(2)))
+
+    successes = [result for result in results if not isinstance(result, Exception)]
+    conflicts = [result for result in results if isinstance(result, ConflictError)]
+    assert len(successes) == 1, results
+    assert len(conflicts) == 1, results
+    with Session(engine) as check:
+        assert len(check.exec(select(SpecChangeRequest)).all()) == 1
+    setup.close()
+    engine.dispose()
 
 
 def test_create_gpu_request_skips_quota(
@@ -1296,6 +1373,79 @@ def test_cancel_direct_request_allowed_for_admin(env: Env) -> None:
     assert stored.review_comment == "Cancelled by admin"
 
 
+def test_cancel_direct_request_preserves_original_reviewer_and_records_canceller(
+    env: Env,
+) -> None:
+    admin_b = _user(env.session, "admin-b@example.com", UserRole.admin, "Admin B")
+    original_reviewed_at = datetime.now(UTC) - timedelta(hours=1)
+    request = _approved(
+        env,
+        direct=True,
+        reviewed_at=original_reviewed_at,
+    )
+
+    public = _cancel(env, request.id, admin_b)
+
+    stored = reload(env.session, request.id)
+    assert stored.reviewer_id == env.admin.id
+    assert stored.reviewed_at.replace(tzinfo=UTC) == original_reviewed_at
+    assert stored.cancelled_by_id == admin_b.id
+    assert stored.cancelled_at is not None
+    assert stored.cancel_comment == "Cancelled by admin"
+    assert public.reviewer_id == env.admin.id
+    assert public.reviewer_name == "Admin A"
+    assert public.cancelled_by_id == admin_b.id
+    assert public.cancelled_by_name == "Admin B"
+    assert public.cancelled_at is not None
+    assert public.cancel_comment == "Cancelled by admin"
+
+
+def test_public_actions_fail_closed_while_database_apply_lock_is_valid(env: Env) -> None:
+    request = _approved(
+        env,
+        apply_started_at=datetime.now(UTC) - timedelta(minutes=10),
+    )
+
+    public = svc.list_by_user(
+        session=env.session, user_id=env.owner.id
+    ).data[0]
+
+    assert public.id == request.id
+    assert public.apply_status == "interrupted"
+    assert public.can_apply is False
+    assert public.can_cancel is False
+    # Serialization without a session must fail closed too; it cannot prove
+    # that another worker is not still inside the GPU apply lock.
+    without_session = svc._to_public(request)
+    assert without_session.can_apply is False
+    assert without_session.can_cancel is False
+
+
+def test_public_direct_request_owner_cannot_cancel(env: Env) -> None:
+    request = _approved(env, direct=True)
+
+    public = svc.list_by_user(
+        session=env.session, user_id=env.owner.id
+    ).data[0]
+
+    assert public.id == request.id
+    assert public.can_apply is True
+    assert public.can_cancel is False
+
+
+def test_public_actions_are_available_for_ready_request(env: Env) -> None:
+    request = _approved(env)
+
+    public = svc.list_by_user(
+        session=env.session, user_id=env.owner.id
+    ).data[0]
+
+    assert public.id == request.id
+    assert public.apply_status == "ready"
+    assert public.can_apply is True
+    assert public.can_cancel is True
+
+
 def test_cancel_own_gpu_request_still_allowed_for_owner(env: Env) -> None:
     """一般的顯卡申請（不是直接調整）照舊由申請人撤銷。"""
     request = gpu_request(env.session, user_id=env.owner.id)
@@ -1311,6 +1461,80 @@ def test_cancel_own_gpu_request_still_allowed_for_owner(env: Env) -> None:
 # ---------------------------------------------------------------------------
 # 管理員直接調整
 # ---------------------------------------------------------------------------
+
+
+def _direct_disk_update(
+    env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    requested_disk: int,
+    resize: list[str] | None = None,
+):
+    if resize is None:
+        resize = []
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "get_current_specs",
+        lambda _node, _vmid, _rtype: {"cpu": 2, "memory": 2048, "disk": 120},
+    )
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "main_disk_key",
+        lambda _node, _vmid, _rtype: "scsi0",
+    )
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "resize_disk",
+        lambda _node, _vmid, _rtype, _disk, size: resize.append(size),
+    )
+    monkeypatch.setattr(resource_service.audit_service, "log_action", lambda **_kwargs: None)
+    return resource_service.direct_update_spec(
+        session=env.session,
+        vmid=VMID,
+        resource_info={"node": "pve-a", "type": "qemu"},
+        user_id=env.admin.id,
+        requested_disk=requested_disk,
+    ), resize
+
+
+def test_direct_spec_update_rejects_existing_open_request(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _create(env, "gpu0")
+    config_calls: list[dict] = []
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "update_config",
+        lambda _node, _vmid, _rtype, **kwargs: config_calls.append(kwargs),
+    )
+    monkeypatch.setattr(resource_service.audit_service, "log_action", lambda **_kwargs: None)
+
+    with pytest.raises(ConflictError):
+        resource_service.direct_update_spec(
+            session=env.session,
+            vmid=VMID,
+            resource_info={"node": "pve-a", "type": "qemu"},
+            user_id=env.admin.id,
+            cores=4,
+        )
+    assert config_calls == []
+
+
+def test_direct_disk_update_rejects_target_below_fresh_disk(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resize: list[str] = []
+    with pytest.raises(BadRequestError):
+        _direct_disk_update(env, monkeypatch, requested_disk=110, resize=resize)
+    assert resize == []
+
+
+def test_direct_disk_update_uses_fresh_disk_for_increment(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The cached value is 100 and the requested target is 130. The fresh value
+    # is 120, so the only safe Proxmox increment is +10G (not a stale +30G).
+    _result, resize = _direct_disk_update(env, monkeypatch, requested_disk=130)
+    assert resize == ["+10G"]
 
 
 def _direct(env: Env, *specs: tuple[str, str | None]):

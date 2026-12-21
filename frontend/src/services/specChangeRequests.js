@@ -76,6 +76,8 @@ export function isOpenSpecRequest(req) {
 
 /** 可以按「套用」：已核准且沒在跑（失敗／中斷可重試） */
 export function canApplySpecRequest(req) {
+  /* 後端已把 DB 鎖定期納入 can_apply；沒有這個欄位的舊快取再走相容規則。 */
+  if (typeof req?.can_apply === "boolean") return req.can_apply;
   return (
     req?.status === "approved" &&
     ["ready", "failed", "interrupted"].includes(req.apply_status)
@@ -91,6 +93,8 @@ export function canApplySpecRequest(req) {
 export function canCancelSpecRequest(req, { isAdmin = false } = {}) {
   if (!req) return false;
   if (isDirectSpecRequest(req) && !isAdmin) return false;
+  /* can_cancel 已含背景任務與 DB 鎖的狀態；direct 的管理員權限仍在前端保留。 */
+  if (typeof req?.can_cancel === "boolean") return req.can_cancel;
   if (req.status === "pending") return true;
   return canApplySpecRequest(req);
 }

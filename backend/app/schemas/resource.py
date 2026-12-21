@@ -413,15 +413,28 @@ class DirectSpecUpdateRequest(BaseModel):
     cores: int | None = Field(None, ge=1, le=32, description="CPU cores")
     memory: int | None = Field(None, ge=512, le=65536, description="Memory (MB)")
     disk_size: str | None = Field(
-        None, pattern=r"^\+\d+G$", description='Disk size increment (e.g. "+10G")'
+        None, pattern=r"^\+\d+G$", description='Legacy disk increment (e.g. "+10G")'
+    )
+    requested_disk: int | None = Field(
+        None,
+        ge=1,
+        le=1000,
+        description="Absolute target disk size in GB; the backend calculates the increment",
     )
 
     @model_validator(mode="after")
     def at_least_one_field(self):
-        if self.cores is None and self.memory is None and self.disk_size is None:
+        if (
+            self.cores is None
+            and self.memory is None
+            and self.disk_size is None
+            and self.requested_disk is None
+        ):
             raise ValueError(
-                "At least one of cores, memory, or disk_size must be provided"
+                "At least one of cores, memory, disk_size, or requested_disk must be provided"
             )
+        if self.disk_size is not None and self.requested_disk is not None:
+            raise ValueError("disk_size and requested_disk are mutually exclusive")
         return self
 
 

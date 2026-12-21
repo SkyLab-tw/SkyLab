@@ -941,7 +941,9 @@ def _evaluate_cluster_capacity(
             issues.append(t("class_capacity.node_offline", node=node_name))
             continue
         # 預覽頁逐節點列出「需要／可用」；存進預留快照前會拿掉
-        values["available_cpu_cores"] = round(float(capacity.allocatable_cpu_cores), 1)
+        # Keep the raw value: the preview UI rounds only for display and must
+        # still be able to distinguish 3.96 available from a demand of 4.
+        values["available_cpu_cores"] = float(capacity.allocatable_cpu_cores)
         values["available_memory_bytes"] = int(capacity.allocatable_memory_bytes)
         if capacity.allocatable_cpu_cores < values["cpu_cores"]:
             issues.append(

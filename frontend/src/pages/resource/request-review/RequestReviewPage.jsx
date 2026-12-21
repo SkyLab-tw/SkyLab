@@ -288,7 +288,20 @@ export function normalizeSpecRequest(request, t) {
     nodeText: (isGpu && gpuNodeText(request)) || `VMID ${request.vmid}`,
     createdAt: request.created_at,
     reviewedAt: request.reviewed_at,
+    cancelledByName: request.cancelled_by_name ?? null,
+    cancelledAt: request.cancelled_at ?? null,
+    cancelComment: request.cancel_comment ?? null,
   };
+}
+
+function cancellationNote(request) {
+  const comment = request?.cancel_comment;
+  if (
+    !comment
+    || comment === "Cancelled: resource ownership transferred"
+    || CONSUMED_REQUEST_MARKERS.includes(comment)
+  ) return null;
+  return comment;
 }
 
 function StatusBadge({ status }) {
@@ -496,7 +509,9 @@ export default function RequestReviewPage() {
   /* 系統寫入的刪除標記（CONSUMED_REQUEST_MARKERS）不是審核人留的備註，不顯示 */
   const rawReviewComment = selected?.raw?.review_comment;
   const reviewNote =
-    rawReviewComment && !CONSUMED_REQUEST_MARKERS.includes(rawReviewComment)
+    rawReviewComment
+    && rawReviewComment !== selected?.raw?.cancel_comment
+    && !CONSUMED_REQUEST_MARKERS.includes(rawReviewComment)
       ? rawReviewComment
       : null;
 
@@ -772,6 +787,22 @@ export default function RequestReviewPage() {
                           </span>
                           <ExpandableText text={reviewNote || t("RequestReviewPage.noReviewNote")} />
                         </div>
+                      )}
+                      {selected.source === "spec" && selected.status === "cancelled" && (
+                        (selected.cancelledByName || selected.cancelledAt || cancellationNote(selected.raw)) && (
+                          <div className={styles.reasonBox}>
+                            <span>
+                              {t("RequestReviewPage.cancellationLabel")}
+                              {selected.cancelledAt ? t("RequestReviewPage.cancelledAtSuffix", { time: shortTime(selected.cancelledAt, t) }) : ""}
+                            </span>
+                            <ExpandableText text={[
+                              selected.cancelledByName
+                                ? t("RequestReviewPage.cancelledBy", { name: selected.cancelledByName })
+                                : "",
+                              cancellationNote(selected.raw),
+                            ].filter(Boolean).join(" / ") || t("RequestReviewPage.noReviewNote")} />
+                          </div>
+                        )
                       )}
                       {selected.source === "spec" && selected.raw?.status === "approved" && (
                         <div className={styles.reasonBox}>

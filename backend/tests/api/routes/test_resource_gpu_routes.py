@@ -10,7 +10,7 @@ service 以下走真的程式，PVE 換成 ``tests/services/test_spec_change_gpu
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time
 
 import pytest
 from fastapi import FastAPI, Request
@@ -20,11 +20,17 @@ from sqlmodel import Session, select
 
 from app.api.deps.auth import get_current_user
 from app.api.deps.database import get_db
-from app.api.deps.proxmox import get_resource_info
+from app.api.deps.proxmox import check_resource_ownership, get_resource_info
 from app.api.routes import resource_settings
 from app.core.i18n import t
 from app.exceptions import AppError
-from app.models import Resource, SpecChangeRequest, User
+from app.models import (
+    Resource,
+    SpecChangeRequest,
+    TeachingClass,
+    TeachingClassStatus,
+    User,
+)
 from tests.services.test_spec_change_gpu import (
     VMID,
     Env,
@@ -66,12 +72,19 @@ def _client(env: Env, user: User) -> TestClient:
 
     app.dependency_overrides[get_current_user] = lambda: user
     app.dependency_overrides[get_db] = db
-    app.dependency_overrides[get_resource_info] = lambda vmid: {
-        "vmid": vmid,
-        "node": "pve-a",
-        "type": "qemu",
-        "name": "gpu-vm",
-    }
+
+    def resource_info(vmid: int) -> dict:
+        # The real ResourceInfoDep performs this check before the route. Keep it
+        # in the override so the route tests also cover class-member read access.
+        check_resource_ownership(vmid, user, env.session)
+        return {
+            "vmid": vmid,
+            "node": "pve-a",
+            "type": "qemu",
+            "name": "gpu-vm",
+        }
+
+    app.dependency_overrides[get_resource_info] = resource_info
     return TestClient(app)
 
 
@@ -162,6 +175,38 @@ def test_get_gpus_and_options_require_management(env: Env) -> None:
     # 兩種模式權限相同；模式只影響清單怎麼算
     assert owner.get(f"{BASE}/gpu-options", params={"mode": "add"}).status_code == 200
     assert owner.get(f"{BASE}/gpu-options", params={"mode": "bogus"}).status_code == 422
+
+
+def test_class_member_gets_fixed_spec_gpu_card_but_not_options_or_writes(env: Env) -> None:
+    teaching_class = TeachingClass(
+        owner_id=env.admin.id,
+        name="GPU class",
+        code="gpu-class",
+        term="115-1",
+        start_date=date(2026, 9, 1),
+        end_date=date(2026, 12, 31),
+        weekday=1,
+        start_time=time(9, 0),
+        end_time=time(12, 0),
+        status=TeachingClassStatus.active,
+    )
+    env.session.add(teaching_class)
+    env.session.flush()
+    resource = env.session.get(Resource, VMID)
+    resource.teaching_class_id = teaching_class.id
+    resource.allocation_scope = "teaching_class"
+    env.session.add(resource)
+    env.session.commit()
+
+    member = _client(env, env.owner)
+    response = member.get(f"{BASE}/gpus")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["adjustable"] is False
+    assert response.json()["locked_reason"] == "fixed_spec"
+    assert [item["mapping_id"] for item in response.json()["data"]] == ["gpu0"]
+    assert member.get(f"{BASE}/gpu-options").status_code == 403
+    assert member.put(f"{BASE}/gpus", json={"gpus": []}).status_code == 403
 
 
 def test_gpu_routes_hide_trashed_machine_from_admin(env: Env) -> None:
