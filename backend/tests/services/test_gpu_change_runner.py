@@ -586,6 +586,107 @@ def test_runner_recheck_rejects_second_move_with_legacy_null_storage(
     assert stored_first.target_storage == "local-lvm"
 
 
+def test_runner_recheck_rejects_mixed_persisted_and_null_overfull_moves(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = SpecChangeRequest(
+        vmid=151,
+        resource_vmid=151,
+        user_id=USER_ID,
+        change_type=SpecChangeType.gpu,
+        reason="persisted legacy GPU move",
+        status=SpecChangeRequestStatus.approved,
+        target_node="pve-b",
+        target_storage="local-lvm",
+        created_at=datetime.now(UTC),
+    )
+    second = SpecChangeRequest(
+        vmid=VMID,
+        resource_vmid=VMID,
+        user_id=USER_ID,
+        change_type=SpecChangeType.gpu,
+        reason="NULL legacy GPU move",
+        status=SpecChangeRequestStatus.approved,
+        target_node="pve-b",
+        target_storage=None,
+        created_at=datetime.now(UTC),
+    )
+    world.session.add_all([first, second])
+    world.session.add(
+        ProxmoxStorage(
+            node_name="pve-b",
+            storage="local-lvm",
+            total_gb=100,
+            avail_gb=100,
+            can_vm=True,
+            speed_tier="hdd",
+        )
+    )
+    world.session.commit()
+    world.footprint = MachineFootprint(
+        cores=2,
+        memory_mb=4096,
+        local_disk_gb=60,
+        local_storages=frozenset({"local-lvm"}),
+    )
+    resources = {
+        vmid: {
+            "vmid": vmid,
+            "node": "pve-a",
+            "type": "qemu",
+            "maxcpu": 4,
+            "maxmem": 8 * 1024**3,
+            "maxdisk": 10 * 1024**3,
+        }
+        for vmid in (150, 151)
+    }
+    monkeypatch.setattr(
+        gas,
+        "proxmox_service",
+        SimpleNamespace(list_all_resources_by_vmid=lambda: resources),
+    )
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    monkeypatch.setattr(placement_support, "load_cluster_state", lambda: ([], []))
+    monkeypatch.setattr(gpu_move_check, "pick_target_storage", _REAL_PICK_TARGET_STORAGE)
+    monkeypatch.setattr(
+        world.pve,
+        "resolve_target_storage",
+        lambda _node, storage, *, required_content: storage,
+        raising=False,
+    )
+    real_ensure = gpu_move_check._ensure_target_storage_capacity
+
+    def ensure_only_runner_recheck(*args: Any, **kwargs: Any) -> None:
+        # Backfill still performs its real selection/write, but its own capacity
+        # checks are suppressed here so this test isolates the runner's final
+        # exact recheck instead of passing because backfill rejected first.
+        if kwargs.get("disk_gb_overrides") is not None:
+            return
+        real_ensure(*args, **kwargs)
+
+    monkeypatch.setattr(
+        gpu_move_check,
+        "_ensure_target_storage_capacity",
+        ensure_only_runner_recheck,
+    )
+    run = gpu_change_runner._Run(
+        session=world.session,
+        vmid=VMID,
+        node="pve-a",
+        user_id=USER_ID,
+        request_id=second.id,
+        target_storage=None,
+    )
+
+    with pytest.raises(GpuApplyError) as exc_info:
+        gpu_change_runner._prepare_move(run, "pve-b")
+
+    assert isinstance(exc_info.value.__cause__, BadRequestError)
+    assert exc_info.value.__cause__.message == t(
+        "gpu_change.move_blocked_storage", node="pve-b"
+    )
+
+
 def test_prepare_move_fails_closed_without_selected_storage(world: World) -> None:
     run = gpu_change_runner._Run(
         session=world.session,

@@ -95,6 +95,9 @@ class PendingMachine:
     target_storage: str | None = None
     #: 是否為整台機器搬移的 GPU 調整；這類預留不能落回 best-storage。
     gpu_move: bool = field(default=False, compare=False)
+    #: GPU move 的 disk_gb 是否已有 exact footprint；手動建立的舊 PendingMachine
+    #: 值視為 exact，共用帳本會明確標記近似 row，storage 層不能再靜默低估。
+    gpu_move_disk_exact: bool = field(default=True, compare=False)
 
 
 def machine_needs_storage(machine: PendingMachine) -> bool:
@@ -414,16 +417,19 @@ def approved_gpu_change_machines(
     exclude_request_id: uuid.UUID | None = None,
     exclude_request_ids: Collection[uuid.UUID] = (),
     disk_gb_overrides: Mapping[uuid.UUID, int] | None = None,
+    exact_disk_gb: bool = False,
 ) -> list[PendingMachine]:
     """已核准、還沒套用的顯卡調整：每張一台，落在套用後機器所在的節點。
 
     ``gpu_slots`` 是要在那個節點預留的顯卡名額。要搬到別的節點時，目標節點
-    還要放得下整台機器：用 ``PendingGpuChange`` 從 cluster/resources 條目帶來的
-    近似大小（CPU、記憶體、開機碟），不逐台讀 PVE 設定。這份帳本是全平台選點、
-    月曆、班級預檢與規格調整共用的，某個來源節點離線也不能讓它整個失敗；
-    搬移前的精確檢查由套用流程自己用 ``machine_footprint`` 做。留在原節點的
-    機器本身已在 PVE 的已分配量裡，只預留顯卡名額。backfill 可透過
-    ``disk_gb_overrides`` 對自己已讀取 exact footprint 的 row 覆寫磁碟值；
+    還要放得下整台機器：一般共用帳本用 ``PendingGpuChange`` 從 cluster/resources
+    條目帶來的近似大小（CPU、記憶體、開機碟），不逐台讀 PVE 設定，因此某個來源
+    節點離線也不能讓整個平台選點失敗。storage-specific 的 GPU move 檢查會把
+    ``exact_disk_gb`` 開成 True：每一個仍會佔 storage pool 的 moving row 都要用
+    ``machine_footprint`` 的現況磁碟大小，讀不到就以 ``CapacityError`` fail closed，
+    不能再落回可能只有開機碟的 ``maxdisk``。共用磁碟 sentinel ``""`` 不佔 pool，
+    不需要為它讀設定。留在原節點的機器本身已在 PVE 的已分配量裡，只預留顯卡名額。
+    ``disk_gb_overrides`` 可帶入 backfill 已讀取的 exact footprint；
     ``exclude_request_ids`` 則用於 caller 正在重新驗證的 request。
     """
     pending: list[PendingMachine] = []
@@ -436,7 +442,25 @@ def approved_gpu_change_machines(
             for change in changes
             if change.request_id not in exclude_request_ids
         ]
-    overrides = disk_gb_overrides or {}
+    overrides = dict(disk_gb_overrides or {})
+    if exact_disk_gb:
+        for change in changes:
+            if (
+                not change.moving
+                or getattr(change, "target_storage", None) == ""
+                or change.request_id in overrides
+            ):
+                continue
+            try:
+                footprint = gpu_assignment_service.machine_footprint(
+                    change.source_node, change.vmid, session=session
+                )
+            except Exception as exc:
+                raise CapacityError(
+                    f"GPU move {change.request_id} on {change.vmid} has no exact "
+                    "storage footprint; refusing approximate capacity accounting"
+                ) from exc
+            overrides[change.request_id] = max(footprint.local_disk_gb, 1)
     for change in changes:
         moving = change.moving
         pending.append(
@@ -460,6 +484,11 @@ def approved_gpu_change_machines(
                     getattr(change, "target_storage", None) if moving else None
                 ),
                 gpu_move=moving,
+                gpu_move_disk_exact=(
+                    not moving
+                    or getattr(change, "target_storage", None) == ""
+                    or change.request_id in overrides
+                ),
             )
         )
     return pending
@@ -471,13 +500,15 @@ def gpu_move_capacity_ledger(
     exclude_request_id: uuid.UUID | None = None,
     exclude_request_ids: Collection[uuid.UUID] = (),
     disk_gb_overrides: Mapping[uuid.UUID, int] | None = None,
+    exact_disk_gb: bool = False,
     active_at: datetime | None = None,
 ) -> list[PendingMachine]:
     """GPU 搬移預檢共用的待建容量帳本。
 
     CPU／RAM 與儲存區都要看同一批其他已核准的機器，才不會把另一張已核准的
     GPU 搬移當成尚未佔用的空間。呼叫端排除自己的申請單，避免重複扣自己的預留；
-    也可再傳入 exclusion set 與 backfill 的 exact disk override。
+    也可再傳入 exclusion set 與 backfill 的 exact disk override。``exact_disk_gb``
+    只給 storage 檢查開啟，一般 CPU／RAM caller 保留既有近似與離線行為。
     """
     now = active_at if active_at is not None else datetime.now(UTC)
     return [
@@ -489,6 +520,7 @@ def gpu_move_capacity_ledger(
             exclude_request_id=exclude_request_id,
             exclude_request_ids=exclude_request_ids,
             disk_gb_overrides=disk_gb_overrides,
+            exact_disk_gb=exact_disk_gb,
         ),
     ]
 
@@ -661,6 +693,11 @@ def preplace_storage(
             continue
         if not machine_needs_storage(machine):
             continue
+        if machine.gpu_move and not machine.gpu_move_disk_exact:
+            raise CapacityError(
+                f"GPU move on {machine.node} has no exact disk footprint; "
+                "refusing approximate storage reservation"
+            )
         disk_gb = max(machine.disk_gb, 1) if machine.gpu_move else machine.disk_gb
         placed = place_on_storage(
             pools_by_node,

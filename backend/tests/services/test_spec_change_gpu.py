@@ -542,6 +542,7 @@ def _seed_overfull_legacy_moves(
     legacy_vmids: tuple[int, ...] = (151, 152),
     current_target_node: str | None = None,
     resource_disk_gb: int = 60,
+    persisted_vmids: tuple[int, ...] = (),
 ) -> tuple[SpecChangeRequest | None, list[SpecChangeRequest]]:
     for vmid in legacy_vmids:
         env.session.add(
@@ -571,7 +572,9 @@ def _seed_overfull_legacy_moves(
             current=(),
             requested=(),
             target_node="pve-b",
-            target_storage=None,
+            target_storage=(
+                "local-lvm" if vmid in persisted_vmids else None
+            ),
         )
         for vmid in legacy_vmids
     ]
@@ -640,6 +643,26 @@ def test_review_backfill_rejects_overfull_legacy_moves(
     assert reload(env.session, current.id).status == SpecChangeRequestStatus.pending
     for request in legacy:
         assert reload(env.session, request.id).target_storage is None
+
+
+def test_review_backfill_rejects_mixed_persisted_and_null_overfull_legacy_moves(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current, legacy = _seed_overfull_legacy_moves(
+        env,
+        monkeypatch,
+        resource_disk_gb=10,
+        persisted_vmids=(151,),
+    )
+    assert current is not None
+
+    with pytest.raises(BadRequestError) as exc_info:
+        _approve(env, current.id)
+
+    assert exc_info.value.message == t("gpu_change.move_blocked_storage", node="pve-b")
+    assert reload(env.session, current.id).status == SpecChangeRequestStatus.pending
+    assert reload(env.session, legacy[0].id).target_storage == "local-lvm"
+    assert reload(env.session, legacy[1].id).target_storage is None
 
 
 def test_review_approve_excludes_its_own_reservation(env: Env) -> None:

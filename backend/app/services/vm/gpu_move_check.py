@@ -262,7 +262,9 @@ def _ensure_target_storage_capacity(
     ``pick_target_storage`` 只看目前的 PVE 容量；這裡再把其他已核准、還沒
     建出來／套用的機器先放進同一個 ledger。自己的申請單排除，避免把自己的
     預留當成另一台機器。``exclude_request_ids`` 可再排除正在重新驗證的
-    request；``disk_gb_overrides`` 只供 backfill 使用 exact footprint。
+    request；``disk_gb_overrides`` 可帶入 backfill 已讀取的 exact footprint。
+    這裡一律要求 storage ledger 的 moving row 使用 exact footprint，讀不到時
+    以 ``CapacityError`` fail closed，不退回近似的 cluster ``maxdisk``。
     沒有受管 storage 紀錄時回 ``None``，保留既有 PVE
     檢查行為，不把未知容量當成已確認不足。approval／apply 與 runner 的
     ``_prepare_move`` 會持有 allocation transaction lock；read-only preview
@@ -281,6 +283,7 @@ def _ensure_target_storage_capacity(
             exclude_request_id=exclude_request_id,
             exclude_request_ids=exclude_request_ids,
             disk_gb_overrides=disk_gb_overrides,
+            exact_disk_gb=True,
         ),
         disk_overcommit_ratio=disk_ratio,
         tuning=placement_service.get_placement_tuning(session=session),
@@ -297,19 +300,17 @@ def backfill_gpu_move_storage_requests(
     The caller holds the allocation transaction. Selection is deliberately
     completed for every legacy row before any ledger check: while another row
     is still NULL, that row cannot be used as a meaningful capacity entry.
-    Each newly selected pool is then checked against the same ledger, excluding
-    its own request and any caller-specified request being revalidated. Any
-    failure propagates so the caller rolls back all backfill writes. Non-empty
-    persisted pools are left untouched.
+    Every moving row is then checked against the same ledger, excluding its own
+    request and any caller-specified request being revalidated. Exact footprints
+    are collected for both newly backfilled and already persisted rows; a
+    persisted non-empty pool is never replaced. Any failure propagates so the
+    caller rolls back all backfill writes.
     """
-    backfilled: list[tuple[SpecChangeRequest, MachineFootprint, str, str]] = []
+    checked: list[tuple[SpecChangeRequest, MachineFootprint, str, str]] = []
+    disk_gb_overrides: dict[uuid.UUID, int] = {}
     for request in spec_change_repo.get_approved_unapplied_gpu_requests(
         session=session, exclude_request_id=exclude_request_id
     ):
-        # NULL 是舊資料；空字串則可能是「共用磁碟」 sentinel。兩者都要
-        # 依目前 footprint 再確認，只有非空 pool 才沿用既有預留。
-        if getattr(request, "target_storage", None):
-            continue
         if not request.target_node:
             continue
         try:
@@ -323,36 +324,37 @@ def backfill_gpu_move_storage_requests(
         footprint = gpu_assignment_service.machine_footprint(
             source_node, request.vmid, session=session
         )
-        storage = pick_target_storage(
-            session, footprint=footprint, target_node=request.target_node
-        )
-        selected_storage = storage if footprint.local_storages else ""
-        if footprint.local_storages and not selected_storage:
-            raise BadRequestError(
-                t("gpu_change.move_blocked_storage", node=request.target_node)
+        # maxdisk 只是近似值，可能只含開機碟。NULL／舊 sentinel 與已持久化
+        # 的 row 都要使用這次讀到的 exact footprint，不能只修正新 backfill 的 row。
+        disk_gb_overrides[request.id] = max(footprint.local_disk_gb, 1)
+        persisted_storage = getattr(request, "target_storage", None)
+        if persisted_storage:
+            # 非空 pool 是既有預留，不重新選 best storage，也不覆寫它。
+            storage = persisted_storage
+        else:
+            # NULL 是舊資料；空字串則可能是「共用磁碟」 sentinel。兩者都要
+            # 依目前 footprint 再確認並持久化實際選擇。
+            storage = pick_target_storage(
+                session, footprint=footprint, target_node=request.target_node
             )
-        spec_change_repo.set_spec_change_target_storage(
-            session=session,
-            request_id=request.id,
-            target_storage=selected_storage,
-            commit=False,
-        )
-        if selected_storage:
-            backfilled.append(
-                (request, footprint, request.target_node, selected_storage)
+            selected_storage = storage if footprint.local_storages else ""
+            if footprint.local_storages and not selected_storage:
+                raise BadRequestError(
+                    t("gpu_change.move_blocked_storage", node=request.target_node)
+                )
+            spec_change_repo.set_spec_change_target_storage(
+                session=session,
+                request_id=request.id,
+                target_storage=selected_storage,
+                commit=False,
             )
+            storage = selected_storage
+        if storage:
+            checked.append((request, footprint, request.target_node, storage))
 
-    # resource entry 的 maxdisk 可能缺漏或只含開機碟；backfill 已經讀到
-    # exact footprint，因此讓這些 row 在 ledger 中使用 exact disk size，
-    # 避免其他 legacy move 被低估後又同時通過。
-    disk_gb_overrides = {
-        request.id: max(footprint.local_disk_gb, 1)
-        for request, footprint, _target_node, _storage in backfilled
-    }
-
-    # 所有 legacy row 都已持久化選擇後，再逐筆檢查；這樣第二筆不會因為
-    # 第一筆仍是 NULL 而被 ledger 誤判，也不會讓兩筆都佔同一個過量 pool。
-    for request, footprint, target_node, storage in backfilled:
+    # 所有 row 都已選好 pool 後再逐筆檢查；persisted row 也在這裡被 exact
+    # override 計量，避免它們與新 backfill 的 row 各自低估同一個 pool。
+    for request, footprint, target_node, storage in checked:
         excluded_request_ids = {request.id}
         if exclude_request_id is not None:
             excluded_request_ids.add(exclude_request_id)

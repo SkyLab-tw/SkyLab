@@ -32,7 +32,10 @@ from app.schemas.gpu import (
 from app.services import quick_practice
 from app.services.proxmox import gpu_assignment_service as gas
 from app.services.proxmox import gpu_service
-from app.services.proxmox.gpu_assignment_service import PendingGpuChange
+from app.services.proxmox.gpu_assignment_service import (
+    MachineFootprint,
+    PendingGpuChange,
+)
 from app.services.teaching import class_capacity_service
 from app.services.vm import pending_capacity, placement_service, placement_support
 from app.services.vm.pending_capacity import CapacityError, PendingMachine
@@ -309,6 +312,44 @@ def test_approved_gpu_change_ledger_does_not_read_machine_footprint(
         ("pve-b", 4.0, 1),
         ("pve-b", 0.0, 1),
     ]
+
+
+def test_exact_gpu_move_ledger_uses_current_footprint_for_persisted_row(
+    session, gpu_changes, monkeypatch
+):
+    gpu_changes["changes"] = [
+        _gpu_change(disk_gb=10, target_storage="local-lvm")
+    ]
+    monkeypatch.setattr(
+        gas,
+        "machine_footprint",
+        lambda _node, _vmid, *, session: MachineFootprint(
+            cores=2,
+            memory_mb=4096,
+            local_disk_gb=60,
+            local_storages=frozenset({"local-lvm"}),
+        ),
+    )
+
+    [machine] = pending_capacity.approved_gpu_change_machines(
+        session, exact_disk_gb=True
+    )
+
+    assert machine.disk_gb == 60
+    assert machine.target_storage == "local-lvm"
+
+
+def test_exact_gpu_move_ledger_fails_closed_when_footprint_is_unreadable(
+    session, gpu_changes
+):
+    gpu_changes["changes"] = [
+        _gpu_change(disk_gb=10, target_storage="local-lvm")
+    ]
+
+    with pytest.raises(CapacityError, match="exact storage footprint"):
+        pending_capacity.approved_gpu_change_machines(
+            session, exact_disk_gb=True
+        )
 
 
 def test_subtract_from_capacities_takes_gpu_slots():
@@ -689,6 +730,27 @@ def test_preplace_gpu_move_zero_disk_reserves_one_gb() -> None:
     )
 
     assert pool.avail_gb == 99
+
+
+def test_preplace_gpu_move_with_approximate_disk_fails_closed() -> None:
+    machine = PendingMachine(
+        "pve-b",
+        0,
+        0,
+        10,
+        "vm",
+        target_storage="local-lvm",
+        gpu_move=True,
+        gpu_move_disk_exact=False,
+    )
+
+    with pytest.raises(CapacityError, match="exact disk footprint"):
+        pending_capacity.preplace_storage(
+            {"pve-b": [_pool("local-lvm", avail_gb=100)]},
+            [machine],
+            disk_overcommit_ratio=1.0,
+            tuning=_tuning(),
+        )
 
 
 def test_request_placement_skips_capacity_reserved_by_a_class(placement_env):
