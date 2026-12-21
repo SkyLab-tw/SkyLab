@@ -71,13 +71,39 @@ docker compose exec backend python -m scripts.rotate_secret_key --apply --skip-e
 
 Proxmox 連線**不是**環境變數：在初始化精靈或「PVE 管理」頁填入並加密存放；舊的 `PROXMOX_*` 變數會被忽略。
 
-### System AI 模型設定檔
+### System AI 模型路由
 
-內建 AI 助手送出的每個請求都會套用 `backend/config/llm-model-profiles.yaml` 裡該模型的契約。模型 key 必須和 `VLLM_MODEL_NAME` 及上游 served model ID 完全相同；沒有對應 key 的模型會在送出推論前被拒絕，不會退回猜測的模型家族，所以部署用的是別的 ID 時，要新增或改名對應的 key。
+不用替每個模型登錄設定。backend 啟動時會判斷一次 `VLLM_MODEL_NAME` 能不能關閉推理，之後每次 System AI 呼叫都照結果送：
 
-- 契約決定每次 System AI 呼叫（包含 adherence 檢查）的 thinking：GPT-OSS 送 `reasoning_effort=low`，Gemma 送 `chat_template_kwargs.enable_thinking=false`，`Qwen/Qwen3.8-27B` 則送 `chat_template_kwargs={"enable_thinking": true, "reasoning_effort": "low"}`，因為它的 [chat template](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/chat_template.jinja) 不指定時預設是 `xhigh`。舊的 `enable_thinking`／`reasoning_effort` 輸入不會覆蓋契約；其他 template kwargs 照樣保留。
-- 契約也列出模型支援的 JSON 回應格式與 tool choice 模式。取樣參數、token 上限與逾時仍在 `backend/config/system-ai.json`；啟用 thinking 時，adherence 檢查的 128 token 上限可能不夠，換模型後要實際驗證輸出。
-- 這個檔案包在 backend 映像裡：改完要執行 `docker compose up -d --build backend worker`。
+| 路由 | 適用 | 參數 |
+|---|---|---|
+| 非思考 | 關得掉推理的模型（Gemma、Qwen 等混合模型） | `backend/config/system-ai.json` 各功能的 `vllm` 區塊 |
+| 思考 | 關不掉推理的模型（GPT-OSS、NemoChonk／`BIRC-LLM`） | `vllm` 再套上該功能的 `vllm_thinking`：`thinking: low`、`temperature`／`top_p` 1.0、`top_k: -1`，並在 `max_tokens` 上加 2048 token 推理預留 |
+
+回答檢查在 `adherence_check` 區塊也有同樣兩條路由（非思考 0.2／0.95／`top_k` 64、逾時 20 秒；思考 `low`／1.0／1.0／`min_p` 0.005、逾時 40 秒、推理預留 2048）。
+
+判斷順序：
+
+1. LiteLLM 的 `/v1/model/info`：寫明模型支不支援 `reasoning_effort: none`、接受哪些推理等級時直接採用。
+2. 生成檔 `backend/config/model-capabilities.json`：判斷成功後寫入，不進版控也不包進映像；刪掉就會重新判斷。
+3. probe：用很短的真實請求試。關得掉推理的模型 1 個請求，關不掉的 2 個；請求被拒絕時依錯誤訊息找出接受的寫法（template kwargs 或別的等級，以及模型不收的取樣參數），最多約 10 個請求。
+4. 以上都判斷不出來時，該模型的 System AI 請求一律 fail closed，錯誤訊息會寫出模型名稱；同一模型失敗後最多每 60 秒重試一次。
+
+在判斷完成前就組好的請求最多等 30 秒；判斷出的路由跟請求的參數一致才送出，否則這次請求失敗，下一次照判斷結果送。
+
+手動檢查一個模型（會送出 probe 請求並寫入生成檔）：
+
+```bash
+cd backend && uv run python -m app.infrastructure.ai.model_capabilities --probe
+```
+
+輸出會列出每一步、送出的請求、判斷出的能力，以及跟能力衝突的設定。
+
+#### 自訂參數
+
+在 `system-ai.json` 最上層設 `"route_mode": "custom"` 才會套用覆寫：功能區塊裡的 `vllm_custom`，以及 `adherence_check` 裡的 `custom`。覆寫只蓋掉寫出來的欄位，不論模型走哪條路由；`auto` 時忽略。模型做不到的覆寫（例如對關不掉推理的模型寫 `"thinking": "none"`）會讓 System AI 請求失敗，訊息寫出區塊與欄位，例如 `teacher_judge.vllm_custom.thinking='none': model cannot disable reasoning`。
+
+`system-ai.json` 包在 backend 映像裡：改完要執行 `docker compose up -d --build backend worker`。
 
 ## 3. 啟動 stack
 

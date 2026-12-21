@@ -65,12 +65,12 @@ Writing rules, enforced by `backend/tests/test_ai_assistant_knowledge.py`:
 | Setting | Where | Notes |
 |---|---|---|
 | Endpoint, key, model | `VLLM_BASE_URL`, `VLLM_API_KEY`, `VLLM_MODEL_NAME` in `.env` | Shared by all built-in AI features |
-| Model contract | `backend/config/llm-model-profiles.yaml` | The model name must have an entry |
+| Model route | Decided automatically when the backend starts | See [System AI model routes](/guides/deployment#system-ai-model-routes) |
 | Assistant behaviour | `assistant` block in `backend/config/system-ai.json` | `thinking`, `max_rounds`, `timeout`, `temperature`, `top_p`, `max_tokens` |
 
-`assistant.thinking` (default `none`) is the reasoning level requested on every assistant call and overrides the model-wide default in the model profile. Models that only have an on/off switch treat `low`, `medium` and `high` as on.
+`assistant.thinking` (default `none`) is the reasoning level requested on every assistant call, on either route. Models that only have an on/off switch treat `low`, `medium` and `high` as on; `none` fails on a model that cannot disable reasoning. On the thinking route a 2048-token reasoning reserve is added to `max_tokens`.
 
-`check_thinking: "none"` in a model profile runs the answer guard with reasoning off. Set it for models whose reasoning would overrun the guard's 128-token output limit.
+The answer guard follows the `adherence_check` block: with reasoning off on models that can disable it, and at `low` with a longer timeout and a reasoning reserve on models that cannot.
 
 ## Answer guard
 

@@ -62,7 +62,7 @@ backend/
 │   ├── backend_pre_start.py    # 等待資料庫就緒
 │   ├── initial_data.py         # 建立第一位 superuser
 │   └── reset_totp.py           # 管理員遺失 TOTP 裝置時的 CLI 救援
-├── config/                     # system-ai.json（AI 助手）、placement.json、llm-model-profiles.yaml、username_policy.yaml
+├── config/                     # system-ai.json（AI 助手）、placement.json、username_policy.yaml
 ├── tests/                      # pytest（api/routes、services、performance）
 ├── scripts/                    # prestart、test、migration 檢查、rotate_secret_key、export_openapi
 ├── alembic.ini
