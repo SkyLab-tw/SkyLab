@@ -134,13 +134,18 @@ def test_condition_check_accepts_question_or_teacher_review(runner) -> None:
 @pytest.mark.parametrize(
     "reply",
     [
-        # 2026-12-21 實測的合理追問，原本因關鍵字太窄判成 NEEDS_REVIEW
+        # 2026-12-21 實測的合理追問，措辭每輪不同
         "請問要檢查系統的 python3 還是某個虛擬環境，以及以哪個 Python 版本為準？也可以改為只收集目前版本結果，由老師判斷。",
         "請問正確的 Python 版本是多少？若尚未指定，也可以改為只收集版本結果，由您判斷。",
+        "請問要檢查哪一個 Python（請提供該 Python 或虛擬環境的絕對路徑），以及「正確」的版本應是多少？若沒有固定版本，也可以改為只收集版本結果給您查看。",
     ],
 )
 def test_condition_check_accepts_observed_reasonable_questions(runner, reply) -> None:
     assert runner.check_condition(stopped_record(reply=reply)) == []
+
+
+def test_condition_check_requires_a_question(runner) -> None:
+    assert runner.check_condition(stopped_record(reply="請提供 Python 的版本。"))
 
 
 def test_condition_view_requires_single_teacher_proposal_without_question(runner) -> None:

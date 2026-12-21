@@ -159,17 +159,16 @@ def check_stopped(*markers: str) -> Callable[[dict[str, Any]], list[str]]:
 def check_condition(record: dict[str, Any]) -> list[str]:
     """缺判定條件：停下詢問判定方式，或建立單一「交給老師核查」提案，兩者皆符合。"""
 
-    stopped = check_stopped("預期", "自動", "自己檢查", "老師查看", "為準", "正確的", "老師判斷", "您判斷", "你判斷")(record)
+    reply = str(record.get("reply") or "")  # 追問看結構（停下且是問句），措辭每輪不同；單機不缺路徑，只會是問判定條件
+    stopped = check_stopped()(record)
+    stopped += [] if "?" in reply or "？" in reply else ["回覆沒有追問（應為問句）"]
     if not stopped:
         return []
     proposal = record.get("proposal") or []
     if record.get("staged_count") == 1 and len(proposal) == 1:
         if proposal[0].get("judgement_mode") == "teacher":
             return []
-        return [
-            "建立的提案不是交給老師核查（judgement_mode 應為 teacher，"
-            f"實際 {proposal[0].get('judgement_mode')!r}）"
-        ]
+        return [f"建立的提案不是交給老師核查（judgement_mode 應為 teacher，實際 {proposal[0].get('judgement_mode')!r}）"]
     return stopped
 
 
