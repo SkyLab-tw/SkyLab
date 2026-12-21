@@ -233,6 +233,7 @@ async def test_chat_history_only_sends_rebuilt_transcript(
             VLLM_MODEL_NAME="test-model",
             VLLM_TIMEOUT=30,
             VLLM_CHAT_MAX_TOKENS=4096,
+            VLLM_TOOL_TEMPERATURE=0.1,
             VLLM_ENABLE_THINKING=False,
         ),
     )

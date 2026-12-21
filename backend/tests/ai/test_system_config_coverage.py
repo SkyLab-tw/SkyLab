@@ -59,6 +59,7 @@ def test_shipped_configs_validate_with_both_routes(monkeypatch, name) -> None:
         "min_p": None,
         "timeout": 20.0,
         "reasoning_reserve_tokens": 0,
+        "max_tokens": 256,
     }
     assert checker.for_route("thinking").model_dump() == {
         "thinking": "low",
@@ -68,6 +69,7 @@ def test_shipped_configs_validate_with_both_routes(monkeypatch, name) -> None:
         "min_p": 0.005,
         "timeout": 60.0,
         "reasoning_reserve_tokens": 8192,
+        "max_tokens": 256,
     }
 
 
@@ -213,3 +215,71 @@ def test_teacher_judge_request_cap_reaches_both_routes() -> None:
         thinking,
     )
     assert checker.max_request_tokens is None
+
+
+# ------------------------------------------- 個別請求的取樣、上限與逾時（只寫在 vllm）
+
+_REQUEST_KEYS = {
+    "teacher_judge": {
+        "extraction_temperature": 0.0,
+        "extraction_max_tokens": 8192,
+        "summary_temperature": 0.2,
+        "summary_max_tokens": 768,
+    },
+    "pve_log": {"tool_temperature": 0.1},
+    "template_recommendation": {"planner_timeout": 60.0},
+}
+
+
+@pytest.mark.parametrize("name", ["system-ai.json", "system-ai.example.json"])
+def test_request_keys_are_the_same_on_both_routes(monkeypatch, name) -> None:
+    monkeypatch.setattr(
+        system_config, "CONFIG_FILE", system_config.BACKEND_ROOT / "config" / name
+    )
+    config = system_config.load_system_ai_config()
+    sections = config.routed_sections()
+    for route in ("non_thinking", "thinking"):
+        for section_name, keys in _REQUEST_KEYS.items():
+            vllm = sections[section_name].vllm_for(route)
+            assert {key: getattr(vllm, key) for key in keys} == keys
+        assert config.adherence_check.for_route(route).max_tokens == 256
+
+
+@pytest.mark.parametrize("route", ["non_thinking", "thinking"])
+def test_feature_settings_read_request_keys_on_each_route(monkeypatch, route) -> None:
+    from app.ai import adherence_check
+    from app.ai.pve_log.config import settings as pve_log
+    from app.ai.teacher_judge.config import settings as teacher_judge
+    from app.ai.template_recommendation.config import settings as template
+
+    monkeypatch.setattr(system_config, "current_route", lambda: route)
+    # 確認真的切到該路由：teacher judge 的一般 temperature 在思考路由是 0.82
+    assert teacher_judge.VLLM_TEMPERATURE == (0.82 if route == "thinking" else 0.2)
+    assert (
+        teacher_judge.VLLM_EXTRACTION_TEMPERATURE,
+        teacher_judge.VLLM_EXTRACTION_MAX_TOKENS,
+        teacher_judge.VLLM_SUMMARY_TEMPERATURE,
+        teacher_judge.VLLM_SUMMARY_MAX_TOKENS,
+    ) == (0.0, 8192, 0.2, 768)
+    assert pve_log.VLLM_TOOL_TEMPERATURE == 0.1
+    assert template.VLLM_PLANNER_TIMEOUT == 60.0
+    assert adherence_check.ADHERENCE_MAX_TOKENS == 256
+
+
+def test_request_keys_fall_back_to_feature_values(monkeypatch) -> None:
+    from app.ai.pve_log import config as pve_log
+    from app.ai.teacher_judge import config as teacher_judge
+    from app.ai.template_recommendation import config as template
+
+    defaults = system_config.SystemAIConfig()
+    for module in (pve_log, teacher_judge, template):
+        monkeypatch.setattr(module, "system_ai_config", defaults)
+    judge = teacher_judge.settings
+    assert judge.VLLM_EXTRACTION_TEMPERATURE == judge.VLLM_TEMPERATURE
+    assert judge.VLLM_EXTRACTION_MAX_TOKENS == judge.VLLM_MAX_TOKENS
+    assert judge.VLLM_SUMMARY_TEMPERATURE == judge.VLLM_TEMPERATURE
+    assert judge.VLLM_SUMMARY_MAX_TOKENS == judge.VLLM_CHAT_MAX_TOKENS
+    assert pve_log.settings.VLLM_TOOL_TEMPERATURE == (
+        pve_log.settings.VLLM_CHAT_TEMPERATURE
+    )
+    assert template.settings.VLLM_PLANNER_TIMEOUT == template.settings.VLLM_TIMEOUT

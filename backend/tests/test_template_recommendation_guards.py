@@ -56,6 +56,7 @@ def fake_settings(monkeypatch: pytest.MonkeyPatch) -> None:
             VLLM_REPETITION_PENALTY=1.0,
             VLLM_ENABLE_THINKING=False,
             VLLM_TIMEOUT=120,
+            VLLM_PLANNER_TIMEOUT=60.0,
         ),
     )
 

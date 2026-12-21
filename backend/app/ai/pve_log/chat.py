@@ -1070,7 +1070,7 @@ def build_chat_payload(
             "messages": messages,
             "tools": _TOOLS,
             "tool_choice": "auto",
-            "temperature": 0.1,
+            "temperature": settings.VLLM_TOOL_TEMPERATURE,
             "max_tokens": (
                 max_tokens
                 if max_tokens is not None

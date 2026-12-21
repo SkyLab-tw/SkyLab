@@ -55,6 +55,17 @@ class SystemAIVLLMConfig(BaseModel):
     reasoning_reserve_tokens: int = Field(default=0, ge=0, le=8192)
     # 送出的 max_tokens（輸出預算加推理預留）不超過這個值；null 表示不限
     max_request_tokens: int | None = Field(default=None, ge=1, le=32768)
+    # 個別請求專用的取樣、上限與逾時，只寫在 vllm、vllm_thinking 不覆寫，兩條路由
+    # 送出相同的值。null 時沿用功能一般的值：*_temperature 用 temperature
+    # （tool_temperature 用 chat_temperature）、extraction_max_tokens 用 max_tokens、
+    # summary_max_tokens 用 chat_max_tokens、planner_timeout 用 timeout
+    extraction_temperature: float | None = None
+    extraction_max_tokens: int | None = Field(default=None, ge=1, le=8192)
+    summary_temperature: float | None = None
+    summary_max_tokens: int | None = Field(default=None, ge=1, le=8192)
+    tool_temperature: float | None = None
+    # 規劃逾時就改用規則配置；上限要比前端等待的時間短，使用者才拿得到備援結果
+    planner_timeout: float | None = Field(default=None, gt=0, le=300)
 
 
 # 思考路由只寫要覆寫的欄位；取樣跟內建助手一樣用 1.0／1.0、不限 top_k
@@ -156,10 +167,12 @@ class AdherenceRouteConfig(BaseModel):
     min_p: float | None = None
     timeout: float = Field(default=20.0, gt=0, le=300)
     reasoning_reserve_tokens: int = Field(default=0, ge=0, le=8192)
+    # 輸出上限（推理的 token 也算在裡面，推理預留另外加）
+    max_tokens: int = Field(default=256, ge=1, le=8192)
 
 
 class AdherenceCheckConfig(BaseModel):
-    """回答檢查器（輸出上限 ADHERENCE_MAX_TOKENS 留在程式裡）。"""
+    """回答檢查器。"""
 
     model_config = ConfigDict(extra="forbid")
 

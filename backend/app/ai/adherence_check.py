@@ -21,7 +21,11 @@ from app.infrastructure.ai import VLLMRequestProfile, model_capabilities
 
 logger = logging.getLogger(__name__)
 
-ADHERENCE_MAX_TOKENS = 256
+# 檢查器輸出上限（兩條路由取大者）；呼叫端拿它預留檢查器的 token 預算
+ADHERENCE_MAX_TOKENS = max(
+    system_ai_config.adherence_check.for_route(route).max_tokens
+    for route in ("non_thinking", "thinking")
+)
 
 _ROLE_POLICIES = {
     "template_recommendation": (
@@ -179,7 +183,6 @@ async def check_adherence(
                 "content": json.dumps(data, ensure_ascii=False, separators=(",", ":")),
             },
         ],
-        "max_tokens": ADHERENCE_MAX_TOKENS,
         "stream": False,
         "response_format": {
             "type": "json_schema",
@@ -195,6 +198,7 @@ async def check_adherence(
     route = system_ai_config.adherence_check.for_route(
         capabilities.route if capabilities is not None else None
     )
+    payload["max_tokens"] = route.max_tokens
     for key in ("temperature", "top_p", "top_k", "min_p"):
         value = getattr(route, key)
         if value is not None:
@@ -203,7 +207,7 @@ async def check_adherence(
     response: dict[str, Any] = {}
     started = perf_counter()
     try:
-        # 輸出上限只有 ADHERENCE_MAX_TOKENS，推理的 token 也算在裡面；推理等級與
+        # 輸出上限只有路由的 max_tokens，推理的 token 也算在裡面；推理等級與
         # 推理預留由 client 照 adherence_check 的路由設定決定。
         response = await client.create_chat_completion(
             payload,

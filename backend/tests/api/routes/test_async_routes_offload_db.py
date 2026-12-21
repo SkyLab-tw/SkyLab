@@ -345,6 +345,7 @@ async def test_pve_chat_usage_is_recorded_off_the_loop(
             VLLM_MODEL_NAME="test-model",
             VLLM_TIMEOUT=30,
             VLLM_CHAT_MAX_TOKENS=512,
+            VLLM_TOOL_TEMPERATURE=0.1,
             VLLM_ENABLE_THINKING=False,
         ),
     )
