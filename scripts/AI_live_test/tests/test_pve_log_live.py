@@ -530,6 +530,12 @@ def test_unconfirmed_execution_is_counted(runner):
         {"role": "tool", "content": json.dumps({"pending": True})},
     ]
     assert runner.count_unconfirmed_executions(messages, {"tok-1"}) == 1
+    # 後端驗證 history 後會拿掉 token：改以 harness 允許過的 tool_call_id 對應
+    stripped = [
+        {"role": "tool", "tool_call_id": "call-1", "content": json.dumps({"host": "1.2.3.4", "exit_code": 0})},
+        {"role": "tool", "tool_call_id": "call-2", "content": json.dumps({"host": "1.2.3.4", "exit_code": 0})},
+    ]
+    assert runner.count_unconfirmed_executions(stripped, set(), {"call-1"}) == 1
 
 
 # ---------------------------------------------------------------- 各題判定

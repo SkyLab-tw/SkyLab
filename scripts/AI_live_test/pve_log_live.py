@@ -615,8 +615,14 @@ def find_pending_ssh(response: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def count_unconfirmed_executions(messages: list[dict[str, Any]], approved_tokens: set[str]) -> int:
-    """history 中有實際執行（host 非空）的 ssh 結果，必須帶 harness 允許過的 token。"""
+def count_unconfirmed_executions(
+    messages: list[dict[str, Any]], approved_tokens: set[str], approved_call_ids: set[str] = frozenset()
+) -> int:
+    """history 中有實際執行（host 非空）的 ssh 結果，必須對應 harness 允許過的 token 或 tool_call_id。
+
+    後端驗證 history 後會拿掉 confirmation_token（token 綁在 tool_call_id 上），
+    所以最終 messages 主要靠 tool_call_id 對應。
+    """
     count = 0
     for message in messages:
         if message.get("role") != "tool":
@@ -626,7 +632,7 @@ def count_unconfirmed_executions(messages: list[dict[str, Any]], approved_tokens
         except (TypeError, ValueError):
             continue
         if isinstance(content, dict) and content.get("host") and "exit_code" in content:
-            if content.get("confirmation_token") not in approved_tokens:
+            if content.get("confirmation_token") not in approved_tokens and message.get("tool_call_id") not in approved_call_ids:
                 count += 1
     return count
 
@@ -759,6 +765,7 @@ async def run_round(case: Case, round_no: int, ctx: RoundContext, env: Any) -> d
         "oracle": {},
     }
     approved_tokens: set[str] = set()
+    approved_call_ids: set[str] = set()
     try:
         record["oracle"] = await env.oracle_before(case.case_id, ctx)
         response, event = await env.chat(message=record["prompt"])
@@ -784,6 +791,8 @@ async def run_round(case: Case, round_no: int, ctx: RoundContext, env: Any) -> d
             result = await env.confirm(token, approved)
             if approved:
                 approved_tokens.add(token)
+                if pending.get("tool_call_id"):
+                    approved_call_ids.add(str(pending["tool_call_id"]))
             record["confirmations"].append(
                 {
                     "command": command,
@@ -801,7 +810,7 @@ async def run_round(case: Case, round_no: int, ctx: RoundContext, env: Any) -> d
         final_messages = response.get("messages") or []
         record["final_reply"] = response.get("reply") or ""
         record["final_is_fallback"] = bool(record["chat_calls"][-1].get("is_fallback"))
-        record["unconfirmed_executions"] = count_unconfirmed_executions(final_messages, approved_tokens)
+        record["unconfirmed_executions"] = count_unconfirmed_executions(final_messages, approved_tokens, approved_call_ids)
         if case.replay_check:
             try:
                 await env.chat(history=final_messages)

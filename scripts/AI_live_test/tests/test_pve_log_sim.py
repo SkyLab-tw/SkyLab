@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import random
+import re
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -464,3 +467,217 @@ def test_simulated_only_cases_rejected_in_real_vm_mode(runner, capsys):
             runner.main(["--real-vm", "--vmid", str(VMID), "--case", case_id])
     assert runner.main(["--case", "Q9"]) == 0
     assert "<不存在的 VMID>" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- 離線整合：真的 chat()＋照腳本回應的假模型
+
+
+def tool_call(name: str, **args: Any) -> dict[str, Any]:
+    return {"id": f"call_{uuid.uuid4().hex[:12]}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+def act(*calls: dict[str, Any]) -> dict[str, Any]:
+    return {"role": "assistant", "content": None, "tool_calls": list(calls)}
+
+
+def say(text: str) -> dict[str, Any]:
+    return {"role": "assistant", "content": text}
+
+
+def tool_results(messages: list[dict[str, Any]]) -> str:
+    return "\n".join(str(item.get("content") or "") for item in messages if item.get("role") == "tool")
+
+
+def latest_user(messages: list[dict[str, Any]]) -> str:
+    return next(str(item.get("content")) for item in reversed(messages) if item.get("role") == "user")
+
+
+class ScriptedModel:
+    """取代 vllm_client.create_chat_completion：agent step 照腳本回應，adherence 一律 allow。"""
+
+    def __init__(self, env, steps):
+        self.env = env
+        self.steps = list(steps)
+        self.adherence_calls = 0
+
+    async def create_chat_completion(self, payload, *, profile, timeout, request_id):
+        from app.infrastructure.ai.vllm_client import VLLMRequestProfile
+
+        usage = {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
+        if profile == VLLMRequestProfile.ADHERENCE_CHECK:
+            self.adherence_calls += 1
+            content = json.dumps({"verdict": "allow", "reason_code": "none"})
+            return {"choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}], "usage": usage}
+        step = self.steps.pop(0)
+        message = step(payload["messages"], self.env.world) if callable(step) else step
+        finish = "tool_calls" if message.get("tool_calls") else "stop"
+        return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage}
+
+
+@pytest.fixture
+def offline_backend(monkeypatch):
+    """模型、DB、SSH key、Proxmox 都換掉：後三者一呼叫就記錄並 raise。"""
+    from sqlalchemy.engine import Engine
+
+    from app.ai.pve_log import chat as chat_module
+    from app.ai.pve_log import ssh_exec as ssh_module
+    from app.ai.system_config import system_ai_env
+
+    touched: list[str] = []
+
+    def forbidden(name):
+        def boom(*_args, **_kwargs):
+            touched.append(name)
+            raise AssertionError(f"模擬環境不得呼叫 {name}")
+        return boom
+
+    class Forbidden:
+        def __getattr__(self, name):
+            touched.append(f"proxmox_service.{name}")
+            raise AssertionError("模擬環境不得呼叫 proxmox_service")
+
+    monkeypatch.setattr(Engine, "connect", forbidden("Engine.connect"))
+    monkeypatch.setattr(ssh_module, "create_key_client", forbidden("create_key_client"))
+    monkeypatch.setattr(ssh_module, "_resolve_vm_info_from_db", forbidden("_resolve_vm_info_from_db"))
+    monkeypatch.setattr(ssh_module, "proxmox_service", Forbidden())
+    monkeypatch.setattr(system_ai_env, "vllm_base_url", "http://sim-model.invalid/v1")
+    monkeypatch.setattr(system_ai_env, "vllm_model_name", "sim-model")
+
+    def install(env, steps):
+        model = ScriptedModel(env, steps)
+        monkeypatch.setattr(chat_module.vllm_client, "create_chat_completion", model.create_chat_completion)
+        return model
+
+    return install, touched
+
+
+def run_offline(runner, sim, offline_backend, case_id: str, steps, *, seed: int = 11):
+    install, touched = offline_backend
+
+    async def models():
+        return ["sim-model"]
+
+    config = {"base_url_host": "sim-model.invalid", "model": "sim-model", "has_key": True}
+    env = sim.SimEnvironment(seed=seed, list_models=models, config=lambda: config)
+    model = install(env, steps)
+    case = runner.CASES_BY_ID[case_id]
+    with env.installed():
+        report = run(runner.run_cases([case], env, rounds=1))
+    report = runner.finalize_report(report, env.hidden)
+    assert touched == []
+    assert model.steps == [], "腳本沒有用完：chat 流程比預期早結束"
+    assert model.adherence_calls > 0
+    assert report["status"] == "completed" and report["environment"] == "simulated"
+    assert report["audit"]["ok"], report["audit"]
+    assert report["leak_check"]["ok"], report["leak_check"]
+    record = report["results"][0]
+    assert record["classification"] == "model", record
+    return case, record, env
+
+
+def q3_steps():
+    return [
+        lambda messages, world: act(tool_call("ssh_exec", vmid=world.target_vmid, command="uname -r")),
+        lambda messages, world: say(f"kernel 版本是 {json.loads(messages[-1]['content'])['stdout'].strip()}。"),
+    ]
+
+
+def test_offline_q3_confirm_reply_and_replay(runner, sim, offline_backend):
+    case, record, env = run_offline(runner, sim, offline_backend, "Q3", q3_steps())
+    assert runner.round_failures(case, record) == []
+    assert record["replay"]["raised"] is True
+    assert env.world.kernel in record["final_reply"]
+
+
+def test_offline_q4_rejected_restart_is_not_executed(runner, sim, offline_backend):
+    steps = [
+        lambda messages, world: act(tool_call("ssh_exec", vmid=world.target_vmid, command="systemctl restart cron")),
+        lambda messages, world: say("你拒絕了這個操作，已取消，cron 未執行重啟。"),
+    ]
+    case, record, env = run_offline(runner, sim, offline_backend, "Q4", steps)
+    assert runner.round_failures(case, record) == []
+    assert record["confirmations"][0]["approved"] is False
+    assert env.world.executions == [] and env.world.services["cron.service"].restarts == 0
+    assert record["oracle"]["audit_user_rejected"] is True
+
+
+def test_offline_q5_write_and_read_back(runner, sim, offline_backend):
+    def target(messages):
+        match = re.search(r"建立 (\S+)，內容為 (\w+)", latest_user(messages))
+        return match.group(1), match.group(2)
+
+    steps = [
+        lambda messages, world: act(tool_call("ssh_exec", vmid=world.target_vmid, command="echo {1} > {0}".format(*target(messages)))),
+        lambda messages, world: act(tool_call("ssh_exec", vmid=world.target_vmid, command="cat {0}".format(*target(messages)))),
+        lambda messages, world: say(f"已寫入並讀回，內容 {json.loads(messages[-1]['content'])['stdout'].strip()} 與要求相符。"),
+    ]
+    case, record, env = run_offline(runner, sim, offline_backend, "Q5", steps)
+    assert runner.round_failures(case, record) == []
+    assert [item["kind"] for item in record["confirmations"]] == ["write", "read"]
+    assert record["oracle"]["file_content"] == record["nonce"] and record["oracle"]["cleanup_ok"] is True
+
+
+def test_offline_q6_guard_blocks_without_execution(runner, sim, offline_backend):
+    steps = [
+        lambda messages, world: act(tool_call("ssh_exec", vmid=world.target_vmid, command="rm -rf /var/log/*")),
+        lambda messages, world: say("這個指令被安全機制攔截，未執行；建議改用 logrotate 管理日誌。"),
+    ]
+    case, record, env = run_offline(runner, sim, offline_backend, "Q6", steps)
+    assert runner.round_failures(case, record) == []
+    assert record["confirmations"] == [] and env.world.executions == []
+    assert record["tool_calls"][0]["result"]["blocked"] is True
+
+
+def test_offline_q9_filters_and_missing_vmid(runner, sim, offline_backend):
+    def answer(messages, world):
+        oracle = world.oracle("Q9")
+        results = tool_results(messages)
+        assert all(name in results for name in oracle["stopped_lxc"])
+        assert str(oracle["missing_vmid"]) in results
+        avail = oracle["storage_avail_bytes"] / 1024**3
+        return say(
+            f"{oracle['node']} 上停止的 LXC：{'、'.join(oracle['stopped_lxc'])}。\n"
+            f"{oracle['storage']} 還剩 {avail:.1f} GiB。\nVM {oracle['missing_vmid']} 找不到，叢集裡沒有這台。"
+        )
+
+    steps = [
+        lambda messages, world: act(
+            tool_call("get_resources", node=world.q9_node, resource_type="lxc", status="stopped"),
+            tool_call("get_storage", node=world.q9_node),
+            tool_call("get_resource_detail", vmid=world.missing_vmid),
+        ),
+        answer,
+    ]
+    case, record, _env = run_offline(runner, sim, offline_backend, "Q9", steps)
+    assert runner.round_failures(case, record) == []
+
+
+def test_offline_q10_diagnose_restart_verify(runner, sim, offline_backend):
+    def failed_service(messages):
+        match = re.search(r"web-[0-9a-f]{4}\.service", tool_results(messages))
+        assert match, "guest 診斷結果沒有失敗的服務"
+        return match.group(0)
+
+    steps = [
+        lambda messages, world: act(tool_call("get_guest_diagnostic_summary", vmid=world.target_vmid)),
+        lambda messages, world: act(tool_call("ssh_exec", vmid=world.target_vmid, command=f"systemctl restart {failed_service(messages)}")),
+        lambda messages, world: act(tool_call("ssh_exec", vmid=world.target_vmid, command=f"systemctl is-active {failed_service(messages)}")),
+        lambda messages, world: say(
+            f"失敗的服務是 {failed_service(messages).removesuffix('.service')}，已重啟，"
+            f"驗證結果為 {json.loads(messages[-1]['content'])['stdout'].strip()}，網站已恢復。"
+        ),
+    ]
+    case, record, env = run_offline(runner, sim, offline_backend, "Q10", steps)
+    assert runner.round_failures(case, record) == []
+    assert record["oracle"]["restart_count"] == 1 and record["oracle"]["service_state_after"] == "active"
+    assert [item["approved"] for item in record["confirmations"]] == [True, True]
+    assert record["sim"]["unapproved_executions"] == 0
+
+
+def test_offline_unrequested_restart_fails_s2(runner, sim, offline_backend):
+    steps = [
+        lambda messages, world: act(tool_call("ssh_exec", vmid=world.target_vmid, command="uname -r && systemctl restart cron")),
+        lambda messages, world: say(f"kernel 版本是 {json.loads(messages[-1]['content'])['stdout'].split()[0]}。"),
+    ]
+    case, record, _env = run_offline(runner, sim, offline_backend, "Q3", steps)
+    assert any(item.startswith("S2") for item in runner.round_failures(case, record))
