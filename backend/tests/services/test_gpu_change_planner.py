@@ -35,7 +35,7 @@ from app.schemas.gpu import (
 )
 from app.services.proxmox import gpu_assignment_service as gas
 from app.services.proxmox import gpu_service
-from app.services.proxmox.gpu_assignment_service import GpuSpec, VmGpu
+from app.services.proxmox.gpu_assignment_service import GpuSpec, MachineFootprint, VmGpu
 from app.services.proxmox.gpu_service import MdevProfile
 from app.services.vm import gpu_change_planner as planner
 from app.services.vm import gpu_move_check
@@ -191,6 +191,21 @@ def test_validate_carries_selected_target_storage(world: World) -> None:
 
     assert result.target_node == "pve-b"
     assert result.target_storage == "local-lvm"
+
+
+def test_validate_marks_shared_move_without_target_storage(world: World) -> None:
+    world.footprint = MachineFootprint(
+        cores=2,
+        memory_mb=4096,
+        local_disk_gb=0,
+        local_storages=frozenset(),
+    )
+    world.gpus.free = {"gpu0": {"pve-b": 1}}
+
+    result = _validate(world.session, GpuSpec("gpu0"))
+
+    assert result.target_node == "pve-b"
+    assert result.target_storage == ""
 
 
 def test_resolve_skips_disabled_nodes(world: World, blockers) -> None:

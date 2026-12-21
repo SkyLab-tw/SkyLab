@@ -144,7 +144,7 @@ class SpecChangeRequest(SQLModel, table=True):
         sa_column=Column(sa.String(255), nullable=True),
         description="顯卡調整要搬去的節點",
     )
-    # 搬移時實際選定的目標 storage；NULL 表示尚未選定或不需要本機磁碟。
+    # 搬移時實際選定的目標 storage；NULL 表示舊資料尚未選定，空字串表示不需要本機磁碟。
     target_storage: str | None = Field(
         default=None,
         sa_column=Column(sa.String(255), nullable=True),

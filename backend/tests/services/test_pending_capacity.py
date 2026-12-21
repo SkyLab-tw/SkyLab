@@ -650,6 +650,17 @@ def test_preplace_storage_uses_selected_pool_and_fails_when_full() -> None:
     assert zfs.avail_gb == 500
 
 
+def test_preplace_storage_skips_explicit_shared_move() -> None:
+    pool = _pool("local-lvm", avail_gb=100)
+    machine = PendingMachine("pve-b", 0, 0, 60, "vm", target_storage="")
+
+    pending_capacity.preplace_storage(
+        {"pve-b": [pool]}, [machine], disk_overcommit_ratio=1.0, tuning=_tuning()
+    )
+
+    assert pool.avail_gb == 100
+
+
 def test_request_placement_skips_capacity_reserved_by_a_class(placement_env):
     placement_env["nodes"] = [_capacity("pve1", cores=4), _capacity("pve2", cores=4)]
     # 班級在 pve1 預留了 3 核還沒建：pve1 只剩 1 核，放不下 2 核的申請

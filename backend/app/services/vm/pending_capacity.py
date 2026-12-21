@@ -86,7 +86,7 @@ class PendingMachine:
     gpu_reservations: dict[tuple[Any, ...], int] = field(
         default_factory=dict, compare=False
     )
-    #: GPU 搬移實際選定的目標 storage；有值時必須扣這個 pool，不能重選。
+    #: GPU 搬移實際選定的目標 storage；非空值時必須扣這個 pool，空字串代表共用磁碟不扣 pool。
     target_storage: str | None = None
 
 
@@ -606,6 +606,9 @@ def preplace_storage(
     避免把 reservation 靜默略過。
     """
     for machine in machines:
+        if machine.target_storage == "":
+            # 已確認全部磁碟都在共用 storage，搬移不複製它們，不扣任何 pool。
+            continue
         if machine.disk_gb <= 0:
             continue
         placed = place_on_storage(

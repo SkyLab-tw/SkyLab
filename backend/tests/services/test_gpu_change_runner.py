@@ -551,6 +551,50 @@ def test_prepare_move_persists_legacy_selected_storage(
     assert stored.target_storage == "local-lvm"
 
 
+def test_prepare_move_persists_legacy_shared_move_as_no_pool(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = SpecChangeRequest(
+        vmid=VMID,
+        resource_vmid=VMID,
+        user_id=USER_ID,
+        change_type=SpecChangeType.gpu,
+        reason="legacy shared GPU move",
+        status=SpecChangeRequestStatus.approved,
+        target_node="pve-b",
+        created_at=datetime.now(UTC),
+    )
+    world.session.add(request)
+    world.session.commit()
+    world.footprint = MachineFootprint(
+        cores=2,
+        memory_mb=4096,
+        local_disk_gb=0,
+        local_storages=frozenset(),
+    )
+    run = gpu_change_runner._Run(
+        session=world.session,
+        vmid=VMID,
+        node="pve-a",
+        user_id=USER_ID,
+        request_id=request.id,
+    )
+    monkeypatch.setattr(
+        gpu_move_check,
+        "_ensure_target_storage_capacity",
+        lambda *_args, **_kwargs: None,
+    )
+
+    _footprint, storage = gpu_change_runner._prepare_move(run, "pve-b")
+    gpu_change_runner._release_connection(run, "pve-b")
+
+    assert storage is None
+    world.session.expire_all()
+    stored = world.session.get(SpecChangeRequest, request.id)
+    assert stored is not None
+    assert stored.target_storage == ""
+
+
 def test_move_shared_disks_omits_local_disk_flags(world: World) -> None:
     world.footprint = MachineFootprint(
         cores=2, memory_mb=4096, local_disk_gb=0, local_storages=frozenset()

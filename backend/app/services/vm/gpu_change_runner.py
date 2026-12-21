@@ -471,19 +471,18 @@ def _prepare_move(run: _Run, target_node: str) -> tuple[MachineFootprint, str | 
             storage=storage,
             exclude_request_id=run.request_id,
         )
-        if (
-            run.request_id is not None
-            and run.target_storage is None
-            and storage is not None
-        ):
-            # Legacy retry：在同一個 allocation transaction 中補寫選定的 pool，
-            # _release_connection 會一並 commit，之後其他申請單看得到它。
-            spec_change_repo.set_spec_change_target_storage(
-                session=run.session,
-                request_id=run.request_id,
-                target_storage=storage,
-                commit=False,
-            )
+        if run.request_id is not None and run.target_storage is None:
+            # Legacy retry：在同一個 allocation transaction 中補寫選定的 pool；
+            # 共用磁碟則補寫空字串，代表「不需要目標 pool」。_release_connection
+            # 會一並 commit，之後其他申請單看得到它。
+            selected_storage = storage if footprint.local_storages else ""
+            if selected_storage is not None:
+                spec_change_repo.set_spec_change_target_storage(
+                    session=run.session,
+                    request_id=run.request_id,
+                    target_storage=selected_storage,
+                    commit=False,
+                )
     except Exception as exc:
         if not isinstance(exc, BadRequestError):
             logger.error(

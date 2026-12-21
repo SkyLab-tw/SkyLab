@@ -101,7 +101,8 @@ def move_blockers(
             exclude_request_id=exclude_request_id,
         )
         if storage_sink is not None:
-            storage_sink[target_node] = storage
+            # 空字串代表「已確認不需要本機磁碟」；NULL 只留給舊資料或尚未選定的紀錄。
+            storage_sink[target_node] = storage if footprint.local_storages else ""
     except BadRequestError:
         reasons.append(t("gpu_change.move_blocked_storage", node=target_node))
     except Exception as exc:
