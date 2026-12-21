@@ -34,8 +34,8 @@ def test_shipped_configs_validate_with_both_routes(monkeypatch, name) -> None:
     for name, section in config.routed_sections().items():
         assert section.vllm_custom == {}
         thinking = section.vllm_for("thinking")
-        # teacher judge 的思考路由依使用者 2026-12-21 決定用 0.7
-        temperature = 0.7 if name == "teacher_judge" else 1.0
+        # teacher judge 的思考路由依使用者 2026-12-21 決定用 0.82
+        temperature = 0.82 if name == "teacher_judge" else 1.0
         assert (thinking.thinking, thinking.temperature, thinking.top_p) == (
             "low",
             temperature,

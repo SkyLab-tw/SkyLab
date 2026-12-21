@@ -66,8 +66,8 @@
     },
     "vllm_thinking": {
       "thinking": "low",
-      "temperature": 0.7,
-      "chat_temperature": 0.7,
+      "temperature": 0.82,
+      "chat_temperature": 0.82,
       "top_p": 1.0,
       "top_k": -1,
       "reasoning_reserve_tokens": 8192
