@@ -34,7 +34,7 @@ class TestTemplateNodeAcceptsGpu:
         monkeypatch.setattr(
             provisioning_service.gpu_service,
             "get_gpu_mapping",
-            lambda mapping_id: _mapping("pve1", "pve2"),
+            lambda mapping_id, node=None: _mapping("pve1", "pve2"),
         )
         plan = {"gpu_mapping_id": MAPPING_ID}
         assert provisioning_service._template_node_accepts_gpu(plan, "pve1") is True
@@ -43,13 +43,13 @@ class TestTemplateNodeAcceptsGpu:
         monkeypatch.setattr(
             provisioning_service.gpu_service,
             "get_gpu_mapping",
-            lambda mapping_id: _mapping("pve2"),
+            lambda mapping_id, node=None: _mapping("pve2"),
         )
         plan = {"gpu_mapping_id": MAPPING_ID}
         assert provisioning_service._template_node_accepts_gpu(plan, "pve1") is False
 
     def test_lookup_failure_blocks_fallback(self, monkeypatch):
-        def _boom(mapping_id):
+        def _boom(mapping_id, node=None):
             raise RuntimeError("PVE unreachable")
 
         monkeypatch.setattr(
@@ -112,7 +112,7 @@ class TestCrossNodeCloneFallbackGuard:
         monkeypatch.setattr(
             provisioning_service.gpu_service,
             "get_gpu_mapping",
-            lambda mapping_id: _mapping("pve2"),
+            lambda mapping_id, node=None: _mapping("pve2"),
         )
 
         with pytest.raises(ProxmoxError, match=MAPPING_ID):

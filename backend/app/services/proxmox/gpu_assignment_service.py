@@ -177,6 +177,26 @@ def parse_vm_gpus(config: dict) -> list[VmGpu]:
     return gpus
 
 
+def _usb_host_passthrough(value: object) -> bool:
+    """判斷 USB 設定是否真的是 host hardware passthrough。
+
+    PVE 也允許直接寫 ``058f:6387`` 或 ``1-2`` 這類預設 host 值；``spice``
+    （包含 ``host=spice``）只是 SPICE redirection，不是可搬移的 hardware
+    passthrough。mapping形式保留平台既有行為，不當成 foreign device。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return False
+    first = text.split(",", 1)[0].strip()
+    options = _options(text)
+    if "host" in options:
+        return options["host"].strip().lower() != "spice"
+    first_key = first.partition("=")[0].strip().lower()
+    if first_key in {"spice", "mapping"}:
+        return False
+    return first.lower() not in {"", "none"}
+
+
 def has_foreign_passthrough(config: dict) -> bool:
     """機器有沒有平台沒管的直通裝置：不經 mapping 的 hostpci，或直通主機的 USB。"""
     if any(
@@ -184,7 +204,7 @@ def has_foreign_passthrough(config: dict) -> bool:
     ):
         return True
     return any(
-        _USB_KEY_RE.fullmatch(str(key)) and "host" in _options(value)
+        _USB_KEY_RE.fullmatch(str(key)) and _usb_host_passthrough(value)
         for key, value in config.items()
     )
 
@@ -1110,6 +1130,14 @@ def machine_footprint(node: str, vmid: int, *, session: Session) -> MachineFootp
     """
     specs = proxmox_service.get_current_specs(node, vmid, "qemu")
     config = proxmox_service.get_config(node, vmid, "qemu")
+    # QEMU 的 cores 是每個 socket 的核心數；total vCPU 必須乘上 sockets。
+    # 舊的測試／producer 可能只提供 get_current_specs 的 cpu，保留該相容來源。
+    cores_value = config.get("cores", config.get("cpus"))
+    if cores_value is None:
+        cores_value = specs.get("cpu")
+    if cores_value is None:
+        raise ProxmoxError(f"VM {vmid} on {node} has no CPU cores in its config")
+    cores = int(cores_value) * int(config.get("sockets") or 1)
     shared = _shared_storages(session, node)
     local_gb = 0
     local_storages: set[str] = set()
@@ -1120,7 +1148,7 @@ def machine_footprint(node: str, vmid: int, *, session: Session) -> MachineFootp
         local_storages.add(volume[0])
         local_gb += volume[1]
     return MachineFootprint(
-        cores=_required_spec(specs, "cpu", node=node, vmid=vmid),
+        cores=cores,
         memory_mb=_required_spec(specs, "memory", node=node, vmid=vmid),
         local_disk_gb=local_gb,
         local_storages=frozenset(local_storages),

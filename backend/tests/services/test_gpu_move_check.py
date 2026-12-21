@@ -644,11 +644,11 @@ def test_move_allowed_for_shared_disk_machine(world: World) -> None:
     assert world.storage_calls == []
 
 
-def _approved_move(session: Session) -> SpecChangeRequest:
+def _approved_move(session: Session, *, vmid: int = VMID) -> SpecChangeRequest:
     """這台自己的顯卡調整：已核准、要搬到 pve-b、還沒套用。"""
     request = SpecChangeRequest(
-        vmid=VMID,
-        resource_vmid=VMID,
+        vmid=vmid,
+        resource_vmid=vmid,
         user_id=uuid.uuid4(),
         change_type=SpecChangeType.gpu,
         reason=REASON,
@@ -710,6 +710,45 @@ def test_move_capacity_excludes_own_pending_request(
         world.session
     )
     assert _blockers(world.session, exclude_request_id=request.id) == []
+
+
+def test_second_move_reserves_target_storage_in_existing_ledger(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _storage(world.session, "pve-b", "local-lvm", avail_gb=100)
+    world.footprint = MachineFootprint(
+        cores=2,
+        memory_mb=4096,
+        local_disk_gb=60,
+        local_storages=frozenset({"local-lvm"}),
+    )
+    world.best_storage = "local-lvm"
+    _approved_move(world.session, vmid=151)
+    monkeypatch.setattr(
+        gas,
+        "proxmox_service",
+        SimpleNamespace(
+            list_all_resources_by_vmid=lambda: {
+                151: {
+                    "vmid": 151,
+                    "node": NODE,
+                    "type": "qemu",
+                    "maxcpu": 4,
+                    "maxmem": 8 * GIB,
+                    "maxdisk": 60 * GIB,
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    monkeypatch.setattr(
+        gas, "get_gpu_free_slots_by_node", lambda _reservations=None: {"pve-b": 1}
+    )
+
+    # The first approved 60 GB move leaves only 40 GB for this second move.
+    assert t("gpu_change.move_blocked_storage", node="pve-b") in _blockers(
+        world.session
+    )
 
 
 def test_move_footprint_failure_propagates(

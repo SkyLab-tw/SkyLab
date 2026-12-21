@@ -112,7 +112,12 @@ from app.services.proxmox.gpu_assignment_service import (
 )
 from app.services.resource import access, expiry_service, operation_lease_service
 from app.services.user import audit_service
-from app.services.vm import gpu_change_planner, gpu_move_check, placement_support
+from app.services.vm import (
+    gpu_change_planner,
+    gpu_move_check,
+    pending_capacity,
+    placement_support,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -440,12 +445,22 @@ def _sync_node_records(run: _Run, node: str) -> None:
 
 def _prepare_move(run: _Run, target_node: str) -> tuple[MachineFootprint, str | None]:
     """搬移要帶的足跡與目標節點放本機磁碟的儲存；還沒動任何設定。"""
+    # 選 storage 與再檢查 ledger 必須在同一個 allocation transaction 內；
+    # _release_connection 會在進入長時間 PVE 搬移前 commit，釋放這把 xact lock。
+    pending_capacity.lock_allocation(run.session)
     try:
         footprint = gpu_assignment_service.machine_footprint(
             run.node, run.vmid, session=run.session
         )
         storage = gpu_move_check.pick_target_storage(
             run.session, footprint=footprint, target_node=target_node
+        )
+        gpu_move_check._ensure_target_storage_capacity(
+            run.session,
+            footprint=footprint,
+            target_node=target_node,
+            storage=storage,
+            exclude_request_id=run.request_id,
         )
     except Exception as exc:
         if not isinstance(exc, BadRequestError):

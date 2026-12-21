@@ -214,6 +214,81 @@ def test_build_gpu_hostpci_rejects_when_reservation_takes_last_slot(
     assert provisioning_service._build_gpu_hostpci("gpu0", None) == "mapping=gpu0"
 
 
+def test_node_scoped_provisioning_does_not_use_cross_cluster_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detail = SimpleNamespace(
+        available_count=2,
+        used_count=0,
+        capacity_count=2,
+        profiles=[],
+        has_mdev=False,
+    )
+    mapping_calls: list[str | None] = []
+    reservation_calls: list[dict] = []
+
+    def get_gpu_mapping(mapping_id: str, *, node: str | None = None):
+        assert mapping_id == "gpu0"
+        mapping_calls.append(node)
+        if node is None:
+            raise AssertionError("node-blind mapping lookup")
+        return detail
+
+    monkeypatch.setattr(
+        provisioning_service,
+        "gpu_service",
+        SimpleNamespace(
+            is_valid_mapping_id=lambda _mapping_id: True,
+            get_gpu_mapping=get_gpu_mapping,
+        ),
+    )
+    monkeypatch.setattr(
+        provisioning_service, "get_connection_id_for_node", lambda _node: 1
+    )
+
+    def reserved_total(mapping_id: str, **kwargs):
+        reservation_calls.append({"mapping_id": mapping_id, **kwargs})
+        return 0
+
+    monkeypatch.setattr(gas, "reserved_total", reserved_total)
+
+    assert (
+        provisioning_service._build_gpu_hostpci("gpu0", None, node="pve-a")
+        == "mapping=gpu0"
+    )
+    assert mapping_calls == ["pve-a"]
+    assert reservation_calls == [
+        {"mapping_id": "gpu0", "node": "pve-a", "connection_id": 1}
+    ]
+
+
+def test_template_gpu_fallback_uses_template_node_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mapping_calls: list[str | None] = []
+
+    def get_gpu_mapping(mapping_id: str, *, node: str | None = None):
+        assert mapping_id == "gpu0"
+        mapping_calls.append(node)
+        return SimpleNamespace(
+            maps=[SimpleNamespace(node=node or "pve-a")]
+        )
+
+    monkeypatch.setattr(
+        provisioning_service,
+        "gpu_service",
+        SimpleNamespace(get_gpu_mapping=get_gpu_mapping),
+    )
+
+    assert (
+        provisioning_service._template_node_accepts_gpu(
+            {"gpu_mapping_id": "gpu0"}, "pve-b"
+        )
+        is True
+    )
+    assert mapping_calls == ["pve-b"]
+
+
 def test_gpu_reservation_lookup_is_stubbed_without_marker() -> None:
     """沒標 real_gpu_reservations 的測試不會因為建機檢查而連應用程式資料庫。"""
     assert gas.reserved_total is not _REAL_RESERVED_TOTAL

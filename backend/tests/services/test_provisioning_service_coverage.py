@@ -126,10 +126,15 @@ def _gpu_detail(
 
 
 def _patch_gpu(monkeypatch: pytest.MonkeyPatch, getter) -> None:
+    def get_gpu_mapping(mapping_id: str, *, node: str | None = None):
+        return getter(mapping_id)
+
     monkeypatch.setattr(
         svc,
         "gpu_service",
-        SimpleNamespace(is_valid_mapping_id=lambda _m: True, get_gpu_mapping=getter),
+        SimpleNamespace(
+            is_valid_mapping_id=lambda _m: True, get_gpu_mapping=get_gpu_mapping
+        ),
     )
 
 

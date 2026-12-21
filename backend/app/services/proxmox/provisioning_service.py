@@ -253,11 +253,13 @@ def _build_gpu_hostpci(
         )
 
     try:
-        gpu_detail = gpu_service.get_gpu_mapping(mapping_id)
-        if node is not None and hasattr(gpu_detail, "mdev_status"):
-            # 新 schema 會明確帶三態；舊的 SimpleNamespace/舊 producer 則保留
-            # 原來的 lookup contract，node 層的容量檢查仍會 fail closed。
+        if node is not None:
+            # mapping ID 只在單一叢集內唯一；建機必須在實際目標節點所在的
+            # 連線上重新讀 mapping 與用量，不能先拿其他叢集的同名 mapping。
             gpu_detail = gpu_service.get_gpu_mapping(mapping_id, node=node)
+        else:
+            # 保留舊呼叫端的相容預設；有實際 node 時絕不走 node-blind 查詢。
+            gpu_detail = gpu_service.get_gpu_mapping(mapping_id)
         mdev_status = mdev_status_of(gpu_detail)
         is_mdev = mdev_status == "mdev"
         has_status = hasattr(gpu_detail, "mdev_status")
@@ -397,11 +399,17 @@ def build_gpu_hostpci_for_vm(
     return hostpci
 
 
-def _gpu_mapping_nodes(mapping_id: str | None) -> set[str]:
+def _gpu_mapping_nodes(
+    mapping_id: str | None, *, node: str | None = None
+) -> set[str]:
     if not mapping_id:
         return set()
 
-    mapping = gpu_service.get_gpu_mapping(str(mapping_id))
+    if node is None:
+        mapping = gpu_service.get_gpu_mapping(str(mapping_id))
+    else:
+        # 同名 mapping 可能存在於多個叢集；指定 node 時只查它的連線。
+        mapping = gpu_service.get_gpu_mapping(str(mapping_id), node=node)
     return {str(item.node).strip() for item in mapping.maps if str(item.node).strip()}
 
 
@@ -415,7 +423,9 @@ def _template_node_accepts_gpu(plan: dict, template_node: str) -> bool:
     if not mapping_id:
         return True
     try:
-        return str(template_node) in _gpu_mapping_nodes(str(mapping_id))
+        return str(template_node) in _gpu_mapping_nodes(
+            str(mapping_id), node=str(template_node)
+        )
     except Exception as exc:
         logger.warning(
             "Unable to verify GPU mapping '%s' on template node %s: %s",
@@ -433,7 +443,16 @@ def _select_request_placement(
     placement_request,
     placement_strategy: str,
 ):
-    compatible_nodes = _gpu_mapping_nodes(getattr(db_request, "gpu_mapping_id", None))
+    mapping_id = getattr(db_request, "gpu_mapping_id", None)
+    pinned_node = getattr(db_request, "desired_node", None) or getattr(
+        db_request, "assigned_node", None
+    )
+
+    def _node_compatible(node: str) -> bool:
+        if not mapping_id:
+            return True
+        return str(node) in _gpu_mapping_nodes(str(mapping_id), node=str(node))
+
     # 模板節點白名單（None = 不受限）：vztmpl 只在部分節點可見、
     # VM 克隆不可跨連線，指定節點與自動選擇都必須落在白名單內。
     template_nodes = placement_support.allowed_template_nodes_for_request(
@@ -458,11 +477,8 @@ def _select_request_placement(
             )
         )
 
-    pinned_node = getattr(db_request, "desired_node", None) or getattr(
-        db_request, "assigned_node", None
-    )
     if pinned_node:
-        if compatible_nodes and str(pinned_node) not in compatible_nodes:
+        if not _node_compatible(str(pinned_node)):
             raise ProxmoxError(
                 f"Pinned node '{pinned_node}' is not compatible with GPU mapping "
                 f"'{getattr(db_request, 'gpu_mapping_id', '')}'."
@@ -527,7 +543,7 @@ def _select_request_placement(
                 reserved_requests=reserved_requests,
             )
             if fallback.node and fallback.plan.feasible:
-                if compatible_nodes and str(fallback.node) not in compatible_nodes:
+                if not _node_compatible(str(fallback.node)):
                     raise ProxmoxError(
                         f"No feasible GPU-compatible node for mapping "
                         f"'{getattr(db_request, 'gpu_mapping_id', '')}' in the selected time window."
@@ -550,11 +566,7 @@ def _select_request_placement(
         session=session,
         db_request=db_request,
     )
-    if (
-        compatible_nodes
-        and selection.node
-        and str(selection.node) not in compatible_nodes
-    ):
+    if selection.node and not _node_compatible(str(selection.node)):
         raise ProxmoxError(
             f"Selected node '{selection.node}' is not compatible with GPU mapping "
             f"'{getattr(db_request, 'gpu_mapping_id', '')}'."

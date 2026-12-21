@@ -178,6 +178,8 @@ def test_parse_vm_gpus_sorts_slots_numerically() -> None:
         ({"hostpci0": "mapping=gpu0,pcie=1"}, False),
         ({"hostpci0": "host=0000:01:00.0"}, True),
         ({"usb0": "host=1-2"}, True),
+        ({"usb0": "058f:6387"}, True),
+        ({"usb0": "host=spice"}, False),
         ({"usb0": "spice"}, False),
         ({"usb1": "mapping=usbkey"}, False),
         ({}, False),
@@ -1589,6 +1591,21 @@ def test_machine_footprint_sums_only_local_disks(
         local_disk_gb=32,
         local_storages=frozenset({"local-lvm"}),
     )
+
+
+def test_machine_footprint_counts_all_sockets(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> None:
+    _footprint_env(
+        monkeypatch,
+        session,
+        {"cores": 4, "sockets": 2, "memory": 8192},
+        [],
+    )
+
+    footprint = gas.machine_footprint("pve-a", 150, session=session)
+
+    assert footprint.cores == 8
 
 
 def test_machine_footprint_all_shared_has_no_local_storages(

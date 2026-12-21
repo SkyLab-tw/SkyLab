@@ -10,7 +10,6 @@ import logging
 import re
 import uuid
 from collections.abc import Collection, Mapping
-from datetime import UTC, datetime
 from typing import Any
 
 from sqlmodel import Session, select
@@ -67,6 +66,7 @@ def move_blockers(
     整次挑節點。本機磁碟要放到不同名稱的儲存（分在多個本機儲存時一定有）、而這台
     有備份時也擋下：備份記的是原本的儲存名稱，搬過去之後還原不了。
     """
+    pending_capacity.lock_allocation(session)
     reasons: list[str] = []
     backups = _BackupLookup(session, vmid=vmid, node=source_node)
     config = proxmox_service.get_config(source_node, vmid, "qemu")
@@ -92,6 +92,13 @@ def move_blockers(
     try:
         storage = pick_target_storage(
             session, footprint=footprint, target_node=target_node
+        )
+        _ensure_target_storage_capacity(
+            session,
+            footprint=footprint,
+            target_node=target_node,
+            storage=storage,
+            exclude_request_id=exclude_request_id,
         )
     except BadRequestError:
         reasons.append(t("gpu_change.move_blocked_storage", node=target_node))
@@ -216,17 +223,11 @@ def _online_target_capacity(
         disk_overcommit_ratio=disk_ratio,
         memory_overcommit_ratio=placement_service.get_memory_overcommit_ratio(session),
     )
-    now = datetime.now(UTC)
     pending_capacity.subtract_from_capacities(
         capacities,
-        [
-            *pending_capacity.class_reservation_machines(session, active_at=now),
-            *pending_capacity.unbuilt_request_machines(session, now=now),
-            *pending_capacity.approved_spec_change_machines(session),
-            *pending_capacity.approved_gpu_change_machines(
-                session, exclude_request_id=exclude_request_id
-            ),
-        ],
+        pending_capacity.gpu_move_capacity_ledger(
+            session, exclude_request_id=exclude_request_id
+        ),
     )
     capacity = next((item for item in capacities if item.node == target_node), None)
     if capacity is None or capacity.status != "online":
@@ -240,6 +241,40 @@ def _fits(capacity: NodeCapacity, footprint: MachineFootprint) -> bool:
         capacity.allocatable_cpu_cores >= footprint.cores
         and capacity.allocatable_memory_bytes >= footprint.memory_mb * MIB
     )
+
+
+def _ensure_target_storage_capacity(
+    session: Session,
+    *,
+    footprint: MachineFootprint,
+    target_node: str,
+    storage: str | None,
+    exclude_request_id: uuid.UUID | None,
+) -> None:
+    """用現有 storage ledger 再檢查選定的目標儲存區。
+
+    ``pick_target_storage`` 只看目前的 PVE 容量；這裡再把其他已核准、還沒
+    建出來／套用的機器先放進同一個 ledger。自己的申請單排除，避免把自己的
+    預留當成另一台機器。沒有受管 storage 紀錄時回 ``None``，保留既有 PVE
+    檢查行為，不把未知容量當成已確認不足。呼叫端（``move_blockers`` 與
+    runner 的 ``_prepare_move``）已持有 allocation transaction lock。
+    """
+    if storage is None:
+        return
+    required_gb = max(footprint.local_disk_gb, 1)
+    _cpu_ratio, disk_ratio = placement_service.get_overcommit_ratios(session)
+    room = pending_capacity.storage_room_gb(
+        session,
+        node=target_node,
+        storage=storage,
+        machines=pending_capacity.gpu_move_capacity_ledger(
+            session, exclude_request_id=exclude_request_id
+        ),
+        disk_overcommit_ratio=disk_ratio,
+        tuning=placement_service.get_placement_tuning(session=session),
+    )
+    if room is not None and room + 1e-9 < required_gb:
+        raise BadRequestError(t("gpu_change.move_blocked_storage", node=target_node))
 
 
 def pick_target_storage(

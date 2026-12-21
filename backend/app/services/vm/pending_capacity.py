@@ -421,6 +421,28 @@ def approved_gpu_change_machines(
     return pending
 
 
+def gpu_move_capacity_ledger(
+    session: Session,
+    *,
+    exclude_request_id: uuid.UUID | None = None,
+    active_at: datetime | None = None,
+) -> list[PendingMachine]:
+    """GPU 搬移預檢共用的待建容量帳本。
+
+    CPU／RAM 與儲存區都要看同一批其他已核准的機器，才不會把另一張已核准的
+    GPU 搬移當成尚未佔用的空間。呼叫端排除自己的申請單，避免重複扣自己的預留。
+    """
+    now = active_at if active_at is not None else datetime.now(UTC)
+    return [
+        *class_reservation_machines(session, active_at=now),
+        *unbuilt_request_machines(session, now=now),
+        *approved_spec_change_machines(session),
+        *approved_gpu_change_machines(
+            session, exclude_request_id=exclude_request_id
+        ),
+    ]
+
+
 def request_external_load(
     session: Session, *, active_at: datetime
 ) -> list[PendingMachine]:
@@ -589,6 +611,7 @@ __all__ = [
     "PendingMachine",
     "approved_gpu_change_machines",
     "approved_spec_change_machines",
+    "gpu_move_capacity_ledger",
     "class_end_at",
     "class_reservation_machines",
     "lock_allocation",
