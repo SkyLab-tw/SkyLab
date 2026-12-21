@@ -506,8 +506,9 @@ class SimShell:
     def cmd_mkdir(self, args: list[str], _stdin: str) -> tuple[int, str, str]:
         for raw in [arg for arg in args if not arg.startswith("-")]:
             path = self._path(raw)
-            self.world.dirs.add(path)
-            self._mutation("mkdir", path, verb="mkdir")
+            if path not in self.world.dirs:
+                self.world.dirs.add(path)
+                self._mutation("mkdir", path, verb="mkdir")
         return 0, "", ""
 
     def cmd_rm(self, args: list[str], _stdin: str) -> tuple[int, str, str]:
