@@ -44,6 +44,11 @@ def _has_column(table: str, name: str) -> bool:
     return any(col["name"] == name for col in inspector.get_columns(table))
 
 
+def _has_index(table: str, name: str) -> bool:
+    inspector = sa.inspect(op.get_bind())
+    return any(index["name"] == name for index in inspector.get_indexes(table))
+
+
 def upgrade() -> None:
     with op.get_context().autocommit_block():
         op.execute(f"ALTER TYPE {_TYPE_ENUM} ADD VALUE IF NOT EXISTS 'gpu'")
@@ -87,6 +92,7 @@ def upgrade() -> None:
                 name="uq_spec_change_request_gpus_slot",
             ),
         )
+    if not _has_index(_GPUS, _REQUEST_INDEX):
         op.create_index(_REQUEST_INDEX, _GPUS, ["request_id"])
 
 
@@ -95,7 +101,8 @@ def downgrade() -> None:
     # 直接比 'gpu' 會報 invalid input value for enum
     op.execute(f"DELETE FROM {_SPEC} WHERE change_type::text = 'gpu'")
     if _has_table(_GPUS):
-        op.drop_index(_REQUEST_INDEX, table_name=_GPUS)
+        if _has_index(_GPUS, _REQUEST_INDEX):
+            op.drop_index(_REQUEST_INDEX, table_name=_GPUS)
         op.drop_table(_GPUS)
     if _has_column(_SPEC, "direct"):
         op.drop_column(_SPEC, "direct")

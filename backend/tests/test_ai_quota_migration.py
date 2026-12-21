@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlmodel import Session
 
 from app.core.db import engine
@@ -57,6 +59,11 @@ def _current(connection: sa.Connection) -> str:
     return connection.exec_driver_sql(
         "SELECT version_num FROM alembic_version"
     ).scalar_one()
+
+
+def _current_head() -> str:
+    config = Config(str(BACKEND_ROOT / "alembic.ini"))
+    return ScriptDirectory.from_config(config).get_current_head()
 
 
 def _seed_before(connection: sa.Connection) -> uuid.UUID:
@@ -151,7 +158,7 @@ def test_upgrade_from_previous_head_and_refuse_downgrade(
             is None
         )
         head = _current(connection)
-    assert head == UNLIMITED_REVISION
+    assert head == _current_head()
 
     for revision in IRREVERSIBLE_REVISIONS:
         # 逐一把每個新版本當成目前版本，確認它自己就拒絕降版
@@ -243,7 +250,7 @@ def test_aiq03_stores_unlimited_values_and_downgrades_back(
     again = _alembic(database, "upgrade", "head")
     assert again.returncode == 0, again.stderr
     with scratch_engine.connect() as connection:
-        assert _current(connection) == UNLIMITED_REVISION
+        assert _current(connection) == _current_head()
         assert "ai_max_in_progress_override" in _user_columns(connection)
     refused = _alembic(database, "downgrade", "aiq01_ai_quota")
     assert refused.returncode != 0
