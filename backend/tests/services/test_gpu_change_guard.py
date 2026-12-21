@@ -428,7 +428,7 @@ def test_direct_spec_update_blocked_while_applying(
             user_id=admin.id,
             cores=4,
             memory=8192,
-            disk_size="+10G",
+            requested_disk=30,
         )
     assert exc.value.message == APPLYING
     assert pve["update_config"] == []

@@ -128,7 +128,7 @@ function cancelConfirmMessage(request, isAdmin, t) {
     : t("SpecificationsTab.adminConfirmCancelMessage");
 }
 
-function OpenRequestNotice({ request, isAdmin, viewerId, busy, onApply, onCancel }) {
+function OpenRequestNotice({ request, isAdmin, viewerId, busy, requestStateUnknown = false, onApply, onCancel }) {
   const { t } = useTranslation("personal");
   const display = specRequestDisplayStatus(request);
   const statusLabel = display.labelKey ? t(display.labelKey) : display.key;
@@ -177,13 +177,13 @@ function OpenRequestNotice({ request, isAdmin, viewerId, busy, onApply, onCancel
       {(showApply || showCancel) && (
         <div className={styles.noteActions}>
           {showApply && (
-            <button type="button" className={styles.btnPrimary} disabled={busy} onClick={onApply}>
+            <button type="button" className={styles.btnPrimary} disabled={busy || requestStateUnknown} onClick={onApply}>
               <MIcon name="play_arrow" size={16} />
               {display.key === "ready" ? t("SpecificationsTab.applyNewSpec") : t("SpecificationsTab.reapply")}
             </button>
           )}
           {showCancel && (
-            <button type="button" className={styles.btnDangerOutline} disabled={busy} onClick={onCancel}>
+            <button type="button" className={styles.btnDangerOutline} disabled={busy || requestStateUnknown} onClick={onCancel}>
               {t("SpecificationsTab.cancelRequest")}
             </button>
           )}
@@ -354,7 +354,7 @@ export default function SpecificationsTab({ vmid }) {
   }, [gpuSignature, vmid, queryClient, refreshDetail]);
 
   const handleApply = async () => {
-    if (!openRequest) return;
+    if (!openRequest || requestsUnknown) return;
     const ok = await confirm({
       title: t("SpecificationsTab.confirmApplyTitle"),
       message: applyConfirmMessage(openRequest, t),
@@ -379,7 +379,7 @@ export default function SpecificationsTab({ vmid }) {
   };
 
   const handleCancel = async () => {
-    if (!openRequest) return;
+    if (!openRequest || requestsUnknown) return;
     const ok = await confirm({
       title: t("SpecificationsTab.confirmCancelTitle"),
       message: cancelConfirmMessage(openRequest, isAdmin, t),
@@ -450,6 +450,7 @@ export default function SpecificationsTab({ vmid }) {
   };
 
   const handleSubmit = async () => {
+    if (requestsUnknown) return;
     const hasChanges = coresChanged || memory !== config.memory_mb || diskChanged;
 
     /* 磁碟只能放大：Proxmox resize 只接受增量，縮小會弄壞檔案系統 */
@@ -550,6 +551,7 @@ export default function SpecificationsTab({ vmid }) {
           isAdmin={isAdmin}
           viewerId={user?.id}
           busy={busy}
+          requestStateUnknown={requestsUnknown}
           onApply={handleApply}
           onCancel={handleCancel}
         />

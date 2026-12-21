@@ -413,7 +413,9 @@ class DirectSpecUpdateRequest(BaseModel):
     cores: int | None = Field(None, ge=1, le=32, description="CPU cores")
     memory: int | None = Field(None, ge=512, le=65536, description="Memory (MB)")
     disk_size: str | None = Field(
-        None, pattern=r"^\+\d+G$", description='Legacy disk increment (e.g. "+10G")'
+        None,
+        pattern=r"^\+\d+G$",
+        description="Deprecated relative increment; rejected. Use requested_disk for an absolute target",
     )
     requested_disk: int | None = Field(
         None,
@@ -424,17 +426,14 @@ class DirectSpecUpdateRequest(BaseModel):
 
     @model_validator(mode="after")
     def at_least_one_field(self):
-        if (
-            self.cores is None
-            and self.memory is None
-            and self.disk_size is None
-            and self.requested_disk is None
-        ):
+        if self.disk_size is not None:
             raise ValueError(
-                "At least one of cores, memory, disk_size, or requested_disk must be provided"
+                "disk_size is deprecated; use requested_disk with an absolute target"
             )
-        if self.disk_size is not None and self.requested_disk is not None:
-            raise ValueError("disk_size and requested_disk are mutually exclusive")
+        if self.cores is None and self.memory is None and self.requested_disk is None:
+            raise ValueError(
+                "At least one of cores, memory, or requested_disk must be provided"
+            )
         return self
 
 

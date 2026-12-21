@@ -1458,6 +1458,70 @@ def test_cancel_own_gpu_request_still_allowed_for_owner(env: Env) -> None:
     assert stored.review_comment == "Cancelled by requester"
 
 
+def test_automatic_cancel_failure_aborts_cleanup_and_rolls_back(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = gpu_request(env.session, user_id=env.owner.id)
+    deleted: list[int] = []
+    from app.services.network import (
+        ip_management_service,
+        nat_service,
+        reverse_proxy_service,
+    )
+
+    monkeypatch.setattr(
+        reverse_proxy_service,
+        "remove_reverse_proxy_rules_for_vmid",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        nat_service, "remove_nat_rules_for_vmid", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        ip_management_service, "release_ip", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        resource_service.batch_provision_repo,
+        "clear_task_vmid_references",
+        lambda *_args, **_kwargs: 0,
+    )
+    monkeypatch.setattr(
+        resource_service, "_built_by_late_join_job", lambda **_kwargs: None
+    )
+    monkeypatch.setattr(
+        resource_service.resource_repo,
+        "delete_resource",
+        lambda **kwargs: deleted.append(kwargs["vmid"]),
+    )
+    monkeypatch.setattr(
+        resource_service, "_mark_class_reclaimed_if_empty", lambda **_kwargs: None
+    )
+
+    def fail_cancel(**_kwargs):
+        row = env.session.get(SpecChangeRequest, request.id)
+        row.status = SpecChangeRequestStatus.cancelled
+        env.session.add(row)
+        env.session.flush()
+        raise RuntimeError("cancel write failed")
+
+    monkeypatch.setattr(
+        resource_service.spec_request_repo,
+        "cancel_open_spec_change_requests_for_vmid",
+        fail_cancel,
+    )
+
+    with pytest.raises(RuntimeError, match="cancel write failed"):
+        resource_service._cleanup_after_resource_removed(
+            session=env.session,
+            vmid=VMID,
+            teaching_class_id=None,
+            marker="Resource deleted by user",
+        )
+
+    assert deleted == []
+    assert reload(env.session, request.id).status == SpecChangeRequestStatus.pending
+
+
 # ---------------------------------------------------------------------------
 # 管理員直接調整
 # ---------------------------------------------------------------------------
@@ -1535,6 +1599,38 @@ def test_direct_disk_update_uses_fresh_disk_for_increment(
     # is 120, so the only safe Proxmox increment is +10G (not a stale +30G).
     _result, resize = _direct_disk_update(env, monkeypatch, requested_disk=130)
     assert resize == ["+10G"]
+
+
+def test_direct_disk_update_rejects_stale_relative_increment(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resize: list[str] = []
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "get_current_specs",
+        lambda _node, _vmid, _rtype: {"cpu": 2, "memory": 2048, "disk": 120},
+    )
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "main_disk_key",
+        lambda _node, _vmid, _rtype: "scsi0",
+    )
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "resize_disk",
+        lambda _node, _vmid, _rtype, _disk, size: resize.append(size),
+    )
+    monkeypatch.setattr(resource_service.audit_service, "log_action", lambda **_kwargs: None)
+
+    with pytest.raises(BadRequestError, match="requested_disk"):
+        resource_service.direct_update_spec(
+            session=env.session,
+            vmid=VMID,
+            resource_info={"node": "pve-a", "type": "qemu"},
+            user_id=env.admin.id,
+            disk_size="+10G",
+        )
+    assert resize == []
 
 
 def _direct(env: Env, *specs: tuple[str, str | None]):

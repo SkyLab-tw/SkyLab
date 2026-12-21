@@ -68,6 +68,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
   toolbar.remove();
+  vi.restoreAllMocks();
 });
 
 /* TanStack Query 的通知排在 setTimeout(0)：先等一個 timer tick，再把 microtask 清掉 */
@@ -244,6 +245,32 @@ describe("重設到初始快照", () => {
 
     mocks.jobs = { items: [] };
     await renderTab(vi.fn(), client);
+
+    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
+    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
+    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
+  });
+
+  test("短 reset 未被観察到 running 時，queued fallback 也使 GPU 快取失效", async () => {
+    const client = createTestQueryClient();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    let fallback;
+    const originalSetTimeout = window.setTimeout;
+    vi.spyOn(window, "setTimeout").mockImplementation((callback, delay, ...args) => {
+      if (delay === 20000) {
+        fallback = () => callback(...args);
+        return 12345;
+      }
+      return originalSetTimeout.call(window, callback, delay, ...args);
+    });
+    await renderTab(vi.fn(), client);
+    await act(async () => buttonsByText(toolbar, "SnapshotsTab.oneClickReset")[0].click());
+    await flush();
+
+    expect(mocks.resetToInit).toHaveBeenCalledWith(105);
+    expect(fallback).toBeTypeOf("function");
+    invalidate.mockClear();
+    await act(async () => fallback());
 
     const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
     expect(keys).toContainEqual(resourceDetailKeys.gpus(105));

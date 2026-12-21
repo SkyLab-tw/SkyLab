@@ -25,6 +25,8 @@ import { useJobs } from "../../../../components/Jobs/JobsProvider";
 import { SNAPSHOT_FIT_COLUMNS } from "./tableFit";
 
 const INIT_SNAPSHOT_NAME = "skylab-init";
+/* reset 可能在兩次 running-jobs 快照之間完成；沒觀察到 active 時也要再失效一次 */
+const QUEUED_FALLBACK_MS = 20000;
 /* 反挖礦自動建立的存證快照（後端 MINING_SNAPSHOT_PREFIX）：只有管理員能刪，不佔快照配額 */
 const MINING_SNAPSHOT_PREFIX = "mining-";
 
@@ -166,6 +168,7 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
   const snapnameRef = useRef(null);
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
+  const [resetQueued, setResetQueued] = useState(false);
   const createDialog    = useDialogPresence(createOpen);
 
   /* 快照清單：每次載入失敗都提示並請上層重查可用性；已有清單時沿用，從沒載到就當成空的 */
@@ -193,11 +196,21 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
   );
   const wasResetTaskActiveRef = useRef(false);
   useEffect(() => {
+    if (resetTaskActive) setResetQueued(false);
     if (wasResetTaskActiveRef.current && !resetTaskActive) {
       invalidateResourceGpuCaches(queryClient, vmid);
     }
     wasResetTaskActiveRef.current = resetTaskActive;
   }, [resetTaskActive, queryClient, vmid]);
+
+  useEffect(() => {
+    if (!resetQueued) return undefined;
+    const timer = window.setTimeout(() => {
+      setResetQueued(false);
+      invalidateResourceGpuCaches(queryClient, vmid);
+    }, QUEUED_FALLBACK_MS);
+    return () => window.clearTimeout(timer);
+  }, [resetQueued, queryClient, vmid]);
 
   /* after 拿到操作的回應（例如還原快照的 warning） */
   const run = async (fn, successMsg, after, invalidateGpu = false) => {
@@ -223,7 +236,14 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
       confirmText: t("SnapshotsTab.reset"),
       danger: true,
     });
-    if (ok) run(() => ResourcesService.resetToInit(vmid), t("SnapshotsTab.resetTaskQueued"), undefined, true);
+    if (ok) {
+      run(
+        () => ResourcesService.resetToInit(vmid),
+        t("SnapshotsTab.resetTaskQueued"),
+        () => setResetQueued(true),
+        true,
+      );
+    }
   }
 
   async function handleRollback(name) {

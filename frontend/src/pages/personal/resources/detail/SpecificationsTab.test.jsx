@@ -440,6 +440,40 @@ describe("顯卡", () => {
     expect(buttonByText("SpecificationsTab.cancelRequest")).toBeUndefined();
   });
 
+  it("快取中有申請但重抓失敗時停用 apply／cancel", async () => {
+    auth.user = { id: "a1", role: "admin" };
+    const ready = gpuRequest({
+      direct: false,
+      apply_status: "ready",
+      can_apply: true,
+      can_cancel: true,
+      reason: "深度學習課程要用顯卡",
+    });
+    specRequests.listAll.mockResolvedValue({ data: [ready], count: 1 });
+    const client = createTestQueryClient();
+    await render(client);
+    expect(buttonByText("SpecificationsTab.applyNewSpec")).toBeTruthy();
+    expect(buttonByText("SpecificationsTab.cancelRequest")).toBeTruthy();
+
+    specRequests.listAll.mockRejectedValueOnce(new Error("refresh failed"));
+    await act(async () => {
+      await client.refetchQueries({ queryKey: specChangeRequestKeys.all });
+    });
+    await flush();
+    await flush();
+
+    const reapply = buttonByText("SpecificationsTab.applyNewSpec");
+    const cancel = buttonByText("SpecificationsTab.cancelRequest");
+    expect(reapply.disabled).toBe(true);
+    expect(cancel.disabled).toBe(true);
+    await act(async () => {
+      reapply.click();
+      cancel.click();
+    });
+    expect(specRequests.apply).not.toHaveBeenCalled();
+    expect(specRequests.cancel).not.toHaveBeenCalled();
+  });
+
   it("擁有者看得到管理員的直接調整", async () => {
     specRequests.listMy.mockResolvedValue({ data: [gpuRequest()] });
     await render();

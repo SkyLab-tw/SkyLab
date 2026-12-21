@@ -134,18 +134,22 @@ describe("spec request display helpers", () => {
     expect(isOpenSpecRequest({ status: "cancelled" })).toBe(false);
   });
 
-  test("套用按鈕只在 ready / failed / interrupted 出現", () => {
+  test("ready / failed 可套用；interrupted 缺少 API flag 時 fail closed", () => {
     expect(canApplySpecRequest(approved("ready"))).toBe(true);
     expect(canApplySpecRequest(approved("failed"))).toBe(true);
-    expect(canApplySpecRequest(approved("interrupted"))).toBe(true);
+    expect(canApplySpecRequest(approved("interrupted"))).toBe(false);
+    expect(canApplySpecRequest({ ...approved("interrupted"), can_apply: true })).toBe(true);
+    expect(canApplySpecRequest({ ...approved("interrupted"), can_apply: false })).toBe(false);
     expect(canApplySpecRequest(approved("applying"))).toBe(false);
     expect(canApplySpecRequest(approved("applied"))).toBe(false);
     expect(canApplySpecRequest({ status: "pending" })).toBe(false);
   });
 
-  test("撤銷：待審核或還沒開始套用；套用中不能撤", () => {
+  test("撤銷：待審核或還沒開始套用；interrupted 缺 flag 時也 fail closed", () => {
     expect(canCancelSpecRequest({ status: "pending" })).toBe(true);
     expect(canCancelSpecRequest(approved("ready"))).toBe(true);
+    expect(canCancelSpecRequest(approved("interrupted"))).toBe(false);
+    expect(canCancelSpecRequest({ ...approved("interrupted"), can_cancel: true })).toBe(true);
     expect(canCancelSpecRequest(approved("applying"))).toBe(false);
     expect(canCancelSpecRequest(approved("applied"))).toBe(false);
   });
@@ -153,11 +157,16 @@ describe("spec request display helpers", () => {
   test("撤銷：管理員直接調整的申請只有管理員能撤（擁有者只能重新套用）", () => {
     const direct = (apply_status) => ({ ...approved(apply_status), direct: true });
     /* 不是管理員（沒傳第二個參數也當成不是） */
-    for (const req of [direct("ready"), direct("failed"), direct("interrupted")]) {
+    for (const req of [direct("ready"), direct("failed")]) {
       expect(canCancelSpecRequest(req)).toBe(false);
       expect(canCancelSpecRequest(req, { isAdmin: false })).toBe(false);
       expect(canApplySpecRequest(req)).toBe(true);
     }
+    expect(canCancelSpecRequest(direct("interrupted"), { isAdmin: true })).toBe(false);
+    const interruptedDirect = { ...direct("interrupted"), can_apply: true, can_cancel: true };
+    expect(canApplySpecRequest(interruptedDirect)).toBe(true);
+    expect(canCancelSpecRequest(interruptedDirect)).toBe(false);
+    expect(canCancelSpecRequest(interruptedDirect, { isAdmin: true })).toBe(true);
     /* 管理員：照原本的狀態判斷 */
     expect(canCancelSpecRequest(direct("ready"), { isAdmin: true })).toBe(true);
     expect(canCancelSpecRequest(direct("failed"), { isAdmin: true })).toBe(true);

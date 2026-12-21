@@ -1053,7 +1053,11 @@ def _savepoint(session: Session):
 def _cancel_open_spec_change_requests(
     *, session: Session, vmid: int, marker: str
 ) -> None:
-    """機器刪除時作廢該 vmid 處理中的規格調整申請；失敗不阻斷刪除。"""
+    """機器刪除時作廢該 vmid 處理中的規格調整申請。
+
+    失敗會回滾這一步的 savepoint 並往外拋出，明確中止後續清理；
+    呼叫端可以重試孤兒 DB 清理，不要靜默留下開著的申請單。
+    """
     try:
         with _savepoint(session):
             cancelled = spec_request_repo.cancel_open_spec_change_requests_for_vmid(
@@ -1067,10 +1071,12 @@ def _cancel_open_spec_change_requests(
             logger.info(
                 "Cancelled %s open spec change request(s) for vmid=%s", cancelled, vmid
             )
-    except Exception as exc:
-        logger.warning(
-            "Failed to cancel spec change requests for vmid=%s: %s", vmid, exc
+    except Exception:
+        logger.exception(
+            "Failed to cancel spec change requests for vmid=%s; aborting cleanup",
+            vmid,
         )
+        raise
 
 
 def restore_linked_request(
@@ -1738,7 +1744,7 @@ def _cleanup_after_resource_removed(
 ) -> None:
     """Proxmox 端已經沒有這台機器之後的 DB／網路收尾（刪除與孤兒清理共用）。
 
-    每一步各自吞掉錯誤只記 log，不讓一個收尾失敗擋住其他步驟。
+    多數收尾步驟各自吞掉錯誤只記 log；規格申請作廢失敗則往外拋出，明確中止後續步驟。
     申請單標記（mark_linked_request_consumed）與稽核紀錄不在這裡：
     兩條路徑做這兩件事的時機不同，留給呼叫端。
     """
@@ -1794,7 +1800,8 @@ def _cleanup_after_resource_removed(
 
     # 規格調整申請也要跟著作廢：VMID 會被新機器回收，留著會核准／套用到
     # 別人的機器上。resource_vmid 的 SET NULL 只擋審核，這裡把狀態收掉。
-    # 作廢失敗只回滾它自己的 savepoint，不會丟掉已 flush 的其他收尾。
+    # 作廢失敗只回滾它自己的 savepoint 並往外拋出，後續資源列刪除不執行；
+    # 先前已 flush 的其他收尾不被整個 session rollback。
     _cancel_open_spec_change_requests(session=session, vmid=vmid, marker=marker)
 
     # 資源列刪掉之後就查不到建它的工作：先認出是不是補加學生的機器
@@ -1926,8 +1933,10 @@ def direct_update_spec(
         node = resource_info["node"]
         resource_type = resource_info["type"]
 
-        if requested_disk is not None and disk_size is not None:
-            raise BadRequestError("Disk target and increment are mutually exclusive")
+        if disk_size is not None:
+            raise BadRequestError(
+                "disk_size is deprecated; use requested_disk with an absolute target"
+            )
         if requested_disk is not None:
             specs = proxmox_service.get_current_specs(node, vmid, resource_type)
             current_disk = specs.get("disk")

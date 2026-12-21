@@ -133,7 +133,7 @@ describe("ResourcesService 詳情端點", () => {
   test("updateSpecDirect 以 PUT 送出規格", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes(200, {}));
 
-    await ResourcesService.updateSpecDirect(105, { cores: 4, memory: 8192, disk_size: 50 });
+    await ResourcesService.updateSpecDirect(105, { cores: 4, memory: 8192, requested_disk: 50 });
 
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toContain("/api/v1/resources/105/spec/direct");

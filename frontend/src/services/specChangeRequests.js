@@ -74,13 +74,16 @@ export function isOpenSpecRequest(req) {
   return req.status === "approved" && req.apply_status !== "applied";
 }
 
-/** 可以按「套用」：已核准且沒在跑（失敗／中斷可重試） */
+/** 可以按「套用」：有 API flag 時依 flag；舊 ready／failed 可相容，interrupted 缺 flag 時 fail closed */
 export function canApplySpecRequest(req) {
-  /* 後端已把 DB 鎖定期納入 can_apply；沒有這個欄位的舊快取再走相容規則。 */
+  /* interrupted 缺少後端 flag 時狀態不明，不能沿用舊的可重試規則。 */
+  if (req?.apply_status === "interrupted" && typeof req?.can_apply !== "boolean") {
+    return false;
+  }
   if (typeof req?.can_apply === "boolean") return req.can_apply;
   return (
     req?.status === "approved" &&
-    ["ready", "failed", "interrupted"].includes(req.apply_status)
+    ["ready", "failed"].includes(req.apply_status)
   );
 }
 
@@ -88,11 +91,14 @@ export function canApplySpecRequest(req) {
  * 可以撤銷：待審核，或已核准但還沒開始套用／套用失敗。
  * 管理員直接調整的申請（direct）掛在機器擁有者名下：擁有者可以重新套用，但撤銷只留給管理員
  * （後端對非管理員回 403）。isAdmin 是正在操作的人是不是管理員；沒傳當成不是。
- * 誰可以撤銷只寫在這裡，規格分頁與「我的申請」都呼叫它
+ * 誰可以撤銷只寫在這裡，規格分頁與「我的申請」都呼叫它；interrupted 缺 flag 也 fail closed
  */
 export function canCancelSpecRequest(req, { isAdmin = false } = {}) {
   if (!req) return false;
   if (isDirectSpecRequest(req) && !isAdmin) return false;
+  if (req.apply_status === "interrupted" && typeof req?.can_cancel !== "boolean") {
+    return false;
+  }
   /* can_cancel 已含背景任務與 DB 鎖的狀態；direct 的管理員權限仍在前端保留。 */
   if (typeof req?.can_cancel === "boolean") return req.can_cancel;
   if (req.status === "pending") return true;
