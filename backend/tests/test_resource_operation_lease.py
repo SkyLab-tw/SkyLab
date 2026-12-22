@@ -255,6 +255,20 @@ def test_lease_owner_is_unique_per_operation() -> None:
     )
 
 
+def test_lease_migration_marker_is_registered_in_model_metadata() -> None:
+    assert hasattr(app.models, "ResourceOperationLeaseMigrationMarker")
+    table = SQLModel.metadata.tables.get(
+        "resource_operation_lease_migration_markers"
+    )
+    assert table is not None
+    assert table.c.revision.primary_key
+    assert not table.c.revision.nullable
+    assert isinstance(table.c.revision.type, sa.String)
+    assert table.c.revision.type.length == 64
+    assert isinstance(table.c.payload.type, sa.Text)
+    assert table.c.payload.nullable
+
+
 def test_operation_lease_migration_schema_and_repeatability() -> None:
     from alembic.migration import MigrationContext
     from alembic.operations import Operations

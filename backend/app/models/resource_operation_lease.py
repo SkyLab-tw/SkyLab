@@ -41,4 +41,20 @@ class ResourceOperationLease(SQLModel, table=True):
     )
 
 
-__all__ = ["ResourceOperationLease"]
+class ResourceOperationLeaseMigrationMarker(SQLModel, table=True):
+    """Internal marker written by the legacy lease backfill migration."""
+
+    __tablename__ = "resource_operation_lease_migration_markers"
+
+    revision: str = Field(
+        sa_column=Column(
+            sa.String(length=64), primary_key=True, nullable=False
+        )
+    )
+    payload: str | None = Field(
+        default=None,
+        sa_column=Column(sa.Text, nullable=True),
+    )
+
+
+__all__ = ["ResourceOperationLease", "ResourceOperationLeaseMigrationMarker"]
