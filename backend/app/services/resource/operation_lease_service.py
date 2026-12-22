@@ -8,9 +8,9 @@ short transaction, while Proxmox calls happen after acquire has committed.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
-import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -23,8 +23,7 @@ from sqlmodel import Session
 
 from app.core.config import settings
 from app.core.i18n import t
-from app.exceptions import ConflictError, PveTaskFailedError
-from app.models.resource_operation_lease import ResourceOperationLease
+from app.exceptions import ConflictError
 from app.repositories import resource_operation_lease as lease_repo
 
 DEFAULT_TTL_SECONDS = 300
@@ -39,9 +38,15 @@ _current_owner: ContextVar[str | None] = ContextVar(
 _current_lease_details: ContextVar[tuple[str, str, int] | None] = ContextVar(
     "resource_operation_lease_details", default=None
 )
+_current_lease_vmid: ContextVar[int | None] = ContextVar(
+    "resource_operation_lease_vmid", default=None
+)
 _current_unresolved_check: ContextVar[Callable[[], bool] | None] = ContextVar(
     "resource_operation_lease_unresolved", default=None
 )
+_current_lease_session_factory: ContextVar[
+    Callable[[], tuple[Session, bool]] | None
+] = ContextVar("resource_operation_lease_session_factory", default=None)
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +59,10 @@ def new_owner(operation: str) -> str:
 def current_owner() -> str | None:
     """Owner of the synchronous operation currently on this call stack."""
     return _current_owner.get()
+
+
+def current_lease_vmid() -> int | None:
+    return _current_lease_vmid.get()
 
 
 def _lease_session(session: Session) -> tuple[Session, bool]:
@@ -75,6 +84,172 @@ def _busy() -> ConflictError:
     return ConflictError(t("spec_change.apply_in_progress"))
 
 
+def _decode_pending(value: object) -> list[dict]:
+    """Decode the durable fence list; malformed state always fails closed."""
+    if value is None or value == "":
+        return []
+    try:
+        parsed = json.loads(str(value))
+    except (TypeError, ValueError) as exc:
+        raise ConflictError("Invalid pending PVE task fence") from exc
+    if not isinstance(parsed, list) or any(
+        not isinstance(item, dict) for item in parsed
+    ):
+        raise ConflictError("Invalid pending PVE task fence")
+    return parsed
+
+
+def _encode_pending(items: list[dict]) -> str:
+    return json.dumps(items, separators=(",", ":"), sort_keys=True)
+
+
+def _pending_key(item: dict) -> tuple[str, str, bool]:
+    return (
+        str(item.get("task_id") or ""),
+        str(item.get("node") or ""),
+        bool(item.get("unknown")),
+    )
+
+
+def _change_pending_tasks(
+    lease_session: Session,
+    *,
+    vmid: int,
+    add: dict | None = None,
+    remove: set[tuple[str, str, bool]] | None = None,
+    deactivate_owner: str | None = None,
+) -> bool:
+    """Compare-and-swap pending tasks without holding a transaction during PVE I/O."""
+    for _attempt in range(4):
+        lease = lease_repo.get_lease(lease_session, vmid)
+        if lease is None:
+            return False
+        expected = str(getattr(lease, "pending_tasks", "[]") or "[]")
+        items = _decode_pending(expected)
+        if add is not None:
+            key = _pending_key(add)
+            for index, item in enumerate(items):
+                if _pending_key(item) == key:
+                    # Preserve owner/context metadata when only wait state
+                    # changes (running -> timed out).
+                    items[index] = {**item, **add}
+                    break
+            else:
+                items.append(add)
+        if remove:
+            items = [item for item in items if _pending_key(item) not in remove]
+        if deactivate_owner is not None:
+            for item in items:
+                if item.get("owner") == deactivate_owner:
+                    item["context_active"] = False
+        updated = _encode_pending(items)
+        if updated == expected:
+            return True
+        if not isinstance(lease_session, Session):
+            # The repository fixture for session-like test doubles keeps the
+            # same model object in memory; production always uses a real Session.
+            lease.pending_tasks = updated
+            return True
+        if lease_repo.update_pending_tasks(
+            lease_session, vmid=vmid, expected=expected, updated=updated
+        ):
+            lease_session.commit()
+            return True
+        lease_session.rollback()
+    return False
+
+
+def _update_pending_for_vmid(
+    session: Session,
+    vmid: int,
+    *,
+    add: dict | None = None,
+    remove: set[tuple[str, str, bool]] | None = None,
+    deactivate_owner: str | None = None,
+) -> bool:
+    lease_session, close = _lease_session(session)
+    try:
+        return _change_pending_tasks(
+            lease_session,
+            vmid=vmid,
+            add=add,
+            remove=remove,
+            deactivate_owner=deactivate_owner,
+        )
+    except Exception:
+        lease_session.rollback()
+        raise
+    finally:
+        if close:
+            lease_session.close()
+
+
+def _task_status(node: str, task_id: str) -> dict:
+    # Lazy import avoids a service/repository -> infrastructure initialization
+    # cycle.  This is one bounded status request, never a polling loop.
+    from app.infrastructure.proxmox.client import get_proxmox_api_for_node
+
+    return get_proxmox_api_for_node(node).nodes(node).tasks(task_id).status.get()
+
+
+def _reconcile_pending_tasks(
+    lease_session: Session, *, vmid: int, pending: list[dict]
+) -> tuple[bool, bool]:
+    """Return ``(no_pending, release_old_lease)`` after bounded reconciliation."""
+    lease = lease_repo.get_lease(lease_session, vmid)
+    if lease is None:
+        return False, False
+    expires_at = lease.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    expired = expires_at <= datetime.now(UTC)
+    completed: set[tuple[str, str, bool]] = set()
+    for item in pending:
+        if item.get("unknown"):
+            return False, False
+        task_id = str(item.get("task_id") or "")
+        node = str(item.get("node") or "")
+        if not task_id or not node:
+            return False, False
+        try:
+            data = _task_status(node, task_id)
+        except Exception as exc:
+            logger.warning(
+                "Cannot reconcile PVE task %s for vmid=%s: %s",
+                task_id,
+                vmid,
+                exc,
+            )
+            return False, False
+        if not isinstance(data, dict):
+            return False, False
+        if data.get("status") == "stopped":
+            completed.add(_pending_key(item))
+
+    # A context that is still active in another process must keep its lease.
+    # Once that context exits it marks the entries inactive; an expired row is
+    # also safe to reclaim because the old owner can no longer renew it.
+    can_release = len(completed) == len(pending) and all(
+        expired or not item.get("context_active", True) for item in pending
+    )
+    if completed and not _change_pending_tasks(
+        lease_session, vmid=vmid, remove=completed
+    ):
+        return False, False
+    lease = lease_repo.get_lease(lease_session, vmid)
+    if lease is None or _decode_pending(getattr(lease, "pending_tasks", "[]")):
+        return False, False
+    if can_release:
+        lease_repo.release(
+            lease_session,
+            vmid=vmid,
+            operation=lease.operation,
+            owner=lease.owner,
+        )
+        lease_session.commit()
+    return True, can_release
+
+
 def acquire(
     session: Session,
     vmid: int,
@@ -92,6 +267,28 @@ def acquire(
     lease_session, close = _lease_session(session)
     now = datetime.now(UTC)
     try:
+        existing = lease_repo.get_lease(lease_session, vmid)
+        if existing is not None:
+            pending = _decode_pending(getattr(existing, "pending_tasks", "[]"))
+            if pending:
+                expires_at = existing.expires_at
+                if expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=UTC)
+                expired = expires_at <= now
+                # Do not perturb a lease whose synchronous wait is still in
+                # progress.  Once it times out (or the row expires), reconcile
+                # with one bounded status request per known UPID.
+                wait_in_progress = all(
+                    bool(item.get("active_wait", False)) for item in pending
+                )
+                if expired or not wait_in_progress:
+                    lease_session.rollback()
+                    no_pending, _release_old = _reconcile_pending_tasks(
+                        lease_session, vmid=vmid, pending=pending
+                    )
+                    if not no_pending:
+                        return False
+        now = datetime.now(UTC)
         acquired = lease_repo.acquire(
             lease_session,
             vmid=vmid,
@@ -124,24 +321,63 @@ def release(session: Session, vmid: int, operation: str, owner: str) -> None:
             lease_session.close()
 
 
-def _get_lease(session: Session, vmid: int) -> ResourceOperationLease | None:
-    lease_session, close = _lease_session(session)
+@contextmanager
+def current_lease_session() -> Iterator[Session | None]:
+    """Open an independent session for the lease on this call stack.
+
+    Cleanup helpers use this to recheck ownership without committing the
+    caller's request transaction.  Session-like test doubles retain their
+    existing non-closing behavior through ``_lease_session``.
+    """
+    factory = _current_lease_session_factory.get()
+    if factory is None:
+        yield None
+        return
+    session, close = factory()
     try:
-        return lease_repo.get_lease(lease_session, vmid)
+        yield session
     finally:
         if close:
-            lease_session.close()
+            session.close()
 
 
 def is_held(session: Session, vmid: int) -> bool:
-    """Whether an unexpired lease currently blocks other operations."""
-    lease = _get_lease(session, vmid)
-    if lease is None:
-        return False
-    expires_at = lease.expires_at
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=UTC)
-    return expires_at > datetime.now(UTC)
+    """Whether a lease or an unresolved PVE task currently blocks this VM."""
+    lease_session, close = _lease_session(session)
+    try:
+        lease = lease_repo.get_lease(lease_session, vmid)
+        if lease is None:
+            return False
+        pending = _decode_pending(getattr(lease, "pending_tasks", "[]"))
+        if pending:
+            expires_at = lease.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            expired = expires_at <= datetime.now(UTC)
+            wait_in_progress = all(
+                bool(item.get("active_wait", False)) for item in pending
+            )
+            if expired or not wait_in_progress:
+                lease_session.rollback()
+                no_pending, _release_old = _reconcile_pending_tasks(
+                    lease_session, vmid=vmid, pending=pending
+                )
+                if not no_pending:
+                    return True
+                lease = lease_repo.get_lease(lease_session, vmid)
+                if lease is None:
+                    return False
+                pending = _decode_pending(getattr(lease, "pending_tasks", "[]"))
+        if pending:
+            # A durable fence outlives both process loss and lease expiry.
+            return True
+        expires_at = lease.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        return expires_at > datetime.now(UTC)
+    finally:
+        if close:
+            lease_session.close()
 
 
 def ensure_free(session: Session, vmid: int) -> None:
@@ -192,10 +428,19 @@ def ensure_current_owner(
     vmid: int,
     *,
     ttl_seconds: int | None = None,
+    allow_unresolved: bool = False,
 ) -> None:
-    """Require and renew the current operation's lease with its original TTL."""
+    """Require and renew the current operation's lease with its original TTL.
+
+    ``allow_unresolved`` is reserved for the mining emergency stop: it bypasses
+    only the local unresolved-task guard, never owner or expiry validation.
+    """
     unresolved_check = _current_unresolved_check.get()
-    if unresolved_check is not None and unresolved_check():
+    if (
+        not allow_unresolved
+        and unresolved_check is not None
+        and unresolved_check()
+    ):
         raise _busy()
     details = _current_lease_details.get()
     if details is None:
@@ -227,6 +472,8 @@ def lease(
     """
     existing_owner = current_owner()
     if existing_owner is not None:
+        if current_lease_vmid() != vmid:
+            raise _busy()
         if owner is not None and owner != existing_owner:
             raise _busy()
         ensure_current_owner(session, vmid)
@@ -238,6 +485,7 @@ def lease(
         raise _busy()
     token = _current_owner.set(owner)
     details_token = _current_lease_details.set((owner, operation, ttl_seconds))
+    vmid_token = _current_lease_vmid.set(vmid)
     unresolved: set[str] = set()
     unresolved_lock = threading.Lock()
 
@@ -246,90 +494,52 @@ def lease(
             return bool(unresolved)
 
     unresolved_token = _current_unresolved_check.set(has_unresolved)
+    session_factory_token = _current_lease_session_factory.set(
+        lambda: _lease_session(session)
+    )
 
-    def open_lease_session() -> Session:
-        if isinstance(session, Session):
-            bind = session.get_bind()
-            engine = getattr(bind, "engine", bind)
-            return Session(bind=engine)
-        # Production callers always provide a real Session.  This branch keeps
-        # the existing session-like test doubles usable without sharing a
-        # SQLAlchemy session between threads.
-        return session
-
-    def release_lease() -> None:
-        lease_session = open_lease_session()
-        try:
-            release(lease_session, vmid, operation, owner)
-        finally:
-            if lease_session is not session:
-                lease_session.close()
-
-    def finish_task(task_id: str) -> None:
-        # Keep retrying a failed release rather than dropping the fencing
-        # record and allowing a new owner while the old UPID is still live.
-        while True:
-            with unresolved_lock:
-                unresolved.discard(task_id)
-                done = not unresolved
-            if not done:
-                return
-            try:
-                release_lease()
-                return
-            except Exception:
-                with unresolved_lock:
-                    # A failed release must keep subsequent owner checks fenced
-                    # while the watcher retries; do not reopen the VM early.
-                    unresolved.add(task_id)
-                logger.exception(
-                    "Failed to release operation lease for vmid=%s after task %s",
-                    vmid,
-                    task_id,
-                )
-                time.sleep(1)
-
-    def watch_task(task_id: str, wait: Callable[[], object]) -> None:
-        while True:
-            try:
-                wait()
-            except PveTaskFailedError:
-                # A non-OK exit status still proves that the UPID stopped.
-                break
-            except ConflictError:
-                # The owner token was lost or expired.  Do not release or
-                # renew somebody else's lease; leave the fencing record in
-                # place and fail closed for this attempt.
-                logger.error(
-                    "Lease ownership was lost while watching task %s for vmid=%s",
-                    task_id,
-                    vmid,
-                )
-                return
-            except Exception as exc:
-                logger.warning(
-                    "Task %s is still unresolved for vmid=%s: %s",
-                    task_id,
-                    vmid,
-                    exc,
-                )
-                time.sleep(0.1)
-                continue
-            else:
-                break
-        finish_task(task_id)
-
-    def retain_task(task_id: str, wait: Callable[[], object]) -> None:
+    def mark_task(task_id: str, node: str) -> None:
+        """Persist a fence as soon as PVE returns an asynchronous task."""
+        unknown = not bool(task_id)
+        fence_id = task_id or f"unknown:{uuid.uuid4()}"
         with unresolved_lock:
-            if task_id in unresolved:
-                return
-            unresolved.add(task_id)
-        threading.Thread(
-            target=watch_task,
-            args=(task_id, wait),
-            name=f"pve-lease-watch-{vmid}",
-            daemon=True,
-        ).start()
+            unresolved.add(fence_id)
+        entry = {
+            "task_id": task_id,
+            "node": node,
+            "unknown": unknown,
+            "active_wait": not unknown,
+            "owner": owner,
+            "operation": operation,
+            "context_active": True,
+        }
+        if not _update_pending_for_vmid(session, vmid, add=entry):
+            raise _busy()
+
+    def mark_unresolved(task_id: str, node: str) -> None:
+        """Mark a timed-out wait as reconcilable without dropping its fence."""
+        if not _update_pending_for_vmid(
+            session,
+            vmid,
+            add={
+                "task_id": task_id,
+                "node": node,
+                "unknown": False,
+                "active_wait": False,
+            },
+        ):
+            raise _busy()
+
+    def complete_task(task_id: str, node: str) -> None:
+        """Clear a fence only after PVE confirms that the UPID stopped."""
+        if not _update_pending_for_vmid(
+            session,
+            vmid,
+            remove={(task_id, node, False)},
+        ):
+            raise _busy()
+        with unresolved_lock:
+            unresolved.discard(task_id)
 
     # Import lazily to keep the lease repository independent of Proxmox client
     # initialization.  The callback uses short independent transactions just
@@ -349,16 +559,32 @@ def lease(
         return max(0.05, ttl_seconds / 3)
 
     policy = proxmox_operations.TaskWaitPolicy(
-        renew=renew_during_poll, on_unresolved=retain_task
+        renew=renew_during_poll,
+        on_task_start=mark_task,
+        on_task_complete=complete_task,
+        on_task_unresolved=mark_unresolved,
+        timeout_seconds=min(float(ttl_seconds), 300.0),
     )
     try:
         with proxmox_operations.task_wait_policy(policy):
             yield owner
     finally:
         pending = has_unresolved()
+        if pending:
+            try:
+                _update_pending_for_vmid(
+                    session, vmid, deactivate_owner=owner
+                )
+            except Exception:
+                # The pending rows still prevent release and takeover.
+                logger.exception(
+                    "Failed to mark lease context inactive for vmid=%s", vmid
+                )
         _current_owner.reset(token)
         _current_lease_details.reset(details_token)
+        _current_lease_vmid.reset(vmid_token)
         _current_unresolved_check.reset(unresolved_token)
+        _current_lease_session_factory.reset(session_factory_token)
         if not pending:
             release(session, vmid, operation, owner)
 
@@ -400,6 +626,8 @@ __all__ = [
     "GPU_APPLY_TTL_SECONDS",
     "acquire",
     "current_owner",
+    "current_lease_vmid",
+    "current_lease_session",
     "ensure_free",
     "ensure_current_owner",
     "ensure_owner",

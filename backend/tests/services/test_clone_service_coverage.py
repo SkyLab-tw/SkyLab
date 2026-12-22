@@ -499,6 +499,35 @@ def test_run_clone_task_rolls_back_after_partial_setup(
     assert stubs["create_resource"] == []
 
 
+def test_run_clone_task_clone_and_cleanup_stay_leased(
+    eng: Engine, stubs: dict[str, list], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    template = _template(eng)
+    owners: list[object] = []
+    monkeypatch.setattr(
+        cs,
+        "clone_with_fallback",
+        lambda **_kwargs: owners.append(cs.operation_lease_service.current_owner())
+        or "linked",
+    )
+    monkeypatch.setattr(
+        provisioning_service,
+        "cleanup_provisioned_resource",
+        lambda _vmid: owners.append(cs.operation_lease_service.current_owner()),
+    )
+    monkeypatch.setattr(
+        cs.firewall_service,
+        "setup_default_rules",
+        _raise(RuntimeError("firewall api down")),
+    )
+
+    with pytest.raises(RuntimeError, match="firewall api down"):
+        cs.run_clone_task(uuid.uuid4(), _payload(template))
+
+    assert len(owners) == 2
+    assert all(owner is not None for owner in owners)
+
+
 def test_run_clone_task_rollback_failures_are_logged(
     eng: Engine, stubs: dict[str, list], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -647,6 +647,44 @@ def test_create_vm_rolls_back_after_clone_failure(
     assert session.rollbacks == 1
 
 
+def test_create_vm_initial_clone_and_cleanup_stay_leased(
+    monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
+) -> None:
+    owners: list[object] = []
+
+    def fake_clone(*_args: object, **_kwargs: object) -> str:
+        owners.append(svc.operation_lease_service.current_owner())
+        return "UPID:clone"
+
+    stack.pm.clone_vm.side_effect = fake_clone
+    stack.pm.update_config.side_effect = RuntimeError("config locked")
+    monkeypatch.setattr(
+        svc,
+        "_rollback_created_resource",
+        lambda *_args: owners.append(svc.operation_lease_service.current_owner()),
+    )
+    vm_data = SimpleNamespace(
+        hostname="vm-lease",
+        template_id=9000,
+        username=None,
+        password="Str0ng!Pass",
+        cores=2,
+        memory=2048,
+        disk_size=None,
+        storage="local-lvm",
+        environment_type="personal",
+        os_info=None,
+        expiry_date=None,
+        start=False,
+    )
+
+    with pytest.raises(ProxmoxError):
+        svc.create_vm(session=_FakeSession(), vm_data=vm_data, user_id=uuid.uuid4())
+
+    assert len(owners) == 2
+    assert all(owner is not None for owner in owners)
+
+
 # ── plan_provision ─────────────────────────────────────────
 
 

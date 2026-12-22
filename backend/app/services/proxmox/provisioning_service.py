@@ -3,6 +3,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterable
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
@@ -87,7 +88,8 @@ def _ensure_resource_stopped(
     if status.get("status") != "running":
         return
 
-    proxmox_service.control(node, vmid, resource_type, "stop")
+    with _cleanup_lease(None, vmid):
+        proxmox_service.control(node, vmid, resource_type, "stop")
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         time.sleep(1)
@@ -109,62 +111,118 @@ def _ensure_resource_stopped(
     raise ProxmoxError(f"{resource_type} {vmid} is still running after stop timeout")
 
 
-def cleanup_failed_resource(node: str, vmid: int, resource_type: str) -> None:
+@contextmanager
+def _cleanup_lease(session: Session | None, vmid: int):
+    """Run cleanup under a lease, reusing the current owner when present."""
+    if session is not None:
+        if operation_lease_service.current_owner() is not None:
+            operation_lease_service.ensure_current_owner(session, vmid)
+            yield
+        else:
+            with operation_lease_service.lease(
+                session,
+                vmid,
+                "cleanup_failed_resource",
+                ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+            ):
+                yield
+        return
+
+    with operation_lease_service.current_lease_session() as current_session:
+        if current_session is not None:
+            operation_lease_service.ensure_current_owner(current_session, vmid)
+            yield
+            return
+
+    # Standalone background callers do not inherit a request session.  Use a
+    # short independent session rather than performing an unleased PVE write.
+    from app.core.db import engine
+
+    with Session(engine) as cleanup_session:
+        with operation_lease_service.lease(
+            cleanup_session,
+            vmid,
+            "cleanup_failed_resource",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            yield
+
+
+def cleanup_failed_resource(
+    node: str, vmid: int, resource_type: str, *, session: Session | None = None
+) -> None:
     """Best-effort cleanup for a partially provisioned resource."""
     try:
-        try:
-            _ensure_resource_stopped(
-                node,
-                vmid,
-                resource_type,
-                timeout_seconds=45.0,
-            )
-        except Exception:
-            logger.warning("Failed to stop %s %s during cleanup", resource_type, vmid)
+        with _cleanup_lease(session, vmid):
+            try:
+                _ensure_resource_stopped(
+                    node,
+                    vmid,
+                    resource_type,
+                    timeout_seconds=45.0,
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to stop %s %s during cleanup", resource_type, vmid
+                )
 
-        delete_params = {"purge": 1}
-        if resource_type == "qemu":
-            delete_params["destroy-unreferenced-disks"] = 1
-        proxmox_service.delete_resource(node, vmid, resource_type, **delete_params)
-        logger.info("Cleaned up partially provisioned %s %s", resource_type, vmid)
+            delete_params = {"purge": 1}
+            if resource_type == "qemu":
+                delete_params["destroy-unreferenced-disks"] = 1
+            with _cleanup_lease(session, vmid):
+                proxmox_service.delete_resource(
+                    node, vmid, resource_type, **delete_params
+                )
+            logger.info("Cleaned up partially provisioned %s %s", resource_type, vmid)
     except Exception:
         logger.exception(
             "Failed to clean up partially provisioned %s %s", resource_type, vmid
         )
 
 
-def cleanup_provisioned_resource(vmid: int) -> None:
+def cleanup_provisioned_resource(
+    vmid: int, *, session: Session | None = None
+) -> None:
     """Find and delete a resource created during a failed approval workflow."""
     resource = proxmox_service.find_resource(vmid)
-    cleanup_failed_resource(resource["node"], vmid, resource["type"])
+    if session is not None:
+        with _cleanup_lease(session, vmid):
+            cleanup_failed_resource(resource["node"], vmid, resource["type"])
+    else:
+        cleanup_failed_resource(resource["node"], vmid, resource["type"])
 
 
-def _rollback_created_resource(node: str, vmid: int, resource_type: str) -> None:
+def _rollback_created_resource(
+    node: str, vmid: int, resource_type: str, *, session: Session | None = None
+) -> None:
     """建機中途失敗：先盡力清掉這個 VMID 的防火牆規則，再刪除半成品機器。"""
-    try:
-        rules = firewall_service.get_vm_firewall_rules(node, vmid, resource_type)
-        for rule in sorted(rules, key=lambda r: r.get("pos", 0), reverse=True):
-            pos = rule.get("pos")
-            if pos is None:
-                continue
-            try:
-                firewall_service.delete_rule_by_pos(node, vmid, resource_type, int(pos))
-            except Exception as fw_err:
-                logger.debug(
-                    "Rollback of %s %s: firewall rule pos=%s cleanup failed: %s",
-                    resource_type,
-                    vmid,
-                    pos,
-                    fw_err,
-                )
-    except Exception as fw_err:
-        logger.debug(
-            "Rollback of %s %s: firewall rule listing failed: %s",
-            resource_type,
-            vmid,
-            fw_err,
-        )
-    cleanup_failed_resource(node, vmid, resource_type)
+    with _cleanup_lease(session, vmid):
+        try:
+            rules = firewall_service.get_vm_firewall_rules(node, vmid, resource_type)
+            for rule in sorted(rules, key=lambda r: r.get("pos", 0), reverse=True):
+                pos = rule.get("pos")
+                if pos is None:
+                    continue
+                try:
+                    firewall_service.delete_rule_by_pos(
+                        node, vmid, resource_type, int(pos)
+                    )
+                except Exception as fw_err:
+                    logger.debug(
+                        "Rollback of %s %s: firewall rule pos=%s cleanup failed: %s",
+                        resource_type,
+                        vmid,
+                        pos,
+                        fw_err,
+                    )
+        except Exception as fw_err:
+            logger.debug(
+                "Rollback of %s %s: firewall rule listing failed: %s",
+                resource_type,
+                vmid,
+                fw_err,
+            )
+        cleanup_failed_resource(node, vmid, resource_type)
 
 
 def _release_ip_after_failure(
@@ -763,6 +821,7 @@ def create_lxc(
     vmid: int | None = None
     allocated_ip: str | None = None
     created = False
+    lease_stack = ExitStack()
     try:
         # ``next_vmid`` 與第一個 create 呼叫必須在同一個跨 worker 鎖內，
         # 否則不同批次執行緒仍可能讀到相同的 cluster.nextid。
@@ -797,6 +856,16 @@ def create_lxc(
             if net_cfg.get("dns_servers"):
                 config["nameserver"] = net_cfg["dns_servers"]
 
+            # Keep the allocation lock first, then hold the VM lease through
+            # the first PVE write and every later cleanup writer.
+            lease_stack.enter_context(
+                operation_lease_service.lease(
+                    session,
+                    vmid,
+                    "provision_lxc",
+                    ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+                )
+            )
             result = proxmox_service.create_lxc(target_node, **config)
             created = True
 
@@ -867,6 +936,10 @@ def create_lxc(
             _rollback_created_resource(target_node, vmid, "lxc")
         logger.error(f"Failed to create LXC container: {e}")
         raise ProxmoxError(f"Failed to create LXC container: {e}")
+    finally:
+        # The exception handler above runs before this close, so rollback PVE
+        # writes remain inside the outer lease.
+        lease_stack.close()
 
 
 def _clone_vm_to_node(
@@ -963,6 +1036,7 @@ def create_vm(
     new_vmid: int | None = None
     allocated_ip: str | None = None
     created = False
+    lease_stack = ExitStack()
     try:
         with proxmox_service.vmid_allocation_lock(
             db_engine=session.get_bind()
@@ -983,6 +1057,14 @@ def create_vm(
                 "pool": get_proxmox_settings_for_node(target_node).pool_name,
             }
 
+            lease_stack.enter_context(
+                operation_lease_service.lease(
+                    session,
+                    new_vmid,
+                    "provision_vm",
+                    ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+                )
+            )
             result, target_node = _clone_vm_to_node(
                 template_node=template_node,
                 template_id=vm_data.template_id,
@@ -1090,6 +1172,8 @@ def create_vm(
             _rollback_created_resource(target_node, new_vmid, "qemu")
         logger.error(f"Failed to create VM: {e}")
         raise ProxmoxError(f"Failed to create VM: {e}")
+    finally:
+        lease_stack.close()
 
 
 # 這些申請單的密碼是系統代發的（快速練習）或根本沒有（Course Lab）；
@@ -1349,7 +1433,23 @@ def execute_provision(plan: dict) -> tuple[int, str]:
     login_secret = plan.get("password") or plan.get("password_hash")
     login_secret_hashed = not plan.get("password") and bool(plan.get("password_hash"))
 
+    lease_stack = ExitStack()
     try:
+        if operation_lease_service.current_owner() is None:
+            # Direct/background callers get the same guard as the coordinator;
+            # an existing outer lease is reused instead of nested independently.
+            from app.core.db import engine
+
+            lease_session = Session(engine)
+            lease_stack.callback(lease_session.close)
+            lease_stack.enter_context(
+                operation_lease_service.lease(
+                    lease_session,
+                    new_vmid,
+                    "provision",
+                    ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+                )
+            )
         if resource_type == "lxc":
             if not allocated_ip or not net_cfg or not net_cfg.get("bridge_name"):
                 raise ProxmoxError(
@@ -1564,6 +1664,10 @@ def execute_provision(plan: dict) -> tuple[int, str]:
         if created:
             _rollback_created_resource(actual_node, new_vmid, resource_type)
         raise
+    finally:
+        # Direct callers close their own lease after rollback; coordinator
+        # callers already own an outer lease and have an empty stack here.
+        lease_stack.close()
 
     logger.info(
         "Provisioned %s VMID %s on node %s", resource_type, new_vmid, actual_node

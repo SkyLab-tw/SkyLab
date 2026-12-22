@@ -207,6 +207,12 @@ def test_resolve_mdev_flag_uses_description_vram(monkeypatch) -> None:
 
 def test_list_gpu_mappings_no_reachable_connection(monkeypatch) -> None:
     monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients("a"))
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_connection_records",
+        lambda: [SimpleNamespace(id=1, enabled=True, is_default=True, name="a")],
+    )
+    monkeypatch.setattr(gpu_service, "get_proxmox_api", lambda _key: "client-a")
 
     def boom(proxmox):
         raise RuntimeError("down")
@@ -219,6 +225,14 @@ def test_list_gpu_mappings_no_reachable_connection(monkeypatch) -> None:
 def test_list_gpu_mappings_builds_details(monkeypatch) -> None:
     monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients("a", "b"))
     monkeypatch.setattr(gpu_service, "list_connection_keys", lambda: [1, 2])
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_connection_records",
+        lambda: [
+            SimpleNamespace(id=1, enabled=True, is_default=True, name="a"),
+            SimpleNamespace(id=2, enabled=True, is_default=False, name="b"),
+        ],
+    )
     monkeypatch.setattr(
         gpu_service,
         "get_proxmox_api",
@@ -341,6 +355,18 @@ def test_get_gpu_mapping_not_found_anywhere(monkeypatch) -> None:
         gpu_service.get_gpu_mapping("gpu0", node="pve-a")
 
 
+def test_mapping_not_found_requires_an_http_404_status() -> None:
+    class _StatusError(Exception):
+        status_code = 404
+
+    assert gpu_service._is_mapping_not_found(_StatusError("missing"))
+    # Transport errors can contain arbitrary PVE text, including "404" or
+    # "no such"; they must never be mistaken for proof of absence.
+    assert not gpu_service._is_mapping_not_found(
+        RuntimeError("connection timeout while probing 404/no such mapping")
+    )
+
+
 def test_get_gpu_mapping_found_on_second_connection(monkeypatch) -> None:
     real_build_detail = gpu_service._build_mapping_detail
     _install_mapping_admin_world(
@@ -389,6 +415,104 @@ def test_create_gpu_mapping_uses_explicit_scope(monkeypatch) -> None:
         map_entries=["node=pve-a,path=0000:01:00.0"],
     )
     assert created == ["created"]
+
+
+def test_mapping_scope_rejects_disabled_connection_and_node(monkeypatch) -> None:
+    _deleted, created = _install_mapping_admin_world(monkeypatch, mappings={})
+    connections = [
+        SimpleNamespace(id=1, enabled=False, is_default=True, name="disabled"),
+        SimpleNamespace(id=2, enabled=True, is_default=False, name="enabled"),
+    ]
+    nodes = [
+        SimpleNamespace(name="pve-a", connection_id=1, enabled=True),
+        SimpleNamespace(name="pve-b", connection_id=2, enabled=True),
+    ]
+    monkeypatch.setattr(
+        gpu_service, "_mapping_connection_records", lambda: connections, raising=False
+    )
+    monkeypatch.setattr(
+        gpu_service, "_mapping_node_records", lambda: nodes, raising=False
+    )
+
+    with pytest.raises(ProxmoxError):
+        gpu_service.create_gpu_mapping(
+            mapping_id="gpu-new",
+            connection_id=1,
+            map_entries=["node=pve-a,path=0000:01:00.0"],
+        )
+    assert created == []
+
+
+def test_mapping_scope_rejects_disabled_node(monkeypatch) -> None:
+    _install_mapping_admin_world(monkeypatch, mappings={})
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_connection_records",
+        lambda: [
+            SimpleNamespace(id=1, enabled=True, is_default=True, name="a"),
+            SimpleNamespace(id=2, enabled=True, is_default=False, name="b"),
+        ],
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_node_records",
+        lambda: [
+            SimpleNamespace(name="pve-a", connection_id=1, enabled=False),
+            SimpleNamespace(name="pve-b", connection_id=2, enabled=True),
+        ],
+    )
+
+    with pytest.raises(BadRequestError):
+        gpu_service.get_gpu_mapping("gpu0", node="pve-a")
+
+
+def test_connection_only_scope_allows_no_registered_nodes(monkeypatch) -> None:
+    mapping = {"id": "gpu0", "map": ["node=pve-a,path=0000:01:00.0"]}
+    _install_mapping_admin_world(monkeypatch, mappings={"client-a": mapping})
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_node_records",
+        lambda: [],
+    )
+
+    detail = gpu_service.get_gpu_mapping("gpu0", connection_id=1)
+    assert detail.id == "gpu0"
+
+
+def test_legacy_null_node_uses_default_connection_scope(monkeypatch) -> None:
+    mapping = {
+        "id": "gpu0",
+        "map": ["node=legacy,path=0000:01:00.0"],
+    }
+    _install_mapping_admin_world(monkeypatch, mappings={"client-a": mapping})
+    connections = [
+        SimpleNamespace(id=1, enabled=True, is_default=True, name="default"),
+        SimpleNamespace(id=2, enabled=True, is_default=False, name="other"),
+    ]
+    nodes = [
+        SimpleNamespace(name="legacy", connection_id=None, enabled=True),
+        SimpleNamespace(name="pve-b", connection_id=2, enabled=True),
+    ]
+    monkeypatch.setattr(
+        gpu_service, "_mapping_connection_records", lambda: connections, raising=False
+    )
+    monkeypatch.setattr(
+        gpu_service, "_mapping_node_records", lambda: nodes, raising=False
+    )
+    monkeypatch.setattr(
+        gpu_service, "get_connection_id_for_node", lambda node: None
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "get_nodes_for_connection",
+        lambda key: {"legacy"} if key is None else {"pve-b"},
+    )
+    monkeypatch.setattr(
+        gpu_service, "get_proxmox_api_for_node", lambda _node: "client-a"
+    )
+
+    detail = gpu_service.get_gpu_mapping("gpu0", node="legacy")
+    assert detail.id == "gpu0"
 
 
 def test_create_gpu_mapping_failure_wrapped(monkeypatch) -> None:
@@ -441,6 +565,12 @@ def test_scan_usage_map_no_resources(monkeypatch) -> None:
     assert gpu_service._scan_usage_map() == gpu_service.UsageScan({})
 
 
+class _MappingStatusError(Exception):
+    def __init__(self, status_code: int, message: str) -> None:
+        self.status_code = status_code
+        super().__init__(message)
+
+
 def _install_mapping_admin_world(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -452,6 +582,22 @@ def _install_mapping_admin_world(
     connection_by_node = {"pve-a": 1, "pve-b": 2}
     nodes_by_connection = {1: {"pve-a"}, 2: {"pve-b"}}
     client_by_connection = {1: "client-a", 2: "client-b"}
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_connection_records",
+        lambda: [
+            SimpleNamespace(id=1, enabled=True, is_default=True, name="a"),
+            SimpleNamespace(id=2, enabled=True, is_default=False, name="b"),
+        ],
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_node_records",
+        lambda: [
+            SimpleNamespace(name="pve-a", connection_id=1, enabled=True),
+            SimpleNamespace(name="pve-b", connection_id=2, enabled=True),
+        ],
+    )
     deleted: list[str] = []
     created: list[str] = []
 
@@ -481,7 +627,7 @@ def _install_mapping_admin_world(
             raise RuntimeError("connection down")
         mapping = mappings.get(client)
         if mapping is None or mapping.get("id") != mapping_id:
-            raise RuntimeError("404 not found")
+            raise _MappingStatusError(404, "not found")
         return mapping
 
     monkeypatch.setattr(gpu_service, "get_pci_mapping", get_mapping)
@@ -577,6 +723,25 @@ def test_mapping_delete_aborts_when_another_connection_is_unavailable(monkeypatc
         unavailable={"client-b"},
     )
 
+    with pytest.raises(ProxmoxError):
+        gpu_service.delete_gpu_mapping("gpu0", node="pve-a")
+    assert deleted == []
+
+
+def test_mapping_delete_aborts_on_transport_error_containing_404(monkeypatch) -> None:
+    mapping = {"id": "gpu0", "map": ["node=pve-a,path=0000:01:00.0"]}
+    deleted, _created = _install_mapping_admin_world(
+        monkeypatch, mappings={"client-a": mapping}
+    )
+
+    def get_mapping(client, mapping_id):
+        if client == "client-b":
+            raise RuntimeError("timeout while probing 404/no such mapping")
+        if mapping.get("id") != mapping_id:
+            raise _MappingStatusError(404, "not found")
+        return mapping
+
+    monkeypatch.setattr(gpu_service, "get_pci_mapping", get_mapping)
     with pytest.raises(ProxmoxError):
         gpu_service.delete_gpu_mapping("gpu0", node="pve-a")
     assert deleted == []

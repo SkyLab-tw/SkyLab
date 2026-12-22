@@ -50,6 +50,7 @@ from tests.utils.gpu_change_fakes import (
 )
 from tests.utils.gpu_change_fakes import capacity as _capacity
 
+_REAL_MACHINE_FOOTPRINT = gas.machine_footprint
 REASON = "Need a GPU for the deep learning course"
 
 
@@ -934,3 +935,32 @@ def test_unknown_unused_disk_footprint_fails_closed(world: World) -> None:
             storage="local-zfs",
             exclude_request_id=None,
         )
+
+
+def test_real_unused_disk_without_size_fails_exact_move_validation(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the real config parser, not a mocked unknown footprint."""
+    config = {
+        "cores": 2,
+        "memory": 4096,
+        "unused0": "local-lvm:vm-150-disk-9",
+    }
+    world.pve.config = config
+    monkeypatch.setattr(gas, "machine_footprint", _REAL_MACHINE_FOOTPRINT)
+    monkeypatch.setattr(
+        gas,
+        "proxmox_service",
+        SimpleNamespace(
+            get_current_specs=lambda *_args: {
+                "cpu": 2,
+                "memory": 4096,
+                "disk": 0,
+            },
+            get_config=lambda *_args, **_kwargs: dict(config),
+        ),
+    )
+
+    assert t("gpu_change.move_blocked_storage", node="pve-b") in _blockers(
+        world.session
+    )

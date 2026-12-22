@@ -492,7 +492,11 @@ def respond_to_incident(
         else:
             try:
                 action = "suspend" if incident.resource_type == "qemu" else "stop"
-                operation_lease_service.ensure_current_owner(session, incident.vmid)
+                # Evidence is best-effort.  A timed-out snapshot must not
+                # prevent the emergency stop; owner and expiry checks still run.
+                operation_lease_service.ensure_current_owner(
+                    session, incident.vmid, allow_unresolved=True
+                )
                 proxmox_service.control(
                     incident.node,
                     incident.vmid,

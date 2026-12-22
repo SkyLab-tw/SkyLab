@@ -50,14 +50,17 @@ ResourceType = Literal["qemu", "lxc"]
 class TaskWaitPolicy:
     """Lease-aware task waiting supplied by the service layer.
 
-    Infrastructure remains independent of the lease database: the service
-    supplies a renewal callback, and this module only asks for it while a PVE
-    task is being polled.  Outside such a context the original fire-and-forget
-    and timeout behavior is unchanged.
+    The service records a durable fence before polling and clears it only after
+    PVE confirms the UPID stopped.  The optional legacy callback remains for
+    compatibility with external callers; the lease service does not use it.
     """
 
     renew: Callable[[], float | None]
     on_unresolved: Callable[[str, Callable[[], Any]], None] | None = None
+    on_task_start: Callable[[str, str], None] | None = None
+    on_task_complete: Callable[[str, str], None] | None = None
+    on_task_unresolved: Callable[[str, str], None] | None = None
+    timeout_seconds: float = 60.0
 
 
 _task_wait_policy: ContextVar[TaskWaitPolicy | None] = ContextVar(
@@ -81,37 +84,55 @@ def _wait_for_task(
     timeout_seconds: float | None = None,
     always: bool = False,
 ) -> dict:
-    """Wait for a UPID, renewing the current operation lease when present."""
+    """Wait for a UPID, with a durable fence while a lease is active."""
     policy = _task_wait_policy.get()
-    if policy is not None and task:
-        def wait_for_completion() -> dict:
-            return basic_blocking_task_status(
-                node, task, wait_callback=policy.renew
+    task_id = str(task).strip() if task is not None else ""
+    if policy is not None:
+        if policy.on_task_start is not None:
+            # Register before the first status request.  A timeout, outage, or
+            # process loss therefore leaves a durable fence rather than only
+            # an in-memory watcher.
+            policy.on_task_start(task_id, node)
+        if not task_id:
+            raise ProxmoxError(
+                f"PVE returned no usable task UPID for {node}"
             )
-
         try:
-            return basic_blocking_task_status(
+            result = basic_blocking_task_status(
                 node,
-                task,
-                timeout_seconds=timeout_seconds,
+                task_id,
+                timeout_seconds=(
+                    timeout_seconds
+                    if timeout_seconds is not None
+                    else policy.timeout_seconds
+                ),
                 wait_callback=policy.renew,
             )
         except PveTaskFailedError:
-            # The task is already stopped; there is no live UPID to fence.
+            # A non-OK exit status still proves that the task stopped.
+            if policy.on_task_complete is not None:
+                policy.on_task_complete(task_id, node)
             raise
         except Exception:
-            # Timeout, outage, or an unknown HTTP result does not prove task
-            # completion.  The lease service starts an owner-checked watcher.
-            if policy.on_unresolved is not None:
-                policy.on_unresolved(task, wait_for_completion)
+            # Timeout, outage, and unknown results deliberately leave the
+            # durable fence in place.  Mark the wait inactive so a later
+            # acquire can reconcile it without disturbing an active wait.
+            if policy.on_task_unresolved is not None:
+                policy.on_task_unresolved(task_id, node)
             raise
+        if policy.on_task_complete is not None:
+            policy.on_task_complete(task_id, node)
+        return result
+
+    if not task_id:
+        raise ProxmoxError(f"PVE returned no usable task UPID for {node}")
     if always and timeout_seconds is None:
-        return basic_blocking_task_status(node, task)
+        return basic_blocking_task_status(node, task_id)
     if timeout_seconds is not None:
         return basic_blocking_task_status(
-            node, task, timeout_seconds=timeout_seconds
+            node, task_id, timeout_seconds=timeout_seconds
         )
-    return basic_blocking_task_status(node, task)
+    return basic_blocking_task_status(node, task_id)
 
 
 class ProxmoxConnectionUnavailableError(ProxmoxError):
@@ -913,12 +934,20 @@ def control(
     stop/shutdown/suspend → 0），見 :func:`sync_onboot`。
     """
     upid = getattr(_resource_api(node, vmid, resource_type).status, action).post()
-    if upid and (
-        wait_timeout_seconds is not None or _task_wait_policy.get() is not None
-    ):
+    task_id = str(upid).strip() if upid is not None else ""
+    if not task_id:
+        if wait_timeout_seconds is not None or _task_wait_policy.get() is not None:
+            _wait_for_task(
+                node,
+                "",
+                timeout_seconds=wait_timeout_seconds,
+                always=True,
+            )
+        raise ProxmoxError(f"PVE returned no UPID for {resource_type} {vmid} {action}")
+    if wait_timeout_seconds is not None or _task_wait_policy.get() is not None:
         _wait_for_task(
             node,
-            str(upid),
+            task_id,
             timeout_seconds=wait_timeout_seconds,
             always=True,
         )
@@ -1022,9 +1051,12 @@ def resize_disk(
     resource_type: ResourceType,
     disk: str,
     size: str,
-) -> None:
-    """PUT /nodes/{node}/{type}/{vmid}/resize"""
-    _resource_api(node, vmid, resource_type).resize.put(disk=disk, size=size)
+) -> str:
+    """PUT /nodes/{node}/{type}/{vmid}/resize and cover its UPID."""
+    task = _resource_api(node, vmid, resource_type).resize.put(disk=disk, size=size)
+    task_id = str(task).strip() if task is not None else ""
+    _wait_for_task(node, task_id, always=True)
+    return task_id
 
 
 # ---------------------------------------------------------------------------
@@ -1223,10 +1255,15 @@ def delete_backup(
         # 本來就沒保護、或 storage 不支援保護旗標：直接往下刪，刪不掉再報錯
         logger.debug("Could not clear protection on backup %s", volid, exc_info=True)
     result = volume.delete()
-    if isinstance(result, str) and result.startswith("UPID:"):
+    task_id = result.strip() if isinstance(result, str) else ""
+    if _task_wait_policy.get() is not None or task_id:
+        # Inside a lease an empty/unknown result is fenced and rejected, never
+        # silently treated as a completed deletion.
         _wait_for_task(
-            node, result, timeout_seconds=wait_timeout_seconds, always=True
+            node, task_id, timeout_seconds=wait_timeout_seconds, always=True
         )
+    elif result is not None:
+        raise ProxmoxError("PVE returned an unknown backup deletion task")
 
 
 # ---------------------------------------------------------------------------

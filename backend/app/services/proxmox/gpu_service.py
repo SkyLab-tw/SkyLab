@@ -38,6 +38,8 @@ from app.infrastructure.proxmox.operations import (
     list_pci_mdev_types,
 )
 from app.models import Resource
+from app.repositories import proxmox_connection as connection_repo
+from app.repositories import proxmox_node as node_repo
 from app.repositories import vm_request as vm_request_repo
 from app.schemas.gpu import (
     GPUDeviceMap,
@@ -157,6 +159,18 @@ def _parse_mapping_maps(mapping: Any) -> list[GPUDeviceMap]:
     if isinstance(raw_maps, str):
         raw_maps = [raw_maps]
     return [_parse_map_entry(m) for m in raw_maps if isinstance(m, str)]
+
+
+def _mapping_target_node(map_entries: list[str]) -> str | None:
+    """Return the first named node for legacy callers; never select a client."""
+    return next(
+        (
+            item.node
+            for item in (_parse_map_entry(str(entry)) for entry in map_entries)
+            if item.node
+        ),
+        None,
+    )
 
 
 def _bus_key(path: str) -> str:
@@ -534,11 +548,93 @@ def _resolve_vram_for_mapping(
     )
 
 
+def _mapping_connection_records() -> list[Any]:
+    """Read connection state without the legacy empty-list fallback."""
+    with Session(engine) as session:
+        return connection_repo.get_all_connections(session)
+
+
+def _mapping_node_records() -> list[Any]:
+    with Session(engine) as session:
+        return node_repo.get_all_nodes(session)
+
+
+_DISABLED_MAPPING_SCOPE = object()
+
+
+def _default_mapping_connection_id(records: list[Any]) -> int | None:
+    if not records:
+        return None
+    default = next((record for record in records if record.is_default), None)
+    if default is not None:
+        if not default.enabled:
+            raise ProxmoxError("The default Proxmox connection is disabled")
+        if default.id is None:
+            raise ProxmoxError("The default Proxmox connection has no ID")
+        return default.id
+    enabled = [record for record in records if record.enabled]
+    if not enabled:
+        raise ProxmoxError("No enabled Proxmox connections to inspect")
+    if enabled[0].id is None:
+        raise ProxmoxError("An enabled Proxmox connection has no ID")
+    return enabled[0].id
+
+
+def _mapping_node_connection_id(
+    node: Any, records: list[Any], *, strict: bool
+) -> int | None | object:
+    connection_id = node.connection_id
+    if connection_id is None:
+        if not records:
+            return None
+        try:
+            return _default_mapping_connection_id(records)
+        except ProxmoxError:
+            if strict:
+                raise
+            return _DISABLED_MAPPING_SCOPE
+    connection = next(
+        (record for record in records if record.id == connection_id), None
+    )
+    if connection is None or not connection.enabled:
+        if strict:
+            raise ProxmoxError(
+                f"Proxmox connection {connection_id} is disabled or missing"
+            )
+        return _DISABLED_MAPPING_SCOPE
+    return connection_id
+
+
+def _mapping_scope_nodes(
+    records: list[Any], nodes: list[Any], scope_id: int | None
+) -> set[str]:
+    result: set[str] = set()
+    for node in nodes:
+        if not node.enabled:
+            continue
+        owner = _mapping_node_connection_id(node, records, strict=False)
+        if owner == scope_id:
+            result.add(node.name)
+    return result
+
+
 def _all_mapping_clients() -> list[tuple[int | None, Any]]:
     """Return clients for every enabled connection, or fail closed."""
-    keys = list_connection_keys()
-    if not keys:
-        raise ProxmoxError("No enabled Proxmox connections to inspect")
+    records = _mapping_connection_records()
+    if records:
+        keys: list[int] = []
+        for record in records:
+            if not record.enabled:
+                continue
+            if record.id is None:
+                raise ProxmoxError("An enabled Proxmox connection has no ID")
+            keys.append(record.id)
+        if not keys:
+            raise ProxmoxError("No enabled Proxmox connections to inspect")
+    else:
+        # Pre-connection-table legacy installation: the default client is the
+        # only possible owner, and legacy nodes have connection_id NULL.
+        keys = [None]
     clients: list[tuple[int | None, Any]] = []
     errors: list[str] = []
     for key in keys:
@@ -555,13 +651,14 @@ def _all_mapping_clients() -> list[tuple[int | None, Any]]:
 
 def _is_mapping_not_found(exc: Exception) -> bool:
     status = getattr(exc, "status_code", None)
-    if status == 404:
-        return True
-    text = str(exc).lower()
-    return any(
-        marker in text
-        for marker in ("404", "not found", "no such", "does not exist")
-    )
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    try:
+        return int(status) == 404
+    except (TypeError, ValueError):
+        # Error text is not evidence of absence: transport errors can contain
+        # arbitrary PVE output, including "404" and "no such".
+        return False
 
 
 def _mapping_owners(mapping_id: str) -> list[tuple[int | None, Any, dict]]:
@@ -576,8 +673,10 @@ def _mapping_owners(mapping_id: str) -> list[tuple[int | None, Any, dict]]:
                 continue
             errors.append(f"connection {key}: {exc}")
             continue
-        if mapping:
-            owners.append((key, proxmox, mapping))
+        if not isinstance(mapping, dict) or mapping.get("id") != mapping_id:
+            errors.append(f"connection {key}: invalid mapping response")
+            continue
+        owners.append((key, proxmox, mapping))
     if errors:
         raise ProxmoxError(
             f"Cannot determine every owner of GPU mapping '{mapping_id}'; "
@@ -597,34 +696,83 @@ def _resolve_mapping_scope(
         raise BadRequestError("Specify only one of node or connection_id")
     if node is None and connection_id is None:
         raise BadRequestError("GPU mapping administration requires node or connection_id")
+
+    records = _mapping_connection_records()
+    node_records = _mapping_node_records()
     if connection_id is not None:
-        nodes = get_nodes_for_connection(connection_id)
-        if not nodes:
-            raise BadRequestError(
-                f"Proxmox connection {connection_id} has no registered nodes"
+        connection = next(
+            (record for record in records if record.id == connection_id), None
+        )
+        if connection is None or not connection.enabled:
+            raise ProxmoxError(
+                f"Proxmox connection {connection_id} is disabled or missing"
             )
-        return connection_id, get_proxmox_api(connection_id), nodes
+        # Read/delete scopes may legitimately have no registered nodes yet.
+        return (
+            connection_id,
+            get_proxmox_api(connection_id),
+            _mapping_scope_nodes(records, node_records, connection_id),
+        )
 
     assert node is not None
-    key = get_connection_id_for_node(node)
-    nodes = get_nodes_for_connection(key)
-    if node not in nodes:
-        raise BadRequestError(f"Unknown Proxmox node '{node}'")
-    return key, get_proxmox_api_for_node(node), nodes
+    node_record = next((record for record in node_records if record.name == node), None)
+    if node_record is None or not node_record.enabled:
+        raise BadRequestError(f"Unknown or disabled Proxmox node '{node}'")
+    scope_id = _mapping_node_connection_id(node_record, records, strict=True)
+    if scope_id is _DISABLED_MAPPING_SCOPE:  # defensive; strict mode never returns it
+        raise ProxmoxError(f"Proxmox node '{node}' has no enabled connection")
+    scope_nodes = _mapping_scope_nodes(records, node_records, scope_id)
+    client = (
+        get_proxmox_api_for_node(node)
+        if scope_id is None
+        else get_proxmox_api(scope_id)
+    )
+    return scope_id, client, scope_nodes
+
+
+def _ensure_mapping_scope_enabled(scope_id: int | None) -> None:
+    """Recheck a write scope after the ownership scan."""
+    records = _mapping_connection_records()
+    if scope_id is None:
+        if records:
+            raise ProxmoxError("Legacy mapping scope no longer has a default connection")
+        return
+    connection = next((record for record in records if record.id == scope_id), None)
+    if connection is None or not connection.enabled:
+        raise ProxmoxError(
+            f"Proxmox connection {scope_id} is disabled or missing"
+        )
 
 
 def _validate_mapping_entries(
-    map_entries: list[str], *, connection_id: int | None, nodes: set[str]
+    map_entries: list[str],
+    *,
+    connection_id: int | None,
+    nodes: set[str],
+    records: list[Any] | None = None,
+    node_records: list[Any] | None = None,
 ) -> list[GPUDeviceMap]:
     if not map_entries:
         raise BadRequestError("GPU mapping requires at least one map entry")
+    if records is None:
+        records = _mapping_connection_records()
+    if node_records is None:
+        node_records = _mapping_node_records()
+    by_name = {record.name: record for record in node_records}
     parsed = [_parse_map_entry(str(entry)) for entry in map_entries]
     for entry in parsed:
-        if not entry.node or entry.node not in nodes:
+        record = by_name.get(entry.node)
+        if (
+            not entry.node
+            or record is None
+            or not record.enabled
+            or entry.node not in nodes
+        ):
             raise BadRequestError(
                 f"GPU map entry node '{entry.node}' is outside the selected connection"
             )
-        if get_connection_id_for_node(entry.node) != connection_id:
+        owner = _mapping_node_connection_id(record, records, strict=True)
+        if owner != connection_id:
             raise BadRequestError(
                 f"GPU map entry node '{entry.node}' belongs to another connection"
             )
@@ -910,6 +1058,7 @@ def create_gpu_mapping(
     )
     if _mapping_owners(mapping_id):
         raise ConflictError(f"GPU mapping '{mapping_id}' already exists")
+    _ensure_mapping_scope_enabled(scope_id)
     try:
         create_pci_mapping(
             proxmox,
@@ -939,6 +1088,7 @@ def delete_gpu_mapping(
         raise NotFoundError(
             f"GPU mapping '{mapping_id}' not found in the selected connection"
         )
+    _ensure_mapping_scope_enabled(scope_id)
     owner_key, proxmox, _mapping = owners[0]
     try:
         delete_pci_mapping(proxmox, mapping_id)

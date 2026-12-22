@@ -14,7 +14,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
 import app.models  # noqa: F401  (register every table for create_all)
-from app.exceptions import ConflictError
+from app.exceptions import ConflictError, ProxmoxError
 from app.infrastructure.proxmox import client as proxmox_client
 from app.infrastructure.proxmox import operations
 from app.models import (
@@ -130,6 +130,13 @@ def test_nested_operations_share_the_current_lease(session: Session) -> None:
         assert leases.current_owner() == owner
     assert leases.current_owner() is None
     leases.ensure_free(session, 150)
+
+
+def test_nested_lease_cannot_join_a_different_vmid(session: Session) -> None:
+    with leases.lease(session, 150, "snapshot", owner="owner-a", ttl_seconds=60):
+        with pytest.raises(ConflictError):
+            with leases.lease(session, 151, "snapshot"):
+                pass
 
 
 def _user_and_resource(session: Session) -> tuple[User, Resource]:
@@ -301,6 +308,45 @@ def test_operation_lease_migration_schema_and_repeatability() -> None:
             migration.downgrade()
 
 
+def test_pending_task_migration_blocks_expired_takeover() -> None:
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from app.alembic.versions import oplease01_vm_ops as base_migration
+    from app.alembic.versions import oplease02_pending_tasks as pending_migration
+    from app.repositories import resource_operation_lease as lease_repo
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as connection:
+        context = MigrationContext.configure(connection)
+        with Operations.context(context):
+            base_migration.upgrade()
+            pending_migration.upgrade()
+        assert "pending_tasks" in {
+            column["name"]
+            for column in sa.inspect(connection).get_columns(
+                "resource_operation_leases"
+            )
+        }
+        connection.execute(
+            sa.text(
+                "INSERT INTO resource_operation_leases "
+                "(vmid, operation, owner, expires_at, pending_tasks) "
+                "VALUES (150, 'old', 'old-owner', '2020-01-01 00:00:00', :pending)"
+            ),
+            {"pending": '[{"node":"pve","task_id":"","unknown":true}]'},
+        )
+
+    with Session(engine) as session:
+        # Unknown UPIDs fail closed rather than being treated as completed.
+        assert leases.acquire(session, 150, "snapshot", "new-owner", 60) is False
+        lease_repo.update_pending_tasks(
+            session, vmid=150, expected='[{"node":"pve","task_id":"","unknown":true}]', updated="[]"
+        )
+        session.commit()
+        assert leases.acquire(session, 150, "snapshot", "new-owner", 60) is True
+
+
 def test_concurrent_acquire_has_single_winner(tmp_path) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -350,6 +396,7 @@ class _FakeTaskResource:
         )
         self.config = SimpleNamespace(put=lambda **params: self.config_writes.append(params))
         self.snapshot = SimpleNamespace(post=lambda **params: self.upid)
+        self.resize = SimpleNamespace(put=lambda **params: self.upid)
 
     def get_task_status(self) -> dict:
         self.status_calls += 1
@@ -420,6 +467,66 @@ def test_control_without_timeout_waits_for_upid_inside_lease(
 
     assert resource.status_calls == 1
     assert resource.config_writes == [{"onboot": 1}]
+
+
+def test_resize_waits_for_upid_inside_lease(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = _lease_engine(tmp_path)
+    resource = _FakeTaskResource(
+        "UPID:resize",
+        [{"status": "stopped", "exitstatus": "OK"}],
+        lambda: None,
+    )
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+
+    with Session(engine) as session:
+        with leases.lease(session, 150, "spec_direct_update", ttl_seconds=60):
+            operations.resize_disk("pve", 150, "qemu", "scsi0", "+5G")
+
+    assert resource.status_calls == 1
+
+
+def test_delete_backup_empty_upid_is_fenced_inside_lease(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = _lease_engine(tmp_path)
+    volume = SimpleNamespace(put=lambda **_kwargs: None, delete=lambda: None)
+    storage = SimpleNamespace(content=lambda _volid: volume)
+    api = SimpleNamespace(
+        nodes=lambda _node: SimpleNamespace(storage=lambda _storage: storage)
+    )
+    monkeypatch.setattr(operations, "get_proxmox_api_for_node", lambda _node: api)
+
+    with Session(engine) as session:
+        with leases.lease(session, 150, "backup_delete", ttl_seconds=60):
+            with pytest.raises(ProxmoxError):
+                operations.delete_backup("pve", "local", "backup volid")
+        row = session.get(ResourceOperationLease, 150)
+        assert row is not None
+        assert row.pending_tasks != "[]"
+
+
+def test_leased_wait_has_a_bounded_default_timeout(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = _lease_engine(tmp_path)
+    resource = _FakeTaskResource("UPID:start", [], lambda: None)
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+    seen: dict[str, object] = {}
+
+    def fake_wait(_node: str, _task: str, **kwargs: object) -> dict:
+        seen.update(kwargs)
+        return {"status": "stopped", "exitstatus": "OK"}
+
+    monkeypatch.setattr(operations, "basic_blocking_task_status", fake_wait)
+    with Session(engine) as session:
+        with leases.lease(session, 150, "resource_control", ttl_seconds=60):
+            operations.control("pve", 150, "qemu", "start")
+
+    assert seen.get("timeout_seconds") is not None
 
 
 def test_delayed_upid_renews_lease_beyond_ttl(
@@ -510,19 +617,68 @@ def test_timeout_leaves_lease_fenced_until_task_completes(
                 )
         with Session(engine) as other:
             assert leases.acquire(other, 150, "snapshot", "competitor", 60) is False
+            with pytest.raises(ConflictError):
+                leases.ensure_free(other, 150)
 
         # The original task is still running.  Once PVE confirms completion,
-        # the fencing watcher releases only the original owner's lease.
+        # both read-side guards and acquire reconcile the durable fence.
         resource._statuses = [{"status": "stopped", "exitstatus": "OK"}]
         deadline = time.monotonic() + 3
         acquired = False
         while time.monotonic() < deadline and not acquired:
             with Session(engine) as other:
-                acquired = leases.acquire(
-                    other, 150, "snapshot", "competitor", 60
-                )
+                try:
+                    leases.ensure_free(other, 150)
+                except ConflictError:
+                    pass
+                else:
+                    acquired = leases.acquire(
+                        other, 150, "snapshot", "competitor", 60
+                    )
             if not acquired:
                 time.sleep(0.02)
         assert acquired is True
         with Session(engine) as other:
             leases.release(other, 150, "snapshot", "competitor")
+
+
+def test_unresolved_task_fences_survive_process_loss_and_lease_expiry(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timeout must leave a durable fence, not only a daemon-local set."""
+    engine = _lease_engine(tmp_path)
+    resource = _FakeTaskResource(
+        "UPID:start",
+        [{"status": "running"} for _ in range(1000)],
+        lambda: None,
+    )
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+
+    class _NoStartThread:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            # Simulate process loss: no watcher gets a chance to run.
+            pass
+
+    monkeypatch.setattr(leases.threading, "Thread", _NoStartThread)
+    with Session(engine) as session:
+        with pytest.raises(TimeoutError):
+            with leases.lease(session, 150, "resource_control", ttl_seconds=1):
+                operations.control(
+                    "pve", 150, "qemu", "start", wait_timeout_seconds=0.01
+                )
+
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 150)
+        assert row is not None
+        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        raw.add(row)
+        raw.commit()
+
+    with Session(engine) as other:
+        # The old UPID is still running.  Expiry and process loss must not let
+        # a competitor take over the VM.
+        assert leases.acquire(other, 150, "snapshot", "competitor", 60) is False

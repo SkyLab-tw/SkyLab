@@ -435,6 +435,14 @@ def basic_blocking_task_status(
             # callback returns a safe fraction of its TTL (or None for callers
             # that do not need renewal).
             delay = min(delay, max(0.001, renewal_interval))
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"PVE task {task_id} on {node_name} did not finish within "
+                    f"{timeout_seconds:.0f}s"
+                )
+            delay = min(delay, remaining)
         time.sleep(delay)
 
     while True:

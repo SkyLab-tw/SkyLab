@@ -34,6 +34,11 @@ class ResourceOperationLease(SQLModel, table=True):
         sa_column=Column(DateTime(timezone=True), nullable=False),
         description="Lease expiry; expired rows may be taken by another operation",
     )
+    pending_tasks: str = Field(
+        default="[]",
+        sa_column=Column(sa.Text, nullable=False),
+        description="JSON-encoded UPIDs whose PVE tasks still need a durable fence",
+    )
 
 
 __all__ = ["ResourceOperationLease"]

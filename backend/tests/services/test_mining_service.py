@@ -6,11 +6,16 @@ import logging
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine
 
 from app.exceptions import BadRequestError, ProxmoxError
-from app.models import AlertEvent, MiningIncidentStatus
+from app.infrastructure.proxmox import client as proxmox_client
+from app.infrastructure.proxmox import operations
+from app.models import AlertEvent, MiningIncident, MiningIncidentStatus
 from app.services.proxmox import gpu_assignment_service
 from app.services.security import mining_service
 
@@ -157,6 +162,78 @@ def test_respond_snapshot_timeout_still_suspends(
     )
     assert incident.snapshot_name is None
     assert pve_calls["control"] == [("pve1", 101, "qemu", "suspend")]
+    assert incident.status is MiningIncidentStatus.suspended
+
+
+def test_snapshot_timeout_with_live_upid_never_blocks_suspend(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'mining-lease.db'}",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(mining_service, "engine", engine)
+    monkeypatch.setattr(mining_service, "SNAPSHOT_WAIT_TIMEOUT_SECONDS", 0.01)
+
+    api = MagicMock()
+    resource_api = api.nodes.return_value.qemu.return_value
+    resource_api.snapshot.post.return_value = "UPID:snapshot"
+    resource_api.status.suspend.post.return_value = "UPID:suspend"
+
+    def task_status(task_id: str) -> dict:
+        if task_id == "UPID:snapshot":
+            return {"status": "running"}
+        return {"status": "stopped", "exitstatus": "OK"}
+
+    api.nodes.return_value.tasks.side_effect = lambda task_id: SimpleNamespace(
+        status=SimpleNamespace(get=lambda task_id=task_id: task_status(task_id))
+    )
+    monkeypatch.setattr(operations, "get_proxmox_api_for_node", lambda _node: api)
+    monkeypatch.setattr(proxmox_client, "get_proxmox_api_for_node", lambda _node: api)
+    monkeypatch.setattr(proxmox_client, "get_connection_id_for_node", lambda _node: 1)
+    monkeypatch.setattr(
+        proxmox_client,
+        "get_proxmox_settings",
+        lambda _connection_id: SimpleNamespace(task_check_interval=0.001),
+    )
+    monkeypatch.setattr(
+        mining_service.gpu_assignment_service,
+        "attached_mapping_ids",
+        lambda _vmid: [],
+    )
+    monkeypatch.setattr(mining_service, "_create_alert_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mining_service, "_notify_incident", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mining_service.audit_service, "log_action", lambda **kwargs: None)
+
+    # Do not let the legacy daemon watcher keep the test process alive.
+    from app.services.resource import operation_lease_service as leases
+
+    class _NoStartThread:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+    monkeypatch.setattr(leases.threading, "Thread", _NoStartThread)
+    incident = MiningIncident(
+        vmid=101,
+        user_id=uuid.uuid4(),
+        node="pve1",
+        resource_type="qemu",
+        avg_cpu=97.5,
+        window_hours=6,
+        status=MiningIncidentStatus.detected,
+        detected_at=NOW,
+    )
+    with Session(engine) as session:
+        mining_service.respond_to_incident(
+            session, incident, _resource(), _config(), now=NOW
+        )
+
+    resource_api.status.suspend.post.assert_called_once_with()
     assert incident.status is MiningIncidentStatus.suspended
 
 

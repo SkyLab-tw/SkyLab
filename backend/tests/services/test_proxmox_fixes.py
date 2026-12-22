@@ -387,11 +387,17 @@ def test_get_gpu_node_counts_ignores_malformed_mapping_id(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
+class _Mapping404(Exception):
+    status_code = 404
+
+
 def _client_with_mapping(has_mapping: bool) -> MagicMock:
     client = MagicMock()
     pci = client.cluster.mapping.pci.return_value
-    if not has_mapping:
-        pci.get.side_effect = RuntimeError("no such mapping")
+    if has_mapping:
+        pci.get.return_value = {"id": "gpu0"}
+    else:
+        pci.get.side_effect = _Mapping404("no such mapping")
     return client
 
 
@@ -399,6 +405,22 @@ def _explicit_mapping_scope(monkeypatch, c1, c2, node: str) -> None:
     key = 1 if node == "pve-a" else 2
     clients = {1: c1, 2: c2}
     nodes = {1: {"pve-a"}, 2: {"pve-b"}}
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_connection_records",
+        lambda: [
+            SimpleNamespace(id=1, enabled=True, is_default=True, name="a"),
+            SimpleNamespace(id=2, enabled=True, is_default=False, name="b"),
+        ],
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_node_records",
+        lambda: [
+            SimpleNamespace(name="pve-a", connection_id=1, enabled=True),
+            SimpleNamespace(name="pve-b", connection_id=2, enabled=True),
+        ],
+    )
     monkeypatch.setattr(gpu_service, "list_connection_keys", lambda: [1, 2])
     monkeypatch.setattr(
         gpu_service, "get_proxmox_api", lambda selected: clients[selected], raising=False

@@ -17,6 +17,7 @@ import re
 import shlex
 import time
 import uuid
+from contextlib import ExitStack
 from datetime import date
 from typing import Any
 from urllib.parse import quote
@@ -40,7 +41,11 @@ from app.models import TaskRecord, User, VMTemplate, VMTemplateStatus
 from app.repositories import resource as resource_repo
 from app.schemas.template import TemplateCloneRequest
 from app.services.network import firewall_service, ip_management_service, nic_config
-from app.services.resource import guest_ssh_login, quota_service
+from app.services.resource import (
+    guest_ssh_login,
+    operation_lease_service,
+    quota_service,
+)
 from app.services.template import password_policy, template_service
 from app.utils.hostname import to_punycode_hostname
 from app.utils.login_password import (
@@ -584,6 +589,7 @@ def run_clone_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any
     new_vmid: int | None = None
     allocated_ip: str | None = None
     created = False
+    lease_stack = ExitStack()
     try:
         # ``next_vmid`` 只讀 PVE 的 nextid，``allocate_free_vmid`` 另外跳過 DB
         # 已預留（IP 配發紀錄／資源列）的 VMID：排程在鎖內只把 VMID 寫進 DB
@@ -608,7 +614,21 @@ def run_clone_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any
                 # 先提交 IP 分配，避免克隆期間（可能數分鐘）併發任務撞 IP
                 session.commit()
 
+            # The allocation lock is still held here.  Enter the independent
+            # per-VM lease before the first clone and keep it through rollback.
+            lease_session = Session(engine)
+            lease_stack.callback(lease_session.close)
+            lease_stack.enter_context(
+                operation_lease_service.lease(
+                    lease_session,
+                    new_vmid,
+                    "template_clone",
+                    ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+                )
+            )
+
             report_progress(task_id, 10)
+            operation_lease_service.ensure_current_owner(lease_session, new_vmid)
             # 班級批次建機會指定節點與儲存區（與容量預留同一份分配）；沒指定時
             # 照舊在範本節點、沿用母機的儲存區
             clone_mode, node = clone_to_node(
@@ -806,6 +826,9 @@ def run_clone_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any
             except Exception:
                 logger.warning("Failed to clean up half-cloned VMID %d", new_vmid)
         raise
+    finally:
+        # The exception cleanup above runs before the lease is closed.
+        lease_stack.close()
 
     if login_password_enc or login_password_hash:
         _scrub_task_password(task_id)

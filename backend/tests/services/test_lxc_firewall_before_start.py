@@ -115,6 +115,21 @@ def test_execute_provision_rolls_back_whole_machine_when_start_fails(
     assert pve["rolled_back"] == [("pve1", 400, "lxc")]
 
 
+def test_execute_provision_initial_write_is_leased(
+    pve: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owners: list[object] = []
+
+    def fake_create(*_args: object, **_kwargs: object) -> str:
+        owners.append(svc.operation_lease_service.current_owner())
+        return "UPID:create"
+
+    monkeypatch.setattr(svc.proxmox_service, "create_lxc", fake_create)
+    svc.execute_provision(_ostemplate_plan(start_immediately=False))
+    assert len(owners) == 1
+    assert owners[0] is not None
+
+
 def test_execute_provision_never_starts_when_firewall_fails(
     pve: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -233,3 +248,32 @@ def test_create_lxc_rolls_back_whole_machine_when_start_fails(
     assert direct_create["released"] == [401]
     session.rollback.assert_called()
     session.commit.assert_not_called()
+
+
+def test_create_lxc_initial_write_and_cleanup_stay_leased(
+    direct_create: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owners: list[object] = []
+
+    def fake_create(*_args: object, **_kwargs: object) -> str:
+        owners.append(svc.operation_lease_service.current_owner())
+        return "UPID:create"
+
+    monkeypatch.setattr(svc.proxmox_service, "create_lxc", fake_create)
+    monkeypatch.setattr(
+        svc,
+        "_rollback_created_resource",
+        lambda *_args: owners.append(svc.operation_lease_service.current_owner()),
+    )
+    direct_create["start_error"] = ProxmoxError("start failed")
+
+    with pytest.raises(ProxmoxError):
+        svc.create_lxc(
+            session=MagicMock(),
+            lxc_data=_lxc_request(start=True),  # type: ignore[arg-type]
+            user_id=uuid.uuid4(),
+            target_node="pve1",
+        )
+
+    assert len(owners) == 2
+    assert all(owner is not None for owner in owners)

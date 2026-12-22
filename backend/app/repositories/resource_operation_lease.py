@@ -63,6 +63,7 @@ def acquire(
             operation=operation,
             owner=owner,
             expires_at=expires_at,
+            pending_tasks="[]",
         )
         .on_conflict_do_update(
             index_elements=["vmid"],
@@ -72,8 +73,12 @@ def acquire(
                 "expires_at": expires_at,
             },
             where=sa.or_(
-                col(ResourceOperationLease.expires_at) <= now,
                 sa.and_(
+                    col(ResourceOperationLease.expires_at) <= now,
+                    col(ResourceOperationLease.pending_tasks) == "[]",
+                ),
+                sa.and_(
+                    col(ResourceOperationLease.expires_at) > now,
                     col(ResourceOperationLease.operation) == operation,
                     col(ResourceOperationLease.owner) == owner,
                 ),
@@ -123,8 +128,37 @@ def release(session: Session, *, vmid: int, operation: str, owner: str) -> None:
             col(ResourceOperationLease.vmid) == vmid,
             col(ResourceOperationLease.operation) == operation,
             col(ResourceOperationLease.owner) == owner,
+            col(ResourceOperationLease.pending_tasks) == "[]",
         )
     )
 
 
-__all__ = ["acquire", "get_active_lease", "get_lease", "renew", "release"]
+def update_pending_tasks(
+    session: Session,
+    *,
+    vmid: int,
+    expected: str,
+    updated: str,
+) -> bool:
+    """Compare-and-swap the durable pending-UPID list in one short transaction."""
+    result = session.execute(
+        sa.update(ResourceOperationLease)
+        .where(
+            col(ResourceOperationLease.vmid) == vmid,
+            col(ResourceOperationLease.pending_tasks) == expected,
+        )
+        .values(pending_tasks=updated)
+    )
+    if not isinstance(result, CursorResult):
+        raise RuntimeError("Pending-task update did not return a cursor result")
+    return result.rowcount == 1
+
+
+__all__ = [
+    "acquire",
+    "get_active_lease",
+    "get_lease",
+    "renew",
+    "release",
+    "update_pending_tasks",
+]
