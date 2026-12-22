@@ -977,3 +977,279 @@ def test_replacement_lease_during_final_poll_blocks_onboot_write(
         row = raw.get(ResourceOperationLease, 150)
         assert row is not None
         assert row.owner == "competitor"
+
+
+def test_task_fence_is_registered_before_pve_submission_on_expiry(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An expired lease cannot be replaced while its UPID is unfenced."""
+    from app.repositories import resource_operation_lease as lease_repo
+
+    engine = _lease_engine(tmp_path)
+    resource = _FakeTaskResource(
+        "UPID:start",
+        [{"status": "stopped", "exitstatus": "OK"}],
+        lambda: None,
+    )
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+
+    real_update = lease_repo.update_pending_tasks
+    real_fallback = lease_repo.update_pending_tasks_for_owner
+
+    def fail_known_update(real):
+        def wrapped(*args, **kwargs):
+            # The pre-submission unknown fence must still be writable.  Once
+            # PVE returns the UPID, force both durable registration paths to
+            # fail so the test exercises the complete race rather than a guard
+            # mock alone.
+            if "UPID:start" in str(kwargs.get("updated") or ""):
+                return False
+            return real(*args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(
+        lease_repo, "update_pending_tasks", fail_known_update(real_update)
+    )
+    monkeypatch.setattr(
+        lease_repo,
+        "update_pending_tasks_for_owner",
+        fail_known_update(real_fallback),
+    )
+
+    competitor_results: list[bool] = []
+
+    def expire_and_compete() -> None:
+        with Session(engine) as raw:
+            row = raw.get(ResourceOperationLease, 150)
+            assert row is not None
+            row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            raw.add(row)
+            raw.commit()
+        with Session(engine) as other:
+            competitor_results.append(
+                leases.acquire(other, 150, "snapshot", "competitor", 60)
+            )
+
+    def post() -> str:
+        expire_and_compete()
+        return "UPID:start"
+
+    resource.status.start.post = post
+    with Session(engine) as session:
+        with pytest.raises(ConflictError):
+            with leases.lease(
+                session, 150, "resource_control", owner="old-owner", ttl_seconds=60
+            ):
+                operations.control(
+                    "pve", 150, "qemu", "start", wait_timeout_seconds=0.01
+                )
+
+    # The competitor must not be able to replace the row during the PVE call.
+    # Both known-UPID writes failed, so the pre-submission unknown fence is the
+    # only safe durable state left behind.
+    assert competitor_results == [False]
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 150)
+        assert row is not None
+        assert row.owner == "old-owner"
+        assert any(item.get("unknown") for item in json.loads(row.pending_tasks))
+    with Session(engine) as other:
+        assert leases.acquire(other, 150, "snapshot", "competitor", 60) is False
+
+
+def test_lease_loss_before_pve_submission_does_not_start_untracked_task(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the initial durable fence cannot be written, do not call PVE."""
+    from app.repositories import resource_operation_lease as lease_repo
+
+    engine = _lease_engine(tmp_path)
+    resource = _FakeTaskResource("UPID:start", [], lambda: None)
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+    post_calls: list[None] = []
+
+    def post() -> str:
+        post_calls.append(None)
+        return "UPID:start"
+
+    resource.status.start.post = post
+    monkeypatch.setattr(
+        lease_repo, "update_pending_tasks", lambda *args, **kwargs: False
+    )
+    monkeypatch.setattr(
+        lease_repo, "update_pending_tasks_for_owner", lambda *args, **kwargs: False
+    )
+
+    with Session(engine) as session:
+        with leases.lease(
+            session, 150, "resource_control", owner="old-owner", ttl_seconds=60
+        ):
+            with Session(engine) as raw:
+                row = raw.get(ResourceOperationLease, 150)
+                assert row is not None
+                row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+                raw.add(row)
+                raw.commit()
+            with pytest.raises(ConflictError):
+                operations.control("pve", 150, "qemu", "start")
+
+    # No PVE task was submitted, so the old empty row may be released.  Most
+    # importantly, no UPID existed during the interval when both writes failed.
+    assert post_calls == []
+    with Session(engine) as other:
+        assert leases.acquire(other, 150, "snapshot", "competitor", 60) is True
+
+
+def test_replacement_before_pve_submission_is_not_cleared_or_called(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A replaced row is never released or fenced by the old owner."""
+    from app.repositories import resource_operation_lease as lease_repo
+
+    engine = _lease_engine(tmp_path)
+    resource = _FakeTaskResource("UPID:start", [], lambda: None)
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+    post_calls: list[None] = []
+
+    def post() -> str:
+        post_calls.append(None)
+        return "UPID:start"
+
+    resource.status.start.post = post
+    monkeypatch.setattr(
+        lease_repo, "update_pending_tasks", lambda *args, **kwargs: False
+    )
+    monkeypatch.setattr(
+        lease_repo, "update_pending_tasks_for_owner", lambda *args, **kwargs: False
+    )
+
+    with Session(engine) as session:
+        with leases.lease(
+            session, 150, "resource_control", owner="old-owner", ttl_seconds=60
+        ):
+            with Session(engine) as raw:
+                row = raw.get(ResourceOperationLease, 150)
+                assert row is not None
+                row.operation = "snapshot"
+                row.owner = "competitor"
+                row.pending_tasks = "[]"
+                row.expires_at = datetime.now(UTC) + timedelta(seconds=60)
+                raw.add(row)
+                raw.commit()
+            with pytest.raises(ConflictError):
+                operations.control("pve", 150, "qemu", "start")
+
+    assert post_calls == []
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 150)
+        assert row is not None
+        assert row.operation == "snapshot"
+        assert row.owner == "competitor"
+        assert row.pending_tasks == "[]"
+
+
+def test_legacy_backfill_migration_handles_existing_column_and_is_repeatable() -> None:
+    """A database already at the vulnerable fix base gets the same safe backfill."""
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from app.alembic.versions import oplease01_vm_ops as base_migration
+    from app.alembic.versions import (
+        oplease03_legacy_pending_backfill as backfill_migration,
+    )
+
+    engine = create_engine("sqlite://")
+    known_pending = json.dumps(
+        [{"task_id": "UPID:done", "node": "pve", "unknown": False}]
+    )
+    with engine.begin() as connection:
+        context = MigrationContext.configure(connection)
+        with Operations.context(context):
+            base_migration.upgrade()
+            # Simulate the second-wave migration already applied by a database:
+            # the column exists, but its rows still have the default [].
+            connection.execute(
+                sa.text(
+                    "ALTER TABLE resource_operation_leases "
+                    "ADD COLUMN pending_tasks TEXT NOT NULL DEFAULT '[]'"
+                )
+            )
+            connection.execute(
+                sa.text(
+                    "INSERT INTO resource_operation_leases "
+                    "(vmid, operation, owner, expires_at) "
+                    "VALUES (150, 'old', 'old-owner', '2020-01-01 00:00:00')"
+                )
+            )
+            connection.execute(
+                sa.text(
+                    "INSERT INTO resource_operation_leases "
+                    "(vmid, operation, owner, expires_at, pending_tasks) "
+                    "VALUES (151, 'old', 'known-owner', '2020-01-01 00:00:00', :pending)"
+                ),
+                {"pending": known_pending},
+            )
+        with Operations.context(context):
+            backfill_migration.upgrade()
+
+        legacy_pending = connection.execute(
+            sa.text(
+                "SELECT pending_tasks FROM resource_operation_leases WHERE vmid = 150"
+            )
+        ).scalar_one()
+        assert any(item.get("unknown") for item in json.loads(legacy_pending))
+        assert (
+            connection.execute(
+                sa.text(
+                    "SELECT pending_tasks FROM resource_operation_leases "
+                    "WHERE vmid = 151"
+                )
+            ).scalar_one()
+            == known_pending
+        )
+
+    with Session(engine) as session:
+        assert leases.acquire(session, 150, "snapshot", "new-owner", 60) is False
+
+    with engine.begin() as connection:
+        context = MigrationContext.configure(connection)
+        # Simulate an operator clearing the legacy fence and a new lease row
+        # created after the backfill.  Repeating the migration must not re-fence
+        # either row.
+        connection.execute(
+            sa.text(
+                "UPDATE resource_operation_leases SET pending_tasks = '[]' "
+                "WHERE vmid = 150"
+            )
+        )
+        connection.execute(
+            sa.text(
+                "INSERT INTO resource_operation_leases "
+                "(vmid, operation, owner, expires_at) "
+                "VALUES (152, 'new', 'new-owner', '2030-01-01 00:00:00')"
+            )
+        )
+        with Operations.context(context):
+            backfill_migration.upgrade()
+        assert (
+            connection.execute(
+                sa.text(
+                    "SELECT pending_tasks FROM resource_operation_leases "
+                    "WHERE vmid = 150"
+                )
+            ).scalar_one()
+            == "[]"
+        )
+        assert (
+            connection.execute(
+                sa.text(
+                    "SELECT pending_tasks FROM resource_operation_leases "
+                    "WHERE vmid = 152"
+                )
+            ).scalar_one()
+            == "[]"
+        )

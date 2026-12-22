@@ -50,14 +50,16 @@ ResourceType = Literal["qemu", "lxc"]
 class TaskWaitPolicy:
     """Lease-aware task waiting supplied by the service layer.
 
-    The service records a durable fence before polling and clears it only after
-    PVE confirms the UPID stopped.  The optional legacy callback remains for
-    compatibility with external callers; the lease service does not use it.
+    The service records a durable fence before submitting the task and clears
+    it only after PVE confirms the UPID stopped.  The optional legacy callback
+    remains for compatibility with external callers; the lease service uses the
+    pre-submission callback for new task-producing operations.
     """
 
     renew: Callable[[], float | None]
     on_unresolved: Callable[[str, Callable[[], Any]], None] | None = None
     on_task_start: Callable[[str, str], None] | None = None
+    on_task_prepare: Callable[[str], Callable[[str, str], None]] | None = None
     on_task_complete: Callable[[str, str], None] | None = None
     on_task_unresolved: Callable[[str, str], None] | None = None
     timeout_seconds: float = 60.0
@@ -65,6 +67,9 @@ class TaskWaitPolicy:
 
 _task_wait_policy: ContextVar[TaskWaitPolicy | None] = ContextVar(
     "proxmox_task_wait_policy", default=None
+)
+_task_submission_register: ContextVar[Callable[[str, str], None] | None] = ContextVar(
+    "proxmox_task_submission_register", default=None
 )
 
 
@@ -75,6 +80,27 @@ def task_wait_policy(policy: TaskWaitPolicy) -> Iterator[None]:
         yield
     finally:
         _task_wait_policy.reset(token)
+
+
+@contextmanager
+def _task_submission(node: str) -> Iterator[None]:
+    """Durably fence a submission before PVE can return its UPID.
+
+    The prepare callback returns the registration callback for this exact
+    submission.  Keeping it in the context until the wait finishes links the
+    returned UPID to the pre-registered unknown fence without a second global
+    task map.
+    """
+    policy = _task_wait_policy.get()
+    if policy is None or policy.on_task_prepare is None:
+        yield
+        return
+    register = policy.on_task_prepare(node)
+    token = _task_submission_register.set(register)
+    try:
+        yield
+    finally:
+        _task_submission_register.reset(token)
 
 
 def _wait_for_task(
@@ -88,10 +114,15 @@ def _wait_for_task(
     policy = _task_wait_policy.get()
     task_id = str(task).strip() if task is not None else ""
     if policy is not None:
-        if policy.on_task_start is not None:
-            # Register before the first status request.  A timeout, outage, or
-            # process loss therefore leaves a durable fence rather than only
-            # an in-memory watcher.
+        register = _task_submission_register.get()
+        if register is not None:
+            # Replace the pre-submission unknown fence with the returned UPID.
+            register(task_id, node)
+        elif policy.on_task_start is not None:
+            # Compatibility for policies that do not pre-register a submission.
+            # Register before the first status request so a timeout, outage, or
+            # process loss leaves a durable fence rather than only an in-memory
+            # watcher.
             policy.on_task_start(task_id, node)
         if not task_id:
             raise ProxmoxError(
@@ -133,6 +164,22 @@ def _wait_for_task(
             node, task_id, timeout_seconds=timeout_seconds
         )
     return basic_blocking_task_status(node, task_id)
+
+
+def _submit_and_wait(
+    node: str,
+    submit: Callable[[], Any],
+    *,
+    timeout_seconds: float | None = None,
+    always: bool = True,
+) -> Any:
+    """Submit one PVE task with a durable pre-submission fence and bounded wait."""
+    with _task_submission(node):
+        task = submit()
+        _wait_for_task(
+            node, task, timeout_seconds=timeout_seconds, always=always
+        )
+    return task
 
 
 class ProxmoxConnectionUnavailableError(ProxmoxError):
@@ -933,25 +980,28 @@ def control(
     電源動作送出成功後會順手把 ``onboot`` 對齊（start/resume/reboot/reset → 1，
     stop/shutdown/suspend → 0），見 :func:`sync_onboot`。
     """
-    upid = getattr(_resource_api(node, vmid, resource_type).status, action).post()
-    task_id = str(upid).strip() if upid is not None else ""
-    if not task_id:
-        if wait_timeout_seconds is not None or _task_wait_policy.get() is not None:
+    policy = _task_wait_policy.get()
+    with _task_submission(node):
+        upid = getattr(_resource_api(node, vmid, resource_type).status, action).post()
+        task_id = str(upid).strip() if upid is not None else ""
+        if not task_id:
+            if wait_timeout_seconds is not None or policy is not None:
+                _wait_for_task(
+                    node,
+                    "",
+                    timeout_seconds=wait_timeout_seconds,
+                    always=True,
+                )
+            raise ProxmoxError(
+                f"PVE returned no UPID for {resource_type} {vmid} {action}"
+            )
+        if wait_timeout_seconds is not None or policy is not None:
             _wait_for_task(
                 node,
-                "",
+                task_id,
                 timeout_seconds=wait_timeout_seconds,
                 always=True,
             )
-        raise ProxmoxError(f"PVE returned no UPID for {resource_type} {vmid} {action}")
-    policy = _task_wait_policy.get()
-    if wait_timeout_seconds is not None or policy is not None:
-        _wait_for_task(
-            node,
-            task_id,
-            timeout_seconds=wait_timeout_seconds,
-            always=True,
-        )
     if policy is not None and _ONBOOT_BY_ACTION.get(action) is not None:
         # The final poll can race with a replacement lease.  Recheck and renew
         # ownership immediately before the post-task configuration write.
@@ -1058,10 +1108,13 @@ def resize_disk(
     size: str,
 ) -> str:
     """PUT /nodes/{node}/{type}/{vmid}/resize and cover its UPID."""
-    task = _resource_api(node, vmid, resource_type).resize.put(disk=disk, size=size)
-    task_id = str(task).strip() if task is not None else ""
-    _wait_for_task(node, task_id, always=True)
-    return task_id
+    task = _submit_and_wait(
+        node,
+        lambda: _resource_api(node, vmid, resource_type).resize.put(
+            disk=disk, size=size
+        ),
+    )
+    return str(task).strip() if task is not None else ""
 
 
 # ---------------------------------------------------------------------------
@@ -1105,29 +1158,33 @@ def create_snapshot(
     **params,
 ) -> str:
     _validate_snapname(params.get("snapname"))
-    task = _resource_api(node, vmid, resource_type).snapshot.post(**params)
-    _wait_for_task(
-        node, task, timeout_seconds=wait_timeout_seconds, always=True
+    return _submit_and_wait(
+        node,
+        lambda: _resource_api(node, vmid, resource_type).snapshot.post(**params),
+        timeout_seconds=wait_timeout_seconds,
     )
-    return task
 
 
 def delete_snapshot(
     node: str, vmid: int, resource_type: ResourceType, snapname: str
 ) -> str:
     _validate_snapname(snapname)
-    task = _resource_api(node, vmid, resource_type).snapshot(snapname).delete()
-    _wait_for_task(node, task, always=True)
-    return task
+    return _submit_and_wait(
+        node,
+        lambda: _resource_api(node, vmid, resource_type).snapshot(snapname).delete(),
+    )
 
 
 def rollback_snapshot(
     node: str, vmid: int, resource_type: ResourceType, snapname: str
 ) -> str:
     _validate_snapname(snapname)
-    task = _resource_api(node, vmid, resource_type).snapshot(snapname).rollback.post()
-    _wait_for_task(node, task, always=True)
-    return task
+    return _submit_and_wait(
+        node,
+        lambda: _resource_api(
+            node, vmid, resource_type
+        ).snapshot(snapname).rollback.post(),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1190,11 +1247,11 @@ def create_backup(
         "remove": 0,
         "notes-template": notes,
     }
-    task = get_proxmox_api_for_node(node).nodes(node).vzdump.post(**params)
-    _wait_for_task(
-        node, task, timeout_seconds=wait_timeout_seconds, always=True
+    return _submit_and_wait(
+        node,
+        lambda: get_proxmox_api_for_node(node).nodes(node).vzdump.post(**params),
+        timeout_seconds=wait_timeout_seconds,
     )
-    return task
 
 
 def restore_backup(
@@ -1217,23 +1274,27 @@ def restore_backup(
       沿用備份裡的設定，不帶的話非特權容器可能被還原成特權容器。
     """
     proxmox = get_proxmox_api_for_node(node)
-    try:
+
+    def submit() -> Any:
         if resource_type == "qemu":
-            task = proxmox.nodes(node).qemu.post(vmid=vmid, archive=volid, force=1)
-        else:
-            params: dict[str, Any] = {
-                "vmid": vmid,
-                "ostemplate": volid,
-                "restore": 1,
-                "force": 1,
-            }
-            if storage:
-                params["storage"] = storage
-            if unprivileged is not None:
-                params["unprivileged"] = 1 if unprivileged else 0
-            task = proxmox.nodes(node).lxc.post(**params)
-        _wait_for_task(
-            node, task, timeout_seconds=wait_timeout_seconds, always=True
+            return proxmox.nodes(node).qemu.post(
+                vmid=vmid, archive=volid, force=1
+            )
+        params: dict[str, Any] = {
+            "vmid": vmid,
+            "ostemplate": volid,
+            "restore": 1,
+            "force": 1,
+        }
+        if storage:
+            params["storage"] = storage
+        if unprivileged is not None:
+            params["unprivileged"] = 1 if unprivileged else 0
+        return proxmox.nodes(node).lxc.post(**params)
+
+    try:
+        task = _submit_and_wait(
+            node, submit, timeout_seconds=wait_timeout_seconds, always=True
         )
     finally:
         # 還原會重建機器：成功或半途失敗，快取的叢集清單都不可信
@@ -1259,16 +1320,17 @@ def delete_backup(
     except Exception:
         # 本來就沒保護、或 storage 不支援保護旗標：直接往下刪，刪不掉再報錯
         logger.debug("Could not clear protection on backup %s", volid, exc_info=True)
-    result = volume.delete()
-    task_id = result.strip() if isinstance(result, str) else ""
-    if _task_wait_policy.get() is not None or task_id:
-        # Inside a lease an empty/unknown result is fenced and rejected, never
-        # silently treated as a completed deletion.
-        _wait_for_task(
-            node, task_id, timeout_seconds=wait_timeout_seconds, always=True
-        )
-    elif result is not None:
-        raise ProxmoxError("PVE returned an unknown backup deletion task")
+    with _task_submission(node):
+        result = volume.delete()
+        task_id = result.strip() if isinstance(result, str) else ""
+        if _task_wait_policy.get() is not None or task_id:
+            # Inside a lease an empty/unknown result is fenced and rejected, never
+            # silently treated as a completed deletion.
+            _wait_for_task(
+                node, task_id, timeout_seconds=wait_timeout_seconds, always=True
+            )
+        elif result is not None:
+            raise ProxmoxError("PVE returned an unknown backup deletion task")
 
 
 # ---------------------------------------------------------------------------
@@ -1300,16 +1362,17 @@ def migrate_vm(
     if targetstorage:
         params["targetstorage"] = targetstorage
     try:
-        task = _resource_api(node, vmid, "qemu").migrate.post(**params)
-        try:
-            _wait_for_task(
-                node, task, timeout_seconds=timeout_seconds, always=True
-            )
-        except TimeoutError as exc:
-            raise ProxmoxError(
-                f"Migration of VM {vmid} from {node} to {target} (task {task}) "
-                f"did not finish: {exc}"
-            ) from exc
+        with _task_submission(node):
+            task = _resource_api(node, vmid, "qemu").migrate.post(**params)
+            try:
+                _wait_for_task(
+                    node, task, timeout_seconds=timeout_seconds, always=True
+                )
+            except TimeoutError as exc:
+                raise ProxmoxError(
+                    f"Migration of VM {vmid} from {node} to {target} (task {task}) "
+                    f"did not finish: {exc}"
+                ) from exc
     finally:
         # 搬移會改機器所在的節點：成功或半途失敗，快取的叢集清單都不可信
         invalidate_cluster_resources_cache()
@@ -1345,11 +1408,12 @@ def get_node_rrd_data(node: str, timeframe: str) -> list[dict]:
 def delete_resource(
     node: str, vmid: int, resource_type: ResourceType, **params
 ) -> str:
-    task = _resource_api(node, vmid, resource_type).delete(**params)
-    try:
-        _wait_for_task(node, task, always=True)
-    finally:
-        invalidate_cluster_resources_cache()
+    with _task_submission(node):
+        task = _resource_api(node, vmid, resource_type).delete(**params)
+        try:
+            _wait_for_task(node, task, always=True)
+        finally:
+            invalidate_cluster_resources_cache()
     return task
 
 
@@ -1453,11 +1517,12 @@ def get_current_specs(node: str, vmid: int, resource_type: ResourceType) -> dict
 def create_lxc(node: str, **config) -> str:
     """Create an LXC container and wait for the task to finish. Returns UPID."""
     proxmox = get_proxmox_api_for_node(node)
-    task = proxmox.nodes(node).lxc.create(**config)
-    try:
-        _wait_for_task(node, task, always=True)
-    finally:
-        invalidate_cluster_resources_cache()
+    with _task_submission(node):
+        task = proxmox.nodes(node).lxc.create(**config)
+        try:
+            _wait_for_task(node, task, always=True)
+        finally:
+            invalidate_cluster_resources_cache()
     return task
 
 
@@ -1469,14 +1534,17 @@ def create_lxc(node: str, **config) -> str:
 def clone_vm(node: str, template_id: int, **clone_config) -> str:
     """Clone a VM template and wait. Returns UPID."""
     proxmox = get_proxmox_api_for_node(node)
-    task = proxmox.nodes(node).qemu(template_id).clone.post(**clone_config)
-    try:
-        _wait_for_task(node, task, always=True)
-        _clear_inherited_template_marks(
-            str(clone_config.get("target") or node), int(clone_config["newid"]), "qemu"
-        )
-    finally:
-        invalidate_cluster_resources_cache()
+    with _task_submission(node):
+        task = proxmox.nodes(node).qemu(template_id).clone.post(**clone_config)
+        try:
+            _wait_for_task(node, task, always=True)
+            _clear_inherited_template_marks(
+                str(clone_config.get("target") or node),
+                int(clone_config["newid"]),
+                "qemu",
+            )
+        finally:
+            invalidate_cluster_resources_cache()
     return task
 
 
@@ -1487,16 +1555,17 @@ def clone_lxc(node: str, template_id: int, **clone_config) -> str:
     """
     proxmox = get_proxmox_api_for_node(node)
     with clone_source_lock(template_id):
-        task = proxmox.nodes(node).lxc(template_id).clone.post(**clone_config)
-        try:
-            _wait_for_task(node, task, always=True)
-            _clear_inherited_template_marks(
-                str(clone_config.get("target") or node),
-                int(clone_config["newid"]),
-                "lxc",
-            )
-        finally:
-            invalidate_cluster_resources_cache()
+        with _task_submission(node):
+            task = proxmox.nodes(node).lxc(template_id).clone.post(**clone_config)
+            try:
+                _wait_for_task(node, task, always=True)
+                _clear_inherited_template_marks(
+                    str(clone_config.get("target") or node),
+                    int(clone_config["newid"]),
+                    "lxc",
+                )
+            finally:
+                invalidate_cluster_resources_cache()
     return task
 
 

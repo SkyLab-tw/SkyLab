@@ -104,6 +104,12 @@ def _encode_pending(items: list[dict]) -> str:
 
 
 def _pending_key(item: dict) -> tuple[str, str, bool]:
+    # A pre-submission unknown fence and its returned UPID share a fence_id.
+    # The id, rather than the mutable task_id/unknown representation, is what
+    # lets the registration CAS replace that exact placeholder.
+    fence_id = str(item.get("fence_id") or "")
+    if fence_id:
+        return (fence_id, str(item.get("node") or ""), False)
     return (
         str(item.get("task_id") or ""),
         str(item.get("node") or ""),
@@ -234,12 +240,16 @@ def _fail_closed_pending_for_vmid(
             expected = str(raw_expected)
             task_id = str(entry.get("task_id") or "")
             node = str(entry.get("node") or "")
-            # Replace either the known or unknown representation of this UPID;
-            # never leave two fences for the same task after a retry.
+            # Replace either the known or unknown representation of this UPID.
+            # New entries carry a fence_id shared by the pre-submission
+            # placeholder and its returned UPID; legacy entries are matched by
+            # their task/node pair.  Never leave two fences for one submission.
+            entry_key = _pending_key(entry)
             items = [
                 item
                 for item in items
-                if (
+                if _pending_key(item) != entry_key
+                and (
                     str(item.get("task_id") or ""),
                     str(item.get("node") or ""),
                 )
@@ -597,6 +607,7 @@ def lease(
     vmid_token = _current_lease_vmid.set(vmid)
     unresolved: set[str] = set()
     failed_registrations: dict[str, dict] = {}
+    task_submissions: dict[tuple[str, str], str] = {}
     unresolved_lock = threading.Lock()
 
     def has_unresolved() -> bool:
@@ -608,15 +619,32 @@ def lease(
         lambda: _lease_session(session)
     )
 
-    def mark_task(task_id: str, node: str) -> None:
-        """Persist a fence as soon as PVE returns an asynchronous task."""
-        unknown = not bool(task_id)
-        fence_id = task_id or f"unknown:{uuid.uuid4()}"
+    def registration_succeeded(fence_id: str, entry: dict) -> None:
+        """Move the local marker from a placeholder to its final fence."""
+        task_id = str(entry.get("task_id") or "")
+        node = str(entry.get("node") or "")
         with unresolved_lock:
-            # Keep the local fence even if the durable write fails.  The
-            # context manager must not release the row on this error path.
+            unresolved.discard(fence_id)
+            unresolved.add(task_id or f"unknown:{fence_id}")
+            failed_registrations.pop(fence_id, None)
+            if task_id:
+                task_submissions[(task_id, node)] = fence_id
+
+    def register_task(
+        task_id: str, node: str, fence_id: str | None = None
+    ) -> None:
+        """Register a returned UPID, replacing its pre-submission placeholder."""
+        fence_id = fence_id or uuid.uuid4().hex
+        unknown = not bool(task_id)
+        if task_id:
+            with unresolved_lock:
+                task_submissions[(task_id, node)] = fence_id
+        with unresolved_lock:
+            # Once PVE has been called, the local marker must survive even if
+            # every durable write fails; the context must not release the row.
             unresolved.add(fence_id)
         entry = {
+            "fence_id": fence_id,
             "task_id": task_id,
             "node": node,
             "unknown": unknown,
@@ -638,6 +666,7 @@ def lease(
             registered = False
             registration_error = exc
         if registered:
+            registration_succeeded(fence_id, entry)
             return
 
         # A false CAS or an exception must not leave pending_tasks="[]" after
@@ -659,21 +688,89 @@ def lease(
             )
             fenced = False
         if fenced:
-            with unresolved_lock:
-                failed_registrations.pop(fence_id, None)
+            registration_succeeded(fence_id, entry)
         raise _busy() from registration_error
+
+    def prepare_task(node: str) -> Callable[[str, str], None]:
+        """Write an unknown fence before PVE is allowed to create a task.
+
+        A durable unknown fence must succeed through either the ordinary CAS or
+        the owner-scoped fallback before the PVE call is allowed through.  If
+        both fail, the operation aborts before submitting PVE.  Thus a
+        lost/replaced lease cannot expose an unfenced UPID.
+        """
+        fence_id = uuid.uuid4().hex
+        entry = {
+            "fence_id": fence_id,
+            "task_id": "",
+            "node": node,
+            "unknown": True,
+            "active_wait": False,
+            "owner": owner,
+            "operation": operation,
+            "context_active": True,
+        }
+        registration_error: Exception | None = None
+        try:
+            registered = _update_pending_for_vmid(
+                session,
+                vmid,
+                add=entry,
+                owner=owner,
+                operation=operation,
+            )
+        except Exception as exc:
+            registered = False
+            registration_error = exc
+        if registered:
+            with unresolved_lock:
+                unresolved.add(fence_id)
+            return lambda task_id, node: register_task(task_id, node, fence_id)
+
+        try:
+            fenced = _fail_closed_pending_for_vmid(
+                session,
+                vmid,
+                owner=owner,
+                operation=operation,
+                entry=entry,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to pre-register PVE task fence for vmid=%s", vmid
+            )
+            fenced = False
+        if fenced:
+            # The fallback durable unknown fence is sufficient to fence the
+            # upcoming PVE call.  Keep the local marker until its UPID arrives.
+            with unresolved_lock:
+                unresolved.add(fence_id)
+            return lambda task_id, node: register_task(task_id, node, fence_id)
+        # Neither durable path succeeded, so no PVE call may be made.  If the
+        # old row is still empty, context cleanup can release it safely; if it
+        # was replaced, owner-scoped release cannot touch the replacement.
+        raise _busy() from registration_error
+
+    def mark_task(task_id: str, node: str) -> None:
+        """Compatibility callback for policies without pre-submission fencing."""
+        register_task(task_id, node)
 
     def mark_unresolved(task_id: str, node: str) -> None:
         """Mark a timed-out wait as reconcilable without dropping its fence."""
+        with unresolved_lock:
+            fence_id = task_submissions.get((task_id, node))
+        entry = {
+            "task_id": task_id,
+            "node": node,
+            "unknown": False,
+            "active_wait": False,
+        }
+        if fence_id:
+            entry["fence_id"] = fence_id
         if not _update_pending_for_vmid(
             session,
             vmid,
-            add={
-                "task_id": task_id,
-                "node": node,
-                "unknown": False,
-                "active_wait": False,
-            },
+            add=entry,
             owner=owner,
             operation=operation,
         ):
@@ -681,16 +778,26 @@ def lease(
 
     def complete_task(task_id: str, node: str) -> None:
         """Clear a fence only after PVE confirms that the UPID stopped."""
+        with unresolved_lock:
+            fence_id = task_submissions.get((task_id, node))
+        remove = {(task_id, node, False)}
+        if fence_id:
+            # New entries use the submission id as their key; old entries use
+            # the task id.  Including both keeps rolling upgrades safe.
+            remove.add((fence_id, node, False))
         if not _update_pending_for_vmid(
             session,
             vmid,
-            remove={(task_id, node, False)},
+            remove=remove,
             owner=owner,
             operation=operation,
         ):
             raise _busy()
         with unresolved_lock:
             unresolved.discard(task_id)
+            if fence_id:
+                unresolved.discard(fence_id)
+            task_submissions.pop((task_id, node), None)
 
     # Import lazily to keep the lease repository independent of Proxmox client
     # initialization.  The callback uses short independent transactions just
@@ -712,6 +819,7 @@ def lease(
     policy = proxmox_operations.TaskWaitPolicy(
         renew=renew_during_poll,
         on_task_start=mark_task,
+        on_task_prepare=prepare_task,
         on_task_complete=complete_task,
         on_task_unresolved=mark_unresolved,
         timeout_seconds=min(float(ttl_seconds), 300.0),
