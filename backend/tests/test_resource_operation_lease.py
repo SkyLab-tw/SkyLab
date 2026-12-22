@@ -1253,3 +1253,155 @@ def test_legacy_backfill_migration_handles_existing_column_and_is_repeatable() -
             ).scalar_one()
             == "[]"
         )
+
+
+def test_fallback_registration_preserves_other_unknown_fence_ids(
+    tmp_path,
+) -> None:
+    """A fallback for one submission must not erase another submission."""
+    engine = _lease_engine(tmp_path)
+    with Session(engine) as session:
+        assert leases.acquire(
+            session, 150, "resource_control", "owner", 60
+        )
+        first = {
+            "fence_id": "first-fence",
+            "task_id": "",
+            "node": "pve",
+            "unknown": True,
+            "active_wait": False,
+            "owner": "owner",
+            "operation": "resource_control",
+            "context_active": True,
+        }
+        second = {
+            **first,
+            "fence_id": "second-fence",
+        }
+        with Session(engine) as raw:
+            row = raw.get(ResourceOperationLease, 150)
+            assert row is not None
+            row.pending_tasks = json.dumps([first])
+            raw.add(row)
+            raw.commit()
+
+        assert leases._fail_closed_pending_for_vmid(
+            session,
+            150,
+            owner="owner",
+            operation="resource_control",
+            entry=second,
+        )
+
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 150)
+        assert row is not None
+        pending = json.loads(row.pending_tasks)
+        assert {item.get("fence_id") for item in pending} == {
+            "first-fence",
+            "second-fence",
+        }
+        assert all(item.get("unknown") for item in pending)
+
+
+def test_legacy_backfill_downgrade_reupgrade_backfills_vulnerable_rows() -> None:
+    """A downgrade reopens the vulnerable window without re-fencing safe rows."""
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from app.alembic.versions import oplease01_vm_ops as base_migration
+    from app.alembic.versions import (
+        oplease03_legacy_pending_backfill as backfill_migration,
+    )
+
+    engine = create_engine("sqlite://")
+    known_pending = json.dumps(
+        [{"task_id": "UPID:done", "node": "pve", "unknown": False}]
+    )
+    with engine.begin() as connection:
+        context = MigrationContext.configure(connection)
+        with Operations.context(context):
+            base_migration.upgrade()
+            connection.execute(
+                sa.text(
+                    "ALTER TABLE resource_operation_leases "
+                    "ADD COLUMN pending_tasks TEXT NOT NULL DEFAULT '[]'"
+                )
+            )
+            connection.execute(
+                sa.text(
+                    "INSERT INTO resource_operation_leases "
+                    "(vmid, operation, owner, expires_at) "
+                    "VALUES (150, 'old', 'old-owner', '2020-01-01 00:00:00')"
+                )
+            )
+            connection.execute(
+                sa.text(
+                    "INSERT INTO resource_operation_leases "
+                    "(vmid, operation, owner, expires_at, pending_tasks) "
+                    "VALUES (151, 'old', 'known-owner', '2020-01-01 00:00:00', :pending)"
+                ),
+                {"pending": known_pending},
+            )
+        with Operations.context(context):
+            backfill_migration.upgrade()
+
+        # These rows were safe when the database was at oplease03: one was
+        # reconciled and one was created by the fixed release.
+        connection.execute(
+            sa.text(
+                "UPDATE resource_operation_leases SET pending_tasks = '[]' "
+                "WHERE vmid = 150"
+            )
+        )
+        connection.execute(
+            sa.text(
+                "INSERT INTO resource_operation_leases "
+                "(vmid, operation, owner, expires_at) "
+                "VALUES (152, 'new', 'new-owner', '2030-01-01 00:00:00')"
+            )
+        )
+
+        # This is the oplease03 step of a supported downgrade to oplease02.
+        with Operations.context(context):
+            backfill_migration.downgrade()
+
+        # The older release can create a new [] row and can clear an existing
+        # fence while the database is at oplease02.
+        connection.execute(
+            sa.text(
+                "INSERT INTO resource_operation_leases "
+                "(vmid, operation, owner, expires_at) "
+                "VALUES (153, 'vulnerable', 'old-owner', '2020-01-01 00:00:00')"
+            )
+        )
+        connection.execute(
+            sa.text(
+                "UPDATE resource_operation_leases SET pending_tasks = '[]' "
+                "WHERE vmid = 151"
+            )
+        )
+        with Operations.context(context):
+            backfill_migration.upgrade()
+
+        pending_by_vmid = {
+            row[0]: row[1]
+            for row in connection.execute(
+                sa.text(
+                    "SELECT vmid, pending_tasks FROM resource_operation_leases"
+                )
+            )
+        }
+        assert any(
+            item.get("unknown") for item in json.loads(pending_by_vmid[153])
+        )
+        assert any(
+            item.get("unknown") for item in json.loads(pending_by_vmid[151])
+        )
+        # Rows already idle/reconciled at the downgrade boundary are not
+        # rewritten merely because the migration runs again.
+        assert pending_by_vmid[150] == "[]"
+        assert pending_by_vmid[152] == "[]"
+
+    with Session(engine) as session:
+        assert leases.acquire(session, 153, "snapshot", "new-owner", 60) is False

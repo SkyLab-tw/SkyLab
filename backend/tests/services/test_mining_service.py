@@ -831,3 +831,126 @@ def test_scan_advances_cursor_on_no_hit(
     assert flagged is False
     assert resource.mining_checked_at == NOW
     assert pve_calls["control"] == []
+
+
+def test_mining_suspend_fence_cannot_erase_snapshot_fence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """The emergency continuation must not make an unresolved snapshot takeable."""
+    import json
+    from datetime import timedelta
+
+    from app.models import ResourceOperationLease
+    from app.repositories import resource_operation_lease as lease_repo
+    from app.services.resource import operation_lease_service as leases
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'mining-fence.db'}",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(mining_service, "engine", engine)
+    monkeypatch.setattr(mining_service, "SNAPSHOT_WAIT_TIMEOUT_SECONDS", 0.01)
+
+    api = MagicMock()
+    resource_api = api.nodes.return_value.qemu.return_value
+    resource_api.snapshot.post.return_value = "UPID:snapshot"
+    resource_api.status.suspend.post.return_value = "UPID:suspend"
+
+    def task_status(task_id: str) -> dict:
+        if task_id == "UPID:snapshot":
+            return {"status": "running"}
+        return {"status": "stopped", "exitstatus": "OK"}
+
+    api.nodes.return_value.tasks.side_effect = lambda task_id: SimpleNamespace(
+        status=SimpleNamespace(get=lambda task_id=task_id: task_status(task_id))
+    )
+    monkeypatch.setattr(operations, "get_proxmox_api_for_node", lambda _node: api)
+    monkeypatch.setattr(proxmox_client, "get_proxmox_api_for_node", lambda _node: api)
+    monkeypatch.setattr(proxmox_client, "get_connection_id_for_node", lambda _node: 1)
+    monkeypatch.setattr(
+        proxmox_client,
+        "get_proxmox_settings",
+        lambda _connection_id: SimpleNamespace(task_check_interval=0.001),
+    )
+    monkeypatch.setattr(
+        mining_service.gpu_assignment_service,
+        "attached_mapping_ids",
+        lambda _vmid: [],
+    )
+    monkeypatch.setattr(mining_service, "_create_alert_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mining_service, "_notify_incident", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mining_service.audit_service, "log_action", lambda **kwargs: None)
+
+    real_update = lease_repo.update_pending_tasks
+    real_fallback = lease_repo.update_pending_tasks_for_owner
+
+    def unknown_count(value: str) -> int:
+        try:
+            items = json.loads(value)
+        except (TypeError, ValueError):
+            return 0
+        return sum(bool(item.get("unknown")) for item in items)
+
+    def fail_snapshot_and_new_unknown_update(*args, **kwargs):
+        updated = str(kwargs.get("updated") or "")
+        expected = str(kwargs.get("expected") or "")
+        if "UPID:snapshot" in updated:
+            return False
+        # Let the first pre-submission placeholder through.  For the later
+        # suspend placeholder, force the owner-scoped fallback while leaving
+        # known-UPID registration and completion writes available.
+        if expected != "[]" and unknown_count(updated) > unknown_count(expected):
+            return False
+        return real_update(*args, **kwargs)
+
+    def fail_snapshot_fallback(*args, **kwargs):
+        if "UPID:snapshot" in str(kwargs.get("updated") or ""):
+            return False
+        return real_fallback(*args, **kwargs)
+
+    monkeypatch.setattr(
+        lease_repo, "update_pending_tasks", fail_snapshot_and_new_unknown_update
+    )
+    monkeypatch.setattr(
+        lease_repo, "update_pending_tasks_for_owner", fail_snapshot_fallback
+    )
+
+    class _NoStartThread:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+    monkeypatch.setattr(leases.threading, "Thread", _NoStartThread)
+    incident = MiningIncident(
+        vmid=101,
+        user_id=uuid.uuid4(),
+        node="pve1",
+        resource_type="qemu",
+        avg_cpu=97.5,
+        window_hours=6,
+        status=MiningIncidentStatus.detected,
+        detected_at=NOW,
+    )
+    with Session(engine) as session:
+        mining_service.respond_to_incident(
+            session, incident, _resource(), _config(), now=NOW
+        )
+
+    resource_api.status.suspend.post.assert_called_once_with()
+    assert incident.status is MiningIncidentStatus.suspended
+
+    # The snapshot registration failed durably, then the emergency suspend
+    # used allow_unresolved=True.  Its placeholder/completion must not erase
+    # the snapshot's unresolved fence or make the VM takeover-eligible.
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 101)
+        assert row is not None
+        row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        raw.add(row)
+        raw.commit()
+    with Session(engine) as other:
+        assert leases.acquire(other, 101, "snapshot", "competitor", 60) is False

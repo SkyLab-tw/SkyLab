@@ -240,21 +240,15 @@ def _fail_closed_pending_for_vmid(
             expected = str(raw_expected)
             task_id = str(entry.get("task_id") or "")
             node = str(entry.get("node") or "")
-            # Replace either the known or unknown representation of this UPID.
             # New entries carry a fence_id shared by the pre-submission
-            # placeholder and its returned UPID; legacy entries are matched by
-            # their task/node pair.  Never leave two fences for one submission.
-            entry_key = _pending_key(entry)
-            items = [
-                item
-                for item in items
-                if _pending_key(item) != entry_key
-                and (
-                    str(item.get("task_id") or ""),
-                    str(item.get("node") or ""),
-                )
-                != (task_id, node)
-            ]
+            # placeholder and its returned UPID.  Remove only that exact
+            # identity; a task/node pair is not unique, especially for unknown
+            # placeholders whose task_id is empty.  For a known legacy UPID,
+            # also remove its old task/node representation for rolling upgrades.
+            remove = {_pending_key(entry)}
+            if task_id and not entry.get("unknown"):
+                remove.add((task_id, node, False))
+            items = [item for item in items if _pending_key(item) not in remove]
             items.append({**entry, "active_wait": False})
             updated = _encode_pending(items)
             if not isinstance(lease_session, Session):
