@@ -944,13 +944,18 @@ def control(
                 always=True,
             )
         raise ProxmoxError(f"PVE returned no UPID for {resource_type} {vmid} {action}")
-    if wait_timeout_seconds is not None or _task_wait_policy.get() is not None:
+    policy = _task_wait_policy.get()
+    if wait_timeout_seconds is not None or policy is not None:
         _wait_for_task(
             node,
             task_id,
             timeout_seconds=wait_timeout_seconds,
             always=True,
         )
+    if policy is not None and _ONBOOT_BY_ACTION.get(action) is not None:
+        # The final poll can race with a replacement lease.  Recheck and renew
+        # ownership immediately before the post-task configuration write.
+        policy.renew()
     sync_onboot(node, vmid, resource_type, action)
 
 

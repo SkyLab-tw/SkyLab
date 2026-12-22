@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.exceptions import ProxmoxError
+from app.exceptions import ConflictError, ProxmoxError
 from app.schemas import LXCCreateRequest
 from app.services.proxmox import provisioning_service as svc
 from app.services.template import clone_service
@@ -1038,3 +1038,16 @@ def test_template_ostype_reads_config(pm: MagicMock) -> None:
 def test_is_windows_template_lookup_failure(pm: MagicMock) -> None:
     pm.find_vm_template.side_effect = RuntimeError("missing")
     assert svc.is_windows_template(9000) is False
+
+
+def test_execute_provision_rejects_inherited_lease_for_another_vmid(
+    stack: SimpleNamespace,
+) -> None:
+    # An outer coordinator lease for one VM must never authorize writes for a
+    # different VMID in the Proxmox-only provisioning helper.
+    with svc.operation_lease_service.lease(
+        _FakeSession(), 801, "snapshot", owner="outer-owner", ttl_seconds=60
+    ):
+        with pytest.raises(ConflictError):
+            svc.execute_provision(_lxc_plan())
+    stack.pm.create_lxc.assert_not_called()

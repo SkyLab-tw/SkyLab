@@ -133,25 +133,81 @@ def release(session: Session, *, vmid: int, operation: str, owner: str) -> None:
     )
 
 
+def _update_pending_tasks(
+    session: Session,
+    *,
+    vmid: int,
+    expected: str,
+    updated: str,
+    operation: str | None = None,
+    owner: str | None = None,
+) -> bool:
+    conditions = [
+        col(ResourceOperationLease.vmid) == vmid,
+        col(ResourceOperationLease.pending_tasks) == expected,
+    ]
+    if operation is not None:
+        conditions.append(col(ResourceOperationLease.operation) == operation)
+    if owner is not None:
+        conditions.append(col(ResourceOperationLease.owner) == owner)
+    result = session.execute(
+        sa.update(ResourceOperationLease)
+        .where(*conditions)
+        .values(pending_tasks=updated)
+    )
+    if not isinstance(result, CursorResult):
+        raise RuntimeError("Pending-task update did not return a cursor result")
+    return result.rowcount == 1
+
+
 def update_pending_tasks(
     session: Session,
     *,
     vmid: int,
     expected: str,
     updated: str,
+    operation: str | None = None,
+    owner: str | None = None,
 ) -> bool:
-    """Compare-and-swap the durable pending-UPID list in one short transaction."""
-    result = session.execute(
-        sa.update(ResourceOperationLease)
-        .where(
-            col(ResourceOperationLease.vmid) == vmid,
-            col(ResourceOperationLease.pending_tasks) == expected,
-        )
-        .values(pending_tasks=updated)
+    """Compare-and-swap pending tasks, optionally scoped to one owner.
+
+    The owner and operation predicates are essential when a task callback is
+    finishing after another process may have replaced the lease row.
+    """
+    return _update_pending_tasks(
+        session,
+        vmid=vmid,
+        expected=expected,
+        updated=updated,
+        operation=operation,
+        owner=owner,
     )
-    if not isinstance(result, CursorResult):
-        raise RuntimeError("Pending-task update did not return a cursor result")
-    return result.rowcount == 1
+
+
+def update_pending_tasks_for_owner(
+    session: Session,
+    *,
+    vmid: int,
+    expected: str,
+    updated: str,
+    operation: str,
+    owner: str,
+) -> bool:
+    """Owner-scoped fallback used when the ordinary CAS path fails.
+
+    This is deliberately a separate repository operation: a failed or replaced
+    CAS must not be converted into an empty, takeable lease.  The fallback can
+    persist the known UPID (or an unknown marker for an empty UPID) without
+    touching a replacement owner's row.
+    """
+    return _update_pending_tasks(
+        session,
+        vmid=vmid,
+        expected=expected,
+        updated=updated,
+        operation=operation,
+        owner=owner,
+    )
 
 
 __all__ = [
@@ -161,4 +217,5 @@ __all__ = [
     "renew",
     "release",
     "update_pending_tasks",
+    "update_pending_tasks_for_owner",
 ]

@@ -610,8 +610,9 @@ def _mapping_scope_nodes(
 ) -> set[str]:
     result: set[str] = set()
     for node in nodes:
-        if not node.enabled:
-            continue
+        # Disabled nodes still have existing VMs and GPU usage.  They are not
+        # valid creation targets (validated separately), but must not disappear
+        # from a read-side usage scope.
         owner = _mapping_node_connection_id(node, records, strict=False)
         if owner == scope_id:
             result.add(node.name)
@@ -619,18 +620,22 @@ def _mapping_scope_nodes(
 
 
 def _all_mapping_clients() -> list[tuple[int | None, Any]]:
-    """Return clients for every enabled connection, or fail closed."""
+    """Return clients for every registered connection, or fail closed.
+
+    Disabled connections are still owners of existing PCI mappings.  They must
+    be probed too: skipping one could hide a duplicate and allow a write on an
+    enabled scope.  An unreachable registered connection is an error, not an
+    instruction to continue with a partial ownership list.
+    """
     records = _mapping_connection_records()
     if records:
+        if not any(record.enabled for record in records):
+            raise ProxmoxError("No enabled Proxmox connections to inspect")
         keys: list[int] = []
         for record in records:
-            if not record.enabled:
-                continue
             if record.id is None:
-                raise ProxmoxError("An enabled Proxmox connection has no ID")
+                raise ProxmoxError("A registered Proxmox connection has no ID")
             keys.append(record.id)
-        if not keys:
-            raise ProxmoxError("No enabled Proxmox connections to inspect")
     else:
         # Pre-connection-table legacy installation: the default client is the
         # only possible owner, and legacy nodes have connection_id NULL.
@@ -1013,7 +1018,7 @@ def get_gpu_mapping(
     """Get a mapping only within an explicit, fully checked connection scope."""
     if not is_valid_mapping_id(mapping_id):
         raise NotFoundError(f"GPU mapping '{mapping_id}' not found")
-    scope_id, _scoped_client, scope_nodes = _resolve_mapping_scope(
+    scope_id, _scoped_client, _scope_nodes = _resolve_mapping_scope(
         node=node, connection_id=connection_id
     )
     owners = _mapping_owners(mapping_id)
@@ -1028,8 +1033,11 @@ def get_gpu_mapping(
     used_by = _build_usage_map().get(mapping_id, [])
     if node is not None:
         used_by = [item for item in used_by if item.node == node]
-    else:
-        used_by = [item for item in used_by if item.node in scope_nodes]
+    # A connection-wide mapping has one owner after the complete ownership
+    # scan.  Do not discard usage merely because node inventory is incomplete
+    # or a node is disabled: counting it is conservative, while dropping it
+    # would inflate available capacity.  Stale cross-connection references can
+    # only make this view more conservative; a real duplicate is rejected above.
     return _build_mapping_detail(
         mapping_id=mapping_id,
         description=mapping.get("description", ""),

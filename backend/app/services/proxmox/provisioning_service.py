@@ -1435,21 +1435,21 @@ def execute_provision(plan: dict) -> tuple[int, str]:
 
     lease_stack = ExitStack()
     try:
-        if operation_lease_service.current_owner() is None:
-            # Direct/background callers get the same guard as the coordinator;
-            # an existing outer lease is reused instead of nested independently.
-            from app.core.db import engine
+        # Always join the per-VM lease context.  A nested context rejects a
+        # different VMID instead of inheriting another machine's owner; for a
+        # matching coordinator lease it also rechecks and renews ownership.
+        from app.core.db import engine
 
-            lease_session = Session(engine)
-            lease_stack.callback(lease_session.close)
-            lease_stack.enter_context(
-                operation_lease_service.lease(
-                    lease_session,
-                    new_vmid,
-                    "provision",
-                    ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
-                )
+        lease_session = Session(engine)
+        lease_stack.callback(lease_session.close)
+        lease_stack.enter_context(
+            operation_lease_service.lease(
+                lease_session,
+                new_vmid,
+                "provision",
+                ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
             )
+        )
         if resource_type == "lxc":
             if not allocated_ip or not net_cfg or not net_cfg.get("bridge_name"):
                 raise ProxmoxError(

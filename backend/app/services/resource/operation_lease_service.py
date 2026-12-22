@@ -87,7 +87,7 @@ def _busy() -> ConflictError:
 def _decode_pending(value: object) -> list[dict]:
     """Decode the durable fence list; malformed state always fails closed."""
     if value is None or value == "":
-        return []
+        raise ConflictError("Invalid pending PVE task fence")
     try:
         parsed = json.loads(str(value))
     except (TypeError, ValueError) as exc:
@@ -118,14 +118,23 @@ def _change_pending_tasks(
     add: dict | None = None,
     remove: set[tuple[str, str, bool]] | None = None,
     deactivate_owner: str | None = None,
+    owner: str | None = None,
+    operation: str | None = None,
 ) -> bool:
     """Compare-and-swap pending tasks without holding a transaction during PVE I/O."""
     for _attempt in range(4):
         lease = lease_repo.get_lease(lease_session, vmid)
         if lease is None:
             return False
-        expected = str(getattr(lease, "pending_tasks", "[]") or "[]")
-        items = _decode_pending(expected)
+        # Checking only in Python is not sufficient for a no-op removal: the
+        # repository predicate below also verifies ownership atomically.
+        if owner is not None and lease.owner != owner:
+            return False
+        if operation is not None and lease.operation != operation:
+            return False
+        raw_expected = getattr(lease, "pending_tasks", "[]")
+        items = _decode_pending(raw_expected)
+        expected = str(raw_expected)
         if add is not None:
             key = _pending_key(add)
             for index, item in enumerate(items):
@@ -143,16 +152,24 @@ def _change_pending_tasks(
                 if item.get("owner") == deactivate_owner:
                     item["context_active"] = False
         updated = _encode_pending(items)
-        if updated == expected:
+        owner_scoped = owner is not None or operation is not None
+        if updated == expected and not owner_scoped:
             return True
         if not isinstance(lease_session, Session):
             # The repository fixture for session-like test doubles keeps the
             # same model object in memory; production always uses a real Session.
             lease.pending_tasks = updated
             return True
-        if lease_repo.update_pending_tasks(
-            lease_session, vmid=vmid, expected=expected, updated=updated
-        ):
+        update_args = {
+            "vmid": vmid,
+            "expected": expected,
+            "updated": updated,
+        }
+        if operation is not None:
+            update_args["operation"] = operation
+        if owner is not None:
+            update_args["owner"] = owner
+        if lease_repo.update_pending_tasks(lease_session, **update_args):
             lease_session.commit()
             return True
         lease_session.rollback()
@@ -166,6 +183,8 @@ def _update_pending_for_vmid(
     add: dict | None = None,
     remove: set[tuple[str, str, bool]] | None = None,
     deactivate_owner: str | None = None,
+    owner: str | None = None,
+    operation: str | None = None,
 ) -> bool:
     lease_session, close = _lease_session(session)
     try:
@@ -175,7 +194,74 @@ def _update_pending_for_vmid(
             add=add,
             remove=remove,
             deactivate_owner=deactivate_owner,
+            owner=owner,
+            operation=operation,
         )
+    except Exception:
+        lease_session.rollback()
+        raise
+    finally:
+        if close:
+            lease_session.close()
+
+
+def _fail_closed_pending_for_vmid(
+    session: Session,
+    vmid: int,
+    *,
+    owner: str,
+    operation: str,
+    entry: dict,
+) -> bool:
+    """Persist a task fence after the ordinary registration CAS failed.
+
+    The fallback is owner/operation scoped and uses the repository's separate
+    owner-scoped operation.  It never writes a replacement owner's row.  A
+    known UPID remains reconcilable; an empty UPID remains an unknown fence.
+    """
+    lease_session, close = _lease_session(session)
+    try:
+        for _attempt in range(4):
+            lease = lease_repo.get_lease(lease_session, vmid)
+            if (
+                lease is None
+                or lease.owner != owner
+                or lease.operation != operation
+            ):
+                return False
+            raw_expected = getattr(lease, "pending_tasks", "[]")
+            items = _decode_pending(raw_expected)
+            expected = str(raw_expected)
+            task_id = str(entry.get("task_id") or "")
+            node = str(entry.get("node") or "")
+            # Replace either the known or unknown representation of this UPID;
+            # never leave two fences for the same task after a retry.
+            items = [
+                item
+                for item in items
+                if (
+                    str(item.get("task_id") or ""),
+                    str(item.get("node") or ""),
+                )
+                != (task_id, node)
+            ]
+            items.append({**entry, "active_wait": False})
+            updated = _encode_pending(items)
+            if not isinstance(lease_session, Session):
+                lease.pending_tasks = updated
+                return True
+            if lease_repo.update_pending_tasks_for_owner(
+                lease_session,
+                vmid=vmid,
+                expected=expected,
+                updated=updated,
+                operation=operation,
+                owner=owner,
+            ):
+                lease_session.commit()
+                return True
+            lease_session.rollback()
+        return False
     except Exception:
         lease_session.rollback()
         raise
@@ -197,12 +283,31 @@ def _reconcile_pending_tasks(
 ) -> tuple[bool, bool]:
     """Return ``(no_pending, release_old_lease)`` after bounded reconciliation."""
     lease = lease_repo.get_lease(lease_session, vmid)
-    if lease is None:
+    if lease is None or not pending:
         return False, False
-    expires_at = lease.expires_at
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=UTC)
-    expired = expires_at <= datetime.now(UTC)
+    current_pending = _decode_pending(getattr(lease, "pending_tasks", "[]"))
+    if current_pending != pending:
+        # The caller's snapshot is stale.  Never reconcile or release a row
+        # whose pending state changed while PVE I/O was being prepared.
+        return False, False
+    expected_owner = next(
+        (item.get("owner") for item in pending if item.get("owner")), None
+    )
+    expected_operation = next(
+        (item.get("operation") for item in pending if item.get("operation")), None
+    )
+    if expected_owner is not None and lease.owner != expected_owner:
+        return False, False
+    if expected_operation is not None and lease.operation != expected_operation:
+        return False, False
+    owner = lease.owner
+    operation = lease.operation
+    # Expiry is not proof that the process performing the final poll has exited.
+    # Leaving an active context untouched prevents a competitor from replacing
+    # the row and then letting the old callback clear a no-op fence and write.
+    if any(item.get("context_active", True) for item in pending):
+        return False, False
+
     completed: set[tuple[str, str, bool]] = set()
     for item in pending:
         if item.get("unknown"):
@@ -226,25 +331,29 @@ def _reconcile_pending_tasks(
         if data.get("status") == "stopped":
             completed.add(_pending_key(item))
 
-    # A context that is still active in another process must keep its lease.
-    # Once that context exits it marks the entries inactive; an expired row is
-    # also safe to reclaim because the old owner can no longer renew it.
-    can_release = len(completed) == len(pending) and all(
-        expired or not item.get("context_active", True) for item in pending
-    )
+    can_release = len(completed) == len(pending)
     if completed and not _change_pending_tasks(
-        lease_session, vmid=vmid, remove=completed
+        lease_session,
+        vmid=vmid,
+        remove=completed,
+        owner=owner,
+        operation=operation,
     ):
         return False, False
     lease = lease_repo.get_lease(lease_session, vmid)
-    if lease is None or _decode_pending(getattr(lease, "pending_tasks", "[]")):
+    if (
+        lease is None
+        or lease.owner != owner
+        or lease.operation != operation
+        or _decode_pending(getattr(lease, "pending_tasks", "[]"))
+    ):
         return False, False
     if can_release:
         lease_repo.release(
             lease_session,
             vmid=vmid,
-            operation=lease.operation,
-            owner=lease.owner,
+            operation=operation,
+            owner=owner,
         )
         lease_session.commit()
     return True, can_release
@@ -487,6 +596,7 @@ def lease(
     details_token = _current_lease_details.set((owner, operation, ttl_seconds))
     vmid_token = _current_lease_vmid.set(vmid)
     unresolved: set[str] = set()
+    failed_registrations: dict[str, dict] = {}
     unresolved_lock = threading.Lock()
 
     def has_unresolved() -> bool:
@@ -503,6 +613,8 @@ def lease(
         unknown = not bool(task_id)
         fence_id = task_id or f"unknown:{uuid.uuid4()}"
         with unresolved_lock:
+            # Keep the local fence even if the durable write fails.  The
+            # context manager must not release the row on this error path.
             unresolved.add(fence_id)
         entry = {
             "task_id": task_id,
@@ -513,8 +625,43 @@ def lease(
             "operation": operation,
             "context_active": True,
         }
-        if not _update_pending_for_vmid(session, vmid, add=entry):
-            raise _busy()
+        registration_error: Exception | None = None
+        try:
+            registered = _update_pending_for_vmid(
+                session,
+                vmid,
+                add=entry,
+                owner=owner,
+                operation=operation,
+            )
+        except Exception as exc:
+            registered = False
+            registration_error = exc
+        if registered:
+            return
+
+        # A false CAS or an exception must not leave pending_tasks="[]" after
+        # PVE has already returned a UPID.  Try an owner-scoped durable fallback,
+        # then abort the wait; never continue with only an in-memory fence.
+        with unresolved_lock:
+            failed_registrations[fence_id] = entry
+        try:
+            fenced = _fail_closed_pending_for_vmid(
+                session,
+                vmid,
+                owner=owner,
+                operation=operation,
+                entry=entry,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to persist fail-closed PVE task fence for vmid=%s", vmid
+            )
+            fenced = False
+        if fenced:
+            with unresolved_lock:
+                failed_registrations.pop(fence_id, None)
+        raise _busy() from registration_error
 
     def mark_unresolved(task_id: str, node: str) -> None:
         """Mark a timed-out wait as reconcilable without dropping its fence."""
@@ -527,6 +674,8 @@ def lease(
                 "unknown": False,
                 "active_wait": False,
             },
+            owner=owner,
+            operation=operation,
         ):
             raise _busy()
 
@@ -536,6 +685,8 @@ def lease(
             session,
             vmid,
             remove={(task_id, node, False)},
+            owner=owner,
+            operation=operation,
         ):
             raise _busy()
         with unresolved_lock:
@@ -570,10 +721,34 @@ def lease(
             yield owner
     finally:
         pending = has_unresolved()
+        with unresolved_lock:
+            failed = list(failed_registrations.items())
+        for fence_id, entry in failed:
+            try:
+                fenced = _fail_closed_pending_for_vmid(
+                    session,
+                    vmid,
+                    owner=owner,
+                    operation=operation,
+                    entry=entry,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to retry PVE task fence registration for vmid=%s",
+                    vmid,
+                )
+            else:
+                if fenced:
+                    with unresolved_lock:
+                        failed_registrations.pop(fence_id, None)
         if pending:
             try:
                 _update_pending_for_vmid(
-                    session, vmid, deactivate_owner=owner
+                    session,
+                    vmid,
+                    deactivate_owner=owner,
+                    owner=owner,
+                    operation=operation,
                 )
             except Exception:
                 # The pending rows still prevent release and takeover.

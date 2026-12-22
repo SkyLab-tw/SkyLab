@@ -466,6 +466,64 @@ def test_mapping_scope_rejects_disabled_node(monkeypatch) -> None:
         gpu_service.get_gpu_mapping("gpu0", node="pve-a")
 
 
+def _disable_third_mapping_connection(monkeypatch) -> None:
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_connection_records",
+        lambda: [
+            SimpleNamespace(id=1, enabled=True, is_default=True, name="a"),
+            SimpleNamespace(id=2, enabled=True, is_default=False, name="b"),
+            SimpleNamespace(id=3, enabled=False, is_default=False, name="c"),
+        ],
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_node_records",
+        lambda: [
+            SimpleNamespace(name="pve-a", connection_id=1, enabled=True),
+            SimpleNamespace(name="pve-b", connection_id=2, enabled=True),
+            SimpleNamespace(name="pve-c", connection_id=3, enabled=True),
+        ],
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "get_proxmox_api",
+        lambda key: {1: "client-a", 2: "client-b", 3: "client-c"}[key],
+        raising=False,
+    )
+
+
+def test_disabled_registered_connection_duplicate_mapping_blocks_delete(
+    monkeypatch,
+) -> None:
+    mapping = {"id": "gpu0", "map": ["node=pve-a,path=0000:01:00.0"]}
+    deleted, _created = _install_mapping_admin_world(
+        monkeypatch,
+        mappings={"client-a": mapping, "client-c": mapping},
+    )
+    _disable_third_mapping_connection(monkeypatch)
+
+    with pytest.raises(ConflictError):
+        gpu_service.delete_gpu_mapping("gpu0", connection_id=1)
+    assert deleted == []
+
+
+def test_disabled_registered_connection_mapping_blocks_create(monkeypatch) -> None:
+    mapping = {"id": "gpu0", "map": ["node=pve-c,path=0000:03:00.0"]}
+    _deleted, created = _install_mapping_admin_world(
+        monkeypatch, mappings={"client-c": mapping}
+    )
+    _disable_third_mapping_connection(monkeypatch)
+
+    with pytest.raises(ConflictError):
+        gpu_service.create_gpu_mapping(
+            mapping_id="gpu0",
+            connection_id=1,
+            map_entries=["node=pve-a,path=0000:01:00.0"],
+        )
+    assert created == []
+
+
 def test_connection_only_scope_allows_no_registered_nodes(monkeypatch) -> None:
     mapping = {"id": "gpu0", "map": ["node=pve-a,path=0000:01:00.0"]}
     _install_mapping_admin_world(monkeypatch, mappings={"client-a": mapping})
@@ -477,6 +535,43 @@ def test_connection_only_scope_allows_no_registered_nodes(monkeypatch) -> None:
 
     detail = gpu_service.get_gpu_mapping("gpu0", connection_id=1)
     assert detail.id == "gpu0"
+
+
+@pytest.mark.parametrize(
+    "node_records",
+    [
+        [],
+        [SimpleNamespace(name="pve-a", connection_id=1, enabled=False)],
+    ],
+    ids=["unregistered", "disabled"],
+)
+def test_connection_only_mapping_reports_real_usage(
+    monkeypatch, node_records
+) -> None:
+    real_build_detail = gpu_service._build_mapping_detail
+    mapping = {
+        "id": "gpu0",
+        "description": "RTX 12GB",
+        "map": ["node=pve-a,path=0000:01:00.0"],
+    }
+    _install_mapping_admin_world(monkeypatch, mappings={"client-a": mapping})
+    monkeypatch.setattr(
+        gpu_service, "_mapping_node_records", lambda: node_records
+    )
+    monkeypatch.setattr(gpu_service, "_build_mapping_detail", real_build_detail)
+    monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda _n, _p: {})
+    monkeypatch.setattr(
+        gpu_service,
+        "_build_usage_map",
+        lambda: {"gpu0": [GPUUsageInfo(vmid=7, node="pve-a", status="running")]},
+    )
+    monkeypatch.setattr(gpu_service, "_get_managed_vmids", lambda: {7})
+
+    detail = gpu_service.get_gpu_mapping("gpu0", connection_id=1)
+
+    assert detail.used_count == 1
+    assert detail.available_count == 0
+    assert [item.vmid for item in detail.used_by] == [7]
 
 
 def test_legacy_null_node_uses_default_connection_scope(monkeypatch) -> None:

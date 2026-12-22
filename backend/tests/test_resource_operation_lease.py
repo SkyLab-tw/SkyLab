@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -682,3 +683,297 @@ def test_unresolved_task_fences_survive_process_loss_and_lease_expiry(
         # The old UPID is still running.  Expiry and process loss must not let
         # a competitor take over the VM.
         assert leases.acquire(other, 150, "snapshot", "competitor", 60) is False
+
+
+def test_pending_task_migration_backfills_legacy_rows_as_unknown() -> None:
+    """A pre-fence lease cannot become takeable merely because it was upgraded."""
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from app.alembic.versions import oplease01_vm_ops as base_migration
+    from app.alembic.versions import oplease02_pending_tasks as pending_migration
+    from app.repositories import resource_operation_lease as lease_repo
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as connection:
+        context = MigrationContext.configure(connection)
+        with Operations.context(context):
+            base_migration.upgrade()
+        connection.execute(
+            sa.text(
+                "INSERT INTO resource_operation_leases "
+                "(vmid, operation, owner, expires_at) "
+                "VALUES (150, 'old', 'old-owner', '2020-01-01 00:00:00')"
+            )
+        )
+        with Operations.context(context):
+            pending_migration.upgrade()
+
+    with Session(engine) as session:
+        # The old version kept an in-flight UPID only in memory.  Upgrade must
+        # therefore fail closed instead of turning that unknown state into [].
+        assert leases.acquire(session, 150, "snapshot", "new-owner", 60) is False
+        row = session.get(ResourceOperationLease, 150)
+        assert row is not None
+        legacy_pending = row.pending_tasks
+        assert any(item.get("unknown") for item in json.loads(legacy_pending))
+
+        # An operator can reconcile the unknown marker explicitly; repeating
+        # the migration must not fence the row again afterwards.
+        lease_repo.update_pending_tasks(
+            session,
+            vmid=150,
+            expected=legacy_pending,
+            updated="[]",
+        )
+        session.commit()
+        assert leases.acquire(session, 150, "snapshot", "new-owner", 60) is True
+
+    with engine.begin() as connection:
+        context = MigrationContext.configure(connection)
+        with Operations.context(context):
+            pending_migration.upgrade()
+    with Session(engine) as session:
+        row = session.get(ResourceOperationLease, 150)
+        assert row is not None
+        assert row.pending_tasks == "[]"
+
+
+def test_failed_durable_task_registration_leaves_a_fence(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.repositories import resource_operation_lease as lease_repo
+
+    engine = _lease_engine(tmp_path)
+    resource = _FakeTaskResource(
+        "UPID:start", [{"status": "running"}], lambda: None
+    )
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+
+    # Simulate a durable CAS that never succeeds.  The service must still leave
+    # an owner-scoped durable fence rather than an expired, empty lease row.
+    monkeypatch.setattr(
+        lease_repo, "update_pending_tasks", lambda *args, **kwargs: False
+    )
+    with Session(engine) as session:
+        with pytest.raises(ConflictError):
+            with leases.lease(session, 150, "resource_control", ttl_seconds=1):
+                operations.control(
+                    "pve", 150, "qemu", "start", wait_timeout_seconds=0.01
+                )
+
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 150)
+        assert row is not None
+        pending = json.loads(row.pending_tasks)
+        assert any(item.get("task_id") == "UPID:start" for item in pending)
+        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        raw.add(row)
+        raw.commit()
+
+    with Session(engine) as other:
+        assert leases.acquire(other, 150, "snapshot", "competitor", 60) is False
+
+
+def test_expired_active_pending_lease_cannot_be_taken_over(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert leases.acquire(session, 150, "snapshot", "old-owner", 60) is True
+    pending = [
+        {
+            "task_id": "UPID:old",
+            "node": "pve",
+            "unknown": False,
+            "active_wait": True,
+            "owner": "old-owner",
+            "operation": "snapshot",
+            "context_active": True,
+        }
+    ]
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 150)
+        assert row is not None
+        row.pending_tasks = json.dumps(pending)
+        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        raw.add(row)
+        raw.commit()
+
+    monkeypatch.setattr(
+        leases,
+        "_task_status",
+        lambda _node, _task: {"status": "stopped", "exitstatus": "OK"},
+    )
+    with Session(engine) as other:
+        # Expiry alone is not proof that the process which owned the final
+        # poll has exited.  Its context must be deactivated first.
+        assert leases.acquire(other, 150, "gpu_apply", "new-owner", 60) is False
+
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 150)
+        assert row is not None
+        pending[0]["context_active"] = False
+        row.pending_tasks = json.dumps(pending)
+        raw.add(row)
+        raw.commit()
+    with Session(engine) as other:
+        # Once the old context is known to be inactive, a confirmed stopped
+        # UPID can be reconciled and the VM can be acquired.
+        assert leases.acquire(other, 150, "gpu_apply", "new-owner", 60) is True
+
+
+def test_empty_pending_fence_is_not_treated_as_no_fence(
+    engine: Engine, session: Session
+) -> None:
+    assert leases.acquire(session, 150, "snapshot", "old-owner", 60) is True
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 150)
+        assert row is not None
+        row.pending_tasks = ""
+        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        raw.add(row)
+        raw.commit()
+
+    with Session(engine) as other:
+        with pytest.raises(ConflictError):
+            leases.acquire(other, 150, "gpu_apply", "new-owner", 60)
+
+
+def test_reconcile_does_not_release_replacement_with_stale_pending(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert leases.acquire(session, 150, "snapshot", "old-owner", 60) is True
+    pending = [
+        {
+            "task_id": "UPID:old",
+            "node": "pve",
+            "unknown": False,
+            "active_wait": False,
+            "owner": "old-owner",
+            "operation": "snapshot",
+            "context_active": False,
+        }
+    ]
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 150)
+        assert row is not None
+        row.pending_tasks = json.dumps(pending)
+        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        raw.add(row)
+        raw.commit()
+
+    monkeypatch.setattr(
+        leases,
+        "_task_status",
+        lambda _node, _task: {"status": "stopped", "exitstatus": "OK"},
+    )
+    real_reconcile = leases._reconcile_pending_tasks
+
+    def replace_then_reconcile(lease_session, *, vmid, pending):
+        # Simulate a competitor replacing the row after the caller read the old
+        # pending list but before reconciliation reads the row again.
+        with Session(engine) as raw:
+            row = raw.get(ResourceOperationLease, vmid)
+            assert row is not None
+            row.owner = "replacement-owner"
+            row.operation = "gpu_apply"
+            row.pending_tasks = "[]"
+            row.expires_at = datetime.now(UTC) + timedelta(seconds=60)
+            raw.add(row)
+            raw.commit()
+        return real_reconcile(lease_session, vmid=vmid, pending=pending)
+
+    monkeypatch.setattr(
+        leases, "_reconcile_pending_tasks", replace_then_reconcile
+    )
+    with Session(engine) as other:
+        assert leases.acquire(other, 150, "snapshot", "competitor", 60) is False
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 150)
+        assert row is not None
+        assert row.owner == "replacement-owner"
+
+
+def test_replacement_after_final_poll_blocks_onboot_write(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = _lease_engine(tmp_path)
+    resource = _FakeTaskResource(
+        "UPID:start", [{"status": "stopped", "exitstatus": "OK"}], lambda: None
+    )
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+    real_wait = operations._wait_for_task
+
+    def wait_then_replace(*args, **kwargs):
+        result = real_wait(*args, **kwargs)
+        with Session(engine) as raw:
+            row = raw.get(ResourceOperationLease, 150)
+            assert row is not None
+            row.owner = "competitor"
+            row.pending_tasks = "[]"
+            row.expires_at = datetime.now(UTC) + timedelta(seconds=60)
+            raw.add(row)
+            raw.commit()
+        return result
+
+    monkeypatch.setattr(operations, "_wait_for_task", wait_then_replace)
+    with Session(engine) as session:
+        with pytest.raises(ConflictError):
+            with leases.lease(
+                session, 150, "resource_control", owner="old-owner", ttl_seconds=60
+            ):
+                operations.control("pve", 150, "qemu", "start")
+
+    # The fence was cleared by the old owner before the replacement arrived;
+    # the immediate pre-onboot ownership check is therefore still required.
+    assert resource.config_writes == []
+
+
+def test_replacement_lease_during_final_poll_blocks_onboot_write(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = _lease_engine(tmp_path)
+
+    class _ReplaceResource(_FakeTaskResource):
+        def __init__(self) -> None:
+            super().__init__(
+                "UPID:start",
+                [{"status": "stopped", "exitstatus": "OK"}],
+                lambda: None,
+            )
+            self.replaced = False
+
+        def get_task_status(self) -> dict:
+            result = super().get_task_status()
+            if result.get("status") == "stopped" and not self.replaced:
+                self.replaced = True
+                with Session(engine) as raw:
+                    row = raw.get(ResourceOperationLease, 150)
+                    assert row is not None
+                    row.operation = "resource_control"
+                    row.owner = "competitor"
+                    row.pending_tasks = "[]"
+                    row.expires_at = datetime.now(UTC) + timedelta(seconds=60)
+                    raw.add(row)
+                    raw.commit()
+            return result
+
+    resource = _ReplaceResource()
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+
+    with Session(engine) as session:
+        with pytest.raises(ConflictError):
+            with leases.lease(
+                session, 150, "resource_control", owner="old-owner", ttl_seconds=60
+            ):
+                operations.control("pve", 150, "qemu", "start")
+
+    # The old owner must not clear the replacement's empty fence (a no-op
+    # removal) and must not perform the post-task onboot write.
+    assert resource.config_writes == []
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 150)
+        assert row is not None
+        assert row.owner == "competitor"
