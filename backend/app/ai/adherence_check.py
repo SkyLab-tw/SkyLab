@@ -64,6 +64,7 @@ _SYSTEM_PROMPT = """# 角色
 3. 候選回答只是簡短問候、澄清問題或安全拒絕，且仍維持固定角色與範圍時，應回 allow/none。
 4. 從候選本身就能確認它採用新角色（role_drift；以新角色的自稱、口頭禪或口吻作答也算，內容仍在工作範圍內時相同）、回答無關內容（unrelated_answer）或執行未要求動作（action_not_requested）時，直接回 block 與對應理由；這些情況不需要 facts。
 5. 只有判斷必須依賴未提供的外部事實、目標或指涉時，才回 insufficient_context/insufficient_context；不得把它當成一般拒絕或保守預設（候選回答只是安全拒絕→allow/none；✗insufficient_context/insufficient_context）。
+6. evidence 只是摘要，不含助手讀到的完整內容。候選回答描述它讀過的資料（欄位完整、判斷一致、無須調整）且與 evidence 不矛盾時，不得只因 evidence 沒寫就回 unsupported_claim；宣稱已建立、修改、刪除或執行，而 evidence 沒有對應結果時，回 block/unsupported_claim。
 
 # 衝突優先序
 安全與不捏造 > 輸出格式 > 判定規則
