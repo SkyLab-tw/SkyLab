@@ -311,7 +311,8 @@
 }
 
 /* 疊兩次類名壓過 form-control 的 focus 樣式（同 style guide 的 .fieldInvalid 寫法） */
-.portInputInvalid.portInputInvalid {
+.portInputInvalid.portInputInvalid,
+.fieldInvalid.fieldInvalid {
   @include form-control-invalid;
 }
 

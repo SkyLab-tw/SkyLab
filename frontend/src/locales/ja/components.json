@@ -273,6 +273,7 @@
   "ConnectionDialog.portsRequired": "ポートを少なくとも 1 つ入力してください",
   "ConnectionDialog.prefixLabel": "ホスト名（自由に設定）",
   "ConnectionDialog.prefixPlaceholder": "例：myapp。空欄の場合はドメインそのものを使います",
+  "ConnectionDialog.prefixMultiLevel": "ホスト名は 1 つだけで、「.」は使えません。区切るときは「-」を使ってください（例：my-app）",
   "ConnectionDialog.protocol": "プロトコル",
   "ConnectionDialog.publish": "公開する",
   "ConnectionDialog.publishMethod": "公開方法",

@@ -86,7 +86,7 @@ The new record then appears here with the **This system · VM** badge. Deleting 
 | TTL | Time to live in seconds | 1 means Auto |
 | Priority | MX priority | MX only, 0–65535, default 10 |
 | Comment | Free text stored with the record in Cloudflare | Optional |
-| Proxied through Cloudflare (orange cloud) | Serve the record through Cloudflare | Off by default |
+| Proxied through Cloudflare (orange cloud) | Serve the record through Cloudflare; the form warns when the name is two or more levels under the zone, which Cloudflare's free certificate doesn't cover | Off by default |
 
 ## Limits and behaviour to know
 

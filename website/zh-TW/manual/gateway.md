@@ -122,7 +122,7 @@ SkyLab 自動產生的轉發規則放在另外的檔案，不在這裡編輯。�
 | 主系統網域 | 使用者要開啟的網域 | 啟用時必填 |
 | 主系統位址／主系統 Port | Gateway 轉送主系統流量的目標 | 啟用時位址必填；Port 1–65535，預設 8082 |
 | 啟用 HTTPS | 平台入口以 HTTPS 提供 | 預設勾選；需要先設定憑證 |
-| 經由 Cloudflare Proxy（橘色雲） | 使用者先連到 Cloudflare，Gateway 的 IP 不公開 | 有開 HTTPS 時，Cloudflare 的 SSL/TLS 模式請設為 Full (strict) |
+| 經由 Cloudflare Proxy（橘色雲） | 使用者先連到 Cloudflare，Gateway 的 IP 不公開 | 有開 HTTPS 時，Cloudflare 的 SSL/TLS 模式請設為 Full (strict)；網域在 zone 底下兩層以上時免費憑證涵蓋不到，表單會提醒 |
 
 ## 限制與注意事項
 

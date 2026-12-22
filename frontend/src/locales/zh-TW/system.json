@@ -198,6 +198,7 @@
   "DomainPage.optional": "選填",
   "DomainPage.pageTitle": "網域管理",
   "DomainPage.proxiedLabel": "經由 Cloudflare Proxy（橘色雲）",
+  "CloudflareSsl.deepSubdomainHint": "Cloudflare 免費憑證只涵蓋 {{zone}} 下一層，{{name}} 有兩層以上，經代理時會連不上；除非在 Cloudflare 買了進階憑證，請改成一層或取消代理。",
   "DomainPage.recordComment": "備註",
   "DomainPage.recordContent": "內容 *",
   "DomainPage.recordContentPlaceholder": "例：140.131.x.x",

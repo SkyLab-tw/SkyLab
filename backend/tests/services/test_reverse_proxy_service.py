@@ -15,9 +15,9 @@ def test_build_full_domain_appends_zone_suffix() -> None:
     assert (
         reverse_proxy_service.build_full_domain(
             zone_name="example.com",
-            hostname_prefix="app.portal",
+            hostname_prefix=" App. ",
         )
-        == "app.portal.example.com"
+        == "app.example.com"
     )
     assert (
         reverse_proxy_service.build_full_domain(
@@ -33,6 +33,16 @@ def test_build_full_domain_rejects_invalid_prefix() -> None:
         reverse_proxy_service.build_full_domain(
             zone_name="example.com",
             hostname_prefix="bad prefix",
+        )
+
+
+@pytest.mark.parametrize("prefix", ["app.portal", "a.b.c.d.e.g"])
+def test_build_full_domain_rejects_multi_level_prefix(prefix: str) -> None:
+    """Cloudflare 免費憑證只涵蓋一層子網域：多段的網址建得出紀錄卻連不上，要先擋下。"""
+    with pytest.raises(BadRequestError, match="網址開頭只能有一段"):
+        reverse_proxy_service.build_full_domain(
+            zone_name="skylab-tw.com",
+            hostname_prefix=prefix,
         )
 
 

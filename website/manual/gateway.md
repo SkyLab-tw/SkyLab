@@ -122,7 +122,7 @@ This tab only shows aggregate figures. It never returns the Gateway's private ke
 | Platform domain | Domain users will open | Required when enabled |
 | Platform address / Platform port | Where the Gateway forwards platform traffic | Address required when enabled; port 1–65535, default 8082 |
 | Enable HTTPS | Serve the platform entry over HTTPS | On by default; needs a certificate |
-| Proxy through Cloudflare (orange cloud) | Users connect through Cloudflare; the Gateway's IP is not exposed | Set Cloudflare's SSL/TLS mode to Full (strict) when HTTPS is on |
+| Proxy through Cloudflare (orange cloud) | Users connect through Cloudflare; the Gateway's IP is not exposed | Set Cloudflare's SSL/TLS mode to Full (strict) when HTTPS is on; the form warns when the domain is two or more levels under its zone, which Cloudflare's free certificate doesn't cover |
 
 ## Limits and behaviour to know
 

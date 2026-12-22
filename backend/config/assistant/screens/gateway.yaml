@@ -247,7 +247,7 @@ elements:
   - id: gateway.platform_entry_proxied
     role: toggle
     label: 經由 Cloudflare Proxy（橘色雲）
-    help: 勾選後 SkyLab 建的 DNS 紀錄會設成橘色雲，使用者先連到 Cloudflare 再轉到 Gateway，Gateway 的 IP 不會公開，並改從 CF-Connecting-IP 取得使用者 IP。Gateway 開 HTTPS 時，Cloudflare 的 SSL/TLS 模式要設成「完整（嚴格）」；免費方案單次上傳上限 100 MB。網域不在 Cloudflare 管理的 zone 內時要自己到 Cloudflare 切成橘色雲。不勾就是 DNS only（灰色雲）。
+    help: 勾選後 SkyLab 建的 DNS 紀錄會設成橘色雲，使用者先連到 Cloudflare 再轉到 Gateway，Gateway 的 IP 不會公開，並改從 CF-Connecting-IP 取得使用者 IP。Gateway 開 HTTPS 時，Cloudflare 的 SSL/TLS 模式要設成「完整（嚴格）」；免費方案單次上傳上限 100 MB。網域不在 Cloudflare 管理的 zone 內時要自己到 Cloudflare 切成橘色雲。網域在 zone 底下有兩層以上時，Cloudflare 免費憑證涵蓋不到，勾選後會提醒（買了進階憑證就不受影響，仍可儲存）。不勾就是 DNS only（灰色雲）。
     section: 平台入口
   - id: gateway.platform_entry_test
     role: button
