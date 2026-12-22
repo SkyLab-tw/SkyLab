@@ -33,6 +33,7 @@ def _settings(**overrides: Any) -> SimpleNamespace:
         "VLLM_MODEL_NAME": "test-model",
         "VLLM_TIMEOUT": 30,
         "VLLM_CHAT_MAX_TOKENS": 4096,
+        "VLLM_TOOL_TEMPERATURE": 0.1,
         "VLLM_ENABLE_THINKING": False,
     }
     values.update(overrides)

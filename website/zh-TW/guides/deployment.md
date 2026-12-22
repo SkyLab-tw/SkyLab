@@ -80,7 +80,9 @@ Proxmox 連線**不是**環境變數：在初始化精靈或「PVE 管理」頁�
 | 非思考 | 關得掉推理的模型（Gemma、Qwen 等混合模型） | `backend/config/system-ai.json` 各功能的 `vllm` 區塊 |
 | 思考 | 關不掉推理的模型（GPT-OSS、NemoChonk／`BIRC-LLM`） | `vllm` 再套上該功能的 `vllm_thinking`：`thinking: low`、`temperature`／`top_p` 1.0（`teacher_judge` 的 `temperature` 用 0.82）、`top_k: -1`，並在 `max_tokens` 上加 8192 token 推理預留 |
 
-回答檢查在 `adherence_check` 區塊也有同樣兩條路由（非思考 0.2／0.95／`top_k` 64、逾時 20 秒；思考 `low`／1.0／1.0／`min_p` 0.005、逾時 60 秒、推理預留 8192）。功能的 `vllm.max_request_tokens` 是實際送出的 `max_tokens`（輸出預算加推理預留）上限；`teacher_judge` 設為 20000，其他功能為 `null`（不限）。
+回答檢查在 `adherence_check` 區塊也有同樣兩條路由（非思考 0.2／0.95／`top_k` 64、逾時 20 秒；思考 `low`／1.0／1.0／`min_p` 0.005、逾時 60 秒、推理預留 8192；兩條路由的 `max_tokens` 都是 256）。功能的 `vllm.max_request_tokens` 是實際送出的 `max_tokens`（輸出預算加推理預留）上限；`teacher_judge` 設為 20000，其他功能為 `null`（不限）。
+
+個別請求的取樣與逾時也只寫在 `vllm`，`vllm_thinking` 不覆寫，所以兩條路由送出相同的值：`teacher_judge` 附件拆解的 `extraction_temperature` 0.0、`extraction_max_tokens` 8192（不超過 `max_tokens`），對話記憶摘要的 `summary_temperature` 0.2、`summary_max_tokens` 768（不超過 `chat_max_tokens`）；`pve_log` 工具迴圈的 `tool_temperature` 0.1；`template_recommendation` 快速配置的 `planner_timeout` 60 秒（不超過 `timeout`）。
 
 判斷順序：
 

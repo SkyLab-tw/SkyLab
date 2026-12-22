@@ -164,17 +164,15 @@ _CHAT_HIDDEN_FILL_FIELDS = {
 _CHAT_EDIT_MISSING_INFORMATION_DESCRIPTION = (
     "既有項目尚未補齊的缺口；老師已補齊的缺口要移除，全部補齊時填 []。不得新增缺口。"
 )
+# Chat descriptions state only the purpose; when to call each tool lives in
+# the chat prompt's <tool_guide> (one source per rule).
 _CHAT_TOOL_DESCRIPTIONS = {
+    LIST_CHECKLIST_TOOL_NAME: "列出目前檢查表的項目索引（唯讀），不含項目完整內容。",
+    GET_CHECKLIST_ITEM_TOOL_NAME: "以 ID 讀取單一檢查項目的完整內容（唯讀）。",
     CREATE_CHECKLIST_ITEM_TOOL_NAME: (
-        "為一條資訊完整的新檢查需求建立新增提案，老師確認套用後才寫入檢查表。"
-        "只在機器、檢查對象與判定方式都確定時呼叫；缺任何一項時不要呼叫，改在回覆詢問老師。"
-        "檔案路徑與 target_node_key 只能取自老師訊息、附件或對話，不得自行代入預設位置或自選機器。"
-        "同標題已存在時會被拒絕，請改用 edit_checklist_item。"
+        "為一條新的檢查需求建立新增提案；提案只是暫存，老師確認套用後才寫入檢查表。"
     ),
-    EDIT_CHECKLIST_ITEM_TOOL_NAME: (
-        "對既有檢查項目送出修改提案，老師確認套用後才寫入檢查表。"
-        "必須先呼叫 get_checklist_item 讀取完整內容；只在修改後資訊完整時呼叫，只填要變更的欄位。"
-    ),
+    EDIT_CHECKLIST_ITEM_TOOL_NAME: "對既有檢查項目送出修改提案。",
 }
 
 
@@ -198,6 +196,8 @@ def build_proposal_tools(
             if description is None:
                 continue
             function["description"] = description
+            if function["name"] not in _CHAT_HIDDEN_FILL_FIELDS:
+                continue
             properties = function["parameters"]["properties"]
             for field_name in _CHAT_HIDDEN_FILL_FIELDS[function["name"]]:
                 properties.pop(field_name, None)

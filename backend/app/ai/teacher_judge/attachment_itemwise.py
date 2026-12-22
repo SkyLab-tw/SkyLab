@@ -119,8 +119,11 @@ async def extract_attachment_requirements(
                     ),
                 },
             ],
-            "max_tokens": min(chat_transport.settings.VLLM_MAX_TOKENS, 8192),
-            "temperature": 0.0,
+            "max_tokens": min(
+                chat_transport.settings.VLLM_MAX_TOKENS,
+                chat_transport.settings.VLLM_EXTRACTION_MAX_TOKENS,
+            ),
+            "temperature": chat_transport.settings.VLLM_EXTRACTION_TEMPERATURE,
             "top_p": chat_transport.settings.VLLM_TOP_P,
             "top_k": chat_transport.settings.VLLM_TOP_K,
             "repetition_penalty": chat_transport.settings.VLLM_REPETITION_PENALTY,

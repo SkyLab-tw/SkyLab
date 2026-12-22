@@ -76,6 +76,7 @@ def _patch_vllm(monkeypatch: pytest.MonkeyPatch, responder) -> list[dict]:
             VLLM_MODEL_NAME="test-model",
             VLLM_TIMEOUT=30,
             VLLM_CHAT_MAX_TOKENS=4096,
+            VLLM_TOOL_TEMPERATURE=0.1,
             VLLM_ENABLE_THINKING=False,
         ),
     )
@@ -512,6 +513,7 @@ async def test_large_tool_result_is_bounded_for_agent_checker_and_resume(
             VLLM_MODEL_NAME="gemma4-26b-a4b-it",
             VLLM_TIMEOUT=30,
             VLLM_CHAT_MAX_TOKENS=4096,
+            VLLM_TOOL_TEMPERATURE=0.1,
             VLLM_ENABLE_THINKING=False,
         ),
     )
