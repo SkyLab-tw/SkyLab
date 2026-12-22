@@ -12,7 +12,7 @@ from datetime import datetime
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.engine import CursorResult
+from sqlalchemy.engine import CursorResult, Result
 from sqlmodel import Session, col, select
 
 from app.models.resource_operation_lease import ResourceOperationLease
@@ -84,11 +84,18 @@ def acquire(
                 ),
             ),
         )
+        # Do not judge the upsert by ``rowcount``: with the PostgreSQL
+        # psycopg driver, ``INSERT ... ON CONFLICT DO UPDATE`` reports
+        # ``rowcount == -1`` even when a row was inserted or updated, so
+        # callers would see a failed acquire after the row was already
+        # written (and leak the lease).  ``RETURNING`` yields a row only
+        # when this caller actually inserted or updated the lease.
+        .returning(ResourceOperationLease.vmid)
     )
     result = session.execute(statement)
-    if not isinstance(result, CursorResult):
-        raise RuntimeError("Lease upsert did not return a cursor result")
-    return result.rowcount == 1
+    if not isinstance(result, Result):
+        raise RuntimeError("Lease upsert did not return a result")
+    return result.scalars().first() is not None
 
 
 def renew(

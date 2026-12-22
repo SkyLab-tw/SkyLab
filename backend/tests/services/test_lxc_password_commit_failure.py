@@ -18,6 +18,7 @@ from app.core.config import settings
 from app.core.db import engine
 from app.core.security import decrypt_value, encrypt_value
 from app.models import Resource, User
+from app.models.resource_operation_lease import ResourceOperationLease
 from app.services.resource import resource_service
 from app.services.template import clone_service
 
@@ -38,6 +39,19 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _clear_lease_rows(vmids: list[int]) -> None:
+    """清掉這兩個 VMID 的租約列：租約 acquire 失敗時曾把列寫進去卻回傳失敗，
+    殘留列會讓下一個隨機撞到同一 VMID 的測試在 acquire 時被 409 擋下。
+    只清本 fixture 自己選的 VMID，不動其他測試的租約狀態。"""
+    with Session(engine) as session:
+        session.exec(
+            delete(ResourceOperationLease).where(
+                ResourceOperationLease.vmid.in_(vmids)  # type: ignore[attr-defined]
+            )
+        )
+        session.commit()
+
+
 @pytest.fixture()
 def rows(db: Session) -> Iterator[dict[str, int]]:
     """兩台機器：一台有待套用密碼，一台給「呼叫端自己的變更」用。結束後清掉。"""
@@ -46,6 +60,9 @@ def rows(db: Session) -> Iterator[dict[str, int]]:
     ).one()
     pending_vmid = random.randint(910_000, 919_999)
     caller_vmid = pending_vmid + 10_000
+    # 先清可能殘留的租約列，再建機器：這個測試要驗的是密碼寫入的 savepoint
+    # 行為，不該被前一個測試留下的租約狀態污染。
+    _clear_lease_rows([pending_vmid, caller_vmid])
     with Session(engine) as session:
         session.add(
             Resource(
@@ -66,6 +83,7 @@ def rows(db: Session) -> Iterator[dict[str, int]]:
         )
         session.commit()
     yield {"pending": pending_vmid, "caller": caller_vmid}
+    _clear_lease_rows([pending_vmid, caller_vmid])
     with Session(engine) as session:
         session.exec(
             delete(Resource).where(
@@ -151,6 +169,30 @@ def test_failed_commit_rolls_back_and_keeps_pending(
     stored = _fresh(rows["pending"])
     assert stored.login_password_encrypted is None
     assert decrypt_value(stored.login_password_pending_encrypted) == "Rand0mPass12"
+
+
+def test_lease_acquire_reports_success_on_real_postgresql(db: Session) -> None:
+    """回歸：psycopg 下 ``INSERT ... ON CONFLICT DO UPDATE`` 的 rowcount 是 -1，
+    依 rowcount 判斷會讓 acquire 在已寫入租約列後回傳 False，後續所有取得
+    都被 409 擋下。改用 RETURNING 後第一次取得必須回傳 True。
+
+    必須帶 ``db`` fixture：否則 conftest 會擋掉應用程式 DB 連線，租約改走
+    in-memory 替身，測不到真的 PostgreSQL 路徑。"""
+    from app.services.resource import operation_lease_service as leases
+
+    vmid = random.randint(930_000, 939_999)
+    _clear_lease_rows([vmid])
+    try:
+        with Session(engine) as session:
+            assert leases.acquire(session, vmid, "test_op", "test_op:owner-a", 60)
+            assert not leases.acquire(
+                session, vmid, "test_op", "test_op:owner-b", 60
+            )
+            leases.release(session, vmid, "test_op", "test_op:owner-a")
+            assert leases.acquire(session, vmid, "test_op", "test_op:owner-b", 60)
+            leases.release(session, vmid, "test_op", "test_op:owner-b")
+    finally:
+        _clear_lease_rows([vmid])
 
 
 def test_successful_promotion_still_commits(rows: dict[str, int]) -> None:

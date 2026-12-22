@@ -79,6 +79,13 @@ def test_spec_change_review_blocked_by_quota(monkeypatch: pytest.MonkeyPatch) ->
         "is_resource_trashed",
         lambda *, session, vmid: False,
     )
+    # 核准前先擋課堂／快速練習的固定規格機器：假 session 沒有 exec，
+    # 替身回傳 None（個人機器、沒有固定規格），讓流程走到配額檢查。
+    monkeypatch.setattr(
+        spec_change_service.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: None,
+    )
     review_data = SimpleNamespace(
         status=spec_change_service.SpecChangeRequestStatus.approved,
         review_comment=None,

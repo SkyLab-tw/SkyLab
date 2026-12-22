@@ -107,16 +107,19 @@ def test_expiry_must_be_after_current(resource: SimpleNamespace) -> None:
 
 def test_expiry_must_be_future_and_within_limit(resource: SimpleNamespace) -> None:
     resource.expiry_date = None
+    # 生產端以 UTC 日期判斷未來；本機是 UTC+8，凌晨時 date.today() 已比
+    # UTC 日期晚一天，寫 date.today() 會誤判為未來。用 UTC 日期取邊界。
+    utc_today = datetime.now(timezone.utc).date()
     with pytest.raises(BadRequestError):
         scs._validate_expiry_request(
-            session=None, vmid=150, request_in=_request_in(date.today())
+            session=None, vmid=150, request_in=_request_in(utc_today)
         )
     with pytest.raises(BadRequestError):
         scs._validate_expiry_request(
             session=None,
             vmid=150,
             request_in=_request_in(
-                date.today() + timedelta(days=scs.EXPIRY_MAX_EXTENSION_DAYS + 1)
+                utc_today + timedelta(days=scs.EXPIRY_MAX_EXTENSION_DAYS + 1)
             ),
         )
 
