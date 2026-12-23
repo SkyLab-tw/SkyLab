@@ -1,7 +1,7 @@
 /**
  * ResourceDetailGuideDemo — 資源詳情的導覽示範頁（/my-resources/demo）
  * 沒有真的機器可看時，導覽改用這頁講解七個分頁。版面一律照正式分頁畫：
- * 共用正式分頁的子元件（KpiCard、StatCard、RrdChart、SliderField、InfoRow、SecretRow）與同一套 class，
+ * 共用正式分頁的子元件（KpiCard、StatCard、RrdChart、SliderField、GpuPicker、InfoRow、SecretRow）與同一套 class，
  * 正式頁改版時示範頁跟著變。所有按鈕都不會呼叫後端，只有拉桿、分頁切換、複製這類純前端互動照常動作。
  */
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -11,10 +11,12 @@ import { createColumnHelper, useTable } from "@tanstack/react-table";
 import styles from "./ResourceDetailPage.module.scss";
 import ov from "./OverviewTab.module.scss";
 import sl from "./SpecificationsTab.module.scss";
+import gc from "./GpuCard.module.scss";
 import screen from "./ScreenTab.module.scss";
 import con from "../ConsoleDialog.module.scss";
 import MIcon from "../../../../components/MIcon";
 import ConsoleHeader from "../../../../components/Console/ConsoleHeader";
+import GpuPicker from "../../../../components/GpuPicker/GpuPicker";
 import DataTable, { DataTableCells } from "../../../../components/DataTable/DataTable";
 import { baseFeatures } from "../../../../components/DataTable/features";
 import { useTableFitContext } from "../../../../components/DataTable/TableFitContext";
@@ -78,6 +80,14 @@ const DEMO_RULES = [
   { pos: 0, type: "in", proto: "TCP", port: "22", peer: null, comment: "SSH" },
   { pos: 1, type: "in", proto: "TCP", port: "80, 443", peer: null, comment: "HTTP / HTTPS" },
   { pos: 2, type: "out", proto: "TCP", port: "3306", peer: "10.20.0.31", managed: true },
+];
+
+/* 規格分頁的顯卡卡片：示範機掛著一張 A4000；選單裡另有一張在別的節點的 4090，
+   選到它會出現「套用時搬移」的說明（同正式卡片）。形狀照後端 VmGpuOption 用得到的欄位 */
+const DEMO_GPU_LABEL = "NVIDIA RTX A4000";
+const DEMO_GPU_OPTIONS = [
+  { mapping_id: "rtx-a4000", model: DEMO_GPU_LABEL, vram: "16 GB", node_free: 1, capacity_count: 4, selectable: true, needs_move: false, target_node: null, profiles: [] },
+  { mapping_id: "rtx-4090", model: "NVIDIA RTX 4090", vram: "24 GB", node_free: 2, capacity_count: 2, selectable: true, needs_move: true, target_node: "pve2", profiles: [] },
 ];
 
 const KIND_ICON = { disk: "storage", cdrom: "album", network: "lan" };
@@ -425,7 +435,54 @@ function DemoMonitoring({ t, toolbar }) {
   );
 }
 
-/* ── 規格：說明＋三支拉桿＋申請理由＋送出，下方是審核流程 ── */
+/* ── 規格的顯卡卡片：照正式的 GpuCard 在「一般使用者、機器掛著一張顯卡」時的樣子畫
+   （同一組 class 與 data-guide 錨點），不匯入 GpuCard、不發請求；選單與原因欄只動示範頁自己的狀態 ── */
+function DemoGpuCard({ t }) {
+  const [selection, setSelection] = useState(null);
+  const [reason, setReason] = useState("");
+  const moveTo = DEMO_GPU_OPTIONS.find((o) => o.mapping_id === selection?.mapping_id && o.needs_move)?.target_node;
+
+  return (
+    <div className={styles.card} data-guide="resource-spec-gpu">
+      <div className={styles.cardHeader}>
+        <h2 className={styles.cardTitle}>{t("GpuCard.title")}</h2>
+      </div>
+      <div className={styles.cardBody}>
+        <p className={gc.current}>{t("GpuCard.current", { list: DEMO_GPU_LABEL })}</p>
+        <div className={styles.field}>
+          <label htmlFor="demo-spec-gpu-gpu">{t("GpuCard.selectLabel")}</label>
+          <GpuPicker idPrefix="demo-spec-gpu" options={DEMO_GPU_OPTIONS} value={selection} onChange={setSelection} allowNone />
+        </div>
+        {moveTo && (
+          <p className={gc.moveNotice}>
+            <MIcon name="warning" size={16} />
+            <span>{t("GpuCard.moveNotice", { node: moveTo })}</span>
+          </p>
+        )}
+        <div className={styles.field}>
+          <label htmlFor="demo-spec-gpu-request-reason">{t("GpuCard.reasonLabel")}</label>
+          <textarea
+            id="demo-spec-gpu-request-reason"
+            rows={3}
+            aria-describedby="demo-spec-gpu-request-reason-hint"
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+          />
+          <span id="demo-spec-gpu-request-reason-hint" className={styles.fieldHint}>{t("GpuCard.reasonHint")}</span>
+        </div>
+        <button type="button" className={`${styles.btnPrimary} ${sl.applyBtn}`}>
+          {t("GpuCard.submit")}
+        </button>
+        <p className={gc.hint}>
+          <MIcon name="info" size={14} />
+          <span>{t("GpuCard.driverNotice")}</span>
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/* ── 規格：說明＋三支拉桿＋申請理由＋送出，接著顯卡卡片（示範機是 VM），下方是審核流程 ── */
 function DemoSpecifications({ t }) {
   const [cores, setCores] = useState(2);
   const [memory, setMemory] = useState(4096);
@@ -514,6 +571,7 @@ function DemoSpecifications({ t }) {
           </button>
         </div>
       </div>
+      <DemoGpuCard t={t} />
       <div className={styles.card}>
         <div className={styles.cardHeader}>
           <h2 className={styles.cardTitle}>{t("SpecificationsTab.reviewProcessTitle")}</h2>

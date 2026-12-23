@@ -79,6 +79,23 @@ function specRequests(m, u) {
   ];
 }
 
+// A GPU an administrator added directly to one of the user's machines (direct: true): approved and
+// applied at once, listed under the user's spec change requests. Only the section about that table adds it.
+function directGpuRequest(m, u) {
+  const admin = m.users.admin;
+  return {
+    id: "scr-05", vmid: 10405, resource_name: "llm-notebook", resource_exists: true,
+    user_id: u.id, user_email: u.email, user_full_name: u.full_name, change_type: "gpu",
+    current_cpu: null, current_memory: null, current_disk: null, requested_cpu: null, requested_memory: null, requested_disk: null,
+    current_expiry_date: null, requested_expiry_date: null,
+    current_gpus: [], requested_gpus: [{ mapping_id: "rtx-a4000", mdev_profile: null, label: "NVIDIA RTX A4000" }],
+    current_node: "pve-02", target_node: null, direct: true,
+    reason: "Direct GPU change by admin", reviewer_id: admin.id, reviewer_name: admin.full_name, review_comment: null,
+    status: "approved", apply_status: "applied", apply_error: null,
+    reviewed_at: ago(6 * D), apply_started_at: ago(6 * D), applied_at: ago(6 * D), created_at: ago(6 * D),
+  };
+}
+
 const LXC_IMAGES = [
   { volid: "local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst" },
   { volid: "local:vztmpl/ubuntu-22.04-standard_22.04-1_amd64.tar.zst" },
@@ -489,12 +506,14 @@ export default {
 
     // s11 Apply or cancel a spec change
     async (s) => {
+      s.m.state.specs = [...s.m.state.specs, directGpuRequest(s.m, s.m.users.student)];
       await s.go("/my-requests");
       const specRow = (name) => s.page.locator("section tr", { hasText: name }).first();
       const apply = specRow("ubuntu-desktop").getByRole("button", { name: s.t("Apply", "套用"), exact: true });
       const again = specRow("cuda-training").getByRole("button", { name: s.t("Apply Again", "重新套用") });
       const cancel = specRow("capstone-web").getByRole("button", { name: s.t("Cancel", "撤銷") });
-      await scrollTo(s, specRow("ubuntu-desktop").getByRole("button", { name: s.t("Cancel", "撤銷") }), "center", "end");
+      // A request that can be applied keeps Cancel in its ⋮ menu, so scroll by the Apply button.
+      await scrollTo(s, apply, "center", "end");
       await mark(s, 1, apply, { h: 300 });
       await s.click(apply, { wait: 500 });
       await s.shot(1, s.page.getByRole("alertdialog").getByRole("button", { name: s.t("Shut down and apply", "關機並套用") }));
@@ -504,6 +523,9 @@ export default {
       const specStatus = specRow("cuda-training").locator('[class*="_statusCell_"] > span');
       await mark(s, 2, [specStatus.first(), specStatus.nth(1), again], { h: 470, newFrame: true });
       await mark(s, 3, cancel, { h: 380 });
+      // A GPU change an administrator made directly: its badge sits under the change. Same screen as
+      // steps 2 and 3, so it joins their frame, which then reaches down to this last row.
+      await mark(s, 4, specRow("llm-notebook").locator('[class*="_changeCell_"]'), { h: 300 });
     },
   ]),
 };

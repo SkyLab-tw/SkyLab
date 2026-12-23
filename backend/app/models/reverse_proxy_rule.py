@@ -1,4 +1,4 @@
-﻿"""Reverse proxy rule model."""
+"""Reverse proxy rule model."""
 
 import uuid
 from datetime import datetime

@@ -20,6 +20,14 @@ from app.services.scheduling import recurrence_scheduler as rs
 class _FakeProxmox:
     def __init__(self) -> None:
         self.control_calls: list[tuple[str, int, str, str]] = []
+        # 機器在 PVE 上實際所在的節點（find_resource 回報的）
+        self.location = "pve1"
+        self.find_error: Exception | None = None
+
+    def find_resource(self, vmid: int) -> dict[str, Any]:
+        if self.find_error is not None:
+            raise self.find_error
+        return {"vmid": vmid, "node": self.location, "type": "qemu"}
 
     def control(self, node: str, vmid: int, rtype: str, action: str) -> None:
         self.control_calls.append((node, vmid, rtype, action))
@@ -100,6 +108,58 @@ def test_boot_one_lxc_syncs_platform_key(
     assert sync_calls[0]["node"] == "pve1"
     assert sync_calls[0]["vmid"] == 150
     assert "session" in sync_calls[0]
+
+
+def test_boot_one_uses_actual_node_when_recorded_one_is_stale(
+    fake_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """顯卡調整把機器搬到別的節點後，申請單上的節點過時：在實際節點開機並記 WARNING。"""
+    from app.services.resource import resource_service
+
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        resource_service,
+        "ensure_lxc_platform_key",
+        lambda **kwargs: calls.append(("key", kwargs["node"])) or True,
+    )
+    monkeypatch.setattr(
+        resource_service,
+        "ensure_lxc_login_password",
+        lambda **kwargs: calls.append(("password", kwargs["node"])),
+    )
+    fake_env["proxmox"].location = "pve2"
+
+    with caplog.at_level("WARNING", logger=rs.__name__):
+        rs._boot_one(spec=_spec(resource_type="lxc"), grace=timedelta(minutes=30))
+
+    assert fake_env["proxmox"].control_calls == [("pve2", 150, "lxc", "start")]
+    assert calls == [("key", "pve2"), ("password", "pve2")]
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "pve1" in warnings[0] and "pve2" in warnings[0] and "150" in warnings[0]
+
+
+def test_boot_one_same_node_does_not_warn(
+    fake_env: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING", logger=rs.__name__):
+        rs._boot_one(spec=_spec(), grace=timedelta(minutes=30))
+
+    assert fake_env["proxmox"].control_calls == [("pve1", 150, "qemu", "start")]
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_boot_one_lookup_failure_propagates(fake_env: dict[str, Any]) -> None:
+    """查不到機器在哪：例外往上拋（呼叫端逐台記錄），不用舊節點硬開。"""
+    fake_env["proxmox"].find_error = RuntimeError("cluster unreachable")
+
+    with pytest.raises(RuntimeError):
+        rs._boot_one(spec=_spec(), grace=timedelta(minutes=30))
+
+    assert fake_env["proxmox"].control_calls == []
+    assert fake_env["auto_stops"] == []
 
 
 def test_boot_one_without_node_does_nothing(fake_env: dict[str, Any]) -> None:

@@ -145,9 +145,13 @@ def job_message(job: JobItem, lang: str) -> PushMessage | None:
         return None
     kind_label = translate(_KIND_KEYS.get(job.kind.value, "push.kind_generic"), lang)
     title = translate(status_key, lang, kind=kind_label)
-    # 失敗／受阻時把錯誤訊息當內文，其餘用任務名稱（與前端 toast 一致）
+    # 內文與前端 JobsProvider 的通知一致：失敗／受阻用錯誤訊息；完成但有要注意的事
+    # （job.warning，例如重置後顯卡沒恢復）用那句提醒；其餘用任務名稱。
+    # 完成時的 message 可能只是審核意見或申請原因，不拿來當內文
     if job.status in (JobStatus.failed, JobStatus.blocked):
         body = job.message or job.title
+    elif job.status == JobStatus.completed:
+        body = job.warning or job.title
     else:
         body = job.title
     return PushMessage(

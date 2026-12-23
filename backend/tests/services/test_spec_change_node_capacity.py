@@ -30,6 +30,7 @@ from tests.services.test_spec_change_service_coverage import (
     _user,
     _vmid,
 )
+from tests.utils.gpu_change_fakes import persist_approved_gpu_move
 
 GIB = 1024**3
 
@@ -255,6 +256,36 @@ def test_approval_checks_the_storage_the_disk_lives_on(
         _approve(db, request, admin)
 
     assert "local-lvm" in exc.value.message
+
+
+def test_disk_growth_allows_approximate_persisted_gpu_move(
+    db: Session, cluster, no_quota, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = _user(db)
+    vmid = _vmid()
+    _resource(db, user=user, vmid=vmid)
+    cluster["managed"] = True
+    cluster["pools"] = {"node-a": [_pool("local-lvm", avail_gb=100)]}
+    request = _spec(db, user=user, vmid=vmid, requested_disk=40)
+    persist_approved_gpu_move(
+        db,
+        monkeypatch,
+        vmid=150,
+        source_node="node-b",
+        target_node="node-a",
+    )
+
+    issues = svc._node_capacity_issues(
+        db,
+        request,
+        node="node-a",
+        resource_type="qemu",
+        cores=0,
+        memory_mb=0,
+        disk_gb=20,
+    )
+
+    assert issues == []
 
 
 def test_unmanaged_storage_does_not_block_disk_growth(

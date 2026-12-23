@@ -19,7 +19,7 @@ from sqlmodel import Session
 
 from app.core.i18n import t
 from app.core.security import decrypt_value, encrypt_value
-from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
+from app.exceptions import BadRequestError, ConflictError, NotFoundError, ProxmoxError
 from app.infrastructure.proxmox import guest
 from app.infrastructure.ssh.client import generate_ed25519_keypair
 from app.repositories import resource as resource_repo
@@ -31,6 +31,7 @@ from app.schemas.resource_settings import (
     SshKeyRegenerateResponse,
 )
 from app.services.proxmox import proxmox_service
+from app.services.resource import operation_lease_service
 from app.services.resource._guest_helpers import (
     is_running,
     read_config,
@@ -38,6 +39,7 @@ from app.services.resource._guest_helpers import (
 )
 from app.services.template import password_policy
 from app.services.user import audit_service
+from app.services.vm import gpu_change_guard
 from app.utils.login_password import (
     generate_login_password,
     hash_login_password,
@@ -111,6 +113,8 @@ def _qemu_write_keys(resource_info: dict[str, Any], vmid: int, keys: list[str]) 
             )
         else:
             proxmox_service.update_config(node, vmid, "qemu", delete="sshkeys")
+    except ConflictError:
+        raise
     except Exception as exc:
         logger.error("Failed to update sshkeys for %s: %s", vmid, exc)
         raise ProxmoxError(
@@ -118,14 +122,19 @@ def _qemu_write_keys(resource_info: dict[str, Any], vmid: int, keys: list[str]) 
         )
 
 
-def _qemu_reboot_to_apply(resource_info: dict[str, Any], vmid: int) -> str | None:
+def _qemu_reboot_to_apply(
+    session: Session, resource_info: dict[str, Any], vmid: int
+) -> str | None:
     """執行中的 VM 送出 PVE reboot 讓 cloud-init 套用新設定。
 
     回傳 None 表示已送出；失敗回傳錯誤字串（設定已寫入，呼叫端提示手動重開，
     不讓整個重設失敗）。
     """
     try:
+        operation_lease_service.ensure_current_owner(session, vmid)
         proxmox_service.control(resource_info["node"], vmid, "qemu", "reboot")
+    except ConflictError:
+        raise
     except Exception as exc:
         logger.warning("VM %s: reboot after password reset failed: %s", vmid, exc)
         return str(exc)
@@ -298,6 +307,7 @@ def get_ssh_key(
     )
 
 
+@operation_lease_service.leased_writer("credential_reset_password")
 def reset_password(
     *,
     session: Session,
@@ -306,6 +316,8 @@ def reset_password(
     user_id: uuid.UUID,
     password: str | None,
 ) -> PasswordResetResponse:
+    # 寫 cipassword、執行中的 VM 還會重開機：顯卡調整套用中一律擋下
+    gpu_change_guard.ensure_not_applying(session, vmid)
     db_resource = _get_db_resource(session, vmid)
     rtype = resource_type(resource_info)
     new_password = password or generate_login_password()
@@ -322,7 +334,10 @@ def reset_password(
         ):
             password_policy.require_windows_password(password)
         try:
+            operation_lease_service.ensure_current_owner(session, vmid)
             proxmox_service.update_config(node, vmid, "qemu", cipassword=new_password)
+        except ConflictError:
+            raise
         except Exception as exc:
             logger.error("Failed to set cipassword for %s: %s", vmid, exc)
             raise ProxmoxError(
@@ -330,7 +345,7 @@ def reset_password(
             )
         applied = False
         if is_running(resource_info):
-            reboot_error = _qemu_reboot_to_apply(resource_info, vmid)
+            reboot_error = _qemu_reboot_to_apply(session, resource_info, vmid)
             rebooting = reboot_error is None
             message = (
                 t("resource_settings.passwordRebooting")
@@ -342,6 +357,7 @@ def reset_password(
     else:
         _require_lxc_running(resource_info)
         # 密碼走 stdin：串進指令列會留在節點的 ps 與 shell 紀錄裡
+        operation_lease_service.ensure_current_owner(session, vmid)
         _lxc_exec(
             resource_info,
             vmid,
@@ -382,6 +398,7 @@ def reset_password(
     )
 
 
+@operation_lease_service.leased_writer("credential_regenerate_key")
 def regenerate_ssh_key(
     *,
     session: Session,
@@ -389,6 +406,7 @@ def regenerate_ssh_key(
     resource_info: dict[str, Any],
     user_id: uuid.UUID,
 ) -> SshKeyRegenerateResponse:
+    gpu_change_guard.ensure_not_applying(session, vmid)
     db_resource = _get_db_resource(session, vmid)
     rtype = resource_type(resource_info)
     old_public = db_resource.ssh_public_key
@@ -401,6 +419,7 @@ def regenerate_ssh_key(
         if not old_public or _key_identity(k) != _key_identity(old_public)
     ]
     keys.append(public_key)
+    operation_lease_service.ensure_current_owner(session, vmid)
     applied = _write_keys(resource_info, vmid, rtype, _dedupe(keys))
 
     db_resource.ssh_public_key = public_key
@@ -450,6 +469,7 @@ def _keys_message(applied: bool) -> str:
     )
 
 
+@operation_lease_service.leased_writer("credential_add_key")
 def add_authorized_key(
     *,
     session: Session,
@@ -458,12 +478,14 @@ def add_authorized_key(
     user_id: uuid.UUID,
     public_key: str,
 ) -> AuthorizedKeysResponse:
+    gpu_change_guard.ensure_not_applying(session, vmid)
     _get_db_resource(session, vmid)
     rtype = resource_type(resource_info)
     keys = _current_keys(resource_info, vmid, rtype)
     if any(_key_identity(k) == _key_identity(public_key) for k in keys):
         raise BadRequestError(t("resource_settings.keyAlreadyAuthorized"))
     keys.append(public_key)
+    operation_lease_service.ensure_current_owner(session, vmid)
     applied = _write_keys(resource_info, vmid, rtype, _dedupe(keys))
     audit_service.log_action(
         session=session,
@@ -480,6 +502,7 @@ def add_authorized_key(
     )
 
 
+@operation_lease_service.leased_writer("credential_remove_key")
 def remove_authorized_key(
     *,
     session: Session,
@@ -488,6 +511,7 @@ def remove_authorized_key(
     user_id: uuid.UUID,
     public_key: str,
 ) -> AuthorizedKeysResponse:
+    gpu_change_guard.ensure_not_applying(session, vmid)
     db_resource = _get_db_resource(session, vmid)
     rtype = resource_type(resource_info)
     ident = _key_identity(public_key)
@@ -500,6 +524,7 @@ def remove_authorized_key(
     remaining = [k for k in keys if _key_identity(k) != ident]
     if len(remaining) == len(keys):
         raise NotFoundError(t("resource_settings.keyNotFound"))
+    operation_lease_service.ensure_current_owner(session, vmid)
     applied = _write_keys(resource_info, vmid, rtype, remaining)
     audit_service.log_action(
         session=session,

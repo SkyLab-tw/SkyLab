@@ -64,6 +64,7 @@ schema 維持在第三正規化（3NF）。每個階段各解決一類問題：
 | 金鑰呼叫的 `ai_api_usage.user_id` | 用量表資料量大，查詢都依使用者過濾 | `fk_ai_api_usage_credential_owner`。 |
 | vmid 快照加資源連結（`audit_logs`、`deletion_requests`、`spec_change_requests`、`ip_allocation`） | Proxmox 會回收 VMID。`vmid` 記下當時用的編號；`resource_vmid` 連到那一台資源，資源刪除後變成 `NULL`。`resource_vmid` 無法由 `vmid` 推導。 | `ck_<table>_resource_vmid_matches`；寫入一律經由 `linked_resource_vmid()`。 |
 | 快照欄位：`spec_change_requests.current_*`、`deletion_requests.name / node / resource_type`、`mining_incidents.node / resource_type`、`vm_requests.vmid` | 記錄申請或事件建立當下的狀態；來源之後可能改變或消失 | 只寫一次、之後不更新；它們是歷史紀錄，不是快取。 |
+| 顯卡調整：`spec_change_request_gpus` 中 `current` 那一側的列，以及 `spec_change_requests.target_node` | 機器原本掛的顯卡、要搬去的節點，都是最近一次對照 PVE 的結果。實際狀態在 PVE 上，但申請審核、我的申請與背景任務要顯示「調整前 → 調整後」，不能每一列都去問 PVE；已核准的調整佔的名額也是算在 `target_node` 上。和上面的快照欄位不同，申請還沒結束時這些會重寫，因為從送出到套用之間機器可能變了 | 只由 `spec_change_service` 寫入：建立申請時寫一次，之後在核准時、以及每次開始套用時（包括重新套用）經由 `_store_gpu_validation` 再寫，每次都照當下 PVE 回報的狀態。套用完成後就不再動。`requested` 那一側只在建立申請時寫一次。寫入它們的 repository 函式（`replace_spec_change_gpus`、`set_spec_change_target_node`）沒有其他呼叫端。 |
 | `wireguard_peers.config_fingerprint` | 使用者下載的 WireGuard 設定檔內容（通道位址、Gateway 公鑰、端點、路由、keepalive）的 SHA-256。這些設定存在別處（`.env`、IP 管理的子網、Gateway 本身），之後可能改變，這一欄就是拿來跟改變後的設定比對的 | 只由 `wireguard_manual_config_service.register` 寫入，和開出這份檔案的租約在同一個 commit；啟用時拿它來比對，從不更新。`wgcfgfp01` 之前的列是 `NULL`。 |
 | `resources.trash_snapshot` | 機器移到資源回收桶當下記下來的兩樣東西：PVE 上的名稱與類型（回收桶清單不必為每台機器去問 PVE），以及連結的申請單被標成「已消耗」之前的欄位值（還原時照這份寫回）。機器在回收桶期間 PVE 上的名稱不會變，申請單的原值之後也無法從現況推回 | 只由 `machine_trash.move_to_trash` 寫入一次；`machine_trash.restore_machine` 用完就清成 `NULL`。不在回收桶的機器一律是 `NULL`。 |
 | `trashed_backups.description / backup_created_at` | 備份移到資源回收桶當下，從 PVE 抄下來的說明與建立時間。真正的值在 PVE 的備份檔上，但回收桶清單不能為每一份備份去問一次 PVE | 只在 `backup_service.delete_backup` 寫入一次，之後不更新；備份在回收桶期間無法編輯說明。 |
@@ -193,3 +194,32 @@ batch 的 `timing.total_seconds` 為接受執行到所有 child runs 進入終�
 要讓另一種資料也能進回收桶：模型繼承 `Trashable` 並在 migration 加兩個欄位與外鍵；該功能的刪除改成 `mark_trashed`，原本的硬刪留成給永久刪除用的函式；在 `services/recycle_bin/handlers/` 加一個 handler 並登記到 `TrashKind` 與 `HANDLERS`；前端三個語系加 `RecycleBinPage.kind.<種類>`；最後逐一檢查讀這張表的查詢，哪些應該把回收桶裡的列算進去。
 
 降版會拿掉這些欄位與 `trashed_backups`，並把兩個索引改回原樣。當時還在回收桶裡的東西會變回一般資料重新出現（帳號除外，它的 `deleted_at` 還在），回收桶裡的備份回到備份清單。若回收桶裡的群組與現有群組同名，或同一週同時有回收桶裡的檢查與新的檢查，索引建不回去，降版會停下來並列出是哪些；先到資源回收桶還原或永久刪除再降版。
+
+## 顯卡調整（`gpuchg01`）
+
+虛擬機的顯卡經由自己的一種規格調整申請來改：擁有者申請一張（或不要顯卡），管理員可以直接加上或移除好幾張，一台最多 16 張（用法見[資源詳情](/zh-TW/manual/resource-detail)的「申請或調整顯卡」）。管理員直接調整也存成一張申請，建立時就是已核准，擁有者才看得到進度、也能重新套用。`gpuchg01_spec_change_gpu` 做了下面這些變更。
+
+| 變更 | 原因 |
+| --- | --- |
+| `specchangetype` 多一個值 `gpu` | 顯卡調整是另一種申請；它的 CPU、記憶體、磁碟與到期日欄位都是 `NULL`。 |
+| `spec_change_requests.target_node`（選填，最多 255 字元） | 機器要搬去哪個節點，申請的每一張顯卡在那裡才都有空位。`NULL` 表示不搬。什麼時候會重寫見上面的「刻意保留的冗餘」。 |
+| `spec_change_requests.direct`（布林值，`NOT NULL`，預設 `false`；既有的列補 `false`） | 標示管理員直接做的調整。建立時就是已核准，擁有者可以重新套用，只有管理員可以撤銷。 |
+| 新表 `spec_change_request_gpus`：`id`；`request_id`（參照 `spec_change_requests.id`，`ON DELETE CASCADE`，索引 `ix_spec_change_request_gpus_request_id`）；`side`；`position`；`mapping_id`（最多 128 字元）；`mdev_profile`（選填，最多 64 字元，直通時為空） | 申請的顯卡清單，一張顯卡一列，一台機器才能有好幾張。`side` 是 `current`（機器原本掛的）或 `requested`（調整後要掛的），存成字串並以 `ck_spec_change_request_gpus_side` 檢查，不另建 PostgreSQL enum；`position`（`ck_spec_change_request_gpus_position`：`>= 0`）決定順序，`uq_spec_change_request_gpus_slot` 讓 `(request_id, side, position)` 不重複。最多 16 張由服務層檢查，資料庫不檢查。 |
+
+機器實際掛著哪些顯卡一律讀 PVE；這些列只描述申請。重置、快照回滾或從備份還原之後，機器應該掛的是它最近一次已套用的顯卡調整的 `requested` 清單。
+
+這個 migration 升版、降版都可以重複執行。降版會先刪掉所有顯卡調整（比對的是 `change_type::text`，所以從沒有這個值的資料庫也能跑），它們的顯卡列經由 cascade 一起刪除，再拿掉這張表與那兩個欄位。`gpu` 這個 enum 值會留著，因為 PostgreSQL 不能刪除 enum 值；降版後的程式不會用到它。PVE 上已經掛著的顯卡不受影響。
+
+## 操作租約與 GPU 搬移預留（`oplease01_vm_ops`、`oplease02_pending_tasks`、`oplease03_legacy_backfill`、`gpustor01_gpu_move_storage`）
+
+`resource_operation_leases` 是跨程式、以 VM 為範圍的 PVE 設定變更互斥鎖。原有欄位為 `vmid`（主鍵）、`operation`、`owner`（本次操作的唯一 token）與 `expires_at`（帶時區），並有 `ix_resource_operation_leases_expires_at` 索引。取得與釋放都是短交易，PVE 呼叫在取得交易 commit 後執行；過期列只有在沒有持久的待處理任務圍欄，且沒有仍在作用中的待處理工作階段時，才可由其他操作接管；舊擁有者也不能釋放別人的租約。
+
+`oplease02_pending_tasks` 新增 `resource_operation_leases.pending_tasks`，它是不可為 NULL 的 JSON 文字欄位，新插入資料列的預設值是 `[]`。每一筆項目都會紀錄 UPID、節點、擁有者、操作、等待狀態，以及其工作階段是否仍在作用中。每一個任務提交都有唯一的 `fence_id`（包含未知暫存圍欄）；後備寫入與 compare-and-swap 移除都依這個 id 識別，不把空的 task/node 組合當成共享身分。在產生 PVE 任務的呼叫之前，租約會先寫入帶有該 `fence_id` 的未知暫存圍欄；一般或擁有者範圍的寫入其中一項成功後，才允許呼叫 PVE。PVE 回傳的 UPID 會取代同一個暫存項目，因此租約過期或被取代也不會暴露未經圍欄的 UPID。已知的 UPID 只有在 PVE 回報已停止，而且擁有者／操作範圍的 compare-and-swap 仍然相符時，才可以清除。未知或空的 UPID，以及損壞的圍欄資料，都必須 fail closed。僅憑過期不能釋放仍在作用中的工作階段；工作階段停用後，若已知 UPID 已確認停止，才可以重新協調。任務登記失敗時，操作會中止，並嘗試以擁有者範圍的持久化後備寫入，不會只依賴記憶體中的圍欄繼續執行；如果兩個送出前寫入都失敗，則不呼叫 PVE。多個未解析的未知暫存圍欄會保持獨立，互不覆蓋。
+
+`oplease02_pending_tasks` 這個 migration 會在新增欄位時，為那個欄位加入前已存在的每一個資料列補上未知的舊版圍欄（`task_id=""`、`node=""`、`unknown=true`、`legacy=true`）。`oplease03_legacy_backfill` 則處理已套用較舊 migration、欄位已存在但資料列仍是 `[]` 的資料庫：它會保守地為那次升版時仍為空的每一個資料列補上圍欄，因為前一個版本只在程式記憶體中保存進行中的 UPID，而且沒有建立時間可證明資料列已閒置。非空的已知或未知圍欄不會被覆寫。這些資料列在管理員檢查 PVE 並明確清除圍欄之前，不能被接管或釋放。內部的 `resource_operation_lease_migration_markers` 會記錄 backfill 狀態，並在降版時記錄修正版本降版邊界的租約資料列快照。沒有中間降版而重複升版時，不會再次為已重新協調或新建立的資料列圍欄。降版到 `oplease02` 會保留 marker 與圍欄，並記錄該邊界；較舊程式隨後可能建立新的 `[]` 資料列或清除現有圍欄。重新升版時，會為快照後新增或變更的 `[]` 資料列補上圍欄，同時保留降版邊界時已閒置或已重新協調的資料列，以及所有非空圍欄。之前 revision 沒有快照的 marker 會觸發保守的整體空列 backfill。新資料列的伺服器預設值仍是 `[]`；`oplease02` 欄位降版仍會刪除該欄位。
+
+`spec_change_requests.target_storage` 是可為 NULL、最長 255 字元的文字欄位。對 GPU 搬移而言，`NULL` 是舊資料尚未 backfill 的狀態（不搬移的申請也會維持 NULL）；`""` 是明確的共用磁碟 sentinel，表示搬移沒有本機磁碟、也不需要目標 pool；非空值是實際選定的目標 storage。核准／backfill 與套用會在 allocation transaction 中重新驗證搬移申請。GPU 預留以 `(connection_id, node, mapping_id, mdev_profile)` 為範圍；GPU 搬移的 storage 檢查使用 exact VM 足跡，讀不到時 fail closed，不退回只有開機碟的 `maxdisk`；一般 placement 預覽仍保留既有近似語意。
+
+## 取消元資料（`cancel01_spec_change`）
+
+`cancel01_spec_change` 新增可為 NULL 的 `cancelled_by_id`（參照 `user.id`、`ON DELETE SET NULL` 並建立索引）、帶時區的 `cancelled_at` 與 `cancel_comment`。透過取消 API 會紀錄取消者、取消時間與取消備註，同時保留原始的 `reviewer_id` 與 `reviewed_at`；為相容舊版用戶端，`review_comment` 會被取消標記覆寫，原始審核備註因此不會保留。部分自動取消路徑可能沒有取消者，因此 `cancelled_by_id` 可為 NULL。migration 可重複執行，父版本是 `gpustor01_gpu_move_storage`。

@@ -17,6 +17,7 @@ from app.core.i18n import t
 from app.exceptions import BadRequestError
 from app.models import SpecChangeType
 from app.schemas.spec_change_request import SpecChangeRequestCreate
+from app.services.proxmox import gpu_assignment_service
 from app.services.resource import expiry_service
 from app.services.vm import spec_change_service as scs
 
@@ -42,12 +43,11 @@ def _request_in(requested: date | None) -> SpecChangeRequestCreate:
     )
 
 
-def _window(end_date: date, *, gpu: str | None = None) -> SimpleNamespace:
+def _window(end_date: date) -> SimpleNamespace:
     """核准使用時段的申請：end_at 落在 end_date 當天（模擬表單的 end-of-day）。"""
     return SimpleNamespace(
         id=uuid.uuid4(),
         vmid=150,
-        gpu_mapping_id=gpu,
         start_at=datetime.now(timezone.utc) - timedelta(days=30),
         end_at=datetime.combine(end_date, datetime.min.time(), tzinfo=timezone.utc)
         + timedelta(hours=15, minutes=59, seconds=59),
@@ -107,16 +107,19 @@ def test_expiry_must_be_after_current(resource: SimpleNamespace) -> None:
 
 def test_expiry_must_be_future_and_within_limit(resource: SimpleNamespace) -> None:
     resource.expiry_date = None
+    # 生產端以 UTC 日期判斷未來；本機是 UTC+8，凌晨時 date.today() 已比
+    # UTC 日期晚一天，寫 date.today() 會誤判為未來。用 UTC 日期取邊界。
+    utc_today = datetime.now(timezone.utc).date()
     with pytest.raises(BadRequestError):
         scs._validate_expiry_request(
-            session=None, vmid=150, request_in=_request_in(date.today())
+            session=None, vmid=150, request_in=_request_in(utc_today)
         )
     with pytest.raises(BadRequestError):
         scs._validate_expiry_request(
             session=None,
             vmid=150,
             request_in=_request_in(
-                date.today() + timedelta(days=scs.EXPIRY_MAX_EXTENSION_DAYS + 1)
+                utc_today + timedelta(days=scs.EXPIRY_MAX_EXTENSION_DAYS + 1)
             ),
         )
 
@@ -256,12 +259,22 @@ def test_apply_moves_both_clocks_but_never_backwards(
     assert resource.expiry_date == later
 
 
+def _card_attached(monkeypatch: pytest.MonkeyPatch, *mapping_ids: str) -> None:
+    """PVE 上這台（vmid 150）實際掛的顯卡。"""
+    monkeypatch.setattr(
+        gpu_assignment_service,
+        "attached_mapping_ids",
+        lambda vmid: list(mapping_ids) if vmid == 150 else [],
+    )
+
+
 def test_gpu_window_conflict_blocks_validation_and_apply(
     resource: SimpleNamespace, window, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     resource.expiry_date = None
-    request = _window(date.today() - timedelta(days=1), gpu="gpu-h200-0")
+    request = _window(date.today() - timedelta(days=1))
     window["request"] = request
+    _card_attached(monkeypatch, "gpu-h200-0")
     other = _window(date.today() + timedelta(days=40))
     captured: dict[str, object] = {}
 
@@ -291,6 +304,45 @@ def test_gpu_window_conflict_blocks_validation_and_apply(
         )
     # 衝突時什麼都不該動
     assert request.end_at.date() == date.today() - timedelta(days=1)
+
+
+@pytest.mark.parametrize("no_expiry", [False, True])
+def test_expiry_origin_still_excludes_the_machines_own_request(
+    resource: SimpleNamespace,
+    window,
+    monkeypatch: pytest.MonkeyPatch,
+    no_expiry: bool,
+) -> None:
+    """時段沒有結束時間、靠到期日結束：起點是到期日那天的最後一刻，但仍排除這台
+    自己的申請（不論它有沒有結束時間），不會撞到自己建機時的預約。"""
+    own = _window(date.today())
+    own.end_at = None
+    window["request"] = own
+    _card_attached(monkeypatch, "gpu-h200-0")
+    captured: dict[str, object] = {}
+
+    def fake_overlap(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(
+        expiry_service.vm_request_repo,
+        "get_unprovisioned_gpu_requests_overlapping_window",
+        fake_overlap,
+    )
+
+    scs._validate_expiry_request(
+        session=None,
+        vmid=150,
+        request_in=(
+            _no_expiry_request()
+            if no_expiry
+            else _request_in(resource.expiry_date + timedelta(days=20))
+        ),
+    )
+
+    assert captured["exclude_request_id"] == own.id
+    assert captured["window_start"] == expiry_service.end_of_day(resource.expiry_date)
 
 
 def test_non_gpu_window_skips_gpu_check(
@@ -336,7 +388,8 @@ def test_gpu_conflict_with_open_ended_reservation_is_reported(
 ) -> None:
     """對方的預約沒有結束時間（無期限）時也要能回報，訊息給的是對方從哪天開始。"""
     resource.expiry_date = None
-    window["request"] = _window(date.today() - timedelta(days=1), gpu="gpu-h200-0")
+    window["request"] = _window(date.today() - timedelta(days=1))
+    _card_attached(monkeypatch, "gpu-h200-0")
     other = _window(date.today() + timedelta(days=40))
     other.start_at = datetime.now(timezone.utc) + timedelta(days=20)
     other.end_at = None
@@ -446,8 +499,9 @@ def test_no_expiry_is_blocked_by_any_later_gpu_reservation(
     resource: SimpleNamespace, window, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     resource.expiry_date = None
-    request = _window(date.today() + timedelta(days=5), gpu="gpu-h200-0")
+    request = _window(date.today() + timedelta(days=5))
     window["request"] = request
+    _card_attached(monkeypatch, "gpu-h200-0")
     other = _window(date.today() + timedelta(days=400))
     other.start_at = datetime.now(timezone.utc) + timedelta(days=390)
     captured: dict[str, object] = {}

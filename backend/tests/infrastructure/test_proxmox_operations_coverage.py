@@ -380,9 +380,10 @@ def test_list_iso_images(monkeypatch: pytest.MonkeyPatch) -> None:
     ]
 
 
-def test_resize_snapshots_rrd_and_tickets(api: MagicMock) -> None:
+def test_resize_snapshots_rrd_and_tickets(api: MagicMock, waits: list) -> None:
     node = api.nodes.return_value
     qemu = node.qemu.return_value
+    qemu.resize.put.return_value = "UPID:resize"
     qemu.snapshot.get.return_value = [{"name": "s1"}]
     qemu.rrddata.get.return_value = [{"cpu": 0.1}]
     node.rrddata.get.return_value = [{"loadavg": 1}]
@@ -390,6 +391,7 @@ def test_resize_snapshots_rrd_and_tickets(api: MagicMock) -> None:
 
     ops.resize_disk("pve1", 100, "qemu", "scsi0", "+5G")
     qemu.resize.put.assert_called_once_with(disk="scsi0", size="+5G")
+    assert waits == [("pve1", "UPID:resize", {})]
     assert ops.list_snapshots("pve1", 100, "qemu") == [{"name": "s1"}]
     assert ops.get_rrd_data("pve1", 100, "qemu", "hour") == [{"cpu": 0.1}]
     assert ops.get_node_rrd_data("pve1", "day") == [{"loadavg": 1}]

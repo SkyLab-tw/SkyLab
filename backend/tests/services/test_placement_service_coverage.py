@@ -7,11 +7,14 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from sqlmodel import Session, SQLModel, create_engine
 
 from app.domain.placement.models import PlacementTuning, WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity, PlacementRequest
 from app.models import VMProvisioningStatus, VMRequest, VMRequestStatus
-from app.services.vm import placement_service, placement_support
+from app.services.vm import pending_capacity, placement_service, placement_support
+from app.services.vm.pending_capacity import CapacityError, PendingMachine
+from tests.utils.gpu_change_fakes import persist_approved_gpu_move
 
 GIB = 1024**3
 START = datetime(2026, 10, 1, 8, 0, tzinfo=UTC)
@@ -188,6 +191,68 @@ def test_select_reserved_target_node_with_no_feasible_node(env) -> None:
 # ---------------------------------------------------------------------------
 # 無期限（沒有結束時間）的申請
 # ---------------------------------------------------------------------------
+
+
+def test_overfull_reservation_is_structured_capacity_error(env) -> None:
+    env.managed = True
+    env.pools = {
+        "pve1": [_pool("local-lvm", total_gb=100, avail_gb=40)],
+    }
+    machine = PendingMachine(
+        "pve1", 0, 0, 60, "vm", target_storage="local-lvm"
+    )
+
+    with pytest.raises(CapacityError):
+        placement_service._storage_pool_state_with_machines(
+            session=None, node_names=["pve1"], machines=[machine]
+        )
+
+
+def test_gpu_move_without_selected_pool_is_structured_error_even_with_zero_disk(
+    env,
+) -> None:
+    env.managed = True
+    machine = PendingMachine(
+        "pve1", 0, 0, 0, "vm", target_storage=None, gpu_move=True
+    )
+
+    with pytest.raises(CapacityError):
+        placement_service._storage_pool_state_with_machines(
+            session=None, node_names=["pve1"], machines=[machine]
+        )
+
+
+def test_persisted_gpu_move_with_approximate_disk_does_not_block_placement(
+    monkeypatch,
+) -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        persist_approved_gpu_move(session, monkeypatch, target_node="pve1")
+        monkeypatch.setattr(placement_support, "load_cluster_state", lambda: ([], []))
+        # The real default ledger reads the persisted row and keeps its
+        # approximate maxdisk instead of requiring an exact-footprint override.
+        machines = pending_capacity.request_external_load(session, active_at=START)
+        assert len(machines) == 1
+        assert machines[0].target_storage == "local-lvm"
+        assert machines[0].gpu_move_disk_exact is False
+        pools = {"pve1": [_pool("local-lvm", total_gb=100, avail_gb=100)]}
+        monkeypatch.setattr(
+            placement_support,
+            "build_storage_pool_state",
+            lambda *, session, node_names: (pools, True),
+        )
+        policy = placement_service.placement_policy
+        monkeypatch.setattr(policy, "get_overcommit_ratios", lambda _s: (1.0, 1.0))
+        monkeypatch.setattr(
+            policy, "get_placement_tuning", lambda *, session: TUNING
+        )
+
+        placement_service._storage_pool_state_with_machines(
+            session=session, node_names=["pve1"], machines=machines
+        )
+
+        assert pools["pve1"][0].avail_gb == 90
 
 
 def test_open_ended_request_window_runs_from_its_start() -> None:

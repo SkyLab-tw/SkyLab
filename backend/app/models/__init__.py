@@ -54,11 +54,17 @@ from .quota_config import QuotaConfig
 from .registration_policy import RegistrationPolicy
 from .resource import Resource
 from .resource_network import ResourceNetwork
+from .resource_operation_lease import (
+    ResourceOperationLease,
+    ResourceOperationLeaseMigrationMarker,
+)
 from .resource_quota import ResourceQuota
 from .resource_share import ResourceShare
 from .reverse_proxy_rule import ReverseProxyRule
 from .spec_change_request import (
+    SpecChangeGpuSide,
     SpecChangeRequest,
+    SpecChangeRequestGpu,
     SpecChangeRequestStatus,
     SpecChangeType,
 )
@@ -170,6 +176,8 @@ __all__ = [
     # Resource
     "Resource",
     "ResourceNetwork",
+    "ResourceOperationLease",
+    "ResourceOperationLeaseMigrationMarker",
     "ResourceQuota",
     "ResourceShare",
     "QuotaConfig",
@@ -195,7 +203,9 @@ __all__ = [
     "PushSubscription",
     "WebPushConfig",
     # Spec Change Request
+    "SpecChangeGpuSide",
     "SpecChangeRequest",
+    "SpecChangeRequestGpu",
     "SpecChangeRequestStatus",
     "SpecChangeType",
     # Proxmox Config

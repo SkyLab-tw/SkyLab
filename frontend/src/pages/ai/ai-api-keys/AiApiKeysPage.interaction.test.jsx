@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { formatDate, formatDateTime } from "../../../utils/formatDate";
 import AiApiKeysPage from "./AiApiKeysPage";
 
 const mocks = vi.hoisted(() => ({
@@ -272,7 +273,7 @@ describe("窄版收欄", () => {
     const detailLabels = () => [...host.querySelectorAll("[data-card-part='details'] dt")].map((dt) => dt.textContent);
     const detailValues = () => [...host.querySelectorAll("[data-card-part='details'] dd")].map((dd) => dd.textContent);
 
-    test("卡片：名稱＋「擁有者 · 活動」一行、狀態徽章、撤銷鈕；擁有者全名＋Email、用途、帳號額度、建立日期點卡片展開", async () => {
+    test("卡片：名稱＋「擁有者 · 活動」一行、狀態徽章、撤銷鈕；擁有者全名＋Email、用途、帳號額度、建立日期、到期日期點卡片展開", async () => {
       await renderAt(325, { ...detailed, rate_limit: 20 });
 
       expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
@@ -292,13 +293,15 @@ describe("窄版收欄", () => {
       await act(async () => { name.click(); });
       expect(detailLabels()).toEqual([
         "AiApiKeysPage.detailOwner", "AiApiKeysPage.detailPurpose",
-        "AiApiKeysPage.colQuota", "AiApiKeysPage.colCreatedAt",
+        "AiApiKeysPage.colQuota", "AiApiKeysPage.colCreatedAt", "AiApiKeysPage.colExpiry",
       ]);
-      const [owner, purpose, quota] = detailValues();
+      const [owner, purpose, quota, , expiry] = detailValues();
       expect(owner).toBe("王小明 · a@campus.edu.tw");
       expect(purpose).toBe("期末專題");
       /* 欄名已經是「帳號額度」：只寫數值，不再畫狀態徽章 */
       expect(quota).toBe("AiApiKeysPage.quotaPerMinuteValue");
+      /* 這把金鑰沒有期限 */
+      expect(expiry).toBe("AiApiKeysPage.expiryNever");
     });
 
     test("沒用過的金鑰寫「尚未使用」；已停用的金鑰沒有撤銷鈕，卡片上不留「—」", async () => {
@@ -309,6 +312,137 @@ describe("窄版收欄", () => {
       expect(name.textContent).not.toContain("AiApiKeysPage.detailActivity");
       expect(actions.textContent).toBe("");
     });
+  });
+});
+
+describe("到期日期", () => {
+  const expiresAt = "2027-01-18T06:30:00Z";
+  const key = {
+    id: "k1",
+    api_key_name: "lab-key",
+    status: "active",
+    inactive_reason: null,
+    user_full_name: "王小明",
+    user_email: "a@campus.edu.tw",
+    request_purpose: "期末專題",
+    last_used_at: "2026-11-17T06:30:00Z",
+    created_at: "2026-11-01T06:30:00Z",
+    expires_at: expiresAt,
+  };
+  const headers = () => [...host.querySelectorAll("thead th")].map((th) => th.textContent);
+  const cellAt = (index) => host.querySelectorAll("tbody td")[index];
+
+  async function renderAt(width, item = key) {
+    mocks.listAllCredentials.mockResolvedValue({ data: [item], count: 1 });
+    setTableWidth(width);
+    await act(async () => root.render(withQueryClient(<AiApiKeysPage />, createTestQueryClient())));
+    await flush();
+  }
+
+  test("寬螢幕（約 1300px）：到期日期自己一欄，排在建立日期後面，只寫日期、完整時間在 title", async () => {
+    await renderAt(1300);
+
+    expect(headers()).toEqual([
+      "AiApiKeysPage.colName", "AiApiKeysPage.detailOwner", "AiApiKeysPage.detailPurpose", "AiApiKeysPage.detailActivity",
+      "AiApiKeysPage.colStatus", "AiApiKeysPage.colCreatedAt", "AiApiKeysPage.colExpiry", "AiApiKeysPage.colActions",
+    ]);
+    const expiry = cellAt(6);
+    expect(expiry.textContent).toBe(formatDate(expiresAt));
+    expect(expiry.querySelector(`[title="${formatDateTime(expiresAt)}"]`)).not.toBeNull();
+    /* 有自己的欄就不在狀態底下再寫一次 */
+    expect(cellAt(4).textContent).not.toContain("AiApiKeysPage.colExpiry");
+  });
+
+  test("只收得起建立日期（約 1150px）：到期日期還是一欄，建立日期接在活動底下", async () => {
+    await renderAt(1150);
+
+    expect(headers()).toEqual([
+      "AiApiKeysPage.colName", "AiApiKeysPage.detailOwner", "AiApiKeysPage.detailPurpose", "AiApiKeysPage.detailActivity",
+      "AiApiKeysPage.colStatus", "AiApiKeysPage.colExpiry", "AiApiKeysPage.colActions",
+    ]);
+    expect(cellAt(3).textContent).toContain("AiApiKeysPage.colCreatedAt");
+    expect(cellAt(5).textContent).toBe(formatDate(expiresAt));
+  });
+
+  test("1440（約 1003px）：建立日期、到期日期都收起，到期日期加欄名排在狀態底下", async () => {
+    await renderAt(1003);
+
+    expect(headers()).toEqual([
+      "AiApiKeysPage.colName", "AiApiKeysPage.detailOwner", "AiApiKeysPage.detailPurpose", "AiApiKeysPage.detailActivity",
+      "AiApiKeysPage.colStatus", "AiApiKeysPage.colActions",
+    ]);
+    const status = cellAt(4);
+    expect(status.textContent).toContain(`AiApiKeysPage.colExpiry ${formatDate(expiresAt)}`);
+    expect(status.querySelector(`[title="${formatDateTime(expiresAt)}"]`)).not.toBeNull();
+    /* 建立日期照舊跟著活動，不搬到狀態底下 */
+    expect(cellAt(3).textContent).toContain("AiApiKeysPage.colCreatedAt");
+    expect(status.textContent).not.toContain("AiApiKeysPage.colCreatedAt");
+    expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
+  });
+
+  test("開著 AI 助手（約 567px）：三個時間依先後（建立→最後使用→到期）排在狀態底下", async () => {
+    await renderAt(567);
+
+    const status = cellAt(1).textContent;
+    const created = status.indexOf("AiApiKeysPage.colCreatedAt");
+    const activity = status.indexOf("AiApiKeysPage.detailActivity");
+    const expiry = status.indexOf("AiApiKeysPage.colExpiry");
+    expect(created).toBeGreaterThan(-1);
+    expect(activity).toBeGreaterThan(created);
+    expect(expiry).toBeGreaterThan(activity);
+  });
+
+  test("永不過期的金鑰寫「永不過期」；收進狀態底下時本身看得懂，不加欄名", async () => {
+    await renderAt(1300, { ...key, expires_at: null });
+    expect(cellAt(6).textContent).toBe("AiApiKeysPage.expiryNever");
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await renderAt(1003, { ...key, expires_at: null });
+    const status = cellAt(4).textContent;
+    expect(status).toContain("AiApiKeysPage.expiryNever");
+    expect(status).not.toContain("AiApiKeysPage.colExpiry");
+  });
+
+  test("因為過期才停用的金鑰標「已過期」：自己一欄時寫在日期底下，收起時取代欄名", async () => {
+    const expired = { ...key, status: "inactive", inactive_reason: "expired", expires_at: "2026-11-02T06:30:00Z" };
+    await renderAt(1300, expired);
+    expect(cellAt(6).textContent).toBe(`${formatDate(expired.expires_at)}AiApiKeysPage.expiryExpired`);
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await renderAt(1003, expired);
+    const status = cellAt(4).textContent;
+    expect(status).toContain(`AiApiKeysPage.expiryExpired ${formatDate(expired.expires_at)}`);
+    expect(status).not.toContain("AiApiKeysPage.colExpiry");
+  });
+
+  test.each([
+    ["撤銷", { inactive_reason: "revoked", revoked_at: "2026-10-20T06:30:00Z" }],
+    ["刪除", { inactive_reason: "deleted", deleted_at: "2026-10-20T06:30:00Z" }],
+  ])("%s的金鑰停用原因不是過期：到期日期就算已經過了也照常寫，不標「已過期」", async (_label, reason) => {
+    const past = { ...key, status: "inactive", expires_at: "2026-11-02T06:30:00Z", ...reason };
+    await renderAt(1003, past);
+
+    const status = cellAt(4).textContent;
+    expect(status).toContain(`AiApiKeysPage.colExpiry ${formatDate(past.expires_at)}`);
+    expect(status).not.toContain("AiApiKeysPage.expiryExpired");
+  });
+
+  test("手機（約 325px）卡片：卡片上的狀態只有徽章，到期日期點卡片展開才看得到；因為過期才停用的標「已過期」", async () => {
+    const expired = { ...key, status: "inactive", inactive_reason: "expired", expires_at: "2026-11-02T06:30:00Z" };
+    await renderAt(325, expired);
+
+    expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+    const [name, status] = host.querySelector("tbody tr").children;
+    expect(status.textContent).toBe("AiApiKeysPage.statusInactive");
+
+    await act(async () => { name.click(); });
+    const labels = [...host.querySelectorAll("[data-card-part='details'] dt")].map((dt) => dt.textContent);
+    const values = [...host.querySelectorAll("[data-card-part='details'] dd")];
+    const expiry = values[labels.indexOf("AiApiKeysPage.colExpiry")];
+    expect(expiry.textContent).toBe(`${formatDate(expired.expires_at)}AiApiKeysPage.expiryExpired`);
+    expect(expiry.querySelector(`[title="${formatDateTime(expired.expires_at)}"]`)).not.toBeNull();
   });
 });
 

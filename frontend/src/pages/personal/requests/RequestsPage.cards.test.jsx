@@ -23,7 +23,8 @@ vi.mock("react-i18next", async (original) => ({ ...await original(),
 vi.mock("../../../services/vmRequests", () => ({
   VmRequestsService: { list: (...args) => mocks.list(...args), retry: (...args) => mocks.retry(...args) },
 }));
-vi.mock("../../../services/specChangeRequests", () => ({
+vi.mock("../../../services/specChangeRequests", async (original) => ({
+  ...await original(),
   SpecChangeRequestsService: { listMy: (...args) => mocks.listMy(...args) },
   canApplySpecRequest: (req) => mocks.canApply(req),
   canCancelSpecRequest: (req) => mocks.canCancelSpec(req),

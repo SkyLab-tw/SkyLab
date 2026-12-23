@@ -70,6 +70,7 @@ The **Background Jobs** button with the bell icon in the sidebar is a quick view
 - Only the last 30 days are listed, and at most 200 tasks at a time.
 - Deleting a machine or a template only moves it to the [Recycle Bin](/manual/recycle-bin) and creates no task here; the deletion task appears here when it is deleted forever in the Recycle Bin or the 30 days are up.
 - The page has no retry or cancel button. To run a failed task again, start the operation again from its own page (for example the request, the resource or the class).
+- A task can complete with a warning: for example, a reset or backup restore that could not reattach the machine's GPUs, or a spec change that was applied but the machine did not start again afterwards. Its notification is then shown as a warning that still says the task completed, with the warning as its text; a background push uses the same text.
 - Background push (notifications after the tab is closed) only covers your own tasks, and only works when the site is opened over https or on localhost.
 - If the browser has blocked notifications for the site, the switch is disabled and the message tells you to allow them again in the site settings.
 

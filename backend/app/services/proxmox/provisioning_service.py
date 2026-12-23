@@ -3,6 +3,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterable
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
@@ -13,7 +14,7 @@ from app.core.i18n import t
 from app.core.security import decrypt_value, encrypt_value
 from app.domain import username_policy
 from app.domain.placement import advisor as placement_advisor
-from app.domain.placement.window import occupancy_window
+from app.domain.placement.window import occupancy_window, open_ended_window_end
 from app.exceptions import ProxmoxError, UsernamePolicyError
 from app.infrastructure.proxmox import (
     get_connection_id_for_node,
@@ -30,12 +31,17 @@ from app.schemas import (
     VMCreateResponse,
     VMTemplateSchema,
 )
+from app.schemas.gpu import mdev_status_of
 from app.services.network import firewall_service, ip_management_service, nic_config
 from app.services.os_identity_service import (
     initial_guest_os as initial_guest_os_identity,
 )
-from app.services.proxmox import gpu_service, proxmox_service
-from app.services.resource import guest_ssh_login
+from app.services.proxmox import (
+    gpu_assignment_service,
+    gpu_service,
+    proxmox_service,
+)
+from app.services.resource import guest_ssh_login, operation_lease_service
 from app.services.template import password_policy
 from app.services.user import audit_service
 from app.services.vm import placement_support, vm_request_placement_service
@@ -82,7 +88,8 @@ def _ensure_resource_stopped(
     if status.get("status") != "running":
         return
 
-    proxmox_service.control(node, vmid, resource_type, "stop")
+    with _cleanup_lease(None, vmid):
+        proxmox_service.control(node, vmid, resource_type, "stop")
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         time.sleep(1)
@@ -104,62 +111,118 @@ def _ensure_resource_stopped(
     raise ProxmoxError(f"{resource_type} {vmid} is still running after stop timeout")
 
 
-def cleanup_failed_resource(node: str, vmid: int, resource_type: str) -> None:
+@contextmanager
+def _cleanup_lease(session: Session | None, vmid: int):
+    """Run cleanup under a lease, reusing the current owner when present."""
+    if session is not None:
+        if operation_lease_service.current_owner() is not None:
+            operation_lease_service.ensure_current_owner(session, vmid)
+            yield
+        else:
+            with operation_lease_service.lease(
+                session,
+                vmid,
+                "cleanup_failed_resource",
+                ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+            ):
+                yield
+        return
+
+    with operation_lease_service.current_lease_session() as current_session:
+        if current_session is not None:
+            operation_lease_service.ensure_current_owner(current_session, vmid)
+            yield
+            return
+
+    # Standalone background callers do not inherit a request session.  Use a
+    # short independent session rather than performing an unleased PVE write.
+    from app.core.db import engine
+
+    with Session(engine) as cleanup_session:
+        with operation_lease_service.lease(
+            cleanup_session,
+            vmid,
+            "cleanup_failed_resource",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            yield
+
+
+def cleanup_failed_resource(
+    node: str, vmid: int, resource_type: str, *, session: Session | None = None
+) -> None:
     """Best-effort cleanup for a partially provisioned resource."""
     try:
-        try:
-            _ensure_resource_stopped(
-                node,
-                vmid,
-                resource_type,
-                timeout_seconds=45.0,
-            )
-        except Exception:
-            logger.warning("Failed to stop %s %s during cleanup", resource_type, vmid)
+        with _cleanup_lease(session, vmid):
+            try:
+                _ensure_resource_stopped(
+                    node,
+                    vmid,
+                    resource_type,
+                    timeout_seconds=45.0,
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to stop %s %s during cleanup", resource_type, vmid
+                )
 
-        delete_params = {"purge": 1}
-        if resource_type == "qemu":
-            delete_params["destroy-unreferenced-disks"] = 1
-        proxmox_service.delete_resource(node, vmid, resource_type, **delete_params)
-        logger.info("Cleaned up partially provisioned %s %s", resource_type, vmid)
+            delete_params = {"purge": 1}
+            if resource_type == "qemu":
+                delete_params["destroy-unreferenced-disks"] = 1
+            with _cleanup_lease(session, vmid):
+                proxmox_service.delete_resource(
+                    node, vmid, resource_type, **delete_params
+                )
+            logger.info("Cleaned up partially provisioned %s %s", resource_type, vmid)
     except Exception:
         logger.exception(
             "Failed to clean up partially provisioned %s %s", resource_type, vmid
         )
 
 
-def cleanup_provisioned_resource(vmid: int) -> None:
+def cleanup_provisioned_resource(
+    vmid: int, *, session: Session | None = None
+) -> None:
     """Find and delete a resource created during a failed approval workflow."""
     resource = proxmox_service.find_resource(vmid)
-    cleanup_failed_resource(resource["node"], vmid, resource["type"])
+    if session is not None:
+        with _cleanup_lease(session, vmid):
+            cleanup_failed_resource(resource["node"], vmid, resource["type"])
+    else:
+        cleanup_failed_resource(resource["node"], vmid, resource["type"])
 
 
-def _rollback_created_resource(node: str, vmid: int, resource_type: str) -> None:
+def _rollback_created_resource(
+    node: str, vmid: int, resource_type: str, *, session: Session | None = None
+) -> None:
     """建機中途失敗：先盡力清掉這個 VMID 的防火牆規則，再刪除半成品機器。"""
-    try:
-        rules = firewall_service.get_vm_firewall_rules(node, vmid, resource_type)
-        for rule in sorted(rules, key=lambda r: r.get("pos", 0), reverse=True):
-            pos = rule.get("pos")
-            if pos is None:
-                continue
-            try:
-                firewall_service.delete_rule_by_pos(node, vmid, resource_type, int(pos))
-            except Exception as fw_err:
-                logger.debug(
-                    "Rollback of %s %s: firewall rule pos=%s cleanup failed: %s",
-                    resource_type,
-                    vmid,
-                    pos,
-                    fw_err,
-                )
-    except Exception as fw_err:
-        logger.debug(
-            "Rollback of %s %s: firewall rule listing failed: %s",
-            resource_type,
-            vmid,
-            fw_err,
-        )
-    cleanup_failed_resource(node, vmid, resource_type)
+    with _cleanup_lease(session, vmid):
+        try:
+            rules = firewall_service.get_vm_firewall_rules(node, vmid, resource_type)
+            for rule in sorted(rules, key=lambda r: r.get("pos", 0), reverse=True):
+                pos = rule.get("pos")
+                if pos is None:
+                    continue
+                try:
+                    firewall_service.delete_rule_by_pos(
+                        node, vmid, resource_type, int(pos)
+                    )
+                except Exception as fw_err:
+                    logger.debug(
+                        "Rollback of %s %s: firewall rule pos=%s cleanup failed: %s",
+                        resource_type,
+                        vmid,
+                        pos,
+                        fw_err,
+                    )
+        except Exception as fw_err:
+            logger.debug(
+                "Rollback of %s %s: firewall rule listing failed: %s",
+                resource_type,
+                vmid,
+                fw_err,
+            )
+        cleanup_failed_resource(node, vmid, resource_type)
 
 
 def _release_ip_after_failure(
@@ -217,15 +280,19 @@ def _is_windows_ostype(ostype: str | None) -> bool:
 
 
 # PVE mdev 型別名稱只會是 nvidia-123 / i915-GVTg_V5_4 這類 token，
-# 不含逗號、等號或空白（那些字元在 hostpci 字串裡是選項分隔符）
-_MDEV_PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# 不含逗號、等號或空白（那些字元在 hostpci 字串裡是選項分隔符）。
+# 和顯卡調整共用 gpu_service 的同一條，這裡保留舊名
+_MDEV_PROFILE_RE = gpu_service.MDEV_PROFILE_RE
 
 
-def _build_gpu_hostpci(mapping_id: str, mdev_profile: str | None) -> str:
+def _build_gpu_hostpci(
+    mapping_id: str, mdev_profile: str | None, *, node: str | None = None
+) -> str:
     """驗證 GPU 可用額度與 vGPU 規格，回傳 hostpci 設定字串。
 
     profile 的 creatable 是即時的（NVIDIA 只回報還放得下的規格），
-    克隆前這裡是最後一道防線。
+    克隆前這裡是最後一道防線。可用額度要再扣掉已核准、還沒套用的顯卡調整
+    預留的名額，克隆才不會把已經答應給顯卡調整的卡拿走。
 
     vGPU 卡（profiles 非空）未指定規格時，自動配「最小可建規格」——
     不帶 mdev 的裸 VF 對 NVIDIA vGPU 是不可用的，不能落回 raw passthrough。
@@ -244,13 +311,53 @@ def _build_gpu_hostpci(mapping_id: str, mdev_profile: str | None) -> str:
         )
 
     try:
-        gpu_detail = gpu_service.get_gpu_mapping(mapping_id)
-        if gpu_detail.available_count <= 0:
+        if node is not None:
+            # mapping ID 只在單一叢集內唯一；建機必須在實際目標節點所在的
+            # 連線上重新讀 mapping 與用量，不能先拿其他叢集的同名 mapping。
+            gpu_detail = gpu_service.get_gpu_mapping(mapping_id, node=node)
+        else:
+            # The service rejects this legacy unscoped form instead of guessing
+            # a cluster; older test doubles may still provide a scoped detail.
+            gpu_detail = gpu_service.get_gpu_mapping(mapping_id)
+        mdev_status = mdev_status_of(gpu_detail)
+        is_mdev = mdev_status == "mdev"
+        has_status = hasattr(gpu_detail, "mdev_status")
+        profile_aware = node is not None and (
+            (has_status and mdev_status == "mdev")
+            or (not has_status and bool(getattr(gpu_detail, "has_mdev", False)))
+        )
+        if mdev_status == "unknown":
+            raise ProxmoxError(
+                t(
+                    "provisioning.gpu_verification_failed",
+                    mapping_id=mapping_id,
+                    error="mdev status is unknown",
+                )
+            )
+        if is_mdev and not gpu_detail.profiles:
+            # has_mdev=true但沒有 profile catalog：不可退回 raw mapping=。
+            raise ProxmoxError(
+                t("provisioning.gpu_memory_full", mapping_id=mapping_id)
+            )
+        if profile_aware:
+            reserved = 0
+        elif node is not None:
+            reserved = gpu_assignment_service.reserved_total(
+                mapping_id,
+                node=node,
+                connection_id=get_connection_id_for_node(node),
+            )
+        else:
+            reserved = gpu_assignment_service.reserved_total(mapping_id)
+        if not profile_aware and gpu_detail.available_count - reserved <= 0:
+            # 已用數含顯卡調整的預留，被預留擋下時才看得出原因
             raise ProxmoxError(
                 t(
                     "provisioning.gpu_no_available_quota",
                     mapping_id=mapping_id,
-                    used=gpu_detail.used_count,
+                    used=min(
+                        gpu_detail.capacity_count, gpu_detail.used_count + reserved
+                    ),
                     capacity=gpu_detail.capacity_count,
                 )
             )
@@ -289,6 +396,29 @@ def _build_gpu_hostpci(mapping_id: str, mdev_profile: str | None) -> str:
                 mapping_id, auto.name or auto.mdev_type, auto.mdev_type,
             )
             mdev_profile = auto.mdev_type
+        if profile_aware:
+            assert node is not None
+            now = _utc_now()
+            with Session(gpu_assignment_service.engine) as session:
+                remaining = gpu_assignment_service.free_slots_by_node(
+                    mapping_id,
+                    session=session,
+                    node=node,
+                    vmid=-1,
+                    window=(now, open_ended_window_end(now)),
+                    requested=[
+                        gpu_assignment_service.GpuSpec(mapping_id, mdev_profile)
+                    ],
+                ).get(node, -1)
+            if remaining < 0:
+                raise ProxmoxError(
+                    t(
+                        "provisioning.gpu_no_available_quota",
+                        mapping_id=mapping_id,
+                        used=gpu_detail.used_count,
+                        capacity=gpu_detail.capacity_count,
+                    )
+                )
     except ProxmoxError:
         raise
     except Exception as e:
@@ -302,21 +432,8 @@ def _build_gpu_hostpci(mapping_id: str, mdev_profile: str | None) -> str:
     return f"mapping={mapping_id}"
 
 
-def _is_q35_machine(machine: object) -> bool:
-    """VM config 的 ``machine`` 是不是 q35 機型。
-
-    格式是 ``[type=]<機型>[,viommu=…]``，q35 的機型寫成 ``q35`` 或
-    ``pc-q35-9.0+pve1``；沒設定時 PVE 用 i440fx。
-    """
-    if not machine:
-        return False
-    for part in str(machine).split(","):
-        key, has_value, value = part.strip().partition("=")
-        if not has_value:
-            return "q35" in key
-        if key == "type":
-            return "q35" in value
-    return False
+# 判斷移到 gpu_assignment_service（顯卡調整也要用），這裡保留舊名
+_is_q35_machine = gpu_assignment_service.is_q35_machine
 
 
 def build_gpu_hostpci_for_vm(
@@ -328,7 +445,7 @@ def build_gpu_hostpci_for_vm(
     （克隆後沿用範本的機型）實際的 ``machine`` 決定。機型讀不到就讓建機
     失敗，不猜。
     """
-    hostpci = _build_gpu_hostpci(mapping_id, mdev_profile)
+    hostpci = _build_gpu_hostpci(mapping_id, mdev_profile, node=node)
     machine = proxmox_service.get_config(node, vmid, "qemu").get("machine")
     if _is_q35_machine(machine):
         return f"{hostpci},pcie=1"
@@ -341,11 +458,19 @@ def build_gpu_hostpci_for_vm(
     return hostpci
 
 
-def _gpu_mapping_nodes(mapping_id: str | None) -> set[str]:
+def _gpu_mapping_nodes(
+    mapping_id: str | None, *, node: str | None = None
+) -> set[str]:
     if not mapping_id:
         return set()
 
-    mapping = gpu_service.get_gpu_mapping(str(mapping_id))
+    if node is None:
+        # The service rejects this legacy unscoped form instead of guessing a
+        # cluster; older test doubles may still provide a scoped detail.
+        mapping = gpu_service.get_gpu_mapping(str(mapping_id))
+    else:
+        # 同名 mapping 可能存在於多個叢集；指定 node 時只查它的連線。
+        mapping = gpu_service.get_gpu_mapping(str(mapping_id), node=node)
     return {str(item.node).strip() for item in mapping.maps if str(item.node).strip()}
 
 
@@ -359,7 +484,9 @@ def _template_node_accepts_gpu(plan: dict, template_node: str) -> bool:
     if not mapping_id:
         return True
     try:
-        return str(template_node) in _gpu_mapping_nodes(str(mapping_id))
+        return str(template_node) in _gpu_mapping_nodes(
+            str(mapping_id), node=str(template_node)
+        )
     except Exception as exc:
         logger.warning(
             "Unable to verify GPU mapping '%s' on template node %s: %s",
@@ -377,7 +504,16 @@ def _select_request_placement(
     placement_request,
     placement_strategy: str,
 ):
-    compatible_nodes = _gpu_mapping_nodes(getattr(db_request, "gpu_mapping_id", None))
+    mapping_id = getattr(db_request, "gpu_mapping_id", None)
+    pinned_node = getattr(db_request, "desired_node", None) or getattr(
+        db_request, "assigned_node", None
+    )
+
+    def _node_compatible(node: str) -> bool:
+        if not mapping_id:
+            return True
+        return str(node) in _gpu_mapping_nodes(str(mapping_id), node=str(node))
+
     # 模板節點白名單（None = 不受限）：vztmpl 只在部分節點可見、
     # VM 克隆不可跨連線，指定節點與自動選擇都必須落在白名單內。
     template_nodes = placement_support.allowed_template_nodes_for_request(
@@ -402,11 +538,8 @@ def _select_request_placement(
             )
         )
 
-    pinned_node = getattr(db_request, "desired_node", None) or getattr(
-        db_request, "assigned_node", None
-    )
     if pinned_node:
-        if compatible_nodes and str(pinned_node) not in compatible_nodes:
+        if not _node_compatible(str(pinned_node)):
             raise ProxmoxError(
                 f"Pinned node '{pinned_node}' is not compatible with GPU mapping "
                 f"'{getattr(db_request, 'gpu_mapping_id', '')}'."
@@ -471,7 +604,7 @@ def _select_request_placement(
                 reserved_requests=reserved_requests,
             )
             if fallback.node and fallback.plan.feasible:
-                if compatible_nodes and str(fallback.node) not in compatible_nodes:
+                if not _node_compatible(str(fallback.node)):
                     raise ProxmoxError(
                         f"No feasible GPU-compatible node for mapping "
                         f"'{getattr(db_request, 'gpu_mapping_id', '')}' in the selected time window."
@@ -494,11 +627,7 @@ def _select_request_placement(
         session=session,
         db_request=db_request,
     )
-    if (
-        compatible_nodes
-        and selection.node
-        and str(selection.node) not in compatible_nodes
-    ):
+    if selection.node and not _node_compatible(str(selection.node)):
         raise ProxmoxError(
             f"Selected node '{selection.node}' is not compatible with GPU mapping "
             f"'{getattr(db_request, 'gpu_mapping_id', '')}'."
@@ -692,6 +821,7 @@ def create_lxc(
     vmid: int | None = None
     allocated_ip: str | None = None
     created = False
+    lease_stack = ExitStack()
     try:
         # ``next_vmid`` 與第一個 create 呼叫必須在同一個跨 worker 鎖內，
         # 否則不同批次執行緒仍可能讀到相同的 cluster.nextid。
@@ -726,14 +856,30 @@ def create_lxc(
             if net_cfg.get("dns_servers"):
                 config["nameserver"] = net_cfg["dns_servers"]
 
+            # Keep the allocation lock first, then hold the VM lease through
+            # the first PVE write and every later cleanup writer.
+            lease_stack.enter_context(
+                operation_lease_service.lease(
+                    session,
+                    vmid,
+                    "provision_lxc",
+                    ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+                )
+            )
             result = proxmox_service.create_lxc(target_node, **config)
             created = True
 
-        firewall_service.setup_default_rules(target_node, vmid, "lxc")
-        if lxc_data.start:
-            # 開機失敗走下方 except 整台回滾，與範本克隆路徑一致
-            proxmox_service.control(target_node, vmid, "lxc", "start")
-            _open_lxc_ssh_login(target_node, vmid, public_key)
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "provision_lxc",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            firewall_service.setup_default_rules(target_node, vmid, "lxc")
+            if lxc_data.start:
+                # 開機失敗走下方 except 整台回滾，與範本克隆路徑一致
+                proxmox_service.control(target_node, vmid, "lxc", "start")
+                _open_lxc_ssh_login(target_node, vmid, public_key)
 
         db_lxc_resource = resource_repo.create_resource(
             session=session,
@@ -790,6 +936,10 @@ def create_lxc(
             _rollback_created_resource(target_node, vmid, "lxc")
         logger.error(f"Failed to create LXC container: {e}")
         raise ProxmoxError(f"Failed to create LXC container: {e}")
+    finally:
+        # The exception handler above runs before this close, so rollback PVE
+        # writes remain inside the outer lease.
+        lease_stack.close()
 
 
 def _clone_vm_to_node(
@@ -886,6 +1036,7 @@ def create_vm(
     new_vmid: int | None = None
     allocated_ip: str | None = None
     created = False
+    lease_stack = ExitStack()
     try:
         with proxmox_service.vmid_allocation_lock(
             db_engine=session.get_bind()
@@ -906,6 +1057,14 @@ def create_vm(
                 "pool": get_proxmox_settings_for_node(target_node).pool_name,
             }
 
+            lease_stack.enter_context(
+                operation_lease_service.lease(
+                    session,
+                    new_vmid,
+                    "provision_vm",
+                    ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+                )
+            )
             result, target_node = _clone_vm_to_node(
                 template_node=template_node,
                 template_id=vm_data.template_id,
@@ -916,37 +1075,45 @@ def create_vm(
             )
             created = True
 
-        config_updates = {
-            "cores": vm_data.cores,
-            "memory": vm_data.memory,
-            "cipassword": vm_data.password,
-            "sshkeys": quote(public_key, safe=""),
-            "ciupgrade": 0,
-            **_vm_net_config(net_cfg, allocated_ip),
-        }
-        # Windows 範本不帶 username（帳號由 cloudbase-init 設定檔固定）
-        if vm_data.username:
-            config_updates["ciuser"] = vm_data.username
-        gpu_mapping_id = getattr(vm_data, "gpu_mapping_id", None)
-        if gpu_mapping_id:
-            config_updates["hostpci0"] = build_gpu_hostpci_for_vm(
-                target_node,
-                new_vmid,
-                gpu_mapping_id,
-                getattr(vm_data, "gpu_mdev_profile", None),
+        with operation_lease_service.lease(
+            session,
+            new_vmid,
+            "provision_vm",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            config_updates = {
+                "cores": vm_data.cores,
+                "memory": vm_data.memory,
+                "cipassword": vm_data.password,
+                "sshkeys": quote(public_key, safe=""),
+                "ciupgrade": 0,
+                **_vm_net_config(net_cfg, allocated_ip),
+            }
+            # Windows 範本不帶 username（帳號由 cloudbase-init 設定檔固定）
+            if vm_data.username:
+                config_updates["ciuser"] = vm_data.username
+            gpu_mapping_id = getattr(vm_data, "gpu_mapping_id", None)
+            if gpu_mapping_id:
+                config_updates["hostpci0"] = build_gpu_hostpci_for_vm(
+                    target_node,
+                    new_vmid,
+                    gpu_mapping_id,
+                    getattr(vm_data, "gpu_mdev_profile", None),
+                )
+            _ensure_resource_stopped(target_node, new_vmid, "qemu")
+            proxmox_service.update_config(
+                target_node, new_vmid, "qemu", **config_updates
             )
-        _ensure_resource_stopped(target_node, new_vmid, "qemu")
-        proxmox_service.update_config(target_node, new_vmid, "qemu", **config_updates)
 
-        _resize_clone_disk_if_needed(
-            target_node, new_vmid, vm_data.template_id, vm_data.disk_size
-        )
+            _resize_clone_disk_if_needed(
+                target_node, new_vmid, vm_data.template_id, vm_data.disk_size
+            )
 
-        firewall_service.setup_default_rules(target_node, new_vmid, "qemu")
+            firewall_service.setup_default_rules(target_node, new_vmid, "qemu")
 
-        if vm_data.start:
-            proxmox_service.control(target_node, new_vmid, "qemu", "start")
-            guest_ssh_login.schedule_after_start(target_node, new_vmid, "qemu")
+            if vm_data.start:
+                proxmox_service.control(target_node, new_vmid, "qemu", "start")
+                guest_ssh_login.schedule_after_start(target_node, new_vmid, "qemu")
 
         db_vm_resource = resource_repo.create_resource(
             session=session,
@@ -1005,6 +1172,8 @@ def create_vm(
             _rollback_created_resource(target_node, new_vmid, "qemu")
         logger.error(f"Failed to create VM: {e}")
         raise ProxmoxError(f"Failed to create VM: {e}")
+    finally:
+        lease_stack.close()
 
 
 # 這些申請單的密碼是系統代發的（快速練習）或根本沒有（Course Lab）；
@@ -1264,7 +1433,23 @@ def execute_provision(plan: dict) -> tuple[int, str]:
     login_secret = plan.get("password") or plan.get("password_hash")
     login_secret_hashed = not plan.get("password") and bool(plan.get("password_hash"))
 
+    lease_stack = ExitStack()
     try:
+        # Always join the per-VM lease context.  A nested context rejects a
+        # different VMID instead of inheriting another machine's owner; for a
+        # matching coordinator lease it also rechecks and renews ownership.
+        from app.core.db import engine
+
+        lease_session = Session(engine)
+        lease_stack.callback(lease_session.close)
+        lease_stack.enter_context(
+            operation_lease_service.lease(
+                lease_session,
+                new_vmid,
+                "provision",
+                ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+            )
+        )
         if resource_type == "lxc":
             if not allocated_ip or not net_cfg or not net_cfg.get("bridge_name"):
                 raise ProxmoxError(
@@ -1479,6 +1664,10 @@ def execute_provision(plan: dict) -> tuple[int, str]:
         if created:
             _rollback_created_resource(actual_node, new_vmid, resource_type)
         raise
+    finally:
+        # Direct callers close their own lease after rollback; coordinator
+        # callers already own an outer lease and have an empty stack here.
+        lease_stack.close()
 
     logger.info(
         "Provisioned %s VMID %s on node %s", resource_type, new_vmid, actual_node

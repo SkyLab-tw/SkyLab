@@ -7,7 +7,8 @@
 - 班級容量預留（``ClassCapacityReservation``）：整班送出時就定好每位學生每台
   機器的落點，管理員審核通過後才由批次建機照落點建。
 - 規格調整（``SpecChangeRequest``）：核准後由申請人自己挑時間套用，機器已經
-  在 PVE 上，但增加的 CPU／RAM／磁碟要等套用才會寫進去。
+  在 PVE 上，但增加的 CPU／RAM／磁碟要等套用才會寫進去。顯卡調整也一樣：
+  要掛的顯卡名額、要搬到別的節點時的整台機器，都要等套用才會出現在目標節點。
 
 機器建出來（規格套用）之後，都會出現在 PVE 的已分配量裡
 （``apply_committed_allocations``）；在那之前 PVE 上看不到，只能從對方的帳本讀。
@@ -25,9 +26,11 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Collection, Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
@@ -37,6 +40,8 @@ from app.domain import class_schedule
 from app.domain.placement import storage as placement_storage
 from app.domain.placement.models import PlacementTuning, WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity
+from app.exceptions import BadRequestError
+from app.infrastructure.proxmox import get_connection_id_for_node
 from app.models import (
     BatchProvisionJob,
     ClassCapacityReservation,
@@ -52,6 +57,7 @@ from app.models import (
     VMRequestStatus,
     VMTemplate,
 )
+from app.services.proxmox import gpu_assignment_service
 from app.services.teaching import class_schedule_service
 from app.services.teaching.student_machine_mapping import late_join_user_ids
 from app.services.vm import placement_support
@@ -61,6 +67,10 @@ GIB = 1024**3
 
 #: 容量分配鎖的 key（pg_advisory_xact_lock 只吃 bigint；任意固定值即可）
 _ALLOCATION_LOCK_KEY = 0x5C1A_B0C0_0001
+
+
+class CapacityError(BadRequestError, ValueError):
+    """容量預留失敗；同時相容既有 ValueError 與 structured HTTP 錯誤處理。"""
 
 
 @dataclass(frozen=True)
@@ -75,6 +85,32 @@ class PendingMachine:
     resource_type: str
     #: 平台範本的母機節點：落在別的節點時只能放共享儲存；None = 不限
     template_node: str | None = None
+    #: 要佔用這個節點的顯卡名額（目前只有已核准未套用的顯卡調整會帶）
+    gpu_slots: int = 0
+    #: 完整 profile reservation；有值時以 profile-aware ledger 計算，而非 gpu_slots
+    gpu_reservations: dict[tuple[Any, ...], int] = field(
+        default_factory=dict, compare=False
+    )
+    #: GPU 搬移實際選定的目標 storage；非空值時必須扣這個 pool，空字串代表共用磁碟不扣 pool。
+    target_storage: str | None = None
+    #: 是否為整台機器搬移的 GPU 調整；這類預留不能落回 best-storage。
+    gpu_move: bool = field(default=False, compare=False)
+    #: GPU move 的 disk_gb 是否已有 exact footprint；手動建立的舊 PendingMachine
+    #: 值視為 exact。共用帳本會標記近似 row，只有要求 exact 的 storage 檢查才拒絕它。
+    gpu_move_disk_exact: bool = field(default=True, compare=False)
+
+
+def machine_needs_storage(machine: PendingMachine) -> bool:
+    """Whether this pending machine must consume a storage pool.
+
+    Ordinary legacy aggregate reservations use ``disk_gb == 0`` to mean
+    "no per-machine disk".  A GPU move is different: even a zero/unknown
+    disk footprint still needs a selected pool (or an explicit shared-disk
+    sentinel), so it must not disappear from the ledger.
+    """
+    return machine.disk_gb > 0 or (
+        machine.gpu_move and machine.target_storage != ""
+    )
 
 
 def lock_allocation(session: Session) -> None:
@@ -294,6 +330,16 @@ def unbuilt_request_machines(
         cpu_cores, memory_bytes, _disk_bytes = placement_support.request_capacity_tuple(
             request
         )
+        gpu_reservations = {}
+        if request.gpu_mapping_id:
+            gpu_reservations[
+                (
+                    get_connection_id_for_node(node),
+                    node,
+                    str(request.gpu_mapping_id),
+                    request.gpu_mdev_profile or None,
+                )
+            ] = 1
         pending.append(
             PendingMachine(
                 node=node,
@@ -305,6 +351,8 @@ def unbuilt_request_machines(
                     rootfs_size=request.rootfs_size,
                 ),
                 resource_type="lxc" if request.resource_type == "lxc" else "vm",
+                gpu_slots=1 if gpu_reservations else 0,
+                gpu_reservations=gpu_reservations,
             )
         )
     return pending
@@ -363,29 +411,176 @@ def approved_spec_change_machines(
     return pending
 
 
+def approved_gpu_change_machines(
+    session: Session,
+    *,
+    exclude_request_id: uuid.UUID | None = None,
+    exclude_request_ids: Collection[uuid.UUID] = (),
+    disk_gb_overrides: Mapping[uuid.UUID, int] | None = None,
+    exact_disk_gb: bool = False,
+) -> list[PendingMachine]:
+    """已核准、還沒套用的顯卡調整：每張一台，落在套用後機器所在的節點。
+
+    ``gpu_slots`` 是要在那個節點預留的顯卡名額。要搬到別的節點時，目標節點
+    還要放得下整台機器：一般共用帳本用 ``PendingGpuChange`` 從 cluster/resources
+    條目帶來的近似大小（CPU、記憶體、開機碟），不逐台讀 PVE 設定，因此某個來源
+    節點離線也不能讓整個平台選點失敗。storage-specific 的 GPU move 檢查會把
+    ``exact_disk_gb`` 開成 True：每一個仍會佔 storage pool 的 moving row 都要用
+    ``machine_footprint`` 的現況磁碟大小，讀不到就以 ``CapacityError`` fail closed，
+    不能再落回可能只有開機碟的 ``maxdisk``。共用磁碟 sentinel ``""`` 不佔 pool，
+    不需要為它讀設定。留在原節點的機器本身已在 PVE 的已分配量裡，只預留顯卡名額。
+    ``disk_gb_overrides`` 可帶入 backfill 已讀取的 exact footprint；
+    ``exclude_request_ids`` 則用於 caller 正在重新驗證的 request。
+    """
+    pending: list[PendingMachine] = []
+    changes = gpu_assignment_service.pending_gpu_changes(
+        session, exclude_request_id=exclude_request_id
+    )
+    if exclude_request_ids:
+        changes = [
+            change
+            for change in changes
+            if change.request_id not in exclude_request_ids
+        ]
+    overrides = dict(disk_gb_overrides or {})
+    if exact_disk_gb:
+        for change in changes:
+            if (
+                not change.moving
+                or getattr(change, "target_storage", None) == ""
+                or change.request_id in overrides
+            ):
+                continue
+            try:
+                footprint = gpu_assignment_service.machine_footprint(
+                    change.source_node, change.vmid, session=session
+                )
+            except Exception as exc:
+                raise CapacityError(
+                    f"GPU move {change.request_id} on {change.vmid} has no exact "
+                    "storage footprint; refusing approximate capacity accounting"
+                ) from exc
+            if not getattr(footprint, "local_disk_known", True):
+                raise CapacityError(
+                    f"GPU move {change.request_id} on {change.vmid} has no exact "
+                    "storage footprint because a disk size is unknown; refusing "
+                    "approximate capacity accounting"
+                )
+            overrides[change.request_id] = max(footprint.local_disk_gb, 1)
+    for change in changes:
+        moving = change.moving
+        pending.append(
+            PendingMachine(
+                node=change.node,
+                cpu_cores=change.cpu_cores if moving else 0.0,
+                memory_bytes=change.memory_bytes if moving else 0,
+                disk_gb=(
+                    overrides.get(change.request_id, change.disk_gb)
+                    if moving
+                    else 0
+                ),
+                resource_type="vm",
+                gpu_slots=(
+                    sum(change.reservations.values())
+                    if change.reservations
+                    else sum(change.slots.values())
+                ),
+                gpu_reservations=dict(change.reservations),
+                target_storage=(
+                    getattr(change, "target_storage", None) if moving else None
+                ),
+                gpu_move=moving,
+                gpu_move_disk_exact=(
+                    not moving
+                    or getattr(change, "target_storage", None) == ""
+                    or change.request_id in overrides
+                ),
+            )
+        )
+    return pending
+
+
+def gpu_move_capacity_ledger(
+    session: Session,
+    *,
+    exclude_request_id: uuid.UUID | None = None,
+    exclude_request_ids: Collection[uuid.UUID] = (),
+    disk_gb_overrides: Mapping[uuid.UUID, int] | None = None,
+    exact_disk_gb: bool = False,
+    active_at: datetime | None = None,
+) -> list[PendingMachine]:
+    """GPU 搬移預檢共用的待建容量帳本。
+
+    CPU／RAM 與儲存區都要看同一批其他已核准的機器，才不會把另一張已核准的
+    GPU 搬移當成尚未佔用的空間。呼叫端排除自己的申請單，避免重複扣自己的預留；
+    也可再傳入 exclusion set 與 backfill 的 exact disk override。``exact_disk_gb``
+    只給 storage 檢查開啟，一般 CPU／RAM caller 保留既有近似與離線行為。
+    """
+    now = active_at if active_at is not None else datetime.now(UTC)
+    return [
+        *class_reservation_machines(session, active_at=now),
+        *unbuilt_request_machines(session, now=now),
+        *approved_spec_change_machines(session),
+        *approved_gpu_change_machines(
+            session,
+            exclude_request_id=exclude_request_id,
+            exclude_request_ids=exclude_request_ids,
+            disk_gb_overrides=disk_gb_overrides,
+            exact_disk_gb=exact_disk_gb,
+        ),
+    ]
+
+
 def request_external_load(
     session: Session, *, active_at: datetime
 ) -> list[PendingMachine]:
     """申請單選點要另外扣的量：申請單帳本以外、PVE 上還看不到的部分。
 
     班級已預留未建（到 ``active_at`` 還沒結束的班級），加上已核准未套用的
-    規格調整增量。其他已核准的申請單由選點自己依重疊時段扣。
+    規格調整增量與顯卡調整（顯卡名額、搬移的整台機器）。其他已核准的申請單
+    由選點自己依重疊時段扣。
     """
     return [
         *class_reservation_machines(session, active_at=active_at),
         *approved_spec_change_machines(session),
+        *approved_gpu_change_machines(session),
     ]
 
 
 def subtract_from_capacities(
     capacities: Iterable[NodeCapacity], machines: Iterable[PendingMachine]
 ) -> None:
-    """把待建機器的 CPU／RAM 從所在節點的可用量扣掉（就地修改）。
+    """把待建機器的 CPU／RAM 與顯卡名額從所在節點的可用量扣掉（就地修改）。
 
     磁碟不在這裡扣：節點層的 disk 是 PVE 主機系統碟，磁碟由 ``preplace_storage``
-    依儲存區處理。
+    依儲存區處理。顯卡名額不影響 ``candidate``（不需要顯卡的機器照樣能放）。
     """
     by_node = {item.node: item for item in capacities}
+    machines = list(machines)
+    profile_by_node: dict[str, Counter] = {}
+    for machine in machines:
+        if machine.gpu_reservations:
+            profile_by_node.setdefault(machine.node, Counter()).update(
+                machine.gpu_reservations
+            )
+
+    # Profile reservations are aggregated before converting them to the scalar
+    # placement slot count. Other scalar GPU demands are still subtracted below.
+    for node, reservations in profile_by_node.items():
+        capacity = by_node.get(node)
+        if capacity is None:
+            continue
+        try:
+            free = gpu_assignment_service.get_gpu_free_slots_by_node(
+                reservations.items()
+            )
+            capacity.allocatable_gpu_slots = min(
+                capacity.allocatable_gpu_slots, free.get(node, 0)
+            )
+        except Exception:
+            capacity.allocatable_gpu_slots = 0
+            raise
+
     for machine in machines:
         capacity = by_node.get(machine.node)
         if capacity is None:
@@ -396,6 +591,10 @@ def subtract_from_capacities(
         capacity.allocatable_memory_bytes = max(
             0, int(capacity.allocatable_memory_bytes) - machine.memory_bytes
         )
+        if not machine.gpu_reservations:
+            capacity.allocatable_gpu_slots = max(
+                0, int(capacity.allocatable_gpu_slots) - machine.gpu_slots
+            )
         capacity.candidate = (
             capacity.candidate
             and capacity.allocatable_cpu_cores > 0
@@ -412,12 +611,22 @@ def place_on_storage(
     template_node: str | None,
     disk_overcommit_ratio: float,
     tuning: PlacementTuning,
+    storage: str | None = None,
+    require_selected_storage: bool = False,
 ) -> bool:
     """照 placement 的規則在節點上挑一個儲存區並扣掉空間；放不下回 False。"""
+    if require_selected_storage and storage is None:
+        raise CapacityError(
+            f"GPU move on {node} has no selected target storage; approval backfill is required"
+        )
     pools = pools_by_node.get(node, [])
     if template_node is not None and node != template_node:
         # 範本 clone 到其他節點只能放共享儲存
         pools = [pool for pool in pools if pool.is_shared]
+    if storage is not None:
+        # 已核准的 GPU move 必須扣原本選定的 pool；找不到就失敗，
+        # 不落回 best-storage 選擇。
+        pools = [pool for pool in pools if pool.storage == storage]
     selection = placement_storage.select_best_storage_for_request(
         storage_pools=pools,
         resource_type=resource_type,  # type: ignore[arg-type]
@@ -443,13 +652,16 @@ def storage_room_gb(
     machines: Iterable[PendingMachine],
     disk_overcommit_ratio: float,
     tuning: PlacementTuning,
+    require_exact_gpu_move_disk: bool = False,
 ) -> float | None:
     """節點上指定儲存區先扣掉待建機器後，還能放多少 GB。
 
     沒有受管儲存紀錄、或這個儲存區沒有納管時回 None（無從判斷，交給呼叫端
-    放行，與 placement「沒有受管儲存池時不判斷磁碟」一致）。
+    放行，與 placement「沒有受管儲存池時不判斷磁碟」一致）。一般容量 caller
+    保留近似的 cluster ``maxdisk``；只有 GPU move 的 exact storage validation
+    才開啟 ``require_exact_gpu_move_disk``，拒絕沒有 exact footprint 的 row。
     """
-    with_disk = [machine for machine in machines if machine.disk_gb > 0]
+    with_disk = [machine for machine in machines if machine_needs_storage(machine)]
     pools_by_node, has_managed_storage = placement_support.build_storage_pool_state(
         session=session,
         node_names=sorted({node} | {machine.node for machine in with_disk}),
@@ -467,6 +679,7 @@ def storage_room_gb(
         with_disk,
         disk_overcommit_ratio=disk_overcommit_ratio,
         tuning=tuning,
+        require_exact_gpu_move_disk=require_exact_gpu_move_disk,
     )
     return placement_storage.remaining_gb(pool, disk_overcommit_ratio)
 
@@ -477,31 +690,61 @@ def preplace_storage(
     *,
     disk_overcommit_ratio: float,
     tuning: PlacementTuning,
+    require_exact_gpu_move_disk: bool = False,
 ) -> None:
     """先把待建機器的磁碟放進儲存區，後面試放的才看得到剩下多少。
 
-    別人放不下是別人的問題，這裡只是先把它的份占掉，所以結果不回報。
+    別人放不下是別人的問題，這裡只是先把它的份占掉，所以結果不回報；
+    不過帶 ``target_storage`` 的 GPU move 若指定的 pool 放不下，會直接拋錯，
+    避免把 reservation 靜默略過。一般 caller 使用近似磁碟值；只有 exact
+    GPU move storage validation 會要求每個佔 pool 的 row 都有 exact footprint。
     """
     for machine in machines:
-        if machine.disk_gb <= 0:
+        if machine.target_storage == "":
+            # 已確認全部磁碟都在共用 storage，搬移不複製它們，不扣任何 pool。
             continue
-        place_on_storage(
+        if not machine_needs_storage(machine):
+            continue
+        if (
+            require_exact_gpu_move_disk
+            and machine.gpu_move
+            and not machine.gpu_move_disk_exact
+        ):
+            raise CapacityError(
+                f"GPU move on {machine.node} has no exact disk footprint; "
+                "refusing approximate storage reservation"
+            )
+        disk_gb = max(machine.disk_gb, 1) if machine.gpu_move else machine.disk_gb
+        placed = place_on_storage(
             pools_by_node,
             node=machine.node,
-            disk_gb=machine.disk_gb,
+            disk_gb=disk_gb,
             resource_type=machine.resource_type,
             template_node=machine.template_node,
             disk_overcommit_ratio=disk_overcommit_ratio,
             tuning=tuning,
+            storage=machine.target_storage,
+            require_selected_storage=machine.gpu_move,
         )
+        if machine.target_storage is not None and not placed:
+            # 已核准的 storage reservation 必須 fail closed；不能因為 pool
+            # 缺席或已滿就略過扣量，讓後續 move 看到虛假的剩餘空間。
+            raise CapacityError(
+                f"Reserved storage pool {machine.target_storage} on {machine.node} "
+                f"cannot fit {disk_gb} GB"
+            )
 
 
 __all__ = [
+    "CapacityError",
     "PendingMachine",
+    "approved_gpu_change_machines",
     "approved_spec_change_machines",
+    "gpu_move_capacity_ledger",
     "class_end_at",
     "class_reservation_machines",
     "lock_allocation",
+    "machine_needs_storage",
     "place_on_storage",
     "preplace_storage",
     "request_external_load",

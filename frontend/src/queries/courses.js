@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 
 import { CoursesService } from "../services/courses";
 import { LIST_REFRESH_INTERVAL } from "./queryClient";
@@ -58,20 +58,4 @@ export function usePracticeMachinesQuery(classId, { enabled, refetchInterval = L
     enabled: enabled ?? (classId != null),
     refetchInterval,
   });
-}
-
-export function useCourseCacheUpdater() {
-  const queryClient = useQueryClient();
-  return {
-    invalidate() {
-      return queryClient.invalidateQueries({ queryKey: courseKeys.all });
-    },
-    invalidateClass(classId) {
-      return Promise.all([
-        queryClient.invalidateQueries({ queryKey: courseKeys.class(classId) }),
-        queryClient.invalidateQueries({ queryKey: courseKeys.aiAssignments(classId) }),
-        queryClient.invalidateQueries({ queryKey: courseKeys.weeklyTasks(classId) }),
-      ]);
-    },
-  };
 }

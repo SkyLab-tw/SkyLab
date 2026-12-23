@@ -235,7 +235,9 @@ def _storage_pool_state_with_machines(
     待建機器所在的節點不一定在 ``node_names`` 裡，但共享儲存是同一個池，
     所以一起載入再只回傳要的節點。
     """
-    with_disk = [machine for machine in machines if machine.disk_gb > 0]
+    with_disk = [
+        machine for machine in machines if pending_capacity.machine_needs_storage(machine)
+    ]
     names = sorted(set(node_names) | {machine.node for machine in with_disk})
     pools_by_node, has_managed_storage = _build_storage_pool_state(
         session=session, node_names=names

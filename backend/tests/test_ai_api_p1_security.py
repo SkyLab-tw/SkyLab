@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import uuid
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -21,7 +20,8 @@ from app.exceptions import AppError
 from app.models import User, UserRole
 from app.services.llm_gateway import relay_service as relay
 
-_ID = str(uuid.uuid4())
+# 固定值：這個 id 會出現在參數化測試的名稱裡，隨機產生的話每次收集到的測試名稱都不同
+_ID = "5835d31e-362f-4a5a-8ef8-e8550760c2fe"
 _CONTROL_CASES = [
     (
         "POST",

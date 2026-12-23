@@ -11,6 +11,7 @@ import { useTemplateQuery } from "../../../queries/templates";
 import { useToast } from "../../../hooks/useToast";
 import { useLoadError } from "../../../hooks/useQueryLoadState";
 import { focusInvalidField } from "../../../utils/focusField";
+import { isGpuUnavailable, isMdevGpu } from "../../../utils/gpuStatus";
 
 const CORE_MIN = 1;
 const MEMORY_MIN = 512;
@@ -27,6 +28,11 @@ const NO_GPU_OPTIONS = Object.freeze([]);
 
 const formatVram = (mb) =>
   mb >= 1024 ? `${Math.round(mb / 1024)}G` : `${mb}M`;
+
+const gpuUsable = (gpu) => {
+  if (!gpu || gpu.available_count <= 0 || isGpuUnavailable(gpu)) return false;
+  return !isMdevGpu(gpu) || (gpu.profiles ?? []).some((p) => p.creatable && p.vram_mb > 0);
+};
 
 const gpuLabel = (gpu, t) => {
   const capacity = gpu.capacity_count || gpu.device_count;
@@ -93,6 +99,14 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
   /* 下拉預設顯示最小可建規格，但 state 是空字串，送出時會變成 null，
      結果跟畫面上看到的不一樣。把預設值收斂成同一個來源。 */
   const effectiveGpuProfile = gpuProfile || smallestCreatableProfile?.mdev_type || "";
+  const usableGpuOptions = gpuOptions.filter((gpu) => gpuUsable(gpu));
+  const gpuSelectionReady = !needsGpu || Boolean(
+    selectedGpu
+    && gpuUsable(selectedGpu)
+    && (!isMdevGpu(selectedGpu) || gpuProfiles.some(
+      (p) => p.mdev_type === effectiveGpuProfile && p.creatable,
+    )),
+  );
 
   /* 選項載入（或換 GPU）後把預設規格寫回 state，讓畫面與送出值一致 */
   useEffect(() => {
@@ -124,6 +138,10 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
       toast.error(t("TemplateCloneDialog.gpuRequired"));
       return;
     }
+    if (needsGpu && !gpuSelectionReady) {
+      toast.error(t("TemplateCloneDialog.gpuNoneWarning"));
+      return;
+    }
     setBusy(true);
     try {
       const res = await TemplatesService.clone(template.id, {
@@ -133,7 +151,9 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
         memory: Number(memory),
         login_password: allowPassword && password ? password : null,
         gpu_mapping_id: needsGpu ? gpuMappingId : null,
-        gpu_mdev_profile: needsGpu && effectiveGpuProfile ? effectiveGpuProfile : null,
+        gpu_mdev_profile: needsGpu && isMdevGpu(selectedGpu) && effectiveGpuProfile
+          ? effectiveGpuProfile
+          : null,
         start,
       });
       toast.success(
@@ -167,7 +187,7 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
           <button
             type="button"
             className={styles.btnPrimary}
-            disabled={busy || (needsGpu && !gpuMappingId)}
+            disabled={busy || !gpuSelectionReady}
             onClick={handleSubmit}
           >
             <MIcon name="content_copy" size={14} />
@@ -324,13 +344,13 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
                 <option
                   key={gpu.mapping_id}
                   value={gpu.mapping_id}
-                  disabled={gpu.available_count <= 0}
+                  disabled={!gpuUsable(gpu)}
                 >
                   {gpuLabel(gpu, t)}
                 </option>
               ))}
             </select>
-            {!gpuLoading && gpuOptions.length === 0 && (
+            {!gpuLoading && usableGpuOptions.length === 0 && (
               <span className={styles.fieldWarn}>
                 {t("TemplateCloneDialog.gpuNoneWarning")}
               </span>

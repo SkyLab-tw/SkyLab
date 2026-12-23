@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import RequestReviewPage from "./RequestReviewPage";
+import i18n from "../../../i18n";
 import { vmRequestKeys } from "../../../queries/vmRequests";
 import { specChangeRequestKeys } from "../../../queries/specChangeRequests";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
@@ -25,7 +26,9 @@ vi.mock("../../../services/vmRequests", () => ({
     review: mocks.vmReview,
   },
 }));
-vi.mock("../../../services/specChangeRequests", () => ({
+/* 只換掉 API；顯示用的 helper（isDirectSpecRequest、gpuListLabel…）用真的 */
+vi.mock("../../../services/specChangeRequests", async (importOriginal) => ({
+  ...await importOriginal(),
   SpecChangeRequestsService: { listAll: mocks.specListAll, review: mocks.specReview },
 }));
 vi.mock("../../../services/pendingResources", () => ({ CONSUMED_REQUEST_MARKERS: [] }));
@@ -506,6 +509,83 @@ describe("RequestReviewPage", () => {
     } finally {
       if (previousTz === undefined) delete process.env.TZ;
       else process.env.TZ = previousTz;
+    }
+  });
+
+  test("a direct GPU change shows the machine owner and which administrator made it, not the fixed English reason", async () => {
+    /* 這支用真的 zh-TW 文字（其他測試的 t 只回 key），才看得到插入名字之後的句子 */
+    const keyT = mocks.t;
+    const zhT = i18n.getFixedT("zh-TW", "resource");
+    mocks.t = zhT;
+    try {
+      const direct = {
+        id: "g1",
+        vmid: 150,
+        resource_name: "gpu-vm",
+        resource_exists: true,
+        user_id: "owner-id",
+        user_email: "owner@example.com",
+        user_full_name: "Owner O",
+        change_type: "gpu",
+        reason: "Direct GPU change by admin",
+        status: "approved",
+        apply_status: "applying",
+        reviewer_name: "Admin A",
+        reviewed_at: "2026-12-17T04:01:29Z",
+        created_at: "2026-12-17T04:01:29Z",
+        current_gpus: [{ mapping_id: "gpu0", mdev_profile: null, label: "RTX 4090" }],
+        requested_gpus: [
+          { mapping_id: "gpu0", mdev_profile: null, label: "RTX 4090" },
+          { mapping_id: "gpu1", mdev_profile: "nvidia-4", label: "NVIDIA A100 80GB · A100-4C" },
+        ],
+        current_node: "pve-a",
+        target_node: null,
+        direct: true,
+      };
+      mocks.vmListAll.mockResolvedValue({ data: [], count: 0 });
+      mocks.specListAll.mockImplementation(async ({ status }) => (
+        status === "approved" ? { data: [direct], count: 1 } : { data: [], count: 0 }
+      ));
+
+      await renderPage();
+      await act(async () => { host.querySelector('[data-tab="approved"]').click(); });
+      await flush();
+
+      const row = () => [...host.querySelectorAll("button")].find((b) => b.textContent.includes("gpu-vm"));
+      const directText = "管理員直接調整（執行者：Admin A）";
+      expect(row().textContent).toContain("Owner O");
+      expect(row().textContent).toContain(directText);
+
+      await act(async () => { row().click(); });
+      await flush();
+      const header = host.querySelector("h2").parentElement;
+      expect(header.textContent).toContain("Owner O");
+      /* 詳情裡只寫一次（在理由框），後端固定的英文理由不出現在畫面上 */
+      const detail = host.querySelector('[data-guide="request-review-detail"]');
+      expect(detail.textContent.split(directText)).toHaveLength(2);
+      expect(header.textContent).not.toContain(directText);
+      expect(host.textContent).not.toContain("Direct GPU change by admin");
+      /* 沒有審核過程：不顯示「審核備註（…審核）」那一塊 */
+      expect(detail.textContent).not.toContain(zhT("RequestReviewPage.commentLabel"));
+      expect(detail.textContent).not.toContain(zhT("RequestReviewPage.noReviewNote"));
+
+      /* 擁有者的全名與執行的管理員都搜得到；搜不相干的字時這列會消失 */
+      const input = host.querySelector(`input[placeholder="${zhT("RequestReviewPage.searchPlaceholder")}"]`);
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      const search = async (text) => {
+        await act(async () => {
+          setter.call(input, text);
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+      };
+      await search("nobody-matches-this");
+      expect(row()).toBeUndefined();
+      for (const text of ["Owner O", "Admin A"]) {
+        await search(text);
+        expect(row(), text).toBeDefined();
+      }
+    } finally {
+      mocks.t = keyT;
     }
   });
 });

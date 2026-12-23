@@ -289,7 +289,12 @@ async def test_released_requests_reach_upstream_without_pool_queueing(
     port = server.sockets[0].getsockname()[1]
     monkeypatch.setattr(ai_api_settings, "ai_api_base_url", f"http://127.0.0.1:{port}")
     monkeypatch.setattr(relay, "_relay_http_client", relay._LoopBound())
-    queue = relay.AdmissionQueue(capacity=lambda _model: 6000)
+    # 處理席位設成不限：150 個請求要同時在上游處理中，才超過 httpx 預設的 100 條
+    # 連線、測得到連線池排隊。用預設的 16 個席位時同時只有 16 個在處理，連線池
+    # 再小也不會排隊（測不到東西），而且要跑十輪、每輪等上游 5 秒。
+    queue = relay.AdmissionQueue(
+        capacity=lambda _model: 6000, seats=lambda _model: None
+    )
     monkeypatch.setattr(relay, "_get_admission_queue", lambda: queue)
     acquire = queue.acquire
 

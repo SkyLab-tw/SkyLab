@@ -11,11 +11,15 @@ from app.models import (
     BatchProvisionTask,
     BatchProvisionTaskStatus,
     ClassCapacityReservation,
+    ProxmoxStorage,
     TeachingClassMachineNode,
     TeachingClassStudent,
     TeachingClassStudentMachine,
 )
 from app.services.teaching import class_capacity_service as svc
+from app.services.vm import placement_support
+from app.services.vm.pending_capacity import CapacityError, PendingMachine
+from tests.utils.gpu_change_fakes import persist_approved_gpu_move
 
 GIB = 1024**3
 
@@ -597,6 +601,26 @@ def test_cpu_commitment_uses_overcommit_ratio(session, monkeypatch, cluster_stat
     assert plan["a1"]["available_cpu_cores"] == pytest.approx(4.8)
 
 
+def test_cpu_preview_preserves_raw_availability_for_frontend_shortage_check(
+    session, monkeypatch, cluster_state
+):
+    machine = _machine(cpu=4, memory_mb=1024)
+    _eligible(monkeypatch, machine, ["a1"])
+    capacity = _capacity("a1", cores=4, memory_gb=64)
+    capacity.allocatable_cpu_cores = 3.96
+    cluster_state["capacities"] = [capacity]
+
+    plan, _placements, issues = svc._evaluate_cluster_capacity(
+        session, nodes=[machine], student_ids=[uuid.uuid4()]
+    )
+
+    assert plan["a1"]["available_cpu_cores"] == pytest.approx(3.96)
+    cpu_issue = next(issue for issue in issues if "CPU" in issue)
+    # The user-facing message must not round 3.96 up to the required 4.0.
+    assert "3.96" in cpu_issue
+    assert "可用 4.0" not in cpu_issue
+
+
 def test_ram_shortage_message_keeps_one_decimal(session, monkeypatch, cluster_state):
     machine = _machine(cpu=1, memory_mb=7680)  # 7.5 GB
     _eligible(monkeypatch, machine, ["a1"])
@@ -699,6 +723,55 @@ def test_reserve_does_not_store_preview_availability(session, monkeypatch):
     assert svc._json_dict(reservation.placement_plan) == {
         "a1": {"cpu_cores": 2, "memory_bytes": 1, "disk_bytes": 1, "machines": 1}
     }
+
+
+def test_overfull_reservation_is_structured_capacity_error(session):
+    session.add(
+        ProxmoxStorage(
+            node_name="pve1",
+            storage="local-lvm",
+            total_gb=100,
+            avail_gb=40,
+            can_vm=True,
+        )
+    )
+    session.commit()
+    machine = PendingMachine(
+        "pve1", 0, 0, 60, "vm", target_storage="local-lvm"
+    )
+
+    with pytest.raises(CapacityError):
+        svc._storage_placer(
+            session, node_names=["pve1"], pending_machines=[machine]
+        )
+
+
+def test_persisted_gpu_move_with_approximate_disk_does_not_block_class_storage(
+    session, monkeypatch
+):
+    persist_approved_gpu_move(session, monkeypatch, target_node="pve1")
+    session.add(
+        ProxmoxStorage(
+            node_name="pve1",
+            storage="local-lvm",
+            total_gb=100,
+            avail_gb=100,
+            can_vm=True,
+        )
+    )
+    session.commit()
+    monkeypatch.setattr(placement_support, "load_cluster_state", lambda: ([], []))
+    machines = svc._pending_load(session, until=None)
+    assert len(machines) == 1
+    assert machines[0].target_storage == "local-lvm"
+    assert machines[0].gpu_move_disk_exact is False
+
+    place = svc._storage_placer(
+        session, node_names=["pve1"], pending_machines=machines
+    )
+
+    assert place is not None
+    assert place("pve1", _machine(resource_type="vm", disk_gb=10)) is True
 
 
 def test_storage_pool_issues_without_targets(session):

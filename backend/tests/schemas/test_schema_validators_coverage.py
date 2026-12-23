@@ -125,6 +125,11 @@ def test_direct_spec_update_requires_a_field() -> None:
         DirectSpecUpdateRequest()
 
 
+def test_direct_spec_update_rejects_legacy_relative_disk_increment() -> None:
+    with pytest.raises(ValidationError, match="requested_disk"):
+        DirectSpecUpdateRequest(disk_size="+10G")
+
+
 def test_batch_action_validates_action() -> None:
     assert BatchActionRequest(vmids=[100], action="start").action == "start"
     with pytest.raises(ValidationError, match="Invalid action"):

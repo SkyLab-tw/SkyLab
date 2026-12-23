@@ -65,6 +65,14 @@ class JobItem(BaseModel):
     status: JobStatus
     progress: int | None = Field(default=None, ge=0, le=100, description="0-100, 若不可估算則為 null")
     message: str | None = None
+    warning: str | None = Field(
+        default=None,
+        description=(
+            "任務成功完成、但有一件事要注意時的提醒（例如重置後顯卡沒有恢復、"
+            "規格已套用但自動開機失敗）；其他情況是 null。message 是一般的說明文字，"
+            "不代表要警告"
+        ),
+    )
     user_id: uuid.UUID | None = None
     user_email: str | None = None
     created_at: datetime

@@ -1,4 +1,4 @@
-﻿"""Gateway 主機管理服務：SSH 連線、nginx／WireGuard 的狀態、設定檔與版本。"""
+"""Gateway 主機管理服務：SSH 連線、nginx／WireGuard 的狀態、設定檔與版本。"""
 
 from __future__ import annotations
 

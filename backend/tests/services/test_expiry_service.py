@@ -23,6 +23,7 @@ from app.exceptions import (
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
+    ProxmoxError,
 )
 from app.models import (
     AuditLog,
@@ -40,6 +41,7 @@ from app.models import (
 from app.repositories import user as user_repo
 from app.schemas import SpecChangeRequestCreate, SpecChangeRequestReview, UserCreate
 from app.schemas.resource import DirectExpiryUpdateRequest
+from app.services.proxmox import gpu_assignment_service
 from app.services.resource import deletion_service, expiry_service
 from app.services.vm import spec_change_service
 from app.utils.timeutil import normalize_datetime
@@ -325,6 +327,9 @@ def test_admin_change_supersedes_the_pending_expiry_request(db: Session) -> None
     row = db.get(SpecChangeRequest, pending.id)
     assert row.status == SpecChangeRequestStatus.cancelled
     assert row.review_comment == "Superseded: an admin changed the expiry directly"
+    assert row.cancelled_by_id == admin.id
+    assert row.cancelled_at is not None
+    assert row.cancel_comment == "Superseded: an admin changed the expiry directly"
 
 
 def test_admin_change_leaves_other_spec_requests_alone(db: Session) -> None:
@@ -388,7 +393,9 @@ def test_admin_change_rejects_bad_targets(db: Session) -> None:
         )
 
 
-def test_admin_change_respects_gpu_reservations(db: Session) -> None:
+def test_admin_change_respects_gpu_reservations(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """管理員也不能把時段延進別人已核准、尚未開機的同一張 GPU 預約。"""
     teacher = _user(db, UserRole.teacher)
     admin = _user(db, UserRole.admin)
@@ -396,23 +403,9 @@ def test_admin_change_respects_gpu_reservations(db: Session) -> None:
         db, owner=teacher, window_end=TODAY + timedelta(days=10)
     )
     assert request is not None
-    request.gpu_mapping_id = "gpu-h200-0"
+    _attached(monkeypatch, {resource.vmid: ["gpu-h200-0"]})
     other_start = datetime.now(timezone.utc) + timedelta(days=40)
-    db.add(request)
-    db.add(
-        VMRequest(
-            user_id=teacher.id,
-            reason="coverage",
-            resource_type="vm",
-            hostname="later-gpu",
-            status=VMRequestStatus.approved,
-            gpu_mapping_id="gpu-h200-0",
-            start_at=other_start,
-            end_at=other_start + timedelta(days=5),
-            created_at=datetime.now(timezone.utc),
-        )
-    )
-    db.commit()
+    _gpu_reservation(db, owner=teacher, mapping_id="gpu-h200-0", start_at=other_start)
 
     with pytest.raises(BadRequestError) as raised:
         expiry_service.set_by_admin(
@@ -431,6 +424,505 @@ def test_admin_change_respects_gpu_reservations(db: Session) -> None:
         admin=admin,
     )
     assert _window_end(db, request).date() == TODAY + timedelta(days=20)
+
+
+# ---------------------------------------------------------------------------
+# 有沒有顯卡看 PVE 上實際掛的（顯卡可以事後加、換、拔，申請單上記的不準）
+# ---------------------------------------------------------------------------
+
+
+def _attached(
+    monkeypatch: pytest.MonkeyPatch, by_vmid: dict[int, list[str]]
+) -> list[int]:
+    """PVE 上各台實際掛的顯卡；回傳被查過的 vmid。"""
+    asked: list[int] = []
+
+    def attached_mapping_ids(vmid: int) -> list[str]:
+        asked.append(vmid)
+        return list(by_vmid.get(vmid, []))
+
+    monkeypatch.setattr(
+        gpu_assignment_service, "attached_mapping_ids", attached_mapping_ids
+    )
+    return asked
+
+
+def _gpu_reservation(
+    session: Session,
+    *,
+    owner: User,
+    mapping_id: str,
+    start_at: datetime,
+    end_at: datetime | None = None,
+) -> VMRequest:
+    """別人已核准、還沒開機的顯卡預約（預設用 5 天）。"""
+    reservation = VMRequest(
+        user_id=owner.id,
+        reason="coverage",
+        resource_type="vm",
+        hostname=f"later-{mapping_id}",
+        status=VMRequestStatus.approved,
+        gpu_mapping_id=mapping_id,
+        start_at=start_at,
+        end_at=end_at or start_at + timedelta(days=5),
+        created_at=datetime.now(timezone.utc),
+    )
+    session.add(reservation)
+    session.commit()
+    return reservation
+
+
+def _expiry_date(session: Session, resource: Resource) -> date | None:
+    session.expire_all()
+    row = session.get(Resource, resource.vmid)
+    assert row is not None
+    return row.expiry_date
+
+
+def test_extend_checks_every_attached_mapping(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    teacher = _user(db, UserRole.teacher)
+    resource, request = _machine(
+        db, owner=teacher, window_end=TODAY + timedelta(days=10)
+    )
+    assert request is not None
+    _attached(monkeypatch, {resource.vmid: ["gpu0", "gpu1"]})
+    other_start = datetime.now(timezone.utc) + timedelta(days=20)
+    _gpu_reservation(db, owner=teacher, mapping_id="gpu1", start_at=other_start)
+
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.extend(db, resource, TODAY + timedelta(days=30))
+
+    assert raised.value.message == t(
+        "spec_change.expiry_gpu_reserved", date=other_start.date().isoformat()
+    )
+    assert _window_end(db, request).date() == TODAY + timedelta(days=10)
+
+
+def test_extend_ignores_request_gpu_when_card_detached(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """開通時申請過 gpu0、之後拔掉了：別人在 gpu0 的預約不再擋這台延期。"""
+    teacher = _user(db, UserRole.teacher)
+    resource, request = _machine(
+        db, owner=teacher, window_end=TODAY + timedelta(days=10)
+    )
+    assert request is not None
+    request.gpu_mapping_id = "gpu0"
+    db.add(request)
+    db.commit()
+    _attached(monkeypatch, {})
+    _gpu_reservation(
+        db,
+        owner=teacher,
+        mapping_id="gpu0",
+        start_at=datetime.now(timezone.utc) + timedelta(days=20),
+    )
+
+    expiry_service.extend(db, resource, TODAY + timedelta(days=30))
+    db.commit()
+
+    assert _window_end(db, request).date() == TODAY + timedelta(days=30)
+
+
+def test_extend_ttl_only_machine_with_card_is_checked(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """沒有核准時段、只有到期日的機器：往後延的那段一樣不能撞到別人的顯卡預約。"""
+    teacher = _user(db, UserRole.teacher)
+    resource, _request = _machine(
+        db, owner=teacher, with_request=False, expiry_date=date(2027, 1, 10)
+    )
+    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
+    _gpu_reservation(
+        db,
+        owner=teacher,
+        mapping_id="gpu0",
+        start_at=datetime(2027, 1, 25, 8, 0, tzinfo=timezone.utc),
+    )
+
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.extend(db, resource, date(2027, 2, 10))
+
+    assert raised.value.message == t("spec_change.expiry_gpu_reserved", date="2027-01-25")
+    assert _expiry_date(db, resource) == date(2027, 1, 10)
+
+
+def test_remove_ttl_only_machine_with_card_is_checked(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    teacher = _user(db, UserRole.teacher)
+    resource, _request = _machine(
+        db, owner=teacher, with_request=False, expiry_date=date(2027, 1, 10)
+    )
+    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
+    _gpu_reservation(
+        db,
+        owner=teacher,
+        mapping_id="gpu0",
+        start_at=datetime(2027, 1, 25, 8, 0, tzinfo=timezone.utc),
+    )
+
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.remove(db, resource)
+
+    assert raised.value.message == t(
+        "spec_change.no_expiry_gpu_reserved", date="2027-01-25"
+    )
+    assert _expiry_date(db, resource) == date(2027, 1, 10)
+
+
+def test_ttl_only_check_starts_at_the_end_of_the_old_expiry_day(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """起點是舊到期日那天的最後一刻（UTC 23:59:59）：早一秒結束的預約不算衝突，
+    晚一秒結束的算。沒有往後延就不必去讀 PVE。"""
+    teacher = _user(db, UserRole.teacher)
+    resource, _request = _machine(
+        db, owner=teacher, with_request=False, expiry_date=date(2027, 1, 10)
+    )
+    asked = _attached(monkeypatch, {resource.vmid: ["gpu0"]})
+    old_end = datetime(2027, 1, 10, 23, 59, 59, tzinfo=timezone.utc)
+    _gpu_reservation(
+        db,
+        owner=teacher,
+        mapping_id="gpu0",
+        start_at=datetime(2027, 1, 10, 8, 0, tzinfo=timezone.utc),
+        end_at=old_end - timedelta(seconds=1),
+    )
+
+    expiry_service.extend(db, resource, date(2027, 1, 5))
+    assert asked == []
+
+    expiry_service.extend(db, resource, date(2027, 2, 10))
+    db.commit()
+    assert asked == [resource.vmid]
+    assert _expiry_date(db, resource) == date(2027, 2, 10)
+
+    # 換一台一樣的機器，這次預約晚一秒才結束：跨進延期多出來的時間
+    other, _request = _machine(
+        db, owner=teacher, with_request=False, expiry_date=date(2027, 1, 10)
+    )
+    _attached(monkeypatch, {other.vmid: ["gpu1"]})
+    _gpu_reservation(
+        db,
+        owner=teacher,
+        mapping_id="gpu1",
+        start_at=datetime(2027, 1, 10, 8, 0, tzinfo=timezone.utc),
+        end_at=old_end + timedelta(seconds=1),
+    )
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.extend(db, other, date(2027, 2, 10))
+    assert raised.value.message == t("spec_change.expiry_gpu_reserved", date="2027-01-10")
+
+
+def test_several_conflicting_cards_report_the_earliest_reservation(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """兩張卡都撞到、對方開始的日子不同：報最早那天（不是第一張卡的）。"""
+    teacher = _user(db, UserRole.teacher)
+    resource, _request = _machine(
+        db, owner=teacher, with_request=False, expiry_date=date(2027, 1, 10)
+    )
+    _attached(monkeypatch, {resource.vmid: ["gpu0", "gpu1"]})
+    _gpu_reservation(
+        db,
+        owner=teacher,
+        mapping_id="gpu0",
+        start_at=datetime(2027, 1, 28, 8, 0, tzinfo=timezone.utc),
+    )
+    _gpu_reservation(
+        db,
+        owner=teacher,
+        mapping_id="gpu1",
+        start_at=datetime(2027, 1, 20, 8, 0, tzinfo=timezone.utc),
+    )
+
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.extend(db, resource, date(2027, 2, 10))
+
+    assert raised.value.message == t("spec_change.expiry_gpu_reserved", date="2027-01-20")
+
+
+# 時段結束得晚、到期日早：事後加的卡只佔到較早的到期日（occupancy_window），之後到
+# 時段迄點之間別人可以預約；到期日在時段內往後延也要查
+
+
+def _late_window_early_expiry(
+    session: Session, monkeypatch: pytest.MonkeyPatch, *, owner: User
+) -> tuple[Resource, VMRequest]:
+    resource, request = _machine(
+        session,
+        owner=owner,
+        window_end=TODAY + timedelta(days=60),
+        expiry_date=TODAY + timedelta(days=10),
+    )
+    assert request is not None
+    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
+    return resource, request
+
+
+def _extend_through(
+    entry: str,
+    session: Session,
+    resource: Resource,
+    owner: User,
+    admin: User,
+    target: date,
+) -> None:
+    """同一個延期從三個入口走：核准套用（extend）、管理員直接調整、送單。"""
+    if entry == "extend":
+        expiry_service.extend(session, resource, target)
+        session.commit()
+    elif entry == "set_date":
+        expiry_service.set_by_admin(
+            session=session, vmid=resource.vmid, expiry_date=target, admin=admin
+        )
+    else:
+        spec_change_service.create(
+            session=session,
+            request_in=SpecChangeRequestCreate(
+                vmid=resource.vmid,
+                change_type=SpecChangeType.expiry,
+                reason=REASON,
+                requested_expiry_date=target,
+            ),
+            user=owner,
+        )
+
+
+@pytest.mark.parametrize("entry", ["extend", "set_date", "submit"])
+def test_moving_an_early_expiry_within_a_later_window_is_checked(
+    db: Session, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    resource, _request = _late_window_early_expiry(db, monkeypatch, owner=teacher)
+    other_start = datetime.now(timezone.utc) + timedelta(days=20)
+    _gpu_reservation(db, owner=teacher, mapping_id="gpu0", start_at=other_start)
+
+    with pytest.raises(BadRequestError) as raised:
+        _extend_through(entry, db, resource, teacher, admin, TODAY + timedelta(days=30))
+
+    assert raised.value.message == t(
+        "spec_change.expiry_gpu_reserved", date=other_start.date().isoformat()
+    )
+    assert _expiry_date(db, resource) == TODAY + timedelta(days=10)
+    assert db.exec(select(SpecChangeRequest)).all() == []
+
+
+@pytest.mark.parametrize("entry", ["extend", "set_date", "submit"])
+def test_moving_an_early_expiry_within_a_later_window_passes_when_free(
+    db: Session, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    resource, _request = _late_window_early_expiry(db, monkeypatch, owner=teacher)
+
+    _extend_through(entry, db, resource, teacher, admin, TODAY + timedelta(days=30))
+
+    if entry == "submit":
+        [created] = db.exec(select(SpecChangeRequest)).all()
+        assert created.requested_expiry_date == TODAY + timedelta(days=30)
+    else:
+        assert _expiry_date(db, resource) == TODAY + timedelta(days=30)
+
+
+def test_admin_moving_the_expiry_of_an_open_ended_window_later_is_checked(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """時段沒有結束時間、靠到期日結束：管理員往後延一樣要查（extend 本來就查）。"""
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    original = TODAY + timedelta(days=10)
+    resource, request = _machine(
+        db, owner=teacher, window_end=None, expiry_date=original
+    )
+    assert request is not None
+    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
+    other_start = datetime.now(timezone.utc) + timedelta(days=20)
+    _gpu_reservation(db, owner=teacher, mapping_id="gpu0", start_at=other_start)
+
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.set_by_admin(
+            session=db,
+            vmid=resource.vmid,
+            expiry_date=TODAY + timedelta(days=30),
+            admin=admin,
+        )
+
+    assert raised.value.message == t(
+        "spec_change.expiry_gpu_reserved", date=other_start.date().isoformat()
+    )
+    assert _expiry_date(db, resource) == original
+    assert _window_end(db, request) is None
+
+
+def test_removing_the_expiry_checks_from_the_earlier_clock(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """改成無期限：從目前實際生效的結束（較早的到期日）開始查，不是從時段迄點。"""
+    teacher = _user(db, UserRole.teacher)
+    resource, request = _late_window_early_expiry(db, monkeypatch, owner=teacher)
+    other_start = datetime.now(timezone.utc) + timedelta(days=20)
+    _gpu_reservation(db, owner=teacher, mapping_id="gpu0", start_at=other_start)
+
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.remove(db, resource)
+
+    assert raised.value.message == t(
+        "spec_change.no_expiry_gpu_reserved", date=other_start.date().isoformat()
+    )
+    assert _expiry_date(db, resource) == TODAY + timedelta(days=10)
+    assert _window_end(db, request).date() == TODAY + timedelta(days=60)
+
+
+def test_ttl_only_start_is_never_later_than_the_utc_end_of_the_expiry_day(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """操作者在 UTC 以西：他當地 1/10 的最後一刻是 UTC 1/11 早上，但卡的佔用
+    （occupancy_window）只算到 UTC 1/10 23:59:59。起點取兩者較早的，中間那幾個小時
+    才不會沒人查。"""
+    teacher = _user(db, UserRole.teacher)
+    resource, _request = _machine(
+        db, owner=teacher, with_request=False, expiry_date=date(2027, 1, 10)
+    )
+    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
+    # UTC 1/11 01:00–06:00：洛杉磯當地還是 1/10
+    _gpu_reservation(
+        db,
+        owner=teacher,
+        mapping_id="gpu0",
+        start_at=datetime(2027, 1, 11, 1, 0, tzinfo=timezone.utc),
+        end_at=datetime(2027, 1, 11, 6, 0, tzinfo=timezone.utc),
+    )
+
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.extend(
+            db, resource, date(2027, 1, 20), tz="America/Los_Angeles"
+        )
+
+    assert raised.value.message == t("spec_change.expiry_gpu_reserved", date="2027-01-11")
+
+
+def test_ttl_only_end_is_never_earlier_than_the_utc_end_of_the_new_day(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """操作者在 UTC 以東：他當地 2/10 的最後一刻是 UTC 2/10 15:59:59，但延期後卡的
+    佔用會算到 UTC 2/10 23:59:59。終點取兩者較晚的。"""
+    teacher = _user(db, UserRole.teacher)
+    resource, _request = _machine(
+        db, owner=teacher, with_request=False, expiry_date=date(2027, 1, 10)
+    )
+    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
+    _gpu_reservation(
+        db,
+        owner=teacher,
+        mapping_id="gpu0",
+        start_at=datetime(2027, 2, 10, 20, 0, tzinfo=timezone.utc),
+    )
+
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.extend(db, resource, date(2027, 2, 10), tz="Asia/Taipei")
+
+    assert raised.value.message == t("spec_change.expiry_gpu_reserved", date="2027-02-10")
+
+
+def test_extension_refuses_when_the_cards_cannot_be_read(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """讀不到 PVE 上掛了哪些卡：例外往上，不可當成沒掛卡而放行，到期也不動。"""
+    teacher = _user(db, UserRole.teacher)
+    resource, request = _machine(
+        db, owner=teacher, window_end=TODAY + timedelta(days=10)
+    )
+    assert request is not None
+
+    def unreadable(vmid: int) -> list[str]:
+        raise ProxmoxError("config unavailable")
+
+    monkeypatch.setattr(gpu_assignment_service, "attached_mapping_ids", unreadable)
+
+    with pytest.raises(ProxmoxError):
+        expiry_service.extend(db, resource, TODAY + timedelta(days=30))
+    assert _window_end(db, request).date() == TODAY + timedelta(days=10)
+
+
+@pytest.mark.parametrize("no_expiry", [False, True])
+def test_submitting_an_extension_for_a_ttl_only_machine_with_a_card_is_checked(
+    db: Session, monkeypatch: pytest.MonkeyPatch, no_expiry: bool
+) -> None:
+    """只有到期日、掛著卡的機器：送延期或改成無期限的申請時就擋，不等到核准。"""
+    teacher = _user(db, UserRole.teacher)
+    resource, _request = _machine(
+        db, owner=teacher, with_request=False, expiry_date=TODAY + timedelta(days=10)
+    )
+    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
+    other_start = datetime.now(timezone.utc) + timedelta(days=20)
+    _gpu_reservation(db, owner=teacher, mapping_id="gpu0", start_at=other_start)
+    request_in = (
+        _no_expiry(resource.vmid)
+        if no_expiry
+        else SpecChangeRequestCreate(
+            vmid=resource.vmid,
+            change_type=SpecChangeType.expiry,
+            reason=REASON,
+            requested_expiry_date=TODAY + timedelta(days=40),
+        )
+    )
+
+    with pytest.raises(BadRequestError) as raised:
+        spec_change_service.create(session=db, request_in=request_in, user=teacher)
+
+    key = (
+        "spec_change.no_expiry_gpu_reserved"
+        if no_expiry
+        else "spec_change.expiry_gpu_reserved"
+    )
+    assert raised.value.message == t(key, date=other_start.date().isoformat())
+    assert db.exec(select(SpecChangeRequest)).all() == []
+
+
+def test_admin_moving_a_ttl_only_machine_later_is_checked(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """管理員直接改到期日，沒有核准時段的機器往後延時也要檢查顯卡預約。"""
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    original = TODAY + timedelta(days=10)
+    resource, _request = _machine(
+        db, owner=teacher, with_request=False, expiry_date=original
+    )
+    asked = _attached(monkeypatch, {resource.vmid: ["gpu0"]})
+    other_start = datetime.now(timezone.utc) + timedelta(days=20)
+    _gpu_reservation(db, owner=teacher, mapping_id="gpu0", start_at=other_start)
+
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.set_by_admin(
+            session=db,
+            vmid=resource.vmid,
+            expiry_date=TODAY + timedelta(days=30),
+            admin=admin,
+        )
+    assert raised.value.message == t(
+        "spec_change.expiry_gpu_reserved", date=other_start.date().isoformat()
+    )
+    assert _expiry_date(db, resource) == original
+    assert asked == [resource.vmid]
+
+    # 提前不用查；延到那筆預約開始之前沒問題
+    expiry_service.set_by_admin(
+        session=db, vmid=resource.vmid, expiry_date=TODAY + timedelta(days=5), admin=admin
+    )
+    assert asked == [resource.vmid]
+    expiry_service.set_by_admin(
+        session=db,
+        vmid=resource.vmid,
+        expiry_date=TODAY + timedelta(days=15),
+        admin=admin,
+    )
+    assert _expiry_date(db, resource) == TODAY + timedelta(days=15)
 
 
 # ---------------------------------------------------------------------------

@@ -143,6 +143,36 @@ def test_spec_change_job_status(
     )
 
 
+def test_gpu_apply_job_text_mentions_move_target() -> None:
+    applying = {
+        "change_type": SpecChangeType.gpu,
+        "status": SpecChangeRequestStatus.approved,
+        "apply_started_at": T0,
+    }
+    assert jobs_service._spec_change_job_status(
+        _spec(**applying, target_node="pve-b")
+    ) == (JobStatus.running, "套用中：關機 → 搬移到 pve-b → 調整顯卡 → 開機")
+    assert jobs_service._spec_change_job_status(_spec(**applying)) == (
+        JobStatus.running,
+        "套用中：關機 → 調整顯卡 → 開機",
+    )
+
+
+def test_direct_gpu_change_job_title_says_admin_adjusted() -> None:
+    direct = jobs_service._spec_change_to_job(
+        _spec(
+            change_type=SpecChangeType.gpu,
+            status=SpecChangeRequestStatus.approved,
+            direct=True,
+        )
+    )
+    assert direct.title == "規格變更：VMID 101（gpu）（管理員直接調整）"
+    requested = jobs_service._spec_change_to_job(
+        _spec(change_type=SpecChangeType.gpu, status=SpecChangeRequestStatus.pending)
+    )
+    assert requested.title == "規格變更：VMID 101（gpu）"
+
+
 # ─── 刪除 ─────────────────────────────────────────────────────────────────
 
 
@@ -552,6 +582,111 @@ def test_vm_request_to_job_overdue_message(
     item = jobs_service._vm_request_to_job(req)
     assert item.meta["overdue"] is True
     assert item.message == expected
+
+
+# ─── 成功但要注意的事（warning） ──────────────────────────────────────────
+# 前端只在 completed 而且 warning 有值時改用警告通知；message 是一般的說明文字
+# （審核意見、申請理由、結案說明），不拿來判斷
+
+
+def test_task_record_warning_only_when_succeeded_with_result_warning() -> None:
+    warned = jobs_service._task_record_to_job(
+        _record(
+            task_type="resource.reset",
+            status=TaskRecordStatus.succeeded,
+            result={"vmid": 101, "warning": "GPU was not restored"},
+        )
+    )
+    assert warned.status == JobStatus.completed
+    assert warned.warning == "GPU was not restored"
+
+    plain = jobs_service._task_record_to_job(
+        _record(
+            task_type="resource.reset",
+            status=TaskRecordStatus.succeeded,
+            result={"vmid": 101},
+        )
+    )
+    assert plain.status == JobStatus.completed
+    assert plain.warning is None
+
+    failed = jobs_service._task_record_to_job(
+        _record(
+            task_type="resource.restore",
+            status=TaskRecordStatus.failed,
+            error="restore failed",
+            result={"warning": "GPU was not restored"},
+        )
+    )
+    assert failed.status == JobStatus.failed
+    assert failed.warning is None
+
+
+def test_spec_change_warning_only_when_applied_with_apply_error() -> None:
+    warned = jobs_service._spec_change_to_job(
+        _spec(
+            status=SpecChangeRequestStatus.approved,
+            applied_at=T0,
+            apply_error="auto start failed",
+        )
+    )
+    assert warned.status == JobStatus.completed
+    assert warned.warning == "auto start failed"
+
+    for overrides in (
+        {"review_comment": "ok, go ahead"},
+        {"reason": "need more cores for the lab"},
+        {
+            "change_type": SpecChangeType.gpu,
+            "direct": True,
+            "reason": "Direct GPU change by admin",
+        },
+    ):
+        applied = jobs_service._spec_change_to_job(
+            _spec(status=SpecChangeRequestStatus.approved, applied_at=T0, **overrides)
+        )
+        assert applied.status == JobStatus.completed
+        assert applied.message
+        assert applied.warning is None
+
+    failed = jobs_service._spec_change_to_job(
+        _spec(status=SpecChangeRequestStatus.approved, apply_error="boom")
+    )
+    assert failed.status == JobStatus.failed
+    assert failed.warning is None
+
+
+def test_vm_request_and_deletion_never_carry_warning() -> None:
+    approved = jobs_service._vm_request_to_job(
+        _vm_request(review_comment="approved, enjoy")
+    )
+    assert approved.status == JobStatus.completed
+    assert approved.message == "approved, enjoy"
+    assert approved.warning is None
+
+    consumed = jobs_service._vm_request_to_job(
+        _vm_request(provisioning_error=RESOURCE_DELETED_BY_USER_MARKER)
+    )
+    assert consumed.status == JobStatus.completed
+    assert consumed.warning is None
+
+    deleted = jobs_service._deletion_to_job(
+        _deletion(status=DeletionRequestStatus.completed, completed_at=T0)
+    )
+    assert deleted.warning is None
+
+
+def test_warning_is_part_of_the_serialized_job() -> None:
+    """清單 API 與 /ws/jobs 都直接序列化 JobItem，warning 兩邊都會帶出去"""
+    item = jobs_service._task_record_to_job(
+        _record(
+            task_type="resource.backup",
+            status=TaskRecordStatus.succeeded,
+            result={"warning": "GPU was not restored"},
+        )
+    )
+    assert item.model_dump()["warning"] == "GPU was not restored"
+    assert '"warning":null' in _job(JobStatus.completed, 1).model_dump_json()
 
 
 def test_get_job_detail_dispatch_and_errors() -> None:

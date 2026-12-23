@@ -2,12 +2,13 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, ParamSpec, TypeVar
 
 from sqlmodel import Session, col, select
 
@@ -59,7 +60,7 @@ from app.schemas.resource import (
 from app.services.governance.lifecycle_policy import expiry_datetime
 from app.services.network import firewall_service
 from app.services.proxmox import proxmox_service
-from app.services.resource import guest_ssh_login, live_ip
+from app.services.resource import guest_ssh_login, live_ip, operation_lease_service
 from app.services.resource import kind as resource_kind
 from app.services.resource.access import (
     list_owned_teaching_class_ids,
@@ -72,6 +73,7 @@ from app.services.scheduling.recurrence import (
     is_in_window,
 )
 from app.services.user import audit_service
+from app.services.vm import gpu_change_guard, pending_capacity
 from app.utils.hostname import from_punycode_hostname
 
 logger = logging.getLogger(__name__)
@@ -154,6 +156,7 @@ def start_window_state(
     return None, start_at, end_at
 
 
+@operation_lease_service.leased_writer("lxc_platform_key")
 def ensure_lxc_platform_key(*, session: Session, node: str, vmid: int) -> bool:
     """Ensure the DB-managed platform key is present after an LXC start.
 
@@ -177,10 +180,13 @@ def ensure_lxc_platform_key(*, session: Session, node: str, vmid: int) -> bool:
             inject_lxc_platform_key,
         )
 
+        operation_lease_service.ensure_current_owner(session, vmid)
         synced = inject_lxc_platform_key(node, vmid, public_key)
         if not synced:
             logger.warning("Platform SSH key sync did not complete for LXC %s", vmid)
         return synced
+    except ConflictError:
+        raise
     except Exception:
         logger.warning(
             "Platform SSH key sync failed for LXC %s", vmid, exc_info=True
@@ -188,6 +194,7 @@ def ensure_lxc_platform_key(*, session: Session, node: str, vmid: int) -> bool:
         return False
 
 
+@operation_lease_service.leased_writer("lxc_login_password")
 def ensure_lxc_login_password(
     *,
     session: Session,
@@ -235,6 +242,7 @@ def ensure_lxc_login_password(
             set_lxc_root_password,
         )
 
+        operation_lease_service.ensure_current_owner(session, vmid)
         if not set_lxc_root_password(node, vmid, secret, hashed=hashed):
             logger.warning("Login password was not applied to LXC %s", vmid)
             return False
@@ -245,6 +253,8 @@ def ensure_lxc_login_password(
                 return False
             logger.info("Applied pending login password to LXC %s", vmid)
         return True
+    except ConflictError:
+        raise
     except Exception:
         logger.warning(
             "Login password sync failed for LXC %s", vmid, exc_info=True
@@ -1051,20 +1061,30 @@ def _savepoint(session: Session):
 def _cancel_open_spec_change_requests(
     *, session: Session, vmid: int, marker: str
 ) -> None:
-    """機器刪除時作廢該 vmid 處理中的規格調整申請；失敗不阻斷刪除。"""
+    """機器刪除時作廢該 vmid 處理中的規格調整申請。
+
+    失敗會回滾這一步的 savepoint 並往外拋出，明確中止後續清理；
+    呼叫端可以重試孤兒 DB 清理，不要靜默留下開著的申請單。
+    """
     try:
         with _savepoint(session):
             cancelled = spec_request_repo.cancel_open_spec_change_requests_for_vmid(
-                session=session, vmid=vmid, comment=marker, commit=False
+                session=session,
+                vmid=vmid,
+                comment=marker,
+                commit=False,
+                lock_minutes=gpu_change_guard.apply_lock_minutes,
             )
         if cancelled:
             logger.info(
                 "Cancelled %s open spec change request(s) for vmid=%s", cancelled, vmid
             )
-    except Exception as exc:
-        logger.warning(
-            "Failed to cancel spec change requests for vmid=%s: %s", vmid, exc
+    except Exception:
+        logger.exception(
+            "Failed to cancel spec change requests for vmid=%s; aborting cleanup",
+            vmid,
         )
+        raise
 
 
 def restore_linked_request(
@@ -1377,6 +1397,7 @@ def get_config(*, vmid: int, resource_info: dict) -> dict:
     return _filter_config(raw)
 
 
+@operation_lease_service.leased_writer("resource_control")
 def control(
     *,
     session: Session,
@@ -1389,6 +1410,9 @@ def control(
     valid_actions = {"start", "stop", "reboot", "shutdown", "reset"}
     if action not in valid_actions:
         raise BadRequestError(f"Invalid action: {action}")
+    # 顯卡調整套用中（關機、拔卡、搬移、掛卡、開機）任何電源操作都會打斷它；
+    # 放在 try 之外，ConflictError 才不會被包成 ProxmoxError
+    gpu_change_guard.ensure_not_applying(session, vmid)
     if (
         action in {"start", "reboot", "reset"}
         and vmid in proxmox_service.platform_template_vmids()
@@ -1404,6 +1428,7 @@ def control(
         if action in {"start", "reboot", "reset"}:
             _enforce_start_window(session=session, vmid=vmid)
 
+        operation_lease_service.ensure_current_owner(session, vmid)
         proxmox_service.control(node, vmid, resource_type, action)
 
         if action == "start" and resource_type == "lxc":
@@ -1446,7 +1471,7 @@ def control(
 
         logger.info(f"Resource {vmid} {action}")
         return {"message": f"Resource {vmid} {action}"}
-    except BadRequestError:
+    except (BadRequestError, ConflictError):
         raise
     except Exception as e:
         logger.error(f"Failed to {action} resource {vmid}: {e}")
@@ -1482,6 +1507,14 @@ def _wait_until_stopped(
     return False
 
 
+def _ensure_delete_lease(vmid: int) -> None:
+    """Renew the current deletion lease in a short independent transaction."""
+    from app.core.db import engine
+
+    with Session(engine) as session:
+        operation_lease_service.ensure_current_owner(session, vmid)
+
+
 def _ensure_stopped_before_delete(
     node: str,
     vmid: int,
@@ -1500,6 +1533,9 @@ def _ensure_stopped_before_delete(
     a running resource.
     """
     if not force:
+        # A lease error is not a guest shutdown failure: never silently fall
+        # back to a hard stop after the lease cannot be renewed.
+        _ensure_delete_lease(vmid)
         try:
             proxmox_service.control(node, vmid, resource_type, "shutdown")
             if _wait_until_stopped(
@@ -1518,6 +1554,7 @@ def _ensure_stopped_before_delete(
                 vmid, exc,
             )
 
+    _ensure_delete_lease(vmid)
     proxmox_service.control(node, vmid, resource_type, "stop")
     if not _wait_until_stopped(
         node, vmid, resource_type, timeout_seconds=stop_timeout
@@ -1528,6 +1565,29 @@ def _ensure_stopped_before_delete(
         )
 
 
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def _leased_resource_delete(func: Callable[P, R]) -> Callable[P, R]:
+    @wraps(func)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        options: dict[str, Any] = dict(kwargs)
+        session = options["session"]
+        vmid = options["vmid"]
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "delete",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            operation_lease_service.ensure_current_owner(session, vmid)
+            return func(*args, **kwargs)
+
+    return wrapped
+
+
+@_leased_resource_delete
 def delete(
     *,
     session: Session,
@@ -1574,6 +1634,7 @@ def delete(
                 current_status = resource_info.get("status", "")
 
             if current_status == "running":
+                operation_lease_service.ensure_current_owner(session, vmid)
                 _ensure_stopped_before_delete(
                     node, vmid, resource_type, force=force
                 )
@@ -1585,6 +1646,7 @@ def delete(
                 if resource_type == "qemu":
                     delete_params["destroy-unreferenced-disks"] = 1
 
+            operation_lease_service.ensure_current_owner(session, vmid)
             proxmox_service.delete_resource(
                 node, vmid, resource_type, **delete_params
             )
@@ -1692,7 +1754,7 @@ def _cleanup_after_resource_removed(
 ) -> None:
     """Proxmox 端已經沒有這台機器之後的 DB／網路收尾（刪除與孤兒清理共用）。
 
-    每一步各自吞掉錯誤只記 log，不讓一個收尾失敗擋住其他步驟。
+    多數收尾步驟各自吞掉錯誤只記 log；規格申請作廢失敗則往外拋出，明確中止後續步驟。
     申請單標記（mark_linked_request_consumed）與稽核紀錄不在這裡：
     兩條路徑做這兩件事的時機不同，留給呼叫端。
     """
@@ -1748,7 +1810,8 @@ def _cleanup_after_resource_removed(
 
     # 規格調整申請也要跟著作廢：VMID 會被新機器回收，留著會核准／套用到
     # 別人的機器上。resource_vmid 的 SET NULL 只擋審核，這裡把狀態收掉。
-    # 作廢失敗只回滾它自己的 savepoint，不會丟掉已 flush 的其他收尾。
+    # 作廢失敗只回滾它自己的 savepoint 並往外拋出，後續資源列刪除不執行；
+    # 先前已 flush 的其他收尾不被整個 session rollback。
     _cancel_open_spec_change_requests(session=session, vmid=vmid, marker=marker)
 
     # 資源列刪掉之後就查不到建它的工作：先認出是不是補加學生的機器
@@ -1844,6 +1907,27 @@ def get_rrd_stats(
         raise ProxmoxError(f"Failed to get RRD stats for resource {vmid}: {e}")
 
 
+def _leased_direct_spec_update(func: Callable[P, R]) -> Callable[P, R]:
+    @wraps(func)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        session = kwargs["session"]
+        vmid = int(kwargs["vmid"])
+        # Keep the established lock order: allocation transaction first, then
+        # the independent short-transaction per-VM lease.
+        pending_capacity.lock_allocation(session)
+        gpu_change_guard.ensure_not_applying(session, vmid)
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "spec_direct_update",
+            ttl_seconds=operation_lease_service.DEFAULT_TTL_SECONDS,
+        ):
+            return func(*args, **kwargs)
+
+    return wrapped
+
+
+@_leased_direct_spec_update
 def direct_update_spec(
     *,
     session: Session,
@@ -1853,11 +1937,46 @@ def direct_update_spec(
     cores: int | None = None,
     memory: int | None = None,
     disk_size: str | None = None,
+    requested_disk: int | None = None,
 ) -> dict:
-    """Admin direct spec update (no approval needed)."""
+    """Admin direct spec update (no approval needed).
+
+    ``requested_disk`` is an absolute target in GB.  It lets the backend read
+    the current disk immediately before calculating Proxmox's incremental
+    resize, instead of trusting a possibly stale browser increment.
+    """
+    # The decorator took the allocation lock and GPU guard before acquiring
+    # the per-VM lease, preserving the established lock order.
+    existing = spec_request_repo.get_open_spec_change_request_by_vmid(
+        session=session, vmid=vmid
+    )
+    if existing is not None:
+        raise ConflictError(
+            t(
+                "spec_change.duplicate_open_request",
+                status=getattr(existing.status, "value", existing.status),
+            )
+        )
     try:
         node = resource_info["node"]
         resource_type = resource_info["type"]
+
+        if disk_size is not None:
+            raise BadRequestError(
+                "disk_size is deprecated; use requested_disk with an absolute target"
+            )
+        if requested_disk is not None:
+            specs = proxmox_service.get_current_specs(node, vmid, resource_type)
+            current_disk = specs.get("disk")
+            if current_disk is None:
+                raise ProxmoxError(
+                    t("spec_change.disk_current_unknown", vmid=vmid)
+                )
+            if requested_disk <= current_disk:
+                raise BadRequestError(
+                    t("spec_change.disk_increase_only", current=current_disk)
+                )
+            disk_size = f"+{requested_disk - current_disk}G"
 
         changes = []
         config_params = {}
@@ -1883,11 +2002,13 @@ def direct_update_spec(
                 raise ProxmoxError(f"Resource {vmid} has no boot disk to resize")
 
         if config_params:
+            operation_lease_service.ensure_current_owner(session, vmid)
             proxmox_service.update_config(
                 node, vmid, resource_type, **config_params
             )
 
         if disk_size and disk_name:
+            operation_lease_service.ensure_current_owner(session, vmid)
             proxmox_service.resize_disk(
                 node, vmid, resource_type, disk_name, disk_size
             )
@@ -1902,7 +2023,7 @@ def direct_update_spec(
         )
 
         return {"message": f"Spec updated: {', '.join(changes)}"}
-    except (BadRequestError, ProxmoxError):
+    except (BadRequestError, ConflictError, ProxmoxError):
         raise
     except Exception as e:
         logger.error(f"Failed to update spec for {vmid}: {e}")

@@ -52,7 +52,8 @@ const STREAM_STATUS_KEYS = {
 /** 等待時顯示的那一行字。還沒用過工具就不說（只有章魚在敲筆電）。 */
 export function streamStatusKey(tool) {
   if (!tool) return null;
-  return STREAM_STATUS_KEYS[tool] ?? "AiFloatingChat.statusWriting";
+  // Object.hasOwn：工具名稱剛好是 Object.prototype 上的名字（constructor…）時不查到內建函式
+  return Object.hasOwn(STREAM_STATUS_KEYS, tool) ? STREAM_STATUS_KEYS[tool] : "AiFloatingChat.statusWriting";
 }
 
 /* ── 送給規劃器的需求 ─────────────────────────────────────────────── */

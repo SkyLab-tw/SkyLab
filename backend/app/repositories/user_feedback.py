@@ -170,15 +170,6 @@ def sum_user_attachment_bytes_since(
     return int(session.exec(statement).one())
 
 
-def count_open_feedback(*, session: Session) -> int:
-    statement = (
-        select(func.count())
-        .select_from(UserFeedback)
-        .where(UserFeedback.status == UserFeedbackStatus.open)
-    )
-    return session.exec(statement).one()
-
-
 def save_feedback(*, session: Session, feedback: UserFeedback) -> UserFeedback:
     session.add(feedback)
     session.commit()

@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import Any
+from collections.abc import Callable
+from functools import wraps
+from typing import Any, ParamSpec, TypeVar
 
 from sqlmodel import Session
 
 from app.core.authorizers import can_bypass_resource_ownership
+from app.core.db import end_read_transaction
 from app.core.i18n import t
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import User
@@ -27,13 +30,34 @@ from app.schemas.resource_settings import (
     ResourceTransferResponse,
 )
 from app.services.proxmox import proxmox_service
-from app.services.resource import quota_service
+from app.services.resource import operation_lease_service, quota_service
 from app.services.user import audit_service
+from app.services.vm import gpu_change_guard
 
 logger = logging.getLogger(__name__)
 
 # 轉移時作廢的規格調整申請，會把這句寫進 review_comment（稽核用英文，不在地化）
 TRANSFER_CANCEL_MARKER = "Cancelled: resource ownership transferred"
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def _leased_transfer(func: Callable[P, R]) -> Callable[P, R]:
+    @wraps(func)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        options: dict[str, Any] = dict(kwargs)
+        session = options["session"]
+        vmid = options["vmid"]
+        with operation_lease_service.lease(
+            session,
+            vmid,
+            "transfer",
+            ttl_seconds=operation_lease_service.DEFAULT_TTL_SECONDS,
+        ):
+            return func(*args, **kwargs)
+
+    return wrapped
 
 
 def _get_personal_resource(session: Session, vmid: int):
@@ -154,6 +178,7 @@ def _check_target_quota(
     quota_service.check_quota_for_existing_resource(session, target_id, info)
 
 
+@_leased_transfer
 def transfer_ownership(
     *,
     session: Session,
@@ -163,10 +188,16 @@ def transfer_ownership(
     keep_access: bool,
     resource_info: dict[str, Any] | None = None,
 ) -> ResourceTransferResponse:
+    # 轉移會作廢這台處理中的規格調整（含套用中的顯卡調整），作廢後互斥就失效：
+    # 套用中一律擋下
+    gpu_change_guard.ensure_not_applying(session, vmid)
     resource = _get_personal_resource(session, vmid)
     target = _find_target_user(session, email)
     if target.id == resource.user_id:
         raise BadRequestError(t("resource_settings.alreadyOwner", email=target.email))
+    if isinstance(session, Session):
+        end_read_transaction(session)
+    operation_lease_service.ensure_current_owner(session, vmid)
     _check_target_quota(
         session,
         vmid=vmid,
@@ -198,7 +229,11 @@ def transfer_ownership(
     # 前擁有者送出的規格調整申請不能跟著機器走：核准／套用都會動到現在已經
     # 屬於別人的機器，配額也還算在前擁有者頭上。轉移時一併作廢。
     cancelled = spec_request_repo.cancel_open_spec_change_requests_for_vmid(
-        session=session, vmid=vmid, comment=TRANSFER_CANCEL_MARKER, commit=False
+        session=session,
+        vmid=vmid,
+        comment=TRANSFER_CANCEL_MARKER,
+        commit=False,
+        lock_minutes=gpu_change_guard.apply_lock_minutes,
     )
     if cancelled:
         logger.info(

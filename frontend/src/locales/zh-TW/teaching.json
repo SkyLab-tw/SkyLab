@@ -1096,7 +1096,5 @@
   "CourseTemplateEditorPage.fileDeleteConfirmTitle": "移除這份文件？",
   "CourseTemplateEditorPage.fileDeleteConfirmMessage": "「{{name}}」會從這個課程環境移除並移到資源回收桶，30 天後自動永久刪除。",
   "CourseTemplateEditorPage.fileDeleteConfirmAction": "移除",
-  "CourseTemplateEditorPage.fileDownloadFailed": "下載文件失敗",
-  "AiJudgePage.backToWorkspaceBtn": "返回班級工作頁",
-  "AiJudgePage.loadingMachinesText": "正在讀取班級機器…"
+  "CourseTemplateEditorPage.fileDownloadFailed": "下載文件失敗"
 }

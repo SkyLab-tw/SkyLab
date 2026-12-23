@@ -338,6 +338,10 @@ class SnapshotResponse(BaseModel):
         default=None,
         description="刪除備份時：這份備份在資源回收桶的項目 id（前端「復原」用）",
     )
+    warning: str | None = Field(
+        default=None,
+        description="快照回滾成功、但顯卡沒有恢復成最近一次已套用的顯卡調整時的說明",
+    )
 
 
 class SnapshotCapability(BaseModel):
@@ -409,14 +413,26 @@ class DirectSpecUpdateRequest(BaseModel):
     cores: int | None = Field(None, ge=1, le=32, description="CPU cores")
     memory: int | None = Field(None, ge=512, le=65536, description="Memory (MB)")
     disk_size: str | None = Field(
-        None, pattern=r"^\+\d+G$", description='Disk size increment (e.g. "+10G")'
+        None,
+        pattern=r"^\+\d+G$",
+        description="Deprecated relative increment; rejected. Use requested_disk for an absolute target",
+    )
+    requested_disk: int | None = Field(
+        None,
+        ge=1,
+        le=1000,
+        description="Absolute target disk size in GB; the backend calculates the increment",
     )
 
     @model_validator(mode="after")
     def at_least_one_field(self):
-        if self.cores is None and self.memory is None and self.disk_size is None:
+        if self.disk_size is not None:
             raise ValueError(
-                "At least one of cores, memory, or disk_size must be provided"
+                "disk_size is deprecated; use requested_disk with an absolute target"
+            )
+        if self.cores is None and self.memory is None and self.requested_disk is None:
+            raise ValueError(
+                "At least one of cores, memory, or requested_disk must be provided"
             )
         return self
 

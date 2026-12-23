@@ -5,11 +5,18 @@
 """
 
 import uuid
+from typing import Literal
 
 from fastapi import APIRouter
 
-from app.api.deps import CurrentUser, ResourceInfoDep, SessionDep
-from app.schemas import Message
+from app.api.deps import AdminUser, CurrentUser, ResourceInfoDep, SessionDep
+from app.schemas import (
+    Message,
+    SpecChangeApplyAccepted,
+    VmGpuOptionsPublic,
+    VmGpusPublic,
+    VmGpusUpdate,
+)
 from app.schemas.resource_settings import (
     AuthorizedKeyRequest,
     AuthorizedKeysResponse,
@@ -32,6 +39,7 @@ from app.services.resource import (
     sharing_service,
 )
 from app.services.resource.access import require_resource_management
+from app.services.vm import spec_change_service
 
 router = APIRouter(prefix="/resources", tags=["resource-settings"])
 
@@ -75,6 +83,60 @@ def update_boot_options(
 @router.get("/{vmid}/iso-images", response_model=list[IsoImagePublic])
 def list_iso_images(vmid: int, resource_info: ResourceInfoDep):
     return settings_service.list_iso_images(resource_info=resource_info)
+
+
+# ─── 顯卡 ─────────────────────────────────────────────────────────────────────
+# 一般使用者經規格調整申請換卡（一次一張）；管理員可以直接設定（可多張）。
+
+
+@router.get("/{vmid}/gpus", response_model=VmGpusPublic)
+def get_vm_gpus(
+    vmid: int,
+    resource_info: ResourceInfoDep,
+    session: SessionDep,
+    current_user: CurrentUser,
+) -> VmGpusPublic:
+    # ResourceInfoDep already allows the owner/class member to read the current
+    # card list.  Only options and writes require management; fixed-spec class
+    # machines must still be able to see why their GPUs cannot be adjusted.
+    return spec_change_service.get_vm_gpus(
+        session=session, vmid=vmid, resource_info=resource_info
+    )
+
+
+@router.get("/{vmid}/gpu-options", response_model=VmGpuOptionsPublic)
+def get_gpu_options(
+    vmid: int,
+    resource_info: ResourceInfoDep,
+    session: SessionDep,
+    current_user: CurrentUser,
+    mode: Literal["replace", "add"] = "replace",
+) -> VmGpuOptionsPublic:
+    require_resource_management(session=session, user=current_user, vmid=vmid)
+    return spec_change_service.get_gpu_options(
+        session=session,
+        vmid=vmid,
+        resource_info=resource_info,
+        mode=mode,
+        user=current_user,
+    )
+
+
+@router.put("/{vmid}/gpus", response_model=SpecChangeApplyAccepted, status_code=202)
+def set_vm_gpus(
+    vmid: int,
+    body: VmGpusUpdate,
+    session: SessionDep,
+    current_user: AdminUser,
+) -> SpecChangeApplyAccepted:
+    require_resource_management(session=session, user=current_user, vmid=vmid)
+    return spec_change_service.set_gpus_direct(
+        session=session,
+        vmid=vmid,
+        gpus_in=body.gpus,
+        admin=current_user,
+        expected=body.expected,
+    )
 
 
 # ─── 登入憑證 ─────────────────────────────────────────────────────────────────

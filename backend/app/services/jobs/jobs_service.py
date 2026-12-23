@@ -32,6 +32,7 @@ from app.models import (
     DeletionRequestStatus,
     SpecChangeRequest,
     SpecChangeRequestStatus,
+    SpecChangeType,
     TaskRecord,
     TaskRecordStatus,
     User,
@@ -97,6 +98,13 @@ def _spec_change_job_status(req: SpecChangeRequest) -> tuple[JobStatus, str | No
     if req.apply_error:
         return JobStatus.failed, req.apply_error
     if req.apply_started_at is not None:
+        if req.change_type == SpecChangeType.gpu:
+            if req.target_node:
+                return (
+                    JobStatus.running,
+                    f"套用中：關機 → 搬移到 {req.target_node} → 調整顯卡 → 開機",
+                )
+            return JobStatus.running, "套用中：關機 → 調整顯卡 → 開機"
         return JobStatus.running, "套用中：關機 → 改規格 → 開機"
     return JobStatus.blocked, "已核准，等待申請人按「套用」"
 
@@ -243,6 +251,8 @@ def _vm_request_to_job(req: VMRequest) -> JobItem:
 def _spec_change_to_job(req: SpecChangeRequest) -> JobItem:
     user_email = req.user.email if req.user else None
     title = f"規格變更：VMID {req.vmid}（{req.change_type.value}）"
+    if req.direct:
+        title += "（管理員直接調整）"
     status, status_message = _spec_change_job_status(req)
     progress = 100 if status == JobStatus.completed else (0 if status == JobStatus.pending else None)
     finished_at = (
@@ -259,6 +269,8 @@ def _spec_change_to_job(req: SpecChangeRequest) -> JobItem:
         status=status,
         progress=progress,
         message=status_message or req.review_comment or req.reason,
+        # 已套用而且帶 apply_error（例如自動開機失敗）才是警告；審核意見與申請理由不是
+        warning=(req.apply_error or None) if status == JobStatus.completed else None,
         user_id=req.user_id,
         user_email=user_email,
         created_at=_coerce_aware(req.created_at) or _now(),
@@ -418,6 +430,13 @@ def _queue_task_title(kind: JobKind, payload: dict[str, Any]) -> str:
     return kind.value
 
 
+def _result_warning(result: dict[str, Any] | str | None) -> str | None:
+    """任務成功了、但有事要讓使用者知道（例如重置或還原後顯卡沒恢復）：
+    任務結果裡的 ``warning``。結果不是 dict 或沒有這個鍵時是 None。"""
+    warning = _parse_json(result).get("warning")
+    return warning if isinstance(warning, str) and warning else None
+
+
 def _task_record_to_job(
     record: TaskRecord,
     *,
@@ -453,7 +472,10 @@ def _task_record_to_job(
         title=title,
         status=status,
         progress=progress,
-        message=record.error,
+        message=record.error or _result_warning(record.result),
+        warning=(
+            _result_warning(record.result) if status == JobStatus.completed else None
+        ),
         user_id=record.user_id,
         user_email=user_email,
         created_at=_coerce_aware(record.created_at) or _now(),

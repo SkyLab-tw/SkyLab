@@ -141,6 +141,34 @@ def _to_public(req: VMRequest, user_override=None) -> VMRequestPublic:
     )
 
 
+def _validate_gpu_profile_for_request(request: Any, node: str) -> None:
+    """Validate a vGPU profile against the actual placement target.
+
+    Public creation does not have a target node yet.  This runs only after
+    placement has chosen one, so a source template node can never be used as a
+    substitute for the eventual target.
+    """
+    if request.vmid is not None:
+        return
+    mapping_id = getattr(request, "gpu_mapping_id", None)
+    profile = getattr(request, "gpu_mdev_profile", None)
+    if not mapping_id or not profile:
+        return
+    from app.services.proxmox import gpu_service
+
+    gpu_detail = gpu_service.get_gpu_mapping(mapping_id, node=node)
+    if gpu_detail.profiles:
+        known = {item.mdev_type for item in gpu_detail.profiles}
+        if profile not in known:
+            raise BadRequestError(
+                t(
+                    "vm_request.gpu_profile_not_found",
+                    gpu=mapping_id,
+                    profile=profile,
+                )
+            )
+
+
 def _approve_and_place(
     *,
     session: Session,
@@ -211,6 +239,7 @@ def _approve_and_place(
             raise BadRequestError(
                 t("vm_request.no_node_for_window")
             )
+        _validate_gpu_profile_for_request(db_request, selection.node)
         vm_request_repo.update_vm_request_provisioning(
             session=session,
             db_request=db_request,
@@ -243,6 +272,10 @@ def _approve_and_place(
             session=session,
             requests=approved_requests,
         )
+    except pending_capacity.CapacityError:
+        # 已指定的 storage reservation 必須保留 structured 400，不能被
+        # ValueError 相容層包成「沒有節點」的泛型錯誤。
+        raise
     except ValueError as exc:
         # 重排保留時任何一張已核准申請（含本張）放不下都會丟 ValueError；
         # 轉成在地化的 400，避免自動核准路徑回 500、審核路徑外洩內部 UUID
@@ -277,6 +310,7 @@ def _approve_and_place(
             raise BadRequestError(
                 t("vm_request.no_node_after_reservations")
             )
+        _validate_gpu_profile_for_request(request, selection.node)
         next_status = (
             VMProvisioningStatus.pending
             if request.vmid is not None
@@ -442,24 +476,6 @@ def create(
     # ---------- GPU / vGPU 規格 ----------
     if request_in.gpu_mdev_profile and not request_in.gpu_mapping_id:
         raise BadRequestError(t("vm_request.vgpu_requires_gpu"))
-    if request_in.gpu_mapping_id and request_in.gpu_mdev_profile:
-        from app.services.proxmox import gpu_service
-
-        try:
-            gpu_detail = gpu_service.get_gpu_mapping(request_in.gpu_mapping_id)
-        except Exception:
-            gpu_detail = None  # PVE 暫時查不到時不擋單，provision 前會再驗
-        if gpu_detail is not None and gpu_detail.profiles:
-            known = {p.mdev_type for p in gpu_detail.profiles}
-            if request_in.gpu_mdev_profile not in known:
-                raise BadRequestError(
-                    t(
-                        "vm_request.gpu_profile_not_found",
-                        gpu=request_in.gpu_mapping_id,
-                        profile=request_in.gpu_mdev_profile,
-                    )
-                )
-
     # ---------- mode validation ----------
     mode = getattr(request_in, "mode", "scheduled") or "scheduled"
 

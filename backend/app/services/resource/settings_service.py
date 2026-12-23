@@ -17,7 +17,7 @@ from typing import Any
 from sqlmodel import Session
 
 from app.core.i18n import t
-from app.exceptions import BadRequestError, ProxmoxError
+from app.exceptions import BadRequestError, ConflictError, ProxmoxError
 from app.infrastructure.proxmox import get_proxmox_settings_for_node
 from app.schemas.resource_settings import (
     BootDevicePublic,
@@ -27,12 +27,14 @@ from app.schemas.resource_settings import (
     ResourceSpecsPublic,
 )
 from app.services.proxmox import proxmox_service
+from app.services.resource import operation_lease_service
 from app.services.resource._guest_helpers import (
     is_running,
     read_config,
     resource_type,
 )
 from app.services.user import audit_service
+from app.services.vm import gpu_change_guard
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +200,7 @@ def _pick_cdrom_slot(config: dict[str, Any], current_slot: str | None) -> str:
     raise BadRequestError(t("resource_settings.noFreeCdromSlot"))
 
 
+@operation_lease_service.leased_writer("boot_options")
 def update_boot_options(
     *,
     session: Session,
@@ -206,6 +209,9 @@ def update_boot_options(
     user_id: uuid.UUID,
     data: BootOptionsUpdate,
 ) -> BootOptionsPublic:
+    # 改開機順序、掛 ISO 都寫 VM 設定；顯卡調整套用中（搬移前掛上本機 ISO
+    # 會讓離線搬移失敗）一律擋下
+    gpu_change_guard.ensure_not_applying(session, vmid)
     rtype = resource_type(resource_info)
     node = resource_info["node"]
 
@@ -257,7 +263,10 @@ def update_boot_options(
     try:
         if to_delete:
             params["delete"] = ",".join(to_delete)
+        operation_lease_service.ensure_current_owner(session, vmid)
         proxmox_service.update_config(node, vmid, rtype, **params)
+    except ConflictError:
+        raise
     except Exception as exc:
         logger.error("Failed to update boot options for %s: %s", vmid, exc)
         raise ProxmoxError(

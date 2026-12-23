@@ -106,6 +106,7 @@ What is different for an administrator on the detail page:
 
 - You can act on machines you do not own.
 - **Specifications**: the new CPU, memory and disk are applied directly with **Apply Changes**. There is no request to submit, no reason to write and no quota cap. A running VM needs a reboot before CPU and memory changes take effect, and the disk can only grow.
+- The **GPU** card under **Specifications** (VMs only): click **Add GPU** or **Remove** directly, up to 16 GPUs per machine. The change starts as soon as you confirm, with no request to submit; if the GPU you choose is on another node, the machine is moved there as part of it. The owner sees the change on the same tab, on My Requests and in Background Jobs. See "Request or change GPUs" in [Resource Detail](/manual/resource-detail).
 - **Snapshots**: you can delete evidence snapshots (marked **Evidence**) that the platform takes automatically when it detects suspected mining. Owners cannot delete them.
 - **Lifecycle** under **Advanced Settings**: the button is **Adjust expiry date**. You change the expiry date, or change the machine to no expiry, directly; there is no request to submit. See "Adjust a machine's expiry date" below.
 
@@ -127,7 +128,7 @@ What is different for an administrator on the detail page:
 You can adjust the personal machines of teachers and students alike, and you can give an expiry date to a machine that has none. Class machines and quick practice machines follow their class or environment and do not have this button.
 
 - If the machine has an extension request still pending, that request is closed when you save.
-- When you push a GPU machine's expiry later or remove it, the change is refused if someone else's approved GPU request, not started yet, falls in the added period; the message says from which day that request starts.
+- When you push a GPU machine's expiry later or remove it, the change is refused if someone else's approved GPU request, not started yet, falls in the added period; the message says from which day that request starts. Every GPU actually attached to the machine on PVE is checked, including ones added later.
 - The change is recorded in the machine's **Audit Log** as **Expiry updated directly**, with the expiry before and after.
 
 ![Adjust a machine's expiry date (numbers match the steps above)](/manual-shots/en/resource-management/s11.webp)

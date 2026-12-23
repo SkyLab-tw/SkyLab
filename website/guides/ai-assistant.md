@@ -60,6 +60,12 @@ Writing rules, enforced by `backend/tests/test_ai_assistant_knowledge.py`:
 - `constraints` must match the real front-end validation.
 - Related pages must be routes in the catalogue.
 
+## PVE tool paging and truncation
+
+`get_nodes` returns the same paged-table shape as the other PVE list tools. Requests accept `sort_by`, `order`, `limit`, and `offset`; the default limit is 20 rows per page and the default sort is `node` (`asc`). Valid responses include `total`, `offset`, `returned`, `next_offset`, `columns`, `rows`, `sort_by`, and `order`; because `get_nodes` always has a default sort, the last two fields are present even when the request omits them. Nodes are pre-sorted by name so offset pages and requested-sort ties are stable. A page with no rows has `next_offset=None`; in particular, `limit=0` does not offer the same offset again. To see every node, follow `next_offset` until it is null—an unfetched page is not evidence of a complete list.
+
+Storage pages are pre-sorted by `(node, storage)` for stable ties. `get_resources` also defaults to a limit of 20 rows per page and includes `by_status`/`by_type` statistics for the full filtered result, independent of paging. Without a `node` filter, it includes `by_node` when the filtered result contains at most 40 distinct nodes; above that threshold it omits `by_node` and sets `by_node_truncated=true`. A node-specific query omits `by_node` without setting that flag. Use the `node` follow-up query or continue `get_nodes` paging rather than treating the overview as complete.
+
 ## Model settings
 
 | Setting | Where | Notes |

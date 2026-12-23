@@ -43,6 +43,8 @@ dev = [
     "prek>=0.5.7,<1.0.0",
     "coverage<8.0.0,>=7.17.0",
     "types-ldap3>=2.9.13.20260827",
+    "hypothesis>=6.177.1,<7.0.0",
+    "pytest-xdist>=3.9.0,<4.0.0",
 ]
 
 [tool.pytest.ini_options]
@@ -51,6 +53,11 @@ dev = [
 asyncio_mode = "auto"
 markers = [
     "performance: 併發壓力測試（層1 需測試 DB；層2 無外部依賴）",
+    "real_gpu_reservations: 不換掉 gpu_assignment_service.reserved_total（測試自己準備顯卡調整的預留）",
+    "real_gpu_change_guard: 不換掉 gpu_change_guard.is_applying（測試自己準備套用中的顯卡調整）",
+    "real_gpu_restore: 不換掉 gpu_change_runner.restore_intended_gpus（測試自己準備已套用的顯卡調整與 PVE 替身）",
+    "real_gpu_attachments: 不換掉 gpu_assignment_service.attached_mapping_ids（測試自己準備 PVE 替身）",
+    "real_operation_lease: 使用真實的 per-VM operation lease（測試自己準備隔離資料庫）",
 ]
 
 [build-system]

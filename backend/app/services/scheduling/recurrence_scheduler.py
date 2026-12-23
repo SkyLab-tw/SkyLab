@@ -34,7 +34,7 @@ from sqlmodel import Session, col, select
 
 from app.core.db import engine
 from app.domain import class_schedule
-from app.exceptions import NotFoundError, ProxmoxError
+from app.exceptions import ConflictError, NotFoundError, ProxmoxError
 from app.models import (
     BatchProvisionJob,
     BatchProvisionJobStatus,
@@ -50,6 +50,7 @@ from app.models import (
 )
 from app.repositories import resource as resource_repo
 from app.services.proxmox import proxmox_service
+from app.services.resource import operation_lease_service
 from app.services.scheduling import policy as scheduling_policy
 from app.services.scheduling import support as scheduling_support
 from app.services.scheduling.recurrence import (
@@ -58,6 +59,7 @@ from app.services.scheduling.recurrence import (
     get_schedule_policy,
 )
 from app.services.teaching import class_lifecycle_service, class_schedule_service
+from app.services.vm import gpu_change_guard
 
 logger = logging.getLogger(__name__)
 
@@ -561,24 +563,75 @@ def _boot_one(
     spec: _BootSpec,
     grace: timedelta,
 ) -> None:
+    """Boot only after acquiring the same per-VM lease as other PVE writers."""
     if not spec.node:
         logger.warning("Cannot boot vmid=%s: no node assigned", spec.vmid)
         return
-    proxmox_service.control(spec.node, spec.vmid, spec.resource_type, "start")
-    logger.info("Scheduled boot triggered: vmid=%s node=%s", spec.vmid, spec.node)
+    entered = False
+    try:
+        with Session(engine) as session:
+            with operation_lease_service.lease(
+                session,
+                spec.vmid,
+                "scheduled_boot",
+                ttl_seconds=operation_lease_service.DEFAULT_TTL_SECONDS,
+            ):
+                entered = True
+                return _boot_one_unlocked(
+                    spec=spec, grace=grace, lease_session=session
+                )
+    except ConflictError:
+        if entered:
+            raise
+        logger.info("Skip scheduled boot: operation lease held vmid=%s", spec.vmid)
+        return
+
+
+def _boot_one_unlocked(
+    *,
+    spec: _BootSpec,
+    grace: timedelta,
+    lease_session: Session,
+) -> None:
+    if not spec.node:
+        logger.warning("Cannot boot vmid=%s: no node assigned", spec.vmid)
+        return
+    # 顯卡調整套用中（關機、搬移、掛卡）開機會打斷它：這次不開、記一筆就好
+    with Session(engine) as session:
+        applying = gpu_change_guard.is_applying(session, spec.vmid)
+    if applying:
+        logger.info("Skip scheduled boot: GPU change applying vmid=%s", spec.vmid)
+        return
+    # 申請單上的節點可能已經過時（顯卡調整會把機器搬到別的節點）：以 PVE 上
+    # 實際所在的節點為準；查不到時例外往上拋，不用舊節點硬開
+    operation_lease_service.ensure_current_owner(lease_session, spec.vmid)
+    node = str(proxmox_service.find_resource(spec.vmid)["node"])
+    if node != spec.node:
+        logger.warning(
+            "Scheduled boot: vmid=%s is on node %s, not %s as recorded; "
+            "booting it on %s",
+            spec.vmid,
+            node,
+            spec.node,
+            node,
+        )
+    operation_lease_service.ensure_current_owner(lease_session, spec.vmid)
+    proxmox_service.control(node, spec.vmid, spec.resource_type, "start")
+    logger.info("Scheduled boot triggered: vmid=%s node=%s", spec.vmid, node)
 
     if spec.resource_type == "lxc":
         from app.services.resource import resource_service
 
+        operation_lease_service.ensure_current_owner(lease_session, spec.vmid)
         with Session(engine) as session:
             resource_service.ensure_lxc_platform_key(
                 session=session,
-                node=spec.node,
+                node=node,
                 vmid=spec.vmid,
             )
             resource_service.ensure_lxc_login_password(
                 session=session,
-                node=spec.node,
+                node=node,
                 vmid=spec.vmid,
             )
 
@@ -655,6 +708,17 @@ def _clear_auto_stop(resource: Resource) -> None:
 
 
 def _stop_one(*, resource: Resource) -> None:
+    with Session(engine) as session:
+        with operation_lease_service.lease(
+            session,
+            resource.vmid,
+            "scheduled_stop",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            return _stop_one_unlocked(resource=resource, lease_session=session)
+
+
+def _stop_one_unlocked(*, resource: Resource, lease_session: Session) -> None:
     """先送優雅關機；超過 FORCE_STOP_AFTER_SECONDS 仍在跑就強制斷電。
 
     proxmox_service.control 不等 PVE 任務結果，送出 shutdown 不代表機器
@@ -695,9 +759,11 @@ def _stop_one(*, resource: Resource) -> None:
             "Auto-stop: vmid=%s ignored shutdown for %ss; forcing stop",
             resource.vmid, FORCE_STOP_AFTER_SECONDS,
         )
+        operation_lease_service.ensure_current_owner(lease_session, resource.vmid)
         proxmox_service.control(node, resource.vmid, rtype, "stop")
         return
     try:
+        operation_lease_service.ensure_current_owner(lease_session, resource.vmid)
         proxmox_service.control(node, resource.vmid, rtype, "shutdown")
         logger.info("Auto-stop graceful shutdown: vmid=%s", resource.vmid)
     except Exception:
@@ -705,6 +771,7 @@ def _stop_one(*, resource: Resource) -> None:
             "Graceful shutdown failed; forcing stop for vmid=%s", resource.vmid
         )
         try:
+            operation_lease_service.ensure_current_owner(lease_session, resource.vmid)
             proxmox_service.control(node, resource.vmid, rtype, "stop")
         except Exception:
             logger.exception("Hard stop also failed for vmid=%s", resource.vmid)

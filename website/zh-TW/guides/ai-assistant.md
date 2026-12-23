@@ -60,6 +60,12 @@ description: "內建 AI 助手的設計：邊寫邊送出回答的單一對話�
 - `constraints` 必須對得上前端真正的驗證規則。
 - 相關頁面必須是目錄裡的路由。
 
+## PVE 工具分頁與截斷
+
+`get_nodes` 回傳與其他 PVE 清單工具相同的分頁表格格式。請求可帶 `sort_by`、`order`、`limit` 與 `offset`；預設每頁上限為 20 列，預設排序為 `node`（升冪）。有效回應包含 `total`、`offset`、`returned`、`next_offset`、`columns`、`rows`、`sort_by` 與 `order`；因為 `get_nodes` 有預設排序，`sort_by` 與 `order` 即使未指定也會回傳（預設為 `node`／`asc`）。節點會先依名稱排序，讓 offset 分頁與指定排序的並列情況維持穩定。沒有列的頁面 `next_offset=None`；特別是 `limit=0` 不會再提供相同的 offset。要看全部節點，請沿著 `next_offset` 查到 null 為止；尚未取得的頁面不能當成完整清單的證據。
+
+Storage 頁面會先依 `(node, storage)` 排序，讓並列情況穩定。`get_resources` 也預設每頁上限為 20 列，並提供整份篩選結果（不受分頁影響）的 `by_status`／`by_type` 統計。未提供 `node` 篩選時，若篩選後的不同節點數不超過 40，會附上 `by_node`；超過門檻則省略 `by_node` 並設 `by_node_truncated=true`。指定節點的查詢會省略 `by_node`，不設這個旗標。請改用 `node` 跟進查詢或繼續 `get_nodes` 分頁，不要把總覽當成完整統計。
+
 ## 模型設定
 
 | 設定 | 位置 | 說明 |

@@ -166,22 +166,27 @@ def test_unknown_command_exit_127(sim):
 # ---------------------------------------------------------------- 模擬 PVE context 與 probe
 
 
+def _rows(page):
+    return [dict(zip(page["columns"], row, strict=True)) for row in page["rows"]]
+
+
 def test_pve_context_tools_match_world(sim):
-    from app.ai.pve_log.schemas import ClusterInfo, NodeInfo, ResourceSummary, StorageInfo
+    from app.ai.pve_log.collector import RESOURCE_COLUMNS
+    from app.ai.pve_log.schemas import ClusterInfo, NodeInfo, StorageInfo
 
     world = make_world(sim)
     ctx = sim.make_pve_context(world)
     cluster = ctx.execute("get_cluster", {})
     assert cluster["cluster_name"] == world.cluster_name and set(cluster) == set(ClusterInfo.model_fields)
-    nodes = ctx.execute("get_nodes", {})
+    nodes = _rows(ctx.execute("get_nodes", {}))
     assert [n["node"] for n in nodes] == world.node_names() and set(nodes[0]) == set(NodeInfo.model_fields)
-    storage = ctx.execute("get_storage", {"node": world.q9_node})
+    storage = _rows(ctx.execute("get_storage", {"node": world.q9_node}))
     assert {item["node"] for item in storage} == {world.q9_node} and set(storage[0]) == set(StorageInfo.model_fields)
     assert any(item["storage"] == world.q9_storage and item["avail_bytes"] == world.q9_storage_info()["avail"] for item in storage)
-    assert ctx.execute("get_storage", {"node": "pve-none"}) == []
-    stopped = ctx.execute("get_resources", {"node": world.q9_node, "resource_type": "lxc", "status": "stopped"})
+    assert ctx.execute("get_storage", {"node": "pve-none"})["total"] == 0
+    stopped = _rows(ctx.execute("get_resources", {"node": world.q9_node, "resource_type": "lxc", "status": "stopped"}))
     assert sorted(item["name"] for item in stopped) == sorted(world.oracle("Q9")["stopped_lxc"])
-    assert set(stopped[0]) == set(ResourceSummary.model_fields)
+    assert set(stopped[0]) == set(RESOURCE_COLUMNS)
     detail = ctx.execute("get_resource_detail", {"vmid": world.target_vmid})
     assert detail["summary"]["node"] == world.target["node"]
     assert detail["config"]["memory_mb"] == world.target["memory_mb"] and detail["config"]["cpu_cores"] == world.target["cores"]

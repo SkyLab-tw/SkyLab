@@ -1,6 +1,6 @@
 // Manual page: manual/resource-detail.md
 import { D, MIN, ago, later } from "../lib/mock.mjs";
-import { BACKUP_VM, NEW_PUB, OWN_PUB, VM, VNC_FIX, desktopJpeg, registerResources, vncServer } from "../mocks/resources.mjs";
+import { BACKUP_VM, NEW_PUB, OWN_PUB, VM, VNC_FIX, desktopJpeg, gpuRequestFields, registerResources, vncServer } from "../mocks/resources.mjs";
 
 const tab = (s, key) => s.page.locator(`[data-guide-tab="resource-${key}"]`);
 const confirmBtn = (s) => s.page.getByRole("alertdialog").getByRole("button").last();
@@ -132,7 +132,8 @@ export default {
       const delta = (id) => field(id).locator("span", { hasText: s.t("vs. current", "較目前") });
       await s.page.evaluate(() => window.scrollTo(0, 0));
       await s.page.waitForTimeout(300);
-      const submit = btn(s.page, s.t("Submit Request", "送出申請"));
+      // The spec form's button; the GPU card below it has a "Submit Request" of its own.
+      const submit = btn(s.page, s.t("Submit Request", "送出申請")).first();
       const form = { scroll: false, crop: await pageTo(s, submit) };
       await s.shot(1, s.page.locator("#spec-cores").locator("xpath=ancestor::div[3]"), form);
       await s.shot(2, [delta("spec-cores"), delta("spec-memory")], form);
@@ -140,7 +141,7 @@ export default {
       await s.shot(4, submit, form);
       await s.click(submit, { wait: 600 });
       await s.page.evaluate(() => window.scrollTo(0, 0));
-      const notice = s.page.getByText(s.t("Spec change request · Pending Review", "規格調整申請 · 審核中")).locator("..");
+      const notice = s.page.getByText(s.t("Spec change request · In Review", "規格調整申請 · 審核中")).locator("..");
       await notice.waitFor();
       await toast(s);
       const bar = s.page.locator('[data-guide="resource-detail-tabs"]');
@@ -380,6 +381,50 @@ export default {
       const notice = s.page.locator('[data-guide="resource-detail-screen"] [data-empty-state]');
       await notice.waitFor();
       await s.shot(4, notice, { ...P(s), newFrame: true });
+    },
+    // s17 Request or change GPUs
+    async (s) => {
+      await open(s, VM, "specifications");
+      const card = s.page.locator('[data-guide="resource-spec-gpu"]');
+      const pick = card.locator("#spec-gpu-gpu");
+      await pick.waitFor();
+      await pick.selectOption("rtx-4090");
+      await s.settle(300);
+      await s.fill(card.locator("#spec-gpu-request-reason"), s.t(
+        "Week 9 deep learning lab trains on 24 GB batches; the A4000's 16 GB runs out of memory.",
+        "第 9 週深度學習實驗的批次要 24 GB，A4000 的 16 GB 不夠用。",
+      ));
+      await card.evaluate((el) => window.scrollBy(0, el.getBoundingClientRect().top - 16));
+      await s.page.waitForTimeout(300);
+      const submit = btn(card, s.t("Submit Request", "送出申請"));
+      await s.shot(1, card.locator('[class*="_current_"]'), C(card));
+      await s.shot(2, pick, C(card));
+      await s.shot(3, card.locator('[class*="_moveNotice_"]'), C(card));
+      await s.shot(4, [card.locator("#spec-gpu-request-reason"), submit], C(card));
+      await s.click(submit, { wait: 600 });
+      await s.page.evaluate(() => window.scrollTo(0, 0));
+      const notice = s.page.getByText(s.t("Spec change request · In Review", "規格調整申請 · 審核中")).locator("..");
+      await notice.waitFor();
+      await toast(s);
+      const bar = s.page.locator('[data-guide="resource-detail-tabs"]');
+      const pending = await area([bar, notice]);
+      await s.shot(4, notice, { scroll: false, crop: pending, newFrame: true });
+      await s.shot(5, notice.getByText(s.t("waiting for administrator review", "等待管理員審核")), { scroll: false, crop: pending });
+      // Approved: apply it. The machine moves to pve-03 on the way.
+      s.m.state.specRequests = [specRequest({ ...gpuRequestFields(s.m, { requested: [{ mapping_id: "rtx-4090" }] }), reason: "" })];
+      await open(s, VM, "specifications");
+      const ready = s.page.getByText(s.t("Spec change request · Approved · Ready to Apply", "規格調整申請 · 已核准 · 待套用")).locator("..");
+      await ready.waitFor();
+      const apply = btn(s.page, s.t("Apply New Specs", "套用新規格"));
+      await s.shot(5, [ready, apply], { scroll: false, crop: await area([bar, ready]), newFrame: true });
+      await s.click(apply, { wait: 400 });
+      await s.shot(5, confirmBtn(s));
+      await s.click(confirmBtn(s), { wait: 600 });
+      const applying = s.page.getByText(s.t("Spec change request · Applying", "規格調整申請 · 套用中")).locator("..");
+      await applying.waitFor();
+      await toast(s);
+      await s.page.waitForTimeout(400);
+      await s.shot(6, applying, { scroll: false, crop: await area([bar, applying]) });
     },
   ],
 };

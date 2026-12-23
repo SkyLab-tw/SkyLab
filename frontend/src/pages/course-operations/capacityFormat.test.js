@@ -21,6 +21,23 @@ describe("capacityFormat", () => {
     expect(rows[1]).toMatchObject({ memoryNeed: 8, memoryAvailable: 7.5, shortCpu: false, shortMemory: true });
   });
 
+  it("keeps a 3.96-available versus 4-required CPU shortage visibly short", () => {
+    const [row] = capacityNodeRows({
+      pve1: {
+        machines: 1,
+        cpu_cores: 4,
+        memory_bytes: 0,
+        available_cpu_cores: 3.96,
+        available_memory_bytes: 0,
+      },
+    });
+
+    expect(row.shortCpu).toBe(true);
+    expect(row.cpuNeed).toBe(4);
+    expect(row.cpuAvailable).toBe(3.9);
+    expect(row.cpuAvailable).toBeLessThan(row.cpuNeed);
+  });
+
   it("returns no rows when the cluster was not checked", () => {
     expect(capacityNodeRows(undefined)).toEqual([]);
   });

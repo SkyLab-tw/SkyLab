@@ -41,7 +41,12 @@ from app.ai.monitoring import (
     record_ai_template_call,
     usage_metrics,
 )
-from app.ai.pve_log.collector import PveToolContext
+from app.ai.pve_log.collector import (
+    NODE_COLUMNS,
+    RESOURCE_COLUMNS,
+    STORAGE_COLUMNS,
+    PveToolContext,
+)
 from app.ai.pve_log.config import settings
 from app.ai.pve_log.history import (
     PveHistoryValidationError,
@@ -111,7 +116,7 @@ _SYSTEM_PROMPT = """\
 9. VM/LXC 的 stopped、關機，以及 CPU、記憶體或磁碟滿載都視為正常狀態，不得因此列為異常；回報 stopped 的 VM/LXC 時，狀態一律寫「關機」（VM stopped→寫「關機」，不列入異常盤點；✗寫成異常或故障）。
 10. VM/LXC 只有在工具明確回傳上述正常狀態以外的額外錯誤或故障訊號時，才列為異常。
 11. 工具收集失敗或資料缺漏時，應說明無法完整判斷；不得把收集錯誤算成特定 VM/LXC 的異常，也不得把缺少資料解讀為正常（工具結果含 error→寫「部分資料未取得，無法完整判斷」；✗寫成該 VM 異常或全部正常）。
-12. 工具結果 truncated=true 表示只取得部分內容；必須說明資料被截斷，不得據此宣稱完整清單或全部資源正常（✗把截斷的清單寫成「全部 VM 都正常」）。
+12. 工具結果 truncated=true 表示只取得部分內容；必須說明資料被截斷，不得據此宣稱完整清單或全部資源正常（✗把截斷的清單寫成「全部 VM 都正常」）。分頁表格還有下一頁（next_offset 不是 null）不算截斷，但沒取回的列不能當成已確認：get_resources 的整體狀況以統計為準；要對 get_storage 的全部項目下結論時，用 sort_by 把要找的排到最前面，或續查到最後一頁。
 13. 沒有實際資料時不得寫「正常」「已確認」或給出特定數值（✗沒有記憶體資料仍寫「記憶體 4 GB」）。PVE 的 disk 數值不等於 Guest 內檔案系統使用率，沒有 df 結果時不得宣稱 VM 內檔案系統空間正常。
 14. get_guest_diagnostic_summary 的整體狀態依下列判定，只用於單一 VM/LXC 的 Guest 診斷整體狀態標記，不改變規則 9 的異常盤點：VM stopped → 直接寫「關機」，不加狀態標記，也不因 Guest 的 section 未取得而改寫成資料不足；有 failed service 或明確錯誤證據 → ❌ 異常；沒有故障但資源偏高或出現 warning → ⚠️ 注意；沒有異常證據但回答所需的 section 未取得 → ❓ 資料不足；回答所需的 section 皆取得且沒有上述證據 → ✅ 未發現明顯異常。
 15. 異常判定規則是內部回答準則，不得在一般結果中解釋或附註（✗「stopped 視為正常，故未列入異常」）；只有管理員明確詢問判定標準時才說明。
@@ -153,6 +158,7 @@ _SYSTEM_PROMPT = """\
 <tool_guide>
   只能呼叫下列 7 個工具，名稱必須完全相同；其他名稱都不存在，不得自創。
   每個工具的 example 只示範參數填法，其中的 VMID、節點名稱與指令都不是預設值。
+  get_resources、get_nodes 與 get_storage 回傳分頁表格：columns 是欄位名稱，rows 每一列的值依 columns 的順序；total 是符合篩選條件的總筆數，returned 是這一頁的筆數，next_offset 是下一頁的起點（null 表示沒有下一頁）。需要後面的列時才用 offset=next_offset 續查；排名、最高或最低這類問題用 sort_by 與 limit 讓工具排序，不逐頁取回再自行比較。
   <tool name="get_resource_detail">
     <purpose>取得指定 VM/LXC 的摘要、即時狀態（CPU、記憶體、磁碟讀寫、網路流量）、設定（CPU 核心數、記憶體大小、磁碟大小、是否開機自啟）與 LXC 網路介面 IP。</purpose>
     <when>回答需要特定 VM/LXC 的所在節點、狀態或設定值。</when>
@@ -203,9 +209,13 @@ _SYSTEM_PROMPT = """\
     <params>
       <param name="node">只看某個節點時填節點名稱；不填回傳所有節點。</param>
       <param name="resource_type">只看 VM 填 qemu，只看容器填 lxc；不填回傳兩種。</param>
-      <param name="status">只看 running 或 stopped 時填；不填回傳全部。</param>
+      <param name="status">只看某個狀態時填 running、stopped 或 by_status 統計裡出現的其他狀態；不填回傳全部。</param>
+      <param name="sort_by">排名或找最高、最低時填排序欄位；不填依 vmid。</param>
+      <param name="order">指定排序方向 asc 或 desc 時填。</param>
+      <param name="limit">管理員要求筆數時填；只需要數量或狀態統計時填 0；不填為 20。</param>
+      <param name="offset">續查時填上一次結果的 next_offset。</param>
     </params>
-    <returns>回傳符合篩選條件的資源清單。</returns>
+    <returns>回傳分頁表格與 by_status、by_type、by_node；by_status、by_type、by_node 是全部符合條件資源的統計，不受分頁影響。判斷整體有沒有異常狀態或回答數量時以統計為準，不必取回每一列；by_status 出現 running、stopped 以外的狀態時，用 status 查出那些資源再判斷。by_node_truncated=true 表示 by_node 因節點過多而省略，不是完整統計；要查特定節點時改用 node 參數，或續查 get_nodes。</returns>
     <example>
       <source>pve-demo 節點上有哪些虛擬機？</source>
       <call>{"node": "pve-demo", "resource_type": "qemu"}</call>
@@ -215,8 +225,13 @@ _SYSTEM_PROMPT = """\
     <purpose>取得所有 PVE 節點的清單：status、CPU 使用率、核心數、記憶體使用量、磁碟使用量與開機時間。</purpose>
     <when>回答需要節點的狀態或負載。</when>
     <not_when>只查叢集名稱、節點數或 quorum 狀態（改用 get_cluster）。</not_when>
-    <params>無參數。</params>
-    <returns>回傳每個節點一筆資料。</returns>
+    <params>
+      <param name="sort_by">找使用率最高或最低的節點時填排序欄位；不填依節點名稱。</param>
+      <param name="order">指定排序方向 asc 或 desc 時填。</param>
+      <param name="limit">只需要節點數量時填 0；不填為 20。</param>
+      <param name="offset">續查時填上一次結果的 next_offset。</param>
+    </params>
+    <returns>回傳分頁表格，每個節點一列。要查看全部節點時依 next_offset 續查到最後一頁，不能只根據第一頁下完整清單的結論。</returns>
     <example>
       <source>各節點的記憶體用了多少？</source>
       <call>{}</call>
@@ -228,8 +243,12 @@ _SYSTEM_PROMPT = """\
     <not_when>查 VM 內的檔案系統使用率（規則 13）。</not_when>
     <params>
       <param name="node">只看某個節點的儲存空間時填節點名稱；不填回傳所有節點。</param>
+      <param name="sort_by">找最滿或最空的儲存空間時填排序欄位；不填依節點順序。</param>
+      <param name="order">指定排序方向 asc 或 desc 時填。</param>
+      <param name="limit">管理員要求筆數時填；不填盡量回傳全部。</param>
+      <param name="offset">續查時填上一次結果的 next_offset。</param>
     </params>
-    <returns>回傳每個儲存空間一筆資料。</returns>
+    <returns>回傳分頁表格，每個儲存空間一列。</returns>
     <example>
       <source>pve-demo 節點的儲存空間使用率是多少？</source>
       <call>{"node": "pve-demo"}</call>
@@ -253,12 +272,48 @@ _SYSTEM_PROMPT = """\
 # Tool 定義（OpenAI function-calling 格式）
 # ---------------------------------------------------------------------------
 
+
+def _paging_properties(
+    columns: tuple[str, ...], *, sort_hint: str, limit_hint: str
+) -> dict[str, Any]:
+    """get_resources、get_storage 與 get_nodes 共用的排序、分頁參數。"""
+    return {
+        "sort_by": {
+            "type": "string",
+            "enum": list(columns),
+            "description": f"排序欄位（可選）。{sort_hint}",
+        },
+        "order": {
+            "type": "string",
+            "enum": ["asc", "desc"],
+            "description": (
+                "排序方向（可選）。沒指定時，用量、容量與使用率由大到小（desc），"
+                "其餘欄位由小到大（asc）。"
+            ),
+        },
+        "limit": {
+            "type": "integer",
+            "description": (
+                f"這一頁最多回傳幾列（可選）。{limit_hint}"
+                "一頁放不下時回傳的列會比較少，以 returned 為準。"
+            ),
+        },
+        "offset": {
+            "type": "integer",
+            "description": "從第幾列開始（可選，預設 0）。續查時傳上一次結果的 next_offset。",
+        },
+    }
+
+
 _TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
             "name": "get_resources",
-            "description": "取得 VM 與 LXC 的摘要清單，可依節點、資源類型與狀態篩選。",
+            "description": (
+                "取得 VM 與 LXC 的摘要清單，可依節點、資源類型與狀態篩選並排序。"
+                "以分頁表格回傳，next_offset 不是 null 表示還有下一頁。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -273,9 +328,19 @@ _TOOLS: list[dict[str, Any]] = [
                     },
                     "status": {
                         "type": "string",
-                        "enum": ["running", "stopped"],
-                        "description": "篩選狀態（可選）",
+                        "description": (
+                            "篩選狀態（可選）：running、stopped，"
+                            "或 by_status 統計裡出現的其他狀態"
+                        ),
                     },
+                    **_paging_properties(
+                        RESOURCE_COLUMNS,
+                        sort_hint=(
+                            "預設 vmid。排名或找最高、最低時使用，"
+                            "例如 cpu_usage、mem_used_bytes、disk_used_pct。"
+                        ),
+                        limit_hint="預設 20；只需要數量或狀態統計時傳 0。",
+                    ),
                 },
                 "required": [],
             },
@@ -285,15 +350,34 @@ _TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_nodes",
-            "description": "取得所有 PVE 節點的狀態與資源使用量。",
-            "parameters": {"type": "object", "properties": {}, "required": []},
+            "description": (
+                "取得 PVE 節點的狀態與資源使用量。"
+                "以分頁表格回傳，next_offset 不是 null 表示還有下一頁。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    **_paging_properties(
+                        NODE_COLUMNS,
+                        sort_hint=(
+                            "預設 node。找使用率最高或最低時使用，"
+                            "例如 cpu_usage、mem_used_pct、disk_used_pct。"
+                        ),
+                        limit_hint="預設 20；只需要節點數量時傳 0。",
+                    ),
+                },
+                "required": [],
+            },
         },
     },
     {
         "type": "function",
         "function": {
             "name": "get_storage",
-            "description": "取得儲存空間的容量與使用率，可依節點篩選。",
+            "description": (
+                "取得儲存空間的容量與使用率，可依節點篩選並排序。"
+                "以分頁表格回傳，next_offset 不是 null 表示還有下一頁。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -301,6 +385,14 @@ _TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "篩選特定節點的儲存空間（可選）",
                     },
+                    **_paging_properties(
+                        STORAGE_COLUMNS,
+                        sort_hint=(
+                            "預設依節點順序。找最滿或最空的儲存空間時使用，"
+                            "例如 used_pct、avail_bytes。"
+                        ),
+                        limit_hint="預設盡量回傳全部。",
+                    ),
                 },
                 "required": [],
             },

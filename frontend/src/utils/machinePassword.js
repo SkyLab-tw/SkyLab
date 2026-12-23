@@ -7,6 +7,7 @@
  * 規則的形狀與 components/PasswordRules 相同，可以直接交給它顯示成清單。
  */
 
+import { codePointLength, hasWhitespace } from "./passwordChars";
 import { WINDOWS_PASSWORD_RULES } from "./windowsPassword";
 
 export const MACHINE_PASSWORD_MIN_LENGTH = 8;
@@ -15,14 +16,16 @@ export const MACHINE_PASSWORD_MAX_LENGTH = 64;
 const LENGTH_RULE = {
   key: "length",
   params: { min: MACHINE_PASSWORD_MIN_LENGTH },
-  test: (password) =>
-    password.length >= MACHINE_PASSWORD_MIN_LENGTH && password.length <= MACHINE_PASSWORD_MAX_LENGTH,
+  test: (password) => {
+    const length = codePointLength(password);
+    return length >= MACHINE_PASSWORD_MIN_LENGTH && length <= MACHINE_PASSWORD_MAX_LENGTH;
+  },
 };
 
 /* 還沒輸入時不算符合：清單一打開就有一條綠勾，像是已經填了什麼 */
 const NO_WHITESPACE_RULE = {
   key: "noWhitespace",
-  test: (password) => password.length > 0 && !/\s/.test(password),
+  test: (password) => password.length > 0 && !hasWhitespace(password),
 };
 
 const LINUX_RULES = [LENGTH_RULE, NO_WHITESPACE_RULE];

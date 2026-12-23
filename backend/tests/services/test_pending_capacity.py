@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlmodel import Session, SQLModel, create_engine
@@ -23,10 +24,22 @@ from app.models import (
     VMRequest,
     VMRequestStatus,
 )
+from app.schemas.gpu import (
+    GPUDeviceMap,
+    GPUMappingDetail,
+    GPUProfileOption,
+    GPUUsageInfo,
+)
 from app.services import quick_practice
+from app.services.proxmox import gpu_assignment_service as gas
+from app.services.proxmox import gpu_service
+from app.services.proxmox.gpu_assignment_service import (
+    MachineFootprint,
+    PendingGpuChange,
+)
 from app.services.teaching import class_capacity_service
 from app.services.vm import pending_capacity, placement_service, placement_support
-from app.services.vm.pending_capacity import PendingMachine
+from app.services.vm.pending_capacity import CapacityError, PendingMachine
 
 GIB = 1024**3
 MIB = 1024**2
@@ -66,10 +79,13 @@ def _request(**overrides) -> VMRequest:
     return VMRequest(**defaults)
 
 
-def _capacity(name: str, *, cores: float = 16.0, memory_gb: int = 32) -> NodeCapacity:
+def _capacity(
+    name: str, *, cores: float = 16.0, memory_gb: int = 32, gpus: int = 0
+) -> NodeCapacity:
     return NodeCapacity(
         node=name,
         status="online",
+        gpu_count=gpus,
         running_resources=0,
         guest_soft_limit=100,
         total_cpu_cores=cores,
@@ -203,6 +219,270 @@ def test_subtract_from_capacities_clamps_and_clears_candidate():
 def test_lock_allocation_is_a_noop_without_postgres(session):
     pending_capacity.lock_allocation(session)
     pending_capacity.lock_allocation(session)
+
+
+# ------------------------------------------------ approved GPU changes
+
+
+def _gpu_change(**overrides) -> PendingGpuChange:
+    """預設是一張要把 150（4 核、8 GB、32 GB）從 pve-a 搬到 pve-b、掛一張 gpu0
+    的顯卡調整。"""
+    values = dict(
+        request_id=uuid.uuid4(),
+        vmid=150,
+        node="pve-b",
+        source_node="pve-a",
+        moving=True,
+        slots={"gpu0": 1},
+        cpu_cores=4.0,
+        memory_bytes=8192 * MIB,
+        disk_gb=32,
+    )
+    values.update(overrides)
+    return PendingGpuChange(**values)
+
+
+@pytest.fixture
+def gpu_changes(monkeypatch):
+    """換掉 pending_gpu_changes；回傳的 dict 記下呼叫時帶的排除參數。
+
+    共用帳本不可逐台讀 PVE 設定：``machine_footprint`` 一被呼叫就讓測試失敗。
+    """
+    state = {"changes": [], "excluded": []}
+
+    def pending_gpu_changes(_session, *, exclude_request_id=None):
+        state["excluded"].append(exclude_request_id)
+        return list(state["changes"])
+
+    def machine_footprint(node, vmid, *, session):
+        raise AssertionError(f"ledger read the config of {vmid} on {node}")
+
+    monkeypatch.setattr(gas, "pending_gpu_changes", pending_gpu_changes)
+    monkeypatch.setattr(gas, "machine_footprint", machine_footprint)
+    return state
+
+
+def test_approved_gpu_change_reserves_whole_machine_on_target(session, gpu_changes):
+    gpu_changes["changes"] = [_gpu_change()]
+    excluded = uuid.uuid4()
+
+    machines = pending_capacity.approved_gpu_change_machines(
+        session, exclude_request_id=excluded
+    )
+
+    assert machines == [
+        PendingMachine(
+            node="pve-b",
+            cpu_cores=4.0,
+            memory_bytes=8192 * MIB,
+            disk_gb=32,
+            resource_type="vm",
+            gpu_slots=1,
+        )
+    ]
+    assert gpu_changes["excluded"] == [excluded]
+
+
+def test_approved_gpu_change_staying_reserves_only_slot(session, gpu_changes):
+    # 留在原節點：申請帶的整台大小不算，機器本身已在 PVE 的已分配量裡
+    gpu_changes["changes"] = [
+        _gpu_change(node="pve-a", moving=False, slots={"gpu0": 1})
+    ]
+
+    [machine] = pending_capacity.approved_gpu_change_machines(session)
+
+    assert machine.cpu_cores == 0.0
+    assert machine.memory_bytes == 0
+    assert machine.disk_gb == 0
+    assert machine.gpu_slots == 1
+    assert machine.node == "pve-a"
+
+
+def test_approved_gpu_change_ledger_does_not_read_machine_footprint(
+    session, gpu_changes
+):
+    """來源節點離線、設定讀不到時，帳本照樣算得出來（不逐台讀 PVE 設定）。"""
+    gpu_changes["changes"] = [
+        _gpu_change(),
+        _gpu_change(vmid=151, cpu_cores=0.0, memory_bytes=0, disk_gb=0),
+    ]
+
+    machines = pending_capacity.approved_gpu_change_machines(session)
+
+    assert [(m.node, m.cpu_cores, m.gpu_slots) for m in machines] == [
+        ("pve-b", 4.0, 1),
+        ("pve-b", 0.0, 1),
+    ]
+
+
+def test_exact_gpu_move_ledger_uses_current_footprint_for_persisted_row(
+    session, gpu_changes, monkeypatch
+):
+    gpu_changes["changes"] = [
+        _gpu_change(disk_gb=10, target_storage="local-lvm")
+    ]
+    monkeypatch.setattr(
+        gas,
+        "machine_footprint",
+        lambda _node, _vmid, *, session: MachineFootprint(
+            cores=2,
+            memory_mb=4096,
+            local_disk_gb=60,
+            local_storages=frozenset({"local-lvm"}),
+        ),
+    )
+
+    [machine] = pending_capacity.approved_gpu_change_machines(
+        session, exact_disk_gb=True
+    )
+
+    assert machine.disk_gb == 60
+    assert machine.target_storage == "local-lvm"
+
+
+def test_exact_gpu_move_ledger_fails_closed_when_footprint_is_unreadable(
+    session, gpu_changes
+):
+    gpu_changes["changes"] = [
+        _gpu_change(disk_gb=10, target_storage="local-lvm")
+    ]
+
+    with pytest.raises(CapacityError, match="exact storage footprint"):
+        pending_capacity.approved_gpu_change_machines(
+            session, exact_disk_gb=True
+        )
+
+
+def test_exact_gpu_move_ledger_rejects_unknown_disk_for_every_move(
+    session, gpu_changes, monkeypatch
+):
+    gpu_changes["changes"] = [
+        _gpu_change(target_storage="local-lvm"),
+        _gpu_change(vmid=151, target_storage="local-lvm"),
+    ]
+    monkeypatch.setattr(
+        gas,
+        "machine_footprint",
+        lambda _node, _vmid, *, session: SimpleNamespace(
+            local_disk_gb=1,
+            local_disk_known=False,
+        ),
+    )
+
+    with pytest.raises(CapacityError, match="exact storage footprint"):
+        pending_capacity.approved_gpu_change_machines(
+            session, exact_disk_gb=True
+        )
+
+
+def test_subtract_from_capacities_takes_gpu_slots():
+    capacities = [_capacity("pve1", gpus=2)]
+    assert capacities[0].allocatable_gpu_slots == 2
+
+    pending_capacity.subtract_from_capacities(
+        capacities,
+        [
+            PendingMachine("pve1", 0.0, 0, 0, "vm", gpu_slots=1),
+            # 沒帶顯卡名額的既有寫法不動 GPU
+            PendingMachine("pve1", 1.0, GIB, 0, "vm"),
+        ],
+    )
+    assert capacities[0].allocatable_gpu_slots == 1
+    assert capacities[0].allocatable_cpu_cores == 15.0
+    assert capacities[0].candidate is True
+
+    pending_capacity.subtract_from_capacities(
+        capacities, [PendingMachine("pve1", 0.0, 0, 0, "vm", gpu_slots=5)]
+    )
+    assert capacities[0].allocatable_gpu_slots == 0
+
+
+def test_pending_gpu_reservations_use_profile_vram(monkeypatch) -> None:
+    profiles = [
+        GPUProfileOption(
+            mdev_type="nvidia-4", vram_mb=4096, max_instances=32, creatable=True
+        ),
+        GPUProfileOption(
+            mdev_type="nvidia-35", vram_mb=35840, max_instances=4, creatable=True
+        ),
+    ]
+    detail = GPUMappingDetail(
+        id="gpu0",
+        maps=[
+            GPUDeviceMap(node="pve-a", path=f"0000:15:{i // 8:02d}.{i % 8}")
+            for i in range(32)
+        ],
+        physical_gpu_count=1,
+        device_count=32,
+        capacity_count=32,
+        available_count=32,
+        has_mdev=True,
+        mdev_status="mdev",
+        total_vram_mb=140 * 1024,
+        profiles=profiles,
+    )
+    monkeypatch.setattr(gpu_service, "list_gpu_mappings", lambda: [detail])
+    monkeypatch.setattr(
+        gpu_service, "get_gpu_mapping", lambda _mapping_id, node=None: detail
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "_build_usage_map",
+        lambda: {
+            "gpu0": [
+                GPUUsageInfo(
+                    vmid=9000 + index,
+                    node="pve-a",
+                    status="running",
+                    mdev_type="nvidia-35",
+                )
+                for index in range(1)
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "usage_scan",
+        lambda _node: gpu_service.UsageScan(
+            usage=gpu_service._build_usage_map()
+        ),
+    )
+    monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
+    monkeypatch.setattr(gpu_service, "get_connection_id_for_node", lambda _node: 1)
+    capacity = _capacity("pve-a", gpus=32)
+    machine = PendingMachine(
+        node="pve-a",
+        cpu_cores=0,
+        memory_bytes=0,
+        disk_gb=0,
+        resource_type="vm",
+        gpu_slots=1,
+        gpu_reservations={(1, "pve-a", "gpu0", "nvidia-35"): 1},
+    )
+
+    pending_capacity.subtract_from_capacities([capacity], [machine])
+
+    # One running + one pending 35 GB profile leaves 70 GB, or 17 4 GB instances.
+    assert capacity.allocatable_gpu_slots == 17
+
+
+def test_request_external_load_includes_gpu_changes(session, gpu_changes):
+    gpu_changes["changes"] = [_gpu_change()]
+
+    load = pending_capacity.request_external_load(session, active_at=NOW)
+
+    assert (
+        PendingMachine(
+            node="pve-b",
+            cpu_cores=4.0,
+            memory_bytes=8192 * MIB,
+            disk_gb=32,
+            resource_type="vm",
+            gpu_slots=1,
+        )
+        in load
+    )
+    assert gpu_changes["excluded"] == [None]
 
 
 # ------------------------------------------------- class capacity precheck
@@ -411,6 +691,90 @@ def _pool(name: str, *, avail_gb: float) -> WorkingStoragePool:
         speed_tier="ssd",
         user_priority=5,
     )
+
+
+def test_preplace_storage_uses_selected_pool_and_fails_when_full() -> None:
+    local = _pool("local-lvm", avail_gb=100)
+    zfs = _pool("local-zfs", avail_gb=500)
+    pools = {"pve-b": [local, zfs]}
+    first = PendingMachine("pve-b", 0, 0, 60, "vm", target_storage="local-lvm")
+
+    pending_capacity.preplace_storage(
+        pools, [first], disk_overcommit_ratio=1.0, tuning=_tuning()
+    )
+
+    assert local.avail_gb == 40
+    assert zfs.avail_gb == 500
+
+    second = PendingMachine("pve-b", 0, 0, 60, "vm", target_storage="local-lvm")
+    with pytest.raises(ValueError, match="cannot fit"):
+        pending_capacity.preplace_storage(
+            pools, [second], disk_overcommit_ratio=1.0, tuning=_tuning()
+        )
+    assert zfs.avail_gb == 500
+
+
+def test_preplace_storage_skips_explicit_shared_move() -> None:
+    pool = _pool("local-lvm", avail_gb=100)
+    machine = PendingMachine("pve-b", 0, 0, 60, "vm", target_storage="")
+
+    pending_capacity.preplace_storage(
+        {"pve-b": [pool]}, [machine], disk_overcommit_ratio=1.0, tuning=_tuning()
+    )
+
+    assert pool.avail_gb == 100
+
+
+def test_preplace_gpu_move_without_selected_pool_fails_even_with_zero_disk() -> None:
+    machine = PendingMachine(
+        "pve-b", 0, 0, 0, "vm", target_storage=None, gpu_move=True
+    )
+
+    with pytest.raises(CapacityError):
+        pending_capacity.preplace_storage(
+            {"pve-b": [_pool("local-lvm", avail_gb=100)]},
+            [machine],
+            disk_overcommit_ratio=1.0,
+            tuning=_tuning(),
+        )
+
+
+def test_preplace_gpu_move_zero_disk_reserves_one_gb() -> None:
+    pool = _pool("local-lvm", avail_gb=100)
+    machine = PendingMachine(
+        "pve-b", 0, 0, 0, "vm", target_storage="local-lvm", gpu_move=True
+    )
+
+    pending_capacity.preplace_storage(
+        {"pve-b": [pool]},
+        [machine],
+        disk_overcommit_ratio=1.0,
+        tuning=_tuning(),
+    )
+
+    assert pool.avail_gb == 99
+
+
+def test_exact_preplace_gpu_move_with_approximate_disk_fails_closed() -> None:
+    machine = PendingMachine(
+        "pve-b",
+        0,
+        0,
+        10,
+        "vm",
+        target_storage="local-lvm",
+        gpu_move=True,
+        gpu_move_disk_exact=False,
+    )
+
+    with pytest.raises(CapacityError, match="exact disk footprint"):
+        pending_capacity.preplace_storage(
+            {"pve-b": [_pool("local-lvm", avail_gb=100)]},
+            [machine],
+            disk_overcommit_ratio=1.0,
+            tuning=_tuning(),
+            require_exact_gpu_move_disk=True,
+        )
 
 
 def test_request_placement_skips_capacity_reserved_by_a_class(placement_env):

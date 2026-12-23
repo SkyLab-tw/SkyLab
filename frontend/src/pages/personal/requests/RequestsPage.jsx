@@ -14,6 +14,8 @@ import {
   SpecChangeRequestsService,
   canApplySpecRequest,
   canCancelSpecRequest,
+  gpuApplyConfirmMessage,
+  isDirectSpecRequest,
   specRequestChangeLabel,
   specRequestDisplayStatus,
 } from "../../../services/specChangeRequests";
@@ -105,8 +107,13 @@ function getDisplayStatus(req, t) {
 const VIEW_LIST   = "list";
 const VIEW_CREATE = "create";
 
-/* 系統寫入 review_comment 的撤銷標記，不是審核人留言 */
-const SPEC_CANCEL_MARKERS = ["Cancelled by requester", "Cancelled by admin"];
+/* 系統寫入 review_comment 的撤銷標記，不是審核人留言
+   （轉移擁有者時作廢的那句和後端 sharing_service.TRANSFER_CANCEL_MARKER 一致） */
+const SPEC_CANCEL_MARKERS = [
+  "Cancelled by requester",
+  "Cancelled by admin",
+  "Cancelled: resource ownership transferred",
+];
 
 /* ── Helpers ── */
 function getOsDisplay(req) {
@@ -167,6 +174,8 @@ const REQUEST_FIT_COLUMNS = Object.freeze([
 /* 規格調整表依序收起申請原因、申請時間、套用時間、變更內容；機器、狀態、操作永遠在。
    變更內容與申請原因收進機器欄，兩個時間收進狀態欄（只收申請時間時接在套用時間底下）。
    狀態欄要放英文的 Approved · Ready to Apply 徽章；操作欄比照申請表，一顆主要動作＋⋮。
+   變更欄的 190px 也要放得下管理員直接調整的單底下那個徽章（SpecRequest.directByAdmin，徽章不換行；
+   英文「Direct admin change」約 145px）：改徽章文字或縮這欄前先確認三語都還放得下。
    全部欄 1145px；1440 只收申請原因（995px），1366 筆電再收申請時間（895px），收到底只剩三欄 560px；
    再窄改成卡片：機器名稱＋變更內容、狀態徽章、一顆主要動作，其餘點卡片開詳情 */
 const SPEC_FIT_COLUMNS = Object.freeze([
@@ -199,6 +208,12 @@ function FoldedReasonLine({ reason }) {
   const { t } = useTranslation("personal");
   if (!reason) return null;
   return <FoldedLine label={t("RequestsPage.colReason")} title={reason} truncate>{reason}</FoldedLine>;
+}
+
+/* 規格調整申請的原因：管理員直接調整的單，後端在 reason 寫的是固定的英文句子（不是人寫的原因），
+   清單、收欄的小字與詳情一律改寫成「管理員直接調整」 */
+function specReasonText(req, t) {
+  return isDirectSpecRequest(req) ? t("SpecRequest.directByAdmin") : req.reason;
 }
 
 /* 收進其他欄的申請時間（兩張表共用，欄位本身也只寫日期） */
@@ -375,11 +390,21 @@ function SpecRequestDetailDialog({ req, showVmid, closing, onClose }) {
   const { t } = useTranslation("personal");
   const machineName = req.resource_name || t("SpecRequestRow.machineFallback", { vmid: req.vmid });
   const display = specRequestDisplayStatus(req);
-  const deletedByMachine = CONSUMED_REQUEST_MARKERS.includes(req.review_comment);
+  const deletedByMachine = [req.review_comment, req.cancel_comment].some((marker) =>
+    CONSUMED_REQUEST_MARKERS.includes(marker),
+  );
   const reviewNote =
-    !deletedByMachine && req.review_comment && !SPEC_CANCEL_MARKERS.includes(req.review_comment)
+    !deletedByMachine
+    && req.review_comment
+    && req.review_comment !== req.cancel_comment
+    && !SPEC_CANCEL_MARKERS.includes(req.review_comment)
       ? req.review_comment
       : null;
+  const cancellationComment = req.cancel_comment
+    && req.cancel_comment !== "Cancelled: resource ownership transferred"
+    && !CONSUMED_REQUEST_MARKERS.includes(req.cancel_comment)
+    ? req.cancel_comment
+    : null;
   return (
     <Modal
       size="md"
@@ -406,15 +431,25 @@ function SpecRequestDetailDialog({ req, showVmid, closing, onClose }) {
           </DetailField>
           <DetailField label={t("RequestsPage.specColChange")}>{specRequestChangeLabel(req, t)}</DetailField>
           <DetailField label={t("RequestsPage.colRequestedAt")}>{formatDateTime(req.created_at)}</DetailField>
-          {req.reviewed_at && (
+          {/* 管理員直接調整的單沒有審核過程：後端建單時就寫入 reviewed_at（等於建單時間），不顯示成「審核時間」 */}
+          {req.reviewed_at && !isDirectSpecRequest(req) && (
             <DetailField label={t("RequestDetail.reviewedAt")}>{formatDateTime(req.reviewed_at)}</DetailField>
           )}
           {req.applied_at && (
             <DetailField label={t("RequestsPage.specColAppliedAt")}>{formatDateTime(req.applied_at)}</DetailField>
           )}
+          {req.cancelled_at && (
+            <DetailField label={t("SpecRequest.cancelledAt")}>{formatDateTime(req.cancelled_at)}</DetailField>
+          )}
+          {req.cancelled_by_name && (
+            <DetailField label={t("SpecRequest.cancelledBy")}>{req.cancelled_by_name}</DetailField>
+          )}
         </dl>
-        <DetailText label={t("RequestsPage.colReason")}>{req.reason || "—"}</DetailText>
+        <DetailText label={t("RequestsPage.colReason")}>{specReasonText(req, t) || "—"}</DetailText>
         {reviewNote && <DetailText label={t("RequestDetail.reviewComment")}>{reviewNote}</DetailText>}
+        {cancellationComment && (
+          <DetailText label={t("SpecRequest.cancelComment")}>{cancellationComment}</DetailText>
+        )}
       </div>
     </Modal>
   );
@@ -447,6 +482,17 @@ function RequestReasonCell({ rowState }) {
   return (
     <span className={styles.reasonCell} title={req.reason || undefined}>
       {req.reason || "—"}
+    </span>
+  );
+}
+
+/* 規格調整表的申請原因：管理員直接調整的單寫「管理員直接調整」 */
+function SpecReasonCell({ rowState }) {
+  const { t } = useTranslation("personal");
+  const reason = specReasonText(rowState.req, t);
+  return (
+    <span className={styles.reasonCell} title={reason || undefined}>
+      {reason || "—"}
     </span>
   );
 }
@@ -656,7 +702,7 @@ function RequestActionsCell({ rowState }) {
 
 /* ── 規格調整申請表的儲存格 ── */
 /* 窄版收欄時機器欄多畫：變更內容（本身看得出是什麼，不加欄名）、申請原因。
-   卡片只留機器名稱與變更內容（要改成什麼），其餘點卡片開詳情 */
+   卡片只留機器名稱與變更內容（要改成什麼；管理員直接調整的單接上「管理員直接調整」），其餘點卡片開詳情 */
 function SpecMachineCell({ rowState }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
@@ -666,7 +712,9 @@ function SpecMachineCell({ rowState }) {
     return (
       <div className={styles.nameMeta}>
         <DetailNameButton name={machineName} onOpenDetail={onOpenDetail} />
-        <span className={styles.nameSub}>{specRequestChangeLabel(req, t)}</span>
+        <span className={styles.nameSub}>
+          {joinMeta(specRequestChangeLabel(req, t), isDirectSpecRequest(req) && t("SpecRequest.directByAdmin"))}
+        </span>
       </div>
     );
   }
@@ -682,15 +730,25 @@ function SpecMachineCell({ rowState }) {
           {showVmid && t("RequestRow.numberSuffix", { vmid: req.vmid })}
         </span>
         {fit.isFolded("change") && <FoldedLine>{specRequestChangeLabel(req, t)}</FoldedLine>}
-        {fit.isFolded("reason") && <FoldedReasonLine reason={req.reason} />}
+        {fit.isFolded("reason") && <FoldedReasonLine reason={specReasonText(req, t)} />}
       </div>
     </div>
   );
 }
 
+/* 管理員直接調整的單，變更內容底下加一個「管理員直接調整」徽章（變更欄收起時申請原因一定先收，
+   收進機器欄的原因那一行就寫著同一句，不再另外放徽章） */
 function SpecChangeCell({ rowState }) {
   const { t } = useTranslation("personal");
-  return <span className={styles.specCell}>{specRequestChangeLabel(rowState.req, t)}</span>;
+  const { req } = rowState;
+  return (
+    <div className={styles.changeCell}>
+      <span className={styles.specCell}>{specRequestChangeLabel(req, t)}</span>
+      {isDirectSpecRequest(req) && (
+        <span className={`${styles.badge} ${styles.badge_muted}`}>{t("SpecRequest.directByAdmin")}</span>
+      )}
+    </div>
+  );
 }
 
 /* 只收起申請時間時，它接在套用時間底下 */
@@ -724,9 +782,14 @@ function SpecStatusCell({ rowState }) {
   const display     = specRequestDisplayStatus(req);
   const statusLabel = display.labelKey ? t(display.labelKey) : display.key;
   /* 機器刪除時系統會把處理中的申請自動取消，備註是系統標記不是審核人留言 */
-  const deletedByMachine = CONSUMED_REQUEST_MARKERS.includes(req.review_comment);
+  const deletedByMachine = [req.review_comment, req.cancel_comment].some((marker) =>
+    CONSUMED_REQUEST_MARKERS.includes(marker),
+  );
   const reviewNote =
-    !deletedByMachine && req.review_comment && !SPEC_CANCEL_MARKERS.includes(req.review_comment)
+    !deletedByMachine
+    && req.review_comment
+    && req.review_comment !== req.cancel_comment
+    && !SPEC_CANCEL_MARKERS.includes(req.review_comment)
       ? req.review_comment
       : null;
   const applyNote = req.apply_error || null;
@@ -762,10 +825,11 @@ function SpecStatusCell({ rowState }) {
 function SpecActionsCell({ rowState }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
-  const { req, busy, onApply, onCancel } = rowState;
+  const { req, isAdmin, busy, onApply, onCancel } = rowState;
   const display    = specRequestDisplayStatus(req);
   const showApply  = canApplySpecRequest(req);
-  const showCancel = canCancelSpecRequest(req);
+  /* 管理員直接調整的單：擁有者可以重新套用、不能撤銷（規則在 canCancelSpecRequest） */
+  const showCancel = canCancelSpecRequest(req, { isAdmin });
   /* 比照申請表：套用是主要動作，能套用時撤銷進 ⋮；只能撤銷（待審核）時撤銷就是那一顆；
      都不能時表格畫「—」、卡片不畫 */
   if (!showApply && !showCancel) {
@@ -818,7 +882,7 @@ const REQUEST_COLUMNS = columnHelper.columns([
 const SPEC_COLUMNS = columnHelper.columns([
   requestColumn("machine", "RequestsPage.specColMachine", SpecMachineCell),
   requestColumn("change", "RequestsPage.specColChange", SpecChangeCell),
-  requestColumn("reason", "RequestsPage.colReason", RequestReasonCell),
+  requestColumn("reason", "RequestsPage.colReason", SpecReasonCell),
   requestColumn("requestedAt", "RequestsPage.colRequestedAt", RequestCreatedCell),
   requestColumn("appliedAt", "RequestsPage.specColAppliedAt", SpecAppliedCell),
   requestColumn("status", "RequestsPage.colStatus", SpecStatusCell),
@@ -925,6 +989,7 @@ function SpecRequestRow({ row, req, onUpdated }) {
   const toast = useToast();
   const { user } = useAuth();
   const showVmid = canTeachUser(user);
+  const isAdmin = isAdminUser(user);
   const confirm = useConfirm();
   const [busy, setBusy]                   = useState(false);
   const [detailOpen, setDetailOpen]       = useState(false);
@@ -933,7 +998,8 @@ function SpecRequestRow({ row, req, onUpdated }) {
   async function handleApply() {
     const ok = await confirm({
       title: t("SpecRequestRow.confirmApplyTitle"),
-      message: t("SpecRequestRow.confirmApplyDesc"),
+      /* 顯卡申請與規格分頁同一句（可能要搬移，不寫約 1～3 分鐘） */
+      message: gpuApplyConfirmMessage(req, t) ?? t("SpecRequestRow.confirmApplyDesc"),
       confirmText: t("SpecRequestRow.confirmApplyLabel"),
     });
     if (!ok) return;
@@ -952,7 +1018,9 @@ function SpecRequestRow({ row, req, onUpdated }) {
   async function handleCancel() {
     const ok = await confirm({
       title: t("SpecRequestRow.confirmCancelTitle"),
-      message: t("SpecRequestRow.confirmCancelDesc"),
+      message: isAdmin && isDirectSpecRequest(req)
+        ? t("SpecificationsTab.adminConfirmCancelDirectMessage")
+        : t("SpecRequestRow.confirmCancelDesc"),
       confirmText: t("SpecRequestRow.confirmCancelLabel"),
       danger: true,
     });
@@ -980,6 +1048,7 @@ function SpecRequestRow({ row, req, onUpdated }) {
           rowState={{
             req,
             showVmid,
+            isAdmin,
             busy,
             onOpenDetail: () => setDetailOpen(true),
             onApply: handleApply,

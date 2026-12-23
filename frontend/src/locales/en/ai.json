@@ -211,8 +211,6 @@
   "AiApiPage.recordsEmptyDesc": "Your requests and their review results are listed here.",
   "AiApiPage.requestApprovedToast": "Your request “{{name}}” was approved. The key is ready to use",
   "AiApiPage.requestRejectedToast": "Your request “{{name}}” was rejected. See Request History for the reason",
-  "AiApiPage.callTypeCompletion": "Model Call (Completions)",
-  "AiApiPage.callTypeResponse": "Model Call (Responses)",
   "AiApiKeysPage.statusActive": "Active",
   "AiApiKeysPage.statusInactive": "Disabled",
   "AiApiKeysPage.statusDeleted": "Deleted",
@@ -459,5 +457,8 @@
   "AiApiKeysPage.colName": "Key",
   "AiApiKeysPage.colStatus": "Status",
   "AiApiKeysPage.colCreatedAt": "Created",
+  "AiApiKeysPage.colExpiry": "Expires",
+  "AiApiKeysPage.expiryNever": "Never expires",
+  "AiApiKeysPage.expiryExpired": "Expired",
   "AiApiKeysPage.colActions": "Actions"
 }

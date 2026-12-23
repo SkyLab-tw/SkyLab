@@ -11,6 +11,7 @@ from app.api.deps import (
     SessionDep,
     check_firewall_access,
 )
+from app.core.authorizers import require_admin_access
 from app.core.i18n import t
 from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
 from app.models import AuditAction
@@ -52,8 +53,16 @@ def _check_endpoint_access(
 
 
 def _is_managed_rule(rule: dict[str, Any]) -> bool:
-    """SkyLab 自動管理的規則（comment 以 SkyLab: 開頭），只能透過連線 UI 變更"""
-    return str(rule.get("comment") or "").startswith(firewall_service._CC_PREFIX)
+    """Whether a platform-owned management path recognizes this rule."""
+    return firewall_service.is_recognized_managed_comment(
+        str(rule.get("comment") or "")
+    )
+
+
+def _is_malformed_reserved_rule(rule: dict[str, Any]) -> bool:
+    """Reserved-prefix rules outside the recognized managed formats."""
+    comment = str(rule.get("comment") or "")
+    return firewall_service.is_reserved_comment(comment) and not _is_managed_rule(rule)
 
 
 def _get_rule_at(
@@ -241,8 +250,9 @@ def create_rule(
     current_user: CurrentUser,
     resource_info: ResourceInfoDep,
 ):
-    """在 VM 上建立防火牆規則"""
+    """在 VM 上建立防火牆規則（備註不可用 SkyLab: 開頭，那是平台管理的規則）"""
     require_resource_management(session=session, user=current_user, vmid=vmid)
+    firewall_service.ensure_comment_not_reserved(rule.comment)
     try:
         rule_dict = {k: v for k, v in rule.model_dump().items() if v is not None}
         firewall_service.create_rule(resource_info["node"], vmid, resource_info["type"], rule_dict)
@@ -267,24 +277,35 @@ def update_rule(
     current_user: CurrentUser,
     resource_info: ResourceInfoDep,
 ):
-    """更新 VM 防火牆規則（不可修改 SkyLab 管理的規則）"""
+    """更新 VM 防火牆規則（不可修改 SkyLab 管理的規則，也不可把備註改成 SkyLab: 開頭）"""
     require_resource_management(session=session, user=current_user, vmid=vmid)
+    firewall_service.ensure_comment_not_reserved(rule.comment)
     try:
-        if _is_managed_rule(_get_rule_at(resource_info, vmid, pos)):
+        existing_rule = _get_rule_at(resource_info, vmid, pos)
+        if _is_managed_rule(existing_rule):
             raise HTTPException(
                 status_code=400,
                 detail=t("firewall.rule_managed_no_modify"),
             )
+        recovery = _is_malformed_reserved_rule(existing_rule)
+        if recovery:
+            # A malformed reserved comment may be an old platform rule whose
+            # parser is no longer recognized. Only an administrator may recover
+            # it; ordinary resource managers must not delete platform markers.
+            require_admin_access(current_user)
         rule_dict = {k: v for k, v in rule.model_dump().items() if v is not None}
         firewall_service.update_rule(
             resource_info["node"], vmid, resource_info["type"], pos, rule_dict
         )
+        details = f"Updated firewall rule pos={pos} on VM {vmid}: {rule_dict}"
+        if recovery:
+            details += "; recovered malformed reserved comment"
         audit_service.log_action(
             session=session,
             user_id=current_user.id,
             vmid=vmid,
             action=AuditAction.firewall_rule_update,
-            details=f"Updated firewall rule pos={pos} on VM {vmid}: {rule_dict}",
+            details=details,
         )
         return Message(message=t("firewall.rule_updated"))
     except ProxmoxError as e:
@@ -302,19 +323,25 @@ def delete_rule(
     """刪除 VM 防火牆規則（不可刪除 SkyLab 管理的規則，請使用連線刪除 API）"""
     require_resource_management(session=session, user=current_user, vmid=vmid)
     try:
-        # 先確認不是 SkyLab 管理的規則
-        if _is_managed_rule(_get_rule_at(resource_info, vmid, pos)):
+        existing_rule = _get_rule_at(resource_info, vmid, pos)
+        if _is_managed_rule(existing_rule):
             raise HTTPException(
                 status_code=400,
                 detail=t("firewall.rule_managed_use_connection_ui"),
             )
+        recovery = _is_malformed_reserved_rule(existing_rule)
+        if recovery:
+            require_admin_access(current_user)
         firewall_service.delete_rule_by_pos(resource_info["node"], vmid, resource_info["type"], pos)
+        details = f"Deleted firewall rule pos={pos} on VM {vmid}"
+        if recovery:
+            details += "; recovered malformed reserved comment"
         audit_service.log_action(
             session=session,
             user_id=current_user.id,
             vmid=vmid,
             action=AuditAction.firewall_rule_delete,
-            details=f"Deleted firewall rule pos={pos} on VM {vmid}",
+            details=details,
         )
         return Message(message=t("firewall.rule_deleted"))
     except ProxmoxError as e:

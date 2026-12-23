@@ -45,7 +45,7 @@ Licenses are taken from each package's own metadata (`License-Expression` / `Lic
 | prometheus_client | Apache-2.0 AND BSD-2-Clause | https://github.com/prometheus/client_python |
 | sentry-sdk | MIT | https://github.com/getsentry/sentry-python |
 
-Development tooling (uv, pytest, ruff, mypy, prek, coverage) is not distributed with the application.
+Development tooling (uv, pytest, pytest-xdist, Hypothesis, ruff, mypy, prek, coverage) is not distributed with the application.
 
 ## Frontend (`frontend/`, JavaScript)
 
@@ -68,7 +68,7 @@ Development tooling (uv, pytest, ruff, mypy, prek, coverage) is not distributed 
 | @tanstack/react-table | MIT | https://github.com/TanStack/table |
 | @tanstack/react-virtual | MIT | https://github.com/TanStack/virtual |
 
-Build tooling (Vite, Sass, Vitest, Babel with the React Compiler plugin) is not distributed with the application.
+Build and test tooling (Vite, Sass, Vitest, fast-check, Babel with the React Compiler plugin) is not distributed with the application.
 
 ## Desktop client (SkyLab Connect, separate repository)
 

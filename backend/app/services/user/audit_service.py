@@ -45,6 +45,8 @@ ACTION_CATEGORY: dict[AuditAction, str] = {
     AuditAction.backup_delete: "resource",
     AuditAction.spec_change_request: "resource",
     AuditAction.spec_change_apply: "resource",
+    AuditAction.gpu_change: "resource",
+    AuditAction.resource_node_move: "resource",
     AuditAction.spec_direct_update: "resource",
     AuditAction.expiry_direct_update: "resource",
     AuditAction.config_update: "resource",

@@ -1,4 +1,4 @@
-﻿"""Business logic for Cloudflare-backed domain management."""
+"""Business logic for Cloudflare-backed domain management."""
 
 from __future__ import annotations
 

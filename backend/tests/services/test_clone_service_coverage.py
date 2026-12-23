@@ -236,7 +236,7 @@ def stubs(eng: Engine, monkeypatch: pytest.MonkeyPatch) -> dict[str, list]:
     monkeypatch.setattr(
         provisioning_service,
         "_build_gpu_hostpci",
-        lambda mapping, profile: f"mapping={mapping},mdev={profile}",
+        lambda mapping, profile, node=None: f"mapping={mapping},mdev={profile}",
     )
     monkeypatch.setattr(
         provisioning_service,
@@ -408,7 +408,7 @@ def test_run_clone_task_qemu_windows_plaintext_not_started(
     monkeypatch.setattr(
         provisioning_service,
         "_build_gpu_hostpci",
-        lambda mapping, profile: gpu_without_profile.append(profile) or "m",
+        lambda mapping, profile, node=None: gpu_without_profile.append(profile) or "m",
     )
     monkeypatch.setattr(cs, "_scrub_task_password", lambda task_id: None)
 
@@ -497,6 +497,35 @@ def test_run_clone_task_rolls_back_after_partial_setup(
     assert stubs["delete_rule"] == [2, 1]
     assert stubs["cleanup"] == [NEW_VMID]
     assert stubs["create_resource"] == []
+
+
+def test_run_clone_task_clone_and_cleanup_stay_leased(
+    eng: Engine, stubs: dict[str, list], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    template = _template(eng)
+    owners: list[object] = []
+    monkeypatch.setattr(
+        cs,
+        "clone_with_fallback",
+        lambda **_kwargs: owners.append(cs.operation_lease_service.current_owner())
+        or "linked",
+    )
+    monkeypatch.setattr(
+        provisioning_service,
+        "cleanup_provisioned_resource",
+        lambda _vmid: owners.append(cs.operation_lease_service.current_owner()),
+    )
+    monkeypatch.setattr(
+        cs.firewall_service,
+        "setup_default_rules",
+        _raise(RuntimeError("firewall api down")),
+    )
+
+    with pytest.raises(RuntimeError, match="firewall api down"):
+        cs.run_clone_task(uuid.uuid4(), _payload(template))
+
+    assert len(owners) == 2
+    assert all(owner is not None for owner in owners)
 
 
 def test_run_clone_task_rollback_failures_are_logged(

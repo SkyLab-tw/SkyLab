@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
+import { useQueryClient } from "@tanstack/react-query";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
 import styles from "./ResourceDetailPage.module.scss";
 import MIcon from "../../../../components/MIcon";
@@ -19,10 +20,13 @@ import { useConfirm } from "../../../../components/ConfirmDialog/ConfirmProvider
 import { formatDateTime } from "../../../../utils/formatDate";
 import { useAuth } from "../../../../contexts/AuthContext";
 import { isAdminUser } from "../../../../utils/roles";
-import { useQueryErrorEffect, useSnapshotsQuery } from "../../../../queries/resourceDetail";
+import { invalidateResourceGpuCaches, useQueryErrorEffect, useSnapshotsQuery } from "../../../../queries/resourceDetail";
+import { useJobs } from "../../../../components/Jobs/JobsProvider";
 import { SNAPSHOT_FIT_COLUMNS } from "./tableFit";
 
 const INIT_SNAPSHOT_NAME = "skylab-init";
+/* reset 可能在兩次 running-jobs 快照之間完成；沒觀察到 active 時也要再失效一次 */
+const QUEUED_FALLBACK_MS = 20000;
 /* 反挖礦自動建立的存證快照（後端 MINING_SNAPSHOT_PREFIX）：只有管理員能刪，不佔快照配額 */
 const MINING_SNAPSHOT_PREFIX = "mining-";
 
@@ -151,6 +155,8 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
   const confirm = useConfirm();
   const { user } = useAuth();
   const isAdmin = isAdminUser(user);
+  const queryClient = useQueryClient();
+  const jobs = useJobs()?.items;
   /* 用 ref 持有 callback：不讓它的 identity 進 effect 的依賴 */
   const onOperationFailedRef = useRef(onOperationFailed);
   useEffect(() => {
@@ -162,6 +168,7 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
   const snapnameRef = useRef(null);
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
+  const [resetQueued, setResetQueued] = useState(false);
   const createDialog    = useDialogPresence(createOpen);
 
   /* 快照清單：每次載入失敗都提示並請上層重查可用性；已有清單時沿用，從沒載到就當成空的 */
@@ -182,17 +189,42 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
 
   const hasInitSnapshot = (snapshots ?? []).some((s) => s.name === INIT_SNAPSHOT_NAME);
 
-  const run = async (fn, successMsg, after) => {
+  /* reset-to-init 是背景任務：送出時先失效，任務從執行中消失時再失效一次，
+     避免第一份重抓剛好落在背景寫入前、又把舊 GPU 資料標成 fresh。 */
+  const resetTaskActive = (jobs ?? []).some(
+    (job) => job?.kind === "resource_reset" && Number(job?.meta?.vmid) === Number(vmid),
+  );
+  const wasResetTaskActiveRef = useRef(false);
+  useEffect(() => {
+    if (resetTaskActive) setResetQueued(false);
+    if (wasResetTaskActiveRef.current && !resetTaskActive) {
+      invalidateResourceGpuCaches(queryClient, vmid);
+    }
+    wasResetTaskActiveRef.current = resetTaskActive;
+  }, [resetTaskActive, queryClient, vmid]);
+
+  useEffect(() => {
+    if (!resetQueued) return undefined;
+    const timer = window.setTimeout(() => {
+      setResetQueued(false);
+      invalidateResourceGpuCaches(queryClient, vmid);
+    }, QUEUED_FALLBACK_MS);
+    return () => window.clearTimeout(timer);
+  }, [resetQueued, queryClient, vmid]);
+
+  /* after 拿到操作的回應（例如還原快照的 warning） */
+  const run = async (fn, successMsg, after, invalidateGpu = false) => {
     setBusy(true);
     try {
-      await fn();
+      const res = await fn();
       toast.success(successMsg);
-      after?.();
+      after?.(res);
       await load();
     } catch (e) {
       toast.error(e?.message ?? t("SnapshotsTab.operationFailed"));
       onOperationFailedRef.current?.();
     } finally {
+      if (invalidateGpu) await invalidateResourceGpuCaches(queryClient, vmid);
       setBusy(false);
     }
   };
@@ -204,7 +236,14 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
       confirmText: t("SnapshotsTab.reset"),
       danger: true,
     });
-    if (ok) run(() => ResourcesService.resetToInit(vmid), t("SnapshotsTab.resetTaskQueued"));
+    if (ok) {
+      run(
+        () => ResourcesService.resetToInit(vmid),
+        t("SnapshotsTab.resetTaskQueued"),
+        () => setResetQueued(true),
+        true,
+      );
+    }
   }
 
   async function handleRollback(name) {
@@ -214,7 +253,16 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
       confirmText: t("SnapshotsTab.restore"),
       danger: true,
     });
-    if (ok) run(() => ResourcesService.rollbackSnapshot(vmid, name), t("SnapshotsTab.rollbackStarted"));
+    /* 還原成功、但顯卡沒有恢復成最近一次調整的樣子時，後端在 warning 放一句說明（已在地化）：
+       成功通知之外再跳一則警告 */
+    if (ok) {
+      run(
+        () => ResourcesService.rollbackSnapshot(vmid, name),
+        t("SnapshotsTab.rollbackStarted"),
+        (res) => { if (res?.warning) toast.warning(res.warning); },
+        true,
+      );
+    }
   }
 
   async function handleDeleteSnap(name) {

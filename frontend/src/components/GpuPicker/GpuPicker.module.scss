@@ -1,0 +1,41 @@
+/* 顯卡選單（GpuPicker）：顯卡下拉＋目前所選卡不能選的原因，選到 vGPU 卡時下面多一欄規格。
+   欄位一律走表單 mixin（36px，與按鈕同高）；下拉箭頭由 _reset.scss 統一畫 */
+.picker {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: $spacing-16;
+}
+
+/* 顯卡下拉與它下方的原因：間距同 form-field 的標籤與控制項 */
+.gpu {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.select {
+  @include form-control;
+  cursor: pointer;
+}
+
+/* 後端在地化好的 blocked_reason，原樣顯示；字級與顏色同表單的欄位錯誤 */
+.reason {
+  margin: 0;
+  color: var(--color-danger);
+  font-size: $font-size-12;
+  font-weight: $font-weight-400;
+  line-height: $line-height-base;
+  overflow-wrap: anywhere;
+}
+
+/* 規格欄：標籤＋下拉 */
+.field {
+  @include form-field;
+
+  /* 標籤是 <label for>，補上 form-field 給 span 標籤的間距 */
+  > label {
+    margin-bottom: 3px;
+  }
+}
