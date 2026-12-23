@@ -145,6 +145,9 @@ def test_gpu_node_counts_are_loaded_from_proxmox_mappings(
     monkeypatch.setattr(
         gpu_service, "iter_connection_clients", lambda: [(None, proxmox)]
     )
+    # 探測成功但沒有 vGPU profile（passthrough）；不 mock 會走真實探測
+    # 失敗的 fail-closed 路徑，節點容量一律回 0。
+    monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda node, path: {})
     # Module-level TTL cache would otherwise leak real counts warmed by
     # earlier tests (the pre-split module only passed because this ran first).
     gpu_service._gpu_node_counts_cache.clear()
