@@ -21,10 +21,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-import yaml
 from pydantic import AfterValidator
 
 from app.core.i18n import t
+from app.utils.strict_yaml import load_unique_yaml
 
 Severity = Literal["error", "warning"]
 
@@ -62,7 +62,9 @@ def _str_list(section: dict[str, Any], key: str) -> list[str]:
 
 
 def load_policy(path: Path = CONFIG_FILE) -> UsernamePolicy:
-    payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    # 重複的鍵直接報錯：safe_load 會默默用後面的蓋掉前面的，`reserved:` 不小心
+    # 寫兩次時前一份保留名單整個消失，啟動卻照常
+    payload = load_unique_yaml(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("username_policy.yaml must be a mapping")
     linux = payload.get("linux")

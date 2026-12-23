@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import BackupsTab from "./BackupsTab";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
+import { resourceDetailKeys } from "../../../../queries/resourceDetail";
 
 const mocks = vi.hoisted(() => ({
   listBackups: vi.fn(),
@@ -175,9 +176,10 @@ describe("BackupsTab", () => {
     expect(rows()).toHaveLength(1);
   });
 
-  test("這台機器有備份任務在跑時鎖住操作；任務結束後自動重抓清單", async () => {
+  test("這台機器有備份任務在跑時鎖住操作；任務結束後自動重抓清單與 GPU 快取", async () => {
     mocks.jobs = { items: [{ id: "resource_backup:t1", kind: "resource_backup", meta: { vmid: 105 } }] };
     mocks.listBackups.mockResolvedValue([OLD]);
+    const invalidate = vi.spyOn(client, "invalidateQueries");
     const capability = await renderTab();
 
     expect(host.textContent).toContain("BackupsTab.inProgress");
@@ -193,6 +195,9 @@ describe("BackupsTab", () => {
     expect(rows()).toHaveLength(2);
     expect(host.textContent).not.toContain("BackupsTab.inProgress");
     expect(createButton().disabled).toBe(false);
+    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
+    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
+    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
   });
 
   test("別台機器的備份任務不影響這一頁", async () => {
@@ -209,6 +214,18 @@ describe("BackupsTab", () => {
 
     expect(mocks.toast.error).toHaveBeenCalledWith("boom");
     expect(onOperationFailed).toHaveBeenCalledTimes(1);
+  });
+
+  test("還原失敗時也使 GPU 快取失效", async () => {
+    mocks.restoreBackup.mockRejectedValue(new Error("restore failed"));
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    await renderTab();
+    await act(async () => buttonsByText(rows()[1], "BackupsTab.restore")[0].click());
+    await flush();
+
+    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
+    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
+    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
   });
 
   test("操作失敗時顯示錯誤並通知上層重查可用性", async () => {

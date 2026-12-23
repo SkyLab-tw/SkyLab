@@ -37,7 +37,9 @@ vi.mock("../../../services/vmRequests", () => ({
     review: mocks.vmReview,
   },
 }));
-vi.mock("../../../services/specChangeRequests", () => ({
+/* 只換掉 API；顯示用的 helper（isDirectSpecRequest、gpuListLabel…）用真的 */
+vi.mock("../../../services/specChangeRequests", async (importOriginal) => ({
+  ...await importOriginal(),
   SpecChangeRequestsService: { listAll: mocks.specListAll, review: mocks.specReview },
 }));
 vi.mock("../../../services/pendingResources", () => ({ CONSUMED_REQUEST_MARKERS: [] }));

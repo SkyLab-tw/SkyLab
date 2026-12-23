@@ -18,6 +18,10 @@ class AuditAction(str, enum.Enum):
     # 規格調整
     spec_change_request = "spec_change_request"
     spec_change_apply = "spec_change_apply"
+    # 顯卡調整套用後實際掛上的卡
+    gpu_change = "gpu_change"
+    # 機器換了節點（顯卡調整把它搬到別的節點）
+    resource_node_move = "resource_node_move"
 
     # 快照管理
     snapshot_create = "snapshot_create"

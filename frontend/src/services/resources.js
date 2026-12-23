@@ -171,7 +171,7 @@ export const ResourcesService = {
     );
   },
 
-  /** 管理員直改規格（body: { cores, memory, disk_size }） */
+  /** 管理員直改規格（body: { cores, memory, requested_disk? }；disk_size 已停用） */
   updateSpecDirect(vmid, body) {
     return apiPut(`/api/v1/resources/${vmid}/spec/direct`, body);
   },
@@ -247,6 +247,32 @@ export const ResourcesService = {
   /** 可掛載的 ISO 映像清單 */
   listIsoImages(vmid) {
     return apiGet(`/api/v1/resources/${vmid}/iso-images`);
+  },
+
+  /**
+   * 目前掛的顯卡 → { data: [{ slot, mapping_id, mdev_profile, model, profile_name, vram_mb }],
+   * node, adjustable, locked_reason }（locked_reason 是代碼：lxc｜template｜fixed_spec｜not_registered，可調整時為 null）
+   */
+  getGpus(vmid) {
+    return apiGet(`/api/v1/resources/${vmid}/gpus`);
+  },
+
+  /**
+   * 可選的顯卡 → { data: [VmGpuOption], current_node }；每張多帶 selectable、blocked_reason（後端已在地化的句子）、
+   * needs_move、target_node、node_free。mode：replace＝換成這一張、add＝目前的再加這一張；不給時不帶查詢字串（後端預設 replace）
+   */
+  getGpuOptions(vmid, { mode } = {}) {
+    const query = mode ? `?mode=${encodeURIComponent(mode)}` : "";
+    return apiGet(`/api/v1/resources/${vmid}/gpu-options${query}`);
+  },
+
+  /**
+   * 管理員直接調整顯卡（gpus：調整後完整的清單 [{ mapping_id, mdev_profile }]，空清單＝全部拔掉；
+   * expected：送出時畫面上的那份清單，後端和 PVE 現況比對，不同就回 409）
+   * → 202 { message, task_id, request }，request 是那張 direct 的顯卡申請
+   */
+  setGpus(vmid, gpus, expected) {
+    return apiPut(`/api/v1/resources/${vmid}/gpus`, { gpus, expected });
   },
 
   /** 登入憑證狀態（使用者、授權公鑰、是否需執行中） */

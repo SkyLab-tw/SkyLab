@@ -72,8 +72,10 @@ from app.schemas.template import (
     VMTemplateUpdate,
 )
 from app.services.recycle_bin.core import clear_trashed, mark_trashed
+from app.services.resource import reset_service
 from app.services.template import template_files
 from app.services.user import audit_service
+from app.services.vm import gpu_change_guard
 
 logger = logging.getLogger(__name__)
 
@@ -383,6 +385,19 @@ async def create_template(
     return _to_public(template), record
 
 
+def _lock_against_gpu_apply(session: Session, vmid: int) -> None:
+    """轉成範本和顯卡調整的套用互斥。
+
+    拿重置／備份／還原與「開始套用顯卡調整」共用的那把每台機器的交易鎖
+    （``reset_service._lock_reset_enqueue``），再查這台有沒有顯卡調整套用中
+    （套用中就 409，先 rollback 放鎖）。呼叫端要在把範本列寫成 ``creating`` 的
+    那次 commit 才放鎖：之後 ``gpu_change_planner`` 會把 ``creating`` 的範本列
+    當成範本，不再讓這台開始套用顯卡調整。
+    """
+    reset_service._lock_reset_enqueue(session, vmid)
+    gpu_change_guard.ensure_not_applying(session, vmid, rollback=True)
+
+
 def _prepare_create(session: Session, user: User, data: VMTemplateCreate) -> VMTemplate:
     """create_template 的同步部分：權限、來源 VM 校驗與建立範本紀錄。"""
     from app.core.authorizers import require_template_manage
@@ -434,6 +449,8 @@ def _prepare_create(session: Session, user: User, data: VMTemplateCreate) -> VMT
         )
     _require_not_class_machine(user, owned, data.source_vmid)
 
+    _lock_against_gpu_apply(session, data.source_vmid)
+    # create_template 的 commit 才放掉上面那把交易鎖：在那之前不可以 commit
     return template_repo.create_template(
         session=session,
         pve_vmid=data.source_vmid,
@@ -559,6 +576,8 @@ def _prepare_retry(
             t("template.sourceVmNotRegistered", vmid=template.pve_vmid)
         )
 
+    _lock_against_gpu_apply(session, template.pve_vmid)
+    # touch 的 commit 才放掉上面那把交易鎖：在那之前不可以 commit
     template.node = str(pve_resource["node"])
     template.resource_type = "lxc" if pve_resource.get("type") == "lxc" else "qemu"
     template.status = VMTemplateStatus.creating

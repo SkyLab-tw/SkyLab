@@ -7,6 +7,8 @@
  * Linux 機器不套這裡。
  */
 
+import { codePointLength } from "./passwordChars";
+
 /** cloudbase-init 設定檔固定的 Windows 登入帳號 */
 export const WINDOWS_LOGIN_USERNAME = "Admin";
 export const WINDOWS_PASSWORD_MIN_LENGTH = 8;
@@ -15,18 +17,29 @@ const WINDOWS_MIN_CATEGORIES = 3;
 /* 缺字元種類時建議補的四類；key 對應 common 語系的 PasswordRules.windowsType.<key> */
 const SUGGESTED_CATEGORIES = ["uppercase", "lowercase", "digit", "symbol"];
 
+/* 微軟文件「Password must meet complexity requirements」列出的特殊字元。清單以外的
+ * 符號（空白、反斜線、€、£、表情符號…）Windows 不算任何一類，這裡也不算。 */
+const WINDOWS_SPECIAL_CHARS = new Set("'-!\"#$%&()*,./:;?@[]^_`{|}~+<=>");
+
+/**
+ * Windows 把這個字元算成哪一類；不算任何一類回 null。
+ * 以 Unicode 一般類別判斷，與後端 `_char_category` 是同一份定義。不要改回用
+ * toLowerCase()／toUpperCase() 比較：它們和 Python 的 isupper()／isdigit() 對不上，
+ * 兩邊會對同一組密碼給出不同結果。
+ */
 function charCategory(ch) {
-  if (ch !== ch.toLowerCase()) return "uppercase";
-  if (ch !== ch.toUpperCase()) return "lowercase";
-  if (/\p{Nd}/u.test(ch)) return "digit";
+  if (/^[0-9]$/.test(ch)) return "digit";
+  if (WINDOWS_SPECIAL_CHARS.has(ch)) return "symbol";
+  if (/^\p{Lu}$/u.test(ch)) return "uppercase";
+  if (/^\p{Ll}$/u.test(ch)) return "lowercase";
   /* 沒有大小寫之分的字母（中日文等），Windows 另算一類 */
-  if (/\p{L}/u.test(ch)) return "letter";
-  return "symbol";
+  if (/^\p{L}$/u.test(ch)) return "letter";
+  return null;
 }
 
 /** 還差幾類字元（`need`），以及還沒用到、可以補的類別（`missing`）。 */
 export function windowsCategoryShortfall(password) {
-  const present = new Set([...(password ?? "")].map(charCategory));
+  const present = new Set([...(password ?? "")].map(charCategory).filter(Boolean));
   return {
     need: Math.max(0, WINDOWS_MIN_CATEGORIES - present.size),
     missing: SUGGESTED_CATEGORIES.filter((category) => !present.has(category)),
@@ -38,7 +51,7 @@ export const WINDOWS_PASSWORD_RULES = [
   {
     key: "length",
     params: { min: WINDOWS_PASSWORD_MIN_LENGTH },
-    test: (password) => password.length >= WINDOWS_PASSWORD_MIN_LENGTH,
+    test: (password) => codePointLength(password) >= WINDOWS_PASSWORD_MIN_LENGTH,
   },
   {
     key: "windowsCategories",

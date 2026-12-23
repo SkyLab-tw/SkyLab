@@ -71,6 +71,40 @@ describe("ResourceDetailGuideDemo", () => {
     expect(toolbar.textContent).toBe("");
   });
 
+  test("示範頁有顯卡卡片且不發請求", async () => {
+    await render("specifications");
+    const card = host.querySelector('[data-guide="resource-spec-gpu"]');
+    expect(card).not.toBeNull();
+    /* 照正式卡片「一般使用者、機器掛著一張顯卡」的樣子：目前、選單、原因、送出、驅動提醒 */
+    expect(card.querySelector("h2").textContent).toBe("GpuCard.title");
+    for (const key of ["GpuCard.current", "GpuCard.selectLabel", "GpuCard.reasonLabel", "GpuCard.reasonHint", "GpuCard.submit", "GpuCard.driverNotice"]) {
+      expect(card.textContent, key).toContain(key);
+    }
+    expect(card.querySelector("select#demo-spec-gpu-gpu")).not.toBeNull();
+    /* 卡片裡不另外放導覽錨點；排在規格卡片之後、審核流程之前（同正式分頁） */
+    expect(card.querySelectorAll("[data-guide]")).toHaveLength(0);
+    expect(host.querySelectorAll("[data-guide]")).toHaveLength(1);
+    const titles = [...host.querySelectorAll("h2")].map((h) => h.textContent);
+    expect(titles).toEqual(["GpuCard.title", "SpecificationsTab.reviewProcessTitle"]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  test("示範頁的顯卡選到別的節點的卡時說明會搬移，送出也不打後端", async () => {
+    await render("specifications");
+    const card = host.querySelector('[data-guide="resource-spec-gpu"]');
+    expect(card.textContent).not.toContain("GpuCard.moveNotice");
+    const select = card.querySelector("select#demo-spec-gpu-gpu");
+    /* 示範資料裡在另一個節點的那張 */
+    await act(async () => {
+      select.value = "rtx-4090";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(card.textContent).toContain("GpuCard.moveNotice");
+    const submit = [...card.querySelectorAll("button")].find((b) => b.textContent === "GpuCard.submit");
+    await act(async () => submit.click());
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   test("快照：受保護的初始快照只能還原，一般快照多一顆刪除", async () => {
     await render("snapshots");
     const rows = [...host.querySelectorAll("tbody tr")];

@@ -1,4 +1,4 @@
-﻿"""security upgrade: token_version, ip_cache_ts, re-encrypt fernet data
+"""security upgrade: token_version, ip_cache_ts, re-encrypt fernet data
 
 Revision ID: u1v2w3x4y5z6
 Revises: t1u2v3w4x5y6

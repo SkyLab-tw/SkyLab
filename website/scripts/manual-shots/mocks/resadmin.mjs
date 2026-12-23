@@ -186,6 +186,38 @@ export function specRequests(m) {
   ];
 }
 
+// Two GPU changes, added to the review queue only by the section that is about them (so the
+// other sections' lists stay as they are): Emily's pending request, which moves her machine from
+// pve-02 to the node with the RTX 4090, and a second RTX A4000 an administrator added directly to
+// Kevin's machine (direct: true, approved and applied at once).
+export function gpuSpecRequests(m) {
+  const P = persons(m);
+  const gpu = (mapping_id, label) => ({ mapping_id, mdev_profile: null, label });
+  const A4000 = gpu("rtx-a4000", "NVIDIA RTX A4000");
+  const base = (n, who, vmid, name) => ({
+    id: uuid(200 + n), vmid, resource_name: name, resource_exists: true,
+    user_id: who.id, user_email: who.email, user_full_name: who.full_name, change_type: "gpu",
+    current_cpu: null, current_memory: null, current_disk: null, requested_cpu: null, requested_memory: null, requested_disk: null,
+    current_expiry_date: null, requested_expiry_date: null,
+    reviewer_id: null, review_comment: null, reviewed_at: null, reviewer_name: null,
+    applied_at: null, apply_started_at: null, apply_error: null, apply_status: null,
+  });
+  return [
+    {
+      ...base(9, P.emily, 10436, "diffusion-lab"), status: "pending",
+      reason: m.L("Fine-tuning Stable Diffusion needs 24 GB of VRAM; the A4000 runs out of memory.", "微調 Stable Diffusion 需要 24 GB 顯示記憶體，A4000 不夠用。"),
+      current_gpus: [A4000], requested_gpus: [gpu("rtx-4090", "NVIDIA GeForce RTX 4090")],
+      current_node: "pve-02", target_node: "pve-03", direct: false, created_at: ago(40 * MIN),
+    },
+    {
+      ...base(10, P.kevin, 10412, "llm-finetune-11156012"), status: "approved", direct: true,
+      reason: "Direct GPU change by admin", reviewer_id: P.admin.id, reviewer_name: P.admin.full_name,
+      reviewed_at: ago(5 * H), apply_status: "applied", apply_started_at: ago(5 * H), applied_at: ago(5 * H - 4 * MIN),
+      current_gpus: [A4000], requested_gpus: [A4000, A4000], current_node: "pve-02", target_node: null, created_at: ago(5 * H),
+    },
+  ];
+}
+
 export function reviewContext(m, req) {
   return {
     request: req,

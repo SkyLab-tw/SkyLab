@@ -14,6 +14,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
+from app.core.i18n import t
 from app.exceptions import (
     BadRequestError,
     ConflictError,
@@ -306,6 +307,95 @@ def test_prepare_retry_rejects_a_class_machine_that_took_over_the_vmid(
         ts._prepare_retry(sess, owner, template.id)
     sess.refresh(template)
     assert template.status == VMTemplateStatus.failed
+
+
+def _record_gpu_guard(
+    monkeypatch: pytest.MonkeyPatch, session: Session, *, applying: bool
+) -> list[str]:
+    """記下拿交易鎖、查顯卡調整套用中、rollback、建立／更新範本列的順序。"""
+    order: list[str] = []
+    monkeypatch.setattr(
+        ts.reset_service,
+        "_lock_reset_enqueue",
+        lambda _s, vmid: order.append(f"lock:{vmid}"),
+    )
+
+    def is_applying(_s: Session, vmid: int) -> bool:
+        order.append(f"applying:{vmid}")
+        return applying
+
+    monkeypatch.setattr(ts.gpu_change_guard, "is_applying", is_applying)
+    real_rollback = session.rollback
+
+    def rollback() -> None:
+        order.append("rollback")
+        real_rollback()
+
+    monkeypatch.setattr(session, "rollback", rollback)
+    real_create = ts.template_repo.create_template
+    real_touch = ts.template_repo.touch
+
+    def create_template(**kwargs: Any) -> VMTemplate:
+        order.append("create_template")
+        return real_create(**kwargs)
+
+    def touch(**kwargs: Any) -> VMTemplate:
+        order.append(f"touch:{kwargs['template'].status.value}")
+        return real_touch(**kwargs)
+
+    monkeypatch.setattr(ts.template_repo, "create_template", create_template)
+    monkeypatch.setattr(ts.template_repo, "touch", touch)
+    return order
+
+
+@pytest.mark.parametrize("applying", [True, False], ids=["gpu-applying", "idle"])
+def test_prepare_create_waits_for_gpu_change_apply(
+    sess: Session, monkeypatch: pytest.MonkeyPatch, applying: bool
+) -> None:
+    """顯卡調整套用中不能轉成範本：在交易鎖裡查，擋下時先放鎖、不建範本列；
+    沒在套用時，鎖一直拿到建立範本列（creating）那次 commit。"""
+    owner = _user()
+    _find(monkeypatch, {PVE_VMID: {}})
+    _resource(sess, vmid=PVE_VMID, user_id=owner.id)
+    order = _record_gpu_guard(monkeypatch, sess, applying=applying)
+    data = VMTemplateCreate(source_vmid=PVE_VMID, name="x")
+
+    if applying:
+        with pytest.raises(ConflictError) as excinfo:
+            ts._prepare_create(sess, owner, data)
+        assert excinfo.value.message == t("gpu_change.applying")
+        assert order == [f"lock:{PVE_VMID}", f"applying:{PVE_VMID}", "rollback"]
+        assert sess.exec(select(VMTemplate)).all() == []
+        return
+
+    template = ts._prepare_create(sess, owner, data)
+    assert template.status == VMTemplateStatus.creating
+    assert order == [f"lock:{PVE_VMID}", f"applying:{PVE_VMID}", "create_template"]
+
+
+@pytest.mark.parametrize("applying", [True, False], ids=["gpu-applying", "idle"])
+def test_prepare_retry_waits_for_gpu_change_apply(
+    sess: Session, monkeypatch: pytest.MonkeyPatch, applying: bool
+) -> None:
+    owner = _user()
+    template = _template(sess, owner_id=owner.id, status=VMTemplateStatus.failed)
+    _find(monkeypatch, {PVE_VMID: {}})
+    _resource(sess, vmid=PVE_VMID, user_id=owner.id)
+    order = _record_gpu_guard(monkeypatch, sess, applying=applying)
+
+    if applying:
+        with pytest.raises(ConflictError) as excinfo:
+            ts._prepare_retry(sess, owner, template.id)
+        assert excinfo.value.message == t("gpu_change.applying")
+        assert order == [f"lock:{PVE_VMID}", f"applying:{PVE_VMID}", "rollback"]
+        sess.refresh(template)
+        assert template.status == VMTemplateStatus.failed
+        return
+
+    result, record = ts._prepare_retry(sess, owner, template.id)
+    assert record is None
+    assert result.status == VMTemplateStatus.creating
+    assert order == [f"lock:{PVE_VMID}", f"applying:{PVE_VMID}", "touch:creating"]
 
 
 async def test_enqueue_convert_failure_marks_template_failed(

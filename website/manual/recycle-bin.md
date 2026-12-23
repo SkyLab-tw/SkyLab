@@ -1,6 +1,6 @@
 # Recycle Bin
 
-Machines, templates, backups, teaching environments, files and the other things you delete or remove in SkyLab don't disappear right away. They move to the Recycle Bin and stay there for 30 days. During that time you can **Restore** an item to where it was, or **Delete forever**; after 30 days the platform deletes it permanently by itself. Deletions the platform carries out on its own (for example reclaiming a machine that expired, reclaiming machines when a class is archived, ending a quick practice) don't come here. Sidebar: Resources → Recycle Bin. Path: `/recycle-bin`.
+Machines, templates, backups, teaching environments, files and the other things you delete or remove in SkyLab don't disappear right away. They move to the Recycle Bin and stay there for 30 days. During that time you can **Restore** an item to where it was, or **Delete forever**; after 30 days the platform deletes it permanently by itself. Deletions the platform carries out on its own (for example reclaiming a machine that expired, reclaiming machines when a class is archived, ending a quick practice) don't come here. Sidebar: click **Recycle Bin** near the bottom of the sidebar (it is on every page). Path: `/recycle-bin`.
 
 ## Who can use it
 

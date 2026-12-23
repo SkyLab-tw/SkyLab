@@ -1,5 +1,5 @@
 // Manual page: manual/request-review.md
-import { MAIN, frame, useRequestReview } from "../mocks/resadmin.mjs";
+import { MAIN, frame, gpuSpecRequests, useRequestReview } from "../mocks/resadmin.mjs";
 
 const TABS = {
   pending: ["Pending", "待審核"],
@@ -21,6 +21,9 @@ const notes = (s) => decision(s).locator("textarea");
 const approveBtn = (s) => decision(s).getByRole("button", { name: s.t("Approve", "核准"), exact: true });
 const rejectBtn = (s) => decision(s).getByRole("button", { name: s.t("Reject", "拒絕"), exact: true });
 const box = (s, en, zh) => detail(s).locator('[class*="_reasonBox_"]', { hasText: s.t(en, zh) }).first();
+// An info row by its exact label (a GPU change has "GPU" in several rows' values).
+const infoBy = (s, en, zh) => detail(s).locator('[class*="_infoRow_"]')
+  .filter({ has: s.page.locator("span", { hasText: new RegExp(`^${s.t(en, zh)}$`) }) }).first();
 const spec = (s, name, vmid) => s.t(`${name} (VMID ${vmid}) Spec Change`, `${name}（VMID ${vmid}）規格調整`);
 // An expiry date change has its own title.
 const ext = (s, name, vmid) => s.t(`${name} (VMID ${vmid}) Expiry Extension`, `${name}（VMID ${vmid}）延長到期日`);
@@ -193,6 +196,38 @@ export default {
       await open(s, spec(s, "ubuntu-desktop", 10231));
       await frame(s);
       await s.shot(3, box(s, "Apply Result", "套用結果"), C);
+    },
+    // s09 Approve a GPU change
+    {
+      mocks(m) {
+        m.state.specReqs.push(...gpuSpecRequests(m));
+      },
+      run: async (s) => {
+        await go(s);
+        const gpu = spec(s, "diffusion-lab", 10436);
+        await open(s, gpu);
+        await frame(s);
+        await s.shot(1, [
+          rowWrap(s, gpu), infoBy(s, "Spec / Summary", "規格 / 摘要"), infoBy(s, "Change Type", "變更類型"), infoBy(s, "GPU", "GPU"),
+        ], C);
+        // The value only: an outline round the whole row puts its number on the corner it shares with the GPU row.
+        await s.shot(2, infoBy(s, "Node / VMID", "節點 / VMID").locator("strong"), C);
+        await s.shot(3, approveBtn(s), C);
+        await s.click(approveBtn(s), { wait: 600 });
+        await s.click(tab(s, "approved"), { wait: 600 });
+        await open(s, gpu);
+        await toastGone(s);
+        await frame(s);
+        await s.shot(4, [rowWrap(s, gpu).locator('[class*="_rowProgress_"]'), box(s, "Apply Result", "套用結果")], CS);
+        const direct = spec(s, "llm-finetune-11156012", 10412);
+        await open(s, direct);
+        await frame(s);
+        await s.shot(5, [
+          rowWrap(s, direct).locator('[class*="_rowMeta_"]'),
+          detail(s).locator('[class*="_detailHeader_"] p').last(),
+          box(s, "Reason / Notes", "申請原因 / 備註"),
+        ], CS);
+      },
     },
   ],
 };

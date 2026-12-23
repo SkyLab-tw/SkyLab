@@ -38,6 +38,10 @@ class _SplitSession:
             return _FakeResult(self.spec_requests)
         return _FakeResult(self.vm_requests)
 
+    def get_bind(self):
+        # Match the real SQLite test branch of pending_capacity.lock_allocation.
+        return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
+
     def spec_sql(self) -> str:
         return next(s for s in self.statements if "spec_change_requests" in s)
 
@@ -152,7 +156,11 @@ def test_spec_change_create_blocked_by_quota(monkeypatch: pytest.MonkeyPatch) ->
     user = SimpleNamespace(id=uuid.uuid4(), email="stu@campus.edu")
 
     with pytest.raises(ConflictError):
-        spec_change_service.create(session=None, request_in=request_in, user=user)
+        spec_change_service.create(
+            session=_SplitSession(vm_requests=[], spec_requests=[]),
+            request_in=request_in,
+            user=user,
+        )
 
     assert captured == [{"delta_cores": 4, "delta_memory_mb": 0, "delta_disk_gb": 30}]
 

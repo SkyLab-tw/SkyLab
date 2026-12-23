@@ -71,6 +71,8 @@ function saveReadReminderIds(user, ids) {
 /**
  * 終態任務的通知內容；哪些任務算「剛轉成終態」由 jobSnapshotDiff 決定，
  * 這裡只負責把狀態翻成文案。不認得的狀態回 null。
+ * 完成的任務只看後端的 warning（成功了、但有一件事要注意，例如重置後顯卡沒恢復）：
+ * message 常是審核意見或申請理由這類一般說明，不拿來判斷要不要警告
  */
 function describeJobTransition(job, t) {
   const kindLabel = JOB_KIND_LABEL_KEYS[job.kind] ? t(JOB_KIND_LABEL_KEYS[job.kind]) : job.kind;
@@ -78,6 +80,9 @@ function describeJobTransition(job, t) {
 
   switch (job.status) {
     case "completed":
+      if (job.warning) {
+        return { level: "warning", title: t("JobsProvider.jobCompleted", { kindLabel }), description: job.warning };
+      }
       return { level: "success", title: t("JobsProvider.jobCompleted", { kindLabel }), description: job.title };
     case "failed":
       return { level: "error", title: t("JobsProvider.jobFailed", { kindLabel }), description: detail };

@@ -124,7 +124,7 @@ async def test_request_clone_rejects_gpu_not_on_template_node(
 ) -> None:
     clone_target.requires_gpu = True
     monkeypatch.setattr(
-        provisioning_service, "_gpu_mapping_nodes", lambda mapping_id: {"pve2"}
+        provisioning_service, "_gpu_mapping_nodes", lambda mapping_id, node=None: {"pve2"}
     )
 
     with pytest.raises(BadRequestError, match="不在範本所在節點"):
@@ -136,12 +136,41 @@ async def test_request_clone_rejects_gpu_not_on_template_node(
         )
 
 
+async def test_request_clone_uses_template_node_for_gpu_mapping(
+    clone_target: VMTemplate, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clone_target.requires_gpu = True
+    calls: list[tuple[str, str | None]] = []
+
+    def gpu_nodes(mapping_id: str, *, node: str | None = None) -> set[str]:
+        calls.append((mapping_id, node))
+        if node is None:
+            raise AssertionError("node-blind clone mapping lookup")
+        return {"pve1"} if node == "pve1" else {"pve2"}
+
+    monkeypatch.setattr(provisioning_service, "_gpu_mapping_nodes", gpu_nodes)
+
+    async def fake_enqueue(**kwargs: Any) -> Any:
+        return SimpleNamespace(id=uuid.uuid4())
+
+    monkeypatch.setattr(clone_service, "enqueue_task", fake_enqueue)
+
+    await clone_service.request_clone(
+        session=None,  # type: ignore[arg-type]
+        user=make_user("teacher"),
+        template_id=clone_target.id,
+        data=TemplateCloneRequest(count=1, gpu_mapping_id="h200"),
+    )
+
+    assert calls == [("h200", "pve1")]
+
+
 async def test_request_clone_payload_hashes_password_and_locks_disk(
     clone_target: VMTemplate, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clone_target.requires_gpu = True
     monkeypatch.setattr(
-        provisioning_service, "_gpu_mapping_nodes", lambda mapping_id: {"pve1"}
+        provisioning_service, "_gpu_mapping_nodes", lambda mapping_id, node=None: {"pve1"}
     )
     monkeypatch.setattr(
         provisioning_service, "template_is_windows", lambda template_id: False

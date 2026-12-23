@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useQueryClient } from "@tanstack/react-query";
 import styles from "./ResourceDetailPage.module.scss";
 import sl from "./SpecificationsTab.module.scss";
+import GpuCard from "./GpuCard";
 import LoadingState from "../../../../components/LoadingState/LoadingState";
 import ErrorState from "../../../../components/ErrorState/ErrorState";
 import NotFoundState from "../../../../components/ErrorState/NotFoundState";
@@ -12,6 +14,7 @@ import { useAuth } from "../../../../contexts/AuthContext";
 import { ResourcesService } from "../../../../services/resources";
 import { growthRange, quotaRemaining, sliderTicks } from "../../../../utils/quotaLimits";
 import {
+  resourceDetailKeys,
   useLoadError,
   useRefreshResourceDetail,
   useResourceDetailCacheUpdater,
@@ -19,12 +22,20 @@ import {
   useSpecsQuery,
 } from "../../../../queries/resourceDetail";
 import { useMyQuotaUsageQuery, useQuotaCacheUpdater } from "../../../../queries/quotas";
-import { useMySpecChangeRequestsQuery, useSpecChangeRequestCacheUpdater } from "../../../../queries/specChangeRequests";
+import {
+  SPEC_APPLY_POLL_INTERVAL,
+  isApplying,
+  useAllSpecChangeRequestsQuery,
+  useMySpecChangeRequestsQuery,
+  useSpecChangeRequestCacheUpdater,
+} from "../../../../queries/specChangeRequests";
 import NumberInput from "../../../../components/NumberInput/NumberInput";
 import {
   SpecChangeRequestsService,
   canApplySpecRequest,
   canCancelSpecRequest,
+  gpuApplyConfirmMessage,
+  isDirectSpecRequest,
   isOpenSpecRequest,
   specRequestChangeLabel,
   specRequestDisplayStatus,
@@ -32,6 +43,7 @@ import {
 import { useToast } from "../../../../hooks/useToast";
 import { focusInvalidField } from "../../../../utils/focusField";
 import { isAdminUser } from "../../../../utils/roles";
+import { codePointLength } from "../../../../utils/passwordChars";
 
 /* 拉桿範圍與後端 SpecChangeRequestCreate 的限制一致 */
 const CORE_MIN = 1;
@@ -80,25 +92,69 @@ function findOpenRequest(list, vmid) {
 
 /** 最近一張已套用但自動開機失敗的申請：規格已改，但機器還關著要提醒 */
 function findAppliedWithWarning(list, vmid) {
-  return (list ?? []).find(
-    (r) => r.vmid === vmid && r.status === "approved" && r.apply_status === "applied" && r.apply_error,
-  ) ?? null;
+  const time = (value) => {
+    const parsed = value ? Date.parse(value) : 0;
+    return Number.isNaN(parsed) ? 0 : parsed;
+  };
+  const applied = (list ?? [])
+    .filter((r) => r.vmid === vmid && r.status === "approved" && r.apply_status === "applied")
+    .sort((a, b) => time(b.applied_at ?? b.created_at) - time(a.applied_at ?? a.created_at)
+      || time(b.created_at) - time(a.created_at));
+  /* 只看最新已套用的那一筆 outcome；較新的成功套用不能遺留舊警告。 */
+  const latest = applied[0];
+  return latest?.apply_error ? latest : null;
 }
 
-function OpenRequestNotice({ request, busy, onApply, onCancel }) {
+/** 這台最新一張顯卡調整申請的簽章（id|status|apply_status|applied_at）；沒有顯卡申請是空字串 */
+function gpuRequestSignature(list, vmid) {
+  const latest = list
+    .filter((r) => r.vmid === vmid && r.change_type === "gpu")
+    .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
+  return latest ? [latest.id, latest.status, latest.apply_status, latest.applied_at].join("|") : "";
+}
+
+/** 管理員那份清單（listAll 回 { data, count }）只取申請本身，和「我的申請」同一個形狀 */
+const selectRequestRows = (res) => res?.data ?? [];
+
+/** 管理員：套用中、interrupted 或狀態不明時 5 秒重試；其他時候不輪詢 */
+const adminRequestsPollInterval = (query) => {
+  const rows = query.state.data?.data;
+  const unknown = query.state.data === undefined || Boolean(query.state.error);
+  const interrupted = (rows ?? []).some((request) => request.apply_status === "interrupted");
+  return unknown || isApplying(rows) || interrupted ? SPEC_APPLY_POLL_INTERVAL : false;
+};
+
+/** 套用確認的內文：顯卡調整可能要搬移、時間差很多，不沿用寫了「約 1～3 分鐘」的那一句（「我的申請」同一套） */
+function applyConfirmMessage(request, t) {
+  return gpuApplyConfirmMessage(request, t) ?? t("SpecificationsTab.confirmApplyMessage");
+}
+
+/** 撤銷確認的內文：一般使用者撤銷自己的申請；管理員撤銷的是申請人送出的、或管理員直接調整的那一張 */
+function cancelConfirmMessage(request, isAdmin, t) {
+  if (!isAdmin) return t("SpecificationsTab.confirmCancelMessage");
+  return isDirectSpecRequest(request)
+    ? t("SpecificationsTab.adminConfirmCancelDirectMessage")
+    : t("SpecificationsTab.adminConfirmCancelMessage");
+}
+
+function OpenRequestNotice({ request, isAdmin, viewerId, busy, requestStateUnknown = false, onApply, onCancel }) {
   const { t } = useTranslation("personal");
   const display = specRequestDisplayStatus(request);
   const statusLabel = display.labelKey ? t(display.labelKey) : display.key;
   const showApply = canApplySpecRequest(request);
-  const showCancel = canCancelSpecRequest(request);
+  /* 管理員直接調整的申請掛在擁有者名下：擁有者可以重新套用，但只有管理員能撤銷（後端也擋） */
+  const showCancel = canCancelSpecRequest(request, { isAdmin });
+  /* 管理員看的是別人的申請：「您的申請已核准」不對，改說在等申請人套用、也可以代為套用 */
+  const othersRequest = isAdmin && request.user_id !== viewerId;
 
   let line;
   switch (display.key) {
     case "pending":
-      line = t("SpecificationsTab.noticePending");
+      /* 管理員不是等審核的人，而是審核的人：請他到申請審核頁處理 */
+      line = isAdmin ? t("SpecificationsTab.adminNoticePending") : t("SpecificationsTab.noticePending");
       break;
     case "ready":
-      line = t("SpecificationsTab.noticeReady");
+      line = othersRequest ? t("SpecificationsTab.adminNoticeReady") : t("SpecificationsTab.noticeReady");
       break;
     case "applying":
       line = t("SpecificationsTab.noticeApplying");
@@ -121,18 +177,22 @@ function OpenRequestNotice({ request, busy, onApply, onCancel }) {
         <MIcon name={display.key === "applying" ? "hourglass_top" : "tune"} size={14} />
         {t("SpecificationsTab.noticeTitle", { status: statusLabel })}
       </span>
+      {/* 管理員直接調整的申請：理由是後端固定的英文句子，不顯示，只標明是管理員直接調整 */}
+      {isDirectSpecRequest(request) && (
+        <span className={styles.noteBoxLine}>{t("SpecRequest.directByAdmin")}</span>
+      )}
       <span className={styles.noteBoxLine}>{specRequestChangeLabel(request, t)}</span>
       <span className={styles.noteBoxLine}>{line}</span>
       {(showApply || showCancel) && (
         <div className={styles.noteActions}>
           {showApply && (
-            <button type="button" className={styles.btnPrimary} disabled={busy} onClick={onApply}>
+            <button type="button" className={styles.btnPrimary} disabled={busy || requestStateUnknown} onClick={onApply}>
               <MIcon name="play_arrow" size={16} />
               {display.key === "ready" ? t("SpecificationsTab.applyNewSpec") : t("SpecificationsTab.reapply")}
             </button>
           )}
           {showCancel && (
-            <button type="button" className={styles.btnDangerOutline} disabled={busy} onClick={onCancel}>
+            <button type="button" className={styles.btnDangerOutline} disabled={busy || requestStateUnknown} onClick={onCancel}>
               {t("SpecificationsTab.cancelRequest")}
             </button>
           )}
@@ -226,6 +286,7 @@ export default function SpecificationsTab({ vmid }) {
   const refreshDetail = useRefreshResourceDetail();
   const requestCache = useSpecChangeRequestCacheUpdater();
   const quotaCache = useQuotaCacheUpdater();
+  const queryClient = useQueryClient();
 
   /* /specs 回的是實際生效值（cpu_cores / memory_mb / disk_gb），不是 Proxmox 原始 config。
      表單用：不輪詢、切回視窗也不重抓，只在套用完成或管理員改完後重抓 */
@@ -239,12 +300,23 @@ export default function SpecificationsTab({ vmid }) {
   const resourceQuery = useResourceQuery(vmid, { refetchInterval: false });
   const specFixed = resourceQuery.data?.can_request_spec_change === false;
 
-  /* 管理員直接套用，不走申請；只有一般使用者需要看自己的申請進度。
-     有申請套用中時查詢自己會加快到每 5 秒一次；載入失敗不影響表單本身 */
+  /* 一般使用者看自己的申請進度（有申請套用中時查詢自己會加快到每 5 秒一次）。
+     管理員的 CPU／記憶體／磁碟直接套用不走申請，但這台可能有別人送的申請、或管理員直接調整的顯卡，
+     所以改看這台機器的全部申請：一樣顯示進行中的那一張並鎖住表單。載入失敗不影響表單本身 */
   const requestsQuery = useMySpecChangeRequestsQuery({ enabled: !isAdmin });
-  const myRequests = isAdmin ? undefined : requestsQuery.data;
-  const openRequest = findOpenRequest(myRequests, vmid);
-  const appliedWarning = findAppliedWithWarning(myRequests, vmid);
+  const adminRequestsQuery = useAllSpecChangeRequestsQuery({ vmid }, {
+    enabled: isAdmin,
+    refetchInterval: adminRequestsPollInterval,
+    select: selectRequestRows,
+  });
+  const requests = isAdmin ? adminRequestsQuery.data : requestsQuery.data;
+  const activeRequestsQuery = isAdmin ? adminRequestsQuery : requestsQuery;
+  /* 無法確認是否已有開單時關閉表單，避免使用者送出會被後端拒絕的重複申請。 */
+  const requestsUnknown = requests === undefined || activeRequestsQuery.isError;
+  const openRequest = findOpenRequest(requests, vmid);
+  const appliedWarning = findAppliedWithWarning(requests, vmid);
+  /* 寫入後重抓申請：管理員看的是這台的全部申請那份，一般使用者是「我的申請」 */
+  const invalidateRequests = () => (isAdmin ? requestCache.invalidateEveryone() : requestCache.invalidate());
 
   // 表單值只記使用者動過的部分，null＝沿用目前規格。
   // 核心數的「目前」可能是 null（LXC 不設 cores 時可用整台主機的 CPU），使用者動過拉桿才會變成數字
@@ -274,47 +346,66 @@ export default function SpecificationsTab({ vmid }) {
     wasApplyingRef.current = applying;
   }, [applying, vmid, detailCache, refreshDetail]);
 
+  /* 顯卡清單不輪詢：這台最新一張顯卡調整的簽章一變（新的一張、核准、開始套用、套用完成或失敗）
+     就重抓顯卡清單、可選的顯卡與詳情（可能換了卡，也可能把機器搬到別的節點）。
+     管理員直接調整可能在兩次輪詢之間就套用完，看不到「套用中」，所以不靠狀態轉換判斷。
+     第一次載入不算變動 */
+  const gpuSignature = requests === undefined ? null : gpuRequestSignature(requests, vmid);
+  const gpuSignatureRef = useRef(null);
+  useEffect(() => {
+    if (gpuSignature === null) return;
+    const previous = gpuSignatureRef.current;
+    gpuSignatureRef.current = gpuSignature;
+    if (previous === null || previous === gpuSignature) return;
+    queryClient.invalidateQueries({ queryKey: resourceDetailKeys.gpus(vmid) });
+    queryClient.invalidateQueries({ queryKey: resourceDetailKeys.gpuOptions(vmid) });
+    refreshDetail(vmid);
+  }, [gpuSignature, vmid, queryClient, refreshDetail]);
+
   const handleApply = async () => {
-    if (!openRequest) return;
+    if (!openRequest || requestsUnknown) return;
     const ok = await confirm({
       title: t("SpecificationsTab.confirmApplyTitle"),
-      message: t("SpecificationsTab.confirmApplyMessage"),
+      message: applyConfirmMessage(openRequest, t),
       confirmText: t("SpecificationsTab.confirmApplyLabel"),
     });
     if (!ok) return;
     setBusy(true);
     try {
       const res = await SpecChangeRequestsService.apply(openRequest.id);
-      /* 就地把這張改成「套用中」：通知列馬上換狀態，清單查詢也隨之改成 5 秒追進度 */
-      if (res?.request) await requestCache.update(res.request);
+      /* 就地把這張改成「套用中」：通知列馬上換狀態，清單查詢也隨之改成 5 秒追進度。
+         管理員那份清單重抓（invalidate 會取消在途的舊請求，晚到的舊清單不會把「套用中」蓋回去） */
+      if (isAdmin) await requestCache.invalidateEveryone();
+      else if (res?.request) await requestCache.update(res.request);
       else await requestCache.invalidate();
       toast.success(t("SpecificationsTab.applyStarted"));
     } catch (e) {
       toast.error(e?.message ?? t("SpecificationsTab.applyFailed"));
-      await requestCache.invalidate();
+      await Promise.all([invalidateRequests(), detailCache.invalidateGpus(vmid)]);
     } finally {
       setBusy(false);
     }
   };
 
   const handleCancel = async () => {
-    if (!openRequest) return;
+    if (!openRequest || requestsUnknown) return;
     const ok = await confirm({
       title: t("SpecificationsTab.confirmCancelTitle"),
-      message: t("SpecificationsTab.confirmCancelMessage"),
+      message: cancelConfirmMessage(openRequest, isAdmin, t),
       danger: true,
     });
     if (!ok) return;
     setBusy(true);
     try {
-      /* 回來的是撤銷後的申請（已結案）：就地換掉，通知列隨即消失 */
+      /* 回來的是撤銷後的申請（已結案）：就地換掉，通知列隨即消失（管理員那份重抓） */
       const cancelled = await SpecChangeRequestsService.cancel(openRequest.id);
-      if (cancelled?.id != null) await requestCache.update(cancelled);
+      if (isAdmin) await requestCache.invalidateEveryone();
+      else if (cancelled?.id != null) await requestCache.update(cancelled);
       else await requestCache.invalidate();
       toast.success(t("SpecificationsTab.cancelSuccess"));
     } catch (e) {
       toast.error(e?.message ?? t("SpecificationsTab.cancelFailed"));
-      await requestCache.invalidate();
+      await invalidateRequests();
     } finally {
       setBusy(false);
     }
@@ -368,6 +459,7 @@ export default function SpecificationsTab({ vmid }) {
   };
 
   const handleSubmit = async () => {
+    if (requestsUnknown) return;
     const hasChanges = coresChanged || memory !== config.memory_mb || diskChanged;
 
     /* 磁碟只能放大：Proxmox resize 只接受增量，縮小會弄壞檔案系統 */
@@ -386,20 +478,25 @@ export default function SpecificationsTab({ vmid }) {
         await ResourcesService.updateSpecDirect(vmid, {
           cores: coresChanged ? cores : undefined,
           memory: memory !== config.memory_mb ? memory : undefined,
-          disk_size: diskChanged ? `+${disk - currentDisk}G` : undefined,
+          requested_disk: diskChanged ? disk : undefined,
         });
         toast.success(t("SpecificationsTab.updateSuccess"));
         /* 規格與詳情一起重抓（總覽的核心數、記憶體與機器清單跟著換）；表單隨新規格回到目前值 */
         await Promise.all([detailCache.invalidateSpecs(vmid), refreshDetail(vmid)]);
       } catch (e) {
         toast.error(e?.message ?? t("SpecificationsTab.updateFailed"));
+        await Promise.all([
+          invalidateRequests(),
+          detailCache.invalidateSpecs(vmid),
+          refreshDetail(vmid),
+        ]);
       } finally {
         setBusy(false);
       }
       return;
     }
 
-    if (reason.trim().length < 10) {
+    if (codePointLength(reason.trim()) < 10) {
       setReasonInvalid(true);
       focusInvalidField(reasonRef.current);
       return;
@@ -421,10 +518,11 @@ export default function SpecificationsTab({ vmid }) {
       });
       toast.success(t("SpecificationsTab.requestSubmitted"));
       setReason("");
-      /* 新申請要出現在通知列並鎖住表單：重抓「我的申請」（期間 busy 擋住重複送出） */
-      await requestCache.invalidate();
+      /* 新申請要出現在通知列並鎖住表單；同時讓 GPU/options 不保留舊快取。 */
+      await Promise.all([requestCache.invalidate(), detailCache.invalidateGpus(vmid)]);
     } catch (e) {
       toast.error(e?.message ?? t("SpecificationsTab.submitFailed"));
+      await Promise.all([requestCache.invalidate(), detailCache.invalidateGpus(vmid)]);
     } finally {
       setBusy(false);
     }
@@ -433,19 +531,20 @@ export default function SpecificationsTab({ vmid }) {
   if (error) return isNotFound(error) ? <NotFoundState /> : <ErrorState />;
   if (!config) return <LoadingState />;
 
-  /* 一張處理中就不能再送（後端也擋），表單只留給管理員或沒有申請時 */
-  const formLocked = !isAdmin && Boolean(openRequest);
+  /* 一張處理中就不能再送、也不能再直接改（後端都擋），管理員也一樣等它處理完或撤銷 */
+  const formLocked = Boolean(openRequest) || requestsUnknown;
   const inputsDisabled = specFixed || formLocked;
 
   let desc;
   if (specFixed) desc = t("SpecificationsTab.descFixed");
+  else if (isAdmin && formLocked) desc = t("SpecificationsTab.adminLockedDesc");
   else if (isAdmin) desc = t("SpecificationsTab.descAdmin");
   else if (formLocked) desc = t("SpecificationsTab.descLocked");
   else desc = t("SpecificationsTab.descUser");
 
   return (
     <div className={styles.tabStack}>
-      {!isAdmin && appliedWarning && !openRequest && (
+      {appliedWarning && !openRequest && (
         <div className={`${styles.noteBox} ${styles.noteCard}`}>
           <span className={styles.noteBoxTitle}>
             <MIcon name="warning" size={14} />
@@ -458,7 +557,10 @@ export default function SpecificationsTab({ vmid }) {
       {openRequest && (
         <OpenRequestNotice
           request={openRequest}
+          isAdmin={isAdmin}
+          viewerId={user?.id}
           busy={busy}
+          requestStateUnknown={requestsUnknown}
           onApply={handleApply}
           onCancel={handleCancel}
         />
@@ -575,6 +677,17 @@ export default function SpecificationsTab({ vmid }) {
           )}
         </div>
       </div>
+
+      {/* 顯卡只有 VM 有（容器不能掛顯卡）；調整後重抓詳情：機器可能關機、搬到別的節點 */}
+      {config.resource_type === "qemu" && (
+        <GpuCard
+          vmid={vmid}
+          isAdmin={isAdmin}
+          openRequest={openRequest}
+          requestStateUnknown={requestsUnknown}
+          onChanged={() => refreshDetail(vmid)}
+        />
+      )}
 
       {!isAdmin && !specFixed && (
         <div className={styles.card}>

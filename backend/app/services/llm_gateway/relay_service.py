@@ -903,7 +903,8 @@ def usage_details(payload: Any) -> tuple[int, int, bool, str | None]:
             True,
             str(model)[:255] if model else None,
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError：JSON 的 1e999 會被讀成無限大，int() 拋的不是 ValueError
         return 0, 0, True, str(model)[:255] if model else None
 
 
@@ -919,7 +920,7 @@ def update_stream_usage(
     try:
         payload = json.loads(data)
         input_tokens, output_tokens, reported, response_model = usage_details(payload)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return
     if reported:
         usage["input_tokens"] = input_tokens
@@ -2068,9 +2069,9 @@ async def _relay_attempts(
             content = await await_before(upstream.aread(), deadline, deadline_reason)
             try:
                 result = json.loads(content) if upstream.is_success else None
-            except ValueError:
-                result = None
-            inputs, outputs, reported, model = usage_details(result)
+                inputs, outputs, reported, model = usage_details(result)
+            except (ValueError, RecursionError):
+                inputs, outputs, reported, model = 0, 0, False, None
             observation.usage.update(
                 input_tokens=inputs,
                 output_tokens=outputs,

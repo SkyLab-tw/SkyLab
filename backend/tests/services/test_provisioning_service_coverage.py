@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.exceptions import ProxmoxError
+from app.exceptions import ConflictError, ProxmoxError
 from app.schemas import LXCCreateRequest
 from app.services.proxmox import provisioning_service as svc
 from app.services.template import clone_service
@@ -126,10 +126,15 @@ def _gpu_detail(
 
 
 def _patch_gpu(monkeypatch: pytest.MonkeyPatch, getter) -> None:
+    def get_gpu_mapping(mapping_id: str, *, node: str | None = None):
+        return getter(mapping_id)
+
     monkeypatch.setattr(
         svc,
         "gpu_service",
-        SimpleNamespace(is_valid_mapping_id=lambda _m: True, get_gpu_mapping=getter),
+        SimpleNamespace(
+            is_valid_mapping_id=lambda _m: True, get_gpu_mapping=get_gpu_mapping
+        ),
     )
 
 
@@ -642,6 +647,44 @@ def test_create_vm_rolls_back_after_clone_failure(
     assert session.rollbacks == 1
 
 
+def test_create_vm_initial_clone_and_cleanup_stay_leased(
+    monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
+) -> None:
+    owners: list[object] = []
+
+    def fake_clone(*_args: object, **_kwargs: object) -> str:
+        owners.append(svc.operation_lease_service.current_owner())
+        return "UPID:clone"
+
+    stack.pm.clone_vm.side_effect = fake_clone
+    stack.pm.update_config.side_effect = RuntimeError("config locked")
+    monkeypatch.setattr(
+        svc,
+        "_rollback_created_resource",
+        lambda *_args: owners.append(svc.operation_lease_service.current_owner()),
+    )
+    vm_data = SimpleNamespace(
+        hostname="vm-lease",
+        template_id=9000,
+        username=None,
+        password="Str0ng!Pass",
+        cores=2,
+        memory=2048,
+        disk_size=None,
+        storage="local-lvm",
+        environment_type="personal",
+        os_info=None,
+        expiry_date=None,
+        start=False,
+    )
+
+    with pytest.raises(ProxmoxError):
+        svc.create_vm(session=_FakeSession(), vm_data=vm_data, user_id=uuid.uuid4())
+
+    assert len(owners) == 2
+    assert all(owner is not None for owner in owners)
+
+
 # ── plan_provision ─────────────────────────────────────────
 
 
@@ -995,3 +1038,16 @@ def test_template_ostype_reads_config(pm: MagicMock) -> None:
 def test_is_windows_template_lookup_failure(pm: MagicMock) -> None:
     pm.find_vm_template.side_effect = RuntimeError("missing")
     assert svc.is_windows_template(9000) is False
+
+
+def test_execute_provision_rejects_inherited_lease_for_another_vmid(
+    stack: SimpleNamespace,
+) -> None:
+    # An outer coordinator lease for one VM must never authorize writes for a
+    # different VMID in the Proxmox-only provisioning helper.
+    with svc.operation_lease_service.lease(
+        _FakeSession(), 801, "snapshot", owner="outer-owner", ttl_seconds=60
+    ):
+        with pytest.raises(ConflictError):
+            svc.execute_provision(_lxc_plan())
+    stack.pm.create_lxc.assert_not_called()

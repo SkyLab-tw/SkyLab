@@ -87,16 +87,24 @@ export default {
       await endFrame(s);
     },
     // s02 Read a mapping row
-    async (s) => {
-      await open(s);
-      const r = row(s, "h200-gpu01");
-      const td = (i) => r.locator("td").nth(i);
-      await s.shot(1, td(0), { crop: area(), scroll: false });
-      await s.shot(2, td(1), { crop: area(), scroll: false });
-      await s.shot(3, td(2), { crop: area(), scroll: false });
-      await s.shot(4, td(3), { crop: area(), scroll: false });
-      await s.shot(5, r.locator("td").nth(4).locator("span").first(), { crop: area(), scroll: false });
-      await s.shot(6, [td(5).locator("span").first(), row(s, "rtx4090").locator("td").nth(5).locator("span").first(), row(s, "tesla-m60").locator("td").nth(5).locator("span").first(), row(s, "a100-oldlab").locator("td").nth(5).locator("span").first()], { crop: area(), scroll: false });
+    {
+      // Kevin's machine has two of this mapping's GPUs (an administrator added a second one), so its
+      // chip shows "×2". Only here, so the other sections' rows stay as they are; the count is still 6.
+      mocks(m) {
+        const h200 = m.state.maps.find((x) => x.id === "h200-gpu01");
+        h200.used_by = [h200.used_by[0], ...h200.used_by.slice(0, 5)];
+      },
+      run: async (s) => {
+        await open(s);
+        const r = row(s, "h200-gpu01");
+        const td = (i) => r.locator("td").nth(i);
+        await s.shot(1, td(0), { crop: area(), scroll: false });
+        await s.shot(2, td(1), { crop: area(), scroll: false });
+        await s.shot(3, td(2), { crop: area(), scroll: false });
+        await s.shot(4, td(3), { crop: area(), scroll: false });
+        await s.shot(5, r.locator("td").nth(4).locator("span").first(), { crop: area(), scroll: false });
+        await s.shot(6, [td(5).locator("span").first(), row(s, "rtx4090").locator("td").nth(5).locator("span").first(), row(s, "tesla-m60").locator("td").nth(5).locator("span").first(), row(s, "a100-oldlab").locator("td").nth(5).locator("span").first()], { crop: area(), scroll: false });
+      },
     },
     // s03 Expand a long PCI list
     async (s) => {

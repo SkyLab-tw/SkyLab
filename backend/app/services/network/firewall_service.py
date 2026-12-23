@@ -1,4 +1,4 @@
-﻿"""防火牆服務 — 整合 Proxmox 防火牆 API 與圖形化拓撲管理。
+"""防火牆服務 — 整合 Proxmox 防火牆 API 與圖形化拓撲管理。
 
 設計原則：
 - Proxmox 是防火牆規則的 source of truth
@@ -651,6 +651,29 @@ def _get_publishable_vm_ip(vmid: int, session: object = None) -> str | None:
     return _get_vm_ip(vmid, session)
 
 
+# 協定與端口的範圍和 PortSpec 一致（協定小寫英數加連字號、最多 16 字，port 不超過
+# 65535），VMID 最多 9 位數（PVE 的上限）：平台自己只寫得出這個範圍內的 comment。
+# 範圍外的是手寫的，不當成平台的連線規則，否則建 PortSpec 時驗證失敗、整張拓撲圖
+# 回 500。反過來，API 收的協定（含 ipv6-icmp 這種有連字號的、數字開頭的）都要讀得
+# 回來，否則規則看不到也刪不掉。
+_CC_PROTOCOL = r"[a-z0-9-]{1,16}"
+_CC_MAX_PORT = 65535
+_CC_BLOCK_EXTRA_COMMENT = re.compile(
+    rf"{re.escape(_BLOCK_EXTRA_PREFIX)}[0-9a-f]{{8}}"
+)
+_CC_CONNECTION = re.compile(
+    r"(?P<source>[0-9]{1,9}|gateway)->(?P<target>[0-9]{1,9}|gateway)"
+    rf":(?:(?P<port>[0-9]{{1,5}})/)?(?P<protocol>{_CC_PROTOCOL})"
+)
+# The scope is opaque legacy data, not necessarily a UUID: the original
+# parser and existing rules accept forms such as ``abc`` and ``c1``. Current
+# producers write an eight-character UUID prefix, but must not invalidate them.
+_CC_ENVIRONMENT_NETWORK = re.compile(
+    r"SkyLab:(?:class|practice)-net:[^:]+:([0-9]{1,9})>([0-9]{1,9}):"
+    r"([a-z][a-z0-9-]{0,15})(?:/([0-9]{1,5}))?"
+)
+
+
 def _parse_connection_comment(comment: str) -> dict | None:
     """解析 SkyLab 管理的規則 comment，回傳連線資訊。
     格式（有端口）:
@@ -671,69 +694,24 @@ def _parse_connection_comment(comment: str) -> dict | None:
     if payload == "gateway:default":
         return {"type": "gateway_default"}
 
-    # SkyLab:{source}->gateway:{port}/{proto}  （有端口）
-    match = re.match(r"^(\d+)->gateway:(\d+)/(\w+)$", payload)
-    if match:
-        return {
-            "type": "gateway_connection",
-            "source_vmid": int(match.group(1)),
-            "port": int(match.group(2)),
-            "protocol": match.group(3),
-        }
-
-    # SkyLab:{source}->gateway:{proto}  （無端口，協定名以字母開頭）
-    match = re.match(r"^(\d+)->gateway:([a-zA-Z]\w*)$", payload)
-    if match:
-        return {
-            "type": "gateway_connection",
-            "source_vmid": int(match.group(1)),
-            "port": 0,
-            "protocol": match.group(2),
-        }
-
-    # SkyLab:gateway->{target}:{port}/{proto}  （有端口）
-    match = re.match(r"^gateway->(\d+):(\d+)/(\w+)$", payload)
-    if match:
-        return {
-            "type": "internet_connection",
-            "target_vmid": int(match.group(1)),
-            "port": int(match.group(2)),
-            "protocol": match.group(3),
-        }
-
-    # SkyLab:gateway->{target}:{proto}  （無端口）
-    match = re.match(r"^gateway->(\d+):([a-zA-Z]\w*)$", payload)
-    if match:
-        return {
-            "type": "internet_connection",
-            "target_vmid": int(match.group(1)),
-            "port": 0,
-            "protocol": match.group(2),
-        }
-
-    # SkyLab:{source}->{target}:{port}/{proto}  （有端口）
-    match = re.match(r"^(\d+)->(\d+):(\d+)/(\w+)$", payload)
-    if match:
-        return {
-            "type": "connection",
-            "source_vmid": int(match.group(1)),
-            "target_vmid": int(match.group(2)),
-            "port": int(match.group(3)),
-            "protocol": match.group(4),
-        }
-
-    # SkyLab:{source}->{target}:{proto}  （無端口）
-    match = re.match(r"^(\d+)->(\d+):([a-zA-Z]\w*)$", payload)
-    if match:
-        return {
-            "type": "connection",
-            "source_vmid": int(match.group(1)),
-            "target_vmid": int(match.group(2)),
-            "port": 0,
-            "protocol": match.group(3),
-        }
-
-    return None
+    match = _CC_CONNECTION.fullmatch(payload)
+    if not match:
+        return None
+    source, target = match.group("source"), match.group("target")
+    port = int(match.group("port") or 0)
+    if port > _CC_MAX_PORT or source == target == "gateway":
+        return None
+    endpoint = {"port": port, "protocol": match.group("protocol")}
+    if target == "gateway":
+        return {"type": "gateway_connection", "source_vmid": int(source), **endpoint}
+    if source == "gateway":
+        return {"type": "internet_connection", "target_vmid": int(target), **endpoint}
+    return {
+        "type": "connection",
+        "source_vmid": int(source),
+        "target_vmid": int(target),
+        **endpoint,
+    }
 
 
 def _parse_environment_network_comment(comment: str) -> dict | None:
@@ -745,12 +723,10 @@ def _parse_environment_network_comment(comment: str) -> dict | None:
     regular connection deletion path; template rules must only be changed
     through their source environment.
     """
-    match = re.match(
-        r"^SkyLab:(?:class|practice)-net:[^:]+:(\d+)>(\d+):"
-        r"([a-zA-Z]\w*)(?:/(\d+))?$",
-        comment or "",
-    )
+    match = _CC_ENVIRONMENT_NETWORK.fullmatch(comment or "")
     if not match:
+        return None
+    if match.group(4) and int(match.group(4)) > _CC_MAX_PORT:
         return None
     return {
         "type": "connection",
@@ -767,6 +743,48 @@ def _parse_topology_comment(comment: str) -> dict | None:
     return _parse_connection_comment(comment) or _parse_environment_network_comment(
         comment
     )
+
+
+def is_reserved_comment(comment: str | None) -> bool:
+    """Whether an existing comment uses the reserved prefix at position zero.
+
+    Do not strip here: leading whitespace is not a platform marker and must
+    remain an ordinary, manageable rule. New comments are checked separately
+    by ``ensure_comment_not_reserved``.
+    """
+    return bool(comment and comment.startswith(_CC_PREFIX))
+
+
+def is_recognized_managed_comment(comment: str | None) -> bool:
+    """Recognize rules that a platform-owned management path can handle.
+
+    The topology parser is intentionally strict so malformed legacy values
+    cannot become invalid ``PortSpec`` objects. Platform-owned marker families
+    are included separately because their sync paths can still remove or
+    update them even when the topology parser does not recognize their payload.
+    Other reserved-prefix comments are malformed/legacy and need an audited
+    administrator recovery path instead of an indefinite managed lock.
+    """
+    if not is_reserved_comment(comment):
+        return False
+    assert comment is not None
+    if _parse_topology_comment(comment) is not None:
+        return True
+    if comment in {_GATEWAY_FULL_ACCESS_COMMENT, _PLATFORM_SSH_COMMENT}:
+        return True
+    return _CC_BLOCK_EXTRA_COMMENT.fullmatch(comment) is not None
+
+
+def ensure_comment_not_reserved(comment: str | None) -> None:
+    """使用者自己寫的規則備註不可用平台保留的開頭。
+
+    新規則不能自己帶這個保留開頭：平台會以它識別受管規則，使用者自行建立
+    不可由連線介面認得的格式會永遠鎖住。既有格式不認得的 reserved comment
+    只能由管理員經稽核 recovery 處理。先去掉前後空白再比，免得備註存進 PVE
+    再讀回來時少了開頭的空白，變成保留的開頭。
+    """
+    if comment is not None and comment.strip().startswith(_CC_PREFIX):
+        raise BadRequestError(t("firewall.commentPrefixReserved"))
 
 
 def _make_connection_comment(

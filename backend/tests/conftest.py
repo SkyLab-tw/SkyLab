@@ -43,6 +43,8 @@ from app.models.trash import with_trashed
 from tests.utils.user import authentication_token_from_email
 from tests.utils.utils import get_superuser_token_headers
 
+_APPLICATION_ENGINE_CONNECT = engine.connect
+
 
 @pytest.fixture(autouse=True)
 def _clear_proxmox_caches() -> Generator[None, None, None]:
@@ -50,12 +52,16 @@ def _clear_proxmox_caches() -> Generator[None, None, None]:
     from app.infrastructure.proxmox.operations import invalidate_cluster_resources_cache
     from app.infrastructure.proxmox.settings import invalidate_proxmox_settings_cache
     from app.services.jobs.jobs_service import clear_recent_jobs_cache
+    from app.services.proxmox import gpu_service
     from app.services.resource.live_ip import clear_live_ip_cache
+    from app.services.vm import placement_support
 
     invalidate_proxmox_settings_cache()
     invalidate_cluster_resources_cache()
     clear_recent_jobs_cache()
     clear_live_ip_cache()
+    gpu_service.invalidate_caches()
+    placement_support.invalidate_cluster_cache()
     yield
 
 
@@ -157,6 +163,223 @@ def _no_platform_template_db_lookup(
     monkeypatch.setattr(operations, "trashed_template_vmids", lambda **_: set())
     monkeypatch.setattr(
         operations, "clone_source_lock", lambda _vmid, **_: nullcontext()
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_gpu_reservation_db_lookup(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """建機掛顯卡前要扣已核准未套用的顯卡調整預留，查詢會自己開應用程式 DB。
+
+    單元測試預設沒有這項預留；要測它的測試標 ``real_gpu_reservations``，
+    自己準備資料或替身。
+    """
+    if _uses_application_db(request.node) or request.node.get_closest_marker(
+        "real_gpu_reservations"
+    ):
+        return
+    from app.services.proxmox import gpu_assignment_service
+
+    monkeypatch.setattr(
+        gpu_assignment_service, "reserved_total", lambda _mapping_id, **_kwargs: 0
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_gpu_change_guard_db_lookup(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """電源、改規格、重置、備份、還原、刪除、快照回滾與定期開機會先查這台機器
+    有沒有顯卡調整正在套用。
+
+    很多單元測試傳假的 session（``MagicMock()``、``object()``），查詢結果是
+    truthy 的替身，會被當成「套用中」。預設當成沒有套用中的調整；要測這項
+    檢查的測試標 ``real_gpu_change_guard``，自己準備資料。
+    """
+    if _uses_application_db(request.node) or request.node.get_closest_marker(
+        "real_gpu_change_guard"
+    ):
+        return
+    from app.services.vm import gpu_change_guard
+
+    monkeypatch.setattr(
+        gpu_change_guard, "is_applying", lambda *_args, **_kwargs: False
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_operation_lease_for_test_doubles(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use real lease logic with an explicit in-memory repository for test doubles.
+
+    Isolated SQLModel engines and available application DBs use the real
+    repository.  Fake sessions and the blocked unit-test engine use a small
+    in-memory implementation of the same repository contract; acquire, renewal,
+    release, ownership, and expiry are still exercised rather than skipped.
+    """
+    from datetime import UTC
+    from types import SimpleNamespace
+
+    from app.models.resource_operation_lease import ResourceOperationLease
+    from app.repositories import resource_operation_lease as lease_repo
+    from app.services.resource import operation_lease_service as leases
+
+    names = ("acquire", "renew", "release", "get_lease", "get_active_lease")
+    real = {name: getattr(lease_repo, name) for name in names}
+    store: dict[int, ResourceOperationLease] = {}
+    marked_real = request.node.get_closest_marker("real_operation_lease") is not None
+
+    def as_utc(value):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+    def use_real(session) -> bool:
+        if marked_real:
+            return True
+        if not isinstance(session, Session):
+            return False
+        bind = session.get_bind()
+        bind_engine = getattr(bind, "engine", bind)
+        if bind_engine is not engine:
+            return True
+        current_connect = getattr(engine.connect, "__func__", engine.connect)
+        original_connect = getattr(
+            _APPLICATION_ENGINE_CONNECT, "__func__", _APPLICATION_ENGINE_CONNECT
+        )
+        return current_connect is original_connect
+
+    real_lease_session = leases._lease_session
+
+    def lease_session(session):
+        if use_real(session):
+            return real_lease_session(session)
+        return (
+            SimpleNamespace(
+                commit=lambda: None, rollback=lambda: None, close=lambda: None
+            ),
+            False,
+        )
+
+    monkeypatch.setattr(leases, "_lease_session", lease_session)
+
+    def acquire(session, *, vmid, operation, owner, expires_at, now):
+        if use_real(session):
+            return real["acquire"](
+                session,
+                vmid=vmid,
+                operation=operation,
+                owner=owner,
+                expires_at=expires_at,
+                now=now,
+            )
+        existing = store.get(vmid)
+        if existing is not None and as_utc(existing.expires_at) > now:
+            same_owner = existing.operation == operation and existing.owner == owner
+            if not same_owner:
+                return False
+        store[vmid] = ResourceOperationLease(
+            vmid=vmid, operation=operation, owner=owner, expires_at=expires_at
+        )
+        return True
+
+    def renew(session, *, vmid, operation, owner, expires_at, now):
+        if use_real(session):
+            return real["renew"](
+                session,
+                vmid=vmid,
+                operation=operation,
+                owner=owner,
+                expires_at=expires_at,
+                now=now,
+            )
+        existing = store.get(vmid)
+        if (
+            existing is None
+            or existing.owner != owner
+            or as_utc(existing.expires_at) <= now
+            or (operation is not None and existing.operation != operation)
+        ):
+            return False
+        existing.expires_at = expires_at
+        return True
+
+    def release(session, *, vmid, operation, owner):
+        if use_real(session):
+            return real["release"](session, vmid=vmid, operation=operation, owner=owner)
+        existing = store.get(vmid)
+        if (
+            existing is not None
+            and existing.operation == operation
+            and existing.owner == owner
+        ):
+            store.pop(vmid, None)
+
+    def get_lease(session, vmid):
+        if use_real(session):
+            return real["get_lease"](session, vmid)
+        return store.get(vmid)
+
+    def get_active_lease(session, vmid, *, now):
+        if use_real(session):
+            return real["get_active_lease"](session, vmid, now=now)
+        existing = store.get(vmid)
+        if existing is not None and as_utc(existing.expires_at) > now:
+            return existing
+        return None
+
+    monkeypatch.setattr(lease_repo, "acquire", acquire)
+    monkeypatch.setattr(lease_repo, "renew", renew)
+    monkeypatch.setattr(lease_repo, "release", release)
+    monkeypatch.setattr(lease_repo, "get_lease", get_lease)
+    monkeypatch.setattr(lease_repo, "get_active_lease", get_active_lease)
+
+
+@pytest.fixture(autouse=True)
+def _no_gpu_restore_db_lookup(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """重置、備份還原、快照回滾之後要把顯卡恢復成最近一次已套用的顯卡調整，
+    查詢會自己開應用程式 DB。
+
+    單元測試裡應用程式 DB 被 ``_block_unrequested_application_db`` 擋著：不換掉
+    的話，每次重置／還原／回滾都會撞上它，記一筆 ERROR、回傳多一則「顯卡沒恢復」
+    的警告（目前既有測試沒有斷言完整回傳值，所以不會變紅，只是多了雜訊與一次
+    DB 存取的嘗試）。預設當成沒事；要測這項恢復的測試標 ``real_gpu_restore``，
+    自己準備資料或替身。
+    """
+    if _uses_application_db(request.node) or request.node.get_closest_marker(
+        "real_gpu_restore"
+    ):
+        return
+    from app.services.vm import gpu_change_runner
+
+    monkeypatch.setattr(
+        gpu_change_runner, "restore_intended_gpus", lambda *_args, **_kwargs: None
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_gpu_attachment_pve_lookup(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """反挖礦的暫停保護與延期的顯卡預約檢查會讀 PVE 上這台實際掛的顯卡
+    （``find_resource`` 加上讀設定）。
+
+    沒換掉的話，單元測試會去打真的 PVE client：延期與管理員直接調整到期的測試
+    因 ProxmoxError 變紅，反挖礦的測試因讀不到顯卡狀態而不暫停。預設當成沒掛卡；
+    要測這項讀取的測試標 ``real_gpu_attachments``，自己準備 PVE 替身，要模擬掛著
+    卡的測試在測試裡再換一次。
+
+    和上面幾個不同，用真資料庫（``db`` fixture）的測試也一樣換掉：它們有資料庫，
+    但一樣沒有 PVE。
+    """
+    if request.node.get_closest_marker("real_gpu_attachments"):
+        return
+    from app.services.proxmox import gpu_assignment_service
+
+    monkeypatch.setattr(
+        gpu_assignment_service, "attached_mapping_ids", lambda _vmid: []
     )
 
 

@@ -11,6 +11,16 @@ function oneDecimal(value) {
   return Number(Number(value).toFixed(1));
 }
 
+/* 判為不足的那一列：可用量無條件捨去、需要量無條件進位。四捨五入會把「需要 4、可用 3.96」
+   顯示成「4 / 4」，兩邊一樣卻標不足。沒有不足的列照常四捨五入（不會反過來顯示成需要比可用多） */
+function oneDecimalDown(value) {
+  return Math.floor(Number(value) * 10) / 10;
+}
+
+function oneDecimalUp(value) {
+  return Math.ceil(Number(value) * 10) / 10;
+}
+
 /** MB → GB 文字（後端容量合計的 memory_mb） */
 export function mbToGb(mb) {
   return oneDecimal(Number(mb ?? 0) / 1024);
@@ -31,15 +41,18 @@ export function capacityNodeRows(placementPlan) {
     .map(([node, plan]) => {
       const availableCpu = plan.available_cpu_cores ?? null;
       const availableMemory = plan.available_memory_bytes ?? null;
+      const memoryBytes = plan.memory_bytes ?? 0;
+      const shortCpu = availableCpu != null && availableCpu < (plan.cpu_cores ?? 0);
+      const shortMemory = availableMemory != null && availableMemory < memoryBytes;
       return {
         node,
         machines: plan.machines ?? 0,
         cpuNeed: plan.cpu_cores ?? 0,
-        cpuAvailable: availableCpu == null ? "—" : oneDecimal(availableCpu),
-        memoryNeed: bytesToGb(plan.memory_bytes ?? 0),
-        memoryAvailable: bytesToGb(availableMemory),
-        shortCpu: availableCpu != null && availableCpu < (plan.cpu_cores ?? 0),
-        shortMemory: availableMemory != null && availableMemory < (plan.memory_bytes ?? 0),
+        cpuAvailable: availableCpu == null ? "—" : (shortCpu ? oneDecimalDown : oneDecimal)(availableCpu),
+        memoryNeed: shortMemory ? oneDecimalUp(memoryBytes / GIB) : bytesToGb(memoryBytes),
+        memoryAvailable: shortMemory ? oneDecimalDown(availableMemory / GIB) : bytesToGb(availableMemory),
+        shortCpu,
+        shortMemory,
       };
     });
 }

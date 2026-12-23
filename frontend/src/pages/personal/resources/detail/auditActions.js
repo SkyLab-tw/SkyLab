@@ -12,7 +12,7 @@ const RECYCLE_BIN_BADGES = {
 
 /** 依動作類型決定 badge 色系（僅使用四種語意色） */
 export function actionBadgeClass(action) {
-  if (RECYCLE_BIN_BADGES[action]) return RECYCLE_BIN_BADGES[action];
+  if (Object.hasOwn(RECYCLE_BIN_BADGES, action)) return RECYCLE_BIN_BADGES[action];
   if (action.includes("create")) return "badge_success";
   if (action.includes("delete")) return "badge_danger";
   return "badge_info";

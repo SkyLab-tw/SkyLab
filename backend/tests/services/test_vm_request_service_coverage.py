@@ -22,6 +22,7 @@ from app.models import (
 )
 from app.schemas import VMRequestCreate, VMRequestReview
 from app.services.vm import vm_request_service as svc
+from app.services.vm.pending_capacity import CapacityError
 
 ADMIN = SimpleNamespace(id=uuid.uuid4(), role=UserRole.admin, email="admin@example.com")
 TEACHER = SimpleNamespace(
@@ -175,6 +176,27 @@ def test_approve_rebuild_rejects_provisioned_request_without_node(
     )
     with pytest.raises(BadRequestError):
         svc._approve_and_place(session=db, db_request=current, reviewer_id=ADMIN.id)
+
+
+def test_approve_rebuild_preserves_structured_capacity_error(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current = _vm_request(db)
+    error = CapacityError("reserved storage pool is full")
+
+    def fail_rebuild(**_kwargs: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(
+        svc.vm_request_placement_service,
+        "rebuild_reserved_assignments",
+        fail_rebuild,
+    )
+
+    with pytest.raises(CapacityError) as exc_info:
+        svc._approve_and_place(session=db, db_request=current, reviewer_id=ADMIN.id)
+
+    assert exc_info.value is error
 
 
 def test_approve_rebuild_requires_selection(
@@ -357,31 +379,56 @@ def test_create_vm_requires_username_unless_windows(
         _create(_create_in(username=None, mode="quick_template"))
 
 
-def test_create_vgpu_profile_checks(
-    monkeypatch: pytest.MonkeyPatch, create_env: None
-) -> None:
+def test_create_vgpu_profile_checks(monkeypatch: pytest.MonkeyPatch) -> None:
     from app.services.proxmox import gpu_service
 
-    def unavailable(_mapping: str) -> Any:
+    request = SimpleNamespace(
+        vmid=None, gpu_mapping_id="gpu-a", gpu_mdev_profile="nv-1"
+    )
+
+    def unavailable(_mapping: str, node: str | None = None) -> Any:
         raise RuntimeError("pve down")
 
     monkeypatch.setattr(gpu_service, "get_gpu_mapping", unavailable)
-    # 查不到 GPU 時不擋，繼續到模式驗證（quick_template 已停用）
-    with pytest.raises(BadRequestError):
-        _create(
-            _create_in(
-                gpu_mapping_id="gpu-a", gpu_mdev_profile="nv-1", mode="quick_template"
-            )
-        )
+    with pytest.raises(RuntimeError, match="pve down"):
+        svc._validate_gpu_profile_for_request(request, "pve-a")
 
     monkeypatch.setattr(
         gpu_service,
         "get_gpu_mapping",
-        lambda _m: SimpleNamespace(profiles=[SimpleNamespace(mdev_type="nv-2")]),
+        lambda _m, node=None: SimpleNamespace(
+            profiles=[SimpleNamespace(mdev_type="nv-2")]
+        ),
     )
     with pytest.raises(BadRequestError) as exc_info:
-        _create(_create_in(gpu_mapping_id="gpu-a", gpu_mdev_profile="nv-1"))
+        svc._validate_gpu_profile_for_request(request, "pve-a")
     assert "nv-1" in str(exc_info.value.message)
+
+
+def test_gpu_profile_validation_uses_selected_node(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.proxmox import gpu_service
+
+    request = SimpleNamespace(
+        vmid=None, gpu_mapping_id="gpu-a", gpu_mdev_profile="nv-2"
+    )
+    mapping_calls: list[str | None] = []
+
+    def get_gpu_mapping(mapping_id: str, *, node: str | None = None):
+        assert mapping_id == "gpu-a"
+        mapping_calls.append(node)
+        if node is None:
+            raise AssertionError("node-blind vGPU validation")
+        return SimpleNamespace(
+            profiles=[SimpleNamespace(mdev_type="nv-2")]
+        )
+
+    monkeypatch.setattr(gpu_service, "get_gpu_mapping", get_gpu_mapping)
+
+    svc._validate_gpu_profile_for_request(request, "pve-b")
+
+    assert mapping_calls == ["pve-b"]
 
 
 def test_create_immediate_window_checks(

@@ -13,6 +13,7 @@ import html as html_lib
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from typing import Any, Literal
 
 from sqlmodel import Session, select
@@ -37,7 +38,8 @@ from app.repositories import governance as governance_repo
 from app.repositories import mining as mining_repo
 from app.repositories import resource as resource_repo
 from app.services.governance.snapshot_cleanup_policy import MINING_SNAPSHOT_PREFIX
-from app.services.proxmox import proxmox_service
+from app.services.proxmox import gpu_assignment_service, proxmox_service
+from app.services.resource import operation_lease_service
 from app.services.security.mining_policy import (
     MiningAction,
     cpu_stats,
@@ -221,17 +223,25 @@ def _snapshot_evidence(incident: MiningIncident, *, now: datetime) -> str | None
     """存證快照 — best-effort：逾時/失敗回 None，絕不拋出。"""
     snapname = f"{MINING_SNAPSHOT_PREFIX}{now:%Y%m%d%H%M}"
     try:
-        proxmox_service.create_snapshot(
-            incident.node,
-            incident.vmid,
-            _resource_type(incident.resource_type),
-            wait_timeout_seconds=SNAPSHOT_WAIT_TIMEOUT_SECONDS,
-            snapname=snapname,
-            description=(
-                f"Mining evidence (auto) — avg CPU {incident.avg_cpu:.1f}% "
-                f"over {incident.window_hours}h"
-            ),
-        )
+        with Session(engine) as session:
+            with operation_lease_service.lease(
+                session,
+                incident.vmid,
+                "mining_evidence",
+                ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+            ):
+                operation_lease_service.ensure_current_owner(session, incident.vmid)
+                proxmox_service.create_snapshot(
+                    incident.node,
+                    incident.vmid,
+                    _resource_type(incident.resource_type),
+                    wait_timeout_seconds=SNAPSHOT_WAIT_TIMEOUT_SECONDS,
+                    snapname=snapname,
+                    description=(
+                        f"Mining evidence (auto) — avg CPU {incident.avg_cpu:.1f}% "
+                        f"over {incident.window_hours}h"
+                    ),
+                )
         return snapname
     except Exception:
         logger.warning(
@@ -242,21 +252,53 @@ def _snapshot_evidence(incident: MiningIncident, *, now: datetime) -> str | None
         return None
 
 
-def _request_gpu_mapping_id(resource: Resource) -> str | None:
-    """這台機器掛的 GPU mapping（由開通它的申請單記錄）；查不到回 None。"""
-    request = getattr(resource, "request", None)
-    if request is None:
+# 不自動暫停的原因（``_suspend_protected`` 的回傳值；None＝不受保護）：課程機、
+# 掛著顯卡、讀不到顯卡狀態
+SuspendProtection = Literal["class", "gpu", "gpu_unreadable"]
+
+# 讀不到顯卡狀態而沒有自動暫停時，警告與通知信都附上這句：管理員才看得出這台可能
+# 其實沒有顯卡，該人工確認後再決定要不要暫停（課程機、顯卡機的文字不變）
+GPU_UNREADABLE_NOTE = "讀不到顯卡狀態，未自動暫停，請人工確認"
+
+
+def _suspend_protected(
+    resource: Resource, *, resource_type: str
+) -> SuspendProtection | None:
+    """這台為什麼只告警不暫停（規則見 ``mining_policy.is_suspend_protected``）；
+    不受保護回 None。
+
+    課程機光看資料列就知道，不讀 PVE；LXC 不會掛顯卡，也不讀。其他機器有沒有顯卡
+    看 PVE 上實際掛的（顯卡可以事後加、換、拔，開通它的申請單不準）。讀不到時不能
+    確定有沒有顯卡：記 ERROR、這一次不自動暫停（``gpu_unreadable``），存證與通知
+    照做，交給管理員判斷；絕不當成沒掛卡而暫停。
+    """
+    allocation_scope = getattr(resource, "allocation_scope", None)
+    teaching_class_id = getattr(resource, "teaching_class_id", None)
+    if is_suspend_protected(
+        allocation_scope=allocation_scope,
+        teaching_class_id=teaching_class_id,
+        gpu_mapping_id=None,
+    ):
+        return "class"
+    if resource_type == "lxc":
         return None
-    mapping_id = getattr(request, "gpu_mapping_id", None)
-    return str(mapping_id) if mapping_id else None
-
-
-def _suspend_protected(resource: Resource) -> bool:
-    return is_suspend_protected(
-        allocation_scope=getattr(resource, "allocation_scope", None),
-        teaching_class_id=getattr(resource, "teaching_class_id", None),
-        gpu_mapping_id=_request_gpu_mapping_id(resource),
-    )
+    try:
+        attached = gpu_assignment_service.attached_mapping_ids(resource.vmid)
+    except Exception:
+        logger.error(
+            "Could not read the GPUs attached to vmid=%s; not auto-suspending it "
+            "on mining suspicion (evidence and notifications still go out)",
+            resource.vmid,
+            exc_info=True,
+        )
+        return "gpu_unreadable"
+    if is_suspend_protected(
+        allocation_scope=allocation_scope,
+        teaching_class_id=teaching_class_id,
+        gpu_mapping_id=next(iter(attached), None),
+    ):
+        return "gpu"
+    return None
 
 
 def _delete_evidence_snapshot(
@@ -271,12 +313,19 @@ def _delete_evidence_snapshot(
     if not snapname:
         return None
     try:
-        proxmox_service.delete_snapshot(
-            incident.node,
+        with operation_lease_service.lease(
+            session,
             incident.vmid,
-            _resource_type(incident.resource_type),
-            snapname,
-        )
+            "mining_evidence_delete",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            operation_lease_service.ensure_current_owner(session, incident.vmid)
+            proxmox_service.delete_snapshot(
+                incident.node,
+                incident.vmid,
+                _resource_type(incident.resource_type),
+                snapname,
+            )
     except Exception as exc:
         logger.warning(
             "Failed to delete mining evidence snapshot '%s' for vmid=%s: %s",
@@ -305,10 +354,20 @@ def _append_review_note(note: str | None, extra: str) -> str:
 
 
 def _create_alert_event(
-    session: Session, incident: MiningIncident, config: Any
+    session: Session,
+    incident: MiningIncident,
+    config: Any,
+    *,
+    protection: SuspendProtection | None = None,
 ) -> None:
     from app.services.monitoring.alert_service import connection_id_for_node
 
+    message = (
+        f"疑似挖礦：VMID {incident.vmid} 過去 {incident.window_hours} 小時"
+        f"平均 CPU {incident.avg_cpu:.1f}%，已觸發自動處置"
+    )
+    if protection == "gpu_unreadable":
+        message += f"；{GPU_UNREADABLE_NOTE}"
     event = AlertEvent(
         scope=AlertScope.vm,
         # 與資源告警同一套鍵：VM 所在節點的連線，多叢集下同號 VM 才不會混在一起
@@ -317,10 +376,7 @@ def _create_alert_event(
         metric=AlertMetric.cpu,
         value=incident.avg_cpu,
         threshold=config.mining_cpu_threshold_percent,
-        message=(
-            f"疑似挖礦：VMID {incident.vmid} 過去 {incident.window_hours} 小時"
-            f"平均 CPU {incident.avg_cpu:.1f}%，已觸發自動處置"
-        ),
+        message=message,
         created_at=incident.detected_at,
     )
     session.add(event)
@@ -344,7 +400,11 @@ def _teacher_emails(session: Session, user_id: uuid.UUID) -> list[str]:
 
 
 def _notify_incident(
-    session: Session, incident: MiningIncident, resource: Resource
+    session: Session,
+    incident: MiningIncident,
+    resource: Resource,
+    *,
+    protection: SuspendProtection | None = None,
 ) -> None:
     from app.services.monitoring.alert_service import list_active_admin_emails
 
@@ -364,7 +424,12 @@ def _notify_incident(
         f"{incident.avg_cpu:.1f}%，疑似挖礦行為。</p>"
         f"<p>已執行：存證快照（{snapshot_label}）、"
         f"{'暫停 VM' if incident.status is MiningIncidentStatus.suspended else '（未暫停）'}。</p>"
-        "<p>請管理員至「資源監控 → 挖礦事件」確認後決定停權或解除。</p>"
+        + (
+            f"<p>{GPU_UNREADABLE_NOTE}。</p>"
+            if protection == "gpu_unreadable"
+            else ""
+        )
+        + "<p>請管理員至「資源監控 → 挖礦事件」確認後決定停權或解除。</p>"
     )
     for email in recipients:
         try:
@@ -376,6 +441,25 @@ def _notify_incident(
             )
 
 
+def _leased_mining_response(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        session = kwargs.get("session", args[0] if args else None)
+        incident = kwargs.get("incident", args[1] if len(args) > 1 else None)
+        if session is None or incident is None:
+            raise ValueError("mining response requires session and incident")
+        with operation_lease_service.lease(
+            session,
+            incident.vmid,
+            "mining_response",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            return func(*args, **kwargs)
+
+    return wrapped
+
+
+@_leased_mining_response
 def respond_to_incident(
     session: Session,
     incident: MiningIncident,
@@ -387,20 +471,32 @@ def respond_to_incident(
     """自動段處置：存證 → 暫停 → 警告 → 通知。
 
     ``mining_auto_suspend=False`` 時跳過存證與暫停（事件停留 detected，
-    仍發警告與通知，處置全人工）。課程機與 GPU 機視同 auto_suspend 關閉
-    ——但仍拍存證快照，見 ``mining_policy.is_suspend_protected``。
+    仍發警告與通知，處置全人工）。課程機與 GPU 機（以及讀不到顯卡狀態的機器）
+    視同 auto_suspend 關閉——但仍拍存證快照，見 ``_suspend_protected``；讀不到
+    顯卡狀態時警告與通知信會寫出來。
     """
+    protection: SuspendProtection | None = None
     if config.mining_auto_suspend:
+        # 先判斷保護再拍存證：判斷要讀 PVE，不依賴快照，放在任何副作用之前
+        protection = _suspend_protected(
+            resource, resource_type=_resource_type(incident.resource_type)
+        )
         incident.snapshot_name = _snapshot_evidence(incident, now=now)
-        if _suspend_protected(resource):
+        if protection is not None:
             logger.warning(
-                "Mining suspected on protected resource vmid=%s "
-                "(class/GPU machine): evidence snapshot taken, not suspended",
+                "Mining suspected on protected resource vmid=%s (%s): "
+                "evidence snapshot taken, not suspended",
                 incident.vmid,
+                protection,
             )
         else:
             try:
                 action = "suspend" if incident.resource_type == "qemu" else "stop"
+                # Evidence is best-effort.  A timed-out snapshot must not
+                # prevent the emergency stop; owner and expiry checks still run.
+                operation_lease_service.ensure_current_owner(
+                    session, incident.vmid, allow_unresolved=True
+                )
                 proxmox_service.control(
                     incident.node,
                     incident.vmid,
@@ -423,8 +519,8 @@ def respond_to_incident(
                     incident.vmid,
                 )
     session.add(incident)
-    _create_alert_event(session, incident, config)
-    _notify_incident(session, incident, resource)
+    _create_alert_event(session, incident, config, protection=protection)
+    _notify_incident(session, incident, resource, protection=protection)
 
 
 # ── 人工段（管理員審核）──────────────────────────────────────────────────
@@ -469,6 +565,25 @@ def ban_incident(
     return incident
 
 
+def _leased_mining_dismiss(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        session = kwargs["session"]
+        incident = _get_open_incident_for_review(
+            session, kwargs["incident_id"]
+        )
+        with operation_lease_service.lease(
+            session,
+            incident.vmid,
+            "mining_dismiss",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            return func(*args, **kwargs)
+
+    return wrapped
+
+
+@_leased_mining_dismiss
 def dismiss_incident(
     *,
     session: Session,
@@ -495,6 +610,7 @@ def dismiss_incident(
     elif incident.status is MiningIncidentStatus.suspended:
         try:
             action = "resume" if incident.resource_type == "qemu" else "start"
+            operation_lease_service.ensure_current_owner(session, incident.vmid)
             proxmox_service.control(
                 incident.node,
                 incident.vmid,

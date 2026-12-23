@@ -1,4 +1,4 @@
-﻿import base64
+import base64
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any

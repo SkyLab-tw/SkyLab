@@ -8,8 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.domain.placement import advisor as placement_advisor
 from app.domain.placement.models import PlacementTuning
-from app.domain.placement.schemas import NodeCapacity, PlacementRequest
+from app.domain.placement.schemas import NodeCapacity, NodeSnapshot, PlacementRequest
 from app.exceptions import NotFoundError
 from app.services.vm import placement_support
 
@@ -58,14 +59,55 @@ def _isolate_module_caches(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_gpu_used_slots_fail_open(monkeypatch) -> None:
+def test_allowed_gpu_nodes_stay_in_template_connection(monkeypatch) -> None:
+    request = PlacementRequest(
+        resource_type="vm", template_vmid=100, gpu_mapping_id="gpu0"
+    )
+    monkeypatch.setattr(
+        placement_support,
+        "allowed_template_nodes_for_request",
+        lambda _request: {"a1", "a2"},
+    )
+    monkeypatch.setattr(
+        placement_support.gpu_service,
+        "get_gpu_node_counts",
+        lambda mapping_id=None: {"a1": 1, "a2": 1, "b1": 5},
+    )
+
+    assert placement_support.allowed_gpu_nodes_for_request(request) == {"a1", "a2"}
+
+
+def test_gpu_used_slots_propagates_failure(monkeypatch) -> None:
     def _boom():
         raise RuntimeError("pve down")
 
     monkeypatch.setattr(
-        placement_support.gpu_service, "get_gpu_used_slots_by_node", _boom
+        placement_support.gpu_assignment_service, "get_gpu_free_slots_by_node", _boom
     )
-    assert placement_support.gpu_used_slots() == {}
+    monkeypatch.setattr(placement_support.gpu_service, "get_gpu_node_counts", lambda: {})
+    with pytest.raises(RuntimeError, match="pve down"):
+        placement_support.gpu_used_slots()
+
+
+def test_gpu_used_slots_uses_profile_free_capacity(monkeypatch) -> None:
+    monkeypatch.setattr(
+        placement_support.gpu_service, "get_gpu_node_counts", lambda: {"pve-a": 32}
+    )
+    monkeypatch.setattr(
+        placement_support.gpu_assignment_service,
+        "get_gpu_free_slots_by_node",
+        lambda: {"pve-a": 17},
+    )
+
+    used = placement_support.gpu_used_slots()
+
+    assert used == {"pve-a": 15}
+    (capacity,) = placement_advisor.build_node_capacities(
+        nodes=[NodeSnapshot(node="pve-a", status="online", gpu_count=32)],
+        resources=[],
+        gpu_used=used,
+    )
+    assert capacity.allocatable_gpu_slots == 17
 
 
 def _patch_cluster_sources(monkeypatch, calls: list[str]) -> None:

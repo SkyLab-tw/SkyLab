@@ -109,7 +109,11 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         SimpleNamespace(log_action=lambda **kw: session.events.append(("audit", None))),
     )
 
-    from app.services.network import ip_management_service, reverse_proxy_service
+    from app.services.network import (
+        ip_management_service,
+        nat_service,
+        reverse_proxy_service,
+    )
 
     monkeypatch.setattr(
         reverse_proxy_service,
@@ -118,6 +122,16 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     )
     monkeypatch.setattr(
         ip_management_service, "release_ip", lambda session, vmid: None
+    )
+    # 刪除收尾還會清 NAT 規則與作廢開著的規格調整申請（兩者都要 session.exec，
+    # 這個測試只驗標記順序，替身回傳「沒有」即可；作廢失敗會往外拋，不可留真的）。
+    monkeypatch.setattr(
+        nat_service, "remove_nat_rules_for_vmid", lambda session, vmid: None
+    )
+    monkeypatch.setattr(
+        resource_service.spec_request_repo,
+        "cancel_open_spec_change_requests_for_vmid",
+        lambda **kw: 0,
     )
     return {"session": session, "request": request}
 

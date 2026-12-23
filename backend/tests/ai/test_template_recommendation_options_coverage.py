@@ -300,24 +300,34 @@ def test_resolve_recommend_gpu_options_branches(
         )
         == []
     )
+    # 快取存的是 GPUSummary 的 model_dump；清單會先轉成 GPUSummary 再扣預留
+    base = GPUSummary(mapping_id="base").model_dump(mode="json")
     monkeypatch.setattr(
         options_service,
         "get_base_gpu_options_cached",
-        lambda: [{"mapping_id": "base"}],
+        lambda: [dict(base)],
+    )
+    # 顯卡調整預留的扣除另有測試（test_gpu_change_reservations），這裡原樣回傳
+    monkeypatch.setattr(
+        options_service,
+        "gpu_assignment_service",
+        SimpleNamespace(
+            apply_change_reservations=lambda _session, options, **_kwargs: options
+        ),
     )
     assert options_service.resolve_recommend_gpu_options(
         _request(), session, requires_gpu=True
-    ) == [{"mapping_id": "base"}]
+    ) == [base]
     sel = RecommendationFormContext(selected_gpu_mapping_id="base")
     assert options_service.resolve_recommend_gpu_options(
         _request(form_context=sel), session, requires_gpu=False
-    ) == [{"mapping_id": "base"}]
+    ) == [base]
 
     # 前端帶來的清單不採用：可能過期，也沒扣掉預約
     ctx = RecommendationFormContext(gpu_options=[GPUOptionContext(mapping_id="c")])
     assert options_service.resolve_recommend_gpu_options(
         _request(form_context=ctx), session, requires_gpu=True
-    ) == [{"mapping_id": "base"}]
+    ) == [base]
 
 
 def test_resolve_recommend_gpu_options_treats_pve_failure_as_no_gpu(

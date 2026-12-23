@@ -1,4 +1,4 @@
-﻿"""Tests for pure helpers in app.services.network.firewall_service.
+"""Tests for pure helpers in app.services.network.firewall_service.
 
 Focus on the parsers/builders that are deterministic and free of any
 Proxmox API or DB calls. Testing these guards against regressions in
@@ -115,6 +115,23 @@ def test_parse_environment_network_comments_for_topology_only() -> None:
     assert fw._parse_connection_comment(
         "SkyLab:practice-net:704664cd:101>102:icmp"
     ) is None
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        # These scopes were accepted by the original parser and remain valid
+        # legacy forms even though the current producer writes UUID prefixes.
+        "SkyLab:class-net:abc:100>101:tcp/22",
+        "SkyLab:class-net:c1:100>200:tcp/8080",
+        "SkyLab:practice-net:legacy-scope:101>102:icmp",
+        "SkyLab:class-net:704664cd:101>102:icmp",
+    ],
+)
+def test_legacy_environment_scopes_remain_recognized_managed(comment: str) -> None:
+    assert fw.is_recognized_managed_comment(comment)
+    assert fw._parse_topology_comment(comment) is not None
+    assert fw._parse_connection_comment(comment) is None
 
 
 def test_edges_from_rules_includes_and_dedupes_environment_connection() -> None:

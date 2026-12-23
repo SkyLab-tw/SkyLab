@@ -672,3 +672,83 @@ async def test_relay_attempts_generation_deadline_after_retry(
     assert observation.error_message == "generation_timeout"
     assert observation.attempts == 1
     assert queue.active == 0
+
+
+def _deep_nested_json() -> str:
+    depth = 10_000
+    return "[" * depth + "0" + "]" * depth
+
+
+def test_update_stream_usage_ignores_deeply_nested_json() -> None:
+    usage: dict[str, Any] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "usage_reported": False,
+        "response_model": None,
+        "first_token_ms": None,
+    }
+
+    relay.update_stream_usage(f"data: {_deep_nested_json()}", usage)
+
+    assert usage["usage_reported"] is False
+    assert usage["input_tokens"] == 0
+    assert usage["output_tokens"] == 0
+
+
+async def _run_non_stream_content(
+    monkeypatch: pytest.MonkeyPatch, content: bytes
+) -> tuple[Response, relay.RelayObservation, relay.AdmissionQueue]:
+    async def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, content=content, headers={"content-type": "application/json"}
+        )
+
+    async def catalogue() -> set[str]:
+        return {"A"}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
+        monkeypatch.setattr(relay, "public_models", catalogue)
+        queue = _queue(capacity=lambda _model: None, seats=lambda _model: None)
+        observation = _observation(stream=False)
+        response = await relay._relay_attempts(
+            endpoint="chat/completions",
+            request=_request(),
+            payload={"model": "A"},
+            observation=observation,
+            queue=queue,
+            ticket=queue.ticket(),
+        )
+    return response, observation, queue
+
+
+async def test_non_stream_usage_ignores_deeply_nested_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    content = _deep_nested_json().encode()
+    response, observation, queue = await _run_non_stream_content(monkeypatch, content)
+
+    assert response.status_code == 200
+    assert response.body == content
+    assert observation.usage["usage_reported"] is False
+    assert observation.usage["input_tokens"] == 0
+    assert observation.usage["output_tokens"] == 0
+    assert queue.active == 0
+
+
+async def test_non_stream_usage_handles_recursion_from_usage_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def recursive_usage_details(_payload: Any) -> Any:
+        raise RecursionError
+
+    monkeypatch.setattr(relay, "usage_details", recursive_usage_details)
+    response, observation, queue = await _run_non_stream_content(
+        monkeypatch, b'{"usage":{}}'
+    )
+
+    assert response.status_code == 200
+    assert observation.usage["usage_reported"] is False
+    assert observation.usage["input_tokens"] == 0
+    assert observation.usage["output_tokens"] == 0
+    assert queue.active == 0

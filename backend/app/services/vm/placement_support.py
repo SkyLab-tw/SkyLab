@@ -44,7 +44,7 @@ from app.infrastructure.proxmox import (
 from app.models import VMRequest
 from app.repositories import proxmox_node as proxmox_node_repo
 from app.repositories import proxmox_storage as proxmox_storage_repo
-from app.services.proxmox import gpu_service, proxmox_service
+from app.services.proxmox import gpu_assignment_service, gpu_service, proxmox_service
 from app.utils.timeutil import (
     normalize_datetime,  # noqa: F401  placement_service 經由本模組取用
 )
@@ -66,11 +66,14 @@ _cluster_cache_lock = threading.Lock()
 
 
 def gpu_used_slots() -> dict[str, int]:
-    """各節點已被 VM 佔用的 GPU 插槽數；查詢失敗回空 dict（fail-open）。"""
-    try:
-        return gpu_service.get_gpu_used_slots_by_node()
-    except Exception:
-        return {}
+    """各節點已被 VM 佔用的 GPU 插槽數；查詢失敗時例外往上拋，不可當成沒有用量。"""
+    total = gpu_service.get_gpu_node_counts()
+    free = gpu_assignment_service.get_gpu_free_slots_by_node()
+    nodes = set(total) | set(free)
+    return {
+        node: max(0, total.get(node, 0) - free.get(node, 0))
+        for node in nodes
+    }
 
 
 def load_cluster_state() -> tuple[list[NodeSnapshot], list[ResourceSnapshot]]:
@@ -213,6 +216,13 @@ def _set_cached_cluster_state(
             nodes=nodes,
             resources=resources,
         )
+
+
+def invalidate_cluster_cache() -> None:
+    """丟掉 PVE 節點與 guest 的快照快取；機器換節點之後呼叫，下一次 placement 重新讀。"""
+    global _cluster_cache
+    with _cluster_cache_lock:
+        _cluster_cache = None
 
 
 def utc_now() -> datetime:
@@ -490,10 +500,13 @@ def allowed_gpu_nodes_for_request(request: PlacementRequest) -> set[str] | None:
     mapping_id = str(request.gpu_mapping_id or "").strip()
     if not mapping_id:
         return None
+    # mapping ID 可能在多個叢集重複；只保留範本所在連線的節點，
+    # 不以範本節點本身取代後續實際選點的 profile 檢查。
+    allowed_nodes = allowed_template_nodes_for_request(request)
     return {
         node
         for node, count in gpu_service.get_gpu_node_counts(mapping_id=mapping_id).items()
-        if count > 0
+        if count > 0 and (allowed_nodes is None or node in allowed_nodes)
     }
 
 

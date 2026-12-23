@@ -6,21 +6,28 @@
  * 機器登入密碼（申請表單、範本克隆、重設機器密碼）是另一套，不套這裡。
  */
 
+import { PYTHON_WHITESPACE_CLASS, codePointLength } from "./passwordChars";
+
 export const PASSWORD_MIN_LENGTH = 8;
 export const PASSWORD_MAX_LENGTH = 128;
+
+/* 空白照後端的 str.isspace() 算（不是 JS 的 \s），見 passwordChars */
+const SYMBOL = new RegExp(`[^A-Za-z0-9${PYTHON_WHITESPACE_CLASS}]`, "u");
 
 /* 順序即檢查清單的顯示順序；key 對應 common 語系的 PasswordRules.<key> */
 export const PASSWORD_RULES = [
   {
     key: "length",
-    test: (password) =>
-      password.length >= PASSWORD_MIN_LENGTH && password.length <= PASSWORD_MAX_LENGTH,
+    test: (password) => {
+      const length = codePointLength(password);
+      return length >= PASSWORD_MIN_LENGTH && length <= PASSWORD_MAX_LENGTH;
+    },
   },
   { key: "uppercase", test: (password) => /[A-Z]/.test(password) },
   { key: "lowercase", test: (password) => /[a-z]/.test(password) },
   { key: "digit", test: (password) => /[0-9]/.test(password) },
   /* 英數與空白以外的字元都算特殊符號（含全形標點與非英文字母） */
-  { key: "symbol", test: (password) => /[^A-Za-z0-9\s]/.test(password) },
+  { key: "symbol", test: (password) => SYMBOL.test(password) },
 ];
 
 /** 未滿足的規則 key（順序固定）；空陣列代表通過。 */

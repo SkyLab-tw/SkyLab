@@ -147,7 +147,7 @@ async def test_clone_request_resolves_gpu_nodes_off_the_event_loop(
         clone_service.quota_service, "check_quota", lambda session, user_id, **d: None
     )
 
-    def fake_gpu_nodes(mapping_id: str) -> set[str]:
+    def fake_gpu_nodes(mapping_id: str, node: str | None = None) -> set[str]:
         threads["gpu_nodes"] = threading.get_ident()
         return {"pve1"}
 

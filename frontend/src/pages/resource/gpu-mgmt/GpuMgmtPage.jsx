@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
 import styles from "./GpuMgmtPage.module.scss";
@@ -10,6 +11,7 @@ import useTableFit from "../../../hooks/useTableFit";
 import SharedEmptyState from "../../../components/EmptyState/EmptyState";
 import { GpuService } from "../../../services/gpu";
 import { useGpuCacheUpdater, useGpuMappingsQuery } from "../../../queries/gpu";
+import { invalidateAllResourceGpuCaches } from "../../../queries/resourceDetail";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { useToast } from "../../../hooks/useToast";
 import { useQueryView } from "../../../hooks/useQueryLoadState";
@@ -31,6 +33,18 @@ function useColumns() {
 
 /* 超過此數量的 PCI 位址改以「範圍摘要 + 展開列」顯示，避免 SR-IOV 撐爆列高 */
 const PCI_COLLAPSE_THRESHOLD = 3;
+
+/* used_by 是一張一筆（一個 hostpci 一筆）：同一台 VM 在這個對應上掛了幾張就有幾筆同 vmid。
+   合併成一台一筆、記張數，標籤才不會重複（React key 也才不會撞）；順序照第一次出現 */
+function mergeVmUsage(usedBy) {
+  const byVmid = new Map();
+  for (const u of usedBy ?? []) {
+    const seen = byVmid.get(u.vmid);
+    if (seen) seen.count += 1;
+    else byVmid.set(u.vmid, { vmid: u.vmid, name: u.vm_name, status: u.status, count: 1 });
+  }
+  return [...byVmid.values()];
+}
 
 /* 將 backend GPUMappingDetail 攤平為前端列 */
 function flattenMappings(mappings) {
@@ -61,11 +75,7 @@ function flattenMappings(mappings) {
       per_instance_vram_mb: m.per_instance_vram_mb,
       mdev_profile: m.mdev_profile,
       is_sriov: m.is_sriov,
-      vms: (m.used_by ?? []).map((u) => ({
-        vmid: u.vmid,
-        name: u.vm_name,
-        status: u.status,
-      })),
+      vms: mergeVmUsage(m.used_by),
     };
   });
 }
@@ -177,6 +187,7 @@ function VmChips({ vms }) {
         <span key={vm.vmid} className={styles.vmChip} title={t("GpuMgmtPage.vmidTitle", { vmid: vm.vmid })}>
           <MIcon name="computer" size={14} />
           <span>{vm.name || t("GpuMgmtPage.vmFallbackName", { vmid: vm.vmid })}</span>
+          {vm.count > 1 && <span className={styles.vmChipCount}>{t("GpuMgmtPage.vmChipCount", { count: vm.count })}</span>}
           <span
             className={`${styles.dot} ${vm.status === "running" ? styles.dotRunning : styles.dotStopped}`}
           />
@@ -441,7 +452,7 @@ function GpuMappingRow({ row, item, inExpandedSet, deleting, onToggleExpanded, o
             unitLabel,
             onToggleExpanded: () => onToggleExpanded(item.id),
             deleting,
-            onDelete: () => onDelete(item.id),
+            onDelete: () => onDelete(item.id, item.mapEntries[0]?.node),
           }}
         />
       </tr>
@@ -479,6 +490,7 @@ export default function GpuMgmtPage() {
      首次載不到才提示，背景刷新失敗沿用上一份（與原本靜默刷新相同） */
   const mappingsQuery = useGpuMappingsQuery();
   const gpuCache = useGpuCacheUpdater();
+  const queryClient = useQueryClient();
   const mappingsData = mappingsQuery.data;
   const rows = useMemo(() => flattenMappings(mappingsData?.data ?? []), [mappingsData]);
   /* 只有第一次載入時顯示載入畫面；首載失敗後顯示空清單（與原本相同），輪詢重試時不閃回載入畫面。
@@ -505,7 +517,7 @@ export default function GpuMgmtPage() {
     });
   };
 
-  const handleDelete = async (id) => {
+  const handleDelete = async (id, node) => {
     if (deleting) return;
     const ok = await confirm({
       title: t("GpuMgmtPage.deleteMappingTitle"),
@@ -516,13 +528,20 @@ export default function GpuMgmtPage() {
     if (!ok) return;
     setDeleting(true);
     try {
-      await GpuService.deleteMapping(id);
+      if (node) {
+        await GpuService.deleteMapping(id, node);
+      } else {
+        // Empty/malformed mapping rows cannot be scoped safely; the backend
+        // rejects the unscoped request instead of guessing a cluster.
+        await GpuService.deleteMapping(id);
+      }
       toast.success(t("GpuMgmtPage.deletedToast"));
       /* 等清單重新載入完才解鎖，避免使用者對已刪掉的舊列再按一次（重抓失敗沿用舊清單、不提示） */
       await gpuCache.invalidate();
     } catch (e) {
       toast.error(e?.message ?? t("GpuMgmtPage.deleteFailed"));
     } finally {
+      await invalidateAllResourceGpuCaches(queryClient);
       setDeleting(false);
     }
   };

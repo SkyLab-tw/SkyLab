@@ -65,6 +65,10 @@ class ProxmoxError(AppError):
         super().__init__(message, 502)
 
 
+class PveTaskFailedError(ProxmoxError):
+    """A PVE task reached a stopped state with a non-OK exit status."""
+
+
 class UpstreamServiceError(AppError):
     def __init__(self, message: str = "Upstream service failed"):
         super().__init__(message, 502)

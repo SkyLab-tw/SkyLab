@@ -1,6 +1,27 @@
 """GPU resource mapping schemas."""
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
+
+from app.schemas.spec_change_request import MAX_GPUS_PER_MACHINE, GpuSelection
+
+MdevStatus = Literal["passthrough", "mdev", "unknown"]
+
+
+def mdev_status_of(value: object) -> MdevStatus:
+    """Return one fail-closed status for mixed API producer states."""
+    status = getattr(value, "mdev_status", None)
+    has_mdev = bool(getattr(value, "has_mdev", False))
+    has_profiles = bool(getattr(value, "profiles", None))
+    if status == "unknown":
+        return "unknown"
+    if status == "mdev":
+        return "mdev"
+    if status == "passthrough":
+        # A contradictory boolean/catalog must not make an unknown device usable.
+        return "unknown" if has_mdev or has_profiles else "passthrough"
+    return "mdev" if has_mdev or has_profiles else "passthrough"
 
 
 class GPUProfileOption(BaseModel):
@@ -42,7 +63,13 @@ class GPUMappingDetail(GPUMappingPublic):
     used_count: int = 0
     available_count: int = 0
     is_sriov: bool = Field(default=False, description="True if SR-IOV detected (multiple devices on same PCI bus)")
-    has_mdev: bool = Field(default=False, description="True if any device uses mediated devices")
+    has_mdev: bool = Field(default=False, description="True if any device uses mediated devices; unknown is not passthrough")
+    # None is kept only for compatibility with older API producers. New responses
+    # always set one of passthrough/mdev/unknown explicitly.
+    mdev_status: MdevStatus | None = Field(
+        default=None,
+        description="passthrough、mdev 或 unknown；unknown 不得指派或寫入",
+    )
     total_vram_mb: int = Field(default=0, description="Total usable VRAM in MB (vGPU: framebuffer × max-instances × 卡數)")
     used_vram_mb: int = Field(default=0, description="Allocated VRAM in MB (sum of assigned vGPU/passthrough)")
     used_vram_known: bool = Field(default=True, description="False 表示部分已掛載 profile 規格查不到，used_vram_mb 為低估")
@@ -96,9 +123,71 @@ class GPUSummary(BaseModel):
     available_count: int = 1
     is_sriov: bool = False
     has_mdev: bool = False
+    mdev_status: MdevStatus | None = Field(
+        default=None,
+        description="passthrough、mdev 或 unknown；unknown 不得指派或寫入",
+    )
     total_vram_mb: int = 0
     used_vram_mb: int = 0
     used_vram_known: bool = True
     per_instance_vram_mb: int = 0
     mdev_profile: str = ""
     profiles: list[GPUProfileOption] = Field(default_factory=list)
+
+
+# ===== 一台機器的顯卡（顯卡調整） =====
+
+
+class VmGpuPublic(BaseModel):
+    """機器目前掛的一張顯卡（hostpci<slot>）。"""
+
+    slot: int = Field(description="hostpci 編號 0..15")
+    mapping_id: str
+    mdev_profile: str | None = None
+    model: str = ""
+    profile_name: str = ""
+    vram_mb: int = 0
+
+
+class VmGpusPublic(BaseModel):
+    """機器目前掛的顯卡，以及能不能調整。"""
+
+    data: list[VmGpuPublic]
+    node: str
+    adjustable: bool
+    # not_registered：resources 沒有這台的資料列（只在 PVE 上），平台不能調整它的顯卡
+    locked_reason: (
+        Literal["lxc", "template", "fixed_spec", "not_registered"] | None
+    ) = None
+
+
+class VmGpuOption(GPUSummary):
+    """顯卡調整時可選的一張卡（以這台機器的角度）。"""
+
+    selectable: bool = True
+    blocked_reason: str | None = None
+    needs_move: bool = Field(default=False, description="要搬到 target_node 才放得下")
+    target_node: str | None = None
+    node_free: int = Field(
+        default=0, description="選定節點上這張卡的可用數（不可選時為 0）"
+    )
+
+
+class VmGpuOptionsPublic(BaseModel):
+    """顯卡調整的選項清單。"""
+
+    data: list[VmGpuOption]
+    current_node: str
+
+
+class VmGpusUpdate(BaseModel):
+    """管理員直接設定機器要掛的顯卡（空清單＝全部拔掉）。
+
+    ``expected`` 是管理員畫面上看到的「目前掛的顯卡」：和 PVE 現況不同就回
+    409；不帶（None）就不比對，空清單表示畫面上這台沒掛卡。
+    """
+
+    gpus: list[GpuSelection] = Field(max_length=MAX_GPUS_PER_MACHINE)
+    expected: list[GpuSelection] | None = Field(
+        default=None, max_length=MAX_GPUS_PER_MACHINE
+    )

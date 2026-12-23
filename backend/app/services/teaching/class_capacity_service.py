@@ -941,7 +941,9 @@ def _evaluate_cluster_capacity(
             issues.append(t("class_capacity.node_offline", node=node_name))
             continue
         # 預覽頁逐節點列出「需要／可用」；存進預留快照前會拿掉
-        values["available_cpu_cores"] = round(float(capacity.allocatable_cpu_cores), 1)
+        # Keep the raw value: the preview UI rounds only for display and must
+        # still be able to distinguish 3.96 available from a demand of 4.
+        values["available_cpu_cores"] = float(capacity.allocatable_cpu_cores)
         values["available_memory_bytes"] = int(capacity.allocatable_memory_bytes)
         if capacity.allocatable_cpu_cores < values["cpu_cores"]:
             issues.append(
@@ -949,7 +951,7 @@ def _evaluate_cluster_capacity(
                     "class_capacity.cpu_insufficient",
                     node=node_name,
                     required=values["cpu_cores"],
-                    available=f"{capacity.allocatable_cpu_cores:.1f}",
+                    available=values["available_cpu_cores"],
                 )
             )
         if capacity.allocatable_memory_bytes < values["memory_bytes"]:
@@ -989,12 +991,14 @@ def _pending_load(
     - 已核准、還沒 clone 完、在 ``until`` 之前開始的申請單（快速練習、一般
       申請）。這些不在班級預留裡，不扣的話，排隊中的機器會被當成空位分出去。
     - 已核准、還沒套用的規格調整增量。
+    - 已核准、還沒套用的顯卡調整（顯卡名額、要搬移時的整台機器）。
     """
     now = datetime.now(UTC)
     return [
         *pending_capacity.class_reservation_machines(session, active_at=now),
         *pending_capacity.unbuilt_request_machines(session, now=now, until=until),
         *pending_capacity.approved_spec_change_machines(session),
+        *pending_capacity.approved_gpu_change_machines(session),
     ]
 
 

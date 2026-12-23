@@ -1,4 +1,4 @@
-﻿"""SkyLab 主 backend 的 AI 整合測試（範本推薦聊天、AI-PVE 聊天）。
+"""SkyLab 主 backend 的 AI 整合測試（範本推薦聊天、AI-PVE 聊天）。
 
 以一般帳號登入 backend 後呼叫 /ai/template-recommendation/chat 與
 /ai/pve-log/chat，確認 backend → LiteLLM → vLLM 整條路徑可用。帳號已綁定

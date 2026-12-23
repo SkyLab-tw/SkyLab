@@ -302,6 +302,12 @@
   color: var(--color-text-primary);
 }
 
+/* 同一台 VM 在這個對應上掛了幾張（×2）：接在名稱後面，次要文字色 */
+.vmChipCount {
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
 .dot {
   width: 6px;
   height: 6px;

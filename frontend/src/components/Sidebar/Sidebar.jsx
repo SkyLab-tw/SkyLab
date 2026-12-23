@@ -32,8 +32,6 @@ const navGroups = [
     items: [
       { key: "my-resources",  labelKey: "Sidebar.itemMyResources",    icon: "inventory_2" },
       { key: "my-requests",   labelKey: "Sidebar.itemMyRequests",    icon: "assignment" },
-      /* 每個人刪掉的東西（機器、範本、檔案…）都先進這裡，所以所有角色都有；管理員在裡面看得到全部 */
-      { key: "recycle-bin",   labelKey: "Sidebar.itemRecycleBin",    icon: "delete" },
       { key: "resource-mgmt", labelKey: "Sidebar.itemResourceMgmt",    icon: "storage", adminOnly: true },
       { key: "templates",     labelKey: "Sidebar.itemTemplates",    icon: "library_books", instructorOnly: true },
     ],
@@ -438,6 +436,19 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onClose }) {
 
         {/* 背景任務（全站入口，狀態由 DashboardLayout 的 JobsProvider 提供） */}
         <JobsButton collapsed={collapsed} />
+
+        {/* 資源回收桶：每個人刪掉的東西（機器、範本、檔案…）都先進這裡，所以所有角色都有。
+            它收的不只是「資源」分類底下的東西，跟背景任務一樣是每一頁都用得到的入口，固定在側欄底部 */}
+        <button
+          type="button"
+          className={`${styles.navItem} ${active === "recycle-bin" ? styles.active : ""}`}
+          onClick={() => handleNav("recycle-bin")}
+          title={collapsed ? t("Sidebar.itemRecycleBin") : undefined}
+          aria-label={t("Sidebar.itemRecycleBin")}
+        >
+          <MIcon name="delete" size={20} />
+          {!collapsed && <span className={styles.navLabel}>{t("Sidebar.itemRecycleBin")}</span>}
+        </button>
 
         {/* 回報問題：開對話框，不換頁（使用者可以留在出問題的那一頁）；手機先收起側欄抽屜 */}
         <button

@@ -23,7 +23,32 @@ export const resourceDetailKeys = Object.freeze({
   bootOptions: (vmid) => ["resourceDetail", String(vmid), "bootOptions"],
   isoImages: (vmid) => ["resourceDetail", String(vmid), "isoImages"],
   specs: (vmid) => ["resourceDetail", String(vmid), "specs"],
+  gpus: (vmid) => ["resourceDetail", String(vmid), "gpus"],
+  /* 沒給 mode 時是這台所有模式的前綴（invalidate 用）；查詢本身一律帶具體的模式 */
+  gpuOptions: (vmid, mode) => (
+    mode == null
+      ? ["resourceDetail", String(vmid), "gpuOptions"]
+      : ["resourceDetail", String(vmid), "gpuOptions", mode]
+  ),
 });
+
+/** Invalidate the attached-card and option reads for one resource. */
+export function invalidateResourceGpuCaches(queryClient, vmid) {
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: resourceDetailKeys.gpus(vmid) }),
+    queryClient.invalidateQueries({ queryKey: resourceDetailKeys.gpuOptions(vmid) }),
+  ]);
+}
+
+/** Invalidate GPU reads for every resource after a global mapping change. */
+export function invalidateAllResourceGpuCaches(queryClient) {
+  return queryClient.invalidateQueries({
+    predicate: (query) => {
+      const key = query.queryKey;
+      return key[0] === "resourceDetail" && (key[2] === "gpus" || key[2] === "gpuOptions");
+    },
+  });
+}
 
 /** 即時用量的預設輪詢（監控分頁 5 秒；總覽分頁執行中才 10 秒） */
 export const CURRENT_STATS_INTERVAL = 5_000;
@@ -196,6 +221,32 @@ export function useSpecsQuery(vmid, { enabled } = {}) {
   });
 }
 
+/** 目前掛的顯卡與能不能調整；不輪詢、切回視窗也不重抓，只在調整後明確重抓 */
+export function useResourceGpusQuery(vmid, { enabled } = {}) {
+  return useQuery({
+    queryKey: resourceDetailKeys.gpus(vmid),
+    queryFn: () => ResourcesService.getGpus(vmid),
+    enabled: enabled ?? (vmid != null),
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+  });
+}
+
+/**
+ * 可選的顯卡（mode：replace＝換成這一張、add＝再加這一張；沒給時用後端的預設 replace）。
+ * 快取 key 一律帶具體的模式，不用沒有模式的前綴 key；不輪詢、切回視窗也不重抓
+ */
+export function useResourceGpuOptionsQuery(vmid, mode, { enabled } = {}) {
+  const resolvedMode = mode ?? "replace";
+  return useQuery({
+    queryKey: resourceDetailKeys.gpuOptions(vmid, resolvedMode),
+    queryFn: () => ResourcesService.getGpuOptions(vmid, { mode: resolvedMode }),
+    enabled: enabled ?? (vmid != null),
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+  });
+}
+
 export function useResourceDetailCacheUpdater() {
   const queryClient = useQueryClient();
   const invalidateKey = (key) => queryClient.invalidateQueries({ queryKey: key });
@@ -265,6 +316,10 @@ export function useResourceDetailCacheUpdater() {
     },
     invalidateSpecs(vmid) {
       return invalidateKey(resourceDetailKeys.specs(vmid));
+    },
+    /** Reset/restore/mapping changes can alter both the attached cards and options. */
+    invalidateGpus(vmid) {
+      return invalidateResourceGpuCaches(queryClient, vmid);
     },
   };
 }

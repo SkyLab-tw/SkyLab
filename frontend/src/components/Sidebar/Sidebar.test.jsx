@@ -192,14 +192,30 @@ test.each(["student", "teacher", "admin"])("%s 的側欄有回報問題入口，
   expect(confirmLeave).not.toHaveBeenCalled();
 });
 
-/* 每個人刪的東西都先進資源回收桶，所以每個角色都有入口 */
-test.each(["student", "teacher", "admin"])("%s 的側欄有資源回收桶入口", async (role) => {
+/* 每個人刪的東西都先進資源回收桶，所以每個角色都有入口；固定在側欄底部，不收在「資源」分類裡 */
+test.each(["student", "teacher", "admin"])("%s 的側欄底部有資源回收桶入口", async (role) => {
   auth.user = { ...auth.user, role };
   confirmLeave.mockResolvedValue(true);
   await renderAt("/my-resources");
   expect(buttons("itemRecycleBin")).toHaveLength(1);
-  await act(async () => buttons("itemRecycleBin")[0].click());
+  const entry = buttons("itemRecycleBin")[0];
+  /* 跟回報問題同一區，而且不在可捲動的導覽分類裡 */
+  expect(entry.parentElement).toBe(buttons("reportProblem")[0].parentElement);
+  expect(entry.closest("nav")).toBeNull();
+  await act(async () => entry.click());
   expect(host.querySelector("output").textContent).toBe("/recycle-bin");
+});
+
+test("在資源回收桶頁時入口標成目前頁", async () => {
+  await renderAt("/recycle-bin");
+  expect(buttons("itemRecycleBin")[0].className).toContain("active");
+});
+
+/* 管理員設定的核心側欄只換掉上半部的導覽，底部的入口照舊 */
+test("管理員在管理員設定頁也找得到資源回收桶", async () => {
+  auth.user = { ...auth.user, role: "admin" };
+  await renderAt("/governance");
+  expect(buttons("itemRecycleBin")).toHaveLength(1);
 });
 
 test("管理員設定的核心側欄也留著回報問題入口", async () => {

@@ -51,6 +51,8 @@ def _challenge(**claims: Any) -> str:
         _challenge(sub=str(uuid.uuid4()), type="access"),
         _challenge(sub="not-a-uuid"),
     ],
+    # token 內含到期時間，不給名稱的話測試名稱每次都不同
+    ids=["garbage", "access_token", "sub_not_a_uuid"],
 )
 def test_complete_login_rejects_bad_challenges(db: Session, token: str) -> None:
     with pytest.raises(AuthenticationError):

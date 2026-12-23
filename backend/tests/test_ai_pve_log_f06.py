@@ -181,7 +181,7 @@ def test_tool_context_collects_only_requested_data_and_reuses_it(monkeypatch):
     context = collector.PveToolContext(proxmox=_fake_proxmox(calls))
 
     # node-filtered storage only needs the node list and the requested node's storage.
-    assert context.execute("get_storage", {"node": "pve-a"})
+    assert context.execute("get_storage", {"node": "pve-a"})["total"] == 1
     assert calls["nodes"] == 1
     assert calls["storage:pve-a"] == 1
     assert calls["storage:pve-b"] == 0
@@ -190,7 +190,7 @@ def test_tool_context_collects_only_requested_data_and_reuses_it(monkeypatch):
     assert calls["config:101"] == 0
 
     # A second tool call in the same request reuses pve-a and fetches only pve-b.
-    assert len(context.execute("get_storage", {})) == 2
+    assert context.execute("get_storage", {})["total"] == 2
     assert calls["nodes"] == 1
     assert calls["storage:pve-a"] == 1
     assert calls["storage:pve-b"] == 1
@@ -218,7 +218,9 @@ def test_tool_context_collects_only_requested_data_and_reuses_it(monkeypatch):
     assert "指定範圍" in context.execute(
         "get_resource_detail", {"vmid": 101}, allowed_vmids={999}
     )["error"]
-    assert context.execute("get_resources", {}, allowed_vmids={999}) == []
+    out_of_scope = context.execute("get_resources", {}, allowed_vmids={999})
+    assert (out_of_scope["total"], out_of_scope["rows"]) == (0, [])
+    assert out_of_scope["by_status"] == {}
     assert calls["resources"] == 1
     assert calls["status:101"] == 1
     assert calls["config:101"] == 1

@@ -40,6 +40,14 @@ class _FakeSession:
     def commit(self) -> None:
         return None
 
+    def rollback(self) -> None:
+        return None
+
+    def close(self) -> None:
+        # run_clone_task 把獨立的租約 session 註冊到 ExitStack 回呼關閉；
+        # 租約本體走 conftest 的 in-memory repo，這裡只要提供可呼叫的 close。
+        return None
+
 
 @pytest.fixture
 def pve_nextid_reserved_in_db(monkeypatch: pytest.MonkeyPatch) -> None:

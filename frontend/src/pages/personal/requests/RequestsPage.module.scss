@@ -183,6 +183,14 @@
   overflow-wrap: anywhere;
 }
 
+/* 變更欄：變更內容，管理員直接調整的單底下再一個徽章（徽章照內容寬、不撐滿欄寬） */
+.changeCell {
+  @include flex-column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
 /* 原始 template 名可能很長（ubuntu-22.04-standard_…），截斷在欄寬內，全文靠 title。 */
 .osCell {
   display: inline-block;

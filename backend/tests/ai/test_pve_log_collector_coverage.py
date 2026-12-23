@@ -45,6 +45,18 @@ _RESOURCES = [
 ]
 
 
+def _vmids(page: dict[str, Any]) -> list[int]:
+    """分頁表格這一頁的 vmid。"""
+    column = page["columns"].index("vmid")
+    return [row[column] for row in page["rows"]]
+
+
+def _node_names(page: dict[str, Any]) -> list[str]:
+    """分頁表格這一頁的節點名稱。"""
+    column = page["columns"].index("node")
+    return [row[column] for row in page["rows"]]
+
+
 def test_retry_sleeps_with_backoff(monkeypatch) -> None:
     monkeypatch.setattr(collector.settings, "collector_retry_attempts", 2)
     monkeypatch.setattr(collector.settings, "collector_retry_backoff", 0.5)
@@ -115,11 +127,12 @@ def test_detail_field_failures_are_recorded(monkeypatch) -> None:
 def test_resource_filters_and_lookup_errors() -> None:
     context = collector.PveToolContext(proxmox=_Api({"cluster/resources": _RESOURCES}))
     by_node = context.execute("get_resources", {"node": "pve2"})
-    assert [item["vmid"] for item in by_node] == [103]
+    assert _vmids(by_node) == [103]
     by_status = context.execute("get_resources", {"status": "running"})
-    assert [item["vmid"] for item in by_status] == [101, 102]
+    assert _vmids(by_status) == [101, 102]
     scoped = context.execute("get_resources", {}, allowed_vmids={101})
-    assert [item["vmid"] for item in scoped] == [101]
+    assert _vmids(scoped) == [101]
+    assert scoped["total"] == 1
 
     assert "vmid" in context.execute("get_resource_detail", {"vmid": "abc"})["error"]
     assert "vmid" in context.execute("get_resource_detail", {})["error"]
@@ -150,11 +163,13 @@ def test_multi_connection_failures_are_partial(monkeypatch) -> None:
     context = collector.PveToolContext()
 
     nodes = context.execute("get_nodes", {})
-    assert [item["node"] for item in nodes] == ["pve"]
+    assert _node_names(nodes) == ["pve"]
     assert any("連線 2 節點清單" in item for item in context.errors)
 
-    assert context.execute("get_storage", {"node": "ghost"}) == []
-    assert context.execute("get_storage", {"node": "pve"}) == []
+    ghost = context.execute("get_storage", {"node": "ghost"})
+    assert (ghost["total"], ghost["rows"]) == (0, [])
+    failed = context.execute("get_storage", {"node": "pve"})
+    assert (failed["total"], failed["rows"]) == (0, [])
     assert any("節點 pve 儲存空間" in item for item in context.errors)
 
     detail = context.execute("get_resource_detail", {"vmid": 101})
@@ -172,8 +187,10 @@ def test_default_connection_failures_use_generic_labels(monkeypatch) -> None:
     monkeypatch.setattr(collector, "list_enabled_connection_ids", lambda: [])
     monkeypatch.setattr(collector, "get_proxmox_api", lambda *_a: broken)
     context = collector.PveToolContext()
-    assert context.execute("get_nodes", {}) == []
-    assert context.execute("get_resources", {}) == []
+    assert _node_names(context.execute("get_nodes", {})) == []
+    resources = context.execute("get_resources", {})
+    assert (resources["total"], resources["rows"]) == (0, [])
+    assert resources["by_status"] == {}
     assert any(item.startswith("節點清單") for item in context.errors)
     assert any(item.startswith("cluster.resources") for item in context.errors)
 

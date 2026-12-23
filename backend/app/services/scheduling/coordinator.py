@@ -23,7 +23,7 @@ from app.repositories import resource as resource_repo
 from app.repositories import vm_request as vm_request_repo
 from app.services.network import ip_management_service
 from app.services.proxmox import provisioning_service, proxmox_service
-from app.services.resource import guest_ssh_login
+from app.services.resource import guest_ssh_login, operation_lease_service
 from app.services.scheduling import policy as scheduling_policy
 from app.services.scheduling import provision_pool, recurrence_scheduler
 from app.services.scheduling import support as scheduling_support
@@ -151,17 +151,24 @@ def _adopt_existing_resource(
         provisioning_error=None,
         commit=False,
     )
-    status = proxmox_service.get_status(actual_node, vmid, resource_type)
-    started = False
-    if str(status.get("status") or "").lower() != "running":
-        proxmox_service.control(actual_node, vmid, resource_type, "start")
-        started = True
-    _sync_lxc_platform_key(
-        session=session,
-        node=actual_node,
-        vmid=vmid,
-        resource_type=resource_type,
-    )
+    with operation_lease_service.lease(
+        session,
+        vmid,
+        "coordinator_adopt",
+        ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+    ):
+        status = proxmox_service.get_status(actual_node, vmid, resource_type)
+        started = False
+        if str(status.get("status") or "").lower() != "running":
+            operation_lease_service.ensure_current_owner(session, vmid)
+            proxmox_service.control(actual_node, vmid, resource_type, "start")
+            started = True
+        _sync_lxc_platform_key(
+            session=session,
+            node=actual_node,
+            vmid=vmid,
+            resource_type=resource_type,
+        )
     audit_service.log_action(
         session=session,
         user_id=None,
@@ -255,7 +262,14 @@ def _provision_new_resource(
 
     # --- Phase 2: execute clone (NO open transaction) ---------------------
     try:
-        new_vmid, actual_node = provisioning_service.execute_provision(plan)
+        with Session(engine) as lease_session:
+            with operation_lease_service.lease(
+                lease_session,
+                int(plan["vmid"]),
+                "provision",
+                ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+            ):
+                new_vmid, actual_node = provisioning_service.execute_provision(plan)
     except Exception as provision_exc:
         # Clone failed — release the allocated IP and mark provisioning failed.
         with Session(engine) as rollback_session:
@@ -594,41 +608,49 @@ def _ensure_request_running(
         )
         is_running = str(pve_status.get("status") or "").lower() == "running"
     if not is_running:
-        try:
-            proxmox_service.control(
-                actual_node,
-                request.vmid,
-                resource_type,
-                "start",
-                wait_timeout_seconds=_START_TASK_WAIT_SECONDS,
-            )
-        except ProxmoxError as exc:
-            if not _is_gpu_start_failure(str(exc)):
-                raise
-            # GPU 記憶體不足屬暫時性：寫警示供前端顯示「等待 GPU 釋出」，
-            # 不標 failed——申請單留在 active 清單，之後的 tick 會繼續重試
-            request.resource_warning = GPU_WAIT_WARNING
-            session.add(request)
-            session.commit()
-            logger.warning(
-                "Auto-start blocked by GPU capacity for request %s (VMID %s): %s",
-                request.id, request.vmid, exc,
-            )
-            return False
-        except TimeoutError as exc:
-            # 任務還在 PVE 端跑（未失敗）：視為已觸發，下一個 tick 再對帳
-            logger.warning(
-                "Auto-start task still running for request %s (VMID %s): %s",
-                request.id, request.vmid, exc,
-            )
+        with operation_lease_service.lease(
+            session,
+            int(request.vmid),
+            "coordinator_start",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            try:
+                operation_lease_service.ensure_current_owner(
+                    session, int(request.vmid)
+                )
+                proxmox_service.control(
+                    actual_node,
+                    request.vmid,
+                    resource_type,
+                    "start",
+                    wait_timeout_seconds=_START_TASK_WAIT_SECONDS,
+                )
+            except ProxmoxError as exc:
+                if not _is_gpu_start_failure(str(exc)):
+                    raise
+                # GPU 記憶體不足屬暫時性：寫警示供前端顯示「等待 GPU 釋出」，
+                # 不標 failed——申請單留在 active 清單，之後的 tick 會繼續重試
+                request.resource_warning = GPU_WAIT_WARNING
+                session.add(request)
+                session.commit()
+                logger.warning(
+                    "Auto-start blocked by GPU capacity for request %s (VMID %s): %s",
+                    request.id, request.vmid, exc,
+                )
+                return False
+            except TimeoutError as exc:
+                # 任務還在 PVE 端跑（未失敗）：視為已觸發，下一個 tick 再對帳
+                logger.warning(
+                    "Auto-start task still running for request %s (VMID %s): %s",
+                    request.id, request.vmid, exc,
+                )
 
-    if not is_running:
-        _sync_lxc_platform_key(
-            session=session,
-            node=actual_node,
-            vmid=int(request.vmid),
-            resource_type=resource_type,
-        )
+            _sync_lxc_platform_key(
+                session=session,
+                node=actual_node,
+                vmid=int(request.vmid),
+                resource_type=resource_type,
+            )
 
     # 成功開機（或已在跑）代表 GPU 已擠得進去，清掉先前的等待警示
     if request.resource_warning == GPU_WAIT_WARNING:
@@ -935,7 +957,14 @@ def process_due_request_stops() -> int:
                         auto_stop_at=deadline,
                         auto_stop_reason="window_grace",
                     )
-                proxmox_service.control(node, vmid, resource_type, "shutdown")
+                with operation_lease_service.lease(
+                    session,
+                    vmid,
+                    "coordinator_shutdown",
+                    ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+                ):
+                    operation_lease_service.ensure_current_owner(session, vmid)
+                    proxmox_service.control(node, vmid, resource_type, "shutdown")
                 audit_service.log_action(
                     session=session,
                     user_id=None,

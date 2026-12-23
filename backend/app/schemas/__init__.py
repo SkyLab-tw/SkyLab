@@ -73,6 +73,13 @@ from .firewall import (
     TopologyNode,
     TopologyResponse,
 )
+from .gpu import (
+    VmGpuOption,
+    VmGpuOptionsPublic,
+    VmGpuPublic,
+    VmGpusPublic,
+    VmGpusUpdate,
+)
 from .ldap import (
     LdapConfigPublic,
     LdapConfigUpdate,
@@ -142,7 +149,9 @@ from .resource import (
     VNCInfoSchema,
 )
 from .spec_change_request import (
+    GpuSelection,
     SpecChangeApplyAccepted,
+    SpecChangeGpuPublic,
     SpecChangeRequestCreate,
     SpecChangeRequestPublic,
     SpecChangeRequestReview,
@@ -291,11 +300,19 @@ __all__ = [
     "CloudflareDNSRecordCreate",
     "CloudflareDNSRecordUpdate",
     # Spec Change Request
+    "GpuSelection",
     "SpecChangeApplyAccepted",
+    "SpecChangeGpuPublic",
     "SpecChangeRequestCreate",
     "SpecChangeRequestReview",
     "SpecChangeRequestPublic",
     "SpecChangeRequestsPublic",
+    # GPU（一台機器的顯卡）
+    "VmGpuOption",
+    "VmGpuOptionsPublic",
+    "VmGpuPublic",
+    "VmGpusPublic",
+    "VmGpusUpdate",
     # Firewall
     "PortSpec",
     "ConnectionCreate",

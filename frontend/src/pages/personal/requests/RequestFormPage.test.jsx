@@ -185,3 +185,61 @@ it("a teacher can send a scheduled request with no end date", async () => {
   expect(body.start_at).toBe(windowDraft.start_at);
   expect(body).not.toHaveProperty("end_at");
 });
+
+async function prepareGpuForm(gpu) {
+  const { GpuService } = await import("../../../services/gpu");
+  GpuService.listOptions.mockResolvedValue([gpu]);
+  mocks.resources.listVmOsTemplates.mockResolvedValue([
+    { vmid: 9002, name: "ubuntu-gpu", node: "pve2", disk_gb: 20 },
+  ]);
+  mocks.policies.checkUsername.mockResolvedValue({ violations: [] });
+  await renderForm();
+  const button = (label) => [...host.querySelectorAll("button")].find((el) => el.textContent.includes(label));
+  await act(async () => button("RequestFormPage.modeImmediate").click());
+  await act(async () => typeInto(host.querySelector("select"), "vm:9002"));
+  await flush();
+  await flush();
+  await act(async () => typeInto(host.querySelector('[data-field="hostname"] input'), "lab-01"));
+  await act(async () => typeInto(host.querySelector('[data-field="password"] input'), "Passw0rd!"));
+  await act(async () => typeInto(host.querySelector('[data-field="username"] input'), "student"));
+  await act(async () => typeInto(host.querySelector("textarea"), "course project for the network lab"));
+}
+
+async function submitRequestForm() {
+  await act(async () => {
+    host.querySelector("form#request-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await flush();
+}
+
+it("empty mdev catalog cannot be submitted as a raw GPU mapping", async () => {
+  await prepareGpuForm({
+    mapping_id: "gpu-empty",
+    description: "H200",
+    available_count: 1,
+    device_count: 1,
+    has_mdev: true,
+    profiles: [],
+  });
+
+  expect(host.querySelector('option[value="gpu-empty"]').disabled).toBe(true);
+  expect(host.textContent).toContain("RequestFormPage.noGpuAvailableHint");
+  await submitRequestForm();
+  expect(mocks.vmRequests.create).not.toHaveBeenCalled();
+});
+
+it("unknown mdev status with profiles cannot be submitted", async () => {
+  await prepareGpuForm({
+    mapping_id: "gpu-unknown",
+    description: "H200",
+    available_count: 1,
+    device_count: 1,
+    has_mdev: false,
+    mdev_status: "unknown",
+    profiles: [{ mdev_type: "nvidia-4", name: "H200-4C", vram_mb: 4096, creatable: true }],
+  });
+
+  expect(host.querySelector('option[value="gpu-unknown"]').disabled).toBe(true);
+  await submitRequestForm();
+  expect(mocks.vmRequests.create).not.toHaveBeenCalled();
+});

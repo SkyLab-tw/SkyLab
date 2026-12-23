@@ -1,4 +1,4 @@
-﻿/**
+/**
  * firewall.js
  * 防火牆相關 API 封裝。
  * 端點參考：backend/app/api/routes/firewall.py

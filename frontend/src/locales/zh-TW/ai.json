@@ -210,8 +210,6 @@
   "AiApiPage.recordsEmptyDesc": "送出的申請與審核結果會列在這裡。",
   "AiApiPage.requestApprovedToast": "「{{name}}」的申請已通過，金鑰可以使用了",
   "AiApiPage.requestRejectedToast": "「{{name}}」的申請未通過，請到申請紀錄查看原因",
-  "AiApiPage.callTypeCompletion": "模型呼叫（Completions）",
-  "AiApiPage.callTypeResponse": "模型呼叫（Responses）",
   "AiApiKeysPage.statusActive": "啟用中",
   "AiApiKeysPage.statusInactive": "已停用",
   "AiApiKeysPage.statusDeleted": "已刪除",
@@ -455,5 +453,8 @@
   "AiApiKeysPage.colName": "金鑰",
   "AiApiKeysPage.colStatus": "狀態",
   "AiApiKeysPage.colCreatedAt": "建立日期",
+  "AiApiKeysPage.colExpiry": "到期日期",
+  "AiApiKeysPage.expiryNever": "永不過期",
+  "AiApiKeysPage.expiryExpired": "已過期",
   "AiApiKeysPage.colActions": "操作"
 }

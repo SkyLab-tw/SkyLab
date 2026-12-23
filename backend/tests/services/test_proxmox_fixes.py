@@ -387,12 +387,55 @@ def test_get_gpu_node_counts_ignores_malformed_mapping_id(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
+class _Mapping404(Exception):
+    status_code = 404
+
+
 def _client_with_mapping(has_mapping: bool) -> MagicMock:
     client = MagicMock()
     pci = client.cluster.mapping.pci.return_value
-    if not has_mapping:
-        pci.get.side_effect = RuntimeError("no such mapping")
+    if has_mapping:
+        pci.get.return_value = {"id": "gpu0"}
+    else:
+        pci.get.side_effect = _Mapping404("no such mapping")
     return client
+
+
+def _explicit_mapping_scope(monkeypatch, c1, c2, node: str) -> None:
+    key = 1 if node == "pve-a" else 2
+    clients = {1: c1, 2: c2}
+    nodes = {1: {"pve-a"}, 2: {"pve-b"}}
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_connection_records",
+        lambda: [
+            SimpleNamespace(id=1, enabled=True, is_default=True, name="a"),
+            SimpleNamespace(id=2, enabled=True, is_default=False, name="b"),
+        ],
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_node_records",
+        lambda: [
+            SimpleNamespace(name="pve-a", connection_id=1, enabled=True),
+            SimpleNamespace(name="pve-b", connection_id=2, enabled=True),
+        ],
+    )
+    monkeypatch.setattr(gpu_service, "list_connection_keys", lambda: [1, 2])
+    monkeypatch.setattr(
+        gpu_service, "get_proxmox_api", lambda selected: clients[selected], raising=False
+    )
+    monkeypatch.setattr(
+        gpu_service, "get_proxmox_api_for_node", lambda selected: clients[key]
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "get_connection_id_for_node",
+        lambda selected: 1 if selected == "pve-a" else 2,
+    )
+    monkeypatch.setattr(
+        gpu_service, "get_nodes_for_connection", lambda selected: nodes[selected]
+    )
 
 
 def test_delete_gpu_mapping_refuses_when_id_exists_on_several_connections(
@@ -402,9 +445,10 @@ def test_delete_gpu_mapping_refuses_when_id_exists_on_several_connections(
     monkeypatch.setattr(
         gpu_service, "iter_connection_clients", lambda: [(1, c1), (2, c2)]
     )
+    _explicit_mapping_scope(monkeypatch, c1, c2, "pve-a")
 
     with pytest.raises(ConflictError):
-        gpu_service.delete_gpu_mapping("gpu0")
+        gpu_service.delete_gpu_mapping("gpu0", node="pve-a")
 
     c1.cluster.mapping.pci.return_value.delete.assert_not_called()
     c2.cluster.mapping.pci.return_value.delete.assert_not_called()
@@ -415,8 +459,9 @@ def test_delete_gpu_mapping_only_deletes_on_owning_connection(monkeypatch) -> No
     monkeypatch.setattr(
         gpu_service, "iter_connection_clients", lambda: [(1, c1), (2, c2)]
     )
+    _explicit_mapping_scope(monkeypatch, c1, c2, "pve-b")
 
-    gpu_service.delete_gpu_mapping("gpu0")
+    gpu_service.delete_gpu_mapping("gpu0", node="pve-b")
 
     c1.cluster.mapping.pci.return_value.delete.assert_not_called()
     c2.cluster.mapping.pci.return_value.delete.assert_called_once()
@@ -425,7 +470,8 @@ def test_delete_gpu_mapping_only_deletes_on_owning_connection(monkeypatch) -> No
 def test_delete_gpu_mapping_missing_everywhere_raises(monkeypatch) -> None:
     c1 = _client_with_mapping(False)
     monkeypatch.setattr(gpu_service, "iter_connection_clients", lambda: [(1, c1)])
+    _explicit_mapping_scope(monkeypatch, c1, _client_with_mapping(False), "pve-a")
 
-    with pytest.raises(ProxmoxError):
-        gpu_service.delete_gpu_mapping("gpu0")
+    with pytest.raises(NotFoundError):
+        gpu_service.delete_gpu_mapping("gpu0", node="pve-a")
     c1.cluster.mapping.pci.return_value.delete.assert_not_called()

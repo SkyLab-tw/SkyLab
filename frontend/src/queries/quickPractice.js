@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 
 import { QuickPracticeService } from "../services/quickPractice";
 
@@ -25,13 +25,4 @@ export function useQuickPracticeTemplateQuery(environmentId, { enabled } = {}) {
     queryFn: () => QuickPracticeService.getTemplate(environmentId),
     enabled: enabled ?? (environmentId != null),
   });
-}
-
-export function useQuickPracticeCacheUpdater() {
-  const queryClient = useQueryClient();
-  return {
-    invalidate() {
-      return queryClient.invalidateQueries({ queryKey: quickPracticeKeys.all });
-    },
-  };
 }

@@ -1096,7 +1096,5 @@
   "CourseTemplateEditorPage.fileDeleteConfirmTitle": "このドキュメントを削除しますか？",
   "CourseTemplateEditorPage.fileDeleteConfirmMessage": "「{{name}}」はこのコース環境から削除されてごみ箱に移動し、30 日後に自動で完全に削除されます。",
   "CourseTemplateEditorPage.fileDeleteConfirmAction": "削除",
-  "CourseTemplateEditorPage.fileDownloadFailed": "ファイルをダウンロードできませんでした",
-  "AiJudgePage.backToWorkspaceBtn": "クラスのワークスペースに戻る",
-  "AiJudgePage.loadingMachinesText": "クラスのマシンを読み込んでいます…"
+  "CourseTemplateEditorPage.fileDownloadFailed": "ファイルをダウンロードできませんでした"
 }

@@ -242,10 +242,6 @@ def get_attachment(
     return attachment
 
 
-def count_open(*, session: Session) -> int:
-    return feedback_repo.count_open_feedback(session=session)
-
-
 def update_status(
     *,
     session: Session,

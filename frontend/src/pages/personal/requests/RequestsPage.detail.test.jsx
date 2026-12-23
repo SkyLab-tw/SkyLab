@@ -14,7 +14,8 @@ vi.mock("react-i18next", async (original) => ({ ...await original(),
 vi.mock("../../../services/vmRequests", () => ({
   VmRequestsService: { list: (...args) => listMock(...args) },
 }));
-vi.mock("../../../services/specChangeRequests", () => ({
+vi.mock("../../../services/specChangeRequests", async (original) => ({
+  ...await original(),
   SpecChangeRequestsService: { listMy: (...args) => listMyMock(...args) },
   canApplySpecRequest: () => false,
   canCancelSpecRequest: () => false,
@@ -126,4 +127,42 @@ it("opens the spec change request detail with the change and the reason", async 
   expect(open.textContent).toContain("CPU 2 → 4");
   expect(open.textContent).toContain("跑模型記憶體不夠");
   expect(open.textContent).toContain("spec.pending");
+});
+
+it("shows cancellation metadata separately from the original reviewer", async () => {
+  await renderPage({
+    requests: [],
+    specs: [{
+      ...SPEC_REQUEST,
+      status: "cancelled",
+      reviewer_name: "Admin A",
+      cancelled_by_name: "Admin B",
+      cancelled_at: "2026-12-21T06:00:00Z",
+      cancel_comment: "Cancelled by admin",
+    }],
+  });
+
+  await click(rowOf("stayscope").querySelector("td:last-child"));
+
+  const open = dialog();
+  expect(open?.textContent).toContain("SpecRequest.cancelledBy");
+  expect(open?.textContent).toContain("Admin B");
+  expect(open?.textContent).toContain("SpecRequest.cancelledAt");
+  expect(open?.textContent).toContain("SpecRequest.cancelComment");
+  expect(open?.textContent).toContain("Cancelled by admin");
+  expect(open?.textContent).not.toContain("RequestDetail.reviewComment");
+});
+
+it("does not show the system marker of a request cancelled by an ownership transfer as a review note", async () => {
+  /* 後端 sharing_service.TRANSFER_CANCEL_MARKER：轉移擁有者時作廢的申請，不是審核人留的備註 */
+  const marker = "Cancelled: resource ownership transferred";
+  await renderPage({ requests: [], specs: [{ ...SPEC_REQUEST, status: "cancelled", review_comment: marker }] });
+
+  expect(host.textContent).not.toContain(marker);
+  await click(rowOf("stayscope").querySelector("td:last-child"));
+
+  const open = dialog();
+  expect(open?.textContent).toContain("stayscope");
+  expect(open.textContent).not.toContain(marker);
+  expect(open.textContent).not.toContain("RequestDetail.reviewComment");
 });
