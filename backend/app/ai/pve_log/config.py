@@ -36,5 +36,11 @@ class Settings(VLLMSectionSettings, BaseSettings):
     def section(self) -> Any:
         return system_ai_config.pve_log
 
+    @property
+    def VLLM_TOOL_TEMPERATURE(self) -> float:
+        if self.section.vllm.tool_temperature is not None:
+            return float(self.section.vllm.tool_temperature)
+        return self.VLLM_CHAT_TEMPERATURE
+
 
 settings = Settings()

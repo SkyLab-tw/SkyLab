@@ -58,8 +58,6 @@ TEMPLATE_ADHERENCE_FALLBACK = (
 
 MIN_VM_DISK_GB = 20
 MIN_LXC_DISK_GB = 8
-# 規劃逾時就改用規則配置；上限要比前端等待的時間短，使用者才拿得到備援結果
-PLANNER_TIMEOUT_SECONDS = 60.0
 
 # 只放真的指名 Windows 的字。GUI、遠端桌面、RDP 也可能是 Linux 桌面（xrdp、VNC），
 # 放這裡會讓要 Linux 桌面的人被配到 Windows 映像；那些字在 DESKTOP_KEYWORDS。
@@ -527,7 +525,7 @@ async def generate_ai_plan(
         data = await client.create_chat_completion(
             payload,
             profile=VLLMRequestProfile.STRUCTURED_OBJECT,
-            timeout=min(float(settings.VLLM_TIMEOUT), PLANNER_TIMEOUT_SECONDS),
+            timeout=min(float(settings.VLLM_TIMEOUT), settings.VLLM_PLANNER_TIMEOUT),
             request_id=request_id,
         )
         metrics = usage_metrics(

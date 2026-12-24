@@ -62,7 +62,7 @@ backend/
 │   ├── backend_pre_start.py    # wait for the database
 │   ├── initial_data.py         # create the first superuser
 │   └── reset_totp.py           # CLI rescue for a locked-out administrator
-├── config/                     # system-ai.json (AI assistants), placement.json, llm-model-profiles.yaml, username_policy.yaml
+├── config/                     # system-ai.json (AI assistants), placement.json, username_policy.yaml
 ├── tests/                      # pytest (api/routes, services, performance)
 ├── scripts/                    # prestart, test, migration check, rotate_secret_key, export_openapi
 ├── alembic.ini

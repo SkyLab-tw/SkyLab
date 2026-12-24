@@ -260,8 +260,9 @@ async def test_proposal_loop_respects_cumulative_completion_budget(
         completion_token_budget=5000,
     )
 
-    assert max_tokens_seen == [4096, 648]
-    assert metrics["completion_tokens"] == 4744
+    # 總預算先扣兩次檢查器的輸出上限（2 × 256）
+    assert max_tokens_seen == [4096, 392]
+    assert metrics["completion_tokens"] == 4488
 
 
 # --- conversation_focus type coercion --------------------------------

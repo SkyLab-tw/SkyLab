@@ -4,8 +4,9 @@
 直接呼叫線上入口 ``app.ai.assistant.service.chat``（提示詞、工具迴圈、推理強度與
 回答檢查都和線上相同），使用根目錄 .env 的 VLLM_BASE_URL／VLLM_API_KEY／
 VLLM_MODEL_NAME；不碰 DB（查申請的工具不提供）、不經 LiteLLM。不加 --live 只檢查
-case 的畫面認得出來並列出預期，不送請求。每個 case 固定跑 3 輪，3/3 符合且每輪
-不超過 10 秒才算 PASS。
+case 的畫面認得出來並列出預期，不送請求。每個 case 預設跑 3 輪（--rounds），全部符合且每輪
+不超過 30 秒才算 PASS（模型推理關不掉，每次呼叫都會先推理）。每個請求都帶
+``cache.no-cache``，避免閘道快取讓後兩輪直接重播第一輪。
 
 從 repository 根目錄執行（backend 虛擬環境）：
 
@@ -43,7 +44,7 @@ REPORT_JSON = REPORT_DIR / "latest.json"
 REPORT_LOG = REPORT_DIR / "latest.log"
 REPORT_VERSION = "ai-assistant-live-v1"
 ROUNDS = 3
-MAX_ROUND_SECONDS = 10.0
+MAX_ROUND_SECONDS = 30.0
 HERE_MARKERS = ("目前就在", "已經在", "已在")
 LOCALE = "zh-TW"
 
@@ -132,10 +133,12 @@ def round_failures(case: Case, record: dict[str, Any]) -> list[str]:
     return failures
 
 
-def evaluate_rounds(case: Case, records: list[dict[str, Any]]) -> tuple[str, list[str]]:
+def evaluate_rounds(
+    case: Case, records: list[dict[str, Any]], rounds: int = ROUNDS
+) -> tuple[str, list[str]]:
     notes = [f"第 {r['round']} 輪：{'；'.join(f)}" for r in records if (f := round_failures(case, r))]
-    if len(records) != ROUNDS:
-        notes.append(f"只有 {len(records)}/{ROUNDS} 輪")
+    if len(records) != rounds:
+        notes.append(f"只有 {len(records)}/{rounds} 輪")
     return ("PASS" if not notes else "NEEDS_REVIEW"), notes
 
 
@@ -152,7 +155,7 @@ def summary(record: dict[str, Any]) -> str:
 
 
 class _Recorder:
-    """包住 client 的兩種呼叫，記錄 profile 與模型原文（不含 key）。
+    """包住 client 的兩種呼叫，記錄 profile、模型原文與 usage（含推理 token，不含 key）。
 
     助手的回答走串流（``stream_chat_completion``），遵循檢查走一次回完的
     ``create_chat_completion``；兩種都要記。串流的那幾次另外記下第一段文字
@@ -191,6 +194,8 @@ class _Recorder:
                 await on_content(piece)
 
             kwargs = {**kwargs, "on_content": timed}
+        # 閘道（LiteLLM）會快取同一份請求；每輪都要真的問模型
+        payload = {**payload, "cache": {"no-cache": True}}
         try:
             response = await original(payload, **kwargs)
         except Exception as exc:
@@ -202,6 +207,7 @@ class _Recorder:
         message = choice.get("message") or {}
         entry["content"] = str(message.get("content") or "")
         entry["finish_reason"] = choice.get("finish_reason")
+        entry["usage"] = response.get("usage")
         entry["tool_calls"] = [
             {
                 "name": (call.get("function") or {}).get("name"),
@@ -335,23 +341,36 @@ def _effective_endpoint() -> dict[str, str]:
     }
 
 
-async def run_live(cases: list[Case]) -> dict[str, Any]:
+async def _warm_up_model() -> None:
+    """跟後端啟動時一樣先判斷模型能力，第一輪的請求才不會在判斷完成前組好。"""
+    from app.ai.system_config import system_ai_env
+    from app.infrastructure.ai.model_capabilities import warm_up
+
+    await warm_up(
+        system_ai_env.vllm_model_name.strip(),
+        base_url=system_ai_env.vllm_base_url,
+        api_key=system_ai_env.vllm_api_key,
+    )
+
+
+async def run_live(cases: list[Case], rounds: int = ROUNDS) -> dict[str, Any]:
     from app.infrastructure.ai import close_ai_clients
 
     results: list[dict[str, Any]] = []
     try:
+        await _warm_up_model()
         for case in cases:
-            for round_no in range(1, ROUNDS + 1):
+            for round_no in range(1, rounds + 1):
                 record = await run_round(case, round_no)
                 results.append(record)
-                print(f"{case.case_id} 第 {round_no}/{ROUNDS} 輪 {summary(record)}", flush=True)  # noqa: T201
+                print(f"{case.case_id} 第 {round_no}/{rounds} 輪 {summary(record)}", flush=True)  # noqa: T201
     finally:
         await close_ai_clients()
     return {
         "report_version": REPORT_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "endpoint": _effective_endpoint(),
-        "rounds": ROUNDS,
+        "rounds": rounds,
         "max_round_seconds": MAX_ROUND_SECONDS,
         "cases_run": [case.case_id for case in cases],
         "results": results,
@@ -409,13 +428,14 @@ def check_report(report: dict[str, Any]) -> int:
     """依已存的 report 判定；回傳結束碼（有任何 NEEDS_REVIEW 為 1）。"""
     exit_code = 0
     details: list[str] = []
+    rounds = int(report.get("rounds") or ROUNDS)
     for case_id in [cid for cid in report.get("cases_run", []) if cid in CASES_BY_ID]:
         case = CASES_BY_ID[case_id]
         records = sorted(
             (r for r in report.get("results", []) if r["case_id"] == case_id),
             key=lambda r: r["round"],
         )
-        verdict, notes = evaluate_rounds(case, records)
+        verdict, notes = evaluate_rounds(case, records, rounds)
         actual = " / ".join(summary(record) for record in records)
         print(f"{case_id:<20}{actual:<60}{verdict}")  # noqa: T201
         if verdict != "PASS":
@@ -436,10 +456,14 @@ def select_cases(case_ids: list[str]) -> list[Case]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--live", action="store_true", help="實際送出推論請求（每個 case 固定 3 輪）")
+    parser.add_argument("--live", action="store_true", help="實際送出推論請求")
     parser.add_argument("--check", action="store_true", help="只讀 latest.json 重新判定，不送請求")
     parser.add_argument("--case", action="append", default=[], help="只跑指定 case，可重複")
-    return parser.parse_args(argv)
+    parser.add_argument("--rounds", type=int, default=ROUNDS, help="每個 case 跑幾輪（預設 3，寫進報告，--check 照報告的輪數判定）")
+    args = parser.parse_args(argv)
+    if args.rounds < 1:
+        parser.error("--rounds 至少 1")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -457,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
         for case in cases:
             print(f"- {case.case_id:<20} {case.current_path} 問「{case.question}」\n    預期：{case.describe()}")  # noqa: T201
         return 0
-    report = asyncio.run(run_live(cases))
+    report = asyncio.run(run_live(cases, args.rounds))
     write_report(report)
     print(f"已寫入 {REPORT_JSON} 與 {REPORT_LOG}")  # noqa: T201
     return check_report(report)

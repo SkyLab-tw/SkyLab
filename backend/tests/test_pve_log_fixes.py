@@ -76,6 +76,7 @@ def _patch_vllm(monkeypatch: pytest.MonkeyPatch, responder) -> list[dict]:
             VLLM_MODEL_NAME="test-model",
             VLLM_TIMEOUT=30,
             VLLM_CHAT_MAX_TOKENS=4096,
+            VLLM_TOOL_TEMPERATURE=0.1,
             VLLM_ENABLE_THINKING=False,
         ),
     )
@@ -481,6 +482,16 @@ async def test_large_tool_result_is_bounded_for_agent_checker_and_resume(
             },
         )
 
+    from app.infrastructure.ai import model_capabilities
+    from app.infrastructure.ai.model_capabilities import ModelCapabilities
+
+    model_capabilities.install(
+        "gemma4-26b-a4b-it",
+        ModelCapabilities(
+            route="non_thinking",
+            wire={"chat_template_kwargs": {"enable_thinking": False}},
+        ),
+    )
     client = VLLMClient("http://offline/v1", "dummy")
     client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     monkeypatch.setattr(pve_chat_module, "vllm_client", client)
@@ -502,6 +513,7 @@ async def test_large_tool_result_is_bounded_for_agent_checker_and_resume(
             VLLM_MODEL_NAME="gemma4-26b-a4b-it",
             VLLM_TIMEOUT=30,
             VLLM_CHAT_MAX_TOKENS=4096,
+            VLLM_TOOL_TEMPERATURE=0.1,
             VLLM_ENABLE_THINKING=False,
         ),
     )

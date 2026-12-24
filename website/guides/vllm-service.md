@@ -79,7 +79,8 @@ VLLM_MODEL_NAME=<model ID served by the instance>
 ```
 
 `VLLM_MODEL_NAME` is the ID the instance serves (`SERVED_MODEL_NAME`, or the model path when that is
-empty) and must exactly match a model key in `backend/config/llm-model-profiles.yaml`. Inside the Compose
+empty). The backend decides on start whether that model can disable reasoning (see
+[System AI model routes](/guides/deployment#system-ai-model-routes)). Inside the Compose
 stack `localhost` is the backend container itself, so use an address of the inference host that the
 container can reach.
 

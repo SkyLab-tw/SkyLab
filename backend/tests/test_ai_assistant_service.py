@@ -243,7 +243,7 @@ async def test_a_plain_answer_takes_one_model_call(use_model: Any) -> None:
     sent = model.calls[0]
     config = service.system_ai_config.assistant
     assert sent["profile"] is VLLMRequestProfile.COMPLEX_AGENT
-    assert sent["thinking"] == config.thinking == "none"
+    assert sent["thinking"] == config.thinking == "low"
     assert sent["timeout"] == float(config.timeout)
     assert sent["request_id"]
     payload = sent["payload"]
@@ -1658,15 +1658,18 @@ def test_assistant_config_defaults_and_bounds() -> None:
             AssistantConfig(**bad)
 
 
-@pytest.mark.parametrize("name", ["system-ai.json", "system-ai.example.json"])
-def test_shipped_config_files_carry_a_valid_assistant_block(name: str) -> None:
+@pytest.mark.parametrize(
+    ("name", "thinking"), [("system-ai.json", "low"), ("system-ai.example.json", "none")]
+)
+def test_shipped_config_files_carry_a_valid_assistant_block(name: str, thinking: str) -> None:
     from app.ai.system_config import CONFIG_FILE, SystemAIConfig
 
     payload = json.loads((CONFIG_FILE.parent / name).read_text(encoding="utf-8"))
     assert "assistant" in payload
     config = SystemAIConfig.model_validate(payload)
-    # 助手的推理強度是 none：目前的模型閘道不收 medium，送了整輪對話都會降級
-    assert config.assistant.thinking == "none"
+    # 目前的閘道模型（NemoChonk）關不掉推理，只收 low／high／max，所以用 low；
+    # 範例檔不綁模型，維持 none
+    assert config.assistant.thinking == thinking
 
 
 def test_the_assistant_client_uses_the_assistant_timeout() -> None:

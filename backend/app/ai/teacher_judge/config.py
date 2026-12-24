@@ -22,6 +22,30 @@ class TeacherJudgeSettings(VLLMSectionSettings):
         return 6
 
     @property
+    def VLLM_EXTRACTION_TEMPERATURE(self) -> float:
+        if self.section.vllm.extraction_temperature is not None:
+            return float(self.section.vllm.extraction_temperature)
+        return self.VLLM_TEMPERATURE
+
+    @property
+    def VLLM_EXTRACTION_MAX_TOKENS(self) -> int:
+        if self.section.vllm.extraction_max_tokens is not None:
+            return int(self.section.vllm.extraction_max_tokens)
+        return self.VLLM_MAX_TOKENS
+
+    @property
+    def VLLM_SUMMARY_TEMPERATURE(self) -> float:
+        if self.section.vllm.summary_temperature is not None:
+            return float(self.section.vllm.summary_temperature)
+        return self.VLLM_TEMPERATURE
+
+    @property
+    def VLLM_SUMMARY_MAX_TOKENS(self) -> int:
+        if self.section.vllm.summary_max_tokens is not None:
+            return int(self.section.vllm.summary_max_tokens)
+        return self.VLLM_CHAT_MAX_TOKENS
+
+    @property
     def VLLM_MAX_UPLOAD_SIZE_MB(self) -> int:
         return int(self.section.max_upload_size_mb)
 

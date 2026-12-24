@@ -31,5 +31,11 @@ class TemplateRecommendationSettings(VLLMSectionSettings):
             return float(self.section.vllm.presence_penalty)
         return 0.0
 
+    @property
+    def VLLM_PLANNER_TIMEOUT(self) -> float:
+        if self.section.vllm.planner_timeout is not None:
+            return float(self.section.vllm.planner_timeout)
+        return float(self.VLLM_TIMEOUT)
+
 
 settings = TemplateRecommendationSettings()

@@ -82,7 +82,10 @@ def _tool_calls_message(*calls: tuple[str, dict[str, Any]]) -> dict[str, Any]:
 
 
 def _section(prompt: str, heading: str) -> str:
-    match = re.search(rf"^# {heading}\n(.*?)(?=^# |\Z)", prompt, re.S | re.M)
+    # A "#" or "##" block ends at the next heading or the closing XML tool block.
+    match = re.search(
+        rf"^#{{1,2}} {heading}\n(.*?)(?=^#{{1,2}} |^<|\Z)", prompt, re.S | re.M
+    )
     assert match is not None, heading
     return match.group(1)
 
@@ -122,8 +125,15 @@ async def test_chat_prompt_has_each_section_once_without_fill_vocabulary(
     )
 
     prompt = calls[0]["messages"][0]["content"]
-    tool_tag = "allowed_tools" if rubric_available else "no_tools"
+    tool_tag = "tool_guide" if rubric_available else "no_tools"
     lines = prompt.splitlines()
+    assert [line for line in lines if re.fullmatch(r"# \S+", line)] == [
+        "# 角色",
+        "# 輸入",
+        "# 規則",
+        "# 衝突優先序",
+        "# 輸出",
+    ]
     assert lines.count(f"<{tool_tag}>") == 1
     assert lines.count(f"</{tool_tag}>") == 1
     # Only the tool section is XML; rules are Markdown so no tag reads as a tool.
@@ -137,7 +147,7 @@ async def test_chat_prompt_has_each_section_once_without_fill_vocabulary(
         "工具結果處理",
         "最終回覆格式",
     ):
-        assert lines.count(f"# {heading}") == 1, heading
+        assert lines.count(f"## {heading}") == 1, heading
     for word in ("partial", "manual", "detectable", "fallback"):
         assert word not in prompt
     # missing_information only names reply-focus gaps, never item fill fields.
@@ -147,7 +157,7 @@ async def test_chat_prompt_has_each_section_once_without_fill_vocabulary(
     assert "檢查 Python 版本" not in prompt
     assert "3.12" not in prompt
     rules = prompt
-    for heading in ("缺資訊判準", "檢查步驟格式", "環境"):
+    for heading in ("缺資訊判準", "檢查步驟格式", "輸入"):
         rules = rules.replace(_section(prompt, heading), "")
     assert "絕對路徑" not in rules
 

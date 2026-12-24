@@ -88,6 +88,44 @@ def _fast_ai_proxy_release(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(model_capacity, "FALLBACK_RPM", 6_000_000)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _offline_model_capabilities(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Generator[None, None, None]:
+    """System AI 模型能力判斷不連真的閘道、不讀寫本機生成檔（TestClient 的 lifespan 也一樣）。
+
+    需要判斷結果的測試用 ``model_capabilities.install`` 自己指定，或傳入假 transport。
+    """
+    import httpx
+
+    from app.infrastructure.ai import model_capabilities
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            "model capabilities are offline in tests", request=request
+        )
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            model_capabilities, "_default_transport", httpx.MockTransport(refuse)
+        )
+        patch.setattr(
+            model_capabilities,
+            "CAPABILITIES_FILE",
+            tmp_path_factory.mktemp("model-capabilities") / "model-capabilities.json",
+        )
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _reset_model_capabilities() -> Generator[None, None, None]:
+    from app.infrastructure.ai import model_capabilities
+
+    model_capabilities.reset()
+    yield
+    model_capabilities.reset()
+
+
 @pytest.fixture(autouse=True)
 def _isolate_system_ai_adherence_checks(monkeypatch: pytest.MonkeyPatch) -> None:
     """既有業務單元測試不額外消耗第二組模型回覆。

@@ -11,14 +11,22 @@ from typing import Any, Final
 
 import httpx
 
+from app.infrastructure.ai import model_capabilities
 from app.infrastructure.ai.model_adapter import (
     ModelAdapterError,
+    RequestRoute,
     ThinkingLevel,
     adapt_chat_request,
+)
+from app.infrastructure.ai.model_capabilities import (
+    ModelCapabilities,
+    ModelCapabilityError,
 )
 
 _CLIENTS: weakref.WeakSet[VLLMClient] = weakref.WeakSet()
 logger = logging.getLogger(__name__)
+# 請求進來時模型能力還沒判斷出來，最多等這麼久（判斷本身會在背景繼續）
+CAPABILITY_WAIT_SECONDS = 30.0
 
 
 class VLLMCapability(str, Enum):
@@ -90,7 +98,7 @@ _PROFILE_POLICIES: Final[dict[VLLMRequestProfile, _ProfilePolicy]] = {
         ),
     ),
     VLLMRequestProfile.ADHERENCE_CHECK: _ProfilePolicy(
-        max_tokens=128,
+        max_tokens=256,
         capabilities=frozenset(
             {VLLMCapability.THINKING_CONTROL, VLLMCapability.JSON_SCHEMA}
         ),
@@ -238,10 +246,17 @@ def _prepare_request(
     profile: VLLMRequestProfile,
     *,
     thinking: ThinkingLevel | None = None,
+    route: RequestRoute | None = None,
 ) -> dict[str, Any]:
     _validate_request(payload, profile)
+    route = route or RequestRoute()
     try:
-        return adapt_chat_request(payload, thinking=thinking)
+        return adapt_chat_request(
+            payload,
+            thinking=thinking if thinking is not None else route.thinking,
+            reasoning_reserve_tokens=route.reasoning_reserve_tokens,
+            max_request_tokens=route.max_request_tokens,
+        )
     except ModelAdapterError as exc:
         raise VLLMProfileError(str(exc)) from exc
 
@@ -441,7 +456,11 @@ class VLLMClient:
         api_key: str,
         default_timeout: float = 30.0,
         limits: httpx.Limits | None = None,
+        route: Callable[[VLLMRequestProfile, ModelCapabilities], RequestRoute]
+        | None = None,
     ) -> None:
+        """``route`` 依請求的 profile 與模型能力，回傳所屬功能（或檢查器）路由的推理設定。"""
+        self._route = route
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key.strip()
         self._default_timeout = default_timeout
@@ -460,6 +479,41 @@ class VLLMClient:
             )
         return self._http_client
 
+    async def _adapt(
+        self,
+        payload: dict[str, Any],
+        profile: VLLMRequestProfile,
+        thinking: ThinkingLevel | None,
+    ) -> dict[str, Any]:
+        """先確定模型能力，再照所屬路由轉譯；判斷不出來就 fail closed，不用猜的送。"""
+        _validate_request(payload, profile)
+        model = payload["model"]
+        resolved_before = model_capabilities.get(model) is not None
+        try:
+            capabilities = await model_capabilities.ensure_within(
+                model,
+                base_url=self._base_url,
+                api_key=self._api_key,
+                wait_seconds=CAPABILITY_WAIT_SECONDS,
+            )
+        except ModelCapabilityError as exc:
+            raise VLLMProfileError(
+                f"System AI model capabilities unavailable: {exc}"
+            ) from exc
+        if (
+            not resolved_before
+            and not model_capabilities.built_before_resolution_is_valid(
+                capabilities.route
+            )
+        ):
+            # 這個請求是用非思考路由的值組的，跟剛判斷出來的路由不符：不送
+            raise VLLMProfileError(
+                f"Model {model!r} capabilities were resolved after this request "
+                "was built; it was not sent"
+            )
+        route = self._route(profile, capabilities) if self._route is not None else None
+        return _prepare_request(payload, profile, thinking=thinking, route=route)
+
     async def create_chat_completion(
         self,
         payload: dict[str, Any],
@@ -469,8 +523,8 @@ class VLLMClient:
         request_id: str | None = None,
         thinking: ThinkingLevel | None = None,
     ) -> dict[str, Any]:
-        """``thinking`` 覆寫模型設定檔的全模型預設，只給明確需要的功能用。"""
-        payload = _prepare_request(payload, profile, thinking=thinking)
+        """``thinking`` 覆寫路由的推理等級，只給明確需要的功能用（內建助手）。"""
+        payload = await self._adapt(payload, profile, thinking)
         headers = self._headers(request_id)
         effective_timeout = timeout if timeout is not None else self._default_timeout
         http_client = await self._get_http_client()
@@ -516,7 +570,7 @@ class VLLMClient:
         ``timeout`` 是整個回應的上限（httpx 的讀取逾時只管兩段資料之間的間隔）。
         ``payload`` 照非串流的寫法給（``stream: False``），串流參數由這裡加上。
         """
-        payload = _prepare_request(payload, profile, thinking=thinking)
+        payload = await self._adapt(payload, profile, thinking)
         headers = self._headers(request_id)
         effective_timeout = timeout if timeout is not None else self._default_timeout
         http_client = await self._get_http_client()

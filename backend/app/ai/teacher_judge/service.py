@@ -243,8 +243,11 @@ async def summarize_conversation(
             "model": chat_transport.settings.VLLM_MODEL_NAME,
             "messages": formatted,
             # A memory note does not need the full 4096-token chat budget.
-            "max_tokens": min(chat_transport.settings.VLLM_CHAT_MAX_TOKENS, 768),
-            "temperature": 0.2,
+            "max_tokens": min(
+                chat_transport.settings.VLLM_CHAT_MAX_TOKENS,
+                chat_transport.settings.VLLM_SUMMARY_MAX_TOKENS,
+            ),
+            "temperature": chat_transport.settings.VLLM_SUMMARY_TEMPERATURE,
             "top_p": chat_transport.settings.VLLM_TOP_P,
             "top_k": chat_transport.settings.VLLM_TOP_K,
             "repetition_penalty": chat_transport.settings.VLLM_REPETITION_PENALTY,

@@ -71,13 +71,41 @@ Every variable is listed in the [environment variable reference](/operations/env
 
 Proxmox connections are **not** environment variables. They are entered in the setup wizard or on the "PVE Management" page and stored encrypted; the legacy `PROXMOX_*` variables are ignored.
 
-### System AI model profiles
+### System AI model routes
 
-The built-in assistants send every request through the model's contract in `backend/config/llm-model-profiles.yaml`. The model key must match `VLLM_MODEL_NAME` and the upstream served model ID exactly; a model without a key is rejected before inference instead of falling back to a guessed model family, so add or rename a key when your deployment serves another ID.
+Nothing has to be registered per model. When the backend starts, it works out once whether `VLLM_MODEL_NAME` can turn reasoning off, and every System AI call follows the result:
 
-- The contract decides thinking for every System AI call, including the adherence check: GPT-OSS sends `reasoning_effort=low`, Gemma sends `chat_template_kwargs.enable_thinking=false`, and `Qwen/Qwen3.8-27B` sends `chat_template_kwargs={"enable_thinking": true, "reasoning_effort": "low"}` because its [chat template](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/chat_template.jinja) otherwise defaults to `xhigh`. Legacy `enable_thinking` / `reasoning_effort` inputs do not override it; other template kwargs are kept.
-- It also lists the JSON response formats and tool-choice modes the model supports. Sampling, token budgets and timeouts stay in `backend/config/system-ai.json`; with thinking enabled, the adherence check's 128-token budget may not be enough, so check real output after switching models.
-- The file is part of the backend image: after editing it, run `docker compose up -d --build backend worker`.
+| Route | When | Parameters |
+|---|---|---|
+| Non-thinking | The model can disable reasoning (Gemma, Qwen and other hybrid models) | Each feature's `vllm` block in `backend/config/system-ai.json` |
+| Thinking | The model always reasons (GPT-OSS, NemoChonk / `BIRC-LLM`) | `vllm` with the feature's `vllm_thinking` block on top: `thinking: low`, `temperature`/`top_p` 1.0 (`teacher_judge` uses `temperature` 0.82), `top_k: -1` and an 8192-token reasoning reserve added to `max_tokens` |
+
+The adherence check has the same two routes in the `adherence_check` block (non-thinking 0.2 / 0.95 / `top_k` 64 with a 20 s timeout; thinking `low` / 1.0 / 1.0 / `min_p` 0.005 with a 60 s timeout and the 8192-token reserve; both routes use `max_tokens` 256). A feature's `vllm.max_request_tokens` caps the `max_tokens` actually sent (output budget plus reserve); `teacher_judge` sets it to 20000, the other features leave it `null` (no cap).
+
+Per-request sampling and timeouts are also set only in `vllm`; `vllm_thinking` does not override them, so both routes send the same values: `teacher_judge` attachment extraction uses `extraction_temperature` 0.0 and `extraction_max_tokens` 8192 (capped by `max_tokens`), the conversation-memory summary uses `summary_temperature` 0.2 and `summary_max_tokens` 768 (capped by `chat_max_tokens`); the `pve_log` tool loop uses `tool_temperature` 0.1; `template_recommendation` quick planning uses `planner_timeout` 60 s (capped by `timeout`).
+
+How the route is decided, in order:
+
+1. LiteLLM `/v1/model/info` when it says whether the model supports `reasoning_effort: none`, and which reasoning levels it accepts.
+2. The generated file `backend/config/model-capabilities.json`, written after a successful decision. It is not version-controlled or baked into images; delete it to decide again.
+3. A probe with a short real request: one request when the model disables reasoning, two when it does not. The error of a rejected request is used to find the accepted form (template kwargs or a different level, and sampling parameters the model refuses); at most about 10 requests.
+4. If none of these settles it, System AI requests for that model fail closed with an error that names the model. A failed model is retried at most once every 60 s.
+
+A request built before the model is decided waits up to 30 s for the decision. It is sent only if its parameters are still right for the decided route; otherwise it fails, and the next request uses the decided parameters.
+
+Check a model by hand (it sends the probe requests and writes the generated file):
+
+```bash
+cd backend && uv run python -m app.infrastructure.ai.model_capabilities --probe
+```
+
+The output lists each step, the requests sent, the decided capabilities and any setting that conflicts with them.
+
+#### Custom values
+
+Set `"route_mode": "custom"` at the top of `system-ai.json` to apply overrides: `vllm_custom` in a feature block and `custom` in `adherence_check`. They override only the fields they name, on whichever route the model takes; `auto` ignores them. An override the model cannot honour, such as `"thinking": "none"` on a model that always reasons, makes System AI requests fail with a message that names the section and field, for example `teacher_judge.vllm_custom.thinking='none': model cannot disable reasoning`.
+
+`system-ai.json` is part of the backend image: after editing it, run `docker compose up -d --build backend worker`.
 
 ## 3. Start the stack
 

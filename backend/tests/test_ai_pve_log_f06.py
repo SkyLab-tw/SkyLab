@@ -13,13 +13,13 @@ def test_admin_prompt_limits_scope_and_uses_operator_anomaly_rules():
     prompt = pve_chat_module._SYSTEM_PROMPT
 
     assert "問題 A 不得自行" in prompt
-    assert "不要列出正常資源" in prompt
-    assert "不要為了讓回答看起來完整而額外呼叫工具" in prompt
+    assert "不列出正常資源" in prompt
+    assert "不得為了讓回答看起來完整而額外呼叫工具" in prompt
     assert "節點 CPU、記憶體、磁碟使用率達 100% 滿載" in prompt
     assert "VM/LXC 的 stopped、關機" in prompt
     assert "滿載都視為正常狀態" in prompt
     assert "額外錯誤或故障訊號" in prompt
-    assert "同一問題範圍內使用 tools 做必要的下一步診斷" in prompt
+    assert "同一問題範圍內使用工具做下一步診斷" in prompt
     assert "不得自行擴張成修復或變更操作" in prompt
     assert "**建議操作：**" in prompt
     assert "不得把收集錯誤算成特定 VM/LXC" in prompt
@@ -27,9 +27,9 @@ def test_admin_prompt_limits_scope_and_uses_operator_anomaly_rules():
     assert "只保留「異常」" in prompt
     assert "判定規則是內部回答準則" in prompt
     assert "stopped 視為" in prompt
-    assert "只有使用者明確詢問判定標準時才說明" in prompt
+    assert "只有管理員明確詢問判定標準時才說明" in prompt
     assert "結論 → 主要證據 → 建議下一步" in prompt
-    assert "依使用者問的是狀態、清單還是原因決定格式" in prompt
+    assert "依管理員問的是狀態、清單還是原因決定格式" in prompt
     assert "使用此工具不代表必須輸出完整報告" in prompt
     assert "可能原因一律標「待確認」" in prompt
     assert "未詢問原因、" in prompt
@@ -280,6 +280,7 @@ async def test_chat_does_not_collect_full_snapshot_for_storage_tool(monkeypatch)
             VLLM_MODEL_NAME="test-model",
             VLLM_TIMEOUT=30,
             VLLM_CHAT_MAX_TOKENS=4096,
+            VLLM_TOOL_TEMPERATURE=0.1,
             VLLM_ENABLE_THINKING=False,
         ),
     )

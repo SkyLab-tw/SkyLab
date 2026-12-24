@@ -668,6 +668,7 @@ async def test_agent_and_resumed_history_receive_complete_statistics(
             VLLM_TIMEOUT=30,
             VLLM_CHAT_MAX_TOKENS=4096,
             VLLM_ENABLE_THINKING=False,
+            VLLM_TOOL_TEMPERATURE=0.1,
         ),
     )
     monkeypatch.setattr(
@@ -732,7 +733,7 @@ def test_list_tools_expose_paging_arguments_and_the_prompt_explains_them() -> No
 
     prompt = pve_chat_module._SYSTEM_PROMPT
     assert "by_status、by_type、by_node 是全部符合條件資源的統計" in prompt
-    assert "用 sort_by 與\n  limit 讓工具排序" in prompt
+    assert "用 sort_by 與 limit 讓工具排序" in prompt
     # 分頁不是截斷，但也不能只看第一頁就說全部正常
     assert "next_offset 不是 null）不算截斷，但沒取回的列不能當成已確認" in prompt
     # 通用的截尾保護還在，規則照舊

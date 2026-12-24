@@ -32,3 +32,6 @@ node_modules
 frontend/blob-report
 frontend/test-results
 backend/htmlcov
+
+# System AI 模型能力判斷的生成檔：每個環境各自判斷，不帶進映像
+backend/config/model-capabilities.json*
