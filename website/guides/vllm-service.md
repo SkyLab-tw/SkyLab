@@ -67,8 +67,11 @@ bash ./start_single_model.sh   # same as: python main.py single --env-file .env.
 ```
 
 The script starts the service in the background, writes the output to `logs/main.log` and the launcher
-PID to `.runtime/single-model.pid`. If that PID is still running, starting again only reports the
-existing process.
+PID to `.runtime/single-model.pid`. If that PID is still running, the script checks its command line
+first: if it is a launcher that is stopping, it waits for it to finish (up to 600 seconds) before
+starting a new one; if it is the same service and not stopping, starting again only reports the
+existing process. If the new process exits immediately after launch (for example because a pre-launch
+check failed), the script reports the failure and exits with a non-zero status.
 
 The backend's built-in AI features then use (root `.env`):
 

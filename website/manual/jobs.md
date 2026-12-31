@@ -21,7 +21,7 @@ The **Background Jobs** button with the bell icon in the sidebar is a quick view
 ### Filter the list
 
 1. Use the type bar to show one kind of task: **All Types**, **VM Request**, **Spec Change**, **Deletion**, **Template**, **Reset**, **Batch provisioning**, **Backup** or **Restore backup**.
-2. Use the status bar to show one state: **All Statuses**, **In Progress**, **Pending**, **Running**, **Completed**, **Failed**, **Blocked** or **Cancelled**. **In Progress** covers Pending, Running and Blocked.
+2. Use the status bar to show one state: **All Statuses**, **In Progress**, **Pending**, **Running**, **Completed**, **Failed**, **Rejected**, **Blocked** or **Cancelled**. **In Progress** covers Pending, Running and Blocked.
 3. If nothing matches, the page says "No tasks match the filter"; click **Clear filters** to go back to all tasks.
 
 ![Filter the list (numbers match the steps above)](/manual-shots/en/jobs/s02.webp)
@@ -31,7 +31,7 @@ The **Background Jobs** button with the bell icon in the sidebar is a quick view
 1. Click any row. A dialog opens with the task name as its title and the task ID underneath.
 2. The status line shows the status, the progress percentage and "Initiated by" with the applicant's email.
 3. **Created**, **Updated** and **Completed** show the timing.
-4. **Message** shows the latest message from the task, **Details** lists the task's own fields (for example node, name, requested CPU and memory, expiry date), **Error** shows the error output of a failed task and **Output** shows its output.
+4. **Message** shows the latest message from the task, **Details** lists the task's own fields (for example node, name, requested CPU and memory, expiry date), and **Error** shows the error output of a failed task. For a VM request that failed while the machine was being created, only administrators see the original error in **Error**; everyone else sees no **Error** section, and **Message** shows "The machine could not be created. Please contact an administrator." instead.
 5. While the task is still pending, running or blocked, the dialog refreshes every 3 seconds. Close it with the close button.
 
 ![Open the details of a task (numbers match the steps above)](/manual-shots/en/jobs/s03.webp)
@@ -59,7 +59,7 @@ The **Background Jobs** button with the bell icon in the sidebar is a quick view
 | Field | Meaning | Notes |
 | --- | --- | --- |
 | Type | What kind of work the task does | VM Request, Spec Change, Deletion, Template, Reset, Batch provisioning, Backup, Restore backup |
-| Status | **Pending**, **Running**, **Completed**, **Failed**, **Blocked** or **Cancelled** | **Blocked** means the task waits for a person, for example an approved spec change the applicant still has to apply |
+| Status | **Pending**, **Running**, **Completed**, **Failed**, **Rejected**, **Blocked** or **Cancelled** | **Blocked** means the apply was interrupted and must be applied again; an approved spec change waiting for the applicant to apply shows as **Pending** |
 | Progress | Percentage reported by the task | — |
 | Applicant | Email of the person who started the task | — |
 | Desktop notifications | System notifications while the tab is in the background or closed | Needs the site to be opened over https or localhost |

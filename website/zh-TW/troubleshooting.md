@@ -30,7 +30,7 @@ uv run python -m scripts.rotate_secret_key --apply    # 重新加密並更新 ..
 
 ### 開發時 MailCatcher 收不到任何郵件
 
-從伺服器複製來的 `.env` 帶著 `SMTP_PORT=587` 與 `SMTP_TLS=True`，而 MailCatcher 聽的是 1025 且不走 TLS。拿掉那幾行，或設 `SMTP_HOST=mailcatcher`、`SMTP_PORT=1025`、`SMTP_TLS=False`。
+從伺服器複製來的 `.env` 帶著 `SMTP_PORT=587` 與 `SMTP_TLS=True`，而 MailCatcher 聽的是 1025 且不走 TLS。Compose 不會自動改用 MailCatcher，要在 `.env` 設齊四個值：`SMTP_HOST=mailcatcher`、`SMTP_PORT=1025`、`SMTP_TLS=False` 與 `EMAILS_FROM_EMAIL`。
 
 ### 在主機上跑後端出現「SSH backend is unavailable」
 

@@ -29,7 +29,7 @@ The page has three tabs: **Profile**, **Appearance** and **About**. The **Profil
 ### Edit your name, email or avatar URL
 
 1. In the **Profile** card, click **Edit**.
-2. Change **Name** (up to 30 characters), **Email**, or **Avatar URL** (a link starting with `http://` or `https://`, or a path starting with `/`).
+2. Change **Name** (up to 30 characters), **Email**, or **Avatar URL** (a link starting with `https://`, or a path starting with `/`; `http://` is not supported).
 3. Click **Save**, or **Cancel** to discard the changes.
 
 If you changed the email, SkyLab sends a verification link to the new address and shows "Waiting for verification at `<email>`. Your current email is still in use." Open the link from the new inbox to finish the change (see [Signing in](/manual/login#confirm-a-new-email-address)). To request an email change you must enter your current password; if two-factor authentication is enabled, enter the 6-digit code from your authenticator app as well.
@@ -158,7 +158,7 @@ The **Feedback** card on the **About** tab is the same form, and you can send fr
 | --- | --- | --- |
 | Name | Your display name | Up to 30 characters |
 | Email | Your sign-in email | Not editable for LDAP or Google accounts; a change needs verification |
-| Avatar URL | Address of your avatar image | `http(s)://…` or a path starting with `/` |
+| Avatar URL | Address of your avatar image | `https://…` or a path starting with `/` (`http://` is not supported) |
 | Current Password | Your present SkyLab password | Required to change the password |
 | New Password | The new SkyLab password | 8–128 characters with uppercase, lowercase, number and symbol; must differ from the current one |
 | Primary Color | Main accent color | Stored in this browser |

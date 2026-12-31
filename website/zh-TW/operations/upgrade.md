@@ -129,6 +129,7 @@ migration 直接連 PostgreSQL、不經 PgBouncer，因為它要在長交易裡�
 | --- | --- |
 | LDAP 連線會驗證伺服器憑證與主機名稱 | 把校內 CA 掛進 `backend` 與 `worker` 並設 `LDAP_CA_CERT_FILE`，見[部署指南](/zh-TW/guides/deployment#_6-ldap-active-directory-over-tls)。 |
 | SMTP 連線會驗證伺服器憑證與主機名稱 | 郵件伺服器用私有 CA 或自簽憑證時，把校內 CA 掛進 `backend` 與 `worker` 並設 `SMTP_CA_CERT_FILE`，見[部署指南](/zh-TW/guides/deployment#smtp-over-tls)。使用 465 埠的 `SMTP_SSL=true` 時也要把 `SMTP_TLS` 設成 `false`：兩者同時為 true 時 backend 拒絕啟動。 |
+| Compose 不再把空的 `SMTP_HOST` 補成 MailCatcher | 靠舊預設收信的本機環境升級後不寄信。要繼續用 MailCatcher，在 `.env` 設 `SMTP_HOST=mailcatcher`、`SMTP_PORT=1025`、`SMTP_TLS=False`、`SMTP_SSL=False` 與 `EMAILS_FROM_EMAIL`；不是 `local` 時主機是 `mailcatcher` 視同未設定寄信。 |
 | `SECRET_KEY` 同時加密儲存的憑證 | 絕不手改，用 `backend/scripts/rotate_secret_key.py` 輪替。 |
 | 閘道從 HAProxy／Traefik／certbot 改為 nginx，憑證由管理員自備 | 在 Debian 13 的閘道重跑安裝程式（會停掉舊的 HAProxy／Traefik 服務），再到「閘道 VM」頁的「HTTPS 憑證」分頁填憑證路徑。certbot 已簽好的憑證可以沿用：填 `/etc/letsencrypt/live/<名稱>/fullchain.pem` 與 `privkey.pem`，之後要自己續期。 |
 | Proxmox 設定從 `.env` 移到逐連線紀錄 | `PROXMOX_*` 變數已不讀，到「PVE 管理」頁設定連線。 |

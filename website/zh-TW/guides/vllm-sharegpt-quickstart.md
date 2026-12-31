@@ -10,9 +10,9 @@
 | LiteLLM（預設） | `--target litellm` | `LITELLM_BASE_URL`，預設 `http://127.0.0.1:4000/v1` | `LITELLM_API_KEY` 或 `AI_API_API_KEY` 環境變數，否則讀 repo 根目錄 `.env` 的 `AI_API_API_KEY` |
 | 單模型 vLLM | `--target single` | `.env.interface` 的 `API_HOST`／`API_PORT` | `.env.interface` 的 `API_KEY` |
 
-`--target gateway` 是 `litellm` 的舊名稱。未指定 `--model` 時，LiteLLM 目標會取 `/v1/models` 依字母
-排序後的第一個模型 ID（取不到清單時改讀 `models.json` 的 alias）；單模型目標送 `SERVED_MODEL_NAME`
-（未設定時送模型路徑）。
+`--target gateway` 是 `litellm` 的舊名稱。未指定 `--model` 時，LiteLLM 目標會先排除不能做
+chat completions 的模型，再取 `/v1/models` 依字母排序後的第一個可聊天模型 ID（取不到清單時改讀
+`models.json` 的可聊天模型 alias）；單模型目標送 `SERVED_MODEL_NAME`（未設定時送模型路徑）。
 
 ## 快速開始
 
@@ -83,6 +83,8 @@ python3 run_sharegpt_benchmark.py test_datasets/ShareGPT_V3_unfiltered_cleaned_s
     總測試數:      1000
     成功測試:      998
     失敗測試:      2
+    實際嘗試總數:  1002
+    429 限流次數:  1
     併發數:        50
     總耗時:        45.32s
 ────────────────────────────────────────────────────────────────────────────────
@@ -125,6 +127,7 @@ python3 run_sharegpt_benchmark.py test_datasets/ShareGPT_V3_unfiltered_cleaned_s
 ```
 
 JSON 報告寫到 `benchmark_results/sharegpt_bench_<時間戳>.json`（已由 Git 忽略）。
+全部測試失敗時報告仍會儲存，程式以狀態碼 1 結束。
 
 ## 常見問題
 

@@ -30,7 +30,7 @@ On a database with no Proxmox connection every scheduler task fails and says so.
 
 ### Nothing arrives in MailCatcher during development
 
-An `.env` copied from a server carries `SMTP_PORT=587` and `SMTP_TLS=True`. MailCatcher listens on 1025 without TLS. Remove those lines or set `SMTP_HOST=mailcatcher`, `SMTP_PORT=1025`, `SMTP_TLS=False`.
+An `.env` copied from a server carries `SMTP_PORT=587` and `SMTP_TLS=True`, and MailCatcher listens on 1025 without TLS. Compose does not fall back to MailCatcher, so set all four values in `.env`: `SMTP_HOST=mailcatcher`, `SMTP_PORT=1025`, `SMTP_TLS=False` and `EMAILS_FROM_EMAIL`.
 
 ### Running the backend on the host fails with "SSH backend is unavailable"
 

@@ -29,7 +29,7 @@ Class Management lists the classes you teach as tickets, from planning through r
    - **Planning** — still being set up.
    - **Building** — pending review or provisioning.
    - **Needs attention** — appears only when some class has machines that failed to build.
-   - **Ready to teach** — the class is active.
+   - **Ready for class** — the class is active.
 2. Type a class name in **Search classes**.
 3. Ended classes are hidden. Tick **Show ended (N)** to list them; the option appears only when there are ended classes.
 
@@ -60,7 +60,7 @@ Each ticket shows:
 
 1. Tick the box in the top-right corner of one or more tickets. Ended classes cannot be selected. Shift-click selects a range.
 2. The toolbar turns into a batch bar showing **N selected**, with a select-all box and **Archive and reclaim**.
-3. Click **Archive and reclaim**. The confirmation lists the classes (the first five names, then "and N more") and the total number of machines.
+3. Click **Archive and reclaim**. The confirmation lists the classes (the first five names, then "and N more") and the number of machines already built.
 4. Confirm. Progress shows as **Archiving… N of M**.
 5. When it finishes:
    - **Archived N class(es); reclaim has been requested** — done.

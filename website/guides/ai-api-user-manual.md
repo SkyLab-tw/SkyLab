@@ -473,7 +473,7 @@ How the fair queue works:
 - Each model releases one request every `60 ÷ (model capacity × 0.9)` seconds, and never more requests in progress than its processing seats; when the seats are full, requests wait their turn until one finishes. Unlimited models (`litellm.rpm: false`) skip the interval and the seats and only queue when 256 requests are in progress across all models. The queue takes turns between users: everyone's **first** request goes ahead of anyone's **second** request, and one user's requests are handled in the order they were sent.
 - Each model queues at most "releases per minute × 110 ÷ 60" requests (what can be released within 110 seconds, leaving 10 seconds for later users who move ahead under the turn-taking rule). When the queue is full and the new request's user has fewer requests queued for this model than the user with the most, that user's **newest** request gives up its place (gets 503) and the new request goes in; otherwise the new request gets 503. Users who send many requests at once are the first to give way.
 - A request that waits more than 120 seconds gets 503 and is never sent to the model; if the client disconnects, the request leaves the queue.
-- At most 64 requests can be at the entrance before queueing at the same time, and at most 300 can be queued or in progress in total; beyond that the response is also 503.
+- At most 64 requests can be at the entrance before queueing at the same time, and at most 300 can be queued or in progress in total; beyond that the response is also 503. The entrance also has per-key and per-account limits: at most 32 requests in the entrance stage (authentication and receiving the body) for one key, and at most 32 generation requests from one account reading their bodies at the same time; exceeding either also returns 503.
 - The 503 has `code` `server_busy` and a `Retry-After` estimated from the queue length; wait for it before retrying instead of resending immediately.
 - Time limits: at most 120 seconds of queueing; once released, a request runs to completion, with at most 30 minutes of generation.
 - If the result is ready within 30 seconds of release, the response is unchanged. After 30 seconds the backend first returns HTTP 200 and then sends keepalive data every 15 seconds, so proxies along the way do not drop an idle connection: an SSE comment `: keep-alive` for streaming, a newline before the JSON body for non-streaming. Standard SSE parsers and JSON parsers skip them; the OpenAI SDK needs nothing extra.
@@ -505,9 +505,12 @@ unset AI_API_SMOKE_KEY
 `verify-litellm-staging.sh` needs curl and jq; it checks that the gateway's model list equals the aliases
 in `models.json`, that every deployment is healthy and that the backend container reaches the gateway.
 `verify-ai-api-cutover.sh` needs curl and python3; it lists the models visible to the key and sends one
-short non-streaming chat completion to each, so it consumes a little model usage (use a dedicated test
-key). It does not test streaming, `/completions` or `/responses`. Run `unset CAMPUS_AI_API_KEY` when you
-are done.
+short non-streaming request to each: a chat completion for chat models and an embeddings request for
+embedding models, so it consumes a little model usage (use a dedicated test key). Embedding models are
+recognised from the `mode` or `supported_endpoints` fields in the model list; set
+`AI_API_SMOKE_EMBEDDING_MODELS` (comma- or space-separated model IDs) for embedding models the model
+list does not identify that way. It does not test streaming, `/completions` or `/responses`. Run
+`unset CAMPUS_AI_API_KEY` when you are done.
 
 ### Live health check (points, queueing, long-output keepalive)
 

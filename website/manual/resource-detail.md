@@ -75,7 +75,7 @@ In **Connection & Credentials** on the Overview tab:
 6. When the notice turns to "Approved · Ready to Apply", click **Apply New Specs** and confirm **Shut down and apply**. A running VM is shut down, reconfigured and started again (about 1–3 minutes). Container CPU and memory changes apply live without a restart. Save your work inside the machine first.
 7. While the change is being applied the notice reads **Applying** and updates by itself.
 
-If the apply fails or is interrupted by a service restart, the notice shows the reason and an **Apply Again** button. **Cancel Request** withdraws a request that is pending, ready, or failed. You can also apply or cancel from [My Requests](/manual/my-requests). While the machine is suspended for suspected mining, clicking **Apply New Specs** is refused; the request is kept, and you can apply it once an administrator has cleared the machine (see [Limits and behaviour to know](#limits-and-behaviour-to-know)).
+If the apply fails, the notice shows the reason and an **Apply Again** button. If it is interrupted by a service restart, the notice shows the reason, but **Apply Again** does not appear until the protection period ends (about 30 minutes, longer for a GPU change that has to move the machine); wait for the protection period to end, then the button appears. **Cancel Request** withdraws a request that is pending, ready, or failed. You can also apply or cancel from [My Requests](/manual/my-requests). While the machine is suspended for suspected mining, clicking **Apply New Specs** is refused; the request is kept, and you can apply it once an administrator has cleared the machine (see [Limits and behaviour to know](#limits-and-behaviour-to-know)).
 
 Administrators see **Apply Changes** instead: the change is applied at once without a request (a running VM needs a reboot before CPU and memory changes take effect).
 
@@ -87,7 +87,7 @@ GPUs are requested separately, on the **GPU** card under this form; see "Request
 
 The **Snapshots** tab appears only when the storage holding the machine's disks supports snapshots.
 
-1. Click **Create Snapshot**. Enter a **Name** (required, up to 40 characters) and an optional **Description**, then click **Create**.
+1. Click **Create Snapshot**. Enter a **Name** (required; 2 to 40 characters, starting with an English letter and using only English letters, digits, underscores and hyphens) and an optional **Description**, then click **Create**.
 2. To go back to a snapshot, click **Restore** on its row and confirm. Changes made after that snapshot are lost.
 3. To remove one, click **Delete** and confirm. This cannot be undone.
 
@@ -289,7 +289,7 @@ Administrators change GPUs directly on this card. Each GPU the machine has gets 
 | GPU: **Select GPU** | The GPU you ask for | VMs only; only GPUs in the machine's PVE cluster. **No GPU** asks to remove the current one |
 | GPU: **vGPU Profile** | The size of a vGPU | Only for GPUs that offer several sizes; the smallest that can be created is preselected |
 | GPU: **Reason for Request** | Why you need the GPU | At least 10 characters; administrators have no reason field |
-| Snapshot **Name** | Snapshot identifier | Required, up to 40 characters; `skylab-init` and names starting with `mining-` are reserved |
+| Snapshot **Name** | Snapshot identifier | Required, 2 to 40 characters, starting with an English letter and using only English letters, digits, underscores and hyphens; `skylab-init` and names starting with `mining-` are reserved |
 | Snapshot **Description** | Free text | Up to 255 characters |
 | Backup **Description** | Free text | Up to 120 characters |
 | Extension **Change to no expiry** | Ask to remove the expiry date | Teachers only; no date to enter once ticked, and an administrator still reviews it |

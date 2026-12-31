@@ -62,7 +62,7 @@ Every variable is listed in the [environment variable reference](/operations/env
 | `REDIS_ENABLED`, `REDIS_URL` | keep `true` in containers |
 | `VLLM_BASE_URL`, `VLLM_API_KEY`, `VLLM_MODEL_NAME` | the model used by the built-in AI assistants ("System AI") |
 | `AI_API_BASE_URL`, `AI_API_API_KEY`, `AI_API_PUBLIC_BASE_URL`, `LITELLM_RUNTIME_*` | the user-facing AI API through LiteLLM; `AI_API_API_KEY` is a restricted service key, never the master key |
-| `SMTP_*`, `EMAILS_FROM_EMAIL` | outgoing mail (registration verification, alert emails); the server certificate is verified, see [SMTP over TLS](#smtp-over-tls) below; without `SMTP_HOST` mail goes to the MailCatcher container, which is only for local development |
+| `SMTP_*`, `EMAILS_FROM_EMAIL` | outgoing mail (registration verification, alert emails); the server certificate is verified, see [SMTP over TLS](#smtp-over-tls) below; if `SMTP_HOST` or `EMAILS_FROM_EMAIL` is empty, the platform sends no mail and email registration and email changes are unavailable; the template defaults to MailCatcher for local development only, by explicitly setting `SMTP_HOST=mailcatcher`, `SMTP_PORT=1025`, `SMTP_TLS=False`, `SMTP_SSL=False` and `EMAILS_FROM_EMAIL=noreply@example.com`, and outside `local` a `mailcatcher` host counts as no mail configured |
 | `GOOGLE_CLIENT_ID` | Google OAuth Client ID, also baked into the frontend image at build time; the Google Cloud "Audience" setting decides which accounts may log in, see [Registration settings and Google login](/guides/registration-and-google-login) |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile on password / LDAP login and sign-up; enabled only when both are set |
 | `LDAP_CA_CERT_FILE` | CA for LDAP/AD over TLS, see below |

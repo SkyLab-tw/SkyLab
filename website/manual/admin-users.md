@@ -46,7 +46,7 @@ This switch is separate from self-registration and needs no mail server. When it
 ### Approve or reject a pending registration
 
 1. Look at the **Pending registrations** panel. The number in the title is how many accounts are waiting. The panel starts collapsed; click the title to show the accounts.
-2. For each account, click **Approve** to let it sign in, or **Reject** to leave it unusable.
+2. For each account, click **Approve** to let it sign in, or **Reject** to leave it unusable. Clicking **Reject** first asks for confirmation; a rejected account can't sign in, and the same email address can't register again. If you reject by mistake, click the check-mark icon, **Re-approve registration**, on that account's row in the user list.
 3. When nothing is pending, the panel shows "No registrations await review".
 
 Click the **Pending registrations** title again to collapse the panel; the number in the title stays visible while it is collapsed. The browser on this computer remembers whether you left it open the next time you come back.
@@ -85,7 +85,7 @@ To change this person's AI API limits, expand **AI API quota** before clicking *
 2. Untick **Enable account** to disable it, or tick it to enable it again.
 3. Click **Save**.
 
-A disabled account cannot sign in until it is enabled again. **Enable account** is locked for accounts that have not finished registration (email not verified yet, awaiting approval, or rejected); use **Approve** in the pending list for accounts waiting for review.
+A disabled account cannot sign in until it is enabled again. **Enable account** is locked for accounts that have not finished registration (email not verified yet, awaiting approval, or rejected); use **Approve** in the pending list for accounts waiting for review. Use **Re-approve registration** in the user list for rejected accounts.
 
 ![Disable or enable an account (numbers match the steps above)](/manual-shots/en/admin-users/s07.webp)
 

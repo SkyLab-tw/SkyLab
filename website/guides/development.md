@@ -49,7 +49,7 @@ The first start takes a while: `prestart` waits for PostgreSQL and applies 200+ 
 
 ### MailCatcher
 
-With Compose the backend is pointed at MailCatcher (`SMTP_HOST=mailcatcher`, port 1025) unless you set `SMTP_HOST` in `.env`. Every email the backend sends (password reset, new accounts, alerts, governance notices) shows up at http://localhost:1080. Note that `SMTP_PORT=587` / `SMTP_TLS=True` from a copied production `.env` will make MailCatcher miss the mail.
+Compose does not point the backend at MailCatcher by default. To use it, set all four values in `.env`: `SMTP_HOST=mailcatcher`, `SMTP_PORT=1025`, `SMTP_TLS=False` and `EMAILS_FROM_EMAIL`. Every email the backend sends (password reset, new accounts, alerts, governance notices) then shows up at http://localhost:1080. Note that `SMTP_PORT=587` / `SMTP_TLS=True` from a copied production `.env` will make MailCatcher miss the mail.
 
 ## Running services on the host
 

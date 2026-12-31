@@ -1,6 +1,6 @@
 # Firewall
 
-The Firewall page draws your machines as a topology map: every line is a connection the firewall allows, such as a service exposed to the outside, a machine allowed to reach the internet, or two machines allowed to talk. From here you add and remove connections, publish services by URL or external port, and view or edit each machine's own firewall rules. Sidebar: Network → Firewall. Path: `/firewall`.
+The Firewall page draws your machines as a topology map: every line is a connection the firewall allows, such as a service exposed to the outside, a machine allowed to reach the internet, or two machines allowed to talk. From here you add, edit and remove connections, publish services by URL or external port, and view or edit each machine's own firewall rules. Sidebar: Network → Firewall. Path: `/firewall`.
 
 ## Who can use it
 
@@ -82,6 +82,16 @@ To change search engine indexing later, click the line from **Internet** to the 
 
 ![Expose a service to the outside (numbers match the steps above)](/manual-shots/en/firewall/s06.webp)
 
+### Edit a published service
+
+1. Click the line from **Internet** to the machine to open **Connection details**.
+2. Click the edit button beside one of its ports. The dialog opens with that port's current settings.
+3. Change the URL, the external port, or how the service is published, then save. Only that one port's publication changes; the other ports on the line are untouched.
+
+If applying the new settings fails, the platform tries to restore the original service instead of leaving the port unpublished.
+
+The same edit button appears in the resource detail page's firewall card for a machine you can manage.
+
 ### Write a raw firewall rule
 
 1. Choose **Write a rule myself** (or click **Add Rule** in a machine's rules panel, which opens this directly with the machine fixed).
@@ -111,7 +121,7 @@ On a class machine, a student sees "This is a class machine. Rules are view-only
 ### Delete a connection
 
 1. Click the line to open **Connection details**.
-2. Click **Delete connection** and confirm with **Delete**. Every port the connection opened is removed.
+2. Click **Delete connection** and confirm with **Delete**. Every port the connection opened is removed. When deleting a connection between two machines, the reverse-direction connection is deleted too, and the confirmation dialog lists its ports (connections managed by an environment template are not affected).
 
 Deleting the line from a machine to the **Internet** stops the machine from initiating outbound connections; only explicitly created machine-to-machine connections (and outbound allow rules you wrote yourself) remain usable. Creating **Let a machine reach the internet** again restores access.
 

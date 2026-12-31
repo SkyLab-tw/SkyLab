@@ -158,7 +158,7 @@ These are the rules of the AI Check workflow (the full rules, in Chinese, are in
 - **Checks only look; they do not change the machine.** Starting, restarting or enabling a service is not part of a check. Reading a file collects its text up to a size limit; it is not a download of binary files or whole directories.
 - **Scripts are built only when no item is Missing info or Teacher review / can't run.** Items are rechecked as a whole every time you build.
 - **The active script set stays until a new build succeeds.** If you change the checklist after building, the notice says the changes await a successful build and runs keep using the previous set. If any machine's script fails to build or fails validation, no part of the new set is kept.
-- Runs require a published week and an active script set. Machines must be on; students whose machines are off are marked as not run.
+- Runs require a published week and an active script set. Machines must be on; a powered-off machine is skipped and marked **Error: powered off**.
 - If you switch tabs, change week, or go back to class management with an unsaved proposal, message, attachment or review, you are asked before leaving.
 
 ## Related

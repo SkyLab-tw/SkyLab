@@ -251,7 +251,9 @@ function changelogPage(locale, commits) {
   return lines.join('\n')
 }
 
-const isMainModule = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url))
 if (isMainModule) {
   write('operations/environment.md', environmentPage('en'))
   write('zh-TW/operations/environment.md', environmentPage('zh-TW'))

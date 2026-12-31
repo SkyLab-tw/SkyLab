@@ -126,7 +126,7 @@ The frontend uses the following five semantic colours. **Amber is reserved for t
 
 For the darker hover state of destructive actions use `--color-danger-dark` (`#b91c1c`).
 
-> **Exception**: terminal-style content areas stay dark and do not follow the theme — the VNC / xterm screen background (ConsoleDialog and Classroom's `#1e1e1e`), the task log output area (Jobs `dialogOutput`), and the white backgrounds of the error-page illustrations (`NotFoundPage`'s cloud, `CrashState`'s application window and `ConnectionLostState`'s cloud and window are all `#fff`, and their inner colour blocks are also mixed against `#fff` — the illustration is the same image in both themes; in light mode the outline comes from a drop-shadow).
+> **Exception**: terminal-style content areas stay dark and do not follow the theme — the VNC / xterm screen background (ConsoleDialog and Classroom's `#1e1e1e`), and the white backgrounds of the error-page illustrations (`NotFoundPage`'s cloud, `CrashState`'s application window and `ConnectionLostState`'s cloud and window are all `#fff`, and their inner colour blocks are also mixed against `#fff` — the illustration is the same image in both themes; in light mode the outline comes from a drop-shadow).
 >
 > **Exception**: sample code blocks (the code samples in the AI API quick start and the code blocks inside API chat replies) keep a fixed dark background and do not follow the theme, mirroring a dark VS Code editor; use the `--color-code-*` palette from `_themes.scss` (bg / header / border / hover / text / muted) and do not define another dark palette inside a page.
 >

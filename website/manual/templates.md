@@ -13,7 +13,7 @@ A template is a read-only master image made from a machine whose software and se
 ## Before you start
 
 - Prepare a source machine (VM or LXC) with everything installed and configured. Creating the template shuts this machine down and it stops being a regular machine, so finish your work on it first.
-- Teachers can only use their own personal machines as a source. Class machines cannot be used: the set you keep for a class you own and a machine you were given as a student in another teacher's class are not listed. Administrators can pick any machine.
+- Teachers can only use their own personal machines as a source. Class machines cannot be used: the set you keep for a class you own and a machine you were given as a student in another teacher's class are not listed, and neither are machines shared with you or quick-practice machines. Administrators can pick any machine except quick-practice machines.
 - If you want the platform to set login passwords on machines made from a VM template, install cloud-init in the VM (cloudbase-init on Windows) and give it a cloud-init drive in PVE. See [Password and cloud-init](#password-and-cloud-init).
 
 ## Step by step
@@ -51,7 +51,7 @@ A machine held because of suspected mining can only be converted by an administr
 
 1. Open the **⋯** menu and choose **Edit / Visibility**.
 2. Change the name, description, visibility, GPU requirement or default CPU and memory.
-3. Upload or remove attachments. In this dialog uploads and removals take effect immediately; a removed attachment moves to the [Recycle Bin](/manual/recycle-bin), and a message reads "Attachment moved to the Recycle Bin; you can restore it within 30 days".
+3. Upload or remove attachments. In this dialog uploads and removals take effect immediately; a removed attachment moves to the [Recycle Bin](/manual/recycle-bin), and a message reads **Moved “`<filename>`” to the recycle bin** with an **Undo** button.
 4. Click **Save Changes**.
 
 Setting the visibility to **Private** removes the template from the request form; machines already made from it are not affected.
@@ -94,7 +94,7 @@ The staging machine gets a new IP address of its own, which is released when you
 ### Delete a template
 
 1. Open the **⋯** menu and choose **Delete Template**.
-2. Click **Confirm Delete**. The template moves to the Recycle Bin right away, and a message reads **Moved template "`<name>`" to the Recycle Bin**.
+2. Click **Confirm Delete**. The template moves to the Recycle Bin right away, and a message reads **Moved “`<name>`” to the recycle bin** with an **Undo** button.
 
 The template disappears from the list, the request form and the clone menus, but its machine and disk on PVE and its attachments are kept. Within 30 days you can restore it from the [Recycle Bin](/manual/recycle-bin) and use it as before. Only when it is deleted forever (or the 30 days are up) are the template's machine, disk and attachments deleted in the background, and that can't be undone. The system refuses the deletion while:
 
@@ -118,7 +118,7 @@ Machines and teaching environments in the Recycle Bin count too. Remove or finis
 | Visibility | **Private** or **Visible to Everyone** | Visible to Everyone lets other teachers clone it and students choose it in the request form |
 | This template needs a GPU | Every machine made from the template must be given a GPU | VM templates only; disabled for LXC |
 | Set default CPU and memory | Default specs for new machines | 1 to 8 cores; 0.5 to 32 GB in 0.5 GB steps. When off, new machines inherit the source machine's CPU and memory |
-| Manual / Attachments | Files for the people who use the template | Up to 10 files, 50 MB each: PDF, Markdown, text, Word, PowerPoint, Excel, OpenDocument, ZIP, PNG, JPG, WebP, GIF, MP4. When creating, files are uploaded after the conversion starts |
+| Manual / Attachments | Files for the people who use the template | Up to 10 files, 50 MB each: PDF, Markdown, text, Word, PowerPoint, Excel, OpenDocument, ZIP, PNG, JPG, WebP, GIF, MP4. The count includes attachments in the Recycle Bin, so deleting an attachment does not free a slot until it is permanently deleted there. When creating, files are uploaded after the conversion starts |
 | Hostname | Name of the cloned machine | Clone only. Optional, up to 63 characters |
 | Count | Number of machines to clone | Clone only. 1 to 50 |
 | Login Password | Password written into the cloned machines | Clone only. Optional, 8 to 64 characters. Not shown when the platform cannot set passwords |
@@ -144,7 +144,7 @@ If it cannot, the template shows the label **Platform can't set password**. The 
 - **Missing on PVE** next to the name means PVE can no longer find the template's machine; it may have been deleted by hand. Clones and requests from it will fail.
 - Cloning is checked against your resource quota, using the specs that will actually be created (the template's defaults when you do not change them).
 - A GPU can only be given to clones of a VM template, and only from the cluster where the template lives.
-- While a template is **Creating** or **Update cycle in progress**, the list refreshes every few seconds; otherwise every 30 seconds.
+- While a template is **Creating** or **Update cycle in progress**, the list refreshes every 4 seconds; otherwise every 30 seconds.
 - Do not delete the staging machine yourself during an update cycle. If it is gone, **Finish Update** is refused; use **Cancel Update Cycle** instead.
 - If finishing an update fails, the template stays in **Update cycle in progress** with the error under its name. You can try **Finish Update** again or cancel the cycle.
 - If the old version cannot be deleted when an update finishes, the template still becomes Ready on the new version, and a warning appears under its name.

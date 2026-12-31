@@ -153,7 +153,7 @@ If a machine failed partway through (for example, creating it timed out or the c
 2. Type the **Topic / task** for the week. This is the title students see on the course page.
 3. Drag files into **Task files** or click to choose them. Each file is saved to the server as soon as its upload finishes. Click **×** next to a file name to move it to the [Recycle Bin](/manual/recycle-bin) immediately; a message reads **Moved "`<file name>`" to the Recycle Bin; you can restore it within 30 days**, and a restored file returns to its week.
 4. Switch the week between **Draft** and **Publish**. Students only see a published week's topic and files; once you publish and save, students on the roster see it right away, without waiting for the machines to be built and whatever the class date is. If the topic is empty when you click **Publish**, the topic field is highlighted and you are asked to add one first.
-5. Click **Save weekly content**. Topics and publishing status are stored only when you save; leaving without saving loses them (uploaded files are already stored).
+5. Click **Save weekly content**. Topics and publishing status are stored only when you save; if you switch tabs or leave the page with unsaved changes, you are asked to confirm first, and leaving without saving loses them (uploaded files are already stored). A published week with an empty topic cannot be saved.
 
 ![Edit weekly content (numbers match the steps above)](/manual-shots/en/class-workspace/s10.webp)
 

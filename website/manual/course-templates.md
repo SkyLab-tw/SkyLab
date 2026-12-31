@@ -10,7 +10,7 @@ A teaching environment is the set of 1 to 3 machines each student gets, plus the
 
 ## Before you start
 
-- Each machine comes from either a ready machine template (see [Templates](/manual/templates)) or a base image (a VM image or an LXC image).
+- Each machine comes from either a ready machine template (see [Templates](/manual/templates)) or a base image (a VM image or an LXC image). A new VM spec can only use a registered, ready platform template; unregistered PVE base images are not listed. Only LXC specs use base images.
 - To publish a service at a URL, an administrator must have set up a public domain (see [Domain Management](/manual/domain)). Without one, only an external port is available.
 - For the full multi-machine workflow, read the [Multi-machine environment SOP](/guides/multi-machine-environment-sop).
 
@@ -51,7 +51,7 @@ A teaching environment is the set of 1 to 3 machines each student gets, plus the
 
 1. In **Machine Configuration**, choose the **Source**:
    - **① Choose an existing template** — pick a ready machine template under **Existing template**.
-   - **② Add a new VM/LXC spec** — pick the **Machine type** (**VM** or **LXC**) and a **Base image**.
+   - **② Add a new VM/LXC spec** — pick the **Machine type** (**VM** or **LXC**), then a ready platform template for a VM or a base image for an LXC.
 2. Click **Add machine**. The machine appears on the topology map and is selected.
 3. Repeat for up to 3 machines; the map shows **N / 3 machines**. At the limit the button reads **Limit reached**.
 

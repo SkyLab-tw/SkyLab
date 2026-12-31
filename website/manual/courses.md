@@ -21,7 +21,7 @@ The student side of a class: the list of courses you are enrolled in, one course
 
 1. In the sidebar, open **Teaching → Courses**. The **My Courses** page lists one ticket per course.
 2. Each ticket shows:
-   - A status label: **In class now**, **Later today**, **Open for practice**, **Done for today** or **Ready to start** (no session scheduled).
+   - A status label: **In class now**, **Later today**, **Open for practice**, **Done for today**, **Course ended** (the whole course has ended or been archived) or **Ready to start** (no session scheduled).
    - The course title and the teacher.
    - **Date**, **Time** and **Room** of the next session, when the teacher has set them.
    - On the stub, **Open course**; the barcode next to it is only decoration and does not show progress.
@@ -115,7 +115,7 @@ Opening the page only shows results; it does not run a check again.
 
 | Field | Meaning | Notes |
 | --- | --- | --- |
-| Ticket status | Where the course is today | **In class now**, **Later today**, **Open for practice**, **Done for today**, **Ready to start** |
+| Ticket status | Where the course is today | **In class now**, **Later today**, **Open for practice**, **Done for today**, **Course ended**, **Ready to start** |
 | Open course | Entry on the ticket stub | Clicking anywhere on the ticket opens the course |
 | Ticket barcode | Decoration on the ticket stub | Does not show progress |
 | Check items | Number of items in the week's tasks | Shown on each week row |

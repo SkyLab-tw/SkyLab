@@ -60,7 +60,7 @@ Machines that belong to a course teaching environment or a quick practice enviro
 1. Click ⋮ (**Power Control**) at the end of the row.
 2. Choose **Start**, **Shutdown**, **Reboot**, **Force stop** or **Force reset**. Only the actions that fit the current state are enabled:
    - **Start** needs a stopped or paused machine.
-   - **Shutdown**, **Reboot** and **Force reset** need a running machine.
+   - **Shutdown**, **Reboot** and **Force reset** need a running machine. LXC containers have no **Force reset**; use **Reboot** instead.
    - **Force stop** works on a running machine and also on one that is still **Starting** (a way out when boot hangs).
 3. A message confirms that the command was sent, and the status updates in place.
 
@@ -71,7 +71,7 @@ Machines that belong to a course teaching environment or a quick practice enviro
 1. Tick the checkbox at the start of each row, or tick the header checkbox to select every machine currently shown. Hold Shift while clicking to select a range. Once at least one machine is ticked, clicking a row ticks it instead of opening the detail page.
 2. The toolbar turns into a batch bar showing how many machines are selected.
 3. Click **Start** or **Shutdown**, or open **More** for **Reboot**, **Force Stop** and **Force Reset**. **Delete** sits on the far right.
-4. Each action is sent only to the machines it applies to (for example, Shutdown only to running ones). Hover over a button to see how many will be skipped; a button is disabled when none of the selected machines can do it.
+4. Each action is sent only to the machines it applies to (for example, Shutdown only to running ones). Batch **Force reset** skips containers. Hover over a button to see how many will be skipped; a button is disabled when none of the selected machines can do it.
 5. **Force Stop**, **Force Reset** and **Delete** ask for confirmation first. The delete dialog explains that the machines will move to the Recycle Bin, and lists up to five machine names and "and N more".
 6. A progress line shows how far the batch has got. When it finishes, a message reports how many succeeded and how many were skipped. Machines that failed stay selected so you can retry.
 7. Click × next to the count (**Clear selection**), or press Esc, to leave the batch bar.

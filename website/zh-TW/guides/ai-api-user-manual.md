@@ -467,7 +467,7 @@ logical request 不再次扣點。
   這個模型排的數量比「排最多的人」少，就把那個人**最新**的一個請求讓出來（回 503），新請求進入；
   否則新請求收到 503。同時送很多個請求的人，最先被讓位。
 - 排隊超過 120 秒回 503，請求不會送到模型；客戶端斷線時請求會從佇列移除。
-- 排隊前的入口同一時間最多 64 個請求，排隊與處理中合計最多 300 個，超過也回 503。
+- 排隊前的入口同一時間最多 64 個請求，排隊與處理中合計最多 300 個，超過也回 503。入口也有每把金鑰與每帳號的上限：同一把金鑰在入口階段（認證與收本文）同一時間最多 32 個請求，同一帳號的生成請求在收本文期間同一時間最多 32 個，超過任一上限也回 503。
 - 503 的 `code` 為 `server_busy`，`Retry-After` 依佇列長度估算；請依它延後重試，不要立即重送。
 - 時限：排隊最多 120 秒；放行後跑到完成，生成最多 30 分鐘。
 - 放行後 30 秒內有結果就照常回應。超過 30 秒，先回 HTTP 200，之後每 15 秒送一次保活資料，
@@ -505,8 +505,11 @@ unset AI_API_SMOKE_KEY
 
 `verify-litellm-staging.sh` 需要 curl 與 jq，會核對 gateway 的模型清單是否等於 `models.json` 的 alias、
 每個 deployment 是否健康，以及 backend 容器能否連到 gateway。`verify-ai-api-cutover.sh` 需要 curl 與
-python3，會列出這把 key 看得到的模型，對每個模型送一次簡短的非串流 chat completion，因此會產生少量
-模型用量（請用專用測試 key）。它不測串流、`/completions` 與 `/responses`。操作結束可 `unset CAMPUS_AI_API_KEY`。
+python3，會列出這把 key 看得到的模型，對每個模型送一次簡短的非串流請求：聊天模型送
+chat completion，嵌入模型送 embeddings 請求，因此會產生少量模型用量（請用專用測試 key）。
+嵌入模型依模型清單的 `mode` 或 `supported_endpoints` 欄位辨識；模型清單無法這樣辨識的嵌入模型，
+可用 `AI_API_SMOKE_EMBEDDING_MODELS`（以逗號或空白分隔的模型 ID）另外指定。它不測串流、
+`/completions` 與 `/responses`。操作結束可 `unset CAMPUS_AI_API_KEY`。
 
 ### 真實環境健檢（點數、排隊、長輸出保活）
 

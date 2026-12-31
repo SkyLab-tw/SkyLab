@@ -124,10 +124,10 @@ You can cancel while a request is pending, or approved but not yet created. Once
 
 ### Retry a failed creation
 
-1. A request showing **Setup Failed** has a **Retry** button.
+1. A request showing **Setup Failed** or **Machine Error** has a **Retry** button.
 2. Click it; creation starts again and the status updates by itself.
 
-If the status is **Machine Error**, the machine was created but something went wrong afterwards. Retry is not possible: click **Go to My Resources** and start or delete the machine there.
+If the status is **Machine Error**, the machine was created but something went wrong afterwards. Click **Retry** to start it again; **Go to My Resources** is in the ⋮ menu, where you can start or delete the machine there.
 
 ![Retry a failed creation (numbers match the steps above)](/manual-shots/en/my-requests/s10.webp)
 

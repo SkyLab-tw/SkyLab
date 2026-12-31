@@ -22,7 +22,7 @@ Every signed-in user: students, teachers and administrators.
 
 1. Look at the **My resource quota** card at the top. It shows four meters: **CPU** (cores), **Memory** (GB), **Disk** (GB) and **Instances**.
 2. Each meter reads "used / limit". When there is no limit (for example for administrators) it shows "(unlimited)".
-3. When any meter reaches 90% it turns red and a hint appears with a **View my requests** link. To get more resources, request a spec change on an existing machine or free up a machine you no longer need.
+3. When any meter reaches 90% it turns red and a hint appears. To get more resources, delete machines you no longer need and permanently delete them from the Recycle Bin, or ask an administrator to adjust your quota.
 
 Only personal machines count toward the quota. Class and course machines do not. A machine you deleted still counts while it is in the Recycle Bin, until it is deleted permanently (see [Recycle Bin](/manual/recycle-bin)).
 
@@ -98,7 +98,7 @@ The terminal window is a shell inside the container, titled with the machine's n
    - **Shutdown**: asks the operating system to shut down cleanly. Available while running.
    - **Reboot**: restarts the machine cleanly. Available while running.
    - **Force stop**: cuts the power immediately. Available while running or starting (useful when boot hangs).
-   - **Force reset**: hard-resets the machine. Available while running.
+   - **Force reset**: hard-resets the machine. Available while running. LXC containers have no **Force reset**; use **Reboot** instead.
 3. The status changes right away; after **Start** and **Reboot** the row shows **Starting** until boot finishes.
 
 Prefer **Shutdown** and **Reboot**; the forced actions can lose unsaved data inside the machine.

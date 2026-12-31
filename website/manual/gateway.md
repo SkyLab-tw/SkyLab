@@ -46,8 +46,8 @@ If the host key changed without a reason you know of, investigate first: it can 
 2. Check the status card: the state badge, which of **nginx**, **WireGuard** and **UFW** are already installed, the WireGuard interface and subnets, the **Operating system**, and when the last install started and finished.
 3. Review **Install options**. The values detected on the Gateway are filled in; click **Use detected values** to restore them.
 4. Click **One-click install** (or **Reinstall** if the services are already there) and confirm with **Start install**.
-5. The installation runs in the background on the Gateway and takes a few minutes; you can leave the page. The **Install log** updates every 3 seconds while it runs.
-6. When it finishes, the domain and port forwarding rules are synced back to the Gateway automatically. If you need to push them again later, click **Sync rules to Gateway**.
+5. The installation runs in the background on the Gateway and takes a few minutes. Stay on this page until the installation finishes. The **Install log** updates every 3 seconds while it runs.
+6. When it finishes, the platform syncs the domain and port forwarding rules back to the Gateway. If you left the page in the meantime, return to the **Install services** tab after the installation finishes and click **Sync rules to Gateway**; use the same button to push them again later.
 
 The installer installs nginx, WireGuard and the monitoring exporters and enables UFW (SSH is allowed first). The first install writes `nginx.conf`; reinstalling preserves the existing SkyLab `nginx.conf` and only warns if an include for `http.conf`, `stream.conf` or `status.conf` is missing. Existing configuration is backed up to `/root/skylab-backups`, and forwarded connections drop while nginx restarts.
 
@@ -115,14 +115,14 @@ This tab only shows aggregate figures. It never returns the Gateway's private ke
 | Public interface (WireGuard ingress) | Network card facing the internet | Must differ from the VM internal interface |
 | VM internal interface | Network card on the lab subnet | Choosing it fills in the SNAT address |
 | SNAT address | IP on the VM internal interface | Must be an IPv4 address |
-| WireGuard listen port (UDP) | Port the VPN listens on | Taken from the backend's `WIREGUARD_ENDPOINT_PORT` and cannot be changed here; to use a different port, change it in `.env` and reinstall |
+| WireGuard listen port (UDP) | Port the VPN listens on | Taken from the backend's `WIREGUARD_ENDPOINT_PORT` and cannot be changed here; to use a different port, change it in the backend's `.env`, restart the backend, and reinstall |
 | Port forwarding start / end | Range of external ports forwarded to machines | Default 30000–39999; start not greater than end |
 | Monitoring sources | Prometheus host IPs or CIDRs allowed to read the exporters | Comma-separated |
 | Certificate path / Private key path | Full paths of the files on the Gateway | Both or neither; must start with `/` and contain no spaces, semicolons or quotes |
 | Platform domain | Domain users will open | Required when enabled |
 | Platform address / Platform port | Where the Gateway forwards platform traffic | Address required when enabled; port 1–65535, default 8082 |
 | Enable HTTPS | Serve the platform entry over HTTPS | On by default; needs a certificate |
-| Proxy through Cloudflare (orange cloud) | Users connect through Cloudflare; the Gateway's IP is not exposed | Set Cloudflare's SSL/TLS mode to Full (strict) when HTTPS is on; the form warns when the domain is two or more levels under its zone, which Cloudflare's free certificate doesn't cover |
+| Proxy through Cloudflare (orange cloud) | Users connect through Cloudflare; the Gateway's IP is not exposed | Set Cloudflare's SSL/TLS mode to Full (strict) when HTTPS is on; on Cloudflare's Free plan a single upload is limited to 100 MB; the form warns when the domain is two or more levels under its zone, which Cloudflare's free certificate doesn't cover |
 
 ## Limits and behaviour to know
 

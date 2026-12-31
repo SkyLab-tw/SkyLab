@@ -60,7 +60,9 @@ bash ./start_single_model.sh   # 等同 python main.py single --env-file .env.in
 ```
 
 此腳本會背景啟動服務，輸出寫入 `logs/main.log`，launcher PID 寫入 `.runtime/single-model.pid`。
-若該 PID 仍在執行，再次啟動只會提示既有程序。
+若該 PID 仍在執行，腳本會先核對其命令列：若是正在關閉中的 launcher，會等它結束（最多 600 秒）
+後再啟動新的；若是仍在服務中的同一服務，再次啟動只會提示既有程序。啟動後程序若立即結束
+（例如預啟動檢查失敗），腳本會回報失敗並以非 0 狀態結束。
 
 backend 的內建 AI 功能接著使用（根目錄 `.env`）：
 

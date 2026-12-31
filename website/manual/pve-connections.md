@@ -50,7 +50,7 @@ Sync again after you add or remove nodes in the PVE cluster.
 ### Edit a connection
 
 1. Click the pencil icon (**Edit**) on the row.
-2. Change the fields you need. Leave **Password** blank to keep the current password, and leave **CA Certificate PEM** blank to keep the stored certificate.
+2. Change the fields you need. Leave **Password** blank to keep the current password, and leave **CA Certificate PEM** blank to keep the stored certificate. When a CA certificate is configured, **Remove CA certificate** removes the stored certificate; unchecking **Verify SSL certificate** also clears the stored CA certificate. Changing **Host**, **Port**, **API User** or the TLS verification settings requires re-entering the **Password**.
 3. Click **Save Connection**.
 
 ![Edit a connection (numbers match the steps above)](/manual-shots/en/pve-connections/s04.webp)

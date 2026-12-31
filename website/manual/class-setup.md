@@ -30,10 +30,9 @@ Class setup is a five-step wizard that creates a class: its fixed weekly schedul
 
 1. Enter the **Class name** (required).
 2. Enter the **Class location**; it is shown on students' daily schedule.
-3. Set the **Start date** and **End date**.
+3. Set the **Start date**, **End date** and **Term**. The term is filled in from the start date (for example `115-1`); change it if you need to. Left blank, it is saved as **Unspecified**.
 4. Under **Weekly time slots**, choose the day of the week and the start and end time of the class. If the class meets more than once a week, click **Add time slot** for each further meeting and set its day and time; the **×** at the end of a row removes that time slot. The line under the rows shows how many sessions the schedule gives in the course period (for example **27 sessions in this period**), or the reason the schedule cannot be saved yet.
 5. Expand **Advanced settings** if needed:
-   - **Term** — filled in from the start date (for example `115-1`). Left blank, it is saved as **Unspecified**.
    - **Boot lead time** — how early machines start before class: **On time**, 5, 10, 15 or 30 minutes.
    - **Shutdown after class** — when machines shut down: **At class end**, or 10, 30 or 60 minutes after.
 6. Click **Save and continue**. The class is created as a draft, and the sessions are generated from the schedule: one for each time slot in every week between the start and end dates.

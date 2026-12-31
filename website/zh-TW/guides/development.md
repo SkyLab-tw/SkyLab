@@ -49,7 +49,7 @@ docker compose down -v --remove-orphans         # 連 volume 一起清掉（含�
 
 ### MailCatcher
 
-用 Compose 時，除非 `.env` 設了 `SMTP_HOST`，後端會指向 MailCatcher（`SMTP_HOST=mailcatcher`、port 1025）。後端寄出的每封信（重設密碼、新帳號、告警、治理通知）都會出現在 http://localhost:1080。注意：從正式 `.env` 複製來的 `SMTP_PORT=587`／`SMTP_TLS=True` 會讓 MailCatcher 收不到信。
+Compose 不會預設把後端指向 MailCatcher。要使用它，必須在 `.env` 設齊四個值：`SMTP_HOST=mailcatcher`、`SMTP_PORT=1025`、`SMTP_TLS=False` 與 `EMAILS_FROM_EMAIL`。之後後端寄出的每封信（重設密碼、新帳號、告警、治理通知）都會出現在 http://localhost:1080。注意：從正式 `.env` 複製來的 `SMTP_PORT=587`／`SMTP_TLS=True` 會讓 MailCatcher 收不到信。
 
 ## 在主機上跑個別服務
 

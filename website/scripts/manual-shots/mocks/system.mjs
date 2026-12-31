@@ -194,8 +194,8 @@ export const governanceConfig = () => ({
 // limit, an unlimited (null) model and a DB-only model that is offline (user_rpm 0).
 export function aiModelLimits() {
   return [
-    { model: "qwen3-coder-30b", capacity_rpm: 120, user_rpm: 20, online: true },
     { model: "qwen3-32b", capacity_rpm: 60, user_rpm: 6, online: true },
+    { model: "qwen3-coder-30b", capacity_rpm: 120, user_rpm: 20, online: true },
     { model: "text-embedding", capacity_rpm: null, user_rpm: null, online: true },
     { model: "retired-model", capacity_rpm: null, user_rpm: 0, online: false },
   ];
@@ -258,6 +258,11 @@ export function useGovernance(m, { config = {}, overrides = null } = {}) {
       for (const row of st.aiModelLimits) {
         if (row.online && !seen.has(row.model.toLowerCase())) next.push({ ...row, user_rpm: 20 });
       }
+      // Mirror the backend merge: online models first, each group sorted by name.
+      next.sort((a, b) => {
+        if (a.online !== b.online) return a.online ? -1 : 1;
+        return a.model < b.model ? -1 : a.model > b.model ? 1 : 0;
+      });
       st.aiModelLimits = next;
       return st.aiModelLimits;
     }],
