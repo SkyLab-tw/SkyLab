@@ -14,6 +14,7 @@ const ROUTE_GUIDES = [
   { match: /^\/my-resources$/, id: "my-resources", icon: "computer", profile: "resource" },
   { match: /^\/my-resources\/[^/]+$/, id: "resource-detail", icon: "dns", profile: "resource" },
   { match: /^\/my-requests$/, id: "my-requests", icon: "assignment", profile: "request" },
+  { match: /^\/recycle-bin$/, id: "recycle-bin", icon: "delete_outline", profile: "resource" },
   { match: /^\/account$/, id: "account", icon: "manage_accounts", profile: "configure" },
 
   { match: /^\/resource-mgmt$/, id: "resource-management", icon: "storage", profile: "resource" },
@@ -44,6 +45,7 @@ const ROUTE_GUIDES = [
   { match: /^\/monitoring$/, id: "monitoring", icon: "monitor_heart", profile: "monitor" },
   { match: /^\/ip-management$/, id: "ip-management", icon: "lan", profile: "configure" },
   { match: /^\/audit$/, id: "audit", icon: "receipt_long", profile: "monitor" },
+  { match: /^\/feedback$/, id: "feedback", icon: "rate_review", profile: "review" },
   { match: /^\/jobs$/, id: "jobs", icon: "task_alt", profile: "monitor" },
 
   { match: /^\/firewall$/, id: "firewall", icon: "security", profile: "workflow" },

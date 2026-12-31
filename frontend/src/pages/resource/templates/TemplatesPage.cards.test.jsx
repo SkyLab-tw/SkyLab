@@ -144,6 +144,42 @@ test("手機（表格區約 325px）：一張卡片只有名稱＋VMID、狀態�
   ]);
 });
 
+test("表格模式：錯誤原因的 title 帶全文，滑鼠移上去看得到被截掉的部分", async () => {
+  const errorMessage = "轉換失敗：磁碟空間不足，詳細原因請看背景任務紀錄（這段很長，欄位放不下）";
+  tableWidth = 1000;
+  mocks.list.mockResolvedValue({ data: [{ ...TEMPLATE, status: "failed", error_message: errorMessage }] });
+  await act(async () => { root.render(withQueryClient(<TemplatesPage />)); });
+  await flush();
+  const errorEl = [...host.querySelectorAll("p")].find((p) => p.textContent === errorMessage);
+  expect(errorEl).not.toBeUndefined();
+  expect(errorEl.getAttribute("title")).toBe(errorMessage);
+});
+
+test("手機卡片展開：錯誤原因完整列出，不只顯示一行", async () => {
+  const errorMessage = "轉換失敗：磁碟空間不足，詳細原因請看背景任務紀錄（這段很長，欄位放不下）";
+  tableWidth = 325;
+  mocks.list.mockResolvedValue({ data: [{ ...TEMPLATE, status: "failed", error_message: errorMessage }] });
+  await act(async () => { root.render(withQueryClient(<TemplatesPage />)); });
+  await flush();
+  const name = cardCells()[0];
+  await act(async () => { name.click(); });
+  const details = host.querySelector("[data-card-part='details']");
+  expect([...details.querySelectorAll("dt")].map((dt) => dt.textContent)).toEqual([
+    "TemplatesPage.columnType",
+    "TemplatesPage.columnVisibility",
+    "TemplatesPage.columnVersion",
+    "TemplatesPage.cardError",
+    "TemplatesPage.cardDescription",
+  ]);
+  expect([...details.querySelectorAll("dd")].map((dd) => dd.textContent)).toEqual([
+    "VM",
+    "TemplatesPage.visibilityGlobal",
+    "TemplatesPage.versionLabel:3",
+    errorMessage,
+    "Ubuntu 24.04 基本映像",
+  ]);
+});
+
 test("建立中還沒有 VMID 的範本：卡片不寫空的 VMID 行", async () => {
   tableWidth = 325;
   mocks.list.mockResolvedValue({ data: [{ ...TEMPLATE, status: "creating", pve_vmid: null }] });

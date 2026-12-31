@@ -19,6 +19,9 @@ const ClassroomWatchDialog = lazy(() => import("./ClassroomWatchDialog"));
 
 const TakeoverContext = createContext({ takenOverVmids: new Set() });
 
+/* 定期重查 /classroom/live 的間隔：信令漏掉的直播最多這麼久會補回來 */
+const LIVE_REFRESH_INTERVAL_MS = 30_000;
+
 /** 查詢某台 VM 是否正被老師接管（供 VncDialog 顯示覆蓋層） */
 export function useClassroomTakeover(vmid) {
   const { takenOverVmids } = useContext(TakeoverContext);
@@ -32,12 +35,17 @@ export function useClassroomTakeover(vmid) {
 export default function ClassroomStudentLayer({ children }) {
   const { t } = useTranslation("components");
   const [liveSessionId, setLiveSessionId] = useState(null);
-  const [bannerDismissed, setBannerDismissed] = useState(false);
-  const [watchOpen, setWatchOpen] = useState(false);
+  /* 被關掉橫幅的 session id：換成另一場直播時橫幅要重新出現，不能用不分場次的布林值 */
+  const [dismissedSessionId, setDismissedSessionId] = useState(null);
+  /* 正在觀看的 session id：只有它等於目前的直播 id 才顯示視窗，
+     換場或結束後舊的 id 不會再自動把視窗彈出來 */
+  const [watchingSessionId, setWatchingSessionId] = useState(null);
   const [takenOverVmids, setTakenOverVmids] = useState(() => new Set());
   // 事件回呼只綁一次，用 ref 讀目前的直播 id
   const liveSessionIdRef = useRef(null);
   liveSessionIdRef.current = liveSessionId;
+  /* 信令事件的序號：重查送出後若收到較新的事件，快照就可能是舊的，不能直接套用 */
+  const eventSeqRef = useRef(0);
 
   /* 目前對自己生效的廣播走 TanStack Query，但不自動抓：信令事件才是主要訊號，
      只在初次掛載、重新連上、目前這場結束時重查（與原本相同），查回來的快照再併進本地狀態 */
@@ -48,34 +56,60 @@ export default function ClassroomStudentLayer({ children }) {
 
   /* resyncTakeover：斷線重連時一併校正「老師接管中」狀態。
      後端若在 /classroom/live 回傳 taken_over_vmids 就以它為準；
-     沒有這個欄位或查詢失敗時退回清空，避免覆蓋層卡住到重新整理。 */
+     沒有這個欄位或查詢失敗時只退回清空接管狀態，避免覆蓋層卡住到重新整理
+     （直播狀態查詢失敗時不動，見下方）。 */
   const refreshLive = useCallback(async ({ resyncTakeover = false } = {}) => {
     if (resyncTakeover) pendingResyncRef.current = true;
-    const result = await refetchLive();
-    /* 保險：回來時還有更新的重查在路上，就交給那一次套用 */
-    if (result.fetchStatus === "fetching") return;
-    const resync = pendingResyncRef.current;
-    pendingResyncRef.current = false;
-    if (result.status === "success") {
-      const res = result.data;
-      setLiveSessionId(res?.session?.id ?? null);
-      if (!res?.session) setBannerDismissed(false);
-      if (Array.isArray(res?.taken_over_vmids)) {
-        setTakenOverVmids(new Set(res.taken_over_vmids));
-      } else if (resync) {
-        setTakenOverVmids(new Set());
+    for (let attempt = 0; ; attempt += 1) {
+      const seqAtStart = eventSeqRef.current;
+      const result = await refetchLive();
+      /* 保險：回來時還有更新的重查在路上，就交給那一次套用 */
+      if (result.fetchStatus === "fetching") return;
+      /* 重查期間收到較新的信令事件時，這份快照可能是舊的（後端先拍下 session 快照
+         再查資料庫，快照之後才開始的直播不在回應裡）；不要用它蓋掉事件剛設好的狀態，
+         改為再查一次。連續幾次都追不上時就放棄套用，保留事件的狀態 */
+      if (eventSeqRef.current !== seqAtStart) {
+        if (attempt < 2) continue;
+        pendingResyncRef.current = false;
+        return;
       }
-    } else {
-      setLiveSessionId(null);
-      if (resync) setTakenOverVmids(new Set());
+      const resync = pendingResyncRef.current;
+      pendingResyncRef.current = false;
+      if (result.status === "success") {
+        const res = result.data;
+        setLiveSessionId(res?.session?.id ?? null);
+        if (!res?.session) {
+          setDismissedSessionId(null);
+          setWatchingSessionId(null);
+        }
+        if (Array.isArray(res?.taken_over_vmids)) {
+          setTakenOverVmids(new Set(res.taken_over_vmids));
+        } else if (resync) {
+          setTakenOverVmids(new Set());
+        }
+      } else {
+        /* 查詢失敗不代表直播已結束：保留目前的直播與觀看狀態，
+           否則會把剛由事件設好的直播、或正在觀看的視窗一起收掉 */
+        if (resync) setTakenOverVmids(new Set());
+      }
+      return;
     }
   }, [refetchLive]);
 
   const handleEvent = useCallback((event) => {
+    /* 影響直播與接管狀態的事件先記序號，讓正在進行的重查知道快照可能已過時 */
+    if (
+      event.type === "live_started" ||
+      event.type === "live_stopped" ||
+      event.type === "takeover_started" ||
+      event.type === "takeover_stopped"
+    ) {
+      eventSeqRef.current += 1;
+    }
     switch (event.type) {
       case "live_started":
         setLiveSessionId(event.session_id ?? null);
-        setBannerDismissed(false);
+        setDismissedSessionId(null);
         break;
       case "live_stopped":
         /* 同時在兩個班級時可能有兩場直播；別場結束不影響目前這場。
@@ -88,7 +122,7 @@ export default function ClassroomStudentLayer({ children }) {
           break;
         }
         setLiveSessionId(null);
-        setWatchOpen(false);
+        setWatchingSessionId(null);
         refreshLive();
         break;
       case "takeover_started":
@@ -106,7 +140,7 @@ export default function ClassroomStudentLayer({ children }) {
         }
         break;
       case "watch_force_closed":
-        setWatchOpen(false);
+        setWatchingSessionId(null);
         break;
       default:
         break;
@@ -129,25 +163,35 @@ export default function ClassroomStudentLayer({ children }) {
     wasConnectedRef.current = connected;
   }, [connected, refreshLive]);
 
-  const showBanner = liveSessionId !== null && !bannerDismissed;
+  /* 信令推播只在班級登記時的快照內才送；班級稍後才轉成 active、或學生
+     才加入班級時，事件可能漏掉。定期重查 /classroom/live 把漏掉的直播
+     補回來，不用等學生自己重新整理頁面。 */
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      void refreshLive();
+    }, LIVE_REFRESH_INTERVAL_MS);
+    return () => window.clearInterval(id);
+  }, [refreshLive]);
+
+  const showBanner = liveSessionId !== null && liveSessionId !== dismissedSessionId;
   const ctx = useMemo(() => ({ takenOverVmids }), [takenOverVmids]);
 
   return (
     <TakeoverContext.Provider value={ctx}>
       {showBanner && (
         <LiveBanner
-          onWatch={() => setWatchOpen(true)}
-          onDismiss={() => setBannerDismissed(true)}
+          onWatch={() => setWatchingSessionId(liveSessionId)}
+          onDismiss={() => setDismissedSessionId(liveSessionId)}
         />
       )}
       {children}
-      {watchOpen && liveSessionId !== null && (
+      {watchingSessionId !== null && watchingSessionId === liveSessionId && (
         <Suspense fallback={null}>
           <ClassroomWatchDialog
             key={liveSessionId}
             sessionId={liveSessionId}
             title={t("ClassroomStudentLayer.watchDialogTitle")}
-            onClose={() => setWatchOpen(false)}
+            onClose={() => setWatchingSessionId(null)}
           />
         </Suspense>
       )}

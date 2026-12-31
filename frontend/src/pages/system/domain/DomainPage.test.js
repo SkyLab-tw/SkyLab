@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { DNS_TYPES, buildRecordBody, pickSelectedZone, recordTypeOptions } from "./DomainPage";
+import { DNS_TYPES, buildConfigBody, buildRecordBody, pickSelectedZone, recordTypeOptions } from "./DomainPage";
 
 const baseForm = {
   type: "A",
@@ -60,5 +60,52 @@ describe("DomainPage DNS record 表單", () => {
     expect(buildRecordBody(baseForm, false)).not.toHaveProperty("comment");
     expect(buildRecordBody({ ...baseForm, comment: " note " }, false).comment).toBe("note");
     expect(buildRecordBody(baseForm, false)).toMatchObject({ name: "www", content: "1.1.1.1", ttl: 1 });
+  });
+
+  test("可代理的類型送 proxied，TXT／MX／NS 不送", () => {
+    expect(buildRecordBody({ ...baseForm, type: "A", proxied: true }, false).proxied).toBe(true);
+    expect(buildRecordBody({ ...baseForm, type: "AAAA", proxied: false }, false).proxied).toBe(false);
+    expect(buildRecordBody({ ...baseForm, type: "TXT", proxied: true }, false)).not.toHaveProperty("proxied");
+    expect(buildRecordBody({ ...baseForm, type: "MX", proxied: true }, false)).not.toHaveProperty("proxied");
+    expect(buildRecordBody({ ...baseForm, type: "NS", proxied: true }, true)).not.toHaveProperty("proxied");
+  });
+});
+
+describe("DomainPage 連線設定表單", () => {
+  const initial = {
+    account_id: "acc-1",
+    default_dns_target_type: "A",
+    default_dns_target_value: "10.0.0.1",
+  };
+  const form = { ...initial, api_token: "" };
+
+  test("只換 Token 時不送預設 DNS 目標，讓後端保留目前的值", () => {
+    const body = buildConfigBody({ ...form, api_token: "new-token-value" }, initial);
+    expect(body).toEqual({ account_id: "acc-1", api_token: "new-token-value" });
+    expect(body).not.toHaveProperty("default_dns_target_type");
+    expect(body).not.toHaveProperty("default_dns_target_value");
+  });
+
+  test("只改預設目標的一邊時兩邊一起送", () => {
+    expect(buildConfigBody({ ...form, default_dns_target_type: "CNAME" }, initial)).toMatchObject({
+      default_dns_target_type: "CNAME",
+      default_dns_target_value: "10.0.0.1",
+    });
+    expect(buildConfigBody({ ...form, default_dns_target_value: "10.0.0.2" }, initial)).toMatchObject({
+      default_dns_target_type: "A",
+      default_dns_target_value: "10.0.0.2",
+    });
+  });
+
+  test("把預設目標清空時送出 null；Token 留空不送", () => {
+    const body = buildConfigBody({ ...form, default_dns_target_type: "", default_dns_target_value: "  " }, initial);
+    expect(body).toMatchObject({ default_dns_target_type: null, default_dns_target_value: null });
+    expect(body).not.toHaveProperty("api_token");
+  });
+
+  test("值只差前後空白時視為沒改；初值為空時也照樣判斷", () => {
+    expect(buildConfigBody({ ...form, default_dns_target_value: " 10.0.0.1 " }, initial)).not.toHaveProperty("default_dns_target_value");
+    expect(buildConfigBody({ account_id: "", api_token: "", default_dns_target_type: "", default_dns_target_value: "" }, null))
+      .toEqual({ account_id: null });
   });
 });

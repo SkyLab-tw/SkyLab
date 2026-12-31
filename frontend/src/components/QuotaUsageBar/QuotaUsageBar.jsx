@@ -1,19 +1,25 @@
-import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import styles from "./QuotaUsageBar.module.scss";
 import { useMyQuotaUsageQuery } from "../../queries/quotas";
 import { useLoadError } from "../../queries/resourceDetail";
 
-function Meter({ label, used, max, unit }) {
+/* MB 換成 GB 顯示用，一位小數；比例與無限制判斷仍用原始 MB，避免 256 MB 被四捨五入成 0 GB */
+function formatGb(mb) {
+  return Math.round(mb / 102.4) / 10;
+}
+
+function Meter({ label, used, max, unit, displayUsed, displayMax }) {
   const { t } = useTranslation("components");
   const unlimited = max === 0;
   const pct = !unlimited && max > 0 ? Math.min(100, (used / max) * 100) : 0;
+  const shownUsed = displayUsed ?? used;
+  const shownMax = displayMax ?? max;
   return (
     <div className={styles.meter}>
       <div className={styles.meterHead}>
         <span className={styles.meterLabel}>{label}</span>
         <span className={`${styles.meterValue} ${pct >= 90 ? styles.meterValue_over : ""}`}>
-          {unlimited ? t("QuotaUsageBar.unlimited", { used, unit }) : t("QuotaUsageBar.usedOfMax", { used, max, unit })}
+          {unlimited ? t("QuotaUsageBar.unlimited", { used: shownUsed, unit }) : t("QuotaUsageBar.usedOfMax", { used: shownUsed, max: shownMax, unit })}
         </span>
       </div>
       <div className={styles.meterTrack}>
@@ -66,22 +72,21 @@ export default function QuotaUsageBar() {
               label="CPU"
               used={data.used_cpu_cores}
               max={data.quota.max_cpu_cores}
-              unit="cores"
+              unit={t("QuotaUsageBar.unitCores")}
             />
             <Meter
               label={t("QuotaUsageBar.memory")}
-              used={Math.round(data.used_memory_mb / 1024)}
-              max={Math.round(data.quota.max_memory_mb / 1024)}
+              used={data.used_memory_mb}
+              max={data.quota.max_memory_mb}
+              displayUsed={formatGb(data.used_memory_mb)}
+              displayMax={formatGb(data.quota.max_memory_mb)}
               unit="GB"
             />
             <Meter label={t("QuotaUsageBar.disk")} used={data.used_disk_gb} max={data.quota.max_disk_gb} unit="GB" />
             <Meter label={t("QuotaUsageBar.instances")} used={data.used_instances} max={data.quota.max_instances} unit={t("QuotaUsageBar.unitInstances")} />
           </div>
           {nearLimit(data) && (
-            <p className={styles.nearLimitHint}>
-              {t("QuotaUsageBar.nearLimitHint")}
-              <Link to="/my-requests">{t("QuotaUsageBar.nearLimitLink")}</Link>
-            </p>
+            <p className={styles.nearLimitHint}>{t("QuotaUsageBar.nearLimitHint")}</p>
           )}
         </>
       )}

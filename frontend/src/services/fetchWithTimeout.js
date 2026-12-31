@@ -5,8 +5,10 @@
  * refresh 重試），但一樣需要逾時保護，兩邊互相 import 會形成循環相依。
  *
  * 逾時丟 { status: 408, timeout: true }，呼叫端取消丟 { status: 0, cancelled: true }，
- * 其餘錯誤（例如斷網）原樣往外拋。
- * 逾時的 message 會直接出現在頁面 toast，因此依目前語系產生。
+ * 其餘錯誤（例如斷網的 TypeError）轉成 { status: 0, networkError: true } 並保留
+ * 原始錯誤在 cause，message 依目前語系產生，不把瀏覽器內部訊息（例如
+ * "Failed to fetch"）原樣交給頁面 toast。
+ * 逾時與網路錯誤的 message 會直接出現在頁面 toast，因此依目前語系產生。
  */
 import i18n from "../i18n";
 
@@ -20,6 +22,16 @@ export const LOGIN_REQUEST_TIMEOUT_MS = 20_000;
 /** 逾時錯誤；頁面多半直接 toast err.message，所以 message 要跟著介面語系 */
 export function requestTimeoutError() {
   return { status: 408, message: i18n.t("api.requestTimeout", { ns: "services" }), timeout: true };
+}
+
+/** 連不上伺服器時的錯誤；同樣以語系文案取代瀏覽器拋出的英文訊息 */
+export function networkError(cause) {
+  return {
+    status: 0,
+    message: i18n.t("api.networkError", { ns: "services" }),
+    networkError: true,
+    cause,
+  };
 }
 
 export async function fetchWithTimeout(url, init, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
@@ -47,7 +59,7 @@ export async function fetchWithTimeout(url, init, timeoutMs = DEFAULT_REQUEST_TI
       }
       throw { status: 0, message: "Request cancelled", cancelled: true };
     }
-    throw error;
+    throw networkError(error);
   } finally {
     if (timeoutId !== null) clearTimeout(timeoutId);
     upstreamSignal?.removeEventListener("abort", abortFromUpstream);

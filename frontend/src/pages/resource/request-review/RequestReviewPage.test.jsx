@@ -588,4 +588,444 @@ describe("RequestReviewPage", () => {
       mocks.t = keyT;
     }
   });
+
+  test("a cancelled VM request shows a cancellation block, not the English marker as a review note", async () => {
+    mocks.vmListAll.mockImplementation(async (status, { limit }) => (
+      status === undefined && limit === 100
+        ? {
+          data: [{
+            ...vmRequest("C", "cancelled"),
+            review_comment: "Cancelled by requester",
+            reviewed_at: "2026-09-05T00:00:00Z",
+          }],
+          count: 1,
+        }
+        : { data: [], count: 0 }
+    ));
+
+    await renderPage();
+    await act(async () => { host.querySelector('[data-tab="all"]').click(); });
+    await flush();
+    await act(async () => { rowButtons()[0].click(); });
+    await flush();
+
+    expect(host.textContent).not.toContain("Cancelled by requester");
+    /* reviewed_at 是取消時間，不是審核時間 */
+    expect(host.textContent).not.toContain("RequestReviewPage.reviewedAtSuffix");
+    expect(host.textContent).toContain("RequestReviewPage.cancellationLabel");
+    expect(host.textContent).toContain("RequestReviewPage.cancelledByRequester");
+    expect(host.textContent).toContain("RequestReviewPage.cancelledAtSuffix");
+  });
+
+  test("a cancelled spec request translates the superseded marker instead of showing English", async () => {
+    const marker = "Superseded: an admin changed the expiry directly";
+    const cancelled = {
+      id: "s1", vmid: 105, status: "cancelled", change_type: "expiry",
+      requested_expiry_date: "2099-12-20", user_email: "t@example.edu",
+      reason: "延長", created_at: "2026-09-02T00:00:00Z",
+      cancelled_by_name: "Admin B", cancelled_at: "2026-12-21T06:00:00Z",
+      review_comment: marker, cancel_comment: marker,
+    };
+    mocks.vmListAll.mockResolvedValue({ data: [], count: 0 });
+    mocks.specListAll.mockImplementation(async ({ status }) => (
+      status === undefined ? { data: [cancelled], count: 1 } : { data: [], count: 0 }
+    ));
+
+    await renderPage();
+    await act(async () => { host.querySelector('[data-tab="all"]').click(); });
+    await flush();
+    await act(async () => {
+      [...host.querySelectorAll("button")].find((b) => b.textContent.includes("RequestReviewPage.expiryChangeTitle")).click();
+    });
+    await flush();
+
+    expect(host.textContent).not.toContain(marker);
+    expect(host.textContent).toContain("RequestReviewPage.cancelCommentSuperseded");
+    expect(host.textContent).toContain("RequestReviewPage.cancellationLabel");
+  });
+
+  test("a cancelled spec request does not repeat the fixed English cancellation marker", async () => {
+    const cancelled = {
+      id: "s1", vmid: 105, status: "cancelled", change_type: "cpu",
+      current_cpu: 2, requested_cpu: 4, user_email: "t@example.edu",
+      reason: "需要更多 CPU", created_at: "2026-09-02T00:00:00Z",
+      cancelled_by_name: "Admin B", cancelled_at: "2026-12-21T06:00:00Z",
+      review_comment: "Cancelled by admin", cancel_comment: "Cancelled by admin",
+    };
+    mocks.vmListAll.mockResolvedValue({ data: [], count: 0 });
+    mocks.specListAll.mockImplementation(async ({ status }) => (
+      status === undefined ? { data: [cancelled], count: 1 } : { data: [], count: 0 }
+    ));
+
+    await renderPage();
+    await act(async () => { host.querySelector('[data-tab="all"]').click(); });
+    await flush();
+    await act(async () => {
+      [...host.querySelectorAll("button")].find((b) => b.textContent.includes("RequestReviewPage.specChangeTitle")).click();
+    });
+    await flush();
+
+    expect(host.textContent).not.toContain("Cancelled by admin");
+    expect(host.textContent).toContain("RequestReviewPage.cancellationLabel");
+  });
+
+  test("context error stays visible while a refetch is in flight, and retry reloads it", async () => {
+    mocks.vmListAll.mockImplementation(async (status) => (
+      status === "pending" ? { data: [vmRequest("A", "pending")], count: 1 } : { data: [], count: 0 }
+    ));
+    let calls = 0;
+    mocks.getReviewContext.mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("assessment down");
+      return { feasible: true };
+    });
+
+    await renderPage();
+    await flush();
+    await act(async () => { rowButtons()[0].click(); });
+    await flush();
+    expect(host.textContent).toContain("assessment down");
+    expect(buttonByText("RequestReviewPage.approve").disabled).toBe(true);
+
+    await act(async () => { buttonByText("RequestReviewPage.retry").click(); });
+    await flush();
+
+    expect(host.textContent).not.toContain("assessment down");
+    expect(buttonByText("RequestReviewPage.approve").disabled).toBe(false);
+  });
+
+  test("context error does not flash into loading while a background refetch is in flight", async () => {
+    mocks.vmListAll.mockImplementation(async (status) => (
+      status === "pending" ? { data: [vmRequest("A", "pending")], count: 1 } : { data: [], count: 0 }
+    ));
+    let calls = 0;
+    mocks.getReviewContext.mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("assessment down");
+      return new Promise(() => {});
+    });
+
+    await renderPage();
+    await flush();
+    await act(async () => { rowButtons()[0].click(); });
+    await flush();
+    expect(host.textContent).toContain("assessment down");
+
+    /* 模擬切回視窗的背景重抓（這次請求一直掛著） */
+    void client.refetchQueries({ queryKey: vmRequestKeys.reviewContext("A") });
+    await flush();
+
+    expect(host.textContent).toContain("assessment down");
+    expect(host.querySelector('[data-testid="loading"]')).toBeNull();
+    expect(buttonByText("RequestReviewPage.approve").disabled).toBe(true);
+  });
+
+  test("a failed single review keeps the selection and refreshes the context", async () => {
+    mocks.vmListAll.mockImplementation(async (status) => (
+      status === "pending" ? { data: [vmRequest("A", "pending")], count: 1 } : { data: [], count: 0 }
+    ));
+    mocks.getReviewContext.mockResolvedValue({ feasible: true });
+    mocks.vmReview.mockRejectedValue(new Error("already reviewed"));
+
+    await renderPage();
+    await flush();
+    await act(async () => { rowButtons()[0].click(); });
+    await flush();
+    expect(mocks.getReviewContext).toHaveBeenCalledTimes(1);
+
+    await act(async () => { buttonByText("RequestReviewPage.approve").click(); });
+    await flush();
+
+    expect(mocks.toast.error).toHaveBeenCalledWith("already reviewed");
+    expect(host.querySelector("h2").textContent).toBe("host-A");
+    expect(mocks.getReviewContext.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("batch approval refreshes the review context of the open detail", async () => {
+    const pending = [
+      vmRequest("A", "pending", "2026-09-03T00:00:00Z"),
+      vmRequest("B", "pending", "2026-09-02T00:00:00Z"),
+    ];
+    mocks.vmListAll.mockImplementation(async (status) => (
+      status === "pending" ? { data: pending, count: pending.length } : { data: [], count: 0 }
+    ));
+    mocks.getReviewContext.mockResolvedValue({ feasible: true });
+    mocks.vmReview.mockResolvedValue({});
+    const rowBoxes = () => [...host.querySelectorAll('[data-guide="request-review-row-select"] input')];
+
+    await renderPage();
+    await flush();
+    await act(async () => { rowButtons()[1].click(); });
+    await flush();
+    expect(mocks.getReviewContext).toHaveBeenCalledWith("B");
+    const contextCallsForB = () => mocks.getReviewContext.mock.calls.filter(([id]) => id === "B").length;
+    expect(contextCallsForB()).toBe(1);
+
+    await act(async () => { rowBoxes()[0].click(); });
+    const batchApprove = [...host.querySelectorAll('[role="region"] button')]
+      .find((button) => button.textContent.includes("RequestReviewPage.approve"));
+    await act(async () => { batchApprove.click(); });
+    const dialog = document.body.querySelector('form[role="dialog"]');
+    await act(async () => {
+      dialog.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    await flush();
+
+    expect(mocks.vmReview).toHaveBeenCalledWith("A", { status: "approved", review_comment: null });
+    expect(contextCallsForB()).toBeGreaterThanOrEqual(2);
+  });
+
+  test("single approve and reject stay disabled while a batch review is running", async () => {
+    const pending = [
+      vmRequest("A", "pending", "2026-09-03T00:00:00Z"),
+      vmRequest("B", "pending", "2026-09-02T00:00:00Z"),
+    ];
+    mocks.vmListAll.mockImplementation(async (status) => (
+      status === "pending" ? { data: pending, count: pending.length } : { data: [], count: 0 }
+    ));
+    const gate = deferred();
+    let first = true;
+    mocks.vmReview.mockImplementation(async () => {
+      if (first) { first = false; await gate.promise; }
+      return {};
+    });
+    const rowBoxes = () => [...host.querySelectorAll('[data-guide="request-review-row-select"] input')];
+
+    await renderPage();
+    await flush();
+    await act(async () => { rowButtons()[0].click(); });
+    await flush();
+    await act(async () => { rowBoxes()[0].click(); });
+    await act(async () => { rowBoxes()[1].click(); });
+    const batchApprove = [...host.querySelectorAll('[role="region"] button')]
+      .find((button) => button.textContent.includes("RequestReviewPage.approve"));
+    await act(async () => { batchApprove.click(); });
+    const dialog = document.body.querySelector('form[role="dialog"]');
+    await act(async () => {
+      dialog.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    expect(buttonByText("RequestReviewPage.approve").disabled).toBe(true);
+    expect(buttonByText("RequestReviewPage.reject").disabled).toBe(true);
+
+    await act(async () => { gate.resolve(); });
+    await flush();
+    await flush();
+    expect(mocks.vmReview).toHaveBeenCalledTimes(2);
+  });
+
+  test("switching to another request while a review is in flight keeps the new selection", async () => {
+    const pending = [
+      vmRequest("A", "pending", "2026-09-03T00:00:00Z"),
+      vmRequest("B", "pending", "2026-09-02T00:00:00Z"),
+    ];
+    mocks.vmListAll.mockImplementation(async (status) => (
+      status === "pending" ? { data: pending, count: pending.length } : { data: [], count: 0 }
+    ));
+    const gate = deferred();
+    mocks.vmReview.mockReturnValue(gate.promise);
+
+    await renderPage();
+    await flush();
+    await act(async () => { rowButtons()[0].click(); });
+    await flush();
+    await act(async () => { buttonByText("RequestReviewPage.approve").click(); });
+    await flush();
+
+    await act(async () => { rowButtons()[1].click(); });
+    await flush();
+    expect(host.querySelector("h2").textContent).toBe("host-B");
+
+    await act(async () => { gate.resolve(); });
+    await flush();
+
+    expect(host.querySelector("h2").textContent).toBe("host-B");
+    expect(host.textContent).not.toContain("RequestReviewPage.selectARequest");
+  });
+
+  test("a failed batch item in the All tab loses its failure note after a successful single review", async () => {
+    const pending = [
+      vmRequest("p1", "pending", "2026-09-03T00:00:00Z"),
+      vmRequest("p2", "pending", "2026-09-02T00:00:00Z"),
+    ];
+    mocks.vmListAll.mockImplementation(async (status) => (
+      status === undefined ? { data: pending, count: pending.length } : { data: [], count: 0 }
+    ));
+    let p2Attempts = 0;
+    mocks.vmReview.mockImplementation(async (id) => {
+      if (id === "p2") {
+        p2Attempts += 1;
+        if (p2Attempts === 1) throw new Error("沒有可用節點");
+      }
+      return {};
+    });
+    const rowBoxes = () => [...host.querySelectorAll('[data-guide="request-review-row-select"] input')];
+    const rowText = (id) => rowButtons().find((b) => b.textContent.includes(`host-${id}`)).textContent;
+
+    await renderPage();
+    await act(async () => { host.querySelector('[data-tab="all"]').click(); });
+    await flush();
+    await act(async () => { rowBoxes()[0].click(); });
+    await act(async () => { rowBoxes()[1].click(); });
+    const batchApprove = [...host.querySelectorAll('[role="region"] button')]
+      .find((button) => button.textContent.includes("RequestReviewPage.approve"));
+    await act(async () => { batchApprove.click(); });
+    const dialog = document.body.querySelector('form[role="dialog"]');
+    await act(async () => {
+      dialog.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    await flush();
+
+    expect(rowText("p2")).toContain("RequestReviewPage.batchFailedReason");
+
+    /* 失敗的還留著勾選：先取消勾選，點列才會開詳情，再單筆核准 */
+    await act(async () => { rowBoxes()[1].click(); });
+    await act(async () => { rowButtons()[1].click(); });
+    await flush();
+    await act(async () => { buttonByText("RequestReviewPage.approve").click(); });
+    await flush();
+    await flush();
+
+    expect(mocks.vmReview.mock.calls.filter(([id]) => id === "p2")).toHaveLength(2);
+    expect(rowText("p2")).not.toContain("RequestReviewPage.batchFailedReason");
+  });
+
+  test("row selection stays locked while a batch review is running", async () => {
+    const pending = [
+      vmRequest("A", "pending", "2026-09-03T00:00:00Z"),
+      vmRequest("B", "pending", "2026-09-02T00:00:00Z"),
+    ];
+    mocks.vmListAll.mockImplementation(async (status) => (
+      status === "pending" ? { data: pending, count: pending.length } : { data: [], count: 0 }
+    ));
+    const gate = deferred();
+    let first = true;
+    mocks.vmReview.mockImplementation(async () => {
+      if (first) { first = false; await gate.promise; }
+      return {};
+    });
+    const rowBoxes = () => [...host.querySelectorAll('[data-guide="request-review-row-select"] input')];
+
+    await renderPage();
+    await flush();
+    await act(async () => { rowBoxes()[0].click(); });
+    await act(async () => { rowBoxes()[1].click(); });
+    const batchApprove = [...host.querySelectorAll('[role="region"] button')]
+      .find((button) => button.textContent.includes("RequestReviewPage.approve"));
+    await act(async () => { batchApprove.click(); });
+    const dialog = document.body.querySelector('form[role="dialog"]');
+    await act(async () => {
+      dialog.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    expect(rowBoxes().map((box) => box.disabled)).toEqual([true, true]);
+    expect(rowBoxes().map((box) => box.checked)).toEqual([true, true]);
+    expect(host.querySelector('[role="region"]').textContent).toContain("RequestReviewPage.batchApproving");
+
+    /* 點列只開詳情，不改勾選（送出的對象已固定） */
+    await act(async () => { rowButtons()[1].click(); });
+    await flush();
+    expect(host.querySelector("h2").textContent).toBe("host-B");
+    expect(rowBoxes().map((box) => box.checked)).toEqual([true, true]);
+
+    await act(async () => { gate.resolve(); });
+    await flush();
+    await flush();
+    expect(mocks.vmReview).toHaveBeenCalledTimes(2);
+  });
+
+  test("clicking the already selected row keeps the review comment", async () => {
+    mocks.vmListAll.mockImplementation(async (status) => (
+      status === "pending" ? { data: [vmRequest("A", "pending")], count: 1 } : { data: [], count: 0 }
+    ));
+
+    await renderPage();
+    await flush();
+    await act(async () => { rowButtons()[0].click(); });
+    await flush();
+
+    const textarea = host.querySelector("textarea");
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+    await act(async () => {
+      setter.call(textarea, "拒絕原因：規格不符合需求");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(host.querySelector("textarea").value).toBe("拒絕原因：規格不符合需求");
+
+    await act(async () => { rowButtons()[0].click(); });
+    await flush();
+
+    expect(host.querySelector("h2").textContent).toBe("host-A");
+    expect(host.querySelector("textarea").value).toBe("拒絕原因：規格不符合需求");
+  });
+
+  test("applicant email is shown next to the name in the list, detail and batch dialog", async () => {
+    const first = {
+      ...vmRequest("A", "pending", "2026-09-02T00:00:00Z"),
+      user_full_name: "Chen Yi-Jun",
+      user_email: "yi-jun-a@example.edu",
+    };
+    const second = {
+      ...vmRequest("B", "pending", "2026-09-01T00:00:00Z"),
+      user_full_name: "Chen Yi-Jun",
+      user_email: "yi-jun-b@example.edu",
+    };
+    mocks.vmListAll.mockImplementation(async (status) => (
+      status === "pending" ? { data: [first, second], count: 2 } : { data: [], count: 0 }
+    ));
+
+    await renderPage();
+    await flush();
+    expect(rowButtons()[0].textContent).toContain("yi-jun-a@example.edu");
+    expect(rowButtons()[1].textContent).toContain("yi-jun-b@example.edu");
+
+    await act(async () => { rowButtons()[0].click(); });
+    await flush();
+    expect(host.querySelector("h2").parentElement.textContent).toContain("yi-jun-a@example.edu");
+
+    const rowBoxes = () => [...host.querySelectorAll('[data-guide="request-review-row-select"] input')];
+    await act(async () => { rowBoxes()[0].click(); });
+    await act(async () => { rowBoxes()[1].click(); });
+    const batchApprove = [...host.querySelectorAll('[role="region"] button')]
+      .find((button) => button.textContent.includes("RequestReviewPage.approve"));
+    await act(async () => { batchApprove.click(); });
+    const dialog = document.body.querySelector('form[role="dialog"]');
+    expect(dialog.textContent).toContain("yi-jun-a@example.edu");
+    expect(dialog.textContent).toContain("yi-jun-b@example.edu");
+  });
+
+  test("an interrupted spec apply says it was interrupted in the detail, not awaiting", async () => {
+    const interrupted = {
+      id: "s1", vmid: 105, status: "approved", change_type: "cpu",
+      current_cpu: 2, requested_cpu: 4,
+      user_email: "t@example.edu", reason: "需要更多 CPU",
+      created_at: "2026-09-02T00:00:00Z", reviewed_at: "2026-09-03T00:00:00Z",
+      apply_status: "interrupted", apply_started_at: "2026-09-03T01:00:00Z",
+      apply_error: null, applied_at: null,
+      current_gpus: [], requested_gpus: [], current_node: null, target_node: null,
+      direct: false, reviewer_name: null,
+    };
+    mocks.vmListAll.mockResolvedValue({ data: [], count: 0 });
+    mocks.specListAll.mockImplementation(async ({ status }) => (
+      status === "approved" ? { data: [interrupted], count: 1 } : { data: [], count: 0 }
+    ));
+
+    await renderPage();
+    await act(async () => { host.querySelector('[data-tab="approved"]').click(); });
+    await flush();
+    const row = [...host.querySelectorAll("button")]
+      .find((button) => button.textContent.includes("RequestReviewPage.specChangeTitle"));
+    expect(row.textContent).toContain("RequestReviewPage.statusApplyInterrupted");
+    expect(row.textContent).not.toContain("RequestReviewPage.statusApplyFailed");
+    await act(async () => { row.click(); });
+    await flush();
+
+    const detail = host.querySelector('[data-guide="request-review-detail"]');
+    expect(detail.textContent).toContain("RequestReviewPage.applyResultInterrupted");
+    expect(detail.textContent).not.toContain("RequestReviewPage.applyResultAwaiting");
+  });
 });

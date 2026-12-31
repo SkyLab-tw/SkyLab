@@ -4,10 +4,17 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
-import { miningIncidentKeys, useMiningIncidentCacheUpdater, useMiningIncidentsQuery } from "./miningIncidents";
+import {
+  miningIncidentKeys,
+  useMiningExemptionsQuery,
+  useMiningIncidentCacheUpdater,
+  useMiningIncidentsQuery,
+} from "./miningIncidents";
 
-const mocks = vi.hoisted(() => ({ list: vi.fn() }));
-vi.mock("../services/miningIncidents", () => ({ MiningIncidentsService: { list: mocks.list } }));
+const mocks = vi.hoisted(() => ({ list: vi.fn(), listExemptions: vi.fn() }));
+vi.mock("../services/miningIncidents", () => ({
+  MiningIncidentsService: { list: mocks.list, listExemptions: mocks.listExemptions },
+}));
 
 let host;
 let root;
@@ -17,6 +24,12 @@ function Probe({ name, params }) {
   const query = useMiningIncidentsQuery(params);
   const updater = useMiningIncidentCacheUpdater();
   seen[name] = { data: query.data, isError: query.isError, updater };
+  return null;
+}
+
+function ExemptionProbe({ name }) {
+  const query = useMiningExemptionsQuery();
+  seen[name] = { data: query.data, isError: query.isError };
   return null;
 }
 
@@ -90,5 +103,32 @@ describe("useMiningIncidentsQuery", () => {
     await flush();
     expect(mocks.list).toHaveBeenCalledTimes(4);
     expect(mocks.list.mock.calls.filter(([params]) => params?.status === "detected")).toHaveLength(2);
+  });
+});
+
+describe("useMiningExemptionsQuery", () => {
+  test("讀取目前豁免名單，並與事件清單共用 invalidate 重抓", async () => {
+    mocks.listExemptions.mockResolvedValue([{ vmid: 205, exempt: true }]);
+    await act(async () => {
+      root.render(withQueryClient(
+        <>
+          <Probe name="all" />
+          <ExemptionProbe name="exemptions" />
+        </>,
+      ));
+    });
+    await flush();
+
+    expect(mocks.listExemptions).toHaveBeenCalledTimes(1);
+    expect(seen.exemptions.data).toEqual([{ vmid: 205, exempt: true }]);
+
+    await act(async () => { await seen.all.updater.invalidate(); });
+    await flush();
+    expect(mocks.listExemptions).toHaveBeenCalledTimes(2);
+  });
+
+  test("豁免名單有自己的 cache key", () => {
+    expect(miningIncidentKeys.exemptions).toEqual(["miningIncidents", "exemptions"]);
+    expect(miningIncidentKeys.exemptions).not.toEqual(miningIncidentKeys.list(undefined));
   });
 });

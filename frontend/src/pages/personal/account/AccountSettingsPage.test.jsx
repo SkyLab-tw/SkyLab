@@ -1,28 +1,46 @@
 // @vitest-environment happy-dom
-import React, { act } from "react";
+import React, { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const disableTotp = vi.fn();
 const deleteAccount = vi.fn();
+const updateProfile = vi.fn();
+const requestEmailChange = vi.fn();
+const retrySession = vi.fn();
 const updateUser = vi.fn();
 const logout = vi.fn();
+const defaultUser = {
+  email: "amy@x.edu",
+  full_name: "Amy",
+  totp_enabled: true,
+  totp_required: false,
+  auth_source: "local",
+  role: "student",
+  is_superuser: false,
+};
+/* 用真正的 context 模擬 AuthContext：只有 context value 改變時子元件才會
+   重繪（直接再 render 同一個元素會被跳過），Harness 靠它更新使用者。 */
+const AuthMockContext = React.createContext({
+  user: defaultUser,
+  updateUser,
+  logout,
+  retrySession,
+});
 
 /* t 必須是穩定參考 */
 const translation = { t: (key) => key, i18n: { language: "zh-TW" } };
 vi.mock("react-i18next", async (original) => ({ ...await original(), useTranslation: () => translation }));
 vi.mock("../../../contexts/AuthContext", () => ({
-  useAuth: () => ({
-    user: { email: "amy@x.edu", full_name: "Amy", totp_enabled: true, totp_required: false },
-    updateUser,
-    logout,
-  }),
+  useAuth: () => React.useContext(AuthMockContext),
 }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => ({ success: vi.fn(), error: vi.fn() }) }));
 vi.mock("../../../services/account", () => ({
   AccountService: {
     disableTotp: (...args) => disableTotp(...args),
     delete: (...args) => deleteAccount(...args),
+    update: (...args) => updateProfile(...args),
+    requestEmailChange: (...args) => requestEmailChange(...args),
   },
 }));
 vi.mock("../../../components/TotpEnrollment/TotpEnrollment", () => ({ default: () => null }));
@@ -35,6 +53,8 @@ let host, root;
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
+  updateProfile.mockResolvedValue(defaultUser);
+  requestEmailChange.mockResolvedValue({});
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -43,6 +63,18 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
 });
+
+/* 以 context 提供使用者，Harness.setUser 模擬 AuthContext 重抓後的更新，
+   子元件會跟著 context value 重繪，本地狀態不重掛載。 */
+function Harness() {
+  const [user, setUser] = useState(defaultUser);
+  Harness.setUser = (patch) => setUser((prev) => ({ ...prev, ...patch }));
+  return (
+    <AuthMockContext.Provider value={{ user, updateUser, logout, retrySession }}>
+      <AccountSettingsPage />
+    </AuthMockContext.Provider>
+  );
+}
 
 const buttonByText = (scope, text) => [...scope.querySelectorAll("button")].find((b) => b.textContent.includes(text));
 const dialog = () => document.body.querySelector("[role='dialog'], [role='alertdialog']");
@@ -129,4 +161,178 @@ it("keeps the TOTP-disable dialog open on Escape while the request is in flight"
   await act(async () => resolve({}));
   await act(async () => wait(200));
   expect(dialog()).toBeNull();
+});
+
+it("sends null instead of a whitespace-only name when saving the profile", async () => {
+  updateProfile.mockResolvedValue({ ...defaultUser, full_name: null });
+  await act(async () => root.render(<AccountSettingsPage />));
+  await act(async () => buttonByText(host, "ProfileTab.edit").click());
+  await act(async () => typeInto(host.querySelectorAll("input")[0], "   "));
+  await act(async () => buttonByText(host, "ProfileTab.save").click());
+  await act(async () => wait(200));
+
+  expect(updateProfile).toHaveBeenCalledWith({ full_name: null });
+  expect(requestEmailChange).not.toHaveBeenCalled();
+});
+
+it("does not send a profile update when the trimmed name matches the current name", async () => {
+  await act(async () => root.render(<AccountSettingsPage />));
+  await act(async () => buttonByText(host, "ProfileTab.edit").click());
+  await act(async () => typeInto(host.querySelectorAll("input")[0], "  Amy  "));
+  await act(async () => buttonByText(host, "ProfileTab.save").click());
+  await act(async () => wait(200));
+
+  expect(updateProfile).not.toHaveBeenCalled();
+});
+
+it("clears the pending-email notice when the window regains focus after verification", async () => {
+  const card = () => host.querySelector('[data-guide="account-profile-card"]');
+  await act(async () => root.render(<Harness />));
+  await act(async () => buttonByText(host, "ProfileTab.edit").click());
+  await act(async () => typeInto(card().querySelectorAll("input")[1], "new@x.edu"));
+  /* 改 Email 要先驗目前的密碼與驗證碼（預設使用者已啟用兩步驟驗證） */
+  await act(async () => typeInto(card().querySelector('input[autocomplete="current-password"]'), "secret"));
+  await act(async () => typeInto(card().querySelector('input[autocomplete="one-time-code"]'), "123456"));
+  await act(async () => buttonByText(host, "ProfileTab.save").click());
+  await act(async () => wait(200));
+
+  expect(requestEmailChange).toHaveBeenCalledWith({
+    email: "new@x.edu",
+    currentPassword: "secret",
+    totpCode: "123456",
+  });
+  expect(host.textContent).toContain("ProfileTab.emailPending");
+
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(retrySession).toHaveBeenCalled();
+
+  await act(async () => Harness.setUser({ email: "new@x.edu" }));
+  expect(host.textContent).not.toContain("ProfileTab.emailPending");
+  expect(host.textContent).toContain("new@x.edu");
+});
+
+it("only accepts https or site-relative avatar URLs", async () => {
+  await act(async () => root.render(<AccountSettingsPage />));
+  await act(async () => buttonByText(host, "ProfileTab.edit").click());
+
+  const avatarInput = host.querySelectorAll("input")[2];
+  expect(avatarInput.getAttribute("pattern")).toBe("https://.+|/.*");
+  expect(host.textContent).toContain("ProfileTab.avatarUrlHint");
+});
+
+it("refocuses the code field after a rejected TOTP-disable attempt", async () => {
+  disableTotp.mockRejectedValue(new Error("bad code"));
+  await act(async () => root.render(<AccountSettingsPage />));
+  await act(async () => buttonByText(host, "TwoFactorSection.disable").click());
+  await act(async () => typeInto(dialog().querySelector("input"), "123456"));
+  await act(async () => buttonByText(dialog(), "TwoFactorSection.confirmDisable").click());
+  await act(async () => wait(200));
+
+  expect(dialog()).toBeTruthy();
+  expect(dialog().querySelector("input").value).toBe("");
+  expect(document.activeElement).toBe(dialog().querySelector("input"));
+});
+
+it("hides the password form for LDAP accounts and keeps it, with a hint, for Google accounts", async () => {
+  await act(async () => root.render(<Harness />));
+  await act(async () => Harness.setUser({ auth_source: "ldap" }));
+  expect(host.textContent).toContain("PasswordTab.passwordManaged");
+  expect(host.textContent).not.toContain("PasswordTab.currentLabel");
+
+  await act(async () => Harness.setUser({ auth_source: "google" }));
+  expect(host.textContent).toContain("PasswordTab.currentLabel");
+  expect(host.textContent).toContain("PasswordTab.googleHint");
+});
+
+it("disables delete-account for administrators", async () => {
+  await act(async () => root.render(<Harness />));
+  await act(async () => Harness.setUser({ role: "admin", is_superuser: true }));
+
+  expect(buttonByText(host, "DangerZoneTab.deleteAccount").disabled).toBe(true);
+  expect(host.textContent).toContain("DangerZoneTab.adminCannotDelete");
+});
+
+it("shows credential fields when the email changes and blocks saving without them", async () => {
+  /* 個資卡與下方的改密碼卡都有目前密碼欄位，查詢限定在個資卡內 */
+  const card = () => host.querySelector('[data-guide="account-profile-card"]');
+  await act(async () => root.render(<AccountSettingsPage />));
+  await act(async () => buttonByText(host, "ProfileTab.edit").click());
+  expect(card().querySelector('input[autocomplete="current-password"]')).toBeNull();
+
+  await act(async () => typeInto(card().querySelectorAll("input")[1], "new@x.edu"));
+  const passwordInput = card().querySelector('input[autocomplete="current-password"]');
+  const codeInput = card().querySelector('input[autocomplete="one-time-code"]');
+  expect(passwordInput).toBeTruthy();
+  expect(codeInput).toBeTruthy();
+
+  /* 密碼與驗證碼都沒填：不送出，密碼欄位標紅 */
+  await act(async () => buttonByText(host, "ProfileTab.save").click());
+  expect(requestEmailChange).not.toHaveBeenCalled();
+  expect(passwordInput.className).toContain("fieldInvalid");
+
+  /* 只填密碼：驗證碼沒填仍不送出，驗證碼欄位標紅 */
+  await act(async () => typeInto(passwordInput, "secret"));
+  await act(async () => buttonByText(host, "ProfileTab.save").click());
+  expect(requestEmailChange).not.toHaveBeenCalled();
+  expect(codeInput.className).toContain("fieldInvalid");
+
+  /* 驗證碼帶空白也照收，送出時只留數字 */
+  await act(async () => typeInto(codeInput, "123 456"));
+  await act(async () => buttonByText(host, "ProfileTab.save").click());
+  await act(async () => wait(200));
+  expect(requestEmailChange).toHaveBeenCalledWith({
+    email: "new@x.edu",
+    currentPassword: "secret",
+    totpCode: "123456",
+  });
+});
+
+it("keeps the new email and clears the credentials when the backend rejects the email change", async () => {
+  const card = () => host.querySelector('[data-guide="account-profile-card"]');
+  requestEmailChange.mockRejectedValue(new Error("密碼錯誤"));
+  await act(async () => root.render(<AccountSettingsPage />));
+  await act(async () => buttonByText(host, "ProfileTab.edit").click());
+  await act(async () => typeInto(card().querySelectorAll("input")[1], "new@x.edu"));
+  await act(async () => typeInto(card().querySelector('input[autocomplete="current-password"]'), "wrong"));
+  await act(async () => typeInto(card().querySelector('input[autocomplete="one-time-code"]'), "123456"));
+  await act(async () => buttonByText(host, "ProfileTab.save").click());
+  await act(async () => wait(200));
+
+  expect(requestEmailChange).toHaveBeenCalledTimes(1);
+  /* 錯誤留在表單上、新的 Email 還在、密碼與驗證碼已清掉、仍停在編輯中 */
+  expect(host.textContent).toContain("密碼錯誤");
+  expect(card().querySelectorAll("input")[1].value).toBe("new@x.edu");
+  expect(card().querySelector('input[autocomplete="current-password"]').value).toBe("");
+  expect(card().querySelector('input[autocomplete="one-time-code"]').value).toBe("");
+  expect(buttonByText(host, "ProfileTab.save")).toBeTruthy();
+});
+
+it("does not ask for a verification code when two-factor authentication is off", async () => {
+  const card = () => host.querySelector('[data-guide="account-profile-card"]');
+  await act(async () => root.render(<Harness />));
+  await act(async () => Harness.setUser({ totp_enabled: false }));
+  await act(async () => buttonByText(host, "ProfileTab.edit").click());
+  await act(async () => typeInto(card().querySelectorAll("input")[1], "new@x.edu"));
+
+  expect(card().querySelector('input[autocomplete="current-password"]')).toBeTruthy();
+  expect(card().querySelector('input[autocomplete="one-time-code"]')).toBeNull();
+
+  await act(async () => typeInto(card().querySelector('input[autocomplete="current-password"]'), "secret"));
+  await act(async () => buttonByText(host, "ProfileTab.save").click());
+  await act(async () => wait(200));
+
+  expect(requestEmailChange).toHaveBeenCalledWith({
+    email: "new@x.edu",
+    currentPassword: "secret",
+    totpCode: undefined,
+  });
+});
+
+it("does not show email-change credentials for sign-in-service accounts", async () => {
+  await act(async () => root.render(<Harness />));
+  await act(async () => Harness.setUser({ auth_source: "google" }));
+  await act(async () => buttonByText(host, "ProfileTab.edit").click());
+
+  expect(host.textContent).not.toContain("ProfileTab.emailChangePasswordLabel");
+  expect(host.textContent).not.toContain("ProfileTab.emailChangeCodeLabel");
 });

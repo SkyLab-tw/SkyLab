@@ -14,10 +14,13 @@ import {
   applyView,
   buildGroups,
   defaultCollapsed,
+  filterVmNodes,
   groupKeyOf,
   groupKeyOfId,
+  groupLabelOf,
   groupNodeId,
   listGroupKeys,
+  placeGroupMembers,
   refitGroup,
   vmidsWithRules,
   COLLAPSE_THRESHOLD,
@@ -76,6 +79,50 @@ describe("分組", () => {
     expect(defaultCollapsed({ exposed: 0 }, COLLAPSE_THRESHOLD + 1)).toBe(true);
     expect(defaultCollapsed({ exposed: 2 }, COLLAPSE_THRESHOLD + 1)).toBe(false);
     expect(defaultCollapsed({ exposed: 0 }, COLLAPSE_THRESHOLD)).toBe(false);
+  });
+});
+
+describe("班級分組以 id 為準", () => {
+  const sameName = (vmid, id, code, term) => vm(vmid, {
+    machine_kind: "teaching_class",
+    class_relation: "teacher",
+    teaching_class_name: "網路安全",
+    teaching_class_id: id,
+    teaching_class_code: code,
+    teaching_class_term: term,
+  });
+
+  test("同名不同班級分到不同群組，標籤附上代碼與學期消歧", () => {
+    const nodes = [
+      sameName(501, "class-a", "SEC101", "113-1"),
+      sameName(502, "class-a", "SEC101", "113-1"),
+      sameName(601, "class-b", "SEC202", "114-1"),
+    ];
+    const keys = nodes.map((node) => groupKeyOf(node));
+    expect(keys[0]).toBe(keys[1]);
+    expect(keys[0]).not.toBe(keys[2]);
+    expect(listGroupKeys(nodes)).toHaveLength(2);
+    expect(groupLabelOf(keys[0]).name).toBe("網路安全 (SEC101 · 113-1)");
+    expect(groupLabelOf(keys[2]).name).toBe("網路安全 (SEC202 · 114-1)");
+    /* 群組 id 還原出來的 key 仍要能分得出兩班 */
+    expect(groupKeyOfId(groupNodeId(keys[0]))).toBe(keys[0]);
+    expect(groupKeyOfId(groupNodeId(keys[2]))).toBe(keys[2]);
+  });
+
+  test("篩選只留指定 id 的那一班", () => {
+    const keyA = groupKeyOf(sameName(501, "class-a", "SEC101", "113-1"));
+    const keyB = groupKeyOf(sameName(601, "class-b", "SEC202", "114-1"));
+    const flowNodes = [
+      { id: "501", data: sameName(501, "class-a", "SEC101", "113-1") },
+      { id: "601", data: sameName(601, "class-b", "SEC202", "114-1") },
+    ];
+    expect(filterVmNodes(flowNodes, [], { groupKey: keyA }).map((n) => n.id)).toEqual(["501"]);
+    expect(filterVmNodes(flowNodes, [], { groupKey: keyB }).map((n) => n.id)).toEqual(["601"]);
+  });
+
+  test("沒有 id 時退回用名稱（舊資料）", () => {
+    expect(groupKeyOf(vm(101, { teaching_class_name: "資二甲" }))).toBe("class:資二甲");
+    expect(groupLabelOf("class:資二甲").name).toBe("資二甲");
   });
 });
 
@@ -292,5 +339,84 @@ describe("群組 id 與搜尋中的收合", () => {
     expect(searched.nodes.find((n) => n.id === groupNodeId(CLASS_KEY)).data.onToggle).toBeUndefined();
     const plain = applyView(flow(), TOPOLOGY.edges, { grouped: true, onToggleGroup });
     expect(plain.nodes.find((n) => n.id === groupNodeId(CLASS_KEY)).data.onToggle).toBe(onToggleGroup);
+  });
+});
+
+describe("群組 id 編碼", () => {
+  test("id 不含百分號（Chrome 會先解碼 url(#…) 的片段），且能還原成 key", () => {
+    for (const key of ["class:資二甲", "kind:personal", "class:50% \"quoted\"", "class:a_b:c", "class:Network Security (A) 'B'", "class:😀班", "class:%E8%B3%87"]) {
+      const id = groupNodeId(key);
+      expect(id).not.toContain("%");
+      expect(id).not.toMatch(/[\s"'()]/);
+      expect(groupKeyOfId(id)).toBe(key);
+    }
+    /* 合併邊 id 由群組 id 組成，也進 marker 的 url(#…)，同樣不能有 % */
+    const view = applyView(flow(), TOPOLOGY.edges, { grouped: true, isCollapsed: () => true });
+    for (const edge of view.edges) expect(edge.id).not.toContain("%");
+  });
+});
+
+describe("搜尋比對擁有者姓名與班級名稱", () => {
+  const nodes = [
+    { id: "101", data: { name: "cls-xxxx-1-1", ip_address: "10.0.0.1", vmid: 101, owner_name: "王小明", teaching_class_name: "網路安全" } },
+    { id: "102", data: { name: "cls-xxxx-1-2", ip_address: "10.0.0.2", vmid: 102, owner_name: "李小華", teaching_class_name: "網路安全" } },
+  ];
+
+  test("輸入卡片上顯示的學生姓名找得到", () => {
+    expect(filterVmNodes(nodes, [], { query: "王小明" }).map((n) => n.id)).toEqual(["101"]);
+    expect(filterVmNodes(nodes, [], { query: "李小華" }).map((n) => n.id)).toEqual(["102"]);
+  });
+
+  test("輸入班級名稱也找得到", () => {
+    expect(filterVmNodes(nodes, [], { query: "網路安全" }).map((n) => n.id)).toEqual(["101", "102"]);
+  });
+});
+
+describe("placeGroupMembers 補位避開被篩掉的機器", () => {
+  test("隱藏機器的存檔位置不被補位佔用", () => {
+    /* A 已存 (16,58)，篩選後只畫 B：B 不該補進 A 的格子 */
+    const placed = placeGroupMembers([{ id: "B" }], { A: { x: 16, y: 58 } });
+    expect(placed.get("B")).toEqual({ x: 226, y: 58 });
+  });
+
+  test("已刪除的機器（不在 existingIds 裡）不擋格子", () => {
+    const placed = placeGroupMembers([{ id: "B" }], { gone: { x: 16, y: 58 } }, new Set(["B"]));
+    expect(placed.get("B")).toEqual({ x: 16, y: 58 });
+  });
+});
+
+describe("applyGroupRefits 重設 memberShift", () => {
+  test("套用後 memberShift 歸零，連續拖第二次不會再減一次同樣的位移", () => {
+    const frameNode = {
+      id: "g", type: "vmGroup", position: { x: 160, y: 80 },
+      data: { groupKey: CLASS_KEY, memberShift: { x: 210, y: 0 } },
+      style: { width: 662, height: 162 },
+    };
+    const child = (id, x, y) => ({ id, type: "vm", parentId: "g", position: { x, y } });
+    /* 畫出來時 child 位置已減過 memberShift（210）：a 在 16、b 在 210 */
+    const nodes = [frameNode, child("a", 16, 58), child("b", 210, 58)];
+    const first = applyGroupRefits(nodes, [refitGroup(nodes, "g")]);
+    expect(first[0].data.memberShift).toEqual({ x: 0, y: 0 });
+    /* 沒動就再貼合一次：savedOffset 應該是 0，不是再減 210 */
+    expect(refitGroup(first, "g").savedOffset).toEqual({ x: 0, y: 0 });
+  });
+});
+
+describe("展開群組讓位", () => {
+  test("網際網路節點存檔位置落在展開框裡時，畫出來要推開", () => {
+    const view = applyView(flow(), TOPOLOGY.edges, {
+      grouped: true,
+      positions: { gateway: { x: 300, y: 120 } },
+    });
+    const frame = view.nodes.find((n) => n.id === groupNodeId(CLASS_KEY));
+    const gatewayNode = view.nodes.find((n) => n.id === GATEWAY_KEY);
+    expect(frame.data.collapsed).toBe(false);
+    /* 框（160,80）662×162 與網際網路節點（90×90）之間至少留 gap 40 */
+    const tooClose = gatewayNode.position.x < frame.position.x + frame.style.width + 40
+      && frame.position.x - 40 < gatewayNode.position.x + 90
+      && gatewayNode.position.y < frame.position.y + frame.style.height + 40
+      && frame.position.y - 40 < gatewayNode.position.y + 90;
+    expect(tooClose).toBe(false);
+    expect(gatewayNode.position).not.toEqual({ x: 300, y: 120 });
   });
 });

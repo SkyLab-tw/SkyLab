@@ -5,6 +5,7 @@ import PasswordRules from "../../../components/PasswordRules/PasswordRules";
 import { AccountService } from "../../../services/account";
 import { isPasswordStrong } from "../../../utils/passwordPolicy";
 import { useOctoScene, useOctoSubmit } from "../octoMood";
+import BackButton from "./BackButton";
 import PasswordField from "./PasswordField";
 import styles from "../LoginPage.module.scss";
 
@@ -17,6 +18,11 @@ export default function ResetView({ token, onDone }) {
   const [confirm, setConfirm] = useState("");
   const [submitted, setSubmitted] = useState(false);
   const [success, setSuccess] = useState(false);
+  // 連結過期或已用過時，在這裡直接重新寄一封，不必自己改網址
+  const [requestEmail, setRequestEmail] = useState("");
+  const [requestLoading, setRequestLoading] = useState(false);
+  const [requestError, setRequestError] = useState("");
+  const [requestSent, setRequestSent] = useState(false);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -36,8 +42,26 @@ export default function ResetView({ token, onDone }) {
     if (ok) setSuccess(true);
   };
 
+  const handleRequestReset = async (e) => {
+    e.preventDefault();
+    setRequestError("");
+    setRequestSent(false);
+    setRequestLoading(true);
+    try {
+      await AccountService.requestPasswordRecovery(requestEmail);
+      setRequestSent(true);
+    } catch (err) {
+      setRequestError(err?.message ?? t("LoginPage.forgotPasswordErrorDefault"));
+    } finally {
+      setRequestLoading(false);
+    }
+  };
+
   return (
     <>
+      <BackButton onClick={onDone} disabled={loading}>
+        {t("LoginPage.backToLogin")}
+      </BackButton>
       <h1 className={styles.title}>{t("LoginPage.resetPasswordTitle")}</h1>
 
       {success ? (
@@ -49,6 +73,7 @@ export default function ResetView({ token, onDone }) {
           </button>
         </div>
       ) : (
+        <>
         <form className={styles.form} onSubmit={handleSubmit}>
           <PasswordField
             id="reset-password"
@@ -75,6 +100,33 @@ export default function ResetView({ token, onDone }) {
             {loading ? t("LoginPage.updating") : t("LoginPage.updatePassword")}
           </button>
         </form>
+
+        {error && (
+          <form className={styles.form} onSubmit={handleRequestReset}>
+            <div className={styles.field}>
+              <label htmlFor="reset-request-email">{t("LoginPage.emailLabel")}</label>
+              <input
+                id="reset-request-email"
+                type="email"
+                placeholder={t("LoginPage.emailPlaceholderExample")}
+                value={requestEmail}
+                onChange={(e) => setRequestEmail(e.target.value)}
+                disabled={requestLoading}
+                required
+              />
+            </div>
+
+            {requestError && <p className={styles.error}>{requestError}</p>}
+            {requestSent ? (
+              <p className={styles.hint}>{t("LoginPage.resetLinkSent")}</p>
+            ) : (
+              <button type="submit" className={styles.btn} disabled={requestLoading}>
+                {requestLoading ? t("LoginPage.sending") : t("LoginPage.requestNewResetLink")}
+              </button>
+            )}
+          </form>
+        )}
+        </>
       )}
     </>
   );

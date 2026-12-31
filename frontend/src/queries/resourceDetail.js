@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { ResourcesService } from "../services/resources";
@@ -201,11 +202,11 @@ export function useBootOptionsQuery(vmid, { enabled } = {}) {
   });
 }
 
-/** 可掛載的 ISO（只有支援 CD-ROM 的機器才查；查不到當成沒有） */
+/** 可掛載的 ISO（只有支援 CD-ROM 的機器才查；讀取失敗要進入錯誤狀態，不能當成沒有 ISO） */
 export function useIsoImagesQuery(vmid, { enabled } = {}) {
   return useQuery({
     queryKey: resourceDetailKeys.isoImages(vmid),
-    queryFn: async () => (await ResourcesService.listIsoImages(vmid).catch(() => [])) ?? [],
+    queryFn: async () => (await ResourcesService.listIsoImages(vmid)) ?? [],
     enabled: enabled ?? vmid != null,
   });
 }
@@ -250,11 +251,23 @@ export function useResourceGpuOptionsQuery(vmid, mode, { enabled } = {}) {
 export function useResourceDetailCacheUpdater() {
   const queryClient = useQueryClient();
   const invalidateKey = (key) => queryClient.invalidateQueries({ queryKey: key });
+  /* 同一台機器的寫入要照呼叫的順序生效：前一次還在等取消在途輪詢時，後一次不能搶先寫完，
+     否則舊寫入會晚到而蓋掉新寫入。不同機器的寫入互不等待 */
+  const updateChainsRef = useRef(new Map());
   return {
-    /** 單台機器更新回來的資料就地寫進詳情快取 */
+    /** 單台機器更新回來的資料就地寫進詳情快取；寫入前先取消還在路上的輪詢，舊狀態不能晚到而蓋掉剛寫入的 */
     update(detail) {
-      if (detail?.vmid == null) return;
-      queryClient.setQueryData(resourceDetailKeys.detail(detail.vmid), detail);
+      if (detail?.vmid == null) return Promise.resolve();
+      const queryKey = resourceDetailKeys.detail(detail.vmid);
+      const write = async () => {
+        await queryClient.cancelQueries({ queryKey });
+        queryClient.setQueryData(queryKey, detail);
+      };
+      const chainKey = JSON.stringify(queryKey);
+      const previous = updateChainsRef.current.get(chainKey) ?? Promise.resolve();
+      const next = previous.then(write, write);
+      updateChainsRef.current.set(chainKey, next);
+      return next;
     },
     /**
      * 操作後重抓這台的詳情並回傳新資料（失敗時回 undefined、快取保留上一筆）。
@@ -276,8 +289,11 @@ export function useResourceDetailCacheUpdater() {
       await queryClient.cancelQueries({ queryKey });
       queryClient.setQueryData(queryKey, updater);
     },
-    setBootOptions(vmid, data) {
-      queryClient.setQueryData(resourceDetailKeys.bootOptions(vmid), data);
+    /* 寫入前先取消還在路上的重抓，存檔前送出的舊設定不能晚到而蓋掉剛存的值 */
+    async setBootOptions(vmid, data) {
+      const queryKey = resourceDetailKeys.bootOptions(vmid);
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData(queryKey, data);
     },
     /** 這台機器的所有讀取都重抓 */
     invalidate(vmid) {

@@ -48,6 +48,18 @@ describe("shouldBlockBrowserShortcut", () => {
     expect(shouldBlockBrowserShortcut(key({ key: "e", altKey: true }), true)).toBe(false);
     expect(shouldBlockBrowserShortcut(key({ key: "r", ctrlKey: true }), true)).toBe(true);
   });
+
+  it("detects macOS from userAgentData.platform, whose value is mixed case", () => {
+    Object.defineProperty(navigator, "userAgentData", {
+      configurable: true,
+      value: { platform: "macOS" },
+    });
+    try {
+      expect(shouldBlockBrowserShortcut(key({ key: "l", altKey: true }))).toBe(false);
+    } finally {
+      delete navigator.userAgentData;
+    }
+  });
 });
 
 describe("useConsoleKeyboard", () => {
@@ -97,6 +109,20 @@ describe("useConsoleKeyboard", () => {
     await render({ active: true });
     expect(dispatch("surface-input", { key: "w", ctrlKey: true }).defaultPrevented).toBe(true);
     expect(dispatch("outside", { key: "w", ctrlKey: true }).defaultPrevented).toBe(false);
+  });
+
+  it("leaves Option combos alone when userAgentData reports macOS", async () => {
+    Object.defineProperty(navigator, "userAgentData", {
+      configurable: true,
+      value: { platform: "macOS" },
+    });
+    try {
+      await render({ active: true });
+      expect(dispatch("surface-input", { key: "l", altKey: true }).defaultPrevented).toBe(false);
+      expect(dispatch("surface-input", { key: "w", ctrlKey: true }).defaultPrevented).toBe(true);
+    } finally {
+      delete navigator.userAgentData;
+    }
   });
 
   it("does nothing until the console is connected", async () => {

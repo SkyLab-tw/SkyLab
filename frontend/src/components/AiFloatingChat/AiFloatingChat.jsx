@@ -156,8 +156,14 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
   const wasLoadingRef = useRef(false);
   useEffect(() => {
     if (!loading && wasLoadingRef.current) {
-      if (open) inputRef.current?.focus();
-      else setFabNotice(failedRef.current ? "error" : "done");
+      if (open) {
+        /* 並排停靠時頁面還在用：焦點已被頁面上的欄位接走就不要搶，
+           只在焦點掉到頁面外或還在面板內時才把游標還給輸入框 */
+        const current = document.activeElement;
+        if (!current || current === document.body || rootRef.current?.contains(current)) {
+          inputRef.current?.focus();
+        }
+      } else setFabNotice(failedRef.current ? "error" : "done");
     }
     wasLoadingRef.current = loading;
   }, [loading, open, failedRef]);
@@ -200,7 +206,14 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
      回覆是邊寫邊長高的：寫的期間只往下補到定位點，不把已經往下讀的人拉回來；寫完時
      位置已經對好，不再動。 */
   const anchoredWhileWritingRef = useRef(false);
+  const wasPanelOpenRef = useRef(false);
   useEffect(() => {
+    /* 面板關著時訊息區整個卸載，重開後是全新的、scrollTop 為 0；
+       依賴沒有 presence.open 時效果不會重跑，畫面就停在對話最上面。
+       由關變開時把寫作中的定位旗標清掉，讓下面重新對齊到最後一輪問答 */
+    const reopened = presence.open && !wasPanelOpenRef.current;
+    wasPanelOpenRef.current = presence.open;
+    if (reopened) anchoredWhileWritingRef.current = false;
     const box = scrollRef.current;
     if (!box) return;
     const last = messages[messages.length - 1];
@@ -226,7 +239,7 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
       return;
     }
     box.scrollTop = target;
-  }, [messages, loading, writingText]);
+  }, [messages, loading, writingText, presence.open]);
 
   function clearChat() {
     assistant.clearChat();
@@ -234,13 +247,23 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
     inputRef.current?.focus();
   }
 
-  /* 輸入框、建議問題、快速回覆晶片都走這裡：沒有分流，就是把這句話交給助手 */
-  async function submit(value = input) {
+  /* 輸入框、建議問題、快速回覆晶片都走這裡：沒有分流，就是把這句話交給助手。
+     只有送出的是輸入框裡的字才清掉輸入框；晶片、建議問題與頁面導覽帶的是外部句子，
+     使用者打到一半的草稿不在這次送出裡，應該原樣留著 */
+  async function dispatchQuestion(value, clearComposer) {
     // 畫面上留下的那一句就是送出去的那一句，所以在這裡就裁到上限（正常情況下早就在上限內）
     const text = clipText(String(value).trim(), MAX_ASSISTANT_QUESTION_CHARS);
     if (!text || loading) return;
-    setInput("");
+    if (clearComposer) setInput("");
     await assistant.send(text);
+  }
+
+  async function submit(value = input) {
+    await dispatchQuestion(value, true);
+  }
+
+  function submitExternal(value) {
+    return dispatchQuestion(value, false);
   }
 
   /* 頁面導覽按鈕、建議晶片與提示泡泡：這一頁有前端導覽就關掉助手、一步步帶著看；
@@ -253,7 +276,7 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
   }
   function showPageGuide() {
     if (hasPageTour) startPageTour();
-    else submit(t("AiFloatingChat.pageGuideQuestion"));
+    else submitExternal(t("AiFloatingChat.pageGuideQuestion"));
   }
   const canShowPageGuide = hasPageTour || Boolean(activeSurfaceId);
 
@@ -269,8 +292,12 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
   }
 
   function handleKeyDown(event) {
-    // 注音、倉頡選字時按 Enter 是確認選字，不是送出
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    // 注音、倉頡選字時按 Enter 是確認選字，不是送出；Safari 會先發 compositionend
+    // 再發確認用的 Enter，此時 isComposing 已是 false，只剩 keyCode 229 能辨識
+    if (
+      event.key === "Enter" && !event.shiftKey
+      && !event.nativeEvent.isComposing && event.keyCode !== 229 && event.nativeEvent.keyCode !== 229
+    ) {
       event.preventDefault();
       submit();
     }
@@ -368,7 +395,7 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
                     </button>
                   )}
                   {pageContext.suggestionKeys.map((key) => (
-                    <button key={key} type="button" onClick={() => submit(t(key))}>
+                    <button key={key} type="button" onClick={() => submitExternal(t(key))}>
                       {t(key)}
                     </button>
                   ))}
@@ -383,7 +410,7 @@ export default function AiFloatingChat({ open = false, onOpenChange = () => {}, 
                   stale={index < lastUserIndex}
                   currentPath={location.pathname}
                   busy={loading}
-                  onSend={submit}
+                  onSend={submitExternal}
                   onOpenPage={assistant.openPage}
                   onFlowStep={assistant.openFlowStep}
                   onPointAt={assistant.pointAt}

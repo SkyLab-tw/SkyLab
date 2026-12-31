@@ -8,7 +8,10 @@ import { USER_GUIDE_START_EVENT } from "./routeGuides";
 const state = vi.hoisted(() => ({ user: null, updateUser: vi.fn(), markSeen: vi.fn() }));
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => state }));
 vi.mock("../../services/account", () => ({ AccountService: { markUserGuideSeen: state.markSeen } }));
-vi.mock("react-router-dom", () => ({ useLocation: () => ({ pathname: "/my-requests" }) }));
+vi.mock("react-router-dom", () => ({
+  useLocation: () => ({ pathname: "/my-requests" }),
+  useSearchParams: () => [new URLSearchParams(""), () => {}],
+}));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
 
 let root;

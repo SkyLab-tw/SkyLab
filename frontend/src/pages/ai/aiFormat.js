@@ -45,7 +45,7 @@ export function formatModelDisplay(modelName) {
   const trimmed = modelName.trim();
   if (!trimmed) return "—";
 
-  const match = trimmed.match(/models--([^/]+)--([^/]+)/);
+  const match = trimmed.match(/models--([^/\\]+)--([^/\\]+)/);
   if (match) return `${match[1]}/${match[2]}`;
 
   if (/^(?:[A-Za-z]:[\\/]|[\\/])/.test(trimmed)) {

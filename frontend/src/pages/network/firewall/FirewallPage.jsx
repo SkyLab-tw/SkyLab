@@ -5,6 +5,7 @@
 
 import { useState, useEffect, useMemo, useRef, useCallback, useDeferredValue } from "react";
 import { useTranslation } from "react-i18next";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ReactFlow,
   useNodesState,
@@ -22,7 +23,8 @@ import {
   saveLayout,
   setServiceIndexing,
 } from "../../../services/firewall";
-import { useFirewallCacheUpdater, useFirewallTopologyQuery } from "../../../queries/firewall";
+import { firewallKeys, useFirewallCacheUpdater, useFirewallTopologyQuery } from "../../../queries/firewall";
+import { useAuth } from "../../../contexts/AuthContext";
 import RulesPanel       from "../../../components/RulesPanel/RulesPanel";
 import EmptyState       from "../../../components/EmptyState/EmptyState";
 import ConnectionDialog from "../../../components/ConnectionDialog/ConnectionDialog";
@@ -32,7 +34,7 @@ import VMNode           from "./nodes/VMNode";
 import GroupNode        from "./nodes/GroupNode";
 import ConnectionEdge   from "./edges/ConnectionEdge";
 import ConnectionDetailPanel from "./ConnectionDetailPanel";
-import { GATEWAY_KEY, buildFlow, focusEdges, isOutboundEdge, portLabel, routeEdges, withPortIndexing } from "./utils/buildFlow";
+import { GATEWAY_KEY, buildFlow, focusEdges, isOutboundEdge, portLabel, portMode, routeEdges, withPortIndexing } from "./utils/buildFlow";
 import { mergePendingLayout, toLayoutEntry, topologyView } from "./utils/pageState";
 import { applyMoves, makeRoomFor, settleDraggedNodes } from "./utils/nodeSpacing";
 import {
@@ -78,22 +80,28 @@ const NARROW_CANVAS = 520;
 
 /* 分組模式的群組框、框內機器、網際網路節點位置：自動排好的版面只是預設，
    使用者拖過的位置存在瀏覽器本機（後端只存不分組時的單機位置，分組框是純前端的檢視） */
-const GROUP_LAYOUT_STORAGE_KEY = "skylab:firewall-group-layout";
+const GROUP_LAYOUT_STORAGE_PREFIX = "skylab:firewall-group-layout";
 
 const emptyGroupLayout = () => ({ groups: {}, gateway: null, members: {} });
 
-function loadGroupLayout() {
+/* 分組版面含班級名稱與機器編號，依帳號分開存：同一台電腦換帳號登入時，
+   不套用前一位使用者的位置、也不會把別人的版面清掉 */
+const groupLayoutStorageKey = (userId) => `${GROUP_LAYOUT_STORAGE_PREFIX}:${encodeURIComponent(String(userId))}`;
+
+function loadGroupLayout(userId) {
+  if (userId == null) return emptyGroupLayout();
   try {
-    const parsed = JSON.parse(localStorage.getItem(GROUP_LAYOUT_STORAGE_KEY) ?? "{}");
+    const parsed = JSON.parse(localStorage.getItem(groupLayoutStorageKey(userId)) ?? "{}");
     return { groups: parsed.groups ?? {}, gateway: parsed.gateway ?? null, members: parsed.members ?? {} };
   } catch {
     return emptyGroupLayout();
   }
 }
 
-function storeGroupLayout(layout) {
+function storeGroupLayout(layout, userId) {
+  if (userId == null) return;
   try {
-    localStorage.setItem(GROUP_LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+    localStorage.setItem(groupLayoutStorageKey(userId), JSON.stringify(layout));
   } catch {
     /* 無痕模式等存不了：只影響下次進來的位置 */
   }
@@ -103,10 +111,18 @@ const EDGE_TYPES = { connection: ConnectionEdge };
 /** ReactFlow 節點 id → ConnectionDialog 的選項 key（網關節點對應 "internet"） */
 const toDialogKey = (nodeId) => (nodeId === GATEWAY_KEY ? "internet" : String(nodeId));
 
+/** 連線 → 刪除進行中要比對用的 key：同一對機器可以同時有受管與手動兩條線，要分辨 */
+const edgeKeyOf = (edge) => (edge
+  ? `${edge.source_vmid}->${edge.target_vmid}${edge.topology_managed ? ":managed" : ""}`
+  : null);
+
 /* ─── 主頁面 ─────────────────────────────────────────────── */
 export default function FirewallPage() {
   const { t } = useTranslation("network");
   const { t: tc } = useTranslation("components");
+  const { user } = useAuth();
+  const userId = user?.id ?? null;
+  const queryClient = useQueryClient();
   const [guideActive, setGuideActive] = useState(false);
   const { theme } = useTheme();
   const toast = useToast();
@@ -128,12 +144,39 @@ export default function FirewallPage() {
      標成過期，否則之後打開規則面板會先顯示舊清單，依位置的停用／刪除可能打到別條規則 */
   const firewallCache = useFirewallCacheUpdater();
   const refreshTopology = () => firewallCache.invalidate();
+  /* 拖曳／自動排列後先把新座標寫進拓撲快取：下一次重建（切標籤、搜尋、篩選、
+     背景刷新）就用新座標，不會跳回後端還沒回來的舊位置。重建 effect 另以
+     localPositionsRef 擋住取消在途刷新之前的重建 */
+  const patchTopologyCache = useCallback((entries) => {
+    if (!entries?.length) return;
+    void queryClient.cancelQueries({ queryKey: firewallKeys.topology });
+    queryClient.setQueryData(firewallKeys.topology, (prev) => {
+      if (!prev?.nodes) return prev;
+      const byKey = new Map(entries.map((entry) => [
+        entry.vmid === null ? GATEWAY_KEY : String(entry.vmid),
+        entry,
+      ]));
+      let changed = false;
+      const nodes = prev.nodes.map((node) => {
+        const key = node.node_type === "gateway" ? GATEWAY_KEY : String(node.vmid);
+        const entry = byKey.get(key);
+        if (!entry || (node.position_x === entry.position_x && node.position_y === entry.position_y)) return node;
+        changed = true;
+        return { ...node, position_x: entry.position_x, position_y: entry.position_y };
+      });
+      return changed ? { ...prev, nodes } : prev;
+    });
+  }, [queryClient]);
   const [selectedNode, setSelectedNode] = useState(null);
   const [selectedEdge, setSelectedEdge] = useState(null); // { id, edge }
   const [showDialog,   setShowDialog]   = useState(false);
   const [dialogPreset, setDialogPreset] = useState(null); // 拉線帶入的來源/目標
+  /* 編輯既有對外服務：{ vmid, service }，對話框預填這條 port 改走替換端點 */
+  const [editTarget, setEditTarget] = useState(null);
   /* 刪除連線進行中：避免確認後又被按第二次而送出兩筆刪除 */
   const deletingEdgeRef = useRef(false);
+  /* 刪除中是哪一條線（兩端 key）：細節面板據此停用刪除鈕，別條線的刪除也不會被誤擋 */
+  const [deletingEdgeKey, setDeletingEdgeKey] = useState(null);
   /* 切換網址的搜尋引擎收錄送出中：開關先停用，等回應再放開 */
   const [indexingBusy, setIndexingBusy] = useState(false);
   /* 預設開啟：標籤本身就是「這條線在開什麼」的答案，不該要使用者自己去翻開 */
@@ -178,18 +221,40 @@ export default function FirewallPage() {
     return () => observer.disconnect();
   }, [flowWrapEl, toolbarEl, filterBarEl]);
   const connDialog    = useDialogPresence(showDialog);
+  const editDialog    = useDialogPresence(editTarget);
   /* 關閉細項面板時先播 0.22s 滑出動畫再卸載，時長需與 SCSS 的 panelOut 一致 */
   const rulesPanel    = useDialogPresence(selectedNode, 220);
   const detailPanel   = useDialogPresence(selectedEdge, 220);
   const rfInstance = useRef(null);
   const saveTimer  = useRef(null);
   const pendingLayout = useRef(new Map());
+  /* 佈局存檔連續失敗只提示一次，成功一次才重新允許提示（免得每拖一次就跳一則） */
+  const layoutSaveErrorShownRef = useRef(false);
+  /* 滑鼠拖曳進行中：拖曳結束的 position 變更由 onNodeDragStop 存檔，
+     鍵盤移動沒有這段，handleNodesChange 據此分開處理 */
+  const mouseDragRef = useRef(false);
+  /* 鍵盤移動要比對節點的舊位置，state 更新還沒套用時先用 ref 讀目前的畫布狀態 */
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
   /* 重建拓撲時要沿用目前選取的邊，但選取本身不該讓整張圖重排，所以走 ref */
   const selectedEdgeIdRef = useRef(null);
   selectedEdgeIdRef.current = selectedEdge?.id ?? null;
+  const selectedNodeRef = useRef(null);
+  selectedNodeRef.current = selectedNode;
   /* 上網線開關同理：切換由下方的同步 effect 就地套用，不重排、不 fitView */
   const showInternetRef = useRef(showInternet);
   showInternetRef.current = showInternet;
+  /* 連線標籤開關同理：切換由上方的同步 effect 就地改邊，不重排、不 fitView */
+  const showLabelsRef = useRef(showLabels);
+  showLabelsRef.current = showLabels;
+
+  /* 取消選取要同時清掉頁面狀態與節點上的 selected，否則規則面板關了、外框還留著 */
+  const clearNodeSelection = useCallback(() => {
+    setSelectedNode(null);
+    setNodes((prev) => (prev.some((node) => node.selected)
+      ? prev.map((node) => (node.selected ? { ...node, selected: false } : node))
+      : prev));
+  }, [setNodes]);
 
   /* ── 分組／收合／篩選 ──
      分組：null 代表沒手動切過，機器數達門檻就預設分組；
@@ -202,12 +267,29 @@ export default function FirewallPage() {
   const [onlyExposed, setOnlyExposed] = useState(false);
   const [viewSummary, setViewSummary] = useState({ total: 0, visible: 0 });
   /* 群組框位置改了不需要重排整張圖，所以走 ref；「自動排列」才遞增 layoutVersion 重建 */
-  const groupLayoutRef = useRef(loadGroupLayout());
+  const groupLayoutRef = useRef(loadGroupLayout(userId));
   const [layoutVersion, setLayoutVersion] = useState(0);
+  const groupLayoutLoadedForRef = useRef(userId);
+  /* 換帳號時換成那個帳號存的版面，遞增 layoutVersion 讓重建套用新版面 */
+  useEffect(() => {
+    if (groupLayoutLoadedForRef.current === userId) return;
+    groupLayoutLoadedForRef.current = userId;
+    groupLayoutRef.current = loadGroupLayout(userId);
+    setLayoutVersion((v) => v + 1);
+  }, [userId]);
   /* 最近一次畫出來時各群組是否收合，切換按鈕據此取反 */
   const collapsedNowRef = useRef(new Map());
   /* 重建節點後要縮放到全貌，但得等尺寸量好 */
   const pendingFitRef = useRef(false);
+  /* 不分組時拖過或自動排列過的座標：重建時優先用本地的，後端回來對上之後才清掉 */
+  const localPositionsRef = useRef(new Map());
+  /* 上一次重建的檢視簽章：只有結構或檢視真的改變才縮放到全貌，單純資料刷新保留視角 */
+  const rebuildSeenRef = useRef(false);
+  const rebuildGroupedRef = useRef(undefined);
+  const rebuildFilterRef = useRef(undefined);
+  const rebuildCollapsedRef = useRef(undefined);
+  const rebuildLayoutVersionRef = useRef(undefined);
+  const rebuildNodeIdsRef = useRef(undefined);
 
   const vmCount = useMemo(
     () => (topology?.nodes ?? []).filter((n) => n.node_type !== "gateway").length,
@@ -238,9 +320,9 @@ export default function FirewallPage() {
 
   /* ── 點選邊：開啟連線細節面板（與節點面板互斥） ── */
   const handleSelectEdge = useCallback((edge, id) => {
-    setSelectedNode(null);
+    clearNodeSelection();
     setSelectedEdge((prev) => (prev?.id === id ? null : { id, edge }));
-  }, []);
+  }, [clearNodeSelection]);
 
   /* 導覽開啟時讓連接點常駐可見，步驟聚光才有東西可看 */
   useEffect(() => {
@@ -273,7 +355,7 @@ export default function FirewallPage() {
     if (!topology) return;
     const flow = buildFlow(topology, {
       onSelectEdge: handleSelectEdge,
-      showLabel: showLabels,
+      showLabel: showLabelsRef.current,
       showInternet: showInternetRef.current,
       selectedEdgeId: selectedEdgeIdRef.current,
     });
@@ -290,8 +372,33 @@ export default function FirewallPage() {
     collapsedNowRef.current = new Map(view.groups.map((group) => [group.key, group.collapsed]));
     setViewSummary({ total: view.totalVms, visible: view.visibleVms });
     /* 一台機器都沒有時連網際網路節點也不畫：它會孤零零落在畫布正中央，跟空狀態疊在一起 */
-    const nextNodes = view.totalVms === 0 ? [] : view.nodes;
+    const baseNodes = view.totalVms === 0 ? [] : view.nodes;
     const nextEdges = view.totalVms === 0 ? [] : view.edges;
+    /* 不分組時拖過或自動排列過的座標優先於拓撲裡的舊座標（後端回來對上之後才清掉） */
+    let positionedNodes = baseNodes;
+    if (!grouped) {
+      const topologyIds = new Set((topology.nodes ?? []).map((node) =>
+        node.node_type === "gateway" ? GATEWAY_KEY : String(node.vmid)));
+      for (const id of [...localPositionsRef.current.keys()]) {
+        if (!topologyIds.has(id)) localPositionsRef.current.delete(id);
+      }
+      positionedNodes = baseNodes.map((node) => {
+        const local = localPositionsRef.current.get(node.id);
+        if (!local) return node;
+        if (node.position.x === local.x && node.position.y === local.y) {
+          localPositionsRef.current.delete(node.id);
+          return node;
+        }
+        return { ...node, position: { ...local } };
+      });
+    }
+    /* 以 selectedNode 為選取的唯一來源：重建後仍選中的節點帶 selected，
+       其餘節點一律清掉，面板與外框不會各說各話 */
+    const selectedId = selectedNodeRef.current?.id ?? null;
+    const nextNodes = positionedNodes.map((node) => {
+      const shouldSelect = node.id === selectedId;
+      return node.selected === shouldSelect ? node : { ...node, selected: shouldSelect };
+    });
     /* 拓撲刷新時保留仍存在的選取節點：規則面板可就地操作後，
        不能被 30 秒自動刷新或連線變更關掉 */
     setSelectedNode((prev) =>
@@ -305,10 +412,32 @@ export default function FirewallPage() {
     });
     setNodes(nextNodes);
     setEdges(nextEdges);
-    /* 新節點要等 ReactFlow 量好尺寸才縮放得準（立刻縮會被當成還沒初始化而略過），交給下面的 effect */
-    pendingFitRef.current = true;
+    /* 只在第一次載入、切換分組或收合、篩選改變、版面重排或節點集合增減時
+       縮放到全貌；單純資料刷新（狀態、IP、座標）保留目前的縮放與平移 */
+    const nodeIdsKey = [...(topology.nodes ?? []).map((node) =>
+      node.node_type === "gateway" ? GATEWAY_KEY : String(node.vmid))].sort().join("|");
+    const filterKey = JSON.stringify([deferredQuery, activeGroupFilter, onlyExposed]);
+    const collapsedKey = JSON.stringify(
+      [...collapsedOverrides.entries()].sort(([a], [b]) => a.localeCompare(b)),
+    );
+    const shouldFit = !rebuildSeenRef.current
+      || grouped !== rebuildGroupedRef.current
+      || filterKey !== rebuildFilterRef.current
+      || collapsedKey !== rebuildCollapsedRef.current
+      || layoutVersion !== rebuildLayoutVersionRef.current
+      || nodeIdsKey !== rebuildNodeIdsRef.current;
+    rebuildSeenRef.current = true;
+    rebuildGroupedRef.current = grouped;
+    rebuildFilterRef.current = filterKey;
+    rebuildCollapsedRef.current = collapsedKey;
+    rebuildLayoutVersionRef.current = layoutVersion;
+    rebuildNodeIdsRef.current = nodeIdsKey;
+    if (shouldFit) {
+      /* 新節點要等 ReactFlow 量好尺寸才縮放得準（立刻縮會被當成還沒初始化而略過），交給下面的 effect */
+      pendingFitRef.current = true;
+    }
   }, [
-    handleSelectEdge, setEdges, setNodes, showLabels, topology,
+    handleSelectEdge, setEdges, setNodes, topology,
     grouped, collapsedOverrides, vmCount, deferredQuery, activeGroupFilter, onlyExposed,
     expandGroup, toggleGroup, layoutVersion,
   ]);
@@ -321,58 +450,85 @@ export default function FirewallPage() {
     rfInstance.current?.fitView({ padding: FIT_PADDING, maxZoom: FIT_MAX_ZOOM, duration: 250 });
   }, [nodes]);
 
+  /* 佈局存檔失敗不能靜默：位置先併回待存清單（已有更新位置的節點不覆蓋），
+     下一次拖曳或自動排列送出時一起重送；連續失敗只提示一次 */
+  const reportLayoutSaveFailure = useCallback((entries) => {
+    for (const entry of entries) {
+      const key = entry.vmid === null ? GATEWAY_KEY : String(entry.vmid);
+      if (!pendingLayout.current.has(key)) pendingLayout.current.set(key, entry);
+    }
+    if (!layoutSaveErrorShownRef.current) {
+      layoutSaveErrorShownRef.current = true;
+      toast.error(t("FirewallPage.layoutSaveFailed"));
+    }
+  }, [t, toast]);
+
+  const saveLayoutEntries = useCallback(async (entries) => {
+    try {
+      await saveLayout(entries);
+      layoutSaveErrorShownRef.current = false;
+    } catch {
+      reportLayoutSaveFailure(entries);
+    }
+  }, [reportLayoutSaveFailure]);
+
   /* ── 自動排列 ── */
   const autoArrange = useCallback(() => {
     /* 分組模式：丟掉拖過的群組框與框內機器位置，回到依序堆疊、框內格狀的預設版面 */
     if (grouped) {
       groupLayoutRef.current = emptyGroupLayout();
-      storeGroupLayout(groupLayoutRef.current);
+      storeGroupLayout(groupLayoutRef.current, userId);
       setLayoutVersion((v) => v + 1);
       return;
     }
-    setNodes((prev) => {
-      const vmNodes = prev.filter((n) => n.type === "vm");
-      const gateway = prev.find((n) => n.type === "gateway");
-      const startY  = 80;
-      const totalH  = vmNodes.length * ROW_H;
-
-      const arranged = vmNodes.map((node, i) => ({
-        ...node,
-        position: { x: VM_COL_X, y: startY + i * ROW_H },
-      }));
-
-      if (gateway) {
-        arranged.push({
-          ...gateway,
-          position: { x: GATEWAY_X, y: startY + (totalH - ROW_H) / 2 },
-        });
-      }
-
-      setTimeout(() => {
-        /* 自動排列涵蓋所有節點：丟掉還沒送出的拖曳位置，避免晚一步把排好的位置蓋回去 */
-        clearTimeout(saveTimer.current);
-        pendingLayout.current.clear();
-        const layoutNodes = arranged.map((n) => toLayoutEntry(n, GATEWAY_KEY));
-        saveLayout(layoutNodes).catch(() => {});
-        rfInstance.current?.fitView({ padding: FIT_PADDING, maxZoom: FIT_MAX_ZOOM, duration: 400 });
-      }, 50);
-
-      return arranged;
+    if (!topology) return;
+    /* 依拓撲的全部機器排位置（不只畫面上通過篩選的），被篩掉的機器也要排到同一欄，
+       否則清掉篩選後會跟沒排到的機器疊在一起；畫面只套用看得到的節點 */
+    const vmTopoNodes = (topology.nodes ?? []).filter((node) => node.node_type !== "gateway");
+    const startY = 80;
+    const totalH = vmTopoNodes.length * ROW_H;
+    const arrangedById = new Map();
+    const layoutEntries = vmTopoNodes.map((node, i) => {
+      const position = { x: VM_COL_X, y: startY + i * ROW_H };
+      arrangedById.set(String(node.vmid), position);
+      return { vmid: node.vmid, node_type: "vm", position_x: position.x, position_y: position.y };
     });
-  }, [grouped, setNodes]);
+    if ((topology.nodes ?? []).some((node) => node.node_type === "gateway")) {
+      const position = { x: GATEWAY_X, y: Math.round(startY + (totalH - ROW_H) / 2) };
+      arrangedById.set(GATEWAY_KEY, position);
+      layoutEntries.push({ vmid: null, node_type: "gateway", position_x: position.x, position_y: position.y });
+    }
+    for (const [id, position] of arrangedById) {
+      localPositionsRef.current.set(id, { ...position });
+    }
+    patchTopologyCache(layoutEntries);
+    setNodes((prev) => prev.map((node) => {
+      const position = arrangedById.get(node.id);
+      return position ? { ...node, position: { ...position } } : node;
+    }));
+    setTimeout(() => {
+      /* 自動排列涵蓋所有節點：丟掉還沒送出的拖曳位置，避免晚一步把排好的位置蓋回去 */
+      clearTimeout(saveTimer.current);
+      pendingLayout.current.clear();
+      void saveLayoutEntries(layoutEntries);
+      rfInstance.current?.fitView({ padding: FIT_PADDING, maxZoom: FIT_MAX_ZOOM, duration: 400 });
+    }, 50);
+  }, [grouped, setNodes, topology, userId, patchTopologyCache, saveLayoutEntries]);
 
   /* ── 節點拖曳結束 → debounce 儲存佈局 ── */
   /* debounce 期間累積所有被拖過的節點，計時到了一次送出，前一次拖曳的位置不會被丟掉 */
-  const flushPendingLayout = useCallback(() => {
+  const flushPendingLayout = useCallback(async () => {
     clearTimeout(saveTimer.current);
     saveTimer.current = null;
     if (pendingLayout.current.size === 0) return;
     const layoutNodes = [...pendingLayout.current.values()];
     pendingLayout.current.clear();
-    saveLayout(layoutNodes).catch(() => {});
-  }, []);
+    await saveLayoutEntries(layoutNodes);
+  }, [saveLayoutEntries]);
 
-  const onNodeDragStop = useCallback((_, __, droppedNodes) => {
+  /* 放下節點（滑鼠拖曳結束、鍵盤移動）後統一處理：推開重疊、存佈局、群組貼合。
+     鍵盤移動不會觸發 onNodeDragStop，所以方向鍵也要走這裡才存得進去 */
+  const persistDroppedNodes = useCallback((droppedNodes) => {
     /* 放得離別台太近（徽章互壓、連線短到放不下標籤）就推開到最近的空處，存的是推開後的位置。
        群組框（展開或收合）不推：它是大容器、上下只隔 40px 堆疊，往下拖一點就碰到下一個群組，
        「最近的空處」常常就是原位，放開後被拉回去會像拖不動；群組框照放，但仍算網際網路節點的障礙。
@@ -390,7 +546,16 @@ export default function FirewallPage() {
       const settled = canvasNodes.map((node) => finalById.get(node.id) ?? node);
       const frameIds = new Set();
       const saveTopLevel = (node, position) => {
-        if (node.type === "vmGroup") layout.groups[node.data.groupKey] = { ...position };
+        if (node.type === "vmGroup") {
+          /* 畫布上的框位置是「存檔位置 + memberShift」：applyView 依框內最左／最上那台
+             換人時會把框挪開，存檔要扣回去，否則下次重建又加一次，整框每次拖都多偏一次。
+             經 refit 的框 memberShift 已歸零、position 已是存檔座標，這裡扣 0 不影響 */
+          const shift = node.data?.memberShift ?? { x: 0, y: 0 };
+          layout.groups[node.data.groupKey] = {
+            x: position.x - (shift.x ?? 0),
+            y: position.y - (shift.y ?? 0),
+          };
+        }
         else if (node.id === GATEWAY_KEY) layout.gateway = { ...position };
         /* 只有一台的群組不畫框，那台機器本身就是這個群組 */
         else layout.groups[groupKeyOf(node.data)] = { ...position };
@@ -417,14 +582,46 @@ export default function FirewallPage() {
         if (node) saveTopLevel(node, position);
       }
       setNodes((prev) => applyMoves(applyGroupRefits(applyMoves(prev, moves), refits), room));
-      storeGroupLayout(layout);
+      storeGroupLayout(layout, userId);
       return;
     }
     setNodes((prev) => applyMoves(prev, moves));
     mergePendingLayout(pendingLayout.current, draggedNodes, GATEWAY_KEY);
+    for (const node of draggedNodes ?? []) {
+      localPositionsRef.current.set(node.id, {
+        x: Math.round(node.position.x),
+        y: Math.round(node.position.y),
+      });
+    }
+    patchTopologyCache((draggedNodes ?? []).map((node) => toLayoutEntry(node, GATEWAY_KEY)));
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(flushPendingLayout, SAVE_DEBOUNCE);
-  }, [flushPendingLayout, grouped, setNodes]);
+  }, [flushPendingLayout, grouped, setNodes, userId, patchTopologyCache]);
+
+  const onNodeDragStart = useCallback(() => {
+    mouseDragRef.current = true;
+  }, []);
+
+  const onNodeDragStop = useCallback((_, __, droppedNodes) => {
+    mouseDragRef.current = false;
+    persistDroppedNodes(droppedNodes);
+  }, [persistDroppedNodes]);
+
+  /* 鍵盤方向鍵只走 onNodesChange（dragging 為 false），不觸發 onNodeDragStop：
+     位置變了就當作放下節點存檔（含分組貼合），拖曳過程中的變更（dragging 為 true）
+     與滑鼠放下那一刻交給 onNodeDragStop，避免存兩次 */
+  const handleNodesChange = useCallback((changes) => {
+    onNodesChange(changes);
+    if (mouseDragRef.current) return;
+    const moved = [];
+    for (const change of changes ?? []) {
+      if (change.type !== "position" || !change.position || change.dragging) continue;
+      const current = nodesRef.current.find((node) => node.id === change.id);
+      if (!current || (current.position.x === change.position.x && current.position.y === change.position.y)) continue;
+      moved.push({ ...current, position: { ...change.position } });
+    }
+    if (moved.length) persistDroppedNodes(moved);
+  }, [onNodesChange, persistDroppedNodes]);
 
   /* 離開頁面時把還沒送出的佈局存掉 */
   useEffect(() => flushPendingLayout, [flushPendingLayout]);
@@ -433,15 +630,20 @@ export default function FirewallPage() {
   const onNodeClick = useCallback((_, node) => {
     setSelectedEdge(null);
     /* 群組框本身沒有規則可看；收合切換由標題上的按鈕負責 */
-    if (node.type === "gateway" || isGroupNodeId(node.id)) { setSelectedNode(null); return; }
-    setSelectedNode((prev) => prev?.id === node.id ? null : node);
-  }, []);
+    if (node.type === "gateway" || isGroupNodeId(node.id)) { clearNodeSelection(); return; }
+    if (selectedNodeRef.current?.id === node.id) { clearNodeSelection(); return; }
+    setSelectedNode(node);
+    setNodes((prev) => prev.map((current) => {
+      const shouldSelect = current.id === node.id;
+      return current.selected === shouldSelect ? current : { ...current, selected: shouldSelect };
+    }));
+  }, [clearNodeSelection, setNodes]);
 
   /* ── 點擊空白處：取消選取 ── */
   const onPaneClick = useCallback(() => {
-    setSelectedNode(null);
+    clearNodeSelection();
     setSelectedEdge(null);
-  }, []);
+  }, [clearNodeSelection]);
 
   /* ── 拉線前驗證：禁止自連（網關只有一個，自連即網關對網關） ── */
   const isValidConnection = useCallback(
@@ -496,29 +698,61 @@ export default function FirewallPage() {
   const requestDeleteEdge = async (edge) => {
     if (!edge || deletingEdgeRef.current) return;
     const ports = edge.ports?.length > 0 ? portLabel(edge.ports) : "";
+    /* 後端刪 VM 對 VM 的連線會把反方向的規則一起刪（ports: null 是全部），
+       圖上卻是兩條各標「單向」的線：確認框要把反方向的 port 一併列出，
+       免得使用者以為只刪點到的那一條 */
+    const reverse = edge.source_vmid !== null && edge.source_vmid !== undefined
+      && edge.target_vmid !== null && edge.target_vmid !== undefined
+      ? (topology?.edges ?? []).find((candidate) => (
+        !candidate.topology_managed
+        && candidate.source_vmid === edge.target_vmid && candidate.target_vmid === edge.source_vmid
+      ))
+      : null;
+    const lines = [t("FirewallPage.deleteConnectionConfirm")];
+    if (ports) lines.push(ports);
+    if (reverse) {
+      const reversePorts = reverse.ports?.length > 0 ? portLabel(reverse.ports) : "";
+      lines.push(reversePorts
+        ? t("FirewallPage.deleteConnectionReverse", {
+          source: resolveName(reverse.source_vmid),
+          target: resolveName(reverse.target_vmid),
+          ports: reversePorts,
+        })
+        : t("FirewallPage.deleteConnectionReverseAll", {
+          source: resolveName(reverse.source_vmid),
+          target: resolveName(reverse.target_vmid),
+        }));
+    }
     const ok = await confirm({
       title: t("FirewallPage.deleteConnectionTitle"),
-      message: ports
-        ? `${t("FirewallPage.deleteConnectionConfirm")}\n${ports}`
-        : t("FirewallPage.deleteConnectionConfirm"),
+      message: lines.join("\n"),
       confirmText: t("FirewallPage.delete"),
       cancelText: t("FirewallPage.cancel"),
       danger: true,
     });
     if (!ok) return;
     deletingEdgeRef.current = true;
+    setDeletingEdgeKey(edgeKeyOf(edge));
     try {
       await deleteConnection({
         source_vmid: edge.source_vmid,
         target_vmid: edge.target_vmid,
         ports: null,
       });
-      setSelectedEdge(null);
+      /* 只在目前選的還是這條線時才關面板，使用者等刪除期間點開的另一條線不該被關掉；
+         同一對機器可能同時有受管與手動兩條線，比對要用分辨受管的 key */
+      setSelectedEdge((prev) => (
+        prev && prev.edge && edgeKeyOf(prev.edge) === edgeKeyOf(edge) ? null : prev
+      ));
       refreshTopology();
     } catch (err) {
       toast.error(err?.message ?? t("FirewallPage.deleteFailed"));
+      /* 失敗或逾時時前半的清理可能已經生效：重抓拓撲與規則快取，
+         免得畫面停在刪除前的舊狀態 */
+      refreshTopology();
     } finally {
       deletingEdgeRef.current = false;
+      setDeletingEdgeKey(null);
     }
   };
 
@@ -531,6 +765,13 @@ export default function FirewallPage() {
       .map((vmid) => (topology?.nodes ?? []).find((n) => n.vmid === vmid))
       .find((node) => node && !canManageNode(node));
     return locked ? t("FirewallPage.readOnlyEdge", { name: locked.name }) : "";
+  };
+
+  /* 編輯對外服務：入站、非環境模板管理、而且能管理目標機器才給（課堂機對學生唯讀） */
+  const canEditService = (edge) => {
+    if (!edge || edge.source_vmid !== null || edge.target_vmid == null || edge.topology_managed) return false;
+    const target = (topology?.nodes ?? []).find((n) => n.vmid === edge.target_vmid);
+    return Boolean(target) && canManageNode(target);
   };
 
   /* ── 對外網址的搜尋引擎收錄：只有網際網路入站、而且能管理目標機器才給開關（課堂機對學生唯讀） ── */
@@ -552,6 +793,8 @@ export default function FirewallPage() {
       refreshTopology();
     } catch (err) {
       toast.error(err?.message ?? t("FirewallPage.indexingFailed"));
+      /* 失敗時後端可能已經改了一半：重抓拓撲，面板不要停在送出前的狀態 */
+      refreshTopology();
     } finally {
       setIndexingBusy(false);
     }
@@ -623,8 +866,9 @@ export default function FirewallPage() {
             <ReactFlow
               nodes={nodes}
               edges={routedEdges}
-              onNodesChange={onNodesChange}
+              onNodesChange={handleNodesChange}
               onEdgesChange={onEdgesChange}
+              onNodeDragStart={onNodeDragStart}
               onNodeDragStop={onNodeDragStop}
               onNodeClick={onNodeClick}
               onPaneClick={onPaneClick}
@@ -763,7 +1007,7 @@ export default function FirewallPage() {
                     <div className={styles.canvasNote}>
                       <MIcon name="filter_center_focus" size={14} />
                       {t("FirewallPage.focusNote", { name: selectedNode.data.name })}
-                      <button type="button" onClick={() => setSelectedNode(null)}>{t("FirewallPage.clearFocus")}</button>
+                      <button type="button" onClick={clearNodeSelection}>{t("FirewallPage.clearFocus")}</button>
                     </div>
                   )}
                   {/* 線的顏色本來只寫在程式碼註解裡，圖上沒有任何地方解釋 */}
@@ -827,10 +1071,13 @@ export default function FirewallPage() {
                   name: rulesPanel.item.data.name,
                   machine_kind: rulesPanel.item.data.machine_kind,
                   teaching_class_name: rulesPanel.item.data.teaching_class_name,
+                  /* 拓撲標了讀取失敗就帶進面板：面板自行重抓選項與規則，
+                     失敗時顯示錯誤而不是把預設值當成防火牆關閉 */
+                  firewall_read_failed: rulesPanel.item.data.firewall_read_failed === true,
                 }}
                 canManage={canManageNode(rulesPanel.item.data)}
                 closing={rulesPanel.closing}
-                onClose={() => setSelectedNode(null)}
+                onClose={clearNodeSelection}
                 onChanged={() => refreshTopology()}
               />
             )}
@@ -841,9 +1088,19 @@ export default function FirewallPage() {
                 resolveName={resolveName}
                 closing={detailPanel.closing}
                 onClose={() => setSelectedEdge(null)}
-                onDelete={edgeLockedHint(detailPanel.item.edge) ? undefined : requestDeleteEdge}
-                lockedHint={edgeLockedHint(detailPanel.item.edge)
-                  || (detailPanel.item.edge.topology_managed ? t("ConnectionPanel.lockedManaged") : "")}
+                onDelete={edgeLockedHint(detailPanel.item.edge) || deletingEdgeKey === edgeKeyOf(detailPanel.item.edge)
+                  ? undefined
+                  : requestDeleteEdge}
+                onEditService={canEditService(detailPanel.item.edge)
+                  ? (port) => setEditTarget({
+                    vmid: detailPanel.item.edge.target_vmid,
+                    service: { ...port, mode: portMode(port) },
+                  })
+                  : undefined}
+                lockedHint={deletingEdgeKey === edgeKeyOf(detailPanel.item.edge)
+                  ? t("FirewallPage.deletingConnection")
+                  : edgeLockedHint(detailPanel.item.edge)
+                    || (detailPanel.item.edge.topology_managed ? t("ConnectionPanel.lockedManaged") : "")}
                 onToggleIndexing={canToggleIndexing(detailPanel.item.edge) ? toggleIndexing : undefined}
                 indexingBusy={indexingBusy}
               />
@@ -863,6 +1120,19 @@ export default function FirewallPage() {
           onChanged={() => refreshTopology()}
           onClose={() => setShowDialog(false)}
           closing={connDialog.closing}
+        />
+      )}
+
+      {/* ── 編輯既有對外服務（預填該 port，送出走替換端點） ── */}
+      {editDialog.open && editDialog.item && (
+        <ConnectionDialog
+          key={`edit-${editDialog.item.vmid}-${editDialog.item.service.port}-${editDialog.item.service.protocol ?? "tcp"}`}
+          fixedVmid={editDialog.item.vmid}
+          service={editDialog.item.service}
+          onDone={() => { setEditTarget(null); refreshTopology(); }}
+          onChanged={() => refreshTopology()}
+          onClose={() => setEditTarget(null)}
+          closing={editDialog.closing}
         />
       )}
 

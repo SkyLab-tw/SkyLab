@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   getGlobal: vi.fn(),
   updateGlobal: vi.fn(),
+  create: vi.fn(),
   remove: vi.fn(),
   listAll: vi.fn(),
   confirm: vi.fn(),
@@ -22,6 +23,7 @@ vi.mock("../../../services/quotas", () => ({
     list: mocks.list,
     getGlobal: mocks.getGlobal,
     updateGlobal: mocks.updateGlobal,
+    create: mocks.create,
     remove: mocks.remove,
   },
 }));
@@ -55,6 +57,7 @@ beforeEach(() => {
   /* 每次重抓都回新物件，跟真實 API 一樣 */
   mocks.getGlobal.mockImplementation(async () => ({ ...GLOBAL }));
   mocks.remove.mockResolvedValue(undefined);
+  mocks.create.mockResolvedValue(undefined);
   mocks.listAll.mockResolvedValue([]);
   mocks.confirm.mockResolvedValue(true);
   host = document.createElement("div");
@@ -82,6 +85,18 @@ async function typeInto(input, value) {
   });
 }
 
+async function openCreateDialogAndPickStudent() {
+  const addBtn = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("QuotasTab.addQuota"));
+  await act(async () => addBtn.click());
+  await flush();
+  const picker = document.querySelector("#quota-user");
+  await act(async () => picker.focus());
+  await flush();
+  const item = [...document.querySelectorAll("li button")].find((b) => b.textContent.includes("student@example.edu"));
+  await act(async () => item.click());
+  await flush();
+}
+
 test("刪除個人覆寫後重抓全域設定，全域卡片尚未儲存的修改不會被洗掉", async () => {
   await act(async () => root.render(withQueryClient(<QuotasSection />)));
   await flush();
@@ -97,6 +112,14 @@ test("刪除個人覆寫後重抓全域設定，全域卡片尚未儲存的修�
   expect(mocks.remove).toHaveBeenCalledWith("q1");
   expect(mocks.getGlobal).toHaveBeenCalledTimes(2);
   expect(host.querySelector("#global-max_cpu_cores").value).toBe("16");
+});
+
+test("使用者清單載入失敗時提示，挑選器不假裝清單完整", async () => {
+  mocks.listAll.mockRejectedValue(new Error("users failed"));
+  await act(async () => root.render(withQueryClient(<QuotasSection />)));
+  await flush();
+
+  expect(mocks.toast.error).toHaveBeenCalledWith("users failed");
 });
 
 test("新增個人配額時挑不到管理員（管理員不受配額限制）", async () => {
@@ -182,6 +205,85 @@ test("全域設定從沒載到就失敗：卡片裡顯示錯誤＋重試、不�
   await act(async () => retry.click());
   await flush();
   expect(host.querySelector("#global-max_cpu_cores").value).toBe("8");
+});
+
+test("全域配額還沒載到時新增鈕停用，載到後才可新增", async () => {
+  let resolveGlobal;
+  mocks.getGlobal.mockImplementationOnce(
+    () => new Promise((resolve) => { resolveGlobal = resolve; }),
+  );
+  await act(async () => root.render(withQueryClient(<QuotasSection />)));
+  await flush();
+
+  const addBtn = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("QuotasTab.addQuota"));
+  expect(addBtn.disabled).toBe(true);
+
+  await act(async () => { resolveGlobal({ ...GLOBAL }); });
+  await flush();
+  const enabledBtn = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("QuotasTab.addQuota"));
+  expect(enabledBtn.disabled).toBe(false);
+});
+
+test("全域配額載入失敗時新增鈕停用，不以 0（不限）當預設", async () => {
+  mocks.getGlobal.mockRejectedValue(new Error("boom"));
+  await act(async () => root.render(withQueryClient(<QuotasSection />)));
+  await flush();
+
+  const addBtn = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("QuotasTab.addQuota"));
+  expect(addBtn.disabled).toBe(true);
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+
+test("新增個人配額只改 CPU 時，其餘欄位送全域預設值而不是 0", async () => {
+  mocks.listAll.mockResolvedValue([
+    { id: "s1", email: "student@example.edu", role: "student" },
+  ]);
+  await act(async () => root.render(withQueryClient(<QuotasSection />)));
+  await flush();
+  await openCreateDialogAndPickStudent();
+
+  expect(document.querySelector("#quota-max_cpu_cores").value).toBe("8");
+  expect(document.querySelector("#quota-max_memory_mb").value).toBe("16384");
+  expect(document.querySelector("#quota-max_disk_gb").value).toBe("100");
+  expect(document.querySelector("#quota-max_instances").value).toBe("5");
+
+  await typeInto(document.querySelector("#quota-max_cpu_cores"), "16");
+  const createBtn = [...document.querySelectorAll("button")].find((b) => b.textContent === "QuotasTab.create");
+  await act(async () => createBtn.click());
+  await flush();
+
+  expect(mocks.create).toHaveBeenCalledWith({
+    user_id: "s1",
+    max_cpu_cores: 16,
+    max_memory_mb: 16384,
+    max_disk_gb: 100,
+    max_instances: 5,
+  });
+});
+
+test("建立中取消鈕停用，寫入完成前不能關閉對話框", async () => {
+  let resolveCreate;
+  mocks.create.mockImplementationOnce(
+    () => new Promise((resolve) => { resolveCreate = resolve; }),
+  );
+  mocks.listAll.mockResolvedValue([
+    { id: "s1", email: "student@example.edu", role: "student" },
+  ]);
+  await act(async () => root.render(withQueryClient(<QuotasSection />)));
+  await flush();
+  await openCreateDialogAndPickStudent();
+
+  const createBtn = [...document.querySelectorAll("button")].find((b) => b.textContent === "QuotasTab.create");
+  await act(async () => createBtn.click());
+  await flush();
+
+  const cancelBtn = [...document.querySelectorAll("button")].find((b) => b.textContent === "QuotasTab.cancel");
+  expect(cancelBtn.disabled).toBe(true);
+  expect([...document.querySelectorAll("button")].some((b) => b.textContent === "QuotasTab.saving")).toBe(true);
+
+  await act(async () => { resolveCreate(undefined); });
+  await flush();
+  expect(mocks.create).toHaveBeenCalledTimes(1);
 });
 
 describe("個別使用者覆寫表窄版收欄（樣式規範表格規則二、四）", () => {

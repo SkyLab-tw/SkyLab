@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import AiFloatingChat from "./AiFloatingChat";
 import { LayoutContext } from "../../layout/layoutContext";
 import { AiAssistantService } from "../../services/aiAssistant";
+import { withQueryClient } from "../../queries/testing";
 import {
   clearArrivalCommand,
   executeGuideCommand,
@@ -69,7 +70,7 @@ async function send(text) {
 
 async function render(isOverlay) {
   overlay = isOverlay;
-  await act(async () => root.render(<MemoryRouter initialEntries={["/my-resources"]}><Harness /></MemoryRouter>));
+  await act(async () => root.render(withQueryClient(<MemoryRouter initialEntries={["/my-resources"]}><Harness /></MemoryRouter>)));
 }
 
 beforeEach(() => {

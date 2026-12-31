@@ -37,6 +37,7 @@
   color: var(--color-text-primary);
   font-size: $font-size-14;
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 /* 完整版保留換行；摘要版只留前幾行（行數由 JSX 的 clamp 決定） */

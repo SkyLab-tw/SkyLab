@@ -152,7 +152,22 @@ describe("LoginPreflightPage", () => {
     /* 失敗不等最短顯示時間 */
     await advance(SLACK);
     expect(title()).toBe("LoginPreflight.admin.errorTitle");
-    expect(count("LoginPreflight.status.fail")).toBe(6);
+    /* 檢查請求本身失敗時沒有任何一項的結果：六列顯示「未知」，不能全數打叉 */
+    expect(count("LoginPreflight.status.unknown")).toBe(6);
+    expect(count("LoginPreflight.status.fail")).toBe(0);
+    expect(host.querySelector("[role='alert']")).not.toBeNull();
+    expect(mocks.finishLoginPreflight).not.toHaveBeenCalled();
+  });
+
+  test("a student in the error state sees unknown rows, not failing ones", async () => {
+    mocks.user = { role: "student" };
+    mocks.preflight.mockRejectedValue({ status: 408, message: "timeout" });
+    await renderPage();
+    await advance(SLACK);
+    /* 學生端用專屬的「無法取得檢查結果」文案，不沿用「打叉的功能暫時不能用」 */
+    expect(title()).toBe("LoginPreflight.user.errorTitle");
+    expect(host.textContent).toContain("LoginPreflight.user.errorNotice");
+    expect(host.textContent).not.toContain("LoginPreflight.user.failedNotice");
     expect(host.querySelector("[role='alert']")).not.toBeNull();
     expect(mocks.finishLoginPreflight).not.toHaveBeenCalled();
   });

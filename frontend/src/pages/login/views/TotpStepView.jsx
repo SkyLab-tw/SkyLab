@@ -21,6 +21,12 @@ export default function TotpStepView({ totpToken, onBack }) {
     inputRef.current?.focus();
   }, []);
 
+  // 送出失敗後等輸入框重新啟用（loading 結束）才聚焦：await 之後立刻 focus
+  // 時輸入框還停用，呼叫沒有作用
+  useEffect(() => {
+    if (!loading && error) inputRef.current?.focus();
+  }, [loading, error]);
+
   const digits = code.replace(/\D/g, "");
 
   const handleSubmit = async (e) => {
@@ -41,7 +47,6 @@ export default function TotpStepView({ totpToken, onBack }) {
       onBack();
     } else if (!ok) {
       setCode("");
-      inputRef.current?.focus();
     }
   };
 

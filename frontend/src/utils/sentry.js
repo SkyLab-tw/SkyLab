@@ -21,7 +21,12 @@ export function initSentry() {
           environment: import.meta.env.VITE_SENTRY_ENVIRONMENT || import.meta.env.MODE,
           release: import.meta.env.VITE_SENTRY_RELEASE || undefined,
           // 不送 IP、cookie 等個資；使用者身分也不附上
-          sendDefaultPii: false,
+          dataCollection: {
+            userInfo: false,
+            cookies: false,
+            httpHeaders: false,
+            urlQueryParams: false,
+          },
         });
         return Sentry;
       })

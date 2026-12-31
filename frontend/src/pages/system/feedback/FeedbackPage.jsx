@@ -5,6 +5,7 @@ import MIcon from "../../../components/MIcon";
 import PageHeader from "../../../components/PageHeader/PageHeader";
 import SegmentedControl from "../../../components/SegmentedControl/SegmentedControl";
 import LoadingState from "../../../components/LoadingState/LoadingState";
+import ErrorState from "../../../components/ErrorState/ErrorState";
 import EmptyState from "../../../components/EmptyState/EmptyState";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { useToast } from "../../../hooks/useToast";
@@ -152,12 +153,17 @@ export default function FeedbackPage() {
   /* 翻頁後資料變少（處理掉最後一頁的全部），退回前一頁 */
   const totalPages = Math.max(Math.ceil(count / PAGE_SIZE), 1);
   useEffect(() => {
+    /* 只有這組條件自己的資料才能夾頁碼：讀取失敗時 data 會變成 undefined（count 退成 0），
+       佔位資料是上一組條件的，兩者都不能當成這頁的總數，否則會把使用者推回第一頁 */
+    if (listQuery.data === undefined || listQuery.isPlaceholderData) return;
     if (page > 0 && page >= totalPages) setPage(totalPages - 1);
-  }, [page, totalPages]);
+  }, [page, totalPages, listQuery.data, listQuery.isPlaceholderData]);
 
   const hasFilter = Boolean(category) || status !== "open";
   const isInitialLoading = listView.loading;
-  const refreshing = listQuery.isFetching && !isInitialLoading;
+  /* 只有換篩選／翻頁、畫面還停在上一組佔位資料時才淡化並擋互動；
+     背景輪詢重抓同一組清單時照常顯示、可以操作 */
+  const refreshing = listQuery.isPlaceholderData;
 
   function changeStatus(next) {
     setStatus(next);
@@ -238,6 +244,8 @@ export default function FeedbackPage() {
       <div className={`${styles.content} ${refreshing ? styles.refreshing : ""}`} aria-busy={listQuery.isFetching}>
         {isInitialLoading ? (
           <LoadingState fullPage text={t("FeedbackPage.loading")} />
+        ) : listView.error ? (
+          <ErrorState onRetry={() => listView.retry()} />
         ) : items.length === 0 ? (
           <EmptyState
             icon={hasFilter ? "search_off" : "rate_review"}

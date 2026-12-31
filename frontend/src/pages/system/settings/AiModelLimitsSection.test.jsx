@@ -3,7 +3,8 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import AiModelLimitsSection, { buildModelLimitsBody } from "./AiModelLimitsSection";
-import { withQueryClient } from "../../../queries/testing";
+import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { quotaKeys } from "../../../queries/quotas";
 
 const mocks = vi.hoisted(() => ({
   getAiModelLimits: vi.fn(),
@@ -101,6 +102,25 @@ const statusBadge = (model) => row(model).cells[3].firstElementChild;
 async function click(el) {
   await act(async () => el.click());
 }
+
+test("只有上線狀態或容量變了、上限沒變時，表格照最新查詢結果更新，不停留在舊狀態", async () => {
+  const client = createTestQueryClient();
+  await act(async () => root.render(withQueryClient(<AiModelLimitsSection />, client)));
+  await flush();
+  expect(statusBadge("fable-a").textContent).toBe("QuotasTab.aiModelOnline");
+  expect(row("fable-a").cells[1].textContent).toBe("120");
+
+  /* 重抓回來：fable-a 下線、容量改為 240，但每人上限沒變 */
+  await act(async () => {
+    client.setQueryData(quotaKeys.aiModelLimits, ROWS.map((r) =>
+      r.model === "fable-a" ? { ...r, online: false, capacity_rpm: 240 } : { ...r }));
+  });
+  await flush();
+
+  expect(statusBadge("fable-a").textContent).toBe("QuotasTab.aiModelNotServed");
+  expect(row("fable-a").cells[1].textContent).toBe("240");
+  expect(limitInput("fable-a").value).toBe("6");
+});
 
 test("狀態一列一個 StatusBadge：上線中、已下線、尚未上線", async () => {
   await render();

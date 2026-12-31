@@ -103,17 +103,40 @@ describe("rosterProblemNotices", () => {
 describe("RosterRefusal 語系", () => {
   beforeAll(() => i18n.loadLanguages(["en", "ja"]));
 
+  const reasons = ["inactive", "deleted", "pending_review", "rejected", "duplicate", "frozen"];
+  const input = {
+    invalid_email: ["11056001"],
+    unavailable: reasons.map((reason) => ({ email: `${reason}@x.edu`, reason })),
+  };
+
   test.each(["zh-TW", "en", "ja"])("%s 每個原因都有翻譯", (lng) => {
-    const t = i18n.getFixedT(lng, "teaching");
-    const reasons = ["inactive", "deleted", "pending_review", "rejected", "duplicate", "frozen"];
-    const notices = rosterProblemNotices({
-      invalid_email: ["11056001"],
-      unavailable: reasons.map((reason) => ({ email: `${reason}@x.edu`, reason })),
-    }, t);
+    /* frozen 沒有專屬的 key，rosterProblemNotices 用 RosterRefusal.other。 */
+    const keys = [
+      "RosterRefusal.invalidEmail",
+      "RosterRefusal.inactive",
+      "RosterRefusal.deleted",
+      "RosterRefusal.pending_review",
+      "RosterRefusal.rejected",
+      "RosterRefusal.duplicate",
+      "RosterRefusal.other",
+    ];
+    /* getFixedT 找不到 key 時會退回 zh-TW 的文案，看起來跟有翻譯一樣；
+       所以要關掉 fallback，直接查這個語系自己有沒有這個 key。 */
+    for (const key of keys) {
+      expect(i18n.exists(key, { lng, ns: "teaching", fallbackLng: false }), `${lng} 缺 ${key}`).toBe(true);
+    }
+
+    const notices = rosterProblemNotices(input, i18n.getFixedT(lng, "teaching"));
 
     expect(notices).toHaveLength(reasons.length + 1);
     for (const notice of notices) expect(notice).not.toMatch(/RosterRefusal/);
     expect(notices[0]).toContain("11056001");
+    if (lng !== "zh-TW") {
+      const zhNotices = rosterProblemNotices(input, i18n.getFixedT("zh-TW", "teaching"));
+      notices.forEach((notice, index) => {
+        expect(notice, `${lng} 的第 ${index + 1} 句退回了中文`).not.toBe(zhNotices[index]);
+      });
+    }
   });
 });
 

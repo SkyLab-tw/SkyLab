@@ -19,10 +19,12 @@ import SegmentedControl from "../../../components/SegmentedControl/SegmentedCont
 import ErrorState from "../../../components/ErrorState/ErrorState";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { RecycleBinService } from "../../../services/recycleBin";
+import { isNotFound } from "../../../services/api";
 import { useRecycleBinCacheUpdater, useRecycleBinQuery } from "../../../queries/recycleBin";
 import { useLoadFailureMessage, useQueryView } from "../../../hooks/useQueryLoadState";
 import useRowSelection from "../../../hooks/useRowSelection";
 import useTableFit from "../../../hooks/useTableFit";
+import { useRestoreNoticeToast } from "../../../hooks/useRestoreNoticeToast";
 import { useToast } from "../../../hooks/useToast";
 import BreakAtSign from "../../../components/BreakAtSign/BreakAtSign";
 import { formatDate, formatDateTime } from "../../../utils/formatDate";
@@ -217,25 +219,27 @@ function RowActions({ item, busy, onRestore, onPurge }) {
   );
 }
 
-function SelectAllHeader({ checked, indeterminate, onToggle }) {
+function SelectAllHeader({ checked, indeterminate, disabled, onToggle }) {
   const { t } = useTranslation("personal");
   return (
     <SelectCheckbox
       cell
       checked={checked}
       indeterminate={indeterminate}
+      disabled={disabled}
       onToggle={onToggle}
       ariaLabel={t("RecycleBinPage.selectAllAria")}
     />
   );
 }
 
-function RowSelectCell({ item, selected, onToggle }) {
+function RowSelectCell({ item, selected, disabled, onToggle }) {
   const { t } = useTranslation("personal");
   return (
     <SelectCheckbox
       cell
       checked={selected}
+      disabled={disabled}
       onToggle={(shiftKey) => onToggle(item.key, shiftKey)}
       ariaLabel={t("RecycleBinPage.selectRowAria", { name: item.name })}
     />
@@ -253,6 +257,7 @@ const selectColumn = columnHelper.display({
     <RowSelectCell
       item={row.original}
       selected={table.options.meta.isSelected(row.original.key)}
+      disabled={table.options.meta.selectionDisabled}
       onToggle={table.options.meta.onToggleSelect}
     />
   ),
@@ -327,6 +332,7 @@ function selectBin(data) {
 export default function RecycleBinPage() {
   const { t } = useTranslation("personal");
   const toast = useToast();
+  const restoreNotice = useRestoreNoticeToast();
   const confirm = useConfirm();
   const binQuery = useRecycleBinQuery({ select: selectBin });
   const binCache = useRecycleBinCacheUpdater();
@@ -385,6 +391,7 @@ export default function RecycleBinPage() {
   const selection = useRowSelection(paged.map((item) => item.key));
   const selectedItems = paged.filter((item) => selection.isSelected(item.key));
   const [batchProgress, setBatchProgress] = useState(null); // { action, done, total }
+  const batchRunning = batchProgress != null;
   /* 單筆還原／永久刪除進行中的列（key）：那一列的按鈕先停用 */
   const [pendingKeys, setPendingKeys] = useState(() => new Set());
 
@@ -408,9 +415,11 @@ export default function RecycleBinPage() {
     markPending(item.key, true);
     let succeeded = 0;
     try {
-      await RecycleBinService.restore(item.kind, item.id);
+      const restored = await RecycleBinService.restore(item.kind, item.id);
       succeeded = 1;
-      toast.success(t("RecycleBinPage.restored"));
+      /* 還原的機器已到期或快到期：不申請延期會被永久刪除，換成警告講清楚 */
+      if (restored?.notice) restoreNotice.showNotice(restored.notice);
+      else toast.success(t("RecycleBinPage.restored"));
     } catch (e) {
       toast.error(e?.message ?? t("Error.generic", { ns: "common" }));
     }
@@ -465,13 +474,26 @@ export default function RecycleBinPage() {
     setBatchProgress({ action, done: 0, total: targets.length });
     const res = await runBatch(
       targets,
-      (item) => (restoring
-        ? RecycleBinService.restore(item.kind, item.id)
-        : RecycleBinService.purge(item.kind, item.id)),
+      async (item) => {
+        if (restoring) return RecycleBinService.restore(item.kind, item.id);
+        try {
+          return await RecycleBinService.purge(item.kind, item.id);
+        } catch (error) {
+          /* 上層先刪時附屬項目會被連帶刪除（例如環境刪掉時文件一併消失），
+             後端回 404 代表已經不在回收桶裡、目標已達成，不算失敗 */
+          if (isNotFound(error)) return null;
+          throw error;
+        }
+      },
       {
         concurrency: 1,
         onProgress: ({ done, total }) => setBatchProgress({ action, done, total }),
       },
+    );
+    /* 還原的機器裡有已到期或快到期的：另外說是哪幾台要申請延期。永久刪除的回應沒有 notice。
+       先跳這則再跳結果：結果會疊在上面、4 秒後收起，這則留得比較久 */
+    restoreNotice.showSummary(
+      res.results.filter((result) => result.ok && result.value?.notice).map((result) => result.item.name),
     );
     if (res.failed === 0) {
       toast.success(t(restoring ? "RecycleBinPage.batchRestoredToast" : "RecycleBinPage.batchPurgedToast", { count: res.succeeded }));
@@ -498,10 +520,12 @@ export default function RecycleBinPage() {
       selectAll: {
         checked: selection.allSelected,
         indeterminate: selection.someSelected,
-        onToggle: selection.toggleAll,
+        disabled: batchRunning,
+        onToggle: () => { if (!batchRunning) selection.toggleAll(); },
       },
       isSelected: selection.isSelected,
-      onToggleSelect: selection.toggle,
+      onToggleSelect: (key, shiftKey) => { if (!batchRunning) selection.toggle(key, shiftKey); },
+      selectionDisabled: batchRunning,
       isBusy: (key) => batchProgress != null || pendingKeys.has(key),
       onRestore: restoreOne,
       onPurge: purgeOne,
@@ -513,10 +537,10 @@ export default function RecycleBinPage() {
   const rowClassName = (row) => [
     styles.tr,
     selection.isSelected(row.original.key) ? styles.trSelected : "",
-    selection.selecting ? styles.trClickable : "",
+    selection.selecting && !batchRunning ? styles.trClickable : "",
   ].filter(Boolean).join(" ");
   const rowProps = (row) => ({
-    onClick: (event) => { selection.rowClick(row.original.key, event); },
+    onClick: (event) => { if (!batchRunning) selection.rowClick(row.original.key, event); },
   });
 
   return (
@@ -531,10 +555,10 @@ export default function RecycleBinPage() {
           回收桶是空的就不出現（沒有東西可篩） */}
       {items.length > 0 && (
         <DataToolbar
-          selecting={selectedItems.length > 0}
+          selecting={batchRunning || selectedItems.length > 0}
           batch={(
             <BatchBar
-              countLabel={t("RecycleBinPage.selectedCount", { count: selectedItems.length })}
+              countLabel={t("RecycleBinPage.selectedCount", { count: batchProgress?.total ?? selectedItems.length })}
               onClear={selection.clear}
               progress={batchProgress && {
                 text: t(batchProgress.action === "restore" ? "RecycleBinPage.batchRestoring" : "RecycleBinPage.batchPurging", batchProgress),
@@ -598,12 +622,12 @@ export default function RecycleBinPage() {
                 rowProps={rowProps}
               />
             </div>
-            {totalPages > 1 && (
+            {totalPages > 1 && !batchRunning && (
               <Pagination
                 page={currentPage}
                 totalPages={totalPages}
                 info={t("RecycleBinPage.paginationInfo", { count: shown.length })}
-                onChange={setPage}
+                onChange={(nextPage) => { if (!batchRunning) setPage(nextPage); }}
               />
             )}
           </>

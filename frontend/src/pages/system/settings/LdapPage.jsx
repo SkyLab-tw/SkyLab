@@ -39,6 +39,40 @@ export function toPayload(form) {
   };
 }
 
+/**
+ * 只送與基準值不同的欄位（測試連線仍用 toPayload 送完整表單）。
+ * 比較在轉換後的 payload 上做：群組 DN 去空白、bind 密碼留空轉 null，
+ * 所以「清空群組 DN」與「密碼沒輸入」會正確判斷為有變更／沒有變更。
+ */
+export function buildUpdatePayload(form, baseline) {
+  const payload = toPayload(form);
+  const baselinePayload = baseline ? toPayload(baseline) : {};
+  return Object.fromEntries(
+    Object.entries(payload).filter(([key, value]) => value !== baselinePayload[key]),
+  );
+}
+
+/* 必填欄位驗證（瀏覽器的 required 只擋表單送出，測試連線按鈕繞得過去）：
+   逾時清空時 valueAsNumber 是 NaN，序列化成 null 後端會當成不變更、卻回成功；
+   啟用 LDAP 時過濾範本或 Email 屬性為空，會存進資料庫讓所有 LDAP 登入失敗。
+   回傳要顯示的語系 key，合法時回 null。搜尋 Base DN 不擋：模型預設就是空字串。 */
+export function ldapFormProblem(form) {
+  if (
+    !Number.isInteger(form.connect_timeout_seconds) ||
+    form.connect_timeout_seconds < 1 ||
+    form.connect_timeout_seconds > 60
+  ) {
+    return "LdapTab.toastInvalidConnectTimeout";
+  }
+  if (
+    form.enabled &&
+    ((form.user_filter_template ?? "").trim() === "" || (form.email_attribute ?? "").trim() === "")
+  ) {
+    return "LdapTab.toastMissingUserSearchFields";
+  }
+  return null;
+}
+
 function buildForm(config) {
   return {
     enabled: config.enabled,
@@ -96,11 +130,21 @@ function LdapForm() {
 
   async function handleSave(e) {
     e.preventDefault();
+    const problem = ldapFormProblem(form);
+    if (problem) {
+      toast.error(t(problem));
+      return;
+    }
     setSaving(true);
     try {
-      const updated = await LdapConfigService.update(toPayload(form));
+      const updated = await LdapConfigService.update(buildUpdatePayload(form, baseline));
       ldapCache.setConfig(updated);
-      const next = buildForm(updated);
+      /* 回應缺的欄位保留基準值（後端回整份設定時等於全數更新） */
+      const merged = {};
+      for (const key of Object.keys(baseline)) {
+        merged[key] = updated[key] !== undefined ? updated[key] : baseline[key];
+      }
+      const next = buildForm(merged);
       setForm(next);
       setBaseline(next);
       toast.success(t("LdapTab.toastSaved"));
@@ -112,6 +156,11 @@ function LdapForm() {
   }
 
   async function handleTest() {
+    const problem = ldapFormProblem(form);
+    if (problem) {
+      toast.error(t(problem));
+      return;
+    }
     setTesting(true);
     try {
       const result = await LdapConfigService.test(toPayload(form));
@@ -140,6 +189,7 @@ function LdapForm() {
           <input
             type="checkbox"
             checked={Boolean(form.enabled)}
+            disabled={saving}
             onChange={(e) => setField("enabled", e.target.checked)}
           />
           <span>{t("LdapTab.enableLdapLogin")}</span>
@@ -152,6 +202,7 @@ function LdapForm() {
               value={form.server_uri}
               onChange={(e) => setField("server_uri", e.target.value)}
               placeholder={t("LdapTab.serverUriPlaceholder")}
+              disabled={saving}
               required
             />
           </label>
@@ -163,6 +214,8 @@ function LdapForm() {
               max={60}
               value={form.connect_timeout_seconds}
               onChange={(e) => setField("connect_timeout_seconds", e.target.valueAsNumber)}
+              disabled={saving}
+              required
             />
           </label>
         </div>
@@ -170,6 +223,7 @@ function LdapForm() {
           <input
             type="checkbox"
             checked={Boolean(form.use_starttls)}
+            disabled={saving}
             onChange={(e) => setField("use_starttls", e.target.checked)}
           />
           <span>{t("LdapTab.useStartTls")}</span>
@@ -189,6 +243,7 @@ function LdapForm() {
               value={form.bind_dn}
               onChange={(e) => setField("bind_dn", e.target.value)}
               placeholder="CN=svc-skylab,OU=Service,DC=example,DC=edu"
+              disabled={saving}
             />
           </label>
           <label className={styles.field}>
@@ -198,6 +253,7 @@ function LdapForm() {
               value={form.bind_password}
               onChange={(e) => setField("bind_password", e.target.value)}
               placeholder={config?.bind_password_set ? t("LdapTab.bindPasswordSetPlaceholder") : t("LdapTab.bindPasswordEnterPlaceholder")}
+              disabled={saving}
             />
           </label>
           <label className={styles.field}>
@@ -206,6 +262,7 @@ function LdapForm() {
               value={form.user_search_base}
               onChange={(e) => setField("user_search_base", e.target.value)}
               placeholder="OU=Users,DC=example,DC=edu"
+              disabled={saving}
             />
           </label>
           <label className={styles.field}>
@@ -214,6 +271,8 @@ function LdapForm() {
               value={form.user_filter_template}
               onChange={(e) => setField("user_filter_template", e.target.value)}
               placeholder={t("LdapTab.userFilterTemplatePlaceholder")}
+              disabled={saving}
+              required={form.enabled}
             />
             <em className={styles.fieldHint}>{t("LdapTab.userFilterTemplateHint")}</em>
           </label>
@@ -223,6 +282,8 @@ function LdapForm() {
               value={form.email_attribute}
               onChange={(e) => setField("email_attribute", e.target.value)}
               placeholder="mail"
+              disabled={saving}
+              required={form.enabled}
             />
           </label>
           <label className={styles.field}>
@@ -231,6 +292,7 @@ function LdapForm() {
               value={form.name_attribute}
               onChange={(e) => setField("name_attribute", e.target.value)}
               placeholder="displayName"
+              disabled={saving}
             />
           </label>
         </div>
@@ -245,6 +307,7 @@ function LdapForm() {
           <input
             type="checkbox"
             checked={Boolean(form.auto_create_users)}
+            disabled={saving}
             onChange={(e) => setField("auto_create_users", e.target.checked)}
           />
           <span>{t("LdapTab.autoCreateUsers")}</span>
@@ -257,6 +320,7 @@ function LdapForm() {
               value={form.teacher_group_dn}
               onChange={(e) => setField("teacher_group_dn", e.target.value)}
               placeholder="CN=Teachers,OU=Groups,DC=example,DC=edu"
+              disabled={saving}
             />
             <em className={styles.fieldHint}>{t("LdapTab.teacherGroupDnHint")}</em>
           </label>
@@ -266,6 +330,7 @@ function LdapForm() {
               value={form.admin_group_dn}
               onChange={(e) => setField("admin_group_dn", e.target.value)}
               placeholder="CN=SkyLabAdmins,OU=Groups,DC=example,DC=edu"
+              disabled={saving}
             />
             <em className={styles.fieldHint}>{t("LdapTab.adminGroupDnHint")}</em>
           </label>
@@ -287,7 +352,7 @@ function LdapForm() {
           type="button"
           className={styles.btnSecondary}
           onClick={handleTest}
-          disabled={testing}
+          disabled={testing || saving}
         >
           <MIcon name="wifi_tethering" size={16} />
           {testing ? t("LdapTab.testing") : t("LdapTab.testConnection")}

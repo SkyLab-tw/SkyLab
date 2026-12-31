@@ -37,6 +37,27 @@ describe("AI 回覆的輸出防護", () => {
     expect(isInternalHref("/jobs")).toBe(true);
     expect(isInternalHref("https://skylab.example/jobs")).toBe(false);
   });
+
+  it("GFM 註腳的頁內連結不附原始錨點", () => {
+    const html = render("內容[^1]\n\n[^1]: 出處");
+    expect(html).not.toContain("(#user-content-fn-1)");
+    expect(html).not.toContain("(#user-content-fnref-1)");
+    expect(html).toContain("user-content-fn-1");
+  });
+
+  it("自動連結的信箱與 www 網址不重複顯示", () => {
+    const html = render("請寄信到 admin@school.edu.tw 詢問，或看 www.example.com");
+    expect(html).not.toContain("(mailto:admin@school.edu.tw)");
+    expect(html).not.toContain("(http://www.example.com)");
+    expect(html).toContain("admin@school.edu.tw");
+    expect(html).toContain("www.example.com");
+  });
+
+  it("含中文的網址不重複顯示百分比編碼版本", () => {
+    const html = render("看 https://a.tw/說明");
+    expect(html).not.toContain("%E8%AA%AA");
+    expect(html).toContain("https://a.tw/說明");
+  });
 });
 
 describe("共用 Markdown 的排版與 trusted", () => {
@@ -57,6 +78,14 @@ describe("共用 Markdown 的排版與 trusted", () => {
     const html = render('[點我](javascript:alert(1)) <script>alert(1)</script>', { trusted: true });
     expect(html).not.toContain("javascript:");
     expect(html).not.toContain("<script");
+  });
+
+  it("trusted 的註腳用同頁錨點且不開新分頁，目標 id 與錨點對得上", () => {
+    const html = render("內容[^1]\n\n[^1]: 出處", { trusted: true });
+    expect(html).toContain('<a href="#user-content-fn-1">1</a>');
+    expect(html).toContain('id="user-content-fn-1"');
+    expect(html).not.toContain('href="#user-content-fn-1" target="_blank"');
+    expect(html).not.toContain("user-content-user-content");
   });
 
   it("額外的元素渲染會套上，連結防護仍在", () => {

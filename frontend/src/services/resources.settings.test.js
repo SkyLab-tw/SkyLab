@@ -4,7 +4,7 @@
  */
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { ResourcesService } from "./resources";
+import { RESET_PASSWORD_TIMEOUT_MS, ResourcesService } from "./resources";
 
 function fakeStorage() {
   const m = new Map();
@@ -34,6 +34,30 @@ function lastCall() {
   return { url, init, body: init?.body ? JSON.parse(init.body) : undefined };
 }
 
+/** 讓 fetch 在 delayMs 後才回應；被逾時中止時照 abort 拒絕。 */
+function mockDelayedResponse(delayMs) {
+  fetchMock.mockImplementation((_url, init) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(jsonRes(200, {})), delayMs);
+    init.signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(new DOMException("aborted", "AbortError"));
+    });
+  }));
+}
+
+async function expectResolvesAfterDelay(call, delayMs) {
+  vi.useFakeTimers();
+  try {
+    mockDelayedResponse(delayMs);
+    const pending = call();
+    pending.catch(() => {});
+    await vi.advanceTimersByTimeAsync(delayMs);
+    await expect(pending).resolves.toEqual({});
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 describe("ResourcesService 進階設定端點", () => {
   test("getSpecs 打 /specs", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes(200, { cpu_cores: 2 }));
@@ -57,6 +81,20 @@ describe("ResourcesService 進階設定端點", () => {
     expect(url).toContain("/api/v1/resources/105/credentials/reset-password");
     expect(init.method).toBe("POST");
     expect(body).toEqual({ password: null });
+  });
+
+  test.each([
+    ["resetPassword", () => ResourcesService.resetPassword(105)],
+    ["regenerateSshKey", () => ResourcesService.regenerateSshKey(105)],
+    ["addAuthorizedKey", () => ResourcesService.addAuthorizedKey(105, "ssh-ed25519 AAAA test")],
+    ["removeAuthorizedKey", () => ResourcesService.removeAuthorizedKey(105, "ssh-ed25519 AAAA test")],
+  ])("%s 20 秒才回也不算逾時（後端可能要等重開機或容器內指令）", async (_name, call) => {
+    await expectResolvesAfterDelay(call, 20_000);
+  });
+
+  test("resetPassword 等到後端租約上限 300 秒也不算逾時", async () => {
+    expect(RESET_PASSWORD_TIMEOUT_MS).toBeGreaterThan(300_000);
+    await expectResolvesAfterDelay(() => ResourcesService.resetPassword(105), 305_000);
   });
 
   test("removeAuthorizedKey 用 DELETE 帶 JSON body", async () => {

@@ -23,9 +23,18 @@ const PASTE_CATCH_TIMEOUT_MS = 300;
 /* 「輸入法請切英文」的提醒：這次開啟網頁只在第一次貼上時跳一次，之後不再打擾 */
 let imeTipShown = false;
 
-/* 跟網頁終端機同一組：Ctrl+Shift+V 貼上 */
+function detectMac() {
+  if (typeof navigator === "undefined") return false;
+  /* Chromium 的 userAgentData.platform 在 macOS 回報 "macOS"（小寫 m），比對要不分大小寫 */
+  return /mac|iphone|ipad|ipod/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? navigator.userAgent ?? "");
+}
+
+/* 跟網頁終端機同一組：Ctrl+Shift+V 貼上。macOS 的貼上鍵是 Cmd+V／Cmd+Shift+V，
+   Ctrl+Shift+V 不會讓瀏覽器觸發貼上，所以 macOS 改認 Cmd 組合 */
 function isPasteShortcut(event) {
-  return event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && event.code === "KeyV";
+  if (event.code !== "KeyV" || event.altKey) return false;
+  if (detectMac()) return event.metaKey && !event.ctrlKey;
+  return event.ctrlKey && event.shiftKey && !event.metaKey;
 }
 
 /* 接收貼上內容用的文字框：看不見、不佔位，但要能拿焦點（瀏覽器只把貼上內容交給可編輯元素） */
@@ -51,7 +60,7 @@ const PASTE_CATCHER_STYLE = {
  */
 export default function VncConsole({ resource, frameRef, titleId, onClose }) {
   const { user } = useAuth();
-  const { t } = useTranslation("personal");
+  const { t, i18n } = useTranslation("personal");
   const vncRef      = useRef(null);
   const surfaceRef  = useRef(null);
   const mountedRef  = useRef(true);
@@ -74,14 +83,21 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
   const pasteCatcherRef = useRef(null);
   const pasteCatchTimerRef = useRef(null);
   const typingAbortRef = useRef(null);
+  /* 讀剪貼簿（等權限詢問或網路回應）期間的標記：typing 只在開始打字時才設，
+     等待期間重複按會再讀一次，兩輪打字就交錯了 */
+  const readingClipboardRef = useRef(false);
+  /* 全螢幕期間全站通知在全螢幕元素外、看不到，貼上相關的提示改畫在主控台裡 */
+  const [pasteNotice, setPasteNotice] = useState(null);
+  const pasteNoticeTimerRef = useRef(null);
   /* 使用者實際按著的修飾鍵（Ctrl／Shift／Alt 任一）；放開時叫醒等著開始打字的流程 */
   const modifiersHeldRef = useRef(false);
   const releaseWaitersRef = useRef([]);
   /* 打字進度 { sent, total }；null 表示沒在打 */
   const [typing, setTyping] = useState(null);
   const canPaste = connected && !underTakeover;
+  const pasteShortcutLabel = detectMac() ? "Cmd+V" : "Ctrl+Shift+V";
 
-  /* Ctrl+Shift+V 保留瀏覽器的貼上動作（其他 Ctrl 組合照常擋下交給機器） */
+  /* 貼上快捷鍵保留瀏覽器的貼上動作（其他 Ctrl 組合照常擋下交給機器） */
   useConsoleKeyboard(surfaceRef, { active: connected, allowDefault: isPasteShortcut });
 
   /* 等使用者把 Ctrl／Shift 都放開再打字，不設逾時：按著不放時打出去的字會變成 Ctrl+Shift+字母。
@@ -94,11 +110,30 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
     });
   }
 
+  /* 貼上相關的提示：全螢幕時全站通知在全螢幕元素外看不到，改畫在主控台裡（跟全站通知一樣 4 秒消失）；
+     非全螢幕照舊用全站通知 */
+  function showPasteNotice(key, params, tone = "info") {
+    const text = t(key, params);
+    if (!document.fullscreenElement) {
+      if (tone === "warning") toast.warning(text);
+      else toast.info(text);
+      return;
+    }
+    if (!mountedRef.current) return;
+    setPasteNotice({ text, tone });
+    window.clearTimeout(pasteNoticeTimerRef.current);
+    pasteNoticeTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setPasteNotice(null);
+    }, 4000);
+  }
+
   /* 貼上文字：不走 VNC 剪貼簿（要 PVE 設定＋機器裝 agent），改把文字當鍵盤輸入逐字打進去 */
   async function typeIntoMachine(text, { fromShortcut = false } = {}) {
+    /* 已在打字時不開第二輪，免得兩輪交錯送鍵、舊的 controller 被蓋掉停不掉 */
+    if (typingAbortRef.current) return;
     const { strokes, skipped } = textToKeystrokes(text);
     if (strokes.length === 0) {
-      toast.warning(t(skipped > 0 ? "VncDialog.pasteUnsupported" : "VncDialog.pasteEmpty"));
+      showPasteNotice(skipped > 0 ? "VncDialog.pasteUnsupported" : "VncDialog.pasteEmpty", undefined, "warning");
       return;
     }
     const controller = new AbortController();
@@ -107,7 +142,7 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
     /* 機器裡開著中文輸入法時字母會變成注音，程式沒辦法替使用者切，第一次貼上時先講 */
     if (!imeTipShown) {
       imeTipShown = true;
-      toast.info(t("VncDialog.pasteImeTip"));
+      showPasteNotice("VncDialog.pasteImeTip");
     }
     try {
       if (fromShortcut) await waitForModifiersReleased(controller.signal);
@@ -125,7 +160,7 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
       if (mountedRef.current) setTyping(null);
     }
     if (!controller.signal.aborted && skipped > 0 && mountedRef.current) {
-      toast.warning(t("VncDialog.pasteSkipped", { count: skipped }));
+      showPasteNotice("VncDialog.pasteSkipped", { count: skipped }, "warning");
     }
   }
 
@@ -134,26 +169,32 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
   }
 
   async function handlePasteButton() {
-    if (typing) {
+    /* 打字中這顆鈕是停止：用 ref 判斷（typing state 要等畫面更新才有，ref 是同步的） */
+    if (typingAbortRef.current) {
       stopTyping();
       return;
     }
+    /* 讀剪貼簿等待期間再按一次不重讀，免得兩輪打字交錯 */
+    if (readingClipboardRef.current) return;
+    readingClipboardRef.current = true;
     /* 讀剪貼簿只在 HTTPS／localhost 且瀏覽器允許時可用；不行就教使用者改按快捷鍵（那條路不需要權限） */
     let text;
     try {
       if (typeof navigator.clipboard?.readText !== "function") throw new Error("unsupported");
       text = await navigator.clipboard.readText();
     } catch {
-      toast.info(t("VncDialog.pasteUseShortcut"));
+      showPasteNotice("VncDialog.pasteUseShortcut", { shortcut: pasteShortcutLabel });
       vncRef.current?.focus?.();
       return;
+    } finally {
+      readingClipboardRef.current = false;
     }
     vncRef.current?.focus?.();
     typeIntoMachine(text);
   }
 
-  /* 在畫面上按 Ctrl+Shift+V：把焦點借給看不見的文字框，讓瀏覽器把剪貼簿內容貼到那裡，
-     onPaste 拿到文字後立刻把焦點還給畫面。V 這個鍵不讓 noVNC 送進機器 */
+  /* 在畫面上按貼上快捷鍵（Ctrl+Shift+V，macOS 是 Cmd+V）：把焦點借給看不見的文字框，
+     讓瀏覽器把剪貼簿內容貼到那裡，onPaste 拿到文字後立刻把焦點還給畫面。V 這個鍵不讓 noVNC 送進機器 */
   useEffect(() => {
     if (!canPaste) return undefined;
 
@@ -164,7 +205,7 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
     };
     /* 每個按鍵事件都帶著「事件之後還按著哪些修飾鍵」，放開 Ctrl 的 keyup 其 ctrlKey 為 false */
     const trackModifiers = (event) => {
-      modifiersHeldRef.current = event.ctrlKey || event.shiftKey || event.altKey;
+      modifiersHeldRef.current = event.ctrlKey || event.shiftKey || event.altKey || event.metaKey;
       if (!modifiersHeldRef.current) releaseWaiters();
     };
     /* 切到別的視窗就收不到 keyup，當成已放開 */
@@ -194,7 +235,11 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
       catcher.focus({ preventScroll: true });
       window.clearTimeout(pasteCatchTimerRef.current);
       pasteCatchTimerRef.current = window.setTimeout(() => {
-        if (document.activeElement === catcher) vncRef.current?.focus?.();
+        if (document.activeElement !== catcher) return;
+        vncRef.current?.focus?.();
+        /* 焦點借給接收框期間放開的修飾鍵落在接收框上，noVNC 只聽畫布的 keyup 收不到；
+           已放開就替機器放開，免得遠端以為修飾鍵還按著 */
+        if (!modifiersHeldRef.current) releaseModifiers(vncRef.current?.rfb);
       }, PASTE_CATCH_TIMEOUT_MS);
     };
 
@@ -228,6 +273,7 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      window.clearTimeout(pasteNoticeTimerRef.current);
     };
   }, []);
 
@@ -260,13 +306,14 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
         window.clearTimeout(timeoutId);
         const token  = AuthStorage.getAccessToken() ?? "";
         const ticket = data.ticket ?? "";
-        const port   = data.port   ?? "";
         if (!ticket) {
           setError(t("VncDialog.connectFailed"));
           return;
         }
-        let url = `${wsBaseUrl()}/ws/vnc/${resource.vmid}?token=${encodeURIComponent(token)}&vnc_ticket=${encodeURIComponent(ticket)}`;
-        if (port) url += `&vnc_port=${encodeURIComponent(port)}`;
+        /* 只帶票證：要連 PVE 的哪個 port 由後端記著，不採用瀏覽器給的。
+           lang 是使用者選的介面語言（瀏覽器 WebSocket 不能自訂
+           Accept-Language 標頭），後端關線原因等文字才會用選的語言 */
+        const url = `${wsBaseUrl()}/ws/vnc/${resource.vmid}?token=${encodeURIComponent(token)}&vnc_ticket=${encodeURIComponent(ticket)}&lang=${encodeURIComponent(i18n.language ?? "zh-TW")}`;
         /* 慢的請求可能在逾時提示出現後才成功：拿到連線資訊就清掉提示，不讓紅字壓在可用的畫面上 */
         setError("");
         setVncTicket(ticket);
@@ -283,7 +330,8 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
       cancelled = true;
       window.clearTimeout(timeoutId);
     };
-  }, [resource?.vmid, attempt]);
+    /* 語言變了要重新拿票證重連：舊連線的 lang 還是切換前的語言 */
+  }, [resource?.vmid, attempt, i18n.language]);
 
   function toggleFullscreen() {
     if (!document.fullscreenElement) frameRef?.current?.requestFullscreen?.();
@@ -295,7 +343,7 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
       : connected ? "connected" : "connecting";
 
   const actions = [
-    connected && {
+    connected && !underTakeover && {
       key: "cad",
       icon: "keyboard",
       label: "Ctrl+Alt+Del",
@@ -313,7 +361,7 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
       label: typing
         ? t("VncDialog.pasteTyping", { percent: Math.floor((typing.sent / typing.total) * 100) })
         : t("VncDialog.pasteText"),
-      title: typing ? t("VncDialog.pasteStop") : t("VncDialog.pasteTextHint"),
+      title: typing ? t("VncDialog.pasteStop") : t("VncDialog.pasteTextHint", { shortcut: pasteShortcutLabel }),
       showLabel: true,
       collapsible: true,
       testId: "vnc-paste-text",
@@ -365,6 +413,31 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
           <ConsoleOverlay icon="link_off" tone="muted" title={t("VncDialog.disconnectedTitle")} description={t("VncDialog.connectionLost")} action={reconnect} />
         )}
         {takeover.open && <TakeoverOverlay closing={takeover.closing} />}
+        {pasteNotice && (
+          <div
+            data-testid="vnc-paste-notice"
+            role={pasteNotice.tone === "warning" ? "alert" : "status"}
+            style={{
+              position: "absolute",
+              top: 12,
+              left: "50%",
+              transform: "translateX(-50%)",
+              maxWidth: "calc(100% - 32px)",
+              padding: "8px 14px",
+              borderRadius: 8,
+              background: pasteNotice.tone === "warning" ? "#8a3324" : "#24406b",
+              color: "#fff",
+              fontSize: 14,
+              lineHeight: 1.5,
+              textAlign: "center",
+              zIndex: 10,
+              pointerEvents: "none",
+              boxShadow: "0 4px 16px rgba(0, 0, 0, 0.35)",
+            }}
+          >
+            {pasteNotice.text}
+          </div>
+        )}
         {wsUrl && (
           <div ref={surfaceRef} className={styles.vncSurface}>
             <textarea
@@ -381,6 +454,8 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
               ref={vncRef}
               url={wsUrl}
               password={vncTicket}
+              /* 老師接管時不送鍵盤與滑鼠；真正的攔截在後端，這裡讓畫面行為與提示一致 */
+              viewOnly={underTakeover}
               style={{ width: "100%", height: "100%" }}
               /* 對話框常開在游標底下，連上就主動給焦點；之後點畫面拿焦點，游標離開不收回 */
               onConnect={() => {

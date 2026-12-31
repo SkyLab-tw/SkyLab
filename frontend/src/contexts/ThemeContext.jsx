@@ -1,9 +1,12 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import { themePreferenceStore, THEME_DEFAULTS } from "../utils/theme/themePreferenceStore";
 import {
+  contrastRatio,
   deriveBackgroundPalettes,
   derivePrimaryShades,
   derivePrimaryTheme,
+  hexToHsl,
+  hslToHex,
 } from "../utils/theme/derivePrimaryShades";
 
 export const ThemeContext = createContext(null);
@@ -73,7 +76,38 @@ const DEEP_VARS = {
   terminalCell: "--color-terminal-cell",
 };
 
-function paletteToCss(p) {
+/* --color-info 的文字底：淺色用白卡、深色用 #161b26 卡片底（與 _themes.scss 的 --color-surface 一致）。
+   info 徽章的底是 info 混 12～15% 於透明再疊在卡片上，文字對那層混色底也要達 4.5:1，
+   所以不能只用對卡片底達標的 primaryOnSurface，還要往遠離底色的方向再推一點。 */
+const INFO_SURFACES = { light: "#ffffff", dark: "#161b26" };
+const INFO_BADGE_MIX_PERCENT = 15; // 帶文字的 info 徽章淡底最高的混色比例；比例越低對比只會越高
+
+function mixWithSurface(hex, surface, percent) {
+  const channel = (value, i) => parseInt(value.slice(i, i + 2), 16);
+  const toHex = (v) => v.toString(16).padStart(2, "0");
+  const mix = (fg, bg) => Math.round((fg * percent + bg * (100 - percent)) / 100);
+  return `#${toHex(mix(channel(hex, 1), channel(surface, 1)))}${toHex(mix(channel(hex, 3), channel(surface, 3)))}${toHex(mix(channel(hex, 5), channel(surface, 5)))}`;
+}
+
+function infoColor(p, mode) {
+  const surface = INFO_SURFACES[mode];
+  const direction = mode === "dark" ? 1 : -1;
+  const { h, s, l: lightness } = hexToHsl(p.primaryOnSurface);
+  let candidate = p.primaryOnSurface;
+  let l = lightness;
+  while (
+    (contrastRatio(candidate, surface) < 4.5 ||
+      contrastRatio(candidate, mixWithSurface(candidate, surface, INFO_BADGE_MIX_PERCENT)) < 4.5) &&
+    l > 1 &&
+    l < 99
+  ) {
+    l += direction * 0.5;
+    candidate = hslToHex(h, s, l);
+  }
+  return candidate;
+}
+
+function paletteToCss(p, mode) {
   return [
     `--color-primary: ${p.primary};`,
     `--color-primary-light: ${p.primaryLight};`,
@@ -89,7 +123,7 @@ function paletteToCss(p) {
     `--color-border: ${p.border};`,
     `--color-divider: ${p.divider};`,
     `--color-bg-base: ${p.bgBase};`,
-    `--color-info: ${p.primary};`,
+    `--color-info: ${infoColor(p, mode)};`,
     `--color-flow-bg: ${p.flowBg};`,
     // 淺色模式才有陰影色（深色模式陰影是黑色）
     p.shadow ? `--shadow-color: ${p.shadow};` : "",
@@ -124,8 +158,8 @@ function applyPrimaryTheme(primaryColor) {
   const tag = existing ?? document.createElement("style");
   tag.id = PRIMARY_STYLE_TAG_ID;
   tag.textContent = [
-    `body { ${paletteToCss(theme.light)} }`,
-    `body.dark { ${paletteToCss(theme.dark)} }`,
+    `body { ${paletteToCss(theme.light, "light")} }`,
+    `body.dark { ${paletteToCss(theme.dark, "dark")} }`,
   ].join("\n");
   // 每次都 append 到最後，確保排在所有 stylesheet 之後（同特異度靠順序勝出）
   document.head.appendChild(tag);

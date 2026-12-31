@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import styles from "./AccountSettingsPage.module.scss";
 import MIcon from "../../../components/MIcon";
@@ -21,6 +21,7 @@ import AboutTab from "./AboutTab";
 import { AppearanceResetButton } from "./AppearanceSettings";
 import PageHeader from "../../../components/PageHeader/PageHeader";
 import Tabs from "../../../components/Tabs/Tabs";
+import { isAdminUser } from "../../../utils/roles";
 
 /* 密碼與刪除帳號都屬「帳號本身」的事，跟個人資料同一個分頁直向堆疊
    （危險區域照慣例壓底）；「關於」放版本、授權與開源元件清單。
@@ -33,9 +34,9 @@ const TABS = [
 
 /* ── 個人資料 ───────────────────────────────────────── */
 
-function ProfileTab() {
+function ProfileTab({ onDirtyChange }) {
   const { t } = useTranslation("personal");
-  const { user, updateUser } = useAuth();
+  const { user, updateUser, retrySession } = useAuth();
   const toast = useToast();
   const [editMode, setEditMode] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -46,9 +47,55 @@ function ProfileTab() {
   });
   const [uploading, setUploading] = useState(false);
   const [emailPending, setEmailPending] = useState("");
+  /* 換信箱要先驗目前的密碼（與已啟用兩步驟驗證時的驗證碼），欄位只在
+     編輯中且 Email 有改動時出現；送出後一律清掉，不留在表單上 */
+  const [emailPassword, setEmailPassword] = useState("");
+  const [emailCode, setEmailCode] = useState("");
+  const [emailInvalid, setEmailInvalid] = useState({ password: false, code: false });
+  const [emailChangeError, setEmailChangeError] = useState(null);
+  const credentialRefs = { password: useRef(null), code: useRef(null) };
+  /* 與兩步驟驗證區塊同一判斷：使用者資料的 totp_enabled */
+  const totpEnabled = Boolean(user?.totp_enabled);
+
+  /* 編輯中且內容與目前值不同就算未儲存：切分頁或跳離時先確認，
+     不要把打到一半的修改直接卸載掉。只開啟編輯、還沒改動時不算；
+     換信箱的密碼與驗證碼有輸入也算未送出 */
+  const profileDirty = editMode && (
+    form.full_name.trim() !== (user?.full_name ?? "")
+    || form.email.trim() !== (user?.email ?? "")
+    || form.avatar_url !== (user?.avatar_url ?? "")
+    || Boolean(emailPassword || emailCode)
+  );
+  useEffect(() => {
+    onDirtyChange?.(profileDirty);
+    return () => onDirtyChange?.(false);
+  }, [profileDirty, onDirtyChange]);
+
+  /* 驗證連結通常在另一個分頁完成，伺服器上的 Email 已換、這個分頁的
+     user 還停在舊值：視窗重新取得焦點時重抓一次，確認已等於待驗證
+     的信箱就清掉提示；未完成驗證時重抓回來的仍是舊值，提示保留。 */
+  useEffect(() => {
+    if (!emailPending) return;
+    if (user?.email && user.email.toLowerCase() === emailPending.toLowerCase()) {
+      setEmailPending("");
+      return;
+    }
+    const handleFocus = () => {
+      void retrySession?.();
+    };
+    window.addEventListener("focus", handleFocus);
+    return () => window.removeEventListener("focus", handleFocus);
+  }, [emailPending, user?.email, retrySession]);
 
   function set(name, value) {
     setForm((prev) => ({ ...prev, [name]: value }));
+  }
+
+  function setCredential(name, value) {
+    if (name === "password") setEmailPassword(value);
+    else setEmailCode(value);
+    setEmailInvalid((prev) => ({ ...prev, [name]: false }));
+    setEmailChangeError(null);
   }
 
   async function handleAvatarFile(file) {
@@ -72,26 +119,53 @@ function ProfileTab() {
     }
   }
 
+  function clearEmailCredentials() {
+    setEmailPassword("");
+    setEmailCode("");
+    setEmailInvalid({ password: false, code: false });
+    setEmailChangeError(null);
+  }
+
   function startEdit() {
     setForm({
       full_name: user?.full_name ?? "",
       email: user?.email ?? "",
       avatar_url: user?.avatar_url ?? "",
     });
+    clearEmailCredentials();
     setEditMode(true);
   }
 
   function cancelEdit() {
+    clearEmailCredentials();
     setEditMode(false);
   }
 
   async function handleSubmit(e) {
     e.preventDefault();
     const payload = {};
-    if (form.full_name !== (user?.full_name ?? "")) payload.full_name = form.full_name || null;
+    /* 先去空白再比較與送出：只留空白時要送 null（清除姓名），
+       不能把 " " 當成姓名存進去。 */
+    const nextName = form.full_name.trim();
+    if (nextName !== (user?.full_name ?? "")) payload.full_name = nextName || null;
     if (form.avatar_url !== (user?.avatar_url ?? "")) payload.avatar_url = form.avatar_url || null;
     const nextEmail = form.email.trim();
-    const emailChanged = nextEmail !== (user?.email ?? "");
+    /* 非 local 帳號的 Email 由登入服務管理、畫面也不給改（後端也會擋） */
+    const emailChanged = user?.auth_source === "local" && nextEmail !== (user?.email ?? "");
+
+    /* 換信箱等於換登入帳號與密碼重設收件地址：沒驗身分就能拿走帳號，
+       所以要先驗目前的密碼（與已啟用兩步驟驗證時的驗證碼）才送出 */
+    if (emailChanged) {
+      const missing = {
+        password: !emailPassword,
+        code: totpEnabled && emailCode.replace(/\D/g, "").length !== 6,
+      };
+      if (missing.password || missing.code) {
+        setEmailInvalid(missing);
+        focusInvalidField((missing.password ? credentialRefs.password : credentialRefs.code).current);
+        return;
+      }
+    }
 
     if (Object.keys(payload).length === 0 && !emailChanged) {
       setEditMode(false);
@@ -106,7 +180,20 @@ function ProfileTab() {
         toast.success(t("ProfileTab.profileUpdated"));
       }
       if (emailChanged) {
-        await AccountService.requestEmailChange(nextEmail);
+        try {
+          await AccountService.requestEmailChange({
+            email: nextEmail,
+            currentPassword: emailPassword,
+            totpCode: totpEnabled ? emailCode.replace(/\D/g, "") : undefined,
+          });
+        } catch (err) {
+          /* 密碼或驗證碼錯誤留在表單上提示：新的 Email 保留，
+             密碼與驗證碼清掉，等使用者重新輸入 */
+          clearEmailCredentials();
+          setEmailChangeError(err?.message ?? t("ProfileTab.emailChangeFailed"));
+          return;
+        }
+        clearEmailCredentials();
         setEmailPending(nextEmail);
         toast.success(t("ProfileTab.emailVerificationSent"));
       }
@@ -166,16 +253,57 @@ function ProfileTab() {
           {user?.auth_source !== "local" && <small className={styles.rowMeta}>{t("ProfileTab.emailManaged")}</small>}
         </label>
 
+        {/* 改 Email 時才需要驗身分：只出現目前的密碼與（啟用時）驗證碼兩個欄位，
+            寫法與 autocomplete 比照下方的改密碼表單 */}
+        {editMode && user?.auth_source === "local" && form.email.trim() !== (user?.email ?? "") && (
+          <>
+            <label className={styles.field}>
+              <span>{t("ProfileTab.emailChangePasswordLabel")}</span>
+              <input
+                ref={credentialRefs.password}
+                type="password"
+                autoComplete="current-password"
+                className={emailInvalid.password ? styles.fieldInvalid : undefined}
+                value={emailPassword}
+                onChange={(e) => setCredential("password", e.target.value)}
+                placeholder="••••••••"
+              />
+            </label>
+
+            {totpEnabled && (
+              <label className={styles.field}>
+                <span>{t("ProfileTab.emailChangeCodeLabel")}</span>
+                <input
+                  ref={credentialRefs.code}
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  className={emailInvalid.code ? styles.fieldInvalid : undefined}
+                  value={emailCode}
+                  onChange={(e) => setCredential("code", e.target.value.replace(/[^\d ]/g, ""))}
+                  maxLength={7}
+                  placeholder="000000"
+                />
+              </label>
+            )}
+
+            {emailChangeError && <em className={styles.fieldError}>{emailChangeError}</em>}
+          </>
+        )}
+
         <label className={styles.field}>
           <span>{t("ProfileTab.avatarUrlLabel")}</span>
           {editMode ? (
-            <input
-              type="text"
-              pattern="https?://.+|/.*"
-              value={form.avatar_url}
-              onChange={(e) => set("avatar_url", e.target.value)}
-              placeholder="https://example.com/avatar.png"
-            />
+            <>
+              <input
+                type="text"
+                pattern="https://.+|/.*"
+                value={form.avatar_url}
+                onChange={(e) => set("avatar_url", e.target.value)}
+                placeholder="https://example.com/avatar.png"
+              />
+              <small className={styles.rowMeta}>{t("ProfileTab.avatarUrlHint")}</small>
+            </>
           ) : (
             <p className={styles.readValue}>{user?.avatar_url || t("ProfileTab.notSet")}</p>
           )}
@@ -205,8 +333,9 @@ function ProfileTab() {
 
 /* ── 密碼 ───────────────────────────────────────────── */
 
-function PasswordSection() {
+function PasswordSection({ onDirtyChange }) {
   const { t } = useTranslation("personal");
+  const { user } = useAuth();
   const toast = useToast();
   const [form, setForm] = useState({ current: "", next: "", confirm: "" });
   const [saving, setSaving] = useState(false);
@@ -214,6 +343,26 @@ function PasswordSection() {
   /* 送出過且新密碼不合規則：規則清單把未滿足的項目標紅，直到成功更新為止 */
   const [rulesFlagged, setRulesFlagged] = useState(false);
   const fieldRefs = { current: useRef(null), next: useRef(null), confirm: useRef(null) };
+
+  /* 任一欄位有輸入就算未儲存：切分頁或跳離時先確認，不要把打到一半的
+     密碼直接卸載掉。放在 LDAP 提前返回之前，維持 hook 呼叫順序 */
+  const passwordDirty = Boolean(form.current || form.next || form.confirm);
+  useEffect(() => {
+    onDirtyChange?.(passwordDirty);
+    return () => onDirtyChange?.(false);
+  }, [passwordDirty, onDirtyChange]);
+
+  /* LDAP 帳號的登入密碼由目錄管理，平台存的只是隨機雜湊，這裡的表單
+     填了也一定失敗；Google 帳號若已用忘記密碼設定過本地密碼仍可用，
+     前端沒有「是否設過本地密碼」的欄位可區分，所以只對 LDAP 隱藏。 */
+  if (user?.auth_source === "ldap") {
+    return (
+      <div className={styles.card} data-guide="account-password">
+        <h2 className={styles.cardTitle}>{t("PasswordTab.title")}</h2>
+        <p className={styles.rowMeta}>{t("PasswordTab.passwordManaged")}</p>
+      </div>
+    );
+  }
 
   function set(name, value) {
     setForm((prev) => ({ ...prev, [name]: value }));
@@ -252,6 +401,9 @@ function PasswordSection() {
   return (
     <div className={styles.card} data-guide="account-password">
       <h2 className={styles.cardTitle}>{t("PasswordTab.title")}</h2>
+      {user?.auth_source === "google" && (
+        <p className={styles.rowMeta}>{t("PasswordTab.googleHint")}</p>
+      )}
 
       <form className={styles.form} onSubmit={handleSubmit}>
         <label className={styles.field}>
@@ -316,6 +468,7 @@ function TwoFactorSection() {
   const [code, setCode] = useState("");
   const [disabling, setDisabling] = useState(false);
   const codeRef = useRef(null);
+  const refocusRef = useRef(false);
 
   function closeDialog() {
     if (disabling) return;
@@ -346,11 +499,20 @@ function TwoFactorSection() {
     } catch (err) {
       toast.error(err?.message ?? t("TwoFactorSection.codeInvalid"));
       setCode("");
-      codeRef.current?.focus();
+      /* 此刻輸入框仍是 disabled（disabling），focus 無效；等 disabling
+         解除後再聚焦，與 TotpEnrollment 的處理方式相同。 */
+      refocusRef.current = true;
     } finally {
       setDisabling(false);
     }
   }
+
+  useEffect(() => {
+    if (!disabling && refocusRef.current) {
+      refocusRef.current = false;
+      codeRef.current?.focus();
+    }
+  }, [disabling]);
 
   const activeDialog = presence.item;
 
@@ -466,7 +628,8 @@ function TwoFactorSection() {
 
 function DangerZoneSection() {
   const { t } = useTranslation("personal");
-  const { logout } = useAuth();
+  const { user, logout } = useAuth();
+  const isAdmin = isAdminUser(user);
   const toast = useToast();
   const [showConfirm, setShowConfirm] = useState(false);
   const confirmDialog = useDialogPresence(showConfirm);
@@ -505,10 +668,17 @@ function DangerZoneSection() {
           {t("DangerZoneTab.descPart1")}<strong>{t("DangerZoneTab.descBold")}</strong>{t("DangerZoneTab.descPart2")}
         </p>
         <div className={styles.formActions}>
-          <button type="button" className={styles.btnDanger} onClick={() => setShowConfirm(true)}>
+          <button
+            type="button"
+            className={styles.btnDanger}
+            onClick={() => setShowConfirm(true)}
+            disabled={isAdmin}
+            title={isAdmin ? t("DangerZoneTab.adminCannotDelete") : undefined}
+          >
             {t("DangerZoneTab.deleteAccount")}
           </button>
         </div>
+        {isAdmin && <p className={styles.rowMeta}>{t("DangerZoneTab.adminCannotDelete")}</p>}
       </div>
 
       {confirmDialog.open && (
@@ -567,6 +737,16 @@ export default function AccountSettingsPage() {
   const [activeTab, setActiveTab] = useState("profile");
   /* 換分頁會卸載目前分頁（打到一半的回饋就沒了）：有未送出的內容先問，跟側欄導覽同一套 */
   const unsaved = useUnsavedChangesOptional();
+  /* 個人資料與密碼兩個表單同時掛著，守衛只有一個 dirty 值：
+     各自回報後在這裡聚合，否則後掛載的表單會把前一個的登記蓋掉 */
+  const [profileDirty, setProfileDirty] = useState(false);
+  const [passwordDirty, setPasswordDirty] = useState(false);
+  const handleProfileDirty = useCallback((dirty) => setProfileDirty(dirty), []);
+  const handlePasswordDirty = useCallback((dirty) => setPasswordDirty(dirty), []);
+  useEffect(() => {
+    unsaved?.setDirty(profileDirty || passwordDirty);
+  }, [profileDirty, passwordDirty, unsaved]);
+  useEffect(() => () => unsaved?.setDirty(false), [unsaved]);
   const switchTab = async (key) => {
     if (key === activeTab) return;
     if (unsaved && !(await unsaved.confirmLeave())) return;
@@ -597,9 +777,9 @@ export default function AccountSettingsPage() {
       <div className={styles.content}>
         {activeTab === "profile" && (
           <div className={styles.profileGrid}>
-            <ProfileTab />
+            <ProfileTab onDirtyChange={handleProfileDirty} />
             <div className={styles.profileSide}>
-              <PasswordSection />
+              <PasswordSection onDirtyChange={handlePasswordDirty} />
               <TwoFactorSection />
             </div>
             {/* 寬螢幕排在左欄個資卡下方，窄螢幕照 DOM 順序壓在最底 */}

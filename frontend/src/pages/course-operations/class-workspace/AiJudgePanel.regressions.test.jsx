@@ -7,7 +7,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { ChatPanel, ProposalPanel, RubricsTab } from "./AiJudgePanel";
+import { ChatPanel, ProposalPanel, RubricsTab, pruneBoundPendingAttachments } from "./AiJudgePanel";
 import { AiJudgeService } from "../../../services/aiJudge";
 import { ConfirmProvider } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { aiJudgeKeys } from "../../../queries/aiJudge";
@@ -105,6 +105,18 @@ describe("ProposalPanel item-result badge", () => {
   });
 });
 
+describe("pruneBoundPendingAttachments", () => {
+  test("已出現在訊息附件裡的待送附件拿掉，尚未受理的保留", () => {
+    const pending = [
+      { id: "att-bound", original_filename: "bound.md" },
+      { id: "att-unbound", original_filename: "unbound.md" },
+    ];
+    const messages = [{ id: "user-1", attachments: [{ id: "att-bound", original_filename: "bound.md" }] }];
+    expect(pruneBoundPendingAttachments(pending, messages)).toEqual([pending[1]]);
+    expect(pruneBoundPendingAttachments(pending, [])).toEqual(pending);
+  });
+});
+
 describe("ChatPanel 送出失敗時保留輸入", () => {
   test("onSendMessage 回傳 false 時把原文放回輸入框", async () => {
     const onSendMessage = vi.fn().mockResolvedValue(false);
@@ -115,7 +127,7 @@ describe("ChatPanel 送出失敗時保留輸入", () => {
     typeInto(textarea, "hello");
     await pressEnter(textarea);
 
-    expect(onSendMessage).toHaveBeenCalledWith("hello", false, []);
+    expect(onSendMessage).toHaveBeenCalledWith("hello", []);
     expect(container.querySelector("textarea[aria-label]").value).toBe("hello");
     cleanup();
   });
@@ -131,6 +143,23 @@ describe("ChatPanel 送出失敗時保留輸入", () => {
 
     expect(onSendMessage).toHaveBeenCalledTimes(1);
     expect(container.querySelector("textarea[aria-label]").value).toBe("");
+    cleanup();
+  });
+});
+
+describe("ChatPanel 停用時不會送出", () => {
+  test("disabled 掛載且輸入框已有文字時按 Enter 不呼叫 onSendMessage", async () => {
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const { container, cleanup } = mount(
+      <ChatPanel messages={[]} onSendMessage={onSendMessage} isLoading={false} disabled />,
+    );
+    const textarea = container.querySelector("textarea[aria-label]");
+    expect(textarea.disabled).toBe(true);
+    typeInto(textarea, "hello");
+    await pressEnter(textarea);
+
+    expect(onSendMessage).not.toHaveBeenCalled();
+    expect(container.querySelector("textarea[aria-label]").value).toBe("hello");
     cleanup();
   });
 });
@@ -153,6 +182,7 @@ describe("RubricsTab 檢查表尚未載入時停用聊天", () => {
     const textarea = container.querySelector('textarea[aria-label="與 AI 對話輸入框"]');
     expect(textarea).toBeTruthy();
     expect(textarea.disabled).toBe(true);
+    typeInto(textarea, "hello");
     await pressEnter(textarea);
     expect(sendMessage).not.toHaveBeenCalled();
     cleanup();
@@ -218,3 +248,5 @@ describe("RubricsTab 背景重抓清單與自動儲存交錯", () => {
     cleanup();
   });
 });
+
+

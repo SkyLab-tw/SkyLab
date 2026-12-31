@@ -48,20 +48,21 @@ export const PERSONAL_GUIDES = {
       { selector: '[data-guide="quick-launch-actions"]', titleKey: "UserGuide.quickPractice.launch.title", textKey: "UserGuide.quickPractice.launch.text" },
     ],
   },
-  /* 三個分頁逐頁看；結束時切回「個人資料」分頁 */
+  /* 不替使用者切分頁：切分頁會卸載目前分頁，編輯中的個人資料或
+     密碼打到一半會直接消失；各步只在目標所在的當前分頁出現，
+     不在該分頁時整步不列入，結束也不還原分頁 */
   account: {
     titleKey: "UserGuide.account.title",
-    cleanupSelector: '[data-guide-tab="account-profile"]',
     steps: [
       { selector: '[data-guide="account-tabs"]', titleKey: "UserGuide.account.tabs.title", textKey: "UserGuide.account.tabs.text" },
-      { selector: '[data-guide="account-profile-card"]', activateSelector: '[data-guide-tab="account-profile"]', titleKey: "UserGuide.account.profile.title", textKey: "UserGuide.account.profile.text" },
-      { selector: '[data-guide="account-password"]', activateSelector: '[data-guide-tab="account-profile"]', titleKey: "UserGuide.account.password.title", textKey: "UserGuide.account.password.text" },
-      { selector: '[data-guide="account-two-factor"]', activateSelector: '[data-guide-tab="account-profile"]', titleKey: "UserGuide.account.twoFactor.title", textKey: "UserGuide.account.twoFactor.text" },
-      { selector: '[data-guide="account-delete"]', activateSelector: '[data-guide-tab="account-profile"]', titleKey: "UserGuide.account.delete.title", textKey: "UserGuide.account.delete.text" },
-      { selector: '[data-guide="account-appearance-form"]', activateSelector: '[data-guide-tab="account-appearance"]', titleKey: "UserGuide.account.appearance.title", textKey: "UserGuide.account.appearance.text" },
-      { selector: '[data-guide="account-theme-presets"]', activateSelector: '[data-guide-tab="account-appearance"]', titleKey: "UserGuide.account.presets.title", textKey: "UserGuide.account.presets.text" },
-      { selector: '[data-guide="account-about"]', activateSelector: '[data-guide-tab="account-about"]', titleKey: "UserGuide.account.about.title", textKey: "UserGuide.account.about.text" },
-      { selector: '[data-guide="account-feedback"]', activateSelector: '[data-guide-tab="account-about"]', titleKey: "UserGuide.account.feedback.title", textKey: "UserGuide.account.feedback.text" },
+      { selector: '[data-guide="account-profile-card"]', conditionSelector: '[data-guide="account-profile-card"]', deferred: true, titleKey: "UserGuide.account.profile.title", textKey: "UserGuide.account.profile.text" },
+      { selector: '[data-guide="account-password"]', conditionSelector: '[data-guide="account-password"]', deferred: true, titleKey: "UserGuide.account.password.title", textKey: "UserGuide.account.password.text" },
+      { selector: '[data-guide="account-two-factor"]', conditionSelector: '[data-guide="account-two-factor"]', deferred: true, titleKey: "UserGuide.account.twoFactor.title", textKey: "UserGuide.account.twoFactor.text" },
+      { selector: '[data-guide="account-delete"]', conditionSelector: '[data-guide="account-delete"]', deferred: true, titleKey: "UserGuide.account.delete.title", textKey: "UserGuide.account.delete.text" },
+      { selector: '[data-guide="account-appearance-form"]', conditionSelector: '[data-guide="account-appearance-form"]', deferred: true, titleKey: "UserGuide.account.appearance.title", textKey: "UserGuide.account.appearance.text" },
+      { selector: '[data-guide="account-theme-presets"]', conditionSelector: '[data-guide="account-theme-presets"]', deferred: true, titleKey: "UserGuide.account.presets.title", textKey: "UserGuide.account.presets.text" },
+      { selector: '[data-guide="account-about"]', conditionSelector: '[data-guide="account-about"]', deferred: true, titleKey: "UserGuide.account.about.title", textKey: "UserGuide.account.about.text" },
+      { selector: '[data-guide="account-feedback"]', conditionSelector: '[data-guide="account-feedback"]', deferred: true, titleKey: "UserGuide.account.feedback.title", textKey: "UserGuide.account.feedback.text" },
     ],
   },
 };

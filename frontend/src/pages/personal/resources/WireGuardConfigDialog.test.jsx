@@ -222,6 +222,28 @@ describe("沒有設定檔", () => {
     expect(text()).toContain(K("freshOwnTitle"));
   });
 
+  test("註冊逾時時保留同一對金鑰，再按一次用同一把公鑰重送並下載", async () => {
+    keygen.mockResolvedValue({ privateKey: PRIVATE_KEY, publicKey: PUBLIC_KEY });
+    service.registerManualConfig.mockRejectedValueOnce({ status: 408, timeout: true, message: "逾時" });
+    service.registerManualConfig.mockResolvedValue(CONFIG);
+    await open(UNCONFIGURED, IDLE);
+
+    await click(K("generate"));
+
+    expect(toastApi.error).toHaveBeenCalledWith("逾時");
+    expect(text()).toContain(K("registerUncertain"));
+    expect(keygen).toHaveBeenCalledTimes(1);
+    expect(download).not.toHaveBeenCalled();
+
+    await click(K("generate"));
+
+    /* 重送的是同一把公鑰，沒有再生一對 */
+    expect(keygen).toHaveBeenCalledTimes(1);
+    expect(service.registerManualConfig.mock.calls).toEqual([[PUBLIC_KEY], [PUBLIC_KEY]]);
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(text()).not.toContain(K("registerUncertain"));
+  });
+
   test("後端拒絕時顯示它給的原因，可以再試", async () => {
     keygen.mockResolvedValue({ privateKey: PRIVATE_KEY, publicKey: PUBLIC_KEY });
     service.registerManualConfig.mockRejectedValue({ status: 400, message: "Gateway VM 尚未設定" });

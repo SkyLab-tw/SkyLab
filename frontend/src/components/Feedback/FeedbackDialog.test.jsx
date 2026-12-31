@@ -107,6 +107,38 @@ test("關掉再開，打到一半的內容與附圖都還在", async () => {
   expect(dialog().querySelectorAll("ul img")).toHaveLength(1);
 });
 
+test("送出途中按 × 不關對話框，等送完才關，且只送一次", async () => {
+  let resolveSubmit;
+  const submit = vi.spyOn(FeedbackService, "submit").mockImplementation(
+    () => new Promise((resolve) => { resolveSubmit = resolve; }),
+  );
+  await setOpen(true);
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(textarea(), "送出中的回饋內容");
+    textarea().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
+  await act(async () => {
+    dialog().querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await flush();
+
+  expect(submit).toHaveBeenCalledTimes(1);
+  const closeBtn = dialog().querySelector('button[aria-label="Modal.close"]');
+  expect(closeBtn.disabled).toBe(true);
+  await act(async () => closeBtn.click());
+  await act(async () => vi.advanceTimersByTime(1000));
+  expect(dialog()).not.toBeNull();
+  expect(dialog().querySelector('button[type="submit"]').disabled).toBe(true);
+
+  await act(async () => resolveSubmit({ id: "f1" }));
+  await flush();
+  await act(async () => vi.advanceTimersByTime(1000));
+
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(dialog()).toBeNull();
+});
+
 test("送出成功後自己關閉，下次打開是空的", async () => {
   const submit = vi.spyOn(FeedbackService, "submit").mockResolvedValue({ id: "f1" });
   await setOpen(true);

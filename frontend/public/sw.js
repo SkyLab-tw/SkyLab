@@ -9,12 +9,16 @@
  * 推播 payload（JSON，由後端 web_push_service 產生）：
  *   { title, body, tag, url, kind: "job" | "reminder" | "test", id }
  *
- * 分頁在前景且聚焦時不顯示系統通知（頁面自己會出 toast），只補一則立刻關掉的
+ * 登入後頁面在前景且聚焦時不顯示系統通知（頁面自己會出 toast），只補一則立刻關掉的
  * 佔位通知滿足瀏覽器規定；其餘情況顯示通知。
  */
 
 const OPEN_JOB_MESSAGE = "skylab:open-job";
 const NAVIGATE_MESSAGE = "skylab:navigate";
+const PING_MESSAGE = "skylab:ping";
+const PONG_MESSAGE = "skylab:pong";
+/** 詢問分頁是否為登入後頁面的等待時間：逾時視為不是 */
+const PING_TIMEOUT_MS = 500;
 /** 佔位通知用的固定 tag：同一則會一直被取代，不會在通知中心堆積 */
 const PLACEHOLDER_TAG = "skylab-placeholder";
 
@@ -37,9 +41,99 @@ function parsePayload(event) {
   }
 }
 
+/**
+ * nginx 直送給其他服務、一定是整頁載入（不是 SPA）的路徑前綴。
+ * 這些分頁不可能是 SkyLab 應用程式，不需要再詢問。
+ *
+ * 登入頁（/login、/reset-password、/setup）不在此列：Client.url 是文件載入時的
+ * 網址，react-router 換頁不會更新它。從 /login 登入進來的分頁 url 會永遠停在
+ * /login，從首頁被轉到登入頁的分頁 url 也還是首頁，所以不能用 url 分辨登入與
+ * 登入後頁面；要分辨時改用下面的 ping 問頁面本身（只有掛著 JobsProvider 的
+ * 登入後頁面會回覆）。
+ */
+const NON_APP_PATH_PREFIXES = [
+  "/grafana",
+  "/docs",
+  "/redoc",
+  "/openapi.json",
+  "/api",
+  "/ws",
+  "/metrics",
+  "/nginx-health",
+];
+
+/** 網址上看起來可能是 SkyLab 應用程式分頁（同源且不在 nginx 直送路徑）。 */
+function isCandidateAppClient(client) {
+  if (!client || typeof client.url !== "string" || !client.url) return false;
+  let parsed;
+  try {
+    parsed = new URL(client.url, self.location.origin);
+  } catch {
+    return false;
+  }
+  if (parsed.origin !== self.location.origin) return false;
+  return !NON_APP_PATH_PREFIXES.some(
+    (prefix) => parsed.pathname === prefix || parsed.pathname.startsWith(`${prefix}/`),
+  );
+}
+
+/**
+ * 問分頁是否為登入後頁面：經 MessageChannel 送 ping，約 PING_TIMEOUT_MS 內
+ * 收到 pong 才算（掛著 JobsProvider 的頁面會回覆，登入頁與其他分頁不會）。
+ */
+function pingAppClient(client) {
+  return new Promise((resolve) => {
+    if (typeof MessageChannel === "undefined" || typeof client?.postMessage !== "function") {
+      resolve(false);
+      return;
+    }
+    let channel;
+    try {
+      channel = new MessageChannel();
+    } catch {
+      resolve(false);
+      return;
+    }
+    let settled = false;
+    let timer;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        channel.port1.close();
+      } catch {
+        // 關閉失敗不影響判斷結果
+      }
+      resolve(value);
+    };
+    channel.port1.onmessage = (event) => {
+      if (event?.data?.type === PONG_MESSAGE) finish(true);
+    };
+    if (typeof channel.port1.start === "function") channel.port1.start();
+    timer = setTimeout(() => finish(false), PING_TIMEOUT_MS);
+    try {
+      client.postMessage({ type: PING_MESSAGE }, [channel.port2]);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+/** 這個 client 是否是登入後 SkyLab 應用程式分頁（掛著 JobsProvider）。 */
+async function isAppClient(client) {
+  if (!isCandidateAppClient(client)) return false;
+  return pingAppClient(client);
+}
+
 async function hasFocusedClient() {
   const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-  return clients.some((c) => c.visibilityState === "visible" && c.focused);
+  const candidates = clients.filter(
+    (c) => isCandidateAppClient(c) && c.visibilityState === "visible" && c.focused,
+  );
+  if (candidates.length === 0) return false;
+  const results = await Promise.all(candidates.map((c) => isAppClient(c)));
+  return results.some(Boolean);
 }
 
 /**
@@ -75,7 +169,7 @@ self.addEventListener("push", (event) => {
 
   event.waitUntil(
     (async () => {
-      // 使用者正看著頁面：頁面的 toast 已經足夠，不重複跳系統通知
+      // 使用者正看著登入後頁面：頁面的 toast 已經足夠，不重複跳系統通知
       if (payload.kind !== "test" && (await hasFocusedClient())) {
         await showPlaceholderNotification();
         return;
@@ -115,8 +209,11 @@ self.addEventListener("notificationclick", (event) => {
   event.waitUntil(
     (async () => {
       const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-      // 已有站內分頁：聚焦並請頁面自己開詳情／跳轉（SPA 內導航，不重新載入）
-      const existing = clients.find((c) => "focus" in c);
+      // 已有登入後分頁：聚焦並請頁面自己開詳情／跳轉（SPA 內導航，不重新載入）；
+      // Grafana、文件、登入頁等分頁沒有 JobsProvider、ping 沒回覆，不能算「已有站內分頁」
+      const candidates = clients.filter((c) => "focus" in c && isCandidateAppClient(c));
+      const results = await Promise.all(candidates.map((c) => isAppClient(c)));
+      const existing = candidates[results.findIndex(Boolean)];
       if (existing) {
         await existing.focus();
         if (data.kind === "job" && data.id) {

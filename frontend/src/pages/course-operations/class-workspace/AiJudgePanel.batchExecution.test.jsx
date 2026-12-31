@@ -113,6 +113,34 @@ test("沒有收到受理回應時，重新確認沿用原批次 ID 與範圍", a
   expect(container.textContent).toContain("準備機器中");
 });
 
+test("只檢查一位學生逾時後，重新確認仍只送同一位學生與原批次 ID", async () => {
+  AiJudgeService.getSessionProgress.mockResolvedValue({
+    items: [],
+    students: [{ user_id: "user-1", full_name: "學生一號", email: "user-1@example.com" }],
+  });
+  await mount();
+  const studentToggle = [...container.querySelectorAll("button")].find((button) => button.textContent.includes("學生一號"));
+  expect(studentToggle).toBeTruthy();
+  await act(async () => studentToggle.click());
+  await flush();
+  const runStudent = [...container.querySelectorAll("button")].find((button) => button.textContent.includes("檢查這位學生"));
+  expect(runStudent).toBeTruthy();
+  await act(async () => runStudent.click());
+  await flush();
+  const first = AiJudgeService.createSessionScriptSetRun.mock.calls[0];
+  expect(first[3].userIds).toEqual(["user-1"]);
+  AiJudgeService.createSessionScriptSetRun.mockImplementation(async (_classId, _sessionId, _setId, options) => pending(options.runBatchId));
+  const retry = [...container.querySelectorAll("button")].find((button) => button.textContent === "重新確認執行");
+  expect(retry).toBeTruthy();
+  await act(async () => retry.click());
+  await flush();
+  expect(AiJudgeService.createSessionScriptSetRun).toHaveBeenCalledTimes(2);
+  expect(AiJudgeService.createSessionScriptSetRun.mock.calls[1]).toEqual(first);
+  expect(AiJudgeService.createSessionScriptSetRun.mock.calls[1][3].userIds).toEqual(["user-1"]);
+  expect(AiJudgeService.createSessionScriptSetRun.mock.calls[1][3].runBatchId).toBe(first[3].runBatchId);
+  expect(container.textContent).toContain("準備機器中");
+});
+
 test("重載時從批次清單找到準備中的批次，即使沒有 child run 摘要也接回", async () => {
   AiJudgeService.listSessionRunBatches.mockResolvedValue([pending("accepted-1")]);
   AiJudgeService.getSessionRunBatch.mockResolvedValue(pending("accepted-1"));

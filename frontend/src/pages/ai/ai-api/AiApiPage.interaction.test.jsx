@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   getMyUsageRecords: vi.fn(),
   rotateCredential: vi.fn(),
   deleteCredential: vi.fn(),
+  updateCredential: vi.fn(),
   createRequest: vi.fn(),
   confirm: vi.fn(),
   copy: vi.fn(),
@@ -31,6 +32,7 @@ vi.mock("../../../services/aiApi", () => ({
     getMyUsageRecords: mocks.getMyUsageRecords,
     rotateCredential: mocks.rotateCredential,
     deleteCredential: mocks.deleteCredential,
+    updateCredential: mocks.updateCredential,
     createRequest: mocks.createRequest,
   },
 }));
@@ -108,6 +110,7 @@ beforeEach(() => {
     : { ...oldCredential, api_key: "ccai_old_example_secret" });
   mocks.rotateCredential.mockResolvedValue(newCredential);
   mocks.deleteCredential.mockResolvedValue({ message: "deleted" });
+  mocks.updateCredential.mockResolvedValue({ ...oldCredential, api_key_name: "新名稱" });
   mocks.confirm.mockResolvedValue(true);
   mocks.copy.mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", {
@@ -119,6 +122,8 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  delete document.execCommand;
+  delete globalThis.ClipboardItem;
   vi.clearAllMocks();
 });
 
@@ -162,6 +167,35 @@ describe("AI API 金鑰詳細資料", () => {
     expect(mocks.getCredential).toHaveBeenCalledWith("old-id", { signal: expect.any(AbortSignal) });
   });
 
+  test("沒有 Clipboard API（非安全環境）時改用舊式複製並回報成功", async () => {
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+    document.execCommand = vi.fn(() => true);
+    await renderPage();
+    await clickAndSettle(document.querySelector('[aria-label="AiApiPage.openKeyDetails"]'));
+    await act(async () => document.querySelector('[role="dialog"]').querySelector('[aria-label="AiApiPage.actionCopyKey"]').click());
+    expect(document.execCommand).toHaveBeenCalledWith("copy");
+    expect(mocks.toast.success).toHaveBeenCalledWith("AiApiPage.copiedSuccess");
+    expect(mocks.toast.error).not.toHaveBeenCalled();
+  });
+
+  test("兩種複製方式都失敗且沒有 Clipboard API 時，說明是連線方式造成的", async () => {
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+    document.execCommand = vi.fn(() => false);
+    await renderPage();
+    await clickAndSettle(document.querySelector('[aria-label="AiApiPage.openKeyDetails"]'));
+    await act(async () => document.querySelector('[role="dialog"]').querySelector('[aria-label="AiApiPage.actionCopyKey"]').click());
+    expect(mocks.toast.error).toHaveBeenCalledWith("AiApiPage.copiedErrorInsecure");
+  });
+
+  test("Clipboard API 寫入失敗且舊式複製也失敗時，顯示一般複製失敗", async () => {
+    mocks.copy.mockRejectedValue(new Error("denied"));
+    document.execCommand = vi.fn(() => false);
+    await renderPage();
+    await clickAndSettle(document.querySelector('[aria-label="AiApiPage.openKeyDetails"]'));
+    await act(async () => document.querySelector('[role="dialog"]').querySelector('[aria-label="AiApiPage.actionCopyKey"]').click());
+    expect(mocks.toast.error).toHaveBeenCalledWith("AiApiPage.copiedError");
+  });
+
   test("載入失敗時顯示錯誤且不能複製前綴作為金鑰", async () => {
     mocks.getCredential.mockRejectedValue(new Error("failed"));
     await renderPage();
@@ -189,6 +223,24 @@ describe("AI API 金鑰詳細資料", () => {
     await waitForExit();
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(document.body.textContent).not.toContain("ccai_old_example_secret");
+  });
+
+  test("聊天分頁看過後關閉詳細視窗不會取消正在取回同一把金鑰的請求", async () => {
+    let resolveKey;
+    mocks.getCredential.mockImplementationOnce(() => new Promise((resolve) => { resolveKey = resolve; }));
+    await renderPage();
+    /* 先看過 API 聊天：聊天分頁會一直掛著、共用同一把金鑰的查詢 */
+    await clickAndSettle(host.querySelector('[role="tab"][data-guide-tab="chat"]'));
+    await clickAndSettle(host.querySelector('[role="tab"][data-guide-tab="keys"]'));
+    await act(async () => document.querySelector('[aria-label="AiApiPage.openKeyDetails"]').click());
+    const { signal } = mocks.getCredential.mock.calls[0][1];
+    const dialog = document.querySelector('[role="dialog"]');
+    await act(async () => dialog.querySelector('[aria-label="Modal.close"]').click());
+    expect(signal.aborted).toBe(false);
+    await act(async () => resolveKey({ api_key: "ccai_old_example_secret" }));
+    await flush();
+    await waitForExit();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
   test("鍵盤焦點留在詳細視窗，Escape 關閉後回到名稱入口", async () => {
@@ -306,6 +358,65 @@ describe("AI API 金鑰狀態", () => {
   });
 });
 
+describe("AI API 金鑰改名", () => {
+  async function openRename() {
+    await renderPage();
+    await act(async () => document.querySelector('[aria-label="AiApiPage.moreActions"]').click());
+    await act(async () => {
+      [...document.querySelectorAll('[role="menuitem"]')]
+        .find((button) => button.textContent.includes("AiApiPage.actionRename")).click();
+    });
+    return host.querySelector('[aria-label="AiApiPage.formLabelKeyName"]');
+  }
+
+  function pressKey(input, { key, isComposing = false, keyCode }) {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, isComposing });
+    if (keyCode !== undefined) Object.defineProperty(event, "keyCode", { value: keyCode });
+    return act(async () => { input.dispatchEvent(event); });
+  }
+
+  async function setInputValue(input, value) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  test("組字期間的 Enter 不送出、Escape 不取消，組字結束後才生效", async () => {
+    const input = await openRename();
+    await setInputValue(input, "新名稱");
+    await pressKey(input, { key: "Enter", isComposing: true });
+    expect(mocks.updateCredential).not.toHaveBeenCalled();
+    await pressKey(input, { key: "Enter", keyCode: 229 });
+    expect(mocks.updateCredential).not.toHaveBeenCalled();
+    await pressKey(input, { key: "Escape", isComposing: true });
+    expect(host.querySelector('[aria-label="AiApiPage.formLabelKeyName"]')).not.toBeNull();
+    await pressKey(input, { key: "Enter" });
+    expect(mocks.updateCredential).toHaveBeenCalledTimes(1);
+    expect(mocks.updateCredential).toHaveBeenCalledWith("old-id", { api_key_name: "新名稱" });
+  });
+
+  test("儲存中擋住重複送出與取消，輸入框唯讀、取消鈕停用", async () => {
+    let resolveRename;
+    mocks.updateCredential.mockImplementationOnce(() => new Promise((resolve) => { resolveRename = resolve; }));
+    const input = await openRename();
+    await setInputValue(input, "新名稱");
+    await pressKey(input, { key: "Enter" });
+    expect(mocks.updateCredential).toHaveBeenCalledTimes(1);
+    expect(input.readOnly).toBe(true);
+    const cancelButton = [...input.closest("div").querySelectorAll("button")]
+      .find((button) => button.getAttribute("aria-label") === "AiApiPage.cancel");
+    expect(cancelButton.disabled).toBe(true);
+    await pressKey(input, { key: "Enter" });
+    await pressKey(input, { key: "Escape" });
+    expect(mocks.updateCredential).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[aria-label="AiApiPage.formLabelKeyName"]')).not.toBeNull();
+    await act(async () => resolveRename({ ...oldCredential, api_key_name: "新名稱" }));
+    await flush();
+    expect(host.querySelector('[aria-label="AiApiPage.formLabelKeyName"]')).toBeNull();
+  });
+});
+
 describe("AI API 帳號額度", () => {
   const plainT = mocks.t;
   beforeEach(() => {
@@ -344,6 +455,74 @@ describe("AI API 帳號額度", () => {
     const limits = [...dialog.querySelectorAll("button")].find((b) => b.textContent.includes("AiApiPage.docsLimitsTitle"));
     await act(async () => limits.click());
     expect(dialog.textContent).toContain("AiApiPage.docsErr429WithLimit:20");
+  });
+});
+
+describe("API 快速開始複製金鑰", () => {
+  const keyA = {
+    ...oldCredential, id: "a-id", api_key_name: "金鑰甲", api_key_prefix: "ccai_a",
+  };
+  const keyB = {
+    ...oldCredential, id: "b-id", api_key_name: "金鑰乙", api_key_prefix: "ccai_b",
+  };
+
+  async function openQuickStart() {
+    await renderPage();
+    const quickStart = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("AiApiPage.quickStartButton"));
+    await clickAndSettle(quickStart);
+    return document.querySelector('[role="dialog"]');
+  }
+
+  const copyButton = (dialog) => dialog.querySelector('[aria-label="AiApiPage.actionCopyKey"]');
+  const keySelect = (dialog) => dialog.querySelector('[aria-label="AiApiPage.docsKeySelectLabel"]');
+
+  test("支援 ClipboardItem 時在金鑰回來前就呼叫 clipboard.write，且複製期間停用金鑰選單", async () => {
+    mocks.listMyCredentials.mockResolvedValue({ data: [keyA, keyB] });
+    let resolveKey;
+    mocks.getCredential.mockImplementationOnce(() => new Promise((resolve) => { resolveKey = resolve; }));
+    const clipboardWrite = vi.fn(async (items) => { await items[0].data["text/plain"]; });
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { write: clipboardWrite, writeText: mocks.copy },
+    });
+    globalThis.ClipboardItem = class { constructor(data) { this.data = data; } };
+
+    const dialog = await openQuickStart();
+    const select = keySelect(dialog);
+    expect(select.value).toBe("a-id");
+
+    await act(async () => { copyButton(dialog).click(); });
+    await flush();
+    /* 手勢當下就寫入：金鑰請求還沒回來，clipboard.write 已被呼叫；
+       等待期間選單停用，畫面上的那把不會被換掉 */
+    expect(clipboardWrite).toHaveBeenCalledTimes(1);
+    expect(select.disabled).toBe(true);
+    expect(mocks.copy).not.toHaveBeenCalled();
+
+    await act(async () => { resolveKey({ ...keyA, api_key: "ccai_a_secret" }); });
+    await flush();
+    const item = clipboardWrite.mock.calls[0][0][0];
+    await expect(item.data["text/plain"]).resolves.toBe("ccai_a_secret");
+    expect(mocks.toast.success).toHaveBeenCalledWith("AiApiPage.copiedSuccess");
+    expect(select.disabled).toBe(false);
+  });
+
+  test("沒有 ClipboardItem 時等金鑰回來才寫入，等待期間選單停用", async () => {
+    mocks.listMyCredentials.mockResolvedValue({ data: [keyA, keyB] });
+    let resolveKey;
+    mocks.getCredential.mockImplementationOnce(() => new Promise((resolve) => { resolveKey = resolve; }));
+
+    const dialog = await openQuickStart();
+    await act(async () => { copyButton(dialog).click(); });
+    await flush();
+    expect(keySelect(dialog).disabled).toBe(true);
+    expect(mocks.copy).not.toHaveBeenCalled();
+
+    await act(async () => { resolveKey({ ...keyA, api_key: "ccai_a_secret" }); });
+    await flush();
+    expect(mocks.copy).toHaveBeenCalledWith("ccai_a_secret");
+    expect(mocks.toast.success).toHaveBeenCalledWith("AiApiPage.copiedSuccess");
+    expect(keySelect(dialog).disabled).toBe(false);
   });
 });
 
@@ -438,8 +617,8 @@ describe("AI API 細項紀錄", () => {
         model_name: "models--org--Jev-1.13",
         call_type: "chat_completion",
         input_tokens: 12,
-        output_tokens: 6,
-        total_tokens: 18,
+        output_tokens: 789,
+        total_tokens: 801,
         request_duration_ms: 1350,
         status: "success",
         error_message: null,
@@ -459,14 +638,16 @@ describe("AI API 細項紀錄", () => {
     expect(summary.textContent).toContain("研究專案");
     expect(summary.textContent).toContain("ccai_demo");
     expect(summary.textContent).toContain("12");
-    expect(summary.textContent).toContain("6");
+    /* 輸出 token 用不會出現在日期（2026-09-25）或其他欄位的數字，避免被日期裡的數字誤滿足 */
+    expect(summary.textContent).toContain("789");
+    expect(summary.textContent).toContain("12 / 789");
     expect(recordsPanel.textContent).not.toContain("usage-1");
 
     await act(async () => summary.click());
     expect(summary.getAttribute("aria-expanded")).toBe("true");
     expect(recordsPanel.textContent).toContain("usage-1");
     expect(recordsPanel.textContent).toContain("AiApiPage.callTypeChatCompletion");
-    expect(recordsPanel.textContent).toContain("18");
+    expect(recordsPanel.textContent).toContain("801");
     expect(recordsPanel.textContent).toContain("AiApiPage.recordDuration");
   });
 });
@@ -554,6 +735,22 @@ describe("AI API 手機卡片（約 325px）", () => {
 });
 
 describe("API 聊天分頁", () => {
+  test("憑證清單首載失敗時聊天分頁顯示錯誤與重試，不顯示聊天（手動輸入欄位）", async () => {
+    mocks.listMyCredentials
+      .mockRejectedValueOnce(new Error("憑證清單載入失敗"))
+      .mockResolvedValue({ data: [oldCredential] });
+    await renderPage();
+    await clickAndSettle(host.querySelector('[role="tab"][data-guide-tab="chat"]'));
+
+    expect(host.querySelector('[data-testid="chat-draft"]')).toBeNull();
+    expect(host.textContent).toContain("Error.title");
+    const retry = [...host.querySelectorAll("button")].find((button) => button.textContent.includes("Error.retry"));
+    expect(retry).not.toBeUndefined();
+
+    await clickAndSettle(retry);
+    expect(host.querySelector('[data-testid="chat-draft"]')).not.toBeNull();
+  });
+
   test("看過就保持掛著：切到別的分頁只隱藏，回來時打到一半的草稿還在", async () => {
     await renderPage();
     const chatTab = () => host.querySelector('[role="tab"][data-guide-tab="chat"]');

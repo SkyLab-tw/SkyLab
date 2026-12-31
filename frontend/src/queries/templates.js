@@ -94,35 +94,44 @@ export function useTemplateCacheUpdater() {
 
   /* 附件上傳／刪除後就地改快取。cancelQueries 要等它完成再寫：取消會把 query 還原成
      「這次 fetch 開始前」的狀態，沒等就先寫的話會被還原蓋掉。首載還沒回來時在途的那次
-     可能沒有剛上傳的檔，取消後整份重抓 */
-  const patchAttachments = async (templateId, mapper) => {
+     可能沒有剛上傳的檔，取消後整份重抓。清單的 attachment_count 也要跟著增減，
+     否則關掉編輯視窗後「使用手冊」選單要等下一輪輪詢才更新。 */
+  const patchAttachments = async (templateId, mapper, delta) => {
     const queryKey = templateKeys.attachments(templateId);
-    await queryClient.cancelQueries({ queryKey });
+    await Promise.all([
+      queryClient.cancelQueries({ queryKey }),
+      queryClient.cancelQueries({ queryKey: templateKeys.list }),
+    ]);
     if (queryClient.getQueryData(queryKey) === undefined) {
       await queryClient.invalidateQueries({ queryKey });
-      return;
+    } else {
+      queryClient.setQueryData(queryKey, (prev) => (Array.isArray(prev) ? mapper(prev) : prev));
     }
-    queryClient.setQueryData(queryKey, (prev) => (Array.isArray(prev) ? mapper(prev) : prev));
+    if (Array.isArray(queryClient.getQueryData(templateKeys.list))) {
+      queryClient.setQueryData(templateKeys.list, (prev) => (
+        Array.isArray(prev)
+          ? prev.map((t) => (
+            t.id === templateId
+              ? { ...t, attachment_count: Math.max(0, (t.attachment_count ?? 0) + delta) }
+              : t
+          ))
+          : prev
+      ));
+    } else {
+      await queryClient.invalidateQueries({ queryKey: templateKeys.list });
+    }
   };
 
   return {
-    update(updated) {
-      queryClient.setQueryData(templateKeys.list, (prev) => (
-        Array.isArray(prev) ? prev.map((t) => (t.id === updated.id ? updated : t)) : prev
-      ));
-    },
     /** 範本操作（更新循環、重試、刪除、建立／編輯存檔）後：清單、目錄與附件都重抓 */
     invalidate() {
       return queryClient.invalidateQueries({ queryKey: templateKeys.all });
     },
-    invalidateAttachments(templateId) {
-      return queryClient.invalidateQueries({ queryKey: templateKeys.attachments(templateId) });
-    },
     addAttachment(templateId, created) {
-      return patchAttachments(templateId, (list) => [...list, created]);
+      return patchAttachments(templateId, (list) => [...list, created], 1);
     },
     removeAttachment(templateId, attachmentId) {
-      return patchAttachments(templateId, (list) => list.filter((a) => a.id !== attachmentId));
+      return patchAttachments(templateId, (list) => list.filter((a) => a.id !== attachmentId), -1);
     },
   };
 }

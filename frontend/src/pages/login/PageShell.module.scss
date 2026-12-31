@@ -366,7 +366,10 @@ $night-stars: ();
   }
 
   .bubble {
-    max-width: 160px;
+    /* 泡泡起點在舞台左緣加 cell*40，舞台又置中：寬度固定 160px 時
+       視窗小於 400px 會超過右緣被 .page 的 overflow: hidden 切掉。
+       上限改依視窗寬度算（右緣最多停在視窗左緣 16px 處），432px 以上仍是 160px */
+    max-width: min(160px, calc(50vw - var(--cell) * 10 - 16px));
     font-size: $font-size-12;
   }
 }

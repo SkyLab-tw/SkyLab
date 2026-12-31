@@ -81,6 +81,20 @@ function initialLanguage() {
 // 非預設語言的語系檔：vite 會把每個 JSON 拆成獨立 chunk，用到才下載
 const lazyLocales = import.meta.glob(["../locales/en/*.json", "../locales/ja/*.json"]);
 
+/**
+ * 載入一個非預設語言的命名空間，結果以 backend 的 callback 回報。
+ * 失敗時必須連同真值（空物件）一起回報錯誤：i18next 的 Connector 只有在
+ * 錯誤與資料同時存在時才會重試，全部重試失敗後把狀態記成 0，下次切換
+ * 語言還會再載入；若只回報錯誤（資料為 null），狀態會被記成 -1，之後
+ * changeLanguage 直接略過，同一分頁裡再選同一語言也不會重試。
+ */
+export function loadLazyLocale(load, callback) {
+  load().then(
+    (mod) => callback(null, mod.default ?? mod),
+    (error) => callback(error, {}),
+  );
+}
+
 const lazyLocaleBackend = {
   type: "backend",
   init() {},
@@ -91,10 +105,7 @@ const lazyLocaleBackend = {
       callback(null, {});
       return;
     }
-    load().then(
-      (mod) => callback(null, mod.default ?? mod),
-      (error) => callback(error, null),
-    );
+    loadLazyLocale(load, callback);
   },
 };
 

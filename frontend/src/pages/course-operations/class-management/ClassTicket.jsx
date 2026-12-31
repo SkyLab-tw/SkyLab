@@ -19,7 +19,9 @@ const BARS = 24;
  */
 export default function ClassTicket({ id, status, statusLabel, term, title, hint, fields, progress, onOpen, selectable = false, selected = false }) {
   const ratio = progress.total > 0 ? Math.min(progress.done / progress.total, 1) : 0;
-  const bars = ticketBarcode(id, BARS, Math.round(ratio * BARS));
+  /* 傳未取整的比例進去，讓 ticketBarcode 用實際完成數判斷至少亮一條、沒做完不全滿；
+     先取整會把 99/100 變成 24/24、1/100 變成 0/24，兩個保護都失效 */
+  const bars = ticketBarcode(id, BARS, ratio * BARS);
 
   return (
     <button

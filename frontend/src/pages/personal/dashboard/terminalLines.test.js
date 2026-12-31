@@ -1,5 +1,11 @@
-import { expect, it } from "vitest";
+import { afterEach, expect, it } from "vitest";
 import { TERMINAL_ROWS, buildTerminal, daysUntil, formatRelative, formatUptime } from "./terminalLines";
+
+const ORIGINAL_TZ = process.env.TZ;
+afterEach(() => {
+  if (ORIGINAL_TZ === undefined) delete process.env.TZ;
+  else process.env.TZ = ORIGINAL_TZ;
+});
 
 const GB = 1024 ** 3;
 const HOUR = 3_600_000;
@@ -12,6 +18,7 @@ const dateOnly = (daysFromToday) => {
 };
 const keysOf = ({ rows }) => rows.map((row) => row.key ?? row.kind);
 const build = (machine, view = machine.status) => buildTerminal(machine, { view, now, lang: "zh-TW", t });
+const buildAt = (machine, nowMs, view = machine.status) => buildTerminal(machine, { view, now: nowMs, lang: "zh-TW", t });
 
 const running = {
   vmid: 104, name: "ml-lab-03", type: "qemu", status: "running",
@@ -56,10 +63,49 @@ it("skips far-off expiry dates and auto-stops that already passed", () => {
 });
 
 it("keeps a stopped machine to what still matters and marks it powered off", () => {
-  const terminal = build({ ...running, status: "stopped", expiry_date: dateOnly(0) });
+  process.env.TZ = "Asia/Taipei";
+  /* 台北 12/20 07:00：還沒到 08:00 截止，顯示今天到期並附截止時刻 */
+  const terminal = buildAt({ ...running, status: "stopped", expiry_date: "2026-12-20" }, Date.parse("2026-12-19T23:00:00Z"), "stopped");
   expect(keysOf(terminal)).toEqual(["comment", "expires", "last"]);
-  expect(terminal.rows[1].value).toContain("OverviewTab.expiryToday");
+  expect(terminal.rows[1].value).toContain("OverviewTab.expiryTodayCutoff");
+  expect(terminal.rows[1].value).toContain("08:00 截止");
   expect(terminal.footer).toMatchObject({ text: "○ powered off", tone: "dim" });
+});
+
+it("shows expired on expiry day after the 08:00 cutoff, not today", () => {
+  process.env.TZ = "Asia/Taipei";
+  /* 台北 12/20 10:00：已過 08:00 截止 */
+  const terminal = buildAt({ ...running, status: "stopped", expiry_date: "2026-12-20" }, Date.parse("2026-12-20T02:00:00Z"), "stopped");
+  expect(keysOf(terminal)).toEqual(["comment", "expired", "last"]);
+  expect(terminal.rows[1].value).toContain("OverviewTab.expiryExpiredNow");
+  expect(terminal.rows[1].value).not.toContain("expiryToday");
+});
+
+it("uses a window end's own time as the cutoff instead of 00:00 UTC", () => {
+  process.env.TZ = "Asia/Taipei";
+  const machine = { ...running, window_end_at: "2026-12-20T10:00:00Z" }; // 台北 12/20 18:00
+  /* 台北 12/20 10:00：還沒到時段迄，顯示 18:00 截止而不是 08:00 */
+  const before = buildAt(machine, Date.parse("2026-12-20T02:00:00Z"));
+  const beforeRow = before.rows.find((row) => row.key === "expires");
+  expect(beforeRow.value).toContain("ExpiryDate.cutoff");
+  expect(beforeRow.value).toContain("18:00");
+  expect(beforeRow.value).not.toContain("08:00");
+
+  /* 台北 12/20 19:00：時段已結束 */
+  const after = buildAt(machine, Date.parse("2026-12-20T11:00:00Z"));
+  expect(after.rows.find((row) => row.key === "expired")).toBeDefined();
+});
+
+it.each([
+  ["scheduled", "○ scheduled", "dim"],
+  ["paused", "○ paused", "dim"],
+  ["deleting", "○ deleting", "danger"],
+])("prints its own status row and footer for %s instead of status unknown", (status, footerText, tone) => {
+  const terminal = build({ vmid: 107, name: "lab", type: "qemu", status, usedAt: now - HOUR });
+  expect(terminal.rows[1]).toMatchObject({ key: "status", value: status, tone });
+  expect(terminal.rows[1].value).not.toBe("unknown");
+  expect(terminal.footer).toMatchObject({ text: footerText, tone: "dim" });
+  expect(JSON.stringify(terminal)).not.toContain('"unknown"');
 });
 
 it("tells how long ago an expired machine ran out", () => {
@@ -89,12 +135,54 @@ it("formats relative times in the interface language", () => {
   expect(formatRelative(now - 26 * HOUR, now, "en")).toBe("yesterday");
 });
 
+it("counts days by calendar day for relative dates, not by elapsed hours", () => {
+  /* now 是 9/26 12:00（本地）；46 小時前是 9/24 10:00，跨兩個日曆日，是前天不是昨天 */
+  expect(formatRelative(now - 46 * HOUR, now, "zh-TW")).toBe("前天");
+  expect(formatRelative(now - 46 * HOUR, now, "en")).toBe("2 days ago");
+  /* 25 小時前是 9/25 11:00，只差一個日曆日，還是昨天 */
+  expect(formatRelative(now - 25 * HOUR, now, "en")).toBe("yesterday");
+});
+
 it("formats uptime and date-only expiry in local time", () => {
   expect(formatUptime(20)).toBe("<1 min");
   expect(formatUptime(45 * 60)).toBe("45 min");
   expect(formatUptime((3 * 24 + 4) * 3600)).toBe("3 d 4 h");
   expect(formatUptime(null)).toBeNull();
   expect(daysUntil(dateOnly(2), now)).toBe(2);
+});
+
+it("warns about a window-only machine expiring soon, using the earlier of the two dates", () => {
+  const inDays = (days) => {
+    const date = new Date(now);
+    date.setDate(date.getDate() + days);
+    return date.toISOString();
+  };
+
+  /* 沒有 expiry_date，只有 window_end_at 是明天 */
+  const windowOnly = build({ ...running, window_end_at: inDays(1) });
+  const windowExpiry = windowOnly.rows.find((row) => row.key === "expires");
+  expect(windowExpiry).toBeDefined();
+  expect(windowExpiry.value).toContain('OverviewTab.expiryDaysLeft:{"count":1}');
+
+  /* 兩者都有時取較早者：時段迄比到期日早 */
+  const windowEarlier = build({ ...running, expiry_date: dateOnly(5), window_end_at: inDays(2) });
+  expect(windowEarlier.rows.find((row) => row.key === "expires").value).toContain('OverviewTab.expiryDaysLeft:{"count":2}');
+
+  /* 到期日比時段迄早 */
+  const expiryEarlier = build({ ...running, expiry_date: dateOnly(2), window_end_at: inDays(5) });
+  expect(expiryEarlier.rows.find((row) => row.key === "expires").value).toContain('OverviewTab.expiryDaysLeft:{"count":2}');
+
+  /* 時段迄還在七天外時不佔一行 */
+  expect(keysOf(build({ ...running, window_end_at: inDays(30) }))).not.toContain("expires");
+});
+
+it("does not repeat the window end as an expiry row on a stopped machine", () => {
+  const stopped = { vmid: 484, type: "lxc", status: "stopped" };
+  /* window_end_at 與 expiry_date 都是昨天，不抑制時會在 window 後多印一行 expired */
+  const terminal = build({ ...stopped, expiry_date: dateOnly(-1), start_blocked_reason: "window_ended", window_end_at: new Date(now - 24 * HOUR).toISOString() });
+  expect(keysOf(terminal)).toEqual(["comment", "window"]);
+  expect(keysOf(terminal)).not.toContain("expired");
+  expect(keysOf(terminal)).not.toContain("expires");
 });
 
 it("prints the approved time window when it blocks starting a stopped machine", () => {

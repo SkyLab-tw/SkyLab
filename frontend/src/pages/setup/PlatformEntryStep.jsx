@@ -8,7 +8,7 @@
  * 目前的設定走 TanStack Query（queries/setup.js）。
  */
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import MIcon from "../../components/MIcon";
 import { LoadingSpinner } from "../../components/LoadingState/LoadingState";
@@ -34,6 +34,12 @@ import { Notice } from "./wizardParts";
 import styles from "./SetupPage.module.scss";
 
 const IPV4_PATTERN = /^(\d{1,3}\.){3}\d{1,3}$/;
+
+/* 平台入口最後一次成功套用到的 Gateway 主機（這次頁面生命週期內）。
+ * 後端回傳的設定沒有記錄套用時的 Gateway 主機，所以只有在精靈裡記住
+ * 才能判斷 Gateway 主機換過之後，設定還沒套用到目前這台：未定義代表
+ * 還沒看過已啟用的設定，第一次看到就以目前的主機當基準。 */
+let appliedGatewayHost;
 
 /** 還沒填過上游時的預設值：管理員現在就是直接連著部署機在跑精靈，
  *  網址列是 IP 的話，那個位址多半就是 Gateway 要轉送的目標 */
@@ -62,9 +68,26 @@ export default function PlatformEntryStep({ gatewayReady, onSaved, onSkip, onBac
   const [testResult, setTestResult] = useState(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  /* 憑證已設定時，點了「改用其他憑證」才顯示路徑欄位並在送出時帶上新路徑 */
+  const [editingCertificate, setEditingCertificate] = useState(false);
+  /* 卸載後不再寫入 state 或前進步驟：存檔期間點步驟列離開時，
+   * 請求仍會跑完，但不能把人拉回完成步驟，錯誤也要能用 toast 看到 */
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const entryQuery = useSetupPlatformEntryQuery({ enabled: gatewayReady });
   const config = entryQuery.data ?? null;
+  /* 第一次看到已啟用的設定時，記下當時的主機當作套用的基準 */
+  useEffect(() => {
+    if (config?.enabled && appliedGatewayHost === undefined && config.gateway_host) {
+      appliedGatewayHost = config.gateway_host;
+    }
+  }, [config]);
   const { loading, error: loadError } = useQueryView(entryQuery);
   const loadErrorText = loadError ? (loadError.message ?? t("SetupPage.platformLoadFailed")) : "";
   // 精靈裡存檔就是要啟用，不提供「存成草稿」
@@ -82,11 +105,14 @@ export default function PlatformEntryStep({ gatewayReady, onSaved, onSkip, onBac
     setError("");
     setTesting(true);
     try {
-      setTestResult(await SetupService.testPlatformEntryUpstream(target));
+      const result = await SetupService.testPlatformEntryUpstream(target);
+      if (mountedRef.current) setTestResult(result);
     } catch (err) {
-      setTestResult({ reachable: false, detail: err?.message ?? ts("GatewayPage.platformTestFailed") });
+      if (mountedRef.current) {
+        setTestResult({ reachable: false, detail: err?.message ?? ts("GatewayPage.platformTestFailed") });
+      }
     } finally {
-      setTesting(false);
+      if (mountedRef.current) setTesting(false);
     }
   }
 
@@ -98,7 +124,7 @@ export default function PlatformEntryStep({ gatewayReady, onSaved, onSkip, onBac
       setError(ts(`GatewayPage.${formError}`));
       return;
     }
-    const needsCert = form.enable_https && !config.certificate_configured;
+    const needsCert = form.enable_https && (!config.certificate_configured || editingCertificate);
     if (needsCert) {
       const certPayload = toCertificatePayload(cert);
       if (!certPayload.ssl_certificate_path || !certPayload.ssl_certificate_key_path) {
@@ -115,15 +141,25 @@ export default function PlatformEntryStep({ gatewayReady, onSaved, onSkip, onBac
     try {
       const payload = { ...toPlatformPayload(form), ...(needsCert ? toCertificatePayload(cert) : {}) };
       const result = await SetupService.savePlatformEntry(payload);
-      // 表單留著剛送出的內容（不改回伺服器整理過的值），只換掉比對用的設定
-      setFormDraft(form);
+      /* 套用的 Gateway 主機以回傳值為準（沒有就用送出時的目前主機） */
+      appliedGatewayHost = result?.gateway_host || config.gateway_host;
+      /* 快取與提示不受卸載影響：使用者中途換步驟，回來時仍看得到最新設定 */
       setupCache.setPlatformEntry(result);
       toast.success(t("SetupPage.platformSaved"));
-      onSaved(result);
+      if (mountedRef.current) {
+        // 表單留著剛送出的內容（不改回伺服器整理過的值），只換掉比對用的設定
+        setFormDraft(form);
+        setEditingCertificate(false);
+        setCert({ ssl_certificate_path: "", ssl_certificate_key_path: "" });
+        onSaved(result);
+      }
     } catch (err) {
-      setError(err?.message ?? t("SetupPage.platformSaveFailed"));
+      const message = err?.message ?? t("SetupPage.platformSaveFailed");
+      /* toast 讓離開這一步之後也看得到錯誤；還在這一步時內聯錯誤也留著 */
+      toast.error(message);
+      if (mountedRef.current) setError(message);
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }
 
@@ -152,7 +188,7 @@ export default function PlatformEntryStep({ gatewayReady, onSaved, onSkip, onBac
       <section className={styles.section}>
         <h2 className={styles.sectionTitle}>{t("SetupPage.platformTitle")}</h2>
         {loading
-          ? <div className={styles.center}><LoadingSpinner size={32} /></div>
+          ? <div className={styles.center} role="status" aria-label={ts("GatewayPage.platformLoading")}><LoadingSpinner size={32} /></div>
           : <p className={styles.error}>{loadErrorText}</p>}
         <div className={styles.actions}>
           <button type="button" className={styles.btnSecondary} onClick={onBack}>
@@ -168,9 +204,19 @@ export default function PlatformEntryStep({ gatewayReady, onSaved, onSkip, onBac
   }
 
   const busy = saving || testing;
-  const needsCert = form.enable_https && !config.certificate_configured;
-  // 已經啟用而且表單沒動過：這一步等於做完了，主要按鈕改成「下一步」
-  const alreadyApplied = config.enabled && !isPlatformFormDirty(form, config);
+  /* Gateway 主機在這次精靈裡換過：舊主機上的套用不算，目前這台還沒收到設定 */
+  const gatewayChanged = Boolean(
+    config.enabled
+    && appliedGatewayHost !== undefined
+    && config.gateway_host
+    && appliedGatewayHost !== config.gateway_host,
+  );
+  const needsCert = form.enable_https && (!config.certificate_configured || editingCertificate);
+  // 已經啟用、表單沒動過、沒在換憑證、且套用在目前這台 Gateway 上：這一步等於做完了，主要按鈕改成「下一步」
+  const alreadyApplied = config.enabled
+    && !isPlatformFormDirty(form, config)
+    && !editingCertificate
+    && !gatewayChanged;
 
   return (
     <form className={styles.section} onSubmit={handleSubmit}>
@@ -180,6 +226,12 @@ export default function PlatformEntryStep({ gatewayReady, onSaved, onSkip, onBac
       {alreadyApplied && (
         <Notice icon="check_circle" tone="success">
           {t("SetupPage.platformDoneNotice")} <code className={styles.code}>{config.domain}</code>
+        </Notice>
+      )}
+
+      {gatewayChanged && !alreadyApplied && (
+        <Notice icon="warning">
+          {t("SetupPage.platformGatewayChangedNotice", { host: config.gateway_host })}
         </Notice>
       )}
 
@@ -228,6 +280,22 @@ export default function PlatformEntryStep({ gatewayReady, onSaved, onSkip, onBac
         />
         <span>{ts("GatewayPage.platformHttps")}</span>
       </label>
+
+      {/* 憑證已設定時仍可更換：例如路徑已存進去、但平台入口因涵蓋範圍失敗，
+          重抓後 certificate_configured 會變 true，欄位不能就此消失 */}
+      {form.enable_https && config.certificate_configured && !editingCertificate && (
+        <div className={styles.testRow}>
+          <button
+            type="button"
+            className={styles.btnSecondary}
+            onClick={() => setEditingCertificate(true)}
+            disabled={busy}
+          >
+            <MIcon name="edit" size={18} />
+            {t("SetupPage.platformChangeCertificate")}
+          </button>
+        </div>
+      )}
 
       {needsCert && (
         <div className={styles.formGrid}>

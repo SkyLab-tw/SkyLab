@@ -36,6 +36,25 @@ describe("ensureMachineRunning", () => {
     expect(onStarting).toHaveBeenCalledTimes(1);
   });
 
+  it("開機請求逾時（後端仍在等 PVE 任務）時繼續輪詢，等到 running 才回傳", async () => {
+    resources.start.mockRejectedValueOnce({ status: 408, timeout: true });
+    resources.get
+      .mockResolvedValueOnce(machine("stopped"))
+      .mockResolvedValueOnce(machine("starting"))
+      .mockResolvedValueOnce(machine("running"));
+    const pending = ensureMachineRunning(101);
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toEqual(machine("running"));
+    expect(resources.start).toHaveBeenCalledTimes(1);
+  });
+
+  it("開機請求非逾時錯誤照樣往外拋，不進入輪詢", async () => {
+    resources.start.mockRejectedValueOnce({ status: 500, message: "開機失敗" });
+    resources.get.mockResolvedValueOnce(machine("stopped"));
+    await expect(ensureMachineRunning(101)).rejects.toMatchObject({ status: 500 });
+    expect(resources.get).toHaveBeenCalledTimes(1);
+  });
+
   it("已在開機中不重送開機，只等它開完", async () => {
     resources.get
       .mockResolvedValueOnce(machine("starting"))

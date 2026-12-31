@@ -98,7 +98,43 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+function overviewWith(totalCalls) {
+  return {
+    summary: { total_calls: totalCalls, total_tokens: 0, error_rate: 0, failed_calls: 0 },
+    series: [],
+    model_breakdown: [],
+  };
+}
+
 describe("AiMonitoringPage：總覽一直載不到", () => {
+  test("換區間後新區間持續失敗：重試期間不閃回舊區間數字，只提示一次", async () => {
+    mocks.overview
+      .mockResolvedValueOnce(overviewWith(7777))
+      .mockRejectedValue(new Error("90d unavailable"));
+
+    await act(async () => { root.render(withQueryClient(<AiMonitoringPage />)); });
+    await advance(10);
+    await advance(10);
+    expect(host.textContent).toContain("7,777");
+    expect(mocks.toast.error).not.toHaveBeenCalled();
+
+    const ninety = host.querySelector('[data-group="AiMonitoringPage.rangeLabel"] [data-value="90d"]');
+    await act(async () => { ninety.click(); });
+    await advance(10);
+    await advance(10);
+    /* 新區間首載失敗：提示一次，舊區間的數字不該留在畫面上 */
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+    expect(host.textContent).not.toContain("7,777");
+
+    /* 背景輪詢重試兩次：重試期間不能閃回 7d 的數字，也不能再跳一次提示 */
+    for (let i = 0; i < 2; i += 1) {
+      await advance(30_005);
+      await advance(10);
+      expect(host.textContent).not.toContain("7,777");
+    }
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+  });
+
   test("同一個區間的總覽持續失敗，只在首載提示一次，不會每 30 秒重跳", async () => {
     mocks.overview.mockRejectedValue(new Error("overview unavailable"));
 

@@ -13,6 +13,8 @@ export default function useOutsideClick(ref, triggerRef, onClose, { escape = fal
     };
     const handleKeyDown = (e) => {
       if (e.key !== "Escape") return;
+      /* 組字中的 Esc 是取消選字，不是關選單 */
+      if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       onClose();
     };

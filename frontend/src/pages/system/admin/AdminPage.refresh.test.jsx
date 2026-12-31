@@ -159,7 +159,7 @@ describe("AdminPage user list refresh", () => {
     expect(mocks.toast.error).toHaveBeenCalledWith("list failed");
   });
 
-  test("background refresh failures keep the list and stay silent", async () => {
+  test("background refresh failures keep the list but warn it may be incomplete", async () => {
     mocks.listAll
       .mockResolvedValueOnce([user("a")])
       .mockRejectedValueOnce(new Error("503"));
@@ -170,7 +170,7 @@ describe("AdminPage user list refresh", () => {
     await flush();
 
     expect(host.textContent).toContain("user-a");
-    expect(mocks.toast.error).not.toHaveBeenCalled();
+    expect(mocks.toast.error).toHaveBeenCalledWith("503");
   });
 
   test("a failed first load is reported once even if background retries keep failing", async () => {
@@ -217,5 +217,109 @@ describe("AdminPage pending registrations", () => {
     await flush();
 
     expect(mocks.toast.error).toHaveBeenCalledWith("pending failed");
+  });
+
+  test("已拒絕的帳號在使用者清單可重新核准", async () => {
+    const rejectedUser = { ...user("r"), is_active: false, registration_status: "rejected" };
+    mocks.listAll.mockResolvedValue([rejectedUser]);
+    mocks.listPendingRegistrations.mockResolvedValue({ data: [] });
+    mocks.reviewRegistration.mockResolvedValue({ ...rejectedUser, is_active: true, registration_status: "approved" });
+
+    await renderPage();
+    await flush();
+    const restoreBtn = [...host.querySelectorAll("button")].find((b) => b.getAttribute("title") === "AdminPage.restoreRejectedTitle");
+    expect(restoreBtn).toBeTruthy();
+    await act(async () => { restoreBtn.click(); });
+    await flush();
+
+    expect(mocks.reviewRegistration).toHaveBeenCalledWith("r", true);
+  });
+
+  test("待審核清單載入失敗時標題不寫 (0)、展開顯示錯誤而非「沒有待審核」", async () => {
+    mocks.listAll.mockResolvedValue([]);
+    mocks.listPendingRegistrations.mockRejectedValue(new Error("pending failed"));
+
+    await renderPage();
+    await flush();
+
+    expect(host.textContent).toContain("AdminPage.pendingRegistrationsTitle");
+    expect(host.textContent).not.toContain("AdminPage.pendingRegistrationsTitle (0)");
+    expect(host.textContent).toContain("Error.title");
+    expect(host.textContent).toContain("Error.retry");
+    expect(host.textContent).not.toContain("AdminPage.noPendingRegistrations");
+  });
+
+  test("待審核清單還在載入時標題不寫人數", async () => {
+    const pendingLoad = deferred();
+    mocks.listAll.mockResolvedValue([]);
+    mocks.listPendingRegistrations.mockReturnValueOnce(pendingLoad.promise);
+
+    await renderPage();
+    await flush();
+
+    expect(host.textContent).not.toContain("AdminPage.pendingRegistrationsTitle (0)");
+    expect(host.textContent).not.toContain("AdminPage.noPendingRegistrations");
+
+    await act(async () => { pendingLoad.resolve({ data: [] }); });
+    await flush();
+    expect(host.textContent).toContain("AdminPage.pendingRegistrationsTitle (0)");
+  });
+
+  test("拒絕前先確認：取消就不送出，確認才呼叫 reviewRegistration", async () => {
+    const pendingUser = { ...user("p"), is_active: false };
+    mocks.listAll.mockResolvedValue([pendingUser]);
+    mocks.listPendingRegistrations.mockResolvedValue({ data: [pendingUser] });
+    mocks.reviewRegistration.mockResolvedValue({ ...pendingUser, is_active: false });
+
+    await renderPage();
+    await flush();
+    const rejectBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "AdminPage.rejectRegistration");
+
+    mocks.confirm.mockResolvedValueOnce(false);
+    await act(async () => { rejectBtn.click(); });
+    await flush();
+    expect(mocks.reviewRegistration).not.toHaveBeenCalled();
+    const [{ title, message, danger }] = mocks.confirm.mock.calls[0];
+    expect(danger).toBe(true);
+    expect(title).toBe("AdminPage.rejectRegistrationTitle");
+    expect(message).toBe("AdminPage.rejectRegistrationConfirm");
+
+    mocks.confirm.mockResolvedValueOnce(true);
+    await act(async () => { rejectBtn.click(); });
+    await flush();
+    expect(mocks.reviewRegistration).toHaveBeenCalledWith("p", false);
+  });
+});
+
+describe("AdminPage user list first-load failure", () => {
+  test("首次載入失敗顯示錯誤與重試、統計寫 -，不顯示「尚無使用者」", async () => {
+    mocks.listAll.mockRejectedValue(new Error("list failed"));
+
+    await renderPage();
+    await flush();
+
+    expect(host.textContent).not.toContain("AdminPage.emptyNone");
+    expect(host.textContent).toContain("Error.title");
+    expect(host.textContent).toContain("Error.retry");
+    expect(host.querySelector('[data-guide="admin-summary"]').textContent).toContain("-");
+    expect(host.querySelector('[data-guide="admin-summary"]').textContent).not.toContain("0");
+  });
+
+  test("按重試後載入成功，錯誤畫面換成清單", async () => {
+    mocks.listAll
+      .mockRejectedValueOnce(new Error("list failed"))
+      .mockResolvedValueOnce([user("a")]);
+
+    await renderPage();
+    await flush();
+    expect(host.textContent).toContain("Error.retry");
+
+    const retryBtn = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("Error.retry"));
+    await act(async () => { retryBtn.click(); });
+    await flush();
+
+    expect(mocks.listAll).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain("user-a");
+    expect(host.textContent).not.toContain("Error.retry");
   });
 });

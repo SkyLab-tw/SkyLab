@@ -29,11 +29,11 @@ const tt = (key, options) => {
 const TUE_PM = { key: "a", id: "a", weekday: 1, startTime: "13:10", endTime: "16:00" };
 const THU_AM = { key: "b", id: "b", weekday: 3, startTime: "09:10", endTime: "12:00" };
 
-/** 2026-09-07 是週一；兩週 */
+/** 2027-09-06 是週一；兩週（夾具放在未來，免得被「已經結束」的即時檢查擋下） */
 function form(overrides = {}) {
   return {
     name: "Linux 實務", term: "115-1", location: "",
-    startDate: "2026-09-07", endDate: "2026-09-20",
+    startDate: "2027-09-06", endDate: "2027-09-19",
     slots: [TUE_PM], bootLeadMinutes: 10, shutdownGraceMinutes: 30,
     ...overrides,
   };
@@ -155,8 +155,10 @@ test.each([
   ["a slot ends before it starts", { slots: [{ ...TUE_PM, endTime: "12:00" }] }, "ScheduleSlotsField.problemEndNotAfterStart"],
   ["two slots on the same day overlap", { slots: [TUE_PM, { ...TUE_PM, key: "c", id: "c", startTime: "15:00", endTime: "17:00" }] }, "ScheduleSlotsField.problemOverlap"],
   ["a time is left empty", { slots: [{ ...TUE_PM, startTime: "" }] }, "ScheduleSlotsField.problemTimeMissing"],
-  ["no class day falls in the range", { startDate: "2026-09-09", endDate: "2026-09-14" }, "ScheduleSlotsField.problemNoSessions"],
-  ["the end date is before the start date", { startDate: "2026-09-20", endDate: "2026-09-07" }, "ScheduleSlotsField.problemDateOrder"],
+  ["no class day falls in the range", { startDate: "2027-09-08", endDate: "2027-09-13" }, "ScheduleSlotsField.problemNoSessions"],
+  ["the period runs for more than 104 weeks", { endDate: "2036-09-07" }, "ScheduleSlotsField.problemTooLong"],
+  ["the last class has already ended", { startDate: "2020-09-07", endDate: "2020-09-20" }, "ScheduleSlotsField.problemAlreadyEnded"],
+  ["the end date is before the start date", { startDate: "2027-09-20", endDate: "2027-09-06" }, "ScheduleSlotsField.problemDateOrder"],
 ])("says what is wrong when %s", (_, overrides, key) => {
   const view = mount(form(overrides));
 

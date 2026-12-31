@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Outlet, useLocation } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import MIcon from "../components/MIcon";
@@ -26,6 +26,8 @@ export default function DashboardLayout() {
   const { t } = useTranslation("common");
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const menuButtonRef = useRef(null);
+  const wasMobileOpenRef = useRef(false);
   /* 手機側欄抽屜開啟時鎖住底下頁面捲動 */
   useBodyScrollLock(mobileOpen);
   const [compactFooter, setCompactFooter] = useState(false);
@@ -66,15 +68,31 @@ export default function DashboardLayout() {
       const width = window.innerWidth;
       if (width === lastWidth) return;
       lastWidth = width;
+      /* 寬度一變就關抽屜：拉寬到桌機寬度時側欄變回並排、遮罩消失，
+         抽屜狀態不清掉，捲動鎖會一直卡著 */
+      setMobileOpen(false);
       if (width < COLLAPSE_MIN_WIDTH) {
         setCollapsed(false);
-        setMobileOpen(false);
       }
     }
     window.addEventListener("resize", handleResize);
     handleResize();
     return () => window.removeEventListener("resize", handleResize);
   }, []);
+
+  /* 抽屜關閉時把焦點還給選單鈕：焦點還在側欄裡（或已掉到文件開頭）時才還，
+     免得搶走回報對話框等剛開起來的元件的焦點；桌機寬度選單鈕已隱藏，不還 */
+  useEffect(() => {
+    const wasOpen = wasMobileOpenRef.current;
+    wasMobileOpenRef.current = mobileOpen;
+    if (!wasOpen || mobileOpen) return;
+    if (window.innerWidth >= COLLAPSE_MIN_WIDTH) return;
+    const active = document.activeElement;
+    const sidebar = document.querySelector("aside");
+    if (active === document.body || (sidebar && sidebar.contains(active))) {
+      menuButtonRef.current?.focus();
+    }
+  }, [mobileOpen]);
 
   return (
     <LayoutContext.Provider value={layoutValue}>
@@ -102,9 +120,11 @@ export default function DashboardLayout() {
             <div className={styles.pageColumn}>
               <div className={styles.mobileTopBar}>
                 <button
+                  ref={menuButtonRef}
                   className={styles.mobileMenuBtn}
                   onClick={() => setMobileOpen(true)}
                   aria-label={t("DashboardLayout.openMenuAriaLabel")}
+                  aria-expanded={mobileOpen}
                   type="button"
                 >
                   <MIcon name="segment" size={22} />

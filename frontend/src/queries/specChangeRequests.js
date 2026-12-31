@@ -23,8 +23,8 @@ export function useAllSpecChangeRequestsQuery(params, { enabled = true, refetchI
   });
 }
 
-async function fetchMySpecChangeRequests() {
-  const res = await SpecChangeRequestsService.listMy();
+async function fetchMySpecChangeRequests({ signal }) {
+  const res = await SpecChangeRequestsService.listMy({ signal });
   return res?.data ?? [];
 }
 

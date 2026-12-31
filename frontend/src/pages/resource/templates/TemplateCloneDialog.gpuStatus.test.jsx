@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import TemplateCloneDialog from "./TemplateCloneDialog";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { gpuKeys } from "../../../queries/gpu";
 
 const mocks = vi.hoisted(() => ({
   clone: vi.fn(),
@@ -31,6 +32,7 @@ const TEMPLATE = Object.freeze({
 
 let host;
 let root;
+let client;
 
 async function flush() {
   await act(async () => {
@@ -41,11 +43,28 @@ async function flush() {
 
 async function open(gpu) {
   mocks.listOptions.mockResolvedValue([gpu]);
+  client = createTestQueryClient();
   await act(async () => {
     root.render(withQueryClient(
       <TemplateCloneDialog template={TEMPLATE} onClose={vi.fn()} />,
-      createTestQueryClient(),
+      client,
     ));
+  });
+  await flush();
+}
+
+async function selectGpu(mappingId) {
+  await act(async () => {
+    gpuSelect().value = mappingId;
+    gpuSelect().dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await flush();
+}
+
+async function refetchGpu(gpu) {
+  mocks.listOptions.mockResolvedValue([gpu]);
+  await act(async () => {
+    await client.refetchQueries({ queryKey: gpuKeys.options({ node: TEMPLATE.node }) });
   });
   await flush();
 }
@@ -53,6 +72,15 @@ async function open(gpu) {
 const gpuSelect = () => document.querySelector("#clone-gpu");
 const submitButton = () => [...document.querySelectorAll("button")]
   .find((button) => button.textContent.includes("TemplateCloneDialog.submit"));
+
+const usableGpu = (mappingId) => ({
+  mapping_id: mappingId,
+  description: "H200",
+  available_count: 1,
+  device_count: 1,
+  has_mdev: true,
+  profiles: [{ mdev_type: "nvidia-4", name: "H200-4C", vram_mb: 4096, creatable: true }],
+});
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -69,7 +97,13 @@ afterEach(async () => {
 });
 
 test("empty mdev catalog disables clone and never sends raw mapping", async () => {
-  await open({
+  await open(usableGpu("gpu-empty"));
+
+  await selectGpu("gpu-empty");
+  expect(gpuSelect().querySelector('option[value="gpu-empty"]').disabled).toBe(false);
+  expect(submitButton().disabled).toBe(false);
+
+  await refetchGpu({
     mapping_id: "gpu-empty",
     description: "H200",
     available_count: 1,
@@ -86,7 +120,13 @@ test("empty mdev catalog disables clone and never sends raw mapping", async () =
 });
 
 test("unknown mdev status with a non-empty catalog also disables clone", async () => {
-  await open({
+  await open(usableGpu("gpu-unknown"));
+
+  await selectGpu("gpu-unknown");
+  expect(gpuSelect().querySelector('option[value="gpu-unknown"]').disabled).toBe(false);
+  expect(submitButton().disabled).toBe(false);
+
+  await refetchGpu({
     mapping_id: "gpu-unknown",
     description: "H200",
     available_count: 1,

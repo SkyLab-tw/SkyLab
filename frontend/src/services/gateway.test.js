@@ -29,6 +29,64 @@ beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
 });
 
+/** 讓 fetch 在 delayMs 後才回應；被逾時中止時照 abort 拒絕。 */
+function mockDelayedResponse(delayMs) {
+  fetchMock.mockImplementation((_url, init) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(jsonRes(200, {})), delayMs);
+    init.signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(new DOMException("aborted", "AbortError"));
+    });
+  }));
+}
+
+async function expectResolvesAfterDelay(call, delayMs) {
+  vi.useFakeTimers();
+  try {
+    mockDelayedResponse(delayMs);
+    const pending = call();
+    pending.catch(() => {});
+    await vi.advanceTimersByTimeAsync(delayMs);
+    await expect(pending).resolves.toEqual({});
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+describe("GatewayService 經 SSH 的逾時", () => {
+  test("testConnection 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.testConnection(), 20_000);
+  });
+
+  test("getInstallStatus 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.getInstallStatus(), 20_000);
+  });
+
+  test("startInstall 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.startInstall({}), 20_000);
+  });
+
+  test("readServiceConfig 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.readServiceConfig("nginx"), 20_000);
+  });
+
+  test("writeServiceConfig 30 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.writeServiceConfig("nginx", "server {}"), 30_000);
+  });
+
+  test("getServiceStatus 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.getServiceStatus("nginx"), 20_000);
+  });
+
+  test("getWireGuardOverview 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.getWireGuardOverview(), 20_000);
+  });
+
+  test("controlService 30 秒才回也不算逾時（服務停止慢時後端仍在做）", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.controlService("nginx", "restart"), 30_000);
+  });
+});
+
 describe("GatewayService one-click install", () => {
   test("getInstallStatus 以 GET 打 /gateway/install", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes(200, { state: "idle", root_access: true }));

@@ -8,13 +8,17 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
-const { service, toastApi, i18n } = vi.hoisted(() => ({
+const { service, toastApi, i18n, confirmApi } = vi.hoisted(() => ({
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
   service: {
     getCredentials: vi.fn(),
     resetPassword: vi.fn(),
+    regenerateSshKey: vi.fn(),
+    addAuthorizedKey: vi.fn(),
+    removeAuthorizedKey: vi.fn(),
   },
   toastApi: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() },
+  confirmApi: { calls: [], result: false },
 }));
 
 vi.mock("react-i18next", async (original) => ({ ...await original(), useTranslation: () => i18n }));
@@ -23,7 +27,9 @@ vi.mock("../../../../../hooks/useToast", () => ({ useToast: () => toastApi }));
 vi.mock("../../../../../hooks/useDialogPresence", () => ({
   default: (value) => ({ open: Boolean(value), item: value || null, closing: false }),
 }));
-vi.mock("../../../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => async () => false }));
+vi.mock("../../../../../components/ConfirmDialog/ConfirmProvider", () => ({
+  useConfirm: () => async (options) => { confirmApi.calls.push(options); return confirmApi.result; },
+}));
 vi.mock("../../../../../components/Modal/Modal", () => ({
   default: ({ as: Tag = "div", onSubmit, title, children, actions }) => (
     <Tag role="dialog" onSubmit={onSubmit}>
@@ -84,6 +90,8 @@ async function submit() {
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
+  confirmApi.calls = [];
+  confirmApi.result = false;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -157,4 +165,135 @@ test("Windows machines also need the complexity rules before the password can be
 
   expect(service.resetPassword).not.toHaveBeenCalled();
   expect(rulesList().textContent).toContain("PasswordRules.windowsAddOneType");
+});
+
+test("focusing the tab again refetches, so a container started elsewhere stops saying start it first", async () => {
+  await renderCard({ resource_type: "lxc", running: false, requires_running: true });
+  expect(host.textContent).toContain("CredentialsCard.requiresRunning");
+  expect(button("CredentialsCard.resetPassword").disabled).toBe(true);
+
+  /* 別處把容器開機了：這份快取還停在關機 */
+  service.getCredentials.mockResolvedValue({ ...CREDENTIALS, resource_type: "lxc", running: true, requires_running: true });
+  const callsBefore = service.getCredentials.mock.calls.length;
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  await flush();
+  await flush();
+
+  expect(service.getCredentials.mock.calls.length).toBeGreaterThan(callsBefore);
+  expect(host.textContent).not.toContain("CredentialsCard.requiresRunning");
+  expect(button("CredentialsCard.resetPassword").disabled).toBe(false);
+});
+
+test("opening the password dialog refetches first, so the reboot warning follows the current state", async () => {
+  await renderCard({ running: false });
+  service.getCredentials.mockResolvedValue({ ...CREDENTIALS, running: true });
+  await openDialog();
+  await flush();
+
+  expect(dialog().textContent).toContain("CredentialsCard.rebootWarning");
+});
+
+test("a timed-out reset is not reported as a failure: it may still be applying", async () => {
+  service.resetPassword.mockRejectedValue({ timeout: true, status: 408, message: "Request timed out" });
+  await renderCard();
+  await openDialog();
+  const callsBefore = service.getCredentials.mock.calls.length;
+
+  await submit();
+
+  expect(toastApi.warning).toHaveBeenCalledWith("CredentialsCard.resetTimeout");
+  expect(toastApi.error).not.toHaveBeenCalled();
+  expect(dialog()).toBeNull();
+  /* 重抓憑證，看後端做完後的狀態 */
+  expect(service.getCredentials.mock.calls.length).toBeGreaterThan(callsBefore);
+});
+
+test("a timed-out key regeneration warns and refetches credentials instead of reporting failure", async () => {
+  confirmApi.result = true;
+  service.regenerateSshKey.mockRejectedValue({ timeout: true, status: 408, message: "Request timed out" });
+  await renderCard();
+  const callsBefore = service.getCredentials.mock.calls.length;
+
+  await act(async () => { button("CredentialsCard.regenerateKey").click(); });
+  await flush();
+
+  expect(toastApi.warning).toHaveBeenCalledWith("CredentialsCard.keyChangeTimeout");
+  expect(toastApi.error).not.toHaveBeenCalled();
+  expect(service.getCredentials.mock.calls.length).toBeGreaterThan(callsBefore);
+});
+
+test("a timed-out key removal warns and refetches credentials instead of reporting failure", async () => {
+  confirmApi.result = true;
+  service.removeAuthorizedKey.mockRejectedValue({ timeout: true, status: 408, message: "Request timed out" });
+  await renderCard({ authorized_keys: ["ssh-ed25519 AAAAC3NzaC1lZQ user@host"] });
+  const callsBefore = service.getCredentials.mock.calls.length;
+
+  await act(async () => { host.querySelector('button[title="CredentialsCard.removeKey"]').click(); });
+  await flush();
+
+  expect(toastApi.warning).toHaveBeenCalledWith("CredentialsCard.keyChangeTimeout");
+  expect(toastApi.error).not.toHaveBeenCalled();
+  expect(service.getCredentials.mock.calls.length).toBeGreaterThan(callsBefore);
+});
+
+test("a timed-out key addition warns and refetches credentials instead of reporting failure", async () => {
+  service.addAuthorizedKey.mockRejectedValue({ timeout: true, status: 408, message: "Request timed out" });
+  await renderCard();
+  const callsBefore = service.getCredentials.mock.calls.length;
+  const textarea = host.querySelector("form textarea");
+  expect(textarea).toBeTruthy();
+  const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+  await act(async () => {
+    setValue.call(textarea, "ssh-ed25519 AAAA test");
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => { button("CredentialsCard.addKey").click(); });
+  await flush();
+
+  expect(service.addAuthorizedKey).toHaveBeenCalledWith(7, "ssh-ed25519 AAAA test");
+  expect(toastApi.warning).toHaveBeenCalledWith("CredentialsCard.keyChangeTimeout");
+  expect(toastApi.error).not.toHaveBeenCalled();
+  expect(service.getCredentials.mock.calls.length).toBeGreaterThan(callsBefore);
+});
+
+test("QEMU key changes warn that the old key is not removed from the machine at once", async () => {
+  confirmApi.result = true;
+  service.regenerateSshKey.mockResolvedValue({
+    ssh_private_key: "NEW-KEY", applied_immediately: false, message: "reboot to apply",
+  });
+  service.removeAuthorizedKey.mockResolvedValue({
+    authorized_keys: [], applied_immediately: false, message: "reboot to apply",
+  });
+  await renderCard({ authorized_keys: ["ssh-ed25519 AAAAC3NzaC1lZQ user@host"] });
+
+  await act(async () => { button("CredentialsCard.regenerateKey").click(); });
+  await flush();
+  expect(confirmApi.calls[0].message).toBe("CredentialsCard.regenerateMessageQemu");
+
+  await act(async () => { host.querySelector('button[title="CredentialsCard.removeKey"]').click(); });
+  await flush();
+  expect(confirmApi.calls[1].message).toBe("CredentialsCard.removeKeyMessageQemu");
+});
+
+test("unsupported password reset disables the button and shows the reason", async () => {
+  await renderCard({ supports_password_reset: false });
+  expect(button("CredentialsCard.resetPassword").disabled).toBe(true);
+  expect(host.textContent).toContain("CredentialsCard.passwordResetUnsupported");
+
+  await act(async () => { button("CredentialsCard.resetPassword").click(); });
+  await flush();
+  expect(dialog()).toBeNull();
+  expect(service.resetPassword).not.toHaveBeenCalled();
+});
+
+test("LXC key changes keep the immediate-invalidation wording", async () => {
+  confirmApi.result = true;
+  service.regenerateSshKey.mockResolvedValue({
+    ssh_private_key: "NEW-KEY", applied_immediately: true, message: "applied now",
+  });
+  await renderCard({ resource_type: "lxc", running: true, requires_running: true });
+
+  await act(async () => { button("CredentialsCard.regenerateKey").click(); });
+  await flush();
+  expect(confirmApi.calls[0].message).toBe("CredentialsCard.regenerateMessage");
 });

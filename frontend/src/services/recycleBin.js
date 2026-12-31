@@ -17,7 +17,11 @@ export const RecycleBinService = {
     return apiGet(BASE);
   },
 
-  /** 放回原本的功能；放不回去（例如名稱已被新的東西用掉）時後端回 4xx 與原因 */
+  /**
+   * 放回原本的功能；放不回去（例如名稱已被新的東西用掉）時後端回 4xx 與原因。
+   * 成功回 { message, notice }：notice 平常是 null；還原成功但使用者還有事要處理時是一句
+   * 要顯示給他看的話（機器已到期或快到期，不申請延期會被永久刪除），已依介面語言翻好
+   */
   restore(kind, id) {
     return apiPost(`${itemPath(kind, id)}/restore`, {});
   },

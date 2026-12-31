@@ -36,9 +36,12 @@ const fileB = () => new File(["b"], "b.pdf", { type: "application/pdf" });
 
 /* happy-dom 的 DataTransfer 不完整，直接把 dataTransfer 掛到原生事件上，
    React 的合成 DragEvent 會從原生事件讀它。拖檔案時瀏覽器的 types 會帶 "Files" */
-function dispatchDrag(target, type, files = [], types = ["Files"]) {
+function dispatchDrag(target, type, files = [], types = ["Files"], relatedTarget) {
   const event = new Event(type, { bubbles: true, cancelable: true });
   Object.defineProperty(event, "dataTransfer", { value: { files, types } });
+  if (relatedTarget !== undefined) {
+    Object.defineProperty(event, "relatedTarget", { value: relatedTarget });
+  }
   act(() => {
     target.dispatchEvent(event);
   });
@@ -78,7 +81,35 @@ describe("FileDropzone", () => {
     expect(zone.textContent).toContain(translations["FileDropzone.titleMultiple"]);
   });
 
-  test("拖曳經過時高亮，離開整塊後取消", () => {
+  test("拖曳經過時高亮，移到子元素上不取消高亮", () => {
+    const zone = render(<FileDropzone onFiles={() => {}} />);
+    dispatchDrag(zone, "dragover");
+    expect(zone.className).toMatch(/dragging/);
+    const child = zone.querySelector("span");
+    dispatchDrag(zone, "dragleave", [], ["Files"], child);
+    expect(zone.className).toMatch(/dragging/);
+  });
+
+  test("拖曳經過時高亮，離開整塊後取消高亮", () => {
+    const zone = render(<FileDropzone onFiles={() => {}} />);
+    dispatchDrag(zone, "dragover");
+    expect(zone.className).toMatch(/dragging/);
+    dispatchDrag(zone, "dragleave", [], ["Files"], null);
+    expect(zone.className).not.toMatch(/dragging/);
+  });
+
+  test("拖曳經過時高亮，移到整塊外後取消高亮", () => {
+    const zone = render(<FileDropzone onFiles={() => {}} />);
+    dispatchDrag(zone, "dragover");
+    expect(zone.className).toMatch(/dragging/);
+    const outside = document.createElement("div");
+    document.body.appendChild(outside);
+    dispatchDrag(zone, "dragleave", [], ["Files"], outside);
+    outside.remove();
+    expect(zone.className).not.toMatch(/dragging/);
+  });
+
+  test("拖曳經過時高亮，放開後取消高亮", () => {
     const zone = render(<FileDropzone onFiles={() => {}} />);
     dispatchDrag(zone, "dragover");
     expect(zone.className).toMatch(/dragging/);

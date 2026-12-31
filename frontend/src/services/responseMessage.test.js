@@ -5,7 +5,7 @@
  */
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { readResponseMessage } from "./responseMessage";
+import { readResponseError, readResponseMessage } from "./responseMessage";
 import { apiPost, apiPostForm } from "./api";
 import { loginLdap } from "./auth";
 
@@ -59,6 +59,34 @@ describe("readResponseMessage", () => {
   });
 });
 
+describe("readResponseError", () => {
+  test("422 的每一筆 detail 都保留 loc 最後一段當欄位與 msg，不只第一筆", async () => {
+    const result = await readResponseError(jsonRes(422, {
+      detail: [
+        { loc: ["body", "memory_overcommit_ratio"], msg: "Input should be less than or equal to 2", type: "less_than_equal" },
+        { loc: ["body", "cpu_overcommit_ratio"], msg: "Input should be greater than or equal to 1", type: "greater_than_equal" },
+        { loc: ["body", "scheduled_boot_batch_size"], msg: "Input should be a valid integer", type: "int_parsing" },
+      ],
+    }));
+
+    expect(result.message).toBe("Input should be less than or equal to 2");
+    expect(result.validationErrors).toEqual([
+      { field: "memory_overcommit_ratio", msg: "Input should be less than or equal to 2", type: "less_than_equal" },
+      { field: "cpu_overcommit_ratio", msg: "Input should be greater than or equal to 1", type: "greater_than_equal" },
+      { field: "scheduled_boot_batch_size", msg: "Input should be a valid integer", type: "int_parsing" },
+    ]);
+  });
+
+  test("沒有 msg 的 detail 不列入；字串 detail 與非 JSON 沒有逐欄位錯誤", async () => {
+    expect(await readResponseError(jsonRes(422, { detail: [{ loc: ["body", "password"] }] })))
+      .toEqual({ message: "HTTP 422", validationErrors: [] });
+    expect(await readResponseError(jsonRes(400, { detail: "壞掉了" })))
+      .toEqual({ message: "壞掉了", validationErrors: [] });
+    const res = { status: 502, json: async () => { throw new SyntaxError("bad json"); } };
+    expect(await readResponseError(res)).toEqual({ message: "HTTP 502", validationErrors: [] });
+  });
+});
+
 describe("呼叫端一律拿到字串 message", () => {
   test("apiPostForm 遇到 422 detail 陣列", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes(422, VALIDATION_ERROR));
@@ -80,5 +108,23 @@ describe("呼叫端一律拿到字串 message", () => {
     fetchMock.mockResolvedValueOnce(jsonRes(422, VALIDATION_ERROR));
     const err = await apiPost("/api/v1/anything", {}).catch((e) => e);
     expect(err).toMatchObject({ status: 422, message: "String should have at most 255 characters" });
+    expect(err.validationErrors).toEqual([
+      { field: "password", msg: "String should have at most 255 characters", type: "string_too_long" },
+    ]);
+  });
+
+  test("apiPost 遇到多欄 422 時 message 仍是第一筆，validationErrors 保留全部欄位", async () => {
+    fetchMock.mockResolvedValueOnce(jsonRes(422, {
+      detail: [
+        { loc: ["body", "memory_overcommit_ratio"], msg: "Input should be less than or equal to 2", type: "less_than_equal" },
+        { loc: ["body", "cpu_overcommit_ratio"], msg: "Input should be greater than or equal to 1", type: "greater_than_equal" },
+      ],
+    }));
+    const err = await apiPost("/api/v1/proxmox-config/", {}).catch((e) => e);
+    expect(err.message).toBe("Input should be less than or equal to 2");
+    expect(err.validationErrors.map((item) => item.field)).toEqual([
+      "memory_overcommit_ratio",
+      "cpu_overcommit_ratio",
+    ]);
   });
 });

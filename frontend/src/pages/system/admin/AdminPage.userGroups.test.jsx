@@ -4,7 +4,8 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import AdminPage from "./AdminPage";
-import { withQueryClient } from "../../../queries/testing";
+import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { userGroupKeys } from "../../../queries/userGroups";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -88,14 +89,17 @@ async function click(el) {
   await flush();
 }
 
+let client;
+
 async function render() {
-  await act(async () => { root.render(withQueryClient(<AdminPage />)); });
+  await act(async () => { root.render(withQueryClient(<AdminPage />, client)); });
   await flush();
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  client = createTestQueryClient();
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -111,6 +115,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   document.body.innerHTML = "";
+  client?.clear();
 });
 
 describe("AdminPage user groups", () => {
@@ -150,6 +155,20 @@ describe("AdminPage user groups", () => {
     expect(mocks.toast.error).toHaveBeenCalledTimes(1);
     expect(filterSelect().value).toBe("");
     expect(listedNames()).toEqual(["user-a", "user-b", "user-c"]);
+  });
+
+  test("a background members refresh failure keeps the group filter and the loaded members", async () => {
+    await render();
+    await choose(filterSelect(), "g1");
+    expect(listedNames()).toEqual(["user-a", "user-c"]);
+
+    mocks.groupMembers.mockRejectedValueOnce(new Error("members down"));
+    await act(async () => { await client.refetchQueries({ queryKey: userGroupKeys.members("g1") }); });
+    await flush();
+
+    expect(mocks.toast.error).toHaveBeenCalledWith("members down");
+    expect(filterSelect().value).toBe("g1");
+    expect(listedNames()).toEqual(["user-a", "user-c"]);
   });
 
   test("adding the ticked users to a group sends their ids and refreshes the group counts", async () => {

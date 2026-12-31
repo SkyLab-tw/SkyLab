@@ -53,9 +53,15 @@ export function useCourseEnvironmentCacheUpdater() {
     /**
      * 存檔／發布／上傳回來的完整環境：寫進詳情，清單那一列就地換掉；
      * 清單裡還沒有（剛建立的草稿）就讓清單重抓。發布、退役會改變「已發布」清單的內容，標成過期。
+     * 先取消還在路上的背景刷新：存檔前送出的清單／詳情請求晚回來會把剛存好的那一列蓋回舊內容
+     * （cancelQueries 要等它完成再寫，否則還原會蓋掉剛寫好的資料）。
      */
-    update(updated) {
+    async update(updated) {
       if (updated?.id == null) return;
+      await Promise.all([
+        queryClient.cancelQueries({ queryKey: courseEnvironmentKeys.list, exact: true }),
+        queryClient.cancelQueries({ queryKey: courseEnvironmentKeys.detail(updated.id), exact: true }),
+      ]);
       queryClient.setQueryData(courseEnvironmentKeys.detail(updated.id), updated);
       let found = false;
       queryClient.setQueryData(courseEnvironmentKeys.list, (prev) => {

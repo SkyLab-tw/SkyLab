@@ -2,7 +2,8 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import AuditPage from "./AuditPage";
+import AuditPage, { todayDateStr } from "./AuditPage";
+import { createQueryClient } from "../../../queries/queryClient";
 import { withQueryClient } from "../../../queries/testing";
 
 const mocks = vi.hoisted(() => ({
@@ -30,6 +31,9 @@ vi.mock("../../../services/api", () => ({ downloadBlob: mocks.downloadBlob }));
 vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => mocks.confirm }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: ({ children }) => <div>{children}</div> }));
+vi.mock("../../../components/ErrorState/ErrorState", () => ({
+  default: ({ onRetry }) => <button type="button" data-testid="load-error" onClick={onRetry}>retry</button>,
+}));
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
   useTranslation: () => ({ t: mocks.t }),
@@ -90,6 +94,22 @@ async function setDate(input, value) {
   });
 }
 
+async function pickAction(value) {
+  const actionSelect = host.querySelector("select");
+  await act(async () => {
+    actionSelect.value = value;
+    actionSelect.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await flush();
+}
+
+async function clickExport() {
+  await act(async () => {
+    host.querySelector('[data-guide="audit-export"]').click();
+  });
+  await flush();
+}
+
 function shownTotal() {
   const label = [...host.querySelectorAll("span")].find((el) => el.textContent === "AuditPage.statTotal");
   return label?.nextElementSibling?.textContent;
@@ -121,6 +141,30 @@ test("連續改日期時，較晚回來的舊區間摘要不會蓋掉新區間�
   await flush();
 
   expect(shownTotal()).toBe("30");
+});
+
+test("日期欄的上限是今天", async () => {
+  await act(async () => root.render(withQueryClient(<AuditPage />)));
+  await flush();
+
+  const inputs = [...host.querySelectorAll('input[type="date"]')];
+  expect(inputs).toHaveLength(2);
+  for (const input of inputs) expect(input.getAttribute("max")).toBe(todayDateStr());
+});
+
+test("切回視窗背景重抓失敗一次，同一區間的摘要卡保留", async () => {
+  const client = createQueryClient({
+    queries: { retry: false, staleTime: 0, gcTime: 0, refetchInterval: false, refetchOnWindowFocus: true },
+  });
+  mocks.stats.mockResolvedValueOnce(statsWith(1)).mockRejectedValueOnce(new Error("502"));
+
+  await act(async () => root.render(withQueryClient(<AuditPage />, client)));
+  await flush();
+  expect(shownTotal()).toBe("1");
+
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  await flush();
+  expect(shownTotal()).toBe("1");
 });
 
 test("摘要抓不到就把卡片收掉", async () => {
@@ -173,6 +217,136 @@ test("換篩選時保留上一組清單（半透明）直到新資料回來，�
   expect(host.textContent).toContain("detail-newer");
   expect(host.textContent).not.toContain("detail-older");
   expect(host.querySelector('[aria-busy="true"]')).toBeNull();
+});
+
+test("清單載入失敗時顯示錯誤狀態並可重試，而不是空狀態", async () => {
+  const row = { id: "l1", created_at: "2026-09-01T00:00:00Z", action: "act-1", details: "detail-1" };
+  mocks.stats.mockResolvedValue(statsWith(0));
+  mocks.list
+    .mockRejectedValueOnce(new Error("500"))
+    .mockResolvedValue({ data: [row], count: 1 });
+
+  await act(async () => root.render(withQueryClient(<AuditPage />)));
+  await flush();
+
+  expect(host.querySelector('[data-testid="load-error"]')).toBeTruthy();
+  expect(host.textContent).not.toContain("AuditPage.emptyNone");
+  expect(host.textContent).not.toContain("AuditPage.emptyNoResult");
+
+  await act(async () => {
+    host.querySelector('[data-testid="load-error"]').click();
+  });
+  await flush();
+
+  expect(host.querySelector('[data-testid="load-error"]')).toBeNull();
+  expect(host.textContent).toContain("detail-1");
+});
+
+test("有篩選且符合筆數超過上限時，匯出前提示只取最新 10000 筆，取消就不匯出", async () => {
+  mocks.stats.mockResolvedValue(statsWith(0));
+  mocks.actions.mockResolvedValue([{ value: "a1" }]);
+  mocks.list.mockResolvedValue({
+    data: [{ id: "l1", created_at: "2026-09-01T00:00:00Z", action: "a1", details: "detail-1" }],
+    count: 18000,
+  });
+  mocks.confirm.mockResolvedValue(false);
+
+  await act(async () => root.render(withQueryClient(<AuditPage />)));
+  await flush();
+  await pickAction("a1");
+  await clickExport();
+
+  expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
+    title: "AuditPage.exportTruncatedConfirmTitle",
+    message: "AuditPage.exportTruncatedConfirmMessage",
+    confirmText: "AuditPage.exportCsv",
+  }));
+  expect(mocks.exportCsv).not.toHaveBeenCalled();
+});
+
+test("確認後照上限匯出篩選結果", async () => {
+  mocks.stats.mockResolvedValue(statsWith(0));
+  mocks.actions.mockResolvedValue([{ value: "a1" }]);
+  mocks.list.mockResolvedValue({
+    data: [{ id: "l1", created_at: "2026-09-01T00:00:00Z", action: "a1", details: "detail-1" }],
+    count: 18000,
+  });
+  mocks.confirm.mockResolvedValue(true);
+  mocks.exportCsv.mockResolvedValue(new Blob(["id,action"]));
+
+  await act(async () => root.render(withQueryClient(<AuditPage />)));
+  await flush();
+  await pickAction("a1");
+  await clickExport();
+
+  expect(mocks.exportCsv).toHaveBeenCalledWith(expect.objectContaining({ action: "a1", limit: 10000 }));
+  expect(mocks.toast.success).toHaveBeenCalledWith("AuditPage.toastExported");
+});
+
+test("沒有篩選但符合筆數超過上限時也提示截斷", async () => {
+  mocks.stats.mockResolvedValue(statsWith(0));
+  mocks.list.mockResolvedValue({
+    data: [{ id: "l1", created_at: "2026-09-01T00:00:00Z", action: "a1", details: "detail-1" }],
+    count: 18000,
+  });
+  mocks.confirm.mockResolvedValue(false);
+
+  await act(async () => root.render(withQueryClient(<AuditPage />)));
+  await flush();
+  await clickExport();
+
+  expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
+    title: "AuditPage.exportTruncatedConfirmTitle",
+  }));
+  expect(mocks.exportCsv).not.toHaveBeenCalled();
+});
+
+test("有篩選但筆數未超過上限時不跳確認，直接匯出", async () => {
+  mocks.stats.mockResolvedValue(statsWith(0));
+  mocks.actions.mockResolvedValue([{ value: "a1" }]);
+  mocks.list.mockResolvedValue({
+    data: [{ id: "l1", created_at: "2026-09-01T00:00:00Z", action: "a1", details: "detail-1" }],
+    count: 3,
+  });
+  mocks.exportCsv.mockResolvedValue(new Blob(["id,action"]));
+
+  await act(async () => root.render(withQueryClient(<AuditPage />)));
+  await flush();
+  await pickAction("a1");
+  await clickExport();
+
+  expect(mocks.confirm).not.toHaveBeenCalled();
+  expect(mocks.exportCsv).toHaveBeenCalledWith(expect.objectContaining({ action: "a1", limit: 10000 }));
+});
+
+test("匯出檔名用本地日期，台灣早上 7 點不標成前一天", async () => {
+  mocks.stats.mockResolvedValue(statsWith(0));
+  mocks.list.mockResolvedValue({
+    data: [{ id: "l1", created_at: "2026-09-01T00:00:00Z", action: "a1", details: "detail-1" }],
+    count: 1,
+  });
+  mocks.confirm.mockResolvedValue(true);
+  mocks.exportCsv.mockResolvedValue(new Blob(["id,action"]));
+
+  await act(async () => root.render(withQueryClient(<AuditPage />)));
+  await flush();
+
+  const RealDate = globalThis.Date;
+  globalThis.Date = class extends RealDate {
+    constructor(...args) {
+      super(...(args.length ? args : [2026, 11, 26, 7, 0]));
+    }
+    static now() {
+      return new RealDate(2026, 11, 26, 7, 0).getTime();
+    }
+  };
+  try {
+    await clickExport();
+  } finally {
+    globalThis.Date = RealDate;
+  }
+
+  expect(mocks.downloadBlob).toHaveBeenCalledWith(expect.anything(), "audit-logs-2026-12-26.csv");
 });
 
 describe("窄版收欄", () => {

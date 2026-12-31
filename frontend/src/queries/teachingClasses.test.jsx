@@ -200,11 +200,23 @@ describe("useTeachingClassCacheUpdater", () => {
 
   test("setDetail() only replaces the detail (progress polling must not churn the list)", async () => {
     await mountCache();
-    await act(async () => { seen.updater.setDetail({ id: 7, name: "A", status: "provisioning" }); });
+    await act(async () => { await seen.updater.setDetail({ id: 7, name: "A", status: "provisioning" }); });
     await flush();
 
     expect(seen.detail.status).toBe("provisioning");
     expect(mocks.list).toHaveBeenCalledTimes(1);
+  });
+
+  test("setDetail() cancels an in-flight detail refetch, so it cannot overwrite the newer progress", async () => {
+    const stale = await mountProgress({ staleDetail: true });
+
+    /* 詳情重抓還在路上時，建置進度回來了；重抓在寫入前送出、晚回來是舊的 */
+    act(() => { seen.refetchDetail(); });
+    await act(async () => { await seen.updater.setDetail({ id: 7, round: "written" }); });
+    await act(async () => { stale.detail({ id: 7, round: "stale" }); });
+    await flush();
+
+    expect(seen.detail.round).toBe("written");
   });
 
   test("invalidate(classId) refetches that class and the list", async () => {

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import AiFloatingChat from "./AiFloatingChat";
 import { LayoutContext } from "../../layout/layoutContext";
 import translations from "../../locales/zh-TW/components.json";
+import { withQueryClient } from "../../queries/testing";
 
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { id: "overlay-teacher" } }) }));
 vi.mock("react-i18next", async (importOriginal) => ({ ...await importOriginal(), useTranslation: () => ({ t: (key) => translations[key] ?? key }) }));
@@ -36,13 +37,13 @@ afterEach(async () => {
 });
 
 async function renderOpen(forceOverlay) {
-  await act(async () => root.render(
+  await act(async () => root.render(withQueryClient(
     <MemoryRouter initialEntries={["/class-management/c1/ai"]}>
       <LayoutContext.Provider value={{ requestForm: null, surface: null, requestSubmission: null }}>
         <AiFloatingChat open onOpenChange={() => {}} forceOverlay={forceOverlay} />
       </LayoutContext.Provider>
     </MemoryRouter>,
-  ));
+  )));
 }
 
 const assistantRoot = () => host.querySelector("aside").parentElement;

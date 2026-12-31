@@ -148,6 +148,26 @@ test("換分頁後這組條件載入失敗，背景重抓期間維持錯誤畫�
   expect(mocks.toast.error).toHaveBeenCalledTimes(1);
 });
 
+test("非第一頁換頁失敗時不會被夾回第一頁，維持錯誤畫面且不再重抓第一頁", async () => {
+  mocks.listAllCredentials
+    .mockResolvedValueOnce({ data: [{ id: "key-page-1", api_key_name: "key-page-1", status: "active" }], count: 101 })
+    .mockRejectedValueOnce(new Error("page 2 down"));
+
+  await act(async () => root.render(withQueryClient(<AiApiKeysPage />, createTestQueryClient())));
+  await flush();
+  expect(host.textContent).toContain("key-page-1");
+
+  const pageTwoButton = [...host.querySelectorAll("button")].find((button) => button.textContent.trim() === "2");
+  expect(pageTwoButton).toBeDefined();
+  await act(async () => pageTwoButton.click());
+  await flush();
+
+  expect(host.textContent).toContain("Error.retry");
+  /* 失敗後若被夾回第一頁，會再發一次 skip: 0 的請求；頁碼保留時只發兩次請求 */
+  expect(mocks.listAllCredentials).toHaveBeenCalledTimes(2);
+  expect(mocks.listAllCredentials).toHaveBeenLastCalledWith(expect.objectContaining({ skip: 50, limit: 50 }));
+});
+
 describe("空清單的說法", () => {
   const titles = () => host.textContent;
   const clearButton = () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("EmptyState.clearFilters"));

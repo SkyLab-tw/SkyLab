@@ -13,6 +13,25 @@ describe("environment group builders", () => {
     expect(groups[0].publicationPending).toBe(false);
   });
 
+  it.each(["stopping", "reclaiming", "reclaimed"])(
+    "uses the session status for a still-provisioning placeholder while %s",
+    (sessionStatus) => {
+      const groups = buildEnvironmentGroups(
+        [{ vmid: 502, request_id: "request-2", name: "generated-name", status: "provisioning", type: "lxc", node: "pve", is_placeholder: true }],
+        [{ id: "session-3", title: "資料庫練習", status: sessionStatus, machines: [{ id: "machine-2", requestId: "request-2", name: "MySQL", role: "資料庫", type: "lxc", status: sessionStatus }] }],
+      );
+      expect(groups[0].machines[0].status).toBe(sessionStatus);
+    },
+  );
+
+  it("still prefers the live resource status when the session is not tearing down", () => {
+    const groups = buildEnvironmentGroups(
+      [{ vmid: 503, request_id: "request-4", name: "generated-name", status: "running", type: "lxc", node: "pve" }],
+      [{ id: "session-4", title: "資料庫練習", status: "running", machines: [{ id: "machine-4", requestId: "request-4", name: "MySQL", role: "資料庫", type: "lxc", status: "provisioning" }] }],
+    );
+    expect(groups[0].machines[0].status).toBe("running");
+  });
+
   it("flags quick sessions whose public URL is still being retried", () => {
     const groups = buildEnvironmentGroups([], [
       { id: "session-2", title: "網站練習", status: "running", publication_pending: true, machines: [] },

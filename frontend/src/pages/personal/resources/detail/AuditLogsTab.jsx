@@ -136,7 +136,7 @@ export default function AuditLogsTab({ vmid }) {
   const logsQuery = useResourceAuditLogsQuery(vmid, LOG_PARAMS, { refetchInterval: false });
   const logs = logsQuery.data ?? null;
   /* 從沒載到就失敗才顯示錯誤；切回視窗等重抓期間維持錯誤畫面、不閃轉圈圈（見 useLoadError） */
-  const { error } = useLoadError(logsQuery);
+  const { error, retry } = useLoadError(logsQuery);
   const logTable = useTable({
     features: baseFeatures,
     columns: AUDIT_COLUMNS,
@@ -146,7 +146,7 @@ export default function AuditLogsTab({ vmid }) {
 
   const fit = useTableFit(AUDIT_FIT_COLUMNS);
 
-  if (error) return isNotFound(error) ? <NotFoundState /> : <ErrorState />;
+  if (error) return isNotFound(error) ? <NotFoundState /> : <ErrorState onRetry={() => retry()} />;
   if (!logs) return <LoadingState />;
 
   return (

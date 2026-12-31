@@ -36,7 +36,9 @@ describe("SUBNET_CHANGED_EVENT", () => {
 
     await expect(IpManagementService.upsertSubnet({ cidr: "10.10.0.0/24" })).resolves.toBe(res);
 
-    expect(apiPut).toHaveBeenCalledWith("/api/v1/ip-management/subnet", { cidr: "10.10.0.0/24" });
+    expect(apiPut).toHaveBeenCalledWith("/api/v1/ip-management/subnet", { cidr: "10.10.0.0/24" }, {
+      timeoutMs: 120_000,
+    });
     expect(listener).toHaveBeenCalledTimes(1);
   });
 

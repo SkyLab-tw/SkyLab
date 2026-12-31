@@ -6,19 +6,21 @@ import { buildAboutInfo } from "./scripts/aboutInfo.mjs";
 
 export default defineConfig(({ mode }) => {
   const rootEnv = loadEnv(mode, path.resolve(import.meta.dirname, ".."), "");
-  const enableSignup = process.env.ENABLE_SIGNUP ?? rootEnv.ENABLE_SIGNUP ?? "true";
   const frontendPort = Number(
     process.env.FRONTEND_PORT || process.env.PORT || rootEnv.FRONTEND_HOST_PORT,
   ) || 5173;
   const backendPort = Number(
     process.env.BACKEND_PORT || rootEnv.BACKEND_HOST_PORT,
   ) || 8000;
+  // 「關於」分頁的原始碼連結覆寫：shell 環境變數優先，否則用根目錄 .env 的值
+  const repoUrl = process.env.SKYLAB_REPO_URL || rootEnv.SKYLAB_REPO_URL;
 
   return {
     define: {
-      "import.meta.env.ENABLE_SIGNUP": JSON.stringify(enableSignup),
       // 帳號設定「關於」分頁：版本、commit、授權與直接依賴清單，建置時從 package.json 產生
-      __SKYLAB_ABOUT__: JSON.stringify(buildAboutInfo(import.meta.dirname)),
+      __SKYLAB_ABOUT__: JSON.stringify(
+        buildAboutInfo(import.meta.dirname, repoUrl),
+      ),
     },
     plugins: [
       react(),

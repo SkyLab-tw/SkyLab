@@ -62,6 +62,62 @@ it("renders the home overview from the schedule, resources and quick templates o
   expect(host.textContent).toContain("lab-web");
 });
 
+it("renders an upcoming course from the raw schedule row without building an unused schedule object", async () => {
+  courses.listSchedule.mockResolvedValue([
+    { id: "p1", title: "下次上課課程", state: "available", session_date: "2026-10-09",
+      start_at: "2026-10-09T01:10:00Z", end_at: "2026-10-09T04:00:00Z", teacher: "林致遠", location: "E301" },
+  ]);
+  resources.list.mockResolvedValue([]);
+  quickPractice.listTemplates.mockResolvedValue([]);
+  quickPractice.listMySessions.mockResolvedValue([]);
+
+  const seenKeys = [];
+  const originalT = translation.t;
+  translation.t = (key, ...rest) => { seenKeys.push(key); return originalT(key, ...rest); };
+  try {
+    await act(async () => root.render(withQueryClient(<MemoryRouter><StudentHomePage /></MemoryRouter>)));
+    await flush();
+  } finally {
+    translation.t = originalT;
+  }
+
+  expect(host.textContent).toContain("下次上課課程");
+  /* 票券直接讀扁平欄位；首頁不再為未被讀取的 schedule 物件翻譯「下次上課」標籤 */
+  expect(seenKeys).not.toContain("StudentHomePage.nextSession");
+});
+
+it("confirms shutdown with the course environment name instead of the hostname", async () => {
+  courses.listSchedule.mockResolvedValue([]);
+  resources.list.mockResolvedValue([
+    { vmid: 201, name: "cls-59cd29db-1-1", course_environment_name: "Linux 系統管理", type: "lxc", status: "running" },
+  ]);
+  resources.shutdown.mockResolvedValue({});
+  quickPractice.listTemplates.mockResolvedValue([]);
+  quickPractice.listMySessions.mockResolvedValue([]);
+  confirmMock.mockResolvedValue(true);
+
+  const originalT = translation.t;
+  translation.t = (key, params) => (params?.name ? `${key}:${params.name}` : key);
+  try {
+    await act(async () => root.render(withQueryClient(<MemoryRouter><StudentHomePage /></MemoryRouter>)));
+    await flush();
+
+    const shutdown = [...host.querySelectorAll("button")]
+      .find((button) => button.getAttribute("aria-label")?.startsWith("HomeOverview.shutdownAria"));
+    expect(shutdown).toBeTruthy();
+    await act(async () => shutdown.click());
+    await flush();
+  } finally {
+    translation.t = originalT;
+  }
+
+  expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({
+    title: "HomeOverview.confirmShutdownTitle:Linux 系統管理",
+  }));
+  expect(confirmMock.mock.calls[0][0].title).not.toContain("cls-59cd29db-1-1");
+  expect(resources.shutdown).toHaveBeenCalledWith(201);
+});
+
 it("marks the shut-down machine as stopped in the shared resources cache", async () => {
   courses.listSchedule.mockResolvedValue([]);
   resources.list.mockResolvedValue([

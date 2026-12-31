@@ -15,10 +15,15 @@ vi.mock("../../hooks/useClassroomSocket", () => ({
   },
 }));
 vi.mock("./LiveBanner", () => ({
-  default: ({ onWatch }) => (
-    <button type="button" data-testid="banner" onClick={onWatch}>
-      banner
-    </button>
+  default: ({ onWatch, onDismiss }) => (
+    <>
+      <button type="button" data-testid="banner" onClick={onWatch}>
+        banner
+      </button>
+      <button type="button" data-testid="banner-dismiss" onClick={onDismiss}>
+        dismiss
+      </button>
+    </>
   ),
 }));
 vi.mock("./ClassroomWatchDialog", () => ({
@@ -67,6 +72,24 @@ const render = () =>
 const emit = (event) => act(async () => socket.handler(event));
 const q = (id) => document.querySelector(`[data-testid='${id}']`);
 
+test("polls /classroom/live so a live_started missed by the signalling socket is recovered", async () => {
+  vi.useFakeTimers();
+  try {
+    getLive.mockResolvedValue({ session: null });
+    await render();
+    expect(q("banner")).toBeNull();
+
+    /* 班級稍後才轉成 active、信令沒推到：定期重查要把直播補回來 */
+    getLive.mockResolvedValue({ session: { id: "late" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(q("banner")).not.toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("a stale takeover overlay is cleared when the signalling socket reconnects", async () => {
   socket.connected = true;
   await render();
@@ -111,4 +134,71 @@ test("live_stopped for the current session re-queries so a still-running broadca
   expect(q("banner")).not.toBeNull();
   await act(async () => q("banner").click());
   expect(q("watch").dataset.session).toBe("A");
+});
+
+test("a live_started received during a re-query is not overwritten by the older snapshot", async () => {
+  let resolveFirst;
+  getLive.mockImplementationOnce(
+    () => new Promise((resolve) => { resolveFirst = resolve; }),
+  );
+  await render();
+  /* 重查還在途中時直播開始，事件先設好新場次 */
+  await emit({ type: "live_started", session_id: "new" });
+  expect(q("banner")).not.toBeNull();
+  /* 重新查一次時後端已看得到這場直播 */
+  getLive.mockResolvedValue({ session: { id: "new" } });
+  await act(async () => resolveFirst({ session: null }));
+  expect(q("banner")).not.toBeNull();
+  await act(async () => q("banner").click());
+  expect(q("watch").dataset.session).toBe("new");
+});
+
+test("a failed re-query keeps the broadcast set by an event instead of clearing it", async () => {
+  socket.connected = true;
+  await render();
+  await emit({ type: "live_started", session_id: "A" });
+  expect(q("banner")).not.toBeNull();
+
+  getLive.mockRejectedValue(new Error("backend restarting"));
+  socket.connected = false;
+  await render();
+  socket.connected = true;
+  await render();
+  expect(q("banner")).not.toBeNull();
+});
+
+test("reconnecting into no broadcast closes the watch, and the next broadcast does not open it by itself", async () => {
+  socket.connected = true;
+  await render();
+  await emit({ type: "live_started", session_id: "A" });
+  await act(async () => q("banner").click());
+  expect(q("watch").dataset.session).toBe("A");
+
+  /* 斷線期間直播已結束，重連重查拿到沒有直播 */
+  socket.connected = false;
+  await render();
+  getLive.mockResolvedValue({ session: null });
+  socket.connected = true;
+  await render();
+  expect(q("watch")).toBeNull();
+
+  /* 之後開始新直播時只顯示橫幅，學生按觀看才開視窗 */
+  await emit({ type: "live_started", session_id: "B" });
+  expect(q("banner")).not.toBeNull();
+  expect(q("watch")).toBeNull();
+  await act(async () => q("banner").click());
+  expect(q("watch").dataset.session).toBe("B");
+});
+
+test("dismissing the banner for one broadcast does not hide the banner for the next one", async () => {
+  await render();
+  await emit({ type: "live_started", session_id: "A" });
+  await act(async () => q("banner-dismiss").click());
+  expect(q("banner")).toBeNull();
+
+  getLive.mockResolvedValue({ session: { id: "B" } });
+  await emit({ type: "live_stopped", session_id: "A" });
+  expect(q("banner")).not.toBeNull();
+  await act(async () => q("banner").click());
+  expect(q("watch").dataset.session).toBe("B");
 });

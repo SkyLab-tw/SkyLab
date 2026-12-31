@@ -199,24 +199,29 @@ export function deriveDeepPalette(hex, mode = "light") {
  * （hover、邊框、分隔線、次要文字、頁面底色、流程畫布底）
  * 也一併沿用主色色相衍生——各項的飽和上限與亮度
  * 對齊 _themes.scss 原始藍色系的量測值。
- * 文字色只調 lightness：淺色模式壓在可讀範圍
- * （避免極亮主色產生看不見的文字），深色模式固定高亮度。
+ * 文字色先調 lightness，再以對比度把關：
+ * 淺色模式對白底、深色模式對深色卡片底，避免高亮度色相
+ * （黃、亮綠、橘）或任一主色色相產生看不見的文字。
  */
 export function derivePrimaryTheme(hex) {
   const { primary, light, dark } = derivePrimaryShades(hex);
   const { h, s, l } = hexToHsl(primary);
   const between = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
   const tone = (maxS, lig) => hslToHex(h, Math.min(s, maxS), lig);
-  // 主色上的文字：極亮主色（如純白）配白字會看不見，
-  // 依主色亮度自動選深墨色或白色，兩種明暗模式共用
-  const textOnPrimary = l >= 62 ? tone(60, 16) : "#ffffff";
+  // 主色上的文字：依對比度選白字或深墨色，兩種明暗模式共用。
+  // HSL 亮度不等於看起來的亮度：黃、亮綠、橘色即使 L 不高也亮，
+  // 只看亮度會選白字卻幾乎看不見，所以比兩者的對比後取較高者。
+  const darkInk = tone(60, 16);
+  const textOnPrimary =
+    contrastRatio(primary, "#ffffff") >= contrastRatio(primary, darkInk) ? "#ffffff" : darkInk;
   const shades = { primary, primaryLight: light, primaryDark: dark, textOnPrimary };
   return {
     light: {
       ...shades,
-      text: hslToHex(h, s, between(l, 25, 60)),
-      textPrimary: hslToHex(h, s, between(l - 12, 18, 45)),
-      textSecondary: hslToHex(h, s, between(l + 4, 30, 66)),
+      // 對白底把關：只夾亮度時黃、橘等高亮度色相的文字對比仍會低於 4.5:1
+      text: withContrast(hslToHex(h, s, between(l, 25, 60)), "#ffffff", 4.5, -1),
+      textPrimary: withContrast(hslToHex(h, s, between(l - 12, 18, 45)), "#ffffff", 4.5, -1),
+      textSecondary: withContrast(hslToHex(h, s, between(l + 4, 30, 66)), "#ffffff", 4.5, -1),
       textMuted: tone(20, 59),
       hover: tone(80, 95),
       // 表格可點列的 hover、淡底鈕的 hover：比 hover 深一階（預設藍 #e8efff → #d9e4fc，亮度差約 3.5）
@@ -238,7 +243,9 @@ export function derivePrimaryTheme(hex) {
       text: hslToHex(h, Math.min(s, 46), 88),
       textPrimary: hslToHex(h, s, 96),
       textSecondary: hslToHex(h, s, 92),
-      textMuted: tone(18, 43),
+      // 對齊 _themes.scss 現在的深色 --color-text-muted（#c6cddc，亮度約 82、飽和度約 24），
+      // 並對深色卡片底把關，避免任一主色色相讓淡色文字對比不足
+      textMuted: withContrast(tone(24, 82), "#161b26", 4.5, 1),
       hover: tone(30, 17),
       // 深色模式往亮一階（預設 #1f2636 → #273148，亮度差約 5）
       rowHover: tone(30, 22),

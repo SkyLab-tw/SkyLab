@@ -76,6 +76,9 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
   const [refreshing, setRefreshing] = useState(false); // 已有月曆時的背景更新
   const dataRef = useRef(null);
   dataRef.current = data;
+  /* 目前畫面上的 data 是哪一組規格查出來的：draftKey 換掉時，舊資料還留著
+     給畫面看，但不能再當成新規格的結果通知父層。 */
+  const dataKeyRef = useRef(null);
   const hasRequestedRef = useRef(false);
 
   const today = useMemo(() => new Date(), []);
@@ -122,6 +125,7 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
 
   useEffect(() => {
     if (!draftKey) {
+      dataKeyRef.current = null;
       setData(null);
       setLoading(false);
       setRefreshing(false);
@@ -131,6 +135,7 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
 
     const cached = availabilityCache.get(draftKey);
     if (cached && Date.now() - cached.ts < AVAILABILITY_CACHE_TTL_MS) {
+      dataKeyRef.current = draftKey;
       setData(cached.data);
       setError(null);
       setLoading(false);
@@ -141,6 +146,11 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
     const controller = new AbortController();
     /* 已有月曆時保留舊資料只標示「更新中」，不要清空後閃成骨架屏 */
     const hasStale = dataRef.current != null;
+    if (hasStale && draftKey !== dataKeyRef.current) {
+      /* 舊資料是上一組規格查出來的，重抓完成前父層不能拿它挑時段。
+         畫面仍保留舊月曆，只把父層那份標成失效（null）。 */
+      onDataChangeRef.current?.(null);
+    }
     if (hasStale) setRefreshing(true);
     else setLoading(true);
     setError(null);
@@ -154,10 +164,14 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
         .then((res) => {
           if (cancelled) return;
           cacheAvailability(draftKey, res);
+          dataKeyRef.current = draftKey;
           setData(res);
         })
         .catch((err) => {
           if (cancelled || err?.name === "AbortError") return;
+          /* 重抓失敗時畫面上可能還留著舊規格的月曆，父層那份一律作廢，
+             不能讓它繼續被拿去挑時段。 */
+          onDataChangeRef.current?.(null);
           setError({ status: err?.status, timeout: Boolean(err?.timeout) });
         })
         .finally(() => {
@@ -181,15 +195,36 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
     return map;
   }, [data]);
 
+  /* 已結束的時段不算進一天的等級：後端對今天已過的小時也會回傳
+     unavailable 的 slot，拿全部 24 小時當分母的話，今天中午過後
+     就算叢集全空也會被標成「名額有限」。 */
+  function isSlotPast(slot, dateStr) {
+    if (slot?.end_at) {
+      const end = new Date(slot.end_at);
+      if (!Number.isNaN(end.getTime())) return end <= new Date();
+    }
+    if (dateStr === todayStr && typeof slot?.hour === "number") {
+      return slot.hour < new Date().getHours();
+    }
+    return false;
+  }
+
+  /* 點一天送出的是整天 00:00～23:59:59，後端要求整段都放得下。
+     剩下的時段只要有一個放不下，這一天就不能標成「可申請」；
+     feasible 沒給時退回看 status（available／limited 才算放得下）。 */
+  function slotBlocksWholeDay(slot) {
+    if (typeof slot?.feasible === "boolean") return !slot.feasible;
+    return slot?.status !== "available" && slot?.status !== "limited";
+  }
+
   function getDayLevel(dateStr) {
     const day = dayMap[dateStr];
     if (!day) return null;
-    const total     = day.slots.length;
-    const available = day.slots.filter((s) => s.status === "available").length;
-    const selectable = day.slots.filter((s) => s.status === "available" || s.status === "limited").length;
-    if (selectable === 0) return "none";
-    if (available / total >= 0.5) return "good";
-    return "limited";
+    const remaining = (day.slots || []).filter((slot) => !isSlotPast(slot, dateStr));
+    if (remaining.length === 0) return "none";
+    if (remaining.some(slotBlocksWholeDay)) return "none";
+    if (remaining.some((slot) => slot.status === "limited")) return "limited";
+    return "good";
   }
 
   function isDateSelectable(dateStr) {
@@ -197,14 +232,24 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
     return Boolean(dateStr) && dateStr >= todayStr && dateStr <= maxDateStr && level && level !== "none";
   }
 
-  useEffect(() => {
-    if (!data || !startDate || !endDate) return;
-    if (!isDateSelectable(startDate) || !isDateSelectable(endDate)) {
-      setStartDate(null);
-      setEndDate(null);
-      setPicking(PICK_IDLE);
+  function isRangeSelectable(rangeStart, rangeEnd) {
+    if (!rangeStart || !rangeEnd || rangeEnd < rangeStart) return false;
+    const cursor = new Date(`${rangeStart}T00:00:00`);
+    const last = new Date(`${rangeEnd}T00:00:00`);
+    while (cursor <= last) {
+      if (!isDateSelectable(toDateStr(cursor))) return false;
+      cursor.setDate(cursor.getDate() + 1);
     }
-  }, [data, startDate, endDate, todayStr]); // eslint-disable-line react-hooks/exhaustive-deps
+    return true;
+  }
+
+  /* 選取變成不可選時只停掉「正在選結束日」的狀態，不把選取丟掉：
+     丟掉的話表單的起迄還在、月曆卻空了，規格改回來也顯示不出選取。
+     選取保留在畫面上，摘要改顯示額滿警告，表單與月曆就還是同一段日期。 */
+  useEffect(() => {
+    if (!data || !startDate || picking !== PICK_EXTEND) return;
+    if (!isDateSelectable(startDate)) setPicking(PICK_IDLE);
+  }, [data, startDate, picking, todayStr]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* ── Calendar grid ── */
   const calendarDays = useMemo(() => {
@@ -257,9 +302,17 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
       notifyRange(dateStr, dateStr);
     } else {
       if (dateStr > startDate) {
-        setEndDate(dateStr);
-        setPicking(PICK_IDLE);
-        notifyRange(startDate, dateStr);
+        if (!isRangeSelectable(startDate, dateStr)) {
+          /* 起迄之間有不可選的日子，整段送出會被擋：不要接受這段，
+             改以新點的日期重新開始單日選取，讓使用者從這天再往後選。 */
+          setStartDate(dateStr); setEndDate(dateStr);
+          setPicking(PICK_EXTEND);
+          notifyRange(dateStr, dateStr);
+        } else {
+          setEndDate(dateStr);
+          setPicking(PICK_IDLE);
+          notifyRange(startDate, dateStr);
+        }
       } else {
         // Same or earlier date: restart as single-day
         setStartDate(dateStr); setEndDate(dateStr);
@@ -301,7 +354,10 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
   );
 
   const isComplete     = startDate && endDate;
-  const isHoverPreview = picking === PICK_EXTEND && Boolean(hoverDate) && hoverDate > startDate;
+  /* 預覽範圍和點選一樣要逐日檢查，中間有不可選的日子就不預覽整段。 */
+  const isHoverPreview = picking === PICK_EXTEND && Boolean(hoverDate) && hoverDate > startDate
+    && isRangeSelectable(startDate, hoverDate);
+  const selectionUnavailable = Boolean(data && isComplete && !isRangeSelectable(startDate, endDate));
   const effectiveEnd   = isHoverPreview ? hoverDate : endDate;
   const hasRange       = picking === PICK_IDLE && Boolean(startDate) && Boolean(endDate) && startDate !== endDate;
 
@@ -315,11 +371,11 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
       {/* ── Calendar ── */}
       <div className={`${styles.calendar} ${refreshing ? styles.calendarRefreshing : ""}`}>
         <div className={styles.calendarNav}>
-          <button type="button" className={styles.calendarNavBtn} onClick={prevMonth} disabled={!canGoPrevious}>
+          <button type="button" className={styles.calendarNavBtn} aria-label={t("AvailabilityPanel.prevMonth")} onClick={prevMonth} disabled={!canGoPrevious}>
             <MIcon name="chevron_left" size={18} />
           </button>
           <span className={styles.calendarTitle}>{t(MONTH_KEYS[viewMonth])} {viewYear}</span>
-          <button type="button" className={styles.calendarNavBtn} onClick={nextMonth} disabled={!canGoNext}>
+          <button type="button" className={styles.calendarNavBtn} aria-label={t("AvailabilityPanel.nextMonth")} onClick={nextMonth} disabled={!canGoNext}>
             <MIcon name="chevron_right" size={18} />
           </button>
         </div>
@@ -386,10 +442,11 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
       {/* ── Summary ── */}
       {isComplete && (
         <div className={styles.summary}>
-          <MIcon name="check_circle" size={14} />
+          <MIcon name={selectionUnavailable ? "warning" : "check_circle"} size={14} />
           <span>
             {startDate}
             {startDate !== endDate ? ` → ${endDate}` : ""}
+            {selectionUnavailable ? ` — ${t("AvailabilityPanel.selectionUnavailable")}` : ""}
           </span>
         </div>
       )}

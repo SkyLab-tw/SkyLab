@@ -14,13 +14,14 @@ import LoadingState from "../../../components/LoadingState/LoadingState";
 import MIcon from "../../../components/MIcon";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { CourseEnvironmentsService } from "../../../services/courseEnvironments";
-import { downloadBlob } from "../../../services/api";
+import { downloadBlob, isNotFound } from "../../../services/api";
 import { usableZones, useReverseProxySetupContextQuery } from "../../../queries/reverseProxy";
 import { useCourseEnvironmentCacheUpdater, useCourseEnvironmentQuery } from "../../../queries/courseEnvironments";
 import { useLxcOsImagesQuery, useVmOsTemplatesQuery } from "../../../queries/resources";
 import { useTemplatesQuery } from "../../../queries/templates";
 import { focusInvalidField } from "../../../utils/focusField";
 import { joinList } from "../../../utils/joinList";
+import { randomUuid } from "../../../utils/randomUuid";
 import { uploadSequentially } from "../../../utils/uploadSequentially";
 import { useToast } from "../../../hooks/useToast";
 import { useTrashedToast } from "../../../hooks/useTrashedToast";
@@ -47,6 +48,7 @@ import i18n from "../../../i18n";
 import { AuthStorage } from "../../../services/auth";
 import { createEnvironmentAutosave } from "./environmentAutosave";
 import useAiScreen from "../../../hooks/useAiScreen";
+import { useUnsavedChanges, useUnsavedChangesGuard } from "../../../contexts/UnsavedChangesContext";
 
 const TABS = [
   ["basic", "CourseTemplateEditorPage.tabBasicLabel"],
@@ -99,6 +101,8 @@ const MAX_CONNECTIONS = 6;
 const MAX_PUBLICATIONS = 6;
 const MACHINE_NAME_MAX_LENGTH = 255;
 const MACHINE_ROLE_MAX_LENGTH = 120;
+const ENV_NAME_MAX_LENGTH = 255;
+const ENV_DESCRIPTION_MAX_LENGTH = 2000;
 
 /** 一條連線實際授予的方向：單向一個，雙向兩個。 */
 function edgeGrants(edge) {
@@ -162,7 +166,7 @@ function formatFileSize(bytes) {
 
 /* locked：暫時不能改（含草稿儲存中）；frozen：已發布、機器設定凍結，畫布當唯讀圖顯示 */
 /* focusRequest：發布前檢查擋下時由頁面送來 { nodeId, field: "name" | "role", key }，選中那台並把游標放進該欄位 */
-function MachineEditor({ value, edges, publications, onChange, onEdgesChange, onPublicationsChange, pveTemplates, vmImages, lxcImages, zones, sourceNotice, locked = false, frozen = false, actions = null, focusRequest = null }) {
+function MachineEditor({ value, edges, publications, onChange, onEdgesChange, onPublicationsChange, pveTemplates, vmImages, lxcImages, zones, sourceNotice, locked = false, frozen = false, actions = null, focusRequest = null, handledFocusKey = null, onFocusHandled = null }) {
   const { t } = useTranslation("teaching");
   const [sourceMode, setSourceMode] = useState("template");
   const [sourceId, setSourceId] = useState("");
@@ -202,21 +206,25 @@ function MachineEditor({ value, edges, publications, onChange, onEdgesChange, on
   function selectEdge(edgeId) { setSelectedEdgeId(edgeId); setSelectedNodeId(""); setSelectedPublicationId(""); setSelectedOutboundKey(""); }
   function selectPublication(publicationId) { setSelectedPublicationId(publicationId); setSelectedNodeId(""); setSelectedEdgeId(""); setSelectedOutboundKey(""); }
   function selectOutbound(nodeKey) { setSelectedOutboundKey(nodeKey); setSelectedNodeId(""); setSelectedEdgeId(""); setSelectedPublicationId(""); }
-  /* 發布前檢查擋下：先選中那台（檢查器換成它），下一次畫完再把游標放進缺的欄位 */
+  /* 發布前檢查擋下：先選中那台（檢查器換成它），下一次畫完再把游標放進缺的欄位。
+     已處理過的 key 要記在頁面層：切到別的分頁會卸載這個元件，放在這裡的 ref 會跟著消失，
+     重新掛載後同一筆要求又會選中、聚焦一次。 */
   const handledFocusKeyRef = useRef(null);
+  const isFocusHandled = (key) => handledFocusKeyRef.current === key || handledFocusKey === key;
   useEffect(() => {
-    if (!focusRequest) return;
+    if (!focusRequest || isFocusHandled(focusRequest.key)) return;
     setSelectedNodeId(focusRequest.nodeId);
     setSelectedEdgeId("");
     setSelectedPublicationId("");
     setSelectedOutboundKey("");
-  }, [focusRequest]);
+  }, [focusRequest, handledFocusKey]);
   useEffect(() => {
-    if (!focusRequest || handledFocusKeyRef.current === focusRequest.key) return;
+    if (!focusRequest || isFocusHandled(focusRequest.key)) return;
     if (selectedNodeId !== focusRequest.nodeId) return;
     handledFocusKeyRef.current = focusRequest.key;
+    onFocusHandled?.(focusRequest.key);
     focusInvalidField(focusRequest.field === "role" ? roleInputRef.current : nameInputRef.current);
-  }, [focusRequest, selectedNodeId]);
+  }, [focusRequest, selectedNodeId, handledFocusKey, onFocusHandled]);
 
   function toggleInternet() {
     const next = !showInternet;
@@ -242,7 +250,7 @@ function MachineEditor({ value, edges, publications, onChange, onEdgesChange, on
       onChange([...value, {
         id: nodeId, sourceType: "custom", sourceTemplateId: null, customImageRef: source.value,
         customUsername: "student", customUnprivileged: true,
-        name: stripImageExtension(source.label.split(" · ")[0]), role: t("CourseTemplateEditorPage.defaultMachineRole"), type: customType, image: source.label,
+        name: source.name, role: t("CourseTemplateEditorPage.defaultMachineRole"), type: customType, image: source.label,
         cpu: customType === "lxc" ? 2 : (source.cores ?? 2),
         memory: customType === "lxc" ? 2 : Math.max(1, Math.round((source.memoryMb ?? 2048) / 1024)),
         disk: customType === "lxc" ? 8 : Math.max(VM_DISK_RANGE[0], source.diskGb ?? 20),
@@ -295,7 +303,7 @@ function MachineEditor({ value, edges, publications, onChange, onEdgesChange, on
         zoneId: item.zone_id ?? "",
         enableHttps: item.enable_https !== false,
       }));
-      const duplicatePort = items.find((item) => others.some((other) => other.nodeKey === item.nodeKey && Number(other.port) === Number(item.port) && other.protocol === item.protocol));
+      const duplicatePort = items.find((item, index) => [...others, ...items.slice(0, index)].some((other) => other.nodeKey === item.nodeKey && Number(other.port) === Number(item.port) && other.protocol === item.protocol));
       if (duplicatePort) return { ok: false, error: { text: t("CourseTemplateEditorPage.duplicatePublicationPort", { port: duplicatePort.port }) } };
       if (others.length + items.length > MAX_PUBLICATIONS) return { ok: false, error: { text: t("CourseTemplateEditorPage.tooManyPublications", { max: MAX_PUBLICATIONS }) } };
       /* 網址前綴可以重複：開課時每條發布各自接一串不同的亂碼，不會撞網域 */
@@ -659,6 +667,7 @@ function sanitizeReturnTo(value) {
 export default function CourseTemplateEditorPage() {
   const { t } = useTranslation("teaching");
   const confirm = useConfirm();
+  const { confirmLeave } = useUnsavedChanges();
   const toast = useToast();
   const trashedToast = useTrashedToast();
   const { templateId } = useParams();
@@ -684,16 +693,41 @@ export default function CourseTemplateEditorPage() {
   const [invalidField, setInvalidField] = useState("");
   /* 機器分頁要定位的欄位（發布前檢查擋下時設定），見 MachineEditor 的 focusRequest */
   const [machineFocus, setMachineFocus] = useState(null);
+  /* 已定位過的 focusRequest.key：MachineEditor 卸載後也要記得，免得切回機器分頁再定位一次 */
+  const handledMachineFocusKeyRef = useRef(null);
   const nameRef = useRef(null);
+  const descriptionRef = useRef(null);
   /* 已發布的環境不能自動儲存，基本資訊改完要按按鈕才送出 */
   const [basicsDirty, setBasicsDirty] = useState(false);
+  useUnsavedChangesGuard(basicsDirty);
+  /* 區分「剛存好的那份」與「儲存期間又打進來的待存編輯」：onSaved 第二個參數
+     是待存編輯存在時的那份，否則就是剛存好的那份 */
+  const lastScheduledRef = useRef(null);
+  const savingSnapshotRef = useRef(null);
   /* 說明文件上傳進度（{ current, total }），null = 沒在上傳 */
   const [uploadProgress, setUploadProgress] = useState(null);
+  /* 正在離開時停用返回鈕並擋住重複呼叫：等自動儲存的期間連點會各自排一個導航 */
+  const [leaving, setLeaving] = useState(false);
+  const leavingRef = useRef(false);
+  const leaveTimerRef = useRef(null);
+  const mountedRef = useRef(true);
+  useEffect(() => () => {
+    mountedRef.current = false;
+    if (leaveTimerRef.current) { clearTimeout(leaveTimerRef.current); leaveTimerRef.current = null; }
+  }, []);
   async function leaveTo(path) {
-    if (publishingRef.current) return;
+    if (publishingRef.current || leavingRef.current) return;
+    /* 已發布環境的基本資訊只在本地改、沒按儲存就返回會無聲消失：先確認 */
+    if (basicsDirty && !(await confirmLeave())) return;
+    leavingRef.current = true;
+    setLeaving(true);
     await autosaveRef.current?.flush();
+    if (!mountedRef.current) return;
     setClosing(true);
-    setTimeout(() => navigate(path, { state: { returning: true } }), 180);
+    leaveTimerRef.current = setTimeout(() => {
+      leaveTimerRef.current = null;
+      if (mountedRef.current) navigate(path, { state: { returning: true } });
+    }, 180);
   }
   const isNew = !templateId;
   /* 草稿第一次自動儲存後就有真正的 id，那時候就能掛文件了 */
@@ -731,7 +765,11 @@ export default function CourseTemplateEditorPage() {
   const detailQuery = useCourseEnvironmentQuery(session.existingId, { forEditing: true });
   const detailSettled = session.existingId != null && detailQuery.isFetchedAfterMount && !detailQuery.isFetching;
   const detailResult = detailSettled && detailQuery.status === "success" ? detailQuery.data : null;
-  const loadFailed = detailSettled && detailQuery.status === "error" && readySession !== session;
+  /* 新增頁的暫存草稿指到已刪除的環境（404）：清掉草稿、改開空白的新環境，不進錯誤畫面。
+     只有沒有路由 id 且 existingId 來自草稿時才這樣處理，路由上的既有環境照舊顯示可重試的錯誤 */
+  const draftBackedNew = !templateId && session.draft?.id != null && session.draft.id !== "new" && session.existingId === session.draft.id;
+  const staleDraftNotFound = draftBackedNew && detailSettled && detailQuery.status === "error" && readySession !== session && isNotFound(detailQuery.error);
+  const loadFailed = detailSettled && detailQuery.status === "error" && readySession !== session && !staleDraftNotFound;
   const loading = session.existingId != null && readySession !== session && !loadFailed;
   const loadErrorMessage = loadFailed ? detailQuery.error?.message ?? t("CourseTemplateEditorPage.loadTemplateFailed") : null;
 
@@ -741,8 +779,18 @@ export default function CourseTemplateEditorPage() {
   const vmImagesQuery = useVmOsTemplatesQuery();
   const lxcImagesQuery = useLxcOsImagesQuery();
   const pveTemplates = templatesQuery.data?.ready ?? EMPTY;
-  const vmImages = useMemo(() => (vmImagesQuery.data ?? EMPTY).map((item) => ({ value: String(item.vmid), label: t("CourseTemplateEditorPage.vmImageLabel", { name: item.name, vmid: item.vmid, node: item.node }), cores: item.cores, memoryMb: item.memory_mb, diskGb: item.disk_gb })), [vmImagesQuery.data, t]);
-  const lxcImages = useMemo(() => (lxcImagesQuery.data ?? EMPTY).map((item) => ({ value: item.volid, label: item.volid.split("/").pop() ?? item.volid })), [lxcImagesQuery.data]);
+  /* 自訂 VM 的來源只能是已註冊且 ready 的平台範本：後端發布時以 VMID 反查平台範本表，
+     未註冊的 PVE 基礎映像與看不到的範本都會被擋，所以選單只列 ready 的 qemu 範本對應的 VMID */
+  const vmImages = useMemo(() => {
+    const readyQemuVmids = new Set(pveTemplates.filter((item) => String(item.resource_type ?? "").toLowerCase() !== "lxc" && item.pve_vmid != null).map((item) => String(item.pve_vmid)));
+    return (vmImagesQuery.data ?? EMPTY)
+      .filter((item) => readyQemuVmids.has(String(item.vmid)))
+      .map((item) => ({ value: String(item.vmid), name: item.name, label: t("CourseTemplateEditorPage.vmImageLabel", { name: item.name, vmid: item.vmid, node: item.node }), cores: item.cores, memoryMb: item.memory_mb, diskGb: item.disk_gb }));
+  }, [vmImagesQuery.data, pveTemplates, t]);
+  const lxcImages = useMemo(() => (lxcImagesQuery.data ?? EMPTY).map((item) => {
+    const fileName = item.volid.split("/").pop() ?? item.volid;
+    return { value: item.volid, name: stripImageExtension(fileName), label: fileName };
+  }), [lxcImagesQuery.data]);
   const templatesState = templatesQuery.data?.state;
   const templatesNotice = templatesState === "processing"
     ? t("CourseTemplateEditorPage.templatesProcessingNotice")
@@ -776,7 +824,7 @@ export default function CourseTemplateEditorPage() {
 
   /* 用環境資料初始化編輯器並建立這段編輯的自動儲存；ctx 是這段編輯的生命週期（離開時 active=false） */
   function initializeEditor(ctx, value, restored) {
-    if (value.id === "new" && !value.draftRequestId) value = { ...value, draftRequestId: crypto.randomUUID() };
+    if (value.id === "new" && !value.draftRequestId) value = { ...value, draftRequestId: randomUuid() };
     templateRef.current = value;
     setTemplate(value);
     setSaveState(value.id === "new" ? "idle" : "saved");
@@ -784,15 +832,27 @@ export default function CourseTemplateEditorPage() {
       id: value.id === "new" ? null : value.id,
       save: (id, snapshot) => CourseEnvironmentsService.saveDraft(id, snapshot),
       onState: (state, error) => {
+        if (state === "saving") savingSnapshotRef.current = lastScheduledRef.current;
         if (ctx.active) { setSaveState(state); setSaveError(error?.message ?? ""); }
       },
       onSaved: (saved, snapshot) => {
         /* 伺服器那份寫回快取（環境清單那一列跟著換），編輯器自己的內容照下面的規則合併 */
         envCache.update(saved);
         // A response must never replace edits typed while the request ran.
-        const next = { ...(ctx.active ? templateRef.current : snapshot), id: saved.id, versionId: saved.versionId, version: saved.version, updatedAt: saved.updatedAt };
-        if (ctx.active || !autosaveRef.current) {
-          try { sessionStorage.setItem(draftKey, JSON.stringify(next)); } catch { /* Server copy is saved. */ }
+        const base = ctx.active ? templateRef.current : snapshot;
+        const next = { ...base, id: saved.id, versionId: saved.versionId, version: saved.version, updatedAt: saved.updatedAt, ...(saved.files !== undefined ? { files: saved.files } : {}) };
+        /* 儲存期間又有新編輯時，第二個參數是那份待存編輯：草稿還得留著，等它存完再清。
+           否則這份已經存進伺服器，清掉暫存草稿，免得重新整理時用舊草稿蓋掉較新的
+           伺服器內容；新增頁只留已建立的 id，讓重新整理後仍能接回這份環境，但不留內容。 */
+        if (snapshot !== savingSnapshotRef.current) {
+          if (ctx.active || !autosaveRef.current) {
+            try { sessionStorage.setItem(draftKey, JSON.stringify(next)); } catch { /* Server copy is saved. */ }
+          }
+        } else if (ctx.active) {
+          if (templateId) clearDraft();
+          else {
+            try { sessionStorage.setItem(draftKey, JSON.stringify({ id: saved.id, draftRequestId: next.draftRequestId })); } catch { /* Server copy is saved. */ }
+          }
         }
         if (ctx.active) { templateRef.current = next; setTemplate(next); }
       },
@@ -801,6 +861,7 @@ export default function CourseTemplateEditorPage() {
     autosaveRef.current = autosave;
     if (restored && value.status === "draft") {
       try { sessionStorage.setItem(draftKey, JSON.stringify(value)); } catch { /* Server autosave remains available. */ }
+      lastScheduledRef.current = value;
       autosave.schedule(value);
     }
     ctx.ready = true;
@@ -824,13 +885,30 @@ export default function CourseTemplateEditorPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);
 
+  /* 新增頁草稿指到的環境已被刪除：清掉草稿，改開空白的新一段，不讓錯誤畫面一直重現 */
+  useEffect(() => {
+    if (!staleDraftNotFound) return;
+    clearDraft();
+    setLoadSession(createLoadSession(templateId, null));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [staleDraftNotFound, templateId]);
+
   /* 既有環境：這次進頁抓到的那一份回來後初始化一次；之後快取再變（存檔回寫）都不理 */
   useEffect(() => {
     const ctx = sessionCtxRef.current;
     if (!detailResult || !ctx || ctx.session !== session || ctx.ready) return;
-    /* 只有草稿可編輯；已發布版本忽略殘留草稿 */
+    /* 新增頁的草稿指到的環境已不是草稿（例如在別的分頁發布了）：清掉草稿、改開空白的新環境，
+       不把已發布的版本當成這次要新建的環境 */
+    if (!templateId && session.draft && detailResult.status !== "draft") {
+      clearDraft();
+      setLoadSession(createLoadSession(templateId, null));
+      return;
+    }
+    /* 只有草稿可編輯；已發布版本忽略殘留草稿。還原時只取草稿裡可編輯的欄位，
+       伺服器欄位（id、版本、更新時間、文件清單）一律採用剛抓到的那份：
+       上傳或刪除文件後留在草稿裡的舊清單不能蓋掉伺服器上的新清單 */
     if (session.draft && detailResult.status === "draft") {
-      initializeEditor(ctx, { ...session.draft, id: detailResult.id }, true);
+      initializeEditor(ctx, { ...session.draft, id: detailResult.id, versionId: detailResult.versionId, version: detailResult.version, updatedAt: detailResult.updatedAt, files: detailResult.files, status: detailResult.status, classes: detailResult.classes }, true);
       toast.success(t("CourseTemplateEditorPage.draftRestoredMsg"));
     } else {
       initializeEditor(ctx, detailResult, false);
@@ -854,6 +932,7 @@ export default function CourseTemplateEditorPage() {
     templateRef.current = next;
     setTemplate(next);
     try { sessionStorage.setItem(draftKey, JSON.stringify(next)); } catch { /* Autosave still persists to the server. */ }
+    lastScheduledRef.current = next;
     autosaveRef.current?.schedule(next);
   }
   /* 名稱、用途與套用方式存在環境身分上，不在版本裡：發布凍結的是機器設定，不是
@@ -868,6 +947,22 @@ export default function CourseTemplateEditorPage() {
     setBasicsDirty(true);
   }
 
+  /* 後端 EnvironmentCreate／EnvironmentBasicsIn 的長度上限：maxLength 擋住
+     一般輸入，舊草稿或已存入的內容可能已經超長，送出前再檢查一次 */
+  function checkBasicsLength(value) {
+    if (String(value.name ?? "").length > ENV_NAME_MAX_LENGTH) {
+      setInvalidField("nameTooLong");
+      setTimeout(() => focusInvalidField(nameRef.current), 60);
+      return false;
+    }
+    if (String(value.description ?? "").length > ENV_DESCRIPTION_MAX_LENGTH) {
+      setInvalidField("description");
+      setTimeout(() => focusInvalidField(descriptionRef.current), 60);
+      return false;
+    }
+    return true;
+  }
+
   async function saveBasics() {
     if (publishingRef.current) return;
     const next = templateRef.current;
@@ -876,6 +971,7 @@ export default function CourseTemplateEditorPage() {
       setTimeout(() => focusInvalidField(nameRef.current), 60);
       return;
     }
+    if (!checkBasicsLength(next)) return;
     setSaving(true);
     try {
       const saved = await CourseEnvironmentsService.saveBasics(next.id, next);
@@ -976,6 +1072,7 @@ export default function CourseTemplateEditorPage() {
       setTimeout(() => focusInvalidField(nameRef.current), 60);
       return false;
     }
+    if (!checkBasicsLength(template)) { changeTab("basic"); return false; }
     if (template.nodes.length === 0) { changeTab("machines"); toast.error(t("CourseTemplateEditorPage.needAtLeastOneMachineReason")); return false; }
     if (template.nodes.length > MAX_MACHINES) { changeTab("machines"); toast.error(t("CourseTemplateEditorPage.maxThreeMachinesReason")); return false; }
     /* 以下幾項後端發布時也會擋；先在這裡說清楚是哪一台、哪一項 */
@@ -1001,7 +1098,10 @@ export default function CourseTemplateEditorPage() {
   }
 
   async function publish() {
-    if (publishingRef.current || !autosaveRef.current || !validateBeforeSave()) return;
+    /* 卸載清理會把 autosaveRef.current 設成 null：開始時先存成區域變數，
+       之後一律用它，免得 flush 完成後讀到 null 拋出 TypeError */
+    const autosave = autosaveRef.current;
+    if (publishingRef.current || !autosave || !validateBeforeSave()) return;
     publishingRef.current = true;
     setSaving(true);
     try {
@@ -1010,34 +1110,39 @@ export default function CourseTemplateEditorPage() {
         message: t("CourseTemplateEditorPage.publishConfirmMessage"),
         confirmText: t("CourseTemplateEditorPage.publishLabel"),
       });
-      if (!ok) return;
-      autosaveRef.current.schedule(templateRef.current);
-      if (!(await autosaveRef.current.flush())) return;
-      const published = await CourseEnvironmentsService.publish(autosaveRef.current.getId());
+      if (!ok || !mountedRef.current) return;
+      lastScheduledRef.current = templateRef.current;
+      autosave.schedule(templateRef.current);
+      if (!(await autosave.flush())) return;
+      if (!mountedRef.current) return;
+      const environmentId = autosave.getId();
+      if (!environmentId) return;
+      const published = await CourseEnvironmentsService.publish(environmentId);
+      if (!mountedRef.current) return;
       envCache.update(published);
       clearDraft();
       templateRef.current = published;
       setTemplate(published);
-      const destination = template.usageScope === "quick_practice"
+      const destination = templateRef.current.usageScope === "quick_practice"
         ? t("CourseTemplateEditorPage.destQuickPractice")
-        : template.usageScope === "both"
+        : templateRef.current.usageScope === "both"
           ? t("CourseTemplateEditorPage.destBoth")
           : t("CourseTemplateEditorPage.destClassManagement");
       toast.success(t("CourseTemplateEditorPage.publishedMsg", { destination }));
       if (returnTo) navigate(returnTo, { state: { createdTemplateId: published.id } });
       else if (isNew) navigate(`/course-template-management/${published.id}`, { replace: true });
-    } catch (reason) { toast.error(reason?.message ?? t("CourseTemplateEditorPage.publishFailed")); }
-    finally { publishingRef.current = false; setSaving(false); }
+    } catch (reason) { if (mountedRef.current) toast.error(reason?.message ?? t("CourseTemplateEditorPage.publishFailed")); }
+    finally { publishingRef.current = false; if (mountedRef.current) setSaving(false); }
   }
   if (loading) return <LoadingState fullPage text={t("CourseTemplateEditorPage.loadingTemplateText")} />;
   /* 讀不到既有環境時不畫空白編輯器：在空白表單上打的字會寫進這個環境的暫存草稿，
      下次進來還原時會連同空的機器清單一起自動儲存，蓋掉伺服器上的草稿 */
   if (loadFailed) return <div className={styles.page}>
-    <PageHeader title={t("CourseTemplateEditorPage.loadTemplateFailed")}><div className={styles.pageActions}><button type="button" className={`${styles.btnSecondary} ${styles.backBtn}`} onClick={() => leaveTo(returnTo ?? "/course-template-management")}><MIcon name="arrow_back" size={18} />{t("CourseTemplateEditorPage.backBtn")}</button></div></PageHeader>
+    <PageHeader title={t("CourseTemplateEditorPage.loadTemplateFailed")}><div className={styles.pageActions}><button type="button" className={`${styles.btnSecondary} ${styles.backBtn}`} disabled={leaving} onClick={() => leaveTo(returnTo ?? "/course-template-management")}><MIcon name="arrow_back" size={18} />{t("CourseTemplateEditorPage.backBtn")}</button></div></PageHeader>
     <section className={styles.card}><ErrorState onRetry={() => detailQuery.refetch()} /></section>
   </div>;
   return <div className={`${styles.page} ${tab === "machines" ? styles.editorPageLocked : ""} ${closing ? styles.animSlideOutRight : styles.animSlideInRight}`}>
-    <PageHeader title={isNew ? t("CourseTemplateEditorPage.createTemplateTitle") : (template.name.trim() || t("CourseTemplateEditorPage.unnamedEnv"))} subtitle={isNew ? undefined : `v${template.version} · ${template.updatedAt}`}><div className={styles.pageActions}><button type="button" className={`${styles.btnSecondary} ${styles.backBtn}`} onClick={() => leaveTo(returnTo ?? "/course-template-management")}><MIcon name="arrow_back" size={18} />{t("CourseTemplateEditorPage.backBtn")}</button></div></PageHeader>
+    <PageHeader title={isNew ? t("CourseTemplateEditorPage.createTemplateTitle") : (template.name.trim() || t("CourseTemplateEditorPage.unnamedEnv"))} subtitle={isNew ? undefined : `v${template.version} · ${template.updatedAt}`}><div className={styles.pageActions}><button type="button" className={`${styles.btnSecondary} ${styles.backBtn}`} disabled={leaving} onClick={() => leaveTo(returnTo ?? "/course-template-management")}><MIcon name="arrow_back" size={18} />{t("CourseTemplateEditorPage.backBtn")}</button></div></PageHeader>
     {template.status === "draft" && saveState === "error" && <p className={styles.saveErrorNotice} role="alert">
       <MIcon name="cloud_off" size={17} />
       <span>{t("CourseTemplateEditorPage.autosave.error")}{saveError && ` ${saveError}`}</span>
@@ -1050,7 +1155,7 @@ export default function CourseTemplateEditorPage() {
       activeKey={tab}
       onSelect={changeTab}
     />
-    {tab === "basic" && <section className={styles.card}><div className={styles.formGrid}><label className={styles.field} data-guide="course-tpl-editor-name"><span>{t("CourseTemplateEditorPage.fieldEnvName")}</span><input ref={nameRef} className={invalidField === "name" ? styles.fieldInvalid : undefined} aria-invalid={invalidField === "name"} aria-errormessage={invalidField === "name" ? "env-name-error" : undefined} disabled={saving} value={template.name} onChange={(event) => { updateBasics({ name: event.target.value }); if (invalidField === "name") setInvalidField(""); }} placeholder={t("CourseTemplateEditorPage.envNamePlaceholder")} />{invalidField === "name" && <em id="env-name-error" className={styles.fieldError}>{t("CourseTemplateEditorPage.nameRequiredError")}</em>}</label><label className={styles.field} data-guide="course-tpl-editor-usage"><span>{t("CourseTemplateEditorPage.fieldUsageScope")}</span><select disabled={saving} value={template.usageScope ?? "course"} onChange={(event) => updateBasics({ usageScope: event.target.value })}><option value="course">{t("CourseTemplateEditorPage.usageScopeCourseOnly")}</option><option value="quick_practice">{t("CourseTemplateEditorPage.usageScopeQuickPracticeOnly")}</option><option value="both">{t("CourseTemplateEditorPage.usageScopeBoth")}</option></select></label><label className={`${styles.field} ${styles.fieldFull}`}><span>{t("CourseTemplateEditorPage.fieldEnvDescription")}</span><textarea disabled={saving} rows={6} value={template.description ?? ""} onChange={(event) => updateBasics({ description: event.target.value })} /></label>
+    {tab === "basic" && <section className={styles.card}><div className={styles.formGrid}><label className={styles.field} data-guide="course-tpl-editor-name"><span>{t("CourseTemplateEditorPage.fieldEnvName")}</span><input ref={nameRef} className={invalidField === "name" || invalidField === "nameTooLong" ? styles.fieldInvalid : undefined} aria-invalid={invalidField === "name" || invalidField === "nameTooLong" || undefined} aria-errormessage={invalidField === "name" || invalidField === "nameTooLong" ? "env-name-error" : undefined} disabled={saving} maxLength={ENV_NAME_MAX_LENGTH} value={template.name} onChange={(event) => { updateBasics({ name: event.target.value }); if (invalidField === "name" || invalidField === "nameTooLong") setInvalidField(""); }} placeholder={t("CourseTemplateEditorPage.envNamePlaceholder")} />{invalidField === "name" && <em id="env-name-error" className={styles.fieldError}>{t("CourseTemplateEditorPage.nameRequiredError")}</em>}{invalidField === "nameTooLong" && <em id="env-name-error" className={styles.fieldError}>{t("CourseTemplateEditorPage.nameTooLongError")}</em>}</label><label className={styles.field} data-guide="course-tpl-editor-usage"><span>{t("CourseTemplateEditorPage.fieldUsageScope")}</span><select disabled={saving} value={template.usageScope ?? "course"} onChange={(event) => updateBasics({ usageScope: event.target.value })}><option value="course">{t("CourseTemplateEditorPage.usageScopeCourseOnly")}</option><option value="quick_practice">{t("CourseTemplateEditorPage.usageScopeQuickPracticeOnly")}</option><option value="both">{t("CourseTemplateEditorPage.usageScopeBoth")}</option></select></label><label className={`${styles.field} ${styles.fieldFull}`}><span>{t("CourseTemplateEditorPage.fieldEnvDescription")}</span><textarea ref={descriptionRef} className={invalidField === "description" ? styles.fieldInvalid : undefined} aria-invalid={invalidField === "description" || undefined} aria-errormessage={invalidField === "description" ? "env-description-error" : undefined} disabled={saving} maxLength={ENV_DESCRIPTION_MAX_LENGTH} rows={6} value={template.description ?? ""} onChange={(event) => { updateBasics({ description: event.target.value }); if (invalidField === "description") setInvalidField(""); }} />{invalidField === "description" && <em id="env-description-error" className={styles.fieldError}>{t("CourseTemplateEditorPage.descriptionTooLongError")}</em>}</label>
 
       {/* 說明文件是基本資訊的一個滿寬欄位：放在 formGrid 裡才吃得到卡片內距、跟上面的欄位對齊 */}
       <div className={`${styles.fileSection} ${styles.fieldFull}`} data-guide="course-tpl-editor-files">
@@ -1078,6 +1183,6 @@ export default function CourseTemplateEditorPage() {
       {template.status !== "draft" && <p className={`${styles.inspectorHint} ${styles.fieldFull}`}>{t("CourseTemplateEditorPage.basicsEditableHint")}</p>}
       </div>
 <div className={styles.actionFooter}>{template.status !== "draft" && <button type="button" className={styles.btnPrimary} data-guide="course-tpl-editor-save-basics" disabled={saving || !basicsDirty} onClick={saveBasics}><MIcon name="save" size={16} />{t("CourseTemplateEditorPage.saveBasicsBtn")}</button>}<button type="button" className={template.status === "draft" ? styles.btnPrimary : styles.btnSecondary} {...(template.status === "draft" ? { "data-guide": "course-tpl-editor-to-machines" } : { "data-guide": "course-tpl-editor-view-machines" })} onClick={() => changeTab("machines")}>{t("CourseTemplateEditorPage.viewMachineConfigBtn")}<MIcon name="arrow_forward" size={16} /></button></div></section>}
-    {tab === "machines" && <MachineEditor value={template.nodes} edges={template.edges ?? []} publications={template.publications ?? []} onChange={(nodes) => update({ nodes })} onEdgesChange={(edges) => update({ edges })} onPublicationsChange={(publications) => update({ publications })} pveTemplates={pveTemplates} vmImages={vmImages} lxcImages={lxcImages} zones={zones} sourceNotice={sourceNotice} locked={locked} frozen={template.status !== "draft"} focusRequest={machineFocus} actions={template.status === "draft" && <button type="button" className={styles.btnPrimary} data-guide="course-tpl-editor-publish" disabled={saving || closing} onClick={publish}><MIcon name="publish" size={16} />{saving ? t("CourseTemplateEditorPage.publishing") : t("CourseTemplateEditorPage.publishLabel")}</button>} />}
+    {tab === "machines" && <MachineEditor value={template.nodes} edges={template.edges ?? []} publications={template.publications ?? []} onChange={(nodes) => update({ nodes })} onEdgesChange={(edges) => update({ edges })} onPublicationsChange={(publications) => update({ publications })} pveTemplates={pveTemplates} vmImages={vmImages} lxcImages={lxcImages} zones={zones} sourceNotice={sourceNotice} locked={locked} frozen={template.status !== "draft"} focusRequest={machineFocus} handledFocusKey={handledMachineFocusKeyRef.current} onFocusHandled={(key) => { handledMachineFocusKeyRef.current = key; }} actions={template.status === "draft" && <button type="button" className={styles.btnPrimary} data-guide="course-tpl-editor-publish" disabled={saving || closing} onClick={publish}><MIcon name="publish" size={16} />{saving ? t("CourseTemplateEditorPage.publishing") : t("CourseTemplateEditorPage.publishLabel")}</button>} />}
   </div>;
 }

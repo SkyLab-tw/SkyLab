@@ -419,13 +419,14 @@ function DemoMonitoring({ t, toolbar }) {
             <RrdChart data={data} series={[{ key: "memory", label: t("MonitoringTab.seriesMemory"), color: "--color-success" }]} unit="%" height={260} />
           )}
           {chartTab === "network" && (
+            /* 示範資料的 netin／netout 是每秒速率（KB/s），不是累計量，單位要帶 /s */
             <RrdChart
               data={data}
               series={[
                 { key: "netin",  label: t("MonitoringTab.seriesDownload"), color: "--color-info" },
                 { key: "netout", label: t("MonitoringTab.seriesUpload"), color: "--color-danger" },
               ]}
-              unit="KB"
+              unit="KB/s"
               height={260}
             />
           )}

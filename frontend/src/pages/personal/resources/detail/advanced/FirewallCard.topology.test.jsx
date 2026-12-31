@@ -123,6 +123,48 @@ test("clicking a connection to a machine I manage offers delete, which removes i
   expect(canvas.props.selectedEdgeId).toBeNull();
 });
 
+test("deleting lists the reverse direction that is removed together, and a failed deletion refreshes", async () => {
+  fw.getVmTopology.mockResolvedValue({
+    ...TOPOLOGY,
+    edges: [
+      ...TOPOLOGY.edges,
+      { source_vmid: 201, target_vmid: 101, direction: "one_way", ports: [{ port: 22, protocol: "tcp" }] },
+    ],
+  });
+  await renderCard();
+  await selectEdge(EDGE_TO_OWN);
+  await act(async () => { deleteButton().click(); });
+  await flush();
+  /* 語系替身只回 key，參數（反向 port）不會出現在訊息裡，只驗有帶反向那一行 */
+  expect(confirmState.calls[0].message).toContain("FirewallPage.deleteConnectionReverse");
+
+  /* 失敗時也要重抓（getVmTopology 再被呼叫一次），畫面不要停在刪除前的舊狀態 */
+  fw.deleteConnection.mockRejectedValueOnce(new Error("timeout"));
+  fw.getVmTopology.mockClear();
+  await selectEdge(EDGE_TO_OWN);
+  await act(async () => { deleteButton().click(); });
+  await flush();
+  expect(toast.error).toHaveBeenCalledWith("timeout");
+  expect(fw.getVmTopology).toHaveBeenCalled();
+});
+
+test("an inbound service offers editing, prefilled from the selected port", async () => {
+  fw.getVmTopology.mockResolvedValue({
+    ...TOPOLOGY,
+    edges: [
+      { source_vmid: null, target_vmid: 101, direction: "one_way", ports: [{ port: 80, protocol: "tcp", domain: "app.example.com", enable_https: true }] },
+    ],
+  });
+  await renderCard();
+  await selectEdge("edge-gateway-101");
+  const editButton = [...host.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "ConnectionPanel.editService");
+  expect(editButton).toBeTruthy();
+  await act(async () => { editButton.click(); });
+  await flush();
+  expect(dialog.props.fixedVmid).toBe(101);
+  expect(dialog.props.service).toMatchObject({ port: 80, domain: "app.example.com", mode: "domain" });
+});
+
 test("a connection whose other end belongs to someone else can only be viewed, with the reason shown", async () => {
   await renderCard();
 
@@ -166,4 +208,28 @@ test("dragging to someone else's machine is refused with the reason instead of o
 
   expect(toast.error).toHaveBeenCalledWith("FirewallCard.blockedPeer");
   expect(dialog.props).toBeNull();
+});
+
+test("a manual edge beside a managed edge to the same machine opens its panel with delete, managed stays locked", async () => {
+  fw.getVmTopology.mockResolvedValue({
+    nodes: [
+      { vmid: 100, name: "web-01", node_type: "vm", can_manage: true },
+      { vmid: 200, name: "db-01", node_type: "vm", can_manage: true },
+      { vmid: 101, name: "web-01", node_type: "vm", can_manage: true },
+      { vmid: null, name: "Internet", node_type: "gateway" },
+    ],
+    edges: [
+      { source_vmid: 100, target_vmid: 200, direction: "one_way", topology_managed: true, ports: [{ port: 3306, protocol: "tcp" }] },
+      { source_vmid: 100, target_vmid: 200, direction: "one_way", ports: [{ port: 8080, protocol: "tcp" }] },
+    ],
+  });
+  await renderCard();
+
+  /* 手動那條排第二，id 不可只由兩端決定，否則面板找不到它 */
+  await selectEdge("edge-100-200");
+  expect(deleteButton()).toBeTruthy();
+
+  await selectEdge("edge-100-200-managed");
+  expect(deleteButton()).toBeUndefined();
+  expect(host.textContent).toContain("FirewallCard.edgeLockedManaged");
 });

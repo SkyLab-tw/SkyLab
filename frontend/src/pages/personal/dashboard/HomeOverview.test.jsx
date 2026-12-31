@@ -119,6 +119,43 @@ it("disables unavailable machines and distinguishes failed loads from empty data
   expect(host.textContent).not.toContain("StudentCoursesPage.emptyTitle");
 });
 
+it("shows scheduled, paused and deleting machines with their own labels and disabled actions", async () => {
+  await render({ resources: [
+    { vmid: 301, name: "Next week lab", type: "lxc", status: "scheduled", can_control: false },
+    { vmid: 302, name: "Paused lab", type: "lxc", status: "paused", can_control: true },
+    { vmid: 303, name: "Removing lab", type: "lxc", status: "deleting", can_control: false },
+  ] });
+  const cards = [...host.querySelectorAll("article")];
+  expect(cards[0].textContent).toContain("HomeOverview.machineStatus.scheduled");
+  expect(cards[0].textContent).toContain("HomeOverview.actionScheduled");
+  expect(cards[1].textContent).toContain("HomeOverview.machineStatus.paused");
+  expect(cards[1].textContent).toContain("HomeOverview.actionPaused");
+  expect(cards[2].textContent).toContain("HomeOverview.machineStatus.deleting");
+  expect(cards[2].textContent).toContain("HomeOverview.actionDeleting");
+  expect(host.textContent).not.toContain("HomeOverview.machineStatus.unknown");
+  for (const card of cards) {
+    const launch = [...card.querySelectorAll("button")].find((button) => button.textContent.includes("HomeOverview.action"));
+    expect(launch.disabled).toBe(true);
+  }
+});
+
+it("disables launch and shutdown for a running class machine when can_control is false", async () => {
+  const onShutdownMachine = vi.fn();
+  await render({ resources: [
+    { vmid: 401, name: "Class lab", type: "lxc", status: "running", can_control: false },
+    { vmid: 402, name: "Own lab", type: "lxc", status: "running", can_control: true },
+  ], onShutdownMachine });
+  const cards = [...host.querySelectorAll("article")];
+  const launch = [...cards[0].querySelectorAll("button")].find((button) => button.textContent.includes("HomeOverview.actionControlUnavailable"));
+  expect(launch).toBeDefined();
+  expect(launch.disabled).toBe(true);
+  expect(launch.getAttribute("title")).toBe("HomeOverview.controlUnavailableHint");
+  expect(cards[0].querySelector('[aria-label="HomeOverview.shutdownAria"]')).toBeNull();
+  const ownLaunch = [...cards[1].querySelectorAll("button")].find((button) => button.textContent.includes("StudentHomePage.actionEnter"));
+  expect(ownLaunch.disabled).toBe(false);
+  expect(cards[1].querySelector('[aria-label="HomeOverview.shutdownAria"]')).not.toBeNull();
+});
+
 it("shows only the first four machines in resource order", async () => {
   await render({ resources: Array.from({ length: 6 }, (_, index) => ({
     vmid: 101 + index, name: `Machine ${index + 1}`, type: "lxc", status: "running",
@@ -192,6 +229,20 @@ it("prints each course as a ticket with only the schedule fields the API has", a
   const pattern = (node) => [...node.querySelector('[class*="barcode"]').children].map((bar) => bar.style.flexGrow).join(",");
   expect(practice.querySelector('[class*="barcode"]').children).toHaveLength(47);
   expect(pattern(practice)).not.toBe(pattern(live));
+});
+
+it("prints ticket times in Asia/Taipei even when the browser timezone differs", async () => {
+  vi.useFakeTimers({ now: new Date("2026-09-30T15:22:00+08:00"), toFake: ["Date"] });
+  try {
+    await render({ courses: [{
+      id: "course-tz", title: "時區票券", state: "now", teacher: "林致遠", location: "E301",
+      session_date: "2026-09-30", start_at: "2026-09-30T14:10:00+08:00", end_at: "2026-09-30T17:00:00+08:00",
+    }] });
+  } finally {
+    vi.useRealTimers();
+  }
+  const ticket = [...host.querySelectorAll("button")].find((button) => button.textContent.includes("時區票券"));
+  expect(ticket.textContent).toContain("14:10–17:00");
 });
 
 it("files each quick-practice machine as a sheet in the environment's folder", async () => {

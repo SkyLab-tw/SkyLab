@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import PasswordRules from "../../components/PasswordRules/PasswordRules";
 import { AccountService } from "../../services/account";
@@ -10,19 +10,38 @@ import styles from "./LoginPage.module.scss";
 
 function VerifySignupBody() {
   const { t } = useTranslation("login");
-  const { loading, error, fail, run } = useOctoSubmit();
+  const { loading, error, fail, run, setError } = useOctoSubmit();
   const [token, setToken] = useState(null);
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [outcome, setOutcome] = useState(""); // "" | "success" | "pending_review"
   const [submitted, setSubmitted] = useState(false);
+  const tokenRef = useRef(null);
 
+  /* token 在 hash 裡，同一個分頁再貼上新連結時瀏覽器只做錨點跳轉、元件不會重新掛載，
+     所以要監聽 hashchange：換到新 token 時換掉 state，並清掉上一個 token 留下的
+     結果、錯誤與已輸入的密碼。replaceState 清 hash 不會觸發 hashchange，不會自己重入。 */
   useEffect(() => {
-    const url = new URL(window.location.href);
-    setToken(new URLSearchParams(url.hash.slice(1)).get("token") || "");
-    url.hash = "";
-    window.history.replaceState(window.history.state, "", url);
-  }, []);
+    const applyHashToken = () => {
+      const url = new URL(window.location.href);
+      const nextToken = new URLSearchParams(url.hash.slice(1)).get("token") || "";
+      /* 已持有 token 時又收到空 hash（例如清 hash 的動作觸發的事件）不要把 token 洗掉 */
+      if (!nextToken && tokenRef.current) return;
+      url.hash = "";
+      window.history.replaceState(window.history.state, "", url);
+      if (nextToken === tokenRef.current) return;
+      tokenRef.current = nextToken;
+      setToken(nextToken);
+      setOutcome("");
+      setSubmitted(false);
+      setPassword("");
+      setConfirm("");
+      setError("");
+    };
+    applyHashToken();
+    window.addEventListener("hashchange", applyHashToken);
+    return () => window.removeEventListener("hashchange", applyHashToken);
+  }, [setError]);
 
   const submit = async (event) => {
     event.preventDefault();

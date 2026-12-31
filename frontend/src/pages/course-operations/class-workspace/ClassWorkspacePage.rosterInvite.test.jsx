@@ -206,6 +206,36 @@ test("匯入 CSV 有信箱還沒有帳號時，帶進加入學生的視窗讓老
   expect(inviteNotice().textContent).toContain(tt("UnregisteredInvite.title", { count: 2 }));
 });
 
+test("加入送出中：標題列的 × 與取消都不能關視窗，請求完成才關", async () => {
+  let resolveAdd;
+  const addStudents = vi.spyOn(TeachingClassesService, "addStudents")
+    .mockImplementation(() => new Promise((resolve) => { resolveAdd = resolve; }));
+  const { container } = await mount();
+
+  await openAddDialog(container);
+  typeInto(dialogTextarea(), "ben@example.com");
+  await act(async () => {
+    dialogTextarea().closest("form").requestSubmit();
+    await settle();
+  });
+  expect(addStudents).toHaveBeenCalledTimes(1);
+
+  const closeButton = document.body.querySelector(`button[aria-label="${tt("ClassWorkspacePage.closeAriaLabel")}"]`);
+  const cancelButton = findButton(document.body, tt("ClassWorkspacePage.cancelBtn"));
+  expect(closeButton.disabled).toBe(true);
+  expect(cancelButton.disabled).toBe(true);
+
+  await act(async () => {
+    resolveAdd({ added: 1, not_found: [], invalid_role: [], class: { id: "c1" } });
+    await settle();
+  });
+  /* 關閉有離場動畫：等視窗卸載，期間 × 與取消應已恢復可用 */
+  for (let attempt = 0; attempt < 10 && dialogTextarea(); attempt += 1) {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+  }
+  expect(dialogTextarea()).toBeNull();
+});
+
 test("名單上還沒註冊的學生有標記，已註冊的沒有", async () => {
   const { container } = await mount([
     AMY,

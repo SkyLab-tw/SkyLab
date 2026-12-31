@@ -16,16 +16,20 @@ const mocks = vi.hoisted(() => ({
   navigate: vi.fn(),
   confirm: vi.fn(),
   t: (key, opts) => (opts?.count !== undefined ? `${key}:${opts.count}` : key),
-  toast: { success: vi.fn(), error: vi.fn() },
+  toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
 }));
 
-vi.mock("../../../services/resources", () => ({
-  ResourcesService: {
-    listAll: mocks.listAll,
-    batchActionInChunks: mocks.batchActionInChunks,
-    delete: mocks.deleteResource,
-  },
-}));
+vi.mock("../../../services/resources", async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    ResourcesService: {
+      listAll: mocks.listAll,
+      batchActionInChunks: mocks.batchActionInChunks,
+      delete: mocks.deleteResource,
+    },
+  };
+});
 vi.mock("../../../services/quickPractice", () => ({
   QuickPracticeService: { listAllSessions: mocks.listAllSessions },
 }));
@@ -145,6 +149,18 @@ describe("ResourceMgmtPage expiry column", () => {
   });
 });
 
+describe("ResourceMgmtPage deleting status", () => {
+  test("刪除中的機器顯示翻譯好的「刪除中」，不顯示原始狀態字串", async () => {
+    mocks.listAll.mockResolvedValueOnce([
+      vm(101, { status: "deleting", can_control: false }),
+    ]);
+    await renderPage();
+
+    expect(rowOf("vm-101").textContent).toContain("ResourceMgmtPage.statusDeleting");
+    expect(rowOf("vm-101").textContent).not.toContain("deleting");
+  });
+});
+
 describe("ResourceMgmtPage", () => {
   test("Create resource opens the request form, not just the request list", async () => {
     mocks.listAll.mockResolvedValueOnce([]);
@@ -196,6 +212,181 @@ describe("ResourceMgmtPage", () => {
     expect(mocks.batchActionInChunks).toHaveBeenCalledWith([101, 102], "start");
     expect(mocks.toast.success).not.toHaveBeenCalled();
     expect(mocks.toast.error).toHaveBeenCalledWith("ResourceMgmtPage.batchPartialFailToast");
+  });
+
+  test("group 'start all' with only unknown results warns instead of erroring", async () => {
+    mocks.listAll.mockResolvedValue([]);
+    mocks.buildEnvironmentGroups.mockReturnValue([{
+      id: "course:1",
+      kind: "course",
+      title: "課程 A",
+      timingLabel: "—",
+      nodeLabel: "pve1",
+      machines: [
+        { id: "m1", vmid: 101, requestId: 1, status: "stopped", resource: { vmid: 101, status: "stopped" } },
+        { id: "m2", vmid: 102, requestId: 2, status: "stopped", resource: { vmid: 102, status: "stopped" } },
+      ],
+    }]);
+    mocks.batchActionInChunks.mockResolvedValue({
+      total: 2, succeeded: 1, failed: 1, unknown: 1,
+      results: [
+        { vmid: 101, success: true },
+        { vmid: 102, success: false, unknown: true, message: "請求逾時" },
+      ],
+    });
+
+    await act(async () => { root.render(withQueryClient(<ResourceMgmtPage />, client)); });
+    await flush();
+
+    const menuBtn = host.querySelector('button[aria-label="ResourceMgmtPage.groupPowerTitle"]');
+    await act(async () => { menuBtn.click(); });
+    const startAll = host.querySelector('button[data-action="start"]');
+    await act(async () => { startAll.click(); });
+    await flush();
+
+    expect(mocks.toast.warning).toHaveBeenCalledTimes(1);
+    const message = mocks.toast.warning.mock.calls[0][0];
+    expect(message).toContain("ResourceMgmtPage.groupCommandSent");
+    expect(message).toContain("BatchResult.unknownStillProcessing:1");
+    expect(mocks.toast.error).not.toHaveBeenCalled();
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+  });
+
+  test("group 'start all' with both failures and unknown results counts only real failures", async () => {
+    mocks.listAll.mockResolvedValue([]);
+    mocks.buildEnvironmentGroups.mockReturnValue([{
+      id: "course:1",
+      kind: "course",
+      title: "課程 A",
+      timingLabel: "—",
+      nodeLabel: "pve1",
+      machines: [
+        { id: "m1", vmid: 101, requestId: 1, status: "stopped", resource: { vmid: 101, status: "stopped" } },
+        { id: "m2", vmid: 102, requestId: 2, status: "stopped", resource: { vmid: 102, status: "stopped" } },
+        { id: "m3", vmid: 103, requestId: 3, status: "stopped", resource: { vmid: 103, status: "stopped" } },
+      ],
+    }]);
+    mocks.batchActionInChunks.mockResolvedValue({
+      total: 3, succeeded: 1, failed: 2, unknown: 1,
+      results: [
+        { vmid: 101, success: true },
+        { vmid: 102, success: false, message: "時段已結束" },
+        { vmid: 103, success: false, unknown: true, message: "請求逾時" },
+      ],
+    });
+
+    await act(async () => { root.render(withQueryClient(<ResourceMgmtPage />, client)); });
+    await flush();
+
+    const menuBtn = host.querySelector('button[aria-label="ResourceMgmtPage.groupPowerTitle"]');
+    await act(async () => { menuBtn.click(); });
+    const startAll = host.querySelector('button[data-action="start"]');
+    await act(async () => { startAll.click(); });
+    await flush();
+
+    expect(mocks.toast.warning).toHaveBeenCalledTimes(1);
+    const message = mocks.toast.warning.mock.calls[0][0];
+    expect(message).toContain("ResourceMgmtPage.batchPartialFailToast");
+    expect(message).toContain("BatchResult.unknownStillProcessing:1");
+    expect(mocks.toast.error).not.toHaveBeenCalled();
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+  });
+
+  test("回收中的練習機器顯示翻譯好的狀態，不顯示原始狀態代碼", async () => {
+    mocks.listAll.mockResolvedValue([]);
+    mocks.buildEnvironmentGroups.mockReturnValue([{
+      id: "quick:1",
+      kind: "quick_practice",
+      title: "練習 A",
+      timingLabel: "—",
+      nodeLabel: "pve1",
+      machines: [
+        { id: "m1", name: "lab-01", type: "qemu", status: "stopping", ip: "N/A", node: "—", os: "—", role: "—" },
+        { id: "m2", name: "lab-02", type: "qemu", status: "reclaiming", ip: "N/A", node: "—", os: "—", role: "—" },
+        { id: "m3", name: "lab-03", type: "qemu", status: "reclaimed", ip: "N/A", node: "—", os: "—", role: "—" },
+      ],
+    }]);
+
+    await renderPage();
+
+    expect(rowOf("lab-01").textContent).toContain("ResourceMgmtPage.statusStopping");
+    expect(rowOf("lab-02").textContent).toContain("ResourceMgmtPage.statusReclaiming");
+    expect(rowOf("lab-03").textContent).toContain("ResourceMgmtPage.statusReclaimed");
+    expect(rowOf("lab-02").textContent).not.toContain("reclaiming");
+  });
+
+  async function openGroupMenuAndClick(action) {
+    const menuBtn = host.querySelector('button[aria-label="ResourceMgmtPage.groupPowerTitle"]');
+    await act(async () => { menuBtn.click(); });
+    await act(async () => { host.querySelector(`button[data-action="${action}"]`).click(); });
+    await flush();
+  }
+
+  test("整組關機只送執行中的機器，已關機的不送，結果提示略過台數", async () => {
+    mocks.listAll.mockResolvedValue([]);
+    mocks.buildEnvironmentGroups.mockReturnValue([{
+      id: "course:1",
+      kind: "course",
+      title: "課程 A",
+      timingLabel: "—",
+      nodeLabel: "pve1",
+      machines: [
+        { id: "m1", vmid: 101, requestId: 1, name: "web", status: "running", type: "qemu", resource: { vmid: 101, status: "running" } },
+        { id: "m2", vmid: 102, requestId: 2, name: "db", status: "stopped", type: "qemu", resource: { vmid: 102, status: "stopped" } },
+        { id: "m3", vmid: 103, requestId: 3, name: "cache", status: "stopped", type: "qemu", resource: { vmid: 103, status: "stopped" } },
+      ],
+    }]);
+    mocks.batchActionInChunks.mockResolvedValue({ total: 1, succeeded: 1, failed: 0, results: [] });
+
+    await renderPage();
+    await openGroupMenuAndClick("shutdown");
+
+    expect(mocks.batchActionInChunks).toHaveBeenCalledWith([101], "shutdown");
+    expect(mocks.toast.success).toHaveBeenCalledWith("ResourceMgmtPage.groupCommandSkippedToast");
+    expect(mocks.toast.error).not.toHaveBeenCalled();
+  });
+
+  test("整組開機只送已關機的機器，執行中的不送", async () => {
+    mocks.listAll.mockResolvedValue([]);
+    mocks.buildEnvironmentGroups.mockReturnValue([{
+      id: "course:1",
+      kind: "course",
+      title: "課程 A",
+      timingLabel: "—",
+      nodeLabel: "pve1",
+      machines: [
+        { id: "m1", vmid: 101, requestId: 1, name: "web", status: "running", type: "qemu", resource: { vmid: 101, status: "running" } },
+        { id: "m2", vmid: 102, requestId: 2, name: "db", status: "stopped", type: "qemu", resource: { vmid: 102, status: "stopped" } },
+        { id: "m3", vmid: 103, requestId: 3, name: "cache", status: "paused", type: "qemu", resource: { vmid: 103, status: "paused" } },
+      ],
+    }]);
+    mocks.batchActionInChunks.mockResolvedValue({ total: 2, succeeded: 2, failed: 0, results: [] });
+
+    await renderPage();
+    await openGroupMenuAndClick("start");
+
+    expect(mocks.batchActionInChunks).toHaveBeenCalledWith([102, 103], "start");
+    expect(mocks.toast.success).toHaveBeenCalledWith("ResourceMgmtPage.groupCommandSkippedToast");
+  });
+
+  test("一台都不適用的整組關機不送出任何請求", async () => {
+    mocks.listAll.mockResolvedValue([]);
+    mocks.buildEnvironmentGroups.mockReturnValue([{
+      id: "course:1",
+      kind: "course",
+      title: "課程 A",
+      timingLabel: "—",
+      nodeLabel: "pve1",
+      machines: [
+        { id: "m1", vmid: 101, requestId: 1, name: "web", status: "stopped", type: "qemu", resource: { vmid: 101, status: "stopped" } },
+        { id: "m2", vmid: 102, requestId: 2, name: "db", status: "stopped", type: "qemu", resource: { vmid: 102, status: "stopped" } },
+      ],
+    }]);
+
+    await renderPage();
+    await openGroupMenuAndClick("shutdown");
+
+    expect(mocks.batchActionInChunks).not.toHaveBeenCalled();
   });
 
   test("a group keeps its expanded/collapsed state after leaving and returning to the page", async () => {

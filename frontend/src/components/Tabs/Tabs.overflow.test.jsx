@@ -24,8 +24,7 @@ const OPTIONS = [
 let host;
 let root;
 let available;
-let resizeCallback;
-let observed;
+let resizeObservers;
 let changes;
 const originalResizeObserver = globalThis.ResizeObserver;
 const originalRect = HTMLElement.prototype.getBoundingClientRect;
@@ -36,12 +35,18 @@ const rect = (width) => ({ width, height: 44, top: 0, left: 0, right: width, bot
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   available = 450;
-  observed = [];
+  resizeObservers = [];
   changes = [];
-  globalThis.ResizeObserver = class {
-    constructor(callback) { resizeCallback = callback; }
-    observe(target) { observed.push(target); }
-    disconnect() {}
+  globalThis.ResizeObserver = class MockResizeObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.targets = [];
+      this.disconnected = false;
+      resizeObservers.push(this);
+    }
+
+    observe(target) { this.targets.push(target); }
+    disconnect() { this.disconnected = true; }
   };
   HTMLElement.prototype.getBoundingClientRect = function getRect() {
     if (this.getAttribute("role") === "tab") return rect(TAB_WIDTH);
@@ -75,17 +80,21 @@ afterEach(() => {
   globalThis.ResizeObserver = originalResizeObserver;
 });
 
-function Harness({ initial }) {
+function Harness({ initial, options = OPTIONS }) {
   const [value, setValue] = useState(initial);
-  return <Tabs options={OPTIONS} value={value} onChange={(next) => { changes.push(next); setValue(next); }} ariaLabel="班級" />;
+  return <Tabs options={options} value={value} onChange={(next) => { changes.push(next); setValue(next); }} ariaLabel="班級" />;
 }
 
-const render = (initial = "students") => act(() => root.render(<Harness initial={initial} />));
+const render = (initial = "students", options) => act(() => root.render(<Harness initial={initial} options={options} />));
 const resize = (width) => act(() => {
-  resizeCallback(observed.map((target) => ({ target, contentRect: { width, height: 44 } })));
+  const observer = [...resizeObservers].reverse().find((item) => !item.disconnected && item.targets.some(isRoot));
+  observer.callback(observer.targets.map((target) => ({ target, contentRect: { width, height: 44 } })));
 });
 const tabValues = () => [...host.querySelectorAll('[role="tab"]')].map((tab) => tab.dataset.tabsValue);
 const moreButton = () => host.querySelector('[aria-haspopup="listbox"]');
+const listbox = () => document.querySelector('[role="listbox"]');
+const listboxOptions = () => [...(listbox()?.querySelectorAll('[role="option"]') ?? [])];
+const openMore = () => act(() => moreButton().click());
 
 describe("Tabs 放不下時收進「更多」", () => {
   test("放得下就全部排開，沒有「更多」", () => {
@@ -122,6 +131,102 @@ describe("Tabs 放不下時收進「更多」", () => {
     act(() => options[1].click());
     expect(changes).toEqual(["progress"]);
     expect(tabValues()).toEqual(["overview", "students", "progress"]);
+  });
+
+  test("從「更多」選分頁後焦點跟到新選中的分頁，而不是掉到 body", () => {
+    render();
+    openMore();
+
+    act(() => listboxOptions()[1].click());
+
+    expect(changes).toEqual(["progress"]);
+    expect(tabValues()).toEqual(["overview", "students", "progress"]);
+    expect(document.activeElement?.dataset.tabsValue).toBe("progress");
+  });
+
+  test("「更多」開著時徽章變動不清掉清單選項，關掉後才重新量", () => {
+    render();
+    openMore();
+    expect(listboxOptions().map((option) => option.textContent)).toEqual(["每週內容", "課堂監看", "AI 導師檢查"]);
+    expect(document.activeElement?.getAttribute("role")).toBe("option");
+
+    const changed = OPTIONS.map((option) => (option.value === "students" ? { ...option, badge: 33 } : option));
+    act(() => root.render(<Harness initial="students" options={changed} />));
+
+    expect(listboxOptions().map((option) => option.textContent)).toEqual(["每週內容", "課堂監看", "AI 導師檢查"]);
+    expect(document.activeElement?.getAttribute("role")).toBe("option");
+
+    act(() => moreButton().click());
+    expect(tabValues()).toEqual(["overview", "students", "machines"]);
+  });
+
+  test("「更多」開著時變寬先不重排，關掉後才排回來", () => {
+    render();
+    openMore();
+
+    available = 800;
+    resize(900);
+
+    expect(tabValues()).toEqual(["overview", "students", "machines"]);
+    expect(listboxOptions()).toHaveLength(3);
+
+    act(() => moreButton().click());
+    expect(tabValues()).toHaveLength(OPTIONS.length);
+    expect(moreButton()).toBeNull();
+  });
+
+  test("「更多」開著時變窄，關掉後收得更少", () => {
+    render();
+    openMore();
+
+    available = 250;
+    resize(260);
+
+    expect(tabValues()).toEqual(["overview", "students", "machines"]);
+
+    act(() => moreButton().click());
+    expect(tabValues()).toEqual(["students"]);
+  });
+
+  test("字型載完的重量在「更多」開著時延後，關掉後才執行", () => {
+    const originalFonts = Object.getOwnPropertyDescriptor(document, "fonts");
+    const listeners = new Map();
+    Object.defineProperty(document, "fonts", {
+      configurable: true,
+      value: {
+        ready: { then() {} },
+        addEventListener(type, fn) { listeners.set(type, fn); },
+        removeEventListener(type) { listeners.delete(type); },
+      },
+    });
+    try {
+      render();
+      openMore();
+
+      available = 800;
+      act(() => listeners.get("loadingdone")());
+
+      expect(tabValues()).toEqual(["overview", "students", "machines"]);
+
+      act(() => moreButton().click());
+      expect(tabValues()).toHaveLength(OPTIONS.length);
+    } finally {
+      if (originalFonts) Object.defineProperty(document, "fonts", originalFonts);
+      else delete document.fonts;
+    }
+  });
+
+  test("重量把「更多」換掉時，焦點在它身上會回到新按鈕；全部排開時改落到選中的分頁", () => {
+    render();
+    moreButton().focus();
+
+    resize(460);
+    expect(document.activeElement).toBe(moreButton());
+
+    available = 800;
+    resize(900);
+    expect(document.activeElement?.dataset.tabsValue).toBe("students");
+    expect(moreButton()).toBeNull();
   });
 
   test("外層變寬一路排回來，全部放得下「更多」就消失；變窄再收", () => {

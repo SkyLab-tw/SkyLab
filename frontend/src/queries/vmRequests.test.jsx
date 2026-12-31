@@ -26,6 +26,11 @@ describe("selectors", () => {
       .toEqual(["r1", "r4"]);
   });
 
+  test("creating with no items returns empty array", () => {
+    expect(selectCreatingRequests(undefined)).toEqual([]);
+    expect(selectCreatingRequests([])).toEqual([]);
+  });
+
   test("active = everything except consumed", () => {
     expect(selectActiveRequests([creating, done, consumed]).map((r) => r.id)).toEqual(["r1", "r2"]);
   });

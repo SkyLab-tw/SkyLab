@@ -4,11 +4,25 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
-import { resourcePollInterval, useMyResourcesQuery, useResourceCacheUpdater } from "./resources";
+import {
+  resourcePollInterval,
+  useAllResourcesQuery,
+  useMyResourcesQuery,
+  useResourceCacheUpdater,
+} from "./resources";
 
-const mocks = vi.hoisted(() => ({ list: vi.fn(), listMySessions: vi.fn() }));
-vi.mock("../services/resources", () => ({ ResourcesService: { list: mocks.list } }));
-vi.mock("../services/quickPractice", () => ({ QuickPracticeService: { listMySessions: mocks.listMySessions } }));
+const mocks = vi.hoisted(() => ({
+  list: vi.fn(),
+  listAll: vi.fn(),
+  listMySessions: vi.fn(),
+  listAllSessions: vi.fn(),
+}));
+vi.mock("../services/resources", () => ({
+  ResourcesService: { list: mocks.list, listAll: mocks.listAll },
+}));
+vi.mock("../services/quickPractice", () => ({
+  QuickPracticeService: { listMySessions: mocks.listMySessions, listAllSessions: mocks.listAllSessions },
+}));
 
 describe("resourcePollInterval", () => {
   test("polls fast while any machine is starting", () => {
@@ -55,14 +69,48 @@ afterEach(() => {
   host.remove();
 });
 
+function AllProbe() {
+  const query = useAllResourcesQuery();
+  seen = { data: query.data, isError: query.isError, refetch: query.refetch };
+  return null;
+}
+
 describe("useMyResourcesQuery", () => {
-  test("bundles machines and quick-practice sessions; a session failure yields an empty list", async () => {
+  test("bundles machines and quick-practice sessions; a first-load session failure yields an empty list with the failure flagged", async () => {
     mocks.list.mockResolvedValue([{ vmid: 101, status: "running" }]);
     mocks.listMySessions.mockRejectedValue(new Error("503"));
     await act(async () => { root.render(withQueryClient(<Probe />)); });
     await flush();
 
-    expect(seen.data).toEqual({ resources: [{ vmid: 101, status: "running" }], sessions: [] });
+    expect(seen.data).toEqual({
+      resources: [{ vmid: 101, status: "running" }],
+      sessions: [],
+      sessionsFailed: true,
+    });
+    expect(seen.isError).toBe(false);
+  });
+
+  test("a background refresh whose session load fails keeps the previously loaded sessions", async () => {
+    mocks.list
+      .mockResolvedValueOnce([{ vmid: 101, status: "stopped" }])
+      .mockResolvedValueOnce([{ vmid: 101, status: "running" }]);
+    mocks.listMySessions
+      .mockResolvedValueOnce([{ id: "s1", status: "active" }])
+      .mockRejectedValueOnce(new Error("503"));
+    await act(async () => { root.render(withQueryClient(<Probe />)); });
+    await flush();
+    expect(seen.data).toEqual({
+      resources: [{ vmid: 101, status: "stopped" }],
+      sessions: [{ id: "s1", status: "active" }],
+      sessionsFailed: false,
+    });
+
+    await act(async () => { await seen.refetch(); });
+    await flush();
+
+    expect(seen.data.resources).toEqual([{ vmid: 101, status: "running" }]);
+    expect(seen.data.sessions).toEqual([{ id: "s1", status: "active" }]);
+    expect(seen.data.sessionsFailed).toBe(true);
     expect(seen.isError).toBe(false);
   });
 
@@ -116,5 +164,27 @@ describe("useMyResourcesQuery", () => {
     await flush();
 
     expect(seen.data.resources).toEqual([{ vmid: 101, status: "stopped" }]);
+  });
+});
+
+describe("useAllResourcesQuery", () => {
+  test("a background refresh whose session load fails keeps the previously loaded sessions", async () => {
+    mocks.listAll
+      .mockResolvedValueOnce([{ vmid: 101, status: "stopped" }])
+      .mockResolvedValueOnce([{ vmid: 101, status: "running" }]);
+    mocks.listAllSessions
+      .mockResolvedValueOnce([{ id: "s1", status: "active" }])
+      .mockRejectedValueOnce(new Error("503"));
+    await act(async () => { root.render(withQueryClient(<AllProbe />)); });
+    await flush();
+    expect(seen.data.sessions).toEqual([{ id: "s1", status: "active" }]);
+
+    await act(async () => { await seen.refetch(); });
+    await flush();
+
+    expect(seen.data.resources).toEqual([{ vmid: 101, status: "running" }]);
+    expect(seen.data.sessions).toEqual([{ id: "s1", status: "active" }]);
+    expect(seen.data.sessionsFailed).toBe(true);
+    expect(seen.isError).toBe(false);
   });
 });

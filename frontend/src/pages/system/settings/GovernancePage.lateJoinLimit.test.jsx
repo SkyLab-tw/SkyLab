@@ -161,10 +161,8 @@ test("a limit of 0 is shown as 0, and changing it to 8 saves the number 8", asyn
   await submit();
 
   expect(mocks.updateConfig).toHaveBeenCalledTimes(1);
-  const payload = mocks.updateConfig.mock.calls[0][0];
-  expect(payload.class_late_join_limit).toBe(8);
-  /* 其餘欄位照原值一起送出 */
-  expect(payload.provision_max_concurrency).toBe(4);
+  /* 只送有變更的欄位，不把其餘欄位的舊值整份送回去蓋掉別人剛改的設定 */
+  expect(mocks.updateConfig.mock.calls[0][0]).toEqual({ class_late_join_limit: 8 });
   expect(mocks.toast.success).toHaveBeenCalledWith("GovernanceTab.toastSaved");
   expect(lateJoinLimitInput().value).toBe("8");
 });
@@ -183,6 +181,40 @@ test("changing the limit to 0 saves the number 0, not an empty value", async () 
   expect(mocks.updateConfig).toHaveBeenCalledTimes(1);
   expect(mocks.updateConfig.mock.calls[0][0].class_late_join_limit).toBe(0);
   expect(lateJoinLimitInput().value).toBe("0");
+});
+
+test("saving only sends the field that changed, not the whole stale form", async () => {
+  await renderPage(governanceConfig());
+
+  const cpuInput = [...host.querySelectorAll("label")]
+    .find((el) => el.textContent.includes("GovernanceTab.alertCpuThreshold"))
+    .querySelector('input[type="number"]');
+  await typeInto(cpuInput, "95");
+  await submit();
+
+  expect(mocks.updateConfig).toHaveBeenCalledTimes(1);
+  expect(mocks.updateConfig.mock.calls[0][0]).toEqual({ alert_cpu_threshold: 95 });
+});
+
+test("fields are disabled while saving, so edits made mid-save are not overwritten by the response", async () => {
+  let resolveUpdate;
+  mocks.updateConfig.mockImplementation(() => new Promise((resolve) => { resolveUpdate = resolve; }));
+  await renderPage(governanceConfig({ class_late_join_limit: 5 }));
+
+  const input = lateJoinLimitInput();
+  await typeInto(input, "8");
+  await submit();
+
+  expect(mocks.updateConfig).toHaveBeenCalledTimes(1);
+  expect(mocks.updateConfig.mock.calls[0][0]).toEqual({ class_late_join_limit: 8 });
+  expect(input.disabled).toBe(true);
+
+  resolveUpdate(governanceConfig({ class_late_join_limit: 8 }));
+  await flush();
+
+  expect(lateJoinLimitInput().disabled).toBe(false);
+  expect(lateJoinLimitInput().value).toBe("8");
+  expect(saveButton().disabled).toBe(true);
 });
 
 describe("locale keys", () => {

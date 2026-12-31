@@ -22,7 +22,7 @@ import DataToolbar from "../../../components/DataToolbar/DataToolbar";
 import ToolbarSearch from "../../../components/DataToolbar/ToolbarSearch";
 import ErrorState from "../../../components/ErrorState/ErrorState";
 import LoadingState from "../../../components/LoadingState/LoadingState";
-import { ResourcesService } from "../../../services/resources";
+import { batchOutcomeCounts, ResourcesService, withBatchUnknownNotice } from "../../../services/resources";
 import { ensureMachineRunning } from "../../../services/machineLaunch";
 import { VmRequestsService } from "../../../services/vmRequests";
 import { cancelVmRequest, pendingSignature } from "../../../services/pendingResources";
@@ -313,10 +313,15 @@ function useMachineLaunch(resource, onUpdated) {
     const controller = new AbortController();
     abortRef.current = controller;
     setLaunching(true);
+    /* 開機被拒時要把快取寫回送出開機前的狀態，否則列會一直停在「開機中」 */
+    let statusBeforeStarting = resource.status;
     try {
       const ready = await ensureMachineRunning(resource.vmid, {
         signal: controller.signal,
-        onStarting: () => onUpdated({ ...latestRef.current, status: "starting" }),
+        onStarting: (current) => {
+          if (current?.status) statusBeforeStarting = current.status;
+          onUpdated({ ...latestRef.current, status: "starting" });
+        },
       });
       if (controller.signal.aborted) return;
       if (ready?.status === "running") {
@@ -326,7 +331,10 @@ function useMachineLaunch(resource, onUpdated) {
         toast.info(t("ResourceRow.launchStillStarting", { name: resource.name }));
       }
     } catch (err) {
-      if (!controller.signal.aborted) toast.error(err?.message ?? t("ResourceRow.controlFailed"));
+      if (!controller.signal.aborted) {
+        onUpdated({ ...latestRef.current, status: statusBeforeStarting });
+        toast.error(err?.message ?? t("ResourceRow.controlFailed"));
+      }
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
@@ -337,6 +345,14 @@ function useMachineLaunch(resource, onUpdated) {
 
   return { consoleOpen, closeConsole: () => setConsoleOpen(false), launching, launch, cancelLaunch };
 }
+
+/* 不能開機的原因對應的說明：與後端 start_blocked_reason 的四種原因一一對應 */
+const START_BLOCKED_TITLE_KEYS = {
+  class_inactive: "ResourceRow.classInactive",
+  expired: "ResourceRow.expired",
+  window_ended: "ResourceRow.windowEnded",
+  window_not_started: "ResourceRow.windowNotStarted",
+};
 
 /* 操作欄主鈕跟著機器狀態換字（同學生首頁的機器卡）：執行中「進入機器」、關機「啟動並進入」、開機中「正在啟動…」。
    執行中的圖示保留螢幕／命令列，看得出進去是控制台還是終端機；不能按時用 title 講原因 */
@@ -357,7 +373,7 @@ function LaunchButton({ resource, isLxc, canControl = true, busy = false, launch
   const title = !canControl
     ? notReadyTitle
     : blocked
-      ? t(blocked === "window_ended" ? "ResourceRow.windowEnded" : "ResourceRow.windowNotStarted")
+      ? t(START_BLOCKED_TITLE_KEYS[blocked] ?? "ResourceRow.windowNotStarted")
       : launching
         ? t("ResourceRow.launchingTitle")
         : starting
@@ -381,10 +397,12 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, onRefresh }) {
   const { user } = useAuth();
   /* VMID 是系統內部編號，僅管理員／老師看得到 */
   const showVmid = canTeachUser(user);
-  /* 轉成範本只給老師／管理員，且只有自己能管理的個人機器 */
+  /* 轉成範本只給老師／管理員，且只有自己能管理的個人機器：課堂機與快速練習的
+     機器由整組回收，轉換會讓那組少一台，後端同樣拒絕 */
   const canConvertTemplate = showVmid
     && resource.can_manage !== false
     && resource.allocation_scope !== "teaching_class"
+    && resource.machine_kind !== "quick_practice"
     && !resource.is_placeholder
     && resource.vmid > 0;
   const confirm = useConfirm();
@@ -608,7 +626,11 @@ function EnvironmentMachineRow({ machine, groupStatus, onUpdated }) {
       className={`${styles.tr} ${styles.environmentMachineRow} ${canOpenDetail ? styles.trClickable : ""}`}
       onClick={canOpenDetail ? openDetail : undefined}
     >
-    <td className={styles.td}><div className={`${styles.nameCell} ${styles.environmentMachineName}`}><span className={styles.machineBranch}>└</span><div><strong>{machine.name}</strong>
+    <td className={styles.td}><div className={`${styles.nameCell} ${styles.environmentMachineName}`}><span className={styles.machineBranch}>└</span><div>{canOpenDetail ? (
+      <button type="button" className={styles.nameLink} onClick={() => navigate(`/my-resources/${resource.vmid}`)} data-guide="resource-open-detail">{machine.name}</button>
+    ) : (
+      <strong>{machine.name}</strong>
+    )}
       {fit.cards ? <CardMeta items={[ownerName, namedEnvironment(machine.role), extraOs]} /> : <>
         <small>{owner}{joinMeta(machine.role, t(type.labelKey ?? type.label), specLabel)}</small>
         {fit.isFolded("env") && extraOs && <small>{extraOs}</small>}
@@ -634,8 +656,21 @@ function EnvironmentMachineRow({ machine, groupStatus, onUpdated }) {
   </>;
 }
 
+/* 整組開關機只送給狀態對得上的機器：已在目標狀態的先略過，不送去後端撞錯 */
+function applicableGroupVmids(machines, action) {
+  return machines
+    .filter((machine) => {
+      if (!machine.resource?.vmid || machine.resource.can_control === false) return false;
+      const status = machine.status ?? machine.resource.status;
+      if (action === "start") return (status === "stopped" || status === "paused") && !machine.resource.start_blocked_reason;
+      return status === "running";
+    })
+    .map((machine) => machine.resource.vmid);
+}
+
 /* machines：搜尋後要列出的那幾台（預設整組）；整組開關機、執行中台數仍看整組 */
-function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onEnded }) {
+function EnvironmentGroupRows({ group, machines: shownMachines, onUpdated, onEnded }) {
+  const machines = shownMachines ?? group.machines;
   const { t } = useTranslation("personal");
   const confirm = useConfirm();
   /* 開合記在本機：上次收起的群組回到頁面仍是收起的 */
@@ -653,6 +688,8 @@ function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onE
     .filter((machine) => machine.resource?.vmid && machine.resource.can_control !== false)
     .map((machine) => machine.resource.vmid);
   const runningCount = group.machines.filter((machine) => machine.status === "running").length;
+  const startTargets = applicableGroupVmids(group.machines, "start");
+  const shutdownTargets = applicableGroupVmids(group.machines, "shutdown");
   /* 窄版收欄時這幾樣改畫在名稱欄（環境、來源）與狀態欄（執行中台數、時限），兩處共用同一份 */
   const runningLabel = t("EnvironmentGroupRows.runningCount", { running: runningCount, total: group.machines.length });
   const envLabel = group.kind === "course" ? t("EnvironmentGroupRows.courseEnv") : t("EnvironmentGroupRows.quickPracticeEnv");
@@ -671,12 +708,21 @@ function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onE
   ]} />;
 
   async function runGroupAction(action) {
-    if (!controllableVmids.length || groupAction) return;
+    const targets = applicableGroupVmids(group.machines, action);
+    if (!targets.length || groupAction) return;
     setGroupAction(action);
     try {
-      const result = await ResourcesService.batchActionInChunks(controllableVmids, action);
-      if (result.failed) {
-        toast.error(t("EnvironmentGroupRows.groupCommandPartial", { succeeded: result.succeeded, failed: result.failed }));
+      const result = await ResourcesService.batchActionInChunks(targets, action);
+      const counts = batchOutcomeCounts(result);
+      /* 結果未知不是失敗：用 warning 說明仍在處理，失敗台數只算真正失敗的，
+         底下的 onEnded 會立刻重抓狀態 */
+      if (counts.unknown > 0) {
+        const base = counts.failed > 0
+          ? t("EnvironmentGroupRows.groupCommandPartial", { succeeded: counts.succeeded, failed: counts.failed })
+          : t("EnvironmentGroupRows.groupCommandSent");
+        toast.warning(withBatchUnknownNotice(t, base, counts.unknown));
+      } else if (counts.failed) {
+        toast.error(t("EnvironmentGroupRows.groupCommandPartial", { succeeded: counts.succeeded, failed: counts.failed }));
       } else {
         toast.success(t("EnvironmentGroupRows.groupCommandSent"));
       }
@@ -744,8 +790,8 @@ function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onE
             title={t("EnvironmentGroupRows.groupPowerTitle")}
             items={[
               ...(controllableVmids.length > 0 ? [
-                { action: "start", label: t("EnvironmentGroupRows.startAll"), icon: "play_arrow", tone: "ok", disabled: runningCount === group.machines.length },
-                { action: "shutdown", label: t("EnvironmentGroupRows.shutdownAll"), icon: "power_settings_new", disabled: runningCount === 0 },
+                { action: "start", label: t("EnvironmentGroupRows.startAll"), icon: "play_arrow", tone: "ok", disabled: startTargets.length === 0 },
+                { action: "shutdown", label: t("EnvironmentGroupRows.shutdownAll"), icon: "power_settings_new", disabled: shutdownTargets.length === 0 },
               ] : []),
               ...(canEnd ? [{ action: "end", label: t("EnvironmentGroupRows.endPractice"), icon: "stop_circle", tone: "danger" }] : []),
             ]}
@@ -767,6 +813,7 @@ function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onE
 /* 窄版收欄時名稱欄多畫：環境另起一行、來源徽章接在名稱後面 */
 function ResourceNameCell({ rowState }) {
   const { t } = useTranslation("personal");
+  const navigate = useNavigate();
   const fit = useTableFitContext();
   const { resource, showVmid } = rowState;
   const type = TYPE_MAP[resource.type] ?? { label: resource.type, icon: "computer" };
@@ -782,9 +829,13 @@ function ResourceNameCell({ rowState }) {
     <div className={styles.nameCell}>
       <span className={styles.nameIcon}><MIcon name={type.icon} size={18} /></span>
       <div>
-        {/* 導覽的 performSelector 會點這裡；點擊沿用整列點擊的 openDetail */}
+        {/* 導覽的 performSelector 會點這裡；名稱是按鈕，鍵盤也能進詳情頁，滑鼠整列點擊仍保留 */}
         <NameLine badge={kindShown && <ResourceKindCell rowState={rowState} />}>
-          <strong data-guide="resource-open-detail">{resource.name}</strong>
+          {resource.vmid > 0 ? (
+            <button type="button" className={styles.nameLink} onClick={() => navigate(`/my-resources/${resource.vmid}`)} data-guide="resource-open-detail">{resource.name}</button>
+          ) : (
+            <strong data-guide="resource-open-detail">{resource.name}</strong>
+          )}
         </NameLine>
         {fit.cards ? (
           <CardMeta items={[
@@ -1146,7 +1197,13 @@ export default function ResourcesPage() {
   }
 
   // 建立中申請會同時出現在 pending 與資源 API；先移除 placeholder，避免重複列。
-  const pendingRequestIds = new Set(pending.map((request) => String(request.id)));
+  // 開通失敗且資源 API 已回傳對應佔位列時改走 ResourceRow（有重建／刪除），不畫 CreatingRow；
+  // 沒有佔位列時仍畫 CreatingRow，讓使用者至少能取消申請。
+  const pendingForDisplay = pending.filter((request) => !(
+    request.provisioning_status === "failed"
+    && resources.some((resource) => resource.is_placeholder && resource.request_id != null && String(resource.request_id) === String(request.id))
+  ));
+  const pendingRequestIds = new Set(pendingForDisplay.map((request) => String(request.id)));
   const resourcesForDisplay = resources.filter((resource) => !(
     resource.is_placeholder
     && resource.request_id != null
@@ -1158,7 +1215,7 @@ export default function ResourcesPage() {
     !grouped.vmids.has(resource.vmid)
     && !grouped.requestIds.has(String(resource.request_id))
   ));
-  const visiblePending = pending.filter((request) => !grouped.requestIds.has(String(request.id)));
+  const visiblePending = pendingForDisplay.filter((request) => !grouped.requestIds.has(String(request.id)));
   const resourceListEmpty = visibleResources.length === 0 && visiblePending.length === 0 && environmentGroups.length === 0;
   /* 搜尋後實際列在表格上的；機器列的順序是後端給的（建立時間新到舊），篩選不改順序 */
   const filters = { query };

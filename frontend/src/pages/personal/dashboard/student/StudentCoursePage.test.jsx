@@ -80,6 +80,37 @@ it("shows the load-failure notice when only the course list fails", async () => 
   expect(host.textContent).toContain("StudentCoursePage.noticeTitle");
 });
 
+it("shows the load-failure notice instead of an empty task state when AI assignments fail", async () => {
+  courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
+  courses.getAiAssignments.mockRejectedValue(new Error("500"));
+  await render("/courses/class-1");
+  expect(host.textContent).toContain("StudentCoursePage.noticeTitle");
+  expect(host.textContent).not.toContain("StudentCoursePage.emptyNoTasksTitle");
+});
+
+it("shows the load-failure notice instead of empty states when weekly tasks fail", async () => {
+  courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
+  courses.getWeeklyTasks.mockRejectedValue(new Error("500"));
+  await render("/courses/class-1");
+  expect(host.textContent).toContain("StudentCoursePage.noticeTitle");
+  expect(host.textContent).not.toContain("StudentCoursePage.emptyNoTasksTitle");
+  expect(host.textContent).not.toContain("StudentCoursePage.thisWeekNone");
+});
+
+it("shows the load-failure notice when the schedule fails", async () => {
+  courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
+  courses.listSchedule.mockRejectedValue(new Error("500"));
+  await render("/courses/class-1");
+  expect(host.textContent).toContain("StudentCoursePage.noticeTitle");
+});
+
+it("shows the load-failure notice when practice machines fail", async () => {
+  courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
+  courses.getPracticeMachines.mockRejectedValue(new Error("500"));
+  await render("/courses/class-1");
+  expect(host.textContent).toContain("StudentCoursePage.noticeTitle");
+});
+
 it("shows not-found for a course id that is not in my classes, without loading another course", async () => {
   courses.listClasses.mockResolvedValue([{ id: 2, title: "Course B" }, { id: 3, title: "Course C" }]);
   courses.listSchedule.mockResolvedValue([
@@ -154,6 +185,29 @@ it("checks a week off in place without reloading the course", async () => {
   expect(courses.getAiAssignments).toHaveBeenCalledTimes(1);
   expect(client.getQueryData(courseKeys.aiAssignments("class-1"))[0].completion).toEqual({ completed: true });
   expect(host.querySelector('[data-guide="home-tasks"] input[type="checkbox"]').checked).toBe(true);
+});
+
+it("does not expand a week row when checking it off, and the week button is not an expander", async () => {
+  courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
+  courses.getAiAssignments.mockResolvedValue([{
+    id: "assignment-1", teaching_class_week_id: "week-1", items: [],
+    completion: { completed: false },
+  }]);
+  courses.getWeeklyTasks.mockResolvedValue([{
+    id: "week-1", week_number: 1, title: "Backup week", session_date: "2026-09-09", checkpoints: [], files: [],
+  }]);
+  courses.updateAssignmentCompletion.mockResolvedValue({ completed: true });
+  await render("/courses/class-1");
+
+  const checkbox = host.querySelector('[data-guide="home-tasks"] input[type="checkbox"]');
+  await act(async () => checkbox.click());
+  await flush();
+
+  expect(courses.updateAssignmentCompletion).toHaveBeenCalledWith("class-1", "assignment-1", true);
+  expect(host.querySelector('[id^="assignment-detail-"]')).toBeNull();
+  const weekButton = [...host.querySelectorAll("button")].find((button) => button.textContent.includes("Backup week"));
+  expect(weekButton.getAttribute("aria-expanded")).toBeNull();
+  expect(weekButton.getAttribute("aria-controls")).toBeNull();
 });
 
 it("marks only the items that wait for the teacher, not every AI-checkable item", async () => {

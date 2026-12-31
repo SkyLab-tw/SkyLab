@@ -112,6 +112,65 @@ describe("settleDroppedNodes", () => {
     expect(applyMoves(canvas, new Map())).toBe(canvas);
   });
 
+  it("小數座標剛好隔 gap 的候選不被浮點誤差誤判成擋住：往左推 32.7px 而不是往上推 82.4px", () => {
+    const obstacle = { x: -105.68030355895579, y: 641.18, w: 180, h: 68 };
+    const rect = { x: -276.96, y: 631.62, w: 180, h: 68 };
+    expect(nearestFreeSpot(rect, [obstacle])).toEqual({
+      x: obstacle.x - NODE_GAP - rect.w,
+      y: rect.y,
+    });
+  });
+
+  it("小數座標剛好隔 gap 的原位算夠空，不挪", () => {
+    const obstacle = { x: 100.123456789, y: 50.987654321, w: 180, h: 68 };
+    const rect = { x: obstacle.x - NODE_GAP - 180, y: obstacle.y, w: 180, h: 68 };
+    expect(nearestFreeSpot(rect, [obstacle])).toBeNull();
+  });
+
+  it("expandParent 子節點往左拖出父框：畫布已夾到 0 時用畫布位置，不多減一次父框位移", () => {
+    const group = vm("group", 70, 100, { type: "vmGroup", measured: { width: 440, height: 160 } });
+    const childCanvas = vm("child", 0, 20, { parentId: "group", expandParent: true });
+    const childDragged = vm("child", -30, 20, { parentId: "group", expandParent: true });
+    const { moves, dragged } = settleDraggedNodes([group, childCanvas], [childDragged]);
+    expect(moves.size).toBe(0);
+    expect(dragged[0].position).toEqual({ x: 0, y: 20 });
+  });
+
+  it("expandParent 子節點往上拖出父框：畫布已夾到 0 時用畫布位置", () => {
+    const group = vm("group", 100, 55, { type: "vmGroup", measured: { width: 440, height: 160 } });
+    const childCanvas = vm("child", 16, 0, { parentId: "group", expandParent: true });
+    const childDragged = vm("child", 16, -45, { parentId: "group", expandParent: true });
+    const { moves, dragged } = settleDraggedNodes([group, childCanvas], [childDragged]);
+    expect(moves.size).toBe(0);
+    expect(dragged[0].position).toEqual({ x: 16, y: 0 });
+  });
+
+  it("畫布還停在上一格時保留拖曳給的位置，不拿舊的畫布位置蓋掉最後一段移動", () => {
+    const group = vm("group", 100, 100, { type: "vmGroup", measured: { width: 440, height: 160 } });
+    const childCanvas = vm("child", 10, 20, { parentId: "group", expandParent: true });
+    const childDragged = vm("child", -30, 20, { parentId: "group", expandParent: true });
+    const { dragged } = settleDraggedNodes([group, childCanvas], [childDragged]);
+    expect(dragged[0].position).toEqual({ x: -30, y: 20 });
+  });
+
+  it("不是 expandParent 的子節點可以停在父框外，負座標照放", () => {
+    const group = vm("group", 100, 100, { type: "vmGroup", measured: { width: 440, height: 160 } });
+    const childCanvas = vm("child", 10, 20, { parentId: "group" });
+    const childDragged = vm("child", -30, 20, { parentId: "group" });
+    const { dragged } = settleDraggedNodes([group, childCanvas], [childDragged]);
+    expect(dragged[0].position).toEqual({ x: -30, y: 20 });
+  });
+
+  it("夾正子節點位置後再算間距：用夾正的位置找最近空位", () => {
+    const group = vm("group", 70, 100, { type: "vmGroup", measured: { width: 440, height: 160 } });
+    const right = vm("right", 200, 20, { parentId: "group", expandParent: true });
+    const left = vm("left", -100, 20, { parentId: "group", expandParent: true });
+    const childCanvas = vm("child", 0, 20, { parentId: "group", expandParent: true });
+    const childDragged = vm("child", -30, 20, { parentId: "group", expandParent: true });
+    const { moves } = settleDraggedNodes([group, right, left, childCanvas], [childDragged]);
+    expect(moves.get("child")).toEqual({ x: 0, y: 20 - 68 - NODE_GAP });
+  });
+
   it("量到尺寸前用 style 寬高（群組框）或預設卡片大小", () => {
     expect(nearestFreeSpot({ x: 0, y: 0, w: 10, h: 10 }, [])).toBeNull();
     const nodes = [

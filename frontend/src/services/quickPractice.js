@@ -1,5 +1,9 @@
 import { apiGet, apiPost } from "./api";
 
+/** 啟動會先取全平台共用的容量分配鎖再預檢、預留 IP 與逐台建申請單，
+ * 排隊的人要一個一個等，15 秒預設逾時會在後端還沒做完時先中止等待 */
+export const QUICK_PRACTICE_LAUNCH_TIMEOUT_MS = 120_000;
+
 function normalizeNode(node) {
   return {
     ...node,
@@ -49,7 +53,11 @@ export const QuickPracticeService = {
     return normalizeTemplate(await apiGet(`/api/v1/quick-practice/templates/${environmentId}`));
   },
   async launch(environmentId) {
-    return normalizeSession(await apiPost(`/api/v1/quick-practice/templates/${environmentId}/launch`, {}));
+    return normalizeSession(
+      await apiPost(`/api/v1/quick-practice/templates/${environmentId}/launch`, {}, {
+        timeoutMs: QUICK_PRACTICE_LAUNCH_TIMEOUT_MS,
+      }),
+    );
   },
   async endSession(sessionId) {
     return normalizeSession(await apiPost(`/api/v1/quick-practice/sessions/${sessionId}/end`, {}));

@@ -10,7 +10,7 @@ import { VmRequestsService } from "../../../services/vmRequests";
 import { VmRequestAvailabilityService } from "../../../services/vmRequestAvailability";
 import { GpuService } from "../../../services/gpu";
 import { PoliciesService } from "../../../services/policies";
-import { useGpuOptionsQuery } from "../../../queries/gpu";
+import { useGpuCacheUpdater, useGpuOptionsQuery } from "../../../queries/gpu";
 import { useTemplateCatalogQuery, useTemplatesQuery } from "../../../queries/templates";
 import { useLxcOsImagesQuery, useVmOsTemplatesQuery } from "../../../queries/resources";
 import { useMyQuotaUsageQuery } from "../../../queries/quotas";
@@ -127,7 +127,9 @@ const toDateTimeLocalValue = (value) => {
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return "";
   const pad = (part) => String(part).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  /* 年份要補滿 4 位：不足 4 位的字串不是合法的 datetime-local 值，
+     瀏覽器會把欄位清成空白（例如使用者在年份欄打第一個數字時） */
+  return `${String(date.getFullYear()).padStart(4, "0")}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 };
 const fromDateTimeLocalValue = (value) => value ? new Date(value).toISOString() : "";
 const toDateInputValue = (value) => toDateTimeLocalValue(value).slice(0, 10);
@@ -145,6 +147,13 @@ const fromDateInputValue = (value, endOfDay = false) => {
   );
   return date.toISOString();
 };
+/* 壓平到當天 00:00 的開始時間若已過去（起始日就是今天），改用現在：
+   否則低於欄位 min，瀏覽器會直接擋下送出 */
+const startAtNotBeforeNow = (iso) => {
+  const date = new Date(iso);
+  return !Number.isNaN(date.getTime()) && date > new Date() ? iso : new Date().toISOString();
+};
+
 const GPU_OPTIONS_DEBOUNCE_MS = 300;
 const ADVISE_DEBOUNCE_MS = 500;
 /* 帳號命名政策即時檢查（後端 /policies/username/check）的輸入停頓時間 */
@@ -178,6 +187,14 @@ const gpuUsable = (gpu, profile = "") => {
   if (profile) return profiles.some((p) => p.mdev_type === profile && p.creatable);
   return profiles.some((p) => p.creatable && p.vram_mb > 0);
 };
+/* 送得出去的選擇：卡可用，而且 vGPU 卡一定帶規格、直通卡一定不帶。
+   vGPU 卡沒帶規格時，後端會以最大的規格預留顯存 */
+const gpuChoiceValid = (gpu, profile) =>
+  gpuUsable(gpu, profile) && Boolean(profile) === isMdevGpu(gpu);
+/* gpu_profile_picked：規格是不是使用者自己在下拉選的（false＝表單帶入的預設） */
+const NO_GPU = { gpu_mapping_id: "", gpu_mdev_profile: "", gpu_profile_picked: false };
+/* 規格下拉與申請摘要共用同一個寫法 */
+const gpuProfileLabel = (p) => `${p.name || p.mdev_type} — ${formatVramMb(p.vram_mb)}`;
 const gpuLabel = (gpu) => {
   const t = (key, opts) => i18n.t(key, { ns: "personal", ...opts });
   /* SR-IOV vGPU 以 framebuffer 可切數為上限（capacity_count），非 VF 插槽數 */
@@ -224,7 +241,7 @@ function buildAiScheduleOptions(availability) {
       const selected = run.slice(0, dayCount);
       const selectedSlots = selected.flatMap((day) => day.slots || []);
       options.push({
-        start_at: fromDateInputValue(selected[0].date),
+        start_at: startAtNotBeforeNow(fromDateInputValue(selected[0].date)),
         end_at: fromDateInputValue(selected[selected.length - 1].date, true),
         status: selectedSlots.some((slot) => slot.status === "limited") ? "limited" : "available",
         summary: i18n.t("RequestFormPage.availableDaysSummary", { ns: "personal", count: dayCount }),
@@ -312,8 +329,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     memory:           2048,
     rootfs_size:      8,
     disk_size:        20,
-    gpu_mapping_id:   "",
-    gpu_mdev_profile: "",
+    ...NO_GPU,
     start_at:         "",
     end_at:           "",
     immediate_no_end: true,
@@ -324,6 +340,20 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
   const [errors, setErrors]           = useState({});
   const [submitting, setSubmitting]   = useState(false);
   const [availabilityData, setAvailabilityData] = useState(null);
+  /* availabilityData 是哪一組規格查出來的。面板重抓開始時通知 null 是
+     非同步的，套用 AI 推薦同批改規格與待選天數時，待選天數的效果仍可能
+     先看到舊資料；記下資料的 draftKey，效果才能自己判斷這份資料是否已過期。 */
+  const [availabilityDataKey, setAvailabilityDataKey] = useState(null);
+  const availabilityDraftKeyRef = useRef(null);
+  function handleAvailabilityData(data) {
+    if (data) {
+      setAvailabilityData(data);
+      setAvailabilityDataKey(availabilityDraftKeyRef.current);
+    } else {
+      setAvailabilityData(null);
+      setAvailabilityDataKey(null);
+    }
+  }
   const scheduleBounds = useMemo(() => {
     const minimum = new Date();
     minimum.setSeconds(0, 0);
@@ -339,6 +369,8 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
   const [pendingGpu, setPendingGpu]     = useState(null);
   /* AI 配置模式選的使用時間（天）：表單開啟前規劃的配置沒有時段，等可用日期載入後再挑 */
   const [pendingDuration, setPendingDuration] = useState(null);
+  /* 套用過 AI 配置：無論是從別頁帶入還是表單開著時就地填入，都要在表單上標示出來 */
+  const [aiPrefilled, setAiPrefilled] = useState(false);
 
   /* ── API fetches ──
      作業系統／範本來源清單走 TanStack Query（與教學環境編輯器、範本頁共用快取；表單開著時不輪詢）。
@@ -461,6 +493,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     return t(`common:UsernamePolicy.${violation.code}`, {
       name,
       prefix,
+      min_length: usernameRules?.min_length ?? 1,
       max_length: usernameRules?.max_length ?? 32,
       defaultValue: violation.message,
     });
@@ -470,15 +503,20 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
      但磁碟不得小於範本本身（克隆只能放大，後端會再守一次） */
   const selectedCatalogItem = useMemo(() => catalogChoices.find((item) => (
     item.resource_type === "lxc"
-      ? item.id === selectedTplId
-      : String(item.pve_vmid) === String(form.template_id)
-  )) ?? null, [catalogChoices, selectedTplId, form.template_id]);
+      ? resourceType === "lxc" && item.id === selectedTplId
+      : resourceType === "vm" && String(item.pve_vmid) === String(form.template_id)
+  )) ?? null, [catalogChoices, selectedTplId, form.template_id, resourceType]);
 
   /* 範本政策 requires_gpu：學生看目錄項目、老師看完整範本清單（以 PVE VMID 對應） */
   /* 範本的密碼平台設不了（沒有 cloud-init）：機器沿用範本內的密碼，表單不問、也不送密碼。
      其餘一律由申請人自訂；平台不保存這組密碼，忘記只能重設 */
+  /* 老師／管理員的 VM 範本不在目錄裡：以 PVE VMID 對完整範本清單查 password_settable */
+  const selectedSysVmTemplate = resourceType === "vm" && isPrivileged && form.template_id
+    ? sysTemplates.find((t) => String(t.pve_vmid) === String(form.template_id)) ?? null
+    : null;
   const keepsTemplatePassword =
-    (selectedCatalogItem ?? selectedTpl)?.password_settable === false;
+    (selectedCatalogItem ?? selectedTpl)?.password_settable === false
+    || selectedSysVmTemplate?.password_settable === false;
 
   /* 配額：滑桿最多只能拉到剩餘配額，超出的值自動壓回上限。
      載入失敗就維持原本的上限，送單時後端仍會擋。與配額卡共用快取，表單開著時不輪詢。 */
@@ -564,16 +602,28 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
   const selectedTemplateNode = selectedVmTemplate?.node || "";
   /* 預約模式的無期限申請：只有開始時間，從那時起一直佔用資源（form.end_at 留著不送） */
   const openEnded = mode === "scheduled" && isPrivileged && Boolean(form.scheduled_no_end);
-  const gpuWindowReady = Boolean(mode === "scheduled" && form.start_at && (openEnded || form.end_at));
+  /* 立即模式的開始時間是送出當下：取整到分鐘只算一次，查詢 key 才不會每次 render 都變 */
+  const immediateStartAt = useMemo(() => {
+    const now = new Date();
+    now.setSeconds(0, 0);
+    return now.toISOString();
+  }, []);
+  const immediateOpenEnded = mode === "immediate" && Boolean(form.immediate_no_end);
+  /* 立即模式的機器從現在佔到結束時間或無期限，查詢 GPU 時也要帶這個時段，
+     否則後續申請的預約不會反映在可用數量裡 */
+  const gpuWindowReady = mode === "scheduled"
+    ? Boolean(form.start_at && (openEnded || form.end_at))
+    : Boolean(immediateOpenEnded || form.end_at);
   /* GPU 可用清單與送出前複查共用：這個時段要帶給後端的參數 */
-  const gpuWindowParams = openEnded
-    ? { startAt: form.start_at, openEnded: true }
-    : { startAt: form.start_at, endAt: form.end_at };
+  const gpuWindowParams = openEnded || immediateOpenEnded
+    ? { startAt: openEnded ? form.start_at : immediateStartAt, openEnded: true }
+    : { startAt: mode === "immediate" ? immediateStartAt : form.start_at, endAt: form.end_at };
   /* GPU 可用清單走 TanStack Query：gpuRequest 是防抖後「真的要查」的那組參數（見下方 effect），
      查回來的清單對應 gpuRequest.key。查詢失敗照舊當成沒有可用的 GPU。 */
   const [gpuRequest, setGpuRequest] = useState(null);
   const activeGpuRequest = canLoadGpu ? gpuRequest : null;
   const gpuQuery = useGpuOptionsQuery(activeGpuRequest?.params, { enabled: activeGpuRequest != null });
+  const gpuCache = useGpuCacheUpdater();
   const gpuOptions = activeGpuRequest ? asArray(gpuQuery.data) : EMPTY;
   const usableGpuOptions = gpuOptions.filter((gpu) => gpuUsable(gpu));
   const gpuLoading = activeGpuRequest != null && gpuQuery.isFetching;
@@ -581,11 +631,11 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     && (gpuQuery.data !== undefined || gpuQuery.isError)
     ? activeGpuRequest.key
     : "";
-  const selectedGpuProfiles = useMemo(() => {
-    if (!form.gpu_mapping_id) return [];
-    const gpu = gpuOptions.find((g) => g.mapping_id === form.gpu_mapping_id);
-    return gpu?.profiles ?? [];
-  }, [gpuOptions, form.gpu_mapping_id]);
+  /* 清單還沒回來、或選到的卡不在清單裡時是 null */
+  const selectedGpu = (form.gpu_mapping_id
+    && gpuOptions.find((g) => g.mapping_id === form.gpu_mapping_id)) || null;
+  const selectedGpuProfiles = selectedGpu?.profiles ?? EMPTY;
+  const selectedProfile = selectedGpuProfiles.find((p) => p.mdev_type === form.gpu_mdev_profile);
 
   const smallestCreatableProfile = useMemo(() => {
     const creatable = selectedGpuProfiles.filter((p) => p.creatable && p.vram_mb > 0);
@@ -593,13 +643,30 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     return creatable.reduce((min, p) => (p.vram_mb < min.vram_mb ? p : min));
   }, [selectedGpuProfiles]);
 
+  /* 規格下拉顯示的一律是表單裡的值，預設（最小可用規格）也要真的寫進表單，送出時才帶得到。
+     表單帶入的預設在新的清單裡建不出來時，改帶當下最小的；使用者自己選的不替他換
+     （由下面檢查選擇是否仍可用的 effect 清掉）。直通卡不帶規格。清單還沒回來時不動。 */
+  let gpuProfileToKeep = form.gpu_mdev_profile;
+  if (selectedGpu && !isMdevGpu(selectedGpu)) {
+    gpuProfileToKeep = "";
+  } else if (
+    selectedGpu && !form.gpu_profile_picked && gpuUsable(selectedGpu)
+    && !gpuChoiceValid(selectedGpu, form.gpu_mdev_profile)
+  ) {
+    gpuProfileToKeep = smallestCreatableProfile?.mdev_type ?? "";
+  }
+  useEffect(() => {
+    if (gpuProfileToKeep === form.gpu_mdev_profile) return;
+    setForm((prev) => ({ ...prev, gpu_mdev_profile: gpuProfileToKeep, gpu_profile_picked: false }));
+  }, [gpuProfileToKeep, form.gpu_mdev_profile]);
+
   const gpuOptionsRequestKey = canLoadGpu
-    ? `${mode}|${gpuWindowReady ? form.start_at : ""}|${gpuWindowReady ? (openEnded ? "open-ended" : form.end_at) : ""}|${selectedTemplateNode}`
+    ? `${mode}|${gpuWindowReady ? (mode === "immediate" ? immediateStartAt : form.start_at) : ""}|${gpuWindowReady ? ((openEnded || immediateOpenEnded) ? "open-ended" : form.end_at) : ""}|${selectedTemplateNode}`
     : "";
 
   useEffect(() => {
     if ((resourceType !== "vm" || !gpuNeeded) && form.gpu_mapping_id) {
-      setForm((prev) => ({ ...prev, gpu_mapping_id: "", gpu_mdev_profile: "" }));
+      setForm((prev) => ({ ...prev, ...NO_GPU }));
     }
   }, [resourceType, gpuNeeded, form.gpu_mapping_id]);
 
@@ -612,17 +679,13 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     const request = {
       key: gpuOptionsRequestKey,
       params: {
-        ...(gpuWindowReady
-          ? (openEnded
-            ? { startAt: form.start_at, openEnded: true }
-            : { startAt: form.start_at, endAt: form.end_at })
-          : {}),
+        ...(gpuWindowReady ? gpuWindowParams : {}),
         ...(selectedTemplateNode ? { node: selectedTemplateNode } : {}),
       },
     };
     const timeoutId = window.setTimeout(() => {
       setGpuRequest((prev) => (prev?.key === request.key ? prev : request));
-    }, gpuWindowReady ? GPU_OPTIONS_DEBOUNCE_MS : 0);
+    }, mode === "scheduled" && gpuWindowReady ? GPU_OPTIONS_DEBOUNCE_MS : 0);
     return () => window.clearTimeout(timeoutId);
   }, [canLoadGpu, form.start_at, form.end_at, gpuOptionsRequestKey, gpuWindowReady, openEnded, selectedTemplateNode]);
 
@@ -630,12 +693,12 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
   useEffect(() => {
     if (resourceType !== "vm" || !form.gpu_mapping_id) return;
     if (!canLoadGpu) return;
-    if (!gpuWindowReady && mode === "scheduled") return;
+    if (!gpuWindowReady) return;
     if (gpuLoading) return;
     if (gpuOptionsKey !== gpuOptionsRequestKey) return;
-    const selected = gpuOptions.find((gpu) => gpu.mapping_id === form.gpu_mapping_id);
-    if (!selected || !gpuUsable(selected, form.gpu_mdev_profile)) {
-      setForm((prev) => ({ ...prev, gpu_mapping_id: "", gpu_mdev_profile: "" }));
+    /* 預設帶入的規格建不出來時只換規格、不清掉整張卡（見上面帶入預設規格的 effect） */
+    if (!selectedGpu || !gpuUsable(selectedGpu, form.gpu_profile_picked ? form.gpu_mdev_profile : "")) {
+      setForm((prev) => ({ ...prev, ...NO_GPU }));
     }
   }, [
     canLoadGpu,
@@ -644,8 +707,9 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     resourceType,
     form.gpu_mapping_id,
     form.gpu_mdev_profile,
+    form.gpu_profile_picked,
     gpuLoading,
-    gpuOptions,
+    selectedGpu,
     gpuOptionsKey,
     gpuOptionsRequestKey,
   ]);
@@ -692,6 +756,11 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     hostname: form.hostname || null,
     reason: form.reason || null,
     lxc_os_image: resourceType === "lxc" ? form.ostemplate || null : null,
+    /* 選了容器應用範本時 ostemplate 會被清空，送出範本的 PVE VMID，
+       後端才留得住使用者已選的範本，不必靠對話裡的名稱猜 */
+    lxc_template_id: resourceType === "lxc" && selectedTpl?.pve_vmid
+      ? Number(selectedTpl.pve_vmid)
+      : null,
     vm_template_id: resourceType === "vm" && form.template_id ? Number(form.template_id) : null,
     cores: Number(form.cores) || null,
     memory_mb: Number(form.memory) || null,
@@ -714,10 +783,12 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     })),
     /* 應用範本的候選由後端提供，前端不送，避免候選清單可被偽造 */
     resource_options_from_client: true,
-  }), [resourceType, mode, form, openEnded, gpuOptions, availabilityData, lxcTemplates, vmChoices]);
+  }), [resourceType, mode, form, openEnded, gpuOptions, availabilityData, lxcTemplates, vmChoices, selectedTpl]);
 
   function applyAiPrefill(prefill) {
     if (!prefill) return;
+    /* 就地填入與從別頁帶入走同一條路徑：兩種都要在表單上標示「由 AI 預填」 */
+    setAiPrefilled(true);
     const nextResourceType = prefill.resource_type === "vm" ? "vm" : "lxc";
     setResourceType(nextResourceType);
     setPendingGpu(
@@ -725,19 +796,26 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
         ? String(prefill.gpu_mapping_id)
         : null,
     );
-    /* AI 選了容器應用範本時給的是 PVE VMID，要換回目錄項目的 id */
-    const lxcCatalogPick = nextResourceType === "lxc" && prefill.lxc_template_id
-      ? catalogChoices.find((item) => (
-        item.resource_type === "lxc"
-          && String(item.pve_vmid) === String(prefill.lxc_template_id)
-      ))
+    /* AI 選了容器應用範本時給的是 PVE VMID，要換回範本的 id：
+       學生看目錄、老師／管理員看完整範本清單，兩邊都以 pve_vmid 對應 */
+    const lxcPick = nextResourceType === "lxc" && prefill.lxc_template_id
+      ? (isPrivileged
+        ? lxcSysTemplates.find((item) => String(item.pve_vmid) === String(prefill.lxc_template_id)) ?? null
+        : catalogChoices.find((item) => (
+          item.resource_type === "lxc"
+            && String(item.pve_vmid) === String(prefill.lxc_template_id)
+        )) ?? null)
       : null;
+    /* 帶了範本卻對不到：不沿用舊映像檔，ostemplate 一併清空並在下面提示 */
+    const lxcTemplateUnmatched = nextResourceType === "lxc" && Boolean(prefill.lxc_template_id) && !lxcPick;
     if (nextResourceType === "vm") {
       setAutoOsChoice(prefill.vm_template_id ? `vm:${prefill.vm_template_id}` : "");
-    } else if (lxcCatalogPick) {
-      setAutoOsChoice(`tpl:${lxcCatalogPick.id}`);
-    } else {
+    } else if (lxcPick) {
+      setAutoOsChoice(`tpl:${lxcPick.id}`);
+    } else if (!lxcTemplateUnmatched) {
       setAutoOsChoice(prefill.lxc_os_image ? `img:${prefill.lxc_os_image}` : "");
+    } else {
+      setAutoOsChoice("");
     }
     let nextMode = mode;
     if (isPrivileged && (prefill.mode === "scheduled" || prefill.mode === "immediate")) {
@@ -753,19 +831,21 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     );
 
     if (nextResourceType !== "lxc") setSelectedTplId("");
-    else setSelectedTplId(lxcCatalogPick ? lxcCatalogPick.id : "");
+    else setSelectedTplId(lxcPick ? lxcPick.id : "");
 
     setForm((prev) => {
       const disk = Number(prefill.disk_gb || 0);
       return {
         ...prev,
         hostname: prefill.hostname ? normalizeHostname(prefill.hostname) : prev.hostname,
+        /* 換型別時清掉另一種來源的欄位：留在舊型別的 template_id 會讓目錄項目
+           誤判成還選著舊範本，ostemplate 殘留則會被下一次的 LXC 預填誤用 */
         ostemplate: nextResourceType === "lxc"
-          ? (lxcCatalogPick ? "" : (prefill.lxc_os_image || prev.ostemplate))
-          : prev.ostemplate,
+          ? (lxcPick || lxcTemplateUnmatched ? "" : (prefill.lxc_os_image || prev.ostemplate))
+          : "",
         template_id: nextResourceType === "vm" && prefill.vm_template_id
           ? String(prefill.vm_template_id)
-          : prev.template_id,
+          : nextResourceType === "lxc" ? "" : prev.template_id,
         cores: prefill.cores ? Number(prefill.cores) : prev.cores,
         memory: prefill.memory_mb ? Number(prefill.memory_mb) : prev.memory,
         rootfs_size: nextResourceType === "lxc" && disk
@@ -775,10 +855,11 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
           ? Math.max(20, disk)
           : prev.disk_size,
         /* GPU 由 pendingGpu 那支 effect 在可用清單就緒後才寫入；這裡先留空，
-           免得寫進去又被清單檢查清掉，使用者以為填好了其實沒有。 */
-        gpu_mapping_id: "",
+           免得寫進去又被清單檢查清掉，使用者以為填好了其實沒有。
+           規格一起清：上一張卡的規格不能套到新的卡。 */
+        ...NO_GPU,
         start_at: prefill.start_at
-          ? fromDateInputValue(toDateInputValue(prefill.start_at))
+          ? startAtNotBeforeNow(fromDateInputValue(toDateInputValue(prefill.start_at)))
           : prev.start_at,
         end_at: prefill.end_at
           ? fromDateInputValue(toDateInputValue(prefill.end_at), true)
@@ -786,15 +867,24 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
         immediate_no_end: typeof prefill.immediate_no_end === "boolean"
           ? prefill.immediate_no_end
           : prev.immediate_no_end,
+        /* 預填帶了期限就取消「無期限」：否則結束時間寫進去卻不生效，送出時只帶開始時間。
+           沒帶期限時保留使用者原本的勾選 */
+        scheduled_no_end: nextMode === "scheduled" && (prefill.end_at || prefill.duration_days)
+          ? false
+          : prev.scheduled_no_end,
         reason: prefill.reason || prev.reason,
       };
     });
     setErrors({});
-    toast.success(
-      nextResourceType === "vm"
-        ? t("RequestFormPage.aiPrefillAppliedVm")
-        : t("RequestFormPage.aiPrefillAppliedLxc"),
-    );
+    if (lxcTemplateUnmatched) {
+      toast.error(t("RequestFormPage.aiLxcTemplateUnavailable"));
+    } else {
+      toast.success(
+        nextResourceType === "vm"
+          ? t("RequestFormPage.aiPrefillAppliedVm")
+          : t("RequestFormPage.aiPrefillAppliedLxc"),
+      );
+    }
   }
 
   /* GPU 不能跟其他欄位一起寫進去：可用清單要等「作業系統確定是 GPU 版」加上
@@ -802,6 +892,8 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
      等清單就緒再套；真的套不上就講出來，不要安靜地把它丟掉。 */
   useEffect(() => {
     if (!pendingGpu) return;
+    /* VM 映像與範本清單還在載入時 gpuNeeded 還算不出來：先等，不要誤判成不是 GPU 版就丟掉建議 */
+    if (vmLoading || sysTplLoading) return;
     if (resourceType !== "vm") { setPendingGpu(null); return; }
     /* 與 GPU 區塊的顯示條件同一個：名稱標 -GPU，或範本政策要求 GPU */
     if (!gpuNeeded) {
@@ -809,13 +901,13 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
       toast.error(t("RequestFormPage.aiGpuOsMismatch"));
       return;
     }
-    if (mode === "scheduled" && !gpuWindowReady) return;   // 等使用者把時段選完
+    if (!gpuWindowReady) return;   // 等使用者把時段選完
     if (gpuLoading) return;
     if (gpuOptionsKey !== gpuOptionsRequestKey) return;    // 等這個時段的清單回來
 
     const match = gpuOptions.find((gpu) => gpu.mapping_id === pendingGpu);
     if (match && gpuUsable(match)) {
-      setForm((prev) => ({ ...prev, gpu_mapping_id: pendingGpu }));
+      setForm((prev) => ({ ...prev, ...NO_GPU, gpu_mapping_id: pendingGpu }));
     } else {
       toast.error(t("RequestFormPage.aiGpuUnavailable"));
     }
@@ -823,31 +915,59 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
   }, [
     pendingGpu, resourceType, gpuNeeded, mode, gpuWindowReady,
     gpuLoading, gpuOptions, gpuOptionsKey, gpuOptionsRequestKey, toast,
+    vmLoading, sysTplLoading,
   ]);
+
+  /* 給月曆的規格與 draftKey（與面板內算的公式相同，字串要對得上）：
+     套用 AI 推薦時規格與待選天數同批更新，面板的作廢通知還沒送到，
+     效果就可能先用舊規格的資料挑完。效果只在資料對應目前規格時才挑，
+     挑不到就保留 pendingDuration，等新資料回來再挑一次。 */
+  const availabilityDraft = {
+    resource_type: resourceType,
+    cores: form.cores,
+    memory: form.memory,
+    ...(resourceType === "lxc"
+      ? {
+          rootfs_size: form.rootfs_size,
+          /* 模板節點約束：帶 template_id，讓行事曆只推薦範本所屬連線的節點 */
+          ostemplate: !selectedTplId && form.ostemplate ? form.ostemplate : undefined,
+          ...(selectedTpl ? { template_id: selectedTpl.pve_vmid } : {}),
+        }
+      : {
+          disk_size: form.disk_size,
+          template_id: form.template_id ? Number(form.template_id) : undefined,
+        }),
+    gpu_required: resourceType === "vm" && form.gpu_mapping_id ? 1 : 0,
+    gpu_mapping_id: resourceType === "vm" && form.gpu_mapping_id
+      ? form.gpu_mapping_id
+      : undefined,
+  };
+  const availabilityDraftKey = `${availabilityDraft.resource_type}|${availabilityDraft.cores}|${availabilityDraft.memory}|${availabilityDraft.disk_size ?? ""}|${availabilityDraft.rootfs_size ?? ""}|${availabilityDraft.gpu_required ?? 0}|${availabilityDraft.gpu_mapping_id ?? ""}|${availabilityDraft.ostemplate ?? ""}|${availabilityDraft.template_id ?? ""}`;
+  availabilityDraftKeyRef.current = availabilityDraftKey;
 
   /* 使用者這段時間自己選了日期就不覆蓋 */
   useEffect(() => {
     if (!pendingDuration || !availabilityData) return;
+    if (availabilityDataKey !== availabilityDraftKey) return;
     const picked = pickScheduleForDuration(buildAiScheduleOptions(availabilityData), pendingDuration);
     setPendingDuration(null);
     if (!picked) return;
     setForm((prev) => (prev.start_at || prev.end_at
       ? prev
-      : { ...prev, start_at: picked.start_at, end_at: picked.end_at }));
-  }, [pendingDuration, availabilityData]);
+      : { ...prev, start_at: picked.start_at, end_at: picked.end_at, scheduled_no_end: false }));
+  }, [pendingDuration, availabilityData, availabilityDataKey, availabilityDraftKey]);
 
   /* AI 助手在別的頁面談完需求後，會帶著推薦配置導到這裡。等候選清單載入完再套用，
      否則 LXC 應用範本會對不到目錄項目而退回成映像檔。 */
-  const [aiPrefilled, setAiPrefilled] = useState(false);
   const appliedPrefillRef = useRef(null);
   useEffect(() => {
-    if (!initialPrefill || sysTplLoading) return;
+    /* VM 映像清單要等才套用：清單沒回來時 GPU 建議會被誤判成作業系統不是 GPU 版而丟掉 */
+    if (!initialPrefill || sysTplLoading || vmLoading || lxcLoading) return;
     // 比對物件本身而不是布林旗標：助手再規劃一次帶新的配置過來時要能重新套用
     if (appliedPrefillRef.current === initialPrefill) return;
     appliedPrefillRef.current = initialPrefill;
     applyAiPrefill(initialPrefill);
-    setAiPrefilled(true);
-  }, [initialPrefill, sysTplLoading]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [initialPrefill, sysTplLoading, vmLoading, lxcLoading]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* 把自己交給 AI 助手：它就地把欄位填好，並且拿得到這張表單當下的真實候選
      （這個時段的 GPU、可用時段、作業系統清單）。用 ref 轉一手，
@@ -866,8 +986,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
   }, [registerRequestForm]);
 
   /* 畫面說明用的動態狀態：欄位當下的值與驗證錯誤。欄位的「意義」不在這裡——
-     label、說明與限制一律由後端的 surface 定義提供，這裡只回答「填了什麼」。
-     contextVersion 每次狀態變動就換一個值，助手用它丟棄過期的回答。 */
+     label、說明與限制一律由後端的 surface 定義提供，這裡只回答「填了什麼」。 */
   const surfaceState = () => ({
     "request.hostname": { value: form.hostname, error: errors.hostname ?? null },
     "request.os": {
@@ -906,17 +1025,11 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
   });
   const surfaceStateRef = useRef(surfaceState);
   surfaceStateRef.current = surfaceState;
-  /* render 期間不做副作用：版本號在 render 之後才遞增，語意一樣是「畫面又變了」。 */
-  const contextVersion = useRef(0);
-  useEffect(() => {
-    contextVersion.current += 1;
-  });
 
   useEffect(() => {
     if (!registerSurface) return undefined;
     registerSurface("request-form", {
       getState: () => surfaceStateRef.current(),
-      getVersion: () => contextVersion.current,
     });
     return () => registerSurface("request-form", null);
   }, [registerSurface]);
@@ -953,11 +1066,8 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
       else if (!isWindowsVm && currentUsernameViolations.some((v) => v.severity === "error"))
         errs.username = t("RequestFormPage.msgUsernamePolicy");
       if (gpuNeeded && !form.gpu_mapping_id) errs.gpu_mapping_id = t(MSG.gpuRequired);
-      else if (form.gpu_mapping_id) {
-        const selected = gpuOptions.find((gpu) => gpu.mapping_id === form.gpu_mapping_id);
-        if (selected && !gpuUsable(selected, form.gpu_mdev_profile)) {
-          errs.gpu_mapping_id = t("RequestFormPage.gpuNoLongerAvailable");
-        }
+      else if (selectedGpu && !gpuChoiceValid(selectedGpu, form.gpu_mdev_profile)) {
+        errs.gpu_mapping_id = t("RequestFormPage.gpuNoLongerAvailable");
       }
     }
 
@@ -982,8 +1092,10 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
           errs.end_at = t(MSG.scheduleOutOfRange);
       }
     }
-    if (mode === "immediate" && !form.immediate_no_end && form.end_at) {
-      if (new Date(form.end_at) <= new Date()) errs.end_at = t(MSG.endInPast);
+    if (mode === "immediate" && !form.immediate_no_end) {
+      /* 取消無期限卻沒填結束時間時，後端會把沒帶 end_at 解讀成無期限 */
+      if (!form.end_at) errs.end_at = t(MSG.endRequired);
+      else if (new Date(form.end_at) <= new Date()) errs.end_at = t(MSG.endInPast);
     }
     return errs;
   }
@@ -1018,14 +1130,16 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
       const selectedGpuId = form.gpu_mapping_id?.trim();
       if (resourceType === "vm" && selectedGpuId) {
         const params = {
-          ...(mode === "scheduled" ? gpuWindowParams : {}),
+          ...(gpuWindowReady ? gpuWindowParams : {}),
           ...(selectedTemplateNode ? { node: selectedTemplateNode } : {}),
         };
         const latestOptions = await GpuService.listOptions(params);
-        const selectedGpu = latestOptions.find((g) => g.mapping_id === selectedGpuId);
-        const gpuStillAvailable = gpuUsable(selectedGpu, form.gpu_mdev_profile);
-        if (!gpuStillAvailable) {
+        const latestGpu = latestOptions.find((g) => g.mapping_id === selectedGpuId);
+        /* 用畫面上那個規格檢查，建不出來就擋下，不偷換成別的規格送出 */
+        if (!gpuChoiceValid(latestGpu, form.gpu_mdev_profile)) {
           toast.error(t("RequestFormPage.gpuNoLongerAvailable"));
+          /* 畫面上的清單已經過期：重抓，才看得到現在還能選什麼 */
+          gpuCache.invalidate();
           setSubmitting(false);
           return;
         }
@@ -1040,6 +1154,8 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
             ? {
                 rootfs_size: form.rootfs_size,
                 ostemplate: !selectedTplId && form.ostemplate ? form.ostemplate : undefined,
+                /* LXC 克隆只能放在範本所屬的 PVE 連線：不帶 template_id 時後端會把所有連線都算進去 */
+                ...(selectedTpl ? { template_id: selectedTpl.pve_vmid } : {}),
               }
             : {
                 disk_size: form.disk_size,
@@ -1110,7 +1226,12 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
 
       const created = await VmRequestsService.create(body);
       reportRequestSubmission?.({ id: created.id });
-      toast.success(t("RequestFormPage.submitSuccess"));
+      /* 老師與管理員的立即模式送出後當場核准並開始建置，沒有審核步驟 */
+      const autoApproved = mode === "immediate"
+        && (!created?.status || created.status === "approved");
+      toast.success(t(autoApproved
+        ? "RequestFormPage.submitSuccessImmediate"
+        : "RequestFormPage.submitSuccess"));
       handleBack();
     } catch (err) {
       toast.error(err?.message ?? t("RequestFormPage.submitFailed"));
@@ -1185,7 +1306,6 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
       {/* ── 主體：表單 + 右側摘要 ── */}
       <div className={styles.formPageBody}>
         <div className={styles.formScroll}>
-          <div className={styles.formInner}>
           {/* AI 代填一定要說出來：使用者要知道哪些值不是自己填的 */}
           {aiPrefilled && (
             <p className={styles.adviceBox}>
@@ -1523,8 +1643,8 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
                     onChange={(v) => {
                       setForm((prev) => ({
                         ...prev,
+                        ...NO_GPU,
                         gpu_mapping_id: v === "__none__" ? "" : v,
-                        gpu_mdev_profile: "",
                       }));
                       if (errors.gpu_mapping_id) setErrors((prev) => ({ ...prev, gpu_mapping_id: "" }));
                     }}
@@ -1545,13 +1665,17 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
                     hint={t("RequestFormPage.vgpuSpecHint")}
                   >
                     <SelectField
-                      value={form.gpu_mdev_profile || smallestCreatableProfile?.mdev_type || ""}
-                      onChange={(v) => set("gpu_mdev_profile", v)}
-                      placeholder={smallestCreatableProfile ? undefined : t("RequestFormPage.noCreatableProfile")}
+                      value={form.gpu_mdev_profile}
+                      onChange={(v) => setForm((prev) => ({ ...prev, gpu_mdev_profile: v, gpu_profile_picked: true }))}
+                      placeholder={form.gpu_mdev_profile
+                        ? undefined
+                        : smallestCreatableProfile
+                          ? t("GpuPicker.profilePlaceholder", { ns: "common" })
+                          : t("RequestFormPage.noCreatableProfile")}
                     >
                       {selectedGpuProfiles.map((p) => (
                         <option key={p.mdev_type} value={p.mdev_type} disabled={!p.creatable}>
-                          {`${p.name || p.mdev_type} — ${formatVramMb(p.vram_mb)}`}
+                          {gpuProfileLabel(p)}
                           {p.creatable ? "" : t("RequestFormPage.insufficientMemorySuffix")}
                         </option>
                       ))}
@@ -1584,7 +1708,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
                     {t("RequestFormPage.noEndDate")}
                   </label>
                   {!form.immediate_no_end && (
-                    <FieldGroup label={t("RequestFormPage.endTimeLabel")} error={errors.end_at} name="end_at">
+                    <FieldGroup label={t("RequestFormPage.endTimeLabel")} required error={errors.end_at} name="end_at">
                       <input
                       type="datetime-local"
                       className={styles.input}
@@ -1648,30 +1772,12 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
                   <AvailabilityPanel
                     startAt={form.start_at}
                     endAt={form.end_at}
-                    draft={{
-                      resource_type: resourceType,
-                      cores:         form.cores,
-                      memory:        form.memory,
-                      ...(resourceType === "lxc"
-                        ? {
-                            rootfs_size: form.rootfs_size,
-                            /* 模板節點約束：行事曆只推薦拿得到模板的節點（克隆路徑節點由範本釘死，不帶） */
-                            ostemplate: !selectedTplId && form.ostemplate ? form.ostemplate : undefined,
-                          }
-                        : {
-                            disk_size: form.disk_size,
-                            template_id: form.template_id ? Number(form.template_id) : undefined,
-                          }),
-                      gpu_required: resourceType === "vm" && form.gpu_mapping_id ? 1 : 0,
-                      gpu_mapping_id: resourceType === "vm" && form.gpu_mapping_id
-                        ? form.gpu_mapping_id
-                        : undefined,
-                    }}
+                    draft={availabilityDraft}
                     onChange={({ start_at, end_at }) => {
                       setForm((prev) => ({ ...prev, start_at: start_at ?? "", end_at: end_at ?? "" }));
                       setErrors((prev) => ({ ...prev, start_at: "", end_at: "" }));
                     }}
-                    onDataChange={setAvailabilityData}
+                    onDataChange={handleAvailabilityData}
                   />
                   </>
                   )}
@@ -1710,7 +1816,6 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
                 : <><MIcon name="send" size={16} />{t("RequestFormPage.submitRequest")}</>
               }
             </button>
-          </div>
           </div>
         </div>
 
@@ -1797,7 +1902,15 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
                 <div className={styles.summaryRow}>
                   <span className={styles.summaryLabel}>GPU</span>
                   <span className={styles.summaryValue}>
-                    {gpuOptions.find((g) => g.mapping_id === form.gpu_mapping_id)?.description || form.gpu_mapping_id}
+                    {selectedGpu?.description || form.gpu_mapping_id}
+                  </span>
+                </div>
+              )}
+              {resourceType === "vm" && form.gpu_mapping_id && form.gpu_mdev_profile && (
+                <div className={styles.summaryRow}>
+                  <span className={styles.summaryLabel}>{t("RequestFormPage.vgpuSpecLabel")}</span>
+                  <span className={styles.summaryValue}>
+                    {selectedProfile ? gpuProfileLabel(selectedProfile) : form.gpu_mdev_profile}
                   </span>
                 </div>
               )}

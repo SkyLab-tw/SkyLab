@@ -19,6 +19,12 @@ describe("resourcePath", () => {
     expect(resourcePath({ scope: "node", target: "pve02" })).toBe("/monitoring");
     expect(resourcePath({ scope: "qemu", target: "vm-no-id" })).toBe("/monitoring");
   });
+
+  it("links a vm-scoped alert row to the machine, not to monitoring", () => {
+    // alert 的 scope 是 vm，mergeInfraProblems 已把 target 正規化成 vmid
+    expect(resourcePath({ scope: "vm", target: "101", vmid: 101 })).toBe("/resource-mgmt/101");
+    expect(resourcePath({ scope: "vm", target: "101" })).toBe("/monitoring");
+  });
 });
 
 describe("dedupe keys", () => {
@@ -28,6 +34,16 @@ describe("dedupe keys", () => {
       .toEqual(["guest|101|cpu"]);
     // alert: scope vm、target 就是 vmid
     expect(alertKey({ scope: "vm", target: "101", metric: "cpu" })).toBe("guest|101|cpu");
+  });
+
+  it("scopes guest keys by connection when the source gives one", () => {
+    // 多叢集下同號機器是兩台不同的機器，key 不能只比 vmid
+    expect(issueKeys({ scope: "qemu", target: "web-01", vmid: 101, connection_id: 1, signals: [{ metric: "cpu" }] }))
+      .toEqual(["guest|1|101|cpu"]);
+    expect(alertKey({ scope: "vm", target: "101", metric: "cpu", connection_id: 1 })).toBe("guest|1|101|cpu");
+    expect(alertKey({ scope: "vm", target: "101", metric: "cpu", connection_id: 2 })).toBe("guest|2|101|cpu");
+    // 沒給連線資訊時退回只比 vmid
+    expect(alertKey({ scope: "vm", target: "101", metric: "cpu", connection_id: null })).toBe("guest|101|cpu");
   });
 
   it("gives one key per signal", () => {
@@ -80,6 +96,71 @@ describe("mergeInfraProblems", () => {
     expect(rows).toHaveLength(2);
   });
 
+  it("keeps an alert for the same vmid on another connection", () => {
+    const issue = {
+      kind: "guest_overloaded", severity: "warning", scope: "qemu",
+      target: "web-01", vmid: 101, connection_id: 1,
+      signals: [{ metric: "cpu", value: 95, threshold: 90 }],
+    };
+    const rows = mergeInfraProblems([issue], [
+      { id: "b1", scope: "vm", target: "101", metric: "cpu", value: 97, threshold: 90, connection_id: 2 },
+    ]);
+    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => row.source)).toEqual(["issue", "alert"]);
+    expect(rows[1].connection_id).toBe(2);
+  });
+
+  it("still drops an alert restating an issue on the same connection", () => {
+    const issue = {
+      kind: "guest_overloaded", severity: "warning", scope: "qemu",
+      target: "web-01", vmid: 101, connection_id: 1,
+      signals: [{ metric: "cpu", value: 95, threshold: 90 }],
+    };
+    const rows = mergeInfraProblems([issue], [
+      { id: "a1", scope: "vm", target: "101", metric: "cpu", value: 95, threshold: 90, connection_id: 1 },
+    ]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].source).toBe("issue");
+  });
+
+  it("keeps alerts for the same vmid on different connections when there is no issue", () => {
+    const rows = mergeInfraProblems([], [
+      { id: "a1", scope: "vm", target: "101", metric: "cpu", value: 95, threshold: 90, connection_id: 1 },
+      { id: "b1", scope: "vm", target: "101", metric: "cpu", value: 96, threshold: 90, connection_id: 2 },
+      { id: "a2", scope: "vm", target: "101", metric: "cpu", value: 95, threshold: 90, connection_id: 1 },
+    ]);
+    expect(rows.map((row) => row.key)).toEqual(["alert-a1", "alert-b1"]);
+  });
+
+  it("falls back to vmid-only matching when the issue has no connection_id", () => {
+    // 來源沒給連線資訊時無法分辨叢集，維持只比 vmid 的判斷
+    const issue = {
+      kind: "guest_overloaded", severity: "warning", scope: "qemu",
+      target: "web-01", vmid: 101,
+      signals: [{ metric: "cpu", value: 95, threshold: 90 }],
+    };
+    const rows = mergeInfraProblems([issue], [
+      { id: "a1", scope: "vm", target: "101", metric: "cpu", value: 95, threshold: 90, connection_id: 1 },
+    ]);
+    expect(rows).toHaveLength(1);
+  });
+
+  it("gives same-named guests distinct keys by vmid", () => {
+    const rows = mergeInfraProblems([
+      { kind: "guest_overloaded", severity: "warning", scope: "qemu", target: "web", vmid: 101, signals: [{ metric: "cpu", value: 95, threshold: 90 }] },
+      { kind: "guest_overloaded", severity: "warning", scope: "qemu", target: "web", vmid: 205, signals: [{ metric: "cpu", value: 96, threshold: 90 }] },
+    ], []);
+    expect(rows.map((row) => row.key)).toEqual(["issue-qemu-101", "issue-qemu-205"]);
+  });
+
+  it("gives the same vmid on different connections distinct keys", () => {
+    const rows = mergeInfraProblems([
+      { kind: "guest_overloaded", severity: "warning", scope: "qemu", target: "web", vmid: 101, connection_id: 1, signals: [{ metric: "cpu", value: 95, threshold: 90 }] },
+      { kind: "guest_overloaded", severity: "warning", scope: "qemu", target: "web", vmid: 101, connection_id: 2, signals: [{ metric: "cpu", value: 96, threshold: 90 }] },
+    ], []);
+    expect(rows.map((row) => row.key)).toEqual(["issue-qemu-1-101", "issue-qemu-2-101"]);
+  });
+
   it("puts critical first", () => {
     const rows = mergeInfraProblems([nodeHot, offline], []);
     expect(rows[0].target).toBe("pve2");
@@ -125,6 +206,28 @@ describe("describeInfraProblem", () => {
     expect(describeInfraProblem({ source: "alert", scope: "system", metric: "health", value: 3, threshold: 3 }, t))
       .toBe("AdminDashboardPage.systemHealthAlert");
   });
+
+  it("keeps the mining disposition and manual-confirmation note on a vm alert", () => {
+    const message = "疑似挖礦：VMID 10388 過去 24 小時平均 CPU 97.0%，已存證，未自動暫停；讀不到顯卡狀態，未自動暫停，請人工確認";
+    const [row] = mergeInfraProblems([], [{
+      id: "m1", scope: "vm", target: "10388", metric: "cpu", value: 97, threshold: 90, message,
+    }]);
+    const text = describeInfraProblem(row, t);
+    expect(text).toContain("AdminDashboardPage.infraAlertDetail(AdminDashboardPage.pveMetriccpu,97,90)");
+    expect(text).toContain(message);
+    expect(text).toContain("讀不到顯卡狀態，未自動暫停，請人工確認");
+  });
+
+  it("shows a non-system alert message after the metric detail, and keeps the detail when there is no message", () => {
+    expect(describeInfraProblem(
+      { source: "alert", scope: "node", target: "pve1", metric: "disk", value: 96, threshold: 90, message: "node pve1 的 disk 用量達 96.0%，超過閾值 90%" },
+      t,
+    )).toBe("AdminDashboardPage.infraAlertDetail(AdminDashboardPage.pveMetricdisk,96,90) · node pve1 的 disk 用量達 96.0%，超過閾值 90%");
+    expect(describeInfraProblem(
+      { source: "alert", scope: "node", target: "pve1", metric: "disk", value: 96, threshold: 90 },
+      t,
+    )).toBe("AdminDashboardPage.infraAlertDetail(AdminDashboardPage.pveMetricdisk,96,90)");
+  });
 });
 
 describe("buildUrgentRows", () => {
@@ -138,6 +241,17 @@ describe("buildUrgentRows", () => {
     }, t);
     expect(rows.map((row) => row.key)).toEqual(["issue-node-pve2", "failed-jobs"]);
     expect(rows[0].path).toBe("/monitoring");
+  });
+
+  it("links a vm alert row to the machine page", () => {
+    const rows = buildUrgentRows({
+      infraProblems: mergeInfraProblems([], [
+        { id: "v1", scope: "vm", target: "101", metric: "cpu", value: 95, threshold: 90 },
+      ]),
+    }, t);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].path).toBe("/resource-mgmt/101");
+    expect(rows[0].title).toBe("101");
   });
 
   it("lists undecided mining incidents between infra and jobs", () => {

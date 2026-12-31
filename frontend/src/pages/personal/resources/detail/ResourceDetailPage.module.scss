@@ -349,15 +349,15 @@
 
 .statGrid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  /* 欄數跟內容欄的實際寬度走（auto-fit），不用視窗寬度斷點：1440 寬開著 AI 助手時
+     內容欄只有約 552px，固定四欄會撐進助手面板底下。min(180px, 100%) 讓窄螢幕單欄也能縮到內容寬 */
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
   gap: $spacing-16;
-
-  @include respond-to(lg) {
-    grid-template-columns: repeat(4, 1fr);
-  }
 }
 
 .statCard {
+  /* 欄寬不夠時讓卡片自己縮，不要被內容的最小寬度撐破欄 */
+  min-width: 0;
   @include flex-column;
   gap: $spacing-8;
   padding: $spacing-16;

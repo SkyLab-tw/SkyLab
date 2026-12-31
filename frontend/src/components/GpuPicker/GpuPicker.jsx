@@ -12,9 +12,13 @@ import styles from "./GpuPicker.module.scss";
  *   options   VmGpuOption[]（GET /resources/{vmid}/gpu-options 的 data）。用到的欄位：
  *             mapping_id、model、vram（字串，例 "24 GB"）、node_free、capacity_count、
  *             selectable、blocked_reason（後端在地化好的句子）、profiles（GPUProfileOption[]：
- *             mdev_type、name、vram_mb、creatable）
+ *             mdev_type、name、vram_mb、creatable、blocked_reason（不可建時的逐規格原因））
  *   value     { mapping_id, mdev_profile } | null
  *             null＝還沒選；mapping_id === ""＝不使用顯卡（allowNone 時才會顯示成這一項）
+ *   current   { mapping_id, mdev_profile } | null（選填）：這台機器目前掛著的那一張。
+ *             換卡模式下目前掛著的規格在後端以「沒有變更」拒絕、creatable=false，
+ *             要標成「目前使用中」，不要跟真的建不出來的規格混在一起；管理員新增模式
+ *             不用傳（同規格再加一張是合法的）。
  *   onChange  (next) => void，next 一定是下面三種之一：
  *             - 不使用顯卡：{ mapping_id: "", mdev_profile: null }
  *             - 換卡：{ mapping_id, mdev_profile: null }（裸直通卡就停在這裡）
@@ -51,7 +55,7 @@ function smallestCreatable(profiles) {
   return smallest;
 }
 
-export default function GpuPicker({ options, value, onChange, allowNone, disabled, idPrefix }) {
+export default function GpuPicker({ options, value, current, onChange, allowNone, disabled, idPrefix }) {
   const { t } = useTranslation("common");
   const autoId = useId();
   const prefix = idPrefix ?? autoId;
@@ -101,7 +105,18 @@ export default function GpuPicker({ options, value, onChange, allowNone, disable
 
   const profileLabel = (profile) => {
     const vram = profile.vram_mb > 0 ? ` — ${formatVramMb(profile.vram_mb)}` : "";
-    const suffix = !profile.creatable && cardSelectable ? t("GpuPicker.insufficientMemorySuffix") : "";
+    const isCurrent =
+      Boolean(current) &&
+      current.mapping_id === selected?.mapping_id &&
+      (current.mdev_profile || null) === profile.mdev_type;
+    let suffix = "";
+    if (!profile.creatable && cardSelectable) {
+      /* creatable=false 不只代表記憶體不足：目前掛著的規格要標成目前使用中，
+         其他原因用中性的標示，不要誤導成記憶體不足 */
+      suffix = isCurrent
+        ? t("GpuPicker.currentlyUsedSuffix")
+        : t("GpuPicker.notCreatableSuffix");
+    }
     return `${profile.name || profile.mdev_type}${vram}${suffix}`;
   };
 
@@ -136,7 +151,7 @@ export default function GpuPicker({ options, value, onChange, allowNone, disable
         {reason && <p id={reasonId} className={styles.reason}>{reason}</p>}
         {blockedOptions.map((option) => (
           <p key={option.mapping_id} className={styles.reason}>
-            {optionLabel(option)}：{blockedReason(option)}
+            {t("GpuPicker.blockedLine", { option: optionLabel(option), reason: blockedReason(option) })}
           </p>
         ))}
       </div>
@@ -157,7 +172,12 @@ export default function GpuPicker({ options, value, onChange, allowNone, disable
               </option>
             )}
             {profiles.map((profile) => (
-              <option key={profile.mdev_type} value={profile.mdev_type} disabled={!profile.creatable}>
+              <option
+                key={profile.mdev_type}
+                value={profile.mdev_type}
+                disabled={!profile.creatable}
+                title={profile.creatable ? undefined : profile.blocked_reason || undefined}
+              >
                 {profileLabel(profile)}
               </option>
             ))}

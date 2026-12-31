@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import Modal from "../Modal/Modal";
 import FeedbackForm from "./FeedbackForm";
@@ -25,11 +26,15 @@ export default function FeedbackDialog({ open, onClose }) {
   const { t } = useTranslation("components");
   const draft = useFeedbackDraft();
   const presence = useDialogPresence(open);
+  /* 送出中的狀態要留在這一層（表單會卸載、草稿不會）：送出途中不讓對話框關掉，
+     不然關掉再開時內容還在、可以再送一次；第一個請求完成後也會清掉剛補打的內容 */
+  const [sending, setSending] = useState(false);
 
   if (!presence.open) return null;
   return (
     <Modal
       closing={presence.closing}
+      busy={sending}
       onClose={onClose}
       title={t("FeedbackDialog.title")}
       description={t("FeedbackDialog.hint")}
@@ -37,7 +42,13 @@ export default function FeedbackDialog({ open, onClose }) {
       dividers={false}
       size="md"
     >
-      <FeedbackForm draft={draft} appVersion={aboutInfo.version} onSent={onClose} autoFocus={prefersAutoFocus()} />
+      <FeedbackForm
+        draft={draft}
+        appVersion={aboutInfo.version}
+        onSent={onClose}
+        onSendingChange={setSending}
+        autoFocus={prefersAutoFocus()}
+      />
     </Modal>
   );
 }

@@ -74,6 +74,11 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
      要連 Gateway 才查得到 Gateway 公鑰，所以只有啟用的回應有，狀態查詢沒有 */
   const [outdated, setOutdated] = useState(false);
   const [copied, setCopied] = useState(false);
+  /* 註冊失敗（逾時或中途斷線）時後端可能已換好金鑰：把這對金鑰留在這裡，下次產生用同一把公鑰
+     重送，成功後才清掉；否則私鑰只在這份記憶體裡，舊設定檔又已失效，就再也拿不回來 */
+  const pendingKeyPairRef = useRef(null);
+  /* 註冊結果不明（逾時或回應中途斷線）時顯示警告：舊設定檔可能已被換掉 */
+  const [registerUncertain, setRegisterUncertain] = useState(false);
   const copiedTimerRef = useRef(null);
   const keyInputRef = useRef(null);
 
@@ -86,6 +91,9 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
   function changeMode(next) {
     setMode(next);
     setKeyFlagged(false);
+    /* 換金鑰來源就放棄上次失敗留下的金鑰對，重新產生時另外生一對 */
+    pendingKeyPairRef.current = null;
+    setRegisterUncertain(false);
     if (next === "own") requestAnimationFrame(() => keyInputRef.current?.focus());
   }
 
@@ -107,15 +115,39 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
 
   async function handleGenerate() {
     setBusy("register");
+    let pair;
     try {
-      const pair = await generateWireGuardKeyPair();
-      await register(pair.publicKey, pair.privateKey);
+      /* 上次註冊失敗時重用同一對，免得後端已換好金鑰、私鑰卻生了新的一對再丟掉 */
+      pair = pendingKeyPairRef.current ?? (await generateWireGuardKeyPair());
     } catch (err) {
       if (err?.code === "unsupported") {
         setKeygenUnsupported(true);
         changeMode("own");
       } else {
         toast.error(err?.message ?? t("WireGuardConfigDialog.registerFailed"));
+      }
+      setBusy(null);
+      return;
+    }
+    try {
+      await register(pair.publicKey, pair.privateKey);
+      pendingKeyPairRef.current = null;
+      setRegisterUncertain(false);
+    } catch (err) {
+      pendingKeyPairRef.current = pair;
+      /* 收到 HTTP 回應（有 status）代表後端明確拒絕；逾時或沒有回應時結果不明，
+         後端可能已換好金鑰，舊設定檔已經不能用 */
+      if (!err?.status || err.status === 0 || err?.timeout) {
+        /* 留在產生表單等使用者再按一次，免得重讀狀態後切到啟用畫面、使用者拿舊檔去啟用 */
+        setRegisterUncertain(true);
+        setReplacing(true);
+      }
+      toast.error(err?.message ?? t("WireGuardConfigDialog.registerFailed"));
+      /* 重讀狀態確認後端到底有沒有換好；重讀失敗不蓋掉剛顯示的錯誤 */
+      try {
+        await cache.refreshManualConfig();
+      } catch {
+        /* 狀態重讀失敗：錯誤訊息已顯示，留著金鑰對等使用者再按一次產生 */
       }
     } finally {
       setBusy(null);
@@ -179,6 +211,8 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
       setFresh(null);
       setOutdated(false);
       setReplacing(false);
+      pendingKeyPairRef.current = null;
+      setRegisterUncertain(false);
       toast.success(t("WireGuardConfigDialog.removed"));
     } catch (err) {
       toast.error(err?.message ?? t("WireGuardConfigDialog.removeFailed"));
@@ -206,6 +240,13 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
     }
   }
 
+  function cancelReplace() {
+    setReplacing(false);
+    /* 放棄這次換鑰：上次失敗留下的金鑰對也一起放掉，下次重新產生生新的 */
+    pendingKeyPairRef.current = null;
+    setRegisterUncertain(false);
+  }
+
   let body;
   let actions = null;
 
@@ -218,7 +259,7 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
     actions = (
       <>
         {status.configured && (
-          <button type="button" className={styles.btnSecondary} onClick={() => setReplacing(false)} disabled={working}>
+          <button type="button" className={styles.btnSecondary} onClick={cancelReplace} disabled={working}>
             {t("WireGuardConfigDialog.cancelReplace")}
           </button>
         )}
@@ -242,6 +283,12 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
           <p className={styles.warnBlock}>
             <MIcon name="warning" size={16} />
             <span>{t("WireGuardConfigDialog.replaceWarning")}</span>
+          </p>
+        )}
+        {registerUncertain && !own && (
+          <p className={styles.warnBlock} role="alert">
+            <MIcon name="warning" size={16} />
+            <span>{t("WireGuardConfigDialog.registerUncertain")}</span>
           </p>
         )}
         <SegmentedControl

@@ -75,6 +75,7 @@ describe("shared viewers", () => {
     vmid: 120, name: "shared-vm", type: "qemu", status: "running", node: "pve1",
     access_role: "shared", can_manage: false, has_login_password: true,
     ssh_public_key: "ssh-ed25519 AAAA owner", public_urls: [],
+    created_at: "2026-01-01T00:00:00Z",
   };
 
   it("does not mount the owner-only firewall card on the advanced tab", async () => {
@@ -118,6 +119,7 @@ describe("login account and password on the overview tab", () => {
     vmid: 121, name: "my-vm", type: "qemu", status: "running", node: "pve1",
     access_role: "owner", can_manage: true, has_login_password: false,
     ssh_public_key: null, public_urls: [],
+    created_at: "2026-01-01T00:00:00Z",
   };
 
   async function renderOverview(sshKey) {

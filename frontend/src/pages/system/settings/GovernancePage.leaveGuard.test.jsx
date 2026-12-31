@@ -32,13 +32,13 @@ vi.mock("./QuotasSection", () => ({
 vi.mock("./AiQuotaCard", () => ({
   default: ({ onDirtyChange }) => {
     mocks.report.aiQuota = onDirtyChange;
-    return null;
+    return <div data-card="aiQuota" />;
   },
 }));
 vi.mock("./AiModelLimitsSection", () => ({
   default: ({ onDirtyChange }) => {
     mocks.report.aiModelLimits = onDirtyChange;
-    return null;
+    return <div data-card="aiModelLimits" />;
   },
 }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
@@ -167,6 +167,14 @@ test("the AI API section comes after quotas and holds the account quota and mode
     "SettingsPage.quotasTitle",
     "SettingsPage.aiApiSectionTitle",
   ]);
+  /* 兩張卡不只是被渲染，還要真的放在 AI API 區塊裡、且帳號額度在模型上限前面 */
+  const aiApiSection = host.querySelector('section[aria-labelledby="ai-api-section-title"]');
+  expect(aiApiSection).not.toBeNull();
+  expect(aiApiSection.contains(host.querySelector('[data-card="aiQuota"]'))).toBe(true);
+  expect(aiApiSection.contains(host.querySelector('[data-card="aiModelLimits"]'))).toBe(true);
+  expect(
+    [...aiApiSection.querySelectorAll("[data-card]")].map((el) => el.dataset.card),
+  ).toEqual(["aiQuota", "aiModelLimits"]);
 });
 
 test("one card going back to saved does not clear another card's unsaved edits", async () => {

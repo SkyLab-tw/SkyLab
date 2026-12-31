@@ -4,6 +4,7 @@ import Modal from "../Modal/Modal";
 import { useAuth } from "../../contexts/AuthContext";
 import useDialogPresence from "../../hooks/useDialogPresence";
 import { useJobDetailQuery } from "../../queries/jobs";
+import { useQueryView } from "../../hooks/useQueryLoadState";
 import { JOB_STATUS_META_KEYS, JobLoading } from "./JobRow";
 import styles from "./Jobs.module.scss";
 import { formatDate, formatDateTime, formatExpiryDate } from "../../utils/formatDate";
@@ -18,9 +19,19 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 /* 機器到期日另附本地時間的實際截止時刻（後端以到期日 00:00 UTC 為界） */
 const EXPIRY_DATE_KEYS = new Set(["expiry_date"]);
 
+/* 顯卡清單以卡名文字呈現（不是 JSON），空清單要顯示「無」以免看不出申請拿掉顯卡 */
+const GPU_LIST_KEYS = new Set(["current_gpus", "requested_gpus"]);
+
 const formatExtraValue = (v, t, key) => {
   if (v === null || v === undefined || v === "") return "—";
   if (typeof v === "boolean") return v ? t("JobDetailDialog.boolYes") : t("JobDetailDialog.boolNo");
+  if (GPU_LIST_KEYS.has(key) && Array.isArray(v)) {
+    if (v.length === 0) return t("JobDetailDialog.extraGpuNone");
+    return v
+      .map((gpu) => (typeof gpu === "string" ? gpu : gpu?.label || gpu?.mapping_id))
+      .filter(Boolean)
+      .join(" + ");
+  }
   if (typeof v === "object") return JSON.stringify(v, null, 2);
   if (typeof v === "string" && ISO_DATETIME.test(v)) return formatDateTime(v);
   if (typeof v === "string" && ISO_DATE.test(v)) {
@@ -34,7 +45,6 @@ const HIDDEN_EXTRA_KEYS = new Set(["completed_at", "finished_at"]);
 
 /* extra 欄位的 key → 顯示名稱的翻譯 key（EXTRA_LABEL_KEYS 為模組層級常數，無法呼叫 hook） */
 const EXTRA_LABEL_KEYS = {
-  request_id: "JobDetailDialog.extraRequestId",
   vmid: "JobDetailDialog.extraVmid",
   resource_vmid: "JobDetailDialog.extraVmid",
   node: "JobDetailDialog.extraNode",
@@ -45,22 +55,12 @@ const EXTRA_LABEL_KEYS = {
   task_type: "JobDetailDialog.extraTaskType",
   payload: "JobDetailDialog.extraPayload",
   result: "JobDetailDialog.extraResult",
-  source_node: "JobDetailDialog.extraSourceNode",
   target_node: "JobDetailDialog.extraTargetNode",
-  attempt_count: "JobDetailDialog.extraAttemptCount",
-  rebalance_epoch: "JobDetailDialog.extraRebalanceEpoch",
-  claimed_by: "JobDetailDialog.extraClaimedBy",
-  requested_at: "JobDetailDialog.extraRequestedAt",
-  available_at: "JobDetailDialog.extraAvailableAt",
-  claimed_at: "JobDetailDialog.extraClaimedAt",
   started_at: "JobDetailDialog.extraStartedAt",
   finished_at: "JobDetailDialog.extraFinishedAt",
   hostname: "JobDetailDialog.extraHostname",
-  task_id: "JobDetailDialog.extraTaskId",
-  template_slug: "JobDetailDialog.extraTemplateSlug",
   template_name: "JobDetailDialog.extraTemplateName",
   raw_status: "JobDetailDialog.extraRawStatus",
-  progress_text: "JobDetailDialog.extraProgressText",
   resource_type: "JobDetailDialog.extraResourceType",
   cores: "JobDetailDialog.extraCores",
   memory: "JobDetailDialog.extraMemory",
@@ -72,7 +72,6 @@ const EXTRA_LABEL_KEYS = {
   assigned_node: "JobDetailDialog.extraAssignedNode",
   actual_node: "JobDetailDialog.extraActualNode",
   desired_node: "JobDetailDialog.extraDesiredNode",
-  migration_status: "JobDetailDialog.extraMigrationStatus",
   expiry_date: "JobDetailDialog.extraExpiryDate",
   start_at: "JobDetailDialog.extraStartAt",
   end_at: "JobDetailDialog.extraEndAt",
@@ -82,9 +81,11 @@ const EXTRA_LABEL_KEYS = {
   current_cpu: "JobDetailDialog.extraCurrentCpu",
   current_memory: "JobDetailDialog.extraCurrentMemory",
   current_disk: "JobDetailDialog.extraCurrentDisk",
+  current_gpus: "JobDetailDialog.extraCurrentGpus",
   requested_cpu: "JobDetailDialog.extraRequestedCpu",
   requested_memory: "JobDetailDialog.extraRequestedMemory",
   requested_disk: "JobDetailDialog.extraRequestedDisk",
+  requested_gpus: "JobDetailDialog.extraRequestedGpus",
   applied_at: "JobDetailDialog.extraAppliedAt",
 };
 
@@ -100,12 +101,11 @@ export default function JobDetailDialog({ jobId, onClose }) {
      任務還在跑就 3 秒刷新、背景刷新失敗放慢到 6 秒再試、到終態就停（見 queries/jobs）；
      關閉後 enabled 為 false，輪詢跟著停 */
   const detailQuery = useJobDetailQuery(jobId ?? presence.item, { enabled: open });
+  /* 沒資料時重抓會把 status 改回 pending 並清掉 error：用 useQueryView，
+     首載失敗後切回視窗重抓期間錯誤畫面維持、不閃回載入中；已有資料時背景刷新失敗照舊顯示上一份內容 */
+  const { loading, error: loadError } = useQueryView(detailQuery);
   const data = detailQuery.data ?? null;
-  const loading = detailQuery.isFetching;
-  /* 最近一次抓取失敗就顯示錯誤；背景刷新失敗時照舊顯示上一份內容，恢復後錯誤自動消失 */
-  const error = detailQuery.isError
-    ? detailQuery.error?.message ?? t("JobDetailDialog.unknownError")
-    : null;
+  const error = loadError ? (loadError?.message ?? t("JobDetailDialog.unknownError")) : null;
 
   if (!presence.open) return null;
 
@@ -115,12 +115,19 @@ export default function JobDetailDialog({ jobId, onClose }) {
     ? Object.entries(data.extra ?? {}).filter(
         ([k, v]) =>
           v !== null && v !== undefined && v !== ""
+          /* 還沒有結果時後端回傳空物件（例如執行中或失敗的任務），沒有任何鍵的物件不列；
+             顯卡清單除外：空清單代表申請拿掉顯卡，要顯示「無」 */
+          && !(typeof v === "object" && Object.keys(v).length === 0 && !GPU_LIST_KEYS.has(k))
           && !HIDDEN_EXTRA_KEYS.has(k)
           /* VMID 是系統內部編號，僅管理員／老師看得到 */
           && (showVmid || (k !== "vmid" && k !== "resource_vmid")),
       )
-      /* JSON 物件獨占整列，排到最後，一般欄位的三欄格線才不會被切斷 */
-      .sort(([, a], [, b]) => (typeof a === "object") - (typeof b === "object"))
+      /* JSON 物件獨占整列，排到最後，一般欄位的三欄格線才不會被切斷；顯卡清單是文字，留在原位 */
+      .sort(
+        ([ka, a], [kb, b]) =>
+          (typeof a === "object" && !GPU_LIST_KEYS.has(ka)) -
+          (typeof b === "object" && !GPU_LIST_KEYS.has(kb)),
+      )
     : [];
 
   /* 外框（遮罩、標題列、Esc、焦點、捲動鎖）交給共用 Modal；
@@ -135,7 +142,7 @@ export default function JobDetailDialog({ jobId, onClose }) {
     >
       <div className={styles.dialogJobId}>{presence.item}</div>
 
-      {loading && !data && <JobLoading message={t("JobDetailDialog.loading")} />}
+      {loading && <JobLoading message={t("JobDetailDialog.loading")} />}
 
       {error && (
         <div className={styles.dialogError}>
@@ -181,8 +188,8 @@ export default function JobDetailDialog({ jobId, onClose }) {
             </div>
           </div>
 
-          {/* 訊息 */}
-          {item.message && (
+          {/* 訊息：與下方「錯誤」同一段文字時只顯示錯誤，避免重複印一遍 */}
+          {item.message && item.message !== data.error && (
             <div>
               <div className={styles.dialogFieldLabel}>{t("JobDetailDialog.message")}</div>
               <div className={styles.dialogMessage}>{item.message}</div>
@@ -196,7 +203,8 @@ export default function JobDetailDialog({ jobId, onClose }) {
               {/* 同上方時間區塊：標籤在上、值在下，各欄左緣對齊；JSON 物件（範本任務的 payload／result）獨占一整列 */}
               <div className={styles.dialogExtraGrid}>
                 {extraEntries.map(([k, v]) => {
-                  const isObject = typeof v === "object";
+                  const isGpuList = GPU_LIST_KEYS.has(k) && Array.isArray(v);
+                  const isObject = typeof v === "object" && !isGpuList;
                   return (
                     <div key={k} className={`${styles.dialogExtraItem} ${isObject ? styles.dialogExtraWide : ""}`}>
                       <span className={styles.dialogExtraKey}>{EXTRA_LABEL_KEYS[k] ? t(EXTRA_LABEL_KEYS[k]) : k}</span>
@@ -220,13 +228,6 @@ export default function JobDetailDialog({ jobId, onClose }) {
             </div>
           )}
 
-          {/* 輸出 */}
-          {data.output && (
-            <div>
-              <div className={styles.dialogFieldLabel}>{t("JobDetailDialog.output")}</div>
-              <pre className={styles.dialogOutput}>{data.output}</pre>
-            </div>
-          )}
         </div>
       )}
     </Modal>

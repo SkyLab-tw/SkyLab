@@ -98,4 +98,15 @@ describe("ProxmoxConfigService 多連線", () => {
     expect(url).toContain("/api/v1/proxmox-config/connections/2/sync");
     expect(options.method).toBe("POST");
   });
+
+  test("resetNodeHostKey 走 POST /nodes/{id}/reset-host-key", async () => {
+    fetchMock.mockResolvedValueOnce(jsonRes(200, { message: "ok" }));
+
+    const res = await ProxmoxConfigService.resetNodeHostKey(1);
+
+    const [url, options] = fetchMock.mock.calls[0];
+    expect(url).toContain("/api/v1/proxmox-config/nodes/1/reset-host-key");
+    expect(options.method).toBe("POST");
+    expect(res.message).toBe("ok");
+  });
 });

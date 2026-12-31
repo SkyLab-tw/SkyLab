@@ -1,8 +1,12 @@
 import { apiGet, apiPost } from "./api";
 import { fetchAllPages } from "./pagedList";
+import { browserTimeZone } from "../utils/timeZone";
 
 /** GET /spec-change-requests/ 的 limit 上限（後端 le=200） */
 const SPEC_REQUEST_PAGE_SIZE = 200;
+
+/** 自己的規格調整申請預設一次抓完；fetchAllPages 預設最多 50 頁，故上限為 50 × 200 筆 */
+const MY_SPEC_REQUESTS_LIMIT = SPEC_REQUEST_PAGE_SIZE * 50;
 
 /**
  * 規格調整申請流程：
@@ -15,20 +19,35 @@ const SPEC_REQUEST_PAGE_SIZE = 200;
 export const SpecChangeRequestsService = {
   /**
    * 送出規格變更申請（body: { vmid, change_type, reason, requested_cpu?, requested_memory?,
-   * requested_disk?, requested_expiry_date?, requested_no_expiry?, requested_gpus? }）。
+   * requested_disk?, requested_expiry_date?, requested_no_expiry?, requested_gpus?, timezone? }）。
    * change_type=expiry 時二選一：requested_expiry_date 延到那天，requested_no_expiry 改成無期限。
+   * 延期選的日期是申請人當地的那一天：沒帶 timezone 時補上瀏覽器的時區，
+   * 後端才不會以 UTC 計（呼叫端已帶時照送，不覆蓋）。
    * change_type=gpu 時只帶 requested_gpus（[{ mapping_id, mdev_profile }]，一般使用者只能一張）。
    */
   create(body) {
-    return apiPost("/api/v1/spec-change-requests/", body);
+    const payload = body?.change_type === "expiry" && !body.timezone
+      ? { ...body, timezone: browserTimeZone() }
+      : body;
+    return apiPost("/api/v1/spec-change-requests/", payload);
   },
 
-  /** 自己的申請（含已核准待套用、已套用、已取消） */
-  listMy(params = {}) {
-    const query = new URLSearchParams();
-    query.set("limit", String(params.limit ?? 100));
-    if (params.skip) query.set("skip", String(params.skip));
-    return apiGet(`/api/v1/spec-change-requests/my?${query.toString()}`);
+  /**
+   * 自己的申請（含已核准待套用、已套用、已取消）。後端單次上限 200 筆，預設抓全部：
+   * 超過上限時用 skip 分頁補齊，否則比最新 200 筆舊的申請（例如較早送出的待審件）
+   * 會被之後累積的申請單擠出列表，看不到也無法套用或撤銷。呼叫端可帶較小的
+   * limit／skip 只取部分；signal 與 timeoutMs 會往下傳給每一頁的請求。
+   */
+  listMy({ signal, timeoutMs, limit = MY_SPEC_REQUESTS_LIMIT, skip = 0 } = {}) {
+    return fetchAllPages(
+      (page) => {
+        const query = new URLSearchParams();
+        query.set("limit", String(page.limit));
+        if (page.skip) query.set("skip", String(page.skip));
+        return apiGet(`/api/v1/spec-change-requests/my?${query.toString()}`, { signal, timeoutMs });
+      },
+      { limit, skip, pageSize: SPEC_REQUEST_PAGE_SIZE },
+    );
   },
 
   /** 管理員看全部申請（新到舊）；limit 超過後端上限 200 時自動用 skip 分頁補齊。 */

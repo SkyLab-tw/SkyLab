@@ -63,6 +63,23 @@ export async function submitInbound({ vmid, publish, raw = [] }) {
         direction: "one_way",
       });
     } catch (err) {
+      if (done > 0) {
+        /* 前面幾筆已經發布成功：和 publish 失敗一樣回 partialFailed，
+           否則畫面只剩後端原文，使用者會以為前面幾筆也失敗了 */
+        return {
+          ok: false,
+          partialDone: done,
+          published,
+          error: {
+            key: "ConnectionDialog.partialFailed",
+            params: {
+              done,
+              port: raw.map((entry) => entry.protocol).join(", "),
+              message: err?.message ?? null,
+            },
+          },
+        };
+      }
       return { ...apiError(err), partialDone: done, published };
     }
   }

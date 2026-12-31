@@ -17,6 +17,7 @@ import TemplatesPage from "./TemplatesPage";
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   remove: vi.fn(),
+  cancel: vi.fn(),
   confirm: vi.fn(),
   t: (key) => key,
   toast: { success: vi.fn(), error: vi.fn() },
@@ -30,7 +31,7 @@ vi.mock("../../../services/templates", () => ({
     downloadAttachment: vi.fn(),
     startUpdateCycle: vi.fn(),
     finishUpdateCycle: vi.fn(),
-    cancelUpdateCycle: vi.fn(),
+    cancelUpdateCycle: mocks.cancel,
     retry: vi.fn(),
     remove: mocks.remove,
   },
@@ -156,5 +157,41 @@ describe("TemplatesPage：範本選單依擁有者顯示管理動作", () => {
     expect(mocks.remove).toHaveBeenCalledWith(1);
     expect(mocks.toast.success).toHaveBeenCalledWith("TrashToast.moved", expect.objectContaining({ action: expect.objectContaining({ label: "TrashToast.undo" }) }));
     expect(mocks.list).toHaveBeenCalledTimes(2);
+  });
+
+  /* 取消更新循環會永久刪除暫存母機與修改：必須先確認，取消確認就不送出 */
+  test("取消更新循環：先經危險確認，取消確認時不刪除暫存母機", async () => {
+    mocks.list.mockResolvedValue({ data: [template({ id: 1, name: "updating-one", status: "updating" })] });
+    mocks.confirm.mockResolvedValue(false);
+    await act(async () => { root.render(withQueryClient(<TemplatesPage />)); });
+    await flush();
+
+    await openMenuOf("updating-one");
+    const cancelItem = [...document.body.querySelectorAll("button")].find((b) => b.textContent.includes("TemplatesPage.menuCancelCycle"));
+    await act(async () => { cancelItem.click(); });
+    await flush();
+
+    expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
+      title: "TemplatesPage.cancelCycleConfirmTitle",
+      message: "TemplatesPage.cancelCycleConfirmMessage",
+      confirmText: "TemplatesPage.cancelCycleConfirmButton",
+      danger: true,
+    }));
+    expect(mocks.cancel).not.toHaveBeenCalled();
+  });
+
+  test("取消更新循環：確認後才呼叫取消", async () => {
+    mocks.list.mockResolvedValue({ data: [template({ id: 1, name: "updating-one", status: "updating" })] });
+    mocks.confirm.mockResolvedValue(true);
+    mocks.cancel.mockResolvedValue({});
+    await act(async () => { root.render(withQueryClient(<TemplatesPage />)); });
+    await flush();
+
+    await openMenuOf("updating-one");
+    const cancelItem = [...document.body.querySelectorAll("button")].find((b) => b.textContent.includes("TemplatesPage.menuCancelCycle"));
+    await act(async () => { cancelItem.click(); });
+    await flush();
+
+    expect(mocks.cancel).toHaveBeenCalledWith(1);
   });
 });

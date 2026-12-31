@@ -31,6 +31,17 @@ beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
 });
 
+/** 讓 fetch 在 delayMs 後才回應；被逾時中止時照 abort 拒絕。 */
+function mockDelayedResponse(delayMs) {
+  fetchMock.mockImplementation((_url, init) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(jsonRes(200, { cidr: "10.10.0.0/24" })), delayMs);
+    init.signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(new DOMException("aborted", "AbortError"));
+    });
+  }));
+}
+
 describe("IpManagementService", () => {
   test("getSubnet 走 GET /ip-management/subnet", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes(200, null));
@@ -60,6 +71,19 @@ describe("IpManagementService", () => {
     const body = JSON.parse(options.body);
     expect(body.cidr).toBe("10.10.0.0/24");
     expect(body.extra_blocked_subnets).toEqual(["192.168.100.0/24"]);
+  });
+
+  test("upsertSubnet 30 秒才回也不算逾時（後端要逐台同步封鎖規則）", async () => {
+    vi.useFakeTimers();
+    try {
+      mockDelayedResponse(30_000);
+      const pending = IpManagementService.upsertSubnet({ cidr: "10.10.0.0/24" });
+      pending.catch(() => {});
+      await vi.advanceTimersByTimeAsync(30_000);
+      await expect(pending).resolves.toEqual({ cidr: "10.10.0.0/24" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("deleteSubnet 走 DELETE /ip-management/subnet", async () => {

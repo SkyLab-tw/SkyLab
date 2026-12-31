@@ -93,7 +93,7 @@ describe("submitInbound：新增發布", () => {
     expect(res.error.params.message).toBeNull();
   });
 
-  test("發布都成功但 raw 失敗時，仍回報已完成的筆數", async () => {
+  test("發布都成功但 raw 失敗時，回 partialFailed 並帶出已完成筆數與失敗的協定", async () => {
     createConnection.mockRejectedValue(new Error("conn failed"));
     const res = await submitInbound({
       vmid: 101,
@@ -102,7 +102,36 @@ describe("submitInbound：新增發布", () => {
     });
     expect(res.ok).toBe(false);
     expect(res.partialDone).toBe(2);
-    expect(res.error.text).toBe("conn failed");
+    expect(res.published).toEqual(["80/tcp", "443/tcp"]);
+    expect(res.error).toEqual({
+      key: "ConnectionDialog.partialFailed",
+      params: { done: 2, port: "icmp", message: "conn failed" },
+    });
+  });
+
+  test("raw 有多個無 port 協定時，失敗訊息列出全部協定", async () => {
+    createConnection.mockRejectedValue(new Error("conn failed"));
+    const res = await submitInbound({
+      vmid: 101,
+      publish,
+      raw: [
+        { port: 0, protocol: "icmp" },
+        { port: 0, protocol: "icmpv6" },
+      ],
+    });
+    expect(res.error.params).toEqual({ done: 2, port: "icmp, icmpv6", message: "conn failed" });
+  });
+
+  test("只有 raw 且失敗時沒有已完成筆數，仍用一般錯誤訊息", async () => {
+    createConnection.mockRejectedValue(new Error("conn failed"));
+    const res = await submitInbound({
+      vmid: 101,
+      publish: [],
+      raw: [{ port: 0, protocol: "icmp" }],
+    });
+    expect(res.ok).toBe(false);
+    expect(res.partialDone).toBe(0);
+    expect(res.error).toEqual({ key: "ConnectionDialog.createFailed", text: "conn failed" });
   });
 });
 

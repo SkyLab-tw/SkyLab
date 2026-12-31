@@ -1,6 +1,13 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import i18n from "../i18n";
-import { formatDate, formatDateTime, formatExpiryDate, formatMonthDay } from "./formatDate";
+import {
+  formatDate,
+  formatDateTime,
+  formatExpiryDate,
+  formatMonthDay,
+  formatShortDateTime,
+  formatTime,
+} from "./formatDate";
 
 /* 不同 Node／ICU 版本在日期與時間之間可能放一般空白或窄不換行空白（U+202F），比對前統一成一般空白 */
 const plain = (value) => value?.replace(/\s/g, " ");
@@ -48,6 +55,17 @@ describe("formatDate utilities", () => {
     expect(formatDate("")).toBe("—");
     expect(formatDate(null, null)).toBeNull();
     expect(formatDate("2026-02-31")).toBe("—");
+  });
+
+  it("shows midnight as 00:xx, never 24:xx", () => {
+    inTimeZone("Asia/Taipei");
+    const midnight = new Date(2026, 9, 15, 0, 5, 0);
+    expect(plain(formatTime(midnight))).toBe("00:05");
+    expect(plain(formatShortDateTime(midnight))).toBe("10/15 00:05");
+    expect(plain(formatDateTime(midnight))).toBe("2026/10/15 00:05:00");
+    inTimeZone("UTC");
+    expect(plain(formatExpiryDate("2026-10-15").title)).toContain("2026/10/15 00:00");
+    expect(plain(formatExpiryDate("2026-10-15").title)).not.toContain("24:");
   });
 
   describe("formatExpiryDate", () => {

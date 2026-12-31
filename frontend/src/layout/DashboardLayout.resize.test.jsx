@@ -7,7 +7,11 @@ import DashboardLayout from "./DashboardLayout";
 
 /* 只測抽屜開關：側欄與其他常駐元件換成最小替身 */
 vi.mock("../components/Sidebar/Sidebar", () => ({
-  default: ({ mobileOpen }) => <div data-testid="sidebar" data-open={String(mobileOpen)} />,
+  default: ({ mobileOpen }) => (
+    <aside data-testid="sidebar" data-open={String(mobileOpen)}>
+      <button type="button" data-testid="sidebar-item">選單項目</button>
+    </aside>
+  ),
 }));
 vi.mock("../components/AiFloatingChat/AiFloatingChat", () => ({ default: () => null }));
 vi.mock("../components/Classroom/ClassroomStudentLayer", () => ({ default: ({ children }) => children }));
@@ -71,5 +75,25 @@ describe("DashboardLayout 手機側欄抽屜", () => {
     await openDrawer();
     setViewport(700, 390);
     expect(drawerOpen()).toBe("false");
+  });
+
+  it("拉寬到桌機寬度（390→1200）也關掉抽屜並釋放捲動鎖", async () => {
+    await openDrawer();
+    expect(document.documentElement.style.overflow).toBe("hidden");
+    setViewport(1200, 800);
+    expect(drawerOpen()).toBe("false");
+    expect(document.documentElement.style.overflow).toBe("");
+  });
+
+  it("抽屜關閉時焦點從側欄還給選單鈕", async () => {
+    await openDrawer();
+    const menuButton = host.querySelector('button[aria-label="DashboardLayout.openMenuAriaLabel"]');
+    act(() => {
+      host.querySelector('[data-testid="sidebar-item"]').focus();
+    });
+    expect(document.activeElement).toBe(host.querySelector('[data-testid="sidebar-item"]'));
+    setViewport(700, 390);
+    expect(drawerOpen()).toBe("false");
+    expect(document.activeElement).toBe(menuButton);
   });
 });

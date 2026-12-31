@@ -1,10 +1,11 @@
 import { describe, expect, test } from "vitest";
-import { buildAttentionItems, mergeModelRows } from "./AiMonitoringPage";
+import { buildAttentionItems, fillTrendSeriesGaps, mergeModelRows } from "./AiMonitoringPage";
 import {
   formatDuration,
   formatModelDisplay,
   formatTokenRate,
   formatTokens,
+  formatTokensAxis,
   isOkStatus,
   presetToBucket,
   usageEvidence,
@@ -157,5 +158,112 @@ describe("AiMonitoringPage model details", () => {
       total_calls: 0,
       runtime_status: "online",
     })]);
+  });
+
+  test("總覽還沒成功時用量未知：只出現在執行狀態的模型填 null，不是 0", () => {
+    const rows = mergeModelRows(undefined, [{ name: "unknown-usage", status: "online" }], false);
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0].total_calls).toBeNull();
+    expect(rows[0].total_tokens).toBeNull();
+    expect(rows[0].failed_calls).toBeNull();
+  });
+
+  test("總覽成功但清單裡沒有這個模型才是真的沒被呼叫，填 0", () => {
+    const rows = mergeModelRows([], [{ name: "unused-model", status: "online" }], true);
+
+    expect(rows[0].total_calls).toBe(0);
+    expect(rows[0].total_tokens).toBe(0);
+  });
+
+  test("/health 探測失敗時部署數填 null，不是 0", () => {
+    const rows = mergeModelRows(
+      [{ model_name: "gemma4-26b", total_calls: 12, total_tokens: 3400, failed_calls: 1 }],
+      [{ name: "gemma4-26b", status: "unknown", healthy_deployments: 0, unhealthy_deployments: 0 }],
+      true,
+      false,
+    );
+
+    expect(rows[0].healthy_deployments).toBeNull();
+    expect(rows[0].unhealthy_deployments).toBeNull();
+  });
+
+  test("用量未知的模型排序時當 0，不會排到有用量前面", () => {
+    const rows = mergeModelRows(
+      [{ model_name: "used-model", total_calls: 2, total_tokens: 10, failed_calls: 0 }],
+      [
+        { name: "used-model", status: "online" },
+        { name: "unknown-usage", status: "online" },
+      ],
+      false,
+    );
+
+    expect(rows.map((row) => row.model_name)).toEqual(["used-model", "unknown-usage"]);
+  });
+});
+
+describe("AiMonitoringPage 趨勢補零", () => {
+  const point = (bucket_start, total_calls) => ({
+    bucket_start,
+    total_calls,
+    successful_calls: total_calls,
+    failed_calls: 0,
+    total_tokens: total_calls * 10,
+    error_rate: 0,
+    avg_latency_ms: 100,
+    proxy_calls: total_calls,
+    template_calls: 0,
+  });
+
+  test("小時 bucket：中間沒有呼叫的時段補 0，錯誤率與延遲為 null", () => {
+    const filled = fillTrendSeriesGaps([
+      point("2026-12-17T09:00:00Z", 5),
+      point("2026-12-17T12:00:00Z", 3),
+    ], "hour");
+
+    expect(filled.map((row) => row.bucket_start)).toEqual([
+      "2026-12-17T09:00:00Z",
+      "2026-12-17T10:00:00.000Z",
+      "2026-12-17T11:00:00.000Z",
+      "2026-12-17T12:00:00Z",
+    ]);
+    expect(filled[1]).toMatchObject({ total_calls: 0, failed_calls: 0, total_tokens: 0, error_rate: null, avg_latency_ms: null });
+    expect(filled[3].total_calls).toBe(3);
+  });
+
+  test("有起訖時首尾的空檔也補：第一筆呼叫在區間中段時，前面也看得到 0", () => {
+    const filled = fillTrendSeriesGaps(
+      [point("2026-12-17T10:00:00Z", 2)],
+      "day",
+      "2026-12-15T08:00:00Z",
+      "2026-12-18T12:00:00Z",
+    );
+
+    expect(filled.map((row) => row.bucket_start)).toEqual([
+      "2026-12-14T10:00:00.000Z",
+      "2026-12-15T10:00:00.000Z",
+      "2026-12-16T10:00:00.000Z",
+      "2026-12-17T10:00:00Z",
+      "2026-12-18T10:00:00.000Z",
+    ]);
+    expect(filled[0].total_calls).toBe(0);
+    expect(filled[3].total_calls).toBe(2);
+  });
+
+  test("沒有資料或起訖時只補最早與最晚一筆之間", () => {
+    expect(fillTrendSeriesGaps([], "hour")).toEqual([]);
+    expect(fillTrendSeriesGaps(null, "hour")).toEqual([]);
+    expect(fillTrendSeriesGaps([point("2026-12-17T09:00:00Z", 1)], "hour")).toHaveLength(1);
+  });
+});
+
+describe("AiMonitoringPage 圖表 Y 軸刻度", () => {
+  test("Tokens 刻度不帶一位小數，600K 不會被裁成 600.0K", () => {
+    expect(formatTokensAxis(600_000)).toBe("600K");
+    expect(formatTokensAxis(450_000)).toBe("450K");
+    expect(formatTokensAxis(1_500)).toBe("1.5K");
+    expect(formatTokensAxis(1_200_000)).toBe("1.2M");
+    expect(formatTokensAxis(999)).toBe("999");
+    expect(formatTokensAxis(10_000)).toBe("10K");
   });
 });

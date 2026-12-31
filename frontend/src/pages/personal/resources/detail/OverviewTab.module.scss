@@ -24,7 +24,8 @@
   display: flex;
   align-items: center;
   gap: $spacing-16;
-  flex: 1;
+  /* 給換行一個有意義的基準：放不下時整塊換到下一行，而不是把名稱擠成 0 寬 */
+  flex: 1 1 240px;
   min-width: 0;
 }
 
@@ -78,7 +79,9 @@
   @include flex-column;
   align-items: flex-end;
   gap: $spacing-8;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
 }
 
 /* 狀態標籤：同全站狀態 badge（badge-base、內距 4px 10px、12px 字），前面一顆靜態狀態點（同首頁機器卡） */
@@ -150,12 +153,18 @@
 }
 
 /* ── 指標格（卡片本身見 KpiCard.module.scss）── */
+/* 欄數看內容欄寬而不是視窗寬：開著 AI 助手時視窗還是 1440，內容卻只有約 552px，
+   四欄會把說明截到看不出目前用量；窄於 720px 維持兩欄 */
+.kpiGridWrap {
+  container-type: inline-size;
+}
+
 .kpiGrid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: $spacing-16;
 
-  @include respond-to(lg) {
+  @container (min-width: 720px) {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }

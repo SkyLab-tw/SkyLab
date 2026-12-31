@@ -64,6 +64,31 @@ describe("MonitoringService", () => {
     expect(result).toEqual(body);
   });
 
+  test("getSystemHealth 在一般逾時（15 秒）之後仍等待後端探測", async () => {
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+        init.signal.addEventListener(
+          "abort",
+          () => reject(new DOMException("aborted", "AbortError")),
+          { once: true },
+        );
+      }));
+      let settled = false;
+      const pending = MonitoringService.getSystemHealth().then(
+        (value) => { settled = true; return value; },
+        (error) => { settled = true; throw error; },
+      );
+      const assertion = expect(pending).rejects.toMatchObject({ status: 408, timeout: true });
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(90_000);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("createGrafanaSession 以 POST 呼叫 Grafana session 端點並回傳內容", async () => {
     const body = { enabled: true, url: "/grafana/" };
     fetchMock.mockResolvedValueOnce(jsonRes(200, body));

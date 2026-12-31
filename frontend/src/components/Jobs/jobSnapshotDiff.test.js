@@ -33,6 +33,24 @@ describe("diffJobSnapshot", () => {
     expect(second.transitions.map((j) => j.id)).toEqual(["b"]);
   });
 
+  it("見過的任務從等待中變成駁回 → 通知", () => {
+    const first = diffJobSnapshot([job("r", "pending", "2026-09-09T00:00:12Z")], null);
+    const second = diffJobSnapshot([job("r", "rejected", "2026-09-09T00:00:20Z")], first.baseline);
+    expect(second.transitions.map((j) => j.id)).toEqual(["r"]);
+  });
+
+  it("兩次推送之間建立並被駁回的任務（首次看到就是終態、時間晚於高水位）→ 通知", () => {
+    const first = diffJobSnapshot([job("old", "completed", "2026-09-09T00:00:10Z")], null);
+    const quick = job("quick", "rejected", "2026-09-09T00:00:13Z", {
+      created_at: "2026-09-09T00:00:11Z",
+      completed_at: "2026-09-09T00:00:13Z",
+    });
+    const second = diffJobSnapshot([quick, job("old", "completed", "2026-09-09T00:00:10Z")], first.baseline);
+    expect(second.transitions.map((j) => j.id)).toEqual(["quick"]);
+    const third = diffJobSnapshot([quick], second.baseline);
+    expect(third.transitions).toEqual([]);
+  });
+
   it("狀態沒變（終態保持終態、updated_at 被更新）→ 不重複通知", () => {
     const first = diffJobSnapshot([job("a", "blocked", "2026-09-09T00:00:10Z")], null);
     const second = diffJobSnapshot([job("a", "blocked", "2026-09-09T01:00:00Z")], first.baseline);

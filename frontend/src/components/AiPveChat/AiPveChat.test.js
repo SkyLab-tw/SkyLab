@@ -4,7 +4,10 @@ import { describe, expect, it } from "vitest";
 import {
   AiPveMarkdownContent,
   AiPveToolHistory,
+  describeAiPveConfirmResult,
   initialAiPveMessages,
+  isAiPveConfirmExecuted,
+  isAiPveConfirmNotExecuted,
   isAiPveLogNearBottom,
   sanitizeAiPveContent,
   shouldSubmitAiPveInput,
@@ -35,6 +38,24 @@ describe("sanitizeAiPveContent", () => {
 
   it("drops a truncated tool call that never closes", () => {
     expect(sanitizeAiPveContent('節點正常<|tool_call>call:get_nodes{"node":')).toBe("節點正常");
+  });
+
+  it("keeps text between two unterminated tool calls and drops both calls", () => {
+    const input = `< |tool_call>call:get_nodes{}
+結論一
+< |tool_call>call:get_storage{"node":"pve1"}
+結論二`;
+    const out = sanitizeAiPveContent(input);
+    expect(out).toBe(`結論一
+
+結論二`);
+    expect(out).not.toContain("get_nodes");
+    expect(out).not.toContain("get_storage");
+  });
+
+  it("removes a paired tool-call block without touching surrounding text", () => {
+    expect(sanitizeAiPveContent('前言<tool_call>{"name":"get_nodes"}</tool_call>結論')).toBe("前言結論");
+    expect(sanitizeAiPveContent('前言< |tool_call>{"name":"get_nodes"}< |/tool_call|>結論')).toBe("前言結論");
   });
 
   it("renders assistant Markdown instead of showing formatting markers", () => {
@@ -68,6 +89,31 @@ describe("sanitizeAiPveContent", () => {
     expect(html).not.toContain("<img");
     expect(html).not.toContain("evil.example");
     expect(html).toContain("診斷完成");
+  });
+});
+
+describe("SSH confirmation result description", () => {
+  const t = (key, options) => `${key}:${JSON.stringify(options ?? {})}`;
+
+  it("treats only results with an exit code or output as executed", () => {
+    expect(isAiPveConfirmExecuted({ exit_code: 0 })).toBe(true);
+    expect(isAiPveConfirmExecuted({ exit_code: null, stdout: "load 0.1" })).toBe(true);
+    expect(isAiPveConfirmExecuted({ exit_code: null })).toBe(false);
+    expect(isAiPveConfirmNotExecuted({ exit_code: null, error: "token 無效" })).toBe(true);
+    expect(isAiPveConfirmNotExecuted({ exit_code: 0, error: "逾時" })).toBe(false);
+    expect(isAiPveConfirmNotExecuted({ exit_code: null, blocked: true, block_reason: "黑名單" })).toBe(false);
+  });
+
+  it("describes executed, blocked and not-executed results differently", () => {
+    expect(describeAiPveConfirmResult(
+      { command: "uptime", exit_code: 0, stdout: "load 0.1" }, t, "fallback",
+    )).toContain("AiPveChat.commandExecuted");
+    expect(describeAiPveConfirmResult(
+      { command: "rm -rf /", exit_code: null, blocked: true, block_reason: "黑名單" }, t, "fallback",
+    )).toContain("AiPveChat.commandBlocked");
+    expect(describeAiPveConfirmResult(
+      { command: "", exit_code: null, error: "token 無效" }, t, "fallback",
+    )).toContain("AiPveChat.commandNotExecuted");
   });
 });
 

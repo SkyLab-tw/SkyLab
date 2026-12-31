@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   assignmentsUntilToday,
   buildPracticeMachines,
+  normalizeSchedule,
   pickCurrentWeek,
   practiceMachineActionLabel,
 } from "./studentDashboard";
@@ -16,6 +17,46 @@ describe("assignmentsUntilToday", () => {
     ], new Date("2026-08-25T10:00:00+08:00"));
 
     expect(assignments.map((item) => item.id)).toEqual(["legacy", "older", "today"]);
+  });
+});
+
+describe("normalizeSchedule", () => {
+  it("formats start and end in Taipei time regardless of the viewer's time zone", () => {
+    /* 台北 9/30 14:10–18:00 ＝ UTC 06:10–10:00；依瀏覽器時區（例如 UTC）會顯示 06:10–10:00 */
+    const normalized = normalizeSchedule({
+      state: "later", label: "下次上課", teacher: "林致遠", location: "E301",
+      start_at: "2026-09-30T06:10:00Z", end_at: "2026-09-30T10:00:00Z",
+    });
+    expect(normalized.schedule.time).toBe("14:10–18:00");
+    expect(normalized.schedule).toMatchObject({ teacher: "林致遠", place: "E301" });
+  });
+
+  it("leaves time empty when either bound is missing or unparsable", () => {
+    expect(normalizeSchedule({ start_at: "2026-09-30T06:10:00Z", end_at: "" }).schedule.time).toBe("");
+    expect(normalizeSchedule({ start_at: "not-a-date", end_at: "2026-09-30T10:00:00Z" }).schedule.time).toBe("");
+    expect(normalizeSchedule({}).schedule.time).toBe("");
+  });
+});
+
+describe("normalizeSchedule with a class time zone", () => {
+  it("formats a Tokyo 09:00 session from its UTC instant", () => {
+    const normalized = normalizeSchedule({
+      state: "later", label: "下次上課", teacher: "林致遠", location: "E301",
+      timezone: "Asia/Tokyo",
+      start_at: "2026-09-30T00:00:00Z", end_at: "2026-09-30T02:00:00Z",
+    });
+    expect(normalized.schedule.time).toBe("09:00–11:00");
+  });
+});
+
+describe("pickCurrentWeek with a class time zone", () => {
+  it("uses Tokyo's calendar day and clock", () => {
+    const weeks = [
+      { id: "tokyo-today", week_number: 1, session_date: "2026-09-30", start_time: "09:00:00" },
+      { id: "tokyo-next", week_number: 2, session_date: "2026-10-07", start_time: "09:00:00" },
+    ];
+    /* 東京 9/30 08:00（23:00Z 前一天）：今天的課還沒開始，應取今天那一次 */
+    expect(pickCurrentWeek(weeks, new Date("2026-09-29T23:00:00Z"), "Asia/Tokyo")?.id).toBe("tokyo-today");
   });
 });
 

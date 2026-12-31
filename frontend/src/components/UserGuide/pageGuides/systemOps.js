@@ -175,56 +175,52 @@ export const SYSTEM_OPS_GUIDES = {
 
   gateway: {
     titleKey: "UserGuide.gateway.title",
-    /* 導覽會逐一切分頁，結束時回到「連線設定」 */
-    cleanupSelector: '[data-guide-tab="gateway-connection"]',
+    /* 不替使用者切分頁：切分頁在有未儲存內容時會跳「捨棄變更」確認框，
+       導覽只指著分頁按鈕，由使用者自己切，結束也不還原分頁 */
     steps: [
       {
         selector: '[data-page-guide="header"]',
         titleKey: "UserGuide.gateway.intro.title",
         textKey: "UserGuide.gateway.intro.text",
       },
+      /* 只在「連線設定」分頁時才有，條件指自己；不在該分頁時整步不列入 */
       {
         selector: '[data-guide="gateway-ssh-form"]',
-        activateSelector: '[data-guide-tab="gateway-connection"]',
+        conditionSelector: '[data-guide="gateway-ssh-form"]',
         deferred: true,
         titleKey: "UserGuide.gateway.sshForm.title",
         textKey: "UserGuide.gateway.sshForm.text",
       },
       {
         selector: '[data-guide="gateway-ssh-key"]',
-        activateSelector: '[data-guide-tab="gateway-connection"]',
+        conditionSelector: '[data-guide="gateway-ssh-key"]',
         deferred: true,
         titleKey: "UserGuide.gateway.sshKey.title",
         textKey: "UserGuide.gateway.sshKey.text",
       },
-      /* 以下分頁的內容要經 SSH 讀取、未設定連線時只有空狀態，所以指向整個內容區 */
+      /* 各分頁內容要經 SSH 讀取、未設定連線時只有空狀態，所以只指著分頁按鈕說明該分頁 */
       {
-        selector: '[data-guide="gateway-content"]',
-        activateSelector: '[data-guide-tab="gateway-install"]',
+        selector: '[data-guide-tab="gateway-install"]',
         titleKey: "UserGuide.gateway.install.title",
         textKey: "UserGuide.gateway.install.text",
       },
       {
-        selector: '[data-guide="gateway-content"]',
-        activateSelector: '[data-guide-tab="gateway-certificate"]',
+        selector: '[data-guide-tab="gateway-certificate"]',
         titleKey: "UserGuide.gateway.certificate.title",
         textKey: "UserGuide.gateway.certificate.text",
       },
       {
-        selector: '[data-guide="gateway-content"]',
-        activateSelector: '[data-guide-tab="gateway-platform"]',
+        selector: '[data-guide-tab="gateway-platform"]',
         titleKey: "UserGuide.gateway.platform.title",
         textKey: "UserGuide.gateway.platform.text",
       },
       {
-        selector: '[data-guide="gateway-content"]',
-        activateSelector: '[data-guide-tab="gateway-nginx"]',
+        selector: '[data-guide-tab="gateway-nginx"]',
         titleKey: "UserGuide.gateway.nginx.title",
         textKey: "UserGuide.gateway.nginx.text",
       },
       {
-        selector: '[data-guide="gateway-content"]',
-        activateSelector: '[data-guide-tab="gateway-wireguard"]',
+        selector: '[data-guide-tab="gateway-wireguard"]',
         titleKey: "UserGuide.gateway.wireguard.title",
         textKey: "UserGuide.gateway.wireguard.text",
       },

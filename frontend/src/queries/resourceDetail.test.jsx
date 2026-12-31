@@ -28,6 +28,7 @@ import {
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
+  getBootOptions: vi.fn(),
   getCredentials: vi.fn(),
   getSshKey: vi.fn(),
   getCurrentStats: vi.fn(),
@@ -242,7 +243,7 @@ describe("reads", () => {
     expect(seen).toEqual({ data: [{ time: 2 }, { time: 3 }], isPlaceholderData: false });
   });
 
-  test("ISO images that cannot be listed count as none; shares default to an empty list", async () => {
+  test("ISO images that cannot be listed surface an error instead of an empty list; shares default to an empty list", async () => {
     mocks.listIsoImages.mockRejectedValue(new Error("storage offline"));
     mocks.listShares.mockResolvedValue(null);
     function Probe() {
@@ -253,7 +254,19 @@ describe("reads", () => {
     }
     await render(<Probe />);
 
-    expect(seen).toEqual({ iso: [], isoError: false, shares: [] });
+    expect(seen).toEqual({ iso: undefined, isoError: true, shares: [] });
+  });
+
+  test("an empty ISO list is a successful empty result, not an error", async () => {
+    mocks.listIsoImages.mockResolvedValue([]);
+    function Probe() {
+      const iso = useIsoImagesQuery(101);
+      seen = { iso: iso.data, isoError: iso.isError, isoStatus: iso.status };
+      return null;
+    }
+    await render(<Probe />);
+
+    expect(seen).toEqual({ iso: [], isoError: false, isoStatus: "success" });
   });
 
   test("specs are a form read: refocusing the window does not refetch", async () => {
@@ -315,7 +328,7 @@ describe("useResourceDetailCacheUpdater", () => {
     act(() => root.render(withQueryClient(<Writer />, client)));
     await act(async () => {
       await seen.cache.setCredentials(101, (prev) => ({ ...prev, authorized_keys: ["a", "b"] }));
-      seen.cache.setBootOptions(101, { boot_order: ["scsi0"] });
+      await seen.cache.setBootOptions(101, { boot_order: ["scsi0"] });
     });
 
     expect(client.getQueryData(resourceDetailKeys.credentials(101))).toEqual({ authorized_keys: ["a", "b"], username: "u" });
@@ -344,6 +357,75 @@ describe("useResourceDetailCacheUpdater", () => {
     await flush();
 
     expect(seen.data).toEqual({ username: "u", authorized_keys: ["a"] });
+  });
+
+  test("update() cancels an in-flight poll so a stale status cannot overwrite the just-written one", async () => {
+    let resolveStale;
+    mocks.get
+      .mockResolvedValueOnce({ vmid: 101, status: "stopped" })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }));
+    mocks.getSnapshotCapability.mockResolvedValue({ available: true });
+    await render(<Probe />);
+
+    /* 寫入前就送出的輪詢，回應讀到的是寫入前的舊狀態 */
+    act(() => { client.refetchQueries({ queryKey: resourceDetailKeys.detail(101) }); });
+    await act(async () => { await seen.cache.update({ vmid: 101, status: "running" }); });
+    await act(async () => { resolveStale({ vmid: 101, status: "starting" }); });
+    await flush();
+
+    expect(seen.detail).toEqual({ vmid: 101, status: "running" });
+  });
+
+  test("連續兩次 update()：前一次還在等取消時後一次不能搶先寫完，後呼叫的寫入最後生效", async () => {
+    mocks.get.mockResolvedValue({ vmid: 101, status: "stopped" });
+    mocks.getSnapshotCapability.mockResolvedValue({ available: true });
+    await render(<Probe />);
+
+    let releaseFirstCancel;
+    const cancelSpy = vi
+      .spyOn(client, "cancelQueries")
+      .mockImplementationOnce(() => new Promise((resolve) => { releaseFirstCancel = resolve; }));
+    try {
+      const first = seen.cache.update({ vmid: 101, status: "starting" });
+      const second = seen.cache.update({ vmid: 101, status: "running" });
+      await flush();
+      /* 第一次還卡在取消，第二次不該先寫完（否則第一次完成時會用舊寫入蓋掉新寫入） */
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(seen.detail).toEqual({ vmid: 101, status: "stopped" });
+
+      await act(async () => {
+        releaseFirstCancel();
+        await Promise.all([first, second]);
+      });
+      await flush();
+      expect(seen.detail).toEqual({ vmid: 101, status: "running" });
+    } finally {
+      cancelSpy.mockRestore();
+    }
+  });
+
+  test("setBootOptions() cancels an in-flight refetch so a stale response cannot restore the old options", async () => {
+    let resolveStale;
+    mocks.getBootOptions
+      .mockResolvedValueOnce({ boot_order: ["net0"], cdrom_iso: "" })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }));
+    function BootOptionsProbe() {
+      const q = useBootOptionsQuery(101);
+      const cache = useResourceDetailCacheUpdater();
+      seen = { data: q.data, cache };
+      return null;
+    }
+    await render(<BootOptionsProbe />);
+
+    /* 存檔前就送出的重抓（例如離開分頁超過 5 秒再回來），回應讀到的是存檔前的舊設定 */
+    act(() => { client.refetchQueries({ queryKey: resourceDetailKeys.bootOptions(101) }); });
+    await act(async () => {
+      await seen.cache.setBootOptions(101, { boot_order: ["scsi0"], cdrom_iso: "local:iso/ubuntu.iso" });
+    });
+    await act(async () => { resolveStale({ boot_order: ["net0"], cdrom_iso: "" }); });
+    await flush();
+
+    expect(seen.data).toEqual({ boot_order: ["scsi0"], cdrom_iso: "local:iso/ubuntu.iso" });
   });
 
   test("invalidate(vmid) refetches every active read of that machine only", async () => {

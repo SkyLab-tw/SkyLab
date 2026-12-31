@@ -6,6 +6,7 @@ import {
   apiPost,
   apiPostMultipart,
 } from "./api";
+import { BLOB_REQUEST_TIMEOUT_MS } from "./fetchWithTimeout";
 
 export const TemplatesService = {
   /** 列出可見範本（admin 全部；teacher 自有+可見；student 僅 ready 且可見） */
@@ -61,7 +62,13 @@ export const TemplatesService = {
   uploadAttachment(templateId, file) {
     const form = new FormData();
     form.append("file", file);
-    return apiPostMultipart(`/api/v1/templates/${templateId}/attachments`, form);
+    /* 上傳時間全算在逾時內（回應標頭要等檔案傳完才到）：上限 50 MB，
+       慢的網路用一般 15 秒逾時一定被切斷，改用檔案上傳的放寬逾時 */
+    return apiPostMultipart(
+      `/api/v1/templates/${templateId}/attachments`,
+      form,
+      { timeoutMs: BLOB_REQUEST_TIMEOUT_MS },
+    );
   },
 
   /** 刪除範本附件 */

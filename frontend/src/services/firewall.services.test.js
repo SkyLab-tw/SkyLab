@@ -4,7 +4,7 @@
  */
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { getVmTopology, publishService, replacePublishedService, setServiceIndexing } from "./firewall";
+import { createConnection, deleteConnection, getVmTopology, publishService, replacePublishedService, setServiceIndexing } from "./firewall";
 import { ReverseProxyService } from "./reverseProxy";
 
 function fakeStorage() {
@@ -35,6 +35,30 @@ function lastCall() {
   return { url, init, body: init?.body ? JSON.parse(init.body) : undefined };
 }
 
+/** 讓 fetch 在 delayMs 後才回應；被逾時中止時照 abort 拒絕。 */
+function mockDelayedResponse(delayMs) {
+  fetchMock.mockImplementation((_url, init) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(jsonRes(200, {})), delayMs);
+    init.signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(new DOMException("aborted", "AbortError"));
+    });
+  }));
+}
+
+async function expectResolvesAfterDelay(call, delayMs) {
+  vi.useFakeTimers();
+  try {
+    mockDelayedResponse(delayMs);
+    const pending = call();
+    pending.catch(() => {});
+    await vi.advanceTimersByTimeAsync(delayMs);
+    await expect(pending).resolves.toEqual({});
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 describe("firewall 單台 VM 端點", () => {
   test("getVmTopology 的路徑", async () => {
     fetchMock.mockResolvedValue(jsonRes(200, { nodes: [], edges: [] }));
@@ -62,6 +86,38 @@ describe("firewall 單台 VM 端點", () => {
     });
   });
 
+  test("publishService 20 秒才回也不算逾時（後端要依序查 Cloudflare 與同步 Gateway）", async () => {
+    await expectResolvesAfterDelay(
+      () => publishService(105, { port: 80, mode: "domain", domain: "app.example.com" }),
+      20_000,
+    );
+  });
+
+  test("createConnection 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(
+      () => createConnection({ source_vmid: null, target_vmid: 105, ports: [{ port: 80, protocol: "tcp" }] }),
+      20_000,
+    );
+  });
+
+  test("replacePublishedService 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(
+      () => replacePublishedService(105, { port: 80, protocol: "tcp" }, { port: 80, mode: "port_forward", external_port: 8080 }),
+      20_000,
+    );
+  });
+
+  test("deleteConnection 20 秒才回也不算逾時（刪入站連線也要清 NAT 與反向代理）", async () => {
+    await expectResolvesAfterDelay(
+      () => deleteConnection({ source_vmid: null, target_vmid: 105, ports: null }),
+      20_000,
+    );
+  });
+
+  test("setServiceIndexing 20 秒才回也不算逾時（切換收錄也要同步 Gateway）", async () => {
+    await expectResolvesAfterDelay(() => setServiceIndexing(105, 80, true), 20_000);
+  });
+
   test("setServiceIndexing 以 PATCH 切換一條網址的搜尋引擎收錄", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes(200, { message: "ok" }));
     await setServiceIndexing(105, 80, true);
@@ -69,6 +125,12 @@ describe("firewall 單台 VM 端點", () => {
     expect(url).toContain("/api/v1/firewall/105/services/indexing");
     expect(init.method).toBe("PATCH");
     expect(body).toEqual({ port: 80, allow_indexing: true });
+  });
+});
+
+describe("ReverseProxyService.syncRules", () => {
+  test("syncRules 20 秒才回也不算逾時（依序經 SSH 同步兩份 Gateway 設定）", async () => {
+    await expectResolvesAfterDelay(() => ReverseProxyService.syncRules(), 20_000);
   });
 });
 

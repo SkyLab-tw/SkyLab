@@ -12,8 +12,9 @@ import { useTableFitContext } from "../../../components/DataTable/TableFitContex
 import useTableFit from "../../../hooks/useTableFit";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../components/EmptyState/EmptyState";
+import ErrorState from "../../../components/ErrorState/ErrorState";
 import { MiningIncidentsService } from "../../../services/miningIncidents";
-import { useMiningIncidentCacheUpdater, useMiningIncidentsQuery } from "../../../queries/miningIncidents";
+import { useMiningExemptionsQuery, useMiningIncidentCacheUpdater, useMiningIncidentsQuery } from "../../../queries/miningIncidents";
 import { useToast } from "../../../hooks/useToast";
 import { useLoadError } from "../../../hooks/useQueryLoadState";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
@@ -25,6 +26,31 @@ import { joinClauses } from "../../../utils/joinList";
 const isOpenIncident = (status) => status === "detected" || status === "suspended";
 
 const EMPTY = Object.freeze([]);
+
+/* 依狀態分查（與管理首頁相同上限）：只抓全部最新 200 筆時，較舊的待處理事件
+   會被較新的已結案事件擠出清單，待處理數也會被低估 */
+const DETECTED_MINING_PARAMS = Object.freeze({ status: "detected", limit: 1000 });
+const SUSPENDED_MINING_PARAMS = Object.freeze({ status: "suspended", limit: 1000 });
+const BANNED_MINING_PARAMS = Object.freeze({ status: "banned", limit: 1000 });
+const DISMISSED_MINING_PARAMS = Object.freeze({ status: "dismissed", limit: 1000 });
+
+/* 誤判解除備註的上限（與後端驗證相同） */
+const DISMISS_NOTE_MAX_LENGTH = 1024;
+
+/** 合併各狀態的清單並依 id 去重（待處理在前、已結案在後由呼叫端排序） */
+function combineIncidentLists(lists) {
+  const seen = new Set();
+  const combined = [];
+  for (const list of lists) {
+    for (const incident of list ?? EMPTY) {
+      const id = String(incident.id);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      combined.push(incident);
+    }
+  }
+  return combined;
+}
 
 /** 待處理顯示紅色，已結案中性 */
 function statusBadgeClass(status) {
@@ -194,12 +220,12 @@ function SnapshotCell({ name }) {
       {name}
     </span>
   ) : (
-    <span className={styles.mutedCell}>{t("MiningIncidentsPanel.snapshotFailed")}</span>
+    <span className={styles.mutedCell}>{t("MiningIncidentsPanel.snapshotNone")}</span>
   );
 }
 
 /* 窄版收欄時狀態欄多畫：平均 CPU（觀察視窗也收了就接在後面）、存證快照、偵測時間；卡片只畫徽章 */
-function StatusCell({ incident }) {
+function StatusCell({ incident, exemptVmids }) {
   const { t } = useTranslation("system");
   const fit = useTableFitContext();
   const STATUS_LABELS = {
@@ -213,10 +239,14 @@ function StatusCell({ incident }) {
       {STATUS_LABELS[incident.status] ?? incident.status}
     </span>
   );
-  if (fit.cards) return badge;
+  const exemptBadge = exemptVmids?.has(incident.vmid) ? (
+    <span className={`${styles.badge} ${styles.badge_muted}`}>{t("MiningIncidentsPanel.exemptBadge")}</span>
+  ) : null;
+  if (fit.cards) return <>{badge}{exemptBadge}</>;
   return (
     <>
       {badge}
+      {exemptBadge}
       {/* 結案備註含後端附加的失敗原因（例如 VM 恢復失敗要手動開機），重新整理後仍要看得到 */}
       {!isOpenIncident(incident.status) && incident.review_note && (
         <div className={`${styles.mutedCell} ${styles.reviewNote}`} title={incident.review_note}>
@@ -229,7 +259,7 @@ function StatusCell({ incident }) {
           {fit.isFolded("window_hours") && <> · <WindowCell hours={incident.window_hours} /></>}
         </FoldedLine>
       )}
-      {/* 快照有相機圖示、失敗時寫「存證失敗」，不另加欄名 */}
+      {/* 快照有相機圖示、沒有快照時寫「沒有存證快照」，不另加欄名 */}
       {fit.isFolded("snapshot_name") && <FoldedLine><SnapshotCell name={incident.snapshot_name} /></FoldedLine>}
       {fit.isFolded("detected_at") && (
         <FoldedLine label={t("MiningIncidentsPanel.colDetectedAt")} title={formatDateTime(incident.detected_at)}>
@@ -344,7 +374,7 @@ const incidentColumns = columnHelper.columns([
   }),
   columnHelper.accessor("status", {
     header: () => <ColTitle name="colStatus" />,
-    cell: ({ row }) => <StatusCell incident={row.original} />,
+    cell: ({ row, rowState }) => <StatusCell incident={row.original} exemptVmids={rowState.exemptVmids} />,
     meta: { thClassName: styles.th, tdClassName: styles.td },
   }),
   columnHelper.accessor("detected_at", {
@@ -364,7 +394,7 @@ const incidentColumns = columnHelper.columns([
 ]);
 
 /* 一筆事件一列；⋮ 選單（卡片模式才有）的開關跟著列走 */
-function IncidentRow({ row, busy }) {
+function IncidentRow({ row, busy, exemptVmids }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menu = useDialogPresence(menuOpen, 130);
   const buttonRef = useRef(null);
@@ -374,6 +404,7 @@ function IncidentRow({ row, busy }) {
         row={row}
         rowState={{
           busy,
+          exemptVmids,
           menu: {
             open: menu.open,
             closing: menu.closing,
@@ -396,30 +427,52 @@ export default function MiningIncidentsPanel({ onCountChange }) {
   const [dismissNote, setDismissNote] = useState("");
   const [busy, setBusy] = useState(false);
   const dismissDialog = useDialogPresence(dismissTarget);
-  /* 30 秒背景刷新、分頁隱藏時暫停。首次就抓不到時當作沒有事件（同原本，不擋住面板）；
-     背景刷新失敗沿用上一份清單 */
-  const incidentsQuery = useMiningIncidentsQuery();
+  /* 30 秒背景刷新、分頁隱藏時暫停；依狀態分查，待處理不會被已結案的事件擠出清單。
+     背景刷新失敗沿用上一份清單；首載失敗（任一狀態還沒拿到資料）顯示錯誤狀態，
+     不能把讀取失敗當成沒有事件 */
+  const detectedQuery = useMiningIncidentsQuery(DETECTED_MINING_PARAMS);
+  const suspendedQuery = useMiningIncidentsQuery(SUSPENDED_MINING_PARAMS);
+  const bannedQuery = useMiningIncidentsQuery(BANNED_MINING_PARAMS);
+  const dismissedQuery = useMiningIncidentsQuery(DISMISSED_MINING_PARAMS);
+  const exemptionsQuery = useMiningExemptionsQuery();
+  const exemptionsLoad = useLoadError(exemptionsQuery);
   const incidentCache = useMiningIncidentCacheUpdater();
-  /* 首載失敗看 useLoadError（沒資料時 v5 每次重抓都把 status 改回 pending、清掉 error，看 isError 會在背景重試時閃回載入中） */
-  const incidentsLoadError = useLoadError(incidentsQuery).error;
-  const incidents = incidentsQuery.data !== undefined
-    ? incidentsQuery.data ?? EMPTY
-    : incidentsLoadError ? EMPTY : null;
+  /* 首載失敗看 useLoadError（沒資料時 v5 每次重抓都把 status 改回 pending、清掉 error，
+     看 isError 會在背景重試時閃回載入中；useLoadError 在重試期間保留錯誤） */
+  const detectedLoad = useLoadError(detectedQuery);
+  const suspendedLoad = useLoadError(suspendedQuery);
+  const bannedLoad = useLoadError(bannedQuery);
+  const dismissedLoad = useLoadError(dismissedQuery);
+  const statusQueries = [detectedQuery, suspendedQuery, bannedQuery, dismissedQuery];
+  const statusLoads = [detectedLoad, suspendedLoad, bannedLoad, dismissedLoad];
+  const incidentsReady = statusQueries.every((query) => query.data !== undefined);
+  const incidentsLoadError = statusLoads.find((load) => load.error)?.error ?? null;
+  const incidents = incidentsReady
+    ? combineIncidentLists([detectedQuery.data, suspendedQuery.data, bannedQuery.data, dismissedQuery.data])
+    : null;
+  const exemptions = exemptionsQuery.data ?? EMPTY;
+  const exemptVmids = new Set(exemptions.map((exemption) => exemption.vmid));
 
   const open = (incidents ?? []).filter((i) => isOpenIncident(i.status));
   const closed = (incidents ?? []).filter((i) => !isOpenIncident(i.status));
 
-  /* 分頁角標顯示「待處理」筆數，載入後回報給監控頁 */
+  /* 分頁角標顯示「待處理」筆數；還沒拿到資料時回報 null（未知），不要回報 0 */
   useEffect(() => {
-    if (incidents !== null) onCountChange?.(open.length);
+    onCountChange?.(incidents === null ? null : open.length);
   }, [incidents, open.length, onCountChange]);
 
   /* 停權不需要填理由，直接用共用確認框；送出期間 busy 擋住重複點擊 */
   const handleBan = async (incident) => {
     if (busy) return;
+    /* detected 尚未暫停：停權只停用帳號，後端會嘗試暫停機器但可能失敗，
+       確認與成功提示不能宣稱 VM 維持暫停 */
+    const wasSuspended = incident.status === "suspended";
     const ok = await confirm({
       title: t("MiningIncidentsPanel.banConfirmTitle"),
-      message: t("MiningIncidentsPanel.banConfirmMessage", { vmid: incident.vmid }),
+      message: t(
+        wasSuspended ? "MiningIncidentsPanel.banConfirmMessage" : "MiningIncidentsPanel.banConfirmMessageDetected",
+        { vmid: incident.vmid },
+      ),
       confirmText: t("MiningIncidentsPanel.confirmBan"),
       cancelText: t("MiningIncidentsPanel.cancel"),
       danger: true,
@@ -427,8 +480,15 @@ export default function MiningIncidentsPanel({ onCountChange }) {
     if (!ok) return;
     setBusy(true);
     try {
-      await MiningIncidentsService.ban(incident.id);
-      toast.success(t("MiningIncidentsPanel.toastBanSuccess"));
+      const result = await MiningIncidentsService.ban(incident.id);
+      if (!wasSuspended && !result?.suspended_at) {
+        toast.warning(t("MiningIncidentsPanel.toastBanSuccessStillRunning"));
+      } else if (result?.review_note) {
+        /* 停權本身不寫備註；有備註就是後端沒辦法確認機器停著，不能說 VM 維持暫停 */
+        toast.warning(t("MiningIncidentsPanel.toastBanSuccessWithWarnings", { message: result.review_note }));
+      } else {
+        toast.success(t("MiningIncidentsPanel.toastBanSuccess"));
+      }
       /* 重抓完才解除 busy（同原本 await load()）；管理首頁的待處理數也一起過期 */
       await incidentCache.invalidate();
     } catch (e) {
@@ -467,6 +527,29 @@ export default function MiningIncidentsPanel({ onCountChange }) {
     }
   };
 
+  /* 解除豁免：高負載之後會重新被偵測，先確認；成功後重抓豁免名單與事件清單 */
+  const handleRemoveExemption = async (vmid) => {
+    if (busy) return;
+    const ok = await confirm({
+      title: t("MiningIncidentsPanel.removeExemptionConfirmTitle"),
+      message: t("MiningIncidentsPanel.removeExemptionConfirmMessage", { vmid }),
+      confirmText: t("MiningIncidentsPanel.confirmRemoveExemption"),
+      cancelText: t("MiningIncidentsPanel.cancel"),
+      danger: true,
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      await MiningIncidentsService.setExemption(vmid, false);
+      toast.success(t("MiningIncidentsPanel.toastExemptionRemoved"));
+      await incidentCache.invalidate();
+    } catch (e) {
+      toast.error(t("MiningIncidentsPanel.toastExemptionRemoveFailed", { message: e?.message ?? t("MiningIncidentsPanel.unknownError") }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   /* 待處理排前面、已結案在後 */
   const table = useTable({
     features: baseFeatures,
@@ -487,7 +570,11 @@ export default function MiningIncidentsPanel({ onCountChange }) {
       </div>
 
       {incidents === null ? (
-        <LoadingState />
+        incidentsLoadError ? (
+          <ErrorState onRetry={() => Promise.all(statusLoads.map((load) => load.retry()))} />
+        ) : (
+          <LoadingState />
+        )
       ) : incidents.length === 0 ? (
         <EmptyState icon="verified_user" title={t("MiningIncidentsPanel.emptyNone")} />
       ) : (
@@ -497,10 +584,47 @@ export default function MiningIncidentsPanel({ onCountChange }) {
             className={styles.table}
             fit={fit}
             cardDetails={INCIDENT_CARD_DETAILS}
-            renderRow={(row) => <IncidentRow key={row.id} row={row} busy={busy} />}
+            renderRow={(row) => <IncidentRow key={row.id} row={row} busy={busy} exemptVmids={exemptVmids} />}
           />
         </div>
       )}
+
+      {exemptionsLoad.error && exemptionsQuery.data === undefined ? (
+        <div className={styles.alertList}>
+          <div className={styles.alertRow}>
+            <span className={styles.mutedCell}>{t("MiningIncidentsPanel.exemptionsLoadFailed")}</span>
+            <button type="button" className={styles.btnSecondary} onClick={() => exemptionsLoad.retry()}>
+              {t("MiningIncidentsPanel.retry")}
+            </button>
+          </div>
+        </div>
+      ) : exemptions.length > 0 ? (
+        <div className={styles.alertList}>
+          <h3 className={styles.cardTitle}>{t("MiningIncidentsPanel.exemptionsTitle")}</h3>
+          {exemptions.map((exemption) => (
+            <div key={exemption.vmid} className={styles.alertRow}>
+              <Link
+                to={`/resource-mgmt/${exemption.vmid}`}
+                className={styles.vmLink}
+                title={t("MiningIncidentsPanel.openResourceDetail", { vmid: exemption.vmid })}
+              >
+                {exemption.vmid}
+                <MIcon name="open_in_new" size={12} />
+              </Link>
+              <span className={`${styles.badge} ${styles.badge_muted}`}>{t("MiningIncidentsPanel.exemptBadge")}</span>
+              <button
+                type="button"
+                className={styles.btnSecondary}
+                disabled={busy}
+                onClick={() => handleRemoveExemption(exemption.vmid)}
+              >
+                <MIcon name="cancel" size={14} />
+                {t("MiningIncidentsPanel.removeExemption")}
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       {/* 誤判解除：要勾選豁免與填備註，不能用 useConfirm；送出中 Esc／點遮罩都不關 */}
       {dismissDialog.open && (
@@ -539,10 +663,14 @@ export default function MiningIncidentsPanel({ onCountChange }) {
             <textarea
               id="mining-note"
               rows={3}
+              maxLength={DISMISS_NOTE_MAX_LENGTH}
               placeholder={t("MiningIncidentsPanel.notePlaceholder")}
               value={dismissNote}
               onChange={(e) => setDismissNote(e.target.value)}
             />
+            <span className={styles.mutedCell}>
+              {t("MiningIncidentsPanel.noteCount", { count: dismissNote.length })}
+            </span>
           </div>
         </Modal>
       )}

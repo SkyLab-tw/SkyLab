@@ -107,6 +107,7 @@ it("a teacher can ask for no expiry in the extension request", async () => {
 
   expect(specs.create).toHaveBeenCalledWith({
     vmid: 105, change_type: "expiry", requested_no_expiry: true, reason: REASON,
+    timezone: BROWSER_TZ(),
   });
   expect(toast.success).toHaveBeenCalledWith("LifecycleCard.noExpiryRequestSubmitted");
 });
@@ -123,6 +124,7 @@ it("a student only gets the date extension", async () => {
   await submitDialog();
   const [body] = specs.create.mock.calls[0];
   expect(body.requested_expiry_date).toBe("2099-01-02");
+  expect(body.timezone).toBe(BROWSER_TZ());
   expect(body).not.toHaveProperty("requested_no_expiry");
 });
 

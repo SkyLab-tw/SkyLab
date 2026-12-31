@@ -59,7 +59,7 @@ async function flush() {
 }
 
 function mount(props = {}) {
-  const handlers = { onClose: vi.fn(), onCreated: vi.fn(), onUpdated: vi.fn() };
+  const handlers = { onClose: vi.fn(), onUpdated: vi.fn() };
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -103,6 +103,7 @@ test("shows one row for each of the class's weekly slots", () => {
 test("saves the edited slots with their ids so their meetings keep their content", async () => {
   const saved = { id: "c1" };
   const update = vi.spyOn(TeachingClassesService, "update").mockResolvedValue(saved);
+  const create = vi.spyOn(TeachingClassesService, "create").mockResolvedValue({ id: "c2" });
   const view = mount({ item: classItem() });
 
   setValue(view.rows()[1].querySelector("select"), "4");
@@ -114,6 +115,8 @@ test("saves the edited slots with their ids so their meetings keep their content
       { id: "s-thu", weekday: 4, start_time: "09:10", end_time: "12:00" },
     ],
   }));
+  // 這個對話框只編輯既有班級，不走建立班級的路徑
+  expect(create).not.toHaveBeenCalled();
   expect(view.onUpdated).toHaveBeenCalledWith(saved);
 });
 
@@ -152,21 +155,21 @@ test("shows the server's reason when the change would drop meetings that have co
 
   await view.submit();
 
-  expect(document.body.textContent).toContain(reason);
+  const alert = [...document.body.querySelectorAll('[role="alert"]')].find((element) => element.textContent.includes(reason));
+  expect(alert).toBeTruthy();
+  // 錯誤直接掛在表單底下、緊貼按鈕列，不在可捲動的內容區裡：時段再多也看得到
+  expect(alert.parentElement.tagName).toBe("FORM");
+  expect(alert.nextElementSibling.tagName).toBe("FOOTER");
   expect(view.onUpdated).not.toHaveBeenCalled();
 });
 
-test("creating a class sends its weekly slots", async () => {
-  const create = vi.spyOn(TeachingClassesService, "create").mockResolvedValue({ id: "c2" });
-  const view = mount();
-  setValue(document.body.querySelector("form input"), "Linux 實務");
+test("shows the generic save failure when the rejection has no message", async () => {
+  vi.spyOn(TeachingClassesService, "update").mockRejectedValue({});
+  const view = mount({ item: classItem() });
 
   await view.submit();
 
-  // 新班級預設一個時段：下週一 13:10–16:00
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({
-    name: "Linux 實務",
-    slots: [{ weekday: 0, start_time: "13:10", end_time: "16:00" }],
-  }));
-  expect(view.onCreated).toHaveBeenCalledWith({ id: "c2" });
+  const alert = [...document.body.querySelectorAll('[role="alert"]')].find((element) => element.textContent.includes(tt("ClassCreateDialog.saveFailed")));
+  expect(alert).toBeTruthy();
+  expect(view.onUpdated).not.toHaveBeenCalled();
 });

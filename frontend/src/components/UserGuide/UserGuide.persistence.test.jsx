@@ -7,7 +7,10 @@ import UserGuide from "./UserGuide";
 const state = vi.hoisted(() => ({ user: null, updateUser: vi.fn(), markSeen: vi.fn() }));
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => state }));
 vi.mock("../../services/account", () => ({ AccountService: { markUserGuideSeen: state.markSeen } }));
-vi.mock("react-router-dom", () => ({ useLocation: () => ({ pathname: "/dashboard" }) }));
+vi.mock("react-router-dom", () => ({
+  useLocation: () => ({ pathname: "/dashboard" }),
+  useSearchParams: () => [new URLSearchParams(""), () => {}],
+}));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
 let root, host;
 beforeEach(() => {

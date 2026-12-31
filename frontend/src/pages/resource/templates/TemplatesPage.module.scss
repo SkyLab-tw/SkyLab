@@ -112,6 +112,9 @@
 .namePrimary {
   font-weight: $font-weight-500;
   color: var(--color-text-primary);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .nameDesc {
@@ -124,10 +127,10 @@
 
 .nameError {
   margin-top: 2px;
-  max-width: 420px;
+  max-width: 100%;
   font-size: $font-size-12;
   color: var(--color-danger);
-  @include text-truncate;
+  overflow-wrap: anywhere;
 }
 
 .pveMissing {

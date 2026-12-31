@@ -21,7 +21,7 @@ import ErrorState from "../../../components/ErrorState/ErrorState";
 import { useToast } from "../../../hooks/useToast";
 import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import LoadingState from "../../../components/LoadingState/LoadingState";
-import { ResourcesService } from "../../../services/resources";
+import { batchOutcomeCounts, ResourcesService, withBatchUnknownNotice } from "../../../services/resources";
 import { resourceKeys, useAllResourcesQuery, useResourceCacheUpdater } from "../../../queries/resources";
 import TerminalDialog from "../../personal/resources/TerminalDialog";
 import VncDialog from "../../personal/resources/VncDialog";
@@ -37,6 +37,7 @@ import SelectCheckbox from "../../../components/DataToolbar/SelectCheckbox";
 import ToolbarSearch from "../../../components/DataToolbar/ToolbarSearch";
 import useRowSelection from "../../../hooks/useRowSelection";
 import BatchActionBar from "./BatchActionBar";
+import { selectionAfterBatch } from "./batchActions";
 import { filterGroups, filterResources, statusCounts } from "../../../utils/resourceFilters";
 
 /* ── Constants ── */
@@ -46,10 +47,15 @@ function useStatusMap() {
     scheduled:    { label: t("ResourceMgmtPage.statusScheduled"),    color: "info"    },
     provisioning: { label: t("ResourceMgmtPage.statusProvisioning"), color: "info"    },
     starting:     { label: t("ResourceMgmtPage.statusStarting"),     color: "info"    },
+    /* 練習收尾時環境內機器的狀態跟著群組走（stopping／reclaiming），沒有對應 resource 時也要顯示翻譯好的文字 */
+    stopping:     { label: t("ResourceMgmtPage.statusStopping"),     color: "muted"   },
     running:      { label: t("ResourceMgmtPage.statusRunning"),      color: "success" },
     stopped:      { label: t("ResourceMgmtPage.statusStopped"),      color: "muted"   },
     paused:       { label: t("ResourceMgmtPage.statusPaused"),       color: "muted"   },
+    reclaiming:   { label: t("ResourceMgmtPage.statusReclaiming"),   color: "danger"  },
+    reclaimed:    { label: t("ResourceMgmtPage.statusReclaimed"),    color: "danger"  },
     failed:       { label: t("ResourceMgmtPage.statusFailed"),       color: "danger"  },
+    deleting:     { label: t("ResourceMgmtPage.statusDeleting"),     color: "danger"  },
     deleted:      { label: t("ResourceMgmtPage.statusDeleted"),      color: "danger"  },
     unknown:      { label: t("ResourceMgmtPage.statusUnknown"),      color: "muted"   },
   };
@@ -262,6 +268,18 @@ function EnvironmentMachineRow({ machine, onUpdated }) {
   </>;
 }
 
+/* 整組開關機只送狀態適用的機器：已在目標狀態的機器不送去後端，免得後端對它下指令撞錯、被誤報成部分失敗 */
+function applicableGroupVmids(machines, action) {
+  return machines
+    .filter((machine) => {
+      if (!machine.resource?.vmid || machine.resource.can_control === false) return false;
+      const status = machine.status ?? machine.resource.status;
+      if (action === "start") return (status === "stopped" || status === "paused") && !machine.resource.start_blocked_reason;
+      return status === "running";
+    })
+    .map((machine) => machine.resource.vmid);
+}
+
 /* machines：篩選後要列出的機器（預設整組）；群組列的台數與整組開關機仍看整組 */
 function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onRefresh }) {
   const { t } = useTranslation("resource");
@@ -279,6 +297,8 @@ function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onR
   const controllableVmids = group.machines
     .filter((machine) => machine.resource?.vmid && machine.resource.can_control !== false)
     .map((machine) => machine.resource.vmid);
+  const startTargets = applicableGroupVmids(group.machines, "start");
+  const shutdownTargets = applicableGroupVmids(group.machines, "shutdown");
   /* 窄版收欄時這幾樣改畫在名稱欄（來源、環境、節點）與狀態欄（時限），欄裡與收起後共用同一份 */
   const kindBadge = <MachineKindBadge kind={group.kind === "quick_practice" ? "quick_practice" : "teaching_class"} classRelation={group.classRelation} title={group.title} />;
   const envLabel = group.kind === "course" ? t("ResourceMgmtPage.courseEnvironment") : t("ResourceMgmtPage.quickPracticeEnvironment");
@@ -287,17 +307,32 @@ function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onR
     : t("ResourceMgmtPage.machineCountLabel", { count: group.machines.length });
 
   async function runGroupAction(action) {
-    if (!controllableVmids.length || groupAction) return;
+    const targets = applicableGroupVmids(group.machines, action);
+    if (!targets.length || groupAction) return;
     setGroupAction(action);
     try {
-      const res = await ResourcesService.batchActionInChunks(controllableVmids, action);
-      /* 分批送出；部分失敗也不會丟例外，要看 failed 才知道有沒有機器沒動 */
-      if ((res?.failed ?? 0) > 0) {
+      const res = await ResourcesService.batchActionInChunks(targets, action);
+      const counts = batchOutcomeCounts(res);
+      /* 分批送出；部分失敗也不會丟例外，要看 failed 才知道有沒有機器沒動。
+         結果未知不是失敗：用 warning 說明仍在處理，失敗台數只算真正失敗的，
+         底下的 onRefresh 會立刻重抓狀態 */
+      if (counts.unknown > 0) {
+        const base = counts.failed > 0
+          ? t("ResourceMgmtPage.batchPartialFailToast", {
+            label: actionLabel[action] ?? action,
+            succeeded: counts.succeeded,
+            failed: counts.failed,
+          })
+          : t("ResourceMgmtPage.groupCommandSent");
+        toast.warning(withBatchUnknownNotice(t, base, counts.unknown));
+      } else if (counts.failed > 0) {
         toast.error(t("ResourceMgmtPage.batchPartialFailToast", {
           label: actionLabel[action] ?? action,
-          succeeded: res?.succeeded ?? 0,
-          failed: res.failed,
+          succeeded: counts.succeeded,
+          failed: counts.failed,
         }));
+      } else if (controllableVmids.length - targets.length > 0) {
+        toast.success(t("ResourceMgmtPage.groupCommandSkippedToast", { skipped: controllableVmids.length - targets.length }));
       } else {
         toast.success(t("ResourceMgmtPage.groupCommandSent"));
       }
@@ -366,8 +401,8 @@ function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onR
                 {menu.open && <PowerMenu
                   title={t("ResourceMgmtPage.groupPowerTitle")}
                   items={[
-                    { action: "start", label: t("ResourceMgmtPage.startAll"), icon: "play_arrow", tone: "ok", disabled: allRunning },
-                    { action: "shutdown", label: t("ResourceMgmtPage.shutdownAll"), icon: "power_settings_new", disabled: running === 0 },
+                    { action: "start", label: t("ResourceMgmtPage.startAll"), icon: "play_arrow", tone: "ok", disabled: startTargets.length === 0 },
+                    { action: "shutdown", label: t("ResourceMgmtPage.shutdownAll"), icon: "power_settings_new", disabled: shutdownTargets.length === 0 },
                   ]}
                   actionLoading={groupAction}
                   onControl={runGroupAction}
@@ -844,6 +879,10 @@ export default function ResourceMgmtPage() {
     .map((r) => r.vmid);
   /* 看不到的機器（篩掉了、刷新後消失）自動取消勾選；交給批量列的是還在清單上的那些 */
   const selection = useRowSelection(selectableVmids);
+  /* 批量進行中使用者可能另外勾選：完成時要用當下的勾選（ref 是最新的那份），
+     不能用送出時 render 捕到的舊閉包 */
+  const selectedRef = useRef(selection.selected);
+  selectedRef.current = selection.selected;
   const selectedResources = shownResources.filter((r) => selection.isSelected(r.vmid));
   const clearFilters = () => {
     setQuery("");
@@ -923,8 +962,13 @@ export default function ResourceMgmtPage() {
             batch={(
               <BatchActionBar
                 selected={selectedResources}
-                onDone={(failedVmids) => {
-                  if (failedVmids) selection.replace(failedVmids);
+                onDone={(failedVmids, targets) => {
+                  /* 只移除這次送出且成功的；失敗的與進行中另外勾選的保留 */
+                  if (failedVmids) {
+                    selection.replace(
+                      selectionAfterBatch(selectedRef.current, failedVmids, targets),
+                    );
+                  }
                   refreshResources();
                 }}
                 onClear={selection.clear}

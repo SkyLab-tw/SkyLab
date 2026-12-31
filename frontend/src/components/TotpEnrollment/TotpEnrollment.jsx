@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import QRCode from "qrcode";
 import MIcon from "../MIcon";
 import ErrorState from "../ErrorState/ErrorState";
+import { useToast } from "../../hooks/useToast";
 import { AccountService } from "../../services/account";
 import styles from "./TotpEnrollment.module.scss";
 
@@ -21,9 +22,12 @@ import styles from "./TotpEnrollment.module.scss";
  *   busy 交給 Modal 擋 Esc／×）；不傳時按鈕接在內容下方
  * @param {{ setupTotp, confirmTotp }} [service] 取金鑰／確認驗證碼的服務，預設打真後端（AccountService）；
  *   開發用的樣式對照頁換成假服務，示範三種狀態時不會替帳號建立待確認的金鑰
+ * @param {boolean} [autoFocus=true] 取到金鑰後是否自動聚焦驗證碼欄。嵌入長頁面時傳 false，
+ *   避免取到金鑰後聚焦把頁面捲到本區；所有聚焦都帶 preventScroll，不因聚焦捲動頁面
  */
-export default function TotpEnrollment({ onConfirmed, onCancel, confirmLabel, children, service = AccountService }) {
+export default function TotpEnrollment({ onConfirmed, onCancel, confirmLabel, children, service = AccountService, autoFocus = true }) {
   const { t } = useTranslation("components");
+  const toast = useToast();
   const formId = useId();
   const [setup, setSetup] = useState(null); // { secret, otpauth_uri, account, issuer }
   const [qrDataUrl, setQrDataUrl] = useState("");
@@ -33,8 +37,13 @@ export default function TotpEnrollment({ onConfirmed, onCancel, confirmLabel, ch
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  const secretRef = useRef(null);
   const inputRef = useRef(null);
   const refocusRef = useRef(false);
+
+  function focusInput() {
+    inputRef.current?.focus({ preventScroll: true });
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -65,8 +74,8 @@ export default function TotpEnrollment({ onConfirmed, onCancel, confirmLabel, ch
   }, [reloadKey, service]);
 
   useEffect(() => {
-    if (setup) inputRef.current?.focus();
-  }, [setup]);
+    if (setup && autoFocus) focusInput();
+  }, [setup, autoFocus]);
 
   const digits = code.replace(/\D/g, "");
   /* 金鑰四個一組顯示，對照 App 手動輸入時比較不會看錯行 */
@@ -79,7 +88,18 @@ export default function TotpEnrollment({ onConfirmed, onCancel, confirmLabel, ch
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
-      /* 無剪貼簿權限時使用者仍可手動選取金鑰文字 */
+      /* http 等非安全來源沒有 navigator.clipboard，或權限不足時複製會失敗：
+         明確提示並把金鑰選取起來，使用者可直接按鍵盤複製 */
+      setCopied(false);
+      toast.error(t("TotpEnrollment.copyFailed"));
+      const node = secretRef.current;
+      if (node) {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+      }
     }
   }
 
@@ -87,7 +107,7 @@ export default function TotpEnrollment({ onConfirmed, onCancel, confirmLabel, ch
     e.preventDefault();
     if (digits.length !== 6) {
       setError(t("TotpEnrollment.codeLength"));
-      inputRef.current?.focus();
+      focusInput();
       return;
     }
     setBusy(true);
@@ -108,7 +128,7 @@ export default function TotpEnrollment({ onConfirmed, onCancel, confirmLabel, ch
   useEffect(() => {
     if (!busy && refocusRef.current) {
       refocusRef.current = false;
-      inputRef.current?.focus();
+      focusInput();
     }
   }, [busy]);
 
@@ -175,7 +195,7 @@ export default function TotpEnrollment({ onConfirmed, onCancel, confirmLabel, ch
         <div className={styles.secretBlock}>
           <span className={styles.secretLabel}>{t("TotpEnrollment.manualKeyLabel")}</span>
           <div className={styles.secretRow}>
-            <code className={styles.secret}>{groupedSecret}</code>
+            <code ref={secretRef} className={styles.secret}>{groupedSecret}</code>
             <button
               type="button"
               className={styles.copyBtn}

@@ -17,8 +17,9 @@ import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   LOGIN_REQUEST_TIMEOUT_MS,
   fetchWithTimeout,
+  requestTimeoutError,
 } from "./fetchWithTimeout";
-import { readResponseMessage } from "./responseMessage";
+import { readResponseError, readResponseMessage } from "./responseMessage";
 import { EVENT_STREAM_IDLE_TIMEOUT_MS, readEventStream } from "./eventStream";
 
 const BASE_URL = import.meta.env.VITE_API_URL ?? "";
@@ -58,6 +59,8 @@ export function refreshTokens() {
 }
 
 async function doRefresh(snapshot) {
+  const timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS;
+  const startedAt = Date.now();
   let res;
   try {
     res = await fetchWithTimeout(
@@ -67,6 +70,7 @@ async function doRefresh(snapshot) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refresh_token: snapshot.refreshToken }),
       },
+      timeoutMs,
     );
   } catch (error) {
     if (!AuthStorage.matchesSnapshot(snapshot)) {
@@ -88,18 +92,42 @@ async function doRefresh(snapshot) {
     return { kind: "invalid", reason: "rejected", status: 401, snapshot };
   }
   if (!res.ok) {
+    let message;
+    try {
+      message = await withBodyTimeout(readResponseMessage(res), startedAt, timeoutMs);
+    } catch (error) {
+      if (error?.timeout) {
+        return {
+          kind: "unavailable",
+          status: 408,
+          message: error.message,
+          error,
+          snapshot,
+        };
+      }
+      throw error;
+    }
     return {
       kind: "unavailable",
       status: res.status,
-      message: await readResponseMessage(res),
+      message,
       snapshot,
     };
   }
 
   let tokens;
   try {
-    tokens = await res.json();
+    tokens = await withBodyTimeout(res.json(), startedAt, timeoutMs);
   } catch (error) {
+    if (error?.timeout) {
+      return {
+        kind: "unavailable",
+        status: 408,
+        message: error.message,
+        error,
+        snapshot,
+      };
+    }
     return {
       kind: "unavailable",
       status: 502,
@@ -206,14 +234,29 @@ async function recoverUnauthorized({ requestSnapshot, authRetryCount, retry }) {
 /** 一般 JSON 回應（204 No Content 不會有 body） */
 const JSON_RESPONSE = {
   defaultTimeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+  bodyTimeout: true,
   readBody: (res) => (res.status === 204 ? null : res.json()),
 };
 
 /** 檔案下載：回傳 Blob，逾時放寬（匯出卡住時仍會拋 408，按鈕不會永遠停在「匯出中」） */
 const BLOB_RESPONSE = {
   defaultTimeoutMs: BLOB_REQUEST_TIMEOUT_MS,
+  bodyTimeout: true,
   readBody: (res) => res.blob(),
 };
+
+/* fetchWithTimeout 只管到收到回應標頭為止；讀 body 還要剩下時間，
+   否則標頭回來後網路無聲中斷，res.json()/res.blob() 會一直等下去。
+   剩下的時間從請求開始算，逾時就丟 408；timeoutMs <= 0 表示不設上限。 */
+function withBodyTimeout(promise, startedAt, timeoutMs) {
+  if (!(timeoutMs > 0)) return promise;
+  const remaining = timeoutMs - (Date.now() - startedAt);
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(requestTimeoutError()), Math.max(0, remaining));
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 /**
  * 統一處理 response；401 時先嘗試續期再重試一次。
@@ -221,6 +264,7 @@ const BLOB_RESPONSE = {
  */
 async function send(path, init, responseKind, authRetryCount = 0) {
   const { timeoutMs = responseKind.defaultTimeoutMs, ...fetchInit } = init;
+  const startedAt = Date.now();
   const requestSnapshot = AuthStorage.getSnapshot();
   const res = await fetchWithTimeout(
     `${BASE_URL}${path}`,
@@ -237,7 +281,9 @@ async function send(path, init, responseKind, authRetryCount = 0) {
 
   if (res.ok) {
     assertResponseSession(requestSnapshot);
-    const body = await responseKind.readBody(res, requestSnapshot);
+    const body = responseKind.bodyTimeout
+      ? await withBodyTimeout(responseKind.readBody(res, requestSnapshot), startedAt, timeoutMs)
+      : await responseKind.readBody(res, requestSnapshot);
     assertResponseSession(requestSnapshot);
     return body;
   }
@@ -253,9 +299,12 @@ async function send(path, init, responseKind, authRetryCount = 0) {
     authExpired = recovery.authExpired;
   }
 
+  const errorInfo = await withBodyTimeout(readResponseError(res), startedAt, timeoutMs);
   throw {
     status: res.status,
-    message: await readResponseMessage(res),
+    message: errorInfo.message,
+    /* 422 的逐欄位錯誤（loc 對應的欄位名稱）一併帶出，頁面才能指出是哪幾欄出錯 */
+    ...(errorInfo.validationErrors.length ? { validationErrors: errorInfo.validationErrors } : {}),
     ...(authExpired ? { authExpired: true } : {}),
   };
 }
@@ -278,8 +327,12 @@ export function apiGet(path, options = {}) {
 }
 
 /** GET（回傳 Blob，檔案下載用；同樣支援 401 續期重試） */
-export function apiGetBlob(path) {
-  return requestBlob(path, { method: "GET" });
+export function apiGetBlob(path, options = {}) {
+  return requestBlob(path, {
+    method: "GET",
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+  });
 }
 
 /** 觸發瀏覽器下載 Blob */
@@ -338,6 +391,8 @@ export function apiPostEventStream(path, body, options = {}) {
 /** POST（form-urlencoded，登入用，不帶 Authorization 也不重試）
  *  走 fetchWithTimeout：後端沒回應時登入按鈕會收到 408，不會一直轉圈。 */
 export async function apiPostForm(path, params, options = {}) {
+  const timeoutMs = options.timeoutMs ?? LOGIN_REQUEST_TIMEOUT_MS;
+  const startedAt = Date.now();
   const res = await fetchWithTimeout(
     `${BASE_URL}${path}`,
     {
@@ -350,10 +405,17 @@ export async function apiPostForm(path, params, options = {}) {
       body: new URLSearchParams(params).toString(),
       signal: options.signal,
     },
-    options.timeoutMs ?? LOGIN_REQUEST_TIMEOUT_MS,
+    timeoutMs,
   );
-  if (res.ok) return res.status === 204 ? null : res.json();
-  throw { status: res.status, message: await readResponseMessage(res) };
+  if (res.ok) {
+    return res.status === 204 ? null : await withBodyTimeout(res.json(), startedAt, timeoutMs);
+  }
+  const errorInfo = await withBodyTimeout(readResponseError(res), startedAt, timeoutMs);
+  throw {
+    status: res.status,
+    message: errorInfo.message,
+    ...(errorInfo.validationErrors.length ? { validationErrors: errorInfo.validationErrors } : {}),
+  };
 }
 
 /** API 錯誤是否為 404（資源不存在）：頁面據此顯示「找不到」而非一般錯誤 */
@@ -369,9 +431,14 @@ export function apiPostMultipart(path, formData, options = {}) {
   });
 }
 
-/** PATCH */
-export function apiPatch(path, body) {
-  return request(path, { method: "PATCH", body: JSON.stringify(body) });
+/** PATCH；options.timeoutMs 給會等外部系統的請求放寬逾時 */
+export function apiPatch(path, body, options = {}) {
+  return request(path, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+  });
 }
 
 /** DELETE（無 body） */
@@ -379,9 +446,14 @@ export function apiDelete(path, options = {}) {
   return request(path, { method: "DELETE", timeoutMs: options.timeoutMs });
 }
 
-/** DELETE（帶 JSON body，用於需要傳送條件的刪除） */
-export function apiDeleteJson(path, body) {
-  return request(path, { method: "DELETE", body: JSON.stringify(body) });
+/** DELETE（帶 JSON body，用於需要傳送條件的刪除）；options.timeoutMs 給會等外部系統的請求放寬逾時 */
+export function apiDeleteJson(path, body, options = {}) {
+  return request(path, {
+    method: "DELETE",
+    body: JSON.stringify(body),
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+  });
 }
 
 /** PUT；options.timeoutMs 給會等外部系統的請求放寬逾時 */

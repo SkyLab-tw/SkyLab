@@ -25,8 +25,10 @@ const EMPTY = Object.freeze([]);
 
 function TransferModal({ resource, closing, loading, onClose, onSubmit }) {
   const { t } = useTranslation("personal");
+  /* 管理員代為轉移時，保留的對象是原擁有者而不是操作者：預設不勾選，避免誤把權限留給原擁有者 */
+  const isAdminTransfer = resource?.access_role === "admin";
   const [email, setEmail] = useState("");
-  const [keepAccess, setKeepAccess] = useState(true);
+  const [keepAccess, setKeepAccess] = useState(!isAdminTransfer);
   const [confirmName, setConfirmName] = useState("");
   const ready = email.trim().length > 3 && confirmName.trim() === resource?.name;
 
@@ -44,7 +46,7 @@ function TransferModal({ resource, closing, loading, onClose, onSubmit }) {
       onClose={onClose}
       busy={loading}
       title={t("SharingCard.transferTitle")}
-      description={t("SharingCard.transferDesc")}
+      description={t(isAdminTransfer ? "SharingCard.transferDescAdmin" : "SharingCard.transferDesc")}
       actions={
         <>
           <button type="button" className={styles.btnSecondary} onClick={onClose} disabled={loading}>
@@ -62,7 +64,7 @@ function TransferModal({ resource, closing, loading, onClose, onSubmit }) {
       </div>
       <label className={styles.checkRow}>
         <input type="checkbox" checked={keepAccess} onChange={(e) => setKeepAccess(e.target.checked)} />
-        <span>{t("SharingCard.keepAccess")}</span>
+        <span>{t(isAdminTransfer ? "SharingCard.keepAccessPreviousOwner" : "SharingCard.keepAccess")}</span>
       </label>
       <div className={styles.field}>
         <label htmlFor="xfer-confirm">{t("SharingCard.transferConfirmLabel", { name: resource?.name })}</label>
@@ -85,6 +87,8 @@ export default function SharingCard({ vmid, resource, backTo }) {
   const [email, setEmail] = useState("");
   const [showTransfer, setShowTransfer] = useState(false);
   const transferPresence = useDialogPresence(showTransfer);
+  /* 管理員看別人的機器時，失去設定權限的是原擁有者，不是操作者 */
+  const isAdminTransfer = resource?.access_role === "admin";
 
   /* 載入失敗時提示，清單當成空的（輸入框照常可用） */
   const sharesQuery = useSharesQuery(vmid);
@@ -217,7 +221,7 @@ export default function SharingCard({ vmid, resource, backTo }) {
             <div className={styles.transferRow}>
               <div className={styles.transferRowText}>
                 <span className={styles.transferRowTitle}>{t("SharingCard.transferTitle")}</span>
-                <span className={styles.mutedText}>{t("SharingCard.transferZoneDesc")}</span>
+                <span className={styles.mutedText}>{t(isAdminTransfer ? "SharingCard.transferZoneDescAdmin" : "SharingCard.transferZoneDesc")}</span>
               </div>
               <button type="button" className={styles.btnDangerOutline} disabled={busy} onClick={() => setShowTransfer(true)}>
                 <MIcon name="swap_horiz" size={16} />

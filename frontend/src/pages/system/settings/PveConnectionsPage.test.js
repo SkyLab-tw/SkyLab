@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { parseNodePriority } from "./PveConnectionsPage";
+import { isPveOperationTimeout, parseNodePriority } from "./PveConnectionsPage";
 
 describe("PveConnectionsPage 節點優先度", () => {
   test("1–10 的整數照原值送出", () => {
@@ -22,5 +22,21 @@ describe("PveConnectionsPage 節點優先度", () => {
     expect(parseNodePriority("-1")).toBeNull();
     expect(parseNodePriority("2.5")).toBeNull();
     expect(parseNodePriority("abc")).toBeNull();
+  });
+});
+
+describe("PVE 連線操作的逾時判定", () => {
+  test("api 層的逾時錯誤（timeout 旗標或 408）算逾時", () => {
+    expect(isPveOperationTimeout({ status: 408, timeout: true })).toBe(true);
+    expect(isPveOperationTimeout({ status: 408 })).toBe(true);
+    expect(isPveOperationTimeout({ timeout: true })).toBe(true);
+  });
+
+  test("503、400 與其他錯誤不算逾時", () => {
+    expect(isPveOperationTimeout({ status: 503, message: "unreachable" })).toBe(false);
+    expect(isPveOperationTimeout({ status: 400, message: "still has machines" })).toBe(false);
+    expect(isPveOperationTimeout({ status: 500 })).toBe(false);
+    expect(isPveOperationTimeout(null)).toBe(false);
+    expect(isPveOperationTimeout(undefined)).toBe(false);
   });
 });

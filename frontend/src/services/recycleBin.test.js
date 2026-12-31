@@ -44,6 +44,13 @@ describe("RecycleBinService", () => {
     expect(purgeInit.method).toBe("DELETE");
   });
 
+  test("restore hands back the server's notice about an expired machine", async () => {
+    const body = { message: "已還原", notice: "已還原，但這台機器已於 2026-12-10 到期" };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonRes(body)));
+
+    await expect(RecycleBinService.restore("resource", 132)).resolves.toEqual(body);
+  });
+
   test("encodes ids that are not plain path segments", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonRes({ message: "ok" }));
     vi.stubGlobal("fetch", fetchMock);

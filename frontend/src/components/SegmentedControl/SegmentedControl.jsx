@@ -14,7 +14,7 @@ const OBSERVED_ANCESTORS = 8;
  *
  * 放不下時自動收成下拉：整組換成一顆顯示目前選項的按鈕，點開是共用的 ListboxPopover，字不會被切掉；
  * 外層變寬、放得下時再自動展開回分段。做法是先照常排成分段量有沒有溢出（同一個 layout effect 內，
- * 畫面不會閃），收起後觀察自己與外層幾層祖先的尺寸，有變化就再試一次。頁面不用再加 overflow-x。
+ * 畫面不會閃），收起後觀察外層幾層祖先的尺寸，有變化就再試一次。頁面不用再加 overflow-x。
  * 收成下拉時 buttonProps（例如導覽用的 data-*）不在畫面上。
  *
  * @param {Array}    options   [{ value, label, icon?, badge?, buttonProps? }]，icon 為可選的 MIcon 名稱，
@@ -42,22 +42,52 @@ export default function SegmentedControl({
   const [menuOpen, setMenuOpen] = useState(false);
   const collapsedRef = useRef(false);
   const menuOpenRef = useRef(false);
+  const restoreTriggerFocusRef = useRef(false);
   collapsedRef.current = collapsed;
   menuOpenRef.current = menuOpen;
   const menu = useDialogPresence(menuOpen && collapsed, 130);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
 
+  // 放不下：整組溢出，或任一段的內容比按鈕本身還寬。後者只會發生在 fullWidth：
+  // 各段被壓到比內容還窄時文字向兩側溢出，溢出落在組內、整組 scrollWidth 不會變大
+  const isOverflowing = () => {
+    const group = groupRef.current;
+    if (!group) return false;
+    if (group.scrollWidth > group.clientWidth + 1) return true;
+    return [...group.children].some((child) => child.scrollWidth > child.clientWidth + 1);
+  };
+
+  // 試著展開前先記下觸發鈕是否還握著焦點：展開後若又量到放不下會立刻收回，
+  // 觸發鈕會被重建，收回後要把焦點放回新按鈕
+  const rememberTriggerFocus = () => {
+    if (collapsedRef.current && triggerRef.current && document.activeElement === triggerRef.current) {
+      restoreTriggerFocusRef.current = true;
+    }
+  };
+
   // 每次以分段排出來之後量一次：放不下就收成下拉（在畫面更新前完成，不會先閃出被切掉的分段）
   useLayoutEffect(() => {
     const group = groupRef.current;
     if (!group || collapsed) return;
-    if (group.scrollWidth > group.clientWidth + 1) setCollapsed(true);
+    if (isOverflowing()) setCollapsed(true);
     else if (menuOpenRef.current) setMenuOpen(false);
   });
 
-  // 自己或外層「寬度」變了：分段狀態就直接量一次（變窄放不下就收）；下拉狀態就試著展開，
+  // 展開又收回後的新觸發鈕接手焦點。只在焦點掉到 body（舊按鈕被卸載）時還，
+  // 使用者已經把焦點移到別處時不要搶
+  useLayoutEffect(() => {
+    if (!restoreTriggerFocusRef.current || !collapsed) return;
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    restoreTriggerFocusRef.current = false;
+    if (document.activeElement === document.body || document.activeElement == null) trigger.focus();
+  });
+
+  // 外層「寬度」變了：分段狀態就直接量一次（變窄放不下就收）；下拉狀態就試著展開，
   // 展開後放不下，上面的 layout effect 會在畫面更新前收回去。
-  // 只看寬度（清單下方的內容自動更新、高度變了不算），清單開著時也不動，免得選到一半被關掉
+  // 只看寬度（清單下方的內容自動更新、高度變了不算），清單開著時也不動，免得選到一半被關掉。
+  // 只觀察外層祖先、不觀察自己：收合後外框寬度跟著目前選項的標籤走，選到字數不同的
+  // 選項就會自己變寬變窄，那不是外層變寬，不該因此試著展開再收回
   useEffect(() => {
     const group = groupRef.current;
     if (!group || typeof ResizeObserver === "undefined") return undefined;
@@ -70,10 +100,12 @@ export default function SegmentedControl({
         widths.set(entry.target, width);
       }
       if (!widthChanged || menuOpenRef.current) return;
-      if (collapsedRef.current) setCollapsed(false);
-      else if (group.scrollWidth > group.clientWidth + 1) setCollapsed(true);
+      if (collapsedRef.current) {
+        rememberTriggerFocus();
+        setCollapsed(false);
+      } else if (isOverflowing()) setCollapsed(true);
     });
-    let node = group;
+    let node = group.parentElement;
     for (let depth = 0; node && node !== document.body && depth <= OBSERVED_ANCESTORS; depth += 1) {
       observer.observe(node);
       node = node.parentElement;
@@ -89,8 +121,10 @@ export default function SegmentedControl({
     const remeasure = () => {
       const group = groupRef.current;
       if (!alive || !group || menuOpenRef.current) return;
-      if (collapsedRef.current) setCollapsed(false);
-      else if (group.scrollWidth > group.clientWidth + 1) setCollapsed(true);
+      if (collapsedRef.current) {
+        rememberTriggerFocus();
+        setCollapsed(false);
+      } else if (isOverflowing()) setCollapsed(true);
     };
     fonts.ready?.then(remeasure);
     fonts.addEventListener("loadingdone", remeasure);

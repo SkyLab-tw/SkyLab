@@ -2,10 +2,10 @@
   "api.authRecoveryMessage": "ログイン認証サービスに一時的に接続できません。しばらくしてから再試行してください",
   "api.sessionChangedIgnored": "ログイン状態が変更されたため、古いセッションからの応答は無視されました",
   "api.requestTimeout": "リクエストがタイムアウトしました。しばらくしてから再度お試しください。",
+  "api.networkError": "サーバーに接続できませんでした。ネットワーク接続を確認してから、もう一度お試しください。",
+  "users.listAllTruncated": "ユーザー数が一度に読み込める上限を超えたため、すべてのアカウントを読み込めませんでした。",
   "aiJudge.waitTimeout": "AI の応答待ちがタイムアウトしました。処理結果は未確認です。このチェックを再読み込みし、保存済みの応答や提案を確認してから再送してください。",
   "aiJudge.linuxTemplateLabel": "汎用 Linux/LXC",
-  "aiJudge.defaultBlankSessionTitle": "無題のチェック",
-  "aiJudge.defaultBlankRubricName": "空白の評価表",
   "image.readFailed": "画像ファイルを読み込めませんでした",
   "image.convertFailed": "画像の変換に失敗しました"
 }

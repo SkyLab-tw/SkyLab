@@ -1,9 +1,15 @@
+import { randomUuid } from "../../../utils/randomUuid";
+
 function storageKey(userId) {
   return `campus:api-chat:v1:${userId}`;
 }
 
+function backupStorageKey(userId) {
+  return `${storageKey(userId)}:backup`;
+}
+
 export function createConversation(model = "") {
-  return { id: crypto.randomUUID(), title: "", model, messages: [] };
+  return { id: randomUuid(), title: "", model, messages: [] };
 }
 
 export function loadChatHistory(userId) {
@@ -40,9 +46,40 @@ export function loadChatHistory(userId) {
 export function backupChatHistory(userId) {
   if (!userId) return;
   const raw = localStorage.getItem(storageKey(userId));
-  if (raw) localStorage.setItem(`${storageKey(userId)}:backup`, raw);
+  if (raw) localStorage.setItem(backupStorageKey(userId), raw);
+}
+
+/* 備份是損壞紀錄的原文，使用者刪掉對話後備份也要清掉，否則刪掉的對話還留在瀏覽器裡 */
+export function clearChatHistoryBackup(userId) {
+  if (!userId) return;
+  localStorage.removeItem(backupStorageKey(userId));
+}
+
+/* 存檔前先記下原本的對話 id，寫入成功後才能分辨這次存檔是不是刪掉了對話。
+   原本的內容讀不出來（例如剛備份過的損壞紀錄）時回傳 null，不影響這次存檔 */
+function storedConversationIds(userId) {
+  const raw = localStorage.getItem(storageKey(userId));
+  if (!raw) return null;
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(data?.conversations)) return null;
+  return new Set(data.conversations.filter((item) => typeof item?.id === "string").map((item) => item.id));
 }
 
 export function saveChatHistory(userId, history) {
-  if (userId) localStorage.setItem(storageKey(userId), JSON.stringify(history));
+  if (!userId) return;
+  const previousIds = storedConversationIds(userId);
+  localStorage.setItem(storageKey(userId), JSON.stringify(history));
+  if (Array.isArray(history?.conversations)) {
+    const currentIds = new Set(
+      history.conversations.filter((item) => typeof item?.id === "string").map((item) => item.id),
+    );
+    const removedConversation = history.conversations.length === 0
+      || (previousIds !== null && [...previousIds].some((id) => !currentIds.has(id)));
+    if (removedConversation) clearChatHistoryBackup(userId);
+  }
 }

@@ -13,6 +13,12 @@ import {
 
 const TUE_PM = { key: "a", id: "a", weekday: 1, startTime: "13:10", endTime: "16:00" };
 const THU_AM = { key: "b", id: "b", weekday: 3, startTime: "09:10", endTime: "12:00" };
+const MON_AM = { key: "m", id: "m", weekday: 0, startTime: "09:10", endTime: "12:00" };
+const WED_AM = { key: "w", id: "w", weekday: 2, startTime: "09:10", endTime: "12:00" };
+const FRI_AM = { key: "f", id: "f", weekday: 4, startTime: "09:10", endTime: "12:00" };
+
+/** 固定在開始日的中午，免得測試結果跟著執行當下的時間走 */
+const BEFORE_END = new Date(2026, 8, 7, 12, 0);
 
 /** 2026-09-07 是週一 */
 function form(overrides = {}) {
@@ -209,8 +215,8 @@ describe("counting the meetings in the range", () => {
 
 describe("what stops the schedule from being saved", () => {
   it("accepts a normal schedule", () => {
-    expect(scheduleProblem(form())).toBeNull();
-    expect(scheduleProblem(form({ slots: [TUE_PM, THU_AM] }))).toBeNull();
+    expect(scheduleProblem(form(), BEFORE_END)).toBeNull();
+    expect(scheduleProblem(form({ slots: [TUE_PM, THU_AM] }), BEFORE_END)).toBeNull();
   });
 
   it("needs both dates in order", () => {
@@ -231,12 +237,37 @@ describe("what stops the schedule from being saved", () => {
     const overlapping = { ...TUE_PM, key: "c", id: "c", startTime: "15:00", endTime: "17:00" };
     const touching = { ...TUE_PM, key: "c", id: "c", startTime: "16:00", endTime: "18:00" };
     expect(scheduleProblem(form({ slots: [TUE_PM, overlapping] }))).toBe("overlap");
-    expect(scheduleProblem(form({ slots: [TUE_PM, touching] }))).toBeNull();
+    expect(scheduleProblem(form({ slots: [TUE_PM, touching] }), BEFORE_END)).toBeNull();
     // 不同天同一個時間沒有問題
-    expect(scheduleProblem(form({ slots: [TUE_PM, { ...TUE_PM, key: "c", id: "c", weekday: 2 }] }))).toBeNull();
+    expect(scheduleProblem(form({ slots: [TUE_PM, { ...TUE_PM, key: "c", id: "c", weekday: 2 }] }), BEFORE_END)).toBeNull();
   });
 
   it("rejects a range without any class day", () => {
     expect(scheduleProblem(form({ startDate: "2026-09-09", endDate: "2026-09-14" }))).toBe("no_sessions");
+  });
+
+  it("rejects a period longer than 104 weeks, however the year was typed", () => {
+    expect(scheduleProblem(form({ endDate: "2036-09-07" }))).toBe("too_long");
+  });
+
+  it("counts weeks from the Monday of the first class, not from the start date", () => {
+    // 2026-01-05 是週一，週一三五上課：加 727 天（2028-01-02）是第 104 週，可以；加 728 天落進第 105 週
+    const slots = [MON_AM, WED_AM, FRI_AM];
+    expect(scheduleProblem(form({ startDate: "2026-01-05", endDate: "2028-01-02", slots }), new Date(2026, 0, 5, 12, 0))).toBeNull();
+    expect(scheduleProblem(form({ startDate: "2026-01-05", endDate: "2028-01-03", slots }))).toBe("too_long");
+    // 週三開學時第 1 週的週一比開始日早兩天：加 725 天（同一個 2028-01-02）仍是第 104 週，加 726 天就進第 105 週
+    expect(scheduleProblem(form({ startDate: "2026-01-07", endDate: "2028-01-02", slots }), new Date(2026, 0, 7, 12, 0))).toBeNull();
+    expect(scheduleProblem(form({ startDate: "2026-01-07", endDate: "2028-01-03", slots }))).toBe("too_long");
+  });
+
+  it("rejects a schedule whose last class has already ended", () => {
+    // 結束日 2026-09-20（週日），所有時段裡最晚的下課時間是週二的 16:00
+    expect(scheduleProblem(form({ slots: [TUE_PM, THU_AM] }), new Date(2026, 8, 20, 16, 0))).toBe("already_ended");
+    expect(scheduleProblem(form({ slots: [TUE_PM, THU_AM] }), new Date(2026, 8, 20, 15, 59))).toBeNull();
+  });
+
+  it("reports an earlier problem instead of already_ended", () => {
+    const overlapping = { ...TUE_PM, key: "c", id: "c", startTime: "15:00", endTime: "17:00" };
+    expect(scheduleProblem(form({ slots: [TUE_PM, overlapping] }), new Date(2027, 0, 1))).toBe("overlap");
   });
 });

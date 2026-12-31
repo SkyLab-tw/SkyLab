@@ -339,6 +339,21 @@ describe("一般使用者", () => {
     expect(submitButton().disabled).toBe(false);
   });
 
+  it("目前掛著的 vGPU 規格在下拉標成目前使用中", async () => {
+    resources.getGpus.mockResolvedValue(gpus([mounted(H200_4C)]));
+    resources.getGpuOptions.mockResolvedValue({
+      data: [RTX, A6000, H200_4C_FULL, L40],
+      current_node: "pve-a",
+    });
+    await render();
+    await pickGpu("h200");
+    const profileSelect = host.querySelector("#spec-gpu-profile");
+    const currentOption = [...profileSelect.options].find((o) => o.value === "nvidia-4");
+    expect(currentOption.textContent).toBe("NVIDIA H200-4C — 4 GB（目前使用中）");
+    expect(currentOption.textContent).not.toContain("記憶體不足");
+    expect(currentOption.disabled).toBe(true);
+  });
+
   it("選到和目前一樣的顯卡時說明為什麼不能送出", async () => {
     resources.getGpus.mockResolvedValue(gpus([mounted()]));
     await render();
@@ -413,20 +428,34 @@ describe("一般使用者", () => {
   });
 
   it("申請狀態不明時表單也鎖住", async () => {
-    resources.getGpus.mockResolvedValue(gpus([mounted()]));
-    await render({ requestStateUnknown: true });
+    const client = createTestQueryClient();
+    await render({}, client);
+    await pickGpu("rtx4090");
+    await typeReason(REASON);
+    expect(submitButton().disabled).toBe(false);
 
+    await render({ requestStateUnknown: true }, client);
     expect(gpuSelect().disabled).toBe(true);
     expect(reasonBox().disabled).toBe(true);
     expect(submitButton().disabled).toBe(true);
+    await click(submitButton());
+    expect(specRequests.create).not.toHaveBeenCalled();
   });
 
   it("有處理中的申請時表單鎖住", async () => {
     const openRequest = { id: "r9", vmid: 150, status: "pending", change_type: "combined", created_at: "2026-12-01T00:00:00Z" };
-    await render({ openRequest });
+    const client = createTestQueryClient();
+    await render({}, client);
+    await pickGpu("rtx4090");
+    await typeReason(REASON);
+    expect(submitButton().disabled).toBe(false);
+
+    await render({ openRequest }, client);
     expect(gpuSelect().disabled).toBe(true);
     expect(reasonBox().disabled).toBe(true);
     expect(submitButton().disabled).toBe(true);
+    await click(submitButton());
+    expect(specRequests.create).not.toHaveBeenCalled();
   });
 
   it("送出中按鈕停用，連按不會送兩張", async () => {
@@ -733,10 +762,18 @@ describe("管理員", () => {
   it("有處理中的申請時新增與移除都停用", async () => {
     resources.getGpus.mockResolvedValue(gpus([mounted()]));
     const openRequest = { id: "d1", vmid: 150, status: "approved", apply_status: "applying", change_type: "gpu", direct: true };
-    await render({ isAdmin: true, openRequest });
+    const client = createTestQueryClient();
+    await render({ isAdmin: true }, client);
+    await pickGpu("rtx4090");
+    expect(addButton().disabled).toBe(false);
+
+    await render({ isAdmin: true, openRequest }, client);
     expect(gpuSelect().disabled).toBe(true);
     expect(addButton().disabled).toBe(true);
     expect(removeButtons()[0].disabled).toBe(true);
+    await click(addButton());
+    expect(dialog()).toBeNull();
+    expect(resources.setGpus).not.toHaveBeenCalled();
   });
 
   it("不能調整的機器管理員也只看得到原因與目前的顯卡", async () => {

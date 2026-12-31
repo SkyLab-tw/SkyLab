@@ -72,7 +72,45 @@ test("extra actions are hidden without their callbacks", async () => {
   expect(findButton("PowerMenu.delete")).toBeUndefined();
 });
 
-test("鍵盤：焦點落在第一個可用動作，上下鍵頭尾相接，Esc 把焦點交回觸發鈕、Tab 關閉", async () => {
+test("執行中的 LXC 容器不顯示強制重置（PVE 的 LXC 沒有 reset 端點）", async () => {
+  await renderMenu({ onClose: () => {}, resource: { status: "running", type: "lxc" } });
+  expect(findButton("PowerMenu.reset")).toBeUndefined();
+  expect(findButton("PowerMenu.reboot")).toBeDefined();
+});
+
+test("執行中的 VM 仍顯示強制重置", async () => {
+  await renderMenu({ onClose: () => {}, resource: { status: "running", type: "qemu" } });
+  expect(findButton("PowerMenu.reset")).toBeDefined();
+});
+
+test.each([
+  ["expired", "PowerMenu.expired"],
+  ["class_inactive", "PowerMenu.classInactive"],
+  ["window_ended", "PowerMenu.windowEnded"],
+  ["window_not_started", "PowerMenu.windowNotStarted"],
+])("不能開機的原因 %s：開機停用並顯示對應說明", async (reason, noteKey) => {
+  await renderMenu({
+    onClose: () => {},
+    resource: { status: "stopped", type: "qemu", start_blocked_reason: reason },
+  });
+  expect(findButton("PowerMenu.start")?.disabled).toBe(true);
+  expect(document.body.textContent).toContain(noteKey);
+});
+
+test("呼叫端自帶動作清單時，LXC 也不顯示強制重置", async () => {
+  await renderMenu({
+    onClose: () => {},
+    resource: { status: "running", type: "lxc" },
+    items: [
+      { action: "reboot", label: "PowerMenu.reboot", icon: "replay" },
+      { action: "reset", label: "PowerMenu.reset", icon: "restart_alt" },
+    ],
+  });
+  expect(findButton("PowerMenu.reset")).toBeUndefined();
+  expect(findButton("PowerMenu.reboot")).toBeDefined();
+});
+
+test("鍵盤：焦點落在第一個可用動作，上下鍵頭尾相接，Tab 關閉並把焦點交回觸發鈕", async () => {
   const onClose = vi.fn();
   await renderMenu({ onClose });
   // renderMenu 把觸發鈕直接掛在 body 底下
@@ -90,6 +128,20 @@ test("鍵盤：焦點落在第一個可用動作，上下鍵頭尾相接，Esc �
   expect(document.activeElement.textContent).toContain("PowerMenu.stop");
 
   await press("Tab");
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(document.activeElement).toBe(anchor);
+});
+
+test("鍵盤：Esc 關閉選單並把焦點交回觸發鈕", async () => {
+  const onClose = vi.fn();
+  await renderMenu({ onClose });
+  // renderMenu 把觸發鈕直接掛在 body 底下
+  const anchor = [...document.body.children].find((el) => el.tagName === "BUTTON");
+  const press = (key) => act(async () => {
+    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  });
+
+  await press("Escape");
   expect(onClose).toHaveBeenCalledTimes(1);
   expect(document.activeElement).toBe(anchor);
 });

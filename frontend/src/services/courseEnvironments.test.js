@@ -44,6 +44,26 @@ describe("CourseEnvironmentsService", () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).draft_id).toBe("request-1");
   });
 
+  test("上傳附件用放寬的逾時：15 秒過了還不中斷，120 秒才逾時", async () => {
+    const fetchMock = vi.fn((_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.useFakeTimers();
+    try {
+      const pending = CourseEnvironmentsService.uploadFile("env-1", new Blob(["guide"]));
+      const assertion = expect(pending).rejects.toMatchObject({ status: 408, timeout: true });
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      // 一般請求的 15 秒逾時已過，上傳仍應在進行中
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(105_000);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("附件下載走 api.js 的 Blob 請求（帶 token），不是裸網址", async () => {
     const blob = new Blob(["hello"]);
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, blob: async () => blob });

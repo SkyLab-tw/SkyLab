@@ -21,8 +21,9 @@ const topItems = [
   { key: "dashboard", labelKey: "Sidebar.topDashboard", icon: "dashboard" },
 ];
 
-/* 確認頁沿用舊網址 /quick-template/:id，側欄仍要亮在「快速練習」 */
-const activeKeyAliases = { "quick-template": "quick-create" };
+/* 確認頁沿用舊網址 /quick-template/:id，側欄仍要亮在「快速練習」；
+   建立班級的五步驟頁 /class-setup 則亮在「班級管理」 */
+const activeKeyAliases = { "quick-template": "quick-create", "class-setup": "class-management" };
 
 const navGroups = [
   {
@@ -108,6 +109,9 @@ const adminSettingsItems = [
   { key: "gpu-mgmt",        labelKey: "Sidebar.itemGpuMgmt",        icon: "memory" },
 ];
 
+/* 與 Sidebar.module.scss 的 $breakpoint-sidebar 相同：窄版時側欄是抽屜，關著時要 inert */
+const NARROW_QUERY = "(max-width: 1023.98px)";
+
 /** 釘選狀態存 localStorage，跨 session 保留（不可用時僅本次瀏覽生效） */
 const PIN_STORAGE_KEY = "skylab.sidebarPins";
 
@@ -135,6 +139,13 @@ function NavGroup({ group, active, onSelect, collapsed, onExpand, pinnedKeys, on
   );
 
   const hasActive = group.items.some((i) => i.key === active);
+  const hadActiveRef = useRef(hasActive);
+  /* 站內換頁時側欄不會重掛，初值算過一次就不夠：從別的頁進到本分類時要展開，
+     讓使用者看得到反白項目；使用者之後手動收合就不干預 */
+  useEffect(() => {
+    if (hasActive && !hadActiveRef.current) setOpen(true);
+    hadActiveRef.current = hasActive;
+  }, [hasActive]);
 
   const handleHeaderClick = () => {
     if (collapsed) {
@@ -168,6 +179,7 @@ function NavGroup({ group, active, onSelect, collapsed, onExpand, pinnedKeys, on
 
       <div
         className={`${styles.groupItems} ${!collapsed && open ? styles.groupItemsOpen : ""}`}
+        inert={collapsed || !open}
       >
         <div className={styles.groupItemsInner}>
           {group.items.map((item) => {
@@ -222,8 +234,20 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onClose }) {
   const userMenu = useDialogPresence(userOpen, 130);
   /* 回報問題：每一頁都要找得到，所以入口放側欄底部（原本只在帳號設定「關於」分頁，使用者找不到） */
   const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const asideRef = useRef(null);
   const langBtnRef = useRef(null);
   const userBtnRef = useRef(null);
+  /* 窄版抽屜關著時移到畫面外，仍要 inert，鍵盤與報讀軟體才不會走進看不見的項目 */
+  const [narrowViewport, setNarrowViewport] = useState(
+    () => typeof window !== "undefined" && Boolean(window.matchMedia?.(NARROW_QUERY)?.matches),
+  );
+  useEffect(() => {
+    const mq = window.matchMedia?.(NARROW_QUERY);
+    if (!mq) return undefined;
+    const onChange = (event) => setNarrowViewport(event.matches);
+    mq.addEventListener?.("change", onChange);
+    return () => mq.removeEventListener?.("change", onChange);
+  }, []);
   const langMenuId = useId();
   const userMenuId = useId();
   const { user, logout } = useAuth();
@@ -282,6 +306,21 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onClose }) {
     setUserOpen(false);
   }, [collapsed]);
 
+  /* 抽屜打開時把焦點移進去，鍵盤使用者才不用先走過畫面外的內容 */
+  useEffect(() => {
+    if (narrowViewport && mobileOpen) asideRef.current?.focus();
+  }, [narrowViewport, mobileOpen]);
+
+  /* 抽屜打開時 Esc 關閉；選單或回報對話框開著時先讓它們自己處理 */
+  useEffect(() => {
+    if (!narrowViewport || !mobileOpen || langOpen || userOpen || feedbackOpen) return undefined;
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") onClose?.();
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [narrowViewport, mobileOpen, langOpen, userOpen, feedbackOpen, onClose]);
+
   const userMenuItems = [
     { key: "settings", label: t("Sidebar.userSettings"), icon: "settings", onSelect: () => handleNav("account") },
     {
@@ -297,9 +336,16 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onClose }) {
   ];
 
   return (
-    <aside className={cls}>
+    <aside ref={asideRef} className={cls} tabIndex={-1} inert={narrowViewport && !mobileOpen}>
       {/* ===== Brand ===== */}
-      <div className={styles.brand} onClick={() => window.innerWidth >= 1024 && onToggle?.()}>
+      <button
+        type="button"
+        className={styles.brand}
+        disabled={narrowViewport}
+        aria-label={collapsed ? t("Sidebar.expandSidebar") : t("Sidebar.collapseSidebar")}
+        aria-expanded={!collapsed}
+        onClick={() => window.innerWidth >= 1024 && onToggle?.()}
+      >
         {/* 品牌標誌＝靜態的章魚學士（跟 AI 助手同一隻），不再用 favicon 點陣圖 */}
         <span className={styles.brandIcon}>
           <OctoMark size={28} label="SkyLab" />
@@ -309,7 +355,7 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onClose }) {
             <span className={styles.brandText}>SkyLab</span>
           </>
         )}
-      </div>
+      </button>
 
       <div className={styles.divider} />
 
@@ -480,7 +526,7 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onClose }) {
             event.preventDefault();
             setLangOpen(true);
           }}
-          title={collapsed ? "語言" : undefined}
+          title={collapsed ? t("Sidebar.language") : undefined}
           aria-label="語言 / Language"
           aria-haspopup="listbox"
           aria-expanded={langOpen}

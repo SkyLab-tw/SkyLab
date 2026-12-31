@@ -26,9 +26,10 @@ import { NODE_GAP } from "./nodeSpacing";
 
 const L = GROUP_LAYOUT;
 
-/* 會讓 CSS url(#…) 解析失敗的字元（空白、引號、括號）都不能出現在 id 裡；
-   百分號編碼後只剩這些字元（冒號來自 "group:" 前綴） */
-const MARKER_SAFE = /^[A-Za-z0-9_.~%:-]+$/;
+/* 會讓 CSS url(#…) 解析失敗的字元（空白、引號、括號）都不能出現在 id 裡，
+   百分號也不能：Chrome 會先把片段百分號解碼再找元素 id，id 裡的 % 會對不上。
+   群組 id 編碼後只剩英數字元與底線（冒號來自 "group:" 前綴） */
+const MARKER_SAFE = /^[A-Za-z0-9_.~:-]+$/;
 
 /* ── 產生器 ── */
 
@@ -134,7 +135,7 @@ function makeView(topology, opts, extra = {}) {
 
 describe("group node ids", () => {
   // Regression: a41717c7 群組 id 直接接班級名稱，名稱含空白、引號、括號時箭頭 marker 的 url(#…) 失效
-  it("percent-encodes any key into marker-safe characters and decodes back to the same key", async () => {
+  it("encodes any key into marker-safe characters (no %) and decodes back to the same key", async () => {
     await fc.assert(
       fc.property(fc.string({ unit: "binary", maxLength: 40 }), (name) => {
         for (const key of [name, `class:${name}`, `kind:${name}`]) {

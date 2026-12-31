@@ -8,9 +8,23 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import ResourceDetailGuideDemo from "./ResourceDetailGuideDemo";
 
+const { chartCalls } = vi.hoisted(() => ({ chartCalls: [] }));
+
+vi.mock("../../../../components/RrdChart/RrdChart", () => ({
+  default: (props) => {
+    chartCalls.push(props);
+    return <div data-chart={props.series[0].key}>{props.unit}</div>;
+  },
+}));
+
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
   useTranslation: () => ({ t: (key) => key, i18n: { language: "zh-TW" } }),
+}));
+
+vi.mock("../../../../contexts/ThemeContext", async (importOriginal) => ({
+  ...await importOriginal(),
+  useTheme: () => ({ theme: "light" }),
 }));
 
 let host, root, toolbar, fetchSpy;
@@ -21,6 +35,7 @@ async function render(tab, props = {}) {
 
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  chartCalls.length = 0;
   fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => Promise.reject(new Error("no network in demo")));
   host = document.createElement("div");
   toolbar = document.createElement("div");
@@ -57,6 +72,18 @@ describe("ResourceDetailGuideDemo", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  test("監控網路趨勢的單位標成 KB/s（每秒速率，不是累計量）", async () => {
+    await render("monitoring");
+    const networkButton = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent.trim() === "MonitoringTab.network",
+    );
+    await act(async () => networkButton.click());
+    const networkChart = [...chartCalls].reverse().find((c) => c.series[0].key === "netin");
+    expect(networkChart.unit).toBe("KB/s");
+    expect(networkChart.data[0].netin).toBe(120);
+    expect(networkChart.data[0].netout).toBe(55);
   });
 
   test("監控與快照的控制項放進分頁列右側的工具槽，換分頁就收掉", async () => {

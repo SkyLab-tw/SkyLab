@@ -6,7 +6,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { toast } from "sonner";
-import { StudentMachines, WeeklyContent } from "./ClassWorkspacePage";
+import { LockedFeature, StudentMachines, WeeklyContent } from "./ClassWorkspacePage";
 import { withQueryClient } from "../../../queries/testing";
 import { TeachingClassesService } from "../../../services/teachingClasses";
 import { ClassroomService } from "../../../services/classroom";
@@ -54,6 +54,28 @@ function mount(element) {
 const week = { id: "1", week: 1, week_number: 1, date: "2026-09-07", session_date: "2026-09-07", title: "Linux 權限", target: "", status: "draft", files: [] };
 const item = { id: "c1", status: "active", nodes: [], weeks: [week] };
 
+describe("LockedFeature 封存班級的說明", () => {
+  test("archived 時說已封存，不再說尚未通過審核", () => {
+    const { container, cleanup } = mount(<LockedFeature section="progress" status="archived" />);
+    expect(container.textContent).toContain(i18n.t("ClassWorkspacePage.archivedFeatureTitle", { ns: "teaching", label: i18n.t("ClassWorkspacePage.studentMachinesLabel", { ns: "teaching" }) }));
+    expect(container.textContent).toContain(i18n.t("ClassWorkspacePage.archivedFeatureDesc", { ns: "teaching" }));
+    expect(container.textContent).not.toContain(i18n.t("ClassWorkspacePage.lockedFeatureDesc", { ns: "teaching" }));
+    for (const lng of ["zh-TW", "en", "ja"]) {
+      expect(i18n.getResource(lng, "teaching", "ClassWorkspacePage.archivedFeatureTitle"), `${lng} 缺少 archivedFeatureTitle`).toBeTypeOf("string");
+      expect(i18n.getResource(lng, "teaching", "ClassWorkspacePage.archivedFeatureDesc"), `${lng} 缺少 archivedFeatureDesc`).toBeTypeOf("string");
+    }
+    cleanup();
+  });
+
+  test("尚未啟用的狀態維持原本的說明", () => {
+    const { container, cleanup } = mount(<LockedFeature section="progress" status="pending_review" />);
+    expect(container.textContent).toContain(i18n.t("ClassWorkspacePage.notYetAvailableTitle", { ns: "teaching", label: i18n.t("ClassWorkspacePage.studentMachinesLabel", { ns: "teaching" }) }));
+    expect(container.textContent).toContain(i18n.t("ClassWorkspacePage.lockedFeatureDesc", { ns: "teaching" }));
+    expect(container.textContent).not.toContain(i18n.t("ClassWorkspacePage.archivedFeatureDesc", { ns: "teaching" }));
+    cleanup();
+  });
+});
+
 describe("WeeklyContent 多檔上傳部分失敗", () => {
   test("前面已上傳成功的檔案留在清單上，之後儲存也會送出它的 id", async () => {
     const serverClass = {
@@ -95,6 +117,14 @@ describe("WeeklyContent 多檔上傳部分失敗", () => {
     expect(replaceWeeks).toHaveBeenCalledTimes(1);
     const [, payload] = replaceWeeks.mock.calls[0];
     expect(payload[0].files).toEqual([{ id: "f1", target_path: null }]);
+    cleanup();
+  });
+
+  /* 資料表 teaching_class_weeks.title 是 String(255)：輸入框先擋，免得整批週次存不進去 */
+  test("每週主題輸入框限制在後端上限 255 字", () => {
+    const { container, cleanup } = mount(<WeeklyContent item={item} onRefresh={() => {}} />);
+    const titleInput = container.querySelector('[data-guide="class-weekly-row"] input:not([type="file"])');
+    expect(titleInput.getAttribute("maxLength")).toBe("255");
     cleanup();
   });
 });
@@ -331,6 +361,75 @@ describe("StudentMachines 全班開關機", () => {
     cleanup();
   });
 
+  test("全班開機：部分結果未知跳警告並立刻重抓狀態，不說成失敗", async () => {
+    const usage = vi.spyOn(TeachingClassesService, "resourceUsage").mockResolvedValue({ items: [] });
+    vi.spyOn(ClassroomService, "listClassBroadcastSources").mockResolvedValue([]);
+    vi.spyOn(ClassroomService, "listSessions").mockResolvedValue([]);
+    const { batch, pending } = mockPendingBatch();
+    const { container, cleanup } = mount(<StudentMachines item={classItem} />);
+    await act(async () => { await flush(); });
+    const initialUsageCalls = usage.mock.calls.length;
+
+    await act(async () => {
+      powerButton(container, "classPowerStartBtn").click();
+      await flush();
+    });
+
+    await act(async () => {
+      pending.resolve({
+        total: 2, succeeded: 1, failed: 1, unknown: 1,
+        results: [
+          { vmid: 101, success: true },
+          { vmid: 102, success: false, unknown: true, message: "請求逾時" },
+        ],
+      });
+      await flush();
+      await flush();
+    });
+
+    const expected = [
+      tt("classPowerDoneMsg", { label: tt("classPowerStartBtn"), count: 1 }),
+      i18n.t("BatchResult.unknownStillProcessing", { ns: "common", count: 1 }),
+    ].join(i18n.t("ListFormat.clauseSeparator", { ns: "common" }));
+    expect(toast.warning).toHaveBeenCalledWith(expected);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+    /* 結果未知要立刻重抓狀態：用量查詢在完成後又被抓了一次 */
+    expect(usage.mock.calls.length).toBeGreaterThan(initialUsageCalls);
+    cleanup();
+  });
+
+  test("全班開機：失敗與未知都有時，警告只算真正失敗的台數", async () => {
+    mockServices();
+    const { batch, pending } = mockPendingBatch();
+    const { container, cleanup } = mount(<StudentMachines item={classItem} />);
+    await act(async () => { await flush(); });
+
+    await act(async () => {
+      powerButton(container, "classPowerStartBtn").click();
+      await flush();
+    });
+
+    await act(async () => {
+      pending.resolve({
+        total: 2, succeeded: 0, failed: 2, unknown: 1,
+        results: [
+          { vmid: 101, success: false, message: "時段已結束" },
+          { vmid: 102, success: false, unknown: true, message: "請求逾時" },
+        ],
+      });
+      await flush();
+    });
+
+    const expected = [
+      tt("classPowerPartialMsg", { label: tt("classPowerStartBtn"), succeeded: 0, failed: 1 }),
+      i18n.t("BatchResult.unknownStillProcessing", { ns: "common", count: 1 }),
+    ].join(i18n.t("ListFormat.clauseSeparator", { ns: "common" }));
+    expect(toast.warning).toHaveBeenCalledWith(expected);
+    expect(toast.success).not.toHaveBeenCalled();
+    cleanup();
+  });
+
   test("全班關機：取消確認就不送出", async () => {
     mockServices();
     confirmMock.mockResolvedValueOnce(false);
@@ -346,6 +445,65 @@ describe("StudentMachines 全班開關機", () => {
     expect(confirmMock).toHaveBeenCalledTimes(1);
     expect(batch).not.toHaveBeenCalled();
     expect(container.textContent).toContain(tt("classPowerHint"));
+    cleanup();
+  });
+});
+
+describe("StudentMachines 直播來源讀取失敗", () => {
+  const classItem = {
+    id: "c1",
+    status: "active",
+    nodes: [{ id: "n1", name: "Web", resource_type: "qemu" }],
+    students: [{ id: "s1", full_name: "Amy", email: "amy@example.com", machines: [{ vmid: 101, status: "running", machine_node_id: "n1" }] }],
+  };
+  const tt = (key) => i18n.t(`ClassWorkspacePage.${key}`, { ns: "teaching" });
+
+  function mockBase() {
+    vi.spyOn(TeachingClassesService, "resourceUsage").mockResolvedValue({ items: [] });
+    vi.spyOn(ClassroomService, "listSessions").mockResolvedValue([]);
+  }
+
+  function retryButton(container) {
+    const label = i18n.t("Error.retry", { ns: "common" });
+    return [...container.querySelectorAll("button")].find((button) => button.textContent.endsWith(label));
+  }
+
+  test("來源讀取失敗時顯示讀取失敗文案與重試鈕，按重試成功後列出來源", async () => {
+    mockBase();
+    vi.spyOn(ClassroomService, "listClassBroadcastSources")
+      .mockRejectedValueOnce(new Error("502"))
+      .mockResolvedValue([{ vmid: 900, name: "Teacher demo" }]);
+    const { container, cleanup } = mount(<StudentMachines item={classItem} />);
+    await act(async () => { await flush(); });
+
+    expect(container.textContent).toContain(tt("broadcastSourcesLoadFailedOption"));
+    expect(container.textContent).not.toContain(tt("noBroadcastVmOption"));
+    const retry = retryButton(container);
+    expect(retry).toBeTruthy();
+    for (const lng of ["zh-TW", "en", "ja"]) {
+      expect(i18n.getResource(lng, "teaching", "ClassWorkspacePage.broadcastSourcesLoadFailedOption"), `${lng} 缺少 broadcastSourcesLoadFailedOption`).toBeTypeOf("string");
+      expect(i18n.getResource(lng, "teaching", "ClassWorkspacePage.broadcastSourcesLoadingOption"), `${lng} 缺少 broadcastSourcesLoadingOption`).toBeTypeOf("string");
+    }
+
+    await act(async () => {
+      retry.click();
+      await flush();
+    });
+    expect(container.textContent).toContain("Teacher demo");
+    expect(container.textContent).not.toContain(tt("broadcastSourcesLoadFailedOption"));
+    expect(container.textContent).not.toContain(tt("noBroadcastVmOption"));
+    cleanup();
+  });
+
+  test("來源查詢成功但清單為空時仍顯示沒有可直播的 VM", async () => {
+    mockBase();
+    vi.spyOn(ClassroomService, "listClassBroadcastSources").mockResolvedValue([]);
+    const { container, cleanup } = mount(<StudentMachines item={classItem} />);
+    await act(async () => { await flush(); });
+
+    expect(container.textContent).toContain(tt("noBroadcastVmOption"));
+    expect(container.textContent).not.toContain(tt("broadcastSourcesLoadFailedOption"));
+    expect(retryButton(container)).toBeUndefined();
     cleanup();
   });
 });

@@ -215,6 +215,12 @@
   color: var(--color-status-neutral);
 }
 
+/* 檢查請求本身失敗、沒拿到任何結果：中性灰，不畫成失敗的紅 */
+.ring_unknown {
+  border-color: var(--color-status-neutral);
+  color: var(--color-status-neutral);
+}
+
 @keyframes ring-spin {
   to {
     transform: rotate(360deg);
@@ -258,6 +264,11 @@
 }
 
 .rowStatus_skipped {
+  color: var(--color-status-neutral);
+  background: color-mix(in srgb, var(--color-status-neutral) 12%, transparent);
+}
+
+.rowStatus_unknown {
   color: var(--color-status-neutral);
   background: color-mix(in srgb, var(--color-status-neutral) 12%, transparent);
 }

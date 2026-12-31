@@ -259,6 +259,45 @@ describe("AdminPage：使用者的 AI API 額度", () => {
     expect(dialog()).toBeTruthy();
     expect(rpmInput().value).toBe("500");
   });
+
+  test("收合時額度欄位無效，送出被擋下時展開該區塊讓使用者看到無效欄位", async () => {
+    mocks.update.mockResolvedValue({ ...STUDENT });
+    await openEdit(STUDENT);
+    await act(async () => sectionToggle().click());
+    await act(async () => typeInto(rpmInput(), "2000"));
+    await act(async () => sectionToggle().click());
+    expect(sectionToggle().getAttribute("aria-expanded")).toBe("false");
+
+    /* 瀏覽器在收合（inert）的欄位無效時取消送出並觸發 invalid；happy-dom 不做原生驗證，人工觸發同一事件 */
+    await act(async () => {
+      rpmInput().dispatchEvent(new Event("invalid", { bubbles: true }));
+    });
+    await flush();
+
+    expect(sectionToggle().getAttribute("aria-expanded")).toBe("true");
+    expect(mocks.update).not.toHaveBeenCalled();
+  });
+
+  test("送出中取消鈕停用，等待回應期間不能關掉視窗", async () => {
+    let resolveUpdate;
+    mocks.update.mockReturnValue(new Promise((resolve) => { resolveUpdate = resolve; }));
+    await openEdit(STUDENT);
+
+    const saveBtn = [...dialog().querySelectorAll("button")].find((b) => b.textContent === "AdminPage.save");
+    const cancelBtn = [...dialog().querySelectorAll("button")].find((b) => b.textContent === "AdminPage.cancel");
+    await act(async () => { saveBtn.click(); });
+    await flush();
+
+    expect(mocks.update).toHaveBeenCalledTimes(1);
+    expect(cancelBtn.disabled).toBe(true);
+    expect(dialog()).toBeTruthy();
+
+    await act(async () => { resolveUpdate({ ...STUDENT }); });
+    /* 關閉有 150ms 離場動畫，等動畫結束才卸載 */
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+    await flush();
+    expect(dialog()).toBeNull();
+  });
 });
 
 describe("buildUserPayload 的 AI API 額度", () => {

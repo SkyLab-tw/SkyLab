@@ -55,8 +55,11 @@
   }
 }
 
-.fieldInvalid.fieldInvalid {
-  @include form-control-invalid;
+/* fieldInvalid 標在 .field 容器上，紅框要往下選到 input，容器本身沒有邊框 */
+.field.fieldInvalid {
+  input {
+    @include form-control-invalid;
+  }
 }
 
 .fieldError {

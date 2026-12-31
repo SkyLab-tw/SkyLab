@@ -44,6 +44,15 @@ export async function ensureMachineRunning(vmid, { onStarting, signal } = {}) {
   if (current.status === "running") return current;
   if (signal?.aborted) return null;
   onStarting?.(current);
-  if (current.status !== "starting") await ResourcesService.start(vmid);
+  if (current.status !== "starting") {
+    try {
+      await ResourcesService.start(vmid);
+    } catch (error) {
+      // 後端等 PVE 開機任務跑完才回應，慢的機器會超過前端逾時：逾時只代表
+      // 回應還沒到、開機可能仍在進行，繼續輪詢狀態即可，不要把這次請求
+      // 逾時直接當成開機失敗。其餘錯誤（例如被拒絕）照樣往外拋。
+      if (error?.timeout !== true) throw error;
+    }
+  }
   return waitForMachineRunning(vmid, { signal });
 }

@@ -4,9 +4,26 @@ import { fetchAllPages } from "./pagedList";
 /** GET /vm-requests/ 的 limit 上限（後端 le=100） */
 const VM_REQUEST_PAGE_SIZE = 100;
 
+/** 自己的申請預設一次抓完；fetchAllPages 預設最多 50 頁，故上限為 50 × 100 筆 */
+const MY_VM_REQUESTS_LIMIT = VM_REQUEST_PAGE_SIZE * 50;
+
 export const VmRequestsService = {
-  list(options) {
-    return apiGet("/api/v1/vm-requests/my", options);
+  /**
+   * 自己的申請（新到舊）。後端單次上限 100 筆，預設抓全部：超過上限時用 skip
+   * 分頁補齊，否則比最新 100 筆舊的申請（例如較早送出的預約）會被之後累積的
+   * 申請單擠出列表，看不到也無法取消。呼叫端可帶較小的 limit／skip 只取部分；
+   * signal 與 timeoutMs 會往下傳給每一頁的請求。
+   */
+  list({ signal, timeoutMs, limit = MY_VM_REQUESTS_LIMIT, skip = 0 } = {}) {
+    return fetchAllPages(
+      (page) => {
+        const query = new URLSearchParams();
+        query.set("limit", String(page.limit));
+        if (page.skip) query.set("skip", String(page.skip));
+        return apiGet(`/api/v1/vm-requests/my?${query.toString()}`, { signal, timeoutMs });
+      },
+      { limit, skip, pageSize: VM_REQUEST_PAGE_SIZE },
+    );
   },
 
   /**

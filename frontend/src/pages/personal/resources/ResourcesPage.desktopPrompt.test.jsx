@@ -44,6 +44,11 @@ vi.mock("./DesktopClientPrompt", () => ({
 let root;
 let host;
 
+/* 整頁的模組第一次載入要先轉譯，整套測試並行時光這一步就可能超過單一測試的 5 秒上限，
+   逾時的那次還會晚一步把畫面畫進下一個測試。先在這裡載入一次（不算在任何測試的時間裡），
+   之後每個情境的重新載入只是重新執行 */
+await import("./ResourcesPage");
+
 /* desktopDownloads 在模組載入時就依平台算好，每個情境重新載入一次頁面模組 */
 async function renderPage(platform, { mobile = false } = {}) {
   mocks.platform = platform;

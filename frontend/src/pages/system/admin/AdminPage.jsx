@@ -8,11 +8,12 @@ import BreakAtSign from "../../../components/BreakAtSign/BreakAtSign";
 import Disclosure from "../../../components/Disclosure/Disclosure";
 import LimitField from "../../../components/LimitField/LimitField";
 import LoadingState from "../../../components/LoadingState/LoadingState";
+import ErrorState from "../../../components/ErrorState/ErrorState";
 import SharedEmptyState from "../../../components/EmptyState/EmptyState";
 import { useAuth } from "../../../contexts/AuthContext";
 import { useToast } from "../../../hooks/useToast";
 import { useTrashedToast } from "../../../hooks/useTrashedToast";
-import { useLoadError, useQueryErrorEffect, useQueryView } from "../../../hooks/useQueryLoadState";
+import { useLoadError, useLoadFailureMessage, useQueryErrorEffect, useQueryView } from "../../../hooks/useQueryLoadState";
 import useDialogPresence from "../../../hooks/useDialogPresence";
 import usePersistedGroupExpansion from "../../../hooks/usePersistedGroupExpansion";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
@@ -127,6 +128,15 @@ function userDisplayName(user) {
   return user.full_name || user.email;
 }
 
+/**
+ * 批量啟用／停用的適用對象：啟用狀態要跟目標不同；啟用只送已核准的帳號，
+ * 待驗證、待審核與已拒絕的帳號後端一律拒絕啟用，送了必定失敗
+ */
+export function batchActiveTargets(users, active) {
+  return users.filter((item) => item.is_active !== active
+    && (!active || (item.registration_status ?? "approved") === "approved"));
+}
+
 function EmptyState({ hasQuery, onClearSearch, onCreate }) {
   const { t } = useTranslation("system");
   return (
@@ -144,18 +154,36 @@ function EmptyState({ hasQuery, onClearSearch, onCreate }) {
  * 使用者表單 → API payload。
  * 編輯自己的帳號時不送 role／is_active：比照不能刪除自己，避免管理員把自己停用或降級而被鎖在外面
  * （後端 PATCH 是部分更新，沒送的欄位維持原值）。
+ * 編輯既有使用者時只送和開啟視窗當下的 user 不同的欄位：沒改過的欄位不送，
+ * 不只避免把別人剛改過的值蓋回去，也避免未改的信箱（例如 LDAP 的 *.local）
+ * 因為後端信箱格式驗證而讓整個儲存失敗。新增時 user 為 null，照舊送全部欄位。
  */
 export function buildUserPayload(form, { isLdap = false, isSelf = false, user = null } = {}) {
-  const payload = {
-    email: form.email.trim(),
-    full_name: form.full_name.trim() || null,
-    totp_required: form.totp_required,
-  };
-  if (!isSelf) {
-    payload.role = form.role;
-    payload.is_active = form.is_active;
+  const payload = {};
+  const email = form.email.trim();
+  const fullName = form.full_name.trim() || null;
+  if (!user) {
+    if (!isSelf) payload.email = email;
+    payload.full_name = fullName;
+    payload.totp_required = form.totp_required;
+    if (!isSelf) {
+      payload.role = form.role;
+      payload.is_active = form.is_active;
+    }
+  } else {
+    /* 編輯自己時不送 Email：信箱是登入帳號與密碼重設收件地址，
+       要走帳號設定的驗證流程（後端也會擋） */
+    if (!isSelf && email !== user.email) payload.email = email;
+    if (fullName !== (user.full_name?.trim() || null)) payload.full_name = fullName;
+    if (form.totp_required !== user.totp_required) payload.totp_required = form.totp_required;
+    if (!isSelf) {
+      if (form.role !== user.role) payload.role = form.role;
+      if (form.is_active !== user.is_active) payload.is_active = form.is_active;
+    }
   }
-  if (!isLdap && form.password.trim()) payload.password = form.password;
+  /* 編輯自己時不送密碼：自助改密碼要走帳號設定輸入目前密碼，
+     管理端點改自己密碼會繞過原密碼檢查（後端也擋） */
+  if (!isLdap && !isSelf && form.password.trim()) payload.password = form.password;
   /* AI API 額度覆寫（只在編輯時）：有改才送；null = 回到預設、0 = 無限制。
      管理員本來就不受限、欄位也不顯示，角色是管理者時不送 */
   if (user && form.role !== "admin") {
@@ -173,7 +201,7 @@ export function buildUserPayload(form, { isLdap = false, isSelf = false, user = 
  * 提示字寫出留空時實際套用的值（每分鐘點數跟著表單裡選的角色，同時進行數是全域預設）。
  * 管理員不受限，角色是管理者時整塊不顯示（由呼叫端決定）。
  */
-function AiQuotaSection({ form, setField }) {
+function AiQuotaSection({ form, setField, expandSignal = 0 }) {
   const { t } = useTranslation("system");
   const { data: quotaDefaults } = useGlobalQuotaQuery();
   /* 出現當下有覆寫就展開：剛打開視窗時看帳號原本的值；角色切去管理者再切回來時看表單裡已填的值 */
@@ -209,10 +237,13 @@ function AiQuotaSection({ form, setField }) {
 
   return (
     <Disclosure
+      /* 收合時欄位仍掛著但 inert，瀏覽器無法聚焦提示無效欄位；父層在 onInvalid 時
+         遞增 expandSignal，這裡換 key 讓 Disclosure 重新掛載並以 defaultOpen 展開 */
+      key={expandSignal}
       icon="speed"
       label={t("AdminPage.aiQuotaSection")}
       meta={aiOverrideSummary(form, t) || t("AdminPage.aiQuotaAllDefault")}
-      defaultOpen={initiallyOpen}
+      defaultOpen={initiallyOpen || expandSignal > 0}
       bodyClassName={styles.formGrid}
       data-guide="admin-user-ai-quota"
     >
@@ -236,6 +267,19 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
   const [resettingTotp, setResettingTotp] = useState(false);
   /* 送出時密碼不合複雜度規則：規則清單把未滿足的項目標紅 */
   const [rulesFlagged, setRulesFlagged] = useState(false);
+  /* AI 額度收合區內有無效欄位時遞增，強制展開並提示該欄位（見 onInvalidCapture） */
+  const [aiQuotaExpandSignal, setAiQuotaExpandSignal] = useState(0);
+  const formRef = useRef(null);
+
+  /* 展開後 inert 已移除，等重新渲染完成再聚焦第一個無效的額度欄位。
+     不呼叫 reportValidity：它會再觸發 invalid 事件，回到 onInvalidCapture 形成迴圈 */
+  useEffect(() => {
+    if (!aiQuotaExpandSignal) return;
+    const invalid = [...(formRef.current?.querySelectorAll(
+      "#admin-user-ai_rpm_override, #admin-user-ai_max_in_progress_override",
+    ) ?? [])].find((el) => typeof el.checkValidity === "function" && !el.checkValidity());
+    invalid?.focus?.();
+  }, [aiQuotaExpandSignal]);
 
   /* 手機遺失救援：解除對方的兩步驟驗證，對方既有登入全部失效、下次登入只需密碼 */
   async function handleResetTotp() {
@@ -273,11 +317,19 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
     onSubmit(payload);
   }
 
-  /* 外框（遮罩、標題列、Esc、焦點、捲動鎖）交給共用 Modal；送出中 Esc／點遮罩／× 都不關 */
+  /* 外框（遮罩、標題列、Esc、焦點、捲動鎖）交給共用 Modal；送出中 Esc／點遮罩／× 都不關。
+     invalid 事件不冒泡、收合區又 inert，用 capture 接住額度欄位的無效提示並展開該區塊 */
   return (
     <Modal
       as="form"
+      ref={formRef}
       onSubmit={submit}
+      onInvalidCapture={(event) => {
+        if (event.target?.closest?.('[data-guide="admin-user-ai-quota"]')
+          || event.target?.id?.startsWith("admin-user-ai_")) {
+          setAiQuotaExpandSignal((value) => value + 1);
+        }
+      }}
       closing={closing}
       onClose={onClose}
       busy={loading}
@@ -287,7 +339,7 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
       title={isEdit ? t("AdminPage.modalEditTitle") : t("AdminPage.modalCreateTitle")}
       actions={
         <>
-          <button type="button" className={styles.btnSecondary} onClick={onClose}>
+          <button type="button" className={styles.btnSecondary} onClick={onClose} disabled={loading}>
             {t("AdminPage.cancel")}
           </button>
           <button type="submit" className={styles.btnPrimary} disabled={loading}>
@@ -305,6 +357,8 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
             onChange={(e) => setField("email", e.target.value)}
             required
             maxLength={255}
+            disabled={isEdit && isSelf}
+            title={isEdit && isSelf ? t("AdminPage.selfEditLockedHint") : undefined}
           />
         </label>
 
@@ -325,7 +379,7 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
             onChange={(e) => setField("password", e.target.value)}
             maxLength={128}
             required={!isEdit}
-            disabled={isLdap}
+            disabled={isLdap || (isEdit && isSelf)}
             placeholder={
               isLdap
                 ? t("AdminPage.ldapManagedPlaceholder")
@@ -394,7 +448,7 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
               {user?.totp_enabled ? t("AdminPage.totpStatusOn") : t("AdminPage.totpStatusOff")}
             </span>
           </div>
-          {user?.totp_enabled && (
+          {user?.totp_enabled && !isSelf && (
             <button
               type="button"
               className={styles.btnSecondary}
@@ -408,12 +462,14 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
         </div>
       )}
 
-      {isEdit && form.role !== "admin" && <AiQuotaSection form={form} setField={setField} />}
+      {isEdit && form.role !== "admin" && (
+        <AiQuotaSection form={form} setField={setField} expandSignal={aiQuotaExpandSignal} />
+      )}
     </Modal>
   );
 }
 
-function UserRow({ user, currentUserId, selected = false, selecting = false, onToggleSelect, onRowClick, onEdit, onDelete }) {
+function UserRow({ user, currentUserId, selected = false, selecting = false, onToggleSelect, onRowClick, onEdit, onDelete, onRestoreRejected }) {
   const { t } = useTranslation("system");
   const shownRole = roleKey(user.role);
   const role = { label: t(ROLE_LABEL_KEYS[shownRole]), icon: ROLE_ICONS[shownRole] };
@@ -475,6 +531,11 @@ function UserRow({ user, currentUserId, selected = false, selecting = false, onT
         <span className={styles.createdAt}>{t("AdminPage.createdOn", { date: formatDate(user.created_at) })}</span>
       </div>
       <div className={styles.rowActions}>
+        {user.registration_status === "rejected" && onRestoreRejected && (
+          <button type="button" className={styles.actionBtn} title={t("AdminPage.restoreRejectedTitle")} onClick={() => onRestoreRejected(user)}>
+            <MIcon name="check" size={16} />
+          </button>
+        )}
         <button type="button" className={styles.actionBtn} title={t("AdminPage.editTitle")} onClick={() => onEdit(user)} data-guide="admin-user-edit">
           <MIcon name="edit" size={16} />
         </button>
@@ -494,7 +555,7 @@ function UserRow({ user, currentUserId, selected = false, selecting = false, onT
 
 export default function AdminPage() {
   const { t } = useTranslation("system");
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, updateUser } = useAuth();
   const toast = useToast();
   const trashedToast = useTrashedToast();
   const confirm = useConfirm();
@@ -537,19 +598,24 @@ export default function AdminPage() {
   /* 待審核註冊平常不必看：預設收起，標題上的人數就夠提醒。開合記在本機，
      使用者展開過之後，重整或下次回來維持上次的選擇 */
   const [pendingOpen, togglePendingOpen] = usePersistedGroupExpansion("admin", "pending-registrations", { defaultExpanded: false });
-  /* 載入失敗只在手上沒資料時提示（背景刷新失敗維持靜默、沿用舊資料）。首載失敗看 useQueryView／useLoadError：
-     沒資料時 v5 每次重抓都把 status 改回 pending、清掉 error，直接看 isError 會在每次背景重試時閃回整頁載入中、
-     重跳同一則 toast；useLoadError 的錯誤在重試期間不清掉，依訊息字串觸發，同一串失敗只提示一次 */
+  /* 首載失敗看 useQueryView／useLoadError：沒資料時 v5 每次重抓都把 status 改回 pending、清掉 error，
+     直接看 isError 會在每次背景重試時閃回整頁載入中、重跳同一則 toast；依訊息字串觸發，同一串失敗只提示一次。
+     已有資料時背景刷新失敗也用同一支訊息提示一次（沿用舊資料，但要讓人知道清單可能不完整） */
   const usersView = useQueryView(usersQuery);
   const loading = usersView.loading;
-  const usersLoadErrorMessage = usersView.error
-    ? usersView.error?.message ?? t("Error.generic", { ns: "common" })
-    : null;
+  /* 已有舊資料時背景刷新失敗也要提示：清單可能是截斷或過期的，
+     搜尋查無此人時管理員至少知道清單不完整（首載失敗仍走錯誤畫面） */
+  const usersLoadErrorMessage = useLoadFailureMessage(
+    usersQuery, t("Error.generic", { ns: "common" }),
+  );
   useEffect(() => {
     if (usersLoadErrorMessage) toast.error(usersLoadErrorMessage);
   }, [usersLoadErrorMessage, toast]);
   const policyLoadError = useLoadError(policyQuery).error;
-  const pendingLoadError = useLoadError(pendingQuery).error;
+  /* 待審核清單的載入／錯誤狀態：沒資料時標題不寫人數、展開顯示錯誤與重試，
+     不要跟「真的沒有待審核帳號」混在一起 */
+  const pendingView = useQueryView(pendingQuery);
+  const pendingLoadError = pendingView.error;
   const registrationLoadError = policyLoadError ?? pendingLoadError;
   const registrationLoadErrorMessage = registrationLoadError
     ? registrationLoadError?.message ?? t("AdminPage.registrationLoadFailed")
@@ -575,7 +641,8 @@ export default function AdminPage() {
   const membersQuery = useUserGroupMembersQuery(activeGroupId);
   useQueryErrorEffect(membersQuery, (err) => {
     toast.error(err?.message ?? t("UserGroups.loadFailed"));
-    setGroupFilter("");
+    /* 背景重抓失敗時手上還有舊成員清單：只提示、保留篩選；只有首次載入就失敗時才回到全部 */
+    if (membersQuery.data === undefined) setGroupFilter("");
   });
   const [showGroupManager, setShowGroupManager] = useState(false);
   const groupManagerPresence = useDialogPresence(showGroupManager);
@@ -614,6 +681,19 @@ export default function AdminPage() {
     }
   }
 
+  /* 拒絕後帳號無法登入、同一個 Email 也不能再註冊，之後只能由管理員
+     在使用者清單重新核准：按鈕緊鄰核准，誤按代價高，先用危險確認框講清楚 */
+  async function handleRejectRegistration(user) {
+    const ok = await confirm({
+      title: t("AdminPage.rejectRegistrationTitle", { name: userDisplayName(user) }),
+      message: t("AdminPage.rejectRegistrationConfirm", { name: userDisplayName(user) }),
+      confirmText: t("AdminPage.rejectRegistration"),
+      danger: true,
+    });
+    if (!ok) return;
+    await reviewRegistration(user, false);
+  }
+
   const memberData = membersQuery.data;
   const visibleUsers = useMemo(() => {
     const keyword = query.trim().toLowerCase();
@@ -650,8 +730,8 @@ export default function AdminPage() {
   const selectedUsers = pagedUsers.filter((item) => selection.isSelected(item.id));
   const [batchProgress, setBatchProgress] = useState(null); // { label, done, total }
 
-  /* 停用只送啟用中的、啟用只送停用中的；不適用的略過 */
-  const batchTargets = (active) => selectedUsers.filter((item) => item.is_active !== active);
+  /* 停用只送啟用中的、啟用只送停用中的已核准帳號；不適用的略過 */
+  const batchTargets = (active) => batchActiveTargets(selectedUsers, active);
 
   function batchHint(active) {
     const n = batchTargets(active).length;
@@ -685,7 +765,9 @@ export default function AdminPage() {
     if (res.failed === 0) {
       toast.success(t("AdminPage.batchDoneToast", { count: res.succeeded, label }));
     } else {
-      toast.error(t("AdminPage.batchFailedKeptToast", { label, succeeded: res.succeeded, failed: res.failed }));
+      const firstError = res.results.find((r) => !r.ok)?.error;
+      toast.error(t("AdminPage.batchFailedKeptToast", { label, succeeded: res.succeeded, failed: res.failed })
+        + (firstError?.message ? `\n${firstError.message}` : ""));
     }
     /* 成功的取消勾選，失敗的留著可以直接再試 */
     selection.replace(res.results.filter((r) => !r.ok).map((r) => r.item.id));
@@ -749,18 +831,28 @@ export default function AdminPage() {
   }
 
   async function handleSubmit(payload) {
+    const submitted = modal;
     setSaving(true);
     try {
-      if (modal?.mode === "edit") {
-        const updated = await UsersService.update(modal.user.id, payload);
+      if (submitted?.mode === "edit") {
+        const updated = await UsersService.update(submitted.user.id, payload);
         await userCache.update(updated);
+        /* 編輯自己時同步登入狀態：PATCH 回應不含 totp_setup_required（只有 /users/me 會算），
+           不補上的話勾了強制兩步驟驗證後其他頁面會一路 403，直到自己重新整理才出現綁定畫面 */
+        if (currentUser?.id && submitted.user.id === currentUser.id) {
+          updateUser({
+            ...updated,
+            totp_setup_required: Boolean(updated.totp_required) && !updated.totp_enabled,
+          });
+        }
         toast.success(t("AdminPage.toastUpdated"));
       } else {
         const created = await UsersService.create(payload);
         await userCache.prepend(created);
         toast.success(t("AdminPage.toastCreated"));
       }
-      setModal(null);
+      /* 只關送出當下的那個視窗；回應期間若已換開別的視窗，不可把它連帶關掉 */
+      setModal((prev) => (prev?.seq === submitted?.seq ? null : prev));
     } catch (err) {
       toast.error(err?.message ?? t("AdminPage.toastSaveFailed"));
     } finally {
@@ -829,7 +921,7 @@ export default function AdminPage() {
           <h2>
             <button type="button" className={styles.panelToggle} aria-expanded={pendingOpen}
               aria-controls="admin-pending-list" onClick={togglePendingOpen}>
-              {t("AdminPage.pendingRegistrationsTitle")} ({pendingRegistrations.length})
+              {t("AdminPage.pendingRegistrationsTitle")}{pendingQuery.data !== undefined ? ` (${pendingRegistrations.length})` : ""}
               <MIcon name="expand_more" size={20} className={styles.panelChevron} />
             </button>
           </h2>
@@ -841,14 +933,18 @@ export default function AdminPage() {
         </div>
         {/* 收合走共用 Collapse：高度與透明度一起過渡；gap 對應 .registrationPanel 的 16px，收起時不多留一段空白 */}
         <Collapse id="admin-pending-list" open={pendingOpen} gap={16} innerClassName={styles.pendingList}>
-          {pendingRegistrations.length === 0 ? (
+          {pendingLoadError ? (
+            <ErrorState onRetry={() => pendingView.retry()} />
+          ) : pendingQuery.data === undefined ? (
+            <LoadingState />
+          ) : pendingRegistrations.length === 0 ? (
             <p className={styles.registrationEmpty}>{t("AdminPage.noPendingRegistrations")}</p>
           ) : pendingRegistrations.map((item) => (
             <div className={styles.pendingRow} key={item.id}>
               <span><strong>{userDisplayName(item)}</strong><small>{item.email}</small></span>
               <div>
                 <button type="button" className={styles.btnSecondary}
-                  disabled={Boolean(reviewingId)} onClick={() => reviewRegistration(item, false)}>
+                  disabled={Boolean(reviewingId)} onClick={() => handleRejectRegistration(item)}>
                   {t("AdminPage.rejectRegistration")}
                 </button>
                 <button type="button" className={styles.btnPrimary}
@@ -864,19 +960,19 @@ export default function AdminPage() {
       <div className={styles.summaryGrid} data-guide="admin-summary">
         <div className={styles.summaryItem}>
           <span>{t("AdminPage.statTotal")}</span>
-          <strong>{users.length}</strong>
+          <strong>{usersQuery.data !== undefined ? users.length : "-"}</strong>
         </div>
         <div className={styles.summaryItem}>
           <span>{t("AdminPage.statActive")}</span>
-          <strong>{stats.active}</strong>
+          <strong>{usersQuery.data !== undefined ? stats.active : "-"}</strong>
         </div>
         <div className={styles.summaryItem}>
           <span>{t("AdminPage.statTeachers")}</span>
-          <strong>{stats.teachers}</strong>
+          <strong>{usersQuery.data !== undefined ? stats.teachers : "-"}</strong>
         </div>
         <div className={styles.summaryItem}>
           <span>{t("AdminPage.statAdmins")}</span>
-          <strong>{stats.admins}</strong>
+          <strong>{usersQuery.data !== undefined ? stats.admins : "-"}</strong>
         </div>
       </div>
 
@@ -959,6 +1055,8 @@ export default function AdminPage() {
       <div className={styles.content}>
         {loading ? (
           <LoadingState fullPage text={t("AdminPage.loading")} />
+        ) : usersView.error ? (
+          <ErrorState onRetry={() => usersView.retry()} />
         ) : visibleUsers.length === 0 ? (
           <EmptyState hasQuery={Boolean(query.trim() || activeGroupId)} onClearSearch={() => { setQuery(""); setGroupFilter(""); }} onCreate={() => openModal({ mode: "create" })} />
         ) : (
@@ -975,6 +1073,7 @@ export default function AdminPage() {
                   onRowClick={selection.rowClick}
                   onEdit={(target) => openModal({ mode: "edit", user: target })}
                   onDelete={handleDelete}
+                  onRestoreRejected={(target) => reviewRegistration(target, true)}
                 />
               ))}
             </div>

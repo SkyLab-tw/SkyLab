@@ -20,8 +20,8 @@ const NATURAL_WIDTH = 650;
 let host;
 let root;
 let available;
-let resizeCallback;
-let observed;
+let resizeObservers;
+let buttonOverflows;
 const originalResizeObserver = globalThis.ResizeObserver;
 
 const isExpandedGroup = (el) => el.getAttribute?.("role") === "group" && !/segmentCollapsed/.test(el.className);
@@ -29,19 +29,28 @@ const isExpandedGroup = (el) => el.getAttribute?.("role") === "group" && !/segme
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   available = 600;
-  observed = [];
+  buttonOverflows = false;
+  resizeObservers = [];
   globalThis.ResizeObserver = class {
-    constructor(callback) { resizeCallback = callback; }
-    observe(target) { observed.push(target); }
-    disconnect() {}
+    constructor(callback) { this.callback = callback; this.targets = []; resizeObservers.push(this); }
+    observe(target) { this.targets.push(target); }
+    disconnect() { this.targets = []; }
   };
   Object.defineProperty(HTMLElement.prototype, "scrollWidth", {
     configurable: true,
-    get() { return isExpandedGroup(this) ? NATURAL_WIDTH : 0; },
+    get() {
+      if (isExpandedGroup(this)) return NATURAL_WIDTH;
+      if (this.hasAttribute?.("aria-pressed")) return buttonOverflows ? 200 : 0;
+      return 0;
+    },
   });
   Object.defineProperty(HTMLElement.prototype, "clientWidth", {
     configurable: true,
-    get() { return this.getAttribute?.("role") === "group" ? available : 0; },
+    get() {
+      if (this.getAttribute?.("role") === "group") return available;
+      if (this.hasAttribute?.("aria-pressed")) return buttonOverflows ? 100 : 0;
+      return 0;
+    },
   });
   host = document.createElement("div");
   document.body.append(host);
@@ -56,15 +65,19 @@ afterEach(() => {
   globalThis.ResizeObserver = originalResizeObserver;
 });
 
-/** 觸發一次尺寸通知：觀察中的每個元素回報同一個寬高 */
+/** 觸發一次尺寸通知：每個觀察者只收到自己觀察的元素，全部回報同一個寬高 */
 const resize = (width, height = 40) => act(() => {
-  resizeCallback(observed.map((target) => ({ target, contentRect: { width, height } })));
+  for (const observer of [...resizeObservers]) {
+    if (observer.targets.length) {
+      observer.callback(observer.targets.map((target) => ({ target, contentRect: { width, height } })));
+    }
+  }
 });
 const trigger = () => host.querySelector('[aria-haspopup="listbox"]');
 const segments = () => [...host.querySelectorAll("[aria-pressed]")];
 
-function render(onChange = () => {}, value = "all") {
-  act(() => root.render(<SegmentedControl options={OPTIONS} value={value} onChange={onChange} ariaLabel="類型" />));
+function render(onChange = () => {}, value = "all", { fullWidth = false } = {}) {
+  act(() => root.render(<SegmentedControl options={OPTIONS} value={value} onChange={onChange} ariaLabel="類型" fullWidth={fullWidth} />));
 }
 
 describe("SegmentedControl 放不下時收成下拉", () => {
@@ -117,5 +130,45 @@ describe("SegmentedControl 放不下時收成下拉", () => {
     resize(620, 900);
     expect(document.querySelector('[role="listbox"]')).not.toBeNull();
     expect(trigger().getAttribute("aria-expanded")).toBe("true");
+  });
+
+  test("清單關著時只有高度變化不會重量、不會重建觸發鈕", () => {
+    render();
+    resize(620, 40);
+    const before = trigger();
+    expect(before).not.toBeNull();
+
+    resize(620, 900);
+    expect(trigger()).toBe(before);
+    expect(segments()).toHaveLength(0);
+  });
+
+  test("觸發鈕握著焦點時展開又收回被重建，焦點回到新按鈕", () => {
+    render();
+    resize(620, 40);
+    act(() => trigger().focus());
+    expect(document.activeElement).toBe(trigger());
+    const before = trigger();
+
+    resize(640);
+    expect(trigger()).not.toBe(before);
+    expect(document.activeElement).toBe(trigger());
+  });
+
+  test("fullWidth 時某段內容比按鈕還寬、整組沒溢出也會收成下拉", () => {
+    available = 800;
+    buttonOverflows = true;
+    render(() => {}, "all", { fullWidth: true });
+
+    expect(trigger()).not.toBeNull();
+    expect(segments()).toHaveLength(0);
+  });
+
+  test("fullWidth 時各段放得下就維持分段", () => {
+    available = 800;
+    render(() => {}, "all", { fullWidth: true });
+
+    expect(trigger()).toBeNull();
+    expect(segments()).toHaveLength(4);
   });
 });

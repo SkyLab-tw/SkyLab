@@ -52,14 +52,70 @@ beforeEach(() => {
 });
 
 describe("SpecChangeRequestsService", () => {
-  test("listMy 打 /my 並帶 limit", async () => {
+  test("listMy 總數在一頁內時只打一次，limit 用後端上限 200", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonRes(200, { data: [{ id: "s0" }, { id: "s1" }], count: 2 }),
+    );
+
+    const res = await SpecChangeRequestsService.listMy();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain("/api/v1/spec-change-requests/my");
+    const params = new URL(url, "http://x").searchParams;
+    expect(params.get("limit")).toBe("200");
+    expect(params.get("skip")).toBeNull();
+    expect(init.method ?? "GET").toBe("GET");
+    expect(res.data.map((row) => row.id)).toEqual(["s0", "s1"]);
+    expect(res.count).toBe(2);
+  });
+
+  test("listMy 預設抓全部：超過一頁時用 skip 分頁補齊，較舊的申請不會漏掉", async () => {
+    const rows = (from, n) => Array.from({ length: n }, (_, i) => ({ id: `s${from + i}` }));
+    fetchMock
+      .mockResolvedValueOnce(jsonRes(200, { data: rows(0, 200), count: 230 }))
+      .mockResolvedValueOnce(jsonRes(200, { data: rows(200, 30), count: 230 }));
+
+    const res = await SpecChangeRequestsService.listMy();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstParams = new URL(fetchMock.mock.calls[0][0], "http://x").searchParams;
+    expect(fetchMock.mock.calls[0][0]).toContain("/api/v1/spec-change-requests/my");
+    expect(firstParams.get("limit")).toBe("200");
+    expect(firstParams.get("skip")).toBeNull();
+    const secondParams = new URL(fetchMock.mock.calls[1][0], "http://x").searchParams;
+    expect(secondParams.get("limit")).toBe("200");
+    expect(secondParams.get("skip")).toBe("200");
+    expect(res.data).toHaveLength(230);
+    expect(res.data[229].id).toBe("s229");
+    expect(res.count).toBe(230);
+  });
+
+  test("listMy 的取消會傳到每一頁的請求", async () => {
+    const rows = (from, n) => Array.from({ length: n }, (_, i) => ({ id: `s${from + i}` }));
+    const controller = new AbortController();
+    controller.abort();
+    /* fetchWithTimeout 會把上游 signal 橋接到自己的 controller：呼叫當下若已取消，送進 fetch 的 signal 就已是 aborted */
+    fetchMock
+      .mockImplementationOnce(async () => jsonRes(200, { data: rows(0, 200), count: 230 }))
+      .mockImplementationOnce(async () => jsonRes(200, { data: rows(200, 30), count: 230 }));
+
+    await SpecChangeRequestsService.listMy({ signal: controller.signal });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(fetchMock.mock.calls[1][1].signal.aborted).toBe(true);
+  });
+
+  test("listMy 呼叫端帶較小 limit 時只打一次且照送", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes(200, { data: [], count: 0 }));
 
-    await SpecChangeRequestsService.listMy();
+    await SpecChangeRequestsService.listMy({ limit: 5 });
 
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toContain("/api/v1/spec-change-requests/my?limit=100");
-    expect(init.method ?? "GET").toBe("GET");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const params = new URL(fetchMock.mock.calls[0][0], "http://x").searchParams;
+    expect(params.get("limit")).toBe("5");
+    expect(params.get("skip")).toBeNull();
   });
 
   test("apply 以 POST 打 /{id}/apply（202 背景任務）", async () => {
@@ -86,6 +142,47 @@ describe("SpecChangeRequestsService", () => {
     expect(url).toContain("/api/v1/spec-change-requests/abc/review");
     expect(init.method).toBe("POST");
     expect(JSON.parse(init.body)).toEqual({ status: "approved", review_comment: null, timezone: "Asia/Taipei" });
+  });
+
+  test("create 延期申請沒帶時區時補上瀏覽器的時區", async () => {
+    fetchMock.mockResolvedValueOnce(jsonRes(201, { id: "s1" }));
+
+    await SpecChangeRequestsService.create({
+      vmid: 105, change_type: "expiry",
+      requested_expiry_date: "2099-01-02", reason: "課程還在進行中，需要延長",
+    });
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain("/api/v1/spec-change-requests/");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body)).toEqual({
+      vmid: 105, change_type: "expiry",
+      requested_expiry_date: "2099-01-02", reason: "課程還在進行中，需要延長",
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    });
+  });
+
+  test("create 延期申請已帶時區時照送，不覆蓋呼叫端的值", async () => {
+    fetchMock.mockResolvedValueOnce(jsonRes(201, { id: "s1" }));
+
+    await SpecChangeRequestsService.create({
+      vmid: 105, change_type: "expiry", requested_no_expiry: true,
+      reason: "研究室長期服務，不再設到期日", timezone: "Asia/Tokyo",
+    });
+
+    const [, init] = fetchMock.mock.calls[0];
+    expect(JSON.parse(init.body).timezone).toBe("Asia/Tokyo");
+  });
+
+  test("create 非延期申請不補時區", async () => {
+    fetchMock.mockResolvedValueOnce(jsonRes(201, { id: "s1" }));
+
+    await SpecChangeRequestsService.create({
+      vmid: 105, change_type: "combined", reason: "需要更多資源來跑實驗", requested_cpu: 4,
+    });
+
+    const [, init] = fetchMock.mock.calls[0];
+    expect(JSON.parse(init.body)).not.toHaveProperty("timezone");
   });
 
   test("cancel 以 POST 打 /{id}/cancel", async () => {

@@ -54,11 +54,16 @@ it("does not track a peak unless asked", async () => {
 it("shows the live dot only for live readings and restarts it for each new sample", async () => {
   /* 沒有峰值刻痕時，圖示以外唯一 aria-hidden 的 span 就是綠點 */
   const dot = () => host.querySelector('span[aria-hidden="true"]:not(.material-icons-outlined)');
+  const firstSample = { cpu: 0.2 };
   await render({ pct: 20, live: false });
   expect(dot()).toBeNull();
-  await render({ pct: 20, live: true, sample: { cpu: 0.2 } });
+  await render({ pct: 20, live: true, sample: firstSample });
   const first = dot();
-  await render({ pct: 21, live: true, sample: { cpu: 0.21 } });
+  /* 同一個 sample 物件：即使 pct 不變，綠點也不該重新掛上 */
+  await render({ pct: 20, live: true, sample: firstSample });
+  expect(dot()).toBe(first);
+  /* pct 相同、只要拿到新的 sample 物件就閃一下 */
+  await render({ pct: 20, live: true, sample: { cpu: 0.2 } });
   expect(dot()).not.toBeNull();
   expect(dot()).not.toBe(first); // remounted, so the blink plays again
 });
@@ -66,6 +71,8 @@ it("shows the live dot only for live readings and restarts it for each new sampl
 it("turns the card to its warning look at 90%", async () => {
   await render({ pct: 89 });
   expect(host.firstElementChild.className).not.toContain(styles.danger);
+  await render({ pct: 90 });
+  expect(host.firstElementChild.className).toContain(styles.danger);
   await render({ pct: 92 });
   expect(host.firstElementChild.className).toContain(styles.danger);
 });

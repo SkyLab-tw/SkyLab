@@ -83,6 +83,42 @@ describe("weekPayload publishing", () => {
 
     expect(rows[0].status).toBe("completed");
   });
+
+  it("取消勾選時已發布的週次退回草稿，學生看不到", () => {
+    const rows = weekPayload(
+      [{ id: "w1", title: "Linux 權限", status: "published" }],
+      { publish: false },
+    );
+
+    expect(rows[0].status).toBe("draft");
+  });
+
+  it("取消勾選時已完成的週次不退回草稿", () => {
+    const rows = weekPayload(
+      [{ id: "w1", title: "Linux 權限", status: "completed" }],
+      { publish: false },
+    );
+
+    expect(rows[0].status).toBe("completed");
+  });
+
+  it("取消勾選時已發布但主題已清空的週次也退回草稿", () => {
+    const rows = weekPayload(
+      [{ id: "w1", title: "   ", status: "published" }],
+      { publish: false },
+    );
+
+    expect(rows[0].status).toBe("draft");
+  });
+
+  it("勾選時已發布的週次維持 published", () => {
+    const rows = weekPayload(
+      [{ id: "w1", title: "Linux 權限", status: "published" }],
+      { publish: true },
+    );
+
+    expect(rows[0].status).toBe("published");
+  });
 });
 
 describe("templateBuilderPath", () => {

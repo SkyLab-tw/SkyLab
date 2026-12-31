@@ -4,6 +4,7 @@ import {
   apiGet,
   apiGetBlob,
   apiPost,
+  apiPostForm,
   apiPostMultipart,
   refreshTokens,
 } from "./api";
@@ -137,6 +138,53 @@ describe("refreshTokens", () => {
       });
       expect(AuthStorage.getAccessToken()).toBe("old-a");
       expect(AuthStorage.getRefreshToken()).toBe("old-r");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("標頭回來後 refresh 的 body 卡住也會逾時，且保留 token", async () => {
+    vi.useFakeTimers();
+    try {
+      AuthStorage.setTokens({ access_token: "old-a", refresh_token: "old-r" });
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => new Promise(() => {}),
+      });
+
+      const pending = refreshTokens();
+      await vi.advanceTimersByTimeAsync(15_000);
+
+      await expect(pending).resolves.toMatchObject({
+        kind: "unavailable",
+        status: 408,
+      });
+      expect(AuthStorage.getAccessToken()).toBe("old-a");
+      expect(AuthStorage.getRefreshToken()).toBe("old-r");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("標頭回來後 refresh 錯誤訊息的 body 卡住也會逾時", async () => {
+    vi.useFakeTimers();
+    try {
+      AuthStorage.setTokens({ access_token: "old-a", refresh_token: "old-r" });
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        json: () => new Promise(() => {}),
+      });
+
+      const pending = refreshTokens();
+      await vi.advanceTimersByTimeAsync(15_000);
+
+      await expect(pending).resolves.toMatchObject({
+        kind: "unavailable",
+        status: 408,
+      });
+      expect(AuthStorage.getAccessToken()).toBe("old-a");
     } finally {
       vi.useRealTimers();
     }
@@ -489,6 +537,30 @@ describe("request cancellation and timeout", () => {
     ).rejects.toMatchObject({ status: 408, timeout: true });
   });
 
+  test("標頭回來後 JSON body 卡住也會逾時", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () => new Promise(() => {}),
+    });
+
+    await expect(
+      apiGet("/api/v1/slow-body", { timeoutMs: 5 }),
+    ).rejects.toMatchObject({ status: 408, timeout: true });
+  });
+
+  test("標頭回來後 Blob body 卡住也會逾時", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      blob: () => new Promise(() => {}),
+    });
+
+    await expect(
+      apiGetBlob("/api/v1/report", { timeoutMs: 5 }),
+    ).rejects.toMatchObject({ status: 408, timeout: true });
+  });
+
   test("apiPost 支援 per-request timeout", async () => {
     fetchMock.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
       init.signal.addEventListener(
@@ -514,6 +586,30 @@ describe("request cancellation and timeout", () => {
 
     await expect(
       apiPostMultipart("/api/v1/slow", new FormData(), { timeoutMs: 5 }),
+    ).rejects.toMatchObject({ status: 408, timeout: true });
+  });
+
+  test("標頭回來後 apiPostForm 的 body 卡住也會逾時", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () => new Promise(() => {}),
+    });
+
+    await expect(
+      apiPostForm("/api/v1/login/access-token", { username: "u", password: "p" }, { timeoutMs: 5 }),
+    ).rejects.toMatchObject({ status: 408, timeout: true });
+  });
+
+  test("標頭回來後 apiPostForm 錯誤訊息的 body 卡住也會逾時", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      json: () => new Promise(() => {}),
+    });
+
+    await expect(
+      apiPostForm("/api/v1/login/access-token", { username: "u", password: "p" }, { timeoutMs: 5 }),
     ).rejects.toMatchObject({ status: 408, timeout: true });
   });
 });

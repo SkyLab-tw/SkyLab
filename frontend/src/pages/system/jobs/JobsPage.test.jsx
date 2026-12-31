@@ -221,6 +221,73 @@ describe("窄版收欄", () => {
   });
 });
 
+test("駁回的任務顯示 JobsPage.statusRejected，不顯示英文 rejected", async () => {
+  mocks.list.mockResolvedValue({
+    items: [{ ...job("vm_request:7", "vm_request"), status: "rejected", progress: null }],
+  });
+  await act(async () => root.render(withQueryClient(<JobsPage />)));
+  await flush();
+
+  expect(host.textContent).toContain("JobsPage.statusRejected");
+  /* 徽章要套用 badge_rejected（樣式是危險色，照申請審核頁的駁回樣式），
+     不能落到 badge_unknown 的灰色 */
+  const badge = [...host.querySelectorAll("span")].find(
+    (span) => span.textContent === "JobsPage.statusRejected",
+  );
+  expect(badge?.className).toContain("badge_rejected");
+  /* 狀態篩選也要有駁回這一格，否則只能從全部清單裡找 */
+  const rejectedOption = host.querySelector(
+    '[data-group="JobsPage.filterStatus"] [data-value="rejected"]',
+  );
+  expect(rejectedOption).not.toBeNull();
+  expect(rejectedOption.textContent).toBe("JobsPage.statusRejected");
+});
+
+test("total 大於已載入筆數時顯示截斷提示", async () => {
+  mocks.list.mockResolvedValue({ items: [job("a", "vm_request")], total: 500 });
+  await act(async () => root.render(withQueryClient(<JobsPage />)));
+  await flush();
+  expect(host.textContent).toContain("JobsPage.truncatedNotice");
+  expect(host.textContent).toContain("job-a");
+});
+
+test("total 等於已載入筆數時不顯示截斷提示", async () => {
+  mocks.list.mockResolvedValue({ items: [job("a", "vm_request")], total: 1 });
+  await act(async () => root.render(withQueryClient(<JobsPage />)));
+  await flush();
+  expect(host.textContent).not.toContain("JobsPage.truncatedNotice");
+});
+
+test("進度為 null（無法估算）時顯示 —，不顯示 0%", async () => {
+  const running = { ...job("running", "spec_change"), status: "running", progress: null };
+  const failed = { ...job("failed", "deletion"), status: "failed", progress: null };
+  mocks.list.mockResolvedValue({ items: [running, failed] });
+  setTableWidth(1400);
+  await act(async () => root.render(withQueryClient(<JobsPage />)));
+  await flush();
+
+  const rows = [...host.querySelectorAll("tbody tr")];
+  expect(rows).toHaveLength(2);
+  /* 完整寬度下進度是第四欄 */
+  expect(rows[0].children[3].textContent.trim()).toBe("—");
+  expect(rows[1].children[3].textContent.trim()).toBe("—");
+  expect(host.textContent).not.toContain("0%");
+});
+
+test("任務名稱是可聚焦的按鈕，鍵盤操作能開詳情", async () => {
+  mocks.list.mockResolvedValue({ items: [job("vm_request:9", "vm_request")] });
+  await act(async () => root.render(withQueryClient(<JobsPage />)));
+  await flush();
+
+  const button = host.querySelector('tbody tr button[type="button"]');
+  expect(button).not.toBeNull();
+  expect(button.textContent).toBe("job-vm_request:9");
+  expect(button.tabIndex).toBe(0);
+
+  await act(async () => { button.click(); });
+  expect(host.querySelector("[data-testid='job-detail']").textContent).toBe("vm_request:9");
+});
+
 test("背景刷新失敗沿用現有清單、不跳 toast", async () => {
   mocks.list
     .mockResolvedValueOnce({ items: [job("all", "vm_request")] })

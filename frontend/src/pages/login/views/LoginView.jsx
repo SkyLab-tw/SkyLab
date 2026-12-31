@@ -28,23 +28,6 @@ const MODES = {
   },
 };
 
-function formatGoogleLoginError(err, t) {
-  const message = err?.message ?? "";
-  if (message === "Google account is not registered") {
-    return t("LoginPage.googleErrorNotRegistered");
-  }
-  if (message === "Inactive user") {
-    return t("LoginPage.googleErrorInactiveUser");
-  }
-  if (message === "Invalid Google token audience") {
-    return t("LoginPage.googleErrorAudienceMismatch");
-  }
-  if (message === "Invalid Google token") {
-    return t("LoginPage.googleErrorInvalidToken");
-  }
-  return message || t("LoginPage.googleErrorGeneric");
-}
-
 /**
  * 登入表單：Email 密碼／校園帳號（後端有開才出現切換）＋Google 登入。
  *
@@ -103,9 +86,11 @@ export default function LoginView({
   const handleGoogleCredential = useCallback(
     async (credential) => {
       setViaGoogle(true);
+      // 後端已依 Accept-Language 回翻譯好的訊息（停用與待審核分得開），
+      // 直接顯示；沒有訊息時才用通用文案
       const { ok, result } = await run(
         () => googleLogin(credential),
-        (err) => formatGoogleLoginError(err, t),
+        t("LoginPage.googleErrorGeneric"),
       );
       if (ok && result?.totpRequired) onTotp(result);
     },

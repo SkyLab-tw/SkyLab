@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import AiFloatingChat from "./AiFloatingChat";
 import { LayoutContext } from "../../layout/layoutContext";
 import { AiAssistantService } from "../../services/aiAssistant";
+import { withQueryClient } from "../../queries/testing";
 import translations from "../../locales/zh-TW/components.json";
 
 const confirmLeave = vi.fn();
@@ -42,7 +43,7 @@ function setOverlay(matches) {
 }
 
 async function renderChat() {
-  await act(async () => root.render(<MemoryRouter initialEntries={["/dashboard"]}><Harness /></MemoryRouter>));
+  await act(async () => root.render(withQueryClient(<MemoryRouter initialEntries={["/dashboard"]}><Harness /></MemoryRouter>)));
 }
 
 async function askForFirewall() {

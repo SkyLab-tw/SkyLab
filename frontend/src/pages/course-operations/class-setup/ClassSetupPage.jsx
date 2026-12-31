@@ -30,6 +30,7 @@ import {
   BOOT_LEAD_OPTIONS,
   classSchedulePayload,
   createClassScheduleForm,
+  rocTermOf,
   scheduleProblem,
   SHUTDOWN_GRACE_OPTIONS,
 } from "../classScheduleForm";
@@ -62,7 +63,11 @@ export function weekPayload(weeks, { publish = false } = {}) {
       target_node_key: week.target_node_key ?? null,
       // 精靈沒有班級頁那種逐週發布鈕；少了這個開關，老師填好的主題會全部停在
       // 草稿，班級建好、狀態變成可上課，學生端卻一週內容都看不到。
-      status: publish && title && !VISIBLE_WEEK_STATUSES.includes(status) ? "published" : status,
+      // 取消勾選時已發布的週次要退回草稿，否則第一次存過後再取消，學生仍看得到；
+      // 已完成的週次不降級。
+      status: !publish && status === "published"
+        ? "draft"
+        : publish && title && !VISIBLE_WEEK_STATUSES.includes(status) ? "published" : status,
       files: weekFilesPayload(week.files),
     };
   });
@@ -147,6 +152,14 @@ export default function ClassSetupPage() {
   const emailsRef = useRef(null);
   const fileRef = useRef(null);
   const classCache = useTeachingClassCacheUpdater();
+  /* 儲存回應晚到時不能把已離開的頁面拉回來：卸載後只更新快取，不再導頁或改網址。
+     termEditedRef 記住老師有沒有自己改過學期：沒改過時開始日期一變就依新日期重算學期 */
+  const mountedRef = useRef(true);
+  const termEditedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   /* 按鈕列貼在畫面底部、蓋著內容時才鋪玻璃底與分隔線；在卡片底部原位時透明，跟卡片融成一塊。
      卡片最底下放 1px 哨兵：看得到＝按鈕列在原位；看不到＝按鈕列正貼著畫面底部 */
@@ -179,7 +192,7 @@ export default function ClassSetupPage() {
   const templatesLoaded = publishedQuery.data !== undefined;
   /* 首載失敗看 useLoadError：沒資料時 v5 每次重抓（切回視窗）都清掉 error，訊息會先變 null 再回來，
      同一個錯誤每次切回視窗都再跳一次 */
-  const templatesLoadError = useLoadError(publishedQuery).error;
+  const { error: templatesLoadError, retry: retryTemplates } = useLoadError(publishedQuery);
   const templatesErrorMessage = templatesLoadError
     ? templatesLoadError?.message ?? t("ClassSetupPage.loadTemplatesFailed")
     : null;
@@ -243,6 +256,7 @@ export default function ClassSetupPage() {
   });
 
   function applyClass(result) {
+    termEditedRef.current = false;
     const normalized = normalizeClass(result);
     setItem(normalized);
     setWeeks(normalized.weeks);
@@ -254,6 +268,16 @@ export default function ClassSetupPage() {
   function applySaved(result) {
     classCache.update(result);
     applyClass(result);
+  }
+
+  /* 「老師也要一套機器」存回來的班級只更新老師那一套與快取，不重設表單、環境與週次：
+     勾選存檔期間老師可能已經切到別的步驟編輯，整份重設會把未存的選擇蓋回後端舊值 */
+  function applyInstructorMachine(result) {
+    classCache.update(result);
+    if (!mountedRef.current) return;
+    setItem((current) => (current
+      ? { ...current, instructor_machine: result.instructor_machine ?? null }
+      : normalizeClass(result)));
   }
 
   useEffect(() => {
@@ -272,7 +296,12 @@ export default function ClassSetupPage() {
     appliedCreatedTemplateRef.current = createdTemplateId;
     setTemplateId(String(created.versionId));
     toast.success(t("ClassSetupPage.templatePublishedMsg"));
-  }, [createdTemplateId, templates, templatesLoaded, loading, t, toast]);
+    // 套用完就從 history state 拿掉，重新整理或按上一頁回來不會再選一次並重跳提示；
+    // 其他 state 欄位保留
+    const rest = { ...location.state };
+    delete rest.createdTemplateId;
+    navigate(`${location.pathname}${location.search}`, { replace: true, state: rest });
+  }, [createdTemplateId, templates, templatesLoaded, loading, t, toast, navigate, location]);
 
   useEffect(() => {
     if (!loadedClass) return;
@@ -292,11 +321,32 @@ export default function ClassSetupPage() {
     setParams(classId ? { classId, step: String(step) } : { step: String(step) }, { replace: true });
   }, [loading, loadError, step, wantedStep, classId, setParams]);
 
-  function updateForm(key, value) { setForm((current) => ({ ...current, [key]: value })); clearInvalid(key); }
-  function go(nextStep) { setParams(classId ? { classId, step: String(nextStep) } : { step: String(nextStep) }); window.scrollTo({ top: 0, behavior: "smooth" }); }
+  function updateForm(key, value) {
+    if (key === "term") termEditedRef.current = true;
+    setForm((current) => {
+      if (key === "startDate" && !termEditedRef.current) {
+        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value));
+        if (match) {
+          return {
+            ...current,
+            startDate: value,
+            term: rocTermOf(new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))),
+          };
+        }
+      }
+      return { ...current, [key]: value };
+    });
+    clearInvalid(key);
+  }
+  function go(nextStep) {
+    if (!mountedRef.current) return;
+    setParams(classId ? { classId, step: String(nextStep) } : { step: String(nextStep) });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
 
   /** 丟掉還沒存的修改，回到後端存的內容 */
   function discardUnsaved() {
+    termEditedRef.current = false;
     setForm(savedForm);
     setEmails("");
     setUnregistered([]);
@@ -307,6 +357,7 @@ export default function ClassSetupPage() {
 
   // 換步驟不會自動存檔：目前這一步有沒存的修改時先確認，確認後捨棄
   async function switchStep(nextStep) {
+    if (busy) return;
     if (nextStep === step) return;
     if (stepDirty[step - 1]) {
       if (!(await confirmLeave())) return;
@@ -316,6 +367,7 @@ export default function ClassSetupPage() {
   }
 
   async function leaveTo(path, options) {
+    if (busy) return;
     if (!(await confirmLeave())) return;
     navigate(path, options);
   }
@@ -333,6 +385,10 @@ export default function ClassSetupPage() {
     if (scheduleProblem(form)) { focusInvalidField(scheduleRef.current?.querySelector("select")); return false; }
     const payload = classSchedulePayload(form);
     const saved = classId ? await TeachingClassesService.update(classId, payload) : await TeachingClassesService.create(payload);
+    if (!mountedRef.current) {
+      classCache.update(saved);
+      return true;
+    }
     applySaved(saved);
     if (!classId) {
       // 沒有 classId 的這筆歷史先換成新班級的第一步再前往第二步：按上一頁回到的是這個班級，
@@ -362,15 +418,18 @@ export default function ClassSetupPage() {
       applySaved(result.class);
       setUnregistered(invitableEmails(result));
       // 找不到或加不進去（管理員帳號、開這個班的老師本人、不是有效的 Email、停用或待審等不能用的帳號）的
-      // 不能默默略過就進下一步：留在輸入框讓老師修正或刪除
+      // 不能默默略過就進下一步：留在輸入框讓老師修正或刪除。
+      // 只移除這次送出且成功的信箱，以回應回來時的輸入框為準：送出期間補打的
+      // 信箱不在送出清單裡，照原樣留著，不被整份覆寫蓋掉
       const rejected = rejectedRosterEmails(result);
+      const rejectedSet = new Set(rejected);
+      const added = new Set(parsed.filter((email) => !rejectedSet.has(email)));
+      setEmails((current) => parseStudentEmails(current).filter((email) => !added.has(email)).join("\n"));
       if (rejected.length) {
-        setEmails(rejected.join("\n"));
         markInvalid("emails", emailsRef);
         warnRejected(result);
         return false;
       }
-      setEmails("");
     }
     return true;
   }
@@ -406,7 +465,8 @@ export default function ClassSetupPage() {
       const result = await TeachingClassesService.addStudents(classId, targets, { inviteUnregistered: true });
       applySaved(result.class);
       const left = emailsAfterInvite(emails, targets, result);
-      setEmails(left.join("\n"));
+      // 以回應回來時的輸入框為準，只移除這次送出且成功的信箱，送出期間補打的留著
+      setEmails((current) => emailsAfterInvite(current, targets, result).join("\n"));
       setUnregistered([]);
       const invalidEmail = result.invalid_email ?? [];
       /* 留帳號時剛好撞到別人已註冊、但不能用的帳號（停用、待審等）：跟格式錯誤一樣留在輸入框並說出原因 */
@@ -433,7 +493,7 @@ export default function ClassSetupPage() {
     setBusy(true);
     try {
       const result = await TeachingClassesService.importGroup(classId, group.id);
-      applyClass(result.class);
+      applySaved(result.class);
       setShowGroupImport(false);
       const invalidRole = result.invalid_role ?? [];
       /* 停用、待審等不能用的帳號同樣只提示原因 */
@@ -477,12 +537,13 @@ export default function ClassSetupPage() {
   }
 
   async function next() {
+    if (busy) return;
     setBusy(true); setInvalidField("");
     try {
       const saved = step === 1 ? await saveBasic() : step === 2 ? await saveStudents() : step === 3 ? await saveEnvironment() : await saveTasks();
       if (saved && step < 5 && !(step === 1 && !classId)) go(step + 1);
-    } catch (reason) { toast.error(reason?.message ?? t("ClassSetupPage.saveFailed")); }
-    finally { setBusy(false); }
+    } catch (reason) { if (mountedRef.current) toast.error(reason?.message ?? t("ClassSetupPage.saveFailed")); }
+    finally { if (mountedRef.current) setBusy(false); }
   }
 
   async function provision() {
@@ -493,9 +554,10 @@ export default function ClassSetupPage() {
       /* 送出後狀態變成審核／建機中：先寫進快取，班級頁一進去就是新狀態（不會先閃一下「準備中」）。
          寫入要等取消在途的讀取之後才發生，所以等它寫完再換頁 */
       await classCache.update(result);
+      if (!mountedRef.current) return;
       navigate(`/class-management/${result.id}`, { replace: true, state: { message: t("ClassSetupPage.provisionSuccessMsg") } });
-    } catch (reason) { toast.error(reason?.message ?? t("ClassSetupPage.provisionFailed")); }
-    finally { setBusy(false); }
+    } catch (reason) { if (mountedRef.current) toast.error(reason?.message ?? t("ClassSetupPage.provisionFailed")); }
+    finally { if (mountedRef.current) setBusy(false); }
   }
 
   const taskCount = useMemo(() => titledWeekCount(weeks), [weeks]);
@@ -541,7 +603,7 @@ export default function ClassSetupPage() {
       <ul className={styles.draftList}>
         {draftRows.map(({ step: number, value }) => {
           const done = doneSteps[number - 1];
-          return <li key={number}><button type="button" className={done ? styles.draftDone : styles.draftPending} aria-current={number === step ? "step" : undefined} disabled={number > furthestStep} onClick={() => switchStep(number)}>
+          return <li key={number}><button type="button" className={done ? styles.draftDone : styles.draftPending} aria-current={number === step ? "step" : undefined} disabled={busy || number > furthestStep} onClick={() => switchStep(number)}>
             <span><MIcon name={done ? "check" : "radio_button_unchecked"} size={14} /></span>
             <div><strong>{stepLabel(number)}</strong><small>{value}</small></div>
           </button></li>;
@@ -562,7 +624,7 @@ export default function ClassSetupPage() {
   const footer = <footer className={`${styles.cardFooter} ${step === 5 ? styles.cardFooterStatic : footerStuck ? styles.cardFooterStuck : ""}`}>
     <button type="button" className={`${styles.btnSecondary} ${styles.footerPrev} ${step === 1 ? styles.keepSpace : ""}`} disabled={busy} onClick={() => switchStep(step - 1)}>{t("ClassSetupPage.prevStepBtn")}</button>
     <div className={styles.footerEnd}>
-      {step === 3 && !templateId && <em className={styles.footerHint}><MIcon name="info" size={16} />{templates.length === 0 ? t("ClassSetupPage.needCreateTemplateHint") : t("ClassSetupPage.selectTemplateHint")}</em>}
+      {step === 3 && !templateId && templatesLoaded && <em className={styles.footerHint}><MIcon name="info" size={16} />{templates.length === 0 ? t("ClassSetupPage.needCreateTemplateHint") : t("ClassSetupPage.selectTemplateHint")}</em>}
       {step < 5 && <button type="button" className={`${styles.btnPrimary} ${styles.footerNext}`} data-guide="class-setup-next" disabled={busy || (step === 3 && !templateId)} onClick={next}>{busy ? t("ClassSetupPage.savingBtn") : t("ClassSetupPage.saveAndNextBtn")}<MIcon name="arrow_forward" size={16} /></button>}
       {step === 5 && <>
         {missingSteps.length > 0
@@ -579,7 +641,7 @@ export default function ClassSetupPage() {
     <section className={styles.stepperBar} data-guide="class-setup-stepper">
       <Stepper
         ariaLabel={t("ClassSetupPage.stepperAriaLabel")}
-        steps={STEPS.map(([key, labelKey], index) => ({ key, label: t(labelKey), done: doneSteps[index], disabled: index + 1 > furthestStep }))}
+        steps={STEPS.map(([key, labelKey], index) => ({ key, label: t(labelKey), done: doneSteps[index], disabled: busy || index + 1 > furthestStep }))}
         activeKey={STEPS[step - 1]?.[0]}
         onSelect={(key) => switchStep(STEPS.findIndex(([k]) => k === key) + 1)}
       />
@@ -591,19 +653,20 @@ export default function ClassSetupPage() {
         {step === 1 && <>
           <div className={styles.sectionHeader}><div><h2>{t("ClassSetupPage.step1Title")}</h2><p>{t("ClassSetupPage.step1Desc")}</p></div></div>
           <div className={styles.formGrid} data-guide="class-setup-basic">
-            <label className={styles.full}><span>{t("ClassSetupPage.fieldClassName")}</span><input ref={nameRef} className={invalidField === "name" ? styles.fieldInvalid : undefined} aria-invalid={invalidField === "name"} value={form.name} onChange={(event) => updateForm("name", event.target.value)} placeholder={t("ClassSetupPage.classNamePlaceholder")} autoFocus /></label>
-            <label className={styles.full}><span>{t("ClassSetupPage.fieldLocation")}</span><input value={form.location} onChange={(event) => updateForm("location", event.target.value)} placeholder={t("ClassSetupPage.locationPlaceholder")} /></label>
-            <label><span>{t("ClassSetupPage.fieldStartDate")}</span><input type="date" value={form.startDate} onChange={(event) => updateForm("startDate", event.target.value)} /></label>
-            <label><span>{t("ClassSetupPage.fieldEndDate")}</span><input type="date" value={form.endDate} onChange={(event) => updateForm("endDate", event.target.value)} /></label>
+            <label className={styles.full}><span>{t("ClassSetupPage.fieldClassName")}</span><input ref={nameRef} className={invalidField === "name" ? styles.fieldInvalid : undefined} aria-invalid={invalidField === "name"} value={form.name} disabled={busy} onChange={(event) => updateForm("name", event.target.value)} placeholder={t("ClassSetupPage.classNamePlaceholder")} autoFocus /></label>
+            <label className={styles.full}><span>{t("ClassSetupPage.fieldLocation")}</span><input value={form.location} disabled={busy} onChange={(event) => updateForm("location", event.target.value)} placeholder={t("ClassSetupPage.locationPlaceholder")} /></label>
+            <label><span>{t("ClassSetupPage.fieldStartDate")}</span><input type="date" value={form.startDate} disabled={busy} onChange={(event) => updateForm("startDate", event.target.value)} /></label>
+            <label><span>{t("ClassSetupPage.fieldEndDate")}</span><input type="date" value={form.endDate} disabled={busy} onChange={(event) => updateForm("endDate", event.target.value)} /></label>
+            <label><span>{t("ClassSetupPage.fieldTerm")}</span><input value={form.term} disabled={busy} onChange={(event) => updateForm("term", event.target.value)} /></label>
             <ScheduleSlotsField ref={scheduleRef} form={form} onChange={setForm} disabled={busy} />
-            <Disclosure className={styles.advanced} bodyClassName={styles.advancedGrid} data-guide="class-setup-advanced" icon="tune" label={t("ClassSetupPage.advancedSettings")}><label><span>{t("ClassSetupPage.fieldTerm")}</span><input value={form.term} onChange={(event) => updateForm("term", event.target.value)} /></label><label><span>{t("ClassSetupPage.fieldBootLead")}</span><select value={form.bootLeadMinutes} onChange={(event) => updateForm("bootLeadMinutes", Number(event.target.value))}>{BOOT_LEAD_OPTIONS.map((minutes) => <option key={minutes} value={minutes}>{minutes === 0 ? t("ClassSetupPage.bootLeadOnTime") : t("ClassSetupPage.bootLeadMinutesOption", { minutes })}</option>)}</select></label><label><span>{t("ClassSetupPage.fieldShutdownGrace")}</span><select value={form.shutdownGraceMinutes} onChange={(event) => updateForm("shutdownGraceMinutes", Number(event.target.value))}>{SHUTDOWN_GRACE_OPTIONS.map((minutes) => <option key={minutes} value={minutes}>{minutes === 0 ? t("ClassSetupPage.shutdownGraceImmediate") : t("ClassSetupPage.shutdownGraceMinutesOption", { minutes })}</option>)}</select></label></Disclosure>
+            <Disclosure className={styles.advanced} bodyClassName={styles.advancedGrid} data-guide="class-setup-advanced" icon="tune" label={t("ClassSetupPage.advancedSettings")}><label><span>{t("ClassSetupPage.fieldBootLead")}</span><select value={form.bootLeadMinutes} disabled={busy} onChange={(event) => updateForm("bootLeadMinutes", Number(event.target.value))}>{BOOT_LEAD_OPTIONS.map((minutes) => <option key={minutes} value={minutes}>{minutes === 0 ? t("ClassSetupPage.bootLeadOnTime") : t("ClassSetupPage.bootLeadMinutesOption", { minutes })}</option>)}</select></label><label><span>{t("ClassSetupPage.fieldShutdownGrace")}</span><select value={form.shutdownGraceMinutes} disabled={busy} onChange={(event) => updateForm("shutdownGraceMinutes", Number(event.target.value))}>{SHUTDOWN_GRACE_OPTIONS.map((minutes) => <option key={minutes} value={minutes}>{minutes === 0 ? t("ClassSetupPage.shutdownGraceImmediate") : t("ClassSetupPage.shutdownGraceMinutesOption", { minutes })}</option>)}</select></label></Disclosure>
           </div>
         </>}
 
         {step === 2 && <>
           <div className={styles.sectionHeader}><div><h2>{t("ClassSetupPage.step2Title")}</h2><p>{t("ClassSetupPage.step2Desc")}</p></div></div>
           <div className={styles.studentBody}>
-            <label data-guide="class-setup-emails"><span className={styles.fieldLabelRow}>{t("ClassSetupPage.fieldStudentEmails")}{pendingEmailCount > 0 && <small>{t("ClassSetupPage.pendingEmailsCount", { count: pendingEmailCount })}</small>}</span><textarea ref={emailsRef} className={invalidField === "emails" ? styles.fieldInvalid : undefined} aria-invalid={invalidField === "emails"} rows={8} value={emails} onChange={(event) => { setEmails(event.target.value); clearInvalid("emails"); }} placeholder={"student01@example.edu\nstudent02@example.edu"} autoFocus /></label>
+            <label data-guide="class-setup-emails"><span className={styles.fieldLabelRow}>{t("ClassSetupPage.fieldStudentEmails")}{pendingEmailCount > 0 && <small>{t("ClassSetupPage.pendingEmailsCount", { count: pendingEmailCount })}</small>}</span><textarea ref={emailsRef} className={invalidField === "emails" ? styles.fieldInvalid : undefined} aria-invalid={invalidField === "emails"} rows={8} value={emails} disabled={busy} onChange={(event) => { setEmails(event.target.value); clearInvalid("emails"); }} placeholder={"student01@example.edu\nstudent02@example.edu"} autoFocus /></label>
             <UnregisteredInvite emails={pendingInviteEmails(emails, unregistered)} busy={busy} onInvite={inviteUnregistered} />
             <div className={styles.studentTools}>
               <input ref={fileRef} className={styles.hiddenFileInput} type="file" accept=".csv,text/csv" onChange={importCsv} tabIndex={-1} aria-hidden="true" />
@@ -628,12 +691,26 @@ export default function ClassSetupPage() {
             </div>
           </div>
           {/* 老師自己那一套：建立班級時預設就有，跟移除學生一樣改了立刻存，不必按「儲存並下一步」 */}
-          <InstructorMachineToggle className={styles.instructorRow} classId={classId} enabled={Boolean(item?.instructor_machine)} disabled={busy} onChanged={applySaved} />
+          <InstructorMachineToggle className={styles.instructorRow} classId={classId} enabled={Boolean(item?.instructor_machine)} disabled={busy} onChanged={applyInstructorMachine} />
         </>}
 
         {step === 3 && <>
           <div className={styles.sectionHeader}><div><h2>{t("ClassSetupPage.step3Title")}</h2><p>{t("ClassSetupPage.step3Desc")}</p></div></div>
-          {templates.length > 0 ? (
+          {!templatesLoaded ? (
+            templatesLoadError ? (
+              <EmptyState
+                icon="error_outline"
+                title={templatesErrorMessage}
+                action={
+                  <button type="button" className={styles.btnSecondary} disabled={busy} onClick={() => retryTemplates()}>
+                    <MIcon name="refresh" size={16} />{t("Error.retry", { ns: "common" })}
+                  </button>
+                }
+              />
+            ) : (
+              <LoadingState text={t("ClassSetupPage.loadingTemplates")} />
+            )
+          ) : templates.length > 0 ? (
             <div className={`${shared.envChoices} ${styles.envList}`} data-guide="class-setup-env-list">
               {templates.map((candidate) => (
                 <EnvironmentChoice
@@ -650,7 +727,7 @@ export default function ClassSetupPage() {
               icon="view_quilt"
               title={t("ClassSetupPage.noPublishedTemplatesTitle")}
               action={
-                <button type="button" className={styles.btnPrimary} onClick={createTemplate}>
+                <button type="button" className={styles.btnPrimary} disabled={busy} onClick={createTemplate}>
                   <MIcon name="add" size={16} />{t("ClassSetupPage.createTemplateNowBtn")}
                 </button>
               }
@@ -672,11 +749,11 @@ export default function ClassSetupPage() {
 
         {step === 4 && <>
           <div className={styles.sectionHeader}><div><h2>{t("ClassSetupPage.step4Title")}</h2><p>{t("ClassSetupPage.step4Desc")}</p></div><em>{t(countedInWeeks(weeks) ? "ClassSetupPage.weeksConfiguredCount" : "ClassSetupPage.sessionsConfiguredCount", { done: taskCount, total: weeks.length })}</em></div>
-          <label className={styles.publishToggle} data-guide="class-setup-publish-weeks"><input type="checkbox" checked={publishWeeks} onChange={(event) => setPublishWeeks(event.target.checked)} /><div><strong>{t("ClassSetupPage.publishWeeksLabel")}</strong><small>{t("ClassSetupPage.publishWeeksHint")}</small></div></label>
+          <label className={styles.publishToggle} data-guide="class-setup-publish-weeks"><input type="checkbox" checked={publishWeeks} disabled={busy} onChange={(event) => setPublishWeeks(event.target.checked)} /><div><strong>{t("ClassSetupPage.publishWeeksLabel")}</strong><small>{t("ClassSetupPage.publishWeeksHint")}</small></div></label>
           <div className={styles.weekList} data-guide="class-setup-weeks">{weeks.map((week, index) => <label key={week.id ?? week.session_date}>
             <span><strong>{meetingLabel(week)}</strong><small>{formatClassDay(week.session_date)}</small></span>
             {/* 範例只放第一週，18 列都重複同一句反而像是已經填好的內容 */}
-            <input value={week.title ?? ""} onChange={(event) => setWeeks((current) => current.map((row, rowIndex) => rowIndex === index ? { ...row, title: event.target.value } : row))} placeholder={index === 0 ? t("ClassSetupPage.weekTitlePlaceholder") : undefined} />
+            <input value={week.title ?? ""} maxLength={255} disabled={busy} onChange={(event) => setWeeks((current) => current.map((row, rowIndex) => rowIndex === index ? { ...row, title: event.target.value } : row))} placeholder={index === 0 ? t("ClassSetupPage.weekTitlePlaceholder") : undefined} />
           </label>)}</div>
         </>}
 

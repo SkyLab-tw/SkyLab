@@ -7,7 +7,7 @@ import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
-import "../../i18n";
+import i18n from "../../i18n";
 import GpuPicker from "./GpuPicker";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -310,10 +310,66 @@ test("不可建的規格不能選", async () => {
 
   const big = optionOf(profileSelect(), "nvidia-141");
   expect(big.disabled).toBe(true);
-  /* 沒有名稱的規格顯示 mdev_type */
-  expect(big.textContent).toBe("nvidia-141 — 141 GB（記憶體不足）");
+  /* 沒有名稱的規格顯示 mdev_type；建不出來只標中性的「無法選擇」，不要斷言成記憶體不足 */
+  expect(big.textContent).toBe("nvidia-141 — 141 GB（無法選擇）");
   expect(optionOf(profileSelect(), "nvidia-4").disabled).toBe(false);
   expect(optionOf(profileSelect(), "nvidia-4").textContent).toBe("NVIDIA H200-4C — 4 GB");
+});
+
+test("目前用的規格建不出來時不標「記憶體不足」（creatable=false 也可能是和目前相同）", async () => {
+  /* 後端把目前掛著的規格標 creatable=false（no_change），同一張卡的其他規格照常可建 */
+  const current = {
+    ...H200,
+    profiles: H200.profiles.map((p) => (p.mdev_type === "nvidia-4" ? { ...p, creatable: false } : p)),
+  };
+  await render(<GpuPicker idPrefix="p" options={[current]} value={{ mapping_id: "h200", mdev_profile: "nvidia-4" }} onChange={vi.fn()} />);
+
+  const currentProfile = optionOf(profileSelect(), "nvidia-4");
+  expect(currentProfile.disabled).toBe(true);
+  expect(currentProfile.textContent).toBe("NVIDIA H200-4C — 4 GB（無法選擇）");
+  expect(currentProfile.textContent).not.toContain("記憶體不足");
+  expect(optionOf(profileSelect(), "nvidia-8").disabled).toBe(false);
+});
+
+test("目前掛著的規格標成目前使用中，不標無法選擇或記憶體不足", async () => {
+  const current = {
+    ...H200,
+    profiles: H200.profiles.map((p) => (p.mdev_type === "nvidia-4" ? { ...p, creatable: false, blocked_reason: "顯卡沒有變更" } : p)),
+  };
+  await render(
+    <GpuPicker
+      idPrefix="p"
+      options={[current]}
+      value={{ mapping_id: "h200", mdev_profile: "nvidia-8" }}
+      current={{ mapping_id: "h200", mdev_profile: "nvidia-4" }}
+      onChange={vi.fn()}
+    />,
+  );
+
+  const currentProfile = optionOf(profileSelect(), "nvidia-4");
+  expect(currentProfile.disabled).toBe(true);
+  expect(currentProfile.textContent).toBe("NVIDIA H200-4C — 4 GB（目前使用中）");
+  expect(currentProfile.textContent).not.toContain("無法選擇");
+  expect(currentProfile.textContent).not.toContain("記憶體不足");
+  /* 後端給的逐規格原因放在 title，不塞進選項文字 */
+  expect(currentProfile.title).toBe("顯卡沒有變更");
+  expect(optionOf(profileSelect(), "nvidia-8").disabled).toBe(false);
+});
+
+test("全部不可選時列出的原因用各語系的標點（英文半形冒號）", async () => {
+  const previous = i18n.language;
+  await act(async () => {
+    await i18n.changeLanguage("en");
+  });
+  try {
+    await render(<GpuPicker idPrefix="p" options={[FULL]} value={null} onChange={vi.fn()} />);
+    expect(host.textContent).toContain("A100 80GB (80 GB) [0/2 available]: 顯卡「a100」目前沒有空位");
+    expect(host.textContent).not.toContain("：");
+  } finally {
+    await act(async () => {
+      await i18n.changeLanguage(previous);
+    });
+  }
 });
 
 test("換規格送出同一張卡＋新的 mdev_type", async () => {

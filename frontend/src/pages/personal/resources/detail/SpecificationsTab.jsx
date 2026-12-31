@@ -165,7 +165,11 @@ function OpenRequestNotice({ request, isAdmin, viewerId, busy, requestStateUnkno
       });
       break;
     case "apply_interrupted":
-      line = t("SpecificationsTab.noticeInterrupted");
+      /* 鎖定期內後端把 can_apply 設成 false：沒有「重新套用」可按，
+         說明要寫在等保護期結束，不要叫使用者按不存在的按鈕 */
+      line = showApply
+        ? t("SpecificationsTab.noticeInterrupted")
+        : t("SpecificationsTab.noticeInterruptedWaiting");
       break;
     default:
       line = statusLabel;
@@ -212,8 +216,8 @@ function OpenRequestNotice({ request, isAdmin, viewerId, busy, requestStateUnkno
 export function SliderField({
   id, label, unit, wide, disabled,
   min, max, step, value, current, ticks, onChange,
-  inputValue, inputMin, inputMax, inputStep, inputPlaceholder, onInput,
-  currentText, deltaText, limitText, changed: changedProp,
+  inputValue, inputMin, inputMax, inputStep, inputPlaceholder, onInput, onClearInput,
+  currentText, deltaText, limitText, changed: changedProp, onReset,
 }) {
   const { t } = useTranslation("personal");
   const pct = (v) => `${((v - min) / (max - min || 1)) * 100}%`;
@@ -235,6 +239,11 @@ export function SliderField({
             disabled={disabled}
             aria-label={label}
             onCommit={onInput}
+            /* 清空數字框時（例如核心數回到「不限」），NumberInput 不會呼叫 onCommit；
+               在這裡攔截，讓呼叫端能把草稿清回目前值 */
+            onChange={(e) => {
+              if (e.target.value.trim() === "") onClearInput?.();
+            }}
           />
           <span className={sl.unit}>{unit}</span>
         </div>
@@ -270,6 +279,11 @@ export function SliderField({
         {changed && (
           <span className={`${sl.delta} ${current != null && value > current ? sl.deltaUp : sl.deltaDown}`}>{deltaText}</span>
         )}
+        {changed && onReset && !disabled && (
+          <button type="button" className={styles.btnSecondary} onClick={onReset}>
+            {t("SpecificationsTab.resetToCurrent")}
+          </button>
+        )}
       </div>
       {limitText && <p className={sl.limit}>{limitText}</p>}
     </div>
@@ -302,7 +316,8 @@ export default function SpecificationsTab({ vmid }) {
 
   /* 一般使用者看自己的申請進度（有申請套用中時查詢自己會加快到每 5 秒一次）。
      管理員的 CPU／記憶體／磁碟直接套用不走申請，但這台可能有別人送的申請、或管理員直接調整的顯卡，
-     所以改看這台機器的全部申請：一樣顯示進行中的那一張並鎖住表單。載入失敗不影響表單本身 */
+     所以改看這台機器的全部申請：一樣顯示進行中的那一張並鎖住表單。申請清單讀不到時
+     也鎖住表單（避免重複送單），但說明要寫「無法確認申請狀態」，不能寫成已有處理中的申請 */
   const requestsQuery = useMySpecChangeRequestsQuery({ enabled: !isAdmin });
   const adminRequestsQuery = useAllSpecChangeRequestsQuery({ vmid }, {
     enabled: isAdmin,
@@ -333,6 +348,21 @@ export default function SpecificationsTab({ vmid }) {
   const [reasonInvalid, setReasonInvalid] = useState(false);
   const reasonRef = useRef(null);
   const [busy, setBusy] = useState(false);
+  /* 已套用警告的關閉只記這一張申請的 id：下一張套用出新警告時照常顯示 */
+  const [dismissedAppliedWarningId, setDismissedAppliedWarningId] = useState(null);
+  /* 管理員直接改執行中 VM 的 CPU／記憶體成功後，/specs 仍回舊的生效值；
+     用這個狀態提示「已寫入、待重開機」，直到使用者開始編輯或機器關機（重開機中） */
+  const [pendingRebootNotice, setPendingRebootNotice] = useState(false);
+  useEffect(() => {
+    if (coresDraft != null || memoryDraft != null || diskDraft != null) {
+      setPendingRebootNotice(false);
+    }
+  }, [coresDraft, memoryDraft, diskDraft]);
+  useEffect(() => {
+    if (pendingRebootNotice && resourceQuery.data?.status === "stopped") {
+      setPendingRebootNotice(false);
+    }
+  }, [pendingRebootNotice, resourceQuery.data?.status]);
 
   /* 套用（關機 → 改規格 → 開機）約 1～3 分鐘；從「套用中」離開（完成、失敗或中斷）時重抓規格，
      讓「目前」數字更新，詳情與機器清單上的規格也跟著換 */
@@ -445,9 +475,26 @@ export default function SpecificationsTab({ vmid }) {
     min: diskMin, max: Math.max(DISK_MAX, diskMin),
     current: diskMin, remaining: quotaLeft.diskGb,
   });
+  /* 後端送單與直接調整都拒絕超過 CORE_MAX／MEM_MAX 的值；目前規格本身可能超過
+     （例如在 PVE 上配了 128 GB），所以拉桿上限先夾到後端上限，沒動過時才顯示目前值。
+     草稿和目前值不同時也夾到上限，維持目前值（草稿等於目前值）不受影響。 */
+  const coresCap = Math.min(coresRange.max, CORE_MAX);
+  const memoryCap = Math.min(memoryRange.max, MEM_MAX);
+  const coresSliderRange = { ...coresRange, max: coresCap };
+  const memorySliderRange = { ...memoryRange, max: memoryCap };
+  const coresAboveCap = (config?.cpu_cores ?? 0) > CORE_MAX;
+  const memoryAboveCap = (config?.memory_mb ?? 0) > MEM_MAX;
   /* 表單值：沒動過＝目前規格；動過的值在配額晚一步載入時壓回上限（目前規格本身一定在範圍內） */
-  const cores = coresDraft == null ? (config?.cpu_cores || null) : Math.min(coresDraft, coresRange.max);
-  const memory = Math.min(memoryDraft ?? (config?.memory_mb || 512), memoryRange.max);
+  const cores = coresDraft == null
+    ? (config?.cpu_cores || null)
+    : coresDraft === config?.cpu_cores
+      ? coresDraft
+      : Math.min(coresDraft, coresCap);
+  const memory = memoryDraft == null
+    ? (config?.memory_mb || 512)
+    : memoryDraft === config?.memory_mb
+      ? memoryDraft
+      : Math.min(memoryDraft, memoryCap);
   const disk = Math.min(diskDraft ?? (config?.disk_gb || 0), diskRange.max);
   const diskChanged = currentDisk > 0 && disk !== currentDisk;
   /* 沒設核心上限時顯示「不限」；只有使用者真的動過 CPU 拉桿／數字框才送核心數 */
@@ -481,7 +528,19 @@ export default function SpecificationsTab({ vmid }) {
           requested_disk: diskChanged ? disk : undefined,
         });
         toast.success(t("SpecificationsTab.updateSuccess"));
-        /* 規格與詳情一起重抓（總覽的核心數、記憶體與機器清單跟著換）；表單隨新規格回到目前值 */
+        /* 直接清掉草稿：執行中 VM 的 CPU／記憶體要重開機才生效，/specs 重抓仍回舊值，
+           只靠「config 換成新物件才清草稿」會讓拉桿留在新值、看起來像沒套用成功 */
+        setCores(null);
+        setMemory(null);
+        setDisk(null);
+        if (
+          config.resource_type === "qemu"
+          && resourceQuery.data?.status === "running"
+          && (coresChanged || memory !== config.memory_mb)
+        ) {
+          setPendingRebootNotice(true);
+        }
+        /* 規格與詳情一起重抓（總覽的核心數、記憶體與機器清單跟著換） */
         await Promise.all([detailCache.invalidateSpecs(vmid), refreshDetail(vmid)]);
       } catch (e) {
         toast.error(e?.message ?? t("SpecificationsTab.updateFailed"));
@@ -535,22 +594,47 @@ export default function SpecificationsTab({ vmid }) {
   const formLocked = Boolean(openRequest) || requestsUnknown;
   const inputsDisabled = specFixed || formLocked;
 
+  /* 只有真的有處理中的申請才說「已有一張」；清單讀取失敗時表單照樣鎖住，
+     但說明要說無法確認，並提供重試；還沒載好時維持一般說明 */
+  const requestsStateUnknown = activeRequestsQuery.isError && !openRequest;
   let desc;
   if (specFixed) desc = t("SpecificationsTab.descFixed");
-  else if (isAdmin && formLocked) desc = t("SpecificationsTab.adminLockedDesc");
+  else if (requestsStateUnknown) desc = t("SpecificationsTab.descRequestsUnknown");
+  else if (openRequest && isAdmin) desc = t("SpecificationsTab.adminLockedDesc");
   else if (isAdmin) desc = t("SpecificationsTab.descAdmin");
-  else if (formLocked) desc = t("SpecificationsTab.descLocked");
+  else if (openRequest) desc = t("SpecificationsTab.descLocked");
   else desc = t("SpecificationsTab.descUser");
+  /* 已套用的警告都是「自動開機失敗」類：機器已經在跑就不用再提醒手動開機 */
+  const showAppliedWarning = Boolean(appliedWarning)
+    && !openRequest
+    && resourceQuery.data?.status !== "running"
+    && dismissedAppliedWarningId !== appliedWarning?.id;
 
   return (
     <div className={styles.tabStack}>
-      {appliedWarning && !openRequest && (
+      {showAppliedWarning && (
         <div className={`${styles.noteBox} ${styles.noteCard}`}>
           <span className={styles.noteBoxTitle}>
             <MIcon name="warning" size={14} />
             {t("SpecificationsTab.appliedWarningTitle")}
           </span>
           <span className={styles.noteBoxLine}>{appliedWarning.apply_error}</span>
+          <button
+            type="button"
+            className={styles.btnSecondary}
+            onClick={() => setDismissedAppliedWarningId(appliedWarning.id)}
+          >
+            {t("SpecificationsTab.appliedWarningDismiss")}
+          </button>
+        </div>
+      )}
+
+      {pendingRebootNotice && (
+        <div className={`${styles.noteBox} ${styles.noteCard}`}>
+          <span className={styles.noteBoxTitle}>
+            <MIcon name="warning" size={14} />
+            {t("SpecificationsTab.pendingRebootNotice")}
+          </span>
         </div>
       )}
 
@@ -570,6 +654,15 @@ export default function SpecificationsTab({ vmid }) {
         {/* 標題由外層分頁承擔，卡內只留說明 */}
         <div className={styles.cardHeader}>
           <p className={styles.cardDesc}>{desc}</p>
+          {activeRequestsQuery.isError && !specFixed && (
+            <button
+              type="button"
+              className={styles.btnSecondary}
+              onClick={() => { void activeRequestsQuery.refetch(); }}
+            >
+              {t("SpecificationsTab.retryRequests")}
+            </button>
+          )}
         </div>
         <div className={styles.cardBody}>
           <div className={sl.grid}>
@@ -579,27 +672,32 @@ export default function SpecificationsTab({ vmid }) {
               unit={t("SpecificationsTab.coresUnit")}
               disabled={inputsDisabled}
               min={CORE_MIN}
-              max={coresRange.max}
+              max={coresCap}
               step={1}
               /* 不限時拉桿停在最右端；一拉動就變成設定核心上限 */
-              value={cores ?? coresRange.max}
+              value={cores ?? coresCap}
               current={coresUnlimited ? null : config.cpu_cores}
               changed={coresChanged}
-              ticks={sliderTicks(CORE_TICKS, coresRange).map(({ value, label }) => ({ value, label }))}
+              ticks={sliderTicks(CORE_TICKS, coresSliderRange).map(({ value, label }) => ({ value, label }))}
               onChange={setCores}
               inputValue={cores ?? ""}
               inputMin={CORE_MIN}
-              inputMax={coresRange.max}
+              inputMax={coresCap}
               inputStep={1}
               inputPlaceholder={coresUnlimited ? t("SpecificationsTab.coresUnlimited") : undefined}
               onInput={setCores}
+              /* 清空數字框＝回到「不限」，不是回到上一個草稿值 */
+              onClearInput={() => setCores(null)}
+              onReset={() => setCores(null)}
               currentText={coresUnlimited
                 ? t("SpecificationsTab.currentCoresUnlimited")
                 : t("SpecificationsTab.currentLabel", { value: config.cpu_cores })}
               deltaText={coresUnlimited
                 ? t("SpecificationsTab.newCoresCap", { value: cores })
                 : t("SpecificationsTab.deltaCores", { delta: signed(cores - config.cpu_cores) })}
-              limitText={limitText(coresRange, "SpecificationsTab.quotaCapCores", coresRange.max)}
+              limitText={coresAboveCap
+                ? t("SpecificationsTab.backendCapCores")
+                : limitText(coresRange, "SpecificationsTab.quotaCapCores", coresRange.max)}
             />
             <SliderField
               id="spec-memory"
@@ -607,21 +705,24 @@ export default function SpecificationsTab({ vmid }) {
               unit="GB"
               disabled={inputsDisabled}
               min={MEM_MIN}
-              max={memoryRange.max}
+              max={memoryCap}
               step={MEM_STEP}
               value={memory}
               current={config.memory_mb}
-              ticks={sliderTicks(MEM_TICKS, memoryRange, (v) => `${formatGb(v)}GB`).map(({ value, label }) => ({ value, label }))}
+              ticks={sliderTicks(MEM_TICKS, memorySliderRange, (v) => `${formatGb(v)}GB`).map(({ value, label }) => ({ value, label }))}
               onChange={setMemory}
               inputValue={memory / 1024}
               inputMin={MEM_MIN / 1024}
-              inputMax={memoryRange.max / 1024}
+              inputMax={memoryCap / 1024}
               inputStep={0.5}
               /* 數字框以 GB 輸入（0.5 GB 一格），定稿後換回 MB */
               onInput={(gb) => setMemory(Math.round(gb * 1024))}
+              onReset={() => setMemory(null)}
               currentText={t("SpecificationsTab.currentMemoryLabel", { value: formatGb(config.memory_mb) })}
               deltaText={t("SpecificationsTab.deltaGb", { delta: signedGb(memory - config.memory_mb) })}
-              limitText={limitText(memoryRange, "SpecificationsTab.quotaCapGb", formatGb(memoryRange.max))}
+              limitText={memoryAboveCap
+                ? t("SpecificationsTab.backendCapMemory")
+                : limitText(memoryRange, "SpecificationsTab.quotaCapGb", formatGb(memoryRange.max))}
             />
             <SliderField
               id="spec-disk"
@@ -641,6 +742,7 @@ export default function SpecificationsTab({ vmid }) {
               inputMax={diskRange.max}
               inputStep={1}
               onInput={setDisk}
+              onReset={() => setDisk(null)}
               currentText={currentDisk
                 ? t("SpecificationsTab.currentDiskLabel", { value: currentDisk })
                 : t("SpecificationsTab.diskUnknown")}

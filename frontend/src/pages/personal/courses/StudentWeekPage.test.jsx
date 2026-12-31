@@ -93,6 +93,20 @@ test("每週任務載不到時顯示錯誤狀態，不當成找不到這週", as
   expect(host.textContent).toContain("StudentWeekPage.back");
 });
 
+test("課堂機器載不到時顯示錯誤狀態，不當成本週沒有可用機器", async () => {
+  CoursesService.getPracticeMachines.mockRejectedValue(new Error("500"));
+  vi.spyOn(CoursesService, "getWeeklyTasks").mockResolvedValue([week()]);
+  await act(async () => {
+    root.render(withQueryClient(<MemoryRouter initialEntries={["/courses/class-1/weeks/week-1"]}>
+      <Routes><Route path="/courses/:classId/weeks/:weekId" element={<StudentWeekPage />} /></Routes>
+    </MemoryRouter>));
+  });
+  await flush();
+  const machine = host.querySelector('[data-guide="course-week-machine"]');
+  expect(machine.textContent).toContain("Error.title");
+  expect(machine.textContent).not.toContain("StudentWeekPage.noMachineTitle");
+});
+
 test("「機器與主控台」帶到資源詳情的「畫面」分頁（可以開機、看主控台）", async () => {
   CoursesService.getPracticeMachines.mockResolvedValue([
     { machine_node_id: "node-1", node_key: "main", name: "web", role: "server", resource_type: "lxc", vmid: 321, public_url: null },

@@ -177,13 +177,22 @@ describe("已設核心上限", () => {
     });
   });
 
-  it("沒動 CPU 時不送 requested_cpu，動了才送", async () => {
+  it("沒動 CPU 時不送 requested_cpu", async () => {
     await render();
     expect(host.textContent).toContain("SpecificationsTab.currentLabel:2");
     await slide("spec-memory", 2048);
     await typeReason("需要更多記憶體跑課程作業");
     await submit();
     expect(specRequests.create.mock.calls[0][0].requested_cpu).toBeUndefined();
+  });
+
+  it("已有核心上限時動了 CPU 才送出新的 requested_cpu", async () => {
+    await render();
+    await slide("spec-cores", 4);
+    await typeReason("需要更多核心跑課程作業");
+    await submit();
+    expect(specRequests.create).toHaveBeenCalledTimes(1);
+    expect(specRequests.create.mock.calls[0][0].requested_cpu).toBe(4);
   });
 
   it("CPU 拉回原值等於沒變更", async () => {
@@ -447,7 +456,8 @@ describe("顯卡", () => {
     });
     await render();
 
-    expect(host.textContent).toContain("SpecificationsTab.noticeInterrupted");
+    /* 鎖定期內沒有可按的按鈕：說明要說在等保護期結束，不要寫「請重新套用」 */
+    expect(host.textContent).toContain("SpecificationsTab.noticeInterruptedWaiting");
     expect(buttonByText("SpecificationsTab.reapply")).toBeUndefined();
     expect(buttonByText("SpecificationsTab.cancelRequest")).toBeUndefined();
   });
@@ -795,5 +805,231 @@ describe("顯卡", () => {
     await render();
     expect(host.textContent).toContain("SpecificationsTab.appliedWarningTitle");
     expect(host.textContent).toContain("顯卡已調整，但機器在資源回收桶裡，所以沒有自動開機");
+  });
+});
+
+describe("已套用的開機警告", () => {
+  const appliedWarning = {
+    id: "w1", vmid: 300, status: "approved", apply_status: "applied",
+    change_type: "combined", requested_memory: 2048,
+    apply_error: "規格已套用，但自動開機失敗：boom。請到「我的資源」手動開機。",
+    created_at: "2026-12-01T00:00:00Z", applied_at: "2026-12-01T00:10:00Z",
+  };
+  const buttonByText = (text) => [...host.querySelectorAll("button")].find((b) => b.textContent.includes(text));
+
+  beforeEach(() => {
+    auth.user = { id: "a1", role: "admin" };
+    resources.getSpecs.mockResolvedValue({
+      vmid: 300, resource_type: "qemu", cpu_cores: 2, memory_mb: 2048, disk_gb: 8,
+    });
+    specRequests.listAll.mockResolvedValue({ data: [appliedWarning], count: 1 });
+  });
+
+  it("機器已經在跑時不再顯示要手動開機的警告", async () => {
+    resources.get.mockResolvedValue({ vmid: 300, status: "running", can_request_spec_change: true });
+    await render();
+    expect(host.textContent).not.toContain("SpecificationsTab.appliedWarningTitle");
+    expect(host.textContent).not.toContain("請到「我的資源」手動開機");
+  });
+
+  it("機器還關著時顯示警告，按關閉提醒後就消失", async () => {
+    resources.get.mockResolvedValue({ vmid: 300, status: "stopped", can_request_spec_change: true });
+    await render();
+    expect(host.textContent).toContain("SpecificationsTab.appliedWarningTitle");
+    await act(async () => buttonByText("SpecificationsTab.appliedWarningDismiss").click());
+    await flush();
+    expect(host.textContent).not.toContain("SpecificationsTab.appliedWarningTitle");
+  });
+});
+
+describe("interrupted 的說明", () => {
+  const interrupted = {
+    id: "r-int", vmid: 300, status: "approved", apply_status: "interrupted",
+    change_type: "combined", requested_memory: 2048, created_at: "2026-12-01T00:00:00Z",
+  };
+
+  beforeEach(() => {
+    resources.getSpecs.mockResolvedValue({
+      vmid: 300, resource_type: "lxc", cpu_cores: 2, memory_mb: 1024, disk_gb: 8,
+    });
+  });
+
+  it("鎖定期內沒有套用鈕時，說明在等保護期結束而不是叫重新套用", async () => {
+    specRequests.listMy.mockResolvedValue({ data: [{ ...interrupted, can_apply: false, can_cancel: false }] });
+    await render();
+    expect(host.textContent).toContain("SpecificationsTab.noticeInterruptedWaiting");
+    expect([...host.querySelectorAll("button")].some((b) => b.textContent.includes("SpecificationsTab.reapply"))).toBe(false);
+  });
+
+  it("可以套用時維持原本的重新套用說明", async () => {
+    specRequests.listMy.mockResolvedValue({ data: [{ ...interrupted, can_apply: true, can_cancel: true }] });
+    await render();
+    expect(host.textContent).not.toContain("SpecificationsTab.noticeInterruptedWaiting");
+    expect(host.textContent).toContain("SpecificationsTab.noticeInterrupted");
+  });
+});
+
+describe("目前規格超過後端上限", () => {
+  beforeEach(() => {
+    resources.getSpecs.mockResolvedValue({
+      vmid: 300, resource_type: "lxc", cpu_cores: 48, memory_mb: 131072, disk_gb: 8,
+    });
+  });
+
+  it("記憶體填 96 GB 時夾到 64 GB 並說明調整上限", async () => {
+    await render();
+    expect(host.textContent).toContain("SpecificationsTab.backendCapMemory");
+    expect(host.querySelector("#spec-memory").max).toBe("65536");
+    const input = host.querySelector('input[type="number"][aria-label="SpecificationsTab.memoryLabel"]');
+    await act(async () => {
+      valueSetter(input).call(input, "96");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => input.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+    await flush();
+    expect(host.querySelector("#spec-memory").value).toBe("65536");
+    await typeReason("需要更多記憶體跑課程作業");
+    await submit();
+    expect(specRequests.create.mock.calls[0][0].requested_memory).toBe(65536);
+  });
+
+  it("核心填 40 時夾到 32 並說明調整上限", async () => {
+    await render();
+    expect(host.textContent).toContain("SpecificationsTab.backendCapCores");
+    expect(host.querySelector("#spec-cores").max).toBe("32");
+    const input = coresNumberInput();
+    await act(async () => {
+      valueSetter(input).call(input, "40");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => input.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+    await flush();
+    expect(coresNumberInput().value).toBe("32");
+    await typeReason("需要更多核心跑課程作業");
+    await submit();
+    expect(specRequests.create.mock.calls[0][0].requested_cpu).toBe(32);
+  });
+});
+
+describe("拉桿還原為目前值", () => {
+  it("不限核心動過拉桿後按還原，送單不帶 requested_cpu", async () => {
+    resources.getSpecs.mockResolvedValue({
+      vmid: 300, resource_type: "lxc", cpu_cores: null, memory_mb: 512, disk_gb: 8,
+    });
+    await render();
+    await slide("spec-cores", 2);
+    const reset = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("SpecificationsTab.resetToCurrent"));
+    expect(reset).toBeTruthy();
+    await act(async () => reset.click());
+    await flush();
+    expect(coresNumberInput().value).toBe("");
+    await slide("spec-memory", 1024);
+    await typeReason("需要更多記憶體跑課程作業");
+    await submit();
+    expect(specRequests.create.mock.calls[0][0].requested_cpu).toBeUndefined();
+    expect(specRequests.create.mock.calls[0][0].requested_memory).toBe(1024);
+  });
+
+  it("清空核心數字框等於回到不限", async () => {
+    resources.getSpecs.mockResolvedValue({
+      vmid: 300, resource_type: "lxc", cpu_cores: null, memory_mb: 512, disk_gb: 8,
+    });
+    await render();
+    await slide("spec-cores", 4);
+    expect(coresNumberInput().value).toBe("4");
+    const input = coresNumberInput();
+    await act(async () => {
+      valueSetter(input).call(input, "");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(coresNumberInput().value).toBe("");
+    await slide("spec-memory", 1024);
+    await typeReason("需要更多記憶體跑課程作業");
+    await submit();
+    expect(specRequests.create.mock.calls[0][0].requested_cpu).toBeUndefined();
+  });
+
+  it("目前記憶體不是 512 倍數時，動過拉桿後按還原就能送回原值", async () => {
+    resources.getSpecs.mockResolvedValue({
+      vmid: 300, resource_type: "lxc", cpu_cores: 2, memory_mb: 1000, disk_gb: 8,
+    });
+    await render();
+    await slide("spec-memory", 1024);
+    const resets = [...host.querySelectorAll("button")].filter((b) => b.textContent.includes("SpecificationsTab.resetToCurrent"));
+    expect(resets).toHaveLength(1);
+    await act(async () => resets[0].click());
+    await flush();
+    await slide("spec-disk", 16);
+    await typeReason("需要更多磁碟放課程作業");
+    await submit();
+    expect(specRequests.create.mock.calls[0][0].requested_memory).toBeUndefined();
+    expect(specRequests.create.mock.calls[0][0].requested_disk).toBe(16);
+  });
+});
+
+describe("管理員直接改執行中 VM", () => {
+  beforeEach(() => {
+    auth.user = { id: "a1", role: "admin" };
+    resources.getSpecs.mockResolvedValue({
+      vmid: 300, resource_type: "qemu", cpu_cores: 2, memory_mb: 1024, disk_gb: 8,
+    });
+    resources.get.mockResolvedValue({ vmid: 300, status: "running", can_request_spec_change: true });
+  });
+
+  it("套用成功後草稿清掉並提示需重開機，/specs 仍回舊值也不會留著變更標籤", async () => {
+    await render();
+    await slide("spec-memory", 2048);
+    expect(host.querySelector("#spec-memory").value).toBe("2048");
+    await submit();
+    expect(resources.updateSpecDirect).toHaveBeenCalledTimes(1);
+    /* 重抓仍是舊的生效值（1024），但拉桿回到目前值、不再顯示差異 */
+    expect(host.querySelector("#spec-memory").value).toBe("1024");
+    expect(host.textContent).not.toContain("SpecificationsTab.deltaGb");
+    expect(host.textContent).toContain("SpecificationsTab.pendingRebootNotice");
+    await submit();
+    expect(resources.updateSpecDirect).toHaveBeenCalledTimes(1);
+    expect(toastApi.error).toHaveBeenCalledWith("SpecificationsTab.noChanges");
+  });
+});
+
+describe("申請清單狀態不明", () => {
+  beforeEach(() => {
+    resources.getSpecs.mockResolvedValue({
+      vmid: 300, resource_type: "lxc", cpu_cores: 2, memory_mb: 1024, disk_gb: 8,
+    });
+  });
+
+  it("讀取失敗時鎖住表單但說明寫無法確認，並提供重試", async () => {
+    specRequests.listMy.mockRejectedValue(new Error("list unavailable"));
+    await render();
+    expect(host.textContent).toContain("SpecificationsTab.descRequestsUnknown");
+    expect(host.textContent).not.toContain("SpecificationsTab.descLocked");
+    expect(host.querySelector("#spec-cores").disabled).toBe(true);
+    const retry = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("SpecificationsTab.retryRequests"));
+    expect(retry).toBeTruthy();
+
+    specRequests.listMy.mockResolvedValue({ data: [] });
+    await act(async () => retry.click());
+    await flush();
+    await flush();
+    expect(host.textContent).toContain("SpecificationsTab.descUser");
+    expect(host.querySelector("#spec-cores").disabled).toBe(false);
+  });
+
+  it("還沒載好時維持一般說明，不寫成已有處理中的申請", async () => {
+    specRequests.listMy.mockReturnValue(new Promise(() => {}));
+    await render();
+    expect(host.textContent).toContain("SpecificationsTab.descUser");
+    expect(host.textContent).not.toContain("SpecificationsTab.descLocked");
+    expect(host.querySelector("#spec-cores").disabled).toBe(true);
+  });
+
+  it("管理員清單讀取失敗時也不寫成已有處理中的申請", async () => {
+    auth.user = { id: "a1", role: "admin" };
+    specRequests.listAll.mockRejectedValue(new Error("list unavailable"));
+    await render();
+    expect(host.textContent).toContain("SpecificationsTab.descRequestsUnknown");
+    expect(host.textContent).not.toContain("SpecificationsTab.adminLockedDesc");
+    expect(host.querySelector("#spec-cores").disabled).toBe(true);
   });
 });

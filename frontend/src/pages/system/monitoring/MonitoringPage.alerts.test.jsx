@@ -9,13 +9,14 @@ import { monitoringKeys } from "../../../queries/monitoring";
 const mocks = vi.hoisted(() => ({
   listAlerts: vi.fn(),
   ackAlert: vi.fn(),
+  getNodeRrd: vi.fn(),
   /* 穩定參照：載入函式不依賴 t，但仍避免每次 render 換新 */
   t: (key, params) => (params?.name ? `${key}:${params.name}` : key),
   toast: { success: vi.fn(), error: vi.fn() },
 }));
 
 vi.mock("../../../services/monitoring", () => ({
-  MonitoringService: { listAlerts: mocks.listAlerts, ackAlert: mocks.ackAlert },
+  MonitoringService: { listAlerts: mocks.listAlerts, ackAlert: mocks.ackAlert, getNodeRrd: mocks.getNodeRrd },
 }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 vi.mock("../../../hooks/usePveOverview", () => ({ default: () => ({}) }));
@@ -27,7 +28,7 @@ vi.mock("react-i18next", async (importOriginal) => ({
   useTranslation: () => ({ t: mocks.t }),
 }));
 
-const { AlertsCard } = await import("./MonitoringPage");
+const { AlertsCard, NodeTrends } = await import("./MonitoringPage");
 
 const BASE = {
   scope: "vm",
@@ -88,14 +89,46 @@ test("無法判定叢集（平台告警、舊資料）時不顯示叢集標籤",
   expect(host.textContent).not.toContain("MonitoringPage.alertCluster");
 });
 
-test("首次就抓不到告警時顯示空狀態並回報 0 筆，不卡在載入中", async () => {
-  mocks.listAlerts.mockRejectedValue(new Error("503"));
+test("首次就抓不到告警時顯示錯誤狀態且不回報 0 筆，按重試成功後才顯示空狀態", async () => {
+  mocks.listAlerts
+    .mockRejectedValueOnce(new Error("503"))
+    .mockResolvedValueOnce([]);
   const onCountChange = vi.fn();
   await act(async () => root.render(withQueryClient(<AlertsCard onCountChange={onCountChange} />)));
   await flush();
 
+  /* 讀取失敗不能說成沒有警告，角標也不知道筆數 */
+  expect(host.textContent).not.toContain("MonitoringPage.emptyNoAlerts");
+  expect(host.textContent).toContain("Error.title");
+  expect(onCountChange).not.toHaveBeenCalled();
+
+  const retryButton = [...host.querySelectorAll("button")].find((button) => button.textContent.includes("Error.retry"));
+  await act(async () => retryButton.click());
+  await flush();
+
   expect(host.textContent).toContain("MonitoringPage.emptyNoAlerts");
   expect(onCountChange).toHaveBeenLastCalledWith(0);
+});
+
+test("VM 告警的訊息放在第二行顯示（含挖礦處置結果與人工確認說明）", async () => {
+  const message = "疑似挖礦：VMID 10388 過去 24 小時平均 CPU 97.0%，已存證，未自動暫停；讀不到顯卡狀態，未自動暫停，請人工確認";
+  mocks.listAlerts.mockResolvedValue([
+    { ...BASE, id: "m1", target: "10388", message },
+  ]);
+  await act(async () => root.render(withQueryClient(<AlertsCard />)));
+  await flush();
+
+  expect(host.textContent).toContain(message);
+  expect(host.textContent).toContain("97%");
+});
+
+test("節點趨勢首次就抓不到時顯示錯誤狀態，不說成沒有趨勢資料", async () => {
+  mocks.getNodeRrd.mockRejectedValueOnce(new Error("503"));
+  await act(async () => root.render(withQueryClient(<NodeTrends node="pve1" />)));
+  await flush();
+
+  expect(host.textContent).not.toContain("MonitoringPage.noTrendData");
+  expect(host.textContent).toContain("Error.title");
 });
 
 test("背景刷新失敗沿用上一份清單", async () => {

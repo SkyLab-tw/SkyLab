@@ -66,16 +66,51 @@ describe("templatesPollInterval", () => {
 });
 
 describe("useTemplatesQuery", () => {
-  test("caches the template array (not the { data } envelope) so update() can patch a row", async () => {
+  test("caches the template array (not the { data } envelope)", async () => {
     mocks.list.mockResolvedValue({ data: [{ id: "t1", status: "ready" }, { id: "t2", status: "ready" }] });
     await act(async () => { root.render(withQueryClient(<ListProbe />)); });
     await flush();
     expect(seen.data).toEqual([{ id: "t1", status: "ready" }, { id: "t2", status: "ready" }]);
-
-    await act(async () => { seen.updater.update({ id: "t2", status: "updating" }); });
-    await flush();
-    expect(seen.data).toEqual([{ id: "t1", status: "ready" }, { id: "t2", status: "updating" }]);
     expect(mocks.list).toHaveBeenCalledTimes(1);
+  });
+});
+
+function ListAndAttachmentsProbe({ templateId }) {
+  const listQuery = useTemplatesQuery();
+  const attachmentsQuery = useTemplateAttachmentsQuery(templateId);
+  const updater = useTemplateCacheUpdater();
+  seen = { list: listQuery.data, attachments: attachmentsQuery.data, updater };
+  return null;
+}
+
+describe("attachment changes keep the list attachment_count in sync", () => {
+  test("addAttachment()/removeAttachment() adjust the list row without refetching either query", async () => {
+    mocks.list.mockResolvedValue({
+      data: [
+        { id: "tpl-1", status: "ready", attachment_count: 0 },
+        { id: "tpl-2", status: "ready", attachment_count: 2 },
+      ],
+    });
+    mocks.listAttachments.mockResolvedValue({ data: [] });
+    await act(async () => { root.render(withQueryClient(<ListAndAttachmentsProbe templateId="tpl-1" />)); });
+    await flush();
+    expect(seen.list).toEqual([
+      { id: "tpl-1", status: "ready", attachment_count: 0 },
+      { id: "tpl-2", status: "ready", attachment_count: 2 },
+    ]);
+
+    await act(async () => { await seen.updater.addAttachment("tpl-1", { id: "a" }); });
+    await flush();
+    expect(seen.attachments).toEqual([{ id: "a" }]);
+    expect(seen.list.find((t) => t.id === "tpl-1").attachment_count).toBe(1);
+    expect(seen.list.find((t) => t.id === "tpl-2").attachment_count).toBe(2);
+
+    await act(async () => { await seen.updater.removeAttachment("tpl-1", "a"); });
+    await flush();
+    expect(seen.attachments).toEqual([]);
+    expect(seen.list.find((t) => t.id === "tpl-1").attachment_count).toBe(0);
+    expect(mocks.list).toHaveBeenCalledTimes(1);
+    expect(mocks.listAttachments).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -206,7 +206,8 @@ export default function ConnectionEdge(props) {
         {...hoverHandlers}
       />
 
-      {/* 主流向路徑（動畫虛線） */}
+      {/* 主流向路徑（動畫虛線）：指標事件一律交給後面的透明寬路徑，
+          否則滑到線的正中央時指標目標會換成這條路徑，滑過狀態跟著消失 */}
       <path
         id={id}
         d={edgePath}
@@ -222,8 +223,8 @@ export default function ConnectionEdge(props) {
           opacity: 0.9,
           transition: "stroke 0.2s",
           cursor,
+          pointerEvents: "none",
         }}
-        onClick={select}
       />
 
       {/* 線上沒空位、標籤移到旁邊時，拉一條細線指回這條線，才看得出標籤是誰的 */}

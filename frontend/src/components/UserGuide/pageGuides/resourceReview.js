@@ -23,13 +23,15 @@ export const RESOURCE_REVIEW_GUIDES = {
     titleKey: "UserGuide.requestReview.title",
     steps: [
       { selector: '[data-page-guide="header"]', titleKey: "UserGuide.requestReview.intro.title", textKey: "UserGuide.requestReview.intro.text" },
-      { selector: '[data-guide-tab="request-review-pending"]', activateSelector: '[data-guide-tab="request-review-pending"]', titleKey: "UserGuide.requestReview.tabs.title", textKey: "UserGuide.requestReview.tabs.text" },
+      /* 只指著分頁按鈕，不替使用者切：切分頁會清空審核備註 */
+      { selector: '[data-guide-tab="request-review-pending"]', titleKey: "UserGuide.requestReview.tabs.title", textKey: "UserGuide.requestReview.tabs.text" },
       { selector: '[data-guide="request-review-list"]', titleKey: "UserGuide.requestReview.list.title", textKey: "UserGuide.requestReview.list.text" },
       /* 勾選框只在有待審申請時出現 */
       { selector: '[data-guide="request-review-row-select"]', conditionSelector: '[data-guide="request-review-row-select"]', deferred: true, titleKey: "UserGuide.requestReview.batch.title", textKey: "UserGuide.requestReview.batch.text" },
-      /* 點第一筆只是選取查看（會讀取資源評估），不會送出審核 */
-      { selector: '[data-guide="request-review-detail"]', activateSelector: '[data-guide="request-review-row"]', titleKey: "UserGuide.requestReview.detail.title", textKey: "UserGuide.requestReview.detail.text" },
-      { selector: '[data-guide="request-review-decision"]', conditionSelector: '[data-guide="request-review-row"]', deferred: true, titleKey: "UserGuide.requestReview.decision.title", textKey: "UserGuide.requestReview.decision.text" },
+      /* 只指著詳情欄，不點清單列：點列在已勾選時會改動批量勾選，否則會換選取並清空備註 */
+      { selector: '[data-guide="request-review-detail"]', titleKey: "UserGuide.requestReview.detail.title", textKey: "UserGuide.requestReview.detail.text" },
+      /* 決定列只有選到待審申請時才有，條件指自己，不用清單列代判 */
+      { selector: '[data-guide="request-review-decision"]', conditionSelector: '[data-guide="request-review-decision"]', deferred: true, titleKey: "UserGuide.requestReview.decision.title", textKey: "UserGuide.requestReview.decision.text" },
     ],
   },
   "gpu-management": {
@@ -49,12 +51,14 @@ export const RESOURCE_REVIEW_GUIDES = {
     titleKey: "UserGuide.batchReview.title",
     steps: [
       { selector: '[data-page-guide="header"]', titleKey: "UserGuide.batchReview.intro.title", textKey: "UserGuide.batchReview.intro.text" },
-      { selector: '[data-guide-tab="batch-review-pending"]', activateSelector: '[data-guide-tab="batch-review-pending"]', titleKey: "UserGuide.batchReview.tabs.title", textKey: "UserGuide.batchReview.tabs.text" },
+      /* 只指著分頁按鈕，不替使用者切：切分頁會清空審核備註 */
+      { selector: '[data-guide-tab="batch-review-pending"]', titleKey: "UserGuide.batchReview.tabs.title", textKey: "UserGuide.batchReview.tabs.text" },
       { selector: '[data-guide="batch-review-search"]', titleKey: "UserGuide.batchReview.search.title", textKey: "UserGuide.batchReview.search.text" },
       { selector: '[data-guide="batch-review-list"]', titleKey: "UserGuide.batchReview.list.title", textKey: "UserGuide.batchReview.list.text" },
-      /* 點第一筆只是選取查看，核准／駁回另有確認框，導覽不會碰 */
-      { selector: '[data-guide="batch-review-detail"]', activateSelector: '[data-guide="batch-review-row"]', titleKey: "UserGuide.batchReview.detail.title", textKey: "UserGuide.batchReview.detail.text" },
-      { selector: '[data-guide="batch-review-decision"]', conditionSelector: '[data-guide="batch-review-row"]', deferred: true, titleKey: "UserGuide.batchReview.decision.title", textKey: "UserGuide.batchReview.decision.text" },
+      /* 只指著詳情欄，不點清單列：點列會換選取並清空審核備註 */
+      { selector: '[data-guide="batch-review-detail"]', titleKey: "UserGuide.batchReview.detail.title", textKey: "UserGuide.batchReview.detail.text" },
+      /* 決定列只有選到待審批次時才有，條件指自己，不用清單列代判 */
+      { selector: '[data-guide="batch-review-decision"]', conditionSelector: '[data-guide="batch-review-decision"]', deferred: true, titleKey: "UserGuide.batchReview.decision.title", textKey: "UserGuide.batchReview.decision.text" },
     ],
   },
 };

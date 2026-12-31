@@ -1,7 +1,74 @@
 import { apiDelete, apiDeleteJson, apiGet, apiGetBlob, apiPost, apiPut } from "./api";
+import { joinClauses } from "../utils/joinList";
+
+/** 會同步等 PVE 任務結束的請求（電源、快照、憑證、放大磁碟、批次操作）：
+ * 後端在租約內逐台等任務，15 秒預設逾時會在操作還沒做完時先中止等待，
+ * 放寬到略低於代理的 130 秒上限 */
+export const PVE_TASK_TIMEOUT_MS = 120_000;
+const pveTask = { timeoutMs: PVE_TASK_TIMEOUT_MS };
+
+/** 重設登入密碼：執行中的 VM 要等 PVE 的重開機任務結束，租約等待上限是 300 秒，
+ * 15 秒預設與 120 秒的一般 PVE 任務上限都會在還沒做完時先中止等待。
+ * 單獨放寬到 320 秒（300 秒上限＋取得租約與回應的餘裕）；萬一仍逾時，
+ * 呼叫端以警告提示「仍在套用」並重抓憑證，不說成失敗 */
+export const RESET_PASSWORD_TIMEOUT_MS = 320_000;
+const resetPasswordTimeout = { timeoutMs: RESET_PASSWORD_TIMEOUT_MS };
 
 /** 每批台數：10 台 LXC 開機（含補金鑰／密碼／防火牆）遠低於代理逾時 */
 export const BATCH_CHUNK_SIZE = 10;
+
+/** 關機一批只送一台：要等客體真的關好才算完（約 60 秒上限），
+ * 一批多台會在後端逐台等到超過前端 120 秒逾時與代理 130 秒上限，
+ * 整批被誤報失敗。台數仍照序送，只是每台分開計時。 */
+export const SHUTDOWN_BATCH_CHUNK_SIZE = 1;
+
+/**
+ * 把批次逐台結果分成成功、真正失敗、結果未知三類的 vmid。
+ * 結果未知只來自逾時等「不知道後端有沒有做完」的情況：不算失敗，
+ * 也不保留勾選（後端仍在執行，重送會重複執行），呼叫端要重抓狀態確認。
+ */
+export function partitionBatchResults(results) {
+  const succeeded = [];
+  const failed = [];
+  const unknown = [];
+  for (const item of results ?? []) {
+    if (item?.success) succeeded.push(item.vmid);
+    else if (item?.unknown) unknown.push(item.vmid);
+    else failed.push(item.vmid);
+  }
+  return { succeeded, failed, unknown };
+}
+
+/**
+ * 批次結果的台數。`failed` 只算真正失敗的：batchActionInChunks 的 failed
+ * 把結果未知的也算進去，有逐台結果時以逐台結果為準，否則用 failed 扣掉 unknown。
+ */
+export function batchOutcomeCounts(res) {
+  const results = Array.isArray(res?.results) && res.results.length ? res.results : null;
+  if (results) {
+    const partition = partitionBatchResults(results);
+    return {
+      succeeded: partition.succeeded.length,
+      failed: partition.failed.length,
+      unknown: partition.unknown.length,
+    };
+  }
+  const succeeded = res?.succeeded ?? 0;
+  const unknown = res?.unknown ?? 0;
+  return { succeeded, failed: Math.max(0, (res?.failed ?? 0) - unknown), unknown };
+}
+
+/**
+ * 結果未知的警告文案（批次電源操作的四個呼叫端共用）：接在呼叫端自己的
+ * 基本提示後面，說明這幾台仍在處理、狀態會自動更新；沒有未知時回傳原提示。
+ */
+export function withBatchUnknownNotice(t, baseMessage, unknown) {
+  if (!unknown) return baseMessage;
+  return joinClauses([
+    baseMessage,
+    t("BatchResult.unknownStillProcessing", { ns: "common", count: unknown }),
+  ]);
+}
 
 export const ResourcesService = {
   /** 克隆機來源範本的使用手冊（資源擁有者即可，不受範本可見範圍影響） */
@@ -33,27 +100,27 @@ export const ResourcesService = {
 
   /** 啟動 */
   start(vmid) {
-    return apiPost(`/api/v1/resources/${vmid}/start`, {});
+    return apiPost(`/api/v1/resources/${vmid}/start`, {}, pveTask);
   },
 
   /** 強制停止 */
   stop(vmid) {
-    return apiPost(`/api/v1/resources/${vmid}/stop`, {});
+    return apiPost(`/api/v1/resources/${vmid}/stop`, {}, pveTask);
   },
 
   /** 正常關機 */
   shutdown(vmid) {
-    return apiPost(`/api/v1/resources/${vmid}/shutdown`, {});
+    return apiPost(`/api/v1/resources/${vmid}/shutdown`, {}, pveTask);
   },
 
   /** 重新啟動 */
   reboot(vmid) {
-    return apiPost(`/api/v1/resources/${vmid}/reboot`, {});
+    return apiPost(`/api/v1/resources/${vmid}/reboot`, {}, pveTask);
   },
 
   /** 強制重置 */
   reset(vmid) {
-    return apiPost(`/api/v1/resources/${vmid}/reset`, {});
+    return apiPost(`/api/v1/resources/${vmid}/reset`, {}, pveTask);
   },
 
   /** 刪除（非同步，返回 202） */
@@ -63,7 +130,7 @@ export const ResourcesService = {
 
   /** 批次操作（action: start|stop|shutdown|reboot|reset|delete）→ { succeeded, failed } */
   batchAction(vmids, action) {
-    return apiPost("/api/v1/resources/batch", { vmids, action });
+    return apiPost("/api/v1/resources/batch", { vmids, action }, pveTask);
   },
 
   /**
@@ -73,7 +140,14 @@ export const ResourcesService = {
    * 密碼與防火牆），整班一起送會撞到代理的 130 秒逾時。拆小批依序送，
    * 某一批請求失敗只記成那批失敗，其餘照送。
    */
-  async batchActionInChunks(vmids, action, { chunkSize = BATCH_CHUNK_SIZE, onProgress } = {}) {
+  async batchActionInChunks(
+    vmids,
+    action,
+    {
+      chunkSize = action === "shutdown" ? SHUTDOWN_BATCH_CHUNK_SIZE : BATCH_CHUNK_SIZE,
+      onProgress,
+    } = {},
+  ) {
     const results = [];
     for (let index = 0; index < vmids.length; index += chunkSize) {
       const chunk = vmids.slice(index, index + chunkSize);
@@ -82,20 +156,21 @@ export const ResourcesService = {
         results.push(...(response?.results ?? []));
       } catch (error) {
         const message = error?.message ?? "Request failed";
-        results.push(...chunk.map((vmid) => ({ vmid, success: false, message })));
+        /* 逾時只代表瀏覽器等不及，後端同步路由仍會跑完：標成結果未知，
+         * 不要和真的失敗混為一談（failed 仍計入，避免呼叫端誤報全部成功） */
+        const unknown = error?.timeout === true || error?.status === 408;
+        results.push(
+          ...chunk.map((vmid) => ({ vmid, success: false, message, ...(unknown ? { unknown: true } : {}) })),
+        );
       }
       onProgress?.({ done: Math.min(index + chunkSize, vmids.length), total: vmids.length });
     }
     const succeeded = results.filter((item) => item.success).length;
-    return { total: results.length, succeeded, failed: results.length - succeeded, results };
+    const unknown = results.filter((item) => item.unknown).length;
+    return { total: results.length, succeeded, failed: results.length - succeeded, unknown, results };
   },
 
-  /** 練習階段狀態（自動關機／到期警告用）→ { should_warn, warn_reason, ... } */
-  sessionStatus(vmid) {
-    return apiGet(`/api/v1/resources/${vmid}/session-status`);
-  },
-
-  /** 本人所有執行中機器的練習階段狀態（一次取回，取代逐台 sessionStatus） */
+  /** 本人所有執行中機器的練習階段狀態（一次取回） */
   mySessionStatuses() {
     return apiGet("/api/v1/resources/my/session-status");
   },
@@ -153,13 +228,14 @@ export const ResourcesService = {
 
   /** 建立快照（body: { snapname, description, vmstate }） */
   createSnapshot(vmid, body) {
-    return apiPost(`/api/v1/resources/${vmid}/snapshots`, body);
+    return apiPost(`/api/v1/resources/${vmid}/snapshots`, body, pveTask);
   },
 
   /** 刪除快照 */
   deleteSnapshot(vmid, snapname) {
     return apiDelete(
       `/api/v1/resources/${vmid}/snapshots/${encodeURIComponent(snapname)}`,
+      pveTask,
     );
   },
 
@@ -168,12 +244,13 @@ export const ResourcesService = {
     return apiPost(
       `/api/v1/resources/${vmid}/snapshots/${encodeURIComponent(snapname)}/rollback`,
       {},
+      pveTask,
     );
   },
 
   /** 管理員直改規格（body: { cores, memory, requested_disk? }；disk_size 已停用） */
   updateSpecDirect(vmid, body) {
-    return apiPut(`/api/v1/resources/${vmid}/spec/direct`, body);
+    return apiPut(`/api/v1/resources/${vmid}/spec/direct`, body, pveTask);
   },
 
   /**
@@ -191,7 +268,7 @@ export const ResourcesService = {
 
   /** 建立初始快照（教師/管理員） */
   createInitSnapshot(vmid) {
-    return apiPost(`/api/v1/resources/${vmid}/init-snapshot`, {});
+    return apiPost(`/api/v1/resources/${vmid}/init-snapshot`, {}, pveTask);
   },
 
   /* ── 備份（快照不能用的機器以備份當還原點；備份與還原都是背景任務） ── */
@@ -282,28 +359,40 @@ export const ResourcesService = {
 
   /** 重設登入密碼（password 留空由系統產生）→ { password, applied_immediately, rebooting, message }；執行中的 VM 會自動重新開機套用 */
   resetPassword(vmid, password) {
-    return apiPost(`/api/v1/resources/${vmid}/credentials/reset-password`, {
-      password: password || null,
-    });
+    return apiPost(
+      `/api/v1/resources/${vmid}/credentials/reset-password`,
+      {
+        password: password || null,
+      },
+      resetPasswordTimeout,
+    );
   },
 
   /** 重新產生平台 SSH 金鑰 → { ssh_public_key, ssh_private_key, ... } */
   regenerateSshKey(vmid) {
-    return apiPost(`/api/v1/resources/${vmid}/credentials/regenerate-ssh-key`, {});
+    return apiPost(`/api/v1/resources/${vmid}/credentials/regenerate-ssh-key`, {}, pveTask);
   },
 
   /** 匯入自己的公鑰 */
   addAuthorizedKey(vmid, publicKey) {
-    return apiPost(`/api/v1/resources/${vmid}/credentials/authorized-keys`, {
-      public_key: publicKey,
-    });
+    return apiPost(
+      `/api/v1/resources/${vmid}/credentials/authorized-keys`,
+      {
+        public_key: publicKey,
+      },
+      pveTask,
+    );
   },
 
   /** 移除一把授權公鑰（平台金鑰不可移除） */
   removeAuthorizedKey(vmid, publicKey) {
-    return apiDeleteJson(`/api/v1/resources/${vmid}/credentials/authorized-keys`, {
-      public_key: publicKey,
-    });
+    return apiDeleteJson(
+      `/api/v1/resources/${vmid}/credentials/authorized-keys`,
+      {
+        public_key: publicKey,
+      },
+      pveTask,
+    );
   },
 
   /** 共享名單 */

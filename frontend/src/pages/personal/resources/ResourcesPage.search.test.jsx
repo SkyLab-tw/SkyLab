@@ -58,8 +58,8 @@ async function search(value) {
   });
 }
 
-/* 表格裡每一列的名稱（strong）照畫面順序 */
-const rowNames = () => [...host.querySelectorAll("tbody tr > td:first-child strong")].map((el) => el.textContent);
+/* 表格裡每一列的名稱照畫面順序：可進詳情的名稱是按鈕，其他列仍是 strong */
+const rowNames = () => [...host.querySelectorAll('tbody tr > td:first-child :is(strong, [data-guide="resource-open-detail"])')].map((el) => el.textContent);
 
 /* 後端已依建立時間新到舊排好：web-new 最新 */
 const RESOURCES = [

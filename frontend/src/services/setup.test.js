@@ -4,7 +4,7 @@
  */
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { SetupService } from "./setup";
+import { SetupService, proxmoxTimeoutMs } from "./setup";
 
 function fakeStorage() {
   const m = new Map();
@@ -57,13 +57,25 @@ describe("SetupService", () => {
 
   test("testProxmox 與 createProxmox 各走自己的端點", async () => {
     fetchMock.mockResolvedValue(jsonRes(200, { success: true, nodes: [] }));
+    const testBody = { host: "pve", user: "root@pam", password: "x" };
+    const createBody = { name: "lab", host: "pve", user: "root@pam", password: "x" };
 
-    await SetupService.testProxmox({ host: "pve", user: "root@pam", password: "x" });
-    await SetupService.createProxmox({ name: "lab", host: "pve", user: "root@pam", password: "x" });
+    await SetupService.testProxmox(testBody);
+    await SetupService.createProxmox(createBody);
 
-    expect(fetchMock.mock.calls[0][0]).toContain("/api/v1/setup/proxmox/test");
-    expect(fetchMock.mock.calls[1][0]).toContain("/api/v1/setup/proxmox");
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/api\/v1\/setup\/proxmox\/test$/);
+    expect(fetchMock.mock.calls[0][1].method).toBe("POST");
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(testBody);
+    expect(fetchMock.mock.calls[1][0]).toMatch(/\/api\/v1\/setup\/proxmox$/);
     expect(fetchMock.mock.calls[1][1].method).toBe("POST");
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual(createBody);
+  });
+
+  test("proxmoxTimeoutMs 依 api_timeout 放寬，不再固定 90 秒", () => {
+    expect(proxmoxTimeoutMs()).toBe(90_000);
+    expect(proxmoxTimeoutMs({ api_timeout: 30 })).toBe(90_000);
+    expect(proxmoxTimeoutMs({ api_timeout: 120 })).toBe(270_000);
+    expect(proxmoxTimeoutMs({ api_timeout: 300 })).toBe(630_000);
   });
 
   test("configureSubnet 走 POST /setup/subnet", async () => {

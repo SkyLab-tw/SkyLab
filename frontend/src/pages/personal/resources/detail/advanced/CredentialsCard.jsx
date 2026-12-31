@@ -174,6 +174,22 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
   /* 卸載時清掉「已複製」的還原計時器，不讓已消失的元件被 setState */
   useEffect(() => () => clearTimeout(copiedTimerRef.current), []);
 
+  /* 憑證查詢不輪詢、切回視窗也不重抓：機器可能在別處開了機，
+     這裡的 running 會停在舊值。切回這個分頁時主動重抓，
+     免得按鈕停用狀態與重開機警告跟著舊值走 */
+  useEffect(() => {
+    const refresh = () => { void detailCache.invalidateCredentials(vmid); };
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "hidden") refresh();
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [vmid]);
+
   const copy = async (text) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -184,6 +200,15 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
       toast.error(t("CredentialsCard.copyFailed"));
     }
   };
+
+  /* 開對話框前先取一次最新狀態：重開機警告要看當下是不是執行中，
+     不能用掛載時那份可能已過期的 running 判斷 */
+  async function openPasswordDialog() {
+    if (passwordResetBlocked) return;
+    const result = await infoQuery.refetch();
+    if (result?.data?.supports_password_reset === false) return;
+    setShowPassword(true);
+  }
 
   async function handleResetPassword(password) {
     setBusy(true);
@@ -199,7 +224,15 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
       toast.success(res.message);
       await reloadAfterChange();
     } catch (err) {
-      toast.error(err?.message ?? t("CredentialsCard.resetFailed"));
+      if (err?.timeout || err?.status === 408) {
+        /* 逾時不代表失敗：後端可能還在等機器重開，密碼已寫入、只是回應還沒回來。
+           關掉對話框避免重按（會撞到還在占用的租約），改提示稍後到總覽確認並重抓 */
+        setShowPassword(false);
+        toast.warning(t("CredentialsCard.resetTimeout"));
+        await reloadAfterChange();
+      } else {
+        toast.error(err?.message ?? t("CredentialsCard.resetFailed"));
+      }
     } finally {
       setBusy(false);
     }
@@ -208,7 +241,11 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
   async function handleRegenerateKey() {
     const ok = await confirm({
       title: t("CredentialsCard.regenerateTitle"),
-      message: t("CredentialsCard.regenerateMessage"),
+      /* QEMU 只改 PVE 的 sshkeys 清單，機器內的 authorized_keys 要重新開機
+         並經 guest agent 清理才會移除舊金鑰，不能跟 LXC 一樣說立刻失效 */
+      message: t(info?.resource_type === "qemu"
+        ? "CredentialsCard.regenerateMessageQemu"
+        : "CredentialsCard.regenerateMessage"),
       danger: true,
     });
     if (!ok) return;
@@ -224,7 +261,13 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
       toast.success(res.message);
       await reloadAfterChange();
     } catch (err) {
-      toast.error(err?.message ?? t("CredentialsCard.regenerateFailed"));
+      if (err?.timeout || err?.status === 408) {
+        /* 逾時只代表瀏覽器等不及，後端可能還在寫容器內的金鑰：重抓憑證並提示可能仍在套用，不要當成失敗 */
+        toast.warning(t("CredentialsCard.keyChangeTimeout"));
+        await reloadAfterChange();
+      } else {
+        toast.error(err?.message ?? t("CredentialsCard.regenerateFailed"));
+      }
     } finally {
       setBusy(false);
     }
@@ -241,7 +284,13 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
       setNewKey("");
       toast.success(res.message);
     } catch (err) {
-      toast.error(err?.message ?? t("CredentialsCard.addKeyFailed"));
+      if (err?.timeout || err?.status === 408) {
+        /* 逾時只代表瀏覽器等不及，後端可能還在寫容器內的金鑰：重抓憑證並提示可能仍在套用，不要當成失敗 */
+        toast.warning(t("CredentialsCard.keyChangeTimeout"));
+        await reloadAfterChange();
+      } else {
+        toast.error(err?.message ?? t("CredentialsCard.addKeyFailed"));
+      }
     } finally {
       setBusy(false);
     }
@@ -250,7 +299,11 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
   async function handleRemoveKey(key) {
     const ok = await confirm({
       title: t("CredentialsCard.removeKeyTitle"),
-      message: t("CredentialsCard.removeKeyMessage"),
+      /* 同重新產生金鑰：QEMU 的舊公鑰要重新開機並經 guest agent 清理才移除，
+         還沒清理前持有私鑰的人仍可登入 */
+      message: t(info?.resource_type === "qemu"
+        ? "CredentialsCard.removeKeyMessageQemu"
+        : "CredentialsCard.removeKeyMessage"),
       danger: true,
     });
     if (!ok) return;
@@ -260,7 +313,13 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
       await setAuthorizedKeys(res.authorized_keys);
       toast.success(res.message);
     } catch (err) {
-      toast.error(err?.message ?? t("CredentialsCard.removeKeyFailed"));
+      if (err?.timeout || err?.status === 408) {
+        /* 逾時只代表瀏覽器等不及，後端可能還在寫容器內的金鑰：重抓憑證並提示可能仍在套用，不要當成失敗 */
+        toast.warning(t("CredentialsCard.keyChangeTimeout"));
+        await reloadAfterChange();
+      } else {
+        toast.error(err?.message ?? t("CredentialsCard.removeKeyFailed"));
+      }
     } finally {
       setBusy(false);
     }
@@ -268,6 +327,7 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
 
   const platformIdentity = info?.platform_public_key ? keyIdentity(info.platform_public_key) : null;
   const requiresRunning = info?.requires_running && !info?.running;
+  const passwordResetBlocked = info?.supports_password_reset === false;
   const overviewLinkKey = info?.has_login_password
     ? "CredentialsCard.passwordWhere"
     : info?.platform_public_key
@@ -289,13 +349,19 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
               <span>{t("CredentialsCard.requiresRunning")}</span>
             </p>
           )}
+          {passwordResetBlocked && (
+            <p className={`${styles.cardDesc} ${styles.hintWarn}`}>
+              <MIcon name="warning" size={14} />
+              <span>{t("CredentialsCard.passwordResetUnsupported")}</span>
+            </p>
+          )}
           {info?.resource_type === "qemu" && (
             <p className={styles.cardDesc}>{t("CredentialsCard.cloudInitNote")}</p>
           )}
         </div>
         {info && (
           <div className={styles.headerActions}>
-            <button type="button" className={styles.btnSecondary} disabled={busy || requiresRunning} onClick={() => setShowPassword(true)}>
+            <button type="button" className={styles.btnSecondary} disabled={busy || requiresRunning || passwordResetBlocked} onClick={openPasswordDialog}>
               <MIcon name="password" size={16} />
               {t("CredentialsCard.resetPassword")}
             </button>

@@ -6,8 +6,11 @@ import LoadingState from "../../../components/LoadingState/LoadingState";
 import { useToast } from "../../../hooks/useToast";
 import { LayoutContext } from "../../../layout/layoutContext";
 import { QuickPracticeService } from "../../../services/quickPractice";
+import { isNotFound } from "../../../services/api";
 import { useQuickPracticeTemplateQuery } from "../../../queries/quickPractice";
+import { useQueryView } from "../../../hooks/useQueryLoadState";
 import { useResourceCacheUpdater } from "../../../queries/resources";
+import ErrorState from "../../../components/ErrorState/ErrorState";
 import PageHeader from "../../../components/PageHeader/PageHeader";
 import { folderTotals, nodeMemoryGb } from "./templateFolder";
 import styles from "./QuickTemplateFormPage.module.scss";
@@ -32,6 +35,7 @@ export default function QuickTemplateFormPage() {
   const { setCompactFooter } = useContext(LayoutContext);
   const [submitting, setSubmitting] = useState(false);
   const submitLockRef = useRef(false);
+  const mountedRef = useRef(true);
   const resourceCache = useResourceCacheUpdater();
 
   useEffect(() => {
@@ -39,13 +43,21 @@ export default function QuickTemplateFormPage() {
     return () => setCompactFooter(false);
   }, [setCompactFooter]);
 
-  /* 範本內容只讀一次（不輪詢）；載不到就當成找不到這個環境 */
-  const templateQuery = useQuickPracticeTemplateQuery(id);
-  const template = templateQuery.data ?? null;
-  const loading = id != null && templateQuery.data === undefined
-    && (templateQuery.isPending || templateQuery.isFetching);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
-  const onBack = () => navigate(location.state?.from ?? "/dashboard");
+  /* 範本內容只讀一次（不輪詢）；錯誤畫面用 useQueryView，背景重試期間不閃回載入中 */
+  const templateQuery = useQuickPracticeTemplateQuery(id);
+  const { loading: viewLoading, error: loadError, retry } = useQueryView(templateQuery);
+  const template = templateQuery.data ?? null;
+  const loading = id != null && viewLoading;
+
+  const onBack = () => {
+    if (submitting) return;
+    navigate(location.state?.from ?? "/dashboard");
+  };
 
   async function launch() {
     if (submitLockRef.current || !template) return;
@@ -56,12 +68,20 @@ export default function QuickTemplateFormPage() {
       toast.success(t("QuickTemplateFormPage.launchSuccess", { name: template.name, count: template.nodes.length }));
       /* 「我的資源」讀快取：新的練習環境要立刻出現，不能等下一輪刷新 */
       resourceCache.invalidate();
+      /* 送出期間若已離開這一頁，環境已建立但不要再把人拉回「我的資源」 */
+      if (!mountedRef.current) return;
       navigate("/my-resources");
     } catch (error) {
-      toast.error(error?.message ?? t("QuickTemplateFormPage.launchFailed"));
+      if (error?.timeout || error?.status === 408) {
+        /* 逾時只代表瀏覽器等不及，後端可能還在建立：失效資源快取並提示到「我的資源」確認，不要當成失敗或重按 */
+        resourceCache.invalidate();
+        if (mountedRef.current) toast.warning(t("QuickTemplateFormPage.launchTimeout"));
+      } else if (mountedRef.current) {
+        toast.error(error?.message ?? t("QuickTemplateFormPage.launchFailed"));
+      }
     } finally {
       submitLockRef.current = false;
-      setSubmitting(false);
+      if (mountedRef.current) setSubmitting(false);
     }
   }
 
@@ -71,6 +91,14 @@ export default function QuickTemplateFormPage() {
         <LoadingState fullPage text={t("QuickTemplateFormPage.loadingEnvironment")} />
       </div>
     );
+  }
+
+  /* 只有 404 才是找不到；500、斷線等錯誤顯示一般錯誤並提供重試 */
+  if (loadError && !template) {
+    if (isNotFound(loadError)) {
+      return <div className={styles.page}><div className={styles.notFound}><MIcon name="error_outline" size={40} /><h2>{t("QuickTemplateFormPage.notFoundTitle")}</h2><p>{t("QuickTemplateFormPage.notFoundDesc")}</p><button type="button" className={styles.btnSecondary} onClick={onBack}><MIcon name="arrow_back" size={16} />{t("QuickTemplateFormPage.back")}</button></div></div>;
+    }
+    return <div className={styles.page}><ErrorState onRetry={() => retry()} /></div>;
   }
 
   if (!template) {
@@ -84,7 +112,7 @@ export default function QuickTemplateFormPage() {
 
   return <div className={styles.page}>
     <PageHeader title={t("QuickTemplateFormPage.title")}>
-      <button type="button" className={styles.backBtn} onClick={onBack}><MIcon name="arrow_back" size={16} />{t("QuickTemplateFormPage.back")}</button>
+      <button type="button" className={styles.backBtn} disabled={submitting} onClick={onBack}><MIcon name="arrow_back" size={16} />{t("QuickTemplateFormPage.back")}</button>
     </PageHeader>
 
     <div className={styles.form}>
@@ -124,7 +152,7 @@ export default function QuickTemplateFormPage() {
       </section>
 
       <div className={styles.actions} data-guide="quick-launch-actions">
-        <button type="button" className={styles.btnSecondary} onClick={onBack}>{t("QuickTemplateFormPage.cancel")}</button>
+        <button type="button" className={styles.btnSecondary} disabled={submitting} onClick={onBack}>{t("QuickTemplateFormPage.cancel")}</button>
         <button type="button" className={styles.btnPrimary} disabled={submitting} onClick={launch}><MIcon name={submitting ? "hourglass_top" : "bolt"} size={16} spin={submitting} />{submitting ? t("QuickTemplateFormPage.launching") : t("QuickTemplateFormPage.launchButton", { count: template.nodes.length })}</button>
       </div>
     </div>

@@ -39,11 +39,19 @@ describe("utils/sentry", () => {
     await initSentry();
     await initSentry();
     expect(sentryMock.init).toHaveBeenCalledTimes(1);
-    expect(sentryMock.init.mock.calls[0][0]).toMatchObject({
+    const initOptions = sentryMock.init.mock.calls[0][0];
+    expect(initOptions).toMatchObject({
       dsn: "https://public@example.ingest.sentry.io/1",
       environment: "staging",
-      sendDefaultPii: false,
+      /* 11.x 已移除 sendDefaultPii，改由 dataCollection 控制；四項都關才不會送 IP、cookie 等個資 */
+      dataCollection: {
+        userInfo: false,
+        cookies: false,
+        httpHeaders: false,
+        urlQueryParams: false,
+      },
     });
+    expect(initOptions).not.toHaveProperty("sendDefaultPii");
 
     const plain = new Error("plain");
     reportError(plain);

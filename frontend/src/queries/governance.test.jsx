@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createQueryClient } from "./queryClient";
 import { withQueryClient } from "./testing";
-import { useGovernanceCacheUpdater, useGovernanceConfigQuery } from "./governance";
+import { governanceKeys, useGovernanceCacheUpdater, useGovernanceConfigQuery } from "./governance";
 
 const mocks = vi.hoisted(() => ({ getConfig: vi.fn() }));
 vi.mock("../services/governance", () => ({ GovernanceService: { getConfig: mocks.getConfig } }));
@@ -64,8 +64,24 @@ describe("useGovernanceConfigQuery", () => {
     await act(async () => { root.render(withQueryClient(<Probe />, client)); });
     await flush();
 
-    act(() => { seen.cache.setConfig({ idle_detection_enabled: false }); });
+    await act(async () => { await seen.cache.setConfig({ idle_detection_enabled: false }); });
     await flush();
+    expect(seen.data).toEqual({ idle_detection_enabled: false });
+  });
+
+  test("setConfig() cancels an in-flight refetch so a stale response cannot restore the old config", async () => {
+    mocks.getConfig.mockResolvedValue({ idle_detection_enabled: true });
+    await act(async () => { root.render(withQueryClient(<Probe />, client)); });
+    await flush();
+
+    let resolveStale;
+    mocks.getConfig.mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }));
+    act(() => { client.refetchQueries({ queryKey: governanceKeys.config }); });
+    await act(async () => { await seen.cache.setConfig({ idle_detection_enabled: false }); });
+    await act(async () => { resolveStale({ idle_detection_enabled: true }); });
+    await flush();
+
+    expect(mocks.getConfig).toHaveBeenCalledTimes(2);
     expect(seen.data).toEqual({ idle_detection_enabled: false });
   });
 });

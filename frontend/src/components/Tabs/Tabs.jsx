@@ -53,6 +53,13 @@ export default function Tabs({
   const [menuOpen, setMenuOpen] = useState(false);
   const visibleCountRef = useRef(null);
   const menuOpenRef = useRef(false);
+  /* 清單開著時被延後的重量：關掉清單後才補量，免得開著就把清單選項換掉 */
+  const remeasurePendingRef = useRef(false);
+  /* 重量把「更多」按鈕換掉前它握著焦點：新按鈕掛好後把焦點還回去 */
+  const restoreMoreFocusRef = useRef(false);
+  /* 本次全部排開量寬度的決定（undefined＝還沒量）：量到放得下時不會再有狀態變化，
+     靠它分辨「還在等新按鈕」與「全部排開、按鈕消失了」 */
+  const measureDecisionRef = useRef(undefined);
   visibleCountRef.current = visibleCount;
   menuOpenRef.current = menuOpen;
 
@@ -88,19 +95,65 @@ export default function Tabs({
     return 1;
   }, [focusableIndex, options.length]);
 
+  /* 全部排開重量一次：清單開著時只記下待補量，關掉才做，免得選到一半清單被換掉；
+     已經全部排開（visibleCount 為 null）時直接量，不必多一輪重繪。
+     焦點正在「更多」按鈕上時記下來，換成量寬度用的 span 後焦點會掉到 body，掛好新按鈕再還回去 */
+  const requestRemeasure = useCallback(() => {
+    if (menuOpenRef.current) {
+      remeasurePendingRef.current = true;
+      return;
+    }
+    remeasurePendingRef.current = false;
+    if (visibleCountRef.current !== null) {
+      if (pendingFocusRef.current == null && moreRef.current && document.activeElement === moreRef.current) {
+        restoreMoreFocusRef.current = true;
+      }
+      measureDecisionRef.current = undefined;
+      setVisibleCount(null);
+    } else {
+      const count = measure();
+      if (count !== null) setVisibleCount(count);
+    }
+  }, [measure]);
+
   // 換了選中的分頁、或分頁的字／徽章變了：全部排開重量一次。
   // 要排在下面那個量寬度的 effect 前面：同一次提交裡先清成 null、再由量寬度的設回去；
   // 順序反過來，掛載時會先設好又被清掉，React 看狀態沒變就不再重繪，永遠收不起來
   const optionsSignature = options.map((option) => `${option.value}|${String(option.label)}|${option.badge ?? ""}`).join("\n");
   useLayoutEffect(() => {
-    setVisibleCount(null);
-  }, [value, optionsSignature]);
+    requestRemeasure();
+  }, [value, optionsSignature, requestRemeasure]);
 
   // 全部排開時量一次：放不下就收（在畫面更新前完成，不會先閃出被切掉的分頁）
   useLayoutEffect(() => {
     if (visibleCount !== null) return;
     const count = measure();
+    measureDecisionRef.current = count;
     if (count !== null) setVisibleCount(count);
+  });
+
+  // 重量換掉「更多」按鈕後，把掉到 body 的焦點還回去：還收得下就還給新按鈕，
+  // 全部排開、按鈕消失了就還給選中的分頁；使用者已經把焦點移到別處時不要搶。
+  // 量到放得下時沒有狀態變化、visibleCount 仍是 null，靠 measureDecisionRef 分辨
+  useLayoutEffect(() => {
+    if (!restoreMoreFocusRef.current) return;
+    if (pendingFocusRef.current != null) {
+      restoreMoreFocusRef.current = false;
+      return;
+    }
+    if (visibleCount === null && measureDecisionRef.current !== null) return;
+    const more = moreRef.current;
+    const dropped = document.activeElement === document.body || document.activeElement == null;
+    restoreMoreFocusRef.current = false;
+    if (!dropped) return;
+    if (more) {
+      more.focus();
+      return;
+    }
+    const tab = [...(listRef.current?.children ?? [])].find((el) => el.dataset.tabsValue === String(value))
+      ?? listRef.current?.children?.[focusableIndex]
+      ?? listRef.current?.children?.[0];
+    tab?.focus();
   });
 
   // 自己或外層「寬度」變了就全部排開重量（只看寬度；清單開著時不動，免得選到一半被關掉）
@@ -115,12 +168,8 @@ export default function Tabs({
         if (widths.get(entry.target) !== width) widthChanged = true;
         widths.set(entry.target, width);
       }
-      if (!widthChanged || menuOpenRef.current) return;
-      if (visibleCountRef.current !== null) setVisibleCount(null);
-      else {
-        const count = measure();
-        if (count !== null) setVisibleCount(count);
-      }
+      if (!widthChanged) return;
+      requestRemeasure();
     });
     let node = root;
     for (let depth = 0; node && node !== document.body && depth <= OBSERVED_ANCESTORS; depth += 1) {
@@ -128,7 +177,7 @@ export default function Tabs({
       node = node.parentElement;
     }
     return () => observer.disconnect();
-  }, [measure]);
+  }, [requestRemeasure]);
 
   // 字型（含圖示字型）載完再全部排開重量：載入前圖示會先顯示成整串英文字，量到的寬度偏大、收太多進「更多」，
   // 而分頁列本身寬度沒變，上面的尺寸觀察不會觸發
@@ -137,12 +186,8 @@ export default function Tabs({
     if (!fonts?.addEventListener) return undefined;
     let alive = true;
     const remeasure = () => {
-      if (!alive || menuOpenRef.current) return;
-      if (visibleCountRef.current !== null) setVisibleCount(null);
-      else {
-        const count = measure();
-        if (count !== null) setVisibleCount(count);
-      }
+      if (!alive) return;
+      requestRemeasure();
     };
     fonts.ready?.then(remeasure);
     fonts.addEventListener("loadingdone", remeasure);
@@ -150,7 +195,13 @@ export default function Tabs({
       alive = false;
       fonts.removeEventListener("loadingdone", remeasure);
     };
-  }, [measure]);
+  }, [requestRemeasure]);
+
+  // 清單關掉後，補上開著時被延後的重量
+  useEffect(() => {
+    if (menuOpen || !remeasurePendingRef.current) return;
+    requestRemeasure();
+  }, [menuOpen, requestRemeasure]);
 
   // 鍵盤換分頁後，焦點跟到新選中的分頁（它可能剛從「更多」換到外面來）
   useEffect(() => {
@@ -174,6 +225,13 @@ export default function Tabs({
     if (!option) return;
     pendingFocusRef.current = option.value;
     onChange(option.value);
+  };
+
+  /* 從「更多」選取時也把焦點交給新選中的分頁：清單關閉會先把焦點還給「更多」按鈕，
+     隨後重量又會把它換掉，沒記下來焦點就掉到 body */
+  const selectFromMenu = (nextValue) => {
+    pendingFocusRef.current = nextValue;
+    onChange(nextValue);
   };
 
   const onKeyDown = (event) => {
@@ -264,7 +322,7 @@ export default function Tabs({
             ),
           }))}
           value={value}
-          onSelect={onChange}
+          onSelect={selectFromMenu}
           onClose={closeMenu}
           closing={menu.closing}
         />

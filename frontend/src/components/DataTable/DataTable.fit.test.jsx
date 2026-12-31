@@ -234,6 +234,25 @@ describe("DataTable fit", () => {
     expect(host.querySelector("[data-card-part='toggle']")).toBeNull();
   });
 
+  test("switching column sets in cards mode updates selectId even when folded/minWidth/cards are the same", async () => {
+    /* 只量 fit 的探針：兩組欄位表卡片模式下收起的欄與 minWidth 都相同，只差有沒有勾選欄 */
+    let latestFit;
+    function FitProbe({ fitColumns }) {
+      const fit = useTableFit(fitColumns);
+      latestFit = fit;
+      return <div ref={fit.ref} data-wrap />;
+    }
+
+    wrapWidth = 400;
+    await act(async () => { root.render(<FitProbe fitColumns={FIT_COLUMNS} />); });
+    expect(latestFit.cards).toBe(true);
+    expect(latestFit.selectId).toBeNull();
+
+    await act(async () => { root.render(<FitProbe fitColumns={SELECT_FIT_COLUMNS} />); });
+    expect(latestFit.cards).toBe(true);
+    expect(latestFit.selectId).toBe("select");
+  });
+
   test("cardDetails: a toggle and a details part per card; clicking the card (not its buttons) opens the listed columns", async () => {
     wrapWidth = 400;
     let rowClicks = 0;

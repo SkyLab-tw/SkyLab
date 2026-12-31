@@ -15,14 +15,24 @@ const SCHEDULE_FIELDS = ["state", "session_date", "start_at", "end_at", "locatio
 
 const EMPTY = [];
 
-/** 我的班級併上課表的時間地點；沒排課的課程標成 unscheduled（兩邊的 id 都是班級 id） */
+/** 我的班級併上課表的時間地點；沒排課的課程標成 unscheduled（兩邊的 id 都是班級 id）。
+ *  課表還沒載到（失敗或載入中）時 schedules 不是陣列：不猜課表狀態，票券不畫狀態，
+ *  免得把讀取失敗或正在上課的課程誤標成「可以開始」；班級清單自己帶的 ended
+ *  是後端依狀態與結束日算好的，課表載不到時照樣標成已結束。
+ *  課表載到了但找不到這門課時，只有 ended 的課程標成 ended，
+ *  其餘才標成 unscheduled（真的沒排課），不把已結束的班級說成可以開始 */
 function mergeSchedule(courses, schedules) {
+  if (!Array.isArray(schedules)) {
+    return courses.map((course) => (course.ended ? { ...course, state: "ended" } : course));
+  }
   const scheduleByClassId = new Map(schedules.map((row) => [String(row.id), row]));
   return courses.map((course) => {
     const row = scheduleByClassId.get(String(course.id));
     const scheduleFields = row
       ? Object.fromEntries(SCHEDULE_FIELDS.map((key) => [key, row[key]]))
-      : { state: "unscheduled" };
+      : course.ended
+        ? { state: "ended" }
+        : { state: "unscheduled" };
     return { ...course, ...scheduleFields };
   });
 }
@@ -32,7 +42,7 @@ export default function StudentCoursesPage() {
   const navigate = useNavigate();
   const [guideDemo, setGuideDemo] = useState(false);
 
-  /* 課程清單與課表跟首頁、課程頁共用快取；課表載不到時課程照樣列出（只是沒有時間地點） */
+  /* 課程清單與課表跟首頁、課程頁共用快取；課表載不到時課程照樣列出（沒有時間地點，也不猜狀態） */
   const classesQuery = useCourseClassesQuery();
   const scheduleQuery = useCourseScheduleQuery();
   /* 首次載入還沒有資料才算載入中／載入失敗；背景刷新失敗沿用上一份。
@@ -41,10 +51,10 @@ export default function StudentCoursesPage() {
   const scheduleView = useQueryView(scheduleQuery);
   const view = {
     loading: classesView.loading || scheduleView.loading,
-    hasError: Boolean(classesView.error),
+    hasError: Boolean(classesView.error || scheduleView.error),
     courses: mergeSchedule(
       Array.isArray(classesQuery.data) ? classesQuery.data : EMPTY,
-      Array.isArray(scheduleQuery.data) ? scheduleQuery.data : EMPTY,
+      Array.isArray(scheduleQuery.data) ? scheduleQuery.data : null,
     ),
   };
 

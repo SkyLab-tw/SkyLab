@@ -9,6 +9,7 @@ import { baseFeatures } from "../../../components/DataTable/features";
 import { useTableFitContext } from "../../../components/DataTable/TableFitContext";
 import useTableFit from "../../../hooks/useTableFit";
 import LoadingState from "../../../components/LoadingState/LoadingState";
+import ErrorState from "../../../components/ErrorState/ErrorState";
 import EmptyState from "../../../components/EmptyState/EmptyState";
 import { QuotasService } from "../../../services/quotas";
 import { useGlobalQuotaQuery, useQuotaCacheUpdater, useQuotasQuery } from "../../../queries/quotas";
@@ -135,11 +136,15 @@ function UserPicker({ users, loading, value, onChange }) {
 }
 
 /* ── 新增／編輯個人覆寫 ───────────────────────────────────────────────── */
-function QuotaDialog({ mode, quota, candidates, loadingUsers, defaults, closing = false, onClose, onSaved }) {
+function QuotaDialog({ mode, quota, candidates, loadingUsers, defaults, defaultsError = null, onRetryDefaults, closing = false, onClose, onSaved }) {
   const { t } = useTranslation("system");
   const toast = useToast();
   const NUMBER_FIELDS = useNumberFields();
   const isEdit = mode === "edit";
+  /* 新增時預設值就是全域配額：還沒拿到（載入中或失敗）就不能用 0（＝不限）當預設填表單，
+     也不能送出——上層會停用新增鈕，這裡再把關一次，萬一對話框先開了、預設後來才到，
+     欄位也要等預設到位才出現 */
+  const defaultsMissing = !isEdit && !defaults;
   const baseline = useMemo(
     () => pickNumbers(isEdit ? quota : defaults, FIELD_KEYS),
     [isEdit, quota, defaults],
@@ -147,10 +152,17 @@ function QuotaDialog({ mode, quota, candidates, loadingUsers, defaults, closing 
   const [userId, setUserId] = useState("");
   const [form, setForm] = useState(baseline);
   const [saving, setSaving] = useState(false);
+  const hadDefaultsRef = useRef(Boolean(defaults));
+  useEffect(() => {
+    if (isEdit || hadDefaultsRef.current || !defaults) return;
+    hadDefaultsRef.current = true;
+    setForm(pickNumbers(defaults, FIELD_KEYS));
+  }, [isEdit, defaults]);
 
   const setField = (key, value) => setForm((prev) => ({ ...prev, [key]: value }));
 
   const handleSave = async () => {
+    if (defaultsMissing) return;
     setSaving(true);
     try {
       if (isEdit) {
@@ -187,13 +199,13 @@ function QuotaDialog({ mode, quota, candidates, loadingUsers, defaults, closing 
       title={isEdit ? t("QuotasTab.editQuota") : t("QuotasTab.addQuota")}
       actions={
         <>
-          <button type="button" className={styles.btnSecondary} onClick={onClose}>
+          <button type="button" className={styles.btnSecondary} disabled={saving} onClick={onClose}>
             {t("QuotasTab.cancel")}
           </button>
           <button
             type="button"
             className={styles.btnPrimary}
-            disabled={saving || (!isEdit && !userId)}
+            disabled={saving || defaultsMissing || (!isEdit && !userId)}
             onClick={handleSave}
           >
             {saving ? t("QuotasTab.saving") : isEdit ? t("QuotasTab.save") : t("QuotasTab.create")}
@@ -201,36 +213,42 @@ function QuotaDialog({ mode, quota, candidates, loadingUsers, defaults, closing 
         </>
       }
     >
-      {isEdit ? (
-        <div className={styles.field}>
-          <label htmlFor="quota-target">{t("QuotasTab.userLabel")}</label>
-          <input id="quota-target" value={quota.user_email ?? quota.user_id} disabled />
-        </div>
+      {defaultsMissing ? (
+        defaultsError ? <ErrorState onRetry={onRetryDefaults} /> : <LoadingState />
       ) : (
-        <UserPicker
-          users={candidates}
-          loading={loadingUsers}
-          value={userId}
-          onChange={setUserId}
-        />
-      )}
+        <>
+          {isEdit ? (
+            <div className={styles.field}>
+              <label htmlFor="quota-target">{t("QuotasTab.userLabel")}</label>
+              <input id="quota-target" value={quota.user_email ?? quota.user_id} disabled />
+            </div>
+          ) : (
+            <UserPicker
+              users={candidates}
+              loading={loadingUsers}
+              value={userId}
+              onChange={setUserId}
+            />
+          )}
 
-      <div className={styles.formGrid}>
-        {NUMBER_FIELDS.map((field) => (
-          <LimitField
-            key={field.key}
-            idPrefix="quota"
-            field={field}
-            value={form[field.key]}
-            onChange={(value) => setField(field.key, value)}
-          />
-        ))}
-      </div>
+          <div className={styles.formGrid}>
+            {NUMBER_FIELDS.map((field) => (
+              <LimitField
+                key={field.key}
+                idPrefix="quota"
+                field={field}
+                value={form[field.key]}
+                onChange={(value) => setField(field.key, value)}
+              />
+            ))}
+          </div>
 
-      {!isEdit && (
-        <p className={styles.hint}>
-          {t("QuotasTab.createHint")}
-        </p>
+          {!isEdit && (
+            <p className={styles.hint}>
+              {t("QuotasTab.createHint")}
+            </p>
+          )}
+        </>
       )}
     </Modal>
   );
@@ -418,8 +436,12 @@ export default function QuotasSection({ onDirtyChange }) {
   /* 載入失敗：覆寫清單提示一次並改顯示空狀態（與原本相同）。
      從沒載到就失敗時看 useLoadError：重抓期間維持空狀態、不閃回載入中 */
   const quotasLoad = useLoadError(quotasQuery);
+  const globalLoad = useLoadError(globalQuery);
   const quotas = quotasQuery.data ?? (quotasLoad.error ? EMPTY : null);
   const globalQuota = globalQuery.data ?? null;
+  /* 新增個人配額的預設值來自全域配額：還沒載到（載入中或從沒載到就失敗）時停用新增鈕，
+     免得對話框以 0（＝不限）當預設；載入失敗時全域卡片已有錯誤＋重試 */
+  const canCreate = globalQuota != null;
   /* 提示依訊息字串觸發（useLoadFailureMessage）：同一串失敗（含切回視窗重抓又失敗）只提示一次，成功過再失敗才再提示。
      全域設定從沒載到就失敗時，兩張全域卡（資源上限、AI 帳號額度）各自顯示錯誤＋重試，不另外提示；
      已有資料時背景重抓失敗，卡片照舊，由這裡提示一次（兩張卡共用同一份查詢，不各發一次） */
@@ -429,7 +451,12 @@ export default function QuotasSection({ onDirtyChange }) {
   useEffect(() => {
     if (loadFailedMessage) toast.error(loadFailedMessage);
   }, [loadFailedMessage, toast]);
-  /* 使用者清單失敗照舊靜默（挑選器變空清單） */
+  /* 使用者清單失敗也要提示：挑選器可能只剩舊資料或空清單，
+     超過載入上限時清單不完整，管理員至少要知道不能直接下結論 */
+  const usersFailedMessage = useLoadFailureMessage(usersQuery, t("Error.generic", { ns: "common" }));
+  useEffect(() => {
+    if (usersFailedMessage) toast.error(usersFailedMessage);
+  }, [usersFailedMessage, toast]);
   const users = usersQuery.data ?? EMPTY;
   /* 首載失敗後切回視窗重抓時挑選器不閃回載入中（沒資料時 v5 每次重抓（切回視窗）都把 status 改回 pending、清掉 error） */
   const loadingUsers = useQueryView(usersQuery).loading;
@@ -486,6 +513,7 @@ export default function QuotasSection({ onDirtyChange }) {
             <button
               type="button"
               className={styles.btnPrimary}
+              disabled={!canCreate}
               onClick={() => setDialog({ mode: "create" })}
             >
               <MIcon name="add" size={16} />
@@ -498,7 +526,7 @@ export default function QuotasSection({ onDirtyChange }) {
           <LoadingState />
         ) : quotas.length === 0 ? (
           <EmptyState icon="data_usage" title={t("QuotasTab.emptyNoOverrides")}
-            action={<button type="button" className={styles.btnPrimary} onClick={() => setDialog({ mode: "create" })}><MIcon name="add" size={16} />{t("QuotasTab.addQuota")}</button>} />
+            action={<button type="button" className={styles.btnPrimary} disabled={!canCreate} onClick={() => setDialog({ mode: "create" })}><MIcon name="add" size={16} />{t("QuotasTab.addQuota")}</button>} />
         ) : (
           <div ref={fit.ref} className={`${styles.tableScroll} ${styles.tableInset}`}>
             <DataTable
@@ -523,6 +551,8 @@ export default function QuotasSection({ onDirtyChange }) {
           candidates={candidates}
           loadingUsers={loadingUsers}
           defaults={globalQuota}
+          defaultsError={globalLoad.error}
+          onRetryDefaults={() => globalLoad.retry()}
           closing={dialogPresence.closing}
           onClose={() => setDialog(null)}
           onSaved={() => {

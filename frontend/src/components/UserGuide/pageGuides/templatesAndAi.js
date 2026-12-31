@@ -84,9 +84,10 @@ export const TEMPLATES_AND_AI_GUIDES = {
         textKey: "UserGuide.aiApiReview.purpose.text",
       },
       {
-        /* 只有待審核的列才有通過／拒絕鈕；已審核的列這一欄改顯示審核備註 */
+        /* 只有待審核的列才有通過／拒絕鈕；已審核的列這一欄改顯示審核備註，
+           所以條件指鈕本身，表格有列但沒有待審列時整步不列入 */
         selector: '[data-guide="ai-review-actions"]',
-        conditionSelector: '[data-guide="ai-review-table"]',
+        conditionSelector: '[data-guide="ai-review-actions"]',
         deferred: true,
         titleKey: "UserGuide.aiApiReview.actions.title",
         textKey: "UserGuide.aiApiReview.actions.text",
@@ -131,9 +132,10 @@ export const TEMPLATES_AND_AI_GUIDES = {
         textKey: "UserGuide.aiApiKeys.activity.text",
       },
       {
-        /* 只有啟用中的金鑰才有「刪除」鈕 */
+        /* 只有啟用中的金鑰才有「刪除」鈕，條件指鈕本身；
+           篩成已停用時整步不列入，不必等目標逾時 */
         selector: '[data-guide="ai-keys-admin-revoke"]',
-        conditionSelector: '[data-guide="ai-keys-admin-table"]',
+        conditionSelector: '[data-guide="ai-keys-admin-revoke"]',
         deferred: true,
         titleKey: "UserGuide.aiApiKeys.revoke.title",
         textKey: "UserGuide.aiApiKeys.revoke.text",

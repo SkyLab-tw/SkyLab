@@ -16,6 +16,10 @@ import {
 
 const isImage = (file) => file.type.startsWith("image/");
 
+/* 後端用 Python 的 len() 數碼位（一個表情符號算 1），最短字數也要照碼位數算：
+   String.length 算 UTF-16 單位，表情符號會算成 2，含表情的短內容前端會放行、後端回 422 */
+const codePointLength = (text) => [...text].length;
+
 /**
  * 回饋表單本體：類型＋內容＋附圖，送出後存進後端、管理員在「使用者回饋」頁看。
  * 側欄的「回報問題」對話框與帳號設定「關於」分頁的卡片共用；外框（標題、說明）由它們自己放。
@@ -27,9 +31,10 @@ const isImage = (file) => file.type.startsWith("image/");
  * @param {ReturnType<import("./useFeedbackDraft").useFeedbackDraft>} draft 還沒送出的內容（由外層持有）
  * @param {string} appVersion 送出時一併記下的前端版本（建置資訊；沒有就不帶）
  * @param {() => void} onSent 送出成功後呼叫（對話框用來關閉自己）
+ * @param {((sending: boolean) => void) | undefined} onSendingChange 送出中狀態變動時通知外層（對話框用來在送出途中擋住關閉）
  * @param {boolean} autoFocus 掛上時把焦點放進內容欄（對話框用）
  */
-export default function FeedbackForm({ draft, appVersion, onSent, autoFocus = false }) {
+export default function FeedbackForm({ draft, appVersion, onSent, onSendingChange, autoFocus = false }) {
   const { t } = useTranslation("components");
   const toast = useToast();
   const [invalid, setInvalid] = useState(false);
@@ -61,12 +66,13 @@ export default function FeedbackForm({ draft, appVersion, onSent, autoFocus = fa
     event.preventDefault();
     if (sending || preparing > 0) return;
     const trimmed = content.trim();
-    if (trimmed.length < FEEDBACK_CONTENT_MIN) {
+    if (codePointLength(trimmed) < FEEDBACK_CONTENT_MIN) {
       setInvalid(true);
       textareaRef.current?.focus();
       return;
     }
     setSending(true);
+    onSendingChange?.(true);
     try {
       await FeedbackService.submit({
         category,
@@ -82,6 +88,7 @@ export default function FeedbackForm({ draft, appVersion, onSent, autoFocus = fa
       toast.error(err?.message ?? t("FeedbackForm.failed"));
     } finally {
       setSending(false);
+      onSendingChange?.(false);
     }
   }
 
@@ -113,7 +120,7 @@ export default function FeedbackForm({ draft, appVersion, onSent, autoFocus = fa
           autoFocus={autoFocus}
           onChange={(e) => {
             draft.setContent(e.target.value);
-            if (invalid && e.target.value.trim().length >= FEEDBACK_CONTENT_MIN) setInvalid(false);
+            if (invalid && codePointLength(e.target.value.trim()) >= FEEDBACK_CONTENT_MIN) setInvalid(false);
           }}
         />
           {/* 打滿時變紅，讓人知道為什麼打不進去了 */}

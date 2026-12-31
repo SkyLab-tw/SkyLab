@@ -12,6 +12,7 @@ import useTableFit from "../../../../hooks/useTableFit";
 import Modal from "../../../../components/Modal/Modal";
 import LoadingState from "../../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../../components/EmptyState/EmptyState";
+import ErrorState from "../../../../components/ErrorState/ErrorState";
 import { ResourcesService } from "../../../../services/resources";
 import { useToast } from "../../../../hooks/useToast";
 import useDialogPresence from "../../../../hooks/useDialogPresence";
@@ -20,11 +21,21 @@ import { useJobs } from "../../../../components/Jobs/JobsProvider";
 import { formatDateTime } from "../../../../utils/formatDate";
 import { useTrashedToast } from "../../../../hooks/useTrashedToast";
 import { findActiveBackupJob, formatBackupSize } from "./backupFormat";
-import { invalidateResourceGpuCaches, useBackupsQuery, useQueryErrorEffect } from "../../../../queries/resourceDetail";
+import {
+  invalidateResourceGpuCaches,
+  useBackupsQuery,
+  useLoadError,
+  useQueryErrorEffect,
+  useResourceQuery,
+} from "../../../../queries/resourceDetail";
+import { ACTIVE_JOB_STATUSES, useJobDetailQuery, useJobsQuery } from "../../../../queries/jobs";
 import { BACKUP_FIT_COLUMNS } from "./tableFit";
 
-/* 入列後到任務出現在「執行中任務」之間的空窗：超過這段時間還沒看到任務，就當它已經跑完 */
-const QUEUED_FALLBACK_MS = 20000;
+/* 備份／還原任務的 kind 與進行中狀態（pending 含排隊中：worker 名額用滿時可能排很久，不能當成已結束） */
+const BACKUP_JOB_KINDS = Object.freeze(["resource_backup", "resource_restore"]);
+const ACTIVE_BACKUP_JOB_STATUSES = Object.freeze(["pending", "running", "blocked"]);
+/* 含 pending 的任務清單輪詢間隔：全站的執行中清單只留 running，排隊中的任務只能靠這裡看到 */
+const ACTIVE_BACKUP_JOBS_POLL_MS = 5000;
 const DESCRIPTION_MAX_LENGTH = 120;
 const EMPTY = Object.freeze([]);
 
@@ -52,7 +63,9 @@ function BackupCreatedCell({ row }) {
 /* 操作鈕的鎖定狀態與處理函式是分頁層級的，經 BackupRow 的 rowState 傳進來 */
 function BackupActionsCell({ rowState }) {
   const { t } = useTranslation("personal");
-  const { locked, onRestore, onDelete } = rowState;
+  const { locked, canManage, onRestore, onDelete } = rowState;
+  /* 沒有管理權時（例如班級成員的課堂機）後端會擋下還原與刪除，只留清單 */
+  if (!canManage) return null;
   return (
     <>
       <button type="button" className={styles.btnSecondary} disabled={locked} onClick={onRestore}>
@@ -95,12 +108,17 @@ const BACKUP_COLUMNS = columnHelper.columns([
 const getBackupId = (backup) => backup.volid;
 
 /* 鎖定狀態是分頁層級的、清單資料沒變也會變：經列元件的 props 進 rowState，cell 才會跟著重繪 */
-function BackupRow({ row, backup, locked, onRestore, onDelete }) {
+function BackupRow({ row, backup, locked, canManage, onRestore, onDelete }) {
   return (
     <tr className={styles.tr}>
       <DataTableCells
         row={row}
-        rowState={{ locked, onRestore: () => onRestore(backup), onDelete: () => onDelete(backup) }}
+        rowState={{
+          locked,
+          canManage,
+          onRestore: () => onRestore(backup),
+          onDelete: () => onDelete(backup),
+        }}
       />
     </tr>
   );
@@ -124,7 +142,9 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
   const [createOpen, setCreateOpen] = useState(false);
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
-  const [queued, setQueued] = useState(false);
+  /* 剛送出的備份／還原任務（kind:task_id）：送出後到出現在任務清單之間的空窗靠它鎖住，
+     並以任務詳情的狀態判斷是否真的進入終態，排隊中（pending）也算進行中 */
+  const [submittedJobId, setSubmittedJobId] = useState(null);
   const createDialog = useDialogPresence(createOpen);
   /* 用 ref 持有 callback：不讓它的 identity 進 effect 的依賴 */
   const onOperationFailedRef = useRef(onOperationFailed);
@@ -132,13 +152,19 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
     onOperationFailedRef.current = onOperationFailed;
   }, [onOperationFailed]);
 
-  /* 備份清單：每次載入失敗都提示並請上層重查可用性；已有清單時沿用，從沒載到就當成空的 */
+  /* 管理權決定要不要畫寫入按鈕：與頁面共用同一份詳情快取；查不到時先照能管理顯示，
+     各寫入端點自己會擋權限。課堂機的班級成員 can_manage 為 false */
+  const resourceQuery = useResourceQuery(vmid, { refetchInterval: false });
+  const canManage = resourceQuery.data?.can_manage !== false;
+  /* 備份清單：每次載入失敗都提示並請上層重查可用性；已有清單時沿用，
+     從沒載到就失敗時顯示錯誤畫面（不把失敗當成空清單） */
   const backupsQuery = useBackupsQuery(vmid);
   useQueryErrorEffect(backupsQuery, (e) => {
     toast.error(e?.message ?? t("Error.generic", { ns: "common" }));
     onOperationFailedRef.current?.();
   });
-  const backups = backupsQuery.data ?? (backupsQuery.isError ? [] : null);
+  const { error: loadError, retry } = useLoadError(backupsQuery);
+  const backups = backupsQuery.data ?? null;
   const { refetch } = backupsQuery;
   const backupTable = useTable({
     features: baseFeatures,
@@ -148,11 +174,29 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
   });
   const fit = useTableFit(BACKUP_FIT_COLUMNS);
 
-  /* 這台機器的備份／還原任務跑完（從執行中清單消失）就重抓清單 */
-  const taskActive = Boolean(findActiveBackupJob(jobs, vmid));
+  /* 含 pending 的任務清單：離開分頁再回來、或任務還在排隊時，全站的執行中清單看不到它，
+     靠這裡（以及送出後追蹤的任務詳情）判斷這台機器有沒有備份／還原在進行中 */
+  const activeBackupJobsQuery = useJobsQuery(
+    { kinds: BACKUP_JOB_KINDS, statuses: ACTIVE_BACKUP_JOB_STATUSES, limit: 200 },
+    { refetchInterval: ACTIVE_BACKUP_JOBS_POLL_MS },
+  );
+  const trackedJobQuery = useJobDetailQuery(submittedJobId, { enabled: submittedJobId != null });
+  const trackedStatus = submittedJobId ? trackedJobQuery.data?.item?.status : undefined;
+  /* 還沒查到狀態（送出後的第一下、或查詢失敗）一律當作進行中，不可因查不到就解鎖 */
+  const trackedActive = submittedJobId != null
+    && (!trackedStatus || ACTIVE_JOB_STATUSES.has(trackedStatus));
+  useEffect(() => {
+    if (submittedJobId && trackedStatus && !ACTIVE_JOB_STATUSES.has(trackedStatus)) {
+      setSubmittedJobId(null);
+    }
+  }, [submittedJobId, trackedStatus]);
+
+  /* 這台機器的備份／還原任務跑完（從進行中清單消失）就重抓清單 */
+  const taskActive = Boolean(
+    findActiveBackupJob([...(jobs ?? []), ...(activeBackupJobsQuery.data?.items ?? [])], vmid),
+  ) || trackedActive;
   const wasActiveRef = useRef(false);
   useEffect(() => {
-    if (taskActive) setQueued(false);
     if (wasActiveRef.current && !taskActive) {
       refetch();
       invalidateResourceGpuCaches(queryClient, vmid);
@@ -160,31 +204,23 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
     wasActiveRef.current = taskActive;
   }, [taskActive, refetch, queryClient, vmid]);
 
-  useEffect(() => {
-    if (!queued) return undefined;
-    const timer = window.setTimeout(() => {
-      setQueued(false);
-      refetch();
-      invalidateResourceGpuCaches(queryClient, vmid);
-    }, QUEUED_FALLBACK_MS);
-    return () => window.clearTimeout(timer);
-  }, [queued, refetch, queryClient, vmid]);
-
-  const taskRunning = taskActive || queued;
-  const locked = busy || taskRunning;
+  const locked = busy || taskActive;
   const limit = capability?.max_count ?? null;
   const atLimit = limit != null && (backups?.length ?? 0) >= limit;
 
   /* successMsg 可以是函式：拿到回應自己決定怎麼提示（刪除要帶「復原」鈕） */
-  const run = async (fn, successMsg, { queuesTask = false, after } = {}) => {
+  const run = async (fn, successMsg, { queuesTask = false, jobKind, after } = {}) => {
     setBusy(true);
     try {
       const result = await fn();
       if (typeof successMsg === "function") successMsg(result);
       else toast.success(successMsg);
       after?.();
-      if (queuesTask) setQueued(true);
-      else await refetch();
+      /* 入列的任務要追蹤到終態才解鎖（排隊中也算進行中）；沒有 task_id 時
+         靠含 pending 的任務清單判斷，不用時間保底猜它跑完 */
+      if (queuesTask) {
+        if (result?.task_id && jobKind) setSubmittedJobId(`${jobKind}:${result.task_id}`);
+      } else await refetch();
     } catch (e) {
       toast.error(e?.message ?? t("BackupsTab.operationFailed"));
       onOperationFailedRef.current?.();
@@ -206,6 +242,7 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
     if (ok) {
       run(() => ResourcesService.restoreBackup(vmid, backup.volid), t("BackupsTab.restoreQueued"), {
         queuesTask: true,
+        jobKind: "resource_restore",
       });
     }
   }
@@ -238,10 +275,11 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
     run(
       () => ResourcesService.createBackup(vmid, { description: description.trim() || undefined }),
       t("BackupsTab.backupQueued"),
-      { queuesTask: true, after: closeCreate },
+      { queuesTask: true, jobKind: "resource_backup", after: closeCreate },
     );
   };
 
+  if (loadError) return <ErrorState onRetry={() => retry()} />;
   if (backups === null) return <LoadingState />;
 
   const createButton = (
@@ -260,7 +298,7 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
   return (
     <div className={styles.tabStack}>
       {/* 操作按鈕 portal 到分頁列右側的工具槽，與分頁切換器同列 */}
-      {toolbar && createPortal(createButton, toolbar)}
+      {toolbar && canManage && createPortal(createButton, toolbar)}
 
       <p className={styles.rpHint}>
         <MIcon name="info" size={14} />
@@ -272,7 +310,7 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
           {t("BackupsTab.shutdownNotice")}
         </p>
       )}
-      {taskRunning && (
+      {taskActive && (
         <p className={styles.rpHint} role="status">
           <MIcon name="sync" size={14} />
           {t("BackupsTab.inProgress")}
@@ -285,15 +323,17 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
             icon="backup"
             title={t("BackupsTab.emptyTitle")}
             action={
-              <button
-                type="button"
-                className={styles.btnPrimary}
-                disabled={locked}
-                onClick={() => setCreateOpen(true)}
-              >
-                <MIcon name="add" size={14} />
-                {t("BackupsTab.createBackup")}
-              </button>
+              canManage ? (
+                <button
+                  type="button"
+                  className={styles.btnPrimary}
+                  disabled={locked}
+                  onClick={() => setCreateOpen(true)}
+                >
+                  <MIcon name="add" size={14} />
+                  {t("BackupsTab.createBackup")}
+                </button>
+              ) : undefined
             }
           />
         ) : (
@@ -308,6 +348,7 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
                   row={row}
                   backup={row.original}
                   locked={locked}
+                  canManage={canManage}
                   onRestore={handleRestore}
                   onDelete={handleDelete}
                 />

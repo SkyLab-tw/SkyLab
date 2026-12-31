@@ -48,6 +48,7 @@ function Harness({ onExtend = () => {}, onArchive = () => {}, onClose: onCloseSp
 const menu = () => document.querySelector('[role="menu"]');
 const items = () => [...document.querySelectorAll('[role="menuitem"]')];
 const anchor = () => document.querySelector('[data-test="anchor"]');
+const outside = () => document.querySelector('[data-test="outside"]');
 const press = (key) => {
   const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
   act(() => { document.activeElement.dispatchEvent(event); });
@@ -96,7 +97,7 @@ test("Esc 關閉、焦點回觸發鈕，並標成已處理（同頁其他聽 Esc
   expect(document.activeElement).toBe(anchor());
 });
 
-test("Tab 關閉並把焦點交回觸發鈕；點外面也關閉，點觸發鈕本身不算外面", () => {
+test("Tab 關閉並把焦點交回觸發鈕", () => {
   const onClose = vi.fn();
   act(() => { root.render(<Harness onClose={onClose} />); });
   act(() => { anchor().dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
@@ -105,6 +106,16 @@ test("Tab 關閉並把焦點交回觸發鈕；點外面也關閉，點觸發鈕�
   expect(tab.defaultPrevented).toBe(false);
   expect(onClose).toHaveBeenCalledTimes(1);
   expect(document.activeElement).toBe(anchor());
+});
+
+test("點選單外面關閉，點觸發鈕本身不算外面", () => {
+  const onClose = vi.fn();
+  act(() => { root.render(<Harness onClose={onClose} />); });
+  act(() => { anchor().dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
+  expect(onClose).not.toHaveBeenCalled();
+  act(() => { outside().dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(menu()).toBeNull();
 });
 
 test("觸發鈕在全螢幕的元素裡時，選單放進那個元素（全螢幕只畫得出它底下的東西）", () => {

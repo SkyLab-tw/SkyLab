@@ -173,7 +173,7 @@ export default function SubnetConfigForm({
         </label>
 
         <label className={styles.field}>
-          <span>DNS Servers</span>
+          <span>{t("SubnetConfigForm.dnsServers")}</span>
           <input
             value={form.dns_servers}
             onChange={(e) => set("dns_servers", e.target.value)}

@@ -173,6 +173,32 @@ test("已開好、沒有動作的申請：操作欄不畫內容（卡片不留�
   expect(actions.childNodes).toHaveLength(0);
 });
 
+test("快速練習的申請：沒有取消按鈕（整組建立、整組回收，不能單獨撤銷）", async () => {
+  await renderPage({
+    requests: [{ ...VM_REQUEST, status: "approved", vmid: null, provisioning_status: "idle", request_kind: "quick_template" }],
+  });
+  const actions = cellsOf("docker-dify")[2];
+  expect(actions.querySelectorAll("button")).toHaveLength(0);
+  expect(actions.textContent).not.toContain("RequestRow.cancelRequest");
+});
+
+test("課程實驗的申請：沒有取消按鈕（整組建立、整組回收，不能單獨撤銷）", async () => {
+  await renderPage({
+    requests: [{ ...VM_REQUEST, status: "approved", vmid: null, provisioning_status: "idle", request_kind: "course" }],
+  });
+  const actions = cellsOf("docker-dify")[2];
+  expect(actions.querySelectorAll("button")).toHaveLength(0);
+  expect(actions.textContent).not.toContain("RequestRow.cancelRequest");
+});
+
+test("一般研究的申請：仍有取消按鈕", async () => {
+  await renderPage({
+    requests: [{ ...VM_REQUEST, status: "approved", vmid: null, provisioning_status: "idle", request_kind: "research" }],
+  });
+  const actions = cellsOf("docker-dify")[2];
+  expect([...actions.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["closeRequestRow.cancelRequest"]);
+});
+
 test("規格調整卡片：機器名稱＋變更內容、只有徽章；能套用時套用是主要動作、撤銷進 ⋮", async () => {
   mocks.canApply.mockReturnValue(true);
   mocks.canCancelSpec.mockReturnValue(true);
@@ -235,15 +261,21 @@ test("表格：沒有動作的申請畫「—」；規格調整能套用時是�
   expect(menuItems()).toEqual(["SpecRequestRow.cancel"]);
 });
 
-test("機器異常（機器已建立、之後的處理失敗）：前往我的資源是唯一的動作，沒有 ⋮；按了換到我的資源", async () => {
+test("機器異常（機器已建立、之後的處理失敗）：重試是主要動作，前往我的資源進 ⋮；選了換到我的資源", async () => {
   await renderPage({
     width: 1400,
     requests: [{ ...VM_REQUEST, status: "approved", vmid: 120, provisioning_status: "failed" }],
   });
   const buttons = [...cellsOf("docker-dify").at(-1).querySelectorAll("button")];
-  expect(buttons.map((button) => button.textContent)).toEqual(["inventory_2RequestRow.goToResources"]);
+  expect(buttons[0].textContent).toContain("RequestRow.retry");
+  expect(buttons).toHaveLength(2);
+  expect(buttons[1].getAttribute("aria-haspopup")).toBe("menu");
 
-  await click(buttons[0]);
+  await click(buttons[1]);
+  expect(menuItems()).toEqual(["RequestRow.goToResources"]);
+  expect(dialog()).toBeNull();
+
+  await click(document.body.querySelector("[role='menuitem']"));
   expect(currentPath()).toBe("/my-resources");
   expect(dialog()).toBeNull();
 });

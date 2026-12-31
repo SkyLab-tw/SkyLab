@@ -21,7 +21,9 @@ const PROBLEM_KEYS = {
   time_missing: "ScheduleSlotsField.problemTimeMissing",
   end_not_after_start: "ScheduleSlotsField.problemEndNotAfterStart",
   overlap: "ScheduleSlotsField.problemOverlap",
+  too_long: "ScheduleSlotsField.problemTooLong",
   no_sessions: "ScheduleSlotsField.problemNoSessions",
+  already_ended: "ScheduleSlotsField.problemAlreadyEnded",
 };
 
 /* 每週上課時段：一週上幾次就幾列，各列自己的星期與時間（至少一列、最多 MAX_SLOTS 列）。

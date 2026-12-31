@@ -71,6 +71,46 @@ test("stops when aborted or the connection drops", async () => {
   expect(await typeKeystrokes(dropped, textToKeystrokes("abc").strokes, { delayMs: 0 })).toBe(0);
 });
 
+/* 模擬隱藏分頁的計時器限速：不管要求等多久，至少等 minMs 才醒來 */
+function throttleTimers(minMs) {
+  const originalSetTimeout = globalThis.setTimeout;
+  const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation((callback, delay, ...args) =>
+    originalSetTimeout(callback, Math.max(delay ?? 0, minMs), ...args));
+  return () => spy.mockRestore();
+}
+
+test("catches up characters that fell due while a throttled timer slept, instead of one per wake", async () => {
+  const rfb = fakeRfb();
+  const progress = vi.fn();
+  const restore = throttleTimers(60);
+  const promise = typeKeystrokes(rfb, textToKeystrokes("abcdefghijklmnopqrst").strokes, {
+    delayMs: 10,
+    onProgress: progress,
+  });
+  await new Promise((resolve) => globalThis.setTimeout(resolve, 130));
+  const sentSoFar = progress.mock.calls.at(-1)?.[0] ?? 0;
+  restore();
+  /* 每 60 ms 醒一次、每字 10 ms：醒來時約有 6 個字到期要補送，舊做法每次只多送一個 */
+  expect(sentSoFar).toBeGreaterThanOrEqual(6);
+  expect(await promise).toBe(20);
+});
+
+test("caps a catch-up burst so a long sleep does not dump the whole remainder at once", async () => {
+  const rfb = fakeRfb();
+  const progress = vi.fn();
+  const restore = throttleTimers(200);
+  const promise = typeKeystrokes(rfb, textToKeystrokes("abcdefghijklmnopqrstuvwxyz0123456789ABCD").strokes, {
+    delayMs: 6,
+    onProgress: progress,
+  });
+  await new Promise((resolve) => globalThis.setTimeout(resolve, 350));
+  const sentSoFar = progress.mock.calls.at(-1)?.[0] ?? 0;
+  restore();
+  /* 睡了 200 ms 已經到期約 33 個字，但第一輪補送最多 16 個加最初一個，不一次送完 */
+  expect(sentSoFar).toBe(17);
+  expect(await promise).toBe(40);
+});
+
 test("releaseModifiers sends key-up for Ctrl, Shift and Alt", () => {
   const rfb = fakeRfb();
   releaseModifiers(rfb);

@@ -14,15 +14,13 @@ import {
 import ScheduleSlotsField from "../ScheduleSlotsField";
 import styles from "../CourseOperations.module.scss";
 
-export default function ClassCreateDialog({
-  item = null,
+export default function ClassScheduleEditDialog({
+  item,
   closing = false,
   onClose,
-  onCreated,
   onUpdated,
 }) {
   const { t } = useTranslation("teaching");
-  const isEdit = Boolean(item);
   const [form, setForm] = useState(() => createClassScheduleForm(item));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -50,17 +48,10 @@ export default function ClassCreateDialog({
     setError("");
     try {
       const payload = classSchedulePayload(form);
-      const saved = isEdit
-        ? await TeachingClassesService.update(item.id, payload)
-        : await TeachingClassesService.create(payload);
-      (isEdit ? onUpdated : onCreated)?.(saved);
+      const saved = await TeachingClassesService.update(item.id, payload);
+      onUpdated?.(saved);
     } catch (reason) {
-      setError(
-        reason?.message ??
-          (isEdit
-            ? t("ClassCreateDialog.saveFailed")
-            : t("ClassCreateDialog.createFailed")),
-      );
+      setError(reason?.message ?? t("ClassCreateDialog.saveFailed"));
     } finally {
       setSubmitting(false);
     }
@@ -77,12 +68,10 @@ export default function ClassCreateDialog({
       closing={closing}
       onClose={onClose}
       busy={submitting}
-      aria-labelledby="create-class-title"
+      aria-labelledby="edit-class-title"
     >
       <header className={styles.createDialogHeader}>
-        <h2 id="create-class-title">
-          {isEdit ? t("ClassCreateDialog.editTitle") : t("ClassCreateDialog.createTitle")}
-        </h2>
+        <h2 id="edit-class-title">{t("ClassCreateDialog.editTitle")}</h2>
         <button
           type="button"
           className={styles.dialogClose}
@@ -186,8 +175,14 @@ export default function ClassCreateDialog({
               </label>
             </div>
           </div>
-          {error && <p className={styles.errorMessage}>{error}</p>}
         </div>
+
+        {/* 錯誤放在可捲動內容外、緊貼按鈕列：內容比視窗長時也看得到，role="alert" 讓螢幕報讀直接唸出 */}
+        {error && (
+          <p role="alert" className={styles.errorMessage} style={{ margin: "12px 22px" }}>
+            {error}
+          </p>
+        )}
 
         <footer className={styles.createDialogFooter}>
           <button
@@ -203,7 +198,7 @@ export default function ClassCreateDialog({
             className={styles.btnPrimary}
             disabled={submitting}
           >
-            {submitting ? t("ClassCreateDialog.savingBtn") : isEdit ? t("ClassCreateDialog.saveChangesBtn") : t("ClassCreateDialog.createClassBtn")}
+            {submitting ? t("ClassCreateDialog.savingBtn") : t("ClassCreateDialog.saveChangesBtn")}
           </button>
         </footer>
       </form>

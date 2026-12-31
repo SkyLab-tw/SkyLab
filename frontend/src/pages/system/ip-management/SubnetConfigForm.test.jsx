@@ -105,3 +105,12 @@ describe("SubnetConfigForm 主系統 IP", () => {
     expect(platformInput().value).toBe("");
   });
 });
+
+describe("SubnetConfigForm DNS 標籤", () => {
+  test("標籤走語系 key，不寫死英文", () => {
+    render({ config: CONFIG, onSubmit: vi.fn() });
+
+    expect(container.textContent).toContain("SubnetConfigForm.dnsServers");
+    expect(container.textContent).not.toContain("DNS Servers");
+  });
+});

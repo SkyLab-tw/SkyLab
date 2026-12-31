@@ -104,6 +104,15 @@ describe("ResourcesPage 操作欄主鈕", () => {
     expect(button.title).toBe("ResourceRow.windowEnded");
   });
 
+  test("已到期時停用，滑過去看得到原因", async () => {
+    await renderPage([
+      { vmid: 108, name: "vm-expired", type: "qemu", status: "stopped", request_id: 8, start_blocked_reason: "expired" },
+    ]);
+    const button = launchButton("vm-expired");
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe("ResourceRow.expired");
+  });
+
   test("執行中直接打開終端機，不送開機", async () => {
     await renderPage([{ vmid: 105, name: "ct-running", type: "lxc", status: "running", request_id: 5 }]);
     await act(async () => { launchButton("ct-running").click(); });
@@ -122,5 +131,19 @@ describe("ResourcesPage 操作欄主鈕", () => {
 
     expect(mocks.start).toHaveBeenCalledWith(106);
     expect(document.querySelector('[data-dialog="vnc"]')?.textContent).toBe("vm-stopped");
+  });
+
+  test("開機被拒時列回到關機狀態，不停在開機中", async () => {
+    await renderPage([{ vmid: 107, name: "vm-rejected", type: "qemu", status: "stopped", request_id: 7 }]);
+    mocks.get.mockResolvedValue({ vmid: 107, status: "stopped" });
+    mocks.start.mockRejectedValueOnce(new Error("開機被拒"));
+
+    await act(async () => { launchButton("vm-rejected").click(); });
+    await flush();
+    await flush();
+
+    const button = launchButton("vm-rejected");
+    expect(button.textContent).toBe("play_arrowResourceRow.launchStartAndEnter");
+    expect(button.disabled).toBe(false);
   });
 });

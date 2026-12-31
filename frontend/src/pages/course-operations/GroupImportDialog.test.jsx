@@ -113,4 +113,21 @@ describe("GroupImportDialog", () => {
     expect(document.body.textContent).toContain("boom");
     expect(submitButton().disabled).toBe(true);
   });
+
+  test("匯入進行中取消鈕停用，匯入鈕也停用，不會關掉對話框卻讓匯入照樣完成", async () => {
+    const cls = { id: "g1", name: "資管三甲", member_count: 41, student_count: 40 };
+    mocks.list.mockResolvedValue({ data: [cls], count: 1 });
+    const onClose = vi.fn();
+
+    await render({ busy: true, onClose });
+
+    const cancelButton = [...document.querySelectorAll("button")].find(
+      (button) => button.textContent === "GroupImportDialog.cancel",
+    );
+    expect(cancelButton).toBeTruthy();
+    expect(cancelButton.disabled).toBe(true);
+    expect(submitButton().disabled).toBe(true);
+    await act(async () => { cancelButton.click(); });
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });

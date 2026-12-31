@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   getServiceLogs: vi.fn(),
   getWireGuardOverview: vi.fn(),
   controlService: vi.fn(),
+  updateConfig: vi.fn(),
   confirm: vi.fn(),
   t: (key) => key,
   toast: { success: vi.fn(), error: vi.fn() },
@@ -25,6 +26,7 @@ vi.mock("../../../services/gateway", () => ({
     getServiceLogs: mocks.getServiceLogs,
     getWireGuardOverview: mocks.getWireGuardOverview,
     controlService: mocks.controlService,
+    updateConfig: mocks.updateConfig,
   },
 }));
 vi.mock("react-i18next", async (importOriginal) => ({
@@ -73,6 +75,16 @@ async function typeInto(textarea, value) {
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(textarea, value);
     textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+function buttonByTextIncludes(text) {
+  return [...host.querySelectorAll("button")].find((b) => b.textContent.includes(text));
+}
+
+async function submitConnectionForm() {
+  await act(async () => {
+    host.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   });
 }
 
@@ -140,6 +152,289 @@ describe("GatewayPage nginx tab", () => {
     expect(editor().dataset.dirty).toBe("false");
     expect(host.querySelector("textarea").value).toBe("b");
     expect(mocks.readServiceConfig).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("GatewayPage connection tab", () => {
+  test("saving disables the connection fields until the request settles", async () => {
+    let resolveSave;
+    mocks.updateConfig.mockImplementation(
+      () => new Promise((resolve) => { resolveSave = resolve; }),
+    );
+    mocks.getConfig.mockResolvedValue({
+      is_configured: true, host: "gw.example.edu", ssh_port: 22, ssh_user: "root", public_key: "ssh-ed25519 AAAA",
+    });
+
+    await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+    await flush();
+
+    const inputs = [...host.querySelectorAll("form input")];
+    expect(inputs).toHaveLength(3);
+    expect(inputs.every((input) => !input.disabled)).toBe(true);
+
+    await submitConnectionForm();
+    await flush();
+
+    expect(mocks.updateConfig).toHaveBeenCalledTimes(1);
+    expect(inputs.every((input) => input.disabled)).toBe(true);
+    expect(buttonByText("GatewayPage.saving")).toBeTruthy();
+
+    await act(async () => {
+      resolveSave({ is_configured: true, host: "gw.example.edu", ssh_port: 22, ssh_user: "root", public_key: "ssh-ed25519 AAAA" });
+    });
+    await flush();
+
+    expect(inputs.every((input) => !input.disabled)).toBe(true);
+    expect(mocks.toast.success).toHaveBeenCalledWith("GatewayPage.toastConnectionSaved");
+  });
+
+  test("copying the public key without a Clipboard API reports failure instead of throwing", async () => {
+    mocks.getConfig.mockResolvedValue({
+      is_configured: true, host: "gw.example.edu", ssh_port: 22, ssh_user: "root", public_key: "ssh-ed25519 AAAA",
+    });
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    try {
+      await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+      await flush();
+
+      await act(async () => { buttonByTextIncludes("GatewayPage.copy").click(); });
+      await flush();
+
+      expect(mocks.toast.error).toHaveBeenCalledWith("GatewayPage.toastCopyFailed");
+      expect(mocks.toast.success).not.toHaveBeenCalled();
+    } finally {
+      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+      else delete navigator.clipboard;
+    }
+  });
+
+  test("copying the public key reports failure when the clipboard write rejects", async () => {
+    mocks.getConfig.mockResolvedValue({
+      is_configured: true, host: "gw.example.edu", ssh_port: 22, ssh_user: "root", public_key: "ssh-ed25519 AAAA",
+    });
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+      await flush();
+
+      await act(async () => { buttonByTextIncludes("GatewayPage.copy").click(); });
+      await flush();
+
+      expect(writeText).toHaveBeenCalledWith("ssh-ed25519 AAAA");
+      expect(mocks.toast.error).toHaveBeenCalledWith("GatewayPage.toastCopyFailed");
+    } finally {
+      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+      else delete navigator.clipboard;
+    }
+  });
+
+  test("copying the public key succeeds when the clipboard write resolves", async () => {
+    mocks.getConfig.mockResolvedValue({
+      is_configured: true, host: "gw.example.edu", ssh_port: 22, ssh_user: "root", public_key: "ssh-ed25519 AAAA",
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+      await flush();
+
+      await act(async () => { buttonByTextIncludes("GatewayPage.copy").click(); });
+      await flush();
+
+      expect(writeText).toHaveBeenCalledWith("ssh-ed25519 AAAA");
+      expect(mocks.toast.success).toHaveBeenCalledWith("GatewayPage.toastPublicKeyCopied");
+    } finally {
+      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+      else delete navigator.clipboard;
+    }
+  });
+});
+
+describe("GatewayPage nginx refetch", () => {
+  test("a failed config refetch keeps unsaved editor text and locks writing", async () => {
+    mocks.readServiceConfig
+      .mockResolvedValueOnce({ content: "server {};" })
+      .mockRejectedValueOnce(new Error("ssh timeout"));
+
+    await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+    await flush();
+    await openTab("nginx");
+
+    await typeInto(host.querySelector("textarea"), "server { edited; }");
+    expect(editor().dataset.dirty).toBe("true");
+
+    await act(async () => { buttonByText("editor-reload").click(); });
+    await flush();
+
+    expect(mocks.readServiceConfig).toHaveBeenCalledTimes(2);
+    expect(editor()).not.toBeNull();
+    expect(host.querySelector("textarea").value).toBe("server { edited; }");
+    expect(editor().dataset.dirty).toBe("true");
+    expect(editor().dataset.failed).toBe("true");
+  });
+
+  test("a failed config refetch keeps the loaded text when there are no unsaved edits", async () => {
+    mocks.readServiceConfig
+      .mockResolvedValueOnce({ content: "server {};" })
+      .mockRejectedValueOnce(new Error("ssh timeout"));
+
+    await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+    await flush();
+    await openTab("nginx");
+    expect(host.querySelector("textarea").value).toBe("server {};");
+
+    await act(async () => { buttonByText("editor-reload").click(); });
+    await flush();
+
+    expect(mocks.readServiceConfig).toHaveBeenCalledTimes(2);
+    expect(host.querySelector("textarea").value).toBe("server {};");
+    expect(editor().dataset.dirty).toBe("false");
+    expect(editor().dataset.failed).toBe("true");
+  });
+
+  test("a status refetch after a status failure keeps the editor mounted while pending", async () => {
+    let resolveStatus;
+    mocks.getServiceStatus
+      .mockRejectedValueOnce(new Error("ssh timeout"))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStatus = resolve; }));
+    mocks.readServiceConfig.mockResolvedValue({ content: "server {};" });
+
+    await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+    await flush();
+    await openTab("nginx");
+    expect(editor()).not.toBeNull();
+
+    await act(async () => { buttonByText("editor-reload").click(); });
+    await flush();
+
+    expect(editor()).not.toBeNull();
+    expect(host.querySelector("textarea").value).toBe("server {};");
+
+    await act(async () => { resolveStatus({ active: true, status_text: "active (running)" }); });
+    await flush();
+    expect(editor()).not.toBeNull();
+  });
+});
+
+describe("GatewayPage service action toasts", () => {
+  /* 全域 t mock 只回傳 key、吃掉參數；這組測試要用插值版的 t，確認傳進去的
+     action 是翻譯標籤而不是 API 用的代碼（例如 restart） */
+  function useInterpolatingT() {
+    const previous = mocks.t;
+    mocks.t = (key, params) => (params ? `${key}:${params.action}` : key);
+    return () => { mocks.t = previous; };
+  }
+
+  test("a successful nginx restart reports the translated action label, not the API code", async () => {
+    const restoreT = useInterpolatingT();
+    try {
+      mocks.readServiceConfig.mockResolvedValue({ content: "server {};" });
+      mocks.controlService.mockResolvedValue({ success: true });
+
+      await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+      await flush();
+      await openTab("nginx");
+
+      await act(async () => { buttonByTextIncludes("GatewayPage.actionRestart").click(); });
+      await flush();
+
+      expect(mocks.controlService).toHaveBeenCalledWith("nginx", "restart");
+      expect(mocks.toast.success).toHaveBeenCalledWith("GatewayPage.toastServiceActionSuccess:GatewayPage.actionRestart");
+    } finally {
+      restoreT();
+    }
+  });
+
+  test("a failed nginx restart without output reports the translated action label", async () => {
+    const restoreT = useInterpolatingT();
+    try {
+      mocks.readServiceConfig.mockResolvedValue({ content: "server {};" });
+      mocks.controlService.mockResolvedValue({ success: false });
+
+      await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+      await flush();
+      await openTab("nginx");
+
+      await act(async () => { buttonByTextIncludes("GatewayPage.actionRestart").click(); });
+      await flush();
+
+      expect(mocks.toast.error).toHaveBeenCalledWith("GatewayPage.toastServiceActionFailed:GatewayPage.actionRestart");
+    } finally {
+      restoreT();
+    }
+  });
+
+  test("a thrown nginx action without a message reports the translated action label", async () => {
+    const restoreT = useInterpolatingT();
+    try {
+      mocks.readServiceConfig.mockResolvedValue({ content: "server {};" });
+      mocks.controlService.mockRejectedValue({});
+
+      await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+      await flush();
+      await openTab("nginx");
+
+      await act(async () => { buttonByTextIncludes("GatewayPage.actionRestart").click(); });
+      await flush();
+
+      expect(mocks.toast.error).toHaveBeenCalledWith("GatewayPage.toastActionFailed:GatewayPage.actionRestart");
+    } finally {
+      restoreT();
+    }
+  });
+
+  test("a successful WireGuard stop reports the translated action label", async () => {
+    const restoreT = useInterpolatingT();
+    try {
+      mocks.getWireGuardOverview.mockResolvedValue({
+        mode: "kernel", interface: "wg0", authorized_sessions: 3, live_peers: 2, recent_handshakes: 1,
+        transfer_rx_bytes: 0, transfer_tx_bytes: 0, expired_sessions: 0, inspection_available: true,
+        session_ttl_seconds: 3600, reconcile_enabled: true,
+      });
+      mocks.controlService.mockResolvedValue({ success: true });
+
+      await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+      await flush();
+      await openTab("wireguard");
+
+      await act(async () => { buttonByTextIncludes("GatewayPage.actionStop").click(); });
+      await flush();
+
+      expect(mocks.controlService).toHaveBeenCalledWith("wireguard", "stop");
+      expect(mocks.toast.success).toHaveBeenCalledWith("GatewayPage.toastServiceActionSuccess:GatewayPage.actionStop");
+    } finally {
+      restoreT();
+    }
+  });
+});
+
+describe("GatewayPage config load failure", () => {
+  test("a failed config load shows a retry state instead of an unconfigured form", async () => {
+    mocks.getConfig
+      .mockRejectedValueOnce(new Error("gateway config unavailable"))
+      .mockResolvedValueOnce({
+        is_configured: true, host: "gw.example.edu", ssh_port: 22, ssh_user: "root", public_key: "ssh-ed25519 AAAA",
+      });
+
+    await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+    await flush();
+
+    expect(mocks.toast.error).toHaveBeenCalledWith("gateway config unavailable");
+    expect(host.querySelector("form")).toBeNull();
+    expect(host.textContent).not.toContain("GatewayPage.keypairNotGenerated");
+    const retry = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("Error.retry"));
+    expect(retry).toBeTruthy();
+
+    await act(async () => { retry.click(); });
+    await flush();
+
+    expect(mocks.getConfig).toHaveBeenCalledTimes(2);
+    expect([...host.querySelectorAll("form input")]).toHaveLength(3);
+    expect(host.textContent).toContain("ssh-ed25519 AAAA");
   });
 });
 

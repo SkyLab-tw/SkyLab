@@ -61,6 +61,34 @@ export default function ConsoleHeader({
     return Boolean(el) && el.scrollWidth > el.clientWidth + 1;
   };
 
+  /* 影響放不下判斷的文字：名稱、狀態文字與各動作的圖示、標籤、是否帶字與可否收進 ⋮ */
+  const fitSignature = JSON.stringify([
+    title,
+    statusLabel,
+    actions.map((action) => [action.key, action.icon, action.label, action.showLabel, action.collapsible]),
+  ]);
+
+  // ⋮ 不見時（例如斷線拿掉可收進的動作）選單不可能再開：把開著的狀態歸零，
+  // 否則重連時選單會自己彈出來，menuOpenRef 也會一直擋住重新量測
+  useEffect(() => {
+    if (!showMore) setMenuOpen(false);
+  }, [showMore]);
+
+  // 文字變短時標題列外框寬度不變，ResizeObserver 不會觸發：簽章變了就試著展開，
+  // layout effect 會在放不下時收回去。選單開著時先不動，關閉時下面的 effect 補量
+  useEffect(() => {
+    if (menuOpenRef.current || !collapsedRef.current) return;
+    setCollapsed(false);
+  }, [fitSignature]);
+
+  // 選單關著之後再量一次：開著選單時寬度變過的量測被略過，關閉時補上，
+  // 免得收合狀態一直留到下一次視窗寬度變化
+  useEffect(() => {
+    if (menuOpen) return;
+    if (collapsedRef.current) setCollapsed(false);
+    else if (cramped()) setCollapsed(true);
+  }, [menuOpen]);
+
   // 每次照常排出來之後量一次：放不下就收（在畫面更新前完成，不會先閃出被擠掉的名稱）
   useLayoutEffect(() => {
     if (!collapsed && collapsible.length > 0 && cramped()) setCollapsed(true);
@@ -75,8 +103,9 @@ export default function ConsoleHeader({
     const observer = new ResizeObserver((entries = []) => {
       const width = Math.round(entries[0]?.contentRect?.width ?? header.clientWidth);
       if (width === lastWidth) return;
-      lastWidth = width;
+      // 選單開著時不量，但也不記下寬度：關閉時由上面的 effect 補量一次
       if (menuOpenRef.current) return;
+      lastWidth = width;
       if (collapsedRef.current) setCollapsed(false);
       else if (cramped()) setCollapsed(true);
     });

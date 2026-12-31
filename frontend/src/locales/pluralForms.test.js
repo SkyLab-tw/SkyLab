@@ -40,3 +40,37 @@ test.each(singulars.map(([ns, key, strings]) => [ns, key, strings]))("%s %s", (n
   expect(many).toContain("3");
   expect(many).not.toBe(one.replace("1", "3"));
 });
+
+test("durations given as days or hours without a count never render a plural noun", () => {
+  /* 呼叫端只傳 days／hours、不傳 count，i18next 不會挑 _one，所以單位要用不受數量影響的寫法 */
+  const t = i18n.getFixedT("en", "system");
+  expect(t("GatewayPage.certStatusExpiresValue", { date: "D", days: 1 })).toBe("D (1d left)");
+  expect(t("GatewayPage.certStatusExpiresValue", { date: "D", days: 2 })).toBe("D (2d left)");
+  expect(t("GatewayPage.certWarnExpiring", { days: 1 })).toBe("The certificate expires in 1d; get a new one ready.");
+  expect(t("GatewayPage.wireGuardHours", { hours: 1 })).toBe("1h");
+  expect(t("GatewayPage.wireGuardHours", { hours: 1.5 })).toBe("1.5h");
+  expect(t("MiningIncidentsPanel.hoursValue", { hours: 1 })).toBe("1h");
+  expect(t("MiningIncidentsPanel.hoursValue", { hours: 6 })).toBe("6h");
+});
+
+test("member summary does not pluralise the student count on its own", () => {
+  const t = i18n.getFixedT("en", "system");
+  expect(t("UserGroups.memberSummary", { count: 1, students: 1 })).toBe("Members: 1 · Students: 1");
+  expect(t("UserGroups.memberSummary", { count: 3, students: 1 })).toBe("Members: 3 · Students: 1");
+  expect(t("UserGroups.memberSummary", { count: 1, students: 2 })).toBe("Members: 1 · Students: 2");
+});
+
+test("the background jobs page uses the same name as the sidebar entry", () => {
+  expect(i18n.getFixedT("en", "system")("JobsPage.pageTitle")).toBe("Background Jobs");
+  expect(i18n.getFixedT("en", "system")("JobsPage.loading")).toBe("Loading background jobs...");
+  expect(i18n.getFixedT("en", "common")("UserGuide.jobs.title")).toBe("Background Jobs");
+});
+
+test("the English manual calls the page Background Jobs too", () => {
+  const manual = fs.readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), "../../../website/manual/jobs.md"),
+    "utf8",
+  );
+  expect(manual).toContain("The Background Jobs page");
+  expect(manual).not.toContain("Background Tasks");
+});

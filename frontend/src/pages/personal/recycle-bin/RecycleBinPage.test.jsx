@@ -28,6 +28,8 @@ vi.mock("react-i18next", async (importOriginal) => ({
   useTranslation: () => ({ t: mocks.t }),
 }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
+/* 帶顯示時間的警告直接走 sonner（見 useRestoreNoticeToast）；跟其他通知記在同一組替身，順序才比得出來 */
+vi.mock("sonner", () => ({ toast: mocks.toast }));
 vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => mocks.confirm }));
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
 
@@ -184,6 +186,68 @@ describe("RecycleBinPage", () => {
     expect(rowFor("web-lab-01")).toBeUndefined();
   });
 
+  test("restoring an expired machine shows the server's notice as a long warning instead of plain success", async () => {
+    const notice = "已還原，但這台機器已於 2026-12-10 到期，最快 7 天後會被永久刪除。要繼續使用，請儘快申請延期。";
+    mocks.restore.mockResolvedValue({ message: "已還原", notice });
+    await renderPage();
+
+    await act(async () => { buttonIn(rowFor("web-lab-01"), "RecycleBinPage.restore").click(); });
+    await act(settle);
+
+    const [[message, options]] = mocks.toast.warning.mock.calls;
+    expect(message).toBe(notice);
+    /* 比一般通知（4 秒）久，也不可以把關閉鈕關掉 */
+    expect(options.duration).toBeGreaterThanOrEqual(10000);
+    expect(options.closeButton).not.toBe(false);
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+  });
+
+  test("batch restore also names the machines that need an extension, underneath the result", async () => {
+    const machines = Array.from({ length: 7 }, (_, i) => entry("resource", String(200 + i), `lab-${i}`));
+    mocks.list.mockResolvedValue(bin([...machines, entry("template", "t-1", "ubuntu-24")]));
+    /* lab-0 沒事，其他六台已到期或快到期 */
+    mocks.restore.mockImplementation(async (kind, id) => (
+      { message: "ok", notice: kind === "resource" && id !== "200" ? "要申請延期" : null }
+    ));
+    await renderPage();
+
+    await act(async () => { host.querySelector('thead input[type="checkbox"]').click(); });
+    await act(async () => { batchButton("RecycleBinPage.restore").click(); });
+    await act(settle);
+
+    expect(mocks.toast.success).toHaveBeenCalledWith('RecycleBinPage.batchRestoredToast {"count":8}');
+    expect(mocks.toast.warning).toHaveBeenCalledTimes(1);
+    const [message, options] = mocks.toast.warning.mock.calls[0];
+    expect(message).toContain('TrashToast.needsExtension {"count":6');
+    /* 最多列五台，其餘寫台數；沒事的那台與範本不列 */
+    expect(message).toContain('lab-1、lab-2、lab-3、lab-4、lab-5 TrashToast.needsExtensionMore');
+    expect(message).not.toContain("lab-6");
+    expect(message).not.toContain("lab-0");
+    expect(message).not.toContain("ubuntu-24");
+    expect(options.duration).toBeGreaterThanOrEqual(10000);
+    /* 後跳的疊在上面：結果 4 秒後收起，警告還留著 */
+    expect(mocks.toast.warning.mock.invocationCallOrder[0]).toBeLessThan(mocks.toast.success.mock.invocationCallOrder[0]);
+  });
+
+  test("a partly failed batch restore still warns about the machines that did come back", async () => {
+    mocks.restore.mockImplementation(async (kind) => {
+      if (kind === "template") throw { status: 409, message: "名稱已被使用" };
+      return { message: "ok", notice: kind === "resource" ? "要申請延期" : null };
+    });
+    await renderPage();
+
+    await act(async () => { host.querySelector('thead input[type="checkbox"]').click(); });
+    await act(async () => { batchButton("RecycleBinPage.restore").click(); });
+    await act(settle);
+
+    expect(mocks.toast.warning.mock.calls[0][0]).toContain('TrashToast.needsExtension {"count":1,"names":"web-lab-01"}');
+    expect(mocks.toast.error).toHaveBeenCalledWith(
+      'RecycleBinPage.batchRestorePartialToast {"succeeded":2,"failed":1,"reason":"名稱已被使用"}',
+    );
+    expect(mocks.toast.warning.mock.invocationCallOrder[0]).toBeLessThan(mocks.toast.error.mock.invocationCallOrder[0]);
+  });
+
   test("a refused restore shows the server's message", async () => {
     mocks.restore.mockRejectedValue({ status: 409, message: "名稱已被新的範本使用" });
     await renderPage();
@@ -246,6 +310,7 @@ describe("RecycleBinPage", () => {
     expect(mocks.restore.mock.calls).toEqual([["resource", "132"], ["template", "t-1"], ["user_group", "g-1"]]);
     expect(maxInFlight).toBe(1);
     expect(mocks.toast.success).toHaveBeenCalledWith('RecycleBinPage.batchRestoredToast {"count":3}');
+    expect(mocks.toast.warning).not.toHaveBeenCalled();
     expect(host.querySelector('[role="region"]')).toBeNull();
     expect(mocks.list).toHaveBeenCalledTimes(2);
   });
@@ -276,6 +341,80 @@ describe("RecycleBinPage", () => {
     );
     expect(host.querySelector('[role="region"]')).toBeNull();
     expect(mocks.list).toHaveBeenCalledTimes(2);
+  });
+
+  test("batch purge counts a child already removed with its parent (404) as done, not as a failure", async () => {
+    mocks.list.mockResolvedValue(bin([
+      entry("course_environment", "env-1", "教學環境"),
+      entry("course_environment_file", "file-1", "講義.pdf"),
+      entry("judge_session", "session-1", "檢查對話"),
+      entry("judge_script", "script-1", "檢查腳本"),
+    ]));
+    /* 上層先送出時，附屬項目被連帶刪除，後續送出回 404 */
+    mocks.purge.mockImplementation(async (kind) => {
+      if (kind === "course_environment_file" || kind === "judge_script") {
+        throw { status: 404, message: "找不到項目" };
+      }
+      return { message: "ok" };
+    });
+    await renderPage();
+
+    await act(async () => { host.querySelector('thead input[type="checkbox"]').click(); });
+    await act(async () => { batchButton("RecycleBinPage.purge").click(); });
+    await act(settle);
+
+    expect(mocks.purge.mock.calls).toEqual([
+      ["course_environment", "env-1"],
+      ["course_environment_file", "file-1"],
+      ["judge_session", "session-1"],
+      ["judge_script", "script-1"],
+    ]);
+    expect(mocks.toast.success).toHaveBeenCalledWith('RecycleBinPage.batchPurgedToast {"count":4}');
+    expect(mocks.toast.error).not.toHaveBeenCalled();
+  });
+
+  test("while a batch purge is running, the progress stays, selection and paging are locked, and the batch keeps going", async () => {
+    mocks.list.mockResolvedValue(bin(
+      Array.from({ length: 120 }, (_, index) => entry("resource", String(7000 + index), `lab-vm-${index}`)),
+      { can_see_all: true },
+    ));
+    /* 第一筆卡住，讓批量停在進行中；其餘放行 */
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let first = true;
+    mocks.purge.mockImplementation(async () => {
+      if (first) {
+        first = false;
+        await gate;
+      }
+      return { message: "ok" };
+    });
+    await renderPage();
+
+    await act(async () => { host.querySelector('thead input[type="checkbox"]').click(); });
+    await act(async () => { batchButton("RecycleBinPage.purge").click(); });
+    await act(settle);
+
+    /* 進度列還在（不是換回篩選與搜尋），分頁列拿掉，勾選框停用 */
+    expect(host.textContent).toContain('RecycleBinPage.batchPurging {"action":"purge","done":0,"total":50}');
+    expect(host.querySelector('nav[aria-label="Pagination.navLabel"]')).toBeNull();
+    expect(host.querySelector('thead input[type="checkbox"]').disabled).toBe(true);
+    expect([...host.querySelectorAll('tbody input[type="checkbox"]')].every((checkbox) => checkbox.disabled)).toBe(true);
+    /* 點整列也不能取消勾選 */
+    await act(async () => { rows()[0].click(); });
+    await act(settle);
+    expect(host.querySelector('tbody input[type="checkbox"]').checked).toBe(true);
+    expect(rows()).toHaveLength(50);
+    expect(rows()[0].textContent).toContain("lab-vm-0");
+
+    await act(async () => { release(); });
+    await act(settle);
+
+    expect(mocks.purge).toHaveBeenCalledTimes(50);
+    expect(mocks.toast.success).toHaveBeenCalledWith('RecycleBinPage.batchPurgedToast {"count":50}');
+    expect(mocks.toast.error).not.toHaveBeenCalled();
+    expect(host.querySelector('[role="region"]')).toBeNull();
+    expect(host.querySelector('nav[aria-label="Pagination.navLabel"]')).not.toBeNull();
   });
 
   test("the header says how long deleted items are kept (server's retention); an empty bin only says it is empty", async () => {

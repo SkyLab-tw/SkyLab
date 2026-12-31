@@ -16,6 +16,7 @@ import {
   hexToHsl,
   normalizeHex,
 } from "./derivePrimaryShades";
+import { THEME_PRESET_FAMILIES } from "./themePresets";
 
 const HEX6_RE = /^#[0-9a-f]{6}$/;
 
@@ -241,6 +242,44 @@ describe("primaryOnSurface（卡片上的主色文字／邊框）", () => {
       const theme = derivePrimaryTheme(hex);
       expect(contrastRatio(theme.light.primaryOnSurface, "#ffffff")).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(theme.dark.primaryOnSurface, "#161b26")).toBeGreaterThanOrEqual(4.5);
+    }
+  );
+});
+
+describe("高亮度色相的主色文字對比", () => {
+  // 黃、橘即使 HSL 亮度不高，看起來仍很亮；只看亮度會選白字或保留亮文字
+  test.each(["#ffff00", "#ffc107", "#ff9800"])(
+    "%s：主色上的文字與淺色模式文字對白底都達 4.5:1",
+    (hex) => {
+      const theme = derivePrimaryTheme(hex);
+      expect(contrastRatio(theme.light.textOnPrimary, hex)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(theme.dark.textOnPrimary, hex)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(theme.light.text, "#ffffff")).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(theme.light.textPrimary, "#ffffff")).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(theme.light.textSecondary, "#ffffff")).toBeGreaterThanOrEqual(4.5);
+    }
+  );
+
+  test("亮黃主色不用白字", () => {
+    expect(derivePrimaryTheme("#ffff00").light.textOnPrimary).not.toBe("#ffffff");
+  });
+});
+
+describe("深色模式 textMuted 對比", () => {
+  test.each(THEME_PRESET_FAMILIES.flatMap((family) => family.presets.map((preset) => [preset.id, preset])))(
+    "%s：深色 textMuted 對深色卡片底達 4.5:1",
+    (_id, preset) => {
+      const { dark } = derivePrimaryTheme(preset.primaryColor);
+      expect(contrastRatio(dark.textMuted, "#161b26")).toBeGreaterThanOrEqual(4.5);
+      expect(lightnessOf(dark.textMuted)).toBeGreaterThanOrEqual(80);
+    }
+  );
+
+  test.each(["#ffff00", "#00ff00", "#ff9800", "#111111", "#f0f0f0"])(
+    "%s：深色 textMuted 對深色卡片底達 4.5:1",
+    (hex) => {
+      const { dark } = derivePrimaryTheme(hex);
+      expect(contrastRatio(dark.textMuted, "#161b26")).toBeGreaterThanOrEqual(4.5);
     }
   );
 });

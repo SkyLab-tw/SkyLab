@@ -4,8 +4,9 @@ import { createRoot } from "react-dom/client";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { createQueryClient } from "../queries/queryClient";
 import { createTestQueryClient, withQueryClient } from "../queries/testing";
-import { useLoadFailureMessage, useQueryView } from "./useQueryLoadState";
+import { useLoadFailureMessage, useQueryErrorEffect, useQueryView } from "./useQueryLoadState";
 
 let host;
 let root;
@@ -193,5 +194,54 @@ describe("useLoadFailureMessage", () => {
     fetcher.mockRejectedValueOnce({ status: 500 });
     await render(<MessageProbe />);
     expect(seen.message).toBe("fallback");
+  });
+});
+
+describe("useQueryErrorEffect", () => {
+  function ErrorEffectProbe({ filter, onError }) {
+    const query = useQuery({
+      queryKey: ["probe-error-effect", filter],
+      queryFn: () => fetcher(filter),
+      refetchOnWindowFocus: false,
+    });
+    useQueryErrorEffect(query, onError);
+    return null;
+  }
+
+  test("switching to another key and back does not report the cached error again", async () => {
+    /* 快取要留得住 A 的舊錯誤，等切回 A 時還在 */
+    client = createQueryClient({
+      queries: { retry: false, staleTime: 0, gcTime: 60_000, refetchInterval: false, refetchOnWindowFocus: false },
+    });
+    const onError = vi.fn();
+    fetcher.mockImplementation((filter) => Promise.resolve([filter]));
+    await render(<ErrorEffectProbe filter="a" onError={onError} />);
+    expect(onError).not.toHaveBeenCalled();
+
+    fetcher.mockRejectedValueOnce(new Error("a down"));
+    await act(async () => { await client.refetchQueries({ queryKey: ["probe-error-effect", "a"] }); });
+    await flush();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0].message).toBe("a down");
+
+    await render(<ErrorEffectProbe filter="b" onError={onError} />);
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    /* 切回 A 時背景重抓還沒回來，快取裡的舊錯誤不算新失敗 */
+    let resolveRefetch;
+    fetcher.mockImplementationOnce(() => new Promise((resolve) => { resolveRefetch = resolve; }));
+    await render(<ErrorEffectProbe filter="a" onError={onError} />);
+    await flush();
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    await act(async () => resolveRefetch(["a2"]));
+    await flush();
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    /* 之後真的再失敗一次才再通知 */
+    fetcher.mockRejectedValueOnce(new Error("a down again"));
+    await act(async () => { await client.refetchQueries({ queryKey: ["probe-error-effect", "a"] }); });
+    await flush();
+    expect(onError).toHaveBeenCalledTimes(2);
   });
 });

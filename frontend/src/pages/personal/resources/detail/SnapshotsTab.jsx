@@ -12,6 +12,7 @@ import useTableFit from "../../../../hooks/useTableFit";
 import Modal from "../../../../components/Modal/Modal";
 import LoadingState from "../../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../../components/EmptyState/EmptyState";
+import ErrorState from "../../../../components/ErrorState/ErrorState";
 import { ResourcesService } from "../../../../services/resources";
 import { useToast } from "../../../../hooks/useToast";
 import useDialogPresence from "../../../../hooks/useDialogPresence";
@@ -19,14 +20,25 @@ import { focusInvalidField } from "../../../../utils/focusField";
 import { useConfirm } from "../../../../components/ConfirmDialog/ConfirmProvider";
 import { formatDateTime } from "../../../../utils/formatDate";
 import { useAuth } from "../../../../contexts/AuthContext";
-import { isAdminUser } from "../../../../utils/roles";
-import { invalidateResourceGpuCaches, useQueryErrorEffect, useSnapshotsQuery } from "../../../../queries/resourceDetail";
+import { canTeachUser, isAdminUser } from "../../../../utils/roles";
+import {
+  invalidateResourceGpuCaches,
+  useLoadError,
+  useQueryErrorEffect,
+  useResourceQuery,
+  useSnapshotsQuery,
+} from "../../../../queries/resourceDetail";
 import { useJobs } from "../../../../components/Jobs/JobsProvider";
+import { ACTIVE_JOB_STATUSES, useJobDetailQuery, useJobsQuery } from "../../../../queries/jobs";
 import { SNAPSHOT_FIT_COLUMNS } from "./tableFit";
 
 const INIT_SNAPSHOT_NAME = "skylab-init";
-/* reset 可能在兩次 running-jobs 快照之間完成；沒觀察到 active 時也要再失效一次 */
-const QUEUED_FALLBACK_MS = 20000;
+/* 與後端快照名稱規則相同：英文字母開頭、2 到 40 字元，只能用英數、底線與連字號 */
+const SNAPSHOT_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{1,39}$/;
+const SNAPSHOT_NAME_MAX_LENGTH = 40;
+const DESCRIPTION_MAX_LENGTH = 255;
+/* 含 pending 的任務清單輪詢間隔：全站的執行中清單只留 running，排隊中的重設任務只能靠這裡看到 */
+const RESET_JOBS_POLL_MS = 5000;
 /* 反挖礦自動建立的存證快照（後端 MINING_SNAPSHOT_PREFIX）：只有管理員能刪，不佔快照配額 */
 const MINING_SNAPSHOT_PREFIX = "mining-";
 
@@ -77,7 +89,9 @@ function SnapshotNameCell({ row }) {
 /* 操作中狀態與處理函式是分頁層級的，經 SnapshotRow 的 rowState 傳進來 */
 function SnapshotActionsCell({ rowState }) {
   const { t } = useTranslation("personal");
-  const { busy, canDelete, onRollback, onDelete } = rowState;
+  const { busy, canDelete, canManage, onRollback, onDelete } = rowState;
+  /* 沒有管理權時（例如班級成員的課堂機）後端會擋下還原與刪除，只留清單 */
+  if (!canManage) return null;
   return (
     <>
       <button type="button" className={styles.btnSecondary} disabled={busy} onClick={onRollback}>
@@ -126,7 +140,7 @@ const SNAPSHOT_COLUMNS = columnHelper.columns([
 const getSnapshotId = (snap) => snap.name;
 
 /* busy／isAdmin 是分頁層級的、清單資料沒變也會變：經列元件的 props 進 rowState，cell 才會跟著重繪 */
-function SnapshotRow({ row, snap, busy, isAdmin, onRollback, onDelete }) {
+function SnapshotRow({ row, snap, busy, isAdmin, canManage, onRollback, onDelete }) {
   /* 初始快照不可刪；反挖礦存證快照只有管理員能刪 */
   const canDelete = snap.name !== INIT_SNAPSHOT_NAME && (isAdmin || !isMiningEvidence(snap.name));
   return (
@@ -136,6 +150,7 @@ function SnapshotRow({ row, snap, busy, isAdmin, onRollback, onDelete }) {
         rowState={{
           busy,
           canDelete,
+          canManage,
           onRollback: () => onRollback(snap.name),
           onDelete: () => onDelete(snap.name),
         }}
@@ -168,16 +183,24 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
   const snapnameRef = useRef(null);
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
-  const [resetQueued, setResetQueued] = useState(false);
+  /* 剛送出的重設任務（kind:task_id）：送出後到出現在任務清單之間的空窗靠它鎖住，
+     並以任務詳情的狀態判斷是否真的進入終態，排隊中（pending）也算進行中 */
+  const [submittedResetJobId, setSubmittedResetJobId] = useState(null);
   const createDialog    = useDialogPresence(createOpen);
 
-  /* 快照清單：每次載入失敗都提示並請上層重查可用性；已有清單時沿用，從沒載到就當成空的 */
+  /* 管理權決定要不要畫寫入按鈕：與頁面共用同一份詳情快取；查不到時先照能管理顯示，
+     各寫入端點自己會擋權限。課堂機的班級成員 can_manage 為 false */
+  const resourceQuery = useResourceQuery(vmid, { refetchInterval: false });
+  const canManage = resourceQuery.data?.can_manage !== false;
+  /* 快照清單：每次載入失敗都提示並請上層重查可用性；已有清單時沿用，
+     從沒載到就失敗時顯示錯誤畫面（不把失敗當成空清單） */
   const snapshotsQuery = useSnapshotsQuery(vmid);
   useQueryErrorEffect(snapshotsQuery, (e) => {
     toast.error(e?.message ?? t("Error.generic", { ns: "common" }));
     onOperationFailedRef.current?.();
   });
-  const snapshots = snapshotsQuery.data ?? (snapshotsQuery.isError ? [] : null);
+  const { error: loadError, retry } = useLoadError(snapshotsQuery);
+  const snapshots = snapshotsQuery.data ?? null;
   const load = () => snapshotsQuery.refetch();
   const snapshotTable = useTable({
     features: baseFeatures,
@@ -189,28 +212,35 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
 
   const hasInitSnapshot = (snapshots ?? []).some((s) => s.name === INIT_SNAPSHOT_NAME);
 
-  /* reset-to-init 是背景任務：送出時先失效，任務從執行中消失時再失效一次，
-     避免第一份重抓剛好落在背景寫入前、又把舊 GPU 資料標成 fresh。 */
-  const resetTaskActive = (jobs ?? []).some(
+  /* reset-to-init 是背景任務：送出時先失效，任務從進行中消失時再失效一次，
+     避免第一份重抓剛好落在背景寫入前、又把舊 GPU 資料標成 fresh。
+     判斷用含 pending 的任務清單與剛送出任務的詳情：排隊中的任務（worker 名額用滿時可能排很久）
+     全站的執行中清單看不到，不能用時間保底猜它跑完 */
+  const activeResetJobsQuery = useJobsQuery(
+    { kinds: ["resource_reset"], statuses: ["pending", "running", "blocked"], limit: 200 },
+    { refetchInterval: RESET_JOBS_POLL_MS },
+  );
+  const trackedResetQuery = useJobDetailQuery(submittedResetJobId, { enabled: submittedResetJobId != null });
+  const trackedResetStatus = submittedResetJobId ? trackedResetQuery.data?.item?.status : undefined;
+  /* 還沒查到狀態（送出後的第一下、或查詢失敗）一律當作進行中，不可因查不到就解鎖 */
+  const trackedResetActive = submittedResetJobId != null
+    && (!trackedResetStatus || ACTIVE_JOB_STATUSES.has(trackedResetStatus));
+  useEffect(() => {
+    if (submittedResetJobId && trackedResetStatus && !ACTIVE_JOB_STATUSES.has(trackedResetStatus)) {
+      setSubmittedResetJobId(null);
+    }
+  }, [submittedResetJobId, trackedResetStatus]);
+
+  const resetTaskActive = trackedResetActive || [...(jobs ?? []), ...(activeResetJobsQuery.data?.items ?? [])].some(
     (job) => job?.kind === "resource_reset" && Number(job?.meta?.vmid) === Number(vmid),
   );
   const wasResetTaskActiveRef = useRef(false);
   useEffect(() => {
-    if (resetTaskActive) setResetQueued(false);
     if (wasResetTaskActiveRef.current && !resetTaskActive) {
       invalidateResourceGpuCaches(queryClient, vmid);
     }
     wasResetTaskActiveRef.current = resetTaskActive;
   }, [resetTaskActive, queryClient, vmid]);
-
-  useEffect(() => {
-    if (!resetQueued) return undefined;
-    const timer = window.setTimeout(() => {
-      setResetQueued(false);
-      invalidateResourceGpuCaches(queryClient, vmid);
-    }, QUEUED_FALLBACK_MS);
-    return () => window.clearTimeout(timer);
-  }, [resetQueued, queryClient, vmid]);
 
   /* after 拿到操作的回應（例如還原快照的 warning） */
   const run = async (fn, successMsg, after, invalidateGpu = false) => {
@@ -221,7 +251,13 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
       after?.(res);
       await load();
     } catch (e) {
-      toast.error(e?.message ?? t("SnapshotsTab.operationFailed"));
+      if (e?.timeout || e?.status === 408) {
+        /* 逾時只代表瀏覽器等不及，後端可能還在等 PVE 任務結束：重抓清單並提示可能仍在執行，不要當成失敗 */
+        toast.warning(t("SnapshotsTab.operationTimeout"));
+        await load();
+      } else {
+        toast.error(e?.message ?? t("SnapshotsTab.operationFailed"));
+      }
       onOperationFailedRef.current?.();
     } finally {
       if (invalidateGpu) await invalidateResourceGpuCaches(queryClient, vmid);
@@ -240,7 +276,7 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
       run(
         () => ResourcesService.resetToInit(vmid),
         t("SnapshotsTab.resetTaskQueued"),
-        () => setResetQueued(true),
+        (res) => { if (res?.task_id) setSubmittedResetJobId(`resource_reset:${res.task_id}`); },
         true,
       );
     }
@@ -284,7 +320,8 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
   };
 
   const handleCreate = () => {
-    if (!snapname.trim()) {
+    const name = snapname.trim();
+    if (!SNAPSHOT_NAME_PATTERN.test(name)) {
       setNameInvalid(true);
       focusInvalidField(snapnameRef.current);
       return;
@@ -292,7 +329,7 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
     run(
       () =>
         ResourcesService.createSnapshot(vmid, {
-          snapname: snapname.trim(),
+          snapname: name,
           description: description || undefined,
           vmstate: false,
         }),
@@ -301,6 +338,7 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
     );
   };
 
+  if (loadError) return <ErrorState onRetry={() => retry()} />;
   if (snapshots === null) return <LoadingState />;
 
   return (
@@ -318,7 +356,8 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
             <MIcon name="restart_alt" size={14} />
             {t("SnapshotsTab.oneClickReset")}
           </button>
-          {!hasInitSnapshot && (
+          {/* 建立初始快照後端只給老師與管理員、且要管理權；學生或沒有管理權的人不要畫必定失敗的按鈕 */}
+          {canTeachUser(user) && canManage && !hasInitSnapshot && (
             <button
               type="button"
               className={styles.btnSecondary}
@@ -330,21 +369,23 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
               {t("SnapshotsTab.createInitSnapshot")}
             </button>
           )}
-          <button
-            type="button"
-            className={styles.btnPrimary}
-            onClick={() => { setNameInvalid(false); setCreateOpen(true); }}
-          >
-            <MIcon name="add" size={14} />
-            {t("SnapshotsTab.createSnapshot")}
-          </button>
+          {canManage && (
+            <button
+              type="button"
+              className={styles.btnPrimary}
+              onClick={() => { setNameInvalid(false); setCreateOpen(true); }}
+            >
+              <MIcon name="add" size={14} />
+              {t("SnapshotsTab.createSnapshot")}
+            </button>
+          )}
         </>,
         toolbar,
       )}
       <div className={styles.card}>
         {snapshots.length === 0 ? (
           <EmptyState icon="photo_camera" title={t("SnapshotsTab.emptyTitle")}
-            action={<button type="button" className={styles.btnPrimary} onClick={() => { setNameInvalid(false); setCreateOpen(true); }}><MIcon name="add" size={14} />{t("SnapshotsTab.createSnapshot")}</button>} />
+            action={canManage ? <button type="button" className={styles.btnPrimary} onClick={() => { setNameInvalid(false); setCreateOpen(true); }}><MIcon name="add" size={14} />{t("SnapshotsTab.createSnapshot")}</button> : undefined} />
         ) : (
           <div ref={fit.ref} className={styles.tableFit}>
           <DataTable
@@ -358,6 +399,7 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
                 snap={row.original}
                 busy={busy}
                 isAdmin={isAdmin}
+                canManage={canManage}
                 onRollback={handleRollback}
                 onDelete={handleDeleteSnap}
               />
@@ -392,17 +434,24 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
               id="snap-name"
               ref={snapnameRef}
               type="text"
+              maxLength={SNAPSHOT_NAME_MAX_LENGTH}
               placeholder="snap-2026-07-04"
               aria-invalid={nameInvalid}
+              aria-describedby="snap-name-hint"
               value={snapname}
               onChange={(e) => { setSnapname(e.target.value); setNameInvalid(false); }}
             />
+            <p id="snap-name-hint" className={styles.fieldHint}>{t("SnapshotsTab.nameHint")}</p>
+            {nameInvalid && (
+              <p className={styles.fieldHint} role="alert">{t("SnapshotsTab.nameInvalid")}</p>
+            )}
           </div>
           <div className={styles.field}>
             <label htmlFor="snap-desc">{t("SnapshotsTab.descLabel")}</label>
             <textarea
               id="snap-desc"
               rows={3}
+              maxLength={DESCRIPTION_MAX_LENGTH}
               placeholder={t("SnapshotsTab.descPlaceholder")}
               value={description}
               onChange={(e) => setDescription(e.target.value)}

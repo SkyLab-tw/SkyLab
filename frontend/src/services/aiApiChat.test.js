@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { AiApiChatService } from "./aiApiChat";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { AiApiChatService, CHAT_HEADERS_TIMEOUT_MS, CHAT_IDLE_TIMEOUT_MS, stripThinkingContent } from "./aiApiChat";
 import aiApiChatSource from "./aiApiChat.js?raw";
 
 const fetchMock = vi.fn();
@@ -74,6 +74,23 @@ test("Nemotron 保留思考階段但只串流最終答案，並清除帶入上�
   ]);
 });
 
+test("帶入上下文時依每則回覆自己的模型清除推理，不用目前選的模型判斷", async () => {
+  fetchMock.mockResolvedValueOnce(sseResponse([
+    'data: {"choices":[{"delta":{"content":"回覆"}}]}\n\n',
+    'data: [DONE]\n\n',
+  ]));
+  await AiApiChatService.chat("model-a", [
+    { role: "assistant", content: "舊推理</think>舊答案", model: "NVIDIA-Nemotron-Nano-9B-v2-FP8" },
+    { role: "assistant", content: "說明</think>保留", model: "model-a" },
+    { role: "user", content: "請回答" },
+  ], { apiKey: KEY });
+  expect(JSON.parse(fetchMock.mock.calls[0][1].body).messages.slice(1)).toEqual([
+    { role: "assistant", content: "舊答案" },
+    { role: "assistant", content: "說明</think>保留" },
+    { role: "user", content: "請回答" },
+  ]);
+});
+
 test("gpt-oss 的 Harmony analysis 不進入串流、回覆或下次對話上下文", async () => {
   fetchMock.mockResolvedValueOnce(sseResponse([
     'data: {"choices":[{"delta":{"content":"<|start|>assistant<|channel|>analysis<|message|>內部推理"}}]}\n\n',
@@ -104,6 +121,7 @@ test("gpt-oss 結構化 reasoning 與 content 同 chunk 時只保留答案", asy
   fetchMock.mockResolvedValueOnce(sseResponse([
     'data: {"choices":[{"delta":{"reasoning_content":"推理","content":"答案"}}]}\n\n',
     'data: {"choices":[{"delta":{"content":"完成"}}]}\n\n',
+    'data: [DONE]\n\n',
   ]));
   const streamed = [];
   expect(await AiApiChatService.chat("gpt-oss-20B", [], { apiKey: KEY, onDelta: (content) => streamed.push(content) })).toBe("答案完成");
@@ -114,6 +132,7 @@ test("gpt-oss 沒有 Harmony 標記時仍保留完整答案", async () => {
   fetchMock.mockResolvedValueOnce(sseResponse([
     'data: {"choices":[{"delta":{"content":"一般"}}]}\n\n',
     'data: {"choices":[{"delta":{"content":"答案"}}]}\n\n',
+    'data: [DONE]\n\n',
   ]));
   const streamed = [];
   expect(await AiApiChatService.chat("gpt-oss-20B", [], { apiKey: KEY, onDelta: (content) => streamed.push(content) })).toBe("一般答案");
@@ -129,6 +148,19 @@ test("API Key 401 不會觸發登入續期，也不會暴露上游錯誤內容",
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(unauthorized).not.toHaveBeenCalled();
   } finally { window.removeEventListener("auth:unauthorized", unauthorized); }
+});
+
+test("模型下線的 403 帶出 error.code，聊天與模型清單都不把金鑰說成失效", async () => {
+  const body = JSON.stringify({ error: { message: "This model is not available.", type: "invalid_request_error", param: null, code: "model_not_allowed" } });
+  fetchMock.mockResolvedValueOnce(new Response(body, { status: 403 }));
+  await expect(AiApiChatService.chat("model-x", [], { apiKey: KEY })).rejects.toEqual({ status: 403, code: "model_not_allowed" });
+  fetchMock.mockResolvedValueOnce(new Response(body, { status: 403 }));
+  await expect(AiApiChatService.listModels({ apiKey: KEY })).rejects.toEqual({ status: 403, code: "model_not_allowed" });
+});
+
+test("錯誤回應不是 JSON 時只保留狀態碼", async () => {
+  fetchMock.mockResolvedValueOnce(new Response("Bad Gateway", { status: 502 }));
+  await expect(AiApiChatService.chat("model-a", [], { apiKey: KEY })).rejects.toEqual({ status: 502 });
 });
 
 test("沒有傳金鑰時不發送請求", async () => {
@@ -165,4 +197,177 @@ test("取消請求可以停止等待", async () => {
   const pending = AiApiChatService.chat("model-a", [], { signal: controller.signal, apiKey: KEY });
   controller.abort();
   await expect(pending).rejects.toMatchObject({ cancelled: true });
+});
+
+describe("stripThinkingContent", () => {
+  test("一般模型的內文或程式碼區塊提到 <think> 標籤時不刪前面的說明", () => {
+    const text = "先把標籤去掉：\n```python\ns = s.replace('<think>', '')\n```\n<think>推理</think>最後一句";
+    expect(stripThinkingContent(text, "model-a")).toBe(text);
+    expect(stripThinkingContent("說明</think>後面", "model-a")).toBe("說明</think>後面");
+  });
+
+  test("開頭的推理區塊只切到第一個結束標籤，後面的標籤是正常文字", () => {
+    expect(stripThinkingContent("<think>推理</think>答案 <think>例子</think>結尾", "model-a")).toBe("答案 <think>例子</think>結尾");
+    expect(stripThinkingContent("  <think>還沒結束", "model-a")).toBe("");
+    expect(stripThinkingContent("<think>推理</think>  答案  ", "model-a")).toBe("答案");
+  });
+
+  test("只有結束標籤時只有行內推理模型才切掉前面的推理", () => {
+    expect(stripThinkingContent("舊推理</think>舊答案", "NVIDIA-Nemotron-Nano-9B-v2-FP8")).toBe("舊答案");
+    expect(stripThinkingContent("舊推理</think>舊答案", "model-a")).toBe("舊推理</think>舊答案");
+  });
+});
+
+test("一般模型串流內文提到 <think> 時整段保留", async () => {
+  fetchMock.mockResolvedValueOnce(sseResponse([
+    'data: {"choices":[{"delta":{"content":"說明 <think>"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"推理</think> 完"}}]}\n\n',
+    'data: [DONE]\n\n',
+  ]));
+  const streamed = [];
+  const reply = await AiApiChatService.chat("model-a", [], { apiKey: KEY, onDelta: (content) => streamed.push(content) });
+  expect(reply).toBe("說明 <think>推理</think> 完");
+  expect(streamed).toEqual(["說明 <think>", "說明 <think>推理</think> 完"]);
+});
+
+test.each([
+  [{ message: "上游連不上", type: "api_connection_error", code: "upstream_unavailable" }, 503],
+  [{ message: "忙碌", type: "api_error", code: "server_busy" }, 503],
+  [{ message: "太頻繁", type: "rate_limit_error", code: "rate_limit_exceeded" }, 429],
+  [{ message: "參數錯誤", type: "invalid_request_error", code: "unsupported_parameter" }, 400],
+  [{ message: "未知錯誤", type: "api_error", code: "something_else" }, 503],
+])("保活後送出的錯誤事件依 code／type 還原狀態（%s）", async (error, status) => {
+  fetchMock.mockResolvedValueOnce(sseResponse([
+    ': keep-alive\n\n',
+    `data: ${JSON.stringify({ error })}\n\n`,
+  ]));
+  await expect(AiApiChatService.chat("model-a", [], { apiKey: KEY })).rejects.toEqual({ status });
+});
+
+test("沒有 [DONE] 也沒有 finish_reason 的串流不算完整回覆", async () => {
+  fetchMock.mockResolvedValueOnce(sseResponse([
+    'data: {"choices":[{"delta":{"content":"寫到一半"}}]}\n\n',
+  ]));
+  await expect(AiApiChatService.chat("model-a", [], { apiKey: KEY }))
+    .rejects.toEqual({ status: 502, code: "incomplete_reply", reply: "寫到一半" });
+});
+
+test("只有 finish_reason 沒有 [DONE] 也算正常結束", async () => {
+  fetchMock.mockResolvedValueOnce(sseResponse([
+    'data: {"choices":[{"delta":{"content":"完整"},"finish_reason":"stop"}]}\n\n',
+  ]));
+  await expect(AiApiChatService.chat("model-a", [], { apiKey: KEY })).resolves.toBe("完整");
+});
+
+test("等標頭的上限大於後端排隊 120 秒加保活 30 秒", async () => {
+  expect(CHAT_HEADERS_TIMEOUT_MS).toBeGreaterThan(150_000);
+  expect(CHAT_IDLE_TIMEOUT_MS).toBeGreaterThan(15_000);
+  vi.useFakeTimers();
+  try {
+    fetchMock.mockImplementation((_url, { signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+    }));
+    const pending = AiApiChatService.chat("model-a", [], { apiKey: KEY });
+    const assertion = expect(pending).rejects.toMatchObject({ status: 408 });
+    await vi.advanceTimersByTimeAsync(130_000);
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(40_000);
+    await assertion;
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("收到標頭後閒置逾時：串流沒送新資料就中止", async () => {
+  vi.useFakeTimers();
+  try {
+    const encoder = new TextEncoder();
+    fetchMock.mockImplementationOnce((_url, { signal }) => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"開始"}}]}\n\n'));
+        signal.addEventListener("abort", () => controller.error(new DOMException("Aborted", "AbortError")), { once: true });
+      },
+    }), { headers: { "Content-Type": "text/event-stream" } }));
+    const pending = AiApiChatService.chat("model-a", [], { apiKey: KEY });
+    const assertion = expect(pending).rejects.toMatchObject({ status: 408 });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await assertion;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("標頭回來後 JSON body 卡住也會閒置逾時", async () => {
+  vi.useFakeTimers();
+  try {
+    fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({ start() {} }), {
+      headers: { "Content-Type": "application/json" },
+    }));
+    const pending = AiApiChatService.chat("model-a", [], { apiKey: KEY });
+    const assertion = expect(pending).rejects.toMatchObject({ status: 408 });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await assertion;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("標頭回來後錯誤 body 卡住也會閒置逾時", async () => {
+  vi.useFakeTimers();
+  try {
+    fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({ start() {} }), { status: 502 }));
+    const pending = AiApiChatService.chat("model-a", [], { apiKey: KEY });
+    const assertion = expect(pending).rejects.toMatchObject({ status: 408 });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await assertion;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("模型清單的 body 卡住時也逾時，不會永遠等下去", async () => {
+  vi.useFakeTimers();
+  try {
+    fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({ start() {} })));
+    const pending = AiApiChatService.listModels({ apiKey: KEY });
+    const assertion = expect(pending).rejects.toMatchObject({ status: 408 });
+    await vi.advanceTimersByTimeAsync(15_000);
+    await assertion;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("標頭晚到時 body 只剩請求開始算的剩餘時間", async () => {
+  vi.useFakeTimers();
+  try {
+    let resolveFetch;
+    fetchMock.mockImplementationOnce(() => new Promise((resolve) => { resolveFetch = resolve; }));
+    const pending = AiApiChatService.listModels({ apiKey: KEY });
+    const assertion = expect(pending).rejects.toMatchObject({ status: 408 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    resolveFetch(new Response(new ReadableStream({ start() {} })));
+    // 標頭已在 10 秒後到達，剩餘只有 5 秒；若從讀 body 重新計時會多等 10 秒
+    await vi.advanceTimersByTimeAsync(5_000);
+    await assertion;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("標頭晚到時錯誤 body 也只剩剩餘時間", async () => {
+  vi.useFakeTimers();
+  try {
+    let resolveFetch;
+    fetchMock.mockImplementationOnce(() => new Promise((resolve) => { resolveFetch = resolve; }));
+    const pending = AiApiChatService.listModels({ apiKey: KEY });
+    const assertion = expect(pending).rejects.toMatchObject({ status: 408 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    resolveFetch(new Response(new ReadableStream({ start() {} }), { status: 502 }));
+    await vi.advanceTimersByTimeAsync(5_000);
+    await assertion;
+  } finally {
+    vi.useRealTimers();
+  }
 });

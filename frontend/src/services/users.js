@@ -1,4 +1,5 @@
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from "./api";
+import i18n from "../i18n";
 
 const BASE = "/api/v1/users";
 
@@ -28,6 +29,7 @@ export const UsersService = {
   /** 逐頁取回全部使用者（供前端搜尋／選單用，避免只拿到第一頁）。 */
   async listAll() {
     const all = [];
+    let total = null;
     for (let page = 0; page < MAX_PAGES; page += 1) {
       const res = await UsersService.list({
         skip: page * PAGE_SIZE,
@@ -35,10 +37,14 @@ export const UsersService = {
       });
       const batch = res?.data ?? [];
       all.push(...batch);
-      if (batch.length < PAGE_SIZE) break;
-      if (typeof res?.count === "number" && all.length >= res.count) break;
+      if (typeof res?.count === "number") total = res.count;
+      if (batch.length < PAGE_SIZE) return all;
+      if (total !== null && all.length >= total) return all;
     }
-    return all;
+    /* 抓滿上限還沒看到結尾（最後一頁仍是滿頁、或後端 count 還沒到）：
+       回傳截斷的清單會讓搜尋查無此人、統計偏少卻沒有任何提示，
+       所以明確失敗，讓呼叫端顯示載入錯誤而不是假裝清單完整 */
+    throw { status: 0, message: i18n.t("users.listAllTruncated", { ns: "services" }) };
   },
 
   create(payload) {

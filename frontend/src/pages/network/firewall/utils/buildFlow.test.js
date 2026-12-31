@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildFlow, focusEdges, isOutboundEdge, withPortIndexing } from "./buildFlow";
+import { buildFlow, describePort, edgeLabel, focusEdges, isOutboundEdge, portLabel, withPortIndexing } from "./buildFlow";
 
 /* 三台機器：一條對外開放、一條對外連線、一條內部互通 */
 const topology = {
@@ -31,6 +31,20 @@ describe("isOutboundEdge", () => {
   it("欄位缺漏時不會誤判成上網線", () => {
     expect(isOutboundEdge({})).toBe(false);
     expect(isOutboundEdge(null)).toBe(false);
+  });
+});
+
+describe("buildFlow 防火牆讀取失敗旗標", () => {
+  it("拓撲節點的 firewall_read_failed 原樣帶進節點資料，VMNode 才能區分讀取失敗與防火牆關閉", () => {
+    const { nodes } = buildFlow({
+      ...topology,
+      nodes: topology.nodes.map((node) =>
+        node.vmid === 101
+          ? { ...node, firewall_enabled: false, firewall_read_failed: true }
+          : { ...node, firewall_enabled: true, firewall_read_failed: false }),
+    });
+    expect(nodes.find((n) => n.id === "101").data.firewall_read_failed).toBe(true);
+    expect(nodes.find((n) => n.id === "102").data.firewall_read_failed).toBe(false);
   });
 });
 
@@ -73,6 +87,17 @@ describe("buildFlow 邊 id", () => {
     const { edges } = buildFlow({ ...topology, edges: [dup, { ...dup }] });
     expect(new Set(edges.map((e) => e.id)).size).toBe(2);
   });
+
+  it("同一對機器同時有受管與手動兩條邊時，順序對調 id 不變", () => {
+    const managed = { source_vmid: 100, target_vmid: 200, topology_managed: true, ports: [{ port: 3306, protocol: "tcp" }] };
+    const manual = { source_vmid: 100, target_vmid: 200, ports: [{ port: 8080, protocol: "tcp" }] };
+    const first = buildFlow({ nodes: topology.nodes, edges: [managed, manual] });
+    const swapped = buildFlow({ nodes: topology.nodes, edges: [manual, managed] });
+    const idsOf = (flow) => new Map(flow.edges.map((e) => [e.data.edge.ports[0].port, e.id]));
+    expect(idsOf(swapped)).toEqual(idsOf(first));
+    expect(idsOf(first).get(3306)).toBe("edge-100-200-managed");
+    expect(idsOf(first).get(8080)).toBe("edge-100-200");
+  });
 });
 
 describe("focusEdges 選中機器只看相關連線", () => {
@@ -104,6 +129,40 @@ describe("focusEdges 選中機器只看相關連線", () => {
     const agg = { id: "agg-group:x-102", source: "group:x", target: "102", hidden: false };
     const other = { id: "agg-group:x-103", source: "group:x", target: "103", hidden: false };
     expect(focusEdges([agg, other], "102").map((e) => e.hidden)).toEqual([false, true]);
+  });
+});
+
+describe("describePort 依協定區分同一埠號", () => {
+  it("常見埠的 tcp 用服務名，udp 要標出協定", () => {
+    expect(describePort({ port: 53, protocol: "tcp" })).toBe("DNS (53)");
+    expect(describePort({ port: 53, protocol: "udp" })).toBe("DNS (53)/udp");
+    expect(describePort({ port: 80, protocol: "udp" })).toBe("HTTP (80)/udp");
+    expect(describePort({ port: 22, protocol: "tcp" })).toBe("SSH (22)");
+  });
+
+  it("轉發只在非 tcp 時標出協定", () => {
+    expect(describePort({ port: 53, protocol: "tcp", external_port: 30053 })).toBe("30053 → 53");
+    expect(describePort({ port: 53, protocol: "udp", external_port: 30053 })).toBe("30053 → 53/udp");
+    expect(describePort({ port: 9999, protocol: "udp", external_port: 30000 })).toBe("30000 → 9999/udp");
+  });
+
+  it("沒寫協定時預設 tcp，不加協定後綴", () => {
+    expect(describePort({ port: 80 })).toBe("HTTP (80)");
+    expect(describePort({ port: 53, external_port: 30053 })).toBe("30053 → 53");
+  });
+
+  it("非常見埠一律帶協定", () => {
+    expect(describePort({ port: 9999, protocol: "tcp" })).toBe("9999/tcp");
+    expect(describePort({ port: 9999, protocol: "udp" })).toBe("9999/udp");
+  });
+
+  it("portLabel 與 edgeLabel 讓同號 tcp／udp 並排時看得出差別", () => {
+    const ports = [
+      { port: 53, protocol: "tcp" },
+      { port: 53, protocol: "udp" },
+    ];
+    expect(portLabel(ports)).toBe("DNS (53), DNS (53)/udp");
+    expect(edgeLabel(ports)).toBe("DNS (53), DNS (53)/udp");
   });
 });
 

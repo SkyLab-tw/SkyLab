@@ -69,6 +69,22 @@ test("useOutsideClick marks the Escape it closes on as handled", () => {
   expect(event.defaultPrevented).toBe(true);
 });
 
+test("useOutsideClick ignores Escape during IME composition", () => {
+  const onClose = vi.fn();
+  act(() => { root.render(<Menu onClose={onClose} />); });
+  const composing = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  Object.defineProperty(composing, "isComposing", { value: true });
+  act(() => { document.body.dispatchEvent(composing); });
+  expect(onClose).not.toHaveBeenCalled();
+  expect(composing.defaultPrevented).toBe(false);
+
+  const legacy = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  Object.defineProperty(legacy, "keyCode", { value: 229 });
+  act(() => { document.body.dispatchEvent(legacy); });
+  expect(onClose).not.toHaveBeenCalled();
+  expect(legacy.defaultPrevented).toBe(false);
+});
+
 test("useOutsideClick without escape leaves the Escape alone", () => {
   const onClose = vi.fn();
   function PlainMenu() {

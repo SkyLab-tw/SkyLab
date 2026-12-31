@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { useAuth } from "../../contexts/AuthContext";
+import { useUnsavedChangesOptional } from "../../contexts/UnsavedChangesContext";
 import { AuthStorage } from "../../services/auth";
 import {
   dismissPrompt as dismissDesktopPrompt,
@@ -14,6 +15,7 @@ import {
   requestPermission as requestDesktopPermission,
   setEnabled as setDesktopPref,
   showNotification as showDesktopNotification,
+  showNotificationAsync as showDesktopNotificationAsync,
 } from "../../services/browserNotifications";
 import { connectJobsWebSocket } from "../../services/jobs";
 import { useJobsQuery } from "../../queries/jobs";
@@ -88,6 +90,9 @@ function describeJobTransition(job, t) {
       return { level: "error", title: t("JobsProvider.jobFailed", { kindLabel }), description: detail };
     case "blocked":
       return { level: "warning", title: t("JobsProvider.jobBlocked", { kindLabel }), description: detail };
+    case "rejected":
+      /* 駁回是審核決定，不是執行失敗：用 warning 而非 error，內文是審核意見 */
+      return { level: "warning", title: t("JobsProvider.jobRejected", { kindLabel }), description: detail };
     case "cancelled":
       /* info 藍：取消是中性事實通知，用 richColors 家族色才不會像樣式壞掉 */
       return { level: "info", title: t("JobsProvider.jobCancelled", { kindLabel }), description: job.title };
@@ -99,6 +104,8 @@ function describeJobTransition(job, t) {
 /* Service Worker → 頁面的訊息型別（與 public/sw.js 對應） */
 const SW_OPEN_JOB_MESSAGE = "skylab:open-job";
 const SW_NAVIGATE_MESSAGE = "skylab:navigate";
+const SW_PING_MESSAGE = "skylab:ping";
+const SW_PONG_MESSAGE = "skylab:pong";
 
 /** 把 subscribePush 的結果對應成 pushState（subscribed | unsubscribed | unsupported | disabled）；
  *  "error" 等其他結果一律當成未訂閱 */
@@ -168,6 +175,17 @@ export default function JobsProvider({ children }) {
   const { t } = useTranslation("components");
   const { user } = useAuth();
   const navigate = useNavigate();
+  // WebSocket callback 以 [] 依賴掛載，t 要走 ref 才拿得到切換語言後的版本
+  const tRef = useRef(t);
+  tRef.current = t;
+  // 系統通知點進來也要先經過未儲存確認，否則表單內容會直接遺失；
+  // 用 Optional 版：沒有 Provider 時直接導覽（正式掛載一律在 Provider 內）
+  const unsavedChanges = useUnsavedChangesOptional();
+  const confirmLeaveRef = useRef(null);
+  confirmLeaveRef.current = unsavedChanges?.confirmLeave ?? null;
+  const navigateAfterConfirm = async (path) => {
+    if ((await confirmLeaveRef.current?.()) ?? true) navigate(path);
+  };
   const [items, setItems] = useState(null); // 執行中任務；null = 尚未載入
   const [focusJobId, setFocusJobId] = useState(null);
   const [notifyOnlyMine, setNotifyOnlyMineState] = useState(
@@ -199,6 +217,10 @@ export default function JobsProvider({ children }) {
   const [pushState, setPushState] = useState(() => (isPushSupported() ? "unknown" : "unsupported"));
   const pushSubscribedRef = useRef(false);
   pushSubscribedRef.current = pushState === "subscribed";
+  // 桌面通知開關的最新意圖與世代：enable 還在訂閱推播時使用者改按關閉，
+  // 訂閱回來後要看最新意圖決定是否撤銷，不能照舊送示範通知並顯示成功。
+  const desktopGenerationRef = useRef(0);
+  const desktopWantedRef = useRef(isDesktopPrefEnabled());
   const [searchParams, setSearchParams] = useSearchParams();
 
   // WS 連著時 snapshot 每幾秒就來一次，REST 輪詢只在斷線時補位
@@ -269,7 +291,10 @@ export default function JobsProvider({ children }) {
       for (const j of transitions) {
         // admin 開「只通知自己」：跳過非本人的 job
         if (enabled && j.user_id !== myUserId) continue;
-        notifyJobTransition(j, setFocusJobId, t, { desktopFallback: !pushSubscribedRef.current });
+        // 後端推播只送本人任務：他人任務即使已訂閱推播，也要由頁面補桌面通知
+        notifyJobTransition(j, setFocusJobId, tRef.current, {
+          desktopFallback: !pushSubscribedRef.current || j.user_id !== myUserId,
+        });
       }
     }, {
       onStatusChange: (connected) => {
@@ -295,13 +320,22 @@ export default function JobsProvider({ children }) {
     const onMessage = (event) => {
       const data = event.data;
       if (!data || typeof data !== "object") return;
+      if (data.type === SW_PING_MESSAGE) {
+        // Service Worker 問這是不是登入後分頁：只有掛著 JobsProvider 的頁面
+        // 才會收到這個訊息，回 pong 讓它知道可以把通知導回這裡。
+        // client.url 不隨 SPA 換頁更新，不能用網址判斷，所以要問頁面本身。
+        event.ports?.[0]?.postMessage({ type: SW_PONG_MESSAGE });
+        return;
+      }
       if (data.type === SW_OPEN_JOB_MESSAGE && data.jobId) {
         setFocusJobId(data.jobId);
       } else if (data.type === SW_NAVIGATE_MESSAGE && typeof data.url === "string") {
         // 推播帶的是站內相對路徑；防禦性地去掉 origin 避免整頁重載
         try {
           const url = new URL(data.url, window.location.origin);
-          if (url.origin === window.location.origin) navigate(url.pathname + url.search + url.hash);
+          if (url.origin === window.location.origin) {
+            void navigateAfterConfirm(url.pathname + url.search + url.hash);
+          }
         } catch {
           // 非法 URL 直接忽略
         }
@@ -319,14 +353,39 @@ export default function JobsProvider({ children }) {
   useEffect(() => {
     if (!isPushSupported()) return undefined;
     let cancelled = false;
+    const generation = desktopGenerationRef.current;
     (async () => {
       if (getDesktopPermission() !== "granted" || !isDesktopPrefEnabled()) {
         const subscribed = await isPushSubscribed();
-        if (!cancelled) setPushState(subscribed ? "subscribed" : "unsubscribed");
+        if (cancelled || generation !== desktopGenerationRef.current) return;
+        if (subscribed && !isDesktopPrefEnabled()) {
+          // 偏好已關但瀏覽器還訂著推播：不退訂的話後端仍會照訂閱送通知，
+          // 開關顯示關閉卻還收到推播。
+          const removed = await unsubscribePush();
+          if (cancelled || generation !== desktopGenerationRef.current) return;
+          if (removed) {
+            setPushState("unsubscribed");
+            return;
+          }
+          const stillSubscribed = await isPushSubscribed();
+          if (!cancelled && generation === desktopGenerationRef.current) {
+            setPushState(stillSubscribed ? "subscribed" : "unsubscribed");
+          }
+          return;
+        }
+        setPushState(subscribed ? "subscribed" : "unsubscribed");
         return;
       }
       const result = await subscribePush();
-      if (!cancelled) setPushState(describePushResult(result));
+      if (cancelled || generation !== desktopGenerationRef.current) {
+        // 意圖在訂閱期間改變（例如已改按關閉）：若訂閱已建立就撤掉，
+        // 免得關閉的開關仍收到推播；狀態交給新的開關操作決定。
+        if (result === "subscribed" && !desktopWantedRef.current) {
+          await unsubscribePush();
+        }
+        return;
+      }
+      setPushState(describePushResult(result));
     })();
     return () => {
       cancelled = true;
@@ -361,24 +420,44 @@ export default function JobsProvider({ children }) {
     setReadReminderIds(loadReadReminderIds(user));
   }, [user?.id]);
 
+  /* 另一個分頁改了已讀紀錄時同步進來，免得這個分頁之後寫回舊清單蓋掉它 */
+  useEffect(() => {
+    const onStorage = (event) => {
+      if (event.key !== reminderStorageKey(user)) return;
+      setReadReminderIds(loadReadReminderIds(user));
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [user?.id]);
+
   const persistReadReminderIds = useCallback((ids) => {
     setReadReminderIds(ids);
     saveReadReminderIds(user, ids);
   }, [user]);
 
-  /* 用函式型 updater：連點好幾則提醒時，每次都接在最新的已讀清單後面，不會互相蓋掉 */
+  /* 用函式型 updater：連點好幾則提醒時，每次都接在最新的已讀清單後面，不會互相蓋掉；
+     寫入前先重讀 localStorage 取聯集，另一個分頁剛標已讀的不要被整份寫回蓋掉 */
   const markReminderRead = useCallback((id) => {
     setReadReminderIds((current) => {
-      if (current.includes(id)) return current;
-      const next = [...current, id];
+      const next = [...new Set([...loadReadReminderIds(user), ...current, id])];
+      if (next.length === current.length && next.every((value, index) => value === current[index])) {
+        return current;
+      }
       saveReadReminderIds(user, next);
       return next;
     });
   }, [user]);
 
   const markAllRemindersRead = useCallback(() => {
-    persistReadReminderIds((reminders ?? []).map((item) => item.id));
-  }, [persistReadReminderIds, reminders]);
+    const ids = [
+      ...new Set([
+        ...loadReadReminderIds(user),
+        ...readReminderIdsRef.current,
+        ...(reminders ?? []).map((item) => item.id),
+      ]),
+    ];
+    persistReadReminderIds(ids);
+  }, [persistReadReminderIds, reminders, user]);
 
   const setNotifyOnlyMine = useCallback((next) => {
     setNotifyOnlyMineState(next);
@@ -389,10 +468,10 @@ export default function JobsProvider({ children }) {
     }
   }, []);
 
-  /* 點擊提醒的桌面通知：標已讀並跳到目標頁 */
-  reminderClickRef.current = (reminder) => {
+  /* 點擊提醒的桌面通知：標已讀並跳到目標頁（跳離前先確認未儲存內容） */
+  reminderClickRef.current = async (reminder) => {
     markReminderRead(reminder.id);
-    if (reminder.target) navigate(reminder.target);
+    if (reminder.target) await navigateAfterConfirm(reminder.target);
   };
 
   /* 使用者可能在瀏覽器的網站設定改過權限：popover 開啟時重新讀一次 */
@@ -405,32 +484,81 @@ export default function JobsProvider({ children }) {
    * 拿到權限就立刻發一則示範通知，讓使用者確認系統通知真的會出現。
    */
   const enableDesktopNotifications = useCallback(async () => {
+    const generation = ++desktopGenerationRef.current;
     const result = await requestDesktopPermission();
     setDesktopPermission(getDesktopPermission());
     if (result === "granted") {
+      desktopWantedRef.current = true;
       setDesktopPref(true);
       setDesktopPrefEnabled(true);
       toast.dismiss(DESKTOP_PROMPT_TOAST_ID);
       // 有推播就走整條鏈（後端 → 推播服務 → Service Worker）發示範通知，
       // 順便驗證分頁關掉後也收得到；沒有推播才由頁面自己發
       const pushResult = isPushSupported() ? await subscribePush() : "unsupported";
+      if (generation !== desktopGenerationRef.current || !desktopWantedRef.current) {
+        // 訂閱期間使用者已改按關閉（或重新開啟）：舊流程不送示範通知、
+        // 不顯示成功；若已訂上且最新意圖是關，就把訂閱撤掉（關閉當下的
+        // 退訂可能早於訂閱完成）。
+        if (pushResult === "subscribed" && !desktopWantedRef.current) {
+          await unsubscribePush();
+          setPushState("unsubscribed");
+        }
+        return result;
+      }
       setPushState(describePushResult(pushResult));
       let demoSent = false;
       if (pushResult === "subscribed") {
+        let testReport;
         try {
-          await sendTestPush();
-          demoSent = true;
+          testReport = await sendTestPush();
+          // 後端送不出去時仍回 200、只是 sent 為 0：沒送出一則就不算送達，
+          // 退回頁面自己發示範通知。
+          demoSent = (testReport?.sent ?? 0) > 0;
         } catch {
           // 後端送不出去時退回頁面自己發
         }
+        if (generation !== desktopGenerationRef.current || !desktopWantedRef.current) {
+          if (!desktopWantedRef.current && isPushSupported()) {
+            await unsubscribePush();
+            setPushState("unsubscribed");
+          }
+          return result;
+        }
+        if (testReport && (testReport.sent ?? 0) === 0) {
+          // 後端有回報但一則都沒送出：訂閱建好了、推播鏈卻不通，標成
+          // 已訂閱的話背景通知就不再由頁面補發，改回未訂閱讓頁面接手。
+          setPushState("unsubscribed");
+        }
       }
       if (!demoSent) {
-        showDesktopNotification(t("JobsProvider.desktopEnabledTitle"), {
+        // 頁面自己發示範通知時等 Service Worker 退路完成才判斷送達與否：
+        // Android 版 Chrome 頁面建構子會丟例外，同步回 null 不代表沒送出。
+        demoSent = await showDesktopNotificationAsync(t("JobsProvider.desktopEnabledTitle"), {
           body: t("JobsProvider.desktopEnabledBody"),
           tag: "skylab-desktop-notifications-enabled",
         });
+        if (generation !== desktopGenerationRef.current || !desktopWantedRef.current) {
+          return result;
+        }
       }
-      toast.success(t("JobsProvider.desktopEnabledTitle"));
+      if (demoSent) {
+        toast.success(t("JobsProvider.desktopEnabledTitle"));
+      } else {
+        // 推播與頁面兩條路都沒送出一則：權限雖已授予，但這台裝置收不到
+        // 系統通知，撤回偏好讓開關不要顯示成已開啟，並說明失敗。
+        desktopWantedRef.current = false;
+        setDesktopPref(false);
+        setDesktopPrefEnabled(false);
+        if (pushResult === "subscribed" && isPushSupported()) {
+          await unsubscribePush();
+          if (generation === desktopGenerationRef.current) {
+            setPushState("unsubscribed");
+          }
+        }
+        if (generation === desktopGenerationRef.current) {
+          toast.error(t("JobsProvider.desktopDemoFailed"));
+        }
+      }
     } else if (result === "denied") {
       toast.dismiss(DESKTOP_PROMPT_TOAST_ID);
       toast.error(t("JobsProvider.desktopDenied"));
@@ -441,12 +569,29 @@ export default function JobsProvider({ children }) {
     return result;
   }, [t]);
 
-  const disableDesktopNotifications = useCallback(() => {
+  const disableDesktopNotifications = useCallback(async () => {
+    const generation = ++desktopGenerationRef.current;
+    desktopWantedRef.current = false;
     setDesktopPref(false);
     setDesktopPrefEnabled(false);
-    if (isPushSupported()) {
-      unsubscribePush().then(() => setPushState("unsubscribed"));
+    if (!isPushSupported()) return;
+    const removed = await unsubscribePush();
+    if (generation !== desktopGenerationRef.current) return;
+    if (removed) {
+      setPushState("unsubscribed");
+      return;
     }
+    // 回 false 有兩種：本來就沒有訂閱，或解除失敗還訂著。直接顯示未訂閱
+    // 會把仍訂著的情況說成已關閉；再查瀏覽器實際狀態才決定。
+    const stillSubscribed = await isPushSubscribed();
+    if (generation !== desktopGenerationRef.current) return;
+    setPushState(stillSubscribed ? "subscribed" : "unsubscribed");
+  }, []);
+
+  /* 提示掛在全站 Toaster 上，登出後 JobsProvider 卸載、提示卻還在；
+     只在卸載時關掉它，切換語言重跑提示 effect 時不要閃掉。 */
+  useEffect(() => () => {
+    toast.dismiss(DESKTOP_PROMPT_TOAST_ID);
   }, []);
 
   /* 登入後詢問一次通知權限：只在瀏覽器還沒決定、且使用者沒按過「稍後再說」時 */

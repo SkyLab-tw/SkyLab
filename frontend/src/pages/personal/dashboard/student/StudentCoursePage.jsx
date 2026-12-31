@@ -35,7 +35,7 @@ import {
 import StatusBadge from "../../../../components/StatusBadge/StatusBadge";
 import styles from "./StudentCoursePage.module.scss";
 import { feedbackFor } from "../../courses/studentWeekFeedback";
-import { countedInWeeks, meetingLabel } from "../../../../utils/classSchedule";
+import { clockLabel, countedInWeeks, meetingLabel } from "../../../../utils/classSchedule";
 
 /** AI 任務的每個檢查項目可被自動判定的程度。
  *  這是檢查方式的說明、不是結果，一律中性灰；以前「老師人工確認」用紅色，學生會以為出錯了 */
@@ -54,6 +54,8 @@ function createGuideDemoCourse(t) {
   return {
     loading: false,
     hasError: false,
+    tasksLoadFailed: false,
+    weeklyLoadFailed: false,
     resources: [],
     activeCourse: {
       id: "demo",
@@ -150,8 +152,13 @@ export default function StudentCoursePage() {
         || (detailEnabled && (
           aiAssignmentsView.loading || weeklyTasksView.loading || practiceMachinesView.loading
         )),
-      // 任一來源失敗都要提示；只有課程清單失敗時若不提示，會被誤認成「目前沒有課程」
-      hasError: Boolean(classesView.error || resourcesView.error),
+      // 任一來源失敗都要提示；只有課程清單失敗時若不提示，會被誤認成「目前沒有課程」。
+      // 任務與週次讀取失敗時，空陣列看起來像真的沒任務／沒每週內容，也要另外標出來，
+      // 免得下方畫出誤導的空狀態。
+      hasError: Boolean(classesView.error || resourcesView.error || scheduleView.error
+        || aiAssignmentsView.error || weeklyTasksView.error || practiceMachinesView.error),
+      tasksLoadFailed: Boolean(aiAssignmentsView.error || weeklyTasksView.error),
+      weeklyLoadFailed: Boolean(weeklyTasksView.error),
       resources: asArray(resourcesQuery.data?.resources),
       activeCourse: activeCourse && scheduleRow
         ? { ...activeCourse, schedule: normalizeSchedule(scheduleRow).schedule }
@@ -198,6 +205,11 @@ export default function StudentCoursePage() {
   const currentSchedule = view.activeCourse?.schedule;
   // 本週進度：這週的打勾狀態、檢查通過幾項、老師回覆
   const currentWeek = pickCurrentWeek(view.weeklyTasks);
+  /* 時間跟標題同一課次：課表 API 回的是下一次上課，一週上多次且時段不同時會配錯。
+     老師與地點仍取課表（週次資料沒有這些欄位） */
+  const currentWeekTime = currentWeek?.start_time && currentWeek?.end_time
+    ? `${clockLabel(currentWeek.start_time)}–${clockLabel(currentWeek.end_time)}`
+    : null;
   const currentWeekGroup = currentWeek
     ? weeklyAssignmentGroupByKey.get(`week-${currentWeek.id}`) ?? null
     : null;
@@ -266,7 +278,9 @@ export default function StudentCoursePage() {
       Boolean(assignment.completion?.completed)
     ));
     setReportingAssignmentId(group.id);
-    setExpandedAssignmentId(group.id);
+    /* 有週次的列標題是導到週任務頁、沒有收合的操作，打勾不要展開它；
+       只有沒有週次的列才靠打勾展開明細 */
+    if (!group.week) setExpandedAssignmentId(group.id);
     const courseClassId = view.activeCourse.id;
     try {
       const results = await Promise.allSettled(group.assignments.map((assignment) => (
@@ -399,8 +413,8 @@ export default function StudentCoursePage() {
                         onClick={() => group.week
                           ? navigate(`/courses/${view.activeCourse?.id ?? classId}/weeks/${group.week.id}`)
                           : toggleAssignment(group.id)}
-                        aria-expanded={expanded}
-                        aria-controls={`assignment-detail-${group.id}`}
+                        aria-expanded={group.week ? undefined : expanded}
+                        aria-controls={group.week ? undefined : `assignment-detail-${group.id}`}
                         data-guide={group.week ? "course-week-open" : undefined}
                       >
                         <span className={styles.taskNumber}>{group.week?.week_number ?? index + 1}</span>
@@ -485,7 +499,7 @@ export default function StudentCoursePage() {
                 );
               })}
             </div>
-          ) : (
+          ) : view.tasksLoadFailed ? null : (
             <EmptyState
               icon="checklist"
               title={t("StudentCoursePage.emptyNoTasksTitle")}
@@ -495,6 +509,9 @@ export default function StudentCoursePage() {
         </section>
 
         <aside className={styles.side}>
+          {/* 週次讀取失敗時沒有 currentWeek，畫空狀態會誤導成真的沒每週內容；
+              失敗由上方橫幅提示，不畫這個面板 */}
+          {(!view.weeklyLoadFailed || currentWeek) && (
           <section className={styles.panel} aria-labelledby="today-class-title" data-guide="home-current-course">
             <div className={styles.panelHeading}>
               <span><MIcon name="event_note" size={20} /></span>
@@ -515,11 +532,11 @@ export default function StudentCoursePage() {
 
             {currentWeek ? (
               <>
-                {currentSchedule && (
+                {(currentWeekTime || currentSchedule?.teacher || currentSchedule?.place) && (
                   <div className={styles.courseContext}>
-                    <span><MIcon name="schedule" size={18} />{currentSchedule.time}</span>
-                    {currentSchedule.teacher && <span><MIcon name="person" size={18} />{currentSchedule.teacher}</span>}
-                    {currentSchedule.place && <span><MIcon name="location_on" size={18} />{currentSchedule.place}</span>}
+                    {currentWeekTime && <span><MIcon name="schedule" size={18} />{currentWeekTime}</span>}
+                    {currentSchedule?.teacher && <span><MIcon name="person" size={18} />{currentSchedule.teacher}</span>}
+                    {currentSchedule?.place && <span><MIcon name="location_on" size={18} />{currentSchedule.place}</span>}
                   </div>
                 )}
 
@@ -554,6 +571,7 @@ export default function StudentCoursePage() {
               />
             )}
           </section>
+          )}
 
           {practiceMachines.length > 0 && (
             <section className={styles.panel} aria-labelledby="class-machines-title" data-guide="home-start">

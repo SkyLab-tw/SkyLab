@@ -9,6 +9,7 @@ import { AiAssistantService } from "../../services/aiAssistant";
 import { AiTemplateRecommendationApi } from "../../services/aiTemplateRecommendation";
 import translations from "../../locales/zh-TW/components.json";
 import { USER_GUIDE_START_EVENT } from "../UserGuide/routeGuides";
+import { withQueryClient } from "../../queries/testing";
 
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { id: "hint-student" } }) }));
 vi.mock("react-i18next", async (importOriginal) => ({ ...await importOriginal(), useTranslation: () => ({ t: (key) => translations[key] ?? key }) }));
@@ -35,7 +36,7 @@ afterEach(async () => {
   await act(async () => root.unmount()); host.remove(); vi.useRealTimers();
 });
 async function render() {
-  await act(async () => root.render(<MemoryRouter initialEntries={["/my-resources"]}><Harness /></MemoryRouter>));
+  await act(async () => root.render(withQueryClient(<MemoryRouter initialEntries={["/my-resources"]}><Harness /></MemoryRouter>)));
   await act(async () => vi.advanceTimersByTimeAsync(1500));
 }
 function expectNoQuestionSent() {

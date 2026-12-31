@@ -107,7 +107,8 @@ describe("Tabs", () => {
     act(() => root.render(<Harness />));
 
     const box = tabs()[0].querySelector('[class*="iconBox"]');
-    expect(box?.querySelector('[data-icon="model_training"]')).not.toBeNull();
+    expect(box).not.toBeNull();
+    expect(box.querySelector('[data-icon="model_training"]')).not.toBeNull();
     expect(tabs()[0].getAttribute("aria-selected")).toBe("true");
     expect(tabs()[0].textContent).toBe("模型3");
     expect(tabs()[1].querySelector('[class*="iconBox"]')).toBeNull();

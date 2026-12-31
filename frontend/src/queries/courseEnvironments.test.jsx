@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createQueryClient } from "./queryClient";
-import { createTestQueryClient, withQueryClient } from "./testing";
+import { withQueryClient } from "./testing";
 import {
   courseEnvironmentKeys,
   useCourseEnvironmentCacheUpdater,
@@ -27,6 +27,12 @@ async function flush() {
     await new Promise((resolve) => setTimeout(resolve, 0));
     for (let i = 0; i < 5; i += 1) await Promise.resolve();
   });
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((res) => { resolve = res; });
+  return { promise, resolve };
 }
 
 beforeEach(() => {
@@ -77,7 +83,11 @@ describe("useCourseEnvironmentCacheUpdater", () => {
   async function mountLists() {
     mocks.list.mockResolvedValue([{ id: "a", name: "A", status: "draft" }, { id: "b", name: "B", status: "published" }]);
     mocks.listPublished.mockResolvedValue([{ id: "b", name: "B", status: "published" }]);
-    const client = createTestQueryClient();
+    /* 保留快取（gcTime: Infinity）：測試用 client 的 gcTime 是 0，沒有人訂閱的詳情會在下一個
+       timer tick 被回收，斷言「詳情不存在」就算 update()/remove() 沒寫對也可能因回收而通過 */
+    const client = createQueryClient({
+      queries: { retry: false, staleTime: 0, gcTime: Infinity, refetchInterval: false, refetchOnWindowFocus: false },
+    });
     await act(async () => { root.render(withQueryClient(<ListProbe />, client)); });
     await flush();
     return client;
@@ -85,14 +95,8 @@ describe("useCourseEnvironmentCacheUpdater", () => {
 
   test("update() replaces the row in place; saving a draft leaves the published list alone", async () => {
     const client = await mountLists();
-    /* 測試用 client 的 gcTime 是 0：沒有人訂閱的詳情會在下一個 timer tick 被回收。
-       在同一個同步 act 裡寫入並讀出，不讓 act(async) 結束前跑掉回收的 timer（否則偶發失敗） */
-    let detail;
-    act(() => {
-      seen.updater.update({ id: "a", name: "A2", status: "draft" });
-      detail = client.getQueryData(courseEnvironmentKeys.detail("a"));
-    });
-    expect(detail).toEqual({ id: "a", name: "A2", status: "draft" });
+    await act(async () => { await seen.updater.update({ id: "a", name: "A2", status: "draft" }); });
+    expect(client.getQueryData(courseEnvironmentKeys.detail("a"))).toEqual({ id: "a", name: "A2", status: "draft" });
     await flush();
 
     expect(seen.list[0]).toEqual({ id: "a", name: "A2", status: "draft" });
@@ -104,7 +108,7 @@ describe("useCourseEnvironmentCacheUpdater", () => {
     await mountLists();
     mocks.list.mockResolvedValue([{ id: "a" }, { id: "b" }, { id: "c", status: "published" }]);
     mocks.listPublished.mockResolvedValue([{ id: "b" }, { id: "c", status: "published" }]);
-    await act(async () => { seen.updater.update({ id: "c", name: "C", status: "published" }); });
+    await act(async () => { await seen.updater.update({ id: "c", name: "C", status: "published" }); });
     await flush();
 
     expect(mocks.list).toHaveBeenCalledTimes(2);
@@ -114,8 +118,28 @@ describe("useCourseEnvironmentCacheUpdater", () => {
 
   test("update() ignores a response without an id", async () => {
     const client = await mountLists();
-    await act(async () => { seen.updater.update({ files: [] }); });
+    await act(async () => { await seen.updater.update({ files: [] }); });
     expect(client.getQueryData(courseEnvironmentKeys.detail(undefined))).toBeUndefined();
+    /* 沒有 id 時不該把清單標成過期重抓：拿掉 id 檢查後，找不到的那一列會觸發重抓 */
+    expect(mocks.list).toHaveBeenCalledTimes(1);
+    expect(mocks.listPublished).toHaveBeenCalledTimes(1);
+    expect(seen.list.map((row) => row.id)).toEqual(["a", "b"]);
+  });
+
+  test("update() is not overwritten by a list refresh that started before the save", async () => {
+    const client = await mountLists();
+    const stale = deferred();
+    mocks.list.mockReturnValueOnce(stale.promise);
+    act(() => { void client.refetchQueries({ queryKey: courseEnvironmentKeys.list, exact: true }); });
+    await flush();
+    /* 刷新還在路上時存檔：update() 要先取消它，晚回來的舊清單不能蓋回剛存好的名稱 */
+    await act(async () => { await seen.updater.update({ id: "a", name: "A2", status: "draft" }); });
+    await act(async () => { stale.resolve([{ id: "a", name: "A", status: "draft" }, { id: "b", name: "B", status: "published" }]); });
+    await flush();
+
+    expect(seen.list[0]).toEqual({ id: "a", name: "A2", status: "draft" });
+    expect(client.getQueryData(courseEnvironmentKeys.detail("a"))).toEqual({ id: "a", name: "A2", status: "draft" });
+    expect(mocks.list).toHaveBeenCalledTimes(2);
   });
 
   test("remove() drops the row from both lists without refetching", async () => {

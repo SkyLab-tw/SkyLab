@@ -38,6 +38,11 @@ export default function AdvancedSettingsTab({ vmid, backTo, onShowOverview }) {
   if (!resource) return <LoadingState />;
 
   const canManage = resource.can_manage !== false;
+  /* 防火牆寫入後端對快速練習機一律拒絕（require_firewall_management），
+     can_manage 只代表一般管理權，擁有者照樣是 true：傳給防火牆卡片時另外
+     扣掉，免得看得到「新增規則」（含對外發布）按鈕、按下去才收到 403。
+     machine_kind 沒帶時維持 can_manage 的判斷，不把一般機器誤判成唯讀 */
+  const firewallCanManage = canManage && resource.machine_kind !== "quick_practice";
   const isShared = resource.access_role === "shared";
 
   return (
@@ -48,7 +53,7 @@ export default function AdvancedSettingsTab({ vmid, backTo, onShowOverview }) {
         <div data-guide="resource-setting-firewall">
           <FirewallCard
             vmid={vmid}
-            canManage={canManage}
+            canManage={firewallCanManage}
             publicUrls={resource.public_urls ?? []}
             onChanged={reloadResource}
           />

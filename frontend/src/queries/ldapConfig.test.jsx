@@ -69,8 +69,25 @@ describe("useLdapConfigQuery", () => {
     await flush();
     expect(mocks.get).toHaveBeenCalledTimes(1);
 
-    act(() => { seen.cache.setConfig({ enabled: true }); });
+    await act(async () => { await seen.cache.setConfig({ enabled: true }); });
     await flush();
+    expect(client.getQueryData(ldapConfigKeys.config)).toEqual({ enabled: true });
+    expect(seen.data).toEqual({ enabled: true });
+  });
+
+  test("setConfig() cancels an in-flight refetch so a stale response cannot restore the old config", async () => {
+    mocks.get.mockResolvedValue({ enabled: false });
+    await act(async () => { root.render(withQueryClient(<Probe />, client)); });
+    await flush();
+
+    let resolveStale;
+    mocks.get.mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }));
+    act(() => { client.refetchQueries({ queryKey: ldapConfigKeys.config }); });
+    await act(async () => { await seen.cache.setConfig({ enabled: true }); });
+    await act(async () => { resolveStale({ enabled: false }); });
+    await flush();
+
+    expect(mocks.get).toHaveBeenCalledTimes(2);
     expect(client.getQueryData(ldapConfigKeys.config)).toEqual({ enabled: true });
     expect(seen.data).toEqual({ enabled: true });
   });

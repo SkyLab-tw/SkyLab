@@ -20,9 +20,13 @@ import { useMySpecChangeRequestsQuery, useSpecChangeRequestCacheUpdater } from "
 import { focusInvalidField } from "../../../../../utils/focusField";
 import { canTeachUser, isAdminUser } from "../../../../../utils/roles";
 import { browserTimeZone } from "../../../../../utils/timeZone";
+import { codePointLength } from "../../../../../utils/passwordChars";
 import { AUTO_STOP_REASON_KEYS, effectiveExpiryIso, formatDate, formatDateTime, isExpiryFromWindow, localDateIso } from "../lifecycleFormat";
 
-/* 延長申請的日期下限跟後端一樣以 UTC 日期比較，不走 lifecycleFormat 的本地時區拆解 */
+/* 延長申請的下限要同時晚於當地的今天與 UTC 的今天：
+   後端以 UTC 的今天比較，只取當地明天會在 UTC 以西被拒絕；
+   只取 UTC 的明天又會在台灣清晨算出當地今天，核准時已過期。
+   取兩者較晚的那天，送出的日期兩邊都算未來 */
 function tomorrowIso() {
   const d = new Date();
   d.setDate(d.getDate() + 1);
@@ -40,9 +44,10 @@ function localTomorrowIso() {
 function ExtendModal({ resource, allowNoExpiry, closing, loading, onClose, onSubmit }) {
   const { t } = useTranslation("personal");
   const currentExpiry = effectiveExpiryIso(resource);
-  const minDate = currentExpiry && currentExpiry >= tomorrowIso()
+  const earliest = [tomorrowIso(), localTomorrowIso()].sort().at(-1);
+  const minDate = currentExpiry && currentExpiry >= earliest
     ? new Date(new Date(currentExpiry).getTime() + 86400000).toISOString().slice(0, 10)
-    : tomorrowIso();
+    : earliest;
   const [date, setDate] = useState(minDate);
   const [noExpiry, setNoExpiry] = useState(false);
   const [reason, setReason] = useState("");
@@ -51,7 +56,8 @@ function ExtendModal({ resource, allowNoExpiry, closing, loading, onClose, onSub
 
   function submit(e) {
     e.preventDefault();
-    if (reason.trim().length < 10) {
+    /* 後端以 code point 計長度：表情符號在 UTF-16 算兩個字，不能用 length */
+    if (codePointLength(reason.trim()) < 10) {
       setReasonInvalid(true);
       focusInvalidField(reasonRef.current);
       return;
@@ -196,11 +202,14 @@ export default function LifecycleCard({ vmid, resource, canManage, onChanged }) 
     waitingRequestRef.current = openRequestId;
   }, [openRequestId, onChanged]);
 
-  /* request 是 { requested_expiry_date, reason } 或 { requested_no_expiry: true, reason } */
+  /* request 是 { requested_expiry_date, reason } 或 { requested_no_expiry: true, reason }。
+     選的日期是申請人當地的那一天，帶著瀏覽器時區送出，後端才不會以 UTC 計 */
   async function handleSubmit(request) {
     setBusy(true);
     try {
-      await SpecChangeRequestsService.create({ vmid, change_type: "expiry", ...request });
+      await SpecChangeRequestsService.create({
+        vmid, change_type: "expiry", ...request, timezone: browserTimeZone(),
+      });
       setShowExtend(false);
       toast.success(t(request.requested_no_expiry
         ? "LifecycleCard.noExpiryRequestSubmitted"
@@ -271,6 +280,10 @@ export default function LifecycleCard({ vmid, resource, canManage, onChanged }) 
   const idleHours = resource?.idle_since
     ? Math.max(0, Math.floor((Date.now() - new Date(resource.idle_since).getTime()) / 3_600_000))
     : null;
+  /* 預定刪除是未來的時間＝從資源回收桶還原時給的寬限，還沒排進刪除佇列，這之前延期就留得住；
+     排進佇列時記的是當下，看到時已經是過去 */
+  const deletionUpcoming = Boolean(resource?.scheduled_deletion_at)
+    && new Date(resource.scheduled_deletion_at).getTime() > Date.now();
   /* 每一格都是空值（無期限、無自動關機、無預定刪除、也不顯示閒置）時，四格「無」改成一句話 */
   const nothingScheduled = !currentExpiry
     && !resource?.auto_stop_at
@@ -386,7 +399,11 @@ export default function LifecycleCard({ vmid, resource, canManage, onChanged }) 
             <span className={styles.factValue}>
               {formatDateTime(resource?.scheduled_deletion_at, lang) ?? t("LifecycleCard.none")}
             </span>
-            {resource?.scheduled_deletion_at && <span className={styles.mutedText}>{t("LifecycleCard.deletionHint")}</span>}
+            {resource?.scheduled_deletion_at && (
+              <span className={styles.mutedText}>
+                {t(deletionUpcoming ? "LifecycleCard.deletionUpcomingHint" : "LifecycleCard.deletionHint")}
+              </span>
+            )}
           </div>
         </div>
         )}

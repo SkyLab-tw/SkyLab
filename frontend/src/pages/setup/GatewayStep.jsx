@@ -248,7 +248,7 @@ export default function GatewayStep({ onConfigured, onSkip, onBack, onNext }) {
     return (
       <section className={styles.section}>
         <h2 className={styles.sectionTitle}>{t("SetupPage.gatewayTitle")}</h2>
-        <div className={styles.center}><LoadingSpinner size={32} /></div>
+        <div className={styles.center} role="status" aria-label={ts("GatewayPage.loadingConfig")}><LoadingSpinner size={32} /></div>
       </section>
     );
   }
@@ -391,7 +391,7 @@ export default function GatewayStep({ onConfigured, onSkip, onBack, onNext }) {
                 min={1}
                 max={65535}
                 value={installForm.listen_port}
-                onChange={(e) => setInstallField("listen_port", e.target.value)}
+                readOnly
                 disabled={running || starting}
               />
             </label>

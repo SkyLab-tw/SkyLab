@@ -114,6 +114,7 @@ describe("ResourcesPage delete", () => {
     await deleteRow("web-lab-01");
 
     expect(mocks.toast.success).toHaveBeenCalledWith("ResourceRow.deleteQueued");
-    expect(mocks.toast.success).not.toHaveBeenCalledWith("ResourceRow.movedToRecycleBin");
+    expect(mocks.toast.success).not.toHaveBeenCalledWith("TrashToast.moved", expect.anything());
+    expect(mocks.toast.success).toHaveBeenCalledTimes(1);
   });
 });

@@ -73,10 +73,10 @@ describe("createClassScheduleForm properties", () => {
         const daysAhead = Math.round((start - new Date(today.getFullYear(), today.getMonth(), today.getDate(), 12)) / DAY_MS);
         expect(daysAhead).toBeGreaterThanOrEqual(0);
         expect(daysAhead).toBeLessThan(7);
-        // 預設的時段就在開始日那天，整份課表一建好就能存
+        // 預設的時段就在開始日那天，整份課表一建好就能存（以建立當下為準，不用實際時間）
         expect(created.slots).toHaveLength(1);
         expect(created.slots[0].weekday).toBe(0);
-        expect(scheduleProblem(created)).toBeNull();
+        expect(scheduleProblem(created, today)).toBeNull();
         expect(created.term).toBe(rocTermOf(start));
       }),
     );
@@ -178,8 +178,10 @@ describe("slot editing properties", () => {
       fc.property(slots, isoDay, fc.integer({ min: 6, max: 400 }), (list, startDate, length) => {
         const endDate = isoOf(Date.parse(startDate) + length * DAY_MS);
         const before = form({ startDate, endDate, slots: list });
-        if (scheduleProblem(before) !== null) return;
-        expect(scheduleProblem(addSlot(before))).toBeNull();
+        // 以開始日為準：期間再遠也不會被「已經結束」擋下
+        const now = new Date(startDate);
+        if (scheduleProblem(before, now) !== null) return;
+        expect(scheduleProblem(addSlot(before), now)).toBeNull();
       }),
     );
   });

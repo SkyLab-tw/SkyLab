@@ -34,7 +34,7 @@ function findBalancedBraceEnd(text, openIndex) {
 /** 移除沒有結尾標記的 `<|tool_call>call:name{...}`：只切掉緊接著的那一個
  *  平衡 JSON 物件，後面的正文（例如另一段 JSON 範例）不受影響。 */
 function stripUnpairedToolCalls(text) {
-  const marker = /<\|?tool_call\|?>\s*call:[a-zA-Z0-9_]+\s*\{/g;
+  const marker = /<\s*\|?\s*tool_call\s*\|?\s*>\s*call:[a-zA-Z0-9_]+\s*\{/g;
   let out = "";
   let last = 0;
   let match;
@@ -48,13 +48,52 @@ function stripUnpairedToolCalls(text) {
   return out + text.slice(last);
 }
 
+const TOOL_CALL_OPEN = /<\s*\|?\s*tool_call\s*\|?\s*>/g;
+// 結尾只接受帶斜線的寫法，或以直線收尾且不緊跟呼叫內容的寫法；
+// 下一個開頭標記不能被誤認成結尾，否則中間的正文會被一起刪掉。
+const TOOL_CALL_CLOSE = /<\s*\|?\s*\/\s*tool_call\s*\|?\s*>|<\s*tool_call\s*\|>(?!\s*call:)/g;
+
+function stripPairedToolCalls(text) {
+  let out = "";
+  let cursor = 0;
+  while (cursor < text.length) {
+    TOOL_CALL_OPEN.lastIndex = cursor;
+    const open = TOOL_CALL_OPEN.exec(text);
+    if (!open) {
+      out += text.slice(cursor);
+      break;
+    }
+    TOOL_CALL_CLOSE.lastIndex = open.index + open[0].length;
+    const close = TOOL_CALL_CLOSE.exec(text);
+    if (!close) {
+      // 沒有結尾：只去掉這個落單的開頭標記，後面的正文保留。
+      out += text.slice(cursor, open.index);
+      cursor = open.index + open[0].length;
+      continue;
+    }
+    TOOL_CALL_OPEN.lastIndex = open.index + open[0].length;
+    const nextOpen = TOOL_CALL_OPEN.exec(text);
+    if (nextOpen && nextOpen.index < close.index) {
+      // 中間又出現開頭標記，這個開頭沒有自己的結尾：只去掉標記本身，
+      // 讓下一個開頭自己配對或被落單處理，正文不被連帶刪除。
+      out += text.slice(cursor, open.index);
+      cursor = open.index + open[0].length;
+      continue;
+    }
+    out += text.slice(cursor, open.index);
+    cursor = close.index + close[0].length;
+  }
+  return out;
+}
+
 /** 清除模型殘留的 tool call 與思考標記，避免原始標記顯示在對話框中。 */
 export function sanitizeAiPveContent(value) {
-  const withoutPaired = String(value ?? "")
-    .replace(/<\|?tool_call\|?>[\s\S]*?<\|?\/?tool_call\|?>/g, "");
-  return stripUnpairedToolCalls(withoutPaired)
+  // 先處理 `call:name{...}` 形式的未收尾呼叫（依平衡括號只切呼叫本身），
+  // 再清成對的區塊與落單標記，避免配對清理由下一個開頭誤當結尾。
+  return stripPairedToolCalls(stripUnpairedToolCalls(String(value ?? "")))
     .replace(/<think>[\s\S]*?<\/think>/g, "")
-    .replace(/<\|[^>]*\|>/g, "")
+    .replace(/<\s*\|[^>]*\|>/g, "")
+    .replace(/<\s*\|?\s*\/?\s*tool_call\s*\|?\s*>/g, "")
     .trim();
 }
 
@@ -82,7 +121,50 @@ export function isAiPveLogNearBottom(element) {
  *  - 從最前面整輪整輪地砍（每次砍到下一個 user 訊息），assistant 的
  *    tool_calls 永遠不會和它的 tool 結果分開，結果也一定從 user 訊息開始。
  *  - 找不到下一個 user 訊息（只剩一輪）就停手，不拆開那一輪。 */
-export function trimAiPveHistory(history, max = 38) {
+function aiPveHistoryChars(history) {
+  return JSON.stringify(history ?? []).length;
+}
+
+function aiPveToolContentHasConfirmation(content) {
+  try {
+    const parsed = JSON.parse(String(content ?? ""));
+    return Boolean(parsed && typeof parsed === "object" && "confirmation_token" in parsed);
+  } catch {
+    return false;
+  }
+}
+
+function aiPveTruncateToolContent(content, previewChars = 1024) {
+  const text = String(content ?? "");
+  return JSON.stringify({
+    truncated: true,
+    original_chars: text.length,
+    preview: text.slice(0, previewChars),
+  });
+}
+
+function aiPveDropOldestAssistantSegment(history) {
+  const start = history.findIndex(
+    (message) => message?.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length,
+  );
+  if (start === -1) return null;
+  let end = start + 1;
+  while (end < history.length && history[end]?.role === "tool") end += 1;
+  // 最後一段工具輪要留下來，否則使用者問題後面沒有回應可接。
+  const hasLaterAssistant = history.slice(end).some((message) => message?.role === "assistant");
+  if (!hasLaterAssistant) return null;
+  return [...history.slice(0, start), ...history.slice(end)];
+}
+
+/** 把要送回 server 的對話歷史控制在上限內（server 端上限 40 筆、64K 字元）。
+ *  - system 訊息一律去掉：server 每次都會自己補上系統提示。
+ *  - 從最前面整輪整輪地砍（每次砍到下一個 user 訊息），assistant 的
+ *    tool_calls 永遠不會和它的 tool 結果分開，結果也一定從 user 訊息開始。
+ *  - 找不到下一個 user 訊息（只剩一輪）就停手，不拆開那一輪。
+ *  - 字元上限留 8K 餘裕：先整輪砍最舊的；只剩一輪時改砍最舊的工具輪，
+ *    再縮短較舊的 tool 結果。帶 confirmation_token 的結果是 server
+ *    驗證要逐字比對的，不能改動。 */
+export function trimAiPveHistory(history, max = 38, maxChars = 56 * 1024) {
   let trimmed = (Array.isArray(history) ? history : [])
     .filter((message) => message?.role !== "system");
   const firstUser = trimmed.findIndex((message) => message?.role === "user");
@@ -91,6 +173,35 @@ export function trimAiPveHistory(history, max = 38) {
     const nextUser = trimmed.findIndex((message, index) => index > 0 && message?.role === "user");
     if (nextUser === -1) break;
     trimmed = trimmed.slice(nextUser);
+  }
+  while (trimmed.length && aiPveHistoryChars(trimmed) > maxChars) {
+    const nextUser = trimmed.findIndex((message, index) => index > 0 && message?.role === "user");
+    if (nextUser !== -1) {
+      trimmed = trimmed.slice(nextUser);
+      continue;
+    }
+    const withoutOldestSegment = aiPveDropOldestAssistantSegment(trimmed);
+    if (withoutOldestSegment) {
+      trimmed = withoutOldestSegment;
+      continue;
+    }
+    const toolIndex = trimmed.findIndex((message, index) => {
+      if (message?.role !== "tool" || typeof message.content !== "string") return false;
+      if (aiPveToolContentHasConfirmation(message.content)) return false;
+      try {
+        const parsed = JSON.parse(message.content);
+        if (parsed && typeof parsed === "object" && parsed.truncated === true && typeof parsed.preview === "string") {
+          return false;
+        }
+      } catch {
+        // 非 JSON 的 tool 內容也可以直接截短。
+      }
+      return message.content.length > 1024;
+    });
+    if (toolIndex === -1) break;
+    trimmed = trimmed.map((message, index) => (index === toolIndex
+      ? { ...message, content: aiPveTruncateToolContent(message.content) }
+      : message));
   }
   return trimmed;
 }
@@ -121,6 +232,58 @@ export function findAiPvePendingRoundIndex(history, { toolCallId, token } = {}) 
     }
   }
   return -1;
+}
+
+/** confirmSsh 結果是否表示指令真的送到遠端執行過。後端只在真的執行時
+ *  填 exit_code；被攔截、被拒絕與權杖無效時一律是 null。 */
+export function isAiPveConfirmExecuted(result) {
+  if (!result || typeof result !== "object") return false;
+  return result.exit_code != null || Boolean(String(result.stdout ?? "").trim() || String(result.stderr ?? "").trim());
+}
+
+/** 權杖無效等「指令沒執行、server 也沒有留下可接續紀錄」的結果：
+ *  接續 chat 必然被拒絕，不該再呼叫。 */
+export function isAiPveConfirmNotExecuted(result) {
+  return Boolean(result?.error) && !result?.blocked && !isAiPveConfirmExecuted(result);
+}
+
+function aiPveConfirmOutput(result) {
+  const parts = [String(result?.stdout ?? "").trim(), String(result?.stderr ?? "").trim()]
+    .filter(Boolean)
+    .join("\n");
+  if (!parts) return "";
+  return parts.length > 500 ? `${parts.slice(0, 500)}…` : parts;
+}
+
+/** 把 confirmSsh 的結果變成對話裡看得見的一則訊息，讓管理員不用靠
+ *  瞬間消失的通知判斷指令到底有沒有跑。 */
+export function describeAiPveConfirmResult(result, t, fallbackCommand = "") {
+  const command = String(result?.command || fallbackCommand || "").trim();
+  if (result?.blocked) {
+    return t("AiPveChat.commandBlocked", {
+      command,
+      reason: String(result?.block_reason || result?.error || "").trim(),
+    });
+  }
+  if (isAiPveConfirmExecuted(result)) {
+    const output = aiPveConfirmOutput(result);
+    const header = t("AiPveChat.commandExecuted", { command, exitCode: result?.exit_code ?? "" });
+    return output ? `${header}\n${output}` : header;
+  }
+  if (result?.error) {
+    return t("AiPveChat.commandNotExecuted", { detail: String(result.error) });
+  }
+  return "";
+}
+
+export function describeAiPveConfirmContinuationFailure(result, t, fallbackCommand = "") {
+  const command = String(result?.command || fallbackCommand || "").trim();
+  const output = aiPveConfirmOutput(result);
+  const header = t("AiPveChat.commandContinuationFailed", {
+    command,
+    exitCode: result?.exit_code ?? "",
+  });
+  return output ? `${header}\n${output}` : header;
 }
 
 const TOOL_LABELS = {
@@ -275,14 +438,12 @@ export default function AiPveChat({ initialPrompt = "", compact = false, fill = 
     setIsSending(true);
     setMessages((previous) => [...previous, { role: "user", content: message }]);
 
-    const newHistory = chatHistory.length > 0
-      ? trimAiPveHistory([...chatHistory, { role: "user", content: message }])
-      : [];
+    // 第一輪也走 messages：{ message } 有 2000 字元上限，{ messages } 沒有，
+    // 兩種寫法限制不一致會讓第一句貼長日誌時莫名 422。
+    const newHistory = trimAiPveHistory([...chatHistory, { role: "user", content: message }]);
 
     try {
-      const response = await AiPveLogService.chat(
-        newHistory.length > 0 ? { messages: newHistory } : { message },
-      );
+      const response = await AiPveLogService.chat({ messages: newHistory });
       handleChatResponse(response);
     } catch (error) {
       const detail = error?.message ?? t("AiPveChat.chatFailedFallback");
@@ -326,57 +487,9 @@ export default function AiPveChat({ initialPrompt = "", compact = false, fill = 
     const pending = pendingTool;
     const currentToken = pending.token;
 
-    try {
-      const result = await AiPveLogService.confirmSsh({
-        token: currentToken,
-        approved,
-        command: approved ? command : undefined,
-      });
-      setPendingTool(null);
-      setPendingCommand("");
-
-      if (!approved) {
-        setMessages((previous) => [
-          ...previous,
-          { role: "assistant", content: t("AiPveChat.commandCancelled") },
-        ]);
-      }
-
-      // 允許或拒絕都要把 server 的確認結果寫回 pending 的 tool 訊息並立刻接續：
-      // server 會消耗 token、模型回應這次結果，同一輪其餘 deferred 的指令
-      // 也會接著變成下一個待確認項目。歷史裡留著 {"pending": true} 的話，
-      // 之後每一則訊息都會被 server 以 422 拒絕。
-      const updatedHistory = [...chatHistory];
-      let targetIndex = pending.toolCallId
-        ? updatedHistory.findIndex(
-          (message) => message.role === "tool"
-            && message.tool_call_id === pending.toolCallId,
-        )
-        : -1;
-      if (targetIndex === -1) {
-        targetIndex = updatedHistory.findIndex(
-          (message) => message.role === "tool"
-            && typeof message.content === "string"
-            && message.content.includes(currentToken),
-        );
-      }
-      if (targetIndex !== -1) {
-        const canonicalResult = {
-          ...result,
-          confirmation_token: currentToken,
-        };
-        updatedHistory[targetIndex] = {
-          ...updatedHistory[targetIndex],
-          content: JSON.stringify(canonicalResult),
-        };
-      }
-
-      const response = await AiPveLogService.chat({ messages: updatedHistory });
-      handleChatResponse(response);
-    } catch (error) {
-      toast.error(error?.message ?? t("AiPveChat.confirmFailed"));
-      // 確認或接續失敗：把那一整輪 tool-call 從歷史拿掉，只留到觸發它的
-      // user 訊息為止，下一則訊息才不會帶著 server 不接受的 pending 結果。
+    // 把那一整輪 tool-call 從歷史拿掉，只留到觸發它的 user 訊息為止，
+    // 下一則訊息才不會帶著 server 不接受的 pending 結果。
+    const dropPendingRound = () => {
       setPendingTool(null);
       setPendingCommand("");
       setChatHistory((previous) => {
@@ -386,6 +499,91 @@ export default function AiPveChat({ initialPrompt = "", compact = false, fill = 
         });
         return roundIndex === -1 ? previous : previous.slice(0, roundIndex);
       });
+    };
+
+    let result;
+    try {
+      result = await AiPveLogService.confirmSsh({
+        token: currentToken,
+        approved,
+        command: approved ? command : undefined,
+      });
+    } catch (error) {
+      toast.error(error?.message ?? t("AiPveChat.confirmFailed"));
+      dropPendingRound();
+      setIsSending(false);
+      return;
+    }
+    setPendingTool(null);
+    setPendingCommand("");
+
+    if (!approved) {
+      setMessages((previous) => [
+        ...previous,
+        { role: "assistant", content: t("AiPveChat.commandCancelled") },
+      ]);
+    } else {
+      // 確認結果先留在對話裡：指令可能已經在機器上跑過，接續失敗或
+      // 權杖無效時，管理員也要看得出它到底有沒有執行。
+      const summary = describeAiPveConfirmResult(result, t, command);
+      if (summary) {
+        setMessages((previous) => [...previous, { role: "assistant", content: summary }]);
+      }
+      if (isAiPveConfirmNotExecuted(result)) {
+        // 權杖無效或已過期時 server 沒有留下可接續的紀錄，再帶著
+        // confirmation_token 呼叫 chat 只會換回一則 history 的技術錯誤。
+        dropPendingRound();
+        setIsSending(false);
+        return;
+      }
+    }
+
+    // 允許或拒絕都要把 server 的確認結果寫回 pending 的 tool 訊息並立刻接續：
+    // server 會消耗 token、模型回應這次結果，同一輪其餘 deferred 的指令
+    // 也會接著變成下一個待確認項目。歷史裡留著 {"pending": true} 的話，
+    // 之後每一則訊息都會被 server 以 422 拒絕。
+    const updatedHistory = [...chatHistory];
+    let targetIndex = pending.toolCallId
+      ? updatedHistory.findIndex(
+        (message) => message.role === "tool"
+          && message.tool_call_id === pending.toolCallId,
+      )
+      : -1;
+    if (targetIndex === -1) {
+      targetIndex = updatedHistory.findIndex(
+        (message) => message.role === "tool"
+          && typeof message.content === "string"
+          && message.content.includes(currentToken),
+      );
+    }
+    if (targetIndex !== -1) {
+      const canonicalResult = {
+        ...result,
+        confirmation_token: currentToken,
+      };
+      updatedHistory[targetIndex] = {
+        ...updatedHistory[targetIndex],
+        content: JSON.stringify(canonicalResult),
+      };
+    }
+
+    try {
+      const response = await AiPveLogService.chat({
+        messages: trimAiPveHistory(updatedHistory),
+      });
+      handleChatResponse(response);
+    } catch (error) {
+      toast.error(error?.message ?? t("AiPveChat.confirmFailed"));
+      if (approved && isAiPveConfirmExecuted(result)) {
+        setMessages((previous) => [
+          ...previous,
+          {
+            role: "assistant",
+            content: describeAiPveConfirmContinuationFailure(result, t, command),
+          },
+        ]);
+      }
+      dropPendingRound();
     } finally {
       setIsSending(false);
     }

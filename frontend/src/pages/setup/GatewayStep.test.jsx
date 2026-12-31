@@ -111,6 +111,13 @@ async function renderStep() {
   await flush();
 }
 
+const listenPortInput = () => {
+  const label = [...host.querySelectorAll("label")].find((el) =>
+    el.textContent.includes("GatewayPage.installListenPort"),
+  );
+  return label?.querySelector("input");
+};
+
 const spinner = () => host.querySelector("[data-testid='spinner']");
 const hostInput = () => host.querySelector("input[placeholder='SetupPage.gatewayHostPlaceholder']");
 const installSection = () => host.textContent.includes("SetupPage.gatewayInstallTitle");
@@ -130,6 +137,15 @@ function typeInto(input, value) {
 }
 
 describe("GatewayStep", () => {
+  test("載入中時 spinner 旁邊有讀屏可讀的狀態", async () => {
+    mocks.getGateway.mockReturnValue(new Promise(() => {}));
+    await renderStep();
+    const status = host.querySelector('[role="status"]');
+    expect(status).not.toBeNull();
+    expect(status.getAttribute("aria-label")).toBe("GatewayPage.loadingConfig");
+    expect(status.querySelector("[data-testid='spinner']")).not.toBeNull();
+  });
+
   test("a configured gateway keeps the spinner until the install probe answers, then counts as connected", async () => {
     const probe = deferred();
     mocks.getGateway.mockResolvedValue(CONFIG);
@@ -235,6 +251,27 @@ describe("GatewayStep", () => {
     expect(host.textContent).toContain("GatewayPage.installState_running");
     expect(host.textContent).toContain("starting");
     expect(mocks.toast.success).toHaveBeenCalledWith("GatewayPage.toastInstallStarted");
+  });
+
+  test("the listen port is read-only and sent as the backend default", async () => {
+    mocks.getGateway.mockResolvedValue(CONFIG);
+    mocks.getGatewayInstallStatus.mockResolvedValue({
+      ...INSTALL_IDLE,
+      defaults: { ...INSTALL_IDLE.defaults, listen_port: 51900 },
+    });
+    mocks.startGatewayInstall.mockResolvedValue({ ...INSTALL_IDLE, state: "running", log: "starting" });
+
+    await renderStep();
+
+    const input = listenPortInput();
+    expect(input).not.toBeNull();
+    expect(input.readOnly).toBe(true);
+    expect(input.value).toBe("51900");
+
+    await click(button("GatewayPage.installStart"));
+
+    expect(mocks.startGatewayInstall).toHaveBeenCalledTimes(1);
+    expect(mocks.startGatewayInstall).toHaveBeenCalledWith(expect.objectContaining({ listen_port: 51900 }));
   });
 
   test("a failed settings read shows its error under the empty form", async () => {

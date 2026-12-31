@@ -27,19 +27,22 @@
 
   @include respond-to(lg) {
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
     gap: $spacing-32;
   }
 }
 
-/* 切換器與篩選鈕成組；也是篩選 popover 的定位錨點 */
+/* 切換器與篩選鈕成組；也是篩選 popover 的定位錨點。
+   內容區比視窗窄（開著 AI 助手時）要能縮，讓搜尋框換到下一行，不被切掉 */
 .segmentGroup {
   position: relative;
   display: flex;
   align-items: center;
   gap: $spacing-8;
   max-width: 100%;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 /* 狀態切換用共用 SegmentedControl；這裡只管窄螢幕橫向捲動（高度由元件統一為 36px） */
@@ -60,10 +63,10 @@
   min-width: min(420px, 100%);
   min-height: 36px;
 
-  /* 寬版固定寬度，不需要整排這麼長 */
+  /* 寬版固定寬度，不需要整排這麼長；最小寬度放寬一點，窄內容區時搜尋框還能留住清除鈕 */
   @include respond-to(lg) {
     flex: 0 1 320px;
-    min-width: 240px;
+    min-width: 180px;
   }
   padding: 0 12px;
   border: 1px solid var(--color-border);
@@ -357,7 +360,9 @@
 @keyframes popIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
 
 @media (max-width: $breakpoint-sm - 0.02px) {
-  .toolbar { align-items: stretch; }
+  /* 切換器與篩選鈕改直排，各自佔滿一列：篩選鈕 width: 100% 時不再把切換器擠到只剩框線 */
+  .segmentGroup { flex-direction: column; align-items: stretch; }
+  .statusTabs { width: 100%; }
   .searchBox { min-width: 0; flex-basis: 100%; }
   .filterButton { width: 100%; }
   .filterArea { width: 100%; }

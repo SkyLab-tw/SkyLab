@@ -31,7 +31,7 @@ import { useToast } from "../../../../../hooks/useToast";
 import { useConfirm } from "../../../../../components/ConfirmDialog/ConfirmProvider";
 import { deleteConnection, deleteVmRule, updateVmRule } from "../../../../../services/firewall";
 import ConnectionDetailPanel from "../../../../network/firewall/ConnectionDetailPanel";
-import { GATEWAY_KEY, portLabel } from "../../../../network/firewall/utils/buildFlow";
+import { edgeIdOf, portLabel, portMode } from "../../../../network/firewall/utils/buildFlow";
 import { canManageNode, toDialogNodes } from "../../../../../components/ConnectionDialog/topologyNodes";
 import {
   isSameRuleAt,
@@ -268,9 +268,6 @@ function ruleCardDetails(t) {
   ];
 }
 
-/* 與 buildFlow 給邊的 id 同一個規則（只由兩端決定）：拓撲重抓後用它找回選取中的那條線 */
-const edgeIdOf = (edge) => `edge-${edge.source_vmid ?? GATEWAY_KEY}-${edge.target_vmid ?? GATEWAY_KEY}`;
-
 /* busy 與操作欄顯示與否是卡片層級的、規則資料沒變也會變：經列元件的 props 進 rowState，
    儲存格才會跟著重繪（showActions 本身 cell 用不到，是讓操作欄出現／消失時整列重畫） */
 function RuleRow({ row, rule, busy, showActions, onToggle, onDelete }) {
@@ -303,6 +300,10 @@ export default function FirewallCard({ vmid, canManage, publicUrls = [], onChang
   const [selectedEdgeId, setSelectedEdgeId] = useState(null);
   /* 刪除連線進行中：確認後又被按第二次不會送出兩筆 */
   const deletingEdgeRef = useRef(false);
+  const [deletingEdgeId, setDeletingEdgeId] = useState(null);
+  /* 編輯既有對外服務：{ service }，對話框預填這條 port 改走替換端點 */
+  const [editTarget, setEditTarget] = useState(null);
+  const editDialog = useDialogPresence(editTarget);
 
   /* 迷你拓撲與防火牆選項從沒載到就不顯示；規則表從沒載到時提示、清單是空的 */
   const topologyQuery = useVmFirewallTopologyQuery(vmid, AUTO_REFRESH);
@@ -409,27 +410,63 @@ export default function FirewallCard({ vmid, canManage, publicUrls = [], onChang
   async function handleDeleteEdge(edge) {
     if (!edge || deletingEdgeRef.current) return;
     const ports = edge.ports?.length > 0 ? portLabel(edge.ports) : "";
+    /* 後端刪 VM 對 VM 的連線會把反方向的規則一起刪（ports: null 是全部），
+       圖上卻是兩條各標「單向」的線：確認框要把反方向的 port 一併列出，
+       免得使用者以為只刪點到的那一條 */
+    const reverse = edge.source_vmid !== null && edge.source_vmid !== undefined
+      && edge.target_vmid !== null && edge.target_vmid !== undefined
+      ? (topology?.edges ?? []).find((candidate) => (
+        !candidate.topology_managed
+        && candidate.source_vmid === edge.target_vmid && candidate.target_vmid === edge.source_vmid
+      ))
+      : null;
+    const lines = [
+      tn("FirewallPage.deleteConnectionConfirm"),
+      `${nameOf(edge.source_vmid)} → ${nameOf(edge.target_vmid)}${ports ? `：${ports}` : ""}`,
+    ];
+    if (reverse) {
+      const reversePorts = reverse.ports?.length > 0 ? portLabel(reverse.ports) : "";
+      lines.push(reversePorts
+        ? tn("FirewallPage.deleteConnectionReverse", {
+          source: nameOf(reverse.source_vmid),
+          target: nameOf(reverse.target_vmid),
+          ports: reversePorts,
+        })
+        : tn("FirewallPage.deleteConnectionReverseAll", {
+          source: nameOf(reverse.source_vmid),
+          target: nameOf(reverse.target_vmid),
+        }));
+    }
     const ok = await confirm({
       title: tn("FirewallPage.deleteConnectionTitle"),
-      message: ports
-        ? `${tn("FirewallPage.deleteConnectionConfirm")}\n${nameOf(edge.source_vmid)} → ${nameOf(edge.target_vmid)}：${ports}`
-        : `${tn("FirewallPage.deleteConnectionConfirm")}\n${nameOf(edge.source_vmid)} → ${nameOf(edge.target_vmid)}`,
+      message: lines.join("\n"),
       confirmText: tn("FirewallPage.delete"),
       cancelText: tn("FirewallPage.cancel"),
       danger: true,
     });
     if (!ok) return;
     deletingEdgeRef.current = true;
+    setDeletingEdgeId(edgeIdOf(edge));
     try {
       await deleteConnection({ source_vmid: edge.source_vmid, target_vmid: edge.target_vmid, ports: null });
       toast.success(t("FirewallCard.connectionDeleted"));
-      setSelectedEdgeId(null);
+      /* 只在目前選的還是這條線時才關面板 */
+      setSelectedEdgeId((prev) => (prev === edgeIdOf(edge) ? null : prev));
       refreshAfterConnectionChange();
     } catch (err) {
       toast.error(err?.message ?? tn("FirewallPage.deleteFailed"));
+      /* 失敗或逾時時前半的清理可能已經生效：重抓，免得停在刪除前的舊狀態 */
+      refreshAfterConnectionChange();
     } finally {
       deletingEdgeRef.current = false;
+      setDeletingEdgeId(null);
     }
+  }
+
+  /* 編輯對外服務：入站、非環境模板管理、另一端都可管理時才給（跟刪線同一條標準） */
+  function canEditService(edge) {
+    if (!edge || !canManage || edge.source_vmid !== null || edge.topology_managed) return false;
+    return !unmanageablePeerOf(edge);
   }
 
   /* 對話框可能建了自訂規則，也可能建了連線（含對外發布），兩種都重載規則表與迷你拓撲 */
@@ -567,8 +604,15 @@ export default function FirewallCard({ vmid, canManage, publicUrls = [], onChang
                       resolveName={nameOf}
                       closing={edgePanel.closing}
                       onClose={() => setSelectedEdgeId(null)}
-                      onDelete={edgeLockedHint(edgePanel.item.edge) ? undefined : handleDeleteEdge}
-                      lockedHint={edgeLockedHint(edgePanel.item.edge)}
+                      onDelete={edgeLockedHint(edgePanel.item.edge) || deletingEdgeId === edgeIdOf(edgePanel.item.edge)
+                        ? undefined
+                        : handleDeleteEdge}
+                      onEditService={canEditService(edgePanel.item.edge)
+                        ? (port) => setEditTarget({ service: { ...port, mode: portMode(port) } })
+                        : undefined}
+                      lockedHint={deletingEdgeId === edgeIdOf(edgePanel.item.edge)
+                        ? tn("FirewallPage.deletingConnection")
+                        : edgeLockedHint(edgePanel.item.edge)}
                     />
                   )}
                 </MiniTopology>
@@ -637,6 +681,19 @@ export default function FirewallCard({ vmid, canManage, publicUrls = [], onChang
           closing={dialogPresence.closing}
           onClose={() => setDialog(null)}
           onDone={handleDialogDone}
+          onChanged={refreshAfterConnectionChange}
+        />
+      )}
+      {/* 編輯既有對外服務（預填該 port，送出走替換端點） */}
+      {editDialog.open && editDialog.item && (
+        <ConnectionDialog
+          key={`edit-${editDialog.item.service.port}-${editDialog.item.service.protocol ?? "tcp"}`}
+          fixedVmid={vmid}
+          fixedName={thisVmName}
+          service={editDialog.item.service}
+          closing={editDialog.closing}
+          onClose={() => setEditTarget(null)}
+          onDone={() => { setEditTarget(null); refreshAfterConnectionChange(); }}
           onChanged={refreshAfterConnectionChange}
         />
       )}

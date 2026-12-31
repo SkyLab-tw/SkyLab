@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
+  proxmoxConfigKeys,
   usePveConfigQuery,
   usePveConnectionsQuery,
   usePveNodesQuery,
@@ -70,10 +71,10 @@ afterEach(() => {
 
 describe("proxmoxConfig queries", () => {
   test("updateNode / updateStorage / setConfig patch the cache in place", async () => {
-    act(() => {
-      seen.cache.updateNode({ id: 2, name: "pve2", enabled: false });
-      seen.cache.updateStorage({ id: 7, storage: "local-lvm", user_priority: 9 });
-      seen.cache.setConfig({ placement_strategy: "packed" });
+    await act(async () => {
+      await seen.cache.updateNode({ id: 2, name: "pve2", enabled: false });
+      await seen.cache.updateStorage({ id: 7, storage: "local-lvm", user_priority: 9 });
+      await seen.cache.setConfig({ placement_strategy: "packed" });
     });
     await flush();
 
@@ -82,6 +83,55 @@ describe("proxmoxConfig queries", () => {
     expect(seen.config).toEqual({ placement_strategy: "packed" });
     expect(mocks.getNodes).toHaveBeenCalledTimes(1);
     expect(mocks.getStorages).toHaveBeenCalledTimes(1);
+  });
+
+  test("updateNode() cancels an in-flight refetch so a stale list cannot restore the old enabled state", async () => {
+    let resolveStale;
+    mocks.getNodes.mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }));
+    /* 停用節點前就送出的重抓（例如切回視窗或同步後），回應讀到的是停用前的舊值 */
+    act(() => { client.refetchQueries({ queryKey: proxmoxConfigKeys.nodes }); });
+    await act(async () => {
+      await seen.cache.updateNode({ id: 2, name: "pve2", enabled: false });
+    });
+    await act(async () => {
+      resolveStale([{ id: 1, name: "pve1", enabled: true }, { id: 2, name: "pve2", enabled: true }]);
+    });
+    await flush();
+
+    expect(mocks.getNodes).toHaveBeenCalledTimes(2);
+    expect(seen.nodes).toEqual([{ id: 1, name: "pve1", enabled: true }, { id: 2, name: "pve2", enabled: false }]);
+  });
+
+  test("updateStorage() cancels an in-flight refetch so a stale list cannot restore the old priority", async () => {
+    let resolveStale;
+    mocks.getStorages.mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }));
+    /* 存檔前就送出的重抓（例如同步後），回應讀到的是存檔前的舊值 */
+    act(() => { client.refetchQueries({ queryKey: proxmoxConfigKeys.storages }); });
+    await act(async () => {
+      await seen.cache.updateStorage({ id: 7, storage: "local-lvm", user_priority: 9 });
+    });
+    await act(async () => {
+      resolveStale([{ id: 7, storage: "local-lvm", user_priority: 5 }]);
+    });
+    await flush();
+
+    expect(mocks.getStorages).toHaveBeenCalledTimes(2);
+    expect(seen.storages).toEqual([{ id: 7, storage: "local-lvm", user_priority: 9 }]);
+  });
+
+  test("setConfig() cancels an in-flight refetch so a stale response cannot overwrite the saved config", async () => {
+    let resolveStaleConfig;
+    mocks.getConfig.mockImplementationOnce(() => new Promise((resolve) => { resolveStaleConfig = resolve; }));
+    act(() => { client.refetchQueries({ queryKey: proxmoxConfigKeys.config }); });
+    await act(async () => {
+      await seen.cache.setConfig({ placement_strategy: "packed" });
+    });
+    await act(async () => {
+      resolveStaleConfig({ placement_strategy: "balanced" });
+    });
+    await flush();
+
+    expect(seen.config).toEqual({ placement_strategy: "packed" });
   });
 
   test("invalidateConnections refetches connections, nodes and storages but not the placement config", async () => {

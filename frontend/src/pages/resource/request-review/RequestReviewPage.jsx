@@ -3,8 +3,9 @@ import { useTranslation } from "react-i18next";
 import styles from "./RequestReviewPage.module.scss";
 import MIcon from "../../../components/MIcon";
 import SharedEmptyState from "../../../components/EmptyState/EmptyState";
+import { useQueryClient } from "@tanstack/react-query";
 import { useToast } from "../../../hooks/useToast";
-import { useLoadError } from "../../../hooks/useQueryLoadState";
+import { useLoadError, useQueryView } from "../../../hooks/useQueryLoadState";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import {
   SpecChangeRequestsService,
@@ -66,11 +67,19 @@ function specProgressLabel(request, t) {
     case "applying":
       return t("RequestReviewPage.statusApplying");
     case "failed":
-    case "interrupted":
       return t("RequestReviewPage.statusApplyFailed");
+    case "interrupted":
+      return t("RequestReviewPage.statusApplyInterrupted");
     default:
       return t("RequestReviewPage.statusAwaitingApply");
   }
+}
+
+/* 申請人姓名底下的次要資訊（信箱）：和姓名相同或沒有內容時不重複顯示 */
+function applicantSubtext(request) {
+  return request.userSubtext && request.userSubtext !== request.user && request.userSubtext !== "-"
+    ? request.userSubtext
+    : null;
 }
 
 
@@ -204,6 +213,15 @@ function sourceIcon(item) {
   return item.raw?.resource_type === "vm" ? "computer" : "terminal";
 }
 
+/* 建立申請的 GPU 欄：有選 vGPU profile 時一併顯示，審核者才分得出同一個
+   mapping 下不同規格的申請（後端只回傳 mapping id 與 profile id） */
+export function vmRequestGpuText(request, t) {
+  if (!request?.gpu_mapping_id) return t("RequestReviewPage.gpuNotRequested");
+  return request.gpu_mdev_profile
+    ? `${request.gpu_mapping_id} · ${request.gpu_mdev_profile}`
+    : request.gpu_mapping_id;
+}
+
 /* 審核頁只反映申請本身的狀態；機器後來被刪掉是資源的事，不在這裡呈現 */
 function normalizeVmRequest(request, t) {
   const reviewStatus = ["pending", "approved", "rejected", "expired"].includes(request.status)
@@ -229,7 +247,7 @@ function normalizeVmRequest(request, t) {
       request.os_info ||
       request.ostemplate ||
       (request.template_id ? `Template #${request.template_id}` : t("RequestReviewPage.notSet")),
-    gpuText: request.gpu_mapping_id || t("RequestReviewPage.gpuNotRequested"),
+    gpuText: vmRequestGpuText(request, t),
     nodeText: request.assigned_node || request.desired_node || t("RequestReviewPage.nodeNotEvaluated"),
     createdAt: request.created_at,
     reviewedAt: request.reviewed_at,
@@ -294,14 +312,43 @@ export function normalizeSpecRequest(request, t) {
   };
 }
 
-function cancellationNote(request) {
+/* 後端撤銷時寫入的固定英文系統標記，不是人留的備註：取消者與時間已有
+   專欄，備註欄不能再把這些句子原樣顯示在三語介面上 */
+const CANCEL_SYSTEM_MARKERS = Object.freeze([
+  "Cancelled by requester",
+  "Cancelled by admin",
+  "Cancelled by quick-practice reclaim",
+  "Cancelled: resource ownership transferred",
+]);
+
+/* 管理員直接改到期日時寫入的固定標記：改寫成翻譯文字顯示 */
+const SUPERSEDED_CANCEL_MARKER = "Superseded: an admin changed the expiry directly";
+
+export function cancellationNote(request, t) {
   const comment = request?.cancel_comment;
   if (
     !comment
-    || comment === "Cancelled: resource ownership transferred"
+    || CANCEL_SYSTEM_MARKERS.includes(comment)
     || CONSUMED_REQUEST_MARKERS.includes(comment)
   ) return null;
+  if (comment === SUPERSEDED_CANCEL_MARKER) return t("RequestReviewPage.cancelCommentSuperseded");
   return comment;
+}
+
+/* 建立申請被取消時，後端只把系統標記寫進 review_comment、把取消時間寫進
+   reviewed_at（沒有獨立的取消欄位）：取消區塊依標記寫出三語句子，
+   不把標記當成審核備註顯示 */
+export function vmCancellationText(request, t) {
+  switch (request?.review_comment) {
+    case "Cancelled by requester":
+      return t("RequestReviewPage.cancelledByRequester");
+    case "Cancelled by admin":
+      return t("RequestReviewPage.cancelledByAdmin");
+    case "Cancelled by quick-practice reclaim":
+      return t("RequestReviewPage.cancelledByQuickPractice");
+    default:
+      return null;
+  }
 }
 
 function StatusBadge({ status }) {
@@ -382,6 +429,7 @@ export default function RequestReviewPage() {
   useEffect(() => { detailScrollRef.current?.scrollTo({ top: 0 }); }, [selectedId]);
   const [comment, setComment] = useState("");
   const [reviewing, setReviewing] = useState(false);
+  const queryClient = useQueryClient();
   const vmCache = useVmRequestCacheUpdater();
   const specCache = useSpecChangeRequestCacheUpdater();
 
@@ -444,21 +492,29 @@ export default function RequestReviewPage() {
     && selected?.source === "vm"
     && selected?.reviewStatus === "pending";
   const contextQuery = useVmRequestReviewContextQuery(selected?.rawId, { enabled: contextEnabled });
+  /* 脈絡的載入／錯誤用 useQueryView：沒資料時 v5 每次重抓都會清掉 error 並改回
+     pending，直接看 isError 會在背景重試（切回視窗）時閃成載入中 */
+  const contextView = useQueryView(contextQuery);
   const contextData = contextQuery.data;
-  const contextFetching = contextQuery.isFetching;
-  const contextFailed = contextQuery.isError;
   const context = contextEnabled ? (contextData ?? null) : null;
-  const contextLoading = contextEnabled && contextData === undefined && contextFetching;
-  const contextError = contextEnabled && contextData === undefined && contextFailed && !contextFetching
-    ? (contextQuery.error?.message ?? t("RequestReviewPage.loadContextFailed"))
+  const contextLoading = contextEnabled && contextView.loading;
+  const contextError = contextEnabled && contextView.error
+    ? (contextView.error.message ?? t("RequestReviewPage.loadContextFailed"))
     : "";
+  const retryContext = contextView.retry;
+  const contextFetching = contextQuery.isFetching;
   /* 核准只看最新的脈絡：換回看過的申請時先顯示快取，但重抓完之前不能按核准 */
   const contextBusy = contextEnabled && contextFetching;
 
-  /** 審核、批量拒絕、重試：所有分頁的清單與角標都重抓（有資料時畫面沿用不閃載入畫面）；
-      還在路上的背景刷新會被取消，審核前送出的舊快照不會蓋回來 */
+  /** 審核、批量拒絕、重試：所有分頁的清單與角標都重抓（有資料時畫面沿用不閃載入畫面），
+      審核脈絡也一併失效——別筆申請的核准評估要看最新的容量；還在路上的背景刷新
+      會被取消，審核前送出的舊快照不會蓋回來 */
   function refreshAll() {
-    return Promise.all([vmCache.invalidateEveryone(), specCache.invalidateEveryone()]);
+    return Promise.all([
+      vmCache.invalidateEveryone(),
+      specCache.invalidateEveryone(),
+      queryClient.invalidateQueries({ queryKey: ["vmRequests", "reviewContext"] }),
+    ]);
   }
 
   function changeTab(tab) {
@@ -468,7 +524,8 @@ export default function RequestReviewPage() {
   }
 
   async function submitReview(status) {
-    if (!selected?.rawId || reviewing || selected.reviewStatus !== "pending") return;
+    if (!selected?.rawId || reviewing || batchProgress || selected.reviewStatus !== "pending") return;
+    const reviewedId = selected.id;
     setReviewing(true);
     try {
       const body = {
@@ -481,12 +538,22 @@ export default function RequestReviewPage() {
         await reviewSpecChange(selected.rawId, body);
       }
       toast.success(status === "approved" ? t("RequestReviewPage.approvedToast") : t("RequestReviewPage.rejectedToast"));
-      setComment("");
-      setSelectedId(null);
+      /* 單筆審核成功後，這筆不再是批量失敗的對象：清掉列上殘留的失敗標記 */
+      setBatchErrors((current) => {
+        if (!(reviewedId in current)) return current;
+        const next = { ...current };
+        delete next[reviewedId];
+        return next;
+      });
+      /* 只清剛審核的那一筆：送出期間管理員可能已點開別筆，完成後不能把新的選取清掉；
+         換選取時 effect 會清備註，留在這裡清會把新選取的備註一併清掉 */
+      setSelectedId((current) => (current === reviewedId ? null : current));
       /* 重抓完才解除 reviewing：剛審過的那筆在清單更新前還看得到，期間不能再按一次 */
       await refreshAll();
     } catch (err) {
       toast.error(err?.message ?? t("RequestReviewPage.reviewFailed"));
+      /* 失敗也要重抓清單與脈絡：後端狀態可能已變（例如別人剛審過），不能沿用送出前的評估 */
+      await refreshAll();
     } finally {
       setReviewing(false);
     }
@@ -506,14 +573,21 @@ export default function RequestReviewPage() {
       approveBlock = { summary: t("RequestReviewPage.approveBlockedByContextError"), reasons: [] };
     }
   }
-  /* 系統寫入的刪除標記（CONSUMED_REQUEST_MARKERS）不是審核人留的備註，不顯示 */
+  /* 系統寫入的標記（刪除標記、撤銷標記）不是審核人留的備註，不顯示；已取消的
+     申請沒有審核過程（reviewed_at 是取消時間），不把 review_comment 當成審核備註 */
   const rawReviewComment = selected?.raw?.review_comment;
   const reviewNote =
-    rawReviewComment
+    selected?.status !== "cancelled"
+    && rawReviewComment
     && rawReviewComment !== selected?.raw?.cancel_comment
     && !CONSUMED_REQUEST_MARKERS.includes(rawReviewComment)
+    && !CANCEL_SYSTEM_MARKERS.includes(rawReviewComment)
+    && rawReviewComment !== SUPERSEDED_CANCEL_MARKER
       ? rawReviewComment
       : null;
+  const vmCancellation = selected?.source === "vm" && selected?.status === "cancelled"
+    ? vmCancellationText(selected.raw, t)
+    : null;
 
   const visibleRequests = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -569,8 +643,9 @@ export default function RequestReviewPage() {
   async function batchReview(reviewComment) {
     const action = batchAction;
     const targets = batchTargets;
+    /* 單筆審核送出中不能開批量，兩邊會重複處理同一筆 */
+    if (!targets.length || batchProgress || reviewing) return;
     setBatchOpen(false);
-    if (!targets.length || batchProgress) return;
     const approving = action === "approved";
     setBatchErrors({});
     setBatchProgress({ action, done: 0, total: targets.length });
@@ -616,7 +691,7 @@ export default function RequestReviewPage() {
 
       {/* 平常是分頁切換＋搜尋；勾選待審申請後原地換成批量核准／拒絕（同一個高度，清單不會跳） */}
       <DataToolbar
-        selecting={selectedRequests.length > 0}
+        selecting={selectedRequests.length > 0 || Boolean(batchProgress)}
         batch={(
           <BatchBar
             countLabel={t("RequestReviewPage.selectedCount", { count: selectedRequests.length })}
@@ -695,6 +770,7 @@ export default function RequestReviewPage() {
                         {request.reviewStatus === "pending" && (
                           <SelectCheckbox
                             checked={selection.isSelected(request.id)}
+                            disabled={Boolean(batchProgress)}
                             onToggle={(shiftKey) => selection.toggle(request.id, shiftKey)}
                             ariaLabel={t("RequestReviewPage.selectRowAria", { name: request.title })}
                           />
@@ -707,9 +783,9 @@ export default function RequestReviewPage() {
                       className={styles.rowButton}
                       data-guide="request-review-row"
                       onClick={(event) => {
-                        if (selection.rowClick(request.id, event)) return;
+                        /* 批量進行中不改勾選：送出的對象已固定，取消勾選不會排除那一筆 */
+                        if (!batchProgress && selection.rowClick(request.id, event)) return;
                         setSelectedId(request.id);
-                        setComment("");
                       }}
                     >
                       <div className={styles.rowIcon}>
@@ -719,9 +795,10 @@ export default function RequestReviewPage() {
                         <span className={styles.rowName}>{request.title}</span>
                         <span className={styles.rowMeta}>
                           {sourceLabel(request.source, t)}・{request.user}
+                          {applicantSubtext(request) && `・${applicantSubtext(request)}`}
                           {request.directText && `・${request.directText}`}
                         </span>
-                        {batchErrors[request.id] && (
+                        {request.reviewStatus === "pending" && batchErrors[request.id] && (
                           <span className={styles.rowError}>
                             <MIcon name="error_outline" size={14} />
                             <span>
@@ -754,6 +831,7 @@ export default function RequestReviewPage() {
                   <div className={styles.detailHeader}>
                     <h2>{selected.title}</h2>
                     <p>{selected.user}</p>
+                    {applicantSubtext(selected) && <p>{applicantSubtext(selected)}</p>}
                   </div>
   
                   <div className={styles.infoGrid}>
@@ -773,13 +851,17 @@ export default function RequestReviewPage() {
                   {contextLoading && <LoadingState text={t("RequestReviewPage.loadingContext")} />}
                   {contextError && selected.source === "vm" && (
                     <div className={`${styles.stateBox} ${styles.stateError}`}>
-                      {contextError}
+                      <span>{contextError}</span>
+                      <button type="button" className={styles.btnSecondary} onClick={() => retryContext()}>
+                        {t("RequestReviewPage.retry")}
+                      </button>
                     </div>
                   )}
                   {!isPending && (
                     <>
-                      {/* 管理員直接調整的單沒有審核過程（reviewed_at 是建單時間），不顯示審核備註那一塊 */}
-                      {!selected.directText && (reviewNote || selected.reviewedAt) && (
+                      {/* 管理員直接調整的單沒有審核過程（reviewed_at 是建單時間），已取消的
+                          申請也沒有（reviewed_at 是取消時間），都不顯示審核備註那一塊 */}
+                      {!selected.directText && selected.status !== "cancelled" && (reviewNote || selected.reviewedAt) && (
                         <div className={styles.reasonBox}>
                           <span>
                             {t("RequestReviewPage.commentLabel")}
@@ -789,7 +871,7 @@ export default function RequestReviewPage() {
                         </div>
                       )}
                       {selected.source === "spec" && selected.status === "cancelled" && (
-                        (selected.cancelledByName || selected.cancelledAt || cancellationNote(selected.raw)) && (
+                        (selected.cancelledByName || selected.cancelledAt || cancellationNote(selected.raw, t)) && (
                           <div className={styles.reasonBox}>
                             <span>
                               {t("RequestReviewPage.cancellationLabel")}
@@ -799,10 +881,19 @@ export default function RequestReviewPage() {
                               selected.cancelledByName
                                 ? t("RequestReviewPage.cancelledBy", { name: selected.cancelledByName })
                                 : "",
-                              cancellationNote(selected.raw),
+                              cancellationNote(selected.raw, t),
                             ].filter(Boolean).join(" / ") || t("RequestReviewPage.noReviewNote")} />
                           </div>
                         )
+                      )}
+                      {vmCancellation && (
+                        <div className={styles.reasonBox}>
+                          <span>
+                            {t("RequestReviewPage.cancellationLabel")}
+                            {selected.reviewedAt ? t("RequestReviewPage.cancelledAtSuffix", { time: shortTime(selected.reviewedAt, t) }) : ""}
+                          </span>
+                          <ExpandableText text={vmCancellation} />
+                        </div>
                       )}
                       {selected.source === "spec" && selected.raw?.status === "approved" && (
                         <div className={styles.reasonBox}>
@@ -816,7 +907,9 @@ export default function RequestReviewPage() {
                                 ? t("RequestReviewPage.applyResultApplied")
                                 : selected.raw.apply_status === "applying"
                                   ? t("RequestReviewPage.applyResultApplying")
-                                  : t("RequestReviewPage.applyResultAwaiting"))}
+                                  : selected.raw.apply_status === "interrupted"
+                                    ? t("RequestReviewPage.applyResultInterrupted")
+                                    : t("RequestReviewPage.applyResultAwaiting"))}
                           </p>
                         </div>
                       )}
@@ -859,7 +952,7 @@ export default function RequestReviewPage() {
                       <button
                         type="button"
                         className={styles.btnApprove}
-                        disabled={reviewing || (selected.source === "vm" && (contextBusy || !context?.feasible)) || specResourceGone}
+                        disabled={reviewing || batchProgress || (selected.source === "vm" && (contextBusy || !context?.feasible)) || specResourceGone}
                         onClick={() => submitReview("approved")}
                       >
                         {t("RequestReviewPage.approve")}
@@ -867,7 +960,7 @@ export default function RequestReviewPage() {
                       <button
                         type="button"
                         className={styles.btnReject}
-                        disabled={reviewing}
+                        disabled={reviewing || batchProgress}
                         onClick={() => submitReview("rejected")}
                       >
                         {t("RequestReviewPage.reject")}
@@ -886,7 +979,12 @@ export default function RequestReviewPage() {
           tone={batchAction === "approved" ? "approve" : "reject"}
           title={t(batchAction === "approved" ? "RequestReviewPage.batchApproveTitle" : "RequestReviewPage.batchRejectTitle", { count: batchTargets.length })}
           description={t(batchAction === "approved" ? "RequestReviewPage.batchApproveDesc" : "RequestReviewPage.batchRejectDesc")}
-          items={batchTargets.map((item) => ({ id: item.id, icon: sourceIcon(item), name: item.title, sub: item.user }))}
+          items={batchTargets.map((item) => ({
+            id: item.id,
+            icon: sourceIcon(item),
+            name: item.title,
+            sub: applicantSubtext(item) ? `${item.user} · ${applicantSubtext(item)}` : item.user,
+          }))}
           moreLabel={(count) => t("RequestReviewPage.batchNamesMore", { count })}
           commentLabel={t("RequestReviewPage.commentLabel")}
           commentPlaceholder={t("RequestReviewPage.batchCommentPlaceholder")}

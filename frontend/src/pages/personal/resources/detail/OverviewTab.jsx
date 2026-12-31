@@ -15,6 +15,7 @@ import KpiCard from "./KpiCard";
 import { coreSegments, gbSegments } from "./kpiBar";
 /* 自動關機原因與日期格式和進階設定的 LifecycleCard 共用 */
 import { AUTO_STOP_REASON_KEYS, formatDate, formatDateTime, isExpiryFromWindow } from "./lifecycleFormat";
+import { formatExpiryDate } from "../../../../utils/formatDate";
 /* 到期天數與首頁終端機卡片共用同一份計算 */
 import { daysUntil } from "../../dashboard/terminalLines";
 import LoadingState from "../../../../components/LoadingState/LoadingState";
@@ -33,9 +34,11 @@ import { useToast } from "../../../../hooks/useToast";
 import { canTeachUser } from "../../../../utils/roles";
 
 const STATUS_META = {
-  running: { labelKey: "OverviewTab.statusRunning", tone: "success" },
-  stopped: { labelKey: "OverviewTab.statusStopped", tone: "muted" },
-  paused:  { labelKey: "OverviewTab.statusPaused",  tone: "muted" },
+  running:  { labelKey: "OverviewTab.statusRunning",  tone: "success" },
+  stopped:  { labelKey: "OverviewTab.statusStopped",  tone: "muted" },
+  paused:   { labelKey: "OverviewTab.statusPaused",   tone: "muted" },
+  starting: { labelKey: "OverviewTab.statusStarting", tone: "info" },
+  unknown:  { labelKey: "OverviewTab.statusUnknown",  tone: "muted" },
 };
 
 const TYPE_META = {
@@ -186,9 +189,14 @@ export default function OverviewTab({ vmid, access = null }) {
   const resource = resourceQuery.data ?? null;
   const { error } = useLoadError(resourceQuery);
 
-  /* 被分享的使用者拿不到擁有者的憑證（端點只給擁有者），不要去抓，免得顯示成載入錯誤。
+  /* 沒有平台資料列的機器（created_at 由資料列產生）沒有代管憑證可抓：
+     後端固定回錯誤，不抓並直接說明，不要把「沒有登記」講成載入失敗。
+     被分享的使用者拿不到擁有者的憑證（端點只給擁有者），也不要去抓。
      擁有者一律抓：就算沒有代管的密碼或金鑰，也要顯示登入帳號與密碼的狀態 */
-  const sshKeyQuery = useSshKeyQuery(vmid, { enabled: resource !== null && resource.access_role !== "shared" });
+  const isUnregistered = resource !== null && resource.created_at == null;
+  const sshKeyQuery = useSshKeyQuery(vmid, {
+    enabled: resource !== null && resource.access_role !== "shared" && !isUnregistered,
+  });
   const sshKey = sshKeyQuery.data ?? null;
   /* 憑證抓不到 ≠ 這台沒有憑證：分開記，才不會把載入失敗講成「無憑證」。
      看 errorUpdateCount 而非 isError：切回視窗重抓時提示不會閃掉 */
@@ -197,9 +205,27 @@ export default function OverviewTab({ vmid, access = null }) {
   /* 來源範本手冊（非克隆機或無附件時 count=0，不顯示區塊）；查不到就不顯示 */
   const manual = useTemplateManualQuery(vmid).data ?? null;
 
-  /* 即時用量：一進來先抓一次（拿磁碟容量），之後只在執行中時每 10 秒更新；失敗下一輪再試 */
+  /* 即時用量：一進來先抓一次（拿磁碟容量），之後只在執行中時每 10 秒更新；
+     還沒有任何資料時（例如第一次抓失敗）照樣每 10 秒再試，拿到一筆後關機的機器才停 */
   const isRunning = resource?.status === "running";
-  const live = useCurrentStatsQuery(vmid, { refetchInterval: isRunning ? LIVE_INTERVAL : false }).data ?? null;
+  const liveQuery = useCurrentStatsQuery(vmid, {
+    refetchInterval: (query) => (isRunning || query.state.data === undefined ? LIVE_INTERVAL : false),
+  });
+  const live = liveQuery.data ?? null;
+
+  /* 狀態由關機變成執行中時，輪詢才剛要開始計時：立即補抓一筆，
+     不要等下一個 10 秒才把關機時的舊讀數換掉 */
+  const previousRunningRef = useRef(null);
+  const refetchLiveRef = useRef(liveQuery.refetch);
+  useEffect(() => {
+    refetchLiveRef.current = liveQuery.refetch;
+  });
+  useEffect(() => {
+    if (previousRunningRef.current === false && isRunning) {
+      void refetchLiveRef.current();
+    }
+    previousRunningRef.current = isRunning;
+  }, [isRunning]);
 
   const downloadManual = async (attachment) => {
     setDownloadingId(attachment.id);
@@ -228,33 +254,50 @@ export default function OverviewTab({ vmid, access = null }) {
   if (error) return isNotFound(error) ? <NotFoundState /> : <ErrorState />;
   if (!resource) return <LoadingState />;
 
-  const statusMeta = STATUS_META[resource.status] ?? { label: String(resource.status), tone: "info" };
+  const statusMeta = STATUS_META[resource.status] ?? { labelKey: "OverviewTab.statusUnknown", tone: "muted" };
   const typeMeta = TYPE_META[String(resource.type).toLowerCase()]
     ?? { label: String(resource.type).toUpperCase(), icon: "dns" };
 
+  /* 即時讀數要和詳情的狀態對得上才採用：機器剛開機時還留著關機時抓的
+     cpu=0／uptime=0，舊讀數不能蓋掉詳情已更新的數值；配置量不隨開關機變，照舊用即時回應 */
+  const freshLive = live && (live.status == null || live.status === "running") ? live : null;
   /* 用量只在執行中才有意義；關機的機器只秀配置量 */
-  const cpuRatio = live?.cpu ?? resource.cpu;
+  const cpuRatio = freshLive?.cpu ?? resource.cpu;
   const cpuPct = isRunning && cpuRatio != null ? Math.round(cpuRatio * 100) : null;
   const memMax = live?.maxmem ?? resource.maxmem ?? null;
-  const memUsed = isRunning ? (live?.mem ?? resource.mem ?? null) : null;
+  const memUsed = isRunning ? (freshLive?.mem ?? resource.mem ?? null) : null;
   const memPct = memUsed != null && memMax ? Math.round((memUsed / memMax) * 100) : null;
   const diskMax = live?.maxdisk ?? null;
-  const diskUsed = isRunning && live?.disk ? live.disk : null;   // VM 沒裝 guest agent 時 disk 為 0
+  const diskUsed = isRunning && freshLive?.disk ? freshLive.disk : null;   // VM 沒裝 guest agent 時 disk 為 0
   const diskPct = diskUsed != null && diskMax ? Math.round((diskUsed / diskMax) * 100) : null;
-  const uptimeSec = isRunning ? (live?.uptime ?? resource.uptime ?? null) : null;
+  const uptimeSec = isRunning ? (freshLive?.uptime ?? resource.uptime ?? null) : null;
   const uptimeText = formatUptime(uptimeSec, t);
   const bootedAt = uptimeSec ? formatDateTime(new Date(Date.now() - uptimeSec * 1000), lang) : null;
   const mem = splitBytes(memMax);
   const disk = splitBytes(diskMax);
   /* 每 10 秒抓回來的即時讀數都是新物件，指標卡拿它判斷「剛到一筆」而閃綠點 */
-  const liveSample = isRunning ? live : null;
+  const liveSample = isRunning && freshLive ? live : null;
 
   const daysLeft = resource.expiry_date ? daysUntil(resource.expiry_date) : null;
   const expiryDanger = daysLeft != null && daysLeft <= 7;
+  /* 純日期的實際界線是到期日 00:00 UTC，不是當天 23:59：過了就已到期，
+     沒過則標出截止時刻（formatExpiryDate 依本地時區換算，例如台北的 08:00） */
+  const expiryInfo = resource.expiry_date ? formatExpiryDate(resource.expiry_date) : null;
+  const expiryCutoffAt = /^\d{4}-\d{2}-\d{2}$/.test(String(resource.expiry_date ?? ""))
+    ? (() => {
+        const [year, month, day] = String(resource.expiry_date).split("-").map(Number);
+        return new Date(Date.UTC(year, month - 1, day));
+      })()
+    : null;
+  const expiryPassed = expiryCutoffAt != null && Date.now() >= expiryCutoffAt.getTime();
   const expiryText = (() => {
     if (daysLeft == null) return t("OverviewTab.expiryUnlimited");
-    if (daysLeft === 0) return t("OverviewTab.expiryToday");
+    if (expiryPassed && daysLeft === 0) return t("OverviewTab.expiryExpiredNow");
     if (daysLeft < 0) return t("OverviewTab.expiryExpired", { count: -daysLeft });
+    if (daysLeft === 0 && expiryInfo?.cutoff) {
+      return t("OverviewTab.expiryTodayCutoff", { cutoff: expiryInfo.cutoff });
+    }
+    if (daysLeft === 0) return t("OverviewTab.expiryToday");
     return t("OverviewTab.expiryDaysLeft", { count: daysLeft });
   })();
 
@@ -385,6 +428,7 @@ export default function OverviewTab({ vmid, access = null }) {
       </section>
 
       {/* 資源指標：用量條依核心／GB 切格；CPU、記憶體記峰值；有即時讀數的格子每 10 秒閃一下綠點 */}
+      <div className={ov.kpiGridWrap}>
       <div className={ov.kpiGrid}>
         <KpiCard
           icon="memory"
@@ -434,6 +478,7 @@ export default function OverviewTab({ vmid, access = null }) {
           live={Boolean(uptimeText)}
           sample={liveSample}
         />
+      </div>
       </div>
 
       {/* 使用手冊（克隆機來源範本附件） */}
@@ -651,6 +696,7 @@ export default function OverviewTab({ vmid, access = null }) {
                 />
               )}
               {sshKeyError && <p className={ov.emptyNote}>{t("Error.generic", { ns: "common" })}</p>}
+              {isUnregistered && <p className={ov.emptyNote}>{t("OverviewTab.notRegisteredCredentials")}</p>}
               </>}
             </div>
           </div>

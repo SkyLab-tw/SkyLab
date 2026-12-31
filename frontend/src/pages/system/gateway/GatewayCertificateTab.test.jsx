@@ -107,6 +107,36 @@ describe("GatewayCertificateTab expiry wording", () => {
   });
 });
 
+describe("GatewayCertificateTab expiry date", () => {
+  test("the expiry date follows the interface language with zero-padded fields", async () => {
+    /* 全域 t mock 只回傳 key、吃掉參數：這組測試要用插值版的 t，把日期參數放進畫面 */
+    const previousT = mocks.t;
+    mocks.t = (key, params) => (key === "GatewayPage.certStatusExpiresValue" && params ? String(params.date) : key);
+    try {
+      mocks.getCertificate.mockResolvedValue(config);
+      mocks.getCertificateStatus.mockResolvedValue({ ...healthyStatus, expires_at: "2099-01-02" });
+
+      await act(async () => { root.render(withQueryClient(<GatewayCertificateTab gatewayReady onGoToConnection={() => {}} />)); });
+      await flush();
+
+      expect(host.textContent).toContain("2099/01/02");
+      expect(host.textContent).not.toContain("1/2/2099");
+    } finally {
+      mocks.t = previousT;
+    }
+  });
+
+  test("an unparsable expiry date falls back to the dash instead of a locale date", async () => {
+    mocks.getCertificate.mockResolvedValue(config);
+    mocks.getCertificateStatus.mockResolvedValue({ ...healthyStatus, expires_at: "not-a-date" });
+
+    await act(async () => { root.render(withQueryClient(<GatewayCertificateTab gatewayReady onGoToConnection={() => {}} />)); });
+    await flush();
+
+    expect(host.textContent).toContain("—");
+  });
+});
+
 describe("GatewayCertificateTab status check", () => {
   test("a refresh requested while a check is running is queued, so the post-save status shows", async () => {
     const preSave = deferred();

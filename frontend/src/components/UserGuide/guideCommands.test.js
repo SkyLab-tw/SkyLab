@@ -7,7 +7,6 @@ import {
   peekArrivalCommand,
   registerGuideApi,
   requestGuideOnArrival,
-  runGuideCommandAt,
 } from "./guideCommands";
 
 let api;
@@ -89,17 +88,6 @@ describe("換頁之後才做的命令", () => {
     requestGuideOnArrival("/firewall", { type: "spot", stepId: "1" });
     vi.advanceTimersByTime(16_000);
     expect(peekArrivalCommand("/firewall")).toBeNull();
-  });
-
-  test("已經在那一頁就立刻做，否則記下來等換頁", () => {
-    expect(runGuideCommandAt("/my-resources?x=1", "/my-resources", { type: "spot", stepId: "1" })).toBe(true);
-    expect(api.spotStep).toHaveBeenCalledTimes(1);
-    expect(peekArrivalCommand("/my-resources")).toBeNull();
-
-    const command = { type: "spot", stepId: "2" };
-    expect(runGuideCommandAt("/firewall", "/my-resources", command)).toBe(false);
-    expect(api.spotStep).toHaveBeenCalledTimes(1);
-    expect(peekArrivalCommand("/firewall")).toBe(command);
   });
 });
 

@@ -7,9 +7,9 @@ import useDialogPresence from "../../../hooks/useDialogPresence";
 import { useToast } from "../../../hooks/useToast";
 import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
-import { ResourcesService } from "../../../services/resources";
-import { joinList } from "../../../utils/joinList";
-import { applicableVmids } from "./batchActions";
+import { batchOutcomeCounts, ResourcesService, withBatchUnknownNotice } from "../../../services/resources";
+import { joinClauses, joinList } from "../../../utils/joinList";
+import { applicableVmids, summarizeFailureReasons } from "./batchActions";
 
 /* 確認框裡最多列出幾台的名字，其餘寫「等 N 台」 */
 const DELETE_NAME_PREVIEW = 5;
@@ -33,7 +33,7 @@ function useActions() {
  * - 走後端的批量 API（ResourcesService.batchActionInChunks），進度依分批回報
  *
  * @param {Array}    selected 勾選中的資源物件（要看 status 判斷適用與否）
- * @param {Function} onDone   (failedVmids: number[] | null) => void；null＝整批請求失敗，選取不動
+ * @param {Function} onDone   (failedVmids: number[] | null, targets?: number[]) => void；null＝整批請求失敗，選取不動；targets 是這次實際送出的 vmid，頁面據此只移除成功的、保留失敗與進行中另外勾選的
  * @param {Function} onClear  清除選取
  */
 export default function BatchActionBar({ selected, onDone, onClear }) {
@@ -103,20 +103,56 @@ export default function BatchActionBar({ selected, onDone, onClear }) {
       const res = await ResourcesService.batchActionInChunks(targets, action, {
         onProgress: ({ done, total }) => setProgress((prev) => prev && { ...prev, done, total }),
       });
-      if (res.failed === 0 && action === "delete") {
-        /* 登記在平台上的機器移到資源回收桶（提示上可以復原）；平台沒登記的直接排進刪除佇列 */
-        const trashed = (res.results ?? []).filter((item) => item.success && item.trashed);
-        if (trashed.length) trashedToast({ items: trashed.map((item) => ({ kind: "resource", id: item.vmid })) });
-        const queued = res.succeeded - trashed.length;
-        if (queued > 0) toast.success(t("ResourceMgmtPage.batchSuccessToast", { count: queued, label }));
-      } else if (res.failed === 0) {
-        toast.success(skipped > 0
-          ? t("ResourceMgmtPage.batchSuccessSkippedToast", { count: res.succeeded, label, skipped })
-          : t("ResourceMgmtPage.batchSuccessToast", { count: res.succeeded, label }));
-      } else {
-        toast.error(t("ResourceMgmtPage.batchFailedKeptToast", { label, succeeded: res.succeeded, failed: res.failed }));
+      const results = res.results ?? [];
+      const counts = batchOutcomeCounts(res);
+      /* 登記在平台上的機器移到資源回收桶（提示上可以復原）；不論有沒有其他台失敗都要提示，
+         失敗的台數與原因另外在下面說明，別讓已移走的機器只剩紅色提示、沒有復原入口 */
+      const trashed = action === "delete"
+        ? results.filter((item) => item.success && item.trashed)
+        : [];
+      if (trashed.length) {
+        trashedToast({ items: trashed.map((item) => ({ kind: "resource", id: item.vmid })) });
       }
-      onDone((res.results ?? []).filter((item) => !item.success).map((item) => item.vmid));
+      /* 原因只列真正失敗的：結果未知的逾時原因不是失敗原因，混進去會誤導重試 */
+      const failureReasons = () => {
+        const { details, hidden } = summarizeFailureReasons(results.filter((item) => !item.unknown));
+        if (!details.length) return null;
+        const reasonParts = details.map((detail) => t("ResourceMgmtPage.batchFailureReasonItem", {
+          vmid: detail.vmid, message: detail.message,
+        }));
+        if (hidden > 0) reasonParts.push(t("ResourceMgmtPage.batchFailureReasonsMore", { count: hidden }));
+        return joinList(reasonParts);
+      };
+      if (counts.failed === 0 && counts.unknown === 0) {
+        if (action === "delete") {
+          /* 平台沒登記的直接排進刪除佇列；全部都進回收桶時 trashedToast 已說明，不用再跳成功提示 */
+          const queued = counts.succeeded - trashed.length;
+          if (queued > 0) toast.success(t("ResourceMgmtPage.batchSuccessToast", { count: queued, label }));
+        } else {
+          toast.success(skipped > 0
+            ? t("ResourceMgmtPage.batchSuccessSkippedToast", { count: counts.succeeded, label, skipped })
+            : t("ResourceMgmtPage.batchSuccessToast", { count: counts.succeeded, label }));
+        }
+      } else if (counts.unknown > 0) {
+        /* 結果未知不是失敗：用 warning 說明仍在處理，狀態由 onDone 的重抓更新；
+           失敗台數只算真正失敗的，未知的不保留勾選（後端仍在執行） */
+        const base = counts.failed > 0
+          ? t("ResourceMgmtPage.batchFailedKeptToast", { label, succeeded: counts.succeeded, failed: counts.failed })
+          : skipped > 0
+            ? t("ResourceMgmtPage.batchSuccessSkippedToast", { count: counts.succeeded, label, skipped })
+            : t("ResourceMgmtPage.batchSuccessToast", { count: counts.succeeded, label });
+        const reasons = failureReasons();
+        toast.warning(withBatchUnknownNotice(t, reasons ? joinClauses([base, reasons]) : base, counts.unknown));
+      } else {
+        const base = t("ResourceMgmtPage.batchFailedKeptToast", { label, succeeded: counts.succeeded, failed: counts.failed });
+        const reasons = failureReasons();
+        /* 逐台的原因不能丟：整批請求失敗時 batchActionInChunks 也把原因放進 results，
+           沒附在提示裡就只剩台數，重試也一樣失敗卻不知道為什麼 */
+        if (reasons) toast.error(joinClauses([base, reasons]));
+        else toast.error(base);
+      }
+      /* 只有真正失敗的保留勾選：結果未知的後端仍在執行，不留避免重送 */
+      onDone(results.filter((item) => !item.success && !item.unknown).map((item) => item.vmid), targets);
     } catch (err) {
       toast.error(err?.message ?? t("ResourceMgmtPage.batchActionFailed"));
       onDone(null);

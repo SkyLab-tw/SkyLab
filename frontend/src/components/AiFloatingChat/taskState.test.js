@@ -170,6 +170,26 @@ describe("教學環境編輯頁的分頁網址", () => {
     expect(new URLSearchParams(fromClass.split("?")[1]).get("returnTo")).toBe("/class-setup?classId=9&step=3");
   });
 
+  test("從建立班級出發時用目前班級覆寫 returnTo，不沿用先前去過的環境", () => {
+    const returnToFor = (classId) => encodeURIComponent(`/class-setup?classId=${classId}&step=3`);
+    // 先前去過的是班級 5 的編輯頁，現在做班級 9：開新的，不要帶回班級 5
+    const stale = `/course-template-management/env-5?returnTo=${returnToFor(5)}&tab=basic`;
+    const fromNine = environmentStepPath("/class-setup?classId=9&step=3", stale, "basic");
+    expect(fromNine.split("?")[0]).toBe("/course-template-management/new");
+    expect(new URLSearchParams(fromNine.split("?")[1]).get("returnTo")).toBe("/class-setup?classId=9&step=3");
+    // 先前去過的只是 /new?tab=basic（沒有 returnTo）：一樣要補上目前班級
+    const noReturnTo = environmentStepPath("/class-setup?classId=9&step=3", "/course-template-management/new?tab=basic", "machines");
+    expect(noReturnTo.split("?")[0]).toBe("/course-template-management/new");
+    const params = new URLSearchParams(noReturnTo.split("?")[1]);
+    expect(params.get("tab")).toBe("machines");
+    expect(params.get("returnTo")).toBe("/class-setup?classId=9&step=3");
+    // returnTo 指向同一個班級時，仍留在先前那個環境，returnTo 改成目前班級的第 3 步
+    const same = `/course-template-management/env-9?returnTo=${returnToFor(9)}&tab=basic`;
+    const kept = environmentStepPath("/class-setup?classId=9&step=1", same, "machines");
+    expect(kept.split("?")[0]).toBe("/course-template-management/env-9");
+    expect(new URLSearchParams(kept.split("?")[1]).get("returnTo")).toBe("/class-setup?classId=9&step=3");
+  });
+
   test("只有某個環境的編輯頁才算，清單頁不算", () => {
     expect(isEnvironmentEditorPath("/course-template-management/env-42")).toBe(true);
     expect(isEnvironmentEditorPath("/course-template-management/new?tab=basic")).toBe(true);

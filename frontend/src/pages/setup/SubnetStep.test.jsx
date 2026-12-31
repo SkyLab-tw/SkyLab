@@ -87,4 +87,22 @@ describe("SubnetStep 主系統 IP", () => {
       expect.objectContaining({ platform_ip: null }),
     );
   });
+
+  test("收合的進階設定填了不合法的起始埠：送出時顯示錯誤而不呼叫後端", async () => {
+    act(() => root.render(<SubnetStep alreadyDone={false} onSaved={vi.fn()} />));
+
+    const startInput = container.querySelector('input[aria-label="SetupPage.forwardPortPoolStart"]');
+    typeInto(startInput, "80");
+    typeInto(inputByPlaceholder("SetupPage.cidrPlaceholder"), "10.10.0.0/24");
+    typeInto(inputByPlaceholder("SetupPage.gatewayPlaceholder"), "10.10.0.1");
+    typeInto(inputByPlaceholder("SetupPage.gatewayVmIpPlaceholder"), "10.10.0.2");
+    await act(async () => {
+      container.querySelector("form").dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+
+    expect(mocks.configureSubnet).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("SetupPage.subnetPortRangeInvalid");
+  });
 });

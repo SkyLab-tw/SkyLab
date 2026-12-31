@@ -1,10 +1,13 @@
 import { useContext, useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useAuth } from "../../contexts/AuthContext";
 import { LayoutContext } from "../../layout/layoutContext";
 import { AiAssistantService, matchSurface } from "../../services/aiAssistant";
 import { AiTemplateRecommendationApi } from "../../services/aiTemplateRecommendation";
+import { CourseEnvironmentsService } from "../../services/courseEnvironments";
+import { TeachingClassesService } from "../../services/teachingClasses";
 import { loadAssistantChat, saveAssistantChat } from "../../utils/assistantChatStorage";
 import {
   clearArrivalCommand,
@@ -19,6 +22,8 @@ import {
   applyStreamEvent,
   cardNote,
   chatErrorKey,
+  classSetupClassId,
+  environmentEditorId,
   environmentStepPath,
   historyForAssistant,
   intakeFactsPayload,
@@ -28,6 +33,7 @@ import {
 } from "./taskState";
 
 const NO_MESSAGES = [];
+const NO_SURFACES = [];
 const MAX_PAGES = 4;
 /* 記住最後待過的教學環境編輯頁：流程步驟只換分頁，不該把人帶去另開一個新環境 */
 const ENVIRONMENT_EDITOR = "environment-editor";
@@ -42,6 +48,41 @@ async function settle(task) {
   } catch (error) {
     return { ok: false, error };
   }
+}
+
+/* 畫面清單跟身分有關、長時間不變：走 TanStack Query，第一次失敗後切回視窗或
+   重新掛載會再試（service 失敗時會清掉自己的快取，查詢函式才會真的重打）。
+   放在這裡而非 queries/ 是因為這份清單只給助手用；key 帶使用者 id，換帳號不會看到上一筆 */
+export const assistantSurfaceKeys = Object.freeze({
+  all: ["aiAssistant", "surfaces"],
+  list: (userId) => ["aiAssistant", "surfaces", userId ?? null],
+});
+
+export function useAssistantSurfacesQuery(userId) {
+  return useQuery({
+    queryKey: assistantSurfaceKeys.list(userId),
+    queryFn: () => AiAssistantService.surfaces(),
+    enabled: userId != null,
+    staleTime: 10 * 60_000,
+    retry: false,
+  });
+}
+
+/* 沿用先前待過的網址之前先確認它還能編輯：環境發布、刪除，或班級送出建機後，
+   記住的網址都還在，但再進去只會看到鎖定的頁面。讀不到或狀態不符就不要沿用，
+   改用步驟原本的路徑（開新環境／新班級精靈），不要猜它還是一份草稿 */
+async function resumeEnvironmentEditor(resumePath) {
+  const environmentId = environmentEditorId(resumePath);
+  if (!environmentId) return resumePath; // /new 永遠是開一份新環境，沒有已完成的問題
+  const result = await settle(() => CourseEnvironmentsService.get(environmentId));
+  return result.ok && result.value?.status === "draft" ? resumePath : undefined;
+}
+
+async function resumeClassSetup(visitedPath) {
+  const classId = classSetupClassId(visitedPath);
+  if (!classId) return visitedPath;
+  const result = await settle(() => TeachingClassesService.get(classId));
+  return result.ok && result.value?.status === "planning" ? visitedPath : undefined;
 }
 
 /**
@@ -69,7 +110,9 @@ export default function useAssistantChat({ overlayMode, onClose, confirmLeave })
   /* 回答還在寫的時候暫時顯示的字與進度（{ text, tool }）。不放進 chat：那份每次變動都會寫
      sessionStorage，而且這些字還沒檢查過，不該被當成對話的一部分留下來。 */
   const [streaming, setStreaming] = useState(null);
-  const [surfaceList, setSurfaceList] = useState([]);
+  /* 對照表載不到時只剩頁面自己註冊的那一個，助手照樣能回答；載不到不卡住之後的嘗試 */
+  const surfacesQuery = useAssistantSurfacesQuery(userId);
+  const surfaceList = surfacesQuery.data ?? NO_SURFACES;
   const busyRef = useRef(false);
   const failedRef = useRef(false);
   const visitedRef = useRef(new Map());
@@ -108,15 +151,6 @@ export default function useAssistantChat({ overlayMode, onClose, confirmLeave })
   useEffect(() => {
     if (chat.owner === userId) saveAssistantChat(userId, chat);
   }, [chat, userId]);
-
-  /* 畫面清單只跟身分有關，載一次 */
-  useEffect(() => {
-    let cancelled = false;
-    AiAssistantService.surfaces()
-      .then((list) => { if (!cancelled) setSurfaceList(list ?? []); })
-      .catch(() => { /* 對照表載不到就只剩頁面自己註冊的那一個，助手照樣能回答 */ });
-    return () => { cancelled = true; };
-  }, []);
 
   function append(message, patch = {}) {
     setChat((previous) => ({ ...previous, ...patch, messages: [...previous.messages, message] }));
@@ -201,7 +235,9 @@ export default function useAssistantChat({ overlayMode, onClose, confirmLeave })
        表單沒開才帶過去，並留一張卡片，之後離開了還能再帶回來。 */
     const form = live.current.requestForm;
     if (form) form.applyPrefill(prefill);
-    else navigate("/my-requests", { state: { create: true, prefill } });
+    /* 規劃可能等了很久，使用者中途換到別的頁面編輯：換頁前先確認未存內容，
+       選擇留下就不換頁，下面的配置卡還能再帶過去 */
+    else await goTo("/my-requests", { create: true, prefill });
     const filledNote = t("AiFloatingChat.filledFormNote");
     const content = form
       ? (summary ? `${summary}\n\n${filledNote}` : filledNote)
@@ -259,12 +295,12 @@ export default function useAssistantChat({ overlayMode, onClose, confirmLeave })
   /* 使用者點的導覽（頁面按鈕、流程步驟、配置卡）要先確認未儲存的表單。
      覆蓋層模式先收起面板再問：面板的 backdrop 與 z-index 會蓋住確認框，也會吃掉 Esc/Enter。
      並排停靠模式的確認框會避開面板（--ai-panel-inset），可以開著問。 */
-  async function goTo(path, state) {
+  async function goTo(path, state, { replace = false } = {}) {
     if (!path) return false;
     const current = live.current;
     if (current.overlayMode) current.onClose();
     if (!(await current.confirmLeave())) return false;
-    navigate(path, state ? { state } : undefined);
+    navigate(path, state ? { state, ...(replace ? { replace: true } : {}) } : (replace ? { replace: true } : undefined));
     return true;
   }
 
@@ -274,9 +310,14 @@ export default function useAssistantChat({ overlayMode, onClose, confirmLeave })
     const here = live.current.location;
     const samePage = guidePathOf(target) === here.pathname;
     if (command && !samePage) requestGuideOnArrival(target, command);
-    if (target === fullPath(here) && !state) {
+    /* 同一個網址也可能只是換畫面狀態：/my-requests 的列表與申請表單共用網址，
+       靠 location.key 換畫面。帶著 state 或申請表單開著時省略導覽，頁面不會回到
+       列表，後面的聚光燈也找不到目標——這時照常導覽（replace，不多留一筆歷史） */
+    const sameUrl = target === fullPath(here);
+    const hasCurrentState = Boolean(here.state && Object.keys(here.state).length);
+    if (sameUrl && !state && !hasCurrentState && !live.current.requestForm) {
       if (command && live.current.overlayMode) live.current.onClose();
-    } else if (!(await goTo(target, state))) {
+    } else if (!(await goTo(target, state, { replace: sameUrl }))) {
       if (command) clearArrivalCommand(command);
       return false;
     }
@@ -291,20 +332,35 @@ export default function useAssistantChat({ overlayMode, onClose, confirmLeave })
   }
 
   /** 流程步驟：換到那一步所在的頁面，並把那一步對應的地方亮出來。 */
-  function openFlowStep(flow, step) {
+  async function openFlowStep(flow, step) {
     /* 這一步由助手就地完成：等於請它規劃配置 */
     if (step.action === "recommend") return send(t("AiFloatingChat.planRequestMessage"));
     const here = live.current.location;
     let target = step.path;
     let state = step.state ?? undefined;
     if (step.state?.environmentTab) {
-      /* 教學環境的步驟只換編輯頁的分頁，保留正在編輯的環境與返回班級的網址 */
-      target = environmentStepPath(fullPath(here), visitedRef.current.get(ENVIRONMENT_EDITOR), step.state.environmentTab);
+      /* 教學環境的步驟只換編輯頁的分頁，保留正在編輯的環境與返回班級的網址。
+         離開編輯頁之後要先確認記住的那個環境還是一份草稿，發布過的就開新的 */
+      let resume = visitedRef.current.get(ENVIRONMENT_EDITOR);
+      if (resume && !isEnvironmentEditorPath(fullPath(here))) {
+        resume = await resumeEnvironmentEditor(resume);
+        if (resume === undefined) visitedRef.current.delete(ENVIRONMENT_EDITOR);
+      }
+      target = environmentStepPath(fullPath(here), resume, step.state.environmentTab);
       state = undefined;
     } else if (!state) {
-      target = guidePathOf(step.path) === here.pathname
-        ? fullPath(here)
-        : visitedRef.current.get(step.path) ?? step.path;
+      if (guidePathOf(step.path) === here.pathname) {
+        target = fullPath(here);
+      } else if (step.path === "/class-setup" && visitedRef.current.get(step.path)) {
+        /* 班級送出建機後記住的精靈網址會被導去工作頁：先確認還在準備中才沿用 */
+        const visited = await resumeClassSetup(visitedRef.current.get(step.path));
+        if (visited === undefined) {
+          visitedRef.current.delete(step.path);
+          target = step.path;
+        } else target = visited;
+      } else {
+        target = visitedRef.current.get(step.path) ?? step.path;
+      }
     }
     const anchor = flowAnchor(flow.flow_id, step.index);
     const command = anchor ? { type: "spot", selector: anchor, title: step.title, text: step.detail } : null;

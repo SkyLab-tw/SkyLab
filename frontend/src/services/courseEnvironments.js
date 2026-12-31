@@ -1,4 +1,5 @@
 import { apiDelete, apiGet, apiGetBlob, apiPatch, apiPost, apiPostMultipart, apiPut } from "./api";
+import { BLOB_REQUEST_TIMEOUT_MS } from "./fetchWithTimeout";
 import { formatDate } from "../utils/formatDate";
 
 const EDITOR_FIELDS = ["name", "description", "usageScope", "nodes", "edges", "publications", "peerPolicy"];
@@ -151,7 +152,13 @@ export const CourseEnvironmentsService = {
   async uploadFile(environmentId, file) {
     const form = new FormData();
     form.append("file", file);
-    return normalizeCourseEnvironment(await apiPostMultipart(`/api/v1/course-environments/${environmentId}/files`, form));
+    /* 上傳時間全算在逾時內（回應標頭要等檔案傳完才到）：後端上限 50 MB，
+       慢的網路用一般 15 秒逾時一定被切斷，改用檔案上傳的放寬逾時。 */
+    return normalizeCourseEnvironment(await apiPostMultipart(
+      `/api/v1/course-environments/${environmentId}/files`,
+      form,
+      { timeoutMs: BLOB_REQUEST_TIMEOUT_MS },
+    ));
   },
   async removeFile(environmentId, fileId) {
     return normalizeCourseEnvironment(await apiDelete(`/api/v1/course-environments/${environmentId}/files/${fileId}`));

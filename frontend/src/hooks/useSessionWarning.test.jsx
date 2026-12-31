@@ -6,7 +6,6 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 vi.mock("../services/resources", () => ({
   ResourcesService: {
     list: vi.fn(),
-    sessionStatus: vi.fn(),
     mySessionStatuses: vi.fn(),
   },
 }));
@@ -58,7 +57,6 @@ beforeEach(() => {
   localStorage.clear();
   client = createTestQueryClient();
   ResourcesService.list.mockReset();
-  ResourcesService.sessionStatus.mockReset();
   ResourcesService.mySessionStatuses.mockReset();
   ResourcesService.mySessionStatuses.mockResolvedValue(warnings);
   host = document.createElement("div");
@@ -79,7 +77,6 @@ test("loads all owned machine statuses with one batch request", async () => {
 
   expect(ResourcesService.mySessionStatuses).toHaveBeenCalledTimes(1);
   expect(ResourcesService.list).not.toHaveBeenCalled();
-  expect(ResourcesService.sessionStatus).not.toHaveBeenCalled();
   expect(latest.active?.vmid).toBe(101);
 });
 
@@ -126,6 +123,24 @@ test("does not poll before a user is signed in", async () => {
 
   expect(ResourcesService.mySessionStatuses).not.toHaveBeenCalled();
   expect(latest.active).toBeNull();
+});
+
+test("refreshes the displayed minutes when a poll returns a smaller value for the active warning", async () => {
+  const first = [{ ...warnings[0], minutes_until_stop: 30 }];
+  const later = [{ ...warnings[0], minutes_until_stop: 5 }];
+  ResourcesService.mySessionStatuses.mockResolvedValueOnce(first);
+  let latest;
+  const onValue = (value) => { latest = value; };
+  await renderHarness("user-1", onValue);
+  await flush();
+  expect(latest.active?.vmid).toBe(101);
+  expect(latest.active?.minutes_until_stop).toBe(30);
+
+  ResourcesService.mySessionStatuses.mockResolvedValueOnce(later);
+  await act(async () => { await client.refetchQueries(); });
+  await flush();
+  expect(latest.active?.vmid).toBe(101);
+  expect(latest.active?.minutes_until_stop).toBe(5);
 });
 
 test("a failed poll keeps the current warning and the next poll retries", async () => {

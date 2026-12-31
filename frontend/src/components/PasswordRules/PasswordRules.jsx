@@ -38,7 +38,9 @@ export default function PasswordRules({
       {rules.map((rule) => {
         const shown = rule.describe ? rule.describe(value) : rule;
         if (!shown) return null;
-        const met = rule.test(value);
+        /* 還沒輸入時一律不算符合：有些規則對空字串會回 true（如不含帳號名稱），
+         * 清單一打開就有一條綠勾，像是已經填了什麼 */
+        const met = value.length > 0 && rule.test(value);
         const text = t(`PasswordRules.${shown.key}`, {
           min: PASSWORD_MIN_LENGTH,
           ...shown.params,

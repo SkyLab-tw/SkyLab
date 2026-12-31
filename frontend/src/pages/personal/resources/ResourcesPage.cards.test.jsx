@@ -66,7 +66,7 @@ async function renderPage() {
 }
 
 const rowNamed = (name) => [...host.querySelectorAll("tbody tr")]
-  .find((tr) => tr.querySelector("td:first-child strong")?.textContent === name);
+  .find((tr) => tr.querySelector('td:first-child :is(strong, [data-guide="resource-open-detail"])')?.textContent === name);
 
 /* 說明行的每一段（分隔點是樣式畫的，不在文字裡） */
 const metaChunks = (row) => [...row.querySelectorAll("td:first-child small > span")].map((chunk) => chunk.textContent);

@@ -142,9 +142,115 @@ describe("AiApiPage my usage", () => {
     expect(host.textContent).not.toContain("7777");
   });
 
-  test.each(["response", "completion"])(
-    "a %s record shows its raw call type instead of a missing locale key",
-    async (callType) => {
+  test("切回視窗時用量查詢用新的結束時間重抓，不再凍結在進分頁當下", async () => {
+    mocks.getMyUsage.mockResolvedValue(usage(1));
+    mocks.getMyUsageRecords.mockResolvedValue({ data: [], count: 0 });
+
+    await renderPage();
+    await flush();
+    const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
+    await act(async () => { usageTab.click(); });
+    await flush();
+    expect(mocks.getMyUsage).toHaveBeenCalledTimes(1);
+    const firstEnd = mocks.getMyUsage.mock.calls[0][0].end_date;
+
+    /* 讓時間往前走，再模擬切回視窗：結束時間要比第一次新 */
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await flush();
+
+    expect(mocks.getMyUsage).toHaveBeenCalledTimes(2);
+    expect(mocks.getMyUsage.mock.calls[1][0].end_date > firstEnd).toBe(true);
+  });
+
+  test.each([
+    ["queue_timeout", "AiApiPage.usageErrorQueueTimeout"],
+    ["queue_full", "AiApiPage.usageErrorServerBusy"],
+    ["request_timeout", "AiApiPage.usageErrorTimeout"],
+    ["upstream_http_429", "AiApiPage.usageErrorRateLimited"],
+    ["upstream_http_502", "AiApiPage.usageErrorUpstreamHttp"],
+    ["upstream_unavailable", "AiApiPage.usageErrorUpstreamUnavailable"],
+    ["client_disconnected", "AiApiPage.usageErrorClientDisconnected"],
+    ["incomplete_stream", "AiApiPage.usageErrorUpstreamStream"],
+  ])(
+    "展開 %s 紀錄時顯示對應說明並附上原代碼，不直接印代碼",
+    async (errorMessage, labelKey) => {
+      mocks.getMyUsage.mockResolvedValue(usage(1));
+      mocks.getMyUsageRecords.mockResolvedValue({
+        data: [{
+          id: "usage-err-1",
+          route: "model",
+          api_key_name: "課堂金鑰",
+          api_key_prefix: "ccai_demo",
+          model_name: "demo-model",
+          call_type: "chat_completion",
+          input_tokens: 3,
+          output_tokens: 0,
+          total_tokens: 3,
+          request_duration_ms: 100,
+          status: "error",
+          error_message: errorMessage,
+          created_at: "2026-09-25T09:09:00Z",
+        }],
+        count: 1,
+      });
+
+      await renderPage();
+      await flush();
+      const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
+      await act(async () => { usageTab.click(); });
+      await flush();
+      const summary = host.querySelector('[data-guide="ai-usage-records"] [aria-expanded="false"]');
+      await act(async () => { summary.click(); });
+
+      const alert = host.querySelector('[data-guide="ai-usage-records"] [role="alert"]');
+      expect(alert.textContent).toContain(labelKey);
+      expect(alert.textContent).toContain(`(${errorMessage})`);
+    },
+  );
+
+  test("展開未知錯誤紀錄時只顯示通用訊息，不原樣印出內部文字", async () => {
+    mocks.getMyUsage.mockResolvedValue(usage(1));
+    mocks.getMyUsageRecords.mockResolvedValue({
+      data: [{
+        id: "usage-err-2",
+        route: "model",
+        api_key_name: "課堂金鑰",
+        api_key_prefix: "ccai_demo",
+        model_name: "demo-model",
+        call_type: "chat_completion",
+        input_tokens: 3,
+        output_tokens: 0,
+        total_tokens: 3,
+        request_duration_ms: 100,
+        status: "error",
+        error_message: "some internal exception text",
+        created_at: "2026-09-25T09:09:00Z",
+      }],
+      count: 1,
+    });
+
+    await renderPage();
+    await flush();
+    const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
+    await act(async () => { usageTab.click(); });
+    await flush();
+    const summary = host.querySelector('[data-guide="ai-usage-records"] [aria-expanded="false"]');
+    await act(async () => { summary.click(); });
+
+    const alert = host.querySelector('[data-guide="ai-usage-records"] [role="alert"]');
+    expect(alert.textContent).toContain("AiApiPage.usageErrorGeneric");
+    expect(alert.textContent).not.toContain("some internal exception text");
+  });
+
+  test.each([
+    ["response", "AiApiPage.callTypeResponse"],
+    ["completion", "AiApiPage.callTypeCompletion"],
+    ["embedding", "AiApiPage.callTypeEmbedding"],
+    ["decision", "AiApiPage.callTypeDecision"],
+  ])(
+    "a %s record shows its locale label instead of the raw call type",
+    async (callType, labelKey) => {
       mocks.getMyUsage.mockResolvedValue(usage(1));
       mocks.getMyUsageRecords.mockResolvedValue({
         data: [{
@@ -175,8 +281,8 @@ describe("AiApiPage my usage", () => {
 
       const details = host.querySelector('[data-guide="ai-usage-records"]').textContent;
       expect(details).toContain("usage-r1");
-      expect(details).toContain(callType);
-      expect(details).not.toMatch(/AiApiPage\.callType/);
+      expect(details).toContain(labelKey);
+      expect(details).not.toContain(callType);
     },
   );
 
@@ -324,6 +430,58 @@ describe("AiApiPage my usage", () => {
       expect(panel().textContent).toContain("AiApiPage.usageRecordsEmpty");
       expect(panel().querySelector('[data-group="AiApiPage.recordFilterLabel"]')).toBeNull();
     });
+
+    test("從失敗空清單切到成功時，新回應到達前不先說沒有成功呼叫，篩選保留", async () => {
+      const pendingSuccess = deferred();
+      mocks.getMyUsage.mockResolvedValue(usage(1));
+      mocks.getMyUsageRecords.mockImplementation(async (params) => {
+        if (params.status === "failed") return { data: [], count: 0 };
+        if (params.status === "success") return pendingSuccess.promise;
+        return { data: [record("ok-1", "success")], count: 1 };
+      });
+      await openUsageTab();
+
+      await act(async () => { filterButton("failed").click(); });
+      await flush();
+      expect(panel().textContent).toContain("AiApiPage.usageRecordsNoFailed");
+
+      await act(async () => { filterButton("success").click(); });
+      await flush();
+      /* 失敗的空清單只是佔位資料：還不能依新篩選下結論，也不能把篩選卸掉 */
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsNoSuccess");
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsEmpty");
+      expect(filterButton("success")).not.toBeNull();
+      expect(panel().querySelector('[role="status"]')).not.toBeNull();
+
+      await act(async () => { pendingSuccess.resolve({ data: [record("ok-1", "success")], count: 1 }); });
+      await flush();
+      expect(panel().textContent).toContain("AiApiPage.recordStatusSuccess");
+    });
+
+    test("從失敗空清單切回全部時，新回應到達前不先說這段期間沒有呼叫，篩選保留", async () => {
+      const pendingAll = deferred();
+      mocks.getMyUsage.mockResolvedValue(usage(1));
+      mocks.getMyUsageRecords
+        .mockImplementationOnce(async () => ({ data: [record("ok-1", "success")], count: 1 }))
+        .mockImplementationOnce(async () => ({ data: [], count: 0 }))
+        .mockImplementation(() => pendingAll.promise);
+      await openUsageTab();
+
+      await act(async () => { filterButton("failed").click(); });
+      await flush();
+      expect(panel().textContent).toContain("AiApiPage.usageRecordsNoFailed");
+
+      await act(async () => { filterButton("all").click(); });
+      await flush();
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsEmpty");
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsNoFailed");
+      expect(filterButton("all")).not.toBeNull();
+      expect(panel().querySelector('[role="status"]')).not.toBeNull();
+
+      await act(async () => { pendingAll.resolve({ data: [record("ok-1", "success")], count: 1 }); });
+      await flush();
+      expect(panel().textContent).toContain("AiApiPage.recordStatusSuccess");
+    });
   });
 
   test("按模型統計：模型名稱帶 title（截斷時看得到全名），輸入、輸出前面有窄版才顯示的字樣", async () => {
@@ -439,5 +597,23 @@ describe("AiApiPage keys and requests", () => {
     expect(mocks.toast.success).toHaveBeenCalledTimes(1);
     expect(mocks.listMyCredentials).toHaveBeenCalledTimes(2);
     expect(host.textContent).toContain("核准後的金鑰");
+  });
+
+  test("金鑰在頁面開著時到期，不用重抓清單就改顯示已過期並移出使用中", async () => {
+    const soon = { ...credential("soon", "即將到期"), expires_at: new Date(Date.now() + 60).toISOString() };
+    mocks.listMyCredentials.mockResolvedValue({ data: [soon] });
+    await renderPage();
+    await flush();
+
+    expect(host.querySelector("table").textContent).toContain("AiApiPage.credStatusActive");
+    expect(host.textContent).not.toContain("AiApiPage.keysNoActiveTitle");
+
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 130)); });
+    await flush();
+
+    /* 到期後只剩失效金鑰：使用中清單變空，不再重抓清單也應正確 */
+    expect(mocks.listMyCredentials).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("AiApiPage.keysNoActiveTitle");
+    expect(host.textContent).toContain("AiApiPage.showInactive");
   });
 });

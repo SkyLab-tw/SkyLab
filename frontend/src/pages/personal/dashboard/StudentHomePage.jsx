@@ -9,7 +9,6 @@ import { resourceKeys, useMyResourcesQuery, useResourceCacheUpdater } from "../.
 import { useCourseScheduleQuery } from "../../../queries/courses";
 import { useQuickPracticeTemplatesQuery } from "../../../queries/quickPractice";
 import { useQueryView } from "../../../hooks/useQueryLoadState";
-import { formatTime } from "../../../utils/formatDate";
 import styles from "./StudentHomePage.module.scss";
 import HomeOverview from "./HomeOverview";
 import { ensureMachineRunning } from "../../../services/machineLaunch";
@@ -19,24 +18,6 @@ import i18n from "../../../i18n";
 // 終端機（xterm）與 VNC（noVNC）對話框都很大，學生首頁載入時多半用不到
 const TerminalDialog = lazy(() => import("../resources/TerminalDialog"));
 const VncDialog = lazy(() => import("../resources/VncDialog"));
-
-/* 課表 API 的扁平欄位收進 schedule 物件；尚未開課（available）的課程在時間前加上「下次上課」日期。 */
-function normalizeSchedule(row, t) {
-  const sessionDate = row.session_date ? new Date(`${row.session_date}T00:00:00`) : null;
-  const sessionLabel = sessionDate && !Number.isNaN(sessionDate.getTime())
-    ? new Intl.DateTimeFormat(i18n.language, { month: "numeric", day: "numeric", weekday: "short" }).format(sessionDate)
-    : "";
-  return {
-    ...row,
-    schedule: {
-      state: row.state,
-      label: row.label,
-      time: `${row.state === "available" && sessionLabel ? t("StudentHomePage.nextSession", { session: sessionLabel }) : ""}${formatTime(row.start_at, "")}–${formatTime(row.end_at, "")}`,
-      teacher: row.teacher,
-      place: row.location,
-    },
-  };
-}
 
 const EMPTY = [];
 
@@ -58,10 +39,7 @@ export default function StudentHomePage() {
   const resourceCache = useResourceCacheUpdater();
 
   const resources = Array.isArray(resourcesQuery.data?.resources) ? resourcesQuery.data.resources : EMPTY;
-  /* 課表在 render 時才格式化：語系切換不必重抓資料，畫面也會換成新語系 */
-  const courses = Array.isArray(scheduleQuery.data)
-    ? scheduleQuery.data.map((row) => normalizeSchedule(row, t))
-    : EMPTY;
+  const courses = Array.isArray(scheduleQuery.data) ? scheduleQuery.data : EMPTY;
   const quickTemplates = Array.isArray(templatesQuery.data) ? templatesQuery.data : EMPTY;
   /* 首次載入還沒有資料才算載入中／載入失敗；背景刷新失敗沿用上一份。
      首載失敗後背景輪詢重試期間維持失敗畫面，不閃回載入中（見 useQueryView） */
@@ -121,7 +99,7 @@ export default function StudentHomePage() {
   /* 首頁機器卡的關機鈕：先確認，送出正常關機後先把卡片標成已關機（同我的資源頁的樂觀更新） */
   const shutdownPracticeMachine = async (machine) => {
     const ok = await confirm({
-      title: t("HomeOverview.confirmShutdownTitle", { name: machine.name }),
+      title: t("HomeOverview.confirmShutdownTitle", { name: machine.course_environment_name || machine.name }),
       message: t("HomeOverview.confirmShutdownMessage"),
       confirmText: t("HomeOverview.shutdown"),
     });

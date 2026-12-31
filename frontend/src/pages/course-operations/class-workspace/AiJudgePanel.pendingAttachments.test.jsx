@@ -1,0 +1,110 @@
+// @vitest-environment happy-dom
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { notifyManager } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+vi.mock("../../../services/api", () => ({
+  apiDelete: vi.fn(),
+  apiGet: vi.fn(),
+  apiGetBlob: vi.fn(),
+  apiPatch: vi.fn(),
+  apiPost: vi.fn(),
+  apiPostMultipart: vi.fn(),
+  apiPut: vi.fn(),
+  downloadBlob: vi.fn(),
+}));
+
+import { RubricsTab } from "./AiJudgePanel";
+import { AiJudgeService } from "../../../services/aiJudge";
+import { ConfirmProvider } from "../../../components/ConfirmDialog/ConfirmProvider";
+import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+
+const originalScrollIntoView = Element.prototype.scrollIntoView;
+let queryClient;
+
+beforeEach(() => {
+  notifyManager.setScheduler((callback) => callback());
+  queryClient = createTestQueryClient();
+  window.localStorage.clear();
+  vi.spyOn(AiJudgeService, "listFiles").mockResolvedValue([{
+    id: "file-1", analysis_revision: 3, source_type: "created",
+    template_key: "linux", display_name: "附件還原", environment_keys: ["linux"],
+    analysis_json: { items: [], total_items: 0 },
+  }]);
+  vi.spyOn(AiJudgeService, "listSessionMessages").mockResolvedValue([]);
+});
+
+afterEach(() => {
+  Element.prototype.scrollIntoView = originalScrollIntoView;
+  notifyManager.setScheduler((callback) => setTimeout(callback, 0));
+  queryClient.clear();
+  vi.restoreAllMocks();
+});
+
+async function mountRubricsTab(sessionId) {
+  Element.prototype.scrollIntoView = vi.fn();
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  act(() => {
+    root.render(withQueryClient(
+      <ConfirmProvider>
+        <RubricsTab
+          classId="class-1"
+          judgeSession={{ id: sessionId, selected_file_id: "file-1" }}
+        />
+      </ConfirmProvider>,
+      queryClient,
+    ));
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  const cleanup = () => {
+    act(() => root.unmount());
+    container.remove();
+  };
+  return { container, cleanup };
+}
+
+describe("RubricsTab 從伺服器還原未送出的附件", () => {
+  test("進頁時向伺服器讀取未送出附件並顯示，可移除釋放名額", async () => {
+    const listPending = vi.spyOn(AiJudgeService, "listPendingAttachments")
+      .mockResolvedValue([
+        { id: "att-server", original_filename: "server-notes.md", status: "ready" },
+      ]);
+    const remove = vi.spyOn(AiJudgeService, "deleteSessionAttachment").mockResolvedValue({});
+
+    const { container, cleanup } = await mountRubricsTab("session-server");
+
+    expect(listPending).toHaveBeenCalledWith("class-1", "session-server");
+    expect(container.textContent).toContain("server-notes.md");
+    const removeButton = container.querySelector(
+      'button[aria-label="移除附件 server-notes.md"]',
+    );
+    expect(removeButton).toBeTruthy();
+    await act(async () => removeButton.click());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    expect(remove).toHaveBeenCalledWith("class-1", "session-server", "att-server");
+    expect(container.textContent).not.toContain("server-notes.md");
+    cleanup();
+  });
+
+  test("伺服器沒有未送出附件時，清掉瀏覽器裡已送出或已刪除的舊紀錄", async () => {
+    window.localStorage.setItem(
+      "aiJudge.pendingAttachments.class-1.session-empty",
+      JSON.stringify([{ id: "att-stale", original_filename: "stale.md", status: "ready" }]),
+    );
+    vi.spyOn(AiJudgeService, "listPendingAttachments").mockResolvedValue([]);
+
+    const { container, cleanup } = await mountRubricsTab("session-empty");
+
+    expect(container.textContent).not.toContain("stale.md");
+    expect(
+      window.localStorage.getItem("aiJudge.pendingAttachments.class-1.session-empty"),
+    ).toBeNull();
+    cleanup();
+  });
+});

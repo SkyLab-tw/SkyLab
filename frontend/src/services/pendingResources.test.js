@@ -10,10 +10,8 @@ vi.mock("./vmRequests", () => ({
   VmRequestsService: { list: vi.fn(), cancel: vi.fn() },
 }));
 
-import { VmRequestsService } from "./vmRequests";
 import {
   CONSUMED_REQUEST_MARKERS,
-  fetchPendingResources,
   isConsumedRequest,
   isCreatingRequest,
   pendingSignature,
@@ -72,29 +70,6 @@ describe("isConsumedRequest", () => {
     expect(isConsumedRequest({ provisioning_error: "clone failed: timeout" })).toBe(false);
     expect(isConsumedRequest({})).toBe(false);
     expect(isConsumedRequest(null)).toBe(false);
-  });
-});
-
-describe("fetchPendingResources", () => {
-  test("只回傳建立中的申請，濾掉已消耗與已開通的單", async () => {
-    VmRequestsService.list.mockResolvedValueOnce({
-      data: [
-        { id: "a", status: "pending", vmid: null },
-        { id: "b", status: "approved", vmid: null },
-        { id: "c", status: "approved", vmid: 481 },
-        { id: "d", status: "approved", vmid: null, review_comment: DELETED },
-        { id: "e", status: "cancelled", vmid: null },
-      ],
-    });
-
-    const items = await fetchPendingResources();
-
-    expect(items.map((r) => r.id)).toEqual(["a", "b"]);
-  });
-
-  test("後端回空資料時回傳空陣列", async () => {
-    VmRequestsService.list.mockResolvedValueOnce(undefined);
-    expect(await fetchPendingResources()).toEqual([]);
   });
 });
 

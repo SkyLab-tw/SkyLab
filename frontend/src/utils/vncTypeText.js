@@ -71,9 +71,22 @@ export function textToKeystrokes(text) {
 
 const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
+const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function"
+  ? performance.now()
+  : Date.now());
+
+/* 隱藏分頁的計時器會被瀏覽器限速（至少約一秒才醒一次），醒來時要依實際經過時間
+   補送已經到期的字，否則長文字會退化成每秒一個字；但一次補太多會灌爆機器，
+   所以不等待連續送出的字數設上限，送滿上限就再等一拍再繼續補送。 */
+const MAX_CATCH_UP_BURST = 16;
+
 /**
  * 依序送出按鍵。每個字之間稍停一下，機器（尤其開機畫面、慢的 VM）才不會掉字；
  * signal 取消或連線斷掉就停。回傳實際送出的字數。
+ *
+ * 節奏以開始時刻加每字間隔算出的截止時間為準，而不是每個字都等固定時間：
+ * 分頁隱藏時計時器被瀏覽器限速、醒來晚了，就把已經到期的字一次補送
+ * （每輪上限 MAX_CATCH_UP_BURST 個），不然長文字會退化成每秒一個字。
  *
  * 機器開著 Caps Lock 時，字母的 Shift 反過來按，打出來的大小寫才會跟原文一樣。
  * 狀態來自 QEMU 的 LED 事件（noVNC 存在 _remoteCapsLock）；不知道（null）就照原樣送。
@@ -81,16 +94,27 @@ const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
  */
 export async function typeKeystrokes(rfb, strokes, { signal, delayMs = 6, onProgress } = {}) {
   let sent = 0;
+  let nextDueAt = nowMs();
+  let burst = 0;
+  const stopped = () => signal?.aborted || !rfb || rfb._rfbConnectionState !== "connected";
   for (const { keysym, code, shift, letter } of strokes) {
-    if (signal?.aborted || !rfb || rfb._rfbConnectionState !== "connected") break;
+    if (stopped()) break;
+    if (delayMs > 0) {
+      while (!stopped() && (nowMs() < nextDueAt || burst >= MAX_CATCH_UP_BURST)) {
+        await wait(burst >= MAX_CATCH_UP_BURST && nowMs() >= nextDueAt ? delayMs : nextDueAt - nowMs());
+        burst = 0;
+      }
+    }
+    if (stopped()) break;
     const withShift = letter && rfb._remoteCapsLock === true ? !shift : shift;
     if (withShift) rfb.sendKey(SHIFT.keysym, SHIFT.code, true);
     rfb.sendKey(keysym, code, true);
     rfb.sendKey(keysym, code, false);
     if (withShift) rfb.sendKey(SHIFT.keysym, SHIFT.code, false);
     sent += 1;
+    burst += 1;
     onProgress?.(sent, strokes.length);
-    if (delayMs > 0) await wait(delayMs);
+    nextDueAt += delayMs;
   }
   return sent;
 }

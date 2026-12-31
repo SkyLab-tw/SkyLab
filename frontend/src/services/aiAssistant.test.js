@@ -8,6 +8,8 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 vi.mock("./api", () => ({ apiGet: vi.fn(), apiPostEventStream: vi.fn() }));
 
 import { apiGet, apiPostEventStream } from "./api";
+import i18n from "../i18n";
+import { queryClient } from "../queries/queryClient";
 import {
   AI_ASSISTANT_TIMEOUT_MS,
   AiAssistantService,
@@ -156,6 +158,21 @@ describe("AiAssistantService.chat", () => {
     expect(screen.state["request.gpu"]).toEqual({});
   });
 
+  test("欄位狀態與步驟標題截斷在表情符號邊界時不留下半個字", async () => {
+    answered();
+    await AiAssistantService.chat({
+      messages: [{ role: "user", content: "為什麼不能送？" }],
+      screen: {
+        path: "/my-requests",
+        state: { "request.reason": { value: `${"問".repeat(499)}🙂好` } },
+        guideSteps: [{ id: "step", title: `${"標".repeat(119)}🙂好` }],
+      },
+    });
+    const { screen } = sent()[1];
+    expect(screen.state["request.reason"].value).toBe("問".repeat(499));
+    expect(screen.guide_steps[0].title).toBe("標".repeat(119));
+  });
+
   test("路徑與指得到的步驟都有上限", async () => {
     answered();
     await AiAssistantService.chat({
@@ -272,6 +289,45 @@ describe("surfaces 快取", () => {
     apiGet.mockResolvedValueOnce([{ id: "dashboard" }]);
     await expect(AiAssistantService.surfaces()).rejects.toThrow("offline");
     expect(await AiAssistantService.surfaces()).toEqual([{ id: "dashboard" }]);
+  });
+
+  test("不同語言分開快取：標題依請求語言翻譯，同一語言仍只載一次", async () => {
+    apiGet.mockResolvedValueOnce([{ id: "request-form", title: "申請虛擬機 / 容器" }]);
+    apiGet.mockResolvedValueOnce([{ id: "request-form", title: "Request VM / Container" }]);
+
+    expect(await AiAssistantService.surfaces("zh-TW")).toEqual([{ id: "request-form", title: "申請虛擬機 / 容器" }]);
+    expect(await AiAssistantService.surfaces("en")).toEqual([{ id: "request-form", title: "Request VM / Container" }]);
+    expect(await AiAssistantService.surfaces("zh-TW")).toEqual([{ id: "request-form", title: "申請虛擬機 / 容器" }]);
+    expect(apiGet).toHaveBeenCalledTimes(2);
+  });
+
+  test("會話中切換語言會重新向後端要，不沿用切換前的標題", async () => {
+    apiGet.mockResolvedValueOnce([{ id: "request-form", title: "申請虛擬機 / 容器" }]);
+    expect(await AiAssistantService.surfaces()).toEqual([{ id: "request-form", title: "申請虛擬機 / 容器" }]);
+
+    apiGet.mockResolvedValueOnce([{ id: "request-form", title: "Request VM / Container" }]);
+    await i18n.changeLanguage("en");
+    try {
+      expect(await AiAssistantService.surfaces()).toEqual([{ id: "request-form", title: "Request VM / Container" }]);
+      expect(apiGet).toHaveBeenCalledTimes(2);
+    } finally {
+      await i18n.changeLanguage("zh-TW");
+    }
+  });
+
+  test("切換語言會作廢 TanStack Query 的畫面清單快取", async () => {
+    /* 查詢的 staleTime 有 10 分鐘：只清 service 自己的快取不夠，沒作廢的話
+       面板會繼續顯示切換前語言的標題 */
+    const key = ["aiAssistant", "surfaces", "u1"];
+    queryClient.setQueryData(key, [{ id: "request-form", title: "申請虛擬機 / 容器" }]);
+    expect(queryClient.getQueryState(key).isInvalidated).toBe(false);
+    try {
+      await i18n.changeLanguage("en");
+      expect(queryClient.getQueryState(key).isInvalidated).toBe(true);
+    } finally {
+      await i18n.changeLanguage("zh-TW");
+      queryClient.removeQueries({ queryKey: key });
+    }
   });
 });
 
