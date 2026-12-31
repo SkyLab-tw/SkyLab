@@ -101,6 +101,70 @@ def test_upsert_refuses_to_claim_orphan_when_name_taken(
         repo.upsert_nodes(session, [{"name": "pve1", "host": "h"}], connection_id=a.id)
 
 
+def test_upsert_conflict_leaves_no_pending_nodes_behind(
+    session: Session,
+) -> None:
+    """衝突節點排在新節點後面時，失敗的同步不得留下前半段的變更。
+
+    呼叫端捕到 ValueError 後寫稽核（預設 commit）；這裡模擬那次 commit，
+    若 nodeX 已被 session.add，舊寫法會把它寫進資料庫。
+    """
+    first = _conn(session, "A")
+    second = _conn(session, "B")
+    repo.upsert_nodes(
+        session, [{"name": "pve1", "host": "10.0.0.1"}], connection_id=first.id
+    )
+
+    with pytest.raises(ValueError, match="已被其他連線使用"):
+        repo.upsert_nodes(
+            session,
+            [
+                {"name": "nodeX", "host": "10.0.0.9"},
+                {"name": "pve1", "host": "10.0.0.1"},
+            ],
+            connection_id=second.id,
+        )
+
+    session.commit()  # 模擬稽核寫入的 commit
+    assert repo.get_node_by_name(session, "nodeX") is None
+    assert repo.get_node_by_name(session, "pve1").connection_id == first.id
+
+    # 失敗後同一 session 仍可用，之後正常的同步可以成功
+    saved = repo.upsert_nodes(
+        session, [{"name": "nodeX", "host": "10.0.0.9"}], connection_id=second.id
+    )
+    assert [n.name for n in saved] == ["nodeX"]
+
+
+def test_upsert_nodes_records_offline_status(session: Session) -> None:
+    conn = _conn(session, "A")
+    repo.upsert_nodes(
+        session,
+        [
+            {"name": "pve1", "host": "10.0.0.1", "online": True},
+            {"name": "pve2", "host": "10.0.0.2"},
+        ],
+        connection_id=conn.id,
+    )
+    assert repo.get_node_by_name(session, "pve1").is_online is True
+    # 沒有 online 欄位時才預設在線
+    assert repo.get_node_by_name(session, "pve2").is_online is True
+
+    repo.upsert_nodes(
+        session,
+        [
+            {"name": "pve1", "host": "10.0.0.1", "online": False},
+            {"name": "pve2", "host": "10.0.0.2", "online": False},
+            {"name": "pve3", "host": "10.0.0.3", "online": 0},
+        ],
+        connection_id=conn.id,
+    )
+    assert repo.get_node_by_name(session, "pve1").is_online is False
+    assert repo.get_node_by_name(session, "pve2").is_online is False
+    # 新建的離線節點也要寫實際值
+    assert repo.get_node_by_name(session, "pve3").is_online is False
+
+
 def test_update_node_and_status(session: Session) -> None:
     node = ProxmoxNode(name="pve1", host="h")
     session.add(node)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -54,6 +55,42 @@ def test_settings_for_empty_node_use_default_connection(
 
     assert proxmox_settings.get_proxmox_settings_for_node(None).connection_id == 1
     assert proxmox_settings.get_proxmox_settings_for_node("").connection_id == 1
+
+
+def test_list_enabled_connection_ids_returns_empty_when_no_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxmox_settings.invalidate_proxmox_settings_cache()
+    monkeypatch.setattr(
+        connection_repo, "get_all_connections", lambda _s, **_kwargs: []
+    )
+
+    assert proxmox_settings.list_enabled_connection_ids() == []
+
+
+def test_list_enabled_connection_ids_raises_when_db_fails(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    proxmox_settings.invalidate_proxmox_settings_cache()
+
+    def _boom(_session: Any, **_kwargs: Any) -> list:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(connection_repo, "get_all_connections", _boom)
+
+    with caplog.at_level(
+        logging.ERROR, logger="app.infrastructure.proxmox.settings"
+    ):
+        with pytest.raises(RuntimeError, match="Unable to list Proxmox connections") as excinfo:
+            proxmox_settings.list_enabled_connection_ids()
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+    assert "db down" in str(excinfo.value.__cause__)
+
+    assert any(
+        record.levelno == logging.ERROR
+        and "Unable to list Proxmox connections" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_settings_for_node_route_to_owning_connection(

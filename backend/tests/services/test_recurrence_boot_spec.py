@@ -8,6 +8,7 @@ the session closes). ``_boot_one`` therefore consumes only plain values.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -20,9 +21,15 @@ from app.services.scheduling import recurrence_scheduler as rs
 class _FakeProxmox:
     def __init__(self) -> None:
         self.control_calls: list[tuple[str, int, str, str]] = []
+        self.ceiling_calls: list[float] = []
         # 機器在 PVE 上實際所在的節點（find_resource 回報的）
         self.location = "pve1"
         self.find_error: Exception | None = None
+
+    @contextmanager
+    def task_wait_ceiling(self, seconds: float):
+        self.ceiling_calls.append(seconds)
+        yield
 
     def find_resource(self, vmid: int) -> dict[str, Any]:
         if self.find_error is not None:
@@ -84,6 +91,13 @@ def test_boot_one_starts_vm_and_sets_grace_stop(fake_env: dict[str, Any]) -> Non
     assert fake_env["auto_stops"] == [
         {"vmid": 150, "at": window_end + grace, "reason": "window_grace"}
     ]
+
+
+def test_boot_one_bounds_the_power_wait(fake_env: dict[str, Any]) -> None:
+    """排程開機只等上限秒數就放手，一台慢機器不擋住整輪排程。"""
+    rs._boot_one(spec=_spec(), grace=timedelta(minutes=30))
+
+    assert fake_env["proxmox"].ceiling_calls == [rs.SCHEDULED_POWER_WAIT_SECONDS]
 
 
 def test_boot_one_lxc_syncs_platform_key(

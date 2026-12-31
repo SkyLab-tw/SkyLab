@@ -18,7 +18,8 @@ import pytest
 
 import app.infrastructure.redis as redis_module
 from app.core import security
-from app.exceptions import BadRequestError
+from app.exceptions import AppError, BadRequestError
+from app.infrastructure.redis import token_blacklist
 from app.schemas import Token
 from app.services.user import auth_service
 
@@ -64,6 +65,31 @@ def _patch_redis(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         redis_module, "mark_refresh_token_used", fake_mark_refresh_token_used
     )
+
+
+async def test_refresh_returns_503_not_401_when_revocation_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redis 暫時不可用時 refresh 不可回 401：前端會把 401 判成憑證失效並
+    清掉 token 強制登出。改用真的 token_blacklist（不替身），只讓
+    get_redis 回 None 且環境視為非 local。"""
+    async def fake_get_redis() -> None:
+        return None
+
+    monkeypatch.setattr(redis_module, "get_redis", fake_get_redis)
+    monkeypatch.setattr(
+        token_blacklist, "redis_failures_are_fatal", lambda: True
+    )
+    refresh_token = security.create_refresh_token(
+        _USER_ID, expires_delta=timedelta(days=1), token_version=0
+    )
+
+    with pytest.raises(AppError) as excinfo:
+        await auth_service.refresh_access_token(
+            session=_RecordingSession(_stub_user(), {}),  # type: ignore[arg-type]
+            refresh_token=refresh_token,
+        )
+    assert excinfo.value.status_code == 503
 
 
 async def test_refresh_access_token_reads_user_off_event_loop(
@@ -186,3 +212,69 @@ async def test_logout_revokes_access_and_refresh_jti(
     revoked.clear()
     await auth_service.logout("not-a-jwt", None)
     assert revoked == []
+
+
+async def test_logout_raises_503_when_revocation_write_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """未過期的 token 撤銷寫不進去時，非 local 不能回成功：Redis 恢復後
+    token 還能繼續用，呼叫端必須知道這次登出沒有生效。"""
+
+    async def fake_get_redis() -> None:
+        return None
+
+    async def fake_revoke_jti(redis: Any, jti: str, exp: int) -> bool:
+        return False
+
+    monkeypatch.setattr(redis_module, "get_redis", fake_get_redis)
+    monkeypatch.setattr(redis_module, "revoke_jti", fake_revoke_jti)
+    monkeypatch.setattr(redis_module, "redis_failures_are_fatal", lambda: True)
+
+    access = security.create_access_token(
+        _USER_ID, expires_delta=timedelta(minutes=30)
+    )
+    with pytest.raises(AppError) as excinfo:
+        await auth_service.logout(access, None)
+    assert excinfo.value.status_code == 503
+
+
+async def test_logout_tolerates_failed_revocation_in_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """local 環境沒有 Redis 也要能登出（fail-open）。"""
+
+    async def fake_get_redis() -> None:
+        return None
+
+    async def fake_revoke_jti(redis: Any, jti: str, exp: int) -> bool:
+        return False
+
+    monkeypatch.setattr(redis_module, "get_redis", fake_get_redis)
+    monkeypatch.setattr(redis_module, "revoke_jti", fake_revoke_jti)
+    monkeypatch.setattr(redis_module, "redis_failures_are_fatal", lambda: False)
+
+    access = security.create_access_token(
+        _USER_ID, expires_delta=timedelta(minutes=30)
+    )
+    await auth_service.logout(access, None)  # 不應拋錯
+
+
+async def test_logout_ignores_expired_token_revocation_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """已過期的 token 不必撤銷：revoke_jti 回 False 是正常結果，不應回 503。"""
+
+    async def fake_get_redis() -> None:
+        return None
+
+    async def fake_revoke_jti(redis: Any, jti: str, exp: int) -> bool:
+        return False
+
+    monkeypatch.setattr(redis_module, "get_redis", fake_get_redis)
+    monkeypatch.setattr(redis_module, "revoke_jti", fake_revoke_jti)
+    monkeypatch.setattr(redis_module, "redis_failures_are_fatal", lambda: True)
+
+    access = security.create_access_token(
+        _USER_ID, expires_delta=timedelta(minutes=-5)
+    )
+    await auth_service.logout(access, None)  # 不應拋錯

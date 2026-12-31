@@ -11,7 +11,7 @@ from sqlmodel import Session, select
 
 from app.core.i18n import t
 from app.domain.placement.schemas import ResourceType
-from app.exceptions import BadRequestError
+from app.exceptions import BadRequestError, ProxmoxError
 from app.infrastructure.proxmox import (
     get_connection_id_for_node,
     get_nodes_for_connection,
@@ -150,6 +150,30 @@ def preview(
     }
 
 
+def _lock_class_row(session: Session, class_id: uuid.UUID) -> None:
+    """鎖住班級那一列，到呼叫端 commit／rollback 為止。
+
+    整班保留與放掉 IP 預留之前都先拿這把鎖。建機失敗的機器可能晚很久才釋放 IP，那時
+    ``ip_management_service.release_ip`` 也鎖同一列，看班級還握不握著預留來決定要不要
+    還原（``_owner_gave_up_reservation``）；兩邊鎖同一列才分得出先後，不會一邊剛把
+    綁著機器的預留算進這次保留、另一邊卻把它當成沒人要的放掉，或一邊剛刪完預留、
+    另一邊又還原一筆回來。
+
+    和 ``class_late_join_service._lock_active_class`` 同一種鎖（``FOR NO KEY
+    UPDATE``），同樣要在容量分配鎖之後拿。SQLite 沒有列鎖，只是多讀一次。
+
+    只鎖、不重讀班級的狀態：等鎖的期間狀態可能變了，要依狀態決定的呼叫端自己在
+    拿到鎖之後重讀（``class_provision_service.provision_class``）。``reserve`` 拿到
+    之後還要向 PVE 查容量，這把鎖會握到那之後呼叫端 commit 為止，同一班的封存、
+    狀態重算與 IP 釋放這段期間都在等。
+    """
+    session.exec(
+        select(TeachingClass.id)
+        .where(TeachingClass.id == class_id)
+        .with_for_update(key_share=True)
+    ).first()
+
+
 def reserve(
     session: Session,
     *,
@@ -161,6 +185,7 @@ def reserve(
     # 兩個班同時送出（或同時有人開快速練習）時，都會讀到同一份剩餘容量；
     # 鎖到呼叫端 commit，讓預檢與寫入預留之間不會被別人插隊
     pending_capacity.lock_allocation(session)
+    _lock_class_row(session, class_id)
     existing = session.exec(
         select(ClassCapacityReservation).where(
             ClassCapacityReservation.class_id == class_id
@@ -330,6 +355,7 @@ def release(
     delete_snapshot: bool = True,
 ) -> int:
     """Release unused class IPs and its capacity snapshot."""
+    _lock_class_row(session, class_id)
     released_ips = ip_management_service.release_class_reservations(
         session, class_id
     )
@@ -462,6 +488,16 @@ def class_eligibility(
                 t("class_capacity.node_resolution_failed", name=machine_node.name)
             ]
 
+    # 有機器在任何節點都建不起來的話（例如自訂 LXC 的 vztmpl 在所有節點
+    # 都找不到），交集必為空 —— 那是映像檔不見了，不是跨叢集問題，必須
+    # 指名那台機器，否則老師會去查叢集配置而不是映像檔。
+    empty = [machine for machine in nodes if not eligibility[machine.id]]
+    if empty:
+        return {}, set(), [
+            t("class_capacity.no_available_nodes", name=machine.name)
+            for machine in empty
+        ]
+
     options: dict[uuid.UUID, set[int | None]] = {
         node_id: {get_connection_id_for_node(name) for name in names}
         for node_id, names in eligibility.items()
@@ -469,8 +505,7 @@ def class_eligibility(
     shared: set[int | None] = set.intersection(*options.values())
     if not shared:
         detail = "；".join(
-            f"{machine_node.name}: "
-            f"{', '.join(sorted(eligibility[machine_node.id])) or '無可用節點'}"
+            f"{machine_node.name}: {', '.join(sorted(eligibility[machine_node.id]))}"
             for machine_node in nodes
         )
         return {}, set(), [t("class_capacity.cross_cluster", detail=detail)]
@@ -478,10 +513,18 @@ def class_eligibility(
 
 
 def _preferred_node() -> str | None:
-    """沿用各連線 default_node 的既有偏好；取不到時回 None。"""
+    """沿用各連線 default_node 的既有偏好。
+
+    查節點失敗（ProxmoxError）時記 ERROR 並回 None，讓呼叫端退回名稱排序
+    的第一個節點 —— 偏好取不到不該讓整班解不出落點，但也不能無聲失效；
+    其他例外一律往外拋，不可吞掉後用預設值繼續。
+    """
     try:
         return provisioning_service.get_lxc_target_node()
-    except Exception:
+    except ProxmoxError:
+        logger.exception(
+            "Failed to resolve preferred node; falling back to the first node by name"
+        )
         return None
 
 
@@ -553,22 +596,18 @@ def _cluster_headroom(
     }
 
 
-def choose_class_cluster(
+def _rank_clusters(
     *,
     nodes: list[TeachingClassMachineNode],
-    student_count: int,
     clusters: set[int | None],
     eligibility: dict[uuid.UUID, set[str]],
     capacities: dict[str, object],
-) -> int | None:
-    """整堂課要用哪一個叢集。
+) -> list[int | None]:
+    """全班共用的叢集依 CPU／RAM 寬鬆程度由大到小排。
 
-    一堂課的所有學生固定在同一個叢集：跨叢集時 L2 不通、同名 bridge 指向
-    不同的實體網路、firewall 規則逐台下在各自節點上 —— 教室功能、監控與
-    故障範圍也都會被切開。
-
-    在放得下全班的叢集之中挑最寬鬆的；都放不下時挑最寬鬆的那個，交由後續
-    的節點容量檢查明確回報不足，而不是在這裡無聲失敗。
+    只比 CPU／RAM：節點層的 disk 是主機系統碟，磁碟一律交給儲存區檢查
+    （見 ``_cluster_headroom``）。只有全班每台機器都能落在該叢集內的
+    叢集才入選。
     """
     usable = [
         cid
@@ -578,7 +617,7 @@ def choose_class_cluster(
         )
     ]
     if not usable:
-        return None
+        return []
 
     cpu_need, mem_need, _disk_need = _student_footprint(nodes)
 
@@ -591,12 +630,36 @@ def choose_class_cluster(
             room["mem"] / mem_need if mem_need > 0 else float("inf"),
         )
 
-    ranked = sorted(
+    return sorted(
         usable,
         key=lambda cid: (-_capacity_in_students(cid), cid is None, cid),
     )
-    fits = [cid for cid in ranked if _capacity_in_students(cid) >= student_count]
-    return fits[0] if fits else ranked[0]
+
+
+def choose_class_cluster(
+    *,
+    nodes: list[TeachingClassMachineNode],
+    clusters: set[int | None],
+    eligibility: dict[uuid.UUID, set[str]],
+    capacities: dict[str, object],
+) -> int | None:
+    """整堂課要用哪一個叢集。
+
+    一堂課的所有學生固定在同一個叢集：跨叢集時 L2 不通、同名 bridge 指向
+    不同的實體網路、firewall 規則逐台下在各自節點上 —— 教室功能、監控與
+    故障範圍也都會被切開。
+
+    挑 CPU／RAM 最寬鬆的叢集；是否放得下全班（含儲存區）由
+    ``_evaluate_cluster_capacity`` 依這個排序逐一檢查，全部不行才回報
+    最寬鬆那個的不足，而不是在這裡無聲失敗。
+    """
+    ranked = _rank_clusters(
+        nodes=nodes,
+        clusters=clusters,
+        eligibility=eligibility,
+        capacities=capacities,
+    )
+    return ranked[0] if ranked else None
 
 
 def allocate_class_placements(
@@ -825,6 +888,16 @@ def target_node_for_machine(
         session, nodes=siblings or [machine_node]
     )
     if issues:
+        # 解不出全班共用叢集時仍回 None（呼叫端決定是否繼續建機），但
+        # 必須記 ERROR：否則機器會改由預設流程挑節點，可能建到別的叢集，
+        # 日誌裡也找不到原因。
+        logger.error(
+            "Could not resolve class target node for class_id=%s machine_node_id=%s; "
+            "falling back to provisioning defaults (issues: %s)",
+            machine_node.class_id,
+            machine_node.id,
+            "；".join(issues),
+        )
         return None
     return targets.get(machine_node.id)
 
@@ -852,9 +925,6 @@ def _evaluate_cluster_capacity(
     ``only_connections``：只能在這些叢集裡挑（補加學生要和同學在同一個叢集）；
     None 代表不限。
     """
-    demand: dict[str, dict[str, float]] = defaultdict(
-        lambda: {"cpu_cores": 0, "memory_bytes": 0, "disk_bytes": 0, "machines": 0}
-    )
     eligibility, clusters, issues = class_eligibility(session, nodes=nodes)
     if issues:
         return {}, {}, issues
@@ -896,13 +966,61 @@ def _evaluate_cluster_capacity(
     pending_machines = _pending_load(session, until=until)
     pending_capacity.subtract_from_capacities(capacities.values(), pending_machines)
 
-    # 整班鎖定一個叢集，再於叢集內把學生分散到不同 server。
-    connection_id = choose_class_cluster(
+    # 整班鎖定一個叢集，再於叢集內把學生分散到不同 server。依 CPU／RAM
+    # 寬鬆程度逐一試每個可用叢集（含儲存區檢查）：最寬鬆的叢集儲存區可能
+    # 已滿，後面的叢集放得下就用後面的。全部不行才回報最寬鬆那個的 issues，
+    # 而不是只試第一個就擋下整班。
+    ranked = _rank_clusters(
         nodes=nodes,
-        student_count=len(student_ids),
         clusters=clusters,
         eligibility=eligibility,
         capacities=capacities,
+    )
+    if not ranked:
+        return {}, {}, [t("class_capacity.no_node_in_cluster", name=nodes[0].name)]
+    first_result = _evaluate_in_cluster(
+        session,
+        nodes=nodes,
+        student_ids=student_ids,
+        eligibility=eligibility,
+        capacities=capacities,
+        connection_id=ranked[0],
+        pending_machines=pending_machines,
+    )
+    if not first_result[2]:
+        return first_result
+    for connection_id in ranked[1:]:
+        result = _evaluate_in_cluster(
+            session,
+            nodes=nodes,
+            student_ids=student_ids,
+            eligibility=eligibility,
+            capacities=capacities,
+            connection_id=connection_id,
+            pending_machines=pending_machines,
+        )
+        if not result[2]:
+            return result
+    return first_result
+
+
+def _evaluate_in_cluster(
+    session: Session,
+    *,
+    nodes: list[TeachingClassMachineNode],
+    student_ids: list[uuid.UUID],
+    eligibility: dict[uuid.UUID, set[str]],
+    capacities: dict[str, object],
+    connection_id: int | None,
+    pending_machines: list[pending_capacity.PendingMachine],
+) -> tuple[
+    dict[str, dict[str, float]],
+    dict[uuid.UUID, dict[uuid.UUID, str]],
+    list[str],
+]:
+    """在指定叢集內把學生分散到節點，並檢查節點容量與儲存區。"""
+    demand: dict[str, dict[str, float]] = defaultdict(
+        lambda: {"cpu_cores": 0, "memory_bytes": 0, "disk_bytes": 0, "machines": 0}
     )
     # 選點與最後的儲存區檢查用同一組節點建儲存池，兩邊對共享儲存的認知一致
     storage_nodes = sorted(
@@ -1070,16 +1188,28 @@ def _storage_placer(
 
     _cpu_ratio, disk_ratio = placement_service.get_overcommit_ratios(session)
     tuning = placement_service.get_placement_tuning(session=session)
-    template_nodes: dict[uuid.UUID | None, str | None] = {}
+    template_nodes: dict[uuid.UUID, str | None] = {}
 
     def _template_node(machine_node: TeachingClassMachineNode) -> str | None:
-        if machine_node.source_type != "template":
-            return None
-        key = machine_node.source_template_id
-        if key not in template_nodes:
-            template = session.get(VMTemplate, key) if key else None
-            template_nodes[key] = template.node if template else None
-        return template_nodes[key]
+        if machine_node.id in template_nodes:
+            return template_nodes[machine_node.id]
+        if machine_node.source_type == "template":
+            template = (
+                session.get(VMTemplate, machine_node.source_template_id)
+                if machine_node.source_template_id
+                else None
+            )
+            template_nodes[machine_node.id] = template.node if template else None
+        elif _storage_resource_type(machine_node) == "lxc":
+            # 自訂 LXC 沒有範本節點：create_lxc 接受指定節點，clone 限制不適用
+            template_nodes[machine_node.id] = None
+        else:
+            # 自訂 VM 直接用 PVE 範本建：跨節點只能放共享儲存，與平台範本
+            # 一樣要限制，否則預檢會認可本機儲存、建機卻退回範本節點。
+            template_nodes[machine_node.id] = provisioning_service.get_vm_target_node(
+                int(machine_node.custom_image_ref or "0")
+            )
+        return template_nodes[machine_node.id]
 
     def _place(target_node: str, machine_node: TeachingClassMachineNode) -> bool:
         return pending_capacity.place_on_storage(

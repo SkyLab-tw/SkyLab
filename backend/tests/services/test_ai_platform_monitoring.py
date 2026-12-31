@@ -85,6 +85,75 @@ def test_models_are_pending_when_health_endpoint_is_unavailable() -> None:
     assert _by_name(components)["ai_model:chat-a"]["status"] == "pending"
 
 
+def test_unqueried_models_mark_gateway_attention_with_the_query_error() -> None:
+    # /model/info 失敗時 models 為 None、deployments 可能還是空字典：
+    # 這是查詢失敗，不是真的沒有模型，gateway 不能顯示 ok。
+    components = health_policy.ai_components(
+        {
+            "reachable": True,
+            "db": "connected",
+            "models": None,
+            "deployments": {},
+            "models_error": "HTTPStatusError: 401 Unauthorized",
+        }
+    )
+    gateway = _by_name(components)["ai_gateway"]
+    assert gateway["status"] == "attention"
+    assert "/model/info" in gateway["detail"]
+    assert "401 Unauthorized" in gateway["detail"]
+    assert "查詢失敗" in gateway["alert_message"]
+    assert health_policy.overall_status(components, [], []) == "degraded"
+    findings = health_policy.build_findings(components, [], [])
+    assert [f.target for f in findings if not f.undetermined] == [
+        "component:ai_gateway:attention"
+    ]
+
+
+def test_unqueried_health_marks_gateway_attention_instead_of_ok() -> None:
+    # /health 失敗時 deployments 為 None：模型雖然停在 pending，
+    # gateway 仍要標 attention 並寫明原因，不能只靠 pending 撐著。
+    components = health_policy.ai_components(
+        {
+            "reachable": True,
+            "db": "connected",
+            "models": ["chat-a"],
+            "deployments": None,
+            "health_error": "HTTPStatusError: 401 Unauthorized",
+        }
+    )
+    by_name = _by_name(components)
+    assert by_name["ai_gateway"]["status"] == "attention"
+    assert "/health" in by_name["ai_gateway"]["detail"]
+    assert "401 Unauthorized" in by_name["ai_gateway"]["detail"]
+    assert by_name["ai_model:chat-a"]["status"] == "pending"
+    assert health_policy.overall_status(components, [], []) == "degraded"
+
+
+def test_both_queries_failed_reports_both_errors() -> None:
+    components = health_policy.ai_components(
+        {
+            "reachable": True,
+            "db": "connected",
+            "models": None,
+            "deployments": None,
+            "models_error": "HTTPStatusError: 401 Unauthorized",
+            "health_error": "HTTPStatusError: 401 Unauthorized",
+        }
+    )
+    gateway = _by_name(components)["ai_gateway"]
+    assert gateway["status"] == "attention"
+    assert "/model/info" in gateway["detail"] and "/health" in gateway["detail"]
+    assert len(components) == 1
+
+
+def test_empty_model_and_deployment_lists_are_not_query_failures() -> None:
+    # 查詢成功但真的沒有模型／部署時，清單是空的而不是 None，gateway 仍為 ok。
+    components = health_policy.ai_components(
+        {"reachable": True, "db": "connected", "models": [], "deployments": {}}
+    )
+    assert _by_name(components)["ai_gateway"]["status"] == "ok"
+
+
 def test_pending_model_neither_degrades_overall_nor_alerts() -> None:
     components = [
         {"name": "database", "status": "ok"},
@@ -92,7 +161,10 @@ def test_pending_model_neither_degrades_overall_nor_alerts() -> None:
         {"name": "ai_model:chat-a", "status": "pending", "label": "LLM · chat-a"},
     ]
     assert health_policy.overall_status(components, [], []) == "ok"
-    assert health_policy.build_findings(components, [], []) == []
+    findings = health_policy.build_findings(components, [], [])
+    # pending 只產生 undetermined 標記，不開告警
+    assert [f for f in findings if not f.undetermined] == []
+    assert [f.target for f in findings] == ["component:ai_model:chat-a:undetermined"]
 
 
 def test_down_model_degrades_overall_and_raises_its_own_finding() -> None:
@@ -170,12 +242,22 @@ def test_probe_reports_unreachable_gateway() -> None:
     assert probe["error"]
 
 
-def test_probe_without_model_info_leaves_models_pending() -> None:
+def test_probe_model_info_failure_marks_gateway_attention() -> None:
+    # /model/info 回 401 時模型清單查不到，/health 的部署也對不回任何 alias：
+    # 送進 ai_components 後只有一個 attention 的 ai_gateway，沒有 pending 的模型元件。
     probe = system_health_service._probe_ai(
         "http://litellm:4000", "sk-runtime", transport=_litellm_transport(info_status=401)
     )
     assert probe["models"] is None
+    assert "401" in probe["models_error"]
     assert probe["deployments"] == {}
+    components = health_policy.ai_components(probe)
+    assert len(components) == 1
+    gateway = components[0]
+    assert gateway["name"] == "ai_gateway"
+    assert gateway["status"] == "attention"
+    assert "/model/info" in gateway["detail"]
+    assert "401" in gateway["detail"]
 
 
 def test_check_ai_disabled_without_runtime_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -253,7 +335,14 @@ def test_collect_metrics_exports_ai_components_but_skips_pending(monkeypatch: py
     assert _sample("skylab_dependency_up", component="ai_gateway") == 1.0
     assert _sample("skylab_dependency_latency_seconds", component="ai_gateway") == pytest.approx(0.012)
     assert _sample("skylab_dependency_up", component="ai_model:up") == 1.0
-    assert _sample("skylab_dependency_up", component="ai_model:down") == 0.0
+    # 直接讀樣本：_sample 會把「沒有這個序列」補成 0.0，down 的元件
+    # 沒被輸出時也會通過，必須確認真的有 0.0 這個值
+    assert (
+        metrics_module.REGISTRY.get_sample_value(
+            "skylab_dependency_up", {"component": "ai_model:down"}
+        )
+        == 0.0
+    )
     assert metrics_module.REGISTRY.get_sample_value(
         "skylab_dependency_up", {"component": "ai_model:waiting"}
     ) is None
@@ -274,6 +363,26 @@ def test_collect_metrics_exports_ai_components_but_skips_pending(monkeypatch: py
         ("error", "upstream_http_502", "upstream_error"),
         ("error", "vLLM said something odd", "error"),
         ("failed", None, "error"),
+        # 內建功能以 str(exc) 記錯誤：httpx.HTTPStatusError 的字串
+        ("error", "Client error '429 Too Many Requests' for url 'http://litellm:4000/v1/chat/completions'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/429", "rate_limited"),
+        ("error", "Client error '404 Not Found' for url 'http://litellm:4000/v1/chat/completions'", "client_error"),
+        ("error", "Client error '401 Unauthorized' for url 'http://litellm:4000/v1/chat/completions'", "client_error"),
+        ("error", "Server error '502 Bad Gateway' for url 'http://litellm:4000/v1/chat/completions'", "upstream_error"),
+        ("error", "Server error '503 Service Unavailable' for url 'http://litellm:4000/v1/chat/completions'", "upstream_error"),
+        ("error", "Redirect response '307 Temporary Redirect' for url 'http://litellm:4000/v1/chat/completions'", "error"),
+        # 連線類例外（httpx / httpcore 的字串）
+        ("error", "[Errno 111] Connection refused", "unavailable"),
+        ("error", "All connection attempts failed", "unavailable"),
+        ("error", "Name or service not known", "unavailable"),
+        ("error", "Server disconnected without sending a response.", "unavailable"),
+        ("error", "connect failed: http://litellm:4000/v1", "unavailable"),
+        # VLLMClient 串流組裝失敗
+        ("error", "vLLM stream ended before the response was complete", "stream_error"),
+        ("error", "vLLM stream reported an error: upstream said no", "stream_error"),
+        ("error", "vLLM stream sent a chunk that is not JSON", "stream_error"),
+        # 辨認不到的失敗仍歸 error
+        ("error", "model_timeout", "error"),
+        ("error", "invalid_response", "error"),
     ],
 )
 def test_outcome_classification(status: str, error: str | None, expected: str) -> None:

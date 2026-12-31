@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.ai.template_recommendation.config import settings
 from app.ai.template_recommendation.schemas import DeviceNode
-from app.services.proxmox import provisioning_service, proxmox_service
+from app.ai.utils import clean_prompt_text
+from app.services.proxmox import gpu_service, provisioning_service, proxmox_service
 
 
 def load_live_device_nodes() -> list[DeviceNode]:
-    gpu_map = settings.parsed_backend_node_gpu_map
+    # 各節點的 GPU 數以 PVE 的 PCI mapping 現況為準，不用設定檔裡寫死的
+    # 節點名稱對照：節點名稱恰好相同但沒有顯卡的部署不該被誤報，
+    # 有顯卡但名稱不在對照表裡的節點也不該得到 0。
+    gpu_counts = gpu_service.get_gpu_node_counts()
     nodes: list[DeviceNode] = []
     for item in proxmox_service.list_nodes():
         maxmem = int(item.get("maxmem") or 0)
@@ -21,7 +24,7 @@ def load_live_device_nodes() -> list[DeviceNode]:
                 cpu_usage_ratio=float(item.get("cpu") or 0.0),
                 maxmem_gb=round(maxmem / (1024**3), 2) if maxmem else 0.0,
                 mem_usage_ratio=(mem / maxmem) if maxmem else 0.0,
-                gpu_count=gpu_map.get(node_name, 0),
+                gpu_count=gpu_counts.get(node_name, 0),
             )
         )
     return nodes
@@ -60,15 +63,21 @@ def build_resource_option_bundle() -> dict[str, Any]:
     lxc_os_images = [
         {
             "value": template.volid,
-            "label": template.volid.split("/")[-1].replace(".tar.zst", ""),
+            "label": clean_prompt_text(
+                template.volid.split("/")[-1].replace(".tar.zst", "")
+            ),
         }
         for template in provisioning_service.get_lxc_templates()
     ]
     vm_operating_systems = [
         {
             "template_id": template.vmid,
-            "label": template.name,
+            # 範本名稱來自 PVE，是會進 prompt 的使用者可控文字，先清理控制 token
+            "label": clean_prompt_text(template.name or ""),
             "node": template.node,
+            # 克隆只能放大磁碟：模型與後續正規化都要看得到映像本身的下限
+            "disk_gb": getattr(template, "disk_gb", None),
+            "is_windows": bool(getattr(template, "is_windows", False)),
         }
         for template in provisioning_service.get_vm_templates()
     ]

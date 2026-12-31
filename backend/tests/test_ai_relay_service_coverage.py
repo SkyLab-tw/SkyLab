@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -454,16 +455,24 @@ def _stream(upstream: _FakeStream):
 async def test_stream_drops_oversized_unterminated_line(
     usage_records: list[dict[str, Any]],
 ) -> None:
-    huge = b"a" * 1_048_577
-    upstream = _FakeStream([huge, b"\n"])
+    # 超過 1 MiB 的未換行 data 行帶著 usage：若緩衝上限被拿掉，換行到達時
+    # 這一行會被解析、usage_reported 變成 True；上限存在時它應被丟棄，
+    # 後面的 [DONE] 仍要能被正確解析（record_status 變成 success）。
+    oversized = b"data: " + json.dumps(
+        {"usage": {"prompt_tokens": 99, "completion_tokens": 88}}
+    ).encode()
+    oversized += b" " * (1_048_577 - len(oversized))
+    upstream = _FakeStream([oversized, b"\n\ndata: [DONE]\n\n"])
 
     chunks = [chunk async for chunk in _stream(upstream)]
 
-    assert chunks == [huge, b"\n"]
+    assert chunks == [oversized, b"\n\ndata: [DONE]\n\n"]
     assert upstream.closed is True
     [record] = usage_records
-    assert record["record_status"] == "error"
-    assert record["error_message"] == "incomplete_stream"
+    assert record["record_status"] == "success"
+    assert record["usage_reported"] is False
+    assert record["input_tokens"] == 0
+    assert record["output_tokens"] == 0
 
 
 async def test_stream_upstream_error_is_recorded_and_raised(
@@ -498,9 +507,47 @@ async def test_stream_deadline_ends_stream_without_raising(
         deadline=time.monotonic() - 1,
     )
 
-    assert [chunk async for chunk in stream] == []
+    # 到期時送出 SSE 錯誤事件再結束，不拋例外，也不靜默截斷。
+    chunks = [chunk async for chunk in stream]
+    assert len(chunks) == 1 and chunks[0].startswith(b"data: ")
+    error = json.loads(chunks[0][len(b"data: ") :])
+    assert error["error"]["code"] == "upstream_unavailable"
     [record] = usage_records
     assert record["record_status"] == "error"
+    assert record["error_message"] == "generation_timeout"
+
+
+async def test_stream_deadline_after_partial_line_separates_error_event(
+    usage_records: list[dict[str, Any]],
+) -> None:
+    """到期時還有半行：錯誤事件要先補換行，不要黏在半行後面。"""
+
+    class _StallingStream(_FakeStream):
+        async def aiter_raw(self):
+            yield b'data: {"choices":[{"del'
+            await asyncio.Event().wait()
+
+    stream = relay.stream_upstream_response(
+        upstream=_StallingStream([]),  # type: ignore[arg-type]
+        admission_lease=None,  # type: ignore[arg-type]
+        user=SimpleNamespace(id="user-1"),
+        credential=SimpleNamespace(id="credential-1"),
+        model_name="A",
+        request_type="chat_completion",
+        request_id="req-1",
+        upstream_request_id=None,
+        started_at=time.monotonic(),
+        started_at_utc=datetime.now(timezone.utc),
+        deadline=time.monotonic() + 0.05,
+    )
+
+    chunks = [chunk async for chunk in stream]
+    assert chunks[0] == b'data: {"choices":[{"del'
+    assert chunks[1] == b"\n"
+    assert chunks[2].startswith(b"data: ")
+    error = json.loads(chunks[2][len(b"data: ") :])
+    assert error["error"]["code"] == "upstream_unavailable"
+    [record] = usage_records
     assert record["error_message"] == "generation_timeout"
 
 
@@ -520,8 +567,9 @@ async def test_fetch_public_models_rejects_non_list_and_invalid_json(
 
     monkeypatch.setattr(relay, "_models_response", fake_models_response)
 
-    assert await relay.fetch_public_models() == set()
-    assert await relay.fetch_public_models() == set()
+    # 失敗要與真的空清單區分：回 None，不要偽裝成空集合。
+    assert await relay.fetch_public_models() is None
+    assert await relay.fetch_public_models() is None
 
 
 async def test_public_models_rejects_when_too_many_waiters(
@@ -752,3 +800,314 @@ async def test_non_stream_usage_handles_recursion_from_usage_details(
     assert observation.usage["input_tokens"] == 0
     assert observation.usage["output_tokens"] == 0
     assert queue.active == 0
+
+
+# ---- L-539：落單 surrogate 不得排隊後才變 500 ---------------------------
+
+
+def test_payload_utf8_encodability_detects_lone_surrogates() -> None:
+    assert relay._payload_is_utf8_encodable({"model": "A", "text": "😀"})
+    assert not relay._payload_is_utf8_encodable(
+        {"model": "A", "text": "\ud83d"}
+    )
+    assert not relay._payload_is_utf8_encodable(
+        {"model": "A", "nested": [{"text": "\ud800"}]}
+    )
+
+
+def test_service_headers_drops_non_ascii_values() -> None:
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/v1/ai-proxy/chat/completions",
+            "query_string": b"",
+            "headers": [
+                (b"openai-project", "專案".encode()),
+                (b"openai-organization", b"org-1"),
+                (b"x-request-id", "req-ü".encode()),
+            ],
+            "server": ("testserver", 80),
+            "client": ("testclient", 50000),
+        }
+    )
+
+    headers = relay.service_headers(request, request_id="req-ü")
+
+    assert "openai-project" not in headers
+    assert "x-request-id" not in headers
+    assert headers["openai-organization"] == "org-1"
+
+
+async def test_relay_attempts_rejects_unencodable_payload_before_queueing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def catalogue() -> set[str]:
+        return {"A"}
+
+    monkeypatch.setattr(relay, "public_models", catalogue)
+    queue = _queue()
+    observation = _observation(stream=False)
+    response = await relay._relay_attempts(
+        endpoint="chat/completions",
+        request=_request(),
+        payload={"model": "A", "messages": [{"role": "user", "content": "\ud83d"}]},
+        observation=observation,
+        queue=queue,
+        ticket=queue.ticket(),
+    )
+
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["code"] == "invalid_json"
+    assert observation.error_message == "invalid_json"
+    assert queue.active == queue.waiting == 0
+
+
+# ---- M-204：probe 不得長時間封鎖其他請求 -------------------------------
+
+
+def _fake_clock_queue(now: list[float]) -> relay.AdmissionQueue:
+    return _queue(
+        capacity=lambda _model: 6_000_000,
+        seats=lambda _model: None,
+        clock=lambda: now[0],
+    )
+
+
+async def test_probe_timeout_unblocks_waiters_while_probe_still_runs() -> None:
+    now = [0.0]
+    queue = _fake_clock_queue(now)
+    first = await queue.acquire(queue.ticket("A", user="u1"))
+    queue.rate_limited(first, "0")
+    now[0] = 1.0  # 過放行間隔，才會放下一個 probe
+    probe = await queue.acquire(queue.ticket("A", user="u2"))
+    assert probe.probe is True
+
+    waiter = asyncio.create_task(queue.acquire(queue.ticket("A", user="u3")))
+    await settle(lambda: queue.waiting == 1)
+    assert queue._models["A"].recovering is True
+
+    now[0] = 1.0 + relay.AI_PROXY_PROBE_TIMEOUT_SECONDS
+    queue.dispatch()
+
+    lease = await asyncio.wait_for(waiter, 1)
+    assert queue._models["A"].recovering is False
+    assert queue._models["A"].probe is None
+    assert not probe.released  # probe 本身仍在生成
+    lease.release()
+    probe.release()
+    assert queue.active == 0
+
+
+async def test_recovering_prefers_streaming_waiter_as_probe() -> None:
+    now = [0.0]
+    queue = _fake_clock_queue(now)
+    first = await queue.acquire(queue.ticket("A", user="u1"))
+    queue.rate_limited(first, "10")  # cooldown 期間兩個人都先排隊
+
+    plain = asyncio.create_task(queue.acquire(queue.ticket("A", user="u2")))
+    streaming = asyncio.create_task(
+        queue.acquire(queue.ticket("A", user="u3", stream=True))
+    )
+    await settle(lambda: queue.waiting == 2)
+
+    now[0] = 10.0
+    queue.dispatch()
+
+    probe = await asyncio.wait_for(streaming, 1)
+    assert probe.ticket.stream is True
+    assert probe.probe is True
+    assert queue.waiting == 1
+    probe.release()
+    plain.cancel()
+    await asyncio.gather(plain, return_exceptions=True)
+    assert queue.active == 0
+
+
+async def test_probe_with_non_429_4xx_is_treated_as_recovered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+    queue = _fake_clock_queue(now)
+    first = await queue.acquire(queue.ticket("A", user="u1"))
+    queue.rate_limited(first, "0")
+
+    class Client:
+        def build_request(self, method: str, url: str, **kwargs: Any) -> httpx.Request:
+            return httpx.Request(method, url, **kwargs)
+
+        async def send(
+            self, request: httpx.Request, *, stream: bool
+        ) -> httpx.Response:
+            return httpx.Response(
+                400, request=request, json={"error": {"message": "bad request"}}
+            )
+
+    async def catalogue() -> set[str]:
+        return {"A"}
+
+    monkeypatch.setattr(relay, "public_models", catalogue)
+    monkeypatch.setattr(relay, "_get_relay_http_client", Client)
+    now[0] = 1.0  # 過放行間隔，才會放下一個 probe
+    observation = _observation(stream=False)
+    response = await relay._relay_attempts(
+        endpoint="chat/completions",
+        request=_request(),
+        payload={"model": "A"},
+        observation=observation,
+        queue=queue,
+        ticket=queue.ticket("A", user="u2"),
+    )
+
+    assert response.status_code == 400
+    assert queue._models["A"].recovering is False
+    assert queue._models["A"].probe is None
+    assert queue.active == 0
+
+
+# ---- L-540：上游連線錯誤的日誌要帶例外資訊 -----------------------------
+
+
+async def test_relay_attempts_logs_upstream_error_with_exception(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Client:
+        def build_request(self, method: str, url: str, **kwargs: Any) -> httpx.Request:
+            return httpx.Request(method, url, **kwargs)
+
+        async def send(
+            self, request: httpx.Request, *, stream: bool
+        ) -> httpx.Response:
+            raise httpx.ConnectError("connection refused", request=request)
+
+    async def catalogue() -> set[str]:
+        return {"A"}
+
+    monkeypatch.setattr(relay, "public_models", catalogue)
+    monkeypatch.setattr(relay, "_get_relay_http_client", Client)
+    queue = _queue()
+    with caplog.at_level(logging.ERROR, logger=relay.__name__):
+        response, _observation = await _attempts(queue, queue.ticket())
+
+    assert response.status_code == 503
+    assert any(
+        record.levelno == logging.ERROR
+        and "ConnectError" in record.getMessage()
+        and "connection refused" in record.getMessage()
+        and record.exc_info is not None
+        for record in caplog.records
+    )
+
+
+async def test_fetch_models_response_logs_upstream_error_with_exception(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def handle(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("dns failed", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
+        with caplog.at_level(logging.ERROR, logger=relay.__name__):
+            response = await relay._fetch_models_response(_request())
+
+    assert response.status_code == 503
+    assert json.loads(response.body)["error"]["code"] == "upstream_unavailable"
+    assert any(
+        record.levelno == logging.ERROR
+        and "ConnectError" in record.getMessage()
+        and "dns failed" in record.getMessage()
+        and record.exc_info is not None
+        for record in caplog.records
+    )
+
+
+async def test_usage_task_done_logs_exception_details(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def failing() -> None:
+        raise RuntimeError("usage boom")
+
+    task = asyncio.create_task(failing())
+    await asyncio.wait({task})
+    with caplog.at_level(logging.ERROR, logger=relay.__name__):
+        relay.usage_task_done(task)
+
+    assert any(
+        record.levelno == logging.ERROR
+        and "RuntimeError" in record.getMessage()
+        and "usage boom" in record.getMessage()
+        and record.exc_info is not None
+        for record in caplog.records
+    )
+
+
+# ---- L-541：模型清單濾掉下線（上限 0）模型 -------------------------------
+
+
+def _fake_models_response() -> JSONResponse:
+    return JSONResponse(
+        {
+            "object": "list",
+            "data": [
+                {"id": "offline", "object": "model"},
+                {"id": "online", "object": "model"},
+            ],
+        }
+    )
+
+
+async def _fake_limits(_runner: Any) -> dict[str, int | None] | None:
+    return {"offline": 0, "online": 20}
+
+
+async def test_list_models_filters_offline_models_for_non_admins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_models_response(_request: Request) -> JSONResponse:
+        return _fake_models_response()
+
+    monkeypatch.setattr(relay, "_models_response", fake_models_response)
+    monkeypatch.setattr(
+        relay.quota_service.ai_model_limits_cache, "get", _fake_limits
+    )
+
+    student = await relay.list_models(_request(), user=SimpleNamespace(id="u1", role="student"))
+    admin = await relay.list_models(_request(), user=SimpleNamespace(id="u2", role="admin"))
+
+    assert [item["id"] for item in json.loads(student.body)["data"]] == ["online"]
+    assert [item["id"] for item in json.loads(admin.body)["data"]] == [
+        "offline",
+        "online",
+    ]
+
+
+async def test_available_model_ids_filters_offline_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_models_response(_request: Request) -> JSONResponse:
+        return _fake_models_response()
+
+    monkeypatch.setattr(relay, "_models_response", fake_models_response)
+    monkeypatch.setattr(
+        relay.quota_service.ai_model_limits_cache, "get", _fake_limits
+    )
+
+    assert await relay.available_model_ids() == ["online"]
+
+
+async def test_available_model_ids_keeps_all_when_limits_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_models_response(_request: Request) -> JSONResponse:
+        return _fake_models_response()
+
+    async def unknown_limits(_runner: Any) -> None:
+        return None
+
+    monkeypatch.setattr(relay, "_models_response", fake_models_response)
+    monkeypatch.setattr(
+        relay.quota_service.ai_model_limits_cache, "get", unknown_limits
+    )
+
+    assert await relay.available_model_ids() == ["offline", "online"]

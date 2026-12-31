@@ -766,7 +766,8 @@ def test_execute_target_script_uploads_runs_and_collects_result(
         "/tmp/campus-cloud-judge/run-1/101/runtime_context.json "
         "/tmp/campus-cloud-judge/run-1/101/result.json "
         "/tmp/campus-cloud-judge/run-1/101/stderr.log && "
-        "rmdir -- /tmp/campus-cloud-judge/run-1/101 2>/dev/null || true"
+        "rmdir -- /tmp/campus-cloud-judge/run-1/101 2>/dev/null && "
+        "rmdir -- /tmp/campus-cloud-judge/run-1 2>/dev/null || true"
     )
     run_command = (
         "cd /tmp/campus-cloud-judge/run-1/101 && "

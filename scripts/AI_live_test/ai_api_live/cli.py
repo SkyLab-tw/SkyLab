@@ -47,7 +47,9 @@ from .core import (
     DEFAULT_ENV_FILE,
     DEFAULT_PROMPT,
     DEFAULT_REPORT_FILE,
+    FAIRNESS_FIRST_KEY,
     MAX_IN_PROGRESS_CAP,
+    RETRY_STATUSES,
     SCENARIOS,
     Credential,
     LoadCase,
@@ -77,6 +79,7 @@ from .load import (
     run_retry_storm,
     run_simultaneous,
     scenario_cases,
+    wait_first_key_in_progress,
 )
 
 
@@ -190,6 +193,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _stream_modes(value: str) -> tuple[bool, ...]:
     return {"false": (False,), "true": (True,), "both": (False, True)}[value]
+
+
+def _retry_scenario_exit_code(results: Sequence[RequestResult]) -> int:
+    """overflow／retry-storm 的退出碼：只放行成功的列與 429／503。
+
+    401、500、502、連線錯誤、以及 200 但內容無效的列都不算通過；
+    全程沒有任何成功請求也不算通過（比照 queue_checks.judge_retry_storm）。
+    """
+    if not any(result.ok for result in results):
+        return 1
+    if any(
+        not result.ok and result.status_code not in RETRY_STATUSES
+        for result in results
+    ):
+        return 1
+    return 0
 
 
 async def async_main(args: argparse.Namespace) -> int:
@@ -409,25 +428,58 @@ async def run_scenario(
             )
             slots: list[RequestResult | None] = [None] * len(cases)
             try:
-                await run_simultaneous(
-                    client,
-                    proxy_url,
-                    cases,
-                    max_tokens=args.max_tokens,
-                    secrets=secrets,
-                    result_slots=slots,
-                    prompt=args.prompt,
-                )
+                if args.scenario == "fairness":
+                    # 先送第一把 key 的 FAIRNESS_FIRST_KEY 個，等它們
+                    # 進到佇列再送其他 key；wait_first_key_in_progress
+                    # 逾時或請求已先完成時丟 LoadConfigurationError，
+                    # 由 main 回報錯誤，不可默默繼續。
+                    await run_simultaneous(
+                        client,
+                        proxy_url,
+                        cases,
+                        max_tokens=args.max_tokens,
+                        secrets=secrets,
+                        result_slots=slots,
+                        prompt=args.prompt,
+                        lead=FAIRNESS_FIRST_KEY,
+                        lead_ready=lambda: wait_first_key_in_progress(
+                            client, proxy_url, credentials[0]
+                        ),
+                    )
+                else:
+                    await run_simultaneous(
+                        client,
+                        proxy_url,
+                        cases,
+                        max_tokens=args.max_tokens,
+                        secrets=secrets,
+                        result_slots=slots,
+                        prompt=args.prompt,
+                    )
             except asyncio.CancelledError:
                 interrupted = True
             results = tuple(
                 row if row is not None else _not_sent(case, 0, 1.0)
                 for case, row in zip(cases, slots, strict=True)
             )
+        postflight_error: str | None = None
         if not interrupted:
-            after, leaked = await postflight_status(client, proxy_url, credentials)
-            scenario["postflight"] = _status_report(after)
-            scenario["postflight_leaked_keys"] = [f"{index:02d}" for index in leaked]
+            try:
+                after, leaked = await postflight_status(
+                    client, proxy_url, credentials
+                )
+            except asyncio.CancelledError:
+                interrupted = True
+                postflight_error = "interrupted during postflight"
+                scenario["postflight_error"] = postflight_error
+            except RemoteAPIError as exc:
+                postflight_error = f"{type(exc).__name__}: {exc}"
+                scenario["postflight_error"] = postflight_error
+            else:
+                scenario["postflight"] = _status_report(after)
+                scenario["postflight_leaked_keys"] = [
+                    f"{index:02d}" for index in leaked
+                ]
     report = build_report(
         started_at=started_at,
         completed_at=datetime.now(timezone.utc),
@@ -456,6 +508,9 @@ async def run_scenario(
     if interrupted:
         print("[ERROR] interrupted; partial results saved", file=sys.stderr)
         return 130
+    if postflight_error is not None:
+        print(f"[FAIL] postflight: {postflight_error}", file=sys.stderr)
+        return 1
     if leaked:
         print(
             "[FAIL] postflight: in-progress count did not return to 0 on key(s) "
@@ -464,9 +519,8 @@ async def run_scenario(
         )
         return 1
     print("[PASS] postflight: every key has 0 in progress")
-    # overflow／retry-storm 本來就預期 429／503，只有連線層錯誤算失敗
     if args.scenario in {"overflow", "retry-storm"}:
-        return 0 if summary["client_errors"] == 0 else 1
+        return _retry_scenario_exit_code(results)
     return 0 if summary["failed"] == 0 else 1
 
 

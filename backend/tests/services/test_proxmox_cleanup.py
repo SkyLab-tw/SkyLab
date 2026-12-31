@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+from app.core.i18n import t
 from app.exceptions import ProxmoxError
 from app.infrastructure.proxmox import operations, tls
 from app.infrastructure.proxmox.os_detection import normalize_qemu_ostype
@@ -125,8 +126,12 @@ def test_list_nodes_empty_connection_is_not_an_error(monkeypatch) -> None:
 def test_list_nodes_raises_when_every_connection_fails(monkeypatch) -> None:
     _patch_connections(monkeypatch, {1: _Client(None), 2: _Client(None)})
 
-    with pytest.raises(ProxmoxError, match="All Proxmox connections are unavailable"):
+    with pytest.raises(ProxmoxError) as exc:
         operations.list_nodes()
+
+    # 對外訊息走 i18n 的通用句子，底層連線細節只進 log
+    assert exc.value.message == t("proxmox.unavailable")
+    assert exc.value.status_code == 502
 
 
 # ---------------------------------------------------------------------------
@@ -226,11 +231,4 @@ def test_bus_key_groups_by_domain_and_bus() -> None:
     assert gpu_service._bus_key("weird") == "weird"
 
 
-def test_mapping_target_node_reads_first_node_entry() -> None:
-    assert (
-        gpu_service._mapping_target_node(
-            ["path=0000:15:00.0", "id=10de:233b, node = pve3 ,path=0000:16:00.0"]
-        )
-        == "pve3"
-    )
-    assert gpu_service._mapping_target_node(["path=0000:15:00.0"]) is None
+

@@ -5,6 +5,7 @@ Shared fixtures live in tests.ai.teacher_judge.helpers.
 
 from __future__ import annotations
 
+import time
 import uuid
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ from app.ai.teacher_judge.schemas import (
 from app.ai.teacher_judge.service import TeacherJudgeChatResult
 from app.api.routes import teacher_judge_sessions
 from app.models.teacher_judge_attachment import TeacherJudgeMessageAttachment
+from app.models.teacher_judge_script_artifact import TeacherJudgeScriptArtifact
 from app.models.teacher_judge_session import (
     TeacherJudgeMessageRole,
     TeacherJudgeMessageType,
@@ -251,9 +253,10 @@ async def test_message_does_not_enable_script_creation_workflow(
     db.commit()
     db.refresh(item)
 
+    captured_chat_kwargs: dict[str, object] = {}
+
     async def fake_chat(messages, rubric_context, **kwargs):
-        assert "enable_workflow_tools" not in kwargs
-        assert "ready_proposals_only" not in kwargs
+        captured_chat_kwargs.update(kwargs)
         return TeacherJudgeChatResult("請使用檢查表右下角的儲存並製作按鈕。", None, {})
 
     monkeypatch.setattr(teacher_judge_sessions, "_access", lambda *args: None)
@@ -273,7 +276,20 @@ async def test_message_does_not_enable_script_creation_workflow(
     )
 
     assert result.assistant_message.content == "請使用檢查表右下角的儲存並製作按鈕。"
-    assert "workflow_action" not in result.assistant_message.metadata_json
+    # 聊天只走一般對話路徑：傳給模型的參數必須是現行固定清單，
+    # 多傳任何一個參數（例如啟用腳本製作流程的開關）都會讓這裡失敗。
+    assert set(captured_chat_kwargs) == {
+        "is_refine",
+        "template_key",
+        "template_commands",
+        "environment_keys",
+        "machine_context",
+        "machine_entries",
+        "attachment_context",
+        "analysis_revision",
+        "rubric_available",
+    }
+    assert db.exec(select(TeacherJudgeScriptArtifact)).all() == []
 
 
 @pytest.mark.asyncio
@@ -688,7 +704,6 @@ async def test_refine_message_uses_the_rubric_polish_prompt_mode(
         assert messages[-1].content == "請審核並潤飾目前的檢查表"
         assert '"items": []' in rubric_context
         assert kwargs["is_refine"] is True
-        assert "ready_proposals_only" not in kwargs
         return TeacherJudgeChatResult("檢查完畢，檢查表目前狀態良好。", None, {})
 
     monkeypatch.setattr(teacher_judge_sessions, "_access", lambda *args: None)
@@ -1031,6 +1046,79 @@ def test_message_content_redacts_common_secrets() -> None:
     assert "hunter2" not in content
     assert "\nsecret\n" not in content
     assert content.count("[REDACTED]") == 2
+
+
+def test_message_content_redacts_env_json_and_bearer_secrets() -> None:
+    content = session_service.redact_message_content(
+        "POSTGRES_PASSWORD=hunter2\n"
+        "OPENAI_API_KEY=sk-12345\n"
+        "access_token=abc123\n"
+        "DB_SECRET='s3cr3t'\n"
+        '"password": "json-secret"\n'
+        "Authorization: Bearer eyJabc123\n"
+        "Authorization: Basic dXNlcjpwYXNzdw==\n"
+    )
+
+    for secret in (
+        "hunter2",
+        "sk-12345",
+        "abc123",
+        "s3cr3t",
+        "json-secret",
+        "eyJabc123",
+        "dXNlcjpwYXNzdw==",
+    ):
+        assert secret not in content
+    assert "POSTGRES_PASSWORD=[REDACTED]" in content
+    assert "OPENAI_API_KEY=[REDACTED]" in content
+    assert 'DB_SECRET=\'[REDACTED]\'' in content
+    assert '"password": "[REDACTED]"' in content
+    assert content.count("Authorization: [REDACTED]") == 2
+
+
+def test_message_content_redacts_quoted_values_with_embedded_quotes() -> None:
+    # 引號包住的值可能含有另一種引號，或跳脫過的引號，整段都要遮掉。
+    cases = (
+        ("password=\"p'ssw0rd\"", "p'ssw0rd", "ssw0rd"),
+        ("password: 'a\"bcd'", "a\"bcd", "bcd"),
+        (r'password="a\"bc"', 'a\\"bc', 'bc"'),
+    )
+    for content, value, fragment in cases:
+        redacted = session_service.redact_message_content(content)
+        assert value not in redacted
+        assert fragment not in redacted
+        assert "[REDACTED]" in redacted
+
+
+def test_message_content_redacts_escaped_json_and_secret_key_env() -> None:
+    content = session_service.redact_message_content(
+        r'{\"password\": \"hunter2\"}'
+        "\nSECRET_KEY=sk-live-12345\n"
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIKrXsKtnT\n"
+    )
+
+    assert "hunter2" not in content
+    assert "sk-live-12345" not in content
+    assert "wJalrXUtnFEMIKrXsKtnT" not in content
+    assert "[REDACTED]" in content
+
+
+def test_message_content_authorization_does_not_eat_next_line() -> None:
+    # 沒有 scheme 時，值只能吃到行尾，不能把下一行的第一個字當成 scheme 吃掉。
+    redacted = session_service.redact_message_content(
+        "Authorization: eyJabc\nNext line"
+    )
+
+    assert redacted == "Authorization: [REDACTED]\nNext line"
+
+
+def test_message_content_redaction_handles_long_whitespace_quickly() -> None:
+    # 關鍵字後面接長串空白時，分隔符不該二次方回溯。
+    for content in ("password" + " " * 19000, "authorization" + " " * 19000):
+        started = time.perf_counter()
+        redacted = session_service.redact_message_content(content)
+        assert time.perf_counter() - started < 0.5
+        assert redacted == content
 
 
 def test_message_public_normalizes_only_whitespace_entities() -> None:

@@ -4,7 +4,7 @@ import re
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.i18n import t
 from app.domain.username_policy import LinuxUsername
@@ -30,6 +30,16 @@ HOSTNAME_PREFIX_PATTERN = re.compile(
 )
 
 
+def require_unprivileged(value: bool) -> bool:
+    """教學環境的容器一律非特權，管理員也不例外；明說要特權的請求直接拒絕。
+
+    特權容器裡的 root 就是節點上的 root，而整班學生都拿得到 root 密碼。
+    """
+    if not value:
+        raise ValueError(t("course_env.node_privileged_not_allowed"))
+    return value
+
+
 class EnvironmentNodeIn(BaseModel):
     node_key: str = Field(min_length=1, max_length=80)
     source_type: Literal["template", "custom"] = "template"
@@ -46,6 +56,8 @@ class EnvironmentNodeIn(BaseModel):
     network: str = Field(default="lab-net", min_length=1, max_length=255)
     position_x: float = Field(default=80.0, ge=-5000, le=5000)
     position_y: float = Field(default=120.0, ge=-5000, le=5000)
+
+    check_unprivileged = field_validator("custom_unprivileged")(require_unprivileged)
 
     @model_validator(mode="after")
     def validate_source(self) -> "EnvironmentNodeIn":
@@ -151,6 +163,9 @@ class EnvironmentBasicsIn(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=2000)
     usage_scope: Literal["course", "quick_practice", "both"]
+    # 同時練習上限：沒帶就不動現值（前端的基礎資訊表單不提供這個欄位），
+    # 明帶整數才設定、明帶 null 才清除，發布後也照樣能調整
+    max_concurrent_sessions: int | None = Field(default=None, ge=1, le=500)
 
 
 class EnvironmentDraftIn(BaseModel):
@@ -165,7 +180,7 @@ class EnvironmentDraftIn(BaseModel):
     @model_validator(mode="after")
     def validate_size(self) -> "EnvironmentDraftIn":
         if len(self.model_dump_json().encode()) > MAX_DRAFT_BYTES:
-            raise ValueError("Draft exceeds 256 KiB")
+            raise ValueError(t("course_env.draft_too_large"))
         return self
 
 
@@ -177,4 +192,5 @@ __all__ = [
     "EnvironmentNodeIn",
     "EnvironmentPublicationIn",
     "EnvironmentUpdate",
+    "require_unprivileged",
 ]

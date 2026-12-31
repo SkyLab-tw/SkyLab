@@ -31,10 +31,11 @@ def test_parse_service_units_skips_blank_lines_and_caps_rows(monkeypatch) -> Non
 def test_parse_failed_services_filters_and_caps() -> None:
     rows = ["", "short row", "x.socket loaded failed failed Socket"]
     rows += [f"s{i}.service loaded failed failed Service {i}" for i in range(25)]
-    entries, skipped = gd.parse_failed_services("\n".join(rows))
+    entries, skipped, hit_cap = gd.parse_failed_services("\n".join(rows))
     assert skipped == 1
     assert len(entries) == gd.MAX_FAILED_SERVICES
     assert entries[0]["name"] == "s0.service"
+    assert hit_cap is True
 
 
 def test_parse_process_list_and_journal_skip_blank_lines() -> None:

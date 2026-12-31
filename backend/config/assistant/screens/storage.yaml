@@ -7,7 +7,7 @@ title: 儲存空間
 access: admin
 order: 370
 purpose: 各 Storage 的速度等級、使用者優先度與啟用狀態，放置時據此挑選磁碟。
-when_to_use: 要決定新機器的磁碟優先放在哪個 Storage，或暫停使用某個 Storage。
+when_to_use: 要決定新機器的磁碟優先放在哪個 Storage（例如 NVMe 或 SSD），或暫停使用某個 Storage。
 sections:
   - 儲存空間
 features:

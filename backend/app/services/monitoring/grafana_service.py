@@ -19,7 +19,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import jwt
@@ -157,12 +157,21 @@ async def resolve_proxy_headers(session: Session, token: str | None) -> dict[str
         return {}
     if payload.get("type") != SESSION_TOKEN_TYPE:
         return {}
-    try:
-        user = await run_in_threadpool(session.get, User, payload.get("sub"))
-    except Exception:
-        # sub 不是合法 UUID 等情況；簽章已驗過，實務上只會是舊格式或壞掉的 token
-        logger.debug("Grafana session lookup failed", exc_info=True)
+    # 先驗 sub 是合法 UUID：不是合法 UUID 的 token 直接視為無效，不查資料庫。
+    # 資料庫例外（斷線、連線池用盡）不是無效 token，要往外拋並記 ERROR，
+    # 不能被當成沒登入而只記 debug。
+    raw_sub = payload.get("sub")
+    if not isinstance(raw_sub, str):
         return {}
+    try:
+        user_id = UUID(raw_sub)
+    except ValueError:
+        return {}
+    try:
+        user = await run_in_threadpool(session.get, User, user_id)
+    except Exception:
+        logger.error("Grafana session lookup failed", exc_info=True)
+        raise
     headers = (
         _proxy_headers(user)
         if user is not None and _allowed(user, payload.get("ver"))

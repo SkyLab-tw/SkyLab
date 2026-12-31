@@ -21,11 +21,13 @@ import socket
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlsplit
 
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy import update
+from sqlalchemy.exc import NoInspectionAvailable
 from sqlmodel import Session
 
 from app.core.db import engine
@@ -53,6 +55,12 @@ MAX_FAILURES = 5
 REMINDER_REFRESH_ROUNDS = 3
 # 每位使用者每輪最多看幾筆任務（與 /ws/jobs 相同）
 SNAPSHOT_LIMIT = 20
+# 推播服務一般只接受約 4096 bytes 的內容；標題與內文以 UTF-8 bytes 截到
+# 安全長度，完整內容仍留在任務詳情。MAX_PUSH_PAYLOAD_BYTES 是最終防線：
+# 標題／內文截完後整份 JSON 仍超標時，再縮短內文。
+MAX_PUSH_TITLE_BYTES = 256
+MAX_PUSH_BODY_BYTES = 1024
+MAX_PUSH_PAYLOAD_BYTES = 3500
 
 
 def is_available() -> bool:
@@ -135,8 +143,76 @@ def check_endpoint(endpoint: str) -> EndpointVerdict:
     return EndpointVerdict.BLOCKED
 
 
+@dataclass(frozen=True)
+class _SubscriptionSnapshot:
+    """送出前取出的純資料快照：送出期間訂閱列被另一 session 刪除時，
+    送出與 failure_count 更新都不再碰 ORM 物件，避免 ObjectDeletedError
+    或 StaleDataError 中斷整批。"""
+
+    id: uuid.UUID
+    endpoint: str
+    p256dh: str
+    auth: str
+    language: str
+    failure_count: int
+
+
+def _snapshot_subscription(subscription: PushSubscription) -> _SubscriptionSnapshot:
+    return _SubscriptionSnapshot(
+        id=subscription.id,
+        endpoint=subscription.endpoint,
+        p256dh=subscription.p256dh,
+        auth=subscription.auth,
+        language=subscription.language,
+        failure_count=subscription.failure_count,
+    )
+
+
+def _is_orm_deleted(subscription: Any) -> bool:
+    # 只有「物件不是 ORM instance」（測試替身等）才視為未刪除；其他例外
+    # 交給呼叫端的 try 記錄，不在這裡吞掉。
+    try:
+        return bool(sa_inspect(subscription).was_deleted)
+    except NoInspectionAvailable:
+        return False
+
+
+def _update_failure_count(
+    session: Session, subscription_id: uuid.UUID, failure_count: int
+) -> bool:
+    """以 id 為條件更新 failure_count；影響 0 列表示訂閱已在別處退訂。"""
+    result = session.execute(
+        update(PushSubscription)
+        .where(PushSubscription.id == subscription_id)
+        .values(failure_count=failure_count)
+    )
+    return (result.rowcount or 0) > 0
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _bounded_payload(message: PushMessage) -> dict[str, str]:
+    payload = message.to_payload()
+    payload["title"] = _truncate_utf8(payload["title"], MAX_PUSH_TITLE_BYTES)
+    payload["body"] = _truncate_utf8(payload["body"], MAX_PUSH_BODY_BYTES)
+    while (
+        len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        > MAX_PUSH_PAYLOAD_BYTES
+        and payload["body"]
+    ):
+        payload["body"] = _truncate_utf8(
+            payload["body"], max(0, len(payload["body"].encode("utf-8")) - 256)
+        )
+    return payload
+
+
 def _send_one(
-    subscription: PushSubscription,
+    subscription: PushSubscription | _SubscriptionSnapshot,
     message: PushMessage,
     *,
     private_key_pem: str,
@@ -171,7 +247,7 @@ def _send_one(
                 "endpoint": subscription.endpoint,
                 "keys": {"p256dh": subscription.p256dh, "auth": subscription.auth},
             },
-            data=json.dumps(message.to_payload(), ensure_ascii=False),
+            data=json.dumps(_bounded_payload(message), ensure_ascii=False),
             vapid_private_key=Vapid.from_pem(private_key_pem.encode("ascii")),
             # webpush() 會把 aud／exp 塞進這個 dict，每次都要給新的
             vapid_claims={"sub": subject},
@@ -209,49 +285,76 @@ def send_messages(
     config = push_repo.get_web_push_config(session=session)
     private_key_pem = push_repo.get_vapid_private_key(session=session, config=config)
     dead: list[uuid.UUID] = []
+    # 失敗計數先收集、迴圈結束後才寫回：送出期間每筆都要等推播服務回應
+    # （各最長 PUSH_TIMEOUT_SECONDS），若邊送邊 UPDATE，行列鎖會一直握到
+    # 所有訂閱送完，使用者退訂或改密碼清訂閱的 DELETE 會被卡住。
+    pending_failure_counts: list[tuple[uuid.UUID, int]] = []
 
     for subscription in subscriptions:
-        # 同一輪 tick 會拿同一份清單連送多則；前一則已刪掉的失效訂閱不能再送、
-        # 也不能把 failure_count 寫回已刪除的列（session.add 會直接丟例外）
-        if sa_inspect(subscription).was_deleted:
+        # 同一輪 tick 會拿同一份清單連送多則；前一則已刪掉的失效訂閱不能再送。
+        # 送出前先取純資料快照，送出期間另一 session 刪掉該列時，後續更新
+        # 以 id 為條件、影響 0 列就視為已退訂，不讓一筆訂閱中斷整批。
+        try:
+            if _is_orm_deleted(subscription):
+                continue
+            snapshot = _snapshot_subscription(subscription)
+        except Exception:
+            logger.exception("Skipping unreadable push subscription")
             continue
-        # 訂閱當下已檢查過白名單，但修正前就存好的訂閱沒有；送出前一律重判，
-        # 不在白名單內（任意公網主機、非 443 埠、格式殘缺）直接刪除不送。
-        if not is_allowed_push_endpoint(subscription.endpoint):
-            logger.warning(
-                "Dropping push subscription %s: endpoint not allowed", subscription.id
+        try:
+            # 訂閱當下已檢查過白名單，但修正前就存好的訂閱沒有；送出前一律重判，
+            # 不在白名單內（任意公網主機、非 443 埠、格式殘缺）直接刪除不送。
+            if not is_allowed_push_endpoint(snapshot.endpoint):
+                logger.warning(
+                    "Dropping push subscription %s: endpoint not allowed", snapshot.id
+                )
+                dead.append(snapshot.id)
+                continue
+            if isinstance(message_for_language, PushMessage):
+                message = message_for_language
+            else:
+                message = (
+                    message_for_language.get(normalize_language(snapshot.language))
+                    or message_for_language.get(DEFAULT_LANGUAGE)
+                    or next(iter(message_for_language.values()))
+                )
+            ok, status = _send_one(
+                snapshot,
+                message,
+                private_key_pem=private_key_pem,
+                subject=config.subject,
             )
-            dead.append(subscription.id)
-            continue
-        if isinstance(message_for_language, PushMessage):
-            message = message_for_language
-        else:
-            message = (
-                message_for_language.get(normalize_language(subscription.language))
-                or message_for_language[DEFAULT_LANGUAGE]
+            if ok:
+                report.sent += 1
+                if snapshot.failure_count:
+                    pending_failure_counts.append((snapshot.id, 0))
+                continue
+            # 404／410：推播服務說這個訂閱已經不存在（使用者退訂、清了瀏覽器資料）
+            if status in (404, 410):
+                dead.append(snapshot.id)
+                continue
+            # 413：內容過大被推播服務拒收，是內容問題不是訂閱故障，不累計。
+            if status == 413:
+                continue
+            new_failure_count = snapshot.failure_count + 1
+            if new_failure_count >= MAX_FAILURES:
+                dead.append(snapshot.id)
+            else:
+                pending_failure_counts.append((snapshot.id, new_failure_count))
+        except Exception:
+            logger.exception(
+                "Web Push delivery failed for subscription %s", snapshot.id
             )
-        ok, status = _send_one(
-            subscription,
-            message,
-            private_key_pem=private_key_pem,
-            subject=config.subject,
-        )
-        if ok:
-            report.sent += 1
-            if subscription.failure_count:
-                subscription.failure_count = 0
-                session.add(subscription)
-            continue
-        # 404／410：推播服務說這個訂閱已經不存在（使用者退訂、清了瀏覽器資料）
-        if status in (404, 410):
-            dead.append(subscription.id)
-            continue
-        subscription.failure_count += 1
-        if subscription.failure_count >= MAX_FAILURES:
-            dead.append(subscription.id)
-        else:
-            session.add(subscription)
+            try:
+                session.rollback()
+            except Exception:
+                logger.exception(
+                    "Web Push rollback failed for subscription %s", snapshot.id
+                )
 
+    # 全部送完才集中寫回失敗計數並 commit，鎖只在這段短暫的寫入期間持有。
+    for subscription_id, failure_count in pending_failure_counts:
+        _update_failure_count(session, subscription_id, failure_count)
     session.commit()
     if dead:
         report.removed = push_repo.delete_subscriptions_by_ids(
@@ -305,14 +408,33 @@ def reset_tick_state() -> None:
     _tick_state.round_index = 0
 
 
-def _job_messages_by_language(job: Any) -> dict[str, PushMessage] | None:
-    messages: dict[str, PushMessage] = {}
-    for lang in SUPPORTED_LANGUAGES:
-        message = push_policy.job_message(job, lang)
-        if message is None:
-            return None
-        messages[lang] = message
-    return messages
+def _subscription_languages(subscriptions: list[Any]) -> list[str]:
+    languages: list[str] = []
+    for subscription in subscriptions:
+        try:
+            language = normalize_language(subscription.language)
+        except Exception:
+            language = DEFAULT_LANGUAGE
+        if language not in languages:
+            languages.append(language)
+    return languages or [DEFAULT_LANGUAGE]
+
+
+@contextmanager
+def _request_language(language: str) -> Iterator[None]:
+    """背景迴圈沒有請求 context：暫時把語言切到目標語言再取提醒文案，
+    取完還原，避免影響同一行程的其他工作。"""
+    from app.core.request_context import (
+        get_request_context,
+        set_request_context,
+    )
+
+    previous = get_request_context()
+    try:
+        set_request_context(replace(previous, language=language))
+        yield
+    finally:
+        set_request_context(previous)
 
 
 def _process_user(
@@ -329,30 +451,83 @@ def _process_user(
     from app.services.jobs import jobs_service
 
     sent = 0
-    # own_only：管理員也只在 SQL 層取本人任務，否則全站任務先截到 SNAPSHOT_LIMIT，
-    # 管理員自己剛結束的任務會被擠掉而漏推
-    snapshot = jobs_service.list_recent_for_user(
-        session=session, user=user, limit=SNAPSHOT_LIMIT, own_only=True
-    )
-    own_jobs = [job for job in snapshot.items if job.user_id == user.id]
-    transitions, state.jobs = push_policy.diff_job_snapshot(own_jobs, state.jobs)
-    for job in transitions:
-        messages = _job_messages_by_language(job)
-        if messages is None:
-            continue
-        sent += send_messages(
-            session=session, subscriptions=subscriptions, message_for_language=messages
-        ).sent
-
-    if include_reminders:
-        reminders = reminder_service.list_student_reminders(session, user_id=user.id)
-        fresh, state.reminders = push_policy.diff_reminders(reminders, state.reminders)
-        for reminder in fresh:
+    # 依訂閱語言各取一份快照：任務標題與訊息在 jobs_service 產生時就依
+    # 語言翻譯，背景迴圈沒有請求語言，只取一份會讓其他語言的訂閱收到
+    # 預設語言的內文。轉換判斷只看狀態與時間，各語言共用同一份上一輪
+    # 基準，所以每種語言都拿上一輪基準比對，基準只更新一次。
+    languages = _subscription_languages(subscriptions)
+    baseline = state.jobs
+    transitions_by_language: dict[str, list[Any]] = {}
+    next_baseline = baseline
+    for language in languages:
+        # own_only：管理員也只在 SQL 層取本人任務，否則全站任務先截到
+        # SNAPSHOT_LIMIT，管理員自己剛結束的任務會被擠掉而漏推
+        snapshot = jobs_service.list_recent_for_user(
+            session=session,
+            user=user,
+            limit=SNAPSHOT_LIMIT,
+            own_only=True,
+            lang=language,
+        )
+        own_jobs = [job for job in snapshot.items if job.user_id == user.id]
+        transitions, next_baseline = push_policy.diff_job_snapshot(
+            own_jobs, baseline
+        )
+        transitions_by_language[language] = transitions
+    state.jobs = next_baseline
+    transition_ids: list[str] = []
+    for transitions in transitions_by_language.values():
+        for job in transitions:
+            if job.id not in transition_ids:
+                transition_ids.append(job.id)
+    for job_id in transition_ids:
+        messages: dict[str, PushMessage] = {}
+        for language, transitions in transitions_by_language.items():
+            localized = next(
+                (job for job in transitions if job.id == job_id), None
+            )
+            if localized is None:
+                continue
+            message = push_policy.job_message(localized, language)
+            if message is not None:
+                messages[language] = message
+        if messages:
             sent += send_messages(
                 session=session,
                 subscriptions=subscriptions,
-                message_for_language=push_policy.reminder_message(reminder),
+                message_for_language=messages,
             ).sent
+
+    if include_reminders:
+        # 提醒文案由 reminder_service 依請求語言產生；背景迴圈沒有請求
+        # context，所以依訂閱實際出現的語言各取一份，以 id 對應後逐語言送出。
+        by_language: dict[str, dict[str, Any]] = {}
+        for language in _subscription_languages(subscriptions):
+            with _request_language(language):
+                reminders = reminder_service.list_student_reminders(
+                    session, user_id=user.id
+                )
+            by_language[language] = {reminder.id: reminder for reminder in reminders}
+        representative = (
+            DEFAULT_LANGUAGE
+            if DEFAULT_LANGUAGE in by_language
+            else next(iter(by_language))
+        )
+        fresh, state.reminders = push_policy.diff_reminders(
+            list(by_language[representative].values()), state.reminders
+        )
+        for reminder in fresh:
+            messages: dict[str, PushMessage] = {}
+            for language, by_id in by_language.items():
+                localized = by_id.get(reminder.id)
+                if localized is not None:
+                    messages[language] = push_policy.reminder_message(localized)
+            if messages:
+                sent += send_messages(
+                    session=session,
+                    subscriptions=subscriptions,
+                    message_for_language=messages,
+                ).sent
     return sent
 
 
@@ -408,7 +583,9 @@ def push_notifier_leader_gate() -> Iterator[bool]:
         scheduler_leader_lock,
     )
 
-    with scheduler_leader_lock(PUSH_NOTIFIER_LEADER_LOCK_KEY) as is_leader:
+    with scheduler_leader_lock(
+        PUSH_NOTIFIER_LEADER_LOCK_KEY, use_lease=True
+    ) as is_leader:
         if not is_leader:
             reset_tick_state()
         yield is_leader
@@ -422,22 +599,35 @@ async def run_push_notifier(stop_event: asyncio.Event) -> None:
     """
     from app.domain.scheduling.models import ScheduledTask
     from app.domain.scheduling.runner import run_polling_scheduler
-    from app.services.monitoring.heartbeat_service import HeartbeatObserver
+    from app.services.monitoring.heartbeat_service import HeartbeatObserver, forget_loop
+    from app.services.scheduling.leader import (
+        PUSH_NOTIFIER_LEADER_LOCK_KEY,
+        release_leader_lease,
+    )
 
     if not is_available():
+        # 迴圈不啟動就清掉舊的心跳，否則 web_push 會在 7 天 TTL 內被判停擺。
+        await forget_loop("web_push")
         logger.info("pywebpush not installed; Web Push notifier disabled")
         return
-    await run_polling_scheduler(
-        stop_event=stop_event,
-        interval_seconds=PUSH_POLL_SECONDS,
-        tasks=[
-            ScheduledTask(
-                name="process_push_notifications", handler=process_push_notifications
-            )
-        ],
-        leader_gate=push_notifier_leader_gate,
-        observer=HeartbeatObserver("web_push", interval_seconds=PUSH_POLL_SECONDS),
-    )
+    try:
+        await run_polling_scheduler(
+            stop_event=stop_event,
+            interval_seconds=PUSH_POLL_SECONDS,
+            tasks=[
+                ScheduledTask(
+                    name="process_push_notifications",
+                    handler=process_push_notifications,
+                )
+            ],
+            leader_gate=push_notifier_leader_gate,
+            observer=HeartbeatObserver(
+                "web_push", interval_seconds=PUSH_POLL_SECONDS
+            ),
+        )
+    finally:
+        # 正常關機就釋放自己持有的租約，別的副本不必等期限到期才能接手。
+        release_leader_lease(PUSH_NOTIFIER_LEADER_LOCK_KEY)
 
 
 __all__ = [

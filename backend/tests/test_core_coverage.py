@@ -191,6 +191,134 @@ def test_init_sentry_initializes_once(monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls[1] == ("tag", ("component", "worker"))
 
 
+def test_init_sentry_disables_request_body_and_local_variables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """請求內文與堆疊區域變數預設會外流明文密碼，初始化時必須關掉。"""
+    calls: list[tuple[str, Any]] = []
+    monkeypatch.setattr(sentry, "_state", {"initialized": False})
+    monkeypatch.setattr(settings, "SENTRY_DSN", "https://key@sentry.example/1")
+    monkeypatch.setattr(settings, "SENTRY_RELEASE", "")
+    monkeypatch.setattr(
+        sentry.sentry_sdk, "init", lambda **kwargs: calls.append(("init", kwargs))
+    )
+    monkeypatch.setattr(
+        sentry.sentry_sdk, "set_tag", lambda k, v: calls.append(("tag", (k, v)))
+    )
+
+    assert sentry.init_sentry("backend") is True
+
+    init_kwargs = calls[0][1]
+    assert init_kwargs["max_request_body_size"] == "never"
+    assert init_kwargs["include_local_variables"] is False
+    assert callable(init_kwargs["before_send"])
+    assert callable(init_kwargs["before_send_transaction"])
+    scrubber = init_kwargs["event_scrubber"]
+    assert scrubber.recursive is True
+    for key in ("current_password", "new_password", "login_password", "plain_text"):
+        assert key in scrubber.denylist
+
+
+def test_before_send_scrubs_passwords_frame_vars_and_query_tokens() -> None:
+    event: dict[str, Any] = {
+        "request": {
+            "data": {
+                "current_password": "old-secret",
+                "new_password": "new-secret",
+                "username": "alice",
+                "nested": {
+                    "login_password": "machine-secret",
+                    "plain_text": "machine-secret",
+                    "keep": 1,
+                },
+            },
+            "query_string": "token=eyJfake&vnc_ticket=abc&events=1",
+        },
+        "exception": {
+            "values": [
+                {
+                    "stacktrace": {
+                        "frames": [
+                            {
+                                "lineno": 1,
+                                "vars": {
+                                    "body": "UpdatePassword(current_password='old-secret')",
+                                    "login_password": "machine-secret",
+                                },
+                            }
+                        ]
+                    }
+                }
+            ]
+        },
+        "extra": {"api_key": "key-secret", "note": "ok"},
+    }
+
+    assert sentry._before_send(event) is event
+
+    data = event["request"]["data"]
+    assert data["current_password"] == "[Filtered]"
+    assert data["new_password"] == "[Filtered]"
+    assert data["nested"]["login_password"] == "[Filtered]"
+    assert data["nested"]["plain_text"] == "[Filtered]"
+    assert data["nested"]["keep"] == 1
+    assert data["username"] == "alice"
+    assert event["request"]["query_string"] == "events=1"
+    frame = event["exception"]["values"][0]["stacktrace"]["frames"][0]
+    assert "vars" not in frame
+    assert event["extra"]["api_key"] == "[Filtered]"
+    assert event["extra"]["note"] == "ok"
+
+
+def test_before_send_transaction_drops_token_only_query_string() -> None:
+    event: dict[str, Any] = {
+        "request": {"query_string": "token=eyJfake&vnc_ticket=abc"},
+    }
+
+    assert sentry._before_send_transaction(event) is event
+    assert "query_string" not in event["request"]
+
+
+def test_before_send_drops_whole_query_string_for_ws_requests() -> None:
+    """WebSocket 握手的 query string 帶 access token 與 VNC ticket，
+    無論參數名稱是否敏感，/ws/ 請求的整段查詢字串都不可送出。"""
+    event: dict[str, Any] = {
+        "request": {
+            "url": "ws://localhost/ws/vnc/100",
+            "query_string": "token=eyJfake&vnc_ticket=abc&events=1&innocuous=1",
+        },
+    }
+
+    assert sentry._before_send(event) is event
+    assert "query_string" not in event["request"]
+    assert event["request"]["url"] == "ws://localhost/ws/vnc/100"
+
+
+def test_before_send_transaction_strips_query_from_ws_url() -> None:
+    event: dict[str, Any] = {
+        "request": {
+            "url": "ws://localhost/ws/terminal/7?token=eyJfake&events=1",
+            "query_string": "token=eyJfake&events=1",
+        },
+    }
+
+    assert sentry._before_send_transaction(event) is event
+    assert "query_string" not in event["request"]
+    assert event["request"]["url"] == "ws://localhost/ws/terminal/7"
+
+
+def test_before_send_keeps_non_sensitive_query_for_http_requests() -> None:
+    event: dict[str, Any] = {
+        "request": {
+            "url": "https://example.test/api/v1/users/me",
+            "query_string": "page=2&token=eyJfake",
+        },
+    }
+
+    assert sentry._before_send(event) is event
+    assert event["request"]["query_string"] == "page=2"
+
+
 # ---------------------------------------------------------------- logging
 
 

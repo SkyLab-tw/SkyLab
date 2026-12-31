@@ -238,7 +238,9 @@ class FakeSession:
         return self.template
 
     def exec(self, stmt: Any) -> Any:
-        return SimpleNamespace(all=lambda: list(self.children))
+        return SimpleNamespace(
+            all=lambda: list(self.children), first=lambda: None, one=lambda: 0
+        )
 
     def add(self, obj: Any) -> None:
         self.added.append(obj)
@@ -346,7 +348,8 @@ def test_delete_template_enqueues_without_children(
     assert template.trashed_at is not None
     assert captured == {}
 
-    # 回收桶的永久刪除才排 PVE 的刪除工作；先移出回收桶，失敗時範本回到清單上
+    # 回收桶的永久刪除才排 PVE 的刪除工作；等待期間範本留在回收桶裡，
+    # 不以 ready 重新公開，刪除失敗時才會移出回收桶回到清單上
     record = template_service.purge_template(
         session=session,  # type: ignore[arg-type]
         template=template,
@@ -354,8 +357,9 @@ def test_delete_template_enqueues_without_children(
     )
 
     assert record == "task-record"
-    assert template.trashed_at is None
+    assert template.trashed_at is not None
     assert captured["task_type"] == template_service.TASK_DELETE
+    assert captured["job_id"] == f"template_delete:{template.id}"
     assert captured["user_id"] == user.id
     assert captured["payload"]["pve_vmid"] == template.pve_vmid
 
@@ -612,12 +616,24 @@ def test_strip_hostpci_deletes_all_present_slots(
 
 
 def test_strip_hostpci_skips_lxc(monkeypatch: pytest.MonkeyPatch) -> None:
-    def boom(*a: Any, **kw: Any) -> None:
-        raise AssertionError("lxc must not touch PVE config")
+    # 記錄呼叫而不是在替身裡拋錯：_strip_hostpci_for_convert 會把 PVE 例外
+    # 記成 warning 吞掉，拋 AssertionError 的測試永遠不會失敗。
+    calls: list[tuple[str, Any]] = []
 
-    monkeypatch.setattr(template_service.proxmox_ops, "get_config", boom)
+    def record_get_config(*a: Any, **kw: Any) -> dict[str, Any]:
+        calls.append(("get_config", a))
+        return {}
 
-    template_service._strip_hostpci_for_convert("pve1", 9001, "lxc")
+    def record_update_config(*a: Any, **kw: Any) -> None:
+        calls.append(("update_config", a))
+
+    monkeypatch.setattr(template_service.proxmox_ops, "get_config", record_get_config)
+    monkeypatch.setattr(
+        template_service.proxmox_ops, "update_config", record_update_config
+    )
+
+    assert template_service._strip_hostpci_for_convert("pve1", 9001, "lxc") is True
+    assert calls == []
 
 
 def test_strip_hostpci_noop_without_devices(
@@ -628,13 +644,17 @@ def test_strip_hostpci_noop_without_devices(
         "get_config",
         lambda node, vmid, rt: {"net0": "virtio=AA:BB:CC:DD:EE:FF"},
     )
+    calls: list[tuple[Any, ...]] = []
 
-    def boom(*a: Any, **kw: Any) -> None:
-        raise AssertionError("update_config must not be called without hostpci")
+    def record_update_config(*a: Any, **kw: Any) -> None:
+        calls.append(a)
 
-    monkeypatch.setattr(template_service.proxmox_ops, "update_config", boom)
+    monkeypatch.setattr(
+        template_service.proxmox_ops, "update_config", record_update_config
+    )
 
-    template_service._strip_hostpci_for_convert("pve1", 9001, "qemu")
+    assert template_service._strip_hostpci_for_convert("pve1", 9001, "qemu") is True
+    assert calls == []
 
 
 def test_strip_hostpci_tolerates_pve_failure(

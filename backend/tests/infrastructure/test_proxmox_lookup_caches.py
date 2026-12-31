@@ -14,6 +14,7 @@ import pytest
 from app.exceptions import NotFoundError
 from app.infrastructure.proxmox import operations as ops
 from app.infrastructure.proxmox import settings as pve_settings
+from tests.utils.pve_cluster import FakeClusterApi
 
 
 class _Listing:
@@ -23,7 +24,9 @@ class _Listing:
         self.vms = vms
         self.calls = 0
 
-    def __call__(self, fetch: Any, *, what: str) -> list[tuple[int | None, list[dict]]]:
+    def __call__(
+        self, fetch: Any, *, what: str, raise_on_partial: bool = False
+    ) -> list[tuple[int | None, list[dict]]]:
         self.calls += 1
         return [(1, [dict(vm) for vm in self.vms])]
 
@@ -67,7 +70,13 @@ def test_newly_created_vm_is_found_despite_cache(listing: _Listing) -> None:
     assert listing.calls == 2
 
 
-def test_not_found_is_decided_on_a_fresh_listing(listing: _Listing) -> None:
+def test_not_found_is_decided_on_a_fresh_listing(
+    listing: _Listing, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ops, "_registered_connection_ids", lambda: [1])
+    monkeypatch.setattr(
+        ops, "get_proxmox_api", lambda _key: FakeClusterApi(listing.vms)
+    )
     ops.find_resource(100)
     with pytest.raises(NotFoundError):
         ops.find_resource(999, strict=True)
@@ -131,6 +140,8 @@ def test_next_vmid_always_reads_a_fresh_listing(
 
     monkeypatch.setattr(ops, "get_proxmox_api", lambda key=None: _Api())
     monkeypatch.setattr(ops, "_db_claimed_vmids", set)
+    monkeypatch.setattr(ops, "_db_template_vmids", set)
+    monkeypatch.setattr(ops, "_registered_connection_ids", lambda: [])
 
     ops.list_all_resources()
     listing.vms.append({"vmid": 101, "node": "pve1", "type": "qemu", "pool": "SkyLab"})

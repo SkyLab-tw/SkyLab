@@ -6,6 +6,7 @@
   "ip.forward_port_range_invalid": "對外 port 配號池必須落在 1024–65535，且起始不可大於結束",
   "ip.forward_public_host_too_long": "入口主機名稱過長（最多 255 字元）",
   "ip.invalid_vlan_tag": "VLAN ID 必須介於 1–4094，不使用 VLAN 請留空",
+  "ip.invalid_bridge_name": "Bridge 名稱無效：只能使用英數字、底線、點與連字號，且長度為 1–50 字元",
   "ip.cidr_prefix_too_short": "子網範圍過大，前綴長度至少要 /{min_prefix}",
   "cloudflare.decrypt_token_failed": "無法解密儲存的 Cloudflare API Token：加密金鑰已變更，請重新儲存 Cloudflare 設定",
   "gateway.decrypt_private_key_failed": "無法解密儲存的 SSH 私鑰：加密金鑰已變更，請重新產生並儲存 Gateway SSH 金鑰對",

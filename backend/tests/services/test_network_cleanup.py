@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +11,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.core.config import settings
-from app.models import IpAllocation
+from app.models import IpAllocation, TeachingClass, TeachingClassStatus
 from app.schemas.firewall import PortSpec
 from app.services.network import (
     cloudflare_service,
@@ -167,13 +168,24 @@ def test_release_ip_restores_quick_practice_reservation_purpose(
 
 
 def test_release_ip_restores_class_reservation_purpose(db_session: Session) -> None:
+    # 還在上課的班級才會把釋放的 IP 還原成預留
+    teaching_class = TeachingClass(
+        owner_id=uuid.uuid4(),
+        name="網路實習",
+        code="NET101",
+        term="115-1",
+        start_date=date(2026, 9, 1),
+        end_date=date(2027, 1, 15),
+        status=TeachingClassStatus.active,
+    )
+    db_session.add(teaching_class)
     db_session.add(
         IpAllocation(
             ip_address="10.0.0.31",
             purpose="vm",
             vmid=131,
             reservation_key="class:node-a:user",
-            teaching_class_id=uuid.uuid4(),
+            teaching_class_id=teaching_class.id,
         )
     )
     db_session.commit()

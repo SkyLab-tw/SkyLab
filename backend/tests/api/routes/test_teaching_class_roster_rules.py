@@ -18,6 +18,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.api.routes import teaching_classes as routes
 from app.core.config import settings
+from app.exceptions import BadRequestError
 from app.models import (
     TeachingClass,
     TeachingClassStatus,
@@ -30,7 +31,7 @@ from app.models import (
 )
 from app.models.registration_policy import RegistrationPolicy
 from app.schemas.teaching_class import StudentAdd, StudentGroupImport
-from app.services.teaching import class_late_join_service
+from app.services.teaching import class_late_join_service, class_roster_service
 from app.services.user import roster_invite_service
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
@@ -342,6 +343,23 @@ def test_account_that_appears_while_inviting_follows_the_roster_rules(db, monkey
     assert _roster(db, item) == [teacher.id]
 
 
+def test_stale_enrolled_read_does_not_duplicate_or_fail(db, monkeypatch):
+    """兩個請求同時加同一位學生：後一個讀到舊名單時，寫入不應撞唯一鍵整批失敗。"""
+    item = _class(db)
+    student = _user(db, "s1@school.edu")
+    assert _add(db, item, ["s1@school.edu"])["added"] == 1
+
+    # 模擬第二個請求在第一個 commit 之前讀名單：看到空名單
+    monkeypatch.setattr(
+        class_roster_service, "_enrolled_user_ids", lambda _session, _class_id: set()
+    )
+
+    result = _add(db, item, ["s1@school.edu"])
+
+    assert result["added"] == 0
+    assert _roster(db, item) == [student.id]
+
+
 def test_disabled_account_that_appears_while_inviting_is_refused(db, monkeypatch):
     item = _class(db)
     _account_appears_while_inviting(monkeypatch, db, "x@school.edu", is_active=False)
@@ -351,3 +369,81 @@ def test_disabled_account_that_appears_while_inviting_is_refused(db, monkeypatch
     assert result["unavailable"] == [{"email": "x@school.edu", "reason": "inactive"}]
     assert _roster(db, item) == []
     assert _accounts(db) == ["x@school.edu"]
+
+
+def test_locked_planning_class_refuses_service_level_roster_changes(db):
+    """送出建機途中（status 仍是 planning、locked_at 已寫）名單不能再改。
+
+    路由層的預檢擋得住一般請求，服務層自己也要擋：直接呼叫
+    ``class_roster_service`` 時，鎖住重讀後看到 ``locked_at`` 就拒絕。
+    """
+    item = _class(db)
+    _user(db, "new@school.edu")
+    item.locked_at = get_datetime_utc()
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+
+    with pytest.raises(BadRequestError):
+        class_roster_service.add_students(
+            db,
+            item=item,
+            emails=["new@school.edu"],
+            invite=False,
+            actor=TEACHER,
+        )
+    with pytest.raises(BadRequestError):
+        class_roster_service.import_group(db, item=item, group_id=uuid.uuid4())
+
+    assert _roster(db, item) == []
+
+
+def test_enroll_skips_duplicate_without_failing_the_batch() -> None:
+    """重查仍漏掉剛 commit 的列時，撞唯一鍵只跳過那一筆，其他人照常加入。"""
+    from sqlalchemy.exc import IntegrityError
+
+    dupe_id = uuid.uuid4()
+    ok_id = uuid.uuid4()
+
+    class _Savepoint:
+        def __init__(self, session: "_FakeEnrollSession") -> None:
+            self.session = session
+
+        def __enter__(self) -> "_Savepoint":
+            return self
+
+        def __exit__(self, exc_type: object, *_args: object) -> bool:
+            if exc_type is not None:
+                self.session.pending.clear()
+            return False
+
+    class _FakeEnrollSession:
+        def __init__(self) -> None:
+            self.pending: list[object] = []
+            self.flushed: list[object] = []
+
+        def exec(self, _stmt: object) -> SimpleNamespace:
+            return SimpleNamespace(first=lambda: None)
+
+        def add(self, obj: object) -> None:
+            self.pending.append(obj)
+
+        def flush(self) -> None:
+            if any(getattr(row, "user_id", None) == dupe_id for row in self.pending):
+                raise IntegrityError("INSERT", {}, Exception("duplicate key"))
+            self.flushed.extend(self.pending)
+            self.pending.clear()
+
+        def begin_nested(self) -> _Savepoint:
+            return _Savepoint(self)
+
+    session = _FakeEnrollSession()
+    added = class_roster_service._enroll(
+        session,  # type: ignore[arg-type]
+        SimpleNamespace(id=uuid.uuid4()),  # type: ignore[arg-type]
+        [SimpleNamespace(id=dupe_id), SimpleNamespace(id=ok_id)],  # type: ignore[arg-type]
+    )
+
+    assert added == 1
+    assert [row.user_id for row in session.flushed] == [ok_id]  # type: ignore[attr-defined]
+    assert session.pending == []

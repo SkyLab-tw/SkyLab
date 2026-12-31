@@ -64,6 +64,20 @@ class _Gate:
         self.record.exits.append((threading.get_ident(), args))
 
 
+class _ExhaustedGate:
+    """腳本外的第 N+1 輪 gate：只負責讓迴圈停下來，不留任何紀錄。
+
+    stop 要在最後一輪的任務跑完之後才設；若在最後一輪開始前就設，
+    runner 會在每個任務前檢查 stop 而跳過整輪。
+    """
+
+    def __enter__(self) -> bool:
+        raise RuntimeError("script exhausted")
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
 class _Observer:
     def __init__(self, record: Record, breaks: bool) -> None:
         self.record = record
@@ -126,18 +140,43 @@ def _run(script: Script, *, with_gate: bool = True) -> Record:
         stop = asyncio.Event()
         last = len(script.gates) - 1
 
-        def gate_factory() -> _Gate:
+        def gate_factory() -> _Gate | _ExhaustedGate:
             record.tick += 1
-            if record.tick >= last:
-                stop.set()  # 這一輪跑完就結束迴圈
+            if record.tick > last:
+                # 腳本的每一輪都跑完之後才停；stop 設在下一輪開始時，
+                # 這一輪的任務不能被 stop 檢查跳過。
+                stop.set()
+                return _ExhaustedGate()
             return _Gate(script.gates[record.tick], record)
 
         class _Stopper(_Observer):
             async def on_tick(self, *, is_leader: bool) -> None:
                 record.tick += 1
-                if record.tick >= last:
+                if record.tick == last and task_count == 0:
+                    # 沒有任務時 on_tick 就是本輪最後一個動作，之後才停。
                     stop.set()
                 await super().on_tick(is_leader=is_leader)
+
+            async def on_task(
+                self,
+                task_name: str,
+                *,
+                ok: bool,
+                duration_seconds: float,
+                error: BaseException | None,
+            ) -> None:
+                if record.tick == last:
+                    index = int(task_name.rsplit("-", 1)[1])
+                    # 最後一個任務跑完、或資料庫斷線會停掉本輪剩下任務，
+                    # 這兩種情況之後本輪都不會再跑任務，才停迴圈。
+                    if index == task_count - 1 or isinstance(error, OperationalError):
+                        stop.set()
+                await super().on_task(
+                    task_name,
+                    ok=ok,
+                    duration_seconds=duration_seconds,
+                    error=error,
+                )
 
         observer = (
             _Observer(record, script.observer_breaks)
@@ -259,10 +298,14 @@ def test_observer_sees_every_tick_and_task_and_cannot_stop_the_loop(script: Scri
 def test_database_outage_is_logged_once_per_outage(script: Script) -> None:
     """資料庫斷線只在剛斷的那一次記警告、恢復時記一次，不會每輪刷一次。"""
     record = _run(script)
-    events: list[bool] = []  # True＝資料庫可用的證據（任務成功），False＝斷線
+    events: list[bool] = []  # True＝資料庫可用的證據，False＝斷線
     for tick, gate in enumerate(script.gates):
         if gate == "db_down":
             events.append(False)
+        elif gate == "follower":
+            # 非 leader 也進得了 gate 就證明資料庫連得上，runner 會清除
+            # 斷線旗標並記恢復；leader 進得來還要看任務成不成功。
+            events.append(True)
         elif gate == "leader":
             for outcome in script.tasks[tick]:
                 if outcome == "db_down":

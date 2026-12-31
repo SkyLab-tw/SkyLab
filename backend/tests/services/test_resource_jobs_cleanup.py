@@ -100,9 +100,10 @@ _CLEANUP_ORDER = [
 ]
 
 
-def test_orphan_cleanup_runs_shared_steps_then_consumes_request(
+def test_orphan_cleanup_consumes_request_first_then_runs_shared_steps(
     monkeypatch: pytest.MonkeyPatch, cleanup_calls: list[str]
 ) -> None:
+    # 比照 delete()：先標記申請單已消耗並 commit，再做外部清理（M-270）
     monkeypatch.setattr(
         resource_service.resource_repo,
         "get_resource_by_vmid",
@@ -113,7 +114,38 @@ def test_orphan_cleanup_runs_shared_steps_then_consumes_request(
         session=MagicMock(), vmid=301, user_id=uuid.uuid4()
     )
 
-    assert cleanup_calls == [*_CLEANUP_ORDER, "consume", "log"]
+    assert cleanup_calls == ["consume", *_CLEANUP_ORDER, "log"]
+
+
+def test_orphan_cleanup_marks_request_consumed_with_commit_before_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 孤兒清理的外部清理（Gateway／NAT）可能花數秒或拋錯：申請單
+    # 必須先以 commit=True 標成已消耗，排程器重讀 DB 才不會把這台
+    # 消失的機器重新 clone 出來
+    calls: list[tuple[str, Any]] = []
+
+    def _mark(**kw: Any) -> None:
+        calls.append(("mark", kw.get("commit")))
+
+    def _cleanup(**_kw: Any) -> None:
+        calls.append(("cleanup", None))
+        raise RuntimeError("gateway down")
+
+    monkeypatch.setattr(
+        resource_service.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: None,
+    )
+    monkeypatch.setattr(resource_service, "mark_linked_request_consumed", _mark)
+    monkeypatch.setattr(resource_service, "_cleanup_after_resource_removed", _cleanup)
+
+    with pytest.raises(RuntimeError, match="gateway down"):
+        resource_service.delete_orphan_db_record(
+            session=MagicMock(), vmid=304, user_id=uuid.uuid4()
+        )
+
+    assert calls == [("mark", True), ("cleanup", None)]
 
 
 def test_delete_consumes_request_first_then_runs_shared_steps(
@@ -144,9 +176,11 @@ def test_delete_consumes_request_first_then_runs_shared_steps(
     assert cleanup_calls == ["consume", *_CLEANUP_ORDER, "log"]
 
 
-def test_cleanup_step_failure_does_not_stop_the_rest(
+def test_cleanup_gateway_failure_aborts_before_ip_release_and_row_delete(
     monkeypatch: pytest.MonkeyPatch, cleanup_calls: list[str]
 ) -> None:
+    # Gateway 同步失敗時不可釋放 IP、不可刪資源列（M-271）：規則還在 DB
+    # 裡，重試時才找得到再同步一次。
     from app.services.network import nat_service
 
     def boom(*a: Any, **k: Any) -> None:
@@ -154,16 +188,18 @@ def test_cleanup_step_failure_does_not_stop_the_rest(
 
     monkeypatch.setattr(nat_service, "remove_nat_rules_for_vmid", boom)
 
-    resource_service._cleanup_after_resource_removed(
-        session=MagicMock(),
-        vmid=303,
-        teaching_class_id=None,
-        marker="m",
-        log_prefix="Orphan cleanup: ",
-    )
+    with pytest.raises(RuntimeError, match="gateway down"):
+        resource_service._cleanup_after_resource_removed(
+            session=MagicMock(),
+            vmid=303,
+            teaching_class_id=None,
+            marker="m",
+            log_prefix="Orphan cleanup: ",
+        )
 
     assert "nat" not in cleanup_calls
-    assert cleanup_calls[-1] == "class_empty"
+    assert "ip" not in cleanup_calls
+    assert "row" not in cleanup_calls
 
 
 
@@ -224,11 +260,21 @@ def test_regenerate_qemu_replaces_platform_key_and_needs_reboot(
     monkeypatch.setattr(
         credentials_service.proxmox_service,
         "get_config",
-        lambda node, vmid, rtype: {"sshkeys": quote(f"{_OLD}\n{_USER}", safe="")},
+        lambda node, vmid, rtype: {
+            "ciuser": "student",
+            "sshkeys": quote(f"{_OLD}\n{_USER}", safe=""),
+        },
     )
     update_config = Mock()
     monkeypatch.setattr(
         credentials_service.proxmox_service, "update_config", update_config
+    )
+    exec_calls: list[Any] = []
+    monkeypatch.setattr(credentials_service.guest, "ping_qemu_agent", lambda *a: True)
+    monkeypatch.setattr(
+        credentials_service.guest,
+        "exec_qemu",
+        lambda node, vmid, command, **kw: (exec_calls.append(command), (0, "", ""))[1],
     )
 
     res = credentials_service.regenerate_ssh_key(
@@ -243,6 +289,9 @@ def test_regenerate_qemu_replaces_platform_key_and_needs_reboot(
     assert "AAAAUSERKEY" in written and "AAAANEWKEY" in written
     assert res.applied_immediately is False
     assert res.message == credentials_service._keys_message(False)
+    # 舊平台金鑰也從 guest 內的 authorized_keys 刪掉，cloud-init 只合併不刪除
+    assert len(exec_calls) == 1
+    assert "AAAAOLDPLATFORMKEY" in exec_calls[0][-1]
     assert key_env.db_resource.ssh_public_key.endswith("skylab-new")
 
 

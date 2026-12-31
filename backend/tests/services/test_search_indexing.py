@@ -133,6 +133,7 @@ def test_create_connection_passes_indexing_to_the_proxy_rule(
         lambda _s: SimpleNamespace(host="gw", encrypted_private_key="k"),
     )
     monkeypatch.setattr(fw, "_get_publishable_vm_ip", lambda _vmid, _s: "10.10.0.5")
+    monkeypatch.setattr(fw, "list_vm_firewall_rules_strict", lambda *_a: [])
     monkeypatch.setattr(fw, "create_rule", lambda *_a: None)
     monkeypatch.setattr(
         reverse_proxy_service,
@@ -189,10 +190,23 @@ def test_replace_restores_the_original_indexing_when_publish_fails(
     monkeypatch.setattr(
         reverse_proxy_service, "assert_domain_available", lambda *_a, **_k: None
     )
+    # 撤下／發布前先確認 Gateway 連得上；這支測試只驗證發布失敗時還原原
+    # 收錄設定，不驗證 Gateway 連線（真實檢查會讀 gateway 設定列）。
+    monkeypatch.setattr(fw, "_ensure_gateway_reachable", lambda _session: None)
     monkeypatch.setattr(rp_repo, "list_rules_by_vmid", lambda _s, _vmid: [])
+    # 還原時先查舊服務的 Gateway 紀錄是否還在（上面回空清單），再查
+    # PVE 上入站規則是否還在：回空清單才走重新建立的路徑。
+    monkeypatch.setattr(
+        fw,
+        "proxmox_service",
+        SimpleNamespace(
+            find_resource=lambda vmid, **_k: {"node": "pve1", "type": "qemu"}
+        ),
+    )
+    monkeypatch.setattr(fw, "list_vm_firewall_rules_strict", lambda _n, _v, _t: [])
     created: list[list[PortSpec]] = []
 
-    def fake_create(*, source_vmid, target_vmid, ports, session=None):
+    def fake_create(*, source_vmid, target_vmid, ports, session=None, **_kwargs):
         created.append(list(ports))
         if len(created) == 1:
             raise BadRequestError("create failed")
@@ -306,3 +320,69 @@ def test_set_rule_indexing_unknown_port_is_not_found(
 
     with pytest.raises(NotFoundError):
         reverse_proxy_service.set_rule_indexing(object(), 150, 80, True)
+
+
+def test_set_rule_indexing_updates_all_rules_on_the_same_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一個 port 掛了兩個網域時，兩條都要改，不能只改第一筆。"""
+    already = _proxy_rule(domain="a.example.edu", allow_indexing=True)
+    pending = _proxy_rule(domain="b.example.edu", allow_indexing=False)
+    store = _RuleStore([already, pending])
+    store.install(monkeypatch)
+    synced: list[bool] = []
+    monkeypatch.setattr(
+        reverse_proxy_service,
+        "_sync_nginx",
+        lambda _s: synced.append(pending.allow_indexing),
+    )
+
+    result = reverse_proxy_service.set_rule_indexing(object(), 150, 80, True)
+
+    assert result is already
+    assert (already.allow_indexing, pending.allow_indexing) == (True, True)
+    # 已是目標值的那筆不重寫，只有 pending 被寫入
+    assert store.writes == [True]
+    assert synced == [True]
+
+
+def test_set_rule_indexing_all_already_target_skips_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _RuleStore(
+        [
+            _proxy_rule(domain="a.example.edu", allow_indexing=True),
+            _proxy_rule(domain="b.example.edu", allow_indexing=True),
+        ]
+    )
+    store.install(monkeypatch)
+    monkeypatch.setattr(
+        reverse_proxy_service,
+        "_sync_nginx",
+        lambda _s: pytest.fail("all already set, nginx should not be rebuilt"),
+    )
+
+    reverse_proxy_service.set_rule_indexing(object(), 150, 80, True)
+
+    assert store.writes == []
+
+
+def test_set_rule_indexing_reverts_all_when_gateway_sync_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同步失敗時這個 port 的所有規則都要還原，不能只還原第一筆。"""
+    first = _proxy_rule(domain="a.example.edu", allow_indexing=False)
+    second = _proxy_rule(domain="b.example.edu", allow_indexing=False)
+    store = _RuleStore([first, second])
+    store.install(monkeypatch)
+
+    def fail_sync(_session: Any) -> None:
+        raise ProxmoxError("gateway down")
+
+    monkeypatch.setattr(reverse_proxy_service, "_sync_nginx", fail_sync)
+
+    with pytest.raises(ProxmoxError, match="gateway down"):
+        reverse_proxy_service.set_rule_indexing(object(), 150, 80, True)
+
+    assert (first.allow_indexing, second.allow_indexing) == (False, False)
+    assert store.writes == [True, True, False, False]

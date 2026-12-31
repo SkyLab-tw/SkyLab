@@ -80,6 +80,17 @@ def test_update_connection_password_and_ca_cert_semantics(db: Session) -> None:
     assert conn.ca_cert is None
 
 
+def test_update_connection_empty_password_keeps_existing(db: Session) -> None:
+    conn = _create(db)
+    original_password = conn.encrypted_password
+
+    conn_repo.update_connection(db, conn.id, updates={"password": ""})
+
+    # 空字串與 None 相同：不換密碼（稽核端以真假判斷，也不會誤記為已改）
+    assert conn.encrypted_password == original_password
+    assert conn_repo.get_decrypted_password(conn) == "secret"
+
+
 def test_update_connection_clears_optional_text_fields(db: Session) -> None:
     conn = _create(db, backup_storage="pbs-main")
 

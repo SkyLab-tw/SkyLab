@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import requests
+from proxmoxer.core import ResourceException
 
 from app.infrastructure.proxmox import guest
 from app.models import Resource, VMTemplate, VMTemplateStatus
@@ -48,6 +50,10 @@ def test_reconfigure_qemu_sets_cipassword(
 
     monkeypatch.setattr(
         clone_service.proxmox_ops, "update_config", fake_update_config
+    )
+    # 改記憶體時要讀克隆機現況確認 balloon；這裡的母機沒有設 balloon
+    monkeypatch.setattr(
+        clone_service.proxmox_ops, "get_config", lambda *a, **kw: {}
     )
     monkeypatch.setattr(
         clone_service.proxmox_ops, "resize_disk", lambda *a, **kw: None
@@ -160,11 +166,31 @@ def test_inject_lxc_platform_key_retries_until_success(
 
 
 def test_reset_cloud_init_skips_lxc(monkeypatch: pytest.MonkeyPatch) -> None:
-    def boom(*a: Any, **kw: Any) -> None:
-        raise AssertionError("should not touch PVE for lxc")
+    # 記錄呼叫而不是只丟例外：進入 try 後的例外都會被吞成 False，
+    # 只有「一個 PVE／guest 呼叫都沒有」才能證明 LXC 被跳過
+    calls: list[str] = []
 
-    monkeypatch.setattr(template_service.proxmox_ops, "get_status", boom)
+    def record(name: str, result: Any) -> Any:
+        def _fake(*a: Any, **kw: Any) -> Any:
+            calls.append(name)
+            return result
+
+        return _fake
+
+    monkeypatch.setattr(
+        template_service.proxmox_ops,
+        "get_status",
+        record("get_status", {"status": "stopped"}),
+    )
+    monkeypatch.setattr(
+        template_service.proxmox_ops, "control", record("control", None)
+    )
+    monkeypatch.setattr(guest, "ping_qemu_agent", record("ping_qemu_agent", True))
+    monkeypatch.setattr(guest, "get_osinfo_qemu", record("get_osinfo_qemu", {}))
+    monkeypatch.setattr(guest, "exec_qemu", record("exec_qemu", (0, "", "")))
+
     assert template_service._reset_cloud_init_state("pve1", 300, "lxc") is False
+    assert calls == []
 
 
 def test_reset_cloud_init_boots_stopped_vm_and_resets(
@@ -204,6 +230,120 @@ def test_reset_cloud_init_boots_stopped_vm_and_resets(
     assert len(executed) == 1
 
 
+class _WaitClock:
+    """可控的 monotonic／sleep：sleep 會把時間往前推。"""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _patch_wait_clock(monkeypatch: pytest.MonkeyPatch) -> _WaitClock:
+    clock = _WaitClock()
+    monkeypatch.setattr(template_service.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(template_service.time, "sleep", clock.sleep)
+    return clock
+
+
+def test_wait_for_guest_agent_retries_transient_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第一次 ping 逾時、第二次回 True：等待不應因暫時錯誤就結束。"""
+    clock = _patch_wait_clock(monkeypatch)
+    calls: list[int] = []
+
+    def ping(node: str, vmid: int) -> bool:
+        calls.append(vmid)
+        if len(calls) == 1:
+            raise requests.exceptions.Timeout("timed out")
+        return True
+
+    monkeypatch.setattr(guest, "ping_qemu_agent", ping)
+
+    assert template_service._wait_for_guest_agent("pve1", 306, 60.0) is True
+    assert len(calls) == 2
+    assert clock.sleeps == [template_service._POLL_INTERVAL_SECONDS]
+
+
+def test_wait_for_guest_agent_forbidden_stops_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """403 是權限問題，重試沒用：第一次就往外拋，不等滿期限。"""
+    clock = _patch_wait_clock(monkeypatch)
+    calls: list[int] = []
+
+    def ping(node: str, vmid: int) -> bool:
+        calls.append(vmid)
+        raise ResourceException(403, "Forbidden", "Permission denied")
+
+    monkeypatch.setattr(guest, "ping_qemu_agent", ping)
+
+    with pytest.raises(ResourceException):
+        template_service._wait_for_guest_agent("pve1", 307, 60.0)
+    assert len(calls) == 1
+    assert clock.sleeps == []
+
+
+def test_wait_for_guest_agent_raises_last_transient_error_on_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """期限到了最後一次仍是連線錯誤時拋出例外，不回 False 當成 agent 沒起來。"""
+    clock = _patch_wait_clock(monkeypatch)
+    monkeypatch.setattr(
+        guest,
+        "ping_qemu_agent",
+        lambda node, vmid: (_ for _ in ()).throw(
+            requests.exceptions.Timeout("timed out")
+        ),
+    )
+
+    with pytest.raises(requests.exceptions.Timeout):
+        template_service._wait_for_guest_agent("pve1", 308, 12.0)
+    assert clock.sleeps
+
+
+def test_reset_cloud_init_retries_transient_ping_then_resets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """開機等待途中 ping 逾時一次，之後回應時仍要執行重設。"""
+    monkeypatch.setattr(template_service.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        template_service.proxmox_ops,
+        "get_status",
+        lambda node, vmid, rtype: {"status": "stopped"},
+    )
+    monkeypatch.setattr(
+        template_service.proxmox_ops, "control", lambda *a: None
+    )
+    calls: list[int] = []
+
+    def ping(node: str, vmid: int) -> bool:
+        calls.append(vmid)
+        if len(calls) == 1:
+            raise requests.exceptions.Timeout("timed out")
+        return True
+
+    monkeypatch.setattr(guest, "ping_qemu_agent", ping)
+    monkeypatch.setattr(guest, "get_osinfo_qemu", lambda node, vmid: {"id": "ubuntu"})
+    executed: list[list[str]] = []
+    monkeypatch.setattr(
+        guest,
+        "exec_qemu",
+        lambda node, vmid, command, **kw: (executed.append(command), (0, "", ""))[1],
+    )
+
+    assert template_service._reset_cloud_init_state("pve1", 309, "qemu") is True
+    assert len(calls) == 2
+    assert len(executed) == 1
+
+
 def test_reset_cloud_init_stopped_vm_agent_never_up(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -226,13 +366,25 @@ def test_reset_cloud_init_stopped_vm_agent_never_up(
     )
     monkeypatch.setattr(guest, "ping_qemu_agent", lambda node, vmid: False)
 
-    def boom(*a: Any, **kw: Any) -> None:
-        raise AssertionError("agent exec must not run when agent never came up")
-
-    monkeypatch.setattr(guest, "exec_qemu", boom)
+    # 記錄呼叫而不是只丟例外：exec_qemu 丟的例外一樣會被吞成 False，
+    # 只有呼叫次數為零才能證明 agent 沒起來時沒有執行指令
+    executed: list[list[str]] = []
+    osinfo_calls: list[int] = []
+    monkeypatch.setattr(
+        guest,
+        "exec_qemu",
+        lambda node, vmid, command, **kw: (executed.append(command), (0, "", ""))[1],
+    )
+    monkeypatch.setattr(
+        guest,
+        "get_osinfo_qemu",
+        lambda node, vmid: osinfo_calls.append(vmid) or {},
+    )
 
     assert template_service._reset_cloud_init_state("pve1", 305, "qemu") is False
     assert actions == ["start"]
+    assert executed == []
+    assert osinfo_calls == []
 
 
 def test_reset_cloud_init_runs_script_on_running_vm(
@@ -326,7 +478,7 @@ class FakeSession:
     def __exit__(self, *exc: Any) -> None:
         return None
 
-    def get(self, model: type, key: Any) -> Any:
+    def get(self, model: type, key: Any, **_kwargs: Any) -> Any:
         return self.objects.get((model, key))
 
     def delete(self, obj: Any) -> None:
@@ -334,6 +486,14 @@ class FakeSession:
 
     def add(self, obj: Any) -> None:
         pass
+
+    def flush(self) -> None:
+        pass
+
+    def begin_nested(self) -> Any:
+        from contextlib import nullcontext
+
+        return nullcontext()
 
     def commit(self) -> None:
         pass
@@ -343,7 +503,9 @@ def test_run_convert_task_resets_cloud_init_before_shutdown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     template_id = uuid.uuid4()
-    template = SimpleNamespace(status=VMTemplateStatus.creating, error_message=None)
+    template = SimpleNamespace(
+        status=VMTemplateStatus.creating, error_message=None, owner_id=None
+    )
     fake_session = FakeSession({(VMTemplate, template_id): template, (Resource, 400): None})
     monkeypatch.setattr(template_service, "Session", lambda engine: fake_session)
     monkeypatch.setattr(template_service, "report_progress", lambda *a: None)
@@ -363,7 +525,7 @@ def test_run_convert_task_resets_cloud_init_before_shutdown(
     monkeypatch.setattr(
         template_service,
         "_strip_hostpci_for_convert",
-        lambda node, vmid, rtype: order.append("strip"),
+        lambda node, vmid, rtype: (order.append("strip"), True)[1],
     )
     monkeypatch.setattr(
         template_service, "_detect_template_disk_gb", lambda *a: None
@@ -373,8 +535,17 @@ def test_run_convert_task_resets_cloud_init_before_shutdown(
         "protect_template_guest",
         lambda *a: order.append("protect"),
     )
+    # 收尾另外清備份與作廢規格申請，這個測試只看 cloud-init 重設的順序
+    monkeypatch.setattr(template_service, "_purge_backups_best_effort", lambda **kw: None)
+    monkeypatch.setattr(
+        template_service, "_cancel_open_spec_change_requests", lambda *a, **kw: None
+    )
 
-    from app.services.network import ip_management_service, nat_service
+    from app.services.network import (
+        ip_management_service,
+        nat_service,
+        reverse_proxy_service,
+    )
     from app.services.resource import resource_service
 
     monkeypatch.setattr(
@@ -383,6 +554,11 @@ def test_run_convert_task_resets_cloud_init_before_shutdown(
     monkeypatch.setattr(ip_management_service, "release_ip", lambda s, v: None)
     monkeypatch.setattr(
         nat_service, "remove_nat_rules_for_vmid", lambda s, v: None
+    )
+    monkeypatch.setattr(
+        reverse_proxy_service,
+        "remove_reverse_proxy_rules_for_vmid",
+        lambda s, v: None,
     )
 
     result = template_service.run_convert_task(
@@ -415,7 +591,7 @@ def _convert_task_stubs(
     )
     monkeypatch.setattr(template_service, "_ensure_stopped", lambda *a: None)
     monkeypatch.setattr(
-        template_service, "_strip_hostpci_for_convert", lambda *a: None
+        template_service, "_strip_hostpci_for_convert", lambda *a: True
     )
     monkeypatch.setattr(
         template_service, "_detect_template_disk_gb", lambda *a: None
@@ -423,9 +599,20 @@ def _convert_task_stubs(
     monkeypatch.setattr(
         template_service.proxmox_ops, "protect_template_guest", lambda *a: None
     )
+    # 收尾另外清備份與作廢規格申請，這些測試只看 IP／NAT 收尾
+    monkeypatch.setattr(template_service, "_purge_backups_best_effort", lambda **kw: None)
+    monkeypatch.setattr(
+        template_service, "_cancel_open_spec_change_requests", lambda *a, **kw: None
+    )
 
+    from app.services.network import reverse_proxy_service
     from app.services.resource import resource_service
 
+    monkeypatch.setattr(
+        reverse_proxy_service,
+        "remove_reverse_proxy_rules_for_vmid",
+        lambda s, v: None,
+    )
     monkeypatch.setattr(
         resource_service, "mark_linked_request_consumed", lambda **kw: None
     )
@@ -435,7 +622,9 @@ def test_run_convert_task_releases_ip_and_nat_rules(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     template_id = uuid.uuid4()
-    template = SimpleNamespace(status=VMTemplateStatus.creating, error_message=None)
+    template = SimpleNamespace(
+        status=VMTemplateStatus.creating, error_message=None, owner_id=None
+    )
     fake_session = FakeSession(
         {(VMTemplate, template_id): template, (Resource, 400): None}
     )
@@ -475,7 +664,9 @@ def test_run_convert_task_network_cleanup_is_best_effort(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     template_id = uuid.uuid4()
-    template = SimpleNamespace(status=VMTemplateStatus.creating, error_message=None)
+    template = SimpleNamespace(
+        status=VMTemplateStatus.creating, error_message=None, owner_id=None
+    )
     fake_session = FakeSession(
         {(VMTemplate, template_id): template, (Resource, 401): None}
     )
@@ -504,10 +695,238 @@ def test_run_convert_task_network_cleanup_is_best_effort(
         },
     )
 
-    # IP 釋放失敗只記 warning：任務照樣完成、NAT 清理照跑
+    # IP 釋放失敗記 ERROR 並寫進任務結果的 warning：任務照樣完成、NAT 清理照跑
     assert result["vmid"] == 401
     assert template.status == VMTemplateStatus.ready
+    assert "warning" in result
     assert nat_removed == [401]
+
+
+def test_run_convert_task_release_ip_db_error_still_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """用真的 SQLAlchemy session：release_ip 在資料庫層出錯時收尾照樣完成。
+
+    替身的 release_ip 寫一筆違反 ``ip_address`` 唯一約束的列並 flush，
+    錯誤發生在同一個交易裡；收尾必須只回滾釋放 IP 這一步，
+    範本照樣變 ready、機器資料列刪掉、連結的申請單標成已使用。
+    """
+    from datetime import datetime, timezone
+
+    from sqlalchemy.pool import StaticPool
+    from sqlmodel import Session, SQLModel, create_engine, select
+
+    from app.core.i18n import t
+    from app.domain.resource_markers import RESOURCE_CONVERTED_TO_TEMPLATE_MARKER
+    from app.models import IpAllocation, VMRequest, VMRequestStatus
+    from app.models.vm_request import VMProvisioningStatus
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(template_service, "engine", engine)
+    monkeypatch.setattr(template_service, "report_progress", lambda *a: None)
+    monkeypatch.setattr(template_service, "_recheck_held_machine", lambda *a: None)
+    monkeypatch.setattr(template_service, "_reset_cloud_init_state", lambda *a: True)
+    monkeypatch.setattr(template_service, "_probe_guest_cloud_init", lambda *a: True)
+    monkeypatch.setattr(template_service, "_ensure_stopped", lambda *a: None)
+    monkeypatch.setattr(template_service, "_strip_hostpci_for_convert", lambda *a: True)
+    monkeypatch.setattr(template_service, "_detect_template_disk_gb", lambda *a: None)
+    monkeypatch.setattr(template_service, "_detect_password_settable", lambda *a: None)
+    monkeypatch.setattr(
+        template_service.proxmox_ops, "protect_template_guest", lambda *a: None
+    )
+    monkeypatch.setattr(template_service, "_withdraw_published_routes", lambda vmid: None)
+    monkeypatch.setattr(template_service, "_purge_backups_best_effort", lambda **kw: None)
+    monkeypatch.setattr(
+        template_service, "_cancel_open_spec_change_requests", lambda *a, **kw: None
+    )
+
+    vmid = 404
+    user_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+    with Session(engine) as seed:
+        template = VMTemplate(
+            pve_vmid=vmid,
+            name="real-session-convert",
+            owner_id=None,
+            node="pve1",
+            resource_type="qemu",
+            status=VMTemplateStatus.creating,
+        )
+        request = VMRequest(
+            user_id=user_id,
+            reason="lab",
+            resource_type="vm",
+            hostname="lab-01",
+            vmid=vmid,
+            status=VMRequestStatus.approved,
+            provisioning_status=VMProvisioningStatus.completed,
+            created_at=now,
+        )
+        resource = Resource(
+            vmid=vmid,
+            request_id=request.id,
+            user_id=user_id,
+            environment_type="Custom",
+            created_at=now,
+        )
+        seed.add(template)
+        seed.add(request)
+        seed.add(resource)
+        seed.add(
+            IpAllocation(
+                ip_address="10.0.0.44",
+                purpose="assigned",
+                vmid=vmid,
+                resource_vmid=vmid,
+            )
+        )
+        seed.commit()
+        template_id = template.id
+        request_id = request.id
+
+    from app.services.network import ip_management_service
+
+    def release_ip_db_error(session: Any, vmid: int) -> None:
+        # 違反唯一約束的 flush：錯誤發生在資料庫層，不是呼叫前先丟例外
+        session.add(
+            IpAllocation(ip_address="10.0.0.44", purpose="assigned", vmid=vmid)
+        )
+        session.flush()
+
+    monkeypatch.setattr(ip_management_service, "release_ip", release_ip_db_error)
+
+    result = template_service.run_convert_task(
+        uuid.uuid4(),
+        {
+            "template_id": str(template_id),
+            "pve_vmid": vmid,
+            "resource_type": "qemu",
+            "node": "pve1",
+        },
+    )
+
+    assert result["vmid"] == vmid
+    assert result["cloud_init_reset"] is True
+    assert t("template.ipReleaseFailed", vmid=vmid) in result.get("warning", "")
+    with Session(engine) as check:
+        stored_template = check.get(VMTemplate, template_id)
+        assert stored_template is not None
+        assert stored_template.status == VMTemplateStatus.ready
+        assert check.get(Resource, vmid) is None
+        stored_request = check.get(VMRequest, request_id)
+        assert stored_request is not None
+        assert stored_request.provisioning_status == VMProvisioningStatus.failed
+        assert (
+            stored_request.resource_warning
+            == RESOURCE_CONVERTED_TO_TEMPLATE_MARKER
+        )
+        # 壞掉的那筆寫入被回滾，原本的 IP 分配列還在
+        allocations = check.exec(
+            select(IpAllocation).where(IpAllocation.ip_address == "10.0.0.44")
+        ).all()
+        assert len(allocations) == 1
+        assert allocations[0].purpose == "assigned"
+
+
+def test_run_convert_task_warns_when_cloud_init_and_hostpci_not_cleaned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L-652：cloud-init 未重設、直通裝置未移除不阻擋轉換，但要寫進
+    任務結果的 warning 與範本的 error_message。"""
+    from app.core.i18n import t
+
+    template_id = uuid.uuid4()
+    template = SimpleNamespace(
+        status=VMTemplateStatus.creating, error_message=None, owner_id=None
+    )
+    fake_session = FakeSession(
+        {(VMTemplate, template_id): template, (Resource, 402): None}
+    )
+    _convert_task_stubs(monkeypatch, fake_session)
+    monkeypatch.setattr(
+        template_service, "_reset_cloud_init_state", lambda *a: False
+    )
+    monkeypatch.setattr(
+        template_service, "_strip_hostpci_for_convert", lambda *a: False
+    )
+
+    from app.services.network import ip_management_service, nat_service
+
+    monkeypatch.setattr(ip_management_service, "release_ip", lambda s, v: None)
+    monkeypatch.setattr(
+        nat_service, "remove_nat_rules_for_vmid", lambda s, v: None
+    )
+
+    result = template_service.run_convert_task(
+        uuid.uuid4(),
+        {
+            "template_id": str(template_id),
+            "pve_vmid": 402,
+            "resource_type": "qemu",
+            "node": "pve1",
+        },
+    )
+
+    assert template.status == VMTemplateStatus.ready
+    assert t("template.cloudInitResetFailed") in (template.error_message or "")
+    assert t("template.hostpciStripFailed") in (template.error_message or "")
+    assert t("template.cloudInitResetFailed") in result["warning"]
+    assert t("template.hostpciStripFailed") in result["warning"]
+
+
+def test_run_convert_task_nat_failure_keeps_ip_and_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-318／M-319：撤 NAT 失敗時任務失敗、IP 不釋放、Resource 不刪，
+    範本標 failed 讓擁有者重試；NAT 一定在 release_ip 之前。"""
+    template_id = uuid.uuid4()
+    template = SimpleNamespace(
+        status=VMTemplateStatus.creating, error_message=None, owner_id=None
+    )
+    resource = SimpleNamespace(vmid=403)
+    fake_session = FakeSession(
+        {(VMTemplate, template_id): template, (Resource, 403): resource}
+    )
+    _convert_task_stubs(monkeypatch, fake_session)
+
+    from app.services.network import ip_management_service, nat_service
+
+    released: list[int] = []
+    monkeypatch.setattr(
+        ip_management_service,
+        "release_ip",
+        lambda s, v: released.append(v),
+    )
+
+    def nat_boom(session: Any, vmid: int) -> None:
+        raise RuntimeError("gateway unreachable")
+
+    monkeypatch.setattr(nat_service, "remove_nat_rules_for_vmid", nat_boom)
+    failed: list[tuple] = []
+    monkeypatch.setattr(
+        template_service,
+        "_set_template_error",
+        lambda tid, error, **kw: failed.append((tid, error, kw)),
+    )
+
+    with pytest.raises(RuntimeError, match="gateway unreachable"):
+        template_service.run_convert_task(
+            uuid.uuid4(),
+            {
+                "template_id": str(template_id),
+                "pve_vmid": 403,
+                "resource_type": "qemu",
+                "node": "pve1",
+            },
+        )
+
+    assert released == []
+    assert fake_session.deleted == []
+    assert failed and failed[0][0] == template_id
+    assert failed[0][2].get("status") == VMTemplateStatus.failed
 
 
 # ---------------------------------------------------------------------------

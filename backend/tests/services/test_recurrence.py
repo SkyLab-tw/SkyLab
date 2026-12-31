@@ -33,16 +33,29 @@ def test_weekly_rule_picks_next_friday_in_taipei() -> None:
     assert end == datetime(2026, 5, 1, 9, 0, tzinfo=UTC)
 
 
-def test_daily_rule_returns_today_when_after_is_before_window() -> None:
+def test_daily_rule_returns_today_when_after_is_exactly_at_window_start() -> None:
     rule = "FREQ=DAILY;BYHOUR=8;BYMINUTE=0"
-    after = datetime(2026, 5, 1, 0, 0, tzinfo=UTC)  # 08:00 Asia/Taipei is 00:00 UTC
+    # 08:00 Asia/Taipei is 00:00 UTC; ``after`` lands exactly on the window
+    # start, so the inclusive boundary must return today's window, not
+    # tomorrow's.
+    after = datetime(2026, 5, 1, 0, 0, tzinfo=UTC)
     window = compute_next_window(rule, 60, "Asia/Taipei", after)
     assert window is not None
-    # 08:00 Taipei = 00:00 UTC, but the rule's anchor is later — must be today
-    # or tomorrow. Either way it should be the soonest UTC.
     start, end = window
-    assert end - start == timedelta(minutes=60)
-    assert start >= after
+    assert start == after
+    assert end == after + timedelta(minutes=60)
+
+
+def test_daily_rule_returns_today_when_after_is_before_window() -> None:
+    rule = "FREQ=DAILY;BYHOUR=8;BYMINUTE=0"
+    # 07:00 Asia/Taipei (23:00 UTC the previous day) is one hour before the
+    # 08:00 window, so the next window is still today.
+    after = datetime(2026, 4, 30, 23, 0, tzinfo=UTC)
+    window = compute_next_window(rule, 60, "Asia/Taipei", after)
+    assert window is not None
+    start, end = window
+    assert start == datetime(2026, 5, 1, 0, 0, tzinfo=UTC)
+    assert end == start + timedelta(minutes=60)
 
 
 def test_returns_none_when_until_already_past() -> None:
@@ -92,6 +105,39 @@ def test_default_timezone_used_when_none() -> None:
     assert compute_next_window(rule, 60, None, after) == compute_next_window(
         rule, 60, "Asia/Taipei", after
     )
+
+
+def test_biweekly_rule_phase_does_not_depend_on_the_call_day() -> None:
+    """每兩週的規則：週一查與週二查，算出的是同一個下一個時段。
+
+    起點若跟著呼叫當天，週一查會回當天 09:00、週二查會回下週的星期一，
+    週期相位每輪都漂移；固定起點後同一條規則的時段集合不變，兩個呼叫
+    都指向下一個在相位上的星期一（2026-05-04）。
+    """
+    rule = "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO;BYHOUR=9;BYMINUTE=0"
+    # 2026-04-27 是星期一，2026-04-28 是星期二
+    monday = compute_next_window(rule, 60, "UTC", datetime(2026, 4, 27, tzinfo=UTC))
+    tuesday = compute_next_window(rule, 60, "UTC", datetime(2026, 4, 28, tzinfo=UTC))
+    assert monday is not None and tuesday is not None
+    assert monday == tuesday
+    assert monday[0] == datetime(2026, 5, 4, 9, 0, tzinfo=UTC)
+    # 時段過了之後，下一個才是 14 天後，不是 7 天後
+    after = compute_next_window(
+        rule, 60, "UTC", datetime(2026, 5, 4, 9, 0, tzinfo=UTC) + timedelta(seconds=1)
+    )
+    assert after is not None
+    assert after[0] - monday[0] == timedelta(days=14)
+
+
+def test_every_other_day_rule_keeps_its_parity() -> None:
+    """INTERVAL=2 的每日規則：連續兩天查到的時段相隔 2 天，相位固定。"""
+    rule = "FREQ=DAILY;INTERVAL=2;BYHOUR=9;BYMINUTE=0"
+    first = compute_next_window(rule, 60, "UTC", datetime(2026, 4, 27, tzinfo=UTC))
+    second = compute_next_window(
+        rule, 60, "UTC", datetime(2026, 4, 27, tzinfo=UTC) + timedelta(days=1)
+    )
+    assert first is not None and second is not None
+    assert second[0] - first[0] == timedelta(days=2)
 
 
 # ─── is_in_window ────────────────────────────────────────────────────────────

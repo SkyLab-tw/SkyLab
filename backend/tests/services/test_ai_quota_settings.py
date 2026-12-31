@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -183,13 +184,18 @@ class Loader:
         self.values = values
         self.calls = 0
         self.gate: asyncio.Event | None = None
+        # 依呼叫順序各自等待的 gate（給需要分別放行兩次載入的測試用）
+        self.gates: list[asyncio.Event] | None = None
 
     async def __call__(self, operation: Callable[[], Any]) -> Any:
         del operation
         self.calls += 1
-        if self.gate is not None:
-            await self.gate.wait()
+        # 進 gate 前先決定這次要回的值：等 gate 期間若有別的載入開始，
+        # 兩次放行時 self.calls 已變，事後取值會讓兩次都回同一個值
         value = self.values[min(self.calls - 1, len(self.values) - 1)]
+        gate = self.gates.pop(0) if self.gates else self.gate
+        if gate is not None:
+            await gate.wait()
         if isinstance(value, Exception):
             raise value
         return value
@@ -286,19 +292,127 @@ async def test_reload_failure_keeps_the_last_value() -> None:
 async def test_load_started_before_invalidate_is_not_used() -> None:
     cache, _clock = _cache()
     loader = Loader([{"a": "stale"}, {"a": "fresh"}])
+    first_gate, second_gate = asyncio.Event(), asyncio.Event()
+    loader.gates = [first_gate, second_gate]
+    first = asyncio.create_task(cache.get(loader))
+    # 等第一次載入真的進到 loader（已取走 stale）才 invalidate，
+    # 否則 _load 進場時讀到的已是新世代，根本不是「invalidate 前開始」
+    while loader.calls < 1:
+        await asyncio.sleep(0)
+    cache.invalidate()
+    second = asyncio.create_task(cache.get(loader))
+    while loader.calls < 2:
+        await asyncio.sleep(0)
+    # 先放行第二次載入寫入 fresh，再放行第一次：若世代檢查失效，
+    # 第一次回來的 stale 會覆蓋 fresh，first 會拿到 stale
+    second_gate.set()
+    assert await second == {"a": "fresh"}
+    first_gate.set()
+    assert await first == {"a": "fresh"}
+    assert cache.value == {"a": "fresh"}
+    assert cache.valid
+
+
+async def test_invalidate_from_another_thread_during_first_load() -> None:
+    """同步路由在 threadpool 執行緒呼叫 invalidate()：載入中的舊值不得寫回
+    覆蓋失效後的狀態，等待中的請求要拿到新值而不是 TypeError。"""
+    cache, clock = _cache()
+    loader = Loader([{"a": "stale"}, {"a": "fresh"}])
     loader.gate = asyncio.Event()
     first = asyncio.create_task(cache.get(loader))
     await asyncio.sleep(0)
-    cache.invalidate()
-    second = asyncio.create_task(cache.get(loader))
     await asyncio.sleep(0)
+    assert loader.calls == 1
+    thread = threading.Thread(target=cache.invalidate)
+    thread.start()
+    thread.join()
     loader.gate.set()
-    assert await second == {"a": "fresh"}
     assert await first == {"a": "fresh"}
+    assert cache.value == {"a": "fresh"}
+    assert cache.valid
+    assert cache.until > clock.now
+
+
+async def test_invalidate_from_thread_while_many_gets_load() -> None:
+    """多個等待中的請求與另一個執行緒反覆失效時不應拋錯，結果只能是新值。"""
+    cache, _clock = _cache()
+    loader = Loader([{"a": "fresh"}])
+    loader.gate = asyncio.Event()
+    waiters = [asyncio.create_task(cache.get(loader)) for _ in range(10)]
+    await asyncio.sleep(0)
+
+    def _hammer() -> None:
+        for _ in range(20):
+            cache.invalidate()
+
+    thread = threading.Thread(target=_hammer)
+    thread.start()
+    loader.gate.set()
+    thread.join()
+    results = await asyncio.gather(*waiters)
+    assert results == [{"a": "fresh"}] * 10
+    assert cache.value == {"a": "fresh"}
+
+
+async def test_invalidate_from_thread_during_get_task_creation() -> None:
+    """get() 剛把 _task 設成非 None、另一條執行緒就 invalidate() 時，
+    等待的任務不應變成 None 而拋 TypeError。"""
+
+    class _Cache(AISettingsCache[Any]):
+        def __setattr__(self, name: str, value: Any) -> None:
+            super().__setattr__(name, value)
+            if (
+                name == "_task"
+                and value is not None
+                and not getattr(self, "_task_hook_fired", False)
+            ):
+                object.__setattr__(self, "_task_hook_fired", True)
+                thread = threading.Thread(target=self.invalidate)
+                object.__setattr__(self, "_invalidate_thread", thread)
+                thread.start()
+                # 有鎖時 invalidate 會等 get() 放鎖，所以只能等有時限
+                thread.join(timeout=0.2)
+
+    cache = _Cache("model_limits", lambda _session: None, clock=FakeClock())
+
+    async def runner(_operation: Callable[[], Any]) -> str:
+        return "v"
+
+    assert await cache.get(runner) == "v"
+    thread = cache._invalidate_thread  # type: ignore[attr-defined]
+    thread.join()
+    assert not thread.is_alive()
+
+
+async def test_invalidate_from_thread_during_load_writeback() -> None:
+    """_load 寫回舊值之前另一條執行緒 invalidate() 時，舊值不得把
+    valid 寫回 True；下一個請求要拿到新值。"""
+
+    class _Cache(AISettingsCache[Any]):
+        def __setattr__(self, name: str, value: Any) -> None:
+            if (
+                name == "value"
+                and value == "stale"
+                and not getattr(self, "_stale_hook_fired", False)
+            ):
+                object.__setattr__(self, "_stale_hook_fired", True)
+                thread = threading.Thread(target=self.invalidate)
+                object.__setattr__(self, "_invalidate_thread", thread)
+                thread.start()
+                # 有鎖時 invalidate 會等 _load 放鎖，所以只能等有時限
+                thread.join(timeout=0.2)
+            super().__setattr__(name, value)
+
+    cache = _Cache("model_limits", lambda _session: None, clock=FakeClock())
+    loader = Loader(["stale", "fresh"])
+    await cache.get(loader)
+    thread = cache._invalidate_thread  # type: ignore[attr-defined]
+    thread.join()
+    assert await cache.get(loader) == "fresh"
 
 
 def test_loaders_read_database(db) -> None:
-    from sqlmodel import delete
+    from sqlmodel import delete, select
 
     from app.models import AIModelLimit, QuotaConfig
 
@@ -308,11 +422,19 @@ def test_loaders_read_database(db) -> None:
         if original
         else None
     )
+    # 備份既有的模型上限，清理時要還原而不是清空整張表
+    original_limits = [
+        (row.model, row.user_rpm, row.updated_by)
+        for row in db.exec(select(AIModelLimit)).all()
+    ]
     try:
-        config = quota_service.update_global_quota(
+        quota_service.update_global_quota(
             db, {"ai_rpm_student": 25, "ai_rpm_teacher": 60, "ai_max_in_progress": 4}
         )
         assert quota_service.load_ai_quota_config(db) == AIQuotaConfig(25, 60, 4)
+        # 先清掉既有的上限（已備份），否則同名模型會撞主鍵、斷言也會混入舊資料
+        db.exec(delete(AIModelLimit))
+        db.commit()
         db.add(AIModelLimit(model="fable-a", user_rpm=3))
         db.add(AIModelLimit(model="gemma", user_rpm=0))
         db.add(AIModelLimit(model="free", user_rpm=None))
@@ -323,12 +445,24 @@ def test_loaders_read_database(db) -> None:
             "free": None,
         }
     finally:
+        # 前半段 commit 失敗時先 rollback，否則下一個 db.exec 會是
+        # PendingRollbackError，且還原用的變數可能根本沒賦值
+        db.rollback()
         db.exec(delete(AIModelLimit))
-        if snapshot is not None:
-            config.ai_rpm_student, config.ai_rpm_teacher, config.ai_max_in_progress = (
-                snapshot
+        for model, user_rpm, updated_by in original_limits:
+            db.add(
+                AIModelLimit(model=model, user_rpm=user_rpm, updated_by=updated_by)
             )
+        config = db.get(QuotaConfig, 1)
+        if snapshot is not None:
+            if config is None:
+                config = QuotaConfig(id=1)
+            (
+                config.ai_rpm_student,
+                config.ai_rpm_teacher,
+                config.ai_max_in_progress,
+            ) = snapshot
             db.add(config)
-        else:
+        elif config is not None:
             db.delete(config)
         db.commit()

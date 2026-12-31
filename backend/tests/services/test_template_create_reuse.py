@@ -157,9 +157,11 @@ async def test_create_template_keeps_soft_deleted_record(
 async def test_create_template_conflicts_on_active_record(
     db: Session, fake_pve: None
 ) -> None:
-    seed_template(db, pve_vmid=102, status=VMTemplateStatus.failed)
+    # 母機先存在、之後才嘗試轉範本失敗：Resource 的建立時間比 failed
+    # 範本早，表示這仍是當初那台母機，要 409 讓擁有者走重試
     user = make_user("teacher")
     seed_owned_resource(db, vmid=102, user_id=user.id)
+    seed_template(db, pve_vmid=102, status=VMTemplateStatus.failed)
 
     with pytest.raises(ConflictError):
         await template_service.create_template(

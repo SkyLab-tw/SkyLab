@@ -74,7 +74,7 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, object]]:
 def test_control_syncs_onboot_after_power_action(
     calls: list[tuple[str, object]], action: str, expected: int
 ) -> None:
-    operations.control("pve1", 150, "qemu", action)
+    assert operations.control("pve1", 150, "qemu", action) is True
 
     assert calls == [("power", action), ("config", {"onboot": expected})]
 
@@ -116,12 +116,38 @@ def test_control_power_action_not_failed_by_onboot_error(
         ),
     )
 
-    # onboot 寫入失敗只記 warning；電源動作本身已送出，不能對外報錯
-    operations.control("pve1", 150, "qemu", "stop")
+    # onboot 寫入失敗只記 warning；電源動作本身已送出，不能對外報錯。
+    # 回傳 False 讓在意的呼叫端（反挖礦暫停）知道 onboot 沒寫進去
+    assert operations.control("pve1", 150, "qemu", "stop") is False
 
     assert recorded == [("power", "stop")]
 
 
 def test_sync_onboot_ignores_unknown_action(calls: list[tuple[str, object]]) -> None:
-    operations.sync_onboot("pve1", 150, "qemu", "hibernate")
+    # 不必改 onboot 的動作，回報的是「已經是應有的值」
+    assert operations.sync_onboot("pve1", 150, "qemu", "hibernate") is True
     assert calls == []
+
+
+def test_sync_onboot_tells_the_caller_whether_it_was_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """寫不進去不拋例外，但呼叫端要分得出來：反挖礦暫停靠它決定要不要提醒管理員。"""
+    recorded: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        operations,
+        "_resource_api",
+        lambda node, vmid, rtype: _FakeResourceApi(recorded),
+    )
+    assert operations.sync_onboot("pve1", 150, "qemu", "suspend") is True
+    assert recorded == [("config", {"onboot": 0})]
+
+    monkeypatch.setattr(
+        operations,
+        "_resource_api",
+        lambda node, vmid, rtype: _FakeResourceApi(
+            recorded, config_error=RuntimeError("VM is locked (backup)")
+        ),
+    )
+    assert operations.sync_onboot("pve1", 150, "qemu", "suspend") is False
+    assert recorded == [("config", {"onboot": 0})]

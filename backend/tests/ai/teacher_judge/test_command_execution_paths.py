@@ -1,6 +1,7 @@
 """Command paths are validated without resolving them against a directory."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,7 @@ def analysis_for(argv):
     ["nginx", "-t", "-c", "relative"],
     ["nginx", "-t", "-p", "relative"],
     ["openssl", "x509", "-in", "relative", "-noout"],
+    ["openssl", "x509", "--in", "relative", "-noout"],
     ["openssl", "verify", "relative"],
     ["openssl", "verify", "-CAfile", "relative", "/srv/cert.pem"],
     ["ssh-keygen", "-lfrelative"],
@@ -103,7 +105,14 @@ def test_relative_path_options_block_readiness_and_compilation(argv):
     assert get_script_generation_blockers(absolute, [], require_typed_plan=True) == []
     script, policy, _, plan = compile_check_plan(absolute, target_node_key="linux")
     assert policy["approved"] is True
-    assert plan["items"][0]["check_steps"][0]["collector"]["argv"] == absolute_argv
+    plan_argv = plan["items"][0]["check_steps"][0]["collector"]["argv"]
+    if absolute_argv[0] == "git":
+        # git 指令由編譯器注入 -c safe.directory=…，其餘部分保持原樣
+        assert plan_argv[1] == "-c"
+        assert plan_argv[2].startswith("safe.directory=")
+        assert plan_argv[3:] == absolute_argv[1:]
+    else:
+        assert plan_argv == absolute_argv
     assert "cwd=" not in script
 
 
@@ -201,4 +210,44 @@ def test_git_scope_executes_from_an_unrelated_directory(tmp_path):
     check = json.loads(result.stdout)["checks"][0]
     raw = json.loads(check["raw"])
     assert Path(raw["stdout"].strip()) == repository
-    assert raw["argv"] == ["git", "-C", str(repository), "rev-parse", "--show-toplevel"]
+    # 編譯器注入 -c safe.directory=…，以 root 執行時非 root 擁有的儲存庫
+    # 才不會被 dubious ownership 拒絕
+    assert raw["argv"] == [
+        "git", "-c", "safe.directory=*", "-C", str(repository),
+        "rev-parse", "--show-toplevel",
+    ]
+
+
+@pytest.mark.parametrize("scope", ["root", "subdir"])
+def test_git_safe_directory_wildcard_handles_different_owner(tmp_path, scope):
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("Git is required for the local execution check")
+    repository = tmp_path / "student project"
+    repository.mkdir()
+    subprocess.run([git, "init", "-q", str(repository)], check=True, capture_output=True)
+    subdir = repository / "src"
+    subdir.mkdir()
+    unrelated = tmp_path / "managed-runtime"
+    unrelated.mkdir()
+    scope_path = repository if scope == "root" else subdir
+    script, _, _, _ = compile_check_plan(
+        analysis_for(["git", "-C", str(scope_path), "rev-parse", "--show-toplevel"]),
+        target_node_key="linux",
+    )
+    script_path = unrelated / "script.py"
+    script_path.write_text(script, encoding="utf-8")
+    env = {**os.environ, "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}
+    result = subprocess.run(
+        [sys.executable, str(script_path)], cwd=unrelated,
+        capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    check = json.loads(result.stdout)["checks"][0]
+    raw = json.loads(check["raw"])
+    assert raw["returncode"] == 0
+    assert Path(raw["stdout"].strip()) == repository
+    assert raw["argv"] == [
+        "git", "-c", "safe.directory=*", "-C", str(scope_path),
+        "rev-parse", "--show-toplevel",
+    ]

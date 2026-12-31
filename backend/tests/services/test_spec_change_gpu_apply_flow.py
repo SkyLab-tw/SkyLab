@@ -10,7 +10,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -23,6 +23,7 @@ from app.models import (
     AuditAction,
     Resource,
     SpecChangeGpuSide,
+    SpecChangeRequest,
     SpecChangeRequestStatus,
 )
 from app.repositories import spec_change_request as spec_repo
@@ -118,6 +119,77 @@ def test_background_apply_rechecks_fixed_spec_before_pve(
     assert reload(env.session, request.id).apply_error is not None
 
 
+def test_background_apply_skips_when_already_applied(env: Env, runner: FakeRunner) -> None:
+    """另一副本已套用完（status 仍是 approved）：舊任務不能再動 PVE。"""
+    request = _applying(env, applied_at=datetime.now(UTC))
+    env.pve.statuses = ["stopped"]
+
+    with pytest.raises(BadRequestError):
+        _run(env, request)
+
+    assert runner.calls == []
+    assert not any(call.startswith("control:") for call in env.pve.calls)
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is not None
+    assert stored.apply_error is None
+
+
+def test_background_apply_skips_when_apply_started_at_changed(
+    env: Env, runner: FakeRunner
+) -> None:
+    """排隊時的 apply_started_at 已不是最新一次：照舊快照執行會重複套用。"""
+    request = _applying(env)
+    # 用另一個 session 改資料庫的 apply_started_at，排隊時的快照仍是舊值
+    with svc._open_session() as session:
+        stored = session.get(SpecChangeRequest, request.id)
+        assert stored is not None
+        stored.apply_started_at = stored.apply_started_at + timedelta(minutes=1)
+        session.add(stored)
+        session.commit()
+    env.pve.statuses = ["stopped"]
+
+    with pytest.raises(ConflictError):
+        _run(env, request)
+
+    assert runner.calls == []
+    assert reload(env.session, request.id).apply_error is None
+
+
+def test_disk_apply_recomputes_increase_from_fresh_specs(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """磁碟增量要在租約內重讀 PVE 現況：快照 20GB、現況已是 30GB 時只加 10GB。"""
+    request = _applying(
+        env,
+        change_type=svc.SpecChangeType.disk,
+        current_disk=20,
+        requested_disk=40,
+        requested_cpu=None,
+        requested_memory=None,
+    )
+    env.pve.statuses = ["stopped"]
+    monkeypatch.setattr(
+        env.pve,
+        "get_current_specs",
+        lambda *_a, **_k: {"cpu": 2, "memory": 2048, "disk": 30},
+    )
+    resizes: list[tuple[str, str]] = []
+
+    def main_disk_key(*_a: Any, **_k: Any) -> str:
+        return "scsi0"
+
+    def resize_disk(node: str, vmid: int, rtype: str, disk: str, size: str) -> None:
+        resizes.append((disk, size))
+
+    monkeypatch.setattr(env.pve, "main_disk_key", main_disk_key, raising=False)
+    monkeypatch.setattr(env.pve, "resize_disk", resize_disk, raising=False)
+
+    _run(env, request)
+
+    assert resizes == [("scsi0", "+10G")]
+    assert reload(env.session, request.id).applied_at is not None
+
+
 def test_lease_contention_finalizes_apply_request(env: Env) -> None:
     request = _applying(env)
     assert operation_leases.acquire(env.session, VMID, "snapshot", "other-owner", 60)
@@ -198,6 +270,58 @@ def test_run_gpu_apply_power_cycles_and_starts_on_new_node(
         "Moved pve-a -> pve-b, Attached gpu0 at hostpci0; now on pve-b: [gpu0]"
     )
     assert log.user_id == env.owner.id
+
+
+def test_run_gpu_apply_with_pending_restart_starts_stopped_machine(
+    env: Env, runner: FakeRunner
+) -> None:
+    """上一次已關機、標記還在：重試時機器是關的，套用成功後仍要開回來。"""
+    request = _applying(env, apply_restart_pending=True)
+    env.pve.statuses = ["stopped"]
+
+    _run(env, request)
+
+    assert env.pve.calls == [
+        "get_status@pve-a",
+        "apply_gpu_change@pve-a",
+        "control:start@pve-a",
+    ]
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is not None
+    assert stored.apply_restart_pending is False
+
+
+def test_run_gpu_apply_failed_restart_keeps_pending_and_retry_starts(
+    env: Env, runner: FakeRunner
+) -> None:
+    """套用失敗、開機也失敗：待開機標記留著，重試成功後要開回來。"""
+    request = _applying(env)
+    env.pve.statuses = ["running", "stopped"]
+    env.pve.start_error = RuntimeError("start boom")
+    runner.error = GpuApplyError("attach failed", node="pve-a")
+
+    with pytest.raises(GpuApplyError):
+        _run(env, request)
+
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is None
+    assert stored.apply_restart_pending is True
+
+    env.pve.statuses = ["stopped"]
+    env.pve.start_error = None
+    runner.error = None
+    request = reload(env.session, request.id)
+    calls_before_retry = len(env.pve.calls)
+    _run(env, request)
+
+    assert env.pve.calls[calls_before_retry:] == [
+        "get_status@pve-a",
+        "apply_gpu_change@pve-a",
+        "control:start@pve-a",
+    ]
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is not None
+    assert stored.apply_restart_pending is False
 
 
 def test_run_gpu_apply_keeps_stopped_machine_stopped(
@@ -468,6 +592,28 @@ def test_run_gpu_apply_failure_restart_failure_is_reported(
     ) + t("spec_change.restart_failed_after_failure", error="start boom")
 
 
+def test_run_gpu_apply_start_failure_with_database_error_hides_sql(
+    env: Env, runner: FakeRunner
+) -> None:
+    """套用成功但開機失敗時，警告只寫錯誤類別，不寫資料庫錯誤原文。"""
+    request = _applying(env)
+    env.pve.statuses = ["running", "stopped"]
+    env.pve.start_error = OperationalError(
+        "UPDATE operation_leases SET ...",
+        {},
+        Exception("host=db.internal:5432 server closed the connection"),
+    )
+
+    _run(env, request)
+
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is not None
+    assert stored.apply_error == t(
+        "spec_change.applied_but_start_failed", error="OperationalError"
+    )
+    assert "db.internal" not in stored.apply_error
+
+
 def test_run_gpu_apply_unexpected_error_restarts_on_original_node(
     env: Env, runner: FakeRunner, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -575,6 +721,50 @@ def test_finish_gpu_apply_without_changes_says_so(env: Env) -> None:
     )
 
 
+def test_finish_gpu_apply_writes_result_despite_unresolved_task(env: Env) -> None:
+    """任務等待逾時留下未解決任務時，結果寫回仍只檢查擁有者與期限。"""
+    request = _applying(env)
+    with operation_leases.lease(
+        env.session, VMID, "spec_apply", owner="owner-a", ttl_seconds=60
+    ):
+        token = operation_leases._current_unresolved_check.set(lambda: True)
+        try:
+            assert operation_leases.has_unresolved_tasks() is True
+            svc._finish_gpu_apply(
+                request.id,
+                env.owner.id,
+                VMID,
+                result=GpuApplyResult(
+                    node="pve-a",
+                    gpus=[gpu(0, "gpu0")],
+                    changes=["Attached gpu0 at hostpci0"],
+                    moved_from=None,
+                ),
+            )
+        finally:
+            operation_leases._current_unresolved_check.reset(token)
+    assert reload(env.session, request.id).applied_at is not None
+
+
+def test_run_gpu_apply_preserves_original_error_when_result_write_fails(
+    env: Env, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """結果寫不進去時，外層收尾要保留最初的失敗原因，不要寫成租約忙碌。"""
+    request = _applying(env)
+    env.pve.statuses = ["stopped"]
+    runner.error = GpuApplyError("migrate failed", node="pve-a")
+
+    def broken_finish(*_args: Any, **_kwargs: Any) -> None:
+        raise ConflictError("apply in progress")
+
+    monkeypatch.setattr(svc, "_finish_gpu_apply", broken_finish)
+
+    with pytest.raises(GpuApplyError, match="migrate failed"):
+        _run(env, request)
+
+    assert reload(env.session, request.id).apply_error == "migrate failed"
+
+
 def test_lease_takeover_prevents_apply_result_write(env: Env) -> None:
     request = _applying(env)
     with operation_leases.lease(
@@ -630,6 +820,34 @@ def test_finish_apply_on_cancelled_request_does_not_overwrite_cancellation(
         assert stored.applied_at is None
     assert audits(env.session, AuditAction.gpu_change) == []
     assert audits(env.session, AuditAction.spec_change_apply) == []
+
+
+def test_finish_apply_logs_warning_at_warning_and_failure_at_error(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    """套用成功但有警告記 WARNING、失敗記 ERROR，維運才能從 ERROR 篩到。"""
+    with caplog.at_level("INFO", logger=svc.__name__):
+        request = _applying(env, change_type=svc.SpecChangeType.cpu)
+        svc._finish_apply(
+            request.id,
+            env.owner.id,
+            VMID,
+            changes=["CPU: 2 -> 4 cores"],
+            warning="start failed",
+        )
+    assert any(
+        record.levelname == "WARNING" and "warning: start failed" in record.getMessage()
+        for record in caplog.records
+    )
+
+    caplog.clear()
+    with caplog.at_level("INFO", logger=svc.__name__):
+        failed = _applying(env, change_type=svc.SpecChangeType.cpu)
+        svc._finish_apply(failed.id, env.owner.id, VMID, error="boom")
+    assert any(
+        record.levelname == "ERROR" and "Failed to apply" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_invalid_gpu_result_propagates(env: Env) -> None:

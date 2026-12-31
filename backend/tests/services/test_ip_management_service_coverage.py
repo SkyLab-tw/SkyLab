@@ -2,17 +2,29 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
 import app.infrastructure.ssh as ssh_pkg
+from app.core.i18n import t
 from app.exceptions import BadRequestError, ConflictError
-from app.models import BatchProvisionJob, IpAllocation, Resource, SubnetConfig
+from app.models import (
+    BatchProvisionJob,
+    IpAllocation,
+    ProxmoxConnection,
+    Resource,
+    ResourceOperationLease,
+    SubnetConfig,
+)
+from app.models.base import get_datetime_utc
 from app.services.network import ip_management_service as svc
 
 BASE = {
@@ -254,8 +266,8 @@ def test_reclaim_stale_rejects_unrelated_rows() -> None:
         )
         is False
     )
-    # 沒有資源
-    assert reclaim(_FakeSession(), _stale_row(class_id, user_id)) is False
+    # 沒有資源、租約也沒擋著：建機行程中斷留下的孤兒預留，還原給重試用
+    assert reclaim(_FakeSession(), _stale_row(class_id, user_id)) is True
     # 資源屬於別人
     other = SimpleNamespace(**{**vars(resource), "user_id": uuid.uuid4()})
     assert reclaim(_FakeSession(resource=other), _stale_row(class_id, user_id)) is False
@@ -276,6 +288,24 @@ def test_reclaim_stale_rejects_unrelated_rows() -> None:
         )
         is False
     )
+    # 查不到節點（重試後舊工作已被取代）不代表是另一個節點，維持衝突
+    assert (
+        reclaim(
+            _FakeSession(resource=resource, job=job, node=None),
+            _stale_row(class_id, user_id),
+        )
+        is False
+    )
+    # 能證明是另一個邏輯節點時才回收
+    assert (
+        reclaim(
+            _FakeSession(
+                resource=resource, job=job, node=SimpleNamespace(node_key="node-a")
+            ),
+            _stale_row(class_id, user_id),
+        )
+        is True
+    )
 
 
 # ---------------------------------------------------------------- link / release
@@ -293,7 +323,7 @@ def test_link_ip_to_resource(db: Session) -> None:
     assert svc.link_ip_to_resource(db, 801) is False
 
 
-def test_release_ip_deletes_row_and_tolerates_host_key_errors(
+def test_release_ip_holds_the_address_and_tolerates_host_key_errors(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db.add(IpAllocation(ip_address="10.20.0.90", purpose="vm", vmid=900))
@@ -305,7 +335,47 @@ def test_release_ip_deletes_row_and_tolerates_host_key_errors(
     monkeypatch.setattr(ssh_pkg, "forget_host_key", broken)
 
     assert svc.release_ip(db, 900) == "10.20.0.90"
-    assert db.exec(select(IpAllocation)).all() == []
+    row = db.exec(select(IpAllocation)).one()
+    assert (row.purpose, row.vmid) == (svc.RELEASED_PURPOSE, None)
+    assert svc.release_ip(db, 900) is None
+
+
+def test_released_ip_is_not_handed_out_until_it_is_freed(
+    db: Session, forgotten: list[str]
+) -> None:
+    svc.upsert_subnet_config(db, **BASE)
+    class_id = uuid.uuid4()
+    svc.reserve_ips(db, teaching_class_id=class_id, reservation_keys=["c:web:u"])
+    ip = svc.allocate_ip(db, 900, "vm", reservation_key="c:web:u")
+    db.commit()
+
+    svc.release_ip(db, 900)
+    db.commit()
+
+    # 班級的預留整批收回也不能把還沒清完規則的 IP 一起放掉
+    assert svc.release_class_reservations(db, class_id) == 0
+    assert svc.release_reservations_by_prefix(db, "c:") == 0
+    other_ip = svc.allocate_ip(db, 901, "vm")
+    assert other_ip != ip
+    assert ip not in svc.reserve_ips(
+        db, teaching_class_id=None, reservation_keys=["quick:s:a", "quick:s:b"]
+    ).values()
+    # 也不能拿來當系統位址，錯誤訊息要說得出是誰還佔著
+    with pytest.raises(ConflictError) as conflict:
+        svc.upsert_subnet_config(db, **{**BASE, "platform_ip": ip})
+    assert t("ipManagement.ipHolderReleased") in str(conflict.value)
+
+    long_ago = get_datetime_utc() - timedelta(hours=1)
+    assert svc.list_released_ips(db, before=long_ago) == []
+    held = svc.list_released_ips(db, before=get_datetime_utc())
+    assert [row.ip_address for row in held] == [ip]
+
+    # 使用中的配發就算混進來也不會被刪掉
+    in_use = svc.get_allocation_by_ip(db, other_ip)
+    assert svc.free_released_ips(db, [held[0].id, in_use.id]) == 1
+    db.commit()
+    assert svc.get_allocation_by_ip(db, other_ip).vmid == 901
+    assert svc.allocate_ip(db, 902, "vm") == ip
 
 
 # ---------------------------------------------------------------- queries
@@ -374,3 +444,230 @@ def test_quick_reservation_round_trip(db: Session, forgotten: list[str]) -> None
     assert row.purpose == "quick_practice_reserved" and row.vmid is None
     assert svc.release_ip(db, 700) is None
     assert svc.release_reservations_by_prefix(db, "quick:s1:") == 2
+
+
+# ---------------------------------------------------------------- L-567
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("gateway", "10.20.0.0"),
+        ("gateway", "10.20.0.255"),
+        ("gateway_vm_ip", "10.20.0.0"),
+        ("gateway_vm_ip", "10.20.0.255"),
+        ("platform_ip", "10.20.0.0"),
+        ("platform_ip", "10.20.0.255"),
+    ],
+)
+def test_upsert_rejects_network_and_broadcast_addresses(
+    db: Session, field: str, value: str
+) -> None:
+    with pytest.raises(BadRequestError):
+        svc.upsert_subnet_config(db, **{**BASE, field: value})
+
+
+def test_upsert_allows_both_addresses_of_a_slash31(db: Session) -> None:
+    config = svc.upsert_subnet_config(
+        db,
+        cidr="10.20.0.0/31",
+        gateway="10.20.0.0",
+        bridge_name="vmbr1",
+        gateway_vm_ip="10.20.0.1",
+    )
+    assert config.gateway == "10.20.0.0"
+
+
+# ---------------------------------------------------------------- L-568
+
+
+def _compiled_statements(monkeypatch: pytest.MonkeyPatch):
+    seen: list[str] = []
+    real_exec = Session.exec
+
+    def spy(self: Session, statement, *args, **kwargs):
+        seen.append(" ".join(str(statement.compile(dialect=postgresql.dialect())).split()))
+        return real_exec(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "exec", spy)
+    return seen
+
+
+def test_upsert_and_delete_lock_the_subnet_config_row(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    statements = _compiled_statements(monkeypatch)
+    svc.upsert_subnet_config(db, **BASE)
+    assert any(
+        "FROM subnet_config" in s and "FOR UPDATE" in s for s in statements
+    )
+
+    statements.clear()
+    svc.delete_subnet_config(db)
+    assert any(
+        "FROM subnet_config" in s and "FOR UPDATE" in s for s in statements
+    )
+
+
+# ---------------------------------------------------------------- M-495
+
+
+def test_allocation_skips_dns_and_pve_host_addresses(db: Session) -> None:
+    svc.upsert_subnet_config(db, **BASE, dns_servers="10.20.0.3,8.8.8.8")
+    db.add(
+        ProxmoxConnection(
+            name="lab",
+            host="10.20.0.4",
+            user="root@pam",
+            encrypted_password="enc",
+            gateway_ip="10.20.0.5",
+        )
+    )
+    db.commit()
+
+    reserved = svc.reserve_ips(
+        db, teaching_class_id=None, reservation_keys=["quick:s:web"]
+    )
+    assert reserved == {"quick:s:web": "10.20.0.6"}
+    assert svc.allocate_ip(db, 100, "vm") == "10.20.0.7"
+
+
+def test_upsert_rejects_dns_server_already_allocated(db: Session) -> None:
+    svc.upsert_subnet_config(db, **BASE)
+    assert svc.allocate_ip(db, 100, "vm") == "10.20.0.3"
+
+    with pytest.raises(ConflictError):
+        svc.upsert_subnet_config(db, **BASE, dns_servers="10.20.0.3")
+
+
+def test_upsert_allows_dns_server_equal_to_gateway_twice(db: Session) -> None:
+    svc.upsert_subnet_config(db, **BASE, dns_servers=BASE["gateway"])
+    svc.upsert_subnet_config(db, **BASE, dns_servers=BASE["gateway"])
+
+
+def test_upsert_allows_dns_server_equal_to_gateway_vm(db: Session) -> None:
+    svc.upsert_subnet_config(db, **BASE)
+    svc.upsert_subnet_config(db, **BASE, dns_servers=BASE["gateway_vm_ip"])
+
+
+def test_upsert_allows_dns_server_equal_to_platform_ip_twice(db: Session) -> None:
+    kwargs = {"platform_ip": "10.20.0.10", "dns_servers": "10.20.0.10"}
+    svc.upsert_subnet_config(db, **BASE, **kwargs)
+    svc.upsert_subnet_config(db, **BASE, **kwargs)
+
+
+# ---------------------------------------------------------------- M-217 / M-494
+
+
+def test_reclaim_orphan_logs_original_vmid(
+    db: Session, caplog: pytest.LogCaptureFixture
+) -> None:
+    class_id, user_id = uuid.uuid4(), uuid.uuid4()
+    row = _stale_row(class_id, user_id)
+    db.add(row)
+    db.commit()
+
+    with caplog.at_level(
+        logging.WARNING, logger="app.services.network.ip_management_service"
+    ):
+        assert svc._reclaim_stale_class_reservation(db, row) is True
+
+    assert row.vmid is None
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("bound to VMID=487" in message for message in messages)
+    assert not any("bound to VMID=None" in message for message in messages)
+
+
+def test_reclaim_orphan_is_blocked_by_an_active_lease(db: Session) -> None:
+    class_id, user_id = uuid.uuid4(), uuid.uuid4()
+    row = _stale_row(class_id, user_id)
+    db.add(
+        ResourceOperationLease(
+            vmid=487,
+            operation="template_clone",
+            owner="template_clone:test",
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+    )
+    db.add(row)
+    db.commit()
+
+    assert svc._reclaim_stale_class_reservation(db, row) is False
+    assert row.vmid == 487
+
+
+def test_release_by_prefix_converts_orphan_bound_row_to_released(db: Session) -> None:
+    db.add_all(
+        [
+            IpAllocation(
+                ip_address="10.20.0.11",
+                purpose="vm",
+                vmid=900,
+                reservation_key="quick:s1:web",
+            ),
+            IpAllocation(
+                ip_address="10.20.0.12",
+                purpose="quick_practice_reserved",
+                reservation_key="quick:s1:db",
+            ),
+        ]
+    )
+    db.commit()
+
+    assert svc.release_reservations_by_prefix(db, "quick:s1:") == 2
+
+    orphan = svc.get_allocation_by_ip(db, "10.20.0.11")
+    assert orphan is not None
+    assert (orphan.purpose, orphan.vmid, orphan.reservation_key) == (
+        svc.RELEASED_PURPOSE,
+        None,
+        None,
+    )
+    assert svc.get_allocation_by_ip(db, "10.20.0.12") is None
+
+
+def test_release_by_prefix_keeps_bound_row_while_lease_is_active(
+    db: Session,
+) -> None:
+    db.add(
+        IpAllocation(
+            ip_address="10.20.0.13",
+            purpose="vm",
+            vmid=901,
+            reservation_key="quick:s2:web",
+        )
+    )
+    db.add(
+        ResourceOperationLease(
+            vmid=901,
+            operation="template_clone",
+            owner="template_clone:test",
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+    )
+    db.commit()
+
+    assert svc.release_reservations_by_prefix(db, "quick:s2:") == 0
+    assert svc.get_allocation_by_ip(db, "10.20.0.13").vmid == 901
+
+
+def test_release_class_reservations_converts_orphan_bound_row(db: Session) -> None:
+    class_id = uuid.uuid4()
+    db.add(
+        IpAllocation(
+            ip_address="10.20.0.14",
+            purpose="lxc",
+            vmid=902,
+            reservation_key=f"{class_id}:web:{uuid.uuid4()}",
+            teaching_class_id=class_id,
+        )
+    )
+    db.commit()
+
+    assert svc.release_class_reservations(db, class_id) == 1
+    row = svc.get_allocation_by_ip(db, "10.20.0.14")
+    assert (row.purpose, row.vmid, row.teaching_class_id) == (
+        svc.RELEASED_PURPOSE,
+        None,
+        None,
+    )

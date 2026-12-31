@@ -128,3 +128,67 @@ def test_an_endless_unfinished_sequence_is_not_held_back_forever() -> None:
     buffer.append(b"tail")
 
     assert buffer.snapshot() == junk + b"tail"
+
+
+def test_soft_reset_restores_defaults_but_keeps_alt_screen_and_mouse() -> None:
+    buffer = ReplayBuffer(max_bytes=4)
+    buffer.append(CURSOR_HIDE)
+    buffer.append(b"\x1b[?1h")
+    buffer.append(b"\x1b[?2004h")
+    buffer.append(ALT_ON)
+    buffer.append(b"\x1b[?1000h")
+    buffer.append(b"\x1b[!p")
+    buffer.append(b"1234")
+
+    assert buffer.snapshot() == ALT_ON + b"\x1b[?1000h" + b"1234"
+
+
+def test_soft_reset_split_across_chunks_is_tracked() -> None:
+    buffer = ReplayBuffer(max_bytes=4)
+    buffer.append(CURSOR_HIDE)
+    buffer.append(b"\x1b[!")
+    buffer.append(b"p1234")
+
+    assert buffer.snapshot() == b"1234"
+
+
+def test_mouse_protocol_last_set_wins_and_any_off_clears_the_group() -> None:
+    last_wins = ReplayBuffer(max_bytes=4)
+    last_wins.append(b"\x1b[?1000h")
+    last_wins.append(b"\x1b[?1002h")
+    last_wins.append(b"1234")
+    assert last_wins.snapshot() == b"\x1b[?1002h1234"
+
+    cleared = ReplayBuffer(max_bytes=4)
+    cleared.append(b"\x1b[?1000h")
+    cleared.append(b"\x1b[?1002h")
+    cleared.append(b"\x1b[?1002l")
+    cleared.append(b"1234")
+    assert cleared.snapshot() == b"1234"
+
+
+def test_alt_screen_modes_share_one_state() -> None:
+    entered_by_47 = ReplayBuffer(max_bytes=4)
+    entered_by_47.append(b"\x1b[?47h")
+    entered_by_47.append(b"1234")
+    assert entered_by_47.snapshot() == b"\x1b[?47h1234"
+
+    left_by_1047 = ReplayBuffer(max_bytes=4)
+    left_by_1047.append(b"\x1b[?47h")
+    left_by_1047.append(b"\x1b[?1047l")
+    left_by_1047.append(b"1234")
+    assert left_by_1047.snapshot() == b"1234"
+
+
+def test_mouse_encoding_last_set_wins_and_any_off_clears_the_group() -> None:
+    last_wins = ReplayBuffer(max_bytes=4)
+    last_wins.append(b"\x1b[?1006h")
+    last_wins.append(b"\x1b[?1016h")
+    last_wins.append(b"1234")
+    assert last_wins.snapshot() == b"\x1b[?1016h1234"
+
+    cleared = ReplayBuffer(max_bytes=4)
+    cleared.append(b"\x1b[?1006h")
+    cleared.append(b"\x1b[?1016l")
+    cleared.append(b"1234")
+    assert cleared.snapshot() == b"1234"

@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from app.exceptions import ProxmoxError
 from app.models import (
     BatchProvisionJob,
     TeachingClassMachineNode,
@@ -162,20 +163,52 @@ def test_new_machine_with_os_info_is_untouched():
 
 
 def test_unresolvable_machine_stays_empty():
+    """節點、工作與範本三段都對不上時留空，不可因範本列已不存在而拋錯。"""
     class_id = uuid.uuid4()
+    job_id = uuid.uuid4()
+    other_job_id = uuid.uuid4()
 
     display = resource_service._teaching_display_names(
-        session=_Session(),
-        db_resources=[_resource(706, class_id)],
+        session=_Session(
+            nodes=[
+                _node(class_id, "別台機器", job_id=other_job_id, node_key="n1")
+            ],
+            jobs=[
+                SimpleNamespace(
+                    id=job_id,
+                    template_params=json.dumps(
+                        {
+                            "ip_reservation_prefix": f"{class_id}:missing-key",
+                        }
+                    ),
+                )
+            ],
+            templates=[
+                SimpleNamespace(
+                    id=uuid.uuid4(), name="別的範本", pve_vmid=123
+                )
+            ],
+        ),
+        db_resources=[_resource(706, class_id, job_id=job_id, template_id=999)],
     )
 
     assert display == {}
 
 
 def test_personal_machine_without_class_is_ignored():
+    """沒有班級的個人機器即使 job 與範本都對得上，也不補班級顯示名。"""
+    job_id = uuid.uuid4()
+
     display = resource_service._teaching_display_names(
-        session=_Session(),
-        db_resources=[_resource(707, None, job_id=uuid.uuid4())],
+        session=_Session(
+            nodes=[_node(uuid.uuid4(), "n8n", job_id=job_id, node_key="n1")],
+            templates=[
+                SimpleNamespace(
+                    id=uuid.uuid4(), name="Ubuntu 24.04 範本", pve_vmid=999
+                )
+            ],
+        ),
+        db_resources=[_resource(707, None, job_id=job_id, template_id=999)],
     )
 
     assert display == {}
@@ -276,7 +309,7 @@ def test_list_by_user_offline_fallback_keeps_display_name(
     _patch_list_by_user_common(monkeypatch, vmid=vmid)
 
     def raise_proxmox() -> list[dict]:
-        raise RuntimeError("proxmox down")
+        raise ProxmoxError("proxmox down")
 
     monkeypatch.setattr(
         resource_service.proxmox_service, "list_all_resources", raise_proxmox

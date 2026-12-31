@@ -83,6 +83,45 @@ def test_get_nodes_for_connection_refreshes_stale_map_then_uses_cache(
     assert len(calls) == 1
 
 
+def test_node_map_refresh_failure_without_entry_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(_session: Any, **_kwargs: Any) -> list[Any]:
+        raise RuntimeError("PgBouncer exhausted")
+
+    monkeypatch.setattr(node_repo, "get_all_nodes", _boom)
+
+    # 映射是空的、刷新失敗：不能默默回 None 退回預設連線
+    with pytest.raises(ProxmoxError):
+        client.get_connection_id_for_node("pve9")
+    with pytest.raises(ProxmoxError):
+        client.get_nodes_for_connection(2)
+
+
+def test_node_map_refresh_failure_keeps_stale_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _db_nodes(monkeypatch, _NODES)
+    assert client.get_connection_id_for_node("pve9") == 2
+
+    def _boom(_session: Any, **_kwargs: Any) -> list[Any]:
+        raise RuntimeError("PgBouncer exhausted")
+
+    monkeypatch.setattr(node_repo, "get_all_nodes", _boom)
+    # 讓快取過期，強制重新整理；失敗時有舊資料就沿用舊值
+    client._node_connection_map_at = 0.0
+    assert client.get_connection_id_for_node("pve9") == 2
+
+
+def test_node_map_refresh_success_without_record_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _db_nodes(monkeypatch, _NODES)
+    # 讀到資料庫但節點真的沒有紀錄：才回 None 使用預設連線
+    assert client.get_connection_id_for_node("unknown-node") is None
+    assert client.get_node_host("unknown-node") is None
+
+
 def test_get_host_and_active_host_fall_back_to_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -128,9 +167,41 @@ def test_connect_fails_over_after_api_error_then_reports_last_error(
 
     monkeypatch.setattr(client, "try_connect", _connect)
 
-    with pytest.raises(ProxmoxError, match="401 auth failed on 10.0.0.12"):
+    with pytest.raises(ProxmoxError) as exc_info:
         client._connect_proxmox(1)
+    # 對外訊息不含節點 host 與底層例外全文（細節只寫日誌）
+    assert "10.0.0.12" not in str(exc_info.value)
+    assert "401 auth failed" not in str(exc_info.value)
     assert online == [(1, False), (2, False)]
+
+
+def test_connect_probes_connection_port_not_stale_node_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 連線的 port 已改成 8443、節點紀錄還留著同步時的舊 port 8006（尚未
+    # 重新同步）。探測必須用連線的 port，否則舊 port 關閉時節點被略過、
+    # try_connect 明明能連上卻整條連線不可用。
+    ha_nodes = [
+        SimpleNamespace(id=1, name="pve1", host="10.0.0.11", port=8006),
+    ]
+    pings: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        client, "get_proxmox_settings", lambda _cid=None: _settings(port=8443)
+    )
+    monkeypatch.setattr(client, "get_nodes_for_ha", lambda _cid=None: ha_nodes)
+    monkeypatch.setattr(
+        client,
+        "_tcp_ping",
+        lambda host, port: pings.append((host, port)) or port == 8443,
+    )
+    monkeypatch.setattr(client, "update_node_online", lambda _nid, _ok: None)
+    monkeypatch.setattr(client, "try_connect", lambda host, _cfg: _FakeProxmoxClient())
+
+    result, host = client._connect_proxmox(1)
+
+    assert host == "10.0.0.11"
+    assert isinstance(result, _FakeProxmoxClient)
+    assert pings == [("10.0.0.11", 8443)]
 
 
 def test_connect_without_ha_nodes_uses_configured_host(
@@ -138,6 +209,7 @@ def test_connect_without_ha_nodes_uses_configured_host(
 ) -> None:
     fake = _FakeProxmoxClient()
     seen: list[str] = []
+    original_request = fake._store["session"].request
     monkeypatch.setattr(client, "get_proxmox_settings", lambda _cid=None: _settings())
     monkeypatch.setattr(client, "get_nodes_for_ha", lambda _cid=None: [])
 
@@ -150,7 +222,52 @@ def test_connect_without_ha_nodes_uses_configured_host(
     result, host = client._connect_proxmox(None)
 
     assert (result, host, seen) == (fake, "10.0.0.1", ["10.0.0.1"])
-    assert fake._store["session"].request.__name__ == "request"
+    # 單機路徑也要把 session.request 換成連線錯誤包裝；
+    # 只比 __name__ 無法分辨（原本與包裝函式都叫 request）
+    assert fake._store["session"].request is not original_request
+
+
+def test_connect_without_ha_nodes_wraps_session_for_connection_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeProxmoxClient()
+    session = fake._store["session"]
+    calls: list[dict[str, Any]] = []
+    sentinel = object()
+    behavior = {"fail": False}
+
+    def _send(*_args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        if behavior["fail"]:
+            raise requests.exceptions.ConnectionError("down")
+        return sentinel
+
+    session.request = _send  # type: ignore[method-assign]
+
+    state = client._get_state(None)
+    state.client = fake  # type: ignore[assignment]
+    monkeypatch.setattr(client, "get_proxmox_settings", lambda _cid=None: _settings())
+    monkeypatch.setattr(client, "get_nodes_for_ha", lambda _cid=None: [])
+    monkeypatch.setattr(client, "try_connect", lambda _host, _cfg: fake)
+
+    result, host = client._connect_proxmox(None)
+
+    assert (result, host) == (fake, "10.0.0.1")
+    assert session.request is not _send
+
+    # 沒帶 timeout 時包裝要補上 (連線逾時, api_timeout)，且回應原樣傳回
+    assert session.request("GET", "https://10.0.0.1/api2/json/version") is sentinel
+    assert calls[-1]["timeout"] == (client.PROXMOX_CONNECT_TIMEOUT, 20)
+
+    # 呼叫端明確給的 timeout 不可被覆寫
+    session.request("GET", "https://10.0.0.1/api2/json/version", timeout=(1, 2))
+    assert calls[-1]["timeout"] == (1, 2)
+
+    # 連線錯誤照常拋出，並把快取的 client 丟掉，下次重新探測
+    behavior["fail"] = True
+    with pytest.raises(requests.exceptions.ConnectionError):
+        session.request("GET", "https://10.0.0.1/api2/json/version")
+    assert state.client is None
 
 
 # ---------------------------------------------------------------------------
@@ -163,12 +280,19 @@ def test_waiting_caller_returns_client_published_by_probe_owner(
 ) -> None:
     fake = object()
     state = client._get_state(3)
+    settings_obj = _settings(connection_id=3)
+    monkeypatch.setattr(
+        client, "get_proxmox_settings", lambda _cid=None: settings_obj
+    )
 
     class _Event(threading.Event):
         def wait(self, timeout: float | None = None) -> bool:
-            # 模擬另一個執行緒完成探測後發布 client
+            # 模擬另一個執行緒完成探測後發布 client：探測完成時指紋
+            # 一併記下，醒來的等待者會拿目前設定算指紋比對，缺了指紋
+            # 就不會回傳這支 client。
             state.client = fake  # type: ignore[assignment]
             state.created_at = client.time.monotonic()
+            state.settings_fingerprint = client._settings_fingerprint(settings_obj)
             state.connecting = False
             return True
 
@@ -213,9 +337,13 @@ class _TaskApi:
             raise result
         return result
 
-    def _log(self) -> Any:
+    def _log(self, start: int = 0, limit: int | None = None) -> Any:
         if isinstance(self.log_result, BaseException):
             raise self.log_result
+        if isinstance(self.log_result, list):
+            if limit is None:
+                return self.log_result[start:]
+            return self.log_result[start : start + limit]
         return self.log_result
 
 
@@ -229,6 +357,14 @@ def test_task_log_tail_accepts_plain_string_entries() -> None:
     assert client._task_log_tail(api, node_name="pve1", task_id="UPID:x", limit=5) == [
         "first",
         "second",
+    ]
+
+
+def test_task_log_tail_pages_past_first_50_lines() -> None:
+    # 預設只回前 50 行；60 行時要分頁讀到最後 8 行，不是第 43-50 行
+    api = _TaskApi([], log=[{"t": f"line {i}"} for i in range(60)])
+    assert client._task_log_tail(api, node_name="pve1", task_id="UPID:x", limit=8) == [
+        f"line {i}" for i in range(52, 60)
     ]
 
 

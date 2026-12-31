@@ -218,7 +218,9 @@ def test_rebuild_reserved_assignments_uses_updated_prior_reservations(
         requests=[request_b, request_a],
     )
 
-    assert seen_reserved_nodes == [[], ["new-a"]]
+    # 第一個選點時，後面的既有申請以原落點（old-b）當固定預留一起帶入，
+    # 避免早到的申請搶走它唯一的節點；第二個才看到第一個的新落點。
+    assert seen_reserved_nodes == [["old-b"], ["new-a"]]
     assert selections[request_a.id].node == "new-a"
     assert selections[request_b.id].node == "new-b"
 
@@ -490,7 +492,7 @@ def test_placement_request_with_gpu_mapping_uses_mapping_nodes(
 ) -> None:
     monkeypatch.setattr(
         "app.services.vm.placement_support.gpu_service.get_gpu_node_counts",
-        lambda mapping_id=None: (
+        lambda mapping_id=None, *, mdev_profile=None: (
             {"pve-b": 1} if mapping_id == "gpu-b" else {"pve-a": 1, "pve-b": 1}
         ),
     )
@@ -563,6 +565,10 @@ def test_create_vm_prefers_admin_selected_storage(
     monkeypatch.setattr(
         "app.services.proxmox.provisioning_service.template_is_windows",
         lambda template_id: False,
+    )
+    monkeypatch.setattr(
+        "app.services.proxmox.provisioning_service.proxmox_service.get_config",
+        lambda node, vmid, resource_type, **_kw: {"balloon": 1024},
     )
     monkeypatch.setattr(
         "app.services.proxmox.provisioning_service.vm_request_placement_service.select_best_storage_name",

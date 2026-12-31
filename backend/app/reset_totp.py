@@ -19,6 +19,7 @@ from sqlmodel import Session
 
 from app.core.db import engine
 from app.models import AuditAction
+from app.repositories import push as push_repo
 from app.repositories import user as user_repo
 from app.services.user import audit_service
 
@@ -41,6 +42,8 @@ def reset_totp(email: str) -> int:
         user.totp_last_used_step = None
         user.token_version += 1
         session.add(user)
+        # 舊登入全部失效，推播訂閱一併刪掉（不 commit，隨這筆交易）。
+        push_repo.delete_subscriptions_for_user(session=session, user_id=user.id)
         audit_service.log_action(
             session=session,
             user_id=None,

@@ -57,13 +57,18 @@ class FakeRepo:
 
 
 def _make_request(
-    *, status: VMRequestStatus, vmid: int | None, user_id: uuid.UUID
+    *,
+    status: VMRequestStatus,
+    vmid: int | None,
+    user_id: uuid.UUID,
+    request_kind: str | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         id=uuid.uuid4(),
         user_id=user_id,
         status=status,
         vmid=vmid,
+        request_kind=request_kind,
     )
 
 
@@ -84,7 +89,7 @@ def fake_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         SimpleNamespace(log_action=lambda **kw: None),
     )
     monkeypatch.setattr(
-        vm_request_service, "_to_public", lambda req, user_override=None: req
+        vm_request_service, "_to_public", lambda req, **_k: req
     )
 
     return {
@@ -120,9 +125,14 @@ def test_pending_request_is_cancellable(
 def test_approved_request_without_vmid_is_cancellable(
     monkeypatch: pytest.MonkeyPatch, fake_env: dict[str, Any]
 ) -> None:
+    from app.models import VMProvisioningStatus
+
     request = _make_request(
         status=VMRequestStatus.approved, vmid=None, user_id=fake_env["user_id"]
     )
+    # 還沒開始佈建：沒有 running 狀態，就不需要先清 PVE 殘留。
+    request.provisioning_status = VMProvisioningStatus.idle
+    request.provisioning_started_at = None
     repo = FakeRepo(request)
     monkeypatch.setattr(vm_request_service, "vm_request_repo", repo)
 
@@ -163,6 +173,37 @@ def test_approved_request_with_stale_clone_is_cancellable(
     from datetime import UTC, datetime, timedelta
 
     from app.models import VMProvisioningStatus
+    from app.services.scheduling import support as scheduling_support
+
+    request = _make_request(
+        status=VMRequestStatus.approved, vmid=None, user_id=fake_env["user_id"]
+    )
+    request.provisioning_status = VMProvisioningStatus.running
+    request.provisioning_started_at = datetime.now(UTC) - timedelta(hours=2)
+    repo = FakeRepo(request)
+    monkeypatch.setattr(vm_request_service, "vm_request_repo", repo)
+    # 取消前要先確認 PVE 上沒有殘留機器：替身回 None 表示查得到且沒有殘留。
+    monkeypatch.setattr(
+        scheduling_support,
+        "find_existing_resource_for_request",
+        lambda **_kwargs: None,
+    )
+
+    _cancel(fake_env, request)
+
+    assert request.status == VMRequestStatus.cancelled
+    assert fake_env["session"].committed
+
+
+def test_approved_request_with_unconfirmed_leftover_is_not_cancellable(
+    monkeypatch: pytest.MonkeyPatch, fake_env: dict[str, Any]
+) -> None:
+    """查不到 PVE 無法確認有沒有殘留機器：拒絕取消，申請單維持 approved。"""
+    from datetime import UTC, datetime, timedelta
+
+    from app.exceptions import ProxmoxError
+    from app.models import VMProvisioningStatus
+    from app.services.scheduling import support as scheduling_support
 
     request = _make_request(
         status=VMRequestStatus.approved, vmid=None, user_id=fake_env["user_id"]
@@ -172,9 +213,45 @@ def test_approved_request_with_stale_clone_is_cancellable(
     repo = FakeRepo(request)
     monkeypatch.setattr(vm_request_service, "vm_request_repo", repo)
 
-    _cancel(fake_env, request)
+    def _unavailable(**_kwargs: Any) -> None:
+        raise ProxmoxError("connection down")
 
-    assert request.status == VMRequestStatus.cancelled
+    monkeypatch.setattr(
+        scheduling_support,
+        "find_existing_resource_for_request",
+        _unavailable,
+    )
+
+    with pytest.raises(BadRequestError) as exc:
+        _cancel(fake_env, request)
+
+    assert exc.value.status_code == 400
+    assert request.status == VMRequestStatus.approved
+    assert repo.status_updates == []
+    assert not fake_env["session"].committed
+
+
+@pytest.mark.parametrize("request_kind", ["quick_template", "course"])
+def test_group_managed_request_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, fake_env: dict[str, Any], request_kind: str
+) -> None:
+    """快速練習／課程實驗的單獨一台不能取消，否則整組 reconcile 永遠等不到完成。"""
+    request = _make_request(
+        status=VMRequestStatus.approved,
+        vmid=None,
+        user_id=fake_env["user_id"],
+        request_kind=request_kind,
+    )
+    repo = FakeRepo(request)
+    monkeypatch.setattr(vm_request_service, "vm_request_repo", repo)
+
+    with pytest.raises(BadRequestError) as exc:
+        _cancel(fake_env, request)
+
+    assert exc.value.status_code == 400
+    assert request.status == VMRequestStatus.approved
+    assert repo.status_updates == []
+    assert not fake_env["session"].committed
 
 
 def test_approved_request_with_vmid_is_rejected(

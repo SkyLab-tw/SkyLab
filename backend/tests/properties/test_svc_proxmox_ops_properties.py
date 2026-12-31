@@ -21,35 +21,70 @@ from app.infrastructure.proxmox import operations as ops
 
 DISK_KEYS = ["scsi0", "scsi1", "virtio0", "virtio1", "sata0", "sata1", "ide0", "ide2", "efidisk0"]
 disk_values = st.sampled_from(
-    ["local-lvm:vm-101-disk-0,size=32G", "ceph:vm-101-disk-1,size=8G", "", None]
+    [
+        "local-lvm:vm-101-disk-0,size=32G",
+        "ceph:vm-101-disk-1,size=8G",
+        "local:iso/win.iso,media=cdrom",
+        "local:cloudinit:vm-101-userdata,format=raw",
+        "",
+        None,
+    ]
+)
+boot_orders = st.lists(
+    st.sampled_from([*DISK_KEYS, "net0"]), unique=True, max_size=4
 )
 qemu_configs = st.dictionaries(st.sampled_from(DISK_KEYS), disk_values, max_size=6).flatmap(
     lambda disks: st.builds(
-        lambda bootdisk: {**disks, **({"bootdisk": bootdisk} if bootdisk else {})},
+        lambda bootdisk, order: {
+            **disks,
+            **({"bootdisk": bootdisk} if bootdisk else {}),
+            **({"boot": "order=" + ";".join(order)} if order else {}),
+        },
         st.sampled_from([None, "", *DISK_KEYS]),
+        boot_orders,
     )
 )
 
 
+def _is_bootable(value: Any) -> bool:
+    return bool(value) and "media=cdrom" not in str(value).lower() and "cloudinit" not in str(value).lower()
+
+
 @given(config=qemu_configs)
 def test_boot_disk_comes_from_the_config_never_a_guess(config: dict[str, Any]) -> None:
-    """開機磁碟一定是 config 裡真的有設定的那一顆：先看 bootdisk，再依
-    scsi0 → virtio0 → sata0 → ide0；一顆都沒有就回 None，不猜 scsi0。
+    """開機磁碟一定是 config 裡真的有設定的那一顆：先依 ``boot`` 的 order=，
+    再看 bootdisk，最後依 scsi0 → virtio0 → sata0 → ide0；光碟與 cloud-init
+    磁碟不算，一顆都沒有就回 None，不猜 scsi0。
 
     Regression: a7d9fd19 規格調整把磁碟寫死成 scsi0，開機磁碟在 sata0／ide0／virtio0
     的機器（Windows 沒裝 VirtIO 驅動時常見）讀不到大小、resize 時 PVE 也找不到磁碟。
     """
+    import re
+
     found = ops.qemu_boot_disk(config)
-    bootdisk = config.get("bootdisk")
-    if bootdisk and config.get(bootdisk):
-        assert found == (bootdisk, str(config[bootdisk]))
-        return
-    present = [k for k in ("scsi0", "virtio0", "sata0", "ide0") if config.get(k)]
-    if not present:
+    expected_key: str | None = None
+    boot = str(config.get("boot") or "")
+    if "order=" in boot:
+        order = boot.split("order=", 1)[1].split(",")[0].split(";")
+        for key in order:
+            if re.fullmatch(r"(scsi|virtio|sata|ide|nvme)\d{1,2}", key) and _is_bootable(
+                config.get(key)
+            ):
+                expected_key = key
+                break
+    if expected_key is None:
+        bootdisk = config.get("bootdisk")
+        if bootdisk and _is_bootable(config.get(bootdisk)):
+            expected_key = bootdisk
+    if expected_key is None:
+        for key in ("scsi0", "virtio0", "sata0", "ide0"):
+            if _is_bootable(config.get(key)):
+                expected_key = key
+                break
+    if expected_key is None:
         assert found is None
-        return
-    assert found == (present[0], str(config[present[0]]))
-    assert config.get(found[0])
+    else:
+        assert found == (expected_key, str(config[expected_key]))
     # main_disk 對 VM 走同一套判斷
     assert ops.main_disk(config, "qemu") == found
 
@@ -198,7 +233,13 @@ def test_resolved_storage_is_always_usable(
     node_storages: list[dict], requested: str | None, content: str
 ) -> None:
     """挑出來的儲存區一定啟用、在線、能放這種內容；要求的那個可用就用它；都不行才拋錯。"""
-    with mock.patch.object(ops, "list_node_storages", return_value=node_storages):
+    # 沒有受管紀錄時退回 PVE 清單第一個相容的；受管篩選另有單元測試
+    with (
+        mock.patch.object(ops, "list_node_storages", return_value=node_storages),
+        mock.patch.object(
+            ops, "_managed_enabled_storage_names", return_value=None
+        ),
+    ):
         try:
             chosen = ops.resolve_target_storage("pve1", requested, required_content=content)  # type: ignore[arg-type]
         except BadRequestError:

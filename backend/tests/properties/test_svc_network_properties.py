@@ -130,6 +130,38 @@ def test_reserved_and_gateway_ports_are_always_refused(port: int, protocol: str)
             nat.check_port_available(port, protocol, _NO_DB)
 
 
+@given(
+    port=st.one_of(st.sampled_from(_INTERESTING), st.integers(1, 65535)),
+    protocol=st.from_regex(r"[a-z0-9-]{1,16}", fullmatch=True).filter(
+        lambda p: p not in {"tcp", "udp"}
+    ),
+)
+def test_other_protocols_can_never_be_forwarded(port: int, protocol: str) -> None:
+    """schema 收得下的任何協定名稱，只要不是 tcp／udp 就不能轉發，不論 port 有沒有人用。
+
+    Regression: H-013／H-017 sctp 比對不到 Gateway 自用 port（清單只有 tcp／udp），
+    寫進 stream.conf 卻是 TCP 的 listen，讓全平台的 nginx reload 靜默失敗。
+    """
+    with ExitStack() as stack:
+        _patch_pool(stack, (1, 65535), set())
+        with pytest.raises(BadRequestError):
+            nat.check_port_available(port, protocol, _NO_DB)
+        with pytest.raises(BadRequestError):
+            nat.allocate_external_port(_NO_DB, protocol)
+        with pytest.raises(ProxmoxError):
+            nginx.build_stream_config(
+                [
+                    SimpleNamespace(
+                        vmid=101,
+                        vm_ip="10.0.0.5",
+                        external_port=port,
+                        internal_port=80,
+                        protocol=protocol,
+                    )
+                ]
+            )
+
+
 # ── DB 與 Gateway 的一致性 ────────────────────────────────────────────────
 
 operations = st.lists(
@@ -171,7 +203,14 @@ class _World:
 
     def create_rule(self, _session: object, rule: object) -> SimpleNamespace:
         if self.race:
-            raise IntegrityError("INSERT", {}, Exception("duplicate key"))
+            raise IntegrityError(
+                "INSERT",
+                {},
+                Exception(
+                    'duplicate key value violates unique constraint '
+                    '"uq_nat_rule_host_external_port_protocol"'
+                ),
+            )
         created = SimpleNamespace(
             id=next(self.ids),
             external_port=rule.external_port,  # type: ignore[attr-defined]
@@ -207,7 +246,10 @@ def test_gateway_always_matches_the_database(ops: list[tuple]) -> None:
     IntegrityError 直接變成 500；現在轉成 BadRequestError（呼叫端換號重試）並先 rollback。
     """
     world = _World()
-    session = SimpleNamespace(rollback=lambda: setattr(world, "rollbacks", world.rollbacks + 1))
+    session = SimpleNamespace(
+        rollback=lambda: setattr(world, "rollbacks", world.rollbacks + 1),
+        get=lambda *_a, **_k: SimpleNamespace(vmid=101),
+    )
     with ExitStack() as stack:
         patch = stack.enter_context
         patch(mock.patch.object(nat_repo, "list_rules", side_effect=world.list_rules))
@@ -218,23 +260,34 @@ def test_gateway_always_matches_the_database(ops: list[tuple]) -> None:
         patch(mock.patch.object(nginx, "lock_config_writes", return_value=None))
         patch(mock.patch.object(nat, "_sync_nginx_stream", side_effect=world.sync))
         patch(mock.patch.object(nat, "assert_publishable_vm_ip", return_value=None))
+        expected_rollbacks = 0
         for kind, arg, fail, race in ops:
             world.fail_sync, world.race = fail, race
             before = list(world.db)
+            rollbacks_before = world.rollbacks
             if kind == "apply":
                 taken = world.is_taken(None, arg, "tcp")
                 try:
                     created = nat.apply_nat_rule(session, 101, "10.0.0.5", arg, 22, "tcp")
                 except BadRequestError:
-                    # 已佔用（檢查或唯一約束擋下）：DB 不變；撞號時有 rollback
+                    # 已佔用（檢查或唯一約束擋下）：DB 不變。已佔用時在
+                    # check_port_available 就擋下，不會 rollback；只有沒被
+                    # 擋下、寫入撞到唯一約束的才要先 rollback 再轉 400。
                     assert taken or race
                     assert world.db == before
+                    if race and not taken:
+                        expected_rollbacks += 1
+                        assert world.rollbacks == rollbacks_before + 1
+                    else:
+                        assert world.rollbacks == rollbacks_before
                 except ProxmoxError:
                     assert fail
                     assert world.db == before
+                    assert world.rollbacks == rollbacks_before
                 else:
                     assert not (taken or race or fail)
                     assert created in world.db
+                    assert world.rollbacks == rollbacks_before
             else:
                 doomed = [world.db[i] for i in sorted(arg) if i < len(world.db)]
                 try:
@@ -244,9 +297,11 @@ def test_gateway_always_matches_the_database(ops: list[tuple]) -> None:
                     assert world.db == before
                 else:
                     assert not any(r in world.db for r in doomed)
+                assert world.rollbacks == rollbacks_before
             assert [r.id for r in world.gateway] == [r.id for r in world.db]
-    races = sum(1 for kind, arg, _f, race in ops if kind == "apply" and race)
-    assert world.rollbacks <= races
+        # rollback 的次數剛好等於「沒被 is_taken 擋下、寫入撞到唯一約束」
+        # 的建立次數；只用 <= 的話拿掉 rollback 呼叫測試也不會變紅。
+        assert world.rollbacks == expected_rollbacks
 
 
 # ── 額外封鎖網段與實驗室子網 ──────────────────────────────────────────────

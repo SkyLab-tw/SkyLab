@@ -1,11 +1,12 @@
 """Publishing must stay independent of VM outbound firewall isolation."""
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from app.exceptions import BadRequestError
-from app.services.network import ip_management_service
+from app.services.network import ip_management_service, publish_target_policy
 from app.services.network.publish_target_policy import assert_publishable_vm_ip
 
 
@@ -127,6 +128,174 @@ def test_allocated_vm_still_checked_against_its_own_allocation(
     assert_publishable_vm_ip(_session(), "10.10.1.101", vmid=101)
     with pytest.raises(BadRequestError):
         assert_publishable_vm_ip(_session(), "10.10.1.102", vmid=101)
+
+
+def _pve_session(monkeypatch: pytest.MonkeyPatch, publish_config: SimpleNamespace) -> Any:
+    """真的用 SQLite 寫入 PVE 連線與節點，讓查詢路徑走 SQLModel 而非假 session。"""
+    from sqlalchemy.pool import StaticPool
+    from sqlmodel import Session, SQLModel, create_engine
+
+    from app.models import ProxmoxConnection, ProxmoxNode
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    SQLModel.metadata.create_all(engine)
+    session = Session(engine)
+    session.add(
+        ProxmoxConnection(
+            name="cluster",
+            host="10.10.0.3",
+            user="root@pam",
+            encrypted_password="x",
+        )
+    )
+    session.add(ProxmoxNode(name="pve1", host="10.10.0.3", connection_id=1))
+    session.add(ProxmoxNode(name="pve2", host="10.10.0.7", connection_id=1))
+    session.commit()
+    return session
+
+
+def test_cluster_node_not_in_connection_entry_cannot_be_published(
+    monkeypatch: pytest.MonkeyPatch, publish_config: SimpleNamespace
+) -> None:
+    session = _pve_session(monkeypatch, publish_config)
+    try:
+        # 第二台節點的位址不在連線入口清單裡，也要擋
+        with pytest.raises(BadRequestError):
+            assert_publishable_vm_ip(session, "10.10.0.7")
+        assert_publishable_vm_ip(session, "10.10.0.11")
+    finally:
+        session.close()
+
+
+def test_hostname_node_is_resolved_before_blocking(
+    monkeypatch: pytest.MonkeyPatch, publish_config: SimpleNamespace
+) -> None:
+    session = _pve_session(monkeypatch, publish_config)
+    try:
+        # 節點以 hostname 記錄時，先解析成 IP 再比對
+        from sqlmodel import select
+
+        from app.models import ProxmoxNode
+
+        node = session.exec(select(ProxmoxNode).where(ProxmoxNode.name == "pve2")).first()
+        assert node is not None
+        node.host = "pve2.lab.local"
+        session.add(node)
+        session.commit()
+        monkeypatch.setattr(
+            publish_target_policy, "_resolve_hostname", lambda host: "10.10.0.7"
+        )
+        with pytest.raises(BadRequestError):
+            assert_publishable_vm_ip(session, "10.10.0.7")
+    finally:
+        session.close()
+
+
+def test_unresolvable_infrastructure_hostname_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, publish_config: SimpleNamespace
+) -> None:
+    session = _pve_session(monkeypatch, publish_config)
+    try:
+        def _unresolvable(host: str) -> str:
+            raise OSError("name or service not known")
+
+        monkeypatch.setattr(publish_target_policy, "_resolve_hostname", _unresolvable)
+        # 節點改成 hostname 後解析失敗，連合法的 VM 位址也要擋下，不能放行
+        from sqlmodel import select
+
+        from app.models import ProxmoxNode
+
+        node = session.exec(select(ProxmoxNode)).first()
+        assert node is not None
+        node.host = "pve2.lab.local"
+        session.add(node)
+        session.commit()
+        with pytest.raises(BadRequestError):
+            assert_publishable_vm_ip(session, "10.10.0.11")
+    finally:
+        session.close()
+
+
+def _unresolvable_node_session(monkeypatch: pytest.MonkeyPatch, publish_config: SimpleNamespace) -> Any:
+    """把第二台節點的 host 改成後端容器解析不到的主機名稱。"""
+    from sqlmodel import select
+
+    from app.models import ProxmoxNode
+
+    session = _pve_session(monkeypatch, publish_config)
+    node = session.exec(select(ProxmoxNode).where(ProxmoxNode.name == "pve2")).first()
+    assert node is not None
+    node.host = "pve2.lab.local"
+    session.add(node)
+    session.commit()
+
+    def _unresolvable(host: str) -> str:
+        raise OSError("name or service not known")
+
+    monkeypatch.setattr(publish_target_policy, "_resolve_hostname", _unresolvable)
+    return session
+
+
+def test_unresolvable_node_hostname_does_not_block_own_allocated_ip(
+    monkeypatch: pytest.MonkeyPatch, publish_config: SimpleNamespace
+) -> None:
+    """目標等於這台 VMID 的配發 IP 時，節點 host 解析不到只記 ERROR、不擋。"""
+    from app.repositories import resource as resource_repo
+
+    session = _unresolvable_node_session(monkeypatch, publish_config)
+    try:
+        monkeypatch.setattr(
+            resource_repo,
+            "get_allocated_ip_address",
+            lambda *, session, vmid: "10.10.0.11",
+        )
+        assert_publishable_vm_ip(session, "10.10.0.11", vmid=101)
+    finally:
+        session.close()
+
+
+def test_unresolvable_node_hostname_blocks_vm_without_allocation(
+    monkeypatch: pytest.MonkeyPatch, publish_config: SimpleNamespace
+) -> None:
+    """沒有配發紀錄的機器，節點 host 解析不到時維持拒絕發布。"""
+    from app.repositories import resource as resource_repo
+
+    session = _unresolvable_node_session(monkeypatch, publish_config)
+    try:
+        monkeypatch.setattr(
+            resource_repo, "get_allocated_ip_address", lambda *, session, vmid: None
+        )
+        monkeypatch.setattr(
+            ip_management_service, "get_allocation_by_ip", lambda session, ip: None
+        )
+        with pytest.raises(BadRequestError):
+            assert_publishable_vm_ip(session, "10.10.0.11", vmid=999)
+    finally:
+        session.close()
+
+
+def test_subnet_config_lookup_failure_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(_session: object) -> None:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(ip_management_service, "get_subnet_config", broken)
+    with pytest.raises(RuntimeError, match="db down"):
+        assert_publishable_vm_ip(_session(), "10.10.0.11")
+
+
+def test_pve_connection_lookup_failure_propagates(
+    monkeypatch: pytest.MonkeyPatch, publish_config: SimpleNamespace
+) -> None:
+    def _broken_exec(_stmt: object) -> Any:
+        raise RuntimeError("db down")
+
+    session = SimpleNamespace(exec=_broken_exec)
+    with pytest.raises(RuntimeError, match="db down"):
+        assert_publishable_vm_ip(session, "10.10.0.11")
 
 
 def test_get_allocation_by_ip_reads_the_allocation_row() -> None:

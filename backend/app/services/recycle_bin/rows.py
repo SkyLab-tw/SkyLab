@@ -105,6 +105,10 @@ class RowTrashHandler(Generic[M]):
         self.after_restore(session, row)
         session.flush()
 
+    def restore_notice(self, session: Session, item_id: str) -> str | None:
+        """還原並提交之後，要另外提醒使用者去處理的事；預設沒有。"""
+        return None
+
     def purge(
         self, session: Session, item_id: str, *, actor_id: uuid.UUID | None
     ) -> None:

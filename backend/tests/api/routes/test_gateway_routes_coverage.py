@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from fastapi.responses import FileResponse, PlainTextResponse
 
 from app.api.routes import gateway as gw
-from app.exceptions import BadRequestError
+from app.exceptions import BadRequestError, ProxmoxError
 from app.schemas.gateway import ServiceConfigWrite
 
 SESSION = object()
@@ -276,7 +276,8 @@ def test_read_config(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     with pytest.raises(HTTPException) as info:
         gw.read_config(service="nginx", session=SESSION, _=_user())
-    assert info.value.status_code == 500
+    assert info.value.status_code == 502
+    assert "ssh" not in str(info.value.detail)
 
 
 def test_write_config(monkeypatch: pytest.MonkeyPatch, audits: list) -> None:
@@ -299,7 +300,8 @@ def test_write_config(monkeypatch: pytest.MonkeyPatch, audits: list) -> None:
         gw.write_config(
             service="nginx", body=body, session=SESSION, current_user=_user()
         )
-    assert info.value.status_code == 500
+    assert info.value.status_code == 502
+    assert "ssh" not in str(info.value.detail)
 
 
 # ─── 服務控制 ─────────────────────────────────────────────────────────────────
@@ -318,18 +320,8 @@ def test_service_status(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     with pytest.raises(HTTPException) as info:
         gw.service_status(service="nginx", session=SESSION, _=_user())
-    assert info.value.status_code == 500
-
-
-def test_get_service_versions(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gw.gateway_service, "get_service_versions", lambda **kw: "v")
-    assert gw.get_service_versions(session=SESSION, _=_user()) == "v"
-    monkeypatch.setattr(
-        gw.gateway_service, "get_service_versions", _raiser(RuntimeError("ssh"))
-    )
-    with pytest.raises(HTTPException) as info:
-        gw.get_service_versions(session=SESSION, _=_user())
-    assert info.value.status_code == 500
+    assert info.value.status_code == 502
+    assert "ssh" not in str(info.value.detail)
 
 
 def test_get_wireguard_overview(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -406,4 +398,88 @@ def test_control_service_success_and_error(
         gw.control_service(
             service="nginx", action="stop", session=SESSION, current_user=_user()
         )
-    assert info.value.status_code == 500
+    assert info.value.status_code == 502
+    assert "ssh" not in str(info.value.detail)
+
+
+# ─── 服務端點的 AppError 不可被改成 502 ────────────────────────────────────────
+
+
+def test_read_config_bad_request_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gateway 尚未設定時 service 丟 BadRequestError（400），路由不可改成 500／502。"""
+    monkeypatch.setattr(
+        gw.gateway_service, "read_service_config", _raiser(BadRequestError("not set up"))
+    )
+    with pytest.raises(BadRequestError):
+        gw.read_config(service="nginx", session=SESSION, _=_user())
+
+
+def test_read_config_proxmox_error_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        gw.gateway_service,
+        "read_service_config",
+        _raiser(ProxmoxError("upstream down")),
+    )
+    with pytest.raises(ProxmoxError):
+        gw.read_config(service="nginx", session=SESSION, _=_user())
+
+
+def test_read_config_empty_message_error_is_logged_and_502(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """paramiko 拋訊息為空的例外時，回應不能是空 detail，後端也要留 traceback。"""
+    monkeypatch.setattr(
+        gw.gateway_service, "read_service_config", _raiser(EOFError())
+    )
+    with caplog.at_level("ERROR", logger="app.api.routes.gateway"):
+        with pytest.raises(HTTPException) as info:
+            gw.read_config(service="nginx", session=SESSION, _=_user())
+    assert info.value.status_code == 502
+    assert info.value.detail
+    assert any("讀取 nginx 服務設定檔失敗" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("exc", [BadRequestError("not set up"), ProxmoxError("down")])
+def test_write_config_app_error_propagates(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    """未設定 Gateway（400）與上游失敗（502）的 AppError 不可被改寫成 502。"""
+    monkeypatch.setattr(gw.gateway_service, "write_service_config", _raiser(exc))
+    with pytest.raises(type(exc)):
+        gw.write_config(
+            service="nginx",
+            body=ServiceConfigWrite(content="abc"),
+            session=SESSION,
+            current_user=_user(),
+        )
+
+
+@pytest.mark.parametrize("exc", [BadRequestError("not set up"), ProxmoxError("down")])
+def test_service_status_app_error_propagates(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    monkeypatch.setattr(gw.gateway_service, "get_service_status", _raiser(exc))
+    with pytest.raises(type(exc)):
+        gw.service_status(service="nginx", session=SESSION, _=_user())
+
+
+@pytest.mark.parametrize("exc", [BadRequestError("not set up"), ProxmoxError("down")])
+def test_control_service_app_error_propagates(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    monkeypatch.setattr(gw.gateway_service, "control_service", _raiser(exc))
+    with pytest.raises(type(exc)):
+        gw.control_service(
+            service="nginx", action="restart", session=SESSION, current_user=_user()
+        )
+
+
+@pytest.mark.parametrize("exc", [BadRequestError("not set up"), ProxmoxError("down")])
+def test_wireguard_overview_app_error_propagates(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    monkeypatch.setattr(gw.gateway_service, "get_wireguard_overview", _raiser(exc))
+    with pytest.raises(type(exc)):
+        gw.get_wireguard_overview(session=SESSION, _=_user())

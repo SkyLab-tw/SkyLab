@@ -6,12 +6,13 @@ from datetime import date, datetime, time, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.exceptions import NotFoundError
 from app.models import (
     MiningIncidentStatus,
     TeachingClass,
+    TeachingClassStatus,
     TeachingClassStudent,
     User,
 )
@@ -41,6 +42,14 @@ def _incident(**overrides):
     return SimpleNamespace(**values)
 
 
+class _EmptyResult:
+    def first(self):
+        return None
+
+    def all(self):
+        return []
+
+
 class _FakeSession:
     def __init__(self, user=None):
         self.user = user
@@ -54,6 +63,15 @@ class _FakeSession:
 
     def commit(self):
         pass
+
+    def refresh(self, obj):
+        pass
+
+    def in_transaction(self):
+        return False
+
+    def exec(self, *args, **kwargs):
+        return _EmptyResult()
 
 
 def test_fetch_cpu_stats_without_node_returns_none():
@@ -152,12 +170,15 @@ def test_process_detection_scans_running_candidates(monkeypatch, scheduler_sessi
     assert scanned == [101, 103]
 
 
-def test_process_detection_swallows_errors(monkeypatch, scheduler_session):
+def test_process_detection_propagates_errors(monkeypatch, scheduler_session):
+    """整輪失敗要往外拋，讓排程心跳記成失敗，不能回 0 假裝成功。"""
+
     def boom(*, session):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(svc.governance_repo, "get_governance_config", boom)
-    assert svc.process_mining_detection() == 0
+    with pytest.raises(RuntimeError, match="db down"):
+        svc.process_mining_detection()
 
 
 # ── notifications ──────────────────────────────────────────────────────────
@@ -191,24 +212,126 @@ def test_teacher_emails_lists_active_class_owners():
         assert svc._teacher_emails(session, student.id) == ["teacher@example.com"]
 
 
+def _make_class(session, owner, student, code, status):
+    klass = TeachingClass(
+        owner_id=owner.id,
+        name="c",
+        code=code,
+        term="115-1",
+        start_date=date(2026, 9, 1),
+        end_date=date(2026, 12, 31),
+        weekday=1,
+        start_time=time(9, 0),
+        end_time=time(10, 0),
+        status=status,
+    )
+    session.add(klass)
+    session.flush()
+    session.add(TeachingClassStudent(class_id=klass.id, user_id=student.id))
+    session.flush()
+    return klass
+
+
+def test_teacher_emails_excludes_archived_classes():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        active_teacher = User(email="active@campus.edu", hashed_password="x")
+        archived_teacher = User(email="archived@campus.edu", hashed_password="x")
+        student = User(email="student@example.com", hashed_password="x")
+        session.add_all([active_teacher, archived_teacher, student])
+        session.flush()
+        _make_class(
+            session, active_teacher, student, "ACT", TeachingClassStatus.active
+        )
+        _make_class(
+            session,
+            archived_teacher,
+            student,
+            "ARC",
+            TeachingClassStatus.archived,
+        )
+        session.commit()
+        assert svc._teacher_emails(session, student.id) == ["active@campus.edu"]
+
+
+def test_teacher_emails_restricts_to_given_class():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        teacher_a = User(email="a@campus.edu", hashed_password="x")
+        teacher_b = User(email="b@campus.edu", hashed_password="x")
+        student = User(email="student@example.com", hashed_password="x")
+        session.add_all([teacher_a, teacher_b, student])
+        session.flush()
+        klass_a = _make_class(
+            session, teacher_a, student, "AAA", TeachingClassStatus.active
+        )
+        _make_class(session, teacher_b, student, "BBB", TeachingClassStatus.active)
+        session.commit()
+        assert svc._teacher_emails(session, student.id, class_id=klass_a.id) == [
+            "a@campus.edu"
+        ]
+
+
 def test_notify_incident_survives_email_failure(monkeypatch):
+    monkeypatch.setattr(
+        svc, "settings", SimpleNamespace(emails_enabled=True)
+    )
     monkeypatch.setattr(
         alert_service, "list_active_admin_emails", lambda _s: ["admin@example.com"]
     )
-    monkeypatch.setattr(svc, "_teacher_emails", lambda _s, _u: ["t@example.com"])
+    monkeypatch.setattr(
+        svc, "_teacher_emails", lambda _s, _u, **_kw: ["t@example.com"]
+    )
     attempts: list[str] = []
+    exceptions: list[tuple] = []
 
     def failing_send(*, email_to, subject, html_content):
         attempts.append(email_to)
         raise RuntimeError("smtp down")
 
     monkeypatch.setattr(svc, "send_email", failing_send)
+    monkeypatch.setattr(
+        svc.logger,
+        "exception",
+        lambda msg, *a, **k: exceptions.append((msg, a)),
+    )
     svc._notify_incident(
         object(),  # type: ignore[arg-type]
         _incident(status=MiningIncidentStatus.suspended),  # type: ignore[arg-type]
         SimpleNamespace(user=None),  # type: ignore[arg-type]
     )
     assert sorted(attempts) == ["admin@example.com", "t@example.com"]
+    # 寄信失敗要記 ERROR 並附例外內容與 traceback
+    assert len(exceptions) == 2
+    assert all("Failed to send mining notification" in msg for msg, _ in exceptions)
+
+
+def test_notify_incident_skips_when_email_not_configured(monkeypatch):
+    monkeypatch.setattr(
+        svc, "settings", SimpleNamespace(emails_enabled=False)
+    )
+    monkeypatch.setattr(
+        alert_service, "list_active_admin_emails", lambda _s: ["admin@example.com"]
+    )
+    monkeypatch.setattr(
+        svc, "_teacher_emails", lambda _s, _u, **_kw: []
+    )
+    sent: list = []
+    errors: list[tuple] = []
+    monkeypatch.setattr(svc, "send_email", lambda **kw: sent.append(kw))
+    monkeypatch.setattr(
+        svc.logger, "error", lambda msg, *a, **k: errors.append((msg, a))
+    )
+    svc._notify_incident(
+        object(),  # type: ignore[arg-type]
+        _incident(status=MiningIncidentStatus.suspended),  # type: ignore[arg-type]
+        SimpleNamespace(user=None),  # type: ignore[arg-type]
+    )
+    assert sent == []
+    assert len(errors) == 1
+    assert "not configured" in errors[0][0]
 
 
 # ── review ─────────────────────────────────────────────────────────────────
@@ -237,6 +360,11 @@ def test_dismiss_reports_snapshot_delete_failure(monkeypatch):
         raise RuntimeError("snapshot busy")
 
     monkeypatch.setattr(svc.proxmox_service, "delete_snapshot", fail_delete)
+    monkeypatch.setattr(
+        svc.proxmox_service,
+        "find_resource",
+        lambda vmid, **_kw: {"node": "pve1", "type": "qemu", "vmid": vmid},
+    )
     audits: list = []
     monkeypatch.setattr(
         svc.audit_service, "log_action", lambda **kw: audits.append(kw["action"])
@@ -258,3 +386,75 @@ def test_dismiss_reports_snapshot_delete_failure(monkeypatch):
     assert result.status is MiningIncidentStatus.dismissed
     assert "snapshot busy" in result.review_note
     assert "snapshot_delete" not in audits
+
+
+def test_is_platform_template_mother_checks_live_templates_only():
+    from app.models import VMTemplate, VMTemplateStatus
+
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(
+            VMTemplate(
+                pve_vmid=101,
+                name="lab",
+                node="pve1",
+                resource_type="lxc",
+                status=VMTemplateStatus.ready,
+            )
+        )
+        session.commit()
+        assert svc._is_platform_template_mother(session, 101) is True
+        assert svc._is_platform_template_mother(session, 102) is False
+        template = session.exec(select(VMTemplate)).first()
+        template.status = VMTemplateStatus.deleted
+        session.add(template)
+        session.commit()
+        assert svc._is_platform_template_mother(session, 101) is False
+
+
+def test_resolve_mining_alert_events_only_closes_matching_open_alert():
+    from app.models import AlertEvent, AlertMetric, AlertScope
+
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        matching = AlertEvent(
+            scope=AlertScope.vm,
+            target="101",
+            metric=AlertMetric.cpu,
+            value=97.5,
+            threshold=90.0,
+            message="疑似挖礦",
+            created_at=NOW,
+        )
+        other = AlertEvent(
+            scope=AlertScope.vm,
+            target="101",
+            metric=AlertMetric.cpu,
+            value=99.0,
+            threshold=90.0,
+            message="其他時間",
+            created_at=NOW.replace(day=3),
+        )
+        already_resolved = AlertEvent(
+            scope=AlertScope.vm,
+            target="101",
+            metric=AlertMetric.cpu,
+            value=97.5,
+            threshold=90.0,
+            message="已解除",
+            created_at=NOW,
+            resolved_at=NOW,
+        )
+        session.add_all([matching, other, already_resolved])
+        session.commit()
+        svc._resolve_mining_alert_events(session, _incident(), NOW)
+        session.commit()
+        session.refresh(matching)
+        session.refresh(other)
+        session.refresh(already_resolved)
+        # SQLite 讀回時不保留 tzinfo，比較牆鐘時間即可
+        assert matching.resolved_at == NOW.replace(tzinfo=None)
+        assert other.resolved_at is None
+        assert already_resolved.resolved_at == NOW.replace(tzinfo=None)

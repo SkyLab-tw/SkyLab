@@ -18,6 +18,7 @@ from app.api.deps.ai_api_key import get_current_user_by_ai_api_key
 from app.api.deps.database import get_db
 from app.api.routes import ai_proxy, users
 from app.core import security
+from app.core.i18n import t
 from app.exceptions import (
     AuthenticationError,
     BadRequestError,
@@ -254,15 +255,27 @@ def test_deleted_account_cannot_receive_new_ai_credentials(db: Session) -> None:
     db.add(pending)
     db.commit()
     user_service.delete_user(session=db, user_id=owner.id, current_user=admin)
-    with pytest.raises(NotFoundError):
+    # 申請還在待審清單，核准時明確告知帳號已刪、請駁回，不說「找不到」；
+    # 核准被擋下、申請仍待審、沒有發金鑰。
+    with pytest.raises(BadRequestError) as exc:
         ai_gateway_service.review_request(
             session=db,
             request_id=pending.id,
             review_data=AIAPIRequestReview(status=AIAPIRequestStatus.approved),
             reviewer=admin,
         )
+    assert exc.value.message == t("ai_gateway.applicant_account_deleted")
     assert db.exec(select(AIAPICredential)).all() == []
     assert db.get(AIAPIRequest, pending.id).status == AIAPIRequestStatus.pending
+    # 駁回不受帳號刪除影響，仍可結案。
+    reviewed = ai_gateway_service.review_request(
+        session=db,
+        request_id=pending.id,
+        review_data=AIAPIRequestReview(status=AIAPIRequestStatus.rejected),
+        reviewer=admin,
+    )
+    assert reviewed.status == AIAPIRequestStatus.rejected
+    assert db.exec(select(AIAPICredential)).all() == []
     with pytest.raises(NotFoundError):
         ai_gateway_service.create_request(
             session=db, user=owner,

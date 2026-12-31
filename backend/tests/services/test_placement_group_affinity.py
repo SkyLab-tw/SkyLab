@@ -266,17 +266,22 @@ class TestPlacedGroupStaysInItsCluster:
     def test_every_member_resolves_to_the_same_cluster(self, session):
         group = uuid.uuid4()
         base = datetime.now(UTC)
-        for offset, node in enumerate(["pve1", "pve2", "pve1"]):
+        members = [
             _persist_request(
                 session,
                 group_id=group,
                 assigned_node=node,
                 created_at=base + timedelta(seconds=offset),
             )
-        # 成員散在叢集 1 的不同節點上，白名單仍是同一個叢集
-        for _ in range(3):
+            for offset, node in enumerate(["pve1", "pve2", "pve1"])
+        ]
+        # 每個成員排除自己重解時，白名單仍是同一個叢集：
+        # 排除錨點也一樣（同組最早的剩餘成員仍在叢集 1）
+        for member in members:
             assert placement_support.allowed_affinity_nodes_for_request(
-                session=session, request=_placement_request(group)
+                session=session,
+                request=_placement_request(group),
+                exclude_request_id=member.id,
             ) == {"pve1", "pve2"}
 
     def test_group_never_drifts_to_another_cluster(self, session):
@@ -517,8 +522,15 @@ class TestGpuSlotAccounting:
         )
         assert adjusted[0].allocatable_gpu_slots == 1
 
-    def test_second_gpu_request_is_refused_by_the_plan(self, session):
+    def test_second_gpu_request_is_refused_by_the_plan(self, session, monkeypatch):
         """N=1 的節點被占用後，第 N+1 張申請在 build_plan 就不可行。"""
+        # 白名單必須真的包含 pve1（有這張卡），才測得到 allocatable_gpu_slots
+        # 檢查；沒有這支替身時白名單是空集合，plan 不可行跟名額無關
+        monkeypatch.setattr(
+            placement_support.gpu_service,
+            "get_gpu_node_counts",
+            lambda mapping_id=None, *, mdev_profile=None: {"pve1": 1},
+        )
         plan = _build_plan(
             session,
             _placement_request(None, gpu_required=1, gpu_mapping_id="gpu-a"),
@@ -526,3 +538,12 @@ class TestGpuSlotAccounting:
         )
         assert not plan.feasible
         assert plan.recommended_node is None
+
+        # 對照：名額還剩 1 時同一條 build_plan 路徑要放行並選到 pve1
+        plan = _build_plan(
+            session,
+            _placement_request(None, gpu_required=1, gpu_mapping_id="gpu-a"),
+            [_node("pve1", gpu_count=1, allocatable_gpu_slots=1)],
+        )
+        assert plan.feasible
+        assert plan.recommended_node == "pve1"

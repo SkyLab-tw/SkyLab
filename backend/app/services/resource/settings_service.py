@@ -40,6 +40,13 @@ logger = logging.getLogger(__name__)
 
 _DISK_KEY_RE = re.compile(r"^(scsi|virtio|sata|ide|nvme)(\d{1,2})$")
 _NET_KEY_RE = re.compile(r"^net\d{1,2}$")
+# cloud-init 磁碟的檔名比照 PVE（qemu-server Drive.pm）：可選 ``vm-<vmid>-``
+# 前綴，檔案型儲存（dir、NFS、CIFS…）上還會帶磁碟格式副檔名，例如
+# ``local:100/vm-100-cloudinit.qcow2``；LVM 等儲存則是無副檔名的
+# ``local-lvm:vm-150-cloudinit`` 或 ``local:cloudinit``。
+_CLOUDINIT_VOLID_RE = re.compile(
+    r"(?:vm-\d+-)?cloudinit(?:\.(?:raw|qcow2|qcow|vmdk|qed|cow|cloop))?"
+)
 # 掛 ISO 的候選 ide 槽位（ide2 是 Proxmox 慣用的光碟槽，cloud-init 常也用 ide2）
 _CDROM_SLOT_CANDIDATES = ("ide2", "ide0", "ide1", "ide3")
 
@@ -73,6 +80,24 @@ def _parse_volid(value: str) -> str | None:
     return head
 
 
+def _is_cloudinit_drive(value: str) -> bool:
+    """磁碟設定值是不是 PVE 的 cloud-init 磁碟。
+
+    只比對 volid 的磁碟名稱（``vm-<vmid>-cloudinit``，可帶磁碟格式副檔名，
+    也可不帶 ``vm-<vmid>-`` 前綴），ISO 檔名裡含有 ``cloudinit`` 字樣
+    （例如 ``local:iso/debian-cloudinit.iso``）不算。儲存之後以 ``iso/``
+    開頭的內容一律是 ISO 映像，即使檔名恰好是 ``cloudinit``。
+    """
+    volid = _parse_volid(value)
+    if not volid:
+        return False
+    path = volid.split(":", 1)[-1]
+    if path == "iso" or path.startswith("iso/"):
+        return False
+    volume = path.rsplit("/", 1)[-1]
+    return _CLOUDINIT_VOLID_RE.fullmatch(volume) is not None
+
+
 def _parse_boot_order(raw: Any) -> list[str]:
     if not raw:
         return []
@@ -96,7 +121,7 @@ def _collect_devices(
         if not isinstance(value, str):
             continue
         if _DISK_KEY_RE.match(key):
-            if "cloudinit" in value:
+            if _is_cloudinit_drive(value):
                 continue  # cloud-init 磁碟不能開機，也不能被拿去掛 ISO
             if "media=cdrom" in value:
                 volid = _parse_volid(value)
@@ -152,13 +177,20 @@ def get_boot_options(
     cdrom_iso = _parse_volid(str(config.get(cdrom_slot, ""))) if cdrom_slot else None
     try:
         iso_storage = get_proxmox_settings_for_node(node).iso_storage
-    except Exception:
-        iso_storage = None
+    except Exception as exc:
+        logger.error("Failed to read ISO storage for node %s: %s", node, exc)
+        raise ProxmoxError(
+            t("resource_settings.isoStorageLookupFailed", node=node)
+        ) from exc
+    # 只回傳 boot_devices 裡有的鍵：PVE 順序裡可能殘留已不存在或 cloud-init
+    # 的槽，寫入端只接受 boot_devices 的鍵，照原樣送回會被拒絕。
+    device_keys = {d.key for d in devices}
+    boot_order = [k for k in _parse_boot_order(config.get("boot")) if k in device_keys]
     return BootOptionsPublic(
         vmid=vmid,
         resource_type="qemu",
         supports_boot_order=True,
-        boot_order=_parse_boot_order(config.get("boot")),
+        boot_order=boot_order,
         boot_devices=devices,
         supports_cdrom=True,
         cdrom_slot=cdrom_slot,

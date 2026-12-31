@@ -9,6 +9,9 @@ from app.services.governance.lifecycle_policy import (
     decide_idle_action,
     decide_ttl_action,
     expiry_datetime,
+    granted_deletion_at,
+    held_until,
+    restored_deletion_at,
 )
 
 NOW = datetime(2026, 7, 4, 12, 0, 0, tzinfo=timezone.utc)
@@ -72,8 +75,14 @@ class TestDecideTtlAction:
         )
 
     def test_grace_elapsed_delete(self) -> None:
+        expiry = NOW.date() - timedelta(days=GRACE_DAYS + 1)
         assert (
-            _ttl(expiry=NOW.date() - timedelta(days=GRACE_DAYS + 1), running=False)
+            _ttl(
+                expiry=expiry,
+                # 已寄過關機通知（到期後），且通知後寬限期也已過
+                notified=expiry_datetime(expiry) + timedelta(days=1),
+                running=False,
+            )
             is TtlAction.delete
         )
 
@@ -122,10 +131,169 @@ class TestDecideTtlAction:
 
     def test_grace_elapsed_still_running_deletes(self) -> None:
         # 寬限期滿即使還在跑也應進刪除佇列（刪除服務會處理關機）
+        expiry = NOW.date() - timedelta(days=GRACE_DAYS + 1)
         assert (
-            _ttl(expiry=NOW.date() - timedelta(days=GRACE_DAYS + 1))
+            _ttl(
+                expiry=expiry,
+                notified=expiry_datetime(expiry) + timedelta(days=1),
+            )
             is TtlAction.delete
         )
+
+
+class TestGraceElapsedRequiresStopNotification:
+    """到期日加寬限期已過、但這次到期還沒寄過關機通知時不可直接刪。
+
+    例如 TTL 停用期間機器到期、重新啟用時已過寬限期：先走通知與關機，
+    從通知時間起算寬限期；只有已通知且通知後寬限期也過了才進刪除佇列。
+    """
+
+    LONG_EXPIRED = NOW.date() - timedelta(days=GRACE_DAYS + 8)
+
+    def test_never_notified_running_stops_instead_of_deleting(self) -> None:
+        assert _ttl(expiry=self.LONG_EXPIRED) is TtlAction.stop
+
+    def test_never_notified_stopped_stops_to_send_notice(self) -> None:
+        # 已停著也要走 stop，呼叫端會寄「將自動關機」信並記錄通知時間
+        assert _ttl(expiry=self.LONG_EXPIRED, running=False) is TtlAction.stop
+
+    def test_only_pre_expiry_warn_does_not_count_as_stop_notice(self) -> None:
+        warned = expiry_datetime(self.LONG_EXPIRED) - timedelta(days=1)
+        assert _ttl(expiry=self.LONG_EXPIRED, notified=warned) is TtlAction.stop
+        assert (
+            _ttl(expiry=self.LONG_EXPIRED, notified=warned, running=False)
+            is TtlAction.stop
+        )
+
+    def test_grace_runs_from_notification_not_expiry(self) -> None:
+        # 到期日加寬限期已過，但關機通知只寄了 3 天前（寬限 7 天）
+        notified = NOW - timedelta(days=3)
+        assert _ttl(expiry=self.LONG_EXPIRED, notified=notified) is TtlAction.stop
+        assert (
+            _ttl(expiry=self.LONG_EXPIRED, notified=notified, running=False)
+            is TtlAction.none
+        )
+
+    def test_delete_once_grace_since_notification_elapsed(self) -> None:
+        notified = NOW - timedelta(days=GRACE_DAYS + 1)
+        assert _ttl(expiry=self.LONG_EXPIRED, notified=notified) is TtlAction.delete
+        assert (
+            _ttl(expiry=self.LONG_EXPIRED, notified=notified, running=False)
+            is TtlAction.delete
+        )
+
+    def test_grace_zero_still_deletes_immediately(self) -> None:
+        assert (
+            decide_ttl_action(
+                expiry_date=self.LONG_EXPIRED,
+                expiry_notified_at=None,
+                scheduled_deletion_at=None,
+                is_running=True,
+                now=NOW,
+                warn_days=WARN_DAYS,
+                grace_delete_days=0,
+            )
+            is TtlAction.delete
+        )
+
+
+class TestRestoredFromRecycleBin:
+    """還原時已過期的機器：``scheduled_deletion_at`` 是未來的時間，這之前不可以刪。"""
+
+    LONG_EXPIRED = NOW.date() - timedelta(days=GRACE_DAYS + 8)
+
+    def test_deletion_is_held_until_the_given_time(self) -> None:
+        held = NOW + timedelta(seconds=1)
+        for scheduled in (held, held.replace(tzinfo=None)):
+            assert (
+                _ttl(expiry=self.LONG_EXPIRED, scheduled=scheduled, running=False)
+                is TtlAction.restored_notice
+            )
+            assert (
+                _ttl(expiry=self.LONG_EXPIRED, scheduled=scheduled) is TtlAction.stop
+            )
+
+    def test_owner_is_notified_once(self) -> None:
+        kwargs = {
+            "expiry": self.LONG_EXPIRED,
+            "scheduled": NOW + timedelta(days=3),
+            "running": False,
+        }
+        assert _ttl(**kwargs, notified=NOW) is TtlAction.none
+        # 到期前寄過的「即將到期」不算
+        before_expiry = expiry_datetime(self.LONG_EXPIRED) - timedelta(days=1)
+        assert _ttl(**kwargs, notified=before_expiry) is TtlAction.restored_notice
+        # 已經排進刪除佇列（還原後又按了永久刪除）：不再叫人申請延期
+        assert _ttl(**kwargs, deletion_pending=True) is TtlAction.none
+
+    def test_deleted_after_the_held_time(self) -> None:
+        held = NOW - timedelta(hours=24)
+        assert (
+            _ttl(expiry=self.LONG_EXPIRED, scheduled=held, notified=NOW, running=False)
+            is TtlAction.delete
+        )
+
+    def test_unexpired_machine_ignores_a_future_deletion_time(self) -> None:
+        assert (
+            _ttl(
+                expiry=NOW.date() + timedelta(days=30),
+                scheduled=NOW + timedelta(days=3),
+            )
+            is TtlAction.none
+        )
+
+    def test_granted_deletion_time_covers_machines_not_expired_yet(self) -> None:
+        """``held_until`` 只認已到期的；還沒到期、還原時被補足時間的要由這支看出來。"""
+        soon = NOW.date() + timedelta(days=1)
+        granted = NOW + timedelta(days=WARN_DAYS)
+        for expiry, held in ((soon, None), (self.LONG_EXPIRED, granted)):
+            kwargs = {"expiry_date": expiry, "scheduled_deletion_at": granted}
+            assert granted_deletion_at(**kwargs, now=NOW) == granted
+            assert held_until(**kwargs, now=NOW) == held
+            # 時間到了就不算；TTL 排進刪除時寫的是當下，一樣不算
+            assert granted_deletion_at(**kwargs, now=granted) is None
+            assert held_until(**kwargs, now=granted) is None
+        for expiry, scheduled in ((None, granted), (soon, None)):
+            assert (
+                granted_deletion_at(
+                    expiry_date=expiry, scheduled_deletion_at=scheduled, now=NOW
+                )
+                is None
+            )
+
+    def test_restored_deletion_at(self) -> None:
+        def at(expiry: date | None, *, grace: int = GRACE_DAYS) -> datetime | None:
+            return restored_deletion_at(
+                expiry_date=expiry,
+                now=NOW,
+                warn_days=WARN_DAYS,
+                grace_delete_days=grace,
+            )
+
+        assert at(None) is None
+        assert at(NOW.date() + timedelta(days=1)) is None
+        assert at(date(9999, 12, 31)) is None
+        assert at(NOW.date()) == NOW + timedelta(days=GRACE_DAYS)
+        assert at(self.LONG_EXPIRED) == NOW + timedelta(days=GRACE_DAYS)
+        assert at(self.LONG_EXPIRED, grace=0) == NOW + timedelta(days=WARN_DAYS)
+
+    def test_restored_just_before_expiry_with_a_short_grace(self) -> None:
+        """還沒到期，但到期加寬限期不到 ``warn_days`` 天：補足到 ``warn_days`` 天。"""
+
+        def at(*, days_left: int, grace: int) -> datetime | None:
+            return restored_deletion_at(
+                expiry_date=NOW.date() + timedelta(days=days_left),
+                now=NOW,
+                warn_days=WARN_DAYS,
+                grace_delete_days=grace,
+            )
+
+        # NOW 是中午 12 點，明天 00:00 到期＝剩 12 小時
+        assert at(days_left=1, grace=0) == NOW + timedelta(days=WARN_DAYS)
+        assert at(days_left=1, grace=2) == NOW + timedelta(days=WARN_DAYS)
+        # 本來就有 WARN_DAYS 天以上，照原本的到期日走
+        assert at(days_left=1, grace=3) is None
+        assert at(days_left=WARN_DAYS + 1, grace=0) is None
 
 
 class TestAverageCpuPercent:

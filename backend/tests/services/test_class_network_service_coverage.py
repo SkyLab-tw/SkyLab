@@ -44,7 +44,7 @@ def test_sync_scope_rules_reports_delete_and_create_failures(monkeypatch):
             {"comment": f"{PREFIX}nopos"},
             {"comment": "gateway"},
             {"pos": 1},
-            {"comment": f"{PREFIX}keep", "pos": 0},
+            {"comment": f"{PREFIX}keep", "pos": 0, "enable": 1},
         ],
     )
 
@@ -170,9 +170,278 @@ def test_apply_topology_plans_rules_per_student(session, monkeypatch):
     assert published[0]["vmid_by_key"] == {"web": 101, "db": 102}
     assert "scope" not in published[0]
     assert synced[0]["scope_vmids"] == {101, 102, 201, 202}
+    # 201 → 202 規劃失敗：同步時這兩台既有的規則不可被當孤兒刪掉
+    assert synced[0]["delete_protected_vmids"] == {201, 202}
     planned = synced[0]["planned"]
     assert [(rule.vmid, rule.rule["type"]) for rule in planned] == [
         (101, "out"),
         (102, "in"),
     ]
     assert planned[0].rule["dport"] == "5432"
+
+
+def _install_firewall(monkeypatch, existing_by_vmid):
+    created: list[dict] = []
+    deleted: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        svc.proxmox_service,
+        "find_resource",
+        lambda vmid, **_kw: {"node": "pve1", "type": "qemu", "vmid": vmid},
+    )
+    monkeypatch.setattr(
+        svc.firewall_service,
+        "list_vm_firewall_rules_strict",
+        lambda _node, vmid, _type: existing_by_vmid.get(vmid, []),
+    )
+    monkeypatch.setattr(
+        svc.firewall_service,
+        "create_rule",
+        lambda _node, vmid, _type, rule: created.append({"vmid": vmid, **rule}),
+    )
+    monkeypatch.setattr(
+        svc.firewall_service,
+        "delete_rule_by_pos",
+        lambda _node, vmid, _type, pos: deleted.append((vmid, pos)),
+    )
+    return created, deleted
+
+
+def test_sync_scope_rules_replaces_rules_with_stale_ips(monkeypatch):
+    """comment 相同但 IP 已換：舊白名單要刪掉再建，不可當成已存在。
+
+    201 保留舊號、目標 IP 從 .50 換成 .51；102 的入站規則來源 IP 也換了。
+    只比 comment 會放行舊 IP（別台機器），同時新機器被入站 DROP 擋住。
+    """
+    comment = f"{PREFIX}abc12345:201>202:any"
+    created, deleted = _install_firewall(
+        monkeypatch,
+        {
+            201: [
+                {
+                    "pos": 0,
+                    "comment": comment,
+                    "type": "out",
+                    "action": "ACCEPT",
+                    "dest": "10.0.0.50",
+                    "enable": 1,
+                }
+            ],
+            202: [
+                {
+                    "pos": 1,
+                    "comment": comment,
+                    "type": "in",
+                    "action": "ACCEPT",
+                    "source": "10.0.0.49",
+                    "enable": 1,
+                }
+            ],
+        },
+    )
+    errors = svc.sync_scope_rules(
+        comment_prefix=PREFIX,
+        scope_vmids={201, 202},
+        planned=[
+            svc.PlannedRule(
+                vmid=201,
+                comment=comment,
+                rule={
+                    "type": "out",
+                    "action": "ACCEPT",
+                    "pos": 0,
+                    "dest": "10.0.0.51",
+                },
+            ),
+            svc.PlannedRule(
+                vmid=202,
+                comment=comment,
+                rule={"type": "in", "action": "ACCEPT", "source": "10.0.0.20"},
+            ),
+        ],
+    )
+    assert errors == []
+    assert deleted == [(201, 0), (202, 1)]
+    assert [(c["vmid"], c.get("dest"), c.get("source")) for c in created] == [
+        (201, "10.0.0.51", None),
+        (202, None, "10.0.0.20"),
+    ]
+
+
+def test_sync_scope_rules_keeps_rule_with_matching_content(monkeypatch):
+    """內容完全一致的規則不刪不建（重同步要穩定）。"""
+    comment = f"{PREFIX}abc12345:101>102:tcp/5432"
+    created, deleted = _install_firewall(
+        monkeypatch,
+        {
+            101: [
+                {
+                    "pos": 2,
+                    "comment": comment,
+                    "type": "out",
+                    "action": "ACCEPT",
+                    "dest": "10.0.0.12",
+                    "proto": "tcp",
+                    "dport": "5432",
+                    "enable": 1,
+                }
+            ]
+        },
+    )
+    errors = svc.sync_scope_rules(
+        comment_prefix=PREFIX,
+        scope_vmids={101},
+        planned=[
+            svc.PlannedRule(
+                vmid=101,
+                comment=comment,
+                rule={
+                    "type": "out",
+                    "action": "ACCEPT",
+                    "pos": 0,
+                    "dest": "10.0.0.12",
+                    "proto": "tcp",
+                    "dport": "5432",
+                },
+            )
+        ],
+    )
+    assert errors == []
+    assert created == []
+    assert deleted == []
+
+
+@pytest.mark.parametrize("missing", ["dest", "proto", "dport", "enable"])
+def test_sync_scope_rules_replaces_rule_missing_a_desired_field(monkeypatch, missing):
+    """期望有的欄位既有規則缺席就不可當成已存在。
+
+    PVE 上缺 dest 代表放行到任何目的地、缺 proto 或 dport 代表全部協定
+    與埠，比預期的還寬；留著它等於開了不該開的連通。
+    """
+    comment = f"{PREFIX}abc12345:101>102:tcp/5432"
+    complete = {
+        "pos": 2,
+        "comment": comment,
+        "type": "out",
+        "action": "ACCEPT",
+        "dest": "10.0.0.12",
+        "proto": "tcp",
+        "dport": "5432",
+        "enable": 1,
+    }
+    existing = {key: value for key, value in complete.items() if key != missing}
+    created, deleted = _install_firewall(monkeypatch, {101: [existing]})
+    errors = svc.sync_scope_rules(
+        comment_prefix=PREFIX,
+        scope_vmids={101},
+        planned=[
+            svc.PlannedRule(
+                vmid=101,
+                comment=comment,
+                rule={
+                    "type": "out",
+                    "action": "ACCEPT",
+                    "pos": 0,
+                    "dest": "10.0.0.12",
+                    "proto": "tcp",
+                    "dport": "5432",
+                },
+            )
+        ],
+    )
+    assert errors == []
+    assert deleted == [(101, 2)]
+    assert [(c["vmid"], c.get("dest"), c.get("proto"), c.get("dport"), c.get("enable")) for c in created] == [
+        (101, "10.0.0.12", "tcp", "5432", 1)
+    ]
+
+
+def test_sync_scope_rules_replaces_in_rule_missing_source(monkeypatch):
+    """入站規則缺 source 在 PVE 上代表任何來源都放行，不可當成已存在。"""
+    comment = f"{PREFIX}abc12345:102>101:any"
+    created, deleted = _install_firewall(
+        monkeypatch,
+        {
+            102: [
+                {
+                    "pos": 1,
+                    "comment": comment,
+                    "type": "in",
+                    "action": "ACCEPT",
+                    "enable": 1,
+                }
+            ]
+        },
+    )
+    errors = svc.sync_scope_rules(
+        comment_prefix=PREFIX,
+        scope_vmids={102},
+        planned=[
+            svc.PlannedRule(
+                vmid=102,
+                comment=comment,
+                rule={"type": "in", "action": "ACCEPT", "source": "10.0.0.20"},
+            )
+        ],
+    )
+    assert errors == []
+    assert deleted == [(102, 1)]
+    assert [(c["vmid"], c.get("source")) for c in created] == [(102, "10.0.0.20")]
+
+
+def test_sync_scope_rules_protects_vmids_whose_planning_failed(monkeypatch):
+    """規劃失敗的機器：既有規則不論在不在 planned 都不可刪。
+
+    101 的方向沒算出來，planned 沒有它的規則；若把帶前綴的舊規則當孤兒
+    刪掉，連線剛恢復時原本可用的白名單就被拆掉。102 規劃成功，孤兒仍要刪。
+    """
+    created, deleted = _install_firewall(
+        monkeypatch,
+        {
+            101: [{"pos": 3, "comment": f"{PREFIX}abc12345:101>102:any"}],
+            102: [{"pos": 4, "comment": f"{PREFIX}abc12345:102>101:any"}],
+        },
+    )
+    errors = svc.sync_scope_rules(
+        comment_prefix=PREFIX,
+        scope_vmids={101, 102},
+        planned=[],
+        delete_protected_vmids={101},
+    )
+    assert errors == []
+    assert deleted == [(102, 4)]
+    assert created == []
+
+
+def test_sync_scope_rules_protected_vmid_keeps_stale_ip_rule_for_now(monkeypatch):
+    """受保護的機器內容不同的既有規則也不刪、不重複建，等下次成功再修。"""
+    comment = f"{PREFIX}abc12345:101>102:any"
+    created, deleted = _install_firewall(
+        monkeypatch,
+        {
+            101: [
+                {
+                    "pos": 0,
+                    "comment": comment,
+                    "type": "out",
+                    "action": "ACCEPT",
+                    "dest": "10.0.0.50",
+                    "enable": 1,
+                }
+            ]
+        },
+    )
+    errors = svc.sync_scope_rules(
+        comment_prefix=PREFIX,
+        scope_vmids={101},
+        planned=[
+            svc.PlannedRule(
+                vmid=101,
+                comment=comment,
+                rule={"type": "out", "action": "ACCEPT", "dest": "10.0.0.51"},
+            )
+        ],
+        delete_protected_vmids={101},
+    )
+    assert errors == []
+    assert deleted == []
+    assert created == []

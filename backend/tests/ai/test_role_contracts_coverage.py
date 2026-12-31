@@ -6,12 +6,9 @@ from app.ai.role_contracts import (
     AdherenceReason,
     AdherenceResult,
     AdherenceVerdict,
-    CandidateDecision,
     OutputMode,
     RoleContract,
     TurnContext,
-    candidate_decision_schema,
-    validate_candidate_ids,
 )
 
 
@@ -53,17 +50,4 @@ def test_adherence_result_rejects_negative_usage() -> None:
         )
 
 
-def test_validate_candidate_ids_limits() -> None:
-    decision = CandidateDecision(candidate_ids=["a", "b"])
-    with pytest.raises(ValueError, match="max_items"):
-        validate_candidate_ids(decision, {"a", "b"}, -1)
-    with pytest.raises(ValueError, match="too many"):
-        validate_candidate_ids(decision, {"a", "b"}, 1)
-    assert validate_candidate_ids(decision, {"a", "b"}, 2) == ("a", "b")
 
-
-def test_candidate_decision_schema_requires_ids() -> None:
-    with pytest.raises(ValueError, match="allowed_ids"):
-        candidate_decision_schema([], 3)
-    schema = candidate_decision_schema(["a"], 3)
-    assert schema["properties"]["candidate_ids"]["maxItems"] == 3

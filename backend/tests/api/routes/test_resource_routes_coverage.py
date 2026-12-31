@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -321,6 +321,35 @@ def test_vm_request_advise_returns_engine_result(
     assert advisor.advise.call_args.kwargs["memory"] == 2048
 
 
+def test_list_my_vm_requests_passes_admin_viewer_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_service = MagicMock()
+    monkeypatch.setattr(vm_requests_route, "vm_request_service", request_service)
+    session = MagicMock()
+
+    admin = SimpleNamespace(id=uuid.uuid4(), role="admin")
+    assert (
+        vm_requests_route.list_my_vm_requests(
+            session=session, current_user=admin, skip=0, limit=10
+        )
+        is request_service.list_by_user.return_value
+    )
+    assert request_service.list_by_user.call_args.kwargs["is_admin_viewer"] is True
+
+    student = SimpleNamespace(id=uuid.uuid4(), role="student")
+    vm_requests_route.list_my_vm_requests(
+        session=session, current_user=student, skip=0, limit=10
+    )
+    assert request_service.list_by_user.call_args.kwargs["is_admin_viewer"] is False
+
+    teacher = SimpleNamespace(id=uuid.uuid4(), role="teacher")
+    vm_requests_route.list_my_vm_requests(
+        session=session, current_user=teacher, skip=0, limit=10
+    )
+    assert request_service.list_by_user.call_args.kwargs["is_admin_viewer"] is False
+
+
 def test_vm_request_routes_delegate_to_services(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -438,17 +467,16 @@ def test_gpu_options_with_and_without_reservation_window(
     assert gpu_route.list_gpu_options(
         current_user=_USER, session=session, start_at=_NOW, end_at=None, node="pve1"
     ) == ["gpu-a"]
-    service.apply_reservation_window.assert_not_called()
 
+    end = _NOW + timedelta(hours=1)
     assert gpu_route.list_gpu_options(
-        current_user=_USER, session=session, start_at=_NOW, end_at=_NOW, node=None
+        current_user=_USER, session=session, start_at=_NOW, end_at=end, node=None
     ) == ["gpu-a-combined"]
     assert calls[-1] == {
         "start_at": _NOW,
-        "end_at": _NOW,
+        "end_at": end,
         "open_ended": False,
     }
-    service.apply_reservation_window.assert_not_called()
 
     # 無期限的申請只有開始時間：照樣要扣之後的預約
     assert gpu_route.list_gpu_options(
@@ -464,36 +492,99 @@ def test_gpu_options_with_and_without_reservation_window(
         "end_at": None,
         "open_ended": True,
     }
-    service.apply_reservation_window.assert_not_called()
+
+
+def _patch_gpu_options(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+
+    def apply_change_reservations(_session: Any, options: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return options
+
+    monkeypatch.setattr(
+        gpu_route.gpu_service, "list_gpu_options", lambda node=None: ["gpu-a"]
+    )
+    monkeypatch.setattr(
+        gpu_route.gpu_assignment_service,
+        "apply_change_reservations",
+        apply_change_reservations,
+    )
+    return calls
+
+
+def test_gpu_options_mixed_timezone_inputs_are_normalized_to_utc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """一個 naive、一個帶時區的起訖時間不可在下游拋 TypeError，要先正規化為 UTC。"""
+    calls = _patch_gpu_options(monkeypatch)
+    result = gpu_route.list_gpu_options(
+        current_user=_USER,
+        session=MagicMock(),
+        start_at=datetime(2026, 12, 25, 0, 0),
+        end_at=datetime(2026, 12, 26, 0, 0, tzinfo=UTC),
+        node=None,
+    )
+    assert result == ["gpu-a"]
+    assert calls[-1]["start_at"] == datetime(2026, 12, 25, tzinfo=UTC)
+    assert calls[-1]["end_at"] == datetime(2026, 12, 26, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("start_at", "end_at"),
+    [
+        (_NOW, _NOW),
+        (_NOW, _NOW - timedelta(hours=1)),
+    ],
+    ids=["equal", "reversed"],
+)
+def test_gpu_options_end_not_after_start_is_bad_request(
+    monkeypatch: pytest.MonkeyPatch,
+    start_at: datetime,
+    end_at: datetime,
+) -> None:
+    _patch_gpu_options(monkeypatch)
+    with pytest.raises(BadRequestError):
+        gpu_route.list_gpu_options(
+            current_user=_USER,
+            session=MagicMock(),
+            start_at=start_at,
+            end_at=end_at,
+            node=None,
+        )
+
+
+def test_gpu_options_end_without_start_is_bad_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_gpu_options(monkeypatch)
+    with pytest.raises(BadRequestError):
+        gpu_route.list_gpu_options(
+            current_user=_USER,
+            session=MagicMock(),
+            start_at=None,
+            end_at=_NOW,
+            node=None,
+        )
+
+
+def test_gpu_options_open_ended_start_too_late_is_bad_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """無期限往後推 3650 天會溢位時，要回 400 而不是 500。"""
+    calls = _patch_gpu_options(monkeypatch)
+    with pytest.raises(BadRequestError):
+        gpu_route.list_gpu_options(
+            current_user=_USER,
+            session=MagicMock(),
+            start_at=datetime(9999, 1, 1, tzinfo=UTC),
+            end_at=None,
+            node=None,
+            open_ended=True,
+        )
+    assert calls == []
 
 
 # ─── lxc ─────────────────────────────────────────────────────────────────────
-
-
-def test_lxc_terminal_returns_ticket(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        lxc_route.proxmox_service,
-        "get_terminal_ticket",
-        lambda node, vmid: {"ticket": f"{node}-{vmid}"},
-    )
-    result = lxc_route.get_lxc_terminal(vmid=200, container_info={"node": "pve1"})
-    assert result["ticket"] == "pve1-200"
-    assert result["ws_url"] == "/ws/terminal/200/"
-
-
-def test_lxc_terminal_reraises_proxmox_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail(node: str, vmid: int) -> dict[str, str]:
-        raise ProxmoxError("PVE says no")
-
-    monkeypatch.setattr(lxc_route.proxmox_service, "get_terminal_ticket", fail)
-    with pytest.raises(ProxmoxError, match="PVE says no"):
-        lxc_route.get_lxc_terminal(vmid=200, container_info={"node": "pve1"})
-
-
-def test_lxc_terminal_wraps_unexpected_error() -> None:
-    # container_info 少了 node：非預期例外一律包成 ProxmoxError
-    with pytest.raises(ProxmoxError, match="Failed to get LXC terminal"):
-        lxc_route.get_lxc_terminal(vmid=200, container_info={})
 
 
 def test_lxc_templates(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -508,7 +599,9 @@ def test_lxc_templates(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def test_vm_console_rejects_non_qemu() -> None:
     with pytest.raises(BadRequestError):
-        await vm_route.get_vm_console(vmid=200, vm_info={"type": "lxc", "node": "n"})
+        await vm_route.get_vm_console(
+            vmid=200, vm_info={"type": "lxc", "node": "n"}, current_user=_USER
+        )
 
 
 async def test_vm_console_wraps_unexpected_error(
@@ -519,7 +612,9 @@ async def test_vm_console_wraps_unexpected_error(
 
     monkeypatch.setattr(vm_route.proxmox_service, "list_booting_vmids", boom)
     with pytest.raises(ProxmoxError, match="Failed to get VM console"):
-        await vm_route.get_vm_console(vmid=101, vm_info={"type": "qemu", "node": "n"})
+        await vm_route.get_vm_console(
+            vmid=101, vm_info={"type": "qemu", "node": "n"}, current_user=_USER
+        )
 
 
 @pytest.mark.parametrize("can_manage", [True, False])

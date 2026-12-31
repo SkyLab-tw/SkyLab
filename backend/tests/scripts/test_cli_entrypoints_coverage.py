@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import uuid
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -76,6 +77,40 @@ def test_reset_totp_user_without_totp_is_noop(monkeypatch: pytest.MonkeyPatch) -
     assert reset_totp_cli.reset_totp("a@example.com") == 0
     assert user.token_version == 3
     assert sessions[0].commits == 0
+
+
+def test_reset_totp_deletes_push_subscriptions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """救援指令重設兩步驟驗證會作廢既有登入，推播訂閱也要刪。"""
+    user = SimpleNamespace(
+        id=uuid.uuid4(),
+        totp_enabled=True,
+        totp_secret_encrypted="encrypted",
+        totp_last_used_step=12,
+        token_version=3,
+    )
+    sessions: list[_FakeSession] = []
+
+    def _session(*args: Any, **kwargs: Any) -> _FakeSession:
+        session = _FakeSession()
+        sessions.append(session)
+        return session
+
+    deleted: list[uuid.UUID] = []
+    monkeypatch.setattr(reset_totp_cli, "Session", _session)
+    monkeypatch.setattr(
+        reset_totp_cli.user_repo, "get_user_by_email", lambda **_kwargs: user
+    )
+    monkeypatch.setattr(
+        reset_totp_cli.push_repo,
+        "delete_subscriptions_for_user",
+        lambda *, session, user_id: deleted.append(user_id),
+    )
+    monkeypatch.setattr(reset_totp_cli.audit_service, "log_action", lambda **_kw: None)
+
+    assert reset_totp_cli.reset_totp("a@example.com") == 0
+    assert user.token_version == 4
+    assert deleted == [user.id]
+    assert sessions[0].commits == 1
 
 
 @pytest.mark.parametrize("argv", [["reset_totp.py"], ["reset_totp.py", "a", "b"]])

@@ -233,6 +233,62 @@ async def test_middleware_generates_request_id_when_missing() -> None:
     assert [v for k, v in headers if k == b"x-request-id"] == [request_id.encode()]
 
 
+@pytest.mark.asyncio
+async def test_middleware_stores_request_id_in_scope_state() -> None:
+    async def downstream(scope, receive, send):
+        pass
+
+    async def receive():
+        return {"type": "http.request"}
+
+    async def send(message):
+        pass
+
+    mw = RequestContextMiddleware(downstream)
+    scope = {
+        "type": "http",
+        "headers": [(b"x-request-id", b"abcdef0123456789")],
+        "client": ("127.0.0.1", 1),
+    }
+    await mw(scope, receive, send)  # type: ignore[arg-type]
+
+    # ServerErrorMiddleware 那層拿不到 ContextVar，只能從 scope["state"] 取。
+    assert scope["state"]["request_id"] == "abcdef0123456789"
+
+
+@pytest.mark.asyncio
+async def test_middleware_logs_unhandled_exception_before_reset_and_reraises(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def downstream(scope, receive, send):
+        raise KeyError("boom")
+
+    async def receive():
+        return {"type": "http.request"}
+
+    async def send(message):
+        pass
+
+    mw = RequestContextMiddleware(downstream)
+    scope = {
+        "type": "http",
+        "headers": [(b"x-request-id", b"abcdef0123456789")],
+        "client": ("127.0.0.1", 1),
+    }
+    with caplog.at_level("ERROR", logger="app.core.request_context"):
+        with pytest.raises(KeyError, match="boom"):
+            await mw(scope, receive, send)  # type: ignore[arg-type]
+
+    # 例外仍要往外傳給 ServerErrorMiddleware；但 reset 之前已記一筆，
+    # JsonFormatter 會從當時的 ContextVar 帶上 request_id。
+    assert any(
+        record.levelname == "ERROR" and "abcdef0123456789" in record.getMessage()
+        for record in caplog.records
+    )
+    assert scope["state"]["request_id"] == "abcdef0123456789"
+    assert get_request_context().ip_address is None
+
+
 async def test_middleware_sets_context_for_websocket_without_touching_send() -> None:
     seen: dict[str, str | None] = {}
 

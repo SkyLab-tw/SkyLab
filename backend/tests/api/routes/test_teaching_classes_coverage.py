@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import UploadFile
+from pydantic import ValidationError
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -15,6 +16,7 @@ from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
     INSTRUCTOR_ENROLLMENT_STATUS,
     BatchProvisionJob,
+    BatchProvisionJobStatus,
     ClassCapacityReservation,
     CourseEnvironment,
     CourseEnvironmentEdge,
@@ -59,6 +61,9 @@ ADMIN = SimpleNamespace(id=uuid.uuid4(), is_superuser=True, role="admin")
 REAL_ENSURE_SCHEDULE_NOT_ENDED = (
     routes.class_lifecycle_service.ensure_schedule_not_ended
 )
+REAL_VALIDATE_SCHEDULE_SPAN = routes.class_lifecycle_service.validate_schedule_span
+REAL_GENERATE_WEEKS = routes.class_lifecycle_service.generate_weeks
+REAL_CLEAR_SCHEDULE_WINDOWS = routes.class_lifecycle_service.clear_schedule_windows
 
 
 @pytest.fixture
@@ -392,6 +397,22 @@ def test_update_class_locked_and_applied(db: Session, _stub_services) -> None:
     assert len(_stub_services["ensure_schedule_not_ended"]) == 1
 
 
+def test_update_class_can_clear_location_but_not_required_fields(
+    db: Session, _stub_services
+) -> None:
+    """明確送 null 的 location 要清掉；不可為空的欄位送 null 要拒絕而非靜默略過。"""
+    item = _class(db, location="電腦教室 A")
+    data = routes.update_class(item.id, ClassPatch(location=None), db, TEACHER)
+    assert data["location"] is None
+    db.refresh(item)
+    assert item.location is None
+
+    with pytest.raises(BadRequestError):
+        routes.update_class(item.id, ClassPatch(name=None), db, TEACHER)
+    db.refresh(item)
+    assert item.name == "Linux"
+
+
 def test_create_and_update_reject_schedules_that_cannot_hold_a_class(
     db: Session, monkeypatch
 ) -> None:
@@ -471,6 +492,102 @@ def test_create_and_update_reject_schedules_that_cannot_hold_a_class(
 # --- extend / archive / reclaim --------------------------------------------
 
 
+def _restore_real_lifecycle(monkeypatch) -> None:
+    lifecycle = routes.class_lifecycle_service
+    monkeypatch.setattr(lifecycle, "validate_schedule_span", REAL_VALIDATE_SCHEDULE_SPAN)
+    monkeypatch.setattr(lifecycle, "generate_weeks", REAL_GENERATE_WEEKS)
+    monkeypatch.setattr(lifecycle, "clear_schedule_windows", REAL_CLEAR_SCHEDULE_WINDOWS)
+
+
+def _wednesday_long_class(db: Session, monkeypatch):
+    """週三開學、週一三五上課的 active 班級，原期間 28 天，已排好課次與一台班級機器。"""
+    _restore_real_lifecycle(monkeypatch)
+    start = date(2026, 1, 7)
+    original_end = start + timedelta(days=28)
+    item = TeachingClass(
+        owner_id=TEACHER.id,
+        name="Long",
+        code=f"cls-{uuid.uuid4().hex[:8]}",
+        term="115-1",
+        start_date=start,
+        end_date=original_end,
+        status=TeachingClassStatus.active,
+    )
+    db.add(item)
+    for weekday in (0, 2, 4):
+        add_slot(db, item.id, weekday=weekday, start=time(9, 0), end=time(12, 0))
+    db.commit()
+    db.refresh(item)
+    routes.class_lifecycle_service.generate_weeks(db, item)
+    db.add(
+        Resource(
+            vmid=7301,
+            user_id=uuid.uuid4(),
+            teaching_class_id=item.id,
+            allocation_scope="teaching_class",
+            environment_type="teaching_class",
+            created_at=get_datetime_utc(),
+            expiry_date=original_end,
+        )
+    )
+    db.commit()
+    return item, start, original_end
+
+
+def test_extend_class_rejects_span_reaching_week_105_before_writing(
+    db: Session, monkeypatch
+) -> None:
+    """延長到第 105 週要先被擋下：結束日、機器到期日與課次都不可先被改掉。"""
+    item, start, original_end = _wednesday_long_class(db, monkeypatch)
+    week_count_before = len(
+        db.exec(
+            select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
+        ).all()
+    )
+    assert week_count_before == 13
+
+    with pytest.raises(BadRequestError):
+        routes.extend_class(
+            item.id,
+            ClassExtend(end_date=start + timedelta(days=727)),
+            db,
+            TEACHER,
+        )
+    db.rollback()
+
+    with Session(db.get_bind()) as fresh:
+        reloaded = fresh.get(TeachingClass, item.id)
+        assert reloaded.end_date == original_end
+        assert fresh.get(Resource, 7301).expiry_date == original_end
+        assert (
+            len(
+                fresh.exec(
+                    select(TeachingClassWeek).where(
+                        TeachingClassWeek.class_id == item.id
+                    )
+                ).all()
+            )
+            == week_count_before
+        )
+
+
+def test_extend_class_to_week_104_succeeds(db: Session, monkeypatch) -> None:
+    """開始日加 725 天剛好排到第 104 週：延長成功，課次排到最後一週。"""
+    item, start, _original_end = _wednesday_long_class(db, monkeypatch)
+    new_end = start + timedelta(days=725)
+
+    data = routes.extend_class(item.id, ClassExtend(end_date=new_end), db, TEACHER)
+
+    assert data["end_date"] == new_end
+    db.expire_all()
+    assert db.get(Resource, 7301).expiry_date == new_end
+    weeks = db.exec(
+        select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
+    ).all()
+    assert max(week.week_number for week in weeks) == 104
+    assert max(week.session_date for week in weeks) == date(2027, 12, 31)
+
+
 def test_extend_class_branches(db: Session, _stub_services) -> None:
     archived = _class(db, status=TeachingClassStatus.archived)
     with pytest.raises(BadRequestError):
@@ -502,6 +619,71 @@ def test_extend_class_branches(db: Session, _stub_services) -> None:
     assert resource.expiry_notified_at is None
     assert resource.scheduled_deletion_at is None
     assert "clear_schedule_windows" in _stub_services
+
+
+def test_extend_locks_the_class_row_before_checking_archived() -> None:
+    """延長必須先鎖列重讀再檢查封存：鎖住之後才變 archived 的班級要拒絕，
+    否則延長的寫入可能落在封存完成之後。"""
+    calls: list = []
+
+    class FakeSession:
+        def refresh(self, item, **kwargs):
+            calls.append(kwargs)
+            # 鎖住之後才讀到的現值：剛剛被到期封存處理封存了
+            item.status = TeachingClassStatus.archived
+
+    item = SimpleNamespace(status=TeachingClassStatus.active)
+
+    with pytest.raises(BadRequestError):
+        routes._lock_and_check_extendable(FakeSession(), item)
+
+    assert calls == [{"with_for_update": {"key_share": True}}]
+    assert item.status == TeachingClassStatus.archived
+
+
+def test_extend_lock_passes_for_a_live_class() -> None:
+    class FakeSession:
+        def refresh(self, item, **kwargs):
+            item.status = TeachingClassStatus.active
+
+    item = SimpleNamespace(status=TeachingClassStatus.active)
+    routes._lock_and_check_extendable(FakeSession(), item)
+    assert item.status == TeachingClassStatus.active
+
+
+def test_extend_class_updates_unfinished_job_expiry(db: Session, _stub_services) -> None:
+    """待審核／建機中的工作參數裡寫死的到期日要跟著延長；已完成的工作不動。"""
+    item = _class(db, status=TeachingClassStatus.pending_review)
+    pending = BatchProvisionJob(
+        teaching_class_id=item.id,
+        resource_type="lxc",
+        hostname_prefix="t",
+        template_params={"expiry_date": item.end_date.isoformat(), "cores": 1},
+        status=BatchProvisionJobStatus.pending_review,
+        created_at=get_datetime_utc(),
+    )
+    done = BatchProvisionJob(
+        teaching_class_id=item.id,
+        resource_type="lxc",
+        hostname_prefix="t",
+        template_params={"expiry_date": item.end_date.isoformat()},
+        status=BatchProvisionJobStatus.completed,
+        created_at=get_datetime_utc(),
+    )
+    db.add(pending)
+    db.add(done)
+    db.commit()
+    old_end = item.end_date
+    new_end = date(2026, 12, 31)
+    routes.extend_class(item.id, ClassExtend(end_date=new_end), db, TEACHER)
+    db.expire_all()
+    updated = db.get(BatchProvisionJob, pending.id)
+    assert updated.template_params == {
+        "expiry_date": new_end.isoformat(),
+        "cores": 1,
+    }
+    finished = db.get(BatchProvisionJob, done.id)
+    assert finished.template_params["expiry_date"] == old_end.isoformat()
 
 
 def test_extend_class_takes_ttl_queued_machines_out_of_the_deletion_queue(
@@ -649,6 +831,22 @@ def test_remove_student_branches(db: Session) -> None:
         routes.remove_student(item.id, foreign.id, db, TEACHER)
     routes.remove_student(item.id, mine.id, db, TEACHER)
     assert db.get(TeachingClassStudent, mine.id) is None
+
+
+def test_locked_planning_class_cannot_be_edited(db: Session, _stub_services) -> None:
+    """送出建機途中（planning 但 locked_at 已設定）名單與日期都要鎖住。"""
+    locked = _class(db, locked_at=get_datetime_utc())
+    with pytest.raises(BadRequestError):
+        routes.update_class(locked.id, ClassPatch(name="Renamed"), db, TEACHER)
+    with pytest.raises(BadRequestError):
+        routes.remove_student(locked.id, uuid.uuid4(), db, TEACHER)
+    with pytest.raises(BadRequestError):
+        routes.add_students(locked.id, StudentAdd(emails=[]), db, TEACHER)
+    with pytest.raises(BadRequestError):
+        routes.set_instructor_machine(
+            locked.id, routes.InstructorMachineIn(enabled=True), db, TEACHER
+        )
+    assert db.exec(select(TeachingClassStudent)).all() == []
 
 
 def _upload(raw: bytes, name: str = "students.csv") -> UploadFile:
@@ -801,6 +999,21 @@ def test_replace_weeks_never_drops_a_week(db: Session) -> None:
     assert sorted(row.id for row in remaining) == sorted([first.id, second.id])
 
 
+def test_replace_weeks_rejects_title_over_255_chars(db: Session) -> None:
+    item = _class(db)
+    week = _week(db, item, 1, date(2026, 9, 1))
+    # 超過 255 字在 WeekIn schema 階段就擋下（422），不會進到 replace_weeks
+    with pytest.raises(ValidationError):
+        WeekIn(id=week.id, title="x" * 256)
+    db.refresh(week)
+    assert week.title == ""
+
+    data = routes.replace_weeks(
+        item.id, [WeekIn(id=week.id, title="x" * 255)], db, TEACHER
+    )
+    assert data["weeks"][0]["title"] == "x" * 255
+
+
 def test_week_for_upload_branches(db: Session) -> None:
     # 封存的班級一樣可以補教材，只檢查週次是不是這個班的
     archived = _class(db, status=TeachingClassStatus.archived)
@@ -861,3 +1074,67 @@ def test_delete_week_file_branches(db: Session, _stub_services) -> None:
     assert get_with_trashed(db, TeachingClassTaskFile, task_file_id) is None
     (args, _kwargs) = _stub_services["remove_task_file_blob"][-1]
     assert args == (storage_key,)
+
+
+def _record_with_failing_commit(db, item, week, tmp_path, monkeypatch, error):
+    storage_key = f"{uuid.uuid4().hex}.task"
+    (tmp_path / storage_key).write_bytes(b"hello")
+
+    def _fail(self):
+        raise error
+
+    monkeypatch.setattr(Session, "commit", _fail)
+    return storage_key
+
+
+def test_record_week_file_removes_blob_when_commit_fails(
+    db: Session, tmp_path, monkeypatch
+) -> None:
+    """DB 寫入失敗時剛存進磁碟的教材要清掉，不要留下沒有資料列指向的孤兒檔。"""
+    item = _class(db)
+    week = _week(db, item, 1, date(2026, 9, 1))
+    storage_key = _record_with_failing_commit(
+        db, item, week, tmp_path, monkeypatch, RuntimeError("db down")
+    )
+    with pytest.raises(RuntimeError):
+        routes._record_week_file(
+            db,
+            item,
+            week_id=week.id,
+            file_id=uuid.uuid4(),
+            filename="lab.txt",
+            storage_key=storage_key,
+        )
+    assert not (tmp_path / storage_key).exists()
+    assert db.exec(select(TeachingClassTaskFile)).all() == []
+
+
+def test_record_week_file_integrity_error_is_week_not_found(
+    db: Session, tmp_path, monkeypatch
+) -> None:
+    """課次在上傳途中消失（外鍵失敗）要回 404 並清掉磁碟檔。"""
+    from sqlalchemy.exc import IntegrityError
+
+    item = _class(db)
+    week = _week(db, item, 1, date(2026, 9, 1))
+    # 上傳途中課次被刪掉：先刪列，再模擬 INSERT 時的外鍵失敗
+    db.delete(week)
+    db.commit()
+    storage_key = _record_with_failing_commit(
+        db,
+        item,
+        week,
+        tmp_path,
+        monkeypatch,
+        IntegrityError("insert", {}, Exception("foreign key")),
+    )
+    with pytest.raises(NotFoundError):
+        routes._record_week_file(
+            db,
+            item,
+            week_id=week.id,
+            file_id=uuid.uuid4(),
+            filename="lab.txt",
+            storage_key=storage_key,
+        )
+    assert not (tmp_path / storage_key).exists()

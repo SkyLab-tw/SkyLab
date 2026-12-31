@@ -57,6 +57,19 @@ def test_update_config(
         assert token not in audits[0]["details"]
 
 
+def test_reapply_dns_target(
+    monkeypatch: pytest.MonkeyPatch, audits: list
+) -> None:
+    result = SimpleNamespace(total_count=3, updated_count=2, failed_count=1)
+    monkeypatch.setattr(
+        cf.cloudflare_service, "reapply_default_dns_target", lambda s: result
+    )
+    assert cf.reapply_dns_target(session=SESSION, current_user=USER) is result
+    assert audits[0]["action"] == AuditAction.cloudflare_config_update
+    assert "updated=2" in audits[0]["details"]
+    assert "failed=1" in audits[0]["details"]
+
+
 def test_list_and_get_zones(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, Any] = {}
 

@@ -123,6 +123,7 @@ class _FakeClient:
         store = self.files
         return SimpleNamespace(
             open=lambda path, _mode: _FakeSftpFile(store, path),
+            get_channel=lambda: SimpleNamespace(settimeout=lambda _seconds: None),
             close=lambda: None,
         )
 
@@ -147,7 +148,9 @@ def test_write_validated_config_uses_unique_temp_and_gateway_flock(
     tmp_paths = list(client.files)
     assert len(tmp_paths) == 2  # 兩次寫入不共用同一個暫存檔
     for command, tmp_path in zip(client.commands, tmp_paths, strict=True):
-        assert command.startswith("flock -w ")
+        # flock 經提權包裝（root 直接跑、否則 sudo -n），指令不再是開頭
+        assert "flock -w " in command
+        assert "sudo -n" in command
         assert "/run/lock/skylab-nginx.lock sh -c " in command
         assert f"mv -f {tmp_path} {nginx.NGINX_STREAM_CONF_PATH}" in command
 
@@ -287,8 +290,23 @@ def replace_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         "unpublish_vm_service",
         lambda vmid, ref, session: state.unpublished.append((vmid, ref)),
     )
+    monkeypatch.setattr(fw, "_ensure_gateway_reachable", lambda _session: None)
+    # 還原時先查舊服務的 NAT 紀錄是否還在：這個替身的撤下不刪紀錄，
+    # 明確回「已撤乾淨」才走重新建立的路徑。
+    monkeypatch.setattr(
+        nat_repo, "list_rules_by_vmid_and_port", lambda *_a: []
+    )
+    # 還原時再查 PVE 上入站規則是否還在：回空清單才走重新建立的路徑。
+    monkeypatch.setattr(
+        fw,
+        "proxmox_service",
+        SimpleNamespace(
+            find_resource=lambda vmid, **_k: {"node": "pve1", "type": "qemu"}
+        ),
+    )
+    monkeypatch.setattr(fw, "list_vm_firewall_rules_strict", lambda _n, _v, _t: [])
 
-    def fake_create(*, source_vmid, target_vmid, ports, session=None):
+    def fake_create(*, source_vmid, target_vmid, ports, session=None, **_kwargs):
         state.created.append(list(ports))
         if state.fail_create > 0:
             state.fail_create -= 1
@@ -365,6 +383,65 @@ def test_replace_restores_original_service_when_publish_fails(
     ]
 
 
+def test_replace_keeping_out_of_pool_port_uses_real_check_with_pool_exempted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """既有對外 port 8080 在配號池 30000–39999 之外，編輯內部 port 後
+    新規則與還原舊服務都要能建立；檢查走真的 check_port_available，
+    只靠 enforce_pool=False 放行，不把檢查整個換掉。"""
+    monkeypatch.setattr(
+        ip_management_service,
+        "get_subnet_config",
+        lambda _session: SimpleNamespace(forward_port_start=30000, forward_port_end=39999),
+    )
+    monkeypatch.setattr(nat_repo, "is_external_port_taken", lambda *_a: False)
+    session = SimpleNamespace(get=lambda *_a, **_k: None)
+    current = fw._service_from_spec(
+        PortSpec(port=22, protocol="tcp", external_port=8080),
+        firewall_rule_present=True,
+    )
+    monkeypatch.setattr(fw, "list_vm_published_services", lambda _vmid, _s: [current])
+    monkeypatch.setattr(fw, "unpublish_vm_service", lambda *_a, **_k: None)
+    monkeypatch.setattr(fw, "_ensure_gateway_reachable", lambda _session: None)
+    monkeypatch.setattr(nat_repo, "list_rules_by_vmid_and_port", lambda *_a: [])
+    # 還原時先查 PVE 上入站規則是否還在：回空清單才走重新建立的路徑。
+    monkeypatch.setattr(
+        fw,
+        "proxmox_service",
+        SimpleNamespace(
+            find_resource=lambda vmid, **_k: {"node": "pve1", "type": "qemu"}
+        ),
+    )
+    monkeypatch.setattr(fw, "list_vm_firewall_rules_strict", lambda _n, _v, _t: [])
+
+    attempts: list[bool] = []
+
+    def fake_create(*, source_vmid, target_vmid, ports, session=None, enforce_pool=True, **_k):
+        # 模擬 create_connection → apply_nat_rule 的檢查：走真實函式
+        attempts.append(enforce_pool)
+        if ports[0].external_port is not None:
+            nat_service.check_port_available(
+                ports[0].external_port, ports[0].protocol, session, enforce_pool=enforce_pool
+            )
+        if len(attempts) == 1:
+            raise BadRequestError("publish failed")
+
+    monkeypatch.setattr(fw, "create_connection", fake_create)
+
+    with pytest.raises(BadRequestError, match="publish failed"):
+        fw.replace_vm_service(
+            150,
+            PublishedServiceRef(port=22, protocol="tcp"),
+            PublishedServiceCreate(
+                port=2222, protocol="tcp", mode="port_forward", external_port=8080
+            ),
+            session=session,  # type: ignore[arg-type]
+        )
+
+    # 第一次（沿用舊 port）與還原舊服務都略過配號池檢查，8080 才建得起來
+    assert attempts == [False, False]
+
+
 # ─── 網域發布同步失敗要收回 DB 規則與 DNS 紀錄 ─────────────────────
 
 
@@ -423,7 +500,9 @@ def _fake_proxmox(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         fw,
         "proxmox_service",
-        SimpleNamespace(find_resource=lambda vmid: {"node": "pve1", "type": "qemu"}),
+        SimpleNamespace(
+            find_resource=lambda vmid, **_k: {"node": "pve1", "type": "qemu"}
+        ),
     )
 
 
@@ -500,7 +579,7 @@ def test_connections_from_rules_dedupes_ports_seen_on_both_vms(
     comment = fw._make_connection_comment(100, 101, 22, "tcp")
     monkeypatch.setattr(
         fw,
-        "get_vm_firewall_rules",
+        "list_vm_firewall_rules_strict",
         lambda _node, _vmid, _type: [{"pos": 0, "comment": comment}],
     )
 
@@ -554,7 +633,6 @@ _NETWORK_MESSAGE_PARAMS: dict[str, dict[str, object]] = {
     "gateway.serviceRestartDone": {"service": "nginx"},
     "gateway.serviceRestartState": {"service": "nginx", "state": "failed"},
     "gateway.serviceActionDone": {"service": "nginx", "action": "reload"},
-    "gateway.versionUnavailable": {"service": "nginx"},
     "cloudflare.tokenVerified": {"status": "active"},
 }
 
@@ -586,3 +664,175 @@ def test_messages_fill_their_placeholders(key: str, lang: str) -> None:
     assert "{" not in message
     for value in params.values():
         assert str(value) in message
+
+
+# ─── 撤下舊服務時 nginx 同步失敗：舊服務要留得住 ─────────────────────
+# 只替換 PVE 規則存取、repository、nginx 同步與 Cloudflare，不換
+# create_connection／unpublish_vm_service，撤下與還原走真的路徑。
+
+
+def _fake_pve_rules(
+    monkeypatch: pytest.MonkeyPatch, initial: list[dict[str, Any]]
+) -> SimpleNamespace:
+    state = SimpleNamespace(rules=[dict(rule) for rule in initial])
+
+    monkeypatch.setattr(
+        fw,
+        "proxmox_service",
+        SimpleNamespace(
+            find_resource=lambda vmid, **_k: {"node": "pve1", "type": "qemu"}
+        ),
+    )
+    monkeypatch.setattr(
+        fw, "list_vm_firewall_rules_strict", lambda _n, _v, _t: list(state.rules)
+    )
+
+    def delete_by_pos(_node: str, _vmid: int, _type: str, pos: int) -> None:
+        state.rules = [r for r in state.rules if r["pos"] != pos]
+        for index, rule in enumerate(state.rules):
+            rule["pos"] = index
+
+    def create_rule(_node: str, _vmid: int, _type: str, rule: dict[str, Any]) -> None:
+        state.rules.append({"pos": len(state.rules), **rule})
+
+    monkeypatch.setattr(fw, "delete_rule_by_pos", delete_by_pos)
+    monkeypatch.setattr(fw, "create_rule", create_rule)
+    return state
+
+
+def _comments(state: SimpleNamespace) -> list[str]:
+    return [rule.get("comment", "") for rule in state.rules]
+
+
+def test_replace_port_forward_keeps_rule_and_nat_row_when_stream_sync_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pve = _fake_pve_rules(
+        monkeypatch,
+        [{"pos": 0, "type": "in", "action": "ACCEPT", "comment": "SkyLab:gateway->150:22/tcp"}],
+    )
+    nat_rule = SimpleNamespace(
+        id=1, vmid=150, internal_port=22, protocol="tcp", external_port=30001
+    )
+    nat_state = [nat_rule]
+    deleted_nat: list[Any] = []
+
+    monkeypatch.setattr(
+        fw,
+        "list_vm_published_services",
+        lambda _vmid, _session: [
+            fw._service_from_spec(
+                PortSpec(port=22, protocol="tcp", external_port=30001),
+                firewall_rule_present=True,
+            )
+        ],
+    )
+    monkeypatch.setattr(fw, "_ensure_gateway_reachable", lambda _session: None)
+    monkeypatch.setattr(nat_service, "check_port_available", lambda *_a: None)
+    monkeypatch.setattr(nat_repo, "list_rules", lambda _s: list(nat_state))
+    monkeypatch.setattr(
+        nat_repo,
+        "list_rules_by_vmid_and_port",
+        lambda _s, vmid, port, protocol: [
+            r
+            for r in nat_state
+            if r.vmid == vmid and r.internal_port == port and r.protocol == protocol
+        ],
+    )
+    def delete_nat_rules(_session: Any, rules: list) -> list:
+        deleted_nat.extend(rules)
+        nat_state[:] = [r for r in nat_state if r not in rules]
+        return rules
+
+    monkeypatch.setattr(nat_repo, "delete_rules", delete_nat_rules)
+    monkeypatch.setattr(rp_repo, "list_rules_by_vmid", lambda _s, _vmid: [])
+    monkeypatch.setattr(nginx, "lock_config_writes", lambda _session: None)
+
+    def failing_stream_sync(_session: Any, _rules: Any = None) -> None:
+        raise ProxmoxError("stream sync boom")
+
+    monkeypatch.setattr(nat_service, "_sync_nginx_stream", failing_stream_sync)
+
+    with pytest.raises(ProxmoxError, match="stream sync boom"):
+        fw.replace_vm_service(
+            150,
+            PublishedServiceRef(port=22, protocol="tcp"),
+            PublishedServiceCreate(
+                port=22, protocol="tcp", mode="port_forward", external_port=30002
+            ),
+            session=object(),  # type: ignore[arg-type]
+        )
+
+    assert "SkyLab:gateway->150:22/tcp" in _comments(pve)
+    assert nat_state == [nat_rule]
+    assert deleted_nat == []
+
+
+def test_replace_domain_keeps_rule_db_and_dns_when_http_sync_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pve = _fake_pve_rules(
+        monkeypatch,
+        [{"pos": 0, "type": "in", "action": "ACCEPT", "comment": "SkyLab:gateway->150:80/tcp"}],
+    )
+    rp_rule = SimpleNamespace(
+        id=2,
+        vmid=150,
+        internal_port=80,
+        domain="a.example.com",
+        zone_id="zone1",
+        cloudflare_record_id="dns_1",
+        enable_https=False,
+        allow_indexing=False,
+    )
+    rp_state = [rp_rule]
+    deleted_dns: list[Any] = []
+    deleted_rules: list[Any] = []
+
+    monkeypatch.setattr(
+        fw,
+        "list_vm_published_services",
+        lambda _vmid, _session: [
+            fw._service_from_spec(
+                PortSpec(port=80, protocol="tcp", domain="a.example.com"),
+                firewall_rule_present=True,
+            )
+        ],
+    )
+    monkeypatch.setattr(fw, "_ensure_gateway_reachable", lambda _session: None)
+    monkeypatch.setattr(
+        reverse_proxy_service, "assert_domain_available", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(nat_repo, "list_rules_by_vmid_and_port", lambda *_a: [])
+    monkeypatch.setattr(rp_repo, "list_rules_by_vmid", lambda _s, _vmid: list(rp_state))
+    monkeypatch.setattr(
+        rp_repo,
+        "delete_rule",
+        lambda _s, rule: deleted_rules.append(rule) or rp_state.remove(rule),
+    )
+    monkeypatch.setattr(nginx, "lock_config_writes", lambda _session: None)
+    monkeypatch.setattr(
+        cloudflare_service,
+        "delete_reverse_proxy_dns_record",
+        lambda **_k: deleted_dns.append(_k),
+    )
+
+    def failing_http_sync(_session: Any, **_k: Any) -> None:
+        raise ProxmoxError("http sync boom")
+
+    monkeypatch.setattr(reverse_proxy_service, "_sync_nginx", failing_http_sync)
+
+    with pytest.raises(ProxmoxError, match="http sync boom"):
+        fw.replace_vm_service(
+            150,
+            PublishedServiceRef(port=80, protocol="tcp"),
+            PublishedServiceCreate(
+                port=80, protocol="tcp", mode="domain", domain="b.example.com"
+            ),
+            session=object(),  # type: ignore[arg-type]
+        )
+
+    assert "SkyLab:gateway->150:80/tcp" in _comments(pve)
+    assert rp_state == [rp_rule]
+    assert deleted_rules == []
+    assert deleted_dns == []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -20,12 +21,26 @@ def _seed_first_superuser() -> None:
     """純單元測試，不需要測試資料庫。"""
 
 
+def _noop_context():
+    yield
+
+
 class _FlushSession:
+    def __init__(self) -> None:
+        self.executed: list[Any] = []
+
     def add(self, _obj: Any) -> None:
         """測試替身。"""
 
     def flush(self) -> None:
         """測試替身。"""
+
+    def execute(self, statement: Any, *args: Any, **kwargs: Any) -> None:
+        self.executed.append(statement)
+
+    @property
+    def no_autoflush(self):
+        return contextmanager(_noop_context)()
 
 
 def _admin() -> User:

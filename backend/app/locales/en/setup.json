@@ -2,5 +2,8 @@
   "setup.alreadyCompleted": "The system has already been initialized. Sign in as an administrator and adjust settings from the system management pages.",
   "setup.emailInUse": "This email address already belongs to a regular user account. Please use a different email.",
   "setup.adminRequired": "Create the system administrator account before completing the setup.",
+  "setup.adminAlreadyConfigured": "The system administrator has already been created. Sign in as that administrator to make further changes.",
+  "setup.adminLoginRequired": "The system administrator has already been created. Sign in as that administrator to continue setup.",
+  "setup.storageReadFailed": "Storage information could not be read from any node. Check that the nodes are online and that the account has permission.",
   "setup.proxmoxTestFailed": "Could not connect to Proxmox. Please check the host address, credentials and certificate settings."
 }

@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from app.models import IpAllocation, Resource, ResourceNetwork
+from app.models import (
+    IpAllocation,
+    Resource,
+    ResourceNetwork,
+    TeachingClass,
+    TeachingClassStatus,
+)
 from app.repositories import resource as repo
 
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
@@ -94,6 +100,103 @@ def test_assign_to_teaching_class(session: Session, commit: bool) -> None:
     assert r.control_policy == "class_member"
 
 
+def _teaching_class(
+    session: Session, **overrides
+) -> TeachingClass:
+    from datetime import date
+
+    values = {
+        "owner_id": uuid.uuid4(),
+        "name": "Linux",
+        "code": f"cls-{uuid.uuid4().hex[:8]}",
+        "term": "115-1",
+        "start_date": date(2026, 9, 1),
+        "end_date": date(2026, 9, 30),
+    }
+    values.update(overrides)
+    item = TeachingClass(**values)
+    session.add(item)
+    session.commit()
+    session.refresh(item)
+    return item
+
+
+@pytest.mark.parametrize("commit", [True, False])
+def test_assign_to_teaching_class_clears_reclaimed_flag(
+    session: Session, commit: bool
+) -> None:
+    """已封存並寫了回收旗標的班級，之後又掛上一台機器，旗標要清掉。
+
+    封存後直接呼叫回收、worker 還在 clone 時旗標就可能誤寫；機器
+    掛上來又清不掉時，旗標不清的話排程重試永遠挑不到這個班級。
+    commit=False 時也要在同一筆 flush 裡清掉，呼叫端 commit 後才生效。
+    """
+    _res(session, 131)
+    item = _teaching_class(
+        session,
+        status=TeachingClassStatus.archived,
+        resources_reclaimed_at=NOW,
+        reclaim_requested_at=NOW,
+    )
+
+    r = repo.assign_to_teaching_class(
+        session=session, vmid=131, teaching_class_id=item.id, commit=commit
+    )
+
+    assert r is not None
+    assert r.teaching_class_id == item.id
+    session.refresh(item)
+    assert item.resources_reclaimed_at is None
+    assert item.status == TeachingClassStatus.archived
+
+
+def test_assign_to_teaching_class_keeps_in_progress_class_unchanged(
+    session: Session,
+) -> None:
+    """進行中的班級沒有回收旗標時，掛機器只改資源欄位、不動班級。"""
+    _res(session, 132)
+    item = _teaching_class(session, status=TeachingClassStatus.active)
+
+    r = repo.assign_to_teaching_class(
+        session=session, vmid=132, teaching_class_id=item.id
+    )
+
+    assert r is not None
+    assert r.teaching_class_id == item.id
+    assert r.allocation_scope == "teaching_class"
+    assert r.control_policy == "class_member"
+    session.refresh(item)
+    assert item.resources_reclaimed_at is None
+    assert item.status == TeachingClassStatus.active
+
+
+@pytest.mark.parametrize("commit", [True, False])
+def test_assign_to_teaching_class_uses_current_class_end_date(
+    session: Session, commit: bool
+) -> None:
+    """機器用送出工作時寫死的舊到期日建好，掛班級時要改成班級現行的結束日。
+
+    班級在 clone 期間被延長後，worker 已經讀完參數、正在建的那幾台
+    還帶舊日期；掛班級鎖住班級列重讀現值，兩邊一前一後，延長先
+    commit 時這裡就讀得到新日期。
+    """
+    _res(session, 133, expiry_date=date(2026, 6, 30))
+    item = _teaching_class(session, end_date=date(2026, 8, 31))
+
+    r = repo.assign_to_teaching_class(
+        session=session, vmid=133, teaching_class_id=item.id, commit=commit
+    )
+
+    assert r is not None
+    assert r.expiry_date == date(2026, 8, 31)
+    if not commit:
+        session.commit()
+    session.expire_all()
+    assert repo.get_resource_by_vmid(session=session, vmid=133).expiry_date == date(
+        2026, 8, 31
+    )
+
+
 def test_update_ip_address_creates_then_updates(session: Session) -> None:
     repo.update_ip_address(session=session, vmid=999, ip_address="10.0.0.1")
     assert repo.get_cached_ip_address(session=session, vmid=999) is None
@@ -159,6 +262,51 @@ def test_sync_ip_cache_many_persists_changes(session: Session) -> None:
         for r in session.exec(select(ResourceNetwork)).all()
         if r.resource_vmid in (150, 151)
     )
+
+
+def test_sync_ip_cache_persists_via_independent_transaction(session: Session) -> None:
+    """單筆 sync_ip_cache 用獨立短交易寫回：呼叫端 session 回滾也不影響。
+
+    回歸：以前只 flush 呼叫端 session，GET 請求不會 commit，快取永遠
+    存不進去，UPDATE 的列鎖還持有到請求結束。
+    """
+    _res(session, 160)
+    assert (
+        repo.sync_ip_cache(session=session, vmid=160, live_ip="10.2.0.1")
+        == "10.2.0.1"
+    )
+    session.rollback()
+    session.expire_all()
+    assert repo.get_cached_ip_address(session=session, vmid=160) == "10.2.0.1"
+
+
+def test_sync_ip_cache_many_skips_only_conflicting_vmids(session: Session) -> None:
+    """整批寫入時一台撞 unique 只略過那台，其他照常寫進快取。
+
+    回歸：_persist_ip_cache 以前整批一次 commit，一筆衝突讓整批回滾。
+    """
+    _res(session, 170)
+    _res(session, 171)
+    session.add(ResourceNetwork(resource_vmid=170, ip_address="10.3.0.1"))
+    session.add(ResourceNetwork(resource_vmid=171, ip_address="10.3.0.2"))
+    session.commit()
+
+    result = repo.sync_ip_cache_many(
+        session=session,
+        live_ips={
+            # 170 想寫成 171 已快取的位址，撞 unique
+            170: "10.3.0.2",
+            171: "10.3.0.3",
+        },
+    )
+
+    assert result == {170: "10.3.0.2", 171: "10.3.0.3"}
+    session.expire_all()
+    rows = {
+        r.resource_vmid: r.ip_address
+        for r in session.exec(select(ResourceNetwork)).all()
+    }
+    assert rows == {170: "10.3.0.1", 171: "10.3.0.3"}
 
 
 @pytest.mark.parametrize("commit", [True, False])

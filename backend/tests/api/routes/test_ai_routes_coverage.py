@@ -23,6 +23,8 @@ from app.api.routes import ai_assistant as assistant_route
 from app.api.routes import ai_proxy as proxy_route
 from app.api.routes import ai_pve_log as pve_log_route
 from app.api.routes import ai_template_recommendation as template_route
+from app.core.request_context import RequestContext, set_request_context
+from app.infrastructure.ai.vllm_client import VLLMProfileError
 
 _USER = SimpleNamespace(id=uuid.uuid4(), email="user@example.com")
 _AI_USER = SimpleNamespace(
@@ -52,45 +54,27 @@ def _chat_request() -> ChatRequest:
     return ChatRequest(messages=[ChatMessage(role="user", content="我要架一個網站")])
 
 
-async def test_template_chat_without_model_binding_is_503(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        template_route, "settings", _SettingsWithModel(template_route.settings, "")
-    )
+def test_template_chat_endpoint_is_removed() -> None:
+    # /chat 已移除（前端只走 /ai/assistant/chat）；上游錯誤的 502 轉換
+    # 改由 _raise_if_upstream_error 直接驗證（/recommend 仍在用它）
+    assert not hasattr(template_route, "chat")
+    paths = {getattr(r, "path", "") for r in template_route.router.routes}
+    assert "/ai/template-recommendation/chat" not in paths
+    assert "/ai/template-recommendation/recommend" in paths
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        httpx.ConnectError("vLLM unreachable"),
+        VLLMProfileError("finish_reason=length"),
+    ],
+)
+def test_template_upstream_errors_become_502(exc: Exception) -> None:
     with pytest.raises(HTTPException) as exc_info:
-        await template_route.chat(
-            request=_chat_request(), current_user=_USER, session=object()
-        )
-    assert exc_info.value.status_code == 503
-
-
-async def test_template_chat_upstream_http_error_is_502(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def completion(*_args: Any, **_kwargs: Any) -> Any:
-        raise httpx.ConnectError("vLLM unreachable")
-
-    record = AsyncMock()
-    monkeypatch.setattr(
-        template_route,
-        "settings",
-        _SettingsWithModel(template_route.settings, "test-model"),
-    )
-    monkeypatch.setattr(
-        options_service, "resolve_chat_gpu_options", lambda *_a, **_k: []
-    )
-    monkeypatch.setattr(template_route.client, "create_chat_completion", completion)
-    monkeypatch.setattr(template_route, "_record_template_call", record)
-
-    with pytest.raises(HTTPException) as exc_info:
-        await template_route.chat(
-            request=_chat_request(), current_user=_USER, session=object()
-        )
-
+        template_route._raise_if_upstream_error(exc)
     assert exc_info.value.status_code == 502
-    assert isinstance(exc_info.value.__cause__, httpx.ConnectError)
-    assert record.await_args.kwargs["status"] == "error"
+    assert exc_info.value.__cause__ is exc
 
 
 def _patch_recommend(
@@ -109,6 +93,7 @@ def _patch_recommend(
         *,
         resource_options: dict[str, Any],
         fallback: bool,
+        **_kwargs: Any,
     ) -> dict[str, Any]:
         captured["device_nodes"] = list(device_nodes)
         captured["fallback"] = fallback
@@ -158,7 +143,9 @@ async def test_template_recommend_uses_live_device_nodes(
 
     assert result["summary"] == "建議 LXC"
     assert result["live_device_nodes"] == [node.model_dump()]
-    assert result["resource_options"] is patched.resources
+    # 回傳的 resource_options 會排除只給 normalize 用的 node_connections，
+    # 因此只比內容相等、不再要求是同一個物件
+    assert result["resource_options"] == patched.resources
     assert result["ai_metrics"] == {"total_tokens": 15}
     assert patched.captured["device_nodes"] == [node]
     assert patched.captured["resource_args"][3] is _USER
@@ -269,6 +256,28 @@ async def test_proxy_relay_returns_payload_error_before_relaying(
     )
 
     assert response.status_code == 415
+    relay.assert_not_awaited()
+
+
+async def test_proxy_relay_rejects_lone_surrogate_before_consuming_points(
+    monkeypatch: pytest.MonkeyPatch, no_quota_settings_db: None
+) -> None:
+    consume = AsyncMock()
+    relay = AsyncMock()
+    monkeypatch.setattr(proxy_route, "_consume_points", consume)
+    monkeypatch.setattr(proxy_route.relay_service, "relay_generation", relay)
+
+    response = await proxy_route._relay_generation(
+        endpoint="chat/completions",
+        request=_http_request(
+            b'{"model": "m", "messages": [{"role": "user", "content": "\\ud83d"}]}'
+        ),
+        user_and_credential=(_AI_USER, _credential()),
+    )
+
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["code"] == "invalid_json"
+    consume.assert_not_awaited()
     relay.assert_not_awaited()
 
 
@@ -579,6 +588,43 @@ def test_assistant_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:
         "when_to_use",
         "has_fields",
     }
+
+
+def test_assistant_surfaces_localize_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    """英文／日文介面的助手面板要用翻譯後的標題，不能永遠回中文。
+
+    標題在 locales/{en,ja}/ai_assistant_pages.json 已有翻譯（和頁面按鈕同一組鍵），
+    /surfaces 漏用翻譯時，面板會顯示「Currently viewing "申請虛擬機 / 容器"」。
+    """
+    surface = SimpleNamespace(
+        id="request-form",
+        path="/my-requests",
+        title="申請虛擬機 / 容器",
+        purpose="",
+        when_to_use="",
+        elements=[],
+    )
+    monkeypatch.setattr(
+        assistant_route, "get_surfaces_for_user", lambda user, *, enrolled: [surface]
+    )
+    monkeypatch.setattr(
+        assistant_route, "teacher_takes_courses", lambda session, user: False
+    )
+
+    expected = {
+        "zh-TW": "申請虛擬機 / 容器",
+        "en": "Request VM / Container",
+        "ja": "VM / コンテナを申請",
+    }
+    for lang, title in expected.items():
+        set_request_context(RequestContext(language=lang))
+        try:
+            listed = assistant_route.list_surfaces(
+                session=object(), current_user=_USER
+            )
+        finally:
+            set_request_context(RequestContext())
+        assert listed[0].title == title
 
 
 def test_assistant_chat_is_rate_limited_and_surfaces_is_not() -> None:

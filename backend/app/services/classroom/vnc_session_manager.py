@@ -13,13 +13,17 @@ import itertools
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
 
+import httpx
+import websockets
+
 from app.core.config import settings
 from app.core.i18n import t
-from app.exceptions import AppError, ConflictError, NotFoundError
+from app.exceptions import AppError, ConflictError, NotFoundError, ProxmoxError
 from app.infrastructure.proxmox import open_vncwebsocket
 from app.infrastructure.vnc.handshake import (
     DownstreamSocket,
@@ -31,6 +35,7 @@ from app.infrastructure.vnc.handshake import (
 from app.infrastructure.vnc.messages import (
     CLIENT_INPUT_TYPES,
     ClientMessageSplitter,
+    RfbStreamError,
     ServerMessageSplitter,
 )
 from app.services.proxmox import proxmox_service
@@ -44,6 +49,17 @@ _KEYFRAME_MAX_AGE_SECONDS = 5.0
 # monitor session 最後一位訂閱者離開後，等這麼久沒人回來就收掉 session；
 # 控制者的連線全斷了也在這時候把控制權還給學生。留一段寬限給重新整理／斷線重連。
 _IDLE_GRACE_SECONDS = 30.0
+# keyframe 補差的位元組上限：超過就放棄快取，寧可向上游要一張新的完整畫面。
+# 預設約兩張 1080p 原始畫面（1920x1080x4），避免全螢幕影片把補差存成數百 MB。
+_KEYFRAME_DELTA_MAX_BYTES = 16 << 20
+# 訂閱者佇列的位元組上限：筆數上限擋不住少數大訊息，超過視為太慢而斷開。
+_SUBSCRIBER_QUEUE_MAX_BYTES = 32 << 20
+# 每位使用者同一 session 最多幾條訂閱連線，避免一人佔滿全班名額。
+_MAX_SUBSCRIBERS_PER_USER = 3
+# _finalize 關閉上游與訂閱者連線的單條逾時（秒）。
+_CLOSE_TIMEOUT_SECONDS = 5.0
+# 同步呼叫端等主 event loop 停完一個班級的 session 的上限（秒）。
+_STOP_FOR_CLASS_SYNC_TIMEOUT_SECONDS = 30.0
 
 
 class UpstreamConnection(Protocol):
@@ -87,6 +103,7 @@ class _Subscriber:
     user_id: uuid.UUID
     websocket: SubscriberSocket
     queue: "asyncio.Queue[bytes]"
+    queued_bytes: int = 0
 
 
 class _SessionState:
@@ -123,6 +140,7 @@ class _SessionState:
         # keyframe 之後廣播過的增量更新：新訂閱者拿 keyframe 再依序補上這些，
         # 畫面才會跟其他人一致；只拿 keyframe 的話，這段期間變過的區域會一直停在舊畫面
         self.keyframe_deltas: list[bytes] = []
+        self.keyframe_deltas_bytes = 0
         # monitor session 的閒置檢查 task（訂閱者離開時重新排程）
         self.idle_task: asyncio.Task[None] | None = None
         # 背景關閉慢速訂閱者的 task，持有參考避免被 GC 中途回收
@@ -150,17 +168,20 @@ class _SessionState:
         self.keyframe_at = asyncio.get_running_loop().time()
         self.keyframe_pending = False
         self.keyframe_deltas = []
+        self.keyframe_deltas_bytes = 0
 
     def drop_keyframe(self) -> None:
         """快取不能再用（尺寸變了、補差太多）→ 下一位進場者會重新要一張。"""
         self.keyframe = None
         self.keyframe_deltas = []
+        self.keyframe_deltas_bytes = 0
 
     def record_delta(self, message: bytes) -> None:
         """記下 keyframe 之後的增量更新；多到新訂閱者佇列放不下就整份作廢。
 
         keyframe 加上補差只佔佇列一半，另一半留給握手期間持續廣播進來的訊息，
-        否則新訂閱者一進場就會因為佇列滿被踢掉。
+        否則新訂閱者一進場就會因為佇列滿被踢掉。筆數之外再看總位元組數，
+        少數幾張接近原始大小的全畫面更新也會超過上限。
         """
         if self.keyframe is None:
             return
@@ -168,7 +189,11 @@ class _SessionState:
         if len(self.keyframe_deltas) >= limit:
             self.drop_keyframe()
             return
+        if self.keyframe_deltas_bytes + len(message) > _KEYFRAME_DELTA_MAX_BYTES:
+            self.drop_keyframe()
+            return
         self.keyframe_deltas.append(message)
+        self.keyframe_deltas_bytes += len(message)
 
     def snapshot(self) -> ClassroomSession:
         return ClassroomSession(
@@ -200,6 +225,10 @@ class VncSessionManager:
         self._vmid_index: dict[int, str] = {}
         self._end_callbacks: list[SessionEndCallback] = []
         self._controller_released_callbacks: list[ControllerReleasedCallback] = []
+        # session 的 pump 與訂閱者連線都綁在建立它們的 event loop 上；
+        # start_session 時記下來，同步呼叫端才能把停止工作丟回同一個 loop，
+        # 不要在另一個 loop 裡關閉綁在主 loop 上的連線。
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     # ------------------------------------------------------------------
     # Session 生命週期
@@ -215,12 +244,32 @@ class VncSessionManager:
     ) -> ClassroomSession:
         if vmid in self._vmid_index:
             raise ConflictError(t("vnc_session.session_already_active", vmid=vmid))
+        self._loop = asyncio.get_running_loop()
         session_id = uuid.uuid4().hex
         # 先佔位，避免並發 start 對同一 vmid 建出兩條上游連線
         self._vmid_index[vmid] = session_id
         try:
             upstream, init = await self._connect_upstream(vmid)
-        except Exception:
+        except AppError:
+            self._vmid_index.pop(vmid, None)
+            raise
+        except (
+            OSError,
+            TimeoutError,
+            httpx.HTTPError,
+            websockets.WebSocketException,
+            RfbStreamError,
+        ) as exc:
+            self._vmid_index.pop(vmid, None)
+            logger.error(
+                "Classroom session upstream connect failed for VM %s: %s", vmid, exc
+            )
+            raise ProxmoxError(
+                t("vnc_session.upstream_connect_failed", vmid=vmid)
+            ) from exc
+        except BaseException:
+            # 未預期的例外（包含取消）也要清掉佔位，否則這個 vmid 會
+            # 永遠回 409 卻沒有任何 session 可以停；例外本身照原樣往外拋。
             self._vmid_index.pop(vmid, None)
             raise
         state = _SessionState(
@@ -246,6 +295,65 @@ class VncSessionManager:
         if state is None:
             return
         await self._finalize(state, reason=reason)
+
+    async def stop_sessions_for_class(
+        self, class_id: uuid.UUID, *, reason: str = "class_archived"
+    ) -> list[ClassroomSession]:
+        """停掉這個班級目前所有的直播與監看 session，回傳停掉的快照。
+
+        broadcast 刻意不因暫時沒有訂閱者而自動收掉，所以班級封存是唯一
+        還能收尾的路徑：不做這個，直播會一直佔住示範機，直到機器關機或
+        後端重啟。先把要停的 id 全部拍下來再逐一停止，_finalize 會改
+        _sessions，邊走邊改會漏掉。
+        """
+        targets = [
+            state.snapshot()
+            for state in list(self._sessions.values())
+            if state.class_id == class_id
+        ]
+        for snapshot in targets:
+            await self.stop_session(snapshot.id, reason=reason)
+        return targets
+
+    def stop_sessions_for_class_sync(
+        self,
+        class_id: uuid.UUID,
+        *,
+        reason: str = "class_archived",
+        timeout: float = _STOP_FOR_CLASS_SYNC_TIMEOUT_SECONDS,
+    ) -> list[ClassroomSession]:
+        """``stop_sessions_for_class`` 的同步版，給跑在 threadpool 的封存路徑用。
+
+        session 綁在主 event loop 上，必須把停止工作丟回那個 loop 執行；
+        在這裡用 asyncio.run 開新 loop 關閉它們會碰到別的 loop 的任務與
+        連線。沒有綁定的 loop 時（單元測試、沒有 lifespan 的腳本）才就地
+        開一個 loop：此時 manager 裡的 session 本來就沒有綁在任何 loop 上。
+        在 event loop 執行緒上呼叫屬於寫錯了，應該 await 非同步版。
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError(
+                "stop_sessions_for_class_sync called on the event loop thread; "
+                "await stop_sessions_for_class instead"
+            )
+        loop = self._loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            return asyncio.run(self.stop_sessions_for_class(class_id, reason=reason))
+        future = asyncio.run_coroutine_threadsafe(
+            self.stop_sessions_for_class(class_id, reason=reason), loop
+        )
+        try:
+            return future.result(timeout=timeout)
+        except (TimeoutError, FutureTimeout):
+            # 逾時後工作可能還在主 loop 上跑：取消它，避免封存已回應、
+            # session 卻在背景默默收尾（或反過來，永遠收不完）
+            future.cancel()
+            raise TimeoutError(
+                f"stopping classroom sessions for class {class_id} timed out"
+            ) from None
 
     def get_session(self, session_id: str) -> ClassroomSession | None:
         state = self._sessions.get(session_id)
@@ -311,6 +419,15 @@ class VncSessionManager:
             raise NotFoundError(t("vnc_session.session_not_found"))
         if len(state.subscribers) >= settings.CLASSROOM_MAX_SUBSCRIBERS:
             raise AppError(t("vnc_session.subscriber_limit_reached"), 429)
+        if (
+            sum(
+                1
+                for subscriber in state.subscribers.values()
+                if subscriber.user_id == user_id
+            )
+            >= _MAX_SUBSCRIBERS_PER_USER
+        ):
+            raise AppError(t("vnc_session.user_subscriber_limit_reached"), 429)
 
         queue: asyncio.Queue[bytes] = asyncio.Queue(
             maxsize=settings.CLASSROOM_SUBSCRIBER_QUEUE_SIZE
@@ -322,6 +439,10 @@ class VncSessionManager:
             for delta in state.keyframe_deltas:
                 queue.put_nowait(delta)
         subscriber = _Subscriber(user_id=user_id, websocket=websocket, queue=queue)
+        if state.keyframe is not None:
+            subscriber.queued_bytes = len(state.keyframe) + sum(
+                len(delta) for delta in state.keyframe_deltas
+            )
         # 先佔名額再握手：握手不設限又不佔名額的話，卡在握手的 client
         # 可以無限堆積，名額檢查等於沒有做
         key = state.add_subscriber(subscriber)
@@ -409,6 +530,7 @@ class VncSessionManager:
     async def _subscriber_consumer(subscriber: _Subscriber) -> None:
         while True:
             data = await subscriber.queue.get()
+            subscriber.queued_bytes = max(0, subscriber.queued_bytes - len(data))
             await subscriber.websocket.send_bytes(data)
 
     @staticmethod
@@ -433,6 +555,7 @@ class VncSessionManager:
     # ------------------------------------------------------------------
 
     async def _pump(self, state: _SessionState) -> None:
+        end_reason = "upstream_closed"
         try:
             size = state.splitter.size
             state.keyframe_pending = True
@@ -467,30 +590,47 @@ class VncSessionManager:
                         )
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except (OSError, websockets.WebSocketException) as exc:
             if not state.closed:
                 logger.info(
                     "Classroom session %s upstream closed: %s", state.id, exc
                 )
+        except Exception:
+            end_reason = "internal_error"
+            if not state.closed:
+                logger.exception("Classroom session %s failed", state.id)
         finally:
             if not state.closed:
-                await self._finalize(state, reason="upstream_closed")
+                await self._finalize(state, reason=end_reason)
 
     def _broadcast(self, state: _SessionState, message: bytes) -> None:
         for key, subscriber in list(state.subscribers.items()):
+            if (
+                subscriber.queued_bytes + len(message)
+                > _SUBSCRIBER_QUEUE_MAX_BYTES
+            ):
+                # 佇列位元組數已滿代表訂閱者消化不了 → 直接斷開，不丟個別訊息
+                self._drop_slow_subscriber(state, key, subscriber)
+                continue
             try:
                 subscriber.queue.put_nowait(message)
             except asyncio.QueueFull:
-                # 佇列滿代表訂閱者消化不了 → 直接斷開，不丟個別訊息
-                state.subscribers.pop(key, None)
-                task = asyncio.get_running_loop().create_task(
-                    self._close_subscriber_ws(
-                        subscriber.websocket, code=1013, reason="subscriber too slow"
-                    )
-                )
-                # 只有 loop 持有參考的 task 可能被 GC 掉，要自己留著
-                state.close_tasks.add(task)
-                task.add_done_callback(state.close_tasks.discard)
+                self._drop_slow_subscriber(state, key, subscriber)
+            else:
+                subscriber.queued_bytes += len(message)
+
+    def _drop_slow_subscriber(
+        self, state: _SessionState, key: int, subscriber: _Subscriber
+    ) -> None:
+        state.subscribers.pop(key, None)
+        task = asyncio.get_running_loop().create_task(
+            self._close_subscriber_ws(
+                subscriber.websocket, code=1013, reason="subscriber too slow"
+            )
+        )
+        # 只有 loop 持有參考的 task 可能被 GC 掉，要自己留著
+        state.close_tasks.add(task)
+        task.add_done_callback(state.close_tasks.discard)
 
     @staticmethod
     async def _close_subscriber_ws(
@@ -498,6 +638,18 @@ class VncSessionManager:
     ) -> None:
         with contextlib.suppress(Exception):
             await websocket.close(code=code, reason=reason)
+
+    @staticmethod
+    async def _close_subscriber_ws_bounded(
+        websocket: SubscriberSocket, *, code: int, reason: str
+    ) -> None:
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                VncSessionManager._close_subscriber_ws(
+                    websocket, code=code, reason=reason
+                ),
+                timeout=_CLOSE_TIMEOUT_SECONDS,
+            )
 
     # ------------------------------------------------------------------
     # 收尾
@@ -519,11 +671,22 @@ class VncSessionManager:
             idle_task.cancel()
 
         with contextlib.suppress(Exception):
-            await state.upstream.close()
+            await asyncio.wait_for(
+                state.upstream.close(), timeout=_CLOSE_TIMEOUT_SECONDS
+            )
 
-        for subscriber in list(state.subscribers.values()):
-            await self._close_subscriber_ws(
-                subscriber.websocket, code=1000, reason=f"session {reason}"
+        subscribers = list(state.subscribers.values())
+        if subscribers:
+            await asyncio.gather(
+                *(
+                    self._close_subscriber_ws_bounded(
+                        subscriber.websocket,
+                        code=1000,
+                        reason=f"session {reason}",
+                    )
+                    for subscriber in subscribers
+                ),
+                return_exceptions=True,
             )
         state.subscribers.clear()
 

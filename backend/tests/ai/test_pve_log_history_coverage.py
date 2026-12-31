@@ -1,6 +1,7 @@
 """Coverage tests for app.ai.pve_log.history validation and compaction."""
 
 import json
+import re
 
 import pytest
 
@@ -52,34 +53,114 @@ def test_non_json_tool_content_is_kept_verbatim() -> None:
 
 
 @pytest.mark.parametrize(
-    "history",
+    ("history", "expected_message"),
     [
-        [_USER, _assistant(_call(arguments=5)), _tool("{}")],
-        [_USER, _assistant(_call(arguments="not json")), _tool("{}")],
-        [_USER, _assistant(_call(arguments="[1]")), _tool("{}")],
-        [_USER, {"role": "assistant", "content": None, "tool_calls": "x"}],
-        [_USER, {"role": "assistant", "content": None, "tool_calls": ["x"]}],
-        [_USER, _assistant({"function": {"name": "get_nodes"}})],
-        [_USER, _assistant(_call("dup"), _call("dup"))],
-        [_USER, _assistant({**_call(), "type": "other"})],
-        [_USER, _assistant({"id": "c1", "type": "function"})],
-        [_USER, _assistant(_call(name="rm_rf"))],
-        [_USER] * 41,
-        [_USER, "not-a-dict"],
-        [_USER, {"role": "hacker", "content": "x"}],
-        [_USER, {"role": "assistant", "content": 5}],
-        [{"role": "user", "content": None}],
-        [_USER, _assistant(_call()), _USER],
-        [_USER, _assistant(_call()), _assistant(_call("c2"))],
-        [_USER, _assistant(_call()), {"role": "tool", "content": "{}"}],
-        [_USER, _assistant(_call()), _tool('{"deferred": true}')],
-        [_USER, _assistant(_call()), _tool('{"confirmation_token": "t"}')],
-        [_USER, _assistant(_call())],
-        [_assistant(_call()), _tool("{}")],
+        (
+            [_USER, _assistant(_call(arguments=5)), _tool("{}")],
+            "tool_call_id=c1 的 arguments 必須是 JSON object",
+        ),
+        (
+            [_USER, _assistant(_call(arguments="not json")), _tool("{}")],
+            "tool_call_id=c1 的 arguments 不是有效 JSON",
+        ),
+        (
+            [_USER, _assistant(_call(arguments="[1]")), _tool("{}")],
+            "tool_call_id=c1 的 arguments 必須是 JSON object",
+        ),
+        (
+            [_USER, {"role": "assistant", "content": None, "tool_calls": "x"}],
+            "assistant.tool_calls 必須是陣列",
+        ),
+        (
+            [_USER, {"role": "assistant", "content": None, "tool_calls": ["x"]}],
+            "assistant.tool_calls 內的項目必須是 object",
+        ),
+        (
+            [
+                _USER,
+                _assistant({"function": {"name": "get_nodes"}}),
+                _tool("{}"),
+            ],
+            "assistant.tool_calls 缺少 tool_call_id",
+        ),
+        (
+            [
+                _USER,
+                _assistant(_call("dup"), _call("dup")),
+                _tool("{}", "dup"),
+            ],
+            "tool_call_id=dup 重複",
+        ),
+        (
+            [_USER, _assistant({**_call(), "type": "other"}), _tool("{}")],
+            "tool_call_id=c1 的 type 必須是 function",
+        ),
+        (
+            [_USER, _assistant({"id": "c1", "type": "function"}), _tool("{}")],
+            "tool_call_id=c1 缺少 function object",
+        ),
+        (
+            [_USER, _assistant(_call(name="rm_rf")), _tool("{}")],
+            "tool_call_id=c1 的工具名稱不被允許",
+        ),
+        (
+            [_USER] * 121,
+            "history 最多只能包含 120 筆訊息",
+        ),
+        (
+            [_USER, "not-a-dict"],
+            "第 2 筆訊息必須是 object",
+        ),
+        (
+            [_USER, {"role": "hacker", "content": "x"}],
+            "第 2 筆訊息 role 不被允許",
+        ),
+        (
+            [_USER, {"role": "assistant", "content": 5}, _USER],
+            "第 2 筆 assistant content 必須是字串或 null",
+        ),
+        (
+            [{"role": "user", "content": None}],
+            "第 1 筆 user content 必須是字串",
+        ),
+        (
+            [_USER, _assistant(_call()), _USER, _tool("{}")],
+            "assistant tool-call 尚未完成，不能插入新的 user turn",
+        ),
+        (
+            [
+                _USER,
+                _assistant(_call()),
+                _assistant(_call("c2")),
+                _tool("{}", "c1"),
+                _tool("{}", "c2"),
+            ],
+            "上一個 assistant tool-call 尚未完成",
+        ),
+        (
+            [_USER, _assistant(_call()), {"role": "tool", "content": "{}"}],
+            "第 3 筆 tool 缺少 tool_call_id",
+        ),
+        (
+            [_USER, _assistant(_call()), _tool('{"deferred": true}')],
+            "只有 ssh_exec 可以有 deferred result",
+        ),
+        (
+            [_USER, _assistant(_call()), _tool('{"confirmation_token": "t"}')],
+            "confirmation_token 只能附在 ssh_exec tool result",
+        ),
+        (
+            [_USER, _assistant(_call())],
+            "tool-call 尚未收到完整 result",
+        ),
+        (
+            [_assistant(_call()), _tool("{}")],
+            "history 必須至少包含一個 user turn",
+        ),
     ],
 )
-def test_invalid_histories_are_rejected(history) -> None:
-    with pytest.raises(PveHistoryValidationError):
+def test_invalid_histories_are_rejected(history, expected_message) -> None:
+    with pytest.raises(PveHistoryValidationError, match=re.escape(expected_message)):
         _merge(history, allow_deferred=True)
 
 

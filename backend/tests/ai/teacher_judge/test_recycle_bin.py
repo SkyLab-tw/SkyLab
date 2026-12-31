@@ -19,14 +19,19 @@ from app.ai.teacher_judge import (
     file_service,
     script_artifact_service,
     script_run_service,
+    session_chat_service,
     session_service,
 )
+from app.ai.teacher_judge.run_record_service import initialize_targets
+from app.ai.teacher_judge.schemas import TeacherJudgeSessionMessageCreateRequest
 from app.api.routes import teacher_judge_scripts as script_routes
 from app.api.routes import teacher_judge_sessions as session_routes
 from app.exceptions import ConflictError
 from app.models import AuditLog, TeachingClass
 from app.models.teacher_judge_attachment import TeacherJudgeSessionAttachment
 from app.models.teacher_judge_file import TeacherJudgeFile
+from app.models.teacher_judge_run_batch import TeacherJudgeRunBatch
+from app.models.teacher_judge_run_target import TeacherJudgeRunTarget
 from app.models.teacher_judge_script_artifact import (
     TeacherJudgeScriptArtifact,
     TeacherJudgeScriptStatus,
@@ -34,6 +39,7 @@ from app.models.teacher_judge_script_artifact import (
 from app.models.teacher_judge_script_run import TeacherJudgeScriptRun
 from app.models.teacher_judge_session import (
     TeacherJudgeMessageRole,
+    TeacherJudgeMessageType,
     TeacherJudgeSession,
     TeacherJudgeSessionMessage,
 )
@@ -341,15 +347,58 @@ def test_children_of_a_live_session_stay_visible(db) -> None:
 
 
 def test_late_write_to_a_session_trashed_mid_request_is_rejected(db) -> None:
-    """請求先拿到對話、等模型時對話被移到回收桶：refresh 後寫入要當作找不到。"""
-    data = _populated_session(db)
-    item = session_service.get_session(db, data.class_id, data.session_id)
-    session_service.trash_session(db, item, actor_id=TEACHER_ID)
-    db.refresh(item)
+    """請求先拿到對話、等模型時對話被移到回收桶：保存回覆要被拒，不寫入助理回覆。
 
+    對話不選評分來源檔，避免來源檢查先擋下；移到回收桶用另一個 Session
+    模擬另一個請求，受理時的那個 Session 還沒 refresh，必須靠保存時
+    重新讀取才看得到回收桶標記。
+    """
+    teaching_class = _teaching_class(db)
+    item = make_script_workspace(db, teaching_class.id)
+    admission = session_chat_service.admit_chat_message(
+        db,
+        teaching_class_id=teaching_class.id,
+        session_id=item.id,
+        payload=TeacherJudgeSessionMessageCreateRequest(content="先討論檢查需求"),
+        user_id=TEACHER_ID,
+        on_staged=lambda _admission: None,
+    )
+    with Session(db.get_bind()) as other:
+        trashed = session_service.get_session(other, teaching_class.id, item.id)
+        session_service.trash_session(other, trashed, actor_id=TEACHER_ID)
+
+    assistant = TeacherJudgeSessionMessage(
+        session_id=item.id,
+        role=TeacherJudgeMessageRole.assistant,
+        content="晚到回覆",
+        message_type=TeacherJudgeMessageType.chat,
+        metadata_json={},
+    )
     with pytest.raises(HTTPException) as exc:
-        session_service.ensure_active(item)
+        session_chat_service.persist_chat_reply(
+            db,
+            admission,
+            assistant,
+            user_id=TEACHER_ID,
+            is_refine=False,
+            proposal=None,
+            metrics={
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "total_tokens": 2,
+                "elapsed_seconds": 0.1,
+                "tokens_per_second": 20.0,
+            },
+        )
     assert exc.value.status_code == 404
+
+    db.expire_all()
+    rows = db.exec(
+        select(TeacherJudgeSessionMessage).where(
+            TeacherJudgeSessionMessage.session_id == item.id
+        )
+    ).all()
+    assert [row.role for row in rows] == [TeacherJudgeMessageRole.user]
 
 
 # ── 還原 ─────────────────────────────────────────────────────────────────────
@@ -480,6 +529,28 @@ def test_recycle_bin_entries_describe_sessions_and_scripts(db) -> None:
 
 def test_purge_session_removes_everything_including_trashed_scripts(db) -> None:
     data = _populated_session(db)
+    # 執行過整班檢查的對話：執行紀錄掛在全班執行批次上，批次底下有逐台結果
+    run = db.get(TeacherJudgeScriptRun, data.run_id)
+    batch = TeacherJudgeRunBatch(
+        teaching_class_id=data.class_id,
+        session_id=data.session_id,
+        status="completed",
+    )
+    db.add(batch)
+    db.flush()
+    run.run_batch_id = batch.id
+    run.target_snapshot_json = {
+        "targets": [
+            {"student_id": "S001", "vmid": 101, "node_key": "web"},
+            {"student_id": "S002", "vmid": 102, "node_key": "web"},
+        ]
+    }
+    db.add(run)
+    initialize_targets(db, run)
+    db.commit()
+    assert db.exec(select(TeacherJudgeRunBatch)).all()
+    assert len(db.exec(select(TeacherJudgeRunTarget)).all()) == 2
+
     trashed_script = _artifact(db, data.item, name="已刪除的舊版")
     script_artifact_service.delete_artifact(
         session=db,
@@ -489,6 +560,8 @@ def test_purge_session_removes_everything_including_trashed_scripts(db) -> None:
     )
     session_service.trash_session(db, data.item, actor_id=TEACHER_ID)
 
+    # 永久刪除前開外鍵檢查，模擬 PostgreSQL：批次沒刪乾淨就刪對話會被外鍵擋下
+    db.connection().exec_driver_sql("PRAGMA foreign_keys=ON")
     JudgeSessionHandler().purge(db, str(data.session_id), actor_id=TEACHER_ID)
     db.expire_all()
 
@@ -497,6 +570,8 @@ def test_purge_session_removes_everything_including_trashed_scripts(db) -> None:
     assert not db.exec(with_trashed(select(TeacherJudgeScriptRun))).all()
     assert not db.exec(select(TeacherJudgeSessionMessage)).all()
     assert not db.exec(select(TeacherJudgeSessionAttachment)).all()
+    assert not db.exec(select(TeacherJudgeRunBatch)).all()
+    assert not db.exec(select(TeacherJudgeRunTarget)).all()
     assert db.get(TeacherJudgeFile, data.rubric_id) is None
 
 

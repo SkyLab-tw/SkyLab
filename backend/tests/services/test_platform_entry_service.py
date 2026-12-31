@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from app.exceptions import BadRequestError, ProxmoxError
+from app.core.i18n import t
+from app.exceptions import BadRequestError, ProxmoxError, UpstreamServiceError
 from app.models.platform_entry_config import PlatformEntryConfig
 from app.repositories import platform_entry as repo
 from app.repositories import reverse_proxy as rp_repo
@@ -29,7 +31,38 @@ _CERT = nginx.CertificatePaths(
 )
 
 
-def _inspect_output(*sans: str, end: str = "Jan  5 12:00:00 2027 GMT") -> str:
+_MONTH_ABBREVIATIONS = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+
+
+def _future_cert_end() -> str:
+    """預設憑證到期日：現在起一年後，避免寫死日期讓測試隨時間失效。
+
+    格式跟 ``openssl x509 -enddate`` 一致（``parse_certificate_inspection``
+    用 ``%b %d %H:%M:%S %Y %Z`` 解析），月份用固定英文縮寫，不依賴 locale。
+    """
+    expiry = datetime.now(timezone.utc) + timedelta(days=365)
+    return (
+        f"{_MONTH_ABBREVIATIONS[expiry.month - 1]} {expiry.day:2d} "
+        f"{expiry:%H:%M:%S} {expiry.year} GMT"
+    )
+
+
+def _inspect_output(*sans: str, end: str | None = None) -> str:
+    if end is None:
+        end = _future_cert_end()
     lines = [
         "cert_readable=1",
         "key_readable=1",
@@ -101,7 +134,7 @@ class _Harness:
 
         def fake_exec(_client: Any, command: str, **_kwargs: Any) -> tuple[int, str, str]:
             self.commands.append(command)
-            if command.startswith("cat "):
+            if nginx.NGINX_HTTP_CONF_PATH in command:
                 return 0, self.http_conf, ""
             if "Subject Alternative Name" in command:
                 return 0, self.inspect_output, ""
@@ -228,6 +261,7 @@ def test_save_probes_upstream_then_persists_and_syncs(harness: _Harness) -> None
     assert result.enabled is True
     assert result.domain == "skylab.example.com"
     assert result.gateway_host == "192.168.100.2"
+    assert result.dns_cleanup_warning is None
 
 
 def test_save_refuses_when_gateway_cannot_reach_upstream(harness: _Harness) -> None:
@@ -237,6 +271,22 @@ def test_save_refuses_when_gateway_cannot_reach_upstream(harness: _Harness) -> N
         platform_entry_service.save_config(_Session(), _update())
 
     # 主系統自己的入口指錯位址會讓管理介面進不來，所以連不到就不存也不同步
+    assert harness.upserts == []
+    assert harness.syncs == 0
+
+
+def test_save_rejects_bad_upstream_before_touching_gateway(harness: _Harness) -> None:
+    """上游位址會寫進 nginx 設定與 Gateway 上的指令，含分號與空白的格式
+    必須在探測 Gateway 之前就被擋下，不能存檔或同步。"""
+    with pytest.raises(BadRequestError) as excinfo:
+        platform_entry_service.save_config(
+            _Session(), _update(upstream_host="10.0.0.1; reboot")
+        )
+
+    assert excinfo.value.message == t(
+        "gateway.platformEntryUpstreamInvalid", host="10.0.0.1; reboot"
+    )
+    assert harness.commands == []
     assert harness.upserts == []
     assert harness.syncs == 0
 
@@ -255,14 +305,92 @@ def test_save_restores_previous_config_when_sync_fails(harness: _Harness) -> Non
 
 
 def test_save_disabled_draft_touches_neither_gateway_nor_nginx(harness: _Harness) -> None:
+    # Gateway 上沒有平台區塊時只存欄位、不同步 nginx（探測只讀 http.conf）。
     result = platform_entry_service.save_config(
         _Session(), _update(enabled=False, upstream_host="")
     )
 
-    assert harness.commands == []
     assert harness.syncs == 0
     assert result.enabled is False
     assert result.domain == "skylab.example.com"
+
+
+def test_save_disabled_without_config_row_reapplies_when_gateway_has_block(
+    harness: _Harness,
+) -> None:
+    """沒有設定列（例如資料庫還原到啟用前的備份）但 Gateway 上還留著區塊時，
+    停用儲存也要同步把區塊拿掉。"""
+    harness.http_conf = nginx.build_http_config(
+        [], None, platform=nginx.PlatformEntry("skylab.example.com", "192.168.100.20", 8082, False)
+    )
+
+    result = platform_entry_service.save_config(
+        _Session(), _update(enabled=False, upstream_host="")
+    )
+
+    assert harness.syncs == 1
+    assert result.enabled is False
+
+
+def test_save_disabled_does_not_connect_when_gateway_not_configured(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gateway 尚未設定（沒有 host 或私鑰）時，探測不應連線、也不同步。"""
+    connections: list[object] = []
+
+    def _must_not_connect(_session: object) -> Any:
+        connections.append(_session)
+        raise AssertionError("gateway should not be contacted")
+
+    monkeypatch.setattr(
+        platform_entry_service, "_gateway_host", lambda _s: (False, "")
+    )
+    monkeypatch.setattr(gateway_service, "gateway_client_or_502", _must_not_connect)
+
+    result = platform_entry_service.save_config(
+        _Session(), _update(enabled=False, upstream_host="")
+    )
+
+    assert connections == []
+    assert harness.commands == []
+    assert harness.syncs == 0
+    assert result.enabled is False
+
+
+def test_save_disabled_returns_502_without_persisting_when_gateway_unreachable(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gateway 連不上時，停用儲存要回 502 且不能先把新設定存進 DB。"""
+
+    def _unreachable(_session: object) -> Any:
+        raise UpstreamServiceError("gateway unreachable")
+
+    monkeypatch.setattr(gateway_service, "gateway_client_or_502", _unreachable)
+
+    with pytest.raises(UpstreamServiceError):
+        platform_entry_service.save_config(
+            _Session(_config(enabled=False)), _update(enabled=False, upstream_host="")
+        )
+
+    assert harness.upserts == []
+    assert harness.syncs == 0
+
+
+def test_save_disabled_reapplies_when_gateway_still_has_platform_block(
+    harness: _Harness,
+) -> None:
+    """DB 已是停用、但 Gateway 上還留著平台區塊時，重新存檔要同步把區塊拿掉。"""
+    harness.http_conf = nginx.build_http_config(
+        [], None, platform=nginx.PlatformEntry("skylab.example.com", "192.168.100.20", 8082, False)
+    )
+    session = _Session(_config(enabled=False))
+
+    result = platform_entry_service.save_config(
+        session, _update(enabled=False, upstream_host="")
+    )
+
+    assert harness.syncs == 1
+    assert result.enabled is False
 
 
 def test_save_disabling_an_active_entry_resyncs_without_probe(harness: _Harness) -> None:
@@ -297,6 +425,14 @@ def test_save_https_requires_gateway_certificate(harness: _Harness) -> None:
         platform_entry_service.save_config(_Session(), _update(enable_https=True))
     assert harness.upserts == []
     assert harness.syncs == 0
+
+
+def test_inspect_output_default_expiry_is_far_in_the_future() -> None:
+    """預設憑證要長期有效：寫死日期會在那天之後讓 HTTPS 測試全部被過期檢查擋下。"""
+    inspection = nginx.parse_certificate_inspection(_inspect_output("*.example.com"))
+
+    assert inspection.expires_at is not None
+    assert inspection.expires_at > datetime.now(timezone.utc) + timedelta(days=300)
 
 
 def test_save_https_checks_certificate_then_probes_and_persists(harness: _Harness) -> None:
@@ -602,6 +738,7 @@ def test_save_changing_domain_removes_the_old_record(harness: _Harness, dns: _Dn
     assert dns.deleted == [(_OTHER_ZONE, "rec-old")]
     assert dns.tracked == [(_ZONE, "rec-new")]
     assert result.dns_managed is True
+    assert result.dns_cleanup_warning is None
 
 
 def test_save_disabling_removes_the_managed_record(harness: _Harness, dns: _Dns) -> None:
@@ -640,9 +777,50 @@ def test_save_old_record_cleanup_failure_does_not_undo_the_new_entry(
         _config(domain="old.example.com", dns_zone_id=_ZONE, dns_record_id="rec-old")
     )
 
-    platform_entry_service.save_config(session, _update())
+    result = platform_entry_service.save_config(session, _update())
 
+    # 新入口照常套用、追蹤改記新紀錄，但舊紀錄刪不掉時要把失敗帶回畫面，
+    # 否則管理員會以為舊網域已經刪乾淨
     assert dns.tracked == [(_ZONE, "rec-new")]
+    assert result.dns_cleanup_warning
+    assert "old.example.com" in result.dns_cleanup_warning
+    assert "rec-old" in result.dns_cleanup_warning
+
+
+def test_save_disabling_keeps_dns_tracking_when_old_record_delete_fails(
+    harness: _Harness, dns: _Dns, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken_delete(**_kwargs: Any) -> None:
+        raise RuntimeError("cloudflare down")
+
+    monkeypatch.setattr(cloudflare_service, "delete_reverse_proxy_dns_record", broken_delete)
+    session = _Session(_config(dns_zone_id=_ZONE, dns_record_id="rec-1"))
+
+    result = platform_entry_service.save_config(session, _update(enabled=False))
+
+    # 刪除失敗時不要把追蹤清掉，否則再存也不會重試；dns_managed 仍反映舊紀錄還在，
+    # 而且要把刪除失敗帶回畫面，不要只留在後端日誌
+    assert dns.tracked == []
+    assert session.config is not None
+    assert session.config.dns_record_id == "rec-1"
+    assert result.dns_managed is True
+    assert result.dns_cleanup_warning
+    assert "skylab.example.com" in result.dns_cleanup_warning
+    assert "rec-1" in result.dns_cleanup_warning
+
+    # 再存一次（這次刪除成功）就把舊紀錄刪掉並清掉追蹤
+    def working_delete(*, session: _Session, zone_id: str, record_id: str) -> None:
+        dns.deleted.append((zone_id, record_id))
+
+    monkeypatch.setattr(
+        cloudflare_service, "delete_reverse_proxy_dns_record", working_delete
+    )
+    result = platform_entry_service.save_config(session, _update(enabled=False))
+
+    assert dns.deleted == [(_ZONE, "rec-1")]
+    assert dns.tracked == [("", "")]
+    assert result.dns_managed is False
+    assert result.dns_cleanup_warning is None
 
 
 def test_status_reports_managed_dns_record(harness: _Harness, dns: _Dns) -> None:
@@ -719,8 +897,12 @@ class _FakeCloudflareClient:
         self.created: list[dict[str, Any]] = []
         self.updated: list[tuple[str, dict[str, Any]]] = []
         self.deleted: list[str] = []
+        self.fail_next_create: bool = False
 
     def create_dns_record(self, *, zone_id: str, record: dict[str, Any]) -> dict[str, Any]:
+        if self.fail_next_create:
+            self.fail_next_create = False
+            raise UpstreamServiceError("create failed")
         self.created.append(record)
         return _api_record("rec-created", record)
 
@@ -828,6 +1010,158 @@ def test_platform_dns_record_replaces_own_record_of_other_type(cf_client: Any) -
 
     assert client.deleted == ["rec-1"]
     assert client.created[0]["type"] == "A"
+
+
+def test_platform_dns_record_refuses_duplicate_same_type_records(cf_client: Any) -> None:
+    """同名同型別有多筆時只改一筆會留下指向舊位址的紀錄，要擋下請管理員處理。"""
+    client, existing = cf_client
+    existing.append(_record("rec-first", content="198.51.100.7"))
+    existing.append(_record("rec-second", content="198.51.100.8"))
+
+    with pytest.raises(BadRequestError):
+        cloudflare_service.upsert_platform_dns_record(
+            session=object(),  # type: ignore[arg-type]
+            zone_id=_ZONE,
+            domain="skylab.example.com",
+            proxied=False,
+            managed_record_id="rec-second",
+        )
+
+    assert client.created == []
+    assert client.updated == []
+    assert client.deleted == []
+
+
+def test_platform_dns_record_restores_old_record_when_create_fails(cf_client: Any) -> None:
+    """換型別先刪舊紀錄、新紀錄建失敗時要把舊紀錄原樣建回來。"""
+    client, existing = cf_client
+    existing.append(_record("rec-1", type_="CNAME", content="gw.example.com"))
+    client.fail_next_create = True
+
+    with pytest.raises(UpstreamServiceError):
+        cloudflare_service.upsert_platform_dns_record(
+            session=object(),  # type: ignore[arg-type]
+            zone_id=_ZONE,
+            domain="skylab.example.com",
+            proxied=False,
+            managed_record_id="rec-1",
+        )
+
+    assert client.deleted == ["rec-1"]
+    assert client.created[0]["type"] == "CNAME"
+    assert client.created[0]["content"] == "gw.example.com"
+    assert client.created[0]["name"] == "skylab.example.com"
+
+
+class _StatefulPlatformClient:
+    """記住紀錄狀態的假 client：建回的紀錄會拿到新的 id。"""
+
+    def __init__(self) -> None:
+        self.records: dict[str, dict[str, Any]] = {}
+        self.deleted: list[str] = []
+        self._counter = 0
+        self.fail_next_create = False
+
+    def seed(self, record_id: str, **record: Any) -> None:
+        self.records[record_id] = {"id": record_id, **record}
+
+    def public_records(self) -> list[CloudflareDNSRecordPublic]:
+        return [
+            CloudflareDNSRecordPublic(
+                id=item["id"],
+                zone_id=_ZONE,
+                type=item["type"],
+                name=item["name"],
+                content=item["content"],
+                ttl=item.get("ttl", 1),
+                proxied=item.get("proxied"),
+                comment=item.get("comment"),
+            )
+            for item in self.records.values()
+        ]
+
+    def create_dns_record(self, *, zone_id: str, record: dict[str, Any]) -> dict[str, Any]:
+        if self.fail_next_create:
+            self.fail_next_create = False
+            raise UpstreamServiceError("create failed")
+        self._counter += 1
+        created = {"id": f"{self._counter:032x}", **record}
+        self.records[created["id"]] = created
+        return dict(created)
+
+    def update_dns_record(
+        self, *, zone_id: str, record_id: str, record: dict[str, Any]
+    ) -> dict[str, Any]:
+        updated = {"id": record_id, **record}
+        self.records[record_id] = updated
+        return dict(updated)
+
+    def delete_dns_record(self, *, zone_id: str, record_id: str) -> None:
+        self.deleted.append(record_id)
+        self.records.pop(record_id, None)
+
+
+def test_platform_dns_record_tracks_restored_id_and_can_switch_type_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """建回的紀錄 id 換了，DB 追蹤要跟著改，下次用新 id 換型別不能被誤判成別人的紀錄。"""
+    client = _StatefulPlatformClient()
+    old_id = "1" * 32
+    client.seed(
+        old_id,
+        type="A",
+        name="skylab.example.com",
+        content="203.0.113.5",
+        ttl=1,
+        proxied=False,
+    )
+    client.fail_next_create = True
+    config = SimpleNamespace(
+        default_dns_target_type="CNAME", default_dns_target_value="gw.example.com"
+    )
+    tracked: list[tuple[str, str]] = []
+
+    def fake_track(session: object, *, zone_id: str, record_id: str) -> None:
+        tracked.append((zone_id, record_id))
+
+    monkeypatch.setattr(
+        cloudflare_service, "_build_client_from_session", lambda _s: (client, config)
+    )
+    monkeypatch.setattr(
+        cloudflare_service,
+        "list_dns_records",
+        lambda **_k: SimpleNamespace(items=client.public_records()),
+    )
+    monkeypatch.setattr(repo, "set_platform_dns_record", fake_track)
+
+    with pytest.raises(UpstreamServiceError):
+        cloudflare_service.upsert_platform_dns_record(
+            session=object(),  # type: ignore[arg-type]
+            zone_id=_ZONE,
+            domain="skylab.example.com",
+            proxied=False,
+            managed_record_id=old_id,
+        )
+
+    assert client.deleted == [old_id]
+    assert len(client.records) == 1
+    (restored,) = client.records.values()
+    assert restored["type"] == "A"
+    assert restored["content"] == "203.0.113.5"
+    assert restored["id"] != old_id
+    assert tracked == [(_ZONE, restored["id"])]
+
+    record = cloudflare_service.upsert_platform_dns_record(
+        session=object(),  # type: ignore[arg-type]
+        zone_id=_ZONE,
+        domain="skylab.example.com",
+        proxied=False,
+        managed_record_id=tracked[-1][1],
+    )
+
+    assert record.type == "CNAME"
+    assert record.content == "gw.example.com"
+    assert client.deleted == [old_id, restored["id"]]
 
 
 def test_annotate_marks_platform_record_as_system_managed(

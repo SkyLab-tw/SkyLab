@@ -250,18 +250,17 @@ async def test_start_class_watch_reuses_own_monitor_session(
     monkeypatch.setattr(
         classroom_service, "require_can_watch_class", lambda *_args, **_kwargs: None
     )
-    first = await classroom_service.start_class_watch(
-        None, _teacher(TEACHER), 100, CLASS  # type: ignore[arg-type]
-    )
-    second = await classroom_service.start_class_watch(
-        None, _teacher(TEACHER), 100, CLASS  # type: ignore[arg-type]
-    )
-    assert second.id == first.id
-
-    with pytest.raises(ConflictError):
-        await classroom_service.start_class_watch(
-            None, _teacher(OTHER), 100, CLASS  # type: ignore[arg-type]
+    # 權限檢查會經 threadpool 執行並釋放交易，session 必須是真的
+    engine = create_engine("sqlite://")
+    with Session(engine) as db:
+        first = await classroom_service.start_class_watch(db, _teacher(TEACHER), 100, CLASS)
+        second = await classroom_service.start_class_watch(
+            db, _teacher(TEACHER), 100, CLASS
         )
+        assert second.id == first.id
+
+        with pytest.raises(ConflictError):
+            await classroom_service.start_class_watch(db, _teacher(OTHER), 100, CLASS)
     await manager.stop_session(first.id)
 
 
@@ -364,13 +363,14 @@ def test_student_reminders_follow_request_language(english: None) -> None:
         rows = list_student_reminders(
             session,
             user_id=student.id,
-            now=datetime(2026, 8, 25, 1, 0, tzinfo=UTC),
+            # 2026-08-24 20:00 UTC = 台北 08-25 04:00，尚未到 08:00 的截止時刻
+            now=datetime(2026, 8, 24, 20, 0, tzinfo=UTC),
         )
 
     [row] = rows
     assert row.title == "Resource #301 is expiring soon"
     assert row.description == (
-        "Expires today. If you still need it, request an extension soon."
+        "Expires today at 08:00. If you still need it, request an extension soon."
     )
     assert row.time_label == "Today"
     for text in (row.title, row.description, row.time_label):
@@ -383,9 +383,14 @@ def test_student_reminders_follow_request_language(english: None) -> None:
         ("course_reminder.today", {}),
         ("course_reminder.tomorrow", {}),
         ("course_reminder.resource_fallback_name", {"vmid": 1}),
-        ("course_reminder.resource_expires_today", {}),
+        ("course_reminder.resource_expired", {}),
+        ("course_reminder.resource_expires_today_at", {"cutoff": "08:00"}),
         ("course_reminder.resource_expires_in_days", {"days": 2}),
         ("course_reminder.resource_expiring_title", {"name": "x"}),
+        ("course_reminder.class_machine_expiring_title", {"class_name": "c"}),
+        ("course_reminder.class_machine_expires_today", {}),
+        ("course_reminder.class_machine_expires_in_days", {"days": 2}),
+        ("course_reminder.class_machine_expired", {}),
         ("course_reminder.request_approved_title", {}),
         ("course_reminder.request_rejected_title", {}),
         ("course_reminder.request_approved_description", {"hostname": "h"}),

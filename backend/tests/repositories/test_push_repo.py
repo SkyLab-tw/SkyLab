@@ -13,7 +13,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from app.models import User, UserRole
 from app.repositories import push as push_repo
 from app.repositories import user as user_repo
-from app.schemas.user import UserCreate
+from app.schemas.user import UserCreate, UserUpdate
 
 
 @pytest.fixture()
@@ -131,3 +131,48 @@ def test_delete_by_ids_and_subscribed_user_ids(db: Session) -> None:
 
     push_repo.delete_subscription(session=db, subscription=remaining[0])
     assert push_repo.list_subscribed_user_ids(session=db) == []
+
+
+def test_delete_subscriptions_for_user_only_removes_that_user(db: Session) -> None:
+    alice = _create_user(db)
+    bob = _create_user(db)
+    _subscribe(db, alice, "https://push.example/a1")
+    _subscribe(db, alice, "https://push.example/a2")
+    _subscribe(db, bob, "https://push.example/b1")
+
+    push_repo.delete_subscriptions_for_user(session=db, user_id=alice.id)
+    db.commit()
+
+    assert push_repo.list_subscriptions_for_user(session=db, user_id=alice.id) == []
+    assert len(push_repo.list_subscriptions_for_user(session=db, user_id=bob.id)) == 1
+
+
+def test_delete_subscriptions_for_user_rolls_back_with_caller(db: Session) -> None:
+    """刪除不自己 commit：呼叫端 rollback 時訂閱要跟著回來。"""
+    alice = _create_user(db)
+    _subscribe(db, alice, "https://push.example/a1")
+
+    push_repo.delete_subscriptions_for_user(session=db, user_id=alice.id)
+    db.rollback()
+
+    assert len(push_repo.list_subscriptions_for_user(session=db, user_id=alice.id)) == 1
+
+
+def test_user_repo_update_deletes_subscriptions_only_when_token_version_bumps(
+    db: Session,
+) -> None:
+    """repo 改密碼會把 token_version +1 並刪訂閱；只改姓名不刪。"""
+    user = _create_user(db)
+    _subscribe(db, user, "https://push.example/a1")
+
+    user_repo.update_user(
+        session=db, db_user=user, user_in=UserUpdate(full_name="New Name")
+    )
+    db.commit()
+    assert len(push_repo.list_subscriptions_for_user(session=db, user_id=user.id)) == 1
+
+    user_repo.update_user(
+        session=db, db_user=user, user_in=UserUpdate(password="N3wPassw0rd!")
+    )
+    db.commit()
+    assert push_repo.list_subscriptions_for_user(session=db, user_id=user.id) == []

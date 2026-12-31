@@ -230,10 +230,12 @@ class AssistantConfig(BaseModel):
     """內建助手（右下角的對話面板）。
 
     ``thinking`` 是這個功能每次呼叫模型要求的推理強度，覆寫模型設定檔的全模型
-    預設；只有開／關的模型把 low／medium／high 都當成「開」。
+    預設；只有開／關的模型把 low／medium／high 都當成「開」。預設用 low：
+    關不掉推理的模型（例如 gpt-oss）收到 ``none`` 會在送出前就失敗，
+    預設值不能要求關閉推理。
     """
 
-    thinking: Literal["none", "low", "medium", "high"] = "none"
+    thinking: Literal["none", "low", "medium", "high"] = "low"
     # 一次回答最多呼叫幾次模型（含讀說明的那幾輪）
     max_rounds: int = Field(default=4, ge=2, le=6)
     timeout: int = Field(default=60, ge=1, le=300)
@@ -283,6 +285,8 @@ class SystemAIConfig(BaseModel):
                 f"adherence_check.{self.adherence_check.thinking_source(route)}"
                 ".thinking='none'"
             )
+        if self.assistant.thinking == "none":
+            problems.append("assistant.thinking='none'")
         return [f"{problem}: model cannot disable reasoning" for problem in problems]
 
 

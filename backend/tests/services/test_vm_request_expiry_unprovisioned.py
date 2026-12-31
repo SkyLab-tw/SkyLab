@@ -16,6 +16,7 @@ import pytest
 from sqlmodel import Session, select
 
 from app.core.config import settings
+from app.exceptions import ProxmoxError
 from app.models import (
     AuditAction,
     User,
@@ -216,6 +217,12 @@ def test_expiry_marks_unprovisioned_requests_but_not_inflight_clones(
         "audit_service",
         SimpleNamespace(log_action=lambda **kw: audited.append(kw)),
     )
+    # stale running 的單要先確認 PVE 上沒有殘留機器；這裡假設沒有
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "scheduling_support",
+        SimpleNamespace(find_existing_resource_for_request=lambda **kw: None),
+    )
 
     assert vm_request_expiry_service.process_expired_unprovisioned_requests() == 2
 
@@ -225,6 +232,184 @@ def test_expiry_marks_unprovisioned_requests_but_not_inflight_clones(
         AuditAction.vm_request_expired,
     ]
     assert fake_session.committed
+
+
+def _stale_running_row(now: datetime) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=uuid.uuid4(),
+        end_at=now - timedelta(hours=1),
+        hostname="leftover-host",
+        resource_type="qemu",
+        provisioning_status=VMProvisioningStatus.running,
+        provisioning_started_at=now - timedelta(days=1),
+    )
+
+
+def _run_expiry(monkeypatch: pytest.MonkeyPatch, rows: list[Any]) -> list[Any]:
+    """以假 session 跑過期流程，回傳被標成 expired 的列。"""
+    fake_session = _FakeSession()
+    monkeypatch.setattr(
+        vm_request_expiry_service, "Session", lambda _engine: fake_session
+    )
+    marked: list[Any] = []
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "vm_request_repo",
+        SimpleNamespace(
+            list_expired_unprovisioned_approved_vm_requests=lambda **kw: rows,
+            mark_vm_request_expired=lambda **kw: marked.append(kw["db_request"]),
+        ),
+    )
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "audit_service",
+        SimpleNamespace(log_action=lambda **kw: None),
+    )
+    vm_request_expiry_service.process_expired_unprovisioned_requests()
+    return marked
+
+
+def test_stale_running_leftover_machine_is_removed_and_ip_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+    stale = _stale_running_row(now)
+    cleaned: list[Any] = []
+    released: list[int] = []
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "scheduling_support",
+        SimpleNamespace(
+            find_existing_resource_for_request=lambda **kw: {
+                "vmid": 4242,
+                "node": "pve1",
+                "type": "qemu",
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "provisioning_service",
+        SimpleNamespace(
+            cleanup_failed_resource=lambda node, vmid, rtype, **kw: (
+                cleaned.append((node, vmid, rtype, kw.get("name"))) or True
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "ip_management_service",
+        SimpleNamespace(
+            release_ip=lambda session, vmid, **kw: released.append(vmid)
+        ),
+    )
+
+    assert _run_expiry(monkeypatch, [stale]) == [stale]
+    assert cleaned == [("pve1", 4242, "qemu", "leftover-host")]
+    assert released == [4242]
+
+
+def test_stale_running_is_deferred_when_pve_cannot_be_checked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+    stale = _stale_running_row(now)
+    failed = SimpleNamespace(
+        id=uuid.uuid4(),
+        end_at=now - timedelta(hours=1),
+        provisioning_status=VMProvisioningStatus.failed,
+        provisioning_started_at=None,
+    )
+
+    def _unavailable(**_kw: Any) -> None:
+        raise ProxmoxError("connection down")
+
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "scheduling_support",
+        SimpleNamespace(find_existing_resource_for_request=_unavailable),
+    )
+
+    def _must_not_clean(**_kw: Any) -> None:
+        raise AssertionError("cleanup must not run when PVE is unreachable")
+
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "provisioning_service",
+        SimpleNamespace(cleanup_failed_resource=_must_not_clean),
+    )
+
+    # 沒有殘留檢查結果就不能標成 expired；failed 的單照常過期
+    assert _run_expiry(monkeypatch, [stale, failed]) == [failed]
+
+
+def test_stale_running_is_deferred_when_leftover_cannot_be_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+    stale = _stale_running_row(now)
+    released: list[int] = []
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "scheduling_support",
+        SimpleNamespace(
+            find_existing_resource_for_request=lambda **kw: {
+                "vmid": 4242,
+                "node": "pve1",
+                "type": "qemu",
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "provisioning_service",
+        SimpleNamespace(cleanup_failed_resource=lambda *args, **kw: False),
+    )
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "ip_management_service",
+        SimpleNamespace(
+            release_ip=lambda session, vmid, **kw: released.append(vmid)
+        ),
+    )
+
+    assert _run_expiry(monkeypatch, [stale]) == []
+    # 機器還在時不能放 IP，否則 IP 會被配給別台
+    assert released == []
+
+
+def test_stale_running_is_deferred_when_ip_release_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+    stale = _stale_running_row(now)
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "scheduling_support",
+        SimpleNamespace(
+            find_existing_resource_for_request=lambda **kw: {
+                "vmid": 4242,
+                "node": "pve1",
+                "type": "qemu",
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "provisioning_service",
+        SimpleNamespace(cleanup_failed_resource=lambda *args, **kw: True),
+    )
+
+    def _release_boom(*_args: Any, **_kw: Any) -> None:
+        raise RuntimeError("ip store unavailable")
+
+    monkeypatch.setattr(
+        vm_request_expiry_service,
+        "ip_management_service",
+        SimpleNamespace(release_ip=_release_boom),
+    )
+
+    assert _run_expiry(monkeypatch, [stale]) == []
 
 
 def test_expiry_of_unprovisioned_requests_rolls_back_on_failure(

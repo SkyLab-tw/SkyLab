@@ -14,7 +14,7 @@ from app.services.network import reverse_proxy_service as rps
 @pytest.fixture()
 def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     state = SimpleNamespace(
-        taken=False, records=[], own_rule=None, fail_cloudflare=False
+        taken=False, records=[], own_rule=None, fail_cloudflare=False, calls=[]
     )
 
     import app.repositories.reverse_proxy as rp_repo
@@ -27,10 +27,11 @@ def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     monkeypatch.setattr(rp_repo, "get_rule", lambda session, rule_id: state.own_rule)
     monkeypatch.setattr(
-        rps, "resolve_zone_for_domain", lambda session, domain: ("zone-1", "app")
+        rps, "find_zone_for_domain", lambda session, domain: ("zone-1", "app")
     )
 
     def list_dns_records(**kwargs):
+        state.calls.append(kwargs)
         if state.fail_cloudflare:
             raise RuntimeError("cloudflare down")
         return SimpleNamespace(items=state.records)
@@ -90,7 +91,7 @@ def test_multi_level_prefix_is_invalid(
     """網址開頭兩段以上：即時檢查就說明原因，建立前也擋下（不會先撤掉舊規則）。"""
     monkeypatch.setattr(
         rps,
-        "resolve_zone_for_domain",
+        "find_zone_for_domain",
         lambda session, domain: ("zone-1", "a.b.c.d.e.g"),
     )
     result = rps.check_domain_availability(None, "a.b.c.d.e.g.skylab-tw.com")
@@ -99,6 +100,24 @@ def test_multi_level_prefix_is_invalid(
     assert result.message is not None and "網址開頭只能有一段" in result.message
     with pytest.raises(BadRequestError, match="網址開頭只能有一段"):
         rps.assert_domain_available(None, "a.b.c.d.e.g.skylab-tw.com")
+
+
+def test_zone_lookup_bad_request_is_unverified(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def bad_request(session, domain):
+        raise BadRequestError("429: rate limited")
+
+    monkeypatch.setattr(rps, "find_zone_for_domain", bad_request)
+    result = rps.check_domain_availability(None, "app.example.com")
+    assert result.available is True
+    assert result.reason == "unverified"
+
+
+def test_conflict_check_uses_exact_name(env: SimpleNamespace) -> None:
+    rps.check_domain_availability(None, "app.example.com")
+    assert env.calls[-1]["exact_name"] == "app.example.com"
+    assert "search" not in env.calls[-1]
 
 
 def test_invalid_hostname(env: SimpleNamespace) -> None:

@@ -124,12 +124,15 @@ async def test_init_arq_pool_is_noop_when_pool_exists(monkeypatch) -> None:
 
 async def test_get_arq_pool_initializes_lazily(monkeypatch) -> None:
     pool = AsyncMock()
+    create_pool = AsyncMock(return_value=pool)
     monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
-    monkeypatch.setattr(arq_client, "create_pool", AsyncMock(return_value=pool))
+    monkeypatch.setattr(arq_client, "create_pool", create_pool)
 
     assert await arq_client.get_arq_pool() is pool
     # second call reuses the pool
     assert await arq_client.get_arq_pool() is pool
+    create_pool.assert_awaited_once()
+    assert arq_client._pool is pool
 
 
 async def test_get_arq_pool_raises_when_connect_fails(monkeypatch) -> None:

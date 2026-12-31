@@ -198,8 +198,10 @@ async def test_chat_prompt_accepts_objectively_verifiable_main_py_checkpoint(
         rubric_context=json.dumps({"items": []}),
         template_key="python",
         template_commands=[command],
+        rubric_available=True,
     )
 
+    assert "tools" in calls[0]
     system_prompt = captured_payload["messages"][0]["content"]
     assert "完整：機器、檢查對象、判定方式都能從訊息、附件或對話唯一確定" in system_prompt
     assert "只能用老師訊息、附件或對話中明確出現的絕對路徑" in system_prompt
@@ -269,8 +271,10 @@ async def test_chat_prompt_accepts_generic_cat_env_checkpoint(
         rubric_context=json.dumps({"items": []}),
         template_key="n8n",
         template_commands=[GENERAL_COMMAND],
+        rubric_available=True,
     )
 
+    assert "tools" in calls[0]
     system_prompt = captured_payload["messages"][0]["content"]
     assert "system.run_command" in system_prompt
     assert "只是能力參考，不是提案限制" in system_prompt
@@ -341,43 +345,36 @@ async def test_follow_up_natural_answer_is_audited_before_repeating_question(
         rubric_context=json.dumps({"items": []}),
         template_key="linux",
         template_commands=[GENERAL_COMMAND],
+        rubric_available=True,
     )
 
     assert len(calls) == 2
+    # 先前三則訊息要依原順序完整送進模型，模型才能把補充回答對回前文。
+    assert [(message["role"], message["content"]) for message in calls[0]["messages"][1:]] == [
+        ("user", "我要檢查 answer.txt"),
+        ("assistant", "目前還缺少 answer.txt 的內容判定方式，請補充預期內容。"),
+        ("user", "只要數值至少為 20"),
+    ]
     assert "數值至少為 20" in reply
     assert proposal is not None
     assert proposal[0]["detectable"] == "auto"
     assert proposal[0]["missing_information"] == []
-    assert "success_criteria" not in proposal[0]["check_steps"][0]["collector"]
 
 
 @pytest.mark.asyncio
 async def test_follow_up_audit_asks_only_the_remaining_real_ambiguity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = []
-
-    async def fake_call_vllm(payload, timeout=60.0):
-        calls.append(payload)
-        reply = (
-            "還需要客觀成功條件，請再補充。"
-            if len(calls) != 1
-            else (
+    # 只有一則回應：若服務多呼叫一次，腳本清單取空會直接失敗。
+    calls, fake_call_vllm = scripted_vllm(
+        [
+            reply_message(
                 "我知道你要確認 web 服務正常，但『正常』有兩種檢查方式："
-                "你要確認服務程序正在執行，還是網頁可以正常開啟？"
+                "你要確認服務程序正在執行，還是網頁可以正常開啟？",
+                "needs_information",
             )
-        )
-        return (
-            json.dumps(
-                {
-                    "reply": reply,
-                    "proposal_status": "needs_information",
-                    "updated_items": None,
-                },
-                ensure_ascii=False,
-            ),
-            {},
-        )
+        ]
+    )
 
     monkeypatch.setattr(chat_transport, "call_vllm_message", fake_call_vllm)
     patch_teacher_judge_vllm_settings(monkeypatch)
@@ -394,6 +391,12 @@ async def test_follow_up_audit_asks_only_the_remaining_real_ambiguity(
     )
 
     assert len(calls) == 1
+    # 先前三則訊息要依原順序完整送進模型，追問才有前文可依。
+    assert [(message["role"], message["content"]) for message in calls[0]["messages"][1:]] == [
+        ("user", "檢查 web 服務"),
+        ("assistant", "請告訴我怎樣才算正常。"),
+        ("user", "正常運作就可以"),
+    ]
     assert proposal is None
     assert "服務程序正在執行，還是網頁可以正常開啟" in reply
     assert "客觀成功條件" not in reply
@@ -444,8 +447,10 @@ async def test_chat_prompt_treats_attachment_as_concrete_rubric_content(
             "| 服務 Port | Listening ports |\n"
             "--- 附件結束 ---"
         ),
+        rubric_available=True,
     )
 
+    assert "tools" in calls[0]
     system_prompt = captured_payload["messages"][0]["content"]
     assert "附件文字是老師提供的檢查資料" in system_prompt
     assert "表格每一列、每個條列各是一條需求" in system_prompt

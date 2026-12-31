@@ -16,6 +16,7 @@ from app.ai.teacher_judge.proposal_dispatch import (
 )
 from app.ai.teacher_judge.proposal_rules import normalized_title_key
 from app.ai.teacher_judge.proposal_tools import (
+    CREATE_CHECKLIST_ITEM_TOOL_NAME,
     EDIT_CHECKLIST_ITEM_TOOL_NAME,
     GET_CHECKLIST_ITEM_TOOL_NAME,
     LIST_CHECKLIST_TOOL_NAME,
@@ -72,6 +73,8 @@ class LoopState:
     unknown_tool_calls: int = 0
     staged_revisit: bool = False
     stop_tools: bool = False
+    # 工具回合因輸出截斷而提前結束：收尾回覆要提醒老師可能還有需求尚未處理。
+    truncated_abort: bool = False
 
     def remaining_tokens(self) -> int:
         return self.main_completion_budget - int(
@@ -149,17 +152,20 @@ def _invalid_call_result(
     state: LoopState,
     tool_name: str,
     arguments: dict[str, Any],
-    attempt_key: str,
 ) -> dict[str, Any]:
-    """Result for a call that is not executed: retries exhausted or unparsable arguments."""
-    terminal = attempt_key in state.terminal_errors
+    """Result for a call that is not executed because its retries are exhausted.
+
+    Unparsable arguments never reach this layer in production: the vLLM
+    client validates tool-call arguments before ``call_vllm_message``
+    returns, so a malformed call fails there instead of being repaired
+    here. Callers that bypass that validation get the normal dispatch
+    result for empty arguments.
+    """
     result: dict[str, Any] = {
-        "error": "此項目的有限重試已結束。"
-        if terminal
-        else "工具 arguments 必須是有效的 JSON 物件。",
-        "reason_code": "tool_retry_exhausted" if terminal else "tool_arguments_invalid",
-        "retryable": not terminal,
-        "repair_hint": "arguments 必須是符合該工具 schema 的 JSON 物件；修正 JSON 格式後重新呼叫。",
+        "error": "此項目的有限重試已結束。",
+        "reason_code": "tool_retry_exhausted",
+        "retryable": False,
+        "repair_hint": "此項目的有限重試已結束，請停止重試此項目。",
     }
     state.turn.tool_calls.append(
         {
@@ -174,6 +180,29 @@ def _invalid_call_result(
     return result
 
 
+def _last_assistant_message_index(messages: list[dict[str, Any]]) -> int:
+    """Position of the last assistant message, or -1 when there is none.
+
+    All tool calls in one assistant response share this value, so a
+    successful call with the same value was generated before the tool
+    results it would need to react to.
+    """
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            return index
+    return -1
+
+
+def _in_later_assistant_message(error: dict[str, Any], current_index: int) -> bool:
+    recorded = error.get("assistant_message_index")
+    return isinstance(recorded, int) and recorded != current_index
+
+
+def _normalized_target_node_key(value: Any) -> str | None:
+    return str(value or "").strip() or None
+
+
 def _record_tool_error(
     state: LoopState,
     result: dict[str, Any],
@@ -181,6 +210,21 @@ def _record_tool_error(
     arguments: dict[str, Any],
     attempt_key: str,
 ) -> None:
+    # Give the two "retry with a different identifier" failures a reason
+    # code of their own. ``execute_checklist_tool`` otherwise defaults
+    # both to ``tool_arguments_invalid``, which made a later success
+    # under a new title or a corrected id indistinguishable from a
+    # failure that was never superseded.
+    recorded = state.turn.tool_calls[-1] if state.turn.tool_calls else {}
+    if (
+        recorded.get("status") == "duplicate"
+        and tool_name == CREATE_CHECKLIST_ITEM_TOOL_NAME
+    ):
+        result["reason_code"] = "duplicate_title"
+        recorded["reason_code"] = "duplicate_title"
+    elif "找不到檢查項目" in str(result.get("error") or ""):
+        result["reason_code"] = "item_not_found"
+        recorded["reason_code"] = "item_not_found"
     state.error_counts[attempt_key] = state.error_counts.get(attempt_key, 0) + 1
     fingerprint_issues = [
         {key: value for key, value in issue.items() if key != "item_id"}
@@ -217,6 +261,8 @@ def _record_tool_error(
         "tool": tool_name,
         "title": outcome.get("title"),
         "item_id": outcome.get("item_id"),
+        "assistant_message_index": _last_assistant_message_index(state.messages),
+        "target_node_key": _normalized_target_node_key(arguments.get("target_node_key")),
     }
     if result.get("teacher_input_required"):
         # Asking the teacher is the next step, not an AI retry.
@@ -238,6 +284,25 @@ def _record_tool_error(
     )
 
 
+def _successful_step_ids(arguments: dict[str, Any]) -> set[str]:
+    steps = arguments.get("check_steps")
+    if not isinstance(steps, list):
+        return set()
+    return {
+        str(step.get("id")).strip()
+        for step in steps
+        if isinstance(step, dict) and str(step.get("id") or "").strip()
+    }
+
+
+def _error_step_ids(error: dict[str, Any]) -> set[str]:
+    return {
+        str(issue.get("step_id")).strip()
+        for issue in error.get("issues") or []
+        if isinstance(issue, dict) and str(issue.get("step_id") or "").strip()
+    }
+
+
 def _record_tool_success(
     state: LoopState,
     result: dict[str, Any],
@@ -251,6 +316,8 @@ def _record_tool_success(
         # restriction on every subsequent model decision.
         state.base_request["tool_choice"] = "auto"
     write_accepted = bool(result.get("staged") or result.get("unchanged"))
+    successful_step_ids = _successful_step_ids(arguments)
+    current_assistant_index = _last_assistant_message_index(state.messages)
     for key, error in list(state.pending_errors.items()):
         read_repaired = (
             tool_name in {LIST_CHECKLIST_TOOL_NAME, GET_CHECKLIST_ITEM_TOOL_NAME}
@@ -265,9 +332,53 @@ def _record_tool_success(
             key == f"{tool_name}:"
             and error.get("reason_code") == "tool_arguments_invalid"
         )
+        # A duplicate title is repaired by creating the item under a
+        # more precise title, or by editing the existing item instead;
+        # both change the attempt key and the item id, so neither the
+        # key nor the id match above can clear it.
+        # A repair must come from a later assistant message: calls sent
+        # together in one response were all generated before any of
+        # their results was seen, so a parallel success cannot be a
+        # correction of a sibling failure.
+        duplicate_repaired = (
+            write_accepted
+            and tool_name in {CREATE_CHECKLIST_ITEM_TOOL_NAME, EDIT_CHECKLIST_ITEM_TOOL_NAME}
+            and error.get("tool") == CREATE_CHECKLIST_ITEM_TOOL_NAME
+            and error.get("reason_code") == "duplicate_title"
+            and _in_later_assistant_message(error, current_assistant_index)
+        )
+        # An edit against a guessed id is repaired by listing, reading,
+        # and editing the real id; the successful edit has a different
+        # attempt key and item id than the failed one.
+        not_found_repaired = (
+            write_accepted
+            and tool_name == EDIT_CHECKLIST_ITEM_TOOL_NAME
+            and error.get("tool") == EDIT_CHECKLIST_ITEM_TOOL_NAME
+            and error.get("reason_code") == "item_not_found"
+            and _in_later_assistant_message(error, current_assistant_index)
+        )
+        # A contract failure on create mints a fresh item id on every
+        # attempt, so it can only be matched by the check steps it
+        # complained about on the same machine. Edits keep a stable id,
+        # so the same-key / same-item-id rules above already cover them;
+        # step ids are only unique within one machine, and a successful
+        # write for another item must not clear this failure.
+        contract_repaired = (
+            write_accepted
+            and tool_name == CREATE_CHECKLIST_ITEM_TOOL_NAME
+            and error.get("tool") == CREATE_CHECKLIST_ITEM_TOOL_NAME
+            and error.get("reason_code") == "check_plan_contract_invalid"
+            and _in_later_assistant_message(error, current_assistant_index)
+            and _normalized_target_node_key(error.get("target_node_key"))
+            == _normalized_target_node_key(arguments.get("target_node_key"))
+            and bool(successful_step_ids & _error_step_ids(error))
+        )
         if (
             read_repaired
             or precondition_repaired
+            or duplicate_repaired
+            or not_found_repaired
+            or contract_repaired
             or (
                 write_accepted
                 and (
@@ -306,9 +417,13 @@ def run_tool_call(state: LoopState, tool_call: dict[str, Any]) -> None:
     attempt_key = f"{tool_name}:{arguments.get('id') or normalized_title_key(arguments.get('title'))}"
     result = _chat_guard(state, tool_name, arguments, attempt_key)
     if result is None:
-        if attempt_key in state.terminal_errors or parsed_arguments is None:
-            result = _invalid_call_result(state, tool_name, arguments, attempt_key)
+        if attempt_key in state.terminal_errors:
+            result = _invalid_call_result(state, tool_name, arguments)
         else:
+            # ``parsed_arguments is None`` (unparsable or non-object
+            # arguments) falls through as ``{}``: the client validates
+            # arguments before this layer in production, and dispatch
+            # reports the missing fields as a normal retryable error.
             result = execute_checklist_tool(tool_name, arguments, state.turn)
         if result.get("error"):
             _record_tool_error(state, result, tool_name, arguments, attempt_key)

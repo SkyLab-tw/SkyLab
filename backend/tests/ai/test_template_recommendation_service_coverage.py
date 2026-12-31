@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from app.ai.template_recommendation import chat_service, prompt
 from app.ai.template_recommendation.recommendation_service import (
     normalize_ai_result,
 )
@@ -77,26 +76,14 @@ def test_normalize_gpu_label_with_description() -> None:
         resource_options=options,
     )
     assert result["final_plan"]["form_prefill"]["gpu_mapping_id"] == "g-desc"
-
-
-def test_prompt_runtime_context_vram_and_node() -> None:
-    text = prompt.build_chat_runtime_context(
-        resource_type="vm",
-        gpu_options=[
-            {
-                "mapping_id": "g1",
-                "model": "A100",
-                "vram": "80G",
-                "node": "pve1",
-                "available_count": 1,
-                "capacity_count": 2,
-            }
-        ],
-    )
-    assert "VRAM: 80G" in text
-    assert "node: pve1" in text
-    assert "mapping_id: g1" in text
-    assert "Ask about exactly this" in prompt.build_intake_focus_block("storage")
+    gpu_recommendation = result["final_plan"]["gpu_recommendation"]
+    assert gpu_recommendation["selected_gpu_label"] == "RTX 4090"
+    candidates_by_id = {
+        candidate["mapping_id"]: candidate
+        for candidate in gpu_recommendation["candidates"]
+    }
+    assert candidates_by_id["g-desc"]["label"] == "RTX 4090"
+    assert candidates_by_id["g-busy"]["label"] == "g-busy (pve1)"
 
 
 def test_schemas_focus_hint_and_preset_inference() -> None:
@@ -107,13 +94,3 @@ def test_schemas_focus_hint_and_preset_inference() -> None:
     assert teacher.preset == "teaching_class_service"
     team = RecommendationRequest(goal="team project", sharing_scope="shared")
     assert team.preset == "student_team_project"
-
-
-def test_chat_payload_with_focus_hint() -> None:
-    payload = chat_service.build_chat_payload(
-        _chat("hi", focus_hint="  cpu cores  "),
-        gpu_options=[],
-        model_name="m",
-    )
-    system = payload["messages"][0]["content"]
-    assert "Ask about exactly this, and nothing else: cpu cores" in system

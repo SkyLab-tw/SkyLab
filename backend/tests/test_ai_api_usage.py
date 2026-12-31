@@ -55,14 +55,21 @@ def parse_dotenv(dotenv_path: Path) -> dict[str, str]:
     return values
 
 
-def load_settings() -> Settings:
-    dotenv_values = parse_dotenv(Path(__file__).resolve().parent / ".env")
+def default_dotenv_path() -> Path:
+    # 本檔在 backend/tests/ 底下，repo 根目錄是再往上兩層。
+    return Path(__file__).resolve().parents[2] / ".env"
+
+
+def load_settings(dotenv_path: Path | None = None) -> Settings:
+    if dotenv_path is None:
+        dotenv_path = default_dotenv_path()
+    dotenv_values = parse_dotenv(dotenv_path)
 
     def pick(name: str, default: str) -> str:
         return os.getenv(name) or dotenv_values.get(name) or default
 
     timeout_raw = pick("AI_API_TIMEOUT", "120")
-    public_base_url = pick("AI_API_PUBLIC_BASE_URL", "http://localhost:5000").rstrip("/")
+    public_base_url = pick("AI_API_PUBLIC_BASE_URL", "http://localhost:8082").rstrip("/")
 
     try:
         timeout = int(timeout_raw)

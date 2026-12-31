@@ -5,6 +5,7 @@
 
 import asyncio
 import struct
+import threading
 import time
 import uuid
 from typing import Any
@@ -255,6 +256,102 @@ class TestSessionLifecycle:
             await manager.attach_subscriber("nope", user_id=USER_A, websocket=ws)
 
 
+class TestStopSessionsForClass:
+    async def test_stops_only_that_class_and_frees_vmids(
+        self, manager: VncSessionManager
+    ) -> None:
+        """封存一個班級要把它的直播與監看都收掉，別班的 session 不受影響。"""
+        other_class = uuid.uuid4()
+        ended: list[tuple[str, str]] = []
+
+        async def on_end(session: ClassroomSession, reason: str) -> None:
+            ended.append((session.id, reason))
+
+        manager.on_session_end(on_end)
+        broadcast = await _start(
+            manager, mode=SessionMode.broadcast, vmid=100, class_id=CLASS
+        )
+        monitor = await _start(manager, vmid=101, class_id=CLASS)
+        other = await _start(
+            manager, mode=SessionMode.broadcast, vmid=102, class_id=other_class
+        )
+
+        stopped = await manager.stop_sessions_for_class(CLASS)
+
+        assert {session.id for session in stopped} == {broadcast.id, monitor.id}
+        assert [session.id for session in manager.list_sessions()] == [other.id]
+        assert manager.get_session_for_vmid(100) is None
+        assert manager.get_session_for_vmid(101) is None
+        assert manager.get_session_for_vmid(102) is not None
+        assert sorted(ended) == sorted(
+            [(broadcast.id, "class_archived"), (monitor.id, "class_archived")]
+        )
+        # 示範機停掉後可以再開新的直播
+        await _start(manager, mode=SessionMode.broadcast, vmid=100, class_id=other_class)
+        await manager.stop_session(other.id)
+
+    async def test_stop_sessions_for_class_with_none_returns_empty(
+        self, manager: VncSessionManager
+    ) -> None:
+        assert await manager.stop_sessions_for_class(uuid.uuid4()) == []
+        assert manager.list_sessions() == []
+
+    async def test_sync_variant_rejects_event_loop_thread(
+        self, manager: VncSessionManager
+    ) -> None:
+        with pytest.raises(RuntimeError, match="await stop_sessions_for_class"):
+            manager.stop_sessions_for_class_sync(uuid.uuid4())
+
+    def test_sync_variant_stops_session_created_on_another_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """同步封存路徑要把停止工作丟回 session 所在的 loop，不能開新 loop 關連線。"""
+
+        async def fake_connect(
+            self: VncSessionManager, vmid: int
+        ) -> tuple[FakeUpstream, ServerInitInfo]:
+            return FakeUpstream(), INIT
+
+        monkeypatch.setattr(VncSessionManager, "_connect_upstream", fake_connect)
+        manager = VncSessionManager()
+        loop_ready = threading.Event()
+        loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+        def run_loop() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            loop_holder["loop"] = loop
+            loop_ready.set()
+            loop.run_forever()
+            loop.close()
+
+        thread = threading.Thread(target=run_loop, daemon=True)
+        thread.start()
+        try:
+            assert loop_ready.wait(timeout=5)
+            loop = loop_holder["loop"]
+            future = asyncio.run_coroutine_threadsafe(
+                manager.start_session(
+                    vmid=100,
+                    mode=SessionMode.broadcast,
+                    class_id=CLASS,
+                    started_by=TEACHER,
+                ),
+                loop,
+            )
+            started = future.result(timeout=5)
+            assert manager.get_session(started.id) is not None
+
+            stopped = manager.stop_sessions_for_class_sync(CLASS)
+
+            assert [session.id for session in stopped] == [started.id]
+            assert manager.list_sessions() == []
+            assert manager.get_session_for_vmid(100) is None
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5)
+
+
 class TestFanOut:
     async def test_fanout_order_consistent(
         self, manager: VncSessionManager, upstream: FakeUpstream
@@ -375,6 +472,50 @@ class TestFanOut:
             await manager.attach_subscriber(session.id, user_id=USER_B, websocket=ws2)
         await manager.stop_session(session.id)
         await asyncio.wait_for(t1, timeout=5)
+
+    async def test_per_user_subscriber_limit(
+        self,
+        manager: VncSessionManager,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.services.classroom import vnc_session_manager as module
+
+        monkeypatch.setattr(module, "_MAX_SUBSCRIBERS_PER_USER", 2, raising=False)
+        session = await _start(manager)
+        _ws1, t1 = await _attach(manager, session.id, USER_A)
+        _ws2, t2 = await _attach(manager, session.id, USER_A)
+        ws3 = FakeSubscriberWs(frames=list(HANDSHAKE_CLIENT_FRAMES))
+        with pytest.raises(AppError) as exc_info:
+            await manager.attach_subscriber(session.id, user_id=USER_A, websocket=ws3)
+        assert exc_info.value.status_code == 429
+        assert manager.get_session(session.id).subscriber_count == 2  # type: ignore[union-attr]
+        await manager.stop_session(session.id)
+        await asyncio.gather(t1, t2)
+
+    async def test_subscriber_queue_byte_limit_disconnects_slow_consumer(
+        self,
+        manager: VncSessionManager,
+        upstream: FakeUpstream,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.services.classroom import vnc_session_manager as module
+
+        monkeypatch.setattr(
+            module, "_SUBSCRIBER_QUEUE_MAX_BYTES", len(FB_MSG_A), raising=False
+        )
+        session = await _start(manager)
+        ws, task = await _attach(manager, session.id, USER_A)
+        ws.freeze_send()
+        # 第一則被 consumer 拿去送出並卡住，第二則佔住佇列，
+        # 第三則讓佇列位元組數超過上限，應直接斷開這位訂閱者
+        for _ in range(3):
+            upstream.feed_server(FB_MSG_A)
+        await eventually(lambda: ws.closed_code == 1013)
+        await eventually(
+            lambda: manager.get_session(session.id).subscriber_count == 0  # type: ignore[union-attr]
+        )
+        await eventually(task.done)
+        await manager.stop_session(session.id)
 
 
 class TestControl:

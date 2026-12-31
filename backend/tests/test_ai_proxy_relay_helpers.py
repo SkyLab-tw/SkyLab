@@ -97,7 +97,12 @@ def test_service_headers_replace_the_client_authorization(monkeypatch) -> None:
     assert headers["x-request-id"] == "request-123"
     assert headers["openai-beta"] == "responses=v1"
     assert "host" not in headers
-    assert "ccai_user_key" not in headers.values()
+    # 逐一檢查每個標頭值是否含有使用者金鑰（`in dict.values()` 只比對整個值）。
+    assert all("ccai_user_key" not in value for value in headers.values())
+    # 不論大小寫，authorization 只能有一把（服務金鑰），不能再夾帶使用者的。
+    assert [name for name in headers if name.lower() == "authorization"] == [
+        "Authorization"
+    ]
 
 
 def test_json_payload_rejects_non_json_and_large_bodies(monkeypatch) -> None:
@@ -117,6 +122,137 @@ def test_model_is_forwarded_without_a_campus_allowlist() -> None:
     assert relay_service.usage_details(
         {"usage": {"input_tokens": 11, "output_tokens": 7}}
     )[:2] == (11, 7)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "a" * 256,
+        "model\x00name",
+        "model\x01name",
+        "model\x7fname",
+        "model\ud800name",
+    ],
+)
+def test_request_model_rejects_values_that_break_usage_writes(model: str) -> None:
+    response = ai_proxy._request_model({"model": model})
+    assert isinstance(response, Response)
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["code"] == "invalid_model"
+
+
+def test_request_model_accepts_255_character_name() -> None:
+    assert ai_proxy._request_model({"model": "a" * 255}) == "a" * 255
+
+
+@pytest.mark.parametrize(
+    ("payload", "endpoint"),
+    [
+        ({"model": "m", "n": 17}, "chat/completions"),
+        ({"model": "m", "best_of": 17}, "completions"),
+        ({"model": "m", "prompt": ["x"] * 17}, "completions"),
+        ({"model": "m", "n": 2, "prompt": ["x"] * 9}, "completions"),
+        ({"model": "m", "extra_body": {"n": 17}}, "chat/completions"),
+    ],
+)
+def test_sequence_expansion_over_seat_limit_is_rejected(
+    monkeypatch, payload: dict, endpoint: str
+) -> None:
+    async def no_redis():
+        return None
+
+    async def fail_relay(**_kwargs):
+        raise AssertionError("over-expanded request must not be relayed")
+
+    monkeypatch.setattr(ai_proxy, "get_redis", no_redis)
+    monkeypatch.setattr(relay_service, "relay_generation", fail_relay)
+    request = _request(
+        body=json.dumps(payload).encode(),
+        headers=[(b"content-type", b"application/json")],
+    )
+    credential = SimpleNamespace(id="credential-1", request_id="request-1")
+    response = asyncio.run(
+        ai_proxy._relay_generation(
+            endpoint=endpoint,
+            request=request,
+            user_and_credential=(_student(), credential),
+        )
+    )
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["code"] == "too_many_sequences"
+
+
+def test_sequence_expansion_within_limit_relays(monkeypatch) -> None:
+    async def no_redis():
+        return None
+
+    relayed: dict[str, object] = {}
+
+    async def fake_relay(**kwargs):
+        relayed.update(kwargs)
+        kwargs["release_in_progress"]()
+        return Response(status_code=200)
+
+    monkeypatch.setattr(ai_proxy, "get_redis", no_redis)
+    monkeypatch.setattr(relay_service, "relay_generation", fake_relay)
+    request = _request(
+        body=json.dumps(
+            {"model": "m", "prompt": ["x"] * 4, "n": 4}
+        ).encode(),
+        headers=[(b"content-type", b"application/json")],
+    )
+    credential = SimpleNamespace(id="credential-1", request_id="request-1")
+    response = asyncio.run(
+        ai_proxy._relay_generation(
+            endpoint="completions",
+            request=request,
+            user_and_credential=(_student(), credential),
+        )
+    )
+    assert response.status_code == 200
+    assert relayed["endpoint"] == "completions"
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, "2", True])
+def test_sequence_expansion_rejects_non_positive_or_non_integer_n(value) -> None:
+    response = ai_proxy._check_sequence_expansion(
+        {"model": "m", "n": value}, endpoint="chat/completions", model_name="m"
+    )
+    assert response is not None
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["param"] == "n"
+
+
+def test_sequence_expansion_token_id_prompt_counts_as_one_sequence() -> None:
+    # 40 個 token id 是一段 prompt，不是 40 段：超過席位數個 token
+    # 的 token id prompt 仍應放行（n 另計）。
+    assert (
+        ai_proxy._check_sequence_expansion(
+            {"model": "m", "prompt": list(range(40))},
+            endpoint="completions",
+            model_name="m",
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"model": "m", "prompt": [[1, 2, 3]] * 17},
+        {"model": "m", "prompt": [1] + ["x"] * 16},
+        {"model": "m", "prompt": list(range(40)), "n": 17},
+    ],
+)
+def test_sequence_expansion_rejects_nested_or_mixed_prompt_over_limit(
+    payload: dict,
+) -> None:
+    response = ai_proxy._check_sequence_expansion(
+        payload, endpoint="completions", model_name="m"
+    )
+    assert response is not None
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["code"] == "too_many_sequences"
 
 
 @pytest.mark.asyncio
@@ -403,6 +539,26 @@ async def test_stream_completion_records_usage_and_first_token(monkeypatch) -> N
             "upstream_stream_error",
         ),
         (
+            "response",
+            [
+                b'event: response.incomplete\ndata: {"type":"response.incomplete",'
+                b'"response":{"status":"incomplete","incomplete_details":'
+                b'{"reason":"max_output_tokens"}}}\n\n'
+            ],
+            "success",
+            None,
+        ),
+        (
+            "response",
+            [
+                b'data: {"type":"response.incomplete","response":'
+                b'{"status":"incomplete","incomplete_details":'
+                b'{"reason":"max_output_tokens"}}}\n\n'
+            ],
+            "success",
+            None,
+        ),
+        (
             "completion",
             [b'data: {"error":{"message":"synthetic"}}\n\ndata: [DONE]\n\n'],
             "error",
@@ -615,7 +771,7 @@ async def test_models_rejects_non_finite_upstream_json(monkeypatch) -> None:
     assert json.loads(response.body)["error"]["code"] == "invalid_upstream_response"
 
 
-def test_generation_relay_replaces_authorization_and_preserves_query(
+def test_generation_relay_replaces_authorization_and_drops_the_query(
     monkeypatch,
 ) -> None:
     captured: dict[str, object] = {}
@@ -669,7 +825,7 @@ def test_generation_relay_replaces_authorization_and_preserves_query(
             (b"content-type", b"application/json"),
             (b"authorization", b"Bearer ccai_user_key"),
         ],
-        query=b"include=usage",
+        query=b"model=another-model&include=usage",
     )
     user = _student()
     credential = SimpleNamespace(
@@ -694,11 +850,17 @@ def test_generation_relay_replaces_authorization_and_preserves_query(
 
     outbound = captured["request"]
     assert isinstance(outbound, httpx.Request)
-    assert (
-        str(outbound.url) == "http://litellm.internal:4000/v1/responses?include=usage"
-    )
+    assert str(outbound.url) == "http://litellm.internal:4000/v1/responses"
     assert outbound.headers["authorization"] == "Bearer restricted-service-key"
     assert outbound.headers["x-request-id"]
+    # 使用者金鑰不能出現在任何出站標頭值裡（`in headers.values()` 只比對整個值）。
+    assert all("ccai_user_key" not in value for value in outbound.headers.values())
+    # 實際送出的 authorization 標頭只能有一把服務金鑰。
+    assert [
+        value
+        for name, value in outbound.headers.raw
+        if name.lower() == b"authorization"
+    ] == [b"Bearer restricted-service-key"]
     assert b"ccai_user_key" not in outbound.content
     assert response.status_code == 200
     assert response.headers["x-request-id"] == "upstream-1"

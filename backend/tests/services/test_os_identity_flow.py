@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.ai.teacher_judge import script_executor_service
 from app.ai.teacher_judge.machine_context import (
@@ -21,7 +21,9 @@ from app.ai.teacher_judge.script_run_service import (
 from app.models import (
     BatchProvisionJob,
     BatchProvisionTask,
+    IpAllocation,
     Resource,
+    ResourceNetwork,
     TeachingClass,
     TeachingClassMachineNode,
     TeachingClassStudent,
@@ -40,6 +42,9 @@ _UBUNTU_OS = {
     "confidence": "high",
     "detected_at": "2026-09-19T00:00:00+00:00",
 }
+
+# 機器實際佔用的 IP：context 不得洩漏它，測試資料必須真的有這筆才驗得到。
+_TEST_IP = "192.168.10.5"
 
 _DEBIAN_LXC_OS = {
     "family": "linux",
@@ -66,6 +71,8 @@ def db():
             BatchProvisionJob.__table__,  # type: ignore[arg-type]
             BatchProvisionTask.__table__,  # type: ignore[arg-type]
             Resource.__table__,  # type: ignore[arg-type]
+            IpAllocation.__table__,  # type: ignore[arg-type]
+            ResourceNetwork.__table__,  # type: ignore[arg-type]
         ],
     )
     with Session(engine) as session:
@@ -134,6 +141,23 @@ def _class_with_node(
         )
         db.add(resource)
         db.commit()
+        # IP 存在另外兩張表（與 Resource 無 IP 欄位），context 若改成
+        # 從這些表讀 IP，測試就要能抓到。
+        db.add(
+            IpAllocation(
+                ip_address=_TEST_IP,
+                purpose="teaching_class",
+                vmid=vmid,
+                resource_vmid=vmid,
+            )
+        )
+        db.add(
+            ResourceNetwork(
+                resource_vmid=vmid,
+                ip_address=_TEST_IP,
+            )
+        )
+        db.commit()
         enrollment = db.exec(
             TeachingClassStudent.__table__.select().where(  # type: ignore[attr-defined]
                 TeachingClassStudent.class_id == teaching_class.id,
@@ -171,11 +195,35 @@ def test_machine_context_os_token_comes_from_resource_guest_os(
     entries = machine_context_entries(db, class_id)
     assert len(entries) == 1
     assert entries[0]["os"] == "linux/ubuntu 24.04 (high)"
+    # entries 只能帶允許的固定欄位，新增任何欄位（例如 IP）都會被這裡抓到
+    assert set(entries[0]) == {
+        "display_label",
+        "node_key",
+        "name",
+        "role",
+        "resource_type",
+        "os",
+    }
     context = format_machine_context(entries)
     assert "os=linux/ubuntu 24.04 (high)" in context
+    # 測試資料真的有這台機器的 IP（兩張 IP 表都有），才驗得到不洩漏
+    assert (
+        db.exec(
+            select(IpAllocation).where(IpAllocation.ip_address == _TEST_IP)
+        ).first()
+        is not None
+    )
+    assert (
+        db.exec(
+            select(ResourceNetwork).where(ResourceNetwork.ip_address == _TEST_IP)
+        ).first()
+        is not None
+    )
     # 不洩漏 VMID / IP
     assert "601" not in context
+    assert _TEST_IP not in context
     assert "192.168." not in context
+    assert _TEST_IP not in str(entries)
 
 
 def test_machine_context_node_without_identity_is_unknown(db: Session) -> None:

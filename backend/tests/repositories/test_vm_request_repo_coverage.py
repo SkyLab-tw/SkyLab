@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
+from app.domain.resource_markers import RESOURCE_DELETED_BY_USER_MARKER
 from app.models import Resource, VMProvisioningStatus, VMRequest, VMRequestStatus
 from app.repositories import resource as resource_repo
 from app.repositories import vm_request as repo
@@ -236,3 +237,78 @@ def test_mark_vm_request_expired(session: Session, commit: bool) -> None:
     assert out.status == VMRequestStatus.expired
     assert out.reviewer_id is None
     assert out.reviewed_at is None
+
+
+def test_get_latest_approved_by_vmid_skips_closed_newer_request(
+    session: Session,
+) -> None:
+    # VMID 被回收給新機器後，較晚核准但已結案的舊申請不能被選到
+    _req(
+        session,
+        vmid=105,
+        status=VMRequestStatus.approved,
+        provisioning_status=VMProvisioningStatus.failed,
+        resource_warning=RESOURCE_DELETED_BY_USER_MARKER,
+        reviewed_at=NOW,
+    )
+    open_request = _req(
+        session,
+        vmid=105,
+        status=VMRequestStatus.approved,
+        provisioning_status=VMProvisioningStatus.completed,
+        reviewed_at=NOW - timedelta(days=1),
+    )
+    picked = repo.get_latest_approved_vm_request_by_vmid(session=session, vmid=105)
+    assert picked is not None and picked.id == open_request.id
+
+    # 只有已結案的申請時，回傳 None（不重複標記）
+    _req(
+        session,
+        vmid=106,
+        status=VMRequestStatus.approved,
+        provisioning_status=VMProvisioningStatus.failed,
+        resource_warning=RESOURCE_DELETED_BY_USER_MARKER,
+        reviewed_at=NOW,
+    )
+    assert repo.get_latest_approved_vm_request_by_vmid(session=session, vmid=106) is None
+
+
+@pytest.mark.parametrize(
+    "status", [VMRequestStatus.rejected, VMRequestStatus.cancelled]
+)
+def test_update_vm_request_status_terminal_clears_passwords(
+    session: Session, status: VMRequestStatus
+) -> None:
+    r = _req(session, password="encrypted-secret", password_hash="$6$hash")
+    out = repo.update_vm_request_status(
+        session=session,
+        db_request=r,
+        status=status,
+        reviewer_id=uuid.uuid4(),
+        commit=False,
+    )
+    assert out.status == status
+    assert out.password is None
+    assert out.password_hash is None
+
+
+def test_update_vm_request_status_approved_keeps_passwords(session: Session) -> None:
+    # 核准後還要建機，暫存密碼不能清
+    r = _req(session, password="encrypted-secret", password_hash="$6$hash")
+    out = repo.update_vm_request_status(
+        session=session,
+        db_request=r,
+        status=VMRequestStatus.approved,
+        reviewer_id=uuid.uuid4(),
+        commit=False,
+    )
+    assert out.password == "encrypted-secret"
+    assert out.password_hash == "$6$hash"
+
+
+def test_mark_vm_request_expired_clears_passwords(session: Session) -> None:
+    r = _req(session, password="encrypted-secret", password_hash="$6$hash")
+    out = repo.mark_vm_request_expired(session=session, db_request=r, commit=False)
+    assert out.status == VMRequestStatus.expired
+    assert out.password is None
+    assert out.password_hash is None

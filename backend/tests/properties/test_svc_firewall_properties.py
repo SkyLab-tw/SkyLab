@@ -40,10 +40,9 @@ class _FakePveRules:
 
     def post(self, **fields: Any) -> None:
         self.calls += 1
-        pos = fields.pop("pos", None)
-        # PVE 不給 pos 時插在最上面；給了就插在那個位置（超過長度放最後）
-        index = 0 if pos is None else min(int(pos), len(self.rules))
-        self.rules.insert(index, fields)
+        # 照真實 PVE：create_rule 不讀 pos，一律插在最上面
+        fields.pop("pos", None)
+        self.rules.insert(0, fields)
 
     def __call__(self, pos: Any) -> _FakeRuleAt:
         index = int(pos)
@@ -191,6 +190,31 @@ def _blocks_come_first(rules: list[dict[str, Any]]) -> bool:
     return not accepts or not blocks or max(blocks) < min(accepts)
 
 
+def _is_whitelist(rule: dict[str, Any]) -> bool:
+    """平台建立的機器間連線：可以排在封鎖規則前面，重排時會跟著封鎖規則一起搬。"""
+    return "->" in str(rule.get("comment") or "")
+
+
+def _first_shadow_pos(rules: list[dict[str, Any]]) -> int:
+    """第一條會蓋過封鎖 DROP 的 out ACCEPT 在哪裡（受信任白名單不算）。"""
+    return next(
+        (i for i, r in enumerate(rules) if fw._may_shadow_blocks(r)),
+        len(rules),
+    )
+
+
+def _own(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [r for r in rules if not _is_block(r) and not _is_whitelist(r)]
+
+
+def _contested(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """連線與可能和它重疊的封鎖規則（mgmt-net 是別名，範圍不明）：先後就是放不放行。"""
+    return [
+        r for r in rules
+        if _is_whitelist(r) or (_is_block(r) and r.get("dest") == "mgmt-net")
+    ]
+
+
 def _keyed(rule: dict[str, Any]) -> tuple:
     return tuple(sorted((k, str(v)) for k, v in rule.items() if k != "pos"))
 
@@ -225,8 +249,8 @@ def test_block_insert_position_beats_every_unrestricted_accept(
 def test_enforcing_block_order_moves_only_what_is_misplaced(
     rules: list[dict[str, Any]],
 ) -> None:
-    """重排後封鎖規則都在不限目的的 ACCEPT 前面；規則一條不多不少，其餘相對順序不變；
-    回傳值是原本被壓在下面的封鎖規則數；再跑一次不動任何東西。
+    """重排後封鎖規則都在不限目的的 ACCEPT 前面；規則一條不多不少，其餘相對順序不變，
+    平台連線和與它重疊的封鎖規則之間的先後也不變；回傳值是原本被壓在下面的封鎖規則數；再跑一次不動任何東西。
 
     Regression: 19fd61fa 拓撲頁補建「機器 → Internet」的 ACCEPT 後，PVE 把它插在
     最上面，原本排好的封鎖規則又被壓到下面。
@@ -242,8 +266,8 @@ def test_enforcing_block_order_moves_only_what_is_misplaced(
     assert moved == misplaced
     assert _blocks_come_first(after)
     assert sorted(map(_keyed, after)) == sorted(map(_keyed, rules))
-    non_blocks = [r for r in rules if not _is_block(r)]
-    assert [r for r in after if not _is_block(r)] == non_blocks
+    assert _own(after) == _own(rules)
+    assert _contested(after) == _contested(rules)
     assert [r for r in after if _is_block(r)] == [r for r in rules if _is_block(r)]
 
 
@@ -271,6 +295,14 @@ def test_upserting_a_block_rule_is_idempotent_and_well_placed(
     assert [r for r in after if r.get("comment") != comment] == [
         r for r in rules if r.get("comment") != comment
     ]
+    # 新建的封鎖規則（PVE 忽略 pos、插在最上面後再搬）不可插到原本就排在
+    # 第一條會蓋過它的 ACCEPT 前面的指定目的白名單前面；mgmt-net 範圍不明，
+    # 與白名單重疊的判斷會把白名單當成會蓋過它，所以那種情形不套這條
+    if first == "created" and dest != "mgmt-net":
+        shadow = _first_shadow_pos(rules)
+        assert sum(1 for r in after[:index] if _is_whitelist(r)) == sum(
+            1 for r in rules[:shadow] if _is_whitelist(r)
+        )
 
 
 @settings(max_examples=150)
@@ -279,7 +311,8 @@ def test_syncing_extra_blocks_converges_to_the_configured_list(
     rules: list[dict[str, Any]], targets: list[str]
 ) -> None:
     """同步後每個設定的網段剛好一條封鎖規則、舊的與改名前的封鎖規則都清掉；
-    其他規則（含保護 PVE 主機的 block-proxmox-host）一條不少、順序不變。
+    其他規則（含保護 PVE 主機的 block-proxmox-host）一條不少、順序不變；平台連線和
+    與它重疊的封鎖規則之間的先後也不變。
 
     Regression: 19fd61fa 孤兒清理原本由前往後刪，刪掉一條後面的 pos 往前遞補，
     接著刪到的是別條規則；改名前的 campus-cloud:block-* 也一直沒清。
@@ -303,7 +336,14 @@ def test_syncing_extra_blocks_converges_to_the_configured_list(
         if not _is_block(r)
         and not fw.is_stale_block_comment(str(r.get("comment") or ""), set(desired))
     ]
-    assert [r for r in after if not _is_block(r)] == kept
+    assert _own(after) == _own(kept)
+    contested = _contested(rules)
+    if "mgmt-net" in targets and any(_is_block(r) for r in contested):
+        assert _contested(after) == contested
+    else:
+        assert [r for r in after if _is_whitelist(r)] == [
+            r for r in rules if _is_whitelist(r)
+        ]
     assert len(stats["created"]) + len(stats["updated"]) + len(stats["skipped"]) == len(
         desired
     )

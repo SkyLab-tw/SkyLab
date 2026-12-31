@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import uuid
+from datetime import date, time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import event
 from sqlmodel import Session
 
 from app.ai.teacher_judge import script_run_service as svc
@@ -21,8 +23,15 @@ from app.models.teacher_judge_script_run import (
     TeacherJudgeScriptRunStatus,
     TeacherJudgeScriptRunTargetScope,
 )
-from app.models.teaching_class import TeachingClassMachineNode
+from app.models.teaching_class import (
+    INSTRUCTOR_ENROLLMENT_STATUS,
+    TeachingClass,
+    TeachingClassMachineNode,
+    TeachingClassStudent,
+)
+from app.models.user import User, UserRole
 from tests.ai.teacher_judge.helpers import activate_script, make_session
+from tests.utils.class_machines import add_student_machine
 
 
 class _Result:
@@ -51,7 +60,7 @@ class _QueueSession:
         self.committed = False
 
     def exec(self, _statement: Any) -> _Result:
-        return _Result(self._results.pop(0))
+        return _Result(self._results.pop(0) if self._results else [])
 
     def add(self, obj: Any) -> None:
         self.added.append(obj)
@@ -136,6 +145,55 @@ def test_redact_peer_ips_walks_nested_values() -> None:
     ) == {"a": ["ping <peer-ip>", 3], "b": None}
 
 
+def test_redact_peer_ips_does_not_truncate_prefix_related_addresses() -> None:
+    peer_ips = {"10.0.0.1", "10.0.0.12"}
+    assert svc._redact_peer_ips("ping 10.0.0.12", peer_ips) == "ping <peer-ip>"
+    assert svc._redact_peer_ips("ping 10.0.0.1", peer_ips) == "ping <peer-ip>"
+    # Only the shorter address is known: the longer address must stay intact.
+    assert svc._redact_peer_ips("ping 10.0.0.12", {"10.0.0.1"}) == "ping 10.0.0.12"
+    assert svc._redact_peer_ips("ping 110.0.0.1", {"10.0.0.1"}) == "ping 110.0.0.1"
+    assert svc._redact_peer_ips("ping 10.0.0.1:8080", {"10.0.0.1"}) == "ping <peer-ip>:8080"
+    assert svc._redact_peer_ips("ping 2001:db8::12", {"2001:db8::1"}) == "ping 2001:db8::12"
+    assert svc._redact_peer_ips(
+        "ping 2001:db8::1 and fe80::1", {"2001:db8::1", "fe80::1"}
+    ) == "ping <peer-ip> and <peer-ip>"
+
+
+def test_redact_peer_ips_redacts_after_json_escape_and_word_prefixes() -> None:
+    import json
+
+    # json.dumps 把換行與 tab 寫成字面的 \n、\t，IP 前一個字元是字母 n 或 t，
+    # 仍要遮掉；同字串裡的 10.0.0.12 不可被誤遮或截斷。
+    raw = json.dumps(
+        {"stdout": "127.0.0.1 localhost\n10.0.0.1 db\n\t10.0.0.1 x\n10.0.0.12 other"}
+    )
+    redacted = svc._redact_peer_ips(raw, {"10.0.0.1"})
+    assert redacted == json.dumps(
+        {
+            "stdout": (
+                "127.0.0.1 localhost\n<peer-ip> db\n\t<peer-ip> x\n10.0.0.12 other"
+            )
+        }
+    )
+    assert "10.0.0.12" in redacted
+    assert redacted.count("<peer-ip>") == 2
+
+    # 再包一層 json.dumps（例如 raw_result_json、stdout_excerpt 的巢狀編碼）也要遮掉。
+    double_encoded = json.dumps(json.dumps({"stdout": "ping 10.0.0.1"}))
+    assert "10.0.0.1" not in svc._redact_peer_ips(double_encoded, {"10.0.0.1"})
+    assert svc._redact_peer_ips(
+        {"raw_result_json": double_encoded, "stdout_excerpt": double_encoded},
+        {"10.0.0.1"},
+    ) == {
+        "raw_result_json": json.dumps(json.dumps({"stdout": "ping <peer-ip>"})),
+        "stdout_excerpt": json.dumps(json.dumps({"stdout": "ping <peer-ip>"})),
+    }
+
+    # 字母或底線緊貼在 IP 前面時，仍要遮掉。
+    assert svc._redact_peer_ips("host_10.0.0.1", {"10.0.0.1"}) == "host_<peer-ip>"
+    assert svc._redact_peer_ips("ip10.0.0.1", {"10.0.0.1"}) == "ip<peer-ip>"
+
+
 def test_peer_resolution_for_target_branches() -> None:
     assert svc._peer_resolution_for_target("x", {}) == {}
     assert svc._peer_resolution_for_target({"targets": "x"}, {}) == {}
@@ -165,6 +223,44 @@ def test_peer_resolution_for_target_branches() -> None:
         "db": {"resolution_status": "ready"}
     }
     assert svc._peer_resolution_for_target(found, {"student_id": "s9"}) == {}
+
+
+def test_list_session_run_summaries_filters_internal_progress_keys() -> None:
+    session = make_session()
+    class_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    artifact = _artifact(teaching_class_id=class_id, session_id=session_id)
+    session.add(artifact)
+    session.commit()
+    session.add(
+        TeacherJudgeScriptRun(
+            artifact_id=artifact.id,
+            status=TeacherJudgeScriptRunStatus.pending,
+            progress_json={
+                "stage": "pending_executor",
+                "total": 1,
+                "done": 0,
+                "targets": [
+                    {
+                        "vmid": 101,
+                        "proxmox_node": "pve1",
+                        "name": "101",
+                        "ip_address": "10.0.0.1",
+                        "student_id": "s1",
+                        "status": "queued",
+                    }
+                ],
+            },
+        )
+    )
+    session.commit()
+
+    summaries = svc.list_session_run_summaries(session, class_id, session_id, 0, 20)
+
+    assert len(summaries) == 1
+    assert summaries[0].progress_json["targets"] == [
+        {"student_id": "s1", "status": "queued"}
+    ]
 
 
 def test_public_payload_helpers_reject_non_dicts() -> None:
@@ -351,6 +447,109 @@ def test_class_member_by_node_key_groups_and_sorts() -> None:
     assert [member["vmid"] for member in result["web"]] == [5, None]
 
 
+def _real_user(
+    session: Session, role: UserRole, *, full_name: str
+) -> User:
+    user = User(
+        email=f"{uuid.uuid4().hex[:12]}@example.com",
+        hashed_password="x",
+        role=role,
+        full_name=full_name,
+    )
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+    return user
+
+
+def _real_class(session: Session, owner: User) -> TeachingClass:
+    teaching_class = TeachingClass(
+        owner_id=owner.id,
+        name="Linux",
+        code=f"CS-{uuid.uuid4().hex[:8]}",
+        term="115-1",
+        start_date=date(2026, 9, 1),
+        end_date=date(2027, 1, 31),
+        weekday=1,
+        start_time=time(13, 10),
+        end_time=time(16, 0),
+    )
+    session.add(teaching_class)
+    session.commit()
+    session.refresh(teaching_class)
+    return teaching_class
+
+
+def _real_enrollment(
+    session: Session,
+    class_id: uuid.UUID,
+    user_id: uuid.UUID,
+    *,
+    status: str = "active",
+) -> TeachingClassStudent:
+    enrollment = TeachingClassStudent(
+        class_id=class_id, user_id=user_id, status=status
+    )
+    session.add(enrollment)
+    session.commit()
+    session.refresh(enrollment)
+    return enrollment
+
+
+def _persisted_node(
+    session: Session, class_id: uuid.UUID, key: str = "web"
+) -> TeachingClassMachineNode:
+    node = _node(class_id, key)
+    session.add(node)
+    session.commit()
+    session.refresh(node)
+    return node
+
+
+def test_class_member_lookups_filter_real_enrollments() -> None:
+    session = make_session()
+    teacher = _real_user(session, UserRole.teacher, full_name="Teacher")
+    student = _real_user(session, UserRole.student, full_name="Student")
+    pending = _real_user(session, UserRole.student, full_name="Pending")
+    other_student = _real_user(session, UserRole.student, full_name="Other")
+
+    class_id = _real_class(session, teacher).id
+    other_class_id = _real_class(session, teacher).id
+    web = _persisted_node(session, class_id)
+    other_web = _persisted_node(session, other_class_id)
+
+    student_enrollment = _real_enrollment(session, class_id, student.id)
+    pending_enrollment = _real_enrollment(session, class_id, pending.id)
+    instructor_enrollment = _real_enrollment(
+        session,
+        class_id,
+        teacher.id,
+        status=INSTRUCTOR_ENROLLMENT_STATUS,
+    )
+    other_enrollment = _real_enrollment(session, other_class_id, other_student.id)
+
+    add_student_machine(session, enrollment=student_enrollment, node=web, vmid=101)
+    add_student_machine(session, enrollment=pending_enrollment, node=web, vmid=None)
+    add_student_machine(session, enrollment=instructor_enrollment, node=web, vmid=102)
+    add_student_machine(session, enrollment=other_enrollment, node=other_web, vmid=103)
+    session.commit()
+
+    by_vmid = svc._class_member_by_vmid(session=session, teaching_class_id=class_id)
+    assert set(by_vmid) == {101}
+    assert by_vmid[101]["user_id"] == str(student.id)
+    assert by_vmid[101]["node_key"] == "web"
+
+    by_node = svc._class_member_by_node_key(session=session, teaching_class_id=class_id)
+    assert set(by_node) == {"web"}
+    assert {(member["user_id"], member["vmid"]) for member in by_node["web"]} == {
+        (str(student.id), 101),
+        (str(pending.id), None),
+    }
+    assert {
+        member["user_id"]: member["machine_status"] for member in by_node["web"]
+    } == {str(student.id): "completed", str(pending.id): "reclaimed"}
+
+
 # ---------------------------------------------------------- target resolution
 
 
@@ -397,21 +596,28 @@ def _resource(user_id: str = "u1", key: str | None = "enc") -> SimpleNamespace:
 
 
 @pytest.mark.parametrize(
-    ("member", "live", "resource", "ip", "key"),
+    ("member", "live", "resource", "ip", "reason_code"),
     [
-        (None, None, None, None, "run.vmid_not_in_class"),
-        (_member(), None, None, None, "run.vmid_not_runnable"),
-        (_member(), {"type": "pool", "status": "running"}, None, None, "x"),
-        (_member(), {"type": "lxc", "status": "stopped"}, None, None, "x"),
-        (_member(), {"type": "lxc", "status": "running"}, None, None, "x"),
+        (None, None, None, None, "vmid_not_in_class"),
+        (_member(), None, None, None, "vmid_not_runnable"),
+        (_member(), {"type": "pool", "status": "running"}, None, None, "vmid_not_runnable"),
+        (_member(), {"type": "lxc", "status": "stopped"}, _resource(), None, "not_running"),
+        (_member(), {"type": "lxc", "status": "running"}, None, None, "vmid_not_registered"),
         (
             _member(),
             {"type": "lxc", "status": "running"},
             _resource(user_id="other"),
             None,
-            "x",
+            "owner_mismatch",
         ),
-        (_member(), {"type": "lxc", "status": "running"}, _resource(), None, "x"),
+        (_member(), {"type": "lxc", "status": "running"}, _resource(), None, "missing_ip"),
+        (
+            _member(),
+            {"type": "lxc", "status": "running"},
+            _resource(key=None),
+            "10.0.0.5",
+            "missing_ssh_key",
+        ),
     ],
 )
 def test_resolve_running_targets_rejections(
@@ -420,12 +626,159 @@ def test_resolve_running_targets_rejections(
     live: Any,
     resource: Any,
     ip: Any,
-    key: str,
+    reason_code: str,
 ) -> None:
     monkeypatch.setattr(svc, "_ensure_linux_executor_capability", lambda *_: None)
-    with pytest.raises(HTTPException) as exc:
+    with pytest.raises(svc.TargetExecutionError) as exc:
         _resolve(monkeypatch, member=member, live=live, resource=resource, ip=ip)
+    assert exc.value.reason_code == reason_code
+
+
+def test_resolve_running_targets_ip_lookup_failure_is_not_missing_ip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(svc, "_ensure_linux_executor_capability", lambda *_: None)
+    monkeypatch.setattr(
+        svc.resource_repo, "get_resource_by_vmid", lambda *, session, vmid: _resource()
+    )
+    monkeypatch.setattr(svc.os_identity_service, "ensure_guest_os", lambda **_: None)
+
+    def boom(**_: Any) -> str:
+        raise svc.TargetIpLookupError("VMID 101 IP 查詢失敗，請稍後再試。")
+
+    monkeypatch.setattr(svc, "resolve_target_ip_address", boom)
+    with pytest.raises(svc.TargetExecutionError) as exc:
+        svc._resolve_running_targets(
+            session=MagicMock(),
+            teaching_class_id=uuid.uuid4(),
+            target_vmids=[101],
+            member_by_vmid={101: _member()},
+            live_by_vmid={101: {"type": "lxc", "status": "running"}},
+        )
+    assert exc.value.reason_code == "ip_lookup_failed"
+    assert "稍後再試" in str(exc.value)
+
+
+def test_resolve_running_targets_http_boundary_keeps_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(svc, "_ensure_linux_executor_capability", lambda *_: None)
+    monkeypatch.setattr(
+        svc.resource_repo, "get_resource_by_vmid", lambda *, session, vmid: _resource(key=None)
+    )
+    monkeypatch.setattr(svc.os_identity_service, "ensure_guest_os", lambda **_: None)
+    monkeypatch.setattr(svc, "resolve_target_ip_address", lambda **_: "10.0.0.5")
+    with pytest.raises(HTTPException) as exc:
+        svc._resolve_running_targets_http(
+            session=MagicMock(),
+            teaching_class_id=uuid.uuid4(),
+            target_vmids=[101],
+            member_by_vmid={101: _member()},
+            live_by_vmid={101: {"type": "lxc", "status": "running"}},
+        )
     assert exc.value.status_code == 400
+    assert "SSH" in str(exc.value.detail)
+
+
+def test_node_target_failure_extracts_dict_message() -> None:
+    failure = svc._node_target_failure(
+        _member(vmid=101),
+        reason_code="unsupported_os",
+        detail={"code": "teacher_judge_unsupported_os", "message": "Windows is not supported"},
+    )
+    assert failure["validation"]["error"] == "Windows is not supported"
+    assert failure["stderr_excerpt"] == "Windows is not supported"
+
+
+def test_resolve_member_targets_keeps_specific_reason_codes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(svc, "_running_resources_by_vmid", lambda: {})
+
+    def fake_resolve(**kwargs: Any) -> list[dict[str, Any]]:
+        vmid = kwargs["target_vmids"][0]
+        if vmid == 101:
+            raise svc.TargetExecutionError("VMID 101 沒有可用 IP。", "missing_ip")
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "teacher_judge_unsupported_os",
+                "message": "Windows is not supported",
+            },
+        )
+
+    monkeypatch.setattr(svc, "_resolve_running_targets", fake_resolve)
+    members = [_member(vmid=101, student_id="s1"), _member(vmid=102, student_id="s2")]
+    targets, failures = svc._resolve_member_targets(
+        session=MagicMock(), teaching_class_id=uuid.uuid4(), members=members
+    )
+    assert targets == []
+    assert [row["reason_code"] for row in failures] == ["missing_ip", "unsupported_os"]
+    assert failures[1]["validation"]["error"] == "Windows is not supported"
+    assert "{" not in failures[1]["stderr_excerpt"]
+
+
+def _member_resolution_events(
+    monkeypatch: pytest.MonkeyPatch, *, fail_first: bool
+) -> tuple[list[str], list[int], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Run the real per-member loop with a stub that writes and flushes once
+    per machine, recording flush/commit event order on the session."""
+    session = make_session()
+    events: list[str] = []
+    commits_at_call: list[int] = []
+
+    def on_flush(sess: Any, _flush_context: Any) -> None:
+        events.append("flush")
+
+    def on_commit(sess: Any) -> None:
+        events.append("commit")
+
+    event.listen(session, "after_flush", on_flush)
+    event.listen(session, "after_commit", on_commit)
+
+    def fake_resolve(**kwargs: Any) -> list[dict[str, Any]]:
+        commits_at_call.append(events.count("commit"))
+        vmid = kwargs["target_vmids"][0]
+        # Simulate the guest-OS / IP-cache write ensure_guest_os makes.
+        session.add(_artifact(teaching_class_id=uuid.uuid4(), name=f"probe-{vmid}"))
+        session.flush()
+        if fail_first and vmid == 101:
+            raise svc.TargetExecutionError("VMID 101 沒有可用 IP。", "missing_ip")
+        return [{"vmid": vmid}]
+
+    monkeypatch.setattr(svc, "_running_resources_by_vmid", lambda: {})
+    monkeypatch.setattr(svc, "_resolve_running_targets", fake_resolve)
+    members = [_member(vmid=101, student_id="s1"), _member(vmid=102, student_id="s2")]
+    targets, failures = svc._resolve_member_targets(
+        session=session, teaching_class_id=uuid.uuid4(), members=members
+    )
+    return events, commits_at_call, targets, failures
+
+
+def test_resolve_member_targets_commits_each_member_before_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events, commits_at_call, targets, failures = _member_resolution_events(
+        monkeypatch, fail_first=False
+    )
+    # Each machine's flush is committed before the next machine is resolved,
+    # so the next machine's PVE / Guest Agent probes do not hold its locks.
+    assert commits_at_call == [0, 1]
+    assert events == ["flush", "commit", "flush", "commit"]
+    assert [target["vmid"] for target in targets] == [101, 102]
+    assert failures == []
+
+
+def test_resolve_member_targets_commits_failed_member(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events, commits_at_call, targets, failures = _member_resolution_events(
+        monkeypatch, fail_first=True
+    )
+    assert commits_at_call == [0, 1]
+    assert events == ["flush", "commit", "flush", "commit"]
+    assert [target["vmid"] for target in targets] == [102]
+    assert [row["reason_code"] for row in failures] == ["missing_ip"]
 
 
 def test_resolve_node_targets_unknown_node(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -555,6 +908,52 @@ def test_attach_peer_contexts_records_each_reason(
     assert targets[9]["runtime_context"]["peers"]["db"]["ip_address"] == "10.0.0.9"
 
 
+def test_attach_peer_contexts_rechecks_stale_stopped_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        svc,
+        "_class_member_by_node_key",
+        lambda **_: {"db": [{"student_id": "s1", "vmid": 201, "user_id": "u"}]},
+    )
+    monkeypatch.setattr(
+        svc,
+        "_running_resources_by_vmid",
+        lambda: {201: {"status": "stopped", "type": "lxc", "node": "pve1"}},
+    )
+    monkeypatch.setattr(
+        svc.resource_repo, "get_resource_by_vmid", lambda **_: SimpleNamespace(user_id="u")
+    )
+    monkeypatch.setattr(svc, "resolve_target_ip_address", lambda **_: "10.0.0.201")
+    monkeypatch.setattr(svc, "check_current_target_power", lambda target: None)
+    targets: list[dict[str, Any]] = [{"student_id": "s1"}]
+    svc._attach_peer_runtime_contexts(
+        session=MagicMock(),
+        teaching_class_id=uuid.uuid4(),
+        executor_node_key="web",
+        peer_node_keys={"db"},
+        targets=targets,
+    )
+    peer = targets[0]["runtime_context"]["peers"]["db"]
+    assert peer == {"ip_address": "10.0.0.201", "resolution_status": "ready", "reason_code": None}
+
+    def unavailable(target: dict[str, Any]) -> None:
+        raise svc.TargetExecutionError("status lookup failed", "vm_status_unavailable")
+
+    monkeypatch.setattr(svc, "check_current_target_power", unavailable)
+    targets = [{"student_id": "s1"}]
+    svc._attach_peer_runtime_contexts(
+        session=MagicMock(),
+        teaching_class_id=uuid.uuid4(),
+        executor_node_key="web",
+        peer_node_keys={"db"},
+        targets=targets,
+    )
+    assert targets[0]["runtime_context"]["peers"]["db"]["reason_code"] == (
+        "peer_status_unavailable"
+    )
+
+
 def test_attach_peer_contexts_tolerates_live_lookup_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -675,9 +1074,8 @@ def test_create_script_run_node_scope_with_preflight_only(
         session=session,
         target_scope=TeacherJudgeScriptRunTargetScope.all_students_on_node,
         target_vmids=None,
-        commit=False,
     )
-    assert session.flushed and not session.committed
+    assert session.committed
     assert public.result_summary_json == {"preflight_failed": 1}
     target = public.target_results_json["targets"][0]
     assert target["status"] == failure["status"]
@@ -694,6 +1092,44 @@ def test_create_script_run_legacy_vmids(monkeypatch: pytest.MonkeyPatch) -> None
         target_vmids=[1],
     )
     assert public.progress_json["targets"][0]["status"] == "queued"
+
+
+def test_create_script_run_blocked_by_active_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    artifact = _artifact(rubric_snapshot_json={"items": []}, session_id=uuid.uuid4())
+    monkeypatch.setattr(svc, "_resolve_running_targets", lambda **_: [_target(1)])
+    session = _QueueSession([SimpleNamespace(id=uuid.uuid4())], artifact=artifact)
+    with pytest.raises(HTTPException) as exc:
+        _create(
+            monkeypatch,
+            artifact,
+            session=session,
+            target_scope=TeacherJudgeScriptRunTargetScope.all_with_vm,
+            target_vmids=[1],
+        )
+    assert exc.value.status_code == 409
+    assert exc.value.detail["code"] == "teacher_judge_batch_active"
+
+
+def test_create_script_run_blocked_by_active_standalone_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    artifact = _artifact(rubric_snapshot_json={"items": []}, session_id=uuid.uuid4())
+    monkeypatch.setattr(svc, "_resolve_running_targets", lambda **_: [_target(1)])
+    session = _QueueSession(
+        [], [SimpleNamespace(id=uuid.uuid4())], artifact=artifact
+    )
+    with pytest.raises(HTTPException) as exc:
+        _create(
+            monkeypatch,
+            artifact,
+            session=session,
+            target_scope=TeacherJudgeScriptRunTargetScope.all_with_vm,
+            target_vmids=[1],
+        )
+    assert exc.value.status_code == 409
+    assert exc.value.detail["code"] == "teacher_judge_run_active"
 
 
 def test_create_script_run_needs_some_target(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -738,6 +1174,288 @@ def test_coverage_mapping_and_projection_tolerate_bad_shapes() -> None:
         display_labels={},
     )
     assert projected["items"][0]["missing_check_ids"] == ["c1"]
+
+
+def _deep_nested_list(depth: int) -> list[Any]:
+    root: list[Any] = []
+    current = root
+    for _ in range(depth):
+        inner: list[Any] = []
+        current.append(inner)
+        current = inner
+    return root
+
+
+def test_project_run_items_drops_undeclared_check_fields_and_cleans_surrogates() -> None:
+    artifact = _artifact(
+        policy_check_result_json={
+            "coverage": {"mappings": [{"check_id": "c1", "rubric_item_ids": ["i1"]}]}
+        },
+        rubric_snapshot_json={"items": [{"id": "i1", "title": "Item 1"}]},
+    )
+    target_result = {
+        "status": "completed",
+        "parsed_result": {
+            "checks": [
+                {
+                    "id": "c1",
+                    "title": "Check 1",
+                    "status": "pass",
+                    "evidence": "ok \ud800",
+                    "raw": "raw",
+                    "x": "\ud800",
+                    "deep": _deep_nested_list(300),
+                },
+                {"id": "c2", "status": "pass", "x": "\ud800"},
+            ]
+        },
+    }
+    projected = svc.project_run_items(
+        artifact=artifact, target_result=target_result, display_labels={}
+    )
+    assert projected["items"][0]["checks"] == [
+        {
+            "id": "c1",
+            "title": "Check 1",
+            "status": "pass",
+            "evidence": "ok \ufffd",
+            "raw": "raw",
+        }
+    ]
+    assert projected["unmapped_checks"] == [{"id": "c2", "status": "pass"}]
+    assert "\ud800" not in __import__("json").dumps(projected, ensure_ascii=False)
+    # Projection must not mutate the stored check.
+    assert target_result["parsed_result"]["checks"][0]["x"] == "\ud800"
+
+
+def test_run_to_public_sanitizes_stored_parsed_result_and_keeps_teacher_review_ip() -> None:
+    artifact = _artifact()
+    run = _run(
+        artifact,
+        target_snapshot_json={
+            "targets": [
+                {
+                    "runtime_context": {
+                        "peers": {"web": {"ip_address": "10.0.0.12"}}
+                    }
+                }
+            ]
+        },
+        target_results_json={
+            "targets": [
+                {
+                    "vmid": 101,
+                    "status": "completed",
+                    "stdout_excerpt": "ping 10.0.0.12",
+                    "teacher_review": {
+                        "feedback": "請確認 10.0.0.12 的 5432 有開",
+                        "decisions": {},
+                    },
+                    "parsed_result": {
+                        "schema_version": "teacher_judge_result.v1",
+                        "summary": "done \ud800",
+                        "checks": [
+                            {
+                                "id": "c1",
+                                "status": "pass",
+                                "evidence": "10.0.0.12 ok",
+                                "x": _deep_nested_list(300),
+                            }
+                        ],
+                        "errors": ["bad \ud800"],
+                        "unknown_top": _deep_nested_list(300),
+                    },
+                }
+            ]
+        },
+    )
+    public = svc.run_to_public(run)
+    target = public.target_results_json["targets"][0]
+    assert target["teacher_review"]["feedback"] == "請確認 10.0.0.12 的 5432 有開"
+    assert target["stdout_excerpt"] == "ping <peer-ip>"
+    assert target["parsed_result"] == {
+        "schema_version": "teacher_judge_result.v1",
+        "summary": "done \ufffd",
+        "checks": [{"id": "c1", "status": "pass", "evidence": "<peer-ip> ok"}],
+        "errors": ["bad \ufffd"],
+    }
+    # The public model must serialize without raising on the bad input.
+    assert public.model_dump_json()
+
+
+def test_redact_peer_ips_preserves_teacher_review_nested() -> None:
+    value = {
+        "targets": [
+            {
+                "teacher_review": {"feedback": "ping 10.0.0.1"},
+                "evidence": "ping 10.0.0.1",
+            }
+        ],
+        "other": "ping 10.0.0.1",
+    }
+    redacted = svc._redact_peer_ips(value, {"10.0.0.1"})
+    assert redacted["targets"][0]["teacher_review"]["feedback"] == "ping 10.0.0.1"
+    assert redacted["targets"][0]["evidence"] == "ping <peer-ip>"
+    assert redacted["other"] == "ping <peer-ip>"
+    assert value["targets"][0]["teacher_review"]["feedback"] == "ping 10.0.0.1"
+
+
+def test_prepare_script_run_batch_survives_rollback_during_second_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = make_session()
+    batch_id = uuid.uuid4()
+    class_id = uuid.uuid4()
+    run_ids: list[uuid.UUID] = []
+    for vmid in (1001, 1002):
+        artifact = _artifact(teaching_class_id=class_id, target_node_key="web")
+        session.add(artifact)
+        run = TeacherJudgeScriptRun(
+            artifact_id=artifact.id,
+            run_batch_id=batch_id,
+            status=TeacherJudgeScriptRunStatus.pending,
+            progress_json={"stage": "preparing", "total": 1, "done": 0, "targets": []},
+            target_snapshot_json={
+                "target_node_key": "web",
+                "targets": [
+                    {
+                        "vmid": vmid,
+                        "student_id": f"s{vmid}",
+                        "node_key": "web",
+                        "user": {
+                            "id": f"u{vmid}",
+                            "email": "a@example.edu",
+                            "full_name": "A",
+                        },
+                    }
+                ],
+                "preflight_results": [],
+            },
+            result_summary_json={},
+        )
+        session.add(run)
+        run_ids.append(run.id)
+    session.commit()
+
+    calls: list[int] = []
+
+    def fake_resolve(**kwargs: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        members = kwargs["members"]
+        vmid = members[0]["vmid"]
+        calls.append(vmid)
+        if len(calls) == 2:
+            # Simulate sync_ip_cache rolling back the shared session.
+            kwargs["session"].rollback()
+        return [
+            {
+                "vmid": vmid,
+                "student_id": f"s{vmid}",
+                "node_key": "web",
+                "user": {"id": f"u{vmid}", "email": "a@example.edu", "full_name": "A"},
+            }
+        ], []
+
+    monkeypatch.setattr(svc, "_resolve_member_targets", fake_resolve)
+    svc.prepare_script_run_batch(session, batch_id)
+    session.expire_all()
+    for run_id in run_ids:
+        run = session.get(TeacherJudgeScriptRun, run_id)
+        assert run is not None
+        assert run.prepared_at is not None
+        assert run.progress_json["stage"] == "pending_executor"
+
+
+def test_prepare_script_run_batch_commits_work_session_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = make_session()
+    batch_id = uuid.uuid4()
+    class_id = uuid.uuid4()
+    artifact = _artifact(teaching_class_id=class_id, target_node_key="web")
+    session.add(artifact)
+    session.add(
+        TeacherJudgeScriptRun(
+            artifact_id=artifact.id,
+            run_batch_id=batch_id,
+            status=TeacherJudgeScriptRunStatus.pending,
+            progress_json={"stage": "preparing", "total": 1, "done": 0, "targets": []},
+            target_snapshot_json={
+                "target_node_key": "web",
+                "targets": [
+                    {
+                        "vmid": 1001,
+                        "student_id": "s1001",
+                        "node_key": "web",
+                        "user": {
+                            "id": "u1001",
+                            "email": "a@example.edu",
+                            "full_name": "A",
+                        },
+                    }
+                ],
+                "preflight_results": [],
+            },
+            result_summary_json={},
+        )
+    )
+    session.commit()
+
+    written_ids: list[uuid.UUID] = []
+
+    def fake_resolve(**kwargs: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        work_session = kwargs["session"]
+        probe = _artifact(teaching_class_id=class_id, name="probe")
+        work_session.add(probe)
+        work_session.flush()
+        written_ids.append(probe.id)
+        return [
+            {
+                "vmid": 1001,
+                "student_id": "s1001",
+                "node_key": "web",
+                "user": {"id": "u1001", "email": "a@example.edu", "full_name": "A"},
+            }
+        ], []
+
+    monkeypatch.setattr(svc, "_resolve_member_targets", fake_resolve)
+    svc.prepare_script_run_batch(session, batch_id)
+
+    # The stub never commits; only prepare's work_session.commit() can make
+    # the row visible to a fresh session.
+    assert written_ids
+    with Session(session.get_bind()) as other:
+        for written_id in written_ids:
+            assert other.get(TeacherJudgeScriptArtifact, written_id) is not None
+
+
+def test_run_error_message_keys_exist_in_all_locales() -> None:
+    import json
+    from pathlib import Path
+
+    keys = [
+        "run.script_run_not_found",
+        "run.review_result_incomplete",
+        "run.target_node_not_in_class",
+        "run.node_has_no_student_machines",
+        "run.student_machine_no_vmid",
+        "run.batch_active",
+        "run.single_run_active",
+        "run.mixed_target_nodes",
+        "run.target_node_mismatch",
+        "run.target_node_mismatch_manual",
+        "run.target_node_mismatch_legacy",
+        "run.run_batch_not_found",
+        "run.script_set_no_executable_children",
+        "run.batch_already_accepted",
+        "run.artifact_set_not_approved",
+        "artifact.script_set_not_found",
+    ]
+    root = Path(__file__).resolve().parents[3] / "app" / "locales"
+    for lang in ("zh-TW", "en", "ja"):
+        catalog: dict[str, str] = {}
+        for path in sorted((root / lang).glob("*.json")):
+            catalog.update(json.loads(path.read_text(encoding="utf-8")))
+        assert not [key for key in keys if key not in catalog], lang
 
 
 # ---------------------------------------------------------- batches (sqlite)
@@ -836,6 +1554,7 @@ def test_create_script_run_batch_paths(monkeypatch: pytest.MonkeyPatch) -> None:
             started_by=None,
         )
     assert exc.value.status_code == 409
+    assert exc.value.detail["code"] == "teacher_judge_artifact_set_not_approved"
 
     artifact.status = TeacherJudgeScriptStatus.approved
     session.add(artifact)
@@ -867,3 +1586,37 @@ def test_create_script_run_batch_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert result.status == "pending"
     assert result.session_id == str(session_id)
+
+
+def test_create_script_run_batch_blocked_by_active_standalone_run() -> None:
+    session = make_session()
+    session_id = uuid.uuid4()
+    class_id = uuid.uuid4()
+    artifact = _artifact(
+        teaching_class_id=class_id, session_id=session_id, target_node_key="web"
+    )
+    session.add(artifact)
+    session.commit()
+    set_id = uuid.uuid4()
+    artifact.artifact_set_id = set_id
+    activate_script(session, artifact)
+    session.add(artifact)
+    session.commit()
+    session.add(
+        TeacherJudgeScriptRun(
+            artifact_id=artifact.id,
+            status=TeacherJudgeScriptRunStatus.pending,
+        )
+    )
+    session.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        svc.create_script_run_batch(
+            session=session,
+            teaching_class_id=class_id,
+            artifact_set_id=set_id,
+            started_by=None,
+            session_id=session_id,
+        )
+    assert exc.value.status_code == 409
+    assert exc.value.detail["code"] == "teacher_judge_run_active"

@@ -6,13 +6,18 @@ from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi import UploadFile
+from sqlalchemy import event
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
+from app.api.routes import course_environments as routes
 from app.core.i18n import t
+from app.core.request_context import RequestContext, set_request_context
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
     AuditLog,
@@ -32,6 +37,7 @@ from app.models import (
 from app.models.trash import get_with_trashed
 from app.models.vm_template import VMTemplateVisibility
 from app.schemas.course_environment import (
+    EnvironmentBasicsIn,
     EnvironmentCreate,
     EnvironmentDraftIn,
     EnvironmentEdgeIn,
@@ -231,6 +237,16 @@ def test_custom_qemu_source_requires_visible_ready_template(db: Session) -> None
         )
 
 
+def test_custom_qemu_source_rejects_lxc_template(db: Session) -> None:
+    # 節點說是 qemu、卻填了 LXC 平台範本的 VMID：存檔與發布都要擋下，
+    # 否則建置時會把 LXC 範本當成虛擬機範本去克隆
+    _template(db, pve_vmid=7101, resource_type="LXC")
+    with pytest.raises(BadRequestError):
+        svc.validate_custom_source(
+            db, _node(source_type="custom", custom_image_ref="7101"), TEACHER
+        )
+
+
 def test_custom_lxc_source_must_exist_on_cluster(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -346,6 +362,205 @@ def test_create_and_save_draft(db: Session) -> None:
     assert saved["draft_data"]["configuration"] == {"name": "Second"}
 
 
+def test_create_draft_syncs_name_onto_environment_row(db: Session) -> None:
+    created = svc.create_draft(db, TEACHER, _draft({"name": "  Linux 實驗  "}))
+    assert created["name"] == "Linux 實驗"
+    environment = db.get(CourseEnvironment, created["id"])
+    assert environment is not None
+    assert environment.name == "Linux 實驗"
+
+
+def test_create_draft_falls_back_to_editor_name(db: Session) -> None:
+    created = svc.create_draft(
+        db,
+        TEACHER,
+        EnvironmentDraftIn(configuration={}, editor={"name": "Editor Name"}),
+    )
+    assert created["name"] == "Editor Name"
+
+
+def test_save_draft_syncs_name_and_preserves_it_when_blank(db: Session) -> None:
+    environment, _ = _environment(db)
+    svc.save_draft(db, environment, _draft({"name": "Second"}))
+    assert environment.name == "Second"
+    # 未完成的草稿名稱是空白時，環境列的舊名稱不被清掉
+    svc.save_draft(
+        db,
+        environment,
+        EnvironmentDraftIn(
+            configuration={"name": "   "}, editor={"name": "   "}
+        ),
+    )
+    assert environment.name == "Second"
+
+
+def test_create_draft_retry_with_request_id_reuses_environment(db: Session) -> None:
+    request_id = uuid.uuid4()
+    first = svc.create_draft(
+        db,
+        TEACHER,
+        EnvironmentDraftIn(
+            configuration={"name": "First"},
+            editor={"name": "First"},
+            draft_id=request_id,
+        ),
+    )
+    second = svc.create_draft(
+        db,
+        TEACHER,
+        EnvironmentDraftIn(
+            configuration={"name": "Second"},
+            editor={"name": "Second"},
+            draft_id=request_id,
+        ),
+    )
+    assert second["id"] == first["id"]
+    assert len(db.exec(select(CourseEnvironment)).all()) == 1
+    assert second["draft_data"]["configuration"] == {"name": "Second"}
+    environment = db.get(CourseEnvironment, first["id"])
+    assert environment is not None
+    assert environment.name == "Second"
+
+
+def test_create_draft_retry_only_matches_the_same_owner(db: Session) -> None:
+    request_id = uuid.uuid4()
+    body = EnvironmentDraftIn(
+        configuration={"name": "Shared request"}, editor={}, draft_id=request_id
+    )
+    first = svc.create_draft(db, TEACHER, body)
+    second = svc.create_draft(db, OTHER, body)
+    assert second["id"] != first["id"]
+
+
+def test_create_draft_without_request_id_creates_new_each_time(db: Session) -> None:
+    first = svc.create_draft(db, TEACHER, _draft())
+    second = svc.create_draft(db, TEACHER, _draft())
+    assert second["id"] != first["id"]
+
+
+def test_route_create_draft_retry_with_random_request_id_reuses_environment(
+    db: Session,
+) -> None:
+    # 路由先拿 draft_id 當環境主鍵查（查不到），重試的去重在服務裡
+    request_id = uuid.uuid4()
+    body = EnvironmentDraftIn(
+        configuration={"name": "First"}, editor={}, draft_id=request_id
+    )
+    first = routes.create_environment_draft(body, db, TEACHER)
+    second = routes.create_environment_draft(
+        EnvironmentDraftIn(
+            configuration={"name": "Second"}, editor={}, draft_id=request_id
+        ),
+        db,
+        TEACHER,
+    )
+    assert second["id"] == first["id"]
+    assert len(db.exec(select(CourseEnvironment)).all()) == 1
+
+
+def test_create_draft_persists_request_id_on_the_environment_row(db: Session) -> None:
+    request_id = uuid.uuid4()
+    created = svc.create_draft(
+        db,
+        TEACHER,
+        EnvironmentDraftIn(
+            configuration={"name": "First"}, editor={}, draft_id=request_id
+        ),
+    )
+    environment = db.get(CourseEnvironment, created["id"])
+    assert environment is not None
+    assert environment.draft_request_id == request_id
+    # 主鍵仍由伺服器產生，不是前端帶的識別碼
+    assert environment.id != request_id
+
+
+def test_create_draft_with_trashed_request_id_creates_a_new_environment(
+    db: Session,
+) -> None:
+    request_id = uuid.uuid4()
+    first = svc.create_draft(
+        db,
+        TEACHER,
+        EnvironmentDraftIn(
+            configuration={"name": "First"}, editor={}, draft_id=request_id
+        ),
+    )
+    environment = db.get(CourseEnvironment, first["id"])
+    assert environment is not None
+    environment.trashed_at = datetime.now(UTC)
+    db.add(environment)
+    db.commit()
+
+    second = svc.create_draft(
+        db,
+        TEACHER,
+        EnvironmentDraftIn(
+            configuration={"name": "Second"}, editor={}, draft_id=request_id
+        ),
+    )
+    assert second["id"] != first["id"]
+    assert len(db.exec(select(CourseEnvironment)).all()) == 1
+    new_environment = db.get(CourseEnvironment, second["id"])
+    assert new_environment is not None
+    assert new_environment.draft_request_id == request_id
+    trashed = get_with_trashed(db, CourseEnvironment, first["id"])
+    assert trashed is not None
+    assert trashed.trashed_at is not None
+
+
+def test_create_draft_unique_conflict_after_precheck_returns_existing(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request_id = uuid.uuid4()
+    first = svc.create_draft(
+        db,
+        TEACHER,
+        EnvironmentDraftIn(
+            configuration={"name": "First"}, editor={}, draft_id=request_id
+        ),
+    )
+    original_find = svc._find_draft_by_request_id
+    calls = {"count": 0}
+
+    def flaky_find(session, owner, draft_id):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return None
+        return original_find(session, owner, draft_id)
+
+    monkeypatch.setattr(svc, "_find_draft_by_request_id", flaky_find)
+    second = svc.create_draft(
+        db,
+        TEACHER,
+        EnvironmentDraftIn(
+            configuration={"name": "Second"}, editor={}, draft_id=request_id
+        ),
+    )
+    assert second["id"] == first["id"]
+    assert second["draft_data"]["configuration"] == {"name": "Second"}
+    assert len(db.exec(select(CourseEnvironment)).all()) == 1
+    assert calls["count"] >= 2
+
+
+def test_create_draft_integrity_error_without_existing_reraises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    session = Mock()
+    session.commit.side_effect = IntegrityError("INSERT", {}, Exception("unique"))
+    monkeypatch.setattr(
+        svc, "_find_draft_by_request_id", lambda *args, **kwargs: None
+    )
+    with pytest.raises(IntegrityError):
+        svc.create_draft(
+            session,
+            TEACHER,
+            EnvironmentDraftIn(configuration={}, editor={}, draft_id=uuid.uuid4()),
+        )
+    session.rollback.assert_called_once()
+
+
 def test_update_environment(db: Session) -> None:
     environment, version = _environment(db, draft_data={"configuration": {}})
     result = svc.update_environment(db, environment, _body(db), ADMIN)
@@ -354,6 +569,63 @@ def test_update_environment(db: Session) -> None:
     assert result["usage_scope"] == "both"
     assert version.draft_data is None
     assert len(result["nodes"]) == 2
+
+
+def test_update_environment_preserves_max_when_omitted(db: Session) -> None:
+    environment, _ = _environment(db)
+    environment.max_concurrent_sessions = 10
+    db.commit()
+    svc.update_environment(db, environment, _body(db), ADMIN)
+    assert environment.max_concurrent_sessions == 10
+
+
+def test_update_environment_sets_and_clears_max_when_explicit(db: Session) -> None:
+    environment, _ = _environment(db)
+    environment.max_concurrent_sessions = 10
+    db.commit()
+    svc.update_environment(
+        db, environment, _body(db, max_concurrent_sessions=5), ADMIN
+    )
+    assert environment.max_concurrent_sessions == 5
+    svc.update_environment(
+        db, environment, _body(db, max_concurrent_sessions=None), ADMIN
+    )
+    assert environment.max_concurrent_sessions is None
+
+
+def test_publish_draft_with_null_max_preserves_cap(db: Session) -> None:
+    template = _template(db)
+    environment, _ = _environment(
+        db,
+        draft_data=_draft(
+            {
+                "name": "Lab",
+                "max_concurrent_sessions": None,
+                "nodes": [_node(template.id).model_dump(mode="json")],
+            }
+        ).model_dump(mode="json"),
+    )
+    environment.max_concurrent_sessions = 10
+    db.commit()
+    result = svc.publish(db, environment, TEACHER)
+    assert result["status"] == CourseEnvironmentVersionStatus.published
+    assert environment.max_concurrent_sessions == 10
+
+
+def test_publish_draft_with_explicit_max_sets_cap(db: Session) -> None:
+    template = _template(db)
+    environment, _ = _environment(
+        db,
+        draft_data=_draft(
+            {
+                "name": "Lab",
+                "max_concurrent_sessions": 7,
+                "nodes": [_node(template.id).model_dump(mode="json")],
+            }
+        ).model_dump(mode="json"),
+    )
+    svc.publish(db, environment, TEACHER)
+    assert environment.max_concurrent_sessions == 7
 
 
 def test_update_environment_refuses_published_version(db: Session) -> None:
@@ -557,3 +829,197 @@ def test_delete_environment_removes_versions_and_files(
     assert db.exec(select(CourseEnvironmentVersion)).all() == []
     assert db.exec(select(CourseEnvironmentNode)).all() == []
     assert not (file_root / "doc.bin").exists()
+
+
+# --- 寫入鎖定、全空白名稱與孤兒檔案 -----------------------------------------
+
+
+def test_latest_version_for_update_issues_a_locked_query() -> None:
+    version = CourseEnvironmentVersion(
+        environment_id=uuid.uuid4(), version=2
+    )
+    session = Mock()
+    session.exec.return_value.first.return_value = version
+
+    assert (
+        svc.latest_version(
+            session, SimpleNamespace(id=version.environment_id), for_update=True
+        )
+        is version
+    )
+    statement = session.exec.call_args.args[0]
+    assert "FOR UPDATE" in str(statement.compile(dialect=postgresql.dialect()))
+    assert statement._execution_options.get("populate_existing") is True
+
+
+def test_latest_version_for_update_missing_raises() -> None:
+    session = Mock()
+    session.exec.return_value.first.return_value = None
+    with pytest.raises(NotFoundError):
+        svc.latest_version(session, SimpleNamespace(id=uuid.uuid4()), for_update=True)
+
+
+def test_delete_environment_locks_row_before_checking_references(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """刪除前要先鎖住環境列：launch 也鎖同一列才寫練習，兩邊才不會同時成功。"""
+    environment = CourseEnvironment(owner_id=TEACHER.id, name="Env")
+    session = Mock()
+    session.exec.return_value.one_or_none.return_value = environment
+    checked: list[CourseEnvironment] = []
+    monkeypatch.setattr(
+        svc, "_require_unreferenced", lambda _session, env: checked.append(env)
+    )
+    trashed: list[CourseEnvironment] = []
+    monkeypatch.setattr(svc, "mark_trashed", lambda env, **_kw: trashed.append(env))
+    monkeypatch.setattr(svc.audit_service, "log_action", lambda **_kw: None)
+
+    svc.delete_environment(session, environment, actor_id=TEACHER.id)
+
+    statement = session.exec.call_args.args[0]
+    assert "FOR UPDATE" in str(statement.compile(dialect=postgresql.dialect()))
+    assert statement._execution_options.get("populate_existing") is True
+    # 引用檢查與標記回收桶都用鎖到的列，不是呼叫端先載入的舊物件
+    assert checked == [environment]
+    assert trashed == [environment]
+    session.commit.assert_called_once()
+
+
+def test_delete_environment_refuses_when_row_is_already_gone() -> None:
+    # 鎖不到列（已被移進回收桶、一般查詢已過濾掉）時不要再檢查引用
+    session = Mock()
+    session.exec.return_value.one_or_none.return_value = None
+    with pytest.raises(NotFoundError):
+        svc.delete_environment(
+            session,
+            SimpleNamespace(id=uuid.uuid4()),
+            actor_id=TEACHER.id,
+        )
+
+
+def test_create_environment_rejects_blank_name(db: Session) -> None:
+    with pytest.raises(BadRequestError):
+        svc.create_environment(db, TEACHER, _body(db, name="   "))
+    assert db.exec(select(CourseEnvironment)).all() == []
+
+
+def test_update_environment_rejects_blank_name(db: Session) -> None:
+    environment, _ = _environment(db)
+    with pytest.raises(BadRequestError):
+        svc.update_environment(db, environment, _body(db, name="   "), TEACHER)
+    assert environment.name == "Env"
+
+
+def test_update_basics_rejects_blank_name(db: Session) -> None:
+    environment, _ = _environment(db)
+    with pytest.raises(BadRequestError):
+        svc.update_basics(
+            db,
+            environment,
+            EnvironmentBasicsIn(name="   ", usage_scope="course"),
+        )
+    assert environment.name == "Env"
+
+
+def test_update_basics_locks_version_before_updating_environment(db: Session) -> None:
+    environment, _ = _environment(db)
+    statements: list[str] = []
+
+    def record(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        svc.update_basics(
+            db,
+            environment,
+            EnvironmentBasicsIn(
+                name="Renamed", description="desc", usage_scope="both"
+            ),
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    version_select = next(
+        index
+        for index, statement in enumerate(statements)
+        if statement.lstrip().upper().startswith("SELECT")
+        and "course_environment_versions" in statement
+    )
+    environment_update = next(
+        index
+        for index, statement in enumerate(statements)
+        if statement.lstrip().upper().startswith("UPDATE")
+        and "course_environments" in statement
+    )
+    assert version_select < environment_update
+
+
+def test_publish_without_draft_rejects_blank_environment_name(db: Session) -> None:
+    environment, version = _environment(db)
+    svc.replace_configuration(db, version, _body(db), owner=TEACHER)
+    db.commit()
+    environment.name = "   "
+    db.commit()
+
+    with pytest.raises(BadRequestError):
+        svc.publish(db, environment, TEACHER)
+    assert version.status == CourseEnvironmentVersionStatus.draft
+
+
+def test_record_file_removes_blob_when_commit_fails(file_root: Path) -> None:
+    class FailingSession:
+        def __init__(self) -> None:
+            self.rolled_back = False
+
+        def add(self, _row) -> None:
+            pass
+
+        def commit(self) -> None:
+            raise RuntimeError("db down")
+
+        def rollback(self) -> None:
+            self.rolled_back = True
+
+    storage_key = "orphan.bin"
+    (file_root / storage_key).write_bytes(b"x")
+    session = FailingSession()
+    environment = SimpleNamespace(id=uuid.uuid4(), updated_at=None)
+
+    with pytest.raises(RuntimeError, match="db down"):
+        svc._record_file(
+            session,
+            environment,
+            file_id=uuid.uuid4(),
+            filename="a.pdf",
+            storage_key=storage_key,
+            size_bytes=1,
+            uploaded_by=TEACHER,
+        )
+    assert session.rolled_back
+    assert not (file_root / storage_key).exists()
+
+
+def test_delete_blocked_uses_localized_reason_separator(db: Session) -> None:
+    environment, version = _environment(db)
+    _teaching_class(db, version.id)
+    db.add(
+        QuickPracticeSession(
+            user_id=TEACHER.id,
+            environment_version_id=version.id,
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+    )
+    db.commit()
+
+    set_request_context(RequestContext(language="en"))
+    try:
+        with pytest.raises(BadRequestError) as caught:
+            svc.delete_environment(db, environment, actor_id=TEACHER.id)
+    finally:
+        set_request_context(RequestContext())
+
+    message = str(caught.value)
+    assert "、" not in message
+    assert "in use by 1 class(es); referenced by 1 quick-practice record(s)" in message

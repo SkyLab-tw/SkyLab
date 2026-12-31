@@ -122,6 +122,33 @@ def test_ldap_login_is_limited_per_account(harness: dict[str, Any]) -> None:
     assert asyncio.run(login_routes.login_ldap(session=None, body=other)) == "token"  # type: ignore[arg-type]
 
 
+def test_ldap_login_whitespace_and_case_variants_share_quota(
+    harness: dict[str, Any],
+) -> None:
+    # 帳號前後多加空白、改大小寫仍是同一個帳號，不能繞過依帳號上限：
+    # 前綴 "ldap:" 加在帳號前面之後，帳號開頭的空白會留在字串中間，
+    # 限流器只 strip 兩端，所以路由必須先正規化帳號再加前綴。
+    limit = settings.LOGIN_RATE_LIMIT_PER_ACCOUNT
+    for _ in range(limit):
+        asyncio.run(
+            login_routes.login_ldap(
+                session=None,  # type: ignore[arg-type]
+                body=LdapLoginRequest(username="s1234", password="pw"),
+            )
+        )
+    for variant in ("  s1234", "s1234  ", " S1234 ", "  S1234"):
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(
+                login_routes.login_ldap(
+                    session=None,  # type: ignore[arg-type]
+                    body=LdapLoginRequest(username=variant, password="pw"),
+                )
+            )
+        assert exc.value.status_code == 429
+    # 被擋下的那幾次沒有走到真正的驗證，且送給目錄的都是正規化後的帳號
+    assert harness["logins"] == ["ldap:s1234"] * limit
+
+
 def test_password_recovery_limited_per_email(harness: dict[str, Any]) -> None:
     for _ in range(3):
         asyncio.run(login_routes.recover_password(email="a@example.com", session=None))  # type: ignore[arg-type]

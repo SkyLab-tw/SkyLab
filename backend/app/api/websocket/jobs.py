@@ -16,12 +16,41 @@ from sqlmodel import Session
 
 from app.api.deps.auth import get_ws_current_user
 from app.core.db import engine, run_db_in_threadpool
+from app.core.request_context import (
+    RequestContext,
+    get_request_context,
+    resolve_language,
+    set_request_context,
+)
 from app.models import User
 from app.schemas.jobs import JobsListResponse
 from app.services.course import reminder_service
 from app.services.jobs import jobs_service
 
 logger = logging.getLogger(__name__)
+
+
+def _apply_ws_language(websocket: WebSocket) -> None:
+    """網址帶 ``lang`` 時優先採用前端選的介面語言，而不是瀏覽器的 Accept-Language。
+
+    瀏覽器 WebSocket 不能自訂標頭，middleware 從 Accept-Language 算出的語言
+    只代表瀏覽器；前端在連線網址帶上 ``i18n.language``，這裡覆寫上下文後，
+    後續經 threadpool 輪詢的 ``t()``（提醒文字）才會用使用者選的語言。
+    沒帶 ``lang``（舊版前端）時維持原本的瀏覽器語言行為。
+    """
+    params = getattr(websocket, "query_params", None) or {}
+    lang = params.get("lang") if hasattr(params, "get") else None
+    if not lang:
+        return
+    current = get_request_context()
+    set_request_context(
+        RequestContext(
+            ip_address=current.ip_address,
+            user_agent=current.user_agent,
+            language=resolve_language(lang),
+            request_id=current.request_id,
+        )
+    )
 
 
 _SNAPSHOT_INTERVAL_SECONDS = 3.0
@@ -122,6 +151,7 @@ async def _wait_for_client(websocket: WebSocket) -> None:
 
 
 async def jobs_ws_proxy(websocket: WebSocket, token: str) -> None:
+    _apply_ws_language(websocket)
     user, session = await get_ws_current_user(websocket, token=token)
     # eagerly load before entering the loop：之後每輪只用 id 重新查使用者
     user_email = user.email

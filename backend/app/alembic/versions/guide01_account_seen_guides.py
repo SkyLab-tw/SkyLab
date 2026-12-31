@@ -13,6 +13,26 @@ branch_labels = None
 depends_on = None
 
 
+def _current_timeout(name: str) -> str | None:
+    value = (
+        op.get_bind()
+        .execute(sa.text(f"SELECT current_setting('{name}', true)"))
+        .scalar_one()
+    )
+    return str(value) if value is not None else None
+
+
+def _restore_timeout(name: str, value: str | None) -> None:
+    # Restore the caller's setting, not DEFAULT: an outer transaction (for
+    # example scripts/upgrade_user_guide_schema.py) may have set the same
+    # timeouts before invoking this migration and still needs them.
+    if not value:
+        # DEFAULT is a keyword here, not a string literal.
+        op.execute(f"SET LOCAL {name} = DEFAULT")
+        return
+    op.execute(f"SET LOCAL {name} = '{value.replace(chr(39), chr(39) * 2)}'")
+
+
 def upgrade() -> None:
     context = op.get_context()
     if not context.as_sql:
@@ -25,7 +45,15 @@ def upgrade() -> None:
                 )
             return
 
-    if context.dialect.name == "postgresql":
+    # SET LOCAL lasts until the surrounding transaction commits.  Without
+    # restoring it here, every migration after this one in the same
+    # ``upgrade head`` run would inherit the 2s/10s limits.
+    previous_timeouts: dict[str, str | None] | None = None
+    if context.dialect.name == "postgresql" and not context.as_sql:
+        previous_timeouts = {
+            "lock_timeout": _current_timeout("lock_timeout"),
+            "statement_timeout": _current_timeout("statement_timeout"),
+        }
         # Fail promptly instead of queuing a DDL lock that blocks sign-ins.
         op.execute("SET LOCAL lock_timeout = '2s'")
         op.execute("SET LOCAL statement_timeout = '10s'")
@@ -47,6 +75,13 @@ def upgrade() -> None:
             existing_nullable=False,
             server_default=sa.text("'[]'"),
         )
+    # Restore only after the DDL succeeds. If the DDL fails, the
+    # surrounding transaction is aborted and rolling it back already
+    # discards the SET LOCAL values, so a restore here would only mask
+    # the original error with a follow-on failure.
+    if previous_timeouts is not None:
+        for name, value in previous_timeouts.items():
+            _restore_timeout(name, value)
 
 
 def downgrade() -> None:

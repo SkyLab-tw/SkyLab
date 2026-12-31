@@ -6,7 +6,7 @@ import logging
 import uuid
 from collections.abc import Sequence
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from sqlmodel import Session, col, select
@@ -122,7 +122,7 @@ def validate_schedule(start_date: date, end_date: date, slots: Sequence[Slot]) -
         raise BadRequestError(
             t(_SLOT_PROBLEM_KEYS[problem], max=class_schedule.MAX_SLOTS)
         )
-    validate_schedule_span(start_date, end_date)
+    validate_schedule_span(start_date, end_date, slots)
     if not class_schedule.list_meetings(start_date, end_date, slots, max_weeks=1):
         raise BadRequestError(t("teachingClasses.scheduleHasNoSessions"))
 
@@ -145,16 +145,56 @@ def ensure_schedule_not_ended(
         raise BadRequestError(t("teachingClasses.scheduleAlreadyEnded"))
 
 
-def validate_schedule_span(start_date: date, end_date: date) -> None:
+def validate_schedule_span(
+    start_date: date,
+    end_date: date,
+    slots: Sequence[Slot] | None = None,
+) -> None:
     """課程期間上限兩年。
 
     每一週都會寫一列 teaching_class_weeks，日期範圍沒有上限的話，
     一個手滑打錯的年份就能讓單一班級生出幾萬列課次。
+
+    週次是從第一次上課那週的週一（``week_one_monday``）算起的，不是從開始日：
+    第一次上課落在開始日那週的後面幾天時，結束日就算在 728 天之內，
+    也可能落進第 105 週。給了時段就一併用同一個基準算結束日的週次，
+    超過 ``MAX_CLASS_WEEKS`` 就擋下，存檔時才不會少掉最後一週的課次。
     """
     if (end_date - start_date).days > MAX_CLASS_WEEKS * 7:
         raise BadRequestError(
             t("teachingClasses.scheduleTooLong", weeks=MAX_CLASS_WEEKS)
         )
+    if slots:
+        week_one = class_schedule.week_one_monday(start_date, end_date, slots)
+        if (
+            week_one is not None
+            and (end_date - week_one).days // 7 + 1 > MAX_CLASS_WEEKS
+        ):
+            raise BadRequestError(
+                t("teachingClasses.scheduleTooLong", weeks=MAX_CLASS_WEEKS)
+            )
+
+
+def validate_stored_schedule_span(
+    session: Session,
+    item: TeachingClass,
+    *,
+    end_date: date | None = None,
+) -> list[TeachingClassScheduleSlot]:
+    """讀班級已存的每週時段，檢查到 ``end_date`` 的期間是否超過兩年。
+
+    延長結束日與重新產生課次共用這支：兩邊都要用已存時段算週次，否則只看
+    天數的檢查放行、課次卻排不到第 105 週（見 ``validate_schedule_span``）。
+    檢查失敗時不改任何資料，呼叫端可以在寫入前先呼叫它。回傳讀到的時段列，
+    給重新產生課次直接重算用。
+    """
+    rows = class_schedule_service.list_slots(session, item.id)
+    validate_schedule_span(
+        item.start_date,
+        end_date if end_date is not None else item.end_date,
+        [Slot(row.weekday, row.start_time, row.end_time) for row in rows],
+    )
+    return rows
 
 
 def set_instructor_machine(
@@ -298,11 +338,13 @@ def _sync_schedule(
     current = {
         row.id: row for row in class_schedule_service.list_slots(session, item.id)
     }
+    # 不傳 max_weeks：週次上限已由 validate_schedule_span 以時段算好擋在
+    # 存檔前，這裡截斷只會讓超過上限的課次無聲消失（開機與學生端仍算得出
+    # 那天有課）。沒有經過驗證就直接呼叫時，也要把算得到的課次都寫出來。
     meetings = class_schedule.list_meetings(
         item.start_date,
         item.end_date,
         [slot for _, slot in slots],
-        max_weeks=MAX_CLASS_WEEKS,
     )
     # 時段 id → 這個時段每次上課的 (週次, 日期)，list_meetings 已經依日期排好
     planned: dict[uuid.UUID, list[tuple[int, date]]] = {
@@ -444,14 +486,14 @@ def generate_weeks(session: Session, item: TeachingClass) -> None:
     班級，不能因為這樣就不讓它延長。
     """
     _lock_schedule(session, item)
-    validate_schedule_span(item.start_date, item.end_date)
+    rows = validate_stored_schedule_span(session, item)
+    slots = [
+        Slot(row.weekday, row.start_time, row.end_time) for row in rows
+    ]
     _sync_schedule(
         session,
         item,
-        [
-            (row.id, Slot(row.weekday, row.start_time, row.end_time))
-            for row in class_schedule_service.list_slots(session, item.id)
-        ],
+        [(row.id, slot) for row, slot in zip(rows, slots, strict=True)],
     )
 
 
@@ -504,12 +546,51 @@ def cancel_jobs(session: Session, class_id: uuid.UUID) -> None:
     session.flush()
 
 
+def _find_or_confirm_gone(session: Session, vmid: int) -> dict[str, Any] | None:
+    """PVE 上的這台機器；確定不在任何 PVE 上才回 None。
+
+    連線停用、斷線或機器不在 pool 內時 ``find_resource`` 也說找不到，但機器還活著。
+    這時往外拋，由呼叫端記成失敗、留給排程下一輪重試，不能清掉紀錄。
+    """
+    try:
+        return proxmox_service.find_resource(vmid)
+    except NotFoundError:
+        deletion_service.ensure_vm_absent_everywhere(session, vmid)
+        return None
+
+
+def _has_unfinished_provision_jobs(session: Session, class_id: uuid.UUID) -> bool:
+    """班級是不是還有建機工作沒結束，機器可能還會在回收之後才建出來。
+
+    測試替身不是真 Session 時跳過查詢（呼叫端已以其他方式處理）。
+    """
+    if not isinstance(session, Session):
+        return False
+    return (
+        session.exec(
+            select(BatchProvisionJob.id).where(
+                BatchProvisionJob.teaching_class_id == class_id,
+                BatchProvisionJob.status.in_(  # type: ignore[union-attr]
+                    [
+                        BatchProvisionJobStatus.pending_review,
+                        BatchProvisionJobStatus.approved,
+                        BatchProvisionJobStatus.pending,
+                        BatchProvisionJobStatus.running,
+                    ]
+                ),
+            )
+        ).first()
+        is not None
+    )
+
+
 def queue_reclaim(
     *,
     session: Session,
     item: TeachingClass,
     requested_by: uuid.UUID,
     force: bool,
+    provision_in_flight: bool = False,
 ) -> dict:
     """Queue every remaining class resource for idempotent deletion.
 
@@ -531,54 +612,88 @@ def queue_reclaim(
     cleaned: list[int] = []
     failed: list[dict] = []
     item.reclaim_requested_at = get_datetime_utc()
+    if resources:
+        # 名下還有機器，回收還沒完成：舊的 resources_reclaimed_at 要清掉，
+        # 否則這次回收失敗後排程與班級頁都不會再挑到這個班級重試。
+        # 真的清空（迴圈後查不到機器）才在下面寫入。
+        item.resources_reclaimed_at = None
     session.add(item)
     session.commit()
 
     for resource in resources:
-        if resource.vmid in active:
-            in_progress.append(resource.vmid)
+        # rollback 會讓 ORM 物件過期，進迴圈就先把 vmid 取出來
+        vmid = resource.vmid
+        if vmid in active:
+            in_progress.append(vmid)
             continue
         try:
-            resource_info = proxmox_service.find_resource(resource.vmid)
-        except NotFoundError:
-            resource_service.delete_orphan_db_record(
-                session=session,
-                vmid=resource.vmid,
-                user_id=requested_by,
-            )
-            session.commit()
-            cleaned.append(resource.vmid)
-            continue
+            resource_info = _find_or_confirm_gone(session, vmid)
         except Exception:
             logger.exception(
                 "Failed to inspect class resource before reclaim class_id=%s vmid=%s",
                 item.id,
-                resource.vmid,
+                vmid,
             )
             failed.append(
                 {
-                    "vmid": resource.vmid,
+                    "vmid": vmid,
                     "error": "Resource reclaim could not be queued; retry later.",
                 }
             )
             continue
 
+        if resource_info is None:
+            try:
+                resource_service.delete_orphan_db_record(
+                    session=session,
+                    vmid=vmid,
+                    user_id=requested_by,
+                )
+                session.commit()
+            except Exception:
+                # Gateway 清理失敗時資源列與規則還在：回滾後記成失敗、下一輪重試，
+                # 不能讓這一台擋住同班其他機器的回收
+                session.rollback()
+                logger.exception(
+                    "Failed to clean up orphan class resource class_id=%s vmid=%s",
+                    item.id,
+                    vmid,
+                )
+                failed.append(
+                    {
+                        "vmid": vmid,
+                        "error": "Resource reclaim could not be queued; retry later.",
+                    }
+                )
+                continue
+            cleaned.append(vmid)
+            continue
+
         request = deletion_service.create_deletion_request(
             session=session,
             user_id=requested_by,
-            vmid=resource.vmid,
+            vmid=vmid,
             resource_info=resource_info,
             purge=True,
             force=force,
         )
         deletion_service.enqueue_processing(session=session, req=request)
-        queued.append(resource.vmid)
+        queued.append(vmid)
 
 
     if not resource_repo.get_resources_by_teaching_class(
         session=session, teaching_class_id=item.id, include_trashed=True
     ):
-        item.resources_reclaimed_at = get_datetime_utc()
+        if provision_in_flight or _has_unfinished_provision_jobs(session, item.id):
+            # 還在建機的工作之後還會建出機器，這一刻的「沒有機器」不是回收
+            # 完成：不可寫入 resources_reclaimed_at，否則那台建出來又被丟棄
+            # 失敗時就再也沒有重試機會。等工作結束後再由下一輪回收寫入。
+            # ``provision_in_flight`` 給 archive_and_reclaim 用：它在取消工作
+            # 之前先判斷，取消之後工作狀態已變成 cancelled，單看狀態抓不到
+            # 還在 clone 的 worker。
+            item.resources_reclaimed_at = None
+        else:
+            item.resources_reclaimed_at = get_datetime_utc()
         session.add(item)
         session.commit()
 
@@ -588,6 +703,23 @@ def queue_reclaim(
         "cleaned_vmids": cleaned,
         "failed": failed,
     }
+
+
+def _stop_classroom_sessions(class_id: uuid.UUID) -> None:
+    """停掉這個班級的直播與監看 session（封存時呼叫）。
+
+    封存是同步函式、session 綁在主 event loop 上，經 manager 的同步版
+    丟回那個 loop 執行。停止失敗不能擋住封存：記 ERROR 後繼續回收機器，
+    學生機器回收與班級狀態不該因為一條卡住的訂閱者連線就永遠停住。
+    """
+    try:
+        from app.services.classroom.vnc_session_manager import vnc_session_manager
+
+        vnc_session_manager.stop_sessions_for_class_sync(class_id)
+    except Exception:
+        logger.exception(
+            "Failed to stop classroom sessions for archived class %s", class_id
+        )
 
 
 def archive_and_reclaim(
@@ -604,7 +736,24 @@ def archive_and_reclaim(
     now = get_datetime_utc()
     item.status = TeachingClassStatus.archived
     item.archived_at = item.archived_at or now
+    # 封存開始就清掉舊的回收旗標：這次回收還沒開始，舊值若殘留（例如班級
+    # 中途清空過一次），回收失敗後排程與班級頁都不會再重試。真正清空後
+    # 才由 queue_reclaim 重新寫入。
+    item.resources_reclaimed_at = None
     item.updated_at = now
+    # 取消工作之前先判斷有沒有建機工作還在進行（worker 可能還在 clone，
+    # 機器還沒建出來）：取消之後狀態已變成 cancelled，queue_reclaim 就
+    # 抓不到它了。進行中的話不要讓 queue_reclaim 誤寫回收旗標。
+    from app.services.teaching import class_status_service
+
+    provision_in_flight = any(
+        class_status_service.job_in_progress(session, job)
+        for job in session.exec(
+            select(BatchProvisionJob).where(
+                BatchProvisionJob.teaching_class_id == item.id
+            )
+        ).all()
+    )
     cancel_jobs(session, item.id)
     clear_schedule_windows(session, item.id)
     class_capacity_service.release(
@@ -612,11 +761,16 @@ def archive_and_reclaim(
     )
     session.add(item)
     session.commit()
+    # 直播用的是老師自己的機器，回收學生機器不會關掉它：封存後若不主動
+    # 停掉，直播與監看會一直留著，示範機在別的班級也用不了。
+    # 涵蓋手動封存與排程自動封存，兩邊都經這支函式。
+    _stop_classroom_sessions(item.id)
     return queue_reclaim(
         session=session,
         item=item,
         requested_by=requested_by,
         force=force,
+        provision_in_flight=provision_in_flight,
     )
 
 
@@ -632,4 +786,5 @@ __all__ = [
     "remove_task_file_blob",
     "validate_schedule",
     "validate_schedule_span",
+    "validate_stored_schedule_span",
 ]

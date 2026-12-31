@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
@@ -51,6 +52,137 @@ def test_get_overview_forwards_source(
     assert captured["include_template"] is include
     assert captured["bucket"] == "day"
     assert captured["compare"] is False
+
+
+# ─── 日期正規化 ───────────────────────────────────────────────────────────────
+
+
+def test_get_overview_rejects_naive_start_date() -> None:
+    """naive 與 aware 混用時 service 端的 end_date > start_date 會拋 TypeError。
+
+    /overview 應在進 service 之前就回 422，而不是 500。
+    """
+    with pytest.raises(HTTPException) as info:
+        ai_monitoring.get_overview(
+            session=SESSION,
+            _current_user=USER,
+            start_date=datetime(2026, 12, 1),  # 不帶時區
+            end_date=datetime(2026, 12, 8, tzinfo=UTC),
+            bucket="hour",
+            compare=True,
+            source="all",
+        )
+    assert info.value.status_code == 422
+    assert "start_date" in info.value.detail
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [
+        ("en", "end_date must include a timezone offset."),
+        ("ja", "end_date にはタイムゾーンオフセットを含める必要があります。"),
+    ],
+)
+def test_normalise_datetime_error_follows_request_language(
+    language: str, expected: str
+) -> None:
+    from app.core.request_context import RequestContext, _request_context
+
+    token = _request_context.set(RequestContext(language=language))
+    try:
+        with pytest.raises(HTTPException) as info:
+            ai_monitoring._normalise_datetime(datetime(2026, 12, 1), "end_date")
+    finally:
+        _request_context.reset(token)
+    assert info.value.status_code == 422
+    assert info.value.detail == expected
+
+
+def test_get_overview_forwards_tz(monkeypatch: pytest.MonkeyPatch) -> None:
+    """瀏覽器時區要傳進 service，day／hour bucket 才依當地時間切日。"""
+    captured = _recorder(monkeypatch, "get_monitoring_overview")
+    ai_monitoring.get_overview(
+        session=SESSION,
+        _current_user=USER,
+        start_date=None,
+        end_date=None,
+        bucket="day",
+        compare=True,
+        source="all",
+        tz="Asia/Taipei",
+    )
+    assert captured["tz"] == "Asia/Taipei"
+
+
+def test_get_overview_normalizes_dates_to_utc(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _recorder(monkeypatch, "get_monitoring_overview")
+    tz8 = timezone(timedelta(hours=8))
+    ai_monitoring.get_overview(
+        session=SESSION,
+        _current_user=USER,
+        start_date=datetime(2026, 12, 1, 8, 0, tzinfo=tz8),
+        end_date=datetime(2026, 12, 8, 8, 0, tzinfo=tz8),
+        bucket="hour",
+        compare=True,
+        source="all",
+    )
+    assert captured["start_date"] == datetime(2026, 12, 1, tzinfo=UTC)
+    assert captured["end_date"] == datetime(2026, 12, 8, tzinfo=UTC)
+
+
+def test_monitoring_endpoints_reject_naive_dates() -> None:
+    """所有監控端點的日期都要過同一支正規化，不只 /export 與 /overview。"""
+    naive = datetime(2026, 12, 1)
+    calls = [
+        lambda: ai_monitoring.get_overview(
+            session=SESSION,
+            _current_user=USER,
+            start_date=naive,
+            end_date=None,
+            bucket="hour",
+            compare=True,
+            source="all",
+        ),
+        lambda: ai_monitoring.get_stats(
+            session=SESSION, _current_user=USER, start_date=naive, end_date=None
+        ),
+        lambda: ai_monitoring.list_api_calls(
+            session=SESSION,
+            _current_user=USER,
+            user_id=None,
+            model_name=None,
+            status=None,
+            start_date=naive,
+            end_date=None,
+            skip=0,
+            limit=50,
+        ),
+        lambda: ai_monitoring.list_template_calls(
+            session=SESSION,
+            _current_user=USER,
+            user_id=None,
+            call_type=None,
+            preset=None,
+            status=None,
+            start_date=naive,
+            end_date=None,
+            skip=0,
+            limit=50,
+        ),
+        lambda: ai_monitoring.list_users_usage(
+            session=SESSION,
+            _current_user=USER,
+            start_date=naive,
+            end_date=None,
+            skip=0,
+            limit=50,
+            source="all",
+        ),
+    ]
+    for call in calls:
+        with pytest.raises(HTTPException) as info:
+            call()
+        assert info.value.status_code == 422
 
 
 def test_get_stats(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -210,7 +342,7 @@ async def test_runtime_snapshot_request_error_is_503(
 
 
 async def test_runtime_snapshot_tolerates_malformed_payloads(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     _install(
         monkeypatch,
@@ -224,11 +356,18 @@ async def test_runtime_snapshot_tolerates_malformed_payloads(
             "/v1/models": httpx.Response(200, content=b"<html>"),
         },
     )
-    snapshot = await ai_monitoring.get_litellm_runtime_snapshot(USER)
+    with caplog.at_level(logging.ERROR, logger="app.api.routes.ai_monitoring"):
+        snapshot = await ai_monitoring.get_litellm_runtime_snapshot(USER)
     assert snapshot["gateway"]["status"] == "degraded"
     assert snapshot["models"] == []
     assert snapshot["model_discovery"] == "unavailable"
     assert snapshot["healthy_deployment_count"] == 0
+    # /model/info 失敗時回應只剩空清單與 unavailable，ERROR 日誌是唯一線索
+    messages = _error_messages(caplog)
+    assert any(
+        "/model/info probe failed" in message and "status=500" in message
+        for message in messages
+    )
 
 
 async def test_runtime_snapshot_non_dict_health_and_non_list_entries(
@@ -336,3 +475,137 @@ async def test_runtime_snapshot_alias_mapping_edge_cases(
     }
     assert snapshot["healthy_deployment_count"] == 3
     assert snapshot["unhealthy_deployment_count"] == 3
+
+
+# ─── 探測失敗要記 ERROR ───────────────────────────────────────────────────────
+
+
+def _error_messages(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and record.name == "app.api.routes.ai_monitoring"
+    ]
+
+
+async def test_runtime_snapshot_probe_request_error_logs_path(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """連線錯誤要記出是哪一支探測、以及例外是什麼，不能只剩一句 request failed。"""
+    _install(
+        monkeypatch,
+        {
+            "/health/liveliness": httpx.ConnectError("refused"),
+            "/health/readiness": _ok(),
+            "/health": _ok(),
+            "/model/info": _ok(),
+            "/v1/models": _ok(),
+        },
+    )
+    with caplog.at_level(logging.ERROR, logger="app.api.routes.ai_monitoring"):
+        with pytest.raises(HTTPException) as info:
+            await ai_monitoring.get_litellm_runtime_snapshot(USER)
+    assert info.value.status_code == 503
+    messages = _error_messages(caplog)
+    assert any("/health/liveliness" in message for message in messages)
+
+
+async def test_runtime_snapshot_health_non_2xx_logs_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """只有 /health 失敗時（金鑰被拒）也要有日誌，不能把 401 當成沒有部署。"""
+    _install(
+        monkeypatch,
+        {
+            "/health/liveliness": _ok(),
+            "/health/readiness": _ok(),
+            "/health": httpx.Response(401, json={}),
+            "/model/info": _ok({"data": []}),
+            "/v1/models": _ok({"data": []}),
+        },
+    )
+    with caplog.at_level(logging.ERROR, logger="app.api.routes.ai_monitoring"):
+        snapshot = await ai_monitoring.get_litellm_runtime_snapshot(USER)
+    assert snapshot["deployment_status_code"] == 401
+    assert snapshot["healthy_deployment_count"] == 0
+    messages = _error_messages(caplog)
+    assert any("/health" in message and "401" in message for message in messages)
+
+
+async def test_runtime_snapshot_health_non_json_logs_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """200 但不是 JSON（例如中間代理的 HTML）也要記 ERROR，狀態碼要帶出來。"""
+    _install(
+        monkeypatch,
+        {
+            "/health/liveliness": _ok(),
+            "/health/readiness": _ok(),
+            "/health": httpx.Response(200, content=b"<html>"),
+            "/model/info": _ok({"data": []}),
+            "/v1/models": _ok({"data": []}),
+        },
+    )
+    with caplog.at_level(logging.ERROR, logger="app.api.routes.ai_monitoring"):
+        snapshot = await ai_monitoring.get_litellm_runtime_snapshot(USER)
+    assert snapshot["deployment_status_code"] == 200
+    assert snapshot["healthy_deployment_count"] == 0
+    messages = _error_messages(caplog)
+    assert any("non-JSON" in message and "200" in message for message in messages)
+
+
+async def test_runtime_snapshot_deployment_health_available_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """部署健康不可用要標進回應，前端才分得出「不知道」跟真的 0。"""
+    from app.schemas.ai_monitoring import AILiteLLMRuntimeSnapshot
+
+    _install(
+        monkeypatch,
+        {
+            "/health/liveliness": _ok(),
+            "/health/readiness": _ok(),
+            "/health": httpx.Response(401, json={}),
+            "/model/info": _ok({"data": []}),
+            "/v1/models": _ok({"data": []}),
+        },
+    )
+    snapshot = await ai_monitoring.get_litellm_runtime_snapshot(USER)
+    assert snapshot["deployment_health_available"] is False
+    validated = AILiteLLMRuntimeSnapshot.model_validate(snapshot)
+    assert validated.deployment_health_available is False
+
+    _install(
+        monkeypatch,
+        {
+            "/health/liveliness": _ok(),
+            "/health/readiness": _ok(),
+            "/health": _ok({"healthy_endpoints": [], "unhealthy_endpoints": []}),
+            "/model/info": _ok({"data": []}),
+            "/v1/models": _ok({"data": []}),
+        },
+    )
+    healthy_snapshot = await ai_monitoring.get_litellm_runtime_snapshot(USER)
+    assert healthy_snapshot["deployment_health_available"] is True
+
+
+async def test_runtime_snapshot_models_non_json_logs_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """_data_entries 解析失敗也要記 ERROR（/v1/models 以前完全沒日誌）。"""
+    _install(
+        monkeypatch,
+        {
+            "/health/liveliness": _ok(),
+            "/health/readiness": _ok(),
+            "/health": _ok(),
+            "/model/info": _ok({"data": []}),
+            "/v1/models": httpx.Response(200, content=b"not json"),
+        },
+    )
+    with caplog.at_level(logging.ERROR, logger="app.api.routes.ai_monitoring"):
+        snapshot = await ai_monitoring.get_litellm_runtime_snapshot(USER)
+    assert snapshot["models"] == []
+    messages = _error_messages(caplog)
+    assert any("/v1/models" in message and "non-JSON" in message for message in messages)

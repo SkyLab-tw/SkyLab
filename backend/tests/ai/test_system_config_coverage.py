@@ -73,6 +73,18 @@ def test_shipped_configs_validate_with_both_routes(monkeypatch, name) -> None:
     }
 
 
+def test_shipped_system_ai_config_does_not_hardcode_node_gpu_counts(
+    monkeypatch,
+) -> None:
+    # 進版控的共用設定不能寫死某一台節點的 GPU 數，否則節點名稱恰好相同
+    # 但沒有顯卡的部署會被誤報；各節點的實際數量應由即時來源計算。
+    monkeypatch.setattr(
+        system_config, "CONFIG_FILE", system_config.BACKEND_ROOT / "config" / "system-ai.json"
+    )
+    config = system_config.load_system_ai_config()
+    assert config.template_recommendation.backend_node_gpu_map == {}
+
+
 def test_assistant_section_is_untouched_by_routes() -> None:
     config = system_config.SystemAIConfig.model_validate(
         {"route_mode": "custom", "assistant": {"thinking": "low"}}
@@ -187,6 +199,8 @@ def test_route_conflicts_name_the_section_and_field() -> None:
     ]
     assert config.route_conflicts("thinking", can_disable_reasoning=True) == []
     auto = system_config.SystemAIConfig()
+    # 預設的 assistant 用 low，不要求關閉推理，所以預設設定沒有衝突
+    assert auto.assistant.thinking == "low"
     assert auto.route_conflicts("thinking", can_disable_reasoning=False) == []
     bad_route = system_config.SystemAIConfig.model_validate(
         {"pve_log": {"vllm_thinking": {"thinking": "none"}}}
@@ -194,6 +208,18 @@ def test_route_conflicts_name_the_section_and_field() -> None:
     assert bad_route.route_conflicts("thinking", can_disable_reasoning=False) == [
         "pve_log.vllm_thinking.thinking='none': model cannot disable reasoning"
     ]
+
+
+def test_route_conflicts_include_assistant_thinking_none() -> None:
+    # 助手每次呼叫都把 thinking 傳給轉譯層：關不掉推理的模型收到 none
+    # 會在送出前就失敗，所以要在能力判斷時先報清楚，而不是每次都失敗。
+    config = system_config.SystemAIConfig.model_validate(
+        {"assistant": {"thinking": "none"}}
+    )
+    assert config.route_conflicts("thinking", can_disable_reasoning=False) == [
+        "assistant.thinking='none': model cannot disable reasoning"
+    ]
+    assert config.route_conflicts("thinking", can_disable_reasoning=True) == []
 
 
 def test_teacher_judge_request_cap_reaches_both_routes() -> None:

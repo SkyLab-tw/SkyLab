@@ -1,13 +1,31 @@
 """資源進階設定 schemas：規格摘要、開機選項、ISO 映像、登入憑證、共享與轉移。"""
 
 import re
+import unicodedata
 import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from app.core.i18n import t
 
 ResourceTypeLiteral = Literal["qemu", "lxc"]
+
+
+def reject_control_characters(value: str | None) -> str | None:
+    """拒絕控制字元（Unicode 類別 Cc，含 NUL、Tab、DEL 與 C1 控制碼）。
+
+    自訂登入密碼最終會轉成 SHA-512 crypt 雜湊，含 NUL 時雜湊函式會丟
+    ``ValueError``，而 API 沒有把它轉成 4xx 的處理，會變成 500。所以這類
+    密碼要在 schema 層就回 422，而不是等算雜湊時才炸。VM 申請、範本克隆
+    與機器重設密碼共用這個驗證器。
+    """
+    if value is None:
+        return value
+    if any(unicodedata.category(ch) == "Cc" for ch in value):
+        raise ValueError(t("validation.no_control_characters"))
+    return value
 
 
 # ===== 規格摘要（給規格分頁用，取代直接讀 Proxmox 原始 config） =====
@@ -77,7 +95,7 @@ class BootOptionsUpdate(BaseModel):
         for item in value:
             key = str(item).strip()
             if not _DEVICE_KEY_RE.match(key):
-                raise ValueError(f"invalid boot device key: {key}")
+                raise ValueError(t("resource_settings.invalidBootDeviceKey", device=key))
             if key not in cleaned:
                 cleaned.append(key)
         return cleaned
@@ -89,9 +107,9 @@ class BootOptionsUpdate(BaseModel):
             and self.cdrom_iso is None
             and not self.eject_cdrom
         ):
-            raise ValueError("nothing to update")
+            raise ValueError(t("resource_settings.nothingToUpdate"))
         if self.cdrom_iso and self.eject_cdrom:
-            raise ValueError("cdrom_iso and eject_cdrom are mutually exclusive")
+            raise ValueError(t("resource_settings.cdromMutuallyExclusive"))
         return self
 
 
@@ -138,8 +156,9 @@ class PasswordResetRequest(BaseModel):
     @field_validator("password")
     @classmethod
     def _no_whitespace(cls, value: str | None) -> str | None:
+        value = reject_control_characters(value)
         if value is not None and any(ch.isspace() for ch in value):
-            raise ValueError("password must not contain whitespace")
+            raise ValueError(t("resource_settings.passwordNoWhitespace"))
         return value
 
 
@@ -179,9 +198,27 @@ class AuthorizedKeyRequest(BaseModel):
     def _validate_key(cls, value: str) -> str:
         cleaned = " ".join(value.strip().split())
         if "\n" in value.strip():
-            raise ValueError("only one public key at a time")
+            raise ValueError(t("resource_settings.singlePublicKeyOnly"))
         if not _SSH_KEY_RE.match(cleaned):
-            raise ValueError("not a valid OpenSSH public key")
+            raise ValueError(t("resource_settings.invalidOpenSshPublicKey"))
+        return cleaned
+
+
+class AuthorizedKeyRemoveRequest(BaseModel):
+    """移除用：清單上原樣列出的每一行都要能刪，含帶選項前綴、ssh-dss、
+    憑證類金鑰與自維護的註解行，所以只檢查長度與單行，不做金鑰格式檢查。
+    內部空白保留原樣，讓 service 能以整行內容比對要刪的那一行。"""
+
+    public_key: str = Field(min_length=1, max_length=4096)
+
+    @field_validator("public_key")
+    @classmethod
+    def _validate_single_line(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError(t("resource_settings.publicKeyNotEmpty"))
+        if "\n" in cleaned or "\r" in cleaned:
+            raise ValueError(t("resource_settings.singlePublicKeyOnly"))
         return cleaned
 
 
@@ -205,15 +242,47 @@ class ResourceSharePublic(BaseModel):
     created_at: datetime
 
 
+def _validate_lookup_email(value: str) -> str:
+    """只檢查信箱形狀（用來查既有帳號，不驗證可投遞性）。
+
+    刻意不用 EmailStr：LDAP 帳號常是 ``*.local`` 這類 EmailStr 拒絕的網域，
+    共享／轉移只要能查到既有帳號，查不到由 service 回「找不到使用者」。
+    檢查比照 ``roster_csv.normalize_email`` 與 ``ldap_auth_service._looks_like_email``：
+    恰好一個 ``@``、兩邊都不能空、不能有空白、總長不超過 255。
+    """
+    cleaned = value.strip()
+    local, sep, domain = cleaned.partition("@")
+    if (
+        not sep
+        or not local
+        or not domain
+        or "@" in domain
+        or len(cleaned) > 255
+        or any(ch.isspace() for ch in cleaned)
+    ):
+        raise ValueError(t("resource_settings.invalidEmailAddress"))
+    return cleaned
+
+
 class ResourceShareCreate(BaseModel):
-    email: EmailStr
+    email: str = Field(max_length=255)
+
+    @field_validator("email")
+    @classmethod
+    def _check_email_shape(cls, value: str) -> str:
+        return _validate_lookup_email(value)
 
 
 class ResourceTransferRequest(BaseModel):
-    email: EmailStr
+    email: str = Field(max_length=255)
     keep_access: bool = Field(
         default=False, description="轉移後把自己留在共享名單（仍可開關機）"
     )
+
+    @field_validator("email")
+    @classmethod
+    def _check_email_shape(cls, value: str) -> str:
+        return _validate_lookup_email(value)
 
 
 class ResourceTransferResponse(BaseModel):
@@ -224,6 +293,7 @@ class ResourceTransferResponse(BaseModel):
 
 
 __all__ = [
+    "AuthorizedKeyRemoveRequest",
     "AuthorizedKeyRequest",
     "AuthorizedKeysResponse",
     "BootDevicePublic",

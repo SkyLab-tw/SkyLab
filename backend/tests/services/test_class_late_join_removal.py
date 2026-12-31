@@ -218,9 +218,11 @@ def test_removing_a_regular_machine_still_marks_the_class_partially_failed(
     assert item.resources_reclaimed_at is None
 
 
-def test_removing_the_last_regular_machine_still_records_the_reclaim(
+def test_removing_the_last_regular_machine_of_an_active_class_does_not_record_reclaim(
     db: Session,
 ) -> None:
+    # 未封存的班級中途清空不算回收：之後重建機器、封存時回收失敗時，
+    # 排程還要能重試（M-524）。
     room = _classroom(db, TeachingClassStatus.active)
     db.delete(db.get(Resource, LATE_JOINER_VMID))
     db.commit()
@@ -229,7 +231,7 @@ def test_removing_the_last_regular_machine_still_records_the_reclaim(
 
     item = _class_after(db, room.item)
     assert item.status == TeachingClassStatus.partial_failed
-    assert item.resources_reclaimed_at is not None
+    assert item.resources_reclaimed_at is None
 
 
 def test_an_archived_class_records_the_reclaim_when_a_late_joiners_machine_goes_last(

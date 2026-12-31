@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import uuid
 
 import pytest
@@ -17,6 +18,7 @@ from app.ai.teacher_judge.schemas import TeacherJudgeRubricAnalysis
 from app.models.teacher_judge_script_artifact import TeacherJudgeScriptArtifact
 from app.models.teacher_judge_script_run import (
     TeacherJudgeScriptRun,
+    TeacherJudgeScriptRunStatus,
     TeacherJudgeScriptRunTargetScope,
 )
 from app.models.teacher_judge_session import TeacherJudgeSession
@@ -135,7 +137,7 @@ def test_one_child_failure_leaves_previous_set_intact(context, monkeypatch):
     monkeypatch.setattr(artifacts, "compile_check_plan", compile_partition)
     with pytest.raises(HTTPException) as error:
         build()
-    assert error.value.status_code == 502
+    assert error.value.status_code == 500
     db.rollback()
     assert str(workspace.active_artifact_set_id) == first.artifact_set_id
     assert len(db.exec(select(TeacherJudgeScriptArtifact)).all()) == 2
@@ -438,39 +440,82 @@ async def test_queued_execution_finishes_with_original_artifact_after_switch(
 
     db, workspace, _, build = context
     first = build()
+    first_child_id = uuid.UUID(first.children[0].id)
+    # 把第一組腳本改成獨一無二的內容，執行時送出的腳本才能和第二組區分。
+    first_artifact = db.get(TeacherJudgeScriptArtifact, first_child_id)
+    sentinel = "# first-set sentinel\n"
+    first_artifact.script_content = sentinel
+    db.add(first_artifact)
+    db.commit()
+    target = {
+        "vmid": 101,
+        "name": "Student",
+        "node_key": "web",
+        "proxmox_node": "pve",
+        "resource_type": "lxc",
+        "user": {"id": str(uuid.uuid4())},
+    }
     monkeypatch.setattr(
-        runs,
-        "_resolve_node_targets",
-        lambda **k: (
-            [],
-            [
-                {
-                    "vmid": None,
-                    "status": "failed",
-                    "reason_code": "missing_vmid",
-                    "node_key": "web",
-                }
-            ],
-        ),
+        runs, "_resolve_node_targets", lambda **k: ([target], [])
     )
     monkeypatch.setattr(runs, "_attach_peer_runtime_contexts", lambda **k: None)
     run = runs.create_script_run(
         session=db,
         teaching_class_id=workspace.teaching_class_id,
-        artifact_id=uuid.UUID(first.children[0].id),
+        artifact_id=first_child_id,
         target_scope=TeacherJudgeScriptRunTargetScope.all_students_on_node,
         target_vmids=None,
         started_by=None,
     )
-    build()
+    second = build()
+    second_artifact = db.get(
+        TeacherJudgeScriptArtifact, uuid.UUID(second.children[0].id)
+    )
+    assert second_artifact.script_content != sentinel
+
+    dispatched: list[str] = []
+
+    def fake_ssh(*, target, script_content):
+        dispatched.append(script_content)
+        check_ids = target.get("expected_check_ids") or ["check"]
+        return executor.RemoteScriptResult(
+            0,
+            json.dumps(
+                {
+                    "schema_version": "teacher_judge_result.v1",
+                    "metadata": {
+                        "timestamp": "2026-10-16T00:00:00Z",
+                        "platform": "linux",
+                    },
+                    "checks": [
+                        {"id": check_id, "title": check_id, "status": "pass"}
+                        for check_id in check_ids
+                    ],
+                    "errors": [],
+                }
+            ),
+            "",
+        )
+
     monkeypatch.setattr(executor, "engine", db.get_bind())
+    monkeypatch.setattr(executor, "_live_running_by_vmid", lambda: {})
+    monkeypatch.setattr(
+        executor,
+        "_resolve_runtime_target",
+        lambda **kwargs: {**kwargs["target"], "run_id": str(kwargs["run"].id)},
+    )
+    monkeypatch.setattr(executor, "_execute_target_script", fake_ssh)
     await executor.execute_script_run(uuid.UUID(run.id))
     db.expire_all()
     saved = db.get(TeacherJudgeScriptRun, uuid.UUID(run.id))
-    assert saved.artifact_id == uuid.UUID(first.children[0].id)
+    assert saved.artifact_id == first_child_id
+    # 排隊中的執行要用受理時那一組的腳本跑完，不是切換後生效的那一組。
+    assert dispatched == [sentinel]
+    assert saved.status == TeacherJudgeScriptRunStatus.completed
     assert saved.finished_at is not None
-    assert saved.results_document["targets"][0]["reason_code"] == "missing_vmid"
-    assert saved.result_summary_json.get("error") != "只有已核准的腳本可以執行。"
+    assert saved.results_document["targets"][0]["status"] == "completed"
+    assert saved.results_document["targets"][0]["reason_code"] == "success"
+    assert "executor_error" not in saved.result_summary_json
 
 
 @pytest.mark.parametrize(

@@ -43,6 +43,18 @@ def list_incidents(
     ]
 
 
+@router.get("/exemptions", response_model=list[MiningExemptResponse])
+def list_exemptions(
+    session: SessionDep,
+    _: AdminUser,
+) -> list[MiningExemptResponse]:
+    """目前在挖礦偵測豁免名單的機器（管理員介面顯示與解除用）。"""
+    return [
+        MiningExemptResponse(vmid=resource.vmid, exempt=True)
+        for resource in mining_service.list_exempt_resources(session=session)
+    ]
+
+
 @router.post("/{incident_id}/ban", response_model=MiningIncidentPublic)
 def ban_incident(
     incident_id: uuid.UUID,

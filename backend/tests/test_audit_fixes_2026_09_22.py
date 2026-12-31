@@ -17,7 +17,8 @@ from app.ai.utils import (
     MAX_CONVERSATION_MESSAGES,
     ensure_conversation_within_limits,
 )
-from app.core.authorizers import require_ai_api_manage
+from app.core import permissions as permissions_module
+from app.core.authorizers import require_ai_api_access, require_ai_api_manage
 from app.core.permissions import Permission, has_permission
 from app.exceptions import AppError, BadRequestError, PermissionDeniedError
 from app.infrastructure.redis import rate_limiter, token_blacklist
@@ -91,9 +92,15 @@ async def test_ai_proxy_quota_rejects_without_redis(
 async def test_revocation_check_fails_closed_outside_local(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # 非 local 查不到撤銷狀態時仍拒絕（fail-closed），但要回 503 而非 401：
+    # 401 會被前端判成憑證失效並清掉 token，Redis 暫時中斷就全員被登出。
     _fatal(monkeypatch, token_blacklist, True)
-    assert await token_blacklist.is_jti_revoked(None, "jti-1") is True
-    assert await token_blacklist.mark_refresh_token_used(None, "jti-1", 2**31) is False
+    with pytest.raises(AppError) as excinfo:
+        await token_blacklist.is_jti_revoked(None, "jti-1")
+    assert excinfo.value.status_code == 503
+    with pytest.raises(AppError) as excinfo:
+        await token_blacklist.mark_refresh_token_used(None, "jti-1", 2**31)
+    assert excinfo.value.status_code == 503
 
 
 @pytest.mark.asyncio
@@ -116,11 +123,25 @@ def test_redis_settings_have_a_single_source() -> None:
 # ── 2. AI API 金鑰：寫入權限與明文外流 ──────────────────────────────────────
 
 
-def test_view_all_is_not_a_write_bypass() -> None:
-    teacher = SimpleNamespace(id=uuid.uuid4(), role=UserRole.teacher, is_superuser=False)
-    assert has_permission(teacher, Permission.AI_API_MANAGE_ALL) is False
+def test_view_all_is_not_a_write_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 現行角色沒有只有 VIEW_ALL 的人：把老師的權限改成只有這個唯讀權限，
+    # 才能驗到「能讀別人、不能寫別人」。不改矩陣的話受測者兩種權限都沒有，
+    # manage 用哪個權限當繞過都會被拒，測不出回歸。
+    monkeypatch.setitem(
+        permissions_module._ROLE_PERMISSION_MATRIX,
+        UserRole.teacher,
+        frozenset({Permission.AI_API_VIEW_ALL}),
+    )
+    viewer = SimpleNamespace(id=uuid.uuid4(), role=UserRole.teacher, is_superuser=False)
+    assert has_permission(viewer, Permission.AI_API_VIEW_ALL) is True
+    assert has_permission(viewer, Permission.AI_API_MANAGE_ALL) is False
+    # 唯讀權限本身有效：讀別人的金鑰清單放行
+    require_ai_api_access(viewer, uuid.uuid4())
+    # 但不能當成寫入繞過：輪替／刪除別人的金鑰仍被拒
     with pytest.raises(PermissionDeniedError):
-        require_ai_api_manage(teacher, uuid.uuid4())
+        require_ai_api_manage(viewer, uuid.uuid4())
 
 
 def test_admin_may_manage_other_users_credentials() -> None:
@@ -195,6 +216,46 @@ def test_upstream_error_body_is_replaced_with_a_generic_message() -> None:
     payload = json.loads(bytes(response.body))
     assert "10.0.0.5" not in payload["error"]["message"]
     assert payload["error"]["code"] == "upstream_error"
+
+
+@pytest.mark.parametrize(
+    ("status", "retry_after", "expected"),
+    [
+        (429, "60", "60"),
+        (429, "60.2", "61"),
+        (503, "9999", "120"),
+        (429, "invalid", None),
+        (429, "-1", None),
+        (500, None, None),
+    ],
+)
+def test_upstream_failure_forwards_validated_retry_after(status, retry_after, expected):
+    import httpx
+    from fastapi import Request
+
+    from app.services.llm_gateway import relay_service
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/ai-proxy/chat/completions",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+    headers = {"Retry-After": retry_after} if retry_after is not None else {}
+    upstream = httpx.Response(status, headers=headers, text="upstream error")
+    response = relay_service.upstream_failure(
+        request=request,
+        upstream=upstream,
+        context="relay:chat/completions",
+    )
+    assert response.status_code == status
+    if expected is None:
+        assert "retry-after" not in response.headers
+    else:
+        assert response.headers["retry-after"] == expected
 
 
 # ── 8. 推播訂閱不可被搶走 ───────────────────────────────────────────────────

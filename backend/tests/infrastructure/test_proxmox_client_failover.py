@@ -64,7 +64,11 @@ def cluster(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         proxmox_client,
         "get_proxmox_settings",
         lambda _connection_id=None: SimpleNamespace(
-            connection_id=None, connection_name=None, host="10.0.0.1", api_timeout=30
+            connection_id=None,
+            connection_name=None,
+            host="10.0.0.1",
+            port=8006,
+            api_timeout=30,
         ),
     )
     monkeypatch.setattr(proxmox_client, "get_nodes_for_ha", lambda _cid=None: NODES)

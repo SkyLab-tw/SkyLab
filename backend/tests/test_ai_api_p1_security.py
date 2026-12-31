@@ -276,7 +276,8 @@ async def test_models_coalesces_bounds_waiters_and_preserves_metadata(
         await asyncio.sleep(0)
         assert len(calls) == 1
         variant = await relay.list_models(
-            _models_request(b"nonce=1"), user=SimpleNamespace(id="owner")
+            _models_request(headers=[(b"openai-project", b"nonce")]),
+            user=SimpleNamespace(id="owner"),
         )
         assert variant.status_code == 503
         requests[0].cancel()
@@ -322,7 +323,7 @@ async def test_models_context_is_not_mixed_and_ttl_refreshes(monkeypatch, models
         )
         assert json.loads(first.body)["data"][0]["id"] == "default"
         assert json.loads(other.body)["data"][0]["id"] == "project"
-        assert calls[-1].url.query == b"filter=x"
+        assert calls[-1].url.query == b""
         assert (
             calls[-1].headers["authorization"]
             == f"Bearer {relay.ai_api_settings.ai_api_api_key}"

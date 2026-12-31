@@ -164,7 +164,7 @@ def test_regular_connection_delete_does_not_remove_environment_network_rules(
     deleted: list[int] = []
     monkeypatch.setattr(
         fw,
-        "get_vm_firewall_rules",
+        "list_vm_firewall_rules_strict",
         lambda *_args: [
             {
                 "pos": 7,

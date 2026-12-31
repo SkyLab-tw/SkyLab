@@ -280,6 +280,53 @@ def test_zero_row_table_page_does_not_offer_a_repeated_offset() -> None:
     assert result["next_offset"] is None
 
 
+def test_qemu_zero_disk_is_unknown_but_lxc_zero_is_a_real_zero() -> None:
+    # PVE 對 qemu 的 disk 固定回 0，那是未知不是真的沒用磁碟；
+    # LXC 的 0 則是真的 0，不可一視同仁。
+    qemu = collector._collect_resource_summary(
+        {
+            "vmid": 101,
+            "name": "vm",
+            "type": "qemu",
+            "node": "pve",
+            "status": "running",
+            "disk": 0,
+            "maxdisk": 32 * _GB,
+        }
+    )
+    assert qemu.disk_used_bytes is None
+    assert qemu.disk_used_pct is None
+    assert qemu.disk_total_bytes == 32 * _GB
+
+    lxc = collector._collect_resource_summary(
+        {
+            "vmid": 102,
+            "name": "ct",
+            "type": "lxc",
+            "node": "pve",
+            "status": "running",
+            "disk": 0,
+            "maxdisk": 32 * _GB,
+        }
+    )
+    assert lxc.disk_used_bytes == 0
+    assert lxc.disk_used_pct == 0.0
+
+    used_qemu = collector._collect_resource_summary(
+        {
+            "vmid": 103,
+            "name": "vm2",
+            "type": "qemu",
+            "node": "pve",
+            "status": "running",
+            "disk": 3 * _GB,
+            "maxdisk": 32 * _GB,
+        }
+    )
+    assert used_qemu.disk_used_bytes == 3 * _GB
+    assert used_qemu.disk_used_pct == 0.0938
+
+
 def test_small_cluster_fits_one_page_with_the_useful_columns() -> None:
     context = _resource_context([_guest(index) for index in range(12)])
 

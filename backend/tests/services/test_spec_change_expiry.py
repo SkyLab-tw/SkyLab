@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from app.core.i18n import t
 from app.exceptions import BadRequestError
@@ -34,12 +35,15 @@ class _Session:
         self.added.append(obj)
 
 
-def _request_in(requested: date | None) -> SpecChangeRequestCreate:
+def _request_in(
+    requested: date | None, timezone: str | None = None
+) -> SpecChangeRequestCreate:
     return SpecChangeRequestCreate(
         vmid=150,
         change_type=SpecChangeType.expiry,
         reason="期末專題需要多跑兩週",
         requested_expiry_date=requested,
+        timezone=timezone,
     )
 
 
@@ -133,6 +137,44 @@ def test_valid_expiry_returns_current(resource: SimpleNamespace) -> None:
     assert current == resource.expiry_date
 
 
+def test_create_schema_timezone_must_be_a_known_zone() -> None:
+    created = _request_in(date.today() + timedelta(days=30), timezone="Asia/Taipei")
+    assert created.timezone == "Asia/Taipei"
+    assert _request_in(date.today() + timedelta(days=30)).timezone is None
+    with pytest.raises(ValidationError):
+        _request_in(date.today() + timedelta(days=30), timezone="UTC+8")
+
+
+def test_submission_current_expiry_uses_applicant_timezone(
+    resource: SimpleNamespace, window
+) -> None:
+    """時段迄點是 UTC 19:00（台灣隔天 03:00）：帶時區送單時目前到期要報台灣那天。"""
+    resource.expiry_date = None
+    utc_day = datetime.now(timezone.utc).date()
+    window["request"] = SimpleNamespace(
+        id=uuid.uuid4(),
+        vmid=150,
+        start_at=datetime.now(timezone.utc) - timedelta(days=30),
+        end_at=datetime(utc_day.year, utc_day.month, utc_day.day, 19, tzinfo=timezone.utc),
+    )
+    requested = utc_day + timedelta(days=30)
+
+    assert (
+        scs._validate_expiry_request(
+            session=None, vmid=150, request_in=_request_in(requested)
+        )
+        == utc_day
+    )
+    assert (
+        scs._validate_expiry_request(
+            session=None,
+            vmid=150,
+            request_in=_request_in(requested, timezone="Asia/Taipei"),
+        )
+        == utc_day + timedelta(days=1)
+    )
+
+
 def test_apply_extension_resets_ttl_state(resource: SimpleNamespace) -> None:
     session = _Session(resource)
     new_date = date.today() + timedelta(days=60)
@@ -152,6 +194,25 @@ def test_apply_extension_resets_ttl_state(resource: SimpleNamespace) -> None:
     assert resource.auto_stop_reason is None
     assert db_request.applied_at is not None
     assert db_request.apply_error is None
+
+
+def test_apply_extension_rejects_date_that_has_passed(
+    resource: SimpleNamespace,
+) -> None:
+    """送單時還在未來、核准時已過的延期不能寫成已套用。"""
+    session = _Session(resource)
+    past = datetime.now(timezone.utc).date() - timedelta(days=1)
+    db_request = SimpleNamespace(
+        resource_vmid=150,
+        requested_expiry_date=past,
+        applied_at=None,
+        apply_error=None,
+    )
+    with pytest.raises(BadRequestError) as raised:
+        scs._apply_expiry_extension(session, db_request)
+    assert raised.value.message == t("spec_change.expiry_must_be_future")
+    assert db_request.applied_at is None
+    assert resource.expiry_date != past
 
 
 def test_apply_extension_without_resource_fails() -> None:
@@ -260,11 +321,40 @@ def test_apply_moves_both_clocks_but_never_backwards(
 
 
 def _card_attached(monkeypatch: pytest.MonkeyPatch, *mapping_ids: str) -> None:
-    """PVE 上這台（vmid 150）實際掛的顯卡。"""
+    """PVE 上這台（vmid 150）實際掛的顯卡。
+
+    預設容量檢查回「放不下」，讓既有的衝突測試照舊被擋；要測有剩餘
+    名額時在測試裡再換 free_slots_by_node。
+    """
     monkeypatch.setattr(
         gpu_assignment_service,
         "attached_mapping_ids",
         lambda vmid: list(mapping_ids) if vmid == 150 else [],
+    )
+    monkeypatch.setattr(
+        gpu_assignment_service,
+        "list_vm_gpus",
+        lambda node, vmid: [
+            gpu_assignment_service.VmGpu(
+                slot=slot, mapping_id=mapping_id, mdev_profile=None, raw=""
+            )
+            for slot, mapping_id in enumerate(mapping_ids)
+        ]
+        if vmid == 150
+        else [],
+    )
+    monkeypatch.setattr(
+        gpu_assignment_service,
+        "free_slots_by_node",
+        lambda mapping_id, **_kwargs: {"node-a": -1},
+    )
+    monkeypatch.setattr(
+        gpu_assignment_service, "usage_unreadable_nodes", lambda _node: frozenset()
+    )
+    monkeypatch.setattr(
+        expiry_service.proxmox_service,
+        "find_resource",
+        lambda vmid, **_kw: {"node": "node-a", "type": "qemu", "vmid": vmid},
     )
 
 
@@ -345,6 +435,35 @@ def test_expiry_origin_still_excludes_the_machines_own_request(
     assert captured["window_start"] == expiry_service.end_of_day(resource.expiry_date)
 
 
+def test_gpu_window_with_spare_capacity_passes_validation(
+    resource: SimpleNamespace, window, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """有重疊預約但本節點還有名額時，送單驗證放行（不是只要有預約就擋）。"""
+    resource.expiry_date = None
+    request = _window(date.today() - timedelta(days=1))
+    window["request"] = request
+    _card_attached(monkeypatch, "gpu-h200-0")
+    other = _window(date.today() + timedelta(days=40))
+    monkeypatch.setattr(
+        expiry_service.vm_request_repo,
+        "get_unprovisioned_gpu_requests_overlapping_window",
+        lambda **kwargs: [other],
+    )
+    monkeypatch.setattr(
+        gpu_assignment_service,
+        "free_slots_by_node",
+        lambda mapping_id, **kwargs: {"node-a": 1},
+    )
+
+    current = scs._validate_expiry_request(
+        session=None,
+        vmid=150,
+        request_in=_request_in(date.today() + timedelta(days=30)),
+    )
+
+    assert current == request.end_at.date()
+
+
 def test_non_gpu_window_skips_gpu_check(
     resource: SimpleNamespace, window, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -391,7 +510,7 @@ def test_gpu_conflict_with_open_ended_reservation_is_reported(
     window["request"] = _window(date.today() - timedelta(days=1))
     _card_attached(monkeypatch, "gpu-h200-0")
     other = _window(date.today() + timedelta(days=40))
-    other.start_at = datetime.now(timezone.utc) + timedelta(days=20)
+    other.start_at = _taipei_midnight_as_utc(20)
     other.end_at = None
     monkeypatch.setattr(
         expiry_service.vm_request_repo,
@@ -403,9 +522,112 @@ def test_gpu_conflict_with_open_ended_reservation_is_reported(
         scs._validate_expiry_request(
             session=None,
             vmid=150,
-            request_in=_request_in(date.today() + timedelta(days=30)),
+            request_in=_request_in(
+                date.today() + timedelta(days=30), timezone="Asia/Taipei"
+            ),
         )
-    assert other.start_at.date().isoformat() in raised.value.message
+    # 對方從台灣當地 20 天後 00:00 開始（UTC 前一天 16:00）：訊息要報台灣那天
+    assert (date.today() + timedelta(days=20)).isoformat() in raised.value.message
+
+
+def _taipei_midnight_as_utc(day_offset: int) -> datetime:
+    """台灣 ``day_offset`` 天後 00:00，在 UTC 是前一天 16:00（表單選當地 00:00 的寫法）。"""
+    utc_day = date.today() + timedelta(days=day_offset - 1)
+    return datetime(utc_day.year, utc_day.month, utc_day.day, 16, tzinfo=timezone.utc)
+
+
+def test_submission_gpu_conflict_date_uses_applicant_timezone(
+    resource: SimpleNamespace, window, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """對方從台灣某天 00:00 開始用（UTC 前一天 16:00）：送單衝突訊息要報台灣那天。"""
+    resource.expiry_date = None
+    window["request"] = _window(date.today() - timedelta(days=1))
+    _card_attached(monkeypatch, "gpu-h200-0")
+    other = _window(date.today() + timedelta(days=40))
+    other.start_at = _taipei_midnight_as_utc(20)
+    other.end_at = None
+    monkeypatch.setattr(
+        expiry_service.vm_request_repo,
+        "get_unprovisioned_gpu_requests_overlapping_window",
+        lambda **kwargs: [other],
+    )
+
+    with pytest.raises(BadRequestError) as raised:
+        scs._validate_expiry_request(
+            session=None,
+            vmid=150,
+            request_in=_request_in(
+                date.today() + timedelta(days=30), timezone="Asia/Taipei"
+            ),
+        )
+    assert raised.value.message == t(
+        "spec_change.expiry_gpu_reserved",
+        date=(date.today() + timedelta(days=20)).isoformat(),
+    )
+
+
+def test_submission_no_expiry_gpu_conflict_date_uses_applicant_timezone(
+    resource: SimpleNamespace, window, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """送單改成無期限撞到預約時，衝突訊息的日期也要按申請人的時區換算。"""
+    resource.expiry_date = None
+    window["request"] = _window(date.today() + timedelta(days=5))
+    _card_attached(monkeypatch, "gpu-h200-0")
+    other = _window(date.today() + timedelta(days=400))
+    other.start_at = _taipei_midnight_as_utc(20)
+    other.end_at = None
+    monkeypatch.setattr(
+        expiry_service.vm_request_repo,
+        "get_unprovisioned_gpu_requests_overlapping_window",
+        lambda **kwargs: [other],
+    )
+
+    with pytest.raises(BadRequestError) as raised:
+        scs._validate_expiry_request(
+            session=None,
+            vmid=150,
+            request_in=_no_expiry_request(timezone="Asia/Taipei"),
+        )
+    assert raised.value.message == t(
+        "spec_change.no_expiry_gpu_reserved",
+        date=(date.today() + timedelta(days=20)).isoformat(),
+    )
+
+
+def test_apply_no_expiry_gpu_conflict_date_uses_reviewer_timezone(
+    resource: SimpleNamespace, window, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """核准改成無期限撞到預約時，衝突訊息的日期也要按核准者的時區換算。"""
+    resource.expiry_date = None
+    request = _window(date.today() + timedelta(days=5))
+    window["request"] = request
+    _card_attached(monkeypatch, "gpu-h200-0")
+    other = _window(date.today() + timedelta(days=400))
+    other.start_at = _taipei_midnight_as_utc(20)
+    other.end_at = None
+    monkeypatch.setattr(
+        expiry_service.vm_request_repo,
+        "get_unprovisioned_gpu_requests_overlapping_window",
+        lambda **kwargs: [other],
+    )
+
+    with pytest.raises(BadRequestError) as raised:
+        scs._apply_expiry_extension(
+            _Session(resource),
+            SimpleNamespace(
+                resource_vmid=150,
+                requested_expiry_date=None,
+                requested_no_expiry=True,
+                applied_at=None,
+                apply_error=None,
+            ),
+            tz="Asia/Taipei",
+        )
+    assert raised.value.message == t(
+        "spec_change.no_expiry_gpu_reserved",
+        date=(date.today() + timedelta(days=20)).isoformat(),
+    )
+    assert request.end_at is not None
 
 
 def test_extension_cancels_the_stop_scheduled_for_the_old_window_end(
@@ -445,12 +667,13 @@ def test_extension_cancels_the_stop_scheduled_for_the_old_window_end(
 # ---------------------------------------------------------------------------
 
 
-def _no_expiry_request() -> SpecChangeRequestCreate:
+def _no_expiry_request(timezone: str | None = None) -> SpecChangeRequestCreate:
     return SpecChangeRequestCreate(
         vmid=150,
         change_type=SpecChangeType.expiry,
         reason="研究室長期服務，不再設到期日",
         requested_no_expiry=True,
+        timezone=timezone,
     )
 
 
@@ -503,7 +726,7 @@ def test_no_expiry_is_blocked_by_any_later_gpu_reservation(
     window["request"] = request
     _card_attached(monkeypatch, "gpu-h200-0")
     other = _window(date.today() + timedelta(days=400))
-    other.start_at = datetime.now(timezone.utc) + timedelta(days=390)
+    other.start_at = _taipei_midnight_as_utc(390)
     captured: dict[str, object] = {}
 
     def fake_overlap(**kwargs):
@@ -518,13 +741,17 @@ def test_no_expiry_is_blocked_by_any_later_gpu_reservation(
 
     with pytest.raises(BadRequestError) as raised:
         scs._validate_expiry_request(
-            session=None, vmid=150, request_in=_no_expiry_request()
+            session=None,
+            vmid=150,
+            request_in=_no_expiry_request(timezone="Asia/Taipei"),
         )
     # 沒有結束時間：舊迄點之後的預約都算衝突
     assert captured["window_start"] == request.end_at
     assert captured["window_end"] == request.end_at + timedelta(days=3650)
+    # 對方從台灣當地 390 天後 00:00 開始（UTC 前一天 16:00）：訊息要報台灣那天
     assert raised.value.message == t(
-        "spec_change.no_expiry_gpu_reserved", date=other.start_at.date().isoformat()
+        "spec_change.no_expiry_gpu_reserved",
+        date=(date.today() + timedelta(days=390)).isoformat(),
     )
 
     with pytest.raises(BadRequestError):

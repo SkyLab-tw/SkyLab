@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -50,6 +52,8 @@ def _run(script: str) -> subprocess.CompletedProcess[str]:
         [_bash(), "-c", _HELPERS + script],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        env={**os.environ, "TMPDIR": tempfile.gettempdir()},
         check=False,
     )
 
@@ -69,7 +73,7 @@ def _run_os_check(tmp_path: Path, os_release: str | None) -> subprocess.Complete
         release.write_text(os_release, encoding="utf-8")
     block = _between("# BEGIN supported OS check", "# END supported OS check")
     assert block.count("/etc/os-release") >= 2
-    block = block.replace("/etc/os-release", str(release))
+    block = block.replace("/etc/os-release", shlex.quote(release.as_posix()))
     # os-release 的 NAME／ID 不可蓋掉安裝腳本自己的變數
     return _run('ID=keep\nNAME=keep\n' + block + '\necho "PASS $ID $NAME"\n')
 
@@ -119,7 +123,9 @@ def test_exporter_start_failure_only_warns(tmp_path: Path, failing: str) -> None
     defaults = tmp_path / "prometheus-nginx-exporter"
     block = _between("EXPORTERS_READY=false", "# 3. WireGuard")
     assert "/etc/default/prometheus-nginx-exporter" in block
-    block = block.replace("/etc/default/prometheus-nginx-exporter", str(defaults))
+    block = block.replace(
+        "/etc/default/prometheus-nginx-exporter", shlex.quote(defaults.as_posix())
+    )
     mocks = f"""NGINX_STATUS_PORT=9180
 NODE_EXPORTER_PORT=9100
 NGINX_EXPORTER_PORT=9113
@@ -142,7 +148,8 @@ systemctl() {{
 
 def test_exporter_ready_when_services_start(tmp_path: Path) -> None:
     block = _between("EXPORTERS_READY=false", "# 3. WireGuard").replace(
-        "/etc/default/prometheus-nginx-exporter", str(tmp_path / "exporter")
+        "/etc/default/prometheus-nginx-exporter",
+        shlex.quote((tmp_path / "exporter").as_posix()),
     )
     mocks = """NGINX_STATUS_PORT=9180
 NODE_EXPORTER_PORT=9100
@@ -211,11 +218,17 @@ def test_inactive_ufw_gets_bootstrap_rules() -> None:
 
 
 def test_forward_range_rule_detected_despite_long_status_output() -> None:
+    # 用較具體的開頭：另一個「Port 轉發配號池」註解是寫 sysctl 的，
+    # 那段會寫 /etc/sysctl.d，不適合在測試裡執行。
     block = _between(
-        "# Port 轉發配號池", "# 監控 exporter：只開給 Prometheus 所在主機"
+        "# Port 轉發配號池：nginx stream 在這段 port 監聽",
+        "# 監控 exporter：只開給 Prometheus 所在主機",
     )
     script = (
         "FORWARD_PORT_RANGE=30000:39999\n"
+        # 安裝腳本開頭會把 FORWARD_PORT_EXTRAS 預設成空字串，
+        # 抽出片段執行時要自己補上，set -u 下未定義會直接失敗。
+        "FORWARD_PORT_EXTRAS=\n"
         'UFW_FIRST_LINE="30000:39999/tcp ALLOW IN Anywhere # SkyLab port forwarding"\n'
         + _UFW_MOCK
         + block
@@ -225,6 +238,284 @@ def test_forward_range_rule_detected_despite_long_status_output() -> None:
     result = _run(script)
 
     assert result.returncode == 0, result.stderr
+    # 舊規則先刪掉再無條件新增 tcp/udp 兩種：mock 的 status 沒有編號，
+    # 刪不到舊規則，所以兩種都會新增。
     assert result.stdout.splitlines() == [
-        "CALL allow 30000:39999/udp comment SkyLab port forwarding"
+        "CALL allow 30000:39999/tcp comment SkyLab port forwarding",
+        "CALL allow 30000:39999/udp comment SkyLab port forwarding",
+    ]
+
+
+# ── nginx.conf include 檢查：重跑保留現有檔案時要警告缺失的 include ────────
+
+
+def _run_include_checks(tmp_path: Path, content: str) -> subprocess.CompletedProcess[str]:
+    conf = tmp_path / "nginx.conf"
+    conf.write_text(content, encoding="utf-8")
+    block = _between("# BEGIN nginx.conf include checks", "# END nginx.conf include checks")
+    return _run(f"NGINX_CONF={shlex.quote(conf.as_posix())}\n" + block)
+
+
+def test_include_checks_warn_for_missing_http_and_stream_includes(tmp_path: Path) -> None:
+    result = _run_include_checks(
+        tmp_path, "include /etc/nginx/skylab/status.conf;\n"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "沒有 include /etc/nginx/skylab/http.conf" in result.stdout
+    assert "沒有 include /etc/nginx/skylab/stream.conf" in result.stdout
+    assert "沒有 include /etc/nginx/skylab/status.conf" not in result.stdout
+
+
+def test_include_checks_quiet_when_all_includes_present(tmp_path: Path) -> None:
+    result = _run_include_checks(
+        tmp_path,
+        "include /etc/nginx/skylab/status.conf;\n"
+        "include /etc/nginx/skylab/http.conf;\n"
+        "include /etc/nginx/skylab/stream.conf;\n",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "WARN" not in result.stdout
+
+
+def test_nginx_template_raises_worker_file_descriptor_limit() -> None:
+    text = _installer()
+
+    assert "worker_rlimit_nofile 65536;" in text
+    assert "LimitNOFILE=65536" in text
+    assert text.index("LimitNOFILE=65536") < text.index("systemctl restart nginx")
+
+
+def test_nginx_drop_in_written_on_every_run(tmp_path: Path) -> None:
+    block = _between("# BEGIN nginx file descriptor limit", "# END nginx file descriptor limit")
+    drop_in = tmp_path / "skylab.conf"
+    block = block.replace(
+        "/etc/systemd/system/nginx.service.d/skylab.conf", shlex.quote(drop_in.as_posix())
+    ).replace(
+        "/etc/systemd/system/nginx.service.d", shlex.quote(tmp_path.as_posix())
+    )
+
+    result = _run("systemctl() { return 0; }\n" + block)
+
+    assert result.returncode == 0, result.stderr
+    assert drop_in.read_text(encoding="utf-8").strip() == "[Service]\nLimitNOFILE=65536"
+
+
+# ── 監控放行來源：重跑要先刪舊的「SkyLab monitoring」規則 ───────────────────
+
+
+_MONITORING_UFW_MOCK = r"""
+rules=(
+    '22/tcp # SSH'
+    '9100/tcp # SkyLab monitoring'
+    '9113/tcp # SkyLab monitoring'
+    'custom # SkyLab monitoring notes'
+)
+ufw() {
+    if [[ "$1" == status && $# -eq 1 ]]; then
+        printf '%s\n' 'Status: active'
+        return 0
+    fi
+    if [[ "$1" == status && "${2:-}" == numbered ]]; then
+        local i
+        for ((i = 0; i < ${#rules[@]}; i++)); do
+            printf '[%2d] %s\n' "$((i + 1))" "${rules[i]}"
+        done
+        return 0
+    fi
+    if [[ "$1" == --force && "$2" == delete ]]; then
+        unset 'rules[$3-1]'
+        rules=("${rules[@]}")
+        return 0
+    fi
+    if [[ "$1" == allow ]]; then
+        rules+=("$*")
+        return 0
+    fi
+    return 1
+}
+"""
+
+
+def _run_monitoring_reconciliation(
+    monitoring_allow_from: str,
+) -> subprocess.CompletedProcess[str]:
+    block = _between(
+        "# BEGIN managed monitoring UFW reconciliation", "# Remove the legacy dependency"
+    )
+    script = (
+        f"MONITORING_ALLOW_FROM={shlex.quote(monitoring_allow_from)}\n"
+        "NODE_EXPORTER_PORT=9100\n"
+        "NGINX_EXPORTER_PORT=9113\n"
+        + _MONITORING_UFW_MOCK
+        + block
+        + '\nprintf "%s\\n" "${rules[@]}"\n'
+    )
+    return _run(script)
+
+
+def test_monitoring_reinstall_replaces_old_sources() -> None:
+    result = _run_monitoring_reconciliation("192.168.1.10")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "22/tcp # SSH",
+        "custom # SkyLab monitoring notes",
+        "allow from 192.168.1.10 to any port 9100 proto tcp comment SkyLab monitoring",
+        "allow from 192.168.1.10 to any port 9113 proto tcp comment SkyLab monitoring",
+    ]
+
+
+def test_monitoring_reinstall_with_no_sources_removes_old_rules() -> None:
+    result = _run_monitoring_reconciliation("")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "22/tcp # SSH",
+        "custom # SkyLab monitoring notes",
+    ]
+
+
+# ── 執行中的 wg-quick：套用 ListenPort / Address 的新設定 ─────────────────
+
+
+_WG_APPLY_MOCK = r"""
+calls=()
+systemctl() {
+    if [[ "$1" == is-active ]]; then
+        return 0
+    fi
+    if [[ "$1" == restart ]]; then
+        calls+=("$*")
+        CURRENT_PORT="$WG_LISTEN_PORT"
+        CURRENT_ADDR="$WG_ADDRESS"
+        return 0
+    fi
+    calls+=("$*")
+    return 0
+}
+wg() {
+    if [[ "$1" == show && "$3" == listen-port ]]; then
+        printf '%s\n' "$CURRENT_PORT"
+        return 0
+    fi
+    if [[ "$1" == set ]]; then
+        calls+=("wg $*")
+        if [[ "${WG_SET_APPLIES:-1}" == 1 ]]; then
+            CURRENT_PORT="$4"
+        fi
+        return 0
+    fi
+    return 1
+}
+ip() {
+    printf '%s\n' "2: wg0    inet $CURRENT_ADDR brd 10.250.255.255 scope global wg0"
+    return 0
+}
+"""
+
+
+def _run_wg_apply(
+    current_port: str, current_addr: str, *, wg_set_applies: bool = True
+) -> subprocess.CompletedProcess[str]:
+    block = _between(
+        "# BEGIN apply WireGuard listen port and address to a running wg-quick",
+        "# END apply WireGuard listen port and address to a running wg-quick",
+    )
+    script = (
+        "WG_INTERFACE=wg0\n"
+        "WG_LISTEN_PORT=51900\n"
+        "WG_ADDRESS=10.250.0.1/16\n"
+        f"CURRENT_PORT={shlex.quote(current_port)}\n"
+        f"CURRENT_ADDR={shlex.quote(current_addr)}\n"
+        f"WG_SET_APPLIES={1 if wg_set_applies else 0}\n"
+        + _WG_APPLY_MOCK
+        + block
+        + '\nif ((${#calls[@]})); then printf "CALL %s\\n" "${calls[@]}"; fi\n'
+    )
+    return _run(script)
+
+
+def test_wg_apply_uses_wg_set_when_only_listen_port_changed() -> None:
+    result = _run_wg_apply("51821", "10.250.0.1/16")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["CALL wg set wg0 listen-port 51900"]
+
+
+def test_wg_apply_restarts_when_address_changed() -> None:
+    result = _run_wg_apply("51821", "10.250.0.2/16")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["CALL restart wg-quick@wg0.service"]
+
+
+def test_wg_apply_does_nothing_when_already_applied() -> None:
+    result = _run_wg_apply("51900", "10.250.0.1/16")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
+
+def test_wg_apply_fails_when_listen_port_does_not_take_effect() -> None:
+    result = _run_wg_apply("51821", "10.250.0.1/16", wg_set_applies=False)
+
+    assert result.returncode == 1
+    assert "WireGuard 監聽 port 套用失敗" in result.stdout
+
+
+# ── authorized_keys：沒有結尾換行時先補換行，整行比對避免誤判已存在 ──────
+
+
+def _run_authorized_keys_append(
+    tmp_path: Path, initial: bytes, pubkey: str
+) -> tuple[subprocess.CompletedProcess[str], bytes]:
+    keys = tmp_path / "authorized_keys"
+    if initial:
+        keys.write_bytes(initial)
+    block = _between(
+        "# BEGIN authorized_keys append", "# END authorized_keys append"
+    ).replace("/root/.ssh/authorized_keys", shlex.quote(keys.as_posix()))
+    result = _run(f"skylab_PUBKEY={shlex.quote(pubkey)}\n" + block)
+    return result, keys.read_bytes() if keys.exists() else b""
+
+
+def test_authorized_keys_append_separates_key_without_trailing_newline(
+    tmp_path: Path,
+) -> None:
+    result, content = _run_authorized_keys_append(
+        tmp_path, b"ssh-ed25519 AAAAold admin", "ssh-ed25519 BBBBnew skylab"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert content == b"ssh-ed25519 AAAAold admin\nssh-ed25519 BBBBnew skylab\n"
+
+
+def test_authorized_keys_append_does_not_duplicate_existing_key(
+    tmp_path: Path,
+) -> None:
+    result, content = _run_authorized_keys_append(
+        tmp_path,
+        b"ssh-ed25519 BBBBnew skylab\n",
+        "ssh-ed25519 BBBBnew skylab",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert content == b"ssh-ed25519 BBBBnew skylab\n"
+
+
+def test_authorized_keys_append_repairs_key_glued_to_previous_line(
+    tmp_path: Path,
+) -> None:
+    result, content = _run_authorized_keys_append(
+        tmp_path,
+        b"ssh-ed25519 AAAAold ssh-ed25519 BBBBnew skylab",
+        "ssh-ed25519 BBBBnew skylab",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert content.splitlines() == [
+        b"ssh-ed25519 AAAAold ssh-ed25519 BBBBnew skylab",
+        b"ssh-ed25519 BBBBnew skylab",
     ]

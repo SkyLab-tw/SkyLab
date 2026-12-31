@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from types import SimpleNamespace
 
 import httpx
@@ -71,7 +70,6 @@ def sample(registry, name, **labels):
         ("POST", "/ai-proxy/completions", "ai_generation"),
         ("POST", "/ai-proxy/responses", "ai_generation"),
         ("POST", "/ai-proxy/embeddings", "ai_generation"),
-        ("POST", "/ai/template-recommendation/chat", "ai_generation"),
         ("POST", "/ai/template-recommendation/recommend", "ai_generation"),
         (
             "POST",
@@ -274,6 +272,45 @@ def test_http_tail_buckets_preserve_long_samples(registry, seconds, upper):
     assert min(float(s.labels["le"]) for s in populated) == upper
 
 
+@pytest.mark.parametrize(
+    ("seconds", "upper"),
+    [(80, 90), (100, 105), (110, 120), (125, 130), (140, float("inf"))],
+)
+def test_queue_wait_buckets_cover_queue_timeout(registry, seconds, upper):
+    # 排隊時限 120 秒：超過 75 秒的等待不能全部落進 +Inf 桶，否則
+    # histogram_quantile(0.95) 會固定回傳最後一個有限桶的上界 75。
+    metrics.AI_PROXY_QUEUE_WAIT.labels(model="A").observe(seconds)
+    populated = [
+        s
+        for metric in registry.collect()
+        for s in metric.samples
+        if s.name == "skylab_ai_proxy_queue_wait_seconds_bucket" and s.value == 1
+    ]
+    assert min(float(s.labels["le"]) for s in populated) == upper
+
+
+@pytest.mark.parametrize(
+    ("seconds", "upper"),
+    [(400, 600), (900, 1200), (1700, 1800), (1900, float("inf"))],
+)
+def test_request_duration_buckets_cover_generation_timeout(registry, seconds, upper):
+    # 生成時限 1800 秒：超過 300 秒的請求不能被截斷在 +Inf 桶。
+    metrics.AI_REQUEST_DURATION.labels(
+        source="api_key",
+        model="A",
+        stream="false",
+        request_type="chat_completion",
+        outcome="success",
+    ).observe(seconds)
+    populated = [
+        s
+        for metric in registry.collect()
+        for s in metric.samples
+        if s.name == "skylab_ai_request_duration_seconds_bucket" and s.value == 1
+    ]
+    assert min(float(s.labels["le"]) for s in populated) == upper
+
+
 def test_duration_types_outcomes_and_cancellation_are_separate(registry):
     for kind in ["ai_nav", "pve_chat", "pve_chat_adherence", "arbitrary-user-input"]:
         ai_metrics.observe_call(
@@ -436,13 +473,9 @@ async def test_assistant_model_failure_keeps_fallback_and_records_reason(
     assert len(logs) == 1
     assert logs[0].outcome == "fallback" and logs[0].terminal_reason == "model_timeout"
     assert logs[0].model_calls == 1 and logs[0].tool_calls == 0
-    assert "private prompt" not in json.dumps(
-        {
-            k: v
-            for k, v in logs[0].__dict__.items()
-            if k in {"outcome", "terminal_reason", "call_request_ids"}
-        }
-    )
+    # 檢查整筆 log record，不能只篩幾個固定欄位，否則摘要日後新增
+    # 帶有例外訊息或提示詞的欄位時，洩漏會被漏掉。
+    assert "private prompt" not in repr(logs[0].__dict__)
 
 
 async def test_pve_multiround_metrics_and_phase_summary(registry, monkeypatch, caplog):

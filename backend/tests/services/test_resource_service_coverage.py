@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import UTC, date, datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -9,15 +10,26 @@ from typing import Any
 
 import pytest
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine
 
+from app.core.i18n import t
 from app.domain.resource_markers import RESOURCE_DELETED_BY_USER_MARKER
 from app.exceptions import (
     BadRequestError,
     ConflictError,
+    NotFoundError,
     PermissionDeniedError,
     ProxmoxError,
 )
-from app.models import TeachingClassStatus
+from app.models import (
+    Resource,
+    TeachingClassStatus,
+    User,
+    UserRole,
+    VMTemplate,
+    VMTemplateStatus,
+)
 from app.models.vm_request import VMProvisioningStatus
 from app.schemas import ResourcePublic
 from app.services.network import (
@@ -472,10 +484,12 @@ def test_annotate_access_shared(access_env) -> None:
 
 
 def test_list_all_wraps_errors(monkeypatch) -> None:
-    def boom():
+    def boom(**_kw):
         raise RuntimeError("pve down")
 
-    monkeypatch.setattr(resource_service.proxmox_service, "list_all_resources", boom)
+    monkeypatch.setattr(
+        resource_service.proxmox_service, "list_all_resources_with_unreachable", boom
+    )
     with pytest.raises(ProxmoxError):
         resource_service.list_all(session=FakeSession())
 
@@ -597,17 +611,46 @@ def test_list_by_user_shared_taught_and_pending(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_cancel_open_spec_change_requests_logs_count(monkeypatch) -> None:
+def test_cancel_open_spec_change_requests_logs_count(monkeypatch, caplog) -> None:
     calls = []
     monkeypatch.setattr(
         resource_service.spec_request_repo,
         "cancel_open_spec_change_requests_for_vmid",
         lambda **kw: calls.append(kw) or 2,
     )
-    resource_service._cancel_open_spec_change_requests(
-        session=FakeSession(), vmid=1, marker="m"
+    with caplog.at_level(
+        logging.INFO, logger="app.services.resource.resource_service"
+    ):
+        resource_service._cancel_open_spec_change_requests(
+            session=FakeSession(), vmid=1, marker="m"
+        )
+    assert len(calls) == 1
+    assert calls[0]["vmid"] == 1
+    assert calls[0]["comment"] == "m"
+    # 包在 savepoint 裡：自行 commit 會提早結束外層的刪除收尾交易
+    assert calls[0]["commit"] is False
+    # 刪除收尾連套用鎖定期內的申請也要作廢
+    assert calls[0]["cancel_in_flight"] is True
+    # cancel_in_flight 時鎖定期不影響作廢判斷，不用傳 lock_minutes
+    assert "lock_minutes" not in calls[0]
+    assert "Cancelled 2 open spec change request(s) for vmid=1" in caplog.text
+
+
+def test_cancel_open_spec_change_requests_no_log_when_none_cancelled(
+    monkeypatch, caplog
+) -> None:
+    monkeypatch.setattr(
+        resource_service.spec_request_repo,
+        "cancel_open_spec_change_requests_for_vmid",
+        lambda **kw: 0,
     )
-    assert calls and calls[0]["vmid"] == 1
+    with caplog.at_level(
+        logging.INFO, logger="app.services.resource.resource_service"
+    ):
+        resource_service._cancel_open_spec_change_requests(
+            session=FakeSession(), vmid=1, marker="m"
+        )
+    assert "Cancelled" not in caplog.text
 
 
 def test_restore_linked_request_noop_and_restore_failure() -> None:
@@ -626,6 +669,8 @@ def test_restore_linked_request_noop_and_restore_failure() -> None:
 
 
 def test_cleanup_after_resource_removed_all_steps_fail(monkeypatch) -> None:
+    # Gateway 規則清理失敗時要中止：資源列與 IP 都還在，重試時才找得到
+    # 規則再同步一次（M-271），不可刪列或釋放 IP。
     def boom(*a, **kw):
         raise RuntimeError("step failed")
 
@@ -633,9 +678,9 @@ def test_cleanup_after_resource_removed_all_steps_fail(monkeypatch) -> None:
         reverse_proxy_service, "remove_reverse_proxy_rules_for_vmid", boom
     )
     monkeypatch.setattr(nat_service, "remove_nat_rules_for_vmid", boom)
-    monkeypatch.setattr(ip_management_service, "release_ip", boom)
+    released = []
     monkeypatch.setattr(
-        resource_service.batch_provision_repo, "clear_task_vmid_references", boom
+        ip_management_service, "release_ip", lambda s, v: released.append(v)
     )
     monkeypatch.setattr(
         resource_service.spec_request_repo,
@@ -651,10 +696,12 @@ def test_cleanup_after_resource_removed_all_steps_fail(monkeypatch) -> None:
     monkeypatch.setattr(
         resource_service, "_mark_class_reclaimed_if_empty", lambda **kw: None
     )
-    resource_service._cleanup_after_resource_removed(
-        session=FakeSession(), vmid=5, teaching_class_id=None, marker="m"
-    )
-    assert deleted == [5]
+    with pytest.raises(RuntimeError, match="step failed"):
+        resource_service._cleanup_after_resource_removed(
+            session=FakeSession(), vmid=5, teaching_class_id=None, marker="m"
+        )
+    assert deleted == []
+    assert released == []
 
 
 def test_cleanup_after_resource_removed_clears_batch_refs(monkeypatch) -> None:
@@ -689,6 +736,30 @@ def test_cleanup_after_resource_removed_clears_batch_refs(monkeypatch) -> None:
     )
     # 查不到資源列（假 session）就不是補加學生的機器
     assert reclaimed == [(None, False)]
+
+
+def test_cleanup_ip_release_failure_aborts_before_row_delete(monkeypatch) -> None:
+    # IP 釋放失敗時資源列還在，重試時才有機會釋放（M-271）。
+    monkeypatch.setattr(
+        reverse_proxy_service, "remove_reverse_proxy_rules_for_vmid", lambda s, v: None
+    )
+    monkeypatch.setattr(nat_service, "remove_nat_rules_for_vmid", lambda s, v: None)
+
+    def boom(s, v):
+        raise RuntimeError("ip release failed")
+
+    monkeypatch.setattr(ip_management_service, "release_ip", boom)
+    deleted = []
+    monkeypatch.setattr(
+        resource_service.resource_repo,
+        "delete_resource",
+        lambda *, session, vmid: deleted.append(vmid),
+    )
+    with pytest.raises(RuntimeError, match="ip release failed"):
+        resource_service._cleanup_after_resource_removed(
+            session=FakeSession(), vmid=5, teaching_class_id=None, marker="m"
+        )
+    assert deleted == []
 
 
 def test_mark_class_reclaimed_if_empty(monkeypatch) -> None:
@@ -743,6 +814,20 @@ def test_mark_class_reclaimed_if_empty(monkeypatch) -> None:
     assert session.commits == 1
     # 資源回收桶裡的班級機器還在 PVE 上，也要算進「還沒回收完」
     assert asked == [True, True]
+
+    # 未封存班級清空時不寫回收時間，舊版寫入的殘值也要清掉（M-524）
+    active_empty = SimpleNamespace(
+        status=TeachingClassStatus.active,
+        updated_at=None,
+        resources_reclaimed_at=NOW,
+    )
+    session = FakeSession(get_map={cid: active_empty})
+    resource_service._mark_class_reclaimed_if_empty(
+        session=session, teaching_class_id=cid
+    )
+    assert active_empty.status == TeachingClassStatus.partial_failed
+    assert active_empty.resources_reclaimed_at is None
+    assert session.commits == 1
 
 
 def test_ensure_stopped_before_delete_graceful_failure_falls_back(monkeypatch) -> None:
@@ -828,6 +913,99 @@ def test_delete_unexpected_error_wrapped(monkeypatch) -> None:
         resource_service.delete(
             session=FakeSession(), vmid=1, resource_info={}, user_id=uuid.uuid4()
         )
+
+
+def test_delete_skips_pve_delete_when_vm_already_gone(monkeypatch) -> None:
+    # PVE 機器已刪、只剩資料庫收尾沒做完時，重試應直接走收尾，
+    # 不可再對不存在的機器送刪除、不可還原申請單（M-269）。
+    _patch_get_resource(monkeypatch, None)
+    monkeypatch.setattr(
+        resource_service, "mark_linked_request_consumed", lambda **kw: None
+    )
+    monkeypatch.setattr(
+        resource_service, "_restore_after_failed_delete", lambda **kw: pytest.fail("不應還原申請單")
+    )
+
+    def get_status(*a, **k):
+        raise ProxmoxError("VM not found")
+
+    def find_resource(vmid, *, strict=False):
+        assert strict is True
+        raise NotFoundError(f"Resource {vmid} not found")
+
+    deleted = []
+    monkeypatch.setattr(resource_service.proxmox_service, "get_status", get_status)
+    monkeypatch.setattr(resource_service.proxmox_service, "find_resource", find_resource)
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "delete_resource",
+        lambda *a, **k: deleted.append(a),
+    )
+    cleaned = []
+    monkeypatch.setattr(
+        resource_service,
+        "_cleanup_after_resource_removed",
+        lambda **kw: cleaned.append(kw),
+    )
+    monkeypatch.setattr(resource_service, "_purge_backups_best_effort", lambda **kw: None)
+    audited = []
+    monkeypatch.setattr(
+        resource_service.audit_service, "log_action", lambda **kw: audited.append(kw)
+    )
+
+    result = resource_service.delete(
+        session=FakeSession(),
+        vmid=7,
+        resource_info={"node": "n", "type": "qemu", "name": "vm", "status": "running"},
+        user_id=uuid.uuid4(),
+    )
+
+    assert deleted == []
+    assert cleaned and cleaned[0]["vmid"] == 7
+    assert audited
+    assert "deleted successfully" in result["message"]
+
+
+def test_delete_falls_through_to_cleanup_when_delete_reports_vm_gone(monkeypatch) -> None:
+    # 刪除送出後 PVE 回報機器已不存在（前一次已刪完）：嚴格確認後
+    # 直接走收尾，不可還原申請單（M-269）。
+    _patch_get_resource(monkeypatch, None)
+    monkeypatch.setattr(
+        resource_service, "mark_linked_request_consumed", lambda **kw: None
+    )
+    monkeypatch.setattr(
+        resource_service, "_restore_after_failed_delete", lambda **kw: pytest.fail("不應還原申請單")
+    )
+    monkeypatch.setattr(
+        resource_service.proxmox_service, "get_status", lambda *a, **k: {"status": "stopped"}
+    )
+
+    def find_resource(vmid, *, strict=False):
+        raise NotFoundError(f"Resource {vmid} not found")
+
+    def delete_resource(*a, **k):
+        raise ProxmoxError("VM not found")
+
+    monkeypatch.setattr(resource_service.proxmox_service, "find_resource", find_resource)
+    monkeypatch.setattr(resource_service.proxmox_service, "delete_resource", delete_resource)
+    cleaned = []
+    monkeypatch.setattr(
+        resource_service,
+        "_cleanup_after_resource_removed",
+        lambda **kw: cleaned.append(kw),
+    )
+    monkeypatch.setattr(resource_service, "_purge_backups_best_effort", lambda **kw: None)
+    monkeypatch.setattr(resource_service.audit_service, "log_action", lambda **kw: None)
+
+    result = resource_service.delete(
+        session=FakeSession(),
+        vmid=8,
+        resource_info={"node": "n", "type": "qemu", "name": "vm"},
+        user_id=uuid.uuid4(),
+    )
+
+    assert cleaned and cleaned[0]["vmid"] == 8
+    assert "deleted successfully" in result["message"]
 
 
 # ---------------------------------------------------------------------------
@@ -961,12 +1139,417 @@ def test_control_still_stops_template_source(monkeypatch, control_env) -> None:
     assert powered == [("n", 213, "lxc", "shutdown")]
 
 
+def _isolated_session():
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    SQLModel.metadata.create_all(engine)
+    return Session(engine)
+
+
+@pytest.mark.parametrize("action", ["start", "reboot", "reset"])
+def test_control_refuses_to_boot_converting_template(
+    monkeypatch, control_env, action: str
+) -> None:
+    # 正在轉成範本的母機不在 platform_template_vmids（只認 ready／updating），
+    # 但開機會讓 cloud-init 重新初始化，轉換任務卻會把範本標成 ready。
+    session = _isolated_session()
+    session.add(
+        VMTemplate(
+            pve_vmid=213,
+            name="converting",
+            node="n",
+            resource_type="lxc",
+            status=VMTemplateStatus.creating,
+        )
+    )
+    session.commit()
+    powered: list[tuple] = []
+    monkeypatch.setattr(
+        resource_service.proxmox_service, "control", lambda *a: powered.append(a)
+    )
+    monkeypatch.setattr(
+        resource_service.proxmox_service, "platform_template_vmids", lambda: set()
+    )
+    with pytest.raises(ConflictError):
+        resource_service.control(
+            session=session,
+            vmid=213,
+            action=action,
+            resource_info={"node": "n", "type": "lxc"},
+            user_id=uuid.uuid4(),
+        )
+    assert powered == []
+
+
+def test_control_still_stops_converting_template(monkeypatch, control_env) -> None:
+    # 被誤開的轉換中母機要能從平台關掉
+    session = _isolated_session()
+    session.add(
+        VMTemplate(
+            pve_vmid=213,
+            name="converting",
+            node="n",
+            resource_type="lxc",
+            status=VMTemplateStatus.creating,
+        )
+    )
+    session.commit()
+    powered: list[tuple] = []
+    monkeypatch.setattr(
+        resource_service.proxmox_service, "control", lambda *a: powered.append(a)
+    )
+    monkeypatch.setattr(
+        resource_service.proxmox_service, "platform_template_vmids", lambda: set()
+    )
+    resource_service.control(
+        session=session,
+        vmid=213,
+        action="shutdown",
+        resource_info={"node": "n", "type": "lxc"},
+        user_id=uuid.uuid4(),
+    )
+    assert powered == [("n", 213, "lxc", "shutdown")]
+
+
+def test_control_releases_read_transaction_before_pve(monkeypatch, control_env) -> None:
+    # 等 PVE 任務期間外層交易不能抱著連線：租約的續約另開連線，
+    # 整班同時開機時兩條連線會把 PgBouncer 的 server 連線占滿。
+    session = _isolated_session()
+    in_transaction_at_pve: list[bool] = []
+
+    def record_control(*args):
+        in_transaction_at_pve.append(session.in_transaction())
+
+    monkeypatch.setattr(resource_service.proxmox_service, "control", record_control)
+    monkeypatch.setattr(
+        resource_service.proxmox_service, "platform_template_vmids", lambda: set()
+    )
+    resource_service.control(
+        session=session,
+        vmid=7,
+        action="start",
+        resource_info={"node": "n", "type": "qemu"},
+        user_id=uuid.uuid4(),
+    )
+    assert in_transaction_at_pve == [False]
+
+
+def test_ensure_lxc_platform_key_releases_read_transaction_before_ssh(
+    monkeypatch,
+) -> None:
+    # 讀完金鑰後要先放掉外層交易再送 SSH，不要在等待期間抱著連線。
+    session = _isolated_session()
+    user = User(
+        email="lxc-key@example.com", hashed_password="x", role=UserRole.student
+    )
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+    session.add(
+        Resource(
+            vmid=55,
+            user_id=user.id,
+            environment_type="lab",
+            ssh_public_key="ssh-ed25519 AAAATEST",
+            created_at=datetime.now(UTC),
+        )
+    )
+    session.commit()
+    in_transaction_at_ssh: list[bool] = []
+
+    def record_sync(node, vmid, public_key):
+        in_transaction_at_ssh.append(session.in_transaction())
+        return True
+
+    monkeypatch.setattr(
+        clone_service, "inject_lxc_platform_key", record_sync
+    )
+    assert (
+        resource_service.ensure_lxc_platform_key(
+            session=session, node="n", vmid=55
+        )
+        is True
+    )
+    assert in_transaction_at_ssh == [False]
+
+
 def test_control_unexpected_error_wrapped(monkeypatch, control_env) -> None:
     def boom(*a):
-        raise RuntimeError("pve error")
+        raise RuntimeError("pve error: SQL [SELECT secret]")
 
     monkeypatch.setattr(resource_service.proxmox_service, "control", boom)
-    with pytest.raises(ProxmoxError, match="pve error"):
+    with pytest.raises(ProxmoxError) as exc_info:
+        resource_service.control(
+            session=FakeSession(),
+            vmid=7,
+            action="stop",
+            resource_info={"node": "n", "type": "qemu"},
+            user_id=uuid.uuid4(),
+        )
+    # 例外原文（SQL／連線細節）不可外洩，改回在地化的通用訊息
+    assert "pve error" not in exc_info.value.message
+    assert "SELECT" not in exc_info.value.message
+    assert exc_info.value.message == t(
+        "resource.controlFailed",
+        vmid=7,
+        action=t("resource.action.stop"),
+    )
+    assert "stop" not in exc_info.value.message
+
+
+def test_control_start_writes_auto_stop_before_pve_control(
+    monkeypatch, control_env
+) -> None:
+    order: list[str] = []
+    monkeypatch.setattr(
+        resource_service,
+        "_set_auto_stop_for_user_start",
+        lambda **kw: order.append("auto_stop"),
+    )
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "control",
+        lambda *a: order.append("pve"),
+    )
+
+    resource_service.control(
+        session=FakeSession(),
+        vmid=7,
+        action="start",
+        resource_info={"node": "n", "type": "qemu"},
+        user_id=uuid.uuid4(),
+    )
+
+    # 期限必須在送出開機之前寫好，且只寫一次
+    assert order == ["auto_stop", "pve"]
+
+
+def test_control_start_timeout_keeps_pre_written_auto_stop(
+    monkeypatch, control_env
+) -> None:
+    previous = datetime(2026, 10, 14, 15, 0, tzinfo=UTC)
+    auto_writes: list[int] = []
+    monkeypatch.setattr(
+        resource_service,
+        "_set_auto_stop_for_user_start",
+        lambda **kw: auto_writes.append(1),
+    )
+    monkeypatch.setattr(
+        resource_service.resource_repo,
+        "get_resource_by_vmid",
+        lambda **kw: SimpleNamespace(
+            auto_stop_at=previous, auto_stop_reason="practice_quota"
+        ),
+    )
+
+    def _timeout(*a):
+        raise TimeoutError("PVE task did not finish within 300s")
+
+    monkeypatch.setattr(resource_service.proxmox_service, "control", _timeout)
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "get_status",
+        lambda node, vmid, rtype: {"status": "running"},
+    )
+
+    with pytest.raises(ProxmoxError):
+        resource_service.control(
+            session=FakeSession(),
+            vmid=7,
+            action="start",
+            resource_info={"node": "n", "type": "qemu"},
+            user_id=uuid.uuid4(),
+        )
+
+    # 等待逾時但機器已在跑：開機前已寫好期限，且不能被還原掉
+    assert auto_writes == [1]
+    assert control_env["auto"] == []
+
+
+def test_control_start_failure_restores_previous_auto_stop_when_stopped(
+    monkeypatch, control_env
+) -> None:
+    previous = datetime(2026, 10, 14, 15, 0, tzinfo=UTC)
+    monkeypatch.setattr(
+        resource_service.resource_repo,
+        "get_resource_by_vmid",
+        lambda **kw: SimpleNamespace(
+            auto_stop_at=previous, auto_stop_reason="practice_quota"
+        ),
+    )
+
+    def _rejected(*a):
+        raise ProxmoxError("start rejected")
+
+    monkeypatch.setattr(resource_service.proxmox_service, "control", _rejected)
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "get_status",
+        lambda node, vmid, rtype: {"status": "stopped"},
+    )
+
+    with pytest.raises(ProxmoxError, match="start rejected"):
+        resource_service.control(
+            session=FakeSession(),
+            vmid=7,
+            action="start",
+            resource_info={"node": "n", "type": "qemu"},
+            user_id=uuid.uuid4(),
+        )
+
+    assert len(control_env["auto"]) == 1
+    assert control_env["auto"][0]["auto_stop_at"] == previous
+    assert control_env["auto"][0]["auto_stop_reason"] == "practice_quota"
+
+
+def test_control_start_timeout_keeps_auto_stop_even_when_status_stopped(
+    monkeypatch, control_env
+) -> None:
+    # 逾時時任務可能還在 PVE 上跑，get_status 回 stopped 不能證明機器不會開起來
+    previous = datetime(2026, 10, 14, 15, 0, tzinfo=UTC)
+    monkeypatch.setattr(
+        resource_service.resource_repo,
+        "get_resource_by_vmid",
+        lambda **kw: SimpleNamespace(
+            auto_stop_at=previous, auto_stop_reason="practice_quota"
+        ),
+    )
+
+    def _timeout(*a):
+        raise TimeoutError("PVE task did not finish within 300s")
+
+    monkeypatch.setattr(resource_service.proxmox_service, "control", _timeout)
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "get_status",
+        lambda node, vmid, rtype: {"status": "stopped"},
+    )
+
+    with pytest.raises(ProxmoxError):
+        resource_service.control(
+            session=FakeSession(),
+            vmid=7,
+            action="start",
+            resource_info={"node": "n", "type": "qemu"},
+            user_id=uuid.uuid4(),
+        )
+
+    assert control_env["auto"] == []
+
+
+def test_control_start_unresolved_keeps_auto_stop_even_when_status_stopped(
+    monkeypatch, control_env
+) -> None:
+    # 有未結任務時同樣保留期限：任務可能隨後開機，事後才補寫就來不及了
+    previous = datetime(2026, 10, 14, 15, 0, tzinfo=UTC)
+    monkeypatch.setattr(
+        resource_service.resource_repo,
+        "get_resource_by_vmid",
+        lambda **kw: SimpleNamespace(
+            auto_stop_at=previous, auto_stop_reason="practice_quota"
+        ),
+    )
+    monkeypatch.setattr(
+        operation_lease_service, "has_unresolved_tasks", lambda: True
+    )
+
+    def _rejected(*a):
+        raise ProxmoxError("start rejected")
+
+    monkeypatch.setattr(resource_service.proxmox_service, "control", _rejected)
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "get_status",
+        lambda node, vmid, rtype: {"status": "stopped"},
+    )
+
+    with pytest.raises(ProxmoxError, match="start rejected"):
+        resource_service.control(
+            session=FakeSession(),
+            vmid=7,
+            action="start",
+            resource_info={"node": "n", "type": "qemu"},
+            user_id=uuid.uuid4(),
+        )
+
+    assert control_env["auto"] == []
+
+
+def test_control_shutdown_keeps_practice_quota_auto_stop(
+    monkeypatch, control_env
+) -> None:
+    monkeypatch.setattr(
+        resource_service.resource_repo,
+        "get_resource_by_vmid",
+        lambda **kw: SimpleNamespace(auto_stop_reason="practice_quota"),
+    )
+
+    resource_service.control(
+        session=FakeSession(),
+        vmid=7,
+        action="shutdown",
+        resource_info={"node": "n", "type": "qemu"},
+        user_id=uuid.uuid4(),
+    )
+
+    # guest 可能忽略 ACPI，送出關機不等於已停止，期限不可提早清掉
+    assert control_env["auto"] == []
+
+
+def test_control_shutdown_timeout_is_treated_as_submitted(
+    monkeypatch, control_env
+) -> None:
+    """關機等到上限還在跑是「已送出」，不可回報失敗或清掉自動關機期限。"""
+
+    def _still_running(*a):
+        raise TimeoutError("PVE task did not finish within 10s")
+
+    monkeypatch.setattr(resource_service.proxmox_service, "control", _still_running)
+
+    out = resource_service.control(
+        session=FakeSession(),
+        vmid=7,
+        action="shutdown",
+        resource_info={"node": "n", "type": "qemu"},
+        user_id=uuid.uuid4(),
+    )
+
+    assert out["message"] == "Resource 7 shutdown"
+    assert control_env["auto"] == []
+    assert control_env["audit"] == ["resource_shutdown"]
+
+
+def test_control_stop_clears_practice_quota_auto_stop(
+    monkeypatch, control_env
+) -> None:
+    monkeypatch.setattr(
+        resource_service.resource_repo,
+        "get_resource_by_vmid",
+        lambda **kw: SimpleNamespace(auto_stop_reason="practice_quota"),
+    )
+
+    resource_service.control(
+        session=FakeSession(),
+        vmid=7,
+        action="stop",
+        resource_info={"node": "n", "type": "qemu"},
+        user_id=uuid.uuid4(),
+    )
+
+    assert len(control_env["auto"]) == 1
+    assert control_env["auto"][0]["auto_stop_at"] is None
+    assert control_env["auto"][0]["auto_stop_reason"] is None
+
+
+def test_control_app_error_passes_through_unwrapped(
+    monkeypatch, control_env
+) -> None:
+    def _busy(*a):
+        raise ConflictError("套用作業正在進行中")
+
+    monkeypatch.setattr(resource_service.proxmox_service, "control", _busy)
+    with pytest.raises(ConflictError, match="套用作業正在進行中"):
         resource_service.control(
             session=FakeSession(),
             vmid=7,
@@ -1141,6 +1724,77 @@ def test_direct_update_spec_errors(spec_env) -> None:
         )
 
 
+def test_direct_update_spec_releases_allocation_lock_before_pve_ops(
+    spec_env, monkeypatch
+) -> None:
+    # 容量分配鎖只護檢查開放申請那段：commit 放鎖必須發生在
+    # update_config／resize_disk 之前（L-617）。
+    events: list[str] = []
+
+    class _TrackingSession(FakeSession):
+        def commit(self) -> None:
+            events.append("commit")
+            super().commit()
+
+    monkeypatch.setattr(
+        resource_service.pending_capacity,
+        "lock_allocation",
+        lambda session: events.append("lock"),
+    )
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "update_config",
+        lambda node, vmid, rtype, **kw: events.append("update_config"),
+    )
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "resize_disk",
+        lambda node, vmid, rtype, disk, size: events.append("resize_disk"),
+    )
+
+    resource_service.direct_update_spec(
+        session=_TrackingSession(),
+        vmid=1,
+        resource_info={"node": "n", "type": "qemu"},
+        user_id=uuid.uuid4(),
+        cores=4,
+        requested_disk=30,
+    )
+
+    assert events.index("lock") < events.index("commit") < events.index("update_config")
+    assert events.index("commit") < events.index("resize_disk")
+
+
+def test_direct_update_spec_resize_failure_audits_partial_change(
+    spec_env, monkeypatch
+) -> None:
+    # CPU／記憶體已寫入、磁碟放大失敗時，要先記部分生效的稽核，
+    # 錯誤訊息也要說明已生效的部分（L-618）。
+    def boom_resize(node, vmid, rtype, disk, size):
+        raise ProxmoxError("storage full")
+
+    monkeypatch.setattr(resource_service.proxmox_service, "resize_disk", boom_resize)
+
+    with pytest.raises(ProxmoxError) as exc_info:
+        resource_service.direct_update_spec(
+            session=FakeSession(),
+            vmid=1,
+            resource_info={"node": "n", "type": "qemu"},
+            user_id=uuid.uuid4(),
+            cores=4,
+            memory=4096,
+            requested_disk=30,
+        )
+
+    assert spec_env["config"] == [{"cores": 4, "memory": 4096}]
+    assert len(spec_env["audit"]) == 1
+    assert "partial" in spec_env["audit"][0]
+    assert "CPU: 4 cores" in spec_env["audit"][0]
+    # 使用者訊息的已生效清單要本地化，不可帶入英文 changes
+    assert t("resource.specChange.cpu", cores=4) in exc_info.value.message
+    assert "CPU: 4 cores" not in exc_info.value.message
+
+
 # ---------------------------------------------------------------------------
 # auto-stop / session
 # ---------------------------------------------------------------------------
@@ -1281,6 +1935,168 @@ def test_extend_session_rejections(monkeypatch) -> None:
         resource_service.extend_session(session=FakeSession(), vmid=1, user_id=user_id)
 
 
+def _extend_env(monkeypatch, *, current_stop, window_end=None, reason="practice_quota"):
+    """固定現在時間與政策，攔住 set_auto_stop／稽核，回傳保存的寫入。"""
+    user_id = uuid.uuid4()
+    saved = {}
+
+    def set_auto_stop(**kwargs):
+        saved.update(kwargs)
+
+    _patch_get_resource(
+        monkeypatch,
+        _db_resource(
+            user_id=user_id,
+            auto_stop_at=current_stop,
+            auto_stop_reason=reason,
+        ),
+    )
+    monkeypatch.setattr(resource_service.resource_repo, "set_auto_stop", set_auto_stop)
+    monkeypatch.setattr(resource_service, "_utc_now", lambda: NOW)
+    monkeypatch.setattr(resource_service, "get_schedule_policy", _session_policy)
+    monkeypatch.setattr(
+        resource_service.vm_request_repo,
+        "get_window_request_for_vmid",
+        lambda **_kwargs: (
+            SimpleNamespace(end_at=window_end) if window_end is not None else None
+        ),
+    )
+    monkeypatch.setattr(resource_service.audit_service, "log_action", lambda **_kw: None)
+    return user_id, saved
+
+
+def test_extend_session_clamps_to_approved_window_end(monkeypatch) -> None:
+    """核准時段剩 2 小時時，延長只能加到 end_at，不能回報完整的 3 小時。"""
+    user_id, saved = _extend_env(
+        monkeypatch,
+        current_stop=NOW + timedelta(minutes=30),
+        window_end=NOW + timedelta(hours=2),
+    )
+
+    result = resource_service.extend_session(
+        session=FakeSession(), vmid=100, user_id=user_id
+    )
+
+    assert result.auto_stop_at == NOW + timedelta(hours=2)
+    assert result.extended_minutes == 90
+    assert saved["auto_stop_at"] == NOW + timedelta(hours=2)
+
+
+def test_extend_session_rejects_after_window_end(monkeypatch) -> None:
+    """核准時段已結束時拒絕延長，要走延期申請。"""
+    user_id, saved = _extend_env(
+        monkeypatch,
+        current_stop=NOW + timedelta(minutes=30),
+        window_end=NOW - timedelta(hours=1),
+    )
+
+    with pytest.raises(BadRequestError) as exc_info:
+        resource_service.extend_session(
+            session=FakeSession(), vmid=100, user_id=user_id
+        )
+    assert exc_info.value.message == t("resource.session_extend_window_ended")
+    assert saved == {}
+
+
+def test_extend_session_caps_at_two_segments_from_now(monkeypatch) -> None:
+    """沒有核准時段時，關機時間最多被推到現在加兩段練習時數。"""
+    user_id, saved = _extend_env(
+        monkeypatch, current_stop=NOW + timedelta(hours=5)
+    )
+
+    result = resource_service.extend_session(
+        session=FakeSession(), vmid=100, user_id=user_id
+    )
+
+    assert result.auto_stop_at == NOW + timedelta(hours=6)
+    assert result.extended_minutes == 60
+    assert saved["auto_stop_at"] == NOW + timedelta(hours=6)
+
+
+def test_extend_session_rejects_when_already_at_cap(monkeypatch) -> None:
+    """關機時間已在上限時再延長只會被夾回原地，應該拒絕而不是假裝成功。"""
+    user_id, saved = _extend_env(
+        monkeypatch, current_stop=NOW + timedelta(hours=6)
+    )
+
+    with pytest.raises(BadRequestError) as exc_info:
+        resource_service.extend_session(
+            session=FakeSession(), vmid=100, user_id=user_id
+        )
+    assert exc_info.value.message == t("resource.session_extend_at_limit")
+    assert saved == {}
+
+
+def test_session_status_can_extend_respects_window_end(monkeypatch) -> None:
+    """核准時段已結束時，window_grace 也不顯示可以延長。"""
+    monkeypatch.setattr(resource_service, "_utc_now", lambda: NOW)
+    monkeypatch.setattr(
+        resource_service.vm_request_repo,
+        "get_window_request_for_vmid",
+        lambda **_kwargs: SimpleNamespace(end_at=NOW - timedelta(hours=1)),
+    )
+    request_id = uuid.uuid4()
+    status = resource_service._session_status(
+        session=FakeSession(
+            get_map={request_id: SimpleNamespace(request_kind="personal")}
+        ),
+        vmid=1,
+        resource=_db_resource(
+            request_id=request_id,
+            auto_stop_at=NOW + timedelta(minutes=30),
+            auto_stop_reason="window_grace",
+        ),
+        running=True,
+        policy=_policy(),
+    )
+    assert status.can_extend is False
+
+
+def test_session_status_can_extend_without_request_id_respects_window_end(
+    monkeypatch,
+) -> None:
+    """沒有 request_id 時也要查核准時段：依 VMID 找得到的已過 end_at 仍不顯示可延長。"""
+    monkeypatch.setattr(resource_service, "_utc_now", lambda: NOW)
+    monkeypatch.setattr(
+        resource_service.vm_request_repo,
+        "get_window_request_for_vmid",
+        lambda **_kwargs: SimpleNamespace(end_at=NOW - timedelta(hours=1)),
+    )
+    status = resource_service._session_status(
+        session=FakeSession(),
+        vmid=1,
+        resource=_db_resource(
+            request_id=None,
+            auto_stop_at=NOW + timedelta(minutes=30),
+            auto_stop_reason="window_grace",
+        ),
+        running=True,
+        policy=_policy(),
+    )
+    assert status.can_extend is False
+
+
+def test_session_status_can_extend_respects_two_segment_cap(monkeypatch) -> None:
+    """關機時間已在兩段上限時不顯示可以延長。"""
+    monkeypatch.setattr(resource_service, "_utc_now", lambda: NOW)
+    monkeypatch.setattr(
+        resource_service.vm_request_repo,
+        "get_window_request_for_vmid",
+        lambda **_kwargs: None,
+    )
+    status = resource_service._session_status(
+        session=FakeSession(),
+        vmid=1,
+        resource=_db_resource(
+            auto_stop_at=NOW + timedelta(hours=6),
+            auto_stop_reason="practice_quota",
+        ),
+        running=True,
+        policy=_policy(),
+    )
+    assert status.can_extend is False
+
+
 def test_get_session_status_expiry_warning(monkeypatch) -> None:
     monkeypatch.setattr(resource_service, "_utc_now", lambda: NOW)
     monkeypatch.setattr(resource_service, "get_schedule_policy", _session_policy)
@@ -1291,6 +2107,48 @@ def test_get_session_status_expiry_warning(monkeypatch) -> None:
     assert status.warn_reason == "expiry"
     assert status.hours_until_expiry == 12
     assert status.should_warn is True
+
+
+def test_get_session_status_takes_name_and_type_from_resource_info(monkeypatch) -> None:
+    # 單台查詢已由依賴取得 PVE 資訊（find_resource），名稱與類型直接取用，
+    # 不另外查 PVE；容器要回 lxc 而不是被當成 VM
+    monkeypatch.setattr(resource_service, "_utc_now", lambda: NOW)
+    monkeypatch.setattr(resource_service, "get_schedule_policy", _session_policy)
+    _patch_get_resource(monkeypatch, _db_resource())
+    status = resource_service.get_session_status(
+        session=FakeSession(),
+        vmid=1,
+        resource_info={"status": "running", "name": "lab-container-02", "type": "lxc"},
+    )
+    assert status.name == "lab-container-02"
+    assert status.resource_type == "lxc"
+
+
+def test_get_session_status_without_name_or_type_reports_none(monkeypatch) -> None:
+    monkeypatch.setattr(resource_service, "_utc_now", lambda: NOW)
+    monkeypatch.setattr(resource_service, "get_schedule_policy", _session_policy)
+    _patch_get_resource(monkeypatch, _db_resource())
+    status = resource_service.get_session_status(
+        session=FakeSession(), vmid=1, resource_info={"status": "running"}
+    )
+    assert status.name is None
+    assert status.resource_type is None
+
+
+def test_session_status_unknown_resource_type_is_not_guessed(monkeypatch) -> None:
+    # PVE 條目的 type 不是 qemu／lxc 時不猜類型，留 None 讓前端退回 VMID 顯示
+    monkeypatch.setattr(resource_service, "_utc_now", lambda: NOW)
+    status = resource_service._session_status(
+        session=FakeSession(),
+        vmid=1,
+        resource=_db_resource(),
+        running=True,
+        policy=_policy(),
+        name="",
+        resource_type="vm",  # type: ignore[arg-type]
+    )
+    assert status.name is None
+    assert status.resource_type is None
 
 
 def test_session_status_no_warning(monkeypatch) -> None:
@@ -1350,7 +2208,12 @@ def test_batch_action_delete_control_and_errors(monkeypatch) -> None:
     assert [r.message for r in out.results] == [
         "Resource 1 moved to recycle bin",
         "Resource 4 deletion queued",
-        "not found",
+        # 非 AppError 的例外回固定翻譯訊息，不把 SQLAlchemy 內部訊息漏給使用者
+        t(
+            "resource.batchActionFailed",
+            vmid=3,
+            action=t("resource.action.delete"),
+        ),
     ]
     # 前端刪除提示的「復原」只還原真的進了回收桶的那幾台
     assert [r.trashed for r in out.results] == [True, False, False]
@@ -1360,3 +2223,47 @@ def test_batch_action_delete_control_and_errors(monkeypatch) -> None:
     )
     assert controlled == [(2, "start")]
     assert out.results[0].message == "Resource 2 start succeeded"
+
+
+def test_batch_action_rolls_back_after_db_error_and_hides_internal_message(
+    monkeypatch,
+) -> None:
+    """第一台遇到資料庫錯誤後要 rollback，下一台才能繼續；內部訊息不外洩。"""
+    internal = "Can't reconnect until invalid transaction is rolled back"
+
+    def require_use(*, session, user, vmid):
+        if vmid == 1:
+            raise RuntimeError(internal)
+
+    monkeypatch.setattr(resource_service, "require_resource_use", require_use)
+    monkeypatch.setattr(
+        resource_service.proxmox_service,
+        "find_resource",
+        lambda vmid: {"node": "n", "type": "qemu"},
+    )
+    controlled = []
+    monkeypatch.setattr(
+        resource_service,
+        "control",
+        lambda **kw: controlled.append((kw["vmid"], kw["action"])),
+    )
+    session = FakeSession()
+
+    out = resource_service.batch_action(
+        session=session,
+        vmids=[1, 2],
+        action="stop",
+        user=SimpleNamespace(id=uuid.uuid4()),
+    )
+
+    assert session.rollbacks == 1
+    assert out.results[0].success is False
+    assert out.results[0].message == t(
+        "resource.batchActionFailed",
+        vmid=1,
+        action=t("resource.action.stop"),
+    )
+    assert "batchActionFailed" not in out.results[0].message
+    assert internal not in out.results[0].message
+    assert controlled == [(2, "stop")]
+    assert out.results[1].success is True

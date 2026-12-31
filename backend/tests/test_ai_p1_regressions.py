@@ -268,7 +268,8 @@ def test_create_tool_blocks_second_same_title_in_same_turn() -> None:
 
 
 def test_teacher_judge_prompt_uses_goal_directed_diagnostic_principles():
-    assert "熟悉 Linux、Windows 系統管理與常見 CLI 工具" in CHAT_SYSTEM_TEMPLATE
+    assert "熟悉 Linux 系統管理與常見 CLI 工具" in CHAT_SYSTEM_TEMPLATE
+    assert "熟悉 Linux、Windows" not in CHAT_SYSTEM_TEMPLATE
     assert "根據老師要確認的目的，自行選擇適合的診斷指令" in (
         CHAT_SYSTEM_TEMPLATE
     )
@@ -306,8 +307,9 @@ async def test_teacher_judge_session_proposal_keeps_only_ready_changes(monkeypat
     captured = {}
     calls, fake_call = _scripted_vllm(
         [
-            # Round 1: the model creates only the Ready requirement; the
-            # partial and manual requirements stay out of the proposal.
+            # The model submits three candidates in turn: only the Ready
+            # one may become a proposal; the partial (missing Port) and
+            # manual candidates must be rejected server-side.
             _tool_call_message(
                 "create_checklist_item",
                 {
@@ -336,6 +338,24 @@ async def test_teacher_judge_session_proposal_keeps_only_ready_changes(monkeypat
                     ],
                 },
             ),
+            _tool_call_message(
+                "create_checklist_item",
+                {
+                    "title": "Web 服務回傳 200",
+                    "detectable": "partial",
+                    "judgement_mode": "ai",
+                    "missing_information": ["Port 號"],
+                },
+            ),
+            _tool_call_message(
+                "create_checklist_item",
+                {
+                    "title": "報告說明要清楚",
+                    "detectable": "manual",
+                    "judgement_mode": "ai",
+                    "missing_information": [],
+                },
+            ),
             _reply_message(
                 "1. main.py 輸出 20：Ready，已放入提案。\n"
                 "2. Web 服務：缺少 Port。\n"
@@ -361,7 +381,7 @@ async def test_teacher_judge_session_proposal_keeps_only_ready_changes(monkeypat
         requires_confirmation=True,
     )
 
-    reply, proposal, _metrics = await service.chat_with_rubric(
+    result = await service.chat_with_rubric(
         [
             TeacherJudgeRubricChatMessage(
                 role="user",
@@ -400,13 +420,27 @@ async def test_teacher_judge_session_proposal_keeps_only_ready_changes(monkeypat
         rubric_available=True,
     )
 
-    assert "缺少 Port" in reply
+    proposal = result.proposal
     assert proposal is not None
+    assert len(proposal) == 1
+    assert proposal[0]["title"] == "main.py 輸出 20"
     assert proposal[0]["id"].startswith("item-")
     assert proposal[0]["operation"] == "add"
-    assert "有多條完整需求時，在同一輪一起呼叫工具" in captured["messages"][0][
-        "content"
+    rejected = [
+        entry
+        for entry in result.tool_calls or []
+        if entry.get("status") == "rejected"
     ]
+    assert {entry["title"] for entry in rejected} == {
+        "Web 服務回傳 200",
+        "報告說明要清楚",
+    }
+    assert all(entry.get("reason") for entry in rejected)
+    assert any(
+        entry["title"] == "Web 服務回傳 200" and "Port" in entry["reason"]
+        for entry in rejected
+    )
+    assert "每一輪最多呼叫 3 個工具" in captured["messages"][0]["content"]
 
 
 @pytest.mark.asyncio
@@ -691,11 +725,15 @@ async def test_teacher_judge_repairs_missing_status_without_turning_question_int
     monkeypatch.setattr(system_ai_env, "vllm_model_name", "test-model")
     calls, fake_call = _scripted_vllm(
         [
-            # A pure question with no proposal_status and no proposal: no
-            # reminder is sent and no proposal is invented.
-            _reply_message(
-                "system.run_command 可讀取指定檔案，但不會在聊天室立即執行。",
-                "none",
+            # A pure question whose JSON omits proposal_status entirely and
+            # carries no proposal: no reminder is sent and no proposal is
+            # invented. This must exercise the missing-field path, not the
+            # "none" value, so the payload is written out directly.
+            json.dumps(
+                {
+                    "reply": "system.run_command 可讀取指定檔案，但不會在聊天室立即執行。"
+                },
+                ensure_ascii=False,
             ),
         ],
     )
@@ -834,9 +872,10 @@ async def test_teacher_judge_summary_uses_dedicated_low_budget_prompt(monkeypatc
     monkeypatch.setattr(system_ai_env, "vllm_model_name", "test-model")
     captured = {}
 
-    async def fake_call(payload, timeout=60.0):
+    async def fake_call(payload, timeout=60.0, **_kwargs):
         captured["payload"] = payload
         captured["timeout"] = timeout
+        captured["kwargs"] = _kwargs
         return "  已確認只保留 Python 檢查。  ", {}
 
     monkeypatch.setattr(chat_transport, "call_vllm", fake_call)
@@ -856,6 +895,8 @@ async def test_teacher_judge_summary_uses_dedicated_low_budget_prompt(monkeypatc
     assert "不新增、刪除或修改任何檢查項目" in payload["messages"][0]["content"]
     assert "舊方向" in payload["messages"][1]["content"]
     assert payload["messages"][-1]["role"] == "user"
+    # 摘要提示詞允許空字串，呼叫端必須明確接受空回覆。
+    assert captured["kwargs"].get("allow_empty_content") is True
 
 
 async def test_truncated_model_output_is_not_accepted_as_complete_json(monkeypatch):
@@ -869,9 +910,10 @@ async def test_truncated_model_output_is_not_accepted_as_complete_json(monkeypat
     monkeypatch.setattr(
         chat_transport.teacher_judge_client, "create_chat_completion", fake_completion
     )
-    with pytest.raises(HTTPException) as error:
+    from app.infrastructure.ai.vllm_client import VLLMTruncatedError
+
+    with pytest.raises(VLLMTruncatedError):
         await chat_transport.call_vllm({"response_format": {"type": "json_object"}})
-    assert error.value.status_code == 502
 
 
 @pytest.mark.parametrize(

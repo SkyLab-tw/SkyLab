@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from typing import Any
 
@@ -23,13 +24,19 @@ async def test_handlers_delegate_to_service_in_thread(
     monkeypatch: pytest.MonkeyPatch, handler: Any, module: Any, name: str
 ) -> None:
     seen: list[tuple[uuid.UUID, dict[str, Any]]] = []
+    worker_threads: list[int] = []
 
     def _fake(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
         seen.append((task_id, payload))
+        worker_threads.append(threading.get_ident())
         return {"handled_by": name}
 
     monkeypatch.setattr(module, name, _fake)
     task_id = uuid.uuid4()
+    loop_thread = threading.get_ident()
     out = await handler(task_id, {"vmid": 150})
     assert out == {"handled_by": name}
     assert seen == [(task_id, {"vmid": 150})]
+    # 同步工作可能跑數十分鐘，必須在執行緒裡做，不能卡住事件迴圈
+    assert len(worker_threads) == 1
+    assert worker_threads[0] != loop_thread

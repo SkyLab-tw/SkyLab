@@ -9,7 +9,9 @@ not a generic proxy to the LiteLLM administration or health APIs.
 ``app.services.llm_gateway.relay_service``。
 
 生成請求依序檢查（額度以帳號為單位，管理員點數與同時進行數無限、不受模型下線限制）：
-1. 解析 body、取得 model；不支援串流的端點帶 stream → 400（不扣點）
+1. 解析 body、取得 model；model 是逗號清單、帶 LiteLLM 專用欄位（``relay_params``）、
+   ``n``／``best_of``／prompt 陣列展開後超過模型席位數、不支援串流的端點帶
+   stream → 400（不扣點）
 2. 模型每人上限為 0（下線）→ 403 model_not_allowed（不扣點）
 3. 帳號每分鐘點數（60 秒加權滑動視窗）：呼叫一次扣 20 ÷ N 點，N 是該模型的每人每分鐘
    次數（沒設定 20、不限則不扣點）→ 429 scope=account。帳號點數無限或扣點為 0 時不碰 Redis
@@ -51,6 +53,7 @@ from app.schemas.ai_proxy import (
 )
 from app.services.llm_gateway import ai_gateway_service, relay_service
 from app.services.llm_gateway.model_capacity import model_capacity
+from app.services.llm_gateway.relay_params import find_control_parameter
 from app.services.resource import quota_service
 from app.services.resource.quota_policy import (
     AI_POINT_SCALE,
@@ -195,13 +198,34 @@ async def _json_payload(request: Request) -> dict[str, Any] | JSONResponse:
             request, max_bytes=ai_api_settings.ai_api_max_request_body_bytes
         )
     except HTTPException as exc:
+        # 413／408／499 是讀本文時互不相同的情況，訊息與代碼都要分開，
+        # 否則用戶端上傳途中斷線（499）會被誤報成逾時。
+        if exc.status_code == 413:
+            return relay_service.openai_error(
+                exc.status_code,
+                "Request body exceeds the configured AI API limit.",
+                error_type="invalid_request_error",
+                code="request_too_large",
+            )
+        if exc.status_code == 408:
+            return relay_service.openai_error(
+                exc.status_code,
+                "Request body upload timed out.",
+                error_type="invalid_request_error",
+                code="request_timeout",
+            )
+        if exc.status_code == 499:
+            return relay_service.openai_error(
+                exc.status_code,
+                "Client disconnected while uploading the request body.",
+                error_type="invalid_request_error",
+                code="client_disconnected",
+            )
         return relay_service.openai_error(
             exc.status_code,
-            "Request body exceeds the configured AI API limit."
-            if exc.status_code == 413
-            else "Request body upload timed out.",
+            exc.detail if isinstance(exc.detail, str) else "Request body could not be read.",
             error_type="invalid_request_error",
-            code="request_too_large" if exc.status_code == 413 else "request_timeout",
+            code="request_body_error",
         )
     try:
         payload = json.loads(
@@ -225,7 +249,25 @@ async def _json_payload(request: Request) -> dict[str, Any] | JSONResponse:
             error_type="invalid_request_error",
             code="invalid_request",
         )
+    # json.loads 會接受 "\ud83d" 這種落單的 surrogate 跳脫字元，但上游序列化
+    # 以 ensure_ascii=False 編成 UTF-8 時會拋 UnicodeEncodeError。這裡在扣點
+    # 與排隊之前先驗證整個 payload 可編碼，避免白扣點、排隊後才變成 500。
+    try:
+        json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError, TypeError, RecursionError):
+        return relay_service.openai_error(
+            status.HTTP_400_BAD_REQUEST,
+            "Request body must be valid JSON.",
+            error_type="invalid_request_error",
+            code="invalid_json",
+        )
     return payload
+
+
+#: ``ai_api_usage.model_name`` 是 VARCHAR(255)；超過長度或含 PostgreSQL 不接受的
+#: 字元（NUL、其他控制字元、無法以 UTF-8 編碼的孤立代理字元）會讓用量寫入失敗，
+#: 所以在扣點與佇列之前就拒絕，而不是等寫入時才報錯。
+MAX_MODEL_NAME_LENGTH = 255
 
 
 def _request_model(payload: dict[str, Any]) -> str | JSONResponse:
@@ -237,7 +279,119 @@ def _request_model(payload: dict[str, Any]) -> str | JSONResponse:
             error_type="invalid_request_error",
             code="invalid_model",
         )
-    return model.strip()
+    stripped = model.strip()
+    if (
+        len(stripped) > MAX_MODEL_NAME_LENGTH
+        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in stripped)
+    ):
+        return relay_service.openai_error(
+            status.HTTP_400_BAD_REQUEST,
+            "model must be at most 255 characters and contain no control characters.",
+            error_type="invalid_request_error",
+            code="invalid_model",
+            param="model",
+        )
+    try:
+        stripped.encode("utf-8")
+    except UnicodeEncodeError:
+        return relay_service.openai_error(
+            status.HTTP_400_BAD_REQUEST,
+            "model must be valid UTF-8.",
+            error_type="invalid_request_error",
+            code="invalid_model",
+            param="model",
+        )
+    # LiteLLM 把含逗號的 model 當成清單，非串流的 chat/completions 會對每一項各生成
+    # 一次；下線檢查、扣點與佇列都以單一模型為準，所以在扣點之前就拒絕。
+    if "," in stripped:
+        return relay_service.openai_error(
+            status.HTTP_400_BAD_REQUEST,
+            "model must be a single model ID, not a comma-separated list.",
+            error_type="invalid_request_error",
+            code="invalid_model",
+            param="model",
+        )
+    return stripped
+
+
+#: 單一請求在上游展開出的 sequence 數上限：席位（``max_num_seqs``）與扣點都以
+#: 「一個 HTTP 請求」計，但 ``n``／``best_of`` 與 ``/completions`` 的 prompt 陣列
+#: 會在 vLLM 內展開成多個 sequence。沒有上限時，一個請求就能佔滿整個模型的
+#: 席位卻只扣一次點。未讀到席位（不限）時用這個保守值。
+DEFAULT_MAX_EXPANDED_SEQUENCES = 16
+
+
+def _merged_generation_params(payload: dict[str, Any]) -> dict[str, Any]:
+    """頂層與 ``extra_body`` 的生成參數（``extra_body`` 併入上游時後者優先）。"""
+    merged: dict[str, Any] = {}
+    body: Any = payload
+    while isinstance(body, dict):
+        for key in ("n", "best_of", "prompt"):
+            if key in body:
+                merged[key] = body[key]
+        body = body.get("extra_body")
+    return merged
+
+
+def _check_sequence_expansion(
+    payload: dict[str, Any], *, endpoint: str, model_name: str
+) -> JSONResponse | None:
+    """展開後超過該模型席位數的請求回 400（不扣點、不佔席位）。
+
+    只在扣點之前呼叫；``n``／``best_of`` 型別不合法也一併回 400，讓錯誤訊息
+    來自本端而不是上游。``prompt`` 陣列只在 ``/completions`` 展開成多個
+    sequence；其他端點的陣列欄位（例如 Responses 的 ``input``）是單一請求的
+    內容，不計入。
+    """
+    params = _merged_generation_params(payload)
+    for key in ("n", "best_of"):
+        value = params.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            return relay_service.openai_error(
+                status.HTTP_400_BAD_REQUEST,
+                f"{key} must be a positive integer.",
+                error_type="invalid_request_error",
+                code="invalid_request",
+                param=key,
+            )
+    prompt_count = 1
+    prompt = params.get("prompt")
+    if endpoint == "completions" and isinstance(prompt, list):
+        # 一段 token id prompt 是整個陣列：[1, 2, 3] 是一段，不是 3 段。
+        # 只有每一項都是 int（bool 不算）時才算一段；含字串或巢狀陣列的
+        # 陣列（例如 [[1, 2], [3, 4]] 或混合型別）才以長度計段數。
+        if prompt and all(
+            isinstance(item, int) and not isinstance(item, bool) for item in prompt
+        ):
+            prompt_count = 1
+        else:
+            prompt_count = len(prompt)
+    multiplier = max(params.get("n") or 1, params.get("best_of") or 1)
+    if prompt_count * multiplier <= 0:
+        return None
+    seats = model_capacity.seats_for(model_name)
+    limit = (
+        seats
+        if isinstance(seats, int) and not isinstance(seats, bool) and seats > 0
+        else DEFAULT_MAX_EXPANDED_SEQUENCES
+    )
+    if prompt_count * multiplier <= limit:
+        return None
+    param = (
+        "prompt"
+        if prompt_count > 1
+        else ("best_of" if params.get("best_of") else "n")
+    )
+    return relay_service.openai_error(
+        status.HTTP_400_BAD_REQUEST,
+        f"This request would expand into {prompt_count * multiplier} sequences, "
+        f"which exceeds the limit of {limit} for this model.",
+        error_type="invalid_request_error",
+        code="too_many_sequences",
+        param=param,
+    )
 
 
 async def _relay_generation(
@@ -256,6 +410,20 @@ async def _relay_generation(
     model_name = _request_model(payload)
     if isinstance(model_name, JSONResponse):
         return model_name
+    rejected = find_control_parameter(payload)
+    if rejected is not None:
+        return relay_service.openai_error(
+            status.HTTP_400_BAD_REQUEST,
+            rejected.message,
+            error_type="invalid_request_error",
+            code="unsupported_parameter",
+            param=rejected.param,
+        )
+    sequence_error = _check_sequence_expansion(
+        payload, endpoint=endpoint, model_name=model_name
+    )
+    if sequence_error is not None:
+        return sequence_error
     if endpoint in NON_STREAMING_ENDPOINTS and payload.get("stream") not in (None, False):
         return relay_service.openai_error(
             status.HTTP_400_BAD_REQUEST,

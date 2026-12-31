@@ -74,12 +74,15 @@ def _build_filters(
     if end_time is not None:
         filters.append(AuditLog.created_at <= end_time)
     if ip_address:
-        filters.append(AuditLog.ip_address.ilike(f"%{ip_address}%"))
+        # autoescape：底線與百分號要當字面字元，不能當 LIKE 萬用字元
+        filters.append(AuditLog.ip_address.icontains(ip_address, autoescape=True))
     if search:
         # 搜尋框的提示寫「搜尋操作內容、IP」，所以兩欄都比對
-        like = f"%{search}%"
         filters.append(
-            or_(AuditLog.details.ilike(like), AuditLog.ip_address.ilike(like))
+            or_(
+                AuditLog.details.icontains(search, autoescape=True),
+                AuditLog.ip_address.icontains(search, autoescape=True),
+            )
         )
     return filters
 

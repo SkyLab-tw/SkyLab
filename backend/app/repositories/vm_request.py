@@ -140,6 +140,19 @@ def get_all_vm_requests(
 
 _ACTIVE_STATUSES = (VMRequestStatus.approved,)
 
+# 終態：申請單不會再建機，建機前暫存的密碼（加密明文與雜湊）沒有保留的理由。
+_TERMINAL_STATUSES = (
+    VMRequestStatus.rejected,
+    VMRequestStatus.cancelled,
+    VMRequestStatus.expired,
+)
+
+
+def _drop_password_material(db_request: VMRequest) -> None:
+    """清掉終態申請單上暫存的密碼欄位（與狀態變更同一個交易）。"""
+    db_request.password = None
+    db_request.password_hash = None
+
 
 def get_approved_vm_requests_overlapping_window(
     *,
@@ -240,6 +253,8 @@ def update_vm_request_status(
     commit: bool = True,
 ) -> VMRequest:
     db_request.status = status
+    if status in _TERMINAL_STATUSES:
+        _drop_password_material(db_request)
     db_request.reviewer_id = reviewer_id
     db_request.review_comment = review_comment
     db_request.reviewed_at = datetime.now(timezone.utc)
@@ -336,6 +351,7 @@ def get_latest_approved_vm_request_by_vmid(
         .where(
             VMRequest.vmid == vmid,
             VMRequest.status.in_(_ACTIVE_STATUSES),
+            _not_closed(),
         )
         .options(selectinload(VMRequest.user))  # type: ignore[arg-type]
         .order_by(VMRequest.reviewed_at.desc(), VMRequest.created_at.desc())  # type: ignore[union-attr]
@@ -503,6 +519,7 @@ def mark_vm_request_expired(
     it requires a ``reviewer_id`` and always overwrites ``reviewed_at``.
     """
     db_request.status = VMRequestStatus.expired
+    _drop_password_material(db_request)
     session.add(db_request)
     if commit:
         session.commit()

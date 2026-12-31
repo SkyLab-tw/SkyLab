@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
@@ -11,8 +12,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.exceptions import ConflictError, ProxmoxError
+from app.exceptions import BadRequestError, ConflictError, ProxmoxError
 from app.schemas import LXCCreateRequest
+from app.schemas.gpu import (
+    GPUDeviceMap,
+    GPUMappingDetail,
+    GPUProfileOption,
+    MdevStatus,
+)
 from app.services.proxmox import provisioning_service as svc
 from app.services.template import clone_service
 
@@ -114,15 +121,55 @@ def stack(
 
 
 def _gpu_detail(
-    *, available: int = 1, profiles: list[Any] | None = None
-) -> SimpleNamespace:
-    return SimpleNamespace(
+    *,
+    available: int = 1,
+    profiles: list[GPUProfileOption] | None = None,
+    mdev_status: MdevStatus | None = "passthrough",
+    has_mdev: bool = False,
+) -> GPUMappingDetail:
+    # 用真的 GPUMappingDetail：mdev_status 與 has_mdev 缺一不可，否則
+    # _build_gpu_hostpci 的 profile_aware 判斷會走錯分支
+    return GPUMappingDetail(
+        id="gpu0",
         available_count=available,
         used_count=1,
         capacity_count=1,
         profiles=profiles or [],
-        maps=[SimpleNamespace(node="pve1")],
+        maps=[GPUDeviceMap(node="pve1", path="0000:01:00.0")],
+        mdev_status=mdev_status,
+        has_mdev=has_mdev,
     )
+
+
+def _patch_gpu_quota(
+    monkeypatch: pytest.MonkeyPatch, *, remaining: dict[str, int]
+) -> list[dict[str, Any]]:
+    """替身 free_slots_by_node 與 Session，讓 profile_aware 分支不必連資料庫。
+
+    回傳呼叫紀錄，供測試斷言名額檢查真的被呼叫、參數正確。
+    """
+    calls: list[dict[str, Any]] = []
+
+    def free_slots_by_node(mapping_id: str, **kwargs: Any) -> dict[str, int]:
+        calls.append({"mapping_id": mapping_id, **kwargs})
+        return remaining
+
+    monkeypatch.setattr(
+        svc.gpu_assignment_service, "free_slots_by_node", free_slots_by_node
+    )
+
+    class _FakeSession:
+        def __init__(self, _bind: Any) -> None:
+            self.session = MagicMock()
+
+        def __enter__(self) -> MagicMock:
+            return self.session
+
+        def __exit__(self, *_exc: Any) -> None:
+            return None
+
+    monkeypatch.setattr(svc, "Session", _FakeSession)
+    return calls
 
 
 def _patch_gpu(monkeypatch: pytest.MonkeyPatch, getter) -> None:
@@ -133,7 +180,9 @@ def _patch_gpu(monkeypatch: pytest.MonkeyPatch, getter) -> None:
         svc,
         "gpu_service",
         SimpleNamespace(
-            is_valid_mapping_id=lambda _m: True, get_gpu_mapping=get_gpu_mapping
+            is_valid_mapping_id=lambda _m: True,
+            get_gpu_mapping=get_gpu_mapping,
+            invalidate_caches=lambda: None,
         ),
     )
 
@@ -219,16 +268,88 @@ def test_cleanup_failed_resource_qemu_survives_stop_error(
         raise ProxmoxError("still running")
 
     monkeypatch.setattr(svc, "_ensure_resource_stopped", _stop_fails)
-    svc.cleanup_failed_resource("pve1", 101, "qemu")
+    assert svc.cleanup_failed_resource("pve1", 101, "qemu") is True
     pm.delete_resource.assert_called_once_with(
         "pve1", 101, "qemu", purge=1, **{"destroy-unreferenced-disks": 1}
     )
 
 
-def test_cleanup_failed_resource_swallows_delete_error(pm: MagicMock) -> None:
+def test_cleanup_failed_resource_reports_delete_failure(
+    pm: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    # 刪不掉要回 False 告訴呼叫端，並且留下帶例外內容的 ERROR，
+    # 不能只記一筆看不出原因的日誌
     pm.delete_resource.side_effect = RuntimeError("locked")
-    svc.cleanup_failed_resource("pve1", 102, "lxc")
+    with caplog.at_level(logging.ERROR, logger=svc.__name__):
+        assert svc.cleanup_failed_resource("pve1", 102, "lxc") is False
     pm.delete_resource.assert_called_once_with("pve1", 102, "lxc", purge=1)
+    records = [
+        r
+        for r in caplog.records
+        if "Failed to clean up partially provisioned" in r.getMessage()
+    ]
+    assert len(records) == 1
+    assert records[0].levelno == logging.ERROR
+    assert records[0].exc_info is not None
+    assert records[0].exc_info[1] is not None
+    assert "locked" in str(records[0].exc_info[1])
+
+
+def test_cleanup_failed_qemu_clears_gpu_usage_cache(
+    monkeypatch: pytest.MonkeyPatch, pm: MagicMock
+) -> None:
+    """半成品剛掛上顯卡就失敗、刪掉之後，用量快取還留著它的 hostpci；
+    下一台的名額檢查會看到一張已經不存在的卡。"""
+    invalidations: list[str] = []
+    monkeypatch.setattr(
+        svc,
+        "gpu_service",
+        SimpleNamespace(invalidate_caches=lambda: invalidations.append("gpu")),
+    )
+
+    assert svc.cleanup_failed_resource("pve1", 101, "qemu") is True
+
+    assert invalidations == ["gpu"]
+
+
+def test_cleanup_failed_lxc_does_not_clear_gpu_usage_cache(
+    monkeypatch: pytest.MonkeyPatch, pm: MagicMock
+) -> None:
+    invalidations: list[str] = []
+    monkeypatch.setattr(
+        svc,
+        "gpu_service",
+        SimpleNamespace(invalidate_caches=lambda: invalidations.append("gpu")),
+    )
+
+    assert svc.cleanup_failed_resource("pve1", 102, "lxc") is True
+
+    assert invalidations == []
+
+
+def test_build_gpu_hostpci_clears_cache_before_reading_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """檢查前先清快取：別台剛掛上的卡不會被這次的檢查讀成掛卡前的用量。"""
+    order: list[str] = []
+
+    def get_gpu_mapping(mapping_id: str, *, node: str | None = None):
+        order.append("read")
+        return _gpu_detail(available=1)
+
+    monkeypatch.setattr(
+        svc,
+        "gpu_service",
+        SimpleNamespace(
+            is_valid_mapping_id=lambda _m: True,
+            get_gpu_mapping=get_gpu_mapping,
+            invalidate_caches=lambda: order.append("invalidate"),
+        ),
+    )
+
+    assert svc._build_gpu_hostpci("gpu0", None) == "mapping=gpu0"
+
+    assert order == ["invalidate", "read"]
 
 
 def test_cleanup_provisioned_resource_looks_up_node(
@@ -254,7 +375,7 @@ def test_rollback_created_resource_ignores_rule_delete_errors(
     assert cleaned == [("pve1", 104, "qemu")]
 
 
-def test_release_ip_after_failure_swallows_errors(
+def test_release_ip_after_failure_attempts_release_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ipm = MagicMock()
@@ -274,6 +395,63 @@ def test_release_ip_after_failure_swallows_errors(
     monkeypatch.setattr(svc, "Session", _Session)
     svc._release_ip_after_failure(None, 105, "key", label="VM")
     ipm.release_ip.assert_called_once()
+
+
+def test_release_ip_after_failure_logs_error_and_leaves_ip_to_reconciliation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    ipm = MagicMock()
+    ipm.release_ip.side_effect = RuntimeError("db gone")
+    monkeypatch.setattr(svc, "ip_management_service", ipm)
+    left: list[int] = []
+    monkeypatch.setattr(
+        svc, "leave_ip_to_reconciliation", lambda vmid, **_: left.append(vmid)
+    )
+
+    class _Session:
+        def __init__(self, _bind: Any) -> None:
+            pass
+
+        def __enter__(self) -> _Session:
+            return self
+
+        def __exit__(self, *_exc: Any) -> None:
+            return None
+
+    monkeypatch.setattr(svc, "Session", _Session)
+    with caplog.at_level(logging.ERROR, logger=svc.__name__):
+        svc._release_ip_after_failure(None, 105, "key", label="VM")
+
+    records = [
+        r for r in caplog.records if "Failed to release IP" in r.getMessage()
+    ]
+    assert len(records) == 1
+    assert records[0].levelno == logging.ERROR
+    assert records[0].exc_info is not None
+    assert records[0].exc_info[1] is not None
+    assert "db gone" in str(records[0].exc_info[1])
+    assert left == [105]
+
+
+def test_undo_failed_creation_keeps_ip_when_gone_check_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 確認 PVE 上有沒有機器時出錯（例如連不上 PVE），要回 False 把 IP 留給
+    # 對帳，不讓這個例外蓋掉建機失敗的原因
+    monkeypatch.setattr(
+        svc.operation_lease_service, "has_unresolved_tasks", lambda: False
+    )
+
+    def _boom(*_a: Any, **_k: Any) -> bool:
+        raise RuntimeError("PVE unreachable")
+
+    monkeypatch.setattr(svc, "_creation_left_nothing", _boom)
+    assert (
+        svc.undo_failed_creation(
+            "pve1", 106, "qemu", name="vm-x", created=False
+        )
+        is False
+    )
 
 
 # ── GPU hostpci ────────────────────────────────────────────
@@ -328,16 +506,97 @@ def test_gpu_hostpci_for_vm_enables_pcie_only_on_q35(
 def test_gpu_hostpci_for_vm_keeps_vgpu_profile_with_pcie(
     monkeypatch: pytest.MonkeyPatch, pm: MagicMock
 ) -> None:
-    profile = SimpleNamespace(
+    profile = GPUProfileOption(
         mdev_type="nvidia-1436", name="NVIDIA H200-4C", vram_mb=4096, creatable=True
     )
-    _patch_gpu(monkeypatch, lambda _m: _gpu_detail(profiles=[profile]))
+    _patch_gpu(
+        monkeypatch,
+        lambda _m: _gpu_detail(
+            profiles=[profile], mdev_status="mdev", has_mdev=True
+        ),
+    )
+    _patch_gpu_quota(monkeypatch, remaining={"pve1": 1})
     pm.get_config.return_value = {"machine": "pc-q35-9.0+pve1"}
 
     assert (
         svc.build_gpu_hostpci_for_vm("pve1", 900, "gpu0", "nvidia-1436")
         == "mapping=gpu0,mdev=nvidia-1436,pcie=1"
     )
+
+
+def test_build_gpu_hostpci_vgpu_success_uses_profile_aware_quota(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # vGPU 卡要走 free_slots_by_node 的規格別名額檢查（含排除申請單自己），
+    # 不能落回 available_count 減預留的直通卡路徑
+    profiles = [
+        GPUProfileOption(
+            mdev_type="nvidia-1436", name="NVIDIA H200-4C", vram_mb=4096,
+            creatable=True,
+        ),
+        GPUProfileOption(
+            mdev_type="nvidia-4096", name="NVIDIA H200-8C", vram_mb=8192,
+            creatable=True,
+        ),
+        GPUProfileOption(
+            mdev_type="nvidia-512", name="NVIDIA H200-1C", vram_mb=1024,
+            creatable=False,
+        ),
+    ]
+    _patch_gpu(
+        monkeypatch,
+        lambda _m: _gpu_detail(
+            profiles=profiles, mdev_status="mdev", has_mdev=True
+        ),
+    )
+    calls = _patch_gpu_quota(monkeypatch, remaining={"pve1": 1})
+    reserved: list[tuple] = []
+    monkeypatch.setattr(
+        svc.gpu_assignment_service,
+        "reserved_total",
+        lambda mapping_id, **kwargs: reserved.append((mapping_id, kwargs)) or 0,
+    )
+    request_id = uuid.uuid4()
+
+    hostpci = svc._build_gpu_hostpci(
+        "gpu0",
+        None,
+        node="pve1",
+        vm_request_id=request_id,
+        occupied_until=datetime(2026, 12, 31, tzinfo=UTC),
+    )
+
+    # 未指定規格時自動配最小的可建規格，建不了的 1C 不會被選到
+    assert hostpci == "mapping=gpu0,mdev=nvidia-1436"
+    assert len(calls) == 1
+    assert calls[0]["mapping_id"] == "gpu0"
+    assert calls[0]["node"] == "pve1"
+    assert calls[0]["vmid"] == -1
+    assert calls[0]["exclude_vm_request_id"] == request_id
+    assert calls[0]["requested"] == [
+        svc.gpu_assignment_service.GpuSpec("gpu0", "nvidia-1436")
+    ]
+    assert calls[0]["fresh_usage"] is True
+    assert len(calls[0]["window"]) == 2
+    assert reserved == []
+
+
+def test_build_gpu_hostpci_vgpu_rejects_when_no_free_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = GPUProfileOption(
+        mdev_type="nvidia-1436", name="NVIDIA H200-4C", vram_mb=4096, creatable=True
+    )
+    _patch_gpu(
+        monkeypatch,
+        lambda _m: _gpu_detail(
+            profiles=[profile], mdev_status="mdev", has_mdev=True
+        ),
+    )
+    _patch_gpu_quota(monkeypatch, remaining={"pve1": -1})
+
+    with pytest.raises(ProxmoxError):
+        svc._build_gpu_hostpci("gpu0", "nvidia-1436", node="pve1")
 
 
 def test_gpu_hostpci_for_vm_fails_when_machine_type_unreadable(
@@ -464,12 +723,17 @@ def test_pinned_infeasible_fallback_not_gpu_compatible(
 def test_pinned_infeasible_fallback_outside_template_whitelist(
     placement_env: SimpleNamespace,
 ) -> None:
-    placement_env.gpu_nodes = []
+    # 不帶 GPU 限制，否則 pinned 節點會先被 GPU 相容性檢查擋下，
+    # 測不到 fallback 節點不在範本白名單的分支
     placement_env.template_nodes = {"pve1"}
     placement_env.pinned_plan_feasible = False
     placement_env.fallback = _placement("pve3")
-    with pytest.raises(ProxmoxError):
-        _select(_placement_request_row(desired_node="pve1", ostemplate="local:vz"))
+    with pytest.raises(ProxmoxError, match="pve3"):
+        _select(
+            _placement_request_row(
+                desired_node="pve1", gpu_mapping_id=None, ostemplate="local:vz"
+            )
+        )
 
 
 def test_pinned_infeasible_without_fallback_returns_pinned(
@@ -516,10 +780,231 @@ def test_resolve_managed_storage_without_candidates(
         "vm_request_placement_service",
         SimpleNamespace(select_best_storage_name=lambda **_: None),
     )
-    with pytest.raises(ProxmoxError, match="No enabled managed storage"):
+    with pytest.raises(
+        svc._NoSuitableStorageError, match="No enabled managed storage"
+    ):
         svc._resolve_managed_storage(
             session=MagicMock(),
             node="pve1",
+            resource_type="vm",
+            requested_storage=None,
+            disk_gb=20,
+            required_content="images",
+        )
+
+
+def _patch_storage_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    preferred: str,
+    resolved: str,
+    has_managed: bool,
+) -> None:
+    monkeypatch.setattr(
+        svc,
+        "vm_request_placement_service",
+        SimpleNamespace(select_best_storage_name=lambda **_: preferred),
+    )
+    monkeypatch.setattr(
+        svc,
+        "proxmox_service",
+        SimpleNamespace(resolve_target_storage=lambda *_a, **_k: resolved),
+    )
+    monkeypatch.setattr(
+        svc,
+        "placement_support",
+        SimpleNamespace(
+            build_storage_pool_state=lambda **_: ({}, has_managed)
+        ),
+    )
+
+
+def test_resolve_managed_storage_refuses_fallback_when_managed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 挑好的受管儲存區此刻在 PVE 上不可用，resolve 退回第一個相容的（停用的
+    # local）也不接受：有受管紀錄時不同就失敗
+    _patch_storage_resolution(
+        monkeypatch, preferred="ceph-vm", resolved="local", has_managed=True
+    )
+    with pytest.raises(
+        svc._NoSuitableStorageError, match="Managed storage ceph-vm is unavailable"
+    ):
+        svc._resolve_managed_storage(
+            session=MagicMock(),
+            node="pve1",
+            resource_type="vm",
+            requested_storage="ceph-vm",
+            disk_gb=20,
+            required_content="images",
+        )
+
+
+def test_resolve_managed_storage_keeps_pve_fallback_without_managed_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_storage_resolution(
+        monkeypatch, preferred="ceph-vm", resolved="local", has_managed=False
+    )
+    assert (
+        svc._resolve_managed_storage(
+            session=MagicMock(),
+            node="pve1",
+            resource_type="vm",
+            requested_storage="ceph-vm",
+            disk_gb=20,
+            required_content="images",
+        )
+        == "local"
+    )
+
+
+def test_resolve_managed_storage_accepts_the_preferred_storage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_storage_resolution(
+        monkeypatch, preferred="ceph-vm", resolved="ceph-vm", has_managed=True
+    )
+    assert (
+        svc._resolve_managed_storage(
+            session=MagicMock(),
+            node="pve1",
+            resource_type="vm",
+            requested_storage="ceph-vm",
+            disk_gb=20,
+            required_content="images",
+        )
+        == "ceph-vm"
+    )
+
+
+# ── _cross_node_template_storage ───────────────────────────
+
+
+def _patch_cross_node(
+    monkeypatch: pytest.MonkeyPatch, *, has_managed: bool
+) -> None:
+    monkeypatch.setattr(
+        svc,
+        "placement_support",
+        SimpleNamespace(
+            build_storage_pool_state=lambda **_: ({}, has_managed)
+        ),
+    )
+
+
+def test_cross_node_storage_returns_none_when_no_shared_storage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_cross_node(monkeypatch, has_managed=True)
+
+    def _no_shared(**_kwargs: Any) -> str:
+        raise svc._NoSuitableStorageError("No enabled managed storage is available")
+
+    monkeypatch.setattr(svc, "_resolve_managed_storage", _no_shared)
+    assert (
+        svc._cross_node_template_storage(
+            session=MagicMock(),
+            template_node="pve1",
+            target_node="pve2",
+            resource_type="vm",
+            requested_storage=None,
+            disk_gb=20,
+            required_content="images",
+        )
+        is None
+    )
+
+
+def test_cross_node_storage_propagates_read_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # PVE 逾時或資料庫錯誤不是「沒有共享儲存」：往上拋，讓建置失敗後重試，
+    # 不要把機器默默建在範本節點
+    _patch_cross_node(monkeypatch, has_managed=True)
+
+    def _timeout(**_kwargs: Any) -> str:
+        raise RuntimeError("PVE storage query timed out")
+
+    monkeypatch.setattr(svc, "_resolve_managed_storage", _timeout)
+    with pytest.raises(RuntimeError, match="timed out"):
+        svc._cross_node_template_storage(
+            session=MagicMock(),
+            template_node="pve1",
+            target_node="pve2",
+            resource_type="vm",
+            requested_storage=None,
+            disk_gb=20,
+            required_content="images",
+        )
+
+
+def test_cross_node_storage_returns_none_on_bad_request_from_pve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_cross_node(monkeypatch, has_managed=True)
+
+    def _no_storage(**_kwargs: Any) -> str:
+        raise BadRequestError("No enabled Proxmox storage is available")
+
+    monkeypatch.setattr(svc, "_resolve_managed_storage", _no_storage)
+    assert (
+        svc._cross_node_template_storage(
+            session=MagicMock(),
+            template_node="pve1",
+            target_node="pve2",
+            resource_type="vm",
+            requested_storage=None,
+            disk_gb=20,
+            required_content="images",
+        )
+        is None
+    )
+
+
+def test_cross_node_storage_propagates_plain_proxmox_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 連線不可用等一般 ProxmoxError 不是「沒有共享儲存」：受管挑選拋出
+    # 一般 ProxmoxError 時要往上拋，不要以 INFO 記成沒有共享儲存就退回範本節點
+    _patch_cross_node(monkeypatch, has_managed=True)
+
+    def _unavailable(**_kwargs: Any) -> str:
+        raise ProxmoxError("unavailable")
+
+    monkeypatch.setattr(svc, "_resolve_managed_storage", _unavailable)
+    with pytest.raises(ProxmoxError, match="unavailable"):
+        svc._cross_node_template_storage(
+            session=MagicMock(),
+            template_node="pve1",
+            target_node="pve2",
+            resource_type="vm",
+            requested_storage=None,
+            disk_gb=20,
+            required_content="images",
+        )
+
+
+def test_cross_node_storage_propagates_list_node_storages_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 沒有受管紀錄時直接問 PVE；list_node_storages 因連線不可用拋出
+    # ProxmoxError 時要往上拋，不要當成沒有共享儲存退回範本節點
+    _patch_cross_node(monkeypatch, has_managed=False)
+
+    def _unavailable(_node: str) -> list[dict]:
+        raise ProxmoxError("unavailable")
+
+    monkeypatch.setattr(
+        svc,
+        "proxmox_service",
+        SimpleNamespace(list_node_storages=_unavailable),
+    )
+    with pytest.raises(ProxmoxError, match="unavailable"):
+        svc._cross_node_template_storage(
+            session=MagicMock(),
+            template_node="pve1",
+            target_node="pve2",
             resource_type="vm",
             requested_storage=None,
             disk_gb=20,
@@ -547,6 +1032,29 @@ def test_open_lxc_ssh_login_success_and_failure(
     svc._open_lxc_ssh_login("pve1", 200, "ssh-ed25519 KEY")
 
 
+@pytest.mark.parametrize(
+    ("balloon", "memory", "expected"),
+    [
+        # 範本 balloon 高於新 memory 時降到新 memory，同一筆寫入才不會被 PVE 拒絕
+        ("4096", 2048, {"balloon": 2048}),
+        (8192, 2048, {"balloon": 2048}),
+        # balloon 不高於新 memory 時不動它
+        ("1024", 2048, {}),
+        (2048, 2048, {}),
+        # 沒設 balloon 或讀不到數字時不寫這個鍵
+        (None, 2048, {}),
+        ("not-a-number", 2048, {}),
+        # 沒給新 memory 時不查、不寫
+        ("4096", None, {}),
+    ],
+)
+def test_balloon_update_for_memory(
+    pm: MagicMock, balloon: Any, memory: int | None, expected: dict[str, int]
+) -> None:
+    pm.get_config.return_value = {"balloon": balloon} if balloon is not None else {}
+    assert svc.balloon_update_for_memory("pve1", 500, memory) == expected
+
+
 # ── create_lxc / create_vm ─────────────────────────────────
 
 
@@ -555,8 +1063,14 @@ def test_create_lxc_with_dns_and_guest_os(
 ) -> None:
     opened: list[tuple] = []
     monkeypatch.setattr(svc, "_open_lxc_ssh_login", lambda *a: opened.append(a))
-    stack.pm.create_lxc.return_value = "UPID:lxc"
     session = _FakeSession()
+    commits_before_create: list[int] = []
+
+    def fake_create_lxc(*_args: object, **_kwargs: object) -> str:
+        commits_before_create.append(session.commits)
+        return "UPID:lxc"
+
+    stack.pm.create_lxc.side_effect = fake_create_lxc
     data = LXCCreateRequest(
         hostname="ct-one",
         ostemplate="local:vztmpl/debian.tar.zst",
@@ -571,14 +1085,41 @@ def test_create_lxc_with_dns_and_guest_os(
     created = stack.repo.create_resource.call_args.kwargs
     assert created["vmid"] == 500
     assert opened == [(stack.pm.pick_target_node.return_value, 500, "ssh-ed25519 AAAA")]
-    assert session.commits == 1
+    # VMID 與 IP 在送出建立之前就已提交，不會握著列鎖等 PVE；第二次是資源紀錄
+    assert commits_before_create == [1]
+    assert session.commits == 2
+
+
+def test_create_lxc_always_builds_unprivileged(
+    monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
+) -> None:
+    # 請求帶 unprivileged=False（例如舊資料列或直接呼叫 API）也不照做：
+    # 送給 PVE 的永遠是 1
+    monkeypatch.setattr(svc, "_open_lxc_ssh_login", lambda *a: None)
+    stack.pm.create_lxc.return_value = "UPID:lxc"
+    data = LXCCreateRequest(
+        hostname="ct-priv",
+        ostemplate="local:vztmpl/debian.tar.zst",
+        password="Secret123",
+        environment_type="personal",
+        unprivileged=False,
+    )
+    svc.create_lxc(session=_FakeSession(), lxc_data=data, user_id=uuid.uuid4())
+    assert stack.pm.create_lxc.call_args.kwargs["unprivileged"] == 1
 
 
 def test_create_vm_with_gpu_and_guest_os(
     monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
 ) -> None:
     _patch_gpu(monkeypatch, lambda _m: _gpu_detail())
-    stack.pm.clone_vm.return_value = "UPID:clone"
+    session = _FakeSession()
+    commits_before_clone: list[int] = []
+
+    def fake_clone(*_args: object, **_kwargs: object) -> str:
+        commits_before_clone.append(session.commits)
+        return "UPID:clone"
+
+    stack.pm.clone_vm.side_effect = fake_clone
     # 只有克隆出來的那台回 q35：讀錯機器（例如範本 9000）就不會帶 pcie
     stack.pm.get_config.side_effect = lambda node, vmid, *_a, **_k: (
         {"machine": "pc-q35-9.0+pve1"} if (node, vmid) == ("pve1", 500) else {}
@@ -599,7 +1140,6 @@ def test_create_vm_with_gpu_and_guest_os(
         gpu_mapping_id="gpu0",
         gpu_mdev_profile=None,
     )
-    session = _FakeSession()
 
     response = svc.create_vm(session=session, vm_data=vm_data, user_id=uuid.uuid4())
 
@@ -608,10 +1148,38 @@ def test_create_vm_with_gpu_and_guest_os(
     assert updates["hostpci0"] == "mapping=gpu0,pcie=1"
     assert updates["ciuser"] == "student"
     assert updates["nameserver"] == "1.1.1.1"
-    assert session.commits == 1
+    # VMID 與 IP 在送出複製之前就已提交，不會握著列鎖等 PVE；第二次是資源紀錄
+    assert commits_before_clone == [1]
+    assert session.commits == 2
 
 
-def test_create_vm_rolls_back_after_clone_failure(
+def test_create_vm_clamps_balloon_above_new_memory(
+    stack: SimpleNamespace,
+) -> None:
+    # 範本 balloon 高於新 memory 時，和 memory 放在同一筆設定裡降下來
+    stack.pm.get_config.return_value = {"balloon": "4096"}
+    stack.pm.clone_vm.return_value = "UPID:clone"
+    vm_data = SimpleNamespace(
+        hostname="vm-balloon",
+        template_id=9000,
+        username=None,
+        password="Str0ng!Pass",
+        cores=2,
+        memory=2048,
+        disk_size=None,
+        storage="local-lvm",
+        environment_type="personal",
+        os_info=None,
+        expiry_date=None,
+        start=False,
+    )
+    svc.create_vm(session=_FakeSession(), vm_data=vm_data, user_id=uuid.uuid4())
+    updates = stack.pm.update_config.call_args.kwargs
+    assert updates["memory"] == 2048
+    assert updates["balloon"] == 2048
+
+
+def test_create_vm_rolls_back_after_config_failure(
     monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
 ) -> None:
     rolled: list[tuple] = []
@@ -645,6 +1213,95 @@ def test_create_vm_rolls_back_after_clone_failure(
     assert rolled == [("pve1", 500, "qemu")]
     assert released == [(500, "VM")]
     assert session.rollbacks == 1
+
+
+def _patch_clone_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    stack: SimpleNamespace,
+    *,
+    left_nothing: bool,
+) -> SimpleNamespace:
+    """clone 失敗的共用替身：created 仍是 False，不直接回滾，
+    是否釋放 IP 由 undo_failed_creation 問 PVE 確認的結果決定。"""
+    seen: dict[str, Any] = {"undo_calls": []}
+    rolled: list[tuple] = []
+    released: list[tuple] = []
+    monkeypatch.setattr(svc, "_rollback_created_resource", lambda *a: rolled.append(a))
+    monkeypatch.setattr(
+        svc,
+        "_release_ip_after_failure",
+        lambda bind, vmid, key, *, label: released.append((vmid, label)),
+    )
+    monkeypatch.setattr(
+        svc.operation_lease_service, "has_unresolved_tasks", lambda: False
+    )
+    monkeypatch.setattr(
+        svc, "_creation_left_nothing", lambda *a, **k: left_nothing
+    )
+    real_undo = svc.undo_failed_creation
+
+    def _undo(*args: Any, **kwargs: Any) -> bool:
+        seen["undo_calls"].append((args, kwargs))
+        return real_undo(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "undo_failed_creation", _undo)
+    stack.pm.clone_vm.side_effect = TimeoutError("clone timed out")
+    seen["rolled"] = rolled
+    seen["released"] = released
+    return seen
+
+
+def _clone_failure_vm_data() -> SimpleNamespace:
+    return SimpleNamespace(
+        hostname="vm-clone-timeout",
+        template_id=9000,
+        username=None,
+        password="Str0ng!Pass",
+        cores=2,
+        memory=2048,
+        disk_size=None,
+        storage="local-lvm",
+        environment_type="personal",
+        os_info=None,
+        expiry_date=None,
+        start=False,
+    )
+
+
+def test_create_vm_clone_failure_keeps_ip_when_leftover_may_exist(
+    monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
+) -> None:
+    seen = _patch_clone_failure(monkeypatch, stack, left_nothing=False)
+
+    with pytest.raises(ProxmoxError, match="Failed to create VM"):
+        svc.create_vm(
+            session=_FakeSession(),
+            vm_data=_clone_failure_vm_data(),
+            user_id=uuid.uuid4(),
+        )
+
+    assert len(seen["undo_calls"]) == 1
+    assert seen["undo_calls"][0][1]["created"] is False
+    assert seen["rolled"] == []
+    assert seen["released"] == []
+
+
+def test_create_vm_clone_failure_releases_ip_when_nothing_left(
+    monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
+) -> None:
+    seen = _patch_clone_failure(monkeypatch, stack, left_nothing=True)
+
+    with pytest.raises(ProxmoxError, match="Failed to create VM"):
+        svc.create_vm(
+            session=_FakeSession(),
+            vm_data=_clone_failure_vm_data(),
+            user_id=uuid.uuid4(),
+        )
+
+    assert len(seen["undo_calls"]) == 1
+    assert seen["undo_calls"][0][1]["created"] is False
+    assert seen["rolled"] == []
+    assert seen["released"] == [(500, "VM")]
 
 
 def test_create_vm_initial_clone_and_cleanup_stay_leased(
@@ -683,6 +1340,61 @@ def test_create_vm_initial_clone_and_cleanup_stay_leased(
 
     assert len(owners) == 2
     assert all(owner is not None for owner in owners)
+
+
+def test_create_vm_writes_sockets_one(stack: SimpleNamespace) -> None:
+    # clone 會沿用範本的 sockets，總 vCPU 是 sockets × cores；只寫 cores 會讓
+    # 多 socket 範本開出好幾倍的 vCPU（M-508）
+    stack.pm.clone_vm.return_value = "UPID:clone"
+    vm_data = SimpleNamespace(
+        hostname="vm-sockets",
+        template_id=9000,
+        username=None,
+        password="Str0ng!Pass",
+        cores=4,
+        memory=4096,
+        disk_size=None,
+        storage="local-lvm",
+        environment_type="personal",
+        os_info=None,
+        expiry_date=None,
+        start=False,
+    )
+    svc.create_vm(session=_FakeSession(), vm_data=vm_data, user_id=uuid.uuid4())
+    updates = stack.pm.update_config.call_args.kwargs
+    assert updates["cores"] == 4
+    assert updates["sockets"] == 1
+
+
+def test_create_vm_keeps_ip_when_undo_reports_machine_left(
+    monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
+) -> None:
+    # 回滾確認不了 PVE 上沒有機器時不能放 IP，否則下一台會拿到還在用的位址
+    monkeypatch.setattr(svc, "undo_failed_creation", lambda *_a, **_k: False)
+    released: list[tuple] = []
+    monkeypatch.setattr(
+        svc,
+        "_release_ip_after_failure",
+        lambda bind, vmid, key, *, label: released.append((vmid, label)),
+    )
+    stack.pm.update_config.side_effect = RuntimeError("config locked")
+    vm_data = SimpleNamespace(
+        hostname="vm-keep-ip",
+        template_id=9000,
+        username=None,
+        password="Str0ng!Pass",
+        cores=2,
+        memory=2048,
+        disk_size=None,
+        storage="local-lvm",
+        environment_type="personal",
+        os_info=None,
+        expiry_date=None,
+        start=False,
+    )
+    with pytest.raises(ProxmoxError, match="Failed to create VM"):
+        svc.create_vm(session=_FakeSession(), vm_data=vm_data, user_id=uuid.uuid4())
+    assert released == []
 
 
 # ── plan_provision ─────────────────────────────────────────
@@ -724,7 +1436,14 @@ def _db_request(**overrides: Any) -> SimpleNamespace:
 def plan_env(
     monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
 ) -> SimpleNamespace:
-    env = SimpleNamespace(placement=_placement("pve2"), storages=[])
+    env = SimpleNamespace(
+        placement=_placement("pve2"),
+        storages=[],
+        # 兩個開關供測試明確指定：有沒有共享儲存、範本節點承不承接 GPU。
+        # 不可留給真的查詢自己猜，否則結果只是「查不到」被吞掉後的預設值。
+        cross_node_storage=None,
+        template_node_accepts_gpu=True,
+    )
     monkeypatch.setattr(svc, "allocate_free_vmid", lambda _s: 700)
     monkeypatch.setattr(
         svc,
@@ -735,6 +1454,15 @@ def plan_env(
         ),
     )
     monkeypatch.setattr(svc, "_select_request_placement", lambda **_: env.placement)
+    # 跨節點共享儲存的查詢行為另有專屬測試；這裡由開關決定
+    monkeypatch.setattr(
+        svc, "_cross_node_template_storage", lambda **_: env.cross_node_storage
+    )
+    monkeypatch.setattr(
+        svc,
+        "_template_node_accepts_gpu",
+        lambda _plan, _node: env.template_node_accepts_gpu,
+    )
 
     def _storage(**kwargs: Any) -> str:
         env.storages.append(kwargs)
@@ -753,9 +1481,10 @@ def test_plan_provision_rejects_infeasible_placement(
         svc.plan_provision(session=_FakeSession(), db_request=_db_request())
 
 
-def test_plan_provision_vm_cross_node_with_gpu_and_quick_key(
+def test_plan_provision_vm_cross_node_with_shared_storage_and_quick_key(
     plan_env: SimpleNamespace,
 ) -> None:
+    plan_env.cross_node_storage = "shared-store"
     practice = SimpleNamespace(session_id="sess-1", node_key="web")
     session = _FakeSession([practice])
     row = _db_request(
@@ -773,9 +1502,59 @@ def test_plan_provision_vm_cross_node_with_gpu_and_quick_key(
     assert plan["ip_reservation_key"] == "quick:sess-1:web"
     assert plan["gpu_mapping_id"] == "gpu0"
     assert plan["gpu_mdev_profile"] == "nvidia-1"
-    assert plan["target_storage"] == "store-pve2"
+    assert plan["target_storage"] == "shared-store"
     assert plan["fallback_storage"] == "store-pve1"
     assert plan["password_custom"] is False
+
+
+def test_plan_provision_vm_no_shared_storage_falls_back_to_template_node(
+    plan_env: SimpleNamespace,
+) -> None:
+    # 目標節點沒有共享儲存、範本節點能掛 GPU：直接在範本節點建，不送注定
+    # 失敗的跨節點 clone
+    plan_env.template_node_accepts_gpu = True
+    row = _db_request(gpu_mapping_id="gpu0", gpu_mdev_profile="nvidia-1")
+
+    plan = svc.plan_provision(session=_FakeSession(), db_request=row)
+
+    assert plan["target_node"] == "pve1"
+    assert plan["template_node"] == "pve1"
+    assert plan["target_storage"] == "store-pve1"
+    assert "fallback_storage" not in plan
+
+
+def test_plan_provision_vm_no_shared_storage_stays_on_target_without_gpu(
+    plan_env: SimpleNamespace,
+) -> None:
+    # 範本節點掛不上指定的 GPU：留在目標節點，讓跨節點 clone 失敗時明確
+    # 回報 GPU 不相容，不改在範本節點建一台掛不上卡的機器
+    plan_env.template_node_accepts_gpu = False
+    row = _db_request(gpu_mapping_id="gpu0", gpu_mdev_profile="nvidia-1")
+
+    plan = svc.plan_provision(session=_FakeSession(), db_request=row)
+
+    assert plan["target_node"] == "pve2"
+    assert plan["template_node"] == "pve1"
+    assert plan["target_storage"] == "store-pve2"
+    assert plan["fallback_storage"] == "store-pve1"
+
+
+def test_plan_provision_lxc_cross_node_with_shared_storage(
+    plan_env: SimpleNamespace,
+) -> None:
+    plan_env.cross_node_storage = "shared-store"
+    template_row = SimpleNamespace(node="pve1", default_disk=12)
+    row = _db_request(resource_type="lxc", template_id=8000)
+
+    plan = svc.plan_provision(session=_FakeSession([template_row]), db_request=row)
+
+    assert plan["lxc_clone"] is True
+    assert plan["cross_node_clone"] is True
+    assert plan["target_node"] == "pve2"
+    assert plan["template_node"] == "pve1"
+    assert plan["target_storage"] == "shared-store"
+    assert plan["fallback_storage"] == "store-pve1"
+    assert plan["template_disk_gb"] == 12
 
 
 def test_plan_provision_lxc_template_clone(plan_env: SimpleNamespace) -> None:
@@ -827,6 +1606,25 @@ def test_plan_provision_lxc_ostemplate(plan_env: SimpleNamespace) -> None:
     assert plan["rootfs_size"] == 16
     assert plan["unprivileged"] is False
     assert plan["target_storage"] == "store-pve2"
+
+
+def test_plan_provision_vm_fallback_rejects_disabled_template_node(
+    plan_env: SimpleNamespace,
+) -> None:
+    # 目標節點沒有共享儲存時要退回範本節點，範本節點被停用就不能退回（L-1349）
+    plan_env.stack.pm.admin_disabled_node_names.return_value = {"pve1"}
+    with pytest.raises(ProxmoxError, match="pve1"):
+        svc.plan_provision(session=_FakeSession(), db_request=_db_request())
+
+
+def test_plan_provision_lxc_template_clone_rejects_disabled_template_node(
+    plan_env: SimpleNamespace,
+) -> None:
+    template_row = SimpleNamespace(node="pve3", default_disk=12)
+    plan_env.stack.pm.admin_disabled_node_names.return_value = {"pve3"}
+    row = _db_request(resource_type="lxc", template_id=8000)
+    with pytest.raises(ProxmoxError, match="pve3"):
+        svc.plan_provision(session=_FakeSession([template_row]), db_request=row)
 
 
 # ── execute_provision ──────────────────────────────────────
@@ -896,6 +1694,14 @@ def test_execute_provision_lxc_ostemplate_with_dns(
     assert plan["login_password_applied"] is True
 
 
+def test_execute_provision_lxc_always_builds_unprivileged(
+    monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
+) -> None:
+    monkeypatch.setattr(svc, "_open_lxc_ssh_login", lambda *a: None)
+    assert svc.execute_provision(_lxc_plan(unprivileged=False)) == (800, "pve1")
+    assert stack.pm.create_lxc.call_args.kwargs["unprivileged"] == 1
+
+
 def test_execute_provision_lxc_clone_with_dns(
     monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
 ) -> None:
@@ -955,6 +1761,26 @@ def test_execute_provision_qemu_cross_node_clone(
     assert plan["login_password_applied"] is False
 
 
+@pytest.mark.parametrize(
+    ("known", "told"),
+    [
+        ({"applies_cloud_init": True}, True),
+        ({"applies_cloud_init": False}, False),
+        ({"applies_cloud_init": None}, None),
+        ({}, None),
+    ],
+    ids=["has", "has-not", "unknown", "missing"],
+)
+def test_execute_provision_passes_on_whether_the_source_has_cloud_init(
+    stack: SimpleNamespace, known: dict[str, Any], told: bool | None
+) -> None:
+    """執行時不查資料庫，計畫說什麼就是什麼；計畫沒寫不能當成有。"""
+    svc.execute_provision(_vm_plan(target_node="pve2", disk_size=None, **known))
+    stack.fw.setup_default_rules.assert_called_once_with(
+        "pve2", 900, "qemu", applies_cloud_init=told
+    )
+
+
 def test_execute_provision_qemu_gpu_enables_pcie_on_q35_clone(
     monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
 ) -> None:
@@ -990,6 +1816,94 @@ def test_execute_provision_qemu_cross_node_falls_back_to_template_node(
     assert second.args == ("pve1", 9000)
     assert second.kwargs["storage"] == "fallback-store"
     assert "target" not in second.kwargs
+
+
+def test_execute_provision_qemu_cross_node_collision_raises_without_fallback(
+    monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
+) -> None:
+    # PVE 回 VMID 已存在時不能用同一個 VMID 再 clone 一次，也不能清掉別人的機器
+    monkeypatch.setattr(svc, "undo_failed_creation", lambda *_a, **_k: True)
+    discarded: list[int] = []
+    monkeypatch.setattr(svc, "discard_failed_attempt", lambda vmid: discarded.append(vmid))
+    stack.pm.clone_vm.side_effect = ProxmoxError("VM 900 already exists")
+    plan = _vm_plan(
+        target_node="pve2",
+        fallback_storage="fallback-store",
+        start_immediately=False,
+        disk_size=None,
+    )
+    with pytest.raises(ProxmoxError, match="already exists"):
+        svc.execute_provision(plan)
+    assert stack.pm.clone_vm.call_count == 1
+    assert discarded == []
+
+
+def test_execute_provision_qemu_cross_node_fallback_cleans_leftover_first(
+    monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
+) -> None:
+    # 跨節點 clone 可能已在目標節點留下半成品，退回範本節點重來前要先清掉，
+    # 否則同一個 VMID 會被 PVE 以已存在拒絕（M-243）
+    events: list[str] = []
+
+    def fake_clone(*_args: object, **_kwargs: object) -> str:
+        events.append("clone")
+        if len(events) == 1:
+            raise RuntimeError("cross-node failed")
+        return "UPID"
+
+    stack.pm.clone_vm.side_effect = fake_clone
+    monkeypatch.setattr(svc, "discard_failed_attempt", lambda _v: events.append("discard"))
+    plan = _vm_plan(
+        target_node="pve2",
+        fallback_storage="fallback-store",
+        start_immediately=False,
+        disk_size=None,
+    )
+    assert svc.execute_provision(plan) == (900, "pve1")
+    assert events == ["clone", "discard", "clone"]
+
+
+def test_execute_provision_qemu_cross_node_fallback_rejects_disabled_template_node(
+    monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
+) -> None:
+    # 跨節點 clone 失敗、要退回範本節點時，範本節點被停用就不能退回（L-1349）
+    monkeypatch.setattr(svc, "undo_failed_creation", lambda *_a, **_k: True)
+    discarded: list[int] = []
+    monkeypatch.setattr(svc, "discard_failed_attempt", lambda vmid: discarded.append(vmid))
+    stack.pm.admin_disabled_node_names.return_value = {"pve1"}
+    stack.pm.clone_vm.side_effect = [RuntimeError("cross-node failed"), "UPID"]
+    plan = _vm_plan(
+        target_node="pve2",
+        fallback_storage="fallback-store",
+        start_immediately=False,
+        disk_size=None,
+    )
+    with pytest.raises(ProxmoxError, match="pve1"):
+        svc.execute_provision(plan)
+    assert stack.pm.clone_vm.call_count == 1
+    assert discarded == []
+
+
+def test_execute_provision_writes_sockets_one(stack: SimpleNamespace) -> None:
+    # clone 會沿用範本的 sockets，總 vCPU 是 sockets × cores；只寫 cores 會讓
+    # 多 socket 範本開出好幾倍的 vCPU（M-508）
+    plan = _vm_plan(target_node="pve2", start_immediately=False, disk_size=None)
+    assert svc.execute_provision(plan) == (900, "pve2")
+    updates = stack.pm.update_config.call_args.kwargs
+    assert updates["cores"] == 2
+    assert updates["sockets"] == 1
+
+
+def test_execute_provision_clamps_balloon_above_new_memory(
+    stack: SimpleNamespace,
+) -> None:
+    # 範本 balloon 高於新 memory 時，和 memory 放在同一筆設定裡降下來
+    stack.pm.get_config.return_value = {"balloon": 4096}
+    plan = _vm_plan(target_node="pve2", start_immediately=False, disk_size=None)
+    assert svc.execute_provision(plan) == (900, "pve2")
+    updates = stack.pm.update_config.call_args.kwargs
+    assert updates["memory"] == 2048
+    assert updates["balloon"] == 2048
 
 
 def test_execute_provision_qemu_network_incomplete_rolls_back(

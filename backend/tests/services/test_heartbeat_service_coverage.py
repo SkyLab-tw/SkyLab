@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
 
 from app.services.monitoring import heartbeat_service
+from app.services.notification import web_push_service
 
 
 class _AsyncPipe:
@@ -26,9 +28,13 @@ class _AsyncPipe:
 
 
 class _AsyncRedis:
-    def __init__(self, *, fail: bool = False) -> None:
+    def __init__(self, *, fail: bool = False, task_set: set[str] | None = None) -> None:
         self.fail = fail
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self.task_set = task_set or set()
+
+    async def smembers(self, key: str):
+        return self.task_set if key == heartbeat_service.TASKS_SET else set()
 
     def pipeline(self, transaction: bool = False) -> _AsyncPipe:
         assert transaction is False
@@ -74,6 +80,41 @@ async def test_on_start_redis_failure_keeps_memory(
     await observer.on_start(["a"])
     assert warned == [True]
     assert ("scheduler", "a") in heartbeat_service._memory.tasks
+
+
+async def test_on_start_prunes_tasks_removed_in_new_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """改名或移除的任務：on_start 要從 TASKS_SET 移除、刪 hash，並清記憶體。"""
+    redis = _AsyncRedis(
+        task_set={"scheduler:a", "scheduler:removed", "wireguard:reconcile"}
+    )
+    _use_redis(monkeypatch, redis)
+    with heartbeat_service._memory.lock:
+        heartbeat_service._memory.tasks[("scheduler", "removed")] = {
+            "loop": "scheduler",
+            "task": "removed",
+        }
+    observer = heartbeat_service.HeartbeatObserver("scheduler", interval_seconds=60)
+    await observer.on_start(["a"])
+    assert ("scheduler", "removed") not in heartbeat_service._memory.tasks
+    assert ("scheduler", "a") in heartbeat_service._memory.tasks
+    calls = [(name, args) for name, args, _kwargs in redis.calls]
+    assert ("srem", (heartbeat_service.TASKS_SET, "scheduler:removed")) in calls
+    assert (
+        "delete",
+        (heartbeat_service._task_key("scheduler", "removed"),),
+    ) in calls
+    # 另一迴圈的任務不該被清掉
+    assert not any(
+        name == "srem" and "wireguard" in str(args) for name, args in calls
+    )
+    # 目前註冊清單寫進 per-loop key
+    assert (
+        "delete",
+        (heartbeat_service._loop_tasks_key("scheduler"),),
+    ) in calls
+    assert ("sadd", (heartbeat_service._loop_tasks_key("scheduler"), "a")) in calls
 
 
 async def test_on_tick_writes_redis_and_handles_failure(
@@ -170,18 +211,33 @@ def test_coerce_handles_bad_values() -> None:
 
 
 class _SyncPipe:
-    def __init__(self, store: dict[str, dict[str, Any] | None], fail: bool) -> None:
+    def __init__(
+        self,
+        store: dict[str, dict[str, Any] | None],
+        fail: bool,
+        registry: dict[str, set[str]],
+    ) -> None:
         self.store = store
         self.fail = fail
-        self.keys: list[str] = []
+        self.registry = registry
+        self.ops: list[tuple[str, str]] = []
 
     def hgetall(self, key: str) -> None:
-        self.keys.append(key)
+        self.ops.append(("hgetall", key))
+
+    def smembers(self, key: str) -> None:
+        self.ops.append(("smembers", key))
 
     def execute(self) -> list[Any]:
         if self.fail:
             raise ConnectionError("redis down")
-        return [self.store.get(key) for key in self.keys]
+        results: list[Any] = []
+        for kind, key in self.ops:
+            if kind == "hgetall":
+                results.append(self.store.get(key))
+            else:
+                results.append(self.registry.get(key, set()))
+        return results
 
 
 class _SyncRedis:
@@ -192,6 +248,7 @@ class _SyncRedis:
         store: dict[str, dict[str, Any] | None],
         *,
         fail: bool = False,
+        registry: dict[str, set[str]] | None = None,
     ) -> None:
         self.sets = {
             heartbeat_service.LOOPS_SET: loops,
@@ -199,12 +256,15 @@ class _SyncRedis:
         }
         self.store = store
         self.fail = fail
+        self.registry = registry or {}
 
     def smembers(self, key: str):
+        if key in self.registry:
+            return self.registry[key]
         return self.sets[key]
 
     def pipeline(self, transaction: bool = False) -> _SyncPipe:
-        return _SyncPipe(self.store, self.fail)
+        return _SyncPipe(self.store, self.fail, self.registry)
 
 
 def test_snapshot_reads_redis_and_merges_memory(
@@ -257,6 +317,30 @@ def test_snapshot_reads_redis_and_merges_memory(
     assert snap.tasks[0]["last_error"] is None
 
 
+def test_snapshot_ignores_tasks_not_in_current_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TASKS_SET 還留著已移除任務時，per-loop 註冊清單說了算，不列出來。"""
+    with heartbeat_service._memory.lock:
+        heartbeat_service._memory.tasks[("scheduler", "removed")] = {
+            "loop": "scheduler",
+            "task": "removed",
+        }
+    client = _SyncRedis(
+        {"scheduler"},
+        {"scheduler:a", "scheduler:removed"},
+        {
+            "skylab:hb:loop:scheduler": {"interval_seconds": "60"},
+            "skylab:hb:task:scheduler:a": {},
+            "skylab:hb:task:scheduler:removed": {},
+        },
+        registry={heartbeat_service._loop_tasks_key("scheduler"): {"a"}},
+    )
+    monkeypatch.setattr(heartbeat_service, "get_sync_redis", lambda: client)
+    snap = heartbeat_service.snapshot()
+    assert [(t["loop"], t["task"]) for t in snap.tasks] == [("scheduler", "a")]
+
+
 def test_snapshot_falls_back_to_memory_on_redis_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -267,3 +351,155 @@ def test_snapshot_falls_back_to_memory_on_redis_error(
     snap = heartbeat_service.snapshot()
     assert snap.source == "memory"
     assert snap.loops == [{"loop": "scheduler"}]
+
+
+def test_snapshot_lists_tasks_when_registry_is_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """沒有 per-loop 註冊清單（空集合）時，TASKS_SET 的任務照舊列出來。"""
+    client = _SyncRedis(
+        {"scheduler"},
+        {"scheduler:a", "scheduler:b"},
+        {
+            "skylab:hb:loop:scheduler": {"interval_seconds": "60"},
+            "skylab:hb:task:scheduler:a": {},
+            "skylab:hb:task:scheduler:b": {},
+        },
+        registry={heartbeat_service._loop_tasks_key("scheduler"): set()},
+    )
+    monkeypatch.setattr(heartbeat_service, "get_sync_redis", lambda: client)
+    snap = heartbeat_service.snapshot()
+    assert [(t["loop"], t["task"]) for t in snap.tasks] == [
+        ("scheduler", "a"),
+        ("scheduler", "b"),
+    ]
+
+
+# ─── forget_loop：整個迴圈不啟動時清掉心跳 ────────────────────────────────
+
+
+class _SharedAsyncPipe:
+    def __init__(self, state: dict[str, Any]) -> None:
+        self.state = state
+        self.ops: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    def __getattr__(self, name: str):
+        def record(*args: Any, **kwargs: Any) -> None:
+            self.ops.append((name, args, kwargs))
+
+        return record
+
+    async def execute(self) -> list[Any]:
+        sets: dict[str, set[str]] = self.state["sets"]
+        hashes: dict[str, dict[str, Any]] = self.state["hashes"]
+        for name, args, kwargs in self.ops:
+            if name == "srem":
+                for member in args[1:]:
+                    sets.get(args[0], set()).discard(str(member))
+            elif name == "sadd":
+                sets.setdefault(args[0], set()).update(str(m) for m in args[1:])
+            elif name == "delete":
+                for key in args:
+                    sets.pop(key, None)
+                    hashes.pop(key, None)
+            elif name == "hset":
+                hashes.setdefault(args[0], {}).update(kwargs.get("mapping") or {})
+        return []
+
+
+class _SharedAsyncRedis:
+    def __init__(self, state: dict[str, Any]) -> None:
+        self.state = state
+
+    async def smembers(self, key: str):
+        return set(self.state["sets"].get(key, set()))
+
+    def pipeline(self, transaction: bool = False) -> _SharedAsyncPipe:
+        return _SharedAsyncPipe(self.state)
+
+
+class _SharedSyncPipe:
+    def __init__(self, state: dict[str, Any]) -> None:
+        self.state = state
+        self.ops: list[tuple[str, str]] = []
+
+    def hgetall(self, key: str) -> None:
+        self.ops.append(("hgetall", key))
+
+    def smembers(self, key: str) -> None:
+        self.ops.append(("smembers", key))
+
+    def execute(self) -> list[Any]:
+        results: list[Any] = []
+        for kind, key in self.ops:
+            if kind == "hgetall":
+                data = self.state["hashes"].get(key)
+                results.append(dict(data) if data is not None else None)
+            else:
+                results.append(set(self.state["sets"].get(key, set())))
+        return results
+
+
+class _SharedSyncRedis:
+    def __init__(self, state: dict[str, Any]) -> None:
+        self.state = state
+
+    def smembers(self, key: str):
+        return set(self.state["sets"].get(key, set()))
+
+    def pipeline(self, transaction: bool = False) -> _SharedSyncPipe:
+        return _SharedSyncPipe(self.state)
+
+
+async def test_run_push_notifier_clears_web_push_heartbeat_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pywebpush 不可用時迴圈不啟動，Redis 與記憶體裡的 web_push 心跳要清掉。"""
+    state: dict[str, Any] = {
+        "sets": {
+            heartbeat_service.LOOPS_SET: {"web_push", "scheduler"},
+            heartbeat_service.TASKS_SET: {
+                "web_push:process_push_notifications",
+                "scheduler:a",
+            },
+            heartbeat_service._loop_tasks_key("web_push"): {
+                "process_push_notifications"
+            },
+            heartbeat_service._loop_tasks_key("scheduler"): {"a"},
+        },
+        "hashes": {
+            heartbeat_service._loop_key("web_push"): {"interval_seconds": "10"},
+            heartbeat_service._loop_key("scheduler"): {"interval_seconds": "60"},
+            heartbeat_service._task_key("web_push", "process_push_notifications"): {},
+            heartbeat_service._task_key("scheduler", "a"): {},
+        },
+    }
+    with heartbeat_service._memory.lock:
+        heartbeat_service._memory.loops["web_push"] = {
+            "loop": "web_push",
+            "interval_seconds": 10,
+        }
+        heartbeat_service._memory.tasks[("web_push", "process_push_notifications")] = {
+            "loop": "web_push",
+            "task": "process_push_notifications",
+        }
+
+    async def fake_get_redis():
+        return _SharedAsyncRedis(state)
+
+    monkeypatch.setattr(heartbeat_service, "get_redis", fake_get_redis)
+    monkeypatch.setattr(
+        heartbeat_service, "get_sync_redis", lambda: _SharedSyncRedis(state)
+    )
+    monkeypatch.setattr(web_push_service, "is_available", lambda: False)
+
+    await web_push_service.run_push_notifier(asyncio.Event())
+
+    snap = heartbeat_service.snapshot()
+    assert [loop["loop"] for loop in snap.loops] == ["scheduler"]
+    assert [(t["loop"], t["task"]) for t in snap.tasks] == [("scheduler", "a")]
+    assert "web_push" not in state["sets"][heartbeat_service.LOOPS_SET]
+    assert "web_push:process_push_notifications" not in state["sets"][
+        heartbeat_service.TASKS_SET
+    ]
+    assert heartbeat_service._loop_key("web_push") not in state["hashes"]

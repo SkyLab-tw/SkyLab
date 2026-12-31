@@ -113,6 +113,64 @@ def test_push_save_subscription_upserts(monkeypatch: pytest.MonkeyPatch) -> None
     assert kwargs["language"] == "en"
 
 
+def test_push_save_subscription_prunes_oldest_over_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """超過每人上限時刪掉 last_seen_at 最舊的，剛存的那筆保留。"""
+    service = MagicMock()
+    service.normalize_language.return_value = "en"
+    repo = MagicMock()
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    new_id = uuid.uuid4()
+    subs = [
+        SimpleNamespace(id=uuid.uuid4(), last_seen_at=now + timedelta(minutes=i))
+        for i in range(push_route.MAX_SUBSCRIPTIONS_PER_USER)
+    ]
+    # 新訂閱是最新的，應在清單裡但不該被刪
+    subs.append(SimpleNamespace(id=new_id, last_seen_at=now + timedelta(hours=1)))
+    repo.upsert_subscription.return_value = SimpleNamespace(
+        id=new_id, endpoint="https://fcm.googleapis.com/new", language="en"
+    )
+    repo.list_subscriptions_for_user.return_value = subs
+    monkeypatch.setattr(push_route, "_resolves_to_internal_address", lambda e: False)
+    monkeypatch.setattr(push_route, "web_push_service", service)
+    monkeypatch.setattr(push_route, "push_repo", repo)
+
+    push_route.save_subscription(
+        session=MagicMock(), current_user=_USER, body=_subscription_body()
+    )
+
+    deleted = [call.kwargs["subscription"] for call in repo.delete_subscription.call_args_list]
+    assert len(deleted) == 1
+    assert deleted[0].id == subs[0].id  # 最舊的一筆
+    assert new_id not in [sub.id for sub in deleted]
+
+
+def test_push_save_subscription_keeps_all_at_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = MagicMock()
+    service.normalize_language.return_value = "en"
+    repo = MagicMock()
+    new_id = uuid.uuid4()
+    repo.upsert_subscription.return_value = SimpleNamespace(
+        id=new_id, endpoint="https://fcm.googleapis.com/x", language="en"
+    )
+    repo.list_subscriptions_for_user.return_value = [
+        SimpleNamespace(id=uuid.uuid4(), last_seen_at=datetime.now(timezone.utc))
+        for _ in range(push_route.MAX_SUBSCRIPTIONS_PER_USER)
+    ]
+    monkeypatch.setattr(push_route, "_resolves_to_internal_address", lambda e: False)
+    monkeypatch.setattr(push_route, "web_push_service", service)
+    monkeypatch.setattr(push_route, "push_repo", repo)
+
+    push_route.save_subscription(
+        session=MagicMock(), current_user=_USER, body=_subscription_body()
+    )
+
+    repo.delete_subscription.assert_not_called()
+
+
 @pytest.mark.parametrize("owned", [True, False])
 def test_push_remove_subscription_only_deletes_own(
     monkeypatch: pytest.MonkeyPatch, owned: bool
@@ -212,8 +270,13 @@ def test_audit_routes_delegate_to_service(monkeypatch: pytest.MonkeyPatch) -> No
     )
     assert service.export_csv_chunks.call_args.kwargs["with_bom"] is True
 
+    # 非管理員：先查最近一次轉移、再全量撈（遮罩與截點在路由層做），
+    # 具體遮罩／截點行為見 test_audit_logs_resource_visibility.py
+    from app.schemas import AuditLogsPublic
+
     service.get_all.reset_mock()
-    audit_route.get_resource_audit_logs(
+    service.get_all.side_effect = lambda **_kwargs: AuditLogsPublic(data=[], count=0)
+    result = audit_route.get_resource_audit_logs(
         vmid=101,
         session=session,
         current_user=_USER,
@@ -221,9 +284,12 @@ def test_audit_routes_delegate_to_service(monkeypatch: pytest.MonkeyPatch) -> No
         skip=5,
         limit=20,
     )
-    service.get_all.assert_called_once_with(
-        session=session, resource_vmid=101, skip=5, limit=20
-    )
+    assert result.data == []
+    assert result.count == 0
+    assert service.get_all.call_count == 2
+    assert service.get_all.call_args_list[0].kwargs["action"] is not None
+    assert service.get_all.call_args_list[1].kwargs["resource_vmid"] == 101
+    assert service.get_all.call_args_list[1].kwargs["limit"] == 500
 
 
 # ─── desktop_client ──────────────────────────────────────────────────────────
@@ -474,7 +540,7 @@ async def test_logout_revokes_tokens_and_clears_grafana_cookie(
     body = SimpleNamespace(refresh_token="rt") if with_body else None
 
     result = await login_route.logout(
-        token="access", current_user=_USER, response=response, body=body
+        token="access", response=response, body=body
     )
 
     assert result.message == "Logged out"
@@ -484,14 +550,40 @@ async def test_logout_revokes_tokens_and_clears_grafana_cookie(
     assert "Max-Age=0" in cookie
 
 
+async def test_logout_does_not_require_a_validated_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """access token 已過期時登出不能先被 CurrentUser 擋下。
+
+    路由只把 token 字串交給 auth_service.logout（只驗簽、不驗效期），
+    不需要先解出使用者；refresh token 照樣要撤銷。
+    """
+    logout = AsyncMock()
+    monkeypatch.setattr(login_route.auth_service, "logout", logout)
+    response = Response()
+
+    result = await login_route.logout(
+        token="expired-access-token",
+        response=response,
+        body=SimpleNamespace(refresh_token="expired-refresh-token"),
+    )
+
+    assert result.message == "Logged out"
+    logout.assert_awaited_once_with(
+        "expired-access-token", "expired-refresh-token"
+    )
+
+
 # ─── users ───────────────────────────────────────────────────────────────────
 
 
 def test_user_registration_routes_delegate(monkeypatch: pytest.MonkeyPatch) -> None:
     policy_service = MagicMock()
     user_service = MagicMock()
+    audit_service = MagicMock()
     monkeypatch.setattr(users_route, "registration_policy_service", policy_service)
     monkeypatch.setattr(users_route, "user_service", user_service)
+    monkeypatch.setattr(users_route, "audit_service", audit_service)
     session = MagicMock()
     user_id = uuid.uuid4()
 
@@ -508,6 +600,7 @@ def test_user_registration_routes_delegate(monkeypatch: pytest.MonkeyPatch) -> N
                 google_signup_enabled=True,
                 student_email_domain="school.edu.tw",
             ),
+            current_user=_USER,
         )
         is policy_service.update_policy.return_value
     )
@@ -518,6 +611,9 @@ def test_user_registration_routes_delegate(monkeypatch: pytest.MonkeyPatch) -> N
         google_signup_enabled=True,
         student_email_domain="school.edu.tw",
     )
+    # current_user 傳進稽核：寫入者以 user_id 記錄，不只是簽名參數。
+    audit_service.log_action.assert_called_once()
+    assert audit_service.log_action.call_args.kwargs["user_id"] is _USER.id
     assert (
         users_route.read_pending_registrations(session=session)
         is user_service.list_pending_registrations.return_value

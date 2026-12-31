@@ -6,12 +6,15 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.i18n import t
 from app.models import (
     TaskRecord,
     TaskRecordStatus,
     VMTemplateStatus,
     VMTemplateVisibility,
 )
+from app.schemas.resource import SPEC_MEMORY_MAX_MB, SPEC_MEMORY_MIN_MB
+from app.schemas.resource_settings import reject_control_characters
 from app.utils.hostname import validate_unicode_hostname
 
 # ===== Request Schemas =====
@@ -25,7 +28,12 @@ class VMTemplateCreate(BaseModel):
     description: str | None = Field(default=None, max_length=1000)
     visibility: VMTemplateVisibility = VMTemplateVisibility.private
     default_cores: int | None = Field(default=None, ge=1, le=64)
-    default_memory: int | None = Field(default=None, ge=128, description="MB")
+    default_memory: int | None = Field(
+        default=None,
+        ge=SPEC_MEMORY_MIN_MB,
+        le=SPEC_MEMORY_MAX_MB,
+        description="MB",
+    )
     # default_disk 不開放設定：轉換完成時自動偵測母機磁碟大小
     # password_settable 也不開放設定：轉換時偵測母機有沒有 cloud-init
     requires_gpu: bool = Field(
@@ -47,7 +55,9 @@ class VMTemplateUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=1000)
     visibility: VMTemplateVisibility | None = None
     default_cores: int | None = Field(default=None, ge=1, le=64)
-    default_memory: int | None = Field(default=None, ge=128)
+    default_memory: int | None = Field(
+        default=None, ge=SPEC_MEMORY_MIN_MB, le=SPEC_MEMORY_MAX_MB
+    )
     # default_disk、password_settable 不開放更新：跟母機一致
     requires_gpu: bool | None = None
 
@@ -60,7 +70,7 @@ class VMTemplateUpdate(BaseModel):
         if isinstance(data, dict):
             for field in _UPDATE_NON_NULLABLE_FIELDS:
                 if field in data and data[field] is None:
-                    raise ValueError(f"{field} cannot be null")
+                    raise ValueError(t("template.fieldCannotBeNull", field=field))
         return data
 
 
@@ -83,6 +93,10 @@ class VMTemplatePublic(BaseModel):
     default_cores: int | None = None
     default_memory: int | None = None
     default_disk: int | None = None
+    # 是否已在資料庫自訂 default_cores／default_memory：未自訂時上面兩欄可能
+    # 已用 PVE 母機規格回填，前端靠這一項分辨回填值與自訂值，免得把回填值
+    # 當自訂值存回去。由 _to_public 在回填之前依資料庫原值設定。
+    has_custom_spec: bool = False
     # False：範本沒有 cloud-init，平台設不了密碼，克隆機沿用範本內的帳密
     password_settable: bool = True
     # Windows 範本的自訂密碼要符合 Windows 的複雜度，克隆視窗靠這一項在送出前就提示。
@@ -197,6 +211,11 @@ class TemplateCloneRequest(BaseModel):
     )
     start: bool = True
 
+    @field_validator("login_password")
+    @classmethod
+    def _check_login_password(cls, value: str | None) -> str | None:
+        return reject_control_characters(value)
+
     @field_validator("hostname")
     @classmethod
     def _check_hostname(cls, value: str | None) -> str | None:
@@ -205,8 +224,12 @@ class TemplateCloneRequest(BaseModel):
         # 回 422，不要等到 to_punycode_hostname 丟 ValueError 變成 500。
         if value is None:
             return None
-        for label in value.split("."):
-            validate_unicode_hostname(label)
+        try:
+            for label in value.split("."):
+                validate_unicode_hostname(label)
+        except ValueError as exc:
+            # 底層的英文訊息會原樣成為 422 訊息；比照 service 層改用三語訊息
+            raise ValueError(t("clone.invalidHostname")) from exc
         return value
 
 
@@ -214,6 +237,8 @@ class TemplateCloneResponse(BaseModel):
     """每台克隆一個背景任務"""
 
     tasks: list[TaskRecordPublic]
+    # 入列失敗的筆數（部分成功時回傳已入列的任務，前端據此提示不要重送整批）
+    failed_count: int = Field(default=0, ge=0)
 
 
 class TemplateAttachmentPublic(BaseModel):

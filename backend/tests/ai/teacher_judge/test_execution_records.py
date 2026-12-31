@@ -261,6 +261,68 @@ def test_completed_target_is_durable_while_another_runs_and_survives_reaping(
         assert stored.result_summary_json["failed"] == 1
 
 
+def _strict_json_dumps(value: Any) -> str:
+    """像 PostgreSQL 的 json 欄位一樣拒絕 Infinity／NaN（SQLite 會照單全收）。"""
+    return json.dumps(value, allow_nan=False)
+
+
+@pytest.mark.parametrize("extra", ['1e999', '{"deep": [{"x": -1e999}]}'])
+async def test_one_students_unstorable_number_does_not_lose_the_class_results(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, extra: str,
+) -> None:
+    """學生可竄改自己機器的輸出；壞資料只能讓那一台失敗，不能讓整個 run 存檔失敗。"""
+    db_engine = create_engine(
+        f"sqlite:///{tmp_path / 'strict.sqlite'}", json_serializer=_strict_json_dumps
+    )
+    SQLModel.metadata.create_all(db_engine)
+    with Session(db_engine) as db:
+        run = TeacherJudgeScriptRun(
+            artifact_id=_artifact(db).id,
+            target_snapshot_json={
+                "targets": [{"vmid": 101}, {"vmid": 102}, {"vmid": 103}]
+            },
+        )
+        db.add(run)
+        db.commit()
+        run_id = run.id
+    monkeypatch.setattr(executor, "engine", db_engine)
+    monkeypatch.setattr(executor, "PROGRESS_UPDATE_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(executor, "_live_running_by_vmid", lambda: {})
+    monkeypatch.setattr(
+        executor, "_resolve_runtime_target", lambda **kwargs: dict(kwargs["target"])
+    )
+
+    def remote(
+        *, target: dict[str, Any], script_content: str
+    ) -> executor.RemoteScriptResult:
+        tampered = f', "extra": {extra}' if target["vmid"] == 102 else ""
+        return executor.RemoteScriptResult(
+            0,
+            '{"schema_version": "teacher_judge_result.v1", '
+            '"metadata": {"timestamp": "now", "platform": "linux"}, '
+            '"checks": [{"id": "check", "title": "Check", "status": "pass"}], '
+            f'"errors": []{tampered}}}',
+            "",
+        )
+
+    monkeypatch.setattr(executor, "_execute_target_script", remote)
+    await executor.execute_script_run(run_id)
+
+    with Session(db_engine) as db:
+        stored = db.get(TeacherJudgeScriptRun, run_id)
+        results = {
+            target["vmid"]: target for target in stored.results_document["targets"]
+        }
+        assert stored.status == TeacherJudgeScriptRunStatus.completed
+        assert [results[vmid]["status"] for vmid in (101, 102, 103)] == [
+            "completed", "failed", "completed",
+        ]
+        assert results[102]["reason_code"] == "invalid_json"
+        assert results[102]["parsed_result"] is None
+        # 原文仍以文字保留，老師看得到學生機器實際吐出的內容
+        assert "1e999" in results[102]["raw_result_json"]
+
+
 async def test_batch_cancellation_closes_later_pending_runs_without_overwriting_completed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

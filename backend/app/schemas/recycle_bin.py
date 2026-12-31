@@ -4,6 +4,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
+from app.schemas.common import Message
+
 
 class RecycleBinItem(BaseModel):
     kind: str = Field(
@@ -36,4 +38,14 @@ class RecycleBinPublic(BaseModel):
     )
 
 
-__all__ = ["RecycleBinItem", "RecycleBinPublic"]
+class RecycleBinRestored(Message):
+    notice: str | None = Field(
+        default=None,
+        description=(
+            "已還原，但使用者還有事要處理時的提示（例如機器已到期或快到期、"
+            "要申請延期才不會被永久刪除）；沒有就是 null"
+        ),
+    )
+
+
+__all__ = ["RecycleBinItem", "RecycleBinPublic", "RecycleBinRestored"]

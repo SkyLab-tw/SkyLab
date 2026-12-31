@@ -176,6 +176,44 @@ def test_active_class_routes_to_late_join(db: Session, spy) -> None:
     assert _roster(db, active) == []
 
 
+def test_active_add_students_takes_no_row_lock_before_late_join_service(
+    db: Session, spy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """可以上課的班級補加：走到補加服務之前不能先取班級列鎖。
+
+    補加服務要先取容量分配鎖、再鎖班級列；路由先鎖列再進服務
+    會和先取容量鎖再鎖列的重試互相等待。鎖只留在服務層依正確
+    順序取，路由不檢查。
+    """
+    active = _class(db)
+    _user(db, "amy@example.com")
+
+    refresh_calls: list[dict] = []
+    seen_before_service: list[list[dict]] = []
+    original_refresh = Session.refresh
+
+    def recording_refresh(self, instance, *args, **kwargs):
+        refresh_calls.append(kwargs)
+        return original_refresh(self, instance, *args, **kwargs)
+
+    def fake_add_students(session, *, item, users, actor):
+        seen_before_service.append(list(refresh_calls))
+        return len(users)
+
+    monkeypatch.setattr(Session, "refresh", recording_refresh)
+    monkeypatch.setattr(
+        class_late_join_service, "add_students", fake_add_students
+    )
+
+    result = _add(db, active, ["amy@example.com"])
+
+    assert result["added"] == 1
+    assert len(seen_before_service) == 1
+    assert not any(
+        "with_for_update" in call for call in seen_before_service[0]
+    )
+
+
 def test_added_count_comes_from_the_service(db: Session, spy, monkeypatch) -> None:
     """服務在鎖內再濾掉剛好被別人加進名單的人：回應照它算的人數。"""
     active = _class(db)

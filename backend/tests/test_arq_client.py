@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -105,6 +106,119 @@ async def test_arq_connection_log_redacts_dsn_and_driver_message(
     assert "query-secret" not in caplog.text
 
 
+def test_get_redis_settings_decodes_percent_encoded_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REDIS_URL 的帳號密碼含 %40 等編碼時，arq 要用解碼後的值認證。"""
+    monkeypatch.setattr(
+        core_settings,
+        "REDIS_URL",
+        "redis://user%40example.com:p%40ss%2Fword@redis-host:6379/2",
+    )
+
+    settings = arq_client.get_redis_settings()
+
+    assert settings.username == "user@example.com"
+    assert settings.password == "p@ss/word"
+    assert settings.host == "redis-host"
+    assert settings.port == 6379
+    assert settings.database == 2
+
+
+def test_get_redis_settings_carries_tls_query_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """rediss 的 TLS 查詢參數不可被 from_dsn 丟掉。"""
+    monkeypatch.setattr(
+        core_settings,
+        "REDIS_URL",
+        "rediss://:secret@redis-host:6380/0?ssl_ca_certs=/etc/ssl/ca.pem"
+        "&ssl_check_hostname=false",
+    )
+
+    settings = arq_client.get_redis_settings()
+
+    assert settings.ssl is True
+    assert settings.ssl_ca_certs == "/etc/ssl/ca.pem"
+    assert settings.ssl_check_hostname is False
+
+
+async def test_enqueue_task_runs_create_task_record_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """async 入列的 TaskRecord 寫入不可在 event loop 執行緒上執行。"""
+    loop_thread = threading.get_ident()
+    create_threads: list[int] = []
+    record = SimpleNamespace(id=uuid.uuid4())
+
+    def fake_create(**_kw: object) -> SimpleNamespace:
+        create_threads.append(threading.get_ident())
+        return record
+
+    monkeypatch.setattr(core_settings, "REDIS_ENABLED", False)
+    monkeypatch.setattr(dispatch.task_record_repo, "create_task_record", fake_create)
+
+    async def fake_run(
+        name: str, record_id: str, payload: dict[str, object], **_kwargs: object
+    ) -> None:
+        return None
+
+    monkeypatch.setattr(registry, "run_registered_task_locally", fake_run)
+    monkeypatch.setattr(worker, "submit", lambda coro, **kw: coro.close() or "x")
+
+    await dispatch.enqueue_task(
+        session=object(),  # type: ignore[arg-type]
+        task_type="template.convert",
+        user_id=uuid.uuid4(),
+        payload={},
+    )
+
+    assert len(create_threads) == 1
+    assert create_threads[0] != loop_thread
+
+
+async def test_enqueue_task_marks_failed_off_event_loop_on_dispatch_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """入列失敗時標 failed 的 DB 寫入也要移到 threadpool。"""
+    loop_thread = threading.get_ident()
+    marked_threads: list[int] = []
+    record = SimpleNamespace(id=uuid.uuid4(), task_type="t.x")
+    monkeypatch.setattr(
+        dispatch.task_record_repo, "create_task_record", lambda **_: record
+    )
+
+    def fake_mark(**kw: object) -> None:
+        marked_threads.append(threading.get_ident())
+
+    monkeypatch.setattr(dispatch.task_record_repo, "mark_task_finished", fake_mark)
+    monkeypatch.setattr(
+        dispatch, "_dispatch", AsyncMock(side_effect=ConnectionError("redis gone"))
+    )
+
+    with pytest.raises(ConnectionError):
+        await dispatch.enqueue_task(
+            session=object(),  # type: ignore[arg-type]
+            task_type="t.x",
+            user_id=uuid.uuid4(),
+            payload={},
+        )
+
+    assert len(marked_threads) == 1
+    assert marked_threads[0] != loop_thread
+
+
+async def test_job_exists_considers_local_retry_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """等待 Retry 重排的任務已釋放名額，去重仍要把它算作進行中。"""
+    monkeypatch.setattr(core_settings, "REDIS_ENABLED", False)
+    monkeypatch.setattr(worker, "is_active", lambda _tid: False)
+    monkeypatch.setattr(registry, "is_local_retry_pending", lambda _tid: True)
+
+    assert await dispatch._job_exists("job-1") is True
+
+
 async def test_enqueue_uses_local_runner_when_redis_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -123,6 +237,7 @@ async def test_enqueue_uses_local_runner_when_redis_disabled(
         name: str,
         record_id: str,
         payload: dict[str, object],
+        **_kwargs: object,
     ) -> None:
         executed.append((name, record_id, payload))
 
@@ -162,7 +277,9 @@ def test_enqueue_task_sync_runs_without_bound_loop(
     )
     monkeypatch.setattr(worker, "get_runner", lambda: None)
 
-    async def fake_run(name: str, record_id: str, payload: dict[str, object]) -> None:
+    async def fake_run(
+        name: str, record_id: str, payload: dict[str, object], **_kwargs: object
+    ) -> None:
         executed.append((name, record_id, payload))
 
     def fake_submit(coro: object, **kwargs: object) -> str:
@@ -350,8 +467,14 @@ def test_enqueue_task_sync_marks_failed_and_cancels_on_timeout(
     )
     monkeypatch.setattr(dispatch, "ENQUEUE_SYNC_TIMEOUT_SECONDS", 0.05)
 
+    cancelled: list[bool] = []
+
     async def never_returns(**_kwargs: object) -> None:
-        await asyncio.sleep(10)
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
 
     monkeypatch.setattr(dispatch, "_dispatch", never_returns)
 
@@ -368,11 +491,108 @@ def test_enqueue_task_sync_marks_failed_and_cancels_on_timeout(
                 user_id=uuid.uuid4(),
                 payload={},
             )
-        # 讓被取消的 coroutine 收尾
-        await asyncio.sleep(0)
+        # 讓被取消的 coroutine 收尾；要在 asyncio.run 結束前斷言，否則
+        # asyncio.run 會自行取消剩餘 task，拿掉 future.cancel() 也測不出來
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert cancelled == [True]
 
     asyncio.run(main())
 
     assert len(marked) == 1
     assert marked[0]["task_id"] == record.id
     assert "入列失敗" in str(marked[0]["error"])
+
+
+def _set_language(language: str) -> None:
+    from app.core.request_context import RequestContext, set_request_context
+
+    set_request_context(RequestContext(language=language))
+
+
+async def test_enqueue_task_passes_current_language_to_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """入列當下的語言要隨任務傳給 worker，且不寫進 payload。"""
+    from app.core.request_context import get_request_context, set_request_context
+
+    record = SimpleNamespace(id=uuid.uuid4())
+    dispatched: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        dispatch.task_record_repo, "create_task_record", lambda **_: record
+    )
+
+    async def fake_dispatch(**kwargs: object) -> None:
+        dispatched.append(kwargs)
+
+    monkeypatch.setattr(dispatch, "_dispatch", fake_dispatch)
+    previous = get_request_context()
+    _set_language("en")
+    try:
+        await dispatch.enqueue_task(
+            session=object(),  # type: ignore[arg-type]
+            task_type="resource.reset",
+            user_id=uuid.uuid4(),
+            payload={"vmid": 101},
+        )
+    finally:
+        set_request_context(previous)
+
+    assert dispatched[0]["language"] == "en"
+    assert dispatched[0]["payload"] == {"vmid": 101}
+
+
+def test_enqueue_task_sync_passes_current_language_to_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sync 入列也要在呼叫端執行緒讀語言，丟回主 loop 後再讀只剩預設。"""
+    from app.core.request_context import (
+        get_request_context,
+        set_request_context,
+    )
+
+    record = SimpleNamespace(id=uuid.uuid4())
+    dispatched: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        dispatch.task_record_repo, "create_task_record", lambda **_: record
+    )
+    monkeypatch.setattr(worker, "get_runner", lambda: None)
+
+    async def fake_dispatch(**kwargs: object) -> None:
+        dispatched.append(kwargs)
+
+    monkeypatch.setattr(dispatch, "_dispatch", fake_dispatch)
+    previous = get_request_context()
+    _set_language("ja")
+    try:
+        dispatch.enqueue_task_sync(
+            session=object(),  # type: ignore[arg-type]
+            task_type="resource.reset",
+            user_id=uuid.uuid4(),
+            payload={"vmid": 101},
+        )
+    finally:
+        set_request_context(previous)
+
+    assert dispatched[0]["language"] == "ja"
+    assert dispatched[0]["payload"] == {"vmid": 101}
+
+
+async def test_redis_dispatch_passes_language_as_arq_kwarg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """arq 路徑以 keyword argument 傳語言，不污染 payload。"""
+    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
+    pool = SimpleNamespace(enqueue_job=AsyncMock(return_value=object()))
+    monkeypatch.setattr(dispatch, "get_arq_pool", AsyncMock(return_value=pool))
+
+    await dispatch._dispatch(
+        record_id=uuid.uuid4(),
+        task_type="resource.reset",
+        payload={"vmid": 101},
+        language="en",
+    )
+
+    call = pool.enqueue_job.await_args
+    assert call.args[2] == {"vmid": 101}
+    assert call.kwargs["language"] == "en"

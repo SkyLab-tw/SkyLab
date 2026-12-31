@@ -129,7 +129,7 @@ async def check_shared_pool(ctx: HealthContext) -> Outcome:
         credential, before = await ctx.clean_credential(_limited_account)
     except NoEligibleKey:
         return skipped("沒有點數有限的一般帳號金鑰")
-    limited = before.limited_models()
+    limited = ctx.available_limited_models(before)
     wanted = (ctx.default_model() or "").lower()
     first = next((m for m in limited if m.model.lower() == wanted), None) or (
         limited[0] if limited else None

@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from app.exceptions import PermissionDeniedError
-from app.models import UserRole
+from app.models import TeachingClass, UserRole, VMRequest
 from app.repositories import resource as resource_repo
 from app.services.resource import access
 
@@ -204,3 +204,153 @@ class _SessionWithClass:
 
     def get(self, _model: Any, key: uuid.UUID) -> Any:
         return self._CLASSES.get(key)
+
+
+# ─── 防火牆專用檢查：快速練習機一律拒絕，一般管理權不受影響 ───────────────────
+
+PRACTICE_REQUEST = uuid.uuid4()
+PERSONAL_REQUEST = uuid.uuid4()
+
+
+def _resource_with_request(
+    vmid: int,
+    user_id: uuid.UUID,
+    request_id: uuid.UUID,
+    *,
+    teaching_class_id: uuid.UUID | None = None,
+) -> Any:
+    return SimpleNamespace(
+        vmid=vmid,
+        user_id=user_id,
+        teaching_class_id=teaching_class_id,
+        allocation_scope="teaching_class" if teaching_class_id else "personal",
+        request_id=request_id,
+    )
+
+
+class _ExecResult:
+    def __init__(self, value: Any) -> None:
+        self._value = value
+
+    def first(self) -> Any:
+        return self._value
+
+
+class _FirewallSession:
+    """require_firewall_management 用的假 session：班級、申請單、練習會員紀錄。"""
+
+    def __init__(
+        self,
+        *,
+        request_kinds: dict[uuid.UUID, str] | None = None,
+        practice_request_ids: set[uuid.UUID] | None = None,
+    ) -> None:
+        self._request_kinds = request_kinds or {}
+        self._practice_request_ids = practice_request_ids or set()
+
+    def get(self, model: Any, key: uuid.UUID) -> Any:
+        if model is TeachingClass:
+            return _SessionWithClass._CLASSES.get(key)
+        if model is VMRequest:
+            kind = self._request_kinds.get(key)
+            return SimpleNamespace(id=key, request_kind=kind) if kind else None
+        return None
+
+    def exec(self, _stmt: Any) -> _ExecResult:
+        # 單一資源測試：有設定練習會員紀錄就視為查得到那一筆
+        return _ExecResult(object() if self._practice_request_ids else None)
+
+
+def _patch_single_resource(
+    monkeypatch: pytest.MonkeyPatch, resource: Any
+) -> None:
+    monkeypatch.setattr(
+        resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: resource if vmid == resource.vmid else None,
+    )
+    monkeypatch.setattr(
+        resource_repo, "is_resource_trashed", lambda *, session, vmid: False
+    )
+
+
+def test_firewall_management_rejects_quick_practice_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """觸發情境：擁有者對自己的快速練習機送防火牆寫入要被擋，一般管理權不受影響。"""
+    resource = _resource_with_request(600, STUDENT_A, PRACTICE_REQUEST)
+    _patch_single_resource(monkeypatch, resource)
+    session = _FirewallSession(request_kinds={PRACTICE_REQUEST: "quick_template"})
+    student = _user(STUDENT_A)
+
+    # 一般管理權（憑證、快照等）仍通過，擋的只是防火牆
+    access.require_resource_management(session=session, user=student, vmid=600)
+    with pytest.raises(PermissionDeniedError):
+        access.require_firewall_management(session=session, user=student, vmid=600)
+
+
+def test_firewall_management_rejects_quick_practice_admin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """拓撲把快速練習機標成連管理員都不能改，寫入檢查也要一致。"""
+    resource = _resource_with_request(600, STUDENT_A, PRACTICE_REQUEST)
+    _patch_single_resource(monkeypatch, resource)
+    session = _FirewallSession(request_kinds={PRACTICE_REQUEST: "quick_template"})
+    admin = _user(uuid.uuid4(), UserRole.admin)
+
+    with pytest.raises(PermissionDeniedError):
+        access.require_firewall_management(session=session, user=admin, vmid=600)
+
+
+def test_firewall_management_rejects_quick_practice_by_session_membership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """申請單種類不是 quick_template、但出現在練習會員紀錄時一樣算快速練習機。"""
+    resource = _resource_with_request(600, STUDENT_A, PRACTICE_REQUEST)
+    _patch_single_resource(monkeypatch, resource)
+    session = _FirewallSession(
+        request_kinds={PRACTICE_REQUEST: "immediate"},
+        practice_request_ids={PRACTICE_REQUEST},
+    )
+
+    with pytest.raises(PermissionDeniedError):
+        access.require_firewall_management(
+            session=session, user=_user(STUDENT_A), vmid=600
+        )
+
+
+def test_firewall_management_allows_personal_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resource = _resource_with_request(601, STUDENT_A, PERSONAL_REQUEST)
+    _patch_single_resource(monkeypatch, resource)
+    session = _FirewallSession(request_kinds={PERSONAL_REQUEST: "personal"})
+
+    access.require_firewall_management(session=session, user=_user(STUDENT_A), vmid=601)
+
+
+def test_firewall_management_still_rejects_personal_non_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resource = _resource_with_request(601, STUDENT_A, PERSONAL_REQUEST)
+    _patch_single_resource(monkeypatch, resource)
+    session = _FirewallSession(request_kinds={PERSONAL_REQUEST: "personal"})
+
+    with pytest.raises(PermissionDeniedError):
+        access.require_firewall_management(
+            session=session, user=_user(OUTSIDER), vmid=601
+        )
+
+
+def test_firewall_management_teaching_class_takes_precedence_over_practice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """有班級歸屬的機器不算快速練習機（與 classify 的優先順序一致）。"""
+    resource = _resource_with_request(
+        602, STUDENT_A, PRACTICE_REQUEST, teaching_class_id=CLASS_1
+    )
+    _patch_single_resource(monkeypatch, resource)
+    session = _FirewallSession(request_kinds={PRACTICE_REQUEST: "quick_template"})
+    teacher = _user(TEACHER, UserRole.teacher)
+
+    access.require_firewall_management(session=session, user=teacher, vmid=602)

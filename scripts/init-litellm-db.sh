@@ -76,6 +76,59 @@ fi
 
 compose=(docker compose --env-file "$env_file")
 
+# Refuse before any write if the requested role/database is the Campus
+# PostgreSQL administrator or Campus database. The container's own
+# POSTGRES_USER/POSTGRES_DB are authoritative: reusing either one would
+# let the ALTER ROLE below reset the Campus administrator's password.
+campus_identity="$("${compose[@]}" exec -T db sh -ec '
+  printf "%s\n%s\n" "$POSTGRES_USER" "$POSTGRES_DB"
+')"
+campus_user="${campus_identity%%$'\n'*}"
+campus_db="${campus_identity#*$'\n'}"
+if [[ -z "$campus_user" || -z "$campus_db" || "$campus_identity" != *$'\n'* ]]; then
+  printf 'Could not read POSTGRES_USER/POSTGRES_DB from the db container.\n' >&2
+  exit 1
+fi
+if [[ "$role" == "$campus_user" ]]; then
+  printf 'Refusing to use role %s: it is the Campus PostgreSQL administrator.\n' \
+    "$role" >&2
+  exit 1
+fi
+if [[ "$database" == "$campus_db" ]]; then
+  printf 'Refusing to use database %s: it is the Campus database.\n' \
+    "$database" >&2
+  exit 1
+fi
+
+# Likewise refuse an existing privileged role before its password is
+# realigned: a superuser, or a role that already owns a database other
+# than the requested LiteLLM one, is not an isolated LiteLLM role.
+# Output is exists|is_superuser|owns_other_database.
+role_state="$("${compose[@]}" exec -T \
+  -e LITELLM_TARGET_DB="$database" \
+  -e LITELLM_TARGET_ROLE="$role" \
+  db sh -ec '
+    printf "%s\n" "SELECT (EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'\''role_name'\''))::text || '\''|'\''
+      || COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = :'\''role_name'\'')::text, '\''false'\'')
+      || '\''|'\''
+      || (EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+                 WHERE r.rolname = :'\''role_name'\'' AND d.datname <> :'\''db_name'\''))::text;" |
+      psql -X --set=ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres \
+        -At -v role_name="$LITELLM_TARGET_ROLE" -v db_name="$LITELLM_TARGET_DB"
+  ')"
+IFS='|' read -r role_exists role_is_superuser role_owns_other_database <<<"$role_state"
+for role_state_value in "$role_exists" "$role_is_superuser" "$role_owns_other_database"; do
+  if [[ "$role_state_value" != "true" && "$role_state_value" != "false" ]]; then
+    printf 'Unexpected role state returned by the database: %s\n' "$role_state" >&2
+    exit 1
+  fi
+done
+if [[ "$role_exists" == "true" && ( "$role_is_superuser" == "true" || "$role_owns_other_database" == "true" ) ]]; then
+  printf 'Refusing to reuse existing role %s: it is a superuser or owns another database.\n' \
+    "$role" >&2
+  exit 1
+fi
+
 # psql interpolates :'var' only in statements read from stdin/files, never in -c.
 db_owner="$("${compose[@]}" exec -T -e LITELLM_TARGET_DB="$database" db sh -ec '
   printf "%s\n" "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = :'\''db_name'\'';" |

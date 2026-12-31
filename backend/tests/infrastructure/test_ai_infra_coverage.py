@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import httpx
 import pytest
 
 from app.infrastructure.ai import litellm_runtime
@@ -153,4 +154,86 @@ def test_validate_response_rejects(response: Any, profile: Any, match: str) -> N
 
 def test_short_error_timeout() -> None:
     assert litellm_runtime._short_error(TimeoutError("x")) == "timeout"
+    # httpx 的逾時不是內建 TimeoutError 的子類別，正式流程只會遇到這些
+    for exc in (
+        httpx.ReadTimeout("timed out"),
+        httpx.ConnectTimeout("timed out"),
+        httpx.PoolTimeout("timed out"),
+    ):
+        assert litellm_runtime._short_error(exc) == "timeout"
     assert litellm_runtime._short_error(ValueError("boom")) == "ValueError: boom"
+
+
+# ---------------------------------------------------------------- usage 保留
+
+
+_USAGE = {"prompt_tokens": 6000, "completion_tokens": 4096, "total_tokens": 10096}
+
+
+def _response_with_usage(message: Any, **choice: Any) -> dict[str, Any]:
+    return {**_response(message, **choice), "usage": dict(_USAGE)}
+
+
+@pytest.mark.parametrize(
+    ("response", "profile", "match"),
+    [
+        (
+            _response_with_usage({"content": "x"}, finish_reason="length"),
+            _TEXT,
+            "truncated",
+        ),
+        (_response_with_usage({"content": "not json"}), _OBJECT, "invalid JSON"),
+        (
+            _response_with_usage({"content": "[1, 2]"}),
+            _OBJECT,
+            "JSON object response",
+        ),
+        (
+            _response_with_usage(
+                {"tool_calls": [{"function": {"name": "f", "arguments": "{bad"}}]}
+            ),
+            _AGENT,
+            "invalid tool arguments",
+        ),
+        (
+            _response_with_usage(
+                {"tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]}
+            ),
+            _TEXT,
+            "forbidden tool calls",
+        ),
+        (_response_with_usage({"content": "  "}), _TEXT, "non-empty assistant content"),
+    ],
+)
+def test_validate_response_failures_keep_the_response_usage(
+    response: Any, profile: Any, match: str
+) -> None:
+    with pytest.raises(VLLMProfileError, match=match) as excinfo:
+        _validate_response(response, profile)
+    assert excinfo.value.usage == _USAGE
+
+
+def test_validate_response_empty_content_keeps_usage_and_copies_it() -> None:
+    from app.infrastructure.ai.vllm_client import VLLMEmptyContentError
+
+    response = _response_with_usage({"content": None})
+    with pytest.raises(VLLMEmptyContentError) as excinfo:
+        _validate_response(response, _TEXT)
+    assert excinfo.value.usage == _USAGE
+    response["usage"]["prompt_tokens"] = 0
+    assert excinfo.value.usage["prompt_tokens"] == 6000
+
+
+def test_profile_error_without_a_response_has_empty_usage() -> None:
+    assert VLLMProfileError("boom").usage == {}
+    assert VLLMProfileError("boom", usage="not-a-dict").usage == {}
+
+
+def test_validate_response_length_raises_distinguishable_truncated_error() -> None:
+    from app.infrastructure.ai.vllm_client import VLLMTruncatedError
+
+    response = _response_with_usage({"content": "partial"}, finish_reason="length")
+    with pytest.raises(VLLMTruncatedError) as excinfo:
+        _validate_response(response, _TEXT)
+    assert isinstance(excinfo.value, VLLMProfileError)
+    assert excinfo.value.usage == _USAGE

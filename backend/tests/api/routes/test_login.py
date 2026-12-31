@@ -1,17 +1,42 @@
+import re
+import time
+import uuid
+from collections.abc import Callable
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 from pwdlib.hashers.bcrypt import BcryptHasher
-from sqlmodel import Session
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine
 
 from app.core.config import settings
 from app.core.security import get_password_hash, verify_password
+from app.exceptions import BadRequestError
 from app.models import User
 from app.repositories.user import create_user, get_user_by_email
 from app.schemas import UserCreate
-from app.utils import generate_password_reset_token
+from app.services.user import auth_service
+from app.utils import decode_password_reset_token, generate_password_reset_token
 from tests.utils.user import user_authentication_headers
 from tests.utils.utils import random_email, random_lower_string, random_password
+
+
+def _wait_for(predicate: Callable[[], bool], timeout: float = 5.0) -> bool:
+    """背景執行緒寄信是異步的：輪詢等到條件成立或逾時。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+def _token_from_reset_email(html_content: str) -> str:
+    match = re.search(r"#token=([^\s\"'<>]+)", html_content)
+    assert match is not None, "重設信沒有重設連結"
+    return match.group(1)
 
 
 def test_get_access_token(client: TestClient, db: Session) -> None:
@@ -38,12 +63,12 @@ def test_get_access_token_incorrect_password(client: TestClient, db: Session) ->
 def test_recovery_password(
     client: TestClient, normal_user_token_headers: dict[str, str]
 ) -> None:
+    email = settings.EMAIL_TEST_USER
     with (
-        patch("app.services.user.auth_service.send_email", return_value=None),
+        patch("app.services.user.auth_service.send_email") as send_email,
         patch("app.core.config.settings.SMTP_HOST", "smtp.example.com"),
         patch("app.core.config.settings.SMTP_USER", "admin@example.com"),
     ):
-        email = "test@example.com"
         r = client.post(
             f"{settings.API_V1_STR}/password-recovery/{email}",
             headers=normal_user_token_headers,
@@ -52,21 +77,72 @@ def test_recovery_password(
         assert r.json() == {
             "message": "If that email is registered, we sent a password recovery link"
         }
+        # 寄信在背景執行緒，必須等它完成並留在 patch 內檢查，否則
+        # 寄信壞掉或根本沒寄，這支測試仍會通過
+        assert _wait_for(lambda: send_email.call_count == 1), (
+            "啟用中的帳號請求重設密碼應該寄出一封信"
+        )
+        send_email.assert_called_once()
+        kwargs = send_email.call_args.kwargs
+        assert kwargs["email_to"] == email
+        decoded = decode_password_reset_token(
+            _token_from_reset_email(kwargs["html_content"])
+        )
+        assert decoded is not None
+        assert decoded[0] == email
 
 
 def test_recovery_password_user_not_exits(
     client: TestClient, normal_user_token_headers: dict[str, str]
 ) -> None:
-    email = "jVgQr@example.com"
-    r = client.post(
-        f"{settings.API_V1_STR}/password-recovery/{email}",
-        headers=normal_user_token_headers,
-    )
+    email = random_email()
+    with patch("app.services.user.auth_service.send_email") as send_email:
+        r = client.post(
+            f"{settings.API_V1_STR}/password-recovery/{email}",
+            headers=normal_user_token_headers,
+        )
     # Should return 200 with generic message to prevent email enumeration attacks
     assert r.status_code == 200
     assert r.json() == {
         "message": "If that email is registered, we sent a password recovery link"
     }
+    send_email.assert_not_called()
+
+
+def test_recover_password_sends_decodable_reset_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """service 層用真的 token 與信件內容驗證成功寄出的收件人與連結。"""
+    user = SimpleNamespace(
+        id=uuid.uuid4(),
+        email="active.student@example.com",
+        auth_source="local",
+        token_version=2,
+        deleted_at=None,
+        is_active=True,
+    )
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        auth_service.user_repo,
+        "get_user_by_email",
+        lambda *, session, email: user if email == user.email else None,
+    )
+    monkeypatch.setattr(auth_service.audit_service, "log_action", lambda **kw: None)
+    monkeypatch.setattr(
+        auth_service, "send_email", lambda **kwargs: sent.append(kwargs)
+    )
+
+    auth_service.recover_password(session=object(), email=user.email)  # type: ignore[arg-type]
+    assert _wait_for(lambda: bool(sent)), "啟用中的帳號應該寄出重設信"
+    assert len(sent) == 1
+    assert sent[0]["email_to"] == user.email
+    assert decode_password_reset_token(
+        _token_from_reset_email(sent[0]["html_content"])
+    ) == (user.email, 2)
+
+    # 不存在的信箱不啟動寄信執行緒，呼叫回來時就確定沒寄
+    auth_service.recover_password(session=object(), email="missing@example.com")  # type: ignore[arg-type]
+    assert len(sent) == 1
 
 
 def test_reset_password(client: TestClient, db: Session) -> None:
@@ -191,10 +267,62 @@ def _mock_google_tokeninfo(monkeypatch, data: dict[str, str]) -> None:
     )
 
 
+@pytest.fixture()
+def memory_session(monkeypatch: pytest.MonkeyPatch):
+    # 記憶體 SQLite：不需應用程式資料庫也能走完整的 Google 首次登入流程。
+    # StaticPool 讓 threadpool 裡的 DB 工作共用同一條連線。
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "google-client")
+    monkeypatch.setattr(settings, "SMTP_HOST", "smtp.example.test")
+    monkeypatch.setattr(settings, "EMAILS_FROM_EMAIL", "noreply@example.test")
+    monkeypatch.setattr(settings, "ENVIRONMENT", "local")
+    with Session(engine) as session:
+        yield session
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signup_enabled", [False, True])
+async def test_google_first_login_is_decided_by_enable_signup_when_mail_ready(
+    memory_session: Session, monkeypatch: pytest.MonkeyPatch, signup_enabled: bool
+) -> None:
+    # SMTP 與寄信設定都備齊後，是否自動建帳只能由 ENABLE_SIGNUP 決定；
+    # 若政策計算不再看這個開關，關閉時也會建帳，這支測試就失敗
+    monkeypatch.setattr(settings, "ENABLE_SIGNUP", signup_enabled)
+    email = f"{random_lower_string()}@example.com"
+    _mock_google_tokeninfo(
+        monkeypatch,
+        {
+            "aud": "google-client",
+            "email": email,
+            "email_verified": "true",
+        },
+    )
+    if signup_enabled:
+        token = await auth_service.google_login(
+            session=memory_session, id_token="valid-google-token"
+        )
+        assert token.access_token
+        assert get_user_by_email(session=memory_session, email=email) is not None
+    else:
+        with pytest.raises(BadRequestError):
+            await auth_service.google_login(
+                session=memory_session, id_token="valid-google-token"
+            )
+        assert get_user_by_email(session=memory_session, email=email) is None
+
+
 def test_google_login_is_case_insensitive_for_existing_user(
     client: TestClient, db: Session, monkeypatch
 ) -> None:
-    email = "MixedCaseGoogle@example.com"
+    # 帶大寫但每次隨機：固定信箱重跑第二次會撞唯一約束，並把共用的
+    # db session 拖進 PendingRollbackError
+    email = f"Mixed{random_lower_string()}@example.com"
     user_create = UserCreate(
         email=email,
         full_name="Google User",
@@ -232,6 +360,13 @@ def test_google_login_unregistered_email_has_clear_error(
             "app.services.user.auth_service.settings.GOOGLE_CLIENT_ID", "google-client"
         ),
         patch("app.services.user.auth_service.settings.ENABLE_SIGNUP", False),
+        # SMTP 備齊讓 _signup_ready 成立，ENABLE_SIGNUP 才會是唯一決定
+        # 自動建帳與否的變數；沒設 SMTP 時即使開關有作用也一樣被擋
+        patch("app.services.user.auth_service.settings.SMTP_HOST", "smtp.example.test"),
+        patch(
+            "app.services.user.auth_service.settings.EMAILS_FROM_EMAIL",
+            "noreply@example.test",
+        ),
     ):
         _mock_google_tokeninfo(
             monkeypatch,
@@ -297,6 +432,12 @@ def test_google_login_does_not_auto_register_edu_when_signup_disabled(
             "app.services.user.auth_service.settings.GOOGLE_CLIENT_ID", "google-client"
         ),
         patch("app.services.user.auth_service.settings.ENABLE_SIGNUP", False),
+        # 同上：SMTP 備齊後關閉才歸 ENABLE_SIGNUP 決定
+        patch("app.services.user.auth_service.settings.SMTP_HOST", "smtp.example.test"),
+        patch(
+            "app.services.user.auth_service.settings.EMAILS_FROM_EMAIL",
+            "noreply@example.test",
+        ),
     ):
         _mock_google_tokeninfo(
             monkeypatch,

@@ -43,8 +43,9 @@ class JobStatus(str, enum.Enum):
     pending = "pending"        # 等待中（尚未開始）
     running = "running"        # 執行中
     completed = "completed"    # 成功完成
-    failed = "failed"          # 失敗
-    blocked = "blocked"        # 受阻
+    failed = "failed"          # 執行失敗
+    rejected = "rejected"      # 申請被駁回（審核決定，不是執行失敗）
+    blocked = "blocked"        # 受阻（套用中斷等需重新處理的情況）
     cancelled = "cancelled"    # 已取消
 
 
@@ -100,10 +101,6 @@ class JobDetail(BaseModel):
 
     item: JobItem
     # 各 kind 特定的詳細欄位（前端按 kind 渲染對應區塊）
-    output: str | None = Field(
-        default=None,
-        description="完整文字輸出",
-    )
     error: str | None = None
     extra: dict[str, Any] = Field(
         default_factory=dict,

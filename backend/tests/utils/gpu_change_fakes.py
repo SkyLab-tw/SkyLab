@@ -30,7 +30,13 @@ from app.models import (
 )
 from app.services.proxmox import gpu_assignment_service as gas
 from app.services.proxmox import gpu_service
-from app.services.proxmox.gpu_assignment_service import GpuSpec, MachineFootprint, VmGpu
+from app.services.proxmox.gpu_assignment_service import (
+    CreatableProfilesResult,
+    FreeSlotsResult,
+    GpuSpec,
+    MachineFootprint,
+    VmGpu,
+)
 from app.services.vm import (
     gpu_change_planner,
     gpu_move_check,
@@ -62,6 +68,13 @@ class FakePve:
         self.mappings_error: Exception | None = None
         self.mapping_lists: list[Any] = []
         self.backup_calls: list[tuple[str, str, int]] = []
+        # storage_accepts_backups 的回應：(節點, 儲存) -> bool；沒列的預設 True
+        self.backup_accepts: dict[tuple[str, str], bool] = {}
+        self.backup_accepts_error: Exception | None = None
+        self.backup_accepts_calls: list[tuple[str, str]] = []
+        # list_node_storages 的即時容量：(節點, 儲存) -> (total_gb, avail_gb)；
+        # 沒列的預設 1024 GB 全部可用
+        self.live_storage_avail: dict[tuple[str, str], tuple[float, float]] = {}
 
     def get_config(self, node: str, vmid: int, resource_type: str, **_: Any) -> dict:
         assert (node, vmid, resource_type) == (NODE, VMID, "qemu")
@@ -78,6 +91,40 @@ class FakePve:
         if isinstance(self.precheck, Exception):
             raise self.precheck
         return self.precheck
+
+    def storage_accepts_backups(self, node: str, storage: str) -> bool:
+        self.backup_accepts_calls.append((node, storage))
+        if self.backup_accepts_error is not None:
+            raise self.backup_accepts_error
+        return self.backup_accepts.get((node, storage), True)
+
+    def list_node_storages(self, node: str) -> list[dict]:
+        if node in self.unreachable:
+            raise ProxmoxError(f"{node}: 595 No route to host")
+        entries = []
+        for name in (
+            "local",
+            "local-lvm",
+            "local-zfs",
+            "fast-ssd",
+            "backup-nfs",
+            "ceph-pool",
+            "nfs",
+        ):
+            total_gb, avail_gb = self.live_storage_avail.get(
+                (node, name), (1024.0, 1024.0)
+            )
+            entries.append(
+                {
+                    "storage": name,
+                    "total": int(total_gb * 1024**3),
+                    "avail": int(avail_gb * 1024**3),
+                    "enabled": 1,
+                    "active": 1,
+                    "content": "images,backup",
+                }
+            )
+        return entries
 
     def resolve_target_storage(
         self, node: str, requested_storage: str | None, *, required_content: str
@@ -114,6 +161,11 @@ class FakeGpus:
         self.excluded: list[uuid.UUID | None] = []
         # 用量掃描裡有機器設定讀不到的節點：和真的一樣，那裡的空位一律回 0
         self.unreadable: set[str] = set()
+        # 探測失敗的 (mapping, 節點)：空位與可建規格都回保守失敗值，但要標成
+        # 未知，不可當成真的滿了
+        self.probe_unknown: set[tuple[str, str]] = set()
+        self.batch_calls: list[str] = []
+        self.detailed_calls: list[str] = []
         # ``usage_unreadable_nodes`` 每次被問時帶的節點（機器所在的節點）
         self.unreadable_asked: list[str] = []
         # mapping → 有名額的節點；沒列的 mapping 用 ``free`` 裡列到的節點
@@ -140,6 +192,30 @@ class FakeGpus:
         mdev_profile: str | None = None,
         requested: list[GpuSpec] | None = None,
     ) -> dict[str, int]:
+        return self.free_slots_by_node_detailed(
+            mapping_id,
+            session=session,
+            node=node,
+            vmid=vmid,
+            window=window,
+            exclude_request_id=exclude_request_id,
+            mdev_profile=mdev_profile,
+            requested=requested,
+        ).values
+
+    def free_slots_by_node_detailed(
+        self,
+        mapping_id: str,
+        *,
+        session: Session,
+        node: str,
+        vmid: int,
+        window: tuple[datetime, datetime],
+        exclude_request_id: uuid.UUID | None = None,
+        mdev_profile: str | None = None,
+        requested: list[GpuSpec] | None = None,
+    ) -> FreeSlotsResult:
+        self.detailed_calls.append(mapping_id)
         if requested is None:
             self.free_calls.append(mapping_id)
         else:
@@ -158,18 +234,64 @@ class FakeGpus:
             if requested is not None
             else 0
         )
-        return {
-            name: (
-                -1
-                if requested is not None and name in self.unreadable
-                else (0 if name in self.unreadable else per_node.get(name, 0) - count)
+        return FreeSlotsResult(
+            values={
+                name: (
+                    -1
+                    if requested is not None
+                    and (name in self.unreadable or (mapping_id, name) in self.probe_unknown)
+                    else (
+                        0
+                        if name in self.unreadable
+                        or (mapping_id, name) in self.probe_unknown
+                        else per_node.get(name, 0) - count
+                    )
+                )
+                for name in sorted(nodes)
+            },
+            unknown_nodes=frozenset(
+                name
+                for name in nodes
+                if (mapping_id, name) in self.probe_unknown
+            ),
+        )
+
+    def free_slots_for_requested_groups(
+        self,
+        mapping_id: str,
+        *,
+        session: Session,
+        node: str,
+        vmid: int,
+        window: tuple[datetime, datetime],
+        exclude_request_id: uuid.UUID | None = None,
+        exclude_vm_request_id: uuid.UUID | None = None,
+        groups: list[list[GpuSpec]],
+    ) -> list[FreeSlotsResult]:
+        self.batch_calls.append(mapping_id)
+        return [
+            self.free_slots_by_node_detailed(
+                mapping_id,
+                session=session,
+                node=node,
+                vmid=vmid,
+                window=window,
+                exclude_request_id=exclude_request_id,
+                requested=list(group),
             )
-            for name in sorted(nodes)
-        }
+            for group in groups
+        ]
+
+    def creatable_profiles_state(
+        self, node: str, mapping_id: str
+    ) -> CreatableProfilesResult:
+        self.profile_calls.append((mapping_id, node))
+        if (mapping_id, node) in self.probe_unknown:
+            return CreatableProfilesResult([], unknown=True)
+        return CreatableProfilesResult(self.profiles.get((mapping_id, node)))
 
     def creatable_profiles_on(self, node: str, mapping_id: str) -> list[str] | None:
-        self.profile_calls.append((mapping_id, node))
-        return self.profiles.get((mapping_id, node))
+        return self.creatable_profiles_state(node, mapping_id).profiles
 
     def list_vm_gpus(self, node: str, vmid: int) -> list[VmGpu]:
         return list(self.attached)
@@ -296,9 +418,18 @@ def install_world(monkeypatch: pytest.MonkeyPatch, session: Session) -> World:
         lambda node: SimpleNamespace(backup_storage=w.backup_storage),
     )
     monkeypatch.setattr(gas, "free_slots_by_node", gpus.free_slots_by_node)
+    monkeypatch.setattr(
+        gas, "free_slots_by_node_detailed", gpus.free_slots_by_node_detailed
+    )
+    monkeypatch.setattr(
+        gas, "free_slots_for_requested_groups", gpus.free_slots_for_requested_groups
+    )
     monkeypatch.setattr(gas, "usage_unreadable_nodes", gpus.usage_unreadable_nodes)
     monkeypatch.setattr(gas, "nodes_with_capacity", gpus.nodes_with_capacity)
     monkeypatch.setattr(gas, "creatable_profiles_on", gpus.creatable_profiles_on)
+    monkeypatch.setattr(
+        gas, "creatable_profiles_state", gpus.creatable_profiles_state
+    )
     monkeypatch.setattr(gas, "list_vm_gpus", gpus.list_vm_gpus)
     monkeypatch.setattr(
         gas, "machine_footprint", lambda node, vmid, *, session: w.footprint

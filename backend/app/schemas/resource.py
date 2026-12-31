@@ -6,9 +6,25 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.core.i18n import t
 from app.domain.username_policy import LinuxUsername
 from app.schemas.common import require_known_timezone
-from app.utils.hostname import UnicodeHostname
+from app.utils.hostname import UnicodeHostname, validate_unicode_hostname
+
+
+def validate_hostname_translated(value: object) -> object:
+    """``UnicodeHostname`` 的 ``mode="before"`` 驗證：先用翻譯訊息擋下不合法的主機名稱。
+
+    ``UnicodeHostname`` 底層的英文訊息會原樣成為 422 訊息；這裡先驗一次並轉成
+    三語訊息，合法的值照常交給後面的 ``AfterValidator`` 再驗一次（結果相同）。
+    """
+    if not isinstance(value, str):
+        return value
+    try:
+        validate_unicode_hostname(value)
+    except ValueError as exc:
+        raise ValueError(t("clone.invalidHostname")) from exc
+    return value
 
 ResourceStatus = Literal[
     "scheduled",
@@ -89,6 +105,11 @@ class LXCCreateRequest(BaseModel):
     """建立 LXC 容器"""
 
     hostname: UnicodeHostname = Field(..., min_length=1, max_length=63)
+
+    @field_validator("hostname", mode="before")
+    @classmethod
+    def _validate_hostname(cls, value: object) -> object:
+        return validate_hostname_translated(value)
     ostemplate: str
     cores: int = Field(1, ge=SPEC_CORES_MIN, le=SPEC_CORES_MAX)
     memory: int = Field(512, ge=SPEC_MEMORY_MIN_MB, le=SPEC_MEMORY_MAX_MB)
@@ -106,6 +127,11 @@ class VMCreateRequest(BaseModel):
     """建立 VM（cloud-init template）"""
 
     hostname: UnicodeHostname = Field(..., min_length=1, max_length=63)
+
+    @field_validator("hostname", mode="before")
+    @classmethod
+    def _validate_hostname(cls, value: object) -> object:
+        return validate_hostname_translated(value)
     template_id: int
     username: LinuxUsername = Field(..., min_length=1, max_length=32)
     password: str = Field(..., min_length=6)
@@ -198,10 +224,12 @@ class ResourcePublic(BaseModel):
         default="personal",
         description="個人申請／共享給我／班級機器／快速練習／課程實驗",
     )
-    # ── 個人申請的核准使用時段（課堂機器不受限，一律為 None）──
-    start_blocked_reason: Literal["window_not_started", "window_ended"] | None = Field(
+    # ── 不能開機的原因（班級非 active、到期、時段尚未開始／已結束）；可以開機為 None ──
+    start_blocked_reason: Literal[
+        "class_inactive", "expired", "window_not_started", "window_ended"
+    ] | None = Field(
         default=None,
-        description="目前不能開機的原因：時段尚未開始／時段已結束；可以開機為 None",
+        description="目前不能開機的原因：班級非 active／已到期／時段尚未開始／時段已結束；可以開機為 None",
     )
     window_start_at: datetime | None = Field(default=None, description="核准使用時段起")
     window_end_at: datetime | None = Field(default=None, description="核准使用時段迄")
@@ -225,6 +253,11 @@ class ResourcePublic(BaseModel):
     )
 
 
+# 資料表 ck_resources_auto_stop_reason 允許的四種原因；governance 會寫入
+# ttl_expired／idle，session-status 必須原樣接受，否則建構時會拋 ValidationError
+AutoStopReason = Literal["ttl_expired", "idle", "window_grace", "practice_quota"]
+
+
 class SessionStatusResponse(BaseModel):
     """Live status of a VM's auto-stop / expiry warnings, polled by the
     student UI. ``warn_reason`` distinguishes the two cases so the dialog can
@@ -232,9 +265,13 @@ class SessionStatusResponse(BaseModel):
     """
 
     vmid: int
+    # 學生在清單上看得到的機器名稱與類型；沒有 PVE 資訊時為 None，
+    # 前端退回只用 VMID 顯示。名稱一律取自既有的 PVE 清單／查詢結果。
+    name: str | None = None
+    resource_type: Literal["qemu", "lxc"] | None = None
     running: bool
     auto_stop_at: datetime | None = None
-    auto_stop_reason: Literal["window_grace", "practice_quota"] | None = None
+    auto_stop_reason: AutoStopReason | None = None
     minutes_until_stop: int | None = None
     expiry_at: datetime | None = None
     hours_until_expiry: int | None = None
@@ -291,7 +328,8 @@ class RRDDataPoint(BaseModel):
 
     time: int = Field(..., description="Timestamp")
     cpu: float | None = None
-    maxcpu: int | None = None
+    # RRD 以 AVERAGE 彙整時，核心數在取樣區間內改變的那一點是加權平均（小數）
+    maxcpu: float | None = None
     mem: float | None = None
     maxmem: float | None = None
     disk: float | None = None
@@ -427,13 +465,9 @@ class DirectSpecUpdateRequest(BaseModel):
     @model_validator(mode="after")
     def at_least_one_field(self):
         if self.disk_size is not None:
-            raise ValueError(
-                "disk_size is deprecated; use requested_disk with an absolute target"
-            )
+            raise ValueError(t("resource.direct_spec_disk_size_deprecated"))
         if self.cores is None and self.memory is None and self.requested_disk is None:
-            raise ValueError(
-                "At least one of cores, memory, or requested_disk must be provided"
-            )
+            raise ValueError(t("resource.direct_spec_requires_field"))
         return self
 
 
@@ -485,7 +519,11 @@ class BatchActionRequest(BaseModel):
         valid = {"start", "stop", "shutdown", "reboot", "reset", "delete"}
         if self.action not in valid:
             raise ValueError(
-                f"Invalid action '{self.action}'. Must be one of: {', '.join(sorted(valid))}"
+                t(
+                    "resource.batch_invalid_action",
+                    action=self.action,
+                    valid=", ".join(sorted(valid)),
+                )
             )
         return self
 

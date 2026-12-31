@@ -255,6 +255,77 @@ def test_opened_class_stays_visible_after_its_status_changes(session: Session) -
     assert len(course_service.list_student_classes(session, user_id=student.id)) == 3
 
 
+def test_list_student_classes_marks_archived_and_expired_as_ended(
+    session: Session,
+) -> None:
+    """封存的班級、結束日已過的班級要標 ended；結束日當天還沒結束。
+
+    到期判斷用班級時區：2026-08-31 16:00 UTC 已是台北時間的 9 月 1 日，
+    對結束日 8 月 31 日的班級就算結束；15:59 UTC 還在 8 月 31 日，不算。
+    """
+    teacher = _user(session, "t@example.edu", UserRole.teacher)
+    student = _user(session, "s@example.edu")
+    archived = _term_class(
+        session,
+        teacher,
+        "archived",
+        status=TeachingClassStatus.archived,
+    )
+    expired = _class(
+        session,
+        owner_id=teacher.id,
+        code="expired",
+        start_date=date(2026, 8, 1),
+        end_date=date(2026, 8, 31),
+        weekday=0,
+    )
+    ending_today = _class(
+        session,
+        owner_id=teacher.id,
+        code="ending-today",
+        start_date=date(2026, 8, 1),
+        end_date=date(2026, 9, 1),
+        weekday=0,
+    )
+    ongoing = _term_class(session, teacher, "ongoing")
+    for item in (archived, expired, ending_today, ongoing):
+        _enroll(session, item, student)
+
+    rows = course_service.list_student_classes(
+        session,
+        user_id=student.id,
+        now=datetime(2026, 8, 31, 16, 0, tzinfo=UTC),
+    )
+    by_class = {row.id: row.ended for row in rows}
+    assert by_class[archived.id] is True
+    assert by_class[expired.id] is True
+    assert by_class[ending_today.id] is False
+    assert by_class[ongoing.id] is False
+
+    # 還沒跨過班級時區的午夜時，結束日當天不算已結束
+    rows = course_service.list_student_classes(
+        session,
+        user_id=student.id,
+        now=datetime(2026, 8, 31, 15, 59, tzinfo=UTC),
+    )
+    assert {row.id: row.ended for row in rows}[expired.id] is False
+
+    detail = course_service.get_student_class_detail(
+        session,
+        user_id=student.id,
+        class_id=archived.id,
+        now=datetime(2026, 9, 1, tzinfo=UTC),
+    )
+    assert detail.ended is True
+    detail = course_service.get_student_class_detail(
+        session,
+        user_id=student.id,
+        class_id=ongoing.id,
+        now=datetime(2026, 9, 1, tzinfo=UTC),
+    )
+    assert detail.ended is False
+
+
 def test_get_student_class_guards(session: Session) -> None:
     teacher = _user(session, "t@example.edu", UserRole.teacher)
     student = _user(session, "s@example.edu")
@@ -413,6 +484,29 @@ def test_list_student_schedule_states(session: Session) -> None:
         course_service.list_student_schedule(session, user_id=stranger.id, now=morning)
         == []
     )
+
+
+def test_list_student_schedule_returns_class_timezone(session: Session) -> None:
+    teacher = _user(session, "tz-t@example.edu", UserRole.teacher)
+    student = _user(session, "tz-s@example.edu")
+    today = date(2026, 8, 26)
+    tokyo_cls = _class(
+        session,
+        owner_id=teacher.id,
+        code="tokyo",
+        start_date=today - timedelta(days=7),
+        end_date=today + timedelta(days=30),
+        weekday=today.weekday(),
+        timezone="Asia/Tokyo",
+    )
+    _enroll(session, tokyo_cls, student)
+
+    # 00:00 UTC 是東京 09:00（上課開始）、台北 08:00
+    (row,) = course_service.list_student_schedule(
+        session, user_id=student.id, now=datetime(2026, 8, 26, 0, 0, tzinfo=UTC)
+    )
+    assert row.timezone == "Asia/Tokyo"
+    assert row.start_at == datetime(2026, 8, 26, 0, 0, tzinfo=UTC)
 
 
 def test_schedule_of_a_class_meeting_twice_a_week_follows_the_nearest_meeting(

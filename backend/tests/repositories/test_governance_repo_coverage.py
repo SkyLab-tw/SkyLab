@@ -7,10 +7,11 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, SQLModel, create_engine
 
 from app.exceptions import NotFoundError
-from app.models import AlertEvent, AlertScope
+from app.models import AlertEvent, AlertScope, GovernanceConfig
 from app.models.alert_event import AlertMetric
 from app.repositories import governance as repo
 
@@ -91,3 +92,50 @@ def test_acknowledge_alert(session: Session) -> None:
 
     with pytest.raises(NotFoundError):
         repo.acknowledge_alert(session=session, alert_id=uuid.uuid4(), user_id=user_id)
+
+
+def test_get_governance_config_creates_default_once(session: Session) -> None:
+    config = repo.get_governance_config(session=session)
+    assert config.id == 1
+    assert repo.get_governance_config(session=session) is config
+
+
+class _RaceLosingSession:
+    """模擬另一邊先插入 id=1：第一次 get 查不到、commit 撞主鍵、之後讀得到。"""
+
+    def __init__(self, winner: GovernanceConfig) -> None:
+        self.winner = winner
+        self.gets = 0
+        self.added: list[object] = []
+        self.rollbacks = 0
+
+    def get(self, model: type, pk: object) -> object | None:
+        self.gets += 1
+        return None if self.gets == 1 else self.winner
+
+    def add(self, obj: object) -> None:
+        self.added.append(obj)
+
+    def commit(self) -> None:
+        raise IntegrityError(
+            "INSERT INTO governance_config", {}, Exception("UNIQUE constraint failed")
+        )
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+    def refresh(self, obj: object) -> None:
+        raise AssertionError("撞主鍵的插入不該 refresh")
+
+
+def test_get_governance_config_returns_winner_on_concurrent_insert() -> None:
+    winner = GovernanceConfig(id=1, alert_cpu_threshold=55.0)
+    session = _RaceLosingSession(winner)
+
+    config = repo.get_governance_config(session=session)  # type: ignore[arg-type]
+
+    assert config is winner
+    assert config.alert_cpu_threshold == 55.0
+    assert session.rollbacks == 1
+    assert len(session.added) == 1
+    assert session.added[0].id == 1  # type: ignore[attr-defined]

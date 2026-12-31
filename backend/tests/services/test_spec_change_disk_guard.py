@@ -2,9 +2,11 @@
 
 Proxmox resize takes a DELTA. The old code treated an unknown
 ``current_disk`` (None) as 0, turning the requested TOTAL size into a delta —
-over-growing the disk to current + requested. Non-positive deltas (possible
+over-growing the disk to current + requested. Negative deltas (possible
 via ``combined`` requests, which skip the growth validation at create time)
-must also be rejected.
+must also be rejected; a zero delta means the disk is already at the target
+size (a previous resize completed but its result was never recorded), so a
+retry skips the resize and succeeds.
 
 The disk that gets resized is the machine's main disk: the boot disk of a VM
 (not necessarily ``scsi0`` — Windows guests without VirtIO drivers boot from
@@ -89,8 +91,21 @@ def test_unknown_current_disk_is_rejected(fake_proxmox: SimpleNamespace) -> None
     assert fake_proxmox.resize == []  # nothing was applied
 
 
-def test_non_positive_disk_delta_is_rejected(fake_proxmox: SimpleNamespace) -> None:
+def test_zero_disk_delta_is_already_at_target(
+    fake_proxmox: SimpleNamespace,
+) -> None:
+    # 磁碟已是目標大小（上一次 resize 已完成、結果沒寫回）：重試時略過
+    # resize 並照常回報成功，不要再當成「只能增加」的錯誤。
     req = _request(requested_disk=20, current_disk=20)
+
+    changes = scs._apply_spec_changes(db_request=req)
+
+    assert fake_proxmox.resize == []
+    assert any("Disk" in c for c in changes)
+
+
+def test_negative_disk_delta_is_rejected(fake_proxmox: SimpleNamespace) -> None:
+    req = _request(requested_disk=10, current_disk=20)
 
     with pytest.raises(ProxmoxError):
         scs._apply_spec_changes(db_request=req)
@@ -160,3 +175,28 @@ def test_container_disk_growth_targets_rootfs(fake_proxmox: SimpleNamespace) -> 
     scs._apply_spec_changes(db_request=req)
 
     assert fake_proxmox.resize == [(("pve1", 150, "lxc", "rootfs", "+10G"), {})]
+
+
+def test_qemu_cpu_change_resets_sockets_to_one(
+    fake_proxmox: SimpleNamespace,
+) -> None:
+    # cores 是每個 socket 的核心數；多 socket 的機器若只寫 cores，
+    # 實際 vCPU 會變成 requested × sockets，超過申請與配額檢查的量。
+    req = _request(requested_cpu=4, current_cpu=4)
+
+    scs._apply_spec_changes(db_request=req)
+
+    assert fake_proxmox.update_config == [
+        (("pve1", 150, "qemu"), {"cores": 4, "sockets": 1})
+    ]
+
+
+def test_lxc_cpu_change_does_not_set_sockets(
+    fake_proxmox: SimpleNamespace,
+) -> None:
+    fake_proxmox.resource_type = "lxc"
+    req = _request(requested_cpu=4, current_cpu=2)
+
+    scs._apply_spec_changes(db_request=req)
+
+    assert fake_proxmox.update_config == [(("pve1", 150, "lxc"), {"cores": 4})]

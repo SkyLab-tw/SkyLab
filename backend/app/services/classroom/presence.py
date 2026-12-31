@@ -44,6 +44,20 @@ class ClassroomPresenceHub(JsonBroadcastHub[_Connection]):
             _Connection(user_id=user_id, class_ids=set(class_ids), websocket=websocket)
         )
 
+    def update_class_ids(self, user_id: uuid.UUID, class_ids: set[uuid.UUID]) -> int:
+        """以目前的班級名單取代這位使用者所有連線的快照，回傳更新到的連線數。
+
+        登記時只查一次：班級稍後才轉成 active、學生加入或移出之後，
+        快照不更新的話推播與上線名單都會用舊名單過濾。呼叫端
+        （教室信令的定期重驗證）每隔一段時間重新查一次再呼叫這裡。
+        """
+        updated = 0
+        for conn in self._connections.values():
+            if conn.user_id == user_id:
+                conn.class_ids = set(class_ids)
+                updated += 1
+        return updated
+
     def online_user_ids_for_class(self, class_id: uuid.UUID) -> set[uuid.UUID]:
         return {
             conn.user_id

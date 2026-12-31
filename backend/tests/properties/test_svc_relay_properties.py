@@ -11,6 +11,7 @@ import copy
 import json
 import math
 import re
+import time
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from typing import Any
@@ -70,6 +71,22 @@ def test_sse_lines_do_not_depend_on_chunk_boundaries(text: str, cuts: list[int])
     expected = (segments[:-1], segments[-1])
     assert _pop_all([text]) == expected
     assert _pop_all(_chunks(text, cuts)) == expected
+
+
+def test_pop_sse_line_scans_a_long_line_once_per_chunk() -> None:
+    """960 KB 的單行分 4 KB 一塊餵進來：每塊都只找得到第一個換行就停，
+    不可每塊都從頭逐字重掃整段緩衝（舊實作約 3 秒，這裡用 1 秒區分）。"""
+    text = "a" * 960_000
+    pieces = [text[i : i + 4096] for i in range(0, len(text), 4096)]
+    started = time.perf_counter()
+    buffer = ""
+    for piece in pieces:
+        buffer += piece
+        assert rs.pop_sse_line(buffer) is None
+    parsed = rs.pop_sse_line(buffer + "\n", final=True)
+    elapsed = time.perf_counter() - started
+    assert parsed == (text, "")
+    assert elapsed < 1.0
 
 
 @given(text=st.text(alphabet="ab\r", max_size=10))
@@ -383,3 +400,56 @@ def test_unrecognised_bodies_are_not_treated_as_deployment_limits(body: bytes) -
         r"(?:litellm\.RateLimitError: )?(?:Model rate limit|Deployment)", message
     )):
         assert rs.recoverable_model_limit(body) is None
+
+
+# 接近部署限流訊息、但不該辨識的寫法：供應商／金鑰額度、少了數字或句號、
+# 只有開頭相近的其他錯誤。上面 json_values 的 key 清單沒有 error／message，
+# 只靠它幾乎不會產生帶 error.message 的本文，這些近似訊息才測得到
+# recoverable_model_limit 的三條正規表示式。
+_NEAR_MISS_LIMIT_TEMPLATES = [
+    "Rate limit reached for key {a}",
+    "Rate limit exceeded for key {a}",
+    "Rate limit reached. Try again later",
+    "Model rate limit reached",
+    "Model rate limit exceeded",
+    "Model rate limit exceeded. RPM limit={a}",
+    "Model rate limit exceeded. RPM limit=abc, current usage={b}",
+    "Model rate limit exceeded. RPM limit={a}, current usage=abc",
+    "Deployment not found",
+    "Deployment over user-defined ratelimit",
+    "Deployment over user-defined ratelimit. rpm limit=abc",
+    "Deployment has all max_parallel_requests slots in use",
+    "deployment over user-defined ratelimit. rpm limit={a}",
+    "Model Rate limit exceeded. RPM limit={a}, current usage={b}",
+]
+
+
+@given(
+    template=st.sampled_from(_NEAR_MISS_LIMIT_TEMPLATES),
+    a=st.integers(min_value=0, max_value=10**6),
+    b=st.integers(min_value=0, max_value=10**6),
+    prefixed=st.booleans(),
+    trailing=st.text(alphabet=" abcxyz", max_size=12),
+)
+def test_near_miss_limit_messages_are_not_deployment_limits(
+    template: str, a: int, b: int, prefixed: bool, trailing: str
+) -> None:
+    """供應商或金鑰額度的 429、以及只有開頭相近的訊息一律不算部署限流，
+    有沒有 ``litellm.RateLimitError:`` 前綴都一樣。"""
+    message = ("litellm.RateLimitError: " if prefixed else "") + template.format(
+        a=a, b=b
+    ) + trailing
+    body = json.dumps({"error": {"message": message}}).encode()
+    assert rs.recoverable_model_limit(body) is None
+
+
+@given(
+    message=st.one_of(
+        st.none(), st.booleans(), st.integers(), st.floats(allow_nan=False, allow_infinity=False),
+        st.lists(st.integers(), max_size=3), st.dictionaries(st.text(max_size=4), st.integers(), max_size=3),
+    )
+)
+def test_non_string_error_messages_are_not_deployment_limits(message: Any) -> None:
+    """``error.message`` 不是字串時不算部署限流，也不拋例外。"""
+    body = json.dumps({"error": {"message": message}}).encode()
+    assert rs.recoverable_model_limit(body) is None

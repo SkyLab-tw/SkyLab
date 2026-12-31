@@ -13,7 +13,7 @@ import ipaddress
 import logging
 import re
 import shlex
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,9 @@ SYSTEMD_UNIT = "skylab-gateway-install"
 # 先放這裡再由 root 搬過去
 UPLOAD_NAME = ".skylab-gateway-install.sh"
 LOG_TAIL_LINES = 400
+# SFTP channel 的單次讀寫閒置逾時：connect 的 timeout 不管之後的上傳，
+# 卡住的主機會讓 putfo 無限等著
+_SFTP_UPLOAD_TIMEOUT_SECONDS = 60
 COMPONENTS = ("nginx", "wg", "ufw")
 _COMPONENT_KEYS = {"nginx": "nginx", "wg": "wireguard", "ufw": "ufw"}
 
@@ -110,12 +113,18 @@ def build_env(
     options: GatewayInstallOptions,
     *,
     vm_subnet: str | None = None,
+    extra_forward_ports: Any = None,
 ) -> dict[str, str]:
-    """install.sh 讀的環境變數。WireGuard 介面與子網固定跟後端設定走。"""
+    """install.sh 讀的環境變數。WireGuard 介面與子網固定跟後端設定走。
+
+    ``extra_forward_ports`` 是新範圍外仍在使用的 (port, protocol)，重裝時
+    install.sh 會一併放行；沒有時不設 ``FORWARD_PORT_EXTRAS``，照舊只放行
+    ``FORWARD_PORT_RANGE``。
+    """
     client_subnet = ipaddress.ip_network(settings.WIREGUARD_CLIENT_SUBNET, strict=False)
     # 伺服器端取客戶端子網的第一個位址（預設 10.250.0.1/16），與 install.sh 預設一致
     wg_address = f"{next(client_subnet.hosts())}/{client_subnet.prefixlen}"
-    return {
+    env = {
         "HOME": "/root",
         "FORWARD_PORT_RANGE": f"{options.forward_port_start}:{options.forward_port_end}",
         "MONITORING_ALLOW_FROM": ",".join(options.monitoring_allow_from),
@@ -133,6 +142,16 @@ def build_env(
         "WG_INGRESS_INTERFACE": options.ingress_interface,
         "WG_LISTEN_PORT": str(options.listen_port),
     }
+    extras = gateway_service.normalize_extra_forward_ports(
+        options.forward_port_start,
+        options.forward_port_end,
+        extra_forward_ports,
+    )
+    if extras:
+        env["FORWARD_PORT_EXTRAS"] = ",".join(
+            f"{port}/{protocol}" for port, protocol in extras
+        )
+    return env
 
 
 def start_script(env: dict[str, str]) -> str:
@@ -366,6 +385,26 @@ def _read_status(session: object, client: Any) -> GatewayInstallStatus:
     )
 
 
+def _started_status_fallback(
+    options: GatewayInstallOptions, *, vm_subnet: str
+) -> GatewayInstallStatus:
+    """啟動已確認但第一次讀狀態失敗時用的最小 running 狀態。
+
+    systemd-run 已在 Gateway 背景執行，安裝沒有失敗；回傳 running 讓呼叫端
+    （路由／安裝精靈）照常寫稽核，前端也才會進入輪詢。網卡與元件等細節等
+    下一次輪詢讀到為止不確定，defaults 沿用管理員剛送出的選項。
+    """
+    return GatewayInstallStatus(
+        state="running",
+        root_access=True,
+        started_at=datetime.now(timezone.utc),
+        defaults=options,
+        wireguard_interface=settings.WIREGUARD_INTERFACE,
+        wireguard_client_subnet=settings.WIREGUARD_CLIENT_SUBNET,
+        wireguard_vm_subnet=vm_subnet,
+    )
+
+
 def get_install_status(session: object) -> GatewayInstallStatus:
     client = _connect(session)
     try:
@@ -378,14 +417,24 @@ def start_install(session: object, options: GatewayInstallOptions) -> GatewayIns
     """上傳 install.sh 並以 systemd-run 在背景執行，回傳啟動後的狀態。"""
     script = load_install_script()
     subnet = ip_management_service.get_subnet_config(session)  # type: ignore[arg-type]
+    vm_subnet = subnet.cidr if subnet else settings.WIREGUARD_VM_SUBNET
+    from app.repositories import nat_rule as nat_rule_repo
+
+    extra_forward_ports = gateway_service.out_of_range_forward_ports(
+        nat_rule_repo.list_rules(session),  # type: ignore[arg-type]
+        options.forward_port_start,
+        options.forward_port_end,
+    )
     env = build_env(
         options,
-        vm_subnet=subnet.cidr if subnet else settings.WIREGUARD_VM_SUBNET,
+        vm_subnet=vm_subnet,
+        extra_forward_ports=extra_forward_ports,
     )
     client = _connect(session)
     try:
         sftp = client.open_sftp()
         try:
+            sftp.get_channel().settimeout(_SFTP_UPLOAD_TIMEOUT_SECONDS)
             sftp.putfo(io.BytesIO(script), UPLOAD_NAME)
             sftp.chmod(UPLOAD_NAME, 0o600)
         finally:
@@ -404,7 +453,13 @@ def start_install(session: object, options: GatewayInstallOptions) -> GatewayIns
             raise UpstreamServiceError(t("gateway.installStartFailed", error=detail))
 
         logger.info("Gateway install started with env keys %s", sorted(env))
-        return _read_status(session, client)
+        try:
+            return _read_status(session, client)
+        except Exception:
+            # 安裝已在背景啟動：讀狀態失敗不是啟動失敗，否則呼叫端不會寫稽核、
+            # 前端也不會進入輪詢。回傳 running 的最小狀態，下一次輪詢再讀細節。
+            logger.exception("Gateway install started but initial status read failed")
+            return _started_status_fallback(options, vm_subnet=vm_subnet)
     except (BadRequestError, ConflictError, UpstreamServiceError):
         raise
     except Exception as exc:

@@ -8,9 +8,11 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
-from app.exceptions import BadRequestError, NotFoundError
+from app.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.models.resource_share import SHARE_PERMISSION_CONTROL
+from app.services.resource import deletion_service
 from app.services.resource import sharing_service as svc
 
 _OWNER_ID = uuid.uuid4()
@@ -38,6 +40,7 @@ class _FakeSession:
         self.users = users or {}
         self.added: list[Any] = []
         self.commits = 0
+        self.rollbacks = 0
         self.refreshed: list[Any] = []
 
     def get(self, _model: Any, key: Any) -> Any:
@@ -48,6 +51,9 @@ class _FakeSession:
 
     def commit(self) -> None:
         self.commits += 1
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
 
     def refresh(self, obj: Any) -> None:
         self.refreshed.append(obj)
@@ -61,6 +67,10 @@ def state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             user_id=_OWNER_ID,
             allocation_scope="personal",
             teaching_class_id=None,
+            request_id=None,
+            expiry_notified_at=None,
+            idle_notified_at=None,
+            scheduled_deletion_at=None,
         ),
         "users": {_TARGET.email: _TARGET, _OWNER.email: _OWNER},
         "shares": {},
@@ -68,6 +78,7 @@ def state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "deleted": [],
         "audits": [],
         "cancelled": 0,
+        "cancel_calls": [],
         "quota": [],
         "bypass": False,
     }
@@ -94,10 +105,14 @@ def state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(
         svc.audit_service, "log_action", lambda **kw: st["audits"].append(kw)
     )
+    def _cancel(**kw: Any) -> int:
+        st["cancel_calls"].append(kw)
+        return st["cancelled"]
+
     monkeypatch.setattr(
         svc.spec_request_repo,
         "cancel_open_spec_change_requests_for_vmid",
-        lambda **_kw: st["cancelled"],
+        _cancel,
     )
     monkeypatch.setattr(
         svc.quota_service,
@@ -197,6 +212,34 @@ def test_add_share_rejects_duplicate(state: dict[str, Any]) -> None:
     assert state["created"] == []
 
 
+def test_add_share_unique_conflict_reports_already_shared(
+    state: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 兩個同時的請求都先查不到既有共享，後寫入的那個在 flush 違反唯一約束
+    calls = {"count": 0}
+
+    def _get_share(**_kw: Any) -> Any:
+        calls["count"] += 1
+        return None if calls["count"] == 1 else _share(_TARGET.id)
+
+    def _create(**_kw: Any) -> Any:
+        raise IntegrityError("INSERT", {}, Exception("duplicate key"))
+
+    monkeypatch.setattr(svc.share_repo, "get_share", _get_share)
+    monkeypatch.setattr(svc.share_repo, "create_share", _create)
+    session = _FakeSession()
+    with pytest.raises(BadRequestError):
+        svc.add_share(
+            session=session,  # type: ignore[arg-type]
+            vmid=150,
+            actor=_ACTOR,
+            email=_TARGET.email,
+        )
+    assert session.rollbacks == 1
+    assert session.commits == 0
+    assert state["audits"] == []
+
+
 # ── remove_share ───────────────────────────────────────────────────────────
 
 
@@ -287,3 +330,101 @@ def test_transfer_with_keep_access_and_cleanup(state: dict[str, Any]) -> None:
     assert state["created"][0]["user_id"] == _OWNER_ID
     assert _OWNER.email in state["audits"][0]["details"]
     assert session.commits == 1
+    # 前擁有者的規格調整申請要被作廢，否則會留在已屬別人的機器上；
+    # 還沒提交交易時作廢（commit=False），鎖定期要用顯卡調整的算法。
+    assert len(state["cancel_calls"]) == 1
+    cancel_call = state["cancel_calls"][0]
+    assert cancel_call["session"] is session
+    assert cancel_call["vmid"] == 150
+    assert cancel_call["comment"] == svc.TRANSFER_CANCEL_MARKER
+    assert cancel_call["commit"] is False
+    assert cancel_call["lock_minutes"] is svc.gpu_change_guard.apply_lock_minutes
+    # 新擁有者的配額要用實際規格檢查，而不是只算台數。
+    assert state["quota"] == [(_TARGET.id, {"maxcpu": 1})]
+
+
+def test_transfer_rejects_live_quick_practice_machine(
+    state: dict[str, Any],
+) -> None:
+    state["resource"].request_id = uuid.uuid4()
+    session = _FakeSession()
+    # first() 有回傳代表這台機器還屬於未回收的練習
+    session.exec = lambda _stmt: SimpleNamespace(first=lambda: object())  # type: ignore[method-assign]
+    with pytest.raises(ConflictError):
+        svc.transfer_ownership(
+            session=session,  # type: ignore[arg-type]
+            vmid=150,
+            actor=_ACTOR,
+            email=_TARGET.email,
+            keep_access=False,
+            resource_info={},
+        )
+    assert state["resource"].user_id == _OWNER_ID
+    assert session.commits == 0
+
+
+def test_transfer_allows_reclaimed_quick_practice_machine(
+    state: dict[str, Any],
+) -> None:
+    state["resource"].request_id = uuid.uuid4()
+    session = _FakeSession(users={_OWNER_ID: _OWNER})
+    session.exec = lambda _stmt: SimpleNamespace(first=lambda: None)  # type: ignore[method-assign]
+    out = svc.transfer_ownership(
+        session=session,  # type: ignore[arg-type]
+        vmid=150,
+        actor=_ACTOR,
+        email=_TARGET.email,
+        keep_access=False,
+        resource_info={},
+    )
+    assert out.new_owner_id == _TARGET.id
+    assert state["resource"].user_id == _TARGET.id
+
+
+def test_transfer_rejects_template_update_temp_vm(
+    state: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 更新循環的暫存母機轉走後，完成更新永遠對不上、取消更新也不回收：
+    # 還在 updating 時就擋下（409），不改擁有者
+    state["resource"].environment_type = "範本更新母機"
+
+    def _updating(_session: Any, resource: Any) -> Any:
+        if resource.environment_type == "範本更新母機":
+            return SimpleNamespace(name="範本 A")
+        return None
+
+    monkeypatch.setattr(
+        deletion_service, "updating_template_of_temp_vm", _updating
+    )
+    session = _FakeSession()
+    with pytest.raises(ConflictError):
+        svc.transfer_ownership(
+            session=session,  # type: ignore[arg-type]
+            vmid=150,
+            actor=_ACTOR,
+            email=_TARGET.email,
+            keep_access=False,
+            resource_info={},
+        )
+    assert state["resource"].user_id == _OWNER_ID
+    assert session.commits == 0
+
+
+def test_transfer_clears_notification_markers(state: dict[str, Any]) -> None:
+    notified = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    scheduled = datetime(2026, 10, 5, tzinfo=timezone.utc)
+    state["resource"].expiry_notified_at = notified
+    state["resource"].idle_notified_at = notified
+    state["resource"].scheduled_deletion_at = scheduled
+    session = _FakeSession(users={_OWNER_ID: _OWNER})
+    svc.transfer_ownership(
+        session=session,  # type: ignore[arg-type]
+        vmid=150,
+        actor=_ACTOR,
+        email=_TARGET.email,
+        keep_access=False,
+        resource_info={},
+    )
+    assert state["resource"].expiry_notified_at is None
+    assert state["resource"].idle_notified_at is None
+    assert state["resource"].scheduled_deletion_at == scheduled

@@ -181,7 +181,10 @@ def test_windows_passwords_are_sealed_only_when_windows_accepts_them(
         return
     sealed = machine_policy.seal_custom_password(password, windows=True)
     assert sealed.crypt_hash is None
-    assert sealed.encrypted is not None and password not in sealed.encrypted
+    # 密文是每次 IV 都不同的 Fernet token：只斷言它不是明文本身、且能解回來。
+    # 拿「密文不含密碼子字串」當斷言的話，三個字的密碼會偶爾剛好出現在
+    # 隨機的 base64 密文裡，跑起來是無法重現的偶發失敗。
+    assert sealed.encrypted is not None and sealed.encrypted != password
     assert decrypt_value(sealed.encrypted) == password
 
 

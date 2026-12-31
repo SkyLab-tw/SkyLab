@@ -13,10 +13,13 @@ class ChatRequest(BaseModel):
     message: str | None = Field(
         default=None, description="使用者輸入的自然語言問題", max_length=2000
     )
+    # 單一 user turn 內伺服器一輪就可能呼叫數十次工具（每輪一筆
+    # assistant + 每個呼叫一筆 tool），前端只剩一輪時不會裁切；
+    # 上限要容得下伺服器自己產生的一輪，字元上限另由 history 裁切舊段。
     messages: list[dict[str, Any]] | None = Field(
         default=None,
         description="完整的對話歷史（用於中斷與接續對話）",
-        max_length=40,
+        max_length=120,
     )
 
     @model_validator(mode="after")
@@ -85,9 +88,11 @@ class ResourceSummary(BaseModel):
     mem_used_bytes: int
     mem_total_bytes: int
     mem_used_pct: float
-    disk_used_bytes: int
+    # PVE 的 cluster/resources 對 qemu 不提供磁碟已用量（disk 固定回 0），
+    # 未知時為 None，不可讀成真的 0。
+    disk_used_bytes: int | None
     disk_total_bytes: int
-    disk_used_pct: float
+    disk_used_pct: float | None
     net_in_bytes: int
     net_out_bytes: int
     uptime_seconds: int | None = None
@@ -111,6 +116,10 @@ class ResourceStatus(BaseModel):
     net_out_bytes: int
     uptime_seconds: int | None = None
     pid: int | None = None
+    # 暫停中的 QEMU VM 在 PVE 仍回 status=running，真正的狀態在
+    # qmpstatus；設定鎖（backup／migrate／snapshot 等）在 lock。
+    qmp_status: str | None = None
+    lock: str | None = None
 
 
 class ResourceConfig(BaseModel):
@@ -151,7 +160,10 @@ class ClusterInfo(BaseModel):
 class SSHExecRequest(BaseModel):
     vmid: int = Field(description="目標 VM 或 LXC 的 ID")
     command: str = Field(description="要執行的指令內容", min_length=1)
-    ssh_user: str = Field(default="root", description="SSH 登入帳號（預設 root）")
+    ssh_user: str = Field(
+        default="root",
+        description="SSH 登入帳號；不填或為伺服器預設帳號時，依機器類型自動決定（LXC 用 root、VM 用 cloud-init 的 ciuser）",
+    )
     ssh_port: int = Field(default=22, ge=1, le=65535, description="SSH 埠號（預設 22）")
     require_confirm: bool = Field(
         default=False, description="是否需要等待使用者確認（回傳 pending 狀態）"
@@ -171,7 +183,12 @@ class SSHExecResult(BaseModel):
     stderr_truncated: bool = Field(
         default=False, description="stderr 是否因輸出上限而截斷"
     )
-    exit_code: int = Field(default=0)
+    # 只有真的取得遠端結束碼時才填值；黑名單攔截、待確認、使用者拒絕、
+    # token 無效等「指令未執行」的回傳一律是 None，不可沿用 0 讓模型
+    # 誤判成已執行成功。
+    exit_code: int | None = Field(
+        default=None, description="遠端指令的結束碼；指令未執行時為 null"
+    )
     error: str | None = Field(default=None)
     blocked: bool = Field(default=False, description="是否因安全黑名單被攔截")
     block_reason: str | None = Field(default=None)

@@ -84,6 +84,9 @@ def without_sse_comments(body: bytes) -> bytes:
 @pytest.mark.parametrize("status", [200, 400])
 async def test_fast_nonstream_is_byte_identical(monkeypatch, runtime, status):
     """30 秒內完成：狀態碼、本文都照舊，沒有前導換行。"""
+    # 快速路徑不該依賴毫秒級門檻：行程一停頓就誤判成慢路徑。用足夠大的
+    # 門檻，讓這支只驗證回應內容，不驗證計時。
+    monkeypatch.setattr(relay, "AI_PROXY_KEEPALIVE_AFTER_SECONDS", 30.0)
     _admission, records = runtime
 
     async def handle(req):
@@ -104,6 +107,9 @@ async def test_fast_nonstream_is_byte_identical(monkeypatch, runtime, status):
 
 
 async def test_fast_stream_is_byte_identical(monkeypatch, runtime):
+    # 同 test_fast_nonstream_is_byte_identical：快速路徑用大門檻，不靠計時。
+    monkeypatch.setattr(relay, "AI_PROXY_KEEPALIVE_AFTER_SECONDS", 30.0)
+
     async def handle(req):
         return httpx.Response(200, request=req, stream=SSEStream())
 
@@ -204,6 +210,42 @@ async def test_slow_tokens_get_sse_keepalive_between_chunks(monkeypatch, runtime
     body = b"".join(bodies)
     assert body.count(relay.SSE_KEEPALIVE) >= 2 * (len(SSE_BODY) - 1)
     assert without_sse_comments(body) == b"".join(SSE_BODY)
+    assert records[0]["record_status"] == "success"
+
+
+async def test_keepalive_does_not_split_an_event_split_across_chunks(
+    monkeypatch, runtime
+):
+    """事件被切成兩半、中間停頓超過保活間隔時，保活不可黏進半行。"""
+    _admission, records = runtime
+    first, rest = (
+        b'data: {"choices":[{"del',
+        b'ta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+    )
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield first
+            await asyncio.sleep(INTERVAL * 2.5)
+            yield rest
+
+    async def handle(req):
+        return httpx.Response(200, request=req, stream=Body())
+
+    async with client_for(handle) as client:
+        monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
+        req, _ = request()
+        response = await relay_once(req, stream=True)
+        assert isinstance(response, relay.RelayStreamingResponse)
+        _code, _headers, bodies = await deliver(response, req)
+    body = b"".join(bodies)
+    assert relay.SSE_KEEPALIVE not in body
+    assert body == first + rest
+    # 用戶端逐事件解析時，JSON 仍然完整。
+    events = [part for part in body.split(b"\n\n") if part]
+    assert json.loads(events[0][len(b"data: ") :])["choices"][0]["delta"][
+        "content"
+    ] == "ok"
     assert records[0]["record_status"] == "success"
 
 

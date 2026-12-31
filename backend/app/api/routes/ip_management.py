@@ -5,6 +5,7 @@ import logging
 from fastapi import APIRouter
 
 from app.api.deps import AdminUser, CurrentUser, SessionDep
+from app.models import AuditAction
 from app.schemas.common import Message
 from app.schemas.ip_management import (
     BlockSyncError,
@@ -16,6 +17,7 @@ from app.schemas.ip_management import (
     SubnetStatusResponse,
 )
 from app.services.network import ip_management_service
+from app.services.user import audit_service
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +44,24 @@ def _block_sync_summary(stats: dict) -> BlockSyncSummary:
     )
 
 
+def _subnet_summary(config) -> str:
+    """把子網設定濃縮成稽核用的摘要（存檔前先取，存檔後 ORM 物件會被改寫）。"""
+    if config is None:
+        return "none"
+    blocked = ip_management_service.get_extra_blocked_subnets(config)
+    return (
+        f"cidr={config.cidr} gateway={config.gateway} "
+        f"gateway_vm_ip={config.gateway_vm_ip} "
+        f"platform_ip={config.platform_ip or '-'} "
+        f"blocked={','.join(blocked) or '-'}"
+    )
+
+
 def _subnet_public(
-    session: SessionDep, config, block_sync: BlockSyncSummary | None = None
+    session: SessionDep,
+    config,
+    block_sync: BlockSyncSummary | None = None,
+    forward_ufw_sync: str | None = None,
 ) -> SubnetConfigPublic:
     stats = ip_management_service.get_ip_stats(session)
     return SubnetConfigPublic(
@@ -63,6 +81,7 @@ def _subnet_public(
         used_ips=stats["used"],
         available_ips=stats["available"],
         block_sync=block_sync,
+        forward_ufw_sync=forward_ufw_sync,
     )
 
 
@@ -78,10 +97,13 @@ def get_subnet_config(session: SessionDep, _: AdminUser):
 @router.put("/subnet", response_model=SubnetConfigPublic)
 def upsert_subnet_config(
     session: SessionDep,
-    _: AdminUser,
+    current_user: AdminUser,
     body: SubnetConfigCreate,
 ):
     """設定或更新子網配置"""
+    # upsert 會改寫既有的 ORM 物件，存檔前的摘要要先取
+    previous_config = ip_management_service.get_subnet_config(session)
+    previous_summary = _subnet_summary(previous_config)
     config = ip_management_service.upsert_subnet_config(
         session,
         cidr=body.cidr,
@@ -115,13 +137,50 @@ def upsert_subnet_config(
             "額外封鎖網段同步有 %d 筆失敗，已隨回應回報管理員",
             len(block_sync.errors),
         )
-    return _subnet_public(session, config, block_sync)
+    # 每次存檔都把 Gateway 的 UFW 放行範圍同步成目前的配號池，否則
+    # nginx 監聽新範圍、外部連入仍被舊規則擋住。同步是冪等的（先刪掉
+    # 備註為 SkyLab port forwarding 的舊規則再放行新範圍），所以配號池
+    # 沒變也要重試：上次同步失敗時設定已存進 DB，若只在範圍改變時才
+    # 同步，再存一次會因「沒變」被跳過，失敗永遠不會被重試。設定已存
+    # 進 DB，同步失敗不擋存檔：記 ERROR、寫進稽核，並隨回應回報給畫面。
+    try:
+        from app.services.network import gateway_service
+
+        synced = gateway_service.sync_forward_port_range(
+            session, body.forward_port_start, body.forward_port_end
+        )
+        forward_sync = "synced" if synced else "not_configured"
+    except Exception:
+        logger.exception("同步 Gateway UFW 對外 port 放行範圍失敗")
+        forward_sync = "failed"
+    audit_service.log_action(
+        session=session,
+        user_id=current_user.id,
+        action=AuditAction.config_update,
+        details=(
+            f"Updated subnet config: {previous_summary} -> "
+            f"cidr={body.cidr} gateway={body.gateway} "
+            f"gateway_vm_ip={body.gateway_vm_ip} "
+            f"platform_ip={body.platform_ip or '-'} "
+            f"blocked={','.join(body.extra_blocked_subnets) or '-'} "
+            f"block_sync_errors={len(block_sync.errors)} "
+            f"forward_ufw_sync={forward_sync}"
+        ),
+    )
+    return _subnet_public(session, config, block_sync, forward_sync)
 
 
 @router.delete("/subnet", response_model=Message)
-def delete_subnet_config(session: SessionDep, _: AdminUser):
+def delete_subnet_config(session: SessionDep, current_user: AdminUser):
     """刪除子網配置（需先移除所有 VM/LXC IP 分配）"""
+    previous_summary = _subnet_summary(ip_management_service.get_subnet_config(session))
     ip_management_service.delete_subnet_config(session)
+    audit_service.log_action(
+        session=session,
+        user_id=current_user.id,
+        action=AuditAction.config_update,
+        details=f"Deleted subnet config: {previous_summary}",
+    )
     return Message(message="子網配置已刪除")
 
 

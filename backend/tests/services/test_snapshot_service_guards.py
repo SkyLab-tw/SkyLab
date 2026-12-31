@@ -69,6 +69,12 @@ def pve(monkeypatch: pytest.MonkeyPatch) -> dict:
         or "UPID:x",
     )
     monkeypatch.setattr(
+        snapshot_service.proxmox_service, "get_config", lambda *a, **k: {}
+    )
+    monkeypatch.setattr(
+        snapshot_service.proxmox_service, "update_config", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
         snapshot_service.audit_service, "log_action", lambda **kwargs: None
     )
     monkeypatch.setattr(snapshot_service, "_is_admin", lambda user: False)

@@ -506,6 +506,14 @@ async def test_deadlines_are_distinct_and_never_reset_across_retry(
     assert len(records) == 1 and admission.waiting == admission.active == 0
     expected = "server_busy" if boundary == "queue" else "upstream_unavailable"
     assert json.loads(response.body)["error"]["code"] == expected
+    # 對外代碼 generation 與 request 相同，入帳的 error_message 才是
+    # 分辨重試冷卻由哪一層時限結束的證據。
+    expected_error_message = {
+        "queue": "queue_timeout",
+        "generation": "generation_timeout",
+        "request": "request_timeout",
+    }[boundary]
+    assert records[0]["error_message"] == expected_error_message
 
 
 async def test_continuous_sse_cannot_evade_generation_deadline(monkeypatch, runtime):
@@ -529,6 +537,13 @@ async def test_continuous_sse_cannot_evade_generation_deadline(monkeypatch, runt
         response = await generation(req, stream=True)
         content = await consume(response, req)
     assert content and len(starts) == 1 and response.status_code == 200
+    # 到期時用戶端要收到錯誤事件，不要只看到截斷的內容就乾淨結束。
+    error_events = [
+        json.loads(part[len(b"data: ") :])
+        for part in content.split(b"\n\n")
+        if part.startswith(b"data: ") and b'"error"' in part
+    ]
+    assert error_events and error_events[-1]["error"]["code"] == "upstream_unavailable"
     assert records[0]["error_message"] == "generation_timeout"
     assert records[0]["record_status"] != "success"
     assert admission.active == 0

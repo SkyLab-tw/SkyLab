@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+import contextlib
 import io
 import os
+import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
+
+if os.name == "nt":  # pragma: no cover - Windows 分支
+    import msvcrt
+else:
+    import fcntl
 
 try:
     import paramiko
@@ -33,6 +41,14 @@ SSHAuthenticationError = paramiko.AuthenticationException
 # 平台管理的 known_hosts：首次連線記錄 host key，之後 key 變更會拒絕連線
 _KNOWN_HOSTS_ENV = "SSH_KNOWN_HOSTS_FILE"
 _KNOWN_HOSTS_LOCK = threading.Lock()
+# 跨行程檔案鎖等不到時拋錯，不可跳過鎖直接讀寫 known_hosts
+_KNOWN_HOSTS_LOCK_TIMEOUT_SECONDS = 30.0
+_KNOWN_HOSTS_LOCK_POLL_SECONDS = 0.05
+# Docker 映像裡 backend 與 worker 共掛的具名 volume（docker-compose.yml 的
+# app-upload-data，掛在 /app/data）。預設把 known_hosts 放這裡，兩邊才共用同一
+# 份、容器重建也不消失；本機開發沒有這個目錄時才退回家目錄。想用專屬的共用
+# volume 時設 SSH_KNOWN_HOSTS_FILE 覆寫。
+_SHARED_KNOWN_HOSTS_DIR = "/app/data"
 
 # exec_command 的上限：呼叫端沒給 timeout 時整支指令（寫 stdin、讀輸出、等結束碼）
 # 的總秒數，以及 stdout、stderr 各自最多收多少位元組。超過就關掉 channel 並丟出
@@ -92,11 +108,23 @@ def generate_ed25519_keypair(*, comment: str = "SkyLab-gateway") -> tuple[str, s
     return private_key_pem, public_key
 
 
-def _known_hosts_file() -> str:
-    """回傳（必要時建立）平台管理的 known_hosts 檔案路徑。"""
-    path = os.environ.get(_KNOWN_HOSTS_ENV) or os.path.join(
+def _default_known_hosts_path() -> str:
+    """未設 SSH_KNOWN_HOSTS_FILE 時的預設路徑。
+
+    容器裡優先用 backend 與 worker 共掛的 volume 目錄，讓刪除機器時 worker
+    清掉的 host key 對 backend 也生效（反之亦然）；本機開發沒有這個目錄時
+    才用家目錄。
+    """
+    if os.path.isdir(_SHARED_KNOWN_HOSTS_DIR):
+        return os.path.join(_SHARED_KNOWN_HOSTS_DIR, "skylab_known_hosts")
+    return os.path.join(
         os.path.expanduser("~"), ".ssh", "skylab_known_hosts"
     )
+
+
+def _known_hosts_file() -> str:
+    """回傳（必要時建立）平台管理的 known_hosts 檔案路徑。"""
+    path = os.environ.get(_KNOWN_HOSTS_ENV) or _default_known_hosts_path()
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -104,6 +132,83 @@ def _known_hosts_file() -> str:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
         os.close(fd)
     return path
+
+
+def _try_lock_file(fd: int) -> bool:
+    """非阻塞嘗試取得排他檔案鎖；被其他行程持有時回 False。"""
+    if os.name == "nt":  # pragma: no cover - Windows 分支
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock_file(fd: int) -> None:
+    if os.name == "nt":  # pragma: no cover - Windows 分支
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _acquire_file_lock(fd: int, *, timeout: float) -> None:
+    """輪詢取得排他檔案鎖，等不到逾時就拋錯。"""
+    deadline = time.monotonic() + timeout
+    while not _try_lock_file(fd):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("timed out waiting for the known_hosts file lock")
+        time.sleep(_KNOWN_HOSTS_LOCK_POLL_SECONDS)
+
+
+@contextlib.contextmanager
+def _known_hosts_lock(path: str) -> Iterator[None]:
+    """行程內＋跨行程的 known_hosts 檔案鎖。
+
+    threading.Lock 只擋同一個行程的執行緒；backend 與 worker 是兩個行程
+    共用同一份檔案時，要靠旁邊的 .lock 檔案的 advisory lock 擋住另一邊。
+    鎖檔案獨立於 known_hosts 本身：寫入用 os.replace 換檔，鎖住資料檔的
+    inode 換掉之後就無效。
+    """
+    with _KNOWN_HOSTS_LOCK:
+        lock_path = f"{path}.lock"
+        directory = os.path.dirname(lock_path)
+        if directory:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            _acquire_file_lock(
+                fd, timeout=_KNOWN_HOSTS_LOCK_TIMEOUT_SECONDS
+            )
+            try:
+                yield
+            finally:
+                _unlock_file(fd)
+        finally:
+            os.close(fd)
+
+
+def _save_host_keys_atomic(keys: Any, path: str) -> None:
+    """寫入暫存檔再 os.replace，避免讀到寫一半的 known_hosts。"""
+    directory = os.path.dirname(path) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".skylab_known_hosts.", dir=directory)
+    os.close(fd)
+    try:
+        keys.save(tmp_path)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 class _TrustOnFirstUsePolicy:
@@ -121,10 +226,10 @@ class _TrustOnFirstUsePolicy:
         # 不能用 client.save_host_keys()：它把連線開始時載入的整份快照寫回，
         # 期間被 forget_host_key() 刪掉的舊 key 會被復活。只在檔案目前內容上
         # 追加這一筆。
-        with _KNOWN_HOSTS_LOCK:
+        with _known_hosts_lock(self._path):
             keys = paramiko.HostKeys(self._path)
             keys.add(hostname, key.get_name(), key)
-            keys.save(self._path)
+            _save_host_keys_atomic(keys, self._path)
 
 
 def _configure_host_key_verification(client: Any) -> None:
@@ -135,7 +240,7 @@ def _configure_host_key_verification(client: Any) -> None:
     若載入系統檔，殘留其中的舊 key 會讓「重設 host key」失效。
     """
     path = _known_hosts_file()
-    with _KNOWN_HOSTS_LOCK:
+    with _known_hosts_lock(path):
         client.load_host_keys(path)
     client.set_missing_host_key_policy(_TrustOnFirstUsePolicy(path))
 
@@ -148,7 +253,7 @@ def forget_host_key(host: str) -> None:
     if not _PARAMIKO_AVAILABLE:
         return
     path = _known_hosts_file()
-    with _KNOWN_HOSTS_LOCK:
+    with _known_hosts_lock(path):
         keys = paramiko.HostKeys(path)
         stale = [
             h for h in keys.keys()
@@ -158,7 +263,7 @@ def forget_host_key(host: str) -> None:
             return
         for h in stale:
             del keys[h]
-        keys.save(path)
+        _save_host_keys_atomic(keys, path)
 
 
 def _connect_or_close(client: Any, **kwargs: Any) -> None:

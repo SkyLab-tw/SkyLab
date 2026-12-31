@@ -168,6 +168,10 @@ def _fake_spec_proxmox(
     monkeypatch.setattr(
         spec_change_service, "_node_capacity_issues", lambda *_a, **_k: []
     )
+    # 配額另有專測；這裡假設配額放得下，免得 get_usage 打到未替身的 PVE 清單
+    monkeypatch.setattr(
+        spec_change_service.quota_service, "check_quota", lambda *_a, **_k: None
+    )
     return fake
 
 
@@ -247,6 +251,7 @@ def test_spec_change_create_blocks_second_open_request_for_same_vmid(
 ) -> None:
     admin = _create_user(db, is_superuser=True)
     vmid = _fresh_vmid()
+    _owned_resource(db, user=admin, vmid=vmid)
     _fake_spec_proxmox(monkeypatch)
     payload = SpecChangeRequestCreate(
         vmid=vmid,
@@ -460,6 +465,10 @@ def test_create_vm_uses_template_node_and_normalizes_disk_size(
         lambda template_id: False,
     )
     monkeypatch.setattr(
+        "app.services.proxmox.provisioning_service.proxmox_service.get_config",
+        lambda node, vmid, resource_type, **_kw: {"balloon": 1024},
+    )
+    monkeypatch.setattr(
         "app.services.proxmox.provisioning_service.proxmox_service.resolve_target_storage",
         lambda node, requested_storage, required_content: requested_storage,
     )
@@ -492,7 +501,7 @@ def test_create_vm_uses_template_node_and_normalizes_disk_size(
     )
     monkeypatch.setattr(
         "app.services.proxmox.provisioning_service.firewall_service.setup_default_rules",
-        lambda node, vmid, resource_type: captured.setdefault(
+        lambda node, vmid, resource_type, **_kw: captured.setdefault(
             "firewall", (node, vmid, resource_type)
         ),
     )
@@ -560,6 +569,10 @@ def test_create_vm_falls_back_when_requested_storage_is_unavailable(
     monkeypatch.setattr(
         "app.services.proxmox.provisioning_service.template_is_windows",
         lambda template_id: False,
+    )
+    monkeypatch.setattr(
+        "app.services.proxmox.provisioning_service.proxmox_service.get_config",
+        lambda node, vmid, resource_type, **_kw: {"balloon": 1024},
     )
     monkeypatch.setattr(
         "app.services.proxmox.provisioning_service.proxmox_service.resolve_target_storage",

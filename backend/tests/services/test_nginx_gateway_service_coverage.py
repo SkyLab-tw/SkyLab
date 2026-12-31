@@ -51,7 +51,7 @@ def test_list_certificates_runs_listing_command(
     items = nginx.list_certificates(object())
 
     assert items[0]["name"] == "/etc/ssl/b.pem"
-    assert commands == [nginx._CERT_LISTING_COMMAND]
+    assert commands == [nginx._privileged_command(nginx._CERT_LISTING_COMMAND)]
 
 
 def test_collect_runtime_reads_everything_over_one_client(
@@ -70,17 +70,21 @@ def test_collect_runtime_reads_everything_over_one_client(
     )
 
     def fake_exec(client: Any, command: str, *, timeout: int | None = None):
-        if command.startswith("nginx -v"):
+        # 每條指令都經 _privileged_command 包裝，外面多了 id/sudo 判斷，
+        # 所以用內層指令的特徵字串比對，而不是檢查開頭。
+        if "nginx -v" in command:
             return 0, "", "nginx version: nginx/1.26.3\n"
-        if command.startswith("systemctl is-active"):
+        if "systemctl is-active" in command:
             return 0, "active\n", ""
-        if command.startswith("nginx -t"):
+        if "nginx -t" in command:
             return 0, "", ""
-        if command.startswith("cat ") and nginx.NGINX_STREAM_CONF_PATH in command:
+        if nginx.NGINX_STREAM_CONF_PATH in command:
             return 0, stream_conf, ""
-        if command.startswith("cat "):
+        if "openssl x509" in command:
+            return 0, "/etc/ssl/c.pem\tMar  3 00:00:00 2032 GMT\n", ""
+        if "cat " in command:
             return 0, "", ""
-        return 0, "/etc/ssl/c.pem\tMar  3 00:00:00 2032 GMT\n", ""
+        raise AssertionError(f"unexpected command: {command}")
 
     monkeypatch.setattr(nginx, "_exec", fake_exec)
 

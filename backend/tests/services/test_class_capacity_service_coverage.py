@@ -316,6 +316,9 @@ def test_custom_vm_uses_template_node(session, monkeypatch):
         "get_vm_target_node",
         lambda vmid: seen.append(vmid) or "pve-vm",
     )
+    # 這個測試不開應用程式資料庫，節點映射查詢的真實實作會拋錯
+    monkeypatch.setattr(svc, "get_connection_id_for_node", lambda name: None)
+    monkeypatch.setattr(svc, "get_nodes_for_connection", lambda connection_id: set())
     machine = _machine(resource_type="qemu", custom_image_ref=None)
     assert svc.eligible_nodes_for_machine(session, machine_node=machine) == {"pve-vm"}
     assert seen == [0]
@@ -337,7 +340,6 @@ def test_choose_class_cluster_without_usable_cluster(monkeypatch):
     assert (
         svc.choose_class_cluster(
             nodes=[machine],
-            student_count=3,
             clusters={2},
             eligibility={machine.id: {"a1"}},
             capacities={},
@@ -736,8 +738,10 @@ def test_overfull_reservation_is_structured_capacity_error(session):
         )
     )
     session.commit()
+    # 顯卡搬移指定的 pool 滿了必須 fail closed；規格調整的增量則改把
+    # 該 pool 視為已滿，不拋錯（見 test_pending_capacity）
     machine = PendingMachine(
-        "pve1", 0, 0, 60, "vm", target_storage="local-lvm"
+        "pve1", 0, 0, 60, "vm", target_storage="local-lvm", gpu_move=True
     )
 
     with pytest.raises(CapacityError):
@@ -761,6 +765,10 @@ def test_persisted_gpu_move_with_approximate_disk_does_not_block_class_storage(
     )
     session.commit()
     monkeypatch.setattr(placement_support, "load_cluster_state", lambda: ([], []))
+    # 自訂 VM 的範本節點就是 pve1：放 pve1 不受共享儲存限制
+    monkeypatch.setattr(
+        svc.provisioning_service, "get_vm_target_node", lambda template_id: "pve1"
+    )
     machines = svc._pending_load(session, until=None)
     assert len(machines) == 1
     assert machines[0].target_storage == "local-lvm"

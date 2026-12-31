@@ -101,7 +101,9 @@ def test_attention_component_degrades_overall_and_raises_finding() -> None:
     findings = health_policy.build_findings([ok, gateway], [], [])
     assert findings == [
         health_policy.SystemFinding(
-            target="component:gateway",
+            # attention 與 down 用不同 target，憑證快到期不會擋住之後
+            # Gateway 真的 down 時的新告警
+            target="component:gateway:attention",
             value=0.0,
             threshold=1.0,
             message="Gateway 憑證需要處理：soon.example.com 剩 5 天到期",

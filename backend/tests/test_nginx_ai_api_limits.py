@@ -31,12 +31,13 @@ def test_ai_routes_apply_limits_with_and_without_trailing_slash() -> None:
         encoding="utf-8"
     )
 
-    # ai-proxy 要等得比後端整筆時限（排隊 + 生成 + 5 秒）久；ai-api 管理端點不變
+    # ai-proxy 要等得比後端整筆時限（排隊 + 生成 + 5 秒）久；ai-api 管理端點不變。
+    # ai-proxy 的 16m 是天花板，AI_API_MAX_REQUEST_BODY_BYTES 才調得動實際上限
     expected = {
         "location = /api/v1/ai-api {": ("client_max_body_size 16k;", "130s"),
         "location ^~ /api/v1/ai-api/ {": ("client_max_body_size 16k;", "130s"),
-        "location = /api/v1/ai-proxy {": ("client_max_body_size 1m;", "250s"),
-        "location ^~ /api/v1/ai-proxy/ {": ("client_max_body_size 1m;", "250s"),
+        "location = /api/v1/ai-proxy {": ("client_max_body_size 16m;", "250s"),
+        "location ^~ /api/v1/ai-proxy/ {": ("client_max_body_size 16m;", "250s"),
     }
     for location, (body_limit, timeout) in expected.items():
         block = config.split(location, 1)[1].split("}", 1)[0]

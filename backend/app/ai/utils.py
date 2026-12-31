@@ -53,7 +53,11 @@ def ensure_form_context_within_limits(
 # 「忽略前面的指示」這類句子不在這裡擋：關鍵字黑名單一換說法就繞過，又會誤傷
 # 正常問題。那一層交給 prompt 裡「使用者內容是資料」的規則，以及輸出端的白名單。
 _TEMPLATE_TOKEN_RE = re.compile(
-    r"<\|[^|<>\n]{0,40}\|>"  # <|im_start|>、<|endoftext|>、<|system|>…
+    r"[<]\|[^|<>\n]{0,40}\|>"  # <|im_start|>、<|endoftext|>、<|system|>…
+    r"|[<]\|[a-z_\"]{1,40}>"  # 單側直線的開頭：Gemma 4 的左角括號緊接直線的 turn、channel
+    r"|<[a-z_]{1,40}\|>"  # 單側直線的結尾：Gemma 4 的 <turn|>、<channel|>
+    r"|</?(?:start|end)_of_turn>"  # Gemma 3 的回合邊界
+    r"|</?(?:bos|eos)>"
     r"|</?think>"
     r"|\[/?INST\]"
     r"|<</?SYS>>",
@@ -79,6 +83,11 @@ _STRIPPED_CODEPOINTS = (
     *range(0x2066, 0x206A),
     # BOM / 零寬不換行空格
     0xFEFF,
+    # 軟連字號（U+00AD）與蒙古文母音分隔符（U+180E）：看不見的字元
+    0x00AD,
+    0x180E,
+    # Unicode Tags 區段 U+E0000–U+E007F：可逐字對應整套 ASCII，藏指令最常用的手法
+    *range(0xE0000, 0xE0080),
 )
 _STRIP_TABLE = dict.fromkeys(_STRIPPED_CODEPOINTS)
 
@@ -163,18 +172,23 @@ def safe_int(
         value: Raw input (``None``, ``str``, ``int``, ``float``, etc.).
         default: Returned when coercion fails or *value* is ``None``.
         minimum: When not ``None``, clamp result to ``>= minimum``.
-        extract_digits: When ``True``, strip non-digit characters from strings
-            before parsing (e.g. ``"2 vCPU"`` → ``2``).
+        extract_digits: When ``True``, take only the first number in strings
+            (a decimal part is truncated, e.g. ``"4.0"`` → ``4``,
+            ``"20-40 GB"`` → ``20``) instead of joining every digit.
     """
     if value is None:
         return default
     try:
         if extract_digits and isinstance(value, str):
-            digits = "".join(ch for ch in value if ch.isdigit())
-            parsed = int(digits) if digits else int(value)
+            match = re.search(
+                r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?", value
+            )
+            if match is None:
+                return default
+            parsed = int(float(match.group().replace(",", "")))
         else:
             parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if minimum is not None and parsed < minimum:
         return minimum

@@ -70,10 +70,37 @@ def load_policy(path: Path = CONFIG_FILE) -> UsernamePolicy:
     linux = payload.get("linux")
     if not isinstance(linux, dict):
         raise ValueError("username_policy.yaml needs a 'linux' section")
+    pattern_text = str(linux["pattern"])
+    pattern = re.compile(pattern_text)
+    min_length = int(linux["min_length"])
+    max_length = int(linux["max_length"])
+    if min_length < 1 or max_length < min_length:
+        raise ValueError(
+            "username_policy.yaml: min_length/max_length must satisfy "
+            f"1 <= min_length <= max_length, got {min_length}..{max_length}"
+        )
+    # 宣告的長度範圍不能超出 pattern 本身能比對的寬度範圍；pattern 內部
+    # 分段的寬度（如 ^[a-z]{2}[0-9]{6}$）靠 getwidth() 算，不靠試字串猜，
+    # 否則合法設定會被誤判成不可達而讓啟動失敗。
+    min_width, max_width = re._parser.parse(pattern_text).getwidth()
+    if min_length < min_width:
+        raise ValueError(
+            "username_policy.yaml: pattern "
+            f"{pattern_text!r} cannot match a name of length {min_length} "
+            f"(min_length={min_length}, max_length={max_length}); "
+            "fix the pattern or the length limits together"
+        )
+    if max_length > max_width:
+        raise ValueError(
+            "username_policy.yaml: pattern "
+            f"{pattern_text!r} cannot match a name of length {max_length} "
+            f"(min_length={min_length}, max_length={max_length}); "
+            "fix the pattern or the length limits together"
+        )
     return UsernamePolicy(
-        pattern=re.compile(str(linux["pattern"])),
-        min_length=int(linux["min_length"]),
-        max_length=int(linux["max_length"]),
+        pattern=pattern,
+        min_length=min_length,
+        max_length=max_length,
         reserved=frozenset(_str_list(linux, "reserved")),
         reserved_prefixes=tuple(dict.fromkeys(_str_list(linux, "reserved_prefixes"))),
         default_user_warn=frozenset(_str_list(linux, "default_user_warn")),
@@ -97,8 +124,12 @@ def _v(code: str, severity: Severity = "error", **params: object) -> Violation:
 def validate_username(name: str, policy: UsernamePolicy = POLICY) -> list[Violation]:
     """檢查單一帳號名稱，回傳所有違規（error 與 warning）；空清單代表通過。"""
     out: list[Violation] = []
-    if not policy.pattern.fullmatch(name):
-        out.append(_v("LNX_FORMAT", max_length=policy.max_length))
+    if not policy.pattern.fullmatch(name) or not (
+        policy.min_length <= len(name) <= policy.max_length
+    ):
+        out.append(
+            _v("LNX_FORMAT", min_length=policy.min_length, max_length=policy.max_length)
+        )
     if name in policy.reserved:
         out.append(_v("LNX_RESERVED", name=name))
     for prefix in policy.reserved_prefixes:

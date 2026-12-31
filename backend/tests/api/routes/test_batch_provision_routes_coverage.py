@@ -45,6 +45,11 @@ def to_public(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         bp.batch_provision_service, "to_public", lambda session, job: ("public", job.id)
     )
+    monkeypatch.setattr(
+        bp.batch_provision_service,
+        "to_public_many",
+        lambda session, jobs: [("public", job.id) for job in jobs],
+    )
 
 
 def _get_job(monkeypatch: pytest.MonkeyPatch, job: Any) -> None:
@@ -168,4 +173,17 @@ def test_review_teaching_class_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
         "reviewer_id": user.id,
         "decision": BatchProvisionJobStatus.rejected,
         "review_comment": "no",
+        "job_ids": None,
     }
+
+    # 畫面帶的 job 清單要原樣轉給審核函式比對
+    result = bp.review_teaching_class_jobs(
+        class_id=CLASS_ID,
+        body=BatchProvisionReviewRequest(
+            decision="approved", job_ids=[jobs[0].id, jobs[1].id]
+        ),
+        session=_FakeSession({CLASS_ID: item}),
+        current_user=user,
+    )
+    assert result == [("public", j.id) for j in jobs]
+    assert captured["job_ids"] == [jobs[0].id, jobs[1].id]

@@ -40,7 +40,7 @@ def fake_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         ),
     )
     monkeypatch.setattr(
-        fw, "get_vm_firewall_rules", lambda node, vmid, rtype: state.rules
+        fw, "list_vm_firewall_rules_strict", lambda node, vmid, rtype: state.rules
     )
 
     def fake_enrich(edges: list[TopologyEdge], session: Any) -> None:

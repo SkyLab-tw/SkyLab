@@ -7,6 +7,7 @@ attach them to audit log entries automatically.
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from contextvars import ContextVar
@@ -14,6 +15,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_LANGUAGES = ("zh-TW", "en", "ja")
 DEFAULT_LANGUAGE = "zh-TW"
@@ -141,12 +144,23 @@ class RequestContextMiddleware:
             request_id=request_id,
         )
         _tag_sentry_scope(request_id)
+        # ServerErrorMiddleware 在本 middleware 之外處理未捕捉例外，那層
+        # 拿不到 ContextVar；把 request_id 留在 scope["state"]，外層 handler
+        # 可以從 request.scope["state"] 取回來寫進 500 回應標頭。
+        state = scope.setdefault("state", {})
+        if isinstance(state, dict):
+            state["request_id"] = request_id
         token = _request_context.set(ctx)
         try:
             if scope["type"] == "http":
                 await self.app(scope, receive, _with_request_id_header(send, request_id))
             else:
                 await self.app(scope, receive, send)
+        except Exception:
+            # reset 之前先記一筆：JsonFormatter 會從 ContextVar 帶上
+            # request_id，uvicorn 自己的 traceback 讀不到這個 context。
+            logger.exception("Unhandled exception in request %s", request_id)
+            raise
         finally:
             _request_context.reset(token)
 

@@ -3,8 +3,9 @@
 - 系統代發的密碼一律走 ``app.utils.login_password.generate_login_password``
   （12 碼、排除 0O1lI），批次建立 / 快速練習不再用 ``secrets.token_urlsafe``
 - 申請單密碼為 None（範本不勾「允許自訂登入密碼」）時，provision 不覆寫範本內的憑證
-- provision 完成後密碼存進 ``resources.login_password_encrypted``，
-  申請單上的可逆副本清空；沒真的套用（未啟動 / None）就不存
+- provision 完成後已套用的密碼存進 ``resources.login_password_encrypted``；
+  沒真的套用（未啟動 / None）時改存成待套用（``login_password_pending_*``），
+  供下次開機補設，申請單上的可逆副本一律清空
 """
 
 from __future__ import annotations
@@ -190,6 +191,16 @@ def test_applied_login_password_encrypted_requires_actual_application() -> None:
     assert encrypted and decrypt_value(encrypted) == "Abc23456789x"
 
 
+class _FakeExecResult:
+    """配額檢查的查詢結果：這台機器上沒有使用者、個人配額或既有用量。"""
+
+    def all(self) -> list:
+        return []
+
+    def first(self):
+        return None
+
+
 class _FakeSession:
     def __init__(self) -> None:
         self.added: list = []
@@ -204,6 +215,13 @@ class _FakeSession:
     def rollback(self) -> None:
         pass
 
+    def get(self, _model, _pk):
+        # 沒有使用者列（不是管理員）也沒有全域配額列，走內建預設配額
+        return None
+
+    def exec(self, _statement):
+        return _FakeExecResult()
+
     def get_bind(self):
         # coordinator 的 VMID 鎖會看 dialect；非 PostgreSQL 只走行程內鎖
         return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
@@ -215,8 +233,13 @@ class _FakeSession:
         return False
 
 
-def _drive_provision(monkeypatch, *, applied: bool) -> tuple[VMRequest, dict]:
-    """跑 coordinator._provision_new_resource 三個階段，回傳申請單與 create_resource 參數。"""
+def _drive_provision(
+    monkeypatch, *, applied: bool, password_hash: str | None = None
+) -> tuple[VMRequest, dict]:
+    """跑 coordinator._provision_new_resource 三個階段，回傳申請單與 create_resource 參數。
+
+    帶 ``password_hash`` 時 plan 模擬自訂密碼：只留雜湊、不留可還原的明文。
+    """
     req = VMRequest(
         id=uuid.uuid4(),
         user_id=uuid.uuid4(),
@@ -236,6 +259,9 @@ def _drive_provision(monkeypatch, *, applied: bool) -> tuple[VMRequest, dict]:
         "ssh_private_key_encrypted": "enc-priv",
         "ssh_public_key": "ssh-ed25519 AAA",
     }
+    if password_hash is not None:
+        plan["password_hash"] = password_hash
+        plan["password_custom"] = True
     captured: dict[str, Any] = {}
 
     monkeypatch.setattr(provisioning_service, "plan_provision", lambda **kw: plan)
@@ -271,8 +297,12 @@ def _drive_provision(monkeypatch, *, applied: bool) -> tuple[VMRequest, dict]:
         "link_ip_to_resource",
         lambda *a, **kw: False,
     )
-    from app.services.resource import reset_service
+    from app.services.resource import quota_service, reset_service
 
+    # 建置前的配額檢查要查 PVE 上的現有機器；假資料上沒有任何機器
+    monkeypatch.setattr(
+        quota_service.proxmox_service, "list_all_resources", lambda **_kw: []
+    )
     monkeypatch.setattr(reset_service, "ensure_init_snapshot", lambda vmid: True)
 
     coordinator._provision_new_resource(session=_FakeSession(), request=req)
@@ -286,13 +316,41 @@ def test_provision_stores_applied_password_and_clears_request_copy(
 
     assert captured["vmid"] == 480
     assert decrypt_value(captured["login_password_encrypted"]) == "Abc23456789x"
+    # 已套用就不留待套用副本
+    assert captured["login_password_pending_encrypted"] is None
+    assert captured["login_password_pending_hash"] is None
     # 申請單不再保留可逆副本
     assert req.password is None
     assert req.provisioning_status == VMProvisioningStatus.completed
 
 
-def test_provision_without_applied_password_stores_nothing(monkeypatch) -> None:
+def test_provision_unapplied_password_is_stored_as_pending(monkeypatch) -> None:
     req, captured = _drive_provision(monkeypatch, applied=False)
 
     assert captured["login_password_encrypted"] is None
+    assert captured["login_password_hash"] is None
+    # 沒寫進機器時，系統代發密碼要存成待套用，供下次開機補設
+    assert (
+        decrypt_value(captured["login_password_pending_encrypted"])
+        == "Abc23456789x"
+    )
+    assert captured["login_password_pending_hash"] is None
     assert req.password is None
+    assert req.provisioning_status == VMProvisioningStatus.completed
+
+
+def test_provision_unapplied_custom_password_hash_is_stored_as_pending(
+    monkeypatch,
+) -> None:
+    password_hash = "$6$testsalt$pendinghashvalue"
+    req, captured = _drive_provision(
+        monkeypatch, applied=False, password_hash=password_hash
+    )
+
+    assert captured["login_password_encrypted"] is None
+    assert captured["login_password_hash"] is None
+    # 自訂密碼只留雜湊：未套用時存成待套用雜湊，不存可還原的明文
+    assert captured["login_password_pending_hash"] == password_hash
+    assert captured["login_password_pending_encrypted"] is None
+    assert req.password is None
+    assert req.password_hash is None

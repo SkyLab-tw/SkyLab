@@ -171,12 +171,16 @@ def class_end_at(end_date: date, slots: Sequence[Slot], timezone: tzinfo) -> dat
     沒有任何時段的班級沒有下課時間可言，結束日過完就到期。
     """
     if not slots:
-        local = datetime.combine(end_date + timedelta(days=1), time.min, tzinfo=timezone)
-    else:
-        local = datetime.combine(
-            end_date, max(slot.end_time for slot in slots), tzinfo=timezone
-        )
-    return local.astimezone(UTC)
+        return datetime.combine(
+            end_date + timedelta(days=1), time.min, tzinfo=timezone
+        ).astimezone(UTC)
+    # 先把每個時段的下課時刻換成 UTC 再取最大值：日光節約跳時日，當地時刻
+    # 較晚的下課時間換成 UTC 後不一定最晚（落在跳過的那一小時裡的時刻會
+    # 以跳時前的偏移換算，比跳時之後的時刻更晚）。
+    return max(
+        datetime.combine(end_date, slot.end_time, tzinfo=timezone).astimezone(UTC)
+        for slot in slots
+    )
 
 
 def session_for_now(
@@ -269,19 +273,31 @@ def _boot_windows(
     by_day = _slots_by_weekday(slots)
     lead = timedelta(minutes=lead_minutes)
     grace = timedelta(minutes=grace_minutes)
-    current: tuple[datetime, datetime] | None = None
+    # 先把每個時段換成 UTC 區間再依 UTC 起點排序：日光節約跳時日，當地
+    # 時刻較早的時段（落在跳過的那一小時裡，以跳時前的偏移換算）換成
+    # UTC 後可能比當地較晚的時段還晚，依當地順序合併會漏掉後一段的開頭。
+    # 換成 UTC 後迄點早於起點的區間（起點在跳過的那一小時、迄點在跳時
+    # 之後）要先取兩端的較小值與較大值當作起迄點，再減 lead、加 grace；
+    # 先套緩衝再對調，緩衝會加到錯誤的一端，時段可能完全錯過上課。
+    intervals: list[tuple[datetime, datetime]] = []
     day = max(start_date, from_date)
     while day <= end_date:
         for _index, slot in by_day.get(day.weekday(), ()):
-            start = datetime.combine(day, slot.start_time, tzinfo=timezone).astimezone(UTC) - lead
-            end = datetime.combine(day, slot.end_time, tzinfo=timezone).astimezone(UTC) + grace
-            if current is not None and start <= current[1]:
-                current = (current[0], max(current[1], end))
-                continue
-            if current is not None:
-                yield current
-            current = (start, end)
+            raw_start = datetime.combine(day, slot.start_time, tzinfo=timezone).astimezone(UTC)
+            raw_end = datetime.combine(day, slot.end_time, tzinfo=timezone).astimezone(UTC)
+            start = min(raw_start, raw_end) - lead
+            end = max(raw_start, raw_end) + grace
+            intervals.append((start, end))
         day += timedelta(days=1)
+    intervals.sort(key=lambda interval: (interval[0], interval[1]))
+    current: tuple[datetime, datetime] | None = None
+    for start, end in intervals:
+        if current is not None and start <= current[1]:
+            current = (min(current[0], start), max(current[1], end))
+            continue
+        if current is not None:
+            yield current
+        current = (start, end)
     if current is not None:
         yield current
 

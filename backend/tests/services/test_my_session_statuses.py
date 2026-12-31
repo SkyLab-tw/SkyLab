@@ -51,7 +51,11 @@ def env(monkeypatch: pytest.MonkeyPatch):
 
         def policy(*, session: Any) -> SimpleNamespace:
             calls["policy"] += 1
-            return SimpleNamespace(practice_warning_minutes=10, expiry_warning_hours=24)
+            return SimpleNamespace(
+                practice_session_hours=3,
+                practice_warning_minutes=10,
+                expiry_warning_hours=24,
+            )
 
         monkeypatch.setattr(
             svc,
@@ -60,6 +64,18 @@ def env(monkeypatch: pytest.MonkeyPatch):
         )
         monkeypatch.setattr(svc, "get_schedule_policy", policy)
         monkeypatch.setattr(svc, "end_read_transaction", release)
+
+        def window_request(
+            *, session: Any, vmid: int, source_request_id: Any = None
+        ) -> None:
+            # 沒有核准使用時段：can_extend 只看兩段上限，不因時段被擋
+            assert session is not None
+            assert isinstance(vmid, int)
+            return None
+
+        monkeypatch.setattr(
+            svc.vm_request_repo, "get_window_request_for_vmid", window_request
+        )
         return calls
 
     return install
@@ -76,6 +92,8 @@ def test_only_running_machines_are_reported_with_one_listing(env) -> None:
     assert [s.vmid for s in statuses] == [100]
     assert statuses[0].should_warn is True
     assert statuses[0].warn_reason == "auto_stop"
+    # 沒有核准時段、關機時間還沒到兩段上限：仍可延長
+    assert statuses[0].can_extend is True
     assert calls == {"listing": 1, "policy": 1, "released": 1}
 
 
@@ -88,6 +106,44 @@ def test_auto_stop_warning_never_counts_down_to_zero_minutes(env, auto_stop_in_m
 
     assert statuses[0].warn_reason == "auto_stop"
     assert statuses[0].minutes_until_stop == 1
+
+
+def test_statuses_carry_name_and_type_from_the_pve_listing(env) -> None:
+    # 警告對話框靠名稱辨識機器；清單查詢要把 PVE 條目的 name／type 原樣帶回，
+    # 容器不能被寫成 VM，名稱也要還原 Punycode
+    env(
+        [_resource(100, auto_stop_in_min=5), _resource(101)],
+        {
+            100: {
+                "status": "running",
+                "name": "xn--fsq.com",
+                "type": "lxc",
+            },
+            101: {"status": "running", "name": "student-pc-02", "type": "qemu"},
+        },
+    )
+
+    statuses = svc.list_my_session_statuses(session=object(), user_id="u1")  # type: ignore[arg-type]
+
+    # xn--fsq 是單一中文字元的 Punycode，顯示時要還原成 Unicode（比照資源清單）
+    assert statuses[0].name is not None
+    assert not statuses[0].name.startswith("xn--")
+    assert statuses[0].name.endswith(".com")
+    assert statuses[0].resource_type == "lxc"
+    assert statuses[1].name == "student-pc-02"
+    assert statuses[1].resource_type == "qemu"
+
+
+def test_statuses_without_pve_name_or_type_report_none(env) -> None:
+    env(
+        [_resource(100, auto_stop_in_min=5)],
+        {100: {"status": "running"}},
+    )
+
+    statuses = svc.list_my_session_statuses(session=object(), user_id="u1")  # type: ignore[arg-type]
+
+    assert statuses[0].name is None
+    assert statuses[0].resource_type is None
 
 
 def test_user_without_machines_skips_pve(env) -> None:

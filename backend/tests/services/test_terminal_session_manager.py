@@ -581,3 +581,65 @@ class TestSlowViewers:
         await eventually(lambda: healthy.output == b"OK012345")
         assert h.manager.has_session(VMID)
         assert not h.upstreams[0].closed
+
+    async def test_resize_while_viewer_queue_is_full_waits_for_it_to_catch_up(
+        self, h: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(module, "_SUBSCRIBER_QUEUE_SIZE", 2)
+        student, _student_task = await h.attach(events=True)
+        teacher, teacher_task = await h.attach(events=True)
+        teacher.freeze()
+        for number in range(4):
+            h.upstreams[0].feed(b"%d" % number)
+        # 讓上游把老師的佇列塞滿並停在等它消化；此時調整大小不能把老師踢掉
+        await asyncio.sleep(0.05)
+
+        student.say("1:80:24:")
+        student.say("1:120:40:")
+        await eventually(
+            lambda: h.upstreams[0].typed() == ["1:80:24:", "1:120:40:"]
+        )
+        await asyncio.sleep(0.05)
+        assert not teacher_task.done()
+
+        teacher.unfreeze()
+        await eventually(
+            lambda: teacher.output == b"OK0123"
+            and teacher.events == [{"type": "size", "cols": 120, "rows": 40}]
+        )
+        assert not teacher_task.done()
+        assert h.manager.has_session(VMID)
+        assert not h.upstreams[0].closed
+
+    async def test_queued_resize_does_not_overwrite_a_newer_pending_resize(
+        self, h: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(module, "_SUBSCRIBER_QUEUE_SIZE", 2)
+        student, _student_task = await h.attach(events=True)
+        teacher, teacher_task = await h.attach(events=True)
+        teacher.freeze()
+        # 讓寫入迴圈停在送第一筆輸出的途中，佇列是空的
+        h.upstreams[0].feed(b"0")
+        await asyncio.sleep(0.05)
+        # 佇列還有空間時先送一次調整，之後再塞滿佇列、送較新的調整
+        student.say("1:80:24:")
+        await eventually(lambda: h.upstreams[0].typed() == ["1:80:24:"])
+        await asyncio.sleep(0.05)
+        h.upstreams[0].feed(b"1")
+        await asyncio.sleep(0.05)
+        student.say("1:120:40:")
+        await eventually(
+            lambda: h.upstreams[0].typed() == ["1:80:24:", "1:120:40:"]
+        )
+        await asyncio.sleep(0.05)
+        assert not teacher_task.done()
+
+        teacher.unfreeze()
+        await eventually(
+            lambda: teacher.output == b"OK01"
+            and bool(teacher.events)
+            and teacher.events[-1] == {"type": "size", "cols": 120, "rows": 40}
+        )
+        assert not teacher_task.done()
+        assert h.manager.has_session(VMID)
+        assert not h.upstreams[0].closed

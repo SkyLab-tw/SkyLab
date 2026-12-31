@@ -206,3 +206,38 @@ def test_peer_policy_rich_dataflow_violations() -> None:
     # The declared peer path is read via chained ``.get`` calls.
     assert not any("未從 runtime_context.peers" in issue for issue in issues)
     assert not any("未限定宣告的 peer" in issue for issue in issues)
+
+
+_LISTCOMP_PEER_SCRIPT = """
+import json
+from pathlib import Path
+
+
+def _collect_0():
+    context = json.loads(Path("runtime_context.json").read_text())
+    peer = context["peers"]["web"]
+    resolution_status = peer["resolution_status"]
+    ip_address = peer["ip_address"]
+    if resolution_status != "ready":
+        return "unavailable"
+    argv = json.loads('["ping", "-c", "4", "{{peer.ip}}"]')
+    argv = [ip_address if value == "{{peer.ip}}" else value for value in argv]
+    if not command_available(argv[0]):
+        return None
+    return run_command(argv, 30)
+
+
+def _collect_1():
+    argv = json.loads('["hostname"]')
+    if not command_available(argv[0]):
+        return None
+    return run_command(argv, 30)
+""".strip()
+
+
+def test_peer_policy_allows_listcomp_ping_argv_and_plain_command_in_other_function() -> None:
+    """舊版編譯器用 json.loads＋ListComp 產生 ping argv，政策應認得第一個
+    元素仍是 ping；另一個函式的一般 command 不應被同名 argv 汙染。"""
+    result = check_peer_runtime_policy(_LISTCOMP_PEER_SCRIPT, _peer_snapshot())
+
+    assert result["approved"] is True, result["issues"]

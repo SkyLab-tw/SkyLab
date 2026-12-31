@@ -288,10 +288,6 @@ def test_more_disk_overcommit_never_leaves_less_room(
     assert high.allocatable_disk_bytes >= low.allocatable_disk_bytes
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="headroom 以 int(超賣後核數) 計算，倍率跨過整數核時可分配 vCPU 反而變少",
-)
 @example(
     node=NodeSnapshot(node="pve1", status="online", maxcpu=1, cpu_ratio=0.0),
     ratios=[1.99, 2.0],
@@ -305,9 +301,9 @@ def test_more_cpu_overcommit_never_leaves_less_room(
 ) -> None:
     """CPU 超賣倍率調高，可分配的 vCPU 只會變多或不變。
 
-    反例：1 核、使用率 0 的節點，倍率 1.99 時可分配 1.89 vCPU，調到 2.0 反而
-    只剩 1.8。``_safe_available_float`` 拿 ``int(effective_total_cpu)`` 算 10%
-    保留量，倍率一跨過整數核，保留量就跳一整級（0.1 核），而可用量只多了一點點。
+    Regression：保留量曾以 ``int(effective_total_cpu)`` 計算，1 核、使用率 0
+    的節點倍率 1.99 時可分配 1.89 vCPU，調到 2.0 反而只剩 1.8。保留量改以
+    未取整的超賣後核數計算後，倍率調高永遠不會讓可分配量變少。
     """
     low, high = (
         advisor.build_node_capacities(

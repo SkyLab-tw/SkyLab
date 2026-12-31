@@ -44,6 +44,8 @@ def test_student_gets_every_assigned_course_machine_in_role_order(monkeypatch) -
         class_id=teaching_class.id,
         user_id=student_id,
     )
+    # 先建 sort_order 較大的「操作主機」，再建 sort_order 較小的「資料庫主機」：
+    # 建立順序與名稱順序都讓「操作主機」排前面，只有依 sort_order 才會資料庫在前。
     main_node = TeachingClassMachineNode(
         class_id=teaching_class.id,
         node_key="main",
@@ -53,7 +55,7 @@ def test_student_gets_every_assigned_course_machine_in_role_order(monkeypatch) -
         cpu=2,
         memory_mb=2048,
         disk_gb=20,
-        sort_order=1,
+        sort_order=2,
     )
     database_node = TeachingClassMachineNode(
         class_id=teaching_class.id,
@@ -64,7 +66,7 @@ def test_student_gets_every_assigned_course_machine_in_role_order(monkeypatch) -
         cpu=1,
         memory_mb=1024,
         disk_gb=10,
-        sort_order=2,
+        sort_order=1,
     )
     session.add(enrollment)
     session.add(main_node)
@@ -90,8 +92,8 @@ def test_student_gets_every_assigned_course_machine_in_role_order(monkeypatch) -
         class_id=teaching_class.id,
     )
 
-    assert [machine.name for machine in machines] == ["操作主機", "資料庫主機"]
-    assert machines[0].vmid == 218
-    assert machines[0].public_url == "https://linux-a-sabc-main.lab.example.edu"
-    assert machines[1].vmid is None
-    assert machines[1].status == "pending"
+    assert [machine.name for machine in machines] == ["資料庫主機", "操作主機"]
+    assert machines[0].vmid is None
+    assert machines[0].status == "pending"
+    assert machines[1].vmid == 218
+    assert machines[1].public_url == "https://linux-a-sabc-main.lab.example.edu"

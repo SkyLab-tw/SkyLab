@@ -35,24 +35,23 @@ _RANKED = """
             first_value(id) OVER (
                 PARTITION BY session_id, student_id
                 ORDER BY updated_at DESC, id DESC
-            ) AS keep_id
+            ) AS keep_id,
+            max(ready_at) OVER (PARTITION BY session_id, student_id) AS group_ready_at
         FROM teacher_judge_student_submissions
         WHERE session_id IS NOT NULL
     )
 """
 
 
-def upgrade() -> None:
-    op.add_column(_TABLE, sa.Column("session_id", sa.Uuid(), nullable=True))
-    op.execute(
-        """
-        UPDATE teacher_judge_student_submissions AS s
-        SET session_id = a.session_id
-        FROM teacher_judge_script_artifacts AS a
-        WHERE a.id = s.artifact_id
-        """
-    )
-    # 合併：先把其他筆的完成項目搬到要保留的那筆，再刪掉其他筆
+def _merge_duplicate_submissions() -> None:
+    """合併同一學生在同一對話的多筆回報：保留最近更新的那筆，完成項目取聯集。
+
+    順序：先把其他筆的完成項目搬到要保留的那筆，接著重算保留筆的
+    ``ready_at``，最後刪掉其他筆。重算的規則：保留筆的 ``ready_at`` 為空
+    但同一組裡有筆已經就緒時，沿用那組最大的 ``ready_at``——項目已取聯集，
+    學生在舊版腳本上完成的項目不會因為合併就消失。保留筆已經有
+    ``ready_at`` 時不動它。
+    """
     op.execute(
         _RANKED
         + """
@@ -67,11 +66,34 @@ def upgrade() -> None:
     op.execute(
         _RANKED
         + """
-        DELETE FROM teacher_judge_student_submissions AS s
-        USING ranked
-        WHERE s.id = ranked.id AND ranked.id <> ranked.keep_id
+        UPDATE teacher_judge_student_submissions AS s
+        SET ready_at = ranked.group_ready_at
+        FROM ranked
+        WHERE s.id = ranked.keep_id
+            AND s.ready_at IS NULL
+            AND ranked.group_ready_at IS NOT NULL
         """
     )
+    op.execute(
+        _RANKED
+        + """
+        DELETE FROM teacher_judge_student_submissions
+        WHERE id IN (SELECT id FROM ranked WHERE id <> keep_id)
+        """
+    )
+
+
+def upgrade() -> None:
+    op.add_column(_TABLE, sa.Column("session_id", sa.Uuid(), nullable=True))
+    op.execute(
+        """
+        UPDATE teacher_judge_student_submissions AS s
+        SET session_id = a.session_id
+        FROM teacher_judge_script_artifacts AS a
+        WHERE a.id = s.artifact_id
+        """
+    )
+    _merge_duplicate_submissions()
 
     op.drop_constraint(_OLD_UNIQUE, _TABLE, type_="unique")
     op.drop_constraint(_ARTIFACT_FK, _TABLE, type_="foreignkey")

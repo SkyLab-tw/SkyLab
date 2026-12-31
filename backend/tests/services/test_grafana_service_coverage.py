@@ -68,6 +68,46 @@ async def test_session_lookup_failure_returns_no_headers() -> None:
     assert grafana_service._AuthCache.entries == {}
 
 
+async def test_invalid_sub_never_queries_the_database() -> None:
+    """sub 不是合法 UUID 時直接回空 dict，不該去查資料庫。"""
+
+    class _CountingSession:
+        def __init__(self) -> None:
+            self.gets = 0
+
+        def get(self, _model: Any, _ident: Any) -> None:
+            self.gets += 1
+            return None
+
+    session = _CountingSession()
+    headers = await grafana_service.resolve_proxy_headers(
+        session, _token(_user(), sub="not-a-uuid")  # type: ignore[arg-type]
+    )
+    assert headers == {}
+    assert session.gets == 0
+
+
+async def test_database_failure_propagates_and_logs_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """資料庫錯誤不是無效 token：要往外拋並記 ERROR，不能只記 debug 回空 dict。"""
+
+    class _FailingSession:
+        def get(self, _model: Any, _ident: Any) -> None:
+            raise RuntimeError("connection pool exhausted")
+
+    errors: list[str] = []
+    monkeypatch.setattr(
+        grafana_service.logger, "error", lambda msg, *a, **k: errors.append(msg)
+    )
+    with pytest.raises(RuntimeError, match="connection pool exhausted"):
+        await grafana_service.resolve_proxy_headers(
+            _FailingSession(), _token(_user())  # type: ignore[arg-type]
+        )
+    assert errors
+    assert grafana_service._AuthCache.entries == {}
+
+
 async def test_full_cache_of_live_entries_is_cleared(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

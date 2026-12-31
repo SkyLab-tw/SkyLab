@@ -3,7 +3,9 @@ from datetime import date, time
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
+from app.core.i18n import t
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import BatchProvisionJobStatus, TeachingClassWeek
 from app.schemas.course_environment import (
@@ -141,7 +143,43 @@ def test_full_capacity_preview_checks_cluster_and_ip(monkeypatch):
     assert result["ready"] is True
     assert result["cluster_checked"] is True
     assert result["issues"] == []
+    assert result["available_ips"] == 20
+    assert result["ip_count"] == 3
     assert result["placement_plan"]["pve1"]["machines"] == 3
+
+
+def test_full_capacity_preview_reports_insufficient_ips(monkeypatch):
+    """可用 IP 少於需求時，預檢要直接擋下，不能等送出建機才在保留 IP 時失敗。"""
+    nodes = [
+        SimpleNamespace(
+            cpu=2,
+            memory_mb=2048,
+            disk_gb=20,
+            network="lab-net",
+        )
+    ]
+    students = [
+        SimpleNamespace(user_id=uuid.uuid4(), status="active") for _ in range(3)
+    ]
+    monkeypatch.setattr(
+        class_capacity_service.ip_management_service,
+        "get_ip_stats",
+        lambda _session: {"available": 2},
+    )
+
+    result = class_capacity_service.preview(
+        object(),
+        nodes=nodes,
+        students=students,
+        check_cluster=False,
+    )
+
+    assert result["ready"] is False
+    assert result["available_ips"] == 2
+    assert result["ip_count"] == 3
+    assert result["issues"] == [
+        t("class_capacity.ip_insufficient", required=3, available=2)
+    ]
 
 
 def test_full_capacity_preview_reports_cluster_issue(monkeypatch):
@@ -273,7 +311,13 @@ def test_sync_scope_rules_removes_stale_rules_from_a_previous_vmid(monkeypatch):
     prefix = class_network_service.COMMENT_PREFIX
     existing = {
         101: [
-            {"pos": 0, "comment": f"{prefix}abc12345:101>102:any"},
+            {
+                "pos": 0,
+                "comment": f"{prefix}abc12345:101>102:any",
+                "type": "out",
+                "action": "ACCEPT",
+                "enable": 1,
+            },
             {"pos": 1, "comment": f"{prefix}abc12345:101>999:any"},  # 舊 vmid 的殘留
             {"pos": 2, "comment": "SkyLab:block-extra:10.0.0.0/8"},  # 別人的規則
         ],
@@ -281,10 +325,15 @@ def test_sync_scope_rules_removes_stale_rules_from_a_previous_vmid(monkeypatch):
     created: list[dict] = []
     deleted: list[tuple[int, int]] = []
 
+    def _found(vmid, *, strict):
+        # strict 是為了不把列不出清單的連線上的機器當成已刪除
+        assert strict is True
+        return {"node": "pve1", "type": "qemu", "vmid": vmid}
+
     monkeypatch.setattr(
         class_network_service.proxmox_service,
         "find_resource",
-        lambda vmid, **_kwargs: {"node": "pve1", "type": "qemu", "vmid": vmid},
+        _found,
     )
     monkeypatch.setattr(
         class_network_service.firewall_service,
@@ -322,10 +371,15 @@ def test_sync_scope_rules_removes_stale_rules_from_a_previous_vmid(monkeypatch):
 def test_sync_scope_rules_cleans_machines_that_lost_every_edge(monkeypatch):
     prefix = class_network_service.COMMENT_PREFIX
     deleted: list[tuple[int, int]] = []
+
+    def _found(vmid, *, strict):
+        assert strict is True
+        return {"node": "pve1", "type": "qemu", "vmid": vmid}
+
     monkeypatch.setattr(
         class_network_service.proxmox_service,
         "find_resource",
-        lambda vmid, **_kwargs: {"node": "pve1", "type": "qemu", "vmid": vmid},
+        _found,
     )
     monkeypatch.setattr(
         class_network_service.firewall_service,
@@ -346,7 +400,12 @@ def test_sync_scope_rules_cleans_machines_that_lost_every_edge(monkeypatch):
 
 
 def test_sync_scope_rules_skips_machines_that_no_longer_exist(monkeypatch):
-    def gone(_vmid, **_kwargs):
+    seen_strict: list[bool] = []
+
+    def gone(_vmid, *, strict=False):
+        # 只有 strict 查詢才能分辨「機器真的不在」與「連線列不出清單」；
+        # 拿掉 strict 時，斷線連線上的機器會被當成已刪除而略過。
+        seen_strict.append(strict)
         raise NotFoundError("not found")
 
     monkeypatch.setattr(class_network_service.proxmox_service, "find_resource", gone)
@@ -356,6 +415,7 @@ def test_sync_scope_rules_skips_machines_that_no_longer_exist(monkeypatch):
         scope_vmids={404},
         planned=[],
     ) == []
+    assert seen_strict == [True]
 
 
 def _plan(monkeypatch, protocol, port):
@@ -412,7 +472,7 @@ def test_ensure_firewall_enabled_restores_a_weakened_inbound_policy(monkeypatch)
     applied: list[dict] = []
     monkeypatch.setattr(
         firewall_service,
-        "get_firewall_options",
+        "_read_firewall_options",
         lambda _node, _vmid, _type: {"enable": 1, "policy_in": "ACCEPT"},
     )
     monkeypatch.setattr(
@@ -433,7 +493,7 @@ def test_ensure_firewall_enabled_leaves_a_healthy_machine_alone(monkeypatch):
     applied: list[dict] = []
     monkeypatch.setattr(
         firewall_service,
-        "get_firewall_options",
+        "_read_firewall_options",
         lambda _node, _vmid, _type: {"enable": 1},
     )
     monkeypatch.setattr(
@@ -489,6 +549,40 @@ def test_course_environment_accepts_template_and_custom_nodes_with_three_node_li
     assert body.nodes[0].source_template_id is None
     assert body.nodes[1].source_template_id == template_id
     assert body.edges[0].port == 443
+
+    def _template_node(node_key: str, name: str) -> EnvironmentNodeIn:
+        return EnvironmentNodeIn(
+            node_key=node_key,
+            source_type="template",
+            source_template_id=uuid.uuid4(),
+            name=name,
+            role="server",
+            resource_type="qemu",
+            cpu=2,
+            memory_mb=4096,
+            disk_gb=30,
+        )
+
+    three = EnvironmentCreate(
+        name="Three Nodes",
+        nodes=[
+            _template_node("a", "A"),
+            _template_node("b", "B"),
+            _template_node("c", "C"),
+        ],
+    )
+    assert len(three.nodes) == 3
+
+    with pytest.raises(ValidationError):
+        EnvironmentCreate(
+            name="Four Nodes",
+            nodes=[
+                _template_node("a", "A"),
+                _template_node("b", "B"),
+                _template_node("c", "C"),
+                _template_node("d", "D"),
+            ],
+        )
 
 
 def test_custom_vm_requires_numeric_base_template_vmid():

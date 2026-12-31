@@ -177,8 +177,13 @@ async def test_location_is_never_borrowed_for_a_different_execution_scope(monkey
     steps[0]["collector"]["argv"] = ["python3", "main.py"]
     edit = {"id": item["id"], "check_steps": steps, "detectable": "auto"}
     if change == "node":
+        # Keep the step id: moving to another node changes the execution
+        # scope, so the previous node's absolute location must not be
+        # carried over for a step that still has the same id. The target
+        # node's own step uses a different id so the moved step does not
+        # collide with it on the new node.
         edit["target_node_key"] = "postgresql"
-        steps[0]["id"] = "moved-step"
+        items[0]["check_steps"][0]["id"] = "postgresql-step"
     elif change == "argv":
         steps[0]["collector"]["argv"] = ["python3", "other.py"]
     # A Finalizer regression is repairable; repeating it terminates the retry
@@ -189,5 +194,20 @@ async def test_location_is_never_borrowed_for_a_different_execution_scope(monkey
     if change == "argv":
         assert result.tool_calls[-1]["reason_code"] == "check_plan_contract_invalid"
         assert result.tool_calls[-1]["retryable"] is False
+    if change == "node":
+        # A different node leaves a missing-location partial proposal
+        # instead of a repairable contract error for the lost location.
+        assert result.proposal
+        assert result.proposal[0]["detectable"] == "partial"
+        assert all(
+            call.get("reason_code") != "check_plan_contract_invalid"
+            for call in result.tool_calls
+        )
     if result.proposal:
+        # The relative argv stays exactly as proposed: the finalizer must
+        # not borrow the previous absolute directory, nor add a cwd.
+        assert result.proposal[0]["check_steps"][0]["collector"]["argv"] == [
+            "python3",
+            "main.py",
+        ]
         assert "cwd" not in result.proposal[0]["check_steps"][0]["collector"]

@@ -6,6 +6,7 @@ from collections.abc import Generator
 # CI runners cannot reach Proxmox, so scheduler ticks would time out and
 # block TestClient startup.
 os.environ.setdefault("SCHEDULER_ENABLED", "false")
+os.environ.setdefault("WIREGUARD_RECONCILE_ENABLED", "false")
 
 import pytest
 from fastapi.testclient import TestClient
@@ -33,9 +34,11 @@ from app.main import app
 from app.models import (
     AIAPICredential,
     AIAPIRequest,
+    AIAPIUsage,
     FirewallLayout,
     Resource,
     SpecChangeRequest,
+    TeachingClass,
     User,
     VMRequest,
 )
@@ -198,6 +201,7 @@ def _no_platform_template_db_lookup(
     from app.infrastructure.proxmox import operations
 
     monkeypatch.setattr(operations, "platform_template_vmids", lambda **_: set())
+    monkeypatch.setattr(operations, "_platform_template_nodes", lambda **_: {})
     monkeypatch.setattr(operations, "trashed_template_vmids", lambda **_: set())
     monkeypatch.setattr(
         operations, "clone_source_lock", lambda _vmid, **_: nullcontext()
@@ -244,6 +248,24 @@ def _no_gpu_change_guard_db_lookup(
     monkeypatch.setattr(
         gpu_change_guard, "is_applying", lambda *_args, **_kwargs: False
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_mining_guard_db_lookup(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """開機、重置、快照回滾、備份還原與申請單的自動開機會先查這台機器有沒有因
+    疑似挖礦被暫停。
+
+    很多單元測試傳假的 session，重置與還原的任務本體則自己開應用程式 DB。預設
+    當成沒有；要測這項檢查的測試在模組載入時先取得原函式
+    （``mining_guard.hold_status``），再換回去、自己準備資料。
+    """
+    if _uses_application_db(request.node):
+        return
+    from app.services.security import mining_guard
+
+    monkeypatch.setattr(mining_guard, "hold_status", lambda *_args, **_kwargs: None)
 
 
 @pytest.fixture(autouse=True)
@@ -312,9 +334,19 @@ def _no_operation_lease_for_test_doubles(
                 now=now,
             )
         existing = store.get(vmid)
-        if existing is not None and as_utc(existing.expires_at) > now:
-            same_owner = existing.operation == operation and existing.owner == owner
-            if not same_owner:
+        if existing is not None:
+            if as_utc(existing.expires_at) > now:
+                # Same operation and owner renews in place: the pending-task
+                # fence belongs to that attempt and must survive the renewal.
+                if not (
+                    existing.operation == operation and existing.owner == owner
+                ):
+                    return False
+                existing.expires_at = expires_at
+                return True
+            # An expired row is only takeable once its fence is empty, just
+            # like the database upsert's WHERE clause.
+            if getattr(existing, "pending_tasks", "[]") != "[]":
                 return False
         store[vmid] = ResourceOperationLease(
             vmid=vmid, operation=operation, owner=owner, expires_at=expires_at
@@ -350,6 +382,7 @@ def _no_operation_lease_for_test_doubles(
             existing is not None
             and existing.operation == operation
             and existing.owner == owner
+            and getattr(existing, "pending_tasks", "[]") == "[]"
         ):
             store.pop(vmid, None)
 
@@ -374,6 +407,72 @@ def _no_operation_lease_for_test_doubles(
 
 
 @pytest.fixture(autouse=True)
+def _empty_proxmox_registry_for_blocked_db(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Generator[None, None, None]:
+    """單元測試裡應用程式 DB 被 ``_block_unrequested_application_db`` 擋著時，
+    節點與連線的登記查詢預設當成「平台還沒登記任何連線與節點」。
+
+    ``client._node_map_entry`` 與 ``settings.list_enabled_connection_ids`` 讀不到
+    資料庫時改成拋錯（刻意修正，不可改回）；這裡把
+    ``proxmox_node.get_all_nodes`` 與 ``proxmox_connection.get_all_connections``
+    包一層：傳入的 session 綁的是被擋住的應用程式 engine 時回空清單，其餘情況
+    （測試自己的隔離 engine、真的可連線的資料庫、假的 session 物件）呼叫
+    原本的函式。判斷比照 ``_no_operation_lease_for_test_doubles`` 的 ``use_real``。
+    所有使用端都是模組屬性存取或呼叫時匯入，換 repository 模組上的名稱即生效。
+
+    要驗證「資料庫讀不到就拋錯」的測試標 ``real_proxmox_registry``，不套用
+    這個替身。節點對照的行程內快取每個測試開始前（與結束後）清空，避免吃到
+    上一個測試的結果。
+    """
+    from app.infrastructure.proxmox import client as proxmox_client
+    from app.repositories import proxmox_connection as connection_repo
+    from app.repositories import proxmox_node as node_repo
+
+    def _clear_node_map() -> None:
+        with proxmox_client._node_connection_map_lock:
+            proxmox_client._node_connection_map.clear()
+            proxmox_client._node_connection_map_at = 0.0
+
+    _clear_node_map()
+    if request.node.get_closest_marker("real_proxmox_registry"):
+        yield
+        _clear_node_map()
+        return
+
+    real_get_all_nodes = node_repo.get_all_nodes
+    real_get_all_connections = connection_repo.get_all_connections
+
+    def _is_blocked(session) -> bool:
+        if not isinstance(session, Session):
+            return False
+        bind = session.get_bind()
+        bind_engine = getattr(bind, "engine", bind)
+        if bind_engine is not engine:
+            return False
+        current_connect = getattr(engine.connect, "__func__", engine.connect)
+        original_connect = getattr(
+            _APPLICATION_ENGINE_CONNECT, "__func__", _APPLICATION_ENGINE_CONNECT
+        )
+        return current_connect is not original_connect
+
+    def get_all_nodes(session, *args, **kwargs):
+        if _is_blocked(session):
+            return []
+        return real_get_all_nodes(session, *args, **kwargs)
+
+    def get_all_connections(session, *args, **kwargs):
+        if _is_blocked(session):
+            return []
+        return real_get_all_connections(session, *args, **kwargs)
+
+    monkeypatch.setattr(node_repo, "get_all_nodes", get_all_nodes)
+    monkeypatch.setattr(connection_repo, "get_all_connections", get_all_connections)
+    yield
+    _clear_node_map()
+
+
+@pytest.fixture(autouse=True)
 def _no_gpu_restore_db_lookup(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -394,6 +493,43 @@ def _no_gpu_restore_db_lookup(
 
     monkeypatch.setattr(
         gpu_change_runner, "restore_intended_gpus", lambda *_args, **_kwargs: None
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_restored_firewall_refresh(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """備份還原之後會清這台的舊防火牆規則，要查應用程式 DB 與 PVE。
+
+    預設當成沒事；要測這一步的測試在模組載入時先取得原函式
+    （``backup_service._refresh_restored_firewall``），再換回去、自己準備資料。
+    """
+    if _uses_application_db(request.node):
+        return
+    from app.services.resource import backup_service
+
+    monkeypatch.setattr(
+        backup_service, "_refresh_restored_firewall", lambda *_args: None
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_trashed_lookup_for_backup_workers(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """備份／還原任務執行時會查這台機器有沒有在資源回收桶裡。
+
+    查詢會自己開應用程式 DB：單元測試預設當成不在回收桶裡，要測這項檢查的
+    測試在自己的 fixture 裡換掉 ``backup_service._is_in_recycle_bin``。
+    只換 backup_service 自己的 helper，不影響其他服務的回收桶查詢。
+    """
+    if _uses_application_db(request.node):
+        return
+    from app.services.resource import backup_service
+
+    monkeypatch.setattr(
+        backup_service, "_is_in_recycle_bin", lambda *_args, **_kwargs: False
     )
 
 
@@ -435,18 +571,12 @@ def _assert_safe_pytest_database_target() -> None:
     if _is_truthy_env(os.getenv("PYTEST_ALLOW_NON_TEST_DB")):
         return
 
-    host = settings.POSTGRES_SERVER.strip().lower()
     db_name = settings.POSTGRES_DB.strip().lower()
 
-    # docker compose test stack hosts (isolated service network); backend
-    # containers reach Postgres through PgBouncer.
-    if host in {"db", "pgbouncer"}:
-        return
-
-    # local hosts are only allowed when DB name clearly indicates test usage
-    if host in {"localhost", "127.0.0.1", "::1"} and any(
-        token in db_name for token in ("test", "pytest", "ci")
-    ):
+    # The host name proves nothing: production backends also reach Postgres
+    # through the ``db`` / ``pgbouncer`` service names. Only a database name
+    # that clearly indicates test usage is allowed, on any host.
+    if any(token in db_name for token in ("test", "pytest", "ci")):
         return
 
     raise RuntimeError(
@@ -530,7 +660,12 @@ def _cleanup_test_data(session: Session) -> None:
 
     # Models with user_id FK (NOT NULL) — delete rows owned by test users only.
     # AuditLog is excluded: ondelete=SET NULL means DB nullifies user_id automatically.
+    # 順序是外鍵決定的：AIAPIUsage.credential_id 沒有 ondelete，刪金鑰前
+    # 必須先刪用量（user_id 的 CASCADE 要到刪使用者才生效，金鑰比使用者先刪）；
+    # 金鑰的 request_id 也沒有 ondelete，金鑰必須先於 AIAPIRequest 刪。
+    # 每個模型刪完就 flush，讓下一個模型的查詢看到刪除結果、順序固定。
     user_owned_models: list[type] = [
+        AIAPIUsage,  # credential_id / 複合外鍵 → ai_api_credentials.id（無 ondelete）
         FirewallLayout,  # user_id NOT NULL, FK → user.id
         AIAPICredential,  # user_id NOT NULL
         AIAPIRequest,  # user_id NOT NULL
@@ -547,6 +682,19 @@ def _cleanup_test_data(session: Session) -> None:
         ).all()
         for row in rows:
             session.delete(row)
+        session.flush()
+
+    # teaching_classes.owner_id 是 RESTRICT（欄位名不是 user_id），
+    # 刪使用者前要先刪測試使用者擁有的班級，子表由資料庫 CASCADE 處理。
+    owned_classes = session.exec(
+        with_trashed(
+            select(TeachingClass).where(
+                col(TeachingClass.owner_id).in_(test_user_ids)
+            )
+        )
+    ).all()
+    for owned_class in owned_classes:
+        session.delete(owned_class)
     session.flush()
 
     # Delete the test users themselves (AuditLog.user_id becomes NULL via DB cascade)

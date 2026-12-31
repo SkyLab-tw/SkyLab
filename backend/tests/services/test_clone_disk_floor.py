@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
+from app.exceptions import ProxmoxError
 from app.models import CourseEnvironment, CourseEnvironmentNode, VMTemplate
 from app.schemas import VMRequestCreate
 from app.services import quick_practice
@@ -97,6 +98,65 @@ def test_custom_vm_falls_back_to_pve_template_size(monkeypatch) -> None:
     )
 
     assert quick_practice._node_disk_gb(Mock(), _node(disk_gb=20)) == 60
+
+
+def test_custom_vm_unreadable_template_size_fails_instead_of_undercounting(
+    monkeypatch,
+) -> None:
+    """PVE 查不到範本大小時不能退回節點填的值記帳：節點 20 GB 配實際 60 GB
+    的範本，記帳值就不能是 20，否則班級容量預檢會放行超賣的班級。"""
+
+    def unreadable(*_args, **_kwargs):
+        raise RuntimeError("PVE timeout")
+
+    monkeypatch.setattr(
+        provisioning_service,
+        "proxmox_service",
+        SimpleNamespace(find_vm_template=unreadable),
+    )
+
+    with pytest.raises(ProxmoxError):
+        provisioning_service.clone_source_disk_gb(Mock(), _node(disk_gb=20))
+
+
+def test_template_disk_floor_gb_raises_when_pve_reports_no_disk_size(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        provisioning_service,
+        "proxmox_service",
+        SimpleNamespace(find_vm_template=lambda _vmid: {"vmid": 9000, "node": "pve1"}),
+    )
+
+    with pytest.raises(ProxmoxError):
+        provisioning_service.template_disk_floor_gb(9000)
+
+
+def test_vm_clone_resize_still_resizes_when_template_size_unreadable(
+    monkeypatch,
+) -> None:
+    """_resize_clone_disk_if_needed 是唯一可以放棄下限的呼叫端：查不到範本
+    大小仍要照舊 resize，縮小會被 PVE 擋下，不可讓整台建機失敗。"""
+    resize = Mock()
+
+    def unreadable(*_args, **_kwargs):
+        raise RuntimeError("node offline")
+
+    monkeypatch.setattr(
+        provisioning_service,
+        "proxmox_service",
+        SimpleNamespace(
+            resize_disk=resize,
+            find_vm_template=unreadable,
+            get_config=lambda *_args, **_kwargs: {
+                "scsi0": "local-lvm:vm-101-disk-0,size=10G"
+            },
+        ),
+    )
+
+    provisioning_service._resize_clone_disk_if_needed("pve1", 101, 9000, 40)
+
+    resize.assert_called_once_with("pve1", 101, "qemu", "scsi0", "40G")
 
 
 def test_custom_lxc_image_has_no_template_floor() -> None:

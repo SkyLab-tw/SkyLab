@@ -13,7 +13,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from app.domain.placement.schemas import NodeCapacity
@@ -86,7 +86,138 @@ def reservations(draw: st.DrawFn) -> list[SimpleNamespace]:
 # ── 月曆與送出檢查一致 ────────────────────────────────────────────────────
 
 
+def _expected_slot_capacities(baseline, reserved, slot_start):
+    """一格的容量，等於該格內所有檢查點（格子起點與格內每筆預約的開始時間）
+    逐筆扣掉生效預約後的逐項最小值——送出檢查（window_checkpoints）看的就是
+    這些點，所以格子要放得下整格，不能只看整點那一刻。"""
+    # 檢查點直接用送出檢查的 window_checkpoints（格子起點加格內每筆預約的
+    # 開始時間），不要在這裡另寫一份集合規則，否則兩邊的定義會慢慢分岔
+    checkpoints = ps.window_checkpoints(
+        start_at=slot_start,
+        end_at=slot_start + timedelta(hours=1),
+        reserved_requests=reserved,
+        normalize_datetime_fn=normalize_datetime,
+    )
+    results = [
+        ps.apply_reserved_requests_to_capacities(
+            baseline_capacities=baseline,
+            reserved_requests=reserved,
+            at_time=checkpoint,
+            normalize_datetime_fn=normalize_datetime,
+            request_capacity_tuple_fn=ps.request_capacity_tuple,
+        )
+        for checkpoint in checkpoints
+    ]
+    expected = []
+    for index, base in enumerate(baseline):
+        merged = results[0][index].model_copy(deep=True)
+        for result in results[1:]:
+            other = result[index]
+            merged.allocatable_cpu_cores = min(
+                merged.allocatable_cpu_cores, other.allocatable_cpu_cores
+            )
+            merged.allocatable_memory_bytes = min(
+                merged.allocatable_memory_bytes, other.allocatable_memory_bytes
+            )
+            # 節點層磁碟是 root fs，兩邊都不扣：預約的磁碟只記在受管儲存區
+            merged.allocatable_disk_bytes = base.allocatable_disk_bytes
+            merged.allocatable_gpu_slots = min(
+                merged.allocatable_gpu_slots, other.allocatable_gpu_slots
+            )
+            # 生效預約的筆數取檢查點最大值（與月曆取逐項最差值同規則）
+            merged.running_resources = max(
+                merged.running_resources, other.running_resources
+            )
+        deducted = (
+            merged.allocatable_cpu_cores != base.allocatable_cpu_cores
+            or merged.allocatable_memory_bytes != base.allocatable_memory_bytes
+            or merged.allocatable_gpu_slots != base.allocatable_gpu_slots
+            or merged.running_resources != base.running_resources
+            # 可用量已是 0 時扣減不會改變數值，但 candidate 仍被重算
+            or any(result[index].candidate != base.candidate for result in results)
+        )
+        if deducted:
+            # 有預約扣過才重算 candidate（同 apply_reserved_requests_to_capacities）
+            ps.refresh_node_candidate(merged)
+        expected.append(merged)
+    return expected
+
+
 @settings(max_examples=150)
+@example(
+    baseline=[
+        NodeCapacity(
+            node="pve1",
+            status="online",
+            gpu_count=2,
+            allocatable_gpu_slots=0,
+            running_resources=0,
+            guest_soft_limit=0,
+            guest_pressure_ratio=0.0,
+            guest_overloaded=False,
+            candidate=False,
+            cpu_ratio=0.0,
+            memory_ratio=0.0,
+            disk_ratio=0.0,
+            physical_cpu_cores=0,
+            total_cpu_cores=64.0,
+            allocatable_cpu_cores=1.01,
+            total_memory_bytes=1073741824,
+            allocatable_memory_bytes=0,
+            total_disk_bytes=4398046511104,
+            allocatable_disk_bytes=0,
+        ),
+        NodeCapacity(
+            node="pve2",
+            status="online",
+            gpu_count=2,
+            allocatable_gpu_slots=0,
+            running_resources=0,
+            guest_soft_limit=0,
+            guest_pressure_ratio=0.0,
+            guest_overloaded=False,
+            candidate=False,
+            cpu_ratio=0.0,
+            memory_ratio=0.0,
+            disk_ratio=0.0,
+            physical_cpu_cores=0,
+            total_cpu_cores=64.0,
+            allocatable_cpu_cores=0.0,
+            total_memory_bytes=1073741824,
+            allocatable_memory_bytes=0,
+            total_disk_bytes=4398046511104,
+            allocatable_disk_bytes=0,
+        ),
+    ],
+    reserved=[
+        SimpleNamespace(
+            vmid=None,
+            start_at=datetime(2027, 3, 1, 0, 1, tzinfo=UTC),
+            end_at=None,
+            assigned_node="pve1",
+            resource_type="vm",
+            cores=None,
+            memory=None,
+            disk_size=None,
+            rootfs_size=None,
+            gpu_mapping_id=None,
+        ),
+        SimpleNamespace(
+            vmid=None,
+            start_at=datetime(2027, 3, 1, 0, 0, tzinfo=UTC),
+            end_at=datetime(2027, 3, 1, 0, 1, tzinfo=UTC),
+            assigned_node="pve1",
+            resource_type="vm",
+            cores=None,
+            memory=None,
+            disk_size=None,
+            rootfs_size=None,
+            gpu_mapping_id=None,
+        ),
+    ],
+    days=1,
+    skip_minutes=0,
+)
 @given(
     baseline=baselines(),
     reserved=reservations(),
@@ -96,10 +227,13 @@ def reservations(draw: st.DrawFn) -> list[SimpleNamespace]:
 def test_calendar_timeline_matches_point_by_point_subtraction(
     baseline, reserved, days: int, skip_minutes: int
 ) -> None:
-    """月曆每一格的容量，等於在那一刻逐筆扣掉生效預約的結果（含無期限、已建機與 naive 時間的預約）。
+    """月曆每一格的容量，等於該格內所有檢查點逐筆扣掉生效預約後的逐項最小值
+    （含無期限、已建機與 naive 時間的預約；非整點開始的預約也扣在它所在的格子）。
 
     Regression: 257a211c3 月曆把沒有結束時間的預約整筆略過，格子顯示有空，
     送出時的容量檢查（無期限一直佔著）卻擋下。已建機的預約兩邊都不扣（dd436ce3 的規則）。
+    @example 固定的一筆 00:00–00:01 與一筆 00:01 起的無期限預約：兩筆永遠不
+    同時生效，00:00 那格只能扣一筆；整格加總會扣兩筆、CPU 從 1.01 算成 0。
     """
     slots = av._availability_slot_starts(
         day_anchor=ANCHOR, days=days, start_anchor=ANCHOR + timedelta(minutes=skip_minutes)
@@ -109,13 +243,7 @@ def test_calendar_timeline_matches_point_by_point_subtraction(
     )
     assert list(timeline) == slots
     for slot in slots:
-        expected = ps.apply_reserved_requests_to_capacities(
-            baseline_capacities=baseline,
-            reserved_requests=reserved,
-            at_time=slot,
-            normalize_datetime_fn=normalize_datetime,
-            request_capacity_tuple_fn=ps.request_capacity_tuple,
-        )
+        expected = _expected_slot_capacities(baseline, reserved, slot)
         actual = timeline[slot]
         assert [item.node for item in actual] == [item.node for item in expected]
         for got, want in zip(actual, expected, strict=True):
@@ -123,6 +251,7 @@ def test_calendar_timeline_matches_point_by_point_subtraction(
             assert got.allocatable_memory_bytes == want.allocatable_memory_bytes
             assert got.allocatable_disk_bytes == want.allocatable_disk_bytes
             assert got.allocatable_gpu_slots == want.allocatable_gpu_slots
+            assert got.running_resources == want.running_resources
             assert got.candidate == want.candidate
 
 
@@ -219,10 +348,10 @@ ratios = st.floats(min_value=0, max_value=5, allow_nan=False)
 
 
 @given(baseline=baselines(), demand=ratios, pressure=ratios, more=ratios)
-def test_slot_adjustment_only_shrinks_and_is_monotone_in_demand(
+def test_slot_adjustment_does_not_shrink_capacities_for_pressure(
     baseline, demand: float, pressure: float, more: float
 ) -> None:
-    """熱門時段只會調低可用量（CPU／記憶體至少留 45%、磁碟至少 55%），需求壓力越高留得越少；候選只會被取消。"""
+    """需求與待審壓力只標示熱門，不縮減可行性容量；調整只回傳複本、不改基準。"""
     snapshot = [item.model_dump() for item in baseline]
     low = av._adjust_node_capacities_for_slot(
         baseline_capacities=baseline, demand_ratio=demand, pending_pressure=pressure
@@ -232,17 +361,14 @@ def test_slot_adjustment_only_shrinks_and_is_monotone_in_demand(
     )
     assert [item.model_dump() for item in baseline] == snapshot
     for before, a, b in zip(baseline, low, high, strict=True):
-        assert round(before.allocatable_cpu_cores * 0.45, 2) <= a.allocatable_cpu_cores
-        assert a.allocatable_cpu_cores <= before.allocatable_cpu_cores
-        assert int(before.allocatable_memory_bytes * 0.45) <= a.allocatable_memory_bytes
-        assert a.allocatable_memory_bytes <= before.allocatable_memory_bytes
-        assert int(before.allocatable_disk_bytes * 0.55) <= a.allocatable_disk_bytes
-        assert a.allocatable_disk_bytes <= before.allocatable_disk_bytes
-        assert b.allocatable_cpu_cores <= a.allocatable_cpu_cores
-        assert b.allocatable_memory_bytes <= a.allocatable_memory_bytes
-        assert b.allocatable_disk_bytes <= a.allocatable_disk_bytes
-        if a.candidate:
-            assert before.candidate
+        assert a is not before
+        assert a.allocatable_cpu_cores == before.allocatable_cpu_cores
+        assert a.allocatable_memory_bytes == before.allocatable_memory_bytes
+        assert a.allocatable_disk_bytes == before.allocatable_disk_bytes
+        assert a.candidate == before.candidate
+        assert b.allocatable_cpu_cores == a.allocatable_cpu_cores
+        assert b.allocatable_memory_bytes == a.allocatable_memory_bytes
+        assert b.allocatable_disk_bytes == a.allocatable_disk_bytes
 
 
 # ── 推薦時段與每日摘要 ────────────────────────────────────────────────────
@@ -258,10 +384,18 @@ def day_slots(draw: st.DrawFn):
     for hour in hours:
         start = datetime(2027, 3, 1, hour, tzinfo=UTC)
         status = draw(st.sampled_from(STATUSES))
+        # limited 有兩種：放得下但熱門（feasible=True）與只放得下一部分
+        # （feasible=False）。兩種都要產生，否則測試永遠看不到不可行的
+        # limited 會不會被推薦；available 一定可行，其餘狀態一定不可行
+        if status == "limited":
+            feasible = draw(st.booleans())
+        else:
+            feasible = status == "available"
         slots.append(
             av.VMRequestAvailabilitySlot(
                 start_at=start, end_at=start + timedelta(hours=1), date=day, hour=hour,
-                within_policy=status != "policy_blocked", feasible=status == "available",
+                within_policy=status != "policy_blocked",
+                feasible=feasible,
                 status=status, label=status, summary=status,
             )
         )
@@ -270,12 +404,18 @@ def day_slots(draw: st.DrawFn):
 
 @given(data=day_slots())
 def test_recommended_slots_are_the_best_available_first(data) -> None:
-    """推薦時段最多 6 個、只從可申請／熱門裡挑、可申請的全排在熱門之前、同狀態依時刻排序。"""
+    """推薦時段最多 6 個、只從可行且可申請／熱門的格子裡挑、可申請的全排在熱門之前、同狀態依時刻排序。"""
     _day, slots = data
     picked = av._pick_recommended_slots(slots)
-    usable = [slot for slot in slots if slot.status in {"available", "limited"}]
+    usable = [
+        slot
+        for slot in slots
+        if slot.feasible and slot.status in {"available", "limited"}
+    ]
     assert len(picked) == min(6, len(usable))
     assert all(slot in usable for slot in picked)
+    # 只放得下一部分的 limited（feasible=False）不可被推薦
+    assert all(slot.feasible for slot in picked)
     order = [(av._STATUS_PRIORITY[slot.status], slot.hour) for slot in picked]
     assert order == sorted(order)
     # 被跳過的可申請時段不會比任何被選中的熱門時段更好
@@ -295,6 +435,39 @@ def test_day_summary_partitions_the_hours(data) -> None:
     assert sorted(hour for bucket in buckets for hour in bucket) == sorted(s.hour for s in slots)
     assert len(summary.best_hours) <= 3
     assert set(summary.best_hours) <= set(summary.available_hours) | set(summary.limited_hours)
+    # best_hours 來自推薦時段，只放得下一部分的 limited 不可出現在裡面
+    feasible_hours = {
+        slot.hour
+        for slot in slots
+        if slot.feasible and slot.status in {"available", "limited"}
+    }
+    assert set(summary.best_hours) <= feasible_hours
+
+
+def test_partial_limited_slot_is_not_recommended() -> None:
+    """只放得下一部分的時段（status=limited、feasible=False）不進推薦與
+    每日摘要的 best_hours；放得下但熱門的 limited（feasible=True）可以。"""
+    day = date(2027, 3, 1)
+
+    def slot(hour: int, status: str, feasible: bool):
+        start = datetime(2027, 3, 1, hour, tzinfo=UTC)
+        return av.VMRequestAvailabilitySlot(
+            start_at=start, end_at=start + timedelta(hours=1), date=day, hour=hour,
+            within_policy=True, feasible=feasible, status=status,
+            label=status, summary=status,
+        )
+
+    slots = [
+        slot(8, "limited", False),
+        slot(9, "available", True),
+        slot(10, "limited", True),
+    ]
+    picked = av._pick_recommended_slots(slots)
+    assert [item.hour for item in picked] == [9, 10]
+    summary = av._summarize_day(day, slots)
+    assert summary.best_hours == [9, 10]
+    # limited 的分類仍按狀態計入，不因不可行就消失
+    assert summary.limited_hours == [8, 10]
 
 
 @given(
@@ -320,13 +493,14 @@ def test_resource_stack_counts_every_machine_once(resources) -> None:
 
 
 @given(
-    start_offset=st.integers(min_value=-60 * 24 * 365, max_value=60 * 24 * 365),
+    start_offset=st.integers(min_value=-60 * 24 * 365, max_value=60 * 24 * 365 * 12),
     length=st.one_of(st.none(), st.integers(min_value=0, max_value=60 * 24 * 365 * 12)),
 )
-def test_window_bounds_reject_too_long_or_too_far_in_the_past(
+def test_window_bounds_reject_too_long_or_out_of_range_start(
     start_offset: int, length: int | None
 ) -> None:
-    """時段超過 3650 天、或開始時間早於現在一天以上就擋下（400）；無期限只檢查開始時間。
+    """時段超過 3650 天、或開始時間早於現在一天以上、晚於現在 3650 天以上就
+    擋下（400）；無期限只檢查開始時間。
 
     距離門檻一分鐘以內的值不判斷，避免測試執行當下的時間差影響結果。
     """
@@ -335,11 +509,13 @@ def test_window_bounds_reject_too_long_or_too_far_in_the_past(
     end = None if length is None else start + timedelta(minutes=length)
     limit = av.MAX_REQUEST_WINDOW_DAYS * 24 * 60
     past_limit = -24 * 60
-    if abs(start_offset - past_limit) <= 1:
+    future_limit = limit
+    if abs(start_offset - past_limit) <= 1 or abs(start_offset - future_limit) <= 1:
         return
     too_long = length is not None and length > limit
     too_early = start_offset < past_limit
-    if too_long or too_early:
+    too_late = start_offset > future_limit
+    if too_long or too_early or too_late:
         with pytest.raises(BadRequestError):
             av.ensure_window_bounds(start_at=start, end_at=end)
     else:

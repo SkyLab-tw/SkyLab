@@ -12,7 +12,7 @@ import pytest
 
 from app.ai.assistant.catalog import can_access, get_routes_for_user
 from app.ai.assistant.flows import all_flows, get_flows_for_user
-from app.ai.assistant.knowledge import catalog_surfaces, page_target
+from app.ai.assistant.knowledge import catalog_surfaces, page_target, page_text_key
 from app.ai.assistant.schemas import GuideStep
 from app.ai.assistant.surfaces import get_surfaces_for_user
 from app.ai.assistant.tools import (
@@ -308,6 +308,11 @@ def test_every_page_button_is_translated(lang: str, monkeypatch) -> None:
     page_keys = {
         key for key in requested if key.startswith(("aiAssistant.page.", "aiAssistant.route."))
     }
+    # /surfaces 的標題不經頁面按鈕（帶參數的畫面沒有按鈕可點），但也要有翻譯；
+    # 併進來才能擋住「新增畫面卻漏翻標題」，兩邊的斷言都照舊
+    for role in UserRole:
+        for surface in get_surfaces_for_user(_user(role), enrolled=True):
+            page_keys.add(page_text_key(surface.id, "title"))
     path = Path(__file__).resolve().parents[1] / "app" / "locales" / lang / "ai_assistant_pages.json"
     catalog = json.loads(path.read_text(encoding="utf-8"))
     assert sorted(page_keys - catalog.keys()) == [], "缺翻譯"
@@ -410,8 +415,11 @@ async def test_show_pages_stops_at_four_buttons_and_says_so() -> None:
             ]
         },
     )
-    # 一次呼叫最多取前四個 id
+    # 一次呼叫最多取前四個 id，第五個被截掉也要回報，模型才知道少了一顆
     assert len(first.result["attached_buttons"]) == MAX_PAGE_BUTTONS
+    assert (first.needs_reply, first.unless_answered) == (True, True)
+    assert [entry["page_id"] for entry in first.result["not_attached"]] == ["account"]
+    assert all(entry["reason"] for entry in first.result["not_attached"])
     assert [page.path for page in toolbox.pages] == [
         "/dashboard",
         "/my-resources",
@@ -422,11 +430,65 @@ async def test_show_pages_stops_at_four_buttons_and_says_so() -> None:
     over = await toolbox.run("show_pages", {"page_ids": ["account"]})
     assert over.needs_reply is True
     assert "error" in over.result and str(MAX_PAGE_BUTTONS) in over.result["error"]
+    assert [entry["page_id"] for entry in over.result["not_attached"]] == ["account"]
     assert len(toolbox.pages) == MAX_PAGE_BUTTONS
-    # 已經附過的再講一次不算錯
+    # 已經附過的再講一次不算錯，但同一批裡沒附上的要回報：只附上一部分時
+    # needs_reply 為 True（比照 already_on_page 用 unless_answered）
     again = await toolbox.run("show_pages", {"page_ids": ["firewall", "account"]})
-    assert again.result == {"attached_buttons": [toolbox.pages[3].title]}
-    assert again.needs_reply is False
+    assert again.result["attached_buttons"] == [toolbox.pages[3].title]
+    assert [entry["page_id"] for entry in again.result["not_attached"]] == ["account"]
+    assert (again.needs_reply, again.unless_answered) == (True, True)
+    assert len(toolbox.pages) == MAX_PAGE_BUTTONS
+
+
+async def test_show_pages_reports_partial_success_for_an_invalid_id() -> None:
+    """一顆附得上、一顆沒有權限或不存在時：已附上的照常，未附上的要回報。"""
+    toolbox = _toolbox(UserRole.student)
+    outcome = await toolbox.run(
+        "show_pages", {"page_ids": ["firewall", "pve-connections", "nope"]}
+    )
+    assert [page.path for page in toolbox.pages] == ["/firewall"]
+    assert outcome.result["attached_buttons"] == [toolbox.pages[0].title]
+    assert [entry["page_id"] for entry in outcome.result["not_attached"]] == [
+        "pve-connections",
+        "nope",
+    ]
+    assert all(entry["reason"] for entry in outcome.result["not_attached"])
+    assert (outcome.needs_reply, outcome.unless_answered) == (True, True)
+
+
+async def test_show_pages_reports_partial_success_when_the_buttons_fill_up() -> None:
+    """分兩次呼叫、合計超過四顆時：這一批附得上的照常，未附上的要回報。"""
+    toolbox = _toolbox()
+    await toolbox.run(
+        "show_pages", {"page_ids": ["dashboard", "my-resources", "my-requests"]}
+    )
+    outcome = await toolbox.run("show_pages", {"page_ids": ["firewall", "account"]})
+    assert [page.path for page in toolbox.pages] == [
+        "/dashboard",
+        "/my-resources",
+        "/my-requests",
+        "/firewall",
+    ]
+    assert outcome.result["attached_buttons"] == [toolbox.pages[3].title]
+    assert [entry["page_id"] for entry in outcome.result["not_attached"]] == [
+        "account"
+    ]
+    assert (outcome.needs_reply, outcome.unless_answered) == (True, True)
+
+
+async def test_show_pages_reports_missing_ids_alongside_already_on_page() -> None:
+    """目前這一頁與無效 id 同一批時：兩種沒附上的都要回報。"""
+    toolbox = _toolbox()
+    toolbox.current_path = "/firewall"
+    outcome = await toolbox.run(
+        "show_pages", {"page_ids": ["firewall", "nope", "my-resources"]}
+    )
+    assert [page.path for page in toolbox.pages] == ["/my-resources"]
+    assert outcome.result["already_on_page"] == ["防火牆"]
+    assert outcome.result["attached_buttons"] == [toolbox.pages[0].title]
+    assert [entry["page_id"] for entry in outcome.result["not_attached"]] == ["nope"]
+    assert (outcome.needs_reply, outcome.unless_answered) == (True, True)
 
 
 @pytest.mark.parametrize(
@@ -439,7 +501,14 @@ async def test_show_pages_refuses_pages_the_user_cannot_be_sent_to(
     toolbox = _toolbox(UserRole.student)
     outcome = await toolbox.run("show_pages", {"page_ids": page_ids})
     assert outcome.needs_reply is True
-    assert set(outcome.result) == {"error"}
+    assert "error" in outcome.result
+    # 傳入的字串 id 都要列進 not_attached 並附原因；沒有字串 id 時只有錯誤
+    string_ids = [item for item in page_ids if isinstance(item, str)]
+    if string_ids:
+        assert [entry["page_id"] for entry in outcome.result["not_attached"]] == string_ids
+        assert all(entry["reason"] for entry in outcome.result["not_attached"])
+    else:
+        assert "not_attached" not in outcome.result
     assert toolbox.pages == []
 
 

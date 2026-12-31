@@ -7,6 +7,7 @@ vncproxy 會 ``set_password`` 逾時；但 cluster/resources 早就回報 runnin
 from __future__ import annotations
 
 import asyncio
+import uuid
 from types import SimpleNamespace
 from typing import Any
 
@@ -129,6 +130,10 @@ def test_console_refused_while_booting(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(ConflictError) as exc_info:
         asyncio.run(
-            vm_routes.get_vm_console(438, {"type": "qemu", "node": "pve", "vmid": 438})
+            vm_routes.get_vm_console(
+                438,
+                {"type": "qemu", "node": "pve", "vmid": 438},
+                SimpleNamespace(id=uuid.uuid4()),  # type: ignore[arg-type]
+            )
         )
     assert exc_info.value.status_code == 409

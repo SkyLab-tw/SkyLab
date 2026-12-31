@@ -15,6 +15,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import exists
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, delete, desc, select
 
 from app.ai.teacher_judge import file_service
@@ -25,6 +27,7 @@ from app.exceptions import NotFoundError
 from app.models import User
 from app.models.base import get_datetime_utc
 from app.models.teacher_judge_file import TeacherJudgeFile
+from app.models.teacher_judge_run_target import TeacherJudgeRunTarget
 from app.models.teacher_judge_script_artifact import (
     TeacherJudgeScriptArtifact,
 )
@@ -69,6 +72,30 @@ def _student_submission(
     ).first()
 
 
+def _locked_student_submission(
+    session: Session,
+    *,
+    session_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> TeacherJudgeStudentSubmission | None:
+    """寫入路徑用的回報列：鎖住並讀資料庫裡的最新值。
+
+    ``populate_existing`` 必要：呼叫端可能已在同一個 session 載入過這列
+    （例如先建好作業清單），只靠 ``with_for_update()`` 不會覆寫已載入
+    物件的屬性，等鎖期間對方寫入的 ``ready_at`` 仍會拿到舊值。鎖到之後
+    才讀項目集合，並行請求才不會互相整批刪除重寫、遺失對方的勾選。
+    """
+    return session.exec(
+        select(TeacherJudgeStudentSubmission)
+        .where(
+            TeacherJudgeStudentSubmission.session_id == session_id,
+            TeacherJudgeStudentSubmission.student_id == user_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).first()
+
+
 def _submission_item_ids(
     session: Session,
     submission: TeacherJudgeStudentSubmission | None,
@@ -93,10 +120,15 @@ def _completion_to_student(
     completed = _submission_item_ids(session, submission)
     completed_item_ids = [item_id for item_id in item_ids if item_id in completed]
     all_completed = bool(item_ids) and len(completed_item_ids) == len(item_ids)
+    # 檢查表重新製作後項目可能變少，學生不需要再寫一次就已全部完成；
+    # 此時 ready_at 還沒重算，退回最後一次寫入的時間（已寫入時 ready_at 優先）。
+    ready_at = None
+    if all_completed and submission is not None:
+        ready_at = submission.ready_at or submission.updated_at
     return CourseAICompletionStudent(
         completed=all_completed,
         completed_item_ids=completed_item_ids,
-        ready_at=(submission.ready_at if submission and all_completed else None),
+        ready_at=ready_at,
     )
 
 
@@ -105,11 +137,33 @@ def _requested_item_id(run: TeacherJudgeScriptRun) -> str | None:
     return str(value) if value else None
 
 
-def _target_for_student(
+_TERMINAL_TARGET_STATUSES = {"completed", "failed", "cancelled"}
+
+
+def _student_target_row(
+    session: Session, run: TeacherJudgeScriptRun, user_id: uuid.UUID
+) -> TeacherJudgeRunTarget | None:
+    """只查該學生的 target 列，不載入全班的結果。"""
+    return session.exec(
+        select(TeacherJudgeRunTarget)
+        .where(
+            TeacherJudgeRunTarget.run_id == run.id,
+            TeacherJudgeRunTarget.student_id == str(user_id),
+            col(TeacherJudgeRunTarget.status).in_(_TERMINAL_TARGET_STATUSES),
+        )
+        .order_by(col(TeacherJudgeRunTarget.vmid), col(TeacherJudgeRunTarget.id))
+    ).first()
+
+
+def _target_from_results_document(
     run: TeacherJudgeScriptRun, user_id: uuid.UUID
 ) -> dict[str, Any]:
-    """Return only the result target owned by the requested student."""
+    """從 run 的結果文件找本人的 target，不查資料庫。
 
+    沒有 target_records 的舊 run 用 ``target_results_json``；有列但
+    ``student_id`` 欄位沒有這位學生（例如只有 user 快照）時，掃描全部
+    列保留舊行為。
+    """
     raw_targets = (run.results_document or {}).get("targets")
     if isinstance(raw_targets, list):
         for raw_target in raw_targets:
@@ -137,6 +191,28 @@ def _target_for_student(
     ):
         return raw_targets[0]
     return {}
+
+
+def _target_for_student(
+    run: TeacherJudgeScriptRun,
+    user_id: uuid.UUID,
+    session: Session | None = None,
+    *,
+    prefetched: dict[uuid.UUID, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Return only the result target owned by the requested student."""
+
+    if prefetched is not None:
+        # 已用一次查詢取回本人的全部 target：命中就直接用，沒命中代表
+        # 本人沒有終態 target 列（例如舊 run），只走結果文件、不再查庫。
+        if run.id in prefetched:
+            return prefetched[run.id]
+        return _target_from_results_document(run, user_id)
+    if session is not None:
+        row = _student_target_row(session, run, user_id)
+        if row is not None:
+            return row.to_result()
+    return _target_from_results_document(run, user_id)
 
 
 def _teacher_review(target: dict[str, Any]) -> tuple[str, dict[str, str]]:
@@ -237,9 +313,7 @@ def _script_checks(
             if str(check.get("evidence") or "").strip()
         )
         if incomplete:
-            evidence = (
-                "檢查結果不完整，部分步驟未回傳結果，請重新執行檢查。\n" + evidence
-            )
+            evidence = t("course.ai_check_incomplete_partial") + "\n" + evidence
         return [
             CourseAICheckItemStudent(
                 item_id=item_id,
@@ -298,10 +372,18 @@ def _check_to_student(
     user_id: uuid.UUID,
     artifact: TeacherJudgeScriptArtifact | None = None,
     item_id: str | None = None,
+    session: Session | None = None,
+    target: dict[str, Any] | None = None,
+    targets_by_run: dict[uuid.UUID, dict[str, Any]] | None = None,
 ) -> CourseAICheckStudent:
     """Project one run down to the feedback that belongs on a student page."""
 
-    target = _target_for_student(run, user_id)
+    if target is None:
+        target = (
+            _target_for_student(run, user_id, prefetched=targets_by_run)
+            if targets_by_run is not None
+            else _target_for_student(run, user_id, session=session)
+        )
     teacher_feedback, _ = _teacher_review(target)
     judgement = target.get("ai_judgement") if isinstance(target, dict) else {}
     if not isinstance(judgement, dict):
@@ -370,6 +452,75 @@ def _check_to_student(
     )
 
 
+def _student_runs_with_targets(
+    session: Session,
+    *,
+    artifact_ids: list[uuid.UUID],
+    user_id: uuid.UUID,
+) -> tuple[list[TeacherJudgeScriptRun], dict[uuid.UUID, dict[str, Any]]]:
+    """帶有該學生結果的 run（新的在前），以及一次取回的本人 target。
+
+    本人的 target 用一次查詢取回，排序與 ``_student_target_row`` 相同
+    （vmid、id），每個 run 只保留第一筆。呼叫端把這份 dict 傳給檢查
+    投影，每個 run 只取一次，不再逐檢查點查 target。
+    """
+    if not artifact_ids:
+        return [], {}
+    # 新資料：以 target 列的 student_id 篩選，只取該學生的 run，不載入全班列。
+    student_run_ids = session.exec(
+        select(TeacherJudgeRunTarget.run_id)
+        .join(
+            TeacherJudgeScriptRun,
+            col(TeacherJudgeRunTarget.run_id) == col(TeacherJudgeScriptRun.id),
+        )
+        .where(
+            TeacherJudgeRunTarget.student_id == str(user_id),
+            col(TeacherJudgeRunTarget.status).in_(_TERMINAL_TARGET_STATUSES),
+            col(TeacherJudgeScriptRun.artifact_id).in_(artifact_ids),
+        )
+        .distinct()
+    ).all()
+    runs = (
+        session.exec(
+            select(TeacherJudgeScriptRun)
+            .where(col(TeacherJudgeScriptRun.id).in_(student_run_ids))
+            .order_by(desc(TeacherJudgeScriptRun.created_at))
+        ).all()
+        if student_run_ids
+        else []
+    )
+    targets_by_run: dict[uuid.UUID, dict[str, Any]] = {}
+    if student_run_ids:
+        for row in session.exec(
+            select(TeacherJudgeRunTarget)
+            .where(
+                col(TeacherJudgeRunTarget.run_id).in_(student_run_ids),
+                TeacherJudgeRunTarget.student_id == str(user_id),
+                col(TeacherJudgeRunTarget.status).in_(_TERMINAL_TARGET_STATUSES),
+            )
+            .order_by(col(TeacherJudgeRunTarget.vmid), col(TeacherJudgeRunTarget.id))
+        ).all():
+            targets_by_run.setdefault(row.run_id, row.to_result())
+    # 舊資料：沒有 target_records 的 run 才走 target_results_json。
+    # 用關聯的 NOT EXISTS 判斷，避免 NOT IN 掃全平台的 target 表。
+    legacy_runs = session.exec(
+        select(TeacherJudgeScriptRun)
+        .where(
+            col(TeacherJudgeScriptRun.artifact_id).in_(artifact_ids),
+            ~exists(
+                select(TeacherJudgeRunTarget.id).where(
+                    TeacherJudgeRunTarget.run_id == TeacherJudgeScriptRun.id
+                )
+            ),
+        )
+        .order_by(desc(TeacherJudgeScriptRun.created_at))
+    ).all()
+    runs.extend(
+        run for run in legacy_runs if _target_for_student(run, user_id)
+    )
+    return sorted(runs, key=lambda run: run.created_at, reverse=True), targets_by_run
+
+
 def _student_runs(
     session: Session,
     *,
@@ -377,23 +528,27 @@ def _student_runs(
     user_id: uuid.UUID,
 ) -> list[TeacherJudgeScriptRun]:
     """這個對話所有腳本（每個版本、每台機器）裡帶有該學生結果的 run，新的在前。"""
-    if not artifact_ids:
-        return []
-    runs = session.exec(
-        select(TeacherJudgeScriptRun)
-        .where(col(TeacherJudgeScriptRun.artifact_id).in_(artifact_ids))
-        .order_by(desc(TeacherJudgeScriptRun.created_at))
-    ).all()
-    return [run for run in runs if _target_for_student(run, user_id)]
+    runs, _targets_by_run = _student_runs_with_targets(
+        session, artifact_ids=artifact_ids, user_id=user_id
+    )
+    return runs
 
 
 def _latest_student_check(
     runs: list[TeacherJudgeScriptRun],
     *,
     user_id: uuid.UUID,
+    session: Session | None = None,
+    targets_by_run: dict[uuid.UUID, dict[str, Any]] | None = None,
 ) -> CourseAICheckStudent | None:
     return (
-        _check_to_student(runs[0], artifact=runs[0].artifact, user_id=user_id)
+        _check_to_student(
+            runs[0],
+            artifact=runs[0].artifact,
+            user_id=user_id,
+            session=session,
+            targets_by_run=targets_by_run,
+        )
         if runs
         else None
     )
@@ -404,11 +559,23 @@ def _run_item_ids(run: TeacherJudgeScriptRun) -> set[str]:
     return {item.id for item in student_task_items(snapshot or {})}
 
 
+def _target_without_verdict(target: dict[str, Any]) -> bool:
+    """執行失敗或輸出驗證失敗的 target 沒有有效判定，即使保留了部分 checks。"""
+    if not isinstance(target, dict):
+        return True
+    if target.get("status") in {"failed", "cancelled"}:
+        return True
+    validation = target.get("validation")
+    return isinstance(validation, dict) and validation.get("valid") is False
+
+
 def _latest_student_checkpoint_checks(
     runs: list[TeacherJudgeScriptRun],
     *,
     user_id: uuid.UUID,
     item_ids: list[str],
+    session: Session | None = None,
+    targets_by_run: dict[uuid.UUID, dict[str, Any]] | None = None,
 ) -> dict[str, CourseAICheckStudent]:
     """每個檢查點取最新一次「有判定」的結果。
 
@@ -425,13 +592,26 @@ def _latest_student_checkpoint_checks(
         candidates = (
             [requested] if requested else [item for item in item_ids if item in covered]
         )
+        # 每個 run 只解析一次 target：有預取就用預取，沒預取才查一次，
+        # 檢查點共用同一份結果，不再逐檢查點重查。
+        target = (
+            _target_for_student(run, user_id, prefetched=targets_by_run)
+            if targets_by_run is not None
+            else _target_for_student(run, user_id, session=session)
+        )
+        has_no_verdict = _target_without_verdict(target)
         for checkpoint_id in candidates:
             if checkpoint_id not in wanted or checkpoint_id in checks:
                 continue
             check = _check_to_student(
-                run, artifact=run.artifact, item_id=checkpoint_id, user_id=user_id
+                run,
+                artifact=run.artifact,
+                item_id=checkpoint_id,
+                user_id=user_id,
+                session=session,
+                target=target,
             )
-            if check.items:
+            if check.items and not has_no_verdict:
                 checks[checkpoint_id] = check
             else:
                 without_verdict.setdefault(checkpoint_id, check)
@@ -580,7 +760,12 @@ def _week_visible(session: Session, judge_session: TeacherJudgeSession) -> bool:
     if judge_session.teaching_class_week_id is None:
         return False
     week = session.get(TeachingClassWeek, judge_session.teaching_class_week_id)
-    return week is not None and week.status in PUBLISHED_WEEK_STATUSES
+    # 與 published_week_filters 共用同一份條件：已發布且主題不為空。
+    return (
+        week is not None
+        and week.status in PUBLISHED_WEEK_STATUSES
+        and bool(week.title)
+    )
 
 
 def _student_reply(
@@ -614,31 +799,114 @@ def save_student_reply(
     if enrolled is None:
         raise NotFoundError(t("ai_assignment.student_not_in_class"))
     text = feedback.strip()
-    reply = _student_reply(session, session_id=judge_session.id, user_id=student_id)
-    if not text:
-        if reply is not None:
-            session.delete(reply)
+    for attempt in range(2):
+        try:
+            reply = _student_reply(
+                session, session_id=judge_session.id, user_id=student_id
+            )
+            if not text:
+                if reply is not None:
+                    session.delete(reply)
+                    session.commit()
+                return {
+                    "user_id": str(student_id),
+                    "teacher_reply": "",
+                    "teacher_reply_at": None,
+                }
+            if reply is None:
+                reply = TeacherJudgeStudentReply(
+                    session_id=judge_session.id, student_id=student_id, feedback=text
+                )
+            reply.feedback = text
+            reply.updated_by = teacher_id
+            reply.updated_at = get_datetime_utc()
+            session.add(reply)
             session.commit()
-        return {
-            "user_id": str(student_id),
-            "teacher_reply": "",
-            "teacher_reply_at": None,
-        }
-    if reply is None:
-        reply = TeacherJudgeStudentReply(
-            session_id=judge_session.id, student_id=student_id, feedback=text
+            session.refresh(reply)
+            return {
+                "user_id": str(student_id),
+                "teacher_reply": reply.feedback,
+                "teacher_reply_at": reply.updated_at.isoformat(),
+            }
+        except IntegrityError:
+            # 並行首次回覆時違反唯一鍵：rollback 後重查一次，再覆蓋既有列。
+            session.rollback()
+            if attempt == 1:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _build_student_assignment(
+    session: Session,
+    teaching_class: Any,
+    judge_session: TeacherJudgeSession,
+    *,
+    user_id: uuid.UUID,
+    include_checks: bool = True,
+) -> CourseAIAssignmentStudent | None:
+    items, scripts, source_file = _session_task(session, judge_session)
+    # 發布週次不等於確認 AI 任務；只有製作並核准的腳本快照能公開給學生。
+    # _session_task 的檢查表草稿僅供老師端編修與進度檢視使用。
+    if not scripts or not items or not _week_visible(session, judge_session):
+        return None
+    newest = max(scripts, key=lambda row: row.approved_at or row.created_at)
+    item_ids = [item.id for item in items]
+    runs, targets_by_run = (
+        _student_runs_with_targets(
+            session,
+            artifact_ids=[script.id for script in scripts],
+            user_id=user_id,
         )
-    reply.feedback = text
-    reply.updated_by = teacher_id
-    reply.updated_at = get_datetime_utc()
-    session.add(reply)
-    session.commit()
-    session.refresh(reply)
-    return {
-        "user_id": str(student_id),
-        "teacher_reply": reply.feedback,
-        "teacher_reply_at": reply.updated_at.isoformat(),
-    }
+        if include_checks
+        else ([], {})
+    )
+    reply = _student_reply(session, session_id=judge_session.id, user_id=user_id)
+    snapshot = newest.rubric_snapshot_json or {}
+    return CourseAIAssignmentStudent(
+        id=judge_session.id,
+        teaching_class_id=teaching_class.id,
+        teaching_class_name=teaching_class.name,
+        session_id=judge_session.id,
+        teaching_class_week_id=judge_session.teaching_class_week_id,
+        title=judge_session.title,
+        summary=str(snapshot.get("summary") or "").strip(),
+        template_key=newest.template_key,
+        version=max((script.version for script in scripts), default=0),
+        approved_at=newest.approved_at,
+        check_available=bool(scripts),
+        teacher_reply=reply.feedback if reply is not None else "",
+        teacher_reply_at=reply.updated_at if reply is not None else None,
+        items=items,
+        source_document=_student_source_document(
+            source_file,
+            teaching_class_id=teaching_class.id,
+        ),
+        completion=_completion_to_student(
+            session,
+            _student_submission(
+                session, session_id=judge_session.id, user_id=user_id
+            ),
+            item_ids=item_ids,
+        ),
+        latest_check=(
+            _latest_student_check(
+                runs, user_id=user_id, session=session, targets_by_run=targets_by_run
+            )
+            if include_checks
+            else None
+        ),
+        checkpoint_checks=(
+            _latest_student_checkpoint_checks(
+                runs,
+                user_id=user_id,
+                item_ids=item_ids,
+                session=session,
+                targets_by_run=targets_by_run,
+            )
+            if include_checks
+            else {}
+        ),
+    )
 
 
 def list_student_ai_assignments(
@@ -668,69 +936,11 @@ def list_student_ai_assignments(
 
     assignments: list[CourseAIAssignmentStudent] = []
     for judge_session in judge_sessions:
-        items, scripts, source_file = _session_task(session, judge_session)
-        # 發布週次不等於確認 AI 任務；只有製作並核准的腳本快照能公開給學生。
-        # _session_task 的檢查表草稿僅供老師端編修與進度檢視使用。
-        if not scripts or not items or not _week_visible(session, judge_session):
-            continue
-        newest = (
-            max(scripts, key=lambda row: row.approved_at or row.created_at)
-            if scripts
-            else None
+        assignment = _build_student_assignment(
+            session, teaching_class, judge_session, user_id=user_id
         )
-        item_ids = [item.id for item in items]
-        runs = (
-            _student_runs(
-                session,
-                artifact_ids=[script.id for script in scripts],
-                user_id=user_id,
-            )
-            if scripts
-            else []
-        )
-        reply = _student_reply(session, session_id=judge_session.id, user_id=user_id)
-        snapshot = (
-            newest.rubric_snapshot_json
-            if newest is not None
-            else (source_file.analysis_json if source_file else None)
-        ) or {}
-        assignments.append(
-            CourseAIAssignmentStudent(
-                id=judge_session.id,
-                teaching_class_id=teaching_class.id,
-                teaching_class_name=teaching_class.name,
-                session_id=judge_session.id,
-                teaching_class_week_id=judge_session.teaching_class_week_id,
-                title=judge_session.title,
-                summary=str(snapshot.get("summary") or "").strip(),
-                template_key=(
-                    newest.template_key
-                    if newest is not None
-                    else (source_file.template_key if source_file else "")
-                ),
-                version=max((script.version for script in scripts), default=0),
-                approved_at=newest.approved_at if newest is not None else None,
-                check_available=bool(scripts),
-                teacher_reply=reply.feedback if reply is not None else "",
-                teacher_reply_at=reply.updated_at if reply is not None else None,
-                items=items,
-                source_document=_student_source_document(
-                    source_file,
-                    teaching_class_id=teaching_class.id,
-                ),
-                completion=_completion_to_student(
-                    session,
-                    _student_submission(
-                        session, session_id=judge_session.id, user_id=user_id
-                    ),
-                    item_ids=item_ids,
-                ),
-                latest_check=_latest_student_check(runs, user_id=user_id),
-                checkpoint_checks=_latest_student_checkpoint_checks(
-                    runs, user_id=user_id, item_ids=item_ids
-                ),
-            )
-        )
+        if assignment is not None:
+            assignments.append(assignment)
     return assignments
 
 
@@ -740,20 +950,27 @@ def get_student_ai_assignment(
     user_id: uuid.UUID,
     class_id: uuid.UUID,
     assignment_id: uuid.UUID,
+    include_checks: bool = True,
 ) -> CourseAIAssignmentStudent:
     """Return one visible assignment or hide it behind a 404."""
 
-    assignment = next(
-        (
-            item
-            for item in list_student_ai_assignments(
-                session,
-                user_id=user_id,
-                class_id=class_id,
-            )
-            if item.id == assignment_id
-        ),
-        None,
+    teaching_class = course_service.get_student_class_or_404(
+        session,
+        user_id=user_id,
+        class_id=class_id,
+    )
+    judge_session = session.get(TeacherJudgeSession, assignment_id)
+    assignment = (
+        _build_student_assignment(
+            session,
+            teaching_class,
+            judge_session,
+            user_id=user_id,
+            include_checks=include_checks,
+        )
+        if judge_session is not None
+        and judge_session.teaching_class_id == teaching_class.id
+        else None
     )
     if assignment is None:
         raise NotFoundError(t("ai_assignment.not_found"))
@@ -774,6 +991,7 @@ def get_student_ai_assignment_source_document(
         user_id=user_id,
         class_id=class_id,
         assignment_id=assignment_id,
+        include_checks=False,
     )
     judge_session = session.get(TeacherJudgeSession, assignment.session_id)
     source_file = (
@@ -810,6 +1028,7 @@ def get_student_ai_check(
         user_id=user_id,
         class_id=class_id,
         assignment_id=assignment_id,
+        include_checks=False,
     )
     # 作業就是這一週的對話：run 的腳本必須屬於這個對話，也就釘住了班級
     run = session.get(TeacherJudgeScriptRun, run_id)
@@ -817,7 +1036,7 @@ def get_student_ai_check(
         run is None
         or run.artifact is None
         or run.artifact.session_id != assignment.id
-        or not _target_for_student(run, user_id)
+        or not _target_for_student(run, user_id, session=session)
     ):
         raise NotFoundError(t("ai_assignment.check_not_found"))
     return _check_to_student(
@@ -825,6 +1044,7 @@ def get_student_ai_check(
         artifact=run.artifact,
         item_id=_requested_item_id(run),
         user_id=user_id,
+        session=session,
     )
 
 
@@ -843,71 +1063,99 @@ def update_student_completion(
     student-facing course page can expose one completion control per week.
     """
 
-    assignment = get_student_ai_assignment(
-        session,
-        user_id=user_id,
-        class_id=class_id,
-        assignment_id=assignment_id,
-    )
-    submission = _student_submission(
-        session,
-        session_id=assignment.id,
-        user_id=user_id,
-    )
-    valid_item_ids = [item.id for item in assignment.items]
-    if item_id is not None and item_id not in valid_item_ids:
-        raise NotFoundError(t("ai_assignment.task_item_not_found"))
+    for attempt in range(2):
+        try:
+            assignment = get_student_ai_assignment(
+                session,
+                user_id=user_id,
+                class_id=class_id,
+                assignment_id=assignment_id,
+                include_checks=False,
+            )
+            # 鎖住回報列之後才讀項目集合：並行請求勾選不同項目時，
+            # 後到的要等前者提交、看到它寫入的項目再整批重寫，勾選才不會
+            # 互相蓋掉。第一次建立還沒有列可鎖，仍靠下面的 IntegrityError
+            # 重試接住並行 INSERT。
+            submission = _locked_student_submission(
+                session,
+                session_id=assignment.id,
+                user_id=user_id,
+            )
+            valid_item_ids = [item.id for item in assignment.items]
+            if item_id is not None and item_id not in valid_item_ids:
+                raise NotFoundError(t("ai_assignment.task_item_not_found"))
 
-    now = get_datetime_utc()
-    if item_id is None:
-        completed_items = set(valid_item_ids if completed else [])
-    else:
-        completed_items = _submission_item_ids(session, submission)
-        if completed:
-            completed_items.add(item_id)
-        else:
-            completed_items.discard(item_id)
-    completed_item_ids = [
-        valid_item_id
-        for valid_item_id in valid_item_ids
-        if valid_item_id in completed_items
-    ]
-    all_completed = len(completed_item_ids) == len(valid_item_ids)
-    if submission is None:
-        submission = TeacherJudgeStudentSubmission(
-            session_id=assignment.id,
-            student_id=user_id,
-            ready_at=now if all_completed else None,
-            updated_at=now,
-        )
-        session.add(submission)
-        session.flush()
-    else:
-        # 已就緒（ready_at 有值）且仍全部完成時保留原本的就緒時間
-        if not all_completed:
-            submission.ready_at = None
-        elif submission.ready_at is None:
-            submission.ready_at = now
-        submission.updated_at = now
-        session.add(submission)
-        session.exec(
-            delete(TeacherJudgeSubmissionItem).where(
-                col(TeacherJudgeSubmissionItem.submission_id) == submission.id
+            now = get_datetime_utc()
+            # 寫入前的已勾項目：判斷 ready_at 是否要重設時用，避免檢查表
+            # 重新製作、項目集合變動後沿用舊的就緒時間。
+            previous_item_ids = (
+                _submission_item_ids(session, submission)
+                if submission is not None
+                else set()
             )
-        )
-    for completed_item_id in completed_item_ids:
-        session.add(
-            TeacherJudgeSubmissionItem(
-                submission_id=submission.id, item_id=completed_item_id
+            if item_id is None:
+                completed_items = set(valid_item_ids if completed else [])
+            else:
+                completed_items = set(previous_item_ids)
+                if completed:
+                    completed_items.add(item_id)
+                else:
+                    completed_items.discard(item_id)
+            completed_item_ids = [
+                valid_item_id
+                for valid_item_id in valid_item_ids
+                if valid_item_id in completed_items
+            ]
+            all_completed = bool(valid_item_ids) and len(
+                completed_item_ids
+            ) == len(valid_item_ids)
+            was_all_completed = bool(valid_item_ids) and set(
+                valid_item_ids
+            ).issubset(previous_item_ids)
+            if submission is None:
+                submission = TeacherJudgeStudentSubmission(
+                    session_id=assignment.id,
+                    student_id=user_id,
+                    ready_at=now if all_completed else None,
+                    updated_at=now,
+                )
+                session.add(submission)
+                session.flush()
+            else:
+                # 寫入前就已全部完成（對目前項目集合而言）才保留就緒時間；
+                # 否則是這次寫入才變成全部完成，ready_at 設成現在。
+                if not all_completed:
+                    submission.ready_at = None
+                elif not was_all_completed or submission.ready_at is None:
+                    submission.ready_at = now
+                submission.updated_at = now
+                session.add(submission)
+                session.exec(
+                    delete(TeacherJudgeSubmissionItem).where(
+                        col(TeacherJudgeSubmissionItem.submission_id)
+                        == submission.id
+                    )
+                )
+            for completed_item_id in completed_item_ids:
+                session.add(
+                    TeacherJudgeSubmissionItem(
+                        submission_id=submission.id, item_id=completed_item_id
+                    )
+                )
+            session.commit()
+            session.refresh(submission)
+            return _completion_to_student(
+                session,
+                submission,
+                item_ids=valid_item_ids,
             )
-        )
-    session.commit()
-    session.refresh(submission)
-    return _completion_to_student(
-        session,
-        submission,
-        item_ids=valid_item_ids,
-    )
+        except IntegrityError:
+            # 並行請求同時建立同一筆回報時，後到的違反唯一鍵：
+            # rollback 後重查一次，再依既有列重寫項目。
+            session.rollback()
+            if attempt == 1:
+                raise
+    raise AssertionError("unreachable")
 
 
 def session_progress(
@@ -976,12 +1224,13 @@ def session_progress(
         students.append(
             {
                 "user_id": str(user.id),
+                "student_id": str(enrollment.id),
                 "full_name": user.full_name,
                 "email": user.email,
                 "completed_item_ids": completed,
                 "ready_at": (
-                    submission.ready_at.isoformat()
-                    if submission and submission.ready_at and all_done
+                    (submission.ready_at or submission.updated_at).isoformat()
+                    if submission and all_done
                     else None
                 ),
                 "updated_at": submission.updated_at.isoformat() if submission else None,

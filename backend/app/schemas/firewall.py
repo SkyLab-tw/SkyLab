@@ -1,14 +1,20 @@
 """防火牆相關 API schemas"""
 
+import uuid
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from app.core.i18n import t
 
 # ─── 基礎型別 ──────────────────────────────────────────────────────────────────
 
 # 協定名稱會被寫進 PVE 防火牆規則與 nginx 設定檔（server 區塊註解與 listen），
 # 只允許小寫英數與連字號，避免換行等字元污染產生的設定
 _PROTOCOL_PATTERN = r"^[a-z0-9-]{1,16}$"
+
+# 對外 port 轉發能用的協定：Gateway 的 nginx stream 只有 TCP 與 UDP
+PORT_FORWARD_PROTOCOLS = frozenset({"tcp", "udp"})
 
 
 def _normalize_protocol_value(value: object) -> object:
@@ -74,6 +80,24 @@ class ConnectionCreate(BaseModel):
         description="連線方向：one_way（單向）或 bidirectional（雙向）",
     )
 
+    @model_validator(mode="after")
+    def _check_gateway_protocols(self) -> "ConnectionCreate":
+        # 只在建立時擋：PortSpec 也用在拓撲回應與刪除連線，那裡要能帶出、刪掉
+        # 以前留下的不合法紀錄
+        for spec in self.ports:
+            if spec.domain and spec.external_port is not None:
+                # domain 走反向代理、external_port 走 port 轉發，兩者不能同時
+                # 指定：建立時 domain 優先、external_port 會被靜默忽略
+                raise ValueError(t("firewall.domain_and_external_port_exclusive"))
+            if spec.domain and spec.protocol != "tcp":
+                raise ValueError(t("firewall.domain_tcp_only"))
+            if (
+                spec.external_port is not None
+                and spec.protocol not in PORT_FORWARD_PROTOCOLS
+            ):
+                raise ValueError(t("firewall.port_forward_protocols"))
+        return self
+
 
 class ConnectionDelete(BaseModel):
     """刪除 VM 間連線"""
@@ -136,13 +160,15 @@ class PublishedServiceCreate(BaseModel):
     def _check_mode_fields(self) -> "PublishedServiceCreate":
         if self.mode == "domain":
             if not self.domain:
-                raise ValueError("domain is required when mode is 'domain'")
+                raise ValueError(t("firewall.domain_required"))
             if self.protocol != "tcp":
-                raise ValueError("domain publishing only supports tcp")
+                raise ValueError(t("firewall.domain_tcp_only"))
             self.external_port = None
         elif self.mode == "port_forward":
             if self.external_port is None:
-                raise ValueError("external_port is required when mode is 'port_forward'")
+                raise ValueError(t("firewall.external_port_required"))
+            if self.protocol not in PORT_FORWARD_PROTOCOLS:
+                raise ValueError(t("firewall.port_forward_protocols"))
             self.domain = None
         else:
             self.domain = None
@@ -256,6 +282,11 @@ class FirewallRulePublic(BaseModel):
     proto: str | None = None
     dport: str | None = None
     sport: str | None = None
+    macro: str | None = Field(
+        default=None,
+        description="PVE 預設服務名稱（如 SSH、HTTP）；用 macro 的規則沒有 proto／dport",
+    )
+    iface: str | None = Field(default=None, description="限定的網路介面")
     enable: int = 1
     comment: str | None = None
     is_managed: bool = Field(
@@ -282,6 +313,10 @@ class TopologyNode(BaseModel):
     status: str | None = None
     ip_address: str | None = None
     firewall_enabled: bool = False
+    firewall_read_failed: bool = Field(
+        default=False,
+        description="讀不到這台的防火牆選項或規則；True 時 firewall_enabled 與邊都不可信，不是真的關閉或沒有規則",
+    )
     position_x: float = 100.0
     position_y: float = 100.0
     # 師生關係：老師會看到班級底下學生的機器，學生看到自己的課堂機但不能管。
@@ -292,6 +327,15 @@ class TopologyNode(BaseModel):
     )
     teaching_class_name: str | None = Field(
         default=None, description="課堂機所屬班級名稱"
+    )
+    teaching_class_id: uuid.UUID | None = Field(
+        default=None, description="課堂機所屬班級 id；分組以 id 為準，名稱不可重複的限制不存在"
+    )
+    teaching_class_code: str | None = Field(
+        default=None, description="班級代碼；同名班級消歧用"
+    )
+    teaching_class_term: str | None = Field(
+        default=None, description="班級學期；同名班級消歧用"
     )
     machine_kind: Literal[
         "personal", "shared", "teaching_class", "quick_practice", "course"

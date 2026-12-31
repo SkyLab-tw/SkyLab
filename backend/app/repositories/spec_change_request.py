@@ -120,6 +120,11 @@ def get_spec_change_request_by_id(
     )
     if for_update:
         statement = statement.with_for_update()
+        # 呼叫端可能已在同一個 session 載入過同一筆（例如 _leased_cancel
+        # 先無鎖讀一次再加鎖重讀）：不加 populate_existing，identity map
+        # 會回傳舊物件，鎖後的再檢查看到的還是等鎖前的狀態。
+        # session.exec 預設 autoflush，未 flush 的修改會先寫進去再重讀。
+        statement = statement.execution_options(populate_existing=True)
     return session.exec(statement).first()
 
 
@@ -138,10 +143,13 @@ def _open_request_filter() -> ColumnElement[bool]:
 def get_open_spec_change_request_by_vmid(
     *, session: Session, vmid: int
 ) -> SpecChangeRequest | None:
+    # 用 resource_vmid 比對：機器刪掉（或轉範本）後 VMID 會被新機器回收，
+    # 舊機器的申請 resource_vmid 已被 SET NULL（或本來就沒連結），
+    # 不該擋住拿到同一個 VMID 的新機器。
     statement = (
         select(SpecChangeRequest)
         .options(selectinload(SpecChangeRequest.user))
-        .where(SpecChangeRequest.vmid == vmid)
+        .where(SpecChangeRequest.resource_vmid == vmid)
         .where(_open_request_filter())
         .order_by(SpecChangeRequest.created_at.desc())
     )
@@ -155,12 +163,19 @@ def cancel_open_spec_change_requests_for_vmid(
     comment: str,
     commit: bool = True,
     lock_minutes: Callable[[str | None], int] | None = None,
+    cancel_in_flight: bool = False,
 ) -> int:
     """Cancel open requests except attempts still inside their apply lock.
 
     ``apply_started_at`` alone does not prove that PVE work is still running:
     crashed and lock-expired attempts must remain cancellable.  GPU move requests
     can supply their longer lock period through ``lock_minutes``.
+
+    ``cancel_in_flight`` is for the machine itself going away (deleted or
+    converted to a template): the caller already holds the operation lease, so
+    no apply can still be running under it, and a timestamp-only in-flight
+    attempt must not be left behind to block a later machine that reuses the
+    VMID.  Ownership transfers keep the default and spare in-flight applies.
     """
     if lock_minutes is None:
         def default_lock_minutes(_target_node: str | None) -> int:
@@ -178,7 +193,11 @@ def cancel_open_spec_change_requests_for_vmid(
     for row in rows:
         started = row.apply_started_at
         in_flight = False
-        if started is not None and row.apply_error is None:
+        if (
+            not cancel_in_flight
+            and started is not None
+            and row.apply_error is None
+        ):
             if started.tzinfo is None:
                 started = started.replace(tzinfo=timezone.utc)
             in_flight = now - started < timedelta(
@@ -188,6 +207,8 @@ def cancel_open_spec_change_requests_for_vmid(
             cancellable.append(row)
     for row in cancellable:
         row.status = SpecChangeRequestStatus.cancelled
+        # 取消後不再重試套用，待開機標記也一併清掉。
+        row.apply_restart_pending = False
         # Keep the original review actor and timestamp.  The cancellation marker
         # remains in review_comment for older clients, while the new fields give
         # current clients an explicit, separate cancellation record.
@@ -335,6 +356,32 @@ def mark_spec_change_apply_started(
     return db_request
 
 
+def set_spec_change_apply_restart_pending(
+    *,
+    session: Session,
+    request_id: uuid.UUID,
+    pending: bool,
+    commit: bool = True,
+) -> SpecChangeRequest:
+    """記錄／清除「平台已關機、套用結束後待開機」。
+
+    送出關機之前以 ``pending=True`` 寫入並提交，行程中斷後重試時仍看得到；
+    成功開回來或確認不該開時以 ``pending=False`` 清掉。"""
+    db_request = get_spec_change_request_by_id(
+        session=session, request_id=request_id, for_update=True
+    )
+    if not db_request:
+        raise ValueError(f"Spec change request {request_id} not found")
+    db_request.apply_restart_pending = pending
+    session.add(db_request)
+    if commit:
+        session.commit()
+    else:
+        session.flush()
+    session.refresh(db_request)
+    return db_request
+
+
 def mark_spec_change_applied(
     *,
     session: Session,
@@ -343,7 +390,8 @@ def mark_spec_change_applied(
     commit: bool = True,
 ) -> SpecChangeRequest:
     """規格已寫進 Proxmox。``warning`` 用於「已套用但自動開機失敗」這類
-    不影響套用結果、但使用者必須知道的情況。"""
+    不影響套用結果、但使用者必須知道的情況。套用已完成，待開機標記不再
+    需要，一併清掉（開機失敗已寫在 ``warning`` 裡）。"""
     db_request = get_spec_change_request_by_id(
         session=session, request_id=request_id, for_update=True
     )
@@ -351,6 +399,7 @@ def mark_spec_change_applied(
         raise ValueError(f"Spec change request {request_id} not found")
     db_request.applied_at = datetime.now(timezone.utc)
     db_request.apply_error = warning
+    db_request.apply_restart_pending = False
     session.add(db_request)
     if commit:
         session.commit()
@@ -361,7 +410,12 @@ def mark_spec_change_applied(
 
 
 def mark_spec_change_apply_failed(
-    *, session: Session, request_id: uuid.UUID, error: str, commit: bool = True
+    *,
+    session: Session,
+    request_id: uuid.UUID,
+    error: str,
+    restart_pending: bool | None = None,
+    commit: bool = True,
 ) -> SpecChangeRequest:
     db_request = get_spec_change_request_by_id(
         session=session, request_id=request_id, for_update=True
@@ -369,6 +423,10 @@ def mark_spec_change_apply_failed(
     if not db_request:
         raise ValueError(f"Spec change request {request_id} not found")
     db_request.apply_error = error[:2000]
+    # ``restart_pending`` 未給時保留現值：失敗後開機也失敗的機器仍待開機，
+    # 重試要靠標記知道；已開回來或確認不該開時呼叫端傳 False 清掉。
+    if restart_pending is not None:
+        db_request.apply_restart_pending = restart_pending
     session.add(db_request)
     if commit:
         session.commit()

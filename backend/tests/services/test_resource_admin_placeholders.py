@@ -79,9 +79,15 @@ def _vm(vmid: int) -> dict[str, Any]:
 def pve(monkeypatch: pytest.MonkeyPatch):
     """PVE 與清單用到的批次查詢全部換成假的；回傳設定 PVE 清單與使用者名稱的函式。"""
 
-    def install(machines: list[dict[str, Any]], names: dict[uuid.UUID, str] | None = None) -> None:
+    def install(
+        machines: list[dict[str, Any]],
+        names: dict[uuid.UUID, str] | None = None,
+        trashed_vmids: set[int] | None = None,
+    ) -> None:
         monkeypatch.setattr(
-            resource_service.proxmox_service, "list_all_resources", lambda: machines
+            resource_service.proxmox_service,
+            "list_all_resources_with_unreachable",
+            lambda **_kw: (machines, []),
         )
         monkeypatch.setattr(
             resource_service.proxmox_service, "platform_template_vmids", lambda: set()
@@ -99,9 +105,10 @@ def pve(monkeypatch: pytest.MonkeyPatch):
             "get_resources_by_vmids",
             lambda *, session, vmids: {},
         )
-        # 這裡沒有機器在資源回收桶裡
         monkeypatch.setattr(
-            resource_service.resource_repo, "trashed_vmids", lambda *, session: set()
+            resource_service.resource_repo,
+            "trashed_vmids",
+            lambda *, session: set(trashed_vmids or ()),
         )
         monkeypatch.setattr(
             resource_service.resource_repo,
@@ -233,6 +240,17 @@ def test_node_filter_applies_to_placeholders(pve) -> None:
     result = resource_service.list_all(session=session, node="pve2")  # type: ignore[arg-type]
 
     assert [item.name for item in result] == ["on-pve2"]
+
+
+def test_admin_list_leaves_out_trashed_vmids(pve) -> None:
+    """回收桶裡的機器還在 PVE 上，但資料列查不到：管理員清單不可把它當成
+    平台沒登記的機器列出來。"""
+    pve([_vm(301), _vm(302)], trashed_vmids={302})
+    session = _EntitySession({})
+
+    result = resource_service.list_all(session=session)  # type: ignore[arg-type]
+
+    assert [item.vmid for item in result] == [301]
 
 
 def test_own_request_carries_no_owner_name(pve) -> None:

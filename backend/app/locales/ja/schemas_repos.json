@@ -6,6 +6,7 @@
   "ip.forward_port_range_invalid": "外部ポートのプールは 1024–65535 の範囲内で、開始は終了以下である必要があります",
   "ip.forward_public_host_too_long": "入口ホスト名が長すぎます（最大 255 文字）",
   "ip.invalid_vlan_tag": "VLAN ID は 1–4094 の範囲で指定してください。VLAN を使わない場合は空欄のままにしてください",
+  "ip.invalid_bridge_name": "ブリッジ名が無効です：英数字、アンダースコア、ドット、ハイフンのみ使用でき、1–50 文字にしてください",
   "ip.cidr_prefix_too_short": "サブネットが大きすぎます。プレフィックス長は /{min_prefix} 以上にしてください",
   "cloudflare.decrypt_token_failed": "保存された Cloudflare API トークンを復号できませんでした。暗号化キーが変更されています。Cloudflare 設定を再保存してください",
   "gateway.decrypt_private_key_failed": "保存された SSH 秘密鍵を復号できませんでした。暗号化キーが変更されています。Gateway SSH 鍵ペアを再生成して保存してください",

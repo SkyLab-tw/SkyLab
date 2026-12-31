@@ -49,7 +49,7 @@ from app.models import (
 )
 from app.repositories import spec_change_request as spec_repo
 from app.schemas import GpuSelection, SpecChangeRequestCreate, SpecChangeRequestReview
-from app.schemas.gpu import GPUMappingDetail, GPUProfileOption, GPUSummary
+from app.schemas.gpu import GPUDeviceMap, GPUMappingDetail, GPUProfileOption, GPUSummary
 from app.services.proxmox import gpu_assignment_service as gas
 from app.services.proxmox import gpu_service
 from app.services.proxmox.gpu_assignment_service import GpuSpec, MachineFootprint, VmGpu
@@ -66,6 +66,8 @@ NODES = ("pve-a", "pve-b", "pve-c")
 
 # 模組載入時拿到的是真的函式（install_world 之後會換成替身）
 _REAL_FREE_SLOTS = gas.free_slots_by_node
+_REAL_FREE_SLOTS_DETAILED = gas.free_slots_by_node_detailed
+_REAL_BATCH = gas.free_slots_for_requested_groups
 
 GPUS = Iterator[tuple[str, str | None]]
 
@@ -705,24 +707,24 @@ def _seed_overfull_legacy_moves(
 
 
 @pytest.mark.parametrize("resource_disk_gb", [60, 0], ids=["reported-disk", "zero-disk-size"])
-def test_review_backfill_rejects_overfull_legacy_moves(
+def test_review_backfill_allows_non_moving_current_with_overfull_legacy_moves(
     env: Env, monkeypatch: pytest.MonkeyPatch, resource_disk_gb: int
 ) -> None:
+    """別人兩張 60 GB 的搬移共用 100 GB 的儲存放不下，這張在 pve-a 原地加卡
+    卻不搬移：核准不該被別人的容量擋下，legacy 仍補上選定的儲存。"""
     current, legacy = _seed_overfull_legacy_moves(
         env, monkeypatch, resource_disk_gb=resource_disk_gb
     )
     assert current is not None
 
-    with pytest.raises(BadRequestError) as exc_info:
-        _approve(env, current.id)
+    approved = _approve(env, current.id)
 
-    assert exc_info.value.message == t("gpu_change.move_blocked_storage", node="pve-b")
-    assert reload(env.session, current.id).status == SpecChangeRequestStatus.pending
+    assert approved.status == SpecChangeRequestStatus.approved
     for request in legacy:
-        assert reload(env.session, request.id).target_storage is None
+        assert reload(env.session, request.id).target_storage == "local-lvm"
 
 
-def test_review_backfill_rejects_mixed_persisted_and_null_overfull_legacy_moves(
+def test_review_backfill_allows_mixed_persisted_and_null_overfull_legacy_moves(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     current, legacy = _seed_overfull_legacy_moves(
@@ -733,13 +735,11 @@ def test_review_backfill_rejects_mixed_persisted_and_null_overfull_legacy_moves(
     )
     assert current is not None
 
-    with pytest.raises(BadRequestError) as exc_info:
-        _approve(env, current.id)
+    approved = _approve(env, current.id)
 
-    assert exc_info.value.message == t("gpu_change.move_blocked_storage", node="pve-b")
-    assert reload(env.session, current.id).status == SpecChangeRequestStatus.pending
+    assert approved.status == SpecChangeRequestStatus.approved
     assert reload(env.session, legacy[0].id).target_storage == "local-lvm"
-    assert reload(env.session, legacy[1].id).target_storage is None
+    assert reload(env.session, legacy[1].id).target_storage == "local-lvm"
 
 
 def test_review_approve_excludes_its_own_reservation(env: Env) -> None:
@@ -770,6 +770,8 @@ def test_review_approve_fails_when_slot_reserved_by_other_approved_change(
     """名額用真的 free_slots_by_node 算：gpu0 只有 pve-a 一個位子，已被另一台
     已核准、還沒套用的顯卡調整預留。"""
     monkeypatch.setattr(gas, "free_slots_by_node", _REAL_FREE_SLOTS)
+    monkeypatch.setattr(gas, "free_slots_by_node_detailed", _REAL_FREE_SLOTS_DETAILED)
+    monkeypatch.setattr(gas, "free_slots_for_requested_groups", _REAL_BATCH)
     monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
     monkeypatch.setattr(gas, "get_nodes_for_connection", lambda _cid: set(NODES))
     monkeypatch.setattr(
@@ -779,6 +781,25 @@ def test_review_approve_fails_when_slot_reserved_by_other_approved_change(
         gpu_service, "usage_scan", lambda _node: gpu_service.UsageScan({})
     )
     monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    # pve-a 上 gpu0 只有一個裝置（passthrough），其他節點沒有
+    monkeypatch.setattr(
+        gpu_service,
+        "get_gpu_mapping",
+        lambda _mapping_id, node=None: GPUMappingDetail(
+            id="gpu0",
+            maps=(
+                [GPUDeviceMap(node="pve-a", path="0000:15:00.0")]
+                if node == "pve-a"
+                else []
+            ),
+            physical_gpu_count=1 if node == "pve-a" else 0,
+            device_count=1 if node == "pve-a" else 0,
+            capacity_count=1 if node == "pve-a" else 0,
+            has_mdev=False,
+            mdev_status="passthrough" if node == "pve-a" else "unknown",
+            total_vram_mb=1024,
+        ),
+    )
     monkeypatch.setattr(
         gas,
         "proxmox_service",
@@ -899,7 +920,7 @@ def test_apply_gpu_starts_background_task_with_fresh_node(env: Env) -> None:
     assert "GPU: [] -> [gpu0]" in started[0].details
 
 
-def test_apply_backfill_rejects_overfull_legacy_moves(
+def test_apply_backfill_allows_non_moving_current_with_overfull_legacy_moves(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     current, legacy = _seed_overfull_legacy_moves(env, monkeypatch)
@@ -909,14 +930,12 @@ def test_apply_backfill_rejects_overfull_legacy_moves(
     env.session.add(current)
     env.session.commit()
 
-    with pytest.raises(BadRequestError) as exc_info:
-        svc.apply(session=env.session, request_id=current.id, user=env.owner)
+    accepted = svc.apply(session=env.session, request_id=current.id, user=env.owner)
 
-    assert exc_info.value.message == t("gpu_change.move_blocked_storage", node="pve-b")
-    assert reload(env.session, current.id).apply_started_at is None
-    assert env.submitted == []
+    assert accepted.request.apply_started_at is not None
+    assert len(env.submitted) == 1
     for request in legacy:
-        assert reload(env.session, request.id).target_storage is None
+        assert reload(env.session, request.id).target_storage == "local-lvm"
 
 
 def test_apply_no_move_ignores_stale_current_storage_reservation(
@@ -1244,6 +1263,16 @@ def _cancel(env: Env, request_id: uuid.UUID, user: User | None = None):
     )
 
 
+def test_cancel_clears_restart_pending(env: Env) -> None:
+    request = _approved(env, apply_restart_pending=True)
+
+    _cancel(env, request.id)
+
+    stored = reload(env.session, request.id)
+    assert stored.status == SpecChangeRequestStatus.cancelled
+    assert stored.apply_restart_pending is False
+
+
 def test_cancel_refused_while_operation_lease_is_held(env: Env) -> None:
     request = _approved(env)
     assert operation_leases.acquire(env.session, VMID, "snapshot", "lease-holder", 60)
@@ -1398,6 +1427,17 @@ def test_cancel_direct_request_preserves_original_reviewer_and_records_canceller
     assert public.cancelled_by_name == "Admin B"
     assert public.cancelled_at is not None
     assert public.cancel_comment == "Cancelled by admin"
+
+
+def test_cancel_response_keeps_resource_name_and_node(env: Env) -> None:
+    """撤銷回應要帶機器名稱與節點，前端整筆換快取後名稱不能變成「機器 {vmid}」。"""
+    request = _approved(env)
+
+    public = _cancel(env, request.id)
+
+    assert public.status == SpecChangeRequestStatus.cancelled
+    assert public.resource_name == "gpu-vm"
+    assert public.current_node == "pve-a"
 
 
 def test_public_actions_fail_closed_while_database_apply_lock_is_valid(env: Env) -> None:
@@ -1642,7 +1682,7 @@ def _direct(env: Env, *specs: tuple[str, str | None]):
     )
 
 
-def test_direct_backfill_rejects_overfull_legacy_moves(
+def test_direct_backfill_allows_non_moving_direct_with_overfull_legacy_moves(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     current, legacy = _seed_overfull_legacy_moves(
@@ -1650,16 +1690,12 @@ def test_direct_backfill_rejects_overfull_legacy_moves(
     )
     assert current is None
 
-    with pytest.raises(BadRequestError) as exc_info:
-        _direct(env, ("gpu0", None))
+    accepted = _direct(env, ("gpu0", None))
 
-    assert exc_info.value.message == t("gpu_change.move_blocked_storage", node="pve-b")
-    assert env.submitted == []
-    assert not env.session.exec(
-        select(SpecChangeRequest).where(SpecChangeRequest.vmid == VMID)
-    ).all()
+    assert accepted.request.apply_started_at is not None
+    assert len(env.submitted) == 1
     for request in legacy:
-        assert reload(env.session, request.id).target_storage is None
+        assert reload(env.session, request.id).target_storage == "local-lvm"
 
 
 def test_direct_change_creates_approved_request_owned_by_machine_owner(

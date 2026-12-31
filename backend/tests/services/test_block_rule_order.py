@@ -105,8 +105,22 @@ class _FakeRule:
 
     def put(self, **kwargs: Any) -> None:
         if "moveto" in kwargs:
-            rule = self._store.pop(self._pos)
-            self._store.insert(int(kwargs["moveto"]), rule)
+            # 照 PVE 的 moveto 語意：插到原本那個索引的規則前面，往下搬
+            # 實際落在 moveto - 1（moveto 超過長度時放最後）
+            moveto = int(kwargs["moveto"])
+            if moveto == self._pos:
+                return
+            rule = self._store[self._pos]
+            moved: list[dict[str, Any]] = []
+            for i, other in enumerate(self._store):
+                if i == self._pos:
+                    continue
+                if i == moveto:
+                    moved.append(rule)
+                moved.append(other)
+            if moveto >= len(self._store):
+                moved.append(rule)
+            self._store[:] = moved
         else:
             self._store[self._pos].update(kwargs)
 
@@ -125,8 +139,9 @@ class _FakeRules:
         return _numbered(self._store)
 
     def post(self, **kwargs: Any) -> None:
-        pos = kwargs.pop("pos", 0)  # PVE 不給 pos 會插在最上面
-        self._store.insert(int(pos), dict(kwargs))
+        # 照真實 PVE：create_rule 不讀 pos，一律插在最上面
+        kwargs.pop("pos", None)
+        self._store.insert(0, dict(kwargs))
 
 
 class _FakeFirewall:
@@ -197,6 +212,88 @@ def test_apply_is_idempotent(store: list[dict[str, Any]]) -> None:
     gateway_pos = first.index("SkyLab:gateway:default")
     for target in targets:
         assert first.index(fw._extra_block_comment(target)) < gateway_pos
+
+
+def test_upsert_new_block_moves_below_first_shadowing_accept(
+    store: list[dict[str, Any]],
+) -> None:
+    """PVE 新增忽略 pos、只插在最上面：新 DROP 要用 moveto 搬到 gateway:default
+    前面、受信任白名單後面，而不是留在 pos 0。"""
+    store.extend([dict(WHITELIST), dict(GATEWAY), dict(FULL_ACCESS)])
+
+    result = fw._upsert_marker_rule(
+        "pve", 1, "qemu", dest="192.168.100.0/24", comment=fw._extra_block_comment("192.168.100.0/24")
+    )
+
+    assert result == "created"
+    assert _comments(store) == [
+        WHITELIST["comment"],
+        fw._extra_block_comment("192.168.100.0/24"),
+        "SkyLab:gateway:default",
+        "SkyLab:gateway:full-access",
+    ]
+
+
+def test_upsert_new_block_appends_when_nothing_shadows(
+    store: list[dict[str, Any]],
+) -> None:
+    """沒有會蓋過 DROP 的 ACCEPT 時，新規則要搬到最後，不是留在最上面。"""
+    store.extend([dict(FULL_ACCESS), dict(WHITELIST)])
+
+    fw._upsert_marker_rule(
+        "pve", 1, "qemu", dest="192.168.100.0/24", comment=fw._extra_block_comment("192.168.100.0/24")
+    )
+
+    assert _comments(store)[-1] == fw._extra_block_comment("192.168.100.0/24")
+
+
+def test_create_connection_vm_to_vm_out_rule_moves_behind_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VM 對 VM 的出站 ACCEPT 新增後也要搬：排在封鎖 DROP 後、gateway:default 前，
+    而不是因為 PVE 忽略 pos 而留在最上面。"""
+    stores: dict[int, list[dict[str, Any]]] = {
+        100: [
+            _block("192.168.100.0/24"),
+            dict(GATEWAY),
+        ],
+        200: [],
+    }
+    monkeypatch.setattr(
+        fw,
+        "_firewall_api",
+        lambda _node, vmid, _rtype: _FakeFirewall(stores[vmid]),
+    )
+    monkeypatch.setattr(
+        fw,
+        "proxmox_service",
+        type(
+            "Stub",
+            (),
+            {
+                "find_resource": staticmethod(
+                    lambda vmid: {"node": "pve", "type": "qemu"}
+                )
+            },
+        )(),
+    )
+    monkeypatch.setattr(
+        fw,
+        "_get_publishable_vm_ip",
+        lambda vmid, session=None: {100: "10.10.0.1", 200: "10.10.0.2"}[vmid],
+    )
+    from app.schemas.firewall import PortSpec
+
+    fw.create_connection(100, 200, [PortSpec(port=22, protocol="tcp")])
+
+    source_comments = _comments(stores[100])
+    assert source_comments == [
+        fw._extra_block_comment("192.168.100.0/24"),
+        "SkyLab:100->200:22/tcp",
+        "SkyLab:gateway:default",
+    ]
+    assert stores[200][0]["type"] == "in"
+    assert stores[200][0]["comment"] == "SkyLab:100->200:22/tcp"
 
 
 def test_apply_with_empty_targets_removes_every_block(

@@ -43,12 +43,14 @@ def test_active_usage_window_allows_console_connection(monkeypatch) -> None:
 
 
 def test_expired_ttl_denies_console_connection(monkeypatch) -> None:
+    """到期日已過時 start_window_state 回 expired，主控台檢查據此拒絕（與開機共用）。"""
     _setup(
         monkeypatch,
         resource=SimpleNamespace(
             teaching_class_id=None,
             expiry_date=(datetime.now(UTC) - timedelta(days=1)).date(),
         ),
+        reason="expired",
     )
     with pytest.raises(PermissionDeniedError):
         access.require_resource_console_access(

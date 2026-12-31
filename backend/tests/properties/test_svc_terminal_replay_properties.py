@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import re
 
-import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
@@ -20,7 +19,7 @@ TRACKED = sorted(tr._TRACKED_MODES)
 UNTRACKED = [0, 3, 12, 999, 1048, 2026]
 
 # 與正式程式同一條規則（序列格式），用來在整條串流上算「線上的終端」應該是什麼狀態
-_SWITCH = re.compile(rb"\x1b\[\?([0-9;]{1,32})([hl])|\x1bc")
+_SWITCH = re.compile(rb"\x1b\[\?([0-9;]{1,32})([hl])|\x1bc|\x1b\[!p")
 
 
 def _mode_sequence(modes: list[int], enable: bool) -> bytes:
@@ -36,9 +35,12 @@ def _tokens(mode_pool: list[int]) -> st.SearchStrategy[bytes]:
         st.lists(st.sampled_from(mode_pool), min_size=1, max_size=3),
         st.booleans(),
     )
-    partial = st.sampled_from([b"\x1b", b"\x1b[", b"\x1b[?", b"\x1b[?1", b"\x1b[?10;"])
+    partial = st.sampled_from(
+        [b"\x1b", b"\x1b[", b"\x1b[?", b"\x1b[?1", b"\x1b[?10;", b"\x1b[!"]
+    )
     reset = st.just(b"\x1bc")
-    return st.one_of(plain, tricky, switch, switch, partial, reset)
+    soft_reset = st.just(b"\x1b[!p")
+    return st.one_of(plain, tricky, switch, switch, partial, reset, soft_reset)
 
 
 def _streams(mode_pool: list[int]) -> st.SearchStrategy[bytes]:
@@ -74,20 +76,48 @@ def _feed(max_bytes: int, chunks: list[bytes]) -> ReplayBuffer:
     return buffer
 
 
-# ── 每個追蹤中的模式各自獨立的「旗標終端」 ─────────────────────────────────
+# ── 照 xterm.js 語意算出線上的終端狀態 ────────────────────────────────────
+
+
+_GROUPS: tuple[tuple[int, ...], ...] = (
+    tuple(tr._ALT_SCREEN_MODES),
+    tuple(tr._MOUSE_PROTOCOL_MODES),
+    tuple(tr._MOUSE_ENCODING_MODES),
+)
+_SOFT_RESET_MODES = (1, 7, 25, 1004, 2004)
 
 
 def _flag_state(stream: bytes) -> dict[int, bool]:
-    """依序套用串流裡的模式切換，回傳每個追蹤中模式最後是開或關。"""
+    """依序套用串流裡的模式切換，回傳每個追蹤中模式最後是開或關。
+
+    替代畫面、滑鼠協定、滑鼠編碼各是一個群組：後設的蓋掉先設的，任一個
+    ``l`` 關掉整組。軟重設只把 1、7、25、1004、2004 設回預設，不動其他模式。
+    """
     state = {mode: mode in tr._ON_BY_DEFAULT for mode in TRACKED}
     for match in _SWITCH.finditer(stream):
         if match.group(1) is None:
-            state = {mode: mode in tr._ON_BY_DEFAULT for mode in TRACKED}
+            if match.group(0) == b"\x1b[!p":
+                for mode in _SOFT_RESET_MODES:
+                    state[mode] = mode in tr._ON_BY_DEFAULT
+            else:
+                state = {mode: mode in tr._ON_BY_DEFAULT for mode in TRACKED}
             continue
         enabled = match.group(2) == b"h"
         for number in match.group(1).split(b";"):
-            if number and int(number) in state:
-                state[int(number)] = enabled
+            if not number:
+                continue
+            mode = int(number)
+            if mode not in state:
+                continue
+            group = next((group for group in _GROUPS if mode in group), None)
+            if group is None:
+                state[mode] = enabled
+            elif enabled:
+                for other in group:
+                    state[other] = other == mode
+            else:
+                for other in group:
+                    state[other] = False
     return state
 
 
@@ -190,6 +220,9 @@ def _xterm_state(stream: bytes) -> tuple[bool, str, str]:
     alt, protocol, encoding = False, "NONE", "DEFAULT"
     for match in _SWITCH.finditer(stream):
         if match.group(1) is None:
+            if match.group(0) == b"\x1b[!p":
+                # 軟重設不動替代畫面與滑鼠模式
+                continue
             alt, protocol, encoding = False, "NONE", "DEFAULT"
             continue
         enabled = match.group(2) == b"h"
@@ -206,10 +239,6 @@ def _xterm_state(stream: bytes) -> tuple[bool, str, str]:
     return alt, protocol, encoding
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="47／1047／1049 被當成三個獨立旗標重播，xterm.js 只有一個替代畫面狀態",
-)
 @settings(max_examples=400)
 @given(scenario=_scenarios(list(_ALT)))
 def test_replay_lands_on_the_same_screen_as_the_live_terminal(
@@ -228,10 +257,6 @@ def test_replay_lands_on_the_same_screen_as_the_live_terminal(
     assert _xterm_state(buffer.snapshot())[0] == _xterm_state(stream)[0]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="重播依模式編號排序，滑鼠協定／編碼「後設的蓋掉先設的」順序遺失",
-)
 @settings(max_examples=400)
 @given(scenario=_scenarios([*_MOUSE_PROTOCOL, *_MOUSE_ENCODING]))
 def test_replay_restores_the_live_mouse_reporting(

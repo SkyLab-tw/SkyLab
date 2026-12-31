@@ -158,6 +158,28 @@ async def test_each_queue_rejection_is_one_batched_row(
     assert [r["error_message"] for r in relay_env.per_row] == ["upstream_http_500"]
 
 
+async def test_non_queue_failure_never_uses_rejection_buffer(
+    relay_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """送到上游的失敗照舊逐筆入帳，不可誤走排隊被拒的批次緩衝。
+
+    緩衝要等 1 秒或滿 100 筆才落 DB，單純比列數抓不到這種退化；
+    直接攔住 RejectionBuffer.add 才驗得到。
+    """
+    buffered: list[dict[str, Any]] = []
+
+    def _record_add(self: usage_batch.RejectionBuffer, row: dict[str, Any]) -> bool:
+        buffered.append(row)
+        return True
+
+    monkeypatch.setattr(usage_batch.RejectionBuffer, "add", _record_add)
+
+    response, _ = await send("upstream")
+    assert response.status_code == 500
+    assert [r["error_message"] for r in relay_env.per_row] == ["upstream_http_500"]
+    assert buffered == []
+
+
 async def test_disconnect_after_reaching_upstream_stays_client_disconnected(
     relay_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -244,3 +266,135 @@ async def test_shutdown_writes_buffered_records(inserts: Inserts) -> None:
     await usage_batch.close_rejection_buffer()
     assert len(inserts.rows) == 5
     assert not buffer.add({"request_id": "late"})
+
+
+async def test_write_passes_batch_count_to_writer(
+    inserts: Inserts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: list[tuple[str, int]] = []
+
+    async def fake_write_usage(
+        operation: Any, *, source: str, count: int = 1
+    ) -> bool:
+        captured.append((source, count))
+        return True
+
+    monkeypatch.setattr(usage_batch, "write_usage", fake_write_usage)
+    buffer = usage_batch.get_rejection_buffer()
+    for index in range(3):
+        buffer.add({"request_id": str(index)})
+    buffer.flush()
+    await settled(buffer)
+    assert captured == [("api_key", 3)]
+
+
+async def test_write_rejected_batch_counts_dropped_once(
+    inserts: Inserts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # writer 拒收時已依筆數計 dropped；_write 不可再補計同批其餘筆數
+    async def fake_write_usage(
+        operation: Any, *, source: str, count: int = 1
+    ) -> bool:
+        return False
+
+    monkeypatch.setattr(usage_batch, "write_usage", fake_write_usage)
+    buffer = usage_batch.get_rejection_buffer()
+    for index in range(3):
+        buffer.add({"request_id": str(index)})
+    before = dropped()
+    buffer.flush()
+    await settled(buffer)
+    assert dropped() == before
+
+
+# ---- insert_rows：整批失敗時逐筆重試，只丟掉壞的那一筆 ----
+
+
+class _FakeSession:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def __enter__(self) -> SimpleNamespace:
+        return SimpleNamespace()
+
+    def __exit__(self, *exc: Any) -> bool:
+        return False
+
+
+def _install_record_fake(
+    monkeypatch: pytest.MonkeyPatch, fail: Any
+) -> tuple[list[list[str]], list[str]]:
+    """取代 Session 與 record_usage_batch；fail(rows) 回 True 時拋例外。"""
+    attempts: list[list[str]] = []
+    succeeded: list[str] = []
+
+    def fake_record(*, session: Any, rows: list[dict[str, Any]]) -> None:
+        attempts.append([str(row["request_id"]) for row in rows])
+        if fail(rows):
+            raise RuntimeError("simulated write failure")
+        succeeded.extend(str(row["request_id"]) for row in rows)
+
+    monkeypatch.setattr(usage_batch, "Session", _FakeSession)
+    monkeypatch.setattr(
+        usage_batch.ai_gateway_service, "record_usage_batch", fake_record
+    )
+    return attempts, succeeded
+
+
+def test_insert_rows_batch_success_writes_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts, succeeded = _install_record_fake(monkeypatch, lambda rows: False)
+    rows = [{"request_id": str(index)} for index in range(3)]
+
+    assert usage_batch.insert_rows(rows) is True
+    assert attempts == [["0", "1", "2"]]
+    assert succeeded == ["0", "1", "2"]
+
+
+def test_insert_rows_retries_per_row_and_drops_only_the_bad_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 壞列（model_name 超過 255 字）讓整批交易失敗，逐筆重試時只有它失敗
+    attempts, succeeded = _install_record_fake(
+        monkeypatch,
+        lambda rows: any(len(str(row.get("model_name", ""))) > 255 for row in rows),
+    )
+    rows = [
+        {"request_id": "good-1", "model_name": "ok"},
+        {"request_id": "bad", "model_name": "x" * 300},
+        {"request_id": "good-2", "model_name": "ok"},
+    ]
+
+    assert usage_batch.insert_rows(rows) is False
+    assert attempts == [
+        ["good-1", "bad", "good-2"],
+        ["good-1"],
+        ["bad"],
+        ["good-2"],
+    ]
+    assert succeeded == ["good-1", "good-2"]
+
+
+def test_insert_rows_returns_true_when_every_row_succeeds_on_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 整批失敗但逐筆都寫得進去時（例如整批交易被中斷），全部保留且回 True
+    attempts, succeeded = _install_record_fake(
+        monkeypatch, lambda rows: len(rows) > 1
+    )
+    rows = [{"request_id": str(index)} for index in range(3)]
+
+    assert usage_batch.insert_rows(rows) is True
+    assert attempts == [["0", "1", "2"], ["0"], ["1"], ["2"]]
+    assert succeeded == ["0", "1", "2"]
+
+
+def test_insert_rows_single_row_failure_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts, succeeded = _install_record_fake(monkeypatch, lambda rows: True)
+
+    assert usage_batch.insert_rows([{"request_id": "only"}]) is False
+    assert attempts == [["only"]]
+    assert succeeded == []

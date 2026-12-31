@@ -7,17 +7,31 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
+from app.api.deps import get_current_user, get_db
+from app.api.deps import rate_limit as rate_limit_deps
 from app.api.routes import reverse_proxy as routes
-from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
+from app.core.request_context import RequestContext, set_request_context
+from app.exceptions import (
+    AppError,
+    BadRequestError,
+    GatewayTimeoutError,
+    NotFoundError,
+    ProxmoxError,
+    UpstreamServiceError,
+)
 from app.schemas.reverse_proxy import (
+    DomainAvailability,
     ReverseProxyCertificate,
     ReverseProxyHttpServer,
     ReverseProxyRuleCreate,
     ReverseProxyRuleUpdate,
     ReverseProxyRuntimeSnapshot,
+    ReverseProxySetupContext,
     ReverseProxyStreamServer,
+    ReverseProxyZoneOption,
 )
 
 SESSION = object()
@@ -50,11 +64,17 @@ def _raise(exc: BaseException):
 @pytest.fixture(autouse=True)
 def _reset_cache(monkeypatch):
     routes._runtime_cache.entry = None
+    routes._setup_context_cache.entries.clear()
+    routes._domain_availability_cache.clear()
     monkeypatch.setattr(
         routes, "can_bypass_resource_ownership", lambda user: user.is_superuser
     )
+    # 建立／更新成功後會寫稽核；直接呼叫路由時用記錄替身，不碰資料庫。
+    monkeypatch.setattr(routes.audit_service, "log_action", lambda **kwargs: None)
     yield
     routes._runtime_cache.entry = None
+    routes._setup_context_cache.entries.clear()
+    routes._domain_availability_cache.clear()
 
 
 @pytest.fixture
@@ -80,6 +100,17 @@ def firewall(monkeypatch):
         ),
         unpublish_vm_service=lambda vmid, ref, session: calls.append(
             ("unpublish", vmid, ref.port)
+        ),
+        move_vm_service=lambda old_vmid, old_spec, new_vmid, replacement, session: calls.append(
+            (
+                "move",
+                old_vmid,
+                new_vmid,
+                old_spec.port,
+                old_spec.domain,
+                replacement.port,
+                replacement.domain,
+            )
         ),
         list_vm_published_services=lambda vmid, session: [],
         _get_publishable_vm_ip=lambda vmid, session: "10.0.0.9",
@@ -233,29 +264,72 @@ def test_get_runtime_snapshot_masks_error_for_non_admin(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _setup_context(**kwargs) -> ReverseProxySetupContext:
+    return ReverseProxySetupContext(
+        enabled=True,
+        gateway_ready=True,
+        cloudflare_ready=True,
+        zones=[ReverseProxyZoneOption(id="zone-1", name="example.com")],
+        default_dns_target_type="A",
+        default_dns_target_value="203.0.113.10",
+        **kwargs,
+    )
+
+
+def test_setup_context_hides_dns_target_and_raw_reason_from_non_admin(
+    monkeypatch,
+) -> None:
+    safe_reason = routes.t("reverseProxy.gatewayNotConfigured")
+    context = _setup_context(
+        reasons=[safe_reason, "Cloudflare API error: token=secret-value"]
+    )
+    monkeypatch.setattr(
+        routes.reverse_proxy_service,
+        "get_reverse_proxy_setup_context",
+        lambda *, session: context,
+    )
+
+    admin_view = routes.get_setup_context(SESSION, ADMIN)
+    student_view = routes.get_setup_context(SESSION, STUDENT)
+
+    assert admin_view.default_dns_target_type == "A"
+    assert admin_view.default_dns_target_value == "203.0.113.10"
+    assert admin_view.reasons == context.reasons
+    assert student_view.default_dns_target_type is None
+    assert student_view.default_dns_target_value is None
+    assert student_view.reasons == [
+        safe_reason,
+        routes.t("reverseProxy.cloudflareUnavailable"),
+    ]
+    assert "secret-value" not in " ".join(student_view.reasons)
+
+
 def test_setup_context_and_domain_availability(monkeypatch) -> None:
     monkeypatch.setattr(
         routes.reverse_proxy_service,
         "get_reverse_proxy_setup_context",
-        lambda *, session: "context",
+        lambda *, session: _setup_context(),
     )
     seen: list = []
     monkeypatch.setattr(
         routes.reverse_proxy_service,
         "check_domain_availability",
         lambda session, domain, *, exclude_rule_id: (
-            seen.append(exclude_rule_id) or "ok"
+            seen.append(exclude_rule_id)
+            or DomainAvailability(domain=domain, available=True)
         ),
     )
     rule_id = uuid.uuid4()
 
-    assert routes.get_setup_context(SESSION, STUDENT) == "context"
-    assert routes.get_domain_availability("a.example.com", SESSION, STUDENT) == "ok"
+    assert routes.get_setup_context(SESSION, STUDENT).default_dns_target_value is None
+    assert routes.get_setup_context(SESSION, ADMIN).default_dns_target_value == (
+        "203.0.113.10"
+    )
+    assert routes.get_domain_availability("a.example.com", SESSION, STUDENT).available
     assert (
         routes.get_domain_availability(
             "a.example.com", SESSION, STUDENT, exclude_rule_id=str(rule_id)
-        )
-        == "ok"
+        ).available
     )
     assert seen == [None, rule_id]
 
@@ -264,6 +338,156 @@ def test_setup_context_and_domain_availability(monkeypatch) -> None:
             "a.example.com", SESSION, STUDENT, exclude_rule_id="not-a-uuid"
         )
     assert exc.value.status_code == 400
+
+
+def test_setup_context_and_domain_availability_are_cached(monkeypatch) -> None:
+    setup_calls: list[int] = []
+    monkeypatch.setattr(
+        routes.reverse_proxy_service,
+        "get_reverse_proxy_setup_context",
+        lambda *, session: setup_calls.append(1) or _setup_context(),
+    )
+    availability_calls: list[int] = []
+    monkeypatch.setattr(
+        routes.reverse_proxy_service,
+        "check_domain_availability",
+        lambda session, domain, *, exclude_rule_id: (
+            availability_calls.append(1)
+            or DomainAvailability(domain=domain, available=True)
+        ),
+    )
+
+    routes.get_setup_context(SESSION, STUDENT)
+    routes.get_setup_context(SESSION, ADMIN)
+    assert setup_calls == [1]
+
+    routes.get_domain_availability("a.example.com", SESSION, STUDENT)
+    routes.get_domain_availability("a.example.com", SESSION, STUDENT)
+    assert availability_calls == [1]
+
+
+def test_setup_context_cache_is_per_language(monkeypatch) -> None:
+    """先用中文快取到的 reasons 不能被英文請求沿用，否則遮罩比不到安全文案。"""
+    setup_calls: list[str] = []
+
+    def fetch(*, session):
+        setup_calls.append(routes.get_current_language())
+        return _setup_context(
+            reasons=[routes.t("reverseProxy.gatewayNotConfigured")]
+        )
+
+    monkeypatch.setattr(
+        routes.reverse_proxy_service, "get_reverse_proxy_setup_context", fetch
+    )
+    try:
+        set_request_context(RequestContext(language="zh-TW"))
+        zh_reason = routes.t("reverseProxy.gatewayNotConfigured")
+        assert routes.get_setup_context(SESSION, STUDENT).reasons == [zh_reason]
+
+        set_request_context(RequestContext(language="en"))
+        en_reason = routes.t("reverseProxy.gatewayNotConfigured")
+        en_unavailable = routes.t("reverseProxy.cloudflareUnavailable")
+        assert en_reason != zh_reason
+        student_view = routes.get_setup_context(SESSION, STUDENT)
+        admin_view = routes.get_setup_context(SESSION, ADMIN)
+    finally:
+        set_request_context(RequestContext())
+
+    assert setup_calls == ["zh-TW", "en"]
+    assert student_view.reasons == [en_reason]
+    assert admin_view.reasons == [en_reason]
+    assert en_unavailable not in student_view.reasons
+
+
+def test_domain_availability_cache_is_per_language(monkeypatch) -> None:
+    calls: list[str] = []
+
+    def check(session, domain, *, exclude_rule_id):
+        calls.append(routes.get_current_language())
+        return DomainAvailability(
+            domain=domain,
+            available=False,
+            reason="system",
+            message=routes.t("reverseProxy.domainAlreadyTaken", domain=domain),
+        )
+
+    monkeypatch.setattr(
+        routes.reverse_proxy_service, "check_domain_availability", check
+    )
+    try:
+        set_request_context(RequestContext(language="zh-TW"))
+        zh_message = routes.get_domain_availability(
+            "a.example.com", SESSION, STUDENT
+        ).message
+
+        set_request_context(RequestContext(language="en"))
+        en_message = routes.get_domain_availability(
+            "a.example.com", SESSION, STUDENT
+        ).message
+    finally:
+        set_request_context(RequestContext())
+
+    assert calls == ["zh-TW", "en"]
+    assert zh_message != en_message
+    assert "a.example.com" in (en_message or "")
+
+
+def test_domain_availability_cache_normalizes_domain_and_evicts(monkeypatch) -> None:
+    now = [100.0]
+    _clock(monkeypatch, now)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        routes.reverse_proxy_service,
+        "check_domain_availability",
+        lambda session, domain, *, exclude_rule_id: (
+            calls.append(domain)
+            or DomainAvailability(domain=domain, available=True)
+        ),
+    )
+
+    # 大小寫與空白差異視為同一筆查詢，只打一次 Cloudflare。
+    routes.get_domain_availability(" A.Example.COM ", SESSION, STUDENT)
+    routes.get_domain_availability("a.example.com", SESSION, STUDENT)
+    assert calls == [" A.Example.COM "]
+
+    # 過期項目在下一次寫入時被清掉。
+    now[0] = 200.0
+    routes.get_domain_availability("b.example.com", SESSION, STUDENT)
+    assert len(routes._domain_availability_cache) == 1
+
+    # 筆數上限：寫入時先丟最舊的。
+    monkeypatch.setattr(routes, "_DOMAIN_AVAILABILITY_CACHE_MAX_ENTRIES", 3)
+    for index in range(5):
+        now[0] += 1.0
+        routes.get_domain_availability(f"d{index}.example.com", SESSION, STUDENT)
+    assert len(routes._domain_availability_cache) == 3
+    cached_domains = {key[1] for key in routes._domain_availability_cache}
+    assert cached_domains == {"d2.example.com", "d3.example.com", "d4.example.com"}
+
+
+def test_setup_context_and_domain_availability_are_rate_limited(monkeypatch) -> None:
+    async def deny(_redis, *, key, limit, window_seconds, scope=""):
+        return False, {"window_seconds": window_seconds}
+
+    async def fake_get_redis():
+        return object()
+
+    monkeypatch.setattr(rate_limit_deps, "check_rate_limit_by_key", deny)
+    monkeypatch.setattr(rate_limit_deps, "get_redis", fake_get_redis)
+
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[get_current_user] = lambda: STUDENT
+    app.dependency_overrides[get_db] = lambda: object()
+
+    with TestClient(app) as client:
+        assert client.get("/reverse-proxy/setup-context").status_code == 429
+        assert (
+            client.get(
+                "/reverse-proxy/domain-availability?domain=a.example.com"
+            ).status_code
+            == 429
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +529,40 @@ def test_create_rule_maps_errors(access_calls, firewall, error, status) -> None:
     assert exc.value.status_code == status
 
 
+def test_create_rule_audits_success(access_calls, firewall, monkeypatch) -> None:
+    audits: list[dict] = []
+    monkeypatch.setattr(
+        routes.audit_service, "log_action", lambda **kwargs: audits.append(kwargs)
+    )
+
+    routes.create_reverse_proxy_rule(_create_body(), SESSION, STUDENT)
+
+    assert len(audits) == 1
+    assert audits[0]["vmid"] == 101
+    assert audits[0]["action"] == routes.AuditAction.reverse_proxy_rule_update
+    assert "app.example.com" in audits[0]["details"]
+    assert "8080/tcp" in audits[0]["details"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        UpstreamServiceError("Cloudflare API connection failed"),
+        GatewayTimeoutError("Cloudflare API timed out"),
+        NotFoundError("zone not found"),
+    ],
+)
+def test_create_rule_keeps_app_error_status(access_calls, firewall, error) -> None:
+    fake, _ = firewall
+    fake.publish_vm_service = _raise(error)
+
+    with pytest.raises(AppError) as exc:
+        routes.create_reverse_proxy_rule(_create_body(), SESSION, STUDENT)
+
+    assert exc.value is error
+    assert exc.value.status_code in (404, 502, 504)
+
+
 # ---------------------------------------------------------------------------
 # update
 # ---------------------------------------------------------------------------
@@ -322,6 +580,11 @@ def test_rule_routes_carry_allow_indexing(monkeypatch, access_calls, firewall) -
     specs: list = []
     fake.publish_vm_service = lambda vmid, spec, session: specs.append(spec)
     fake.replace_vm_service = lambda vmid, current, spec, session: specs.append(spec)
+    fake.move_vm_service = (
+        lambda old_vmid, old_spec, new_vmid, replacement, session: specs.append(
+            replacement
+        )
+    )
     rule = _rule(101, port=80)
     rule.allow_indexing = True
     monkeypatch.setattr(routes.rp_repo, "get_rule", lambda session, rule_id: rule)
@@ -381,8 +644,7 @@ def test_update_rule_moves_to_other_vm(access_calls, firewall, existing) -> None
 
     assert access_calls == [101, 202]
     assert calls == [
-        ("unpublish", 101, 80),
-        ("publish", 202, 8080, "app.example.com"),
+        ("move", 101, 202, 80, "a.example.com", 8080, "app.example.com")
     ]
 
 
@@ -423,6 +685,88 @@ def test_update_rule_maps_errors(
         )
 
     assert exc.value.status_code == status
+
+
+def test_update_rule_audits_same_vm_and_cross_vm(
+    access_calls, firewall, existing, monkeypatch
+) -> None:
+    audits: list[dict] = []
+    monkeypatch.setattr(
+        routes.audit_service, "log_action", lambda **kwargs: audits.append(kwargs)
+    )
+
+    routes.update_reverse_proxy_rule(
+        str(existing.id), _update_body(101, 8080), SESSION, STUDENT
+    )
+    routes.update_reverse_proxy_rule(
+        str(existing.id), _update_body(202, 8080), SESSION, STUDENT
+    )
+
+    assert len(audits) == 2
+    for audit in audits:
+        assert audit["action"] == routes.AuditAction.reverse_proxy_rule_update
+    assert audits[0]["vmid"] == 101
+    assert audits[1]["vmid"] == 202
+    assert "vmid=101->101" in audits[0]["details"]
+    assert "vmid=101->202" in audits[1]["details"]
+    assert "a.example.com->app.example.com" in audits[1]["details"]
+    assert "port=80->8080/tcp" in audits[1]["details"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        UpstreamServiceError("Cloudflare API connection failed"),
+        GatewayTimeoutError("Cloudflare API timed out"),
+    ],
+)
+def test_update_rule_keeps_app_error_status(
+    access_calls, firewall, existing, error
+) -> None:
+    fake, _ = firewall
+    fake.replace_vm_service = _raise(error)
+
+    with pytest.raises(AppError) as exc:
+        routes.update_reverse_proxy_rule(
+            str(existing.id), _update_body(), SESSION, STUDENT
+        )
+
+    assert exc.value is error
+    assert exc.value.status_code in (502, 504)
+
+
+def test_update_rule_move_failure_returns_500_without_audit(
+    access_calls, firewall, existing, monkeypatch
+) -> None:
+    """換機失敗時路由只轉成 500，不寫稽核；還原舊服務由 move_vm_service 負責。"""
+    fake, _ = firewall
+    fake.move_vm_service = _raise(RuntimeError("gateway down"))
+    audits: list[dict] = []
+    monkeypatch.setattr(
+        routes.audit_service, "log_action", lambda **kwargs: audits.append(kwargs)
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        routes.update_reverse_proxy_rule(
+            str(existing.id), _update_body(202, 8080), SESSION, STUDENT
+        )
+
+    assert exc.value.status_code == 500
+    assert audits == []
+
+
+def test_update_rule_move_proxmox_error_is_502(
+    access_calls, firewall, existing
+) -> None:
+    fake, _ = firewall
+    fake.move_vm_service = _raise(ProxmoxError("nginx sync failed"))
+
+    with pytest.raises(HTTPException) as exc:
+        routes.update_reverse_proxy_rule(
+            str(existing.id), _update_body(202, 8080), SESSION, STUDENT
+        )
+
+    assert exc.value.status_code == 502
 
 
 # ---------------------------------------------------------------------------

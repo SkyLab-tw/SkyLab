@@ -71,7 +71,7 @@ def test_real_provisioning_failure_stays_failed_with_overdue() -> None:
         vmid=None,
     )
 
-    item = jobs_service._vm_request_to_job(req)
+    item = jobs_service._vm_request_to_job(req, is_admin=True)
 
     assert item.status == JobStatus.failed
     assert "storage full" in (item.message or "")

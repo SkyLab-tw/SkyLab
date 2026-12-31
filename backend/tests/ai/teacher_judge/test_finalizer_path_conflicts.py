@@ -76,6 +76,37 @@ async def review(monkeypatch, item, responses):
     return calls, result
 
 
+def test_finalizer_repair_also_handles_missing_target_node():
+    from app.ai.teacher_judge.proposal_tool_calls import LoopState
+    from app.ai.teacher_judge.proposal_tool_loop import _repair_finalizer_candidate
+
+    item = file_item()
+    item["target_node_key"] = None
+    state = tool_state(item)
+    state.update(machine_entries=[
+        {"display_label": "P1", "node_key": "web"},
+        {"display_label": "P2", "node_key": "db"},
+    ])
+    loop_state = LoopState(
+        turn=ToolTurnState(**state),
+        base_request={},
+        messages=[],
+        metrics={},
+        chat_mode=False,
+        rubric_available=True,
+        require_rubric=False,
+        reply_format=None,
+        main_completion_budget=4096,
+        per_call_max_tokens=4096,
+    )
+    loop_state.final_content = "檢查完畢。"
+    assert _repair_finalizer_candidate(loop_state) is True
+    instruction = loop_state.messages[-1]["content"]
+    assert "target_node_key" in instruction
+    assert "缺少 target_node_key" in instruction
+    assert loop_state.forced_tool_choice["function"]["name"] == "get_checklist_item"
+
+
 def test_list_does_not_authorize_finalizer_edit_without_reading_path():
     item = file_item()
     state = tool_state(item)
@@ -122,7 +153,7 @@ def test_persisted_partial_with_known_path_requests_contract_repair(gap):
     assert workflow["metadata"]["script_ready"] is False
     assert workflow["metadata"]["status"] == "analysis_error"
     assert "無須重填已知路徑" in workflow["content"]
-    assert "請提供該程式／檔案的完整路徑" not in workflow["content"]
+    assert "請提供該程式／檔案的絕對路徑" not in workflow["content"]
     assert all(issue["detail"] for issue in workflow["metadata"]["item_results"][0]["issues"])
     assert not any(term in json.dumps(workflow, ensure_ascii=False) for term in (
         "get_checklist_item", "detectable=auto", "typed", "repair_hint",
@@ -285,5 +316,60 @@ async def test_repeated_path_conflict_stops_as_analysis_error_without_teacher_qu
     assert result.proposal == []
     assert result.tool_calls[-1]["retryable"] is False
     assert "本次修正已停止" in result.reply
-    assert "請補上完整路徑" not in result.reply
+    assert "請補上檔案或程式的絕對路徑" not in result.reply
     assert result.conversation_focus["requirements"][0]["status"] == "analysis_error"
+
+
+def test_reverting_staged_edit_to_saved_contract_resolves_earlier_staged_call():
+    item = file_item()
+    state = tool_state(item)
+    proposal_dispatch.execute_checklist_tool(
+        "get_checklist_item", {"id": item["id"]}, ToolTurnState(**state)
+    )
+    staged = proposal_dispatch.execute_checklist_tool(
+        "edit_checklist_item",
+        {"id": item["id"], "title": "暫時的新標題"},
+        ToolTurnState(**state),
+    )
+    assert staged["staged"] == "update"
+    assert len(state["staged_ops"]) == 1
+
+    reverted = proposal_dispatch.execute_checklist_tool(
+        "edit_checklist_item",
+        {"id": item["id"], "title": item["title"]},
+        ToolTurnState(**state),
+    )
+    assert reverted["unchanged"] is True
+    assert state["staged_ops"] == []
+    staged_calls = [
+        call for call in state["tool_calls"] if call.get("status") == "staged"
+    ]
+    assert len(staged_calls) == 1
+    assert staged_calls[0].get("resolved") is True
+    assert state["tool_calls"][-1]["status"] == "no_change"
+
+
+def test_replacing_staged_edit_resolves_earlier_staged_call():
+    item = file_item()
+    state = tool_state(item)
+    proposal_dispatch.execute_checklist_tool(
+        "get_checklist_item", {"id": item["id"]}, ToolTurnState(**state)
+    )
+    first = proposal_dispatch.execute_checklist_tool(
+        "edit_checklist_item",
+        {"id": item["id"], "title": "第一版標題"},
+        ToolTurnState(**state),
+    )
+    assert first["staged"] == "update"
+    second = proposal_dispatch.execute_checklist_tool(
+        "edit_checklist_item",
+        {"id": item["id"], "title": "第二版標題"},
+        ToolTurnState(**state),
+    )
+    assert second["staged"] == "update"
+    assert len(state["staged_ops"]) == 1
+    assert state["staged_ops"][0]["item"].title == "第二版標題"
+    staged_calls = [
+        call for call in state["tool_calls"] if call.get("status") == "staged"
+    ]
+    assert [call.get("resolved") for call in staged_calls] == [True, None]

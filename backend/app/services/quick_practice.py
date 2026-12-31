@@ -17,6 +17,8 @@ from app.models import (
     CourseEnvironmentNode,
     CourseEnvironmentVersion,
     CourseEnvironmentVersionStatus,
+    DeletionRequest,
+    DeletionRequestStatus,
     QuickPracticeSession,
     QuickPracticeSessionMachine,
     Resource,
@@ -28,7 +30,7 @@ from app.models import (
     VMTemplate,
     VMTemplateStatus,
 )
-from app.models.trash import with_trashed
+from app.models.trash import get_with_trashed, with_trashed
 from app.repositories import resource as resource_repo
 from app.schemas import VMRequestCreate
 from app.services.scheduling.recurrence import get_schedule_policy
@@ -50,6 +52,14 @@ PUBLICATION_PENDING_PREFIX = "對外網址尚未設定完成："
 PUBLICATION_RETRY_INTERVAL = timedelta(minutes=2)
 #: practice id → 下次可以重試發布的時間（各行程各自記；重啟後立刻重試一次無妨）
 _publication_retry_at: dict[uuid.UUID, datetime] = {}
+#: 刪除單失敗後下一次重試的間隔，依失敗次數遞增（最後一級之後維持最後一級）
+_DELETION_RETRY_DELAYS = (
+    timedelta(minutes=5),
+    timedelta(minutes=15),
+    timedelta(minutes=60),
+)
+#: 刪除失敗達到這個次數時記 ERROR，讓管理員處理
+_DELETION_RETRY_ALERT_COUNT = 3
 logger = logging.getLogger(__name__)
 
 
@@ -72,7 +82,9 @@ def _ensure_utc(value: datetime) -> datetime:
 def _environment_for_version(
     session: Session, version: CourseEnvironmentVersion
 ) -> CourseEnvironment:
-    environment = session.get(CourseEnvironment, version.environment_id)
+    # 練習可能在環境被移進回收桶之後才建立；序列化時要用回收桶版讀取，
+    # 否則一筆已回收環境的練習就會讓整份清單回 404。
+    environment = get_with_trashed(session, CourseEnvironment, version.environment_id)
     if environment is None:
         raise NotFoundError(t("quick_practice.environment_not_found"))
     return environment
@@ -212,6 +224,7 @@ def _apply_session_topology(
 
     errors: list[str] = []
     planned = []
+    plan_failed_vmids: set[int] = set()
     scope_vmids = {
         request.vmid for request in machines_by_key.values() if request.vmid is not None
     }
@@ -236,12 +249,16 @@ def _apply_session_topology(
                 target_vmid,
             )
             errors.append(f"{source_vmid} → {target_vmid}: topology failed")
+            # 這兩個方向沒算出來，同步時不可把它們既有的規則當孤兒刪掉
+            plan_failed_vmids.add(source_vmid)
+            plan_failed_vmids.add(target_vmid)
     # 同步而非只建立：重試換過 vmid 的機器會留下指向舊 IP 的白名單
     errors.extend(
         class_network_service.sync_scope_rules(
             comment_prefix=QUICK_NETWORK_COMMENT_PREFIX,
             scope_vmids=scope_vmids,
             planned=planned,
+            delete_protected_vmids=plan_failed_vmids,
         )
     )
 
@@ -266,6 +283,41 @@ def _apply_session_topology(
     return errors, publication_errors
 
 
+def _lock_practice(
+    session: Session, *, practice_id: uuid.UUID
+) -> QuickPracticeSession | None:
+    """鎖住練習列並讀取資料庫裡的最新狀態。
+
+    ``populate_existing`` 必要：呼叫端可能已在同一個 session 載入過這列，
+    只靠 ``with_for_update()`` 不會覆寫已載入物件的屬性，鎖到之後看到的
+    仍是等待前的舊值。套拓撲途中若有 commit 釋放列鎖，寫入前也要再用
+    這裡重新上鎖重看，否則學生在中途按結束的 reclaiming 會被蓋回 ready。
+    """
+    return session.exec(
+        select(QuickPracticeSession)
+        .where(QuickPracticeSession.id == practice_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+
+
+def _lock_environment(
+    session: Session, *, environment_id: uuid.UUID
+) -> CourseEnvironment | None:
+    """鎖住環境列並讀取最新狀態。
+
+    初始讀取到寫入練習之間要等容量鎖並打 PVE，期間環境可能被移進回收桶；
+    ``populate_existing`` 加上回收桶過濾後，移入回收桶的列會回 None。
+    鎖到 commit 前不放，讓刪除環境的 UPDATE 等這筆交易結束。
+    """
+    return session.exec(
+        select(CourseEnvironment)
+        .where(CourseEnvironment.id == environment_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+
+
 def reconcile_session(
     session: Session, *, practice_id: uuid.UUID
 ) -> QuickPracticeSession | None:
@@ -274,11 +326,7 @@ def reconcile_session(
     The row lock makes concurrent final machine callbacks idempotent. Topology
     failures remain retryable by the periodic lifecycle scheduler.
     """
-    practice = session.exec(
-        select(QuickPracticeSession)
-        .where(QuickPracticeSession.id == practice_id)
-        .with_for_update()
-    ).one_or_none()
+    practice = _lock_practice(session, practice_id=practice_id)
     if practice is None or practice.status in {"reclaiming", "reclaimed"}:
         return practice
 
@@ -317,6 +365,10 @@ def reconcile_session(
         # 只差對外網址、還沒到重試時間：不必每輪都重套拓撲、重連 Gateway
         return practice
 
+    # 已交給學生的練習（上次拓撲套好、只差對外網址）：這次重試的暫時錯誤
+    # 不能把它降級成 partial_failed，否則 lifecycle 會以機器建好時間起算的
+    # 修復期限立刻回收整組，學生正在用的環境當場消失。
+    was_delivered = practice.status == "ready" or _publication_pending(practice)
     try:
         topology_errors, publication_errors = _apply_session_topology(
             session, practice=practice
@@ -326,12 +378,26 @@ def reconcile_session(
         # 不讓例外往上丟把整個 callback 回滾、session 永遠停在 creating
         logger.exception("Failed to reconcile quick-practice session %s", practice.id)
         session.rollback()
-        practice = session.get(QuickPracticeSession, practice_id)
-        if practice is None:
-            return None
         topology_errors, publication_errors = ["topology failed"], []
 
-    if topology_errors:
+    # _apply_session_topology 發布對外服務時，nat_rule／reverse_proxy 倉儲會
+    # 在同一個 session 上 commit，上面拿到的列鎖因此已釋放；例外分支的
+    # rollback 也會放掉鎖。寫入結果前重新上鎖重看狀態：中途已被結束的練習
+    # （reclaiming／reclaimed）直接返回，不要把狀態蓋回 ready。
+    practice = _lock_practice(session, practice_id=practice_id)
+    if practice is None or practice.status in {"reclaiming", "reclaimed"}:
+        return practice
+
+    if topology_errors and was_delivered:
+        # 重試時碰到暫時錯誤：維持 ready 與待發布訊息，排下一次重試，
+        # 不要進入修復期限的回收判斷（到期時 lifecycle 仍會回收）。
+        practice.status = "ready"
+        practice.last_error = (
+            PUBLICATION_PENDING_PREFIX
+            + "；".join(publication_errors or topology_errors)
+        )[:2000]
+        _publication_retry_at[practice.id] = now + PUBLICATION_RETRY_INTERVAL
+    elif topology_errors:
         practice.status = "partial_failed"
         practice.last_error = "；".join(topology_errors + publication_errors)[:2000]
     elif publication_errors:
@@ -442,6 +508,11 @@ def _settle_unstarted_machines(
             # 逾時的 running 視同沒開始：worker 真的還在跑的話，完成時看到
             # 非 approved 會自己把機器收掉。
             request.provisioning_status == VMProvisioningStatus.running
+        ) or (
+            # 沒有 vmid 的 failed 建機：IP 預留回收時已釋放，重試不可能成功
+            # （allocate_ip 找不到預留就丟 ConflictError），留在 approved／
+            # failed 只會在「我的申請」留著一定失敗的重試按鈕。
+            request.provisioning_status == VMProvisioningStatus.failed
         ):
             cancellable.append(request.id)
     if not cancellable:
@@ -463,7 +534,13 @@ def _settle_unstarted_machines(
             in_flight = True
             continue
         request.status = VMRequestStatus.cancelled
-        request.provisioning_status = VMProvisioningStatus.idle
+        # 終態不再建機：密碼材料（Windows 的可還原密文與雜湊）一併清掉，
+        # 不能像走 repository 的終態路徑一樣保留到永遠
+        request.password = None
+        request.password_hash = None
+        if request.provisioning_status != VMProvisioningStatus.failed:
+            request.provisioning_status = VMProvisioningStatus.idle
+        # provisioning_error 保留，供查詢時看得到建機失敗的原因
         request.review_comment = "Cancelled by quick-practice reclaim"
         session.add(request)
     session.commit()
@@ -473,13 +550,48 @@ def _settle_unstarted_machines(
 def _mark_reclaimed(session: Session, practice: QuickPracticeSession) -> None:
     from app.services.network import ip_management_service
 
+    # 先寫下已回收、再刪預留，順序不能反過來。綁著機器的預留這裡刪不到，要等那台
+    # 機器的 IP 釋放時才處理（建機失敗、機器還可能在 PVE 上的，會晚十幾分鐘以上）；
+    # ``ip_management_service.release_ip`` 那時鎖住這一列看練習結束了沒。這裡先寫
+    # （flush 之後這一列就鎖著），它看到的是已結束、不會把預留還原回來；它先的話，
+    # 這裡等它提交，接著刪掉它還原好的預留
+    practice.status = "reclaimed"
+    practice.reclaimed_at = _utc_now()
+    session.add(practice)
+    session.flush()
     ip_management_service.release_reservations_by_prefix(
         session,
         _ip_reservation_prefix(practice.id),
     )
-    practice.status = "reclaimed"
-    practice.reclaimed_at = _utc_now()
     _publication_retry_at.pop(practice.id, None)
+
+
+def _failed_deletion_backoff(
+    session: Session, *, vmid: int, since: datetime | None = None
+) -> tuple[int, datetime | None]:
+    """回傳 (已失敗的刪除單數, 下次可以再建刪除單的時間)。
+
+    沒有失敗紀錄時第二個值為 None。PVE 端持續刪不掉時，process_lifecycle
+    每輪都建新單只會洗版背景任務與推播；依失敗次數遞增間隔，失敗達到
+    門檻時由呼叫端記 ERROR 並寫進 last_error。
+
+    VMID 會被重複使用，刪除單不會清掉：只算 ``since``（這台機器建立時間）
+    之後建立的失敗單，別台舊機器留下的失敗不能算到這台頭上。
+    """
+    conditions = [
+        DeletionRequest.vmid == vmid,
+        DeletionRequest.status == DeletionRequestStatus.failed,
+    ]
+    if since is not None:
+        conditions.append(DeletionRequest.created_at >= _ensure_utc(since))
+    rows = session.exec(select(DeletionRequest).where(*conditions)).all()
+    if not rows:
+        return 0, None
+    latest = max(_ensure_utc(row.completed_at or row.created_at) for row in rows)
+    delay = _DELETION_RETRY_DELAYS[
+        min(len(rows) - 1, len(_DELETION_RETRY_DELAYS) - 1)
+    ]
+    return len(rows), latest + delay
 
 
 def _queue_session_reclaim(
@@ -492,6 +604,13 @@ def _queue_session_reclaim(
         machine_trash,
         resource_service,
     )
+
+    # 先鎖住練習列再改狀態：reconcile_session 在套拓撲途中可能還沒寫入，
+    # 若這裡不鎖、對方在寫入前也沒重看，就可能把 reclaiming 蓋回 ready。
+    locked = _lock_practice(session, practice_id=practice.id)
+    if locked is None or locked.status == "reclaimed":
+        return 0
+    practice = locked
 
     in_flight = _settle_unstarted_machines(session, practice_id=practice.id)
     # 結束練習是系統回收，直接刪：被管理員刪到資源回收桶的機器也一起收走，
@@ -525,31 +644,87 @@ def _queue_session_reclaim(
     queued = 0
     errors: list[str] = []
     for resource in resources:
-        if resource.vmid in active:
+        # rollback 會讓 ORM 物件過期，進迴圈就先把 vmid 取出來
+        vmid = resource.vmid
+        if vmid in active:
+            continue
+        failed_count, retry_at = _failed_deletion_backoff(
+            session,
+            vmid=vmid,
+            since=_ensure_utc(resource.created_at)
+            if resource.created_at is not None
+            else None,
+        )
+        if retry_at is not None and _utc_now() < retry_at:
+            alert_message = f"VMID {vmid} 刪除持續失敗（{failed_count} 次）"
+            if failed_count >= _DELETION_RETRY_ALERT_COUNT and alert_message not in (
+                practice.last_error or ""
+            ):
+                # 退避期間每輪都會進來；同一失敗次數只記一次 ERROR，
+                # 寫進 last_error 之後就不再重複記，等次數變多才再記。
+                logger.error(
+                    "Quick-practice deletion keeps failing session=%s vmid=%s "
+                    "failures=%s next_retry=%s",
+                    practice.id,
+                    vmid,
+                    failed_count,
+                    retry_at.isoformat(),
+                )
+            errors.append(alert_message)
             continue
         try:
-            resource_info = proxmox_service.find_resource(resource.vmid)
+            resource_info = proxmox_service.find_resource(vmid)
         except NotFoundError:
-            resource_service.delete_orphan_db_record(
-                session=session,
-                vmid=resource.vmid,
-                user_id=practice.user_id,
-            )
-            session.commit()
+            # 非 strict 的 find_resource 會略過連不上的連線：NotFound 不代表
+            # 機器真的不存在。清孤兒紀錄前先逐一確認所有連線（含停用中）
+            # 都沒有這台，確認不了就留在 reclaiming 等下一輪，不要刪 DB 紀錄
+            # 並釋放 IP（與 request_deletion／purge_trashed_machine 相同）。
+            try:
+                deletion_service.ensure_vm_absent_everywhere(
+                    session, vmid
+                )
+            except Exception:
+                logger.exception(
+                    "Cannot confirm quick-practice resource is gone "
+                    "session=%s vmid=%s",
+                    practice.id,
+                    vmid,
+                )
+                errors.append(f"VMID {vmid} 無法排入回收")
+                continue
+            try:
+                resource_service.delete_orphan_db_record(
+                    session=session,
+                    vmid=vmid,
+                    user_id=practice.user_id,
+                )
+                session.commit()
+            except Exception:
+                # Gateway 清理失敗時資源列與規則還在：回滾後記成失敗、下一輪重試，
+                # 不能讓這一台擋住同一次練習其他機器的回收
+                session.rollback()
+                logger.exception(
+                    "Failed to clean up orphan quick-practice resource "
+                    "session=%s vmid=%s",
+                    practice.id,
+                    vmid,
+                )
+                errors.append(f"VMID {vmid} 無法排入回收")
+                continue
             continue
         except Exception:
             logger.exception(
                 "Failed to inspect quick-practice resource session=%s vmid=%s",
                 practice.id,
-                resource.vmid,
+                vmid,
             )
-            errors.append(f"VMID {resource.vmid} 無法排入回收")
+            errors.append(f"VMID {vmid} 無法排入回收")
             continue
 
         deletion = deletion_service.create_deletion_request(
             session=session,
             user_id=practice.user_id,
-            vmid=resource.vmid,
+            vmid=vmid,
             resource_info=resource_info,
             purge=True,
             force=True,
@@ -558,14 +733,23 @@ def _queue_session_reclaim(
         queued += 1
 
 
-    refreshed = session.get(QuickPracticeSession, practice.id)
-    if refreshed is not None:
+    refreshed = _lock_practice(session, practice_id=practice.id)
+    if refreshed is not None and refreshed.status != "reclaimed":
         if not in_flight and not _resources_for_session(
             session, practice_id=practice.id, include_trashed=True
         ):
             _mark_reclaimed(session, refreshed)
         elif errors:
-            refreshed.last_error = "；".join(errors)[:2000]
+            reclaim_errors = "；".join(errors)
+            if (refreshed.last_error or "").startswith(MACHINE_FAILURE_PREFIX):
+                # 機器建立失敗的標記是計次排除的依據，回收的暫時錯誤
+                # 只接在後面，不可蓋掉前綴，否則這組練習會被誤計次。
+                if reclaim_errors not in refreshed.last_error:
+                    refreshed.last_error = (
+                        f"{refreshed.last_error}；{reclaim_errors}"[:2000]
+                    )
+            else:
+                refreshed.last_error = reclaim_errors[:2000]
         session.add(refreshed)
         session.commit()
     return queued
@@ -651,7 +835,7 @@ def process_lifecycle() -> int:
 
 
 def _node_disk_gb(session: Session, node: CourseEnvironmentNode) -> int:
-    """節點磁碟的實際大小，含來源範本下限；配額與申請單共用同一個值。"""
+    """節點磁碟的實際大小，含來源範本下限；容量預檢與申請單共用同一個值。"""
     # 頂層 import 會與 provisioning_service 互相相依
     from app.services.proxmox import provisioning_service
 
@@ -887,6 +1071,20 @@ def launch(
     if locked_user is None:
         raise NotFoundError(t("quick_practice.user_not_found"))
 
+    # 初始讀取之後、容量預檢之前重讀環境：期間老師可能已把它移進回收桶。
+    # 鎖住這列到 commit，刪除環境的 UPDATE 會等這筆交易；重讀到的列若已被
+    # 過濾掉（回收桶）或 usage_scope 已改，不再開新練習。版本是發佈後不可變的，
+    # 只需確認它仍是發佈狀態。
+    locked_environment = _lock_environment(session, environment_id=environment.id)
+    if (
+        locked_environment is None
+        or locked_environment.trashed_at is not None
+        or locked_environment.usage_scope not in QUICK_PRACTICE_SCOPES
+        or version.status != CourseEnvironmentVersionStatus.published
+    ):
+        raise NotFoundError(t("quick_practice.template_not_found"))
+    environment = locked_environment
+
     now = _utc_now()
     active_sessions = list(
         session.exec(
@@ -900,6 +1098,9 @@ def launch(
     if sum(_session_has_live_request(session, item) for item in active_sessions) >= MAX_ACTIVE_SESSIONS_PER_USER:
         raise BadRequestError(t("quick_practice.active_session_exists"))
 
+    # 只排除真正沒交付的練習（機器建立失敗）：last_error 還會殘留
+    # 「對外網址尚未設定完成」與回收時的暫時錯誤，這些練習學生已經用過，
+    # 計次時要算，否則 24 小時上限可以無限重開。
     recent_count = session.exec(
         select(func.count(col(QuickPracticeSession.id))).where(
             QuickPracticeSession.user_id == user.id,
@@ -907,7 +1108,9 @@ def launch(
             sa.not_(
                 sa.and_(
                     QuickPracticeSession.status == "reclaimed",
-                    QuickPracticeSession.last_error.isnot(None),  # type: ignore[union-attr]
+                    func.coalesce(col(QuickPracticeSession.last_error), "").like(
+                        MACHINE_FAILURE_PREFIX + "%"
+                    ),
                 )
             ),
         )
@@ -942,9 +1145,10 @@ def launch(
                 )
             )
 
-    # 快速練習是固定配置的環境機器，建好後 allocation_scope 不是 personal、不計入個人
-    # 配額（我的資源頁的配額卡片也是這樣寫）；這裡若再拿個人配額擋，學生會看到
-    # 「配額不足」卻怎麼算都對不上。上限由同時一組、24 小時 3 次與叢集容量預檢管。
+    # 快速練習是固定配置的環境機器，不計入個人配額：quota_service 算用量、算預約與
+    # 建機前的檢查都會略過（我的資源頁的配額卡片也是這樣寫）；這裡若再拿個人配額擋，
+    # 學生會看到「配額不足」卻怎麼算都對不上。上限由同時一組、24 小時 3 次與叢集容量
+    # 預檢管。
     duration_hours = get_schedule_policy(session=session).practice_session_hours
     expires_at = now + timedelta(hours=duration_hours)
     target_nodes = _assert_cluster_capacity(
@@ -1022,7 +1226,9 @@ def end_session(
     只有本人或管理員能結束；建立次數已經計入 24 小時上限，提早結束只釋放
     資源與「同時一組」的名額，不會退還次數。
     """
-    practice = session.get(QuickPracticeSession, practice_id)
+    # 鎖住練習列再判斷：reconcile_session 套拓撲途中若已釋放列鎖，
+    # 兩邊都要鎖同一列才不會互相蓋掉對方的狀態。
+    practice = _lock_practice(session, practice_id=practice_id)
     if practice is None or (practice.user_id != user.id and not is_admin(user)):
         raise NotFoundError(t("quick_practice.session_not_found"))
     if practice.status in {"reclaiming", "reclaimed"} or practice.reclaimed_at:

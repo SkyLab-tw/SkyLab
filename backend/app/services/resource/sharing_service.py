@@ -13,13 +13,15 @@ from collections.abc import Callable
 from functools import wraps
 from typing import Any, ParamSpec, TypeVar
 
-from sqlmodel import Session
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, col, select
 
 from app.core.authorizers import can_bypass_resource_ownership
 from app.core.db import end_read_transaction
 from app.core.i18n import t
-from app.exceptions import BadRequestError, NotFoundError
+from app.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.models import User
+from app.models.quick_practice import QuickPracticeSession, QuickPracticeSessionMachine
 from app.models.resource_share import SHARE_PERMISSION_CONTROL
 from app.repositories import resource as resource_repo
 from app.repositories import resource_share as share_repo
@@ -69,6 +71,49 @@ def _get_personal_resource(session: Session, vmid: int):
     return resource
 
 
+def _ensure_not_live_quick_practice(session: Session, resource) -> None:
+    """仍屬於未回收快速練習的機器不能轉移（409）。
+
+    練習結束或到期時，回收會以 ``request_id`` 找到整組機器並強制刪除，不看
+    目前的擁有者；轉移只改 ``user_id``，新擁有者的資料一樣會被刪掉。判定沿用
+    ``deletion_service._ensure_deletable_on_its_own`` 的條件：練習尚未
+    ``reclaimed`` 才擋，練習回收完卻留下的機器仍可轉移。
+    """
+    request_id = getattr(resource, "request_id", None)
+    if request_id is None:
+        return
+    in_live_practice = session.exec(
+        select(QuickPracticeSessionMachine.id)
+        .join(
+            QuickPracticeSession,
+            col(QuickPracticeSession.id) == col(QuickPracticeSessionMachine.session_id),
+        )
+        .where(
+            QuickPracticeSessionMachine.vm_request_id == request_id,
+            QuickPracticeSession.status != "reclaimed",
+        )
+    ).first()
+    if in_live_practice is not None:
+        raise ConflictError(t("resource_settings.practiceMachineNoTransfer"))
+
+
+def _ensure_not_template_update_temp_vm(session: Session, resource: Any) -> None:
+    """範本更新循環進行中的暫存母機不能轉移給別人。
+
+    轉移只改 ``user_id``，更新完成／取消時用擁有者判斷是否還是同一台
+    暫存母機：轉走之後完成更新永遠對不上，取消更新也不會回收這台。
+    判斷共用刪除流程的 ``deletion_service.updating_template_of_temp_vm``。
+    延後匯入：deletion_service 會反過來匯入本模組的相依服務。
+    """
+    from app.services.resource import deletion_service
+
+    template = deletion_service.updating_template_of_temp_vm(session, resource)
+    if template is not None:
+        raise ConflictError(
+            t("resource_settings.transfer_template_update_temp", name=template.name)
+        )
+
+
 def _find_target_user(session: Session, email: str) -> User:
     user = user_repo.get_user_by_email(session=session, email=email)
     if user is None or not user.is_active:
@@ -107,23 +152,37 @@ def add_share(
     if share_repo.get_share(session=session, vmid=vmid, user_id=target.id):
         raise BadRequestError(t("resource_settings.alreadyShared", email=target.email))
 
-    share = share_repo.create_share(
-        session=session,
-        vmid=vmid,
-        user_id=target.id,
-        granted_by=actor.id,
-        permission=SHARE_PERMISSION_CONTROL,
-        commit=False,
-    )
-    audit_service.log_action(
-        session=session,
-        user_id=actor.id,
-        vmid=vmid,
-        action="resource_share_update",
-        details=f"Shared resource {vmid} with {target.email} (permission=control)",
-        commit=False,
-    )
-    session.commit()
+    try:
+        share = share_repo.create_share(
+            session=session,
+            vmid=vmid,
+            user_id=target.id,
+            granted_by=actor.id,
+            permission=SHARE_PERMISSION_CONTROL,
+            commit=False,
+        )
+        audit_service.log_action(
+            session=session,
+            user_id=actor.id,
+            vmid=vmid,
+            action="resource_share_update",
+            details=f"Shared resource {vmid} with {target.email} (permission=control)",
+            commit=False,
+        )
+        session.commit()
+    except IntegrityError:
+        # 兩個同時的請求都查不到既有共享時，後寫入的那個會在 flush／commit
+        # 違反 uq_resource_share_user。先 rollback 讓 session 可用，再確認
+        # 另一筆是否已寫入：已存在就是「已經共享」，不是伺服器錯誤。
+        session.rollback()
+        existing = share_repo.get_share(
+            session=session, vmid=vmid, user_id=target.id
+        )
+        if existing is not None:
+            raise BadRequestError(
+                t("resource_settings.alreadyShared", email=target.email)
+            ) from None
+        raise
     session.refresh(share)
     return _to_public(share, target)
 
@@ -192,6 +251,8 @@ def transfer_ownership(
     # 套用中一律擋下
     gpu_change_guard.ensure_not_applying(session, vmid)
     resource = _get_personal_resource(session, vmid)
+    _ensure_not_live_quick_practice(session, resource)
+    _ensure_not_template_update_temp_vm(session, resource)
     target = _find_target_user(session, email)
     if target.id == resource.user_id:
         raise BadRequestError(t("resource_settings.alreadyOwner", email=target.email))
@@ -209,6 +270,10 @@ def transfer_ownership(
     previous_owner_id = resource.user_id
     previous_owner = session.get(User, previous_owner_id)
     resource.user_id = target.id
+    # 通知標記記的是「已經通知過前擁有者」，換人之後要清掉，讓下一輪排程
+    # 重新通知新擁有者；已排的關機與刪除時間不動。
+    resource.expiry_notified_at = None
+    resource.idle_notified_at = None
     session.add(resource)
 
     # 新擁有者原本若在共享名單，改成擁有者後就不需要那筆共享了

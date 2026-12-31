@@ -6,23 +6,25 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 try:
-    from redis.asyncio import ConnectionPool, Redis
+    from redis.asyncio import BlockingConnectionPool, Redis
 except ModuleNotFoundError:  # pragma: no cover - depends on local env
-    ConnectionPool = Any  # type: ignore[assignment]
+    BlockingConnectionPool = Any  # type: ignore[assignment]
     Redis = Any  # type: ignore[assignment]
 
 from app.core.config import settings as core_settings
 
 logger = logging.getLogger(__name__)
 
-_redis_pool: ConnectionPool | None = None
+_redis_pool: BlockingConnectionPool | None = None
 _redis_client: Redis | None = None
-_redis_backend_available = ConnectionPool is not Any
+_redis_backend_available = BlockingConnectionPool is not Any
 _redis_enabled: bool = core_settings.REDIS_ENABLED and _redis_backend_available
 
 # 請求路徑上的重連冷卻：Redis 掛掉時，若每個請求都重建連線池並 ping，
-# 每個請求先吃滿 socket_connect_timeout（5 秒）才拿到 None。冷卻期內直接
-# 回 None，讓限流／撤銷名單立刻依 scope 決定放行或拒絕。
+# 每個請求先吃滿連線逾時才拿到 None。冷卻期內直接回 None，讓限流／撤銷名單
+# 立刻依 scope 決定放行或拒絕。冷卻只涵蓋「尚未建立 client」的重連路徑；
+# 啟動成功後已建立的 client 執行中斷線時，靠下面的 2 秒逾時把每次失敗
+# 限制在 2 秒內（與 sync_client 相同），指令例外仍由呼叫端依 scope 處理。
 REINIT_COOLDOWN_SECONDS = 10.0
 _last_init_failure_at: float | None = None
 
@@ -83,6 +85,15 @@ async def init_redis(*, raise_on_failure: bool = True) -> None:
         return
 
     if not _redis_enabled:
+        if fatal:
+            # 非 local 關掉 Redis 等於撤銷名單與限流全都不存在：啟動時就擋下，
+            # 不要啟動成功卻讓登入 503、已登入請求 401。
+            raise RuntimeError(
+                "REDIS_ENABLED=false is not allowed when "
+                f"ENVIRONMENT={core_settings.ENVIRONMENT}: Redis is required "
+                "for rate limiting and token revocation. "
+                "Set REDIS_ENABLED=true and fix REDIS_URL."
+            )
         logger.info(
             "Redis is disabled (REDIS_ENABLED=false). "
             "Rate limiting functionality will be skipped."
@@ -90,11 +101,17 @@ async def init_redis(*, raise_on_failure: bool = True) -> None:
         return
 
     try:
-        _redis_pool = ConnectionPool.from_url(
+        # 用 BlockingConnectionPool：連線用盡時排隊等 timeout 秒，而不是立刻
+        # 拋 MaxConnectionsError 被呼叫端誤判成「token 已撤銷」或限流 503。
+        # socket 逾時與 sync_client 相同（2 秒），避免 Redis 變成黑洞時每個
+        # 請求都等滿 5 秒才失敗。
+        _redis_pool = BlockingConnectionPool.from_url(
             core_settings.REDIS_URL,
             decode_responses=True,
             max_connections=50,
-            socket_connect_timeout=5,
+            timeout=2,
+            socket_connect_timeout=2,
+            socket_timeout=2,
             socket_keepalive=True,
         )
         _redis_client = Redis(connection_pool=_redis_pool)
@@ -116,14 +133,21 @@ async def init_redis(*, raise_on_failure: bool = True) -> None:
                 f"({redis_connection_label(core_settings.REDIS_URL)}; "
                 f"error={type(exc).__name__}). "
                 f"ENVIRONMENT={core_settings.ENVIRONMENT} requires a working Redis; "
-                "fix REDIS_URL or set REDIS_ENABLED=false to run without it."
+                "fix REDIS_URL and keep REDIS_ENABLED=true."
             ) from None
+        # 只有 local 才可以關掉 Redis 繞過；非 local 請求路徑上重連失敗時
+        # 不要建議關掉，否則照做就會讓登入與已登入請求全數被拒。
+        hint = (
+            " To suppress this error, set REDIS_ENABLED=false in .env"
+            if core_settings.ENVIRONMENT == "local"
+            else ""
+        )
         logger.error(
             "Failed to connect to Redis (%s; error=%s). "
-            "Rate limiting will be disabled. "
-            "To suppress this error, set REDIS_ENABLED=false in .env",
+            "Rate limiting will be disabled.%s",
             redis_connection_label(core_settings.REDIS_URL),
             type(exc).__name__,
+            hint,
         )
 
 

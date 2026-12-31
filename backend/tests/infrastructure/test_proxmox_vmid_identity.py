@@ -57,6 +57,8 @@ def test_next_vmid_skips_db_claimed_single_connection(
     monkeypatch.setattr(operations, "get_proxmox_api", lambda _key: _fake_api(200))
     monkeypatch.setattr(operations, "_raw_vms", lambda **_: [])
     monkeypatch.setattr(operations, "_db_claimed_vmids", lambda: {200, 201})
+    monkeypatch.setattr(operations, "_db_template_vmids", lambda: set())
+    monkeypatch.setattr(operations, "_registered_connection_ids", lambda: [])
     assert operations.next_vmid() == 202
 
 
@@ -70,6 +72,8 @@ def test_next_vmid_single_connection_does_not_step_onto_pve_vmid(
         operations, "_raw_vms", lambda **_: [_vm(100, "a"), _vm(101, "a"), _vm(103, "a")]
     )
     monkeypatch.setattr(operations, "_db_claimed_vmids", lambda: {102})
+    monkeypatch.setattr(operations, "_db_template_vmids", lambda: set())
+    monkeypatch.setattr(operations, "_registered_connection_ids", lambda: [])
     assert operations.next_vmid() == 104
 
 
@@ -81,6 +85,8 @@ def test_next_vmid_skips_pve_and_db_claimed_multi_connection(
     monkeypatch.setattr(operations, "get_proxmox_api", lambda key: apis[key])
     monkeypatch.setattr(operations, "_raw_vms", lambda **_: [_vm(305, "pve-a")])
     monkeypatch.setattr(operations, "_db_claimed_vmids", lambda: {306})
+    monkeypatch.setattr(operations, "_db_template_vmids", lambda: set())
+    monkeypatch.setattr(operations, "_registered_connection_ids", lambda: [1, 2])
     assert operations.next_vmid() == 307
 
 
@@ -117,6 +123,7 @@ def two_clusters(monkeypatch: pytest.MonkeyPatch) -> dict:
     )
     monkeypatch.setattr(operations, "_db_claimed_vmids", set)
     monkeypatch.setattr(operations, "_db_template_vmids", lambda: set(state["templates"]))
+    monkeypatch.setattr(operations, "_registered_connection_ids", lambda: [1, 2])
     monkeypatch.setattr(operations._LastSeenVmids, "by_connection", {})
     operations.invalidate_cluster_resources_cache()
     yield state
@@ -147,15 +154,14 @@ def test_next_vmid_avoids_template_vmids_when_connection_never_listed(
     assert operations.next_vmid() == 412
 
 
-def test_next_vmid_reachable_connections_do_not_consult_templates(
-    two_clusters: dict, monkeypatch: pytest.MonkeyPatch
+def test_next_vmid_avoids_db_template_vmids_even_when_connections_reachable(
+    two_clusters: dict,
 ) -> None:
-    def must_not_query() -> set[int]:
-        raise AssertionError("templates only matter while a connection is unreachable")
+    """範本母機可能已被直接從 PVE 刪掉（DB 範本列仍在、資源列已移除），
+    連線正常時也要避開 DB 登記的範本 VMID。"""
+    two_clusters["templates"] = {413}
 
-    monkeypatch.setattr(operations, "_db_template_vmids", must_not_query)
-
-    assert operations.next_vmid() == 413
+    assert operations.next_vmid() == 414
 
 
 def test_next_vmid_still_refuses_when_every_connection_is_unreachable(
@@ -164,4 +170,84 @@ def test_next_vmid_still_refuses_when_every_connection_is_unreachable(
     monkeypatch.setattr(operations, "get_proxmox_api", lambda key: _Unreachable())
 
     with pytest.raises(ProxmoxError):
+        operations.next_vmid()
+
+
+def test_next_vmid_refuses_when_no_connection_is_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """全部停用時不可退回預設連線配號。"""
+    monkeypatch.setattr(operations, "_connection_keys", list)
+    with pytest.raises(ProxmoxError) as exc_info:
+        operations.next_vmid()
+    assert exc_info.value.message
+
+
+# ── 停用中的連線：nextid 不問它，但要盡量列出它的 VMID 避開 ────────────────────
+
+
+def _disabled_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(operations, "_connection_keys", lambda: [1])
+    monkeypatch.setattr(operations, "get_proxmox_api", lambda _key: _fake_api(105))
+    monkeypatch.setattr(operations, "_raw_vms", lambda **_: [])
+    monkeypatch.setattr(operations, "_db_claimed_vmids", lambda: set())
+    monkeypatch.setattr(operations, "_db_template_vmids", lambda: set())
+    monkeypatch.setattr(operations, "_registered_connection_ids", lambda: [1, 2])
+    monkeypatch.setattr(operations._LastSeenVmids, "by_connection", {})
+    operations.invalidate_cluster_resources_cache()
+
+
+def test_next_vmid_avoids_vmids_on_disabled_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _disabled_setup(monkeypatch)
+    monkeypatch.setattr(
+        operations,
+        "list_connection_vms",
+        lambda cid: [_vm(105, "pve-b"), _vm(106, "pve-b")] if cid == 2 else [],
+    )
+
+    assert operations.next_vmid() == 107
+
+
+def test_next_vmid_avoids_last_seen_vmids_when_disabled_connection_unlistable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _disabled_setup(monkeypatch)
+    operations._LastSeenVmids.by_connection[2] = frozenset({105, 106})
+
+    def _unlistable(_cid: int) -> list[dict]:
+        raise ConnectionError("connection refused")
+
+    monkeypatch.setattr(operations, "list_connection_vms", _unlistable)
+
+    assert operations.next_vmid() == 107
+
+
+def test_next_vmid_avoids_template_vmids_when_disabled_never_listed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _disabled_setup(monkeypatch)
+    monkeypatch.setattr(operations, "_db_template_vmids", lambda: {105})
+
+    def _unlistable(_cid: int) -> list[dict]:
+        raise ConnectionError("connection refused")
+
+    monkeypatch.setattr(operations, "list_connection_vms", _unlistable)
+
+    assert operations.next_vmid() == 106
+
+
+def test_next_vmid_raises_when_registered_connections_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """讀不到註冊清單不可回空清單繼續配號：停用連線不會被避讓。"""
+    _disabled_setup(monkeypatch)
+
+    def _database_down() -> list[int]:
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(operations, "_registered_connection_ids", _database_down)
+
+    with pytest.raises(RuntimeError, match="database is down"):
         operations.next_vmid()

@@ -123,18 +123,17 @@ def cluster(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(policy, "get_overcommit_ratios", lambda _s: (1.0, 1.0))
     monkeypatch.setattr(policy, "get_memory_overcommit_ratio", lambda _s: 1.0)
     monkeypatch.setattr(policy, "get_placement_tuning", lambda *, session: _tuning())
-    monkeypatch.setattr(
-        svc,
-        "proxmox_service",
-        SimpleNamespace(
-            find_resource=lambda vmid: {"node": "node-a", "type": "qemu", "vmid": vmid},
-            get_current_specs=lambda *_a, **_k: {"cpu": 2, "memory": 2048, "disk": 20},
-            get_config=lambda *_a, **_k: (
-                state.get("config") or {"scsi0": state["disk"]}
-            ),
-            main_disk=ops.main_disk,
+    fake_proxmox_service = SimpleNamespace(
+        find_resource=lambda vmid: {"node": "node-a", "type": "qemu", "vmid": vmid},
+        get_current_specs=lambda *_a, **_k: {"cpu": 2, "memory": 2048, "disk": 20},
+        get_config=lambda *_a, **_k: (
+            state.get("config") or {"scsi0": state["disk"]}
         ),
+        main_disk=ops.main_disk,
     )
+    monkeypatch.setattr(svc, "proxmox_service", fake_proxmox_service)
+    # 帳本算磁碟增量時也會讀主磁碟設定，兩邊要用同一份假實作
+    monkeypatch.setattr(pending_capacity, "proxmox_service", fake_proxmox_service)
     return state
 
 
@@ -342,13 +341,14 @@ def test_apply_rechecks_capacity_without_counting_itself(
     vmid = _vmid()
     _resource(db, user=user, vmid=vmid)
     cluster["guests"] = [{"vmid": vmid, "node": "node-a", "resource_type": "qemu"}]
-    # 已核准、還沒套用的 +2 核：自己在帳本裡，套用時不能把自己也算進去
+    # 已核准、還沒套用的 +3 核：自己在帳本裡，套用時不能把自己也算進去。
+    # 增量要超過節點剩餘量的一半（4 核）才分辨得出：算進自己就剩 1 核、會被擋下
     request = _spec(
         db,
         user=user,
         vmid=vmid,
         status=SpecChangeRequestStatus.approved,
-        requested_cpu=4,
+        requested_cpu=5,
     )
     monkeypatch.setattr(svc.background_tasks, "is_active", lambda _tid: False)
     monkeypatch.setattr(svc.background_tasks, "submit_sync", lambda *_a, **_k: "task")
@@ -426,6 +426,8 @@ def test_ledger_lists_only_approved_unapplied_growth(db: Session, cluster) -> No
             memory_bytes=2048 * 1024**2,
             disk_gb=10,
             resource_type="lxc",
+            # 既有機器的增量不增加 guest 數量：機器本身已在執行中數量裡
+            guest_count=0,
         )
     ]
     assert pending_capacity.approved_spec_change_machines(

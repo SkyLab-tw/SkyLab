@@ -1,9 +1,7 @@
 {
   "route_mode": "auto",
   "template_recommendation": {
-    "backend_node_gpu_map": {
-      "pve": 1
-    },
+    "backend_node_gpu_map": {},
     "vllm": {
       "enable_thinking": false,
       "timeout": 120,

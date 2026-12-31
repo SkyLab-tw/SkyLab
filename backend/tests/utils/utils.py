@@ -16,7 +16,9 @@ def random_password() -> str:
 
 
 def random_email() -> str:
-    return f"{random_lower_string()}@{random_lower_string()}.com"
+    # 保留網域：_cleanup_test_data 只認 @example.* 的帳號，隨機網域的
+    # 帳號在開啟資料庫清理後仍會留在測試庫裡。
+    return f"{random_lower_string()}@example.com"
 
 
 def get_superuser_token_headers(client: TestClient) -> dict[str, str]:

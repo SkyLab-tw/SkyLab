@@ -18,7 +18,7 @@ from app.api.routes import quick_practice as qp_route
 from app.api.routes import rubric as rubric_route
 from app.api.routes import teacher_judge_files as tj_files_route
 from app.api.routes import teacher_judge_scripts as tj_scripts_route
-from app.exceptions import NotFoundError
+from app.exceptions import NotFoundError, ProxmoxError
 from app.models import TeachingClass
 from app.models.teacher_judge_script_artifact import TeacherJudgeScriptArtifact
 
@@ -547,6 +547,22 @@ async def test_classroom_safe_cluster_listing_swallows_pve_failure(
     assert await classroom_route._safe_cluster_listing() == []
 
 
+async def test_classroom_broadcast_sources_listing_failure_is_502(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """叢集讀不到時直播來源要報 502，不能回空陣列讓老師以為沒有機器在執行。"""
+
+    def boom() -> list[dict[str, Any]]:
+        raise RuntimeError("PVE down")
+
+    monkeypatch.setattr(classroom_route.proxmox_service, "list_all_resources", boom)
+    with pytest.raises(ProxmoxError) as excinfo:
+        await classroom_route.list_teaching_class_broadcast_sources(
+            uuid.uuid4(), MagicMock(), _USER
+        )
+    assert excinfo.value.status_code == 502
+
+
 async def test_classroom_broadcast_session_and_listing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -574,25 +590,27 @@ async def test_classroom_broadcast_session_and_listing(
 # ─── rubric ──────────────────────────────────────────────────────────────────
 
 
-async def test_rubric_download_without_items_is_400(
+def test_rubric_download_without_items_is_400(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # 下載端點刻意是同步 def（產檔是純 CPU 工作，由 FastAPI 放到
+    # threadpool），直接呼叫不 await。
     monkeypatch.setattr(rubric_route, "normalize_items_for_export", lambda items: [])
     with pytest.raises(HTTPException) as exc_info:
-        await rubric_route.download_excel(
+        rubric_route.download_excel(
             current_user=_USER, payload=SimpleNamespace(items=[], summary=None)
         )
     assert exc_info.value.status_code == 400
 
 
-async def test_rubric_download_returns_xlsx(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rubric_download_returns_xlsx(monkeypatch: pytest.MonkeyPatch) -> None:
     export = MagicMock(return_value=b"xlsx-bytes")
     monkeypatch.setattr(
         rubric_route, "normalize_items_for_export", lambda items: ["item"]
     )
     monkeypatch.setattr(rubric_route, "export_to_excel", export)
 
-    response = await rubric_route.download_excel(
+    response = rubric_route.download_excel(
         current_user=_USER, payload=SimpleNamespace(items=["raw"], summary="總結")
     )
 

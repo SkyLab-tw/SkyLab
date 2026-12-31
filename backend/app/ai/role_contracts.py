@@ -10,8 +10,6 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
-
 
 class OutputMode(str, Enum):
     SERVER_RENDERED = "server_rendered"
@@ -87,14 +85,6 @@ class TurnContext:
             "allowed_actions": list(self.allowed_actions),
             "pending_question_key": self.pending_question_key,
         }
-
-
-class CandidateDecision(BaseModel):
-    """模型唯一可回傳的窄角色決策形狀。"""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    candidate_ids: list[str] = Field(default_factory=list, max_length=10)
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,50 +173,4 @@ def adherence_result_schema() -> dict[str, Any]:
                 "additionalProperties": False,
             },
         ]
-    }
-
-
-def parse_candidate_decision(value: Any) -> CandidateDecision:
-    """完整驗證模型結果；不做 fuzzy 修復或擷取局部 JSON。"""
-
-    try:
-        return CandidateDecision.model_validate(value)
-    except ValidationError as exc:
-        raise ValueError("invalid candidate decision") from exc
-
-
-def validate_candidate_ids(
-    decision: CandidateDecision,
-    allowed_ids: set[str] | frozenset[str],
-    max_items: int,
-) -> tuple[str, ...]:
-    """驗證 candidate ID 的集合、順序、唯一性及數量。"""
-
-    if max_items < 0:
-        raise ValueError("max_items must not be negative")
-    if len(decision.candidate_ids) > max_items:
-        raise ValueError("too many candidate ids")
-    if len(decision.candidate_ids) != len(set(decision.candidate_ids)):
-        raise ValueError("duplicate candidate ids")
-    if any(not item or item not in allowed_ids for item in decision.candidate_ids):
-        raise ValueError("unknown candidate id")
-    return tuple(decision.candidate_ids)
-
-
-def candidate_decision_schema(allowed_ids: list[str], max_items: int) -> dict[str, Any]:
-    """建立 request-scoped JSON Schema；空候選時呼叫端不得送模型。"""
-
-    if not allowed_ids:
-        raise ValueError("allowed_ids must not be empty")
-    return {
-        "type": "object",
-        "properties": {
-            "candidate_ids": {
-                "type": "array",
-                "items": {"type": "string", "enum": allowed_ids},
-                "maxItems": max_items,
-            }
-        },
-        "required": ["candidate_ids"],
-        "additionalProperties": False,
     }

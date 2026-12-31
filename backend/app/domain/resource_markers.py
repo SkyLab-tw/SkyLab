@@ -18,7 +18,19 @@ RESOURCE_DELETED_MARKERS = frozenset(
     }
 )
 
+# GPU 記憶體不足、暫時開不了機時寫進 ``resource_warning`` 的固定標記。
+# 資料庫只存標記，顯示時才依目前語言轉換（見 vm_request_service._to_public）；
+# 舊資料存的是中文原文，判斷「正在等 GPU」時要兩者都認。
+GPU_WAIT_MARKER = "gpu_waiting"
+GPU_WAIT_LEGACY_WARNING = (
+    "GPU 記憶體不足，機器暫時無法開機；系統會自動重試，等待 GPU 資源釋出"
+)
+GPU_WAIT_MARKERS = frozenset({GPU_WAIT_MARKER, GPU_WAIT_LEGACY_WARNING})
+
 __all__ = [
+    "GPU_WAIT_LEGACY_WARNING",
+    "GPU_WAIT_MARKER",
+    "GPU_WAIT_MARKERS",
     "RESOURCE_CONVERTED_TO_TEMPLATE_MARKER",
     "RESOURCE_DELETED_BY_USER_MARKER",
     "RESOURCE_DELETED_MARKERS",

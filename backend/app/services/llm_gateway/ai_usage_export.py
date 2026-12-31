@@ -52,10 +52,22 @@ EXPORT_CSV_HEADER = [
 
 # error_message 來自上游例外，不能假設它只包含一般錯誤文字。先移除常見的
 # Authorization/API key/password 形式，再套用 CSV 公式注入防護。
+# 引號開頭的值結尾引號可省略（例如上游錯誤被截斷），一直遮到同種引號、
+# 行尾或字串結尾；內容允許另一種引號與反斜線跳脫，引號本身也可能被
+# 反斜線跳脫（巢狀 JSON）。未加引號的值寧可多遮結尾的 } 或 ]，不可少遮。
+_DOUBLE_QUOTED_VALUE = r'\\?"(?:\\.|[^"\\\r\n])*(?:\\?"|(?=[\r\n])|$)'
+_SINGLE_QUOTED_VALUE = r"\\?'(?:\\.|[^'\\\r\n])*(?:\\?'|(?=[\r\n])|$)"
+_UNQUOTED_VALUE = r"[^\s,;]+"
+_AUTH_SCHEME_VALUE = (
+    rf"(?:bearer|basic|token|digest|negotiate|ntlm)\s+"
+    rf"(?:{_DOUBLE_QUOTED_VALUE}|{_SINGLE_QUOTED_VALUE}|{_UNQUOTED_VALUE})"
+)
 _SENSITIVE_ASSIGNMENT = re.compile(
-    r"(?i)\b(?:authorization|proxy-authorization|api[_-]?key|access[_-]?token|"
-    r"refresh[_-]?token|token|secret|password|passwd)\b\s*[:=]\s*"
-    r"(?:bearer\s+)?[^\s,;]+"
+    rf"(?i)(?:\\?[\"'])?\b(?:authorization|proxy-authorization|api[_-]?key|"
+    rf"access[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b"
+    rf"\\?[\"']?\s*[:=]\s*"
+    rf"(?:{_DOUBLE_QUOTED_VALUE}|{_SINGLE_QUOTED_VALUE}|{_AUTH_SCHEME_VALUE}|"
+    rf"{_UNQUOTED_VALUE})"
 )
 _BEARER_TOKEN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
 _KNOWN_KEY = re.compile(r"\b(?:ccai_[A-Za-z0-9._~-]+|sk-[A-Za-z0-9._~-]+)")

@@ -249,22 +249,27 @@ async def test_context_overflow_retries_same_prompt_with_output_room() -> None:
 
 
 @pytest.mark.parametrize(
-    "error",
+    ("error", "tokenize_count"),
     [
-        _context_error(96000),
-        _context_error(95900),
-        {"error": {"param": "tools", "message": "invalid tools"}},
-        {"error": {"param": "input_tokens", "message": "unknown format"}},
-        {"error": "invalid error envelope"},
+        (_context_error(96000), 96000),
+        # 剩餘空間 96000 - 95841 - 32 = 127，低於 128 的重試下限，不重試。
+        (_context_error(95900), 95841),
+        ({"error": {"param": "tools", "message": "invalid tools"}}, 96000),
+        ({"error": {"param": "input_tokens", "message": "unknown format"}}, 96000),
+        ({"error": "invalid error envelope"}, 96000),
     ],
 )
-async def test_other_errors_or_no_output_room_do_not_retry(error: dict) -> None:
+async def test_other_errors_or_no_output_room_do_not_retry(
+    error: dict, tokenize_count: int
+) -> None:
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         if request.url.path == "/tokenize":
-            return httpx.Response(200, json={"count": 96000, "max_model_len": 96000})
+            return httpx.Response(
+                200, json={"count": tokenize_count, "max_model_len": 96000}
+            )
         return httpx.Response(400, json=error)
 
     client = VLLMClient("http://vllm/v1", "secret")
@@ -276,6 +281,30 @@ async def test_other_errors_or_no_output_room_do_not_retry(error: dict) -> None:
         )
     assert len([r for r in requests if r.url.path == "/v1/chat/completions"]) == 1
     assert len(requests) <= 2
+
+
+async def test_context_overflow_retries_at_minimum_output_room() -> None:
+    # 剩餘空間 96000 - 95840 - 32 = 128，剛好達到重試下限，以 128 重送一次。
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/tokenize":
+            return httpx.Response(200, json={"count": 95840, "max_model_len": 96000})
+        if len(requests) == 1:
+            return httpx.Response(400, json=_context_error(95900))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    client = VLLMClient("http://vllm/v1", "secret")
+    client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    result = await client.create_chat_completion(
+        _text_payload(max_tokens=4096),
+        profile=VLLMRequestProfile.CONFIGURED_TEXT,
+    )
+
+    assert result["choices"][0]["message"]["content"] == "ok"
+    assert len(requests) == 3
+    assert json.loads(requests[2].content)["max_tokens"] == 128
 
 
 async def test_context_overflow_retry_is_bounded_to_once() -> None:
@@ -851,9 +880,14 @@ async def test_real_checker_keeps_its_output_budget_and_adds_the_reasoning_reser
 
 
 def _sse(*chunks: dict | str) -> bytes:
-    """把幾個 chunk 排成 OpenAI 相容的 SSE 內容；字串原樣當成一行。"""
+    """把幾個 chunk 排成 OpenAI 相容的 SSE 內容；字串原樣當成一行。
+
+    用 ensure_ascii=False：上游未跳脫的非 ASCII 字元（例如 U+2028）才測得到。
+    """
     lines = [
-        chunk if isinstance(chunk, str) else f"data: {json.dumps(chunk)}"
+        chunk
+        if isinstance(chunk, str)
+        else f"data: {json.dumps(chunk, ensure_ascii=False)}"
         for chunk in chunks
     ]
     return ("\n\n".join(lines) + "\n\n").encode()
@@ -1007,6 +1041,63 @@ async def test_stream_puts_tool_calls_back_together() -> None:
             "function": {"name": "point_at", "arguments": "{}"},
         },
     ]
+
+
+async def test_stream_keeps_unicode_line_separators_inside_json() -> None:
+    """U+2028／U+2029／U+0085 在 JSON 字串裡不是換行，整段 data 不能被切開。"""
+    text = "甲\u2028乙\u2029丙\u0085丁"
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=_sse(
+                _delta({"content": text}, finish="stop"), "data: [DONE]"
+            ),
+        )
+
+    result, pieces = await _collect(_stream_client(respond), _text_payload())
+
+    assert pieces == [text]
+    assert result["choices"][0]["message"]["content"] == text
+
+
+async def test_stream_splits_lines_only_on_cr_lf_and_lf() -> None:
+    def line(chunk: dict) -> str:
+        return f"data: {json.dumps(chunk, ensure_ascii=False)}"
+
+    body = (
+        line(_delta({"content": "甲"}))
+        + "\r\n\r\n"
+        + line(_delta({"content": "乙"}, finish="stop"))
+        + "\r"
+        + "data: [DONE]\r"
+    ).encode()
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    result, pieces = await _collect(_stream_client(respond), _text_payload())
+
+    assert pieces == ["甲", "乙"]
+    assert result["choices"][0]["message"]["content"] == "甲乙"
+
+
+async def test_stream_truncated_error_carries_the_usage() -> None:
+    usage = {"prompt_tokens": 6000, "completion_tokens": 4096}
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=_sse(
+                _delta({"content": "寫滿"}, finish="length"),
+                {"model": "served-model", "choices": [], "usage": usage},
+                "data: [DONE]",
+            ),
+        )
+
+    with pytest.raises(VLLMProfileError, match="truncated") as excinfo:
+        await _collect(_stream_client(respond), _text_payload())
+    assert excinfo.value.usage == usage
 
 
 @pytest.mark.parametrize(

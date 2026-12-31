@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import uuid
 from contextlib import contextmanager
@@ -41,6 +42,7 @@ class _FakeSession:
         self.added: list[Any] = []
         self.commits = 0
         self.rollbacks = 0
+        self.updates: list[dict[str, Any]] = []
 
     def add(self, obj: Any) -> None:
         self.added.append(obj)
@@ -50,6 +52,13 @@ class _FakeSession:
 
     def rollback(self) -> None:
         self.rollbacks += 1
+
+    def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            self.updates.append(dict(statement.compile().params))
+        except Exception:
+            self.updates.append({})
+        return SimpleNamespace(rowcount=1)
 
 
 @pytest.fixture(autouse=True)
@@ -170,8 +179,10 @@ def test_send_messages_resets_failure_count_after_success(
     )
 
     assert report.sent == 1
-    assert subscription.failure_count == 0
-    assert session.added == [subscription]
+    # failure_count 改以 id 為條件的 UPDATE 寫回，不再改 ORM 物件
+    assert len(session.updates) == 1
+    assert session.updates[0]["failure_count"] == 0
+    assert session.added == []
 
 
 # ---------------------------------------------------------------- send_to_user / test
@@ -205,13 +216,57 @@ def test_send_to_user_and_send_test(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------- tick helpers
 
 
-def test_job_messages_by_language(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(push_policy, "job_message", lambda job, lang: _message(lang))
-    messages = web_push_service._job_messages_by_language(object())
-    assert messages is not None and set(messages) == set(SUPPORTED_LANGUAGES)
+def test_process_user_fetches_jobs_per_subscription_language(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.jobs import jobs_service
 
-    monkeypatch.setattr(push_policy, "job_message", lambda job, lang: None)
-    assert web_push_service._job_messages_by_language(object()) is None
+    user = SimpleNamespace(id=uuid.uuid4())
+    requested_langs: list[Any] = []
+
+    def fake_list_recent(**kwargs: Any) -> Any:
+        requested_langs.append(kwargs.get("lang"))
+        return SimpleNamespace(
+            items=[
+                SimpleNamespace(
+                    id="j1",
+                    user_id=user.id,
+                    title=f"title-{kwargs.get('lang')}",
+                )
+            ]
+        )
+
+    monkeypatch.setattr(jobs_service, "list_recent_for_user", fake_list_recent)
+    monkeypatch.setattr(
+        push_policy,
+        "diff_job_snapshot",
+        lambda items, baseline: (items, push_policy.JobBaseline()),
+    )
+    monkeypatch.setattr(
+        push_policy,
+        "job_message",
+        lambda job, lang: _message(job.title),
+    )
+    captured: list[Any] = []
+
+    def fake_send_messages(*, session, subscriptions, message_for_language):
+        captured.append(message_for_language)
+        return web_push_service.SendReport(sent=1)
+
+    monkeypatch.setattr(web_push_service, "send_messages", fake_send_messages)
+    sent = web_push_service._process_user(
+        session=_FakeSession(),
+        user=user,
+        subscriptions=[_subscription(language="en"), _subscription(language="ja")],
+        state=web_push_service._UserState(),
+        include_reminders=False,
+    )
+
+    assert sent == 1
+    assert requested_langs == ["en", "ja"]
+    assert set(captured[0]) == {"en", "ja"}
+    assert captured[0]["en"].title == "title-en"
+    assert captured[0]["ja"].title == "title-ja"
 
 
 def test_process_user_pushes_job_transitions_and_reminders(
@@ -237,9 +292,9 @@ def test_process_user_pushes_job_transitions_and_reminders(
 
     monkeypatch.setattr(push_policy, "diff_job_snapshot", diff_jobs)
     monkeypatch.setattr(
-        web_push_service,
-        "_job_messages_by_language",
-        lambda job: None if job is silent else {DEFAULT_LANGUAGE: _message()},
+        push_policy,
+        "job_message",
+        lambda job, lang: None if job is silent else _message(lang),
     )
     reminder = SimpleNamespace(id="r1")
     monkeypatch.setattr(
@@ -272,7 +327,8 @@ def test_process_user_pushes_job_transitions_and_reminders(
 
     assert sent == 2
     assert seen_jobs == [[own, silent]]
-    assert sent_messages[1] == _message("rem")
+    # 提醒改逐語言產生：只有 zh-TW 訂閱時，送出的是語言對應表
+    assert sent_messages[1] == {DEFAULT_LANGUAGE: _message("rem")}
     assert state.reminders is not None
 
 
@@ -346,3 +402,275 @@ def test_run_push_notifier_returns_when_package_missing(
 ) -> None:
     monkeypatch.setattr(web_push_service, "is_available", lambda: False)
     asyncio.run(web_push_service.run_push_notifier(asyncio.Event()))
+
+
+# ---------------------------------------------------------------- L-1342：長度限制
+
+
+def test_bounded_payload_truncates_long_chinese_text_by_utf8_bytes() -> None:
+    message = PushMessage(
+        title="標題" * 200,
+        body="審核意見" * 600,
+        tag="t",
+        url="/jobs?job=1",
+        kind="job",
+        id="1",
+    )
+    payload = web_push_service._bounded_payload(message)
+    assert len(payload["title"].encode("utf-8")) <= web_push_service.MAX_PUSH_TITLE_BYTES
+    assert len(payload["body"].encode("utf-8")) <= web_push_service.MAX_PUSH_BODY_BYTES
+    assert (
+        len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        <= web_push_service.MAX_PUSH_PAYLOAD_BYTES
+    )
+    assert payload["body"] != message.body
+
+
+def test_send_one_sends_truncated_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def webpush(**kwargs: Any) -> None:
+        captured.append(kwargs)
+
+    _install_fake_pywebpush(monkeypatch, webpush)
+    message = PushMessage(
+        title="標題" * 10,
+        body="審核意見" * 600,
+        tag="t",
+        url="/jobs?job=1",
+        kind="job",
+        id="1",
+    )
+    assert (
+        web_push_service._send_one(
+            _subscription(), message, private_key_pem="PEM", subject="mailto:a@b.c"
+        )
+        == (True, None)
+    )
+    payload = json.loads(captured[0]["data"])
+    assert len(payload["body"].encode("utf-8")) <= web_push_service.MAX_PUSH_BODY_BYTES
+    assert len(captured[0]["data"].encode("utf-8")) <= 4096
+
+
+def test_send_messages_413_does_not_count_as_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deleted = _patch_repo(monkeypatch)
+    monkeypatch.setattr(web_push_service, "_send_one", lambda *a, **kw: (False, 413))
+    session = _FakeSession()
+    subscription = _subscription(failure_count=web_push_service.MAX_FAILURES - 1)
+    report = web_push_service.send_messages(
+        session=session,
+        subscriptions=[subscription],
+        message_for_language=_message(),
+    )
+    assert report.sent == 0 and report.removed == 0
+    assert deleted == []
+    assert session.updates == []
+
+
+# ---------------------------------------------------------------- L-582：逐筆隔離
+
+
+def test_send_messages_one_subscription_exception_does_not_block_others(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_repo(monkeypatch)
+    first = _subscription()
+    second = _subscription()
+    seen: list[Any] = []
+
+    def fake_send(subscription: Any, message: Any, **kwargs: Any) -> Any:
+        seen.append(subscription)
+        if subscription.id == first.id:
+            raise RuntimeError("simulated stale row")
+        return True, None
+
+    monkeypatch.setattr(web_push_service, "_send_one", fake_send)
+    report = web_push_service.send_messages(
+        session=_FakeSession(),
+        subscriptions=[first, second],
+        message_for_language=_message(),
+    )
+    assert report.sent == 1
+    # 送出收到的是純資料快照，不是會過期的 ORM 物件
+    assert all(
+        isinstance(item, web_push_service._SubscriptionSnapshot) for item in seen
+    )
+
+
+def test_send_messages_update_for_deleted_row_is_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_repo(monkeypatch)
+    monkeypatch.setattr(web_push_service, "_send_one", lambda *a, **kw: (False, 500))
+
+    class _ZeroRowSession(_FakeSession):
+        def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+            super().execute(statement, *args, **kwargs)
+            return SimpleNamespace(rowcount=0)
+
+    session = _ZeroRowSession()
+    report = web_push_service.send_messages(
+        session=session,
+        subscriptions=[_subscription()],
+        message_for_language=_message(),
+    )
+    assert report.sent == 0 and report.removed == 0
+    assert len(session.updates) == 1
+
+
+def test_send_messages_defers_failure_count_updates_until_after_sending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """送出期間不寫 failure_count：否則行列鎖會握到所有對外 HTTP 送完。"""
+    _patch_repo(monkeypatch)
+    first = _subscription(failure_count=0)
+    second = _subscription(failure_count=3)
+    session = _FakeSession()
+    updates_seen_during_send: list[int] = []
+
+    def fake_send(subscription: Any, message: Any, **kwargs: Any) -> Any:
+        updates_seen_during_send.append(len(session.updates))
+        if subscription.id == first.id:
+            return False, 500
+        return True, None
+
+    monkeypatch.setattr(web_push_service, "_send_one", fake_send)
+    report = web_push_service.send_messages(
+        session=session,
+        subscriptions=[first, second],
+        message_for_language=_message(),
+    )
+
+    assert report.sent == 1
+    assert updates_seen_during_send == [0, 0]
+    assert [update["failure_count"] for update in session.updates] == [1, 0]
+    assert session.commits == 1
+
+
+def test_send_messages_rollback_failure_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _patch_repo(monkeypatch)
+    first = _subscription()
+    second = _subscription()
+
+    def fake_send(subscription: Any, message: Any, **kwargs: Any) -> Any:
+        if subscription.id == first.id:
+            raise RuntimeError("simulated stale row")
+        return True, None
+
+    class _RollbackFailsSession(_FakeSession):
+        def rollback(self) -> None:
+            raise RuntimeError("rollback failed")
+
+    monkeypatch.setattr(web_push_service, "_send_one", fake_send)
+    with caplog.at_level("ERROR", logger=web_push_service.logger.name):
+        report = web_push_service.send_messages(
+            session=_RollbackFailsSession(),
+            subscriptions=[first, second],
+            message_for_language=_message(),
+        )
+
+    assert report.sent == 1
+    assert "Web Push rollback failed" in caplog.text
+
+
+def test_is_orm_deleted_only_tolerates_no_inspection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.exc import NoInspectionAvailable
+
+    def _no_inspection(_obj: Any) -> Any:
+        raise NoInspectionAvailable("not an ORM object")
+
+    monkeypatch.setattr(web_push_service, "sa_inspect", _no_inspection)
+    assert web_push_service._is_orm_deleted(object()) is False
+
+    def _other_error(_obj: Any) -> Any:
+        raise RuntimeError("inspect failed")
+
+    monkeypatch.setattr(web_push_service, "sa_inspect", _other_error)
+    with pytest.raises(RuntimeError, match="inspect failed"):
+        web_push_service._is_orm_deleted(object())
+
+
+# ---------------------------------------------------------------- M-232：提醒語言
+
+
+def test_process_user_reminder_messages_are_per_subscription_language(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    from app.core.i18n import get_current_language
+    from app.schemas.course import CourseReminderStudent
+    from app.services.course import reminder_service
+    from app.services.jobs import jobs_service
+
+    user = SimpleNamespace(id=uuid.uuid4())
+    monkeypatch.setattr(
+        jobs_service,
+        "list_recent_for_user",
+        lambda **_kwargs: SimpleNamespace(items=[]),
+    )
+    monkeypatch.setattr(
+        push_policy,
+        "diff_job_snapshot",
+        lambda items, baseline: ([], push_policy.JobBaseline()),
+    )
+
+    def fake_reminders(session: Any, *, user_id: Any) -> list[CourseReminderStudent]:
+        lang = get_current_language()
+        return [
+            CourseReminderStudent(
+                id="r1",
+                kind="resource_expiry",
+                tone="warning",
+                icon="schedule",
+                title=f"title-{lang}",
+                description=f"desc-{lang}",
+                time_label="today",
+                target="/my-resources",
+                occurred_at=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        ]
+
+    monkeypatch.setattr(reminder_service, "list_student_reminders", fake_reminders)
+    monkeypatch.setattr(
+        push_policy,
+        "diff_reminders",
+        lambda reminders, baseline: (reminders, push_policy.ReminderBaseline()),
+    )
+    monkeypatch.setattr(
+        push_policy,
+        "reminder_message",
+        lambda r: PushMessage(
+            title=r.title,
+            body=r.description,
+            tag=r.id,
+            url=r.target or "/",
+            kind="reminder",
+            id=r.id,
+        ),
+    )
+    captured: list[Any] = []
+
+    def fake_send_messages(*, session: Any, subscriptions: Any, message_for_language: Any) -> Any:
+        captured.append(message_for_language)
+        return web_push_service.SendReport(sent=1)
+
+    monkeypatch.setattr(web_push_service, "send_messages", fake_send_messages)
+    sent = web_push_service._process_user(
+        session=_FakeSession(),
+        user=user,
+        subscriptions=[_subscription(language="en"), _subscription(language="ja")],
+        state=web_push_service._UserState(),
+        include_reminders=True,
+    )
+    assert sent == 1
+    assert set(captured[0]) == {"en", "ja"}
+    assert captured[0]["en"].title == "title-en"
+    assert captured[0]["ja"].title == "title-ja"
+    assert get_current_language() == DEFAULT_LANGUAGE

@@ -111,10 +111,16 @@ def upsert_nodes(
     incoming_names: set[str] = set()
     result: list[ProxmoxNode] = []
 
+    # 先把所有傳入名稱的歸屬與衝突檢查完，全部沒有問題才開始修改物件。
+    # 若在迴圈中邊寫邊檢查，遇到衝突拋 ValueError 時，前面的節點已經
+    # session.add 進去；呼叫端捕到例外後寫稽核（預設 commit）或處理下一
+    # 條連線時，會把這次失敗同步的前半段變更寫進資料庫。
+    # resolved[name] 為 None 表示新建；重複出現的名稱沿用第一次的結果。
+    resolved: dict[str, ProxmoxNode | None] = {}
     for node_data in nodes:
         name = node_data["name"]
-        incoming_names.add(name)
-
+        if name in resolved:
+            continue
         node = existing_map.get(name)
         if node is None:
             conflict = get_node_by_name(session, name)
@@ -138,26 +144,39 @@ def upsert_nodes(
                         "多連線架構要求節點名稱全域唯一，請先調整 PVE 節點名稱"
                     )
                 node = conflict
+        resolved[name] = node
 
+    applied: dict[str, ProxmoxNode] = {}
+    for node_data in nodes:
+        name = node_data["name"]
+        incoming_names.add(name)
+
+        node = applied.get(name)
         if node is None:
-            node = ProxmoxNode(
-                connection_id=connection_id,
-                name=name,
-                host=node_data["host"],
-                port=node_data.get("port", 8006),
-                is_primary=node_data.get("is_primary", False),
-                is_online=True,
-                last_checked=datetime.now(timezone.utc),
-                priority=5,
-            )
-        else:
-            node.connection_id = connection_id
-            node.host = node_data["host"]
-            node.port = node_data.get("port", 8006)
-            node.is_primary = node_data.get("is_primary", False)
-            node.is_online = True
-            node.last_checked = datetime.now(timezone.utc)
-            # 保留既有 priority，不覆寫
+            node = resolved[name]
+            if node is None:
+                node = ProxmoxNode(
+                    connection_id=connection_id,
+                    name=name,
+                    host=node_data["host"],
+                    port=node_data.get("port", 8006),
+                    is_primary=node_data.get("is_primary", False),
+                    is_online=bool(node_data.get("online", True)),
+                    last_checked=datetime.now(timezone.utc),
+                    priority=5,
+                )
+            else:
+                node.connection_id = connection_id
+                # 保留既有 priority，不覆寫
+            applied[name] = node
+        # 重複出現的名稱套用最後一筆（與原本逐筆覆寫的行為相同）
+        node.host = node_data["host"]
+        node.port = node_data.get("port", 8006)
+        node.is_primary = node_data.get("is_primary", False)
+        # 沒有 online 欄位時才預設在線；帶了就寫實際值，離線節點不可被
+        # 同步標成在線
+        node.is_online = bool(node_data.get("online", True))
+        node.last_checked = datetime.now(timezone.utc)
         session.add(node)
         result.append(node)
 

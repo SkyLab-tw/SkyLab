@@ -1,6 +1,10 @@
 from datetime import UTC, datetime, timedelta
 
-from app.ai.template_recommendation.recommendation_service import normalize_ai_result
+from app.ai.template_recommendation.recommendation_service import (
+    normalize_ai_result,
+    prompt_form_context,
+    rule_based_ai_result,
+)
 from app.ai.template_recommendation.schemas import (
     RecommendationFormContext,
     RecommendationRequest,
@@ -34,6 +38,34 @@ def test_form_context_accepts_complete_prefill_and_schedule_options() -> None:
     assert context.hostname == "ai-lab"
     assert context.memory_mb == 8192
     assert context.schedule_options[0].recommended_nodes == ["pve-gpu-01"]
+
+
+def test_form_context_keeps_the_selected_lxc_application_template() -> None:
+    # 選了容器應用範本時 ostemplate 會被清空，lxc_template_id 才是
+    # 表單快照裡還留得住的已選範本（PVE VMID），比照 vm_template_id。
+    context = RecommendationFormContext(
+        resource_type="lxc",
+        lxc_os_image=None,
+        lxc_template_id=9100,
+    )
+
+    assert context.lxc_template_id == 9100
+    assert context.model_dump(mode="json")["lxc_template_id"] == 9100
+    # 沒選範本時預設為 None，不影響既有的基礎映像路徑
+    assert RecommendationFormContext().lxc_template_id is None
+
+
+def test_prompt_form_context_includes_the_selected_lxc_template() -> None:
+    request = RecommendationRequest(
+        goal="記憶體改大一點",
+        form_context=RecommendationFormContext(
+            resource_type="lxc",
+            lxc_os_image=None,
+            lxc_template_id=9100,
+        ),
+    )
+
+    assert prompt_form_context(request)["lxc_template_id"] == 9100
 
 
 def test_normalizer_selects_only_available_gpu_and_valid_schedule() -> None:
@@ -79,6 +111,18 @@ def test_normalizer_selects_only_available_gpu_and_valid_schedule() -> None:
     assert prefill["end_at"] == end.isoformat()
     assert prefill["storage"] == "local-lvm"
 
+
+_RESOURCES_FALLBACK = {
+    "lxc_os_images": [
+        {"value": "local:vztmpl/debian-12.tar.zst", "label": "debian-12"}
+    ],
+    "vm_operating_systems": [
+        {"template_id": 9001, "label": "Windows 11"},
+        {"template_id": 9002, "label": "Ubuntu 24.04 Desktop"},
+    ],
+    "application_templates": [],
+    "gpu_options": [],
+}
 
 N8N_CATALOG = [
     {
@@ -144,3 +188,392 @@ def test_a_vm_application_template_stays_selectable() -> None:
     prefill = _plan({"resource_type": "vm", "vm_template_id": 9200})
 
     assert prefill["vm_template_id"] == 9200
+
+
+def _plan_with_form(prefill: dict, form_context: RecommendationFormContext) -> dict:
+    return normalize_ai_result(
+        {"form_prefill": prefill},
+        RecommendationRequest(
+            goal="想要一台跑 n8n 的機器", form_context=form_context
+        ),
+        [],
+        resource_options={
+            "lxc_os_images": [{"value": "local:vztmpl/debian-12.tar.zst"}],
+            "vm_operating_systems": [{"template_id": 8000, "label": "Ubuntu 22.04"}],
+            "application_templates": N8N_CATALOG,
+            "gpu_options": [],
+        },
+    )["final_plan"]["form_prefill"]
+
+
+def test_normalizer_keeps_form_lxc_template_when_model_omits_it() -> None:
+    # 選了容器範本後 ostemplate 為空，模型沒再選一次時要沿用表單的範本，
+    # 不能退到第一個基礎映像
+    prefill = _plan_with_form(
+        {"resource_type": "lxc", "cores": 2, "memory_mb": 4096},
+        RecommendationFormContext(
+            resource_type="lxc", lxc_os_image=None, lxc_template_id=9100
+        ),
+    )
+
+    assert prefill["lxc_template_id"] == 9100
+    assert prefill["lxc_os_image"] == ""
+
+
+def test_normalizer_model_lxc_template_overrides_form_selection() -> None:
+    catalog = [
+        *N8N_CATALOG,
+        {
+            "template_id": 9300,
+            "name": "WordPress 部落格",
+            "description": "已安裝 WordPress",
+            "resource_type": "lxc",
+            "cores": 2,
+            "memory_mb": 4096,
+            "disk_gb": 16,
+        },
+    ]
+    prefill = normalize_ai_result(
+        {"form_prefill": {"resource_type": "lxc", "lxc_template_id": 9100}},
+        RecommendationRequest(
+            goal="想要一台跑 n8n 的機器",
+            form_context=RecommendationFormContext(
+                resource_type="lxc", lxc_os_image=None, lxc_template_id=9300
+            ),
+        ),
+        [],
+        resource_options={
+            "lxc_os_images": [{"value": "local:vztmpl/debian-12.tar.zst"}],
+            "vm_operating_systems": [{"template_id": 8000, "label": "Ubuntu 22.04"}],
+            "application_templates": catalog,
+            "gpu_options": [],
+        },
+    )["final_plan"]["form_prefill"]
+
+    assert prefill["lxc_template_id"] == 9100
+
+
+def test_normalizer_model_base_image_choice_overrides_form_lxc_template() -> None:
+    # 模型明確改選清單內的基礎映像（lxc_template_id=0）就是換來源，
+    # 不可被表單已選的應用範本蓋掉
+    prefill = normalize_ai_result(
+        {
+            "form_prefill": {
+                "resource_type": "lxc",
+                "lxc_template_id": 0,
+                "lxc_os_image": "local:vztmpl/ubuntu-24.04.tar.zst",
+            }
+        },
+        RecommendationRequest(
+            goal="改用空白的 Ubuntu 容器就好",
+            form_context=RecommendationFormContext(
+                resource_type="lxc", lxc_os_image=None, lxc_template_id=9100
+            ),
+        ),
+        [],
+        resource_options={
+            "lxc_os_images": [
+                {"value": "local:vztmpl/debian-12.tar.zst"},
+                {"value": "local:vztmpl/ubuntu-24.04.tar.zst"},
+            ],
+            "vm_operating_systems": [{"template_id": 8000, "label": "Ubuntu 22.04"}],
+            "application_templates": N8N_CATALOG,
+            "gpu_options": [],
+        },
+    )["final_plan"]["form_prefill"]
+
+    assert prefill["lxc_template_id"] == 0
+    assert prefill["lxc_os_image"] == "local:vztmpl/ubuntu-24.04.tar.zst"
+
+
+def test_normalizer_unknown_model_image_keeps_form_lxc_template() -> None:
+    # 模型給了清單外的映像等於沒指定有效的 LXC 來源，仍沿用表單範本
+    prefill = normalize_ai_result(
+        {
+            "form_prefill": {
+                "resource_type": "lxc",
+                "lxc_template_id": 0,
+                "lxc_os_image": "local:vztmpl/not-a-real-image.tar.zst",
+            }
+        },
+        RecommendationRequest(
+            goal="記憶體改大一點",
+            form_context=RecommendationFormContext(
+                resource_type="lxc", lxc_os_image=None, lxc_template_id=9100
+            ),
+        ),
+        [],
+        resource_options={
+            "lxc_os_images": [{"value": "local:vztmpl/debian-12.tar.zst"}],
+            "vm_operating_systems": [{"template_id": 8000, "label": "Ubuntu 22.04"}],
+            "application_templates": N8N_CATALOG,
+            "gpu_options": [],
+        },
+    )["final_plan"]["form_prefill"]
+
+    assert prefill["lxc_template_id"] == 9100
+    assert prefill["lxc_os_image"] == ""
+
+
+def test_normalizer_unknown_form_lxc_template_falls_back_to_base_image() -> None:
+    prefill = _plan_with_form(
+        {"resource_type": "lxc"},
+        RecommendationFormContext(
+            resource_type="lxc", lxc_os_image=None, lxc_template_id=4242
+        ),
+    )
+
+    assert prefill["lxc_template_id"] == 0
+    assert prefill["lxc_os_image"] == "local:vztmpl/debian-12.tar.zst"
+
+
+def test_rule_based_keeps_form_lxc_template_when_goal_names_no_template() -> None:
+    # 規則配置只靠名稱比對：對話沒提到範本名稱時，仍要保留表單已選的範本
+    request = RecommendationRequest(
+        goal="記憶體改大一點",
+        form_context=RecommendationFormContext(
+            resource_type="lxc", lxc_os_image=None, lxc_template_id=9100
+        ),
+    )
+    resources = {
+        "lxc_os_images": [{"value": "local:vztmpl/debian-12.tar.zst"}],
+        "vm_operating_systems": [{"template_id": 8000, "label": "Ubuntu 22.04"}],
+        "application_templates": N8N_CATALOG,
+        "gpu_options": [],
+    }
+    prefill = normalize_ai_result(
+        rule_based_ai_result(request, resource_options=resources),
+        request,
+        [],
+        resource_options=resources,
+        fallback=True,
+    )["final_plan"]["form_prefill"]
+
+    assert prefill["lxc_template_id"] == 9100
+    assert prefill["lxc_os_image"] == ""
+
+
+def test_model_without_resource_type_keeps_form_vm_selection() -> None:
+    # 模型沒給 resource_type 時，表單已選 VM 來源不該被預設值改成 LXC
+    request = RecommendationRequest(
+        goal="架網站",
+        form_context=RecommendationFormContext(
+            resource_type="vm",
+            vm_template_id=9002,
+        ),
+    )
+    result = normalize_ai_result(
+        {},
+        request,
+        [],
+        resource_options=_RESOURCES_FALLBACK,
+    )
+    prefill = result["final_plan"]["form_prefill"]
+    assert prefill["resource_type"] == "vm"
+    assert prefill["vm_template_id"] == 9002
+
+
+def test_model_without_resource_type_keeps_form_lxc_image() -> None:
+    request = RecommendationRequest(
+        goal="架網站",
+        form_context=RecommendationFormContext(
+            resource_type="lxc",
+            lxc_os_image="local:vztmpl/debian-12.tar.zst",
+        ),
+    )
+    result = normalize_ai_result(
+        {},
+        request,
+        [],
+        resource_options=_RESOURCES_FALLBACK,
+    )
+    prefill = result["final_plan"]["form_prefill"]
+    assert prefill["resource_type"] == "lxc"
+    assert prefill["lxc_os_image"] == "local:vztmpl/debian-12.tar.zst"
+
+
+def test_model_without_resource_type_desktop_need_upgrades_form_lxc_to_vm() -> None:
+    # 模型沒給類型、表單殘留 LXC 映像時，需求需要 VM 就改用 VM；
+    # 替容器配的規格不可直接沿用，要以 VM 規則規格為下限
+    request = RecommendationRequest(
+        goal="寫程式要圖形桌面",
+        needs_desktop=True,
+        form_context=RecommendationFormContext(
+            resource_type="lxc",
+            lxc_os_image="deb",
+            cores=2,
+            memory_mb=2048,
+            disk_gb=8,
+        ),
+    )
+    result = normalize_ai_result(
+        {},
+        request,
+        [],
+        resource_options={
+            "lxc_os_images": [{"value": "deb", "label": "debian"}],
+            "vm_operating_systems": [
+                {"template_id": 9002, "label": "Ubuntu Desktop"}
+            ],
+            "application_templates": [],
+            "gpu_options": [],
+        },
+        fallback=True,
+    )
+    prefill = result["final_plan"]["form_prefill"]
+    assert prefill["resource_type"] == "vm"
+    assert prefill["vm_template_id"] == 9002
+    assert prefill["lxc_os_image"] == ""
+    assert prefill["memory_mb"] >= 4096
+    assert prefill["disk_gb"] >= 32
+
+
+def test_chinese_hostname_falls_back_to_default() -> None:
+    result = normalize_ai_result(
+        {"form_prefill": {"hostname": "課程網站"}},
+        RecommendationRequest(goal="架網站"),
+        [],
+        resource_options=_RESOURCES_FALLBACK,
+    )
+    assert result["final_plan"]["form_prefill"]["hostname"] == "ai-generated-host"
+
+
+def test_hostname_keeps_only_ascii_and_strips_trailing_dash_after_truncation() -> None:
+    result = normalize_ai_result(
+        {"form_prefill": {"hostname": "My_Host!!" + "x" * 60 + "-y"}},
+        RecommendationRequest(goal="架網站"),
+        [],
+        resource_options=_RESOURCES_FALLBACK,
+    )
+    hostname = result["final_plan"]["form_prefill"]["hostname"]
+    assert hostname == "my-host-" + "x" * 55
+    assert len(hostname) <= 63
+    assert not hostname.endswith("-")
+
+
+def test_hostname_truncation_does_not_leave_trailing_dash() -> None:
+    result = normalize_ai_result(
+        {"form_prefill": {"hostname": "a" * 62 + "-" + "b" * 10}},
+        RecommendationRequest(goal="架網站"),
+        [],
+        resource_options=_RESOURCES_FALLBACK,
+    )
+    assert result["final_plan"]["form_prefill"]["hostname"] == "a" * 62
+
+
+def test_base_vm_image_disk_floor_raises_model_disk_and_reason() -> None:
+    # 基礎映像本身 64 GB：模型給 40 GB 時，預填、摘要與申請原因都要
+    # 跟著抬到 64，否則表單載入後欄位會變、文字卻還是 40
+    result = normalize_ai_result(
+        {
+            "form_prefill": {
+                "resource_type": "vm",
+                "vm_template_id": 9001,
+                "cores": 2,
+                "memory_mb": 4096,
+                "disk_gb": 40,
+            }
+        },
+        RecommendationRequest(goal="要一台 Windows 機器"),
+        [],
+        resource_options={
+            "lxc_os_images": [],
+            "vm_operating_systems": [
+                {
+                    "template_id": 9001,
+                    "label": "Windows 11",
+                    "disk_gb": 64,
+                    "is_windows": True,
+                }
+            ],
+            "application_templates": [],
+            "gpu_options": [],
+        },
+    )
+    prefill = result["final_plan"]["form_prefill"]
+    assert prefill["disk_gb"] == 64
+    assert "64" in prefill["reason"]
+    assert "64" in result["summary"]
+
+
+def test_gpu_recomputed_with_picked_schedule_window() -> None:
+    # 時段由 duration 挑成 14 天那個：載入時的清單兩張都空著，
+    # 重算後只有 gpu-b 在該時段還有額度，挑卡要用重算後的清單
+    start = datetime(2026, 7, 20, 10, tzinfo=UTC)
+    short = {"start_at": start, "end_at": start + timedelta(days=7)}
+    long = {"start_at": start, "end_at": start + timedelta(days=14)}
+    seen_windows: list[tuple[object, object, bool]] = []
+
+    def adjuster(start_at, end_at, open_ended):  # type: ignore[no-untyped-def]
+        seen_windows.append((start_at, end_at, open_ended))
+        return [
+            {"mapping_id": "gpu-a", "available_count": 0, "total_vram_mb": 24576},
+            {"mapping_id": "gpu-b", "available_count": 1, "total_vram_mb": 16384},
+        ]
+
+    result = normalize_ai_result(
+        {
+            "form_prefill": {
+                "resource_type": "vm",
+                "mode": "scheduled",
+                "cores": 4,
+                "memory_mb": 8192,
+                "disk_gb": 40,
+            }
+        },
+        RecommendationRequest(
+            goal="需要 GPU 執行模型推論",
+            requires_gpu=True,
+            duration_days=14,
+            form_context=RecommendationFormContext(
+                resource_type="vm",
+                mode="scheduled",
+                schedule_options=[short, long],
+            ),
+        ),
+        [],
+        resource_options={
+            "lxc_os_images": [],
+            "vm_operating_systems": [{"template_id": 9001, "label": "Ubuntu 24.04"}],
+            "application_templates": [],
+            "gpu_options": [
+                {"mapping_id": "gpu-a", "available_count": 1, "total_vram_mb": 24576},
+                {"mapping_id": "gpu-b", "available_count": 1, "total_vram_mb": 16384},
+            ],
+        },
+        gpu_window_adjuster=adjuster,
+    )
+    prefill = result["final_plan"]["form_prefill"]
+    assert prefill["gpu_mapping_id"] == "gpu-b"
+    assert prefill["end_at"] == long["end_at"].isoformat()
+    assert seen_windows == [(start, long["end_at"], False)]
+
+
+def test_gpu_recompute_failure_keeps_loaded_options() -> None:
+    # 重算回 None（查不到）時保留載入時的清單，不寫成沒有 GPU
+    start = datetime(2026, 7, 20, 10, tzinfo=UTC)
+    result = normalize_ai_result(
+        {"form_prefill": {"resource_type": "vm", "mode": "scheduled"}},
+        RecommendationRequest(
+            goal="需要 GPU 執行模型推論",
+            requires_gpu=True,
+            form_context=RecommendationFormContext(
+                resource_type="vm",
+                mode="scheduled",
+                schedule_options=[
+                    {"start_at": start, "end_at": start + timedelta(days=7)}
+                ],
+            ),
+        ),
+        [],
+        resource_options={
+            "lxc_os_images": [],
+            "vm_operating_systems": [{"template_id": 9001, "label": "Ubuntu 24.04"}],
+            "application_templates": [],
+            "gpu_options": [
+                {"mapping_id": "gpu-a", "available_count": 1, "total_vram_mb": 24576},
+            ],
+        },
+        gpu_window_adjuster=lambda *_args: None,
+    )
+    assert result["final_plan"]["form_prefill"]["gpu_mapping_id"] == "gpu-a"

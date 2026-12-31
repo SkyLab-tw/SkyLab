@@ -19,9 +19,12 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
+from app.core.i18n import t, translate
+from app.core.request_context import RequestContext, set_request_context
 from app.models import (
     Resource,
     TeachingClass,
+    TeachingClassMachineNode,
     TeachingClassStatus,
 )
 from app.models.batch_provision import (
@@ -257,6 +260,46 @@ async def test_worker_handler_runs_heartbeat_only_while_the_job_runs(
 
     assert result == {"job_id": job_id}
     assert events == ["heartbeat-start", "run", "heartbeat-stop"]
+
+
+async def test_batch_handler_uses_dedicated_executor_larger_than_max_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """心跳與建機工作不能共用預設 executor 的 8 條名額：任務滿載時心跳會餓死。
+
+    批次 handler 要先把 loop 的預設 executor 換成專用池（大於 max_jobs=8），
+    心跳迴圈與建機工作都跑在上面，預設池被其他任務佔滿也不影響心跳。
+    """
+    import threading
+
+    seen: dict[str, Any] = {}
+    heartbeat_ready = threading.Event()
+
+    async def fake_loop(job_id: uuid.UUID) -> None:
+        # 心跳迴圈用 asyncio.to_thread 寫心跳：探一條執行緒確認它走的是預設
+        # executor（handler 換過之後應該是專用池，而不是預設大小的池）
+        seen["heartbeat_thread"] = await asyncio.to_thread(
+            lambda: threading.current_thread().name
+        )
+        heartbeat_ready.set()
+        await asyncio.sleep(3600)
+
+    def fake_run(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
+        # 等心跳探針先跑過再回傳，否則建機立刻結束、心跳還沒機會被排程
+        heartbeat_ready.wait(timeout=5)
+        seen["run_thread"] = threading.current_thread().name
+        return {"job_id": payload["job_id"]}
+
+    monkeypatch.setattr(svc, "heartbeat_loop", fake_loop)
+    monkeypatch.setattr(svc, "run_batch_job_task", fake_run)
+    job_id = str(uuid.uuid4())
+
+    result = await vm_tasks.run_batch_provision_job(uuid.uuid4(), {"job_id": job_id})
+
+    assert result == {"job_id": job_id}
+    assert seen["heartbeat_thread"].startswith("skylab-worker")
+    assert seen["run_thread"].startswith("skylab-worker")
+    assert vm_tasks._WORKER_EXECUTOR_WORKERS > 8
 
 
 # ---------------------------------------------------------------------------
@@ -504,3 +547,378 @@ def test_requeue_keeps_going_when_one_enqueue_fails(
 
     assert svc.requeue_stalled_approved_jobs() == 1
     assert sorted(seen) == sorted([str(first.id), str(second.id)])
+
+
+# ---------------------------------------------------------------------------
+# L-665：入列說明不能宣稱執行中的工作在 worker 重啟後會續跑
+# ---------------------------------------------------------------------------
+
+
+def test_enqueue_docstring_does_not_claim_running_jobs_resume() -> None:
+    doc = svc._enqueue_job_run.__doc__ or ""
+    assert "不會續跑" in doc
+    assert "worker 重啟後會續跑" not in doc
+
+
+# ---------------------------------------------------------------------------
+# M-545：全部／部分失敗時 TaskRecord 不能顯示成功完成
+# ---------------------------------------------------------------------------
+
+
+def test_run_batch_job_task_raises_when_all_machines_fail(
+    db: Session, provision_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _class(db)
+    job = _job(db, item, users=[uuid.uuid4(), uuid.uuid4()])
+    monkeypatch.setattr(
+        svc, "_provision_one", _fake_provision(provision_env, fail=True)
+    )
+
+    set_request_context(RequestContext(language="zh-TW"))
+    try:
+        with pytest.raises(RuntimeError) as excinfo:
+            svc.run_batch_job_task(uuid.uuid4(), {"job_id": str(job.id)})
+        assert str(excinfo.value) == t(
+            "batch_provision.all_failed", failed=2, total=2
+        )
+        set_request_context(RequestContext(language="en"))
+        assert t("batch_provision.all_failed", failed=2, total=2) != str(
+            excinfo.value
+        )
+    finally:
+        set_request_context(RequestContext())
+
+    db.expire_all()
+    refreshed = db.get(BatchProvisionJob, job.id)
+    assert refreshed.status == BatchProvisionJobStatus.failed
+    assert (refreshed.done, refreshed.failed_count) == (0, 2)
+    assert all(
+        task.status == BatchProvisionTaskStatus.failed for task in _tasks(db, job.id)
+    )
+
+
+def test_run_batch_job_task_returns_warning_when_some_machines_fail(
+    db: Session, provision_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _class(db)
+    job = _job(db, item, users=[uuid.uuid4(), uuid.uuid4()])
+
+    def provision_one(**kwargs: Any) -> int:
+        if kwargs["hostname"].endswith("-1"):
+            raise RuntimeError("PVE clone failed")
+        with Session(svc.engine) as session:
+            session.add(
+                Resource(
+                    vmid=300,
+                    user_id=kwargs["user_id"],
+                    environment_type="batch",
+                    created_at=datetime.now(UTC),
+                )
+            )
+            session.commit()
+        return 300
+
+    monkeypatch.setattr(svc, "_provision_one", provision_one)
+
+    set_request_context(RequestContext(language="zh-TW"))
+    try:
+        result = svc.run_batch_job_task(uuid.uuid4(), {"job_id": str(job.id)})
+
+        assert result["status"] == "completed"
+        assert (result["done"], result["failed"], result["total"]) == (1, 1, 2)
+        assert result["warning"] == t(
+            "batch_provision.partial_failed_warning", failed=1, total=2
+        )
+        set_request_context(RequestContext(language="en"))
+        assert t("batch_provision.partial_failed_warning", failed=1, total=2) != result[
+            "warning"
+        ]
+    finally:
+        set_request_context(RequestContext())
+    db.expire_all()
+    refreshed = db.get(BatchProvisionJob, job.id)
+    assert refreshed.status == BatchProvisionJobStatus.completed
+
+
+def test_run_batch_job_task_success_result_has_no_warning(
+    db: Session, provision_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _class(db)
+    job = _job(db, item, users=[uuid.uuid4(), uuid.uuid4()])
+    monkeypatch.setattr(svc, "_provision_one", _fake_provision(provision_env))
+
+    result = svc.run_batch_job_task(uuid.uuid4(), {"job_id": str(job.id)})
+
+    assert result == {
+        "job_id": str(job.id),
+        "status": "completed",
+        "done": 2,
+        "failed": 0,
+        "total": 2,
+    }
+
+
+@pytest.mark.parametrize("lang", ["zh-TW", "en", "ja"])
+def test_batch_provision_failure_messages_are_localized(lang: str) -> None:
+    for key in (
+        "batch_provision.partial_failed_warning",
+        "batch_provision.all_failed",
+    ):
+        message = translate(key, lang, failed=1, total=2)
+        assert message != key
+        assert "{failed}" not in message
+        assert "{total}" not in message
+    assert translate(
+        "batch_provision.partial_failed_warning", "zh-TW", failed=1, total=2
+    ) != translate(
+        "batch_provision.partial_failed_warning", "en", failed=1, total=2
+    )
+    assert translate(
+        "batch_provision.all_failed", "zh-TW", failed=2, total=2
+    ) != translate("batch_provision.all_failed", "en", failed=2, total=2)
+
+
+# ---------------------------------------------------------------------------
+# L-1396：單台的例外與記錄失敗的資料庫短暫斷線不該中斷整個批次
+# ---------------------------------------------------------------------------
+
+
+def test_run_queue_continues_when_one_process_task_raises(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _class(db)
+    job = _job(db, item, users=[uuid.uuid4(), uuid.uuid4()])
+    first_id, second_id = (task.id for task in _tasks(db, job.id))
+    seen: list[uuid.UUID] = []
+
+    def flaky_process_task(*, job_id: uuid.UUID, task_id: uuid.UUID) -> None:
+        seen.append(task_id)
+        if task_id == first_id:
+            raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(svc, "_process_task", flaky_process_task)
+
+    summary = svc._run_queue(job.id)
+
+    assert seen == [first_id, second_id]
+    assert summary["status"] == "failed"
+    db.expire_all()
+    refreshed = db.get(BatchProvisionJob, job.id)
+    assert refreshed.status != BatchProvisionJobStatus.running
+    assert refreshed.done + refreshed.failed_count == refreshed.total
+    assert all(
+        task.status not in (
+            BatchProvisionTaskStatus.pending,
+            BatchProvisionTaskStatus.running,
+        )
+        for task in _tasks(db, job.id)
+    )
+
+
+def test_run_queue_sweeps_task_when_failure_record_never_lands(
+    db: Session, provision_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _class(db)
+    job = _job(db, item, users=[uuid.uuid4(), uuid.uuid4(), uuid.uuid4()])
+    state: dict[str, Any] = {"fail_next_sessions": 0}
+    real_session = Session
+
+    def flaky_session(engine_arg: Any) -> Session:
+        if state["fail_next_sessions"] > 0:
+            state["fail_next_sessions"] -= 1
+            raise RuntimeError("db down")
+        return real_session(engine_arg)
+
+    def provision_one(**kwargs: Any) -> int:
+        if kwargs["hostname"].endswith("-1"):
+            # 記錄失敗的每次重試都連不上，_record_task_failure 用完重試
+            # 就放棄；資料庫隨後恢復，其餘兩台照常建好
+            state["fail_next_sessions"] = svc.TASK_FAILURE_RECORD_ATTEMPTS
+            raise RuntimeError("PVE clone failed")
+        vmid = provision_env["next_vmid"]
+        provision_env["next_vmid"] += 1
+        with Session(svc.engine) as session:
+            session.add(
+                Resource(
+                    vmid=vmid,
+                    user_id=kwargs["user_id"],
+                    environment_type="batch",
+                    created_at=datetime.now(UTC),
+                )
+            )
+            session.commit()
+        return vmid
+
+    monkeypatch.setattr(svc, "Session", flaky_session)
+    monkeypatch.setattr(svc.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(svc, "_provision_one", provision_one)
+
+    summary = svc._run_queue(job.id)
+
+    assert summary["status"] == "completed"
+    assert (summary["done"], summary["failed"], summary["total"]) == (2, 1, 3)
+    tasks = _tasks(db, job.id)
+    assert tasks[0].status == BatchProvisionTaskStatus.failed
+    assert all(
+        task.status == BatchProvisionTaskStatus.completed for task in tasks[1:]
+    )
+    db.expire_all()
+    refreshed = db.get(BatchProvisionJob, job.id)
+    assert refreshed.failed_count == 1
+    assert refreshed.status != BatchProvisionJobStatus.running
+
+
+def test_process_task_marks_failed_when_first_session_read_fails_then_recovers(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _class(db)
+    job = _job(db, item, users=[uuid.uuid4()])
+    task = _tasks(db, job.id)[0]
+    real_session = Session
+    calls = {"count": 0}
+
+    def flaky_session(engine_arg: Any) -> Session:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("db down")
+        return real_session(engine_arg)
+
+    monkeypatch.setattr(svc, "Session", flaky_session)
+
+    svc._process_task(job_id=job.id, task_id=task.id)
+
+    assert _tasks(db, job.id)[0].status == BatchProvisionTaskStatus.failed
+    db.expire_all()
+    assert db.get(BatchProvisionJob, job.id).failed_count == 1
+
+
+def test_record_task_failure_retries_until_database_recovers(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _class(db)
+    job = _job(db, item, users=[uuid.uuid4()])
+    task = _tasks(db, job.id)[0]
+    real_session = Session
+    calls = {"count": 0}
+
+    def flaky_session(engine_arg: Any) -> Session:
+        calls["count"] += 1
+        if calls["count"] <= 2:
+            raise RuntimeError("db down")
+        return real_session(engine_arg)
+
+    monkeypatch.setattr(svc, "Session", flaky_session)
+    monkeypatch.setattr(svc.time, "sleep", lambda _seconds: None)
+
+    assert svc._record_task_failure(job_id=job.id, task_id=task.id) is True
+
+    assert _tasks(db, job.id)[0].status == BatchProvisionTaskStatus.failed
+
+
+def test_record_task_failure_returns_false_without_raising_when_db_stays_down(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _class(db)
+    job = _job(db, item, users=[uuid.uuid4()])
+    task = _tasks(db, job.id)[0]
+
+    def down_session(_engine_arg: Any) -> Session:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(svc, "Session", down_session)
+    monkeypatch.setattr(svc.time, "sleep", lambda _seconds: None)
+
+    assert svc._record_task_failure(job_id=job.id, task_id=task.id) is False
+    assert _tasks(db, job.id)[0].status == BatchProvisionTaskStatus.pending
+
+
+# ---------------------------------------------------------------------------
+# L-1397：別的機器節點的重試不能取代這台晚到的機器
+# ---------------------------------------------------------------------------
+
+
+def _machine_node(
+    db: Session, item: TeachingClass, node_key: str
+) -> TeachingClassMachineNode:
+    node = TeachingClassMachineNode(
+        class_id=item.id,
+        node_key=node_key,
+        source_type="template",
+        name=node_key,
+        role=node_key,
+        resource_type="lxc",
+        cpu=1,
+        memory_mb=512,
+        disk_gb=8,
+    )
+    db.add(node)
+    db.commit()
+    db.refresh(node)
+    return node
+
+
+def _node_job(
+    db: Session,
+    item: TeachingClass,
+    node_key: str,
+    *,
+    status: BatchProvisionJobStatus,
+) -> BatchProvisionJob:
+    job = bp_repo.create_job(
+        session=db,
+        teaching_class_id=item.id,
+        initiated_by=OWNER,
+        resource_type="lxc",
+        hostname_prefix=f"cls-{node_key}",
+        template_params={
+            "cores": 1,
+            "memory": 512,
+            "ip_reservation_prefix": f"{item.id}:{node_key}",
+        },
+        member_user_ids=[STUDENT],
+        initial_status=status,
+    )
+    db.commit()
+    db.refresh(job)
+    return job
+
+
+STUDENT = uuid.uuid4()
+
+
+def test_superseded_by_retry_ignores_other_node_retry(
+    db: Session,
+) -> None:
+    item = _class(db)
+    node_a = _machine_node(db, item, "attacker")
+    node_b = _machine_node(db, item, "target")
+    old_job = _node_job(db, item, "attacker", status=BatchProvisionJobStatus.approved)
+    old_task = _tasks(db, old_job.id)[0]
+    old_task.status = BatchProvisionTaskStatus.failed
+    old_task.finished_at = datetime.now(UTC) - timedelta(minutes=10)
+    db.add(old_task)
+    db.commit()
+
+    retry_a = _node_job(
+        db, item, "attacker", status=BatchProvisionJobStatus.pending_review
+    )
+    retry_a_task = _tasks(db, retry_a.id)[0]
+    retry_a_task.status = BatchProvisionTaskStatus.failed
+    db.add(retry_a_task)
+    retry_b = _node_job(
+        db, item, "target", status=BatchProvisionJobStatus.pending_review
+    )
+    node_a.batch_job_id = retry_a.id
+    node_b.batch_job_id = retry_b.id
+    db.add(node_a)
+    db.add(node_b)
+    db.commit()
+
+    # 同節點的重試 A' 已失敗、別節點 B' 還在排隊：晚到的 A 不能被丟掉
+    assert svc._superseded_by_retry(session=db, task_id=old_task.id) is False
+
+    # 同節點的重試 A' 改成未失敗，才算取代
+    retry_a_task.status = BatchProvisionTaskStatus.pending
+    db.add(retry_a_task)
+    db.commit()
+    assert svc._superseded_by_retry(session=db, task_id=old_task.id) is True

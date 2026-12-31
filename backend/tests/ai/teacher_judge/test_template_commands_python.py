@@ -272,6 +272,7 @@ async def test_python_version_lookup_proposal_preserves_model_contract(
         rubric_context=json.dumps({"items": []}),
         template_key="python",
         template_commands=[_python_version_command()],
+        rubric_available=True,
     )
 
     assert len(calls) == 2
@@ -287,6 +288,29 @@ async def test_python_version_requirement_forms_proposal_when_model_marks_it_man
 ) -> None:
     calls, fake_call_vllm = scripted_vllm(
         [
+            # The model first marks the item manual even though it already
+            # supplied a complete read-only step; the tool rejects it as a
+            # non-auto candidate, then the model resubmits as auto.
+            tool_call_message(
+                "create_checklist_item",
+                {
+                    "title": "檢查 Python 版本",
+                    "detectable": "manual",
+                    "judgement_mode": "teacher",
+                    "detection_method": "查詢 Python 版本。",
+                    "missing_information": [],
+                    "check_steps": [
+                        {
+                            "id": "check.1",
+                            "title": "唯讀取證",
+                            "collector": {
+                                "type": "command",
+                                "argv": ["python3", "--version"],
+                            },
+                        }
+                    ],
+                },
+            ),
             tool_call_message(
                 "create_checklist_item",
                 {
@@ -322,9 +346,15 @@ async def test_python_version_requirement_forms_proposal_when_model_marks_it_man
         rubric_context=json.dumps({"items": []}),
         template_key="linux",
         template_commands=[_python_version_command(), GENERAL_COMMAND],
+        rubric_available=True,
     )
 
-    assert len(calls) == 2
+    assert len(calls) == 3
+    rejection = json.loads(calls[1]["messages"][-1]["content"])
+    assert "目前無法形成可套用的提案" in rejection["error"]
+    assert rejection["reason_code"] == "proposal_rejected"
+    assert rejection["teacher_input_required"] is False
+    assert rejection["retryable"] is True
     assert (
         reply
         == "我已把「檢查 Python 版本」整理成提案。請先查看提案內容，確認後再套用。"
@@ -437,6 +467,7 @@ async def test_python_package_status_forms_proposal_instead_of_system_error(
         rubric_context=json.dumps({"items": []}),
         template_key="python",
         template_commands=[GENERAL_COMMAND],
+        rubric_available=True,
     )
 
     assert len(calls) == 2

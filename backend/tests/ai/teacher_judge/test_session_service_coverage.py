@@ -20,7 +20,8 @@ from app.ai.teacher_judge.schemas import (
     TeacherJudgeRubricItem,
 )
 from app.models.teacher_judge_attachment import TeacherJudgeSessionAttachment
-from app.models.teacher_judge_file import TeacherJudgeFileStatus
+from app.models.teacher_judge_file import TeacherJudgeFile, TeacherJudgeFileStatus
+from app.models.teacher_judge_run_batch import TeacherJudgeRunBatch
 from app.models.teacher_judge_session import (
     TeacherJudgeMessageRole,
     TeacherJudgeSession,
@@ -153,6 +154,32 @@ def test_script_blocker_lines_for_each_status() -> None:
     assert message["metadata"]["status"] == "analysis_error"
 
 
+def test_workflow_error_message_output_truncated_asks_for_batches() -> None:
+    message = session_service.workflow_error_message(
+        stage="reanalysis",
+        status_code=502,
+        source_file_id=uuid.uuid4(),
+        analysis_revision=3,
+        reason_code="teacher_judge_output_truncated",
+    )
+    assert message["metadata"]["reason_code"] == "teacher_judge_output_truncated"
+    assert "分批送出" in message["content"]
+    assert "這不是缺少你的資料" not in message["content"]
+
+
+def test_workflow_error_message_has_no_conversation_focus() -> None:
+    message = session_service.workflow_error_message(
+        stage="reanalysis",
+        status_code=504,
+        source_file_id=uuid.uuid4(),
+        analysis_revision=3,
+    )
+    assert message["metadata"]["status"] == "analysis_error"
+    assert message["metadata"]["stage"] == "reanalysis"
+    assert message["metadata"]["reason_code"] == "reanalysis_timeout"
+    assert "conversation_focus" not in message["metadata"]
+
+
 def test_workflow_metadata_artifact_and_issue_summary() -> None:
     artifact_id = uuid.uuid4()
     metadata = session_service._workflow_metadata(
@@ -255,9 +282,30 @@ def test_purge_session_data_rolls_back_on_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db = make_session()
-    item = _add_session(db)
+    class_id = uuid.uuid4()
+    source_file = make_teacher_judge_file(db, class_id)
+    item = _add_session(
+        db, teaching_class_id=class_id, selected_file_id=source_file.id
+    )
+    _add_messages(db, item.id, 1)
+    original_commit = db.commit
+    original_rollback = db.rollback
+    stage = SimpleNamespace(marker="staged-source-file")
+    staged_file_ids: list[uuid.UUID] = []
     restored: list[object] = []
+
+    def fake_stage(*, session: object, file: TeacherJudgeFile) -> object:
+        staged_file_ids.append(file.id)
+        return stage
+
+    rollback_calls: list[bool] = []
+
+    def tracking_rollback(*args: object, **kwargs: object) -> None:
+        rollback_calls.append(True)
+        original_rollback(*args, **kwargs)
+    monkeypatch.setattr(session_service, "stage_file_delete", fake_stage)
     monkeypatch.setattr(session_service, "restore_file_delete", restored.append)
+    monkeypatch.setattr(db, "rollback", tracking_rollback)
 
     def boom() -> None:
         raise RuntimeError("commit failed")
@@ -265,7 +313,18 @@ def test_purge_session_data_rolls_back_on_failure(
     monkeypatch.setattr(db, "commit", boom)
     with pytest.raises(RuntimeError, match="commit failed"):
         session_service.purge_session_data(db, item)
-    assert restored == [None]
+    assert staged_file_ids == [source_file.id]
+    assert restored == [stage]
+    assert rollback_calls == [True]
+
+    monkeypatch.setattr(db, "commit", original_commit)
+    assert db.get(TeacherJudgeSession, item.id) is not None
+    assert db.get(TeacherJudgeFile, source_file.id) is not None
+    assert db.exec(
+        select(TeacherJudgeSessionMessage).where(
+            TeacherJudgeSessionMessage.session_id == item.id
+        )
+    ).all()
 
 
 def test_finalize_cleared_attachments_ignores_os_errors(
@@ -279,6 +338,25 @@ def test_finalize_cleared_attachments_ignores_os_errors(
     session_service.finalize_cleared_attachments([SimpleNamespace(storage_key="k")])
 
 
+def test_finalize_cleared_attachments_logs_error_on_os_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class _BrokenPath:
+        def __str__(self) -> str:
+            return "data/teacher-judge/attachments/k.txt"
+
+        def unlink(self, missing_ok: bool = False) -> None:
+            raise OSError("permission denied")
+
+    monkeypatch.setattr(session_service, "storage_path", lambda row: _BrokenPath())
+    with caplog.at_level("ERROR", logger=session_service.logger.name):
+        session_service.finalize_cleared_attachments(
+            [SimpleNamespace(storage_key="k")]
+        )
+    assert "data/teacher-judge/attachments/k.txt" in caplog.text
+    assert "Failed to remove cleared Teacher Judge attachment file" in caplog.text
+
+
 def test_clear_session_messages_deletes_attachments(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -287,7 +365,9 @@ def test_clear_session_messages_deletes_attachments(
     )
     db = make_session()
     item = _add_session(db, summary="old")
-    _add_attachment(db, item.id)
+    attachment = _add_attachment(db, item.id)
+    attachment_file = tmp_path / attachment.storage_key
+    attachment_file.write_text("hello", encoding="utf-8")
     _add_messages(db, item.id, 2)
 
     cleared = session_service.clear_session_messages(db, item)
@@ -296,6 +376,27 @@ def test_clear_session_messages_deletes_attachments(
     assert db.exec(select(TeacherJudgeSessionAttachment)).all() == []
     assert db.exec(select(TeacherJudgeSessionMessage)).all() == []
     assert item.summary == ""
+    assert not attachment_file.exists()
+
+
+def test_clear_session_messages_without_commit_keeps_attachment_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        session_service, "storage_path", lambda row: tmp_path / row.storage_key
+    )
+    db = make_session()
+    item = _add_session(db, summary="old")
+    attachment = _add_attachment(db, item.id)
+    attachment_file = tmp_path / attachment.storage_key
+    attachment_file.write_text("hello", encoding="utf-8")
+    _add_messages(db, item.id, 2)
+
+    cleared = session_service.clear_session_messages(db, item, commit=False)
+
+    assert len(cleared) == 1
+    assert attachment_file.exists()
+    assert attachment_file.read_text(encoding="utf-8") == "hello"
 
 
 class _TitleDB:
@@ -316,6 +417,53 @@ def test_fork_title_picks_next_free_suffix_and_exhausts() -> None:
     )
     with pytest.raises(HTTPException) as exc:
         session_service._fork_title(exhausted, class_id, "T")  # type: ignore[arg-type]
+    assert exc.value.status_code == 409
+
+
+def test_fork_title_truncates_long_title_to_limit() -> None:
+    class_id = uuid.uuid4()
+    long_title = "標題" * 200  # 400 字，超過 255 上限
+    result = session_service._fork_title(_TitleDB(set()), class_id, long_title)  # type: ignore[arg-type]
+    assert len(result) == 255
+    assert result.endswith("（副本）")
+
+    # 已有截短後的「（副本）」版本時，編號版本也要截到上限
+    numbered = session_service._fork_title(  # type: ignore[arg-type]
+        _TitleDB({result}), class_id, long_title
+    )
+    assert len(numbered) == 255
+    assert numbered.endswith("（副本 2）")
+
+
+def test_purge_session_data_removes_run_batches() -> None:
+    db = make_session()
+    class_id = uuid.uuid4()
+    item = _add_session(db, teaching_class_id=class_id)
+    other = _add_session(db, teaching_class_id=class_id, title="Other")
+    own_batch = TeacherJudgeRunBatch(
+        teaching_class_id=class_id, session_id=item.id, status="completed"
+    )
+    other_batch = TeacherJudgeRunBatch(
+        teaching_class_id=class_id, session_id=other.id, status="completed"
+    )
+    db.add_all([own_batch, other_batch])
+    db.commit()
+
+    session_service.purge_session_data(db, item)
+
+    assert db.get(TeacherJudgeSession, item.id) is None
+    assert db.get(TeacherJudgeRunBatch, own_batch.id) is None
+    assert db.get(TeacherJudgeRunBatch, other_batch.id) is not None
+
+
+def test_fork_session_data_week_conflict_returns_409() -> None:
+    db = make_session()
+    week_id = uuid.uuid4()
+    item = _add_session(db, teaching_class_id=uuid.uuid4(), teaching_class_week_id=week_id)
+    with pytest.raises(HTTPException) as exc:
+        session_service.fork_session_data(
+            db, item, title=None, created_by=None, week_id=week_id
+        )
     assert exc.value.status_code == 409
 
 
@@ -346,6 +494,29 @@ def test_fork_session_discards_cloned_file_on_failure(
     with pytest.raises(RuntimeError):
         session_service.fork_session_data(db, item, title=" Copy ", created_by=None)
     assert discarded == [cloned]
+
+
+def test_fork_session_keeps_cloned_file_when_refresh_fails_after_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """commit 已成功時 refresh 失敗，不可刪掉已提交資料列所指的檔案。"""
+    db = make_session()
+    class_id = uuid.uuid4()
+    source_file = make_teacher_judge_file(db, class_id)
+    item = _add_session(db, teaching_class_id=class_id, selected_file_id=source_file.id)
+    cloned = SimpleNamespace(id=uuid.uuid4())
+    discarded: list[object] = []
+    monkeypatch.setattr(session_service, "clone_file_asset", lambda **kwargs: cloned)
+    monkeypatch.setattr(session_service, "discard_file_asset", discarded.append)
+
+    def boom_refresh(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("refresh failed")
+
+    monkeypatch.setattr(db, "refresh", boom_refresh)
+    with pytest.raises(RuntimeError):
+        session_service.fork_session_data(db, item, title=" Copy ", created_by=None)
+    assert discarded == []
+    assert len(db.exec(select(TeacherJudgeSession)).all()) == 2
 
 
 # --- history and summary ---------------------------------------------------
@@ -396,13 +567,18 @@ def test_prepare_summary_job_guards(monkeypatch: pytest.MonkeyPatch) -> None:
         return session_service._prepare_summary_job(db, **params)
 
     assert prepare(session_id=uuid.uuid4()) is None
-    assert prepare(analysis_revision=999) is None
+    # 摘要期間檢查表版本變動不應作廢摘要（L-1247）。
+    assert prepare(analysis_revision=999) is not None
     assert prepare(assistant_count=11) is None
     assert prepare(boundary_message_id=users[0].id) is None
+    # 基準：預設參數應該能組出摘要工作，後面的守衛案例才有對照。
+    assert prepare() is not None
 
-    monkeypatch.setattr(session_service, "bounded_history", lambda *a, **k: [])
-    assert prepare() is None
+    with monkeypatch.context() as patch:
+        patch.setattr(session_service, "_summary_history", lambda *a, **k: None)
+        assert prepare() is None
 
+    # _summary_history 已還原，這裡回 None 只能來自已摘要輪次的守衛。
     item.summary_through_assistant_count = 10
     db.add(item)
     db.commit()
@@ -431,6 +607,53 @@ def test_persist_summary_keeps_previous_summary_for_file_source() -> None:
     db.refresh(item)
     assert item.summary == "舊摘要 token=[REDACTED]"
     assert item.summary_through_assistant_count == 1
+
+
+def test_persist_summary_survives_analysis_revision_change() -> None:
+    """摘要期間檢查表存檔（revision +1）不應讓摘要被無聲丟棄。"""
+    db = make_session()
+    class_id = uuid.uuid4()
+    file = make_teacher_judge_file(db, class_id)
+    item = _add_session(db, teaching_class_id=class_id, selected_file_id=file.id)
+    boundary = _add_messages(db, item.id, 1)[0]
+    snapshot = session_service._SummaryJobSnapshot(
+        session_id=item.id,
+        teaching_class_id=class_id,
+        boundary_message_id=boundary.id,
+        assistant_count=1,
+        selected_file_id=file.id,
+        analysis_revision=file.analysis_revision,
+        messages=(TeacherJudgeRubricChatMessage(role="assistant", content="x"),),
+        previous_summary="",
+    )
+    file.analysis_revision += 1
+    db.add(file)
+    db.commit()
+    assert session_service._persist_summary_if_current(db, snapshot, "新摘要") is True
+    db.refresh(item)
+    assert item.summary == "新摘要"
+    assert item.summary_through_message_id == boundary.id
+
+
+def test_persist_summary_logs_when_update_misses(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db = make_session()
+    item = _add_session(db, summary_through_assistant_count=10)
+    boundary = _add_messages(db, item.id, 1)[0]
+    snapshot = session_service._SummaryJobSnapshot(
+        session_id=item.id,
+        teaching_class_id=item.teaching_class_id,
+        boundary_message_id=boundary.id,
+        assistant_count=1,
+        selected_file_id=None,
+        analysis_revision=None,
+        messages=(TeacherJudgeRubricChatMessage(role="assistant", content="x"),),
+        previous_summary="",
+    )
+    with caplog.at_level("WARNING", logger=session_service.logger.name):
+        assert session_service._persist_summary_if_current(db, snapshot, "摘要") is False
+    assert "summary not persisted" in caplog.text
 
 
 def _worker_engine(monkeypatch: pytest.MonkeyPatch):
@@ -543,3 +766,69 @@ def test_schedule_summary_skips_inactive_file_and_logs_submit_errors(
     with caplog.at_level("ERROR", logger=session_service.logger.name):
         assert session_service.schedule_summary(db, item) == ""
     assert "Unable to schedule Teacher Judge summary" in caplog.text
+
+
+def test_schedule_summary_retries_next_turn_after_missed_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第 10 則摘要失敗後，第 11 則回覆就應重排，而不是等第 20 則。"""
+    db = make_session()
+    item = _add_session(db)  # summary_through_assistant_count 預設 0
+    _add_messages(db, item.id, 11)
+    monkeypatch.setattr(session_service, "submit", _fake_submit("task"))
+    assert session_service.schedule_summary(db, item) == "task"
+
+
+async def test_run_summary_job_records_usage_on_success_and_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _worker_engine(monkeypatch)
+    user_id = uuid.uuid4()
+    snapshot = session_service._SummaryJobSnapshot(
+        session_id=uuid.uuid4(),
+        teaching_class_id=uuid.uuid4(),
+        boundary_message_id=uuid.uuid4(),
+        assistant_count=10,
+        selected_file_id=None,
+        analysis_revision=None,
+        messages=(TeacherJudgeRubricChatMessage(role="user", content="hi"),),
+        previous_summary="",
+        user_id=user_id,
+    )
+    monkeypatch.setattr(
+        session_service, "_prepare_summary_job", lambda db, **kwargs: snapshot
+    )
+    monkeypatch.setattr(
+        session_service, "_persist_summary_if_current", lambda *a, **k: True
+    )
+    recorded: list[dict[str, Any]] = []
+
+    def fake_record(**kwargs: Any) -> None:
+        recorded.append(kwargs)
+
+    monkeypatch.setattr(session_service, "record_ai_template_call", fake_record)
+
+    async def ok_summary(*args: object) -> tuple[str, dict[str, object]]:
+        return "summary", {"prompt_tokens": 11, "completion_tokens": 7}
+
+    monkeypatch.setattr(session_service, "summarize_conversation", ok_summary)
+    await session_service.run_summary_job(
+        snapshot.session_id, snapshot.boundary_message_id, 10, None, None
+    )
+    assert len(recorded) == 1
+    assert recorded[0]["call_type"] == "teacher_judge_summary"
+    assert recorded[0]["user_id"] == user_id
+    assert recorded[0]["status"] == "success"
+    assert recorded[0]["metrics"] == {"prompt_tokens": 11, "completion_tokens": 7}
+
+    async def fail_summary(*args: object) -> tuple[str, dict[str, object]]:
+        raise RuntimeError("model down")
+
+    monkeypatch.setattr(session_service, "summarize_conversation", fail_summary)
+    await session_service.run_summary_job(
+        snapshot.session_id, snapshot.boundary_message_id, 10, None, None
+    )
+    assert len(recorded) == 2
+    assert recorded[1]["call_type"] == "teacher_judge_summary"
+    assert recorded[1]["status"] == "error"
+    assert "model down" in recorded[1]["error_message"]

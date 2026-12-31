@@ -127,6 +127,99 @@ def test_queued_batch_children_survive_while_the_batch_progresses(db_session: Se
     assert _status(db_session, lone) == TeacherJudgeScriptRunStatus.failed
 
 
+def test_startup_reap_uses_shorter_threshold_than_schedule(db_session: Session) -> None:
+    # 啟動時只等上一個行程的殭屍：1 小時沒進度就回收，
+    # 10 分鐘內的 run 還可能是正常執行中的（單支腳本上限 900 秒）。
+    artifact = _artifact(db_session)
+    old = _run(
+        db_session, artifact, status=TeacherJudgeScriptRunStatus.running,
+        updated_at=NOW - timedelta(hours=1),
+    )
+    recent = _run(
+        db_session, artifact, status=TeacherJudgeScriptRunStatus.running,
+        updated_at=NOW - timedelta(minutes=10),
+    )
+
+    assert executor.reap_orphaned_script_runs_on_startup(now=NOW) == 1
+
+    assert _status(db_session, old) == TeacherJudgeScriptRunStatus.failed
+    assert _status(db_session, recent) == TeacherJudgeScriptRunStatus.running
+
+
+def test_delayed_startup_reap_only_reaps_pre_start_stale_runs(
+    db_session: Session,
+) -> None:
+    # 行程被強制終止後幾十秒就重啟：剛被打斷的 run 還不到門檻，
+    # 啟動當下不能收，過了 STARTUP_STALE_RUN_HOURS 補跑才收；
+    # 啟動後才建立的 pending run 即使已超過門檻也不收。
+    artifact = _artifact(db_session)
+    process_started_at = NOW
+    interrupted = _run(
+        db_session, artifact, status=TeacherJudgeScriptRunStatus.running,
+        updated_at=NOW - timedelta(seconds=10),
+    )
+    created_after_start = _run(
+        db_session, artifact, status=TeacherJudgeScriptRunStatus.pending,
+        updated_at=NOW + timedelta(minutes=1),
+    )
+
+    assert executor.reap_orphaned_script_runs_on_startup(
+        now=NOW, process_started_at=process_started_at
+    ) == 0
+    assert _status(db_session, interrupted) == TeacherJudgeScriptRunStatus.running
+    assert _status(db_session, created_after_start) == TeacherJudgeScriptRunStatus.pending
+
+    # 補跑時間已超過門檻：created_after_start 也有 59 分鐘沒更新，
+    # 但 updated_at 在行程啟動之後，只收啟動前被打斷的那一筆。
+    assert executor.reap_orphaned_script_runs_on_startup(
+        now=NOW + timedelta(hours=1), process_started_at=process_started_at
+    ) == 1
+    assert _status(db_session, interrupted) == TeacherJudgeScriptRunStatus.failed
+    assert _status(db_session, created_after_start) == TeacherJudgeScriptRunStatus.pending
+
+
+@pytest.mark.asyncio
+async def test_delayed_startup_reap_waits_for_threshold_then_reaps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import main as app_main
+
+    calls: list[datetime] = []
+
+    def record_reap(*, process_started_at: datetime | None = None) -> int:
+        calls.append(process_started_at)  # type: ignore[arg-type]
+        return 0
+
+    monkeypatch.setattr(app_main, "reap_orphaned_script_runs_on_startup", record_reap)
+    monkeypatch.setattr(app_main, "STARTUP_STALE_RUN_HOURS", 0.001)
+    started_at = NOW
+    await app_main._delayed_startup_reap(started_at)
+    assert calls == [started_at]
+
+
+@pytest.mark.asyncio
+async def test_delayed_startup_reap_cancelled_before_threshold_does_not_reap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from app import main as app_main
+
+    calls: list[datetime] = []
+    monkeypatch.setattr(
+        app_main,
+        "reap_orphaned_script_runs_on_startup",
+        lambda **kwargs: calls.append(kwargs["process_started_at"]) or 0,
+    )
+    monkeypatch.setattr(app_main, "STARTUP_STALE_RUN_HOURS", 3600.0)
+    task = asyncio.create_task(app_main._delayed_startup_reap(NOW))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == []
+
+
 def test_queued_batch_children_are_reaped_once_the_whole_batch_is_idle(
     db_session: Session,
 ) -> None:

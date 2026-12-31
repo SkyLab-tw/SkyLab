@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -47,6 +48,7 @@ class _FakeRedis:
 
     def __init__(self) -> None:
         self.store: dict[str, str] = {}
+        self.expiries: dict[str, int | None] = {}
 
     async def set(
         self, key: str, value: str, *, ex: int | None = None, nx: bool = False
@@ -54,6 +56,7 @@ class _FakeRedis:
         if nx and key in self.store:
             return None
         self.store[key] = value
+        self.expiries[key] = ex
         return True
 
     async def get(self, key: str) -> str | None:
@@ -75,6 +78,19 @@ async def test_mark_refresh_token_used_allows_first_use_and_grace_window() -> No
     assert await mark_refresh_token_used(redis, "jti-1", exp) is True
     # 寬限期內（多分頁競態）仍允許
     assert await mark_refresh_token_used(redis, "jti-1", exp) is True
+
+
+async def test_mark_refresh_token_used_sets_expiry_bounded_by_token_expiry() -> None:
+    redis = _FakeRedis()
+    exp = int(time.time()) + 3600
+    before = int(time.time())
+
+    assert await mark_refresh_token_used(redis, "jti-ttl", exp) is True
+
+    after = int(time.time())
+    expiry = redis.expiries["refresh_used:jti-ttl"]
+    assert expiry is not None
+    assert exp - after <= expiry <= exp - before
 
 
 async def test_mark_refresh_token_used_rejects_stale_reuse() -> None:
@@ -103,9 +119,22 @@ def _make_refresh_token(*, jti: str) -> str:
 class _FakeSession:
     def __init__(self, user: Any) -> None:
         self._user = user
+        self.executed: list[Any] = []
+        self.commits = 0
 
     def get(self, model: Any, key: Any) -> Any:
         return self._user
+
+    def execute(self, stmt: Any, *args: Any, **kwargs: Any) -> Any:
+        self.executed.append(stmt)
+        return SimpleNamespace(rowcount=1)
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    @property
+    def no_autoflush(self):
+        return contextmanager(_noop_context)()
 
 
 async def test_refresh_access_token_rejects_rotated_refresh_token(
@@ -118,14 +147,40 @@ async def test_refresh_access_token_rejects_rotated_refresh_token(
         return fake_redis
 
     monkeypatch.setattr(redis_module, "get_redis", fake_get_redis)
+    audit_calls: list[dict[str, Any]] = []
+
+    def _capture_audit_log(*, session: Any, user_id: Any, action: Any, details: str) -> None:
+        audit_calls.append(
+            {"session": session, "user_id": user_id, "action": action, "details": details}
+        )
+
+    monkeypatch.setattr(auth_service.audit_service, "log_action", _capture_audit_log)
     session = _FakeSession(
-        SimpleNamespace(id=_USER_ID, token_version=0, is_active=True)
+        SimpleNamespace(
+            id=_USER_ID,
+            email="user@example.com",
+            token_version=0,
+            is_active=True,
+        )
     )
 
     with pytest.raises(AuthenticationError):
         await auth_service.refresh_access_token(
             session=session, refresh_token=_make_refresh_token(jti="old-jti")
         )
+
+    # 偵測到重用不只拒絕這一次：要把使用者的 token_version +1（作廢整條鏈），
+    # 並在同一筆交易刪掉推播訂閱。
+    assert session.commits == 1
+    assert len(session.executed) == 2
+    assert "token_version" in str(session.executed[0]).lower()
+    assert "push_subscriptions" in str(session.executed[1]).lower()
+    # 作廢之後還要把重用記進稽核日誌，寫明 jti 與被作廢的使用者。
+    assert len(audit_calls) == 1
+    assert audit_calls[0]["user_id"] == _USER_ID
+    assert audit_calls[0]["action"] == "login_failed"
+    assert "old-jti" in audit_calls[0]["details"]
+    assert "user@example.com" in audit_calls[0]["details"]
 
 
 async def test_refresh_access_token_first_exchange_succeeds_and_records_use(
@@ -230,9 +285,12 @@ def _mapping(profiles: list[Any]) -> SimpleNamespace:
 def test_build_gpu_hostpci_rejects_option_smuggling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(gpu_service, "get_gpu_mapping", lambda mapping_id: _mapping([]))
+    def _fail_get_gpu_mapping(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("mdev 格式不合法時應在查詢 mapping 之前擋下")
 
-    with pytest.raises(ProxmoxError):
+    monkeypatch.setattr(gpu_service, "get_gpu_mapping", _fail_get_gpu_mapping)
+
+    with pytest.raises(ProxmoxError, match="vGPU"):
         provisioning_service._build_gpu_hostpci(
             "gpu0", "nvidia-1,romfile=/etc/passwd,rombar=0"
         )
@@ -379,12 +437,26 @@ def test_reset_password_rejects_ldap_account(
 # ---------------------------------------------------------------------------
 
 
+def _noop_context():
+    yield
+
+
 class _FlushSession:
+    def __init__(self) -> None:
+        self.executed: list[Any] = []
+
     def add(self, obj: Any) -> None:
         pass
 
     def flush(self) -> None:
         pass
+
+    def execute(self, statement: Any, *args: Any, **kwargs: Any) -> None:
+        self.executed.append(statement)
+
+    @property
+    def no_autoflush(self):
+        return contextmanager(_noop_context)()
 
 
 def _local_user() -> User:

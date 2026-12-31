@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import logging
 import threading
 import time
@@ -21,6 +22,13 @@ from app.services.llm_gateway.relay_service import AI_INGRESS_RELEASE_KEY
 # 排隊前（認證＋額度檢查）的同時請求數；進入佇列後不再佔用（整體上限見
 # relay_service.AI_PROXY_MAX_IN_PROGRESS）
 MAX_INGRESS = 64
+# 同一把金鑰在入口階段（認證＋收本文）同時最多佔用的名額。認證完成前中介層
+# 認不出帳號，只能用 Authorization 標頭的雜湊當憑證身分；沒有這個上限，一把
+# 金鑰開 64 條慢速上傳的連線就能佔滿全站名額，讓其他帳號的請求都收到 503。
+# 取全站上限的一半：單一憑證最多佔一半、仍留一半給其他帳號。正常帳號預設
+# 同時進行數只有 3，本文收完就歸還名額，管理員把同時進行數調高或設為無限
+# 的帳號在入口階段也有足夠餘裕，不會在認證與額度檢查期間就被這個上限擋下。
+MAX_INGRESS_PER_CREDENTIAL = 32
 MAX_DB_ACTIVE = 8
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -119,6 +127,41 @@ class AIIngressMiddleware:
         self.app = app
         self.active = 0
         self.prefix = f"{settings.API_V1_STR}/ai-proxy"
+        # 憑證雜湊 → 目前在入口階段的請求數；只存雜湊，不留金鑰原文。
+        self._per_credential: dict[str, int] = {}
+
+    @staticmethod
+    def _credential_key(scope: Scope) -> str | None:
+        # 取第一個 authorization 標頭（與 FastAPI 的 Header 行為一致），並用與
+        # 認證相同的正規化再雜湊：只切掉開頭一個 "Bearer " 後 strip，否則用
+        # strip 後的原值。以 latin-1 解碼後再 strip，才能把尾端的 \xa0 等
+        # Unicode 空白也去掉；否則同一把金鑰換個空白寫法就會被算成另一份名額。
+        for name, value in scope.get("headers") or []:
+            if name.lower() == b"authorization":
+                text = value.decode("latin-1")
+                if text.startswith("Bearer "):
+                    text = text.removeprefix("Bearer ").strip()
+                else:
+                    text = text.strip()
+                if not text:
+                    return None
+                return hashlib.sha256(text.encode("latin-1")).hexdigest()
+        return None
+
+    @staticmethod
+    async def _send_busy(scope: Scope, receive: Receive, send: Send, message: str) -> None:
+        metrics.AI_INGRESS_REJECTED.inc()
+        await JSONResponse(
+            {
+                "error": {
+                    "message": message,
+                    "type": "server_error",
+                    "code": "server_busy",
+                }
+            },
+            status_code=503,
+            headers={"Retry-After": "1"},
+        )(scope, receive, send)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path", "")
@@ -130,21 +173,25 @@ class AIIngressMiddleware:
             await self.app(scope, receive, send)
             return
         if self.active >= MAX_INGRESS:
-            metrics.AI_INGRESS_REJECTED.inc()
-            response = JSONResponse(
-                {
-                    "error": {
-                        "message": "Public AI ingress is busy",
-                        "type": "server_error",
-                        "code": "server_busy",
-                    }
-                },
-                status_code=503,
-                headers={"Retry-After": "1"},
+            await self._send_busy(scope, receive, send, "Public AI ingress is busy")
+            return
+        credential_key = self._credential_key(scope)
+        if (
+            credential_key is not None
+            and self._per_credential.get(credential_key, 0) >= MAX_INGRESS_PER_CREDENTIAL
+        ):
+            await self._send_busy(
+                scope,
+                receive,
+                send,
+                "Public AI ingress is busy for this credential",
             )
-            await response(scope, receive, send)
             return
         self.active += 1
+        if credential_key is not None:
+            self._per_credential[credential_key] = (
+                self._per_credential.get(credential_key, 0) + 1
+            )
         metrics.AI_INGRESS_ACTIVE.set(self.active)
         left = False
 
@@ -155,23 +202,29 @@ class AIIngressMiddleware:
                 return
             left = True
             self.active -= 1
+            if credential_key is not None:
+                remaining = self._per_credential.get(credential_key, 0) - 1
+                if remaining > 0:
+                    self._per_credential[credential_key] = remaining
+                else:
+                    self._per_credential.pop(credential_key, None)
             metrics.AI_INGRESS_ACTIVE.set(self.active)
 
         scope[AI_INGRESS_RELEASE_KEY] = leave
+
+        async def receive_tracked() -> dict[str, Any]:
+            message = await receive()
+            # 本文收完就歸還：慢速上傳是最久的階段，收完之後的驗證、扣點與
+            # 排隊有各自的上限，不需要繼續佔著全站入口名額。
+            if message.get("type") == "http.request" and not message.get(
+                "more_body", False
+            ):
+                leave()
+            return message
+
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive_tracked, send)
         except AIIngressBusy:
-            metrics.AI_INGRESS_REJECTED.inc()
-            await JSONResponse(
-                {
-                    "error": {
-                        "message": "Public AI authentication is busy",
-                        "type": "server_error",
-                        "code": "server_busy",
-                    }
-                },
-                status_code=503,
-                headers={"Retry-After": "1"},
-            )(scope, receive, send)
+            await self._send_busy(scope, receive, send, "Public AI authentication is busy")
         finally:
             leave()

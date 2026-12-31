@@ -31,6 +31,9 @@ class _LayoutSession:
     def add(self, obj: Any) -> None:
         self.added.append(obj)
 
+    def flush(self) -> None:
+        pass
+
     def commit(self) -> None:
         self.committed = True
 

@@ -234,6 +234,49 @@ def test_marker_is_restored_when_shutdown_aborts_deletion(
     assert ("pve.delete", 480) not in session.events
 
 
+def test_marker_is_kept_when_delete_task_times_out(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
+) -> None:
+    """等待刪除任務逾時時 PVE 仍可能把機器刪完，不可還原申請單。"""
+    class _TimeoutPve:
+        status = "stopped"
+
+        def get_status(self, node: str, vmid: int, resource_type: str) -> dict:
+            return {"status": "stopped"}
+
+        def delete_resource(self, node: str, vmid: int, resource_type: str, **kw: Any) -> None:
+            raise TimeoutError("PVE task did not finish within 1200s")
+
+    monkeypatch.setattr(resource_service, "proxmox_service", _TimeoutPve())
+
+    with pytest.raises(ProxmoxError):
+        _delete(env, _TimeoutPve())
+
+    request: VMRequest = env["request"]
+    assert request.provisioning_status == VMProvisioningStatus.failed
+    assert request.resource_warning == resource_service.RESOURCE_DELETED_BY_USER_MARKER
+
+
+def test_marker_is_kept_when_delete_result_is_unresolved(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
+) -> None:
+    """連線中斷等結果不明時同樣不可還原：任務可能仍在 PVE 端執行。"""
+    pve = RecordingProxmox(events=env["session"].events, status="stopped", fail_delete=True)
+    monkeypatch.setattr(resource_service, "proxmox_service", pve)
+    monkeypatch.setattr(
+        resource_service.operation_lease_service,
+        "has_unresolved_tasks",
+        lambda: True,
+    )
+
+    with pytest.raises(ProxmoxError):
+        _delete(env, pve)
+
+    request: VMRequest = env["request"]
+    assert request.provisioning_status == VMProvisioningStatus.failed
+    assert request.resource_warning == resource_service.RESOURCE_DELETED_BY_USER_MARKER
+
+
 def test_delete_without_linked_request_still_succeeds(
     monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
 ) -> None:

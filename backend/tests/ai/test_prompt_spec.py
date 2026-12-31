@@ -58,14 +58,6 @@ def _refine(commands: Any = None) -> str:
     )
 
 
-def _recommendation_chat(is_first_turn: bool) -> str:
-    system = template_prompt.build_chat_system_prompt(
-        is_first_turn=is_first_turn,
-        runtime_context=template_prompt.build_chat_runtime_context(),
-    )
-    return f"{system}\n\n{template_prompt.build_intake_focus_block('')}"
-
-
 _PROMPTS: dict[str, str] = {
     "teacher_judge.chat": _chat(True),
     "teacher_judge.chat_commands": _chat(True, [GENERAL_COMMAND]),
@@ -75,8 +67,6 @@ _PROMPTS: dict[str, str] = {
     "teacher_judge.attachment": ATTACHMENT_EXTRACTION_SYSTEM_TEMPLATE,
     "teacher_judge.summary": SUMMARY_SYSTEM_PROMPT,
     "pve_log": f"{pve_chat._SYSTEM_PROMPT}\n{pve_chat._SCOPE_PROMPT}",
-    "template_recommendation.chat_first": _recommendation_chat(True),
-    "template_recommendation.chat": _recommendation_chat(False),
     "template_recommendation.plan": template_prompt.build_fast_ai_plan_prompt(
         user_context={}, resource_options={}, plan_schema={}, conversation_history=[]
     ),

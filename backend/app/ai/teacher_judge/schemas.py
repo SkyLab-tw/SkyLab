@@ -6,9 +6,10 @@ trace back to this feature.
 
 from __future__ import annotations
 
+import math
 import uuid
 from typing import Annotated, Any, Literal, cast
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse, urlunparse
 
 from pydantic import (
     BaseModel,
@@ -114,6 +115,18 @@ class TeacherJudgeFileStatCollector(TeacherJudgeLocatedCollector):
     path: str = Field(..., min_length=1, max_length=1024)
 
 
+def _percent_encode_non_ascii(value: str) -> str:
+    """只做百分比編碼非 ASCII 字元，ASCII 原樣保留。
+
+    ``urlopen`` 送不出去非 ASCII 的路徑／查詢字串，所以儲存時先編碼。
+    ASCII（含空白與控制字元）原樣保留，讓寫入契約檢查仍看得到
+    這些字元；若在此編掉，讀取已存資料後就無法再分辨出壞網址。
+    """
+    return "".join(
+        quote(char, safe="") if ord(char) > 127 else char for char in value
+    )
+
+
 class TeacherJudgeLocalhostHttpCollector(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -126,6 +139,10 @@ class TeacherJudgeLocalhostHttpCollector(BaseModel):
     @field_validator("url")
     @classmethod
     def validate_localhost_url(cls, value: str) -> str:
+        # 只檢查主機與百分比編碼：空白／控制字元與連接埠是否可用
+        # 是寫入契約 TeacherJudgeTypedCheckStep 的責任，讀取已存資料
+        # 時這些問題不能讓整份檢查表讀不回來。urlparse 本身失敗
+        # （例如未閉合的 IPv6 括號）仍由這裡拒絕。
         parsed = urlparse(value)
         if (
             parsed.scheme not in {"http", "https"}
@@ -138,7 +155,16 @@ class TeacherJudgeLocalhostHttpCollector(BaseModel):
             or parsed.password is not None
         ):
             raise ValueError("localhost_http.url 必須指向 localhost、127.0.0.1 或 ::1")
-        return value
+        # urllib.request.urlopen 送不出去非 ASCII 的路徑／查詢字串，
+        # 儲存時先做百分比編碼，讓執行時收到的是合法的網址。
+        return urlunparse(
+            parsed._replace(
+                path=_percent_encode_non_ascii(parsed.path),
+                params=_percent_encode_non_ascii(parsed.params),
+                query=_percent_encode_non_ascii(parsed.query),
+                fragment=_percent_encode_non_ascii(parsed.fragment),
+            )
+        )
 
 
 class TeacherJudgePeerPingCollector(BaseModel):
@@ -177,7 +203,9 @@ class TeacherJudgeTextContainsAssertion(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["text_contains"]
-    expected: str
+    # 空白檢查放在寫入契約 TeacherJudgeTypedCheckStep：讀取已存
+    # 資料時，空 expected 不能讓整份檢查表讀不回來。
+    expected: str = Field(...)
     normalize: Literal["strip", "none"] = "none"
 
 
@@ -185,7 +213,8 @@ class TeacherJudgeNumberCompareAssertion(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["number_compare"]
-    expected: float
+    # NaN／Infinity 不是合法的 JSON，寫進 PostgreSQL json 欄位會失敗。
+    expected: float = Field(..., allow_inf_nan=False)
     operator: Literal["eq", "ne", "gt", "gte", "lt", "lte"]
 
 
@@ -195,6 +224,22 @@ class TeacherJudgeJsonPathEqualsAssertion(BaseModel):
     type: Literal["json_path_equals"]
     path: str = Field(..., min_length=1, max_length=255)
     expected: Any
+
+    @field_validator("expected")
+    @classmethod
+    def reject_non_finite_expected(cls, value: Any) -> Any:
+        # 巢狀結構裡的 NaN／Infinity 同樣不是合法 JSON，寫入後無法再讀回。
+        pending: list[Any] = [value]
+        while pending:
+            current = pending.pop()
+            if isinstance(current, float) and not math.isfinite(current):
+                raise ValueError("json_path_equals.expected 不可包含 NaN 或 Infinity")
+            if isinstance(current, dict):
+                pending.extend(current.keys())
+                pending.extend(current.values())
+            elif isinstance(current, (list, tuple, set, frozenset)):
+                pending.extend(current)
+        return value
 
 
 class TeacherJudgeExistsAssertion(BaseModel):
@@ -233,12 +278,59 @@ class TeacherJudgeTypedCheckStep(BaseModel):
             raise ValueError("不再支援 collector.cwd；檔案與程式位置必須使用絕對路徑")
         return value
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_unusable_localhost_url(cls, value: Any) -> Any:
+        # urlparse 會先把網址裡的 tab／換行刪掉，after 驗證看到的
+        # 已是清洗過的網址；空白與控制字元要在欄位驗證前檢查原始輸入。
+        # 連接埠與其餘字元也一併在這裡擋，after 驗證再檢查清洗後
+        # 的 collector（例如由 model_dump 迴圈進來的步驟）。
+        if not isinstance(value, dict):
+            return value
+        collector = value.get("collector")
+        if not isinstance(collector, dict) or collector.get("type") != "localhost_http":
+            return value
+        url = collector.get("url")
+        if not isinstance(url, str):
+            return value
+        if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in url):
+            raise ValueError("localhost_http.url 不可包含空白或控制字元")
+        try:
+            _port = urlparse(url).port
+        except ValueError:
+            raise ValueError("localhost_http.url 的連接埠無效") from None
+        return value
+
     @field_validator("id", "title")
     @classmethod
     def reject_blank_identity(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("step id/title 不可空白")
         return value
+
+    @model_validator(mode="after")
+    def validate_write_contract(self) -> TeacherJudgeTypedCheckStep:
+        # 寫入契約才擋送不出去的 localhost_http 網址與沒有檢查內容的
+        # text_contains：讀取已存資料走 TeacherJudgeRubricCheckStep，
+        # 壞資料要能讀回來，再由製作腳本的阻擋檢查逐項回報。
+        if isinstance(self.collector, TeacherJudgeLocalhostHttpCollector):
+            if any(
+                ord(char) < 32 or ord(char) == 127 or char.isspace()
+                for char in self.collector.url
+            ):
+                raise ValueError("localhost_http.url 不可包含空白或控制字元")
+            parsed = urlparse(self.collector.url)
+            try:
+                # 連接埠不是數字或超出範圍時，讀取 .port 會拋 ValueError。
+                _port = parsed.port
+            except ValueError:
+                raise ValueError("localhost_http.url 的連接埠無效") from None
+        if isinstance(self.assertion, TeacherJudgeTextContainsAssertion) and not (
+            self.assertion.expected.strip()
+        ):
+            # 空字串（或純空白）永遠出現在任何輸出中，這種檢查沒有檢查內容。
+            raise ValueError("text_contains.expected 不可為空白")
+        return self
 
 
 class TeacherJudgeRubricCheckStep(BaseModel):
@@ -855,6 +947,9 @@ class TeacherJudgeStudentProgress(BaseModel):
     """一位學生在這週檢查的自評回報（不含執行結果）。"""
 
     user_id: str
+    # 名單列 id（TeachingClassStudent.id）：批次結果的 student_id 是這個值，
+    # 前端要靠它把成員清單讀不到時的有結果列與這份回報合併成同一位學生。
+    student_id: str | None = None
     full_name: str | None = None
     email: str
     completed_item_ids: list[str] = Field(default_factory=list)

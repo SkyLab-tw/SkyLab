@@ -75,13 +75,42 @@ def _is_template(raw: dict[str, Any]) -> bool:
     return value in (1, True, "1", "true", "True")
 
 
-def _guest_resources(resources: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """只保留 resource-mgmt 使用的非範本 VM/LXC。"""
+def _vmid_int(raw: dict[str, Any]) -> int | None:
+    try:
+        return int(raw.get("vmid")) if raw.get("vmid") is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _connection_id(raw: dict[str, Any]) -> int | None:
+    """快照標記的來源連線 id（``collect_monitoring_snapshot`` 寫入）；沒標記時為 None。"""
+    try:
+        return (
+            int(raw.get("connection_id"))
+            if raw.get("connection_id") is not None
+            else None
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _guest_resources(
+    resources: list[dict[str, Any]],
+    *,
+    excluded_vmids: set[int] | None = None,
+) -> list[dict[str, Any]]:
+    """只保留 resource-mgmt 使用的非範本 VM/LXC。
+
+    ``excluded_vmids`` 是 DB 身分排除清單（平台範本母機與資源回收桶機器）：
+    這些在 PVE 端 template=0，僅靠旗標判斷會把關機的母機與已刪機器算進台數。
+    """
+    excluded = excluded_vmids or set()
     return [
         resource
         for resource in resources
         if not _is_template(resource)
         and str(resource.get("type") or "").lower() in {"qemu", "lxc"}
+        and _vmid_int(resource) not in excluded
     ]
 
 
@@ -178,6 +207,7 @@ def _build_issues(
                     scope="node",
                     target=node.node or "未知節點",
                     node=node.node or None,
+                    connection_id=_connection_id(raw),
                 )
             )
             continue
@@ -191,6 +221,7 @@ def _build_issues(
                     scope="node",
                     target=node.node or "未知節點",
                     node=node.node or None,
+                    connection_id=_connection_id(raw),
                     signals=signals,
                 )
             )
@@ -214,6 +245,7 @@ def _build_issues(
                 target=target,
                 node=str(raw.get("node") or "") or None,
                 vmid=vmid,
+                connection_id=_connection_id(raw),
                 signals=signals,
             )
         )
@@ -284,14 +316,16 @@ def build_overview(
     connection_names: dict[str, str] | None = None,
     thresholds: MonitoringThresholds | None = None,
     data_status: Literal["fresh", "stale", "partial"] = "fresh",
+    excluded_vmids: set[int] | None = None,
 ) -> MonitoringOverview:
     """純函式：由 PVE 原始回應聚合全域監控視圖。
 
     ``connection_names`` 為「節點名稱 → 所屬 PVE 連線名稱」的對應（多連線架構）；
-    省略時節點不標示連線來源。
+    省略時節點不標示連線來源。``excluded_vmids`` 排除平台範本母機與資源回收桶
+    機器，這些在 PVE 端 template=0，要靠 DB 身分清單扣掉。
     """
     effective_thresholds = thresholds or MonitoringThresholds()
-    guests = _guest_resources(resources)
+    guests = _guest_resources(resources, excluded_vmids=excluded_vmids)
     vm_counts = _vm_counts_by_node(guests)
     node_metrics = [
         _node_metrics(n, vm_counts, connection_names or {}) for n in nodes
@@ -347,15 +381,22 @@ def build_overview(
 
 
 def _connection_names(session: Session) -> dict[str, str]:
-    """節點所屬連線名稱；查詢失敗時退回空對應（不影響監控主體）。"""
+    """節點所屬連線名稱；查詢失敗時退回空對應（不影響監控主體），但必須留痕。"""
     try:
         return proxmox_node_repo.get_node_connection_names(session)
     except Exception:
+        logger.error(
+            "Unable to read node connection names; using empty mapping",
+            exc_info=True,
+        )
+        # 查詢失敗可能讓 session 進入需要 rollback 的狀態，否則接著用同一個
+        # session 讀門檻與回收桶清單也會失敗。
+        session.rollback()
         return {}
 
 
 def _thresholds(session: Session) -> MonitoringThresholds:
-    """讀取治理門檻；設定資料不可用時維持 90% 的安全預設。"""
+    """讀取治理門檻；設定資料不可用時維持 90% 的安全預設，但必須留痕。"""
     try:
         config = governance_repo.get_governance_config(session=session)
         return MonitoringThresholds(
@@ -363,6 +404,11 @@ def _thresholds(session: Session) -> MonitoringThresholds:
             memory=float(config.alert_memory_threshold),
         )
     except Exception:
+        logger.error(
+            "Unable to read governance thresholds; using defaults",
+            exc_info=True,
+        )
+        session.rollback()
         return MonitoringThresholds()
 
 
@@ -371,12 +417,21 @@ def get_overview(*, session: Session) -> MonitoringOverview:
     data_status: Literal["fresh", "stale", "partial"] = (
         "partial" if snapshot.failed_connections else "fresh"
     )
+    connection_names = _connection_names(session)
+    thresholds = _thresholds(session)
+    # 平台範本母機（PVE 端 template=0）與資源回收桶機器仍在 PVE 清單裡，
+    # 與 resource_service.list_all 一樣先扣掉，才不會算進台數與問題清單。
+    excluded_vmids = (
+        proxmox_service.platform_template_vmids()
+        | resource_repo.trashed_vmids(session=session)
+    )
     return build_overview(
         snapshot.nodes,
         snapshot.resources,
-        _connection_names(session),
-        _thresholds(session),
+        connection_names,
+        thresholds,
         data_status,
+        excluded_vmids=excluded_vmids,
     )
 
 
@@ -470,6 +525,10 @@ def _get_or_collect_local_overview() -> MonitoringOverview:
     except Exception:
         cached = _read_local_overview(fresh_only=False)
         if cached is not None:
+            logger.exception(
+                "Monitoring overview collection failed; "
+                "falling back to stale local cache"
+            )
             return cached
         raise
     finally:
@@ -553,6 +612,10 @@ async def get_overview_cached(
                             redis, _OVERVIEW_STALE_KEY, stale=True
                         )
                         if stale is not None:
+                            logger.exception(
+                                "Monitoring overview collection failed; "
+                                "falling back to stale Redis cache"
+                            )
                             return stale
                         collection_failed_without_stale = True
                         raise

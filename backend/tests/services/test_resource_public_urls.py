@@ -143,20 +143,29 @@ def test_get_by_vmid_queries_this_machine_only(
         "get_resource_by_vmid",
         lambda *, session, vmid: _db_resource(vmid),
     )
+    ip_calls: list[dict[int, str | None]] = []
+
+    def fake_sync_ip_cache_many(*, session: Any, live_ips: dict[int, str | None]) -> dict[int, str | None]:
+        ip_calls.append(dict(live_ips))
+        return {vmid: ip or f"cached-{vmid}" for vmid, ip in live_ips.items()}
+
+    # 單筆查詢走 _prefetch_list 的批次版，不是逐台的 sync_ip_cache
     monkeypatch.setattr(
-        resource_service.resource_repo,
-        "sync_ip_cache",
-        lambda *, session, vmid, live_ip: live_ip,
+        resource_service.resource_repo, "sync_ip_cache_many", fake_sync_ip_cache_many
     )
     monkeypatch.setattr(
         resource_service.proxmox_service,
         "get_ip_address",
         lambda node, vmid, vm_type: "10.0.0.5",
     )
+    rule_calls: list[list[int]] = []
+
+    def fake_list_rules_by_vmids(session: Any, vmids: list[int]) -> list[Any]:
+        rule_calls.append(list(vmids))
+        return [_rule(vmid, f"vm{vmid}.example.edu") for vmid in vmids]
+
     monkeypatch.setattr(
-        resource_service.rp_repo,
-        "list_rules_by_vmids",
-        lambda session, vmids: [_rule(vmid, f"vm{vmid}.example.edu") for vmid in vmids],
+        resource_service.rp_repo, "list_rules_by_vmids", fake_list_rules_by_vmids
     )
 
     public = resource_service.get_by_vmid(
@@ -166,3 +175,7 @@ def test_get_by_vmid_queries_this_machine_only(
     )
 
     assert public.public_urls == ["https://vm105.example.edu"]
+    # 反向代理規則與 IP 快取都只查這一台，沒有把其他機器帶進來
+    assert rule_calls == [[105]]
+    assert ip_calls == [{105: None}]
+    assert public.ip_address == "cached-105"

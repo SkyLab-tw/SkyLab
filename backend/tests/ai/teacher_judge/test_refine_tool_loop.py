@@ -231,7 +231,6 @@ async def test_empty_initial_read_retries_same_tool_then_releases_it(transport):
 
 
 @pytest.mark.parametrize("body", [
-    completion({"content": None}, finish="length"),
     completion({"content": [{"type": "text", "text": "ok"}]}),
     completion({"content": None}, usage=False),
     completion({"content": None}, tokens=4096),
@@ -243,3 +242,21 @@ async def test_invalid_or_unbudgeted_response_is_not_retried(transport, body):
         await refine()
     assert exc.value.status_code == 502
     assert len(requests) == 2
+
+
+async def test_truncated_tool_round_retries_once_with_batch_instruction(transport):
+    # 截斷不是重送同一份請求：迴圈只補一次「分批」指示；第二次
+    # 仍截斷且沒有 staged 提案時，拋出可辨識的截斷例外而非 502。
+    from app.infrastructure.ai.vllm_client import VLLMTruncatedError
+
+    responses, requests = transport
+    responses.extend([
+        completion(tool_call_message("list_checklist", {})),
+        completion({"content": None}, finish="length"),
+        completion({"content": None}, finish="length"),
+    ])
+    with pytest.raises(VLLMTruncatedError) as exc:
+        await refine()
+    assert len(requests) == 3
+    assert "每輪最多呼叫 3 個工具" in requests[2]["messages"][-1]["content"]
+    assert getattr(exc.value, "metrics", None) is not None

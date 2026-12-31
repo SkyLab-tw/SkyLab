@@ -79,6 +79,10 @@ class TrashHandler(Protocol):
         """還原。放不回去（名稱被用掉、上層已不存在…）就拋 ConflictError。"""
         ...
 
+    def restore_notice(self, session: Session, item_id: str) -> str | None:
+        """還原並提交之後，要另外提醒使用者去處理的事；沒有就回 None。"""
+        ...
+
     def purge(
         self, session: Session, item_id: str, *, actor_id: uuid.UUID | None
     ) -> None:

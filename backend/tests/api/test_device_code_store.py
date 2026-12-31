@@ -78,6 +78,28 @@ def test_device_code_cannot_be_approved_twice(monkeypatch: pytest.MonkeyPatch) -
     assert excinfo.value.status_code == 409
 
 
+def test_device_code_cannot_be_approved_after_poll_takes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.schemas import Token
+    from app.services.user import tokens
+
+    monkeypatch.setattr(
+        tokens,
+        "create_token_pair",
+        lambda _user: Token(access_token="access", refresh_token="refresh"),
+    )
+    created = routes.create_device_code()
+    body = routes.DeviceApproveRequest(device_code=created.device_code)
+    routes.approve_device_code(body, _user())
+    assert routes.poll_device_code(created.device_code).status == "approved"
+
+    # poll 已原子取走，較晚的核准不能把已用過的 code 寫回來
+    with pytest.raises(HTTPException) as excinfo:
+        routes.approve_device_code(body, _user())
+    assert excinfo.value.status_code == 404
+
+
 def test_device_code_pending_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(routes, "_DEVICE_CODE_MAX_PENDING", 2)
     routes.create_device_code()
@@ -86,3 +108,199 @@ def test_device_code_pending_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(HTTPException) as excinfo:
         routes.create_device_code()
     assert excinfo.value.status_code == 429
+
+
+def _slow_token_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    """在檢查與寫入之間留出時間：沒加鎖的版本兩個核准都會讀到 token=None。"""
+    import time as time_module
+
+    from app.schemas import Token
+    from app.services.user import tokens
+
+    def create(user):
+        time_module.sleep(0.1)
+        return Token(
+            access_token=f"access:{user.id}", refresh_token=f"refresh:{user.id}"
+        )
+
+    monkeypatch.setattr(tokens, "create_token_pair", create)
+
+
+def test_concurrent_approvals_only_one_wins(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    _slow_token_pair(monkeypatch)
+    created = routes.create_device_code()
+    body = routes.DeviceApproveRequest(device_code=created.device_code)
+    outcomes: list[int] = []
+
+    def approve() -> None:
+        try:
+            routes.approve_device_code(body, _user())
+            outcomes.append(200)
+        except HTTPException as exc:
+            outcomes.append(exc.status_code)
+
+    threads = [threading.Thread(target=approve) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sorted(outcomes) == [200, 409]
+
+
+def test_concurrent_approve_and_deny_only_one_wins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    _slow_token_pair(monkeypatch)
+    created = routes.create_device_code()
+    body = routes.DeviceApproveRequest(device_code=created.device_code)
+    outcomes: list[int] = []
+
+    def approve() -> None:
+        try:
+            routes.approve_device_code(body, _user())
+            outcomes.append(200)
+        except HTTPException as exc:
+            outcomes.append(exc.status_code)
+
+    def deny() -> None:
+        try:
+            routes.deny_device_code(body, _user())
+            outcomes.append(200)
+        except HTTPException as exc:
+            outcomes.append(exc.status_code)
+
+    threads = [
+        threading.Thread(target=approve),
+        threading.Thread(target=deny),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert outcomes.count(200) == 1
+
+
+class _FakeRedisForDeviceCodes:
+    """模擬裝置碼流程用到的兩支 Lua：條件更新與只取已核准。"""
+
+    def __init__(self) -> None:
+        self.data: dict[str, str] = {}
+        self.ttls: dict[str, int] = {}
+        self.fail_pop_approved = False
+
+    def get(self, key: str) -> str | None:
+        return self.data.get(key)
+
+    def set(self, key: str, value: str, *, ex: int) -> None:
+        self.data[key] = value
+        self.ttls[key] = ex
+
+    def delete(self, key: str) -> int:
+        return 1 if self.data.pop(key, None) is not None else 0
+
+    def getdel(self, key: str) -> str | None:
+        return self.data.pop(key, None)
+
+    def eval(self, script: str, numkeys: int, *args: str):
+        assert numkeys == 1
+        if len(args) == 4:
+            key, expected, new_value, ttl = args
+            if self.data.get(key) != expected:
+                return 0
+            self.data[key] = new_value
+            self.ttls[key] = int(ttl)
+            return 1
+        if len(args) == 1:
+            if self.fail_pop_approved:
+                raise ConnectionError("redis down")
+            raw = self.data.get(args[0])
+            if not raw:
+                return 0
+            import json
+
+            parsed = json.loads(raw)
+            if parsed.get("token") is None:
+                return 0
+            return self.data.pop(args[0])
+        raise AssertionError(f"unexpected eval args: {args!r}")
+
+    def scan_iter(self, *, match: str, count: int):
+        prefix = match[:-1]
+        yield from [key for key in self.data if key.startswith(prefix)]
+
+
+def _redis_backed_store(monkeypatch: pytest.MonkeyPatch) -> _FakeRedisForDeviceCodes:
+    from app.schemas import Token
+    from app.services.user import tokens
+
+    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
+    monkeypatch.setattr(
+        tokens,
+        "create_token_pair",
+        lambda user: Token(
+            access_token=f"access:{user.id}", refresh_token=f"refresh:{user.id}"
+        ),
+    )
+    fake = _FakeRedisForDeviceCodes()
+    kv = routes.ExpiringKV("device_code_test", ttl_seconds=300)
+    monkeypatch.setattr(kv, "_redis", lambda: fake)
+    monkeypatch.setattr(routes, "_device_codes", kv)
+    return fake
+
+
+def test_poll_with_redis_delivers_token_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _redis_backed_store(monkeypatch)
+    created = routes.create_device_code()
+    redis_key = f"kv:device_code_test:{created.device_code}"
+
+    assert routes.poll_device_code(created.device_code).status == "pending"
+    assert redis_key in fake.data  # 待核准的紀錄要保留
+
+    user = _user()
+    routes.approve_device_code(
+        routes.DeviceApproveRequest(device_code=created.device_code), user
+    )
+    polled = routes.poll_device_code(created.device_code)
+    assert polled.status == "approved"
+    assert polled.access_token == f"access:{user.id}"
+    assert polled.refresh_token == f"refresh:{user.id}"
+    assert redis_key not in fake.data
+
+    with pytest.raises(HTTPException) as excinfo:
+        routes.poll_device_code(created.device_code)
+    assert excinfo.value.status_code == 404
+
+
+def test_poll_does_not_deliver_when_take_fails_then_delivers_once_after_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _redis_backed_store(monkeypatch)
+    created = routes.create_device_code()
+    redis_key = f"kv:device_code_test:{created.device_code}"
+    user = _user()
+    routes.approve_device_code(
+        routes.DeviceApproveRequest(device_code=created.device_code), user
+    )
+
+    # 取走時 Redis 失敗：不交付 token，紀錄仍留在 Redis
+    fake.fail_pop_approved = True
+    with pytest.raises(HTTPException) as excinfo:
+        routes.poll_device_code(created.device_code)
+    assert excinfo.value.status_code == 404
+    assert redis_key in fake.data
+
+    # Redis 恢復後才交付一次，之後就取不到
+    fake.fail_pop_approved = False
+    polled = routes.poll_device_code(created.device_code)
+    assert polled.status == "approved"
+    assert polled.access_token == f"access:{user.id}"
+    assert redis_key not in fake.data
+    with pytest.raises(HTTPException) as excinfo:
+        routes.poll_device_code(created.device_code)
+    assert excinfo.value.status_code == 404

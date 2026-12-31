@@ -65,9 +65,8 @@ _LXC_PASSWORD_RETRY_SECONDS = 5.0
 # 請求端：校驗 + 入列
 # ---------------------------------------------------------------------------
 
-# DNS label 上限 63；批次時要留 "-NN" 四個字元給序號
+# DNS label 上限 63（ACE 形式）
 _LABEL_MAX = 63
-_BATCH_LABEL_MAX = 59
 
 
 def _slugify_template_name(name: str, max_ace_len: int) -> str:
@@ -88,21 +87,68 @@ def _slugify_template_name(name: str, max_ace_len: int) -> str:
     return "vm"
 
 
+def _encode_label(label: str) -> str:
+    """把單一 Unicode label 轉成 ACE；轉不過去就回 400。"""
+    try:
+        return to_punycode_hostname(label)
+    except ValueError as exc:
+        raise BadRequestError(t("clone.invalidHostname")) from exc
+
+
+def _fit_first_label(first: str, suffix: str) -> str:
+    """在 Unicode 形式把第一段截短到「接上序號後」ACE 長度不超過 63。
+
+    序號必須先接在 Unicode 上再編碼：Punycode 以最後一個 ``-`` 分隔基本字元
+    與編碼段，編碼完再接 ``-01`` 會讓 01 被當成編碼段，解不回來。
+    """
+    candidate = first
+    while candidate:
+        try:
+            if len(to_punycode_hostname(candidate + suffix)) <= _LABEL_MAX:
+                return candidate + suffix
+        except ValueError:
+            pass
+        candidate = candidate[:-1].rstrip("-")
+    return f"vm{suffix}"
+
+
 def _build_hostnames(
     base: str | None, template_name: str, count: int
 ) -> list[str]:
     if not base:
-        max_len = _LABEL_MAX if count == 1 else _BATCH_LABEL_MAX
-        base = _slugify_template_name(template_name, max_len)
-    try:
-        hostname = to_punycode_hostname(base)
-    except ValueError as exc:
-        raise BadRequestError(t("clone.invalidHostname")) from exc
+        base_label = _slugify_template_name(template_name, _LABEL_MAX)
+        if count == 1:
+            return [_encode_label(base_label)]
+        return [
+            _encode_label(_fit_first_label(base_label, f"-{i + 1:02d}"))
+            for i in range(count)
+        ]
+    # 序號只加在第一段（PVE 只取第一段當機器內的主機名稱），其餘段原樣保留；
+    # 每段各自編碼，長度上限只套用在第一段。
+    parts = base.split(".")
+    first, rest = parts[0], parts[1:]
+    rest_encoded = [_encode_label(label) for label in rest]
+    domain = "." + ".".join(rest_encoded) if rest_encoded else ""
     if count == 1:
-        return [hostname]
-    # 批量時加序號，並保留 63 字元上限；截斷後不可留下結尾的 - 或 .
-    prefix = hostname[:_BATCH_LABEL_MAX].rstrip("-.")
-    return [f"{prefix}-{i + 1:02d}" for i in range(count)]
+        return [_encode_label(first) + domain]
+    return [
+        _encode_label(_fit_first_label(first, f"-{i + 1:02d}")) + domain
+        for i in range(count)
+    ]
+
+
+class CloneEnqueueResult(list):
+    """已入列的任務清單，附上入列失敗的筆數。
+
+    仍是 ``list``：舊呼叫端照常迭代；失敗筆數由屬性帶出，呼叫端據此
+    告訴使用者「幾台已送出、幾台沒送出」，不要讓使用者重送整批。
+    """
+
+    def __init__(
+        self, records: list[TaskRecord], *, failed_count: int
+    ) -> None:
+        super().__init__(records)
+        self.failed_count = failed_count
 
 
 async def request_clone(
@@ -111,23 +157,52 @@ async def request_clone(
     user: User,
     template_id: uuid.UUID,
     data: TemplateCloneRequest,
-) -> list[TaskRecord]:
+) -> CloneEnqueueResult:
     # 校驗（DB、GPU mapping、配額）都是同步查詢，丟到 threadpool；
     # event loop 上只留入列
     template, payloads = await run_in_threadpool(
         _prepare_clone, session, user, template_id, data
     )
+    # 準備階段可能已 commit，讓 user／template 屬性過期；入列要用的 id 也在
+    # threadpool 內取好，迴圈內只用這兩個區域變數，不可再讀 ORM 屬性
+    user_id, template_id_value = await run_in_threadpool(
+        _clone_enqueue_ids, user, template
+    )
+    # 逐筆入列：中途某筆失敗時前面的已經入列了，繼續入列剩下的並記 ERROR；
+    # 只有全部失敗才把例外往外丟，否則回傳已入列的任務，避免使用者看見
+    # 「整體失敗」就重送一次、把已經建立中的機器重複開一遍。
     records: list[TaskRecord] = []
+    failed_count = 0
+    last_error: Exception | None = None
     for payload in payloads:
-        record = await enqueue_task(
-            session=session,
-            task_type=TASK_CLONE,
-            user_id=user.id,
-            template_id=template.id,
-            payload=payload,
-        )
-        records.append(record)
-    return records
+        try:
+            record = await enqueue_task(
+                session=session,
+                task_type=TASK_CLONE,
+                user_id=user_id,
+                template_id=template_id_value,
+                payload=payload,
+            )
+        except Exception as exc:
+            failed_count += 1
+            last_error = exc
+            logger.exception(
+                "Failed to enqueue clone task for hostname %s; continuing with the rest",
+                payload.get("hostname"),
+            )
+            continue
+        if record is not None:
+            records.append(record)
+    if not records and last_error is not None:
+        raise last_error
+    return CloneEnqueueResult(records, failed_count=failed_count)
+
+
+def _clone_enqueue_ids(
+    user: User, template: VMTemplate
+) -> tuple[uuid.UUID, uuid.UUID]:
+    """在 threadpool 內取出入列要用的 id：準備階段 commit 後屬性可能已過期。"""
+    return user.id, template.id
 
 
 def _prepare_clone(
@@ -143,7 +218,7 @@ def _prepare_clone(
     require_template_manage(user)
     if template.status != VMTemplateStatus.ready:
         raise ConflictError(
-            t("clone.templateNotReady", status=template.status.value)
+            t("clone.templateNotReady", status=template_service.describe_template_status(template.status))
         )
 
     if data.login_password and not template.password_settable:
@@ -176,6 +251,12 @@ def _prepare_clone(
             raise BadRequestError(
                 t("clone.gpuNodeMismatch", node=template.node)
             )
+        _ensure_gpu_slots_for_batch(
+            mapping_id=str(data.gpu_mapping_id),
+            node=template.node,
+            count=data.count,
+            mdev_profile=data.gpu_mdev_profile,
+        )
 
     # 配額與其他開通路徑走同一個執法點。cores/memory 未指定時沿用範本規格，
     # 所以配額要以「實際會開出來的規格」計算，不能只看使用者填了什麼。
@@ -212,6 +293,66 @@ def _prepare_clone(
         for hostname in hostnames
     ]
     return template, payloads
+
+
+def _ensure_gpu_slots_for_batch(
+    *, mapping_id: str, node: str, count: int, mdev_profile: str | None
+) -> None:
+    """入列前先確認直通 GPU 的名額夠開 ``count`` 台，避免做完 full clone 才在掛卡失敗。
+
+    只處理直通卡：vGPU 卡的名額是 profile 層級的（同一張實體卡能切出多個
+    vGPU），不能用實體卡數判斷，留給掛卡時的 profile-aware 檢查。讀不到
+    mapping 就讓例外往外丟，不猜名額夠不夠。
+    """
+    if count <= 1 or mdev_profile:
+        return
+    from app.services.proxmox import gpu_assignment_service, gpu_service
+
+    detail = gpu_service.get_gpu_mapping(mapping_id, node=node)
+    if getattr(detail, "profiles", None) or getattr(
+        detail, "mdev_status", None
+    ) == "mdev":
+        return
+    reserved = gpu_assignment_service.reserved_total(
+        mapping_id,
+        node=node,
+        connection_id=get_connection_id_for_node(node),
+    )
+    available = detail.capacity_count - detail.used_count - reserved
+    if count > available:
+        raise BadRequestError(
+            t(
+                "clone.gpuInsufficientForCount",
+                mapping_id=mapping_id,
+                count=count,
+                available=max(available, 0),
+            )
+        )
+
+
+def _recheck_clone_quota(
+    session: Session,
+    *,
+    user_id: uuid.UUID,
+    task_id: uuid.UUID,
+    cores: int | None,
+    memory: int | None,
+    disk: int | None,
+) -> None:
+    """建機前再檢查一次配額（入列後到執行之間配額可能已變）。
+
+    ``exclude_clone_task_id`` 把自己扣掉；排隊中／執行中的其他克隆由
+    ``quota_service`` 算進用量。班級批次路徑已在批次層檢查，不走這裡。
+    """
+    quota_service.check_quota(
+        session,
+        user_id,
+        delta_cores=cores or 0,
+        delta_memory_mb=memory or 0,
+        delta_disk_gb=disk or 0,
+        delta_instances=1,
+        exclude_clone_task_id=task_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -268,17 +409,9 @@ def clone_with_fallback(
             exc,
         )
         # linked clone 失敗可能留下殘骸，先盡力清掉再以同 VMID full clone
-        try:
-            from app.services.proxmox import provisioning_service
+        from app.services.proxmox import provisioning_service
 
-            provisioning_service.cleanup_provisioned_resource(new_vmid)
-        except Exception:
-            # 清理殘留失敗不阻擋重試克隆，僅留 debug 紀錄
-            logger.debug(
-                "Cleanup of leftover resource %s before retry failed",
-                new_vmid,
-                exc_info=True,
-            )
+        provisioning_service.discard_failed_attempt(new_vmid)
         clone_fn(node, template_vmid, full=1, **base_config, **(full_kwargs or {}))
         return "full"
 
@@ -319,6 +452,9 @@ def clone_to_node(
         except Exception as exc:
             if _is_vmid_collision(exc):
                 raise
+            from app.services.proxmox import provisioning_service
+
+            provisioning_service._ensure_template_node_not_disabled(template_node)
             logger.warning(
                 "Cross-node clone of %s -> %s on %s failed (%s); "
                 "falling back to the template node %s",
@@ -329,16 +465,13 @@ def clone_to_node(
                 template_node,
             )
             # 跨節點 clone 失敗可能在目標節點留下半成品，清掉才能用同一個 VMID 重來
-            try:
-                from app.services.proxmox import provisioning_service
+            provisioning_service.discard_failed_attempt(new_vmid)
+    elif target_node and target_node != template_node:
+        # 指定了別台節點卻沒有共享儲存，沒嘗試跨節點 clone，直接退回範本節點；
+        # 範本節點被停用時不能退回
+        from app.services.proxmox import provisioning_service
 
-                provisioning_service.cleanup_provisioned_resource(new_vmid)
-            except Exception:
-                logger.debug(
-                    "Cleanup of leftover resource %s before fallback failed",
-                    new_vmid,
-                    exc_info=True,
-                )
+        provisioning_service._ensure_template_node_not_disabled(template_node)
 
     mode = clone_with_fallback(
         node=template_node,
@@ -389,9 +522,19 @@ def _reconfigure_qemu(
         # 完全不帶 cipassword，沿用範本內建帳密
         config_updates["cipassword"] = login_password
     if cores:
+        # 平台的 cores 是總 vCPU 數，PVE 的 cores 卻是每個 socket 的核心數；
+        # 克隆機沿用範本的 sockets，只寫 cores 會讓多 socket 範本開出好幾倍的 vCPU
         config_updates["cores"] = cores
+        config_updates["sockets"] = 1
     if memory:
         config_updates["memory"] = memory
+        # 克隆機沿用範本的 balloon；PVE 拒絕 balloon 大於新的 memory，
+        # 要在同一筆設定裡把 balloon 一併降到新的 memory 以內
+        from app.services.proxmox import provisioning_service
+
+        config_updates.update(
+            provisioning_service.balloon_update_for_memory(node, vmid, memory)
+        )
     if net_cfg.get("dns_servers"):
         config_updates["nameserver"] = net_cfg["dns_servers"]
     proxmox_ops.update_config(node, vmid, "qemu", **config_updates)
@@ -428,6 +571,7 @@ def _reconfigure_lxc(
     hostname: str,
     cores: int | None,
     memory: int | None,
+    disk: int | None = None,
     net_cfg: dict[str, Any],
     allocated_ip: str,
 ) -> None:
@@ -445,6 +589,13 @@ def _reconfigure_lxc(
     if net_cfg.get("dns_servers"):
         config_updates["nameserver"] = net_cfg["dns_servers"]
     proxmox_ops.update_config(node, vmid, "lxc", **config_updates)
+    if disk:
+        # 克隆出來的 rootfs 是範本的大小；節點要的大於範本時開機前放大，
+        # 只放大不縮小。template_gb 傳 0 讓它改讀克隆機自己的 rootfs 當下限，
+        # 讀不到就跳過並記 warning，不貿然 resize。
+        from app.services.proxmox import provisioning_service
+
+        provisioning_service._resize_clone_rootfs_if_needed(node, vmid, disk, 0)
 
 
 def _set_lxc_root_password(
@@ -496,7 +647,7 @@ def _exec_lxc_with_retry(
         if code == 0:
             return True
         last_error = (err or "").strip()
-    logger.warning("Failed to %s for CT %d: %s", what, vmid, last_error[:300])
+    logger.warning("Failed to %s for CT %s: %s", what, vmid, last_error[:300])
     return False
 
 
@@ -514,16 +665,37 @@ def _inject_lxc_platform_key(node: str, vmid: int, public_key: str) -> bool:
     key = public_key.strip()
     if not key:
         return False
-    script = (
-        f"{guest_ssh_login.ssh_login_script()}; "
-        "mkdir -p /root/.ssh && chmod 700 /root/.ssh && "
-        "touch /root/.ssh/authorized_keys && "
-        f"grep -qxF {shlex.quote(key)} /root/.ssh/authorized_keys 2>/dev/null || "
-        f"printf %s {shlex.quote(key + chr(10))} >> /root/.ssh/authorized_keys; "
-        "chmod 600 /root/.ssh/authorized_keys"
-    )
+    script = _lxc_platform_key_script(key)
     return _exec_lxc_with_retry(
         node, vmid, script, what="inject platform SSH key"
+    )
+
+
+def _lxc_platform_key_script(
+    key: str, *, home: str = "/root", login_script: str | None = None
+) -> str:
+    """寫入平台公鑰的 ``pct exec`` 腳本（POSIX sh）。
+
+    附加前先確認檔尾已有換行，否則新公鑰會黏在前一行的後面、sshd 不認得；
+    寫入與 chmod 包成一組以 ``&&`` 連接，寫入失敗時結束碼反映失敗，
+    不會被後面的 chmod 蓋過去。``home``／``login_script`` 只給測試把路徑
+    與 sshd 設定換到暫存目錄。
+    """
+    if login_script is None:
+        login_script = guest_ssh_login.ssh_login_script()
+    ssh_dir = f"{home}/.ssh"
+    auth_keys = f"{ssh_dir}/authorized_keys"
+    append = (
+        f"{{ if [ -s {auth_keys} ] && [ -n \"$(tail -c 1 {auth_keys})\" ]; "
+        f"then printf '\\n' >> {auth_keys} || exit 1; fi; "
+        f"printf %s {shlex.quote(key + chr(10))} >> {auth_keys};}}"
+    )
+    return (
+        f"{login_script}; "
+        f"mkdir -p {ssh_dir} && chmod 700 {ssh_dir} && "
+        f"touch {auth_keys} && "
+        f"{{ grep -qxF {shlex.quote(key)} {auth_keys} 2>/dev/null || {append}; }} && "
+        f"chmod 600 {auth_keys}"
     )
 
 
@@ -539,6 +711,27 @@ def inject_lxc_platform_key(node: str, vmid: int, public_key: str) -> bool:
     return _inject_lxc_platform_key(node, vmid, public_key)
 
 
+def _ensure_clone_owner_active(session: Session, user_id: uuid.UUID) -> None:
+    """克隆執行時確認擁有者帳號還在、且啟用中。
+
+    入列後到執行之間帳號可能已被刪除（刪除檢查只看已寫入的 Resource，
+    排隊中的克隆還沒有），帳號是軟刪除、外鍵擋不下後續寫入；這裡不擋，
+    機器會建在已刪除的帳號名下、也沒有人能管理。
+
+    例外：還沒完成註冊的帳號（``is_unregistered``）雖然 ``is_active`` 為
+    False，仍要放行——老師可以先把學生加進班級名單，平台替信箱留一個待
+    註冊的帳號，機器照常建好等學生註冊後接手。停用、待審或被拒絕等其他
+    停用帳號照樣擋下。
+    """
+    from app.services.user import roster_invite_service
+
+    owner = session.get(User, user_id)
+    if owner is None or owner.deleted_at is not None:
+        raise NotFoundError(t("clone.ownerUnavailable"))
+    if not owner.is_active and not roster_invite_service.is_unregistered(owner):
+        raise NotFoundError(t("clone.ownerUnavailable"))
+
+
 def _parse_expiry(raw: Any) -> date | None:
     if not raw:
         return None
@@ -546,6 +739,67 @@ def _parse_expiry(raw: Any) -> date | None:
         return date.fromisoformat(str(raw))
     except ValueError:
         return None
+
+
+def _record_allocated_vmid(task_id: uuid.UUID, new_vmid: int, node: str) -> None:
+    """把配到的 VMID 與節點寫進任務 payload，IP 提交後、複製開始前就留下來。
+
+    租約圍欄才是回收半成品的主要依據；這筆紀錄讓任務本身也說得出中斷時
+    佔著哪個 VMID。寫不進去只記 ERROR：租約已先取得，複製照常進行，
+    不能因為一筆輔助紀錄寫失敗就放棄整台克隆。
+    """
+    try:
+        with Session(engine) as session:
+            record = session.get(TaskRecord, task_id)
+            if record is None or not isinstance(record.payload, dict):
+                return
+            record.payload = {
+                **record.payload,
+                "allocated_vmid": new_vmid,
+                "allocated_node": node,
+            }
+            session.add(record)
+            session.commit()
+    except Exception:
+        logger.exception(
+            "Failed to record allocated VMID %s on clone task %s",
+            new_vmid,
+            task_id,
+        )
+
+
+def _attach_gpu_under_allocation_lock(
+    *,
+    node: str,
+    vmid: int,
+    gpu_mapping_id: str,
+    gpu_mdev_profile: str | None,
+) -> None:
+    """檢查顯卡名額並寫入 hostpci0，兩步放在同一把容量分配鎖內。
+
+    ``build_gpu_hostpci_for_vm`` 會重新讀用量，但檢查與寫入之間若沒有鎖，
+    兩台克隆都可能讀到同一個剩餘名額並寫上同一張卡。鎖是交易層級的：
+    PVE 寫入完成後 commit 才釋放，後一台進鎖時用量掃描才看得到前一台的卡。
+    寫入成功後清用量快取，避免其他行程繼續看到舊用量。
+    """
+    from app.services.proxmox import provisioning_service
+    from app.services.vm import pending_capacity
+
+    with Session(engine) as lock_session:
+        pending_capacity.lock_allocation(lock_session)
+        try:
+            hostpci = provisioning_service.build_gpu_hostpci_for_vm(
+                node,
+                vmid,
+                str(gpu_mapping_id),
+                str(gpu_mdev_profile) if gpu_mdev_profile else None,
+            )
+            proxmox_ops.update_config(node, vmid, "qemu", hostpci0=hostpci)
+        except Exception:
+            lock_session.rollback()
+            raise
+        lock_session.commit()
+    provisioning_service.gpu_service.invalidate_caches()
 
 
 def run_clone_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
@@ -576,6 +830,7 @@ def run_clone_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any
         template = session.get(VMTemplate, template_id)
         if template is None or template.status != VMTemplateStatus.ready:
             raise NotFoundError(t("clone.templateMissingOrNotReady"))
+        _ensure_clone_owner_active(session, user_id)
         template_vmid = template.pve_vmid
         template_name = template.name
         node = template.node
@@ -585,37 +840,51 @@ def run_clone_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any
         cores = cores or template.default_cores
         memory = memory or template.default_memory
         disk = disk or template.default_disk
+        if batch_job_id is None:
+            _recheck_clone_quota(
+                session,
+                user_id=user_id,
+                task_id=task_id,
+                cores=cores,
+                memory=memory,
+                disk=disk,
+            )
+        # 告訴防火牆來源有沒有 cloud-init。舊任務沒有這個欄位就是不知道，不能像上面
+        # 發密碼那樣當成有；入列後範本更新過、現在這一版沒有了，也不能照舊的說有。
+        # 反過來（入列時沒有、現在這一版有）照入列時的說沒有：這次沒有發密碼，之後
+        # 從平台開機時 ip_filter 看機器的紀錄也只會當成沒有。這裡說有的話，母機帶著
+        # cipassword 時會建立限制（沒帶就只是多一則警告），卻只留到下一次開機。這種
+        # 機器因此不受來源 IP 限制，和其他沒發密碼的機器一樣
+        settable_when_queued = payload.get("allow_password_reset")
+        applies_cloud_init = (
+            None
+            if settable_when_queued is None
+            else bool(settable_when_queued) and template.password_settable
+        )
 
     new_vmid: int | None = None
     allocated_ip: str | None = None
+    ip_committed = False
     created = False
     lease_stack = ExitStack()
-    try:
-        # ``next_vmid`` 只讀 PVE 的 nextid，``allocate_free_vmid`` 另外跳過 DB
-        # 已預留（IP 配發紀錄／資源列）的 VMID：排程在鎖內只把 VMID 寫進 DB
-        # 就放鎖，clone 稍後才送出，這段時間 nextid 仍會回同一個號碼。
-        # 把鎖一路持有到 clone 完成，才能避免不同 backend worker 在 PVE 尚未
-        # 反映新 CT 前拿到同一個 VMID。IP 預留也放在同一個臨界區，失敗時再用
-        # reservation key 精準回滾。
-        # provisioning_service 會延遲 import 本模組，這裡也延遲 import 避免循環
-        from app.services.proxmox.provisioning_service import allocate_free_vmid
+    # provisioning_service 會延遲 import 本模組，這裡也延遲 import 避免循環
+    from app.services.proxmox import provisioning_service
 
+    try:
+        # ``next_vmid`` 只讀 PVE 的 nextid，在 PVE 看到新機器之前都會回同一個號碼；
+        # ``allocate_free_vmid`` 另外跳過 DB 已預留（IP 配發紀錄／資源列）與租約還
+        # 擋著的 VMID。所以挑 VMID、拿租約、配 IP 並提交這幾步要在同一個跨 worker
+        # 的鎖裡；提交之後 DB 的 IP 配發紀錄與租約都會擋住別人挑到同一個號碼，
+        # 複製（可能數分鐘）不持鎖，出鎖後再 clone。
+        # 租約要先於 IP 配發取得：配發提交後、拿租約前被殺掉時，租約對帳看不到
+        # 這筆 IP，孤兒 IP 掃除也要等寬限期才會放。租約在手之後，配發提交後
+        # 被殺掉的情形由 ``_fence_leftover_ips`` 接手，複製中被殺掉則由送出
+        # 任務前的圍欄接手，兩者都會刪半成品並放 IP。
         with proxmox_ops.vmid_allocation_lock():
             with Session(engine) as session:
-                new_vmid = allocate_free_vmid(session)
+                new_vmid = provisioning_service.allocate_free_vmid(session)
                 net_cfg = ip_management_service.get_network_config_for_vm(session)
-                purpose = "lxc" if resource_type == "lxc" else "vm"
-                allocated_ip = ip_management_service.allocate_ip(
-                    session,
-                    new_vmid,
-                    purpose,
-                    reservation_key=ip_reservation_key,
-                )
-                # 先提交 IP 分配，避免克隆期間（可能數分鐘）併發任務撞 IP
-                session.commit()
 
-            # The allocation lock is still held here.  Enter the independent
-            # per-VM lease before the first clone and keep it through rollback.
             lease_session = Session(engine)
             lease_stack.callback(lease_session.close)
             lease_stack.enter_context(
@@ -627,23 +896,35 @@ def run_clone_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any
                 )
             )
 
-            report_progress(task_id, 10)
-            operation_lease_service.ensure_current_owner(lease_session, new_vmid)
-            # 班級批次建機會指定節點與儲存區（與容量預留同一份分配）；沒指定時
-            # 照舊在範本節點、沿用母機的儲存區
-            clone_mode, node = clone_to_node(
-                template_node=node,
-                template_vmid=template_vmid,
-                new_vmid=new_vmid,
-                hostname=hostname,
-                resource_type=resource_type,
-                target_node=payload.get("target_node"),
-                target_storage=payload.get("target_storage"),
-                fallback_storage=payload.get("fallback_storage"),
-            )
-            created = True
+            with Session(engine) as session:
+                purpose = "lxc" if resource_type == "lxc" else "vm"
+                allocated_ip = ip_management_service.allocate_ip(
+                    session,
+                    new_vmid,
+                    purpose,
+                    reservation_key=ip_reservation_key,
+                )
+                # 先提交 IP 分配，避免克隆期間（可能數分鐘）併發任務撞 IP
+                session.commit()
+                ip_committed = True
+            _record_allocated_vmid(task_id, new_vmid, node)
 
-        # clone 已由鎖保護完成；後續 guest 重配置不再阻塞其他 VMID。
+        report_progress(task_id, 10)
+        operation_lease_service.ensure_current_owner(lease_session, new_vmid)
+        # 班級批次建機會指定節點與儲存區（與容量預留同一份分配）；沒指定時
+        # 照舊在範本節點、沿用母機的儲存區
+        clone_mode, node = clone_to_node(
+            template_node=node,
+            template_vmid=template_vmid,
+            new_vmid=new_vmid,
+            hostname=hostname,
+            resource_type=resource_type,
+            target_node=payload.get("target_node"),
+            target_storage=payload.get("target_storage"),
+            fallback_storage=payload.get("fallback_storage"),
+        )
+        created = True
+
         report_progress(task_id, 60)
 
         private_key_pem, public_key = generate_ed25519_keypair()
@@ -681,21 +962,13 @@ def run_clone_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any
             # cipassword 已寫入 config，首次開機由 cloud-init 套用
             password_applied = login_password is not None
             if gpu_mapping_id:
-                # 容量與 vGPU 規格以掛載當下重新驗證（與申請流程同一套檢查）
-                from app.services.proxmox.provisioning_service import (
-                    build_gpu_hostpci_for_vm,
-                )
-
-                proxmox_ops.update_config(
-                    node,
-                    new_vmid,
-                    "qemu",
-                    hostpci0=build_gpu_hostpci_for_vm(
-                        node,
-                        new_vmid,
-                        str(gpu_mapping_id),
-                        str(gpu_mdev_profile) if gpu_mdev_profile else None,
-                    ),
+                # 容量與 vGPU 規格以掛載當下重新驗證（與申請流程同一套檢查）；
+                # 檢查與寫入放在同一把容量分配鎖內，避免兩台同時搶同一張卡
+                _attach_gpu_under_allocation_lock(
+                    node=node,
+                    vmid=new_vmid,
+                    gpu_mapping_id=str(gpu_mapping_id),
+                    gpu_mdev_profile=gpu_mdev_profile,
                 )
         else:
             _reconfigure_lxc(
@@ -704,12 +977,15 @@ def run_clone_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any
                 hostname=hostname,
                 cores=cores,
                 memory=memory,
+                disk=disk,
                 net_cfg=net_cfg,
                 allocated_ip=allocated_ip,
             )
         report_progress(task_id, 75)
 
-        firewall_service.setup_default_rules(node, new_vmid, resource_type)
+        firewall_service.setup_default_rules(
+            node, new_vmid, resource_type, applies_cloud_init=applies_cloud_init
+        )
         if start:
             proxmox_ops.control(node, new_vmid, resource_type, "start")
             if resource_type == "lxc" and login_password is not None:
@@ -746,6 +1022,9 @@ def run_clone_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any
                 custom_hash = hash_login_password(login_password)
 
         with Session(engine) as session:
+            # 建機期間帳號也可能被刪除：寫入 Resource 前再確認一次，
+            # 這裡擋下會走上面的失敗清理，把剛建好的機器刪掉
+            _ensure_clone_owner_active(session, user_id)
             resource_repo.create_resource(
                 session=session,
                 vmid=new_vmid,
@@ -779,8 +1058,17 @@ def run_clone_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any
             )
             session.commit()
     except Exception:
-        # 失敗清理：釋放 IP → 撤防火牆規則 → 刪除半成品
-        if new_vmid is not None:
+        # 失敗清理：撤防火牆規則 → 刪除半成品 → 確定 PVE 上沒有機器了才釋放 IP。
+        # 結果不明或刪不掉的由租約對帳接手，機器刪掉之後才放 IP。
+        # IP 還沒提交就失敗時沒有東西要收：VMID 配發鎖這時已經放開，同一個號碼可能
+        # 剛配給別的任務，用 VMID 去放會放掉那個任務的 IP
+        if (
+            ip_committed
+            and new_vmid is not None
+            and provisioning_service.undo_failed_creation(
+                node, new_vmid, resource_type, name=hostname, created=created
+            )
+        ):
             try:
                 with Session(engine) as cleanup_session:
                     ip_management_service.release_ip(
@@ -791,40 +1079,8 @@ def run_clone_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any
                     )
                     cleanup_session.commit()
             except Exception:
-                logger.warning("Failed to release IP for VMID %d", new_vmid)
-        if created and new_vmid is not None:
-            try:
-                rules = firewall_service.get_vm_firewall_rules(
-                    node, new_vmid, resource_type
-                )
-                for rule in sorted(
-                    rules, key=lambda r: r.get("pos", 0), reverse=True
-                ):
-                    pos = rule.get("pos")
-                    if pos is not None:
-                        try:
-                            firewall_service.delete_rule_by_pos(
-                                node, new_vmid, resource_type, int(pos)
-                            )
-                        except Exception:
-                            # 單條規則刪除失敗不影響其他規則的回滾
-                            logger.debug(
-                                "Rollback of firewall rule pos=%s on %s failed",
-                                pos,
-                                new_vmid,
-                                exc_info=True,
-                            )
-            except Exception:
-                # 回滾階段的清單查詢失敗只能略過，VM 隨後會被整個銷毀
-                logger.debug(
-                    "Rollback of firewall rules on %s failed", new_vmid, exc_info=True
-                )
-            try:
-                from app.services.proxmox import provisioning_service
-
-                provisioning_service.cleanup_provisioned_resource(new_vmid)
-            except Exception:
-                logger.warning("Failed to clean up half-cloned VMID %d", new_vmid)
+                logger.exception("Failed to release the IP of VMID %s", new_vmid)
+                provisioning_service.leave_ip_to_reconciliation(new_vmid, node=node)
         raise
     finally:
         # The exception cleanup above runs before the lease is closed.
@@ -868,6 +1124,7 @@ def _scrub_task_password(task_id: uuid.UUID) -> None:
 
 
 __all__ = [
+    "CloneEnqueueResult",
     "TASK_CLONE",
     "clone_with_fallback",
     "generate_login_password",

@@ -226,6 +226,61 @@ def test_machine_node_for_job_reads_both_directions(
     assert find(db, world.orphan_job) is None
 
 
+def test_machine_node_for_job_falls_back_to_reservation_prefix_after_retry(
+    db: Session, world: SimpleNamespace
+) -> None:
+    """重試把節點改指新工作後，舊工作靠 ip_reservation_prefix 仍找得到節點。
+
+    否則晚到成功的舊工作寫不回對應列，班級頁會一直顯示這位學生失敗。
+    """
+    old_job = BatchProvisionJob(
+        teaching_class_id=world.item.id,
+        initiated_by=OWNER,
+        resource_type="lxc",
+        hostname_prefix="cls-1",
+        template_params={
+            "cores": 1,
+            "memory": 512,
+            "ip_reservation_prefix": f"{world.item.id}:{world.node.node_key}",
+        },
+        status=BatchProvisionJobStatus.failed,
+        total=2,
+        created_at=datetime(2026, 9, 1, tzinfo=UTC),
+    )
+    new_job = BatchProvisionJob(
+        teaching_class_id=world.item.id,
+        initiated_by=OWNER,
+        resource_type="lxc",
+        hostname_prefix="cls-1-r1",
+        template_params={"cores": 1, "memory": 512},
+        status=BatchProvisionJobStatus.pending_review,
+        total=2,
+        created_at=datetime(2026, 9, 2, tzinfo=UTC),
+    )
+    db.add_all([old_job, new_job])
+    db.flush()
+    world.node.batch_job_id = new_job.id  # _retry_node 的改指
+    db.add(world.node)
+    db.commit()
+
+    assert student_machine_mapping.machine_node_for_job(db, old_job).id == world.node.id
+    # 新工作由節點的 batch_job_id 直接對上；沒有前綴也沒人指的工作仍查不到
+    assert student_machine_mapping.machine_node_for_job(db, new_job).id == world.node.id
+    unlinked = BatchProvisionJob(
+        teaching_class_id=world.item.id,
+        initiated_by=OWNER,
+        resource_type="lxc",
+        hostname_prefix="cls-9",
+        template_params={"cores": 1},
+        status=BatchProvisionJobStatus.pending_review,
+        total=1,
+        created_at=datetime(2026, 9, 3, tzinfo=UTC),
+    )
+    db.add(unlinked)
+    db.commit()
+    assert student_machine_mapping.machine_node_for_job(db, unlinked) is None
+
+
 def test_late_join_user_ids_lists_only_users_with_late_join_tasks(
     db: Session, world: SimpleNamespace
 ) -> None:

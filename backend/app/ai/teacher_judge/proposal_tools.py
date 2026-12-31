@@ -232,7 +232,20 @@ def build_proposal_tools(
         for field_name in ("target_node_key", "peer_node_key"):
             field = properties.get(field_name)
             if isinstance(field, dict):
-                field["enum"] = [*node_keys, None]
-                if aliases:
-                    field["description"] = f"{field.get('description', '')}；{aliases}"
+                # create 與 edit 共用同一個 field dict；就地修改會讓別名
+                # 在第二次處理時再附加一次。改用新 dict 替換，兩支工具
+                # 各自只附加一次。
+                properties[field_name] = {
+                    **field,
+                    "enum": [*node_keys, None],
+                    **(
+                        {
+                            "description": (
+                                f"{field.get('description', '')}；{aliases}"
+                            )
+                        }
+                        if aliases
+                        else {}
+                    ),
+                }
     return tools

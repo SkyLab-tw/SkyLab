@@ -23,13 +23,11 @@ async def test_chat_forwards_session_to_service(
         message: str | None = None,
         history: list[dict] | None = None,
         session=None,
-        allowed_vmids=None,
         requester_id=None,
     ) -> ChatResponse:
         captured["message"] = message
         captured["history"] = history
         captured["session"] = session
-        captured["allowed_vmids"] = allowed_vmids
         captured["requester_id"] = requester_id
         return ChatResponse(reply="ok")
 
@@ -42,9 +40,45 @@ async def test_chat_forwards_session_to_service(
         fake_session,
     )
     assert result.reply == "ok"
+    assert captured["message"] == "ping"
+    assert captured["history"] is None
     assert captured["session"] is fake_session
-    assert captured["allowed_vmids"] is None
     assert captured["requester_id"] == "user-1"
+
+
+@pytest.mark.asyncio
+async def test_chat_forwards_messages_as_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """帶 messages 的請求要整段轉成 history，漏傳就失去對話前文。"""
+    captured: dict[str, object] = {}
+
+    async def _fake_chat(
+        *,
+        message: str | None = None,
+        history: list[dict] | None = None,
+        session=None,
+        requester_id=None,
+    ) -> ChatResponse:
+        captured["message"] = message
+        captured["history"] = history
+        captured["session"] = session
+        captured["requester_id"] = requester_id
+        return ChatResponse(reply="ok")
+
+    monkeypatch.setattr(route, "pve_chat", _fake_chat)
+    messages = [
+        {"role": "user", "content": "列出節點"},
+        {"role": "assistant", "content": "節點正常。"},
+    ]
+    result = await route.chat(
+        ChatRequest(messages=messages),
+        type("UserStub", (), {"id": "user-1"})(),
+        object(),
+    )
+    assert result.reply == "ok"
+    assert captured["message"] is None
+    assert captured["history"] == messages
 
 
 @pytest.mark.asyncio

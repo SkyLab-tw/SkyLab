@@ -11,6 +11,9 @@ class BatchProvisionReviewRequest(BaseModel):
 
     decision: str = Field(..., pattern="^(approved|rejected)$")
     review_comment: str | None = Field(default=None, max_length=500)
+    # 畫面看到的待審 job 清單；有給時後端要和當下待審的集合比對，不一致
+    # 就拒絕審核（待審的批次可能已在審核者看畫面之後被換掉）
+    job_ids: list[uuid.UUID] | None = Field(default=None)
 
 
 class BatchProvisionTaskPublic(BaseModel):
@@ -37,6 +40,9 @@ class BatchProvisionJobSpec(BaseModel):
     ostemplate: str | None = None
     template_id: int | None = None
     vm_template_id: str | None = None
+    # 平台範本的名稱（由 vm_template_id 查 vm_templates.name）；讀取時補上，
+    # 涵蓋既有的申請，範本在回收桶裡時也查得到
+    template_name: str | None = None
     username: str | None = None
     environment_type: str | None = None
     os_info: str | None = None

@@ -17,6 +17,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
 from app.core.i18n import t
@@ -93,8 +94,7 @@ def import_group(
     規則，只是角色只收學生（``GROUP_IMPORT_ROLES``）：群組裡常有導師，整批帶
     進來會替他也建一套機器；要讓老師修課就用 Email 或 CSV 指名加入。
     """
-    if item.status != TeachingClassStatus.planning:
-        raise BadRequestError(t("teachingClasses.studentsLocked"))
+    _lock_planning_class(session, item)
     members = user_group_service.get_member_users(session=session, group_id=group_id)
     enrolled = _enrolled_user_ids(session, item.id)
     result = RosterResult()
@@ -104,8 +104,7 @@ def import_group(
             item, user, unregistered_ok=True, roles=GROUP_IMPORT_ROLES
         )
         _place(result, joinable, enrolled, user.email, user, reason)
-    _enroll(session, item, joinable)
-    result.added = len(joinable)
+    result.added = _enroll(session, item, joinable)
     session.commit()
     return result
 
@@ -141,6 +140,7 @@ def _add_planning(
     invite: bool,
     actor: Any,
 ) -> RosterResult:
+    _lock_planning_class(session, item)
     enrolled = _enrolled_user_ids(session, item.id)
     result = RosterResult()
     joinable = _resolve(session, item, emails, result, enrolled, unregistered_ok=True)
@@ -162,8 +162,7 @@ def _add_planning(
         joinable.extend(
             _resolve(session, item, taken, result, enrolled, unregistered_ok=True)
         )
-    _enroll(session, item, joinable)
-    result.added = len(joinable)
+    result.added = _enroll(session, item, joinable)
     session.commit()
     # 找不到的信箱能不能改用「先加入名單」：平台沒開放任何註冊途徑時不行
     result.invite_available = bool(
@@ -291,6 +290,46 @@ def _enrolled_user_ids(session: Session, class_id: uuid.UUID) -> set[uuid.UUID]:
     )
 
 
-def _enroll(session: Session, item: TeachingClass, users: list[User]) -> None:
+def _lock_planning_class(session: Session, item: TeachingClass) -> None:
+    """鎖住班級列並重讀狀態；不是準備中或已鎖定就拒絕。
+
+    兩個請求同時加入同一班時，後一個要等前一個 commit 才讀得到名單：
+    不加鎖的話兩邊都讀到沒有對方的學生，後 commit 的那個撞
+    ``uq_teaching_class_student`` 整批以 500 失敗。用排他列鎖和送出建機
+    （``provision_class``）一前一後：送出建機先 commit ``locked_at`` 再逐節點
+    送工作，那段期間狀態仍是 planning，只看 status 會把人加進已經預留完的
+    名單之外。SQLite 沒有列鎖，只會重讀。鎖要持有到呼叫端 commit，呼叫端
+    不可中途 commit（``roster_invite_service.invite_students`` 不 commit）。
+    """
+    session.refresh(item, with_for_update=True)
+    if item.status != TeachingClassStatus.planning or item.locked_at is not None:
+        raise BadRequestError(t("teachingClasses.studentsLocked"))
+
+
+def _enroll(session: Session, item: TeachingClass, users: list[User]) -> int:
+    """把可加入的學生寫進名單，回傳實際新增幾列。
+
+    寫入前逐筆重查名單：呼叫端讀名單和寫入之間若仍有並行插入（例如鎖
+    還沒生效的舊交易），已在名單上的學生不再重複寫入撞唯一鍵。重查仍可能
+    漏掉剛 commit 的列，所以每筆用儲存點寫入並 flush：撞上
+    ``uq_teaching_class_student`` 時只回滾這一筆，跳過已在名單上的人，
+    不讓整批（包括同批先留的待註冊帳號）一起以 500 失敗。
+    """
+    added = 0
     for user in users:
-        session.add(TeachingClassStudent(class_id=item.id, user_id=user.id))
+        existing = session.exec(
+            select(TeachingClassStudent).where(
+                TeachingClassStudent.class_id == item.id,
+                TeachingClassStudent.user_id == user.id,
+            )
+        ).first()
+        if existing is not None:
+            continue
+        try:
+            with session.begin_nested():
+                session.add(TeachingClassStudent(class_id=item.id, user_id=user.id))
+                session.flush()
+        except IntegrityError:
+            continue
+        added += 1
+    return added

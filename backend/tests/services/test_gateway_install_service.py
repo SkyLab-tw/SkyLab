@@ -158,6 +158,72 @@ def test_build_env_follows_backend_wireguard_settings() -> None:
     assert env["WG_VM_INTERFACE"] == "ens19"
 
 
+def test_build_env_includes_out_of_range_forward_ports() -> None:
+    env = svc.build_env(
+        GatewayInstallOptions(
+            ingress_interface="ens18",
+            vm_interface="ens19",
+            snat_address="10.10.0.2",
+            listen_port=51821,
+            forward_port_start=40000,
+            forward_port_end=49999,
+        ),
+        extra_forward_ports=[
+            (30001, "udp"),
+            (30000, "tcp"),
+            (40010, "tcp"),
+            (30000, "tcp"),
+        ],
+    )
+
+    assert env["FORWARD_PORT_RANGE"] == "40000:49999"
+    assert env["FORWARD_PORT_EXTRAS"] == "30000/tcp,30001/udp"
+
+
+def test_build_env_omits_forward_port_extras_when_none_or_in_range() -> None:
+    options = GatewayInstallOptions(
+        forward_port_start=40000, forward_port_end=49999
+    )
+    assert "FORWARD_PORT_EXTRAS" not in svc.build_env(options)
+    assert (
+        "FORWARD_PORT_EXTRAS"
+        not in svc.build_env(options, extra_forward_ports=[(40010, "tcp")])
+    )
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def test_install_script_is_valid_bash() -> None:
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[3] / "gateway" / "install.sh"
+    result = subprocess.run(
+        ["bash", "-n"],
+        input=script.read_bytes(),
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+
+
+def test_install_script_allows_forward_port_extras() -> None:
+    from pathlib import Path
+
+    script = (
+        Path(__file__).resolve().parents[3] / "gateway" / "install.sh"
+    ).read_text(encoding="utf-8")
+
+    assert 'FORWARD_PORT_EXTRAS="${FORWARD_PORT_EXTRAS:-}"' in script
+    assert "^([0-9]+)/(tcp|udp)$" in script
+    assert (
+        'ufw allow "${extra_port}/${extra_proto}" comment "SkyLab port forwarding"'
+        in script
+    )
+    # reserved ports 也要把範圍外仍在用的 port 加進去
+    assert "reserved_ports" in script
+    assert "FORWARD_PORT_EXTRAS" in script
+    assert "net.ipv4.ip_local_reserved_ports = ${reserved_ports}" in script
+
+
 def test_build_env_uses_configured_platform_subnet() -> None:
     env = svc.build_env(
         GatewayInstallOptions(),
@@ -222,3 +288,113 @@ def test_generated_commands_are_valid_bash(command: str) -> None:
         ["bash", "-n", "-c", command], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_start_install_sets_sftp_channel_timeout(monkeypatch) -> None:
+    # connect 的 timeout 不管之後的上傳：卡住的主機會讓 putfo 無限等著
+    class _Channel:
+        def __init__(self) -> None:
+            self.timeouts: list[float] = []
+
+        def settimeout(self, seconds: float) -> None:
+            self.timeouts.append(seconds)
+
+    channel = _Channel()
+
+    class _Sftp:
+        def get_channel(self) -> _Channel:
+            return channel
+
+        def putfo(self, _data, _name: str) -> None:
+            return None
+
+        def chmod(self, _name: str, _mode: int) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class _Client:
+        def open_sftp(self) -> _Sftp:
+            return _Sftp()
+
+        def close(self) -> None:
+            return None
+
+    sentinel = object()
+    monkeypatch.setattr(svc, "_connect", lambda _session: _Client())
+    monkeypatch.setattr(svc, "load_install_script", lambda: b"#!/bin/sh\n")
+    monkeypatch.setattr(
+        svc.ip_management_service, "get_subnet_config", lambda _session: None
+    )
+    from app.repositories import nat_rule as nat_rule_repo
+
+    monkeypatch.setattr(nat_rule_repo, "list_rules", lambda _session: [])
+    monkeypatch.setattr(
+        svc.gateway_service, "_exec", lambda _client, _command: (0, "SKYLAB_INSTALL_STARTED", "")
+    )
+    monkeypatch.setattr(svc, "_read_status", lambda *_args: sentinel)
+
+    assert svc.start_install(object(), svc.GatewayInstallOptions()) is sentinel
+    assert channel.timeouts == [svc._SFTP_UPLOAD_TIMEOUT_SECONDS]
+
+
+def test_start_install_passes_out_of_range_nat_ports_as_env(monkeypatch) -> None:
+    class _Sftp:
+        def get_channel(self):
+            return self
+
+        def settimeout(self, _seconds: float) -> None:
+            return None
+
+        def putfo(self, _data, _name: str) -> None:
+            return None
+
+        def chmod(self, _name: str, _mode: int) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class _Client:
+        def open_sftp(self) -> _Sftp:
+            return _Sftp()
+
+        def close(self) -> None:
+            return None
+
+    from types import SimpleNamespace
+
+    from app.repositories import nat_rule as nat_rule_repo
+
+    commands: list[str] = []
+
+    def fake_exec(_client, command: str, **_kwargs):
+        commands.append(command)
+        return 0, "SKYLAB_INSTALL_STARTED", ""
+
+    monkeypatch.setattr(svc, "_connect", lambda _session: _Client())
+    monkeypatch.setattr(svc, "load_install_script", lambda: b"#!/bin/sh\n")
+    monkeypatch.setattr(
+        svc.ip_management_service, "get_subnet_config", lambda _session: None
+    )
+    monkeypatch.setattr(
+        nat_rule_repo,
+        "list_rules",
+        lambda _session: [
+            SimpleNamespace(external_port=30000, protocol="tcp"),
+            SimpleNamespace(external_port=30001, protocol="udp"),
+            SimpleNamespace(external_port=40010, protocol="tcp"),
+            SimpleNamespace(external_port=30002, protocol="sctp"),
+        ],
+    )
+    monkeypatch.setattr(svc.gateway_service, "_exec", fake_exec)
+    monkeypatch.setattr(svc, "_read_status", lambda *_args: object())
+
+    svc.start_install(
+        object(),
+        GatewayInstallOptions(forward_port_start=40000, forward_port_end=49999),
+    )
+
+    assert commands
+    assert "--setenv=FORWARD_PORT_EXTRAS=30000/tcp,30001/udp" in commands[0]

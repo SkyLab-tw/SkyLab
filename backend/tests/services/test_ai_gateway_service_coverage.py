@@ -3,15 +3,19 @@
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
+from sqlalchemy import event
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, delete, select
 
 from app.core.config import settings
-from app.exceptions import BadRequestError, NotFoundError
+from app.exceptions import AppError, BadRequestError, NotFoundError
 from app.features.ai.config import settings as ai_api_settings
 from app.models import (
     USAGE_SOURCE_API_KEY,
@@ -566,3 +570,576 @@ def test_monitoring_bucket_rows_sqlite_fallback(bucket: str) -> None:
     expected = "2026-09-09 23:00:00" if bucket == "hour" else "2026-09-09 00:00:00"
     assert [row[0] for row in rows] == [expected]
     assert rows[0][1] == 1
+
+
+# ---- 日期上下限：OverflowError 轉成 422 ---------------------------------
+
+
+def test_default_usage_window_rejects_underflow_start() -> None:
+    with pytest.raises(AppError) as exc_info:
+        svc.default_usage_window(None, datetime.min.replace(tzinfo=UTC))
+    assert exc_info.value.status_code == 422
+
+    end = datetime(2026, 1, 31, tzinfo=UTC)
+    assert svc.default_usage_window(None, end) == (end - timedelta(days=30), end)
+
+
+def test_local_date_rejects_timezone_conversion_overflow() -> None:
+    with pytest.raises(AppError) as exc_info:
+        svc._local_date(
+            datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC),
+            ZoneInfo("Asia/Taipei"),
+        )
+    assert exc_info.value.status_code == 422
+    with pytest.raises(AppError):
+        svc._local_date(datetime.min.replace(tzinfo=UTC), ZoneInfo("America/New_York"))
+    assert svc._local_date(
+        datetime(2026, 9, 9, 23, 30, tzinfo=UTC), ZoneInfo("Asia/Taipei")
+    ) == date(2026, 9, 10)
+
+
+def test_daily_usage_buckets_rejects_end_date_overflow() -> None:
+    with pytest.raises(AppError) as exc_info:
+        svc._daily_usage_buckets(
+            [],
+            start_date=datetime(2026, 1, 1, tzinfo=UTC),
+            end_date=datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC),
+            zone=ZoneInfo("Asia/Taipei"),
+        )
+    assert exc_info.value.status_code == 422
+
+
+def test_monitoring_overview_rejects_previous_period_underflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(svc, "get_monitoring_stats", lambda **_kwargs: {})
+    monkeypatch.setattr(svc, "_monitoring_bucket_rows", lambda **_kwargs: [])
+    monkeypatch.setattr(svc, "_monitoring_model_rows", lambda **_kwargs: [])
+    with pytest.raises(AppError) as exc_info:
+        svc.get_monitoring_overview(
+            session=object(),  # type: ignore[arg-type]
+            start_date=datetime.min.replace(tzinfo=UTC),
+            end_date=datetime(2026, 1, 1, tzinfo=UTC),
+            compare=True,
+        )
+    assert exc_info.value.status_code == 422
+
+
+# ---- 服務層空白防護（繞過 schema 也擋得住） ------------------------------
+
+
+def test_service_rejects_whitespace_only_request_and_name() -> None:
+    with pytest.raises(BadRequestError):
+        svc.create_request(
+            session=None,  # type: ignore[arg-type]
+            request_in=AIAPIRequestCreate.model_construct(
+                purpose=" " * 10, api_key_name=" ", duration="30d"
+            ),
+            user=None,  # type: ignore[arg-type]
+        )
+    with pytest.raises(BadRequestError):
+        svc.create_request(
+            session=None,  # type: ignore[arg-type]
+            request_in=AIAPIRequestCreate.model_construct(
+                purpose="  abcdefg  ", api_key_name="ok", duration="30d"
+            ),
+            user=None,  # type: ignore[arg-type]
+        )
+    with pytest.raises(BadRequestError):
+        svc.update_credential_name(
+            session=None,  # type: ignore[arg-type]
+            credential_id=uuid.uuid4(),
+            name="   ",
+            current_user=None,
+        )
+
+
+# ---- 清單預載申請人與審核人 ----------------------------------------------
+
+
+def _sqlite_engine():
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    SQLModel.metadata.create_all(engine)
+    return engine
+
+
+def _sqlite_user(email: str, *, role: UserRole = UserRole.student) -> User:
+    return User(
+        email=email,
+        hashed_password="test",
+        full_name=email.split("@")[0],
+        role=role,
+    )
+
+
+def test_list_all_requests_preloads_user_and_reviewer() -> None:
+    engine = _sqlite_engine()
+    user_selects: list[str] = []
+
+    def _count_user_selects(conn, cursor, statement, parameters, context, executemany):
+        if "FROM user" in statement:
+            user_selects.append(statement)
+        return statement, parameters
+
+    try:
+        with engine.connect() as connection:
+            event.listen(connection, "before_cursor_execute", _count_user_selects)
+            with Session(connection) as session:
+                users = [
+                    _sqlite_user(f"preload-{index}@example.com") for index in range(3)
+                ]
+                reviewer = _sqlite_user("reviewer@example.com", role=UserRole.admin)
+                session.add_all([*users, reviewer])
+                session.commit()
+                session.add_all(
+                    [
+                        AIAPIRequest(
+                            user_id=user.id,
+                            purpose=f"預載測試用途編號 {index} 說明",
+                            api_key_name=f"key-{index}",
+                            duration="30d",
+                            reviewer_id=reviewer.id if index == 0 else None,
+                        )
+                        for index, user in enumerate(users)
+                    ]
+                )
+                session.commit()
+
+                expected_emails = {user.email for user in users}
+                second_user_id = users[1].id
+                # 丟掉插入時留在 identity map 的物件，預載才需要真的查資料庫
+                session.expunge_all()
+                user_selects.clear()
+                result = svc.list_all_requests(session=session, limit=100)
+                assert result.count == 3
+                assert {item.user_email for item in result.data} == expected_emails
+                # user 與 reviewer 各一批預載；逐列 lazy 載入會是每個申請人各一次
+                assert len(user_selects) == 2, user_selects
+
+                mine = svc.list_requests_by_user(
+                    session=session, user_id=second_user_id
+                )
+                assert [item.user_email for item in mine.data] == [
+                    "preload-1@example.com"
+                ]
+    finally:
+        engine.dispose()
+
+
+def test_review_approval_for_deleted_applicant_is_actionable() -> None:
+    engine = _sqlite_engine()
+    try:
+        with Session(engine) as session:
+            applicant = _sqlite_user("deleted-applicant@example.com")
+            reviewer = _sqlite_user("reviewer2@example.com", role=UserRole.admin)
+            session.add_all([applicant, reviewer])
+            session.commit()
+            request = AIAPIRequest(
+                user_id=applicant.id,
+                purpose="已刪除申請人的待審申請說明文字",
+                api_key_name="deleted-key",
+                duration="30d",
+            )
+            session.add(request)
+            session.commit()
+            applicant.deleted_at = datetime.now(UTC)
+            applicant.is_active = False
+            session.add(applicant)
+            session.commit()
+
+            with pytest.raises(BadRequestError):
+                svc.review_request(
+                    session=session,
+                    request_id=request.id,
+                    review_data=AIAPIRequestReview(
+                        status=AIAPIRequestStatus.approved
+                    ),
+                    reviewer=reviewer,
+                )
+            session.rollback()
+            assert (
+                session.get(AIAPIRequest, request.id).status  # type: ignore[union-attr]
+                == AIAPIRequestStatus.pending
+            )
+
+            rejected = svc.review_request(
+                session=session,
+                request_id=request.id,
+                review_data=AIAPIRequestReview(
+                    status=AIAPIRequestStatus.rejected
+                ),
+                reviewer=reviewer,
+            )
+            assert rejected.status == AIAPIRequestStatus.rejected
+    finally:
+        engine.dispose()
+
+
+def test_list_all_requests_marks_deleted_applicant() -> None:
+    """待審清單要標示申請人帳號已刪除的申請：還在清單裡，但看得出只能駁回。"""
+    engine = _sqlite_engine()
+    try:
+        with Session(engine) as session:
+            deleted = _sqlite_user("gone-applicant@example.com")
+            normal = _sqlite_user("active-applicant@example.com")
+            session.add_all([deleted, normal])
+            session.commit()
+            for applicant in (deleted, normal):
+                session.add(
+                    AIAPIRequest(
+                        user_id=applicant.id,
+                        purpose="刪除標示測試用途說明文字",
+                        api_key_name=f"key-{applicant.id.hex[:6]}",
+                        duration="30d",
+                    )
+                )
+            session.commit()
+            deleted.deleted_at = datetime.now(UTC)
+            deleted.is_active = False
+            session.add(deleted)
+            session.commit()
+
+            listed = svc.list_all_requests(
+                session=session, status=AIAPIRequestStatus.pending
+            )
+            by_user = {item.user_id: item for item in listed.data}
+            assert by_user[deleted.id].applicant_deleted is True
+            assert by_user[normal.id].applicant_deleted is False
+            assert listed.count >= 2
+    finally:
+        engine.dispose()
+
+
+def test_list_all_credentials_search_treats_like_wildcards_as_literals() -> None:
+    """憑證搜尋的底線與百分號是字面字元：user_1 不該帶出 user-1，100% 不該等同 100。"""
+    engine = _sqlite_engine()
+    try:
+        with Session(engine) as session:
+            at = datetime(2026, 9, 9, 12, tzinfo=UTC)
+            users = [
+                _sqlite_user(email)
+                for email in (
+                    "user_1@example.com",
+                    "user-1@example.com",
+                    "userA1@example.com",
+                    "percent@example.com",
+                    "plain@example.com",
+                )
+            ]
+            session.add_all(users)
+            session.commit()
+            underscore = _seed_credential_for_last_used(
+                session, users[0], prefix="ccai-user_1", created_at=at
+            )
+            _seed_credential_for_last_used(
+                session, users[1], prefix="ccai-user-1", created_at=at
+            )
+            _seed_credential_for_last_used(
+                session, users[2], prefix="ccai-userA1", created_at=at
+            )
+            percent = _seed_credential_for_last_used(
+                session, users[3], prefix="100%key", created_at=at
+            )
+            _seed_credential_for_last_used(
+                session, users[4], prefix="100key", created_at=at
+            )
+            session.commit()
+
+            found = svc.list_all_credentials(session=session, query="user_1")
+            assert [item.id for item in found.data] == [underscore.id]
+
+            found = svc.list_all_credentials(session=session, query="100%")
+            assert [item.id for item in found.data] == [percent.id]
+    finally:
+        engine.dispose()
+
+
+def test_list_proxy_calls_model_search_treats_like_wildcards_as_literals() -> None:
+    """呼叫紀錄的模型名稱搜尋同樣要把底線與百分號當字面字元。"""
+    engine = _sqlite_engine()
+    try:
+        with Session(engine) as session:
+            user = _sqlite_user("proxy-search@example.com")
+            session.add(user)
+            session.commit()
+            credential = _seed_credential_for_last_used(
+                session,
+                user,
+                prefix="ccai-proxy-search",
+                created_at=datetime(2026, 9, 9, 12, tzinfo=UTC),
+            )
+            session.commit()
+            for model_name in ("model_1", "model-1", "modelA1", "100%model", "100model"):
+                session.add(
+                    AIAPIUsage(
+                        user_id=user.id,
+                        source=USAGE_SOURCE_API_KEY,
+                        credential_id=credential.id,
+                        model_name=model_name,
+                        call_type="chat_completion",
+                        status="success",
+                        created_at=datetime(2026, 9, 9, 12, tzinfo=UTC),
+                    )
+                )
+            session.commit()
+
+            found = svc.list_proxy_calls(session=session, model_name="model_1")
+            assert found["count"] == 1
+            assert found["data"][0]["model_name"] == "model_1"
+
+            found = svc.list_proxy_calls(session=session, model_name="100%")
+            assert found["count"] == 1
+            assert found["data"][0]["model_name"] == "100%model"
+    finally:
+        engine.dispose()
+
+
+# ---- 管理員金鑰清單的最後使用時間只查本頁 ---------------------------------
+
+
+def _seed_credential_for_last_used(
+    session: Session, user: User, *, prefix: str, created_at: datetime
+) -> AIAPICredential:
+    request = AIAPIRequest(
+        user_id=user.id,
+        purpose=f"最後使用時間測試 {prefix}",
+        api_key_name=prefix,
+        duration="30d",
+        status=AIAPIRequestStatus.approved,
+    )
+    session.add(request)
+    session.flush()
+    credential = AIAPICredential(
+        user_id=user.id,
+        request_id=request.id,
+        base_url="https://example.com",
+        api_key_encrypted="enc",
+        api_key_prefix=prefix,
+        api_key_name=prefix,
+        created_at=created_at,
+    )
+    session.add(credential)
+    session.flush()
+    return credential
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def test_list_all_credentials_last_used_scoped_to_page() -> None:
+    # 頁面只顯示兩把金鑰，最後使用時間的聚合不能掃整張 ai_api_usage
+    engine = _sqlite_engine()
+    try:
+        with Session(engine) as session:
+            user = _sqlite_user("last-used@example.com")
+            session.add(user)
+            session.commit()
+            newest = _seed_credential_for_last_used(
+                session,
+                user,
+                prefix="ccai-newest",
+                created_at=datetime(2026, 9, 9, 12, tzinfo=UTC),
+            )
+            second = _seed_credential_for_last_used(
+                session,
+                user,
+                prefix="ccai-second",
+                created_at=datetime(2026, 9, 8, 12, tzinfo=UTC),
+            )
+            off_page = _seed_credential_for_last_used(
+                session,
+                user,
+                prefix="ccai-offpage",
+                created_at=datetime(2026, 9, 7, 12, tzinfo=UTC),
+            )
+            session.commit()
+
+            def _usage_row(
+                credential: AIAPICredential, created_at: datetime
+            ) -> AIAPIUsage:
+                return AIAPIUsage(
+                    user_id=user.id,
+                    source=USAGE_SOURCE_API_KEY,
+                    credential_id=credential.id,
+                    model_name="m",
+                    call_type="chat_completion",
+                    status="success",
+                    created_at=created_at,
+                )
+
+            session.add_all(
+                [
+                    _usage_row(newest, datetime(2026, 9, 9, 15, tzinfo=UTC)),
+                    _usage_row(newest, datetime(2026, 9, 9, 18, tzinfo=UTC)),
+                    _usage_row(second, datetime(2026, 9, 8, 20, tzinfo=UTC)),
+                    # 頁外金鑰的用量最多、時間也最新：若聚合沒限定本頁，
+                    # 會把這些列也掃進來
+                    _usage_row(off_page, datetime(2026, 9, 10, 9, tzinfo=UTC)),
+                    _usage_row(off_page, datetime(2026, 9, 10, 10, tzinfo=UTC)),
+                    _usage_row(off_page, datetime(2026, 9, 10, 11, tzinfo=UTC)),
+                ]
+            )
+            session.commit()
+
+            statements: list[str] = []
+
+            def _capture(
+                conn, cursor, statement, parameters, context, executemany
+            ):
+                statements.append(statement)
+                return statement, parameters
+
+            event.listen(engine, "before_cursor_execute", _capture)
+            result = svc.list_all_credentials(session=session, limit=2)
+
+            assert result.count == 3
+            assert [item.id for item in result.data] == [newest.id, second.id]
+            by_id = {item.id: item for item in result.data}
+            assert _as_utc(by_id[newest.id].last_used_at) == datetime(
+                2026, 9, 9, 18, tzinfo=UTC
+            )
+            assert _as_utc(by_id[second.id].last_used_at) == datetime(
+                2026, 9, 8, 20, tzinfo=UTC
+            )
+
+            usage_statements = [
+                statement
+                for statement in statements
+                if "ai_api_usage" in statement.lower()
+            ]
+            assert usage_statements, "最後使用時間查詢應該有查 ai_api_usage"
+            for statement in usage_statements:
+                assert "credential_id" in statement.lower()
+                assert " IN (" in statement.upper(), statement
+    finally:
+        engine.dispose()
+
+
+# ---- 監控趨勢以瀏覽器時區切桶 ------------------------------------------------
+
+
+@pytest.mark.parametrize("bucket", ["hour", "day"])
+def test_monitoring_bucket_rows_sqlite_with_zone(bucket: str) -> None:
+    engine = _sqlite_engine()
+    try:
+        with Session(engine) as session:
+            session.add(
+                AIAPIUsage(
+                    source=USAGE_SOURCE_PLATFORM,
+                    user_id=uuid.uuid4(),
+                    call_type="chat",
+                    model_name="m",
+                    input_tokens=4,
+                    output_tokens=2,
+                    status="success",
+                    # 2026-09-09 23:30 UTC = 2026-09-10 07:30 Asia/Taipei
+                    created_at=datetime(2026, 9, 9, 23, 30, tzinfo=UTC),
+                )
+            )
+            session.commit()
+            rows: list[Any] = svc._monitoring_bucket_rows(
+                session=session,
+                source=USAGE_SOURCE_PLATFORM,
+                bucket=bucket,
+                start_date=None,
+                end_date=datetime(2026, 9, 10, tzinfo=UTC),
+                zone=ZoneInfo("Asia/Taipei"),
+            )
+    finally:
+        engine.dispose()
+
+    expected = "2026-09-10 07:00:00" if bucket == "hour" else "2026-09-10 00:00:00"
+    assert [row[0] for row in rows] == [expected]
+    assert rows[0][1] == 1
+
+
+def test_monitoring_bucket_datetime_with_zone() -> None:
+    taipei = ZoneInfo("Asia/Taipei")
+    # naive 牆上時間是當地時間，要換回 UTC
+    assert svc._monitoring_bucket_datetime(
+        "2026-09-10 00:00:00", zone=taipei
+    ) == datetime(2026, 9, 9, 16, tzinfo=UTC)
+    assert svc._monitoring_bucket_datetime(
+        datetime(2026, 9, 10, 7), zone=taipei
+    ) == datetime(2026, 9, 9, 23, tzinfo=UTC)
+    # 已帶時區的值不受 zone 影響
+    assert svc._monitoring_bucket_datetime(
+        "2026-09-10T07:00:00Z", zone=taipei
+    ) == datetime(2026, 9, 10, 7, tzinfo=UTC)
+
+
+class _PostgresCapturingSession:
+    """假裝 PostgreSQL 的 session：把 _monitoring_bucket_rows 的語句留下來。"""
+
+    def __init__(self) -> None:
+        self.statements: list[Any] = []
+
+    def get_bind(self) -> Any:
+        return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+    def exec(self, statement: Any) -> Any:
+        self.statements.append(statement)
+        return SimpleNamespace(all=lambda: [])
+
+
+def test_monitoring_bucket_rows_postgres_expression_uses_zone() -> None:
+    session = _PostgresCapturingSession()
+    svc._monitoring_bucket_rows(
+        session=session,  # type: ignore[arg-type]
+        source=USAGE_SOURCE_API_KEY,
+        bucket="day",
+        start_date=None,
+        end_date=None,
+        zone=ZoneInfo("Asia/Taipei"),
+    )
+    assert len(session.statements) == 1
+    sql = str(
+        session.statements[0].compile(
+            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+        )
+    )
+    # 先用 timezone() 換成當地牆上時間，再 date_trunc，不能直接對 UTC 切日
+    assert "timezone" in sql.lower()
+    assert "date_trunc" in sql.lower()
+    assert "'Asia/Taipei'" in sql
+
+
+def test_monitoring_overview_buckets_by_browser_timezone() -> None:
+    engine = _sqlite_engine()
+    try:
+        with Session(engine) as session:
+            session.add(
+                AIAPIUsage(
+                    source=USAGE_SOURCE_PLATFORM,
+                    user_id=uuid.uuid4(),
+                    model_name="m",
+                    call_type="chat",
+                    input_tokens=1,
+                    output_tokens=1,
+                    status="success",
+                    # 台灣時間 2026-09-10 07:30，UTC 還是 9/9
+                    created_at=datetime(2026, 9, 9, 23, 30, tzinfo=UTC),
+                )
+            )
+            session.commit()
+            overview = svc.get_monitoring_overview(
+                session=session,
+                start_date=datetime(2026, 9, 9, tzinfo=UTC),
+                end_date=datetime(2026, 9, 10, tzinfo=UTC),
+                bucket="day",
+                tz="Asia/Taipei",
+            )
+    finally:
+        engine.dispose()
+
+    assert len(overview["series"]) == 1
+    assert overview["series"][0]["total_calls"] == 1
+    # 桶是「台北時間 9/10 午夜」這個瞬間，換回 UTC 是 9/9 16:00
+    assert overview["series"][0]["bucket_start"] == datetime(
+        2026, 9, 9, 16, tzinfo=UTC
+    )

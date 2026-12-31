@@ -99,7 +99,7 @@
     }
   },
   "assistant": {
-    "thinking": "none",
+    "thinking": "low",
     "max_rounds": 4,
     "timeout": 60,
     "temperature": 0.2,

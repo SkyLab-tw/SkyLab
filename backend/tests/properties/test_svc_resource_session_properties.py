@@ -18,6 +18,7 @@ from hypothesis import strategies as st
 
 from app.domain.resource_markers import RESOURCE_DELETED_MARKERS
 from app.exceptions import BadRequestError
+from app.models import TeachingClass, TeachingClassStatus
 from app.repositories import resource as resource_repo
 from app.repositories import vm_request as vm_request_repo
 from app.services.governance.lifecycle_policy import expiry_datetime
@@ -47,6 +48,21 @@ personal_resources = st.builds(
     teaching_class_id=st.just(None),
     request_id=st.just(None),
 )
+class_resources = st.builds(
+    SimpleNamespace,
+    teaching_class_id=st.uuids(),
+    request_id=st.just(None),
+)
+
+
+class _ClassSession:
+    """只實作 ``start_window_state`` 查班級狀態需要的 ``get``。"""
+
+    def __init__(self, teaching_class: SimpleNamespace | None) -> None:
+        self.teaching_class = teaching_class
+
+    def get(self, model: object, _key: object) -> SimpleNamespace | None:
+        return self.teaching_class if model is TeachingClass else None
 
 
 def _utc(value: datetime) -> datetime:
@@ -91,7 +107,7 @@ def test_start_window_state_follows_the_approved_window(
 def test_class_machines_ignore_request_windows(
     request: SimpleNamespace | None, class_id: object
 ) -> None:
-    """課堂機器不受申請時段限制，不論申請單寫了什麼。"""
+    """班級為 active 時，課堂機器不受申請時段限制，不論申請單寫了什麼。"""
     resource = SimpleNamespace(teaching_class_id=class_id, request_id=None)
     with mock.patch.object(rs, "_utc_now", return_value=NOW):
         assert rs.start_window_state(
@@ -99,14 +115,29 @@ def test_class_machines_ignore_request_windows(
             vmid=101,
             db_resource=resource,
             latest_request=request,
+            teaching_class_status=TeachingClassStatus.active,
         ) == (None, None, None)
 
 
-@given(request=requests, resource=st.one_of(st.none(), personal_resources))
+@given(
+    request=requests,
+    resource=st.one_of(st.none(), personal_resources, class_resources),
+    class_status=st.one_of(st.sampled_from(list(TeachingClassStatus)), st.none()),
+)
 def test_start_check_agrees_with_the_card(
-    request: SimpleNamespace | None, resource: SimpleNamespace | None
+    request: SimpleNamespace | None,
+    resource: SimpleNamespace | None,
+    class_status: TeachingClassStatus | None,
 ) -> None:
-    """按下開機時的檢查與卡片上的「能不能開」（start_blocked_reason）結果一致。"""
+    """按下開機時的檢查與卡片上的「能不能開」（start_blocked_reason）結果一致。
+
+    包含課堂機器：班級不是 active（含查不到班級）時兩側都擋下，active 時
+    不受申請時段限制。``class_status`` 為 None 表示 ``session.get`` 查不到班級。
+    """
+    teaching_class = (
+        None if class_status is None else SimpleNamespace(status=class_status)
+    )
+    session = _ClassSession(teaching_class)
     with (
         mock.patch.object(rs, "_utc_now", return_value=NOW),
         mock.patch.object(resource_repo, "get_resource_by_vmid", return_value=resource),
@@ -115,16 +146,16 @@ def test_start_check_agrees_with_the_card(
         ),
     ):
         reason, _s, _e = rs.start_window_state(
-            session=None,  # type: ignore[arg-type]
+            session=session,  # type: ignore[arg-type]
             vmid=101,
             db_resource=resource,
             latest_request=request,
         )
         if reason is None:
-            rs._enforce_start_window(session=None, vmid=101)  # type: ignore[arg-type]
+            rs._enforce_start_window(session=session, vmid=101)  # type: ignore[arg-type]
         else:
             with pytest.raises(BadRequestError):
-                rs._enforce_start_window(session=None, vmid=101)  # type: ignore[arg-type]
+                rs._enforce_start_window(session=session, vmid=101)  # type: ignore[arg-type]
 
 
 # ── 自動關機與到期提醒 ────────────────────────────────────────────────────
@@ -137,7 +168,9 @@ policies = st.builds(
 session_resources = st.builds(
     SimpleNamespace,
     auto_stop_at=st.one_of(st.none(), moments),
-    auto_stop_reason=st.sampled_from([None, "practice_quota", "window_grace"]),
+    auto_stop_reason=st.sampled_from(
+        [None, "ttl_expired", "idle", "practice_quota", "window_grace"]
+    ),
     request_id=st.just(None),
     expiry_date=st.one_of(
         st.none(), st.integers(-5, 40).map(lambda d: NOW.date() + timedelta(days=d))

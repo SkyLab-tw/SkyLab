@@ -24,10 +24,12 @@ from app.models import (
     AlertScope,
     GovernanceConfig,
     MiningIncident,
+    MiningIncidentStatus,
     ProxmoxConnection,
     ProxmoxNode,
     Resource,
     User,
+    UserRole,
 )
 from app.services.monitoring import alert_service
 from app.services.security import mining_service
@@ -47,6 +49,7 @@ def lite_engine() -> Iterator[sa.Engine]:
             AlertEvent.__table__,  # type: ignore[attr-defined]
             GovernanceConfig.__table__,  # type: ignore[attr-defined]
             MiningIncident.__table__,  # type: ignore[attr-defined]
+            Resource.__table__,  # type: ignore[attr-defined]
         ],
     )
     with Session(engine) as session:
@@ -79,6 +82,29 @@ def _run_tick(
         alert_service.proxmox_service,
         "collect_monitoring_snapshot",
         lambda: _snapshot(resources),
+    )
+    return alert_service.process_resource_alerts()
+
+
+def _run_tick_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+    engine: sa.Engine,
+    nodes: list[dict[str, Any]],
+    resources: list[dict[str, Any]],
+    *,
+    failed_connections: int = 0,
+) -> int:
+    monkeypatch.setattr(alert_service, "engine", engine)
+    monkeypatch.setattr(alert_service._tick_state, "last_run_monotonic", None)
+    monkeypatch.setattr(
+        alert_service.proxmox_service,
+        "collect_monitoring_snapshot",
+        lambda: SimpleNamespace(
+            nodes=nodes,
+            resources=resources,
+            failed_connections=failed_connections,
+            total_connections=2,
+        ),
     )
     return alert_service.process_resource_alerts()
 
@@ -134,11 +160,86 @@ def test_tick_opens_and_resolves_alerts_per_connection(
     assert _open_alerts(lite_engine) == set()
 
 
+def test_node_alert_resolves_when_node_disappears(
+    monkeypatch: pytest.MonkeyPatch, lite_engine: sa.Engine
+) -> None:
+    hot_node = {"node": "a1", "status": "online", "cpu": 0.99, "maxcpu": 4}
+    assert _run_tick_snapshot(monkeypatch, lite_engine, [hot_node], []) == 1
+    assert _open_alerts(lite_engine) == {(1, "a1")}
+
+    # 節點還在清單中但離線：維持開啟，不因樣本缺漏解除
+    _run_tick_snapshot(monkeypatch, lite_engine, [{"node": "a1", "status": "offline"}], [])
+    assert _open_alerts(lite_engine) == {(1, "a1")}
+
+    # 有連線失敗時不猜節點已移除
+    _run_tick_snapshot(monkeypatch, lite_engine, [], [], failed_connections=1)
+    assert _open_alerts(lite_engine) == {(1, "a1")}
+
+    # 節點已移除且所有連線都查成功：解除
+    _run_tick_snapshot(monkeypatch, lite_engine, [], [])
+    assert _open_alerts(lite_engine) == set()
+
+
+def test_mining_vm_alert_stays_open_until_incident_closes(
+    monkeypatch: pytest.MonkeyPatch, lite_engine: sa.Engine
+) -> None:
+    with Session(lite_engine) as session:
+        user = User(email="owner@x.edu", hashed_password="x", role=UserRole.student)
+        session.add(user)
+        session.flush()
+        # 未結案判斷要對得到現在這台機器：資源列同擁有者、建於事件偵測之前，
+        # 否則事件會被當成前一台機器的舊事件，告警不該維持開啟。
+        session.add(
+            Resource(
+                vmid=100,
+                user_id=user.id,
+                environment_type="vm",
+                created_at=NOW - timedelta(days=1),
+            )
+        )
+        session.add(
+            MiningIncident(
+                vmid=100,
+                user_id=user.id,
+                node="a1",
+                resource_type="qemu",
+                avg_cpu=99.0,
+                window_hours=6,
+                status=MiningIncidentStatus.detected,
+                detected_at=NOW,
+            )
+        )
+        session.commit()
+
+    hot = {"status": "running", "cpu": 0.99, "mem": 1, "maxmem": 100}
+    cool = {"status": "running", "cpu": 0.05, "mem": 1, "maxmem": 100}
+    assert _run_tick(monkeypatch, lite_engine, [{"vmid": 100, "node": "a1", **hot}]) == 1
+    assert _open_alerts(lite_engine) == {(1, "100")}
+
+    # 挖礦事件未結案：CPU 回落也不解除，留給管理員審核
+    _run_tick(monkeypatch, lite_engine, [{"vmid": 100, "node": "a1", **cool}])
+    assert _open_alerts(lite_engine) == {(1, "100")}
+
+    with Session(lite_engine) as session:
+        incident = session.exec(select(MiningIncident)).first()
+        assert incident is not None
+        incident.status = MiningIncidentStatus.dismissed
+        session.add(incident)
+        session.commit()
+
+    # 事件結案後同一低用量樣本才解除
+    _run_tick(monkeypatch, lite_engine, [{"vmid": 100, "node": "a1", **cool}])
+    assert _open_alerts(lite_engine) == set()
+
+
 def test_alert_email_names_the_cluster(
     monkeypatch: pytest.MonkeyPatch, lite_engine: sa.Engine
 ) -> None:
     sent: list[dict[str, str]] = []
     monkeypatch.setattr(alert_service, "list_active_admin_emails", lambda s: ["a@x.edu"])
+    monkeypatch.setattr(
+        alert_service, "settings", SimpleNamespace(emails_enabled=True)
+    )
     monkeypatch.setattr(alert_service, "send_email", lambda **kw: sent.append(kw))
     alert = AlertEvent(
         scope=AlertScope.vm,
@@ -216,7 +317,10 @@ def test_alerts_api_returns_connection_name(
 
 def test_mining_alert_carries_vm_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     added: list[Any] = []
-    session = SimpleNamespace(add=added.append)
+    session = SimpleNamespace(
+        add=added.append,
+        exec=lambda *args, **kwargs: SimpleNamespace(first=lambda: None),
+    )
     monkeypatch.setattr(
         alert_service.proxmox_node_repo,
         "get_node_by_name",

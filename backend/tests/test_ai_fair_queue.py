@@ -475,6 +475,116 @@ async def test_wait_budget_is_not_reset_on_requeue() -> None:
     assert queue.waiting == queue.active == 0
 
 
+async def test_requeued_after_rate_limit_keeps_its_round() -> None:
+    """上游 429 重排的請求沿用原輪次，不該排到其他人的第一個請求後面。"""
+    vt = VirtualTime()
+    queue = make_queue(vt, 60)
+    ticket = queue.ticket("A", user="u0")
+    first = await queue.acquire(ticket)
+    assert ticket.tag == 1
+    queue.rate_limited(first, "1")
+    others = [
+        asyncio.create_task(queue.acquire(queue.ticket("A", user=f"u{i}")))
+        for i in range(1, 4)
+    ]
+    retry = asyncio.create_task(queue.acquire(ticket))
+    await drain()
+    assert queue.waiting == 4
+    # probe 要同時等冷卻（1 秒）與放行間隔：首筆放行把
+    # next_release_at 推到 60/54≈1.11 秒，只推進冷卻還不放行
+    await vt.advance(2)
+    await drain()
+    assert retry.done()
+    probe = retry.result()
+    assert probe.probe and not any(task.done() for task in others)
+    probe.release()
+    await vt.advance(10)
+    for task in others:
+        task.result().release()
+    assert queue.waiting == queue.active == 0
+
+
+async def test_requeued_after_rate_limit_keeps_its_round_with_sibling_waiting() -> None:
+    """同一使用者另有請求在排隊時，收到 429 重排的請求仍沿用原輪次。
+
+    u0 的第一個請求已放行（輪次 1）、第二個請求在排隊（輪次 2），u1 的
+    請求在排隊（輪次 1）。第一個請求收到 429 後重排時若重算輪次，會排到
+    輪次 2 的請求後面；正確行為是仍是輪次 1，恢復後先當 probe 放行。
+    """
+    vt = VirtualTime()
+    queue = make_queue(vt, 60)
+    ticket = queue.ticket("A", user="u0")
+    first = await queue.acquire(ticket)
+    assert ticket.tag == 1
+    second_ticket = queue.ticket("A", user="u0")
+    second = asyncio.create_task(queue.acquire(second_ticket))
+    other_ticket = queue.ticket("A", user="u1")
+    other = asyncio.create_task(queue.acquire(other_ticket))
+    await drain()
+    assert queue.waiting == 2
+    assert second_ticket.tag == 2 and other_ticket.tag == 1
+    queue.rate_limited(first, "1")
+    retry = asyncio.create_task(queue.acquire(ticket))
+    await drain()
+    assert queue.waiting == 3
+    assert ticket.tag == 1
+    # probe 要同時等冷卻（1 秒）與放行間隔：首筆放行把
+    # next_release_at 推到 60/54≈1.11 秒，只推進冷卻還不放行
+    await vt.advance(2)
+    await drain()
+    assert retry.done()
+    probe = retry.result()
+    assert probe.probe and not second.done() and not other.done()
+    probe.release()
+    await vt.advance(10)
+    await drain()
+    assert second.done() and other.done()
+    second.result().release()
+    other.result().release()
+    assert queue.waiting == queue.active == 0
+
+
+async def test_cancelled_waiter_gives_back_its_round() -> None:
+    """排隊中取消的請求不算用掉一輪：重送應排在別人的第二個請求之前。"""
+    vt = VirtualTime()
+    queue = make_queue(vt, 60)
+    releases = Releases(queue, vt)
+    head = releases.submit(user="X", label="X")
+    await drain()
+    a1 = releases.submit(user="A", label="A1")
+    b1 = releases.submit(user="B", label="B1")
+    b2 = releases.submit(user="B", label="B2")
+    await drain()
+    assert queue.waiting == 3
+    a1.cancel()
+    await asyncio.gather(a1, return_exceptions=True)
+    assert queue.waiting == 2
+    a2 = releases.submit(user="A", label="A2")
+    await drain()
+    await vt.advance(30)
+    await asyncio.gather(head, b1, b2, a2)
+    assert [label for _, _, label in releases.log] == ["X", "B1", "A2", "B2"]
+
+
+async def test_timed_out_waiter_gives_back_its_round() -> None:
+    """排隊逾時同樣退回輪次，下一個請求從原輪次重新起算。"""
+    vt = VirtualTime()
+    queue = make_queue(vt, capacity=600, seats=1, timeout=10)
+    holder = await queue.acquire(queue.ticket("A", user="long"))
+    waiter = asyncio.create_task(queue.acquire(queue.ticket("A", user="A")))
+    await drain()
+    assert queue._models["A"].user_tags["A"] == 1
+    await vt.advance(10)
+    with pytest.raises(relay.AdmissionRejected, match="timeout"):
+        await asyncio.gather(waiter)
+    assert queue._models["A"].user_tags["A"] == 0
+    holder.release()
+    ticket = queue.ticket("A", user="A")
+    lease = await queue.acquire(ticket)
+    assert ticket.tag == 1
+    lease.release()
+
+
 async def test_bounded_backoff_and_cooldown_never_shortened(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -720,8 +830,9 @@ async def test_overloaded_retry_after_with_limited_and_unlimited_waiting() -> No
         "A",
         "F",
     }
-    retry_after = queue._overloaded_retry_after()
-    assert isinstance(retry_after, int) and 1 <= retry_after <= 120
+    # 有限模型 A 有 2 個在等、間隔 60/54 秒：ceil(2 × 60/54) = 3；
+    # 不限速模型 F 的 2 個等待者不列入分子，否則會算成 ceil(4 × 60/54) = 5
+    assert queue._overloaded_retry_after() == 3
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)

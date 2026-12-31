@@ -100,7 +100,7 @@ def test_apply_nat_rule_logs_when_compensation_delete_fails(
 
     with pytest.raises(ProxmoxError, match="gateway unreachable"):
         nat_service.apply_nat_rule(
-            session=object(),
+            session=SimpleNamespace(get=lambda *_a, **_k: SimpleNamespace(vmid=150)),
             vmid=150,
             vm_ip="10.0.0.5",
             external_port=18080,

@@ -147,11 +147,19 @@ def test_placement_capacities_lose_gpu_slot_for_pending_change(
     monkeypatch.setattr(policy, "get_overcommit_ratios", lambda _s: (1.0, 1.0))
     monkeypatch.setattr(policy, "get_memory_overcommit_ratio", lambda _s: 1.0)
     now = datetime.now(UTC)
-    monkeypatch.setattr(
-        gas,
-        "get_gpu_free_slots_by_node",
-        lambda _reservations=None: {"pve-a": 1},
-    )
+    seen_reservations: list[list[tuple[tuple, int]]] = []
+
+    def free_slots_by_node(reservations=None):
+        seen_reservations.append(list(reservations or []))
+        # pve-a 上 gpu0 有 2 個空位，扣掉傳進來的預留張數
+        reserved = sum(
+            count
+            for (_connection_id, node, mapping_id, _profile), count in reservations or []
+            if node == "pve-a" and mapping_id == "gpu0"
+        )
+        return {"pve-a": 2 - reserved}
+
+    monkeypatch.setattr(gas, "get_gpu_free_slots_by_node", free_slots_by_node)
 
     def gpu_slots() -> int:
         capacities = placement_service._live_capacities(
@@ -163,6 +171,8 @@ def test_placement_capacities_lose_gpu_slot_for_pending_change(
     assert gpu_slots() == 2
     _approved_gpu_change(session)
     assert gpu_slots() == 1
+    # 預留必須從申請單算出：節點 pve-a、mapping gpu0、未指定 profile、1 張
+    assert seen_reservations == [[((None, "pve-a", "gpu0", None), 1)]]
 
 
 # ------------------------------------------------------- provisioning check
@@ -175,43 +185,68 @@ def test_build_gpu_hostpci_rejects_when_reservation_takes_last_slot(
     # 標了 real_gpu_reservations：conftest 沒有換掉 reserved_total
     assert gas.reserved_total is _REAL_RESERVED_TOTAL
     detail = SimpleNamespace(
-        available_count=1, used_count=1, capacity_count=2, profiles=[]
+        available_count=1,
+        used_count=1,
+        capacity_count=2,
+        profiles=[],
+        has_mdev=False,
     )
+    mapping_calls: list[str | None] = []
+
+    def get_gpu_mapping(mapping_id: str, *, node: str | None = None):
+        assert mapping_id == "gpu0"
+        mapping_calls.append(node)
+        if node is None:
+            raise AssertionError("node-blind mapping lookup")
+        return detail
+
     monkeypatch.setattr(
         provisioning_service,
         "gpu_service",
         SimpleNamespace(
-            is_valid_mapping_id=lambda _m: True, get_gpu_mapping=lambda _m: detail
+            is_valid_mapping_id=lambda _m: True,
+            get_gpu_mapping=get_gpu_mapping,
+            invalidate_caches=lambda: None,
         ),
     )
-    asked: list[str] = []
+    monkeypatch.setattr(
+        provisioning_service, "get_connection_id_for_node", lambda _node: 1
+    )
+    asked: list[tuple[str, str | None, int | None]] = []
+    reserved_value = 1
 
-    def reserved_total(mapping_id: str) -> int:
-        asked.append(mapping_id)
-        return 1
+    def reserved_total(
+        mapping_id: str, *, node: str | None = None, connection_id: int | None = None
+    ) -> int:
+        asked.append((mapping_id, node, connection_id))
+        return reserved_value
 
     monkeypatch.setattr(gas, "reserved_total", reserved_total)
 
     with pytest.raises(ProxmoxError) as exc:
-        provisioning_service._build_gpu_hostpci("gpu0", None)
+        provisioning_service._build_gpu_hostpci("gpu0", None, node="a1")
 
     # 訊息的已用數含預留（PVE 已用 1＋預留 1），才看得出是被預留擋下
     assert exc.value.message == t(
         "provisioning.gpu_no_available_quota", mapping_id="gpu0", used=2, capacity=2
     )
-    assert asked == ["gpu0"]
+    assert asked == [("gpu0", "a1", 1)]
+    assert mapping_calls == ["a1"]
 
     # 已用＋預留超過容量時，訊息的已用數以容量為上限
-    monkeypatch.setattr(gas, "reserved_total", lambda _mapping_id: 5)
+    reserved_value = 5
     with pytest.raises(ProxmoxError) as exc:
-        provisioning_service._build_gpu_hostpci("gpu0", None)
+        provisioning_service._build_gpu_hostpci("gpu0", None, node="a1")
     assert exc.value.message == t(
         "provisioning.gpu_no_available_quota", mapping_id="gpu0", used=2, capacity=2
     )
+    assert asked == [("gpu0", "a1", 1)] * 2
 
     # 沒有預留時同一張卡照常可以掛
-    monkeypatch.setattr(gas, "reserved_total", lambda _mapping_id: 0)
-    assert provisioning_service._build_gpu_hostpci("gpu0", None) == "mapping=gpu0"
+    reserved_value = 0
+    assert provisioning_service._build_gpu_hostpci("gpu0", None, node="a1") == "mapping=gpu0"
+    assert asked == [("gpu0", "a1", 1)] * 3
+    assert mapping_calls == ["a1"] * 3
 
 
 @pytest.mark.real_gpu_reservations
@@ -275,6 +310,7 @@ def test_node_scoped_provisioning_does_not_use_cross_cluster_mapping(
         SimpleNamespace(
             is_valid_mapping_id=lambda _mapping_id: True,
             get_gpu_mapping=get_gpu_mapping,
+            invalidate_caches=lambda: None,
         ),
     )
     monkeypatch.setattr(
@@ -484,7 +520,9 @@ def test_ai_recommendation_gpu_options_subtract_pending_changes(
     )
     _approved_gpu_change(session)
 
-    [option] = options_service.resolve_chat_gpu_options(request, session)
+    [option] = options_service.resolve_recommend_gpu_options(
+        request, session, requires_gpu=True
+    )
 
     assert option["mapping_id"] == "gpu0"
     assert option["available_count"] == 1

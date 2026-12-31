@@ -87,7 +87,7 @@ async def test_init_without_backend_package_nonfatal_warns(
 async def test_ping_failure_nonfatal_logs_and_enters_cooldown(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(client, "ConnectionPool", _Pool)
+    monkeypatch.setattr(client, "BlockingConnectionPool", _Pool)
     monkeypatch.setattr(client, "Redis", _PingFailRedis)
     monkeypatch.setattr(client, "redis_failures_are_fatal", lambda: False)
 

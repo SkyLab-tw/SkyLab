@@ -49,6 +49,7 @@ class FakeWs:
         self.sent: list[str] = []
         self.closed_with: list[int] = []
         self.accepted = False
+        self.receive_calls = 0
 
     async def accept(self) -> None:
         self.accepted = True
@@ -59,6 +60,7 @@ class FakeWs:
         self.sent.append(text)
 
     async def receive(self) -> dict[str, Any]:
+        self.receive_calls += 1
         item = self.script.pop(0) if self.script else None
         if item is None:
             await asyncio.sleep(3600)
@@ -127,11 +129,29 @@ async def test_wait_for_client_returns_immediately_when_interval_elapsed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(jobs_ws, "_SNAPSHOT_INTERVAL_SECONDS", 0.0)
-    ws = FakeWs()
+    # 腳本第一筆是斷線：若 _wait_for_client 讀了 client 就會拋
+    # WebSocketDisconnect，腳本也被取走，兩者都不該發生。
+    script = [{"type": "websocket.disconnect", "code": 1000}]
+    ws = FakeWs(script)
+    # 間隔已到就直接返回、不進入等待：直接監看 wait_for 是否被呼叫，
+    # 因為 timeout<=0 時 wait_for 會在 receive() 本體執行前就取消，
+    # 只看 receive 呼叫次數抓不到「沒檢查間隔就進等待」的退化。
+    wait_for_calls: list[float | None] = []
+    real_wait_for = asyncio.wait_for
 
-    await asyncio.wait_for(jobs_ws._wait_for_client(cast(WebSocket, ws)), timeout=2)
+    async def spy_wait_for(
+        awaitable: Any, timeout: float | None = None
+    ) -> Any:
+        wait_for_calls.append(timeout)
+        return await real_wait_for(awaitable, timeout)
 
-    assert ws.script == []
+    monkeypatch.setattr(asyncio, "wait_for", spy_wait_for)
+
+    await jobs_ws._wait_for_client(cast(WebSocket, ws))
+
+    assert wait_for_calls == []
+    assert ws.receive_calls == 0
+    assert ws.script == script
 
 
 async def test_reminders_are_cached_between_refresh_rounds(
@@ -174,3 +194,56 @@ async def test_close_failure_after_error_is_ignored(
     )
 
     assert ws.closed_with == [1011]
+
+
+async def test_lang_query_param_overrides_browser_language(
+    monkeypatch: pytest.MonkeyPatch, session: FakeSession
+) -> None:
+    """網址帶 lang=ja 時，經 threadpool 輪詢看到的語言要是 ja，而不是瀏覽器語言。"""
+    from app.core.i18n import get_current_language
+    from app.core.request_context import RequestContext, set_request_context
+
+    seen: list[str] = []
+
+    def fake_poll_once(
+        user_id: uuid.UUID, token_version: int, *, include_reminders: bool
+    ) -> Snap:
+        seen.append(get_current_language())
+        return Snap(1, None)
+
+    monkeypatch.setattr(jobs_ws, "_poll_once", fake_poll_once)
+    ws = FakeWs([None, {"type": "websocket.disconnect", "code": 1000}])
+    ws.query_params = {"lang": "ja"}  # type: ignore[attr-defined]
+    try:
+        await asyncio.wait_for(
+            jobs_ws.jobs_ws_proxy(cast(WebSocket, ws), token="t"), timeout=2
+        )
+    finally:
+        set_request_context(RequestContext())
+
+    assert seen and all(language == "ja" for language in seen)
+
+
+async def test_without_lang_param_language_is_unchanged(
+    monkeypatch: pytest.MonkeyPatch, session: FakeSession
+) -> None:
+    from app.core.i18n import get_current_language
+    from app.core.request_context import RequestContext, set_request_context
+
+    set_request_context(RequestContext(language="en"))
+    seen: list[str] = []
+
+    def fake_poll_once(
+        user_id: uuid.UUID, token_version: int, *, include_reminders: bool
+    ) -> Snap:
+        seen.append(get_current_language())
+        return Snap(1, None)
+
+    monkeypatch.setattr(jobs_ws, "_poll_once", fake_poll_once)
+    ws = FakeWs([None, {"type": "websocket.disconnect", "code": 1000}])
+
+    await asyncio.wait_for(
+        jobs_ws.jobs_ws_proxy(cast(WebSocket, ws), token="t"), timeout=2
+    )
+
+    assert seen and all(language == "en" for language in seen)

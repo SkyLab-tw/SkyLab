@@ -1,11 +1,12 @@
 """管理員不可透過 PATCH /users/{id} 停用自己或變更自己的角色，也不可拿掉最後一位管理員。"""
 
 import uuid
-from unittest.mock import MagicMock
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import Session
+from sqlmodel import Session, SQLModel, create_engine
 
 from app.core.config import settings
 from app.exceptions import BadRequestError
@@ -80,56 +81,87 @@ def test_superuser_can_deactivate_another_user(
     assert r.json()["is_active"] is False
 
 
-def _admin(active: bool = True) -> User:
+def _make_user(role: UserRole = UserRole.admin, active: bool = True) -> User:
     return User(
         id=uuid.uuid4(),
         email=f"{uuid.uuid4().hex}@example.com",
         hashed_password="x",
-        role=UserRole.admin,
+        role=role,
         is_active=active,
     )
 
 
-def _session_with_other_admins(count: int) -> MagicMock:
-    session = MagicMock()
-    session.exec.return_value.one.return_value = count
-    return session
+def _admin(active: bool = True) -> User:
+    return _make_user(role=UserRole.admin, active=active)
+
+
+@contextmanager
+def _session_with_users(*users: User) -> Iterator[Session]:
+    """隔離的 SQLite：查詢條件真的對資料表執行，不寫死回傳值。"""
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}
+    )
+    SQLModel.metadata.create_all(engine, tables=[User.__table__])
+    with Session(engine) as session:
+        session.add_all(users)
+        session.commit()
+        yield session
+    engine.dispose()
 
 
 @pytest.mark.parametrize(
     ("deactivating", "role_changed"), [(True, False), (False, True)]
 )
+@pytest.mark.parametrize(
+    "other",
+    [
+        pytest.param(None, id="only_self"),
+        pytest.param("inactive_admin", id="inactive_admin_does_not_count"),
+        pytest.param("teacher", id="teacher_does_not_count"),
+    ],
+)
 def test_last_active_admin_cannot_lose_admin_rights(
-    deactivating: bool, role_changed: bool
+    deactivating: bool, role_changed: bool, other: str | None
 ) -> None:
-    with pytest.raises(BadRequestError) as exc_info:
-        user_service._ensure_not_removing_last_admin(
-            session=_session_with_other_admins(0),
-            db_user=_admin(),
-            deactivating=deactivating,
-            role_changed=role_changed,
-        )
+    me = _admin()
+    others = []
+    if other == "inactive_admin":
+        others.append(_admin(active=False))
+    elif other == "teacher":
+        others.append(_make_user(role=UserRole.teacher))
+    with _session_with_users(me, *others) as session:
+        with pytest.raises(BadRequestError) as exc_info:
+            user_service._ensure_not_removing_last_admin(
+                session=session,
+                db_user=me,
+                deactivating=deactivating,
+                role_changed=role_changed,
+            )
     assert exc_info.value.message != "user.lastAdminLocked"
 
 
 def test_admin_can_be_demoted_when_another_admin_remains() -> None:
-    user_service._ensure_not_removing_last_admin(
-        session=_session_with_other_admins(1),
-        db_user=_admin(),
-        deactivating=True,
-        role_changed=True,
-    )
+    me = _admin()
+    with _session_with_users(me, _admin()) as session:
+        user_service._ensure_not_removing_last_admin(
+            session=session,
+            db_user=me,
+            deactivating=True,
+            role_changed=True,
+        )
 
 
 def test_last_admin_guard_skips_unrelated_changes() -> None:
-    session = _session_with_other_admins(0)
-    user_service._ensure_not_removing_last_admin(
-        session=session, db_user=_admin(), deactivating=False, role_changed=False
-    )
-    user_service._ensure_not_removing_last_admin(
-        session=session,
-        db_user=_admin(active=False),
-        deactivating=True,
-        role_changed=True,
-    )
-    session.exec.assert_not_called()
+    me = _admin()
+    with _session_with_users(me) as session:
+        # 只有本人時若真的去計數會得到 0 而拒絕；不相關變更與已停用
+        # 的帳號都應直接放行，證明沒有走到計數。
+        user_service._ensure_not_removing_last_admin(
+            session=session, db_user=me, deactivating=False, role_changed=False
+        )
+        user_service._ensure_not_removing_last_admin(
+            session=session,
+            db_user=_make_user(active=False),
+            deactivating=True,
+            role_changed=True,
+        )

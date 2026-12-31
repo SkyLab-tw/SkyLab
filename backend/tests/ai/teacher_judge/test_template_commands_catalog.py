@@ -5,6 +5,9 @@ Shared fixtures live in tests.ai.teacher_judge.helpers.
 
 from __future__ import annotations
 
+import logging
+
+import pytest
 from sqlmodel import Session, SQLModel, create_engine
 
 from app.ai.teacher_judge import rubric_normalization
@@ -120,7 +123,8 @@ def test_cross_template_catalog_includes_generic_controlled_command() -> None:
     assert general.template_key == "linux"
     assert general.requires_confirmation is True
     assert "平台已登錄的通用唯讀診斷能力" in general.description
-    assert "依檢查目的選擇 Linux 或 Windows" in general.description
+    assert "依檢查目的選擇 Linux 常見 CLI" in general.description
+    assert "Windows" not in general.description
     assert "絕對檔案路徑" in general.description
     assert "stdout" in general.description
     assert "stderr" in general.description
@@ -191,6 +195,74 @@ def test_validate_generic_command_applies_platform_timeout_default() -> None:
     }
 
 
+def test_validate_generic_command_coerces_string_timeout() -> None:
+    items = validate_check_steps(
+        "linux",
+        [
+            {
+                "check_steps": [
+                    {
+                        "template_key": "linux",
+                        "command_key": "system.run_command",
+                        "parameters": {
+                            "argv": ["grep", "ok", "/home/student/main.log"],
+                            "timeout_seconds": "120",
+                        },
+                    }
+                ]
+            }
+        ],
+        [GENERAL_COMMAND],
+    )
+
+    parameters = items[0]["check_steps"][0]["parameters"]
+    assert parameters["timeout_seconds"] == 120
+    assert isinstance(parameters["timeout_seconds"], int)
+
+
+def test_validate_generic_command_coerces_float_timeout() -> None:
+    items = validate_check_steps(
+        "linux",
+        [
+            {
+                "check_steps": [
+                    {
+                        "template_key": "linux",
+                        "command_key": "system.run_command",
+                        "parameters": {
+                            "argv": ["grep", "ok", "/home/student/main.log"],
+                            "timeout_seconds": 60.0,
+                        },
+                    }
+                ]
+            }
+        ],
+        [GENERAL_COMMAND],
+    )
+
+    assert items[0]["check_steps"][0]["parameters"]["timeout_seconds"] == 60
+
+
+def test_validate_other_command_removes_uncoercible_timeout() -> None:
+    items = validate_check_steps(
+        "python",
+        [
+            {
+                "check_steps": [
+                    {
+                        "template_key": "python",
+                        "command_key": "python.version",
+                        "parameters": {"timeout_seconds": "abc"},
+                    }
+                ]
+            }
+        ],
+        [_python_version_command()],
+    )
+
+    assert "timeout_seconds" not in items[0]["check_steps"][0]["parameters"]
+
+
 def test_validate_check_steps_reports_model_owned_unknown_command() -> None:
     result = validate_check_steps_with_issues(
         "linux",
@@ -209,6 +281,38 @@ def test_validate_check_steps_reports_model_owned_unknown_command() -> None:
     assert [(issue.owner, issue.item_id, issue.code) for issue in result.issues] == [
         ("model", "item-cpu", "unknown_command")
     ]
+
+
+def test_validate_check_steps_logs_dropped_step(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        result = validate_check_steps_with_issues(
+            "linux",
+            [
+                {
+                    "id": "item-cpu",
+                    "check_steps": [
+                        {"template_key": "linux", "command_key": "invented.cpu"},
+                        {
+                            "template_key": "linux",
+                            "command_key": "system.run_command",
+                            "parameters": {"argv": ["pwd"]},
+                        },
+                    ],
+                }
+            ],
+            [GENERAL_COMMAND],
+        )
+
+    assert len(result.items[0]["check_steps"]) == 1
+    assert [issue.code for issue in result.issues] == ["unknown_command"]
+    assert any(
+        record.levelno == logging.WARNING
+        and "item-cpu" in record.getMessage()
+        and "unknown_command" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_normalize_repairs_flattened_system_command_shape() -> None:
@@ -284,6 +388,113 @@ def test_normalize_converges_uncatalogued_readonly_argv_to_general_command() -> 
         "argv": ["jq", "--version"],
         "timeout_seconds": 30,
     }
+
+
+def test_normalize_reports_dropped_step_instead_of_looking_complete() -> None:
+    items = rubric_normalization.normalize_rubric_items(
+        [
+            {
+                "id": "item-mixed",
+                "title": "檢查日誌與停用指令",
+                "detectable": "auto",
+                "judgement_mode": "ai",
+                "detection_method": "執行版本查詢與日誌搜尋。",
+                "missing_information": [],
+                "check_steps": [
+                    {
+                        "template_key": "linux",
+                        "command_key": "system.run_command",
+                        "parameters": {
+                            "argv": ["grep", "successful", "/home/student/main.log"],
+                        },
+                    },
+                    {
+                        "template_key": "linux",
+                        "command_key": "disabled.command",
+                    },
+                ],
+            }
+        ],
+        template_key="linux",
+        template_commands=[GENERAL_COMMAND],
+    )
+
+    assert len(items[0].check_steps) == 1
+    assert items[0].check_steps[0].command_key == "system.run_command"
+    assert items[0].detectable == "partial"
+    assert any("disabled.command" in entry for entry in items[0].missing_information)
+
+
+@pytest.mark.parametrize(
+    "check_steps",
+    [
+        [
+            {"template_key": "linux", "command_key": "disabled.command"},
+            {
+                "template_key": "linux",
+                "command_key": "free.memory",
+                "parameters": {"argv": ["free", "-m"]},
+            },
+        ],
+        [
+            {
+                "template_key": "linux",
+                "command_key": "free.memory",
+                "parameters": {"argv": ["free", "-m"]},
+            },
+            {"template_key": "linux", "command_key": "disabled.command"},
+        ],
+    ],
+)
+def test_normalize_recovery_reports_only_the_unrecovered_step(
+    check_steps: list[dict],
+) -> None:
+    items = rubric_normalization.normalize_rubric_items(
+        [
+            {
+                "id": "item-mixed-recovery",
+                "title": "檢查停用指令與記憶體",
+                "detectable": "auto",
+                "judgement_mode": "ai",
+                "detection_method": "執行記憶體查詢。",
+                "missing_information": [],
+                "check_steps": check_steps,
+            }
+        ],
+        template_key="linux",
+        template_commands=[GENERAL_COMMAND],
+    )
+
+    assert len(items[0].check_steps) == 1
+    assert items[0].check_steps[0].command_key == "system.run_command"
+    assert items[0].check_steps[0].parameters["argv"] == ["free", "-m"]
+    assert items[0].detectable == "partial"
+    assert any("disabled.command" in entry for entry in items[0].missing_information)
+    assert not any("free.memory" in entry for entry in items[0].missing_information)
+
+
+def test_normalize_reports_dropped_legacy_step_without_catalog() -> None:
+    items = rubric_normalization.normalize_rubric_items(
+        [
+            {
+                "id": "item-legacy",
+                "title": "檢查目錄",
+                "detectable": "auto",
+                "judgement_mode": "ai",
+                "detection_method": "列出目錄內容。",
+                "missing_information": [],
+                "check_steps": [
+                    {"argv": ["ls", "/tmp"]},
+                    {"argv": []},
+                ],
+            }
+        ],
+        template_key="linux",
+    )
+
+    assert len(items[0].check_steps) == 1
+    assert items[0].detectable == "partial"
+    assert items[0].missing_information
 
 
 def test_validate_check_steps_fills_omitted_template_from_unique_command() -> None:

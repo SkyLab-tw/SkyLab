@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from app.exceptions import AppError
 from app.infrastructure.redis import token_blacklist as tb
 
 
@@ -64,8 +65,35 @@ async def test_revoke_redis_error_returns_false(caplog) -> None:
 @pytest.mark.parametrize("fatal", [True, False])
 async def test_is_revoked_redis_error(monkeypatch, caplog, fatal: bool) -> None:
     _fatal(monkeypatch, fatal)
-    assert await tb.is_jti_revoked(_FakeRedis(fail=True), "j") is fatal
-    assert ("rejecting" if fatal else "allowing") in caplog.text
+    if fatal:
+        # 查不到撤銷狀態不可當成已撤銷回 401：要丟 503，呼叫端才能把
+        # 「無法確認」和「確定失效」分開，前端才不會清掉 token 強制登出。
+        with pytest.raises(AppError) as excinfo:
+            await tb.is_jti_revoked(_FakeRedis(fail=True), "j")
+        assert excinfo.value.status_code == 503
+        assert "status unknown" in caplog.text
+    else:
+        assert await tb.is_jti_revoked(_FakeRedis(fail=True), "j") is False
+        assert "allowing" in caplog.text
+
+
+async def test_is_revoked_without_redis_fatal_raises_503(monkeypatch) -> None:
+    _fatal(monkeypatch, True)
+    with pytest.raises(AppError) as excinfo:
+        await tb.is_jti_revoked(None, "j")
+    assert excinfo.value.status_code == 503
+
+
+async def test_is_revoked_without_redis_local_fails_open(monkeypatch) -> None:
+    _fatal(monkeypatch, False)
+    assert await tb.is_jti_revoked(None, "j") is False
+
+
+async def test_is_revoked_known_values() -> None:
+    redis = _FakeRedis()
+    redis.data["revoked_jti:seen"] = "1"
+    assert await tb.is_jti_revoked(redis, "seen") is True
+    assert await tb.is_jti_revoked(redis, "unseen") is False
 
 
 async def test_mark_refresh_expired_token_rejected() -> None:
@@ -86,7 +114,25 @@ async def test_mark_refresh_key_vanished_between_calls() -> None:
 @pytest.mark.parametrize("fatal", [True, False])
 async def test_mark_refresh_redis_error(monkeypatch, caplog, fatal: bool) -> None:
     _fatal(monkeypatch, fatal)
-    assert await tb.mark_refresh_token_used(_FakeRedis(fail=True), "r", _future()) is (
-        not fatal
-    )
-    assert ("rejecting" if fatal else "allowing") in caplog.text
+    if fatal:
+        # 無法判斷是否重用時不可當成已撤銷回 401：要丟 503，讓前端保留
+        # token 稍後重試，而不是把 refresh 判成憑證失效而登出。
+        with pytest.raises(AppError) as excinfo:
+            await tb.mark_refresh_token_used(_FakeRedis(fail=True), "r", _future())
+        assert excinfo.value.status_code == 503
+        assert "status unknown" in caplog.text
+    else:
+        assert await tb.mark_refresh_token_used(_FakeRedis(fail=True), "r", _future()) is True
+        assert "allowing" in caplog.text
+
+
+async def test_mark_refresh_without_redis_fatal_raises_503(monkeypatch) -> None:
+    _fatal(monkeypatch, True)
+    with pytest.raises(AppError) as excinfo:
+        await tb.mark_refresh_token_used(None, "r", _future())
+    assert excinfo.value.status_code == 503
+
+
+async def test_mark_refresh_without_redis_local_fails_open(monkeypatch) -> None:
+    _fatal(monkeypatch, False)
+    assert await tb.mark_refresh_token_used(None, "r", _future()) is True

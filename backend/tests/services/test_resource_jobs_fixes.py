@@ -20,7 +20,14 @@ from typing import Any
 import pytest
 
 from app.exceptions import ConflictError, ProxmoxError
-from app.models import Resource, VMProvisioningStatus, VMRequest, VMRequestStatus
+from app.models import (
+    Resource,
+    VMProvisioningStatus,
+    VMRequest,
+    VMRequestStatus,
+    VMTemplate,
+    VMTemplateStatus,
+)
 from app.models.task_record import TaskRecord, TaskRecordStatus
 from app.schemas.jobs import JobKind, JobStatus
 from app.services.jobs import jobs_service
@@ -145,7 +152,14 @@ def test_list_recent_passes_own_only_to_every_fetcher(
 ) -> None:
     seen: list[bool] = []
 
-    def fake_fetch(session: Any, *, user: Any, since: Any, own_only: bool = False):
+    def fake_fetch(
+        session: Any,
+        *,
+        user: Any,
+        since: Any,
+        own_only: bool = False,
+        lang: Any = None,
+    ):
         seen.append(own_only)
         return []
 
@@ -204,7 +218,7 @@ def test_check_quota_counts_pending_requests_as_instances(
     monkeypatch.setattr(
         quota_service.proxmox_service,
         "list_all_resources",
-        lambda: [{"vmid": 101, "maxcpu": 1, "maxmem": 0, "maxdisk": 0}],
+        lambda **_kw: [{"vmid": 101, "maxcpu": 1, "maxmem": 0, "maxdisk": 0}],
     )
     session = _RequestsSession([_unprovisioned() for _ in range(4)])
 
@@ -226,7 +240,7 @@ def test_check_quota_for_provision_counts_sibling_requests(
     monkeypatch.setattr(
         quota_service.proxmox_service,
         "list_all_resources",
-        lambda: [{"vmid": 101, "maxcpu": 1, "maxmem": 0, "maxdisk": 0}],
+        lambda **_kw: [{"vmid": 101, "maxcpu": 1, "maxmem": 0, "maxdisk": 0}],
     )
     # 這張單自己由 exclude_request_id 排除，其餘 4 張（假 session 不過濾）
     siblings = [_unprovisioned() for _ in range(4)]
@@ -471,12 +485,40 @@ def _reset_record(vmid: int, status: TaskRecordStatus) -> TaskRecord:
     return _raw_reset_record({"vmid": vmid, "node": "pve1", "rtype": "qemu"}, status)
 
 
+def _template_query_vmid(stmt: Any) -> int | None:
+    """``_has_active_template_conversion`` 查詢裡的 source_vmid（查不到回 None）。"""
+    try:
+        params = stmt.compile().params
+    except Exception:
+        return None
+    for key, value in params.items():
+        if key.startswith("source_vmid"):
+            return int(value)
+    return None
+
+
 class _ResetSession:
-    def __init__(self, records: list[TaskRecord]) -> None:
+    def __init__(
+        self, records: list[TaskRecord], templates: list[VMTemplate] | None = None
+    ) -> None:
         self.records = records
+        self.templates = templates or []
         self.rolled_back = False
 
     def exec(self, stmt: Any) -> _Result:
+        # 範本查詢只回 source_vmid 相同且轉換中的範本列：重置紀錄不能
+        # 冒充範本列，否則「別台機器正在轉範本」也會擋住這台的重置
+        if "vm_templates" in str(stmt):
+            vmid = _template_query_vmid(stmt)
+            return _Result(
+                [
+                    template
+                    for template in self.templates
+                    if (vmid is None or template.source_vmid == vmid)
+                    and template.status
+                    in (VMTemplateStatus.creating, VMTemplateStatus.updating)
+                ]
+            )
         return _Result(self.records)
 
     def add(self, obj: Any) -> None:
@@ -525,7 +567,15 @@ def test_start_reset_allowed_for_other_vmid(monkeypatch: pytest.MonkeyPatch) -> 
         "enqueue_task_sync",
         lambda **kw: SimpleNamespace(id=uuid.uuid4()),
     )
-    session = _ResetSession([_reset_record(202, TaskRecordStatus.running)])
+    # 別台機器（202）正在轉成範本、也有進行中的重置，都不擋這台（101）
+    session = _ResetSession(
+        [_reset_record(202, TaskRecordStatus.running)],
+        templates=[
+            VMTemplate(
+                pve_vmid=202, name="tpl-202", node="pve1", source_vmid=202
+            )
+        ],
+    )
 
     task_id = reset_service.start_reset(
         session,  # type: ignore[arg-type]
@@ -537,6 +587,37 @@ def test_start_reset_allowed_for_other_vmid(monkeypatch: pytest.MonkeyPatch) -> 
     assert uuid.UUID(task_id)
     # 稽核不能自己 commit，否則會提前釋放 advisory xact lock
     assert audit_calls and audit_calls[0]["commit"] is False
+
+
+def test_start_reset_rejected_when_same_vmid_converting_to_template(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reset_service, "require_snapshot_available", lambda *_: None)
+    monkeypatch.setattr(reset_service, "_has_init_snapshot", lambda *_: True)
+    monkeypatch.setattr(reset_service.audit_service, "log_action", lambda **_: None)
+    enqueued: list[Any] = []
+    monkeypatch.setattr(
+        reset_service, "enqueue_task_sync", lambda **kw: enqueued.append(kw)
+    )
+    session = _ResetSession(
+        [],
+        templates=[
+            VMTemplate(
+                pve_vmid=101, name="tpl-101", node="pve1", source_vmid=101
+            )
+        ],
+    )
+
+    with pytest.raises(ConflictError):
+        reset_service.start_reset(
+            session,  # type: ignore[arg-type]
+            vmid=101,
+            resource_info={"node": "pve1", "type": "qemu"},
+            user=SimpleNamespace(id=uuid.uuid4()),
+        )
+
+    assert enqueued == []
+    assert session.rolled_back is True
 
 
 def test_has_active_reset_ignores_malformed_payload() -> None:
@@ -592,14 +673,16 @@ def test_add_key_does_not_overwrite_when_lxc_read_fails(
     assert commands[0].startswith("cat ")
 
 
-def test_get_credentials_reader_stays_lenient(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_get_credentials_reader_raises_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 讀不到 authorized_keys 必須往上拋，不能回空清單冒充「真的沒有金鑰」
     def fake_exec(node: str, vmid: int, command: str, **kw: Any):
         raise RuntimeError("ssh timeout")
 
     monkeypatch.setattr(credentials_service.guest, "exec_lxc", fake_exec)
 
-    keys = credentials_service._lxc_authorized_keys(
-        {"node": "pve1", "type": "lxc", "status": "running"}, 120
-    )
-
-    assert keys == []
+    with pytest.raises(ProxmoxError):
+        credentials_service._lxc_authorized_keys(
+            {"node": "pve1", "type": "lxc", "status": "running"}, 120
+        )

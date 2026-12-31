@@ -66,6 +66,9 @@ class HealthOptions:
     model: str | None = None
     long_model: str | None = None
     queue_model: str | None = None
+    # 平台不限速的模型（models.json 的 litellm.rpm 為 false），只有明確指定才測；
+    # status 的每人上限為不限（limit 為 None）不代表平台不限速，不可自動挑選。
+    unlimited_model: str | None = None
     capacity: Mapping[str, int] = field(default_factory=dict)
     seats: Mapping[str, int] = field(default_factory=dict)
     long_seconds: float = 45.0

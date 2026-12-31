@@ -81,27 +81,39 @@ def upstreams() -> list[EchoUpstream]:
 
 
 @pytest.fixture
+def auth_state() -> dict[str, Any]:
+    return {"permission_calls": [], "connect_vmids": [], "users": []}
+
+
+@pytest.fixture
 def client(
-    monkeypatch: pytest.MonkeyPatch, upstreams: list[EchoUpstream]
+    monkeypatch: pytest.MonkeyPatch,
+    upstreams: list[EchoUpstream],
+    auth_state: dict[str, Any],
 ) -> Iterator[TestClient]:
     manager = TerminalSessionManager()
 
     async def fake_connect(
         self: TerminalSessionManager, vmid: int
     ) -> tuple[EchoUpstream, bytes]:
+        auth_state["connect_vmids"].append(vmid)
         upstream = EchoUpstream()
         upstreams.append(upstream)
         return upstream, b""
 
     async def fake_get_ws_current_user(websocket: Any, token: str) -> Any:
         user = SimpleNamespace(id=uuid.uuid4(), email="term@example.com")
+        auth_state["users"].append(user)
         return user, SimpleNamespace(close=lambda: None)
+
+    def fake_require_resource_console_access(**kwargs: Any) -> None:
+        auth_state["permission_calls"].append(kwargs)
 
     monkeypatch.setattr(TerminalSessionManager, "_connect_upstream", fake_connect)
     monkeypatch.setattr(terminal, "terminal_session_manager", manager)
     monkeypatch.setattr(terminal, "get_ws_current_user", fake_get_ws_current_user)
     monkeypatch.setattr(
-        terminal, "require_resource_console_access", lambda **kwargs: None
+        terminal, "require_resource_console_access", fake_require_resource_console_access
     )
 
     @asynccontextmanager
@@ -181,3 +193,18 @@ def test_viewer_is_closed_normally_when_the_container_side_ends(
 
     assert closed.value.code == 1000
     assert closed.value.reason == "Session ended"
+
+
+def test_permission_check_receives_url_vmid_and_logged_in_user(
+    client: TestClient, auth_state: dict[str, Any]
+) -> None:
+    """真實 WebSocket 連線：權限檢查與上游連線都要用網址上的 vmid 與登入者。"""
+    with client.websocket_connect(_url()) as viewer:
+        assert _receive(viewer.receive_bytes) == b"OK"
+
+    assert len(auth_state["permission_calls"]) == 1
+    call = auth_state["permission_calls"][0]
+    assert call["user"] is auth_state["users"][0]
+    assert call["vmid"] == VMID
+    assert hasattr(call["session"], "close")
+    assert auth_state["connect_vmids"] == [VMID]

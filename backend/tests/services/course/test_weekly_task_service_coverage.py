@@ -20,8 +20,12 @@ from app.models import (
     TeachingClassTaskFile,
     TeachingClassWeek,
 )
+from app.models.teacher_judge_script_artifact import (
+    TeacherJudgeScriptArtifact,
+    TeacherJudgeScriptStatus,
+)
 from app.models.teacher_judge_session import TeacherJudgeSession
-from app.services.course import weekly_task_service
+from app.services.course import ai_assignment_service, weekly_task_service
 
 
 @pytest.fixture
@@ -30,32 +34,6 @@ def session() -> Iterator[Session]:
     SQLModel.metadata.create_all(engine)
     with Session(engine) as s:
         yield s
-
-
-class _Rows:
-    def __init__(self, rows: list[Any]) -> None:
-        self._rows = rows
-
-    def all(self) -> list[Any]:
-        return self._rows
-
-
-class _InjectJudgeSessions:
-    """Delegate to a real session but append extra rows to judge-session queries."""
-
-    def __init__(self, inner: Session, extra: list[TeacherJudgeSession]) -> None:
-        self._inner = inner
-        self._extra = extra
-
-    def exec(self, statement: Any) -> Any:
-        result = self._inner.exec(statement)
-        descriptions = getattr(statement, "column_descriptions", [])
-        if descriptions and descriptions[0].get("entity") is TeacherJudgeSession:
-            return _Rows([*result.all(), *self._extra])
-        return result
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
 
 def _linked(
@@ -170,6 +148,36 @@ def test_published_week_is_readable_whenever_the_class_runs(
     assert (stored, filename) == ((tmp_path / "handout.task").resolve(), "handout.pdf")
 
 
+def test_published_week_without_title_is_hidden_and_its_pdf_is_unreachable(
+    session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """已發布但主題空白的週次學生看不到：清單不列，PDF 入口也不能直接下載。"""
+    monkeypatch.setattr(weekly_task_service, "TASK_FILE_ROOT", tmp_path)
+    student_id, teaching_class = _linked(session)
+    week = _week(session, teaching_class, title="")
+    handout = TeachingClassTaskFile(
+        week_id=week.id, filename="handout.pdf", storage_key="handout.task"
+    )
+    session.add(handout)
+    session.commit()
+    (tmp_path / "handout.task").write_bytes(b"%PDF-1.4")
+
+    assert (
+        weekly_task_service.list_student_weekly_tasks(
+            session, user_id=student_id, class_id=teaching_class.id
+        )
+        == []
+    )
+    with pytest.raises(NotFoundError):
+        weekly_task_service.get_student_weekly_task_pdf(
+            session,
+            user_id=student_id,
+            class_id=teaching_class.id,
+            week_id=week.id,
+            file_id=handout.id,
+        )
+
+
 def test_list_filters_files_and_handles_bare_judge_sessions(session: Session) -> None:
     student_id, teaching_class = _linked(session)
     week = _week(session, teaching_class)
@@ -190,18 +198,40 @@ def test_list_filters_files_and_handles_bare_judge_sessions(session: Session) ->
             title="Bare",
         )
     )
-    session.commit()
-
-    # A judge session without a week (defensive skip) injected into the query result.
+    # 沒有綁週次、但腳本已核准且已生效的對話：真的寫進資料庫，學生端仍看不到。
     weekless = TeacherJudgeSession(
         teaching_class_id=teaching_class.id,
         teaching_class_week_id=None,
         title="Weekless",
+        active_artifact_set_id=uuid.uuid4(),
     )
-    proxy = _InjectJudgeSessions(session, [weekless])
+    session.add(weekless)
+    session.flush()
+    session.add(
+        TeacherJudgeScriptArtifact(
+            teaching_class_id=teaching_class.id,
+            session_id=weekless.id,
+            artifact_set_id=weekless.active_artifact_set_id,
+            target_node_key="web",
+            name="Weekless task",
+            template_key="linux",
+            rubric_snapshot_json={
+                "items": [{"id": "service", "title": "服務", "detectable": "auto"}]
+            },
+            script_content="print('{}')",
+            status=TeacherJudgeScriptStatus.approved,
+        )
+    )
+    session.commit()
 
+    assert (
+        ai_assignment_service.list_student_ai_assignments(
+            session, user_id=student_id, class_id=teaching_class.id
+        )
+        == []
+    )
     rows = weekly_task_service.list_student_weekly_tasks(
-        proxy,  # type: ignore[arg-type]
+        session,
         user_id=student_id,
         class_id=teaching_class.id,
     )
@@ -260,6 +290,68 @@ def test_get_pdf_guards_and_success(
                 week_id=week.id,
                 file_id=row.id,
             )
+
+    # Authorization guards: files exist on disk, but belong to another class,
+    # a draft week, or a different week of the same class.
+    _other_student_id, other_class = _linked(session)
+    other_week = _week(session, other_class, week_number=2, title="Other class week")
+    other_file = TeachingClassTaskFile(
+        week_id=other_week.id, filename="other.pdf", storage_key="other.task"
+    )
+    session.add(other_file)
+    draft_week = _week(
+        session,
+        teaching_class,
+        week_number=2,
+        session_date=date(2026, 9, 1),
+        title="Draft week",
+        status="draft",
+    )
+    draft_file = TeachingClassTaskFile(
+        week_id=draft_week.id, filename="draft.pdf", storage_key="draft.task"
+    )
+    session.add(draft_file)
+    other_own_week = _week(
+        session,
+        teaching_class,
+        week_number=3,
+        session_date=date(2026, 9, 8),
+        title="Second week",
+    )
+    other_own_file = TeachingClassTaskFile(
+        week_id=other_own_week.id,
+        filename="second.pdf",
+        storage_key="second.task",
+    )
+    session.add(other_own_file)
+    session.commit()
+    for storage_key in ("other.task", "draft.task", "second.task"):
+        (tmp_path / storage_key).write_bytes(b"%PDF-1.4")
+
+    with pytest.raises(NotFoundError):
+        weekly_task_service.get_student_weekly_task_pdf(
+            session,
+            user_id=student_id,
+            class_id=teaching_class.id,
+            week_id=other_week.id,
+            file_id=other_file.id,
+        )
+    with pytest.raises(NotFoundError):
+        weekly_task_service.get_student_weekly_task_pdf(
+            session,
+            user_id=student_id,
+            class_id=teaching_class.id,
+            week_id=draft_week.id,
+            file_id=draft_file.id,
+        )
+    with pytest.raises(NotFoundError):
+        weekly_task_service.get_student_weekly_task_pdf(
+            session,
+            user_id=student_id,
+            class_id=teaching_class.id,
+            week_id=week.id,
+            file_id=other_own_file.id,
+        )
 
 
 def test_tasks_of_a_class_meeting_twice_a_week_come_in_meeting_order(

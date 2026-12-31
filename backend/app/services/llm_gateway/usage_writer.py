@@ -39,11 +39,13 @@ class UsageWriter:
         )
 
     def submit(
-        self, operation: Callable[[], Any], *, source: str
+        self, operation: Callable[[], Any], *, source: str, count: int = 1
     ) -> Future[Any] | None:
         with self.lock:
             if self.closed or len(self.pending) >= MAX_INFLIGHT:
-                metrics.AI_USAGE_WRITES.labels(source=source, result="dropped").inc()
+                metrics.AI_USAGE_WRITES.labels(source=source, result="dropped").inc(
+                    count
+                )
                 logger.warning(
                     "AI usage rejected: source=%s reason=%s",
                     source,
@@ -64,13 +66,15 @@ class UsageWriter:
                 try:
                     result = context.run(operation)
                 except Exception:
-                    metrics.AI_USAGE_WRITES.labels(source=source, result="failed").inc()
+                    metrics.AI_USAGE_WRITES.labels(source=source, result="failed").inc(
+                        count
+                    )
                     logger.exception("AI usage write failed: source=%s", source)
                 else:
                     metrics.AI_USAGE_WRITES.labels(
                         source=source,
                         result="failed" if result is False else "persisted",
-                    ).inc()
+                    ).inc(count)
                 finally:
                     metrics.AI_USAGE_SECONDS.labels(stage="write").observe(
                         time.monotonic() - started
@@ -89,7 +93,7 @@ class UsageWriter:
                     if done.cancelled():
                         metrics.AI_USAGE_WRITES.labels(
                             source=source, result="dropped"
-                        ).inc()
+                        ).inc(count)
                     self._update()
 
             future.add_done_callback(completed)
@@ -143,8 +147,10 @@ async def close_usage_writer() -> None:
         await _writer.close()
 
 
-async def write_usage(operation: Callable[[], Any], *, source: str) -> bool:
-    future = get_usage_writer().submit(operation, source=source)
+async def write_usage(
+    operation: Callable[[], Any], *, source: str, count: int = 1
+) -> bool:
+    future = get_usage_writer().submit(operation, source=source, count=count)
     if future is None:
         return False
     # Cancelling a request must not cancel or uncount the actual worker.

@@ -99,11 +99,25 @@ def pve_ops(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
     return calls
 
 
-def _pve(monkeypatch: pytest.MonkeyPatch, machines: dict[int, dict[str, Any]]) -> None:
-    def find_resource(vmid: int) -> dict[str, Any]:
-        if vmid not in machines:
-            raise template_service.NotFoundError(f"Resource {vmid} not found")
-        return {"vmid": vmid, "node": "pve1", "type": "qemu", **machines[vmid]}
+def _pve(
+    monkeypatch: pytest.MonkeyPatch,
+    machines: dict[int, dict[str, Any]],
+    *,
+    listing_down: bool = False,
+) -> None:
+    """``machines`` 是可列出的連線上的機器；``listing_down`` 表示另有一條
+    連線列不出清單（machines 裡的機器仍查得到）。"""
+
+    def find_resource(vmid: int, *, strict: bool = False) -> dict[str, Any]:
+        if vmid in machines:
+            return {"vmid": vmid, "node": "pve1", "type": "qemu", **machines[vmid]}
+        if strict and listing_down:
+            # 與 operations.find_resource 一致：嚴格查詢時只要有連線列不出
+            # 清單，就不能把「沒查到」說成不存在，必須往外拋讓呼叫端重試
+            raise template_service.proxmox_ops.ProxmoxConnectionUnavailableError(
+                f"Resource {vmid} not found while a Proxmox connection is unavailable"
+            )
+        raise template_service.NotFoundError(f"Resource {vmid} not found")
 
     monkeypatch.setattr(template_service.proxmox_ops, "find_resource", find_resource)
 
@@ -297,6 +311,60 @@ def test_cancel_task_removes_the_real_update_clone(
     assert [call[0] for call in pve_ops] == ["stop", "delete"]
     db.expire_all()
     assert db.get(Resource, TEMP_VMID) is None
+
+
+# 有連線列不出清單時，嚴格查詢不能把「沒查到」當成暫存母機已不存在：
+# 完成／取消都要往外拋、範本留在 updating 可重試，而不是回 ConflictError
+# 或把機器當成已消失收尾
+async def test_finish_propagates_when_pve_listing_is_unavailable(
+    db: Session, enqueued: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    teacher = _user()
+    template = _template(
+        db, owner_id=teacher.id, status=VMTemplateStatus.updating, source_vmid=TEMP_VMID
+    )
+    _resource(db, vmid=TEMP_VMID, user_id=teacher.id)
+    _pve(monkeypatch, {}, listing_down=True)
+
+    with pytest.raises(
+        template_service.proxmox_ops.ProxmoxConnectionUnavailableError
+    ):
+        await template_service.finish_update_cycle(
+            session=db, user=teacher, template_id=template.id
+        )
+    assert enqueued == []
+    db.expire_all()
+    refreshed = db.get(VMTemplate, template.id)
+    assert refreshed is not None
+    assert refreshed.status == VMTemplateStatus.updating
+    assert refreshed.source_vmid == TEMP_VMID
+
+
+def test_cancel_task_keeps_updating_when_pve_listing_is_unavailable(
+    db: Session, pve_ops: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    teacher_id = uuid.uuid4()
+    template = _template(
+        db, owner_id=teacher_id, status=VMTemplateStatus.updating, source_vmid=TEMP_VMID
+    )
+    _resource(db, vmid=TEMP_VMID, user_id=teacher_id)
+    _pve(monkeypatch, {}, listing_down=True)
+
+    with pytest.raises(
+        template_service.proxmox_ops.ProxmoxConnectionUnavailableError
+    ):
+        template_service.run_update_cancel_task(
+            uuid.uuid4(), _cancel_payload(template)
+        )
+
+    assert pve_ops == []
+    db.expire_all()
+    refreshed = db.get(VMTemplate, template.id)
+    assert refreshed is not None
+    assert refreshed.status == VMTemplateStatus.updating
+    assert refreshed.source_vmid == TEMP_VMID
+    assert refreshed.error_message
+    assert db.get(Resource, TEMP_VMID) is not None
 
 
 def test_convert_task_refuses_reused_vmid(

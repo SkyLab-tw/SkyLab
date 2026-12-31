@@ -14,6 +14,8 @@ from app.core.config import settings
 from app.core.security import ALGORITHM, verify_password
 from app.exceptions import BadRequestError, ConflictError
 from app.models import User
+from app.models.audit_log import AuditLog
+from app.models.push_subscription import PushSubscription
 from app.models.registration_policy import RegistrationPolicy
 from app.repositories import user as user_repo
 from app.schemas.common import TokenPayload
@@ -29,6 +31,9 @@ def school_db(monkeypatch):
     )
     User.__table__.create(engine)
     RegistrationPolicy.__table__.create(engine)
+    # confirm／審核會刪推播訂閱、寫稽核紀錄，fixture 要有對應的表才跑得完
+    PushSubscription.__table__.create(engine)
+    AuditLog.__table__.create(engine)
     monkeypatch.setattr(settings, "ENABLE_SIGNUP", True)
     monkeypatch.setattr(settings, "SMTP_HOST", "smtp.example.test")
     monkeypatch.setattr(settings, "EMAILS_FROM_EMAIL", "noreply@example.test")
@@ -365,7 +370,10 @@ def test_soft_deleted_registration_cannot_be_confirmed_or_approved(
         )
 
 
-def test_failed_mail_does_not_reserve_address(school_db, monkeypatch):
+def test_failed_mail_keeps_pending_account_for_retry(school_db, monkeypatch):
+    """寄信前先提交帳號（L-1394）：寄信失敗時錯誤照樣往上拋，但帳號以
+    pending_email 留著，重新註冊會走重寄路徑而不是建立第二個帳號。"""
+
     def fail_mail(**kwargs):
         raise OSError("SMTP unavailable")
 
@@ -374,10 +382,19 @@ def test_failed_mail_does_not_reserve_address(school_db, monkeypatch):
         user_service.register_user(
             session=school_db, user_in=UserRegister(email="student@ntub.edu.tw")
         )
-    assert (
-        user_repo.get_user_by_email(session=school_db, email="student@ntub.edu.tw")
-        is None
+    stored = user_repo.get_user_by_email(
+        session=school_db, email="student@ntub.edu.tw"
     )
+    assert stored is not None
+    assert stored.registration_status == "pending_email"
+
+    sent = []
+    monkeypatch.setattr(user_service, "send_email", lambda **mail: sent.append(mail))
+    retried = user_service.register_user(
+        session=school_db, user_in=UserRegister(email="student@ntub.edu.tw")
+    )
+    assert retried.id == stored.id
+    assert len(sent) == 1
 
 
 @pytest.mark.asyncio
@@ -527,3 +544,46 @@ def test_existing_account_can_use_password_and_access_token_regardless_of_domain
         )
         == user
     )
+
+
+def _enable_signup_with_turnstile(monkeypatch, school_db):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "TURNSTILE_SITE_KEY", "site-key")
+    monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", "secret-key")
+    monkeypatch.setattr(settings, "SMTP_HOST", "smtp.example.test")
+    monkeypatch.setattr(settings, "EMAILS_FROM_EMAIL", "noreply@example.test")
+    update_policy(
+        school_db,
+        signup_enabled=True,
+        approval_required=False,
+        google_signup_enabled=True,
+    )
+
+
+def test_stored_signup_becomes_ineffective_without_turnstile(school_db, monkeypatch):
+    """存過開啟後拿掉 Turnstile：執行期重驗，註冊被拒且回報關閉。"""
+    _enable_signup_with_turnstile(monkeypatch, school_db)
+    assert get_policy(school_db).signup_enabled is True
+
+    monkeypatch.setattr(settings, "TURNSTILE_SITE_KEY", None)
+    monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", None)
+    assert get_policy(school_db).signup_enabled is False
+    with pytest.raises(BadRequestError):
+        user_service.register_user(
+            session=school_db, user_in=UserRegister(email="student@gmail.com")
+        )
+    # 前提恢復後存的設定仍在（get_policy 不寫回臨時狀態）。
+    monkeypatch.setattr(settings, "TURNSTILE_SITE_KEY", "site-key")
+    monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", "secret-key")
+    assert get_policy(school_db).signup_enabled is True
+
+
+def test_stored_signup_becomes_ineffective_with_mailcatcher(school_db, monkeypatch):
+    """SMTP 改成 mailcatcher 後，存過的開啟同樣在執行期失效。"""
+    _enable_signup_with_turnstile(monkeypatch, school_db)
+    monkeypatch.setattr(settings, "SMTP_HOST", "mailcatcher")
+    assert get_policy(school_db).signup_enabled is False
+    with pytest.raises(BadRequestError):
+        user_service.register_user(
+            session=school_db, user_in=UserRegister(email="student@gmail.com")
+        )

@@ -38,12 +38,7 @@ from app.ai.assistant.specs import (
     RelatedPage,
     SurfaceSpec,
 )
-from app.ai.assistant.surfaces import (
-    all_surfaces,
-    find_element,
-    find_surface,
-    get_surfaces_for_user,
-)
+from app.ai.assistant.surfaces import find_element, get_surfaces_for_user
 from app.models.user import UserRole
 
 
@@ -52,7 +47,9 @@ def _user(role: UserRole, *, is_superuser: bool = False) -> Any:
 
 
 def _surface(surface_id: str) -> SurfaceSpec:
-    surface = find_surface(surface_id, all_surfaces())
+    surface = next(
+        (s for s in get_surfaces_for_user(_ADMIN) if s.id == surface_id), None
+    )
     assert surface is not None, surface_id
     return surface
 
@@ -67,21 +64,21 @@ _ADMIN = _user(UserRole.admin)
 
 def test_every_navigable_page_has_an_explanation() -> None:
     """導覽目錄裡的每一頁都要說得出「這頁在做什麼」。新增頁面時這裡會紅燈。"""
-    paths = {surface.path for surface in all_surfaces()}
+    paths = {surface.path for surface in get_surfaces_for_user(_ADMIN)}
     missing = [route.path for route in all_routes() if route.path not in paths]
     assert missing == []
 
 
 def test_surface_ids_and_element_ids_are_unique() -> None:
-    ids = [surface.id for surface in all_surfaces()]
+    ids = [surface.id for surface in get_surfaces_for_user(_ADMIN)]
     assert len(ids) == len(set(ids))
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_ADMIN):
         element_ids = [element.id for element in surface.elements]
         assert len(element_ids) == len(set(element_ids)), surface.id
 
 
 def test_every_surface_states_a_purpose() -> None:
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_ADMIN):
         assert surface.purpose.strip(), surface.id
         assert surface.title.strip(), surface.id
 
@@ -111,7 +108,7 @@ _POSITION_WORDS = (
 def test_surface_text_never_describes_screen_position() -> None:
     """版面還會調整；寫死的位置過期後比沒有位置更糟。"""
     offenders = []
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_ADMIN):
         texts = [surface.purpose, *surface.sections]
         for element in surface.elements:
             texts.extend([element.label, element.help, *element.constraints])
@@ -144,15 +141,14 @@ def test_system_prompt_forbids_describing_position() -> None:
 # 以下幾組測試用一個固定的示範畫面：真正的畫面內容會隨介面調整而改，這裡要釘住的
 # 是「怎麼過濾、怎麼排版」，不是某一頁當下寫了什麼。
 _ROUTES = (
-    NavigationRoute(path="/open", title="公開頁", summary="誰都能去。", keywords=()),
+    NavigationRoute(path="/open", title="公開頁", summary="誰都能去。"),
     NavigationRoute(
         path="/staff",
         title="教師頁",
         summary="教師才能去。",
-        keywords=(),
         access="staff",
     ),
-    NavigationRoute(path="/list", title="清單頁", summary="列出項目。", keywords=()),
+    NavigationRoute(path="/list", title="清單頁", summary="列出項目。"),
 )
 _DEMO = SurfaceSpec(
     id="demo",
@@ -214,9 +210,9 @@ def _visible_ids(user: Any) -> set[str]:
 
 def test_students_cannot_ask_about_admin_only_pages() -> None:
     student_surfaces = get_surfaces_for_user(_STUDENT)
-    assert find_surface("pve-connections", student_surfaces) is None
-    assert find_surface("request-form", student_surfaces) is not None
-    assert find_surface("pve-connections", get_surfaces_for_user(_ADMIN)) is not None
+    assert not any(s.id == "pve-connections" for s in student_surfaces)
+    assert any(s.id == "request-form" for s in student_surfaces)
+    assert any(s.id == "pve-connections" for s in get_surfaces_for_user(_ADMIN))
 
     student_ids, teacher_ids, admin_ids = (
         _visible_ids(_STUDENT),
@@ -226,8 +222,8 @@ def test_students_cannot_ask_about_admin_only_pages() -> None:
     # 存取不是單純的階層：學生與老師各有對方看不到的頁面，兩者都是管理員的子集
     assert student_ids <= admin_ids
     assert teacher_ids <= admin_ids
-    assert admin_ids == {surface.id for surface in all_surfaces()}
-    for surface in all_surfaces():
+    assert admin_ids == {surface.id for surface in get_surfaces_for_user(_ADMIN)}
+    for surface in get_surfaces_for_user(_ADMIN):
         # 學生拿不到教師與管理頁
         assert (surface.id in student_ids) is (surface.access in {"all", "learner"})
         # 老師拿不到管理頁，也拿不到學生的課程頁（前端會把老師導回首頁）
@@ -245,7 +241,7 @@ def test_a_page_the_user_cannot_open_is_never_matched_as_the_current_screen(
     """就算把看不到的頁面的路徑與 id 送上來，也拿不到那一頁的說明。"""
     visible = get_surfaces_for_user(user)
     visible_ids = {surface.id for surface in visible}
-    hidden = [surface for surface in all_surfaces() if surface.id not in visible_ids]
+    hidden = [surface for surface in get_surfaces_for_user(_ADMIN) if surface.id not in visible_ids]
     assert hidden, "測試前提：這個身分有看不到的畫面"
     for surface in hidden:
         path = "/".join(
@@ -354,7 +350,7 @@ def test_password_and_token_fields_are_declared_sensitive() -> None:
     inputs = {"text", "textarea", "number"}
     unmarked = [
         element.id
-        for surface in all_surfaces()
+        for surface in get_surfaces_for_user(_ADMIN)
         for element in surface.elements
         if element.role in inputs
         and secret_name.search(element.id.rsplit(".", 1)[-1])
@@ -424,7 +420,7 @@ def test_live_state_is_empty_without_declared_state_or_focus() -> None:
 
 def test_live_state_works_on_every_real_page() -> None:
     """每個真實畫面的每個元素都能回報狀態，標籤一律是伺服器端的定義。"""
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_ADMIN):
         state = live_state(
             surface,
             {element.id: ElementState(value="x") for element in surface.elements},
@@ -444,12 +440,12 @@ def test_live_state_works_on_every_real_page() -> None:
 
 def test_every_surface_defines_at_least_one_element() -> None:
     """只有頁面級說明的畫面，問按鈕就答不出來——那正是這個助手最該接的問題。"""
-    empty = [surface.id for surface in all_surfaces() if not surface.elements]
+    empty = [surface.id for surface in get_surfaces_for_user(_ADMIN) if not surface.elements]
     assert empty == []
 
 
 def test_every_element_declares_a_label_and_role() -> None:
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_ADMIN):
         for element in surface.elements:
             assert element.label.strip(), f"{surface.id}/{element.id}"
             assert element.role, f"{surface.id}/{element.id}"
@@ -458,7 +454,7 @@ def test_every_element_declares_a_label_and_role() -> None:
 def test_element_sections_exist_on_their_surface() -> None:
     """section 是邏輯分組，寫錯了模型會把欄位歸到不存在的那一組。"""
     wrong = []
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_ADMIN):
         for element in surface.elements:
             if element.section and element.section not in surface.sections:
                 wrong.append((surface.id, element.id, element.section))
@@ -525,7 +521,7 @@ def test_element_labels_still_match_the_interface() -> None:
     stale = sorted(
         {
             element.label
-            for surface in all_surfaces()
+            for surface in get_surfaces_for_user(_ADMIN)
             for element in surface.elements
             if element.label not in blob and element.label not in _DERIVED_LABELS
         }
@@ -544,7 +540,7 @@ def test_derived_labels_list_has_no_leftovers() -> None:
 
 def test_derived_labels_are_all_still_in_use() -> None:
     """畫面不再用的 label 要從豁免清單拿掉，免得之後有人照著加回一個對不上的字。"""
-    used = {element.label for surface in all_surfaces() for element in surface.elements}
+    used = {element.label for surface in get_surfaces_for_user(_ADMIN) for element in surface.elements}
     assert sorted(_DERIVED_LABELS - used) == []
 
 
@@ -553,7 +549,7 @@ def test_derived_labels_are_all_still_in_use() -> None:
 
 def test_every_surface_says_when_and_how_to_use_it() -> None:
     """新增畫面時要一起寫導覽：什麼時候用、功能怎麼用。"""
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_ADMIN):
         assert surface.when_to_use.strip(), surface.id
         assert surface.features, surface.id
         assert all(feature.strip() for feature in surface.features), surface.id
@@ -561,7 +557,7 @@ def test_every_surface_says_when_and_how_to_use_it() -> None:
 
 def test_guide_text_never_describes_screen_position() -> None:
     offenders = []
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_ADMIN):
         texts = [surface.when_to_use, *surface.features]
         texts.extend(item.when for item in surface.related)
         for dialog in surface.dialogs:
@@ -582,7 +578,7 @@ def test_related_pages_point_at_navigable_routes() -> None:
     paths = {route.path for route in all_routes()}
     wrong = [
         (surface.id, item.path)
-        for surface in all_surfaces()
+        for surface in get_surfaces_for_user(_ADMIN)
         for item in surface.related
         if item.path not in paths or item.path == surface.path
     ]
@@ -590,7 +586,7 @@ def test_related_pages_point_at_navigable_routes() -> None:
 
 
 def test_dialog_ids_are_unique_and_have_an_opener() -> None:
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_ADMIN):
         ids = [dialog.id for dialog in surface.dialogs]
         assert len(ids) == len(set(ids)), surface.id
         for dialog in surface.dialogs:
@@ -613,7 +609,7 @@ def test_dialog_titles_and_openers_match_the_interface() -> None:
     stale = sorted(
         {
             text
-            for surface in all_surfaces()
+            for surface in get_surfaces_for_user(_ADMIN)
             for dialog in surface.dialogs
             for text in (dialog.title, dialog.opened_by)
             if text not in blob and text not in _DERIVED_DIALOG_TITLES
@@ -627,6 +623,54 @@ def test_derived_dialog_titles_have_no_leftovers() -> None:
     if blob is None:
         pytest.skip("frontend locales not available in this checkout")
     assert sorted(title for title in _DERIVED_DIALOG_TITLES if title in blob) == []
+
+
+# 視窗欄位標籤帶插值，語系檔裡沒有固定的原文：寫的是代入實際值之後使用者
+# 看到的字（請輸入機器名稱「…」以確認 ← 「請輸入機器名稱「{{name}}」以確認」；
+# 輸入「刪除」以確認 ← 「輸入「{{word}}」以確認」）。
+_DERIVED_DIALOG_FIELD_LABELS = frozenset(
+    {"請輸入機器名稱「…」以確認", "輸入「刪除」以確認"}
+)
+
+
+def test_dialog_field_labels_match_the_interface() -> None:
+    """視窗欄位名稱要跟畫面上的字一致，否則模型會講一個畫面上沒有的欄位。"""
+    blob = _locale_blob()
+    if blob is None:
+        pytest.skip("frontend locales not available in this checkout")
+    stale = sorted(
+        {
+            field.label
+            for surface in get_surfaces_for_user(_ADMIN)
+            for dialog in surface.dialogs
+            for field in dialog.fields
+            if field.label not in blob and field.label not in _DERIVED_DIALOG_FIELD_LABELS
+        }
+    )
+    assert stale == []
+
+
+def test_derived_dialog_field_labels_have_no_leftovers() -> None:
+    blob = _locale_blob()
+    if blob is None:
+        pytest.skip("frontend locales not available in this checkout")
+    assert (
+        sorted(
+            label for label in _DERIVED_DIALOG_FIELD_LABELS if label in blob
+        )
+        == []
+    )
+
+
+def test_derived_dialog_field_labels_are_all_still_in_use() -> None:
+    """畫面不再用的欄位名稱要從豁免清單拿掉，免得之後有人照著加回一個對不上的字。"""
+    used = {
+        field.label
+        for surface in get_surfaces_for_user(_ADMIN)
+        for dialog in surface.dialogs
+        for field in dialog.fields
+    }
+    assert sorted(_DERIVED_DIALOG_FIELD_LABELS - used) == []
 
 
 # ------------------------------------------------------ 排成給模型的說明
@@ -669,7 +713,7 @@ def test_help_omits_sections_that_have_nothing_to_say() -> None:
 def test_every_real_page_renders_everything_it_defines() -> None:
     """模型回答某一頁時，定義裡寫的每一項都要在說明裡找得到。"""
     routes = get_routes_for_user(_ADMIN)
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_ADMIN):
         text = render_help(surface, role=UserRole.admin, routes=routes)
         assert text.startswith(f"【{surface.title}】（頁面 id：{surface.id}）")
         assert surface.purpose in text
@@ -699,7 +743,7 @@ def test_fallback_page_guide_is_composed_from_the_definition() -> None:
     )
     bare = SurfaceSpec(id="bare", path="/bare", title="空頁", purpose="沒有別的。")
     assert render_page_guide(bare, role=UserRole.student) == "**空頁**：沒有別的。"
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_ADMIN):
         guide = render_page_guide(surface, role=UserRole.admin)
         assert guide.startswith(f"**{surface.title}**：{surface.purpose}")
         for dialog in surface.dialogs:
@@ -722,12 +766,12 @@ def test_catalog_keeps_one_entry_per_distinct_explanation() -> None:
         "demo-form",
     ]
 
-    real = catalog_surfaces(all_surfaces())
+    real = catalog_surfaces(get_surfaces_for_user(_ADMIN))
     ids = [surface.id for surface in real]
     assert len(ids) == len(set(ids))
     keys = [(s.title, s.purpose, s.when_to_use) for s in real]
     assert len(keys) == len(set(keys))
-    assert set(keys) == {(s.title, s.purpose, s.when_to_use) for s in all_surfaces()}
+    assert set(keys) == {(s.title, s.purpose, s.when_to_use) for s in get_surfaces_for_user(_ADMIN)}
     assert {"my-requests", "request-form"} <= set(ids)
 
 
@@ -740,6 +784,32 @@ def test_catalog_lines_are_one_page_per_line() -> None:
         assert f"｜何時用：{surface.when_to_use}" in line
     bare = SurfaceSpec(id="bare", path="/bare", title="空頁", purpose="沒有別的。")
     assert catalog_lines([bare]) == "- bare｜空頁｜沒有別的。"
+
+
+@pytest.mark.parametrize(
+    ("surface_id", "words"),
+    [
+        ("courses", ["課堂機器"]),
+        ("request-form", ["借一台", "VM", "LXC"]),
+        ("firewall", ["開埠", "port"]),
+        ("class-setup", ["開課"]),
+        ("class-management", ["學生名單"]),
+        ("course-template-management", ["多機環境", "環境範本"]),
+        ("batch-review", ["批次審核", "開通"]),
+        ("gpu-mgmt", ["顯卡"]),
+        ("monitoring", ["CPU", "負載"]),
+        ("storage", ["NVMe", "SSD"]),
+        ("ldap", ["網域帳號", "AD"]),
+        ("scheduler", ["overcommit"]),
+    ],
+)
+def test_catalog_lines_keep_the_words_people_use(
+    surface_id: str, words: list[str]
+) -> None:
+    """模型只憑頁面目錄挑頁面：使用者常講、標題沒有的說法要留在「何時用」。"""
+    lines = catalog_lines(catalog_surfaces(get_surfaces_for_user(_ADMIN))).split("\n")
+    line = next(line for line in lines if line.startswith(f"- {surface_id}｜"))
+    assert [word for word in words if word not in line] == []
 
 
 # ------------------------------------------------------ 畫面對應到頁面
@@ -780,17 +850,17 @@ def test_catalog_lines_are_one_page_per_line() -> None:
 def test_current_screen_is_resolved_from_the_path(
     path: str | None, surface_id: str | None, expected: str | None
 ) -> None:
-    matched = match_surface(all_surfaces(), path, surface_id)
+    matched = match_surface(get_surfaces_for_user(_ADMIN), path, surface_id)
     assert (matched.id if matched else None) == expected
 
 
 def test_every_real_page_is_found_by_its_own_path() -> None:
     """把樣板裡的參數換成實際的值，一定找得回同一個畫面（或說明相同的那一個）。"""
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_ADMIN):
         path = "/".join(
             "42" if part.startswith(":") else part for part in surface.path.split("/")
         )
-        matched = match_surface(all_surfaces(), path, surface.id)
+        matched = match_surface(get_surfaces_for_user(_ADMIN), path, surface.id)
         assert matched is not None and matched.id == surface.id, surface.id
 
 
@@ -862,7 +932,7 @@ def test_every_catalog_route_is_reachable_through_some_surface() -> None:
     routes = all_routes()
     reachable = {
         target.path
-        for surface in all_surfaces()
+        for surface in get_surfaces_for_user(_ADMIN)
         if (target := page_target(surface, routes)) is not None
     }
     assert sorted({route.path for route in routes} - reachable) == []
@@ -872,7 +942,7 @@ def test_every_catalog_route_is_reachable_through_some_surface() -> None:
 def test_page_buttons_only_ever_lead_to_routes_the_user_has(user: Any) -> None:
     routes = get_routes_for_user(user)
     allowed = {route.path for route in routes}
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_ADMIN):
         target = page_target(surface, routes)
         if target is not None:
             assert target.path in allowed
@@ -882,10 +952,98 @@ def test_page_buttons_only_ever_lead_to_routes_the_user_has(user: Any) -> None:
 # ------------------------------------------------------------ 小工具
 
 
-def test_find_helpers_handle_blank_and_unknown_input() -> None:
-    assert find_surface("  ", all_surfaces()) is None
-    assert find_surface("does-not-exist", all_surfaces()) is None
-    assert find_surface(" request-form ", all_surfaces()) is _surface("request-form")
+def test_find_element_handles_blank_and_unknown_input() -> None:
     assert find_element(_DEMO, " ") is None
     assert find_element(_DEMO, "demo.nope") is None
     assert find_element(_DEMO, " demo.name ") is _DEMO.elements[0]
+
+
+def test_connection_dialog_hostname_prefix_must_be_a_single_segment() -> None:
+    """共用的「網址開頭」說明要寫明不能有「.」，不只防火牆頁、資源詳情頁也要看得到。"""
+    for surface_id in ("firewall", "resource-detail"):
+        surface = _surface(surface_id)
+        helps = [
+            field.help
+            for dialog in surface.dialogs
+            for field in dialog.fields
+            if field.label == "網址開頭（自己取名）"
+        ]
+        assert helps, surface_id
+        for help_text in helps:
+            assert "只能有一段" in help_text
+            assert "不能有「.」" in help_text
+            assert "my-app" in help_text
+            assert "不能送出" in help_text
+        rendered = render_help(surface, role=UserRole.admin, routes=get_routes_for_user(_ADMIN))
+        assert "不能有「.」" in rendered, surface_id
+
+
+def test_ai_monitoring_users_tab_states_top_100_token_limit() -> None:
+    """使用者用量分頁也只載入 Tokens 用量最多的 100 位，分頁數字是總人數，不能說成完整清單。"""
+    surface = _surface("ai-monitoring")
+    users_features = [
+        feature
+        for feature in surface.features
+        if feature.startswith("「使用者用量」分頁")
+    ]
+    assert users_features
+    for feature in users_features:
+        assert "Tokens 用量最多的 100 位" in feature
+        assert "搜尋也只在這些資料裡找" in feature
+    users_tab = find_element(surface, "aimon.tab_users")
+    assert users_tab is not None
+    assert "Tokens 用量最多的 100 位" in users_tab.help
+    assert "搜尋也只在這些資料裡找" in users_tab.help
+
+
+def test_monitoring_mining_incidents_do_not_claim_always_suspended() -> None:
+    """挖礦事件不一定已暫停：自動暫停關閉、受保護或暫停失敗時仍停在已偵測、機器仍在執行。"""
+    surface = _surface("monitoring")
+    mining_features = [
+        feature
+        for feature in surface.features
+        if feature.startswith("「挖礦事件」分頁")
+    ]
+    assert mining_features
+    joined = "\n".join(mining_features)
+    assert "已自動存證並暫停" not in joined
+    assert "已偵測" in joined
+    assert "仍在執行" in joined
+    assert "自動暫停關閉" in joined
+    assert "受保護" in joined
+
+
+def test_my_requests_provisioning_cancel_states_in_flight_rejection() -> None:
+    """開通中的申請建立作業進行中時撤銷會被拒絕，只有卡住超過 30 分鐘才可撤銷。"""
+    surface = _surface("my-requests")
+    cancel_features = [
+        feature
+        for feature in surface.features
+        if "開通中" in feature and "撤銷" in feature
+    ]
+    assert cancel_features
+    joined = "\n".join(cancel_features)
+    assert "建立作業進行中" in joined
+    assert "30 分鐘" in joined
+    assert "我的資源" in joined
+    cancel = find_element(surface, "myreq.cancel")
+    assert cancel is not None
+    assert "建立作業進行中" in cancel.help
+    assert "30 分鐘" in cancel.help
+    assert "我的資源" in cancel.help
+
+
+def test_my_resources_provisioning_cancel_states_in_flight_rejection() -> None:
+    """我的資源的「開通中」取消申請同樣要寫明建立作業進行中會被拒絕、超過 30 分鐘才可取消。"""
+    surface = _surface("my-resources")
+    cancel_features = [
+        feature
+        for feature in surface.features
+        if "開通中" in feature and "取消申請" in feature
+    ]
+    assert cancel_features
+    joined = "\n".join(cancel_features)
+    assert "建立作業進行中" in joined
+    assert "30 分鐘" in joined
+    assert "機器建好後不能取消" in joined
+    assert "刪除" in joined

@@ -238,7 +238,7 @@ def analysis_write_issues(
     analysis: TeacherJudgeRubricAnalysis,
     previous: Any,
 ) -> list[dict[str, Any]]:
-    """Allow unchanged legacy plans, while validating every new/changed plan."""
+    """Allow unchanged plans, while validating every new/changed plan."""
     previous_items = previous.get("items", []) if isinstance(previous, dict) else []
     previous_items = previous_items if isinstance(previous_items, list) else []
     previous_by_id = {}
@@ -265,19 +265,11 @@ def analysis_write_issues(
             issues.append({"item_id": item.id, "message": "檢查項目 id 重複"})
         seen_items.add(item.id)
         old = previous_by_id.get(item.id)
-        legacy = any(
-            step.collector is None or getattr(step.collector, "cwd", None) is not None
-            for step in item.check_steps
+        unchanged = old is not None and all(
+            getattr(item, field) == getattr(old, field) for field in plan_fields
         )
-        if (
-            legacy
-            and old
-            and all(
-                getattr(item, field) == getattr(old, field) for field in plan_fields
-            )
-        ):
-            continue
-        issues.extend(typed_item_issues(item))
+        if not unchanged:
+            issues.extend(typed_item_issues(item))
         for step in item.check_steps:
             if step.collector is None or not step.id:
                 continue

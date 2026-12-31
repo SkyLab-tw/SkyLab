@@ -12,11 +12,12 @@ API key 只在終端機以隱藏輸入讀取，不會寫入檔案或列印到畫
 from __future__ import annotations
 
 import getpass
+import http.client
 import json
 import os
 import sys
 from typing import Any
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 REQUEST_TIMEOUT_SECONDS = 120
@@ -35,6 +36,33 @@ def api_base_url(platform_url: str) -> str:
     return f"{url}/api/v1/ai-proxy"
 
 
+def _error_message_from_payload(payload: Any) -> str | None:
+    """從已解析的錯誤回應擷取簡短訊息；detail 可能是含 message 的物件（例如 429）。"""
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        message = error.get("message")
+        if isinstance(message, str) and message.strip():
+            return message.strip()[:500]
+    for key in ("detail", "message"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:500]
+        if isinstance(value, dict):
+            nested = value.get("message")
+            if isinstance(nested, str) and nested.strip():
+                return nested.strip()[:500]
+            nested_error = value.get("error")
+            if isinstance(nested_error, dict):
+                nested_message = nested_error.get("message")
+                if isinstance(nested_message, str) and nested_message.strip():
+                    return nested_message.strip()[:500]
+    if isinstance(error, str) and error.strip():
+        return error.strip()[:500]
+    return None
+
+
 def _error_message(raw_body: bytes) -> str:
     """從錯誤回應擷取簡短訊息，避免直接傾印整個回應。"""
     try:
@@ -42,16 +70,9 @@ def _error_message(raw_body: bytes) -> str:
     except (TypeError, ValueError):
         return raw_body.decode("utf-8", errors="replace").strip()[:500] or "無錯誤內容"
 
-    if isinstance(payload, dict):
-        error = payload.get("error")
-        if isinstance(error, dict):
-            message = error.get("message")
-            if isinstance(message, str) and message.strip():
-                return message.strip()[:500]
-        for key in ("detail", "message"):
-            message = payload.get(key)
-            if isinstance(message, str) and message.strip():
-                return message.strip()[:500]
+    message = _error_message_from_payload(payload)
+    if message:
+        return message
     return "伺服器回傳了無法辨識的錯誤格式"
 
 
@@ -82,17 +103,34 @@ def request_json(
         with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             raw_body = response.read()
     except HTTPError as exc:
-        raise APIRequestError(
-            f"HTTP {exc.code}：{_error_message(exc.read())}"
-        ) from exc
-    except (TimeoutError, URLError) as exc:
+        try:
+            message = _error_message(exc.read())
+        except (OSError, http.client.HTTPException):
+            # 讀錯誤本文時連線中斷：仍以 HTTP 狀態碼回報，Retry-After 照樣附上。
+            message = "錯誤內容讀取中斷"
+        error_headers = getattr(exc, "headers", None)
+        retry_after = (
+            error_headers.get("Retry-After") if error_headers is not None else None
+        )
+        if isinstance(retry_after, str) and retry_after.strip():
+            message = f"{message}（請等 {retry_after.strip()} 秒後再試）"
+        raise APIRequestError(f"HTTP {exc.code}：{message}") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        # URLError 與 TimeoutError 都是 OSError 的子類；等回應與讀取本文時
+        # http.client 拋出的 RemoteDisconnected、IncompleteRead 等也不在此之外。
         reason = getattr(exc, "reason", exc)
         raise APIRequestError(f"無法連線到 API：{reason}") from exc
 
     try:
-        return json.loads(raw_body.decode("utf-8"))
+        parsed = json.loads(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         raise APIRequestError("API 回應不是有效的 JSON") from exc
+    if isinstance(parsed, dict) and parsed.get("error"):
+        # 後端保活逾時後會先送 200，真正的錯誤以 OpenAI 格式放在本文裡。
+        raise APIRequestError(
+            _error_message_from_payload(parsed) or "伺服器回傳了無法辨識的錯誤格式"
+        )
+    return parsed
 
 
 def fetch_models(base_url: str, api_key: str) -> list[str]:
@@ -190,6 +228,7 @@ def chat(base_url: str, model: str, api_key: str) -> None:
 
         answer = _assistant_text(response)
         if not answer:
+            messages.pop()
             finish_reason = "未知"
             if isinstance(response, dict):
                 choices = response.get("choices")

@@ -8,12 +8,14 @@ import asyncio
 import copy
 import hashlib
 import json
+import logging
 import uuid
 from pathlib import Path
 from typing import Any
 
 from fastapi import UploadFile
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, delete, func, select
 
 from app.core.authorizers import (
@@ -57,6 +59,8 @@ from app.services.recycle_bin.core import mark_trashed
 from app.services.teaching import course_publication_service
 from app.services.teaching.class_network_service import network_segments
 from app.services.user import audit_service
+
+logger = logging.getLogger(__name__)
 
 # 與班級任務檔同一套做法：檔案落在 data/ 底下，資料庫只存 storage_key
 ENVIRONMENT_FILE_ROOT = (
@@ -104,8 +108,23 @@ def list_versions(
 
 
 def latest_version(
-    session: Session, environment: CourseEnvironment
+    session: Session, environment: CourseEnvironment, *, for_update: bool = False
 ) -> CourseEnvironmentVersion:
+    if for_update:
+        # 寫入路徑先鎖住最新版本列再檢查狀態，否則另一個請求可以在檢查
+        # 之後、寫入之前發布，寫入端就把已發布版本改掉了；populate_existing
+        # 確保拿到的是資料庫裡的最新狀態，不是 identity map 的舊值
+        version = session.exec(
+            select(CourseEnvironmentVersion)
+            .where(CourseEnvironmentVersion.environment_id == environment.id)
+            .order_by(col(CourseEnvironmentVersion.version).desc())
+            .limit(1)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).first()
+        if version is None:
+            raise NotFoundError(t("course_env.version_not_found"))
+        return version
     versions = list_versions(session, environment.id)
     if not versions:
         raise NotFoundError(t("course_env.version_not_found"))
@@ -162,6 +181,8 @@ def validate_custom_source(
             )
         ):
             raise BadRequestError(t("course_env.template_not_ready", name=node.name))
+        if template.resource_type.lower() != "qemu":
+            raise BadRequestError(t("course_env.type_mismatch", name=node.name))
         return
     if reference not in proxmox_service.get_lxc_template_node_map():
         raise BadRequestError(t("course_env.lxc_image_not_found", name=node.name))
@@ -286,14 +307,24 @@ def replace_nodes(
         )
 
 
+def _require_environment_name(name: str) -> None:
+    # schema 只擋空字串，全空白名稱 strip 後會變成空字串，寫入前先擋
+    if not name.strip():
+        raise BadRequestError(t("course_env.name_required"))
+
+
 def assign_environment_fields(
     environment: CourseEnvironment, body: EnvironmentCreate
 ) -> None:
     """把表單的名稱、用途與提供方式寫到環境列上。"""
+    _require_environment_name(body.name)
     environment.name = body.name.strip()
     environment.description = body.description
     environment.usage_scope = body.usage_scope
-    environment.max_concurrent_sessions = body.max_concurrent_sessions
+    # 沒帶這個欄位就不動現值：編輯器不提供同時上限，草稿發布時帶來的
+    # null 是「沒設定」而不是「要清空」；只有明帶（設值或明帶 null）才覆寫
+    if "max_concurrent_sessions" in body.model_fields_set:
+        environment.max_concurrent_sessions = body.max_concurrent_sessions
 
 
 def replace_configuration(
@@ -383,7 +414,9 @@ def serialize_version(
         "published_at": version.published_at,
         "classes": int(class_count or 0),
         "peer_policy": version.peer_policy,
-        "nodes": [node.model_dump() for node in nodes],
+        # 舊資料列可能存著 custom_unprivileged=False，但建機一律非特權：回傳實際會建
+        # 出來的樣子，編輯器把它原樣送回來存檔時也才不會被拒絕
+        "nodes": [{**node.model_dump(), "custom_unprivileged": True} for node in nodes],
         "edges": [edge.model_dump() for edge in edges],
         "publications": [item.model_dump() for item in publications],
         "per_student": {
@@ -448,27 +481,81 @@ def list_published_environments(
 # --- 草稿與編輯 ----------------------------------------------------------------
 
 
+def _draft_display_name(body: EnvironmentDraftIn) -> str | None:
+    """草稿快照裡的名稱：configuration 優先，editor 備用；空白視為沒給。"""
+    for section in (body.configuration, body.editor):
+        if isinstance(section, dict):
+            name = section.get("name")
+            if isinstance(name, str) and name.strip():
+                return name.strip()[:255]
+    return None
+
+
+def _find_draft_by_request_id(
+    session: Session, owner: User, draft_id: uuid.UUID | None
+) -> CourseEnvironment | None:
+    """依前端的 draft_id 找同一位擁有者先前建好的草稿。
+
+    draft_id 是重試用的請求識別，不是環境主鍵：第一次 POST 已提交但
+    回應遺失時，重試會帶同一個 draft_id 來，存放在
+    ``draft_request_id`` 的列可以據此續寫同一份草稿，而不是再建一份
+    孤立的。查詢預設看不到回收桶裡的列，所以已刪除的草稿不會被回傳；
+    撞到部分唯一索引時的那條路徑見 ``create_draft``。
+    """
+    if draft_id is None:
+        return None
+    return session.exec(
+        select(CourseEnvironment).where(
+            CourseEnvironment.owner_id == owner.id,
+            CourseEnvironment.draft_request_id == draft_id,
+        )
+    ).first()
+
+
 def create_draft(
     session: Session, owner: User, body: EnvironmentDraftIn
 ) -> dict[str, Any]:
-    # 新資料列的 id 一律由伺服器產生
-    environment = CourseEnvironment(id=uuid.uuid4(), owner_id=owner.id, name="")
+    existing = _find_draft_by_request_id(session, owner, body.draft_id)
+    if existing is not None:
+        return save_draft(session, existing, body)
+    # 新資料列的 id 一律由伺服器產生，draft_id 只存成請求識別
+    environment = CourseEnvironment(
+        id=uuid.uuid4(),
+        owner_id=owner.id,
+        draft_request_id=body.draft_id,
+        name=_draft_display_name(body) or "",
+    )
     version = CourseEnvironmentVersion(
         environment_id=environment.id, version=1, draft_data=body.model_dump(mode="json")
     )
     session.add(environment)
     session.add(version)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        # 兩個請求同時用同一個 draft_id 建草稿：先查的那一步都沒看到，
+        # 後 commit 的一方撞到（擁有者、draft_request_id）的唯一索引。
+        # 回復後回傳先建好的那一份續寫；找不到既有列表示是別的約束，
+        # 原樣重新拋出，不吞掉。
+        session.rollback()
+        existing = _find_draft_by_request_id(session, owner, body.draft_id)
+        if existing is not None:
+            return save_draft(session, existing, body)
+        raise
     return serialize_version(session, environment, version)
 
 
 def save_draft(
     session: Session, environment: CourseEnvironment, body: EnvironmentDraftIn
 ) -> dict[str, Any]:
-    version = latest_version(session, environment)
+    version = latest_version(session, environment, for_update=True)
     if version.status != CourseEnvironmentVersionStatus.draft:
         raise BadRequestError(t("course_env.published_immutable"))
     version.draft_data = body.model_dump(mode="json")
+    # 名稱同步到環境列：回收桶與稽核用的是 environment.name，
+    # 只存 draft_data 的話未發布草稿在那裡會是空白
+    if (name := _draft_display_name(body)) is not None:
+        environment.name = name
     environment.updated_at = get_datetime_utc()
     session.add(version)
     session.add(environment)
@@ -479,6 +566,7 @@ def save_draft(
 def create_environment(
     session: Session, owner: User, body: EnvironmentCreate
 ) -> dict[str, Any]:
+    _require_environment_name(body.name)
     environment = CourseEnvironment(
         owner_id=owner.id,
         name=body.name.strip(),
@@ -501,7 +589,7 @@ def update_environment(
     body: EnvironmentCreate,
     current_user: User,
 ) -> dict[str, Any]:
-    version = latest_version(session, environment)
+    version = latest_version(session, environment, for_update=True)
     if version.status != CourseEnvironmentVersionStatus.draft:
         raise BadRequestError(t("course_env.published_immutable"))
     assign_environment_fields(environment, body)
@@ -528,10 +616,17 @@ def update_basics(
     期限走完。若最新版本還帶著草稿快照，連草稿一起改，免得之後發布又把這次
     的調整蓋回去。
     """
+    _require_environment_name(body.name)
+    # 先鎖住版本列再改環境列：若先指派欄位，查詢前的 autoflush 會先送出
+    # UPDATE course_environments，與其他寫入路徑的鎖定順序相反而互等
+    version = latest_version(session, environment, for_update=True)
     environment.name = body.name.strip()
     environment.description = body.description
     environment.usage_scope = body.usage_scope
-    version = latest_version(session, environment)
+    # 同時上限照「沒帶就不動、明帶才覆寫」處理：基礎資訊表單不提供
+    # 這個欄位時，發布後已設好的上限不會被誤清
+    if "max_concurrent_sessions" in body.model_fields_set:
+        environment.max_concurrent_sessions = body.max_concurrent_sessions
     if version.draft_data:
         # 複製一份再改：JSON 欄位就地修改不會被 ORM 偵測到，不會寫回
         draft = copy.deepcopy(version.draft_data)
@@ -540,6 +635,8 @@ def update_basics(
             "description": environment.description,
             "usage_scope": body.usage_scope,
         }
+        if "max_concurrent_sessions" in body.model_fields_set:
+            fields["max_concurrent_sessions"] = body.max_concurrent_sessions
         if isinstance(draft.get("configuration"), dict):
             draft["configuration"].update(fields)
         if isinstance(draft.get("editor"), dict):
@@ -565,13 +662,19 @@ def publish(
     session: Session, environment: CourseEnvironment, current_user: User
 ) -> dict[str, Any]:
     owner = environment_owner(session, environment, current_user)
-    version = latest_version(session, environment)
+    version = latest_version(session, environment, for_update=True)
     if version.status != CourseEnvironmentVersionStatus.draft:
         raise BadRequestError(t("course_env.only_draft_publishable"))
     if version.draft_data:
         draft = EnvironmentDraftIn.model_validate(version.draft_data)
         try:
-            body = EnvironmentCreate.model_validate(draft.configuration)
+            # 草稿的 configuration 來自編輯器，它不提供同時上限、固定送
+            # null：發布時把 null 視為「沒帶」，保留經 API 設過的上限；
+            # 明帶整數才會覆寫（見 assign_environment_fields）
+            configuration = dict(draft.configuration)
+            if configuration.get("max_concurrent_sessions") is None:
+                configuration.pop("max_concurrent_sessions", None)
+            body = EnvironmentCreate.model_validate(configuration)
         except ValidationError as exc:
             # pydantic 的原文是英文加欄位路徑，換成老師看得懂的一句話
             raise BadRequestError(
@@ -583,7 +686,22 @@ def publish(
         replace_configuration(session, version, body, owner=owner)
         session.flush()
         version.draft_data = None
+    elif not environment.name.strip():
+        # 經 POST / PUT 存下來的版本沒有 draft_data，名稱只能靠環境列檢查
+        raise BadRequestError(t("course_env.publish_name_required"))
     nodes = quick_practice.nodes_for_version(session, version_id=version.id)
+    for node in nodes:
+        # 以前經 API 存下來、還沒發布的特權設定：建機一律非特權，發布的內容
+        # （與雜湊）跟著改成實際會建出來的樣子
+        if not node.custom_unprivileged:
+            logger.warning(
+                "Environment version %s node %s was stored as privileged; "
+                "publishing it as unprivileged",
+                version.id,
+                node.node_key,
+            )
+            node.custom_unprivileged = True
+            session.add(node)
     edges = list_edges(session, version.id)
     publications = course_publication_service.list_for_version(
         session, version_id=version.id
@@ -662,19 +780,26 @@ def _record_file(
     size_bytes: int,
     uploaded_by: User,
 ) -> dict[str, Any]:
-    session.add(
-        CourseEnvironmentFile(
-            id=file_id,
-            environment_id=environment.id,
-            filename=filename,
-            storage_key=storage_key,
-            size_bytes=size_bytes,
-            uploaded_by=uploaded_by.id,
+    try:
+        session.add(
+            CourseEnvironmentFile(
+                id=file_id,
+                environment_id=environment.id,
+                filename=filename,
+                storage_key=storage_key,
+                size_bytes=size_bytes,
+                uploaded_by=uploaded_by.id,
+            )
         )
-    )
-    environment.updated_at = get_datetime_utc()
-    session.add(environment)
-    session.commit()
+        environment.updated_at = get_datetime_utc()
+        session.add(environment)
+        session.commit()
+    except Exception:
+        # 磁碟上的檔案已經寫好，資料庫紀錄沒存進去就沒有資料列指向它；
+        # purge 路徑都依資料列刪檔，清不掉的話會永久留在磁碟上
+        session.rollback()
+        remove_file_blob(storage_key)
+        raise
     return serialize_version(
         session, environment, latest_version(session, environment)
     )
@@ -768,7 +893,10 @@ def _require_unreferenced(session: Session, environment: CourseEnvironment) -> N
     reasons = environment_references(session, environment.id)
     if reasons:
         raise BadRequestError(
-            t("course_env.delete_blocked", reasons="、".join(reasons))
+            t(
+                "course_env.delete_blocked",
+                reasons=t("course_env.reason_separator").join(reasons),
+            )
         )
 
 
@@ -780,6 +908,19 @@ def delete_environment(
     沒有下架或封存狀態：被用過的環境不想再提供快速練習，只能把套用方式收窄。
     在回收桶裡的環境到處都查不到（清單、快速練習、開課選環境），所以不會再多出引用。
     """
+    # 先鎖住環境列再檢查引用：launch 取得容量鎖後也會鎖同一列才寫練習，
+    # 兩邊只能有一邊先 commit；若 launch 先完成，引用計數才看得到新練習，
+    # 若這邊先鎖，launch 的重讀會看到回收桶版的列而擋下。populate_existing
+    # 確保檢查的是資料庫裡的最新狀態，不是呼叫端先載入的舊物件。
+    locked = session.exec(
+        select(CourseEnvironment)
+        .where(CourseEnvironment.id == environment.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+    if locked is None:
+        raise NotFoundError(t("course_env.not_found"))
+    environment = locked
     _require_unreferenced(session, environment)
     mark_trashed(environment, actor_id=actor_id)
     session.add(environment)

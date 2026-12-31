@@ -9,6 +9,7 @@ import pytest
 from sqlmodel import Session, SQLModel, create_engine
 
 from app.exceptions import AppError
+from app.models import GatewayConfig, SystemSetup
 from app.repositories import gateway_config as gateway_repo
 from app.repositories import ldap_config as ldap_repo
 from app.repositories import platform_entry as platform_repo
@@ -94,6 +95,52 @@ def test_system_setup_created_on_demand(session: Session) -> None:
     )
     done = setup_repo.mark_completed(session=session)
     assert done.completed is True and done.completed_at is not None
+
+
+def _hide_first_get(session: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    """模擬另一請求在第一次查詢後、寫入前搶先建立那一列：第一次 get 查不到。"""
+    real_get = session.get
+    gets = {"count": 0}
+
+    def fake_get(*args: object, **kwargs: object) -> object:
+        gets["count"] += 1
+        if gets["count"] == 1:
+            return None
+        return real_get(*args, **kwargs)
+
+    monkeypatch.setattr(session, "get", fake_get)
+
+
+def test_system_setup_returns_existing_row_on_concurrent_insert(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session.add(SystemSetup(id=setup_repo.SYSTEM_SETUP_ID, completed=True))
+    session.commit()
+    _hide_first_get(session, monkeypatch)
+
+    state = setup_repo.get_system_setup(session=session)
+
+    assert state.id == setup_repo.SYSTEM_SETUP_ID
+    assert state.completed is True
+
+
+def test_system_setup_concurrent_insert_keeps_caller_pending_change(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session.add(GatewayConfig(id=1, host="10.0.0.1"))
+    session.add(SystemSetup(id=setup_repo.SYSTEM_SETUP_ID, completed=True))
+    session.commit()
+
+    # 呼叫端還沒提交的變更：撞鍵回滾時不該一起被復原。
+    session.get(GatewayConfig, 1).host = "10.0.0.9"
+    _hide_first_get(session, monkeypatch)
+
+    state = setup_repo.get_system_setup(session=session)
+    assert state.completed is True
+
+    session.commit()
+    session.expire_all()
+    assert session.get(GatewayConfig, 1).host == "10.0.0.9"
 
 
 # ── ldap_config ────────────────────────────────────────────────────────────

@@ -6,16 +6,16 @@ from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import Date, and_, case, cast, func, literal, or_
+from sqlalchemy import Date, and_, case, cast, func, literal, or_, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import aliased, object_session
-from sqlmodel import Session, col, select
+from sqlalchemy.orm import aliased, object_session, selectinload
+from sqlmodel import Session, col, select, update
 
 from app.core.authorizers import require_ai_api_access, require_ai_api_manage
 from app.core.i18n import t
 from app.core.permissions import is_admin
 from app.core.security import decrypt_value, encrypt_value
-from app.exceptions import BadRequestError, ConflictError, NotFoundError
+from app.exceptions import AppError, BadRequestError, ConflictError, NotFoundError
 from app.features.ai.config import settings as ai_api_settings
 from app.models import (
     API_KEY_PREFIX_LENGTH,
@@ -64,12 +64,32 @@ MONITORING_SUCCESS_STATUSES = ("success", "ok", "200")
 DEFAULT_USAGE_WINDOW_DAYS = 30
 
 
+def _date_range_error() -> AppError:
+    """日期算術超出 datetime 可表示的範圍時，回 422 而不是讓 OverflowError 變成 500。"""
+    return AppError(t("ai_gateway.date_range_out_of_bounds"), 422)
+
+
+def _strip_required_text(value: str, *, field: str, min_length: int) -> str:
+    """去前後空白後再驗長度：只驗原始長度，純空白會通過檢查最後存成空字串。"""
+    stripped = value.strip()
+    if len(stripped) < min_length:
+        raise BadRequestError(
+            t("validation.string_too_short", field=field, min=min_length)
+        )
+    return stripped
+
+
 def default_usage_window(
     start_date: datetime | None, end_date: datetime | None
 ) -> tuple[datetime, datetime]:
     """補齊使用統計的查詢區間：沒給結束就用現在，沒給開始就往前推 30 天。"""
     end = end_date or datetime.now(timezone.utc)
-    start = start_date or end - timedelta(days=DEFAULT_USAGE_WINDOW_DAYS)
+    if start_date is not None:
+        return start_date, end
+    try:
+        start = end - timedelta(days=DEFAULT_USAGE_WINDOW_DAYS)
+    except OverflowError as exc:
+        raise _date_range_error() from exc
     return start, end
 
 
@@ -196,6 +216,7 @@ def _to_request_public(req: AIAPIRequest) -> AIAPIRequestPublic:
         user_id=req.user_id,
         user_email=req.user.email if req.user else None,
         user_full_name=req.user.full_name if req.user else None,
+        applicant_deleted=req.user is not None and req.user.deleted_at is not None,
         purpose=req.purpose,
         api_key_name=req.api_key_name,
         duration=req.duration,
@@ -320,6 +341,11 @@ def _validate_request_duration(duration: str, user: User) -> None:
 def create_request(
     *, session: Session, request_in: AIAPIRequestCreate, user: User
 ) -> AIAPIRequestPublic:
+    # 先去空白再驗長度（繞過 schema 的 model_construct 也擋得住）
+    purpose = _strip_required_text(request_in.purpose, field="purpose", min_length=10)
+    api_key_name = _strip_required_text(
+        request_in.api_key_name, field="api_key_name", min_length=1
+    )
     # 以 User row 當每位申請人的 transaction mutex。兩個同步送件會依序取得
     # 這把鎖，再計算 pending 數量，不會同時讀到舊 count 而一起超額寫入。
     applicant = session.exec(
@@ -352,8 +378,8 @@ def create_request(
 
     db_request = AIAPIRequest(
         user_id=applicant.id,
-        purpose=request_in.purpose.strip(),
-        api_key_name=request_in.api_key_name.strip(),
+        purpose=purpose,
+        api_key_name=api_key_name,
         duration=request_in.duration,
     )
     session.add(db_request)
@@ -380,6 +406,10 @@ def list_requests_by_user(
     )
     data_query = (
         select(AIAPIRequest)
+        .options(
+            selectinload(AIAPIRequest.user),
+            selectinload(AIAPIRequest.reviewer),
+        )
         .where(AIAPIRequest.user_id == user_id)
         .order_by(col(AIAPIRequest.created_at).desc())
         .offset(skip)
@@ -399,7 +429,10 @@ def list_all_requests(
     limit: int = 100,
 ) -> AIAPIRequestsPublic:
     count_query = select(func.count()).select_from(AIAPIRequest)
-    data_query = select(AIAPIRequest)
+    data_query = select(AIAPIRequest).options(
+        selectinload(AIAPIRequest.user),
+        selectinload(AIAPIRequest.reviewer),
+    )
     if status is not None:
         count_query = count_query.where(AIAPIRequest.status == status)
         data_query = data_query.where(AIAPIRequest.status == status)
@@ -453,8 +486,11 @@ def review_request(
             populate_existing=True,
             with_for_update={"key_share": True},
         )
-        if applicant is None or applicant.deleted_at is not None:
+        if applicant is None:
             raise NotFoundError(t("ai_gateway.request_not_found"))
+        if applicant.deleted_at is not None:
+            # 申請明明還在待審清單，說「找不到」會誤導審核者；明確告知帳號已刪、請駁回
+            raise BadRequestError(t("ai_gateway.applicant_account_deleted"))
         _validate_request_duration(db_request.duration, applicant)
 
     db_request.status = review_data.status
@@ -506,6 +542,48 @@ def review_request(
     return _to_request_public(db_request)
 
 
+def reject_pending_requests_for_permanently_deleted_account(
+    *, session: Session, user_id: uuid.UUID, actor_id: uuid.UUID | None = None
+) -> int:
+    """帳號永久刪除（離開回收桶、不能再還原）時，一併結案待審的 AI API 申請。
+
+    只更新仍是 ``pending`` 的列：管理員同時審核時，審核那邊的列鎖與狀態檢查
+    會先決定結果，PostgreSQL 等鎖醒來後會重新檢查 ``pending`` 條件，這裡不會
+    蓋掉已核准或已駁回的決定。只是移進回收桶時不可呼叫（還能還原，申請要留著）。
+    不 commit，隨呼叫端的交易一起提交。
+    """
+    comment = t(
+        "ai_gateway.pending_request_rejected_account_permanently_deleted"
+    )
+    result = session.execute(
+        update(AIAPIRequest)
+        .where(
+            AIAPIRequest.user_id == user_id,
+            AIAPIRequest.status == AIAPIRequestStatus.pending,
+        )
+        .values(
+            status=AIAPIRequestStatus.rejected,
+            reviewer_id=actor_id,
+            review_comment=comment,
+            reviewed_at=get_datetime_utc(),
+        )
+        .returning(AIAPIRequest.id)
+    )
+    rejected_ids = list(result.scalars().all())
+    for request_id in rejected_ids:
+        audit_service.log_action(
+            session=session,
+            user_id=actor_id,
+            action="ai_api_request_review",
+            details=(
+                f"Reviewed AI API request {request_id}: rejected. "
+                f"Comment: {comment}"
+            ),
+            commit=False,
+        )
+    return len(rejected_ids)
+
+
 def list_credentials_by_user(
     *, session: Session, user_id: uuid.UUID, skip: int = 0, limit: int = 100
 ) -> AIAPICredentialsPublic:
@@ -544,51 +622,33 @@ def list_all_credentials(
     now = get_datetime_utc()
 
     reviewer = aliased(User)
-    usage_subquery = (
-        select(
-            AIAPIUsage.credential_id,
-            func.max(AIAPIUsage.created_at).label("last_used_at"),
-        )
-        .where(AIAPIUsage.source == USAGE_SOURCE_API_KEY)
-        .group_by(col(AIAPIUsage.credential_id))
-        .subquery("credential_last_usage")
-    )
     base_from = (
         select(AIAPICredential.id)
         .select_from(AIAPICredential)
         .join(User, col(User.id) == col(AIAPICredential.user_id))
     )
-    data_columns: tuple[Any, ...] = (
-        AIAPICredential,
-        User,
-        AIAPIRequest,
-        reviewer,
-        usage_subquery.c.last_used_at,
-    )
     data_query = (
-        select(*data_columns)
+        select(AIAPICredential, User, AIAPIRequest, reviewer)
         .join(User, col(User.id) == col(AIAPICredential.user_id))
         .join(
             AIAPIRequest,
             col(AIAPIRequest.id) == col(AIAPICredential.request_id),
         )
         .outerjoin(reviewer, reviewer.id == AIAPIRequest.reviewer_id)
-        .outerjoin(
-            usage_subquery,
-            usage_subquery.c.credential_id == AIAPICredential.id,
-        )
     )
 
     keyword = query.strip() if query and query.strip() else (user_email or "").strip()
     filters = []
     if keyword:
-        like_pattern = f"%{keyword}%"
+        # autoescape：底線與百分號要當字面字元，不能當 LIKE 萬用字元
         filters.append(
             or_(
-                col(User.email).ilike(like_pattern),
-                col(User.full_name).ilike(like_pattern),
-                col(AIAPICredential.api_key_name).ilike(like_pattern),
-                col(AIAPICredential.api_key_prefix).ilike(like_pattern),
+                col(User.email).icontains(keyword, autoescape=True),
+                col(User.full_name).icontains(keyword, autoescape=True),
+                col(AIAPICredential.api_key_name).icontains(keyword, autoescape=True),
+                col(AIAPICredential.api_key_prefix).icontains(
+                    keyword, autoescape=True
+                ),
             )
         )
     if user_roles:
@@ -636,6 +696,24 @@ def list_all_credentials(
     )
     rows = session.exec(data_query).all()
 
+    # 只對本頁金鑰查最後使用時間：不帶 credential_id 範圍的聚合會掃整張
+    # ai_api_usage，頁面只顯示最多 100 把金鑰也一樣貴。
+    last_used_by_id: dict[uuid.UUID, datetime] = {}
+    if rows:
+        last_used_rows = session.exec(
+            select(AIAPIUsage.credential_id, func.max(AIAPIUsage.created_at))
+            .where(
+                AIAPIUsage.source == USAGE_SOURCE_API_KEY,
+                col(AIAPIUsage.credential_id).in_([row[0].id for row in rows]),
+            )
+            .group_by(col(AIAPIUsage.credential_id))
+        ).all()
+        last_used_by_id = {
+            credential_id: last_used
+            for credential_id, last_used in last_used_rows
+            if credential_id is not None and last_used is not None
+        }
+
     return AIAPICredentialsAdminPublic(
         data=[
             _to_credential_admin_public(
@@ -643,10 +721,10 @@ def list_all_credentials(
                 user=user,
                 request=request,
                 reviewer=reviewer_user,
-                last_used_at=last_used_at,
+                last_used_at=last_used_by_id.get(credential.id),
                 now=now,
             )
-            for credential, user, request, reviewer_user, last_used_at in rows
+            for credential, user, request, reviewer_user in rows
         ],
         count=count_rows(count_query),
         total_count=total_count_value,
@@ -757,6 +835,8 @@ def delete_credential(
 def update_credential_name(
     *, session: Session, credential_id: uuid.UUID, name: str, current_user: Any
 ) -> AIAPICredentialPublic:
+    # 去空白後再驗長度，純空白不能存成空名稱
+    name = _strip_required_text(name, field="api_key_name", min_length=1)
     credential = _get_manageable_credential(
         session=session, credential_id=credential_id, current_user=current_user
     )
@@ -930,22 +1010,56 @@ def record_template_call(
 # ===== 新增：查询使用统计 =====
 
 
-def _usage_timezone(tz: str | None) -> tzinfo:
-    """使用者瀏覽器的 IANA 時區；缺漏或無效時退回 UTC（舊版行為）。"""
+def _usage_timezone(session: Session, tz: str | None) -> tzinfo:
+    """使用者瀏覽器的 IANA 時區；缺漏或無效時退回 UTC（舊版行為）。
+
+    Python 的 tzdata（pip 安裝）與 PostgreSQL 映像的系統時區檔來源不同：
+    瀏覽器回傳的舊名（例如 ``Asia/Calcutta``）Python 認得，資料庫未必
+    認得，送進 ``timezone(name, ts)`` 會回「time zone ... not recognized」
+    變成 500。因此 PostgreSQL 上要再用 ``pg_timezone_names`` 確認名稱真的
+    存在，不存在就退回 UTC；SQLite 測試路徑只用 Python 偏移換算，不查。
+    """
     if not tz:
         return timezone.utc
     try:
-        return ZoneInfo(tz)
+        zone = ZoneInfo(tz)
     # 某些平台對 "Asia" 這類目錄名稱丟 PermissionError／IsADirectoryError 等
     # OSError；一律當成無效時區
     except (ZoneInfoNotFoundError, ValueError, OSError):
         return timezone.utc
+    if session.get_bind().dialect.name == "sqlite":
+        return zone
+    if zone.key not in _pg_timezone_names(session):
+        logger.warning("時區 %s 不在 PostgreSQL 的 pg_timezone_names 中，改用 UTC", tz)
+        return timezone.utc
+    return zone
+
+
+#: PostgreSQL 實際認得的時區名稱（pg_timezone_names），程序內快取一次。
+_PG_TIMEZONE_NAMES_CACHE: frozenset[str] | None = None
+
+
+def _pg_timezone_names(session: Session) -> frozenset[str]:
+    """讀取 PostgreSQL 的 ``pg_timezone_names``（程序內快取，時區檔不常變）。
+
+    查不到就把例外往上拋：拿不到清單時不能假裝「都認得」，
+    否則又會在之後的聚合查詢上 500。
+    """
+    global _PG_TIMEZONE_NAMES_CACHE
+    if _PG_TIMEZONE_NAMES_CACHE is not None:
+        return _PG_TIMEZONE_NAMES_CACHE
+    rows = session.exec(text("SELECT name FROM pg_timezone_names")).all()
+    _PG_TIMEZONE_NAMES_CACHE = frozenset(row[0] for row in rows)
+    return _PG_TIMEZONE_NAMES_CACHE
 
 
 def _local_date(value: datetime, zone: tzinfo) -> date:
     """查詢參數沒帶時區時視為 UTC（不能讓 astimezone 套用伺服器本機時區）。"""
     aware = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    return aware.astimezone(zone).date()
+    try:
+        return aware.astimezone(zone).date()
+    except OverflowError as exc:
+        raise _date_range_error() from exc
 
 
 def _usage_day_expr(
@@ -961,7 +1075,10 @@ def _usage_day_expr(
         aware = (
             reference if reference.tzinfo else reference.replace(tzinfo=timezone.utc)
         )
-        offset = aware.astimezone(zone).utcoffset() or timedelta(0)
+        try:
+            offset = aware.astimezone(zone).utcoffset() or timedelta(0)
+        except OverflowError as exc:
+            raise _date_range_error() from exc
         minutes = int(offset.total_seconds() // 60)
         return func.strftime(
             "%Y-%m-%d",
@@ -1068,7 +1185,7 @@ def get_user_usage_stats(
 
     ``tz`` 為瀏覽器的 IANA 時區，決定每日分桶以哪一地的日期切日。
     """
-    zone = _usage_timezone(tz)
+    zone = _usage_timezone(session, tz)
     grouped, daily = _aggregate_user_usage(
         session=session,
         source=USAGE_SOURCE_API_KEY,
@@ -1111,7 +1228,7 @@ def get_user_template_usage_stats(
     """
     查詢使用者的 Template 呼叫統計
     """
-    zone = _usage_timezone(tz)
+    zone = _usage_timezone(session, tz)
     grouped, daily = _aggregate_user_usage(
         session=session,
         source=USAGE_SOURCE_PLATFORM,
@@ -1272,18 +1389,38 @@ def _monitoring_bucket_rows(
     bucket: str,
     start_date: datetime | None,
     end_date: datetime | None,
+    zone: tzinfo = timezone.utc,
 ) -> list[Any]:
-    """依時間 bucket 聚合單一 AI 使用表，避免前端用有限明細反推趨勢。"""
+    """依時間 bucket 聚合單一 AI 使用表，避免前端用有限明細反推趨勢。
+
+    bucket 先換成 ``zone`` 的當地牆上時間再切日／切小時，回傳的
+    ``bucket_start`` 是 naive 的當地時間，由 ``_monitoring_bucket_datetime``
+    換回 aware UTC。PostgreSQL 用 ``timezone(name, ts)`` 換算（含夏令時間）；
+    SQLite 沒有 IANA 時區，只能以區間結束時的 UTC 偏移近似，僅供測試。
+    """
     dialect_name = session.get_bind().dialect.name
     if dialect_name == "sqlite":
         sqlite_format = "%Y-%m-%d %H:00:00" if bucket == "hour" else "%Y-%m-%d 00:00:00"
-        bucket_expr = func.strftime(sqlite_format, AIAPIUsage.created_at).label(
-            "bucket_start"
+        reference = end_date or start_date or datetime.now(timezone.utc)
+        aware = (
+            reference if reference.tzinfo else reference.replace(tzinfo=timezone.utc)
         )
+        try:
+            offset = aware.astimezone(zone).utcoffset() or timedelta(0)
+        except OverflowError as exc:
+            raise _date_range_error() from exc
+        minutes = int(offset.total_seconds() // 60)
+        bucket_expr = func.strftime(
+            sqlite_format,
+            AIAPIUsage.created_at,
+            literal(f"{minutes:+d} minutes", literal_execute=True),
+        ).label("bucket_start")
     else:
-        bucket_expr = func.date_trunc(bucket, AIAPIUsage.created_at).label(
-            "bucket_start"
+        zone_name = zone.key if isinstance(zone, ZoneInfo) else "UTC"
+        local_created = func.timezone(
+            literal(zone_name, literal_execute=True), AIAPIUsage.created_at
         )
+        bucket_expr = func.date_trunc(bucket, local_created).label("bucket_start")
     statement = select(bucket_expr, *_usage_aggregate_columns()).where(
         *_monitoring_filters(source, start_date, end_date)
     )
@@ -1291,16 +1428,29 @@ def _monitoring_bucket_rows(
     return list(session.exec(statement).all())
 
 
-def _monitoring_bucket_datetime(value: object) -> datetime | None:
+def _monitoring_bucket_datetime(
+    value: object, *, zone: tzinfo = timezone.utc
+) -> datetime | None:
+    """把 bucket 的牆上時間解讀為 ``zone`` 的當地時間，換回 aware UTC。
+
+    naive 的值是 ``_monitoring_bucket_rows`` 依 ``zone`` 切出來的當地時間；
+    已帶時區的值直接使用。換算溢出時回 None，由呼叫端略過這個 bucket。
+    """
     if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    if isinstance(value, str):
+        parsed = value
+    elif isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
             return None
-        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-    return None
+    else:
+        return None
+    if parsed.tzinfo:
+        return parsed
+    try:
+        return parsed.replace(tzinfo=zone).astimezone(timezone.utc)
+    except OverflowError:
+        return None
 
 
 def _monitoring_model_rows(
@@ -1363,10 +1513,16 @@ def get_monitoring_overview(
     bucket: str = "hour",
     compare: bool = True,
     include_template: bool = True,
+    tz: str | None = None,
 ) -> dict[str, Any]:
-    """回傳 AI 監控首頁使用的趨勢、比較與模型聚合資料。"""
+    """回傳 AI 監控首頁使用的趨勢、比較與模型聚合資料。
+
+    ``tz`` 為瀏覽器的 IANA 時區，趨勢的 day／hour bucket 以該地時間切日；
+    缺漏或無效時退回 UTC（資料庫工作階段時區）。
+    """
     if bucket not in {"hour", "day"}:
         raise ValueError("bucket must be hour or day")
+    zone = _usage_timezone(session, tz)
 
     current_stats = get_monitoring_stats(
         session=session,
@@ -1385,11 +1541,15 @@ def get_monitoring_overview(
         "avg_latency_ms_delta": None,
     }
     if compare and start_date and end_date and end_date > start_date:
-        period = end_date - start_date
-        previous_end = start_date - timedelta(microseconds=1)
+        try:
+            period = end_date - start_date
+            previous_end = start_date - timedelta(microseconds=1)
+            previous_start = previous_end - period
+        except OverflowError as exc:
+            raise _date_range_error() from exc
         previous_stats = get_monitoring_stats(
             session=session,
-            start_date=previous_end - period,
+            start_date=previous_start,
             end_date=previous_end,
             include_template=include_template,
         )
@@ -1433,8 +1593,9 @@ def get_monitoring_overview(
             bucket=bucket,
             start_date=start_date,
             end_date=end_date,
+            zone=zone,
         ):
-            bucket_start = _monitoring_bucket_datetime(row[0])
+            bucket_start = _monitoring_bucket_datetime(row[0], zone=zone)
             if bucket_start is None:
                 continue
             item = series_by_bucket.setdefault(
@@ -1662,7 +1823,8 @@ def list_proxy_calls(
     if user_id:
         filters.append(AIAPIUsage.user_id == user_id)
     if model_name:
-        filters.append(col(AIAPIUsage.model_name).ilike(f"%{model_name}%"))
+        # autoescape：底線與百分號要當字面字元，不能當 LIKE 萬用字元
+        filters.append(col(AIAPIUsage.model_name).icontains(model_name, autoescape=True))
     if call_status:
         filters.append(AIAPIUsage.status == call_status)
     if start_date:

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from sqlmodel import Session
 
+from app.core.i18n import t
 from app.models import Resource, TrashedBackup, User
+from app.services.governance.lifecycle_policy import held_until
 from app.services.recycle_bin.core import TrashKind
 from app.services.recycle_bin.rows import RowTrashHandler
 from app.services.resource import backup_service, deletion_service, machine_trash
@@ -36,8 +40,43 @@ class MachineHandler(RowTrashHandler[Resource]):
         return str(name), detail
 
     def restore(self, session: Session, item_id: str, *, actor_id: uuid.UUID) -> None:
-        machine_trash.restore_machine(
+        # 先鎖住重讀確認還在回收桶裡（永久刪除用同一把列鎖）。還原
+        # 內部讀設定時可能 commit 放鎖，所以 restore_machine_to_user
+        # 還會在讀設定之後再鎖一次，那次才是最後的確認
+        resource = machine_trash.lock_trashed_machine(
             session=session, resource=self._require(session, item_id)
+        )
+        machine_trash.restore_machine_to_user(session=session, resource=resource)
+
+    def restore_notice(self, session: Session, item_id: str) -> str | None:
+        """剛還原的機器如果不延期很快就會被永久刪除，要跟使用者說的話；其他的回 None。
+
+        兩種情況：已經到期（重新給了一段寬限期），以及還沒到期、但剩的時間不夠反應
+        （還原時補足到到期前通知的天數）。
+        """
+        row = session.get(Resource, self.parse_id(item_id))
+        if row is None:
+            return None
+        now = datetime.now(timezone.utc)
+        deadline = machine_trash.restored_deletion_deadline(
+            session=session, resource=row, now=now
+        )
+        if deadline is None:
+            return None
+        expired = (
+            held_until(
+                expiry_date=row.expiry_date,
+                scheduled_deletion_at=row.scheduled_deletion_at,
+                now=now,
+            )
+            is not None
+        )
+        return t(
+            "recycleBin.restoredExpired"
+            if expired
+            else "recycleBin.restoredExpiringSoon",
+            expiry_date=row.expiry_date,
+            days=math.ceil((deadline - now) / timedelta(days=1)),
         )
 
     def hard_delete(

@@ -1,10 +1,13 @@
 """GPU (PCI resource mapping) management routes."""
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter
 
 from app.api.deps import AdminUser, CurrentUser, SessionDep
+from app.core.i18n import t
+from app.domain.placement.window import OPEN_ENDED_WINDOW_DAYS
+from app.exceptions import BadRequestError
 from app.schemas.gpu import (
     GPUMappingCreate,
     GPUMappingDetail,
@@ -12,6 +15,7 @@ from app.schemas.gpu import (
     GPUSummary,
 )
 from app.services.proxmox import gpu_assignment_service, gpu_service
+from app.utils.timeutil import normalize_datetime
 
 router = APIRouter(prefix="/gpu", tags=["gpu"])
 
@@ -78,6 +82,31 @@ def delete_gpu_mapping(
     return {"message": f"GPU mapping '{mapping_id}' deleted"}
 
 
+def _normalize_gpu_options_window(
+    start_at: datetime | None,
+    end_at: datetime | None,
+    open_ended: bool,
+) -> tuple[datetime | None, datetime | None]:
+    """把時段正規化為帶時區的時間（naive 視為 UTC），並檢查範圍是否合理。
+
+    下游直接比較起訖時間、且無期限會把開始時間往後推
+    ``OPEN_ENDED_WINDOW_DAYS`` 天；混用有無時區或接近 ``datetime.max``
+    的開始時間會在下游拋出 TypeError／OverflowError，進路由前先擋下。
+    """
+    start = normalize_datetime(start_at)
+    end = normalize_datetime(end_at)
+    if end is not None and start is None:
+        raise BadRequestError(t("gpu.endWithoutStart"))
+    if start is not None and end is not None and end <= start:
+        raise BadRequestError(t("gpu.endNotAfterStart"))
+    if open_ended and end is None and start is not None:
+        if start > datetime.max.replace(tzinfo=UTC) - timedelta(
+            days=OPEN_ENDED_WINDOW_DAYS
+        ):
+            raise BadRequestError(t("gpu.openEndedStartTooLate"))
+    return start, end
+
+
 @router.get("/options", response_model=list[GPUSummary])
 def list_gpu_options(
     current_user: CurrentUser,
@@ -97,6 +126,7 @@ def list_gpu_options(
     已核准、還沒套用的顯卡調整核准時就佔住名額、沒有時段，所以不論有沒有
     選時段都扣掉。
     """
+    start_at, end_at = _normalize_gpu_options_window(start_at, end_at, open_ended)
     options = gpu_service.list_gpu_options(node=node)
     return gpu_assignment_service.apply_change_reservations(
         session,

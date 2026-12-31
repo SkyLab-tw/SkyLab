@@ -8,9 +8,12 @@ Create Date: 2026-12-22
 from __future__ import annotations
 
 import json
+import logging
 
 import sqlalchemy as sa
 from alembic import op
+
+logger = logging.getLogger("alembic.runtime.migration")
 
 revision = "oplease03_legacy_backfill"
 down_revision = "oplease02_pending_tasks"
@@ -125,13 +128,31 @@ def _write_marker(
 def _backfill_empty_rows(*, vmid: int | None = None) -> None:
     predicate = f"{_COLUMN} = '[]'"
     params: dict[str, object] = {"pending": _LEGACY_PENDING}
+    select_params: dict[str, object] = {}
     if vmid is not None:
         predicate += " AND vmid = :vmid"
         params["vmid"] = vmid
-    op.get_bind().execute(
+        select_params["vmid"] = vmid
+    bind = op.get_bind()
+    # Record which rows are fenced before rewriting them: a fenced row
+    # blocks the VMID until reconciliation settles it, so log the VMIDs
+    # (and operations) for the operator to watch while that happens.
+    fenced = bind.execute(
+        sa.text(f"SELECT vmid, operation FROM {_TABLE} WHERE {predicate}"),
+        select_params,
+    ).all()
+    bind.execute(
         sa.text(f"UPDATE {_TABLE} SET {_COLUMN} = :pending WHERE {predicate}"),
         params,
     )
+    if fenced:
+        logger.warning(
+            "Fenced %s legacy operation lease row(s) as unknown/legacy: %s. "
+            "Reconciliation settles these fences once no related PVE task is "
+            "running; no manual clearing is needed.",
+            len(fenced),
+            ", ".join(f"vmid={row[0]} operation={row[1]}" for row in fenced),
+        )
 
 
 def _snapshot_rows(bind) -> dict[str, dict] | None:

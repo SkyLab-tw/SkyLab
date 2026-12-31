@@ -1,11 +1,12 @@
 """VM request schemas."""
 
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from app.core.i18n import t
 from app.domain.username_policy import LinuxUsername
 from app.models.user import UserRole
 from app.models.vm_request import VMProvisioningStatus, VMRequestStatus
@@ -16,8 +17,15 @@ from app.schemas.resource import (
     SPEC_DISK_MIN_GB,
     SPEC_MEMORY_MAX_MB,
     SPEC_MEMORY_MIN_MB,
+    validate_hostname_translated,
 )
+from app.schemas.resource_settings import reject_control_characters
 from app.utils.hostname import UnicodeHostname
+
+# 到期日最多可往後多久：與申請時段長度上限同一數字（見
+# vm_request_availability_service.MAX_REQUEST_WINDOW_DAYS）。超過這個範圍的
+# 日期加寬限期會溢出 datetime 上限，讓 TTL 排程每一輪都在同一台中斷。
+MAX_EXPIRY_DAYS = 3650
 
 
 class VMRequestCreate(BaseModel):
@@ -34,6 +42,16 @@ class VMRequestCreate(BaseModel):
     # 不另發密碼、沿用範本內烘焙的憑證
     password: str | None = Field(default=None, min_length=8, max_length=128)
     storage: str = "local-lvm"
+
+    @field_validator("hostname", mode="before")
+    @classmethod
+    def _validate_hostname(cls, value: object) -> object:
+        return validate_hostname_translated(value)
+
+    @field_validator("password")
+    @classmethod
+    def _check_password(cls, value: str | None) -> str | None:
+        return reject_control_characters(value)
     environment_type: str = "Custom"
     os_info: str | None = None
     expiry_date: date | None = None
@@ -41,16 +59,28 @@ class VMRequestCreate(BaseModel):
     start_at: datetime | None = None
     end_at: datetime | None = None
 
-    ostemplate: str | None = None
+    @field_validator("expiry_date")
+    @classmethod
+    def _check_expiry_date(cls, value: date | None) -> date | None:
+        if value is None:
+            return value
+        today = datetime.now(timezone.utc).date()
+        if value <= today:
+            raise ValueError(t("vm_request.expiry_must_be_future"))
+        if value > today + timedelta(days=MAX_EXPIRY_DAYS):
+            raise ValueError(t("vm_request.expiry_too_far", days=MAX_EXPIRY_DAYS))
+        return value
+
+    ostemplate: str | None = Field(default=None, max_length=512)
     rootfs_size: int | None = Field(
         default=None, ge=SPEC_DISK_MIN_GB, le=SPEC_DISK_MAX_GB
     )
 
-    template_id: int | None = None
+    template_id: int | None = Field(default=None, ge=1)
     disk_size: int | None = Field(default=None, ge=SPEC_DISK_MIN_GB, le=SPEC_DISK_MAX_GB)
     # 只有 Linux 範本會寫進 cloud-init ciuser；Windows 範本不送（cloudbase-init 固定帳號）
     username: LinuxUsername | None = None
-    gpu_mapping_id: str | None = None
+    gpu_mapping_id: str | None = Field(default=None, max_length=128)
     # vGPU 規格（mdev type，如 'nvidia-1436'）；僅對 has_mdev 的 GPU 有意義
     gpu_mdev_profile: str | None = Field(default=None, max_length=64)
 
@@ -123,12 +153,6 @@ class VMRequestPublic(BaseModel):
     provisioning_status: VMProvisioningStatus = VMProvisioningStatus.idle
     provisioning_error: str | None = None
     resource_warning: str | None = None
-    recurrence_rule: str | None = None
-    recurrence_duration_minutes: int | None = None
-    schedule_timezone: str | None = None
-    next_window_start: datetime | None = None
-    next_window_end: datetime | None = None
-    batch_job_id: uuid.UUID | None = None
     created_at: datetime
 
 

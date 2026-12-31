@@ -13,9 +13,10 @@ from typing import Any
 
 import pytest
 
+from app.core.i18n import t
 from app.exceptions import ConflictError
 from app.models.task_record import TaskRecord, TaskRecordStatus
-from app.services.resource import reset_service
+from app.services.resource import backup_service, reset_service
 
 
 @pytest.fixture(scope="session")
@@ -85,6 +86,11 @@ def test_start_reset_rejects_second_request_for_same_vmid(
 ) -> None:
     monkeypatch.setattr(reset_service, "require_snapshot_available", lambda *_: None)
     monkeypatch.setattr(reset_service, "_has_init_snapshot", lambda *_: True)
+    # 替身 session 不套 WHERE，範本轉換檢查也會把同一批紀錄當成有進行中轉換；
+    monkeypatch.setattr(reset_service, "_has_active_template_conversion", lambda *_: False)
+    # 備份／還原檢查也會讀到同一筆紀錄；
+    # 這裡明確表示沒有進行中的備份／還原，讓擋下只能來自重置重複檢查。
+    monkeypatch.setattr(backup_service, "_has_active_machine_task", lambda *_: False)
     monkeypatch.setattr(reset_service.audit_service, "log_action", lambda **_: None)
     enqueued: list[Any] = []
     monkeypatch.setattr(
@@ -92,7 +98,7 @@ def test_start_reset_rejects_second_request_for_same_vmid(
     )
     session = _Session([_record({"vmid": 101, "node": "pve1", "rtype": "qemu"})])
 
-    with pytest.raises(ConflictError):
+    with pytest.raises(ConflictError) as exc_info:
         reset_service.start_reset(
             session,  # type: ignore[arg-type]
             vmid=101,
@@ -100,6 +106,7 @@ def test_start_reset_rejects_second_request_for_same_vmid(
             user=SimpleNamespace(id=uuid.uuid4()),
         )
 
+    assert exc_info.value.message == t("reset.already_running")
     assert enqueued == []
     assert session.rolled_back is True
 

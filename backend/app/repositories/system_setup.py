@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
 from app.models import SystemSetup
@@ -17,11 +18,26 @@ def get_system_setup(*, session: Session) -> SystemSetup:
 
     migration 已替既有部署插入 completed=True 的那一列，這裡的建立分支
     只會在全新資料庫或有人手動刪掉那列時走到。
+
+    兩個請求同時第一次建立時，後寫入的一方會撞主鍵：把插入包在
+    savepoint 裡，撞鍵時只回滾這個 savepoint 並重新讀取先寫入的那一列，
+    不用整筆交易 rollback，以免把呼叫端還沒提交的變更一起復原。
     """
     state = session.get(SystemSetup, SYSTEM_SETUP_ID)
     if state is None:
+        # 先把呼叫端已有的未提交變更 flush 進目前交易（不 commit），
+        # 讓 savepoint 只包住這次插入。
+        session.flush()
         state = SystemSetup(id=SYSTEM_SETUP_ID)
-        session.add(state)
+        try:
+            with session.begin_nested():
+                session.add(state)
+                session.flush()
+        except IntegrityError:
+            existing = session.get(SystemSetup, SYSTEM_SETUP_ID)
+            if existing is None:
+                raise
+            return existing
         session.commit()
         session.refresh(state)
     return state

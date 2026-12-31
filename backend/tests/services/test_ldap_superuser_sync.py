@@ -6,6 +6,7 @@ admin 群組時角色完全以目錄為準。
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,6 +25,16 @@ def _seed_first_superuser() -> None:
     """純單元測試，不需要測試資料庫。"""
 
 
+def _noop_context():
+    yield
+
+
+class _ExecResult:
+    def one(self) -> int:
+        # 預設還有另一位啟用中的管理員：降級測試照目錄決定。
+        return 1
+
+
 class _FakeSession:
     def add(self, _obj: Any) -> None:
         """測試替身。"""
@@ -37,9 +48,25 @@ class _FakeSession:
     def refresh(self, _obj: Any) -> None:
         """測試替身。"""
 
+    def exec(self, _statement: Any) -> _ExecResult:
+        """測試替身：最後管理員計數。"""
+        return _ExecResult()
 
-def _config(admin_group_dn: str | None = ADMIN_DN) -> SimpleNamespace:
-    return SimpleNamespace(teacher_group_dn=TEACHER_DN, admin_group_dn=admin_group_dn)
+    def execute(self, _statement: Any, *args: Any, **kwargs: Any) -> None:
+        """測試替身：刪推播訂閱。"""
+
+    @property
+    def no_autoflush(self):
+        return contextmanager(_noop_context)()
+
+
+def _config(
+    admin_group_dn: str | None = ADMIN_DN,
+    teacher_group_dn: str | None = TEACHER_DN,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        teacher_group_dn=teacher_group_dn, admin_group_dn=admin_group_dn
+    )
 
 
 def _info(groups: list[str]) -> LdapUserInfo:
@@ -123,3 +150,17 @@ def test_directory_admin_group_promotes() -> None:
 
     assert user.role == UserRole.admin
     assert user.is_superuser is True
+
+
+def test_manual_teacher_kept_without_teacher_group() -> None:
+    """沒設定 teacher 群組時目錄無法表達教師，手動指定的老師不被降級。"""
+    user = _ldap_user(UserRole.teacher)
+
+    ldap_auth_service._sync_role_from_directory(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        user=user,
+        config=_config(teacher_group_dn=None),
+        info=_info([]),
+    )
+
+    assert user.role == UserRole.teacher

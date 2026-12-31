@@ -106,6 +106,38 @@ def test_search_matches_details_or_ip(session: Session) -> None:
     assert [row.ip_address for row in exported] == ["10.0.0.5"]
 
 
+def test_search_treats_like_wildcards_as_literals(session: Session) -> None:
+    """底線與百分號是字面字元：搜尋 user_1 不該帶出 user-1，搜尋 100% 不該等同 100。"""
+    for details, ip_address in (
+        ("user_1 logged in", "10.1.0.1"),
+        ("user-1 logged in", "10.1.0.2"),
+        ("userA1 logged in", "10.1.0.3"),
+        ("progress 100% done", "10.1.0.4"),
+        ("progress 100 done", "10.1.0.5"),
+    ):
+        session.add(
+            AuditLog(
+                action=AuditAction.login_success.value,
+                details=details,
+                ip_address=ip_address,
+                created_at=BASE + timedelta(minutes=20),
+            )
+        )
+    session.commit()
+
+    rows, count = repo.get_audit_logs(session=session, search="user_1")
+    assert count == 1 and rows[0].details == "user_1 logged in"
+
+    rows, count = repo.get_audit_logs(session=session, search="100%")
+    assert count == 1 and rows[0].details == "progress 100% done"
+
+    # ip_address 參數與匯出共用同一組跳脫
+    _, count = repo.get_audit_logs(session=session, ip_address="10.1.0._")
+    assert count == 0
+    exported = list(repo.stream_audit_logs_for_export(session=session, search="user_1"))
+    assert [row.details for row in exported] == ["user_1 logged in"]
+
+
 def test_stream_export_paginates_with_keyset(session: Session) -> None:
     _, seeded = _seed(session)
 

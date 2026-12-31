@@ -46,10 +46,17 @@ def db() -> Session:
 
 @pytest.fixture(autouse=True)
 def _linux_templates(monkeypatch: pytest.MonkeyPatch) -> None:
-    """送單時要先知道範本是不是 Windows（決定密碼存雜湊還是明文）；這裡一律當 Linux。"""
+    """送單時要先知道範本是不是 Windows（決定密碼存雜湊還是明文）；這裡一律當 Linux。
+
+    未註冊基礎映像的磁碟下限同理固定回 20 GB，避免送單打 PVE 查範本大小。
+    """
     monkeypatch.setattr(
         "app.services.proxmox.provisioning_service.template_is_windows",
         lambda template_id: False,
+    )
+    monkeypatch.setattr(
+        "app.services.proxmox.provisioning_service.template_disk_floor_gb",
+        lambda template_id: 20,
     )
 
 
@@ -397,6 +404,7 @@ def test_legacy_quick_template_mode_is_rejected_without_a_template(
 ) -> None:
     """停用後不論帶不帶範本都不接受，錯誤訊息一致。"""
     user = _create_user(db, role=UserRole.student)
+    now = datetime.now(timezone.utc)
     request_in = VMRequestCreate(
         reason="Need a short lab without a template",
         resource_type="lxc",
@@ -407,15 +415,18 @@ def test_legacy_quick_template_mode_is_rejected_without_a_template(
         ostemplate="local:vztmpl/ubuntu-24.04.tar.zst",
         rootfs_size=16,
         mode="quick_template",
+        start_at=now + timedelta(hours=1),
+        end_at=now + timedelta(hours=3),
     )
 
-    with pytest.raises(BadRequestError):
+    with pytest.raises(BadRequestError, match="已停用"):
         vm_request_service.create(session=db, request_in=request_in, user=user)
 
 
-def test_legacy_quick_template_mode_is_rejected_for_unready_templates(
+def test_unready_template_is_rejected(
     db: Session,
 ) -> None:
+    """未就緒範本在範本驗證階段就被拒，尚未走到模式停用檢查。"""
     user = _create_user(db, role=UserRole.student)
     _seed_lxc_template(db, pve_vmid=9200, status=VMTemplateStatus.creating)
     request_in = VMRequestCreate(
@@ -430,7 +441,7 @@ def test_legacy_quick_template_mode_is_rejected_for_unready_templates(
         mode="quick_template",
     )
 
-    with pytest.raises(BadRequestError):
+    with pytest.raises(BadRequestError, match="尚未就緒"):
         vm_request_service.create(session=db, request_in=request_in, user=user)
 
 
@@ -849,15 +860,14 @@ def test_vm_request_review_context_includes_runtime_and_projection(
         lambda **kwargs: [],
     )
     monkeypatch.setattr(
+        "app.services.vm.vm_request_service.vm_request_placement_service.get_preview_node_scores",
+        lambda **kwargs: [],
+    )
+    monkeypatch.setattr(
         "app.services.vm.vm_request_service.vm_request_placement_service.rebuild_reserved_assignments",
         lambda **kwargs: {
-            approved.id: SimpleNamespace(
-                node="pve-a",
-                strategy="priority_dominant_share",
-                plan=SimpleNamespace(
-                    feasible=True, summary="approved summary", warnings=[]
-                ),
-            ),
+            # 已建好的機器（有 vmid）重排時不重新選點，不會有 selection；
+            # 只有待審的申請會拿到落點。
             pending.id: SimpleNamespace(
                 node="pve-b",
                 strategy="priority_dominant_share",
@@ -889,4 +899,6 @@ def test_vm_request_review_context_includes_runtime_and_projection(
     assert context.overlapping_approved_requests[0].is_current_request is True
     assert context.overlapping_approved_requests[0].projected_node == "pve-b"
     assert context.overlapping_approved_requests[1].hostname == "approved-overlap"
-    assert {item.node for item in context.projected_nodes} == {"pve-a", "pve-b"}
+    # 已建好的機器不重新投影：沒有落點，也不會出現在 projected_nodes。
+    assert context.overlapping_approved_requests[1].projected_node is None
+    assert {item.node for item in context.projected_nodes} == {"pve-b"}

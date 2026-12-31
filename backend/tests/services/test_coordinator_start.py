@@ -5,6 +5,7 @@ qmstart 由 fire-and-forget 改為阻塞等待任務結果後：
   申請單留在 active 清單繼續重試
 - 其他啟動失敗 → 照舊往外拋，由 runtime error 流程標 failed
 - 開機成功 → 清除先前的 GPU 等待警示
+- 開機任務逾時 → 不寫 completed、保留警示，下一輪仍停止就再送一次 start
 """
 
 from __future__ import annotations
@@ -119,6 +120,8 @@ class TestEnsureRequestRunningStart:
 
         assert started is False
         assert req.resource_warning == coordinator.GPU_WAIT_WARNING
+        # 資料庫只存固定標記，不存中文原文；顯示時才依語言轉換
+        assert req.resource_warning == "gpu_waiting"
         # 沒有丟例外 → 不會走 runtime error 流程標 failed，下一 tick 續retry
         assert session.commits >= 1
 
@@ -178,6 +181,24 @@ class TestEnsureRequestRunningStart:
         )
         assert sync_calls == [("pve205", 480, "lxc")]
 
+    def test_legacy_chinese_gpu_warning_clears_on_successful_start(
+        self, monkeypatch
+    ) -> None:
+        # 舊資料存的是中文原文：開機成功也要清掉，下一輪不要再當成欠開機
+        from app.domain.resource_markers import GPU_WAIT_LEGACY_WARNING
+
+        req = _request(resource_warning=GPU_WAIT_LEGACY_WARNING)
+        session = _FakeSession()
+        _patch_provisioned_vm(monkeypatch, req, status="stopped")
+        monkeypatch.setattr(
+            coordinator.proxmox_service,
+            "control",
+            lambda node, vmid, rtype, action, **kwargs: None,
+        )
+
+        assert coordinator._ensure_request_running(session=session, request=req)
+        assert req.resource_warning is None
+
     def test_already_running_clears_gpu_warning(self, monkeypatch) -> None:
         req = _request(resource_warning=coordinator.GPU_WAIT_WARNING)
         session = _FakeSession()
@@ -190,13 +211,39 @@ class TestEnsureRequestRunningStart:
         assert started is False
         assert req.resource_warning is None
 
-    def test_start_task_timeout_treated_as_started(self, monkeypatch) -> None:
-        req = _request()
+    def test_start_task_timeout_keeps_status_for_next_tick(
+        self, monkeypatch
+    ) -> None:
+        # 逾時不代表已啟動：保留 provisioning_status 與警示、不要同步鍵，
+        # 下一輪看到機器在跑才寫 completed、沒在跑就重試
+        from app.models import VMProvisioningStatus
+
+        req = _request(
+            provisioning_status=VMProvisioningStatus.pending,
+            resource_warning=coordinator.GPU_WAIT_WARNING,
+        )
         session = _FakeSession()
+        updates: list[dict] = []
         _patch_provisioned_vm(monkeypatch, req, status="stopped")
+        monkeypatch.setattr(
+            coordinator.vm_request_repo,
+            "update_vm_request_provisioning",
+            lambda **kwargs: updates.append(kwargs),
+        )
+        synced: list = []
+        monkeypatch.setattr(
+            coordinator,
+            "_sync_lxc_platform_key",
+            lambda **kw: synced.append(kw),
+        )
+
+        control_calls: list[tuple] = []
 
         def _slow_start(node, vmid, rtype, action, **kwargs):
-            raise TimeoutError("PVE task did not finish within 60s")
+            control_calls.append((node, vmid, rtype, action))
+            if len(control_calls) == 1:
+                raise TimeoutError("PVE task did not finish within 60s")
+            return None
 
         monkeypatch.setattr(coordinator.proxmox_service, "control", _slow_start)
 
@@ -204,7 +251,29 @@ class TestEnsureRequestRunningStart:
             session=session, request=req
         )
 
+        assert started is False
+        assert req.provisioning_status == VMProvisioningStatus.pending
+        assert req.resource_warning == coordinator.GPU_WAIT_WARNING
+        assert updates == []
+        assert synced == []
+
+        # 第二輪：機器仍是 stopped，必須再送一次 start，成功後才寫 completed
+        started = coordinator._ensure_request_running(
+            session=session, request=req
+        )
+
         assert started is True
+        assert control_calls == [("pve205", 480, "qemu", "start")] * 2
+        assert updates[-1]["provisioning_status"] == VMProvisioningStatus.completed
+        assert req.resource_warning is None
+        assert synced == [
+            {
+                "session": session,
+                "node": "pve205",
+                "vmid": 480,
+                "resource_type": "qemu",
+            }
+        ]
 
 
 class TestClusterStatusShortcut:

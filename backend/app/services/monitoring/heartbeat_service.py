@@ -9,6 +9,9 @@ Redis 正常時以 Redis 為準，多開 backend 也能看到 leader 那台寫�
 
 Redis key（TTL 7 天，停用的任務自然消失）：
 - ``skylab:hb:loops``／``skylab:hb:tasks``：已知迴圈與「迴圈:任務」清單（set）
+- ``skylab:hb:tasks:<loop>``：這個迴圈目前註冊的任務清單（set），由最新
+  啟動的迴圈覆寫；``snapshot()`` 只列清單裡的任務，改名或移除的任務
+  即使舊行程還在寫，也不會再被報成停擺
 - ``skylab:hb:loop:<loop>``：last_tick_at、leader_last_tick_at、is_leader、instance…
 - ``skylab:hb:task:<loop>:<task>``：last_run_at、last_success_at、consecutive_failures…
 """
@@ -46,6 +49,10 @@ def _loop_key(loop: str) -> str:
 
 def _task_key(loop: str, task: str) -> str:
     return f"{KEY_PREFIX}:task:{loop}:{task}"
+
+
+def _loop_tasks_key(loop: str) -> str:
+    return f"{KEY_PREFIX}:tasks:{loop}"
 
 
 @dataclass
@@ -88,16 +95,38 @@ class HeartbeatObserver:
         self.interval_seconds = int(interval_seconds)
 
     async def on_start(self, task_names: list[str]) -> None:
+        current = set(task_names)
         with _memory.lock:
             _memory.loops.setdefault(self.loop, {}).update(
                 loop=self.loop, interval_seconds=self.interval_seconds
             )
             for name in task_names:
                 _memory.tasks.setdefault((self.loop, name), {"loop": self.loop, "task": name})
+            # 同一迴圈已註冊但這次不在清單裡的任務是改名或移除的，
+            # 行程內也要清掉，否則 snapshot() 還會把它列出來判停擺。
+            for key in [
+                key for key in _memory.tasks if key[0] == self.loop and key[1] not in current
+            ]:
+                del _memory.tasks[key]
         redis = await get_redis()
         if redis is None:
             return
         try:
+            # 先讀既有清單，找出同迴圈但已不在目前註冊的任務，一併從
+            # TASKS_SET 移除並刪掉對應的 task hash。讀不到時不擋後面的
+            # 註冊寫入，改由下面的 per-loop 清單讓 snapshot() 過濾。
+            stale: list[str] = []
+            try:
+                existing = await redis.smembers(TASKS_SET) or set()
+            except Exception:
+                # 讀不到既有清單時靠下面的 per-loop 註冊清單過濾，
+                # 但要記下來，不能靜默假裝清單是空的。
+                _warn_redis_failure()
+                existing = set()
+            for task_id in existing:
+                loop, _, name = str(task_id).partition(":")
+                if loop == self.loop and name not in current:
+                    stale.append(str(task_id))
             pipe = redis.pipeline(transaction=False)
             pipe.sadd(LOOPS_SET, self.loop)
             pipe.hset(
@@ -107,6 +136,16 @@ class HeartbeatObserver:
             pipe.expire(_loop_key(self.loop), KEY_TTL_SECONDS)
             if task_names:
                 pipe.sadd(TASKS_SET, *[f"{self.loop}:{name}" for name in task_names])
+            for task_id in stale:
+                pipe.srem(TASKS_SET, task_id)
+                loop, _, name = task_id.partition(":")
+                pipe.delete(_task_key(loop, name))
+            # 目前註冊清單由最新啟動者覆寫：snapshot() 以它為準，
+            # 滾動更新時舊行程再寫回 TASKS_SET 也不會讓舊任務復活。
+            pipe.delete(_loop_tasks_key(self.loop))
+            if task_names:
+                pipe.sadd(_loop_tasks_key(self.loop), *task_names)
+            pipe.expire(_loop_tasks_key(self.loop), KEY_TTL_SECONDS)
             pipe.expire(LOOPS_SET, KEY_TTL_SECONDS)
             pipe.expire(TASKS_SET, KEY_TTL_SECONDS)
             await pipe.execute()
@@ -257,6 +296,39 @@ def _memory_snapshot() -> HeartbeatSnapshot:
     return HeartbeatSnapshot(loops=loops, tasks=tasks, source="memory")
 
 
+async def forget_loop(loop: str) -> None:
+    """整個迴圈不再啟動時，清掉它在 Redis 與行程記憶體裡的痕跡。
+
+    不清的話，loop／task hash 的 7 天 TTL 過期前，``snapshot()`` 仍會
+    把它列出來、判成停擺並開告警。
+    """
+    with _memory.lock:
+        _memory.loops.pop(loop, None)
+        for key in [key for key in _memory.tasks if key[0] == loop]:
+            del _memory.tasks[key]
+    redis = await get_redis()
+    if redis is None:
+        return
+    try:
+        try:
+            existing = await redis.smembers(TASKS_SET) or set()
+        except Exception:
+            _warn_redis_failure()
+            existing = set()
+        pipe = redis.pipeline(transaction=False)
+        pipe.srem(LOOPS_SET, loop)
+        pipe.delete(_loop_key(loop))
+        pipe.delete(_loop_tasks_key(loop))
+        for task_id in existing:
+            loop_name, _, name = str(task_id).partition(":")
+            if loop_name == loop:
+                pipe.srem(TASKS_SET, task_id)
+                pipe.delete(_task_key(loop_name, name))
+        await pipe.execute()
+    except Exception:
+        _warn_redis_failure()
+
+
 def snapshot() -> HeartbeatSnapshot:
     """讀出所有迴圈與任務的心跳；Redis 可用時以 Redis 為準，否則用本行程記憶體。"""
     client = get_sync_redis()
@@ -271,13 +343,18 @@ def snapshot() -> HeartbeatSnapshot:
         for task_id in task_ids:
             loop, _, task = task_id.partition(":")
             pipe.hgetall(_task_key(loop, task))
+        # 目前註冊清單也併進同一個 pipeline：整批讀不到就退回記憶體，
+        # 不要逐一讀再各自吞例外、讓已移除的任務又被列出來。
+        for loop in loop_names:
+            pipe.smembers(_loop_tasks_key(loop))
         results = pipe.execute()
     except Exception:
         logger.debug("Heartbeat snapshot from Redis failed; using memory", exc_info=True)
         return _memory_snapshot()
 
     loops_data = results[: len(loop_names)]
-    tasks_data = results[len(loop_names) :]
+    tasks_data = results[len(loop_names) : len(loop_names) + len(task_ids)]
+    registry_data = results[len(loop_names) + len(task_ids) :]
     loops = [
         _coerce({"loop": name, **(data or {})})
         for name, data in zip(loop_names, loops_data, strict=True)
@@ -287,13 +364,30 @@ def snapshot() -> HeartbeatSnapshot:
         loop, _, task = task_id.partition(":")
         tasks.append(_coerce({"loop": loop, "task": task, **(data or {})}))
 
+    # 目前註冊清單（on_start 寫的 per-loop key）是權威來源：結果非空
+    # 的迴圈只列清單裡的任務，改名或移除的任務即使 TASKS_SET 還留著
+    # （例如舊行程剛寫回）也不列。空集合代表沒有清單，維持舊行為。
+    registry: dict[str, set[str]] = {}
+    for loop, members in zip(loop_names, registry_data, strict=True):
+        if members:
+            registry[loop] = {str(name) for name in members}
+
+    def _registered(item: dict[str, Any]) -> bool:
+        names = registry.get(str(item.get("loop")))
+        return names is None or str(item.get("task")) in names
+
+    if registry:
+        tasks = [item for item in tasks if _registered(item)]
+
     # 本行程剛註冊、Redis 還沒寫進去的迴圈／任務也列出來
     known_loops = {item["loop"] for item in loops}
     known_tasks = {(item["loop"], item["task"]) for item in tasks}
     memory = _memory_snapshot()
     loops.extend(item for item in memory.loops if item["loop"] not in known_loops)
     tasks.extend(
-        item for item in memory.tasks if (item["loop"], item["task"]) not in known_tasks
+        item
+        for item in memory.tasks
+        if (item["loop"], item["task"]) not in known_tasks and _registered(item)
     )
     return HeartbeatSnapshot(loops=loops, tasks=tasks, source="redis")
 
@@ -301,6 +395,7 @@ def snapshot() -> HeartbeatSnapshot:
 __all__ = [
     "HeartbeatObserver",
     "HeartbeatSnapshot",
+    "forget_loop",
     "reset_memory",
     "snapshot",
 ]

@@ -83,7 +83,7 @@ dialogs:
         required: true
       - label: 主系統 IP
         help: 選填，例：10.10.0.3；必須在子網內、不能和閘道或 Gateway VM 相同，填了就不會配給 VM / LXC。
-      - label: DNS Servers
+      - label: DNS 伺服器
         help: 選填，多組以逗號分隔，例：8.8.8.8,1.1.1.1。
       - label: 對外 port 配號池：起始
         help: 1024 到 65535，預設 30000；不能大於結束。

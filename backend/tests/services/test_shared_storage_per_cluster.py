@@ -47,6 +47,11 @@ def test_same_named_shared_storage_is_one_pool_per_cluster(
             "b1": (2, "cluster-b"),
         },
     )
+    monkeypatch.setattr(
+        placement_support.proxmox_service,
+        "list_node_storages",
+        lambda _node: [],
+    )
 
     by_node, managed = placement_support.build_storage_pool_state(
         session=None, node_names=["a1", "a2", "b1"]

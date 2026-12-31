@@ -18,6 +18,7 @@ from app.schemas import (
     VmGpusUpdate,
 )
 from app.schemas.resource_settings import (
+    AuthorizedKeyRemoveRequest,
     AuthorizedKeyRequest,
     AuthorizedKeysResponse,
     BootOptionsPublic,
@@ -216,7 +217,7 @@ def add_authorized_key(
 )
 def remove_authorized_key(
     vmid: int,
-    body: AuthorizedKeyRequest,
+    body: AuthorizedKeyRemoveRequest,
     resource_info: ResourceInfoDep,
     session: SessionDep,
     current_user: CurrentUser,

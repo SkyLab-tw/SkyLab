@@ -20,7 +20,7 @@ _NEW_PUBLIC = "ssh-ed25519 AAAAnew SkyLab-vm150"
 
 class _FakePve:
     def __init__(self) -> None:
-        self.config: dict[str, Any] = {}
+        self.config: dict[str, Any] = {"ide2": "local:vm-150-cloudinit"}
         self.updates: list[dict[str, Any]] = []
         self.update_error: Exception | None = None
         self.control_error: Exception | None = None
@@ -119,8 +119,58 @@ def _lxc(status: str = "running") -> dict[str, Any]:
 def test_key_helpers() -> None:
     assert svc._key_identity("  single  ") == "single"
     assert svc._key_identity(_USER_KEY) == "ssh-rsa AAAAuser"
-    assert svc._split_keys("# c\r\n\n a \nb") == ["a", "b"]
-    assert svc._dedupe(["t k one", "t k two", "t x"]) == ["t k one", "t x"]
+    # 帶選項前綴時識別值要取真正的「類型 + base64」，不能取前兩欄
+    assert (
+        svc._key_identity("restrict ssh-ed25519 AAAAone user@x")
+        == "ssh-ed25519 AAAAone"
+    )
+    assert (
+        svc._key_identity("no-pty,command=\"x\" ecdsa-sha2-nistp256 AAAAkey")
+        == "ecdsa-sha2-nistp256 AAAAkey"
+    )
+    # 註解與非金鑰行保留，整行當識別值
+    assert svc._split_keys("# c\r\n\n a \nb") == ["# c", "a", "b"]
+    assert svc._dedupe(
+        [
+            "ssh-ed25519 AAAAone one",
+            "restrict ssh-ed25519 AAAAone two",
+            "ssh-ed25519 AAAAtwo two",
+        ]
+    ) == ["ssh-ed25519 AAAAone one", "ssh-ed25519 AAAAtwo two"]
+    assert svc._dedupe(["# note", "# note", "ssh-rsa AAAAuser"]) == [
+        "# note",
+        "ssh-rsa AAAAuser",
+    ]
+
+
+def test_commented_key_line_is_not_parsed_as_key() -> None:
+    # 註解掉的舊金鑰不是有效金鑰：不可從註解裡解析出金鑰識別值，
+    # 否則去重會誤刪真正有效的那行、新增時也會誤判成已存在。
+    commented = "# ssh-ed25519 KEY1 old laptop (disabled)"
+    active = "ssh-ed25519 KEY1 me"
+    assert svc._key_type_and_base64(commented) is None
+    assert svc._key_type_and_base64(f"  {commented}") is None
+    assert svc._key_identity(commented) == commented
+    assert svc._dedupe([commented, active]) == [commented, active]
+
+
+def test_add_authorized_key_ignores_commented_key_as_duplicate(
+    env: SimpleNamespace,
+) -> None:
+    commented = "# ssh-ed25519 KEY1 old laptop (disabled)"
+    active = "ssh-ed25519 KEY1 me"
+    env.guest.results = [(0, f"{commented}\n", ""), (0, "", "")]
+    out = svc.add_authorized_key(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        vmid=150,
+        resource_info=_lxc(),
+        user_id=uuid.uuid4(),
+        public_key=active,
+    )
+    assert out.authorized_keys == [commented, active]
+    written = env.guest.calls[-1][0]
+    assert commented in written
+    assert active in written
 
 
 def test_get_db_resource_missing(env: SimpleNamespace) -> None:
@@ -146,10 +196,13 @@ def test_lxc_authorized_keys_variants(env: SimpleNamespace) -> None:
     env.guest.results = [(0, f"{_USER_KEY}\n", "")]
     assert svc._lxc_authorized_keys(_lxc(), 150) == [_USER_KEY]
     env.guest.results = [(1, "", "boom")]
-    assert svc._lxc_authorized_keys(_lxc(), 150) == []
+    with pytest.raises(ProxmoxError):
+        svc._lxc_authorized_keys(_lxc(), 150)
     env.guest.results = [(1, "", "boom")]
     with pytest.raises(ProxmoxError):
         svc._lxc_authorized_keys(_lxc(), 150, strict=True)
+    env.guest.results = [(1, "", "boom")]
+    assert svc._lxc_authorized_keys(_lxc(), 150, strict=False) == []
 
 
 # ── get_credentials ────────────────────────────────────────────────────────
@@ -163,6 +216,28 @@ def test_get_credentials_lxc(env: SimpleNamespace) -> None:
     assert out.has_login_password is True
     assert out.has_custom_login_password is False
     assert out.authorized_keys == [_USER_KEY]
+
+
+def test_get_credentials_lxc_read_failure_raises(env: SimpleNamespace) -> None:
+    # 讀不到 authorized_keys 不能回空清單冒充「真的沒有金鑰」
+    env.guest.results = [(1, "", "boom")]
+    with pytest.raises(ProxmoxError):
+        svc.get_credentials(session=_FakeSession(), vmid=150, resource_info=_lxc())  # type: ignore[arg-type]
+
+
+def test_get_credentials_qemu_supports_reset_with_cloud_init_drive(
+    env: SimpleNamespace,
+) -> None:
+    out = svc.get_credentials(session=_FakeSession(), vmid=150, resource_info=_qemu())  # type: ignore[arg-type]
+    assert out.supports_password_reset is True
+
+
+def test_get_credentials_qemu_no_cloud_init_drive_cannot_reset(
+    env: SimpleNamespace,
+) -> None:
+    env.pve.config = {"ciuser": "student"}
+    out = svc.get_credentials(session=_FakeSession(), vmid=150, resource_info=_qemu())  # type: ignore[arg-type]
+    assert out.supports_password_reset is False
 
 
 # ── get_ssh_key ────────────────────────────────────────────────────────────
@@ -197,6 +272,46 @@ def test_reset_password_qemu_update_failure(env: SimpleNamespace) -> None:
         _reset(_qemu(), None)
 
 
+def test_reset_password_hashes_before_touching_qemu(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 雜湊算不出來時不要先寫 cipassword，否則機器已是新密碼、資料庫仍是舊紀錄
+    def _boom(_value: str) -> str:
+        raise ValueError("password must not contain NUL")
+
+    monkeypatch.setattr(svc, "hash_login_password", _boom)
+    session = _FakeSession()
+    with pytest.raises(ValueError, match="NUL"):
+        _reset(_qemu(), "Abcd1234", session=session)
+    assert env.pve.updates == []
+    assert session.commits == 0
+
+
+def test_reset_password_hashes_before_touching_lxc(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # LXC 更不能先送 chpasswd：容器內的密碼可能已變、資料庫卻沒跟上
+    def _boom(_value: str) -> str:
+        raise ValueError("password must not contain NUL")
+
+    monkeypatch.setattr(svc, "hash_login_password", _boom)
+    session = _FakeSession()
+    with pytest.raises(ValueError, match="NUL"):
+        _reset(_lxc(), "Abcd1234", session=session)
+    assert env.guest.calls == []
+    assert session.commits == 0
+
+
+def test_reset_password_lxc_stores_prepared_hash(env: SimpleNamespace) -> None:
+    session = _FakeSession()
+    out = _reset(_lxc(), "Secret123", session=session)
+    assert out.password == "Secret123"
+    assert env.guest.calls == [("chpasswd", "root:Secret123\n")]
+    assert env.db.login_password_hash == "hash:Secret123"
+    assert env.db.login_password_encrypted is None
+    assert session.commits == 1
+
+
 # ── regenerate_ssh_key ─────────────────────────────────────────────────────
 
 
@@ -215,6 +330,129 @@ def test_add_authorized_key_lxc(env: SimpleNamespace) -> None:
     assert out.authorized_keys == [_PLATFORM_KEY, _USER_KEY]
     assert out.applied_immediately is True
     assert env.audits[0]["action"] == "credential_update"
+    # 回應清單是函式內組的，不能只看回應：實際寫進容器的那一次指令
+    # 必須同時保留原有平台金鑰與新增金鑰，且寫到正確路徑
+    assert len(env.guest.calls) == 2
+    assert "/root/.ssh/authorized_keys" in env.guest.calls[0][0]
+    assert "/root/.ssh/authorized_keys" in env.guest.calls[1][0]
+    assert _PLATFORM_KEY in env.guest.calls[1][0]
+    assert _USER_KEY in env.guest.calls[1][0]
+    assert env.guest.calls[1][1] is None
+
+
+def test_add_authorized_key_keeps_option_prefixed_keys(env: SimpleNamespace) -> None:
+    # 兩把帶相同選項與類型的不同金鑰不能被去重刪掉，註解也要保留
+    first = "restrict ssh-ed25519 AAAAkey1 alice@laptop"
+    second = "restrict ssh-ed25519 AAAAkey2 bob@laptop"
+    env.guest.results = [
+        (0, f"# hand-maintained\n{first}\n{second}\n", ""),
+        (0, "", ""),
+    ]
+    out = svc.add_authorized_key(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        vmid=150,
+        resource_info=_lxc(),
+        user_id=uuid.uuid4(),
+        public_key=_USER_KEY,
+    )
+    assert out.authorized_keys == ["# hand-maintained", first, second, _USER_KEY]
+    written = env.guest.calls[-1][0]
+    assert "AAAAkey1" in written and "AAAAkey2" in written and "# hand-maintained" in written
+
+
+def test_remove_authorized_key_qemu_cleans_guest(env: SimpleNamespace) -> None:
+    env.pve.config = {
+        "ciuser": "student",
+        "ide2": "local:vm-150-cloudinit",
+        "sshkeys": quote(f"{_PLATFORM_KEY}\n{_USER_KEY}", safe=""),
+    }
+    exec_calls: list[Any] = []
+    env.guest.ping_qemu_agent = lambda node, vmid: True  # type: ignore[attr-defined]
+    env.guest.exec_qemu = lambda node, vmid, command, **kw: (  # type: ignore[attr-defined]
+        exec_calls.append(command),
+        (0, "", ""),
+    )[1]
+    out = svc.remove_authorized_key(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        vmid=150,
+        resource_info=_qemu("running"),
+        user_id=uuid.uuid4(),
+        public_key=_USER_KEY,
+    )
+    assert out.authorized_keys == [_PLATFORM_KEY]
+    assert out.message == svc._keys_message(False)
+    assert len(exec_calls) == 1
+    assert "AAAAuser" in exec_calls[0][-1]
+
+
+def test_remove_authorized_key_qemu_agent_down_warns_manual(
+    env: SimpleNamespace,
+) -> None:
+    env.pve.config = {
+        "ciuser": "student",
+        "ide2": "local:vm-150-cloudinit",
+        "sshkeys": quote(f"{_PLATFORM_KEY}\n{_USER_KEY}", safe=""),
+    }
+    env.guest.ping_qemu_agent = lambda node, vmid: False  # type: ignore[attr-defined]
+    out = svc.remove_authorized_key(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        vmid=150,
+        resource_info=_qemu("running"),
+        user_id=uuid.uuid4(),
+        public_key=_USER_KEY,
+    )
+    assert out.authorized_keys == [_PLATFORM_KEY]
+    assert "authorized_keys" in out.message
+
+
+def test_regenerate_ssh_key_qemu_cleans_old_guest_key(
+    env: SimpleNamespace,
+) -> None:
+    env.pve.config = {
+        "ciuser": "student",
+        "ide2": "local:vm-150-cloudinit",
+        "sshkeys": quote(f"{_PLATFORM_KEY}\n{_USER_KEY}", safe=""),
+    }
+    exec_calls: list[Any] = []
+    env.guest.ping_qemu_agent = lambda node, vmid: True  # type: ignore[attr-defined]
+    env.guest.exec_qemu = lambda node, vmid, command, **kw: (  # type: ignore[attr-defined]
+        exec_calls.append(command),
+        (0, "", ""),
+    )[1]
+    out = svc.regenerate_ssh_key(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        vmid=150,
+        resource_info=_qemu("running"),
+        user_id=uuid.uuid4(),
+    )
+    assert out.ssh_public_key == _NEW_PUBLIC
+    assert out.message == svc._keys_message(False)
+    assert len(exec_calls) == 1
+    assert "AAAAplatform" in exec_calls[0][-1]
+
+
+def test_regenerate_ssh_key_qemu_agent_down_warns_reboot_and_manual_delete(
+    env: SimpleNamespace,
+) -> None:
+    env.pve.config = {
+        "ciuser": "student",
+        "ide2": "local:vm-150-cloudinit",
+        "sshkeys": quote(f"{_PLATFORM_KEY}\n{_USER_KEY}", safe=""),
+    }
+    env.guest.ping_qemu_agent = lambda node, vmid: False  # type: ignore[attr-defined]
+    out = svc.regenerate_ssh_key(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        vmid=150,
+        resource_info=_qemu("running"),
+        user_id=uuid.uuid4(),
+    )
+    assert out.ssh_public_key == _NEW_PUBLIC
+    assert out.applied_immediately is False
+    # 清理沒做成時，新金鑰要重開機才生效、舊金鑰要手動刪除，兩者都要講
+    assert "重新開機" in out.message
+    assert "手動刪除" in out.message
+    assert "authorized_keys" in out.message
+    assert out.message != svc._keys_message(False)
 
 
 def test_add_authorized_key_duplicate_rejected(env: SimpleNamespace) -> None:
@@ -266,3 +504,147 @@ def test_remove_authorized_key_qemu(env: SimpleNamespace) -> None:
     assert out.applied_immediately is False
     assert env.pve.updates == [{"sshkeys": quote(_PLATFORM_KEY, safe="")}]
     assert "removed" in env.audits[0]["details"]
+
+
+def test_remove_authorized_key_option_prefixed_keeps_siblings(
+    env: SimpleNamespace,
+) -> None:
+    # 帶選項前綴的行要刪得掉，且只刪送來的那一行：同前綴的其他金鑰、
+    # 以及同「類型 + base64」但選項／註解不同的行都要保留
+    first = 'from="10.0.0.0/8" ssh-ed25519 AAAAone alice@laptop'
+    sibling = 'from="10.0.0.0/8" ssh-ed25519 AAAAtwo bob@laptop'
+    same_key_other_options = "ssh-ed25519 AAAAone alice@other"
+    env.pve.config = {
+        "sshkeys": quote(
+            "\n".join([_PLATFORM_KEY, first, sibling, same_key_other_options]),
+            safe="",
+        )
+    }
+    out = svc.remove_authorized_key(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        vmid=150,
+        resource_info=_qemu(),
+        user_id=uuid.uuid4(),
+        public_key=first,
+    )
+    assert out.authorized_keys == [_PLATFORM_KEY, sibling, same_key_other_options]
+    assert env.pve.updates == [
+        {"sshkeys": quote("\n".join(out.authorized_keys), safe="")}
+    ]
+
+
+def test_remove_authorized_key_same_identity_different_line_keeps_other(
+    env: SimpleNamespace,
+) -> None:
+    # 兩行「類型 + base64」相同、註解不同：刪其中一行不能連帶刪掉另一行
+    other = "ssh-rsa AAAAuser bob@laptop"
+    env.pve.config = {
+        "sshkeys": quote(f"{_PLATFORM_KEY}\n{_USER_KEY}\n{other}", safe="")
+    }
+    out = svc.remove_authorized_key(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        vmid=150,
+        resource_info=_qemu(),
+        user_id=uuid.uuid4(),
+        public_key=_USER_KEY,
+    )
+    assert out.authorized_keys == [_PLATFORM_KEY, other]
+
+
+def test_remove_authorized_key_same_identity_running_guest_deletes_only_exact_line(
+    env: SimpleNamespace,
+) -> None:
+    # 清單上仍留著同「類型 + base64」的另一行時，guest 清理只刪送來的那一行，
+    # 不可依金鑰本體把另一行一起刪掉。
+    other = "ssh-rsa AAAAuser bob@laptop"
+    env.pve.config = {
+        "ciuser": "student",
+        "ide2": "local:vm-150-cloudinit",
+        "sshkeys": quote(f"{_PLATFORM_KEY}\n{_USER_KEY}\n{other}", safe=""),
+    }
+    exec_calls: list[Any] = []
+    env.guest.ping_qemu_agent = lambda node, vmid: True  # type: ignore[attr-defined]
+    env.guest.exec_qemu = lambda node, vmid, command, **kw: (  # type: ignore[attr-defined]
+        exec_calls.append(command),
+        (0, "", ""),
+    )[1]
+    out = svc.remove_authorized_key(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        vmid=150,
+        resource_info=_qemu("running"),
+        user_id=uuid.uuid4(),
+        public_key=_USER_KEY,
+    )
+    assert out.authorized_keys == [_PLATFORM_KEY, other]
+    assert out.message == svc._keys_message(False)
+    assert len(exec_calls) == 1
+    script = exec_calls[0][-1]
+    assert "grep -vxF" in script
+    assert _USER_KEY in script
+    assert other not in script
+
+
+def test_remove_authorized_key_identity_match_but_line_differs_is_not_found(
+    env: SimpleNamespace,
+) -> None:
+    # 整行不同就找不到，不可依「類型 + base64」誤刪清單上的另一行
+    env.pve.config = {"sshkeys": quote(f"{_PLATFORM_KEY}\n{_USER_KEY}", safe="")}
+    with pytest.raises(NotFoundError):
+        svc.remove_authorized_key(
+            session=_FakeSession(),  # type: ignore[arg-type]
+            vmid=150,
+            resource_info=_qemu(),
+            user_id=uuid.uuid4(),
+            public_key="ssh-rsa AAAAuser other-comment",
+        )
+    assert env.pve.updates == []
+
+
+def test_remove_authorized_key_other_types(env: SimpleNamespace) -> None:
+    for key in [
+        "ssh-dss AAAAdss user@host",
+        "ssh-rsa-cert-v01@openssh.com AAAACert user@host",
+        'command="echo hi" ssh-ed25519 AAAAkey user@host',
+    ]:
+        env.pve.config = {"sshkeys": quote(f"{_PLATFORM_KEY}\n{key}", safe="")}
+        env.pve.updates.clear()
+        out = svc.remove_authorized_key(
+            session=_FakeSession(),  # type: ignore[arg-type]
+            vmid=150,
+            resource_info=_qemu(),
+            user_id=uuid.uuid4(),
+            public_key=key,
+        )
+        assert out.authorized_keys == [_PLATFORM_KEY]
+
+
+def test_remove_authorized_key_platform_variant_still_rejected(
+    env: SimpleNamespace,
+) -> None:
+    # 平台金鑰以「類型 + base64」擋下，換個註解或選項也不能繞過
+    with pytest.raises(BadRequestError):
+        svc.remove_authorized_key(
+            session=_FakeSession(),  # type: ignore[arg-type]
+            vmid=150,
+            resource_info=_qemu(),
+            user_id=uuid.uuid4(),
+            public_key="ssh-ed25519 AAAAplatform other-comment",
+        )
+
+
+def test_remove_authorized_key_lxc_option_prefixed(env: SimpleNamespace) -> None:
+    target = 'from="10.0.0.0/8" ssh-ed25519 AAAAone alice@laptop'
+    sibling = 'from="10.0.0.0/8" ssh-ed25519 AAAAtwo bob@laptop'
+    env.guest.results = [
+        (0, f"{_PLATFORM_KEY}\n{target}\n{sibling}\n", ""),
+        (0, "", ""),
+    ]
+    out = svc.remove_authorized_key(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        vmid=150,
+        resource_info=_lxc(),
+        user_id=uuid.uuid4(),
+        public_key=target,
+    )
+    assert out.authorized_keys == [_PLATFORM_KEY, sibling]
+    assert out.applied_immediately is True

@@ -52,9 +52,18 @@ def test_list_action_metas_covers_every_action() -> None:
     metas = {meta.value: meta.category for meta in svc.list_action_metas()}
     assert set(metas) == {action.value for action in AuditAction}
     assert metas[AuditAction.login_success.value] == "auth"
-    uncategorised = [a for a in AuditAction if a not in svc.ACTION_CATEGORY]
-    if uncategorised:
-        assert metas[uncategorised[0].value] == "other"
+    # 每個動作都必須有明確分類：漏分類會在稽核頁顯示成 [other]，
+    # 還沒分類的動作要直接讓測試變紅，不能用預設值放行。
+    assert all(action in svc.ACTION_CATEGORY for action in AuditAction)
+    assert "other" not in metas.values()
+    assert metas[AuditAction.login_ldap_failed.value] == "auth"
+    assert metas[AuditAction.totp_admin_reset.value] == "auth"
+    assert metas[AuditAction.resource_transfer.value] == "resource"
+    assert metas[AuditAction.credential_update.value] == "resource"
+    assert metas[AuditAction.ai_ssh_exec.value] == "ai"
+    assert metas[AuditAction.ai_ssh_exec_blocked.value] == "ai"
+    assert metas[AuditAction.ai_guest_diagnostic.value] == "ai"
+    assert metas[AuditAction.mining_ban.value] == "security"
 
 
 def test_list_audit_users_and_get_all(db: Session) -> None:

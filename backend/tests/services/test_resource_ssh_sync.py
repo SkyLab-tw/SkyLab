@@ -80,6 +80,11 @@ def test_resource_start_syncs_lxc_platform_key(monkeypatch) -> None:
         lambda **_kwargs: None,
     )
     monkeypatch.setattr(
+        resource_service.resource_repo,
+        "get_resource_by_vmid",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
         resource_service.audit_service,
         "log_action",
         lambda **kwargs: None,

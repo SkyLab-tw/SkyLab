@@ -131,6 +131,18 @@ def test_list_pending_and_review_jobs(session: Session) -> None:
     assert len(repo.list_review_jobs(session=session, limit=1)) == 1
 
 
+def test_get_tasks_for_jobs_groups_and_orders(session: Session) -> None:
+    first = _job(session, members=2)
+    second = _job(session, members=3)
+
+    grouped = repo.get_tasks_for_jobs(session=session, job_ids=[second.id, first.id])
+
+    assert set(grouped) == {first.id, second.id}
+    assert [task.member_index for task in grouped[first.id]] == [1, 2]
+    assert [task.member_index for task in grouped[second.id]] == [1, 2, 3]
+    assert repo.get_tasks_for_jobs(session=session, job_ids=[]) == {}
+
+
 def test_claim_pending_task(session: Session) -> None:
     job = _job(session, members=1)
     task = repo.get_job_tasks(session=session, job_id=job.id)[0]
@@ -224,7 +236,8 @@ def test_clear_task_vmid_references(session: Session, commit: bool) -> None:
     )
     session.refresh(job)
     assert job.done == 0
-    assert job.failed_count == 1
+    # t1（completed）與 t2（running）都被轉成 failed，計數依 task 現況重算
+    assert job.failed_count == 2
     for t in (t1, t2, orphan):
         session.refresh(t)
         assert t.vmid is None
@@ -232,3 +245,37 @@ def test_clear_task_vmid_references(session: Session, commit: bool) -> None:
         assert "requires repair" in t.error
     session.refresh(t3)
     assert t3.status == T.pending
+
+
+def test_clear_task_vmid_references_recounts_all_affected_jobs(
+    session: Session,
+) -> None:
+    """同一個 vmid 掛在兩個 job 的多個 task 上時，各自依 task 現況重算。
+
+    舊寫法只對 completed 的 task 做 done-1／failed_count+1：running 的 task
+    轉成 failed 卻不計入，計數會少算；多個 completed task 共用同一 vmid 時
+    還可能把 done 扣到負值附近。改成重算後，done／failed_count 應等於
+    task 現況的 completed／failed 數量。
+    """
+    first = _job(session, members=3)
+    second = _job(session, members=2)
+    first_tasks = repo.get_job_tasks(session=session, job_id=first.id)
+    second_tasks = repo.get_job_tasks(session=session, job_id=second.id)
+    first_tasks[0].status, first_tasks[0].vmid = T.completed, 5100
+    first_tasks[1].status, first_tasks[1].vmid = T.completed, 5100
+    first_tasks[2].status = T.pending
+    second_tasks[0].status, second_tasks[0].vmid = T.running, 5100
+    second_tasks[1].status = T.pending
+    first.done, first.failed_count = 2, 0
+    second.done, second.failed_count = 0, 0
+    for row in (*first_tasks, *second_tasks, first, second):
+        session.add(row)
+    session.commit()
+
+    assert repo.clear_task_vmid_references(session=session, vmid=5100) == 3
+    session.refresh(first)
+    session.refresh(second)
+    assert (first.done, first.failed_count) == (0, 2)
+    assert (second.done, second.failed_count) == (0, 1)
+    assert first_tasks[2].status == T.pending
+    assert second_tasks[1].status == T.pending

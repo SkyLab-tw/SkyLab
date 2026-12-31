@@ -100,6 +100,65 @@ def test_redeclaring_plan_does_not_silently_remove_unrelated_scope(finalizer):
     assert item["missing_information"] == ["要收集記錄的日期範圍"]
 
 
+def test_create_missing_target_node_is_blocked_at_tool_stage_for_multi_machine():
+    item = file_item()
+    state = tool_state(item)
+    state.update(snapshot_items=[], finalizer=False, ready_only=True, machine_entries=[
+        {"display_label": "P1", "node_key": "web"},
+        {"display_label": "P2", "node_key": "db"},
+    ])
+    arguments = {key: copy.deepcopy(value) for key, value in item.items() if key != "id"}
+    arguments.pop("target_node_key", None)
+    result = proposal_dispatch.execute_checklist_tool(
+        "create_checklist_item", arguments, ToolTurnState(**state)
+    )
+    assert result["reason_code"] == "target_node_required"
+    assert result["teacher_input_required"] is True
+    assert result["retryable"] is False
+    assert state["staged_ops"] == []
+    # 另一筆填好節點的提案仍可建立，不因前一筆缺節點整批被擋。
+    arguments["target_node_key"] = "web"
+    result = proposal_dispatch.execute_checklist_tool(
+        "create_checklist_item", arguments, ToolTurnState(**state)
+    )
+    assert result["staged"] == "add"
+    assert state["staged_ops"][0]["item"].target_node_key == "web"
+
+
+def test_create_missing_target_node_filled_for_single_machine():
+    item = file_item()
+    state = tool_state(item)
+    state.update(snapshot_items=[], finalizer=False, ready_only=True)
+    arguments = {key: copy.deepcopy(value) for key, value in item.items() if key != "id"}
+    arguments.pop("target_node_key", None)
+    result = proposal_dispatch.execute_checklist_tool(
+        "create_checklist_item", arguments, ToolTurnState(**state)
+    )
+    assert result["staged"] == "add"
+    assert state["staged_ops"][0]["item"].target_node_key == "linux"
+
+
+def test_edit_missing_target_node_is_blocked_for_multi_machine():
+    item = file_item()
+    item["target_node_key"] = None
+    state = tool_state(item)
+    state.update(machine_entries=[
+        {"display_label": "P1", "node_key": "web"},
+        {"display_label": "P2", "node_key": "db"},
+    ])
+    proposal_dispatch.execute_checklist_tool(
+        "get_checklist_item", {"id": item["id"]}, ToolTurnState(**state)
+    )
+    result = proposal_dispatch.execute_checklist_tool(
+        "edit_checklist_item",
+        {"id": item["id"], "title": "檢查檔案內容（改名）"},
+        ToolTurnState(**state),
+    )
+    assert result["reason_code"] == "target_node_required"
+    assert result["teacher_input_required"] is True
+    assert state["staged_ops"] == []
+
+
 def test_public_step_schema_only_advertises_current_write_fields():
     schema = TeacherJudgeRubricCheckStep.model_json_schema()
     assert set(schema["properties"]) == {"id", "title", "collector", "assertion"}

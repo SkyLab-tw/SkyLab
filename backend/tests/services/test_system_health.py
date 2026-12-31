@@ -6,8 +6,12 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
+from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -101,13 +105,16 @@ def test_build_findings_covers_tasks_loops_and_components() -> None:
             {"loop": "scheduler", "task": "c", "status": "stale", "interval_seconds": 60},
         ],
     )
-    by_target = {f.target: f for f in findings}
+    by_target = {f.target: f for f in findings if not f.undetermined}
     assert set(by_target) == {
         "task:scheduler/a",
         "task:scheduler/c",
         "loop:web_push",
         "component:worker",
     }
+    # redis 查不到（unknown）只產生 undetermined 標記，不算有問題的告警，
+    # 但要保留住已開的告警不被誤判為已恢復
+    assert [f.target for f in findings if f.undetermined] == ["component:redis:undetermined"]
     assert by_target["task:scheduler/a"].value == 4
     assert "boom" in by_target["task:scheduler/a"].message
     assert "Worker" in by_target["component:worker"].message
@@ -129,6 +136,136 @@ def test_evaluate_system_alerts_opens_resolves_and_respects_cooldown() -> None:
     # worker 已經開著不重複開；web_push 在冷卻期內；redis 恢復了要收掉
     assert [f.target for f in decision.new_findings] == ["task:scheduler/a"]
     assert decision.resolved_targets == ["component:redis"]
+
+
+def test_attention_escalating_to_down_opens_a_new_alert() -> None:
+    """憑證快到期的 attention 告警開著時，Gateway 真的 down 仍要新開一筆。"""
+    attention = health_policy.build_findings(
+        [{"name": "gateway", "status": "attention", "alert_message": "憑證快到期"}], [], []
+    )
+    assert [f.target for f in attention] == ["component:gateway:attention"]
+    down = health_policy.build_findings(
+        [{"name": "gateway", "status": "down", "alert_message": "nginx 掛了"}], [], []
+    )
+    decision = health_policy.evaluate_system_alerts(
+        down,
+        open_targets=["component:gateway:attention"],
+        last_created={},
+        cooldown_seconds=1800,
+        now=NOW,
+        current_targets=[f.target for f in down],
+    )
+    assert [f.target for f in decision.new_findings] == ["component:gateway"]
+    assert decision.resolved_targets == ["component:gateway:attention"]
+
+
+def test_unconfirmed_down_keeps_attention_alert_open() -> None:
+    """down 還沒連續兩輪確認時，attention 告警不能收掉，否則恢復後會重開重寄。"""
+    decision = health_policy.evaluate_system_alerts(
+        [],
+        open_targets=["component:gateway:attention"],
+        last_created={},
+        cooldown_seconds=1800,
+        now=NOW,
+        current_targets=["component:gateway"],
+    )
+    assert decision.new_findings == []
+    assert decision.resolved_targets == []
+
+
+def test_down_in_cooldown_keeps_attention_alert_open() -> None:
+    """down 已出現但還在冷卻期、沒有新開告警時，attention 告警要保留。"""
+    down = health_policy.SystemFinding("component:gateway", 0, 1, "nginx 掛了")
+    decision = health_policy.evaluate_system_alerts(
+        [down],
+        open_targets=["component:gateway:attention"],
+        last_created={"component:gateway": NOW - 60},
+        cooldown_seconds=1800,
+        now=NOW,
+        current_targets=["component:gateway"],
+    )
+    assert decision.new_findings == []
+    assert decision.resolved_targets == []
+
+
+def test_down_already_open_resolves_attention_alert() -> None:
+    """down 告警已開著時，attention 告警應收掉，避免兩筆同時掛著。"""
+    down = health_policy.SystemFinding("component:gateway", 0, 1, "nginx 掛了")
+    decision = health_policy.evaluate_system_alerts(
+        [down],
+        open_targets=["component:gateway", "component:gateway:attention"],
+        last_created={},
+        cooldown_seconds=1800,
+        now=NOW,
+        current_targets=["component:gateway"],
+    )
+    assert decision.new_findings == []
+    assert decision.resolved_targets == ["component:gateway:attention"]
+
+
+def test_unknown_component_keeps_open_alert() -> None:
+    """worker 變成 unknown（Redis 掛了查不到）不是恢復，已開告警不能收掉。"""
+    raw = health_policy.build_findings(
+        [{"name": "worker", "status": "unknown", "detail": "redis unavailable"}], [], []
+    )
+    assert [f.target for f in raw] == ["component:worker:undetermined"]
+    # 第一輪（尚未確認）與確認後都不收、不開新告警
+    for findings in ([], raw):
+        decision = health_policy.evaluate_system_alerts(
+            findings,
+            open_targets=["component:worker"],
+            last_created={},
+            cooldown_seconds=1800,
+            now=NOW,
+            current_targets=[f.target for f in raw],
+        )
+        assert decision.new_findings == []
+        assert decision.resolved_targets == []
+    # 真的恢復（這一輪完全沒看到）才收
+    decision = health_policy.evaluate_system_alerts(
+        [],
+        open_targets=["component:worker"],
+        last_created={},
+        cooldown_seconds=1800,
+        now=NOW,
+        current_targets=[],
+    )
+    assert decision.resolved_targets == ["component:worker"]
+
+
+def test_ai_gateway_down_keeps_model_alerts_open() -> None:
+    """LiteLLM 連不上時清單只剩 ai_gateway，模型告警不能被誤判為已恢復。"""
+    raw = health_policy.build_findings(
+        [{"name": "ai_gateway", "status": "down", "alert_message": "無法連線"}], [], []
+    )
+    decision = health_policy.evaluate_system_alerts(
+        raw,
+        open_targets=["component:ai_gateway", "component:ai_model:chat-a"],
+        last_created={},
+        cooldown_seconds=1800,
+        now=NOW,
+        current_targets=[f.target for f in raw],
+    )
+    assert decision.resolved_targets == []
+    assert [f.target for f in decision.new_findings] == []
+
+
+def test_pve_listing_failure_keeps_connection_alerts_open() -> None:
+    """列 PVE 連線失敗只回聚合的 pve unknown，個別 pve:<id> 告警不能收掉。"""
+    raw = health_policy.build_findings(
+        [{"name": "pve", "status": "unknown", "detail": "timeout"}], [], []
+    )
+    assert [f.target for f in raw] == ["component:pve:undetermined"]
+    decision = health_policy.evaluate_system_alerts(
+        raw,
+        open_targets=["component:pve:1"],
+        last_created={},
+        cooldown_seconds=1800,
+        now=NOW,
+        current_targets=[f.target for f in raw],
+    )
+    assert decision.new_findings == []
+    assert decision.resolved_targets == []
 
 
 # ─── heartbeat_service：observer（Redis 停用 → 只用記憶體） ────────────────
@@ -447,3 +584,373 @@ def test_findings_need_two_consecutive_rounds() -> None:
     assert system_health_service._confirmed([pve]) == [pve]
     assert system_health_service._confirmed([worker, pve]) == [pve]
     system_health_service.reset_alert_state()
+
+
+# ─── DB 探測卡住不能拖垮 Redis 檢查（L-1329） ─────────────────────────────
+
+
+def test_hung_database_probe_does_not_starve_redis_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    probe_calls: list[str] = []
+
+    class _Conn:
+        def __enter__(self) -> _Conn:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def execute(self, *_a: Any) -> None:
+            probe_calls.append("probe")
+            started.set()
+            release.wait(10)
+
+    monkeypatch.setattr(system_health_service, "PROBE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(
+        system_health_service, "engine", SimpleNamespace(connect=lambda: _Conn())
+    )
+    monkeypatch.setattr(
+        system_health_service, "get_sync_redis", lambda: SimpleNamespace(ping=lambda: True)
+    )
+    system_health_service._db_probe_future = None
+    results: list[dict[str, Any]] = []
+    try:
+        thread = threading.Thread(
+            target=lambda: results.append(system_health_service.check_database())
+        )
+        thread.start()
+        assert started.wait(5)
+        # 前一筆 DB 探測還在執行中：共用同一筆進行中的探測，等到
+        # 逾時才回 timeout，且只執行一次
+        second = system_health_service.check_database()
+        assert second["status"] == "down"
+        assert second["detail"] == "timeout"
+        assert len(probe_calls) == 1
+        # Redis 用獨立的執行緒池，不受卡住的 DB 探測影響
+        assert system_health_service.check_redis()["status"] == "ok"
+        thread.join(5)
+        assert results and results[0]["status"] == "down"
+    finally:
+        release.set()
+        thread.join(5)
+        future = system_health_service._db_probe_future
+        if future is not None:
+            try:
+                future.result(timeout=5)
+            except Exception:
+                pass
+        system_health_service._db_probe_future = None
+
+
+def test_concurrent_database_probes_share_single_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe_calls: list[str] = []
+
+    class _Conn:
+        def __enter__(self) -> _Conn:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def execute(self, *_a: Any) -> None:
+            probe_calls.append("probe")
+            time.sleep(0.05)
+
+    monkeypatch.setattr(system_health_service, "PROBE_TIMEOUT_SECONDS", 3)
+    monkeypatch.setattr(
+        system_health_service, "engine", SimpleNamespace(connect=lambda: _Conn())
+    )
+    system_health_service._db_probe_future = None
+    barrier = threading.Barrier(5)
+    results: list[dict[str, Any]] = []
+
+    def call() -> None:
+        barrier.wait(timeout=5)
+        results.append(system_health_service.check_database())
+
+    threads = [threading.Thread(target=call) for _ in range(5)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+        assert len(results) == 5
+        assert all(result["status"] == "ok" for result in results)
+        # 五個呼叫端共用同一筆探測，只執行一次
+        assert len(probe_calls) == 1
+    finally:
+        system_health_service._db_probe_future = None
+
+
+def test_stuck_task_record_counts_does_not_block_database_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    counts_calls: list[str] = []
+
+    def stuck_counts() -> dict[str, int]:
+        counts_calls.append("counts")
+        started.set()
+        release.wait(10)
+        return {"queued": 0, "running": 0, "failed_24h": 0, "succeeded_24h": 0}
+
+    class _Conn:
+        def __enter__(self) -> _Conn:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def execute(self, *_a: Any) -> None:
+            return None
+
+    monkeypatch.setattr(system_health_service, "PROBE_TIMEOUT_SECONDS", 3)
+    monkeypatch.setattr(
+        system_health_service, "engine", SimpleNamespace(connect=lambda: _Conn())
+    )
+    monkeypatch.setattr(system_health_service, "_task_record_counts", stuck_counts)
+    system_health_service._task_record_counts_future = None
+    errors: list[BaseException] = []
+
+    def run_counts() -> None:
+        try:
+            system_health_service._run_task_record_counts(
+                system_health_service._task_record_counts, 0.05
+            )
+        except BaseException as exc:  # noqa: BLE001 - 測試要觀察逾時例外
+            errors.append(exc)
+
+    thread = threading.Thread(target=run_counts)
+    try:
+        thread.start()
+        assert started.wait(5)
+        # 統計查詢卡住時，DB 探測用自己的執行緒，仍回 ok
+        assert system_health_service.check_database()["status"] == "ok"
+        # 前一筆統計還沒結束時，下一輪直接略過，不再送出新的查詢
+        with pytest.raises(FutureTimeout):
+            system_health_service._run_task_record_counts(
+                system_health_service._task_record_counts, 0.05
+            )
+        assert len(counts_calls) == 1
+        thread.join(5)
+        assert errors and isinstance(errors[0], FutureTimeout)
+    finally:
+        release.set()
+        thread.join(5)
+        future = system_health_service._task_record_counts_future
+        if future is not None:
+            try:
+                future.result(timeout=5)
+            except Exception:
+                pass
+        system_health_service._task_record_counts_future = None
+
+
+# ─── 系統告警信：跳脫 HTML 與失敗記錄（L-551、L-552） ─────────────────────
+
+
+def _payload(**overrides: Any) -> system_health_service._SystemAlertPayload:
+    base: dict[str, Any] = {
+        "target": "component:pve:1 <x>",
+        "message": "<html>502 Bad Gateway</html> & boom",
+        "created_at": datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+    }
+    base.update(overrides)
+    return system_health_service._SystemAlertPayload(**base)
+
+
+def test_send_system_alert_emails_escapes_html_and_logs_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        system_health_service, "settings", SimpleNamespace(emails_enabled=True)
+    )
+    sent: list[dict[str, Any]] = []
+
+    def fake_send(*, email_to: str, subject: str, html_content: str) -> None:
+        if email_to == "bad@example.com":
+            raise RuntimeError("smtp auth failed")
+        sent.append({"email_to": email_to, "subject": subject, "html": html_content})
+
+    exceptions: list[tuple[str, tuple[Any, ...]]] = []
+    monkeypatch.setattr("app.utils.send_email", fake_send)
+    monkeypatch.setattr(
+        system_health_service.logger,
+        "exception",
+        lambda msg, *a, **k: exceptions.append((msg, a)),
+    )
+    system_health_service._send_system_alert_emails(
+        ["ok@example.com", "bad@example.com"], [_payload()]
+    )
+    assert len(sent) == 1
+    assert "&lt;html&gt;502 Bad Gateway&lt;/html&gt; &amp; boom" in sent[0]["html"]
+    assert "&lt;x&gt;" in sent[0]["html"]
+    assert "<html>502" not in sent[0]["html"]
+    # 寄信失敗要記 ERROR 並附例外內容與 traceback
+    assert exceptions == [
+        (
+            "Failed to send system alert email to %s for %s",
+            ("bad@example.com", "component:pve:1 <x>"),
+        )
+    ]
+
+
+def test_send_system_alert_emails_skips_when_email_not_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        system_health_service, "settings", SimpleNamespace(emails_enabled=False)
+    )
+    sent: list[dict[str, Any]] = []
+    errors: list[tuple[str, tuple[Any, ...]]] = []
+    monkeypatch.setattr("app.utils.send_email", lambda **kw: sent.append(kw))
+    monkeypatch.setattr(
+        system_health_service.logger,
+        "error",
+        lambda msg, *a, **k: errors.append((msg, a)),
+    )
+    system_health_service._send_system_alert_emails(["admin@example.com"], [_payload()])
+    assert sent == []
+    assert len(errors) == 1
+    assert "not configured" in errors[0][0]
+
+
+def test_notify_admins_escapes_html(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        system_health_service, "settings", SimpleNamespace(emails_enabled=True)
+    )
+    monkeypatch.setattr(
+        "app.services.monitoring.alert_service.list_active_admin_emails",
+        lambda _s: ["admin@example.com"],
+    )
+    sent: list[str] = []
+    monkeypatch.setattr(
+        "app.utils.send_email", lambda **kw: sent.append(kw["html_content"])
+    )
+    system_health_service._notify_admins(
+        object(),  # type: ignore[arg-type]
+        [
+            SimpleNamespace(
+                target="component:gateway <b>",
+                message="<script>alert(1)</script>",
+                created_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
+            )
+        ],
+    )
+    assert sent
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in sent[0]
+    assert "<script>" not in sent[0]
+
+
+# ─── 告警 tick 的探測與寄信不佔用資料庫交易（L-553） ─────────────────────
+
+
+def test_process_alerts_probes_and_emails_outside_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.models import AlertEvent
+
+    class _TrackingSession:
+        def __init__(self) -> None:
+            self.added: list[Any] = []
+            self.commits = 0
+            self.closed = True
+
+        def __enter__(self) -> _TrackingSession:
+            self.closed = False
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.closed = True
+            return None
+
+        def add(self, obj: Any) -> None:
+            self.added.append(obj)
+
+        def commit(self) -> None:
+            self.commits += 1
+
+        def refresh(self, obj: Any) -> None:
+            return None
+
+    session = _TrackingSession()
+    probe_closed: list[bool] = []
+    send_closed: list[bool] = []
+    sent: list[dict[str, Any]] = []
+
+    def fake_collect_components() -> list[dict[str, Any]]:
+        probe_closed.append(session.closed)
+        return [
+            {
+                "name": "gateway",
+                "label": "Gateway",
+                "status": "down",
+                "latency_ms": None,
+                "detail": "SSH 失敗",
+            }
+        ]
+
+    monkeypatch.setattr(system_health_service, "Session", lambda _engine: session)
+    monkeypatch.setattr(
+        system_health_service, "settings", SimpleNamespace(emails_enabled=True)
+    )
+    monkeypatch.setattr(
+        system_health_service.governance_repo,
+        "get_governance_config",
+        lambda session: SimpleNamespace(
+            alerts_enabled=True,
+            alert_check_interval_seconds=60,
+            alert_cooldown_minutes=30,
+            alert_email_enabled=True,
+        ),
+    )
+    monkeypatch.setattr(system_health_service, "collect_components", fake_collect_components)
+    monkeypatch.setattr(system_health_service, "check_ai", lambda: [])
+    monkeypatch.setattr(system_health_service, "check_gateway", lambda: [])
+    monkeypatch.setattr(system_health_service, "check_pve", lambda: [])
+    monkeypatch.setattr(
+        system_health_service, "_heartbeat_view", lambda now: ([], [], "memory")
+    )
+    monkeypatch.setattr(
+        system_health_service.governance_repo,
+        "get_open_system_alerts",
+        lambda session: [],
+    )
+    monkeypatch.setattr(
+        system_health_service.governance_repo,
+        "get_system_alerts_since",
+        lambda session, since: [],
+    )
+    monkeypatch.setattr(
+        "app.services.monitoring.alert_service.list_active_admin_emails",
+        lambda _s: ["admin@example.com"],
+    )
+
+    def fake_send(**kw: Any) -> None:
+        send_closed.append(session.closed)
+        sent.append(kw)
+
+    monkeypatch.setattr("app.utils.send_email", fake_send)
+
+    system_health_service.reset_alert_state()
+    try:
+        # 第一輪只計數（連續兩輪才開告警），不寄信
+        assert system_health_service.process_system_health_alerts() == 0
+        assert sent == []
+        # 模擬間隔已過
+        system_health_service._alert_state.last_run_monotonic = 0.0
+        assert system_health_service.process_system_health_alerts() == 1
+    finally:
+        system_health_service.reset_alert_state()
+
+    assert any(isinstance(obj, AlertEvent) for obj in session.added)
+    assert len(sent) == 1
+    # 探測與寄信時 Session 都已關閉，不佔用資料庫連線
+    assert probe_closed and all(probe_closed)
+    assert send_closed == [True]

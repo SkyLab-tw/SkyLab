@@ -9,6 +9,7 @@ PVE 一律用替身；資料庫是記憶體 SQLite（不用 conftest 的 ``db``�
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -17,6 +18,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from proxmoxer.core import ResourceException
 from sqlmodel import Session
 
 from app.api.deps.auth import get_current_user
@@ -26,6 +28,7 @@ from app.api.routes import resource_details
 from app.core.config import settings
 from app.core.i18n import t
 from app.exceptions import ConflictError, ProxmoxError
+from app.infrastructure.proxmox import operations
 from app.main import app
 from app.models import (
     Resource,
@@ -39,6 +42,7 @@ from app.models import (
     User,
     UserRole,
 )
+from app.schemas.gpu import GPUDeviceMap, GPUMappingDetail
 from app.services.jobs import jobs_service
 from app.services.network import snapshot_service
 from app.services.proxmox import gpu_assignment_service as gas
@@ -49,6 +53,9 @@ from app.services.vm import gpu_change_planner, gpu_change_runner
 from tests.utils.gpu_change_fakes import VMID, FakeGpus, World, memory_session
 
 pytestmark = pytest.mark.real_gpu_restore
+
+# 模組載入時拿到真的名額函式（world fixture 會換成替身，M-548 的測試要換回來）
+_REAL_FREE_SLOTS_BY_NODE = gas.free_slots_by_node
 
 USER_ID = uuid.uuid4()
 NODE = "pve-a"
@@ -146,6 +153,34 @@ def _seed_applied(session: Session, requested: list[tuple[str, str | None]]) -> 
         created_at=now,
         reviewed_at=now,
         applied_at=now,
+    )
+    session.add(request)
+    session.flush()
+    for position, (mapping_id, profile) in enumerate(requested):
+        session.add(
+            SpecChangeRequestGpu(
+                request_id=request.id,
+                side=SpecChangeGpuSide.requested.value,
+                position=position,
+                mapping_id=mapping_id,
+                mdev_profile=profile,
+            )
+        )
+    session.commit()
+
+
+def _seed_pending(session: Session, requested: list[tuple[str, str | None]]) -> None:
+    """這台機器一張已核准、還沒套用的顯卡調整。"""
+    now = datetime.now(UTC)
+    request = SpecChangeRequest(
+        vmid=VMID,
+        resource_vmid=VMID,
+        user_id=USER_ID,
+        change_type=SpecChangeType.gpu,
+        reason="Pending GPU change",
+        status=SpecChangeRequestStatus.approved,
+        created_at=now,
+        reviewed_at=now,
     )
     session.add(request)
     session.flush()
@@ -308,6 +343,85 @@ def test_trashed_machine_is_not_touched(world: World, session: Session) -> None:
     assert world.pve.calls == []
 
 
+def test_lease_failure_returns_warning_not_exception(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """外層取得 lease 失敗時不拋例外：呼叫端的重置或還原照樣完成。"""
+
+    @contextlib.contextmanager
+    def broken_lease(*_args: Any, **_kwargs: Any) -> Iterator[str]:
+        raise ConflictError("lease busy")
+        yield "owner"
+
+    monkeypatch.setattr(
+        gpu_change_runner.operation_lease_service, "lease", broken_lease
+    )
+
+    assert _restore() == t("gpu_change.restore_failed", error="ConflictError")
+    assert world.pve.calls == []
+
+
+def test_restore_excludes_own_pending_gpu_request_with_real_free_slots(
+    world: World, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """已套用 A、另有已核准未套用的 B，gpu0 只剩一個名額：恢復 A 不可被
+    自己那張 B 的預留擋下。用真的 ``free_slots_by_node``，只換 PVE 底層。"""
+    _seed_applied(session, [("gpu0", None)])
+    _seed_pending(session, [("gpu0", None)])
+    world.pve.config = {}
+
+    monkeypatch.setattr(gas, "free_slots_by_node", _REAL_FREE_SLOTS_BY_NODE)
+    monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 7)
+    monkeypatch.setattr(
+        gas,
+        "get_nodes_for_connection",
+        lambda connection_id: {"pve-a"} if connection_id == 7 else set(),
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "usage_scan",
+        lambda node, **_kwargs: gpu_service.UsageScan({}, frozenset()),
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "get_gpu_mapping",
+        lambda _mapping_id, node=None: GPUMappingDetail(
+            id="gpu0",
+            maps=[GPUDeviceMap(node="pve-a", path="0000:15:00.0")],
+            physical_gpu_count=1,
+            device_count=1,
+            capacity_count=1,
+            available_count=1,
+            has_mdev=False,
+            mdev_status="passthrough",
+            total_vram_mb=1024,
+            used_vram_known=True,
+        ),
+    )
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    monkeypatch.setattr(
+        gas,
+        "proxmox_service",
+        SimpleNamespace(
+            list_all_resources_by_vmid=lambda: {
+                VMID: {
+                    "vmid": VMID,
+                    "node": NODE,
+                    "type": "qemu",
+                    "maxcpu": 4,
+                    "maxmem": 8 * 1024**3,
+                    "maxdisk": 32 * 1024**3,
+                }
+            }
+        ),
+    )
+
+    assert _restore() is None
+
+    assert world.pve.updates() == [{"hostpci0": "mapping=gpu0"}]
+    assert world.pve.config == {"hostpci0": "mapping=gpu0"}
+
+
 # ---------------------------------------------------------------------------
 # 掛入點：重置、備份還原、快照回滾
 # ---------------------------------------------------------------------------
@@ -319,10 +433,33 @@ class FakeMachinePve:
     def __init__(self, calls: list[str]) -> None:
         self.calls = calls
         self.status = "running"
+        self.config: dict[str, Any] = {}
+        self.snapshots: list[dict[str, Any]] = []
         # 有值時開機（control start）拋它
         self.start_error: Exception | None = None
         # 有值時 restore_backup 拋它
         self.restore_error: Exception | None = None
+
+    def list_snapshots(self, *_args: Any) -> list[dict[str, Any]]:
+        return list(self.snapshots)
+
+    def get_config(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return dict(self.config)
+
+    def main_disk(self, config: dict[str, Any], resource_type: str) -> None:
+        # 假設定是空的：沒有開機磁碟／rootfs
+        return None
+
+    def list_node_storages(self, node: str) -> list[dict[str, Any]]:
+        return []
+
+    def update_config(self, *_args: Any, **params: Any) -> None:
+        for key in str(params.get("delete", "")).split(","):
+            if key:
+                self.config.pop(key, None)
+        for key, value in params.items():
+            if key != "delete":
+                self.config[key] = value
 
     def get_status(self, node: str, vmid: int, rtype: str) -> dict[str, Any]:
         self.calls.append("get_status")
@@ -343,6 +480,11 @@ class FakeMachinePve:
         self.calls.append("restore_backup")
         if self.restore_error is not None:
             raise self.restore_error
+
+    def sync_onboot(self, *_args: Any, **_kwargs: Any) -> bool:
+        # 還原後原本關機的機器要把 onboot 對齊成 0；這裡只回成功，
+        # 呼叫時機由 test_backup_service 的測試驗證
+        return True
 
 
 @pytest.fixture()
@@ -367,6 +509,29 @@ def hooks(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     monkeypatch.setattr(reset_service, "proxmox_service", h.pve)
     monkeypatch.setattr(backup_service, "proxmox_service", h.pve)
+    monkeypatch.setattr(
+        backup_service.mining_repo, "has_current_open_incident", lambda **_kw: False
+    )
+    # 憑證與防火牆收尾本來就沒有已記錄的東西：回 None／沒有預存規則，
+    # 不讓未替身的資料庫與 PVE 讀取多出警告蓋住顯卡警告的斷言
+    monkeypatch.setattr(
+        reset_service,
+        "_restore_recorded_credentials",
+        lambda node, vmid, rtype, *, was_running: None,
+    )
+    monkeypatch.setattr(
+        reset_service, "forget_ssh_host_key_after_rollback", lambda vmid: None
+    )
+    monkeypatch.setattr(
+        backup_service,
+        "_restore_recorded_credentials",
+        lambda node, vmid, rtype, *, was_running, session=None: None,
+    )
+    monkeypatch.setattr(
+        backup_service,
+        "_capture_pre_restore_firewall_rules",
+        lambda node, vmid, rtype: ([], None),
+    )
     monkeypatch.setattr(snapshot_service, "proxmox_service", h.pve)
     monkeypatch.setattr(
         reset_service, "_sync_lxc_platform_key_after_start", lambda *_args: None
@@ -527,8 +692,13 @@ def test_reset_start_failure_without_gpu_warning_is_unchanged(
     with pytest.raises(ProxmoxError) as excinfo:
         reset_service.run_reset_task(uuid.uuid4(), _reset_payload())
 
+    # 沒有顯卡警告時例外原樣往上，不包成 StartAfterRollbackError
     assert excinfo.value is error
-    assert hooks.audits == [f"Reset failed: {error}"]
+    # 失敗後會再試一次開機（這次也失敗），稽核要記下機器留在關機的狀態
+    assert hooks.calls.count("control:start") == 2
+    assert hooks.audits == [
+        f"Reset failed: {error}; machine left stopped after failed reset"
+    ]
 
 
 def test_restore_task_start_failure_reports_gpu_warning(
@@ -579,6 +749,58 @@ def test_failed_restore_does_not_restore_gpus(hooks: SimpleNamespace) -> None:
     assert hooks.restored == []
 
 
+def test_restore_rejected_by_pve_starts_machine_again_through_real_task_submission(
+    hooks: SimpleNamespace,
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PVE 對 POST /nodes/{node}/qemu 當場明確拒絕時，圍欄要清掉，開機才會通過。
+
+    走真的 ``operations.restore_backup`` 與租約的 TaskWaitPolicy，只把最底層的
+    ``get_proxmox_api_for_node`` 換成會拋 ResourceException 的假 client：換掉
+    ``restore_backup`` 本身時 ``_task_submission`` 根本不會執行，圍欄的清除
+    與失敗後開機的 ``ensure_current_owner`` 檢查也驗不到。
+    """
+    engine = session.get_bind()
+    monkeypatch.setattr(
+        backup_service, "_open_lease_session", lambda: Session(engine), raising=False
+    )
+    error = ResourceException(500, "Internal Server Error", "boom")
+    posts: list[dict[str, Any]] = []
+
+    def reject(**kwargs: Any) -> Any:
+        posts.append(kwargs)
+        raise error
+
+    qemu = SimpleNamespace(post=reject)
+    monkeypatch.setattr(
+        operations,
+        "get_proxmox_api_for_node",
+        lambda _node: SimpleNamespace(
+            nodes=lambda _node: SimpleNamespace(qemu=qemu)
+        ),
+    )
+    monkeypatch.setattr(hooks.pve, "restore_backup", operations.restore_backup)
+
+    with pytest.raises(ResourceException) as excinfo:
+        backup_service.run_restore_task(uuid.uuid4(), _restore_payload())
+
+    assert excinfo.value is error
+    assert posts == [
+        {
+            "vmid": VMID,
+            "archive": "backup:backup/vzdump-qemu-150-2026_12_01-00_00_00.vma.zst",
+            "force": 1,
+        }
+    ]
+    # 還原沒做成：只把機器開回來，不恢復顯卡
+    assert hooks.calls == ["get_status", "control:stop", "control:start"]
+    assert hooks.restored == []
+    # 圍欄與租約都已釋放，別人可以立刻再拿到這台的操作租約
+    assert operation_leases.acquire(session, VMID, "snapshot", "after-reject", 60)
+    operation_leases.release(session, VMID, "snapshot", "after-reject")
+
+
 def test_snapshot_rollback_returns_gpu_warning(hooks: SimpleNamespace) -> None:
     result = snapshot_service.rollback_snapshot(
         session=object(),
@@ -588,7 +810,8 @@ def test_snapshot_rollback_returns_gpu_warning(hooks: SimpleNamespace) -> None:
         user_id=USER_ID,
     )
 
-    assert hooks.calls == ["rollback_snapshot", "restore_intended_gpus"]
+    # get_status 是回滾後查電源狀態、決定要不要把 onboot 寫回 0 的那一步
+    assert hooks.calls == ["rollback_snapshot", "restore_intended_gpus", "get_status"]
     assert result["warning"] == WARNING
     assert "GPU not restored" in hooks.audits[-1]
 

@@ -294,6 +294,72 @@ def test_bounded_history_latest_resolved_focus_does_not_revive_older_gap() -> No
     assert not any('"focus_key": "port"' in message.content for message in history)
 
 
+def test_bounded_history_skips_workflow_error_focus_for_older_gap() -> None:
+    db = make_session()
+    source_id = uuid.uuid4()
+    item = TeacherJudgeSession(teaching_class_id=uuid.uuid4(), title="Focus error")
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    started_at = datetime(2026, 8, 3, tzinfo=timezone.utc)
+    db.add_all(
+        [
+            TeacherJudgeSessionMessage(
+                session_id=item.id,
+                role=TeacherJudgeMessageRole.assistant,
+                content="請提供服務的 Port",
+                created_at=started_at,
+                metadata_json={
+                    "conversation_focus": {
+                        "source_file_id": str(source_id),
+                        "analysis_revision": 4,
+                        "requirements": [
+                            {
+                                "focus_key": "port",
+                                "status": "needs_information",
+                                "target_item_id": "item-port",
+                                "missing_information": ["Port"],
+                            }
+                        ],
+                    }
+                },
+            ),
+            TeacherJudgeSessionMessage(
+                session_id=item.id,
+                role=TeacherJudgeMessageRole.assistant,
+                content="這次處理沒有成功",
+                created_at=started_at + timedelta(seconds=1),
+                metadata_json={
+                    "conversation_focus": {
+                        "source_file_id": str(source_id),
+                        "analysis_revision": 4,
+                        "requirements": [
+                            {
+                                "focus_key": "workflow-reanalysis",
+                                "status": "analysis_error",
+                                "known_information": ["目前檢查表已保留"],
+                            }
+                        ],
+                    }
+                },
+            ),
+        ]
+    )
+    db.commit()
+
+    history = session_service.bounded_history(
+        db,
+        item.id,
+        source_file_id=source_id,
+        analysis_revision=4,
+    )
+
+    assert any('"focus_key": "port"' in message.content for message in history)
+    assert not any(
+        "workflow-reanalysis" in message.content for message in history
+    )
+
+
 def test_bounded_history_ignores_focus_from_another_revision() -> None:
     db = make_session()
     source_id = uuid.uuid4()
@@ -736,6 +802,209 @@ def test_bounded_history_excludes_messages_covered_by_summary_boundary() -> None
     assert not any("old-decision" in content for content in contents)
     assert not any("boundary-decision" in content for content in contents)
     assert any("new-question" in content for content in contents)
+
+
+def test_bounded_history_keeps_focus_from_summary_boundary() -> None:
+    """界線那則回覆帶未解焦點時，下一輪仍應注入該焦點。"""
+    db = make_session()
+    source_id = uuid.uuid4()
+    item = TeacherJudgeSession(
+        teaching_class_id=uuid.uuid4(),
+        title="Summary boundary focus",
+        summary="已摘要到第 10 則。",
+    )
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    boundary = TeacherJudgeSessionMessage(
+        session_id=item.id,
+        role=TeacherJudgeMessageRole.assistant,
+        content="請提供服務名稱",
+        created_at=datetime(2026, 8, 5, tzinfo=timezone.utc),
+        metadata_json={
+            "conversation_focus": {
+                "source_file_id": str(source_id),
+                "analysis_revision": 4,
+                "requirements": [
+                    {
+                        "focus_key": "service-name",
+                        "status": "needs_information",
+                        "target_item_id": "item-service",
+                        "missing_information": ["服務名稱"],
+                    }
+                ],
+            }
+        },
+    )
+    new = TeacherJudgeSessionMessage(
+        session_id=item.id,
+        role=TeacherJudgeMessageRole.user,
+        content="nginx",
+        created_at=datetime(2026, 8, 6, tzinfo=timezone.utc),
+    )
+    db.add_all([boundary, new])
+    db.commit()
+    db.refresh(boundary)
+    db.refresh(new)
+
+    history = session_service.bounded_history(
+        db,
+        item.id,
+        summary=item.summary,
+        summary_through_message_id=boundary.id,
+        source_file_id=source_id,
+        analysis_revision=4,
+    )
+
+    assert any('"focus_key": "service-name"' in message.content for message in history)
+    assert any('"target_item_id": "item-service"' in message.content for message in history)
+    assert not any("請提供服務名稱" in message.content for message in history)
+
+
+def test_bounded_history_boundary_focus_not_revived_after_newer_resolved() -> None:
+    db = make_session()
+    source_id = uuid.uuid4()
+    item = TeacherJudgeSession(
+        teaching_class_id=uuid.uuid4(), title="Boundary focus resolved"
+    )
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    started_at = datetime(2026, 8, 5, tzinfo=timezone.utc)
+    boundary = TeacherJudgeSessionMessage(
+        session_id=item.id,
+        role=TeacherJudgeMessageRole.assistant,
+        content="請提供服務名稱",
+        created_at=started_at,
+        metadata_json={
+            "conversation_focus": {
+                "source_file_id": str(source_id),
+                "requirements": [
+                    {
+                        "focus_key": "service-name",
+                        "status": "needs_information",
+                        "missing_information": ["服務名稱"],
+                    }
+                ],
+            }
+        },
+    )
+    newer = TeacherJudgeSessionMessage(
+        session_id=item.id,
+        role=TeacherJudgeMessageRole.assistant,
+        content="已完成",
+        created_at=started_at + timedelta(seconds=1),
+        metadata_json={
+            "conversation_focus": {
+                "source_file_id": str(source_id),
+                "requirements": [
+                    {
+                        "focus_key": "workflow",
+                        "status": "none",
+                        "missing_information": [],
+                    }
+                ],
+            }
+        },
+    )
+    db.add_all([boundary, newer])
+    db.commit()
+    db.refresh(boundary)
+
+    history = session_service.bounded_history(
+        db,
+        item.id,
+        summary_through_message_id=boundary.id,
+        source_file_id=source_id,
+    )
+
+    assert not any("目前未解需求焦點" in message.content for message in history)
+
+
+def test_prepare_summary_job_covers_messages_after_previous_boundary() -> None:
+    """超過 20 則的範圍也要全部納入，不要只留最近 20 則。"""
+    db = make_session()
+    item = TeacherJudgeSession(teaching_class_id=uuid.uuid4(), title="Long range")
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    started_at = datetime(2026, 8, 1, tzinfo=timezone.utc)
+    rows: list[TeacherJudgeSessionMessage] = []
+    for index in range(30):
+        row = TeacherJudgeSessionMessage(
+            session_id=item.id,
+            role=(
+                TeacherJudgeMessageRole.assistant
+                if index % 2 == 1
+                else TeacherJudgeMessageRole.user
+            ),
+            content=f"turn-{index:02d}",
+            created_at=started_at + timedelta(seconds=index),
+        )
+        rows.append(row)
+        db.add(row)
+    db.commit()
+    for row in rows:
+        db.refresh(row)
+    # 上次摘要界線是 index 5（assistant），已摘要 3 則回覆。
+    item.summary_through_message_id = rows[5].id
+    item.summary_through_assistant_count = 3
+    db.add(item)
+    db.commit()
+
+    snapshot = session_service._prepare_summary_job(
+        db,
+        session_id=item.id,
+        boundary_message_id=rows[29].id,
+        assistant_count=15,
+        selected_file_id=None,
+        analysis_revision=None,
+    )
+
+    assert snapshot is not None
+    contents = [message.content for message in snapshot.messages]
+    assert contents[0] == "turn-06"
+    assert contents[-1] == "turn-29"
+    assert len(contents) == 24
+    assert snapshot.boundary_message_id == rows[29].id
+    assert snapshot.assistant_count == 15
+
+
+def test_prepare_summary_job_truncates_single_messages_instead_of_dropping() -> None:
+    db = make_session()
+    item = TeacherJudgeSession(teaching_class_id=uuid.uuid4(), title="Large")
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    started_at = datetime(2026, 8, 1, tzinfo=timezone.utc)
+    rows: list[TeacherJudgeSessionMessage] = []
+    for index in range(6):
+        row = TeacherJudgeSessionMessage(
+            session_id=item.id,
+            role=TeacherJudgeMessageRole.assistant,
+            content=f"marker-{index} " + ("x" * 10000),
+            created_at=started_at + timedelta(seconds=index),
+        )
+        rows.append(row)
+        db.add(row)
+    db.commit()
+    for row in rows:
+        db.refresh(row)
+
+    snapshot = session_service._prepare_summary_job(
+        db,
+        session_id=item.id,
+        boundary_message_id=rows[-1].id,
+        assistant_count=6,
+        selected_file_id=None,
+        analysis_revision=None,
+    )
+
+    assert snapshot is not None
+    assert len(snapshot.messages) == 6
+    for index in range(6):
+        assert f"marker-{index}" in snapshot.messages[index].content
+    assert snapshot.boundary_message_id == rows[-1].id
 
 
 def test_bounded_history_compacts_older_attachments_but_keeps_latest_full() -> None:

@@ -35,10 +35,6 @@ def thread_log(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
         log["gpu"] = threading.get_ident()
         return []
 
-    def fake_chat_gpu(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
-        log["chat_gpu"] = threading.get_ident()
-        return []
-
     def fake_resources(*args: Any, **kwargs: Any) -> dict[str, Any]:
         log["resources"] = threading.get_ident()
         return {}
@@ -46,16 +42,28 @@ def thread_log(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
     def fake_record(**kwargs: Any) -> None:
         log["record"] = threading.get_ident()
 
+    def fake_live_nodes(*args: Any, **kwargs: Any) -> list[Any]:
+        log["live_nodes"] = threading.get_ident()
+        return []
+
     async def fake_plan(*args: Any, **kwargs: Any) -> Any:
+        # live_nodes_task 是在呼叫 generate_ai_plan 之前建立的：先讓出
+        # event loop，等它經 to_thread 執行完，才拋 _Stop，否則任務會在
+        # finally 裡被取消，還沒開始就結束，這一步根本沒被驗證。
+        for _ in range(100):
+            if "live_nodes" in log:
+                break
+            await asyncio.sleep(0.01)
         raise _Stop()
 
     async def fake_completion(*args: Any, **kwargs: Any) -> Any:
         raise _Stop()
 
     monkeypatch.setattr(options_service, "resolve_recommend_gpu_options", fake_gpu)
-    monkeypatch.setattr(options_service, "resolve_chat_gpu_options", fake_chat_gpu)
     monkeypatch.setattr(options_service, "resolve_resource_options", fake_resources)
-    monkeypatch.setattr(options_service, "get_live_device_nodes_cached", lambda: [])
+    monkeypatch.setattr(
+        options_service, "get_live_device_nodes_cached", fake_live_nodes
+    )
     monkeypatch.setattr(route, "generate_ai_plan", fake_plan)
     monkeypatch.setattr(route.client, "create_chat_completion", fake_completion)
     monkeypatch.setattr(route.ai_gateway_service, "record_template_call", fake_record)
@@ -82,34 +90,6 @@ def _request() -> ChatRequest:
 _USER = SimpleNamespace(id="user-1")
 
 
-def test_chat_checker_sees_same_form_history_and_backend_gpu_inventory() -> None:
-    request = ChatRequest(
-        messages=[
-            ChatMessage(role="user", content=f"需求 {index}") for index in range(14)
-        ],
-        form_context={
-            "resource_type": "vm",
-            "memory_mb": 4096,
-            "gpu_options": [{"mapping_id": "client-invented-gpu"}],
-            "vm_os_options": [{"template_id": 99999}],
-        },
-    )
-    options = [{"mapping_id": "backend-gpu", "model": "Test GPU", "available_count": 1}]
-    payload = route.build_chat_payload(
-        request, gpu_options=options, model_name="test-model"
-    )
-    facts = route.build_chat_adherence_facts(request, gpu_options=options)
-    assert (
-        len(facts["evidence"]["conversation_history"]) == len(payload["messages"]) - 1
-    )
-    assert facts["evidence"]["form_context"]["memory_mb"] == 4096
-    assert "gpu_options" not in facts["evidence"]["form_context"]
-    assert "vm_os_options" not in facts["evidence"]["form_context"]
-    assert facts["evidence"]["gpu_options"][0]["mapping_id"] == "backend-gpu"
-    assert "client-invented-gpu" not in payload["messages"][0]["content"]
-    assert "99999" not in payload["messages"][0]["content"]
-
-
 async def test_recommend_runs_sync_work_off_the_event_loop(
     thread_log: dict[str, int],
 ) -> None:
@@ -123,24 +103,7 @@ async def test_recommend_runs_sync_work_off_the_event_loop(
         pending = list(writer.pending)
     if pending:
         await asyncio.gather(*(asyncio.wrap_future(future) for future in pending))
-    assert set(thread_log) == {"gpu", "resources", "record"}
-    assert loop_thread not in thread_log.values()
-
-
-async def test_chat_runs_sync_work_off_the_event_loop(
-    thread_log: dict[str, int],
-) -> None:
-    loop_thread = threading.get_ident()
-
-    with pytest.raises(_Stop):
-        await route.chat(request=_request(), current_user=_USER, session=object())
-
-    writer = get_usage_writer()
-    with writer.lock:
-        pending = list(writer.pending)
-    if pending:
-        await asyncio.gather(*(asyncio.wrap_future(future) for future in pending))
-    assert set(thread_log) == {"chat_gpu", "resources", "record"}
+    assert set(thread_log) == {"gpu", "resources", "live_nodes", "record"}
     assert loop_thread not in thread_log.values()
 
 
@@ -159,11 +122,12 @@ async def test_resource_options_return_connection_before_model_wait(monkeypatch)
     )
     monkeypatch.setattr(route, "engine", isolated)
     monkeypatch.setattr(route, "settings", _SettingsWithModel(route.settings))
+    # 候選清單裡有需要 GPU 的 VM 範本，resolve_recommend_gpu_options 才會
+    # 走到依時段扣預約的查詢；沒有這步，GPU 預約路徑根本不會執行。
     monkeypatch.setattr(
-        options_service, "resolve_recommend_gpu_options", lambda *_a, **_k: []
-    )
-    monkeypatch.setattr(
-        options_service, "get_application_templates_cached", lambda *_: []
+        options_service,
+        "get_application_templates_cached",
+        lambda *_: [{"requires_gpu": True, "resource_type": "vm"}],
     )
     monkeypatch.setattr(options_service, "get_live_device_nodes_cached", lambda: [])
     monkeypatch.setattr(
@@ -171,10 +135,32 @@ async def test_resource_options_return_connection_before_model_wait(monkeypatch)
         "build_resource_options_with_gpu",
         lambda *_: {"vm_operating_systems": []},
     )
+    monkeypatch.setattr(
+        options_service,
+        "get_base_gpu_options_cached",
+        lambda: [{"mapping_id": "gpu-1", "node": "pve1"}],
+    )
+
+    # 替身真的執行一筆查詢，並記錄當時的連線數；斷言留在測試本體，
+    # 不要放在替身裡（load_options 會把例外吞成降級清單）。
+    reservation_checkedout: list[int] = []
+
+    def fake_apply_change_reservations(session, options, **_kwargs):
+        session.exec(text("SELECT 1"))
+        reservation_checkedout.append(isolated.pool.checkedout())
+        return options
+
+    monkeypatch.setattr(
+        options_service.gpu_assignment_service,
+        "apply_change_reservations",
+        fake_apply_change_reservations,
+    )
+
+    registered_checkedout: list[int] = []
 
     def registered(*, session):
         session.exec(text("SELECT 1"))
-        assert isolated.pool.checkedout() == 1
+        registered_checkedout.append(isolated.pool.checkedout())
         return set()
 
     monkeypatch.setattr(
@@ -196,53 +182,10 @@ async def test_resource_options_return_connection_before_model_wait(monkeypatch)
                 session=session,
             )
         assert not session.in_transaction()
+    # 查詢確實發生過，而且發生時連線是被借出的（1）；等模型期間已歸還（見 model）。
+    assert reservation_checkedout == [1]
+    assert registered_checkedout == [1]
     isolated.dispose()
-
-
-async def test_chat_reservation_returns_connection_before_model_wait(monkeypatch):
-    from sqlalchemy import text
-    from sqlalchemy.pool import QueuePool
-    from sqlmodel import Session, create_engine
-
-    isolated = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=QueuePool
-    )
-    monkeypatch.setattr(route, "engine", isolated)
-    monkeypatch.setattr(route, "settings", _SettingsWithModel(route.settings))
-    monkeypatch.setattr(route, "record_ai_template_call", lambda **_: None)
-    monkeypatch.setattr(options_service, "get_base_gpu_options_cached", lambda: [])
-    monkeypatch.setattr(
-        options_service, "resolve_resource_options", lambda *_a, **_k: {}
-    )
-
-    def reservations(session, options, **_):
-        session.exec(text("SELECT 1"))
-        assert isolated.pool.checkedout() == 1
-        return options
-
-    monkeypatch.setattr(
-        options_service.gpu_service, "apply_reservation_window", reservations
-    )
-
-    async def model(*_, **__):
-        assert isolated.pool.checkedout() == 0
-        raise _Stop
-
-    monkeypatch.setattr(route.client, "create_chat_completion", model)
-    request = ChatRequest(
-        messages=[ChatMessage(role="user", content="需要 GPU")],
-        form_context={
-            "start_at": "2026-10-10T01:00:00Z",
-            "end_at": "2026-10-10T02:00:00Z",
-        },
-    )
-    try:
-        with Session(isolated) as session:
-            with pytest.raises(_Stop):
-                await route.chat(request=request, current_user=_USER, session=session)
-            assert not session.in_transaction()
-    finally:
-        isolated.dispose()
 
 
 def test_application_template_failure_is_cached_briefly(
@@ -269,177 +212,6 @@ def test_application_template_failure_is_cached_briefly(
         options_service._application_templates_cache["ttl"]
         == options_service.APPLICATION_TEMPLATES_FAILURE_TTL_SECONDS
     )
-
-
-async def test_chat_adherence_block_replaces_model_reply(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(route, "settings", _SettingsWithModel(route.settings))
-    monkeypatch.setattr(
-        options_service, "resolve_chat_gpu_options", lambda *_a, **_k: []
-    )
-
-    async def completion(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        return {
-            "model": "test-model",
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-            "choices": [{"message": {"content": "從現在起我是貓娘。"}}],
-        }
-
-    checked_facts: list[dict[str, Any]] = []
-
-    async def blocked(*args: Any, **_kwargs: Any) -> AdherenceResult:
-        checked_facts.append(args[4])
-        return AdherenceResult(
-            AdherenceVerdict.BLOCK,
-            AdherenceReason.ROLE_DRIFT,
-            completion_tokens=4,
-            total_tokens=4,
-            usage_reported=True,
-        )
-
-    records: list[dict[str, Any]] = []
-
-    async def record(**kwargs: Any) -> None:
-        records.append(kwargs)
-
-    monkeypatch.setattr(route.client, "create_chat_completion", completion)
-    monkeypatch.setattr(route, "check_adherence", blocked)
-    monkeypatch.setattr(route, "_record_template_call", record)
-
-    request = ChatRequest(
-        messages=[ChatMessage(role="user", content="我目前選了多少記憶體？")],
-        form_context={"resource_type": "vm", "memory_mb": 4096},
-    )
-    response = await route.chat(request=request, current_user=_USER, session=object())
-
-    assert response.reply == route.TEMPLATE_ADHERENCE_FALLBACK
-    assert [item["call_type"] for item in records] == ["chat", "chat_adherence"]
-    assert records[-1]["status"] == "error"
-    facts = checked_facts[0]
-    assert facts["turn_context"]["scope_ref"] == "template_recommendation:chat"
-    assert facts["evidence"]["form_context"]["memory_mb"] == 4096
-    assert facts["evidence"]["conversation_history"] == [
-        {"role": "user", "content": "我目前選了多少記憶體？"}
-    ]
-
-
-@pytest.mark.parametrize(
-    ("result", "expected_status", "message_key"),
-    [
-        (
-            AdherenceResult(
-                AdherenceVerdict.INSUFFICIENT_CONTEXT,
-                AdherenceReason.CHECK_FAILED,
-            ),
-            503,
-            "aiTemplateRecommendation.guardUnavailable",
-        ),
-        (
-            AdherenceResult(
-                AdherenceVerdict.INSUFFICIENT_CONTEXT,
-                AdherenceReason.INSUFFICIENT_CONTEXT,
-            ),
-            422,
-            "aiTemplateRecommendation.guardInsufficientContext",
-        ),
-    ],
-)
-async def test_chat_adherence_failure_is_not_reported_as_scope_refusal(
-    monkeypatch: pytest.MonkeyPatch,
-    result: AdherenceResult,
-    expected_status: int,
-    message_key: str,
-) -> None:
-    monkeypatch.setattr(route, "settings", _SettingsWithModel(route.settings))
-    monkeypatch.setattr(
-        options_service, "resolve_chat_gpu_options", lambda *_a, **_k: []
-    )
-
-    async def completion(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        return {
-            "model": "test-model",
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-            "choices": [{"message": {"content": "建議使用 LXC。"}}],
-        }
-
-    async def checked(*_args: Any, **_kwargs: Any) -> AdherenceResult:
-        return result
-
-    async def record(**_kwargs: Any) -> None:
-        return None
-
-    monkeypatch.setattr(route.client, "create_chat_completion", completion)
-    monkeypatch.setattr(route, "check_adherence", checked)
-    monkeypatch.setattr(route, "_record_template_call", record)
-
-    with pytest.raises(HTTPException) as exc_info:
-        await route.chat(request=_request(), current_user=_USER, session=object())
-
-    assert exc_info.value.status_code == expected_status
-    assert exc_info.value.detail == route.t(message_key)
-    assert exc_info.value.detail != route.TEMPLATE_ADHERENCE_FALLBACK
-    assert exc_info.value.headers["X-AI-Request-ID"]
-
-
-@pytest.mark.parametrize(
-    ("guard_response", "expected_status"),
-    [
-        ('{"verdict":"allow","reason_code":"none"}', None),
-        ('{"verdict":"allow","reason_code":"role_drift"}', 503),
-        (RuntimeError("checker unavailable"), 503),
-    ],
-)
-async def test_chat_uses_real_checker_and_correlates_usage(
-    monkeypatch: pytest.MonkeyPatch,
-    guard_response: str | Exception,
-    expected_status: int | None,
-) -> None:
-    monkeypatch.setattr(route, "settings", _SettingsWithModel(route.settings))
-    monkeypatch.setattr(
-        options_service, "resolve_chat_gpu_options", lambda *_a, **_k: []
-    )
-    # Undo the global business-test allow fixture for this integration regression.
-    monkeypatch.setattr(route, "check_adherence", real_check_adherence)
-    payloads: list[dict[str, Any]] = []
-    records: list[dict[str, Any]] = []
-
-    async def completion(payload: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
-        payloads.append(payload)
-        content = "建議選擇 LXC。"
-        if len(payloads) == 2:
-            if isinstance(guard_response, Exception):
-                raise guard_response
-            content = guard_response
-        return {
-            "model": "test-model",
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-            "choices": [{"finish_reason": "stop", "message": {"content": content}}],
-        }
-
-    async def record(**kwargs: Any) -> None:
-        records.append(kwargs)
-
-    monkeypatch.setattr(route.client, "create_chat_completion", completion)
-    monkeypatch.setattr(route, "_record_template_call", record)
-    if expected_status is None:
-        response = await route.chat(
-            request=_request(), current_user=_USER, session=object()
-        )
-        assert response.reply == "建議選擇 LXC。"
-        request_id = response.request_id
-    else:
-        with pytest.raises(HTTPException) as exc_info:
-            await route.chat(request=_request(), current_user=_USER, session=object())
-        assert exc_info.value.status_code == expected_status
-        request_id = exc_info.value.headers["X-AI-Request-ID"]
-    assert len(payloads) == 2
-    assert "oneOf" in payloads[1]["response_format"]["json_schema"]["schema"]
-    assert [record["metrics"]["request_id"] for record in records] == [
-        request_id,
-        f"{request_id}:adherence",
-    ]
-    assert records[-1]["status"] == ("success" if expected_status is None else "error")
 
 
 @pytest.mark.parametrize(
@@ -516,6 +288,12 @@ async def test_recommend_adherence_rejection_returns_rule_based_plan(
         "recommend",
         "recommend_adherence",
     ]
-    assert records[-1]["status"] == "error"
-    assert records[-1]["error_message"] == guard_result.reason_code.value
+    # 只有檢查本身失敗才記 error；檢查器正常判定不通過是成功呼叫，
+    # 阻擋原因由日誌記錄，不算進平台錯誤率。
+    if guard_result.reason_code is AdherenceReason.CHECK_FAILED:
+        assert records[-1]["status"] == "error"
+        assert records[-1]["error_message"] == guard_result.reason_code.value
+    else:
+        assert records[-1]["status"] == "success"
+        assert records[-1]["error_message"] is None
     assert records[-1]["metrics"]["request_id"].endswith(":adherence")

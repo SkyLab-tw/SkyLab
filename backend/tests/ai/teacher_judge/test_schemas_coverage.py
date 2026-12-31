@@ -7,10 +7,14 @@ import uuid
 import pytest
 from pydantic import ValidationError
 
+from app.ai.teacher_judge.automation_support import get_script_generation_blockers
 from app.ai.teacher_judge.schemas import (
     TeacherJudgeCommandCollector,
     TeacherJudgeFileTextCollector,
+    TeacherJudgeJsonPathEqualsAssertion,
     TeacherJudgeLocalhostHttpCollector,
+    TeacherJudgeNumberCompareAssertion,
+    TeacherJudgeRubricAnalysis,
     TeacherJudgeRubricCheckStep,
     TeacherJudgeScriptRunCreateRequest,
     TeacherJudgeScriptUpdateRequest,
@@ -18,6 +22,7 @@ from app.ai.teacher_judge.schemas import (
     TeacherJudgeSessionForkRequest,
     TeacherJudgeSessionUpdateRequest,
     TeacherJudgeTargetReviewUpdate,
+    TeacherJudgeTextContainsAssertion,
     TeacherJudgeTypedCheckStep,
     sanitize_rubric_missing_information,
 )
@@ -59,6 +64,226 @@ def test_localhost_http_collector_rejects_external_url() -> None:
             type="localhost_http", url="http://localhost:8080/x"
         ).url
         == "http://localhost:8080/x"
+    )
+
+
+def test_localhost_http_collector_rejects_unusable_ports_and_whitespace() -> None:
+    # 空白／控制字元與無效連接埠由寫入契約擋下，讀取用的 collector
+    # 只擋連 urlparse 都失敗的網址。
+    for url in (
+        "http://localhost:abc/x",
+        "http://localhost:99999/x",
+        "http://localhost/a b",
+        "http://localhost/a\tb",
+        "http://localhost/a\x01b",
+        "http://[::1/x",
+    ):
+        with pytest.raises(ValidationError):
+            TeacherJudgeTypedCheckStep(
+                id="s1",
+                title="t",
+                collector={"type": "localhost_http", "url": url},
+            )
+    with pytest.raises(ValidationError):
+        TeacherJudgeLocalhostHttpCollector(type="localhost_http", url="http://[::1/x")
+
+
+def test_localhost_http_collector_percent_encodes_non_ascii() -> None:
+    assert (
+        TeacherJudgeLocalhostHttpCollector(
+            type="localhost_http", url="http://localhost/首頁.html"
+        ).url
+        == "http://localhost/%E9%A6%96%E9%A0%81.html"
+    )
+    assert (
+        TeacherJudgeLocalhostHttpCollector(
+            type="localhost_http", url="http://127.0.0.1:8080/search?q=中文&page=1"
+        ).url
+        == "http://127.0.0.1:8080/search?q=%E4%B8%AD%E6%96%87&page=1"
+    )
+    # 已編碼的網址不重複編碼，IPv6 與一般查詢字串保持原樣。
+    assert (
+        TeacherJudgeLocalhostHttpCollector(
+            type="localhost_http", url="http://[::1]:8080/%E9%A6%96?x=1&y=2"
+        ).url
+        == "http://[::1]:8080/%E9%A6%96?x=1&y=2"
+    )
+
+
+def test_stored_localhost_http_url_with_whitespace_is_readable_but_blocks_generation() -> None:
+    analysis = TeacherJudgeRubricAnalysis.model_validate(
+        {
+            "items": [
+                {
+                    "id": "web",
+                    "title": "首頁",
+                    "detectable": "auto",
+                    "detection_method": "請求本機網頁",
+                    "check_steps": [
+                        {
+                            "id": "s1",
+                            "title": "請求首頁",
+                            "collector": {
+                                "type": "localhost_http",
+                                "url": "http://localhost/a b",
+                            },
+                            "assertion": {
+                                "type": "text_contains",
+                                "expected": "healthy",
+                            },
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    blockers = get_script_generation_blockers(
+        analysis, [], require_typed_plan=True
+    )
+    assert any(
+        blocker["item_id"] == "web"
+        and blocker["reason_code"] == "check_plan_contract_invalid"
+        for blocker in blockers
+    )
+
+
+def test_stored_localhost_http_url_with_invalid_port_is_readable_but_blocks_generation() -> None:
+    analysis = TeacherJudgeRubricAnalysis.model_validate(
+        {
+            "items": [
+                {
+                    "id": "web",
+                    "title": "首頁",
+                    "detectable": "auto",
+                    "detection_method": "請求本機網頁",
+                    "check_steps": [
+                        {
+                            "id": "s1",
+                            "title": "請求首頁",
+                            "collector": {
+                                "type": "localhost_http",
+                                "url": "http://localhost:abc/x",
+                            },
+                            "assertion": {
+                                "type": "text_contains",
+                                "expected": "healthy",
+                            },
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    blockers = get_script_generation_blockers(
+        analysis, [], require_typed_plan=True
+    )
+    assert any(
+        blocker["item_id"] == "web"
+        and blocker["reason_code"] == "check_plan_contract_invalid"
+        for blocker in blockers
+    )
+
+
+def test_text_contains_rejects_blank_expected() -> None:
+    # 空白檢查由寫入契約擋下，單獨的 assertion 仍可讀回已存資料。
+    assert (
+        TeacherJudgeTextContainsAssertion(type="text_contains", expected="").expected
+        == ""
+    )
+    for expected, normalize in (
+        ("", "none"),
+        ("   ", "strip"),
+        (" \t", "none"),
+    ):
+        with pytest.raises(ValidationError):
+            TeacherJudgeTypedCheckStep(
+                id="s1",
+                title="t",
+                collector={"type": "peer_ping"},
+                assertion={
+                    "type": "text_contains",
+                    "expected": expected,
+                    "normalize": normalize,
+                },
+            )
+    assert (
+        TeacherJudgeTextContainsAssertion(
+            type="text_contains", expected=" hello ", normalize="strip"
+        ).expected
+        == " hello "
+    )
+
+
+def test_stored_text_contains_with_blank_expected_is_readable_but_blocks_generation() -> None:
+    analysis = TeacherJudgeRubricAnalysis.model_validate(
+        {
+            "items": [
+                {
+                    "id": "whoami",
+                    "title": "使用者身份",
+                    "detectable": "auto",
+                    "detection_method": "執行 whoami",
+                    "check_steps": [
+                        {
+                            "id": "s1",
+                            "title": "取得使用者",
+                            "collector": {
+                                "type": "command",
+                                "argv": ["whoami"],
+                            },
+                            "assertion": {
+                                "type": "text_contains",
+                                "expected": "",
+                            },
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    blockers = get_script_generation_blockers(
+        analysis, [], require_typed_plan=True
+    )
+    assert any(
+        blocker["item_id"] == "whoami"
+        and blocker["reason_code"] == "check_plan_contract_invalid"
+        for blocker in blockers
+    )
+
+
+def test_number_compare_rejects_non_finite_expected() -> None:
+    for expected in (float("inf"), float("-inf"), float("nan"), "Infinity", "nan", "1e999"):
+        with pytest.raises(ValidationError):
+            TeacherJudgeNumberCompareAssertion(
+                type="number_compare", operator="lt", expected=expected
+            )
+    assert (
+        TeacherJudgeNumberCompareAssertion(
+            type="number_compare", operator="gte", expected="3.5"
+        ).expected
+        == 3.5
+    )
+
+
+def test_json_path_equals_rejects_non_finite_expected() -> None:
+    for expected in (
+        float("inf"),
+        float("nan"),
+        {"nested": [1, float("-inf")]},
+        [{"nested": float("nan")}],
+    ):
+        with pytest.raises(ValidationError):
+            TeacherJudgeJsonPathEqualsAssertion(
+                type="json_path_equals", path="$.value", expected=expected
+            )
+    assert (
+        TeacherJudgeJsonPathEqualsAssertion(
+            type="json_path_equals", path="$.value", expected={"nested": [1, 2.5]}
+        ).expected
+        == {"nested": [1, 2.5]}
     )
 
 

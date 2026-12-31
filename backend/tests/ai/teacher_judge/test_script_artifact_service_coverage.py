@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -17,11 +20,14 @@ from app.ai.teacher_judge.schemas import (
     TeacherJudgeRubricCheckStep,
     TeacherJudgeRubricItem,
 )
+from app.core.i18n import translate
+from app.core.request_context import RequestContext, set_request_context
 from app.models.teacher_judge_script_artifact import (
     TeacherJudgeScriptArtifact,
     TeacherJudgeScriptSource,
     TeacherJudgeScriptStatus,
 )
+from app.models.teacher_judge_session import TeacherJudgeSessionStatus
 from app.models.teaching_class import TeachingClassMachineNode
 from tests.ai.teacher_judge.helpers import make_script_workspace, make_session
 
@@ -235,6 +241,15 @@ def test_list_artifacts_and_get_artifact_set_filter_by_session() -> None:
         svc.get_artifact_set(
             session=session,
             teaching_class_id=class_id,
+            artifact_set_id=set_id,
+            session_id=uuid.uuid4(),
+        )
+    assert exc.value.status_code == 404
+
+    with pytest.raises(HTTPException) as exc:
+        svc.get_artifact_set(
+            session=session,
+            teaching_class_id=class_id,
             artifact_set_id=uuid.uuid4(),
         )
     assert exc.value.status_code == 404
@@ -417,3 +432,254 @@ def test_rename_artifact_blank_name() -> None:
             name="  ",
         )
     assert exc.value.status_code == 400
+
+
+# ------------------------------------------------------------- i18n / compile
+# ------------------------------------------------------------- failures
+
+
+def test_error_messages_follow_request_language() -> None:
+    session = make_session()
+    class_id = uuid.uuid4()
+    set_request_context(RequestContext(language="ja"))
+    try:
+        with pytest.raises(HTTPException) as exc:
+            svc.get_artifact(
+                session=session,
+                teaching_class_id=class_id,
+                artifact_id=uuid.uuid4(),
+            )
+        assert exc.value.detail == translate("artifact.artifact_not_found", "ja")
+        assert exc.value.detail != "Script artifact not found"
+
+        with pytest.raises(HTTPException) as exc:
+            svc.partition_analysis_by_target_node(
+                TeacherJudgeRubricAnalysis(items=[_item("x", node_key=None)])
+            )
+        assert exc.value.detail["message"] == translate(
+            "artifact.target_node_required", "ja"
+        )
+    finally:
+        set_request_context(RequestContext())
+
+
+@pytest.mark.parametrize("lang", ["zh-TW", "en", "ja"])
+def test_script_artifact_messages_exist_in_every_locale(lang: str) -> None:
+    # translate() 缺 key 時會退回 zh-TW，直接讀各語言檔案才驗得到真的有翻
+    path = (
+        Path(svc.__file__).resolve().parents[2]
+        / "locales"
+        / lang
+        / "ai_teacher_judge.json"
+    )
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    for key in (
+        "artifact.workspace_not_found",
+        "artifact.artifact_not_found",
+        "artifact.script_set_not_found",
+        "artifact.script_set_not_active_legacy",
+        "artifact.script_set_not_active_changed",
+        "artifact.target_node_required",
+        "artifact.target_node_not_in_class",
+        "artifact.machine_contract_invalid",
+        "artifact.check_plan_invalid",
+        "artifact.check_plan_invalid_node",
+        "artifact.node_compile_failed",
+        "artifact.no_creatable_items",
+        "artifact.script_set_context_mismatch",
+        "artifact.script_generation_conflict",
+        "artifact.analysis_revision_conflict",
+        "artifact.active_script_protected",
+        "artifact.script_in_use",
+    ):
+        assert catalog.get(key), f"{lang} missing {key}"
+    for key in ("artifact.check_plan_invalid_node", "artifact.node_compile_failed"):
+        assert "{node_key}" in catalog[key]
+
+
+def test_create_artifact_set_unexpected_compile_error_is_logged_and_500(
+    patched: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    def boom(partition: Any, target_node_key: str) -> Any:
+        raise TypeError("unexpected compiler shape")
+
+    patched["compile"] = boom
+    session = make_session()
+    class_id = uuid.uuid4()
+    _add_node(session, class_id)
+    with caplog.at_level(
+        logging.ERROR, logger="app.ai.teacher_judge.script_artifact_service"
+    ):
+        with pytest.raises(HTTPException) as exc:
+            _create(session, class_id)
+    assert exc.value.status_code == 500
+    assert exc.value.detail["code"] == "teacher_judge_node_compile_failed"
+    assert exc.value.detail["message"] == translate(
+        "artifact.node_compile_failed", "zh-TW", node_key="web"
+    )
+    assert any(
+        "Teacher Judge compile failed node=web" in record.getMessage()
+        and record.exc_info is not None
+        and record.exc_info[0] is TypeError
+        for record in caplog.records
+    )
+
+
+# ------------------------------------------------------------- archived sessions
+
+
+def _archived_workspace(session: Session, class_id: uuid.UUID):
+    workspace = make_script_workspace(session, class_id)
+    workspace.status = TeacherJudgeSessionStatus.archived
+    session.add(workspace)
+    session.commit()
+    session.refresh(workspace)
+    return workspace
+
+
+def test_archived_session_blocks_rename_archive_and_delete() -> None:
+    session = make_session()
+    class_id = uuid.uuid4()
+    workspace = _archived_workspace(session, class_id)
+    row = _artifact(class_id, session_id=workspace.id)
+    _persist(session, row)
+
+    with pytest.raises(HTTPException) as exc:
+        svc.rename_artifact(
+            session=session,
+            teaching_class_id=class_id,
+            artifact_id=row.id,
+            name="新名稱",
+        )
+    assert exc.value.status_code == 409
+    assert exc.value.detail == translate("session.archived_readonly", "zh-TW")
+
+    with pytest.raises(HTTPException) as exc:
+        svc.archive_artifact(
+            session=session, teaching_class_id=class_id, artifact_id=row.id
+        )
+    assert exc.value.status_code == 409
+    assert exc.value.detail == translate("session.archived_readonly", "zh-TW")
+
+    with pytest.raises(HTTPException) as exc:
+        svc.delete_artifact(
+            session=session,
+            teaching_class_id=class_id,
+            artifact_id=row.id,
+            actor_id=uuid.uuid4(),
+        )
+    assert exc.value.status_code == 409
+    session.refresh(row)
+    assert row.trashed_at is None
+    assert row.status == TeacherJudgeScriptStatus.approved
+
+
+# ------------------------------------------------------------- legacy approval
+
+
+def test_approve_legacy_reviewed_artifact_activates_its_set() -> None:
+    session = make_session()
+    class_id = uuid.uuid4()
+    workspace = make_script_workspace(session, class_id)
+    set_id = uuid.uuid4()
+    row = _artifact(
+        class_id,
+        status=TeacherJudgeScriptStatus.reviewed,
+        set_id=set_id,
+        session_id=workspace.id,
+    )
+    _persist(session, row)
+
+    approved = svc.approve_artifact(
+        session=session,
+        teaching_class_id=class_id,
+        artifact_id=row.id,
+        approved_by=None,
+    )
+    assert approved.status == "approved"
+    session.refresh(workspace)
+    assert workspace.active_artifact_set_id == set_id
+
+
+def test_approve_waits_until_every_child_of_the_set_is_approved() -> None:
+    session = make_session()
+    class_id = uuid.uuid4()
+    workspace = make_script_workspace(session, class_id)
+    set_id = uuid.uuid4()
+    first = _artifact(
+        class_id,
+        status=TeacherJudgeScriptStatus.reviewed,
+        set_id=set_id,
+        session_id=workspace.id,
+        node_key="web",
+    )
+    second = _artifact(
+        class_id,
+        status=TeacherJudgeScriptStatus.reviewed,
+        set_id=set_id,
+        session_id=workspace.id,
+        node_key="db",
+    )
+    _persist(session, first, second)
+
+    svc.approve_artifact(
+        session=session,
+        teaching_class_id=class_id,
+        artifact_id=first.id,
+        approved_by=None,
+    )
+    session.refresh(workspace)
+    assert workspace.active_artifact_set_id is None
+
+    svc.approve_artifact(
+        session=session,
+        teaching_class_id=class_id,
+        artifact_id=second.id,
+        approved_by=None,
+    )
+    session.refresh(workspace)
+    assert workspace.active_artifact_set_id == set_id
+
+
+def test_approve_old_reviewed_set_does_not_replace_newer_active_set() -> None:
+    session = make_session()
+    class_id = uuid.uuid4()
+    workspace = make_script_workspace(session, class_id)
+    old_set_id = uuid.uuid4()
+    newer_set_id = uuid.uuid4()
+    workspace.active_artifact_set_id = newer_set_id
+    session.add(workspace)
+    session.commit()
+    row = _artifact(
+        class_id,
+        status=TeacherJudgeScriptStatus.reviewed,
+        set_id=old_set_id,
+        session_id=workspace.id,
+    )
+    _persist(session, row)
+
+    approved = svc.approve_artifact(
+        session=session,
+        teaching_class_id=class_id,
+        artifact_id=row.id,
+        approved_by=None,
+    )
+    assert approved.status == "approved"
+    session.refresh(workspace)
+    assert workspace.active_artifact_set_id == newer_set_id
+
+
+def test_japanese_artifact_messages_use_rubric_term() -> None:
+    path = (
+        Path(svc.__file__).resolve().parents[2]
+        / "locales"
+        / "ja"
+        / "ai_teacher_judge.json"
+    )
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    for key in (
+        "artifact.script_set_context_mismatch",
+        "artifact.analysis_revision_conflict",
+    ):
+        assert "評価表" in catalog[key]
+        assert "チェック表" not in catalog[key]

@@ -25,7 +25,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from time import perf_counter
 from typing import Any
 
@@ -68,8 +68,13 @@ from app.ai.monitoring import (
 from app.ai.role_contracts import AdherenceReason, OutputMode, RoleContract
 from app.ai.system_config import system_ai_config, system_ai_env
 from app.ai.utils import strip_think_tags
-from app.core.db import end_read_transaction, engine
+from app.core.db import end_read_transaction, engine, run_db_in_threadpool
 from app.core.i18n import translate
+from app.domain.resource_markers import (
+    RESOURCE_CONVERTED_TO_TEMPLATE_MARKER,
+    RESOURCE_DELETED_BY_USER_MARKER,
+    RESOURCE_DELETED_ORPHAN_MARKER,
+)
 from app.infrastructure.ai import VLLMRequestProfile
 from app.infrastructure.ai.assistant import client as assistant_client
 from app.models import User
@@ -99,6 +104,16 @@ _MAX_REPLY_CHARS = 4000
 # ToolOutcome.unless_answered：這時少一顆按鈕不必把整段收回重寫。
 _STANDALONE_ANSWER_CHARS = 120
 _MY_REQUESTS_LIMIT = 5
+# 平台預設時區（與其他服務的 Asia/Taipei 預設一致）。台灣沒有夏令時，
+# 固定 +08:00 就等於 Asia/Taipei，且不依賴系統的 tzdata。
+_TAIPEI = timezone(timedelta(hours=8), "Asia/Taipei")
+# 機器已刪除或轉成範本時，mark_linked_request_consumed 寫進申請單的固定
+# 標記；給模型看的狀態比 provisioning_error／review_comment 的原文更明確。
+_CONSUMED_MACHINE_STATUS = {
+    RESOURCE_DELETED_BY_USER_MARKER: "deleted",
+    RESOURCE_DELETED_ORPHAN_MARKER: "deleted",
+    RESOURCE_CONVERTED_TO_TEMPLATE_MARKER: "converted_to_template",
+}
 
 
 class _ModelFailure(Exception):
@@ -213,30 +228,78 @@ def _history(messages: list[AssistantMessage]) -> list[dict[str, str]]:
     return merged
 
 
-def _load_my_requests(user_id: uuid.UUID) -> list[dict[str, Any]]:
-    """使用者自己最近的申請。自己開連線、查完就還，不佔著請求的連線等模型。"""
+def _submitted_at_iso(value: datetime) -> str:
+    """送出時間轉成台灣時間的完整 ISO 時間（含 +08:00）。
+
+    直接取 UTC 日期時，台灣凌晨到早上 8 點送出的申請會被說成前一天；
+    帶時區的完整時間讓模型看得到正確的當地日期與時間。
+    """
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(_TAIPEI).isoformat()
+
+
+def _consumed_machine_status(item: Any) -> str | None:
+    """機器已刪除或轉成範本時回 ``deleted``／``converted_to_template``，否則 None。"""
+    for value in (
+        getattr(item, "provisioning_error", None),
+        getattr(item, "review_comment", None),
+        getattr(item, "resource_warning", None),
+    ):
+        if isinstance(value, str) and value in _CONSUMED_MACHINE_STATUS:
+            return _CONSUMED_MACHINE_STATUS[value]
+    return None
+
+
+def _load_my_requests(user_id: uuid.UUID) -> dict[str, Any]:
+    """使用者自己最近的申請。自己開連線、查完就還，不佔著請求的連線等模型。
+
+    只取最近幾筆，但要連同未截斷的總筆數一起交給模型，否則模型會把
+    列出的幾筆當成全部。筆數超過上限時附一句說明，提醒它其餘的在
+    「我的申請」頁面。
+    """
     with Session(engine) as db:
         result = vm_request_service.list_by_user(
             session=db, user_id=user_id, limit=_MY_REQUESTS_LIMIT
         )
     requests = []
     for item in result.data:
+        provisioning_status = str(
+            getattr(item.provisioning_status, "value", item.provisioning_status)
+        )
+        consumed = _consumed_machine_status(item)
         entry: dict[str, Any] = {
             "name": item.hostname,
             "type": item.resource_type,
             "review_status": str(getattr(item.status, "value", item.status)),
-            "provisioning_status": str(
-                getattr(item.provisioning_status, "value", item.provisioning_status)
+            "provisioning_status": provisioning_status,
+            # 只看 vmid 有值不夠：機器被刪除、進回收桶或轉成範本時 vmid
+            # 會保留，但 provisioning_status 已是 failed，機器也不在了。
+            "machine_ready": (
+                provisioning_status == "completed"
+                and item.vmid is not None
+                and consumed is None
             ),
-            "machine_ready": item.vmid is not None,
-            "submitted_at": item.created_at.date().isoformat(),
+            "submitted_at": _submitted_at_iso(item.created_at),
         }
+        if consumed is not None:
+            entry["machine_status"] = consumed
         if item.review_comment:
             entry["review_comment"] = item.review_comment[:300]
         if item.provisioning_error:
             entry["provisioning_error"] = item.provisioning_error[:300]
         requests.append(entry)
-    return requests
+    payload: dict[str, Any] = {
+        "total": result.count,
+        "shown": len(requests),
+        "requests": requests,
+    }
+    if result.count > len(requests):
+        payload["note"] = (
+            f"只列最近 {_MY_REQUESTS_LIMIT} 筆；其餘申請請使用者到「我的申請」"
+            "頁面查看。"
+        )
+    return payload
 
 
 def teacher_takes_courses(session: Session | None, user: User) -> bool:
@@ -268,7 +331,7 @@ def _build_turn(
     surface = match_surface(surfaces, screen.path, screen.surface_id)
     user_id = current_user.id
 
-    async def load_requests() -> list[dict[str, Any]]:
+    async def load_requests() -> dict[str, Any]:
         return await asyncio.to_thread(_load_my_requests, user_id)
 
     catalog = catalog_surfaces(surfaces)
@@ -401,7 +464,11 @@ async def _run_model(
                     request_id=call_id,
                     thinking=config.thinking,
                 )
-        except Exception as exc:
+        except asyncio.CancelledError:
+            # 用戶端中途離開：模型已處理提示詞並可能產生部分輸出，
+            # 要照實記一筆 cancelled，不能因為 CancelledError 不是
+            # Exception 而完全沒有用量紀錄；token 未知時 usage_reported
+            # 為 False。記完原樣往上拋，讓呼叫端知道任務被取消了。
             record_ai_template_call(
                 session=session,
                 user_id=user_id,
@@ -409,13 +476,39 @@ async def _run_model(
                 model_name=model_name,
                 metrics={
                     **usage_metrics(
-                        {"usage": getattr(exc, "usage", None) or {}},
+                        {},
                         perf_counter() - started,
                         request_id=call_id,
                         started_at=started_at,
                     ),
                     "stream": True,
                 },
+                status="cancelled",
+                error_message="client_disconnected",
+            )
+            raise
+        except Exception as exc:
+            raw_usage = getattr(exc, "usage", None)
+            metrics = usage_metrics(
+                {"usage": raw_usage} if isinstance(raw_usage, dict) else {},
+                perf_counter() - started,
+                request_id=call_id,
+                started_at=started_at,
+            )
+            # 上游沒回報 completion_tokens 時不算有回報用量：逾時／連線失敗
+            # 沒有 usage 屬性，補空 dict 會讓 usage_reported 誤記成 True。
+            # 只降不升，usage_metrics 已因轉換失敗判 False 時保持 False。
+            metrics["usage_reported"] = bool(
+                metrics["usage_reported"]
+                and isinstance(raw_usage, dict)
+                and raw_usage.get("completion_tokens") is not None
+            )
+            record_ai_template_call(
+                session=session,
+                user_id=user_id,
+                call_type=CALL_AI_ASSISTANT,
+                model_name=model_name,
+                metrics={**metrics, "stream": True},
                 status="error",
                 error_message=str(exc),
             )
@@ -501,19 +594,40 @@ async def _check_reply(
 ) -> AdherenceReason | None:
     """回答可以顯示就回 None，否則回被擋下的原因。"""
     guard_request_id = f"{request_id}:adherence"
-    with observation.phase("adherence", request_id=guard_request_id):
-        result = await check_adherence(
-            assistant_client,
-            ASSISTANT_CONTRACT,
-            turn.question,
-            reply,
-            {},
-            guard_request_id,
+    started = perf_counter()
+    started_at = datetime.now(timezone.utc)
+    try:
+        with observation.phase("adherence", request_id=guard_request_id):
+            result = await check_adherence(
+                assistant_client,
+                ASSISTANT_CONTRACT,
+                turn.question,
+                reply,
+                {},
+                guard_request_id,
+                model_name=model_name,
+                phase="respond",
+                system_prompt=GUARD_PROMPT,
+                document=guard_document(turn.question, reply, turn.toolbox.called),
+            )
+    except asyncio.CancelledError:
+        # 檢查途中用戶端離開：同樣要留一筆 cancelled 的用量紀錄，
+        # 記完原樣往上拋。
+        record_ai_template_call(
+            session=session,
+            user_id=user_id,
+            call_type=CALL_AI_ASSISTANT_ADHERENCE,
             model_name=model_name,
-            phase="respond",
-            system_prompt=GUARD_PROMPT,
-            document=guard_document(turn.question, reply, turn.toolbox.called),
+            metrics=usage_metrics(
+                {},
+                perf_counter() - started,
+                request_id=guard_request_id,
+                started_at=started_at,
+            ),
+            status="cancelled",
+            error_message="client_disconnected",
         )
+        raise
     record_ai_template_call(
         session=session,
         user_id=user_id,
@@ -528,8 +642,15 @@ async def _check_reply(
             "usage_reported": result.usage_reported,
             "response_model": result.response_model,
         },
-        status="success" if result.allowed else "error",
-        error_message=None if result.allowed else result.reason_code.value,
+        # 檢查器正常判定不通過（離題等）是模型呼叫成功，不是平台錯誤；
+        # 只有檢查本身失敗（CHECK_FAILED）才記 error。阻擋原因由呼叫端的
+        # 觀測 terminal_reason 與日誌記錄。
+        status="error" if result.reason_code is AdherenceReason.CHECK_FAILED else "success",
+        error_message=(
+            result.reason_code.value
+            if result.reason_code is AdherenceReason.CHECK_FAILED
+            else None
+        ),
     )
     return None if result.allowed else result.reason_code
 
@@ -599,7 +720,9 @@ async def chat(
     model_name = system_ai_env.vllm_model_name.strip()
     with AIWorkflowObservation(route=ROUTE, model=model_name) as observation:
         request_id = new_ai_request_id()
-        enrolled = await asyncio.to_thread(teacher_takes_courses, session, current_user)
+        enrolled = await run_db_in_threadpool(
+            teacher_takes_courses, session, current_user
+        )
         turn = _build_turn(request, current_user, enrolled=enrolled)
         if not model_name:
             logger.warning(

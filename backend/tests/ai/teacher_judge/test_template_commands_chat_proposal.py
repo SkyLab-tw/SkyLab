@@ -117,6 +117,7 @@ async def test_uncatalogued_tool_with_complete_argv_still_forms_proposal(
         rubric_context=json.dumps({"items": []}),
         template_key="linux",
         template_commands=[GENERAL_COMMAND],
+        rubric_available=True,
     )
 
     assert len(calls) == 2
@@ -312,7 +313,8 @@ async def test_partial_failure_note_skips_titles_staged_after_retry(
 
     assert result.proposal is not None
     assert len(result.proposal) == 1
-    assert "另外" not in result.reply
+    # 重試後已建立的標題不再算未完成：回覆不加摘要或待補資訊說明。
+    assert result.reply == "提案已建立完成。"
 
 
 @pytest.mark.asyncio
@@ -360,12 +362,94 @@ async def test_missing_success_criteria_no_longer_rejects_auto_proposal(
     assert result.proposal is not None
     assert len(result.proposal) == 1
     assert result.proposal[0]["detectable"] == "auto"
-    assert "success_criteria" not in result.proposal[0]["check_steps"][0]["collector"]
     tool_outcomes = result.tool_calls or []
     rejected = [entry for entry in tool_outcomes if entry.get("status") == "rejected"]
     staged = [entry for entry in tool_outcomes if entry.get("status") == "staged"]
     assert len(rejected) == 0
     assert len(staged) == 1
+
+
+@pytest.mark.asyncio
+async def test_collector_with_retired_success_criteria_is_rejected_and_repaired(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # collector 帶已淘汰的 success_criteria 時，工具要回可修正的合約錯誤，
+    # 模型去掉該欄位重送後才能形成提案。
+    calls, fake_call_vllm = scripted_vllm(
+        [
+            tool_call_message(
+                "create_checklist_item",
+                {
+                    "title": "必要套件安裝檢查",
+                    "detectable": "auto",
+                    "judgement_mode": "ai",
+                    "detection_method": "查詢套件安裝狀態。",
+                    "check_steps": [
+                        {
+                            "id": "check.1",
+                            "title": "唯讀取證",
+                            "collector": {
+                                "type": "command",
+                                "argv": ["dpkg", "-l", "jq"],
+                                "timeout_seconds": 30,
+                                "success_criteria": "exit code 為 0",
+                            },
+                            "assertion": {
+                                "type": "returncode_equals",
+                                "expected": 0,
+                            },
+                        }
+                    ],
+                },
+            ),
+            tool_call_message(
+                "create_checklist_item",
+                {
+                    "title": "必要套件安裝檢查",
+                    "detectable": "auto",
+                    "judgement_mode": "ai",
+                    "detection_method": "查詢套件安裝狀態。",
+                    "check_steps": [
+                        {
+                            "id": "check.1",
+                            "title": "唯讀取證",
+                            "collector": {
+                                "type": "command",
+                                "argv": ["dpkg", "-l", "jq"],
+                                "timeout_seconds": 30,
+                            },
+                            "assertion": {
+                                "type": "returncode_equals",
+                                "expected": 0,
+                            },
+                        }
+                    ],
+                },
+            ),
+            reply_message("提案已建立完成。", "ready"),
+        ]
+    )
+    monkeypatch.setattr(chat_transport, "call_vllm_message", fake_call_vllm)
+    patch_teacher_judge_vllm_settings(monkeypatch)
+
+    result = await teacher_judge_service.chat_with_rubric(
+        messages=[SimpleNamespace(role="user", content="確認必要套件已安裝")],
+        rubric_context=json.dumps({"items": []}),
+        template_key="linux",
+        template_commands=[GENERAL_COMMAND],
+        rubric_available=True,
+    )
+
+    assert len(calls) == 3
+    rejected_result = json.loads(calls[1]["messages"][-1]["content"])
+    assert rejected_result["reason_code"] == "check_plan_contract_invalid"
+    assert any(
+        "success_criteria" in issue["field"]
+        for issue in rejected_result["issues"]
+    )
+    assert result.proposal is not None
+    assert len(result.proposal) == 1
+    assert "success_criteria" not in result.proposal[0]["check_steps"][0]["collector"]
 
 
 @pytest.mark.asyncio
@@ -416,6 +500,10 @@ async def test_explicit_env_assignment_forms_proposal_when_model_claims_missing_
 ) -> None:
     calls, fake_call_vllm = scripted_vllm(
         [
+            # The teacher already gave the absolute path and the expected
+            # line, but the model first claims the path is missing. The
+            # complete step contradicts that claim, so the tool rejects it
+            # as repairable; the model then resubmits without the claim.
             tool_call_message(
                 "create_checklist_item",
                 {
@@ -423,6 +511,32 @@ async def test_explicit_env_assignment_forms_proposal_when_model_claims_missing_
                     "detectable": "auto",
                     "judgement_mode": "ai",
                     "detection_method": "讀取指定檔案並比對設定行。",
+                    "missing_information": ["檔案的絕對路徑"],
+                    "check_steps": [
+                        {
+                            "id": "check.1",
+                            "title": "唯讀取證",
+                            "collector": {
+                                "type": "command",
+                                "argv": ["cat", "--", "/home/student/.env"],
+                                "timeout_seconds": 30,
+                            },
+                            "assertion": {
+                                "type": "text_contains",
+                                "expected": "web_url=True",
+                            },
+                        }
+                    ],
+                },
+            ),
+            tool_call_message(
+                "create_checklist_item",
+                {
+                    "title": "檢查 .env 檔案內容",
+                    "detectable": "auto",
+                    "judgement_mode": "ai",
+                    "detection_method": "讀取指定檔案並比對設定行。",
+                    "missing_information": [],
                     "check_steps": [
                         {
                             "id": "check.1",
@@ -461,14 +575,23 @@ async def test_explicit_env_assignment_forms_proposal_when_model_claims_missing_
         rubric_context=json.dumps({"items": []}),
         template_key="n8n",
         template_commands=[GENERAL_COMMAND],
+        rubric_available=True,
     )
 
-    assert len(calls) == 2
+    assert len(calls) == 3
+    rejection = json.loads(calls[1]["messages"][-1]["content"])
+    assert rejection["reason_code"] == "check_plan_contract_invalid"
+    assert rejection["teacher_input_required"] is False
+    assert rejection["retryable"] is True
+    assert "路徑缺口" in rejection["error"]
+    assert "missing_information" in rejection["repair_hint"]
     assert "整理成提案" in reply
     assert "重新產生" not in reply
     assert "管理員" not in reply
     assert proposal is not None
     assert proposal[0]["operation"] == "add"
+    assert proposal[0]["detectable"] == "auto"
+    assert proposal[0]["missing_information"] == []
     assert proposal[0]["check_steps"][0]["collector"]["argv"] == [
         "cat",
         "--",
@@ -535,9 +658,11 @@ async def test_chat_with_rubric_validates_returned_check_steps(
         is_refine=True,
         template_key="n8n",
         template_commands=[command],
+        rubric_available=True,
     )
 
     assert updated_items is not None
+    assert "tools" in calls[0]
     system_prompt = captured_payload["messages"][0]["content"]
     assert "目前主要 template：n8n" in system_prompt
     assert "n8n.http_check" in system_prompt
@@ -813,6 +938,7 @@ async def test_boolean_detectable_and_typed_command_form_proposal(
         rubric_context=json.dumps({"items": []}),
         template_key="linux",
         template_commands=[GENERAL_COMMAND],
+        rubric_available=True,
     )
 
     assert len(calls) == 2

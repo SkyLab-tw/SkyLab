@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from datetime import datetime, timezone
+from time import perf_counter
 from typing import Any, Literal
 
 import anyio
@@ -13,6 +15,7 @@ from sqlalchemy import case, exists, func
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, desc, select
 
+from app.ai.monitoring import record_ai_template_call, usage_metrics
 from app.ai.teacher_judge.attachment_itemwise import analyze_attachments_itemwise
 from app.ai.teacher_judge.attachment_service import (
     MAX_ATTACHMENT_COUNT,
@@ -40,6 +43,7 @@ from app.ai.teacher_judge.schemas import (
     TeacherJudgeScriptRunSummary,
     TeacherJudgeScriptSetPublic,
     TeacherJudgeScriptSetRunRequest,
+    TeacherJudgeSessionAttachmentPublic,
     TeacherJudgeSessionAttachmentUploadResponse,
     TeacherJudgeSessionChatResponse,
     TeacherJudgeSessionCreateRequest,
@@ -90,6 +94,8 @@ from app.ai.teacher_judge.session_chat_service import (
     save_workflow_message,
 )
 from app.ai.teacher_judge.session_service import (
+    _is_week_conflict,
+    _week_taken_conflict,
     analysis_revision_conflict,
     clear_session_messages,
     ensure_active,
@@ -113,6 +119,7 @@ from app.api.deps import InstructorUser, SessionDep
 from app.core.authorizers import require_teaching_access
 from app.core.db import run_db_in_threadpool
 from app.core.i18n import t
+from app.infrastructure.ai.vllm_client import VLLMTruncatedError
 from app.infrastructure.worker import submit
 from app.models import TeachingClass, TeachingClassWeek
 from app.models.base import get_datetime_utc
@@ -288,10 +295,13 @@ def list_sessions(
     current_user: InstructorUser,
     status: TeacherJudgeSessionStatus = TeacherJudgeSessionStatus.active,
     skip: int = Query(0, ge=0),
-    limit: int = Query(50, ge=1, le=100),
+    limit: int | None = Query(None, ge=1, le=1000),
 ) -> list[TeacherJudgeSessionPublic]:
+    # 一週一個對話，班級的對話數受課次數限制；前端不帶參數呼叫時要拿到
+    # 全部，否則最久沒動的課次會被誤顯示成「還沒有檢查」。只有明確帶
+    # limit 的呼叫者才分頁。
     _access(session, teaching_class_id, current_user)
-    rows = session.exec(
+    query = (
         select(TeacherJudgeSession)
         .where(
             TeacherJudgeSession.teaching_class_id == teaching_class_id,
@@ -304,8 +314,10 @@ def list_sessions(
             desc(TeacherJudgeSession.id),
         )
         .offset(skip)
-        .limit(limit)
-    ).all()
+    )
+    if limit is not None:
+        query = query.limit(limit)
+    rows = session.exec(query).all()
     return session_public_many(session, list(rows))
 
 
@@ -346,6 +358,8 @@ def create_session(
         return session_public(session, item)
     except IntegrityError as exc:
         session.rollback()
+        if _is_week_conflict(exc):
+            raise _week_taken_conflict() from exc
         if not _is_selected_file_conflict(exc):
             raise
         raise _selected_file_conflict() from exc
@@ -365,13 +379,21 @@ def fork_session(
     _access(session, teaching_class_id, current_user)
     source = get_session(session, teaching_class_id, session_id)
     _require_free_week(session, teaching_class_id, payload.teaching_class_week_id)
-    cloned = fork_session_data(
-        session,
-        source,
-        title=payload.title,
-        created_by=current_user.id,
-        week_id=payload.teaching_class_week_id,
-    )
+    try:
+        cloned = fork_session_data(
+            session,
+            source,
+            title=payload.title,
+            created_by=current_user.id,
+            week_id=payload.teaching_class_week_id,
+        )
+    except IntegrityError as exc:
+        # fork_session_data 本身已把週次衝突轉成 409；這裡再接住漏出來的
+        # 衝突（例如複製來源檔時先撞到索引），不要讓它變成 500。
+        session.rollback()
+        if _is_week_conflict(exc):
+            raise _week_taken_conflict() from exc
+        raise
     return session_public(session, cloned)
 
 
@@ -513,6 +535,8 @@ def update_session(
         session.commit()
     except IntegrityError as exc:
         session.rollback()
+        if _is_week_conflict(exc):
+            raise _week_taken_conflict() from exc
         if not _is_selected_file_conflict(exc):
             raise
         raise _selected_file_conflict() from exc
@@ -549,6 +573,39 @@ def delete_session(
     _access(session, teaching_class_id, current_user)
     item = get_session(session, teaching_class_id, session_id)
     trash_session(session, item, actor_id=current_user.id)
+
+
+@router.get(
+    "/{session_id}/attachments",
+    response_model=list[TeacherJudgeSessionAttachmentPublic],
+)
+def list_pending_session_attachments(
+    teaching_class_id: uuid.UUID,
+    session_id: uuid.UUID,
+    session: SessionDep,
+    current_user: InstructorUser,
+) -> list[TeacherJudgeSessionAttachmentPublic]:
+    """尚未送出的附件：重新整理或換週後，前端靠這個還原輸入框的附件列。
+
+    只回沒有綁定訊息的附件；已送出的由訊息清單帶出。
+    """
+    _access(session, teaching_class_id, current_user)
+    item = get_session(session, teaching_class_id, session_id)
+    rows = session.exec(
+        select(TeacherJudgeSessionAttachment)
+        .where(
+            TeacherJudgeSessionAttachment.session_id == item.id,
+            ~exists().where(
+                col(TeacherJudgeMessageAttachment.attachment_id)
+                == col(TeacherJudgeSessionAttachment.id)
+            ),
+        )
+        .order_by(
+            TeacherJudgeSessionAttachment.created_at,
+            TeacherJudgeSessionAttachment.id,
+        )
+    ).all()
+    return [attachment_public(row) for row in rows]
 
 
 @router.post(
@@ -704,7 +761,9 @@ def dismiss_message_proposal(
         )
     ).first()
     if message is None:
-        raise HTTPException(status_code=404, detail="Proposal message not found")
+        raise HTTPException(
+            status_code=404, detail=t("teacherJudgeSessions.proposalMessageNotFound")
+        )
     message.metadata_json = {
         **(message.metadata_json or {}),
         "proposal_dismissed": True,
@@ -762,6 +821,72 @@ async def _generate_chat_reply(
     )
 
 
+def _recover_truncated_failure(
+    session: SessionDep,
+    admission: ChatAdmission | None,
+    *,
+    user_id: uuid.UUID,
+    metrics: dict[str, Any] | None,
+) -> Any | None:
+    """截斷失敗的回收：存下要分批送出的說明，並保留截斷輪的用量。
+
+    通用的 recover_chat_failure 只依 error_message 區分逾時，無法分辨
+    截斷；這裡直接用截斷專屬的 reason_code 組失敗訊息，行為與通用
+    回收一致（先回滾、只處理仍在進行中的受理、清 processing 旗標）。
+    """
+    session.rollback()
+    if admission is None:
+        return None
+    origin = session.get(TeacherJudgeSessionMessage, admission.request_message_id)
+    if origin is None or not (origin.metadata_json or {}).get("processing"):
+        return None
+    admitted_item = session.get(TeacherJudgeSession, admission.item_id)
+    if admitted_item is None:
+        return None
+    failure = workflow_error_message(
+        stage="reanalysis",
+        status_code=502,
+        source_file_id=admission.source_file_id,
+        analysis_revision=admission.base_revision,
+        reason_code="teacher_judge_output_truncated",
+    )
+    origin.metadata_json = {**(origin.metadata_json or {}), "processing": False}
+    session.add(origin)
+    save_workflow_message(
+        session,
+        admitted_item,
+        content=failure["content"],
+        metadata=failure["metadata"],
+        created_by=user_id,
+    )
+    if metrics:
+        call_metrics: dict[str, Any] = {
+            **metrics,
+            "request_id": admission.ai_request_id,
+            "usage_reported": bool(metrics.get("usage_reported", False)),
+            "response_model": metrics.get("response_model"),
+            "started_at": admission.ai_started_at,
+            "completed_at": datetime.now(timezone.utc),
+        }
+    else:
+        call_metrics = usage_metrics(
+            {},
+            perf_counter() - admission.ai_started,
+            request_id=admission.ai_request_id,
+            started_at=admission.ai_started_at,
+        )
+    record_ai_template_call(
+        session=session,
+        user_id=user_id,
+        call_type="teacher_judge_chat",
+        model_name=teacher_judge_settings.VLLM_MODEL_NAME,
+        metrics=call_metrics,
+        status="error",
+        error_message="model_output_truncated",
+    )
+    return failure
+
+
 @router.post("/{session_id}/messages", response_model=TeacherJudgeSessionChatResponse)
 async def create_message(
     teaching_class_id: uuid.UUID,
@@ -772,14 +897,18 @@ async def create_message(
 ) -> TeacherJudgeSessionChatResponse:
     user_id = current_user.id
     staged: list[ChatAdmission] = []
+    generation: ChatGeneration | None = None
 
     def recover_failure(status_code: int | None, error_message: str):
+        # 模型已經跑完時（組裝回覆或保存被拒），把用量交給回收路徑，
+        # 否則 record_chat_failure 會把這次呼叫記成 0。
         return recover_chat_failure(
             session,
             staged[0] if staged else None,
             user_id=user_id,
             status_code=status_code,
             error_message=error_message,
+            metrics=generation.metrics if generation is not None else None,
         )
 
     def admit() -> ChatAdmission:
@@ -844,10 +973,41 @@ async def create_message(
         )
         if failure is None:
             raise
+        if isinstance(exc.detail, dict) and exc.detail.get("code"):
+            # 結構化驗證失敗（例如缺 target_node_key）帶有 code 與
+            # item_ids，保留原 detail，不要用通用失敗文字蓋掉原因。
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=exc.detail,
+                headers=exc.headers,
+            ) from exc
         raise HTTPException(
             status_code=exc.status_code,
             detail=failure["content"],
             headers=exc.headers,
+        ) from exc
+    except VLLMTruncatedError as exc:
+        # 輸出截斷不是一般上游失敗：要回 502 並告訴老師分批送出，
+        # 不可落到下面的 except Exception 變成 500。截斷輪的用量
+        # 帶在例外上，回收時保留，不要記成零。
+        logger.exception(
+            "Teacher Judge message processing truncated for session %s", session_id
+        )
+        truncated_metrics = getattr(exc, "metrics", None)
+        await run_db_in_threadpool(
+            _recover_truncated_failure,
+            session,
+            staged[0] if staged else None,
+            user_id=user_id,
+            metrics=(
+                truncated_metrics
+                if isinstance(truncated_metrics, dict) and truncated_metrics
+                else None
+            ),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=t("teacherJudgeSessions.modelOutputTruncated"),
         ) from exc
     except Exception as exc:
         logger.exception(
@@ -1311,7 +1471,8 @@ def _update_target_review(
     student_id: str | None = None,
 ) -> TeacherJudgeScriptRunPublic:
     _access(session, teaching_class_id, current_user)
-    get_session(session, teaching_class_id, session_id)
+    item = get_session(session, teaching_class_id, session_id)
+    ensure_active(item)
     run = get_session_run_record(session, teaching_class_id, session_id, run_id)
     return save_target_review(
         session,

@@ -15,6 +15,7 @@ from sqlmodel import Session, SQLModel, create_engine
 
 from app.domain.placement.models import PlacementTuning, WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity, PlacementRequest
+from app.exceptions import ProxmoxError
 from app.models import TeachingClassMachineNode, VMTemplate, VMTemplateStatus
 from app.services.proxmox import provisioning_service
 from app.services.teaching import class_capacity_service
@@ -175,6 +176,50 @@ def test_without_shared_storage_clone_stays_on_template_node(pve):
 def test_same_node_without_fallback_storage_keeps_template_storage(pve):
     _clone_to(target_node="pve1", fallback_storage=None)
     assert pve["fallback"][0]["full_kwargs"] is None
+
+
+def test_failed_cross_node_clone_rejects_disabled_template_node(pve, monkeypatch):
+    # 跨節點 clone 失敗要退回範本節點，範本節點被停用就不能退回（VM 與 LXC 都是）
+    monkeypatch.setattr(
+        provisioning_service.proxmox_service,
+        "admin_disabled_node_names",
+        lambda: {"pve1"},
+    )
+    pve["fail"] = "storage 'ceph' is not available on node 'pve2'"
+    for resource_type in ("qemu", "lxc"):
+        with pytest.raises(ProxmoxError, match="pve1"):
+            _clone_to(resource_type=resource_type)
+    assert pve["fallback"] == []
+    assert pve["cleanup"] == []
+
+
+def test_without_shared_storage_rejects_disabled_template_node(pve, monkeypatch):
+    # 指定了別台節點卻沒有共享儲存，沒嘗試跨節點 clone 也會退回範本節點
+    monkeypatch.setattr(
+        provisioning_service.proxmox_service,
+        "admin_disabled_node_names",
+        lambda: {"pve1"},
+    )
+    for resource_type in ("qemu", "lxc"):
+        with pytest.raises(ProxmoxError, match="pve1"):
+            _clone_to(resource_type=resource_type, target_storage=None)
+    assert pve["fallback"] == []
+    assert pve["clone_vm"] == [] and pve["clone_lxc"] == []
+
+
+def test_fallback_to_template_node_when_it_is_not_disabled(pve, monkeypatch):
+    # 範本節點沒被停用時，跨節點失敗與沒有共享儲存都照舊退回範本節點
+    monkeypatch.setattr(
+        provisioning_service.proxmox_service,
+        "admin_disabled_node_names",
+        lambda: set(),
+    )
+    pve["fail"] = "storage 'ceph' is not available on node 'pve2'"
+    assert _clone_to() == ("full", "pve1")
+    assert pve["cleanup"] == [501]
+    assert pve["fallback"][0]["node"] == "pve1"
+    assert _clone_to(target_storage=None) == ("full", "pve1")
+    assert pve["fallback"][1]["node"] == "pve1"
 
 
 # ------------------------------------------------ select_best_storage_name

@@ -21,7 +21,13 @@ from app.schemas.course import CourseReminderStudent
 from app.schemas.jobs import JobItem, JobStatus
 
 TERMINAL_STATUSES: frozenset[JobStatus] = frozenset(
-    {JobStatus.completed, JobStatus.failed, JobStatus.blocked, JobStatus.cancelled}
+    {
+        JobStatus.completed,
+        JobStatus.failed,
+        JobStatus.rejected,
+        JobStatus.blocked,
+        JobStatus.cancelled,
+    }
 )
 
 
@@ -129,6 +135,7 @@ _KIND_KEYS = {
 _STATUS_KEYS = {
     JobStatus.completed: "push.job_completed",
     JobStatus.failed: "push.job_failed",
+    JobStatus.rejected: "push.job_rejected",
     JobStatus.blocked: "push.job_blocked",
     JobStatus.cancelled: "push.job_cancelled",
 }
@@ -145,10 +152,11 @@ def job_message(job: JobItem, lang: str) -> PushMessage | None:
         return None
     kind_label = translate(_KIND_KEYS.get(job.kind.value, "push.kind_generic"), lang)
     title = translate(status_key, lang, kind=kind_label)
-    # 內文與前端 JobsProvider 的通知一致：失敗／受阻用錯誤訊息；完成但有要注意的事
-    # （job.warning，例如重置後顯卡沒恢復）用那句提醒；其餘用任務名稱。
+    # 內文與前端 JobsProvider 的通知一致：失敗／受阻用錯誤訊息；駁回用審核
+    # 意見（message 已是審核意見或駁回說明，不是申請理由）；完成但有要注意
+    # 的事（job.warning，例如重置後顯卡沒恢復）用那句提醒；其餘用任務名稱。
     # 完成時的 message 可能只是審核意見或申請原因，不拿來當內文
-    if job.status in (JobStatus.failed, JobStatus.blocked):
+    if job.status in (JobStatus.failed, JobStatus.rejected, JobStatus.blocked):
         body = job.message or job.title
     elif job.status == JobStatus.completed:
         body = job.warning or job.title

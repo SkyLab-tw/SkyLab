@@ -32,16 +32,63 @@ def _db_down(*_: Any, **__: Any) -> None:
 # ─── sync_ip_cache ───────────────────────────────────────────────────────────
 
 
-def test_sync_ip_cache_rolls_back_when_write_fails(
+def test_sync_ip_cache_uses_independent_transaction_not_caller_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """單筆版寫回走獨立短交易：不碰呼叫端 session，也不呼叫只 flush 的
+    update_ip_address。呼叫端 session 不 commit，寫在裡面會被丟掉且列鎖
+    持有到請求結束（見 sync_ip_cache_many 的說明）。
+    """
+    persisted: list[dict[int, str]] = []
+    monkeypatch.setattr(
+        resource_repo, "get_cached_ip_address", lambda *, session, vmid: "10.0.0.9"
+    )
+    monkeypatch.setattr(
+        resource_repo, "_persist_ip_cache", lambda session, changes: persisted.append(changes)
+    )
     monkeypatch.setattr(resource_repo, "update_ip_address", _db_down)
     session = _Session()
 
     ip = resource_repo.sync_ip_cache(session=session, vmid=150, live_ip="10.0.0.5")  # type: ignore[arg-type]
 
-    assert ip == "10.0.0.5"  # 即時 IP 照樣回傳，快取寫不進去不影響結果
-    assert session.rollbacks == 1
+    assert ip == "10.0.0.5"  # 即時 IP 照樣回傳
+    assert persisted == [{150: "10.0.0.5"}]
+    assert session.rollbacks == 0
+
+
+def test_sync_ip_cache_skips_write_when_cache_already_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    persisted: list[dict[int, str]] = []
+    monkeypatch.setattr(
+        resource_repo, "get_cached_ip_address", lambda *, session, vmid: "10.0.0.5"
+    )
+    monkeypatch.setattr(
+        resource_repo, "_persist_ip_cache", lambda session, changes: persisted.append(changes)
+    )
+    session = _Session()
+
+    assert (
+        resource_repo.sync_ip_cache(session=session, vmid=150, live_ip="10.0.0.5")  # type: ignore[arg-type]
+        == "10.0.0.5"
+    )
+    assert persisted == []
+    assert session.rollbacks == 0
+
+
+def test_sync_ip_cache_write_failure_does_not_touch_caller_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        resource_repo, "get_cached_ip_address", lambda *, session, vmid: None
+    )
+    monkeypatch.setattr(resource_repo, "_persist_ip_cache", _db_down)
+    session = _Session()
+
+    ip = resource_repo.sync_ip_cache(session=session, vmid=150, live_ip="10.0.0.5")  # type: ignore[arg-type]
+
+    assert ip == "10.0.0.5"
+    assert session.rollbacks == 0
 
 
 def test_sync_ip_cache_rolls_back_when_cache_read_fails(

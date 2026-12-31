@@ -27,7 +27,12 @@ from tests.utils.class_machines import add_student_machine
 
 @pytest.fixture
 def db():
-    engine = create_engine("sqlite://")
+    # 服務的 DB 檢查會經 threadpool 執行：in-memory SQLite 要共用同一條連線
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
     SQLModel.metadata.create_all(
         engine,
         tables=[
@@ -200,6 +205,21 @@ class TestTeachingClassClassroom:
         )
         # 學生還在名單上，只是那台機器不再出現在監看牆
         assert [(row.email, row.vms) for row in rows] == [(student.email, [])]
+
+    def test_student_vm_status_is_none_when_cluster_listing_is_unknown(
+        self, db: Session
+    ) -> None:
+        """叢集清單讀不到時，電源狀態留 None，不能退回建機紀錄的狀態。"""
+        teacher = _user(db, UserRole.teacher)
+        student = _user(db, UserRole.student)
+        teaching_class = _class(db, teacher, student)
+        _student_machine(db, teaching_class, student, 505)
+
+        rows = classroom_service.list_class_students(
+            db, teaching_class.id, teacher, cluster_resources=[]
+        )
+
+        assert [(vm.vmid, vm.status) for vm in rows[0].vms] == [(505, None)]
 
     def test_instructor_machine_is_not_listed_as_a_student(self, db: Session) -> None:
         teacher = _user(db, UserRole.teacher)

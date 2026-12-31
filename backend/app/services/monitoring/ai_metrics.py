@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from collections.abc import Iterable
 
@@ -128,8 +129,59 @@ def record_proxy_final_status(model: str, status: int) -> None:
         logger.debug("Updating AI proxy terminal status failed", exc_info=True)
 
 
+# httpx ``raise_for_status()`` 的字串形狀，例如
+# ``Client error '429 Too Many Requests' for url '...'``。
+_HTTP_STATUS_TEXT_RE = re.compile(
+    r"^(?:Client error|Server error|Redirect response|"
+    r"Informational response|Invalid status code) '(\d{3})\b"
+)
+
+# 內建功能多半以 ``str(exc)`` 記錯誤，連線類例外沒有固定代碼；
+# 只認得底層傳輸層實際會產生的字串，避免把其他失敗誤算成連不到上游。
+_UNAVAILABLE_MARKERS = (
+    "all connection attempts failed",
+    "connection refused",
+    "connection reset",
+    "connection aborted",
+    "connection error",
+    "connection failed",
+    "failed to establish a connection",
+    "failed to connect",
+    "could not connect",
+    "cannot connect",
+    "unable to connect",
+    "connect failed",
+    "network is unreachable",
+    "no route to host",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "nodename nor servname provided",
+    "getaddrinfo failed",
+    "server disconnected",
+    "unreachable",
+)
+
+
+def _outcome_for_http_status(code: str) -> str | None:
+    if code == "429":
+        return "rate_limited"
+    if code.startswith("4"):
+        return "client_error"
+    if code.startswith("5"):
+        return "upstream_error"
+    return None
+
+
 def outcome(record_status: str | None, error_message: str | None) -> str:
-    """用量紀錄的 status／error_message → 少數幾種結果類別。"""
+    """用量紀錄的 status／error_message → 少數幾種結果類別。
+
+    除 relay 與少數呼叫端組的固定代碼（``upstream_http_*`` 等）外，
+    內建功能多半把例外原樣以 ``str(exc)`` 記下來：``httpx`` 的
+    ``HTTPStatusError``、連線失敗與串流中斷也要從字串辨認，
+    否則 429／4xx 會被算進平台錯誤率、連不到上游也不會出現在
+    ``unavailable``。辨認不到的失敗仍歸 ``error``（例如
+    ``invalid_response``、``model_timeout``），這是刻意的兜底類別。
+    """
     if record_status == "success":
         return "success"
     if record_status == "cancelled":
@@ -140,13 +192,22 @@ def outcome(record_status: str | None, error_message: str | None) -> str:
     if message == "upstream_stream_error":
         return "stream_error"
     if message.startswith("upstream_http_"):
-        code = message.removeprefix("upstream_http_")
-        if code == "429":
-            return "rate_limited"
-        if code.startswith("4"):
-            return "client_error"
-        if code.startswith("5"):
-            return "upstream_error"
+        result = _outcome_for_http_status(message.removeprefix("upstream_http_"))
+        if result is not None:
+            return result
+    status_match = _HTTP_STATUS_TEXT_RE.match(message)
+    if status_match is not None:
+        result = _outcome_for_http_status(status_match.group(1))
+        if result is not None:
+            return result
+    lowered = message.lower()
+    if lowered.startswith("vllm stream"):
+        # ``VLLMClient`` 串流組裝失敗的訊息一律以 ``vLLM stream`` 開頭。
+        return "stream_error"
+    if lowered.startswith("[errno") or any(
+        marker in lowered for marker in _UNAVAILABLE_MARKERS
+    ):
+        return "unavailable"
     return "error"
 
 

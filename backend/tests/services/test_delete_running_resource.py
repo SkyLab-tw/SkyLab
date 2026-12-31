@@ -266,14 +266,30 @@ def test_backups_are_purged_after_the_machine_is_deleted(
     purged: list[dict[str, Any]] = []
 
     def _purge(**kwargs: Any) -> None:
-        # 清備份時機器必須已經從 PVE 刪掉
-        purged.append({**kwargs, "deleted_before": list(pve.deleted)})
+        # 刪除 PVE 機器之後才清備份，且要帶 session 與 user_id 以便留待重試紀錄
+        purged.append(
+            {
+                "node": kwargs["node"],
+                "vmid": kwargs["vmid"],
+                "has_session": kwargs.get("session") is not None,
+                "has_user_id": kwargs.get("user_id") is not None,
+                "deleted_before": list(pve.deleted),
+            }
+        )
 
     monkeypatch.setattr(resource_service, "_purge_backups_best_effort", _purge)
 
     _delete(fake_env, pve)
 
-    assert purged == [{"node": "pve1", "vmid": 150, "deleted_before": [150]}]
+    assert purged == [
+        {
+            "node": "pve1",
+            "vmid": 150,
+            "has_session": True,
+            "has_user_id": True,
+            "deleted_before": [150],
+        }
+    ]
 
 
 def test_backups_are_kept_when_deletion_is_aborted(
@@ -297,9 +313,11 @@ def test_backup_purge_failure_never_fails_the_deletion(
 ) -> None:
     from app.services.resource import backup_service
 
-    def _boom(**kwargs: Any) -> int:
+    def _boom(**kwargs: Any) -> tuple[int, list]:
         raise RuntimeError("backup storage offline")
 
-    monkeypatch.setattr(backup_service, "purge_backups_for_removed_machine", _boom)
+    monkeypatch.setattr(
+        backup_service, "purge_backups_for_removed_machine_report", _boom
+    )
 
     _REAL_PURGE_BACKUPS(node="pve1", vmid=150)  # 不可拋出

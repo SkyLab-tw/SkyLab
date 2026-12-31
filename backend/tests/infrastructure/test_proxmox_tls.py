@@ -72,6 +72,15 @@ def test_concurrent_first_write_of_same_ca_does_not_fail(
     """兩個執行緒同時首次落地同一把 CA：不能因共用暫存檔而 FileNotFoundError。"""
     import threading
 
+    # 本測試只驗證「首次落地」的暫存檔競態：落地後建立 SSLContext 會讀
+    # 剛寫好的 bundle，在 Windows 上第二個執行緒的 os.replace 若撞上第一個
+    # 執行緒正在讀檔就會 WinError 5，那是平台檔案鎖的差異，不是暫存檔競態。
+    # 換成不開檔的 context 替身，讓兩個 replace 都能完成；真實 context 的
+    # 行為由上面的測試覆蓋。
+    def _dummy_context(*, cafile=None, cadata=None):
+        return ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    monkeypatch.setattr(tls, "_pve_ca_ssl_context", _dummy_context)
     barrier = threading.Barrier(2)
     real_replace = tls.os.replace
 

@@ -61,7 +61,7 @@ def test_refuses_when_vmid_now_belongs_to_newer_resource() -> None:
         created_at=requested_at + timedelta(minutes=30),
     )
 
-    deletion_service._execute_deletion(_Session(newer), req)
+    deletion_service._execute_deletion(_Session(newer), req, own_retry=True)
 
     assert req.status == DeletionRequestStatus.failed
     assert "different resource" in (req.error_message or "")

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Literal, cast
 
 from app.ai.teacher_judge.automation_support import (
     missing_step_information,
     non_empty_argv,
+    without_teacher_result_gaps,
 )
 from app.ai.teacher_judge.schemas import (
     TeacherJudgeRubricCheckStep,
@@ -16,44 +18,76 @@ from app.ai.teacher_judge.schemas import (
 )
 from app.ai.teacher_judge.template_command_service import (
     DEFAULT_SYSTEM_COMMAND_TIMEOUT_SECONDS,
+    CheckStepIssue,
     coerce_timeout_seconds,
     sanitize_check_step_parameters,
-    validate_check_steps,
+    validate_check_steps_with_issues,
 )
 from app.ai.utils import safe_bool
 from app.models.teacher_judge_template_command import TeacherJudgeTemplateCommand
 
+logger = logging.getLogger(__name__)
 
-def _normalize_check_steps(
+
+def _dropped_issue_reasons(issues: list[CheckStepIssue]) -> list[str]:
+    """把被剔除步驟的原因轉成可寫進 ``missing_information`` 的文字。"""
+    return [f"檢查步驟已略過（{issue.detail}）" for issue in issues]
+
+
+def _pop_recovered_issue(
+    dropped_issues: list[CheckStepIssue], step_index: int
+) -> None:
+    """步驟改以通用指令復原時，依原始步驟索引拿掉它在第一次驗證裡的那筆剔除原因。"""
+    for index, issue in enumerate(dropped_issues):
+        if issue.step_index == step_index:
+            del dropped_issues[index]
+            return
+
+
+def _log_dropped_issues(dropped_issues: list[CheckStepIssue]) -> None:
+    """記錄復原之後最終真的被剔除的步驟，避免復原成功的步驟也被記成已剔除。"""
+    for issue in dropped_issues:
+        logger.warning(
+            "Check step dropped item_id=%s code=%s detail=%s",
+            issue.item_id or "(no id)",
+            issue.code,
+            issue.detail,
+        )
+
+
+def _normalize_check_steps_with_dropped(
     raw_steps: Any,
     template_key: str | None = None,
     template_commands: list[TeacherJudgeTemplateCommand] | None = None,
-) -> list[TeacherJudgeRubricCheckStep]:
+) -> tuple[list[TeacherJudgeRubricCheckStep], list[str]]:
+    """正規化檢查步驟，同時回傳被剔除步驟的原因，避免少步驟時無聲消失。"""
     if not isinstance(raw_steps, list):
-        return []
+        return [], []
 
     if any(
         isinstance(raw_step, dict) and isinstance(raw_step.get("collector"), dict)
         for raw_step in raw_steps
     ):
         typed_or_legacy: list[TeacherJudgeRubricCheckStep] = []
+        dropped: list[str] = []
         for raw_step in raw_steps:
             if not isinstance(raw_step, dict):
+                dropped.append("檢查步驟已略過（檢查步驟不是物件）")
                 continue
             if isinstance(raw_step.get("collector"), dict):
                 try:
                     typed_or_legacy.append(TeacherJudgeRubricCheckStep(**raw_step))
                 except ValueError:
-                    continue
+                    dropped.append("檢查步驟已略過（檢查步驟格式不正確）")
             else:
-                typed_or_legacy.extend(
-                    _normalize_check_steps(
-                        [raw_step],
-                        template_key=template_key,
-                        template_commands=template_commands,
-                    )
+                sub_steps, sub_dropped = _normalize_check_steps_with_dropped(
+                    [raw_step],
+                    template_key=template_key,
+                    template_commands=template_commands,
                 )
-        return typed_or_legacy
+                typed_or_legacy.extend(sub_steps)
+                dropped.extend(sub_dropped)
+        return typed_or_legacy, dropped
 
     if template_commands is not None:
         general_command = next(
@@ -86,23 +120,27 @@ def _normalize_check_steps(
                 canonical_step["parameters"] = parameters
             canonical_steps.append(canonical_step)
 
-        validated_items = validate_check_steps(
+        # 延後記錄：先嘗試復原，復原成功的步驟不該被記成已剔除。
+        first_result = validate_check_steps_with_issues(
             template_key or "",
             [{"check_steps": canonical_steps}],
             template_commands,
+            log_dropped_steps=False,
         )
         validated_steps = [
             TeacherJudgeRubricCheckStep(**step)
-            for step in validated_items[0].get("check_steps", [])
+            for step in first_result.items[0].get("check_steps", [])
         ]
+        dropped_issues: list[CheckStepIssue] = list(first_result.issues)
         valid_raw_references = {
             (step.template_key, step.command_key) for step in validated_steps
         }
         if general_command is None:
-            return validated_steps
+            _log_dropped_issues(dropped_issues)
+            return validated_steps, _dropped_issue_reasons(dropped_issues)
 
         recovered_steps: list[dict[str, Any]] = []
-        for raw_step in canonical_steps:
+        for step_index, raw_step in enumerate(canonical_steps):
             if not isinstance(raw_step, dict):
                 continue
             raw_template_key = str(
@@ -132,22 +170,30 @@ def _normalize_check_steps(
                     "parameters": recovered_parameters,
                 }
             )
+            # 這一步還留下來了，不算被剔除。
+            _pop_recovered_issue(dropped_issues, step_index)
 
         if recovered_steps:
-            recovered_items = validate_check_steps(
+            recovered_result = validate_check_steps_with_issues(
                 template_key or "",
                 [{"check_steps": recovered_steps}],
                 template_commands,
             )
+            _log_dropped_issues(dropped_issues)
+            dropped_issues.extend(recovered_result.issues)
             validated_steps.extend(
                 TeacherJudgeRubricCheckStep(**step)
-                for step in recovered_items[0].get("check_steps", [])
+                for step in recovered_result.items[0].get("check_steps", [])
             )
-        return validated_steps
+        else:
+            _log_dropped_issues(dropped_issues)
+        return validated_steps, _dropped_issue_reasons(dropped_issues)
 
     normalized: list[TeacherJudgeRubricCheckStep] = []
+    dropped: list[str] = []
     for raw_step in raw_steps:
         if not isinstance(raw_step, dict):
+            dropped.append("檢查步驟已略過（檢查步驟不是物件）")
             continue
 
         command_key = str(raw_step.get("command_key") or "").strip()
@@ -164,6 +210,7 @@ def _normalize_check_steps(
         if not command_key and "argv" in parameters:
             argv = parameters.get("argv")
             if not non_empty_argv(argv):
+                dropped.append("檢查步驟已略過（argv 必須是非空字串陣列）")
                 continue
             timeout = coerce_timeout_seconds(parameters.get("timeout_seconds"))
             normalized.append(
@@ -181,6 +228,7 @@ def _normalize_check_steps(
             continue
 
         if not command_key or not step_template_key:
+            dropped.append("檢查步驟已略過（缺少 command_key 或 template_key）")
             continue
 
         command_label = raw_step.get("command_label")
@@ -194,7 +242,21 @@ def _normalize_check_steps(
             )
         )
 
-    return normalized
+    return normalized, dropped
+
+
+def _normalize_check_steps(
+    raw_steps: Any,
+    template_key: str | None = None,
+    template_commands: list[TeacherJudgeTemplateCommand] | None = None,
+) -> list[TeacherJudgeRubricCheckStep]:
+    """正規化檢查步驟，只回傳保留的步驟（剔除原因見 ``_normalize_check_steps_with_dropped``）。"""
+    steps, _dropped = _normalize_check_steps_with_dropped(
+        raw_steps,
+        template_key=template_key,
+        template_commands=template_commands,
+    )
+    return steps
 
 
 def normalize_rubric_items(
@@ -248,7 +310,12 @@ def normalize_rubric_items(
             else []
         )
         missing_information = sanitize_rubric_missing_information(missing_information)
-        check_steps = _normalize_check_steps(
+        # Teacher-judged items do not need an answer key; drop those gaps
+        # before deciding whether an auto item must drop to partial.
+        missing_information = without_teacher_result_gaps(
+            missing_information, judgement_mode=judgement_mode
+        )
+        check_steps, dropped_step_reasons = _normalize_check_steps_with_dropped(
             raw.get("check_steps"),
             template_key=template_key,
             template_commands=template_commands,
@@ -268,6 +335,10 @@ def normalize_rubric_items(
                 else "目前沒有可引用的有效 command_key，缺少自動取得客觀證據的能力"
             )
             fallback = fallback or "目前平台不支援此項目的安全腳本取證。"
+        if dropped_step_reasons and detectable != "manual":
+            # 還剩有效步驟的項目也不能當成完整：把被剔除的原因留下，
+            # 後面的 auto 判斷會因 missing_information 非空而降為 partial。
+            missing_information.extend(dropped_step_reasons)
         if detectable == "auto" and (
             detection_method is None or not str(detection_method).strip()
         ):
@@ -278,8 +349,21 @@ def normalize_rubric_items(
                 missing_information.extend(missing_step_information(step))
             if missing_information:
                 detectable = "partial"
-        if detectable == "partial" and not missing_information:
-            missing_information.append("完整的服務名稱、程式位置、連接埠或取證範圍")
+        if detectable == "partial":
+            if (
+                judgement_mode == "teacher"
+                and not missing_information
+                and check_steps
+                and detection_method is not None
+                and str(detection_method).strip()
+                and not any(missing_step_information(step) for step in check_steps)
+            ):
+                # A teacher-judged item whose only gaps were answer-key gaps
+                # (already filtered above) and whose steps are complete is
+                # auto, even if the model directly reported it as partial.
+                detectable = "auto"
+            elif not missing_information:
+                missing_information.append("完整的服務名稱、程式位置、連接埠或取證範圍")
         missing_information = list(dict.fromkeys(missing_information))
         if strip_auto_fallback and detectable == "auto":
             fallback = None

@@ -9,7 +9,11 @@ from fastapi import APIRouter
 from app.api.deps import CurrentUser, SessionDep
 from app.core.i18n import t
 from app.schemas import Message
-from app.schemas.recycle_bin import RecycleBinItem, RecycleBinPublic
+from app.schemas.recycle_bin import (
+    RecycleBinItem,
+    RecycleBinPublic,
+    RecycleBinRestored,
+)
 from app.services.recycle_bin import service as recycle_bin_service
 from app.services.recycle_bin.core import RETENTION_DAYS, TrashKind
 
@@ -42,15 +46,20 @@ def list_recycle_bin(session: SessionDep, current_user: CurrentUser) -> RecycleB
     )
 
 
-@router.post("/{kind}/{item_id}/restore", response_model=Message)
+@router.post("/{kind}/{item_id}/restore", response_model=RecycleBinRestored)
 def restore_recycle_bin_item(
     kind: TrashKind, item_id: str, session: SessionDep, current_user: CurrentUser
-) -> Message:
-    """還原；放不回去（名稱已被用掉等）回 4xx 並說明原因。"""
-    recycle_bin_service.restore_item(
+) -> RecycleBinRestored:
+    """還原；放不回去（名稱已被用掉等）回 4xx 並說明原因。
+
+    還原成功但還有事要處理時（機器已到期或快到期，要申請延期）``notice`` 有值。
+    """
+    restored = recycle_bin_service.restore_item(
         session=session, viewer=current_user, kind=kind, item_id=item_id
     )
-    return Message(message=t("recycleBin.restored"))
+    return RecycleBinRestored(
+        message=t("recycleBin.restored"), notice=restored.notice
+    )
 
 
 @router.delete("/{kind}/{item_id}", response_model=Message)

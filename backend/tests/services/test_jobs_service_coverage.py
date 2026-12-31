@@ -8,24 +8,33 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine
 
-from app.domain.resource_markers import RESOURCE_DELETED_BY_USER_MARKER
+from app.domain.resource_markers import (
+    GPU_WAIT_LEGACY_WARNING,
+    GPU_WAIT_MARKER,
+    RESOURCE_DELETED_BY_USER_MARKER,
+)
 from app.models import (
     DeletionRequest,
     DeletionRequestStatus,
     SpecChangeRequest,
+    SpecChangeRequestGpu,
     SpecChangeRequestStatus,
     SpecChangeType,
     TaskRecord,
     TaskRecordStatus,
     User,
+    UserRole,
     VMProvisioningStatus,
     VMRequest,
     VMRequestStatus,
     VMTemplate,
 )
-from app.schemas.jobs import JobItem, JobKind, JobStatus
+from app.schemas.jobs import JobDetail, JobItem, JobKind, JobStatus
 from app.services.jobs import jobs_service
+from app.services.vm import spec_change_service
 
 T0 = datetime(2026, 7, 1, 8, 0, tzinfo=timezone.utc)
 
@@ -62,11 +71,13 @@ class _Session:
         self.rows = rows or {}
         self.objects = objects or {}
         self.entities: list[Any] = []
+        self.statements: list[Any] = []
         self.rollbacks = 0
 
     def exec(self, stmt: Any) -> _Result:
         entity = stmt.column_descriptions[0]["entity"]
         self.entities.append(entity)
+        self.statements.append(stmt)
         return _Result(self.rows.get(entity, []))
 
     def get(self, cls: Any, key: Any) -> Any:
@@ -106,7 +117,11 @@ def _spec(**overrides: Any) -> SpecChangeRequest:
     ("overrides", "expected_status", "expected_message"),
     [
         ({"status": SpecChangeRequestStatus.pending}, JobStatus.pending, None),
-        ({"status": SpecChangeRequestStatus.rejected}, JobStatus.failed, None),
+        (
+            {"status": SpecChangeRequestStatus.rejected},
+            JobStatus.rejected,
+            "申請已被駁回",
+        ),
         ({"status": SpecChangeRequestStatus.cancelled}, JobStatus.cancelled, None),
         (
             {
@@ -129,21 +144,30 @@ def _spec(**overrides: Any) -> SpecChangeRequest:
         ),
         (
             {"status": SpecChangeRequestStatus.approved},
-            JobStatus.blocked,
+            JobStatus.pending,
             "已核准，等待申請人按「套用」",
         ),
     ],
 )
 def test_spec_change_job_status(
-    overrides: dict[str, Any], expected_status: JobStatus, expected_message: Any
+    overrides: dict[str, Any],
+    expected_status: JobStatus,
+    expected_message: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # apply_started_at 是 T0：把「現在」凍結在 T0 之後 5 分鐘（鎖定期內），
+    # 套用中才算 running；鎖定期外會變成中斷（見 test_spec_apply_past_lock）。
+    monkeypatch.setattr(jobs_service, "_now", lambda: T0 + timedelta(minutes=5))
     assert jobs_service._spec_change_job_status(_spec(**overrides)) == (
         expected_status,
         expected_message,
     )
 
 
-def test_gpu_apply_job_text_mentions_move_target() -> None:
+def test_gpu_apply_job_text_mentions_move_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jobs_service, "_now", lambda: T0 + timedelta(minutes=5))
     applying = {
         "change_type": SpecChangeType.gpu,
         "status": SpecChangeRequestStatus.approved,
@@ -240,14 +264,21 @@ def test_fetch_deletions_maps_user_email() -> None:
 
 
 def test_fetch_spec_changes_non_admin() -> None:
-    session = _Session(rows={SpecChangeRequest: [_spec()]})
+    student = _student()
+    session = _Session(rows={SpecChangeRequest: [_spec(user_id=student.id)]})
     items = jobs_service._fetch_spec_changes(
         session,  # type: ignore[arg-type]
-        user=_student(),
+        user=student,
         since=T0 - timedelta(days=1),
     )
     assert len(items) == 1
     assert items[0].kind == JobKind.spec_change
+    # 假 session 不看 WHERE 條件就回預放的列，所以要直接檢查兩支查詢
+    # （進行中與歷史）都在 SQL 層以該學生的 id 限制 user_id。
+    assert len(session.statements) == 2
+    for stmt in session.statements:
+        assert "user_id" in str(stmt.whereclause)
+        assert student.id in stmt.compile().params.values()
 
 
 # ─── TaskRecord ───────────────────────────────────────────────────────────
@@ -344,7 +375,8 @@ def test_fetch_task_records_queue_kind_for_student() -> None:
     assert [i.user_email for i in items] == ["o@campus.edu", "o@campus.edu"]
     assert items[0].meta["template_name"] == "tpl"
     assert items[1].meta["template_name"] is None
-    assert session.entities == [TaskRecord, User, VMTemplate]
+    # 進行中與歷史各查一次 TaskRecord（M-200），重複的列去重後仍是兩筆
+    assert session.entities == [TaskRecord, TaskRecord, User, VMTemplate]
 
 
 # ─── 聚合與清單 ───────────────────────────────────────────────────────────
@@ -353,7 +385,9 @@ def test_fetch_task_records_queue_kind_for_student() -> None:
 def test_aggregate_skips_unknown_and_failed_fetchers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def ok(session: Any, *, user: Any, since: Any, own_only: bool = False) -> list[Any]:
+    def ok(
+        session: Any, *, user: Any, since: Any, own_only: bool = False, lang: Any = None
+    ) -> list[Any]:
         return [_job(JobStatus.pending, 1), _job(JobStatus.completed, 5)]
 
     def broken(session: Any, **kw: Any) -> list[Any]:
@@ -454,14 +488,14 @@ def test_detail_invalid_and_missing_ids(kind: str, detail: Any) -> None:
         detail(_Session(), str(uuid.uuid4()), _admin())
 
 
-def test_detail_vm_request_success_and_consumed() -> None:
+def test_detail_vm_request_failed_masks_error_for_non_admin_and_consumed() -> None:
     owner = uuid.uuid4()
     req = _vm_request(
         user_id=owner,
         expiry_date=date(2026, 12, 31),
         start_at=T0,
         end_at=T0 + timedelta(days=30),
-        provisioning_status=VMProvisioningStatus.completed,
+        provisioning_status=VMProvisioningStatus.failed,
         provisioning_error="disk full",
     )
     detail = jobs_service._detail_vm_request(
@@ -469,10 +503,21 @@ def test_detail_vm_request_success_and_consumed() -> None:
         str(req.id),
         _student(owner),
     )
-    assert detail.error == "disk full"
+    # 建機失敗時申請人只看到通用說明，錯誤原文只給管理員
+    assert detail.error is None
+    assert detail.item.message == "機器建立失敗，請聯絡管理員"
+    assert "disk full" not in (detail.item.message or "")
     assert detail.extra["expiry_date"] == "2026-12-31"
     assert detail.extra["end_at"] == (T0 + timedelta(days=30)).isoformat()
-    assert detail.extra["provisioning_status"] == "completed"
+    assert detail.extra["provisioning_status"] == "failed"
+
+    admin_detail = jobs_service._detail_vm_request(
+        _Session(rows={VMRequest: [req]}),  # type: ignore[arg-type]
+        str(req.id),
+        _admin(),
+    )
+    assert admin_detail.error == "disk full"
+    assert admin_detail.item.message == "disk full"
 
     consumed = _vm_request(provisioning_error=RESOURCE_DELETED_BY_USER_MARKER)
     detail2 = jobs_service._detail_vm_request(
@@ -633,8 +678,19 @@ def test_spec_change_warning_only_when_applied_with_apply_error() -> None:
     assert warned.status == JobStatus.completed
     assert warned.warning == "auto start failed"
 
+    # 終態的訊息只保留審核意見：只有申請理由時 message 是 None，
+    # 理由已在詳情的 extra.reason，不拿來當任務訊息。
+    commented = jobs_service._spec_change_to_job(
+        _spec(
+            status=SpecChangeRequestStatus.approved,
+            applied_at=T0,
+            review_comment="ok, go ahead",
+        )
+    )
+    assert commented.status == JobStatus.completed
+    assert commented.message == "ok, go ahead"
+    assert commented.warning is None
     for overrides in (
-        {"review_comment": "ok, go ahead"},
         {"reason": "need more cores for the lab"},
         {
             "change_type": SpecChangeType.gpu,
@@ -646,7 +702,7 @@ def test_spec_change_warning_only_when_applied_with_apply_error() -> None:
             _spec(status=SpecChangeRequestStatus.approved, applied_at=T0, **overrides)
         )
         assert applied.status == JobStatus.completed
-        assert applied.message
+        assert applied.message is None
         assert applied.warning is None
 
     failed = jobs_service._spec_change_to_job(
@@ -654,6 +710,66 @@ def test_spec_change_warning_only_when_applied_with_apply_error() -> None:
     )
     assert failed.status == JobStatus.failed
     assert failed.warning is None
+
+
+def test_rejected_spec_change_without_review_comment_uses_localized_message() -> None:
+    # 審核者沒寫意見時，訊息不能退到申請人自己的理由
+    item = jobs_service._spec_change_to_job(
+        _spec(
+            status=SpecChangeRequestStatus.rejected,
+            reason="專題要跑資料庫，需要更多記憶體",
+            review_comment=None,
+        )
+    )
+    assert item.status == JobStatus.rejected
+    assert item.message == "申請已被駁回"
+    assert "專題要跑資料庫" not in (item.message or "")
+
+    assert (
+        jobs_service._spec_change_to_job(
+            _spec(
+                status=SpecChangeRequestStatus.rejected,
+                reason="專題要跑資料庫，需要更多記憶體",
+                review_comment=None,
+            ),
+            lang="en",
+        ).message
+        == "Your request was rejected"
+    )
+    assert (
+        jobs_service._spec_change_to_job(
+            _spec(
+                status=SpecChangeRequestStatus.rejected,
+                reason="專題要跑資料庫，需要更多記憶體",
+                review_comment=None,
+            ),
+            lang="ja",
+        ).message
+        == "申請が却下されました"
+    )
+
+
+def test_rejected_spec_change_keeps_review_comment() -> None:
+    item = jobs_service._spec_change_to_job(
+        _spec(
+            status=SpecChangeRequestStatus.rejected,
+            reason="專題要跑資料庫，需要更多記憶體",
+            review_comment="規格超出配額",
+        )
+    )
+    assert item.message == "規格超出配額"
+
+
+def test_rejected_spec_change_job_status_translated_by_lang() -> None:
+    req = _spec(status=SpecChangeRequestStatus.rejected)
+    assert jobs_service._spec_change_job_status(req, lang="en") == (
+        JobStatus.rejected,
+        "Your request was rejected",
+    )
+    assert jobs_service._spec_change_job_status(req, lang="ja") == (
+        JobStatus.rejected,
+        "申請が却下されました",
+    )
 
 
 def test_vm_request_and_deletion_never_carry_warning() -> None:
@@ -708,3 +824,1064 @@ def test_get_job_detail_dispatch_and_errors() -> None:
     )
     assert detail.item.kind == JobKind.resource_restore
     assert detail.item.title == "還原備份：VMID 9"
+
+
+# ─── 套用逾時鎖定期（L-526）───────────────────────────────────────────────
+
+
+def test_spec_apply_past_lock_is_interrupted_not_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jobs_service, "_now", lambda: T0 + timedelta(minutes=31))
+    req = _spec(
+        status=SpecChangeRequestStatus.approved, apply_started_at=T0
+    )
+    assert jobs_service._spec_change_job_status(req) == (
+        JobStatus.blocked,
+        "套用已中斷，請重新套用",
+    )
+
+
+def test_gpu_apply_move_uses_longer_lock_then_interrupts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 搬移的顯卡調整鎖定期跟搬移上限（預設 7200 秒 + 10 分鐘 = 130 分鐘），
+    # 31 分鐘後仍是套用中，131 分鐘後才算中斷。
+    req = _spec(
+        change_type=SpecChangeType.gpu,
+        status=SpecChangeRequestStatus.approved,
+        apply_started_at=T0,
+        target_node="pve-b",
+    )
+    monkeypatch.setattr(jobs_service, "_now", lambda: T0 + timedelta(minutes=31))
+    assert jobs_service._spec_change_job_status(req)[0] == JobStatus.running
+    monkeypatch.setattr(jobs_service, "_now", lambda: T0 + timedelta(minutes=131))
+    assert jobs_service._spec_change_job_status(req) == (
+        JobStatus.blocked,
+        "套用已中斷，請重新套用",
+    )
+
+
+def test_spec_apply_active_in_process_is_running_past_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jobs_service, "_now", lambda: T0 + timedelta(hours=2))
+    monkeypatch.setattr(
+        jobs_service.background_tasks, "is_active", lambda _task_id: True
+    )
+    req = _spec(
+        status=SpecChangeRequestStatus.approved, apply_started_at=T0
+    )
+    assert jobs_service._spec_change_job_status(req)[0] == JobStatus.running
+
+
+# ─── 開機申請：重試後還欠一次開機（L-1311）──────────────────────────────────
+
+
+def test_retry_pending_with_vmid_is_running_not_completed() -> None:
+    # retry() 把 provisioning_status 設成 pending、清掉錯誤後重新送出開機，
+    # 機器還沒開，不能立刻顯示完成。
+    for provisioning_status in (
+        VMProvisioningStatus.pending,
+        VMProvisioningStatus.running,
+    ):
+        item = jobs_service._vm_request_to_job(
+            _vm_request(
+                vmid=101,
+                provisioning_status=provisioning_status,
+                provisioning_error=None,
+            )
+        )
+        assert item.status == JobStatus.running
+        assert item.progress == 60
+
+
+def test_provisioning_completed_with_vmid_is_completed() -> None:
+    item = jobs_service._vm_request_to_job(
+        _vm_request(vmid=101, provisioning_status=VMProvisioningStatus.completed)
+    )
+    assert item.status == JobStatus.completed
+    assert item.progress == 100
+
+
+@pytest.mark.parametrize(
+    "warning",
+    [
+        GPU_WAIT_MARKER,
+        GPU_WAIT_LEGACY_WARNING,
+    ],
+)
+def test_gpu_wait_with_vmid_shows_waiting_gpu(warning: str) -> None:
+    item = jobs_service._vm_request_to_job(
+        _vm_request(
+            vmid=101,
+            provisioning_status=VMProvisioningStatus.pending,
+            resource_warning=warning,
+        )
+    )
+    assert item.status == JobStatus.running
+    assert item.message == "正在等待 GPU 釋出，機器尚未開機"
+
+
+# ─── 排程超時：立即模式與已開始建置（L-1312）──────────────────────────────
+
+
+def test_immediate_pending_request_is_not_overdue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jobs_service, "_now", lambda: T0 + timedelta(minutes=10))
+    # 立即模式的 start_at 是送單當下寫入的現在時間，與 created_at 相同。
+    item = jobs_service._vm_request_to_job(
+        _vm_request(status=VMRequestStatus.pending, vmid=None, start_at=T0)
+    )
+    assert item.meta["overdue"] is False
+    assert item.message is None
+
+
+def test_approved_overdue_counts_from_review_when_review_is_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jobs_service, "_now", lambda: T0)
+    item = jobs_service._vm_request_to_job(
+        _vm_request(
+            status=VMRequestStatus.approved,
+            vmid=None,
+            start_at=T0 - timedelta(minutes=30),
+            reviewed_at=T0 - timedelta(minutes=5),
+        )
+    )
+    assert item.meta["overdue"] is True
+    assert item.meta["overdue_minutes"] == 5
+
+
+def test_failed_after_provisioning_started_keeps_overdue_without_not_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jobs_service, "_now", lambda: T0)
+    item = jobs_service._vm_request_to_job(
+        _vm_request(
+            status=VMRequestStatus.approved,
+            vmid=None,
+            provisioning_status=VMProvisioningStatus.failed,
+            provisioning_error="clone failed: storage full",
+            start_at=T0 - timedelta(hours=41),
+            provisioning_started_at=T0 - timedelta(hours=1),
+        ),
+        is_admin=True,
+    )
+    assert item.status == JobStatus.failed
+    assert item.meta["overdue"] is True
+    assert "clone failed" in (item.message or "")
+    assert "排程開機時間已超時" in (item.message or "")
+    assert "仍未開始建立" not in (item.message or "")
+
+
+# ─── 建機失敗訊息優先序（M-198）─────────────────────────────────────────
+
+
+def test_failed_provisioning_message_prefers_error_over_review_comment() -> None:
+    item = jobs_service._vm_request_to_job(
+        _vm_request(
+            status=VMRequestStatus.approved,
+            provisioning_status=VMProvisioningStatus.failed,
+            provisioning_error="Failed to execute provisioning: storage full",
+            review_comment="同意，請於期末前歸還",
+        ),
+        is_admin=True,
+    )
+    assert item.status == JobStatus.failed
+    assert item.message == "Failed to execute provisioning: storage full"
+
+
+def test_rejected_request_message_keeps_review_comment() -> None:
+    item = jobs_service._vm_request_to_job(
+        _vm_request(
+            status=VMRequestStatus.rejected,
+            vmid=None,
+            review_comment="規格超出配額",
+        )
+    )
+    assert item.status == JobStatus.rejected
+    assert item.message == "規格超出配額"
+
+
+# ─── 標題與訊息依語言產生（M-197）───────────────────────────────────────
+
+
+def test_vm_request_title_translated_by_lang() -> None:
+    req = _vm_request(hostname="web01", cores=2, memory=2048)
+    assert jobs_service._vm_request_to_job(req, lang="en").title == (
+        "VM request: web01 (2 cores / 2048 MB)"
+    )
+    assert jobs_service._vm_request_to_job(req, lang="ja").title == (
+        "VM 申請：web01（2 cores / 2048 MB）"
+    )
+    assert jobs_service._vm_request_to_job(req).title == (
+        "VM 申請：web01（2 cores / 2048 MB）"
+    )
+
+
+def test_other_job_titles_translated_by_lang() -> None:
+    assert jobs_service._spec_change_to_job(_spec(), lang="en").title == (
+        "Spec change: VMID 101 (cpu)"
+    )
+    direct = jobs_service._spec_change_to_job(
+        _spec(status=SpecChangeRequestStatus.approved, direct=True), lang="en"
+    )
+    assert direct.title == "Spec change: VMID 101 (cpu) (directly adjusted by an admin)"
+    assert jobs_service._deletion_to_job(_deletion(), lang="en").title == "Delete VMID 101"
+    assert (
+        jobs_service._queue_task_title(
+            JobKind.resource_reset, {"vmid": 101}, lang="en"
+        )
+        == "Reset: VMID 101"
+    )
+    clone = jobs_service._task_record_to_job(
+        _record(task_type="template.convert"), template_name="ubuntu", lang="en"
+    )
+    assert clone.title == "Convert template: ubuntu"
+
+
+def test_overdue_message_translated_by_lang(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jobs_service, "_now", lambda: T0)
+    req = _vm_request(
+        status=VMRequestStatus.pending,
+        vmid=None,
+        start_at=T0 - timedelta(minutes=30),
+    )
+    assert jobs_service._vm_request_to_job(req, lang="en").message == (
+        "The scheduled boot time has passed by 30 minutes, "
+        "and provisioning has not started yet"
+    )
+
+
+# ─── 建機錯誤原文只給管理員（L-527）───────────────────────────────────────
+
+
+def _failed_provisioning_request() -> VMRequest:
+    return _vm_request(
+        status=VMRequestStatus.approved,
+        vmid=None,
+        provisioning_status=VMProvisioningStatus.failed,
+        provisioning_error=(
+            "Failed to execute provisioning: Failed to create VM: "
+            "pve1.example.edu storage local-lvm is full"
+        ),
+        review_comment="同意，請於期末前歸還",
+    )
+
+
+def test_non_admin_failed_provisioning_gets_generic_message() -> None:
+    item = jobs_service._vm_request_to_job(_failed_provisioning_request())
+    assert item.status == JobStatus.failed
+    assert item.message == "機器建立失敗，請聯絡管理員"
+    assert "pve1.example.edu" not in (item.message or "")
+    assert "Failed to execute provisioning" not in (item.message or "")
+
+
+def test_admin_failed_provisioning_keeps_raw_error() -> None:
+    item = jobs_service._vm_request_to_job(
+        _failed_provisioning_request(), is_admin=True
+    )
+    assert item.message == (
+        "Failed to execute provisioning: Failed to create VM: "
+        "pve1.example.edu storage local-lvm is full"
+    )
+
+
+def test_non_admin_generic_message_translated_by_lang() -> None:
+    assert (
+        jobs_service._vm_request_to_job(
+            _failed_provisioning_request(), lang="en"
+        ).message
+        == "The machine could not be created. Please contact an administrator."
+    )
+    assert (
+        jobs_service._vm_request_to_job(
+            _failed_provisioning_request(), lang="ja"
+        ).message
+        == "マシンを作成できませんでした。管理者にお問い合わせください。"
+    )
+
+
+def test_fetch_vm_requests_masks_error_for_student_but_not_admin() -> None:
+    req = _failed_provisioning_request()
+    session = _Session(rows={VMRequest: [req]})
+    student_items = jobs_service._fetch_vm_requests(
+        session,  # type: ignore[arg-type]
+        user=_student(req.user_id),
+        since=T0 - timedelta(days=1),
+    )
+    assert student_items[0].message == "機器建立失敗，請聯絡管理員"
+
+    admin_items = jobs_service._fetch_vm_requests(
+        session,  # type: ignore[arg-type]
+        user=_admin(),
+        since=T0 - timedelta(days=1),
+    )
+    assert "pve1.example.edu" in (admin_items[0].message or "")
+
+
+# ─── 開機申請的完成時間（M-199）────────────────────────────────────────────
+
+
+def test_vm_request_times_use_provision_finished_at() -> None:
+    reviewed = T0
+    started = T0 + timedelta(days=9, hours=1)
+    finished = started + timedelta(minutes=5)
+    item = jobs_service._vm_request_to_job(
+        _vm_request(
+            status=VMRequestStatus.approved,
+            vmid=101,
+            provisioning_status=VMProvisioningStatus.completed,
+            reviewed_at=reviewed,
+            provisioning_started_at=started,
+        ),
+        provision_finished_at=finished,
+    )
+    assert item.status == JobStatus.completed
+    assert item.completed_at == finished
+    assert item.updated_at == finished
+
+
+def test_vm_request_updated_uses_provisioning_start_without_finished() -> None:
+    started = T0 + timedelta(days=9, hours=1)
+    item = jobs_service._vm_request_to_job(
+        _vm_request(
+            status=VMRequestStatus.approved,
+            vmid=101,
+            provisioning_status=VMProvisioningStatus.completed,
+            reviewed_at=T0,
+            provisioning_started_at=started,
+        )
+    )
+    # 沒有真正的結束時間時 completed_at 不拿審核時間冒充
+    assert item.completed_at is None
+    assert item.updated_at == started
+
+
+def test_rejected_vm_request_completed_at_is_reviewed_at() -> None:
+    item = jobs_service._vm_request_to_job(
+        _vm_request(
+            status=VMRequestStatus.rejected,
+            vmid=None,
+            reviewed_at=T0 + timedelta(hours=2),
+            provisioning_started_at=T0 + timedelta(days=3),
+        )
+    )
+    assert item.status == JobStatus.rejected
+    assert item.completed_at == T0 + timedelta(hours=2)
+
+
+def test_fetch_vm_requests_uses_provision_task_record_finished_at() -> None:
+    finished = T0 + timedelta(days=9, hours=1, minutes=5)
+    req = _vm_request(
+        status=VMRequestStatus.approved,
+        vmid=101,
+        provisioning_status=VMProvisioningStatus.completed,
+        reviewed_at=T0,
+        provisioning_started_at=T0 + timedelta(days=9, hours=1),
+    )
+    record = _record(
+        task_type="vm_request.provision",
+        user_id=req.user_id,
+        payload={"request_id": str(req.id)},
+        status=TaskRecordStatus.succeeded,
+        created_at=T0 + timedelta(days=9),
+        finished_at=finished,
+    )
+    session = _Session(rows={VMRequest: [req], TaskRecord: [record]})
+    items = jobs_service._fetch_vm_requests(
+        session,  # type: ignore[arg-type]
+        user=_student(req.user_id),
+        since=T0 - timedelta(days=1),
+    )
+    assert items[0].completed_at == finished
+    assert items[0].updated_at == finished
+
+
+def test_detail_vm_request_uses_latest_provision_finished_at() -> None:
+    reviewed = datetime(2026, 7, 1, 9, 0, tzinfo=timezone.utc)
+    started = datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc)
+    finished = datetime(2026, 7, 10, 9, 5, tzinfo=timezone.utc)
+    req = _vm_request(
+        status=VMRequestStatus.approved,
+        vmid=101,
+        provisioning_status=VMProvisioningStatus.completed,
+        reviewed_at=reviewed,
+        provisioning_started_at=started,
+    )
+    record = _record(
+        task_type="vm_request.provision",
+        user_id=req.user_id,
+        payload={"request_id": str(req.id)},
+        status=TaskRecordStatus.succeeded,
+        created_at=started,
+        finished_at=finished,
+    )
+    session = _Session(rows={VMRequest: [req], TaskRecord: [record]})
+    detail = jobs_service._detail_vm_request(
+        session,  # type: ignore[arg-type]
+        str(req.id),
+        _student(req.user_id),
+    )
+    assert detail.item.completed_at == finished
+    assert detail.item.updated_at == finished
+
+
+def test_detail_vm_request_without_provision_record_has_no_completed_at() -> None:
+    req = _vm_request(
+        status=VMRequestStatus.approved,
+        vmid=101,
+        provisioning_status=VMProvisioningStatus.completed,
+        reviewed_at=datetime(2026, 7, 1, 9, 0, tzinfo=timezone.utc),
+        provisioning_started_at=datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc),
+    )
+    detail = jobs_service._detail_vm_request(
+        _Session(rows={VMRequest: [req]}),  # type: ignore[arg-type]
+        str(req.id),
+        _student(req.user_id),
+    )
+    assert detail.item.completed_at is None
+
+
+# ─── detail_url 指向前端真的有的路徑（L-528）──────────────────────────────
+
+
+def test_detail_urls_use_jobs_job_param() -> None:
+    vm_item = jobs_service._vm_request_to_job(_vm_request())
+    assert vm_item.detail_url == f"/jobs?job=vm_request:{vm_item.id.split(':')[1]}"
+
+    spec_item = jobs_service._spec_change_to_job(_spec())
+    assert spec_item.detail_url == f"/jobs?job=spec_change:{spec_item.id.split(':')[1]}"
+
+    deletion_item = jobs_service._deletion_to_job(_deletion())
+    assert deletion_item.detail_url == (
+        f"/jobs?job=deletion:{deletion_item.id.split(':')[1]}"
+    )
+
+    record = _record(task_type="resource.reset", payload={"vmid": 9})
+    task_item = jobs_service._task_record_to_job(record)
+    assert task_item.detail_url == f"/jobs?job={task_item.id}"
+
+
+# ─── 規格調整的取消與套用失敗時間（L-529）─────────────────────────────────
+
+
+def test_cancelled_spec_change_uses_cancelled_at() -> None:
+    cancelled_at = T0 + timedelta(days=3)
+    item = jobs_service._spec_change_to_job(
+        _spec(
+            status=SpecChangeRequestStatus.cancelled,
+            created_at=T0,
+            cancelled_at=cancelled_at,
+        )
+    )
+    assert item.status == JobStatus.cancelled
+    assert item.completed_at == cancelled_at
+    assert item.updated_at == cancelled_at
+
+    reviewed_cancel = jobs_service._spec_change_to_job(
+        _spec(
+            status=SpecChangeRequestStatus.cancelled,
+            created_at=T0,
+            reviewed_at=T0,
+            cancelled_at=cancelled_at,
+        )
+    )
+    assert reviewed_cancel.completed_at == cancelled_at
+    assert reviewed_cancel.updated_at == cancelled_at
+
+
+def test_cancelled_spec_change_falls_back_to_reviewed_at_for_old_rows() -> None:
+    item = jobs_service._spec_change_to_job(
+        _spec(
+            status=SpecChangeRequestStatus.cancelled,
+            created_at=T0,
+            reviewed_at=T0 + timedelta(hours=1),
+        )
+    )
+    assert item.completed_at == T0 + timedelta(hours=1)
+
+
+def test_failed_apply_uses_apply_started_at_not_reviewed_at() -> None:
+    apply_started = T0 + timedelta(days=3)
+    item = jobs_service._spec_change_to_job(
+        _spec(
+            status=SpecChangeRequestStatus.approved,
+            reviewed_at=T0,
+            apply_started_at=apply_started,
+            apply_error="boom",
+        )
+    )
+    assert item.status == JobStatus.failed
+    assert item.completed_at == apply_started
+    assert item.updated_at == apply_started
+
+    without_started = jobs_service._spec_change_to_job(
+        _spec(
+            status=SpecChangeRequestStatus.approved,
+            reviewed_at=T0,
+            apply_error="boom",
+        )
+    )
+    assert without_started.completed_at is None
+
+
+def test_rejected_spec_change_completed_at_is_reviewed_at() -> None:
+    item = jobs_service._spec_change_to_job(
+        _spec(
+            status=SpecChangeRequestStatus.rejected,
+            reviewed_at=T0 + timedelta(hours=1),
+        )
+    )
+    assert item.status == JobStatus.rejected
+    assert item.completed_at == T0 + timedelta(hours=1)
+
+
+# ─── 進行中的任務不受建立時間視窗與歷史上限影響（M-200）──────────────────
+
+
+class _WindowSession:
+    """主查詢依是否有 LIMIT 分流：無 LIMIT 是進行中查詢、有 LIMIT 是歷史查詢。
+
+    其他主體（User、VMTemplate、provision 的 TaskRecord）的查詢一律回
+    other_rows 的資料。"""
+
+    def __init__(
+        self,
+        *,
+        primary: Any,
+        active_rows: list[Any],
+        history_rows: list[Any],
+        other_rows: dict[Any, list[Any]] | None = None,
+    ) -> None:
+        self._primary = primary
+        self._active_rows = active_rows
+        self._history_rows = history_rows
+        self._other_rows = other_rows or {}
+
+    def exec(self, stmt: Any) -> _Result:
+        entity = stmt.column_descriptions[0]["entity"]
+        if entity is not self._primary:
+            return _Result(list(self._other_rows.get(entity, [])))
+        if "LIMIT" in str(stmt):
+            return _Result(list(self._history_rows))
+        return _Result(list(self._active_rows))
+
+    def get(self, cls: Any, key: Any) -> Any:
+        return None
+
+    def rollback(self) -> None:
+        pass
+
+
+def test_fetch_vm_requests_keeps_old_active_requests() -> None:
+    since = T0 + timedelta(days=30)
+    active_req = _vm_request(
+        status=VMRequestStatus.pending,
+        vmid=None,
+        created_at=T0,
+    )
+    history_req = _vm_request(
+        status=VMRequestStatus.rejected,
+        vmid=None,
+        created_at=since + timedelta(days=1),
+        reviewed_at=since + timedelta(days=1),
+    )
+    session = _WindowSession(
+        primary=VMRequest, active_rows=[active_req], history_rows=[history_req]
+    )
+    items = jobs_service._fetch_vm_requests(
+        session,  # type: ignore[arg-type]
+        user=_admin(),
+        since=since,
+    )
+    assert {item.id for item in items} == {
+        f"vm_request:{active_req.id}",
+        f"vm_request:{history_req.id}",
+    }
+
+
+def test_fetch_spec_changes_keeps_old_active_requests() -> None:
+    since = T0 + timedelta(days=30)
+    active = _spec(
+        status=SpecChangeRequestStatus.approved,
+        created_at=T0,
+        reviewed_at=T0,
+    )
+    history = _spec(
+        status=SpecChangeRequestStatus.rejected,
+        created_at=since + timedelta(days=1),
+        reviewed_at=since + timedelta(days=1),
+    )
+    session = _WindowSession(
+        primary=SpecChangeRequest, active_rows=[active], history_rows=[history]
+    )
+    items = jobs_service._fetch_spec_changes(
+        session,  # type: ignore[arg-type]
+        user=_admin(),
+        since=since,
+    )
+    assert {item.id for item in items} == {
+        f"spec_change:{active.id}",
+        f"spec_change:{history.id}",
+    }
+
+
+def test_fetch_deletions_keeps_old_active_requests() -> None:
+    since = T0 + timedelta(days=30)
+    active = _deletion(status=DeletionRequestStatus.running, created_at=T0)
+    history = _deletion(
+        status=DeletionRequestStatus.completed,
+        created_at=since + timedelta(days=1),
+        completed_at=since + timedelta(days=1),
+    )
+    session = _WindowSession(
+        primary=DeletionRequest, active_rows=[active], history_rows=[history]
+    )
+    items = jobs_service._fetch_deletions(
+        session,  # type: ignore[arg-type]
+        user=_admin(),
+        since=since,
+    )
+    assert {item.id for item in items} == {
+        f"deletion:{active.id}",
+        f"deletion:{history.id}",
+    }
+
+
+def test_fetch_task_records_keeps_old_active_tasks() -> None:
+    since = T0 + timedelta(days=30)
+    active = _record(
+        task_type="resource.reset",
+        status=TaskRecordStatus.running,
+        created_at=T0,
+        payload={"vmid": 1},
+    )
+    history = _record(
+        task_type="resource.reset",
+        status=TaskRecordStatus.succeeded,
+        created_at=since + timedelta(days=1),
+        finished_at=since + timedelta(days=1),
+        payload={"vmid": 2},
+    )
+    session = _WindowSession(
+        primary=TaskRecord, active_rows=[active], history_rows=[history]
+    )
+    items = jobs_service._fetch_task_records(
+        session,  # type: ignore[arg-type]
+        user=_admin(),
+        since=since,
+        kind=JobKind.resource_reset,
+    )
+    assert {item.id for item in items} == {
+        f"resource_reset:{active.id}",
+        f"resource_reset:{history.id}",
+    }
+
+
+# ─── 歷史查詢依最近變動時間排序（真 SQLite）───────────────────────────────
+
+
+def _subset_session(*models: Any) -> Session:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(
+        engine, tables=[model.__table__ for model in models]
+    )
+    return Session(engine)
+
+
+def _sqlite_admin(email: str = "admin@example.com") -> User:
+    return User(email=email, hashed_password="x", role=UserRole.admin)
+
+
+def test_fetch_deletions_keeps_recently_completed_over_older_history() -> None:
+    now = datetime(2026, 7, 20, 9, 0, tzinfo=timezone.utc)
+    session = _subset_session(User, DeletionRequest)
+    owner = _sqlite_admin()
+    session.add(owner)
+    session.flush()
+    recent = DeletionRequest(
+        user_id=owner.id,
+        vmid=9001,
+        name="recent",
+        status=DeletionRequestStatus.completed,
+        created_at=now - timedelta(days=10),
+        completed_at=now,
+    )
+    fillers = [
+        DeletionRequest(
+            user_id=owner.id,
+            vmid=1000 + index,
+            name=f"filler-{index}",
+            status=DeletionRequestStatus.completed,
+            created_at=now - timedelta(days=5),
+            completed_at=now - timedelta(days=5),
+        )
+        for index in range(200)
+    ]
+    session.add_all([recent, *fillers])
+    session.commit()
+
+    items = jobs_service._fetch_deletions(
+        session, user=owner, since=now - timedelta(days=7)
+    )
+
+    assert len(items) == 200
+    assert f"deletion:{recent.id}" in {item.id for item in items}
+
+
+def test_fetch_vm_requests_keeps_recently_failed_over_older_history() -> None:
+    now = datetime(2026, 7, 10, 9, 5, tzinfo=timezone.utc)
+    session = _subset_session(User, VMRequest, TaskRecord)
+    owner = _sqlite_admin()
+    session.add(owner)
+    session.flush()
+    recent = VMRequest(
+        user_id=owner.id,
+        reason="lab",
+        resource_type="lxc",
+        hostname="recent",
+        status=VMRequestStatus.approved,
+        provisioning_status=VMProvisioningStatus.failed,
+        provisioning_error="Failed to execute provisioning: storage full",
+        created_at=datetime(2026, 7, 1, 9, 0, tzinfo=timezone.utc),
+        reviewed_at=datetime(2026, 7, 1, 9, 0, tzinfo=timezone.utc),
+        provisioning_started_at=datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc),
+    )
+    fillers = [
+        VMRequest(
+            user_id=owner.id,
+            reason="lab",
+            resource_type="lxc",
+            hostname=f"filler-{index}",
+            status=VMRequestStatus.rejected,
+            created_at=datetime(2026, 7, 5, 9, 0, tzinfo=timezone.utc),
+            reviewed_at=datetime(2026, 7, 5, 9, 0, tzinfo=timezone.utc),
+        )
+        for index in range(200)
+    ]
+    session.add_all([recent, *fillers])
+    session.commit()
+
+    items = jobs_service._fetch_vm_requests(
+        session, user=owner, since=now - timedelta(days=7)
+    )
+
+    assert len(items) == 200
+    assert f"vm_request:{recent.id}" in {item.id for item in items}
+
+
+# ─── 篩選值全都不認得時回空結果（L-530）───────────────────────────────────
+
+
+def test_aggregate_empty_kinds_returns_no_items(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def ok(session: Any, **kw: Any) -> list[Any]:
+        raise AssertionError("empty kinds should not fetch any source")
+
+    monkeypatch.setattr(jobs_service, "_FETCHERS", {JobKind.vm_request: ok})
+    assert (
+        jobs_service._aggregate_jobs(
+            session=_Session(),  # type: ignore[arg-type]
+            user=_admin(),
+            kinds=[],
+            since=T0,
+        )
+        == []
+    )
+
+
+def test_list_jobs_empty_statuses_returns_no_items(
+    fixed_jobs: list[JobItem],
+) -> None:
+    resp = jobs_service.list_jobs(
+        session=None,  # type: ignore[arg-type]
+        user=_admin(),
+        statuses=[],
+    )
+    assert resp.total == 0
+    assert resp.items == []
+    # active_count 仍反映全部任務，不受篩選影響
+    assert resp.active_count == 2
+
+
+# ─── 進行中超過 limit 時仍保留已結束任務（M-202）──────────────────────────
+
+
+def test_build_recent_keeps_finished_when_actives_exceed_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    finished = [
+        _job(JobStatus.completed, 100),
+        _job(JobStatus.failed, 99),
+        _job(JobStatus.completed, 98),
+    ]
+    actives = [_job(JobStatus.pending, minute) for minute in range(25, 0, -1)]
+    monkeypatch.setattr(
+        jobs_service,
+        "_aggregate_jobs",
+        lambda **kw: sorted(
+            [*finished, *actives], key=lambda j: j.updated_at, reverse=True
+        ),
+    )
+    resp = jobs_service._build_recent_for_user(
+        session=None,  # type: ignore[arg-type]
+        user=_admin(),
+        limit=20,
+        own_only=False,
+    )
+    assert resp.total == 28
+    assert resp.active_count == 25
+    assert len(resp.items) == 28
+    assert {j.id for j in finished} <= {j.id for j in resp.items}
+
+
+# ─── GPU 規格詳情 ───────────────────────────────────────────────────────────
+
+
+def test_detail_spec_change_gpu_includes_gpu_lists_and_target_node(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        spec_change_service,
+        "_gpu_labels",
+        lambda requests: {
+            "gpu-a": ("RTX 4090", {}),
+            "gpu-b": ("RTX 4090", {"nvidia-4": "NVIDIA H200-4C"}),
+            "gpu-c": ("H200", {}),
+        },
+    )
+    req = _spec(
+        change_type=SpecChangeType.gpu,
+        status=SpecChangeRequestStatus.approved,
+        applied_at=T0,
+        target_node="pve-b",
+    )
+    req.gpus = [
+        SpecChangeRequestGpu(
+            request_id=req.id,
+            side="current",
+            position=1,
+            mapping_id="gpu-b",
+            mdev_profile="nvidia-4",
+        ),
+        SpecChangeRequestGpu(
+            request_id=req.id,
+            side="current",
+            position=0,
+            mapping_id="gpu-a",
+            mdev_profile=None,
+        ),
+        SpecChangeRequestGpu(
+            request_id=req.id,
+            side="requested",
+            position=0,
+            mapping_id="gpu-c",
+            mdev_profile=None,
+        ),
+    ]
+    detail = jobs_service._detail_spec_change(
+        _Session(rows={SpecChangeRequest: [req]}),  # type: ignore[arg-type]
+        str(req.id),
+        _admin(),
+    )
+    assert detail.extra["current_gpus"] == [
+        {"mapping_id": "gpu-a", "mdev_profile": None, "label": "RTX 4090"},
+        {
+            "mapping_id": "gpu-b",
+            "mdev_profile": "nvidia-4",
+            "label": "RTX 4090 · NVIDIA H200-4C",
+        },
+    ]
+    assert detail.extra["requested_gpus"] == [
+        {"mapping_id": "gpu-c", "mdev_profile": None, "label": "H200"}
+    ]
+    assert detail.extra["target_node"] == "pve-b"
+
+
+def test_detail_spec_change_gpu_label_falls_back_to_mapping_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 型號查不到時 label 退回 mapping id；申請拿掉顯卡時 requested_gpus 仍是空清單
+    monkeypatch.setattr(spec_change_service, "_gpu_labels", lambda requests: {})
+    req = _spec(
+        change_type=SpecChangeType.gpu,
+        status=SpecChangeRequestStatus.approved,
+        applied_at=T0,
+    )
+    req.gpus = [
+        SpecChangeRequestGpu(
+            request_id=req.id,
+            side="current",
+            position=0,
+            mapping_id="gpu-a",
+            mdev_profile="nvidia-4",
+        )
+    ]
+    detail = jobs_service._detail_spec_change(
+        _Session(rows={SpecChangeRequest: [req]}),  # type: ignore[arg-type]
+        str(req.id),
+        _admin(),
+    )
+    assert detail.extra["current_gpus"] == [
+        {"mapping_id": "gpu-a", "mdev_profile": "nvidia-4", "label": "gpu-a · nvidia-4"}
+    ]
+    assert detail.extra["requested_gpus"] == []
+
+
+def test_detail_spec_change_non_gpu_has_no_gpu_extra() -> None:
+    req = _spec(
+        status=SpecChangeRequestStatus.approved,
+        applied_at=T0,
+        requested_cpu=4,
+    )
+    detail = jobs_service._detail_spec_change(
+        _Session(rows={SpecChangeRequest: [req]}),  # type: ignore[arg-type]
+        str(req.id),
+        _admin(),
+    )
+    assert "current_gpus" not in detail.extra
+    assert "requested_gpus" not in detail.extra
+    assert "target_node" not in detail.extra
+
+
+# ─── 任務詳情不外流克隆密碼（M-202）──────────────────────────────────────
+
+
+def test_detail_task_record_strips_clone_password_secrets() -> None:
+    owner_id = uuid.uuid4()
+    record = _record(
+        task_type="template.clone",
+        user_id=owner_id,
+        status=TaskRecordStatus.failed,
+        error="node storage full",
+        payload={
+            "hostname": "web-1",
+            "login_password_hash": "SECRET_HASH_123",
+            "login_password_enc": "SECRET_ENC_456",
+        },
+        result={"vmid": 101, "login_password_enc": "SECRET_ENC_789"},
+    )
+    session = _Session(
+        objects={
+            (TaskRecord, record.id): record,
+            (User, owner_id): SimpleNamespace(email="o@campus.edu"),
+        }
+    )
+    detail = jobs_service._detail_task_record(
+        session,  # type: ignore[arg-type]
+        str(record.id),
+        _student(owner_id),
+    )
+    assert detail.extra["payload"] == {"hostname": "web-1"}
+    # 學生看自己的詳情時，result 裡的 VMID 也不能出現
+    assert detail.extra["result"] == {}
+    serialized = detail.model_dump_json()
+    assert "SECRET_HASH_123" not in serialized
+    assert "SECRET_ENC_456" not in serialized
+    assert "SECRET_ENC_789" not in serialized
+
+
+def test_student_titles_and_details_hide_vmid() -> None:
+    # 非老師看自己的任務時，標題與詳情都不能洩漏 VMID
+    assert (
+        jobs_service._queue_task_title(
+            JobKind.resource_backup, {"vmid": 101}, show_vmid=False
+        )
+        == "備份"
+    )
+    assert (
+        jobs_service._spec_change_to_job(_spec(), show_vmid=False).title
+        == "規格變更（cpu）"
+    )
+    assert jobs_service._deletion_to_job(_deletion(), show_vmid=False).title == "刪除"
+    backup = jobs_service._task_record_to_job(
+        _record(task_type="resource.backup", payload={"vmid": 101}),
+        show_vmid=False,
+    )
+    assert backup.title == "備份"
+
+    owner_id = uuid.uuid4()
+    record = _record(
+        task_type="resource.backup",
+        user_id=owner_id,
+        status=TaskRecordStatus.succeeded,
+        payload={"vmid": 101, "node": "pve1"},
+        result={"vmid": 101, "detail": {"resource_vmid": 101, "ok": True}},
+    )
+    record.resource_vmid = 101
+    session = _Session(
+        objects={
+            (TaskRecord, record.id): record,
+            (User, owner_id): SimpleNamespace(email="o@campus.edu"),
+        }
+    )
+    detail = jobs_service._detail_task_record(
+        session,  # type: ignore[arg-type]
+        str(record.id),
+        _student(owner_id),
+    )
+    assert detail.item.title == "備份"
+    assert "resource_vmid" not in detail.extra
+    assert detail.extra["payload"] == {"node": "pve1"}
+    assert detail.extra["result"] == {"detail": {"ok": True}}
+    assert "101" not in detail.model_dump_json()
+
+    admin_detail = jobs_service._detail_task_record(
+        session,  # type: ignore[arg-type]
+        str(record.id),
+        _admin(),
+    )
+    assert admin_detail.item.title == "備份：VMID 101"
+    assert admin_detail.extra["resource_vmid"] == 101
+    assert admin_detail.extra["payload"]["vmid"] == 101
+
+
+def test_rejected_and_awaiting_apply_are_not_failed_or_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jobs_service, "_now", lambda: T0 + timedelta(minutes=31))
+    # 駁回與等申請人套用都是正常流程，不能算成緊急的 failed／blocked
+    assert (
+        jobs_service._vm_request_to_job(
+            _vm_request(status=VMRequestStatus.rejected, vmid=None)
+        ).status
+        == JobStatus.rejected
+    )
+    assert (
+        jobs_service._spec_change_job_status(
+            _spec(status=SpecChangeRequestStatus.rejected)
+        )[0]
+        == JobStatus.rejected
+    )
+    assert (
+        jobs_service._spec_change_job_status(
+            _spec(status=SpecChangeRequestStatus.approved)
+        )[0]
+        == JobStatus.pending
+    )
+    # 套用中斷仍是 blocked，首頁 failed／blocked 查詢才會列出它
+    assert (
+        jobs_service._spec_change_to_job(
+            _spec(
+                status=SpecChangeRequestStatus.approved,
+                apply_started_at=T0,
+                apply_error=None,
+            )
+        ).status
+        == JobStatus.blocked
+    )
+
+
+def test_job_detail_has_no_output_field() -> None:
+    # 詳情永遠沒有 output 內容，schema 不該保留這個永遠是 None 的欄位
+    assert "output" not in JobDetail.model_fields

@@ -17,6 +17,7 @@ from app.domain.placement.models import (
 )
 from app.domain.placement.schemas import (
     NodeCapacity,
+    NodeSnapshot,
     PlacementDecision,
     PlacementRequest,
 )
@@ -110,6 +111,24 @@ def test_parse_resource_snapshots_keeps_allocated_spec() -> None:
         (2, 512 * 1024**2),
         (0, 0),
     ]
+
+
+def test_build_node_capacities_cpu_headroom_uses_fractional_overcommit_total() -> None:
+    """超賣倍率跨過整數核時，可分配 vCPU 不得反而變少。
+
+    1 核節點、主機自身用掉 0.5 核：倍率 1.99 的保留量應以 1.99 而非
+    ``int(1.99)`` 計算（1.291 vCPU），倍率 2.0 時為 1.3 vCPU。
+    """
+    node = NodeSnapshot(node="pve1", status="online", maxcpu=1, cpu_ratio=0.5)
+    low, high = (
+        advisor.build_node_capacities(
+            nodes=[node], resources=[], gpu_used={}, cpu_overcommit_ratio=ratio
+        )[0]
+        for ratio in (1.99, 2.0)
+    )
+    assert low.allocatable_cpu_cores == pytest.approx(1.291)
+    assert high.allocatable_cpu_cores == pytest.approx(1.3)
+    assert high.allocatable_cpu_cores >= low.allocatable_cpu_cores
 
 
 def test_build_warnings_all_branches() -> None:
@@ -220,6 +239,27 @@ def test_node_balance_score_zero_totals() -> None:
     node = _capacity(total_cpu_cores=0.0, total_memory_bytes=0, total_disk_bytes=0)
     # 總量 0 時以 max(...,1) 當分母，份額為 0
     assert node_balance_score(node, tuning=_tuning()) == 0.0
+
+
+def test_node_balance_score_memory_share_clamped_at_one_has_no_overflow_term() -> None:
+    """可分配記憶體夾在 0 時 memory_share 最高 1.0，不應再套超量懲罰。
+
+    超量懲罰改由「已用 + 本次需求」的 placement_sort_key 負責；這裡只驗證
+    node_balance_score 不因 memory_overflow_weight 變化而改變分數。
+    """
+    node = _capacity(
+        total_cpu_cores=4.0,
+        allocatable_cpu_cores=4.0,
+        total_memory_bytes=8 * 1024**3,
+        allocatable_memory_bytes=0,
+        total_disk_bytes=100 * 1024**3,
+        allocatable_disk_bytes=100 * 1024**3,
+    )
+    assert node_balance_score(
+        node, tuning=_tuning(memory_overflow_weight=0.0)
+    ) == pytest.approx(
+        node_balance_score(node, tuning=_tuning(memory_overflow_weight=5.0))
+    )
 
 
 # ---------------------------------------------------------------- schemas

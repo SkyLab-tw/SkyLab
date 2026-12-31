@@ -17,8 +17,33 @@ def device_codes(monkeypatch):
             self[code] = value
             self.last_ttl = ttl_seconds
 
+        def get(self, code):
+            # 讀取回傳副本：核准／拒絕用讀到的那份去比對，存起來的紀錄
+            # 不可被呼叫端順手改掉，否則比對永遠通過
+            value = super().get(code)
+            return dict(value) if value is not None else None
+
         def delete(self, code):
             self.pop(code, None)
+
+        def compare_and_set(self, code, expected, value, ttl_seconds=None):
+            # 只在目前值等於讀到的那份時才寫入；已被別人改掉或已消失就
+            # 回 False 讓呼叫端重新讀取，不可永遠成功
+            current = super().get(code)
+            if current is None or current != expected:
+                return False
+            self[code] = dict(value)
+            self.last_ttl = ttl_seconds
+            return True
+
+        def pop_approved(self, code):
+            # 只取走已核准（token 不是 None）的紀錄；待核准與已拒絕的
+            # 要保留，讓桌面端能繼續輪詢
+            entry = super().get(code)
+            if entry is None or entry.get("token") is None:
+                return None
+            self.pop(code, None)
+            return dict(entry)
 
     codes = Codes()
     codes["pending"] = {"token": None, "created_at": time.time() - 30}
@@ -71,6 +96,46 @@ def test_deny_unknown_or_expired_device(device_codes):
         )
     assert error.value.status_code == 410
     assert "pending" not in device_codes
+
+
+def test_deny_loses_the_race_when_another_request_approves_first(device_codes, monkeypatch):
+    """核准與拒絕共用同一組 code 時，拒絕用讀到的那份做條件更新；
+    中間被別人核准，條件更新比對失敗、拒絕不能寫入，重新讀取後回 409。"""
+    real_compare_and_set = device_codes.compare_and_set
+    races = []
+
+    def approve_first(code, expected, value, ttl_seconds=None):
+        if not races:
+            races.append(code)
+            # 另一個請求先核准：存起來的紀錄已不是拒絕讀到的那份
+            device_codes[code]["token"] = "approved-token"
+        return real_compare_and_set(code, expected, value, ttl_seconds=ttl_seconds)
+
+    monkeypatch.setattr(device_codes, "compare_and_set", approve_first)
+    with pytest.raises(HTTPException) as error:
+        desktop_client.deny_device_code(
+            DeviceApproveRequest(device_code="pending"), None
+        )
+    assert error.value.status_code == 409
+    assert device_codes["pending"]["token"] == "approved-token"
+    assert "denied" not in device_codes["pending"]
+
+
+def test_pop_approved_only_takes_approved_entries(device_codes):
+    """只取走已核准的紀錄；待核准與已拒絕的要保留，讓桌面端能繼續輪詢。"""
+    assert device_codes.pop_approved("pending") is None
+    assert "pending" in device_codes
+
+    device_codes["pending"]["denied"] = True
+    assert device_codes.pop_approved("pending") is None
+    assert "pending" in device_codes
+
+    device_codes["pending"].pop("denied")
+    device_codes["pending"]["token"] = "approved-token"
+    taken = device_codes.pop_approved("pending")
+    assert taken["token"] == "approved-token"
+    assert "pending" not in device_codes
+    assert device_codes.pop_approved("pending") is None
 
 
 def _write(path: Path) -> Path:

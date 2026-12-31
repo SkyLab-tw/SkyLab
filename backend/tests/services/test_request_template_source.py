@@ -188,6 +188,25 @@ def test_a_template_request_keeps_the_requested_cpu_and_memory() -> None:
     )
 
 
+def test_below_template_cpu_and_memory_are_not_raised_to_the_floor() -> None:
+    """申請值低於範本預設時，CPU 與記憶體仍由申請者決定，只有磁碟套下限。"""
+    template = make_template(
+        visibility=VMTemplateVisibility.global_,
+        default_cores=4,
+        default_memory=8192,
+        default_disk=40,
+    )
+    request_in = _catalog_request(cores=2, memory=2048, disk_size=20)
+
+    vm_request_service._apply_template_floor(request_in, template)
+
+    assert (request_in.cores, request_in.memory, request_in.disk_size) == (
+        2,
+        2048,
+        40,
+    )
+
+
 def test_disk_cannot_be_smaller_than_the_template() -> None:
     template = make_template(visibility=VMTemplateVisibility.global_, default_disk=40)
     request_in = _catalog_request(disk_size=20)

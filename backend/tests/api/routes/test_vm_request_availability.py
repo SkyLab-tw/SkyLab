@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
+from sqlmodel import Session, select
 
 from app.core.config import settings
 from app.domain.placement.schemas import NodeCapacity, PlacementDecision, PlacementPlan
+from app.models import VMRequest
 from app.services.vm import vm_request_availability_service
 
 
@@ -33,11 +36,22 @@ def _fake_capacities() -> list[NodeCapacity]:
     ]
 
 
-def _patch_availability(monkeypatch: MonkeyPatch) -> None:
+def _patch_availability(monkeypatch: MonkeyPatch) -> list:
+    """固定叢集容量與資料庫衍生的壓力係數，回傳 build_plan 收到過的請求清單。
+
+    待審壓力與逐小時需求都從資料庫的全部申請統計（不看時段），不固定下來時，
+    上一支測試留下的待審申請就會把每個時段標成 limited，結果取決於資料庫
+    裡累積了多少舊申請。
+    """
     monkeypatch.setattr(
         vm_request_availability_service.placement_support,
         "load_cluster_state",
         lambda: ([], []),
+    )
+    monkeypatch.setattr(
+        vm_request_availability_service.placement_support,
+        "load_cluster_state_with_pool_keys",
+        lambda: ([], [], set()),
     )
     monkeypatch.setattr(
         vm_request_availability_service.placement_support,
@@ -49,6 +63,18 @@ def _patch_availability(monkeypatch: MonkeyPatch) -> None:
         "decide_resource_type",
         lambda request: ("lxc", "Prefer LXC for this request."),
     )
+    monkeypatch.setattr(
+        vm_request_availability_service,
+        "_pending_pressure_ratio",
+        lambda **kwargs: 0.0,
+    )
+    monkeypatch.setattr(
+        vm_request_availability_service,
+        "_load_hourly_demand_profile",
+        lambda **kwargs: dict.fromkeys(range(24), 0.0),
+    )
+
+    captured_requests: list = []
 
     def fake_plan(
         *,
@@ -58,7 +84,8 @@ def _patch_availability(monkeypatch: MonkeyPatch) -> None:
         resource_type_reason,
         **kwargs,
     ):
-        del request, node_capacities, effective_resource_type, resource_type_reason, kwargs
+        captured_requests.append(request)
+        del node_capacities, effective_resource_type, resource_type_reason, kwargs
         return PlacementPlan(
             feasible=True,
             requested_resource_type="lxc",
@@ -90,6 +117,8 @@ def _patch_availability(monkeypatch: MonkeyPatch) -> None:
         "build_plan",
         fake_plan,
     )
+    return captured_requests
+
 
 def test_preview_availability_returns_hourly_suggestions(
     client: TestClient,
@@ -122,42 +151,77 @@ def test_preview_availability_returns_hourly_suggestions(
 def test_existing_request_availability_uses_request_id(
     client: TestClient,
     normal_user_token_headers: dict[str, str],
+    superuser_token_headers: dict[str, str],
+    db: Session,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    _patch_availability(monkeypatch)
+    captured_requests = _patch_availability(monkeypatch)
 
     start_at = datetime.now(tz=timezone.utc) + timedelta(hours=1)
     end_at = start_at + timedelta(hours=2)
-    create_response = client.post(
-        f"{settings.API_V1_STR}/vm-requests/",
-        headers=normal_user_token_headers,
-        json={
-            "reason": "Need a container for class project testing.",
-            "resource_type": "lxc",
-            "hostname": "class-project-box",
-            "cores": 2,
-            "memory": 2048,
-            "password": "strongpass123",
-            "storage": "local-lvm",
-            "ostemplate": "local:vztmpl/debian-12-standard.tar.zst",
-            "rootfs_size": 16,
-            "mode": "scheduled",
-            "start_at": start_at.isoformat(),
-            "end_at": end_at.isoformat(),
-        },
-    )
-    assert create_response.status_code == 200
-    request_id = create_response.json()["id"]
+    request_id = None
+    try:
+        create_response = client.post(
+            f"{settings.API_V1_STR}/vm-requests/",
+            headers=normal_user_token_headers,
+            json={
+                "reason": "Need a container for class project testing.",
+                "resource_type": "lxc",
+                "hostname": "class-project-box",
+                "cores": 2,
+                "memory": 2048,
+                "password": "strongpass123",
+                "storage": "local-lvm",
+                "ostemplate": "local:vztmpl/debian-12-standard.tar.zst",
+                "rootfs_size": 16,
+                "mode": "scheduled",
+                "start_at": start_at.isoformat(),
+                "end_at": end_at.isoformat(),
+            },
+        )
+        assert create_response.status_code == 200
+        request_id = create_response.json()["id"]
 
-    response = client.get(
-        f"{settings.API_V1_STR}/vm-requests/{request_id}/availability",
-        headers=normal_user_token_headers,
-    )
+        # 管理員查詢才走 detail 模式（會呼叫 build_plan 並回傳節點快照）；
+        # 身分仍取申請擁有者，所以 summary.role 應是學生而非管理員。
+        response = client.get(
+            f"{settings.API_V1_STR}/vm-requests/{request_id}/availability",
+            headers=superuser_token_headers,
+        )
 
-    assert response.status_code == 200
-    data = response.json()
-    assert data["summary"]["role"] == "student"
-    assert len(data["days"]) == 7
+        assert response.status_code == 200
+        data = response.json()
+        assert data["summary"]["role"] == "student"
+        assert len(data["days"]) == 7
+        # 申請的規格必須原樣帶進選點請求，否則月曆會用錯誤規格計算。
+        assert captured_requests
+        for placement_request in captured_requests:
+            assert placement_request.resource_type == "lxc"
+            assert placement_request.cpu_cores == 2
+            assert placement_request.memory_mb == 2048
+            assert placement_request.disk_gb == 16
+            assert placement_request.instance_count == 1
+            assert (
+                placement_request.ostemplate
+                == "local:vztmpl/debian-12-standard.tar.zst"
+            )
+        # 節點快照的 vm_stack 要出現這張申請的主機名稱。
+        assert any(
+            item["name"] == "class-project-box" and item["pending"]
+            for slot in data["recommended_slots"]
+            for snapshot in slot["node_snapshots"]
+            for item in snapshot["vm_stack"]
+        )
+    finally:
+        # 刪掉自己建立的待審申請，否則它會留在資料庫累積待審壓力，
+        # 同一個資料庫重跑時把其他可用性測試的結果推成 limited。
+        if request_id is not None:
+            leftover = db.exec(
+                select(VMRequest).where(VMRequest.id == uuid.UUID(request_id))
+            ).first()
+            if leftover is not None:
+                db.delete(leftover)
+                db.commit()
 
 
 def _preview(client: TestClient, headers: dict[str, str], **extra) -> dict:

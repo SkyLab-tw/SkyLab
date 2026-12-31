@@ -141,15 +141,15 @@ def test_flow_text_keys_are_unique() -> None:
 
 @given(flow=st.sampled_from(ALL_FLOWS), lang=languages)
 def test_localizing_a_flow_changes_only_its_card_text(flow: flows.NavigationFlow, lang: str) -> None:
-    """換語言只換卡片上的標題與步驟文字：流程 id、摘要、關鍵字、可見範圍、步驟數與每一步要去的
+    """換語言只換卡片上的標題與步驟文字：流程 id、摘要、可見範圍、步驟數與每一步要去的
     頁面、帶的狀態、動作都不變；任何語言（含不支援的）都不會顯示原始翻譯鍵。
 
     Regression: 844e254d／28b3266e 流程卡片與頁面按鈕照介面語言顯示，找不到翻譯沿用中文。
     """
     localized_flow = flows.localize_flow(flow, lang)
     assert (
-        localized_flow.flow_id, localized_flow.summary, localized_flow.keywords, localized_flow.access
-    ) == (flow.flow_id, flow.summary, flow.keywords, flow.access)
+        localized_flow.flow_id, localized_flow.summary, localized_flow.access
+    ) == (flow.flow_id, flow.summary, flow.access)
     assert len(localized_flow.steps) == len(flow.steps)
     for before, after in zip(flow.steps, localized_flow.steps, strict=True):
         assert (after.path, after.state, after.action) == (before.path, before.state, before.action)

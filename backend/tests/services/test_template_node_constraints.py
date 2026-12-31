@@ -213,12 +213,38 @@ class TestAllowedTemplateNodes:
         monkeypatch.setattr(
             placement_support.gpu_service,
             "get_gpu_node_counts",
-            lambda mapping_id=None: {"pve202": 2, "pve203": 1},
+            lambda mapping_id=None, **_kwargs: {"pve202": 2, "pve203": 1},
         )
         request = PlacementRequest(resource_type="lxc", ostemplate=GPU_VOLID)
         assert placement_support.allowed_template_nodes_for_request(request) == {
             "pve202"
         }
+
+    def test_gpu_lookup_timeout_keeps_template_nodes(self, monkeypatch):
+        """GPU 清單暫時讀不到時放行：不可把讀不到當成沒有有 GPU 的節點。"""
+        monkeypatch.setattr(placement_support.gpu_service, "_gpu_node_counts_cache", {})
+        monkeypatch.setattr(
+            placement_support,
+            "_template_node_info",
+            lambda _key: ({"n1"}, True, None),
+        )
+        monkeypatch.setattr(
+            placement_support.gpu_service,
+            "iter_connection_clients",
+            lambda: [(1, "client-1")],
+        )
+        monkeypatch.setattr(
+            placement_support.gpu_service,
+            "list_connection_keys",
+            lambda: [1],
+        )
+
+        def _timeout(_proxmox):
+            raise TimeoutError("timed out")
+
+        monkeypatch.setattr(placement_support.gpu_service, "list_pci_mappings", _timeout)
+        request = PlacementRequest(resource_type="lxc", ostemplate=GPU_VOLID)
+        assert placement_support.allowed_template_nodes_for_request(request) == {"n1"}
 
     def test_gpu_marked_vm_template_with_mapping_skips_gpu_narrowing(
         self, monkeypatch

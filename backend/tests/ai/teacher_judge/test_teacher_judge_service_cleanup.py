@@ -163,35 +163,40 @@ def test_message_context_appends_attachments_only_when_present(
 def test_target_ip_resolver_writes_live_ip_back_through_sync_ip_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    writes: list[tuple[int, str]] = []
-    rollbacks: list[bool] = []
+    # 即時 IP 寫回改由 sync_ip_cache 經獨立短交易處理，不再經
+    # update_ip_address 寫進呼叫端的 session（寫入失敗也不 rollback 呼叫端，
+    # 那部分由 tests/services/test_topology_ip_cache_recovery.py 驗證）。
+    # 這裡只驗證 resolver 把去空白後的即時 IP 交給 sync_ip_cache 寫回，
+    # 並照原樣回傳。
+    writes: list[tuple[int, str | None]] = []
 
     monkeypatch.setattr(
         target_ip_resolver.resource_repo,
         "get_cached_ip_address",
         lambda **_: None,
     )
-
-    def failing_update(*, session: Any, vmid: int, ip_address: str) -> None:
-        writes.append((vmid, ip_address))
-        raise RuntimeError("db down")
-
     monkeypatch.setattr(
-        target_ip_resolver.resource_repo, "update_ip_address", failing_update
+        target_ip_resolver.resource_repo,
+        "get_allocated_ip_address",
+        lambda **_: None,
     )
+
+    def fake_sync(*, session: Any, vmid: int, live_ip: str | None) -> str | None:
+        writes.append((vmid, live_ip))
+        return live_ip
+
+    monkeypatch.setattr(target_ip_resolver.resource_repo, "sync_ip_cache", fake_sync)
     monkeypatch.setattr(
         target_ip_resolver.proxmox_ops,
         "get_ip_address",
         lambda node, vmid, resource_type: " 10.0.0.5 ",
     )
-    fake_session: Any = SimpleNamespace(rollback=lambda: rollbacks.append(True))
 
     ip = target_ip_resolver.resolve_target_ip_address(
-        session=fake_session,
+        session=SimpleNamespace(),
         vmid=101,
         live_resource={"node": "pve1", "type": "qemu"},
     )
 
     assert ip == "10.0.0.5"
     assert writes == [(101, "10.0.0.5")]
-    assert rollbacks == [True]

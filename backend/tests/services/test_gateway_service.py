@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,109 +57,264 @@ def test_only_nginx_config_is_exposed_for_editing() -> None:
     assert gateway_service._systemd_unit("nginx") == "nginx"
 
 
-def test_parse_detected_service_versions() -> None:
-    # nginx -v 只印上游版本；是否有更新要比 apt 的 Installed 與 Candidate 完整版本
-    nginx_info = gateway_service._build_service_version_info(
-        service="nginx",
-        version_output="nginx version: nginx/1.26.3",
-        installed_version="1.26.3-3+deb13u1",
-        candidate_version="1.26.3-3+deb13u1",
-    )
-    wireguard_info = gateway_service._build_service_version_info(
-        service="wireguard",
-        version_output="wireguard-tools v1.0.20210914 - https://git.zx2c4.com/wireguard-tools/",
-        candidate_version=None,
-    )
+def test_forward_port_sync_command_replaces_old_rules() -> None:
+    # 舊範圍的規則要先刪掉，否則只加新規則會讓舊範圍一直放行
+    command = gateway_service.build_forward_port_sync_command(40000, 49999)
 
-    assert nginx_info.current_version == "1.26.3-3+deb13u1"
-    assert nginx_info.target_version == "1.26.3-3+deb13u1"
-    assert nginx_info.update_available is False
-    assert nginx_info.source == "apt candidate"
-    assert wireguard_info.current_version == "1.0.20210914"
-    assert wireguard_info.target_version is None
-    assert wireguard_info.update_available is None
-    assert wireguard_info.source == "detected only"
+    assert 'ufw allow "40000:49999/tcp" comment "SkyLab port forwarding"' in command
+    assert 'ufw allow "40000:49999/udp" comment "SkyLab port forwarding"' in command
+    assert 'ufw --force delete "$rule_number"' in command
+    assert "sort -rn" in command
+    assert 'echo "SYNCED 40000:49999"' in command
+    assert command.index('ufw --force delete') < command.index('ufw allow "40000:49999/tcp"')
 
 
-def test_debian_security_update_counts_as_update() -> None:
-    info = gateway_service._build_service_version_info(
-        service="nginx",
-        version_output="nginx version: nginx/1.26.3",
-        installed_version="1.26.3-3+deb13u1",
-        candidate_version="1.26.3-3+deb13u2",
+def test_forward_port_sync_command_keeps_out_of_range_ports() -> None:
+    command = gateway_service.build_forward_port_sync_command(
+        40000,
+        49999,
+        [(30001, "udp"), (30000, "tcp"), (40010, "tcp"), (30000, "tcp")],
     )
 
-    assert info.current_version == "1.26.3-3+deb13u1"
-    assert info.target_version == "1.26.3-3+deb13u2"
-    assert info.update_available is True
+    assert 'ufw allow "40000:49999/tcp" comment "SkyLab port forwarding"' in command
+    assert 'ufw allow "40000:49999/udp" comment "SkyLab port forwarding"' in command
+    assert 'ufw allow "30000/tcp" comment "SkyLab port forwarding"' in command
+    assert 'ufw allow "30001/udp" comment "SkyLab port forwarding"' in command
+    # 落在新範圍內的 port 已由範圍放行，不重複放行
+    assert 'ufw allow "40010' not in command
+    # 外層指令有 root 與 sudo 兩支分支，各含一份 inner 腳本；同一筆只放行一次
+    assert command.count('ufw allow "30000/tcp"') == 2
+    # reserved ports 要含新範圍與範圍外仍在用的 port
+    assert "net.ipv4.ip_local_reserved_ports = 40000-49999,30000,30001" in command
+    assert (
+        'sysctl -w "net.ipv4.ip_local_reserved_ports=40000-49999,30000,30001"'
+        in command
+    )
+    assert "91-skylab-forward-ports.conf" in command
 
 
-def test_unknown_apt_install_state_does_not_guess_an_update() -> None:
-    # 不是 apt 裝的（或查不到）時，不拿 nginx -v 的版本去比 apt 的 Candidate
-    info = gateway_service._build_service_version_info(
-        service="nginx",
-        version_output="nginx version: nginx/1.26.3",
-        installed_version=None,
-        candidate_version="1.26.3-3+deb13u1",
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def test_forward_port_sync_command_is_valid_bash() -> None:
+    command = gateway_service.build_forward_port_sync_command(
+        40000, 49999, [(30000, "tcp"), (30001, "udp")]
+    )
+    result = subprocess.run(
+        ["bash", "-n", "-c", command], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_forward_port_sync_command_without_extras_only_allows_new_range() -> None:
+    command = gateway_service.build_forward_port_sync_command(40000, 49999)
+
+    assert 'ufw allow "40000:49999/tcp" comment "SkyLab port forwarding"' in command
+    assert 'ufw allow "40000:49999/udp" comment "SkyLab port forwarding"' in command
+    assert "net.ipv4.ip_local_reserved_ports = 40000-49999" in command
+    assert 'sysctl -w "net.ipv4.ip_local_reserved_ports=40000-49999"' in command
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        (("not-a-port", "tcp"),),
+        ((30000, "sctp"),),
+        ((0, "tcp"),),
+        ((70000, "tcp"),),
+        (("30000", "tcp"),),
+        ((30000,),),
+    ],
+)
+def test_forward_port_sync_command_rejects_invalid_extra_ports(extra) -> None:
+    with pytest.raises(ValueError):
+        gateway_service.build_forward_port_sync_command(40000, 49999, extra)
+
+
+def test_gateway_installer_replaces_forwarding_rules_on_reinstall() -> None:
+    gateway_dir = Path(__file__).resolve().parents[3] / "gateway"
+    script = (gateway_dir / "install.sh").read_text(encoding="utf-8")
+
+    assert 'ufw --force delete "$rule_number"' in script
+    assert script.index('# SkyLab port forwarding[[:space:]]*$') < script.index(
+        'ufw allow "${FORWARD_PORT_RANGE}/${proto}"'
     )
 
-    assert info.current_version == "1.26.3"
-    assert info.target_version == "1.26.3-3+deb13u1"
-    assert info.update_available is None
+
+def test_gateway_installer_reserves_forward_port_range() -> None:
+    # 配號池與臨時 port 範圍重疊：要寫進 ip_local_reserved_ports，
+    # 否則 Gateway 自己的連線先佔住 port，nginx 綁不到卻 reload 靜默成功
+    gateway_dir = Path(__file__).resolve().parents[3] / "gateway"
+    script = (gateway_dir / "install.sh").read_text(encoding="utf-8")
+
+    assert "ip_local_reserved_ports" in script
+    assert "91-skylab-forward-ports.conf" in script
+    assert 'forward_start="${FORWARD_PORT_RANGE%%:*}"' in script
+    assert 'forward_end="${FORWARD_PORT_RANGE##*:}"' in script
 
 
-def test_parse_apt_policy_reads_installed_and_candidate() -> None:
-    output = "\n".join(
-        [
-            "nginx:",
-            "  Installed: 1.26.3-3+deb13u1",
-            "  Candidate: 1.26.3-3+deb13u2",
-            "  Version table:",
-            "     1.26.3-3+deb13u2 500",
-            "        500 http://security.debian.org/debian-security trixie-security/main amd64 Packages",
-            " *** 1.26.3-3+deb13u1 100",
-            "        100 /var/lib/dpkg/status",
-        ]
+def test_privileged_command_uses_sudo_for_non_root() -> None:
+    command = gateway_service.privileged_command("systemctl restart nginx")
+    assert 'if [ "$(id -u)" = 0 ]' in command
+    assert "sudo -n" in command
+    assert "bash -c" in command
+    assert "systemctl restart nginx" in command
+
+
+def test_service_control_uses_privileged_command(monkeypatch) -> None:
+    seen: list[str] = []
+
+    def fake_exec_command(_client, command: str, *, timeout=None):
+        seen.append(command)
+        return 0, "active\n", ""
+
+    class _Client:
+        def close(self) -> None:
+            return None
+
+    config = SimpleNamespace(host="gw", ssh_port=22, ssh_user="debian")
+    monkeypatch.setattr(gateway_service, "exec_command", fake_exec_command)
+    monkeypatch.setattr(
+        gateway_service, "_get_credentials", lambda _session: (config, "key")
+    )
+    monkeypatch.setattr(gateway_service, "make_client", lambda *a, **k: _Client())
+
+    ok, _ = gateway_service.control_service(object(), "nginx", "restart")
+
+    assert ok is True
+    assert any("sudo -n" in command for command in seen)
+    assert any("systemctl stop" in command for command in seen)
+
+
+def test_read_service_config_sets_sftp_channel_timeout(monkeypatch) -> None:
+    class _Handle:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b"events {}\n"
+
+    class _Channel:
+        def __init__(self) -> None:
+            self.timeouts: list[float] = []
+
+        def settimeout(self, seconds: float) -> None:
+            self.timeouts.append(seconds)
+
+    channel = _Channel()
+
+    class _Sftp:
+        def get_channel(self) -> _Channel:
+            return channel
+
+        def open(self, _path: str, _mode: str) -> _Handle:
+            return _Handle()
+
+        def close(self) -> None:
+            return None
+
+    class _Client:
+        def open_sftp(self) -> _Sftp:
+            return _Sftp()
+
+    config = SimpleNamespace(host="gw", ssh_port=22, ssh_user="root")
+    monkeypatch.setattr(
+        gateway_service, "_get_credentials", lambda _session: (config, "key")
     )
 
-    assert gateway_service._parse_apt_policy(output) == (
-        "1.26.3-3+deb13u1",
-        "1.26.3-3+deb13u2",
+    @contextmanager
+    def fake_ssh(_config, _key):
+        yield _Client()
+
+    monkeypatch.setattr(gateway_service, "_ssh_client", fake_ssh)
+
+    assert gateway_service.read_service_config(object(), "nginx") == "events {}\n"
+    assert channel.timeouts == [gateway_service._SFTP_READ_TIMEOUT_SECONDS]
+
+
+def _fake_gateway_config() -> SimpleNamespace:
+    return SimpleNamespace(
+        host="10.0.0.2", ssh_port=22, ssh_user="root", encrypted_private_key="enc"
     )
-    assert gateway_service._parse_apt_policy(
-        "nginx:\n  Installed: (none)\n  Candidate: 1:1.26.3-3\n"
-    ) == (None, "1:1.26.3-3")
-    assert gateway_service._parse_apt_policy("") == (None, None)
 
 
-def test_service_versions_compare_full_apt_versions(monkeypatch) -> None:
+def test_sync_forward_port_range_applies_new_range(monkeypatch) -> None:
     commands: list[str] = []
 
     def fake_exec(_client, command: str, **_kwargs) -> tuple[int, str, str]:
         commands.append(command)
-        if command.startswith("nginx -v"):
-            return 0, "nginx version: nginx/1.26.3\n", ""
-        if "apt-cache policy" in command:
-            return (
-                0,
-                "nginx:\n  Installed: 1.26.3-3+deb13u1\n  Candidate: 1.26.3-3+deb13u2\n",
-                "",
-            )
-        return 0, "wireguard-tools v1.0.20210914\n", ""
+        return 0, "SYNCED 40000:49999\n", ""
 
     @contextmanager
-    def fake_client(_session):
+    def fake_ssh(_config, _key):
         yield object()
 
-    monkeypatch.setattr(gateway_service, "gateway_client", fake_client)
+    monkeypatch.setattr(gateway_service, "_ssh_client", fake_ssh)
     monkeypatch.setattr(gateway_service, "_exec", fake_exec)
 
-    result = gateway_service.get_service_versions(session=object())
+    from app.repositories import gateway_config as gw_repo
+    from app.repositories import nat_rule as nat_rule_repo
 
-    nginx = next(item for item in result.items if item.service == "nginx")
-    assert nginx.update_available is True
-    assert nginx.current_version == "1.26.3-3+deb13u1"
-    assert any(command.startswith("LC_ALL=C apt-cache policy") for command in commands)
+    monkeypatch.setattr(gw_repo, "get_gateway_config", lambda _s: _fake_gateway_config())
+    monkeypatch.setattr(gw_repo, "get_decrypted_private_key", lambda _c: "pem")
+    monkeypatch.setattr(
+        nat_rule_repo,
+        "list_rules",
+        lambda _s: [
+            SimpleNamespace(external_port=30000, protocol="tcp"),
+            SimpleNamespace(external_port=30001, protocol="udp"),
+            SimpleNamespace(external_port=40010, protocol="tcp"),
+        ],
+    )
+
+    assert gateway_service.sync_forward_port_range(object(), 40000, 49999) is True
+    assert len(commands) == 1
+    assert "40000:49999" in commands[0]
+    assert 'ufw allow "30000/tcp" comment "SkyLab port forwarding"' in commands[0]
+    assert 'ufw allow "30001/udp" comment "SkyLab port forwarding"' in commands[0]
+    assert 'ufw allow "40010' not in commands[0]
+    assert "net.ipv4.ip_local_reserved_ports = 40000-49999,30000,30001" in commands[0]
+
+
+def test_sync_forward_port_range_skips_when_gateway_not_configured(monkeypatch) -> None:
+    from app.repositories import gateway_config as gw_repo
+
+    monkeypatch.setattr(gw_repo, "get_gateway_config", lambda _s: None)
+
+    assert gateway_service.sync_forward_port_range(object(), 40000, 49999) is False
+
+
+def test_sync_forward_port_range_rejects_bad_range() -> None:
+    from app.exceptions import BadRequestError
+
+    with pytest.raises(BadRequestError):
+        gateway_service.sync_forward_port_range(object(), 80, 90)
+    with pytest.raises(BadRequestError):
+        gateway_service.sync_forward_port_range(object(), 50000, 40000)
+
+
+def test_sync_forward_port_range_raises_on_remote_failure(monkeypatch) -> None:
+    @contextmanager
+    def fake_ssh(_config, _key):
+        yield object()
+
+    def fake_exec(_client, _command: str, **_kwargs) -> tuple[int, str, str]:
+        return 1, "", "ufw: command failed"
+
+    monkeypatch.setattr(gateway_service, "_ssh_client", fake_ssh)
+    monkeypatch.setattr(gateway_service, "_exec", fake_exec)
+
+    from app.exceptions import UpstreamServiceError
+    from app.repositories import gateway_config as gw_repo
+    from app.repositories import nat_rule as nat_rule_repo
+
+    monkeypatch.setattr(gw_repo, "get_gateway_config", lambda _s: _fake_gateway_config())
+    monkeypatch.setattr(gw_repo, "get_decrypted_private_key", lambda _c: "pem")
+    monkeypatch.setattr(nat_rule_repo, "list_rules", lambda _s: [])
+
+    with pytest.raises(UpstreamServiceError):
+        gateway_service.sync_forward_port_range(object(), 40000, 49999)
 
 
 # ── Gateway 上的 SSH 指令都有總時限 ─────────────────────────────────────

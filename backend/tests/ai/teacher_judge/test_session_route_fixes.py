@@ -20,7 +20,9 @@ from app.ai.teacher_judge.service import (
     TeacherJudgeItemwiseResult,
 )
 from app.api.routes import teacher_judge_sessions
+from app.core.i18n import translate
 from app.core.request_context import RequestContext, set_request_context
+from app.infrastructure.ai.vllm_client import VLLMTruncatedError
 from app.models.teacher_judge_attachment import TeacherJudgeSessionAttachment
 from app.models.teacher_judge_session import (
     TeacherJudgeMessageRole,
@@ -53,6 +55,110 @@ def _patch_common(monkeypatch: pytest.MonkeyPatch) -> None:
         "get_enabled_template_commands",
         lambda *args, **kwargs: [],
     )
+
+
+def test_admit_duplicate_request_uses_i18n_message(english) -> None:
+    db = make_session()
+    class_id, item = _chat_session(db)
+    db.add(
+        TeacherJudgeSessionMessage(
+            session_id=item.id,
+            role=TeacherJudgeMessageRole.user,
+            content="進行中",
+            created_by=uuid.uuid4(),
+            metadata_json={"processing": True, "processing_deadline": 9999999999},
+        )
+    )
+    db.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        chat_flow.admit_chat_message(
+            db,
+            teaching_class_id=class_id,
+            session_id=item.id,
+            payload=TeacherJudgeSessionMessageCreateRequest(content="再送"),
+            user_id=uuid.uuid4(),
+            on_staged=lambda _admission: None,
+        )
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["code"] == "teacher_judge_request_in_progress"
+    assert exc.value.detail["message"] == translate(
+        "teacherJudgeSessions.requestInProgress", "en"
+    )
+
+
+def test_dismiss_missing_proposal_uses_i18n_message(
+    english, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = make_session()
+    class_id, item = _chat_session(db)
+    monkeypatch.setattr(teacher_judge_sessions, "_access", lambda *args: None)
+    monkeypatch.setattr(
+        teacher_judge_sessions, "get_session", lambda *args: item
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        teacher_judge_sessions.dismiss_message_proposal(
+            class_id,
+            item.id,
+            uuid.uuid4(),
+            db,
+            SimpleNamespace(id=uuid.uuid4()),
+        )
+
+    assert exc.value.status_code == 404
+    assert exc.value.detail == translate(
+        "teacherJudgeSessions.proposalMessageNotFound", "en"
+    )
+
+
+@pytest.mark.asyncio
+async def test_structured_validation_failure_keeps_code_and_item_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = make_session()
+    class_id, item = _chat_session(db)
+    _patch_common(monkeypatch)
+
+    async def fake_chat(messages, rubric_context, **kwargs):
+        return TeacherJudgeChatResult("提案", [], {})
+
+    def failing_build(*_args, **_kwargs):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "teacher_judge_target_node_required",
+                "message": "可執行的提案項目必須指定 target_node_key。",
+                "item_ids": ["item-1", "item-2"],
+            },
+        )
+
+    monkeypatch.setattr(teacher_judge_sessions, "chat_with_rubric", fake_chat)
+    monkeypatch.setattr(
+        teacher_judge_sessions, "build_chat_assistant", failing_build
+    )
+    monkeypatch.setattr(
+        teacher_judge_sessions,
+        "recover_chat_failure",
+        lambda *args, **kwargs: {
+            "content": "這次系統處理在處理階段沒有成功。",
+            "metadata": {},
+        },
+    )
+
+    with pytest.raises(HTTPException) as caught:
+        await teacher_judge_sessions.create_message(
+            class_id,
+            item.id,
+            TeacherJudgeSessionMessageCreateRequest(content="檢查服務"),
+            db,
+            SimpleNamespace(id=uuid.uuid4()),
+        )
+
+    assert caught.value.status_code == 422
+    assert caught.value.detail["code"] == "teacher_judge_target_node_required"
+    assert caught.value.detail["item_ids"] == ["item-1", "item-2"]
 
 
 @pytest.mark.asyncio
@@ -210,3 +316,61 @@ def test_missing_attachment_error_is_translated(
 
     assert caught.value.status_code == 404
     assert caught.value.detail == "Attachment not found."
+
+
+@pytest.mark.asyncio
+async def test_truncated_chat_returns_502_with_batching_guidance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 模型輸出被截斷時要回 502 並說明分批送出，不可漏成 500；
+    # 存進對話的失敗訊息也要是截斷專屬的說明，並保留截斷輪的用量。
+    db = make_session()
+    class_id, item = _chat_session(db)
+    _patch_common(monkeypatch)
+    recorded: list[dict] = []
+    monkeypatch.setattr(
+        teacher_judge_sessions,
+        "record_ai_template_call",
+        lambda **kwargs: recorded.append(kwargs),
+    )
+
+    async def truncated_chat(messages, rubric_context, **kwargs):
+        exc = VLLMTruncatedError("Model output was truncated before completion")
+        exc.metrics = {  # type: ignore[attr-defined]
+            "prompt_tokens": 100,
+            "completion_tokens": 4096,
+            "total_tokens": 4196,
+            "elapsed_seconds": 1.0,
+            "tokens_per_second": 4096.0,
+            "usage_reported": True,
+            "response_model": "test-model",
+        }
+        raise exc
+
+    monkeypatch.setattr(teacher_judge_sessions, "chat_with_rubric", truncated_chat)
+
+    with pytest.raises(HTTPException) as caught:
+        await teacher_judge_sessions.create_message(
+            class_id,
+            item.id,
+            TeacherJudgeSessionMessageCreateRequest(content="檢查很多服務"),
+            db,
+            SimpleNamespace(id=uuid.uuid4()),
+        )
+
+    assert caught.value.status_code == 502
+    assert "分批送出" in caught.value.detail
+    assistants = db.exec(
+        select(TeacherJudgeSessionMessage).where(
+            TeacherJudgeSessionMessage.session_id == item.id,
+            TeacherJudgeSessionMessage.role == TeacherJudgeMessageRole.assistant,
+        )
+    ).all()
+    assert len(assistants) == 1
+    assert assistants[0].metadata_json["reason_code"] == (
+        "teacher_judge_output_truncated"
+    )
+    assert "分批送出" in assistants[0].content
+    assert recorded and recorded[0]["status"] == "error"
+    assert recorded[0]["error_message"] == "model_output_truncated"
+    assert recorded[0]["metrics"]["completion_tokens"] == 4096

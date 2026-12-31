@@ -36,6 +36,10 @@ class _FakeSession:
     def rollback(self) -> None:
         pass
 
+    def refresh(self, _obj) -> None:
+        # process_due_request_stops 逐台重讀現值；假資料本來就是最新，不用做事
+        pass
+
 
 class _FakeExecResult:
     def __init__(self, rows: list) -> None:
@@ -290,6 +294,9 @@ class TestProcessDueRequestStops:
         req = _request(end_at=datetime.now(UTC) - timedelta(hours=1))
         fake = _FakeScopedSession(rows=[req])
         monkeypatch.setattr(coordinator, "Session", lambda engine: fake)
+        monkeypatch.setattr(
+            coordinator.mining_repo, "has_open_incident", lambda **kw: False
+        )
 
         def _missing(vmid: int) -> dict:
             raise NotFoundError(f"Resource {vmid} not found")
@@ -312,6 +319,9 @@ class TestProcessDueRequestStops:
         fake = _FakeScopedSession(rows=[req])
         actions: list[str] = []
         monkeypatch.setattr(coordinator, "Session", lambda engine: fake)
+        monkeypatch.setattr(
+            coordinator.mining_repo, "has_open_incident", lambda **kw: False
+        )
         monkeypatch.setattr(
             coordinator.scheduling_support,
             "find_resource_strict",

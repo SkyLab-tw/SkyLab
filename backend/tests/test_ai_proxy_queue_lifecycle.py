@@ -254,32 +254,139 @@ async def test_catalogue_single_flight_survives_one_waiter_cancel(monkeypatch):
     assert relay._catalogue.waiters == 0
 
 
+async def test_catalogue_refetches_after_sole_waiter_cancels(monkeypatch):
+    """唯一等待者在查詢完成前離開時，完成的 task 不可被下一個請求當成新結果。"""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    counts = []
+
+    async def fetch():
+        counts.append(1)
+        started.set()
+        await release.wait()
+        return {"A"}
+
+    monkeypatch.setattr(relay, "fetch_public_models", fetch)
+    monkeypatch.setattr(relay, "_catalogue", relay._CatalogueState())
+    first = asyncio.create_task(relay.public_models())
+    await started.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.gather(first)
+    release.set()
+    # 等背景查詢自己跑完：沒有等待者把結果寫入快取。
+    for _ in range(100):
+        if relay._catalogue.task is None or relay._catalogue.task.done():
+            break
+        await asyncio.sleep(0)
+    assert await relay.public_models() == {"A"}
+    assert len(counts) == 2
+    assert relay._catalogue.waiters == 0
+
+
+async def test_catalogue_failure_keeps_previous_models_for_a_short_retry(monkeypatch):
+    """查詢失敗不蓋掉上一次成功的清單，只短時間後重試。"""
+    results = [None, {"C"}]
+    counts = []
+
+    async def fetch():
+        counts.append(1)
+        return results.pop(0)
+
+    monkeypatch.setattr(relay, "fetch_public_models", fetch)
+    state = relay._CatalogueState(
+        models={"A", "B"}, until=0.0, loop=asyncio.get_running_loop()
+    )
+    monkeypatch.setattr(relay, "_catalogue", state)
+
+    assert await relay.public_models() == {"A", "B"}
+    assert state.models == {"A", "B"}
+    assert 4.0 < state.until - time.monotonic() <= 5.0
+    # 短快取內直接用舊清單，不再查詢。
+    assert await relay.public_models() == {"A", "B"} and len(counts) == 1
+    state.until = 0.0
+    assert await relay.public_models() == {"C"}
+    assert 59.0 < state.until - time.monotonic() <= 60.0
+
+
+async def test_catalogue_genuine_empty_list_replaces_previous_models(monkeypatch):
+    """真的查到空清單是成功結果，要取代舊清單並快取 60 秒。"""
+
+    async def fetch():
+        return set()
+
+    monkeypatch.setattr(relay, "fetch_public_models", fetch)
+    state = relay._CatalogueState(
+        models={"A"}, until=0.0, loop=asyncio.get_running_loop()
+    )
+    monkeypatch.setattr(relay, "_catalogue", state)
+
+    assert await relay.public_models() == set()
+    assert state.models == set()
+    assert 59.0 < state.until - time.monotonic() <= 60.0
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("phase", ["headers", "body"])
 async def test_generation_deadline_covers_prefill_and_stalled_body(
     monkeypatch, runtime, stream, phase
 ):
     admission, records = runtime
-    monkeypatch.setattr(relay, "AI_PROXY_GENERATION_TIMEOUT_SECONDS", 0.03)
+
+    class FakeTime:
+        now = 1_000.0
+
+        @classmethod
+        def monotonic(cls) -> float:
+            return cls.now
+
+        @staticmethod
+        def time() -> float:
+            return time.time()
+
+    monkeypatch.setattr(relay, "time", FakeTime)
+    # 佇列的時鐘也要和期限用同一個假時鐘，否則放行時會拿真實時間比假期限。
+    admission.clock = FakeTime.monotonic
+    monkeypatch.setattr(relay, "AI_PROXY_GENERATION_TIMEOUT_SECONDS", 60.0)
     attempts = []
+    stalled = asyncio.Event()
+    release = asyncio.Event()
 
     class Body(httpx.AsyncByteStream):
         async def __aiter__(self):
-            await asyncio.Event().wait()
-            yield b"unused"
+            stalled.set()
+            await release.wait()
+            if stream:
+                # 放行後先送出一塊，讓下一輪的期限檢查有機會先觸發。
+                yield b"unused"
+            else:
+                raise TimeoutError
 
     async def handle(req):
         attempts.append(req)
         if phase == "headers":
-            await asyncio.Event().wait()
+            stalled.set()
+            await release.wait()
+            raise TimeoutError
         return httpx.Response(200, request=req, stream=Body())
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
         req, _ = request()
-        response = await generation(req, stream=stream)
+        task = asyncio.create_task(generation(req, stream=stream))
         if stream and phase == "body":
-            await consume(response, req)
+            # 標頭已收到才開始消費 body：先等回應，再等 body 卡住。
+            response = await asyncio.wait_for(task, 5)
+            consume_task = asyncio.create_task(consume(response, req))
+            await asyncio.wait_for(stalled.wait(), 5)
+            FakeTime.now += 61.0
+            release.set()
+            await asyncio.wait_for(consume_task, 5)
+        else:
+            await asyncio.wait_for(stalled.wait(), 5)
+            FakeTime.now += 61.0
+            release.set()
+            response = await asyncio.wait_for(task, 5)
         expected = 200 if stream and phase == "body" else 503
         assert response.status_code == expected
     assert len(attempts) == len(records) == 1
@@ -331,8 +438,23 @@ async def test_catalogue_discovery_uses_same_bounded_reservation(monkeypatch, ru
 
 
 async def test_slow_usage_write_cannot_extend_request_deadline(monkeypatch, runtime):
-    _, records = runtime
+    admission, records = runtime
     release = asyncio.Event()
+
+    class FakeTime:
+        now = 1_000.0
+
+        @classmethod
+        def monotonic(cls) -> float:
+            return cls.now
+
+        @staticmethod
+        def time() -> float:
+            return time.time()
+
+    monkeypatch.setattr(relay, "time", FakeTime)
+    # 佇列的時鐘也要和期限用同一個假時鐘，否則放行時會拿真實時間比假期限。
+    admission.clock = FakeTime.monotonic
     monkeypatch.setattr(relay, "AI_PROXY_REQUEST_TIMEOUT_SECONDS", 0.05)
 
     async def write(**kwargs):
@@ -340,6 +462,8 @@ async def test_slow_usage_write_cannot_extend_request_deadline(monkeypatch, runt
         records.append(kwargs)
 
     async def handle(req):
+        # 上游處理耗掉 40 毫秒的期限預算，入帳前只剩 10 毫秒。
+        FakeTime.now += 0.04
         return httpx.Response(200, request=req, json={"model": "A"})
 
     monkeypatch.setattr(relay, "record_usage_in_threadpool", write)
@@ -347,7 +471,7 @@ async def test_slow_usage_write_cannot_extend_request_deadline(monkeypatch, runt
         monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
         req, _ = request()
         started = time.monotonic()
-        response = await asyncio.wait_for(generation(req), 0.5)
+        response = await asyncio.wait_for(generation(req), 5)
         assert time.monotonic() - started < 0.4
     assert response.status_code == 200 and not records
     release.set()
@@ -359,7 +483,10 @@ async def test_json_delivery_timeout_and_disconnect_are_terminal_once(
     monkeypatch, runtime, disconnect
 ):
     admission, records = runtime
-    monkeypatch.setattr(relay, "AI_PROXY_REQUEST_TIMEOUT_SECONDS", 0.03)
+    # 斷線案例不需要短期限：期限先過會讓送出根本沒被呼叫，斷言就測不到
+    # 斷線路徑。只有非斷線的送出卡住案例才用 1 秒讓期限到期。
+    if not disconnect:
+        monkeypatch.setattr(relay, "AI_PROXY_REQUEST_TIMEOUT_SECONDS", 1.0)
 
     async def handle(req):
         return httpx.Response(200, request=req, json={"model": "A"})
@@ -385,7 +512,7 @@ async def test_json_delivery_timeout_and_disconnect_are_terminal_once(
             with pytest.raises(OSError):
                 await response(req.scope, req.receive, send)
         else:
-            await asyncio.wait_for(response(req.scope, req.receive, send), 1)
+            await asyncio.wait_for(response(req.scope, req.receive, send), 5)
     assert len(records) == 1 and admission.active == 0
     assert records[0]["record_status"] == ("cancelled" if disconnect else "error")
     assert records[0]["error_message"] == (

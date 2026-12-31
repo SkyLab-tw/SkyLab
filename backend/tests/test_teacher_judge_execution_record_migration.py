@@ -382,3 +382,150 @@ def test_postgresql_runtime_writes_canonical_targets_and_batch_lifecycle(
             db.delete(owner)
             db.commit()
     engine.dispose()
+
+
+def test_backfill_preserves_exit_code_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """舊結果的 exit_code 0 是合法值，回填不可寫成 NULL。"""
+    migration = importlib.import_module(
+        "app.alembic.versions.tjrec01_teacher_judge_execution_records"
+    )
+    metadata = sa.MetaData()
+    runs = sa.Table(
+        "teacher_judge_script_runs",
+        metadata,
+        sa.Column("id", sa.Uuid(), primary_key=True),
+        sa.Column("created_at", sa.DateTime(timezone=True)),
+        sa.Column("updated_at", sa.DateTime(timezone=True)),
+        sa.Column("status", sa.Text()),
+        sa.Column("target_snapshot_json", sa.JSON()),
+        sa.Column("target_results_json", sa.JSON()),
+    )
+    targets = sa.Table(
+        "teacher_judge_run_targets",
+        metadata,
+        sa.Column("id", sa.Uuid(), primary_key=True),
+        sa.Column("run_id", sa.Uuid()),
+        sa.Column("target_key", sa.String()),
+        sa.Column("student_id", sa.String()),
+        sa.Column("vmid", sa.Integer()),
+        sa.Column("node_key", sa.String()),
+        sa.Column("status", sa.String()),
+        sa.Column("stage", sa.String()),
+        sa.Column("reason_code", sa.String()),
+        sa.Column("exit_code", sa.Integer()),
+        sa.Column("metadata_json", sa.JSON()),
+        sa.Column("timing_json", sa.JSON()),
+        sa.Column("result_json", sa.JSON()),
+        *(
+            sa.Column(key, sa.DateTime(timezone=True))
+            for key in (
+                "queued_at",
+                "started_at",
+                "script_finished_at",
+                "received_at",
+                "finished_at",
+            )
+        ),
+        sa.Column("created_at", sa.DateTime(timezone=True)),
+        sa.Column("updated_at", sa.DateTime(timezone=True)),
+    )
+    engine = sa.create_engine("sqlite://")
+    metadata.create_all(engine)
+    now = datetime(2026, 10, 14, tzinfo=timezone.utc)
+    run_id = uuid.uuid4()
+    with engine.connect() as connection:
+        connection.execute(
+            runs.insert().values(
+                id=run_id,
+                created_at=now,
+                updated_at=now,
+                status="completed",
+                target_snapshot_json={},
+                target_results_json={
+                    "targets": [
+                        {
+                            "vmid": 101,
+                            "student_id": str(uuid.uuid4()),
+                            "status": "completed",
+                            "reason_code": "success",
+                            "exit_code": 0,
+                        },
+                        {
+                            "vmid": 102,
+                            "student_id": str(uuid.uuid4()),
+                            "status": "failed",
+                            "reason_code": "invalid_json",
+                            "exit_code": 0,
+                        },
+                        {
+                            "vmid": 103,
+                            "student_id": str(uuid.uuid4()),
+                            "status": "failed",
+                            "reason_code": "script_error",
+                            "exit_code": "1",
+                        },
+                        {
+                            "vmid": 104,
+                            "student_id": str(uuid.uuid4()),
+                            "status": "failed",
+                            "reason_code": "missing_exit_code",
+                        },
+                    ]
+                },
+            )
+        )
+        connection.commit()
+        monkeypatch.setattr(
+            migration, "op", Operations(MigrationContext.configure(connection))
+        )
+        migration._backfill_targets()
+        rows = {
+            row["vmid"]: row["exit_code"]
+            for row in connection.execute(
+                sa.select(targets.c.vmid, targets.c.exit_code)
+            ).mappings()
+        }
+    assert rows == {101: 0, 102: 0, 103: 1, 104: None}
+
+
+def test_batch_composite_fk_created_after_single_column_fk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """複合外鍵要在單欄 SET NULL 外鍵之後建立，刪對話才不會先被擋下。"""
+    from sqlalchemy.dialects import postgresql
+
+    migration = importlib.import_module(
+        "app.alembic.versions.tjrec01_teacher_judge_execution_records"
+    )
+    statements: list[str] = []
+
+    def capture(sql, parameters=None) -> None:
+        if isinstance(sql, str):
+            statements.append(sql)
+        else:
+            statements.append(str(sql.compile(dialect=postgresql.dialect())))
+
+    connection = sa.create_mock_engine("postgresql://", capture)
+    monkeypatch.setattr(
+        migration, "op", Operations(MigrationContext.configure(connection))
+    )
+    monkeypatch.setattr(migration, "_backfill_targets", lambda: None)
+    migration.upgrade()
+
+    create_index = next(
+        index
+        for index, statement in enumerate(statements)
+        if "CREATE TABLE teacher_judge_run_batches" in statement
+    )
+    create_sql = statements[create_index]
+    assert "ON DELETE SET NULL" in create_sql
+    assert "fk_teacher_judge_batches_session_same_class" not in create_sql
+    add_index = next(
+        index
+        for index, statement in enumerate(statements)
+        if "ADD CONSTRAINT fk_teacher_judge_batches_session_same_class"
+        in statement
+    )
+    assert add_index > create_index

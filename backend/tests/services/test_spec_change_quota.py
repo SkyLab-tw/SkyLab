@@ -121,6 +121,11 @@ def _stub_spec_create(monkeypatch: pytest.MonkeyPatch, captured: list[dict]) -> 
         spec_change_service, "_reject_fixed_spec_resource", lambda **kwargs: None
     )
     monkeypatch.setattr(
+        spec_change_service,
+        "_require_registered_resource",
+        lambda **kwargs: SimpleNamespace(vmid=101),
+    )
+    monkeypatch.setattr(
         spec_change_service.spec_request_repo,
         "get_open_spec_change_request_by_vmid",
         lambda **kwargs: None,

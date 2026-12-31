@@ -5,10 +5,24 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.api.routes import course_environments as routes
 from app.exceptions import BadRequestError
-from app.models import CourseEnvironment, CourseEnvironmentVersion
+from app.models import (
+    AuditLog,
+    CourseEnvironment,
+    CourseEnvironmentEdge,
+    CourseEnvironmentFile,
+    CourseEnvironmentNode,
+    CourseEnvironmentPublication,
+    CourseEnvironmentVersion,
+    QuickPracticeSession,
+    TeachingClass,
+    User,
+    VMTemplate,
+)
 from app.schemas.course_environment import EnvironmentDraftIn, EnvironmentNodeIn
 from app.services.course_environment import environment_service
 
@@ -32,7 +46,9 @@ def workspace(monkeypatch):
     monkeypatch.setattr(
         environment_service, "get_environment", lambda *args: environment
     )
-    monkeypatch.setattr(environment_service, "latest_version", lambda *args: version)
+    monkeypatch.setattr(
+        environment_service, "latest_version", lambda *args, **kwargs: version
+    )
     monkeypatch.setattr(
         environment_service, "serialize_version", lambda *args: {"id": environment.id}
     )
@@ -192,18 +208,90 @@ def test_a_draft_without_a_policy_publishes_as_explicit(workspace, monkeypatch):
     assert version.peer_policy == "explicit"
 
 
-def test_retry_creation_reuses_id_and_checks_access(workspace, monkeypatch):
-    user, environment, version, session = workspace
-    session.get.return_value = environment
-    access = Mock(return_value=environment)
-    monkeypatch.setattr(environment_service, "get_environment", access)
-    body = EnvironmentDraftIn(
-        configuration={}, editor={}, draft_id=environment.id
+_DRAFT_TABLES = [
+    User.__table__,  # type: ignore[attr-defined]
+    VMTemplate.__table__,  # type: ignore[attr-defined]
+    CourseEnvironment.__table__,  # type: ignore[attr-defined]
+    CourseEnvironmentVersion.__table__,  # type: ignore[attr-defined]
+    CourseEnvironmentNode.__table__,  # type: ignore[attr-defined]
+    CourseEnvironmentEdge.__table__,  # type: ignore[attr-defined]
+    CourseEnvironmentPublication.__table__,  # type: ignore[attr-defined]
+    CourseEnvironmentFile.__table__,  # type: ignore[attr-defined]
+    TeachingClass.__table__,  # type: ignore[attr-defined]
+    QuickPracticeSession.__table__,  # type: ignore[attr-defined]
+    AuditLog.__table__,  # type: ignore[attr-defined]
+]
+
+
+@pytest.fixture
+def draft_db():
+    # 記憶體 SQLite 走真的查詢：重試去重靠 draft_request_id 查表，
+    # 用 Mock 固定 session.get 查得到既有列驗證不到這條路徑。
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
-    routes.create_environment_draft(body, session, user)
-    access.assert_called_once_with(session, user, environment.id)
-    assert all(
-        not isinstance(call.args[0], CourseEnvironmentVersion)
-        or call.args[0] is version
-        for call in session.add.call_args_list
+    SQLModel.metadata.create_all(engine, tables=_DRAFT_TABLES)
+    with Session(engine) as session:
+        yield session
+
+
+def test_retry_creation_with_frontend_draft_id_reuses_environment(draft_db):
+    # 前端送的 draft_id 是自己產生的請求識別，不是環境主鍵：第一次
+    # POST 已提交但回應遺失時，同一個 draft_id 重送要續寫同一份草稿，
+    # 而不是再建一份。主鍵由伺服器產生，兩次回傳的 id 要相同。
+    user = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
+    draft_id = uuid.uuid4()
+    first = routes.create_environment_draft(
+        EnvironmentDraftIn(
+            configuration={"name": "First"}, editor={}, draft_id=draft_id
+        ),
+        draft_db,
+        user,
     )
+    second = routes.create_environment_draft(
+        EnvironmentDraftIn(
+            configuration={"name": "Second"}, editor={}, draft_id=draft_id
+        ),
+        draft_db,
+        user,
+    )
+    assert second["id"] == first["id"]
+    assert first["id"] != draft_id
+    assert second["draft_data"]["configuration"] == {"name": "Second"}
+    assert len(draft_db.exec(select(CourseEnvironment)).all()) == 1
+    assert len(
+        draft_db.exec(select(CourseEnvironmentVersion)).all()
+    ) == 1
+
+
+def test_retry_creation_by_environment_id_checks_access(draft_db, monkeypatch):
+    # 用環境主鍵重送（續寫既有草稿）時，路由要經過 get_environment
+    # 的權限檢查才能存檔。
+    user = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
+    created = routes.create_environment_draft(
+        EnvironmentDraftIn(
+            configuration={"name": "First"}, editor={}, draft_id=uuid.uuid4()
+        ),
+        draft_db,
+        user,
+    )
+    original_get_environment = environment_service.get_environment
+    checked: list[tuple] = []
+
+    def recording_get_environment(session, current_user, environment_id):
+        checked.append((session, current_user, environment_id))
+        return original_get_environment(session, current_user, environment_id)
+
+    monkeypatch.setattr(
+        environment_service, "get_environment", recording_get_environment
+    )
+    result = routes.create_environment_draft(
+        EnvironmentDraftIn(
+            configuration={"name": "Second"}, editor={}, draft_id=created["id"]
+        ),
+        draft_db,
+        user,
+    )
+    assert checked == [(draft_db, user, created["id"])]
+    assert result["id"] == created["id"]
+    assert result["draft_data"]["configuration"] == {"name": "Second"}

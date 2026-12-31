@@ -65,3 +65,13 @@ class VLLMSectionSettings:
     @property
     def VLLM_REPETITION_PENALTY(self) -> float:
         return float(self.section.vllm.repetition_penalty)
+
+    @property
+    def VLLM_MIN_P(self) -> float:
+        return float(self.section.vllm.min_p)
+
+    @property
+    def VLLM_PRESENCE_PENALTY(self) -> float:
+        if self.section.vllm.presence_penalty is not None:
+            return float(self.section.vllm.presence_penalty)
+        return 0.0

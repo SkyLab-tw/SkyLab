@@ -62,12 +62,15 @@ async def send(context, **kwargs):
 async def test_total_deadline_cancels_all_children_and_persists_timeout(
     context, monkeypatch
 ):
-    chat_flow.teacher_judge_settings.REQUEST_TIMEOUT_SECONDS = 0.15
+    # 期限從受理時就起算，受理與讀取脈絡也算在裡面；給太短時假模型
+    # 可能還沒開始就逾時，cancelled 會是空的。放寬到 0.8 秒、子任務
+    # 睡 3 秒，語意不變：兩個子任務都應在期限內被取消。
+    chat_flow.teacher_judge_settings.REQUEST_TIMEOUT_SECONDS = 0.8
     cancelled = []
 
     async def child(index):
         try:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(3.0)
         finally:
             cancelled.append(index)
 
@@ -177,12 +180,20 @@ async def test_real_itemwise_pipeline_cancels_active_and_waiting_items(
 async def test_cancellation_suppressed_by_model_cannot_publish_late_proposal(
     context, monkeypatch
 ):
-    chat_flow.teacher_judge_settings.REQUEST_TIMEOUT_SECONDS = 0.15
+    # 同樣給期限留足受理與讀取脈絡的時間，並在下面斷言假模型確實
+    # 開始且收到取消，否則期限在模型開始前就到期時這個案例會
+    # 通過，卻沒有測到取消被吞掉的路徑。
+    chat_flow.teacher_judge_settings.REQUEST_TIMEOUT_SECONDS = 0.8
+    started = False
+    cancellation_seen = False
 
     async def chat(*args, **kwargs):
+        nonlocal started, cancellation_seen
+        started = True
         try:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(3.0)
         except asyncio.CancelledError:
+            cancellation_seen = True
             return TeacherJudgeChatResult("晚到提案", [{"id": "late", "operation": "add"}], {})
         raise AssertionError("request deadline should have cancelled the model call")
 
@@ -190,6 +201,8 @@ async def test_cancellation_suppressed_by_model_cannot_publish_late_proposal(
     with pytest.raises(HTTPException) as error:
         await send(context)
     assert error.value.status_code == 504
+    assert started is True
+    assert cancellation_seen is True
     db, *_ = context
     assert all(
         "rubric_proposal" not in row.metadata_json
@@ -298,12 +311,15 @@ async def test_deadline_covers_multiple_calls_without_resetting_budget(
 async def test_clear_then_timeout_does_not_recreate_failure_message(
     context, monkeypatch
 ):
-    chat_flow.teacher_judge_settings.REQUEST_TIMEOUT_SECONDS = 0.1
+    # 期限從受理時就起算；0.1 秒時受理與讀取脈絡就可能超過期限，
+    # 假模型還沒清空對話就逾時，留下使用者訊息與失敗訊息。放寬到
+    # 0.8 秒、睡眠改為 3 秒，確保清空先發生、逾時才發生。
+    chat_flow.teacher_judge_settings.REQUEST_TIMEOUT_SECONDS = 0.8
     db, _, item, _, _ = context
 
     async def chat(*args, **kwargs):
         routes.clear_session_messages(db, item)
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(3.0)
         return TeacherJudgeChatResult("不應完成", None, {})
 
     monkeypatch.setattr(routes, "chat_with_rubric", chat)
@@ -355,6 +371,91 @@ async def test_revision_changed_during_ai_clears_processing_without_saving_propo
     rows = db.exec(select(TeacherJudgeSessionMessage)).all()
     assert len(rows) == 1
     assert rows[0].metadata_json["processing"] is False
+
+
+@pytest.mark.asyncio
+async def test_revision_changed_during_ai_records_usage_before_409(
+    context, monkeypatch
+):
+    db, _, _, file, _ = context
+    recorded: list[dict] = []
+    monkeypatch.setattr(
+        chat_flow,
+        "record_ai_template_call",
+        lambda **kwargs: recorded.append(kwargs),
+    )
+    metrics = {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+        "elapsed_seconds": 1.25,
+        "tokens_per_second": 12.0,
+        "usage_reported": True,
+        "response_model": "test-model",
+    }
+
+    async def chat(*args, **kwargs):
+        file.analysis_revision += 1
+        db.add(file)
+        db.commit()
+        return TeacherJudgeChatResult(
+            "舊版提案", [{"id": "new", "operation": "add"}], metrics
+        )
+
+    monkeypatch.setattr(routes, "chat_with_rubric", chat)
+    with pytest.raises(HTTPException) as error:
+        await send(context)
+
+    assert error.value.status_code == 409
+    assert len(recorded) == 1
+    assert recorded[0]["status"] == "error"
+    assert recorded[0]["error_message"] == "context_changed"
+    assert recorded[0]["metrics"]["prompt_tokens"] == 10
+    assert recorded[0]["metrics"]["completion_tokens"] == 5
+    assert recorded[0]["metrics"]["usage_reported"] is True
+    assert recorded[0]["metrics"]["request_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [422, 504])
+async def test_build_chat_assistant_failure_keeps_model_usage(
+    context, monkeypatch, status_code
+):
+    db, _, _, file, _ = context
+    recorded: list[dict] = []
+    monkeypatch.setattr(
+        chat_flow,
+        "record_ai_template_call",
+        lambda **kwargs: recorded.append(kwargs),
+    )
+    metrics = {
+        "prompt_tokens": 20,
+        "completion_tokens": 7,
+        "total_tokens": 27,
+        "elapsed_seconds": 2.0,
+        "tokens_per_second": 13.5,
+        "usage_reported": True,
+        "response_model": "test-model",
+    }
+
+    async def chat(*args, **kwargs):
+        return TeacherJudgeChatResult("已完成", None, metrics)
+
+    def fail_build(*args, **kwargs):
+        raise HTTPException(status_code=status_code, detail="bad proposal")
+
+    monkeypatch.setattr(routes, "chat_with_rubric", chat)
+    monkeypatch.setattr(routes, "build_chat_assistant", fail_build)
+    with pytest.raises(HTTPException) as error:
+        await send(context)
+
+    assert error.value.status_code == status_code
+    assert len(recorded) == 1
+    assert recorded[0]["status"] == "error"
+    assert recorded[0]["metrics"]["prompt_tokens"] == 20
+    assert recorded[0]["metrics"]["completion_tokens"] == 7
+    assert recorded[0]["metrics"]["usage_reported"] is True
+    assert recorded[0]["metrics"]["request_id"]
 
 
 @pytest.mark.asyncio

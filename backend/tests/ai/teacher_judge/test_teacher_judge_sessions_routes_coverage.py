@@ -397,12 +397,64 @@ def _upload(content: bytes = b"hello") -> SimpleNamespace:
 
 def test_upload_attachment_rejects_when_limit_reached(ctx, monkeypatch) -> None:
     db, class_id, item = ctx
-    monkeypatch.setattr(routes, "MAX_ATTACHMENT_COUNT", 0)
+    # 用真正的上限值 1：先建立一個未送出的附件，使 pending 數恰好達上限，
+    # 才驗得到「未送出附件」的計數查詢。
+    monkeypatch.setattr(routes, "MAX_ATTACHMENT_COUNT", 1)
+    _attachment(db, item, "pending.txt")
 
     with pytest.raises(HTTPException) as exc:
         routes.upload_session_attachment(class_id, item.id, db, USER, _upload())
 
     assert exc.value.status_code == 400
+
+
+def test_upload_attachment_sent_attachments_do_not_count_toward_limit(
+    ctx, monkeypatch
+) -> None:
+    from app.models.teacher_judge_attachment import TeacherJudgeMessageAttachment
+
+    db, class_id, item = ctx
+    monkeypatch.setattr(routes, "MAX_ATTACHMENT_COUNT", 1)
+    sent = _attachment(db, item, "sent.txt")
+    message = TeacherJudgeSessionMessage(
+        session_id=item.id,
+        role=TeacherJudgeMessageRole.user,
+        content="m0",
+    )
+    db.add(message)
+    db.commit()
+    db.refresh(message)
+    db.add(
+        TeacherJudgeMessageAttachment(attachment_id=sent.id, message_id=message.id)
+    )
+    db.commit()
+    # 另一個對話的未送出附件也不應計入本對話的上限。
+    other = TeacherJudgeSession(teaching_class_id=class_id, title="Other")
+    db.add(other)
+    db.commit()
+    db.refresh(other)
+    _attachment(db, other, "other.txt")
+
+    created: list[dict] = []
+
+    def fake_create(session, **kwargs):
+        created.append(kwargs)
+        return TeacherJudgeSessionAttachment(
+            session_id=item.id,
+            original_filename="notes.txt",
+            media_type="text/plain",
+            size_bytes=5,
+            file_hash="0" * 64,
+            storage_key=f"{uuid.uuid4().hex}.txt",
+            extracted_text="hello",
+        )
+
+    monkeypatch.setattr(routes, "create_attachment", fake_create)
+
+    result = routes.upload_session_attachment(class_id, item.id, db, USER, _upload())
+
+    assert result.attachment.original_filename == "notes.txt"
+    assert len(created) == 1
 
 
 def test_upload_attachment_invalid_file_is_415(ctx, monkeypatch) -> None:
@@ -569,6 +621,54 @@ async def test_persist_deadline_records_timeout_failure(chat_ctx, monkeypatch) -
     assert failure.metadata_json["reason_code"] == "teacher_judge_workflow_timeout"
     user_row = next(row for row in rows if row.role == TeacherJudgeMessageRole.user)
     assert user_row.metadata_json["processing"] is False
+
+
+async def test_persist_deadline_preserves_known_usage(chat_ctx, monkeypatch) -> None:
+    db, class_id, item, _ = chat_ctx
+    calls = {"count": 0, "recorded": []}
+    metrics = {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+        "elapsed_seconds": 1.25,
+        "tokens_per_second": 12.0,
+        "usage_reported": True,
+        "response_model": "test-model",
+    }
+
+    def fake_perf_counter() -> float:
+        calls["count"] += 1
+        return 0.0 if calls["count"] <= 3 else 1e9
+
+    async def chat(*args, **kwargs):
+        return TeacherJudgeChatResult("答覆", None, metrics)
+
+    monkeypatch.setattr(chat_flow, "perf_counter", fake_perf_counter)
+    monkeypatch.setattr(
+        chat_flow,
+        "record_ai_template_call",
+        lambda **kwargs: calls["recorded"].append(kwargs),
+    )
+    monkeypatch.setattr(routes, "chat_with_rubric", chat)
+
+    with pytest.raises(HTTPException) as exc:
+        await routes.create_message(
+            class_id,
+            item.id,
+            TeacherJudgeSessionMessageCreateRequest(content="hello"),
+            db,
+            USER,
+        )
+
+    assert exc.value.status_code == 504
+    assert len(calls["recorded"]) == 1
+    recorded = calls["recorded"][0]
+    assert recorded["status"] == "error"
+    assert recorded["error_message"] == "workflow_timeout"
+    assert recorded["metrics"]["prompt_tokens"] == 10
+    assert recorded["metrics"]["completion_tokens"] == 5
+    assert recorded["metrics"]["usage_reported"] is True
+    assert recorded["metrics"]["request_id"]
 
 
 # ---------------------------------------------------------------------------
@@ -826,3 +926,175 @@ def test_mark_dispatch_failed_marks_every_run_and_expires_session(monkeypatch) -
         (second, reason, "executor_unavailable"),
     ]
     assert expired == [True]
+
+
+# ---------------------------------------------------------------------------
+# 回歸：M-469 / L-440 / M-470 / L-441
+# ---------------------------------------------------------------------------
+
+
+def test_list_sessions_default_returns_more_than_50(ctx) -> None:
+    import inspect
+
+    db, class_id, _item = ctx
+    # 預設不分頁：前端不帶參數時要拿到班級的全部對話
+    assert (
+        inspect.signature(routes.list_sessions).parameters["limit"].default.default
+        is None
+    )
+    for index in range(54):
+        db.add(
+            TeacherJudgeSession(
+                teaching_class_id=class_id,
+                title=f"Week {index}",
+                status=TeacherJudgeSessionStatus.active,
+            )
+        )
+    db.commit()
+
+    result = routes.list_sessions(
+        class_id, db, USER, TeacherJudgeSessionStatus.active, 0, None
+    )
+
+    # ctx 已有一筆，54 筆新對話全部都要回來，不能截在 50
+    assert len(result) == 55
+
+
+def test_create_session_week_conflict_is_409(ctx, monkeypatch, free_week) -> None:
+    db, class_id, _ = ctx
+    monkeypatch.setattr(routes, "validate_selected_file", lambda *args: None)
+    monkeypatch.setattr(
+        db,
+        "commit",
+        _raise(_integrity("uq_teacher_judge_sessions_week")),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        routes.create_session(
+            class_id,
+            TeacherJudgeSessionCreateRequest(
+                teaching_class_week_id=WEEK_ID, title="Dup"
+            ),
+            db,
+            USER,
+        )
+
+    assert exc.value.status_code == 409
+
+
+def test_update_session_week_conflict_is_409(ctx, monkeypatch) -> None:
+    db, class_id, item = ctx
+    monkeypatch.setattr(
+        db,
+        "commit",
+        _raise(
+            _integrity(
+                "teacher_judge_sessions.teaching_class_week_id unique violation"
+            )
+        ),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        routes.update_session(
+            class_id,
+            item.id,
+            TeacherJudgeSessionUpdateRequest(title="x"),
+            db,
+            USER,
+        )
+
+    assert exc.value.status_code == 409
+
+
+def test_fork_session_week_conflict_is_409(ctx, monkeypatch, free_week) -> None:
+    db, class_id, item = ctx
+    monkeypatch.setattr(
+        routes,
+        "fork_session_data",
+        _raise(_integrity("uq_teacher_judge_sessions_week")),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        routes.fork_session(
+            class_id,
+            item.id,
+            TeacherJudgeSessionForkRequest(
+                title="Clone", teaching_class_week_id=WEEK_ID
+            ),
+            db,
+            USER,
+        )
+
+    assert exc.value.status_code == 409
+
+
+def _attachment(db, item, name: str) -> TeacherJudgeSessionAttachment:
+    row = TeacherJudgeSessionAttachment(
+        session_id=item.id,
+        original_filename=name,
+        media_type="text/plain",
+        size_bytes=5,
+        file_hash="0" * 64,
+        storage_key=f"{uuid.uuid4().hex}.txt",
+        extracted_text="hello",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def test_list_pending_session_attachments_excludes_sent(ctx) -> None:
+    from app.models.teacher_judge_attachment import TeacherJudgeMessageAttachment
+
+    db, class_id, item = ctx
+    pending = _attachment(db, item, "pending.txt")
+    sent = _attachment(db, item, "sent.txt")
+    message = TeacherJudgeSessionMessage(
+        session_id=item.id,
+        role=TeacherJudgeMessageRole.user,
+        content="m0",
+    )
+    db.add(message)
+    db.commit()
+    db.refresh(message)
+    db.add(
+        TeacherJudgeMessageAttachment(
+            attachment_id=sent.id, message_id=message.id
+        )
+    )
+    db.commit()
+
+    result = routes.list_pending_session_attachments(class_id, item.id, db, USER)
+
+    assert [row.id for row in result] == [str(pending.id)]
+
+
+def test_update_target_review_rejects_archived_session(ctx, monkeypatch) -> None:
+    from app.ai.teacher_judge.schemas import TeacherJudgeTargetReviewUpdate
+
+    db, class_id, item = ctx
+    item.status = TeacherJudgeSessionStatus.archived
+    db.add(item)
+    db.commit()
+    saved: list[object] = []
+    monkeypatch.setattr(
+        routes, "get_session_run_record", lambda *args: SimpleNamespace(id="run")
+    )
+    monkeypatch.setattr(
+        routes, "save_target_review", lambda *args, **kwargs: saved.append(args)
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        routes._update_target_review(
+            class_id,
+            item.id,
+            uuid.uuid4(),
+            TeacherJudgeTargetReviewUpdate(feedback="new", decisions={}),
+            db,
+            USER,
+            vmid=101,
+        )
+
+    assert exc.value.status_code == 409
+    assert saved == []

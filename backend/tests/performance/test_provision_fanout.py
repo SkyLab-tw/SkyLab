@@ -1,8 +1,9 @@
 """層 2 壓測：200 個克隆請求的 fan-out 吞吐（無 DB / PVE / Redis）。
 
 走 REDIS_ENABLED=false 的本機 fallback：入列 → 行程內 runner → 註冊的
-``vm_request.provision`` handler。驗證：併發峰值 ≤ 上限（名額滿時 Retry
-重排）、每個 request 恰好處理一次（job id 去重）、總耗時顯著優於循序。
+``vm_request.provision`` handler。驗證：併發峰值 == 上限（名額滿時 Retry
+重排且真的發生過重排）、每個 request 恰好處理一次（job id 去重）、
+總耗時顯著優於循序。
 """
 
 from __future__ import annotations
@@ -22,7 +23,10 @@ from app.services.scheduling import provision_pool
 
 pytestmark = pytest.mark.performance
 
-CONCURRENCY = 8
+# 名額必須明顯小於 runner 上限（fixture 的 8）：否則 runner 的 semaphore
+# 會先把同時執行的任務擋在 8 個以內，名額檢查永遠看不到滿額、Retry
+# 重排路徑一次也不會執行，峰值斷言也只是在複誦 semaphore 的效果。
+CONCURRENCY = 3
 TOTAL_REQUESTS = 200
 FAKE_CLONE_SECONDS = 0.02
 
@@ -44,6 +48,8 @@ async def runner(
         lambda **kw: SimpleNamespace(id=uuid.uuid4(), task_type=kw["task_type"]),
     )
     monkeypatch.setattr(provision_pool, "_provisioning_failure", lambda _rid: None)
+    # 上限改由 worker 每次執行重讀 GovernanceConfig；壓測無 DB，stub 成固定值
+    monkeypatch.setattr(provision_pool, "_current_provision_concurrency", lambda: CONCURRENCY)
     # 壓測不等 15 秒重排
     monkeypatch.setattr(provision_pool, "PROVISION_RETRY_DEFER_SECONDS", 0.005)
     yield r
@@ -70,6 +76,14 @@ async def test_200_requests_fanout_throughput(
     in_flight = 0
     peak = 0
     done: list[uuid.UUID] = []
+    requeued: list[uuid.UUID] = []
+
+    # 名額滿時 handler 拋 Retry，registry 會呼叫 _mark_requeued 退回
+    # queued 等重排：計數下來，證明重排路徑真的被走過（fixture 預設
+    # stub 成 no-op，這裡換成計數版）。
+    monkeypatch.setattr(
+        registry, "_mark_requeued", lambda tid: requeued.append(tid)
+    )
 
     async def fake_execute(request_id: uuid.UUID) -> bool:
         nonlocal in_flight, peak
@@ -96,9 +110,13 @@ async def test_200_requests_fanout_throughput(
     # 不重不漏
     assert len(done) == TOTAL_REQUESTS
     assert len(set(done)) == TOTAL_REQUESTS
-    # 併發受名額限制（滿了就 Retry 重排，不是排隊等）
-    assert peak <= CONCURRENCY
-    # 顯著優於循序（循序需 200 × 0.02 = 4 秒；並行理論值 0.5 秒 + 重排開銷）
+    # 併發受名額限制且真的用滿：名額（3）小於 runner 上限（8），
+    # 峰值 == 名額只能由名額檢查達成；峰值若只有 ≤，刪掉名額檢查
+    # 時測試仍會全綠。滿了就 Retry 重排（不是排隊等），重排次數
+    # 必須大於 0，否則重排路徑沒有被驗到。
+    assert peak == CONCURRENCY
+    assert len(requeued) > 0
+    # 顯著優於循序（循序需 200 × 0.02 = 4 秒；並行理論值約 1.33 秒 + 重排開銷）
     sequential_seconds = TOTAL_REQUESTS * FAKE_CLONE_SECONDS
     assert elapsed < sequential_seconds / 2, (
         f"fan-out took {elapsed:.2f}s — not meaningfully faster than "

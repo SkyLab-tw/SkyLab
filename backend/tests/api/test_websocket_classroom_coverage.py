@@ -179,3 +179,256 @@ async def test_attach_errors_close_with_reason(
 
     assert ws.accepted
     assert ws.close_calls == [expected_first_close, (1000, "Session ended")]
+
+
+async def test_revoked_watch_is_disconnected_by_revalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """連線開著時觀看權限被移除（重驗證回 False）：watchdog 以 1008 關線。"""
+    import asyncio
+
+    _patch_user(monkeypatch)
+    _patch_session(monkeypatch, started_by=USER_ID)
+
+    async def blocking_attach(
+        session_id: str, *, user_id: uuid.UUID, websocket: Any
+    ) -> None:
+        while not websocket.close_calls:
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(
+        classroom_ws.vnc_session_manager, "attach_subscriber", blocking_attach
+    )
+    monkeypatch.setattr(classroom_ws, "_REVALIDATION_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(classroom_ws, "_watch_still_authorized", lambda *a, **k: False)
+    ws = FakeWs()
+
+    await _watch(ws)
+
+    assert ws.close_calls[0] == (1008, "Permission denied")
+
+
+class _FakeDbSession:
+    """_watch_still_authorized 的假 DB session。"""
+
+    def __init__(self, user: Any) -> None:
+        self._user = user
+
+    def __enter__(self) -> _FakeDbSession:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        return None
+
+    def get(self, model: Any, key: Any) -> Any:
+        return self._user
+
+    def rollback(self) -> None:
+        pass
+
+
+def _db_user(**overrides: Any) -> SimpleNamespace:
+    data: dict[str, Any] = {
+        "id": USER_ID,
+        "is_active": True,
+        "token_version": 2,
+        "totp_required": False,
+        "totp_enabled": False,
+    }
+    data.update(overrides)
+    return SimpleNamespace(**data)
+
+
+def test_watch_still_authorized_rejects_removed_member(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """握手後被移出班級：重驗證查不到班級身分就回 False。"""
+    class_id = uuid.uuid4()
+    session = SimpleNamespace(
+        mode=classroom_ws.SessionMode.broadcast,
+        started_by=uuid.uuid4(),
+        class_id=class_id,
+        vmid=300,
+    )
+    monkeypatch.setattr(
+        classroom_ws.vnc_session_manager, "get_session", lambda session_id: session
+    )
+    monkeypatch.setattr(
+        classroom_ws.classroom_service,
+        "get_class_ids_of_user",
+        lambda db, user_id: set(),
+    )
+    monkeypatch.setattr(
+        classroom_ws, "Session", lambda engine: _FakeDbSession(_db_user())
+    )
+    assert classroom_ws._watch_still_authorized(USER_ID, 2, "sess-x") is False
+
+
+def test_watch_still_authorized_accepts_current_member(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class_id = uuid.uuid4()
+    session = SimpleNamespace(
+        mode=classroom_ws.SessionMode.broadcast,
+        started_by=uuid.uuid4(),
+        class_id=class_id,
+        vmid=300,
+    )
+    monkeypatch.setattr(
+        classroom_ws.vnc_session_manager, "get_session", lambda session_id: session
+    )
+    monkeypatch.setattr(
+        classroom_ws.classroom_service,
+        "get_class_ids_of_user",
+        lambda db, user_id: {class_id},
+    )
+    monkeypatch.setattr(
+        classroom_ws, "Session", lambda engine: _FakeDbSession(_db_user())
+    )
+    assert classroom_ws._watch_still_authorized(USER_ID, 2, "sess-x") is True
+
+
+def test_refresh_presence_class_ids_requeries_current_classes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """定期刷新要用新的 DB session 重查目前的班級，而不是沿用登記時的快照。"""
+    fresh = {uuid.uuid4()}
+    seen: list[tuple[Any, Any]] = []
+    monkeypatch.setattr(
+        classroom_ws.classroom_service,
+        "get_class_ids_of_user",
+        lambda db, user_id: seen.append((db, user_id)) or fresh,
+    )
+    monkeypatch.setattr(
+        classroom_ws, "Session", lambda engine: _FakeDbSession(_db_user())
+    )
+    assert classroom_ws._refresh_presence_class_ids(USER_ID) == fresh
+    assert len(seen) == 1
+    assert seen[0][1] == USER_ID
+
+
+async def test_presence_watchdog_refreshes_class_ids_while_authorized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """帳號還有效時，watchdog 應把重查到的班級名單寫回 hub。"""
+    import asyncio
+
+    from app.services.classroom.presence import ClassroomPresenceHub
+
+    class PresenceWs:
+        def __init__(self) -> None:
+            self.application_state = WebSocketState.CONNECTED
+            self.client_state = WebSocketState.CONNECTED
+            self.close_calls: list[tuple[int, str]] = []
+            self._closed = asyncio.Event()
+
+        async def accept(self) -> None:
+            pass
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.close_calls.append((code, reason))
+            self._closed.set()
+
+        async def receive_text(self) -> str:
+            await self._closed.wait()
+            raise RuntimeError("client disconnected")
+
+        def disconnect(self) -> None:
+            self._closed.set()
+
+    user = SimpleNamespace(id=USER_ID, email="cls@example.com", token_version=1)
+    db = FakeDb()
+
+    async def fake_get_ws_current_user(websocket: Any, token: str) -> Any:
+        return user, db
+
+    fresh = {uuid.uuid4()}
+    updates: list[tuple[uuid.UUID, set[uuid.UUID]]] = []
+
+    hub = ClassroomPresenceHub()
+    original_update = hub.update_class_ids
+
+    def recording_update(user_id: uuid.UUID, class_ids: set[uuid.UUID]) -> int:
+        updates.append((user_id, set(class_ids)))
+        return original_update(user_id, class_ids)
+
+    monkeypatch.setattr(
+        classroom_ws, "get_ws_current_user", fake_get_ws_current_user
+    )
+    monkeypatch.setattr(
+        classroom_ws.classroom_service,
+        "get_class_ids_of_user",
+        lambda db, user_id: {uuid.uuid4()},
+    )
+    monkeypatch.setattr(classroom_ws, "classroom_presence_hub", hub)
+    monkeypatch.setattr(hub, "update_class_ids", recording_update)
+    monkeypatch.setattr(classroom_ws, "_REVALIDATION_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(classroom_ws, "_presence_still_authorized", lambda *a, **k: True)
+    monkeypatch.setattr(
+        classroom_ws, "_refresh_presence_class_ids", lambda user_id: fresh
+    )
+    ws = PresenceWs()
+
+    task = asyncio.create_task(
+        classroom_ws.classroom_presence_proxy(cast(WebSocket, ws), token="t")
+    )
+    try:
+        for _ in range(200):
+            if updates:
+                break
+            await asyncio.sleep(0.01)
+        assert updates and updates[-1] == (USER_ID, fresh)
+        assert hub.online_user_ids_for_class(next(iter(fresh))) == {USER_ID}
+    finally:
+        ws.disconnect()
+        await asyncio.wait_for(task, timeout=2)
+
+
+async def test_presence_revoked_user_is_disconnected_by_revalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """presence 連線開著時帳號被停用：watchdog 以 1008 關線，hub 跟著收掉登記。"""
+    import asyncio
+
+    from app.services.classroom.presence import ClassroomPresenceHub
+
+    class PresenceWs:
+        def __init__(self) -> None:
+            self.application_state = WebSocketState.CONNECTED
+            self.client_state = WebSocketState.CONNECTED
+            self.close_calls: list[tuple[int, str]] = []
+            self._closed = asyncio.Event()
+
+        async def accept(self) -> None:
+            pass
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.close_calls.append((code, reason))
+            self._closed.set()
+
+        async def receive_text(self) -> str:
+            await self._closed.wait()
+            raise RuntimeError("client disconnected")
+
+    user = SimpleNamespace(id=USER_ID, email="cls@example.com", token_version=1)
+    db = FakeDb()
+
+    async def fake_get_ws_current_user(websocket: Any, token: str) -> Any:
+        return user, db
+
+    monkeypatch.setattr(
+        classroom_ws, "get_ws_current_user", fake_get_ws_current_user
+    )
+    monkeypatch.setattr(
+        classroom_ws.classroom_service,
+        "get_class_ids_of_user",
+        lambda db, user_id: {uuid.uuid4()},
+    )
+    monkeypatch.setattr(classroom_ws, "classroom_presence_hub", ClassroomPresenceHub())
+    monkeypatch.setattr(classroom_ws, "_REVALIDATION_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(classroom_ws, "_presence_still_authorized", lambda *a, **k: False)
+    ws = PresenceWs()
+
+    await classroom_ws.classroom_presence_proxy(cast(WebSocket, ws), token="t")
+
+    assert (1008, "Permission denied") in ws.close_calls

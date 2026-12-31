@@ -16,6 +16,15 @@ from app.core.metrics import (
     track_websocket,
 )
 
+
+@pytest.fixture(autouse=True)
+def _isolate_metrics_endpoint_state(monkeypatch):
+    """端點測試不應取決於本機 .env 的 METRICS_TOKEN 或 app.main 註冊的 hook。"""
+    monkeypatch.setattr(metrics_module.settings, "METRICS_TOKEN", None)
+    monkeypatch.setattr(metrics_module, "_collect_hooks", [])
+    monkeypatch.setattr(metrics_module, "_collect_state", {"last": 0.0})
+
+
 # ─── _route_template helper ──────────────────────────────────────────────────
 
 
@@ -53,6 +62,7 @@ async def test_middleware_passes_through_non_http() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not _AVAILABLE, reason="prometheus_client not installed")
 async def test_middleware_invokes_app_and_records_status() -> None:
     sent: list[dict] = []
 
@@ -66,6 +76,11 @@ async def test_middleware_invokes_app_and_records_status() -> None:
     async def capture_send(msg):
         sent.append(msg)
 
+    counter = metrics_module.REQUEST_COUNT.labels(
+        method="GET", path=UNMATCHED_PATH, status="204", workload="other"
+    )
+    before = counter._value.get()
+
     mw = PrometheusMiddleware(downstream)
     await mw(
         {"type": "http", "method": "GET", "path": "/ping"},
@@ -74,9 +89,11 @@ async def test_middleware_invokes_app_and_records_status() -> None:
     )
 
     assert any(m.get("status") == 204 for m in sent if m["type"] == "http.response.start")
+    assert counter._value.get() == before + 1
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not _AVAILABLE, reason="prometheus_client not installed")
 async def test_middleware_records_500_when_app_raises() -> None:
     """If the downstream app raises, status defaults to 500 (no http.response.start sent)."""
 
@@ -89,9 +106,16 @@ async def test_middleware_records_500_when_app_raises() -> None:
     async def send(_):
         pass
 
+    counter = metrics_module.REQUEST_COUNT.labels(
+        method="POST", path=UNMATCHED_PATH, status="500", workload="other"
+    )
+    before = counter._value.get()
+
     mw = PrometheusMiddleware(downstream)
     with pytest.raises(RuntimeError, match="explode"):
         await mw({"type": "http", "method": "POST", "path": "/x"}, receive, send)  # type: ignore[arg-type]
+
+    assert counter._value.get() == before + 1
 
 
 # ─── metrics_endpoint ────────────────────────────────────────────────────────

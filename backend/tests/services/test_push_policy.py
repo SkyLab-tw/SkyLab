@@ -95,6 +95,25 @@ def test_seen_job_turning_terminal_is_pushed() -> None:
     assert [j.id for j in transitions] == ["b"]
 
 
+def test_rejected_is_terminal_and_is_pushed_on_transition() -> None:
+    assert JobStatus.rejected in push_policy.TERMINAL_STATUSES
+    _, baseline = diff_job_snapshot(
+        [_job("vm_request:1", JobStatus.pending, touched=_T0)], None
+    )
+    transitions, _ = diff_job_snapshot(
+        [
+            _job(
+                "vm_request:1",
+                JobStatus.rejected,
+                touched=_T0 + timedelta(seconds=8),
+                message="時段已滿",
+            )
+        ],
+        baseline,
+    )
+    assert [j.id for j in transitions] == ["vm_request:1"]
+
+
 def test_terminal_job_that_stays_terminal_is_not_pushed_again() -> None:
     _, baseline = diff_job_snapshot([_job("a", JobStatus.blocked, touched=_T0)], None)
     transitions, _ = diff_job_snapshot(
@@ -214,8 +233,51 @@ def test_job_message_en_and_non_terminal() -> None:
     )
     message = job_message(job, "en")
     assert message is not None
-    assert message.title == "Boot request completed"
+    assert message.title == "VM request completed"
     assert job_message(_job("r", JobStatus.running, touched=_T0), "en") is None
+
+
+def test_job_message_rejected_uses_rejection_wording_and_review_reason() -> None:
+    # 駁回是審核決定，不是執行失敗：標題用「已駁回」而非失敗，內文用審核意見
+    job = _job(
+        "spec_change:1",
+        JobStatus.rejected,
+        touched=_T0,
+        kind=JobKind.spec_change,
+        message="規格超出配額",
+    )
+    zh = job_message(job, "zh-TW")
+    assert zh is not None
+    assert zh.title == "規格變更已駁回"
+    assert zh.body == "規格超出配額"
+    en = job_message(job, "en")
+    assert en is not None and en.title == "Spec change rejected"
+    ja = job_message(job, "ja")
+    assert ja is not None and ja.title == "スペック変更は却下されました"
+    # 沒有審核意見時退回任務名稱，不拿空白當內文
+    no_reason = _job("spec_change:2", JobStatus.rejected, touched=_T0)
+    message = job_message(no_reason, "zh-TW")
+    assert message is not None
+    assert message.body == "任務 spec_change:2"
+
+
+def test_job_message_vm_request_kind_is_not_a_boot_request() -> None:
+    # vm_request 是建立機器的申請單，不是電源開機；三語的種類名稱都要叫 VM 申請。
+    job = _job(
+        "vm_request:1", JobStatus.completed, touched=_T0, kind=JobKind.vm_request
+    )
+    en = job_message(job, "en")
+    ja = job_message(job, "ja")
+    zh = job_message(job, "zh-TW")
+    assert en is not None and en.title == "VM request completed"
+    assert ja is not None and ja.title == "VM 申請が完了しました"
+    assert zh is not None and zh.title == "VM 申請已完成"
+    failed = _job(
+        "vm_request:2", JobStatus.failed, touched=_T0, kind=JobKind.vm_request
+    )
+    failed_message = job_message(failed, "en")
+    assert failed_message is not None
+    assert failed_message.title == "VM request failed"
 
 
 def test_reminder_and_test_messages() -> None:
@@ -235,12 +297,23 @@ class _FakeSession:
     def __init__(self) -> None:
         self.added: list[Any] = []
         self.commits = 0
+        self.updates: list[dict[str, Any]] = []
 
     def add(self, obj: Any) -> None:
         self.added.append(obj)
 
     def commit(self) -> None:
         self.commits += 1
+
+    def rollback(self) -> None:
+        pass
+
+    def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            self.updates.append(dict(statement.compile().params))
+        except Exception:
+            self.updates.append({})
+        return SimpleNamespace(rowcount=1)
 
 
 def _subscription(**overrides: Any) -> PushSubscription:
@@ -312,8 +385,11 @@ def test_send_messages_transient_failures_accumulate_then_remove(
         subscriptions=[sub],
         message_for_language=push_test_message("zh-TW"),
     )
-    assert sub.failure_count == web_push_service.MAX_FAILURES - 1
+    assert session.updates[-1]["failure_count"] == web_push_service.MAX_FAILURES - 1
     assert removed == []
+    # 真實 session commit 後 ORM 物件會過期、下一輪重新讀到更新後的計數；
+    # 假 session 不會過期，測試自己補上這一步。
+    sub.failure_count = web_push_service.MAX_FAILURES - 1
     web_push_service.send_messages(
         session=session,  # type: ignore[arg-type]
         subscriptions=[sub],

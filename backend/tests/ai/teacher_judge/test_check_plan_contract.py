@@ -81,6 +81,25 @@ def alias_steps() -> list[dict]:
     return steps
 
 
+def multi_tool_call_message(calls):
+    """Assistant message invoking several checklist tools in one response."""
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": f"call_{index + 1}",
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(arguments, ensure_ascii=False),
+                },
+            }
+            for index, (name, arguments) in enumerate(calls)
+        ],
+    }
+
+
 def install_responses(monkeypatch, responses):
     patch_teacher_judge_vllm_settings(monkeypatch)
     calls, fake = scripted_vllm(
@@ -249,7 +268,268 @@ async def test_corrected_lookup_resolves_its_error_without_replaying_the_edit(mo
 
 
 @pytest.mark.asyncio
-async def test_malformed_json_is_retried_and_resolved_after_valid_native_call(monkeypatch):
+async def test_duplicate_title_resolved_by_create_under_a_new_title(monkeypatch):
+    existing = version_item()
+    existing["title"] = "nginx 服務"
+    args = {key: value for key, value in existing.items() if key != "id"}
+    retitled_steps = copy.deepcopy(args["check_steps"])
+    retitled_steps[0]["id"] = "nginx.port8080"
+    retitled_steps[0]["title"] = "nginx 8080 埠回應"
+    retitled = {**args, "title": "nginx 8080 埠回應", "check_steps": retitled_steps}
+    calls = install_responses(monkeypatch, [
+        tool_call_message("create_checklist_item", args),
+        tool_call_message("create_checklist_item", retitled),
+        reply_message("已整理提案，請確認後套用。", "ready"),
+    ])
+    result = await chat(snapshot=[existing])
+    assert len(calls) == 3
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["title"] == "nginx 8080 埠回應"
+    assert result.tool_calls[0]["status"] == "duplicate"
+    assert result.tool_calls[0]["reason_code"] == "duplicate_title"
+    assert result.tool_calls[0]["resolved"] is True
+    assert "本次修正已停止" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_duplicate_title_resolved_by_editing_the_existing_item(monkeypatch):
+    existing = version_item()
+    existing["title"] = "nginx 服務"
+    replacement = copy.deepcopy(existing["check_steps"])
+    replacement[0]["title"] = "nginx 服務狀態"
+    calls = install_responses(monkeypatch, [
+        tool_call_message(
+            "create_checklist_item",
+            {key: value for key, value in existing.items() if key != "id"},
+        ),
+        tool_call_message("get_checklist_item", {"id": existing["id"]}),
+        tool_call_message(
+            "edit_checklist_item",
+            {"id": existing["id"], "check_steps": replacement},
+        ),
+        reply_message("已整理修改提案。", "ready"),
+    ])
+    result = await chat(snapshot=[existing])
+    assert len(calls) == 4
+    assert len(result.proposal) == 1
+    assert result.tool_calls[0]["resolved"] is True
+    assert "本次修正已停止" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_wrong_id_edit_resolved_by_editing_the_correct_id(monkeypatch):
+    item = version_item()
+    replacement = copy.deepcopy(item["check_steps"])
+    replacement[0]["title"] = "Python 版本資訊"
+    calls = install_responses(monkeypatch, [
+        tool_call_message(
+            "edit_checklist_item",
+            {"id": "mistyped-id", "check_steps": replacement},
+        ),
+        tool_call_message("get_checklist_item", {"id": item["id"]}),
+        tool_call_message(
+            "edit_checklist_item",
+            {"id": item["id"], "check_steps": replacement},
+        ),
+        reply_message("已整理修改提案。", "ready"),
+    ])
+    result = await chat(snapshot=[item])
+    assert len(calls) == 4
+    assert len(result.proposal) == 1
+    assert result.tool_calls[0]["reason_code"] == "item_not_found"
+    assert result.tool_calls[0]["resolved"] is True
+    assert "本次修正已停止" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_contract_error_resolved_by_recreating_under_a_new_title(monkeypatch):
+    bad = {key: value for key, value in version_item().items() if key != "id"}
+    bad["check_steps"] = alias_steps()
+    fixed = {**bad, "title": "Python版本檢查（修正）", "check_steps": version_item()["check_steps"]}
+    calls = install_responses(monkeypatch, [
+        tool_call_message("create_checklist_item", bad),
+        tool_call_message("create_checklist_item", fixed),
+        reply_message("已整理提案，請確認後套用。", "ready"),
+    ])
+    result = await chat()
+    assert len(calls) == 3
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["title"] == "Python版本檢查（修正）"
+    assert result.tool_calls[0]["resolved"] is True
+    assert "本次修正已停止" not in result.reply
+
+
+@pytest.mark.parametrize("wrong_first", [True, False])
+@pytest.mark.asyncio
+async def test_parallel_wrong_id_edit_not_resolved_by_sibling_success(monkeypatch, wrong_first):
+    item = version_item()
+    item["id"] = "ib"
+    replacement = copy.deepcopy(item["check_steps"])
+    replacement[0]["title"] = "Python 版本資訊"
+    wrong = {"id": "wrong-a", "check_steps": replacement}
+    right = {"id": "ib", "check_steps": replacement}
+    parallel = [
+        ("edit_checklist_item", wrong),
+        ("edit_checklist_item", right),
+    ]
+    if not wrong_first:
+        parallel.reverse()
+    calls = install_responses(
+        monkeypatch,
+        [
+            tool_call_message("get_checklist_item", {"id": "ib"}),
+            multi_tool_call_message(parallel),
+            reply_message("兩項都已整理成提案。", "ready"),
+            tool_call_message("edit_checklist_item", wrong),
+        ],
+    )
+    result = await chat(snapshot=[item])
+    assert len(calls) == 4
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["id"] == "ib"
+    wrong_outcomes = [
+        outcome for outcome in result.tool_calls if outcome.get("item_id") == "wrong-a"
+    ]
+    assert wrong_outcomes
+    assert all(not outcome.get("resolved") for outcome in wrong_outcomes)
+    assert any(
+        outcome.get("reason_code") == "item_not_found" for outcome in wrong_outcomes
+    )
+    assert "需要補資訊或調整" in result.reply
+    assert "兩項都已整理成提案" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_parallel_duplicate_create_not_resolved_by_unrelated_create(monkeypatch):
+    existing = version_item()
+    existing["title"] = "nginx 服務"
+    duplicate_args = {key: value for key, value in existing.items() if key != "id"}
+    unrelated_steps = copy.deepcopy(version_item()["check_steps"])
+    unrelated_steps[0]["id"] = "other.check"
+    unrelated_steps[0]["title"] = "另一個版本檢查"
+    unrelated = {
+        key: value for key, value in version_item().items() if key != "id"
+    }
+    unrelated["title"] = "另一個版本檢查"
+    unrelated["check_steps"] = unrelated_steps
+    calls = install_responses(
+        monkeypatch,
+        [
+            multi_tool_call_message(
+                [
+                    ("create_checklist_item", duplicate_args),
+                    ("create_checklist_item", unrelated),
+                ]
+            ),
+            reply_message("兩項都已整理成提案。", "ready"),
+            tool_call_message("create_checklist_item", duplicate_args),
+        ],
+    )
+    result = await chat(snapshot=[existing])
+    assert len(calls) == 3
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["title"] == "另一個版本檢查"
+    duplicates = [
+        outcome
+        for outcome in result.tool_calls
+        if outcome.get("status") == "duplicate"
+    ]
+    assert duplicates
+    assert all(not outcome.get("resolved") for outcome in duplicates)
+    assert all(
+        outcome.get("reason_code") == "duplicate_title" for outcome in duplicates
+    )
+    assert "未通過驗證" in result.reply
+
+
+@pytest.mark.asyncio
+async def test_parallel_contract_error_not_resolved_by_sibling_create_with_same_step_id(
+    monkeypatch,
+):
+    bad = {key: value for key, value in version_item().items() if key != "id"}
+    bad["title"] = "A檢查"
+    bad["check_steps"] = alias_steps()
+    good = {key: value for key, value in version_item().items() if key != "id"}
+    good["title"] = "B檢查"
+    good["check_steps"] = version_item()["check_steps"]
+    calls = install_responses(
+        monkeypatch,
+        [
+            multi_tool_call_message(
+                [
+                    ("create_checklist_item", bad),
+                    ("create_checklist_item", good),
+                ]
+            ),
+            reply_message("兩項都已整理成提案。", "ready"),
+            tool_call_message("create_checklist_item", bad),
+        ],
+    )
+    result = await chat()
+    assert len(calls) == 3
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["title"] == "B檢查"
+    bad_outcomes = [
+        outcome for outcome in result.tool_calls if outcome.get("title") == "A檢查"
+    ]
+    assert bad_outcomes
+    assert all(not outcome.get("resolved") for outcome in bad_outcomes)
+    assert "需要補資訊或調整" in result.reply
+    assert "兩項都已整理成提案" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_contract_error_on_one_item_not_resolved_by_editing_another_item(monkeypatch):
+    web_item = version_item()
+    web_item["id"] = "ia"
+    web_item["title"] = "web Python檢查"
+    db_item = version_item()
+    db_item["id"] = "ib"
+    db_item["title"] = "db Python檢查"
+    db_item["target_node_key"] = "db"
+    replacement = copy.deepcopy(db_item["check_steps"])
+    replacement[0]["title"] = "Python 版本資訊"
+    calls = install_responses(
+        monkeypatch,
+        [
+            tool_call_message("get_checklist_item", {"id": "ia"}),
+            tool_call_message(
+                "edit_checklist_item", {"id": "ia", "check_steps": alias_steps()}
+            ),
+            tool_call_message("get_checklist_item", {"id": "ib"}),
+            tool_call_message(
+                "edit_checklist_item", {"id": "ib", "check_steps": replacement}
+            ),
+            reply_message("兩項都已整理成提案。", "ready"),
+            tool_call_message(
+                "edit_checklist_item", {"id": "ia", "check_steps": alias_steps()}
+            ),
+        ],
+    )
+    result = await chat(snapshot=[web_item, db_item])
+    assert len(calls) == 6
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["id"] == "ib"
+    failed = [
+        outcome
+        for outcome in result.tool_calls
+        if outcome.get("item_id") == "ia"
+        and outcome.get("reason_code") == "check_plan_contract_invalid"
+    ]
+    assert failed
+    assert all(not outcome.get("resolved") for outcome in failed)
+    assert "需要補資訊或調整" in result.reply
+    assert "兩項都已整理成提案" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_unparsable_arguments_fall_through_to_dispatch_and_resolve_after_valid_call(
+    monkeypatch,
+):
+    # In production the vLLM client rejects unparsable arguments before
+    # the tool loop sees them; this covers a caller that bypasses that
+    # validation, where the call is dispatched as empty arguments and
+    # reported as a normal retryable error instead of a JSON repair.
     args = {key: value for key, value in version_item().items() if key != "id"}
     malformed = tool_call_message("create_checklist_item", args)
     malformed["tool_calls"][0]["function"]["arguments"] = "{invalid-json"
@@ -263,10 +543,71 @@ async def test_malformed_json_is_retried_and_resolved_after_valid_native_call(mo
     error = json.loads(calls[1]["messages"][-1]["content"])
     assert error["reason_code"] == "tool_arguments_invalid"
     assert error["retryable"] is True
-    assert "JSON" in error["repair_hint"]
+    assert "title" in error["error"]
     assert len(result.proposal) == 1
     assert result.tool_calls[0]["resolved"] is True
     assert "本次修正已停止" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_malformed_tool_arguments_are_rejected_by_transport_before_tool_loop(
+    monkeypatch,
+):
+    # 真實傳輸路徑：上游回傳的 arguments 不是合法 JSON 時，
+    # _validate_response 會先擋下，call_vllm_message 轉成 502，
+    # 工具迴圈根本看不到這次呼叫。只有底層 client 的回應產生點是假的，
+    # 驗證與錯誤轉換都走真的程式。
+    from app.infrastructure.ai.vllm_client import _validate_response
+
+    malformed = {
+        "model": "test-model",
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "create_checklist_item",
+                                "arguments": "{invalid-json",
+                            },
+                        }
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+    }
+
+    async def fake_completion(payload, *, profile, timeout=None, **_kwargs):
+        return _validate_response(malformed, profile)
+
+    monkeypatch.setattr(
+        chat_transport.teacher_judge_client, "create_chat_completion", fake_completion
+    )
+    patch_teacher_judge_vllm_settings(monkeypatch)
+    chat_transport.settings.VLLM_BASE_URL = "http://vllm.test/v1"
+    with pytest.raises(HTTPException) as exc_info:
+        await chat_transport.call_vllm_message(
+            {
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "請核對 Python 版本"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "create_checklist_item",
+                            "parameters": {"type": "object"},
+                        },
+                    }
+                ],
+            }
+        )
+    assert exc_info.value.status_code == 502
 
 
 @pytest.mark.parametrize("failure", ["arguments", "adherence"])

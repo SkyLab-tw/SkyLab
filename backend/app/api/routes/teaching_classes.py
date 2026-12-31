@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, File, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, func, select
 
 from app.api.deps import InstructorUser, SessionDep
@@ -18,6 +19,7 @@ from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
     INSTRUCTOR_ENROLLMENT_STATUS,
     BatchProvisionJob,
+    BatchProvisionJobStatus,
     BatchProvisionTask,
     BatchProvisionTaskStatus,
     ClassCapacityReservation,
@@ -38,6 +40,7 @@ from app.models import (
     VMTemplate,
 )
 from app.models.base import get_datetime_utc
+from app.repositories import batch_provision as batch_provision_repo
 from app.repositories import resource as resource_repo
 from app.schemas.teaching_class import (
     ClassArchive,
@@ -87,6 +90,63 @@ def _get_class(session: SessionDep, current_user, class_id: uuid.UUID) -> Teachi
         raise NotFoundError(t("teachingClasses.notFound"))
     require_teaching_access(current_user, item.owner_id)
     return item
+
+
+def _ensure_class_editable(session: SessionDep, item: TeachingClass, message_key: str):
+    """鎖住班級列、重讀狀態後確認還在可編輯的 planning 且尚未鎖定。
+
+    ``provision_class`` 送出建機時先 commit ``locked_at``、再逐節點建立工作，
+    那段期間狀態仍是 planning：只看 status 會讓名單與日期在送出途中被改掉。
+    """
+    session.refresh(item, with_for_update={"key_share": True})
+    if item.status != TeachingClassStatus.planning or item.locked_at is not None:
+        raise BadRequestError(t(message_key))
+
+
+def _lock_and_check_extendable(session: SessionDep, item: TeachingClass) -> None:
+    """鎖住班級列、重讀狀態後才確認還沒封存。
+
+    到期封存（``_lock_and_recheck_expired``）與延長都要先鎖列再檢查，兩邊
+    才會一前一後：延長先 commit 時封存重讀到的結束日不會到期；封存先
+    commit 時這裡重讀到 archived 就拒絕，不會把已封存的班級延長回來。
+    只看 ``_get_class`` 撈到的舊狀態，延長的寫入可能落在封存完成之後。
+    """
+    session.refresh(item, with_for_update={"key_share": True})
+    if item.status == TeachingClassStatus.archived:
+        raise BadRequestError(t("teachingClasses.archivedCannotExtend"))
+
+
+#: 還沒建完、worker 之後仍會讀 template_params 的工作狀態
+_UNFINISHED_JOB_STATUSES = frozenset(
+    {
+        BatchProvisionJobStatus.pending_review,
+        BatchProvisionJobStatus.approved,
+        BatchProvisionJobStatus.pending,
+        BatchProvisionJobStatus.running,
+    }
+)
+
+
+def _sync_unfinished_job_expiry(session: SessionDep, class_id: uuid.UUID, new_end) -> None:
+    """延長時把未完成工作的 ``template_params.expiry_date`` 改成新的結束日。
+
+    送出建機時到期日已寫死進工作參數，worker 建機時直接用那份快照；只更新已
+    存在的機器會讓待審核或建機中的工作仍以舊日期建出機器。不 commit，交給
+    ``extend_class`` 的同一筆交易一起寫入。
+    """
+    jobs = session.exec(
+        select(BatchProvisionJob).where(
+            BatchProvisionJob.teaching_class_id == class_id,
+            col(BatchProvisionJob.status).in_(_UNFINISHED_JOB_STATUSES),
+        )
+    ).all()
+    for job in jobs:
+        params = dict(batch_provision_repo.job_params(job))
+        if params.get("expiry_date") == new_end.isoformat():
+            continue
+        params["expiry_date"] = new_end.isoformat()
+        job.template_params = params
+        session.add(job)
 
 
 def _students(session: SessionDep, class_id: uuid.UUID) -> list[TeachingClassStudent]:
@@ -536,9 +596,12 @@ def update_class(
     current_user: InstructorUser,
 ):
     item = _get_class(session, current_user, class_id)
-    if item.status != TeachingClassStatus.planning:
-        raise BadRequestError(t("teachingClasses.fixedScheduleLocked"))
-    for key, value in body.model_dump(exclude_none=True, exclude={"slots"}).items():
+    _ensure_class_editable(session, item, "teachingClasses.fixedScheduleLocked")
+    # 用 exclude_unset：明確送 null 的 location 要清掉；不可為空的欄位送 null
+    # 直接拒絕，不可用 exclude_none 把它當成沒送而靜默略過
+    for key, value in body.model_dump(exclude_unset=True, exclude={"slots"}).items():
+        if value is None and key != "location":
+            raise BadRequestError(t("teachingClasses.nonNullableFieldCannotBeEmpty"))
         setattr(item, key, value)
     item.updated_at = get_datetime_utc()
     session.add(item)
@@ -556,11 +619,15 @@ def extend_class(
     current_user: InstructorUser,
 ):
     item = _get_class(session, current_user, class_id)
-    if item.status == TeachingClassStatus.archived:
-        raise BadRequestError(t("teachingClasses.archivedCannotExtend"))
+    _lock_and_check_extendable(session, item)
     if body.end_date <= item.end_date:
         raise BadRequestError(t("teachingClasses.extendDateMustBeLater"))
-    class_lifecycle_service.validate_schedule_span(item.start_date, body.end_date)
+    # 寫入任何欄位與 commit 之前先用已存時段檢查：只看天數會放行落進第 105
+    # 週的延長，commit 之後才由 generate_weeks 擋下，結束日與機器到期日
+    # 已改、課次卻沒排，同一天也再也無法重送。
+    class_lifecycle_service.validate_stored_schedule_span(
+        session, item, end_date=body.end_date
+    )
     item.end_date = body.end_date
     item.updated_at = get_datetime_utc()
     item.resources_reclaimed_at = None
@@ -573,6 +640,7 @@ def extend_class(
         body.end_date,
     )
     class_lifecycle_service.clear_schedule_windows(session, class_id)
+    _sync_unfinished_job_expiry(session, class_id, body.end_date)
     session.add(item)
     session.commit()
     class_lifecycle_service.generate_weeks(session, item)
@@ -646,8 +714,7 @@ def remove_student(
     current_user: InstructorUser,
 ):
     item = _get_class(session, current_user, class_id)
-    if item.status != TeachingClassStatus.planning:
-        raise BadRequestError(t("teachingClasses.studentsLocked"))
+    _ensure_class_editable(session, item, "teachingClasses.studentsLocked")
     row = session.get(TeachingClassStudent, student_id)
     if not row or row.class_id != class_id:
         raise NotFoundError(t("teachingClasses.studentNotFound"))
@@ -690,6 +757,7 @@ def set_instructor_machine(
     管理員代操作時對象仍是班級擁有者；和名單一樣，送出建機後就鎖定。
     """
     item = _get_class(session, current_user, class_id)
+    _ensure_class_editable(session, item, "teachingClasses.studentsLocked")
     class_lifecycle_service.set_instructor_machine(session, item, enabled=body.enabled)
     session.commit()
     return _serialize(session, item)
@@ -726,6 +794,7 @@ def import_group_students(
     invalid_role；規則在 ``class_roster_service.import_group``。
     """
     item = _get_class(session, current_user, class_id)
+    _ensure_class_editable(session, item, "teachingClasses.studentsLocked")
     result = class_roster_service.import_group(
         session, item=item, group_id=body.group_id
     )
@@ -793,6 +862,10 @@ def replace_weeks(
     名單與機器，那些在各自的路由檢查。
     """
     item = _get_class(session, current_user, class_id)
+    # 資料表 title 上限 255 字：寫入前先擋下，免得 flush 時資料庫報錯、
+    # 整批週次回滾卻只看到伺服器錯誤
+    if any(len(row.title) > 255 for row in body):
+        raise BadRequestError(t("teachingClasses.weekTitleTooLong"))
     weeks = list(
         session.exec(
             select(TeachingClassWeek).where(TeachingClassWeek.class_id == class_id)
@@ -900,7 +973,20 @@ def _record_week_file(
             storage_key=storage_key,
         )
     )
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        # 課次在上傳途中被刪掉時，week_id 外鍵會失敗：刪掉剛寫進磁碟的
+        # 檔案後以 404 回應，不要留孤兒檔；課次還在時不是這個原因，原樣拋出
+        session.rollback()
+        upload_store.remove_blob(weekly_task_service.TASK_FILE_ROOT, storage_key)
+        if session.get(TeachingClassWeek, week_id) is None:
+            raise NotFoundError(t("teachingClasses.weekNotFound")) from None
+        raise
+    except Exception:
+        session.rollback()
+        upload_store.remove_blob(weekly_task_service.TASK_FILE_ROOT, storage_key)
+        raise
     return _serialize(session, item)
 
 

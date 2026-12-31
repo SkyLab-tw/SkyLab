@@ -49,6 +49,9 @@ class _FakeSession:
     def flush(self) -> None:
         return None
 
+    def get(self, model: Any, ident: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(vmid=ident, user=None)
+
 
 # ─── 挖礦存證快照的稽核與通知寫對保留天數 ─────────────────────────────
 
@@ -197,6 +200,9 @@ def test_first_tick_after_restart_keeps_open_alert(
             }
         ],
     )
+    monkeypatch.setattr(system_health_service, "check_ai", lambda: [])
+    monkeypatch.setattr(system_health_service, "check_gateway", lambda: [])
+    monkeypatch.setattr(system_health_service, "check_pve", lambda: [])
     monkeypatch.setattr(
         system_health_service, "_heartbeat_view", lambda now: ([], [], "memory")
     )
@@ -337,6 +343,15 @@ def lifecycle(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     session = _FakeSession()
     monkeypatch.setattr(lifecycle_service, "Session", lambda _engine: session)
     monkeypatch.setattr(lifecycle_service, "_utc_now", lambda: NOW)
+
+    def _fake_get(model: Any, ident: Any, **kwargs: Any) -> Any:
+        # 逐台重讀時回傳目前清單裡的資源物件；查不到回 None。
+        for candidate in state["resources"]:
+            if getattr(candidate, "vmid", None) == ident:
+                return candidate
+        return None
+
+    session.get = _fake_get
     monkeypatch.setattr(
         lifecycle_service.governance_repo,
         "get_governance_config",
@@ -384,11 +399,30 @@ def lifecycle(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             }
         },
     )
+    monkeypatch.setattr(
+        lifecycle_service.proxmox_service,
+        "list_all_resources_by_vmid_with_unreachable",
+        lambda **_kw: (
+            {
+                101: {
+                    "vmid": 101,
+                    "node": "pve1",
+                    "type": "qemu",
+                    "status": "running",
+                    "uptime": 100 * 3600,
+                }
+            },
+            [],
+        ),
+    )
     monkeypatch.setattr(lifecycle_service, "_vmids_with_open_deletion", lambda s: set())
     monkeypatch.setattr(
         lifecycle_service,
         "_vmids_with_open_mining_incident",
         lambda s: state["open_mining"],
+    )
+    monkeypatch.setattr(
+        lifecycle_service, "_lock_and_reload", lambda session, resource: resource
     )
     monkeypatch.setattr(lifecycle_service, "_fetch_avg_cpu", lambda *a, **k: 0.5)
     monkeypatch.setattr(
@@ -494,11 +528,16 @@ def test_ttl_does_not_stop_vm_with_open_mining_incident(
 def test_mining_email_escapes_owner_full_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from types import SimpleNamespace as _NS
+
     captured: list[str] = []
+    monkeypatch.setattr(
+        mining_service, "settings", _NS(emails_enabled=True)
+    )
     monkeypatch.setattr(
         alert_service, "list_active_admin_emails", lambda s: ["a@x.edu"]
     )
-    monkeypatch.setattr(mining_service, "_teacher_emails", lambda s, uid: [])
+    monkeypatch.setattr(mining_service, "_teacher_emails", lambda s, uid, **_kw: [])
     monkeypatch.setattr(
         mining_service, "send_email", lambda **kw: captured.append(kw["html_content"])
     )

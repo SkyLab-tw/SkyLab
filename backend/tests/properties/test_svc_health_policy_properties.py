@@ -242,7 +242,15 @@ def test_ai_components_cover_every_alias_once(
         assert result[0]["name"] == hp.AI_GATEWAY_COMPONENT
         return
     assert result[0]["name"] == hp.AI_GATEWAY_COMPONENT
-    assert result[0]["status"] == ("ok" if db == "connected" else "down")
+    # DB 連上但 models／deployments 為 None 是查詢失敗，不是真的沒有模型：
+    # gateway 標 attention，不能和查詢成功時的 ok 混為一談。
+    if db != "connected":
+        expected_gateway = "down"
+    elif models is None or deployments is None:
+        expected_gateway = "attention"
+    else:
+        expected_gateway = "ok"
+    assert result[0]["status"] == expected_gateway
     expected = sorted(set(models or []) | set(deployments or {}))
     names = [c["name"] for c in result[1:]]
     assert names == [f"{hp.AI_MODEL_PREFIX}{alias}" for alias in expected]
@@ -340,8 +348,13 @@ def test_one_bad_pve_connection_fails_the_pve_check(cs: list, status: str) -> No
 
 @given(cs=components, ls=loops, ts=tasks)
 def test_findings_cover_exactly_the_problems(cs: list, ls: list, ts: list) -> None:
-    """每個有問題的任務、停擺的迴圈、down／attention 的非 DB 元件各一筆告警，不多不少。"""
+    """每個有問題的任務、停擺的迴圈、down／attention 的非 DB 元件各一筆告警，不多不少。
+
+    unknown／pending 的元件、迴圈與任務各產生一筆 undetermined 標記
+    （不開告警，只防止把已開的告警誤判為已恢復）。
+    """
     findings = hp.build_findings(cs, ls, ts)
+    alertable = [f for f in findings if not f.undetermined]
     expected = (
         sum(t["status"] in ("failing", "stale") for t in ts)
         + sum(loop["status"] == "stale" for loop in ls)
@@ -349,7 +362,15 @@ def test_findings_cover_exactly_the_problems(cs: list, ls: list, ts: list) -> No
             c["status"] in ("down", "attention") and c["name"] != "database" for c in cs
         )
     )
-    assert len(findings) == expected
+    assert len(alertable) == expected
+    assert len([f for f in findings if f.undetermined]) == (
+        sum(t["status"] == "pending" for t in ts)
+        + sum(loop["status"] == "pending" for loop in ls)
+        + sum(
+            c["status"] in ("unknown", "pending") and c["name"] != "database"
+            for c in cs
+        )
+    )
     assert "component:database" not in {f.target for f in findings}
     for finding in findings:
         assert finding.message

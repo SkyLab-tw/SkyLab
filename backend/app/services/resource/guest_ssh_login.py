@@ -96,11 +96,30 @@ def _agent_enabled(node: str, vmid: int) -> bool:
 
 
 def _wait_for_agent(node: str, vmid: int, timeout: float) -> bool:
+    """輪詢 agent ping 直到回應或逾時。
+
+    暫時性的連線錯誤（PVE 暫時問不到、逾時）不算 agent 沒起來：記下
+    例外、睡一個間隔再試；期限到了最後一次仍是連線錯誤就把它拋出來，
+    不要回 False 把「PVE 問不到」當成「agent 沒起來」。401／403 與
+    認證錯誤立即往外拋，不等滿期限。
+    """
     deadline = time.monotonic() + timeout
+    last_transient: Exception | None = None
     while time.monotonic() < deadline:
-        if guest.ping_qemu_agent(node, vmid):
-            return True
+        try:
+            if guest.ping_qemu_agent(node, vmid):
+                return True
+        except Exception as exc:
+            if not guest.is_transient_agent_ping_error(exc):
+                raise
+            last_transient = exc
+        else:
+            # 這一輪問得到 PVE、只是 agent 還沒回應：之前的連線錯誤
+            # 已不再是「最後一次」的結果，逾時時應回 False 而非拋錯
+            last_transient = None
         time.sleep(_QEMU_POLL_SECONDS)
+    if last_transient is not None:
+        raise last_transient
     return False
 
 

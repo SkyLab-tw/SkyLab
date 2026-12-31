@@ -3,6 +3,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import sqlalchemy as sa
 from sqlmodel import Session
 
 from app.core.authorizers import (
@@ -16,11 +17,13 @@ from app.core.authorizers import (
 from app.core.i18n import t
 from app.core.permissions import Permission, has_permission, is_admin
 from app.core.security import encrypt_value
-from app.domain.resource_markers import RESOURCE_DELETED_MARKERS
+from app.domain.placement.window import open_ended_window_end
+from app.domain.resource_markers import GPU_WAIT_MARKERS, RESOURCE_DELETED_MARKERS
 from app.exceptions import (
     BadRequestError,
     NotFoundError,
     ProvisioningError,
+    ProxmoxError,
 )
 from app.models import (
     User,
@@ -97,7 +100,36 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _to_public(req: VMRequest, user_override=None) -> VMRequestPublic:
+def _describe_request_status(status: Any) -> str:
+    """申請狀態的在地化名稱，避免訊息直接露出英文 enum 值。"""
+    value = getattr(status, "value", status)
+    keys = {
+        VMRequestStatus.pending.value: "vm_request.status_pending",
+        VMRequestStatus.approved.value: "vm_request.status_approved",
+        VMRequestStatus.rejected.value: "vm_request.status_rejected",
+        VMRequestStatus.cancelled.value: "vm_request.status_cancelled",
+        VMRequestStatus.expired.value: "vm_request.status_expired",
+    }
+    key = keys.get(str(value))
+    return t(key) if key else str(value)
+
+
+def _display_resource_warning(warning: str | None) -> str | None:
+    """GPU 等待標記依目前語言顯示；其他警示（例如容量不足訊息）原樣回傳。
+
+    舊資料存的是中文原文，一樣轉換，免得英文／日文介面看到中文。
+    """
+    if warning in GPU_WAIT_MARKERS:
+        return t("vm_request.gpu_waiting")
+    return warning
+
+
+def _to_public(
+    req: VMRequest,
+    user_override=None,
+    *,
+    is_admin_viewer: bool = False,
+) -> VMRequestPublic:
     user = user_override or req.user
     return VMRequestPublic(
         id=req.id,
@@ -135,8 +167,10 @@ def _to_public(req: VMRequest, user_override=None) -> VMRequestPublic:
         actual_node=req.actual_node,
         placement_strategy_used=req.placement_strategy_used,
         provisioning_status=req.provisioning_status,
-        provisioning_error=req.provisioning_error,
-        resource_warning=req.resource_warning,
+        # 建機錯誤原文含節點、儲存池與例外全文，只給管理員看；
+        # 非管理員一律清空（比照任務清單與「我的申請」頁的作法）。
+        provisioning_error=req.provisioning_error if is_admin_viewer else None,
+        resource_warning=_display_resource_warning(req.resource_warning),
         created_at=req.created_at,
     )
 
@@ -267,6 +301,14 @@ def _approve_and_place(
     ]
     approved_requests.append(db_request)
 
+    # rebuild 會改寫 assigned_node：要分辨既有申請的落點有沒有真的改變，
+    # 必須在呼叫它之前記下原落點。正在核准的這張已由 update_vm_request_status
+    # 清掉 assigned_node，但它永遠要檢查，不受這個比對影響。
+    original_nodes: dict[uuid.UUID, str | None] = {
+        item.id: (str(getattr(item, "assigned_node", None) or "").strip() or None)
+        for item in approved_requests
+    }
+
     try:
         selections = vm_request_placement_service.rebuild_reserved_assignments(
             session=session,
@@ -288,6 +330,9 @@ def _approve_and_place(
                 raise BadRequestError(
                     t("vm_request.provisioned_request_no_node", request_id=request.id)
                 )
+            # 已有 vmid 的申請只同步節點欄位：provisioning_status 不是 completed
+            # 代表還欠一次開機（例如 retry 設成 pending），只有開機成功後才可
+            # 寫成 completed；這裡覆寫成 completed 會讓重試靜默失效。
             vm_request_repo.update_vm_request_provisioning(
                 session=session,
                 db_request=request,
@@ -296,8 +341,8 @@ def _approve_and_place(
                 desired_node=current_node,
                 actual_node=current_node,
                 placement_strategy_used=request.placement_strategy_used,
-                provisioning_status=VMProvisioningStatus.completed,
-                provisioning_error=None,
+                provisioning_status=None,
+                provisioning_error=request.provisioning_error,
                 commit=False,
             )
             continue
@@ -310,7 +355,11 @@ def _approve_and_place(
             raise BadRequestError(
                 t("vm_request.no_node_after_reservations")
             )
-        _validate_gpu_profile_for_request(request, selection.node)
+        # 只檢查正在核准的這張、或落點真的被重排改掉的既有申請：落點沒
+        # 變的既有申請不可再去讀（可能已離線的）叢集的 mapping，規格不符
+        # 由它自己建機時的檢查處理，不可擋住不相干的核准。
+        if request.id == db_request.id or original_nodes.get(request.id) != selection.node:
+            _validate_gpu_profile_for_request(request, selection.node)
         next_status = (
             VMProvisioningStatus.pending
             if request.vmid is not None
@@ -410,11 +459,45 @@ def _require_template_gpu(request_in: VMRequestCreate, template: VMTemplate) -> 
         raise BadRequestError(t("vm_request.template_requires_gpu"))
 
 
+# 送單配額鎖的命名空間（"VMRQ"）：兩個 int4 的 advisory lock，第一個是這個
+# 命名空間，第二個是使用者 id 的雜湊；與回饋附圖、重置與克隆來源的鎖不重疊
+_QUOTA_LOCK_NAMESPACE = 0x564D5251
+
+
+def _lock_user_quota(session: Session, user_id: uuid.UUID) -> None:
+    """鎖住這位使用者的送單配額檢查，持有到交易 commit／rollback。
+
+    配額檢查讀到的保留量只含已 commit 的申請；同時送出的兩張單若都先檢查
+    再寫入，會各自看不到對方而都通過。改用以 user_id 為鍵的交易層級
+    advisory lock，後到的交易會等前一張 commit 後才檢查，保留量才看得到。
+
+    鎖取順序：本鎖先於配額檢查、也先於自動核准的 ``lock_allocation``
+    （見 create），與 review 路徑先拿分配鎖再鎖申請單列的順序不衝突。
+    非 PostgreSQL（單元測試的 SQLite 或假 session）沒有 advisory lock，直接略過。
+    """
+    get_bind = getattr(session, "get_bind", None)
+    if get_bind is None:
+        return
+    bind = get_bind()
+    if bind is None or bind.dialect.name != "postgresql":
+        return
+    session.execute(
+        sa.text("SELECT pg_advisory_xact_lock(:namespace, hashtext(:user_id))"),
+        {"namespace": _QUOTA_LOCK_NAMESPACE, "user_id": str(user_id)},
+    )
+
+
 def create(
     *, session: Session, request_in: VMRequestCreate, user
 ) -> VMRequestPublic:
     if request_in.resource_type not in ("lxc", "vm"):
         raise BadRequestError(t("vm_request.invalid_resource_type"))
+    # 只有 VM 有顯卡；LXC 帶 GPU 欄位會占住顯卡名額，建出來的容器卻沒有顯卡
+    if request_in.resource_type == "lxc" and (
+        getattr(request_in, "gpu_mapping_id", None)
+        or getattr(request_in, "gpu_mdev_profile", None)
+    ):
+        raise BadRequestError(t("vm_request.lxc_gpu_not_supported"))
 
     # ---------- 來源範本：先驗證再算配額（磁碟下限會提高用量） ----------
     source_template: VMTemplate | None = None
@@ -429,8 +512,21 @@ def create(
         if source_template is not None:
             _apply_template_floor(request_in, source_template)
             _require_template_gpu(request_in, source_template)
+        elif request_in.resource_type == "vm":
+            # 未註冊的 PVE 基礎映像：克隆磁碟只能放大，實際開出來的是範本
+            # 大小。配額與申請單都要用含下限的值，查不到就讓送單失敗，
+            # 不能照使用者填的值（下限可低至 1）記帳。
+            from app.services.proxmox import provisioning_service
+
+            floor = provisioning_service.template_disk_floor_gb(source_vmid)
+            request_in.disk_size = max(
+                int(getattr(request_in, "disk_size", None) or 0), floor
+            )
 
     # ---------- 配額執法（E7）：寫入前先擋 ----------
+    # 先鎖住這位使用者，再檢查配額並寫入申請單（鎖持有到 commit），
+    # 否則同時送出的多張單會各自看不到對方而全部通過檢查。
+    _lock_user_quota(session, user.id)
     # 與 _reserved_by_requests／provision 同一套規格換算（LXC 看 rootfs_size、
     # VM 看 disk_size，未填時用預設值），否則可以用另一個欄位騙過送單時的配額
     req_cores, req_memory_mb, req_disk_gb = quota_service.request_specs(request_in)
@@ -466,11 +562,13 @@ def create(
     if request_in.resource_type == "vm":
         if not request_in.template_id:
             raise BadRequestError(t("vm_request.vm_requires_template"))
-        # Windows 範本帳號由 cloudbase-init 設定檔固定，前端不送 username
+        # Windows 範本帳號由 cloudbase-init 設定檔固定，前端不送 username。
+        # 查不到是不是 Windows 時讓 PVE 的錯誤照實回報，不可猜成非 Windows
+        # 而誤導使用者要求填表單上沒有的欄位。
         if not request_in.username:
             from app.services.proxmox import provisioning_service
 
-            if not provisioning_service.is_windows_template(request_in.template_id):
+            if not provisioning_service.template_is_windows(request_in.template_id):
                 raise BadRequestError(t("vm_request.vm_requires_username"))
 
     # ---------- GPU / vGPU 規格 ----------
@@ -530,7 +628,14 @@ def create(
             allow_open_ended=open_ended,
         )
 
+    # 自動核准要先拿容量分配鎖：create_vm_request 的 flush 會因為 user_id
+    # 外鍵對 user 列取得 FOR KEY SHARE，先 INSERT 再拿鎖會和 quick_practice
+    # launch（先拿容量鎖、再對同一列 FOR UPDATE）形成死結。鎖必須在任何
+    # 列鎖之前取得（見 pending_capacity.lock_allocation）。
+    auto_approved = can_auto_approve_vm_request(user, mode=mode)
     sealed_password = _seal_request_password(session, request_in)
+    if auto_approved:
+        pending_capacity.lock_allocation(session)
     db_request = vm_request_repo.create_vm_request(
         session=session,
         vm_request_in=request_in,
@@ -542,10 +647,7 @@ def create(
     )
 
     # ---------- role branching ----------
-    auto_approved = False
-    if can_auto_approve_vm_request(user, mode=mode):
-        # 選點到 commit 之間不能讓別的分配插隊（見 pending_capacity）
-        pending_capacity.lock_allocation(session)
+    if auto_approved:
         try:
             _approve_and_place(
                 session=session,
@@ -556,7 +658,6 @@ def create(
             # 放不下就整張不建立，不留下未核准也未排程的半成品
             session.rollback()
             raise
-        auto_approved = True
     # Otherwise (student, or teacher+scheduled): stays pending
 
     action_label = "vm_request_submit_auto_approved" if auto_approved else "vm_request_submit"
@@ -581,10 +682,12 @@ def create(
     # (quick_template mode is rejected above; quick practice provisions via
     # its own orchestrator.)
     if auto_approved and mode == "immediate":
-        _submit_provision(session, db_request)
+        _submit_provision_best_effort(session, db_request)
 
     logger.info(f"User {user.email} submitted VM request {db_request.id}")
-    return _to_public(db_request, user_override=user)
+    return _to_public(
+        db_request, user_override=user, is_admin_viewer=is_admin(user)
+    )
 
 
 def create_quick_practice_request(
@@ -603,11 +706,14 @@ def create_quick_practice_request(
     The orchestrator holds ``pending_capacity.lock_allocation``.
 
     The quick-practice orchestrator validates the whole environment, enforces
-    aggregate quota and active-session limits before calling this function.
-    Keeping the request creation here preserves the same approval, placement,
-    audit and provisioning path used by the legacy quick-template flow.
-    Disk floors are resolved by the orchestrator (``quick_practice``) so that
-    the quota it enforces and the request written here use the same value.
+    the one-active-session and rolling 24-hour (three sessions) limits, and
+    checks that the cluster can hold the whole environment before calling
+    this function. Quick practice does not count against the user's personal
+    quota. Keeping the request creation here preserves the same approval,
+    placement, audit and provisioning path used by the legacy quick-template
+    flow. Disk floors are resolved by the orchestrator (``quick_practice``)
+    so that the capacity check and the request written here use the same
+    value.
     """
     db_request = vm_request_repo.create_vm_request(
         session=session,
@@ -645,6 +751,23 @@ def _submit_provision(session: Session, db_request: VMRequest) -> None:
     )
 
 
+def _submit_provision_best_effort(session: Session, db_request: VMRequest) -> None:
+    """commit 後的入列：失敗只記 ERROR，申請單照常回傳。
+
+    申請單在入列之前就已 commit，入列失敗（例如 Redis 短暫斷線）若讓整個
+    請求回 500，使用者會以為沒送出而重送，造成重複建機；排程下一輪會替
+    已核准且還沒建機的申請重新入列，所以這裡不要把例外往外拋。
+    """
+    try:
+        _submit_provision(session, db_request)
+    except Exception:
+        logger.exception(
+            "Failed to enqueue provisioning for VM request %s; "
+            "the scheduler will retry",
+            db_request.id,
+        )
+
+
 def submit_course_provision(
     session: Session, *, request_id: uuid.UUID, user_id: uuid.UUID
 ) -> None:
@@ -664,13 +787,21 @@ def submit_course_provision(
 
 
 def list_by_user(
-    *, session: Session, user_id: uuid.UUID, skip: int = 0, limit: int = 100
+    *,
+    session: Session,
+    user_id: uuid.UUID,
+    skip: int = 0,
+    limit: int = 100,
+    is_admin_viewer: bool = False,
 ) -> VMRequestsPublic:
     requests, count = vm_request_repo.get_vm_requests_by_user(
         session=session, user_id=user_id, skip=skip, limit=limit
     )
     return VMRequestsPublic(
-        data=[_to_public(r) for r in requests], count=count
+        data=[
+            _to_public(r, is_admin_viewer=is_admin_viewer) for r in requests
+        ],
+        count=count,
     )
 
 
@@ -684,8 +815,9 @@ def list_all(
     requests, count = vm_request_repo.get_all_vm_requests(
         session=session, status=status, skip=skip, limit=limit
     )
+    # 呼叫端是管理員專用的清單端點（AdminUser），可以看錯誤原文
     return VMRequestsPublic(
-        data=[_to_public(r) for r in requests], count=count
+        data=[_to_public(r, is_admin_viewer=True) for r in requests], count=count
     )
 
 
@@ -698,7 +830,7 @@ def get(
     if not db_request:
         raise NotFoundError(t("vm_request.not_found"))
     require_vm_request_access(current_user, db_request.user_id)
-    return _to_public(db_request)
+    return _to_public(db_request, is_admin_viewer=is_admin(current_user))
 
 
 def _infeasible_review_explanation(
@@ -750,7 +882,10 @@ def get_review_context(
     # Use a far-future sentinel when end_at is None (infinite request).
     effective_end_at = normalize_datetime(db_request.end_at)
     if effective_end_at is None:
-        effective_end_at = _utc_now() + timedelta(days=3650)
+        # 無期限的迄點從申請的開始時間起算，不是從現在：開始時間晚於
+        # 現在 3650 天之後時，用現在起算的迄點會早於開始時間，重疊查詢
+        # 範圍就縮短了。
+        effective_end_at = open_ended_window_end(start_at)
 
     overlapping_requests = [
         item
@@ -762,13 +897,21 @@ def get_review_context(
         if item.id != db_request.id
     ]
 
+    # 重排試算會直接改寫 assigned_node／desired_node／placement_strategy_used：
+    # overlapping 也要像 projection_request 一樣做脫離 session 的副本，否則
+    # 後續查詢的 autoflush 會把試算值寫進資料庫並持有列鎖，回應也讀到
+    # 試算值而不是資料庫裡的落點。overlapping_requests 保留原物件，
+    # 回應的 assigned_node／desired_node 從它讀。
+    projected_overlapping = [
+        VMRequest.model_validate(item.model_dump()) for item in overlapping_requests
+    ]
     projection_request = VMRequest.model_validate(db_request.model_dump())
     projection_request.status = VMRequestStatus.approved
     projection_request.assigned_node = None
     projection_request.desired_node = None
     projection_request.placement_strategy_used = None
     projection_request.reviewed_at = projection_request.reviewed_at or _utc_now()
-    projected_requests = overlapping_requests + [projection_request]
+    projected_requests = projected_overlapping + [projection_request]
     # 排不進去的那張申請；None 表示重排成功
     blocked_request_id: uuid.UUID | None = None
     try:
@@ -848,6 +991,12 @@ def get_review_context(
         )
         if projected_node:
             projected_by_node.setdefault(projected_node, []).append(request.hostname)
+        # 非目前這張的 assigned_node／desired_node 讀回重排前的原物件：
+        # 副本上的值是試算落點，資料庫裡的落點才是回應要顯示的現況。
+        original = next(
+            (item for item in overlapping_requests if item.id == request.id),
+            None,
+        )
         overlap_items.append(
             VMRequestReviewOverlapItem(
                 request_id=request.id,
@@ -857,8 +1006,16 @@ def get_review_context(
                 end_at=request.end_at,
                 vmid=request.vmid,
                 status=db_request.status if request.id == db_request.id else request.status,
-                assigned_node=request.assigned_node,
-                desired_node=request.desired_node,
+                assigned_node=(
+                    original.assigned_node
+                    if original is not None
+                    else request.assigned_node
+                ),
+                desired_node=(
+                    original.desired_node
+                    if original is not None
+                    else request.desired_node
+                ),
                 actual_node=request.actual_node,
                 projected_node=projected_node,
                 projected_strategy=selection.strategy if selection else None,
@@ -890,13 +1047,15 @@ def get_review_context(
     ]
 
     node_score_breakdowns: list[VMRequestReviewNodeScore] = []
+    node_scores_unavailable = False
     # 排不進任何節點時沒有選定節點，也就沒有各節點的評分可比
     if request_selection is not None:
         try:
             breakdowns = vm_request_placement_service.get_preview_node_scores(
                 session=session,
                 db_request=projection_request,
-                reserved_requests=overlapping_requests,
+                # 評分要看重排後的預留落點，所以傳副本，不是原物件。
+                reserved_requests=projected_overlapping,
                 # 直接沿用核准路徑（rebuild_reserved_assignments）算出的落點，
                 # 讓畫面標示的選定節點與按下核准後的結果必然一致。
                 selected_node=request_selection.node,
@@ -919,10 +1078,13 @@ def get_review_context(
                 for b in breakdowns
             ]
         except Exception:
-            logger.debug(
-                "Could not compute node score breakdown for review context",
-                exc_info=True,
+            # 評分失敗不能只記 DEBUG：正式環境日誌看不到，審核者也無從知道
+            # 節點評分是算不出來還是本來就沒有。記 ERROR 並在 warnings 提示。
+            logger.exception(
+                "Could not compute node score breakdown for review context %s",
+                db_request.id,
             )
+            node_scores_unavailable = True
 
     plan = request_selection.plan if request_selection is not None else None
     feasible = bool(plan is not None and plan.feasible)
@@ -938,16 +1100,23 @@ def get_review_context(
             overlapping_requests=overlapping_requests,
         )
 
+    # 節點評分算不出來時只在 warnings 提示（不混進 plan_warnings／
+    # resource_warnings，那兩個是容量預警的清單）。
+    response_warnings = list(plan_warnings)
+    if node_scores_unavailable:
+        response_warnings.append(t("vm_request.node_scores_unavailable"))
+
     # --- gather resource warnings ---
     resource_warnings: list[str] = []
     if not feasible:
         resource_warnings.append(summary)
     resource_warnings.extend(plan_warnings)
     if db_request.resource_warning is not None:
-        resource_warnings.append(db_request.resource_warning)
+        resource_warnings.append(_display_resource_warning(db_request.resource_warning))
 
     return VMRequestReviewContext(
-        request=_to_public(db_request),
+        # 呼叫端是管理員專用的審核端點（AdminUser），可以看錯誤原文
+        request=_to_public(db_request, is_admin_viewer=True),
         window_start=start_at,
         window_end=effective_end_at,
         window_active_now=start_at <= now < effective_end_at,
@@ -960,7 +1129,7 @@ def get_review_context(
         ),
         summary=summary,
         reasons=reasons,
-        warnings=plan_warnings,
+        warnings=response_warnings,
         resource_warnings=resource_warnings,
         cluster_nodes=sorted(
             {
@@ -1088,8 +1257,8 @@ def review(
     ):
         start_at = normalize_datetime(refreshed.start_at)
         if start_at is not None and start_at <= _utc_now():
-            _submit_provision(session, refreshed)
-    return _to_public(refreshed)
+            _submit_provision_best_effort(session, refreshed)
+    return _to_public(refreshed, is_admin_viewer=is_admin(reviewer))
 
 
 def _is_provisioning_in_flight(db_request: Any) -> bool:
@@ -1103,6 +1272,89 @@ def _is_provisioning_in_flight(db_request: Any) -> bool:
     return not scheduling_policy.is_provisioning_stale(
         getattr(db_request, "provisioning_started_at", None), now=_utc_now()
     )
+
+
+def _clear_leftover_before_cancel(session: Session, db_request: Any) -> bool:
+    """清掉中斷的佈建留下的 PVE 機器與 IP，回傳是否可以安全地取消。
+
+    只有曾經開始過佈建（running 且有 ``provisioning_started_at``）的單可能
+    在 PVE 上留著 clone 好的機器卻沒把 vmid 寫回來；查不到 PVE、刪不掉
+    機器或放不掉 IP 時回傳 False，呼叫端不要把單標成 cancelled，否則殘留
+    機器與已配發的 IP 就再也沒有流程收。查不到殘留機器時回傳 True。
+    """
+    from app.services.network import ip_management_service
+    from app.services.proxmox import provisioning_service
+    from app.services.scheduling import policy as scheduling_policy
+    from app.services.scheduling import support as scheduling_support
+
+    try:
+        existing = scheduling_support.find_existing_resource_for_request(
+            session=session,
+            request=db_request,
+        )
+    except ProxmoxError as exc:
+        logger.warning(
+            "Deferring cancel of request %s: cannot confirm whether a leftover "
+            "machine exists: %s",
+            getattr(db_request, "id", None),
+            exc,
+        )
+        return False
+    except Exception:
+        logger.exception(
+            "Deferring cancel of request %s: failed to look for a leftover machine",
+            getattr(db_request, "id", None),
+        )
+        return False
+    if existing is None:
+        return True
+    try:
+        vmid = int(existing["vmid"])
+        node = str(existing["node"])
+    except (KeyError, TypeError, ValueError):
+        logger.warning(
+            "Deferring cancel of request %s: leftover machine entry is unusable: %s",
+            getattr(db_request, "id", None),
+            existing,
+        )
+        return False
+    if not node:
+        logger.warning(
+            "Deferring cancel of request %s: leftover VMID %s has no node",
+            getattr(db_request, "id", None),
+            vmid,
+        )
+        return False
+    hostname = getattr(db_request, "hostname", None)
+    if not provisioning_service.cleanup_failed_resource(
+        node,
+        vmid,
+        str(existing.get("type") or scheduling_policy.resource_type_for_request(db_request)),  # type: ignore[arg-type]
+        name=str(hostname) if hostname else None,
+    ):
+        logger.warning(
+            "Deferring cancel of request %s: leftover VMID %s on %s could not "
+            "be removed yet",
+            getattr(db_request, "id", None),
+            vmid,
+            node,
+        )
+        return False
+    try:
+        ip_management_service.release_ip(session, vmid)
+        session.flush()
+    except Exception:
+        # 放 IP 失敗時回滾剛剛的變更（包含對申請單列的鎖），下一輪重試
+        # 時才能重新取得鎖並再確認殘留
+        session.rollback()
+        logger.exception(
+            "Deferring cancel of request %s: failed to release the IP of "
+            "leftover VMID %s",
+            getattr(db_request, "id", None),
+            vmid,
+        )
+        return False
+    return True
 
 
 def cancel(
@@ -1136,13 +1388,19 @@ def cancel(
 
     require_vm_request_cancel(current_user, db_request.user_id)
 
+    if getattr(db_request, "request_kind", None) in {"quick_template", "course"}:
+        # 快速練習與課程實驗的機器是整組建立、整組回收的：單獨取消其中一張
+        # 會讓 reconcile 永遠等不到全部完成，練習卡在建立中。請改走結束整組
+        # 的流程，不要在這裡拆掉其中一台。
+        raise BadRequestError(t("vm_request.cancel_group_managed"))
+
     cancellable = (
         VMRequestStatus.pending,
         VMRequestStatus.approved,
     )
     if db_request.status not in cancellable:
         raise BadRequestError(
-            t("vm_request.cannot_cancel_status", status=db_request.status.value)
+            t("vm_request.cannot_cancel_status", status=_describe_request_status(db_request.status))
         )
 
     if (
@@ -1162,6 +1420,18 @@ def cancel(
         # 孤兒機器，請使用者等完成後走刪除流程。排隊中但還沒開始的任務
         # 會在開跑時看到 status != approved 自行放棄。
         raise BadRequestError(t("vm_request.cancel_provisioning_in_progress"))
+
+    if (
+        db_request.status == VMRequestStatus.approved
+        and db_request.vmid is None
+        and db_request.provisioning_status == VMProvisioningStatus.running
+        and db_request.provisioning_started_at is not None
+    ):
+        # running 已超過 stale 門檻（未超過的上一段已擋下）：worker 可能在
+        # clone 完成、vmid 寫回之前就中斷。取消前先清掉 PVE 殘留機器與 IP，
+        # 清不掉或查不到 PVE 時不要標成 cancelled，留給下一次取消再試。
+        if not _clear_leftover_before_cancel(session, db_request):
+            raise BadRequestError(t("vm_request.cancel_leftover_unconfirmed"))
 
     vm_request_repo.update_vm_request_status(
         session=session,
@@ -1195,7 +1465,7 @@ def cancel(
         session=session,
         request_id=request_id,
     )
-    return _to_public(refreshed)
+    return _to_public(refreshed, is_admin_viewer=is_admin(current_user))
 
 
 def retry(
@@ -1219,7 +1489,7 @@ def retry(
 
     if db_request.status != VMRequestStatus.approved:
         raise BadRequestError(
-            t("vm_request.retry_requires_approved", status=db_request.status.value)
+            t("vm_request.retry_requires_approved", status=_describe_request_status(db_request.status))
         )
     if db_request.provisioning_status != VMProvisioningStatus.failed:
         raise BadRequestError(
@@ -1231,12 +1501,38 @@ def retry(
         # 使用者刪機留下的已消耗申請不能被重試復活。
         if db_request.resource_warning in RESOURCE_DELETED_MARKERS:
             raise BadRequestError(t("vm_request.retry_already_provisioned"))
+        # 申請單仍留在原擁有者名下，但機器可能已被轉移：重試只會把現在
+        # 屬於別人的機器開起來，所以要重新確認呼叫者仍有這台機器的管理權
+        # （管理員由 require_resource_management 內的 bypass 處理）。
+        from app.services.resource.access import require_resource_management
+
+        require_resource_management(
+            session=session, user=current_user, vmid=db_request.vmid
+        )
+        # 一般開機經過 start_window_state 的時段檢查，重試這條路也要用同一份
+        # 判斷，否則時段已結束（或還沒開始）、已到期、班級非 active 的機器
+        # 照樣被開起來。
+        from app.services.resource.resource_service import (
+            _raise_start_blocked,
+            start_window_state,
+        )
+
+        reason, _, _ = start_window_state(
+            session=session, vmid=db_request.vmid, latest_request=db_request
+        )
+        _raise_start_blocked(reason)
         db_request.provisioning_status = VMProvisioningStatus.pending
         db_request.provisioning_error = None
         session.add(db_request)
         session.commit()
         session.refresh(db_request)
+    else:
+        # 還沒建好的申請時段已過，重試只會白白再 clone 一次；沿用開機
+        # 時段已結束的同一則訊息擋下。
+        end_at = normalize_datetime(getattr(db_request, "end_at", None))
+        if end_at is not None and _utc_now() >= end_at:
+            raise BadRequestError(t("resource.start_window_ended"))
 
-    _submit_provision(session, db_request)
-    return _to_public(db_request)
+    _submit_provision_best_effort(session, db_request)
+    return _to_public(db_request, is_admin_viewer=is_admin(current_user))
 

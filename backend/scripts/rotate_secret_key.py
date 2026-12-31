@@ -30,18 +30,49 @@ Rotate to a key you supply yourself::
 
     python -m scripts.rotate_secret_key --apply --new-key "<value>"
 
+Stop the backend and the worker first.  Running services keep encrypting
+with the old key (cached in memory) and write ciphertext the new key cannot
+decrypt; on PostgreSQL this script locks the affected tables for the
+duration of the run, but rows written after it commits are not covered.
+Prefer a one-off container over ``docker compose exec`` into a running one::
+
+    docker compose run --rm backend python -m scripts.rotate_secret_key --apply --skip-env-update
+
 Inside the backend container the project .env is not mounted; run it there
 with ``--skip-env-update`` (the new key is printed for you to put in .env
 yourself), or point ``--env-file`` at the right file.  The .env is checked
-before the database is touched.
+and a staged replacement is prepared before the database is touched.
+
+If rows written with the old key slip through anyway, rescue them with a
+second run that names both keys explicitly::
+
+    python -m scripts.rotate_secret_key --apply --old-key "<old>" --new-key "<new>"
 
 A value that decrypts under neither the old nor the new key was encrypted under
 some earlier key and is already unrecoverable.  The run aborts on those by
 default; pass ``--skip-undecryptable`` to rotate everything else and leave them
 as they are.
 
-After a successful run, restart the backend and the worker.  Every issued access and refresh
-token stops validating, so all users must log in again.
+Legacy salt
+-----------
+The re-encryption migration once derived its Fernet key with the salt
+``campus-cloud-fernet-v1`` before that salt was renamed to
+``SkyLab-fernet-v1``.  Databases upgraded in between keep ciphertext under
+the old salt, which the current salt cannot open.  A normal rotation
+already tries the legacy salt when the current one fails and rewrites
+such values under the new key, so no special step is needed there.  To
+repair those values without changing SECRET_KEY (no .env edit, no
+container recreation), run::
+
+    python -m scripts.rotate_secret_key --apply --fix-legacy-salt
+
+After a successful run, recreate the backend and the worker with
+``docker compose up -d backend worker``.  ``docker compose restart`` reuses
+the old containers and their environment, so it would keep using the old
+key.  Every issued access and refresh token stops validating, so all users
+must log in again.  On hosts deployed by GitHub Actions
+(``deploy-pve-test.yml``), also write the new key into ``/opt/skylab/.env``:
+each deployment copies that file over the checkout's .env.
 """
 
 from __future__ import annotations
@@ -49,8 +80,10 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import secrets
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,7 +94,7 @@ from sqlalchemy import inspect, text
 
 from app.core.config import settings
 from app.core.db import engine
-from app.core.security import derive_fernet
+from app.core.security import _LEGACY_FERNET_SALT, derive_fernet
 
 logger = logging.getLogger("rotate_secret_key")
 
@@ -115,32 +148,53 @@ def _quote(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
 
 
+def _decrypt_or_none(fernet: Fernet, value: str) -> bytes | None:
+    try:
+        return fernet.decrypt(value.encode())
+    except (InvalidToken, ValueError):
+        return None
+
+
 def rotate_value(
     value: str,
     *,
     old_fernet: Fernet,
     new_fernet: Fernet,
     legacy_plaintext_pem: bool = False,
+    legacy_old_fernet: Fernet | None = None,
+    legacy_new_fernet: Fernet | None = None,
 ) -> tuple[str, str | None]:
     """Re-encrypt one stored value.
 
     Returns ``(outcome, new_value)`` where outcome is ``"rotated"`` (new_value
     holds the new ciphertext), ``"skipped"`` (already under the new key) or
     ``"failed"`` (neither key decrypts it; leave it untouched).
+
+    The legacy-salt Fernets cover ciphertext written while the salt was
+    still ``campus-cloud-fernet-v1``: such a value decrypts only under the
+    legacy salt, so it is re-encrypted under ``new_fernet`` (current salt)
+    instead of being reported as lost.  A value already under the new key
+    but still on the legacy salt is rotated too -- only a current-salt
+    value counts as ``"skipped"``.
     """
-    try:
-        plain = old_fernet.decrypt(value.encode())
-    except (InvalidToken, ValueError):
-        # Already rotated, or written under a different key. Leave it alone --
-        # overwriting would destroy the only copy.
-        try:
-            new_fernet.decrypt(value.encode())
-        except (InvalidToken, ValueError):
-            if legacy_plaintext_pem and value.startswith(_PLAINTEXT_PEM_MARKER):
-                return "rotated", new_fernet.encrypt(value.encode()).decode()
-            return "failed", None
+    plain = _decrypt_or_none(old_fernet, value)
+    if plain is not None:
+        return "rotated", new_fernet.encrypt(plain).decode()
+    if legacy_old_fernet is not None:
+        plain = _decrypt_or_none(legacy_old_fernet, value)
+        if plain is not None:
+            return "rotated", new_fernet.encrypt(plain).decode()
+    if _decrypt_or_none(new_fernet, value) is not None:
         return "skipped", None
-    return "rotated", new_fernet.encrypt(plain).decode()
+    if legacy_new_fernet is not None:
+        plain = _decrypt_or_none(legacy_new_fernet, value)
+        if plain is not None:
+            return "rotated", new_fernet.encrypt(plain).decode()
+    # Already rotated, or written under a different key. Leave it alone --
+    # overwriting would destroy the only copy.
+    if legacy_plaintext_pem and value.startswith(_PLAINTEXT_PEM_MARKER):
+        return "rotated", new_fernet.encrypt(value.encode()).decode()
+    return "failed", None
 
 
 def _load_json_payload(value: object) -> dict[str, Any] | None:
@@ -182,6 +236,10 @@ def find_env_file(explicit: str | None = None) -> Path:
     env_path = (
         Path(explicit) if explicit else Path(__file__).resolve().parents[2] / ".env"
     )
+    # Resolve a symlink to the real file: os.replace through the link would
+    # replace the link itself, and the staged replacement must sit beside
+    # the real file so its ownership can be preserved.
+    env_path = env_path.resolve()
     if not env_path.exists():
         raise SystemExit(
             f"找不到 .env：{env_path}。用 --env-file 指定路徑；在容器內執行"
@@ -189,28 +247,130 @@ def find_env_file(explicit: str | None = None) -> Path:
         )
     if not _SECRET_KEY_LINE.search(env_path.read_text(encoding="utf-8")):
         raise SystemExit(f"在 {env_path} 中找不到 SECRET_KEY= 這一行")
+    if not os.access(env_path, os.W_OK) or not os.access(env_path.parent, os.W_OK):
+        raise SystemExit(
+            f"{env_path} 或其所在目錄不可寫；先修正權限再輪替，"
+            "否則資料庫改完金鑰後 .env 無法更新。"
+        )
     return env_path
 
 
-def write_secret_key(env_path: Path, new_key: str) -> None:
-    """Replace the SECRET_KEY line in .env, preserving everything else."""
+def _write_file_with_mode(
+    path: Path, content: str, mode: int, *, owner: tuple[int, int] | None = None
+) -> None:
+    """Write ``content`` to ``path`` and leave it with exactly ``mode``.
+
+    ``os.open``'s mode only applies when the file is created, so chmod
+    afterwards to cover a pre-existing file (e.g. an old .bak).  The mode is
+    only enforced on POSIX; Windows has no equivalent permission bits.
+
+    On POSIX, ``owner`` (the uid/gid of the file being replaced) is restored
+    afterwards: a fresh staged file would otherwise take the process's
+    uid/gid, so a root-run rotation of a deployment-owned ``.env`` would
+    leave a root-owned file the deployment account cannot read.  A failed
+    chown aborts staging, before the database is touched.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+        handle.write(content)
+    if os.name != "nt":
+        os.chmod(path, mode)
+        if owner is not None:
+            try:
+                os.chown(path, owner[0], owner[1])
+            except OSError as exc:
+                raise SystemExit(
+                    f"無法將 {path} 的擁有者改回 {owner[0]}:{owner[1]}（{exc}）；"
+                    "先修正權限再輪替，否則資料庫改完金鑰後 .env 無法由原擁有者讀取。"
+                ) from exc
+
+
+def prepare_env_update(env_path: Path, new_key: str) -> Path:
+    """Stage the new .env (plus a backup) without touching the original.
+
+    Returns the staged file in the same directory.  Preparing this before
+    the database is rotated means a failure here leaves the database
+    untouched, and :func:`commit_env_update` is then a same-directory
+    ``os.replace``.
+    """
+    # Resolve a symlink here too, so callers that bypass find_env_file
+    # (e.g. write_secret_key) still replace the real file, not the link.
+    env_path = env_path.resolve()
     original = env_path.read_text(encoding="utf-8")
     if not _SECRET_KEY_LINE.search(original):
         raise SystemExit(f"在 {env_path} 中找不到 SECRET_KEY= 這一行")
-
-    backup = env_path.with_suffix(env_path.suffix + ".bak")
-    backup.write_text(original, encoding="utf-8")
+    original_stat = env_path.stat()
+    original_mode = stat.S_IMODE(original_stat.st_mode)
+    owner = (
+        (original_stat.st_uid, original_stat.st_gid) if os.name != "nt" else None
+    )
+    backup = env_path.with_name(env_path.name + ".bak")
+    # Never wider than the original: the backup holds every other secret.
+    _write_file_with_mode(
+        backup, original, original_mode & 0o600 or 0o600, owner=owner
+    )
     # A callable replacement: a user-supplied key may contain backslashes.
     # Replace every SECRET_KEY line: dotenv and Compose use the last one, so
     # updating only the first would leave the old key in effect.
     updated = _SECRET_KEY_LINE.sub(lambda _: f"SECRET_KEY={new_key}", original)
-    env_path.write_text(updated, encoding="utf-8")
-    logger.info("已更新 %s（原檔備份於 %s）", env_path.name, backup.name)
+    staged = env_path.with_name(env_path.name + ".rotate-tmp")
+    _write_file_with_mode(staged, updated, original_mode, owner=owner)
+    return staged
 
 
-def rotate(*, new_key: str, apply: bool, skip_undecryptable: bool) -> int:
-    old_fernet = derive_fernet(settings.SECRET_KEY)
+def commit_env_update(staged: Path, env_path: Path) -> None:
+    """Atomically move a staged .env prepared by :func:`prepare_env_update`."""
+    # Resolve here as well: replacing through a symlink would replace
+    # the link itself instead of the real file it points to.
+    env_path = env_path.resolve()
+    os.replace(staged, env_path)
+    logger.info("已更新 %s", env_path.name)
+    logger.warning(
+        "原檔備份於 %s（含舊金鑰與其他密碼）；確認無誤後請刪除備份。",
+        env_path.with_name(env_path.name + ".bak").name,
+    )
+
+
+def write_secret_key(env_path: Path, new_key: str) -> None:
+    """Replace the SECRET_KEY line in .env, preserving everything else."""
+    commit_env_update(prepare_env_update(env_path, new_key), env_path)
+
+
+# Compose expands $VAR in unquoted .env values and treats " #" as a comment,
+# while the database encrypts the raw string: a key with such characters
+# would be read back truncated.  secrets.token_urlsafe only emits these.
+_NEW_KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def validate_new_key(new_key: str) -> None:
+    if not _NEW_KEY_PATTERN.fullmatch(new_key):
+        raise SystemExit(
+            "新的 SECRET_KEY 只能包含英數字、連字號與底線；"
+            "其他字元（例如 $、空白、#、引號）在 Docker Compose 讀取 .env 時會被"
+            "展開或截斷，讓服務讀到的金鑰和加密用的不同。"
+        )
+
+
+def _row_lock_clause(is_postgresql: bool) -> str:
+    # FOR UPDATE locks each row until commit/rollback, so a concurrent
+    # writer cannot slip a change in between the SELECT and the UPDATE.
+    return " FOR UPDATE" if is_postgresql else ""
+
+
+def rotate(
+    *,
+    new_key: str,
+    apply: bool,
+    skip_undecryptable: bool,
+    old_key: str | None = None,
+) -> int:
+    old_key_value = old_key if old_key is not None else settings.SECRET_KEY
+    old_fernet = derive_fernet(old_key_value)
     new_fernet = derive_fernet(new_key)
+    # Same keys under the pre-rename salt, so ciphertext from databases
+    # upgraded before the rename is rescued instead of reported lost.
+    legacy_old_fernet = derive_fernet(old_key_value, salt=_LEGACY_FERNET_SALT)
+    legacy_new_fernet = derive_fernet(new_key, salt=_LEGACY_FERNET_SALT)
     inspector = inspect(engine)
     existing_tables = set(inspector.get_table_names())
 
@@ -252,6 +412,22 @@ def rotate(*, new_key: str, apply: bool, skip_undecryptable: bool) -> int:
     # all-or-nothing: a partially rotated table would be unrecoverable.
     with engine.connect() as conn:
         transaction = conn.begin()
+        is_postgresql = engine.dialect.name == "postgresql"
+        if is_postgresql:
+            # SHARE ROW EXCLUSIVE conflicts with the ROW EXCLUSIVE lock a
+            # write takes, so no other session can write these tables until
+            # we commit or roll back.
+            lock_tables = sorted(
+                {
+                    spec.table
+                    for spec in (*ENCRYPTED_COLUMNS, *ENCRYPTED_JSON_FIELDS)
+                    if spec.table in existing_tables
+                }
+            )
+            for table in lock_tables:
+                conn.execute(
+                    text(f"LOCK TABLE {_quote(table)} IN SHARE ROW EXCLUSIVE MODE")
+                )
         for spec in ENCRYPTED_COLUMNS:
             if not column_exists(spec):
                 continue
@@ -262,6 +438,7 @@ def rotate(*, new_key: str, apply: bool, skip_undecryptable: bool) -> int:
                 text(
                     f"SELECT {pk_col} AS pk, {col} AS value FROM {table} "
                     f"WHERE {col} IS NOT NULL AND {col} <> ''"
+                    f"{_row_lock_clause(is_postgresql)}"
                 )
             ).all()
 
@@ -271,12 +448,19 @@ def rotate(*, new_key: str, apply: bool, skip_undecryptable: bool) -> int:
                     old_fernet=old_fernet,
                     new_fernet=new_fernet,
                     legacy_plaintext_pem=spec.legacy_plaintext_pem,
+                    legacy_old_fernet=legacy_old_fernet,
+                    legacy_new_fernet=legacy_new_fernet,
                 )
                 tally(outcome, spec, row.pk)
                 if apply and new_value is not None:
+                    # Compare against the value just read: never overwrite a
+                    # value that changed after the SELECT.
                     conn.execute(
-                        text(f"UPDATE {table} SET {col} = :value WHERE {pk_col} = :pk"),
-                        {"value": new_value, "pk": row.pk},
+                        text(
+                            f"UPDATE {table} SET {col} = :value "
+                            f"WHERE {pk_col} = :pk AND {col} = :old_value"
+                        ),
+                        {"value": new_value, "pk": row.pk, "old_value": row.value},
                     )
 
             logger.info("%s.%s：%d 筆", spec.table, spec.column, len(rows))
@@ -294,6 +478,7 @@ def rotate(*, new_key: str, apply: bool, skip_undecryptable: bool) -> int:
                 text(
                     f"SELECT {pk_col} AS pk, {col} AS value FROM {table} "
                     f"WHERE CAST({col} AS text) LIKE :needle"
+                    f"{_row_lock_clause(is_postgresql)}"
                 ),
                 {"needle": f'%"{_JSON_FIELD_KEY}"%'},
             ).all()
@@ -308,17 +493,34 @@ def rotate(*, new_key: str, apply: bool, skip_undecryptable: bool) -> int:
                     continue
                 count += 1
                 outcome, new_value = rotate_value(
-                    enc, old_fernet=old_fernet, new_fernet=new_fernet
+                    enc,
+                    old_fernet=old_fernet,
+                    new_fernet=new_fernet,
+                    legacy_old_fernet=legacy_old_fernet,
+                    legacy_new_fernet=legacy_new_fernet,
                 )
                 tally(outcome, spec, row.pk)
                 if apply and new_value is not None:
                     payload[_JSON_FIELD_KEY] = new_value
+                    # Legacy text columns come back as the raw string, so the
+                    # guard can compare it exactly; a parsed json column is
+                    # covered by FOR UPDATE instead.
+                    if isinstance(row.value, str):
+                        guard_sql = f" AND CAST({col} AS text) = :old_value"
+                        params: dict[str, Any] = {
+                            "value": json.dumps(payload),
+                            "pk": row.pk,
+                            "old_value": row.value,
+                        }
+                    else:
+                        guard_sql = ""
+                        params = {"value": json.dumps(payload), "pk": row.pk}
                     conn.execute(
                         text(
                             f"UPDATE {table} SET {col} = {new_value_sql} "
-                            f"WHERE {pk_col} = :pk"
+                            f"WHERE {pk_col} = :pk{guard_sql}"
                         ),
-                        {"value": json.dumps(payload), "pk": row.pk},
+                        params,
                     )
 
             logger.info(
@@ -363,6 +565,19 @@ def main() -> int:
         help="指定新的 SECRET_KEY；未指定時自動產生",
     )
     parser.add_argument(
+        "--old-key",
+        default=None,
+        help="用哪把舊金鑰解密；預設用目前的 SECRET_KEY。"
+        "輪替後仍有舊金鑰寫入的列時，用 --old-key <舊金鑰> --new-key <新金鑰> 再跑一次補救",
+    )
+    parser.add_argument(
+        "--fix-legacy-salt",
+        action="store_true",
+        help="只把舊 salt（campus-cloud-fernet-v1）加密的密文改寫成目前的 salt；"
+        "SECRET_KEY 不變，不更新 .env，也不必重建容器。--old-key 指定要解密的金鑰，"
+        "預設用目前的 SECRET_KEY",
+    )
+    parser.add_argument(
         "--skip-undecryptable",
         action="store_true",
         help="遇到舊金鑰也解不開的值時，略過它們而非中止（那些值本來就已失效）",
@@ -379,37 +594,123 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    new_key = args.new_key or secrets.token_urlsafe(48)
-    if new_key == settings.SECRET_KEY:
-        raise SystemExit("新舊 SECRET_KEY 相同，無需輪替")
-    if len(new_key) < _MIN_KEY_LENGTH:
-        raise SystemExit(f"新的 SECRET_KEY 至少要 {_MIN_KEY_LENGTH} 個字元")
+    if args.fix_legacy_salt:
+        # Repair only the salt: the same SECRET_KEY is used on both sides,
+        # so there is no new key to validate or write into .env.
+        if args.new_key is not None and args.new_key != (
+            args.old_key or settings.SECRET_KEY
+        ):
+            raise SystemExit(
+                "--fix-legacy-salt 不換 SECRET_KEY；--new-key 只能等於 --old-key"
+            )
+        new_key = args.old_key or settings.SECRET_KEY
+    else:
+        # Compare against the key actually used to decrypt, not the current
+        # SECRET_KEY: a rescue run targets the key .env already holds and
+        # decrypts with the older one, so new_key == settings.SECRET_KEY
+        # is exactly the case that must be allowed.
+        old_key_value = args.old_key or settings.SECRET_KEY
+        new_key = args.new_key or secrets.token_urlsafe(48)
+        if new_key == old_key_value:
+            raise SystemExit("新舊 SECRET_KEY 相同，無需輪替")
+        if len(new_key) < _MIN_KEY_LENGTH:
+            raise SystemExit(f"新的 SECRET_KEY 至少要 {_MIN_KEY_LENGTH} 個字元")
+        validate_new_key(new_key)
+
+    # A rescue run names the old key explicitly and targets the key .env
+    # already holds: only the stored values need fixing. Staging or
+    # committing .env would also overwrite .env.bak, the only copy still
+    # holding the old key, so both steps are skipped for it.
+    key_already_current = (
+        not args.fix_legacy_salt
+        and args.old_key is not None
+        and new_key == settings.SECRET_KEY
+    )
 
     env_path: Path | None = None
-    if args.apply and not args.skip_env_update:
+    staged_env: Path | None = None
+    if (
+        args.apply
+        and not args.skip_env_update
+        and not args.fix_legacy_salt
+        and not key_already_current
+    ):
         env_path = find_env_file(args.env_file)
+        # Stage the replacement (and the backup) before touching the
+        # database: if staging fails, nothing was rotated.
+        staged_env = prepare_env_update(env_path, new_key)
 
     if not args.apply:
         logger.info("── 預覽模式（不寫入任何東西）──")
 
-    exit_code = rotate(
-        new_key=new_key,
-        apply=args.apply,
-        skip_undecryptable=args.skip_undecryptable,
-    )
+    try:
+        exit_code = rotate(
+            new_key=new_key,
+            apply=args.apply,
+            skip_undecryptable=args.skip_undecryptable,
+            old_key=args.old_key,
+        )
+    except Exception as exc:
+        # rotate() commits nothing on exception, so .env was not changed.
+        # The staged replacement (if any) still holds the uncommitted new
+        # key and every other secret; leave it in place and say where it
+        # is instead of silently discarding or keeping it unnoticed.
+        logger.error("輪替失敗（%s）；.env 未變更，資料庫未提交。", exc)
+        if staged_env is not None:
+            logger.error(
+                "暫存檔 %s 仍保留未生效的新金鑰與其他機密，請檢查後手動處理。",
+                staged_env,
+            )
+        raise
     if exit_code != 0:
+        if staged_env is not None:
+            staged_env.unlink(missing_ok=True)
         return exit_code
 
     if args.apply:
-        if env_path is not None:
-            write_secret_key(env_path, new_key)
+        if args.fix_legacy_salt:
+            logger.info(
+                "完成。舊 salt 的密文已改寫成目前的 salt；SECRET_KEY 未變，"
+                "不用更新 .env，也不用重建 backend 與 worker。"
+            )
+        elif key_already_current:
+            logger.info("完成。SECRET_KEY 未變，已補救用舊金鑰寫入的列。")
+        elif staged_env is not None and env_path is not None:
+            try:
+                commit_env_update(staged_env, env_path)
+            except OSError as exc:
+                # The database is already committed under the new key: the
+                # key must not be lost with this process, and the staged
+                # file is still the only copy of the new .env. Keep it and
+                # say so, rather than deleting it on the assumption the
+                # database state is known.
+                logger.error("寫入 .env 失敗（%s）；資料庫已改用新金鑰加密。", exc)
+                logger.error(
+                    "暫存檔 %s 仍保留新金鑰的 .env 內容，請勿刪除；"
+                    "資料庫已提交，唯一的新金鑰就在這份暫存檔與下面印出的值裡。",
+                    staged_env,
+                )
+                logger.error(
+                    "請手動把下面這個值寫進 .env 的 SECRET_KEY（backend 與 worker 共用）："
+                )
+                logger.error("SECRET_KEY=%s", new_key)
+                return 1
         else:
             logger.warning(
                 "資料庫已改用新金鑰加密，但 .env 未更新。請立刻把 .env 的 "
-                "SECRET_KEY 改成下面這個值（backend 與 worker 共用），再重啟："
+                "SECRET_KEY 改成下面這個值（backend 與 worker 共用）："
             )
             logger.warning("SECRET_KEY=%s", new_key)
-        logger.info("完成。請重啟 backend 與 worker；所有使用者需要重新登入。")
+            logger.warning(
+                "若這台主機由 GitHub Actions 部署（deploy-pve-test.yml），"
+                "也要把同一把金鑰寫進 /opt/skylab/.env，否則下次部署會用舊值蓋回來。"
+            )
+        if not args.fix_legacy_salt and not key_already_current:
+            logger.info(
+                "完成。請用 docker compose up -d backend worker 重建 backend 與 worker"
+                "（docker compose restart 不會讀到新的 .env）；所有使用者需要重新登入。"
+                "若由 GitHub Actions 部署，也要把新金鑰同步寫進 /opt/skylab/.env。"
+            )
     else:
         logger.info("預覽結束。加上 --apply 才會實際輪替。")
     return 0

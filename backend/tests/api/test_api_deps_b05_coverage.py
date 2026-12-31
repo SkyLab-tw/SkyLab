@@ -33,9 +33,12 @@ def proxmox_calls(monkeypatch):
         "require_resource_ownership",
         "require_resource_use",
         "require_resource_console_access",
-        "require_resource_management",
+        "require_firewall_management",
     ):
         monkeypatch.setattr(proxmox_deps, name, access(name))
+    # 測試用的是假 session；讓出連線的行為由
+    # test_proxmox_deps_release_before_pve_lookup 另外驗證
+    monkeypatch.setattr(proxmox_deps, "end_read_transaction", lambda _session: None)
     monkeypatch.setattr(
         proxmox_deps.proxmox_service,
         "find_resource",
@@ -76,7 +79,86 @@ def test_proxmox_resource_deps(proxmox_calls, monkeypatch) -> None:
         ("require_resource_use", 102),
         ("require_resource_console_access", 103),
         ("require_resource_console_access", 104),
-        ("require_resource_management", 105),
+        ("require_firewall_management", 105),
+    ]
+
+
+def test_check_firewall_access_rejects_quick_practice(monkeypatch) -> None:
+    """防火牆檢查要走防火牆專用的判定：快速練習機即使是擁有者也要擋下。"""
+    from app.exceptions import PermissionDeniedError
+
+    def _deny(*, session, user, vmid):
+        raise PermissionDeniedError("quick practice")
+
+    monkeypatch.setattr(proxmox_deps, "require_firewall_management", _deny)
+    with pytest.raises(PermissionDeniedError):
+        proxmox_deps.check_firewall_access(105, SimpleNamespace(id=uuid.uuid4()), object())
+
+
+def test_proxmox_deps_release_before_pve_lookup(monkeypatch) -> None:
+    """查 PVE 之前要先結束讀取交易，連線不要抱著等 PVE 回應。"""
+    events: list[tuple[str, int]] = []
+
+    def access(name):
+        def _fn(*, session, user, vmid):
+            events.append((name, vmid))
+
+        return _fn
+
+    for name in (
+        "require_resource_ownership",
+        "require_resource_use",
+        "require_resource_console_access",
+        "require_firewall_management",
+    ):
+        monkeypatch.setattr(proxmox_deps, name, access(name))
+    monkeypatch.setattr(
+        proxmox_deps, "end_read_transaction", lambda _session: events.append(("release", -1))
+    )
+    monkeypatch.setattr(
+        proxmox_deps.proxmox_service,
+        "find_resource",
+        lambda vmid: events.append(("find_resource", vmid)) or {"vmid": vmid},
+    )
+    monkeypatch.setattr(
+        proxmox_deps.proxmox_service,
+        "find_lxc",
+        lambda vmid: events.append(("find_lxc", vmid)) or {"vmid": vmid},
+    )
+
+    from app.services.teaching import access as teaching_access
+
+    monkeypatch.setattr(
+        teaching_access,
+        "require_vm_teaching_access",
+        lambda _session, _user, vmid: events.append(("require_vm_teaching_access", vmid)),
+    )
+
+    user = SimpleNamespace(id=uuid.uuid4())
+    session = object()
+
+    assert proxmox_deps.get_resource_info(201, user, session)["vmid"] == 201
+    assert proxmox_deps.get_resource_info_controllable(202, user, session)["vmid"] == 202
+    assert proxmox_deps.get_vm_info_controllable(203, user, session)["vmid"] == 203
+    assert proxmox_deps.get_lxc_info_controllable(204, user, session)["vmid"] == 204
+    assert proxmox_deps.get_resource_info_teaching(205, user, session)["vmid"] == 205
+
+    assert events == [
+        ("require_resource_ownership", 201),
+        ("release", -1),
+        ("find_resource", 201),
+        ("require_resource_use", 202),
+        ("release", -1),
+        ("find_resource", 202),
+        ("require_resource_console_access", 203),
+        ("release", -1),
+        ("find_resource", 203),
+        ("require_resource_console_access", 204),
+        ("release", -1),
+        ("find_lxc", 204),
+        ("require_vm_teaching_access", 205),
+        ("release", -1),
+        ("find_resource", 205),
     ]
 
 
@@ -112,6 +194,22 @@ def test_ai_api_key_rejects_non_bearer_and_empty() -> None:
     assert caught.value.status_code == 401
     with pytest.raises(HTTPException) as caught:
         ai_api_key.get_current_user_by_ai_api_key(_FakeSession([]), "Bearer    ")
+    assert caught.value.status_code == 401
+
+
+def test_ai_api_key_non_ascii_key_returns_401_not_type_error(monkeypatch) -> None:
+    """前綴對得上候選金鑰、尾端夾非 ASCII 字元時應回 401，不可拋 TypeError。"""
+    monkeypatch.setattr(ai_api_key, "decrypt_value", lambda _value: "ccai_abcdefghij1234")
+    with pytest.raises(HTTPException) as caught:
+        ai_api_key.get_current_user_by_ai_api_key(
+            _FakeSession([_credential()]), "Bearer ccai_abcdefghij1234é"
+        )
+    assert caught.value.status_code == 401
+
+
+async def test_authenticate_ai_api_key_rejects_non_ascii_before_cache() -> None:
+    with pytest.raises(HTTPException) as caught:
+        await ai_api_key.authenticate_ai_api_key("Bearer ccai_abcdefghij1234é")
     assert caught.value.status_code == 401
 
 

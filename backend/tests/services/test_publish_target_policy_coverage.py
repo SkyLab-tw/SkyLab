@@ -20,7 +20,7 @@ def test_parse_helpers_skip_empty_and_invalid_values() -> None:
     assert [str(n) for n in networks] == ["10.0.0.0/24"]
 
 
-def test_allocation_lookup_failure_falls_back_to_holder_check(
+def test_allocation_lookup_failure_propagates_instead_of_falling_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def broken(**_kwargs):
@@ -28,8 +28,9 @@ def test_allocation_lookup_failure_falls_back_to_holder_check(
 
     monkeypatch.setattr(resource_repo, "get_allocated_ip_address", broken)
 
-    # 查不到配發紀錄就退回「不可是別人的位址」檢查；簡化 session 沒有任何紀錄
-    publish_target_policy.assert_publishable_vm_ip(object(), "10.0.0.5", vmid=101)
+    # 配發紀錄查詢失敗就擋下，不能退回只檢查「不可是別人的位址」
+    with pytest.raises(RuntimeError, match="db down"):
+        publish_target_policy.assert_publishable_vm_ip(object(), "10.0.0.5", vmid=101)
 
 
 def test_invalid_target_skips_holder_check_and_is_rejected(
@@ -38,15 +39,20 @@ def test_invalid_target_skips_holder_check_and_is_rejected(
     monkeypatch.setattr(
         resource_repo, "get_allocated_ip_address", lambda **_kwargs: None
     )
+    monkeypatch.setattr(ip_management_service, "get_subnet_config", lambda _s: None)
     lookups: list[str] = []
     monkeypatch.setattr(
         ip_management_service,
         "get_allocation_by_ip",
         lambda session, ip: lookups.append(ip),
     )
+    # PVE 連線／節點查詢回空清單，讓檢查走到格式驗證
+    session = SimpleNamespace(
+        exec=lambda _stmt: SimpleNamespace(all=lambda: [])
+    )
 
     with pytest.raises(BadRequestError):
-        publish_target_policy.assert_publishable_vm_ip(object(), "garbage", vmid=101)
+        publish_target_policy.assert_publishable_vm_ip(session, "garbage", vmid=101)
     assert lookups == []
 
 

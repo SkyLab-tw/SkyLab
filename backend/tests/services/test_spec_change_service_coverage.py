@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, SQLModel, create_engine, select
 
+from app.core.i18n import t
 from app.exceptions import (
     AppError,
     BadRequestError,
@@ -228,19 +229,19 @@ def test_describe_changes_covers_every_field() -> None:
     assert svc._describe_changes(request)[-1] == "Expiry: 2026-12-01 -> 2027-01-01"
 
 
-def test_resource_names_best_effort(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_resource_index_best_effort(monkeypatch: pytest.MonkeyPatch) -> None:
     _fake_pve(monkeypatch, listing=RuntimeError("pve down"))
-    assert svc._resource_names() == {}
+    assert svc._resource_index() == {}
 
     _fake_pve(
         monkeypatch,
         listing=[
             {"vmid": None, "name": "x"},
             {"vmid": "101", "name": None},
-            {"vmid": 102, "name": "web"},
+            {"vmid": 102, "name": "web", "node": "pve1"},
         ],
     )
-    assert svc._resource_names() == {101: "", 102: "web"}
+    assert svc._resource_index() == {101: ("", None), 102: ("web", "pve1")}
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +254,7 @@ def test_list_by_user_and_list_all_include_names(
 ) -> None:
     user = _user(db)
     vmid = _vmid()
+    _resource(db, user=user, vmid=vmid)
     _request(db, user=user, vmid=vmid)
     _fake_pve(monkeypatch, listing=[{"vmid": vmid, "name": "my-vm"}])
 
@@ -266,6 +268,41 @@ def test_list_by_user_and_list_all_include_names(
 
     empty = svc.list_all(session=db, vmid=-1)
     assert empty.data == []
+
+
+def test_to_public_list_does_not_leak_reused_vmid(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """resource_vmid 為 NULL 的舊單不能顯示沿用同一 VMID 的新機器名稱與節點。"""
+    user = _user(db)
+    vmid = _vmid()
+    orphan = _request(
+        db, user=user, vmid=vmid, change_type=SpecChangeType.gpu, requested_cpu=None
+    )
+    assert orphan.resource_vmid is None
+    monkeypatch.setattr(svc, "_gpu_labels", lambda *_a, **_k: {})
+    _fake_pve(
+        monkeypatch, listing=[{"vmid": vmid, "name": "b-thesis-db", "node": "pve-b"}]
+    )
+
+    mine = svc.list_by_user(session=db, user_id=user.id)
+    assert mine.data[0].resource_name is None
+    assert mine.data[0].current_node is None
+
+    # 機器還在時仍要顯示名稱與節點
+    _resource(db, user=user, vmid=vmid)
+    live = _request(
+        db,
+        user=user,
+        vmid=vmid,
+        change_type=SpecChangeType.gpu,
+        requested_cpu=None,
+    )
+    assert live.resource_vmid == vmid
+    mine = svc.list_by_user(session=db, user_id=user.id)
+    live_public = next(item for item in mine.data if item.id == live.id)
+    assert live_public.resource_name == "b-thesis-db"
+    assert live_public.current_node == "pve-b"
 
 
 # ---------------------------------------------------------------------------
@@ -324,8 +361,10 @@ def test_create_validates_requested_values(
     db: Session, monkeypatch: pytest.MonkeyPatch, fields: dict[str, Any]
 ) -> None:
     admin = _user(db, admin=True)
+    vmid = _vmid()
+    _resource(db, user=admin, vmid=vmid)
     _fake_pve(monkeypatch)
-    payload = SpecChangeRequestCreate(vmid=_vmid(), reason=REASON, **fields)
+    payload = SpecChangeRequestCreate(vmid=vmid, reason=REASON, **fields)
     with pytest.raises(BadRequestError):
         svc.create(session=db, request_in=payload, user=admin)
 
@@ -334,6 +373,8 @@ def test_create_expiry_request_skips_quota(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     admin = _user(db, admin=True)
+    vmid = _vmid()
+    _resource(db, user=admin, vmid=vmid)
     _fake_pve(monkeypatch)
     monkeypatch.setattr(svc, "_validate_expiry_request", lambda **_k: date(2026, 12, 1))
     monkeypatch.setattr(
@@ -342,7 +383,7 @@ def test_create_expiry_request_skips_quota(
         lambda *_a, **_k: pytest.fail("expiry must not check quota"),
     )
     payload = SpecChangeRequestCreate(
-        vmid=_vmid(),
+        vmid=vmid,
         change_type=SpecChangeType.expiry,
         reason=REASON,
         requested_expiry_date=date(2027, 1, 1),
@@ -350,6 +391,67 @@ def test_create_expiry_request_skips_quota(
     result = svc.create(session=db, request_in=payload, user=admin)
     assert result.current_expiry_date == date(2026, 12, 1)
     assert result.requested_expiry_date == date(2027, 1, 1)
+
+
+def test_create_rejects_unregistered_machine(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """管理員也不例外：PVE 上有、平台沒有資料列的機器不能送一般規格申請。"""
+    admin = _user(db, admin=True)
+    _fake_pve(monkeypatch)
+    payload = SpecChangeRequestCreate(
+        vmid=_vmid(),
+        change_type=SpecChangeType.cpu,
+        reason=REASON,
+        requested_cpu=4,
+    )
+    with pytest.raises(BadRequestError) as exc_info:
+        svc.create(session=db, request_in=payload, user=admin)
+    assert exc_info.value.message == t("spec_change.not_registered")
+    assert db.exec(select(SpecChangeRequest)).all() == []
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"change_type": SpecChangeType.cpu, "requested_cpu": 4, "requested_memory": 4096},
+        {"change_type": SpecChangeType.memory, "requested_memory": 4096, "requested_disk": 40},
+        {"change_type": SpecChangeType.disk, "requested_disk": 40, "requested_cpu": 4},
+    ],
+)
+def test_create_rejects_single_type_mixing(
+    db: Session, monkeypatch: pytest.MonkeyPatch, fields: dict[str, Any]
+) -> None:
+    admin = _user(db, admin=True)
+    vmid = _vmid()
+    _resource(db, user=admin, vmid=vmid)
+    _fake_pve(monkeypatch)
+    payload = SpecChangeRequestCreate(vmid=vmid, reason=REASON, **fields)
+    with pytest.raises(BadRequestError) as exc_info:
+        svc.create(session=db, request_in=payload, user=admin)
+    assert exc_info.value.message == t("spec_change.single_type_only")
+    assert db.exec(select(SpecChangeRequest)).all() == []
+
+
+def test_create_rejects_disk_change_when_current_disk_unknown(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin = _user(db, admin=True)
+    vmid = _vmid()
+    _resource(db, user=admin, vmid=vmid)
+    _fake_pve(monkeypatch, specs={"cpu": 2, "memory": 2048, "disk": None})
+    payload = SpecChangeRequestCreate(
+        vmid=vmid,
+        change_type=SpecChangeType.disk,
+        reason=REASON,
+        requested_disk=40,
+    )
+    with pytest.raises(BadRequestError) as exc_info:
+        svc.create(session=db, request_in=payload, user=admin)
+    assert exc_info.value.message == t(
+        "spec_change.disk_current_unknown_request", vmid=vmid
+    )
+    assert db.exec(select(SpecChangeRequest)).all() == []
 
 
 # ---------------------------------------------------------------------------
@@ -372,16 +474,26 @@ def test_review_not_found(db: Session) -> None:
         )
 
 
-def test_review_already_reviewed(db: Session) -> None:
+def test_review_already_reviewed(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
     user = _user(db)
     reviewer = _user(db, admin=True)
+    vmid = _vmid()
+    _resource(db, user=user, vmid=vmid)
     request = _request(
-        db, user=user, vmid=_vmid(), status=SpecChangeRequestStatus.rejected
+        db, user=user, vmid=vmid, status=SpecChangeRequestStatus.rejected
     )
-    with pytest.raises(BadRequestError):
+    _fake_pve(monkeypatch)
+    with pytest.raises(BadRequestError) as exc_info:
         svc.review(
             session=db, request_id=request.id, review_data=_approve(), reviewer=reviewer
         )
+    # 狀態要帶翻譯後的名稱，不能出現 rejected 這種英文 enum 值
+    assert exc_info.value.message == t(
+        "spec_change.already_reviewed", status=t("spec_change.status_rejected")
+    )
+    assert _reload(db, request.id).status == SpecChangeRequestStatus.rejected
 
 
 def test_review_refuses_non_decision(db: Session) -> None:
@@ -444,6 +556,58 @@ def test_review_approves_expiry_immediately(
     assert db.get(Resource, vmid).expiry_date == date(2027, 1, 1)
 
 
+def test_review_rejects_disk_change_when_current_disk_unknown(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = _user(db)
+    reviewer = _user(db, admin=True)
+    vmid = _vmid()
+    _resource(db, user=user, vmid=vmid)
+    request = _request(
+        db,
+        user=user,
+        vmid=vmid,
+        change_type=SpecChangeType.disk,
+        requested_cpu=None,
+        requested_disk=40,
+    )
+    _fake_pve(monkeypatch, specs={"cpu": 2, "memory": 2048, "disk": None})
+    with pytest.raises(BadRequestError) as exc_info:
+        svc.review(
+            session=db, request_id=request.id, review_data=_approve(), reviewer=reviewer
+        )
+    assert exc_info.value.message == t(
+        "spec_change.disk_current_unknown_request", vmid=vmid
+    )
+    assert _reload(db, request.id).status == SpecChangeRequestStatus.pending
+
+
+def test_review_rejects_expiry_request_carrying_spec_fields(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = _user(db)
+    reviewer = _user(db, admin=True)
+    vmid = _vmid()
+    _resource(db, user=user, vmid=vmid, expiry_date=date(2026, 11, 1))
+    request = _request(
+        db,
+        user=user,
+        vmid=vmid,
+        change_type=SpecChangeType.expiry,
+        requested_cpu=4,
+        current_expiry_date=date(2026, 11, 1),
+        requested_expiry_date=date(2027, 1, 1),
+    )
+    monkeypatch.setattr(svc.expiry_service, "window_request", lambda _s, _v: None)
+    _fake_pve(monkeypatch)
+    with pytest.raises(BadRequestError) as exc_info:
+        svc.review(
+            session=db, request_id=request.id, review_data=_approve(), reviewer=reviewer
+        )
+    assert exc_info.value.message == t("spec_change.expiry_with_spec_fields")
+    assert _reload(db, request.id).status == SpecChangeRequestStatus.pending
+
+
 # ---------------------------------------------------------------------------
 # 撤銷
 # ---------------------------------------------------------------------------
@@ -480,22 +644,31 @@ def test_apply_not_found(db: Session) -> None:
 
 def test_apply_requires_approved(db: Session) -> None:
     user = _user(db)
-    request = _request(db, user=user, vmid=_vmid())
-    with pytest.raises(BadRequestError):
+    vmid = _vmid()
+    _resource(db, user=user, vmid=vmid)
+    request = _request(db, user=user, vmid=vmid)
+    with pytest.raises(BadRequestError) as exc_info:
         svc.apply(session=db, request_id=request.id, user=user)
+    assert exc_info.value.message == t(
+        "spec_change.apply_requires_approved",
+        status=t("spec_change.status_pending"),
+    )
 
 
 def test_apply_refuses_already_applied(db: Session) -> None:
     user = _user(db)
+    vmid = _vmid()
+    _resource(db, user=user, vmid=vmid)
     request = _request(
         db,
         user=user,
-        vmid=_vmid(),
+        vmid=vmid,
         status=SpecChangeRequestStatus.approved,
         applied_at=datetime.now(timezone.utc),
     )
-    with pytest.raises(BadRequestError):
+    with pytest.raises(BadRequestError) as exc_info:
         svc.apply(session=db, request_id=request.id, user=user)
+    assert exc_info.value.message == t("spec_change.already_applied")
 
 
 def test_apply_refuses_when_resource_gone(db: Session) -> None:
@@ -538,6 +711,9 @@ def test_apply_runner_unavailable_marks_failure(
     _fake_pve(monkeypatch)
     monkeypatch.setattr(svc.background_tasks, "is_active", lambda _tid: False)
     monkeypatch.setattr(svc.background_tasks, "submit_sync", lambda *_a, **_k: None)
+    # 這支只驗背景執行器不可用時標記失敗，配額與節點容量不在範圍內
+    monkeypatch.setattr(svc.quota_service, "check_quota", lambda *_a, **_k: None)
+    monkeypatch.setattr(svc, "_check_node_capacity", lambda *_a, **_k: None)
 
     with pytest.raises(AppError) as exc_info:
         svc.apply(session=db, request_id=request.id, user=user)
@@ -616,6 +792,13 @@ def test_run_apply_partial_failure_restart_fails(
         control_error=RuntimeError("start failed"),
     )
     monkeypatch.setattr(svc, "_ensure_stopped", lambda *_a: None)
+    # _ensure_stopped 是替身：關機後狀態應為 stopped，失敗時才會再開機
+    _statuses = iter(["running", "stopped"])
+    monkeypatch.setattr(
+        svc.proxmox_service,
+        "get_status",
+        lambda *_a, **_k: {"status": next(_statuses, "stopped")},
+    )
 
     with pytest.raises(svc._PartialApplyError):
         svc._run_apply(
@@ -661,6 +844,7 @@ def test_run_apply_success_with_start_warning(
     assert fake.calls == ["update_config", "start"]
     refreshed = _reload(db, request.id)
     assert refreshed.applied_at is not None
+    assert "start failed" in (refreshed.apply_error or "")
 
 
 def test_finish_apply_logs_when_db_write_fails(

@@ -6,10 +6,13 @@ from datetime import UTC, date, datetime, time
 import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from app.core.i18n import t
+from app.core.i18n import t, translate
+from app.core.request_context import RequestContext, set_request_context
 from app.exceptions import NotFoundError
 from app.models import User, UserRole
+from app.models.base import get_datetime_utc
 from app.models.teacher_judge_file import TeacherJudgeFile
+from app.models.teacher_judge_run_target import TeacherJudgeRunTarget
 from app.models.teacher_judge_script_artifact import (
     TeacherJudgeScriptArtifact,
     TeacherJudgeScriptStatus,
@@ -20,6 +23,7 @@ from app.models.teacher_judge_script_run import (
     TeacherJudgeScriptRunTargetScope,
 )
 from app.models.teacher_judge_session import TeacherJudgeSession
+from app.models.teacher_judge_student_reply import TeacherJudgeStudentReply
 from app.models.teacher_judge_student_submission import TeacherJudgeStudentSubmission
 from app.models.teaching_class import (
     TeachingClass,
@@ -182,15 +186,18 @@ def test_student_sees_only_approved_assignments_from_linked_class() -> None:
         (other_class.id, TeacherJudgeScriptStatus.approved, "其他老師任務"),
     ]:
         judge = _judge(session, teaching_class_id=class_id, title=name)
-        session.add(
-            _artifact(
-                db=session,
-                teaching_class_id=class_id,
-                status=status,
-                name=name,
-                session_id=judge.id,
-            )
+        artifact = _artifact(
+            db=session,
+            teaching_class_id=class_id,
+            status=status,
+            name=name,
+            session_id=judge.id,
         )
+        if status != TeacherJudgeScriptStatus.approved:
+            # 讓未核准的腳本也成為生效組的一員，隱藏的原因只剩腳本狀態本身。
+            artifact.artifact_set_id = artifact.artifact_set_id or uuid.uuid4()
+            judge.active_artifact_set_id = artifact.artifact_set_id
+        session.add(artifact)
     # 沒有對話的舊腳本：學生端看不到
     session.add(
         _artifact(
@@ -802,6 +809,7 @@ def _machine_script(
     item_id: str,
     version: int = 1,
     status: TeacherJudgeScriptStatus = TeacherJudgeScriptStatus.approved,
+    created_at: datetime | None = None,
 ) -> TeacherJudgeScriptArtifact:
     artifact = TeacherJudgeScriptArtifact(
         teaching_class_id=teaching_class_id,
@@ -817,6 +825,8 @@ def _machine_script(
         status=status,
         version=version,
     )
+    if created_at is not None:
+        artifact.created_at = created_at
     if (
         db is not None
         and session_id is not None
@@ -834,15 +844,72 @@ def _student_run(
     artifact: TeacherJudgeScriptArtifact,
     student_id: uuid.UUID,
     checks: list[dict] | None,
+    *,
+    created_at: datetime | None = None,
 ) -> TeacherJudgeScriptRun:
     parsed = {"summary": "", "checks": checks} if checks is not None else None
-    return TeacherJudgeScriptRun(
+    run = TeacherJudgeScriptRun(
         artifact_id=artifact.id,
         status=TeacherJudgeScriptRunStatus.completed,
         target_results_json={
             "targets": [{"user": {"id": str(student_id)}, "parsed_result": parsed}]
         },
     )
+    if created_at is not None:
+        run.created_at = created_at
+    return run
+
+
+def test_published_week_without_title_hides_the_ai_assignment() -> None:
+    """已發布但主題空白的週次學生看不到：作業、單筆查詢與完成回報都不開放。"""
+    session = _session()
+    student_id, teaching_class = _class_with_student(session)
+    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
+    session.add(
+        _machine_script(
+            db=session,
+            teaching_class_id=teaching_class.id,
+            session_id=judge.id,
+            set_id=uuid.uuid4(),
+            node="web",
+            item_id="service",
+        )
+    )
+    session.commit()
+    week = session.get(TeachingClassWeek, judge.teaching_class_week_id)
+    assert week is not None
+    week.title = ""
+    session.add(week)
+    session.commit()
+
+    assert (
+        list_student_ai_assignments(
+            session, user_id=student_id, class_id=teaching_class.id
+        )
+        == []
+    )
+    assert (
+        weekly_task_service.list_student_weekly_tasks(
+            session, user_id=student_id, class_id=teaching_class.id
+        )
+        == []
+    )
+    with pytest.raises(NotFoundError):
+        ai_assignment_service.get_student_ai_assignment(
+            session,
+            user_id=student_id,
+            class_id=teaching_class.id,
+            assignment_id=judge.id,
+        )
+    with pytest.raises(NotFoundError):
+        ai_assignment_service.update_student_completion(
+            session,
+            user_id=student_id,
+            class_id=teaching_class.id,
+            assignment_id=judge.id,
+            item_id=None,
+            completed=True,
+        )
 
 
 def test_every_machine_of_the_week_shows_up_as_one_assignment() -> None:
@@ -852,6 +919,26 @@ def test_every_machine_of_the_week_shows_up_as_one_assignment() -> None:
         session, teaching_class_id=teaching_class.id, title="第 3 週：網站部署"
     )
     set_id = uuid.uuid4()
+    # 建立順序與建立時間都讓 db 排在 web 前面，但 sort_order 是 web（0）在 db（1）前：
+    # 只有依機器順序排序，檢查點才會是 web、db。
+    db_script = _machine_script(
+        db=session,
+        teaching_class_id=teaching_class.id,
+        session_id=judge.id,
+        set_id=set_id,
+        node="db",
+        item_id="database",
+        created_at=datetime(2026, 9, 1, tzinfo=UTC),
+    )
+    web_script = _machine_script(
+        db=session,
+        teaching_class_id=teaching_class.id,
+        session_id=judge.id,
+        set_id=set_id,
+        node="web",
+        item_id="service",
+        created_at=datetime(2026, 9, 2, tzinfo=UTC),
+    )
     session.add_all(
         [
             TeachingClassMachineNode(
@@ -876,22 +963,8 @@ def test_every_machine_of_the_week_shows_up_as_one_assignment() -> None:
                 disk_gb=10,
                 sort_order=0,
             ),
-            _machine_script(
-                db=session,
-                teaching_class_id=teaching_class.id,
-                session_id=judge.id,
-                set_id=set_id,
-                node="web",
-                item_id="service",
-            ),
-            _machine_script(
-                db=session,
-                teaching_class_id=teaching_class.id,
-                session_id=judge.id,
-                set_id=set_id,
-                node="db",
-                item_id="database",
-            ),
+            db_script,
+            web_script,
         ]
     )
     session.commit()
@@ -975,16 +1048,44 @@ def test_an_environment_failure_keeps_the_last_real_verdict() -> None:
     )
     session.add(script)
     session.commit()
-    session.add(_student_run(script, student_id, [{"id": "service", "status": "fail"}]))
+    # 故意逆序寫入：最新的一筆先建，最舊的一筆最後建。建立時間明確分開，
+    # 只有依新舊排序，檢查點才會保留修正後的 pass。
+    newest = _student_run(
+        script,
+        student_id,
+        None,
+        created_at=datetime(2026, 9, 3, tzinfo=UTC),
+    )
+    session.add(newest)
     session.commit()
-    # 之後重查時連不上機器：沒有任何逐項判定
-    session.add(_student_run(script, student_id, None))
+    session.add(
+        _student_run(
+            script,
+            student_id,
+            [{"id": "service", "status": "pass"}],
+            created_at=datetime(2026, 9, 2, tzinfo=UTC),
+        )
+    )
+    session.commit()
+    session.add(
+        _student_run(
+            script,
+            student_id,
+            [{"id": "service", "status": "fail"}],
+            created_at=datetime(2026, 9, 1, tzinfo=UTC),
+        )
+    )
     session.commit()
 
     assignment = list_student_ai_assignments(
         session, user_id=student_id, class_id=teaching_class.id
     )[0]
-    assert assignment.checkpoint_checks["service"].items[0].status == "fail"
+    assert assignment.checkpoint_checks["service"].items[0].status == "pass"
+    # latest_check 是最新那筆（沒有逐項判定），而不是最早或修正後的那筆
+    assert assignment.latest_check is not None
+    assert assignment.latest_check.run_id == newest.id
+    assert assignment.latest_check.submitted_at == newest.created_at
+    assert assignment.latest_check.items == []
 
 
 @pytest.mark.parametrize(
@@ -1055,6 +1156,9 @@ def test_students_only_see_tasks_after_scripts_are_approved(
     script.source_file_id = checklist.id
     script.rubric_snapshot_json = checklist.analysis_json
     if script_status is not None:
+        # 讓未核准的腳本也成為生效組的一員，隱藏的原因只剩腳本狀態本身。
+        judge.active_artifact_set_id = script.artifact_set_id
+        session.add(judge)
         session.add(script)
         session.commit()
 
@@ -1282,3 +1386,743 @@ def test_teacher_reply_is_per_week_overwritten_and_optional() -> None:
             feedback="hi",
             teacher_id=None,
         )
+
+
+def test_incomplete_check_prefix_follows_request_language() -> None:
+    artifact = _artifact(
+        teaching_class_id=uuid.uuid4(),
+        status=TeacherJudgeScriptStatus.approved,
+        name="不完整檢查",
+    )
+    artifact.policy_check_result_json = {
+        "coverage": {
+            "mappings": [
+                {
+                    "check_id": "perm.one",
+                    "rubric_item_ids": ["permissions"],
+                },
+                {
+                    "check_id": "perm.two",
+                    "rubric_item_ids": ["permissions"],
+                },
+            ]
+        }
+    }
+    target = {
+        "parsed_result": {
+            "checks": [
+                {
+                    "id": "perm.one",
+                    "title": "權限",
+                    "status": "pass",
+                    "evidence": "第一步通過。",
+                }
+            ]
+        }
+    }
+    set_request_context(RequestContext(language="en"))
+    try:
+        [item] = ai_assignment_service._script_checks(
+            target, artifact=artifact, item_id="permissions"
+        )
+    finally:
+        set_request_context(RequestContext())
+    assert item.comment.startswith(
+        translate("course.ai_check_incomplete_partial", "en")
+    )
+    assert "第一步通過。" in item.comment
+    assert "檢查結果不完整" not in item.comment
+    # 三語都有對應 key，且彼此不同
+    assert translate("course.ai_check_incomplete_partial", "zh-TW") != translate(
+        "course.ai_check_incomplete_partial", "en"
+    )
+    assert translate("course.ai_check_incomplete_partial", "ja") != translate(
+        "course.ai_check_incomplete_partial", "en"
+    )
+
+
+def test_student_runs_only_use_own_target_records() -> None:
+    session = _session()
+    student_id, teaching_class = _class_with_student(session)
+    other_id = uuid.uuid4()
+    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
+    script = _machine_script(
+        db=session,
+        teaching_class_id=teaching_class.id,
+        session_id=judge.id,
+        set_id=uuid.uuid4(),
+        node="web",
+        item_id="service",
+    )
+    session.add(script)
+    session.commit()
+
+    def _target_row(run_id, owner_id, status, evidence):
+        return TeacherJudgeRunTarget(
+            run_id=run_id,
+            target_key=f"student:{owner_id}:node:web",
+            student_id=str(owner_id),
+            vmid=101,
+            node_key="web",
+            status="completed",
+            result_json={
+                "parsed_result": {
+                    "checks": [
+                        {
+                            "id": "service",
+                            "status": status,
+                            "evidence": evidence,
+                        }
+                    ]
+                }
+            },
+        )
+
+    own_run = TeacherJudgeScriptRun(
+        artifact_id=script.id, status=TeacherJudgeScriptRunStatus.completed
+    )
+    other_run = TeacherJudgeScriptRun(
+        artifact_id=script.id, status=TeacherJudgeScriptRunStatus.completed
+    )
+    session.add_all([own_run, other_run])
+    session.flush()
+    session.add_all(
+        [
+            _target_row(own_run.id, student_id, "pass", "自己的證據"),
+            _target_row(own_run.id, other_id, "fail", "別人的證據"),
+            _target_row(other_run.id, other_id, "fail", "只有別人的"),
+        ]
+    )
+    session.commit()
+
+    runs = ai_assignment_service._student_runs(
+        session, artifact_ids=[script.id], user_id=student_id
+    )
+    assert [run.id for run in runs] == [own_run.id]
+    [assignment] = list_student_ai_assignments(
+        session, user_id=student_id, class_id=teaching_class.id
+    )
+    assert assignment.checkpoint_checks["service"].items[0].status == "pass"
+    assert assignment.checkpoint_checks["service"].items[0].comment == "自己的證據"
+    assert "別人的證據" not in str(assignment.model_dump())
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"status": "failed"},
+        {"status": "completed", "validation": {"valid": False}},
+    ],
+)
+def test_failed_rerun_with_partial_checks_keeps_last_real_verdict(
+    failure: dict,
+) -> None:
+    session = _session()
+    student_id, teaching_class = _class_with_student(session)
+    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
+    script = _machine_script(
+        db=session,
+        teaching_class_id=teaching_class.id,
+        session_id=judge.id,
+        set_id=uuid.uuid4(),
+        node="web",
+        item_id="service",
+    )
+    session.add(script)
+    session.commit()
+    session.add(_student_run(script, student_id, [{"id": "service", "status": "pass"}]))
+    session.commit()
+    rerun = _student_run(
+        script,
+        student_id,
+        [{"id": "service", "status": "pass", "evidence": "部分輸出"}],
+    )
+    rerun.target_results_json["targets"][0].update(failure)
+    session.add(rerun)
+    session.commit()
+
+    assignment = list_student_ai_assignments(
+        session, user_id=student_id, class_id=teaching_class.id
+    )[0]
+    assert assignment.checkpoint_checks["service"].items[0].status == "pass"
+
+
+def test_published_week_with_blank_title_is_hidden_from_students() -> None:
+    session = _session()
+    student_id, teaching_class = _class_with_student(session)
+    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
+    week = session.get(TeachingClassWeek, judge.teaching_class_week_id)
+    assert week is not None
+    week.title = ""
+    session.add(week)
+    session.add(
+        _machine_script(
+            db=session,
+            teaching_class_id=teaching_class.id,
+            session_id=judge.id,
+            set_id=uuid.uuid4(),
+            node="web",
+            item_id="service",
+        )
+    )
+    session.commit()
+
+    assert (
+        list_student_ai_assignments(
+            session, user_id=student_id, class_id=teaching_class.id
+        )
+        == []
+    )
+    assert (
+        weekly_task_service.list_student_weekly_tasks(
+            session, user_id=student_id, class_id=teaching_class.id
+        )
+        == []
+    )
+    with pytest.raises(NotFoundError):
+        ai_assignment_service.get_student_ai_assignment(
+            session,
+            user_id=student_id,
+            class_id=teaching_class.id,
+            assignment_id=judge.id,
+        )
+
+
+def test_completion_insert_race_retries_onto_existing_submission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _session()
+    teacher_id = uuid.uuid4()
+    student_id = uuid.uuid4()
+    teaching_class = TeachingClass(
+        name="Linux Race",
+        code="linux-race",
+        term="2026-1",
+        owner_id=teacher_id,
+        start_date=date(2026, 8, 1),
+        end_date=date(2026, 12, 31),
+        weekday=1,
+        start_time=time(9),
+        end_time=time(11),
+        first_active_at=datetime(2026, 8, 1, tzinfo=UTC),
+    )
+    judge = _judge(
+        session, teaching_class_id=teaching_class.id, title="Linux race"
+    )
+    artifact = _artifact(
+        db=session,
+        teaching_class_id=teaching_class.id,
+        status=TeacherJudgeScriptStatus.approved,
+        name="Linux race",
+        session_id=judge.id,
+    )
+    artifact.rubric_snapshot_json["items"].append(
+        {
+            "id": "resources",
+            "title": "Check system resources",
+            "description": "Inspect RAM and CPU information.",
+            "detectable": "auto",
+        }
+    )
+    session.add_all(
+        [
+            teaching_class,
+            artifact,
+            TeachingClassStudent(class_id=teaching_class.id, user_id=student_id),
+        ]
+    )
+    session.commit()
+    # 另一個請求已經先建立好回報（只勾了第一項）
+    competing = TeacherJudgeStudentSubmission(
+        session_id=judge.id, student_id=student_id, updated_at=get_datetime_utc()
+    )
+    session.add(competing)
+    session.flush()
+    from app.models.teacher_judge_student_submission import (
+        TeacherJudgeSubmissionItem,
+    )
+
+    session.add(
+        TeacherJudgeSubmissionItem(submission_id=competing.id, item_id="permissions")
+    )
+    session.commit()
+
+    original = ai_assignment_service._locked_student_submission
+    calls = {"count": 0}
+
+    def _hide_first_lookup(*args, **kwargs):
+        calls["count"] += 1
+        # 第一次鎖定查詢假裝還沒有，模擬兩個請求同時第一次勾選；
+        # 重試時照實查到另一個請求建立好的回報。
+        if calls["count"] == 1:
+            return None
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(
+        ai_assignment_service, "_locked_student_submission", _hide_first_lookup
+    )
+    result = ai_assignment_service.update_student_completion(
+        session,
+        user_id=student_id,
+        class_id=teaching_class.id,
+        assignment_id=judge.id,
+        item_id="resources",
+        completed=True,
+    )
+    assert result.completed is True
+    assert result.completed_item_ids == ["permissions", "resources"]
+    assert len(session.exec(select(TeacherJudgeStudentSubmission)).all()) == 1
+
+
+def test_reply_insert_race_retries_onto_existing_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _session()
+    student_id, teaching_class = _class_with_student(session)
+    session.add(
+        User(
+            id=student_id,
+            email="s@example.edu",
+            role=UserRole.student,
+            hashed_password="x",
+        )
+    )
+    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
+    session.add(
+        _machine_script(
+            db=session,
+            teaching_class_id=teaching_class.id,
+            session_id=judge.id,
+            set_id=uuid.uuid4(),
+            node="web",
+            item_id="service",
+        )
+    )
+    session.add(
+        TeacherJudgeStudentReply(
+            session_id=judge.id, student_id=student_id, feedback="舊回覆"
+        )
+    )
+    session.commit()
+
+    original = ai_assignment_service._student_reply
+
+    def _hide_existing(*args, **kwargs):
+        if not _hide_existing.done:
+            _hide_existing.done = True
+            return None
+        return original(*args, **kwargs)
+
+    _hide_existing.done = False  # type: ignore[attr-defined]
+    monkeypatch.setattr(ai_assignment_service, "_student_reply", _hide_existing)
+
+    result = ai_assignment_service.save_student_reply(
+        session,
+        judge,
+        student_id=student_id,
+        feedback="新回覆",
+        teacher_id=None,
+    )
+    assert result["teacher_reply"] == "新回覆"
+    assert len(session.exec(select(TeacherJudgeStudentReply)).all()) == 1
+
+
+def _two_item_assignment(session: Session, student_id: uuid.UUID, teaching_class):
+    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
+    artifact = _artifact(
+        db=session,
+        teaching_class_id=teaching_class.id,
+        status=TeacherJudgeScriptStatus.approved,
+        name="兩項作業",
+        session_id=judge.id,
+    )
+    artifact.rubric_snapshot_json["items"].append(
+        {
+            "id": "resources",
+            "title": "檢查系統資源",
+            "description": "查看記憶體與 CPU 資訊。",
+            "detectable": "auto",
+        }
+    )
+    session.add(artifact)
+    session.commit()
+    return judge, artifact
+
+
+def test_removed_item_makes_student_ready_without_new_write() -> None:
+    session = _session()
+    student_id, teaching_class = _class_with_student(session)
+    session.add(
+        User(
+            id=student_id,
+            email="s@example.edu",
+            role=UserRole.student,
+            hashed_password="x",
+        )
+    )
+    judge, artifact = _two_item_assignment(session, student_id, teaching_class)
+    # 只勾第一項，ready_at 還沒設
+    ai_assignment_service.update_student_completion(
+        session,
+        user_id=student_id,
+        class_id=teaching_class.id,
+        assignment_id=judge.id,
+        item_id="permissions",
+        completed=True,
+    )
+    # 老師重新製作：只剩第一項
+    artifact.rubric_snapshot_json = {
+        **artifact.rubric_snapshot_json,
+        "items": [
+            item
+            for item in artifact.rubric_snapshot_json["items"]
+            if item["id"] == "permissions"
+        ],
+    }
+    session.add(artifact)
+    session.commit()
+
+    [assignment] = list_student_ai_assignments(
+        session, user_id=student_id, class_id=teaching_class.id
+    )
+    assert assignment.completion.completed is True
+    assert assignment.completion.ready_at is not None
+    [row] = ai_assignment_service.session_progress(session, judge)["students"]
+    assert row["ready_at"] is not None
+
+
+def test_added_item_resets_ready_at_when_student_completes_again() -> None:
+    session = _session()
+    student_id, teaching_class = _class_with_student(session)
+    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
+    artifact = _artifact(
+        db=session,
+        teaching_class_id=teaching_class.id,
+        status=TeacherJudgeScriptStatus.approved,
+        name="新增項目作業",
+        session_id=judge.id,
+    )
+    session.add(artifact)
+    session.commit()
+    first = ai_assignment_service.update_student_completion(
+        session,
+        user_id=student_id,
+        class_id=teaching_class.id,
+        assignment_id=judge.id,
+        item_id=None,
+        completed=True,
+    )
+    assert first.ready_at is not None
+    # 老師重新製作後多了一項；學生補勾新項，這次才是重新全部完成
+    artifact.rubric_snapshot_json = {
+        **artifact.rubric_snapshot_json,
+        "items": [
+            *artifact.rubric_snapshot_json["items"],
+            {
+                "id": "resources",
+                "title": "檢查系統資源",
+                "description": "查看記憶體與 CPU 資訊。",
+                "detectable": "auto",
+            },
+        ],
+    }
+    session.add(artifact)
+    session.commit()
+    second = ai_assignment_service.update_student_completion(
+        session,
+        user_id=student_id,
+        class_id=teaching_class.id,
+        assignment_id=judge.id,
+        item_id="resources",
+        completed=True,
+    )
+    assert second.completed is True
+    assert second.ready_at is not None
+    assert second.ready_at > first.ready_at
+
+
+def test_student_list_prefetches_only_own_targets_once() -> None:
+    """八個檢查點、十次失敗重跑、每跑五位同學的 target：
+
+    本人的 target 只能用常數次查詢取回，同學的 target 列不應載入
+    session。重跑都沒有有效判定時，檢查點要掃完所有 run 才能回填，
+    這正是逐檢查點重查會放大查詢次數的情況。
+    """
+    from sqlalchemy import event
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(engine)
+    session = Session(engine)
+    student_id, teaching_class = _class_with_student(session)
+    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
+    checkpoint_ids = [f"check-{index}" for index in range(1, 9)]
+    set_id = uuid.uuid4()
+    script = TeacherJudgeScriptArtifact(
+        teaching_class_id=teaching_class.id,
+        session_id=judge.id,
+        artifact_set_id=set_id,
+        target_node_key="web",
+        name="網站部署 · web",
+        template_key="linux",
+        rubric_snapshot_json={
+            "items": [
+                {"id": checkpoint_id, "title": checkpoint_id, "detectable": "auto"}
+                for checkpoint_id in checkpoint_ids
+            ]
+        },
+        script_content="print('{}')",
+        status=TeacherJudgeScriptStatus.approved,
+    )
+    judge.active_artifact_set_id = set_id
+    session.add(judge)
+    session.add(script)
+    session.commit()
+
+    classmates = [uuid.uuid4() for _ in range(5)]
+    classmate_target_ids: list[uuid.UUID] = []
+    own_target_ids: list[uuid.UUID] = []
+    for run_index in range(10):
+        run = TeacherJudgeScriptRun(
+            artifact_id=script.id,
+            status=TeacherJudgeScriptRunStatus.failed,
+            created_at=datetime(2026, 9, 1 + run_index, tzinfo=UTC),
+        )
+        session.add(run)
+        session.flush()
+        for owner, vmid in [
+            (student_id, 100 + run_index),
+            *[(classmate, 200 + run_index * 10 + offset) for offset, classmate in enumerate(classmates)],
+        ]:
+            target = TeacherJudgeRunTarget(
+                run_id=run.id,
+                target_key=f"student:{owner}:run:{run_index}",
+                student_id=str(owner),
+                vmid=vmid,
+                node_key="web",
+                status="failed",
+                result_json={
+                    "parsed_result": {
+                        "checks": [
+                            {
+                                "id": checkpoint_id,
+                                "status": "pass",
+                                "evidence": (
+                                    f"own-{run_index}-{checkpoint_id}"
+                                    if owner == student_id
+                                    else "classmate evidence"
+                                ),
+                            }
+                            for checkpoint_id in checkpoint_ids
+                        ]
+                    }
+                },
+            )
+            session.add(target)
+            if owner == student_id:
+                own_target_ids.append(target.id)
+            else:
+                classmate_target_ids.append(target.id)
+    session.commit()
+    teaching_class_id = teaching_class.id
+    session.expunge_all()
+
+    target_statements: list[str] = []
+
+    def _record(conn, cursor, statement, parameters, context, executemany):  # noqa: ANN001, ANN202
+        if "teacher_judge_run_targets" in statement:
+            target_statements.append(statement)
+
+    # identity_map 是弱引用：載入後沒人持有就回收。先用事件保留強引用，
+    # 底下查 identity_map 才量得到這次清單真的載入了哪些 target。
+    loaded_targets: list[TeacherJudgeRunTarget] = []
+
+    def _capture_loaded(_session, instance):  # noqa: ANN001, ANN202
+        if isinstance(instance, TeacherJudgeRunTarget):
+            loaded_targets.append(instance)
+
+    event.listen(engine, "before_cursor_execute", _record)
+    event.listen(session, "loaded_as_persistent", _capture_loaded)
+    try:
+        [assignment] = list_student_ai_assignments(
+            session, user_id=student_id, class_id=teaching_class_id
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+        event.remove(session, "loaded_as_persistent", _capture_loaded)
+
+    assert set(assignment.checkpoint_checks) == set(checkpoint_ids)
+    # 找 run 的 id、取本人 target、舊資料 NOT EXISTS 共三句；
+    # 不應隨 run 數與檢查點數增加（逐檢查點重查會是上百句）。
+    assert len(target_statements) <= 3
+    loaded_target_ids = {
+        pk[0] if isinstance(pk, tuple) else pk
+        for cls, pk, *_rest in session.identity_map
+        if cls is TeacherJudgeRunTarget
+    }
+    assert set(own_target_ids) <= loaded_target_ids
+    assert not (set(classmate_target_ids) & loaded_target_ids)
+    assert "classmate evidence" not in str(assignment.model_dump())
+
+
+def test_student_runs_legacy_query_uses_not_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """沒有 target 列的舊 run 用關聯 NOT EXISTS 判斷，不掃全平台 target 表。"""
+    from sqlalchemy.dialects import postgresql
+
+    session = _session()
+    student_id, teaching_class = _class_with_student(session)
+    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
+    script = _machine_script(
+        db=session,
+        teaching_class_id=teaching_class.id,
+        session_id=judge.id,
+        set_id=uuid.uuid4(),
+        node="web",
+        item_id="service",
+    )
+    session.add(script)
+    session.commit()
+    run = _student_run(
+        script, student_id, [{"id": "service", "status": "pass"}]
+    )
+    session.add(run)
+    session.commit()
+
+    statements: list[str] = []
+    original_exec = session.exec
+
+    def _capture(statement, *args, **kwargs):  # noqa: ANN001, ANN202
+        statements.append(
+            " ".join(str(statement.compile(dialect=postgresql.dialect())).split())
+        )
+        return original_exec(statement, *args, **kwargs)
+
+    monkeypatch.setattr(session, "exec", _capture)
+    runs = ai_assignment_service._student_runs(
+        session, artifact_ids=[script.id], user_id=student_id
+    )
+    assert [item.id for item in runs] == [run.id]
+    # ~exists 編譯成 NOT (EXISTS (...))，語意就是關聯的 NOT EXISTS。
+    assert any(
+        "EXISTS" in statement and "NOT" in statement and "teacher_judge_run_targets" in statement
+        for statement in statements
+    ), statements
+    assert not any(
+        "NOT IN" in statement and "teacher_judge_run_targets" in statement
+        for statement in statements
+    )
+
+
+def test_update_completion_locks_submission_before_reading_items(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """寫入路徑要先鎖回報列（帶 populate_existing），才讀已勾項目集合。"""
+    from sqlalchemy.dialects import postgresql
+
+    session = _session()
+    student_id, teaching_class = _class_with_student(session)
+    judge, _artifact = _two_item_assignment(session, student_id, teaching_class)
+    session.add(
+        TeacherJudgeStudentSubmission(
+            session_id=judge.id, student_id=student_id, updated_at=get_datetime_utc()
+        )
+    )
+    session.commit()
+
+    captured: list[tuple[str, dict]] = []
+    real_exec = Session.exec
+
+    def _spy(self, statement, *args, **kwargs):  # noqa: ANN001, ANN202
+        captured.append(
+            (
+                " ".join(
+                    str(statement.compile(dialect=postgresql.dialect())).split()
+                ),
+                dict(getattr(statement, "_execution_options", {}) or {}),
+            )
+        )
+        return real_exec(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "exec", _spy)
+    result = ai_assignment_service.update_student_completion(
+        session,
+        user_id=student_id,
+        class_id=teaching_class.id,
+        assignment_id=judge.id,
+        item_id="permissions",
+        completed=True,
+    )
+    assert result.completed_item_ids == ["permissions"]
+
+    locked = [
+        (index, options)
+        for index, (sql, options) in enumerate(captured)
+        if "teacher_judge_student_submissions" in sql and "FOR UPDATE" in sql
+    ]
+    assert locked, "寫入路徑沒有鎖住回報列"
+    locked_index, locked_options = locked[0]
+    assert locked_options.get("populate_existing") is True
+    # 鎖到的下一句讀項目集合，才是決定要保留哪些勾選的那次讀取。
+    assert any(
+        "teacher_judge_submission_items" in sql
+        for sql, _options in captured[locked_index + 1 :]
+    )
+
+
+def test_update_completion_keeps_items_committed_before_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """另一個 session 在取得鎖之前先勾 resources，這邊勾 permissions 兩項都要在。"""
+    from sqlalchemy.pool import StaticPool
+
+    from app.models.teacher_judge_student_submission import (
+        TeacherJudgeSubmissionItem,
+    )
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(engine)
+    session = Session(engine)
+    student_id, teaching_class = _class_with_student(session)
+    judge, _artifact = _two_item_assignment(session, student_id, teaching_class)
+    submission = TeacherJudgeStudentSubmission(
+        session_id=judge.id, student_id=student_id, updated_at=get_datetime_utc()
+    )
+    session.add(submission)
+    session.commit()
+    submission_id = submission.id
+
+    original = ai_assignment_service._locked_student_submission
+
+    def _other_commits_first(*args, **kwargs):  # noqa: ANN001, ANN202
+        with Session(engine) as other:
+            other.add(
+                TeacherJudgeSubmissionItem(
+                    submission_id=submission_id, item_id="resources"
+                )
+            )
+            other.commit()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(
+        ai_assignment_service, "_locked_student_submission", _other_commits_first
+    )
+    result = ai_assignment_service.update_student_completion(
+        session,
+        user_id=student_id,
+        class_id=teaching_class.id,
+        assignment_id=judge.id,
+        item_id="permissions",
+        completed=True,
+    )
+    assert result.completed_item_ids == ["permissions", "resources"]
+    assert result.completed is True

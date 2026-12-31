@@ -300,6 +300,32 @@ def test_display_answers_mean_the_same_thing_to_the_planner(
     assert (intent.needs_windows, intent.needs_desktop) == (windows, desktop)
 
 
+@pytest.mark.parametrize(
+    ("purpose", "windows", "desktop"),
+    [
+        ("我要裝 Windows 的機器做專題，不用再問直接產生", True, True),
+        ("我要做圖形桌面的專題，不用再問直接產生", False, True),
+        ("架 Flask 網站做專題，不用再問直接產生", False, False),
+    ],
+)
+def test_proceed_unsure_display_keeps_requirements_from_the_purpose(
+    purpose: str, windows: bool, desktop: bool
+) -> None:
+    """proceed 時桌面環境沒回答會填「不確定，你幫我判斷」，推薦規劃要看用途判斷，
+    不能把 Windows 與桌面需求直接關掉。"""
+    plan = _plan({"purpose": purpose, "proceed": True})
+    assert plan.facts.display == "不確定，你幫我判斷"
+    intent = recommendation_service.infer_intent_from_chat(
+        ChatRequest(
+            messages=[ChatMessage(role="user", content=purpose)],
+            intake_facts=IntakeFactsContext.model_validate(
+                plan.facts.model_dump()
+            ),
+        )
+    )
+    assert (intent.needs_windows, intent.needs_desktop) == (windows, desktop)
+
+
 @pytest.mark.parametrize("days", [1, 14, 30, 90])
 def test_duration_round_trips_through_the_planner_parser(days: int) -> None:
     duration = _plan({**_FULL, "duration_days": days}).facts.duration

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -287,14 +289,38 @@ async def test_no_runtime_key_skips_network(monkeypatch: pytest.MonkeyPatch) -> 
     assert table.capacity_for("fable-a") == FALLBACK_RPM
 
 
-async def test_background_task_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ai_api_settings, "litellm_runtime_api_key", None)
-    table = ModelCapacityTable()
+async def test_background_task_keeps_refreshing_after_failure(
+    runtime_key: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """背景迴圈第一輪拋出非 httpx 例外後，第二輪仍要呼叫上游並更新容量。"""
+    upstream = Upstream()
+    upstream.responses = [
+        RuntimeError("upstream exploded"),
+        httpx.Response(200, json=MODEL_INFO_SAMPLE),
+    ]
+    table, clock = _table(upstream)
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay: float) -> None:
+        if delay >= 1.0:
+            clock.now += delay
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
     table.ensure_started()
     task = table._task
     assert task is not None and not task.done()
     table.ensure_started()
     assert table._task is task
+    # 等迴圈跑到第二輪（第一輪的 RuntimeError 不在 refresh() 捕捉的範圍，
+    # 必須由 _run() 的 except 擋下，任務才不會結束）
+    for _ in range(200):
+        if upstream.calls >= 2:
+            break
+        await asyncio.sleep(0)
+    assert upstream.calls == 2
+    assert table.loaded
+    assert table.capacity_for("fable-a") == 60
     await table.close()
     assert task.cancelled()
     assert module.REFRESH_SECONDS == 60.0

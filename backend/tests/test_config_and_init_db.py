@@ -7,6 +7,7 @@ import warnings
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.engine import make_url
 from sqlmodel import Session, select
 
 from app.core import db as core_db
@@ -102,6 +103,110 @@ def test_local_signup_can_run_without_turnstile() -> None:
         **{**_REQUIRED, "ENABLE_SIGNUP": True},
     )
     assert configured.turnstile_enabled is False
+
+
+def _make_settings(**overrides: object) -> Settings:
+    values: dict[str, object] = {
+        **_REQUIRED,
+        "ENVIRONMENT": "local",
+        "SECRET_KEY": "z" * 43,
+    }
+    values.update(overrides)
+    return Settings(_env_file=None, **values)  # type: ignore[arg-type]
+
+
+def test_missing_environment_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 缺漏 ENVIRONMENT 時不可默默當成 local：local 會掛上免登入建帳端點。
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    with pytest.raises(ValidationError, match="ENVIRONMENT"):
+        Settings(_env_file=None, **{**_REQUIRED, "SECRET_KEY": "z" * 43})  # type: ignore[arg-type]
+
+
+def test_empty_environment_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # env_ignore_empty 會把空字串當成沒設，必填後應直接失敗而不是退回 local。
+    monkeypatch.setenv("ENVIRONMENT", "")
+    with pytest.raises(ValidationError, match="ENVIRONMENT"):
+        Settings(_env_file=None, **{**_REQUIRED, "SECRET_KEY": "z" * 43})  # type: ignore[arg-type]
+
+
+def test_smtp_tls_and_ssl_together_is_rejected() -> None:
+    # 兩者同開時只走 STARTTLS、465 埠的寄信會全部失敗，啟動時就擋下。
+    with pytest.raises(ValidationError, match="SMTP_TLS and SMTP_SSL"):
+        _make_settings(SMTP_TLS=True, SMTP_SSL=True)
+
+
+@pytest.mark.parametrize(
+    ("tls", "ssl"),
+    [(True, False), (False, True), (False, False)],
+)
+def test_smtp_tls_or_ssl_alone_is_accepted(tls: bool, ssl: bool) -> None:
+    s = _make_settings(SMTP_TLS=tls, SMTP_SSL=ssl)
+    assert (s.SMTP_TLS, s.SMTP_SSL) == (tls, ssl)
+
+
+def test_smtp_ca_cert_file_defaults_to_system_store() -> None:
+    assert _make_settings().SMTP_CA_CERT_FILE is None
+    s = _make_settings(SMTP_CA_CERT_FILE="/app/certs/smtp-ca.pem")
+    assert s.SMTP_CA_CERT_FILE == "/app/certs/smtp-ca.pem"
+
+
+def test_desktop_download_url_local_sentinel_serves_local_file() -> None:
+    # env_ignore_empty 讓 DESKTOP_CLIENT_DOWNLOAD_URL= 無效，改用 "local" 錨點。
+    assert _make_settings(DESKTOP_CLIENT_DOWNLOAD_URL="local").DESKTOP_CLIENT_DOWNLOAD_URL == ""
+    assert _make_settings(DESKTOP_CLIENT_DOWNLOAD_URL=" LOCAL ").DESKTOP_CLIENT_DOWNLOAD_URL == ""
+    assert _make_settings(DESKTOP_CLIENT_MAC_DOWNLOAD_URL="local").DESKTOP_CLIENT_MAC_DOWNLOAD_URL == ""
+
+
+def test_desktop_download_url_from_env_local_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DESKTOP_CLIENT_DOWNLOAD_URL", "local")
+    monkeypatch.setenv("DESKTOP_CLIENT_MAC_DOWNLOAD_URL", "local")
+    s = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        ENVIRONMENT="local",
+        SECRET_KEY="z" * 43,
+        **_REQUIRED,
+    )
+    assert s.DESKTOP_CLIENT_DOWNLOAD_URL == ""
+    assert s.DESKTOP_CLIENT_MAC_DOWNLOAD_URL == ""
+
+
+def test_desktop_download_url_regular_value_preserved() -> None:
+    s = _make_settings(
+        DESKTOP_CLIENT_DOWNLOAD_URL="https://downloads.example.org/client.exe"
+    )
+    assert s.DESKTOP_CLIENT_DOWNLOAD_URL == "https://downloads.example.org/client.exe"
+
+
+@pytest.mark.parametrize(
+    "password",
+    [
+        "ab/cd#1",
+        "a%41b",
+        "p@ss:word x",
+        "a/b?c#d%e@f:g h",
+        "a-real-db-password",
+    ],
+)
+def test_database_uri_round_trips_special_characters(password: str) -> None:
+    s = _make_settings(
+        POSTGRES_SERVER="db",
+        POSTGRES_PORT=5432,
+        POSTGRES_USER="postgres",
+        POSTGRES_PASSWORD=password,
+        POSTGRES_DB="app",
+    )
+    parsed = make_url(str(s.SQLALCHEMY_DATABASE_URI))
+    assert parsed.password == password
+    assert parsed.username == "postgres"
+    assert parsed.host == "db"
+    assert parsed.port == 5432
+    assert parsed.database == "app"
 
 
 def _set_setup_completed(db: Session, completed: bool | None) -> None:

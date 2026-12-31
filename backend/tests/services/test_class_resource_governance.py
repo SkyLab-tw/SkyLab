@@ -3,13 +3,17 @@ from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine
 
 from app.api.deps.proxmox import check_resource_ownership
 from app.api.routes import teaching_classes
+from app.core.i18n import t
 from app.exceptions import BadRequestError, PermissionDeniedError
 from app.models import (
     BatchProvisionJob,
     BatchProvisionTaskStatus,
+    Resource,
     TeachingClass,
     TeachingClassStatus,
     UserRole,
@@ -96,8 +100,15 @@ def test_class_capacity_preview_hides_caught_exception_details(monkeypatch):
         "get_ip_stats",
         lambda _session: {"available": 10},
     )
+    monkeypatch.setattr(
+        class_capacity_service.proxmox_service,
+        "get_lxc_template_node_map",
+        lambda: {},
+    )
+    placement_calls = []
 
     def fail_placement():
+        placement_calls.append(True)
         raise RuntimeError(internal_error)
 
     monkeypatch.setattr(
@@ -126,6 +137,7 @@ def test_class_capacity_preview_hides_caught_exception_details(monkeypatch):
         check_cluster=True,
     )
 
+    assert placement_calls == [True]
     assert len(result["issues"]) == 1
     assert "custom-lab" in result["issues"][0]
     assert all(internal_error not in issue for issue in result["issues"])
@@ -267,18 +279,34 @@ def test_personal_quota_query_excludes_teaching_class_resources():
 
 
 def test_generic_ttl_query_excludes_teaching_class_resources():
-    class _CaptureSession:
-        statement = None
-
-        def exec(self, statement):
-            self.statement = statement
-            return _Result([])
-
-    session = _CaptureSession()
-    assert resource_service.resource_repo.list_resources_with_expiry(
-        session=session
-    ) == []
-    assert "resources.allocation_scope" in str(session.statement)
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(engine, tables=[Resource.__table__])  # type: ignore[arg-type]
+    created_at = datetime.now(UTC)
+    with Session(engine) as session:
+        for vmid, allocation_scope, expiry_date in (
+            (201, "personal", date(2026, 12, 31)),
+            (202, "teaching_class", date(2026, 12, 31)),
+            (203, "personal", None),
+        ):
+            session.add(
+                Resource(
+                    vmid=vmid,
+                    user_id=uuid.uuid4(),
+                    environment_type="vm",
+                    allocation_scope=allocation_scope,
+                    expiry_date=expiry_date,
+                    created_at=created_at,
+                )
+            )
+        session.commit()
+        result = resource_service.resource_repo.list_resources_with_expiry(
+            session=session
+        )
+    assert [resource.vmid for resource in result] == [201]
 
 
 def test_archived_or_ended_class_schedule_is_disabled():
@@ -346,26 +374,39 @@ def test_class_reclaim_queues_idempotent_deletion_with_retries(monkeypatch):
     )
     resource = SimpleNamespace(vmid=801, trashed_at=None)  # 不在資源回收桶裡
     session = _Session()
+    requested_by = uuid.uuid4()
+    request_id = uuid.uuid4()
     monkeypatch.setattr(
         class_lifecycle_service.resource_repo,
         "get_resources_by_teaching_class",
         lambda **_kwargs: [resource],
     )
+    active_calls = []
+
+    def active_for_vmids(**kwargs):
+        active_calls.append(kwargs)
+        return {} if len(active_calls) == 1 else {801: SimpleNamespace(id=request_id)}
+
     monkeypatch.setattr(
         class_lifecycle_service.deletion_service,
         "list_active_for_vmids",
-        lambda **_kwargs: {},
+        active_for_vmids,
     )
     monkeypatch.setattr(
         class_lifecycle_service.proxmox_service,
         "find_resource",
         lambda _vmid: {"name": "class-vm", "node": "pve1", "type": "qemu"},
     )
-    request_id = uuid.uuid4()
+    creation_calls = []
+
+    def create_request(**kwargs):
+        creation_calls.append(kwargs)
+        return SimpleNamespace(id=request_id)
+
     monkeypatch.setattr(
         class_lifecycle_service.deletion_service,
         "create_deletion_request",
-        lambda **_kwargs: SimpleNamespace(id=request_id),
+        create_request,
     )
     submitted = []
     monkeypatch.setattr(
@@ -377,12 +418,35 @@ def test_class_reclaim_queues_idempotent_deletion_with_retries(monkeypatch):
     result = class_lifecycle_service.queue_reclaim(
         session=session,
         item=item,
-        requested_by=uuid.uuid4(),
+        requested_by=requested_by,
         force=True,
     )
 
     assert result["queued_vmids"] == [801]
     assert submitted == [request_id]
+    assert len(creation_calls) == 1
+    assert creation_calls[0]["session"] is session
+    assert creation_calls[0]["user_id"] == requested_by
+    assert creation_calls[0]["vmid"] == 801
+    assert creation_calls[0]["resource_info"] == {
+        "name": "class-vm",
+        "node": "pve1",
+        "type": "qemu",
+    }
+    assert creation_calls[0]["purge"] is True
+    assert creation_calls[0]["force"] is True
+
+    second = class_lifecycle_service.queue_reclaim(
+        session=session,
+        item=item,
+        requested_by=requested_by,
+        force=True,
+    )
+
+    assert second["queued_vmids"] == []
+    assert second["in_progress_vmids"] == [801]
+    assert submitted == [request_id]
+    assert len(creation_calls) == 1
 
 
 
@@ -449,7 +513,7 @@ def test_retry_recovers_existing_resource_instead_of_cloning(monkeypatch):
     monkeypatch.setattr(
         class_provision_service.proxmox_service,
         "find_resource",
-        lambda _vmid: {"vmid": 901},
+        lambda _vmid, **_kwargs: {"vmid": 901},
     )
     monkeypatch.setattr(
         class_provision_service.resource_repo,
@@ -556,7 +620,7 @@ def test_inactive_class_resource_cannot_be_started(monkeypatch):
         lambda **_kwargs: resource,
     )
 
-    with pytest.raises(BadRequestError, match="no longer active"):
+    with pytest.raises(BadRequestError) as exc:
         resource_service._enforce_start_window(
             session=_Session(
                 teaching_class=SimpleNamespace(
@@ -565,6 +629,7 @@ def test_inactive_class_resource_cannot_be_started(monkeypatch):
             ),
             vmid=701,
         )
+    assert exc.value.message == t("resource.teaching_class_not_active")
 
 
 def test_student_can_extend_owned_class_resource(monkeypatch):
@@ -591,6 +656,11 @@ def test_student_can_extend_owned_class_resource(monkeypatch):
         resource_service,
         "get_schedule_policy",
         lambda **_kwargs: SimpleNamespace(practice_session_hours=3),
+    )
+    monkeypatch.setattr(
+        resource_service.vm_request_repo,
+        "get_window_request_for_vmid",
+        lambda **_kwargs: None,
     )
     monkeypatch.setattr(
         resource_service,
@@ -648,40 +718,16 @@ def test_retry_of_dead_running_job_keeps_completed_machines_scheduled(monkeypatc
     排程器只認 completed 的工作；舊工作有建好的機器卻被標 failed，這些學生
     整學期都不會再自動開機（與 worker「全部失敗才標 failed」的規則一致）。
     """
-    from app.models import BatchProvisionJobStatus
+    from sqlmodel import Session, SQLModel, create_engine
 
-    now = datetime(2026, 9, 1, 8, 0, tzinfo=UTC)
-    job = SimpleNamespace(
-        id=uuid.uuid4(),
-        status=BatchProvisionJobStatus.running,
-        done=0,
-        total=2,
-        failed_count=0,
-        finished_at=None,
+    from app.models import (
+        BatchProvisionJobStatus,
+        BatchProvisionTask,
+        TeachingClassMachineNode,
     )
-    done_task = SimpleNamespace(
-        user_id=uuid.uuid4(),
-        status=BatchProvisionTaskStatus.completed,
-        started_at=now - timedelta(hours=1),
-    )
-    stuck_task = SimpleNamespace(
-        user_id=uuid.uuid4(),
-        status=BatchProvisionTaskStatus.running,
-        started_at=now - timedelta(hours=1),
-        error=None,
-        finished_at=None,
-    )
-    node = SimpleNamespace(batch_job_id=job.id)
 
-    class _RetrySession(_Session):
-        def exec(self, _statement):
-            return _Result([done_task, stuck_task])
-
-    monkeypatch.setattr(
-        class_provision_service,
-        "recover_existing_task_resource",
-        lambda **_kwargs: False,
-    )
+    an_hour_ago = datetime.now(UTC) - timedelta(hours=1)
+    done_user, stuck_user = uuid.uuid4(), uuid.uuid4()
     new_job_id = uuid.uuid4()
     submitted = []
 
@@ -690,19 +736,82 @@ def test_retry_of_dead_running_job_keeps_completed_machines_scheduled(monkeypatc
         return new_job_id
 
     monkeypatch.setattr(class_provision_service, "submit_node_job", fake_submit)
-
-    resubmitted, recovered = class_provision_service._retry_node(
-        _RetrySession(job=job),
-        item=SimpleNamespace(id=uuid.uuid4()),
-        node=node,
-        stale_before=now - timedelta(minutes=30),
+    monkeypatch.setattr(
+        class_provision_service.ip_management_service,
+        "reserve_ips",
+        lambda _session, **_kwargs: {},
     )
 
-    assert (resubmitted, recovered) == (True, 0)
-    assert submitted == [[stuck_task.user_id]]
-    assert node.batch_job_id == new_job_id
-    assert job.done == 1 and job.failed_count == 1
-    assert job.status == BatchProvisionJobStatus.completed
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        item = TeachingClass(
+            owner_id=uuid.uuid4(),
+            name="Linux",
+            code="cls-dead-worker",
+            term="115-1",
+            start_date=date(2026, 9, 1),
+            end_date=date(2026, 12, 31),
+            weekday=1,
+            start_time=time(13, 10),
+            end_time=time(16, 0),
+            status=TeachingClassStatus.partial_failed,
+        )
+        session.add(item)
+        session.flush()
+        job = BatchProvisionJob(
+            teaching_class_id=item.id,
+            resource_type="lxc",
+            hostname_prefix="x",
+            template_params={},
+            status=BatchProvisionJobStatus.running,
+            total=2,
+            created_at=an_hour_ago,
+        )
+        session.add(job)
+        session.flush()
+        node = TeachingClassMachineNode(
+            class_id=item.id,
+            node_key="web",
+            source_type="custom",
+            name="web",
+            role="server",
+            resource_type="lxc",
+            cpu=1,
+            memory_mb=1024,
+            disk_gb=8,
+            sort_order=0,
+            batch_job_id=job.id,
+        )
+        session.add(node)
+        session.add(
+            BatchProvisionTask(
+                job_id=job.id,
+                user_id=done_user,
+                member_index=1,
+                status=BatchProvisionTaskStatus.completed,
+                started_at=an_hour_ago,
+            )
+        )
+        session.add(
+            BatchProvisionTask(
+                job_id=job.id,
+                user_id=stuck_user,
+                member_index=2,
+                status=BatchProvisionTaskStatus.running,
+                started_at=an_hour_ago,
+            )
+        )
+        session.commit()
+
+        class_provision_service.retry_failed_class(session, item=item)
+
+        session.refresh(node)
+        session.refresh(job)
+        assert submitted == [[stuck_user]]
+        assert node.batch_job_id == new_job_id
+        assert job.done == 1 and job.failed_count == 1
+        assert job.status == BatchProvisionJobStatus.completed
 
 
 def test_reaped_stale_job_keeps_completed_machines_scheduled(monkeypatch):

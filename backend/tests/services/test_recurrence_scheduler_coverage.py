@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from app.exceptions import NotFoundError, ProxmoxError
+from app.exceptions import NotFoundError, ProxmoxError, PveTaskFailedError
 from app.models import (
     BatchProvisionJob,
     BatchProvisionTask,
@@ -40,10 +41,17 @@ class _FakeSession:
     def exec(self, statement):
         entity = statement.column_descriptions[0]["entity"]
         rows = list(self.rows.get(entity, []))
-        return SimpleNamespace(all=lambda: rows)
+        return SimpleNamespace(
+            all=lambda: rows,
+            first=lambda: rows[0] if rows else None,
+        )
 
     def get(self, _model, key):
         return self.objects.get(key)
+
+    def refresh(self, _obj, **_kwargs):
+        # 假 session 不鎖列；重讀時直接沿用 objects 裡的最新物件
+        return None
 
     def add(self, obj) -> None:
         self.added.append(obj)
@@ -411,6 +419,35 @@ def test_expired_class_lifecycle_archives_and_retries(monkeypatch) -> None:
     assert retried == [retry_ok.id]
 
 
+def test_expired_class_lifecycle_skips_class_extended_before_its_turn(
+    monkeypatch,
+) -> None:
+    """第一班封存期間第二班被延長：輪到第二班時要重讀並重新判斷到期。"""
+    past = date(2026, 10, 1)
+    first = _class(end_date=past)
+    extended = _class(end_date=past)
+    candidates = [first, extended]
+    objects = {first.id: first, extended.id: extended}
+    _use_session(monkeypatch, _FakeSession({TeachingClass: candidates}, objects))
+
+    def _archive(*, session, item, requested_by, force):
+        # 封存第一班花了很久，這段期間老師把第二班延長到 2027 年
+        extended.end_date = date(2027, 1, 31)
+        return {"queued_vmids": [], "failed": []}
+
+    monkeypatch.setattr(rs.class_lifecycle_service, "archive_and_reclaim", _archive)
+    monkeypatch.setattr(
+        rs.class_lifecycle_service,
+        "queue_reclaim",
+        lambda **_kw: (_ for _ in ()).throw(AssertionError("should not retry")),
+    )
+
+    rs._process_expired_class_lifecycle(now=NOW)
+
+    # 只有第一班被封存，延長後的第二班沒有被處理
+    assert extended.status == TeachingClassStatus.active
+
+
 # ---------------------------------------------------------------------------
 # _batch_boot_specs
 # ---------------------------------------------------------------------------
@@ -431,6 +468,7 @@ def test_batch_boot_specs_filters_tasks(monkeypatch) -> None:
         3: SimpleNamespace(
             teaching_class_id=teaching_class.id,
             auto_stop_at=window_end + timedelta(minutes=1),
+            auto_stop_reason="window_grace",
         ),
     }
     own = SimpleNamespace(teaching_class_id=teaching_class.id, auto_stop_at=None)
@@ -473,6 +511,81 @@ def test_batch_boot_specs_filters_tasks(monkeypatch) -> None:
     assert [(g["vmid"], g["auto_stop_at"]) for g in grace_stops] == [(6, window_end)]
 
 
+def test_batch_boot_specs_boots_stopped_machine_with_later_practice_quota(
+    monkeypatch,
+) -> None:
+    """課前練習留下的較晚 auto_stop_at（practice_quota）不是「已開過機」的證明。
+
+    機器從 guest 內部關掉後仍要照時段開機，開機後也要保留較晚的關機時間。
+    """
+    window_end = NOW + timedelta(hours=1)
+    teaching_class = _class()
+    job = _job(
+        teaching_class_id=teaching_class.id,
+        next_window_start=NOW - timedelta(minutes=5),
+        next_window_end=window_end,
+    )
+    later = window_end + timedelta(hours=1)
+    monkeypatch.setattr(
+        rs.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: SimpleNamespace(
+            teaching_class_id=teaching_class.id,
+            auto_stop_at=later,
+            auto_stop_reason="practice_quota",
+        ),
+    )
+    monkeypatch.setattr(
+        rs,
+        "_resource_info",
+        lambda *, vmid: {"status": "stopped", "node": "pve1", "type": "qemu"},
+    )
+    session = _FakeSession(
+        {BatchProvisionJob: [job], BatchProvisionTask: [SimpleNamespace(vmid=7)]},
+        {teaching_class.id: teaching_class},
+    )
+
+    specs = rs._batch_boot_specs(session=session, now=NOW)
+
+    assert [(s.vmid, s.preserve_auto_stop_at) for s in specs] == [(7, later)]
+
+
+def test_batch_boot_specs_keeps_later_stop_for_running_machine(monkeypatch) -> None:
+    """已在跑且已有較晚關機時間的機器，不要用時段結束覆寫它。"""
+    window_end = NOW + timedelta(hours=1)
+    teaching_class = _class()
+    job = _job(
+        teaching_class_id=teaching_class.id,
+        next_window_start=NOW - timedelta(minutes=5),
+        next_window_end=window_end,
+    )
+    monkeypatch.setattr(
+        rs.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: SimpleNamespace(
+            teaching_class_id=teaching_class.id,
+            auto_stop_at=window_end + timedelta(hours=2),
+            auto_stop_reason="practice_quota",
+        ),
+    )
+    monkeypatch.setattr(
+        rs,
+        "_resource_info",
+        lambda *, vmid: {"status": "running", "node": "pve1", "type": "qemu"},
+    )
+    grace_stops: list[dict] = []
+    monkeypatch.setattr(
+        rs.resource_repo, "set_auto_stop", lambda **kw: grace_stops.append(kw)
+    )
+    session = _FakeSession(
+        {BatchProvisionJob: [job], BatchProvisionTask: [SimpleNamespace(vmid=7)]},
+        {teaching_class.id: teaching_class},
+    )
+
+    assert rs._batch_boot_specs(session=session, now=NOW) == []
+    assert grace_stops == []
+
+
 # ---------------------------------------------------------------------------
 # _filter_due_for_boot
 # ---------------------------------------------------------------------------
@@ -492,7 +605,7 @@ def test_filter_due_for_boot(monkeypatch) -> None:
 
     reqs = {v: _req(v) for v in (None, 1, 2, 3, 4, 5, 6)}
     resources = {
-        2: SimpleNamespace(auto_stop_at=window_end),
+        2: SimpleNamespace(auto_stop_at=window_end, auto_stop_reason="window_grace"),
         3: SimpleNamespace(auto_stop_at=None),
         4: SimpleNamespace(auto_stop_at=NOW - timedelta(days=1)),
         5: SimpleNamespace(auto_stop_at=None),
@@ -528,6 +641,44 @@ def test_filter_due_for_boot(monkeypatch) -> None:
     ]
 
 
+def test_filter_due_for_boot_treats_practice_quota_stop_as_not_booted(
+    monkeypatch,
+) -> None:
+    """auto_stop_reason 不是 window_grace 時，較晚的 auto_stop_at 不跳過開機。"""
+    window_end = NOW + timedelta(hours=1)
+    req = SimpleNamespace(
+        vmid=7,
+        actual_node=None,
+        assigned_node="pve1",
+        next_window_end=window_end,
+        resource_type="vm",
+    )
+    monkeypatch.setattr(
+        rs.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: SimpleNamespace(
+            auto_stop_at=window_end + timedelta(hours=1),
+            auto_stop_reason="practice_quota",
+        ),
+    )
+    monkeypatch.setattr(
+        rs.proxmox_service,
+        "get_status",
+        lambda node, vmid, rtype: {"status": "stopped"},
+    )
+    grace_stops: list[dict] = []
+    monkeypatch.setattr(
+        rs.resource_repo, "set_auto_stop", lambda **kw: grace_stops.append(kw)
+    )
+
+    due = rs._filter_due_for_boot(
+        session=_FakeSession(), requests=[req], grace_minutes=10
+    )
+
+    assert [r.vmid for r in due] == [7]
+    assert grace_stops == []
+
+
 # ---------------------------------------------------------------------------
 # _boot_one / _write_window_grace_stop
 # ---------------------------------------------------------------------------
@@ -561,6 +712,115 @@ def test_boot_one_qemu_sets_auto_stop(monkeypatch, in_window: bool) -> None:
     assert stops[0]["auto_stop_reason"] == "window_grace"
 
 
+def test_boot_one_preserves_later_auto_stop(monkeypatch) -> None:
+    """開機後寫關機時間時，較晚的既有時間（練習／延長）不能被時段結束縮短。"""
+    _use_session(monkeypatch, _FakeSession())
+    monkeypatch.setattr(
+        rs.proxmox_service, "find_resource", lambda vmid: {"vmid": vmid, "node": "pve1"}
+    )
+    monkeypatch.setattr(rs.proxmox_service, "control", lambda *a: None)
+    stops: list[dict] = []
+    monkeypatch.setattr(
+        rs.resource_repo, "set_auto_stop", lambda **kw: stops.append(kw)
+    )
+    end = NOW + timedelta(hours=1)
+    later = end + timedelta(hours=2)
+    rs._boot_one(
+        spec=rs._BootSpec(
+            request_id=uuid.uuid4(),
+            vmid=3,
+            node="pve1",
+            window_end=end,
+            resource_type="qemu",
+            preserve_auto_stop_at=later,
+        ),
+        grace=timedelta(minutes=5),
+    )
+    assert stops[0]["auto_stop_at"] == later
+
+
+def test_boot_one_skips_machine_being_converted_to_template(
+    monkeypatch, caplog
+) -> None:
+    """轉換任務入列後、worker 撿起前範本列已是 creating：定期開機要跳過，
+    不送開機、不寫自動關機；轉換完成後下一輪仍能照常開。"""
+    from app.services.resource import resource_service
+
+    _use_session(monkeypatch, _FakeSession())
+    monkeypatch.setattr(
+        rs.proxmox_service,
+        "find_resource",
+        lambda vmid: {"vmid": vmid, "node": "pve1"},
+    )
+    controls: list[tuple] = []
+    monkeypatch.setattr(
+        rs.proxmox_service, "control", lambda *args: controls.append(args)
+    )
+    stops: list[dict] = []
+    monkeypatch.setattr(
+        rs.resource_repo, "set_auto_stop", lambda **kw: stops.append(kw)
+    )
+    converting = {"value": True}
+    monkeypatch.setattr(
+        resource_service,
+        "_is_converting_to_template",
+        lambda session, vmid: converting["value"],
+    )
+    spec = rs._BootSpec(
+        request_id=uuid.uuid4(),
+        vmid=3,
+        node="pve1",
+        window_end=NOW + timedelta(hours=1),
+        resource_type="qemu",
+    )
+
+    with caplog.at_level(logging.INFO, logger=rs.logger.name):
+        rs._boot_one(spec=spec, grace=timedelta(minutes=5))
+
+    assert controls == []
+    assert stops == []
+    assert "Skip scheduled boot: converting to template vmid=3" in caplog.text
+
+    # 轉換完成後下一輪照常開機，跳過不影響這台之後的排程
+    converting["value"] = False
+    rs._boot_one(spec=spec, grace=timedelta(minutes=5))
+
+    assert controls == [("pve1", 3, "qemu", "start")]
+    assert len(stops) == 1
+
+
+def test_boot_one_propagates_converting_lookup_failure(monkeypatch) -> None:
+    """查不到有沒有在轉換時不可當成「沒有」照常開機：例外往外拋。"""
+    from app.services.resource import resource_service
+
+    _use_session(monkeypatch, _FakeSession())
+    controls: list[tuple] = []
+    monkeypatch.setattr(
+        rs.proxmox_service, "control", lambda *args: controls.append(args)
+    )
+
+    def lookup_failed(session, vmid: int) -> bool:
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(
+        resource_service, "_is_converting_to_template", lookup_failed
+    )
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        rs._boot_one(
+            spec=rs._BootSpec(
+                request_id=uuid.uuid4(),
+                vmid=3,
+                node="pve1",
+                window_end=NOW + timedelta(hours=1),
+                resource_type="qemu",
+            ),
+            grace=timedelta(minutes=5),
+        )
+
+    assert controls == []
+
+
 def test_write_window_grace_stop_without_window_is_noop(monkeypatch) -> None:
     monkeypatch.setattr(
         rs.resource_repo,
@@ -579,17 +839,35 @@ def test_write_window_grace_stop_without_window_is_noop(monkeypatch) -> None:
 
 @pytest.fixture
 def stop_env(monkeypatch) -> dict[str, Any]:
-    env: dict[str, Any] = {"info": None, "actions": [], "cleared": [], "fail": set()}
+    env: dict[str, Any] = {
+        "info": None,
+        "actions": [],
+        "cleared": [],
+        "fail": set(),
+        "timeout": set(),
+    }
     monkeypatch.setattr(rs, "_shutdown_requested_at", {})
     monkeypatch.setattr(rs, "_resource_info", lambda *, vmid: env["info"])
     _use_session(monkeypatch, _FakeSession())
 
     def _control(node, vmid, rtype, action):
         env["actions"].append(action)
+        if action in env["timeout"]:
+            raise TimeoutError(f"{action} still running")
         if action in env["fail"]:
             raise ProxmoxError(f"{action} failed")
 
     monkeypatch.setattr(rs.proxmox_service, "control", _control)
+    # _stop_one_unlocked 與 _clear_auto_stop 取得租約後都要重讀現值；
+    # 假 session 讀不到列，固定回傳和 _resource() 相同的 auto_stop_at。
+    monkeypatch.setattr(
+        rs.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: SimpleNamespace(
+            vmid=vmid, auto_stop_at=NOW, auto_stop_reason="window_grace"
+        ),
+    )
+    monkeypatch.setattr(rs.mining_repo, "has_open_incident", lambda **kw: False)
     monkeypatch.setattr(
         rs.resource_repo,
         "set_auto_stop",
@@ -617,6 +895,29 @@ def test_stop_one_gives_up_when_hard_stop_also_fails(stop_env) -> None:
     assert rs._shutdown_requested_at == {}
 
 
+def test_stop_one_shutdown_timeout_is_tracked_not_forced(stop_env, monkeypatch) -> None:
+    """等待上限到了不代表沒送出：登記送出時間，300 秒內不強制斷電。"""
+    stop_env["info"] = {"node": "pve1", "type": "lxc", "status": "running"}
+    stop_env["timeout"] = {"shutdown"}
+
+    rs._stop_one(resource=_resource())
+
+    assert stop_env["actions"] == ["shutdown"]
+    assert stop_env["cleared"] == []
+    assert rs._shutdown_requested_at
+
+    # 寬限期內下一輪只等，不再送一次關機、更不強制斷電
+    rs._stop_one(resource=_resource())
+    assert stop_env["actions"] == ["shutdown"]
+
+    # 滿 300 秒還在跑才升級成強制斷電
+    monkeypatch.setattr(
+        rs.time, "monotonic", lambda: 500.0 + rs.FORCE_STOP_AFTER_SECONDS
+    )
+    rs._stop_one(resource=_resource())
+    assert stop_env["actions"] == ["shutdown", "stop"]
+
+
 def test_resource_info_returns_none_for_missing_or_empty(monkeypatch) -> None:
     monkeypatch.setattr(scheduling_support, "find_resource_strict", lambda vmid: {})
     assert rs._resource_info(vmid=1) is None
@@ -636,3 +937,383 @@ def test_resource_info_returns_none_for_missing_or_empty(monkeypatch) -> None:
 def test_chunk_sizes() -> None:
     assert rs._chunk([1, 2, 3], 0) == [[1, 2, 3]]
     assert rs._chunk([1, 2, 3], 2) == [[1, 2], [3]]
+
+
+# ---------------------------------------------------------------------------
+# 回歸：L-631 / M-284 / M-285 / M-286 / M-287
+# ---------------------------------------------------------------------------
+
+
+class _RollbackSession(_FakeSession):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rollbacks = 0
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+
+def test_filter_due_for_boot_write_failure_rolls_back_and_skips(
+    monkeypatch, caplog
+) -> None:
+    """執行中的機器寫入自動關機時間失敗時要 rollback、記 ERROR、這一筆
+    不算待開機，且不能讓同一輪後面的申請跟著出錯。"""
+    window_end = NOW + timedelta(hours=1)
+
+    def _req(vmid: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            vmid=vmid,
+            actual_node=None,
+            assigned_node="pve1",
+            next_window_end=window_end,
+            resource_type="vm",
+        )
+
+    monkeypatch.setattr(
+        rs.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: SimpleNamespace(auto_stop_at=None),
+    )
+    monkeypatch.setattr(
+        rs.proxmox_service,
+        "get_status",
+        lambda node, vmid, rtype: (
+            {"status": "running"} if vmid == 3 else {"status": "stopped"}
+        ),
+    )
+
+    def _set_auto_stop(**kw):
+        if kw["vmid"] == 3:
+            raise RuntimeError("commit failed")
+        return None
+
+    monkeypatch.setattr(rs.resource_repo, "set_auto_stop", _set_auto_stop)
+    session = _RollbackSession()
+
+    with caplog.at_level(logging.ERROR, logger=rs.logger.name):
+        due = rs._filter_due_for_boot(
+            session=session, requests=[_req(3), _req(5)], grace_minutes=10
+        )
+
+    assert [r.vmid for r in due] == [5]
+    assert session.rollbacks == 1
+    assert "Failed to write auto-stop for running vmid=3" in caplog.text
+
+
+def test_filter_due_for_boot_status_failure_logs_warning(monkeypatch, caplog) -> None:
+    """查不到狀態仍視為需要啟動，但要記下 vmid 與例外。"""
+    req = SimpleNamespace(
+        vmid=4,
+        actual_node=None,
+        assigned_node="pve1",
+        next_window_end=NOW + timedelta(hours=1),
+        resource_type="vm",
+    )
+    monkeypatch.setattr(
+        rs.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: SimpleNamespace(auto_stop_at=None),
+    )
+
+    def _status(node, vmid, rtype):
+        raise ProxmoxError("status failed")
+
+    monkeypatch.setattr(rs.proxmox_service, "get_status", _status)
+
+    with caplog.at_level(logging.WARNING, logger=rs.logger.name):
+        due = rs._filter_due_for_boot(
+            session=_FakeSession(), requests=[req], grace_minutes=10
+        )
+
+    assert [r.vmid for r in due] == [4]
+    assert "cannot look up status for vmid=4" in caplog.text
+
+
+def test_stop_one_skips_when_reread_shows_extended_stop(
+    stop_env, monkeypatch
+) -> None:
+    """清單查出到處理之間使用者已延長，重讀看到較晚的 auto_stop_at
+    就不能用舊值關機。"""
+    stop_env["info"] = {"node": "pve1", "type": "qemu", "status": "running"}
+    monkeypatch.setattr(
+        rs.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: SimpleNamespace(
+            vmid=vmid,
+            auto_stop_at=NOW + timedelta(hours=3),
+            auto_stop_reason="window_grace",
+        ),
+    )
+
+    rs._stop_one(resource=_resource())
+
+    assert stop_env["actions"] == []
+    assert stop_env["cleared"] == []
+
+
+def test_stop_one_skips_when_reread_shows_no_row_or_cleared_stop(
+    stop_env, monkeypatch
+) -> None:
+    stop_env["info"] = {"node": "pve1", "type": "qemu", "status": "running"}
+
+    monkeypatch.setattr(
+        rs.resource_repo, "get_resource_by_vmid", lambda *, session, vmid: None
+    )
+    rs._stop_one(resource=_resource())
+    assert stop_env["actions"] == []
+
+    monkeypatch.setattr(
+        rs.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: SimpleNamespace(
+            vmid=vmid, auto_stop_at=None, auto_stop_reason=None
+        ),
+    )
+    rs._stop_one(resource=_resource())
+    assert stop_env["actions"] == []
+    assert stop_env["cleared"] == []
+
+
+def test_clear_auto_stop_keeps_rescheduled_stop(stop_env, monkeypatch) -> None:
+    """清除前現值已改期時不要把新的關機時間寫成 None。"""
+    monkeypatch.setattr(
+        rs.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: SimpleNamespace(
+            vmid=vmid,
+            auto_stop_at=NOW + timedelta(hours=3),
+            auto_stop_reason="window_grace",
+        ),
+    )
+
+    rs._clear_auto_stop(_resource())
+
+    assert stop_env["cleared"] == []
+
+
+def test_stop_one_skips_open_mining_incident(stop_env, monkeypatch) -> None:
+    """未結案挖礦事件的機器可能是暫停中（仍回報 running），自動關機
+    不能送 shutdown、更不能升級成強制斷電。"""
+    stop_env["info"] = {"node": "pve1", "type": "qemu", "status": "running"}
+    monkeypatch.setattr(rs.mining_repo, "has_open_incident", lambda **kw: True)
+
+    rs._stop_one(resource=_resource())
+
+    assert stop_env["actions"] == []
+    assert stop_env["cleared"] == []
+
+
+def test_stop_one_shutdown_task_failure_is_tracked_not_forced(
+    stop_env, monkeypatch
+) -> None:
+    """關機任務以失敗結束代表已送出、guest 還在關：只登記送出時間，
+    寬限期內不重送、滿 300 秒才升級成 stop。"""
+    stop_env["info"] = {"node": "pve1", "type": "qemu", "status": "running"}
+
+    def _control(node, vmid, rtype, action):
+        stop_env["actions"].append(action)
+        if action == "shutdown":
+            raise PveTaskFailedError("powerdown failed")
+
+    monkeypatch.setattr(rs.proxmox_service, "control", _control)
+
+    rs._stop_one(resource=_resource())
+    assert stop_env["actions"] == ["shutdown"]
+    assert stop_env["cleared"] == []
+    assert rs._shutdown_requested_at
+
+    rs._stop_one(resource=_resource())
+    assert stop_env["actions"] == ["shutdown"]
+
+    monkeypatch.setattr(
+        rs.time, "monotonic", lambda: 500.0 + rs.FORCE_STOP_AFTER_SECONDS
+    )
+    rs._stop_one(resource=_resource())
+    assert stop_env["actions"] == ["shutdown", "stop"]
+
+
+# ---------------------------------------------------------------------------
+# 逾時後的收尾：onboot 補寫、開機待補、租約衝突與每輪總時間上限
+# ---------------------------------------------------------------------------
+
+
+def test_stop_one_timeout_then_stopped_syncs_onboot_and_clears(
+    stop_env, monkeypatch
+) -> None:
+    """shutdown 逾時後下一輪機器已停：先把 onboot 寫成 0 再清排程。"""
+    stop_env["info"] = {"node": "pve1", "type": "qemu", "status": "running"}
+    stop_env["timeout"] = {"shutdown"}
+    sync_calls: list[tuple] = []
+    monkeypatch.setattr(
+        rs.proxmox_service,
+        "sync_onboot",
+        lambda node, vmid, rtype, action: sync_calls.append(
+            (node, vmid, rtype, action)
+        )
+        or True,
+    )
+
+    rs._stop_one(resource=_resource())
+    assert stop_env["actions"] == ["shutdown"]
+    assert sync_calls == []
+    assert stop_env["cleared"] == []
+
+    stop_env["info"] = {"node": "pve1", "type": "qemu", "status": "stopped"}
+    rs._stop_one(resource=_resource())
+
+    assert sync_calls == [("pve1", 9, "qemu", "stop")]
+    assert stop_env["cleared"] == [9]
+
+
+def test_stop_one_stopped_sync_onboot_failure_logs_error(
+    stop_env, monkeypatch, caplog
+) -> None:
+    """onboot 寫不進去要記 ERROR，不可默默略過（排程仍清掉，避免死循環）。"""
+    stop_env["info"] = {"node": "pve1", "type": "qemu", "status": "stopped"}
+    monkeypatch.setattr(rs.proxmox_service, "sync_onboot", lambda *args: False)
+
+    with caplog.at_level(logging.ERROR, logger=rs.logger.name):
+        rs._stop_one(resource=_resource())
+
+    assert "onboot=0 not written" in caplog.text
+    assert "vmid=9" in caplog.text
+    assert stop_env["cleared"] == [9]
+
+
+def test_boot_one_lxc_start_timeout_is_finalized_next_round(
+    monkeypatch, caplog
+) -> None:
+    """LXC 開機逾時代表已送出：記 WARNING、留待補記錄，下一輪機器在
+    執行時補做金鑰、密碼與 onboot=1，補完才移除記錄。"""
+    from app.services.resource import resource_service
+
+    _use_session(monkeypatch, _FakeSession())
+    monkeypatch.setattr(rs, "_pending_boot_finalize", {})
+    monkeypatch.setattr(
+        rs.proxmox_service,
+        "find_resource",
+        lambda vmid: {"vmid": vmid, "node": "pve1", "type": "lxc"},
+    )
+
+    def _control(node, vmid, rtype, action):
+        raise TimeoutError("start still running")
+
+    monkeypatch.setattr(rs.proxmox_service, "control", _control)
+    lxc_calls: list[tuple] = []
+    monkeypatch.setattr(
+        resource_service,
+        "ensure_lxc_platform_key",
+        lambda **kw: lxc_calls.append(("key", kw["node"], kw["vmid"])) or True,
+    )
+    monkeypatch.setattr(
+        resource_service,
+        "ensure_lxc_login_password",
+        lambda **kw: lxc_calls.append(("password", kw["node"], kw["vmid"]))
+        or True,
+    )
+    sync_calls: list[tuple] = []
+    monkeypatch.setattr(
+        rs.proxmox_service,
+        "sync_onboot",
+        lambda node, vmid, rtype, action: sync_calls.append(
+            (node, vmid, rtype, action)
+        )
+        or True,
+    )
+    stops: list[dict] = []
+    monkeypatch.setattr(
+        rs.resource_repo, "set_auto_stop", lambda **kw: stops.append(kw)
+    )
+    end = NOW + timedelta(hours=1)
+    spec = rs._BootSpec(
+        request_id=uuid.uuid4(),
+        vmid=77,
+        node="pve1",
+        window_end=end,
+        resource_type="lxc",
+    )
+
+    with caplog.at_level(logging.WARNING, logger=rs.logger.name):
+        rs._boot_one(spec=spec, grace=timedelta(minutes=5))
+
+    # 逾時不是開機失敗：沒有補做收尾，也沒有寫自動關機
+    assert lxc_calls == []
+    assert sync_calls == []
+    assert stops == []
+    assert 77 in rs._pending_boot_finalize
+    assert "still running" in caplog.text
+
+    monkeypatch.setattr(
+        rs,
+        "_resource_info",
+        lambda *, vmid: {"node": "pve1", "type": "lxc", "status": "running"},
+    )
+    rs._finalize_pending_boots()
+
+    assert lxc_calls == [("key", "pve1", 77), ("password", "pve1", 77)]
+    assert sync_calls == [("pve1", 77, "lxc", "start")]
+    assert stops[0]["auto_stop_at"] == end + timedelta(minutes=5)
+    assert rs._pending_boot_finalize == {}
+
+
+def test_stop_one_lease_conflict_before_entering_is_info_not_error(
+    stop_env, monkeypatch, caplog
+) -> None:
+    """取得租約前的 ConflictError 只記 INFO 略過，不記帶堆疊的 ERROR。"""
+    from app.exceptions import ConflictError
+
+    def _held_lease(*args, **kwargs):
+        raise ConflictError("lease held by another operation")
+
+    monkeypatch.setattr(rs.operation_lease_service, "lease", _held_lease)
+
+    with caplog.at_level(logging.INFO, logger=rs.logger.name):
+        rs._stop_one(resource=_resource())
+
+    assert "Skip auto-stop: operation lease held vmid=9" in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def test_auto_stops_round_budget_defers_remaining_and_rotates(
+    monkeypatch,
+) -> None:
+    """每台都逾時時，一輪的總等待時間有上限：處理不完的留給下一輪，
+    下一輪從第一台沒處理到的開始。"""
+    _use_session(monkeypatch, _FakeSession())
+    monkeypatch.setattr(rs, "_shutdown_requested_at", {})
+    monkeypatch.setattr(rs, "_auto_stop_next_vmid", None)
+    assert rs.SCHEDULED_POWER_WAIT_SECONDS <= 2.0
+    resources = [
+        SimpleNamespace(
+            vmid=vmid,
+            auto_stop_at=NOW,
+            auto_stop_reason="window_grace",
+        )
+        for vmid in (101, 102, 103, 104, 105)
+    ]
+    monkeypatch.setattr(
+        rs.resource_repo,
+        "list_due_auto_stops",
+        lambda *, session, now: resources,
+    )
+    clock = [0.0]
+    monkeypatch.setattr(rs.time, "monotonic", lambda: clock[0])
+    attempted: list[int] = []
+
+    def _stop(*, resource):
+        attempted.append(resource.vmid)
+        clock[0] += 10.0
+
+    monkeypatch.setattr(rs, "_stop_one", _stop)
+
+    rs.process_auto_stops()
+    # 每台假設耗 10 秒，上限 30 秒：只處理前三台
+    assert attempted == [101, 102, 103]
+    assert rs._auto_stop_next_vmid == 104
+
+    clock[0] = 0.0
+    attempted.clear()
+    rs.process_auto_stops()
+    # 下一輪從 104 開始，不會再讓 101、102 先耗光時間
+    assert attempted == [104, 105, 101]
+    assert rs._auto_stop_next_vmid == 102

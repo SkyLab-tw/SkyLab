@@ -183,3 +183,50 @@ def test_error_message_is_truncated() -> None:
 def test_standalone_known_api_key_is_redacted() -> None:
     value = ai_usage_export._sanitize_error_message("upstream returned ccai_secret_value")
     assert "ccai_secret_value" not in value
+
+
+@pytest.mark.parametrize(
+    ("raw", "secrets"),
+    [
+        ("Authorization: Basic dXNlcjpwYXNz", ("dXNlcjpwYXNz",)),
+        ("Authorization: Bearer abc123", ("abc123",)),
+        ("Authorization: Token abc123", ("abc123",)),
+        ("Authorization: Digest abc123", ("abc123",)),
+        ('{"api_key": "abcd1234"}', ("abcd1234",)),
+        ('{"password": "hunter2"}', ("hunter2",)),
+        ("{'api_key': 'abcd1234'}", ("abcd1234",)),
+        ("{'password': 'hunter2'}", ("hunter2",)),
+        ('{"api_key": "abcd1234", "message": "failed"}', ("abcd1234",)),
+        ('api_key = "abcd1234"', ("abcd1234",)),
+        ("api_key='abcd1234'", ("abcd1234",)),
+        ('"access_token": "tok-123"', ("tok-123",)),
+        ("password: 'hunter 2'", ("hunter 2",)),
+        ('Authorization: "Basic dXNlcjpwYXNz"', ("dXNlcjpwYXNz",)),
+        ('api_key="abcd1234', ("abcd1234",)),
+        ('password: "x', ("x",)),
+        ("password=\"it's-secret\"", ("it's-secret", "s-secret")),
+        ('password=ab"cd}ef', ('ab"cd}ef', "cd}ef")),
+        ("password=p]w}x", ("p]w}x", "w}x")),
+        ('Authorization: Bearer "abc', ("abc",)),
+        ('{"api_key": "abcd1234', ("abcd1234",)),
+        ('{"password": "it\'s-secret"}', ("it's-secret", "s-secret")),
+        (
+            r'{"error": "{\"api_key\": \"abcd1234\"}"}',
+            ("abcd1234",),
+        ),
+        ("api_key='abcd1234", ("abcd1234",)),
+        ("password: 'say \"hi", ('say "hi',)),
+    ],
+)
+def test_sensitive_assignment_redacts_schemes_and_quoted_values(
+    raw: str, secrets: tuple[str, ...]
+) -> None:
+    value = ai_usage_export._sanitize_error_message(raw)
+    for secret in secrets:
+        assert secret not in value
+    assert "[REDACTED]" in value
+
+
+def test_non_sensitive_json_is_preserved() -> None:
+    raw = '{"message": "upstream failed", "code": 500}'
+    assert ai_usage_export._sanitize_error_message(raw) == raw

@@ -4,10 +4,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
-from app.exceptions import BadRequestError, NotFoundError
+from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
 from app.models import (
     CourseEnvironment,
     CourseEnvironmentEdge,
@@ -85,7 +86,15 @@ def test_lxc_machine_request_uses_fixed_environment_configuration() -> None:
     assert request.ostemplate == "local:vztmpl/debian.tar.zst"
 
 
-def test_qemu_machine_request_uses_environment_template_and_time_limit() -> None:
+def test_qemu_machine_request_uses_environment_template_and_time_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 範本大小查不到時 _machine_request 現在會失敗，不再退回節點填的值；
+    # 這裡只驗證申請欄位，範本下限用替身固定在節點值以下
+    monkeypatch.setattr(
+        "app.services.proxmox.provisioning_service.template_disk_floor_gb",
+        lambda _template_id: 32,
+    )
     now = datetime.now(UTC)
     expires_at = now + timedelta(hours=3)
     node = CourseEnvironmentNode(
@@ -274,6 +283,41 @@ def test_reconcile_session_applies_topology_before_ready(
     assert synced[0]["scope_vmids"] == {requests[0].vmid, requests[1].vmid}
 
 
+def test_reconcile_session_protects_vmids_whose_topology_plan_failed(
+    quick_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """規劃某個方向失敗時，這兩台既有的規則不可被同步當孤兒刪掉。
+
+    規劃失敗只代表這次沒算出來，不代表規則不該存在；同步要收到受保護
+    的 vmid 清單，等下次規劃成功再清理。
+    """
+    practice, requests = _session_graph(quick_db)
+    from app.services.teaching import class_network_service
+
+    def fail_plan(session, **_kwargs):
+        raise RuntimeError("pve timeout")
+
+    monkeypatch.setattr(class_network_service, "plan_one_way", fail_plan)
+    synced: list[dict] = []
+    monkeypatch.setattr(
+        class_network_service,
+        "sync_scope_rules",
+        lambda **kwargs: (synced.append(kwargs) or []),
+    )
+
+    result = quick_practice.reconcile_session(quick_db, practice_id=practice.id)
+    quick_db.commit()
+
+    assert result is not None
+    assert result.status == "partial_failed"
+    assert len(synced) == 1
+    assert synced[0]["planned"] == []
+    assert synced[0]["delete_protected_vmids"] == {
+        requests[0].vmid,
+        requests[1].vmid,
+    }
+
+
 def _capture_topology(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     from app.services.teaching import class_network_service
 
@@ -322,13 +366,20 @@ def test_segment_policy_opens_every_port_between_segment_peers(
 def test_segment_policy_ignores_drawn_edges(
     quick_db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    practice, _requests = _session_graph(quick_db, with_edge=True, peer_policy="segment")
+    """segment 模式有畫線也要展開雙向全協定，不能只靠畫線的單向 tcp 3306。"""
+    practice, requests = _session_graph(quick_db, with_edge=True, peer_policy="segment")
     calls = _capture_topology(monkeypatch)
 
-    quick_practice.reconcile_session(quick_db, practice_id=practice.id)
+    result = quick_practice.reconcile_session(quick_db, practice_id=practice.id)
     quick_db.commit()
 
-    assert all(call["protocol"] == "any" for call in calls)
+    assert result is not None and result.status == "ready"
+    pairs = {(call["source_vmid"], call["target_vmid"]) for call in calls}
+    assert pairs == {
+        (requests[0].vmid, requests[1].vmid),
+        (requests[1].vmid, requests[0].vmid),
+    }
+    assert all(call["protocol"] == "any" and call["port"] is None for call in calls)
 
 
 def test_reconcile_session_keeps_topology_failure_retryable(
@@ -404,6 +455,83 @@ def test_queue_session_reclaim_uses_idempotent_deletion_queue(
     quick_db.refresh(practice)
     assert practice.status == "reclaiming"
     assert practice.reclaim_started_at is not None
+
+
+def test_queue_session_reclaim_continues_after_orphan_cleanup_failure(
+    quick_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """第一台孤兒清理因 Gateway 連不上拋錯時，第二台仍要排入刪除。
+
+    清理失敗時資源列與規則還在，必須回滾後記進 last_error、繼續下一台，
+    下一輪才能重試第一台；不能讓這一台把同一次練習其他機器一起擋住。
+    """
+    practice, requests = _session_graph(quick_db)
+    now = datetime.now(UTC)
+    for request in requests:
+        quick_db.add(
+            Resource(
+                vmid=request.vmid,
+                request_id=request.id,
+                user_id=request.user_id,
+                environment_type="快速練習",
+                created_at=now,
+            )
+        )
+    quick_db.commit()
+
+    from app.services.proxmox import proxmox_service
+    from app.services.resource import deletion_service, resource_service
+
+    monkeypatch.setattr(
+        deletion_service,
+        "list_active_for_vmids",
+        lambda **_kwargs: {},
+    )
+
+    def find_resource(vmid, **_kwargs):
+        if vmid == requests[0].vmid:
+            raise NotFoundError("gone")
+        return {
+            "vmid": vmid,
+            "node": "pve1",
+            "type": "qemu",
+            "name": str(vmid),
+        }
+
+    monkeypatch.setattr(proxmox_service, "find_resource", find_resource)
+    monkeypatch.setattr(
+        deletion_service,
+        "ensure_vm_absent_everywhere",
+        lambda _session, _vmid: None,
+    )
+
+    def delete_orphan(**_kwargs):
+        raise ProxmoxError("gateway unreachable")
+
+    monkeypatch.setattr(
+        resource_service, "delete_orphan_db_record", delete_orphan
+    )
+    deletions: list[int] = []
+
+    def create_deletion(**kwargs):
+        deletions.append(kwargs["vmid"])
+        return SimpleNamespace(id=uuid.uuid4())
+
+    monkeypatch.setattr(deletion_service, "create_deletion_request", create_deletion)
+    monkeypatch.setattr(
+        deletion_service,
+        "enqueue_processing",
+        lambda *, session, req: None,
+    )
+
+    queued = quick_practice._queue_session_reclaim(quick_db, practice=practice)
+
+    assert queued == 1
+    assert deletions == [requests[1].vmid]
+    quick_db.refresh(practice)
+    assert practice.status == "reclaiming"
+    assert f"VMID {requests[0].vmid} 無法排入回收" in (practice.last_error or "")
+    assert quick_db.get(Resource, requests[0].vmid) is not None
 
 
 def test_failed_session_reclaim_preserves_error_for_quota_accounting(
@@ -731,3 +859,88 @@ def test_hostname_label_stays_valid_when_the_name_cannot_be_used() -> None:
         version_id=uuid.uuid4(), node_key="node-4", name="資料庫", role="server",
         resource_type="lxc", cpu=1, memory_mb=1024, disk_gb=8, sort_order=4,
     )) == "m5"
+
+
+def _db_status_to(db: Session, practice_id: uuid.UUID, status: str) -> None:
+    """繞過 ORM 身分映射直接改資料庫列，模擬另一個交易已 commit 的狀態。
+
+    SQLite 上 Uuid 型別存的是去掉連字號的 hex，所以 WHERE 用 ``.hex``。
+    """
+    db.execute(
+        text(
+            "UPDATE quick_practice_sessions SET status = :status WHERE id = :id"
+        ),
+        {"status": status, "id": practice_id.hex},
+    )
+
+
+def test_reconcile_sees_reclaiming_committed_by_another_transaction(
+    quick_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """排程先載入 creating，學生結束的交易在取鎖前已把狀態改成 reclaiming。
+
+    鎖後的查詢要看到資料庫最新值，已在回收就不能再套拓撲、把狀態寫回 ready。
+    """
+    practice, _requests = _session_graph(quick_db)
+    assert quick_db.get(QuickPracticeSession, practice.id).status == "creating"
+    _db_status_to(quick_db, practice.id, "reclaiming")
+    applied: list[uuid.UUID] = []
+    monkeypatch.setattr(
+        quick_practice,
+        "_apply_session_topology",
+        lambda session, *, practice: applied.append(practice.id) or ([], []),
+    )
+
+    result = quick_practice.reconcile_session(quick_db, practice_id=practice.id)
+    quick_db.commit()
+
+    assert applied == []
+    assert result is not None and result.status == "reclaiming"
+    assert result.topology_applied_at is None
+
+
+def test_reconcile_does_not_overwrite_reclaiming_after_topology_commit(
+    quick_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """套拓撲途中發布對外服務會 commit 釋放列鎖，學生此時按結束。
+
+    套完拓撲要重新上鎖重看狀態，reclaiming 不能被寫成 ready。
+    """
+    practice, _requests = _session_graph(quick_db)
+
+    def apply_then_end(session, *, practice):
+        _db_status_to(session, practice.id, "reclaiming")
+        session.commit()
+        return [], []
+
+    monkeypatch.setattr(quick_practice, "_apply_session_topology", apply_then_end)
+
+    result = quick_practice.reconcile_session(quick_db, practice_id=practice.id)
+    quick_db.commit()
+
+    assert result is not None and result.status == "reclaiming"
+    assert result.topology_applied_at is None
+    quick_db.refresh(result)
+    assert result.status == "reclaiming"
+
+
+def test_reconcile_error_branch_does_not_overwrite_reclaiming(
+    quick_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """套拓撲拋例外、rollback 放掉鎖之後，同樣不能把 reclaiming 改成 partial_failed。"""
+    practice, _requests = _session_graph(quick_db)
+
+    def apply_then_end_and_fail(session, *, practice):
+        _db_status_to(session, practice.id, "reclaiming")
+        session.commit()
+        raise RuntimeError("pve exploded")
+
+    monkeypatch.setattr(
+        quick_practice, "_apply_session_topology", apply_then_end_and_fail
+    )
+
+    result = quick_practice.reconcile_session(quick_db, practice_id=practice.id)
+    quick_db.commit()
+
+    assert result is not None and result.status == "reclaiming"
+    assert result.topology_applied_at is None

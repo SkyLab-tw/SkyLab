@@ -18,9 +18,15 @@ from app.core.authorizers import (
     require_resource_access,
     require_teaching_access,
 )
+from app.core.db import end_read_transaction, run_db_in_threadpool
 from app.core.i18n import t
 from app.core.permissions import is_admin
-from app.exceptions import BadRequestError, NotFoundError, PermissionDeniedError
+from app.exceptions import (
+    BadRequestError,
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+)
 from app.models import (
     INSTRUCTOR_ENROLLMENT_STATUS,
     BatchProvisionTask,
@@ -40,6 +46,7 @@ from app.services.classroom.vnc_session_manager import (
     SessionMode,
     vnc_session_manager,
 )
+from app.services.proxmox import proxmox_service
 
 logger = logging.getLogger(__name__)
 
@@ -242,7 +249,9 @@ def list_class_students(
                     node_key=node.node_key,
                     display_label=f"P{int(node.sort_order) + 1}",
                     name=node.name,
-                    status=info.get("status") or machine.status,
+                    # 叢集清單沒給這台的電源狀態時就留 None（前端顯示 unknown），
+                    # 不能退回建機紀錄的狀態，那不是現在的電源狀態
+                    status=info.get("status"),
                     vm_type=node.resource_type.lower(),
                 )
             )
@@ -348,19 +357,78 @@ def _event(event_type: str, session: ClassroomSession) -> dict[str, Any]:
     }
 
 
+def _check_watch_and_release(
+    session: Session, user: User, class_id: uuid.UUID, vmid: int
+) -> None:
+    """觀看權限檢查（須在 worker thread 執行），結束時釋放讀取交易。
+
+    檢查完就讓出連線：後面等 PVE 連線與 RFB 握手的期間不能抱著交易。
+    """
+    try:
+        require_can_watch_class(session, user, class_id, vmid)
+    finally:
+        end_read_transaction(session)
+
+
+def _check_broadcast_and_release(
+    session: Session, user: User, class_id: uuid.UUID, vmid: int
+) -> None:
+    """直播權限檢查（須在 worker thread 執行），結束時釋放讀取交易。"""
+    try:
+        require_can_broadcast_class(session, user, class_id, vmid)
+    finally:
+        end_read_transaction(session)
+
+
+def _lookup_class_name(session: Session, class_id: uuid.UUID) -> str | None:
+    """查別班的名稱（須在 worker thread 執行），結束時釋放讀取交易。"""
+    try:
+        teaching_class = session.get(TeachingClass, class_id)
+        return teaching_class.name if teaching_class is not None else None
+    finally:
+        end_read_transaction(session)
+
+
+def _check_operator_and_lookup_owner(
+    session: Session,
+    user: User,
+    live: ClassroomSession,
+    *,
+    detail: str,
+    require_monitor: bool = False,
+) -> uuid.UUID | None:
+    """操作者資格檢查與學生帳號查詢（須在 worker thread 執行），結束時釋放讀取交易。
+
+    擁有者 id 在交易結束前先取成區域變數，後續的推播 await 不再碰 session。
+    """
+    try:
+        _require_session_operator(
+            session, user, live, detail=detail, require_monitor=require_monitor
+        )
+        resource = session.get(Resource, live.vmid)
+        return resource.user_id if resource is not None else None
+    finally:
+        end_read_transaction(session)
+
+
 async def start_class_watch(
     session: Session, user: User, vmid: int, class_id: uuid.UUID
 ) -> ClassroomSession:
-    require_can_watch_class(session, user, class_id, vmid)
+    await run_db_in_threadpool(
+        _check_watch_and_release, session, user, class_id, vmid
+    )
     existing = vnc_session_manager.get_session_for_vmid(vmid)
     if (
         existing is not None
         and existing.mode is SessionMode.monitor
         and existing.class_id == class_id
         and (existing.started_by == user.id or is_admin(user))
+        and existing.subscriber_count == 0
     ):
-        # 重新整理或離開頁面後再點同一位學生：沿用還沒收掉的觀看 session，
-        # 不要回 409 讓老師卡在一個看不到、也停不掉的 session 上
+        # 重新整理或離開頁面後再點同一位學生：沿用還沒收掉、也沒人掛著的
+        # 觀看 session，不要回 409 讓老師卡在一個看不到、也停不掉的 session 上。
+        # 還有人在看時不沿用：後來的人關視窗會把正在觀看的人一併踢掉，
+        # 改讓 start_session 回 409，兩人各自重開即可
         return existing
     return await vnc_session_manager.start_session(
         vmid=vmid,
@@ -373,7 +441,30 @@ async def start_class_watch(
 async def start_class_broadcast(
     session: Session, user: User, vmid: int, class_id: uuid.UUID
 ) -> ClassroomSession:
-    require_can_broadcast_class(session, user, class_id, vmid)
+    await run_db_in_threadpool(
+        _check_broadcast_and_release, session, user, class_id, vmid
+    )
+    # 這台機器若正被別的班級直播或監看，manager 只會回一個不說是哪一班的
+    # 409，老師在新班級既看不到、也停不掉。先查出那個班級的名稱說清楚；
+    # 已經是自己班的既有 session 交給 manager 照常回衝突。
+    existing = vnc_session_manager.get_session_for_vmid(vmid)
+    if existing is not None and existing.class_id != class_id:
+        other_name = await run_db_in_threadpool(
+            _lookup_class_name, session, existing.class_id
+        )
+        if other_name is not None:
+            raise ConflictError(
+                t(
+                    "classroom.broadcast_session_in_other_class",
+                    vmid=vmid,
+                    class_name=other_name,
+                )
+            )
+    # 直播上游一律用 qemu 路徑取 VNC ticket，LXC 只能在這裡擋下；
+    # 放過去會在 PVE 才以誤導的 502 失敗
+    info = await asyncio.to_thread(proxmox_service.find_resource, vmid)
+    if str(info.get("type") or "").lower() == "lxc":
+        raise BadRequestError(t("classroom.broadcast_vm_only"))
     live = await vnc_session_manager.start_session(
         vmid=vmid,
         mode=SessionMode.broadcast,
@@ -413,13 +504,30 @@ def _require_session_operator(
 
 
 async def stop_session(session: Session, user: User, session_id: str) -> None:
-    """發起者或 admin 可停止；live_stopped 由 on_session_end 統一推播。"""
+    """發起者或 admin 可停止；live_stopped 由 on_session_end 統一推播。
+
+    還有其他訂閱者掛著的 monitor session 只是「離開」：只釋放呼叫者自己的
+    控制權，不收掉整個 session，否則後加入的人關視窗會把正在觀看的人
+    一併踢掉；閒置檢查會在最後一位訂閱者離開後收掉。
+    """
     live = vnc_session_manager.get_session(session_id)
     if live is None:
         raise NotFoundError(t("classroom.session_not_found"))
-    _require_session_operator(
-        session, user, live, detail=t("classroom.stop_forbidden")
+    owner_id = await run_db_in_threadpool(
+        _check_operator_and_lookup_owner,
+        session,
+        user,
+        live,
+        detail=t("classroom.stop_forbidden"),
     )
+    if live.mode is SessionMode.monitor and live.subscriber_count > 1:
+        if live.controller_user_id == user.id:
+            await vnc_session_manager.set_controller(session_id, None)
+            if owner_id is not None:
+                await classroom_presence_hub.send_to_user(
+                    owner_id, _event("takeover_stopped", live)
+                )
+        return
     await vnc_session_manager.stop_session(session_id)
 
 
@@ -432,7 +540,8 @@ async def set_control(
         raise NotFoundError(t("classroom.session_not_found"))
     if live.mode is not SessionMode.monitor:
         raise BadRequestError(t("classroom.control_monitor_only"))
-    _require_session_operator(
+    owner_id = await run_db_in_threadpool(
+        _check_operator_and_lookup_owner,
         session,
         user,
         live,
@@ -447,10 +556,9 @@ async def set_control(
         await vnc_session_manager.set_controller(session_id, None)
         event_type = "takeover_stopped"
 
-    resource = session.get(Resource, live.vmid)
-    if resource is not None:
+    if owner_id is not None:
         await classroom_presence_hub.send_to_user(
-            resource.user_id, _event(event_type, live)
+            owner_id, _event(event_type, live)
         )
     updated = vnc_session_manager.get_session(session_id)
     return updated if updated is not None else live

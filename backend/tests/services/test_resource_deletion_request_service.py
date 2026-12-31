@@ -16,18 +16,7 @@ import pytest
 from app.exceptions import ConflictError, NotFoundError, ProxmoxError
 from app.models import DeletionRequestStatus
 from app.services.resource import credentials_service, deletion_service
-
-
-class _FakePve:
-    def __init__(self, vms: list[dict[str, Any]] | Exception) -> None:
-        self._vms = vms
-        self.cluster = SimpleNamespace(resources=SimpleNamespace(get=self._get))
-
-    def _get(self, **_kwargs: Any) -> list[dict[str, Any]]:
-        if isinstance(self._vms, Exception):
-            raise self._vms
-        return self._vms
-
+from tests.utils.pve_cluster import FakeClusterApi
 
 _USER = SimpleNamespace(id=uuid.uuid4(), email="student@example.com")
 
@@ -72,7 +61,7 @@ def orphan_state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(
         deletion_service.proxmox_service,
         "get_proxmox_api",
-        lambda cid: _FakePve(state["clients"][cid]),
+        lambda cid: FakeClusterApi(state["clients"][cid]),
     )
     monkeypatch.setattr(
         deletion_service.resource_service,

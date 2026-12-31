@@ -105,7 +105,7 @@ def build_node_capacities(
             0,
         )
         raw_available_disk = max(effective_total_disk - node.disk_bytes, 0)
-        allocatable_cpu = _safe_available_float(raw_available_cpu, int(effective_total_cpu))
+        allocatable_cpu = _safe_available_float(raw_available_cpu, effective_total_cpu)
         allocatable_memory = _safe_available_int(raw_available_memory, node.maxmem_bytes)
         allocatable_disk = _safe_available_int(raw_available_disk, effective_total_disk)
         guest_overloaded = pressure_ratio >= settings.guest_pressure_threshold
@@ -277,7 +277,7 @@ def _raw_available_bytes(used: int, total: int) -> int:
     return max(total - used, 0)
 
 
-def _safe_available_float(raw_available: float, total: int) -> float:
+def _safe_available_float(raw_available: float, total: float) -> float:
     reserve = float(total) * settings.placement_headroom_ratio
     return max(raw_available - reserve, 0.0)
 

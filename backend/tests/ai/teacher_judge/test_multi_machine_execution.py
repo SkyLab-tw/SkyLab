@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import runpy
+import shutil
+import subprocess
 import uuid
+from pathlib import Path
 
 import pytest
 from sqlmodel import select
 
 from app.ai.teacher_judge import script_artifact_service
+from app.ai.teacher_judge.deterministic_compiler import compile_check_plan
 from app.ai.teacher_judge.schemas import (
     TeacherJudgeRubricAnalysis,
     TeacherJudgeRubricCheckStep,
@@ -104,6 +109,8 @@ def test_partition_keeps_peer_item_with_executor_and_respects_node_order() -> No
 
 def test_create_artifact_set_writes_one_child_per_executor_node(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     session = make_session()
     class_id = uuid.uuid4()
@@ -193,6 +200,45 @@ def test_create_artifact_set_writes_one_child_per_executor_node(
     assert "assertion" not in teacher_step
     rows = list(session.exec(select(TeacherJudgeScriptArtifact)).all())
     assert len(rows) == 2
+
+    # The db child really compiles a peer_ping collector. Run the generated
+    # script with a ready peer and a fake ping: an approved status alone
+    # cannot hide a script that raises on every execution.
+    (tmp_path / "script.py").write_text(
+        result.children[1].script_content, encoding="utf-8"
+    )
+    (tmp_path / "runtime_context.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "teacher_judge_runtime_context.v1",
+                "executor": {"node_key": "db"},
+                "peers": {
+                    "web": {
+                        "ip_address": "192.0.2.10",
+                        "resolution_status": "ready",
+                        "reason_code": None,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[list[str]] = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(subprocess, "run", _fake_ping_run(calls))
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    capsys.readouterr()
+    runpy.run_path(str(tmp_path / "script.py"), run_name="__main__")
+    payload = json.loads(capsys.readouterr().out)
+    assert len(calls) == 1
+    assert calls[0][0] == "ping"
+    assert calls[0][-1] == "192.0.2.10"
+    assert len(payload["checks"]) == 1
+    check = payload["checks"][0]
+    assert check["id"] == "db-to-web.check"
+    assert check["status"] == "pass", check["evidence"]
+    assert json.loads(check["raw"]).get("error_code") is None
+    assert "runtime_exception" not in json.dumps(payload)
 
 
 def test_create_artifact_set_child_name_falls_back_and_truncates(
@@ -340,6 +386,18 @@ else:
 '''.strip()
 
 
+def _fake_ping_run(calls: list[list[str]]):
+    """Fake ``subprocess.run`` for a compiled peer_ping script: reachable."""
+
+    def run(argv, **kwargs):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(
+            argv, 0, "1 packets transmitted, 1 received\n", ""
+        )
+
+    return run
+
+
 def _peer_snapshot() -> dict[str, object]:
     return {
         "items": [
@@ -349,8 +407,17 @@ def _peer_snapshot() -> dict[str, object]:
 
 
 def test_peer_policy_requires_declared_peer_context_to_reach_ping_only() -> None:
-    approved = check_peer_runtime_policy(_peer_script(), _peer_snapshot())
-    assert approved["approved"] is True
+    # The approved case uses the compiler's own peer_ping output, not a
+    # handwritten stand-in; the handwritten scripts below only cover
+    # counterexamples the compiler never produces.
+    script, _, _, plan = compile_check_plan(
+        TeacherJudgeRubricAnalysis(
+            items=[_item("db-to-web", "db", peer_node_key="web")]
+        ),
+        target_node_key="db",
+    )
+    approved = check_peer_runtime_policy(script, plan)
+    assert approved["approved"] is True, approved["issues"]
 
     rejected = check_peer_runtime_policy(_peer_script("curl"), _peer_snapshot())
     assert rejected["approved"] is False
@@ -505,7 +572,9 @@ def test_item_projection_keeps_vmid_and_teacher_review() -> None:
     review = projected["teacher_review"]
     assert isinstance(review, dict)
     assert review["decisions"] == {"db-to-web": "pass"}
-    assert "192.0.2.10" not in json.dumps(projected, ensure_ascii=False)
+    # Teacher-authored feedback is kept verbatim; only check evidence is redacted.
+    assert review["feedback"] == "請確認 192.0.2.10 連通後重跑"
+    assert projected["items"][0]["checks"][0]["evidence"] == "<peer-ip> latency high"
 
     absent = project_run_items(
         artifact=artifact,

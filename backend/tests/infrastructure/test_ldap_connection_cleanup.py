@@ -46,6 +46,7 @@ class _FakeConnection:
     def __init__(self, _server: Any, *, user: str, **_kwargs: Any) -> None:
         self.user = user
         self.unbind_calls = 0
+        self.result: dict[str, Any] | None = None
         self.strategy = _Strategy()
         self.entries = [_Entry()]
         _FakeConnection.instances.append(self)
@@ -65,6 +66,7 @@ class _FakeConnection:
         error = self._plan.get("bind_error")
         if error is not None:
             raise error
+        self.result = self._plan.get("bind_result")
         return self._plan.get("bind", True)
 
     def search(self, **_kwargs: Any) -> bool:
@@ -176,3 +178,78 @@ def test_successful_login_unbinds_once(connections) -> None:
 
     assert info.email == "alice@example.org"
     assert [c.unbind_calls for c in connections.instances] == [1, 1]
+
+
+def test_test_bind_unbind_failure_is_swallowed_and_socket_closed(
+    connections,
+) -> None:
+    connections.behaviour = {
+        "service": {"unbind_error": LDAPSocketSendError("socket sending error")}
+    }
+
+    # unbind 送不出去時不該變成例外，socket 要關掉
+    ldap_client.test_bind(_config())
+
+    conn = connections.instances[0]
+    assert conn.unbind_calls == 1
+    assert conn.strategy.closed is True
+
+
+def test_service_unbind_failure_does_not_block_user_bind(connections) -> None:
+    connections.behaviour = {
+        "service": {"unbind_error": LDAPSocketSendError("socket sending error")}
+    }
+
+    # finally 的 unbind 失敗不能蓋掉搜尋結果、也不能擋住使用者 rebind
+    info = ldap_client.authenticate_user(_config(), "alice", "secret")
+
+    assert info.email == "alice@example.org"
+    service_conn, user_conn = connections.instances
+    assert service_conn.unbind_calls == 1
+    assert service_conn.strategy.closed is True
+    assert user_conn.unbind_calls == 1
+
+
+def test_user_bind_success_unbind_failure_still_returns_user_info(
+    connections,
+) -> None:
+    connections.behaviour = {
+        "user": {"unbind_error": LDAPSocketSendError("socket sending error")}
+    }
+
+    # 已驗證成功的登入，收尾 unbind 失敗不該改判成伺服器無法使用
+    info = ldap_client.authenticate_user(_config(), "alice", "secret")
+
+    assert info.email == "alice@example.org"
+    service_conn, user_conn = connections.instances
+    assert service_conn.unbind_calls == 1
+    assert user_conn.unbind_calls == 1
+    assert user_conn.strategy.closed is True
+
+
+@pytest.mark.parametrize(
+    ("bind_result", "expected"),
+    [
+        ({"result": 49, "description": "invalidCredentials"}, AuthenticationError),
+        ({"result": 51, "description": "busy"}, UpstreamServiceError),
+        ({"result": 52, "description": "unavailable"}, UpstreamServiceError),
+        ({"result": 13, "description": "confidentialityRequired"}, UpstreamServiceError),
+    ],
+)
+def test_user_bind_result_code_decides_error_type(
+    connections, bind_result: dict[str, Any], expected: type[Exception]
+) -> None:
+    connections.behaviour = {"user": {"bind": False, "bind_result": bind_result}}
+
+    with pytest.raises(expected) as exc_info:
+        ldap_client.authenticate_user(_config(starttls=True), "alice", "wrong")
+
+    message = (
+        t("ldap.invalidCredentials")
+        if expected is AuthenticationError
+        else t("ldap.serverUnavailable")
+    )
+    assert exc_info.value.message == message
+    service_conn, user_conn = connections.instances
+    assert service_conn.unbind_calls == 1
+    assert user_conn.unbind_calls == 1

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException, UploadFile
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 
@@ -110,3 +113,173 @@ def test_unknown_user_avatar_is_404(
     orphan_id = uuid.uuid4()
     (avatar_dir / f"{orphan_id}.png").write_bytes(_PNG)
     assert client.get(f"{API}/users/{orphan_id}/avatar").status_code == 404
+
+
+# --- 檔頭驗證與移除後舊檔處理（直接呼叫路由，不需資料庫） --------------------
+
+
+def _upload_file(data: bytes, content_type: str) -> UploadFile:
+    from starlette.datastructures import Headers
+
+    return UploadFile(
+        file=io.BytesIO(data),
+        filename="upload.bin",
+        headers=Headers({"content-type": content_type}),
+    )
+
+
+async def test_upload_rejects_non_image_claiming_to_be_png(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.routes import users as users_route
+    from app.services.user import user_service
+
+    stored: list[tuple[uuid.UUID, str, bytes]] = []
+
+    def fake_store(user_id: uuid.UUID, ext: str, data: bytes) -> None:
+        stored.append((user_id, ext, data))
+
+    monkeypatch.setattr(avatar_service, "store_avatar", fake_store)
+
+    def _fail_update_me(**_kw):
+        raise AssertionError("update_me should not be called")
+
+    monkeypatch.setattr(user_service, "update_me", _fail_update_me)
+    user_id = uuid.uuid4()
+
+    with pytest.raises(HTTPException) as caught:
+        await users_route.upload_avatar_me(
+            session=object(),
+            current_user=SimpleNamespace(id=user_id),
+            file=_upload_file(b"PK\x03\x04" + b"\x00" * 32, "image/png"),
+        )
+
+    assert caught.value.status_code == 400
+    assert caught.value.detail != "users.avatarUnsupportedFormat"
+    assert stored == []
+
+
+async def test_upload_extension_comes_from_content_not_claimed_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.routes import users as users_route
+    from app.services.user import user_service
+
+    stored: list[tuple[uuid.UUID, str, bytes]] = []
+    monkeypatch.setattr(
+        avatar_service,
+        "store_avatar",
+        lambda user_id, ext, data: stored.append((user_id, ext, data)),
+    )
+    monkeypatch.setattr(
+        user_service,
+        "update_me",
+        lambda **kw: SimpleNamespace(
+            id=kw["current_user"].id,
+            avatar_url=f"{API}/users/{kw['current_user'].id}/avatar?v=1",
+        ),
+    )
+    user_id = uuid.uuid4()
+
+    # 自稱 GIF，檔頭卻是 PNG：存檔副檔名要跟內容走
+    await users_route.upload_avatar_me(
+        session=object(),
+        current_user=SimpleNamespace(id=user_id),
+        file=_upload_file(_PNG, "image/gif"),
+    )
+
+    assert stored == [(user_id, ".png", _PNG)]
+
+
+def _avatar_session(user) -> SimpleNamespace:
+    return SimpleNamespace(get=lambda _model, _uid: user)
+
+
+def test_get_avatar_hides_file_when_avatar_url_detached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.routes import users as users_route
+
+    monkeypatch.setattr(
+        avatar_service, "find_avatar", lambda _uid: Path("avatar.png")
+    )
+    user_id = uuid.uuid4()
+    for avatar_url in (None, "https://example.com/avatar.png"):
+        user = SimpleNamespace(deleted_at=None, avatar_url=avatar_url)
+        with pytest.raises(HTTPException) as caught:
+            users_route.get_user_avatar(user_id, _avatar_session(user))
+        assert caught.value.status_code == 404
+
+
+def test_get_avatar_serves_file_when_avatar_url_points_here(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.routes import users as users_route
+
+    monkeypatch.setattr(
+        avatar_service, "find_avatar", lambda _uid: Path("avatar.png")
+    )
+    user_id = uuid.uuid4()
+    user = SimpleNamespace(
+        deleted_at=None, avatar_url=f"{API}/users/{user_id}/avatar?v=42"
+    )
+
+    response = users_route.get_user_avatar(user_id, _avatar_session(user))
+
+    assert response.path == Path("avatar.png")
+
+
+def test_update_me_deletes_local_avatar_when_url_detached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.routes import users as users_route
+    from app.schemas import UserUpdateMe
+    from app.services.user import user_service
+
+    deleted: list[uuid.UUID] = []
+    monkeypatch.setattr(
+        avatar_service, "delete_avatar_files", lambda uid: deleted.append(uid)
+    )
+    user_id = uuid.uuid4()
+    monkeypatch.setattr(
+        user_service,
+        "update_me",
+        lambda **kw: SimpleNamespace(id=user_id, avatar_url=None),
+    )
+
+    users_route.update_user_me(
+        session=object(),
+        user_in=UserUpdateMe(avatar_url=None),
+        current_user=SimpleNamespace(id=user_id),
+    )
+
+    assert deleted == [user_id]
+
+
+def test_update_me_keeps_local_avatar_when_url_still_points_here(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.routes import users as users_route
+    from app.schemas import UserUpdateMe
+    from app.services.user import user_service
+
+    deleted: list[uuid.UUID] = []
+    monkeypatch.setattr(
+        avatar_service, "delete_avatar_files", lambda uid: deleted.append(uid)
+    )
+    user_id = uuid.uuid4()
+    monkeypatch.setattr(
+        user_service,
+        "update_me",
+        lambda **kw: SimpleNamespace(
+            id=user_id, avatar_url=f"{API}/users/{user_id}/avatar?v=1"
+        ),
+    )
+
+    users_route.update_user_me(
+        session=object(),
+        user_in=UserUpdateMe(full_name="Name"),
+        current_user=SimpleNamespace(id=user_id),
+    )
+
+    assert deleted == []

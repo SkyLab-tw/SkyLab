@@ -1,11 +1,32 @@
 """Proxmox 設定相關 schemas"""
 
+import ipaddress
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from app.core.i18n import t
 from app.infrastructure.proxmox import DEFAULT_PROXMOX_POOL_NAME
 from app.models.proxmox_config import DEFAULT_CPU_OVERCOMMIT_RATIO
+
+
+def _normalize_gateway_ip(value: object) -> object:
+    """gateway_ip 只能是 IPv4 位址；去空白後為空視為清空（存成 None）。
+
+    這個欄位用在發布目標的黑名單：寫進去的 CIDR 或主機名稱解析不了會被
+    靜默略過，保護看起來有、實際上沒作用，所以要在存檔前擋下。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return value
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    try:
+        return str(ipaddress.IPv4Address(cleaned))
+    except (ipaddress.AddressValueError, ValueError) as e:
+        raise ValueError(t("ip.invalid_ip", error=str(e))) from e
 
 
 class ProxmoxConfigPublic(BaseModel):
@@ -118,10 +139,15 @@ class ProxmoxConnectionCreate(BaseModel):
     iso_storage: str = Field(default="local", max_length=255)
     backup_storage: str | None = Field(default=None, max_length=255)
     task_check_interval: int = Field(default=2, ge=1, le=60)
-    gateway_ip: str | None = None
-    default_node: str | None = None
+    gateway_ip: str | None = Field(default=None)
+    default_node: str | None = Field(default=None, max_length=255)
     enabled: bool = True
     is_default: bool = False
+
+    @field_validator("gateway_ip", mode="before")
+    @classmethod
+    def _validate_gateway_ip(cls, value: object) -> object:
+        return _normalize_gateway_ip(value)
 
 
 class ProxmoxConnectionUpdateIn(BaseModel):
@@ -141,7 +167,8 @@ class ProxmoxConnectionUpdateIn(BaseModel):
     host: str | None = Field(default=None, min_length=1, max_length=255)
     port: int | None = Field(default=None, ge=1, le=65535)
     user: str | None = Field(default=None, min_length=1, max_length=255)
-    password: str | None = None  # None 表示不更新密碼
+    # None 表示不更新密碼；空字串不是合法密碼，拒絕而不是存成空值
+    password: str | None = Field(default=None, min_length=1)
     verify_ssl: bool | None = None
     ca_cert: str | None = None  # None 表示不更新；空字串表示清除
     api_timeout: int | None = Field(default=None, ge=1, le=300)
@@ -149,22 +176,15 @@ class ProxmoxConnectionUpdateIn(BaseModel):
     iso_storage: str | None = Field(default=None, max_length=255)
     backup_storage: str | None = Field(default=None, max_length=255)
     task_check_interval: int | None = Field(default=None, ge=1, le=60)
-    gateway_ip: str | None = None
-    default_node: str | None = None
+    gateway_ip: str | None = Field(default=None)
+    default_node: str | None = Field(default=None, max_length=255)
     enabled: bool | None = None
     is_default: bool | None = None
 
-
-class CertParseResult(BaseModel):
-    """解析憑證 PEM 的結果"""
-
-    valid: bool
-    fingerprint: str | None = None  # SHA-256 指紋（冒號分隔大寫十六進位）
-    subject: str | None = None
-    issuer: str | None = None
-    not_before: str | None = None
-    not_after: str | None = None
-    error: str | None = None
+    @field_validator("gateway_ip", mode="before")
+    @classmethod
+    def _validate_gateway_ip(cls, value: object) -> object:
+        return _normalize_gateway_ip(value)
 
 
 class ProxmoxConnectionTestResult(BaseModel):
@@ -189,12 +209,18 @@ class ProxmoxNodePublic(BaseModel):
 
 
 class ProxmoxNodeUpdate(BaseModel):
-    """更新單一節點設定的請求 schema"""
+    """更新單一節點設定的請求 schema。
 
-    host: str
-    port: int = Field(default=8006, ge=1, le=65535)
-    priority: int = Field(default=5, ge=1, le=10)
-    enabled: bool = True
+    **部分更新**：route 以 ``model_dump(exclude_unset=True)`` 判斷 payload 實際
+    帶了哪些欄位，沒出現的欄位維持 DB 現值。只想改優先度或啟用狀態時不必
+    回送整份節點資料，也不會把沒帶到的欄位重設成預設值（例如 enabled）。
+    位址（host／port）仍只能由同步寫入，送出與現值不同的位址會被 route 擋下。
+    """
+
+    host: str | None = None
+    port: int | None = Field(default=None, ge=1, le=65535)
+    priority: int | None = Field(default=None, ge=1, le=10)
+    enabled: bool | None = None
 
 
 class ConnectionSyncResult(BaseModel):
@@ -205,6 +231,9 @@ class ConnectionSyncResult(BaseModel):
     nodes: list[ProxmoxNodePublic]
     storage_count: int
     error: str | None = None
+    # 部分失敗的節點（讀不到 Storage）：主同步成功時也帶回，讓管理員知道
+    # 哪些節點還沒有 Storage 紀錄，而不是只看到「同步完成」
+    warnings: list[str] = []
 
 
 class ProxmoxStoragePublic(BaseModel):
@@ -236,11 +265,18 @@ class ProxmoxStoragePublic(BaseModel):
 
 
 class ProxmoxStorageUpdate(BaseModel):
-    """更新 Storage 使用者設定的請求 schema"""
+    """更新 Storage 使用者設定的請求 schema。
 
-    enabled: bool
-    speed_tier: str = Field(pattern=r"^(nvme|ssd|hdd|unknown)$")
-    user_priority: int = Field(ge=1, le=10)
+    **部分更新**：route 以 ``model_dump(exclude_unset=True)`` 判斷 payload 實際
+    帶了哪些欄位，沒出現的欄位維持現值。只想改其中一欄時不必回送整份三欄，
+    避免用畫面上舊的值把其他管理員剛改好的設定蓋回去。
+    """
+
+    enabled: bool | None = None
+    speed_tier: str | None = Field(
+        default=None, pattern=r"^(nvme|ssd|hdd|unknown)$"
+    )
+    user_priority: int | None = Field(default=None, ge=1, le=10)
 
 
 class SyncNowResult(BaseModel):
@@ -250,6 +286,9 @@ class SyncNowResult(BaseModel):
     nodes: list[ProxmoxNodePublic]
     storage_count: int
     error: str | None = None
+    # 部分失敗的節點（讀不到 Storage）：主同步成功時也帶回，語意同
+    # ConnectionSyncResult.warnings
+    warnings: list[str] = []
 
 
 __all__ = [
@@ -260,7 +299,6 @@ __all__ = [
     "ProxmoxConnectionPublic",
     "ProxmoxConnectionTestResult",
     "ProxmoxConnectionUpdateIn",
-    "CertParseResult",
     "ProxmoxNodePublic",
     "ProxmoxNodeUpdate",
     "ProxmoxStoragePublic",

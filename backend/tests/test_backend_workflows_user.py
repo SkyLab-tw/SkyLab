@@ -76,4 +76,12 @@ def test_delete_user_rejects_owned_resources(db: Session) -> None:
     with pytest.raises(BadRequestError):
         user_service.delete_user(session=db, user_id=owner.id, current_user=admin)
 
-    assert db.get(User, owner.id) is not None
+    # 軟刪除後資料列永遠留著，單看「讀得到」恆真；要從資料庫重新讀，
+    # 確認被擋下時帳號沒被停用、也沒被標記刪除（資源檢查若移到寫入之後
+    # 才拋錯，這裡會抓到）
+    db.expire_all()
+    refreshed = db.get(User, owner.id)
+    assert refreshed is not None
+    assert refreshed.deleted_at is None
+    assert refreshed.trashed_at is None
+    assert refreshed.is_active is True

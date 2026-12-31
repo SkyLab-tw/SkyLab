@@ -44,7 +44,7 @@ ENV PATH="/app/.venv/bin:$PATH"
 RUN --mount=type=cache,target=/cache/uv,uid=1000,gid=1000 \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --frozen --no-install-workspace --package app
+    uv sync --frozen --no-dev --no-install-workspace --package app
 
 COPY --chown=app:app ./backend/scripts /app/backend/scripts
 
@@ -61,12 +61,15 @@ COPY --chown=app:app ./gateway /app/gateway
 RUN --mount=type=cache,target=/cache/uv,uid=1000,gid=1000 \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --frozen --package app
+    uv sync --frozen --no-dev --package app
 
 # prestart.sh 由 compose 以 `bash scripts/prestart.sh` 啟動，但保留執行位以免
 # 直接執行時失敗；logs/ 是 LOG_DIR 的預設相對路徑，要先建好給 app 寫。
+# 兩個 data/ 是 compose 掛上傳檔 volume 的位置：新的具名 volume 會沿用映像裡
+# 掛載點的擁有者，所以一定要在這裡以 app 身分建好；沒有的話掛載點是 root 的，
+# 上傳全部寫不進去。目錄要留空，程式會自己建子目錄。
 RUN chmod +x /app/backend/scripts/*.sh \
-    && mkdir -p /app/backend/logs
+    && mkdir -p /app/backend/logs /app/data /app/backend/data
 
 WORKDIR /app/backend/
 

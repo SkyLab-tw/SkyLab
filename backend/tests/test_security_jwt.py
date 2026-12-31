@@ -46,3 +46,26 @@ def test_access_and_refresh_token_have_different_types() -> None:
 
     assert _decode(access)["type"] == "access"
     assert _decode(refresh)["type"] == "refresh"
+
+
+def test_refresh_token_carries_family_claims_when_given() -> None:
+    token = security.create_refresh_token(
+        "u",
+        expires_delta=timedelta(days=1),
+        family_id="fam-1",
+        family_exp=1_900_000_000,
+    )
+
+    payload = _decode(token)
+    assert payload["fam"] == "fam-1"
+    assert payload["fam_exp"] == 1_900_000_000
+
+
+def test_refresh_token_without_family_has_no_family_claims() -> None:
+    # 舊呼叫端不帶 family 時不應出現這兩個 claim（向後相容）。
+    payload = _decode(
+        security.create_refresh_token("u", expires_delta=timedelta(days=1))
+    )
+
+    assert "fam" not in payload
+    assert "fam_exp" not in payload

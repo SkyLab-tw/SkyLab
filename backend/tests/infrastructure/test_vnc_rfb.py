@@ -6,6 +6,7 @@ DES 已知向量由獨立的純 Python DES 參考實作產生（非 cryptography
 """
 
 import struct
+import time
 
 import pytest
 
@@ -82,6 +83,31 @@ def _hextile_20x20_payload() -> bytes:
     return b"".join(parts)
 
 
+def _hextile_48x32_payload() -> bytes:
+    """48x32 rect -> 3x2 個 16x16 圖塊，涵蓋 raw／背景／前景／subrects／無旗標。"""
+    return b"".join(
+        [
+            b"\x01" + b"\xaa" * (16 * 16 * PIXEL_BYTES),  # raw
+            b"\x06" + b"\xbb" * 4 + b"\xcc" * 4,  # Background + Foreground
+            b"\x08" + bytes([1]) + b"\x12\x34",  # AnySubrects，未上色
+            b"\x18" + bytes([1]) + b"\xde\xad\xbe\xef" + b"\x11\x22",  # 上色 subrect
+            b"\x00",  # 無旗標
+            b"\x01" + b"\xdd" * (16 * 16 * PIXEL_BYTES),  # raw
+        ]
+    )
+
+
+def _hextile_raw_payload(width: int, height: int) -> bytes:
+    """所有圖塊都是 raw 的 Hextile payload（最耗解析的情形）。"""
+    parts = []
+    for tile_y in range(0, height, 16):
+        tile_h = min(16, height - tile_y)
+        for tile_x in range(0, width, 16):
+            tile_w = min(16, width - tile_x)
+            parts.append(b"\x01" + bytes(tile_w * tile_h * PIXEL_BYTES))
+    return b"".join(parts)
+
+
 class TestServerMessageSplitter:
     def test_raw_rect(self) -> None:
         s = ServerMessageSplitter(800, 600)
@@ -144,6 +170,45 @@ class TestServerMessageSplitter:
         for i in range(len(stream)):
             out.extend(s.feed(stream[i : i + 1]))
         assert out == [m1, m2, m3]
+
+    @pytest.mark.parametrize("chunk_size", [1, 2, 3, 5, 13, 64, 1023, 1024, 1025])
+    def test_hextile_resumes_across_chunks(self, chunk_size: int) -> None:
+        # 分片可能切在 raw 像素、背景／前景、subrect 計數或資料中間，
+        # 解析必須從中斷處續傳，結果和一次餵完相同。
+        s = ServerMessageSplitter(800, 600)
+        msg = _fb_update(_rect(0, 0, 48, 32, 5, _hextile_48x32_payload()))
+        out: list[bytes] = []
+        for start in range(0, len(msg), chunk_size):
+            out.extend(s.feed(msg[start : start + chunk_size]))
+        assert out == [msg]
+
+    def test_desktop_size_applies_only_when_update_completes(self) -> None:
+        # DesktopSize rect 已經看完但後面還有 rect 時，尺寸不能提前改變；
+        # 只有整則 FramebufferUpdate 完整才更新。
+        s = ServerMessageSplitter(800, 600)
+        first = _rect(0, 0, 1024, 768, -223)
+        second = _rect(0, 0, 1, 1, 0, b"\x00" * PIXEL_BYTES)
+        msg = _fb_update(first, second)
+        assert s.feed(msg[: 4 + len(first)]) == []
+        assert s.size == FramebufferSize(800, 600)
+        assert s.feed(msg[4 + len(first) :]) == [msg]
+        assert s.size == FramebufferSize(1024, 768)
+
+    def test_large_hextile_raw_update_in_small_chunks_stays_linear(self) -> None:
+        # 1920x1080 全 raw 圖塊（約 8.3 MB）切成 8 KiB 訊框餵入。
+        # 舊實作每個分片都從頭重走並複製像素，約需 2.7 秒；續傳解析
+        # 應在 1 秒內完成（留十倍以上的餘裕，避免機器慢就誤判）。
+        s = ServerMessageSplitter(1920, 1080)
+        msg = _fb_update(
+            _rect(0, 0, 1920, 1080, 5, _hextile_raw_payload(1920, 1080))
+        )
+        started = time.perf_counter()
+        out: list[bytes] = []
+        for start in range(0, len(msg), 8192):
+            out.extend(s.feed(msg[start : start + 8192]))
+        elapsed = time.perf_counter() - started
+        assert out == [msg]
+        assert elapsed < 1.0
 
     def test_two_messages_in_one_feed(self) -> None:
         s = ServerMessageSplitter(800, 600)

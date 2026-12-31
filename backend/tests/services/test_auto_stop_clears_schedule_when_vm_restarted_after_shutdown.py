@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from app.exceptions import PveTaskFailedError
 from app.services.scheduling import recurrence_scheduler
 
 VMID = 321
@@ -30,6 +31,7 @@ def pve(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "status": "running",
         "booted_at": 10_000.0 - 3600,  # 已開機一小時
         "honour_shutdown": True,
+        "shutdown_error": "failed",  # guest 不理關機時 control(shutdown) 拋的例外種類
         "uptime_lag": 0,  # pvestatd 尚未更新造成的 uptime 落後秒數
         "omit_uptime": False,
         "actions": [],
@@ -55,6 +57,12 @@ def pve(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         env["actions"].append(action)
         if action == "stop" or (action == "shutdown" and env["honour_shutdown"]):
             env["status"] = "stopped"
+        elif action == "shutdown":
+            # 租約內的 control 一定等 PVE 任務結束：guest 不理 ACPI 時任務
+            # 以失敗結束或逾時，兩種情況都代表 shutdown 已送出、還在跑。
+            if env.get("shutdown_error") == "timeout":
+                raise TimeoutError("PVE task did not finish within 10s")
+            raise PveTaskFailedError("guest did not shut down")
 
     def set_auto_stop(**kw: Any) -> None:
         if kw["auto_stop_at"] is None:
@@ -64,6 +72,18 @@ def pve(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(recurrence_scheduler, "_shutdown_requested_at", {})
     monkeypatch.setattr(recurrence_scheduler, "_resource_info", resource_info)
     monkeypatch.setattr(recurrence_scheduler.proxmox_service, "control", control)
+    # 取得租約後重讀現值、清除前再比對現值：固定回傳目前的到期物件，
+    # 未結挖礦事件固定為無。
+    monkeypatch.setattr(
+        recurrence_scheduler.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: env["due"],
+    )
+    monkeypatch.setattr(
+        recurrence_scheduler.mining_repo,
+        "has_open_incident",
+        lambda **kw: False,
+    )
     monkeypatch.setattr(
         recurrence_scheduler, "Session", lambda engine: nullcontext(None)
     )
@@ -119,6 +139,28 @@ def test_guest_ignoring_shutdown_is_hard_stopped_only_once(
     assert pve["cleared"] == [VMID]
     assert pve["status"] == "running"
     assert recurrence_scheduler._shutdown_requested_at == {}
+
+
+@pytest.mark.parametrize("shutdown_error", ["failed", "timeout"])
+def test_guest_ignoring_shutdown_waits_grace_period_before_hard_stop(
+    pve: dict[str, Any], shutdown_error: str
+) -> None:
+    """shutdown 任務失敗或逾時都代表已送出：第一輪不可立刻強制斷電，
+    要等滿寬限期後才升級。"""
+    pve["honour_shutdown"] = False
+    pve["shutdown_error"] = shutdown_error
+
+    recurrence_scheduler._stop_one(resource=pve["due"])
+    assert pve["actions"] == ["shutdown"]
+    assert recurrence_scheduler._shutdown_requested_at != {}
+
+    pve["clock"] += recurrence_scheduler.FORCE_STOP_AFTER_SECONDS - 1
+    recurrence_scheduler._stop_one(resource=pve["due"])
+    assert pve["actions"] == ["shutdown"]
+
+    pve["clock"] += 2
+    recurrence_scheduler._stop_one(resource=pve["due"])
+    assert pve["actions"] == ["shutdown", "stop"]
 
 
 def test_vm_booted_just_before_shutdown_is_not_mistaken_for_restart(

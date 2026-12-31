@@ -51,7 +51,10 @@ from tests.utils.gpu_change_fakes import capacity as _capacity
 
 # 模組載入時拿到的是真的函式（fixture 之後會換成替身）
 _REAL_FREE_SLOTS = gas.free_slots_by_node
+_REAL_FREE_SLOTS_DETAILED = gas.free_slots_by_node_detailed
+_REAL_BATCH = gas.free_slots_for_requested_groups
 _REAL_CREATABLE = gas.creatable_profiles_on
+_REAL_CREATABLE_STATE = gas.creatable_profiles_state
 
 
 @pytest.fixture()
@@ -363,23 +366,39 @@ def test_resolve_reports_backup_storage_reason_when_no_node_keeps_the_name(
     )
 
 
-def test_resolve_shares_blockers_cache_between_calls(world: World, blockers) -> None:
-    world.gpus.free = {"gpu0": {"pve-b": 1}, "gpu1": {"pve-b": 1}}
-    blockers["pve-b"] = ["blocked"]
-    cache: dict[str, list[str]] = {}
-    for spec in (GpuSpec("gpu0"), GpuSpec("gpu1")):
-        result = planner.resolve_node(
-            world.session,
-            vmid=VMID,
-            node=NODE,
-            requested=[spec],
-            blockers_cache=cache,
-        )
-        assert result.reason == t(
-            "gpu_change.move_blocked", node="pve-b", reasons="blocked"
-        )
-    assert blockers.calls == ["pve-b"]
-    assert cache == {"pve-b": ["blocked"]}
+def test_resolve_recomputes_blockers_and_target_storage_each_call(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """每次 ``resolve_node`` 都要重新算搬移檢查與目標儲存，不共用快取。"""
+    calls: list[str] = []
+
+    def move_blockers(
+        session: Session,
+        *,
+        vmid: int,
+        source_node: str,
+        target_node: str,
+        exclude_request_id: uuid.UUID | None = None,
+        storage_sink: dict[str, str | None] | None = None,
+    ) -> list[str]:
+        calls.append(target_node)
+        if storage_sink is not None:
+            storage_sink[target_node] = "local-lvm"
+        return []
+
+    monkeypatch.setattr(gpu_move_check, "move_blockers", move_blockers)
+    world.gpus.free = {"gpu0": {"pve-b": 1}}
+
+    first = planner.resolve_node(
+        world.session, vmid=VMID, node=NODE, requested=[GpuSpec("gpu0")]
+    )
+    second = planner.resolve_node(
+        world.session, vmid=VMID, node=NODE, requested=[GpuSpec("gpu0")]
+    )
+
+    assert first.node == second.node == "pve-b"
+    assert first.target_storage == second.target_storage == "local-lvm"
+    assert calls == ["pve-b", "pve-b"]
 
 
 @pytest.mark.parametrize(
@@ -429,12 +448,12 @@ def test_resolve_uses_profile_aware_remaining_capacity(
         exclude_request_id: uuid.UUID | None = None,
         mdev_profile: str | None = None,
         requested: list[GpuSpec] | None = None,
-    ) -> dict[str, int]:
+    ) -> gas.FreeSlotsResult:
         if requested is not None:
-            return {"pve-a": -1, "pve-b": 0}
-        return {"pve-a": 1, "pve-b": 1}
+            return gas.FreeSlotsResult(values={"pve-a": -1, "pve-b": 0})
+        return gas.FreeSlotsResult(values={"pve-a": 1, "pve-b": 1})
 
-    monkeypatch.setattr(gas, "free_slots_by_node", fake_free_slots)
+    monkeypatch.setattr(gas, "free_slots_by_node_detailed", fake_free_slots)
 
     # pve-a 的 profile-aware剩余量為負；不能因為 generic slot 數還有 1 就留在原節點。
     assert _resolve(world.session, GpuSpec("gpu0", "nvidia-35")) == planner.NodeResolution(
@@ -467,6 +486,113 @@ def test_resolve_does_not_recheck_cards_kept_on_current_node(
     result = _resolve(world.session, GpuSpec("gpu0", "nvidia-8"), GpuSpec("gpu1"))
     assert result == planner.NodeResolution("pve-a", False, None)
     assert ("gpu0", "pve-a") not in world.gpus.profile_calls
+
+
+def test_resolve_kept_card_ignores_failed_capacity_probe_on_current_node(
+    world: World, blockers
+) -> None:
+    # 移除 gpu1、保留 gpu0/nvidia-4：目前節點的空位探測回 -1（mdev 探測失敗）
+    # 也不能讓保留的卡被判成放不下，更不能因此搬到 pve-b。
+    world.gpus.attached = [_gpu(0, "gpu0", "nvidia-4"), _gpu(1, "gpu1")]
+    world.gpus.free = {"gpu0": {"pve-a": 0, "pve-b": 1}}
+    world.gpus.profiles = {
+        ("gpu0", "pve-a"): [],
+        ("gpu0", "pve-b"): ["nvidia-4"],
+    }
+    result = _resolve(world.session, GpuSpec("gpu0", "nvidia-4"))
+    assert result == planner.NodeResolution("pve-a", False, None)
+    # 目前節點完全沒重查：不探測、也不問 requested 空位
+    assert ("gpu0", "pve-a") not in world.gpus.profile_calls
+    assert blockers.calls == []
+
+
+def test_resolve_new_card_probe_unknown_on_current_node_is_unreadable(
+    world: World, blockers
+) -> None:
+    # 新掛的 gpu0/nvidia-4 在目前節點探測失敗（空位回 -1、可建規格回空），
+    # pve-b 明明有空位也不可以搬走；回讀不到而不是已滿。
+    world.gpus.free = {"gpu0": {"pve-a": 1, "pve-b": 1}}
+    world.gpus.profiles = {
+        ("gpu0", "pve-a"): ["nvidia-4"],
+        ("gpu0", "pve-b"): ["nvidia-4"],
+    }
+    world.gpus.probe_unknown = {("gpu0", "pve-a")}
+    result = _resolve(world.session, GpuSpec("gpu0", "nvidia-4"))
+    assert result == planner.NodeResolution(
+        None, False, t("gpu_change.usage_unreadable", node="pve-a")
+    )
+    assert blockers.calls == []
+
+
+def test_resolve_probe_unknown_on_other_node_is_unreadable_not_full(
+    world: World, blockers
+) -> None:
+    # 目前節點真的滿了，唯一有空位的 pve-b 探測失敗：說讀不到，不說已滿。
+    world.gpus.free = {"gpu0": {"pve-a": 0, "pve-b": 1}}
+    world.gpus.profiles = {("gpu0", "pve-b"): ["nvidia-4"]}
+    world.gpus.probe_unknown = {("gpu0", "pve-b")}
+    result = _resolve(world.session, GpuSpec("gpu0", "nvidia-4"))
+    assert result.node is None
+    assert result.reason == t("gpu_change.usage_unreadable", node="pve-b")
+
+
+def test_resolve_profile_change_on_current_node_ignores_live_probe_blocked_by_own_card(
+    world: World, blockers
+) -> None:
+    # 機器掛著 gpu0/nvidia-8，換成 nvidia-4：扣掉自己用量後有空位，但即時探測
+    # 被舊卡佔著的顯存擋住（回空清單），pve-b 雖然建得出來也不該搬過去。
+    world.gpus.attached = [_gpu(0, "gpu0", "nvidia-8")]
+    world.gpus.free = {"gpu0": {"pve-a": 1, "pve-b": 1}}
+    world.gpus.profiles = {
+        ("gpu0", "pve-a"): [],
+        ("gpu0", "pve-b"): ["nvidia-4"],
+    }
+    result = _resolve(world.session, GpuSpec("gpu0", "nvidia-4"))
+    assert result == planner.NodeResolution("pve-a", False, None)
+    assert ("gpu0", "pve-a") not in world.gpus.profile_calls
+
+
+def test_resolve_profile_change_still_rejected_when_capacity_is_truly_full(
+    world: World, blockers
+) -> None:
+    # 扣掉自己用量後還是放不下（requested 剩餘量為負）：換規格仍要擋下。
+    world.gpus.attached = [_gpu(0, "gpu0", "nvidia-8")]
+    world.gpus.free = {"gpu0": {"pve-a": 0, "pve-b": 0}}
+    world.gpus.profiles = {("gpu0", "pve-a"): [], ("gpu0", "pve-b"): []}
+    result = _resolve(world.session, GpuSpec("gpu0", "nvidia-4"))
+    assert result.node is None
+    assert result.reason == t("gpu_change.gpu_full", mapping_id="gpu0")
+
+
+def test_validate_auto_profile_change_uses_catalog_when_own_card_blocks_probe(
+    world: World, blockers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 沒指定規格、換掉自己掛著的 gpu0/nvidia-8：即時探測回空清單時，自動挑
+    # 規格要看目錄挑 VRAM 最小的，而不是說放不下。
+    monkeypatch.setattr(
+        gpu_service,
+        "list_gpu_options",
+        lambda node=None: [
+            GPUSummary(
+                mapping_id="gpu0",
+                has_mdev=True,
+                profiles=[
+                    GPUProfileOption(
+                        mdev_type="nvidia-8", vram_mb=8192, max_instances=2
+                    ),
+                    GPUProfileOption(
+                        mdev_type="nvidia-4", vram_mb=4096, max_instances=4
+                    ),
+                ],
+            )
+        ],
+    )
+    world.gpus.attached = [_gpu(0, "gpu0", "nvidia-8")]
+    world.gpus.free = {"gpu0": {"pve-a": 1}}
+    world.gpus.profiles = {("gpu0", "pve-a"): []}
+    result = _validate(world.session, GpuSpec("gpu0"))
+    assert result.target_node is None
+    assert result.requested == [GpuSpec("gpu0", "nvidia-4")]
 
 
 def test_resolve_rechecks_every_card_when_moving(world: World, blockers) -> None:
@@ -820,13 +946,17 @@ def test_validate_single_gpu_rules(world: World, blockers) -> None:
 def test_validate_fills_smallest_creatable_profile(
     world: World, blockers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gas, "creatable_profiles_on", _REAL_CREATABLE)
+    monkeypatch.setattr(gas, "creatable_profiles_state", _REAL_CREATABLE_STATE)
     monkeypatch.setattr(
         gpu_service,
-        "list_gpu_options",
-        lambda node=None: [GPUSummary(mapping_id="gpu0", has_mdev=True)],
+        "get_gpu_mapping",
+        lambda _mapping_id, node=None: GPUMappingDetail(
+            id="gpu0", has_mdev=True, mdev_status="mdev"
+        ),
     )
-    monkeypatch.setattr(gas, "_device_path_on", lambda node, mapping_id: "0000:01:00.4")
+    monkeypatch.setattr(
+        gas, "_device_paths_on", lambda node, mapping_id: ["0000:01:00.4"]
+    )
     monkeypatch.setattr(
         gpu_service,
         "_get_mdev_types",
@@ -1042,6 +1172,8 @@ def test_options_add_mode_counts_existing_cards(
 ) -> None:
     # 用真的 free_slots_by_node：gpu0 在 pve-a 容量 capacity、已用 1（就是這台自己）
     monkeypatch.setattr(gas, "free_slots_by_node", _REAL_FREE_SLOTS)
+    monkeypatch.setattr(gas, "free_slots_by_node_detailed", _REAL_FREE_SLOTS_DETAILED)
+    monkeypatch.setattr(gas, "free_slots_for_requested_groups", _REAL_BATCH)
     monkeypatch.setattr(gas, "get_connection_id_for_node", lambda node: 1)
     monkeypatch.setattr(gas, "get_nodes_for_connection", lambda cid: {"pve-a", "pve-b"})
     monkeypatch.setattr(
@@ -1140,6 +1272,67 @@ def test_options_look_up_each_mapping_once(
     planner.gpu_options(world.session, vmid=VMID, resource_info=QEMU, mode="add")
     assert Counter(world.gpus.free_calls) == {"gpu0": 1, "gpu1": 1, "gpu2": 1}
     assert max(Counter(world.gpus.profile_calls).values()) == 1
+
+
+def test_options_compute_requested_free_slots_once_per_mapping(
+    world: World, blockers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """每個規格的空位要共用一次批次查詢，不可逐規格重讀用量與預留帳本。"""
+    _offer(
+        monkeypatch,
+        GPUSummary(
+            mapping_id="gpu0",
+            has_mdev=True,
+            profiles=[
+                GPUProfileOption(mdev_type="nvidia-4", vram_mb=4096),
+                GPUProfileOption(mdev_type="nvidia-8", vram_mb=8192),
+                GPUProfileOption(mdev_type="nvidia-35", vram_mb=35840),
+            ],
+        ),
+    )
+    world.gpus.free = {"gpu0": {"pve-a": 2}}
+    world.gpus.profiles = {("gpu0", "pve-a"): ["nvidia-4", "nvidia-8", "nvidia-35"]}
+
+    (option,) = planner.gpu_options(
+        world.session, vmid=VMID, resource_info=QEMU, mode="replace"
+    ).data
+
+    assert option.selectable is True
+    # 空白預設加三個規格共四組，只經一次批次 API；逐組的 detailed 查詢
+    # 只由批次內部呼叫，不另外重查（另一次是 _eligible_nodes 的通用空位）
+    assert world.gpus.batch_calls == ["gpu0"]
+    assert len(world.gpus.requested_calls) == 4
+    assert len(world.gpus.detailed_calls) == 5
+
+
+def test_options_profiles_carry_per_profile_blocked_reason(
+    world: World, blockers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _offer(
+        monkeypatch,
+        GPUSummary(
+            mapping_id="gpu0",
+            has_mdev=True,
+            profiles=[
+                GPUProfileOption(mdev_type="nvidia-4", vram_mb=4096),
+                GPUProfileOption(mdev_type="nvidia-8", vram_mb=8192),
+            ],
+        ),
+    )
+    world.gpus.attached = [_gpu(0, "gpu0", "nvidia-4")]
+    world.gpus.free = {"gpu0": {"pve-a": 2}}
+    world.gpus.profiles = {("gpu0", "pve-a"): ["nvidia-4", "nvidia-8"]}
+
+    (option,) = planner.gpu_options(
+        world.session, vmid=VMID, resource_info=QEMU, mode="replace"
+    ).data
+
+    by_profile = {p.mdev_type: p for p in option.profiles}
+    # 目前掛著的規格原因要回傳給前端，不可讓前端誤判成記憶體不足
+    assert by_profile["nvidia-4"].creatable is False
+    assert by_profile["nvidia-4"].blocked_reason == t("gpu_change.no_change")
+    assert by_profile["nvidia-8"].creatable is True
+    assert by_profile["nvidia-8"].blocked_reason is None
 
 
 def test_options_reject_lxc(world: World, blockers) -> None:

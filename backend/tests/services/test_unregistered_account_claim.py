@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timedelta, timezone
 from html import unescape
 from types import SimpleNamespace
@@ -15,13 +16,13 @@ from urllib.parse import parse_qs, urlparse
 import jwt
 import pytest
 from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, create_engine
+from sqlmodel import Session, create_engine, select
 
 from app.core.config import settings
 from app.core.security import ALGORITHM
 from app.exceptions import BadRequestError
 from app.infrastructure.ldap import LdapUserInfo
-from app.models import LdapConfig, User, UserRole
+from app.models import LdapConfig, PushSubscription, User, UserRole
 from app.models.registration_policy import RegistrationPolicy
 from app.schemas.user import SignupConfirm, UserRegister
 from app.services.user import auth_service, ldap_auth_service, user_service
@@ -34,7 +35,8 @@ def db(monkeypatch):
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
-    for model in (User, RegistrationPolicy, LdapConfig):
+    # PushSubscription 有外鍵指向 user，必須排在 User 之後建
+    for model in (User, PushSubscription, RegistrationPolicy, LdapConfig):
         model.__table__.create(engine)  # type: ignore[attr-defined]
     monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "client-id")
     for service in (auth_service, ldap_auth_service, user_service):
@@ -158,6 +160,33 @@ def test_google_takeover_invalidates_the_pending_email_link(db):
     assert db.get(User, reserved.id).token_version == version + 1
 
 
+def _add_subscription(db: Session, user_id) -> None:
+    db.add(
+        PushSubscription(
+            user_id=user_id,
+            endpoint=f"https://push.example.com/{uuid.uuid4().hex}",
+            p256dh="p256dh",
+            auth="auth",
+        )
+    )
+    db.commit()
+
+
+def test_google_takeover_deletes_push_subscriptions(db):
+    """Google 接手完成註冊時 token_version +1，推播訂閱也要刪。"""
+    _policy(db)
+    reserved = _reserved(db)
+    other = _reserved(db, email="other@school.edu.tw")
+    _add_subscription(db, reserved.id)
+    _add_subscription(db, other.id)
+
+    auth_service._complete_google_login(db, EMAIL, {})
+
+    db.expire_all()
+    remaining = db.exec(select(PushSubscription)).all()
+    assert [sub.user_id for sub in remaining] == [other.id]
+
+
 def test_deactivated_account_is_not_reopened_by_google(db):
     """管理員停用的帳號不是「還沒註冊」：不能用 Google 登入把它開回來。"""
     _policy(db)
@@ -209,6 +238,21 @@ def test_ldap_login_takes_over_the_reserved_account(db, monkeypatch):
     assert user.auth_source == "ldap"
     assert user.full_name == "王小明"
     assert user.role == UserRole.student
+
+
+def test_ldap_takeover_deletes_push_subscriptions(db, monkeypatch):
+    """LDAP 接手完成註冊時 token_version +1，推播訂閱也要刪。"""
+    _ldap(db, monkeypatch, auto_create=True)
+    reserved = _reserved(db)
+    other = _reserved(db, email="other@school.edu.tw")
+    _add_subscription(db, reserved.id)
+    _add_subscription(db, other.id)
+
+    ldap_auth_service.login_ldap(session=db, username="s1", password="pw")
+
+    db.expire_all()
+    remaining = db.exec(select(PushSubscription)).all()
+    assert [sub.user_id for sub in remaining] == [other.id]
 
 
 def test_ldap_takeover_prefers_directory_name_over_unverified_one(db, monkeypatch):
@@ -283,6 +327,23 @@ def test_email_signup_reuses_the_reserved_account(db, monkeypatch):
 
     assert user.id == reserved.id
     assert [mail["email_to"] for mail in mails] == [EMAIL]
+
+
+def test_email_signup_reregister_deletes_push_subscriptions(db, monkeypatch):
+    """重複註冊會把 token_version +1 作廢舊驗證連結，推播訂閱也要刪。"""
+    _mailbox(db, monkeypatch)
+    reserved = _reserved(db)
+    other = _reserved(db, email="other@school.edu.tw")
+    _add_subscription(db, reserved.id)
+    _add_subscription(db, other.id)
+
+    user_service.register_user(
+        session=db, user_in=UserRegister(email=EMAIL, full_name="王小明")
+    )
+
+    db.expire_all()
+    remaining = db.exec(select(PushSubscription)).all()
+    assert [sub.user_id for sub in remaining] == [other.id]
 
 
 def test_email_signup_does_not_name_the_reserved_account_before_verification(

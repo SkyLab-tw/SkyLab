@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -29,6 +30,12 @@ class _FakeSftp:
         self.fail = fail
         self.closed = False
         self.uploaded: list[str] = []
+        self.timeouts: list[float] = []
+
+    def get_channel(self) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(settimeout=self.timeouts.append)
 
     def putfo(self, _fileobj: Any, name: str) -> None:
         if self.fail:
@@ -163,6 +170,9 @@ def start_env(monkeypatch: pytest.MonkeyPatch):
         ip_management_service, "get_subnet_config", lambda session: None
     )
     monkeypatch.setattr(svc, "_connect", lambda session: client)
+    from app.repositories import nat_rule as nat_rule_repo
+
+    monkeypatch.setattr(nat_rule_repo, "list_rules", lambda _session: [])
     commands: list[str] = []
     state: dict[str, Any] = {"start": (0, "ROOT=1\nSKYLAB_INSTALL_STARTED\n", "")}
 
@@ -209,3 +219,55 @@ def test_start_install_maps_remote_outcomes(start_env, result, error) -> None:
         svc.start_install(object(), GatewayInstallOptions())
 
     assert start_env.client.closed is True
+
+
+@pytest.mark.parametrize("status_failure", ["exception", "nonzero"])
+def test_start_install_returns_running_when_status_read_fails_after_start(
+    start_env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, status_failure
+) -> None:
+    """啟動已確認後讀狀態失敗（SSH 斷線或狀態指令非 0）不應回報啟動失敗。
+
+    舊行為會把例外包成 502，呼叫端因此不寫稽核、前端也不進入輪詢。
+    修正後要回傳 state=running 的最小狀態，呼叫端才會正常寫稽核。
+    """
+    options = GatewayInstallOptions(
+        ingress_interface="ens18",
+        vm_interface="ens19",
+        snat_address="10.10.0.2",
+        forward_port_start=31000,
+        forward_port_end=32000,
+        monitoring_allow_from=["192.168.100.20"],
+    )
+    calls = {"count": 0}
+
+    def fake_exec(_client: Any, _command: str) -> tuple[int, str, str]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return 0, "ROOT=1\nSKYLAB_INSTALL_STARTED\n", ""
+        if status_failure == "exception":
+            raise RuntimeError("channel closed")
+        return 1, "", "ssh down"
+
+    monkeypatch.setattr(gateway_service, "_exec", fake_exec)
+
+    with caplog.at_level(
+        logging.ERROR, logger="app.services.network.gateway_install_service"
+    ):
+        status = svc.start_install(object(), options)
+
+    assert status.state == "running"
+    assert status.root_access is True
+    assert status.started_at is not None
+    assert status.finished_at is None
+    assert status.exit_code is None
+    assert status.defaults == options
+    assert status.wireguard_vm_subnet == svc.settings.WIREGUARD_VM_SUBNET
+    assert status.interfaces == []
+    assert status.components == {}
+    assert status.log == ""
+    assert start_env.client.closed is True
+    assert any(
+        record.levelno == logging.ERROR
+        and "initial status read failed" in record.getMessage()
+        for record in caplog.records
+    )

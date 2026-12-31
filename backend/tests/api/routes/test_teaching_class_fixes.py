@@ -13,10 +13,12 @@ from sqlmodel import Session, SQLModel, create_engine
 from app.api.routes import teaching_classes as routes
 from app.exceptions import BadRequestError
 from app.models import (
+    BatchProvisionJob,
     TeachingClass,
     TeachingClassMachineNode,
     TeachingClassScheduleSlot,
     TeachingClassStatus,
+    TeachingClassStudent,
     TeachingClassTaskFile,
     TeachingClassWeek,
     VMTemplate,
@@ -36,8 +38,10 @@ def db():
     SQLModel.metadata.create_all(
         engine,
         tables=[
+            BatchProvisionJob.__table__,  # type: ignore[arg-type]
             TeachingClass.__table__,  # type: ignore[arg-type]
             TeachingClassMachineNode.__table__,  # type: ignore[arg-type]
+            TeachingClassStudent.__table__,  # type: ignore[arg-type]
             TeachingClassScheduleSlot.__table__,  # type: ignore[arg-type]
             TeachingClassWeek.__table__,  # type: ignore[arg-type]
             TeachingClassTaskFile.__table__,  # type: ignore[arg-type]
@@ -99,6 +103,14 @@ def _node(
     db.commit()
     db.refresh(node)
     return node
+
+
+def _student(db: Session, item: TeachingClass) -> TeachingClassStudent:
+    row = TeachingClassStudent(class_id=item.id, user_id=uuid.uuid4(), status="active")
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
 
 
 # --- 時區必須是 IANA 名稱 ---------------------------------------------
@@ -177,11 +189,7 @@ def test_class_patch_rejects_unknown_timezone_and_bad_lengths() -> None:
 @pytest.fixture
 def provision_env(monkeypatch):
     calls: dict[str, list] = {"reserve": [], "release": [], "submit": []}
-    monkeypatch.setattr(
-        routes,
-        "_students",
-        lambda _s, _cid: [SimpleNamespace(user_id=uuid.uuid4(), status="active")],
-    )
+    # 名單由服務鎖住班級列後自己重讀，測試要放真的名單列
     monkeypatch.setattr(
         routes.class_capacity_service,
         "reserve",
@@ -213,6 +221,7 @@ def test_first_submit_failure_releases_capacity_and_unlocks(
 ) -> None:
     item = _class(db)
     _node(db, item, "web")
+    _student(db, item)
     _submit_sequence(monkeypatch, provision_env, [BadRequestError("template busy")])
 
     with pytest.raises(BadRequestError):
@@ -238,6 +247,7 @@ def test_partial_submit_failure_hands_over_to_review(
     item = _class(db)
     first = _node(db, item, "web", sort_order=0)
     _node(db, item, "db", sort_order=1)
+    _student(db, item)
     job_id = uuid.uuid4()
     _submit_sequence(monkeypatch, provision_env, [job_id, RuntimeError("boom")])
 
@@ -256,6 +266,7 @@ def test_template_not_ready_is_rejected_before_any_side_effect(
     db: Session, monkeypatch, provision_env
 ) -> None:
     item = _class(db)
+    _student(db, item)
     template = VMTemplate(
         pve_vmid=9001,
         name="Ubuntu",

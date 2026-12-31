@@ -85,14 +85,27 @@ async def read_images(files: Sequence[UploadFile]) -> list[FeedbackImage]:
             await file.close()
 
 
+def _visible_user(user: Any) -> Any:
+    """帳號已刪除（軟刪除只設 deleted_at、資料列照舊）時視為不存在。
+
+    user 表不套回收桶自動過濾，關聯仍載得到已刪除的人；只看關聯是否存在
+    會把已刪除帳號的姓名與信箱照樣回傳，前端「已刪除的帳號」標示永遠不會出現。
+    """
+    if user is None or getattr(user, "deleted_at", None) is not None:
+        return None
+    return user
+
+
 def _to_public(
     feedback: UserFeedback, attachments: Sequence[tuple[uuid.UUID, str]]
 ) -> UserFeedbackPublic:
+    sender = _visible_user(feedback.user)
+    resolver = _visible_user(feedback.resolved_by)
     return UserFeedbackPublic(
         id=feedback.id,
         user_id=feedback.user_id,
-        user_email=feedback.user.email if feedback.user else None,
-        user_full_name=feedback.user.full_name if feedback.user else None,
+        user_email=sender.email if sender else None,
+        user_full_name=sender.full_name if sender else None,
         category=feedback.category,
         content=feedback.content,
         attachments=[
@@ -102,7 +115,7 @@ def _to_public(
         app_version=feedback.app_version,
         status=feedback.status,
         resolved_by_id=feedback.resolved_by_id,
-        resolved_by_email=feedback.resolved_by.email if feedback.resolved_by else None,
+        resolved_by_email=resolver.email if resolver else None,
         resolved_at=feedback.resolved_at,
         created_at=feedback.created_at,
     )

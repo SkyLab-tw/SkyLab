@@ -207,6 +207,101 @@ def test_add_members_by_id_and_email(db: Session) -> None:
     assert _actions(db).count(AuditAction.user_group_member_add.value) == 1
 
 
+def test_add_members_accepts_address_book_format_emails(db: Session) -> None:
+    group = _group(db)
+    s1 = _user(db, "s1@ntub.edu.tw")
+    s2 = _user(db, "s2@ntub.edu.tw")
+
+    result = service.add_members(
+        session=db,
+        group_id=group.id,
+        user_ids=[],
+        emails=["王小明 <s1@ntub.edu.tw>", "<s2@ntub.edu.tw>"],
+        actor_id=ADMIN.id,
+    )
+
+    assert result.added == 2
+    assert result.not_found == []
+    assert {m.id for m in service.list_members(session=db, group_id=group.id).data} == {
+        s1.id,
+        s2.id,
+    }
+
+
+def test_add_members_reports_unreadable_emails(db: Session) -> None:
+    group = _group(db)
+    result = service.add_members(
+        session=db,
+        group_id=group.id,
+        user_ids=[],
+        emails=["not-an-email", "bad@"],
+        actor_id=ADMIN.id,
+    )
+    assert result.added == 0
+    assert result.not_found == ["not-an-email", "bad@"]
+
+
+def test_add_members_does_not_pick_one_of_case_variant_duplicates(
+    db: Session,
+) -> None:
+    group = _group(db)
+    _user(db, "Dup@ntub.edu.tw")
+    _user(db, "dup@ntub.edu.tw")
+
+    result = service.add_members(
+        session=db,
+        group_id=group.id,
+        user_ids=[],
+        emails=["DUP@ntub.edu.tw"],
+        actor_id=ADMIN.id,
+    )
+
+    assert result.added == 0
+    assert result.not_found == ["dup@ntub.edu.tw"]
+    assert service.list_members(session=db, group_id=group.id).data == []
+
+
+def test_add_members_recovers_when_existing_check_is_stale(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 模擬並行撞主鍵：第一次查既有成員時漏掉已加入的 alice，
+    # 寫入撞主鍵後應只補還沒加入的 bob，而不是整批 500。
+    group = _group(db)
+    alice = _user(db, "alice@ntub.edu.tw")
+    bob = _user(db, "bob@ntub.edu.tw")
+    service.add_members(
+        session=db,
+        group_id=group.id,
+        user_ids=[alice.id],
+        emails=[],
+        actor_id=ADMIN.id,
+    )
+    real_existing = service._existing_member_ids
+    calls = {"count": 0}
+
+    def stale_once(session, group_id):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return set()
+        return real_existing(session, group_id)
+
+    monkeypatch.setattr(service, "_existing_member_ids", stale_once)
+
+    result = service.add_members(
+        session=db,
+        group_id=group.id,
+        user_ids=[alice.id, bob.id],
+        emails=[],
+        actor_id=ADMIN.id,
+    )
+
+    assert result.added == 1
+    assert {m.id for m in service.list_members(session=db, group_id=group.id).data} == {
+        alice.id,
+        bob.id,
+    }
+
+
 def test_soft_deleted_users_are_not_members(db: Session) -> None:
     group = _group(db)
     gone = _user(db, "gone@ntub.edu.tw")
@@ -319,6 +414,39 @@ async def test_csv_import_uses_the_shared_roster_rules(db: Session) -> None:
 
     assert result.added == 2
     assert result.not_found == ["99999999@school.edu.tw"]
+
+
+@pytest.mark.asyncio
+async def test_csv_import_over_member_limit_is_bad_request_not_500(
+    db: Session,
+) -> None:
+    group = _group(db)
+    raw = (
+        "email\n" + "\n".join(f"s{i}@x.edu" for i in range(5001)) + "\n"
+    ).encode()
+
+    with pytest.raises(BadRequestError) as caught:
+        await group_routes.import_user_group_members(
+            group.id, db, ADMIN, UploadFile(file=io.BytesIO(raw), filename="g.csv")
+        )
+
+    assert "5000" in caught.value.message
+    assert db.exec(select(UserGroupMember)).all() == []
+
+
+@pytest.mark.asyncio
+async def test_csv_import_at_member_limit_is_accepted(db: Session) -> None:
+    group = _group(db)
+    raw = (
+        "email\n" + "\n".join(f"s{i}@x.edu" for i in range(5000)) + "\n"
+    ).encode()
+
+    result = await group_routes.import_user_group_members(
+        group.id, db, ADMIN, UploadFile(file=io.BytesIO(raw), filename="g.csv")
+    )
+
+    assert result.added == 0
+    assert len(result.not_found) == 5000
 
 
 @pytest.mark.asyncio

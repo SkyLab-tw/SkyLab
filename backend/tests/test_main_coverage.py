@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -122,6 +124,77 @@ async def test_lifespan_starts_and_stops_scheduler_and_reconciler(
     assert calls.index("shutdown_runner") < calls.index("close_ai_capacity")
     # 保留中的 LXC 終端連線要在關閉時收掉，不能留著對 PVE 的連線
     assert "terminal_shutdown" in calls
+
+
+async def test_lifespan_shutdown_continues_when_a_step_fails_and_default_executor_is_closed(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """收尾一步失敗不擋住後面的步驟；預設執行緒池已關掉時腳本執行器仍收得掉。
+
+    背景任務的收尾會把裝進 loop 的預設執行緒池關掉，若腳本執行器收尾還用
+    ``asyncio.to_thread`` 就會拋 ``cannot schedule new futures after
+    shutdown``，並讓 close_ai_capacity 之後的收尾整個跳過。
+    """
+    calls: list[str] = []
+
+    def _sync(name: str):
+        def _fn(*_args: Any, **_kwargs: Any) -> None:
+            calls.append(name)
+
+        return _fn
+
+    def _async(name: str, *, fail: bool = False):
+        async def _fn(*_args: Any, **_kwargs: Any) -> None:
+            calls.append(name)
+            if fail:
+                raise RuntimeError(name)
+
+        return _fn
+
+    async def _observe() -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(main, "start_ai_capacity", _sync("start_ai_capacity"))
+    monkeypatch.setattr(main, "start_relay_runtime", _sync("start_relay_runtime"))
+    monkeypatch.setattr(main, "configure_logging", _sync("configure_logging"))
+    monkeypatch.setattr(main, "init_redis", _async("init_redis"))
+    monkeypatch.setattr(main, "init_arq_pool", _async("init_arq_pool"))
+    monkeypatch.setattr(main, "init_background_runner", _sync("init_background_runner"))
+    monkeypatch.setattr(main, "warm_up_ai_model", _async("warm_up_ai_model"))
+    monkeypatch.setattr(main, "_observe_runtime", _observe)
+    monkeypatch.setattr(
+        main.terminal_session_manager, "shutdown", _async("terminal_shutdown", fail=True)
+    )
+    monkeypatch.setattr(
+        main, "shutdown_background_runner", _async("shutdown_runner", fail=True)
+    )
+    monkeypatch.setattr(
+        main, "shutdown_script_executor", lambda: calls.append("shutdown_script_executor")
+    )
+    monkeypatch.setattr(
+        main, "close_ai_capacity", _async("close_ai_capacity", fail=True)
+    )
+    monkeypatch.setattr(main, "close_relay_runtime", _async("close_relay_runtime"))
+    monkeypatch.setattr(main, "close_ai_clients", _async("close_ai_clients"))
+    monkeypatch.setattr(main, "close_arq_pool", _async("close_arq_pool"))
+    monkeypatch.setattr(main, "close_redis", _async("close_redis"))
+    monkeypatch.setattr(settings, "SCHEDULER_ENABLED", False)
+    monkeypatch.setattr(settings, "WIREGUARD_RECONCILE_ENABLED", False)
+
+    with caplog.at_level(logging.ERROR, logger="app.main"):
+        async with main.lifespan(FastAPI()):
+            # 模擬背景任務收尾已經把 loop 的預設執行緒池關掉
+            default_executor = ThreadPoolExecutor(max_workers=1)
+            asyncio.get_running_loop().set_default_executor(default_executor)
+            default_executor.shutdown(wait=True)
+
+    assert calls[-1] == "close_redis"
+    assert calls.index("shutdown_runner") < calls.index("shutdown_script_executor")
+    assert calls.index("shutdown_script_executor") < calls.index("close_ai_capacity")
+    assert "close_relay_runtime" in calls
+    assert "close_ai_clients" in calls
+    assert "close_arq_pool" in calls
+    assert any(record.levelno == logging.ERROR for record in caplog.records)
 
 
 async def test_terminal_endpoint_passes_the_events_flag(

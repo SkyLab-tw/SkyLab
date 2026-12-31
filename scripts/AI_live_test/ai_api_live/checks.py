@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .core import Credential, LoadConfigurationError, RemoteAPIError
-from .probe import AccountStatus, read_status
+from .probe import AccountStatus, ModelStatus, read_status
 from .settings import HealthOptions
 
 PASS = "PASS"
@@ -44,8 +44,14 @@ MANUAL_ITEMS = (
 
 
 def emit(line: str = "") -> None:
-    sys.stdout.write(line + "\n")
-    sys.stdout.flush()
+    stream = sys.stdout
+    reconfigure = getattr(stream, "reconfigure", None)
+    if callable(reconfigure):
+        # 輸出被導向檔案或管線時，繁中 Windows 的 stdout 預設是 cp950，
+        # 編不了 ≤／≥／−；先改成 UTF-8，編不了的字元以替換字元輸出而非當掉。
+        reconfigure(encoding="utf-8", errors="replace")
+    stream.write(line + "\n")
+    stream.flush()
 
 
 def redact(text: str, secrets: Iterable[str] = ()) -> str:
@@ -110,6 +116,7 @@ class HealthContext:
     statuses: dict[int, AccountStatus] = field(default_factory=dict)
     shared: dict[str, Any] = field(default_factory=dict)
     used_keys: dict[int, float] = field(default_factory=dict)
+    model_warnings: list[str] = field(default_factory=list)
     sleep: Sleep = asyncio.sleep
     clock: Callable[[], float] = time.monotonic
 
@@ -180,13 +187,42 @@ class HealthContext:
                 )
             await self.sleep(self.options.window_poll)
 
+    def available_limited_models(self, status: AccountStatus) -> list[ModelStatus]:
+        """status 裡有限的模型，排除 /models 沒有的（DB 有設定、已下線的模型）。
+
+        還沒拿到 /models 清單時（``self.models`` 為空）不做過濾，維持原樣；
+        有被排除的模型時記一則 warning，``run_checks`` 會把它附在檢查結果上。
+        """
+        limited = status.limited_models()
+        if not self.models:
+            return limited
+        known = {model.lower() for model in self.models}
+        kept: list[ModelStatus] = []
+        for item in limited:
+            if item.model.lower() in known:
+                kept.append(item)
+            else:
+                warning = (
+                    f"模型 {item.model} 在 status 有設定（每人上限 {item.limit}），"
+                    "但 /models 沒有，自動選模型時略過"
+                )
+                if warning not in self.model_warnings:
+                    self.model_warnings.append(warning)
+        return kept
+
     def default_model(self) -> str | None:
-        """--model，沒給就取一般帳號 status 裡每人上限 N 最小的有限模型。"""
+        """--model，沒給就取一般帳號 status 裡每人上限 N 最小的有限模型。
+
+        自動選取只考慮 /models 上線的模型；DB 有設定但已從 LiteLLM 移除的
+        模型不在候選之列，免得對不存在的模型送請求而誤判失敗。
+        """
         if self.options.model:
             return self.options.model
         for status in self.statuses.values():
-            limited = status.limited_models()
-            if not status.is_admin and limited:
+            if status.is_admin:
+                continue
+            limited = self.available_limited_models(status)
+            if limited:
                 return limited[0].model
         return None
 
@@ -271,6 +307,11 @@ async def run_checks(
             result = CheckResult(check.id, SKIP, reason, skip_reason=reason)
         else:
             result = await _run_one(check, ctx, dry_run=dry_run)
+            if ctx.model_warnings:
+                for warning in ctx.model_warnings:
+                    if warning not in result.warnings:
+                        result.warnings.append(warning)
+                ctx.model_warnings.clear()
         out(_line(result))
         for warning in result.warnings:
             out(f"       ! {warning}")
@@ -365,7 +406,11 @@ def build_report(
 def write_report(path: Path, report: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    temp.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
     temp.replace(path)
 
 

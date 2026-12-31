@@ -94,7 +94,7 @@ def test_flat_steps_normalize_without_a_template_command_catalog() -> None:
     ]
 
 
-def test_machine_context_is_logical_and_target_collection_is_class_scoped() -> None:
+def test_machine_context_is_logical_and_target_collection_unions_snapshot_keys() -> None:
     context = format_machine_context(
         [
             {
@@ -103,21 +103,37 @@ def test_machine_context_is_logical_and_target_collection_is_class_scoped() -> N
                 "name": "Web Server",
                 "role": "frontend",
                 "resource_type": "qemu",
+                "os": "Ubuntu 24.04",
+                # Provider details a caller may carry on the entry: none of
+                # them may leak into the prompt.
+                "vmid": 987654,
+                "ip_address": "192.0.2.77",
+                "ssh_user": "ssh-leak-user",
+                "private_key_pem": "LEAKED-KEY-MARKER",
+                "proxmox_node": "pve-secret-1",
             }
         ]
     )
     assert "P1" in context
     assert "node_key=web" in context
+    assert "987654" not in context
+    assert "192.0.2.77" not in context
+    assert "ssh-leak-user" not in context
+    assert "LEAKED-KEY-MARKER" not in context
+    assert "pve-secret-1" not in context
     assert "VMID" not in context
     assert "SSH" not in context
     assert "192.168." not in context
 
+    # The top-level key and the item keys are distinct on purpose: reading
+    # only one of the two sources drops the other.
     assert target_node_keys_from_snapshot(
         {
             "target_node_key": "web",
-            "items": [{"target_node_key": "web"}],
+            "items": [{"target_node_key": "db"}, {"target_node_key": "web"}],
         }
-    ) == {"web"}
+    ) == {"web", "db"}
+    assert target_node_keys_from_snapshot(None) == set()
 
 
 def test_machine_aliases_canonicalize_only_keys_and_derived_p_labels() -> None:

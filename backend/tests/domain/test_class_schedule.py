@@ -19,6 +19,7 @@ from app.domain.class_schedule import (
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
+NEW_YORK = ZoneInfo("America/New_York")
 
 # 2026-09-07 是週一
 MON, TUE, WED, THU, FRI = 0, 1, 2, 3, 4
@@ -276,6 +277,68 @@ def test_upcoming_windows_stops_at_the_end_of_the_class():
     assert windows == [(_local(2026, 9, 15, 13, 0), _local(2026, 9, 15, 16, 30))]
 
 
+def test_boot_windows_cover_a_meeting_in_a_dst_gap():
+    # 紐約 2026-03-08（週日）02:00 跳到 03:00：02:30 不存在，以跳時前的
+    # 偏移換算是 07:30 UTC，03:10 EDT 卻是 07:10 UTC。兩段課在 UTC 上
+    # 重疊，開機時段要涵蓋較早的那一段開頭。
+    slots = [
+        Slot(weekday=6, start_time=time(2, 30), end_time=time(2, 50)),
+        Slot(weekday=6, start_time=time(3, 10), end_time=time(4, 0)),
+    ]
+    windows = upcoming_boot_windows(
+        slots=slots,
+        start_date=date(2026, 3, 8),
+        end_date=date(2026, 3, 8),
+        timezone=NEW_YORK,
+        lead_minutes=0,
+        grace_minutes=0,
+        now=datetime(2026, 3, 8, 0, 0, tzinfo=UTC),
+        count=5,
+    )
+    assert windows == [
+        (datetime(2026, 3, 8, 7, 10, tzinfo=UTC), datetime(2026, 3, 8, 8, 0, tzinfo=UTC))
+    ]
+
+
+def test_boot_window_for_a_slot_straddling_a_dst_gap():
+    # 單段 02:30–03:10：起點落在跳過的那一小時，換成 UTC 後迄點（07:10）
+    # 早於起點（07:30），開機時段要涵蓋兩個換算後的時刻。
+    slot = Slot(weekday=6, start_time=time(2, 30), end_time=time(3, 10))
+    windows = upcoming_boot_windows(
+        slots=[slot],
+        start_date=date(2026, 3, 8),
+        end_date=date(2026, 3, 8),
+        timezone=NEW_YORK,
+        lead_minutes=0,
+        grace_minutes=0,
+        now=datetime(2026, 3, 8, 0, 0, tzinfo=UTC),
+        count=5,
+    )
+    assert windows == [
+        (datetime(2026, 3, 8, 7, 10, tzinfo=UTC), datetime(2026, 3, 8, 7, 30, tzinfo=UTC))
+    ]
+
+
+def test_boot_window_straddling_a_dst_gap_applies_lead_and_grace_after_normalizing():
+    # 同一段 02:30–03:10 帶 lead=15、grace=30：先把換算後的 07:10、07:30
+    # 正規化成起迄，再減 lead、加 grace，結果是 06:55–08:00 UTC。先套
+    # 緩衝再對調會得到 07:15–07:40，完全錯過 07:10 的開頭。
+    slot = Slot(weekday=6, start_time=time(2, 30), end_time=time(3, 10))
+    windows = upcoming_boot_windows(
+        slots=[slot],
+        start_date=date(2026, 3, 8),
+        end_date=date(2026, 3, 8),
+        timezone=NEW_YORK,
+        lead_minutes=15,
+        grace_minutes=30,
+        now=datetime(2026, 3, 8, 0, 0, tzinfo=UTC),
+        count=5,
+    )
+    assert windows == [
+        (datetime(2026, 3, 8, 6, 55, tzinfo=UTC), datetime(2026, 3, 8, 8, 0, tzinfo=UTC))
+    ]
+
+
 # ─── 班級到期時間 ─────────────────────────────────────────────────────────────
 
 
@@ -287,6 +350,19 @@ def test_class_ends_at_the_latest_end_time_on_the_end_date():
 
 def test_class_without_slots_ends_when_the_end_date_is_over():
     assert class_end_at(date(2026, 9, 30), [], TAIPEI) == _local(2026, 10, 1, 0, 0)
+
+
+def test_class_end_at_uses_the_latest_end_time_in_utc_on_a_dst_transition_day():
+    # 紐約 2026-03-08（週日）02:00 跳到 03:00：02:50 不存在，以跳時前的
+    # 偏移換算是 07:50 UTC，雖然當地時刻較晚的 03:10 EDT 只有 07:10 UTC。
+    # 班級到期時間要是換成 UTC 後最晚的那個，不能早於 02:50 那堂課。
+    slots = [
+        Slot(weekday=6, start_time=time(2, 0), end_time=time(2, 50)),
+        Slot(weekday=6, start_time=time(2, 55), end_time=time(3, 10)),
+    ]
+    assert class_end_at(date(2026, 3, 8), slots, NEW_YORK) == datetime(
+        2026, 3, 8, 7, 50, tzinfo=UTC
+    )
 
 
 # ─── 學生端：最近的那一次上課 ─────────────────────────────────────────────────

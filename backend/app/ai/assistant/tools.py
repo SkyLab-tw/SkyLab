@@ -264,12 +264,15 @@ class Toolbox:
             return await self._get_my_requests()
         return ToolOutcome({"error": f"沒有 {name} 這個工具。"}, needs_reply=True)
 
-    def _ids(self, arguments: dict[str, Any], limit: int) -> list[str]:
+    def _raw_ids(self, arguments: dict[str, Any]) -> list[str]:
         raw = arguments.get("page_ids")
         if not isinstance(raw, list):
             return []
         ids = [item for item in raw if isinstance(item, str)]
-        return list(dict.fromkeys(ids))[:limit]
+        return list(dict.fromkeys(ids))
+
+    def _ids(self, arguments: dict[str, Any], limit: int) -> list[str]:
+        return self._raw_ids(arguments)[:limit]
 
     def _read_help(self, arguments: dict[str, Any]) -> ToolOutcome:
         pages = []
@@ -305,10 +308,17 @@ class Toolbox:
     def _show_pages(self, arguments: dict[str, Any]) -> ToolOutcome:
         attached = []
         already_here = []
+        not_attached: list[dict[str, str]] = []
         full = False
         for page_id in self._ids(arguments, MAX_PAGE_BUTTONS):
             target = self._targets.get(page_id)
             if target is None:
+                not_attached.append(
+                    {
+                        "page_id": page_id,
+                        "reason": "目錄裡沒有這個 id，或使用者沒有辦法直接前往這一頁。",
+                    }
+                )
                 continue
             # 工具清單裡本來就沒有這一頁；模型還是挑了（不照清單來）才會走到這裡
             if self._points_here(target):
@@ -322,9 +332,38 @@ class Toolbox:
                 if len(self.pages) >= MAX_PAGE_BUTTONS:
                     # 沒附上去的不能回報成已附上，否則回答會提到一顆不存在的按鈕
                     full = True
+                    not_attached.append(
+                        {
+                            "page_id": page_id,
+                            "reason": (
+                                f"頁面按鈕最多 {MAX_PAGE_BUTTONS} 顆，已經附滿了。"
+                            ),
+                        }
+                    )
                     continue
                 self.pages.append(target)
             attached.append(target.title)
+        # 超過上限被截掉的 id 沒有經過上面的處理：目的地已經在清單上的
+        # 算已附上，指向目前這一頁的歸到 already_here，其餘照實回報
+        for page_id in self._raw_ids(arguments)[MAX_PAGE_BUTTONS:]:
+            target = self._targets.get(page_id)
+            if target is not None and self._points_here(target):
+                already_here.append(target.title)
+                continue
+            if target is not None and any(
+                item.path == target.path and item.state == target.state
+                for item in self.pages
+            ):
+                continue
+            not_attached.append(
+                {
+                    "page_id": page_id,
+                    "reason": (
+                        f"一次呼叫最多處理前 {MAX_PAGE_BUTTONS} 個 id，"
+                        "後面的 id 沒有附上按鈕。"
+                    ),
+                }
+            )
         if already_here:
             # 模型只寫了一句「帶你過去，按鈕在下面」時，少了這顆按鈕回答就不成立，要再
             # 講一次；上一則寫的字會從畫面上收回，所以要明講「完整重寫」，否則模型只補
@@ -338,10 +377,40 @@ class Toolbox:
             }
             if attached:
                 result["attached_buttons"] = attached
+            if not_attached:
+                result["not_attached"] = not_attached
+                result["note"] += (
+                    "另外，以下頁面也沒有附上按鈕："
+                    + "、".join(entry["page_id"] for entry in not_attached)
+                    + "，也不要提到這些頁面的按鈕。"
+                )
             return ToolOutcome(result, needs_reply=True, unless_answered=True)
-        if not attached and full:
+        if not_attached:
+            if attached:
+                # 只附上一部分：已附上的可以提，未附上的不能說按鈕在下面。
+                # 比照 already_on_page 用 unless_answered，已經寫出完整回答時
+                # 不必為少了這一顆把整段收回重寫。
+                return ToolOutcome(
+                    {
+                        "attached_buttons": attached,
+                        "not_attached": not_attached,
+                        "note": "只有一部分頁面附上按鈕："
+                        + "、".join(entry["page_id"] for entry in not_attached)
+                        + " 沒有附上按鈕。請把完整的回答重新寫一次"
+                        "（原本的說明與步驟都要保留），只提到已附上的按鈕，"
+                        "不要提到沒有附上的頁面。",
+                    },
+                    needs_reply=True,
+                    unless_answered=True,
+                )
+            # 全部都沒附上：保留原本的錯誤訊息，並附上每個 id 沒附上的原因
+            error = (
+                f"頁面按鈕最多 {MAX_PAGE_BUTTONS} 顆，已經附滿了。"
+                if full
+                else "這些頁面沒有辦法直接前往，請改用頁面目錄裡的其他 id。"
+            )
             return ToolOutcome(
-                {"error": f"頁面按鈕最多 {MAX_PAGE_BUTTONS} 顆，已經附滿了。"},
+                {"error": error, "not_attached": not_attached},
                 needs_reply=True,
             )
         if not attached:

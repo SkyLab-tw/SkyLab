@@ -53,6 +53,14 @@ def _json_request(body: bytes, *, content_type: bytes = b"application/json") -> 
         pytest.param(b'{"model":"m","temperature":-Infinity}', id="negative-infinity"),
         pytest.param(b'{"model":"m","temperature":1e400}', id="positive-overflow"),
         pytest.param(b'{"model":"m","temperature":-1e400}', id="negative-overflow"),
+        # 落單的 surrogate 跳脫字元是合法 JSON，但上游編成 UTF-8 時會拋錯；
+        # 必須在扣點與排隊之前就回 invalid_json。
+        pytest.param(b'{"model":"m","text":"\\ud83d"}', id="lone-surrogate-value"),
+        pytest.param(
+            b'{"model":"m","messages":[{"role":"user","content":"\\ud800"}]}',
+            id="lone-surrogate-nested",
+        ),
+        pytest.param(b'{"model":"m","\\ud83d":"x"}', id="lone-surrogate-key"),
     ],
 )
 def test_malformed_bodies_return_invalid_json_400(body: bytes) -> None:
@@ -67,6 +75,42 @@ def test_malformed_bodies_return_invalid_json_400(body: bytes) -> None:
 def test_valid_object_body_is_returned() -> None:
     result = asyncio.run(ai_proxy._json_payload(_json_request(b'{"model":"m"}')))
     assert result == {"model": "m"}
+
+
+def _disconnecting_request() -> Request:
+    """送出一個分塊後就斷線的請求，模擬上傳途中用戶端關閉連線。"""
+    sent = False
+
+    async def _receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": b'{"model":', "more_body": True}
+        return {"type": "http.disconnect"}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/v1/ai-proxy/chat/completions",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+            "server": ("testserver", 80),
+            "client": ("testclient", 50000),
+        },
+        _receive,
+    )
+
+
+def test_client_disconnect_during_upload_returns_499_client_disconnected() -> None:
+    response = asyncio.run(ai_proxy._json_payload(_disconnecting_request()))
+
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 499
+    payload = json.loads(response.body)
+    assert payload["error"]["code"] == "client_disconnected"
+    assert payload["error"]["message"] != "Request body upload timed out."
 
 
 @pytest.mark.parametrize(

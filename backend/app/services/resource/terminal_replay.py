@@ -14,18 +14,44 @@ from collections.abc import Iterable
 
 # 重播時補回的 DEC 私有模式；不在這裡的模式不追蹤、也不重播
 _ALT_SCREEN_MODES = (47, 1047, 1049)
+# xterm.js 裡共用同一個狀態的模式群組：後設的蓋掉先設的，任一個 ``l`` 都
+# 關掉整組。替代畫面、滑鼠回報協定與滑鼠編碼各是一個群組
+_MOUSE_PROTOCOL_MODES = (1000, 1002, 1003)
+_MOUSE_ENCODING_MODES = (1006, 1016)
+_MODE_GROUPS: tuple[tuple[int, ...], ...] = (
+    _ALT_SCREEN_MODES,
+    _MOUSE_PROTOCOL_MODES,
+    _MOUSE_ENCODING_MODES,
+)
+# 軟重設（``CSI ! p``）會恢復預設的模式；不動替代畫面與滑鼠模式
+_SOFT_RESET_MODES = (1, 7, 25, 1004, 2004)
 _TRACKED_MODES = frozenset(
-    {1, 7, 25, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, *_ALT_SCREEN_MODES}
+    {
+        1,
+        7,
+        25,
+        1000,
+        1002,
+        1003,
+        1004,
+        1005,
+        1006,
+        1015,
+        1016,
+        2004,
+        *_ALT_SCREEN_MODES,
+    }
 )
 # 終端剛開啟時就是開著的模式（自動換行、顯示游標），其餘預設關閉
 _ON_BY_DEFAULT = frozenset({7, 25})
 
-# ``CSI ? n ; n h|l`` 切換模式；``ESC c`` 是整個終端重設。參數長度設上限：
-# 輸出來自容器裡的程式，不能讓一個超長的假序列拖慢比對或讓數字轉換失敗
-_MODE_SWITCH = re.compile(rb"\x1b\[\?([0-9;]{1,32})([hl])|\x1bc")
-# 結尾可能是被切開的模式序列前半段。同樣有長度上限：永遠不結束的序列不能一直被
-# 扣著不進緩衝
-_UNFINISHED_SWITCH = re.compile(rb"\x1b(?:\[(?:\?[0-9;]{0,32})?)?\Z")
+# ``CSI ? n ; n h|l`` 切換模式；``ESC c`` 是整個終端重設，``CSI ! p`` 是軟重設。
+# 參數長度設上限：輸出來自容器裡的程式，不能讓一個超長的假序列拖慢比對或
+# 讓數字轉換失敗
+_MODE_SWITCH = re.compile(rb"\x1b\[\?([0-9;]{1,32})([hl])|\x1bc|\x1b\[!p")
+# 結尾可能是被切開的模式序列前半段（軟重設的 ``ESC [ !`` 也是）。同樣有
+# 長度上限：永遠不結束的序列不能一直被扣著不進緩衝
+_UNFINISHED_SWITCH = re.compile(rb"\x1b(?:\[(?:\?[0-9;]{0,32}|!)?)?\Z")
 
 # 一次模式變化：(模式編號, 開或關)；None 代表整個終端重設
 _Change = tuple[int, bool] | None
@@ -99,9 +125,23 @@ class ReplayBuffer:
         for change in changes:
             if change is None:
                 self._head_modes.clear()
-            else:
-                mode, enabled = change
+                continue
+            mode, enabled = change
+            group = next(
+                (group for group in _MODE_GROUPS if mode in group), None
+            )
+            if group is None:
                 self._head_modes[mode] = enabled
+            elif enabled:
+                # 後設的蓋掉先設的：同組只留最後設的那一個
+                for other in group:
+                    if other != mode:
+                        self._head_modes.pop(other, None)
+                self._head_modes[mode] = True
+            else:
+                # 任一個關閉都關掉整組
+                for other in group:
+                    self._head_modes.pop(other, None)
 
     def _restore_modes(self) -> bytes:
         # 替代畫面先切，其他模式才會設在正確的那一個畫面上
@@ -119,6 +159,11 @@ def _changes_of(match: re.Match[bytes]) -> list[_Change]:
     """一個序列帶來的模式變化；不追蹤的模式回空串列。"""
     numbers, action = match.group(1), match.group(2)
     if numbers is None:
+        if match.group(0) == b"\x1b[!p":
+            # 軟重設只把這些模式設回預設；替代畫面與滑鼠模式不受影響
+            return [
+                (mode, mode in _ON_BY_DEFAULT) for mode in _SOFT_RESET_MODES
+            ]
         return [None]
     enabled = action == b"h"
     return [

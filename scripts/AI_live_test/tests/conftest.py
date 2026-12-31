@@ -5,6 +5,7 @@
 
 import asyncio
 import inspect
+import os
 import sys
 from pathlib import Path
 
@@ -23,6 +24,25 @@ def pytest_pyfunc_call(pyfuncitem):
     }
     asyncio.run(pyfuncitem.obj(**kwargs))
     return True
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ai_api_process_environment(monkeypatch):
+    """離線健檢測試只用暫存 env 檔，不吃開發者行程環境裡的真金鑰。
+
+    ``load_local_values`` 會讓行程環境的 ``CCAI_API_KEY_*`` 與
+    ``AI_API_PUBLIC_BASE_URL`` 覆蓋 env 檔的值；若不隔離，匯出過
+    這些變數的 shell 會讓假代理回 401、或讓原本只有一把金鑰的
+    測試因環境補出金鑰而不再觸發「至少兩把」的設定錯誤。
+    """
+    for name in list(os.environ):
+        if name.startswith("CCAI_API_KEY_") or name in {
+            "AI_API_PUBLIC_BASE_URL",
+            "AI_API_CAPACITY",
+            "AI_API_SEATS",
+        }:
+            monkeypatch.delenv(name, raising=False)
+    yield
 
 
 @pytest.fixture(autouse=True)

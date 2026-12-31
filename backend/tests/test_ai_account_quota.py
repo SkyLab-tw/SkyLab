@@ -660,4 +660,8 @@ async def test_failed_reload_keeps_the_last_model_limits(
 
 
 def test_core_settings_has_no_legacy_rate_limit() -> None:
-    assert not hasattr(core_settings, "ai_api_rate_limit_per_minute")
+    # Settings 的欄位一律大寫，屬性存取也區分大小寫：只檢查小寫名稱永遠
+    # 通過。改以不分大小寫比對欄位名稱，舊設定用任何大小寫加回都會被擋下。
+    field_names = {name.upper() for name in type(core_settings).model_fields}
+    assert "AI_API_RATE_LIMIT_PER_MINUTE" not in field_names
+    assert not hasattr(core_settings, "AI_API_RATE_LIMIT_PER_MINUTE")

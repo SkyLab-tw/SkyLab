@@ -23,6 +23,7 @@ from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from types import SimpleNamespace
 from typing import Any, Literal, ParamSpec, TypeVar
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
@@ -41,7 +42,9 @@ from app.exceptions import (
     NotFoundError,
     PermissionDeniedError,
     ProxmoxError,
+    PveTaskFailedError,
 )
+from app.infrastructure.proxmox.operations import PAUSED_QMP_STATES
 from app.infrastructure.worker import background_tasks
 from app.models import (
     AuditAction,
@@ -79,6 +82,7 @@ from app.services.resource.access import (
     ensure_not_in_recycle_bin,
     require_resource_management,
 )
+from app.services.security import mining_guard
 from app.services.user import audit_service
 from app.services.vm import (
     gpu_change_guard,
@@ -397,11 +401,6 @@ def _resource_index() -> dict[int, tuple[str, str | None]]:
     return index
 
 
-def _resource_names() -> dict[int, str]:
-    """vmid → 機器名稱。"""
-    return {vmid: name for vmid, (name, _node) in _resource_index().items()}
-
-
 def _to_public_list(
     requests: list[Any],
     *,
@@ -412,7 +411,12 @@ def _to_public_list(
     labels = _gpu_labels(requests)
     public: list[SpecChangeRequestPublic] = []
     for request in requests:
-        name, node = index.get(request.vmid, ("", None))
+        # 用 resource_vmid 查：機器刪除後 resource_vmid 是 NULL，vmid 會被新機器
+        # 沿用，拿 vmid 查清單會把別人機器的名稱與節點填進舊申請。
+        if getattr(request, "resource_vmid", None) is None:
+            name, node = "", None
+        else:
+            name, node = index.get(request.resource_vmid, ("", None))
         public.append(
             _to_public(
                 request,
@@ -481,6 +485,53 @@ def _require_gpu_adjustable_resource(*, session: Session, vmid: int) -> Resource
     return resource
 
 
+def _require_registered_resource(*, session: Session, vmid: int) -> Resource:
+    """一般規格／延期申請也只收有登記在平台的機器。
+
+    管理員不經資料列就通過權限檢查，未登記的機器若放行，申請單的
+    ``resource_vmid`` 會是 None、核准時只能回「機器已刪除」。
+    """
+    _reject_fixed_spec_resource(session=session, vmid=vmid)
+    resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
+    if resource is None:
+        raise BadRequestError(t("spec_change.not_registered"))
+    return resource
+
+
+def _validate_change_type_fields(request_in: SpecChangeRequestCreate) -> None:
+    """單項類型只帶自己的欄位，延期不夾帶規格（schema 已擋，送單再驗一次）。"""
+    if request_in.change_type == SpecChangeType.expiry and (
+        request_in.requested_cpu is not None
+        or request_in.requested_memory is not None
+        or request_in.requested_disk is not None
+    ):
+        raise BadRequestError(t("spec_change.expiry_with_spec_fields"))
+    if request_in.change_type == SpecChangeType.cpu and (
+        request_in.requested_memory is not None
+        or request_in.requested_disk is not None
+    ):
+        raise BadRequestError(t("spec_change.single_type_only"))
+    if request_in.change_type == SpecChangeType.memory and (
+        request_in.requested_cpu is not None or request_in.requested_disk is not None
+    ):
+        raise BadRequestError(t("spec_change.single_type_only"))
+    if request_in.change_type == SpecChangeType.disk and (
+        request_in.requested_cpu is not None
+        or request_in.requested_memory is not None
+    ):
+        raise BadRequestError(t("spec_change.single_type_only"))
+
+
+def _ensure_disk_current_known(
+    *, requested_disk: int | None, current_disk: int | None, vmid: int
+) -> None:
+    """有申請磁碟但讀不到目前大小就擋下：增量算不出來，套用必定失敗。"""
+    if requested_disk is not None and current_disk is None:
+        raise BadRequestError(
+            t("spec_change.disk_current_unknown_request", vmid=vmid)
+        )
+
+
 # 到期日最多一次延到一年後，超過的交給管理員直接改
 EXPIRY_MAX_EXTENSION_DAYS = 366
 
@@ -496,7 +547,9 @@ def _validate_expiry_request(
     """
     resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
     window_request = expiry_service.window_request(session, vmid)
-    current_expiry = expiry_service.effective_expiry(resource, window_request)
+    current_expiry = expiry_service.effective_expiry(
+        resource, window_request, request_in.timezone
+    )
     # 顯卡預約送單時就檢查，規則和核准時（extend／remove）同一套，見
     # expiry_service.ensure_expiry_request_gpu_free；要排除的是這台自己的申請，
     # 不論它有沒有結束時間，所以傳 machine_request 而不是 window_request
@@ -512,13 +565,14 @@ def _validate_expiry_request(
             request=own_request,
             expiry_date=expiry_date,
             requested=None,
+            tz=request_in.timezone,
         )
         return current_expiry
 
     requested = request_in.requested_expiry_date
     if requested is None:
         raise BadRequestError(t("spec_change.expiry_value_required"))
-    today = datetime.now(timezone.utc).date()
+    today = _today_in_tz(request_in.timezone)
     if requested <= today:
         raise BadRequestError(t("spec_change.expiry_must_be_future"))
     if current_expiry is not None and requested <= current_expiry:
@@ -535,8 +589,20 @@ def _validate_expiry_request(
         request=own_request,
         expiry_date=expiry_date,
         requested=requested,
+        tz=request_in.timezone,
     )
     return current_expiry
+
+
+def _today_in_tz(tz: str | None) -> date:
+    """操作者（送單的申請人或核准者）當地的今天；不帶時區以 UTC 計（比照 ``expiry_service._zone``）。"""
+    if tz is None:
+        return datetime.now(timezone.utc).date()
+    try:
+        zone = ZoneInfo(tz)
+    except (KeyError, ValueError, OSError) as exc:
+        raise BadRequestError(t("availability.invalid_timezone")) from exc
+    return datetime.now(timezone.utc).astimezone(zone).date()
 
 
 def _apply_expiry_extension(
@@ -547,11 +613,19 @@ def _apply_expiry_extension(
     兩個時鐘怎麼動見 ``expiry_service.extend`` / ``expiry_service.remove``；``tz`` 是
     核准者的時區，申請的日期以他當地的那一天計。
     """
+    if not getattr(db_request, "requested_no_expiry", False):
+        requested = getattr(db_request, "requested_expiry_date", None)
+        if requested is None:
+            raise BadRequestError(t("spec_change.expiry_value_required"))
+        # 送單到核准之間日期可能已過：核准時再以核准者當地的今天比一次，
+        # 過期的延期不能寫成已套用（end_at／expiry_date 會被設成過去的時間）。
+        if requested <= _today_in_tz(tz):
+            raise BadRequestError(t("spec_change.expiry_must_be_future"))
     resource = session.get(Resource, db_request.resource_vmid)
     if resource is None:
         raise BadRequestError(t("spec_change.resource_gone_review"))
     if getattr(db_request, "requested_no_expiry", False):
-        expiry_service.remove(session, resource)
+        expiry_service.remove(session, resource, tz)
     else:
         expiry_service.extend(session, resource, db_request.requested_expiry_date, tz)
 
@@ -573,7 +647,7 @@ def create(
     if request_in.change_type == SpecChangeType.gpu:
         _require_gpu_adjustable_resource(session=session, vmid=vmid)
     else:
-        _reject_fixed_spec_resource(session=session, vmid=vmid)
+        _require_registered_resource(session=session, vmid=vmid)
 
     # 同一台機器同時只能有一張處理中的申請：磁碟增量以建立時的快照計算，
     # 兩張都核准會疊加（A 100→200 套用後，B 100→150 再 +50 變 250）。
@@ -589,8 +663,14 @@ def create(
             session=session, request_in=request_in, user=user, resource_info=resource_info
         )
 
+    _validate_change_type_fields(request_in)
     node = resource_info["node"]
     specs = proxmox_service.get_current_specs(node, vmid, _rtype(resource_info))
+    _ensure_disk_current_known(
+        requested_disk=request_in.requested_disk,
+        current_disk=specs.get("disk"),
+        vmid=vmid,
+    )
 
     # 延長到期日／改成無期限：不動 Proxmox，只驗申請內容；核准時才改機器的到期
     current_expiry: date | None = None
@@ -1019,7 +1099,7 @@ def review(
         raise NotFoundError(t("spec_change.not_found"))
     if db_request.status != SpecChangeRequestStatus.pending:
         raise BadRequestError(
-            t("spec_change.already_reviewed", status=db_request.status.value)
+            t("spec_change.already_reviewed", status=_describe_status(db_request))
         )
     # schema 已擋非 approved/rejected，這裡是最後防線：以前送 pending 會走進
     # 駁回分支，狀態寫回待審卻蓋上審核人與「Rejected」稽核。
@@ -1052,10 +1132,22 @@ def review(
             is_expiry = (
                 getattr(db_request, "change_type", None) == SpecChangeType.expiry
             )
+            if is_expiry and (
+                db_request.requested_cpu is not None
+                or db_request.requested_memory is not None
+                or db_request.requested_disk is not None
+            ):
+                # 延期核准只改到期日、不寫規格；夾帶規格的舊單不能核准成「已套用」
+                raise BadRequestError(t("spec_change.expiry_with_spec_fields"))
             if _is_gpu(db_request):
                 gpu_note, current_node = _review_gpu_approval(session, db_request)
             elif not is_expiry:
                 db_request = _refresh_current_specs(session, db_request, strict=False)
+                _ensure_disk_current_known(
+                    requested_disk=db_request.requested_disk,
+                    current_disk=db_request.current_disk,
+                    vmid=db_request.vmid,
+                )
                 _check_quota_delta(session, db_request)
                 _check_node_capacity(session, db_request)
             db_request = spec_request_repo.update_spec_change_request_status(
@@ -1338,6 +1430,8 @@ def cancel(
     # decisions and would overwrite the original reviewer.  Keep the legacy
     # review_comment marker for older clients, but record cancellation separately.
     db_request.status = SpecChangeRequestStatus.cancelled
+    # 取消後不再重試套用，待開機標記也一併清掉。
+    db_request.apply_restart_pending = False
     db_request.review_comment = comment
     db_request.cancelled_by_id = user.id
     db_request.cancelled_at = now
@@ -1357,8 +1451,22 @@ def cancel(
     refreshed = spec_request_repo.get_spec_change_request_by_id(
         session=session, request_id=db_request.id
     )
+    # 比照清單：用 resource_vmid 查機器名稱與節點（機器已刪時 resource_vmid
+    # 是 None，不查，避免拿 vmid 把新機器的名稱填進舊申請）。
+    resource_name: str | None = None
+    current_node: str | None = None
+    if getattr(refreshed, "resource_vmid", None) is not None:
+        name, node = _resource_index().get(
+            refreshed.resource_vmid, ("", None)
+        )
+        resource_name = name or None
+        current_node = node
     return _to_public(
-        refreshed, session=session, viewer_is_admin=is_admin(user)
+        refreshed,
+        session=session,
+        viewer_is_admin=is_admin(user),
+        resource_name=resource_name,
+        current_node=current_node,
     )
 
 
@@ -1422,6 +1530,12 @@ def apply(
         raise BadRequestError(t("spec_change.resource_gone_apply"))
     # Recheck at the execution boundary, not only when the request was created.
     _reject_fixed_spec_resource(session=session, vmid=db_request.resource_vmid)
+    # 因疑似挖礦被扣住的機器只有管理員能套用。套用不會讓暫停中的 VM 恢復執行（PVE
+    # 不接受對它關機），擋在這裡是讓擁有者直接看到要等管理員審核，也不改動管理員
+    # 還沒看過的設定；所以只放大磁碟、線上調整 LXC 也一樣擋
+    mining_guard.ensure_start_allowed(
+        session, db_request.resource_vmid, actor_id=user.id
+    )
     task_id = _apply_task_id(db_request.id)
     if background_tasks.is_active(task_id):
         raise ConflictError(t("spec_change.apply_in_progress"))
@@ -1438,6 +1552,11 @@ def apply(
     else:
         db_request = _refresh_current_specs(
             session, db_request, resource_info=resource_info, strict=True
+        )
+        _ensure_disk_current_known(
+            requested_disk=db_request.requested_disk,
+            current_disk=db_request.current_disk,
+            vmid=db_request.vmid,
         )
         # 核准到套用之間使用者可能又拿到新機器，套用才是真正消耗資源的時點
         _check_quota_delta(session, db_request)
@@ -1554,24 +1673,49 @@ def _snapshot(db_request: Any) -> SimpleNamespace:
         requested_disk=db_request.requested_disk,
         target_node=getattr(db_request, "target_node", None),
         target_storage=getattr(db_request, "target_storage", None),
+        apply_restart_pending=getattr(db_request, "apply_restart_pending", False),
         requested_gpus=_requested_gpu_specs(db_request) if is_gpu else [],
     )
+
+
+def _poll_until_stopped(
+    node: str, vmid: int, resource_type: ResourceType, timeout: float
+) -> tuple[bool, Exception | None]:
+    """輪詢到 stopped；回傳（是否停下，最後一次狀態查詢的例外）。
+
+    單次狀態查詢失敗只記 WARNING 並繼續輪詢（刻意容忍短暫失敗），不能當成已
+    停止；最後一次例外留給呼叫端在逾時時區分「真的還在執行」與「查不到狀態」。
+    """
+    deadline = time.monotonic() + timeout
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
+        time.sleep(_POLL_INTERVAL_SECONDS)
+        try:
+            status = proxmox_service.get_status(node, vmid, resource_type)
+        except Exception as exc:
+            last_error = exc
+            logger.warning(
+                "Status poll failed for %s %s while waiting for stop: %s",
+                resource_type,
+                vmid,
+                exc,
+            )
+            continue
+        # 查詢成功代表狀態端點已回應：即使還在執行，也要清掉先前的例外，
+        # 讓回傳值只反映最後一次查詢，而不是等待期間發生過的任何一次失敗。
+        last_error = None
+        if str(status.get("status") or "").lower() == "stopped":
+            return True, None
+    return False, last_error
 
 
 def _wait_until_stopped(
     node: str, vmid: int, resource_type: ResourceType, timeout: float
 ) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        time.sleep(_POLL_INTERVAL_SECONDS)
-        try:
-            status = proxmox_service.get_status(node, vmid, resource_type)
-        except Exception:
-            logger.debug("Waiting for %s %s to stop: status check failed", resource_type, vmid)
-            continue
-        if str(status.get("status") or "").lower() == "stopped":
-            return True
-    return False
+    stopped, _last_error = _poll_until_stopped(
+        node, vmid, resource_type, timeout
+    )
+    return stopped
 
 
 def _assert_apply_lease(vmid: int) -> None:
@@ -1581,19 +1725,98 @@ def _assert_apply_lease(vmid: int) -> None:
         ensure_not_in_recycle_bin(session=session, vmid=vmid)
 
 
+def _ensure_not_paused(vmid: int, status: dict[str, Any]) -> None:
+    """要關機才能套用時，暫停中的 VM 先擋下並說明該怎麼做。
+
+    它的 ``status`` 仍是 ``running``，照一般流程會送出關機，被 PVE 當場拒絕，申請單上
+    只留下一句 PVE 的英文原文。反挖礦暫停的 VM 就是這種狀態。
+    """
+    if status.get("qmpstatus") in PAUSED_QMP_STATES:
+        raise ConflictError(t("spec_change.machine_paused", vmid=vmid))
+
+
 def _ensure_stopped(node: str, vmid: int, resource_type: ResourceType) -> None:
-    """優雅關機，逾時強制斷電；仍停不下來就放棄（不能在開機狀態下改 QEMU 規格）。"""
+    """優雅關機，逾時強制斷電；仍停不下來就放棄（不能在開機狀態下改 QEMU 規格）。
+
+    套用在租約內執行時 ``control("shutdown")`` 會等 PVE 關機任務結束：客體不理
+    ACPI 時任務以非 OK 結束（``PveTaskFailedError``，任務已確定結束），要先查一次
+    狀態、還沒停就走強制 ``stop``；任務等待逾時（``TimeoutError``，任務可能還在
+    跑）則只再等它停下，不送強制 ``stop``。其他例外照舊往上拋。
+    """
     _assert_apply_lease(vmid)
-    proxmox_service.control(node, vmid, resource_type, "shutdown")
-    if _wait_until_stopped(node, vmid, resource_type, SHUTDOWN_TIMEOUT_SECONDS):
+    try:
+        proxmox_service.control(node, vmid, resource_type, "shutdown")
+    except PveTaskFailedError as exc:
+        logger.warning(
+            "Graceful shutdown task of %s %s ended with failure (%s); "
+            "checking status before forcing stop",
+            resource_type,
+            vmid,
+            exc,
+        )
+    except TimeoutError as exc:
+        logger.warning(
+            "Graceful shutdown of %s %s timed out while waiting for the task "
+            "(%s); waiting for it to stop",
+            resource_type,
+            vmid,
+            exc,
+        )
+        stopped, _last_error = _poll_until_stopped(
+            node, vmid, resource_type, SHUTDOWN_TIMEOUT_SECONDS
+        )
+        if stopped:
+            if operation_lease_service.has_unresolved_tasks():
+                # 任務逾時仍可能在 PVE 上執行，租約內的後續寫入都會被擋下；
+                # 直接回傳會讓套用誤報成功。說明原因並保留待開機標記，
+                # 等任務結束後重試時機器會自動開回來。
+                raise ProxmoxError(
+                    t("spec_change.shutdown_task_unresolved", vmid=vmid)
+                ) from exc
+            return
+        logger.error(
+            "Graceful shutdown task of %s %s still running after wait: %s",
+            resource_type,
+            vmid,
+            exc,
+        )
+        raise ProxmoxError(t("spec_change.stop_timeout", vmid=vmid)) from exc
+    stopped, last_error = _poll_until_stopped(
+        node, vmid, resource_type, SHUTDOWN_TIMEOUT_SECONDS
+    )
+    if stopped:
         return
+    if last_error is not None:
+        logger.error(
+            "Status checks kept failing while waiting for %s %s to stop: %s",
+            resource_type,
+            vmid,
+            last_error,
+        )
     logger.warning(
         "Graceful shutdown of %s %s timed out; forcing stop", resource_type, vmid
     )
     _assert_apply_lease(vmid)
     proxmox_service.control(node, vmid, resource_type, "stop")
-    if _wait_until_stopped(node, vmid, resource_type, STOP_TIMEOUT_SECONDS):
+    stopped, last_error = _poll_until_stopped(
+        node, vmid, resource_type, STOP_TIMEOUT_SECONDS
+    )
+    if stopped:
         return
+    if last_error is not None:
+        logger.error(
+            "Status checks kept failing after forcing %s %s to stop: %s",
+            resource_type,
+            vmid,
+            last_error,
+        )
+        raise ProxmoxError(
+            t(
+                "spec_change.stop_status_unknown",
+                vmid=vmid,
+                error=_unexpected_error_text(last_error),
+            )
+        )
     raise ProxmoxError(t("spec_change.stop_timeout", vmid=vmid))
 
 
@@ -1678,11 +1901,25 @@ def _check_background_apply(request: Any, user_id: uuid.UUID) -> None:
             raise NotFoundError(t("spec_change.not_found"))
         if current.status != SpecChangeRequestStatus.approved:
             raise ConflictError(t("spec_change.apply_in_progress"))
+        if current.applied_at is not None:
+            # 另一副本已套用完（mark_spec_change_applied 不改 status，
+            # 仍是 approved）；舊任務不能再動 PVE。
+            raise BadRequestError(t("spec_change.already_applied"))
+        expected_started = normalize_datetime(
+            getattr(request, "apply_started_at", None)
+        )
+        current_started = normalize_datetime(current.apply_started_at)
+        if expected_started is None or current_started != expected_started:
+            # 這次任務排隊時的 apply_started_at 已不是最新一次（重按套用
+            # 寫了新的時間）：照舊快照執行會重複套用。
+            raise ConflictError(t("spec_change.apply_in_progress"))
         if current.resource_vmid != request.vmid:
             raise BadRequestError(t("spec_change.resource_gone_apply"))
         resource = _get_apply_resource(session, request.vmid)
         _reject_fixed_spec_resource(session=session, vmid=request.vmid)
         _check_apply_actor(session, current, resource, user_id)
+        # 按下套用之後機器才被暫停：這裡已在租約內，一般規格與顯卡調整都會經過
+        mining_guard.ensure_start_allowed(session, request.vmid, actor_id=user_id)
 
 
 def _finalize_apply_failure(
@@ -1756,6 +1993,18 @@ def _run_apply(
         raise
 
 
+def _mark_restart_pending(request_id: uuid.UUID, pending: bool) -> None:
+    """把待開機標記寫進申請單並提交（獨立 session）。
+
+    送出關機之前先寫 ``True``，行程中斷後重試時區域變數已不見，仍可由標記
+    加目前電源狀態決定結束後要不要開機。寫不進去就往上拋，呼叫端不會送出
+    關機。"""
+    with _open_session() as session:
+        spec_request_repo.set_spec_change_apply_restart_pending(
+            session=session, request_id=request_id, pending=pending
+        )
+
+
 def _run_apply_locked(
     request_id: uuid.UUID,
     request: Any,
@@ -1775,37 +2024,118 @@ def _run_apply_locked(
 
     power_cycle = False
     stopped_by_us = False
+    was_running = False
+    restart_pending = bool(getattr(request, "apply_restart_pending", False))
     try:
         status = proxmox_service.get_status(node, vmid, resource_type)
         was_running = str(status.get("status") or "").lower() == "running"
-        power_cycle = needs_power_cycle(resource_type, was_running, request)
-        if power_cycle:
-            _ensure_stopped(node, vmid, resource_type)
+        shutdown_needed = needs_power_cycle(resource_type, was_running, request)
+        # 上一次套用已把機器關掉、標記還在（中斷或開機失敗）：現在是關的就
+        # 不用再關，但套用完要開回來。使用者已把機器開回來時（was_running）
+        # 不需再開機；這次沒有關機、也沒有標記時維持原本行為。
+        power_cycle = shutdown_needed or (restart_pending and not was_running)
+        if shutdown_needed:
+            _ensure_not_paused(vmid, status)
+            # 送出關機之前先把待開機寫進申請單並提交：行程中斷後重試時
+            # 區域變數已不見，靠標記加目前電源狀態決定結束後要不要開機。
+            _mark_restart_pending(request_id, True)
+            # 先把旗標設起來：_ensure_stopped 送出 shutdown 後才拋錯時
+            # （例如狀態查詢持續失敗），失敗路徑仍要嘗試開回來。
             stopped_by_us = True
+            _ensure_stopped(node, vmid, resource_type)
+        if getattr(request, "requested_disk", None) is not None:
+            # 磁碟增量以租約內的 PVE 現況重算，不能用排隊時抄的快照：
+            # 另一副本先套用過時，快照還是舊值，重跑會把磁碟多放大一次。
+            specs = proxmox_service.get_current_specs(node, vmid, resource_type)
+            request.current_disk = specs.get("disk")
         changes = _apply_spec_changes(db_request=request, resource_info=resource_info)
     except Exception as exc:
+        logger.error(
+            "Failed to apply spec change request %s for VMID %s",
+            request_id,
+            vmid,
+            exc_info=True,
+        )
+        original_exc = exc
         partial = exc if isinstance(exc, _PartialApplyError) else None
         if partial is not None:
             # 「全部失敗」與「只有磁碟失敗」對使用者是完全不同的處境
             error = t(
                 "spec_change.partial_applied_disk_failed",
                 applied="; ".join(partial.applied),
-                error=partial.cause,
+                error=_unexpected_error_text(partial.cause),
             )
         else:
-            error = str(exc)
-        if stopped_by_us:
-            # 是我們把機器關掉的，套用失敗也要把機器還給使用者
+            error = _unexpected_error_text(exc)
+        # 失敗後要不要開回來：這次把機器關掉，或上一次已關、標記還在且
+        # 入口時是關的。入口時已在跑（使用者已開回來）時標記不再需要。
+        restart_pending_after: bool | None = None
+        if stopped_by_us or (restart_pending and not was_running):
+            # 是我們把機器關掉的，套用失敗也要把機器還給使用者；先查狀態，
+            # 還在執行（例如 _ensure_stopped 還沒送出 shutdown 就失敗）就不重複開機。
             try:
-                _assert_apply_lease(vmid)
-                proxmox_service.control(node, vmid, resource_type, "start")
-                error += t("spec_change.restarted_after_failure")
-            except Exception as start_exc:
-                error += t(
-                    "spec_change.restart_failed_after_failure", error=start_exc
+                current_status = proxmox_service.get_status(
+                    node, vmid, resource_type
                 )
-        _finish_apply(request_id, user_id, vmid, error=error, partial=partial)
-        raise
+            except Exception:
+                logger.error(
+                    "Failed to read the power state of VMID %s on %s; "
+                    "starting it anyway",
+                    vmid,
+                    node,
+                    exc_info=True,
+                )
+                current_status = None
+            if current_status is not None and str(
+                current_status.get("status") or ""
+            ).lower() == "running":
+                restart_pending_after = False
+            elif operation_lease_service.has_unresolved_tasks():
+                # 未解決的 PVE 任務會讓租約擋下開機嘗試；不要接上
+                # 「作業正在進行中，請手動開機」的說明，保留待開機標記
+                # 給任務結束後的重試，屆時會自動開回來。
+                restart_pending_after = True
+            else:
+                try:
+                    _assert_apply_lease(vmid)
+                    proxmox_service.control(node, vmid, resource_type, "start")
+                    error += t("spec_change.restarted_after_failure")
+                    restart_pending_after = False
+                except Exception as start_exc:
+                    logger.error(
+                        "Failed to restart VMID %s on %s after its spec change "
+                        "failed",
+                        vmid,
+                        node,
+                        exc_info=True,
+                    )
+                    error += t(
+                        "spec_change.restart_failed_after_failure",
+                        error=_unexpected_error_text(start_exc),
+                    )
+                    # 還沒開回來：標記保留，重試時仍要開機。
+                    restart_pending_after = True
+        elif restart_pending and was_running:
+            restart_pending_after = False
+        try:
+            _finish_apply(
+                request_id,
+                user_id,
+                vmid,
+                error=error,
+                partial=partial,
+                restart_pending=restart_pending_after,
+            )
+        except Exception:
+            # 結果寫不進去（例如任務逾時留下未解決任務）時保留最初的錯誤，
+            # 不要讓後來的租約錯誤蓋掉真正的失敗原因。
+            logger.error(
+                "Failed to record apply failure for spec change request %s; "
+                "preserving the original error",
+                request_id,
+                exc_info=True,
+            )
+        raise original_exc
 
     warning: str | None = None
     if power_cycle:
@@ -1813,7 +2143,16 @@ def _run_apply_locked(
             _assert_apply_lease(vmid)
             proxmox_service.control(node, vmid, resource_type, "start")
         except Exception as exc:
-            warning = t("spec_change.applied_but_start_failed", error=exc)
+            logger.error(
+                "Failed to start VMID %s on %s after its spec change",
+                vmid,
+                node,
+                exc_info=True,
+            )
+            warning = t(
+                "spec_change.applied_but_start_failed",
+                error=_unexpected_error_text(exc),
+            )
     _finish_apply(
         request_id,
         user_id,
@@ -1854,7 +2193,11 @@ def _check_apply_result(
         user_id,
         allow_trashed_gpu=allow_trashed_gpu,
     )
-    operation_lease_service.ensure_current_owner(session, vmid)
+    # 結果寫回只檢查擁有者與期限：PVE 任務等待逾時留下的未解決任務不能擋住
+    # 寫回，否則已套用的申請會被記成失敗、原因也被後來的租約錯誤蓋掉。
+    operation_lease_service.ensure_current_owner(
+        session, vmid, allow_unresolved=True
+    )
 
 
 def _leased_result(func: Callable[P, None]) -> Callable[P, None]:
@@ -1867,6 +2210,16 @@ def _leased_result(func: Callable[P, None]) -> Callable[P, None]:
         if vmid is None:
             raise ValueError("vmid is required")
         with _open_session() as session:
+            if (
+                operation_lease_service.current_owner() is not None
+                and operation_lease_service.current_lease_vmid() == int(vmid)
+            ):
+                # 已在套用租約內：只續租、只檢查擁有者與期限。巢狀 lease()
+                # 會再檢查未解決任務，任務等待逾時時結果就寫不進去。
+                operation_lease_service.ensure_current_owner(
+                    session, int(vmid), allow_unresolved=True
+                )
+                return func(*args, **kwargs)
             with operation_lease_service.lease(
                 session,
                 int(vmid),
@@ -1889,9 +2242,14 @@ def _finish_apply(
     warning: str | None = None,
     power_cycled: bool = False,
     partial: _PartialApplyError | None = None,
+    restart_pending: bool | None = None,
 ) -> None:
     """背景任務寫回結果（獨立 session）。結果檢查與 lease 錯誤會往上拋；
     只有結果寫入本身的 DB 錯誤只記 log：規格已在 Proxmox 生效。
+
+    失敗時 ``restart_pending`` 決定待開機標記的寫法：已開回來或確認不該開
+    傳 ``False`` 清掉，開機失敗傳 ``True`` 保留給重試；未給時保留現值。
+    成功時標記由 ``mark_spec_change_applied`` 清掉。
     """
     if error is None:
         detail = (
@@ -1900,10 +2258,12 @@ def _finish_apply(
         )
         if warning:
             detail += f"; warning: {warning}"
-        logger.info(detail)
+            logger.warning(detail)
+        else:
+            logger.info(detail)
     else:
         detail = f"Failed to apply spec change request {request_id}: {error}"
-        logger.warning(detail)
+        logger.error(detail)
 
     with _open_session() as session:
         _check_apply_result(session, request_id, vmid, user_id)
@@ -1928,7 +2288,11 @@ def _finish_apply(
                         commit=False,
                     )
                 spec_request_repo.mark_spec_change_apply_failed(
-                    session=session, request_id=request_id, error=error, commit=False
+                    session=session,
+                    request_id=request_id,
+                    error=error,
+                    restart_pending=restart_pending,
+                    commit=False,
                 )
             audit_service.log_action(
                 session=session,
@@ -1966,11 +2330,20 @@ def _run_gpu_apply(
     node = str(resource_info["node"])
     resource_type = _rtype(resource_info)
     stopped_by_us = False
+    was_running = False
+    restart_pending = bool(getattr(request, "apply_restart_pending", False))
     try:
         status = proxmox_service.get_status(node, vmid, resource_type)
-        if str(status.get("status") or "").lower() == "running":
-            _ensure_stopped(node, vmid, resource_type)
+        was_running = str(status.get("status") or "").lower() == "running"
+        if was_running:
+            _ensure_not_paused(vmid, status)
+            # 送出關機之前先把待開機寫進申請單並提交：行程中斷後重試時
+            # 區域變數已不見，靠標記加目前電源狀態決定結束後要不要開機。
+            _mark_restart_pending(request_id, True)
+            # 先把旗標設起來：_ensure_stopped 送出 shutdown 後才拋錯時，
+            # 失敗路徑仍要嘗試開回來（_start_after_failure 會先查狀態）。
             stopped_by_us = True
+            _ensure_stopped(node, vmid, resource_type)
         _assert_apply_lease(vmid)
         runner_options: dict[str, Any] = {
             "node": node,
@@ -1984,6 +2357,7 @@ def _run_gpu_apply(
             runner_options["target_storage"] = request.target_storage
         result = gpu_change_runner.apply_gpu_change(**runner_options)
     except Exception as exc:
+        original_exc = exc
         if isinstance(exc, GpuApplyError):
             error, where = str(exc), exc.node
         else:
@@ -1994,14 +2368,37 @@ def _run_gpu_apply(
                 exc_info=True,
             )
             error, where = _unexpected_error_text(exc), node
-        if stopped_by_us:
+        # 失敗後要不要開回來：這次把機器關掉，或上一次已關、標記還在且
+        # 入口時是關的。入口時已在跑（使用者已開回來）時標記不再需要。
+        restart_pending_after: bool | None = None
+        if stopped_by_us or (restart_pending and not was_running):
             # 是我們把機器關掉的，套用失敗也要把機器還給使用者
-            error += _start_after_failure(where, vmid, resource_type)
-        _finish_gpu_apply(request_id, user_id, vmid, error=error)
-        raise
+            suffix, restart_pending_after = _start_after_failure(
+                where, vmid, resource_type
+            )
+            error += suffix
+        elif restart_pending and was_running:
+            restart_pending_after = False
+        try:
+            _finish_gpu_apply(
+                request_id,
+                user_id,
+                vmid,
+                error=error,
+                restart_pending=restart_pending_after,
+            )
+        except Exception:
+            # 結果寫不進去時保留最初的錯誤，不要讓後來的租約錯誤蓋掉原因。
+            logger.error(
+                "Failed to record GPU apply failure for spec change request %s; "
+                "preserving the original error",
+                request_id,
+                exc_info=True,
+            )
+        raise original_exc
 
     warning: str | None = None
-    if stopped_by_us:
+    if stopped_by_us or (restart_pending and not was_running):
         warning = _start_after_apply(result.node, vmid, resource_type)
     _finish_gpu_apply(request_id, user_id, vmid, result=result, warning=warning)
 
@@ -2047,15 +2444,21 @@ def _start_after_apply(node: str, vmid: int, resource_type: ResourceType) -> str
             node,
             exc_info=True,
         )
-        return t("spec_change.applied_but_start_failed", error=exc)
+        return t(
+            "spec_change.applied_but_start_failed", error=_unexpected_error_text(exc)
+        )
     return None
 
 
-def _start_after_failure(node: str, vmid: int, resource_type: ResourceType) -> str:
-    """套用失敗、機器是我們關的：開回來。回傳要接在錯誤訊息後面的說明。
+def _start_after_failure(
+    node: str, vmid: int, resource_type: ResourceType
+) -> tuple[str, bool]:
+    """套用失敗、機器是我們關的：開回來。回傳（要接在錯誤訊息後面的說明、
+    還待不待開機）。
 
     回收桶裡的機器不開（只記 ERROR）；已經在跑（例如套用途中被別人開機）就不再
-    送開機、也不接任何字。
+    送開機、也不接任何字。開回來成功、已在跑或確認在回收桶時待開機標記清掉；
+    開機失敗或查不到回收桶狀態時標記保留，給重試。
     """
     try:
         trashed = _is_trashed_for_start(vmid)
@@ -2065,16 +2468,19 @@ def _start_after_failure(node: str, vmid: int, resource_type: ResourceType) -> s
             vmid,
             exc_info=True,
         )
-        return t(
-            "spec_change.restart_failed_after_failure",
-            error=_unexpected_error_text(exc),
+        return (
+            t(
+                "spec_change.restart_failed_after_failure",
+                error=_unexpected_error_text(exc),
+            ),
+            True,
         )
     if trashed:
         logger.error(
             "Not starting VMID %s after its GPU change failed: it is in the recycle bin",
             vmid,
         )
-        return ""
+        return "", False
     try:
         status = proxmox_service.get_status(node, vmid, resource_type)
     except Exception:
@@ -2089,7 +2495,11 @@ def _start_after_failure(node: str, vmid: int, resource_type: ResourceType) -> s
             logger.info(
                 "VMID %s on %s is already running after its GPU change failed", vmid, node
             )
-            return ""
+            return "", False
+    if operation_lease_service.has_unresolved_tasks():
+        # 未解決的 PVE 任務會讓租約擋下開機嘗試；不接矛盾的說明，
+        # 保留待開機標記給任務結束後的重試。
+        return "", True
     try:
         _assert_apply_lease(vmid)
         proxmox_service.control(node, vmid, resource_type, "start")
@@ -2100,8 +2510,14 @@ def _start_after_failure(node: str, vmid: int, resource_type: ResourceType) -> s
             node,
             exc_info=True,
         )
-        return t("spec_change.restart_failed_after_failure", error=exc)
-    return t("spec_change.restarted_after_failure")
+        return (
+            t(
+                "spec_change.restart_failed_after_failure",
+                error=_unexpected_error_text(exc),
+            ),
+            True,
+        )
+    return t("spec_change.restarted_after_failure"), False
 
 
 @_leased_result
@@ -2113,8 +2529,12 @@ def _finish_gpu_apply(
     result: GpuApplyResult | None = None,
     error: str | None = None,
     warning: str | None = None,
+    restart_pending: bool | None = None,
 ) -> None:
     """顯卡調整寫回結果（獨立 session）。``result`` 與 ``error`` 恰好給一個。
+
+    失敗時 ``restart_pending`` 的語意同 ``_finish_apply``；成功時標記由
+    ``mark_spec_change_applied`` 清掉。
 
     「目前」那一側不改，維持調整前的樣子（歷史紀錄看得出從什麼改成什麼）。申請
     申請已被作廢或 lease 已轉移時會擋下結果寫入，避免蓋掉較新的操作狀態；
@@ -2152,6 +2572,7 @@ def _finish_gpu_apply(
                     session=session,
                     request_id=request_id,
                     error=str(error),
+                    restart_pending=restart_pending,
                     commit=False,
                 )
             audit_service.log_action(
@@ -2190,6 +2611,10 @@ def _apply_spec_changes(
 
         if db_request.requested_cpu is not None:
             config_params["cores"] = db_request.requested_cpu
+            if resource_type == "qemu":
+                # cores 是每個 socket 的核心數；不把 sockets 重置為 1，
+                # 多 socket 的機器實際 vCPU 會變成 requested × sockets。
+                config_params["sockets"] = 1
             changes.append(
                 f"CPU: {db_request.current_cpu} -> {db_request.requested_cpu} cores"
             )
@@ -2211,14 +2636,15 @@ def _apply_spec_changes(
             try:
                 # Proxmox resize 只接受「增量」。current_disk 解析失敗（None）時
                 # 不能把 requested 整個當增量套上去，那會把磁碟擴成
-                # current + requested；增量 <= 0（combined 類型建立時未驗證）
-                # 也必須擋下。
+                # current + requested；增量 < 0 也必須擋下。增量 == 0 代表
+                # 磁碟已是目標大小（例如上一次 resize 已完成、只是結果沒
+                # 寫回），重試時略過 resize 並照常回報成功，不要再報錯。
                 if db_request.current_disk is None:
                     raise ProxmoxError(
                         t("spec_change.disk_current_unknown", vmid=db_request.vmid)
                     )
                 disk_increase = db_request.requested_disk - db_request.current_disk
-                if disk_increase <= 0:
+                if disk_increase < 0:
                     raise ProxmoxError(
                         t(
                             "spec_change.disk_increase_only_detail",
@@ -2226,20 +2652,21 @@ def _apply_spec_changes(
                             requested=db_request.requested_disk,
                         )
                     )
-                size_param = f"+{disk_increase}G"
-                # 放大的是主磁碟，和 current_disk 讀的是同一顆：VM 的開機磁碟
-                # 不一定是 scsi0（Windows 沒裝 VirtIO 驅動時常見 sata0／ide0）
-                disk_name = proxmox_service.main_disk_key(
-                    node, db_request.vmid, resource_type
-                )
-                if disk_name is None:
-                    raise ProxmoxError(
-                        t("spec_change.boot_disk_not_found", vmid=db_request.vmid)
+                if disk_increase > 0:
+                    size_param = f"+{disk_increase}G"
+                    # 放大的是主磁碟，和 current_disk 讀的是同一顆：VM 的開機磁碟
+                    # 不一定是 scsi0（Windows 沒裝 VirtIO 驅動時常見 sata0／ide0）
+                    disk_name = proxmox_service.main_disk_key(
+                        node, db_request.vmid, resource_type
                     )
-                _assert_apply_lease(int(db_request.vmid))
-                proxmox_service.resize_disk(
-                    node, db_request.vmid, resource_type, disk_name, size_param
-                )
+                    if disk_name is None:
+                        raise ProxmoxError(
+                            t("spec_change.boot_disk_not_found", vmid=db_request.vmid)
+                        )
+                    _assert_apply_lease(int(db_request.vmid))
+                    proxmox_service.resize_disk(
+                        node, db_request.vmid, resource_type, disk_name, size_param
+                    )
             except Exception as exc:
                 if not config_applied:
                     raise
@@ -2260,9 +2687,15 @@ def _apply_spec_changes(
         return changes
     except (ProxmoxError, NotFoundError, _PartialApplyError):
         raise
+    except SQLAlchemyError:
+        # 資料庫錯誤的原文（SQL、主機）只留在 log，往上原樣拋出，
+        # 由 _run_apply_locked 用 _unexpected_error_text 換成類別名稱。
+        raise
     except Exception as e:
-        logger.error(f"Failed to apply spec changes: {e}")
-        raise ProxmoxError(t("spec_change.apply_failed", error=e))
+        logger.error("Failed to apply spec changes: %s", e, exc_info=True)
+        raise ProxmoxError(
+            t("spec_change.apply_failed", error=_unexpected_error_text(e))
+        )
 
 
 # ---------------------------------------------------------------------------

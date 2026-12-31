@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
+from app.core.request_context import RequestContext, set_request_context
 from app.exceptions import (
     BadRequestError,
     GatewayTimeoutError,
@@ -141,6 +142,45 @@ def test_request_success_false_with_message(monkeypatch: pytest.MonkeyPatch) -> 
         CloudflareAPIClient(api_token="t")._request("GET", "/x")
 
 
+def test_request_non_ascii_api_token_is_bad_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Token 尾端夾帶零寬空白（U+200B）時，httpx 以 ASCII 編碼
+    # Authorization 標頭會拋 UnicodeEncodeError；要轉成 400 而不是 500。
+    _install(monkeypatch, _json(200, {"success": True, "result": []}))
+    with pytest.raises(BadRequestError) as exc_info:
+        CloudflareAPIClient(api_token="tok\u200b")._request("GET", "/x")
+    assert exc_info.value.status_code == 400
+    assert "零寬空白" in exc_info.value.message
+
+
+def test_request_timeout_message_follows_request_language(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    _install(monkeypatch, _boom)
+    set_request_context(RequestContext(language="en"))
+    try:
+        with pytest.raises(GatewayTimeoutError, match="The Cloudflare API timed out"):
+            CloudflareAPIClient(api_token="t")._request("GET", "/x")
+    finally:
+        set_request_context(RequestContext())
+
+
+def test_request_error_fallback_message_follows_request_language(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, lambda _r: httpx.Response(400, text=""))
+    set_request_context(RequestContext(language="ja"))
+    try:
+        with pytest.raises(
+            BadRequestError, match="Cloudflare API へのリクエストに失敗しました"
+        ):
+            CloudflareAPIClient(api_token="t")._request("GET", "/x")
+    finally:
+        set_request_context(RequestContext())
+
+
 # ---------------------------------------------------------------- endpoints
 
 
@@ -156,13 +196,32 @@ def test_verify_token_bad_result(monkeypatch: pytest.MonkeyPatch) -> None:
         CloudflareAPIClient(api_token="t").verify_token()
 
 
+def test_verify_token_bad_result_message_follows_request_language(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, _json(200, {"success": True, "result": None}))
+    set_request_context(RequestContext(language="en"))
+    try:
+        with pytest.raises(
+            UpstreamServiceError,
+            match="The Cloudflare token verification result is in an unexpected format",
+        ):
+            CloudflareAPIClient(api_token="t").verify_token()
+    finally:
+        set_request_context(RequestContext())
+
+
 def test_list_zones(monkeypatch: pytest.MonkeyPatch) -> None:
     seen = _install(monkeypatch, _json(200, {"success": True, "result": []}))
     out = CloudflareAPIClient(api_token="t").list_zones(
         page=1, per_page=20, search="ex", status=None
     )
     assert out["result"] == []
-    assert dict(seen[0].url.params) == {"page": "1", "per_page": "20", "name": "ex"}
+    assert dict(seen[0].url.params) == {
+        "page": "1",
+        "per_page": "20",
+        "name.contains": "ex",
+    }
 
 
 def test_get_zone(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -210,6 +269,54 @@ def test_list_dns_records(monkeypatch: pytest.MonkeyPatch) -> None:
         "per_page": "5",
         "type": "A",
         "proxied": "false",
+    }
+
+
+def test_list_zones_exact_name_uses_name_exact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _install(monkeypatch, _json(200, {"success": True, "result": []}))
+    CloudflareAPIClient(api_token="t").list_zones(
+        page=1, per_page=20, search="ex", status=None, exact_name="example.com"
+    )
+    assert dict(seen[0].url.params) == {
+        "page": "1",
+        "per_page": "20",
+        "name.exact": "example.com",
+    }
+
+
+def test_list_dns_records_search_uses_name_contains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _install(monkeypatch, _json(200, {"success": True, "result": []}))
+    CloudflareAPIClient(api_token="t").list_dns_records(
+        zone_id="z", page=1, per_page=50, search="www", record_type=None, proxied=None
+    )
+    assert dict(seen[0].url.params) == {
+        "page": "1",
+        "per_page": "50",
+        "name.contains": "www",
+    }
+
+
+def test_list_dns_records_exact_name_uses_name_exact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _install(monkeypatch, _json(200, {"success": True, "result": []}))
+    CloudflareAPIClient(api_token="t").list_dns_records(
+        zone_id="z",
+        page=1,
+        per_page=50,
+        search="www",
+        record_type=None,
+        proxied=None,
+        exact_name="www.example.com",
+    )
+    assert dict(seen[0].url.params) == {
+        "page": "1",
+        "per_page": "50",
+        "name.exact": "www.example.com",
     }
 
 
@@ -300,4 +407,20 @@ async def test_siteverify_network_error(monkeypatch: pytest.MonkeyPatch) -> None
 async def test_siteverify_non_200(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_async(monkeypatch, lambda _r: httpx.Response(503, text="x"))
     with pytest.raises(turnstile.TurnstileNetworkError, match="HTTP 503"):
+        await turnstile.siteverify(secret="s", token="tk")
+
+
+async def test_siteverify_non_json_200(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 代理或上網認證頁攔截時可能以 200 回 HTML；要轉成 TurnstileNetworkError
+    # 讓呼叫端回 503，而不是未處理的 ValueError 變成 500。
+    _install_async(
+        monkeypatch, lambda _r: httpx.Response(200, text="<html>login</html>")
+    )
+    with pytest.raises(turnstile.TurnstileNetworkError, match="non-JSON"):
+        await turnstile.siteverify(secret="s", token="tk")
+
+
+async def test_siteverify_non_object_json_200(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_async(monkeypatch, lambda _r: httpx.Response(200, json=["not", "an", "object"]))
+    with pytest.raises(turnstile.TurnstileNetworkError, match="non-object"):
         await turnstile.siteverify(secret="s", token="tk")

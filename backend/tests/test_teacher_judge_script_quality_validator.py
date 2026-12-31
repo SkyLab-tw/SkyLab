@@ -24,114 +24,253 @@ def _assert_blocked(script_content: str, *issue_keywords: str) -> None:
         )
 
 
-@pytest.mark.parametrize(
-    ("script_content", "issue_keywords"),
-    [
-        (
-            """
-            import json
-            import subprocess
+def test_quality_validator_blocks_generic_exception_marked_as_pass() -> None:
+    result = _check(
+        """
+        import json
+        import platform
+        import re
+        import shutil
+        import subprocess
+        from datetime import datetime, timezone
 
+        def truncate_output(text: str, limit: int = 400) -> str:
+            return text[:limit]
+
+        def redact_sensitive_text(text: str) -> str:
+            return re.sub(r"(token|password|secret|api[_ -]?key|private[_ -]?key|bearer)", "[redacted]", text, flags=re.IGNORECASE)
+
+        def command_available(command: str) -> bool:
+            return shutil.which(command) is not None
+
+        def run_command(argv: list[str], timeout: int = 5) -> dict[str, object]:
             try:
-                subprocess.run(
-                    ["python", "--version"],
+                completed = subprocess.run(
+                    argv,
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=timeout,
                     check=False,
                 )
-                status = "pass"
-                evidence = "ok"
-            except Exception:
-                status = "pass"
-                evidence = "fallback"
+            except subprocess.TimeoutExpired:
+                return {"stdout": "", "stderr": "timeout", "returncode": None}
+            except FileNotFoundError:
+                return {"stdout": "", "stderr": "not found", "returncode": None}
+            return {
+                "stdout": completed.stdout,
+                "stderr": completed.stderr,
+                "returncode": completed.returncode,
+            }
 
-            print(json.dumps({
-                "schema_version": "teacher_judge_result.v1",
-                "summary": "checked",
-                "checks": [{
-                    "id": "python-version",
-                    "title": "Python version",
-                    "status": status,
-                    "evidence": evidence,
-                    "raw": "",
-                }],
-                "errors": [],
-            }))
-            """,
-            ("except", "pass"),
-        ),
-        (
-            """
-            import json
-            import subprocess
+        def record_check(check_id: str, title: str, status: str, evidence: str, raw: str = "") -> dict[str, str]:
+            return {
+                "id": check_id,
+                "title": title,
+                "status": status,
+                "evidence": evidence,
+                "raw": truncate_output(redact_sensitive_text(raw)),
+            }
 
+        errors: list[str] = []
+        checks = []
+        if command_available("python"):
             try:
-                subprocess.run(
-                    ["python", "--version"],
+                result = run_command(["python", "--version"])
+            except Exception as exc:
+                errors.append(f"runtime.python_version: 未預期錯誤: {str(exc)[:200]}")
+                checks.append(record_check(
+                    "runtime.python_version",
+                    "收集 Python 版本",
+                    "pass",
+                    "fallback",
+                ))
+            else:
+                checks.append(record_check(
+                    "runtime.python_version",
+                    "收集 Python 版本",
+                    "unknown",
+                    "collected",
+                    raw=json.dumps(result, ensure_ascii=False),
+                ))
+
+        print(json.dumps({
+            "schema_version": "teacher_judge_result.v1",
+            "metadata": {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "platform": platform.platform(),
+            },
+            "summary": "collected",
+            "checks": checks,
+            "errors": errors,
+        }, ensure_ascii=False))
+        """
+    )
+
+    assert result["approved"] is False
+    assert result["blocked"] is True
+    assert result["issues"] == ["例外處理不可吞錯後直接標成 pass"]
+
+
+def test_quality_validator_blocks_generic_exception_swallowed_by_pass() -> None:
+    result = _check(
+        """
+        import json
+        import platform
+        import re
+        import shutil
+        import subprocess
+        from datetime import datetime, timezone
+
+        def truncate_output(text: str, limit: int = 400) -> str:
+            return text[:limit]
+
+        def redact_sensitive_text(text: str) -> str:
+            return re.sub(r"(token|password|secret|api[_ -]?key|private[_ -]?key|bearer)", "[redacted]", text, flags=re.IGNORECASE)
+
+        def command_available(command: str) -> bool:
+            return shutil.which(command) is not None
+
+        def run_command(argv: list[str], timeout: int = 5) -> dict[str, object]:
+            try:
+                completed = subprocess.run(
+                    argv,
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=timeout,
                     check=False,
                 )
+            except subprocess.TimeoutExpired:
+                return {"stdout": "", "stderr": "timeout", "returncode": None}
+            except FileNotFoundError:
+                return {"stdout": "", "stderr": "not found", "returncode": None}
+            return {
+                "stdout": completed.stdout,
+                "stderr": completed.stderr,
+                "returncode": completed.returncode,
+            }
+
+        def record_check(check_id: str, title: str, status: str, evidence: str, raw: str = "") -> dict[str, str]:
+            return {
+                "id": check_id,
+                "title": title,
+                "status": status,
+                "evidence": evidence,
+                "raw": truncate_output(redact_sensitive_text(raw)),
+            }
+
+        errors: list[str] = []
+        checks = []
+        if command_available("python"):
+            try:
+                result = run_command(["python", "--version"])
             except Exception:
+                errors.append("runtime.python_version: 未預期錯誤")
                 pass
+            else:
+                checks.append(record_check(
+                    "runtime.python_version",
+                    "收集 Python 版本",
+                    "unknown",
+                    "collected",
+                    raw=json.dumps(result, ensure_ascii=False),
+                ))
 
-            print(json.dumps({
-                "schema_version": "teacher_judge_result.v1",
-                "summary": "checked",
-                "checks": [{
-                    "id": "python-version",
-                    "title": "Python version",
-                    "status": "pass",
-                    "evidence": "completed",
-                    "raw": "",
-                }],
-                "errors": [],
-            }))
-            """,
-            ("except", "swallow", "pass"),
-        ),
-    ],
-)
-def test_quality_validator_blocks_swallowed_or_passed_generic_exceptions(
-    script_content: str,
-    issue_keywords: tuple[str, ...],
-) -> None:
-    _assert_blocked(script_content, *issue_keywords)
+        print(json.dumps({
+            "schema_version": "teacher_judge_result.v1",
+            "metadata": {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "platform": platform.platform(),
+            },
+            "summary": "collected",
+            "checks": checks,
+            "errors": errors,
+        }, ensure_ascii=False))
+        """
+    )
+
+    assert result["approved"] is False
+    assert result["blocked"] is True
+    assert result["issues"] == [
+        "不可使用 except Exception/bare except 後直接 swallow/pass"
+    ]
 
 
 def test_quality_validator_blocks_unbounded_raw_stdout_stderr_capture() -> None:
-    _assert_blocked(
+    result = _check(
         """
         import json
+        import platform
+        import re
+        import shutil
         import subprocess
+        from datetime import datetime, timezone
 
-        completed = subprocess.run(
-            ["python", "--version"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
+        def truncate_output(text: str, limit: int = 400) -> str:
+            return text[:limit]
+
+        def redact_sensitive_text(text: str) -> str:
+            return re.sub(r"(token|password|secret|api[_ -]?key|private[_ -]?key|bearer)", "[redacted]", text, flags=re.IGNORECASE)
+
+        def command_available(command: str) -> bool:
+            return shutil.which(command) is not None
+
+        def run_command(argv: list[str], timeout: int = 5) -> dict[str, object]:
+            try:
+                completed = subprocess.run(
+                    argv,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return {"stdout": "", "stderr": "timeout", "returncode": None}
+            except FileNotFoundError:
+                return {"stdout": "", "stderr": "not found", "returncode": None}
+            return {
+                "stdout": completed.stdout,
+                "stderr": completed.stderr,
+                "returncode": completed.returncode,
+            }
+
+        def record_check(check_id: str, title: str, status: str, evidence: str, raw: str = "") -> dict[str, str]:
+            return {
+                "id": check_id,
+                "title": title,
+                "status": status,
+                "evidence": evidence,
+                "raw": raw,
+            }
+
+        checks = []
+        if command_available("python"):
+            result = run_command(["python", "--version"])
+            checks.append(record_check(
+                "runtime.python_version",
+                "收集 Python 版本",
+                "unknown",
+                "collected",
+                raw=json.dumps(result, ensure_ascii=False),
+            ))
+
         print(json.dumps({
             "schema_version": "teacher_judge_result.v1",
-            "summary": "checked",
-            "checks": [{
-                "id": "python-version",
-                "title": "Python version",
-                "status": "pass" if completed.returncode == 0 else "fail",
-                "evidence": completed.stdout + completed.stderr,
-                "raw": completed.stdout + completed.stderr,
-            }],
+            "metadata": {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "platform": platform.platform(),
+            },
+            "summary": "collected",
+            "checks": checks,
             "errors": [],
-        }))
-        """,
-        "raw",
-        "stdout",
-        "stderr",
-        "truncate",
+        }, ensure_ascii=False))
+        """
     )
+
+    assert result["approved"] is False
+    assert result["blocked"] is True
+    assert result["issues"] == [
+        "record_check 必須統一透過 truncate_output 控制 raw 大小"
+    ]
 
 
 def test_quality_validator_requires_record_check_to_truncate_raw() -> None:
@@ -602,7 +741,6 @@ def test_quality_validator_accepts_unmasked_bounded_raw() -> None:
         """
         import json
         import platform
-        import re
         import shutil
         import subprocess
         from datetime import datetime, timezone
@@ -633,10 +771,10 @@ def test_quality_validator_accepts_unmasked_bounded_raw() -> None:
                 "title": title,
                 "status": status,
                 "evidence": evidence,
-                "raw": truncate_output(redact_sensitive_text(raw)),
+                "raw": truncate_output(raw),
             }
 
-        result = run_command(["python", "--version"])
+        result = run_command(["python", "--version"]) if command_available("python") else {"stdout": "", "stderr": "", "returncode": None}
         print(json.dumps({
             "schema_version": "teacher_judge_result.v1",
             "metadata": {
@@ -657,6 +795,8 @@ def test_quality_validator_accepts_unmasked_bounded_raw() -> None:
     )
 
     assert result["approved"] is True
+    assert result["blocked"] is False
+    assert result["issues"] == []
 
 
 def test_quality_validator_blocks_missing_metadata() -> None:
@@ -761,7 +901,7 @@ def test_quality_validator_flags_generic_id_and_check_title_as_warnings() -> Non
                 "raw": truncate_output(redact_sensitive_text(raw)),
             }
 
-        result = run_command(["python", "--version"])
+        result = run_command(["python", "--version"]) if command_available("python") else {"stdout": "", "stderr": "", "returncode": None}
         print(json.dumps({
             "schema_version": "teacher_judge_result.v1",
             "metadata": {
@@ -791,22 +931,43 @@ def test_quality_validator_flags_generic_id_and_check_title_as_warnings() -> Non
     assert "收集語意" in warnings_text
 
 
-def test_quality_validator_blocks_warning_for_unknown_only_conditions() -> None:
-    _assert_blocked(
+def test_quality_validator_blocks_warning_when_tool_missing() -> None:
+    result = _check(
         """
         import json
+        import platform
         import re
         import shutil
         import subprocess
+        from datetime import datetime, timezone
 
         def truncate_output(text: str, limit: int = 400) -> str:
             return text[:limit]
 
         def redact_sensitive_text(text: str) -> str:
-            return re.sub(r"secret", "[redacted]", text, flags=re.IGNORECASE)
+            return re.sub(r"(token|password|secret|api[_ -]?key|private[_ -]?key|bearer)", "[redacted]", text, flags=re.IGNORECASE)
 
         def command_available(command: str) -> bool:
             return shutil.which(command) is not None
+
+        def run_command(argv: list[str], timeout: int = 5) -> dict[str, object]:
+            try:
+                completed = subprocess.run(
+                    argv,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return {"stdout": "", "stderr": "timeout", "returncode": None}
+            except FileNotFoundError:
+                return {"stdout": "", "stderr": "not found", "returncode": None}
+            return {
+                "stdout": completed.stdout,
+                "stderr": completed.stderr,
+                "returncode": completed.returncode,
+            }
 
         def record_check(check_id: str, title: str, status: str, evidence: str, raw: str = "") -> dict[str, str]:
             return {
@@ -820,38 +981,131 @@ def test_quality_validator_blocks_warning_for_unknown_only_conditions() -> None:
         checks = []
         if not command_available("python"):
             checks.append(record_check(
-                "python-version",
-                "Python version",
+                "runtime.python_version",
+                "收集 Python 版本",
                 "warning",
                 "python not found",
             ))
         else:
+            result = run_command(["python", "--version"])
+            checks.append(record_check(
+                "runtime.python_version",
+                "收集 Python 版本",
+                "unknown",
+                "collected",
+                raw=json.dumps(result, ensure_ascii=False),
+            ))
+
+        print(json.dumps({
+            "schema_version": "teacher_judge_result.v1",
+            "metadata": {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "platform": platform.platform(),
+            },
+            "summary": "collected",
+            "checks": checks,
+            "errors": [],
+        }, ensure_ascii=False))
+        """
+    )
+
+    assert result["approved"] is False
+    assert result["blocked"] is True
+    assert result["issues"] == ["工具缺失時應回傳 unknown，不可使用 warning"]
+
+
+def test_quality_validator_blocks_warning_for_timeout_expired() -> None:
+    result = _check(
+        """
+        import json
+        import platform
+        import re
+        import shutil
+        import subprocess
+        from datetime import datetime, timezone
+
+        def truncate_output(text: str, limit: int = 400) -> str:
+            return text[:limit]
+
+        def redact_sensitive_text(text: str) -> str:
+            return re.sub(r"(token|password|secret|api[_ -]?key|private[_ -]?key|bearer)", "[redacted]", text, flags=re.IGNORECASE)
+
+        def command_available(command: str) -> bool:
+            return shutil.which(command) is not None
+
+        def run_command(argv: list[str], timeout: int = 5) -> dict[str, object]:
             try:
-                subprocess.run(
-                    ["python", "--version"],
+                completed = subprocess.run(
+                    argv,
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=timeout,
                     check=False,
                 )
             except subprocess.TimeoutExpired:
+                return {"stdout": "", "stderr": "timeout", "returncode": None}
+            except FileNotFoundError:
+                return {"stdout": "", "stderr": "not found", "returncode": None}
+            return {
+                "stdout": completed.stdout,
+                "stderr": completed.stderr,
+                "returncode": completed.returncode,
+            }
+
+        def record_check(check_id: str, title: str, status: str, evidence: str, raw: str = "") -> dict[str, str]:
+            return {
+                "id": check_id,
+                "title": title,
+                "status": status,
+                "evidence": evidence,
+                "raw": truncate_output(redact_sensitive_text(raw)),
+            }
+
+        checks = []
+        if not command_available("python"):
+            checks.append(record_check(
+                "runtime.python_version",
+                "收集 Python 版本",
+                "unknown",
+                "python not found",
+            ))
+        else:
+            try:
+                result = run_command(["python", "--version"])
+            except subprocess.TimeoutExpired:
                 checks.append(record_check(
-                    "python-version",
-                    "Python version",
+                    "runtime.python_version",
+                    "收集 Python 版本",
                     "warning",
                     "timeout",
+                ))
+            else:
+                checks.append(record_check(
+                    "runtime.python_version",
+                    "收集 Python 版本",
+                    "unknown",
+                    "collected",
+                    raw=json.dumps(result, ensure_ascii=False),
                 ))
 
         print(json.dumps({
             "schema_version": "teacher_judge_result.v1",
-            "summary": "checked",
+            "metadata": {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "platform": platform.platform(),
+            },
+            "summary": "collected",
             "checks": checks,
             "errors": [],
-        }))
-        """,
-        "unknown",
-        "warning",
+        }, ensure_ascii=False))
+        """
     )
+
+    assert result["approved"] is False
+    assert result["blocked"] is True
+    assert result["issues"] == [
+        "subprocess.TimeoutExpired 應回傳 unknown，不可使用 warning"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1123,6 +1377,202 @@ def test_quality_validator_requires_command_helpers_when_subprocess_used() -> No
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "platform": platform.platform(),
             },
+            "summary": "collected",
+            "checks": checks,
+            "errors": [],
+        }, ensure_ascii=False))
+        """,
+        "run_command",
+        "command_available",
+    )
+
+
+def test_quality_validator_blocks_dynamic_argv_without_command_available_guard() -> None:
+    # The generated pattern passes a variable argv, so a literal-only scan
+    # used to leave every command check dead for it.
+    _assert_blocked(
+        """
+        import json
+        import platform
+        import shutil
+        import subprocess
+        from datetime import datetime, timezone
+
+        def truncate_output(text, limit=400):
+            return text[:limit]
+
+        def command_available(command):
+            return shutil.which(command) is not None
+
+        def run_command(argv, timeout=5):
+            completed = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+            return {"stdout": completed.stdout, "stderr": completed.stderr, "returncode": completed.returncode}
+
+        def record_check(check_id, title, status, evidence, raw=""):
+            raw_text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, default=str)
+            return {"id": check_id, "title": title, "status": status, "evidence": evidence, "raw": truncate_output(raw_text)}
+
+        argv = ["nginx", "-v"]
+        result = run_command(argv, 30)
+        checks = [record_check("nginx.version", "收集 nginx 版本", "unknown", "collected", raw=json.dumps(result, ensure_ascii=False))]
+        print(json.dumps({
+            "schema_version": "teacher_judge_result.v1",
+            "metadata": {"timestamp": datetime.now(timezone.utc).isoformat(), "platform": platform.platform()},
+            "summary": "collected",
+            "checks": checks,
+            "errors": [],
+        }, ensure_ascii=False))
+        """,
+        "command_available",
+    )
+
+
+def test_quality_validator_accepts_dynamic_argv_with_command_available_guard() -> None:
+    result = _check(
+        """
+        import json
+        import platform
+        import shutil
+        import subprocess
+        from datetime import datetime, timezone
+
+        def truncate_output(text, limit=400):
+            return text[:limit]
+
+        def command_available(command):
+            return shutil.which(command) is not None
+
+        def run_command(argv, timeout=5):
+            completed = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+            return {"stdout": completed.stdout, "stderr": completed.stderr, "returncode": completed.returncode}
+
+        def record_check(check_id, title, status, evidence, raw=""):
+            raw_text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, default=str)
+            return {"id": check_id, "title": title, "status": status, "evidence": evidence, "raw": truncate_output(raw_text)}
+
+        argv = ["nginx", "-v"]
+        if not command_available(argv[0]):
+            checks = [record_check("nginx.version", "收集 nginx 版本", "unknown", "nginx unavailable")]
+        else:
+            collected = run_command(argv, 30)
+            checks = [record_check("nginx.version", "收集 nginx 版本", "unknown", "collected", raw=json.dumps(collected, ensure_ascii=False))]
+        print(json.dumps({
+            "schema_version": "teacher_judge_result.v1",
+            "metadata": {"timestamp": datetime.now(timezone.utc).isoformat(), "platform": platform.platform()},
+            "summary": "collected",
+            "checks": checks,
+            "errors": [],
+        }, ensure_ascii=False))
+        """
+    )
+
+    assert result["approved"] is True
+    assert result["issues"] == []
+
+
+def test_quality_validator_blocks_literal_run_command_without_availability_check() -> None:
+    result = _check(
+        """
+        import json
+        import platform
+        import shutil
+        import subprocess
+        from datetime import datetime, timezone
+
+        def truncate_output(text, limit=400):
+            return text[:limit]
+
+        def command_available(command):
+            return shutil.which(command) is not None
+
+        def run_command(argv, timeout=5):
+            completed = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+            return {"stdout": completed.stdout, "stderr": completed.stderr, "returncode": completed.returncode}
+
+        def record_check(check_id, title, status, evidence, raw=""):
+            raw_text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, default=str)
+            return {"id": check_id, "title": title, "status": status, "evidence": evidence, "raw": truncate_output(raw_text)}
+
+        collected = run_command(["nginx", "-v"], 30)
+        checks = [record_check("nginx.version", "收集 nginx 版本", "unknown", "collected", raw=json.dumps(collected, ensure_ascii=False))]
+        print(json.dumps({
+            "schema_version": "teacher_judge_result.v1",
+            "metadata": {"timestamp": datetime.now(timezone.utc).isoformat(), "platform": platform.platform()},
+            "summary": "collected",
+            "checks": checks,
+            "errors": [],
+        }, ensure_ascii=False))
+        """
+    )
+
+    assert result["approved"] is False
+    assert any("`nginx`" in issue and "shutil.which" in issue for issue in result["issues"])
+    assert "腳本必須透過 command_available 檢查外部工具可用性" in result["issues"]
+
+
+def test_quality_validator_accepts_literal_run_command_with_command_available_guard() -> None:
+    result = _check(
+        """
+        import json
+        import platform
+        import shutil
+        import subprocess
+        from datetime import datetime, timezone
+
+        def truncate_output(text, limit=400):
+            return text[:limit]
+
+        def command_available(command):
+            return shutil.which(command) is not None
+
+        def run_command(argv, timeout=5):
+            completed = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+            return {"stdout": completed.stdout, "stderr": completed.stderr, "returncode": completed.returncode}
+
+        def record_check(check_id, title, status, evidence, raw=""):
+            raw_text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, default=str)
+            return {"id": check_id, "title": title, "status": status, "evidence": evidence, "raw": truncate_output(raw_text)}
+
+        if not command_available("nginx"):
+            checks = [record_check("nginx.version", "收集 nginx 版本", "unknown", "nginx unavailable")]
+        else:
+            collected = run_command(["nginx", "-v"], 30)
+            checks = [record_check("nginx.version", "收集 nginx 版本", "unknown", "collected", raw=json.dumps(collected, ensure_ascii=False))]
+        print(json.dumps({
+            "schema_version": "teacher_judge_result.v1",
+            "metadata": {"timestamp": datetime.now(timezone.utc).isoformat(), "platform": platform.platform()},
+            "summary": "collected",
+            "checks": checks,
+            "errors": [],
+        }, ensure_ascii=False))
+        """
+    )
+
+    assert result["approved"] is True
+    assert result["issues"] == []
+
+
+def test_quality_validator_requires_command_helpers_for_dynamic_subprocess_run() -> None:
+    _assert_blocked(
+        """
+        import json
+        import platform
+        import subprocess
+        from datetime import datetime, timezone
+
+        def truncate_output(text, limit=400):
+            return text[:limit]
+
+        def record_check(check_id, title, status, evidence, raw=""):
+            raw_text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, default=str)
+            return {"id": check_id, "title": title, "status": status, "evidence": evidence, "raw": truncate_output(raw_text)}
+
+        argv = ["nginx", "-v"]
+        completed = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+        checks = [record_check("nginx.version", "收集 nginx 版本", "unknown", "collected", raw=completed.stdout)]
+        print(json.dumps({
+            "schema_version": "teacher_judge_result.v1",
+            "metadata": {"timestamp": datetime.now(timezone.utc).isoformat(), "platform": platform.platform()},
             "summary": "collected",
             "checks": checks,
             "errors": [],
@@ -1426,7 +1876,7 @@ def test_run_command_reraise_gets_structured_error_repair_hint() -> None:
         checks = []
         check_id = "runtime.python_version"
         try:
-            result = run_command(["python", "--version"])
+            result = run_command(["python", "--version"]) if command_available("python") else {"stdout": "", "stderr": "", "returncode": None}
         except Exception as exc:
             errors.append(f"{check_id}: 未預期錯誤: {str(exc)[:200]}")
             checks.append(record_check(check_id, "收集 Python 版本", "unknown", "未預期錯誤"))

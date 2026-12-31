@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
 
-from app.ai.assistant.catalog import all_routes, can_access
-from app.ai.assistant.flows import all_flows, flow_text_key
+from app.ai.assistant.catalog import NavigationRoute, all_routes, can_access
+from app.ai.assistant.flows import NavigationFlow, all_flows, flow_text_key
 from app.models.user import UserRole
 
 _APP_JSX = Path(__file__).resolve().parents[2] / "frontend" / "src" / "App.jsx"
@@ -23,12 +24,57 @@ _LOCALES = Path(__file__).resolve().parents[1] / "app" / "locales"
 _PATH_ATTR = re.compile(r'path="([^"]+)"')
 
 
+def _route_chunks(source: str) -> list[str]:
+    """把 App.jsx 切成一個 <Route ...> 一段；<Routes> 不算（後者後面是 s）。"""
+    starts = [match.start() for match in re.finditer(r"<Route\b", source)]
+    return [
+        source[start : starts[index + 1] if index + 1 < len(starts) else len(source)]
+        for index, start in enumerate(starts)
+    ]
+
+
+def _is_redirect_only(element_text: str) -> bool:
+    """element 裡出現的元件全是 Navigate 或名稱以 Redirect 結尾的包裝元件。
+
+    條件式路由（canTeach ? <Page /> : <Navigate />）同時有真實頁面元件，
+    不是純轉址，要保留；只有 <Navigate> 或 <Legacy...Redirect /> 這種
+    永遠把人轉走的才算。
+    """
+    names = re.findall(r"<([A-Z][\w]*)", element_text)
+    if not names:
+        return False
+    return all(name == "Navigate" or name.endswith("Redirect") for name in names)
+
+
+def _route_path(chunk: str) -> str | None:
+    match = _PATH_ATTR.search(chunk)
+    return match.group(1) if match else None
+
+
+def _redirect_only_paths() -> set[str]:
+    paths = set()
+    for chunk in _route_chunks(_APP_JSX.read_text(encoding="utf-8")):
+        raw = _route_path(chunk)
+        if raw is None or ":" in raw or "*" in raw:
+            continue
+        if "element=" not in chunk:
+            continue
+        if _is_redirect_only(chunk.split("element=", 1)[1]):
+            paths.add(raw)
+    return paths
+
+
 def _router_paths() -> set[str]:
     source = _APP_JSX.read_text(encoding="utf-8")
     paths = set()
-    for raw in _PATH_ATTR.findall(source):
+    for chunk in _route_chunks(source):
+        raw = _route_path(chunk)
         # 帶參數與萬用路由無法直接導覽，導覽目錄本來就不該收錄。
-        if ":" in raw or "*" in raw:
+        if raw is None or ":" in raw or "*" in raw:
+            continue
+        # 純轉址路由（舊路徑留下的 <Navigate> 或 Redirect 包裝元件）永遠
+        # 把人轉走，不算可導覽的頁面；只看 path="..." 會把它們算進來。
+        if "element=" in chunk and _is_redirect_only(chunk.split("element=", 1)[1]):
             continue
         paths.add(raw)
     return paths
@@ -44,6 +90,47 @@ def test_every_catalog_path_exists_in_the_router(route) -> None:
     assert route.path in _router_paths(), (
         f"導覽目錄的 {route.path} 不在 App.jsx 的路由表裡"
     )
+
+
+@pytest.mark.parametrize("route", all_routes(), ids=lambda route: route.path)
+def test_every_catalog_path_is_not_a_pure_redirect(route) -> None:
+    assert route.path not in _redirect_only_paths(), (
+        f"導覽目錄的 {route.path} 是純轉址路由，會把使用者轉走"
+    )
+
+
+def test_redirect_only_routes_are_excluded_from_the_router() -> None:
+    # 現行 App.jsx 的純轉址舊路徑：直接 <Navigate> 與 Redirect 包裝元件。
+    redirect_only = {"/quotas", "/nodes", "/settings", "/ai-management"}
+    assert redirect_only <= _redirect_only_paths()
+    assert redirect_only.isdisjoint(_router_paths())
+
+
+def test_conditional_routes_with_a_real_page_are_kept() -> None:
+    # 這些路由對一部分身分是 <Navigate>，但另一部分身分有真實頁面。
+    for path in ("/templates", "/class-management", "/class-setup", "/login"):
+        assert path in _router_paths(), path
+        assert path not in _redirect_only_paths(), path
+
+
+@pytest.mark.parametrize(
+    ("element", "expected"),
+    [
+        ('element={<Navigate to="/governance" replace />}', True),
+        ("element={<LegacySettingsRedirect />}", True),
+        ("element={<ResetPasswordRedirect />}", True),
+        (
+            'element={canTeach ? <TemplatesPage /> : <Navigate to="/my-requests" replace />}',
+            False,
+        ),
+        (
+            'element={<Suspense fallback={null}><SetupPage /></Suspense>}',
+            False,
+        ),
+    ],
+)
+def test_is_redirect_only(element: str, expected: bool) -> None:
+    assert _is_redirect_only(element.split("element=", 1)[1]) is expected
 
 
 @pytest.mark.parametrize("flow", all_flows(), ids=lambda flow: flow.flow_id)
@@ -109,6 +196,56 @@ def test_every_route_and_flow_uses_a_known_access_level() -> None:
 def test_catalog_paths_are_unique() -> None:
     paths = [route.path for route in all_routes()]
     assert len(paths) == len(set(paths))
+
+
+def test_navigation_routes_have_no_keywords_field() -> None:
+    """舊版意圖分流的 keywords 已無任何執行路徑使用，目錄不該再維護它。
+
+    助手由模型依畫面與流程的摘要挑選；若把 keywords 加回來，維護者會以為
+    補同義詞能改變挑選結果，但實際上不會。
+    """
+    assert "keywords" not in {field.name for field in fields(NavigationRoute)}
+    assert all(not hasattr(route, "keywords") for route in all_routes())
+    route = NavigationRoute(path="/demo", title="示範", summary="示範用途。")
+    assert route.access == "all"
+
+
+@pytest.mark.parametrize(
+    ("flow_id", "words"),
+    [
+        ("request_machine", ["借一台", "虛擬機", "VM", "容器", "LXC", "GPU"]),
+        ("publish_service", ["從外面", "網站要上線", "反向代理", "reverse proxy", "HTTPS"]),
+        ("connect_remote", ["PuTTY", "MobaXterm", "主機", "遠端桌面", "RDP"]),
+        ("open_class", ["開課", "開班", "帶新的班級"]),
+        ("prepare_environment", ["多機環境", "課程環境", "環境範本"]),
+        ("share_template", ["母範本", "共用環境"]),
+        ("review_requests", ["核准", "批准"]),
+        ("review_class_batch", ["批次審核", "開通"]),
+    ],
+)
+def test_flow_summaries_keep_the_words_people_use(
+    flow_id: str, words: list[str]
+) -> None:
+    """模型只憑標題和摘要挑流程：使用者常講、標題沒有的說法要留在摘要裡。"""
+    summary = next(flow for flow in all_flows() if flow.flow_id == flow_id).summary
+    assert [word for word in words if word not in summary] == []
+
+
+def test_navigation_flows_have_no_keywords_field() -> None:
+    """舊版意圖分流的 keywords 已無任何執行路徑使用，流程不該再維護它。
+
+    助手由模型依流程的摘要挑選；若把 keywords 加回來，維護者會以為
+    補同義詞能改變挑選結果，但實際上不會。
+    """
+    assert "keywords" not in {field.name for field in fields(NavigationFlow)}
+    assert all(not hasattr(flow, "keywords") for flow in all_flows())
+    flow = NavigationFlow(
+        flow_id="demo",
+        title="示範",
+        summary="示範用途。",
+        steps=(),
+    )
+    assert flow.access == "all"
 
 
 def test_flow_ids_are_unique() -> None:

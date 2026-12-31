@@ -18,7 +18,7 @@ GIB = 1024**3
 @pytest.fixture(autouse=True)
 def _no_gpu_or_templates(monkeypatch):
     monkeypatch.setattr(placement_support, "gpu_used_slots", lambda: {})
-    monkeypatch.setattr(placement_support, "template_guest_vmids", lambda *a, **k: set())
+    monkeypatch.setattr(placement_support, "template_guest_keys", lambda *a, **k: set())
 
 
 def _node(*, cores=8, memory_gb=16, used_memory_gb=2, cpu_usage=0.05):
@@ -83,7 +83,10 @@ def test_memory_overcommit_never_exceeds_live_free_memory():
 
 
 def test_platform_template_guests_are_ignored(monkeypatch):
-    monkeypatch.setattr(placement_support, "template_guest_vmids", lambda *a, **k: {201})
+    # 範本母機以 (vmid, 節點) 排除：同號但在別條連線上的一般機器照樣計入
+    monkeypatch.setattr(
+        placement_support, "template_guest_keys", lambda *a, **k: {(201, "pve1")}
+    )
     capacity = _capacity()
     assert capacity.allocatable_memory_bytes == pytest.approx(12.4 * GIB, rel=1e-3)
 

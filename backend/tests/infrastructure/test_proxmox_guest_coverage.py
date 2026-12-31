@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
+import paramiko
 import pytest
+import requests
+from proxmoxer.core import ResourceException
 
-from app.exceptions import AppError
+from app.exceptions import AppError, ProxmoxError
 from app.infrastructure.proxmox import guest
 from app.infrastructure.proxmox.settings import ProxmoxSettings
 
@@ -80,6 +84,40 @@ def test_ping_qemu_agent_true_and_false(qemu: _QemuApi) -> None:
     assert guest.ping_qemu_agent("pve1", 100) is False
 
 
+@pytest.mark.parametrize(
+    "exc",
+    [
+        requests.exceptions.Timeout("timed out"),
+        requests.exceptions.ConnectionError("connection refused"),
+        ProxmoxError("PVE unavailable"),
+        ResourceException(408, "Request Timeout", ""),
+        ResourceException(502, "Bad Gateway", ""),
+        ResourceException(503, "Service Unavailable", ""),
+        ResourceException(504, "Gateway Timeout", ""),
+        ResourceException(595, "Node error", ""),
+        ResourceException(599, "Node error", ""),
+    ],
+)
+def test_is_transient_agent_ping_error_accepts_transient(exc: Exception) -> None:
+    assert guest.is_transient_agent_ping_error(exc) is True
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ResourceException(401, "Unauthorized", ""),
+        ResourceException(403, "Forbidden", "Permission denied"),
+        ResourceException(404, "Not Found", ""),
+        ResourceException(500, "Internal Server Error", "backend exploded"),
+        RuntimeError("guest agent is not running"),
+    ],
+)
+def test_is_transient_agent_ping_error_rejects_non_transient(
+    exc: Exception,
+) -> None:
+    assert guest.is_transient_agent_ping_error(exc) is False
+
+
 def test_get_osinfo_accepts_unwrapped_dict(qemu: _QemuApi) -> None:
     qemu.osinfo = {"id": "ubuntu"}
     assert guest.get_osinfo_qemu("pve1", 100) == {"id": "ubuntu"}
@@ -93,6 +131,78 @@ def test_get_osinfo_returns_none_for_errors_and_odd_payloads(
 ) -> None:
     qemu.osinfo = osinfo
     assert guest.get_osinfo_qemu("pve1", 100) is None
+
+
+@pytest.mark.parametrize(
+    "ping_error",
+    [
+        ResourceException(403, "Forbidden", "Permission denied"),
+        ResourceException(500, "Internal Server Error", "QEMU guest agent is not running"),
+        requests.exceptions.ConnectionError("connection refused"),
+        requests.exceptions.Timeout("timed out"),
+    ],
+)
+def test_ping_qemu_agent_distinguishes_agent_errors_from_upstream(
+    qemu: _QemuApi, ping_error: Exception
+) -> None:
+    qemu.ping_error = ping_error
+    if isinstance(ping_error, ResourceException) and ping_error.status_code == 500:
+        # agent 未回應是 500，仍回 False（開機輪詢用）
+        assert guest.ping_qemu_agent("pve1", 100) is False
+    else:
+        with pytest.raises(type(ping_error)):
+            guest.ping_qemu_agent("pve1", 100)
+
+
+@pytest.mark.parametrize(
+    "osinfo",
+    [
+        ResourceException(403, "Forbidden", "Permission denied"),
+        ResourceException(500, "Internal Server Error", "backend exploded"),
+        requests.exceptions.ConnectionError("connection refused"),
+        requests.exceptions.Timeout("timed out"),
+    ],
+)
+def test_get_osinfo_raises_for_upstream_errors(
+    qemu: _QemuApi, osinfo: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    qemu.osinfo = osinfo
+    with caplog.at_level(logging.ERROR, logger="app.infrastructure.proxmox.guest"):
+        with pytest.raises(type(osinfo)):
+            guest.get_osinfo_qemu("pve1", 100)
+    assert "get-osinfo" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "osinfo",
+    [
+        ResourceException(501, "Not Implemented", "command not supported"),
+        ResourceException(500, "Internal Server Error", "QEMU guest agent is not running"),
+        ResourceException(500, "No QEMU guest agent configured", ""),
+        ResourceException(
+            500,
+            "Internal Server Error",
+            "The command guest-get-osinfo has not been found",
+        ),
+        ResourceException(
+            500, "Internal Server Error", "Command guest-get-osinfo has been disabled"
+        ),
+    ],
+)
+def test_get_osinfo_returns_none_when_agent_does_not_support_it(
+    qemu: _QemuApi, osinfo: Exception
+) -> None:
+    qemu.osinfo = osinfo
+    assert guest.get_osinfo_qemu("pve1", 100) is None
+
+
+def test_exec_qemu_does_not_mask_upstream_ping_errors_as_agent_down(
+    qemu: _QemuApi,
+) -> None:
+    qemu.ping_error = ResourceException(403, "Forbidden", "Permission denied")
+
+    with pytest.raises(ResourceException):
+        guest.exec_qemu("pve1", 100, ["true"])
 
 
 def test_exec_qemu_polls_until_exited(qemu: _QemuApi) -> None:
@@ -196,3 +306,33 @@ def test_exec_lxc_runs_pct_exec_on_node_and_closes_client(
     assert seen["exec"][1] == "pct exec 101 -- /bin/sh -c 'echo '\"'\"'hi'\"'\"''"
     assert seen["exec"][2] == {"timeout": 5, "stdin": "pw"}
     assert ssh.closed is True
+
+
+def test_exec_lxc_bad_host_key_becomes_readable_502(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeKey:
+        def get_base64(self) -> str:
+            return "AAAAB3NzaC1yc2E="
+
+    def _bad_key(*_args: Any, **_kwargs: Any) -> Any:
+        raise paramiko.BadHostKeyException("10.0.0.21", _FakeKey(), _FakeKey())
+
+    monkeypatch.setattr(guest, "get_connection_id_for_node", lambda _n: 3)
+    monkeypatch.setattr(guest, "get_proxmox_settings", lambda _cid: _settings("root@pam"))
+    monkeypatch.setattr(guest, "get_node_host", lambda _n: "10.0.0.21")
+    monkeypatch.setattr(guest, "get_active_host", lambda _cid: "10.0.0.1")
+    monkeypatch.setattr(guest, "create_password_client", _bad_key)
+
+    def _exec_should_not_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("exec_command must not run after a bad host key")
+
+    monkeypatch.setattr(guest, "exec_command", _exec_should_not_run)
+
+    with pytest.raises(ProxmoxError) as excinfo:
+        guest.exec_lxc("pve1", 101, "echo 'hi'")
+
+    assert excinfo.value.status_code == 502
+    # 訊息會回給一般使用者，只留節點名稱，不帶節點的內網位址
+    assert "10.0.0.21" not in str(excinfo.value)
+    assert "10.0.0.21" not in excinfo.value.message

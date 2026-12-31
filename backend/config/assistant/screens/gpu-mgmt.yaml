@@ -5,7 +5,7 @@ title: GPU 管理
 access: admin
 order: 290
 purpose: 查看各叢集 PVE 上的 GPU PCI mapping：直通或 SR-IOV、vGPU 規格、可用數量與正在使用的 VM。
-when_to_use: 要確認叢集有哪些 GPU、還剩幾張可用、被哪些機器佔用，或刪除不再使用的 GPU mapping。
+when_to_use: 要確認叢集有哪些 GPU（顯卡）、還剩幾張可用、被哪些機器佔用，或刪除不再使用的 GPU mapping。
 sections:
   - GPU 清單
   - 可用與使用中數量

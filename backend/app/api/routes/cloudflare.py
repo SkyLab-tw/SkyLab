@@ -11,6 +11,7 @@ from app.schemas.cloudflare import (
     CloudflareConfigPublic,
     CloudflareConfigUpdate,
     CloudflareConnectionTestResult,
+    CloudflareDnsReapplyResult,
     CloudflareDNSRecordCreate,
     CloudflareDNSRecordPublic,
     CloudflareDNSRecordsPublic,
@@ -52,6 +53,25 @@ def update_config(
 @router.post("/config/test", response_model=CloudflareConnectionTestResult)
 def test_config(session: SessionDep, _: AdminUser) -> CloudflareConnectionTestResult:
     return cloudflare_service.test_connection(session)
+
+
+@router.post("/config/reapply-dns", response_model=CloudflareDnsReapplyResult)
+def reapply_dns_target(
+    session: SessionDep, current_user: AdminUser
+) -> CloudflareDnsReapplyResult:
+    """把所有受管紀錄重新指向目前的預設 DNS 目標（預設目標變更後的手動重新套用）。"""
+    result = cloudflare_service.reapply_default_dns_target(session)
+    audit_service.log_action(
+        session=session,
+        user_id=current_user.id,
+        action=AuditAction.cloudflare_config_update,
+        details=(
+            "Reapplied default DNS target "
+            f"(updated={result.updated_count}, failed={result.failed_count}, "
+            f"total={result.total_count})"
+        ),
+    )
+    return result
 
 
 @router.get("/zones", response_model=CloudflareZonesPublic)

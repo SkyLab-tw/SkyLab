@@ -162,6 +162,59 @@ def test_stale_automation_support_blocks_script_generation() -> None:
     assert blockers[0]["reason_code"] == "automation_support_needs_review"
 
 
+def test_teacher_partial_only_missing_expected_result_is_not_blocked() -> None:
+    item = TeacherJudgeRubricItem(
+        id="item-1",
+        title="main.py 執行結果",
+        detectable="partial",
+        judgement_mode="teacher",
+        detection_method="依 exit code 與 stdout 精確判定",
+        missing_information=["預期結果"],
+        check_steps=[
+            TeacherJudgeRubricCheckStep(
+                template_key="python",
+                command_key="python.run_entrypoint",
+                parameters={
+                    "argv": ["python3", "/home/student/project/main.py"],
+                    "timeout_seconds": 30,
+                    "success_criteria": "exit code 為 0",
+                },
+            )
+        ],
+    )
+
+    assert get_script_generation_blockers(
+        TeacherJudgeRubricAnalysis(items=[item]), [_command()]
+    ) == []
+
+
+def test_teacher_partial_with_real_gap_still_blocks_without_result_gap() -> None:
+    item = TeacherJudgeRubricItem(
+        id="item-1",
+        title="main.py 執行結果",
+        detectable="partial",
+        judgement_mode="teacher",
+        detection_method="依 exit code 與 stdout 精確判定",
+        missing_information=["預期結果", "程式位置"],
+        check_steps=[
+            TeacherJudgeRubricCheckStep(
+                template_key="python",
+                command_key="python.run_entrypoint",
+                parameters={
+                    "argv": ["python3", "/home/student/project/main.py"],
+                    "timeout_seconds": 30,
+                    "success_criteria": "exit code 為 0",
+                },
+            )
+        ],
+    )
+
+    blockers = get_script_generation_blockers(
+        TeacherJudgeRubricAnalysis(items=[item]), [_command()]
+    )
+    assert blockers[0]["missing_information"] == ["程式位置"]
+
+
 def test_step_gaps_distinguish_absent_fields_from_invalid_values() -> None:
     entrypoint = TeacherJudgeRubricCheckStep(
         template_key="python",

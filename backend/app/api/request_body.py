@@ -6,13 +6,15 @@ import anyio
 from fastapi import HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ValidationError
+from starlette.requests import ClientDisconnect
 
 from app.core.i18n import t
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 # Signup 與 AI API 申請都只有幾 KB 的 JSON。固定小上限可避免部署時誤把
-# generation data-plane 的 1 MiB／一般上傳的 256 MiB 套到控制面。
+# generation data-plane 的上限（預設 1 MiB）或上傳檔案端點的上限套到控制面。
+# 讀取當下就擋的各路徑上限在 core/request_body_limit.py，這個值也列在那張表裡。
 CONTROL_PLANE_JSON_MAX_BYTES = 16 * 1024
 REQUEST_BODY_TIMEOUT_SECONDS = 30.0
 
@@ -86,8 +88,16 @@ async def read_limited_body(request: Request, *, max_bytes: int) -> bytes:
                 if len(body) + len(chunk) > max_bytes:
                     raise HTTPException(413, detail=t("error.request_body_too_large"))
                 body.extend(chunk)
+    except ClientDisconnect:
+        # 用戶端在上傳途中斷線是正常的結束，不是伺服器錯誤；499 不算 5xx，
+        # 也能和逾時（408）與過大（413）分開。
+        raise HTTPException(
+            499, detail=t("error.request_body_client_disconnected")
+        ) from None
     except TimeoutError:
-        raise HTTPException(408, detail="Request body upload timed out.") from None
+        raise HTTPException(
+            408, detail=t("error.request_body_upload_timed_out")
+        ) from None
     return bytes(body)
 
 

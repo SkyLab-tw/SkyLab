@@ -125,6 +125,55 @@ def test_unexpected_error_becomes_a_retryable_topology_failure(qdb, monkeypatch)
     assert result.last_error == "topology failed"
 
 
+def test_delivered_practice_stays_ready_when_retry_hits_topology_error(
+    qdb, monkeypatch
+):
+    """已交給學生、只差對外網址：重試碰到暫時防火牆錯誤不能降級回收。"""
+    practice, _requests = _session_graph(qdb, with_edge=False)
+    _stub_network(monkeypatch, publication=["9100: publishing port 80 failed"])
+    first = quick_practice.reconcile_session(qdb, practice_id=practice.id)
+    qdb.commit()
+    assert first.status == "ready"
+    assert quick_practice._publication_pending(first)
+
+    quick_practice._publication_retry_at[practice.id] = datetime.now(UTC) - timedelta(
+        seconds=1
+    )
+    _stub_network(
+        monkeypatch,
+        topology=["9100: firewall configuration failed"],
+        publication=["9100: publishing port 80 failed"],
+    )
+    result = quick_practice.reconcile_session(qdb, practice_id=practice.id)
+
+    assert result is not None
+    assert result.status == "ready"
+    assert result.last_error.startswith(quick_practice.PUBLICATION_PENDING_PREFIX)
+    assert result.topology_applied_at is None
+
+
+def test_delivered_practice_stays_ready_when_retry_raises(qdb, monkeypatch):
+    practice, _requests = _session_graph(qdb, with_edge=False)
+    _stub_network(monkeypatch, publication=["9100: publishing port 80 failed"])
+    first = quick_practice.reconcile_session(qdb, practice_id=practice.id)
+    qdb.commit()
+    assert first.status == "ready"
+
+    quick_practice._publication_retry_at[practice.id] = datetime.now(UTC) - timedelta(
+        seconds=1
+    )
+
+    def broken(_session, *, practice):
+        raise RuntimeError("pve exploded")
+
+    monkeypatch.setattr(quick_practice, "_apply_session_topology", broken)
+    result = quick_practice.reconcile_session(qdb, practice_id=practice.id)
+
+    assert result is not None
+    assert result.status == "ready"
+    assert quick_practice._publication_pending(result)
+
+
 # ------------------------------------------------------------ 修復期限
 
 
@@ -199,6 +248,42 @@ def test_topology_still_broken_after_the_window_is_reclaimed(qdb, monkeypatch):
         qdb, monkeypatch, machines_ready_minutes_ago=20
     )
     assert reclaimed == [practice_id]
+
+
+def test_delivered_practice_is_not_reclaimed_when_retry_fails_after_window(
+    qdb, monkeypatch
+):
+    """學生已用超過修復期限：重試一次暫時錯誤不能讓整組被 lifecycle 回收。"""
+    practice, requests = _session_graph(qdb, with_edge=False)
+    practice.status = "ready"
+    practice.last_error = (
+        quick_practice.PUBLICATION_PENDING_PREFIX + "9100: publishing port 80 failed"
+    )
+    qdb.add(practice)
+    qdb.commit()
+    _resources(
+        qdb,
+        practice,
+        requests,
+        created_at=datetime.now(UTC) - timedelta(minutes=20),
+    )
+    practice_id = practice.id
+    _stub_network(monkeypatch, topology=["9100: firewall configuration failed"])
+    monkeypatch.setattr("app.core.db.engine", qdb.get_bind())
+    reclaimed: list[uuid.UUID] = []
+    monkeypatch.setattr(
+        quick_practice,
+        "_queue_session_reclaim",
+        lambda _session, *, practice: reclaimed.append(practice.id),
+    )
+
+    quick_practice.process_lifecycle()
+
+    assert reclaimed == []
+    qdb.expire_all()
+    refreshed = qdb.get(QuickPracticeSession, practice_id)
+    assert refreshed.status == "ready"
+    assert refreshed.last_error.startswith(quick_practice.PUBLICATION_PENDING_PREFIX)
 
 
 # ------------------------------------------------------------ 開環境前的發布檢查

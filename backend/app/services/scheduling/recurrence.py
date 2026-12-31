@@ -7,9 +7,9 @@ scheduler. Stored fields on ``VMRequest`` / ``BatchProvisionJob``:
 - ``recurrence_duration_minutes`` — length of one occurrence window.
 - ``schedule_timezone`` — IANA tz name; the RRULE is interpreted in this tz.
 
-Window computation is timezone-aware: the RRULE start is anchored at
-``00:00`` of *today* in the requested timezone, then advanced via
-``dateutil.rrule``. Returned datetimes are UTC-aware.
+Window computation is timezone-aware: the RRULE start is anchored at a
+fixed epoch (see ``_RRULE_DTSTART``) in the requested timezone, then
+advanced via ``dateutil.rrule``. Returned datetimes are UTC-aware.
 """
 
 from __future__ import annotations
@@ -24,6 +24,13 @@ from sqlmodel import Session
 from app.repositories import proxmox_config as proxmox_config_repo
 
 DEFAULT_TIMEZONE = "Asia/Taipei"
+
+# RRULE 的固定起點（1970-01-01 是星期四）。以今天為起點時，INTERVAL 規則的
+# 週期相位會跟著呼叫當天漂移：同一條每兩週的規則，週一查與週二查算出的
+# 下一個時段可能落在不同的週。固定起點讓同一條規則在任何時間查到的
+# 下一個時段都一致，INTERVAL 的週次以這個起點為第 0 期。只存牆上時間，
+# 呼叫時再換成規則的時區（當地午夜）。
+_RRULE_DTSTART = datetime(1970, 1, 1)
 
 
 @dataclass(frozen=True)
@@ -71,7 +78,7 @@ def get_schedule_policy(*, session: Session) -> SchedulePolicy:
             _configured(config.scheduled_boot_batch_interval_seconds, 10), 0
         ),
         boot_lead_time_minutes=max(
-            int(config.scheduled_boot_lead_time_minutes or 5), 0
+            _configured(config.scheduled_boot_lead_time_minutes, 5), 0
         ),
         window_grace_minutes=max(
             _configured(config.window_grace_period_minutes, 30), 0
@@ -92,9 +99,10 @@ def compute_next_window(
     starting at-or-after ``after`` (UTC). ``None`` if the RRULE has been
     exhausted (e.g. an UNTIL clause has passed).
 
-    The RRULE is anchored at midnight (in the requested tz) of the day
-    represented by ``after``, then advanced. ``BYHOUR``/``BYMINUTE`` clauses
-    in the rule pin the actual start-of-day time.
+    The RRULE is anchored at the fixed epoch ``_RRULE_DTSTART`` in the
+    requested tz, then advanced. ``BYHOUR``/``BYMINUTE`` clauses in the
+    rule pin the actual time-of-day; anchoring at ``after``'s day instead
+    would shift ``INTERVAL`` rules to a different phase on every call.
     """
     if not rule or duration_minutes <= 0:
         return None
@@ -102,9 +110,7 @@ def compute_next_window(
     tz = ZoneInfo(timezone or DEFAULT_TIMEZONE)
     after_utc = _ensure_utc(after)
     after_local = after_utc.astimezone(tz)
-    # Anchor at midnight of the local day so BYHOUR/BYMINUTE picks the
-    # intended time-of-day.
-    dtstart = after_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    dtstart = _RRULE_DTSTART.replace(tzinfo=tz)
 
     rule_set = rrulestr(rule, dtstart=dtstart)
     occurrence = rule_set.after(after_local, inc=True)

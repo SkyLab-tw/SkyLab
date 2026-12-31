@@ -13,9 +13,13 @@ from app.services.llm_gateway import ai_usage_export, usage_writer
 
 
 def test_package_lazy_attribute_lookup() -> None:
-    assert llm_gateway.ai_usage_export is ai_usage_export
+    # 直接呼叫 __getattr__：子模組一旦載入就會成為套件屬性，
+    # 經屬性存取不會經過延遲載入表，驗不到 _MODULES 是否正確。
+    for name in llm_gateway.__all__:
+        module = llm_gateway.__getattr__(name)
+        assert module.__name__ == f"app.services.llm_gateway.{name}"
     with pytest.raises(AttributeError):
-        _ = llm_gateway.not_a_module
+        llm_gateway.__getattr__("not_a_module")
 
 
 # ---- usage_writer ------------------------------------------------------
@@ -39,6 +43,56 @@ async def test_write_usage_returns_false_when_writer_closed(
     assert await usage_writer.write_usage(lambda: True, source="api_key") is False
 
 
+def _write_count(source: str, result: str) -> float:
+    from app.core import metrics
+
+    return float(
+        metrics.AI_USAGE_WRITES.labels(source=source, result=result)._value.get()
+    )
+
+
+async def test_write_usage_counts_persisted_by_count(isolated_writer: None) -> None:
+    before = _write_count("api_key", "persisted")
+
+    assert await usage_writer.write_usage(lambda: True, source="api_key", count=5)
+    assert _write_count("api_key", "persisted") == before + 5
+
+
+async def test_write_usage_counts_false_result_as_failed_by_count(
+    isolated_writer: None,
+) -> None:
+    before = _write_count("api_key", "failed")
+
+    assert await usage_writer.write_usage(lambda: False, source="api_key", count=4)
+    assert _write_count("api_key", "failed") == before + 4
+
+
+async def test_write_usage_counts_exception_as_failed_by_count(
+    isolated_writer: None,
+) -> None:
+    def fail() -> bool:
+        raise RuntimeError("simulated write failure")
+
+    before = _write_count("api_key", "failed")
+
+    assert await usage_writer.write_usage(fail, source="api_key", count=3)
+    assert _write_count("api_key", "failed") == before + 3
+
+
+async def test_write_usage_rejection_counts_dropped_by_count(
+    isolated_writer: None,
+) -> None:
+    writer = usage_writer.get_usage_writer()
+    writer.closed = True
+    before = _write_count("api_key", "dropped")
+
+    assert (
+        await usage_writer.write_usage(lambda: True, source="api_key", count=7)
+        is False
+    )
+    assert _write_count("api_key", "dropped") == before + 7
+
+
 # ---- ai_usage_export ---------------------------------------------------
 
 
@@ -55,17 +109,27 @@ def test_count_rows_applies_every_filter() -> None:
     now = datetime.now(UTC)
     try:
         with Session(engine) as session:
+            base = {
+                "user_id": user_id,
+                "source": "platform",
+                "call_type": "chat",
+                "status": "success",
+                "created_at": now - timedelta(minutes=1),
+            }
             for model_name in ("m1", "m2"):
-                session.add(
-                    AIAPIUsage(
-                        user_id=user_id,
-                        source="platform",
-                        model_name=model_name,
-                        call_type="chat",
-                        status="success",
-                        created_at=now - timedelta(minutes=1),
-                    )
-                )
+                session.add(AIAPIUsage(**base, model_name=model_name))
+            # 每筆不符的列只差一個篩選欄位（model_name 都是 m1），
+            # 漏套任何一個條件都會讓下面的計數多算這筆。
+            for overrides in (
+                {"user_id": uuid.uuid4()},
+                # api_key 來源的列依資料表約束必須帶憑證 id
+                {"source": "api_key", "credential_id": uuid.uuid4()},
+                {"status": "error"},
+                {"call_type": "completion"},
+                {"created_at": now - timedelta(hours=2)},
+                {"created_at": now + timedelta(minutes=1)},
+            ):
+                session.add(AIAPIUsage(**{**base, "model_name": "m1", **overrides}))
             session.commit()
 
             common = {

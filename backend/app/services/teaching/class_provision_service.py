@@ -9,13 +9,12 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlmodel import Session, col, delete, select
+from sqlmodel import Session, col, delete, or_, select
 
 from app.core.i18n import t
-from app.exceptions import BadRequestError, NotFoundError
+from app.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.models import (
     BatchProvisionJob,
     BatchProvisionJobStatus,
@@ -36,13 +35,16 @@ from app.models import (
     VMTemplateStatus,
 )
 from app.models.base import get_datetime_utc
+from app.models.trash import with_trashed
 from app.repositories import batch_provision as bp_repo
 from app.repositories import resource as resource_repo
+from app.services.network import ip_management_service
 from app.services.proxmox import provisioning_service, proxmox_service
 from app.services.resource import resource_service
 from app.services.teaching import class_capacity_service
 from app.services.teaching.student_machine_mapping import (
     clear_late_join_markers,
+    machine_node_for_job,
     upsert_student_machine_mapping,
 )
 from app.services.vm import batch_provision_service
@@ -54,15 +56,39 @@ logger = logging.getLogger(__name__)
 # 匯入它，反過來會循環）
 STALE_TASK_MINUTES = batch_provision_service.STALE_TASK_MINUTES
 
+#: 可以重試建機的班級狀態
+_RETRYABLE_CLASS_STATUSES = {
+    TeachingClassStatus.partial_failed,
+    TeachingClassStatus.provisioning,
+}
+#: 已經結束、worker 不會再往下做的工作狀態
+_FINISHED_JOB_STATUSES = {
+    BatchProvisionJobStatus.completed,
+    BatchProvisionJobStatus.failed,
+    BatchProvisionJobStatus.rejected,
+    BatchProvisionJobStatus.cancelled,
+}
+#: 已核准、還沒結束的工作狀態
+_BUILDING_JOB_STATUSES = {
+    BatchProvisionJobStatus.approved,
+    BatchProvisionJobStatus.pending,
+    BatchProvisionJobStatus.running,
+}
+#: 尚未結束、退回編輯前要取消的工作狀態
+_UNFINISHED_JOB_STATUSES = {
+    BatchProvisionJobStatus.pending_review,
+    *_BUILDING_JOB_STATUSES,
+}
+
 
 def node_source_params(node: TeachingClassMachineNode) -> dict:
     if node.source_type == "template" and node.source_template_id:
         return {"vm_template_id": str(node.source_template_id)}
     if node.resource_type.lower() == "lxc":
+        # 不帶 custom_unprivileged：容器一律非特權，由 batch_provision_service 決定
         return {
             "ostemplate": node.custom_image_ref,
             "storage": "local-lvm",
-            "unprivileged": node.custom_unprivileged,
         }
     return {
         "template_id": int(node.custom_image_ref or "0"),
@@ -88,18 +114,24 @@ def submit_node_job(
     就是 approved、以 ``late_join_node_id`` 指向這個節點（節點的
     ``batch_job_id`` 不動），而且不 commit，交給呼叫端在同一個交易裡一起
     commit 後再入列。規格、到期日與 IP 預留前綴和一般工作用同一份。
+
+    ``retry=True`` 同樣不 commit：新工作與節點改指要在同一個交易生效，否則
+    中途失敗會留下沒有節點指著的待審工作。
     """
     if late_join_by is not None:
         suffix = f"-j{uuid.uuid4().hex[:8]}"
-        late_join_options: dict[str, Any] = {
+        job_options: dict[str, Any] = {
             "initial_status": BatchProvisionJobStatus.approved,
             "reviewer_id": late_join_by,
             "late_join_node_id": node.id,
             "commit": False,
         }
+    elif retry:
+        suffix = f"-r{uuid.uuid4().hex[:8]}"
+        job_options = {"commit": False}
     else:
-        suffix = f"-r{uuid.uuid4().hex[:8]}" if retry else ""
-        late_join_options = {}
+        suffix = ""
+        job_options = {}
     return batch_provision_service.submit_batch_job_for_users(
         session=session,
         member_user_ids=member_user_ids,
@@ -123,8 +155,69 @@ def submit_node_job(
             "ip_reservation_prefix": f"{item.id}:{node.node_key}",
         },
         capacity_reserved=True,
-        **late_join_options,
+        **job_options,
     )
+
+
+def _find_existing_resource(
+    *,
+    session: Session,
+    item: TeachingClass,
+    node: TeachingClassMachineNode,
+    task: BatchProvisionTask,
+) -> Resource | None:
+    """這位學生這個節點已經建好的機器；找不到回 None。
+
+    先看目前這份工作。再看更早的工作：舊工作晚到成功時，節點的
+    ``batch_job_id`` 已被重試改指新工作，只認目前工作 id 會認不回那台，
+    之後的重試又會撞同一個 IP 預留而永遠失敗。較早的工作用
+    ``machine_node_for_job``（``ip_reservation_prefix`` 反查節點）認出是不是
+    這個節點，再看它有沒有替這位學生建過機器。
+    """
+    resource = session.exec(
+        select(Resource).where(
+            Resource.batch_job_id == task.job_id,
+            Resource.user_id == task.user_id,
+        )
+    ).first()
+    if resource is not None:
+        return resource
+    current_job = session.get(BatchProvisionJob, task.job_id)
+    if current_job is None or current_job.created_at is None:
+        return None
+    candidates = session.exec(
+        select(BatchProvisionJob)
+        .where(
+            BatchProvisionJob.teaching_class_id == item.id,
+            BatchProvisionJob.id != task.job_id,
+        )
+        .order_by(col(BatchProvisionJob.created_at).desc())
+    ).all()
+    for candidate in candidates:
+        if candidate.created_at is None or candidate.created_at >= current_job.created_at:
+            continue
+        found_node = machine_node_for_job(session, candidate)
+        if found_node is None or found_node.id != node.id:
+            continue
+        if (
+            session.exec(
+                select(BatchProvisionTask).where(
+                    BatchProvisionTask.job_id == candidate.id,
+                    BatchProvisionTask.user_id == task.user_id,
+                )
+            ).first()
+            is None
+        ):
+            continue
+        resource = session.exec(
+            select(Resource).where(
+                Resource.batch_job_id == candidate.id,
+                Resource.user_id == task.user_id,
+            )
+        ).first()
+        if resource is not None:
+            return resource
+    return None
 
 
 def recover_existing_task_resource(
@@ -135,16 +228,13 @@ def recover_existing_task_resource(
     task: BatchProvisionTask,
 ) -> bool:
     """Recover a VM created before a worker crash instead of cloning twice."""
-    resource = session.exec(
-        select(Resource).where(
-            Resource.batch_job_id == task.job_id,
-            Resource.user_id == task.user_id,
-        )
-    ).first()
+    resource = _find_existing_resource(
+        session=session, item=item, node=node, task=task
+    )
     if resource is None:
         return False
     try:
-        proxmox_service.find_resource(resource.vmid)
+        proxmox_service.find_resource(resource.vmid, strict=True)
     except NotFoundError:
         resource_service.delete_orphan_db_record(
             session=session,
@@ -188,8 +278,142 @@ def recover_existing_task_resource(
     task.error = None
     task.finished_at = get_datetime_utc()
     session.add(task)
+    # 認回了機器，班級就不是「資源已回收」：清掉殘留的回收旗標，否則
+    # 之後封存時回收失敗就再也沒有重試機會（呼叫端 commit 後才生效）。
+    item.resources_reclaimed_at = None
+    session.add(item)
     session.flush()
     return True
+
+
+def _close_abandoned_builds(
+    session: Session, jobs: list[BatchProvisionJob]
+) -> None:
+    """重試前確認班級的建機工作都不會再往下做；worker 已停掉的在這裡結案。
+
+    只要有一份工作還在進行（已核准等 worker、或 worker 仍有心跳）就拋
+    BadRequestError，什麼都不改：重試會把節點改指新工作，還在跑的工作一旦被
+    結案，worker 就會略過其餘還沒輪到的學生，而他們又不在新工作裡。
+
+    執行中但 worker 已經停掉的工作：鎖住後再確認一次，然後把所有沒結束的
+    task（建到一半的與還沒輪到的）連同工作在同一個交易標成結束。之後 worker
+    就算又活過來也不會再替這些 task 建機器（``claim_pending_task``），所以
+    他們全部都能安全地交給新工作。
+    """
+    from app.services.teaching import class_status_service
+
+    if any(class_status_service.job_in_progress(session, job) for job in jobs):
+        raise BadRequestError(t("teachingClasses.stillBuildingRetryLater"))
+    for job in jobs:
+        if job.status != BatchProvisionJobStatus.running:
+            continue
+        session.refresh(job, with_for_update=True)
+        if class_status_service.job_in_progress(session, job):
+            # 等鎖的期間 worker 恢復了
+            session.rollback()
+            raise BadRequestError(t("teachingClasses.stillBuildingRetryLater"))
+        if job.status == BatchProvisionJobStatus.running:
+            for task in bp_repo.get_job_tasks(session=session, job_id=job.id):
+                bp_repo.mark_task_failed_if_open(
+                    session=session,
+                    task_id=task.id,
+                    error="Stale provisioning task superseded by class retry",
+                )
+            # 終態由 recount_job 決定，與 worker 收尾同一條規則：全部失敗才是
+            # failed。已建好的機器仍屬於班級，排程器的週期開關機只認
+            # completed，標成 failed 會讓這些學生整學期都不再自動開機。
+            job.status = BatchProvisionJobStatus.failed
+            job.finished_at = get_datetime_utc()
+            session.add(job)
+            bp_repo.recount_job(session=session, job_id=job.id)
+        session.commit()
+
+
+def _recover_or_fail_task(
+    session: Session,
+    *,
+    item: TeachingClass,
+    node: TeachingClassMachineNode,
+    task: BatchProvisionTask,
+) -> bool:
+    """認回一台沒建完的 task 的機器；認不回就確定標成失敗。回傳是否認回。
+
+    自己一個交易並 commit：先鎖工作再動 task（和 worker 收尾同一個順序），
+    計數與終態由 ``recount_job`` 重算，被回收標成 failed 的工作認回機器後會
+    改回 completed，排程器才會照課表替它開機。
+    """
+    job_id, task_id = task.job_id, task.id
+    bp_repo.lock_job(session=session, job_id=job_id)
+    recovered = recover_existing_task_resource(
+        session=session, item=item, node=node, task=task
+    )
+    if not recovered:
+        # 認回途中可能已經 commit（清掉機器不存在的資源列），鎖跟著放掉了
+        bp_repo.lock_job(session=session, job_id=job_id)
+        bp_repo.mark_task_failed_if_open(
+            session=session,
+            task_id=task_id,
+            error="Incomplete task superseded by class retry",
+        )
+    bp_repo.recount_job(session=session, job_id=job_id)
+    session.commit()
+    return recovered
+
+
+def _resubmit_missing_node(
+    session: Session,
+    *,
+    item: TeachingClass,
+    node: TeachingClassMachineNode,
+) -> tuple[bool, int]:
+    """節點完全沒有工作時（送出中途失敗、審核前就缺一份），替全班補送一份。
+
+    送出時每個節點各自 commit，中途失敗的節點不會有工作；審核擋下缺節點的
+    核准後，這裡是缺節點回到 provisioning／partial_failed 時唯一的補送路徑。
+    沒有名單列就沒有人可以建，回傳 (False, 0)。
+    """
+    students = _class_students(session, item.id)
+    if not students:
+        return False, 0
+    member_user_ids = [row.user_id for row in students]
+    # 鎖住班級再確認一次：同時送出的重試只有一個能替這個節點建新工作，
+    # 期間被封存的班級也不再送出。新工作與節點改指在同一個交易 commit
+    session.refresh(item, with_for_update={"key_share": True})
+    if item.status not in _RETRYABLE_CLASS_STATUSES | {
+        TeachingClassStatus.pending_review
+    }:
+        session.rollback()
+        raise BadRequestError(t("teachingClasses.onlyFailedCanRetry"))
+    session.refresh(node)
+    if node.batch_job_id is not None:
+        session.rollback()
+        logger.warning(
+            "Class %s node %s already points at a job; a concurrent retry "
+            "submitted it first",
+            item.id,
+            node.id,
+        )
+        return False, 0
+    ip_management_service.reserve_ips(
+        session,
+        teaching_class_id=item.id,
+        reservation_keys=[
+            class_capacity_service.class_ip_reservation_key(
+                item.id, node.node_key, user_id
+            )
+            for user_id in member_user_ids
+        ],
+    )
+    node.batch_job_id = submit_node_job(
+        session=session,
+        item=item,
+        node=node,
+        member_user_ids=member_user_ids,
+        retry=True,
+    )
+    session.add(node)
+    session.commit()
+    return True, 0
 
 
 def _retry_node(
@@ -197,78 +421,63 @@ def _retry_node(
     *,
     item: TeachingClass,
     node: TeachingClassMachineNode,
-    stale_before: datetime,
 ) -> tuple[bool, int]:
-    """處理一個節點的失敗／殘留 task；回傳 (是否重新入列, 復原的 task 數)。"""
+    """處理一個節點沒建完的 task；回傳 (是否重新送出, 認回的 task 數)。
+
+    只處理已經結束的工作，而且所有不是 completed 的 task 都會被認回或重新
+    送出，不會有學生留在舊工作裡。還在等審核的工作沒有東西可以重試。
+    節點完全沒有工作時，改替全班補送一份新工作（``_resubmit_missing_node``）。
+    """
     job = session.get(BatchProvisionJob, node.batch_job_id) if node.batch_job_id else None
-    if not job:
+    if job is None:
+        return _resubmit_missing_node(session, item=item, node=node)
+    if job.status not in _FINISHED_JOB_STATUSES:
         return False, 0
-    tasks = list(
-        session.exec(
-            select(BatchProvisionTask).where(BatchProvisionTask.job_id == job.id)
-        ).all()
-    )
+    job_id = job.id
     recovered = 0
     retry_user_ids: list[uuid.UUID] = []
-    terminal_job = job.status in {
-        BatchProvisionJobStatus.failed,
-        BatchProvisionJobStatus.rejected,
-        BatchProvisionJobStatus.cancelled,
-    }
-    for task in tasks:
-        started_at = task.started_at
-        if started_at and started_at.tzinfo is None:
-            started_at = started_at.replace(tzinfo=UTC)
-        stale = (
-            task.status == BatchProvisionTaskStatus.running
-            and started_at is not None
-            and started_at <= stale_before
-        )
-        retryable = (
-            task.status == BatchProvisionTaskStatus.failed
-            or stale
-            or (terminal_job and task.status != BatchProvisionTaskStatus.completed)
-        )
-        if not retryable:
+    for task in bp_repo.get_job_tasks(session=session, job_id=job_id):
+        if task.status == BatchProvisionTaskStatus.completed:
             continue
-        if recover_existing_task_resource(
-            session=session, item=item, node=node, task=task
-        ):
+        user_id = task.user_id
+        if _recover_or_fail_task(session, item=item, node=node, task=task):
             recovered += 1
-            continue
-        if stale or (terminal_job and task.status != BatchProvisionTaskStatus.failed):
-            task.status = BatchProvisionTaskStatus.failed
-            task.error = (
-                "Stale provisioning task superseded by class retry"
-                if stale
-                else "Incomplete task superseded by class retry"
-            )
-            task.finished_at = get_datetime_utc()
-            session.add(task)
-        retry_user_ids.append(task.user_id)
-    job.done = sum(task.status == BatchProvisionTaskStatus.completed for task in tasks)
-    job.failed_count = sum(
-        task.status == BatchProvisionTaskStatus.failed for task in tasks
-    )
-    if job.done == job.total and job.failed_count == 0:
-        job.status = BatchProvisionJobStatus.completed
-        job.finished_at = get_datetime_utc()
-    session.add(job)
-    session.commit()
+        else:
+            retry_user_ids.append(user_id)
     if not retry_user_ids:
         return False, recovered
-    if job.status == BatchProvisionJobStatus.running:
-        # 與 worker 收尾同一條規則：全部失敗才標 failed。這份被取代的舊工作
-        # 已建好的機器仍屬於班級，排程器的週期開關機只認 completed，標成
-        # failed 會讓這些學生整學期都不再自動開機。
-        job.status = (
-            BatchProvisionJobStatus.completed
-            if job.done > 0
-            else BatchProvisionJobStatus.failed
+
+    # 鎖住班級再確認一次：兩個同時送出的重試只有一個能替這個節點建新工作，
+    # 期間被封存的班級也不再送出。新工作與節點改指在同一個交易 commit
+    session.refresh(item, with_for_update={"key_share": True})
+    if item.status not in _RETRYABLE_CLASS_STATUSES | {
+        TeachingClassStatus.pending_review
+    }:
+        session.rollback()
+        raise BadRequestError(t("teachingClasses.onlyFailedCanRetry"))
+    session.refresh(node)
+    if node.batch_job_id != job_id:
+        session.rollback()
+        logger.warning(
+            "Class %s node %s already points at a newer job; a concurrent retry "
+            "resubmitted job %s",
+            item.id,
+            node.id,
+            job_id,
         )
-        job.finished_at = get_datetime_utc()
-        session.add(job)
-        session.commit()
+        return False, recovered
+    # 認回失敗時孤兒清理可能已把這台的 IP 預留列整列刪掉；不補回的話新工作的
+    # allocate_ip 會找不到預留而永遠重試失敗。已存在的預留由 reserve_ips 原樣保留。
+    ip_management_service.reserve_ips(
+        session,
+        teaching_class_id=item.id,
+        reservation_keys=[
+            class_capacity_service.class_ip_reservation_key(
+                item.id, node.node_key, user_id
+            )
+            for user_id in retry_user_ids
+        ],
+    )
     node.batch_job_id = submit_node_job(
         session=session,
         item=item,
@@ -281,44 +490,55 @@ def _retry_node(
     return True, recovered
 
 
-def retry_failed_class(session: Session, *, item: TeachingClass) -> None:
-    """重跑班級裡失敗／殘留的佈建 task，並依結果推進班級狀態。
-
-    - 有 task 重新入列 → 班級回到 ``pending_review`` 等審核
-    - 只有復原、沒有重新入列且所有 job 都完成 → 套用拓樸並轉 ``active``
-    - 什麼都沒做 → 依原狀態決定：``provisioning`` 視為沒有可重試的項目（400）
-    """
-    from app.services.teaching import class_status_service
-
-    if item.status not in {
-        TeachingClassStatus.partial_failed,
-        TeachingClassStatus.provisioning,
-    }:
-        raise BadRequestError(t("teachingClasses.onlyFailedCanRetry"))
-    nodes = list(
-        session.exec(
-            select(TeachingClassMachineNode)
-            .where(TeachingClassMachineNode.class_id == item.id)
-            .order_by(TeachingClassMachineNode.sort_order)
-        ).all()
-    )
-    submitted = 0
-    recovered = 0
-    stale_before = get_datetime_utc() - timedelta(minutes=STALE_TASK_MINUTES)
-    for node in nodes:
-        resubmitted, node_recovered = _retry_node(
-            session, item=item, node=node, stale_before=stale_before
-        )
-        submitted += int(resubmitted)
-        recovered += node_recovered
-
-    current_jobs = [
+def _current_jobs(
+    session: Session, nodes: list[TeachingClassMachineNode]
+) -> list[BatchProvisionJob]:
+    """各節點目前指到的建機工作（查不到的略過）。"""
+    return [
         job
         for node in nodes
         if node.batch_job_id
         and (job := session.get(BatchProvisionJob, node.batch_job_id)) is not None
     ]
-    if submitted:
+
+
+def retry_failed_class(session: Session, *, item: TeachingClass) -> None:
+    """重跑班級裡失敗／殘留的佈建 task，並依結果推進班級狀態。
+
+    - 還有建機工作在進行 → 400，等這一輪結束再重試（``_close_abandoned_builds``）
+    - 有 task 重新送出 → 班級回到 ``pending_review`` 等審核
+    - 只有復原、沒有重新送出且所有 job 都完成 → 套用拓樸並轉 ``active``
+    - 什麼都沒做 → 依原狀態決定：``provisioning`` 視為沒有可重試的項目（400）
+    """
+    from app.services.teaching import class_status_service
+
+    if item.status not in _RETRYABLE_CLASS_STATUSES:
+        raise BadRequestError(t("teachingClasses.onlyFailedCanRetry"))
+    nodes = _class_nodes(session, item.id)
+    _close_abandoned_builds(session, _current_jobs(session, nodes))
+    submitted = 0
+    recovered = 0
+    for node in nodes:
+        resubmitted, node_recovered = _retry_node(session, item=item, node=node)
+        submitted += int(resubmitted)
+        recovered += node_recovered
+
+    # 上面每一步各自 commit 過：重讀班級，期間被封存或已由另一個重試送審的
+    # 不能用這裡的結果蓋掉
+    session.refresh(item)
+    if item.status == TeachingClassStatus.pending_review:
+        # 已經送審（可能是另一個重試先送的）：回收旗標仍要清掉，班級
+        # 還在重新建機，舊值不該擋住之後封存回收的重試。
+        item.resources_reclaimed_at = None
+        session.add(item)
+        session.commit()
+        return
+    if item.status not in _RETRYABLE_CLASS_STATUSES:
+        raise BadRequestError(t("teachingClasses.onlyFailedCanRetry"))
+    current_jobs = _current_jobs(session, nodes)
+    if submitted or any(
+        job.status == BatchProvisionJobStatus.pending_review for job in current_jobs
+    ):
         item.status = TeachingClassStatus.pending_review
     elif item.status == TeachingClassStatus.provisioning and not recovered:
         raise BadRequestError(t("teachingClasses.noFailedOrStaleTasksToRetry"))
@@ -335,6 +555,9 @@ def retry_failed_class(session: Session, *, item: TeachingClass) -> None:
                     details="；".join(topology_errors),
                 )
             )
+    # 重試成功（重新送出、認回或推進狀態）：班級正在重新建機或已恢復，
+    # 殘留的回收旗標清掉，否則之後封存時回收失敗就再也沒有重試機會。
+    item.resources_reclaimed_at = None
     item.updated_at = get_datetime_utc()
     session.add(item)
     session.commit()
@@ -349,6 +572,7 @@ def _class_nodes(
             select(TeachingClassMachineNode)
             .where(TeachingClassMachineNode.class_id == class_id)
             .order_by(col(TeachingClassMachineNode.sort_order))
+            .execution_options(populate_existing=True)
         ).all()
     )
 
@@ -361,6 +585,7 @@ def _class_students(
             select(TeachingClassStudent)
             .where(TeachingClassStudent.class_id == class_id)
             .order_by(col(TeachingClassStudent.joined_at))
+            .execution_options(populate_existing=True)
         ).all()
     )
 
@@ -431,7 +656,8 @@ def select_course(
                 custom_image_ref=node.custom_image_ref,
                 custom_storage=None,
                 custom_username=node.custom_username,
-                custom_unprivileged=node.custom_unprivileged,
+                # 舊的環境版本可能還存著 False，不照抄
+                custom_unprivileged=True,
                 name=node.name,
                 role=node.role,
                 resource_type=node.resource_type,
@@ -495,6 +721,33 @@ def _recover_failed_provision_submit(session: Session, item: TeachingClass) -> N
     session.commit()
 
 
+def _node_snapshot(node: TeachingClassMachineNode) -> tuple:
+    """預留時用到的節點欄位快照：reserve 後比對，期間被改過就不能照舊送出。"""
+    return (
+        node.id,
+        node.node_key,
+        node.source_type,
+        node.source_template_id,
+        node.custom_image_ref,
+        node.custom_storage,
+        node.custom_username,
+        node.custom_unprivileged,
+        node.name,
+        node.role,
+        node.resource_type,
+        node.cpu,
+        node.memory_mb,
+        node.disk_gb,
+        node.network,
+        node.sort_order,
+        node.batch_job_id,
+    )
+
+
+def _student_snapshot(row: TeachingClassStudent) -> tuple:
+    return (row.id, row.user_id, row.status)
+
+
 def provision_class(
     session: Session,
     *,
@@ -508,7 +761,19 @@ def provision_class(
     那一列在建立班級時預設就有，名單有沒有完成只看學生
     （``class_capacity_service.has_enrolled_student``），不然每個班級一建好
     就都算「有名單」了。
+
+    呼叫端傳進來的 ``nodes``／``students`` 是等鎖之前讀到的快照，名單與節點
+    的異動入口不取班級列鎖，預檢與預留期間仍可變動。因此先鎖住班級列再
+    重讀節點與名單，預留之後再驗一次：名單或節點變了就回滾預留並拒絕，
+    讓呼叫端用新名單重新送出，而不是把沒預留過的人漏掉。
     """
+    # 先鎖班級列，再重讀：等鎖的期間另一個請求送出、封存或改了名單，都要
+    # 在預留之前看得到。排他列鎖要持有到 ``locked_at`` commit：名單異動入口
+    # 用同一種鎖，期間加入或移除的學生會等到鎖定之後才被拒絕，不會漏進
+    # 預留與工作之外。reserve() 內部也會再鎖同一列（同一個交易，同一把鎖）。
+    session.refresh(item, with_for_update=True)
+    nodes = _class_nodes(session, item.id)
+    students = _class_students(session, item.id)
     if not nodes or not class_capacity_service.has_enrolled_student(students):
         raise BadRequestError(t("teachingClasses.studentsAndMachinesRequired"))
     if item.status != TeachingClassStatus.planning or item.locked_at is not None:
@@ -518,6 +783,10 @@ def provision_class(
     # 送 job 時才會發現範本不是 ready（例如範本正在更新），那時容量與鎖
     # 都已經 commit 了；先在沒有任何副作用前擋下來。
     require_node_templates_ready(session, nodes)
+    reserved_nodes = sorted((_node_snapshot(node) for node in nodes), key=lambda s: str(s[0]))
+    reserved_students = sorted(
+        (_student_snapshot(row) for row in students), key=lambda s: str(s[0])
+    )
     class_capacity_service.reserve(
         session,
         class_id=item.id,
@@ -525,6 +794,23 @@ def provision_class(
         nodes=nodes,
         students=students,
     )
+    # reserve() 內查 PVE 的期間名單仍可被異動（那些入口不取班級列鎖）。
+    # 重讀班級狀態與名單／節點：不是「規劃中、未鎖定」、或名單／節點和預留
+    # 時不一樣，就整個回滾預留，才不會同一班送出兩批建機工作、把已封存的
+    # 班級改回待審核，或漏掉預檢期間加入的學生。
+    session.refresh(item)
+    if item.status != TeachingClassStatus.planning or item.locked_at is not None:
+        session.rollback()
+        raise BadRequestError(t("teachingClasses.classLockedOrSubmitted"))
+    if sorted(
+        (_node_snapshot(node) for node in _class_nodes(session, item.id)),
+        key=lambda s: str(s[0]),
+    ) != reserved_nodes or sorted(
+        (_student_snapshot(row) for row in _class_students(session, item.id)),
+        key=lambda s: str(s[0]),
+    ) != reserved_students:
+        session.rollback()
+        raise BadRequestError(t("teachingClasses.rosterChangedDuringProvision"))
     item.locked_at = get_datetime_utc()
     session.add(item)
     session.commit()
@@ -544,6 +830,11 @@ def provision_class(
     except Exception:
         _recover_failed_provision_submit(session, item)
         raise
+    # 逐節點送工作期間班級可能已被封存（封存會取消待審工作）：重讀後
+    # 不是 planning 就不要把已封存的班級改回待審核。
+    session.refresh(item, with_for_update=True)
+    if item.status != TeachingClassStatus.planning:
+        return
     item.status = TeachingClassStatus.pending_review
     item.updated_at = get_datetime_utc()
     session.add(item)
@@ -551,9 +842,44 @@ def provision_class(
 
 
 def reset_failed_class(session: Session, *, item: TeachingClass) -> None:
-    """建機全數失敗（沒有任何一台成功）時，把班級退回 planning 重新編輯。"""
+    """建機全數失敗（沒有任何一台成功）時，把班級退回 planning 重新編輯。
+
+    先鎖住班級與各工作再判斷：有 task 還在 running 就拒絕，舊工作不能被
+    解除關聯後繼續建機、留下無主機器。其餘尚未結束的工作與 pending task
+    在同一個交易標成 cancelled／failed，worker 之後領不到這些 task，
+    才解除節點關聯並退回 planning。
+    """
     if item.status != TeachingClassStatus.partial_failed:
         raise BadRequestError(t("teachingClasses.onlyFailedCanResetToEdit"))
+    session.refresh(item, with_for_update={"key_share": True})
+    if item.status != TeachingClassStatus.partial_failed:
+        session.rollback()
+        raise BadRequestError(t("teachingClasses.onlyFailedCanResetToEdit"))
+    # 鎖住班級的全部工作（含節點已改指後殘留的舊工作），鎖的順序一律
+    # 由小到大，避免和 worker 收尾的鎖順序互鎖
+    job_ids = sorted(
+        {
+            job.id
+            for job in session.exec(
+                select(BatchProvisionJob).where(
+                    BatchProvisionJob.teaching_class_id == item.id
+                )
+            ).all()
+        },
+        key=lambda job_id: job_id.int,
+    )
+    locked_jobs: list[BatchProvisionJob] = []
+    for job_id in job_ids:
+        locked = bp_repo.lock_job(session=session, job_id=job_id)
+        if locked is not None:
+            locked_jobs.append(locked)
+    for job in locked_jobs:
+        if any(
+            task.status == BatchProvisionTaskStatus.running
+            for task in bp_repo.get_job_tasks(session=session, job_id=job.id)
+        ):
+            session.rollback()
+            raise BadRequestError(t("teachingClasses.stillBuildingResetLater"))
     enrollment_ids = [row.id for row in _class_students(session, item.id)]
     machine_rows: list[TeachingClassStudentMachine] = []
     if enrollment_ids:
@@ -567,7 +893,23 @@ def reset_failed_class(session: Session, *, item: TeachingClass) -> None:
             ).all()
         )
     if any(row.vmid is not None for row in machine_rows):
+        session.rollback()
         raise BadRequestError(t("teachingClasses.partialMachinesUseRetry"))
+    now = get_datetime_utc()
+    for job in locked_jobs:
+        if job.status not in _UNFINISHED_JOB_STATUSES:
+            continue
+        for task in bp_repo.get_job_tasks(session=session, job_id=job.id):
+            if task.status == BatchProvisionTaskStatus.pending:
+                bp_repo.mark_task_failed_if_open(
+                    session=session,
+                    task_id=task.id,
+                    error="Class reset to planning before provisioning completed",
+                )
+        job.status = BatchProvisionJobStatus.cancelled
+        job.finished_at = now
+        session.add(job)
+        bp_repo.recount_job(session=session, job_id=job.id)
     for row in machine_rows:
         session.delete(row)
     revert_class_to_planning(session, item, _class_nodes(session, item.id))
@@ -607,6 +949,26 @@ def reconcile_class(session: Session, *, item: TeachingClass) -> None:
     session.refresh(item)
 
 
+def _class_has_machines(session: Session, class_id: uuid.UUID) -> bool:
+    """這個班級是不是還有任何一台機器，不論是哪一次送出的工作建的。
+
+    重試後節點改指新工作，先前建好的機器只記在舊工作上，所以不能只看節點
+    目前的工作。用資源列判斷：掛在班級下的，加上班級任何一份工作建出來、但
+    worker 中斷而還沒掛上班級的。資源回收桶裡的機器還在 PVE 上，也算。
+    """
+    statement = select(Resource.vmid).where(
+        or_(
+            col(Resource.teaching_class_id) == class_id,
+            col(Resource.batch_job_id).in_(
+                select(BatchProvisionJob.id).where(
+                    BatchProvisionJob.teaching_class_id == class_id
+                )
+            ),
+        )
+    )
+    return session.exec(with_trashed(statement)).first() is not None
+
+
 def review_teaching_class(
     session: Session,
     *,
@@ -614,12 +976,14 @@ def review_teaching_class(
     reviewer_id: uuid.UUID,
     decision: BatchProvisionJobStatus,
     review_comment: str | None = None,
+    job_ids: list[uuid.UUID] | None = None,
 ) -> list[BatchProvisionJob]:
     """管理員一次審核班級所有待審 job，並依結果推進班級狀態。
 
     - 核准 → 班級轉 ``provisioning``
-    - 退回且已有機器建出來 → ``partial_failed``（交給重試／回收）
-    - 退回且一台都沒建 → 退回 ``planning`` 並放掉容量
+    - 退回且班級已有機器（含先前的工作建好的）或還有工作在建 →
+      ``partial_failed``（交給重試／回收）
+    - 退回且整個班級一台都沒有 → 退回 ``planning`` 並放掉容量
     """
     nodes = _class_nodes(session, item.id)
     jobs = [
@@ -630,9 +994,21 @@ def review_teaching_class(
     pending_ids = [
         job.id for job in jobs if job.status == BatchProvisionJobStatus.pending_review
     ]
+    # 呼叫端帶了畫面看到的 job 清單時，要和當下待審的集合完全相同才審核：
+    # 中間若有其他人駁回、老師改完重送，畫面上的內容就不是待審的了，
+    # 不可審核審核者沒看過的批次。沒給時照舊（相容既有呼叫端）。
+    if job_ids is not None and set(job_ids) != set(pending_ids):
+        raise ConflictError(t("batchProvision.jobsChanged"))
     # 保留原本審核頁看到的訊息；review_batch_jobs 自己的同類檢查給其他呼叫端用
     if not pending_ids:
         raise BadRequestError(t("batchProvision.noPendingJobs"))
+    # 送出中途失敗、部分節點沒有工作時，核准只會讓班級永遠停在建立中：
+    # 每個節點都查得到工作才能核准，否則只能退回重新送出
+    if decision == BatchProvisionJobStatus.approved and (
+        any(node.batch_job_id is None for node in nodes)
+        or len(jobs) != len(nodes)
+    ):
+        raise BadRequestError(t("teachingClasses.approveRequiresEveryNodeJob"))
     reviewed = batch_provision_service.review_batch_jobs(
         session=session,
         job_ids=pending_ids,
@@ -640,18 +1016,20 @@ def review_teaching_class(
         decision=decision,
         review_comment=review_comment,
     )
+    # review_batch_jobs 內部已 commit：期間班級可能已被封存並取消工作。
+    # 鎖住重讀後已封存就只回審核結果，不把班級改回 provisioning／
+    # partial_failed／planning。
+    session.refresh(item, with_for_update=True)
+    if item.status == TeachingClassStatus.archived:
+        return reviewed
     if decision == BatchProvisionJobStatus.approved:
         item.status = TeachingClassStatus.provisioning
+    elif _class_has_machines(session, item.id) or any(
+        job.status in _BUILDING_JOB_STATUSES for job in jobs
+    ):
+        item.status = TeachingClassStatus.partial_failed
     else:
-        all_tasks = [
-            task
-            for job in jobs
-            for task in bp_repo.get_job_tasks(session=session, job_id=job.id)
-        ]
-        if any(task.vmid is not None for task in all_tasks):
-            item.status = TeachingClassStatus.partial_failed
-        else:
-            revert_class_to_planning(session, item, nodes)
+        revert_class_to_planning(session, item, nodes)
     item.updated_at = get_datetime_utc()
     session.add(item)
     session.commit()

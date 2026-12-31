@@ -42,9 +42,20 @@ from app.models import VMTemplate, VMTemplateStatus
 from app.models.trash import with_trashed
 from app.repositories import proxmox_node as proxmox_node_repo
 from app.repositories import resource as resource_repo
-from app.schemas.gpu import GPUSummary, VmGpuOption, VmGpuOptionsPublic, VmGpusPublic
+from app.schemas.gpu import (
+    GPUProfileOption,
+    GPUSummary,
+    VmGpuOption,
+    VmGpuOptionsPublic,
+    VmGpusPublic,
+)
 from app.services.proxmox import gpu_assignment_service, gpu_service
-from app.services.proxmox.gpu_assignment_service import GpuSpec, VmGpu
+from app.services.proxmox.gpu_assignment_service import (
+    CreatableProfilesResult,
+    FreeSlotsResult,
+    GpuSpec,
+    VmGpu,
+)
 from app.services.resource import access, deletion_service, expiry_service
 from app.services.vm import gpu_move_check
 
@@ -124,9 +135,18 @@ class _Lookups:
     nodes: dict[str, tuple[int, bool]] | None = None
     free: dict[Any, dict[str, int]] = field(default_factory=dict)
     requested_free: dict[
-        tuple[str, str | None, tuple[tuple[str, str | None], ...]], dict[str, int]
+        tuple[str, str | None, tuple[tuple[str, str | None], ...]], FreeSlotsResult
     ] = field(default_factory=dict)
     profiles: dict[tuple[str, str], list[str] | None] = field(default_factory=dict)
+    creatable_states: dict[tuple[str, str], CreatableProfilesResult] = field(
+        default_factory=dict
+    )
+    # 探測失敗、無法判斷空位的 (mapping, 節點)：``_resolve`` 據此回
+    # usage_unreadable，不搬走也不說成已滿
+    probe_unknown: set[tuple[str, str]] = field(default_factory=set)
+    catalog: dict[tuple[str, str], list[GPUProfileOption]] = field(
+        default_factory=dict
+    )
     unreadable: frozenset[str] | None = None
     capacity: dict[str, frozenset[str]] = field(default_factory=dict)
 
@@ -153,13 +173,19 @@ class _Lookups:
             self.current = gpu_assignment_service.list_vm_gpus(self.node, self.vmid)
         return self.current
 
-    def free_slots(
+    def _record_probe_unknown(
+        self, mapping_id: str, unknown_nodes: frozenset[str]
+    ) -> None:
+        for name in unknown_nodes:
+            self.probe_unknown.add((mapping_id, name))
+
+    def free_slots_result(
         self,
         mapping_id: str,
         *,
         mdev_profile: str | None = None,
         requested: Sequence[GpuSpec] | None = None,
-    ) -> dict[str, int]:
+    ) -> FreeSlotsResult:
         if requested is not None:
             request_key = (
                 mapping_id,
@@ -174,12 +200,16 @@ class _Lookups:
             legacy = self.free.get(mapping_id)
             if legacy is not None:
                 count = sum(spec.mapping_id == mapping_id for spec in requested)
-                result = {name: value - count for name, value in legacy.items()}
+                result = FreeSlotsResult(
+                    values={
+                        name: value - count for name, value in legacy.items()
+                    }
+                )
                 self.requested_free[request_key] = result
                 return result
             if self.window is None:
                 self.window = occupancy_window(self.session, self.vmid)
-            result = gpu_assignment_service.free_slots_by_node(
+            result = gpu_assignment_service.free_slots_by_node_detailed(
                 mapping_id,
                 session=self.session,
                 node=self.node,
@@ -189,18 +219,19 @@ class _Lookups:
                 mdev_profile=mdev_profile,
                 requested=requested,
             )
+            self._record_probe_unknown(mapping_id, result.unknown_nodes)
             self.requested_free[request_key] = result
             return result
 
         key = (mapping_id, mdev_profile)
         if key in self.free:
-            return self.free[key]
+            return FreeSlotsResult(values=self.free[key])
         # Backward-compatible precomputed mapping-level lookup data.
         if mapping_id in self.free:
-            return self.free[mapping_id]
+            return FreeSlotsResult(values=self.free[mapping_id])
         if self.window is None:
             self.window = occupancy_window(self.session, self.vmid)
-        self.free[key] = gpu_assignment_service.free_slots_by_node(
+        result = gpu_assignment_service.free_slots_by_node_detailed(
             mapping_id,
             session=self.session,
             node=self.node,
@@ -209,15 +240,95 @@ class _Lookups:
             exclude_request_id=self.exclude_request_id,
             mdev_profile=mdev_profile,
         )
-        return self.free[key]
+        self._record_probe_unknown(mapping_id, result.unknown_nodes)
+        self.free[key] = result.values
+        return result
+
+    def free_slots(
+        self,
+        mapping_id: str,
+        *,
+        mdev_profile: str | None = None,
+        requested: Sequence[GpuSpec] | None = None,
+    ) -> dict[str, int]:
+        return self.free_slots_result(
+            mapping_id, mdev_profile=mdev_profile, requested=requested
+        ).values
+
+    def prefetch_requested_free(
+        self, mapping_id: str, groups: Sequence[Sequence[GpuSpec]]
+    ) -> None:
+        """一次算出這張卡多組 ``requested`` 的空位，填進 ``requested_free``。
+
+        顯示選項時每個規格都要評估一次，逐組查會重複讀用量掃描、預留帳本與
+        逐節點明細；這裡一次呼叫服務層的批次 API，後續 ``_mapping_fits``
+        直接命中快取。
+        """
+        pending: list[Sequence[GpuSpec]] = []
+        for group in groups:
+            key = (
+                mapping_id,
+                None,
+                tuple((spec.mapping_id, spec.mdev_profile or None) for spec in group),
+            )
+            if key not in self.requested_free:
+                pending.append(group)
+        if not pending:
+            return
+        if self.window is None:
+            self.window = occupancy_window(self.session, self.vmid)
+        results = gpu_assignment_service.free_slots_for_requested_groups(
+            mapping_id,
+            session=self.session,
+            node=self.node,
+            vmid=self.vmid,
+            window=self.window,
+            exclude_request_id=self.exclude_request_id,
+            groups=pending,
+        )
+        for group, result in zip(pending, results, strict=True):
+            key = (
+                mapping_id,
+                None,
+                tuple((spec.mapping_id, spec.mdev_profile or None) for spec in group),
+            )
+            self._record_probe_unknown(mapping_id, result.unknown_nodes)
+            self.requested_free[key] = result
+
+    def creatable_state(
+        self, mapping_id: str, node: str
+    ) -> CreatableProfilesResult:
+        key = (mapping_id, node)
+        if key not in self.creatable_states:
+            state = gpu_assignment_service.creatable_profiles_state(node, mapping_id)
+            self.creatable_states[key] = state
+            if state.unknown:
+                self.probe_unknown.add((mapping_id, node))
+        return self.creatable_states[key]
 
     def creatable(self, mapping_id: str, node: str) -> list[str] | None:
         key = (mapping_id, node)
         if key not in self.profiles:
-            self.profiles[key] = gpu_assignment_service.creatable_profiles_on(
-                node, mapping_id
-            )
+            self.profiles[key] = self.creatable_state(mapping_id, node).profiles
         return self.profiles[key]
+
+    def catalog_profiles(
+        self, mapping_id: str, node: str
+    ) -> list[GPUProfileOption]:
+        """規格目錄（不看現在建不建得出來）：換掉機器自己掛著的卡時，即時探測
+        會被舊卡佔著的顯存誤導，自動挑規格要看目錄再由套用流程拔卡後重探。"""
+        key = (mapping_id, node)
+        if key not in self.catalog:
+            summary = next(
+                (
+                    option
+                    for option in gpu_service.list_gpu_options(node)
+                    if option.mapping_id == mapping_id
+                ),
+                None,
+            )
+            self.catalog[key] = list(summary.profiles) if summary else []
+        return self.catalog[key]
 
     def node_rows(self) -> dict[str, tuple[int, bool]]:
         """節點名稱 → (priority, enabled)；不在 proxmox_nodes 的節點當成啟用。"""
@@ -249,19 +360,18 @@ def resolve_node(
     node: str,
     requested: Sequence[GpuSpec],
     exclude_request_id: uuid.UUID | None = None,
-    blockers_cache: dict[str, list[str]] | None = None,
 ) -> NodeResolution:
     """機器（在 ``node`` 上）要掛 ``requested`` 這組卡時，套用後要在哪個節點。
 
-    ``blockers_cache``：目標節點 → ``gpu_move_check.move_blockers`` 的結果，同一次呼叫的多組
-    申請可以共用，每個目標節點只算一次。
+    每次呼叫都用新的 ``_Lookups``：搬移檢查與目標儲存必須一起算，不能把
+    ``blockers`` 的快取帶到下一次呼叫，否則命中快取時 ``target_storage``
+    會遺失。
     """
     lookups = _Lookups(
         session=session,
         vmid=vmid,
         node=node,
         exclude_request_id=exclude_request_id,
-        blockers=blockers_cache if blockers_cache is not None else {},
     )
     return _resolve(lookups, requested)
 
@@ -284,12 +394,25 @@ def _resolve(lookups: _Lookups, requested: Sequence[GpuSpec]) -> NodeResolution:
     if node in qualifying:
         return NodeResolution(node, False, None)
     unreadable = lookups.unreadable_nodes()
-    if node in unreadable and lookups.could_host(needed, node):
-        # 目前節點有這些卡、但讀不到用量，不確定放不放得下：不為了一次讀取失敗
-        # 把機器搬走，請稍後再試
+    # 探測失敗的節點和用量掃描讀不到的節點一樣：空位不明，不可當成放不下
+    # 而搬走或回「已滿」。探測失敗時明細已確認節點有這張卡的裝置（或讀不到
+    # 明細），不需要再用 could_host 把關；用量不明的節點仍要先確認節點有
+    # 這些卡，才回讀不到。
+    probe_unknown_nodes = {
+        name
+        for mapping_id in needed
+        for (probe_mapping, name) in lookups.probe_unknown
+        if probe_mapping == mapping_id
+    }
+    if node in probe_unknown_nodes or (
+        node in unreadable and lookups.could_host(needed, node)
+    ):
+        # 目前節點有這些卡、但讀不到用量或探測失敗，不確定放不放得下：
+        # 不為了一次讀取失敗把機器搬走，請稍後再試
         return NodeResolution(None, False, t("gpu_change.usage_unreadable", node=node))
     candidates = sorted(
-        qualifying - {node} - unreadable, key=lambda name: _priority(lookups, name)
+        qualifying - {node} - unreadable - probe_unknown_nodes,
+        key=lambda name: _priority(lookups, name),
     )
     for target in candidates:
         if not lookups.blockers_for(target):
@@ -302,12 +425,13 @@ def _resolve(lookups: _Lookups, requested: Sequence[GpuSpec]) -> NodeResolution:
         return NodeResolution(
             None, False, t("gpu_change.move_blocked", node=first, reasons=reasons)
         )
-    # 只有讀不到的節點可能有空位：說讀不到，不說沒有空位
+    # 只有讀不到或探測失敗的節點可能有空位：說讀不到，不說沒有空位
     unknown = sorted(
         (
             name
             for name in eligible
-            if name in unreadable and lookups.could_host(needed, name)
+            if name in probe_unknown_nodes
+            or (name in unreadable and lookups.could_host(needed, name))
         ),
         key=lambda name: _priority(lookups, name),
     )
@@ -358,6 +482,31 @@ def _new_cards(
     return flags
 
 
+def _detaches_own_card(
+    lookups: _Lookups, requested: Sequence[GpuSpec], node: str, mapping_id: str
+) -> bool:
+    """留在目前節點時，這次會把機器自己掛著的同 mapping 卡拔掉。
+
+    套用流程是先拔掉不要的卡、再掛缺的卡，拔卡後才探測能不能建，所以規劃
+    時舊卡還佔著顯存，即時探測會少報可建的規格；空位計算已經扣掉這台自己
+    的用量，不必再用即時探測否決。
+    """
+    if node != lookups.node:
+        return False
+    attached_count = sum(
+        1 for gpu in lookups.attached() if gpu.mapping_id == mapping_id
+    )
+    if attached_count == 0:
+        return False
+    flags = _new_cards(lookups, requested, node)
+    kept = sum(
+        1
+        for spec, new in zip(requested, flags, strict=True)
+        if not new and spec.mapping_id == mapping_id
+    )
+    return attached_count > kept
+
+
 def _profile_ok(creatable: list[str] | None, spec: GpuSpec) -> bool:
     if creatable is None:
         # 裸直通卡沒有 vGPU 規格可選
@@ -383,6 +532,19 @@ def _mapping_fits(
         for spec, new in zip(requested, new_flags, strict=True)
         if new and spec.mapping_id == mapping_id
     ]
+    if node == lookups.node and not checked:
+        # 保留不動的卡不必再建一次：空位與探測一時失敗都不能讓它被判成放不下，
+        # 更不能因此把整台機器搬走。
+        return True
+    if _detaches_own_card(lookups, requested, node, mapping_id):
+        # 換掉自己掛著的卡：空位計算已經扣掉這台自己的用量，套用時拔卡後
+        # 才重探；這裡只看空位，不用舊卡還佔著顯存時的即時探測否決。
+        if any(spec.mdev_profile for spec in group):
+            if lookups.free_slots(mapping_id, requested=group).get(node, -count) < 0:
+                return False
+        elif lookups.free_slots(mapping_id).get(node, 0) < count:
+            return False
+        return True
     needs_probe = any(
         new and not spec.mdev_profile
         for spec, new in zip(requested, new_flags, strict=True)
@@ -516,11 +678,35 @@ def _fill_profiles(
         if new and not spec.mdev_profile:
             creatable = lookups.creatable(spec.mapping_id, chosen)
             if creatable is not None:
-                if not creatable:
+                if creatable:
+                    spec = GpuSpec(spec.mapping_id, creatable[0])
+                elif _detaches_own_card(
+                    lookups, requested, chosen, spec.mapping_id
+                ):
+                    # 換掉自己掛著的卡時即時探測可能被舊卡佔滿，改看規格目錄
+                    # 挑 VRAM 最小的，拔卡後由套用流程重探確認。
+                    candidates = [
+                        profile
+                        for profile in lookups.catalog_profiles(
+                            spec.mapping_id, chosen
+                        )
+                        if profile.vram_mb > 0
+                        and profile.max_instances > 0
+                        and gpu_service.is_valid_mdev_profile(profile.mdev_type)
+                    ]
+                    if not candidates:
+                        raise BadRequestError(
+                            t("gpu_change.gpu_full", mapping_id=spec.mapping_id)
+                        )
+                    chosen_profile = min(
+                        candidates,
+                        key=lambda profile: (profile.vram_mb, profile.mdev_type),
+                    )
+                    spec = GpuSpec(spec.mapping_id, chosen_profile.mdev_type)
+                else:
                     raise BadRequestError(
                         t("gpu_change.gpu_full", mapping_id=spec.mapping_id)
                     )
-                spec = GpuSpec(spec.mapping_id, creatable[0])
         filled.append(spec)
     return filled
 
@@ -716,6 +902,20 @@ def _option(
             enforce_single=enforce_single,
         )
 
+    # 這個 mapping 的各組需求（空白預設＋每個規格）先一次算好空位，
+    # 逐組評估時共用同一次用量掃描、預留帳本與逐節點明細。
+    lookups.prefetch_requested_free(
+        option.mapping_id,
+        [
+            [
+                spec
+                for spec in [*base, GpuSpec(option.mapping_id, profile)]
+                if spec.mapping_id == option.mapping_id
+            ]
+            for profile in [None, *(p.mdev_type for p in option.profiles)]
+        ],
+    )
+
     # The blank request uses the write path's default-profile filling. Each
     # concrete profile is then validated independently, so a no-op default or
     # current profile cannot hide a valid alternative.
@@ -736,9 +936,17 @@ def _option(
     profiles = []
     for profile in option.profiles:
         candidate = profile_candidates.get(profile.mdev_type)
+        valid = candidate is not None and candidate.valid
         profiles.append(
             profile.model_copy(
-                update={"creatable": candidate is not None and candidate.valid}
+                update={
+                    "creatable": valid,
+                    # 逐規格的原因（例如和目前掛著的規格相同），前端不可把
+                    # creatable=False 一律說成記憶體不足
+                    "blocked_reason": (
+                        None if valid or candidate is None else candidate.reason
+                    ),
+                }
             )
         )
 

@@ -217,6 +217,9 @@ class AILiteLLMRuntimeSnapshot(BaseModel):
     healthy_deployment_count: int = 0
     unhealthy_deployment_count: int = 0
     deployment_status_code: int | None = None
+    # /health 探測失敗（非 2xx、非 JSON 或型別不符）時為 False：部署數是
+    # 「不知道」，不是真的 0，前端不可把 unavailable 當成沒有部署顯示。
+    deployment_health_available: bool = True
 
 
 __all__ = [

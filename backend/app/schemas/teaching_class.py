@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from app.core.i18n import t
 from app.domain.class_schedule import MAX_SLOTS
 from app.schemas.common import require_known_timezone
+from app.schemas.course_environment import require_unprivileged
 
 
 class ScheduleSlotIn(BaseModel):
@@ -109,6 +110,8 @@ class MachineNodeIn(BaseModel):
     disk_gb: int
     network: str | None = None
 
+    check_unprivileged = field_validator("custom_unprivileged")(require_unprivileged)
+
 
 class CourseSelect(BaseModel):
     course_version_id: uuid.UUID
@@ -131,7 +134,9 @@ class WeekIn(BaseModel):
     所以只用課次的 id 指定是哪一列。"""
 
     id: uuid.UUID
-    title: str = ""
+    # 資料表 teaching_class_weeks.title 是 String(255)：在 schema 擋下，免得
+    # flush 時被資料庫拒絕而整批週次回 500
+    title: str = Field(default="", max_length=255)
     # None = 全部機器；否則必須是班級機器節點的 node_key（replace_weeks 檢查）
     target_node_key: str | None = None
     status: Literal["draft", "published", "completed"] = "draft"

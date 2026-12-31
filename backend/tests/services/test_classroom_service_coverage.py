@@ -1,6 +1,7 @@
 """app.services.classroom.classroom_service 的分支覆蓋測試（權限、清單、編排與結束事件）。"""
 
 import logging
+import threading
 import uuid
 from datetime import UTC, date, datetime, time
 from typing import Any
@@ -9,7 +10,12 @@ import pytest
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from app.exceptions import BadRequestError, NotFoundError, PermissionDeniedError
+from app.exceptions import (
+    BadRequestError,
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+)
 from app.models import (
     BatchProvisionJob,
     BatchProvisionTask,
@@ -149,6 +155,7 @@ def _live(
     started_by: uuid.UUID | None = None,
     controller: uuid.UUID | None = None,
     vmid: int = 900,
+    subscriber_count: int = 0,
 ) -> ClassroomSession:
     return ClassroomSession(
         id=uuid.uuid4().hex,
@@ -157,7 +164,7 @@ def _live(
         class_id=class_id or uuid.uuid4(),
         started_by=started_by or uuid.uuid4(),
         controller_user_id=controller,
-        subscriber_count=0,
+        subscriber_count=subscriber_count,
     )
 
 
@@ -356,11 +363,19 @@ def test_list_sessions_for_admin_and_starter(manager: _FakeManager) -> None:
 
 
 async def test_start_broadcast_pushes_live_started(
-    db: Session, manager: _FakeManager, presence: _FakePresence
+    db: Session,
+    manager: _FakeManager,
+    presence: _FakePresence,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     teacher = _user(db, UserRole.teacher)
     teaching_class = _class(db, teacher)
     _resource(db, teacher.id, 610)
+    monkeypatch.setattr(
+        classroom_service.proxmox_service,
+        "find_resource",
+        lambda _vmid: {"type": "qemu", "node": "pve1"},
+    )
 
     live = await classroom_service.start_class_broadcast(
         db, teacher, 610, teaching_class.id
@@ -446,6 +461,302 @@ async def test_set_control_take_and_release_notify_owner(
         "takeover_stopped",
     ]
     assert {user_id for user_id, _ in presence.user_events} == {student.id}
+
+
+# --- 直播來源種類 -------------------------------------------------------------
+
+
+async def test_start_broadcast_rejects_lxc_source(
+    db: Session,
+    manager: _FakeManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LXC 不能直播：上游一律用 qemu 路徑取 ticket，必須在這裡擋下，
+    否則會走到 PVE 才以誤導的 502 失敗。"""
+    teacher = _user(db, UserRole.teacher)
+    teaching_class = _class(db, teacher)
+    _resource(db, teacher.id, 611)
+    monkeypatch.setattr(
+        classroom_service.proxmox_service,
+        "find_resource",
+        lambda _vmid: {"type": "lxc", "node": "pve1"},
+    )
+
+    with pytest.raises(BadRequestError) as caught:
+        await classroom_service.start_class_broadcast(
+            db, teacher, 611, teaching_class.id
+        )
+
+    assert caught.value.status_code == 400
+    assert caught.value.message == "目前直播只支援 VM"
+    assert manager.started == []
+
+
+# --- 跨班既有 session ----------------------------------------------------------
+
+
+async def test_start_broadcast_in_other_class_names_the_occupying_class(
+    db: Session, manager: _FakeManager
+) -> None:
+    """示範機正被別班直播時要說是哪一班，不要只回一個看不出對象的 409。"""
+    teacher = _user(db, UserRole.teacher)
+    other_class = _class(db, teacher)
+    other_class.name = "資安專題"
+    db.add(other_class)
+    db.commit()
+    teaching_class = _class(db, teacher)
+    _resource(db, teacher.id, 612)
+    manager.sessions = [
+        _live(
+            mode=SessionMode.broadcast,
+            class_id=other_class.id,
+            started_by=teacher.id,
+            vmid=612,
+        )
+    ]
+
+    with pytest.raises(ConflictError) as caught:
+        await classroom_service.start_class_broadcast(
+            db, teacher, 612, teaching_class.id
+        )
+
+    assert caught.value.status_code == 409
+    assert "資安專題" in caught.value.message
+    assert "612" in caught.value.message
+    assert manager.started == []
+
+
+async def test_start_broadcast_in_same_class_lets_manager_conflict(
+    db: Session,
+    manager: _FakeManager,
+    presence: _FakePresence,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一班已有直播時行為不變：交給 manager 建新的（測試替身會回新的一場）。"""
+    teacher = _user(db, UserRole.teacher)
+    teaching_class = _class(db, teacher)
+    _resource(db, teacher.id, 613)
+    monkeypatch.setattr(
+        classroom_service.proxmox_service,
+        "find_resource",
+        lambda _vmid: {"type": "qemu", "node": "pve1"},
+    )
+    manager.sessions = [
+        _live(
+            mode=SessionMode.broadcast,
+            class_id=teaching_class.id,
+            started_by=teacher.id,
+            vmid=613,
+        )
+    ]
+
+    live = await classroom_service.start_class_broadcast(
+        db, teacher, 613, teaching_class.id
+    )
+
+    assert live.mode is SessionMode.broadcast
+    assert len(manager.started) == 1
+
+
+# --- DB 檢查移出 event loop ---------------------------------------------------
+
+
+def _watchable_machine(db: Session, teacher: User, student: User, vmid: int) -> TeachingClass:
+    teaching_class = _class(db, teacher, student)
+    node = _node(db, teaching_class)
+    add_student_machine(
+        db,
+        enrollment=_enrollment(db, teaching_class, student.id),
+        node=node,
+        vmid=vmid,
+    )
+    db.commit()
+    return teaching_class
+
+
+async def test_start_class_watch_checks_off_the_event_loop(
+    db: Session, manager: _FakeManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    teacher = _user(db, UserRole.teacher)
+    student = _user(db, UserRole.student)
+    teaching_class = _watchable_machine(db, teacher, student, 801)
+    checked_on: list[int] = []
+    original = classroom_service.require_can_watch_class
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        checked_on.append(threading.get_ident())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(classroom_service, "require_can_watch_class", recording)
+    loop_thread = threading.get_ident()
+
+    live = await classroom_service.start_class_watch(db, teacher, 801, teaching_class.id)
+
+    assert live.mode is SessionMode.monitor
+    assert checked_on and checked_on[0] != loop_thread
+    # 檢查完交易就結束：等 PVE 連線與握手的期間不抱著 DB 連線
+    assert db.in_transaction() is False
+
+
+async def test_start_class_broadcast_checks_off_the_event_loop(
+    db: Session,
+    manager: _FakeManager,
+    presence: _FakePresence,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    teacher = _user(db, UserRole.teacher)
+    teaching_class = _class(db, teacher)
+    _resource(db, teacher.id, 802)
+    monkeypatch.setattr(
+        classroom_service.proxmox_service,
+        "find_resource",
+        lambda _vmid: {"type": "qemu", "node": "pve1"},
+    )
+    checked_on: list[int] = []
+    original = classroom_service.require_can_broadcast_class
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        checked_on.append(threading.get_ident())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(classroom_service, "require_can_broadcast_class", recording)
+    loop_thread = threading.get_ident()
+
+    live = await classroom_service.start_class_broadcast(
+        db, teacher, 802, teaching_class.id
+    )
+
+    assert live.mode is SessionMode.broadcast
+    assert checked_on and checked_on[0] != loop_thread
+    assert db.in_transaction() is False
+
+
+async def test_stop_session_checks_off_the_event_loop(
+    db: Session, manager: _FakeManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    teacher = _user(db, UserRole.teacher)
+    teaching_class = _class(db, teacher)
+    live = _live(class_id=teaching_class.id, started_by=teacher.id, vmid=803)
+    manager.sessions = [live]
+    checked_on: list[int] = []
+    original = classroom_service._require_session_operator
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        checked_on.append(threading.get_ident())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(classroom_service, "_require_session_operator", recording)
+    loop_thread = threading.get_ident()
+
+    await classroom_service.stop_session(db, teacher, live.id)
+
+    assert manager.stopped == [live.id]
+    assert checked_on and checked_on[0] != loop_thread
+    assert db.in_transaction() is False
+
+
+async def test_set_control_checks_off_the_event_loop(
+    db: Session,
+    manager: _FakeManager,
+    presence: _FakePresence,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    teacher = _user(db, UserRole.teacher)
+    student = _user(db, UserRole.student)
+    teaching_class = _class(db, teacher, student)
+    _resource(db, student.id, 804)
+    live = _live(class_id=teaching_class.id, started_by=teacher.id, vmid=804)
+    manager.sessions = [live]
+    checked_on: list[int] = []
+    original = classroom_service._require_session_operator
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        checked_on.append(threading.get_ident())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(classroom_service, "_require_session_operator", recording)
+    loop_thread = threading.get_ident()
+
+    await classroom_service.set_control(db, teacher, live.id, "take")
+
+    assert manager.controllers == [teacher.id]
+    assert [event["type"] for _, event in presence.user_events] == ["takeover_started"]
+    assert checked_on and checked_on[0] != loop_thread
+    assert db.in_transaction() is False
+
+
+# --- 還有人在看時不沿用、不收掉 ------------------------------------------------
+
+
+async def test_start_class_watch_does_not_reuse_busy_monitor_session(
+    db: Session, manager: _FakeManager
+) -> None:
+    """還有人掛著時沿用會讓後來的人關視窗把正在觀看的人踢掉，
+    改開新的 session（manager 會回衝突），不要回傳既有的。"""
+    teacher = _user(db, UserRole.teacher)
+    student = _user(db, UserRole.student)
+    teaching_class = _watchable_machine(db, teacher, student, 805)
+    existing = _live(
+        class_id=teaching_class.id,
+        started_by=teacher.id,
+        vmid=805,
+        subscriber_count=1,
+    )
+    manager.sessions = [existing]
+
+    live = await classroom_service.start_class_watch(db, teacher, 805, teaching_class.id)
+
+    assert live.id != existing.id
+    assert len(manager.started) == 1
+
+
+async def test_stop_session_with_other_subscribers_only_leaves(
+    db: Session, manager: _FakeManager, presence: _FakePresence
+) -> None:
+    """管理員沿用老師的 session 後關視窗：只釋放自己的控制權，
+    不要把老師的 session 收掉。"""
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    student = _user(db, UserRole.student)
+    teaching_class = _class(db, teacher, student)
+    _resource(db, student.id, 806)
+    live = _live(
+        class_id=teaching_class.id,
+        started_by=teacher.id,
+        controller=admin.id,
+        vmid=806,
+        subscriber_count=2,
+    )
+    manager.sessions = [live]
+
+    await classroom_service.stop_session(db, admin, live.id)
+
+    assert manager.stopped == []
+    assert manager.controllers == [None]
+    assert [(uid, event["type"]) for uid, event in presence.user_events] == [
+        (student.id, "takeover_stopped")
+    ]
+
+
+async def test_stop_session_with_other_subscribers_keeps_session_for_starter(
+    db: Session, manager: _FakeManager, presence: _FakePresence
+) -> None:
+    """發起者關視窗但還有人掛著：交給閒置回收，不要立刻收掉。"""
+    teacher = _user(db, UserRole.teacher)
+    teaching_class = _class(db, teacher)
+    live = _live(
+        class_id=teaching_class.id,
+        started_by=teacher.id,
+        vmid=807,
+        subscriber_count=2,
+    )
+    manager.sessions = [live]
+
+    await classroom_service.stop_session(db, teacher, live.id)
+
+    assert manager.stopped == []
+    assert manager.controllers == []
+    assert presence.user_events == []
 
 
 # --- 結束事件 ---------------------------------------------------------------

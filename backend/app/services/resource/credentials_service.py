@@ -51,17 +51,63 @@ logger = logging.getLogger(__name__)
 _LXC_AUTHORIZED_KEYS = "/root/.ssh/authorized_keys"
 
 
+_KEY_TYPES = frozenset(
+    {
+        "ssh-ed25519",
+        "ssh-rsa",
+        "ssh-dss",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+        "ssh-ed25519-cert-v01@openssh.com",
+        "ssh-rsa-cert-v01@openssh.com",
+        "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+        "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+        "sk-ssh-ed25519-cert-v01@openssh.com",
+        "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    }
+)
+
+
+def _key_type_and_base64(key: str) -> tuple[str, str] | None:
+    """找出公鑰行裡的「類型 + base64」；帶選項前綴時也要找到真正的金鑰本體。
+
+    ``restrict ssh-ed25519 AAAA...`` 的前兩欄是選項與類型，拿前兩欄當識別值
+    會讓兩把不同金鑰撞成同一個。找不到已知類型（註解、格式異常的行）回 None。
+    """
+    stripped = key.strip()
+    if stripped.startswith("#"):
+        # 註解行即使內容長得像金鑰（例如被停用的舊金鑰）也不是有效金鑰，
+        # 不可從中解析出識別值，否則會誤判成同一把並刪掉真正有效的那行。
+        return None
+    parts = stripped.split()
+    for index, token in enumerate(parts):
+        if token in _KEY_TYPES and index + 1 < len(parts):
+            return token, parts[index + 1]
+    return None
+
+
 def _key_identity(key: str) -> str:
-    """比對公鑰只看「類型 + base64」，忽略尾端的註解。"""
-    parts = key.strip().split()
-    return " ".join(parts[:2]) if len(parts) >= 2 else key.strip()
+    """比對公鑰只看「類型 + base64」，忽略選項前綴與尾端的註解。
+
+    找不到金鑰類型的行（註解、格式異常）以整行當識別值，原樣保留、不去重。
+    """
+    parsed = _key_type_and_base64(key)
+    if parsed is not None:
+        return " ".join(parsed)
+    return key.strip()
 
 
 def _split_keys(text: str) -> list[str]:
+    # 保留所有非空行（含註解與帶選項的行）：重寫檔案時不能把使用者自維護的
+    # 註解或格式異常的行靜默丟掉，_dedupe 會以整行識別值保留它們。
     keys: list[str] = []
     for line in text.replace("\r", "").split("\n"):
         line = line.strip()
-        if line and not line.startswith("#"):
+        if line:
             keys.append(line)
     return keys
 
@@ -141,6 +187,100 @@ def _qemu_reboot_to_apply(
     return None
 
 
+def _guest_remove_key_script(username: str, key_line: str) -> str:
+    """從登入帳號的 authorized_keys 刪掉指定整行的 POSIX sh 腳本（冪等）。
+
+    只刪與指定行完全相同的行：同「類型 + base64」但選項或註解不同的行
+    仍是清單上保留的金鑰，不可連帶刪掉。檔案不存在視為已刪（回 0）。
+    guest agent 以 root 執行。
+    """
+    q = shlex.quote
+    return (
+        f"USER={q(username)}; "
+        f"LINE={q(key_line)}; "
+        f"HOME_DIR=$(getent passwd \"$USER\" | cut -d: -f6); "
+        f"[ -n \"$HOME_DIR\" ] || exit 1; "
+        f'FILE="$HOME_DIR/.ssh/authorized_keys"; '
+        f'[ -f "$FILE" ] || exit 0; '
+        f'TMP="$FILE.skylab-tmp"; '
+        f'grep -vxF -- "$LINE" "$FILE" > "$TMP"; status=$?; '
+        f'if [ "$status" -gt 1 ]; then rm -f "$TMP"; exit 1; fi; '
+        f'chmod 600 "$TMP" && chown "$USER" "$TMP" && mv "$TMP" "$FILE" '
+        f'|| {{ rm -f "$TMP"; exit 1; }}'
+    )
+
+
+def _qemu_remove_guest_keys(
+    resource_info: dict[str, Any], vmid: int, removed_keys: list[str]
+) -> bool:
+    """經 guest agent 從 VM 內的 authorized_keys 刪掉已從 PVE 清單移除的金鑰。
+
+    cloud-init 套用 sshkeys 時只合併、不刪除 guest 既有的金鑰，單靠改 PVE
+    清單加重開機刪不掉舊金鑰，所以移除／換金鑰後要另外清理 guest。
+    回傳 False 表示清理沒做成（未執行、Windows、agent 不可用、沒登入帳號）：
+    呼叫端必須明確告知使用者舊金鑰仍留在機器內，不能只說「重開機後生效」。
+    LXC 每次都整份覆寫 authorized_keys，不用這條路徑。
+    """
+    targets: list[str] = []
+    for key in removed_keys:
+        stripped = key.strip()
+        # 註解或格式異常的行不是有效金鑰，不用清理 guest；有效金鑰則以整行
+        # 刪除，清單上仍保留的同金鑰不同行不會被連帶刪掉。
+        if _key_type_and_base64(stripped) is not None and stripped not in targets:
+            targets.append(stripped)
+    if not targets:
+        return True
+    if not is_running(resource_info):
+        logger.warning(
+            "VM %s is not running; guest authorized_keys cleanup skipped", vmid
+        )
+        return False
+    try:
+        config = _qemu_config(resource_info, vmid)
+    except Exception as exc:
+        logger.warning("VM %s: cannot read config for guest key cleanup: %s", vmid, exc)
+        return False
+    if _is_windows_config(config):
+        logger.warning(
+            "VM %s is Windows; guest authorized_keys cleanup not supported", vmid
+        )
+        return False
+    ciuser = config.get("ciuser")
+    if not ciuser:
+        logger.warning("VM %s has no ciuser; guest authorized_keys cleanup skipped", vmid)
+        return False
+    node = resource_info["node"]
+    try:
+        if not guest.ping_qemu_agent(node, vmid):
+            logger.warning("VM %s guest agent not responding; key cleanup skipped", vmid)
+            return False
+    except Exception as exc:
+        logger.warning("VM %s guest agent ping failed: %s", vmid, exc)
+        return False
+    cleaned = True
+    for key_line in targets:
+        try:
+            code, _out, err = guest.exec_qemu(
+                node,
+                vmid,
+                ["/bin/sh", "-c", _guest_remove_key_script(str(ciuser), key_line)],
+                timeout=60.0,
+            )
+        except Exception as exc:
+            logger.warning("VM %s guest key cleanup failed: %s", vmid, exc)
+            cleaned = False
+            continue
+        if code != 0:
+            logger.warning(
+                "VM %s guest key cleanup exited %s: %s",
+                vmid,
+                code,
+                (err or "").strip()[:300],
+            )
+            cleaned = False
+    return cleaned
+
+
 # ─── LXC（pct exec） ───────────────────────────────────────────────────────────
 
 
@@ -164,6 +304,9 @@ def _lxc_exec(
         logger.error("CT %s exec failed: %s", vmid, exc)
         raise ProxmoxError(t("resource_settings.lxcExecFailed", vmid=vmid, error=exc))
     if code != 0:
+        logger.error(
+            "CT %s exec exited %s: %s", vmid, code, (err or out or "").strip()[:300]
+        )
         raise ProxmoxError(
             t(
                 "resource_settings.lxcExecFailed",
@@ -175,13 +318,14 @@ def _lxc_exec(
 
 
 def _lxc_authorized_keys(
-    resource_info: dict[str, Any], vmid: int, *, strict: bool = False
+    resource_info: dict[str, Any], vmid: int, *, strict: bool = True
 ) -> list[str]:
     """讀 LXC 的 authorized_keys；檔案不存在時回空清單。
 
-    ``strict=False`` 只給唯讀顯示（get_credentials）用，exec 失敗也回空清單。
-    會接著覆寫檔案的路徑必須 ``strict=True``：讀取失敗若當成「沒有任何金鑰」，
-    後面的寫入會把使用者原有的金鑰全部洗掉。
+    預設 ``strict=True``：讀取失敗往上拋。顯示路徑若回空清單，前端會把它看成
+    「真的沒有金鑰」；會接著覆寫檔案的寫入路徑若把讀取失敗當成「沒有任何金鑰」，
+    還會把使用者原有的金鑰全部洗掉。``strict=False`` 僅保留給明確接受
+    「讀不到就當空清單」的呼叫端使用。
     """
     if not is_running(resource_info):
         return []
@@ -218,6 +362,27 @@ def _has_custom_login_password(db_resource: Any) -> bool:
     )
 
 
+def _qemu_password_reset_blocked(
+    session: Session, db_resource: Any, config: dict[str, Any]
+) -> bool:
+    """這台 VM 的密碼能不能由平台重設（寫 cipassword 後 cloud-init 才套用得了）。
+
+    來源範本偵測為「密碼無法由平台設定」（``password_settable=False``）時，
+    guest 內少了 cloud-init 或 PVE 設定裡沒有 cloud-init 碟，寫入都不會生效；
+    機器自己的設定也沒有 cloud-init 碟時同樣擋下。查不到來源範本不算擋下，
+    但碟的檢查照做。
+    """
+    template_id = getattr(db_resource, "template_id", None)
+    if template_id is not None:
+        template = password_policy.find_template(session, pve_vmid=template_id)
+        if password_policy.keeps_template_credentials(template):
+            return True
+    # 延遲匯入：template_service 會拉進 proxmox operations，避免模組載入循環
+    from app.services.template.template_service import has_cloud_init_drive
+
+    return not has_cloud_init_drive(config)
+
+
 def get_credentials(
     *, session: Session, vmid: int, resource_info: dict[str, Any]
 ) -> CredentialsPublic:
@@ -234,7 +399,9 @@ def get_credentials(
             username=str(ciuser) if ciuser else None,
             has_login_password=bool(db_resource.login_password_encrypted),
             has_custom_login_password=_has_custom_login_password(db_resource),
-            supports_password_reset=True,
+            supports_password_reset=not _qemu_password_reset_blocked(
+                session, db_resource, config
+            ),
             supports_ssh_keys=True,
             is_windows=_is_windows_config(config),
             requires_running=False,
@@ -307,6 +474,40 @@ def get_ssh_key(
     )
 
 
+def _prepare_reset_password_storage(
+    *, new_password: str, password: str | None
+) -> tuple[str | None, str | None]:
+    """在動機器之前先算好要存的雜湊／加密值，回傳 (hash, encrypted)。
+
+    自訂的密碼只留雜湊（LXC 一鍵重置後補回去用），平台解不回來；
+    系統代發的才加密存起來給擁有者看。算雜湊失敗（例如含 NUL）時
+    機器還沒被改動，呼叫端不要先寫 cipassword 或送 chpasswd。
+    """
+    if password:
+        return hash_login_password(new_password), None
+    return None, encrypt_value(new_password)
+
+
+def _store_reset_password(
+    session: Session,
+    db_resource: Any,
+    *,
+    login_password_hash: str | None,
+    login_password_encrypted: str | None,
+) -> None:
+    """把先算好的新密碼寫進資料庫並立刻 commit；呼叫端必須在送出重開機之前完成這步。
+
+    重設會取代任何還沒套用的舊密碼。先 commit 才能避免重開機等待期間
+    行程被終止或租約續期失敗時，PVE 已是新密碼、資料庫還顯示舊密碼。
+    """
+    db_resource.login_password_hash = login_password_hash
+    db_resource.login_password_encrypted = login_password_encrypted
+    db_resource.login_password_pending_encrypted = None
+    db_resource.login_password_pending_hash = None
+    session.add(db_resource)
+    session.commit()
+
+
 @operation_lease_service.leased_writer("credential_reset_password")
 def reset_password(
     *,
@@ -321,17 +522,22 @@ def reset_password(
     db_resource = _get_db_resource(session, vmid)
     rtype = resource_type(resource_info)
     new_password = password or generate_login_password()
+    # 先算好要存的雜湊／加密值：算不出的密碼不要先動機器
+    login_password_hash, login_password_encrypted = _prepare_reset_password_storage(
+        new_password=new_password, password=password
+    )
 
     rebooting = False
     if rtype == "qemu":
         node = resource_info["node"]
+        config = _qemu_config(resource_info, vmid)
+        if _qemu_password_reset_blocked(session, db_resource, config):
+            raise BadRequestError(
+                t("resource_settings.passwordResetUnsupported")
+            )
         # 系統產生的密碼本來就符合 Windows 複雜度；自訂的不合規時才查 ostype，
         # 讀不到 config 直接失敗，不能當成 Linux 放行
-        if (
-            password
-            and windows_password_issues(password)
-            and _is_windows_config(_qemu_config(resource_info, vmid))
-        ):
+        if password and windows_password_issues(password) and _is_windows_config(config):
             password_policy.require_windows_password(password)
         try:
             operation_lease_service.ensure_current_owner(session, vmid)
@@ -343,6 +549,13 @@ def reset_password(
             raise ProxmoxError(
                 t("resource_settings.updateConfigFailed", vmid=vmid, error=exc)
             )
+        # cipassword 寫入成功後先存資料庫，再送出重開機（見 _store_reset_password）
+        _store_reset_password(
+            session,
+            db_resource,
+            login_password_hash=login_password_hash,
+            login_password_encrypted=login_password_encrypted,
+        )
         applied = False
         if is_running(resource_info):
             reboot_error = _qemu_reboot_to_apply(session, resource_info, vmid)
@@ -364,20 +577,15 @@ def reset_password(
             "chpasswd",
             stdin=f"root:{new_password}\n",
         )
+        _store_reset_password(
+            session,
+            db_resource,
+            login_password_hash=login_password_hash,
+            login_password_encrypted=login_password_encrypted,
+        )
         applied = True
         message = t("resource_settings.passwordAppliedNow")
 
-    # 自訂的密碼只留雜湊（LXC 一鍵重置後補回去用），平台解不回來；
-    # 系統代發的才加密存起來給擁有者看。重設會取代任何還沒套用的舊密碼
-    if password:
-        db_resource.login_password_hash = hash_login_password(new_password)
-        db_resource.login_password_encrypted = None
-    else:
-        db_resource.login_password_encrypted = encrypt_value(new_password)
-        db_resource.login_password_hash = None
-    db_resource.login_password_pending_encrypted = None
-    db_resource.login_password_pending_hash = None
-    session.add(db_resource)
     audit_service.log_action(
         session=session,
         user_id=user_id,
@@ -388,7 +596,6 @@ def reset_password(
             f"(applied_immediately={applied}, rebooting={rebooting})"
         ),
     )
-    session.commit()
     return PasswordResetResponse(
         vmid=vmid,
         password=new_password,
@@ -413,9 +620,15 @@ def regenerate_ssh_key(
     private_pem, public_key = generate_ed25519_keypair(comment=f"SkyLab-vm{vmid}")
 
     # 換掉舊的平台公鑰、保留使用者自己加的；LXC 讀取失敗會直接拋錯，不會覆寫
+    current = _current_keys(resource_info, vmid, rtype)
+    removed = [
+        k
+        for k in current
+        if old_public and _key_identity(k) == _key_identity(old_public)
+    ]
     keys = [
         k
-        for k in _current_keys(resource_info, vmid, rtype)
+        for k in current
         if not old_public or _key_identity(k) != _key_identity(old_public)
     ]
     keys.append(public_key)
@@ -438,7 +651,9 @@ def regenerate_ssh_key(
         ssh_public_key=public_key,
         ssh_private_key=private_pem,
         applied_immediately=applied,
-        message=_keys_message(applied),
+        message=_removal_message(
+            applied, rtype, resource_info, vmid, removed, regenerated=True
+        ),
     )
 
 
@@ -467,6 +682,29 @@ def _keys_message(applied: bool) -> str:
         if applied
         else t("resource_settings.sshKeyAppliedOnReboot")
     )
+
+
+def _removal_message(
+    applied: bool,
+    rtype: str,
+    resource_info: dict[str, Any],
+    vmid: int,
+    removed_keys: list[str],
+    *,
+    regenerated: bool = False,
+) -> str:
+    """移除／換掉金鑰後的提示；QEMU 還要確認 guest 內的舊金鑰已清掉。
+
+    清理沒做成時不能只說「重開機後生效」——cloud-init 只合併、不刪除，
+    舊金鑰會一直留在 guest 內可用，必須明確告知要手動刪除。重新產生金鑰
+    時還要同時告知新金鑰要重新開機才生效，否則使用者會拿新私鑰登入失敗。
+    """
+    if rtype == "qemu" and removed_keys:
+        if not _qemu_remove_guest_keys(resource_info, vmid, removed_keys):
+            if regenerated:
+                return t("resource_settings.sshKeyRegenerateGuestCleanupManual")
+            return t("resource_settings.sshKeyGuestCleanupManual")
+    return _keys_message(applied)
 
 
 @operation_lease_service.leased_writer("credential_add_key")
@@ -514,14 +752,18 @@ def remove_authorized_key(
     gpu_change_guard.ensure_not_applying(session, vmid)
     db_resource = _get_db_resource(session, vmid)
     rtype = resource_type(resource_info)
-    ident = _key_identity(public_key)
+    # 平台金鑰以「類型 + base64」擋下（任何寫法都不能刪），但實際刪除只比對
+    # 整行：同一把金鑰帶不同選項或註解是不同的行，刪其中一行不能連帶刪掉
+    # 別的行；清單上帶選項前綴的非平台行也只刪送來的那一行。
     if (
         db_resource.ssh_public_key
-        and _key_identity(db_resource.ssh_public_key) == ident
+        and _key_identity(db_resource.ssh_public_key) == _key_identity(public_key)
     ):
         raise BadRequestError(t("resource_settings.cannotRemovePlatformKey"))
+    target = public_key.strip()
     keys = _current_keys(resource_info, vmid, rtype)
-    remaining = [k for k in keys if _key_identity(k) != ident]
+    removed = [k for k in keys if k.strip() == target]
+    remaining = [k for k in keys if k.strip() != target]
     if len(remaining) == len(keys):
         raise NotFoundError(t("resource_settings.keyNotFound"))
     operation_lease_service.ensure_current_owner(session, vmid)
@@ -531,13 +773,13 @@ def remove_authorized_key(
         user_id=user_id,
         vmid=vmid,
         action="credential_update",
-        details=f"Authorized key removed on {rtype} {vmid}: {ident[:80]}",
+        details=f"Authorized key removed on {rtype} {vmid}: {target[:80]}",
     )
     return AuthorizedKeysResponse(
         vmid=vmid,
         authorized_keys=remaining,
         applied_immediately=applied,
-        message=_keys_message(applied),
+        message=_removal_message(applied, rtype, resource_info, vmid, removed),
     )
 
 
