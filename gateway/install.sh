@@ -310,15 +310,15 @@ STATUS_EOF
 # 重跑時保留現有 nginx.conf（見上），所以這裡要檢查關鍵 include 有沒有
 # 被手動刪掉：刪掉 stream.conf 的 include 時 nginx -t 仍會通過，
 # 但 Port 轉發會全部失效；只警告，不擅自改管理員編輯過的主設定檔。
-if ! grep -Fq "include /etc/nginx/skylab/status.conf;" "$NGINX_CONF"; then
+if ! grep -Eq '^[^#]*include[[:space:]]+/etc/nginx/skylab/status\.conf;' "$NGINX_CONF"; then
     warn "nginx.conf 沒有 include /etc/nginx/skylab/status.conf，nginx exporter 會讀不到 stub_status；"
     warn "請在 http { } 區塊裡補上這一行後執行 nginx -t && systemctl reload nginx"
 fi
-if ! grep -Fq "include /etc/nginx/skylab/http.conf;" "$NGINX_CONF"; then
+if ! grep -Eq '^[^#]*include[[:space:]]+/etc/nginx/skylab/http\.conf;' "$NGINX_CONF"; then
     warn "nginx.conf 沒有 include /etc/nginx/skylab/http.conf，網域反向代理規則不會生效；"
     warn "請在 http { } 區塊裡補上這一行後執行 nginx -t && systemctl reload nginx"
 fi
-if ! grep -Fq "include /etc/nginx/skylab/stream.conf;" "$NGINX_CONF"; then
+if ! grep -Eq '^[^#]*include[[:space:]]+/etc/nginx/skylab/stream\.conf;' "$NGINX_CONF"; then
     warn "nginx.conf 沒有 include /etc/nginx/skylab/stream.conf，Port 轉發規則不會生效；"
     warn "請在 stream { } 區塊裡補上這一行後執行 nginx -t && systemctl reload nginx"
 fi

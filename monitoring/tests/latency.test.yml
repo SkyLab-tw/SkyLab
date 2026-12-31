@@ -417,6 +417,14 @@ tests:
     values: 0+10x20
   - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="75.0",model="A"}
     values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="90.0",model="A"}
+    values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="105.0",model="A"}
+    values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="120.0",model="A"}
+    values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="130.0",model="A"}
+    values: 0+10x20
   - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="+Inf",model="A"}
     values: 0+10x20
   - series: skylab_ai_proxy_queue_wait_seconds_count{job="skylab-backend",model="A"}
@@ -451,9 +459,59 @@ tests:
     values: 0+10x20
   - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="75.0",model="B"}
     values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="90.0",model="B"}
+    values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="105.0",model="B"}
+    values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="120.0",model="B"}
+    values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="130.0",model="B"}
+    values: 0+10x20
   - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="+Inf",model="B"}
     values: 0+10x20
   - series: skylab_ai_proxy_queue_wait_seconds_count{job="skylab-backend",model="B"}
+    values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="0.001",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="0.01",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="0.05",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="0.1",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="0.25",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="0.5",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="1.0",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="2.5",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="5.0",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="10.0",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="30.0",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="45.0",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="60.0",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="70.0",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="75.0",model="C"}
+    values: 0+0x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="90.0",model="C"}
+    values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="105.0",model="C"}
+    values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="120.0",model="C"}
+    values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="130.0",model="C"}
+    values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_bucket{job="skylab-backend",le="+Inf",model="C"}
+    values: 0+10x20
+  - series: skylab_ai_proxy_queue_wait_seconds_count{job="skylab-backend",model="C"}
     values: 0+10x20
   promql_expr_test:
   - expr: histogram_quantile(0.95, sum by (le, source, model, request_type, stream) (rate(skylab_ai_request_duration_seconds_bucket{job="skylab-backend",outcome="success"}[5m])))
@@ -514,12 +572,16 @@ tests:
       value: 29
     - labels: '{model="B"}'
       value: 0.00095
+    - labels: '{model="C"}'
+      value: 89.25
   - expr: sum by (model) (increase(skylab_ai_proxy_queue_wait_seconds_count{job="skylab-backend"}[15m]))
     eval_time: 15m
     exp_samples:
     - labels: '{model="A"}'
       value: 150
     - labels: '{model="B"}'
+      value: 150
+    - labels: '{model="C"}'
       value: 150
 - name: positive_overflow_exposes_clipped_quantile
   interval: 1m

@@ -501,8 +501,11 @@ def _list_litellm_models(target: BenchmarkTarget) -> list[str]:
                 "無法取得可用模型，請確認 LiteLLM 已啟動、金鑰正確，或 models.json 設定正確"
             ) from exc
         if not aliases:
+            # /models 已經取不到清單，這裡的空清單是 models.json 沒有聊天模型，
+            # 不是金鑰權限問題，訊息要說出實際原因。
             raise ValueError(
-                "這把金鑰沒有可用的聊天模型，請檢查金鑰權限或 LiteLLM 設定，或用 --model 指定"
+                "無法從 /models 取得模型清單，且 models.json 沒有可用的聊天模型，"
+                "請確認 LiteLLM 已啟動、金鑰正確或 models.json 設定，或用 --model 指定"
             )
         print(f"[Config] 改用 models.json 的模型 alias: {len(aliases)} 個")
         return aliases

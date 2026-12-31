@@ -557,7 +557,9 @@ services:
   # InfluxDB 2：接收 Proxmox VE 內建 Metric Server 推送的節點／VM／儲存指標
   # （PVE → Datacenter → Metric Server → InfluxDB，不經過 SkyLab 後端）。
   # PVE 節點要連得到這裡，所以要在 .env 把 INFLUXDB_BIND_ADDRESS 改成內網 IP
-  # 並換掉預設 token，見 website/guides/monitoring.md。
+  # 並換掉預設密碼與 token，見 website/guides/monitoring.md。密碼與 token
+  # 只在第一次啟動時寫入 influxdb-data volume，之後改 .env 不會更換已
+  # 初始化的密碼與 token，處理步驟也在 monitoring.md。
   # -------------------------
   influxdb:
     image: influxdb:2.9-alpine
@@ -566,7 +568,9 @@ services:
     restart: unless-stopped
     # 綁到非 loopback 位址時，管理員密碼與 token 若仍是預設值或範例值
     # （.env.example 的 changethis-*）就拒絕啟動，免得同網段的人用公開的
-    # 預設值連進來；只綁 127.0.0.1 的本機開發不受影響。
+    # 預設值連進來；只綁 127.0.0.1 的本機開發不受影響。密碼與 token 只在
+    # 第一次啟動時採用，之後改 .env 不會更換已初始化 volume 裡的密碼與
+    # token，拒絕啟動的訊息會說明要怎麼換。
     entrypoint:
       - /bin/sh
       - -c
@@ -576,13 +580,13 @@ services:
           *)
             case "$${DOCKER_INFLUXDB_INIT_PASSWORD:-}" in
               ""|change-this-influxdb-password|changethis-influxdb|changethis)
-                echo "Refusing to start InfluxDB bound to $${INFLUXDB_BIND_ADDRESS} with a default or empty admin password; set a unique INFLUXDB_ADMIN_PASSWORD." >&2
+                echo "Refusing to start InfluxDB bound to $${INFLUXDB_BIND_ADDRESS} with a default or empty admin password; set a unique INFLUXDB_ADMIN_PASSWORD. An already-initialized influxdb-data volume keeps the password and token from first setup, so changing .env alone does not replace them: while bound to 127.0.0.1, use the influx CLI to create a new operator token, delete the old token and reset the admin password, or delete the volume and reinitialize (existing metrics are lost). See website/guides/monitoring.md." >&2
                 exit 1
                 ;;
             esac
             case "$${DOCKER_INFLUXDB_INIT_ADMIN_TOKEN:-}" in
               ""|change-this-influxdb-token|changethis-influxdb-token|changethis)
-                echo "Refusing to start InfluxDB bound to $${INFLUXDB_BIND_ADDRESS} with a default or empty admin token; set a unique INFLUXDB_ADMIN_TOKEN." >&2
+                echo "Refusing to start InfluxDB bound to $${INFLUXDB_BIND_ADDRESS} with a default or empty admin token; set a unique INFLUXDB_ADMIN_TOKEN. An already-initialized influxdb-data volume keeps the password and token from first setup, so changing .env alone does not replace them: while bound to 127.0.0.1, use the influx CLI to create a new operator token, delete the old token and reset the admin password, or delete the volume and reinitialize (existing metrics are lost). See website/guides/monitoring.md." >&2
                 exit 1
                 ;;
             esac

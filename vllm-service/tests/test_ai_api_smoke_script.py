@@ -200,13 +200,7 @@ def test_smoke_uses_embeddings_for_model_list_marked_embedding() -> None:
                     "object": "list",
                     "data": [
                         {"id": "chat-model"},
-                        {
-                            "id": "BIRC-Embedding",
-                            "model_info": {
-                                "mode": "embedding",
-                                "supported_endpoints": ["/v1/embeddings"],
-                            },
-                        },
+                        {"id": "BIRC-Embedding", "mode": "embedding"},
                     ],
                 }
             )

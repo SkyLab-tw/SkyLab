@@ -148,6 +148,37 @@ def test_litellm_models_fall_back_to_models_json_aliases(monkeypatch, no_litellm
     assert sharegpt_bench._list_litellm_models(target) == ["local-model", "remote-model"]
 
 
+def test_litellm_fallback_without_chat_models_in_models_json_reports_actual_cause(
+    monkeypatch, no_litellm_env
+) -> None:
+    monkeypatch.setenv("LITELLM_API_KEY", "sk-litellm")
+
+    def unreachable(base_url, api_key):
+        raise sharegpt_bench.URLError("connection refused")
+
+    (no_litellm_env / "service" / "models.json").write_text(
+        json.dumps(
+            [
+                {
+                    "alias": "BIRC-Embedding",
+                    "model_info": {
+                        "mode": "embedding",
+                        "supported_endpoints": ["/v1/embeddings"],
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sharegpt_bench, "_fetch_models", unreachable)
+
+    target = sharegpt_bench._resolve_target("litellm")
+
+    with pytest.raises(ValueError, match="models.json 沒有可用的聊天模型") as excinfo:
+        sharegpt_bench._list_litellm_models(target)
+    assert "這把金鑰沒有可用的聊天模型" not in str(excinfo.value)
+
+
 def test_models_json_aliases_include_remote_models(tmp_path: Path) -> None:
     models_json = tmp_path / "models.json"
     models_json.write_text(

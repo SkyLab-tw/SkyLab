@@ -6,6 +6,10 @@ on:
     branches: [main]
     paths:
       - "frontend/**"
+      # some tests cover the manual screenshot scripts and check the manual's wording
+      - "website/scripts/**"
+      - "website/manual/**"
+      - "website/zh-TW/manual/**"
       - ".github/workflows/frontend-tests.yml"
 
 concurrency:

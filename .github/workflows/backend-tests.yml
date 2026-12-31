@@ -6,7 +6,13 @@ on:
     branches: [main]
     paths:
       - "backend/**"
-      - "scripts/AI_live_test/**"
+      # the tests also read these files
+      - "scripts/**"
+      - "monitoring/**"
+      - "gateway/**"
+      - "nginx/**"
+      - "docker-compose.yml"
+      - ".env.example"
       - ".github/workflows/backend-tests.yml"
 
 # Cancel in-progress runs for the same PR/branch when a new commit is pushed
@@ -27,6 +33,8 @@ env:
   POSTGRES_PASSWORD: testpass
   POSTGRES_DB: app_test
   REDIS_URL: redis://localhost:6379/0
+  # the Redis service is part of this job: fail instead of skipping when it is unreachable
+  REDIS_TEST_REQUIRED: "1"
 
   # --- Required by app.core.config ---
   # Use long random-ish strings to avoid the "changethis" warning being

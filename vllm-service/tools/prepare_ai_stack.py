@@ -245,6 +245,9 @@ def _write_with_backup_in_place(resolved: Path, original_bytes: bytes, content: 
         raise ValueError(
             f"無法就地改寫 {resolved}（目錄不可寫），原內容已備份至 {backup_path}：{exc}"
         ) from exc
+    # The backup holds the previous secrets in the system temp directory;
+    # only tell the operator to delete it once the new file is written.
+    print(f"備份 {backup_path} 含有原設定內容，確認新檔案內容無誤後請刪除該備份。")
 
 
 def _write_env_values(path: Path, updates: dict[str, str]) -> None:
@@ -301,15 +304,29 @@ def _write_env_values(path: Path, updates: dict[str, str]) -> None:
             destination.flush()
             os.fsync(destination.fileno())
         os.chmod(temp_path, stat.S_IMODE(original_stat.st_mode))
+        chown_failed = False
         if hasattr(os, "chown"):
-            try:
-                os.chown(temp_path, original_stat.st_uid, original_stat.st_gid)
-            except OSError:
-                # Best-effort: an unprivileged writer cannot chown to another
-                # owner, but the atomic replace still updates the content.
-                pass
+            # Try owner and group separately: a single chown(uid, gid) fails
+            # entirely when the writer may not change the owner, even when the
+            # group could be restored (for example a group member).  The
+            # atomic replace still updates the content either way, so warn
+            # after replacing if either side could not be restored.
+            for uid, gid in (
+                (original_stat.st_uid, -1),
+                (-1, original_stat.st_gid),
+            ):
+                try:
+                    os.chown(temp_path, uid, gid)
+                except OSError:
+                    chown_failed = True
         os.replace(temp_path, resolved)
         temp_path = None
+        if chown_failed:
+            # Only the path and the current account; never print any value.
+            print(
+                f"警告：{resolved} 換檔後擁有者或群組可能已變更為目前執行身分 "
+                f"{getpass.getuser()}，不再是原本的擁有者或群組，請確認擁有者與群組是否正確。"
+            )
     except PermissionError:
         # The access check above can race a permission change (or an ACL
         # that os.access does not report).  The original is still intact

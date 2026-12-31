@@ -904,6 +904,83 @@ def test_write_env_values_in_place_failure_names_the_backup(tmp_path, monkeypatc
     assert path.read_bytes() == before
 
 
+def test_write_env_values_warns_when_chown_fails_without_printing_values(
+    tmp_path, monkeypatch, capsys
+):
+    import getpass
+
+    import prepare_ai_stack
+    from prepare_ai_stack import _write_env_values
+
+    path = tmp_path / ".env"
+    path.write_text("SECRET_KEY=keep-me\nAI_API_API_KEY=old\n")
+
+    def fail_chown(*args, **kwargs):
+        raise PermissionError("operation not permitted")
+
+    monkeypatch.setattr(prepare_ai_stack.os, "chown", fail_chown, raising=False)
+    _write_env_values(path, {"AI_API_API_KEY": "sk-new-service"})
+
+    assert "AI_API_API_KEY=sk-new-service" in path.read_text()
+    out = capsys.readouterr().out
+    assert "擁有者" in out
+    assert str(path) in out
+    assert getpass.getuser() in out
+    assert "sk-new-service" not in out
+    assert "keep-me" not in out
+
+
+def test_write_env_values_tries_owner_and_group_separately(
+    tmp_path, monkeypatch, capsys
+):
+    import prepare_ai_stack
+    from prepare_ai_stack import _write_env_values
+
+    path = tmp_path / ".env"
+    path.write_text("SECRET_KEY=keep-me\nAI_API_API_KEY=old\n")
+    original = path.stat()
+    calls = []
+
+    def fake_chown(target, uid, gid):
+        calls.append((uid, gid))
+        if uid != -1:
+            raise PermissionError("operation not permitted")
+
+    monkeypatch.setattr(prepare_ai_stack.os, "chown", fake_chown, raising=False)
+    _write_env_values(path, {"AI_API_API_KEY": "sk-new-service"})
+
+    assert "AI_API_API_KEY=sk-new-service" in path.read_text()
+    # 擁有者改不了時，群組仍要另外嘗試還原，不能因為一次 chown 失敗就放棄。
+    assert calls == [(original.st_uid, -1), (-1, original.st_gid)]
+    assert "擁有者" in capsys.readouterr().out
+
+
+def test_write_env_values_backup_message_reminds_to_delete_after_confirming(
+    tmp_path, monkeypatch, capsys
+):
+    import re
+
+    import prepare_ai_stack
+    from prepare_ai_stack import _write_env_values
+
+    path = tmp_path / ".env"
+    path.write_text("SECRET_KEY=keep-me\nAI_API_API_KEY=old\n")
+
+    def access(target, mode):
+        # The file itself is writable, but its directory is not.
+        return not Path(target).is_dir()
+
+    monkeypatch.setattr(prepare_ai_stack.os, "access", access)
+    _write_env_values(path, {"AI_API_API_KEY": "sk-new-service"})
+
+    assert "AI_API_API_KEY=sk-new-service" in path.read_text()
+    out = capsys.readouterr().out
+    assert "確認" in out and "刪除" in out
+    match = re.search(r"備份 ([^\s]+) 含有原設定內容", out)
+    assert match, out
+    assert Path(match.group(1)).exists()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
 def test_write_env_values_follows_symlink_and_preserves_it(tmp_path):
     from prepare_ai_stack import _write_env_values

@@ -67,7 +67,9 @@
           },
           "expr": "max(skylab_dependency_up{component=\"ai_gateway\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
@@ -149,7 +151,9 @@
           },
           "expr": "max(up{job=\"litellm\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
@@ -231,7 +235,9 @@
           },
           "expr": "min(up{job=\"vllm\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
@@ -313,7 +319,9 @@
           },
           "expr": "sum(skylab_dependency_up{component=~\"ai_model:.+\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
@@ -379,7 +387,9 @@
           },
           "expr": "(sum(rate(skylab_ai_requests_total[5m])) or vector(0)) * 60",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
@@ -442,7 +452,9 @@
           },
           "expr": "(sum(rate(skylab_ai_requests_total{outcome=~\"unavailable|upstream_error|stream_error|error\"}[5m])) or vector(0)) / clamp_min((sum(rate(skylab_ai_requests_total[5m])) or vector(0)), 1e-9)",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {

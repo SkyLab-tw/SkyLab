@@ -67,16 +67,19 @@ def test_preset_access_token_is_used_for_auth_headers_without_login():
 
 def test_run_with_env_access_token_skips_login(monkeypatch):
     calls = []
+    seen_headers = []
 
     async def fake_login(self):
         calls.append("login")
 
     async def fake_template(self, prompt):
         calls.append("template")
+        seen_headers.append(self._auth_headers())
         return CaseResult("template_recommendation", True, 200, 1, {})
 
     async def fake_pve(self, prompt):
         calls.append("pve")
+        seen_headers.append(self._auth_headers())
         return CaseResult("pve_chat", True, 200, 1, {})
 
     monkeypatch.setattr(campus.CampusAIIntegrationTester, "login", fake_login)
@@ -91,6 +94,11 @@ def test_run_with_env_access_token_skips_login(monkeypatch):
 
     assert calls == ["template", "pve"]
     assert [result.success for result in results] == [True, True]
+    # 環境變數的 token 必須真的傳進 tester，兩個案例都用它組 Authorization 標頭。
+    assert seen_headers == [
+        {"Authorization": "Bearer preset-token"},
+        {"Authorization": "Bearer preset-token"},
+    ]
 
 
 def test_skip_pve_chat_runs_only_template_recommendation(monkeypatch):
@@ -124,7 +132,8 @@ def test_login_turnstile_rejection_points_to_access_token_env():
     tester = _tester()
 
     async def fake_request(method, path, **kwargs):
-        return FakeResponse(400, text='{"detail": "請先完成 Turnstile 驗證"}')
+        # 後端 zh-TW 語系（auth.turnstileRequired）的實際回覆，不含 Turnstile 字樣。
+        return FakeResponse(400, text='{"detail": "請先完成「我不是機器人」驗證"}')
 
     tester._request = fake_request  # type: ignore[method-assign]
 

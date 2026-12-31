@@ -547,9 +547,12 @@ class _SingleEngine:
         _SingleEngine.instances.append(self)
 
     def start(self, wait_ready: bool = True, timeout: int = 1800) -> None:
+        # plans 用完還要再啟動代表監看邏輯多重啟了一次：直接失敗，不要沿用
+        # 上一代的 plan 繼續跑，讓測試在這裡結束而不是無限迴圈。
+        if not _SingleEngine.plans:
+            raise AssertionError("plans 已用完，監看邏輯又啟動了一次引擎")
         self.starts.append(wait_ready)
-        if _SingleEngine.plans:
-            self._plan = _SingleEngine.plans.pop(0)
+        self._plan = _SingleEngine.plans.pop(0)
         self._started_at = _SingleEngine.clock.now if _SingleEngine.clock else 0.0
         self._process = object()
 
