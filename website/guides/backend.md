@@ -85,7 +85,7 @@ All REST routes are mounted under `/api/v1` from `app/api/main.py`. Grouped by a
 
 | Area | Modules | Notes |
 | --- | --- | --- |
-| Auth and users | `login`, `users`, `setup`, `ldap_config`, `private`, `utils` | password / Google / LDAP login, TOTP challenge, refresh, first-install wizard, health checks |
+| Auth and users | `login`, `users`, `setup`, `ldap_config`, `utils` | password / Google / LDAP login, TOTP challenge, refresh, first-install wizard, health checks |
 | Resources | `resources`, `resource_details`, `resource_settings`, `vm`, `lxc`, `templates`, `gpu`, `quotas`, `jobs`, `policies` | list, specs, RRD, snapshots, backups, create (202, clone runs in the worker), GPU mappings, quota usage, task records, login username policy |
 | Requests | `vm_requests`, `spec_change_requests`, `batch_provision` | request workflow, availability and placement advice, spec change approval, whole-class provisioning |
 | Teaching | `teaching_classes`, `classroom`, `courses`, `course_environments`, `quick_practice`, `rubric`, `teacher_judge_*` | classes, timetables, rosters, classroom monitoring and broadcast, course paths, teaching environments, quick practice, AI grading |

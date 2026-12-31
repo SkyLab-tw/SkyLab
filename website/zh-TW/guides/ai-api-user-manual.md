@@ -581,6 +581,7 @@ python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # 合�
 | key 核發回 HTTP 400 | 已有別把 key 用了別名 `campus-ai-api-service`：把那把 key 填進 `AI_API_API_KEY`，或在 LiteLLM 撤銷後重跑 |
 | 429 | 看 `detail.scope`：`account` 帳號每分鐘點數（各模型的扣點見 §6）、`in_progress` 同時進行數；依 `Retry-After` 延後重試 |
 | 400 `unsupported_parameter`／`invalid_model` | 內容帶了 LiteLLM 專用的欄位（例如 `fallbacks`、`num_retries`、`timeout`、`extra_headers`），或 `model` 是用逗號分隔的清單，兩者都不支援。拿掉 `error.param` 指出的欄位，或只填一個模型 ID；這類請求不扣點 |
+| 400 `too_many_sequences` | 請求展開後的生成數量超過模型的席位數上限：`n` 或 `best_of` 太大，或 `/completions` 的 `prompt` 陣列項目太多（讀不到席位數時上限為 16）。降低 `n` 或 `best_of`，或把 `prompt` 陣列拆成多次請求；這類請求不扣點 |
 | 403 `model_not_allowed` | 這個模型已下線（管理員把每人上限設為 `0`），改用 `/models` 中的其他模型 |
 | 413／415 | 請求超過 `AI_API_MAX_REQUEST_BODY_BYTES`，或 Content-Type 不是 JSON |
 | 503 `server_busy` | 排隊已滿、排隊逾時 120 秒（含處理席位一直滿），或被讓位；依 `Retry-After` 延後重試 |

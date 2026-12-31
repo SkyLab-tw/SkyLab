@@ -85,7 +85,7 @@ backend/
 
 | 領域 | 模組 | 說明 |
 | --- | --- | --- |
-| 認證與使用者 | `login`、`users`、`setup`、`ldap_config`、`private`、`utils` | 密碼／Google／LDAP 登入、TOTP 挑戰、refresh、首次安裝精靈、健康檢查 |
+| 認證與使用者 | `login`、`users`、`setup`、`ldap_config`、`utils` | 密碼／Google／LDAP 登入、TOTP 挑戰、refresh、首次安裝精靈、健康檢查 |
 | 資源 | `resources`、`resource_details`、`resource_settings`、`vm`、`lxc`、`templates`、`gpu`、`quotas`、`jobs`、`policies` | 清單、規格、RRD、快照、備份、建立（回 202，clone 在 worker 執行）、GPU 對應、配額用量、任務紀錄、登入帳號命名政策 |
 | 申請 | `vm_requests`、`spec_change_requests`、`batch_provision` | 申請流程、可用性與放置建議、規格變更審核、整班建置 |
 | 教學 | `teaching_classes`、`classroom`、`courses`、`course_environments`、`quick_practice`、`rubric`、`teacher_judge_*` | 班級、課表、名單、教室監看與廣播、課程路徑、教學環境、快速練習、AI導師檢查 |

@@ -591,6 +591,7 @@ points window to clear (up to 65 s) when needed.
 | Key issuance returns HTTP 400 | Another key already uses the alias `campus-ai-api-service`: put that key into `AI_API_API_KEY`, or revoke it in LiteLLM and rerun |
 | 429 | Check `detail.scope`: `account` is the account points per minute (see §6 for the points each model takes), `in_progress` the in-progress count; retry after the `Retry-After` delay |
 | 400 `unsupported_parameter` / `invalid_model` | The body contains a field that only LiteLLM uses, such as `fallbacks`, `num_retries`, `timeout` or `extra_headers`, or `model` is a comma-separated list. Neither is supported; remove the field named in `error.param`, or send a single model ID. These requests take no points |
+| 400 `too_many_sequences` | The request would expand into more sequences than the model's seat count allows: `n` or `best_of` is too large, or a `/completions` `prompt` array has too many entries (when the seat count cannot be read, the limit is 16). Lower `n` or `best_of`, or split a `prompt` array across separate requests. These requests take no points |
 | 403 `model_not_allowed` | The model is offline (an administrator set its per-user limit to `0`); use another model from `/models` |
 | 413 / 415 | Request exceeds `AI_API_MAX_REQUEST_BODY_BYTES`, or Content-Type is not JSON |
 | 503 `server_busy` | The queue is full, the request waited more than 120 seconds (including when the processing seats stay full), or it gave way to another user; retry after the `Retry-After` delay |

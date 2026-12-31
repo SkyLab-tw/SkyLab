@@ -92,13 +92,13 @@ A disabled node shows **Disabled** and "Not accepting new VMs (existing VMs unaf
 
 ![Enable or disable a node (numbers match the steps above)](/manual-shots/en/pve-connections/s08.webp)
 
-### Edit a node's address and priority
+### Edit a node's priority
 
 1. Click the pencil icon (**Edit**) on the node's row.
-2. In **Edit node `<name>`**, change **Host**, **Port** or **Priority**.
+2. In **Edit node `<name>`**, change **Priority**. **Host** and **Port** are written by sync from PVE and are read-only in the edit window; the port follows the parent connection's settings, so to change the port, edit the connection and sync again.
 3. Click **Save**.
 
-![Edit a node's address and priority (numbers match the steps above)](/manual-shots/en/pve-connections/s09.webp)
+![Edit a node's priority (numbers match the steps above)](/manual-shots/en/pve-connections/s09.webp)
 
 ## Fields and options
 
@@ -120,7 +120,7 @@ A disabled node shows **Disabled** and "Not accepting new VMs (existing VMs unaf
 | Default Node | Node used preferentially when none is specified | Optional |
 | Enable this connection | Whether the connection is in use | Shown as **Enabled** or **Disabled** in the list. For what happens to its machines while it is disabled, see [Limits and behaviour to know](#limits-and-behaviour-to-know) |
 | Set as default connection | Makes this the default connection | Only one default |
-| Node Host / Port | Address the platform uses to call that node's PVE API | A wrong value breaks sync and power actions |
+| Node Host / Port | Node address written by sync from PVE; read-only in the edit window | Only updated by sync; the port follows the parent connection's settings, so changing the connection's port takes effect only after syncing again |
 | Node Priority | Tie-breaker between nodes | A whole number from 1 to 10; lower wins; only used when placement scores are close; default 5 |
 
 Each connection row shows the name (with a **Default** tag for the default connection), `host:port · API user`, the **Enabled** or **Disabled** state and the number of synced nodes. Each node row shows the node name (with a **Primary Node** tag where applicable), `host:port · Priority`, and **Online** or **Offline**.
