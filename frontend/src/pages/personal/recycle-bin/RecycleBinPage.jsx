@@ -41,6 +41,11 @@ const BATCH_NAME_PREVIEW = 5;
 /* 一頁幾筆：管理員看得到所有人刪的東西，量大時分頁（跟使用者管理、稽核日誌一樣 50 筆） */
 const PAGE_SIZE = 50;
 const EMPTY = Object.freeze([]);
+/* 會被上層連帶永久刪除的附屬種類：上層先送出時它們在後端一併消失，
+   後續送出時回 404 只代表「已不在回收桶裡」、目標已達成，不算失敗。
+   其他種類的 404 不代表已刪：例如備份的 PVE 連線斷線、或機器已不在 PVE，
+   後端也會回 404 但項目仍留在回收桶，所以一律算失敗並顯示原因 */
+const CASCADE_PURGED_KINDS = new Set(["course_environment_file", "judge_script", "template_attachment"]);
 
 /** 來源（被刪的東西原本在哪個功能）：下拉選單的順序照這裡 */
 const KIND_ORDER = Object.freeze([
@@ -480,8 +485,9 @@ export default function RecycleBinPage() {
           return await RecycleBinService.purge(item.kind, item.id);
         } catch (error) {
           /* 上層先刪時附屬項目會被連帶刪除（例如環境刪掉時文件一併消失），
-             後端回 404 代表已經不在回收桶裡、目標已達成，不算失敗 */
-          if (isNotFound(error)) return null;
+             這幾種的 404 只代表已經不在回收桶裡、目標已達成，不算失敗；
+             其他種類的 404 可能只是 PVE 讀不到，項目還在回收桶，照舊算失敗 */
+          if (isNotFound(error) && CASCADE_PURGED_KINDS.has(item.kind)) return null;
           throw error;
         }
       },

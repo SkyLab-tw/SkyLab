@@ -103,6 +103,7 @@ function describeJobTransition(job, t) {
 
 /* Service Worker → 頁面的訊息型別（與 public/sw.js 對應） */
 const SW_OPEN_JOB_MESSAGE = "skylab:open-job";
+const SW_OPEN_REMINDER_MESSAGE = "skylab:open-reminder";
 const SW_NAVIGATE_MESSAGE = "skylab:navigate";
 const SW_PING_MESSAGE = "skylab:ping";
 const SW_PONG_MESSAGE = "skylab:pong";
@@ -152,6 +153,9 @@ function notifyJobTransition(job, onView, t, { desktopFallback = true } = {}) {
       body: info.description,
       tag: job.id,
       onClick: () => onView(job.id),
+      // Service Worker 退路傳不進 onClick：帶 kind／id 與 ?job= 網址，
+      // 點通知時才能開任務詳情（沿用推播的 data 形狀）。
+      data: { kind: "job", id: job.id, url: `/jobs?job=${encodeURIComponent(job.id)}` },
     });
   }
 }
@@ -209,6 +213,8 @@ export default function JobsProvider({ children }) {
   const [desktopPrefEnabled, setDesktopPrefEnabled] = useState(() => isDesktopPrefEnabled());
   // WS callback 以 [] 依賴掛載，點擊提醒通知的處理要走 ref 才拿得到最新的 user／navigate
   const reminderClickRef = useRef(() => {});
+  // Service Worker 訊息處理同樣以掛載時閉包掛上，提醒標已讀要走 ref 拿最新的 markReminderRead
+  const openReminderRef = useRef(() => {});
   const readReminderIdsRef = useRef(readReminderIds);
   readReminderIdsRef.current = readReminderIds;
 
@@ -273,6 +279,9 @@ export default function JobsProvider({ children }) {
               body: reminder.description,
               tag: reminder.id,
               onClick: () => reminderClickRef.current(reminder),
+              // Service Worker 退路傳不進 onClick：帶 kind／id 與提醒目標，
+              // 點通知時才能標已讀並跳到目標（沿用推播的 data 形狀）。
+              data: { kind: "reminder", id: reminder.id, url: reminder.target },
             });
           }
         }
@@ -329,6 +338,16 @@ export default function JobsProvider({ children }) {
       }
       if (data.type === SW_OPEN_JOB_MESSAGE && data.jobId) {
         setFocusJobId(data.jobId);
+      } else if (data.type === SW_OPEN_REMINDER_MESSAGE && data.reminderId) {
+        // 提醒通知：標已讀再跳目標；url 同 navigate 一樣只認同源路徑
+        try {
+          const url = new URL(typeof data.url === "string" ? data.url : "/", window.location.origin);
+          if (url.origin === window.location.origin) {
+            void openReminderRef.current(data.reminderId, url.pathname + url.search + url.hash);
+          }
+        } catch {
+          // 非法 URL 直接忽略
+        }
       } else if (data.type === SW_NAVIGATE_MESSAGE && typeof data.url === "string") {
         // 推播帶的是站內相對路徑；防禦性地去掉 origin 避免整頁重載
         try {
@@ -472,6 +491,12 @@ export default function JobsProvider({ children }) {
   reminderClickRef.current = async (reminder) => {
     markReminderRead(reminder.id);
     if (reminder.target) await navigateAfterConfirm(reminder.target);
+  };
+
+  /* Service Worker 退路：同樣標已讀並跳到目標頁（跳離前先確認未儲存內容） */
+  openReminderRef.current = async (reminderId, path) => {
+    markReminderRead(reminderId);
+    if (path) await navigateAfterConfirm(path);
   };
 
   /* 使用者可能在瀏覽器的網站設定改過權限：popover 開啟時重新讀一次 */

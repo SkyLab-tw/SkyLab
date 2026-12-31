@@ -86,7 +86,7 @@ async function renderAndOpen() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  mocks.listAll.mockResolvedValue([]);
+  mocks.listAll.mockResolvedValue({ data: [], count: 0, truncated: false });
   mocks.listPendingRegistrations.mockResolvedValue({ data: [] });
   mocks.saveRegistrationPolicy.mockImplementation(async (payload) => payload);
   window.localStorage.clear();

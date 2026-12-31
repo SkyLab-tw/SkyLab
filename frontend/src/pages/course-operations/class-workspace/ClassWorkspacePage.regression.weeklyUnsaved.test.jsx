@@ -212,3 +212,60 @@ test("未儲存時切分頁先確認：取消留在每週內容，同意才走",
   host.remove();
   client.clear();
 });
+
+test("未儲存時按返回班級管理先確認：取消留在每週內容，同意才離開", async () => {
+  const serverWeeks = [1, 2].map((number) => ({
+    id: `w${number}`, week_number: number, session_date: `2026-09-0${number + 6}`,
+    title: `主題 ${number}`, target_node_key: null, status: "draft", files: [],
+  }));
+  vi.spyOn(TeachingClassesService, "get").mockResolvedValue({
+    id: "c1", name: "Linux", term: "115-1", location: "", status: "active", timezone: "Asia/Taipei",
+    start_date: "2026-09-01", end_date: "2027-01-31", boot_lead_minutes: 10, shutdown_grace_minutes: 30,
+    machine_nodes: [], students: [], schedule_slots: [], late_join: { limit: 5, used: 0 }, weeks: serverWeeks,
+  });
+  const client = createQueryClient({ queries: { refetchOnWindowFocus: false } });
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  act(() => {
+    root.render(withQueryClient(
+      <MemoryRouter initialEntries={["/class-management/c1/weekly"]}>
+        <UnsavedChangesProvider>
+          <Routes>
+            <Route path="/class-management/:classId/:section" element={<ClassWorkspacePage />} />
+            <Route path="/class-management" element={<div data-testid="class-management">班級管理</div>} />
+          </Routes>
+        </UnsavedChangesProvider>
+      </MemoryRouter>,
+      client,
+    ));
+  });
+  await settle();
+
+  const rowInput = host.querySelector('[data-guide="class-weekly-row"] input:not([type="file"])');
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(rowInput, "改過的主題");
+    rowInput.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await settle();
+
+  const backButton = () => Array.from(host.querySelectorAll("button")).find(
+    (button) => button.textContent.includes(i18n.t("ClassWorkspacePage.backToClassManagementBtn", { ns: "teaching" })),
+  );
+  expect(backButton()).toBeTruthy();
+
+  confirmMock.mockResolvedValueOnce(false);
+  await act(async () => { backButton().click(); await settle(); });
+  expect(confirmMock).toHaveBeenCalledTimes(1);
+  expect(host.querySelector('[data-guide="class-weekly-list"]')).toBeTruthy();
+  expect(host.querySelector('[data-testid="class-management"]')).toBeNull();
+
+  confirmMock.mockResolvedValueOnce(true);
+  await act(async () => { backButton().click(); await settle(); });
+  expect(host.querySelector('[data-guide="class-weekly-list"]')).toBeNull();
+  expect(host.querySelector('[data-testid="class-management"]')).toBeTruthy();
+
+  act(() => root.unmount());
+  host.remove();
+  client.clear();
+});

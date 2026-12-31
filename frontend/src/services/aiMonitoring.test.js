@@ -54,6 +54,19 @@ describe("AiMonitoringService", () => {
     expect(blob).toBeInstanceOf(Blob);
   });
 
+  test("template 呼叫清單可以帶模型名稱篩選", async () => {
+    await AiMonitoringService.listTemplateCalls({
+      startDate: "2026-09-01T00:00:00.000Z",
+      endDate: "2026-09-08T00:00:00.000Z",
+      modelName: "Qwen/Qwen2.5-7B",
+      limit: 100,
+    });
+
+    expect(apiGetMock).toHaveBeenCalledWith(
+      "/api/v1/ai-api/monitoring/template-calls?start_date=2026-09-01T00%3A00%3A00.000Z&end_date=2026-09-08T00%3A00%3A00.000Z&model_name=Qwen%2FQwen2.5-7B&limit=100",
+    );
+  });
+
   test("runtime 使用管理員專用的觀測端點", async () => {
     await AiMonitoringService.runtime();
 

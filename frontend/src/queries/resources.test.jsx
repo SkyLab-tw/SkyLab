@@ -154,6 +154,68 @@ describe("useMyResourcesQuery", () => {
     expect(seen.data.resources).toEqual([{ vmid: 101, status: "running" }]);
   });
 
+  test("cancelling an in-flight refresh while the session request is pending does not log an abort as an error", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.list
+      .mockResolvedValueOnce([{ vmid: 101, status: "stopped" }])
+      .mockImplementationOnce(() => new Promise(() => {}));
+    mocks.listMySessions
+      .mockResolvedValueOnce([])
+      .mockImplementationOnce(
+        ({ signal }) =>
+          new Promise((_, reject) => {
+            const abortError = Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+            if (signal?.aborted) {
+              reject(abortError);
+              return;
+            }
+            signal?.addEventListener("abort", () => reject(abortError), { once: true });
+          }),
+      );
+    const client = createTestQueryClient();
+    await act(async () => { root.render(withQueryClient(<Probe />, client)); });
+    await flush();
+    expect(seen.data.resources).toEqual([{ vmid: 101, status: "stopped" }]);
+
+    let refetching;
+    await act(async () => { refetching = seen.refetch(); });
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(mocks.listMySessions).toHaveBeenCalledTimes(2);
+    await act(async () => { await seen.updater.update({ vmid: 101, status: "running" }); });
+    await act(async () => { await refetching; });
+    await flush();
+
+    const loggedErrors = errorSpy.mock.calls;
+    errorSpy.mockRestore();
+    expect(loggedErrors).toHaveLength(0);
+    expect(seen.fetchStatus).toBe("idle");
+    expect(seen.data.resources).toEqual([{ vmid: 101, status: "running" }]);
+    expect(seen.data.sessions).toEqual([]);
+  });
+
+  test("unmounting while the session request is pending does not log an abort as an error", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.list.mockImplementationOnce(() => new Promise(() => {}));
+    mocks.listMySessions.mockImplementationOnce(
+      ({ signal }) =>
+        new Promise((_, reject) => {
+          const abortError = Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+          if (signal?.aborted) {
+            reject(abortError);
+            return;
+          }
+          signal?.addEventListener("abort", () => reject(abortError), { once: true });
+        }),
+    );
+    await act(async () => { root.render(withQueryClient(<Probe />)); });
+    expect(mocks.listMySessions).toHaveBeenCalledTimes(1);
+    act(() => { root.unmount(); });
+    await flush();
+    const loggedErrors = errorSpy.mock.calls;
+    errorSpy.mockRestore();
+    expect(loggedErrors).toHaveLength(0);
+  });
+
   test("update() before the first load completes is a no-op and does not cancel the load", async () => {
     let resolveList;
     mocks.list.mockImplementationOnce(() => new Promise((resolve) => { resolveList = resolve; }));

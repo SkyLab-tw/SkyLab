@@ -220,45 +220,47 @@ function DemoOverview({ t, lang }) {
         </div>
       </section>
 
-      <div className={ov.kpiGrid}>
-        <KpiCard
-          icon="memory"
-          label="CPU"
-          value={2}
-          unit={t("OverviewTab.coresUnit")}
-          caption={t("OverviewTab.liveUsage", { pct: 36 })}
-          pct={36}
-          segments={coreSegments(2)}
-          live
-        />
-        <KpiCard
-          icon="sd_card"
-          label={t("MonitoringTab.memory")}
-          value={4}
-          unit="GB"
-          caption={t("OverviewTab.liveUsage", { pct: 58 })}
-          pct={58}
-          segments={gbSegments(4 * GB)}
-          live
-        />
-        <KpiCard
-          icon="storage"
-          label={t("MonitoringTab.disk")}
-          value={40}
-          unit="GB"
-          caption={t("OverviewTab.diskUsage", { used: "16.8 GB", pct: 42 })}
-          pct={42}
-          segments={gbSegments(40 * GB)}
-          live
-        />
-        <KpiCard
-          icon="schedule"
-          label={t("OverviewTab.uptimeLabel")}
-          value={t("OverviewTab.uptimeDays", DEMO_UPTIME)}
-          text
-          caption={t("OverviewTab.uptimeSince", { time: bootedAt })}
-          live
-        />
+      <div className={ov.kpiGridWrap}>
+        <div className={ov.kpiGrid}>
+          <KpiCard
+            icon="memory"
+            label="CPU"
+            value={2}
+            unit={t("OverviewTab.coresUnit")}
+            caption={t("OverviewTab.liveUsage", { pct: 36 })}
+            pct={36}
+            segments={coreSegments(2)}
+            live
+          />
+          <KpiCard
+            icon="sd_card"
+            label={t("MonitoringTab.memory")}
+            value={4}
+            unit="GB"
+            caption={t("OverviewTab.liveUsage", { pct: 58 })}
+            pct={58}
+            segments={gbSegments(4 * GB)}
+            live
+          />
+          <KpiCard
+            icon="storage"
+            label={t("MonitoringTab.disk")}
+            value={40}
+            unit="GB"
+            caption={t("OverviewTab.diskUsage", { used: "16.8 GB", pct: 42 })}
+            pct={42}
+            segments={gbSegments(40 * GB)}
+            live
+          />
+          <KpiCard
+            icon="schedule"
+            label={t("OverviewTab.uptimeLabel")}
+            value={t("OverviewTab.uptimeDays", DEMO_UPTIME)}
+            text
+            caption={t("OverviewTab.uptimeSince", { time: bootedAt })}
+            live
+          />
+        </div>
       </div>
 
       <div className={ov.grid2}>
@@ -428,6 +430,7 @@ function DemoMonitoring({ t, toolbar }) {
               ]}
               unit="KB/s"
               height={260}
+              yAxisWidth={64}
             />
           )}
         </div>

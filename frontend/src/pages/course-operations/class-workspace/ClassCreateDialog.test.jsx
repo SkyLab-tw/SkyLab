@@ -9,7 +9,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeAll, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
 
 import ClassCreateDialog from "./ClassCreateDialog";
 import { TeachingClassesService } from "../../../services/teachingClasses";
@@ -17,6 +17,16 @@ import i18n from "../../../i18n";
 
 // en／ja 語系檔用到才載入；這裡要檢查三語都有 key，先全部載入
 beforeAll(() => i18n.loadLanguages(["en", "ja"]));
+
+/* 固定現在時間：夾具的結束日是 2027-01-10，實際日期過去後會被「已經結束」的檢查擋下。
+   只假造 Date，計時器仍用真的。 */
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 8, 7, 12, 0) });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 /* i18n.t 找不到 key 時回傳 key 本身，比對 t(key) 抓不到漏翻；先確認三個語系都有 */
 const tt = (key, options) => {

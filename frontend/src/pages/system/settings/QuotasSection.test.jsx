@@ -58,7 +58,7 @@ beforeEach(() => {
   mocks.getGlobal.mockImplementation(async () => ({ ...GLOBAL }));
   mocks.remove.mockResolvedValue(undefined);
   mocks.create.mockResolvedValue(undefined);
-  mocks.listAll.mockResolvedValue([]);
+  mocks.listAll.mockResolvedValue({ data: [], count: 0, truncated: false });
   mocks.confirm.mockResolvedValue(true);
   host = document.createElement("div");
   document.body.append(host);
@@ -123,11 +123,15 @@ test("使用者清單載入失敗時提示，挑選器不假裝清單完整", as
 });
 
 test("新增個人配額時挑不到管理員（管理員不受配額限制）", async () => {
-  mocks.listAll.mockResolvedValue([
-    { id: "s1", email: "student@example.edu", role: "student" },
-    { id: "t1", email: "teacher@example.edu", role: "teacher" },
-    { id: "a1", email: "admin@example.edu", role: "admin", is_superuser: true },
-  ]);
+  mocks.listAll.mockResolvedValue({
+    data: [
+      { id: "s1", email: "student@example.edu", role: "student" },
+      { id: "t1", email: "teacher@example.edu", role: "teacher" },
+      { id: "a1", email: "admin@example.edu", role: "admin", is_superuser: true },
+    ],
+    count: 3,
+    truncated: false,
+  });
   await act(async () => root.render(withQueryClient(<QuotasSection />)));
   await flush();
 
@@ -140,6 +144,25 @@ test("新增個人配額時挑不到管理員（管理員不受配額限制）",
 
   const emails = [...document.querySelectorAll("li button")].map((b) => b.textContent);
   expect(emails).toEqual(["student@example.edu", "teacher@example.edu"]);
+});
+
+test("使用者清單截斷時挑選器仍列出已載入的使用者，並顯示只涵蓋已載入帳號的說明", async () => {
+  mocks.listAll.mockResolvedValue({
+    data: [{ id: "s1", email: "student@example.edu", role: "student" }],
+    count: 6000,
+    truncated: true,
+  });
+  await act(async () => root.render(withQueryClient(<QuotasSection />)));
+  await flush();
+
+  const addBtn = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("QuotasTab.addQuota"));
+  await act(async () => addBtn.click());
+  await flush();
+
+  /* 不整頁失敗：已載入的使用者照常挑得到，說明固定寫在挑選器下方（t mock 回 key 名） */
+  expect(document.querySelector("#quota-user")).toBeTruthy();
+  expect(document.body.textContent).toContain("users.listAllTruncated");
+  expect(mocks.toast.error).not.toHaveBeenCalled();
 });
 
 test("全域設定的數值真的變了才重設表單", async () => {
@@ -235,9 +258,11 @@ test("全域配額載入失敗時新增鈕停用，不以 0（不限）當預設
 });
 
 test("新增個人配額只改 CPU 時，其餘欄位送全域預設值而不是 0", async () => {
-  mocks.listAll.mockResolvedValue([
-    { id: "s1", email: "student@example.edu", role: "student" },
-  ]);
+  mocks.listAll.mockResolvedValue({
+    data: [{ id: "s1", email: "student@example.edu", role: "student" }],
+    count: 1,
+    truncated: false,
+  });
   await act(async () => root.render(withQueryClient(<QuotasSection />)));
   await flush();
   await openCreateDialogAndPickStudent();
@@ -266,9 +291,11 @@ test("建立中取消鈕停用，寫入完成前不能關閉對話框", async ()
   mocks.create.mockImplementationOnce(
     () => new Promise((resolve) => { resolveCreate = resolve; }),
   );
-  mocks.listAll.mockResolvedValue([
-    { id: "s1", email: "student@example.edu", role: "student" },
-  ]);
+  mocks.listAll.mockResolvedValue({
+    data: [{ id: "s1", email: "student@example.edu", role: "student" }],
+    count: 1,
+    truncated: false,
+  });
   await act(async () => root.render(withQueryClient(<QuotasSection />)));
   await flush();
   await openCreateDialogAndPickStudent();

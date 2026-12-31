@@ -216,16 +216,43 @@ it("only accepts https or site-relative avatar URLs", async () => {
   await act(async () => buttonByText(host, "ProfileTab.edit").click());
 
   const avatarInput = host.querySelectorAll("input")[2];
+  /* 預設使用者沒有頭像，值沒改過時不驗證；先輸入一個值再檢查 pattern */
+  await act(async () => typeInto(avatarInput, "https://example.com/avatar.png"));
   expect(avatarInput.getAttribute("pattern")).toBe("https://.+|/.*");
   expect(host.textContent).toContain("ProfileTab.avatarUrlHint");
 });
 
+it("keeps an already-saved http avatar editable until the URL changes", async () => {
+  await act(async () => root.render(<Harness />));
+  await act(async () => Harness.setUser({ avatar_url: "http://img.example.com/me.png" }));
+  await act(async () => buttonByText(host, "ProfileTab.edit").click());
+
+  const avatarInput = host.querySelectorAll("input")[2];
+  expect(avatarInput.getAttribute("pattern")).toBeNull();
+  expect(avatarInput.checkValidity()).toBe(true);
+
+  await act(async () => typeInto(avatarInput, "http://img.example.com/other.png"));
+  expect(avatarInput.checkValidity()).toBe(false);
+});
+
 it("refocuses the code field after a rejected TOTP-disable attempt", async () => {
-  disableTotp.mockRejectedValue(new Error("bad code"));
+  let rejectDisable;
+  disableTotp.mockReturnValue(new Promise((_, reject) => { rejectDisable = reject; }));
   await act(async () => root.render(<AccountSettingsPage />));
   await act(async () => buttonByText(host, "TwoFactorSection.disable").click());
   await act(async () => typeInto(dialog().querySelector("input"), "123456"));
   await act(async () => buttonByText(dialog(), "TwoFactorSection.confirmDisable").click());
+
+  /* 請求進行中輸入框已重繪成 disabled，焦點先離開它 */
+  expect(dialog().querySelector("input").disabled).toBe(true);
+  dialog().querySelector("input").blur();
+  if (document.activeElement === dialog().querySelector("input")) {
+    /* happy-dom 對 disabled 元素呼叫 blur() 不移焦點，改讓 body 取得焦點模擬焦點流失 */
+    document.body.focus();
+  }
+  expect(document.activeElement).not.toBe(dialog().querySelector("input"));
+
+  await act(async () => { rejectDisable(new Error("bad code")); });
   await act(async () => wait(200));
 
   expect(dialog()).toBeTruthy();

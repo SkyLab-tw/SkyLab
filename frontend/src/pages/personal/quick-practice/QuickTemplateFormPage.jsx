@@ -75,8 +75,8 @@ export default function QuickTemplateFormPage() {
       if (error?.timeout || error?.status === 408) {
         /* 逾時只代表瀏覽器等不及，後端可能還在建立：失效資源快取並提示到「我的資源」確認，不要當成失敗或重按 */
         resourceCache.invalidate();
-        if (mountedRef.current) toast.warning(t("QuickTemplateFormPage.launchTimeout"));
-      } else if (mountedRef.current) {
+        toast.warning(t("QuickTemplateFormPage.launchTimeout"));
+      } else {
         toast.error(error?.message ?? t("QuickTemplateFormPage.launchFailed"));
       }
     } finally {

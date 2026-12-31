@@ -363,15 +363,19 @@ function ServiceTab({ service, gatewayReady, host, onDirtyChange, onGoToConnecti
   const configQuery = useGatewayServiceConfigQuery(service, { enabled: gatewayReady });
   const { logs, pending: logsPending, refetch: refreshLogs } = useLiveLogs(service, gatewayReady);
   /* 只有還沒有任何資料時才顯示載入中；重抓期間保留畫面上的內容與編輯器，
-     否則狀態或設定檔從沒讀成功時，操作後重抓會把整個分頁換成轉圈、編輯器的游標與復原紀錄一併消失（見 useQueryView） */
+     否則狀態或設定檔從沒讀成功時，操作後重抓會把整個分頁換成轉圈、編輯器的游標與復原紀錄一併消失（見 useQueryView）。
+     例外是進分頁後第一次抓取：快取裡的舊內容不能讓人開始編輯，寫回去時會蓋掉 Gateway 上較新的設定，
+     所以這段期間也要顯示載入中；這個條件只在第一次抓取成立，服務操作後的重抓不會卸載編輯器 */
   const statusView = useQueryView(statusQuery);
   const configView = useQueryView(configQuery);
   const loading = gatewayReady
-    && (statusView.loading || configView.loading || logsPending);
+    && (statusView.loading || configView.loading
+      || (configQuery.isFetching && !configQuery.isFetchedAfterMount)
+      || logsPending);
 
   /* 讀取失敗不可與「檔案是空的」混為一談，否則空白編輯器會顯示「已同步」，寫入時直接覆蓋遠端設定檔：
      失敗時鎖住寫入（loadFailed），只留重新載入；編輯器裡既有的文字保留，不因重抓失敗而清空 */
-  const configLoadFailed = configQuery.isError;
+  const configLoadFailed = configQuery.isError || Boolean(configView.error);
   const serverContent = configLoadFailed ? "" : configQuery.data?.content ?? "";
   const serverVersion = configLoadFailed ? configQuery.errorUpdatedAt : configQuery.dataUpdatedAt;
   /* 編輯中的文字與它所根據的那份內容；每抓回一份新內容就換進編輯器，但有未寫入的修改時不蓋掉，
@@ -395,10 +399,10 @@ function ServiceTab({ service, gatewayReady, host, onDirtyChange, onGoToConnecti
   const dirty = configText !== savedText;
   const setConfigText = (text) => setEditor((prev) => ({ ...prev, text }));
 
-  /* 編輯器的「重新載入」：三份一起重抓 */
+  /* 編輯器的「重新載入」：三份一起重抓；設定檔走 retry()，從沒讀成功時回到載入中，不會先畫出未鎖住的空白編輯器 */
   function fetchAll() {
     statusQuery.refetch();
-    configQuery.refetch();
+    configView.retry();
     refreshLogs();
   }
 
@@ -420,7 +424,15 @@ function ServiceTab({ service, gatewayReady, host, onDirtyChange, onGoToConnecti
       await statusQuery.refetch();
       refreshLogs();
     } catch (err) {
-      toast.error(err?.message ?? t("GatewayPage.toastActionFailed", { action: label }));
+      /* 後端服務控制允許的時間比前端逾時長，失敗時也重抓狀態與日誌，
+         否則畫面停在舊狀態；逾時時後端可能仍在做完動作 */
+      if (err?.timeout || err?.status === 408) {
+        toast.error(t("GatewayPage.toastActionTimeout", { action: label }));
+      } else {
+        toast.error(err?.message ?? t("GatewayPage.toastActionFailed", { action: label }));
+      }
+      await statusQuery.refetch();
+      refreshLogs();
     } finally {
       setActing(null);
     }
@@ -538,7 +550,15 @@ function WireGuardTab({ gatewayReady, onGoToConnection }) {
       await Promise.all([overviewQuery.refetch(), statusQuery.refetch()]);
       refreshLogs();
     } catch (err) {
-      toast.error(err?.message ?? t("GatewayPage.toastActionFailed", { action: label }));
+      /* 後端服務控制允許的時間比前端逾時長，失敗時也重抓摘要、狀態與日誌，
+         否則畫面停在舊狀態；逾時時後端可能仍在做完動作 */
+      if (err?.timeout || err?.status === 408) {
+        toast.error(t("GatewayPage.toastActionTimeout", { action: label }));
+      } else {
+        toast.error(err?.message ?? t("GatewayPage.toastActionFailed", { action: label }));
+      }
+      await Promise.all([overviewQuery.refetch(), statusQuery.refetch()]);
+      refreshLogs();
     } finally {
       setActing(null);
     }

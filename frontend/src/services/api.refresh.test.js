@@ -370,6 +370,51 @@ describe("API 的 401 refresh 流程", () => {
     expect(dispatched.filter((event) => event === "auth:unauthorized")).toHaveLength(1);
   });
 
+  test("多個請求同時確認 refresh 失效時，每一個都回帶 authExpired 的 401", async () => {
+    AuthStorage.setTokens({ access_token: "old-a", refresh_token: "bad-r" });
+    fetchMock
+      .mockResolvedValueOnce(jsonRes(401))
+      .mockResolvedValueOnce(jsonRes(401))
+      .mockResolvedValueOnce(jsonRes(401));
+
+    const results = await Promise.allSettled([
+      apiGet("/api/v1/users/me"),
+      apiGet("/api/v1/users/me"),
+    ]);
+
+    expect(results.every(
+      (result) => result.status === "rejected"
+        && result.reason?.status === 401
+        && result.reason?.authExpired === true,
+    )).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  test("refresh 失效後原始 401 的 body 讀不完，仍回帶 authExpired 的 401", async () => {
+    vi.useFakeTimers();
+    try {
+      AuthStorage.setTokens({ access_token: "old-a", refresh_token: "bad-r" });
+      fetchMock
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 401,
+          json: () => new Promise(() => {}),
+        })
+        .mockResolvedValueOnce(jsonRes(401));
+
+      const pending = apiGet("/api/v1/users/me", { timeoutMs: 5_000 });
+      const outcome = expect(pending).rejects.toMatchObject({
+        status: 401,
+        authExpired: true,
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      await outcome;
+      expect(dispatched).toContain("auth:unauthorized");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("舊 session 的 401 不會用新登入帳號重播 POST", async () => {
     AuthStorage.setTokens({ access_token: "old-a", refresh_token: "old-r" });
     const response = deferred();
@@ -561,6 +606,97 @@ describe("request cancellation and timeout", () => {
     ).rejects.toMatchObject({ status: 408, timeout: true });
   });
 
+  test("Blob body 每 30 秒來一段、總共 150 秒的下載仍可成功，且保留 content-type", async () => {
+    vi.useFakeTimers();
+    try {
+      const encoder = new TextEncoder();
+      let push;
+      const body = new ReadableStream({
+        start(controller) {
+          push = (chunk) => (chunk === null ? controller.close() : controller.enqueue(encoder.encode(chunk)));
+        },
+      });
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        body,
+        headers: { get: (name) => (name === "content-type" ? "application/pdf" : null) },
+      });
+
+      // 預設逾時 120 秒：總長超過它仍應成功，因為每段資料都重設計時器
+      const pending = apiGetBlob("/api/v1/report.pdf", { timeoutMs: 120_000 });
+      await vi.advanceTimersByTimeAsync(0);
+      for (const chunk of ["%PDF-", "1.4", " ", "end", " of 5"]) {
+        await vi.advanceTimersByTimeAsync(30_000);
+        push(chunk);
+      }
+      push(null);
+
+      const blob = await pending;
+      expect(blob).toBeInstanceOf(Blob);
+      expect(blob.type).toBe("application/pdf");
+      expect(await blob.text()).toBe("%PDF-1.4 end of 5");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("Blob body 標頭回來後一直沒有資料時丟 408，且取消讀取", async () => {
+    vi.useFakeTimers();
+    try {
+      let cancelled = false;
+      const body = new ReadableStream({
+        cancel() { cancelled = true; },
+      });
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        body,
+        headers: { get: () => "application/pdf" },
+      });
+
+      const pending = apiGetBlob("/api/v1/report.pdf", { timeoutMs: 120_000 });
+      const outcome = expect(pending).rejects.toMatchObject({ status: 408, timeout: true });
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(120_000);
+      await outcome;
+      expect(cancelled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("讀 Blob body 期間呼叫端中止時停止讀取並丟 cancelled", async () => {
+    vi.useFakeTimers();
+    try {
+      const encoder = new TextEncoder();
+      let cancelled = false;
+      const body = new ReadableStream({
+        start(controller) { controller.enqueue(encoder.encode("first")); },
+        cancel() { cancelled = true; },
+      });
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        body,
+        headers: { get: () => "application/pdf" },
+      });
+      const controller = new AbortController();
+
+      const pending = apiGetBlob("/api/v1/report.pdf", {
+        signal: controller.signal,
+        timeoutMs: 60_000,
+      });
+      const outcome = expect(pending).rejects.toMatchObject({ status: 0, cancelled: true });
+      await vi.advanceTimersByTimeAsync(0);
+      controller.abort();
+      await outcome;
+      expect(cancelled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("apiPost 支援 per-request timeout", async () => {
     fetchMock.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
       init.signal.addEventListener(
@@ -611,5 +747,52 @@ describe("request cancellation and timeout", () => {
     await expect(
       apiPostForm("/api/v1/login/access-token", { username: "u", password: "p" }, { timeoutMs: 5 }),
     ).rejects.toMatchObject({ status: 408, timeout: true });
+  });
+
+  test("標頭接近逾時才回來時，錯誤訊息仍保留幾秒可讀完", async () => {
+    vi.useFakeTimers();
+    try {
+      AuthStorage.setTokens({ access_token: "a", refresh_token: "r" });
+      const response = deferred();
+      fetchMock.mockReturnValueOnce(response.promise);
+
+      const pending = apiGet("/api/v1/slow-error", { timeoutMs: 10_000 });
+      const outcome = expect(pending).rejects.toMatchObject({
+        status: 500,
+        message: "boom",
+      });
+      await vi.advanceTimersByTimeAsync(9_000);
+
+      const body = deferred();
+      response.resolve({
+        ok: false,
+        status: 500,
+        json: () => body.promise,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(2_000);
+      body.resolve({ detail: "boom" });
+      await outcome;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("timeoutMs 為 0 時錯誤訊息的讀取仍有上限", async () => {
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        json: () => new Promise(() => {}),
+      });
+
+      const pending = apiGet("/api/v1/error", { timeoutMs: 0 });
+      const outcome = expect(pending).rejects.toMatchObject({ status: 500 });
+      await vi.advanceTimersByTimeAsync(3_000);
+      await outcome;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

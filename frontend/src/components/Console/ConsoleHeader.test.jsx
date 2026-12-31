@@ -79,7 +79,9 @@ async function render({ actions: customActions, ...rest } = {}) {
 }
 
 const button = (label) => host.querySelector(`button[aria-label="${label}"]`);
-const moreButton = () => host.querySelector('button[aria-haspopup="menu"]');
+/* ⋮ 一直在 DOM 裡（展開時只藏起來），只認得看得見的那顆 */
+const moreButton = () => [...host.querySelectorAll('button[aria-haspopup="menu"]')]
+  .find((item) => !item.hidden && item.style.display !== "none") ?? null;
 
 async function resizeTo(width) {
   await act(async () => layout.observers.forEach((observer) => observer.callback([{ contentRect: { width } }])));
@@ -236,4 +238,38 @@ test("選單開著時變寬、關閉後補量展開回來", async () => {
   await act(async () => moreButton().click());
   expect(moreButton()).toBeNull();
   expect(button("清除畫面")).not.toBeNull();
+});
+
+test("按 Esc 關閉 ⋮ 選單時焦點留在同一個 ⋮", async () => {
+  layout.cramped = true;
+  await render();
+  const trigger = moreButton();
+  expect(trigger).not.toBeNull();
+
+  await act(async () => trigger.click());
+  const item = document.querySelector('[role="menuitem"]');
+  expect(item).not.toBeNull();
+
+  await act(async () => {
+    item.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+  /* 等選單離場動畫（130ms）結束、真的卸載 */
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+
+  expect(document.activeElement).toBe(trigger);
+  expect(moreButton()).toBe(trigger);
+});
+
+test("貼上進度文字變長時 ⋮ 不換節點", async () => {
+  const pasteActions = (label) => [
+    { key: "paste", icon: "content_paste", label, showLabel: true, collapsible: true, onClick: vi.fn() },
+    { key: "fullscreen", icon: "fullscreen", label: "全螢幕", onClick: actions.fullscreen },
+  ];
+  layout.cramped = true;
+  await render({ actions: pasteActions("輸入中 1%") });
+  const trigger = moreButton();
+  expect(trigger).not.toBeNull();
+
+  await render({ actions: pasteActions("輸入中 2%") });
+  expect(moreButton()).toBe(trigger);
 });

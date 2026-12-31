@@ -404,6 +404,34 @@ describe("useResourceDetailCacheUpdater", () => {
     }
   });
 
+  test("update() does not write when the signal aborts while cancelling an in-flight poll", async () => {
+    mocks.get.mockResolvedValue({ vmid: 101, status: "stopped" });
+    mocks.getSnapshotCapability.mockResolvedValue({ available: true });
+    await render(<Probe />);
+
+    let releaseCancel;
+    const cancelSpy = vi
+      .spyOn(client, "cancelQueries")
+      .mockImplementationOnce(() => new Promise((resolve) => { releaseCancel = resolve; }));
+    try {
+      const controller = new AbortController();
+      const pending = seen.cache.update({ vmid: 101, status: "running" }, { signal: controller.signal });
+      await flush();
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(seen.detail).toEqual({ vmid: 101, status: "stopped" });
+
+      controller.abort();
+      await act(async () => {
+        releaseCancel();
+        await pending;
+      });
+      await flush();
+      expect(seen.detail).toEqual({ vmid: 101, status: "stopped" });
+    } finally {
+      cancelSpy.mockRestore();
+    }
+  });
+
   test("setBootOptions() cancels an in-flight refetch so a stale response cannot restore the old options", async () => {
     let resolveStale;
     mocks.getBootOptions

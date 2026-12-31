@@ -65,6 +65,8 @@ describe("DomainPage DNS record 表單", () => {
   test("可代理的類型送 proxied，TXT／MX／NS 不送", () => {
     expect(buildRecordBody({ ...baseForm, type: "A", proxied: true }, false).proxied).toBe(true);
     expect(buildRecordBody({ ...baseForm, type: "AAAA", proxied: false }, false).proxied).toBe(false);
+    expect(buildRecordBody({ ...baseForm, type: "HTTPS", proxied: true }, false).proxied).toBe(true);
+    expect(buildRecordBody({ ...baseForm, type: "SVCB", proxied: true }, false).proxied).toBe(true);
     expect(buildRecordBody({ ...baseForm, type: "TXT", proxied: true }, false)).not.toHaveProperty("proxied");
     expect(buildRecordBody({ ...baseForm, type: "MX", proxied: true }, false)).not.toHaveProperty("proxied");
     expect(buildRecordBody({ ...baseForm, type: "NS", proxied: true }, true)).not.toHaveProperty("proxied");

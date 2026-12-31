@@ -1,9 +1,9 @@
 import { apiGet, apiPost } from "./api";
 
 /**
- * 系統健康探測是依序跑各元件的（每條 PVE 連線、Gateway、AI 各有自己的
- * 上限），多個元件同時連不上時總時間會超過一般請求的逾時，放寬到涵蓋
- * 幾條連線都同時逾時的情況。
+ * 平台健康檢查依序跑各類元件（DB、Redis、worker、PVE、Gateway、AI 各有自己的
+ * 逾時與快取）；PVE 各連線則平行探測、共用 5 秒上限。未命中快取時各類逾時會
+ * 疊加，總時間可能超過一般請求的逾時，放寬到涵蓋多個元件同時逾時的情況。
  */
 export const SYSTEM_HEALTH_TIMEOUT_MS = 90_000;
 

@@ -51,14 +51,25 @@ describe("CourseEnvironmentsService", () => {
     vi.stubGlobal("fetch", fetchMock);
     vi.useFakeTimers();
     try {
+      let settled = false;
       const pending = CourseEnvironmentsService.uploadFile("env-1", new Blob(["guide"]));
+      pending.then(() => { settled = true; }, () => { settled = true; });
       const assertion = expect(pending).rejects.toMatchObject({ status: 408, timeout: true });
 
+      // 一般請求的 15 秒逾時已過，上傳仍應在進行中、連線未被中止
       await vi.advanceTimersByTimeAsync(15_000);
-      // 一般請求的 15 秒逾時已過，上傳仍應在進行中
-      await Promise.resolve();
-      await vi.advanceTimersByTimeAsync(105_000);
+      expect(settled).toBe(false);
+      expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(false);
+
+      // 到 119 秒仍未結束
+      await vi.advanceTimersByTimeAsync(104_000);
+      expect(settled).toBe(false);
+      expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(false);
+
+      // 到 120 秒才逾時
+      await vi.advanceTimersByTimeAsync(1_000);
       await assertion;
+      expect(settled).toBe(true);
     } finally {
       vi.useRealTimers();
     }

@@ -311,14 +311,19 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onClose }) {
     if (narrowViewport && mobileOpen) asideRef.current?.focus();
   }, [narrowViewport, mobileOpen]);
 
-  /* 抽屜打開時 Esc 關閉；選單或回報對話框開著時先讓它們自己處理 */
+  /* 抽屜打開時 Esc 關閉；選單或回報對話框開著時先讓它們自己處理。
+     監聽掛在 window：選單（useOutsideClick）在 document 處理 Esc 後會 preventDefault，
+     對話框（Modal）也聽 window 且監聽註冊得較晚，抽屜只在兩者都沒接手時才關 */
   useEffect(() => {
     if (!narrowViewport || !mobileOpen || langOpen || userOpen || feedbackOpen) return undefined;
     const handleKeyDown = (event) => {
-      if (event.key === "Escape") onClose?.();
+      if (event.key !== "Escape") return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      onClose?.();
     };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
   }, [narrowViewport, mobileOpen, langOpen, userOpen, feedbackOpen, onClose]);
 
   const userMenuItems = [

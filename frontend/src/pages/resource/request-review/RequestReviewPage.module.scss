@@ -77,26 +77,28 @@
 
   @include respond-to(lg) {
     min-height: 0;
+    /* 上下排列時整個內容區自己捲動，詳情用自然高度，審核列不會被壓到看不到 */
+    overflow-y: auto;
   }
 }
 
 .reviewGrid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto;
+  flex: none;
   gap: $spacing-16;
 
-  @include respond-to(lg) {
-    flex: 1;
-    min-height: 0;
-    /* 上下排列時清單與詳情各佔一半高度，各自內部捲動 */
-    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
-  }
-
   /* 內容區夠寬才分兩欄：清單下限 320px，內容區 680px 時詳情欄還有 344px；
-     不夠寬時改上下排列，詳情欄拿到整列寬度，不再被擠到約 231px */
-  @container review-layout (min-width: 680px) {
-    grid-template-columns: minmax(320px, 0.9fr) minmax(0, 1.1fr);
-    grid-template-rows: minmax(0, 1fr);
+     不夠寬時改上下排列，詳情欄拿到整列寬度，不再被擠到約 231px。
+     兩欄規則包在 respond-to(lg) 裡：視窗未達 992px 時維持單欄 */
+  @include respond-to(lg) {
+    @container review-layout (min-width: 680px) {
+      flex: 1;
+      min-height: 0;
+      grid-template-columns: minmax(320px, 0.9fr) minmax(0, 1.1fr);
+      grid-template-rows: minmax(0, 1fr);
+    }
   }
 }
 
@@ -129,10 +131,14 @@
   @include flex-column;
   gap: $spacing-16;
 
+  /* 只有兩欄時才內部捲動：上下排列時用自然高度，整段由 .content 捲動，
+     審核列固定在詳情欄底部也不會被壓出畫面 */
   @include respond-to(lg) {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
+    @container review-layout (min-width: 680px) {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+    }
   }
 }
 
@@ -161,11 +167,17 @@
   @include flex-column;
   gap: $spacing-8;
 
-  /* 桌面版列表內部滾動 */
+  /* 上下排列時清單給上限、內部捲動，點完一列不用捲很遠就看得到詳情；
+     兩欄時改吃滿高度並取消上限，兩欄各自內部捲動 */
   @include respond-to(lg) {
-    flex: 1;
-    min-height: 0;
+    max-height: 320px;
     overflow-y: auto;
+
+    @container review-layout (min-width: 680px) {
+      flex: 1;
+      min-height: 0;
+      max-height: none;
+    }
   }
 }
 
@@ -287,14 +299,19 @@
 
 /* 清單欄太窄時（兩欄的 320px 下限，或窄螢幕整列寬度），
    狀態與時段那一組約 150～190px 會把名稱與申請人擠到只剩約 35px：
-   讓它換到下一行，名稱與申請人拿回整列寬度，時段維持不換行完整顯示 */
-@container review-list (max-width: 480px) {
+   讓它換到下一行，名稱與申請人拿回整列寬度；右側那組改橫排，
+   徽章與時段同一行，不再各佔一行把列撐高 */
+@container review-list (max-width: 380px) {
   .rowButton {
     flex-wrap: wrap;
   }
 
   .rowSide {
     flex-basis: 100%;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
   }
 }
 

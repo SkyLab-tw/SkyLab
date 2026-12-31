@@ -26,6 +26,9 @@ beforeEach(() => {
   /* TanStack Query 預設用 setTimeout(0) 通知元件；改成同步通知，讀取結果在同一個 act 裡就上畫面 */
   notifyManager.setScheduler((callback) => callback());
   queryClient = createTestQueryClient();
+  /* 預設讓伺服器還原失敗：保留瀏覽器備援的還原結果，不真的發出請求 */
+  window.localStorage.clear();
+  vi.spyOn(AiJudgeService, "listPendingAttachments").mockRejectedValue(new Error("附件清單讀取失敗"));
 });
 
 afterEach(() => {
@@ -225,6 +228,89 @@ describe("RubricsTab 自動儲存結果不明後撞 409 的恢復", () => {
     expect(save.mock.calls[1][3]).toBe(3);
     expect(save.mock.calls[2][2].items[0].title).toBe("新標題（續）");
     expect(save.mock.calls[2][3]).toBe(4);
+    expect(titleInput().value).toBe("新標題（續）");
+    expect(unsavedNotice(container)).toBeNull();
+    expect(toastApi.error).not.toHaveBeenCalledWith(tt("rubricConflict"));
+
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  test("連續兩次結果不明後撞 409 時，仍能用較早已提交的那份恢復並重存最新輸入", async () => {
+    /* 伺服器狀態：第一次送出「新標題」實際已提交（版號 3→4）但回應逾時，
+       第二次送出「新標題（續）」斷線伺服器仍是「新標題」，
+       第三次重試版號不符撞 409，恢復後以新版號 4 重存才成功。 */
+    let serverTitle = "舊標題";
+    let serverRevision = 3;
+    vi.spyOn(AiJudgeService, "listFiles").mockImplementation(async () => (
+      [file(serverTitle, serverRevision)]
+    ));
+    vi.spyOn(AiJudgeService, "listSessionMessages").mockResolvedValue([]);
+    let saveCalls = 0;
+    const save = vi.spyOn(AiJudgeService, "updateFileAnalysis")
+      .mockImplementation(async (_classId, _fileId, analysis, expected) => {
+        saveCalls += 1;
+        if (saveCalls === 1) {
+          serverTitle = analysis.items[0].title;
+          serverRevision += 1;
+          throw Object.assign(new Error("逾時"), { status: 408, timeout: true });
+        }
+        if (saveCalls === 2) {
+          throw new TypeError("Failed to fetch");
+        }
+        if (saveCalls === 3) {
+          throw Object.assign(new Error("conflict"), { status: 409 });
+        }
+        serverTitle = analysis.items[0].title;
+        serverRevision = expected + 1;
+        return { ...file(analysis.items[0].title, expected + 1), analysis_json: analysis };
+      });
+
+    Element.prototype.scrollIntoView = vi.fn();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    act(() => {
+      root.render(withQueryClient(
+        <ConfirmProvider>
+          <RubricsTab classId="class-1" judgeSession={{ id: "session-1", selected_file_id: "file-1" }} />
+        </ConfirmProvider>,
+        queryClient,
+      ));
+    });
+    await wait(20);
+
+    const titleInput = () => container.querySelector("td textarea");
+    const setValue = (element, value) => act(() => {
+      const proto = Object.getPrototypeOf(element);
+      Object.getOwnPropertyDescriptor(proto, "value").set.call(element, value);
+      element.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    setValue(titleInput(), "新標題");
+    await wait(750);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(serverTitle).toBe("新標題");
+    expect(serverRevision).toBe(4);
+    expect(unsavedNotice(container)).not.toBeNull();
+
+    // 等待期間老師又改了內容；debounce 後第二次送出斷線，伺服器仍是第一份
+    setValue(titleInput(), "新標題（續）");
+    await wait(750);
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][2].items[0].title).toBe("新標題（續）");
+    expect(save.mock.calls[1][3]).toBe(3);
+    expect(serverTitle).toBe("新標題");
+    expect(unsavedNotice(container)).not.toBeNull();
+
+    // 手動重試撞 409：恢復應比對到較早已提交的第一份，採用版號 4 重存最新輸入
+    await act(async () => buttonWith(container, tt("unsavedRetryBtn")).click());
+    await wait(10);
+
+    expect(save).toHaveBeenCalledTimes(4);
+    expect(save.mock.calls[2][3]).toBe(3);
+    expect(save.mock.calls[3][2].items[0].title).toBe("新標題（續）");
+    expect(save.mock.calls[3][3]).toBe(4);
     expect(titleInput().value).toBe("新標題（續）");
     expect(unsavedNotice(container)).toBeNull();
     expect(toastApi.error).not.toHaveBeenCalledWith(tt("rubricConflict"));

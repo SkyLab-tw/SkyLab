@@ -76,8 +76,19 @@ const resize = (width, height = 40) => act(() => {
 const trigger = () => host.querySelector('[aria-haspopup="listbox"]');
 const segments = () => [...host.querySelectorAll("[aria-pressed]")];
 
-function render(onChange = () => {}, value = "all", { fullWidth = false } = {}) {
-  act(() => root.render(<SegmentedControl options={OPTIONS} value={value} onChange={onChange} ariaLabel="類型" fullWidth={fullWidth} />));
+/** 只通知元件自己寬度變化，外層祖先不報：模擬同一列的兄弟元素把切換器擠窄，
+    或收成下拉後觸發鈕跟著目前選項的標籤變寬變窄 */
+const resizeGroupOnly = (width, height = 40) => act(() => {
+  const group = host.querySelector('[role="group"]');
+  for (const observer of [...resizeObservers]) {
+    if (observer.targets.includes(group)) {
+      observer.callback([{ target: group, contentRect: { width, height } }]);
+    }
+  }
+});
+
+function render(onChange = () => {}, value = "all", { fullWidth = false, options = OPTIONS } = {}) {
+  act(() => root.render(<SegmentedControl options={options} value={value} onChange={onChange} ariaLabel="類型" fullWidth={fullWidth} />));
 }
 
 describe("SegmentedControl 放不下時收成下拉", () => {
@@ -170,5 +181,66 @@ describe("SegmentedControl 放不下時收成下拉", () => {
 
     expect(trigger()).toBeNull();
     expect(segments()).toHaveLength(4);
+  });
+
+  test("分段狀態只有自己變窄時會收成下拉", () => {
+    available = 800;
+    render();
+    expect(segments()).toHaveLength(4);
+
+    resizeGroupOnly(800);
+    expect(segments()).toHaveLength(4);
+
+    available = 600;
+    resizeGroupOnly(600);
+    expect(trigger()).not.toBeNull();
+    expect(segments()).toHaveLength(0);
+  });
+
+  test("收合狀態只有自己寬度變化時觸發鈕仍是同一個節點", () => {
+    render();
+    const group = host.querySelector('[role="group"]');
+    expect(resizeObservers.some((observer) => observer.targets.includes(group))).toBe(true);
+    const before = trigger();
+    expect(before).not.toBeNull();
+
+    resizeGroupOnly(520);
+    expect(trigger()).toBe(before);
+    expect(segments()).toHaveLength(0);
+  });
+
+  test("收合後改傳較短的 options 且放得下時展開回分段", () => {
+    render();
+    expect(trigger()).not.toBeNull();
+
+    available = 800;
+    render(() => {}, "all", {
+      options: [
+        { value: "all", label: "全部" },
+        { value: "vm", label: "VM" },
+      ],
+    });
+
+    expect(trigger()).toBeNull();
+    expect(segments()).toHaveLength(2);
+  });
+
+  test("收合清單開著時選項內容變短也不重量、不關清單", () => {
+    render();
+    act(() => trigger().click());
+    expect(document.querySelector('[role="listbox"]')).not.toBeNull();
+    const before = trigger();
+
+    available = 800;
+    render(() => {}, "all", {
+      options: [
+        { value: "all", label: "全部" },
+        { value: "vm", label: "VM" },
+      ],
+    });
+
+    expect(trigger()).toBe(before);
+    expect(document.querySelector('[role="listbox"]')).not.toBeNull();
+    expect(segments()).toHaveLength(0);
   });
 });

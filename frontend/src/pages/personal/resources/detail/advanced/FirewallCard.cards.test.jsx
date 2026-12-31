@@ -37,6 +37,11 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const MANAGED = { pos: 0, type: "out", action: "ACCEPT", proto: "tcp", dport: "5432", dest: "10.30.7.19", comment: "SkyLab: → db", enable: 1, is_managed: true };
 const WEB = { pos: 1, type: "in", action: "ACCEPT", proto: "tcp", dport: "80,443", source: "140.131.0.0/16", comment: "校內網路", enable: 1 };
 const ALL_OUT = { pos: 2, type: "out", action: "DROP", proto: null, dport: null, dest: null, comment: null, enable: 0 };
+/* 用 macro 的規則沒有 proto／dport，介面限定在 iface */
+const MACRO_SSH = { pos: 0, type: "in", action: "ACCEPT", enable: 1, macro: "SSH", iface: "net0" };
+/* proto、dport、macro、sport、iface 五個欄位全空 */
+const NO_SELECTORS = { pos: 1, type: "in", action: "ACCEPT", enable: 1, proto: null, dport: null, macro: null, sport: null, iface: null };
+const SPORT_ONLY = { pos: 2, type: "in", action: "ACCEPT", enable: 1, sport: "1024:2048" };
 
 let host;
 let root;
@@ -130,4 +135,29 @@ test("手機寬度改成卡片：方向＋協定 Port、來源／目的、動作
   await act(async () => actions.querySelector('[role="switch"]').click());
   await act(async () => { for (let i = 0; i < 10; i += 1) await Promise.resolve(); });
   expect(fw.updateVmRule).toHaveBeenCalledTimes(1);
+});
+
+test("卡片版：用 macro 的規則顯示 macro 與介面，不寫所有流量；只有五個欄位全空才寫所有流量", async () => {
+  fw.getVmRules.mockResolvedValue([MACRO_SSH, NO_SELECTORS, SPORT_ONLY]);
+  await renderAt(278);
+  expect(host.querySelector("table").dataset.layout).toBe("cards");
+  const macroRow = rows()[0];
+  expect(macroRow.textContent).toContain("SSH");
+  expect(macroRow.textContent).toContain("FirewallCard.interface:net0");
+  expect(macroRow.textContent).not.toContain("FirewallCard.allTraffic");
+  /* 只有 sport 的規則也有限定，不可寫成所有流量 */
+  expect(rows()[2].textContent).toContain("FirewallCard.sourcePort:1024:2048");
+  expect(rows()[2].textContent).not.toContain("FirewallCard.allTraffic");
+  expect(rows()[1].textContent).toContain("FirewallCard.allTraffic");
+});
+
+test("表格版：用 macro 的規則的 Port 欄顯示 macro 與介面，協定欄不寫任意", async () => {
+  fw.getVmRules.mockResolvedValue([MACRO_SSH, NO_SELECTORS, SPORT_ONLY]);
+  await renderAt(897);
+  const macroRow = rows()[0];
+  expect(macroRow.cells[2].textContent).toBe("—");
+  expect(macroRow.cells[3].textContent).toContain("SSH");
+  expect(macroRow.cells[3].textContent).toContain("FirewallCard.interface:net0");
+  expect(macroRow.cells[3].textContent).not.toContain("FirewallCard.allTraffic");
+  expect(rows()[2].cells[3].textContent).toContain("FirewallCard.sourcePort:1024:2048");
 });

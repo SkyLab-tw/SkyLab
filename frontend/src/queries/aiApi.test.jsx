@@ -13,6 +13,7 @@ import {
   useAvailableAiModelsQuery,
   useMyAiCredentialsQuery,
   useMyAiRequestsQuery,
+  useMyAiUsageQuery,
   useMyAiUsageRecordsQuery,
 } from "./aiApi";
 
@@ -22,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   getCredential: vi.fn(),
   listModels: vi.fn(),
   listAllCredentials: vi.fn(),
+  getMyUsage: vi.fn(),
   getMyUsageRecords: vi.fn(),
 }));
 vi.mock("../services/aiApi", () => ({ AiApiService: mocks }));
@@ -280,20 +282,24 @@ describe("useMyAiUsageRecordsQuery", () => {
   }
 
   test("asks for the page by skip／limit; switching pages keeps the previous page on screen until the new one arrives", async () => {
-    const first = { start_date: "s", end_date: "e", skip: 0, limit: 2 };
+    const first = { preset: "7d", skip: 0, limit: 2 };
     let resolveSecond;
     mocks.getMyUsageRecords
       .mockResolvedValueOnce({ data: [{ id: 1 }, { id: 2 }], count: 3 })
       .mockReturnValueOnce(new Promise((resolve) => { resolveSecond = resolve; }));
     await render(<RecordsProbe params={first} />);
     await flush();
-    expect(mocks.getMyUsageRecords).toHaveBeenLastCalledWith(first);
+    const firstCall = mocks.getMyUsageRecords.mock.calls.at(-1)[0];
+    expect(firstCall).toMatchObject({ skip: 0, limit: 2 });
+    expect(firstCall).not.toHaveProperty("preset");
+    expect(Math.abs(new Date(firstCall.end_date) - new Date(firstCall.start_date) - 7 * 24 * 3600 * 1000))
+      .toBeLessThan(60_000);
     expect(seen.data.data.map((item) => item.id)).toEqual([1, 2]);
 
     const second = { ...first, skip: 2 };
     await render(<RecordsProbe params={second} />);
     await flush();
-    expect(mocks.getMyUsageRecords).toHaveBeenLastCalledWith(second);
+    expect(mocks.getMyUsageRecords.mock.calls.at(-1)[0]).toMatchObject({ skip: 2, limit: 2 });
     /* 新頁還沒回來：沿用上一頁的資料，不閃回載入中 */
     expect(seen.isPlaceholderData).toBe(true);
     expect(seen.data.data.map((item) => item.id)).toEqual([1, 2]);
@@ -302,5 +308,30 @@ describe("useMyAiUsageRecordsQuery", () => {
     await flush();
     expect(seen.isPlaceholderData).toBe(false);
     expect(seen.data.data.map((item) => item.id)).toEqual([3]);
+  });
+});
+
+describe("useMyAiUsageQuery", () => {
+  function UsageProbe({ params }) {
+    const query = useMyAiUsageQuery(params);
+    seen = { data: query.data };
+    return null;
+  }
+
+  test("converts preset to start_date／end_date at fetch time and recomputes it on refetch", async () => {
+    mocks.getMyUsage.mockResolvedValue({ total_requests: 1 });
+    await render(<UsageProbe params={{ preset: "30d" }} />);
+    await flush();
+    const firstCall = mocks.getMyUsage.mock.calls.at(-1)[0];
+    expect(firstCall).not.toHaveProperty("preset");
+    expect(Math.abs(new Date(firstCall.end_date) - new Date(firstCall.start_date) - 30 * 24 * 3600 * 1000))
+      .toBeLessThan(60_000);
+    expect(seen.data.total_requests).toBe(1);
+
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    await act(async () => { await client.refetchQueries({ queryKey: aiApiKeys.myUsage({ preset: "30d" }) }); });
+    await flush();
+    expect(mocks.getMyUsage).toHaveBeenCalledTimes(2);
+    expect(mocks.getMyUsage.mock.calls[1][0].end_date > firstCall.end_date).toBe(true);
   });
 });

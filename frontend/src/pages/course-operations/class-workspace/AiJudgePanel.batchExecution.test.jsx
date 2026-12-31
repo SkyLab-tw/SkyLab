@@ -141,6 +141,29 @@ test("只檢查一位學生逾時後，重新確認仍只送同一位學生與�
   expect(container.textContent).toContain("準備機器中");
 });
 
+test("建立批次後的提示計數以後端摘要為準，不用送出前的學生清單長度", async () => {
+  const success = vi.spyOn(toast, "success");
+  AiJudgeService.getSessionProgress.mockResolvedValue({
+    items: [],
+    students: [
+      { user_id: "user-1", full_name: "學生一號", email: "user-1@example.com", completed_item_ids: ["item-1"], ready_at: "2026-09-08T01:00:00Z" },
+      { user_id: "user-2", full_name: "學生二號", email: "user-2@example.com", completed_item_ids: ["item-1"], ready_at: "2026-09-08T01:00:00Z" },
+    ],
+  });
+  AiJudgeService.createSessionScriptSetRun.mockImplementation(async (_classId, _sessionId, _setId, options) => ({
+    ...pending(options.runBatchId),
+    summary: { targets: 3, students: 1, completed: 0, failed: 0 },
+  }));
+  await mount();
+  const runReady = [...container.querySelectorAll("button")]
+    .find((button) => button.textContent.includes("檢查已回報的學生（2）"));
+  expect(runReady).toBeTruthy();
+  await act(async () => runReady.click());
+  await flush(250);
+  expect(AiJudgeService.createSessionScriptSetRun.mock.calls[0][3].userIds).toEqual(["user-1", "user-2"]);
+  expect(success).toHaveBeenCalledWith("已開始檢查 1 位學生");
+});
+
 test("重載時從批次清單找到準備中的批次，即使沒有 child run 摘要也接回", async () => {
   AiJudgeService.listSessionRunBatches.mockResolvedValue([pending("accepted-1")]);
   AiJudgeService.getSessionRunBatch.mockResolvedValue(pending("accepted-1"));

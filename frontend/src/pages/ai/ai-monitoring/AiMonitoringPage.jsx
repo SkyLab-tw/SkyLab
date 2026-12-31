@@ -13,6 +13,7 @@ import {
 import styles from "./AiMonitoringPage.module.scss";
 import MIcon from "../../../components/MIcon";
 import { formatDateTime, formatTime } from "../../../utils/formatDate";
+import { browserTimeZone } from "../../../utils/timeZone";
 import i18n from "../../../i18n";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../components/EmptyState/EmptyState";
@@ -77,6 +78,8 @@ export function mergeModelRows(usageModels = [], runtimeModels = [], usageKnown 
        後面那筆不能蓋掉前面的用量（清單已依呼叫數排序，執行狀態併到第一筆） */
     rows.set(rows.has(key) ? `raw:${model.model_name}` : key, {
       ...model,
+      proxy_calls: model.proxy_calls ?? 0,
+      template_calls: model.template_calls ?? 0,
       runtime_name: null,
       runtime_status: null,
       healthy_deployments: null,
@@ -97,6 +100,8 @@ export function mergeModelRows(usageModels = [], runtimeModels = [], usageKnown 
       failed_calls: usage?.failed_calls ?? unknownUsage,
       error_rate: usage?.error_rate ?? null,
       avg_latency_ms: usage?.avg_latency_ms ?? null,
+      proxy_calls: usage?.proxy_calls ?? unknownUsage,
+      template_calls: usage?.template_calls ?? unknownUsage,
       runtime_name: runtimeModel.name,
       runtime_status: runtimeModel.status ?? "unknown",
       /* /health 探測失敗時部署數是「不知道」，不是 0：填 null 讓格子顯示無法取得 */
@@ -230,53 +235,177 @@ const TREND_METRICS = {
    看起來像連續使用。依第一筆 bucket_start 為錨點補齊整段時間格：沒有紀錄的格子
    total_calls、failed_calls、total_tokens 填 0，error_rate、avg_latency_ms 填 null。
    有 startDate／endDate 時補到包含起訖的格子（首尾的空檔也要看得到），沒有就只補
-   最早與最晚一筆之間的空檔。 */
-export function fillTrendSeriesGaps(series, bucket, startDate, endDate) {
+   最早與最晚一筆之間的空檔。
+   day bucket 是後端依瀏覽器時區切的當地午夜，跨夏令時間切換後相鄰兩格相差 23 或 25 小時，
+   不能用固定 86,400,000 毫秒步進：改用當地日曆日步進，並以當地日期當 key 對應真實資料。
+   hour bucket 維持固定 3,600,000 毫秒。格子沒有對到的真實資料要併入後依時間排序，不可丟掉。 */
+
+function pad2(value) {
+  return String(value).padStart(2, "0");
+}
+
+function dateKeyOf(parts) {
+  return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`;
+}
+
+function localDateParts(instantMs, timeZone) {
+  if (!timeZone) {
+    const date = new Date(instantMs);
+    return { year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate() };
+  }
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date(instantMs));
+    const lookup = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+    return { year: Number(lookup.year), month: Number(lookup.month), day: Number(lookup.day) };
+  } catch {
+    const date = new Date(instantMs);
+    return { year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate() };
+  }
+}
+
+function shiftDateKey(key, deltaDays) {
+  const [year, month, day] = key.split("-").map(Number);
+  const shifted = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  return `${shifted.getUTCFullYear()}-${pad2(shifted.getUTCMonth() + 1)}-${pad2(shifted.getUTCDate())}`;
+}
+
+/* 把「timeZone 的當地午夜」換算成 UTC 毫秒：先猜 UTC 午夜，再依該時區的偏移修正一次 */
+function localMidnightMs(key, timeZone) {
+  const [year, month, day] = key.split("-").map(Number);
+  if (!timeZone) return new Date(year, month - 1, day).getTime();
+  try {
+    const formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    const offsetAt = (utcMs) => {
+      const parts = Object.fromEntries(
+        formatter.formatToParts(new Date(utcMs)).map((part) => [part.type, part.value]),
+      );
+      return Date.UTC(
+        Number(parts.year),
+        Number(parts.month) - 1,
+        Number(parts.day),
+        Number(parts.hour) % 24,
+        Number(parts.minute),
+        Number(parts.second),
+      ) - utcMs;
+    };
+    const guess = Date.UTC(year, month - 1, day);
+    const corrected = guess - offsetAt(guess);
+    return guess - offsetAt(corrected);
+  } catch {
+    return new Date(year, month - 1, day).getTime();
+  }
+}
+
+function zeroTrendRow(bucketStart) {
+  return {
+    bucket_start: bucketStart,
+    total_calls: 0,
+    successful_calls: 0,
+    failed_calls: 0,
+    total_tokens: 0,
+    error_rate: null,
+    avg_latency_ms: null,
+    proxy_calls: 0,
+    template_calls: 0,
+  };
+}
+
+export function fillTrendSeriesGaps(series, bucket, startDate, endDate, timeZone) {
   if (!Array.isArray(series) || series.length === 0) return series ?? [];
-  const stepMs = bucket === "hour" ? 3_600_000 : 86_400_000;
-  const byTime = new Map();
-  let anchor = Number.POSITIVE_INFINITY;
-  let lastTime = Number.NEGATIVE_INFINITY;
+  const zone = timeZone ?? browserTimeZone();
+  const validRows = [];
   for (const row of series) {
     const time = new Date(row?.bucket_start).getTime();
-    if (Number.isNaN(time)) continue;
-    byTime.set(time, row);
-    anchor = Math.min(anchor, time);
-    lastTime = Math.max(lastTime, time);
+    if (!Number.isNaN(time)) validRows.push({ row, time });
   }
-  if (byTime.size === 0) return series;
+  if (validRows.length === 0) return series;
 
+  if (bucket === "hour") {
+    const stepMs = 3_600_000;
+    const byTime = new Map();
+    let anchor = Number.POSITIVE_INFINITY;
+    let lastTime = Number.NEGATIVE_INFINITY;
+    const duplicateRows = [];
+    for (const { row, time } of validRows) {
+      if (byTime.has(time)) duplicateRows.push(row);
+      else byTime.set(time, row);
+      anchor = Math.min(anchor, time);
+      lastTime = Math.max(lastTime, time);
+    }
+    const startTime = new Date(startDate).getTime();
+    const endTime = new Date(endDate).getTime();
+    let firstTime = anchor;
+    let lastGridTime = lastTime;
+    if (!Number.isNaN(startTime) && !Number.isNaN(endTime) && endTime >= startTime) {
+      firstTime = anchor - Math.ceil((anchor - startTime) / stepMs) * stepMs;
+      lastGridTime = anchor + Math.floor((endTime - anchor) / stepMs) * stepMs;
+    }
+    const gridTimes = new Set();
+    const filled = [];
+    for (let cursor = firstTime; cursor <= lastGridTime; cursor += stepMs) {
+      gridTimes.add(cursor);
+      filled.push(byTime.get(cursor) ?? zeroTrendRow(new Date(cursor).toISOString()));
+    }
+    /* 對不到小時格或重複時間戳的真實資料併入，不可丟掉 */
+    for (const { row, time } of validRows) {
+      if (!gridTimes.has(time)) filled.push(row);
+    }
+    for (const row of duplicateRows) {
+      if (gridTimes.has(new Date(row.bucket_start).getTime())) filled.push(row);
+    }
+    return filled.sort(
+      (a, b) => new Date(a.bucket_start).getTime() - new Date(b.bucket_start).getTime(),
+    );
+  }
+
+  /* day：以當地日期為 key，依日曆日逐日產生格子 */
+  const byDate = new Map();
+  const unmatched = [];
+  let firstKey = null;
+  let lastKey = null;
+  for (const { row, time } of validRows) {
+    const key = dateKeyOf(localDateParts(time, zone));
+    if (!firstKey || key < firstKey) firstKey = key;
+    if (!lastKey || key > lastKey) lastKey = key;
+    if (byDate.has(key)) unmatched.push(row);
+    else byDate.set(key, row);
+  }
   const startTime = new Date(startDate).getTime();
   const endTime = new Date(endDate).getTime();
-  let firstTime = anchor;
-  let lastGridTime = lastTime;
   if (!Number.isNaN(startTime) && !Number.isNaN(endTime) && endTime >= startTime) {
-    /* 錨點往前推到包含 startDate 的那一格，往後推到包含 endDate 的那一格 */
-    firstTime = anchor - Math.ceil((anchor - startTime) / stepMs) * stepMs;
-    lastGridTime = anchor + Math.floor((endTime - anchor) / stepMs) * stepMs;
-    if (lastGridTime < firstTime) return series;
+    const startKey = dateKeyOf(localDateParts(startTime, zone));
+    const endKey = dateKeyOf(localDateParts(endTime, zone));
+    if (startKey < firstKey) firstKey = startKey;
+    if (endKey > lastKey) lastKey = endKey;
   }
-
   const filled = [];
-  for (let cursor = firstTime; cursor <= lastGridTime; cursor += stepMs) {
-    filled.push(byTime.get(cursor) ?? {
-      bucket_start: new Date(cursor).toISOString(),
-      total_calls: 0,
-      successful_calls: 0,
-      failed_calls: 0,
-      total_tokens: 0,
-      error_rate: null,
-      avg_latency_ms: null,
-      proxy_calls: 0,
-      template_calls: 0,
-    });
+  for (let key = firstKey; ; key = shiftDateKey(key, 1)) {
+    filled.push(byDate.get(key) ?? zeroTrendRow(new Date(localMidnightMs(key, zone)).toISOString()));
+    if (key === lastKey) break;
   }
-  return filled;
+  for (const row of unmatched) filled.push(row);
+  return filled.sort(
+    (a, b) => new Date(a.bucket_start).getTime() - new Date(b.bucket_start).getTime(),
+  );
 }
 
 function TrendChart({ series, bucket, loading, metric, t, startDate, endDate }) {
   const filledSeries = useMemo(
-    () => fillTrendSeriesGaps(series, bucket, startDate, endDate),
+    () => fillTrendSeriesGaps(series, bucket, startDate, endDate, browserTimeZone()),
     [series, bucket, startDate, endDate],
   );
   if (loading) return <LoadingState text={t("AiMonitoringPage.loadingTrend")} />;
@@ -921,10 +1050,12 @@ export default function AiMonitoringPage() {
      區間相關的四份以 preset 為 key（起訖在每次抓取時才算，刷新會跟著現在往前滑）：
      快速切換區間時較慢的舊區間回應只會進舊 key，不會蓋掉新區間；換區間時先沿用上一個區間的資料。
      總覽、執行狀態與明細各自獨立：慢或連不上的 gateway 不會讓已到的用量資料卡在載入畫面。 */
-  /* 狀態篩選只屬於金鑰 API 分頁，帶進那份查詢交給後端：後端 status 只存 success／error，error 就是全部失敗。
+  /* 狀態篩選只屬於金鑰 API 分頁，帶進那份查詢交給後端：後端 status 還有 cancelled（用戶端中途
+     斷線、後端關閉），所以「失敗」要送 failed（所有非成功的狀態），只送 error 會漏掉已取消的呼叫。
      只在瀏覽器裡對最新 100 筆濾的話，最新 100 筆都成功時失敗篩選會誤說成沒有紀錄。
-     Template 分頁沒有這個控制，查詢不帶 status，免得金鑰 API 選的篩選看不見地套到它上面 */
-  const statusParam = statusFilter === "all" ? undefined : statusFilter;
+     Template 分頁沒有這個控制，查詢不帶 status，免得金鑰 API 選的篩選看不見地套到它上面；
+     模型下鑽兩邊都帶 modelName，免得 Template 分頁只在最新 100 筆裡找 */
+  const statusParam = statusFilter === "all" ? undefined : statusFilter === "error" ? "failed" : statusFilter;
   const overviewQuery = useAiMonitoringOverviewQuery({ preset, bucket: presetToBucket(preset), compare: true, source: "all" });
   const runtimeQuery = useAiMonitoringRuntimeQuery();
   const proxyQuery = useAiProxyCallsQuery({
@@ -936,8 +1067,39 @@ export default function AiMonitoringPage() {
   const templateQuery = useAiTemplateCallsQuery({
     preset,
     limit: 100,
+    ...(drillModel ? { modelName: drillModel } : {}),
   });
   const usersQuery = useAiUsersUsageQuery({ preset, limit: 100, source: "all" });
+
+  /* keepPreviousData 換篩選時會先顯示上一個篩選的清單：用最後一次成功載入時的篩選
+     記下來，和目前的篩選不同時視為換篩選中（明細區顯示載入中、分頁數字顯示「—」），
+     只換區間時沿用上一個區間的清單。state 記下來而非在 render 期間讀 ref，
+     免得 React Compiler 整個略過這個元件 */
+  const [lastLoadedCallFilters, setLastLoadedCallFilters] = useState({ proxy: null, template: null });
+  useEffect(() => {
+    if (proxyQuery.isPlaceholderData || !proxyQuery.data) return;
+    setLastLoadedCallFilters((prev) => {
+      if (prev.proxy?.status === statusParam && prev.proxy?.modelName === drillModel) return prev;
+      return { ...prev, proxy: { status: statusParam, modelName: drillModel } };
+    });
+  }, [proxyQuery.isPlaceholderData, proxyQuery.data, statusParam, drillModel]);
+  useEffect(() => {
+    if (templateQuery.isPlaceholderData || !templateQuery.data) return;
+    setLastLoadedCallFilters((prev) => {
+      if (prev.template?.modelName === drillModel) return prev;
+      return { ...prev, template: { modelName: drillModel } };
+    });
+  }, [templateQuery.isPlaceholderData, templateQuery.data, drillModel]);
+  const proxyFilterPending = Boolean(
+    proxyQuery.isPlaceholderData
+      && lastLoadedCallFilters.proxy
+      && (lastLoadedCallFilters.proxy.status !== statusParam || lastLoadedCallFilters.proxy.modelName !== drillModel),
+  );
+  const templateFilterPending = Boolean(
+    templateQuery.isPlaceholderData
+      && lastLoadedCallFilters.template
+      && lastLoadedCallFilters.template.modelName !== drillModel,
+  );
 
   /* 還沒資料時 v5 每次重抓都把 status 改回 pending、清掉 error，直接看 isPending／isError 會在首載失敗後的
      每次背景重試閃回載入中、告警列一亮一滅；useQueryView 在重試期間維持失敗 */
@@ -968,8 +1130,8 @@ export default function AiMonitoringPage() {
   /* 明細分頁各自看自己的資料：模型分頁合併總覽與執行狀態，明細三份先到也不能讓它提早畫出空狀態或 0 */
   const detailLoadingByTab = {
     models: overviewView.loading || runtimeView.loading,
-    proxy: proxyView.loading,
-    template: templateView.loading,
+    proxy: proxyView.loading || proxyFilterPending,
+    template: templateView.loading || templateFilterPending,
     users: usersView.loading,
   };
   const detailLoading = detailLoadingByTab[detailTab];
@@ -1080,7 +1242,8 @@ export default function AiMonitoringPage() {
     const exportParams = {
       ...presetToRange(preset),
       source: "all",
-      ...(statusFilter !== "all" ? { status: statusFilter } : {}),
+      /* 匯出同樣要把「失敗」送 failed，否則已取消的呼叫不會匯出、和總覽的失敗數不符 */
+      ...(statusFilter !== "all" ? { status: statusFilter === "error" ? "failed" : statusFilter } : {}),
       ...(drillModel ? { modelName: drillModel } : {}),
     };
     setExporting(true);
@@ -1095,11 +1258,13 @@ export default function AiMonitoringPage() {
   }
 
   const selectModel = (modelName) => {
-    /* 模型表的用量同時含金鑰 API 與平台內建功能：只有內建功能用過的模型要開 Template 分頁，
-       否則會跳到金鑰 API 分頁看到空狀態；兩邊都沒有時預設金鑰 API（模型下鑽的查詢也只套在那邊） */
-    const hasProxyCalls = proxyCalls.some((call) => modelKey(call.model_name) === modelKey(modelName));
-    const hasTemplateCalls = templateCalls.some((call) => modelKey(call.model_name) === modelKey(modelName));
-    setDetailTab(hasProxyCalls || !hasTemplateCalls ? "proxy" : "template");
+    /* 模型表的用量同時含金鑰 API 與平台內建功能：判斷要用總覽的逐來源計數，
+       不能看已載入的最新 100 筆明細——只有內建功能用過、但紀錄不在最新 100 筆裡的模型
+       仍要開 Template 分頁，否則會跳到金鑰 API 分頁看到空狀態；找不到計數時預設金鑰 API */
+    const breakdown = (overview?.model_breakdown ?? []).find((entry) => entry.model_name === modelName)
+      ?? (overview?.model_breakdown ?? []).find((entry) => modelKey(entry.model_name) === modelKey(modelName));
+    const onlyTemplateCalls = breakdown != null && (breakdown.proxy_calls ?? 0) === 0 && (breakdown.template_calls ?? 0) > 0;
+    setDetailTab(onlyTemplateCalls ? "template" : "proxy");
     setStatusFilter("all");
     setQuery(modelName);
     /* 模型篩選交給後端：只在最新 100 筆裡找的話，使用次數少的模型點進去常常一筆都沒有 */
@@ -1117,6 +1282,8 @@ export default function AiMonitoringPage() {
       setStatusFilter(target === "api-errors" ? "error" : "all");
     }
     setQuery("");
+    /* 告警跳轉是新的篩選：清掉模型下鑽，否則查詢還帶著上一個模型的 modelName */
+    setDrillModel(null);
     setDetailFocusRequest((current) => current + 1);
   };
 
@@ -1236,6 +1403,17 @@ export default function AiMonitoringPage() {
           </div>
         </div>
         <div className={styles.detailContent}>
+          {(detailTab === "proxy" || detailTab === "template")
+            && !detailLoading
+            && !detailRetry[detailTab]
+            && counts[detailTab] > (detailTab === "template" ? templateCalls.length : proxyCalls.length) ? (
+            <p className={styles.detailDescription}>
+              {t("AiMonitoringPage.latestOnlyNotice", {
+                shown: formatNumber(detailTab === "template" ? templateCalls.length : proxyCalls.length),
+                total: formatNumber(counts[detailTab]),
+              })}
+            </p>
+          ) : null}
           {detailLoading ? <LoadingState /> : <DetailTable tab={detailTab} calls={detailTab === "template" ? templateCalls : proxyCalls} users={users} modelRows={modelRows} query={query} statusFilter={statusFilter} onModelSelect={selectModel} onClearFilters={() => { setQuery(""); setStatusFilter("all"); setDrillModel(null); }} onRetry={detailRetry[detailTab]} t={t} />}
         </div>
       </section>

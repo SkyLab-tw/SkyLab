@@ -23,10 +23,14 @@ export default function ResetView({ token, onDone }) {
   const [requestLoading, setRequestLoading] = useState(false);
   const [requestError, setRequestError] = useState("");
   const [requestSent, setRequestSent] = useState(false);
+  // 只有伺服器拒絕連結（400，例如 token 過期或已用過）才顯示重新寄送；
+  // 本地檢查的錯誤（密碼不符規則、兩次密碼不一致）連結仍有效，不該顯示
+  const [linkRejected, setLinkRejected] = useState(false);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setSubmitted(true);
+    setLinkRejected(false);
     if (!isPasswordStrong(password)) {
       fail(t("PasswordRules.notMet", { ns: "common" }));
       return;
@@ -36,7 +40,14 @@ export default function ResetView({ token, onDone }) {
       return;
     }
     const { ok } = await run(
-      () => AccountService.resetPassword(token, password),
+      async () => {
+        try {
+          return await AccountService.resetPassword(token, password);
+        } catch (err) {
+          if (err?.status === 400) setLinkRejected(true);
+          throw err;
+        }
+      },
       t("LoginPage.resetPasswordErrorDefault"),
     );
     if (ok) setSuccess(true);
@@ -101,7 +112,7 @@ export default function ResetView({ token, onDone }) {
           </button>
         </form>
 
-        {error && (
+        {linkRejected && (
           <form className={styles.form} onSubmit={handleRequestReset}>
             <div className={styles.field}>
               <label htmlFor="reset-request-email">{t("LoginPage.emailLabel")}</label>

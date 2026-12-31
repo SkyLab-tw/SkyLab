@@ -50,7 +50,7 @@ beforeEach(() => {
   /* 每次重抓都回新物件，跟真實 API 一樣 */
   mocks.getGlobal.mockImplementation(async () => ({ ...GLOBAL }));
   mocks.updateGlobal.mockImplementation(async (body) => ({ ...GLOBAL, ...body }));
-  mocks.listAll.mockResolvedValue([]);
+  mocks.listAll.mockResolvedValue({ data: [], count: 0, truncated: false });
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);

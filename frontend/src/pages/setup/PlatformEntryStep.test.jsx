@@ -56,6 +56,7 @@ let onSaved;
 
 beforeEach(() => {
   vi.resetAllMocks();
+  sessionStorage.clear();
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
   onSaved = vi.fn();
@@ -187,7 +188,7 @@ describe("PlatformEntryStep", () => {
     });
     await flush();
 
-    expect(onSaved).not.toHaveBeenCalled();
+    expect(onSaved).toHaveBeenCalledWith(saved);
     expect(mocks.toast.success).toHaveBeenCalledWith("SetupPage.platformSaved");
   });
 
@@ -245,6 +246,37 @@ describe("PlatformEntryStep", () => {
     expect(onSaved).toHaveBeenCalledWith(saved);
   });
 
+  test("cancelling a certificate change restores the next button and clears the draft paths", async () => {
+    const entry = {
+      ...ENTRY,
+      enabled: true,
+      domain: "skylab.example.com",
+      upstream_host: "192.168.100.20",
+      enable_https: true,
+      certificate_configured: true,
+    };
+    mocks.getPlatformEntry.mockResolvedValue(entry);
+    await renderStep(true);
+
+    expect(host.querySelector('button[type="submit"]')).toBeNull();
+    act(() => {
+      buttonByText("SetupPage.platformChangeCertificate").click();
+    });
+    expect(input("/etc/ssl/skylab/fullchain.pem")).not.toBeNull();
+    expect(host.querySelector('button[type="submit"]')).not.toBeNull();
+    typeInto(input("/etc/ssl/skylab/fullchain.pem"), "/etc/ssl/other/fullchain.pem");
+
+    act(() => {
+      buttonByText("SetupPage.platformCancelCertificateChange").click();
+    });
+
+    expect(input("/etc/ssl/skylab/fullchain.pem")).toBeNull();
+    expect(buttonByText("SetupPage.platformChangeCertificate")).not.toBeNull();
+    expect(buttonByText("SetupPage.platformCancelCertificateChange")).toBeUndefined();
+    expect(host.querySelector('button[type="submit"]')).toBeNull();
+    expect(host.textContent).toContain("SetupPage.platformDoneNotice");
+  });
+
   test("saving with an already-configured certificate sends no certificate paths", async () => {
     const entry = { ...ENTRY, enable_https: true, certificate_configured: true };
     mocks.getPlatformEntry.mockResolvedValue(entry);
@@ -300,5 +332,51 @@ describe("PlatformEntryStep", () => {
     });
     expect(onSaved).toHaveBeenCalledWith(moved);
     expect(host.textContent).toContain("SetupPage.platformDoneNotice");
+  });
+
+  test("a save on one Gateway host survives a reload and flags a later host change", async () => {
+    const savedOnA = {
+      ...ENTRY,
+      enabled: true,
+      domain: "skylab.example.com",
+      upstream_host: "192.168.100.20",
+      gateway_host: "10.0.0.2",
+    };
+    mocks.getPlatformEntry.mockResolvedValue(ENTRY);
+    mocks.savePlatformEntry.mockResolvedValue(savedOnA);
+
+    const { default: Step } = await import("./PlatformEntryStep");
+    await act(async () => {
+      root.render(withQueryClient(
+        <Step gatewayReady onSaved={onSaved} onSkip={vi.fn()} onBack={vi.fn()} onNext={vi.fn()} />,
+        client,
+      ));
+    });
+    await flush();
+
+    typeInto(input("skylab.example.com"), "skylab.example.com");
+    typeInto(input("192.168.100.20"), "192.168.100.20");
+    await submitForm();
+
+    expect(onSaved).toHaveBeenCalledWith(savedOnA);
+    expect(sessionStorage.getItem("skylab:setup:platform-entry:applied-gateway-host")).toBe("10.0.0.2");
+    await unmountStep();
+
+    /* 重新載入元件模組模擬重新整理頁面：基準要從 sessionStorage 還原 */
+    vi.resetModules();
+    const moved = { ...savedOnA, gateway_host: "10.0.0.3" };
+    mocks.getPlatformEntry.mockResolvedValue(moved);
+    const { default: ReloadedStep } = await import("./PlatformEntryStep");
+    await act(async () => {
+      root.render(withQueryClient(
+        <ReloadedStep gatewayReady onSaved={onSaved} onSkip={vi.fn()} onBack={vi.fn()} onNext={vi.fn()} />,
+        client,
+      ));
+    });
+    await flush();
+
+    expect(host.textContent).not.toContain("SetupPage.platformDoneNotice");
+    expect(host.textContent).toContain("SetupPage.platformGatewayChangedNotice");
+    expect(host.querySelector('button[type="submit"]')).not.toBeNull();
   });
 });

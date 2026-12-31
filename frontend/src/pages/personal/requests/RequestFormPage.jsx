@@ -210,11 +210,43 @@ const gpuLabel = (gpu) => {
 
 const AI_DURATION_DAYS = [3, 14, 30, 90];
 
+/* 與月曆同一套判斷：排除已過去的 slot（以 start_at 為準，後端
+   對今天已過的小時也回 unavailable），剩下的時段都要放得下
+   才算可用；沒有剩餘時段的日子不算。feasible 沒給時退回看 status。 */
+function aiSlotIsPast(slot, dateStr) {
+  if (slot?.start_at) {
+    const start = new Date(slot.start_at);
+    if (!Number.isNaN(start.getTime())) return start < new Date();
+  }
+  if (slot?.end_at) {
+    const end = new Date(slot.end_at);
+    if (!Number.isNaN(end.getTime())) return end <= new Date();
+  }
+  if (dateStr && typeof slot?.hour === "number") {
+    const [year, month, day] = String(dateStr).split("-").map(Number);
+    if (year && month && day) {
+      const now = new Date();
+      const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+      if (dateStr === todayStr) return slot.hour <= now.getHours();
+      return new Date(year, month - 1, day, slot.hour) < now;
+    }
+  }
+  return false;
+}
+
+function aiSlotBlocksDay(slot) {
+  if (typeof slot?.feasible === "boolean") return !slot.feasible;
+  return slot?.status !== "available" && slot?.status !== "limited";
+}
+
+function aiDayIsAvailable(day) {
+  const remaining = (day.slots || []).filter((slot) => !aiSlotIsPast(slot, day.date));
+  return remaining.length > 0 && !remaining.some(aiSlotBlocksDay);
+}
+
 function buildAiScheduleOptions(availability) {
   const days = (availability?.days || [])
-    .filter((day) => (day.slots || []).some(
-      (slot) => slot.status === "available" || slot.status === "limited",
-    ))
+    .filter((day) => aiDayIsAvailable(day))
     .sort((a, b) => String(a.date).localeCompare(String(b.date)));
   const runs = [];
   for (const day of days) {
@@ -253,7 +285,14 @@ function buildAiScheduleOptions(availability) {
 }
 
 function scheduleDays(option) {
-  return Math.max(Math.round((new Date(option.end_at) - new Date(option.start_at)) / 86_400_000), 1);
+  /* 算日曆天數，不是經過的時間：起始日是今天時 start_at 已是「現在」
+     （例如 14:00），到結束日 23:59:59 只有 13 天多一點點，直接相減取整
+     會算成 13 天，把 14 天的時段當成 13 天、15 天的時段誤認成 14 天 */
+  const start = new Date(option.start_at);
+  const end = new Date(option.end_at);
+  const startDay = new Date(start.getFullYear(), start.getMonth(), start.getDate());
+  const endDay = new Date(end.getFullYear(), end.getMonth(), end.getDate());
+  return Math.max(Math.round((endDay - startDay) / 86_400_000) + 1, 1);
 }
 
 /* 與後端 _schedule_for_duration 同規則：長度剛好的優先，否則挑最長的較短時段 */
@@ -488,10 +527,11 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
   const usernameViolations =
     checksUsername && usernameCheck.username === form.username ? usernameCheck.violations : [];
   const usernameHasPolicyError = usernameViolations.some((v) => v.severity === "error");
-  function usernameViolationText(violation, name = form.username) {
-    const prefix = usernameRules?.reserved_prefixes?.find((p) => name.startsWith(p)) ?? "";
+  function usernameViolationText(violation, name) {
+    const effectiveName = name ?? form.username;
+    const prefix = usernameRules?.reserved_prefixes?.find((p) => effectiveName.startsWith(p)) ?? "";
     return t(`common:UsernamePolicy.${violation.code}`, {
-      name,
+      name: effectiveName,
       prefix,
       min_length: usernameRules?.min_length ?? 1,
       max_length: usernameRules?.max_length ?? 32,
@@ -610,10 +650,17 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
   }, []);
   const immediateOpenEnded = mode === "immediate" && Boolean(form.immediate_no_end);
   /* 立即模式的機器從現在佔到結束時間或無期限，查詢 GPU 時也要帶這個時段，
-     否則後續申請的預約不會反映在可用數量裡 */
+     否則後續申請的預約不會反映在可用數量裡。結束時間還沒晚於開始時間時
+     （鍵盤逐位輸入年份的中間值）視為還沒選好，不帶時段查詢也不清選擇 */
+  const endAfterStart = (endAt, startAt) => {
+    if (!endAt || !startAt) return false;
+    const end = new Date(endAt).getTime();
+    const start = new Date(startAt).getTime();
+    return !Number.isNaN(end) && !Number.isNaN(start) && end > start;
+  };
   const gpuWindowReady = mode === "scheduled"
-    ? Boolean(form.start_at && (openEnded || form.end_at))
-    : Boolean(immediateOpenEnded || form.end_at);
+    ? Boolean(form.start_at && (openEnded || (form.end_at && endAfterStart(form.end_at, form.start_at))))
+    : immediateOpenEnded || endAfterStart(form.end_at, immediateStartAt);
   /* GPU 可用清單與送出前複查共用：這個時段要帶給後端的參數 */
   const gpuWindowParams = openEnded || immediateOpenEnded
     ? { startAt: openEnded ? form.start_at : immediateStartAt, openEnded: true }
@@ -685,9 +732,9 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     };
     const timeoutId = window.setTimeout(() => {
       setGpuRequest((prev) => (prev?.key === request.key ? prev : request));
-    }, mode === "scheduled" && gpuWindowReady ? GPU_OPTIONS_DEBOUNCE_MS : 0);
+    }, gpuWindowReady && (mode === "scheduled" || !immediateOpenEnded) ? GPU_OPTIONS_DEBOUNCE_MS : 0);
     return () => window.clearTimeout(timeoutId);
-  }, [canLoadGpu, form.start_at, form.end_at, gpuOptionsRequestKey, gpuWindowReady, openEnded, selectedTemplateNode]);
+  }, [canLoadGpu, form.start_at, form.end_at, gpuOptionsRequestKey, gpuWindowReady, openEnded, immediateOpenEnded, selectedTemplateNode]);
 
   /* ── Helpers ── */
   useEffect(() => {
@@ -695,6 +742,8 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     if (!canLoadGpu) return;
     if (!gpuWindowReady) return;
     if (gpuLoading) return;
+    /* 查詢失敗時清單是空的，那不是「選到的卡不可用了」，不能清掉選擇 */
+    if (gpuQuery.isError) return;
     if (gpuOptionsKey !== gpuOptionsRequestKey) return;
     /* 預設帶入的規格建不出來時只換規格、不清掉整張卡（見上面帶入預設規格的 effect） */
     if (!selectedGpu || !gpuUsable(selectedGpu, form.gpu_profile_picked ? form.gpu_mdev_profile : "")) {
@@ -709,6 +758,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     form.gpu_mdev_profile,
     form.gpu_profile_picked,
     gpuLoading,
+    gpuQuery.isError,
     selectedGpu,
     gpuOptionsKey,
     gpuOptionsRequestKey,
@@ -941,8 +991,11 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     gpu_mapping_id: resourceType === "vm" && form.gpu_mapping_id
       ? form.gpu_mapping_id
       : undefined,
+    gpu_mdev_profile: resourceType === "vm" && form.gpu_mapping_id && form.gpu_mdev_profile
+      ? form.gpu_mdev_profile
+      : undefined,
   };
-  const availabilityDraftKey = `${availabilityDraft.resource_type}|${availabilityDraft.cores}|${availabilityDraft.memory}|${availabilityDraft.disk_size ?? ""}|${availabilityDraft.rootfs_size ?? ""}|${availabilityDraft.gpu_required ?? 0}|${availabilityDraft.gpu_mapping_id ?? ""}|${availabilityDraft.ostemplate ?? ""}|${availabilityDraft.template_id ?? ""}`;
+  const availabilityDraftKey = `${availabilityDraft.resource_type}|${availabilityDraft.cores}|${availabilityDraft.memory}|${availabilityDraft.disk_size ?? ""}|${availabilityDraft.rootfs_size ?? ""}|${availabilityDraft.gpu_required ?? 0}|${availabilityDraft.gpu_mapping_id ?? ""}|${availabilityDraft.gpu_mdev_profile ?? ""}|${availabilityDraft.ostemplate ?? ""}|${availabilityDraft.template_id ?? ""}`;
   availabilityDraftKeyRef.current = availabilityDraftKey;
 
   /* 使用者這段時間自己選了日期就不覆蓋 */
@@ -1163,6 +1216,9 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
               }),
           gpu_required: selectedGpuId ? 1 : 0,
           gpu_mapping_id: selectedGpuId || undefined,
+          gpu_mdev_profile: selectedGpuId && form.gpu_mdev_profile
+            ? form.gpu_mdev_profile
+            : undefined,
           start_at: form.start_at,
           /* 無期限：不帶結束時間，後端從開始時間起一直算 */
           ...(openEnded ? {} : { end_at: form.end_at }),

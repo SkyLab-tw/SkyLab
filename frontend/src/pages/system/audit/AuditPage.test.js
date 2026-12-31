@@ -101,6 +101,39 @@ describe("AuditPage 日期篩選範圍", () => {
     expect(filters).toEqual({ ...base, startDate: "2026-09-01", endDate: "2026-12-01" });
   });
 
+  test("結束欄逐位輸入日的中間值把起始拖走後，打完合法的值會把起始還原", () => {
+    const editBase = { ...base, startDate: "2026-12-10", endDate: "2026-12-20" };
+    let filters = { ...editBase };
+    filters = applyDateField(filters, "endDate", "2026-12-01", RANGE_TODAY, editBase);
+    expect(filters.startDate).toBe("2026-12-01");
+    filters = applyDateField(filters, "endDate", "2026-12-15", RANGE_TODAY, editBase);
+    expect(filters).toEqual({ ...base, startDate: "2026-12-10", endDate: "2026-12-15" });
+  });
+
+  test("結束欄逐位輸入月的中間值把起始拖走後，打完合法的值會把起始還原", () => {
+    const editBase = { ...base, startDate: "2026-09-01", endDate: "2026-10-05" };
+    let filters = { ...editBase };
+    filters = applyDateField(filters, "endDate", "2026-01-05", RANGE_TODAY, editBase);
+    expect(filters.startDate).toBe("2026-01-05");
+    filters = applyDateField(filters, "endDate", "2026-12-05", RANGE_TODAY, editBase);
+    expect(filters).toEqual({ ...base, startDate: "2026-09-01", endDate: "2026-12-05" });
+  });
+
+  test("起始欄逐位輸入的中間值把結束拖走後，打完合法的值會把結束還原", () => {
+    const editBase = { ...base, startDate: "2026-09-01", endDate: "2026-10-05" };
+    let filters = { ...editBase };
+    filters = applyDateField(filters, "startDate", "2026-11-01", RANGE_TODAY, editBase);
+    expect(filters.endDate).toBe("2026-11-01");
+    filters = applyDateField(filters, "startDate", "2026-09-20", RANGE_TODAY, editBase);
+    expect(filters).toEqual({ ...base, startDate: "2026-09-20", endDate: "2026-10-05" });
+  });
+
+  test("同一次編輯只選一次較早的結束日期時，起始仍會立即連動", () => {
+    const editBase = { ...base, startDate: "2026-09-01", endDate: "2026-09-15" };
+    const next = applyDateField({ ...editBase }, "endDate", "2026-08-01", RANGE_TODAY, editBase);
+    expect(next).toEqual({ ...base, startDate: "2026-08-01", endDate: "2026-08-01" });
+  });
+
   test("範圍仍合法時不動另一端，其他篩選欄位保持不變", () => {
     const filters = { ...base, search: "login", startDate: "2026-09-01", endDate: "2026-09-15" };
     const next = applyDateField(filters, "startDate", "2026-09-05", RANGE_TODAY);

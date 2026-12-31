@@ -175,7 +175,8 @@ export default function FirewallPage() {
   const [editTarget, setEditTarget] = useState(null);
   /* 刪除連線進行中：避免確認後又被按第二次而送出兩筆刪除 */
   const deletingEdgeRef = useRef(false);
-  /* 刪除中是哪一條線（兩端 key）：細節面板據此停用刪除鈕，別條線的刪除也不會被誤擋 */
+  /* 刪除中是哪一條線（兩端 key）：任何一條線刪除中，細節面板的刪除鈕都停用，
+     避免同時送出兩筆刪除、Gateway 清理互相干擾 */
   const [deletingEdgeKey, setDeletingEdgeKey] = useState(null);
   /* 切換網址的搜尋引擎收錄送出中：開關先停用，等回應再放開 */
   const [indexingBusy, setIndexingBusy] = useState(false);
@@ -233,6 +234,12 @@ export default function FirewallPage() {
   /* 滑鼠拖曳進行中：拖曳結束的 position 變更由 onNodeDragStop 存檔，
      鍵盤移動沒有這段，handleNodesChange 據此分開處理 */
   const mouseDragRef = useRef(false);
+  /* 鍵盤移動只先改畫面、停手後才結算（推開重疊、貼合、存檔）；記下被動過的節點與待結算計時器 */
+  const pendingKeyboardIdsRef = useRef(new Set());
+  const keyboardSettleTimerRef = useRef(null);
+  /* 自動排列在 persistDroppedNodes 定義之前：結算鍵盤移動的函式先存進 ref，
+     自動排列與分組切換呼叫時再取用 */
+  const keyboardSettleRef = useRef(null);
   /* 鍵盤移動要比對節點的舊位置，state 更新還沒套用時先用 ref 讀目前的畫布狀態 */
   const nodesRef = useRef(nodes);
   nodesRef.current = nodes;
@@ -393,10 +400,15 @@ export default function FirewallPage() {
       });
     }
     /* 以 selectedNode 為選取的唯一來源：重建後仍選中的節點帶 selected，
-       其餘節點一律清掉，面板與外框不會各說各話 */
+       其餘節點一律清掉，面板與外框不會各說各話。沒有 selectedNode 時
+       （鍵盤方向鍵只改 React Flow 自己的選取、沒有經過 onNodeClick），
+       沿用目前畫布上同 id 節點的 selected，讓方向鍵連按不會在第一次後就
+       失去選取；clearNodeSelection 已主動清掉 selected，不會把舊選取帶回來 */
     const selectedId = selectedNodeRef.current?.id ?? null;
     const nextNodes = positionedNodes.map((node) => {
-      const shouldSelect = node.id === selectedId;
+      const shouldSelect = selectedId
+        ? node.id === selectedId
+        : Boolean(nodesRef.current.find((current) => current.id === node.id)?.selected);
       return node.selected === shouldSelect ? node : { ...node, selected: shouldSelect };
     });
     /* 拓撲刷新時保留仍存在的選取節點：規則面板可就地操作後，
@@ -474,6 +486,8 @@ export default function FirewallPage() {
 
   /* ── 自動排列 ── */
   const autoArrange = useCallback(() => {
+    /* 還沒結算的鍵盤移動先結算，免得計時器晚一步把排好的位置蓋回去 */
+    keyboardSettleRef.current?.();
     /* 分組模式：丟掉拖過的群組框與框內機器位置，回到依序堆疊、框內格狀的預設版面 */
     if (grouped) {
       groupLayoutRef.current = emptyGroupLayout();
@@ -598,9 +612,38 @@ export default function FirewallPage() {
     saveTimer.current = setTimeout(flushPendingLayout, SAVE_DEBOUNCE);
   }, [flushPendingLayout, grouped, setNodes, userId, patchTopologyCache]);
 
+  /* 鍵盤移動停手後才結算：用當下的節點位置呼叫 persistDroppedNodes，
+     推開重疊、群組貼合、存檔都在這時做；連按方向鍵中間不推開，畫面座標才會
+     持續累加，不會每次 5px 就被推回原處。結算後立即送出存檔，不再多等一個 debounce */
+  const settleKeyboardMoves = useCallback(() => {
+    clearTimeout(keyboardSettleTimerRef.current);
+    keyboardSettleTimerRef.current = null;
+    if (pendingKeyboardIdsRef.current.size === 0) return;
+    const ids = pendingKeyboardIdsRef.current;
+    pendingKeyboardIdsRef.current = new Set();
+    const dropped = nodesRef.current.filter((node) => ids.has(node.id));
+    if (dropped.length) {
+      persistDroppedNodes(dropped);
+      void flushPendingLayout();
+    }
+  }, [flushPendingLayout, persistDroppedNodes]);
+
+  /* 自動排列／分組切換在定義 persistDroppedNodes 之前，經 ref 取用最新函式 */
+  useEffect(() => {
+    keyboardSettleRef.current = settleKeyboardMoves;
+  });
+
+  const scheduleKeyboardMoves = useCallback((ids) => {
+    for (const id of ids) pendingKeyboardIdsRef.current.add(id);
+    clearTimeout(keyboardSettleTimerRef.current);
+    keyboardSettleTimerRef.current = setTimeout(settleKeyboardMoves, SAVE_DEBOUNCE);
+  }, [settleKeyboardMoves]);
+
   const onNodeDragStart = useCallback(() => {
+    /* 滑鼠開始拖曳前先結算待處理的鍵盤移動，免得拖曳結算時把它們遺失 */
+    settleKeyboardMoves();
     mouseDragRef.current = true;
-  }, []);
+  }, [settleKeyboardMoves]);
 
   const onNodeDragStop = useCallback((_, __, droppedNodes) => {
     mouseDragRef.current = false;
@@ -608,23 +651,30 @@ export default function FirewallPage() {
   }, [persistDroppedNodes]);
 
   /* 鍵盤方向鍵只走 onNodesChange（dragging 為 false），不觸發 onNodeDragStop：
-     位置變了就當作放下節點存檔（含分組貼合），拖曳過程中的變更（dragging 為 true）
-     與滑鼠放下那一刻交給 onNodeDragStop，避免存兩次 */
+     只先讓畫面移動並記下被動過的節點，停手後才結算存檔；拖曳過程中的變更
+     （dragging 為 true）與滑鼠放下那一刻交給 onNodeDragStop，避免存兩次 */
   const handleNodesChange = useCallback((changes) => {
     onNodesChange(changes);
     if (mouseDragRef.current) return;
-    const moved = [];
+    const movedIds = [];
     for (const change of changes ?? []) {
       if (change.type !== "position" || !change.position || change.dragging) continue;
-      const current = nodesRef.current.find((node) => node.id === change.id);
-      if (!current || (current.position.x === change.position.x && current.position.y === change.position.y)) continue;
-      moved.push({ ...current, position: { ...change.position } });
+      if (nodesRef.current.some((node) => node.id === change.id)) movedIds.push(change.id);
     }
-    if (moved.length) persistDroppedNodes(moved);
-  }, [onNodesChange, persistDroppedNodes]);
+    if (movedIds.length) scheduleKeyboardMoves(movedIds);
+  }, [onNodesChange, scheduleKeyboardMoves]);
 
-  /* 離開頁面時把還沒送出的佈局存掉 */
-  useEffect(() => flushPendingLayout, [flushPendingLayout]);
+  /* 切換分組前先結算待處理的鍵盤移動，重建版面時不遺失 */
+  const handleGroupedToggle = useCallback(() => {
+    settleKeyboardMoves();
+    setGroupedPref(!grouped);
+  }, [grouped, settleKeyboardMoves]);
+
+  /* 離開頁面時把還沒送出的佈局存掉：先結算鍵盤移動，再送出待存的佈局 */
+  useEffect(() => () => {
+    settleKeyboardMoves();
+    void flushPendingLayout();
+  }, [settleKeyboardMoves, flushPendingLayout]);
 
   /* ── 點擊節點：開啟規則面板（與連線面板互斥） ── */
   const onNodeClick = useCallback((_, node) => {
@@ -909,7 +959,7 @@ export default function FirewallPage() {
                       type="button"
                       className={`${styles.toolbarBtn} ${grouped ? styles.toolbarBtnActive : ""}`}
                       aria-pressed={grouped}
-                      onClick={() => setGroupedPref(!grouped)}
+                      onClick={handleGroupedToggle}
                     >
                       <MIcon name={grouped ? "workspaces" : "scatter_plot"} size={16} />
                       {t("FirewallPage.groupToggle")}
@@ -1088,7 +1138,7 @@ export default function FirewallPage() {
                 resolveName={resolveName}
                 closing={detailPanel.closing}
                 onClose={() => setSelectedEdge(null)}
-                onDelete={edgeLockedHint(detailPanel.item.edge) || deletingEdgeKey === edgeKeyOf(detailPanel.item.edge)
+                onDelete={edgeLockedHint(detailPanel.item.edge) || deletingEdgeKey !== null
                   ? undefined
                   : requestDeleteEdge}
                 onEditService={canEditService(detailPanel.item.edge)
@@ -1097,8 +1147,10 @@ export default function FirewallPage() {
                     service: { ...port, mode: portMode(port) },
                   })
                   : undefined}
-                lockedHint={deletingEdgeKey === edgeKeyOf(detailPanel.item.edge)
-                  ? t("FirewallPage.deletingConnection")
+                lockedHint={deletingEdgeKey !== null
+                  ? (deletingEdgeKey === edgeKeyOf(detailPanel.item.edge)
+                    ? t("FirewallPage.deletingConnection")
+                    : t("FirewallPage.deletingOtherConnection"))
                   : edgeLockedHint(detailPanel.item.edge)
                     || (detailPanel.item.edge.topology_managed ? t("ConnectionPanel.lockedManaged") : "")}
                 onToggleIndexing={canToggleIndexing(detailPanel.item.edge) ? toggleIndexing : undefined}

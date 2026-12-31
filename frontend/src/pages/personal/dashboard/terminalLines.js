@@ -212,8 +212,9 @@ export function buildTerminal(machine, { view, now = Date.now(), lang = "zh-TW",
       break;
     case "stopped": {
       const window = windowRow(machine, t);
-      /* windowRow 已印出時段的起訖，同一時間再印 expires 會重複 */
-      rows.push(window, window ? null : expiry, last);
+      /* 時段已結束時，windowRow 印出的結束日與 expires 會重複；時段還沒開始時印的是
+         開始時間，和到期日不重複，七天內的到期提醒仍要印 */
+      rows.push(window, machine.start_blocked_reason === "window_ended" ? null : expiry, last);
       footer = { text: "○ powered off", tone: "dim" };
       break;
     }

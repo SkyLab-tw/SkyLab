@@ -119,7 +119,7 @@ export default function MonitoringTab({ vmid, toolbar }) {
       : null;
   const diskDetail = diskPct == null
     ? (current.maxdisk
-      ? `${t("OverviewTab.allocated")}：${formatBytes(current.maxdisk)}`
+      ? t("MonitoringTab.diskAllocated", { size: formatBytes(current.maxdisk) })
       : t("OverviewTab.noDiskData"))
     : `${formatBytes(current.disk)} / ${formatBytes(current.maxdisk)}`;
 
@@ -243,6 +243,7 @@ export default function MonitoringTab({ vmid, toolbar }) {
                   ]}
                   unit={netUnit}
                   height={260}
+                  yAxisWidth={64}
                 />
               )}
             </>

@@ -92,3 +92,14 @@ it("draws nothing at all without a reading or units to show", async () => {
   expect(host.querySelector('[style*="--segments"]')).toBeNull();
   expect(bar()).toBeNull();
 });
+
+it("puts the full caption in title so a truncated caption can still be read", async () => {
+  const caption = "自 2026/12/31 下午11:59 起";
+  await render({ caption, pct: 36 });
+  const captionEl = [...host.querySelectorAll("span")].find((el) =>
+    el.className.split(" ").includes(styles.caption),
+  );
+  expect(captionEl).not.toBeUndefined();
+  expect(captionEl.textContent).toBe(caption);
+  expect(captionEl.getAttribute("title")).toBe(caption);
+});

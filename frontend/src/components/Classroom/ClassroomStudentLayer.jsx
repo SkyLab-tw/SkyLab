@@ -58,7 +58,7 @@ export default function ClassroomStudentLayer({ children }) {
      後端若在 /classroom/live 回傳 taken_over_vmids 就以它為準；
      沒有這個欄位或查詢失敗時只退回清空接管狀態，避免覆蓋層卡住到重新整理
      （直播狀態查詢失敗時不動，見下方）。 */
-  const refreshLive = useCallback(async ({ resyncTakeover = false } = {}) => {
+  const refreshLive = useCallback(async ({ resyncTakeover = false, periodic = false } = {}) => {
     if (resyncTakeover) pendingResyncRef.current = true;
     for (let attempt = 0; ; attempt += 1) {
       const seqAtStart = eventSeqRef.current;
@@ -77,10 +77,21 @@ export default function ClassroomStudentLayer({ children }) {
       pendingResyncRef.current = false;
       if (result.status === "success") {
         const res = result.data;
-        setLiveSessionId(res?.session?.id ?? null);
-        if (!res?.session) {
-          setDismissedSessionId(null);
-          setWatchingSessionId(null);
+        const snapshotId = res?.session?.id ?? null;
+        /* 定期重查只補漏：後端一次只回一場（最早建立的），分不出目前這場是否已結束。
+           已有直播、快照卻是另一場時保留目前這場，否則會把正在看的直播切走；
+           快照為 null 仍代表沒有直播，照舊清掉。重連與結束後的重查不受此限。 */
+        const keepCurrent =
+          periodic &&
+          liveSessionIdRef.current != null &&
+          snapshotId != null &&
+          snapshotId !== liveSessionIdRef.current;
+        if (!keepCurrent) {
+          setLiveSessionId(snapshotId);
+          if (!res?.session) {
+            setDismissedSessionId(null);
+            setWatchingSessionId(null);
+          }
         }
         if (Array.isArray(res?.taken_over_vmids)) {
           setTakenOverVmids(new Set(res.taken_over_vmids));
@@ -168,7 +179,7 @@ export default function ClassroomStudentLayer({ children }) {
      補回來，不用等學生自己重新整理頁面。 */
   useEffect(() => {
     const id = window.setInterval(() => {
-      void refreshLive();
+      void refreshLive({ periodic: true });
     }, LIVE_REFRESH_INTERVAL_MS);
     return () => window.clearInterval(id);
   }, [refreshLive]);

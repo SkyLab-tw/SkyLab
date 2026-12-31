@@ -94,6 +94,18 @@ async function setDate(input, value) {
   });
 }
 
+function dateInputs() {
+  return [...host.querySelectorAll('input[type="date"]')];
+}
+
+/* 日期欄要先 focus 才能開始一次編輯：onFocus 時才會記住起訖原值 */
+async function focusDate(input) {
+  await act(async () => {
+    input.focus();
+    input.dispatchEvent(new Event("focus", { bubbles: true }));
+  });
+}
+
 async function pickAction(value) {
   const actionSelect = host.querySelector("select");
   await act(async () => {
@@ -143,6 +155,51 @@ test("連續改日期時，較晚回來的舊區間摘要不會蓋掉新區間�
   expect(shownTotal()).toBe("30");
 });
 
+test("結束欄逐位輸入日的中間值把起始拖走後，打完合法的值會把起始還原", async () => {
+  mocks.stats.mockResolvedValue(statsWith(1));
+  await act(async () => root.render(withQueryClient(<AuditPage />)));
+  await flush();
+
+  await focusDate(dateInputs()[0]);
+  await setDate(dateInputs()[0], "2026-12-10");
+  await flush();
+  await focusDate(dateInputs()[1]);
+  await setDate(dateInputs()[1], "2026-12-20");
+  await flush();
+
+  /* 同一次編輯：先打到中間值 2026-12-01（起始被連動），再打完 2026-12-15 */
+  await focusDate(dateInputs()[1]);
+  await setDate(dateInputs()[1], "2026-12-01");
+  await flush();
+  expect(dateInputs()[0].value).toBe("2026-12-01");
+  await setDate(dateInputs()[1], "2026-12-15");
+  await flush();
+  expect(dateInputs()[0].value).toBe("2026-12-10");
+  expect(dateInputs()[1].value).toBe("2026-12-15");
+});
+
+test("起始欄逐位輸入的中間值把結束拖走後，打完合法的值會把結束還原", async () => {
+  mocks.stats.mockResolvedValue(statsWith(1));
+  await act(async () => root.render(withQueryClient(<AuditPage />)));
+  await flush();
+
+  await focusDate(dateInputs()[0]);
+  await setDate(dateInputs()[0], "2026-09-01");
+  await flush();
+  await focusDate(dateInputs()[1]);
+  await setDate(dateInputs()[1], "2026-10-05");
+  await flush();
+
+  await focusDate(dateInputs()[0]);
+  await setDate(dateInputs()[0], "2026-11-01");
+  await flush();
+  expect(dateInputs()[1].value).toBe("2026-11-01");
+  await setDate(dateInputs()[0], "2026-09-20");
+  await flush();
+  expect(dateInputs()[0].value).toBe("2026-09-20");
+  expect(dateInputs()[1].value).toBe("2026-10-05");
+});
+
 test("日期欄的上限是今天", async () => {
   await act(async () => root.render(withQueryClient(<AuditPage />)));
   await flush();
@@ -162,8 +219,10 @@ test("切回視窗背景重抓失敗一次，同一區間的摘要卡保留", as
   await flush();
   expect(shownTotal()).toBe("1");
 
-  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  /* TanStack Query 的 focusManager 只監聽 visibilitychange，focus 事件不會觸發重抓 */
+  await act(async () => { window.dispatchEvent(new Event("visibilitychange")); });
   await flush();
+  expect(mocks.stats).toHaveBeenCalledTimes(2);
   expect(shownTotal()).toBe("1");
 });
 
@@ -315,6 +374,65 @@ test("有篩選但筆數未超過上限時不跳確認，直接匯出", async ()
   await pickAction("a1");
   await clickExport();
 
+  expect(mocks.confirm).not.toHaveBeenCalled();
+  expect(mocks.exportCsv).toHaveBeenCalledWith(expect.objectContaining({ action: "a1", limit: 10000 }));
+});
+
+test("換篩選的新清單還沒回來時匯出鈕停用，不可用上一組 count 3 直接匯出", async () => {
+  const pending = deferred();
+  const row = { id: "l1", created_at: "2026-09-01T00:00:00Z", action: "a1", details: "detail-1" };
+  mocks.stats.mockResolvedValue(statsWith(0));
+  mocks.actions.mockResolvedValue([{ value: "a1" }]);
+  mocks.list
+    .mockResolvedValueOnce({ data: [row], count: 3 })
+    .mockReturnValueOnce(pending.promise);
+  mocks.confirm.mockResolvedValue(false);
+  mocks.exportCsv.mockResolvedValue(new Blob(["id,action"]));
+
+  await act(async () => root.render(withQueryClient(<AuditPage />)));
+  await flush();
+  await pickAction("a1");
+
+  /* 新條件還沒回來，畫面還是上一組 count 3 的佔位資料：不能直接匯出 */
+  expect(host.querySelector('[data-guide="audit-export"]').disabled).toBe(true);
+  await clickExport();
+  expect(mocks.confirm).not.toHaveBeenCalled();
+  expect(mocks.exportCsv).not.toHaveBeenCalled();
+
+  /* 新資料回來後實際有 18000 筆，要依新筆數提示截斷 */
+  await act(async () => { pending.resolve({ data: [row], count: 18000 }); });
+  await flush();
+  expect(host.querySelector('[data-guide="audit-export"]').disabled).toBe(false);
+  await clickExport();
+  expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
+    title: "AuditPage.exportTruncatedConfirmTitle",
+  }));
+  expect(mocks.exportCsv).not.toHaveBeenCalled();
+});
+
+test("換篩選前上一組 count 超過上限、新清單還沒回來時，不可先跳出舊筆數的截斷提示", async () => {
+  const pending = deferred();
+  const row = { id: "l1", created_at: "2026-09-01T00:00:00Z", action: "a1", details: "detail-1" };
+  mocks.stats.mockResolvedValue(statsWith(0));
+  mocks.actions.mockResolvedValue([{ value: "a1" }]);
+  mocks.list
+    .mockResolvedValueOnce({ data: [row], count: 18000 })
+    .mockReturnValueOnce(pending.promise);
+  mocks.exportCsv.mockResolvedValue(new Blob(["id,action"]));
+
+  await act(async () => root.render(withQueryClient(<AuditPage />)));
+  await flush();
+  await pickAction("a1");
+
+  expect(host.querySelector('[data-guide="audit-export"]').disabled).toBe(true);
+  await clickExport();
+  expect(mocks.confirm).not.toHaveBeenCalled();
+  expect(mocks.exportCsv).not.toHaveBeenCalled();
+
+  /* 新條件只有 3 筆：回來後直接匯出，不提示截斷 */
+  await act(async () => { pending.resolve({ data: [row], count: 3 }); });
+  await flush();
+  await clickExport();
   expect(mocks.confirm).not.toHaveBeenCalled();
   expect(mocks.exportCsv).toHaveBeenCalledWith(expect.objectContaining({ action: "a1", limit: 10000 }));
 });

@@ -24,4 +24,13 @@ describe("QuickTemplateFolder 前蓋內容", () => {
     expect(ruleBody("meta")).toMatch(/flex-shrink:\s*0/);
     expect(ruleBody("label")).toMatch(/overflow:\s*hidden/);
   });
+
+  test("規格列只留一行，太長時最後一項以省略號截斷而不是換行溢出", () => {
+    expect(ruleBody("meta")).toMatch(/flex-wrap:\s*nowrap/);
+    expect(ruleBody("meta")).toMatch(/overflow:\s*hidden/);
+    expect(ruleBody("meta")).toMatch(/gap:\s*4px\s+8px/);
+    expect(scss).toMatch(/> span:last-child\s*\{[^}]*flex:\s*0 1 auto/);
+    expect(scss).toMatch(/> span:last-child\s*\{[^}]*overflow:\s*hidden/);
+    expect(scss).toMatch(/\.metaText\s*\{[^}]*text-overflow:\s*ellipsis/);
+  });
 });

@@ -8,6 +8,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { ipManagementKeys } from "../../../queries/ipManagement";
 
 const mocks = vi.hoisted(() => ({
   listAllocations: vi.fn(),
@@ -135,4 +136,75 @@ test("子網讀取失敗時頁首不顯示編輯按鈕", async () => {
   await flush();
 
   expect(host.querySelector('[data-guide="ip-edit-subnet"]')).toBeNull();
+});
+
+test("子網已載入、狀態一直失敗時，子網背景重抓失敗仍沿用舊資料，不換成錯誤畫面", async () => {
+  const allocation = {
+    ip_address: "192.168.100.10",
+    purpose: "vm",
+    vmid: 101,
+    allocated_at: "2026-11-17T06:30:15Z",
+    description: "VMID 101",
+  };
+  mocks.listAllocations.mockResolvedValue({ allocations: [allocation] });
+  mocks.getSubnet
+    .mockResolvedValueOnce({
+      cidr: "192.168.100.0/24",
+      bridge_name: "vmbr1",
+      total_ips: 254,
+      used_ips: 1,
+      available_ips: 253,
+    })
+    .mockRejectedValue(new Error("subnet failed"));
+  mocks.getStatus.mockRejectedValue(new Error("status failed"));
+
+  await act(async () => { root.render(withQueryClient(<IpManagementPage />, client)); });
+  await flush();
+
+  expect(host.querySelector('[data-testid="error"]')).toBeNull();
+  expect(host.textContent).toContain("192.168.100.10");
+
+  await act(async () => {
+    await client.refetchQueries({ queryKey: ipManagementKeys.subnet });
+  });
+  await flush();
+
+  expect(host.querySelector('[data-testid="error"]')).toBeNull();
+  expect(host.querySelector('[data-guide="ip-table"]')).not.toBeNull();
+  expect(host.textContent).toContain("192.168.100.10");
+});
+
+test("三支查詢首載都失敗時統計卡顯示 —，不顯示成 0", async () => {
+  mocks.listAllocations.mockRejectedValue(new Error("alloc failed"));
+  mocks.getSubnet.mockRejectedValue(new Error("subnet failed"));
+  mocks.getStatus.mockRejectedValue(new Error("status failed"));
+
+  await act(async () => { root.render(withQueryClient(<IpManagementPage />, client)); });
+  await flush();
+
+  expect(host.querySelector('[data-testid="error"]')).not.toBeNull();
+  const stats = host.querySelector('[data-guide="ip-stats"]');
+  expect(stats).not.toBeNull();
+  expect(stats.textContent.match(/—/g) ?? []).toHaveLength(3);
+  expect(stats.textContent).not.toContain("0");
+});
+
+test("查詢成功且確定未設定時統計卡照舊顯示 0", async () => {
+  mocks.listAllocations.mockResolvedValue({ allocations: [] });
+  mocks.getSubnet.mockResolvedValue(null);
+  mocks.getStatus.mockResolvedValue({
+    configured: false,
+    total_ips: 0,
+    used_ips: 0,
+    available_ips: 0,
+  });
+
+  await act(async () => { root.render(withQueryClient(<IpManagementPage />, client)); });
+  await flush();
+
+  expect(host.querySelector('[data-testid="error"]')).toBeNull();
+  const stats = host.querySelector('[data-guide="ip-stats"]');
+  expect(stats).not.toBeNull();
+  expect(stats.textContent.match(/0/g) ?? []).toHaveLength(3);
+  expect(stats.textContent).not.toContain("—");
 });

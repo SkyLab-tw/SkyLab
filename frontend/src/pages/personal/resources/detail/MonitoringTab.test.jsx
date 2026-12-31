@@ -128,6 +128,7 @@ describe("網路趨勢圖的單位", () => {
     await renderTab();
     await click(chartTabButton("網路"));
     expect(lastChart().unit).toBe("KB/s");
+    expect(lastChart().yAxisWidth).toBe(64);
     expect(lastChart().data[0].netin).toBe(100);
     expect(lastChart().data[0].netout).toBe(50);
   });
@@ -139,6 +140,7 @@ describe("網路趨勢圖的單位", () => {
     await renderTab();
     await click(chartTabButton("網路"));
     expect(lastChart().unit).toBe("MB/s");
+    expect(lastChart().yAxisWidth).toBe(64);
     expect(lastChart().data[0].netin).toBe(2);
     expect(lastChart().data[0].netout).toBe(1);
   });

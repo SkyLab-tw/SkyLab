@@ -255,12 +255,14 @@ export function useResourceDetailCacheUpdater() {
      否則舊寫入會晚到而蓋掉新寫入。不同機器的寫入互不等待 */
   const updateChainsRef = useRef(new Map());
   return {
-    /** 單台機器更新回來的資料就地寫進詳情快取；寫入前先取消還在路上的輪詢，舊狀態不能晚到而蓋掉剛寫入的 */
-    update(detail) {
+    /** 單台機器更新回來的資料就地寫進詳情快取；寫入前先取消還在路上的輪詢，舊狀態不能晚到而蓋掉剛寫入的。
+       取消或寫入中離開畫面（signal 中止）就不再寫 */
+    update(detail, { signal } = {}) {
       if (detail?.vmid == null) return Promise.resolve();
       const queryKey = resourceDetailKeys.detail(detail.vmid);
       const write = async () => {
         await queryClient.cancelQueries({ queryKey });
+        if (signal?.aborted) return;
         queryClient.setQueryData(queryKey, detail);
       };
       const chainKey = JSON.stringify(queryKey);

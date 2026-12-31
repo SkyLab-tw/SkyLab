@@ -200,6 +200,67 @@ describe("建構子丟例外時改用 Service Worker", () => {
     expect(showNotification("x")).toBeNull();
     await vi.waitFor(() => expect(getRegistration).toHaveBeenCalledTimes(1));
   });
+
+  test("帶 data 時 Service Worker 通知沿用 kind／id／url，點了才能開任務詳情", async () => {
+    windowMock.Notification = throwingNotificationClass();
+    const showViaRegistration = vi.fn(async () => {});
+    vi.stubGlobal("navigator", {
+      serviceWorker: { getRegistration: vi.fn(async () => ({ showNotification: showViaRegistration })) },
+    });
+
+    expect(showNotification("任務完成", {
+      body: "VM 123",
+      tag: "job-1",
+      data: { kind: "job", id: "job-1", url: "/jobs?job=job-1" },
+    })).toBeNull();
+
+    await vi.waitFor(() => expect(showViaRegistration).toHaveBeenCalledTimes(1));
+    expect(showViaRegistration.mock.calls[0][1].data).toEqual({
+      kind: "job",
+      id: "job-1",
+      url: "/jobs?job=job-1",
+    });
+  });
+
+  test("提醒的 data 帶提醒目標，沒帶 url 時改用目前頁面網址", async () => {
+    windowMock.Notification = throwingNotificationClass();
+    windowMock.location = { href: "https://skylab.example/my-resources" };
+    const showViaRegistration = vi.fn(async () => {});
+    vi.stubGlobal("navigator", {
+      serviceWorker: { getRegistration: vi.fn(async () => ({ showNotification: showViaRegistration })) },
+    });
+
+    showNotification("提醒", { data: { kind: "reminder", id: "r1", url: "/classes" } });
+    await vi.waitFor(() => expect(showViaRegistration).toHaveBeenCalledTimes(1));
+    expect(showViaRegistration.mock.calls[0][1].data).toEqual({
+      kind: "reminder",
+      id: "r1",
+      url: "/classes",
+    });
+
+    showNotification("示範", {});
+    await vi.waitFor(() => expect(showViaRegistration).toHaveBeenCalledTimes(2));
+    expect(showViaRegistration.mock.calls[1][1].data).toEqual({
+      url: "https://skylab.example/my-resources",
+    });
+  });
+
+  test("showNotificationAsync 的 Service Worker 退路也帶 data", async () => {
+    windowMock.Notification = throwingNotificationClass();
+    const showViaRegistration = vi.fn(async () => {});
+    vi.stubGlobal("navigator", {
+      serviceWorker: { getRegistration: vi.fn(async () => ({ showNotification: showViaRegistration })) },
+    });
+
+    await expect(showNotificationAsync("提醒", {
+      data: { kind: "reminder", id: "r1", url: "/classes" },
+    })).resolves.toBe(true);
+    expect(showViaRegistration.mock.calls[0][1].data).toEqual({
+      kind: "reminder",
+      id: "r1",
+      url: "/classes",
+    });
+  });
 });
 
 describe("showNotificationAsync", () => {

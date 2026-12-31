@@ -23,6 +23,9 @@ beforeEach(() => {
   /* TanStack Query 預設用 setTimeout(0) 通知元件；改成同步通知，讀取結果在同一個 act 裡就上畫面 */
   notifyManager.setScheduler((callback) => callback());
   queryClient = createTestQueryClient();
+  /* 預設讓伺服器還原失敗：保留瀏覽器備援的還原結果，不真的發出請求 */
+  window.localStorage.clear();
+  vi.spyOn(AiJudgeService, "listPendingAttachments").mockRejectedValue(new Error("附件清單讀取失敗"));
 });
 
 afterEach(async () => {

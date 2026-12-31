@@ -297,7 +297,9 @@ function ProfileTab({ onDirtyChange }) {
             <>
               <input
                 type="text"
-                pattern="https://.+|/.*"
+                /* 已存的 http:// 頭像不驗證：只改姓名也不該被擋；
+                   一改網址就只收 https:// 或站內路徑 */
+                pattern={form.avatar_url === (user?.avatar_url ?? "") ? undefined : "https://.+|/.*"}
                 value={form.avatar_url}
                 onChange={(e) => set("avatar_url", e.target.value)}
                 placeholder="https://example.com/avatar.png"

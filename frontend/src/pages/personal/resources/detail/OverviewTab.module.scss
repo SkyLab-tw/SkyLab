@@ -154,7 +154,7 @@
 
 /* ── 指標格（卡片本身見 KpiCard.module.scss）── */
 /* 欄數看內容欄寬而不是視窗寬：開著 AI 助手時視窗還是 1440，內容卻只有約 552px，
-   四欄會把說明截到看不出目前用量；窄於 720px 維持兩欄 */
+   四欄會把說明截到看不出目前用量；窄於 840px 維持兩欄 */
 .kpiGridWrap {
   container-type: inline-size;
 }
@@ -164,7 +164,7 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: $spacing-16;
 
-  @container (min-width: 720px) {
+  @container (min-width: 840px) {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }

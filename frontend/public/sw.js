@@ -14,6 +14,7 @@
  */
 
 const OPEN_JOB_MESSAGE = "skylab:open-job";
+const OPEN_REMINDER_MESSAGE = "skylab:open-reminder";
 const NAVIGATE_MESSAGE = "skylab:navigate";
 const PING_MESSAGE = "skylab:ping";
 const PONG_MESSAGE = "skylab:pong";
@@ -218,6 +219,9 @@ self.addEventListener("notificationclick", (event) => {
         await existing.focus();
         if (data.kind === "job" && data.id) {
           existing.postMessage({ type: OPEN_JOB_MESSAGE, jobId: data.id, url });
+        } else if (data.kind === "reminder" && data.id) {
+          // 提醒要標已讀再跳轉，單靠 navigate 頁面不知道是哪一則
+          existing.postMessage({ type: OPEN_REMINDER_MESSAGE, reminderId: data.id, url });
         } else {
           existing.postMessage({ type: NAVIGATE_MESSAGE, url });
         }

@@ -36,6 +36,13 @@ const BACKUP_JOB_KINDS = Object.freeze(["resource_backup", "resource_restore"]);
 const ACTIVE_BACKUP_JOB_STATUSES = Object.freeze(["pending", "running", "blocked"]);
 /* 含 pending 的任務清單輪詢間隔：全站的執行中清單只留 running，排隊中的任務只能靠這裡看到 */
 const ACTIVE_BACKUP_JOBS_POLL_MS = 5000;
+/* 追蹤剛送出任務的詳情輪詢間隔：還沒查到狀態或上次查詢失敗時也要繼續查，
+   不能像任務詳情對話框那樣在第一次載入失敗就停下，否則畫面會一直鎖住 */
+const TRACKED_BACKUP_JOB_POLL_MS = 5000;
+function trackedBackupJobPollInterval(query) {
+  const status = query.state?.data?.item?.status;
+  return status && !ACTIVE_JOB_STATUSES.has(status) ? false : TRACKED_BACKUP_JOB_POLL_MS;
+}
 const DESCRIPTION_MAX_LENGTH = 120;
 const EMPTY = Object.freeze([]);
 
@@ -180,16 +187,25 @@ export default function BackupsTab({ vmid, toolbar, capability, onOperationFaile
     { kinds: BACKUP_JOB_KINDS, statuses: ACTIVE_BACKUP_JOB_STATUSES, limit: 200 },
     { refetchInterval: ACTIVE_BACKUP_JOBS_POLL_MS },
   );
-  const trackedJobQuery = useJobDetailQuery(submittedJobId, { enabled: submittedJobId != null });
+  const trackedJobQuery = useJobDetailQuery(submittedJobId, {
+    enabled: submittedJobId != null,
+    refetchInterval: trackedBackupJobPollInterval,
+  });
   const trackedStatus = submittedJobId ? trackedJobQuery.data?.item?.status : undefined;
   /* 還沒查到狀態（送出後的第一下、或查詢失敗）一律當作進行中，不可因查不到就解鎖 */
   const trackedActive = submittedJobId != null
     && (!trackedStatus || ACTIVE_JOB_STATUSES.has(trackedStatus));
   useEffect(() => {
-    if (submittedJobId && trackedStatus && !ACTIVE_JOB_STATUSES.has(trackedStatus)) {
+    if (!submittedJobId) return;
+    /* 詳情回 404 表示任務紀錄已不存在，不會有終態可等：清除追蹤，改由含 pending 的任務清單判斷 */
+    if (trackedJobQuery.error?.status === 404) {
+      setSubmittedJobId(null);
+      return;
+    }
+    if (trackedStatus && !ACTIVE_JOB_STATUSES.has(trackedStatus)) {
       setSubmittedJobId(null);
     }
-  }, [submittedJobId, trackedStatus]);
+  }, [submittedJobId, trackedStatus, trackedJobQuery.error]);
 
   /* 這台機器的備份／還原任務跑完（從進行中清單消失）就重抓清單 */
   const taskActive = Boolean(

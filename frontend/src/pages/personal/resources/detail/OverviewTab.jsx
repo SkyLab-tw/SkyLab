@@ -429,56 +429,56 @@ export default function OverviewTab({ vmid, access = null }) {
 
       {/* 資源指標：用量條依核心／GB 切格；CPU、記憶體記峰值；有即時讀數的格子每 10 秒閃一下綠點 */}
       <div className={ov.kpiGridWrap}>
-      <div className={ov.kpiGrid}>
-        <KpiCard
-          icon="memory"
-          label="CPU"
-          value={resource.maxcpu ?? "—"}
-          unit={t("OverviewTab.coresUnit")}
-          caption={cpuPct != null ? t("OverviewTab.liveUsage", { pct: cpuPct }) : t("OverviewTab.allocated")}
-          pct={cpuPct}
-          segments={coreSegments(resource.maxcpu)}
-          trackPeak
-          live={cpuPct != null}
-          sample={liveSample}
-        />
-        <KpiCard
-          icon="sd_card"
-          label={t("MonitoringTab.memory")}
-          value={mem.value}
-          unit={mem.unit}
-          caption={memPct != null ? t("OverviewTab.liveUsage", { pct: memPct }) : t("OverviewTab.allocated")}
-          pct={memPct}
-          segments={gbSegments(memMax)}
-          trackPeak
-          live={memPct != null}
-          sample={liveSample}
-        />
-        <KpiCard
-          icon="storage"
-          label={t("MonitoringTab.disk")}
-          value={disk.value}
-          unit={disk.unit}
-          caption={
-            diskPct != null
-              ? t("OverviewTab.diskUsage", { used: formatBytes(diskUsed), pct: diskPct })
-              : (diskMax ? t("OverviewTab.allocated") : t("OverviewTab.noDiskData"))
-          }
-          pct={diskPct}
-          segments={gbSegments(diskMax)}
-          live={diskPct != null}
-          sample={liveSample}
-        />
-        <KpiCard
-          icon="schedule"
-          label={t("OverviewTab.uptimeLabel")}
-          value={uptimeText ?? "—"}
-          text
-          caption={uptimeText ? t("OverviewTab.uptimeSince", { time: bootedAt }) : t("OverviewTab.notRunning")}
-          live={Boolean(uptimeText)}
-          sample={liveSample}
-        />
-      </div>
+        <div className={ov.kpiGrid}>
+          <KpiCard
+            icon="memory"
+            label="CPU"
+            value={resource.maxcpu ?? "—"}
+            unit={t("OverviewTab.coresUnit")}
+            caption={cpuPct != null ? t("OverviewTab.liveUsage", { pct: cpuPct }) : t("OverviewTab.allocated")}
+            pct={cpuPct}
+            segments={coreSegments(resource.maxcpu)}
+            trackPeak
+            live={cpuPct != null}
+            sample={liveSample}
+          />
+          <KpiCard
+            icon="sd_card"
+            label={t("MonitoringTab.memory")}
+            value={mem.value}
+            unit={mem.unit}
+            caption={memPct != null ? t("OverviewTab.liveUsage", { pct: memPct }) : t("OverviewTab.allocated")}
+            pct={memPct}
+            segments={gbSegments(memMax)}
+            trackPeak
+            live={memPct != null}
+            sample={liveSample}
+          />
+          <KpiCard
+            icon="storage"
+            label={t("MonitoringTab.disk")}
+            value={disk.value}
+            unit={disk.unit}
+            caption={
+              diskPct != null
+                ? t("OverviewTab.diskUsage", { used: formatBytes(diskUsed), pct: diskPct })
+                : (diskMax ? t("OverviewTab.allocated") : t("OverviewTab.noDiskData"))
+            }
+            pct={diskPct}
+            segments={gbSegments(diskMax)}
+            live={diskPct != null}
+            sample={liveSample}
+          />
+          <KpiCard
+            icon="schedule"
+            label={t("OverviewTab.uptimeLabel")}
+            value={uptimeText ?? "—"}
+            text
+            caption={uptimeText ? t("OverviewTab.uptimeSince", { time: bootedAt }) : t("OverviewTab.notRunning")}
+            live={Boolean(uptimeText)}
+            sample={liveSample}
+          />
+        </div>
       </div>
 
       {/* 使用手冊（克隆機來源範本附件） */}

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
   TEMPLATE_BUSY_POLL_INTERVAL,
+  templateKeys,
   templatesPollInterval,
   useTemplateAttachmentsQuery,
   useTemplateCacheUpdater,
@@ -105,6 +106,36 @@ describe("attachment changes keep the list attachment_count in sync", () => {
     expect(seen.list.find((t) => t.id === "tpl-1").attachment_count).toBe(1);
     expect(seen.list.find((t) => t.id === "tpl-2").attachment_count).toBe(2);
 
+    await act(async () => { await seen.updater.removeAttachment("tpl-1", "a"); });
+    await flush();
+    expect(seen.attachments).toEqual([]);
+    expect(seen.list.find((t) => t.id === "tpl-1").attachment_count).toBe(0);
+    expect(mocks.list).toHaveBeenCalledTimes(1);
+    expect(mocks.listAttachments).toHaveBeenCalledTimes(1);
+  });
+
+  test("a poll that already refreshed the list count is not counted twice", async () => {
+    mocks.list.mockResolvedValue({
+      data: [{ id: "tpl-1", status: "ready", attachment_count: 0 }],
+    });
+    mocks.listAttachments.mockResolvedValue({ data: [] });
+    const client = createTestQueryClient();
+    await act(async () => { root.render(withQueryClient(<ListAndAttachmentsProbe templateId="tpl-1" />, client)); });
+    await flush();
+
+    /* 後端已存好附件、清單輪詢先回來（數字已是 1），附件快取還停在舊的 [] */
+    act(() => {
+      client.setQueryData(templateKeys.list, [{ id: "tpl-1", status: "ready", attachment_count: 1 }]);
+    });
+    await act(async () => { await seen.updater.addAttachment("tpl-1", { id: "a" }); });
+    await flush();
+    expect(seen.attachments).toEqual([{ id: "a" }]);
+    expect(seen.list.find((t) => t.id === "tpl-1").attachment_count).toBe(1);
+
+    /* 刪除同理：輪詢已把數字降回 0，處理刪除回應時不該再扣一次 */
+    act(() => {
+      client.setQueryData(templateKeys.list, [{ id: "tpl-1", status: "ready", attachment_count: 0 }]);
+    });
     await act(async () => { await seen.updater.removeAttachment("tpl-1", "a"); });
     await flush();
     expect(seen.attachments).toEqual([]);

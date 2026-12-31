@@ -484,18 +484,24 @@ export function getPanelPosition(targetRect) {
     && candidate.left + width > targetRect.left
     && candidate.top < targetRect.bottom
     && candidate.top + PANEL_HEIGHT_ESTIMATE > targetRect.top;
-  if (!overlaps(pinned)) return pinned;
+  if (!overlaps(pinned)) {
+    /* 目標在 pinned 佔據的上方一帶內時，優先把面板放目標旁邊（下方或左右），
+       讓面板靠近目標；帶外 pinned 不可能蓋住目標，直接用 pinned */
+    const inPinnedBand = targetRect.top < VIEWPORT_GAP + PANEL_HEIGHT_ESTIMATE
+      && targetRect.bottom > VIEWPORT_GAP;
+    if (!inPinnedBand) return pinned;
+  }
   const clampLeft = (left) => Math.min(Math.max(VIEWPORT_GAP, left), Math.max(VIEWPORT_GAP, window.innerWidth - width - VIEWPORT_GAP));
   const clampTop = (top) => Math.min(Math.max(VIEWPORT_GAP, top), Math.max(VIEWPORT_GAP, window.innerHeight - PANEL_HEIGHT_ESTIMATE - VIEWPORT_GAP));
   const candidates = [];
-  if (targetRect.bottom + VIEWPORT_GAP < window.innerHeight) {
+  if (targetRect.bottom + VIEWPORT_GAP + PANEL_HEIGHT_ESTIMATE <= window.innerHeight - VIEWPORT_GAP) {
     candidates.push({ left: clampLeft(targetRect.left), top: targetRect.bottom + VIEWPORT_GAP, width, side: "bottom" });
   }
   if (targetRect.left - width - VIEWPORT_GAP >= VIEWPORT_GAP) {
-    candidates.push({ left: targetRect.left - width - VIEWPORT_GAP, top: clampTop(targetRect.top), width, side: "right" });
+    candidates.push({ left: targetRect.left - width - VIEWPORT_GAP, top: clampTop(targetRect.top), width, side: "left" });
   }
   if (targetRect.right + VIEWPORT_GAP + width <= window.innerWidth) {
-    candidates.push({ left: targetRect.right + VIEWPORT_GAP, top: clampTop(targetRect.top), width, side: "left" });
+    candidates.push({ left: targetRect.right + VIEWPORT_GAP, top: clampTop(targetRect.top), width, side: "right" });
   }
   if (targetRect.top - PANEL_HEIGHT_ESTIMATE - VIEWPORT_GAP >= VIEWPORT_GAP) {
     candidates.push({ left: clampLeft(targetRect.left), top: targetRect.top - PANEL_HEIGHT_ESTIMATE - VIEWPORT_GAP, width, side: "top" });
@@ -521,29 +527,88 @@ function isGuideTabSelector(selector) {
   return typeof selector === "string" && GUIDE_TAB_SELECTOR.test(selector.trim());
 }
 
-/* 頁面上有「更多」按鈕（aria-haspopup="listbox"）表示有些分頁被收起來了：
-   data-guide-tab 找不到不代表分頁不存在，步驟不要因此先被濾掉 */
-function hasCollapsedTabs() {
-  return typeof document !== "undefined" && Boolean(document.querySelector('[aria-haspopup="listbox"]'));
+/* 分頁被收進「更多」時，按鈕不在 DOM。判斷一組分頁列是否收合時，
+   只認分頁列父元素的直接子元素裡有「更多」按鈕（aria-haspopup="listbox"）；
+   頁面上其他收合的選單（例如側欄語言選單）不算 */
+function isCollapsedTablist(tablist) {
+  const parent = tablist?.parentElement;
+  if (!parent) return false;
+  return [...parent.children].some(
+    (child) => child.tagName === "BUTTON" && child.getAttribute("aria-haspopup") === "listbox",
+  );
 }
 
-/* 分頁被收進「更多」時，用分頁列的左右鍵逐個切換：選中的分頁一定會被 Tabs 換到外面，
-   所以目標出現且 aria-selected 時就停；回到起點還沒出現，表示這個分頁真的不存在 */
-function activateHiddenGuideTab(tabSelector) {
-  if (!isGuideTabSelector(tabSelector)) return false;
-  const tablists = [...document.querySelectorAll('[role="tablist"]')];
-  for (const tablist of tablists) {
-    if (!tablist.parentElement?.querySelector('[aria-haspopup="listbox"]')) continue;
-    const startValue = tablist.querySelector('[aria-selected="true"]')?.dataset.tabsValue ?? null;
-    for (let attempt = 0; attempt < 30; attempt += 1) {
-      tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
-      const wanted = document.querySelector(tabSelector);
-      if (wanted?.getAttribute("aria-selected") === "true") return true;
-      const currentValue = tablist.querySelector('[aria-selected="true"]')?.dataset.tabsValue ?? null;
-      if (attempt > 0 && currentValue === startValue) break;
-    }
-  }
-  return false;
+function guideTabValueFromSelector(selector) {
+  return /^\[data-guide-tab="([^"]+)"/.exec(selector?.trim() ?? "")?.[1] ?? null;
+}
+
+/* 同一組分頁列的 data-guide-tab 前綴：只有同一組的分頁列可以拿來逐個切換，
+   不能對頁面上別組的分頁列發送按鍵 */
+const AI_API_TAB_VALUES = new Set(["keys", "records", "usage", "models", "chat"]);
+
+function guideTabGroup(tabValue) {
+  if (!tabValue) return null;
+  if (tabValue.startsWith("ai-judge-tab-")) return "ai-judge-tab";
+  if (tabValue.startsWith("ai-monitoring-")) return "ai-monitoring";
+  if (tabValue.startsWith("monitoring-")) return "monitoring";
+  if (tabValue.startsWith("gateway-")) return "gateway";
+  if (tabValue.startsWith("resource-")) return "resource";
+  if (AI_API_TAB_VALUES.has(tabValue)) return "ai-api";
+  return null;
+}
+
+function hasCollapsedTablistForGroup(group) {
+  if (!group || typeof document === "undefined") return false;
+  return [...document.querySelectorAll('[role="tablist"]')].some(
+    (tablist) => isCollapsedTablist(tablist)
+      && [...tablist.querySelectorAll('[role="tab"][data-guide-tab]')]
+        .some((tab) => guideTabGroup(tab.dataset.guideTab) === group),
+  );
+}
+
+function findCollapsedTablistForTab(tabValue) {
+  const group = guideTabGroup(tabValue);
+  if (!group || typeof document === "undefined") return null;
+  return [...document.querySelectorAll('[role="tablist"]')].find(
+    (tablist) => isCollapsedTablist(tablist)
+      && [...tablist.querySelectorAll('[role="tab"][data-guide-tab]')]
+        .some((tab) => guideTabGroup(tab.dataset.guideTab) === group),
+  ) ?? null;
+}
+
+/* 沒有 activateSelector 的分頁步驟不替使用者切分頁：目標分頁鈕被收進「更多」時，
+   指著同一組分頁列的「更多」按鈕（沒有的話指整列分頁列），讓使用者自己決定要不要切 */
+function guideTabFallbackTarget(tabValue) {
+  const group = guideTabGroup(tabValue);
+  if (!group || typeof document === "undefined") return null;
+  const tablists = [...document.querySelectorAll('[role="tablist"]')].filter(
+    (tablist) => [...tablist.querySelectorAll('[role="tab"][data-guide-tab]')]
+      .some((tab) => guideTabGroup(tab.dataset.guideTab) === group),
+  );
+  const tablist = tablists.find(isCollapsedTablist) ?? tablists[0];
+  if (!tablist) return null;
+  const parent = tablist.parentElement;
+  const more = parent
+    ? [...parent.children].find((child) => child.tagName === "BUTTON" && child.getAttribute("aria-haspopup") === "listbox")
+    : null;
+  return more ?? tablist;
+}
+
+/* conditionSelector 帶額外條件時（例如分頁按鈕加 data-guide-has-content），
+   只要分頁按鈕本身已在 DOM，答案就已知（沒有內容），不要因為其他地方收合就放行；
+   只有連分頁按鈕都不在 DOM、且同組分頁列真的收起來時才放行 */
+function conditionSelectorAllows(conditionSelector) {
+  if (document.querySelector(conditionSelector)) return true;
+  const tabValue = guideTabValueFromSelector(conditionSelector);
+  if (!tabValue) return false;
+  if (document.querySelector(`[data-guide-tab="${tabValue}"]`)) return false;
+  return hasCollapsedTablistForGroup(guideTabGroup(tabValue));
+}
+
+function tabCollapsedForStep(item) {
+  const tabValue = guideTabValueFromSelector(item.selector)
+    ?? guideTabValueFromSelector(item.activateSelector);
+  return Boolean(tabValue) && hasCollapsedTablistForGroup(guideTabGroup(tabValue));
 }
 
 export default function UserGuide() {
@@ -621,12 +686,10 @@ export default function UserGuide() {
       /* conditionSelector 先於 deferred：條件不成立的步驟（例如這台機器沒有快照分頁）
          直接不列入，不要等目標逾時才跳過。分頁被收進「更多」時按鈕不在 DOM，
          但分頁還在：交給定位那段用鍵盤切過去，不要先把步驟濾掉 */
-      if (item.conditionSelector && !document.querySelector(item.conditionSelector)
-        && !(isGuideTabSelector(item.conditionSelector) && hasCollapsedTabs())) return false;
+      if (item.conditionSelector && !conditionSelectorAllows(item.conditionSelector)) return false;
       if (item.deferred) return true;
       const targetExists = document.querySelector(item.selector);
-      const tabCollapsed = hasCollapsedTabs()
-        && (isGuideTabSelector(item.selector) || isGuideTabSelector(item.activateSelector));
+      const tabCollapsed = tabCollapsedForStep(item);
       if (item.optional) return Boolean(targetExists || tabCollapsed);
       return Boolean(targetExists
         || (item.activateSelector && document.querySelector(item.activateSelector))
@@ -689,11 +752,27 @@ export default function UserGuide() {
   }, [guide?.id, open]);
 
   useEffect(() => {
-    if (!guide || !storageKey) return undefined;
+    /* 丟棄接續時連 sessionStorage 的標記一併移除：只移除值等於被丟棄那個 id 的，
+       別人的標記（例如還沒到目標頁就先寫下的）不要誤刪 */
+    const discardChain = (discarded) => {
+      chainRef.current = null;
+      try {
+        if (sessionStorage.getItem("skylab:user-guide-chain") === discarded) {
+          sessionStorage.removeItem("skylab:user-guide-chain");
+        }
+      } catch {
+        // 儲存空間不可用時，不影響本次導覽。
+      }
+    };
+    if (!guide) {
+      if (chainRef.current) discardChain(chainRef.current);
+      return undefined;
+    }
+    if (!storageKey) return undefined;
 
     /* 上一次換頁留下的接續不屬於這一頁，丟掉；這一頁的接續存進 ref，
        effect 重跑（例如已看過狀態回寫）時沿用，不要因為標記已取走就放棄 */
-    if (chainRef.current && chainRef.current !== guide.id) chainRef.current = null;
+    if (chainRef.current && chainRef.current !== guide.id) discardChain(chainRef.current);
     let chained = chainRef.current === guide.id;
     if (!chained) {
       try {
@@ -815,19 +894,29 @@ export default function UserGuide() {
     /* 觸發鈕是關閉類（名稱含 close，例如關掉對話框再指著拓撲圖）時要照點，
        目標在畫面不代表對話框該關 */
     const isCloseActivate = /close/i.test(current.activateSelector ?? "");
-    let hiddenTabMissing = false;
-    if (activate && !alreadyActive && !(targetPresent && !isCloseActivate && current.selector !== current.activateSelector)) {
+    /* 分頁鈕不是切換式按鈕：目標內容已在畫面不代表已選中那個分頁，
+       只要還沒選中就一定要點；targetPresent 的略過只用在打開對話框或選單的觸發鈕 */
+    const isTabActivate = isGuideTabSelector(current.activateSelector)
+      || activate?.getAttribute("role") === "tab"
+      || activate?.hasAttribute("aria-pressed");
+    let pendingResourceTab = null;
+    let hiddenWalkTimer = null;
+    let hiddenWalkActive = false;
+    let hiddenWalkMissing = false;
+    if (activate && !alreadyActive
+      && (!targetPresent || isCloseActivate || isTabActivate || current.selector === current.activateSelector)) {
       /* 觸發鈕可能被橫向捲動的表格切在外面（AI 助手並排時版面變窄更常見）：先捲到看得見，
          它彈出的選單才不會定位到畫面外、被旁邊的面板蓋住 */
       activate.scrollIntoView?.({ block: "nearest", inline: "nearest" });
       activate.click();
-    } else if (!activate) {
-      /* 分頁鈕被收進「更多」時不在 DOM：資源詳情頁改用網址 ?tab= 切換，
-         其他頁用分頁列的鍵盤切換把目標分頁換到外面 */
-      const tabSelector = current.activateSelector
-        ?? (isGuideTabSelector(current.selector) ? current.selector : null);
+    } else if (!activate && current.activateSelector) {
+      /* 只有明寫 activateSelector 的步驟才能替使用者切分頁（網址 ?tab= 或鍵盤切換）；
+         沒有 activateSelector 的步驟即使 selector 是分頁鈕也不切，見 attachTarget 的
+         guideTabFallbackTarget：分頁鈕被收進「更多」時改指「更多」按鈕 */
+      const tabSelector = current.activateSelector;
       const wantedTab = tabSelector ? resourceDetailTabFromActivate(tabSelector, location.pathname) : null;
       if (wantedTab) {
+        pendingResourceTab = wantedTab;
         if ((searchParams.get("tab") ?? "overview") !== wantedTab) {
           setSearchParams((currentParams) => {
             const next = new URLSearchParams(currentParams);
@@ -837,16 +926,81 @@ export default function UserGuide() {
           }, { replace: true });
         }
       } else if (isGuideTabSelector(tabSelector)) {
-        hiddenTabMissing = !activateHiddenGuideTab(tabSelector);
+        /* 非同步逐個切換：每個 tick 最多發送一次 ArrowRight，下一個 tick 再讀 DOM；
+           目標選中就停，繞回起點還沒出現表示這個分頁不存在。只走同組且真的收合的分頁列 */
+        const tablist = findCollapsedTablistForTab(guideTabValueFromSelector(tabSelector));
+        if (!tablist) {
+          hiddenWalkMissing = true;
+        } else {
+          const selectedValue = () => tablist.querySelector('[aria-selected="true"]')?.dataset.tabsValue
+            ?? tablist.querySelector('[aria-selected="true"]')?.dataset.guideTab ?? null;
+          const startValue = selectedValue();
+          /* 發送一次後等選中的值真的變了才發下一次：React 可能還沒提交這次切換，
+             沒等到就連發會全部算成同一個起點；繞回起點還沒選中目標，表示分頁不存在 */
+          let pendingFrom = null;
+          let unchangedPolls = 0;
+          let walkTicks = 0;
+          hiddenWalkActive = true;
+          const walkTick = () => {
+            hiddenWalkTimer = null;
+            walkTicks += 1;
+            const wanted = document.querySelector(tabSelector);
+            if (wanted?.getAttribute("aria-selected") === "true") {
+              hiddenWalkActive = false;
+              return;
+            }
+            const currentValue = selectedValue();
+            if (pendingFrom !== null) {
+              if (currentValue !== pendingFrom) {
+                if (currentValue === startValue) {
+                  hiddenWalkActive = false;
+                  hiddenWalkMissing = true;
+                  return;
+                }
+                pendingFrom = null;
+                unchangedPolls = 0;
+              } else {
+                unchangedPolls += 1;
+                if (unchangedPolls >= 10 || walkTicks >= 60) {
+                  hiddenWalkActive = false;
+                  hiddenWalkMissing = true;
+                  return;
+                }
+                hiddenWalkTimer = window.setTimeout(walkTick, 60);
+                return;
+              }
+            }
+            pendingFrom = currentValue;
+            unchangedPolls = 0;
+            tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+            hiddenWalkTimer = window.setTimeout(walkTick, 60);
+          };
+          hiddenWalkTimer = window.setTimeout(walkTick, 40);
+        }
       }
     }
 
     const attachTarget = () => {
       target = document.querySelector(current.selector);
-      if (!target && !hiddenTabMissing && targetAttempts < 40) {
-        targetAttempts += 1;
-        targetTimer = window.setTimeout(attachTarget, 100);
-        return;
+      if (!target && !current.activateSelector && isGuideTabSelector(current.selector)) {
+        /* 分頁鈕被收進「更多」時不在 DOM：直接指著「更多」按鈕，不要空等或跳過這一步 */
+        target = guideTabFallbackTarget(guideTabValueFromSelector(current.selector));
+      }
+      if (!target) {
+        /* 資源詳情頁用網址切換後，下一個 tick 選中的分頁若不是要的那個，
+           就是這台機器沒有這個分頁（例如沒有快照），立刻跳下一步，不要空等 */
+        const selectedTab = pendingResourceTab
+          ? document.querySelector('[role="tab"][aria-selected="true"][data-guide-tab]')
+          : null;
+        const resourceTabMissing = Boolean(pendingResourceTab && selectedTab
+          && selectedTab.dataset.guideTab !== `resource-${pendingResourceTab}`);
+        /* 後退時目標所在的畫面早就載入：等不到不必重試 40 次；隱藏分頁走訪進行中時繼續等 */
+        const maxAttempts = navDirectionRef.current < 0 ? 5 : 40;
+        if (!resourceTabMissing && !hiddenWalkMissing && (hiddenWalkActive || targetAttempts < maxAttempts)) {
+          targetAttempts += 1;
+          targetTimer = window.setTimeout(attachTarget, 100);
+          return;
+        }
       }
       target ??= activate;
       if (!target) {
@@ -877,6 +1031,7 @@ export default function UserGuide() {
       if (frame) window.cancelAnimationFrame(frame);
       window.clearTimeout(targetTimer);
       window.clearTimeout(settleTimer);
+      window.clearTimeout(hiddenWalkTimer);
       window.removeEventListener("resize", update);
       window.removeEventListener("scroll", update, true);
       observer?.disconnect();
@@ -921,11 +1076,10 @@ export default function UserGuide() {
       listSteps: () => (guide.generic ? [] : guide.steps
         .map((item, index) => ({ item, index }))
         .filter(({ item }) => !item.performSelector && !item.demo
-          && (!item.conditionSelector || document.querySelector(item.conditionSelector)
-            || (isGuideTabSelector(item.conditionSelector) && hasCollapsedTabs()))
+          && (!item.conditionSelector || conditionSelectorAllows(item.conditionSelector))
           && (document.querySelector(item.selector)
             || (item.activateSelector && document.querySelector(item.activateSelector))
-            || (hasCollapsedTabs() && (isGuideTabSelector(item.selector) || isGuideTabSelector(item.activateSelector)))))
+            || tabCollapsedForStep(item)))
         .slice(0, MAX_LISTED_STEPS)
         .map(({ item, index }) => ({ id: String(index), title: t(item.titleKey) }))),
       spotStep: (stepId) => {

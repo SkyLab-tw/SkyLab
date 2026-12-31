@@ -64,27 +64,45 @@ test("課表載入成功但沒有這門課時才標成未排課", async () => {
   expect(host.textContent).not.toContain("Error.generic");
 });
 
-test("課表載入成功但沒有已結束班級時標成已結束，而不是未排課", async () => {
+test("課表載入成功但沒有已結束班級時標成課程已結束，而不是未排課", async () => {
   vi.spyOn(CoursesService, "listClasses").mockResolvedValue([
     { id: "class-1", title: "Course", ended: true },
   ]);
   vi.spyOn(CoursesService, "listSchedule").mockResolvedValue([]);
   await render();
   const ticket = host.querySelector("button");
-  expect(ticket.getAttribute("data-state")).toBe("ended");
-  expect(ticket.textContent).toContain("CourseTicket.status.ended");
+  expect(ticket.getAttribute("data-state")).toBe("finished");
+  expect(ticket.textContent).toContain("CourseTicket.status.finished");
+  expect(ticket.textContent).not.toContain("CourseTicket.status.ended");
   expect(ticket.textContent).not.toContain("CourseTicket.status.unscheduled");
   expect(host.textContent).not.toContain("Error.generic");
 });
 
-test("課表讀取失敗時已結束班級仍標成已結束，並顯示讀取失敗提示", async () => {
+test("課表讀取失敗時已結束班級仍標成課程已結束，並顯示讀取失敗提示", async () => {
   vi.spyOn(CoursesService, "listClasses").mockResolvedValue([
     { id: "class-1", title: "Course", ended: true },
   ]);
   vi.spyOn(CoursesService, "listSchedule").mockRejectedValue(new Error("500"));
   await render();
   const ticket = host.querySelector("button");
-  expect(ticket.getAttribute("data-state")).toBe("ended");
+  expect(ticket.getAttribute("data-state")).toBe("finished");
+  expect(ticket.textContent).toContain("CourseTicket.status.finished");
+  expect(ticket.textContent).not.toContain("CourseTicket.status.ended");
   expect(ticket.textContent).not.toContain("CourseTicket.status.unscheduled");
   expect(host.textContent).toContain("Error.generic");
+});
+
+test("課表回傳 ended 的進行中班級仍顯示今天已結束", async () => {
+  vi.spyOn(CoursesService, "listClasses").mockResolvedValue([
+    { id: "class-1", title: "Course", ended: false },
+  ]);
+  vi.spyOn(CoursesService, "listSchedule").mockResolvedValue([
+    { id: "class-1", state: "ended" },
+  ]);
+  await render();
+  const ticket = host.querySelector("button");
+  expect(ticket.getAttribute("data-state")).toBe("ended");
+  expect(ticket.textContent).toContain("CourseTicket.status.ended");
+  expect(ticket.textContent).not.toContain("CourseTicket.status.finished");
+  expect(host.textContent).not.toContain("Error.generic");
 });

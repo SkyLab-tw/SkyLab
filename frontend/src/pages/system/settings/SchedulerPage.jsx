@@ -91,8 +91,10 @@ export function buildPayload(form, baseline) {
 }
 
 /* 所有超出允許範圍（或整數欄位填了小數）的欄位；都合法回傳空陣列。
-   一次列出全部，不只第一欄——一次改好幾個閾值時，使用者要一次看見所有問題 */
-function findOutOfRangeFields(form) {
+   一次列出全部，不只第一欄——一次改好幾個閾值時，使用者要一次看見所有問題。
+   只檢查與基準值不同的欄位：資料庫裡已存的舊值（例如 1.25 這類 step 0.1
+   對不上的值）不該擋住只改別一欄的存檔 */
+function findOutOfRangeFields(form, baseline) {
   const outOfRange = [];
   for (const key of UPDATE_KEYS) {
     const limit = SCHEDULER_FIELD_LIMITS[key];
@@ -100,6 +102,7 @@ function findOutOfRangeFields(form) {
     if (!limit || value === "" || value === null || value === undefined) continue;
     const number = Number(value);
     if (Number.isNaN(number)) continue;
+    if (baseline && number === Number(baseline[key])) continue;
     if (number < limit.min || number > limit.max || (limit.integer && !Number.isInteger(number))) {
       outOfRange.push(key);
     }
@@ -256,11 +259,12 @@ function NumberField({ field, value, setField, saving }) {
         /* 清空時保留空字串：Number("") 會變成 0，畫面立刻補上 0、儲存也會把 0 存進去 */
         onChange={(e) => setField(field.key, e.target.value === "" ? "" : Number(e.target.value))}
       />
-      {field.hint ? (
-        <em className={styles.fieldHint}>{field.hint}</em>
-      ) : limit ? (
+      {field.hint && <em className={styles.fieldHint}>{field.hint}</em>}
+      {/* 有 hint 的欄位也要顯示範圍，免得使用者不知道上下限；memory 超配比的
+          hint 已寫明 1～2 倍，不再重複顯示範圍 */}
+      {limit && field.key !== "memory_overcommit_ratio" && (
         <em className={styles.fieldHint}>{t("SettingsPage.fieldRange", { min: limit.min, max: limit.max })}</em>
-      ) : null}
+      )}
     </label>
   );
 }
@@ -291,8 +295,11 @@ function ThresholdRow({ row, form, setField, saving }) {
 function SchedulerForm({ form, setField, onSave, saving, dirty, onRestore }) {
   const { t } = useTranslation("system");
   const SCHEDULER_GROUPS = useSchedulerGroups(t);
+  /* 關掉瀏覽器的原生驗證：min 會成為 step 的起算點，資料庫裡已存的
+     1.25 這類值會被判 stepMismatch、擋下整張表單；範圍檢查改由
+     handleSave 的 findOutOfRangeFields 處理，min／max／step 仍保留供上下鍵使用 */
   return (
-    <form className={styles.panelStack} onSubmit={onSave}>
+    <form className={styles.panelStack} onSubmit={onSave} noValidate>
       {SCHEDULER_GROUPS.map((group) => (
         <div key={group.title} className={`${styles.card} ${styles.numberCard}`} {...group.guideProps}>
           <div className={styles.cardHead}>
@@ -384,11 +391,17 @@ export default function SchedulerPage() {
       setForm(baseline);
       return;
     }
-    const outOfRange = findOutOfRangeFields(submitted);
+    const outOfRange = findOutOfRangeFields(submitted, baseline);
     if (outOfRange.length > 0) {
+      const labels = fieldLabelMap(schedulerGroups);
       toast.error(outOfRange.map((key) => {
         const limit = SCHEDULER_FIELD_LIMITS[key];
-        return t("SettingsPage.toastFieldOutOfRange", { field: key, min: limit.min, max: limit.max });
+        const field = labels.get(key) ?? key;
+        /* 整數欄位填小數時，說「必須介於 min 到 max 之間」說不通，要另外指出必須是整數 */
+        if (limit.integer && !Number.isInteger(Number(submitted[key]))) {
+          return t("SettingsPage.toastFieldOutOfRangeInteger", { field, min: limit.min, max: limit.max });
+        }
+        return t("SettingsPage.toastFieldOutOfRange", { field, min: limit.min, max: limit.max });
       }).join("\n"));
       return;
     }

@@ -3,7 +3,7 @@
  * 練習階段警告對話框，依 warn_reason 分兩種：
  * - auto_stop：機器即將自動關機（課程時段緩衝或練習額度）。
  *   練習額度與課堂時段型都可由機器擁有者自助延長。
- * - expiry：機器即將到期停用。無法自助延長，須向管理員申請。
+ * - expiry：機器即將到期停用。對話框內不能直接延長，擁有者到機器的「進階設定 › 生命週期」送出延期申請。
  */
 import { useRef, useState } from "react";
 import { toast } from "sonner";

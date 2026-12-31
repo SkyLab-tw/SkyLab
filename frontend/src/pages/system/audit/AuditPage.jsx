@@ -93,9 +93,19 @@ function isIncompleteDate(dateStr) {
  * 選到今天以後 → 校正為今天；
  * 起始被改到結束之後 → 結束跟著移到同一天；結束被改到起始之前 → 起始跟著移到同一天。
  */
-export function applyDateField(filters, name, value, today = todayDateStr()) {
+export function applyDateField(filters, name, value, today = todayDateStr(), editBase = null) {
   const clamped = isDateInFuture(value, today) ? today : value;
   const next = { ...filters, [name]: clamped };
+  if (editBase) {
+    const otherName = name === "startDate" ? "endDate" : "startDate";
+    /* 同一次編輯的每次變更都從編輯開始時的另一端重新計算：中間值把另一端拖走之後，
+       後續合法的值會把它還原成原值；仍不合法時才把另一端移到新值 */
+    next[otherName] = editBase[otherName] ?? "";
+    if (isIncompleteDate(value)) return next;
+    if (isDateRangeValid(next.startDate, next.endDate)) return next;
+    next[otherName] = clamped;
+    return next;
+  }
   if (isDateRangeValid(next.startDate, next.endDate)) return next;
   /* 逐位輸入年份的中間值還沒定案，不拿它連動另一端，免得起始日期被改成西元 0002 年 */
   if (isIncompleteDate(value)) return next;
@@ -281,6 +291,9 @@ export default function AuditPage() {
   const [debouncedSearch, setDebouncedSearch] = useState("");
   /** 目前生效的搜尋字串：用來判斷是否真的變了，不在 setState updater 裡做副作用 */
   const debouncedSearchRef = useRef("");
+  /** 這次日期編輯開始時（onFocus）的起訖原值：逐位輸入的中間值連動另一端之後，
+      後續合法的值要能把另一端還原成原值；只在事件處理裡讀寫，不在 render 或 setState updater 裡 */
+  const dateEditBaseRef = useRef(null);
 
   useEffect(() => {
     const next = filters.search.trim();
@@ -350,18 +363,28 @@ export default function AuditPage() {
     if (name !== "search") setPage(0);
   }
 
+  function rememberDateEditBase() {
+    dateEditBaseRef.current = { startDate: filters.startDate, endDate: filters.endDate };
+  }
+
   function setDateField(name, value) {
-    setFilters((prev) => applyDateField(prev, name, value));
+    /* 在 updater 外先取編輯開始時的原值，updater 只用傳入的參數計算 */
+    const editBase = dateEditBaseRef.current;
+    setFilters((prev) => applyDateField(prev, name, value, todayDateStr(), editBase));
     setPage(0);
   }
 
   function resetFilters() {
+    dateEditBaseRef.current = null;
     setFilters({ search: "", action: "", userId: "", startDate: "", endDate: "" });
     setPage(0);
   }
 
   async function handleExport() {
     if (exporting) return;
+    /* 換篩選後新清單還沒回來時，count 還是上一組條件的筆數（keepPreviousData），
+       不能拿它判斷要不要提示截斷；等新資料到齊、鈕重新啟用再匯出 */
+    if (logsQuery.isPlaceholderData) return;
     /* 符合條件的筆數超過單次上限時，只會匯出最新幾筆：不論有沒有篩選都要先說明，免得使用者以為檔案是完整的 */
     if (count > EXPORT_LIMIT) {
       const ok = await confirm({
@@ -398,7 +421,7 @@ export default function AuditPage() {
           type="button"
           className={styles.btnSecondary}
           onClick={handleExport}
-          disabled={exporting}
+          disabled={exporting || logsQuery.isPlaceholderData}
           data-guide="audit-export"
         >
           <MIcon name="download" size={16} />
@@ -472,6 +495,7 @@ export default function AuditPage() {
             type="date"
             value={filters.startDate}
             max={todayDateStr()}
+            onFocus={rememberDateEditBase}
             onChange={(e) => setDateField("startDate", e.target.value)}
           />
         </label>
@@ -481,6 +505,7 @@ export default function AuditPage() {
             type="date"
             value={filters.endDate}
             max={todayDateStr()}
+            onFocus={rememberDateEditBase}
             onChange={(e) => setDateField("endDate", e.target.value)}
           />
         </label>

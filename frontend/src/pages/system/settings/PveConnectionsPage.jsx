@@ -26,9 +26,12 @@ const EMPTY = Object.freeze([]);
  */
 
 /* api 層逾時會丟 { status: 408, timeout: true }；前端中止不等於後端沒做，
-   同步或刪除逾時後仍可能已寫入或刪完，所以呼叫端要重抓列表 */
+   同步或刪除逾時後仍可能已寫入或刪完，所以呼叫端要重抓列表。
+   504 是 nginx 代理的 proxy_read_timeout（130 秒）先中止所回的，後端仍會跑完，
+   後端 proxmox-config 的刪除與同步不會自己回 504 表示確定失敗，所以同樣當逾時；
+   503 不算逾時，那是後端連不上 PVE 的確定結果，刪除時才提供強制刪除。 */
 export function isPveOperationTimeout(err) {
-  return err?.timeout === true || err?.status === 408;
+  return err?.timeout === true || err?.status === 408 || err?.status === 504;
 }
 
 /* ── PVE 多連線管理 ─────────────────────────────────── */
@@ -78,6 +81,14 @@ function ConnectionForm({ initial, isEdit, saving, closing = false, hasCaCert = 
   /* 編輯時明確點「移除 CA」才清掉已存的憑證；留空欄位仍是「不變更」 */
   const [removeCa, setRemoveCa] = useState(false);
   const set = (name, value) => setForm((prev) => ({ ...prev, [name]: value }));
+  /* 只在這次把驗證從勾選改成不勾選時才會清除已存 CA；原本就沒勾選的連線，
+     留著的 CA 只有按「移除 CA 憑證」才清，否則送出會誤清 */
+  const verifySslTurnedOff = Boolean(initial.verify_ssl) && !form.verify_ssl;
+  const caWillBeCleared = isEdit && hasCaCert && (verifySslTurnedOff || removeCa);
+  /* 取消驗證、或清除已存 CA 時後端都會要求重新輸入密碼，先在密碼欄說明，
+     不要等送出失敗才讓管理員知道 */
+  const passwordMustBeReentered =
+    isEdit && (verifySslTurnedOff || (removeCa && hasCaCert));
 
   function handleCaCertChange(value) {
     set("ca_cert", value);
@@ -111,7 +122,7 @@ function ConnectionForm({ initial, isEdit, saving, closing = false, hasCaCert = 
     };
     if (isEdit) {
       payload.password = form.password ? form.password : null;
-      if (!form.verify_ssl || removeCa) {
+      if (verifySslTurnedOff || removeCa) {
         /* 取消驗證或明確移除時送空字串：後端只有空字串才會清除已存 CA，
            null 是「不變更」；欄位被收起時裡面的內容也絕不能送出 */
         payload.ca_cert = "";
@@ -168,7 +179,14 @@ function ConnectionForm({ initial, isEdit, saving, closing = false, hasCaCert = 
           <input value={form.user} onChange={(e) => set("user", e.target.value)} placeholder="root@pam" required />
         </label>
         <label className={styles.field}>
-          <span>{t("SettingsPage.password")}{isEdit ? t("SettingsPage.leaveBlankUnchanged") : " *"}</span>
+          <span>
+            {t("SettingsPage.password")}
+            {isEdit
+              ? passwordMustBeReentered
+                ? t("SettingsPage.passwordReentryRequired")
+                : t("SettingsPage.leaveBlankUnchanged")
+              : " *"}
+          </span>
           <input
             type="password"
             value={form.password}
@@ -189,7 +207,7 @@ function ConnectionForm({ initial, isEdit, saving, closing = false, hasCaCert = 
       {isEdit && hasCaCert && (
         <div className={styles.checkRow}>
           <span>{t("SettingsPage.caCertConfigured")}</span>
-          {removeCa ? (
+          {caWillBeCleared ? (
             <span>{t("SettingsPage.caCertWillBeRemoved")}</span>
           ) : (
             <button type="button" className={styles.btnSecondary} onClick={handleRemoveCa} disabled={saving}>

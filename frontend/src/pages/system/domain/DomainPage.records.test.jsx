@@ -184,6 +184,46 @@ describe("DomainPage DNS records", () => {
     expect(mocks.listDnsRecords).toHaveBeenLastCalledWith("z2", { per_page: 100, search: "mail" });
   });
 
+  test("changing the keyword while a delete is pending keeps the new keyword after the delete finishes", async () => {
+    mocks.listDnsRecords.mockResolvedValue({ items: [record("r1", "www.a.example.edu")] });
+    mocks.confirm.mockResolvedValue(true);
+    const pendingDelete = deferred();
+    mocks.deleteDnsRecord.mockReturnValue(pendingDelete.promise);
+
+    await act(async () => { root.render(withQueryClient(<DomainPage />)); });
+    await flush();
+
+    const searchBox = () => host.querySelector('input[placeholder="DomainPage.recordSearchPlaceholder"]');
+    const typeAndSubmit = async (text) => {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(searchBox(), text);
+        searchBox().dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => { searchBox().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+      await flush();
+    };
+
+    await typeAndSubmit("www");
+    expect(mocks.listDnsRecords).toHaveBeenLastCalledWith("z1", { per_page: 100, search: "www" });
+
+    await act(async () => { host.querySelector('button[title="DomainPage.delete"]').click(); });
+    await flush();
+    expect(mocks.deleteDnsRecord).toHaveBeenCalledWith("z1", "r1");
+
+    /* 刪除還沒回來時在同一個 zone 改關鍵字並按 Enter */
+    await typeAndSubmit("api");
+    expect(mocks.listDnsRecords).toHaveBeenLastCalledWith("z1", { per_page: 100, search: "api" });
+
+    const callsBeforeDeleteDone = mocks.listDnsRecords.mock.calls.length;
+    await act(async () => { pendingDelete.resolve({}); });
+    await flush();
+
+    /* 刪除完成後不該把按下刪除時的 www 寫回去，搜尋框與實際條件保持一致 */
+    expect(mocks.listDnsRecords.mock.calls.slice(callsBeforeDeleteDone)
+      .filter(([, params]) => params.search === "www")).toEqual([]);
+    expect(mocks.listDnsRecords).toHaveBeenLastCalledWith("z1", { per_page: 100, search: "api" });
+  });
+
   test("the proxied checkbox only appears for proxiable record types", async () => {
     mocks.listDnsRecords.mockResolvedValue({ items: [] });
     await act(async () => { root.render(withQueryClient(<DomainPage />)); });

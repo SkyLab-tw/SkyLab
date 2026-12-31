@@ -70,7 +70,7 @@ let serverUsers;
 
 async function renderWith(list) {
   serverUsers = [...list];
-  mocks.listAll.mockImplementation(async () => [...serverUsers]);
+  mocks.listAll.mockImplementation(async () => ({ data: [...serverUsers], count: serverUsers.length, truncated: false }));
   await act(async () => { root.render(withQueryClient(<AdminPage />)); });
   await flush();
 }

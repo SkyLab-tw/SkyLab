@@ -52,6 +52,15 @@ async function flush() {
     for (let i = 0; i < 5; i += 1) await Promise.resolve();
   });
 }
+/* 沒有正向條件可等的負向斷言（不該發出某種查詢）：等到防抖期限真的過去
+   為止再斷言，期限用 vi.waitFor 撐住，慢的環境不會提前結束。 */
+async function waitPastDebounce() {
+  const deadline = Date.now() + 350;
+  await vi.waitFor(() => {
+    expect(Date.now()).toBeGreaterThanOrEqual(deadline);
+  });
+  await flush();
+}
 async function renderForm() {
   await act(async () => root.render(withQueryClient(
     <LayoutContext.Provider value={layout.value}><RequestFormPage onBack={() => {}} /></LayoutContext.Provider>,
@@ -325,6 +334,7 @@ it("submits the smallest vGPU profile that the form preselected", async () => {
 
 it("submits the preselected vGPU profile for a scheduled request too", async () => {
   const { GpuService } = await import("../../../services/gpu");
+  const { VmRequestAvailabilityService } = await import("../../../services/vmRequestAvailability");
   await prepareGpuForm(vgpuCard("gpu-a"));
   await act(async () => [...host.querySelectorAll("button")]
     .find((el) => el.textContent.includes("RequestFormPage.modeScheduled")).click());
@@ -337,12 +347,25 @@ it("submits the preselected vGPU profile for a scheduled request too", async () 
   };
   await act(async () => typeInto(host.querySelector('[data-field="start_at"] input'), localDay(2)));
   await act(async () => typeInto(host.querySelector('[data-field="end_at"] input'), localDay(5)));
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
-  await flush();
+  /* 防抖 300ms：等清單真的帶 endAt 重查過，不用固定等待時間 */
+  await vi.waitFor(() => {
+    expect(GpuService.listOptions).toHaveBeenCalledWith(
+      expect.objectContaining({ endAt: expect.any(String) }),
+    );
+  });
+  /* waitFor 一看到呼叫就回來，查詢結果還沒落進畫面：等規格下拉真的選到預設規格 */
+  await vi.waitFor(() => {
+    expect(profileSelect()?.value).toBe("gpu-a-4");
+  });
   expect(GpuService.listOptions).toHaveBeenLastCalledWith(expect.objectContaining({ endAt: expect.any(String) }));
-
-  expect(profileSelect().value).toBe("gpu-a-4");
+  /* 月曆草稿與送出前的時段檢查都要帶規格，否則選點不會依規格篩節點 */
+  expect(mocks.availabilityDraft).toMatchObject({
+    gpu_mapping_id: "gpu-a", gpu_mdev_profile: "gpu-a-4",
+  });
   await submitRequestForm();
+  expect(VmRequestAvailabilityService.windowAvailability).toHaveBeenCalled();
+  expect(VmRequestAvailabilityService.windowAvailability.mock.calls.at(-1)[0])
+    .toMatchObject({ gpu_mapping_id: "gpu-a", gpu_mdev_profile: "gpu-a-4" });
   expect(createdBody()).toMatchObject({
     mode: "scheduled", gpu_mapping_id: "gpu-a", gpu_mdev_profile: "gpu-a-4",
   });
@@ -593,6 +616,63 @@ it("waits for availability of the new spec before picking a duration from AI pre
   expect(localDateStr(layout.surface.getState()["request.start_at"].value)).toBe(dateStrFor(20));
 });
 
+it("picks a 14-calendar-day duration from today without moving the start to midnight", async () => {
+  /* 2027-01-04 14:00：今天還有時段，14 天的時段應是 1/4～1/17，
+     開始時間要是現在而非 00:00，否則低於欄位的 min 會擋下送出 */
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date(2027, 0, 4, 14, 0, 0) });
+  try {
+    await renderForm();
+    await act(async () => layout.requestForm.applyPrefill({
+      resource_type: "vm", vm_template_id: 9001, mode: "scheduled", duration_days: 14,
+    }));
+    await flush();
+    await act(async () => mocks.availabilityProps.onDataChange(availabilityRun(0, 15)));
+    await flush();
+
+    const request = layout.surface.getState();
+    expect(new Date(request["request.start_at"].value).getTime())
+      .toBeGreaterThanOrEqual(new Date(2027, 0, 4, 14, 0, 0).getTime());
+    expect(localDateStr(request["request.end_at"].value)).toBe("2027-01-17");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("does not pick a duration that crosses a day with one unavailable hour", async () => {
+  function dayWithBlockedHour(offset, blockedHour) {
+    return {
+      date: dateStrFor(offset),
+      slots: Array.from({ length: 24 }, (_, hour) => {
+        const start = new Date(`${dateStrFor(offset)}T${String(hour).padStart(2, "0")}:00:00`);
+        const blocked = hour === blockedHour;
+        return {
+          hour,
+          start_at: start.toISOString(),
+          end_at: new Date(start.getTime() + 3_600_000).toISOString(),
+          feasible: !blocked,
+          status: blocked ? "unavailable" : "available",
+        };
+      }),
+    };
+  }
+  /* 中間一天（第 11 天）有一小時額滿：整天不能算可用，
+     3 天的時段要從後面連續三天（第 12 天起）挑，不能跨過去 */
+  const data = {
+    days: [10, 11, 12, 13, 14].map((offset) => dayWithBlockedHour(offset, offset === 11 ? 12 : -1)),
+  };
+
+  await renderForm();
+  await act(async () => layout.requestForm.applyPrefill({
+    resource_type: "vm", vm_template_id: 9001, mode: "scheduled",
+    cores: 8, memory_mb: 16384, disk_gb: 40, duration_days: 3,
+  }));
+  await flush();
+
+  await act(async () => mocks.availabilityProps.onDataChange(data));
+  await flush();
+  expect(localDateStr(layout.surface.getState()["request.start_at"].value)).toBe(dateStrFor(12));
+});
+
 it("clears the previous image when an AI LXC template pick cannot be matched", async () => {
   await prepareLxcTemplateForm();
 
@@ -737,12 +817,139 @@ it("queries immediate GPU options with end_at instead of open-ended when a finit
     host.querySelector('[data-field="end_at"] input'),
     `${end.getFullYear()}-${pad(end.getMonth() + 1)}-${pad(end.getDate())}T09:00`,
   ));
+  /* 有結束時間時也要等防抖時間過了才會重查：等查詢真的帶 endAt 來 */
+  await vi.waitFor(() => {
+    const lastParams = GpuService.listOptions.mock.calls.at(-1)?.[0];
+    expect(lastParams?.endAt).toBeTruthy();
+    expect(lastParams?.openEnded).toBeUndefined();
+  });
   await flush();
   await flush();
 
   const lastParams = GpuService.listOptions.mock.calls.at(-1)[0];
   expect(lastParams.endAt).toBeTruthy();
   expect(lastParams.openEnded).toBeUndefined();
+});
+
+it("keeps the selected GPU while an immediate end time is typed digit by digit", async () => {
+  const { GpuService } = await import("../../../services/gpu");
+  await prepareGpuForm((params) => {
+    if (params.endAt && params.startAt && new Date(params.endAt) <= new Date(params.startAt)) {
+      throw new Error("gpu.endNotAfterStart");
+    }
+    return [rawCard("gpu-a")];
+  });
+  await pickGpu("gpu-a");
+  expect(gpuSelect().value).toBe("gpu-a");
+
+  const noEnd = [...host.querySelectorAll("label")]
+    .find((label) => label.textContent.includes("RequestFormPage.noEndDate"))
+    .querySelector("input[type=checkbox]");
+  await act(async () => noEnd.click());
+
+  const hasInvalidWindowCall = () => GpuService.listOptions.mock.calls
+    .some(([params]) => params?.endAt && params?.startAt
+      && new Date(params.endAt) <= new Date(params.startAt));
+
+  for (const value of ["0002-06-20T09:00", "0020-06-20T09:00", "0202-06-20T09:00"]) {
+    await act(async () => typeInto(host.querySelector('[data-field="end_at"] input'), value));
+    await waitPastDebounce();
+    expect(gpuSelect().value).toBe("gpu-a");
+    expect(hasInvalidWindowCall()).toBe(false);
+  }
+
+  const end = new Date(Date.now() + 3 * 86_400_000);
+  const pad = (n) => String(n).padStart(2, "0");
+  const callsBeforeValidEnd = GpuService.listOptions.mock.calls.length;
+  await act(async () => typeInto(
+    host.querySelector('[data-field="end_at"] input'),
+    `${end.getFullYear()}-${pad(end.getMonth() + 1)}-${pad(end.getDate())}T09:00`,
+  ));
+  /* 合法的結束時間也要等防抖：防抖時間內不應立刻重查 */
+  await flush();
+  expect(GpuService.listOptions.mock.calls.length).toBe(callsBeforeValidEnd);
+  /* 等查詢真的帶合法的結束時間來 */
+  await vi.waitFor(() => {
+    const lastParams = GpuService.listOptions.mock.calls.at(-1)?.[0];
+    expect(lastParams?.endAt).toBeTruthy();
+    expect(lastParams?.openEnded).toBeUndefined();
+    expect(new Date(lastParams.endAt).getTime()).toBeGreaterThan(new Date(lastParams.startAt).getTime());
+  });
+  await flush();
+  expect(gpuSelect().value).toBe("gpu-a");
+  const lastParams = GpuService.listOptions.mock.calls.at(-1)[0];
+  expect(lastParams.endAt).toBeTruthy();
+  expect(lastParams.openEnded).toBeUndefined();
+  expect(new Date(lastParams.endAt).getTime()).toBeGreaterThan(new Date(lastParams.startAt).getTime());
+});
+
+it("does not clear the selected GPU when a valid-window GPU query fails", async () => {
+  const { GpuService } = await import("../../../services/gpu");
+  await prepareGpuForm((params) => {
+    if (params.endAt) throw new Error("500");
+    return [rawCard("gpu-a")];
+  });
+  await pickGpu("gpu-a");
+  expect(gpuSelect().value).toBe("gpu-a");
+
+  const noEnd = [...host.querySelectorAll("label")]
+    .find((label) => label.textContent.includes("RequestFormPage.noEndDate"))
+    .querySelector("input[type=checkbox]");
+  await act(async () => noEnd.click());
+  const end = new Date(Date.now() + 3 * 86_400_000);
+  const pad = (n) => String(n).padStart(2, "0");
+  await act(async () => typeInto(
+    host.querySelector('[data-field="end_at"] input'),
+    `${end.getFullYear()}-${pad(end.getMonth() + 1)}-${pad(end.getDate())}T09:00`,
+  ));
+  /* 等帶結束時間的查詢真的發出並失敗，再看表單狀態 */
+  await vi.waitFor(() => {
+    expect(GpuService.listOptions.mock.calls.at(-1)?.[0]?.endAt).toBeTruthy();
+  });
+  await flush();
+  await flush();
+
+  /* 清單是空的時下拉沒有 gpu-a 這個選項，DOM 值會退回第一項；
+     查詢失敗不能清掉表單裡的選擇，要看表單狀態本身 */
+  expect(layout.surface.getState()["request.gpu"].value).toBe("gpu-a");
+});
+
+it("does not query GPU with an end before the start in scheduled mode", async () => {
+  const { GpuService } = await import("../../../services/gpu");
+  await prepareGpuForm((params) => {
+    if (params.endAt && params.startAt && new Date(params.endAt) <= new Date(params.startAt)) {
+      throw new Error("gpu.endNotAfterStart");
+    }
+    return [rawCard("gpu-a")];
+  });
+  await pickGpu("gpu-a");
+  await act(async () => [...host.querySelectorAll("button")]
+    .find((el) => el.textContent.includes("RequestFormPage.modeScheduled")).click());
+  await flush();
+
+  const pad = (n) => String(n).padStart(2, "0");
+  const localDay = (days) => {
+    const date = new Date(Date.now() + days * 86_400_000);
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T09:00`;
+  };
+  await act(async () => typeInto(host.querySelector('[data-field="start_at"] input'), localDay(5)));
+  await act(async () => typeInto(host.querySelector('[data-field="end_at"] input'), localDay(2)));
+  await waitPastDebounce();
+  expect(gpuSelect().value).toBe("gpu-a");
+  expect(GpuService.listOptions.mock.calls.some(([params]) => params?.endAt
+    && params?.startAt && new Date(params.endAt) <= new Date(params.startAt))).toBe(false);
+
+  await act(async () => typeInto(host.querySelector('[data-field="end_at"] input'), localDay(7)));
+  /* 等查詢真的帶合法的結束時間來 */
+  await vi.waitFor(() => {
+    const lastParams = GpuService.listOptions.mock.calls.at(-1)?.[0];
+    expect(lastParams?.endAt).toBeTruthy();
+    expect(new Date(lastParams.endAt).getTime()).toBeGreaterThan(new Date(lastParams.startAt).getTime());
+  });
+  await flush();
+  expect(gpuSelect().value).toBe("gpu-a");
+  const lastParams = GpuService.listOptions.mock.calls.at(-1)[0];
+  expect(new Date(lastParams.endAt).getTime()).toBeGreaterThan(new Date(lastParams.startAt).getTime());
 });
 
 it("sends the LXC template_id in the scheduled window check and calendar draft", async () => {
@@ -851,8 +1058,11 @@ it("shows the configured username length range instead of a hard-coded lower bou
     await renderForm();
     await act(async () => typeInto(host.querySelector("select"), "vm:9001"));
     await act(async () => typeInto(host.querySelector('[data-field="username"] input'), "ab"));
-    /* 即時檢查防抖 300ms，等它回來再看畫面 */
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
+    /* 即時檢查防抖 300ms：等檢查真的被呼叫並回來再看畫面 */
+    await vi.waitFor(() => {
+      expect(mocks.policies.checkUsername.mock.calls.some(([name]) => name === "ab")).toBe(true);
+    });
+    await flush();
     await flush();
 
     expect(host.textContent).toContain("3–16");

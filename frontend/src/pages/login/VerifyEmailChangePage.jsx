@@ -43,6 +43,7 @@ function VerifyEmailChangeBody() {
   const [token, setToken] = useState(null);
   const attemptingRef = useRef(false);
   const attemptRef = useRef(null);
+  const tokenRef = useRef(null);
 
   const attempt = useCallback(async (tokenValue) => {
     if (!tokenValue || attemptingRef.current) return;
@@ -62,27 +63,51 @@ function VerifyEmailChangeBody() {
       attemptingRef.current = false;
     }
   }, [t]);
-  /* 掛載只取一次 token：attempt 的參照隨 t 變化，不能放進掛載 effect 的依賴，
-     否則重跑時網址上的 token 已經清掉，會把正在驗證的狀態蓋成錯誤 */
-  attemptRef.current = attempt;
+  /* 掛載只取一次 token：attempt 的參照隨 t 變化，所以取 token 的動作
+     經 attemptRef 呼叫，不把 attempt 放進 effect 的依賴，否則重跑時
+     網址上的 token 已經清掉，會把正在驗證的狀態蓋成錯誤 */
+  useEffect(() => {
+    attemptRef.current = attempt;
+  }, [attempt]);
 
   useEffect(() => {
-    const url = new URL(window.location.href);
-    const tokenValue = url.searchParams.get("token");
-    /* token 只從網址取一次並存進 state，送出前就清掉網址上的參數；
-       重試用 state 裡的 token，不用重新整理或再點一次信中的連結 */
-    url.searchParams.delete("token");
-    window.history.replaceState(window.history.state, "", url);
-    if (!tokenValue) {
-      setErrorMessage(t("ProfileTab.emailVerifyFailed"));
-      setRetryable(false);
-      setStatus("error");
-      return;
-    }
-    setToken(tokenValue);
-    void attemptRef.current?.(tokenValue);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    /* token 先讀 URL 片段（#token=，新信件；片段不會送到伺服器），
+       沒有再讀舊連結的 ?token=。取過的 token 只存進 state，送出前就
+       把兩種位置的 token 都從網址清掉；重試用 state 裡的 token，不用
+       重新整理或再點一次信中的連結。 */
+    const takeTokenFromUrl = () => {
+      const url = new URL(window.location.href);
+      const tokenValue =
+        new URLSearchParams(url.hash.replace(/^#/, "")).get("token") ||
+        url.searchParams.get("token") ||
+        "";
+      url.searchParams.delete("token");
+      const hashParams = new URLSearchParams(url.hash.replace(/^#/, ""));
+      hashParams.delete("token");
+      const remainingHash = hashParams.toString();
+      url.hash = remainingHash ? `#${remainingHash}` : "";
+      window.history.replaceState(window.history.state, "", url);
+      if (!tokenValue) {
+        /* 已持有 token 時又收到空 hash（例如清 hash 的動作觸發的事件）
+           不要把已取到的 token 洗掉 */
+        if (tokenRef.current) return;
+        setErrorMessage(t("ProfileTab.emailVerifyFailed"));
+        setRetryable(false);
+        setStatus("error");
+        return;
+      }
+      if (tokenValue === tokenRef.current) return;
+      tokenRef.current = tokenValue;
+      setToken(tokenValue);
+      void attemptRef.current?.(tokenValue);
+    };
+    takeTokenFromUrl();
+    /* 同一個分頁再貼上新連結時瀏覽器只做錨點跳轉、元件不會重新掛載，
+       所以要監聽 hashchange：換到新 token 時重新驗證。replaceState
+       清 hash 不會觸發 hashchange，不會自己重入。 */
+    window.addEventListener("hashchange", takeTokenFromUrl);
+    return () => window.removeEventListener("hashchange", takeTokenFromUrl);
+  }, [t]);
 
   useEffect(() => {
     setMood(STATUS_MOOD[status]);
@@ -110,7 +135,7 @@ function VerifyEmailChangeBody() {
   );
 }
 
-/** 換信箱驗證信的連結（/verify-email-change?token=…） */
+/** 換信箱驗證信的連結（/verify-email-change#token=…，舊信件為 ?token=…） */
 export default function VerifyEmailChangePage() {
   return (
     <PageShell scene="verify">

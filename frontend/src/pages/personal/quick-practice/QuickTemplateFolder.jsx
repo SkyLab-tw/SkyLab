@@ -88,10 +88,10 @@ export default function QuickTemplateFolder({ template, onOpen }) {
           </>}
         </svg>
         <span className={styles.label}>
-          <strong className={styles.name}>{template.name}</strong>
+          <strong className={styles.name} title={template.name}>{template.name}</strong>
           {template.description && <span id={`${uid}-desc`} className={styles.description}>{template.description}</span>}
           {meta.length > 0 && <span className={styles.meta} data-guide="quick-template-meta">
-            {meta.map((item) => <span key={item.icon}><MIcon name={item.icon} size={15} />{item.text}</span>)}
+            {meta.map((item) => <span key={item.icon}><MIcon name={item.icon} size={15} /><span className={styles.metaText}>{item.text}</span></span>)}
           </span>}
         </span>
       </span>

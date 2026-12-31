@@ -508,15 +508,15 @@ export function applyView(flow, rawEdges, {
   }
 
   /* 展開的框比收合卡寬很多，照存的座標放的單機、其他群組與網際網路節點可能被蓋住：
-     逐個展開框讓位（只改這次畫出來的畫面，不寫回存檔）。自動堆疊的位置彼此間隔
-     剛好是 gap，makeRoomFor 不會動它們，只有存檔位置落在展開框裡的才會被推開 */
+     逐個展開框讓位（只改這次畫出來的畫面，不寫回存檔）。只在真的重疊時才推，
+     間距不足但沒碰到的存檔位置照放；推開後仍留 gap 的距離 */
   if (expandedFrameIds.length) {
     /* 網際網路節點還沒量到尺寸：給 makeRoomFor 正確的尺寸，否則會用機器卡的備援尺寸判斷 */
     let sized = nodes.map((node) => (node.id === GATEWAY_KEY
       ? { ...node, width: L.gatewaySize, height: L.gatewaySize }
       : node));
     for (const frameId of expandedFrameIds) {
-      const moves = makeRoomFor(sized, [frameId], { gap: L.gap });
+      const moves = makeRoomFor(sized, [frameId], { gap: L.gap, touchGap: 0 });
       if (!moves.size) continue;
       sized = sized.map((node) => (moves.has(node.id) ? { ...node, position: moves.get(node.id) } : node));
       nodes = nodes.map((node) => (moves.has(node.id) ? { ...node, position: moves.get(node.id) } : node));

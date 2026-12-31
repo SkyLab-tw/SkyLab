@@ -292,11 +292,98 @@ describe("AiMonitoringPage", () => {
     expect(mocks.listProxyCalls.mock.calls.at(-1)[0]).toMatchObject({ modelName: "Qwen/Qwen2.5-7B" });
     expect(mocks.listProxyCalls.mock.calls.at(-1)[0]).not.toHaveProperty("status");
 
-    /* 狀態篩選：切到「失敗」時查詢帶 status */
+    /* 狀態篩選：切到「失敗」時查詢帶 failed（error 與 cancelled 都是失敗），不是只送 error */
     const errorFilter = host.querySelector('[data-group="AiMonitoringPage.statusFilterLabel"] [data-value="error"]');
     await act(async () => { errorFilter.click(); });
     await flush();
-    expect(mocks.listProxyCalls.mock.calls.at(-1)[0]).toMatchObject({ status: "error" });
+    expect(mocks.listProxyCalls.mock.calls.at(-1)[0]).toMatchObject({ status: "failed" });
+  });
+
+  test("點錯誤率告警時清掉模型下鑽，查詢不再帶上一個模型的 modelName", async () => {
+    mocks.overview.mockResolvedValue({
+      summary: { total_calls: 10, total_tokens: 0, error_rate: 12, failed_calls: 2 },
+      comparison: { error_rate_delta: 1.5 },
+      series: [],
+      model_breakdown: [{ model_name: "m1", total_calls: 10, total_tokens: 100, failed_calls: 2, error_rate: 20, avg_latency_ms: 100 }],
+    });
+    mocks.runtime.mockResolvedValue({
+      gateway: { status: "available", readiness: true },
+      models: [{ name: "m1", status: "online", healthy_deployments: 1, unhealthy_deployments: 0 }],
+      summary: {},
+    });
+    mocks.listProxyCalls.mockResolvedValue({
+      data: [{
+        id: 1,
+        created_at: "2026-11-17T06:30:00Z",
+        request_id: "m1call1",
+        user_email: "a@campus.edu.tw",
+        model_name: "m1",
+        request_type: "chat_completion",
+        input_tokens: 10,
+        output_tokens: 5,
+        request_duration_ms: 100,
+        first_token_ms: 10,
+        e2e_output_tokens_per_second: 10,
+        usage_reported: true,
+        status: "success",
+      }],
+      count: 1,
+    });
+
+    await renderPage();
+    await flush();
+    const modelButton = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("m1"));
+    expect(modelButton).toBeTruthy();
+    await act(async () => { modelButton.click(); });
+    await flush();
+    expect(mocks.listProxyCalls.mock.calls.at(-1)[0]).toMatchObject({ modelName: "m1" });
+
+    const alertRow = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("AiMonitoringPage.attentionErrorRateTitle"));
+    expect(alertRow).toBeTruthy();
+    await act(async () => { alertRow.click(); });
+    await flush();
+
+    expect(mocks.listProxyCalls.mock.calls.at(-1)[0]).toMatchObject({ status: "failed" });
+    expect(mocks.listProxyCalls.mock.calls.at(-1)[0]).not.toHaveProperty("modelName");
+  });
+
+  test("換篩選回應還沒到時顯示載入中，不先露出上一個篩選的清單", async () => {
+    mocks.overview.mockResolvedValue(overviewWith(1));
+    const successRow = {
+      id: 1,
+      created_at: "2026-11-17T06:30:00Z",
+      request_id: "okcall1",
+      user_full_name: "王小明",
+      user_email: "ok@campus.edu.tw",
+      model_name: "Qwen/Qwen2.5-7B",
+      request_type: "chat_completion",
+      input_tokens: 10,
+      output_tokens: 5,
+      request_duration_ms: 100,
+      first_token_ms: 10,
+      e2e_output_tokens_per_second: 10,
+      usage_reported: true,
+      status: "success",
+    };
+    const pending = deferred();
+    mocks.listProxyCalls.mockImplementation((params) => (
+      params?.status || params?.modelName ? pending.promise : Promise.resolve({ data: [successRow], count: 1 })
+    ));
+
+    await renderPage();
+    await flush();
+    await act(async () => { detailTab("proxy").click(); });
+    await flush();
+    expect(host.textContent).toContain("ok@campus.edu.tw");
+
+    const errorFilter = host.querySelector('[data-group="AiMonitoringPage.statusFilterLabel"] [data-value="error"]');
+    await act(async () => { errorFilter.click(); });
+    await flush();
+
+    expect(host.querySelector('[data-testid="loading"]')).toBeTruthy();
+    expect(host.textContent).not.toContain("ok@campus.edu.tw");
+    expect(host.textContent).not.toContain("AiMonitoringPage.emptyCallsTitle");
+    expect(detailTab("proxy").textContent).toContain("—");
   });
 
   test("搜尋框有字時可按 ✕ 清掉", async () => {
@@ -388,7 +475,7 @@ describe("AiMonitoringPage 模型下鑽與指標卡", () => {
   test("只有平台內建功能用過的模型，點模型開 Template 分頁而不是金鑰 API 分頁", async () => {
     mocks.overview.mockResolvedValue({
       ...overviewWith(5),
-      model_breakdown: [{ model_name: "template-only-model", total_calls: 5, total_tokens: 100, failed_calls: 0, error_rate: 0, avg_latency_ms: 100 }],
+      model_breakdown: [{ model_name: "template-only-model", total_calls: 5, total_tokens: 100, failed_calls: 0, error_rate: 0, avg_latency_ms: 100, proxy_calls: 0, template_calls: 5 }],
     });
     mocks.listTemplateCalls.mockResolvedValue({
       data: [{
@@ -417,13 +504,75 @@ describe("AiMonitoringPage 模型下鑽與指標卡", () => {
     await flush();
 
     expect(detailTab("template").getAttribute("aria-selected")).toBe("true");
+    expect(mocks.listTemplateCalls.mock.calls.at(-1)[0]).toMatchObject({ modelName: "template-only-model" });
     expect(host.querySelector("tbody tr")).toBeTruthy();
+  });
+
+  test("只有內建功能用過、且不在最新 100 筆裡的模型，點模型仍開 Template 分頁並帶模型篩選", async () => {
+    mocks.overview.mockResolvedValue({
+      ...overviewWith(30),
+      model_breakdown: [
+        { model_name: "rare", total_calls: 30, total_tokens: 300, failed_calls: 0, error_rate: 0, avg_latency_ms: 100, proxy_calls: 0, template_calls: 30 },
+        { model_name: "busy-model", total_calls: 100, total_tokens: 1000, failed_calls: 0, error_rate: 0, avg_latency_ms: 100, proxy_calls: 100, template_calls: 0 },
+      ],
+    });
+    const otherProxyRow = {
+      id: 1,
+      created_at: "2026-11-17T06:30:00Z",
+      request_id: "otherproxycall1",
+      user_email: "a@campus.edu.tw",
+      model_name: "busy-model",
+      request_type: "chat_completion",
+      input_tokens: 10,
+      output_tokens: 5,
+      request_duration_ms: 100,
+      first_token_ms: 10,
+      e2e_output_tokens_per_second: 10,
+      usage_reported: true,
+      status: "success",
+    };
+    const otherTemplateRow = {
+      id: 2,
+      created_at: "2026-11-17T06:30:00Z",
+      request_id: "othertemplatecall1",
+      user_email: "a@campus.edu.tw",
+      model_name: "busy-model",
+      call_type: "chat",
+      input_tokens: 10,
+      output_tokens: 5,
+      request_duration_ms: 100,
+      first_token_ms: 10,
+      e2e_output_tokens_per_second: 10,
+      usage_reported: true,
+      status: "success",
+    };
+    const rareTemplateRow = { ...otherTemplateRow, id: 3, request_id: "raretmplcall1", model_name: "rare" };
+    /* 最新 100 筆都不含 rare：只有帶 modelName 篩選後，Template 才回得出 rare 的紀錄 */
+    mocks.listProxyCalls.mockImplementation((params) => Promise.resolve(
+      params?.modelName === "rare" ? { data: [], count: 0 } : { data: [otherProxyRow], count: 1 },
+    ));
+    mocks.listTemplateCalls.mockImplementation((params) => Promise.resolve(
+      params?.modelName === "rare" ? { data: [rareTemplateRow], count: 1 } : { data: [otherTemplateRow], count: 1 },
+    ));
+
+    await renderPage();
+    await flush();
+    const modelButton = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("rare"));
+    expect(modelButton).toBeTruthy();
+    await act(async () => { modelButton.click(); });
+    await flush();
+
+    expect(detailTab("template").getAttribute("aria-selected")).toBe("true");
+    expect(mocks.listTemplateCalls.mock.calls.at(-1)[0]).toMatchObject({ modelName: "rare" });
+    expect(host.querySelector("tbody tr")).toBeTruthy();
+    /* Request ID 在表格只顯示前 8 字元，rare 的列會顯示 raretmpl */
+    expect(host.textContent).toContain("raretmpl");
   });
 
   test("金鑰 API 用過的模型，點模型開金鑰 API 分頁", async () => {
     mocks.overview.mockResolvedValue({
       ...overviewWith(5),
-      model_breakdown: [{ model_name: "proxy-model", total_calls: 5, total_tokens: 100, failed_calls: 0, error_rate: 0, avg_latency_ms: 100 }],
+      model_breakdown: [{ model_name: "proxy-model", total_calls: 5, total_tokens: 100, failed_calls: 0, error_rate: 0, avg_latency_ms: 100, proxy_calls: 5, template_calls: 0 }],
     });
     mocks.listProxyCalls.mockResolvedValue({
       data: [{
@@ -783,7 +932,65 @@ describe("AiMonitoringPage 窄版收欄", () => {
   });
 });
 
+describe("AiMonitoringPage 明細只列最新 100 筆", () => {
+  test("總筆數大於載入列數時標明只列最新幾筆", async () => {
+    mocks.overview.mockResolvedValue(overviewWith(1));
+    mocks.listProxyCalls.mockResolvedValue({
+      data: [{
+        id: 1,
+        created_at: "2026-11-17T06:30:00Z",
+        request_id: "onlycall1",
+        user_email: "a@campus.edu.tw",
+        model_name: "Qwen/Qwen2.5-7B",
+        request_type: "chat_completion",
+        input_tokens: 10,
+        output_tokens: 5,
+        request_duration_ms: 100,
+        first_token_ms: 10,
+        e2e_output_tokens_per_second: 10,
+        usage_reported: true,
+        status: "success",
+      }],
+      count: 5000,
+    });
+
+    await renderPage();
+    await flush();
+    await act(async () => { detailTab("proxy").click(); });
+    await flush();
+
+    expect(host.textContent).toContain("AiMonitoringPage.latestOnlyNotice");
+  });
+
+  test("總筆數等於載入列數時不顯示只列最新幾筆的說明", async () => {
+    mocks.overview.mockResolvedValue(overviewWith(1));
+
+    await renderPage();
+    await flush();
+    await act(async () => { detailTab("proxy").click(); });
+    await flush();
+
+    expect(host.textContent).not.toContain("AiMonitoringPage.latestOnlyNotice");
+  });
+});
+
 describe("AiMonitoringPage 匯出", () => {
+  test("失敗篩選匯出時送 failed，包含已取消的呼叫", async () => {
+    mocks.overview.mockResolvedValue(overviewWith(1));
+    mocks.exportCsv.mockResolvedValue(new Blob(["id,model_name"]));
+    await renderPage();
+    await flush();
+    await act(async () => { detailTab("proxy").click(); });
+    await act(async () => {
+      host.querySelector('[data-group="AiMonitoringPage.statusFilterLabel"] [data-value="error"]').click();
+    });
+    await flush();
+
+    await act(async () => { host.querySelector('[data-guide="ai-monitoring-export"]').click(); });
+
+    expect(mocks.exportCsv.mock.calls.at(-1)[0]).toMatchObject({ status: "failed" });
+  });
+
   test("匯出鈕以目前區間下載 CSV 並提示成功", async () => {
     mocks.overview.mockResolvedValue(overviewWith(1));
     mocks.exportCsv.mockResolvedValue(new Blob(["id,model_name"]));

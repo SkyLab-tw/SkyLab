@@ -150,6 +150,16 @@ describe("AiMonitoringPage model details", () => {
     expect(rows[1]).toMatchObject({ model_name: "Gemma4-26b", total_calls: 3, failed_calls: 3 });
   });
 
+  test("保留總覽的逐來源呼叫次數，合併執行狀態時不遺失", () => {
+    const rows = mergeModelRows(
+      [{ model_name: "rare", total_calls: 30, total_tokens: 300, failed_calls: 0, proxy_calls: 0, template_calls: 30 }],
+      [{ name: "rare", status: "online", healthy_deployments: 1, unhealthy_deployments: 0 }],
+    );
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ proxy_calls: 0, template_calls: 30, runtime_status: "online" });
+  });
+
   test("keeps runtime-only models visible", () => {
     const rows = mergeModelRows([], [{ name: "unused-model", status: "online" }]);
 
@@ -232,22 +242,63 @@ describe("AiMonitoringPage 趨勢補零", () => {
   });
 
   test("有起訖時首尾的空檔也補：第一筆呼叫在區間中段時，前面也看得到 0", () => {
+    /* day bucket 是當地午夜：以 UTC 為時區時就是 00:00Z */
     const filled = fillTrendSeriesGaps(
-      [point("2026-12-17T10:00:00Z", 2)],
+      [point("2026-12-17T00:00:00Z", 2)],
       "day",
       "2026-12-15T08:00:00Z",
       "2026-12-18T12:00:00Z",
+      "UTC",
     );
 
     expect(filled.map((row) => row.bucket_start)).toEqual([
-      "2026-12-14T10:00:00.000Z",
-      "2026-12-15T10:00:00.000Z",
-      "2026-12-16T10:00:00.000Z",
-      "2026-12-17T10:00:00Z",
-      "2026-12-18T10:00:00.000Z",
+      "2026-12-15T00:00:00.000Z",
+      "2026-12-16T00:00:00.000Z",
+      "2026-12-17T00:00:00Z",
+      "2026-12-18T00:00:00.000Z",
     ]);
     expect(filled[0].total_calls).toBe(0);
-    expect(filled[3].total_calls).toBe(2);
+    expect(filled[2].total_calls).toBe(2);
+  });
+
+  test("day bucket 跨夏令時間切換時，當地午夜位移一小時的真實資料仍對得上格子", () => {
+    /* America/New_York 在 2026-11-01 從夏令時間轉為標準時間：午夜由 04:00Z 變成 05:00Z */
+    const rows = [
+      "2026-10-30T04:00:00Z",
+      "2026-10-31T04:00:00Z",
+      "2026-11-01T04:00:00Z",
+      "2026-11-02T05:00:00Z",
+      "2026-11-03T05:00:00Z",
+    ].map((bucket_start) => point(bucket_start, 10));
+    const filled = fillTrendSeriesGaps(
+      rows,
+      "day",
+      "2026-10-28T12:00:00Z",
+      "2026-11-03T12:00:00Z",
+      "America/New_York",
+    );
+
+    expect(filled.map((row) => row.total_calls)).toEqual([0, 0, 10, 10, 10, 10, 10]);
+    expect(filled.filter((row) => row.total_calls === 10)).toHaveLength(5);
+    expect(filled.map((row) => row.bucket_start)).toContain("2026-11-02T05:00:00Z");
+    expect(filled.map((row) => row.bucket_start)).toContain("2026-11-03T05:00:00Z");
+  });
+
+  test("對不到小時格的真實資料併入依時間排序，不可丟掉", () => {
+    const filled = fillTrendSeriesGaps([
+      point("2026-12-17T09:00:00Z", 5),
+      point("2026-12-17T09:30:00Z", 7),
+      point("2026-12-17T12:00:00Z", 3),
+    ], "hour");
+
+    expect(filled.map((row) => row.total_calls)).toEqual([5, 7, 0, 0, 3]);
+    expect(filled.map((row) => row.bucket_start)).toEqual([
+      "2026-12-17T09:00:00Z",
+      "2026-12-17T09:30:00Z",
+      "2026-12-17T10:00:00.000Z",
+      "2026-12-17T11:00:00.000Z",
+      "2026-12-17T12:00:00Z",
+    ]);
   });
 
   test("沒有資料或起訖時只補最早與最晚一筆之間", () => {

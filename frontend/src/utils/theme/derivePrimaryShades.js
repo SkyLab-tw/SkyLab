@@ -212,9 +212,15 @@ export function derivePrimaryTheme(hex) {
   // HSL 亮度不等於看起來的亮度：黃、亮綠、橘色即使 L 不高也亮，
   // 只看亮度會選白字卻幾乎看不見，所以比兩者的對比後取較高者。
   const darkInk = tone(60, 16);
-  const textOnPrimary =
-    contrastRatio(primary, "#ffffff") >= contrastRatio(primary, darkInk) ? "#ffffff" : darkInk;
-  const shades = { primary, primaryLight: light, primaryDark: dark, textOnPrimary };
+  const useDarkInk = contrastRatio(primary, "#ffffff") < contrastRatio(primary, darkInk);
+  const textOnPrimary = useDarkInk ? darkInk : "#ffffff";
+  // 主色鈕 hover 的底是 primaryDark（比主色暗一階）。選深墨字時，
+  // 這個深階與深墨字都偏暗，對比可能低於 4.5:1（例如 #ff9800 的 hover 底
+  // #ad6700 配深墨字只有 2.91:1），所以把 hover 底往亮的方向調，
+  // 直到深墨字對它達 4.5:1。選白字時維持原本的深階，
+  // 內建主題（都選白字）的值因此不變。
+  const primaryDark = useDarkInk ? withContrast(dark, darkInk, 4.5, 1) : dark;
+  const shades = { primary, primaryLight: light, primaryDark, textOnPrimary };
   return {
     light: {
       ...shades,

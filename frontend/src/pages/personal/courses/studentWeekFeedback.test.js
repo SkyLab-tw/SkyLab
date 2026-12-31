@@ -35,9 +35,21 @@ describe("feedbackFor", () => {
     const result = feedbackFor(checkpoint({
       status: "completed",
       error: "檢查未完成",
+      execution_failed: true,
       items: [{ item_id: "service", status: "unknown", comment: "部分證據" }],
     }));
     expect(result.status).toBe("env_error");
+  });
+
+  test("執行成功但腳本回報錯誤時仍等待老師確認，不是環境異常", () => {
+    const result = feedbackFor(checkpoint({
+      status: "completed",
+      error: "b.s1: path_not_found",
+      execution_failed: false,
+      items: [{ item_id: "service", status: "unknown", comment: "找不到檔案" }],
+    }));
+    expect(result.status).toBe("needs_review");
+    expect(result.text).toBe("找不到檔案");
   });
 
   test("還在檢查時照實顯示", () => {

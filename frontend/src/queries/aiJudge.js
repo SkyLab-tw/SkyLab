@@ -87,8 +87,8 @@ function throwIfAborted(signal) {
   if (signal?.aborted) throw signal.reason ?? new Error("aborted");
 }
 
-/* 進度回傳的學生識別碼：優先用 student_id，進度目前只回 user_id，
-   批次用的是執行當時的選課紀錄 id，兩邊不同源。任一筆沒有識別碼、或進度讀不到
+/* 進度回傳的學生識別碼：優先用 student_id（名單列 id，與批次裡的
+   student_id 同源），沒有時才退回 user_id。任一筆沒有識別碼、或進度讀不到
    （null）時回 null：不知道還缺誰，一律補到批次上限，不可只比人數就停。 */
 function progressStudentIds(progress) {
   if (!Array.isArray(progress?.students)) return null;
@@ -135,7 +135,7 @@ export async function fetchAiJudgeReview(classId, sessionId, signal) {
     // 最新一批只檢查了部分學生時，往前補較舊的批次，其他人的結果才不會消失。
     // 停下只看「目前名單上的每位學生都在已載入的批次裡」，不能只比人數：
     // 批次含後來移出班級的學生時，人數會提早湊滿；進度讀不到或識別碼對不上時
-    // （批次是選課紀錄 id、進度是 user_id）一律補到 5 批上限。
+    // （進度沒有 student_id、只剩 user_id，與批次的 student_id 對不上）一律補到 5 批上限。
     const batches = [batch];
     const expectedStudentIds = progressStudentIds(progress);
     const covered = new Set();
@@ -196,7 +196,7 @@ export function useAiJudgeFilesQuery(classId, { enabled = true, refetchInterval 
 }
 
 /**
- * 一個檢查的對話紀錄（最新一頁；面板沒有往前載入，所以不是 infinite query）。
+ * 一個檢查的對話紀錄（整段對話，由 service 逐頁讀完，所以不是 infinite query）。
  * 快取就是畫面上的對話：送出中的訊息、AI 回覆、忽略提案都由呼叫端用 setSessionMessages 寫進來。
  * - gcTime 0：關掉這個檢查就丟掉，重開一定向伺服器讀（跟原本每次進來先清空再讀一樣）
  * - 只在最後一則仍在伺服器處理時背景重抓；paused（傳送中）時完全不重抓，免得蓋掉剛送出的訊息

@@ -39,6 +39,56 @@ function isCopyShortcut(event) {
     && !event.altKey && !event.metaKey && event.code === "KeyC";
 }
 
+/* xterm 收到終端查詢時自動產生的回應：裝置屬性（…c）、游標位置（…R）、
+   裝置狀態（…n）、模式查詢回報（…$y），以及 DCS／OSC 回應。
+   這些不是使用者打字：多人共用時不該搶終端大小，但仍要送給容器，
+   只有一個用戶端連線時程式還需要收到回應。整段資料都要是這種
+   回應才算，混入一般輸入就照使用者輸入處理。帶修飾鍵的 F3 會送
+   \x1b[1;2R 這種和游標位置回報一樣的形狀，所以也只略過搶大小、不丟資料。 */
+function isTerminalAutoResponse(data) {
+  if (typeof data !== "string" || data.length === 0) return false;
+  let index = 0;
+  while (index < data.length) {
+    if (data[index] !== "\x1b") return false;
+    const next = data[index + 1];
+    if (next === "[") {
+      /* CSI：參數位元組都小於 0x40，終止位元組在 0x40～0x7e */
+      let end = index + 2;
+      while (end < data.length && !(data.charCodeAt(end) >= 0x40 && data.charCodeAt(end) <= 0x7e)) end += 1;
+      if (end >= data.length) return false;
+      const params = data.slice(index + 2, end);
+      const final = data[end];
+      if (final === "c") {
+        /* 裝置屬性回報：\x1b[?1;2c、\x1b[>0;276;0c 等 */
+      } else if (final === "R" && /^\d+(;\d+)?$/.test(params)) {
+        /* 游標位置回報：\x1b[1;1R */
+      } else if (final === "n" && /^\d+$/.test(params)) {
+        /* 裝置狀態回報：\x1b[0n */
+      } else if (final === "y" && /^\??\d+(;\d+)?\$$/.test(params)) {
+        /* 模式查詢回報：\x1b[?25;1$y */
+      } else {
+        return false;
+      }
+      index = end + 1;
+    } else if (next === "P") {
+      /* DCS 回應，以 ST（\x1b\\）結尾；沒結尾時整段剩下的都算這一個回應 */
+      const terminator = data.indexOf("\x1b\\", index + 2);
+      if (terminator === -1) return true;
+      index = terminator + 2;
+    } else if (next === "]") {
+      /* OSC 回應，以 BEL 或 ST 結尾；沒結尾時整段剩下的都算這一個回應 */
+      const bel = data.indexOf("\x07", index + 2);
+      const terminator = data.indexOf("\x1b\\", index + 2);
+      if (bel === -1 && terminator === -1) return true;
+      if (terminator === -1 || (bel !== -1 && bel < terminator)) index = bel + 1;
+      else index = terminator + 2;
+    } else {
+      return false;
+    }
+  }
+  return index > 0;
+}
+
 /**
  * LXC 終端機的標題列與終端本體，不含外框：放進彈出視窗（TerminalDialog）或詳情頁的「畫面」分頁都可以。
  * 外框要是直欄的 flex 容器並給定高度，終端會撐滿標題列以下的空間。
@@ -275,8 +325,9 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
 
     term.onData((d) => {
       if (ws.readyState !== WebSocket.OPEN || !isReady || replaying) return;
-      /* 別人調過大小之後自己開始打字：換回自己視窗的大小 */
-      if (foreignSize) claimSize();
+      /* 別人調過大小之後自己開始打字：換回自己視窗的大小。
+         xterm 自動回答終端查詢時不是打字，不搶大小，但回應仍要送給容器 */
+      if (foreignSize && !isTerminalAutoResponse(d)) claimSize();
       ws.send(`0:${new TextEncoder().encode(d).length}:${d}`);
     });
 

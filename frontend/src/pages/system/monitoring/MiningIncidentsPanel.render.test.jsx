@@ -151,6 +151,58 @@ test("待處理事件不會被大量已結案事件擠出清單", async () => {
   expect(onCountChange).toHaveBeenLastCalledWith(1);
 });
 
+test("清單依偵測時間由新到舊，待處理在前、已結案在後", async () => {
+  mocks.list.mockImplementation((params) => Promise.resolve(
+    params?.status === "banned"
+      ? [{ ...BASE, id: "b1", vmid: 111, status: "banned", detected_at: "2026-01-01T00:00:00Z", owner_email: null, owner_full_name: null }]
+      : params?.status === "dismissed"
+        ? [{ ...BASE, id: "d1", vmid: 222, status: "dismissed", detected_at: "2026-10-01T00:00:00Z", owner_email: null, owner_full_name: null }]
+        : params?.status === "detected"
+          ? [{ ...BASE, id: "det1", vmid: 333, status: "detected", detected_at: "2026-02-01T00:00:00Z", owner_email: null, owner_full_name: null }]
+          : params?.status === "suspended"
+            ? [{ ...BASE, id: "s1", vmid: 444, status: "suspended", detected_at: "2026-09-01T00:00:00Z", owner_email: null, owner_full_name: null }]
+            : [],
+  ));
+  await renderPanel();
+
+  const vmids = [...host.querySelectorAll("tbody tr")].map(
+    (row) => row.querySelector("a")?.getAttribute("href")?.split("/").pop(),
+  );
+  expect(vmids).toEqual(["444", "333", "222", "111"]);
+  /* 已結案的查詢上限是 200，待處理維持 1000 */
+  expect(mocks.list).toHaveBeenCalledWith(expect.objectContaining({ status: "banned", limit: 200 }));
+  expect(mocks.list).toHaveBeenCalledWith(expect.objectContaining({ status: "dismissed", limit: 200 }));
+  expect(mocks.list).toHaveBeenCalledWith(expect.objectContaining({ status: "detected", limit: 1000 }));
+  expect(mocks.list).toHaveBeenCalledWith(expect.objectContaining({ status: "suspended", limit: 1000 }));
+});
+
+test("已結案只保留最新的 200 筆", async () => {
+  const closed = Array.from({ length: 250 }, (_, i) => ({
+    ...BASE,
+    id: `closed-${i}`,
+    vmid: 20000 + i,
+    status: "banned",
+    /* 第 0 筆最新，其餘依序變舊 */
+    detected_at: new Date(Date.UTC(2026, 9, 15) - i * 86400000).toISOString(),
+    owner_email: null,
+    owner_full_name: null,
+  }));
+  mocks.list.mockImplementation((params) => Promise.resolve(
+    params?.status === "detected"
+      ? [{ ...BASE, id: "old-pending", vmid: 10388, status: "detected", owner_email: null, owner_full_name: null }]
+      : params?.status === "banned" ? closed : [],
+  ));
+  await renderPanel();
+
+  const vmids = [...host.querySelectorAll("tbody tr")].map(
+    (row) => row.querySelector("a")?.getAttribute("href")?.split("/").pop(),
+  );
+  expect(vmids).toHaveLength(201);
+  expect(vmids[0]).toBe("10388");
+  expect(vmids).toContain("20000");
+  expect(vmids).not.toContain("20249");
+});
+
 test("停權後重抓清單，待處理數跟著更新", async () => {
   let banned = false;
   mocks.list.mockImplementation((params) => Promise.resolve(
@@ -219,6 +271,30 @@ test("對未暫停的事件停權時若已暫停，報成功", async () => {
 
   expect(mocks.toast.success).toHaveBeenCalledWith("MiningIncidentsPanel.toastBanSuccess");
   expect(mocks.toast.warning).not.toHaveBeenCalled();
+});
+
+test("對未暫停的事件停權時，後端有備註就報警告並帶出原因", async () => {
+  mocks.list.mockImplementation((params) => Promise.resolve(
+    params?.status === "detected"
+      ? [{ ...BASE, id: "i1", vmid: 10388, status: "detected", owner_email: null, owner_full_name: null }]
+      : [],
+  ));
+  mocks.confirm.mockResolvedValue(true);
+  mocks.ban.mockResolvedValue({
+    status: "banned",
+    suspended_at: null,
+    review_note: "停權時無法確認機器已經停住",
+  });
+  await renderPanel();
+
+  const banButton = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("MiningIncidentsPanel.ban"));
+  await act(async () => banButton.click());
+  await flush();
+
+  expect(mocks.toast.warning).toHaveBeenCalledWith(
+    "MiningIncidentsPanel.toastBanSuccessWithWarnings:停權時無法確認機器已經停住",
+  );
+  expect(mocks.toast.success).not.toHaveBeenCalled();
 });
 
 test("已暫停的事件停權時，後端無法確認機器停著就報警告並帶出原因", async () => {

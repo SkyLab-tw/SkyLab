@@ -53,15 +53,50 @@ describe("VMNode 老師視角標題", () => {
     host.remove();
   });
 
-  it("同一位學生在多節點環境裡，標題接上主機名尾段分得出哪台", async () => {
+  it("同一位學生在多節點環境裡，標題接上主機名尾段分得出哪台，辨識段在姓名之前", async () => {
     const web = await renderNode(teacherData("cls-973465c8-1-1"));
-    expect(web.text).toBe("王小明 · 1-1");
+    expect(web.text).toBe("1-1 · 王小明");
     expect(web.hint).toBe("王小明 · cls-973465c8-1-1");
 
     const db = await renderNode(teacherData("cls-973465c8-2-1"));
-    expect(db.text).toBe("王小明 · 2-1");
+    expect(db.text).toBe("2-1 · 王小明");
     expect(db.hint).toBe("王小明 · cls-973465c8-2-1");
     expect(db.text).not.toBe(web.text);
+  });
+
+  it("補加與重試的主機名中間多了隨機段，尾段仍取節點序號加成員序號", async () => {
+    const lateJoin = await renderNode(teacherData("cls-973465c8-2-j1a2b3c4d-1"));
+    expect(lateJoin.text).toBe("2-1 · 王小明");
+    expect(lateJoin.hint).toBe("王小明 · cls-973465c8-2-j1a2b3c4d-1");
+
+    const retry = await renderNode(teacherData("cls-973465c8-2-r1a2b3c4d-1"));
+    expect(retry.text).toBe("2-1 · 王小明");
+    expect(retry.hint).toBe("王小明 · cls-973465c8-2-r1a2b3c4d-1");
+  });
+
+  it("姓名較長或用 email 當名稱時，兩台的開頭文字仍不同", async () => {
+    const johnWeb = await renderNode(teacherData("cls-973465c8-1-1", { owner_name: "John Smith" }));
+    const johnDb = await renderNode(teacherData("cls-973465c8-2-1", { owner_name: "John Smith" }));
+    expect(johnWeb.text).toBe("1-1 · John Smith");
+    expect(johnDb.text).toBe("2-1 · John Smith");
+
+    const emailWeb = await renderNode(
+      teacherData("cls-973465c8-1-1", { owner_name: "s11156001@ntub.edu.tw" }),
+    );
+    const emailDb = await renderNode(
+      teacherData("cls-973465c8-2-1", { owner_name: "s11156001@ntub.edu.tw" }),
+    );
+    expect(emailWeb.text).toBe("1-1 · s11156001@ntub.edu.tw");
+    expect(emailDb.text).toBe("2-1 · s11156001@ntub.edu.tw");
+    expect(emailWeb.text.slice(0, 3)).not.toBe(emailDb.text.slice(0, 3));
+  });
+
+  it("防火牆狀態不明時標題仍以節點序號開頭", async () => {
+    const { text, hint } = await renderNode(
+      teacherData("cls-973465c8-2-1", { firewall_read_failed: true }),
+    );
+    expect(text).toBe("2-1 · 王小明");
+    expect(hint).toBe("王小明 · cls-973465c8-2-1");
   });
 
   it("主機名沒有分段時退回只寫學生名，滑過仍看得到完整主機名", async () => {

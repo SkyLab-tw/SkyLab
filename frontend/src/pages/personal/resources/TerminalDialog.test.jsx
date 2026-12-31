@@ -260,6 +260,57 @@ it("takes the terminal back to its own size when typing after someone else resiz
   expect(sharedSize()).toBe(false);
 });
 
+it("does not take over the size for terminal query replies when watching at someone else's size", async () => {
+  const socket = await openConnected();
+  await receive(socket, sizeEvent(90, 20));
+
+  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("\x1b[?1;2c")); });
+  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("\x1b[1;1R")); });
+
+  /* 回應本身仍要送給容器（只有一個用戶端時程式還需要收到），但不能搶大小 */
+  expect(socket.sent).toEqual(["0:7:\x1b[?1;2c", "0:6:\x1b[1;1R"]);
+  expect(grid()).toEqual([90, 20]);
+  expect(sharedSize()).toBe(true);
+
+  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("a")); });
+
+  expect(socket.sent).toEqual(["0:7:\x1b[?1;2c", "0:6:\x1b[1;1R", "1:120:40:", "0:1:a"]);
+  expect(grid()).toEqual([120, 40]);
+  expect(sharedSize()).toBe(false);
+});
+
+it("keeps a shared size for other terminal query replies, including DCS and OSC responses", async () => {
+  const socket = await openConnected();
+  await receive(socket, sizeEvent(90, 20));
+
+  const replies = [
+    "\x1b[>0;276;0c",
+    "\x1b[0n",
+    "\x1b[?25;1$y",
+    /* 帶修飾鍵的 F3 也是這種形狀：只略過搶大小，不丟資料 */
+    "\x1b[1;2R",
+    "\x1bP1$r0m\x1b\\",
+    "\x1b]11;rgb:0000/0000/0000\x07",
+    "\x1b]11;rgb:0000/0000/0000\x1b\\",
+    "\x1b[?1;2c\x1b[1;1R",
+  ];
+  for (const reply of replies) {
+    await act(async () => { state.term.dataHandlers.forEach((handler) => handler(reply)); });
+
+    expect(socket.sent.at(-1)).toBe(`0:${new TextEncoder().encode(reply).length}:${reply}`);
+    expect(socket.sent).not.toContain("1:120:40:");
+    expect(grid()).toEqual([90, 20]);
+    expect(sharedSize()).toBe(true);
+  }
+
+  /* 混入一般輸入就不是整段自動回應：照使用者打字處理，先換回自己的大小 */
+  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("\x1b[?1;2ca")); });
+
+  expect(socket.sent.at(-2)).toBe("1:120:40:");
+  expect(grid()).toEqual([120, 40]);
+  expect(sharedSize()).toBe(false);
+});
+
 it("scrolls the frame back to the start once the terminal is its own size again", async () => {
   const socket = await openConnected();
   await receive(socket, sizeEvent(200, 80));

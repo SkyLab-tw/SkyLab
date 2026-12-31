@@ -212,7 +212,7 @@ const TEMPLATE_FIT_COLUMNS = Object.freeze([
 ]);
 
 /* 卡片點開後列出的欄；描述不是一欄（表格裡寫在名稱底下），卡片上不擠，放在展開區最後；
-   錯誤原因也只在展開區完整列出，表格裡只顯示一行（title 看全文） */
+   錯誤原因也只在展開區完整列出，表格裡最多三行（title 看全文） */
 function templateCardDetails(t) {
   return [
     "resource_type",

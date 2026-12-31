@@ -617,6 +617,61 @@ describe("RequestReviewPage", () => {
     expect(host.textContent).toContain("RequestReviewPage.cancelledAtSuffix");
   });
 
+  test("a VM request cancelled because the account was deleted shows a localized cancellation block", async () => {
+    mocks.vmListAll.mockImplementation(async (status, { limit }) => (
+      status === undefined && limit === 100
+        ? {
+          data: [{
+            ...vmRequest("C", "cancelled"),
+            review_comment: "Cancelled because the account was deleted",
+            reviewed_at: "2026-09-05T00:00:00Z",
+          }],
+          count: 1,
+        }
+        : { data: [], count: 0 }
+    ));
+
+    await renderPage();
+    await act(async () => { host.querySelector('[data-tab="all"]').click(); });
+    await flush();
+    await act(async () => { rowButtons()[0].click(); });
+    await flush();
+
+    expect(host.textContent).not.toContain("Cancelled because the account was deleted");
+    expect(host.textContent).not.toContain("RequestReviewPage.reviewedAtSuffix");
+    expect(host.textContent).toContain("RequestReviewPage.cancellationLabel");
+    expect(host.textContent).toContain("RequestReviewPage.cancelledByAccountDeletion");
+    expect(host.textContent).toContain("RequestReviewPage.cancelledAtSuffix");
+  });
+
+  test("a cancelled VM request with an unrecognized marker still shows the cancellation block and time", async () => {
+    const unknownMarker = "Cancelled for an unrecognized reason";
+    mocks.vmListAll.mockImplementation(async (status, { limit }) => (
+      status === undefined && limit === 100
+        ? {
+          data: [{
+            ...vmRequest("C", "cancelled"),
+            review_comment: unknownMarker,
+            reviewed_at: "2026-09-05T00:00:00Z",
+          }],
+          count: 1,
+        }
+        : { data: [], count: 0 }
+    ));
+
+    await renderPage();
+    await act(async () => { host.querySelector('[data-tab="all"]').click(); });
+    await flush();
+    await act(async () => { rowButtons()[0].click(); });
+    await flush();
+
+    expect(host.textContent).not.toContain(unknownMarker);
+    expect(host.textContent).not.toContain("RequestReviewPage.reviewedAtSuffix");
+    expect(host.textContent).toContain("RequestReviewPage.cancellationLabel");
+    expect(host.textContent).toContain("RequestReviewPage.noReviewNote");
+    expect(host.textContent).toContain("RequestReviewPage.cancelledAtSuffix");
+  });
+
   test("a cancelled spec request translates the superseded marker instead of showing English", async () => {
     const marker = "Superseded: an admin changed the expiry directly";
     const cancelled = {
@@ -814,6 +869,38 @@ describe("RequestReviewPage", () => {
     await flush();
     await flush();
     expect(mocks.vmReview).toHaveBeenCalledTimes(2);
+  });
+
+  test("batch approve and reject stay disabled while a single review is in flight", async () => {
+    const pending = [
+      vmRequest("A", "pending", "2026-09-03T00:00:00Z"),
+      vmRequest("B", "pending", "2026-09-02T00:00:00Z"),
+    ];
+    mocks.vmListAll.mockImplementation(async (status) => (
+      status === "pending" ? { data: pending, count: pending.length } : { data: [], count: 0 }
+    ));
+    const gate = deferred();
+    mocks.vmReview.mockReturnValue(gate.promise);
+    const rowBoxes = () => [...host.querySelectorAll('[data-guide="request-review-row-select"] input')];
+
+    await renderPage();
+    await flush();
+    await act(async () => { rowButtons()[0].click(); });
+    await flush();
+    await act(async () => { rowBoxes()[0].click(); });
+    await act(async () => { rowBoxes()[1].click(); });
+    await act(async () => { buttonByText("RequestReviewPage.approve").click(); });
+    await flush();
+
+    const batchButtons = [...host.querySelectorAll('[role="region"] button')];
+    expect(batchButtons.find((button) => button.textContent.includes("RequestReviewPage.approve")).disabled).toBe(true);
+    expect(batchButtons.find((button) => button.textContent.includes("RequestReviewPage.reject")).disabled).toBe(true);
+    expect(mocks.vmReview).toHaveBeenCalledTimes(1);
+
+    await act(async () => { gate.resolve(); });
+    await flush();
+    await flush();
+    expect(mocks.vmReview).toHaveBeenCalledTimes(1);
   });
 
   test("switching to another request while a review is in flight keeps the new selection", async () => {

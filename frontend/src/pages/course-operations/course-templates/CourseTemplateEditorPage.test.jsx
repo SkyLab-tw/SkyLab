@@ -1,9 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { withQueryClient } from "../../../queries/testing";
+import { createQueryClient } from "../../../queries/queryClient";
+import { courseEnvironmentKeys } from "../../../queries/courseEnvironments";
 import CourseTemplateEditorPage from "./CourseTemplateEditorPage";
 
 const mocks = vi.hoisted(() => ({
@@ -520,6 +522,53 @@ it("keeps only the created id in the local draft after a new environment autosav
   } finally { vi.useRealTimers(); }
 });
 
+it("reloads from the server instead of restoring the id-only draft left by a successful autosave", async () => {
+  await renderNew(null, "basic");
+  const name = host.querySelector("input");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(name, "New lab");
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 750)); });
+  await flush();
+  expect(mocks.saveDraft).toHaveBeenCalledTimes(1);
+  const stored = sessionStorage.getItem("courseTemplateEditorDraft:test:new");
+  expect(JSON.parse(stored).id).toBe("env-1");
+  expect(JSON.parse(stored).nodes).toBeUndefined();
+  /* 模擬 F5：卸載清理跑過之後把指標寫回去（整頁載入不會跑卸載清理） */
+  await act(async () => root.unmount());
+  await flush();
+  sessionStorage.setItem("courseTemplateEditorDraft:test:new", stored);
+  mocks.get.mockResolvedValue({ ...initial, id: "env-1", name: "New lab", status: "draft", version: 1, files: [] });
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+  await renderNew(null, "basic");
+  await flush();
+  expect(host.querySelector("input").value).toBe("New lab");
+  expect(mocks.toast.success).not.toHaveBeenCalledWith("CourseTemplateEditorPage.draftRestoredMsg");
+  const stepBtn = (label) => [...host.querySelectorAll("button")].find((button) => button.textContent.includes(label));
+  await act(async () => stepBtn("CourseTemplateEditorPage.tabMachinesLabel").click());
+  await flush();
+  const machineName = [...host.querySelectorAll("label")].find((node) => node.textContent.startsWith("CourseTemplateEditorPage.fieldName"))?.querySelector("input");
+  expect(machineName.value).toBe("Web");
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 750)); });
+  await flush();
+  expect(mocks.saveDraft).toHaveBeenCalledTimes(1);
+});
+
+it("opens the server copy when only an id pointer is left in the draft", async () => {
+  sessionStorage.setItem("courseTemplateEditorDraft:test:new", JSON.stringify({ id: "env-1", draftRequestId: "x" }));
+  mocks.get.mockResolvedValue({ ...initial, id: "env-1", name: "Server name", status: "draft", version: 3, files: [] });
+  await renderNew(null, "basic");
+  await flush();
+  expect(host.querySelector("input").value).toBe("Server name");
+  expect(mocks.toast.success).not.toHaveBeenCalledWith("CourseTemplateEditorPage.draftRestoredMsg");
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 800)); });
+  await flush();
+  expect(mocks.saveDraft).not.toHaveBeenCalled();
+});
+
 it("keeps a newer edit in the draft while its autosave is still running", async () => {
   let resolveFirst;
   let resolveSecond;
@@ -557,9 +606,11 @@ it("restores server files over the stale file list in a leftover draft", async (
   expect(host.textContent).toContain("guide.pdf");
 });
 
-it("merges the server file list into the editor when an autosave returns it", async () => {
+it("keeps a file uploaded while an autosave is running when the autosave returns the old file list", async () => {
+  let resolveSave;
   mocks.get.mockResolvedValue({ ...initial, id: "env-1", status: "draft", version: 1, files: [] });
-  mocks.saveDraft.mockImplementation(async (_, item) => ({ ...item, id: "env-1", version: 2, files: [doc("f1", "guide.pdf")] }));
+  mocks.saveDraft.mockImplementationOnce(() => new Promise((resolve) => { resolveSave = resolve; }));
+  mocks.uploadFile.mockReset().mockResolvedValueOnce({ files: [doc("f1", "guide.pdf")] });
   await renderExisting();
   await flush();
   const name = host.querySelector("input");
@@ -568,6 +619,12 @@ it("merges the server file list into the editor when an autosave returns it", as
     name.dispatchEvent(new Event("input", { bubbles: true }));
   });
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 750)); });
+  expect(mocks.saveDraft).toHaveBeenCalledTimes(1);
+  await dropDocs([new File(["a"], "guide.pdf")]);
+  await flush();
+  expect(host.textContent).toContain("guide.pdf");
+  /* 自動儲存送出時還沒有這份文件，回應帶回上傳前的空清單，不能把文件從畫面蓋掉 */
+  await act(async () => { resolveSave({ id: "env-1", version: 2, files: [] }); });
   await flush();
   expect(host.textContent).toContain("guide.pdf");
 });
@@ -606,6 +663,46 @@ it("does not publish or report a TypeError when leaving during the publish flush
   await flush();
   expect(mocks.publish).not.toHaveBeenCalled();
   expect(mocks.toast.error).not.toHaveBeenCalledWith(expect.stringContaining("Cannot read properties of null"));
+});
+
+it("does not pull the user back or toast when leaving while a publish request is in flight", async () => {
+  let resolvePublish;
+  mocks.publish.mockImplementationOnce(() => new Promise((resolve) => { resolvePublish = resolve; }));
+  function LeaveToElsewhere() {
+    const navigate = useNavigate();
+    return <button type="button" onClick={() => navigate("/elsewhere")}>Leave to elsewhere</button>;
+  }
+  sessionStorage.setItem("courseTemplateEditorDraft:test:new", JSON.stringify(initial));
+  /* gcTime 要留著：卸載後才能查到發布回來寫進快取的那份 */
+  const queryClient = createQueryClient({ queries: { retry: false, staleTime: 0, gcTime: 60_000, refetchInterval: false, refetchOnWindowFocus: false } });
+  await act(async () => {
+    root.render(withQueryClient(<MemoryRouter initialEntries={["/course-template-management/new?tab=machines&returnTo=/done"]}>
+      <LeaveToElsewhere />
+      <Routes>
+        <Route path="/course-template-management/new" element={<CourseTemplateEditorPage />} />
+        <Route path="/done" element={<p>Published</p>} />
+        <Route path="/elsewhere" element={<p>Elsewhere</p>} />
+      </Routes>
+    </MemoryRouter>, queryClient));
+  });
+  await flush();
+  const publish = [...host.querySelectorAll("button")].find((button) => button.textContent.includes("CourseTemplateEditorPage.publishLabel"));
+  await act(async () => publish.click());
+  await flush();
+  expect(mocks.publish).toHaveBeenCalledTimes(1);
+  const leave = [...host.querySelectorAll("button")].find((button) => button.textContent === "Leave to elsewhere");
+  await act(async () => leave.click());
+  await flush();
+  expect(host.textContent).toContain("Elsewhere");
+  await act(async () => { resolvePublish({ ...initial, id: "env-1", status: "published" }); });
+  await flush();
+  await flush();
+  expect(host.textContent).toContain("Elsewhere");
+  expect(host.textContent).not.toContain("Published");
+  expect(mocks.toast.success).not.toHaveBeenCalled();
+  expect(mocks.toast.error).not.toHaveBeenCalled();
+  /* 離開時發布仍成功：快取要跟著更新，免得清單一直顯示草稿 */
+  expect(queryClient.getQueryData(courseEnvironmentKeys.detail("env-1"))?.status).toBe("published");
 });
 
 /* 後端上限 255／2000：欄位先擋，舊草稿超長時送出前也要擋下來並指出是哪一欄 */

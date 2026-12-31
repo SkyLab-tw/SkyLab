@@ -31,13 +31,15 @@ const EMPTY = Object.freeze([]);
    會被較新的已結案事件擠出清單，待處理數也會被低估 */
 const DETECTED_MINING_PARAMS = Object.freeze({ status: "detected", limit: 1000 });
 const SUSPENDED_MINING_PARAMS = Object.freeze({ status: "suspended", limit: 1000 });
-const BANNED_MINING_PARAMS = Object.freeze({ status: "banned", limit: 1000 });
-const DISMISSED_MINING_PARAMS = Object.freeze({ status: "dismissed", limit: 1000 });
+const BANNED_MINING_PARAMS = Object.freeze({ status: "banned", limit: 200 });
+const DISMISSED_MINING_PARAMS = Object.freeze({ status: "dismissed", limit: 200 });
+/* 已結案合併後只留最新的這幾筆，避免一次渲染上千列（表格沒有分頁或虛擬化） */
+const CLOSED_MINING_LIMIT = 200;
 
 /* 誤判解除備註的上限（與後端驗證相同） */
 const DISMISS_NOTE_MAX_LENGTH = 1024;
 
-/** 合併各狀態的清單並依 id 去重（待處理在前、已結案在後由呼叫端排序） */
+/** 合併各狀態的清單並依 id 去重，再依偵測時間由新到舊排序（待處理在前、已結案在後由呼叫端依狀態分組） */
 function combineIncidentLists(lists) {
   const seen = new Set();
   const combined = [];
@@ -49,6 +51,8 @@ function combineIncidentLists(lists) {
       combined.push(incident);
     }
   }
+  /* combined 是新陣列，排序不會動到查詢快取裡的原始清單 */
+  combined.sort((a, b) => Date.parse(b.detected_at) - Date.parse(a.detected_at));
   return combined;
 }
 
@@ -454,7 +458,8 @@ export default function MiningIncidentsPanel({ onCountChange }) {
   const exemptVmids = new Set(exemptions.map((exemption) => exemption.vmid));
 
   const open = (incidents ?? []).filter((i) => isOpenIncident(i.status));
-  const closed = (incidents ?? []).filter((i) => !isOpenIncident(i.status));
+  /* incidents 已依偵測時間由新到舊排序，取前段即最新已結案 */
+  const closed = (incidents ?? []).filter((i) => !isOpenIncident(i.status)).slice(0, CLOSED_MINING_LIMIT);
 
   /* 分頁角標顯示「待處理」筆數；還沒拿到資料時回報 null（未知），不要回報 0 */
   useEffect(() => {
@@ -481,11 +486,13 @@ export default function MiningIncidentsPanel({ onCountChange }) {
     setBusy(true);
     try {
       const result = await MiningIncidentsService.ban(incident.id);
-      if (!wasSuspended && !result?.suspended_at) {
-        toast.warning(t("MiningIncidentsPanel.toastBanSuccessStillRunning"));
-      } else if (result?.review_note) {
-        /* 停權本身不寫備註；有備註就是後端沒辦法確認機器停著，不能說 VM 維持暫停 */
+      if (result?.review_note) {
+        /* 停權本身不寫備註；有備註就是後端沒辦法確認機器停著，不能說 VM 維持暫停，
+           也不該用「仍在執行」蓋掉後端寫明的失敗原因 */
         toast.warning(t("MiningIncidentsPanel.toastBanSuccessWithWarnings", { message: result.review_note }));
+      } else if (!wasSuspended && !result?.suspended_at) {
+        /* 沒有備註且沒有暫停時間：機器可能已刪除或在資源回收桶，不宣稱它仍在執行 */
+        toast.warning(t("MiningIncidentsPanel.toastBanSuccessStillRunning"));
       } else {
         toast.success(t("MiningIncidentsPanel.toastBanSuccess"));
       }

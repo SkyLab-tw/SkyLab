@@ -70,6 +70,12 @@ const INITIAL_SESSION = {
   sessionId: null,
   user: null,
   error: null,
+  /* 主動登出（logout）才設 true：未登入的萬用路由看到時不把目前路徑記成登入後
+     要回的 from。登入過期不設，同一人重新登入仍要回到原頁。 */
+  signedOut: false,
+  /* 登入過期時記下過期前的使用者 id：未登入的萬用路由帶進 /login 的 state，
+     登入後若換了帳號就不要回到前一個人的頁面。登入成功時清掉。 */
+  expiredUserId: null,
 };
 
 export function AuthProvider({ children }) {
@@ -157,6 +163,8 @@ export function AuthProvider({ children }) {
       sessionId: null,
       user: null,
       error: null,
+      signedOut: true,
+      expiredUserId: null,
     });
   }, [cancelSessionCheck, clearExpiryTimer, setLoginPreflight, syncIdentityCaches]);
 
@@ -171,12 +179,16 @@ export function AuthProvider({ children }) {
     unsubscribePush().catch(() => {});
     syncIdentityCaches(null);
     setLoginPreflight(false);
-    setSession({
+    /* 不設 signedOut：同一人重新登入仍要回到原頁。記下過期前的使用者 id，
+       換帳號登入時 App 依此不沿用原路徑；重複觸發時保留第一次記下的 id。 */
+    setSession((current) => ({
       status: AuthSessionStatus.ANONYMOUS,
       sessionId: null,
       user: null,
       error: null,
-    });
+      signedOut: false,
+      expiredUserId: current.user?.id ?? current.expiredUserId ?? null,
+    }));
     toast.error(tRef.current("AuthContext.sessionExpired"));
   }, [cancelSessionCheck, clearExpiryTimer, setLoginPreflight, syncIdentityCaches]);
 
@@ -247,6 +259,8 @@ export function AuthProvider({ children }) {
           sessionId: checkSessionId,
           user: sameSession ? current.user : null,
           error: sameSession ? current.error : null,
+          signedOut: current.signedOut ?? false,
+          expiredUserId: current.expiredUserId ?? null,
         };
       });
     }
@@ -274,11 +288,14 @@ export function AuthProvider({ children }) {
       /* 這次回應已套用（in-flight 的 patch 也已併入），之後的驗證以伺服器
          快照為準，不再重放舊 patch。 */
       pendingUserPatchesRef.current = [];
+      /* 登入成功：清掉主動登出旗標與過期前的使用者 id，不沿用舊的判斷。 */
       setSession({
         status: result.status,
         sessionId: checkSessionId,
         user,
         error: null,
+        signedOut: false,
+        expiredUserId: null,
       });
       scheduleTokenRefresh();
     } else if (result.status === AuthSessionStatus.ANONYMOUS) {
@@ -288,12 +305,16 @@ export function AuthProvider({ children }) {
          繼續收到上一位使用者的通知。 */
       unsubscribePush().catch(() => {});
       syncIdentityCaches(null);
-      setSession({
+      /* 保留主動登出旗標（登出後若又驗證到匿名，不把路徑重新記成 from）；
+         若驗證前還留著使用者，記下其 id，換帳號登入時不回到他的頁面。 */
+      setSession((current) => ({
         status: result.status,
         sessionId: null,
         user: null,
         error: null,
-      });
+        signedOut: current.signedOut ?? false,
+        expiredUserId: current.user?.id ?? current.expiredUserId ?? null,
+      }));
     } else {
       setSession((current) => {
         const sameSession = current.sessionId === checkSessionId
@@ -304,6 +325,8 @@ export function AuthProvider({ children }) {
           sessionId: checkSessionId,
           user: sameSession ? current.user : null,
           error: result.error,
+          signedOut: current.signedOut ?? false,
+          expiredUserId: current.expiredUserId ?? null,
         };
       });
     }
@@ -431,6 +454,8 @@ export function AuthProvider({ children }) {
     user: session.user,
     loading: session.status === AuthSessionStatus.CHECKING,
     authStatus: session.status,
+    signedOut: session.signedOut ?? false,
+    expiredUserId: session.expiredUserId ?? null,
     /* 上一次驗證連不上的錯誤；按「重新連線」重新驗證（checking）期間仍留著，畫面才知道這是在重試 */
     authError: session.error,
     login,
@@ -445,6 +470,8 @@ export function AuthProvider({ children }) {
   }), [
     session.user,
     session.status,
+    session.signedOut,
+    session.expiredUserId,
     session.error,
     login,
     googleLogin,

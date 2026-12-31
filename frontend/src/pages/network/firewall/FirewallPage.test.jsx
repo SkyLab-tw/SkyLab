@@ -30,7 +30,22 @@ vi.mock("@xyflow/react", () => {
         ? { ...item, measured: { width: 180, height: 68 } }
         : item));
     });
-    return [value, setEnriched, () => {}];
+    const applyChanges = (changes) => setEnriched((prev) => {
+      if (!Array.isArray(prev)) return prev;
+      return prev.map((node) => {
+        let next = node;
+        for (const change of changes ?? []) {
+          if (change.id !== node.id) continue;
+          if (change.type === "position" && change.position) {
+            next = { ...next, position: { ...change.position } };
+          } else if (change.type === "select") {
+            next = { ...next, selected: Boolean(change.selected) };
+          }
+        }
+        return next;
+      });
+    });
+    return [value, setEnriched, applyChanges];
   };
   return {
     ReactFlow: (props) => {
@@ -582,14 +597,20 @@ describe("FirewallPage edge deletion", () => {
     expect(mocks.detailPanelProps.onDelete).toBeUndefined();
     expect(mocks.detailPanelProps.lockedHint).toBe("FirewallPage.deletingConnection");
 
-    /* 刪除期間點開另一條線，刪除完成後不該把那條線的面板關掉 */
+    /* 刪除期間點開另一條線：刪除鈕也要停用並顯示忙碌，否則按了會被無聲忽略 */
     await selectEdge(102, 101);
+    expect(mocks.detailPanelProps.edge).toMatchObject({ source_vmid: 102, target_vmid: 101 });
+    expect(mocks.detailPanelProps.onDelete).toBeUndefined();
+    expect(mocks.detailPanelProps.lockedHint).toBe("FirewallPage.deletingOtherConnection");
+
+    /* 刪除完成後不該把那條線的面板關掉，刪除鈕恢復可按 */
     await act(async () => { pendingDelete.resolve({}); });
     await waitMs(300);
     await flush();
 
     expect(mocks.deleteConnection).toHaveBeenCalledTimes(1);
     expect(mocks.detailPanelProps?.edge).toMatchObject({ source_vmid: 102, target_vmid: 101 });
+    expect(typeof mocks.detailPanelProps.onDelete).toBe("function");
   });
 });
 
@@ -654,9 +675,75 @@ describe("FirewallPage keyboard moves", () => {
         { id: "101", type: "position", position: { x: member.position.x + 5, y: member.position.y }, dragging: false },
       ]);
     });
+    await waitMs(700);
     await flush();
 
     const stored = JSON.parse(localStorage.getItem("skylab:firewall-group-layout:user-a"));
     expect(stored.members["class:Class A"]["101"]).toEqual({ x: member.position.x + 5, y: member.position.y });
+  });
+
+  test("keyboard selection survives repeated arrow moves and the final position is saved", async () => {
+    mocks.getTopology.mockResolvedValue(topology(101, 102));
+    await renderPage();
+    await flush();
+
+    await act(async () => {
+      mocks.flowProps.onNodesChange([{ id: "101", type: "select", selected: true }]);
+    });
+    await flush();
+    expect(nodeSelected("101")).toBe("true");
+
+    /* 移到空曠處再連按，避免結算時被推開干擾座標斷言 */
+    for (let step = 1; step <= 3; step += 1) {
+      await act(async () => {
+        mocks.flowProps.onNodesChange([
+          { id: "101", type: "position", position: { x: 400 + step * 5, y: 400 }, dragging: false },
+        ]);
+      });
+    }
+    await waitMs(700);
+    await flush();
+
+    expect(nodeSelected("101")).toBe("true");
+    expect(mocks.saveLayout).toHaveBeenCalledWith([
+      { vmid: 101, node_type: "vm", position_x: 415, position_y: 400 },
+    ]);
+  });
+
+  test("repeated arrow moves inside a group accumulate on screen before the debounce settles them", async () => {
+    const nodes = Array.from({ length: 12 }, (_, i) => vmNode(101 + i, { teaching_class_name: "Class A" }));
+    mocks.getTopology.mockResolvedValue({ nodes, edges: [] });
+    await renderPage();
+    await flush();
+
+    const member = mocks.flowProps.nodes.find((node) => node.id === "105");
+    for (let step = 1; step <= 4; step += 1) {
+      await act(async () => {
+        mocks.flowProps.onNodesChange([
+          { id: "105", type: "position", position: { x: member.position.x + step * 5, y: member.position.y }, dragging: false },
+        ]);
+      });
+    }
+    await flush();
+    /* debounce 結束前不推開重疊：畫面座標持續累加，不被推回原處 */
+    expect(nodePosition("105")).toBe(`${member.position.x + 20},${member.position.y}`);
+  });
+
+  test("unmounting right after a keyboard move still saves the position", async () => {
+    mocks.getTopology.mockResolvedValue(topology(101, 102));
+    await renderPage();
+    await flush();
+
+    await act(async () => {
+      mocks.flowProps.onNodesChange([
+        { id: "101", type: "position", position: { x: 405, y: 400 }, dragging: false },
+      ]);
+    });
+    await act(async () => { root.unmount(); });
+    await flush();
+
+    expect(mocks.saveLayout).toHaveBeenCalledWith([
+      { vmid: 101, node_type: "vm", position_x: 405, position_y: 400 },
+    ]);
   });
 });

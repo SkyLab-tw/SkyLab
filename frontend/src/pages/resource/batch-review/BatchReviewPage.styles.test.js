@@ -45,6 +45,19 @@ describe("BatchReviewPage 內容寬版面", () => {
     );
   });
 
+  test(".detailPane 捲動定位時避開行動版頂欄", () => {
+    const css = compiledCss();
+    /* .detailPane 出現兩次（與 .listPane 共用的版面規則、自己的規則），
+       要檢查的是帶 scroll-margin-top 的那一塊；頂欄高 56px，定位至少要留 64px */
+    const blocks = [...css.matchAll(/\.detailPane\s*\{([^}]*)\}/g)].map((m) => m[1]);
+    const margin = blocks
+      .map((block) => /scroll-margin-top:\s*(\d+)px/.exec(block)?.[1])
+      .find(Boolean);
+
+    expect(margin).toBeDefined();
+    expect(Number(margin)).toBeGreaterThanOrEqual(64);
+  });
+
   test(".infoGrid 預設維持單欄", () => {
     const css = compiledCss();
 

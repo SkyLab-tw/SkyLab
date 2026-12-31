@@ -239,7 +239,40 @@ it("on macOS, Cmd+V hands the paste to a hidden box like Ctrl+Shift+V does elsew
     await act(async () => window.dispatchEvent(new KeyboardEvent("keyup", { key: "Meta", code: "MetaLeft" })));
     await act(async () => { await vi.advanceTimersByTimeAsync(200); });
 
-    expect(typedCodes()).toEqual(["KeyH", "KeyI"]);
+    /* 開頭的 ControlLeft 是遮蔽鍵的按下，後面才是實際打進去的字 */
+    expect(typedCodes()).toEqual(["ControlLeft", "KeyH", "KeyI"]);
+    /* Meta 還按著時先送 Control 的按下與放開當遮蔽鍵，再放開 Meta，否則機器會打開開始功能表／總覽 */
+    const calls = vnc.rfb.sendKey.mock.calls;
+    const controlDown = calls.findIndex(([keysym, code, down]) => keysym === 0xffe3 && code === "ControlLeft" && down);
+    const metaUp = calls.findIndex(([keysym, code, down]) => keysym === 0xffeb && code === "MetaLeft" && !down);
+    const firstKeyH = calls.findIndex(([, code, down]) => code === "KeyH" && down);
+    expect(controlDown).toBeGreaterThanOrEqual(0);
+    expect(metaUp).toBeGreaterThan(controlDown);
+    expect(metaUp).toBeGreaterThanOrEqual(0);
+    expect(metaUp).toBeLessThan(firstKeyH);
+    expect(calls).toContainEqual([0xffec, "MetaRight", false]);
+  } finally {
+    Object.defineProperty(navigator, "platform", { value: "", configurable: true });
+  }
+});
+
+it("on macOS, releases Meta when no paste arrives before the timeout", async () => {
+  Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
+  try {
+    await renderConnected();
+    const screen = host.querySelector('[data-testid="vnc-screen"]');
+    const catcher = host.querySelector('[data-testid="vnc-paste-catcher"]');
+
+    keydown(screen, { key: "v", code: "KeyV", metaKey: true });
+    expect(document.activeElement).toBe(catcher);
+    /* 放開落在接收框上，noVNC 收不到；逾時還焦點時要替機器放開 Meta */
+    await act(async () => catcher.dispatchEvent(new KeyboardEvent("keyup", {
+      bubbles: true, cancelable: true, key: "Meta", code: "MetaLeft",
+    })));
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+
+    expect(vnc.rfb.sendKey).toHaveBeenCalledWith(0xffeb, "MetaLeft", false);
+    expect(vnc.rfb.sendKey).toHaveBeenCalledWith(0xffec, "MetaRight", false);
   } finally {
     Object.defineProperty(navigator, "platform", { value: "", configurable: true });
   }
@@ -258,6 +291,27 @@ it("releases the modifiers on the machine when no paste arrives before the timeo
   })));
   await act(async () => { await vi.advanceTimersByTimeAsync(400); });
 
+  expect(vnc.rfb.sendKey).toHaveBeenCalledWith(0xffe3, "ControlLeft", false);
+  expect(vnc.rfb.sendKey).toHaveBeenCalledWith(0xffe1, "ShiftLeft", false);
+});
+
+it("releases a modifier that was let go while the other was still held when no paste arrives", async () => {
+  await renderConnected();
+  const screen = host.querySelector('[data-testid="vnc-screen"]');
+  const catcher = host.querySelector('[data-testid="vnc-paste-catcher"]');
+
+  keydown(screen, { key: "V", code: "KeyV", ctrlKey: true, shiftKey: true });
+  expect(document.activeElement).toBe(catcher);
+  /* 先放開 Ctrl（還按著 Shift）：這個放開落在接收框上，noVNC 收不到 */
+  await act(async () => catcher.dispatchEvent(new KeyboardEvent("keyup", {
+    bubbles: true, cancelable: true, key: "Control", code: "ControlLeft", shiftKey: true,
+  })));
+  /* 逾時還焦點時還按著 Shift，不能只看「全部放開」就放機器這邊的修飾鍵 */
+  await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+  expect(vnc.rfb.sendKey).not.toHaveBeenCalledWith(0xffe3, "ControlLeft", false);
+
+  /* 最後一顆放開時要把前面落在接收框的那顆也補放開，否則 Ctrl 會卡在機器裡 */
+  await act(async () => window.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", code: "ShiftLeft" })));
   expect(vnc.rfb.sendKey).toHaveBeenCalledWith(0xffe3, "ControlLeft", false);
   expect(vnc.rfb.sendKey).toHaveBeenCalledWith(0xffe1, "ShiftLeft", false);
 });

@@ -26,9 +26,11 @@ export function feedbackFor(checkpoint) {
     ?? (["passed", "failed", "partial", "needs_review"].includes(item?.status)
       ? item.status
       : null);
-  /* 腳本沒跑完時這一項會是 unknown、但 check 帶有錯誤：那不是等老師核查，
-     而是執行異常，不能因為有逐項紀錄就蓋掉錯誤 */
-  const status = item?.status === "unknown" && check.error
+  /* 執行失敗時這一項會是 unknown：那不是等老師核查，而是執行異常，
+     不能因為有逐項紀錄就蓋掉錯誤。執行成功時後端也會把腳本的 errors
+     放進 check.error（例如單一步驟找不到檔案），那不代表這次執行失敗，
+     是否執行失敗一律以後端明確標示的 execution_failed 為準 */
+  const status = item?.status === "unknown" && check.execution_failed
     ? "env_error"
     : itemStatus || statusWithoutVerdict(check);
   return {

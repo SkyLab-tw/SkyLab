@@ -46,6 +46,24 @@ function durationLabel(t, duration) {
   return key ? t(key) : (duration ?? "—");
 }
 
+/* 批量審核失敗後一次取完所有待審的 id：失敗筆不在其中才算已被其他管理員審完。
+   任一頁查詢失敗就回傳 null，全部當成仍待審，不把網路錯誤誤判成「已被審核」 */
+async function fetchPendingIds() {
+  try {
+    const ids = new Set();
+    let skip = 0;
+    for (;;) {
+      const res = await AiApiService.listAllRequests({ status: "pending", skip, limit: 100 });
+      const rows = res?.data ?? [];
+      rows.forEach((row) => ids.add(row.id));
+      if (!rows.length || skip + rows.length >= (res.count ?? 0)) return ids;
+      skip += rows.length;
+    }
+  } catch {
+    return null;
+  }
+}
+
 /* 這筆申請是否已被其他管理員審核完：只認清單裡查到非待審的狀態。
    查不到（清單取不到或這筆不在其中）或查詢本身失敗時回傳 false，保留原本的處理，
    不把網路錯誤誤判成「已被審核」 */
@@ -585,10 +603,12 @@ export default function AiApiReviewPage() {
   /* 目前分頁的總數與頁數；總數少於一頁時不顯示分頁列 */
   const activeTotal = counts[activeTab] ?? 0;
   const totalPages = Math.max(1, Math.ceil(activeTotal / REQUEST_LIST_LIMIT));
-  /* 審核後總數縮小、目前頁碼超出範圍時回到最後一頁 */
+  /* 審核後總數縮小、目前頁碼超出範圍時回到最後一頁；
+     讀取失敗時 totalPages 會退回 1（沒有資料），此時不能把人推回第一頁，否則錯誤畫面不會出現 */
   useEffect(() => {
+    if (!rowsReady) return;
     if (page >= totalPages) setPage(totalPages - 1);
-  }, [page, totalPages]);
+  }, [page, totalPages, rowsReady]);
 
   const filtered = useMemo(() => {
     if (activeTab === "all") return requests;
@@ -656,12 +676,17 @@ export default function AiApiReviewPage() {
        原因標在列上也看不到：先確認還待審的才保留勾選與原因，並在提示裡說明 */
     const keptFailures = [];
     let alreadyReviewedCount = 0;
+    /* 只查一次待審清單就判定所有失敗筆（逐筆從頭翻清單時，失敗越多越慢）；
+       查詢失敗時 pendingIds 是 null，全部當成仍待審 */
+    const pendingIds = failed.length ? await fetchPendingIds() : null;
     for (const failure of failed) {
-      if (await wasReviewedElsewhere(failure.item.id)) alreadyReviewedCount += 1;
-      else keptFailures.push(failure);
+      if (pendingIds === null || pendingIds.has(failure.item.id)) keptFailures.push(failure);
+      else alreadyReviewedCount += 1;
     }
     if (failed.length === 0) {
       toast.success(t(approving ? "AiApiReviewPage.batchApprovedToast" : "AiApiReviewPage.batchRejectedToast", { count: res.succeeded }));
+    } else if (alreadyReviewedCount > 0 && keptFailures.length > 0) {
+      toast.error(t(approving ? "AiApiReviewPage.batchApproveFailedReviewedKeptToast" : "AiApiReviewPage.batchRejectFailedReviewedKeptToast", { succeeded: res.succeeded, failed: res.failed, alreadyReviewed: alreadyReviewedCount, kept: keptFailures.length }));
     } else if (alreadyReviewedCount > 0) {
       toast.error(t(approving ? "AiApiReviewPage.batchApproveFailedReviewedToast" : "AiApiReviewPage.batchRejectFailedReviewedToast", { succeeded: res.succeeded, failed: res.failed, alreadyReviewed: alreadyReviewedCount }));
     } else {

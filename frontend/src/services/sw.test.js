@@ -233,4 +233,26 @@ describe("sw.js notificationclick", () => {
     expect(login.focus).not.toHaveBeenCalled();
     expect(self.clients.openWindow).toHaveBeenCalledWith(`${ORIGIN}/my-requests`);
   });
+
+  test("提醒通知在有登入後分頁時送 open-reminder 訊息，頁面才能標已讀", async () => {
+    const app = fakeClient(`${ORIGIN}/dashboard`, { respondsToPing: true });
+    const { self, handlers } = loadServiceWorker([app]);
+
+    await dispatchNotificationClick(handlers, { url: "/classes", kind: "reminder", id: "r1" });
+
+    expect(app.focus).toHaveBeenCalledTimes(1);
+    expect(app.postMessage).toHaveBeenCalledWith({ type: "skylab:open-reminder", reminderId: "r1", url: "/classes" });
+    expect(self.clients.openWindow).not.toHaveBeenCalled();
+  });
+
+  test("沒有 data 的通知維持原本行為：聚焦並送 navigate", async () => {
+    const app = fakeClient(`${ORIGIN}/dashboard`, { respondsToPing: true });
+    const { self, handlers } = loadServiceWorker([app]);
+
+    await dispatchNotificationClick(handlers, { url: "/my-requests" });
+
+    expect(app.focus).toHaveBeenCalledTimes(1);
+    expect(app.postMessage).toHaveBeenCalledWith({ type: "skylab:navigate", url: "/my-requests" });
+    expect(self.clients.openWindow).not.toHaveBeenCalled();
+  });
 });

@@ -32,6 +32,10 @@ describe("PVE 連線操作的逾時判定", () => {
     expect(isPveOperationTimeout({ timeout: true })).toBe(true);
   });
 
+  test("代理逾時回的 504 也算逾時（後端仍會跑完）", () => {
+    expect(isPveOperationTimeout({ status: 504, message: "HTTP 504" })).toBe(true);
+  });
+
   test("503、400 與其他錯誤不算逾時", () => {
     expect(isPveOperationTimeout({ status: 503, message: "unreachable" })).toBe(false);
     expect(isPveOperationTimeout({ status: 400, message: "still has machines" })).toBe(false);

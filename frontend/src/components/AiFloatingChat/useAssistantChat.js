@@ -1,5 +1,4 @@
 import { useContext, useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useAuth } from "../../contexts/AuthContext";
@@ -18,6 +17,7 @@ import {
 } from "../UserGuide/guideCommands";
 import { flowAnchor } from "./flowAnchors";
 import { describePlan, stripThinkTags } from "./planText";
+import { useAssistantSurfacesQuery } from "../../queries/aiAssistant";
 import {
   applyStreamEvent,
   cardNote,
@@ -30,6 +30,8 @@ import {
   isEnvironmentEditorPath,
   planErrorKey,
   planRequestMessages,
+  returnToClassId,
+  withoutReturnTo,
 } from "./taskState";
 
 const NO_MESSAGES = [];
@@ -50,39 +52,42 @@ async function settle(task) {
   }
 }
 
-/* 畫面清單跟身分有關、長時間不變：走 TanStack Query，第一次失敗後切回視窗或
-   重新掛載會再試（service 失敗時會清掉自己的快取，查詢函式才會真的重打）。
-   放在這裡而非 queries/ 是因為這份清單只給助手用；key 帶使用者 id，換帳號不會看到上一筆 */
-export const assistantSurfaceKeys = Object.freeze({
-  all: ["aiAssistant", "surfaces"],
-  list: (userId) => ["aiAssistant", "surfaces", userId ?? null],
-});
-
-export function useAssistantSurfacesQuery(userId) {
-  return useQuery({
-    queryKey: assistantSurfaceKeys.list(userId),
-    queryFn: () => AiAssistantService.surfaces(),
-    enabled: userId != null,
-    staleTime: 10 * 60_000,
-    retry: false,
-  });
-}
-
 /* 沿用先前待過的網址之前先確認它還能編輯：環境發布、刪除，或班級送出建機後，
-   記住的網址都還在，但再進去只會看到鎖定的頁面。讀不到或狀態不符就不要沿用，
-   改用步驟原本的路徑（開新環境／新班級精靈），不要猜它還是一份草稿 */
-async function resumeEnvironmentEditor(resumePath) {
+   記住的網址都還在，但再進去只會看到鎖定的頁面。狀態不符、或查詢回 403／404
+   才不要沿用（回 undefined，呼叫端刪掉紀錄），改用步驟原本的路徑（開新環境／
+   新班級精靈）；其他錯誤（例如後端暫時 502）照舊用記住的網址，目標頁自己
+   顯示載入失敗與重試，不要替使用者另開一個空白的環境或班級。returnTo 指向
+   的班級若已不在準備中，只去掉 returnTo 再沿用：/new 仍是新環境，既有草稿
+   仍是那個環境。目前就在建立班級精靈時 environmentStepPath 會用目前班級
+   覆寫 returnTo，不必另外查 */
+async function resumeEnvironmentEditor(resumePath, currentPath) {
   const environmentId = environmentEditorId(resumePath);
-  if (!environmentId) return resumePath; // /new 永遠是開一份新環境，沒有已完成的問題
-  const result = await settle(() => CourseEnvironmentsService.get(environmentId));
-  return result.ok && result.value?.status === "draft" ? resumePath : undefined;
+  if (environmentId) {
+    const result = await settle(() => CourseEnvironmentsService.get(environmentId));
+    if (!result.ok) {
+      return [403, 404].includes(result.error?.status) ? undefined : resumePath;
+    }
+    if (result.value?.status !== "draft") return undefined;
+  }
+  if (classSetupClassId(currentPath)) return resumePath;
+  const returnClassId = returnToClassId(resumePath);
+  if (!returnClassId) return resumePath;
+  const classResult = await settle(() => TeachingClassesService.get(returnClassId));
+  if (!classResult.ok) {
+    return [403, 404].includes(classResult.error?.status)
+      ? withoutReturnTo(resumePath) : resumePath;
+  }
+  return classResult.value?.status === "planning" ? resumePath : withoutReturnTo(resumePath);
 }
 
 async function resumeClassSetup(visitedPath) {
   const classId = classSetupClassId(visitedPath);
   if (!classId) return visitedPath;
   const result = await settle(() => TeachingClassesService.get(classId));
-  return result.ok && result.value?.status === "planning" ? visitedPath : undefined;
+  if (!result.ok) {
+    return [403, 404].includes(result.error?.status) ? undefined : visitedPath;
+  }
+  return result.value?.status === "planning" ? visitedPath : undefined;
 }
 
 /**
@@ -111,7 +116,7 @@ export default function useAssistantChat({ overlayMode, onClose, confirmLeave })
      sessionStorage，而且這些字還沒檢查過，不該被當成對話的一部分留下來。 */
   const [streaming, setStreaming] = useState(null);
   /* 對照表載不到時只剩頁面自己註冊的那一個，助手照樣能回答；載不到不卡住之後的嘗試 */
-  const surfacesQuery = useAssistantSurfacesQuery(userId);
+  const surfacesQuery = useAssistantSurfacesQuery(userId, i18n?.language);
   const surfaceList = surfacesQuery.data ?? NO_SURFACES;
   const busyRef = useRef(false);
   const failedRef = useRef(false);
@@ -305,17 +310,20 @@ export default function useAssistantChat({ overlayMode, onClose, confirmLeave })
   }
 
   /* 到某一頁做某個聚光燈命令：還沒在那一頁就先記下來，到了由 UserGuide 取走；
-     已經在那一頁（頂多換查詢字串）就換完直接做。沒換成（使用者不離開）就把命令收回。 */
-  async function goAndGuide(target, state, command) {
+     已經在那一頁（頂多換查詢字串）就換完直接做。沒換成（使用者不離開）就把命令收回。
+     renavigateSameUrl 只給頁面按鈕與流程步驟：同一個網址也可能只是換畫面狀態，
+     例如 /my-requests 的列表與申請表單共用網址、靠 location.key 換畫面。申請
+     表單開著時（live.current.requestForm 有值）省略導覽，頁面不會回到列表，
+     後面的聚光燈也找不到目標——這時照常導覽（replace，不多留一筆歷史）。
+     只看 requestForm：目前網址帶的 state（例如返回時的 { returning: true }）
+     不代表畫面要重置，拿它當條件只會多跳一次確認。pointAt 不用這個選項，
+     同網址時一律不導覽、也不問確認，只在覆蓋模式先收面板再執行命令 */
+  async function goAndGuide(target, state, command, { renavigateSameUrl = false } = {}) {
     const here = live.current.location;
     const samePage = guidePathOf(target) === here.pathname;
     if (command && !samePage) requestGuideOnArrival(target, command);
-    /* 同一個網址也可能只是換畫面狀態：/my-requests 的列表與申請表單共用網址，
-       靠 location.key 換畫面。帶著 state 或申請表單開著時省略導覽，頁面不會回到
-       列表，後面的聚光燈也找不到目標——這時照常導覽（replace，不多留一筆歷史） */
     const sameUrl = target === fullPath(here);
-    const hasCurrentState = Boolean(here.state && Object.keys(here.state).length);
-    if (sameUrl && !state && !hasCurrentState && !live.current.requestForm) {
+    if (sameUrl && !state && !(renavigateSameUrl && live.current.requestForm)) {
       if (command && live.current.overlayMode) live.current.onClose();
     } else if (!(await goTo(target, state, { replace: sameUrl }))) {
       if (command) clearArrivalCommand(command);
@@ -328,7 +336,7 @@ export default function useAssistantChat({ overlayMode, onClose, confirmLeave })
   /** 頁面按鈕：換到那一頁。 */
   function openPage(page) {
     if (!page?.path) return Promise.resolve(false);
-    return goAndGuide(page.path, page.state ?? undefined, null);
+    return goAndGuide(page.path, page.state ?? undefined, null, { renavigateSameUrl: true });
   }
 
   /** 流程步驟：換到那一步所在的頁面，並把那一步對應的地方亮出來。 */
@@ -343,8 +351,15 @@ export default function useAssistantChat({ overlayMode, onClose, confirmLeave })
          離開編輯頁之後要先確認記住的那個環境還是一份草稿，發布過的就開新的 */
       let resume = visitedRef.current.get(ENVIRONMENT_EDITOR);
       if (resume && !isEnvironmentEditorPath(fullPath(here))) {
-        resume = await resumeEnvironmentEditor(resume);
-        if (resume === undefined) visitedRef.current.delete(ENVIRONMENT_EDITOR);
+        const checked = await resumeEnvironmentEditor(resume, fullPath(here));
+        if (checked === undefined) {
+          visitedRef.current.delete(ENVIRONMENT_EDITOR);
+          resume = undefined;
+        } else {
+          // returnTo 被去掉時把改過的網址記下來，下一次不必再查一次
+          if (checked !== resume) visitedRef.current.set(ENVIRONMENT_EDITOR, checked);
+          resume = checked;
+        }
       }
       target = environmentStepPath(fullPath(here), resume, step.state.environmentTab);
       state = undefined;
@@ -364,7 +379,7 @@ export default function useAssistantChat({ overlayMode, onClose, confirmLeave })
     }
     const anchor = flowAnchor(flow.flow_id, step.index);
     const command = anchor ? { type: "spot", selector: anchor, title: step.title, text: step.detail } : null;
-    return goAndGuide(target, state, command);
+    return goAndGuide(target, state, command, { renavigateSameUrl: true });
   }
 
   /** 「在畫面上指給我看」：回到問問題當下的那一頁，把助手挑的那一步亮出來。 */

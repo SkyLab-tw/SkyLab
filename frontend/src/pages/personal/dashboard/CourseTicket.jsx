@@ -6,7 +6,7 @@ import { ticketBarcode } from "./ticketBarcode";
 import styles from "./CourseTicket.module.scss";
 
 /* unscheduled：課程頁上沒有排課的課程（首頁的資料全來自課表，不會出現） */
-const STATES = new Set(["now", "later", "available", "ended", "unscheduled"]);
+const STATES = new Set(["now", "later", "available", "ended", "finished", "unscheduled"]);
 const DAY = 86_400_000;
 
 /* 票根右半的條碼固定畫這麼多條：它只是票券的花紋，條寬與間距由課程 id 決定，每門課不一樣 */

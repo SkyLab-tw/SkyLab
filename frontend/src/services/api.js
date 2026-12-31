@@ -25,6 +25,8 @@ import { EVENT_STREAM_IDLE_TIMEOUT_MS, readEventStream } from "./eventStream";
 const BASE_URL = import.meta.env.VITE_API_URL ?? "";
 const REFRESH_PATH = "/api/v1/login/refresh-token";
 const MAX_AUTH_RETRIES = 1;
+/** 讀錯誤 body 時至少保留的時間；總時間仍有上限（見 withErrorBodyTimeout） */
+const ERROR_BODY_MIN_MS = 3_000;
 
 /** 進行中的 refresh 請求；同一個 refresh token 的多個 401 共用一次請求。 */
 let refreshPromise = null;
@@ -94,7 +96,7 @@ async function doRefresh(snapshot) {
   if (!res.ok) {
     let message;
     try {
-      message = await withBodyTimeout(readResponseMessage(res), startedAt, timeoutMs);
+      message = await withErrorBodyTimeout(readResponseMessage(res), startedAt, timeoutMs);
     } catch (error) {
       if (error?.timeout) {
         return {
@@ -220,15 +222,22 @@ async function recoverUnauthorized({ requestSnapshot, authRetryCount, retry }) {
     }
     if (outcome.kind === "unavailable") throw authRecoveryError(outcome);
 
-    // invalid：清掉失效的 token；沒清到代表別處已換上新 token，照樣可以重試。
-    if (!invalidateCurrentSession(outcome.snapshot)) return retryIfSameSession();
+    // invalid：refresh 已明確拒絕，token 失效。清掉時即使沒清到（已被並行
+    // 請求清過、或別處已換上新 token），只要同一 session 還登入才重試；
+    // 否則一定要回 authExpired，不能讓這個 401 失去失效資訊。
+    if (!invalidateCurrentSession(outcome.snapshot)) {
+      if (AuthStorage.isSameSession(requestSnapshot) && AuthStorage.isLoggedIn()) {
+        return retryIfSameSession();
+      }
+      return { recovered: false, authExpired: true };
+    }
     return { recovered: false, authExpired: true };
   }
 
-  return {
-    recovered: false,
-    authExpired: invalidateCurrentSession(requestSnapshot),
-  };
+  // 已重試過仍 401：失效的 token 要清掉；即使清不到（例如送出時就沒有
+  // token），這個 401 仍是憑證失效，要帶 authExpired。
+  invalidateCurrentSession(requestSnapshot);
+  return { recovered: false, authExpired: true };
 }
 
 /** 一般 JSON 回應（204 No Content 不會有 body） */
@@ -238,16 +247,18 @@ const JSON_RESPONSE = {
   readBody: (res) => (res.status === 204 ? null : res.json()),
 };
 
-/** 檔案下載：回傳 Blob，逾時放寬（匯出卡住時仍會拋 408，按鈕不會永遠停在「匯出中」） */
+/** 檔案下載：回傳 Blob。等標頭用 timeoutMs；讀 body 改看閒置逾時（見 readBlobBody），
+ * 匯出卡住時仍會拋 408，按鈕不會永遠停在「匯出中」 */
 const BLOB_RESPONSE = {
   defaultTimeoutMs: BLOB_REQUEST_TIMEOUT_MS,
-  bodyTimeout: true,
-  readBody: (res) => res.blob(),
+  idleBody: true,
+  readBody: (res, _requestSnapshot, context) => readBlobBody(res, context),
 };
 
 /* fetchWithTimeout 只管到收到回應標頭為止；讀 body 還要剩下時間，
-   否則標頭回來後網路無聲中斷，res.json()/res.blob() 會一直等下去。
-   剩下的時間從請求開始算，逾時就丟 408；timeoutMs <= 0 表示不設上限。 */
+   否則標頭回來後網路無聲中斷，res.json() 會一直等下去。
+   剩下的時間從請求開始算，逾時就丟 408；timeoutMs <= 0 表示不設上限。
+   Blob 下載不走這裡：它逐塊讀取，用閒置逾時，見 readBlobBody。 */
 function withBodyTimeout(promise, startedAt, timeoutMs) {
   if (!(timeoutMs > 0)) return promise;
   const remaining = timeoutMs - (Date.now() - startedAt);
@@ -256,6 +267,95 @@ function withBodyTimeout(promise, startedAt, timeoutMs) {
     timer = setTimeout(() => reject(requestTimeoutError()), Math.max(0, remaining));
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/* 讀錯誤 body 時至少保留 ERROR_BODY_MIN_MS：標頭若接近逾時才回來，
+   剩餘時間可能趨近 0，錯誤訊息就永遠讀不到。保留時間只會把總時間
+   最多延長 ERROR_BODY_MIN_MS，仍有上限；timeoutMs <= 0（標頭不設
+   上限）時錯誤 body 也只能等固定時間，不可無上限。 */
+function withErrorBodyTimeout(promise, startedAt, timeoutMs) {
+  const budget = timeoutMs > 0
+    ? Math.max(timeoutMs - (Date.now() - startedAt), ERROR_BODY_MIN_MS)
+    : ERROR_BODY_MIN_MS;
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(requestTimeoutError()), Math.max(0, budget));
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/* 檔案下載的 body 用閒置逾時，不用總上限：匯出逐批查資料、或多人同時下載時
+   檔案可能傳很久，但只要資料還在流就不該被切斷。每收到一塊就重新計時，
+   連續閒置逾時完全沒有資料才丟 408，並取消讀取，不讓瀏覽器在背景把整個
+   檔案下載完。閒置逾時沿用這次請求的 timeoutMs；timeoutMs <= 0 表示不設上限。
+   呼叫端的 signal 在讀 body 期間中止時一樣停止讀取，
+   丟 { status: 0, cancelled: true }。
+   沒有串流 body 的回應（測試替身之類）退回 res.blob()，仍用總上限。 */
+async function readBlobBody(res, { signal, timeoutMs, startedAt } = {}) {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    return withBodyTimeout(res.blob(), startedAt ?? Date.now(), timeoutMs);
+  }
+  const idleTimeoutMs = timeoutMs > 0 ? timeoutMs : 0;
+  const reader = res.body.getReader();
+  const chunks = [];
+  let timedOut = false;
+  let cancelled = false;
+  let timer = null;
+  const cancelReader = () => {
+    try {
+      const result = reader.cancel();
+      if (result && typeof result.catch === "function") result.catch(() => {});
+    } catch {
+      // 取消失敗時讀取迴圈仍會以逾時／取消旗標結束，不需再拋出
+    }
+  };
+  const armTimer = () => {
+    clearTimeout(timer);
+    timer = idleTimeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          cancelReader();
+        }, idleTimeoutMs)
+      : null;
+  };
+  const onAbort = () => {
+    cancelled = true;
+    cancelReader();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    if (signal?.aborted) {
+      cancelReader();
+      throw { status: 0, message: "Request cancelled", cancelled: true };
+    }
+    while (true) {
+      armTimer();
+      const { value, done } = await reader.read();
+      clearTimeout(timer);
+      if (timedOut) throw requestTimeoutError();
+      if (cancelled || signal?.aborted) {
+        throw { status: 0, message: "Request cancelled", cancelled: true };
+      }
+      if (done) break;
+      if (value) chunks.push(value);
+    }
+    if (cancelled || signal?.aborted) {
+      throw { status: 0, message: "Request cancelled", cancelled: true };
+    }
+    const contentType = typeof res.headers?.get === "function"
+      ? res.headers.get("content-type")
+      : null;
+    return new Blob(chunks, contentType ? { type: contentType } : undefined);
+  } catch (error) {
+    if (timedOut) throw requestTimeoutError();
+    if (cancelled || signal?.aborted) {
+      throw { status: 0, message: "Request cancelled", cancelled: true };
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 /**
@@ -281,9 +381,15 @@ async function send(path, init, responseKind, authRetryCount = 0) {
 
   if (res.ok) {
     assertResponseSession(requestSnapshot);
-    const body = responseKind.bodyTimeout
-      ? await withBodyTimeout(responseKind.readBody(res, requestSnapshot), startedAt, timeoutMs)
-      : await responseKind.readBody(res, requestSnapshot);
+    const body = responseKind.idleBody
+      ? await responseKind.readBody(res, requestSnapshot, {
+          signal: fetchInit.signal,
+          timeoutMs,
+          startedAt,
+        })
+      : responseKind.bodyTimeout
+        ? await withBodyTimeout(responseKind.readBody(res, requestSnapshot), startedAt, timeoutMs)
+        : await responseKind.readBody(res, requestSnapshot);
     assertResponseSession(requestSnapshot);
     return body;
   }
@@ -299,7 +405,15 @@ async function send(path, init, responseKind, authRetryCount = 0) {
     authExpired = recovery.authExpired;
   }
 
-  const errorInfo = await withBodyTimeout(readResponseError(res), startedAt, timeoutMs);
+  let errorInfo;
+  try {
+    errorInfo = await withErrorBodyTimeout(readResponseError(res), startedAt, timeoutMs);
+  } catch (error) {
+    if (!error?.timeout) throw error;
+    // 錯誤 body 讀不完時仍要回原始狀態（401 還要帶 authExpired），
+    // 不能因為讀 body 逾時就把錯誤換成 408、把失效資訊弄丟。
+    errorInfo = { message: `HTTP ${res.status}`, validationErrors: [] };
+  }
   throw {
     status: res.status,
     message: errorInfo.message,
@@ -410,7 +524,7 @@ export async function apiPostForm(path, params, options = {}) {
   if (res.ok) {
     return res.status === 204 ? null : await withBodyTimeout(res.json(), startedAt, timeoutMs);
   }
-  const errorInfo = await withBodyTimeout(readResponseError(res), startedAt, timeoutMs);
+  const errorInfo = await withErrorBodyTimeout(readResponseError(res), startedAt, timeoutMs);
   throw {
     status: res.status,
     message: errorInfo.message,

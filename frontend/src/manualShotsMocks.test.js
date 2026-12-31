@@ -153,6 +153,39 @@ describe("manual-shots ai-model-limits (L-010)", () => {
     // 之後的 GET 看到的是 PUT 後的狀態。
     expect(dispatch(m, "GET", "/api/v1/quotas/ai-model-limits")).toEqual(result);
   });
+
+  test("GET 依後端合併順序回傳：上線模型依名稱排序、下線模型在後", () => {
+    const m = freshMock();
+    useGovernance(m);
+    const result = dispatch(m, "GET", "/api/v1/quotas/ai-model-limits");
+    expect(result.map((row) => row.model)).toEqual([
+      "qwen3-32b",
+      "qwen3-coder-30b",
+      "text-embedding",
+      "retired-model",
+    ]);
+  });
+
+  test("PUT 不依送入順序回傳：上線模型依名稱排序、下線模型依名稱排序在後", () => {
+    const m = freshMock();
+    useGovernance(m);
+    const result = dispatch(m, "PUT", "/api/v1/quotas/ai-model-limits", {
+      body: [
+        { model: "text-embedding", user_rpm: null },
+        { model: "retired-model", user_rpm: 0 },
+        { model: "aaa-offline", user_rpm: 3 },
+        { model: "qwen3-coder-30b", user_rpm: 20 },
+        { model: "qwen3-32b", user_rpm: 6 },
+      ],
+    });
+    expect(result.map((row) => row.model)).toEqual([
+      "qwen3-32b",
+      "qwen3-coder-30b",
+      "text-embedding",
+      "aaa-offline",
+      "retired-model",
+    ]);
+  });
 });
 
 describe("manual-shots ai-api usage records (L-903)", () => {

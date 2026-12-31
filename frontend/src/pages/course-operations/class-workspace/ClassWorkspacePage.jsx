@@ -979,6 +979,8 @@ export function Machines({ item, templates, template, onRefresh, onTemplate, cre
   const navigate = useNavigate();
   const toast = useToast();
   const [choosing, setChoosing] = useState(false);
+  /* state 要等重渲染才看得到，連點在同一個 tick 內仍會送出兩次；ref 同步寫入先擋住重複送出 */
+  const choosingRef = useRef(false);
   const createdNoticeShown = useRef(false);
   useEffect(() => {
     if (!createdTemplateId || createdNoticeShown.current) return;
@@ -987,18 +989,23 @@ export function Machines({ item, templates, template, onRefresh, onTemplate, cre
   }, [createdTemplateId, toast, t]);
   const locked = item.status !== "planning";
   async function choose(candidate) {
-    if (choosing) return;
+    if (choosingRef.current) return;
     const invalidNode = candidate.nodes.find((node) => !courseNodeHasUsableSource(node));
     if (invalidNode) {
       toast.error(t("ClassWorkspacePage.unboundSourceMsg", { name: invalidNode.name, sourceLabel: invalidNode.sourceType === "custom" ? t("ClassWorkspacePage.baseImageLabel") : t("ClassWorkspacePage.machineTemplateLabel") }));
       return;
     }
+    choosingRef.current = true;
     setChoosing(true);
     try {
       const result = await TeachingClassesService.selectCourse(item.id, candidate.versionId);
       onTemplate(candidate.id); onRefresh(result);
-    } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.applyEnvFailed")); }
-    finally { setChoosing(false); }
+    } catch (error) {
+      toast.error(error?.message ?? t("ClassWorkspacePage.applyEnvFailed"));
+    }
+    /* 成功與失敗都要解除停用：放在 try/catch 之後，catch 裡不可提早 return */
+    choosingRef.current = false;
+    setChoosing(false);
   }
   // 鎖定後不該再擺一份選不了的清單：直接呈現已套用的環境與它的拓撲。
   if (locked) {
@@ -1204,20 +1211,33 @@ export function StudentMachines({ item, currentUserId }) {
     && (sessionsQuery.isFetchedAfterMount || !sessionsQuery.isStale);
   const sessions = sessionsFresh ? sessionsQuery.data : null;
   const broadcastRestoredForRef = useRef(null);
+  /* 廣播是從哪一次清單抓回來的基準：只有在廣播開始或找回之後、成功抓回更新的
+     清單裡沒有這則廣播時，才能判定伺服器已結束它。重抓失敗時 TanStack 會留著
+     舊清單（dataUpdatedAt 與陣列參考都不變），不能拿舊清單清掉正在進行的廣播 */
+  const broadcastBaselineRef = useRef(null);
   useEffect(() => {
     if (!Array.isArray(sessions) || broadcastRestoredForRef.current === item.id) return;
     broadcastRestoredForRef.current = item.id;
     const live = sessions.find((session) => session.mode === "broadcast" && String(session.class_id) === String(item.id));
-    if (live) setBroadcast((current) => current ?? live);
+    if (live) {
+      broadcastBaselineRef.current = { updatedAt: sessionsQuery.dataUpdatedAt, data: sessions };
+      setBroadcast((current) => current ?? live);
+    }
   }, [sessions, item.id]);
 
-  /* sessions 是新鮮的重抓結果時，若本地記得的廣播已不在其中，代表伺服器已結束它：
-     清掉本地狀態，讓來源選單回來，不必靠重新整理才看得出廣播已結束 */
+  /* sessions 是在廣播開始或找回之後成功抓回的更新清單、且本地記得的廣播已不在
+     其中時，代表伺服器已結束它：清掉本地狀態，讓來源選單回來，不必靠重新整理
+     才看得出廣播已結束 */
   useEffect(() => {
     if (!Array.isArray(sessions) || !broadcast) return;
     if (sessions.some((session) => String(session.id) === String(broadcast.id))) return;
+    const baseline = broadcastBaselineRef.current;
+    if (!baseline) return;
+    if (sessionsQuery.status !== "success" || sessionsQuery.isStale) return;
+    if (sessionsQuery.dataUpdatedAt <= baseline.updatedAt && sessions === baseline.data) return;
+    broadcastBaselineRef.current = null;
     setBroadcast(null);
-  }, [sessions, broadcast]);
+  }, [sessions, broadcast, sessionsQuery.status, sessionsQuery.isStale, sessionsQuery.dataUpdatedAt]);
 
   useEffect(() => {
     if (!item.nodes.some((node) => String(node.id) === selectedNodeId)) {
@@ -1261,6 +1281,9 @@ export function StudentMachines({ item, currentUserId }) {
     setBroadcasting(true);
     try {
       const session = await ClassroomService.createSession({ vmid: Number(vmid), mode: "broadcast", class_id: item.id });
+      /* 基準記成開始廣播當下的清單：開始後重抓失敗留著的舊清單不算數，
+         只有之後成功抓回的新清單缺了這則廣播才清掉本地狀態 */
+      broadcastBaselineRef.current = { updatedAt: sessionsQuery.dataUpdatedAt, data: sessionsQuery.data };
       setBroadcast(session);
       classroomCache.invalidateSessions();
       toast.success(t("ClassWorkspacePage.broadcastStartedMsg"));
@@ -1276,12 +1299,14 @@ export function StudentMachines({ item, currentUserId }) {
     setBroadcasting(true);
     try {
       await ClassroomService.stopSession(broadcast.id);
+      broadcastBaselineRef.current = null;
       setBroadcast(null);
       classroomCache.invalidateSessions();
       toast.success(t("ClassWorkspacePage.broadcastEndedMsg"));
     } catch (error) {
       /* 伺服器已結束這個 session 時 stop 會回 404，視為已結束而非失敗 */
       if (error?.status === 404) {
+        broadcastBaselineRef.current = null;
         setBroadcast(null);
         classroomCache.invalidateSessions();
         toast.success(t("ClassWorkspacePage.broadcastAlreadyEndedMsg"));

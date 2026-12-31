@@ -29,6 +29,7 @@ async function fetchResourcesAndSessions({ signal, loadResources, loadSessions, 
     try {
       return { sessions: (await loadSessions({ signal })) ?? [] };
     } catch (error) {
+      if (signal?.aborted) throw error;
       console.error("Quick-practice sessions failed to load; keeping previous sessions", error);
       return { error };
     }
@@ -60,8 +61,6 @@ export function resourcePollInterval(data) {
 /**
  * 我的機器的 query 設定（key＋queryFn）。hook 與「事件處理裡要當下最新清單」的
  * `queryClient.fetchQuery(myResourcesQueryOptions())` 共用，快取格式只寫在這裡。
- */
-/**
  * `getPreviousSessions` 傳回快取裡上一份成功的 sessions（session 端點失敗時沿用）；
  * 不給時（例如直接 `queryClient.fetchQuery`）沒有舊資料可沿用，失敗時 sessions 為 []。
  */

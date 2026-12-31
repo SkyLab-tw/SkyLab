@@ -30,13 +30,13 @@ vi.mock("../../../contexts/UnsavedChangesContext", () => ({
   useUnsavedChanges: () => ({ confirmLeave: async () => true }),
 }));
 vi.mock("../class-workspace/AiJudgePanel", () => ({
-  default: function FakeAiJudgePanel() {
+  default: function FakeAiJudgePanel({ members }) {
     /* 代表面板裡老師打到一半的內容：重掛就會歸零 */
     const [draft] = useState("draft-in-progress");
     useEffect(() => {
       panelMounts.count += 1;
     }, []);
-    return <div data-testid="ai-judge-panel">{draft}</div>;
+    return <div data-testid="ai-judge-panel" data-members={JSON.stringify(members ?? [])}>{draft}</div>;
   },
 }));
 
@@ -117,6 +117,40 @@ describe("AiJudgePage：學生機器首載失敗後", () => {
     expect.soft(panelMounts.count).toBe(1);
     /* 同一個錯誤不可每輪重跳（舊版：1 次） */
     expect.soft(toast.error).toHaveBeenCalledTimes(1);
+    view.cleanup();
+  });
+
+  test("頁面把班級名單傳給 members 對應，學生機器沒有自己的 id 時用名單列 id", async () => {
+    /* 純函式測試驗不到頁面真的傳了名單：這裡走完整頁面，班級詳情的名單
+       帶 user_id 對應名單列 id，教室回應只有 user_id 與機器，沒有 id */
+    vi.spyOn(TeachingClassesService, "get").mockResolvedValue({
+      ...classDetail,
+      students: [{ id: 7, user_id: "u-1", email: "s@example.edu" }],
+    });
+    vi.spyOn(ClassroomService, "listClassStudents").mockResolvedValue([{
+      user_id: "u-1",
+      email: "s@example.edu",
+      full_name: "學生甲",
+      vms: [{ vmid: 101, node_key: "web", display_label: "P1", name: "網頁主機", status: "running", vm_type: "qemu" }],
+    }]);
+
+    const view = mount();
+    await advance(10);
+    await advance(10);
+
+    const panel = view.container.querySelector("[data-testid='ai-judge-panel']");
+    expect(panel).not.toBeNull();
+    expect(panelMounts.count).toBe(1);
+    expect(toast.error).not.toHaveBeenCalled();
+    const members = JSON.parse(panel.dataset.members);
+    expect(members).toHaveLength(1);
+    expect(members[0]).toMatchObject({
+      student_id: "7",
+      user_id: "u-1",
+      vmid: 101,
+      node_key: "web",
+      vm_status: "running",
+    });
     view.cleanup();
   });
 });

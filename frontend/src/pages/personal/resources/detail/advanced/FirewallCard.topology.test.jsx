@@ -123,6 +123,33 @@ test("clicking a connection to a machine I manage offers delete, which removes i
   expect(canvas.props.selectedEdgeId).toBeNull();
 });
 
+test("while deleting one edge, another deletable edge also shows a busy state and recovers after", async () => {
+  fw.getVmTopology.mockResolvedValue({
+    ...TOPOLOGY,
+    edges: [
+      { source_vmid: 101, target_vmid: 201, direction: "one_way", ports: [{ port: 3306, protocol: "tcp" }] },
+      { source_vmid: 201, target_vmid: 101, direction: "one_way", ports: [{ port: 22, protocol: "tcp" }] },
+    ],
+  });
+  let resolveDelete;
+  fw.deleteConnection.mockReturnValue(new Promise((resolve) => { resolveDelete = resolve; }));
+  await renderCard();
+  await selectEdge(EDGE_TO_OWN);
+  await act(async () => { deleteButton().click(); });
+  await flush();
+
+  /* 刪除期間點開另一條可刪的線：刪除鈕也要停用並顯示忙碌，不可按了無聲忽略 */
+  await selectEdge("edge-201-101");
+  expect(canvas.props.selectedEdgeId).toBe("edge-201-101");
+  expect(deleteButton()).toBeUndefined();
+  expect(host.textContent).toContain("FirewallPage.deletingOtherConnection");
+
+  await act(async () => { resolveDelete({ message: "ok" }); });
+  await flush();
+  expect(deleteButton()).toBeTruthy();
+  expect(fw.deleteConnection).toHaveBeenCalledTimes(1);
+});
+
 test("deleting lists the reverse direction that is removed together, and a failed deletion refreshes", async () => {
   fw.getVmTopology.mockResolvedValue({
     ...TOPOLOGY,

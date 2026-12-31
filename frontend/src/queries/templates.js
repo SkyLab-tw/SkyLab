@@ -94,25 +94,37 @@ export function useTemplateCacheUpdater() {
 
   /* 附件上傳／刪除後就地改快取。cancelQueries 要等它完成再寫：取消會把 query 還原成
      「這次 fetch 開始前」的狀態，沒等就先寫的話會被還原蓋掉。首載還沒回來時在途的那次
-     可能沒有剛上傳的檔，取消後整份重抓。清單的 attachment_count 也要跟著增減，
-     否則關掉編輯視窗後「使用手冊」選單要等下一輪輪詢才更新。 */
+     可能沒有剛上傳的檔，取消後整份重抓。清單的 attachment_count 也要跟著更新，
+     否則關掉編輯視窗後「使用手冊」選單要等下一輪輪詢才更新；附件快取已有資料時直接用
+     寫入後陣列的長度當數字：背景輪詢可能已在後端存好附件、回應還沒處理之前先回來，
+     清單的數字已含這次異動，再加減 1 會多算或少算一份。 */
   const patchAttachments = async (templateId, mapper, delta) => {
     const queryKey = templateKeys.attachments(templateId);
     await Promise.all([
       queryClient.cancelQueries({ queryKey }),
       queryClient.cancelQueries({ queryKey: templateKeys.list }),
     ]);
+    let nextAttachments;
     if (queryClient.getQueryData(queryKey) === undefined) {
       await queryClient.invalidateQueries({ queryKey });
     } else {
-      queryClient.setQueryData(queryKey, (prev) => (Array.isArray(prev) ? mapper(prev) : prev));
+      queryClient.setQueryData(queryKey, (prev) => {
+        if (!Array.isArray(prev)) return prev;
+        nextAttachments = mapper(prev);
+        return nextAttachments;
+      });
     }
     if (Array.isArray(queryClient.getQueryData(templateKeys.list))) {
       queryClient.setQueryData(templateKeys.list, (prev) => (
         Array.isArray(prev)
           ? prev.map((t) => (
             t.id === templateId
-              ? { ...t, attachment_count: Math.max(0, (t.attachment_count ?? 0) + delta) }
+              ? {
+                ...t,
+                attachment_count: Array.isArray(nextAttachments)
+                  ? nextAttachments.length
+                  : Math.max(0, (t.attachment_count ?? 0) + delta),
+              }
               : t
           ))
           : prev

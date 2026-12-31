@@ -4,7 +4,7 @@
  */
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { RESET_PASSWORD_TIMEOUT_MS, ResourcesService } from "./resources";
+import { ResourcesService } from "./resources";
 
 function fakeStorage() {
   const m = new Map();
@@ -40,6 +40,15 @@ function mockDelayedResponse(delayMs) {
     const timer = setTimeout(() => resolve(jsonRes(200, {})), delayMs);
     init.signal.addEventListener("abort", () => {
       clearTimeout(timer);
+      reject(new DOMException("aborted", "AbortError"));
+    });
+  }));
+}
+
+/** 讓 fetch 一直不回應；被逾時中止時照 abort 拒絕。 */
+function mockNeverResponding() {
+  fetchMock.mockImplementation((_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener("abort", () => {
       reject(new DOMException("aborted", "AbortError"));
     });
   }));
@@ -92,9 +101,17 @@ describe("ResourcesService 進階設定端點", () => {
     await expectResolvesAfterDelay(call, 20_000);
   });
 
-  test("resetPassword 等到後端租約上限 300 秒也不算逾時", async () => {
-    expect(RESET_PASSWORD_TIMEOUT_MS).toBeGreaterThan(300_000);
-    await expectResolvesAfterDelay(() => ResourcesService.resetPassword(105), 305_000);
+  test("resetPassword 一直不回應時在 120 秒丟逾時（早於代理的 130 秒上限）", async () => {
+    vi.useFakeTimers();
+    try {
+      mockNeverResponding();
+      const pending = ResourcesService.resetPassword(105);
+      const assertion = expect(pending).rejects.toMatchObject({ status: 408, timeout: true });
+      await vi.advanceTimersByTimeAsync(120_000);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("removeAuthorizedKey 用 DELETE 帶 JSON body", async () => {

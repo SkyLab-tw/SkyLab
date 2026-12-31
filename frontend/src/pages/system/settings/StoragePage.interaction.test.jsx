@@ -196,3 +196,61 @@ test("排隊中的存檔要等前一筆的快取寫入完成才送出", async ()
     cancelSpy.mockRestore();
   }
 });
+
+test("第一筆存檔未回時聚焦改 7，回應後仍保留 7 與焦點，失焦才送出 7", async () => {
+  let resolveFirst;
+  let first = true;
+  mocks.updateStorage.mockImplementation((id, payload) => {
+    if (first) {
+      first = false;
+      return new Promise((resolve) => { resolveFirst = resolve; });
+    }
+    return Promise.resolve({ ...STORAGE, ...payload });
+  });
+  await renderPage();
+
+  await setPriority(0, 3);
+  expect(mocks.updateStorage).toHaveBeenCalledTimes(1);
+  expect(mocks.updateStorage.mock.calls[0][1]).toEqual({ user_priority: 3 });
+
+  /* 第一筆還沒回來時聚焦並改成 7：回應把已存值改成 3 時，
+     輸入框與焦點都不能被換掉，7 還沒失焦就不能送出 */
+  const input = priorityInputs()[0];
+  await act(async () => {
+    input.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "7");
+  });
+  expect(document.activeElement).toBe(input);
+
+  resolveFirst({ ...STORAGE, user_priority: 3 });
+  await flush();
+  await flush();
+
+  expect(priorityInputs()[0]).toBe(input);
+  expect(input.value).toBe("7");
+  expect(document.activeElement).toBe(input);
+  expect(mocks.updateStorage).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    input.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+  });
+  await flush();
+  await flush();
+
+  expect(mocks.updateStorage).toHaveBeenCalledTimes(2);
+  expect(mocks.updateStorage.mock.calls[1][1]).toEqual({ user_priority: 7 });
+});
+
+test("兩個連線時連線名稱徽章帶 title，截斷時看得到完整名稱", async () => {
+  /* 兩個不同的 connection_id 才會 multiConnection，名稱後面才會接連線名稱徽章 */
+  const other = { ...STORAGE, id: 2, storage: "local", connection_id: 2, connection_name: "資訊大樓機房叢集" };
+  mocks.getStorages.mockResolvedValue([{ ...STORAGE, connection_id: 1, connection_name: "主機房叢集" }, other]);
+  await renderPage();
+
+  const badges = [...host.querySelectorAll("span")].filter(
+    (el) => el.textContent === "主機房叢集" || el.textContent === "資訊大樓機房叢集",
+  );
+  expect(badges).toHaveLength(2);
+  expect(badges.find((el) => el.textContent === "主機房叢集").getAttribute("title")).toBe("主機房叢集");
+  expect(badges.find((el) => el.textContent === "資訊大樓機房叢集").getAttribute("title")).toBe("資訊大樓機房叢集");
+});

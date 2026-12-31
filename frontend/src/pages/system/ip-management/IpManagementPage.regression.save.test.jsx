@@ -228,6 +228,23 @@ test("Gateway 尚未設定（not_configured）不算錯誤，照常顯示儲存�
   expect(mocks.toast.success).toHaveBeenCalledWith("IpManagementPage.toastSubnetSaved");
 });
 
+test("存檔逾時時提示可能已儲存並重抓子網與清單", async () => {
+  await renderAndOpenCreate();
+  expect(mocks.getSubnet).toHaveBeenCalledTimes(1);
+  expect(mocks.listAllocations).toHaveBeenCalledTimes(1);
+  mocks.upsertSubnet.mockRejectedValue({ status: 408, timeout: true, message: "api.requestTimeout" });
+
+  submitForm();
+  await flush();
+
+  expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+  expect(mocks.toast.error).toHaveBeenCalledWith("IpManagementPage.toastSaveTimeout");
+  expect(mocks.toast.success).not.toHaveBeenCalled();
+  expect(mocks.getSubnet).toHaveBeenCalledTimes(2);
+  expect(mocks.listAllocations).toHaveBeenCalledTimes(2);
+  expect(mocks.getStatus).toHaveBeenCalledTimes(2);
+});
+
 test("Gateway UFW 同步成功（synced）顯示儲存成功，不顯示警告", async () => {
   await renderAndOpenCreate();
   mocks.upsertSubnet.mockResolvedValue({

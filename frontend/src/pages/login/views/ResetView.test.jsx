@@ -56,7 +56,9 @@ test("返回按鈕呼叫 onDone，清掉 token 回登入", async () => {
 });
 
 test("重設失敗後出現重新寄送重設連結的表單，可直接重新申請", async () => {
-  AccountService.resetPassword.mockRejectedValueOnce(new Error("無效的 token"));
+  const rejected = new Error("無效的 token");
+  rejected.status = 400;
+  AccountService.resetPassword.mockRejectedValueOnce(rejected);
   AccountService.requestPasswordRecovery.mockResolvedValueOnce({});
   const onDone = vi.fn();
   await act(async () => root.render(<ResetView token="expired" onDone={onDone} />));
@@ -74,4 +76,16 @@ test("重設失敗後出現重新寄送重設連結的表單，可直接重新�
   await submitForm(requestForm);
   expect(AccountService.requestPasswordRecovery).toHaveBeenCalledExactlyOnceWith("user@example.com");
   expect(host.textContent).toContain("LoginPage.resetLinkSent");
+});
+
+test("兩次密碼不一致時只顯示不一致錯誤，不出現重新寄送重設連結的表單", async () => {
+  await act(async () => root.render(<ResetView token="valid" onDone={vi.fn()} />));
+
+  await setInput(host.querySelector("#reset-password"), "Strong1!pass");
+  await setInput(host.querySelector("#reset-confirm"), "Strong1!passX");
+  await submitForm(host.querySelector("form"));
+
+  expect(host.textContent).toContain("LoginPage.passwordMismatch");
+  expect(host.querySelector("#reset-request-email")).toBeNull();
+  expect(AccountService.resetPassword).not.toHaveBeenCalled();
 });

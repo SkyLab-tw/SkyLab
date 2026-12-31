@@ -67,6 +67,31 @@ describe("群組 CSV 的學號說明寫明補網域的條件", () => {
   });
 });
 
+/* 班級工作頁的 CSV 說明和群組 CSV 共用同一套名單解析：
+   只填學號是否補網域一樣取決於有沒有設定學號信箱網域 */
+describe("班級工作頁 CSV 的學號說明寫明補網域的條件", () => {
+  it("Traditional Chinese requires a full email when no domain is set", () => {
+    const text = zhTWCommon["UserGuide.classWorkspace.students.actions.text"];
+    expect(text).toContain("只填學號時會補上管理員設定的學號信箱網域");
+    expect(text).toContain("沒設定就必須填完整 Email");
+    expect(text).not.toContain("只填學號會自動補上學校網域");
+  });
+
+  it("English requires a full email when no student email domain is set", () => {
+    const text = enCommon["UserGuide.classWorkspace.students.actions.text"];
+    expect(text).toContain("the student email domain set by an administrator");
+    expect(text).toContain("if none is set, use full email addresses");
+    expect(text).not.toContain("school domain appended");
+  });
+
+  it("Japanese requires a full email when the domain is not set", () => {
+    const text = jaCommon["UserGuide.classWorkspace.students.actions.text"];
+    expect(text).toContain("管理者が設定した学籍番号のメールドメインが付きます");
+    expect(text).toContain("未設定の場合は完全なメールアドレスが必要です");
+    expect(text).not.toContain("学校のドメインが自動で付きます");
+  });
+});
+
 /* 編輯自己時 Email 欄停用：提示要說明 Email 不能在這裡改、要去帳號設定改，
    不能只說不能改角色或停用帳號 */
 describe("編輯自己時 Email 欄的提示指向帳號設定", () => {
@@ -128,5 +153,39 @@ describe("挖礦事件面板的說明不保證已存證與暫停", () => {
     expect(text).toContain("管理者の審査待ち");
     expect(text).not.toContain("自動");
     expect(text).not.toContain("一時停止済み");
+  });
+});
+
+/* 導覽說明也不保證每筆挖礦事件都已存證與暫停：關閉自動暫停時只建立事件，
+   課程機、掛顯卡或讀不到顯卡狀態的機器也只存證不暫停 */
+describe("挖礦事件導覽說明不保證已存證與暫停", () => {
+  it("Traditional Chinese points to each incident's status", () => {
+    const text = zhTWCommon["UserGuide.monitoring.mining.text"];
+    expect(text).toContain(
+      "CPU 長時間滿載的機器會列在這裡等管理員處理；是否已存證與暫停，請看每一筆的狀態與存證快照。",
+    );
+    expect(text).toContain("已暫停的機器維持暫停");
+    expect(text).not.toContain("會被自動拍存證快照並暫停");
+    expect(text).not.toContain("、機器維持暫停");
+  });
+
+  it("English points to each incident's status and evidence", () => {
+    const text = enCommon["UserGuide.monitoring.mining.text"];
+    expect(text).toContain(
+      "are listed here for an administrator to handle; check each incident's status and evidence snapshot to see whether it has been captured and suspended.",
+    );
+    expect(text).toContain("keeps an already-suspended machine suspended");
+    expect(text).not.toContain("get an evidence snapshot and are suspended automatically");
+    expect(text).not.toContain("keeps the machine suspended");
+  });
+
+  it("Japanese points to each event's status and evidence", () => {
+    const text = jaCommon["UserGuide.monitoring.mining.text"];
+    expect(text).toContain(
+      "CPU が長時間フル稼働しているマシンはここに表示され、管理者の対応を待ちます。証拠の保存と一時停止が済んでいるかは、各イベントの状態と証拠スナップショットで確認してください。",
+    );
+    expect(text).toContain("一時停止済みのマシンはそのままです");
+    expect(text).not.toContain("自動的に証拠スナップショットが取られて一時停止され");
+    expect(text).not.toContain("マシンは一時停止のままです");
   });
 });

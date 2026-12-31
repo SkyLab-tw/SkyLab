@@ -373,6 +373,30 @@ describe("RecycleBinPage", () => {
     expect(mocks.toast.error).not.toHaveBeenCalled();
   });
 
+  test("batch purge counts only cascade-purged children (404) as done; a 404 for other kinds is a failure", async () => {
+    mocks.list.mockResolvedValue(bin([
+      entry("backup", "132", "備份檔"),
+      entry("course_environment_file", "file-1", "講義.pdf"),
+    ]));
+    /* 兩筆都回 404：附屬文件是被上層連帶刪除（算成功），備份的 404 可能是
+       PVE 連線斷線、備份仍留在回收桶（算失敗） */
+    mocks.purge.mockRejectedValue({ status: 404, message: "Resource 132 not found" });
+    await renderPage();
+
+    await act(async () => { host.querySelector('thead input[type="checkbox"]').click(); });
+    await act(async () => { batchButton("RecycleBinPage.purge").click(); });
+    await act(settle);
+
+    expect(mocks.purge.mock.calls).toEqual([
+      ["backup", "132"],
+      ["course_environment_file", "file-1"],
+    ]);
+    expect(mocks.toast.error).toHaveBeenCalledWith(
+      'RecycleBinPage.batchPurgePartialToast {"succeeded":1,"failed":1,"reason":"Resource 132 not found"}',
+    );
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+  });
+
   test("while a batch purge is running, the progress stays, selection and paging are locked, and the batch keeps going", async () => {
     mocks.list.mockResolvedValue(bin(
       Array.from({ length: 120 }, (_, index) => entry("resource", String(7000 + index), `lab-vm-${index}`)),

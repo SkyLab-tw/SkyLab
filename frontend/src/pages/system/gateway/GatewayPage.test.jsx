@@ -49,6 +49,7 @@ vi.mock("./ConfigCodeEditor", () => ({
 
 const { default: GatewayPage } = await import("./GatewayPage");
 const { withQueryClient } = await import("../../../queries/testing");
+const { createQueryClient } = await import("../../../queries/queryClient");
 
 let root;
 let host;
@@ -132,6 +133,55 @@ describe("GatewayPage nginx tab", () => {
     expect(host.querySelector("textarea").value).toBe("worker_processes 1;");
     expect(editor().dataset.dirty).toBe("false");
     expect(host.textContent).toContain("log line");
+  });
+
+  test("reloading after a first-load failure shows loading, not an unlocked editor, until the retry settles", async () => {
+    let resolveRetry;
+    mocks.readServiceConfig
+      .mockRejectedValueOnce(new Error("ssh down"))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveRetry = resolve; }));
+    mocks.writeServiceConfig.mockResolvedValue({});
+
+    await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+    await flush();
+    await openTab("nginx");
+
+    expect(editor().dataset.failed).toBe("true");
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+
+    await act(async () => { buttonByText("editor-reload").click(); });
+    await flush();
+
+    expect(mocks.readServiceConfig).toHaveBeenCalledTimes(2);
+    expect(editor()).toBeNull();
+    expect(mocks.writeServiceConfig).not.toHaveBeenCalled();
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+
+    await act(async () => { resolveRetry({ content: "worker_processes 1;" }); });
+    await flush();
+
+    expect(editor().dataset.failed).toBe("false");
+    expect(host.querySelector("textarea").value).toBe("worker_processes 1;");
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+  });
+
+  test("a reload that fails again reports the failure once more and stays locked", async () => {
+    mocks.readServiceConfig
+      .mockRejectedValueOnce(new Error("ssh down"))
+      .mockRejectedValueOnce(new Error("ssh still down"));
+
+    await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+    await flush();
+    await openTab("nginx");
+    expect(editor().dataset.failed).toBe("true");
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+
+    await act(async () => { buttonByText("editor-reload").click(); });
+    await flush();
+
+    expect(mocks.readServiceConfig).toHaveBeenCalledTimes(2);
+    expect(editor().dataset.failed).toBe("true");
+    expect(mocks.toast.error).toHaveBeenCalledTimes(2);
   });
 
   test("writing the config marks it saved without re-reading the file", async () => {
@@ -318,6 +368,42 @@ describe("GatewayPage nginx refetch", () => {
     await flush();
     expect(editor()).not.toBeNull();
   });
+
+  test("returning to the nginx tab waits for the first fetch instead of editing stale cached content", async () => {
+    /* 正式環境的 QueryClient：快取保留、staleTime 5 秒；createTestQueryClient 的 gcTime 是 0，測不到回來重抓 */
+    const client = createQueryClient();
+    let resolveSecond;
+    mocks.readServiceConfig
+      .mockResolvedValueOnce({ content: "OLD" })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve; }));
+    const nowSpy = vi.spyOn(Date, "now");
+    let fakeNow = Date.now();
+    nowSpy.mockImplementation(() => fakeNow);
+    try {
+      await act(async () => { root.render(withQueryClient(<GatewayPage />, client)); });
+      await flush();
+      await openTab("nginx");
+      expect(host.querySelector("textarea").value).toBe("OLD");
+
+      await openTab("connection");
+      fakeNow += 60_000;
+      await openTab("nginx");
+
+      expect(mocks.readServiceConfig).toHaveBeenCalledTimes(2);
+      expect(editor()).toBeNull();
+
+      await act(async () => { resolveSecond({ content: "NEW" }); });
+      await flush();
+
+      expect(editor()).not.toBeNull();
+      expect(host.querySelector("textarea").value).toBe("NEW");
+      expect(editor().dataset.failed).toBe("false");
+      expect(editor().dataset.dirty).toBe("false");
+    } finally {
+      nowSpy.mockRestore();
+      client.clear();
+    }
+  });
 });
 
 describe("GatewayPage service action toasts", () => {
@@ -385,6 +471,48 @@ describe("GatewayPage service action toasts", () => {
     } finally {
       restoreT();
     }
+  });
+
+  test("a timed-out nginx action refreshes status and logs and warns it may still be running", async () => {
+    mocks.readServiceConfig.mockResolvedValue({ content: "server {};" });
+    mocks.controlService.mockRejectedValue({ status: 408, timeout: true });
+
+    await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+    await flush();
+    await openTab("nginx");
+    expect(mocks.getServiceStatus).toHaveBeenCalledTimes(1);
+    expect(mocks.getServiceLogs).toHaveBeenCalledTimes(1);
+
+    await act(async () => { buttonByTextIncludes("GatewayPage.actionRestart").click(); });
+    await flush();
+
+    expect(mocks.toast.error).toHaveBeenCalledWith("GatewayPage.toastActionTimeout");
+    expect(mocks.getServiceStatus).toHaveBeenCalledTimes(2);
+    expect(mocks.getServiceLogs).toHaveBeenCalledTimes(2);
+  });
+
+  test("a timed-out WireGuard action refreshes overview, status and logs", async () => {
+    mocks.getWireGuardOverview.mockResolvedValue({
+      mode: "kernel", interface: "wg0", authorized_sessions: 3, live_peers: 2, recent_handshakes: 1,
+      transfer_rx_bytes: 0, transfer_tx_bytes: 0, expired_sessions: 0, inspection_available: true,
+      session_ttl_seconds: 3600, reconcile_enabled: true,
+    });
+    mocks.controlService.mockRejectedValue({ status: 408, timeout: true });
+
+    await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+    await flush();
+    await openTab("wireguard");
+    expect(mocks.getWireGuardOverview).toHaveBeenCalledTimes(1);
+    expect(mocks.getServiceStatus).toHaveBeenCalledTimes(1);
+    expect(mocks.getServiceLogs).toHaveBeenCalledTimes(1);
+
+    await act(async () => { buttonByTextIncludes("GatewayPage.actionStop").click(); });
+    await flush();
+
+    expect(mocks.toast.error).toHaveBeenCalledWith("GatewayPage.toastActionTimeout");
+    expect(mocks.getWireGuardOverview).toHaveBeenCalledTimes(2);
+    expect(mocks.getServiceStatus).toHaveBeenCalledTimes(2);
+    expect(mocks.getServiceLogs).toHaveBeenCalledTimes(2);
   });
 
   test("a successful WireGuard stop reports the translated action label", async () => {

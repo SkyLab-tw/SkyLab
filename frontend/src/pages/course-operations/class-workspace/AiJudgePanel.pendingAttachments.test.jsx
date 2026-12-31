@@ -107,4 +107,18 @@ describe("RubricsTab 從伺服器還原未送出的附件", () => {
     ).toBeNull();
     cleanup();
   });
+
+  test("瀏覽器儲存讀取拋錯時，仍向伺服器還原未送出附件", async () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("儲存被封鎖");
+    });
+    vi.spyOn(AiJudgeService, "listPendingAttachments").mockResolvedValue([
+      { id: "att-server", original_filename: "server-notes.md", status: "ready" },
+    ]);
+
+    const { container, cleanup } = await mountRubricsTab("session-blocked-storage");
+
+    expect(container.textContent).toContain("server-notes.md");
+    cleanup();
+  });
 });

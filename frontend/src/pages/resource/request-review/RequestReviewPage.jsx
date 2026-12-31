@@ -319,6 +319,7 @@ const CANCEL_SYSTEM_MARKERS = Object.freeze([
   "Cancelled by admin",
   "Cancelled by quick-practice reclaim",
   "Cancelled: resource ownership transferred",
+  "Cancelled because the account was deleted",
 ]);
 
 /* 管理員直接改到期日時寫入的固定標記：改寫成翻譯文字顯示 */
@@ -346,6 +347,8 @@ export function vmCancellationText(request, t) {
       return t("RequestReviewPage.cancelledByAdmin");
     case "Cancelled by quick-practice reclaim":
       return t("RequestReviewPage.cancelledByQuickPractice");
+    case "Cancelled because the account was deleted":
+      return t("RequestReviewPage.cancelledByAccountDeletion");
     default:
       return null;
   }
@@ -588,6 +591,11 @@ export default function RequestReviewPage() {
   const vmCancellation = selected?.source === "vm" && selected?.status === "cancelled"
     ? vmCancellationText(selected.raw, t)
     : null;
+  /* 已取消的建立申請只要有取消文字或取消時間就顯示取消區塊：標記對不上
+     已知清單時內容退回「未填寫備註」，時間照樣顯示，不能整個區塊消失 */
+  const showVmCancellation = selected?.source === "vm"
+    && selected?.status === "cancelled"
+    && Boolean(vmCancellation || selected.reviewedAt);
 
   const visibleRequests = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -710,7 +718,7 @@ export default function RequestReviewPage() {
             <BatchAction
               icon="check"
               label={t("RequestReviewPage.approve")}
-              disabled={approvableRequests.length === 0}
+              disabled={approvableRequests.length === 0 || reviewing}
               title={approveHint}
               onClick={() => openBatchDialog("approved")}
             />
@@ -719,6 +727,7 @@ export default function RequestReviewPage() {
               icon="block"
               label={t("RequestReviewPage.reject")}
               danger
+              disabled={reviewing}
               onClick={() => openBatchDialog("rejected")}
             />
           </BatchBar>
@@ -886,13 +895,13 @@ export default function RequestReviewPage() {
                           </div>
                         )
                       )}
-                      {vmCancellation && (
+                      {showVmCancellation && (
                         <div className={styles.reasonBox}>
                           <span>
                             {t("RequestReviewPage.cancellationLabel")}
                             {selected.reviewedAt ? t("RequestReviewPage.cancelledAtSuffix", { time: shortTime(selected.reviewedAt, t) }) : ""}
                           </span>
-                          <ExpandableText text={vmCancellation} />
+                          <ExpandableText text={vmCancellation || t("RequestReviewPage.noReviewNote")} />
                         </div>
                       )}
                       {selected.source === "spec" && selected.raw?.status === "approved" && (

@@ -385,6 +385,26 @@ describe("placeGroupMembers 補位避開被篩掉的機器", () => {
   });
 });
 
+describe("applyView 篩選時補位避開被篩掉的機器", () => {
+  test("只有 B 命中搜尋時，B 仍避開 A 的存檔位置", () => {
+    const view = applyView(flow(), TOPOLOGY.edges, {
+      grouped: true,
+      filter: { query: "vm-102" },
+      positions: {
+        groups: { [CLASS_KEY]: { x: 160, y: 80 } },
+        members: { [CLASS_KEY]: { 101: { x: 16, y: 58 } } },
+      },
+    });
+    const frame = view.nodes.find((n) => n.id === groupNodeId(CLASS_KEY));
+    const b = view.nodes.find((n) => n.id === "102");
+    /* 節點位置是相對於框的，換算回存檔座標要加上框的 memberShift */
+    expect({
+      x: b.position.x + frame.data.memberShift.x,
+      y: b.position.y + frame.data.memberShift.y,
+    }).toEqual({ x: 226, y: 58 });
+  });
+});
+
 describe("applyGroupRefits 重設 memberShift", () => {
   test("套用後 memberShift 歸零，連續拖第二次不會再減一次同樣的位移", () => {
     const frameNode = {
@@ -403,6 +423,46 @@ describe("applyGroupRefits 重設 memberShift", () => {
 });
 
 describe("展開群組讓位", () => {
+  const twoClasses = () => ({
+    nodes: [
+      { vmid: null, name: "gateway", node_type: "gateway" },
+      vm(11, { machine_kind: "teaching_class", class_relation: "teacher", teaching_class_name: "A班" }),
+      vm(12, { machine_kind: "teaching_class", class_relation: "teacher", teaching_class_name: "A班" }),
+      vm(13, { machine_kind: "teaching_class", class_relation: "teacher", teaching_class_name: "A班" }),
+      vm(21, { machine_kind: "teaching_class", class_relation: "teacher", teaching_class_name: "B班" }),
+      vm(22, { machine_kind: "teaching_class", class_relation: "teacher", teaching_class_name: "B班" }),
+      vm(23, { machine_kind: "teaching_class", class_relation: "teacher", teaching_class_name: "B班" }),
+    ],
+    edges: [],
+  });
+  const KEY_A = "class:A班";
+  const KEY_B = "class:B班";
+  const twoClassView = (positions) => applyView(
+    buildFlow(twoClasses(), { showLabel: true, showInternet: true }),
+    [],
+    { grouped: true, positions },
+  );
+
+  test("存檔位置與展開框只隔 30px、不重疊時，照存的位置畫", () => {
+    const view = twoClassView({ groups: { [KEY_B]: { x: 160, y: 272 } } });
+    expect(view.nodes.find((n) => n.id === groupNodeId(KEY_A)).position).toEqual({ x: 160, y: 80 });
+    expect(view.nodes.find((n) => n.id === groupNodeId(KEY_B)).position).toEqual({ x: 160, y: 272 });
+  });
+
+  test("第一個框存檔位置往下移 30px、自動堆疊的第二個框不重疊時不推", () => {
+    const view = twoClassView({ groups: { [KEY_A]: { x: 160, y: 110 } } });
+    expect(view.nodes.find((n) => n.id === groupNodeId(KEY_A)).position).toEqual({ x: 160, y: 110 });
+    expect(view.nodes.find((n) => n.id === groupNodeId(KEY_B)).position).toEqual({ x: 160, y: 282 });
+  });
+
+  test("網際網路節點存檔位置離展開框右緣 25px、不重疊時照存的位置畫", () => {
+    const view = applyView(flow(), TOPOLOGY.edges, {
+      grouped: true,
+      positions: { gateway: { x: 847, y: 100 } },
+    });
+    expect(view.nodes.find((n) => n.id === GATEWAY_KEY).position).toEqual({ x: 847, y: 100 });
+  });
+
   test("網際網路節點存檔位置落在展開框裡時，畫出來要推開", () => {
     const view = applyView(flow(), TOPOLOGY.edges, {
       grouped: true,

@@ -303,6 +303,18 @@ $card-meta-sep: 1.45em;
     white-space: nowrap;
   }
 
+  /* 名稱是按鈕：父層是直欄 flex，預設會被撐滿寬度且文字置中，
+     收回左對齊、只佔文字寬度，hover 換主色讓它看得出可點 */
+  .nameLink {
+    max-width: 100%;
+    align-self: flex-start;
+    text-align: left;
+
+    &:hover {
+      color: var(--color-primary);
+    }
+  }
+
   small {
     color: var(--color-text-muted);
     font-size: $font-size-12;

@@ -142,8 +142,17 @@ function LegacySettingsRedirect() {
 }
 
 /** 登入後要回到的站內路徑：只接受以單一斜線開頭、不是 /login 本身的路徑，其餘回首頁。
-    state 可能來自歷史紀錄裡被改過的內容，外部網址與協議相對網址（//host）一律不接受。 */
-function loginReturnTarget(state) {
+    state 可能來自歷史紀錄裡被改過的內容，外部網址與協議相對網址（//host）一律不接受。
+    state 帶 userId（登入過期時記下的原使用者）且和現在登入的使用者不同時回首頁，
+    不要把換帳號的人帶到前一個人的頁面；一開始就未登入沒有 userId，照常回原頁。 */
+function loginReturnTarget(state, currentUserId) {
+  if (
+    state?.userId != null
+    && currentUserId != null
+    && String(state.userId) !== String(currentUserId)
+  ) {
+    return "/dashboard";
+  }
   const from = state?.from;
   if (typeof from !== "string" || !from.startsWith("/") || from.startsWith("//")) {
     return "/dashboard";
@@ -153,7 +162,7 @@ function loginReturnTarget(state) {
 }
 
 function App() {
-  const { user, loading, authStatus, authError, retrySession, loginPreflightPending } = useAuth();
+  const { user, loading, authStatus, authError, retrySession, loginPreflightPending, signedOut, expiredUserId } = useAuth();
   /* 路徑判斷要用訂閱 router 的 useLocation：讀 window.location 時 App 不會跟著導航
      重繪，提早回傳的開發頁與驗證頁就停在舊畫面（網址已經變了，畫面還在）。 */
   const location = useLocation();
@@ -230,7 +239,7 @@ function App() {
         element={
           user && !isDeviceApproval && !hasResetToken(location.search, location.hash) ? (
             /* 登入前被導去登入頁的站內路徑（例如推播通知的深層連結）優先回到原頁，沒有才去首頁 */
-            <Navigate to={loginReturnTarget(location.state)} replace />
+            <Navigate to={loginReturnTarget(location.state, user?.id)} replace />
           ) : (
             <LoginRoute />
           )
@@ -362,15 +371,30 @@ function App() {
         </Route>
       ) : (
         /* 未登入時所有路徑（含 /）都導向登入；對外的介紹頁是獨立的官網（site/）。
-           帶上原本的站內路徑，登入後回到原頁，不要一律丟去首頁 */
+           帶上原本的站內路徑，登入後回到原頁，不要一律丟去首頁。
+           主動登出時不帶 from：換帳號登入後不要回到前一個人的頁面。
+           登入過期時帶上過期前的使用者 id，登入後換帳號時 loginReturnTarget 會擋下。 */
         <Route
           path="*"
           element={
-            <Navigate
-              to="/login"
-              replace
-              state={{ from: `${location.pathname}${location.search}` }}
-            />
+            signedOut ? (
+              <Navigate to="/login" replace />
+            ) : expiredUserId != null ? (
+              <Navigate
+                to="/login"
+                replace
+                state={{
+                  from: `${location.pathname}${location.search}`,
+                  userId: expiredUserId,
+                }}
+              />
+            ) : (
+              <Navigate
+                to="/login"
+                replace
+                state={{ from: `${location.pathname}${location.search}` }}
+              />
+            )
           }
         />
       )}

@@ -18,12 +18,13 @@ const EMPTY = [];
 /** 我的班級併上課表的時間地點；沒排課的課程標成 unscheduled（兩邊的 id 都是班級 id）。
  *  課表還沒載到（失敗或載入中）時 schedules 不是陣列：不猜課表狀態，票券不畫狀態，
  *  免得把讀取失敗或正在上課的課程誤標成「可以開始」；班級清單自己帶的 ended
- *  是後端依狀態與結束日算好的，課表載不到時照樣標成已結束。
- *  課表載到了但找不到這門課時，只有 ended 的課程標成 ended，
- *  其餘才標成 unscheduled（真的沒排課），不把已結束的班級說成可以開始 */
+ *  是後端依狀態與結束日算好的，課表載不到時照樣標成 finished（課程已結束）。
+ *  課表載到了但找不到這門課時，只有 ended 的課程標成 finished，
+ *  其餘才標成 unscheduled（真的沒排課），不把已結束的班級說成可以開始。
+ *  finished 與課表 API 的 ended（今天這堂課已經上完）是不同的狀態，不可混用 */
 function mergeSchedule(courses, schedules) {
   if (!Array.isArray(schedules)) {
-    return courses.map((course) => (course.ended ? { ...course, state: "ended" } : course));
+    return courses.map((course) => (course.ended ? { ...course, state: "finished" } : course));
   }
   const scheduleByClassId = new Map(schedules.map((row) => [String(row.id), row]));
   return courses.map((course) => {
@@ -31,7 +32,7 @@ function mergeSchedule(courses, schedules) {
     const scheduleFields = row
       ? Object.fromEntries(SCHEDULE_FIELDS.map((key) => [key, row[key]]))
       : course.ended
-        ? { state: "ended" }
+        ? { state: "finished" }
         : { state: "unscheduled" };
     return { ...course, ...scheduleFields };
   });

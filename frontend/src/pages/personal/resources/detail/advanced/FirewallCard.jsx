@@ -93,8 +93,9 @@ function RuleDirectionCell({ row }) {
 
 function RuleProtocolCell({ row }) {
   const { t } = useTranslation("personal");
-  const { proto } = row.original;
-  return proto ? proto.toUpperCase() : t("FirewallCard.any");
+  const { proto, macro } = row.original;
+  /* 用 macro 的規則沒有 proto：協定未指定，但服務有限定，不可寫成「任意」 */
+  return proto ? proto.toUpperCase() : macro ? "—" : t("FirewallCard.any");
 }
 
 /* 進站規則看來源、出站規則看目的 */
@@ -107,6 +108,14 @@ function rulePeerLabel(rule, t) {
   return t(rule.type === "in" ? "FirewallCard.peerSource" : "FirewallCard.peerDest", { value: rulePeer(rule, t) });
 }
 
+/* 來源連接埠與介面沒有自己的欄位：有值時寫在 Port 欄底下，免得規則看起來不限範圍 */
+function ruleScopeLine(rule, t) {
+  const parts = [];
+  if (rule.sport) parts.push(t("FirewallCard.sourcePort", { value: rule.sport }));
+  if (rule.iface) parts.push(t("FirewallCard.interface", { value: rule.iface }));
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 /* Port 欄是這張表的主欄：窄版收起的協定接在 Port 前面（「TCP 80, 443」；沒指定協定就只寫 Port），
    來源／目的與備註各一行寫在底下。
    卡片上這一格是標題：第一行方向徽章＋協定 Port，底下來源／目的；
@@ -115,11 +124,16 @@ function RulePortCell({ row }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
   const rule = row.original;
-  const ports = formatPorts(rule.dport, t);
+  /* 用 macro 的規則沒有 proto／dport：Port 顯示 macro 名稱，不可退回「任意」 */
+  const ports = rule.macro ? rule.macro : formatPorts(rule.dport, t);
   const withProtocol = fit.isFolded("protocol") && rule.proto ? `${rule.proto.toUpperCase()} ${ports}` : ports;
+  const scopeLine = ruleScopeLine(rule, t);
   if (fit.cards) {
-    /* 卡片沒有「Port」表頭：協定與 Port 都沒指定時寫「所有流量」，不留一個單獨的「任意」 */
-    const title = !rule.proto && ports === t("FirewallCard.any") ? t("FirewallCard.allTraffic") : withProtocol;
+    /* 卡片沒有「Port」表頭：只有 proto、dport、macro、sport、iface 全部都沒指定時寫「所有流量」，
+       不留一個單獨的「任意」；有任一項限定時，標題就寫出那個限定 */
+    const title = !rule.proto && !rule.dport && !rule.macro && !rule.sport && !rule.iface
+      ? t("FirewallCard.allTraffic")
+      : withProtocol;
     return (
       <>
         <span className={styles.cardHead}>
@@ -127,6 +141,7 @@ function RulePortCell({ row }) {
           <span className={styles.rowTitle}>{title}</span>
         </span>
         <span className={styles.foldedLine}>{rulePeerLabel(rule, t)}</span>
+        {scopeLine && <span className={styles.foldedLine}>{scopeLine}</span>}
         {rule.is_managed && <span className={styles.foldedLine}><RuleNoteCell row={row} /></span>}
       </>
     );
@@ -134,6 +149,7 @@ function RulePortCell({ row }) {
   return (
     <>
       {withProtocol}
+      {scopeLine && <span className={styles.foldedLine}>{scopeLine}</span>}
       {fit.isFolded("source") && <span className={styles.foldedLine}>{rulePeerLabel(rule, t)}</span>}
       {fit.isFolded("note") && (rule.is_managed || rule.comment) ? (
         <span className={styles.foldedLine}><RuleNoteCell row={row} /></span>
@@ -604,14 +620,16 @@ export default function FirewallCard({ vmid, canManage, publicUrls = [], onChang
                       resolveName={nameOf}
                       closing={edgePanel.closing}
                       onClose={() => setSelectedEdgeId(null)}
-                      onDelete={edgeLockedHint(edgePanel.item.edge) || deletingEdgeId === edgeIdOf(edgePanel.item.edge)
+                      onDelete={edgeLockedHint(edgePanel.item.edge) || deletingEdgeId !== null
                         ? undefined
                         : handleDeleteEdge}
                       onEditService={canEditService(edgePanel.item.edge)
                         ? (port) => setEditTarget({ service: { ...port, mode: portMode(port) } })
                         : undefined}
-                      lockedHint={deletingEdgeId === edgeIdOf(edgePanel.item.edge)
-                        ? tn("FirewallPage.deletingConnection")
+                      lockedHint={deletingEdgeId !== null
+                        ? (deletingEdgeId === edgeIdOf(edgePanel.item.edge)
+                          ? tn("FirewallPage.deletingConnection")
+                          : tn("FirewallPage.deletingOtherConnection"))
                         : edgeLockedHint(edgePanel.item.edge)}
                     />
                   )}

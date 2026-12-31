@@ -25,8 +25,9 @@
  * - fixedVmid        鎖定機器為這台 VM（資源詳情頁用）；fixedName 為顯示名稱備援
  * - initialSource / initialTarget  拉線帶入的兩端（"internet" 或 vmid 字串），能推導出意圖就直接跳過選意圖
  * - initialTab       "rule" 時預選「自己寫規則」（仍可更改）
- * - service          只給 templateMode 用：編輯模板裡既有的一條發布（鎖定意圖與機器、單一 port），
- *                    結果照樣交給 onSubmit；目前 CourseTemplateEditorPage 尚未帶入，保留作為編輯入口
+ * - service          編輯既有的一條發布：templateMode 時是模板裡的發布（鎖定意圖與機器、單一 port，
+ *                    結果照樣交給 onSubmit）；非 templateMode 時是機器上既有的對外服務，預填原值，
+ *                    呼叫端沒給 onSubmit 時送出只換這一個 port 的發布方式
  * - onDone(result)   全部成功後回呼（呼叫端負責關閉與重新載入）
  * - onChanged()      可選；多筆發布途中失敗時，已成功的部分會先通知一次
  * - onClose / closing
@@ -58,8 +59,7 @@ import {
   removePublishedRows,
   validPort,
 } from "./connectionPayload";
-import { submitRequest } from "./submitConnection";
-import { replacePublishedService } from "../../services/firewall";
+import { submitEditedService, submitRequest } from "./submitConnection";
 import { INTENT, INTENT_ORDER, INTERNET_KEY, deriveInitialState, endsOf, isVmKey } from "./intents";
 import IntentPicker from "./IntentPicker";
 
@@ -104,6 +104,17 @@ function firstInvalidForwardInputIndex(rows) {
 function focusFirstInvalidPortInput(form, index) {
   const inputs = form.querySelectorAll("[data-port-input]");
   focusInvalidField(inputs[index] ?? inputs[0]);
+}
+
+/* 網域結尾的匹配要取名稱最長的那個：example.edu 與 lab.example.edu 同時存在時，
+   app.lab.example.edu 應該拆成開頭 app 加 lab.example.edu，而不是開頭 app.lab */
+function zoneMatchesDomain(zone, domain) {
+  return domain === zone.name || domain.endsWith(`.${zone.name}`);
+}
+function longestMatchingZone(zones, domain) {
+  return zones
+    .filter((z) => zoneMatchesDomain(z, domain))
+    .reduce((best, z) => (!best || z.name.length > best.name.length ? z : best), null);
 }
 
 function modeMeta(mode) {
@@ -267,6 +278,7 @@ export default function ConnectionDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [portsInvalid, setPortsInvalid] = useState(false);
+  const modeTouched = useRef(editing);
   const editRows = (setter) => (updater) => {
     /* 編輯過 port 列就算動過發布欄位：網域環境回來時不要再把發布方式換掉 */
     modeTouched.current = true;
@@ -308,6 +320,22 @@ export default function ConnectionDialog({
     }
     return list;
   }, [nodes, fetchedNodes, fixedKey, fixedVmid, fixedName]);
+
+  /* 機器暫時不在清單裡時，記住最後一次看到的名稱，讓下拉顯示原本那台而不是清單第一台 */
+  const [lastSeenNames, setLastSeenNames] = useState({});
+  useEffect(() => {
+    setLastSeenNames((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const n of vmNodes) {
+        if (n.name && next[n.key] !== n.name) {
+          next[n.key] = n.name;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [vmNodes]);
 
   const labelOf = (key) =>
     key === INTERNET_KEY
@@ -361,7 +389,6 @@ export default function ConnectionDialog({
      跟 buildFlow 的 portMode 同一個規則（呼叫端傳 mode 時照傳的用） */
   const [mode, setModeState] = useState(() => service?.mode
     ?? (service?.domain ? "domain" : service?.external_port ? "port_forward" : service ? "firewall_only" : "port_forward"));
-  const modeTouched = useRef(editing);
   const setMode = (m) => {
     modeTouched.current = true;
     /* 換方式時上一種方式的錯誤與紅框一起清掉，不要套到新方式的欄位上 */
@@ -395,7 +422,7 @@ export default function ConnectionDialog({
   useEffect(() => {
     if (!zones.length) return;
     if (editing && !templateMode && service?.domain && !domainSplitDone.current) {
-      const zone = zones.find((z) => service.domain === z.name || service.domain.endsWith(`.${z.name}`));
+      const zone = longestMatchingZone(zones, service.domain);
       if (zone) {
         domainSplitDone.current = true;
         setZoneId(zone.id);
@@ -408,6 +435,10 @@ export default function ConnectionDialog({
   }, [zones, editing, templateMode, service]);
 
   const selectedZone = zones.find((z) => z.id === zoneId);
+  /* 編輯既有網址時，原網域的結尾不在清單裡（例如 zone 已被移除）：預填第一個 zone
+     並留空開頭之外，要明說原網域已不在清單裡，不能讓使用者以為網址沒變 */
+  const domainZoneMissing = Boolean(editing && !templateMode && service?.domain && zones.length > 0
+    && !longestMatchingZone(zones, service.domain));
   const cleanPrefix = prefix.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
   const fullDomain = templateMode
     ? (selectedZone && cleanPrefix ? previewTemplateHostname(cleanPrefix, selectedZone.name) : "")
@@ -482,43 +513,13 @@ export default function ConnectionDialog({
   };
 
   /* 逾時時後端可能還在依序查 Cloudflare、寫 PVE 規則並同步 Gateway：送出流程
-     只留錯誤訊息，靠逾時文案判斷。不要當成確定失敗——先讓呼叫端重抓拓撲，
-     提示使用者確認後再決定要不要重送 */
-  const isTimeoutResult = (res) => {
-    const err = res?.error;
-    if (!err) return false;
-    if (err.status === 408 || err.timeout) return true;
-    const timeoutText = t("api.requestTimeout", { ns: "services" });
-    return err.text === timeoutText || err.params?.message === timeoutText;
-  };
+     會在錯誤上帶 timeout 旗標（408 或逾時錯誤），據此判斷。不要當成確定失敗——
+     先讓呼叫端重抓拓撲，提示使用者確認後再決定要不要重送 */
+  const isTimeoutResult = (res) => Boolean(res?.error?.timeout);
   const showTimeout = () => {
     onChanged?.();
     setError(t("ConnectionDialog.timeoutMayStillApply"));
   };
-
-  /* 編輯既有對外服務：只換這一個 port 的發布方式，走替換端點（失敗時後端還原舊服務）。
-     送出流程不處理編輯，所以在這裡直接呼叫；呼叫端給了 onSubmit（課程模板）時不走這裡 */
-  async function submitEditedService({ vmid, publish, raw }) {
-    if (raw.length > 0 || publish.length !== 1) {
-      setError(describeError({ key: "ConnectionDialog.portsRequired" }));
-      return;
-    }
-    try {
-      await replacePublishedService(
-        vmid,
-        { port: service.port, protocol: service.protocol ?? "tcp" },
-        publish[0],
-      );
-      onDone?.({ kind: "publish", vmid, count: 1 });
-    } catch (err) {
-      if (err?.status === 408 || err?.timeout) {
-        onChanged?.();
-        setError(t("ConnectionDialog.timeoutMayStillApply"));
-        return;
-      }
-      setError(describeError({ key: "ConnectionDialog.createFailed", text: err?.message }));
-    }
-  }
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -573,19 +574,26 @@ export default function ConnectionDialog({
         return;
       }
       if (editing && !templateMode && !onSubmit) {
+        /* 編輯既有對外服務：只換這一個 port 的發布方式（呼叫端給了 onSubmit 時不走這裡） */
         setSubmitting(true);
-        await submitEditedService({ vmid, publish: built.publish, raw: built.raw });
+        const res = await submitEditedService({
+          vmid,
+          current: { port: service.port, protocol: service.protocol ?? "tcp" },
+          publish: built.publish,
+          raw: built.raw,
+        });
         setSubmitting(false);
+        if (res.ok) { onDone?.(res.result); return; }
+        if (isTimeoutResult(res)) { showTimeout(); return; }
+        setError(describeError(res.error));
         return;
       }
       setSubmitting(true);
       const res = await submit({ kind: "inbound", vmKey, vmid, publish: built.publish, raw: built.raw, service });
       setSubmitting(false);
       if (res.ok) { onDone?.(res.result); return; }
-      if (isTimeoutResult(res)) { showTimeout(); return; }
-      /* 已經成功的那幾條要先讓呼叫端刷新，否則畫面上看不到它們；
-         同時從表單拿掉，重送才不會先撞上「此 port 已發布」 */
-      if (res.partialDone > 0) onChanged?.();
+      /* 已經成功的那幾條先從表單拿掉，逾時與一般失敗都要做：重送才不會先撞上
+         「此 port 已發布」。onChanged 只在下面兩條路徑擇一呼叫一次 */
       if (res.published?.length && !templateMode) {
         if (mode === "port_forward") {
           setFwdRows((rows) => {
@@ -599,6 +607,9 @@ export default function ConnectionDialog({
           });
         }
       }
+      if (isTimeoutResult(res)) { showTimeout(); return; }
+      /* 已經成功的那幾條要先讓呼叫端刷新，否則畫面上看不到它們 */
+      if (res.partialDone > 0) onChanged?.();
       setError(describeError(res.error));
       return;
     }
@@ -698,6 +709,9 @@ export default function ConnectionDialog({
   const machineField = (id, label, value, onPick, { exclude } = {}) => {
     const locked = editing || (fixedKey !== null && value === fixedKey);
     const options = vmNodes.filter((n) => n.key !== exclude);
+    /* 選過的機器暫時不在清單裡時，補一個停用的選項維持原本的 value，
+       否則瀏覽器會顯示清單第一台、使用者改選畫面上那台也不會觸發 change */
+    const showMissingOption = !locked && keyMissing(value);
     return (
       <div className={styles.field}>
         <label className={styles.fieldLabel} htmlFor={id}>{label}</label>
@@ -714,6 +728,11 @@ export default function ConnectionDialog({
             onChange={(e) => onPick(e.target.value)}
             disabled={nodesLoading}
           >
+            {showMissingOption && (
+              <option value={value} disabled>
+                {lastSeenNames[value] ?? value}
+              </option>
+            )}
             {/* 名稱（含擁有者）後面補機器來源，同名機器與老師開放的機器一眼可辨 */}
             {options.map((n) => (
               <option key={n.key} value={n.key}>
@@ -856,6 +875,12 @@ export default function ConnectionDialog({
                   </select>
                 </div>
               </div>
+              {domainZoneMissing && (
+                <span className={`${styles.hintLine} ${styles.hintWarn}`}>
+                  <MIcon name="warning" size={14} />
+                  {t("ConnectionDialog.domainZoneMissing", { domain: service.domain })}
+                </span>
+              )}
               {templateMode ? (
                 <span className={styles.fieldHint}>
                   {t("ConnectionDialog.templateHostnameHint", { example: fullDomain || previewTemplateHostname("app", selectedZone?.name) })}

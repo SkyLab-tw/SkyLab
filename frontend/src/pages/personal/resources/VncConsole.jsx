@@ -91,6 +91,10 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
   const pasteNoticeTimerRef = useRef(null);
   /* 使用者實際按著的修飾鍵（Ctrl／Shift／Alt 任一）；放開時叫醒等著開始打字的流程 */
   const modifiersHeldRef = useRef(false);
+  /* 上一個按鍵事件之後還按著的修飾鍵（Ctrl／Shift／Alt／Meta 的位元遮罩） */
+  const modifiersMaskRef = useRef(0);
+  /* 借焦點給接收框期間有修飾鍵放開：keyup 落在接收框上，noVNC 只聽畫布的 keyup 收不到 */
+  const modifierReleaseMissedRef = useRef(false);
   const releaseWaitersRef = useRef([]);
   /* 打字進度 { sent, total }；null 表示沒在打 */
   const [typing, setTyping] = useState(null);
@@ -147,8 +151,9 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
     try {
       if (fromShortcut) await waitForModifiersReleased(controller.signal);
       const rfb = vncRef.current?.rfb;
-      /* 等待與打字期間使用者的按鍵都被擋下（見下方），noVNC 沒收到 Ctrl／Shift 放開，這裡替它放開 */
-      releaseModifiers(rfb);
+      /* 等待與打字期間使用者的按鍵都被擋下（見下方），noVNC 沒收到 Ctrl／Shift 放開，這裡替它放開；
+         macOS 用 Cmd 貼上時 Meta 還按著，放開前先送一次 Control 當遮蔽鍵，免得機器打開開始功能表／總覽 */
+      releaseModifiers(rfb, { maskMeta: fromShortcut && detectMac() });
       await typeKeystrokes(rfb, strokes, {
         signal: controller.signal,
         onProgress: (sent, total) => {
@@ -205,12 +210,28 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
     };
     /* 每個按鍵事件都帶著「事件之後還按著哪些修飾鍵」，放開 Ctrl 的 keyup 其 ctrlKey 為 false */
     const trackModifiers = (event) => {
-      modifiersHeldRef.current = event.ctrlKey || event.shiftKey || event.altKey || event.metaKey;
-      if (!modifiersHeldRef.current) releaseWaiters();
+      const mask = (event.ctrlKey ? 1 : 0) | (event.shiftKey ? 2 : 0) | (event.altKey ? 4 : 0) | (event.metaKey ? 8 : 0);
+      /* 借焦點期間有修飾鍵從按著變成放開，那顆的 keyup 落在接收框上、noVNC 收不到；
+         記下來，等全部放開時補一次放開，免得逾時還焦點時還按著別顆、最後一顆放開時
+         只補得到那顆，前面放開的那顆卡在機器裡 */
+      if (document.activeElement === pasteCatcherRef.current && (modifiersMaskRef.current & ~mask) !== 0) {
+        modifierReleaseMissedRef.current = true;
+      }
+      modifiersMaskRef.current = mask;
+      modifiersHeldRef.current = mask !== 0;
+      if (!modifiersHeldRef.current) {
+        releaseWaiters();
+        /* 正在打字（貼上成功、等使用者放開修飾鍵）時 typeIntoMachine 會自己放開一次，這裡不重複 */
+        if (modifierReleaseMissedRef.current && !typingAbortRef.current) {
+          modifierReleaseMissedRef.current = false;
+          releaseModifiers(vncRef.current?.rfb, { maskMeta: detectMac() });
+        }
+      }
     };
     /* 切到別的視窗就收不到 keyup，當成已放開 */
     const onWindowBlur = () => {
       modifiersHeldRef.current = false;
+      modifiersMaskRef.current = 0;
       releaseWaiters();
     };
 
@@ -238,8 +259,8 @@ export default function VncConsole({ resource, frameRef, titleId, onClose }) {
         if (document.activeElement !== catcher) return;
         vncRef.current?.focus?.();
         /* 焦點借給接收框期間放開的修飾鍵落在接收框上，noVNC 只聽畫布的 keyup 收不到；
-           已放開就替機器放開，免得遠端以為修飾鍵還按著 */
-        if (!modifiersHeldRef.current) releaseModifiers(vncRef.current?.rfb);
+           還按著的等使用者放開時由 trackModifiers 補一次；這裡只處理全部都放開了的情況 */
+        if (!modifiersHeldRef.current) releaseModifiers(vncRef.current?.rfb, { maskMeta: detectMac() });
       }, PASTE_CATCH_TIMEOUT_MS);
     };
 

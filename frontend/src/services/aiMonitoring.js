@@ -40,9 +40,10 @@ export const AiMonitoringService = {
   listTemplateCalls(params) {
     const q = new URLSearchParams();
     buildRange(q, params);
-    if (params?.userId)    q.set("user_id",   params.userId);
-    if (params?.callType)  q.set("call_type", params.callType);
-    if (params?.preset)    q.set("preset",    params.preset);
+    if (params?.userId)     q.set("user_id",    params.userId);
+    if (params?.callType)   q.set("call_type",  params.callType);
+    if (params?.preset)     q.set("preset",     params.preset);
+    if (params?.modelName)  q.set("model_name", params.modelName);
     if (params?.status)    q.set("status",    params.status);
     if (params?.skip != null)  q.set("skip",  String(params.skip));
     if (params?.limit != null) q.set("limit", String(params.limit));

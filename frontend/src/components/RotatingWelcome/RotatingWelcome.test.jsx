@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 // 模擬 lazyLocaleBackend：只有已載入的語言能取到自己的翻譯，
 // 未載入的語言會像 fallbackLng 一樣退回繁體中文；loadLanguages 需測試手動放行才算載入完。
@@ -144,4 +144,27 @@ test("目前是英文時只載入缺的日文，並從英文開始輪播", async
   await advance(2500);
   expect(shown().getAttribute("lang")).toBe("ja");
   expect(shown().textContent).toBe("SkyLab へようこそ");
+});
+
+describe("RotatingWelcome React Compiler", () => {
+  test("RotatingWelcome 可被 React Compiler 編譯，不被整個略過", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const babelModule = await import("@babel/core");
+    const compilerModule = await import("babel-plugin-react-compiler");
+    const transformSync = babelModule.transformSync ?? babelModule.default?.transformSync;
+    const reactCompiler = compilerModule.default ?? compilerModule;
+    const sourcePath = path.join(path.dirname(fileURLToPath(import.meta.url)), "RotatingWelcome.jsx");
+    const events = [];
+    const logger = { logEvent: (_filename, event) => { events.push(event); } };
+    transformSync(fs.readFileSync(sourcePath, "utf8"), {
+      filename: "RotatingWelcome.jsx",
+      plugins: [[reactCompiler, { logger }]],
+      parserOpts: { plugins: ["jsx"] },
+      configFile: false,
+      babelrc: false,
+    });
+    expect(events.some((event) => event.kind === "CompileSuccess" && event.fnName === "RotatingWelcome")).toBe(true);
+  });
 });

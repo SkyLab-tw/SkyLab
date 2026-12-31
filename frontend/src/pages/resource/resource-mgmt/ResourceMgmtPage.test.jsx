@@ -51,13 +51,14 @@ vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: ({ childr
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
 vi.mock("../../../components/MachineKindBadge/MachineKindBadge", () => ({ default: () => null }));
 vi.mock("../../../components/PowerMenu/PowerMenu", () => ({
-  default: ({ items = [], onControl, onDeleteClick }) => (
+  default: ({ items = [], onControl, onDeleteClick, onConvertTemplate }) => (
     <div>
       {items.map((item) => (
         <button key={item.action} type="button" data-action={item.action} onClick={() => onControl(item.action)}>
           {item.label}
         </button>
       ))}
+      {onConvertTemplate && <button type="button" data-action="convert-template" onClick={onConvertTemplate}>convert-template</button>}
       {onDeleteClick && <button type="button" data-action="delete-row" onClick={onDeleteClick}>delete-row</button>}
     </div>
   ),
@@ -149,6 +150,35 @@ describe("ResourceMgmtPage expiry column", () => {
   });
 });
 
+describe("ResourceMgmtPage sessions failure", () => {
+  test("session load failure is announced once; repeated failures stay silent until a success", async () => {
+    mocks.listAll.mockResolvedValue([vm(101)]);
+    mocks.listAllSessions
+      .mockRejectedValueOnce(new Error("503"))
+      .mockRejectedValueOnce(new Error("503"))
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error("503"));
+    await renderPage();
+
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+    expect(mocks.toast.error).toHaveBeenCalledWith("ResourceMgmtPage.sessionsLoadFailed");
+
+    /* 持續失敗的背景重試不重複跳 */
+    await act(async () => { await refreshList(); });
+    await flush();
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+
+    /* 成功過一次後再失敗，才再提示一次 */
+    await act(async () => { await refreshList(); });
+    await flush();
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+
+    await act(async () => { await refreshList(); });
+    await flush();
+    expect(mocks.toast.error).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("ResourceMgmtPage deleting status", () => {
   test("刪除中的機器顯示翻譯好的「刪除中」，不顯示原始狀態字串", async () => {
     mocks.listAll.mockResolvedValueOnce([
@@ -158,6 +188,35 @@ describe("ResourceMgmtPage deleting status", () => {
 
     expect(rowOf("vm-101").textContent).toContain("ResourceMgmtPage.statusDeleting");
     expect(rowOf("vm-101").textContent).not.toContain("deleting");
+  });
+});
+
+describe("ResourceMgmtPage 轉成範本", () => {
+  async function openRowMenu(name) {
+    const menuBtn = rowOf(name).querySelector('button[aria-label="ResourceMgmtPage.powerControlTitle"]');
+    await act(async () => { menuBtn.click(); });
+    await flush();
+  }
+
+  test("個人機器有「轉成範本」動作", async () => {
+    mocks.listAll.mockResolvedValueOnce([
+      vm(101, { status: "running", machine_kind: "personal" }),
+    ]);
+    await renderPage();
+    await openRowMenu("vm-101");
+
+    expect(host.querySelector('button[data-action="convert-template"]')).not.toBeNull();
+  });
+
+  /* 快速練習的機器由練習整組回收，單台轉成範本會讓練習少一台（同「我的資源」） */
+  test("快速練習機沒有「轉成範本」動作", async () => {
+    mocks.listAll.mockResolvedValueOnce([
+      vm(301, { status: "running", machine_kind: "quick_practice" }),
+    ]);
+    await renderPage();
+    await openRowMenu("vm-301");
+
+    expect(host.querySelector('button[data-action="convert-template"]')).toBeNull();
   });
 });
 
@@ -628,6 +687,49 @@ describe("ResourceMgmtPage 批量操作", () => {
     expect(mocks.toast.error).toHaveBeenCalledWith("ResourceMgmtPage.batchFailedKeptToast");
     expect(host.querySelector('[data-testid="loading"]')).toBeNull();
     expect(mocks.listAll).toHaveBeenCalledTimes(2);
+    expect(rowBox("db").checked).toBe(true);
+    expect(rowBox("cache").checked).toBe(false);
+  });
+
+  test("全部成功：進行中另外勾選的保留，送出的取消勾選", async () => {
+    await renderWith(machines);
+    await click(rowBox("db"));
+    const pending = deferred();
+    mocks.batchActionInChunks.mockReturnValue(pending.promise);
+    await click(buttonByText("ResourceMgmtPage.actionStart"));
+    expect(mocks.batchActionInChunks).toHaveBeenCalledWith([102], "start", expect.any(Object));
+
+    /* 進行中再勾 web，之後才完成 */
+    await click(rowBox("web"));
+    await act(async () => {
+      pending.resolve({ total: 1, succeeded: 1, failed: 0, results: [{ vmid: 102, success: true }] });
+    });
+    await flush();
+
+    expect(rowBox("web").checked).toBe(true);
+    expect(rowBox("db").checked).toBe(false);
+  });
+
+  test("部分失敗：進行中另外勾選的與失敗的都保留，成功的取消勾選", async () => {
+    await renderWith(machines);
+    await click(rowBox("db"));
+    await click(rowBox("cache"));
+    const pending = deferred();
+    mocks.batchActionInChunks.mockReturnValue(pending.promise);
+    await click(buttonByText("ResourceMgmtPage.actionStart"));
+    expect(mocks.batchActionInChunks).toHaveBeenCalledWith([102, 103], "start", expect.any(Object));
+
+    /* 進行中再勾 web，之後才完成 */
+    await click(rowBox("web"));
+    await act(async () => {
+      pending.resolve({
+        total: 2, succeeded: 1, failed: 1,
+        results: [{ vmid: 102, success: false }, { vmid: 103, success: true }],
+      });
+    });
+    await flush();
+
+    expect(rowBox("web").checked).toBe(true);
     expect(rowBox("db").checked).toBe(true);
     expect(rowBox("cache").checked).toBe(false);
   });

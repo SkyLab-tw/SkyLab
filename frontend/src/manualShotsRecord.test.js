@@ -13,10 +13,6 @@ function makeFrameDir() {
   return dir;
 }
 
-function clipDirs() {
-  return new Set(fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("skylab-clip-")));
-}
-
 function fakePageAndCdp() {
   const cdp = {
     send: vi.fn(async () => {}),
@@ -74,22 +70,31 @@ describe("Recorder 的暫存影格目錄清理（L-006）", () => {
   });
 
   test("start() 在建立工作階段失敗時刪除剛建立的暫存目錄", async () => {
-    const before = clipDirs();
-    const page = {
-      mouse: {
-        move: vi.fn(async () => {
-          throw new Error("mouse unavailable");
-        }),
-      },
-      context: () => ({
-        newCDPSession: async () => {
-          throw new Error("should not be reached");
+    // 只檢查 start() 實際建立的那個目錄，不掃整個系統暫存目錄：
+    // 另一個行程同時錄製時，掃描前後差異會被別人的目錄干擾。
+    const mkdtemp = vi.spyOn(fs, "mkdtempSync");
+    try {
+      const page = {
+        mouse: {
+          move: vi.fn(async () => {
+            throw new Error("mouse unavailable");
+          }),
         },
-      }),
-    };
-    const rec = new Recorder(page);
-    await expect(rec.start()).rejects.toThrow("mouse unavailable");
-    expect([...clipDirs()].filter((name) => !before.has(name))).toEqual([]);
+        context: () => ({
+          newCDPSession: async () => {
+            throw new Error("should not be reached");
+          },
+        }),
+      };
+      const rec = new Recorder(page);
+      await expect(rec.start()).rejects.toThrow("mouse unavailable");
+      expect(mkdtemp).toHaveBeenCalledTimes(1);
+      const created = mkdtemp.mock.results[0].value;
+      expect(typeof created).toBe("string");
+      expect(fs.existsSync(created)).toBe(false);
+    } finally {
+      mkdtemp.mockRestore();
+    }
   });
 
   test("clips.mjs 在 clip.run 或 encode 失敗時用 finally 清理暫存目錄", () => {

@@ -7,7 +7,11 @@ import { AiPveLogService } from "../../services/aiPveLog";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...(await importOriginal()),
-  useTranslation: () => ({ t: (key) => key }),
+  // 帶參數的呼叫保留參數內容，測試才能驗證錯誤細節有真的被帶進訊息，
+  // 而不是只看得到翻譯 key。
+  useTranslation: () => ({
+    t: (key, options) => (options ? `${key}:${JSON.stringify(options)}` : key),
+  }),
 }));
 vi.mock("../../hooks/useToast", () => {
   const toast = { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() };
@@ -294,6 +298,71 @@ describe("AiPveChat SSH confirmation keeps a history the server accepts", () => 
       { role: "user", content: "VM 101 很慢" },
       { role: "user", content: "再試一次" },
     ]);
+  });
+
+  it("shows a connection failure without claiming the command ran when the continuation fails", async () => {
+    AiPveLogService.chat
+      .mockResolvedValueOnce(pendingResponse)
+      .mockRejectedValueOnce(new Error("HTTP 500"));
+    AiPveLogService.confirmSsh.mockResolvedValue({
+      command: "systemctl restart nginx",
+      exit_code: -1,
+      stdout: "",
+      stderr: "",
+      error: "Unable to connect to port 22 on 10.0.0.5",
+      blocked: false,
+    });
+
+    await send("VM 101 很慢");
+    await act(async () => button("AiPveChat.allowButton").click());
+
+    expect(AiPveLogService.chat).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain("Unable to connect to port 22 on 10.0.0.5");
+    expect(host.textContent).toContain("AiPveChat.commandFailed");
+    expect(host.textContent).not.toContain("AiPveChat.commandExecuted");
+    expect(host.textContent).not.toContain("AiPveChat.commandContinuationFailed");
+  });
+
+  it("still continues the conversation after a failed connection result", async () => {
+    AiPveLogService.chat
+      .mockResolvedValueOnce(pendingResponse)
+      .mockResolvedValueOnce({ reply: "連不上，換個方式查。", messages: [] });
+    AiPveLogService.confirmSsh.mockResolvedValue({
+      command: "systemctl restart nginx",
+      exit_code: -1,
+      stdout: "",
+      stderr: "",
+      error: "Unable to connect to port 22 on 10.0.0.5",
+      blocked: false,
+    });
+
+    await send("VM 101 很慢");
+    await act(async () => button("AiPveChat.allowButton").click());
+
+    expect(AiPveLogService.chat).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain("Unable to connect to port 22 on 10.0.0.5");
+    expect(host.textContent).not.toContain("AiPveChat.commandExecuted");
+    expect(host.textContent).toContain("連不上，換個方式查。");
+  });
+
+  it("keeps newlines and hash lines from command output as literal text", async () => {
+    AiPveLogService.chat
+      .mockResolvedValueOnce(pendingResponse)
+      .mockResolvedValueOnce({ reply: "磁碟空間正常。", messages: [] });
+    AiPveLogService.confirmSsh.mockResolvedValue({
+      command: "df -h",
+      exit_code: 0,
+      stdout: "Filesystem  Size\n# note\n/dev/sda1  20G",
+      stderr: "",
+    });
+
+    await send("VM 101 很慢");
+    await act(async () => button("AiPveChat.allowButton").click());
+
+    expect(AiPveLogService.chat).toHaveBeenCalledTimes(2);
+    const pre = host.querySelector("pre");
+    expect(pre).toBeTruthy();
+    expect(pre.textContent).toContain("Filesystem  Size\n# note\n/dev/sda1  20G");
   });
 
   it("sends the first message as messages, so it has no 2000 character limit", async () => {

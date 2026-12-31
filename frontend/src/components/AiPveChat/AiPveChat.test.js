@@ -41,9 +41,11 @@ describe("sanitizeAiPveContent", () => {
   });
 
   it("keeps text between two unterminated tool calls and drops both calls", () => {
-    const input = `< |tool_call>call:get_nodes{}
+    // 標記用字串相加組出來：< 與 | 之間沒有空白，和模型實際漏出的寫法一樣。
+    const open = "<" + "|tool_call>";
+    const input = `${open}call:get_nodes{}
 結論一
-< |tool_call>call:get_storage{"node":"pve1"}
+${open}call:get_storage{"node":"pve1"}
 結論二`;
     const out = sanitizeAiPveContent(input);
     expect(out).toBe(`結論一
@@ -51,6 +53,35 @@ describe("sanitizeAiPveContent", () => {
 結論二`);
     expect(out).not.toContain("get_nodes");
     expect(out).not.toContain("get_storage");
+  });
+
+  it("keeps both conclusions when two unterminated calls are separated by a line break", () => {
+    const open = "<" + "|tool_call>";
+    const out = sanitizeAiPveContent(
+      `${open}call:get_nodes{}\n結論一\n${open}call:get_storage{"node":"pve1"}\n結論二`,
+    );
+    expect(out).toContain("結論一");
+    expect(out).toContain("結論二");
+    expect(out).not.toContain("get_nodes");
+    expect(out).not.toContain("get_storage");
+  });
+
+  it("does not pair a lone closing marker with the next call and delete the text between them", () => {
+    const open = "<" + "|tool_call>";
+    const close = "<" + "tool_call|>";
+    const out = sanitizeAiPveContent(
+      `${open}call:get_nodes{}${close}結論一${open}call:get_storage{"node":"pve1"}${close}結論二`,
+    );
+    expect(out).toBe("結論一結論二");
+  });
+
+  it("removes two paired JSON tool calls and keeps the text around them", () => {
+    const open = "<" + "|tool_call>";
+    const close = "<" + "tool_call|>";
+    const out = sanitizeAiPveContent(
+      `${open}{"name":"a"}${close}中${open}{"name":"b"}${close}尾`,
+    );
+    expect(out).toBe("中尾");
   });
 
   it("removes a paired tool-call block without touching surrounding text", () => {
@@ -99,8 +130,11 @@ describe("SSH confirmation result description", () => {
     expect(isAiPveConfirmExecuted({ exit_code: 0 })).toBe(true);
     expect(isAiPveConfirmExecuted({ exit_code: null, stdout: "load 0.1" })).toBe(true);
     expect(isAiPveConfirmExecuted({ exit_code: null })).toBe(false);
+    // 後端連不上或逾時時回 exit_code -1 並帶 error：指令並沒有正常完成。
+    expect(isAiPveConfirmExecuted({ exit_code: -1, error: "Unable to connect to port 22" })).toBe(false);
     expect(isAiPveConfirmNotExecuted({ exit_code: null, error: "token 無效" })).toBe(true);
-    expect(isAiPveConfirmNotExecuted({ exit_code: 0, error: "逾時" })).toBe(false);
+    // -1 的失敗結果後端有存完成紀錄，仍要照常接續，不屬於權杖無效。
+    expect(isAiPveConfirmNotExecuted({ exit_code: -1, error: "逾時" })).toBe(false);
     expect(isAiPveConfirmNotExecuted({ exit_code: null, blocked: true, block_reason: "黑名單" })).toBe(false);
   });
 
@@ -114,6 +148,40 @@ describe("SSH confirmation result description", () => {
     expect(describeAiPveConfirmResult(
       { command: "", exit_code: null, error: "token 無效" }, t, "fallback",
     )).toContain("AiPveChat.commandNotExecuted");
+  });
+
+  it("describes a connection failure as not completed instead of executed", () => {
+    const described = describeAiPveConfirmResult({
+      command: "systemctl restart nginx",
+      exit_code: -1,
+      stdout: "",
+      stderr: "",
+      error: "Unable to connect to port 22 on 10.0.0.5",
+      blocked: false,
+    }, t, "fallback");
+    expect(described).toContain("AiPveChat.commandFailed");
+    expect(described).toContain("Unable to connect to port 22 on 10.0.0.5");
+    expect(described).not.toContain("AiPveChat.commandExecuted");
+  });
+
+  it("puts executed output in a fenced code block so Markdown markers survive", () => {
+    const described = describeAiPveConfirmResult({
+      command: "df -h",
+      exit_code: 0,
+      stdout: "Filesystem  Size\n# note\n/dev/sda1  20G",
+      stderr: "",
+    }, t, "fallback");
+    expect(described).toContain("```\nFilesystem  Size\n# note\n/dev/sda1  20G\n```");
+  });
+
+  it("uses a longer fence than the longest backtick run in the output", () => {
+    const described = describeAiPveConfirmResult({
+      command: "echo",
+      exit_code: 0,
+      stdout: "a ``` b",
+      stderr: "",
+    }, t, "fallback");
+    expect(described).toContain("````\na ``` b\n````");
   });
 });
 

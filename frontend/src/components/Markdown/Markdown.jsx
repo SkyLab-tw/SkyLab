@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown from "react-markdown";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
@@ -49,9 +49,11 @@ function SafeLink({ href, children }) {
   );
 }
 
-/* 使用者自己的模型（trusted）：外部連結可點，但開在新分頁，不把正在進行的對話換掉 */
-function TrustedLink({ href, children }) {
-  if (isFragmentHref(href)) return <a href={href}>{children}</a>;
+/* 使用者自己的模型（trusted）：外部連結可點，但開在新分頁，不把正在進行的對話換掉。
+   頁內錨點要把 remark-gfm 放在註腳編號上的 id、aria-*、data-footnote-ref 等屬性
+   一併帶上，文末返回箭頭才找得到目標；node 是 react-markdown 的內部屬性，不外傳 */
+function TrustedLink({ href, children, node: _node, ...rest }) {
+  if (isFragmentHref(href)) return <a href={href} {...rest}>{children}</a>;
   if (isInternalHref(href)) return <a href={href}>{children}</a>;
   return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
 }
@@ -83,6 +85,30 @@ const SAFE_COMPONENTS = { a: SafeLink };
 const TRUSTED_COMPONENTS = { a: TrustedLink };
 const NO_IMAGES = ["img"];
 
+/* 註腳區標題的 id 是固定值 footnote-label，不受 clobberPrefix 處理，同一頁多則
+   回覆會重複；把標題 id 與註腳編號上的 aria-describedby 一併加上實例前綴，
+   讓兩個 id 都不重複、對應關係也不變 */
+function prefixFootnoteLabel(prefix) {
+  return () => (tree) => {
+    const walk = (node) => {
+      if (node?.type === "element" && node.properties) {
+        if (node.properties.id === "footnote-label") node.properties.id = `${prefix}footnote-label`;
+        /* 註腳編號上的 ariaDescribedBy 指向這個標題，值是陣列；
+           統一改掉所有值等於 footnote-label 的非 id 屬性 */
+        for (const [key, value] of Object.entries(node.properties)) {
+          if (key === "id") continue;
+          if (value === "footnote-label") node.properties[key] = `${prefix}footnote-label`;
+          else if (Array.isArray(value)) {
+            node.properties[key] = value.map((item) => (item === "footnote-label" ? `${prefix}footnote-label` : item));
+          }
+        }
+      }
+      if (Array.isArray(node?.children)) node.children.forEach(walk);
+    };
+    walk(tree);
+  };
+}
+
 /**
  * AI 回覆的 markdown：內建 AI 助手、PVE 診斷助手、AI API 聊天共用同一份渲染與樣式，
  * 清單符號、程式碼、表格、引用在三處長得一樣，不要在頁面裡再寫一套。
@@ -103,13 +129,17 @@ const NO_IMAGES = ["img"];
 export default function Markdown({ children, variant = "compact", trusted = false, copyCode = false, components, className = "" }) {
   const links = trusted ? TRUSTED_COMPONENTS : SAFE_COMPONENTS;
   const base = copyCode ? { ...links, pre: CODE_BLOCKS[variant] ?? CODE_BLOCKS.compact } : links;
+  /* 同一頁可能同時渲染多則回覆（AI API 聊天），註腳 id 必須每個實例不同，
+     否則第二則回覆的錨點會跳到第一則；useId 帶冒號，去掉非英數字元再當前綴 */
+  const instancePrefix = `${useId().replace(/[^a-zA-Z0-9]/g, "")}-`;
   return (
     <div className={[styles.markdown, styles[variant], className].filter(Boolean).join(" ")}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
-        /* remark-rehype 已給註腳 id 與錨點加過 user-content- 前綴，rehype-sanitize
+        remarkRehypeOptions={{ clobberPrefix: instancePrefix }}
+        /* remark-rehype 已給註腳 id 與錨點加過前綴，rehype-sanitize
            再加一次會讓目標 id 變成雙前綴、和錨點對不上，所以這裡不加第二次 */
-        rehypePlugins={[[rehypeSanitize, { ...defaultSchema, clobberPrefix: "" }]]}
+        rehypePlugins={[prefixFootnoteLabel(instancePrefix), [rehypeSanitize, { ...defaultSchema, clobberPrefix: "" }]]}
         disallowedElements={trusted ? undefined : NO_IMAGES}
         components={components ? { ...base, ...components } : base}
       >

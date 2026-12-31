@@ -94,18 +94,20 @@ export function settleDroppedNodes(nodes, droppedIds, { gap = NODE_GAP, movable 
  *
  * @param {Array} nodes 畫布上所有節點（固定的節點已是新的位置與尺寸）
  * @param {Iterable<string>} fixedIds 不動、要讓位給它的節點
- * @param {{ gap?: number }} [options]
+ * @param {{ gap?: number, touchGap?: number }} [options]
+ *   touchGap：多近就算被蓋住、要推開（預設等於 gap）；設 0 時只在真的重疊才推，
+ *   推開後仍用 gap 找新位置
  * @returns {Map<string, { x: number, y: number }>} 要挪的節點 → 新位置
  */
-export function makeRoomFor(nodes, fixedIds, { gap = NODE_GAP } = {}) {
+export function makeRoomFor(nodes, fixedIds, { gap = NODE_GAP, touchGap = gap } = {}) {
   const topLevel = nodes.filter((node) => !node.parentId && !node.hidden);
   const rects = new Map(topLevel.map((node) => [node.id, { ...sizeOf(node), x: node.position.x, y: node.position.y }]));
   const settled = new Set([...fixedIds].filter((id) => rects.has(id)));
   const queue = [...settled];
   const moves = new Map();
   const tooClose = (a, b) => (
-    a.x + SPACING_EPSILON < b.x + b.w + gap && b.x - gap + SPACING_EPSILON < a.x + a.w
-    && a.y + SPACING_EPSILON < b.y + b.h + gap && b.y - gap + SPACING_EPSILON < a.y + a.h
+    a.x + SPACING_EPSILON < b.x + b.w + touchGap && b.x - touchGap + SPACING_EPSILON < a.x + a.w
+    && a.y + SPACING_EPSILON < b.y + b.h + touchGap && b.y - touchGap + SPACING_EPSILON < a.y + a.h
   );
   while (queue.length) {
     const pusher = rects.get(queue.shift());
@@ -124,13 +126,6 @@ export function makeRoomFor(nodes, fixedIds, { gap = NODE_GAP } = {}) {
   return moves;
 }
 
-/**
- * 給 onNodeDragStop 用：畫布上的節點以拖曳結束時的最終位置為準（store 可能還慢一拍），算出要挪的。
- * @param {Array} canvasNodes 畫布上所有節點（rfInstance.getNodes() 或頁面的 nodes state）
- * @param {Array} draggedNodes onNodeDragStop 給的拖曳節點
- * @returns {{ moves: Map<string, {x: number, y: number}>, dragged: Array }}
- *   moves 給 applyMoves 套到畫布；dragged 是挪好位置的拖曳節點（存佈局用）
- */
 /* expandParent 的子節點往左／上拖出父框時，React Flow 會把畫布上的子節點夾到 0
    並把父框往左／上移；onNodeDragStop 給的 position 卻仍是相對於移動前父框算出來的負值，
    套到已經移過的父框上會多減一次位移。畫布位置若已等於把負值夾到 0 的結果，代表那次
@@ -147,6 +142,13 @@ function draggedPosition(canvasNode, draggedNode) {
   };
 }
 
+/**
+ * 給 onNodeDragStop 用：畫布上的節點以拖曳結束時的最終位置為準（store 可能還慢一拍），算出要挪的。
+ * @param {Array} canvasNodes 畫布上所有節點（rfInstance.getNodes() 或頁面的 nodes state）
+ * @param {Array} draggedNodes onNodeDragStop 給的拖曳節點
+ * @returns {{ moves: Map<string, {x: number, y: number}>, dragged: Array }}
+ *   moves 給 applyMoves 套到畫布；dragged 是挪好位置的拖曳節點（存佈局用）
+ */
 export function settleDraggedNodes(canvasNodes, draggedNodes, options) {
   const canvasById = new Map((canvasNodes ?? []).map((node) => [node.id, node]));
   const finalById = new Map((draggedNodes ?? []).map((node) => {

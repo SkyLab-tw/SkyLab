@@ -60,10 +60,34 @@ test("member summary does not pluralise the student count on its own", () => {
   expect(t("UserGroups.memberSummary", { count: 1, students: 2 })).toBe("Members: 1 · Students: 2");
 });
 
+test("label-style counts given without a count never render a plural noun when the value is 1", () => {
+  expect(i18n.getFixedT("en", "teaching")("ClassWorkspacePage.subtitleTemplate", { students: 1, weeks: 1, schedule: "Mon 09:00" }))
+    .toBe("Students: 1 · Sessions: 1 · Mon 09:00");
+  expect(i18n.getFixedT("en", "teaching")("ClassSetupPage.addedStudentsMsg", { added: 1, problems: "P" }))
+    .toBe("Students added: 1; P. Fix or remove these accounts in the box before continuing");
+  expect(i18n.getFixedT("en", "login")("SetupPage.proxmoxSaved", { nodes: 1, storages: 1 }))
+    .toBe("PVE connection created. Synced — nodes: 1, storages: 1");
+  expect(i18n.getFixedT("en", "system")("SettingsPage.toastSyncComplete", { nodes: 1, storage: 1 }))
+    .toBe("Sync complete: nodes: 1, storage: 1");
+  expect(i18n.getFixedT("en", "system")("SettingsPage.toastSyncPartial", { nodes: 1, storage: 1, warnings: "n1" }))
+    .toBe("Sync complete: nodes: 1, storage: 1, but storage could not be read for the following nodes:\nn1");
+  expect(i18n.getFixedT("en", "ai")("AiApiPage.recordsPaginationInfo", { total: 1 })).toBe("Records: 1");
+  expect(i18n.getFixedT("en", "ai")("AiApiPage.recordsPaginationInfo", { total: 5 })).toBe("Records: 5");
+});
+
 test("the background jobs page uses the same name as the sidebar entry", () => {
   expect(i18n.getFixedT("en", "system")("JobsPage.pageTitle")).toBe("Background Jobs");
   expect(i18n.getFixedT("en", "system")("JobsPage.loading")).toBe("Loading background jobs...");
   expect(i18n.getFixedT("en", "common")("UserGuide.jobs.title")).toBe("Background Jobs");
+});
+
+test("the English class-management manual uses Ready for class for the active filter", () => {
+  const manual = fs.readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), "../../../website/manual/class-management.md"),
+    "utf8",
+  );
+  expect(manual).toContain("- **Ready for class** — the class is active.");
+  expect(manual).not.toContain("Ready to teach");
 });
 
 test("the English manual calls the page Background Jobs too", () => {

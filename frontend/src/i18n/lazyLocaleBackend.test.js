@@ -1,6 +1,6 @@
 import i18next from "i18next";
 import { describe, expect, test } from "vitest";
-import { loadLazyLocale } from "./index";
+import { LAZY_LOCALE_RETRY_OPTIONS, loadLazyLocale } from "./index";
 
 function callLoadLazyLocale(load) {
   return new Promise((resolve) => {
@@ -36,7 +36,7 @@ describe("loadLazyLocale", () => {
   });
 });
 
-async function createInstanceWithLoader(loader) {
+async function createInstanceWithLoader(loader, { lng = "zh-TW" } = {}) {
   const instance = i18next.createInstance();
   await instance
     .use({
@@ -51,15 +51,14 @@ async function createInstanceWithLoader(loader) {
       },
     })
     .init({
-      lng: "zh-TW",
+      lng,
       fallbackLng: "zh-TW",
       supportedLngs: ["zh-TW", "en", "ja"],
       ns: ["common"],
       defaultNS: "common",
       partialBundledLanguages: true,
       resources: { "zh-TW": { common: { greeting: "你好" } } },
-      maxRetries: 2,
-      retryTimeout: 1,
+      ...LAZY_LOCALE_RETRY_OPTIONS,
     });
   return instance;
 }
@@ -97,5 +96,27 @@ describe("lazyLocaleBackend 重試", () => {
 
     expect(attempts).toBe(4);
     expect(instance.t("greeting")).toBe("Hello");
+  });
+
+  test("重試選項維持在短等待範圍內，避免載不到時長時間白畫面", () => {
+    expect(LAZY_LOCALE_RETRY_OPTIONS).toEqual({ maxRetries: 2, retryTimeout: 300 });
+  });
+
+  test("初始語言載入一直失敗時，init 2 秒內完成且文字退回預設語言", async () => {
+    let attempts = 0;
+    const start = performance.now();
+    const instance = await createInstanceWithLoader(
+      () => {
+        attempts += 1;
+        return Promise.reject(new Error("chunk failed"));
+      },
+      { lng: "en" },
+    );
+    const elapsed = performance.now() - start;
+
+    // 1 次嘗試＋2 次重試（等 300＋600 毫秒），不該等到 i18next 預設值的約 10.9 秒
+    expect(attempts).toBe(3);
+    expect(elapsed).toBeLessThan(2000);
+    expect(instance.t("greeting")).toBe("你好");
   });
 });

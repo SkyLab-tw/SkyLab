@@ -180,7 +180,7 @@ function JobNameCell({ job, onOpen }) {
           {KIND_LABELS[job.kind] ?? job.kind}
           {job.updated_at && <> · {formatShortDateTime(job.updated_at)}</>}
         </div>
-        {ACTIVE_STATUSES.has(job.status) && <Progress value={job.progress} className={styles.progressFolded} />}
+        {ACTIVE_STATUSES.has(job.status) && job.progress != null && <Progress value={job.progress} className={styles.progressFolded} />}
       </div>
     );
   }

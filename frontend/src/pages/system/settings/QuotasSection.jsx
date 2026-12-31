@@ -60,7 +60,7 @@ function formatUser(user) {
 }
 
 /* ── 可搜尋的使用者選擇欄位 ───────────────────────────────────────────── */
-function UserPicker({ users, loading, value, onChange }) {
+function UserPicker({ users, loading, value, onChange, truncated = false, loaded, total }) {
   const { t } = useTranslation("system");
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
@@ -131,12 +131,19 @@ function UserPicker({ users, loading, value, onChange }) {
           </ul>
         )}
       </div>
+      {/* 帳號超過單次載入上限時固定說明：挑不到的帳號不在已載入清單裡，
+          不要讓管理員以為搜尋不到就代表帳號不存在 */}
+      {truncated && (
+        <p className={styles.hint}>
+          {t("users.listAllTruncated", { ns: "services", loaded, total })}
+        </p>
+      )}
     </div>
   );
 }
 
 /* ── 新增／編輯個人覆寫 ───────────────────────────────────────────────── */
-function QuotaDialog({ mode, quota, candidates, loadingUsers, defaults, defaultsError = null, onRetryDefaults, closing = false, onClose, onSaved }) {
+function QuotaDialog({ mode, quota, candidates, loadingUsers, usersTruncated = false, usersLoaded, usersTotal, defaults, defaultsError = null, onRetryDefaults, closing = false, onClose, onSaved }) {
   const { t } = useTranslation("system");
   const toast = useToast();
   const NUMBER_FIELDS = useNumberFields();
@@ -228,6 +235,9 @@ function QuotaDialog({ mode, quota, candidates, loadingUsers, defaults, defaults
               loading={loadingUsers}
               value={userId}
               onChange={setUserId}
+              truncated={usersTruncated}
+              loaded={usersLoaded}
+              total={usersTotal}
             />
           )}
 
@@ -451,13 +461,16 @@ export default function QuotasSection({ onDirtyChange }) {
   useEffect(() => {
     if (loadFailedMessage) toast.error(loadFailedMessage);
   }, [loadFailedMessage, toast]);
-  /* 使用者清單失敗也要提示：挑選器可能只剩舊資料或空清單，
-     超過載入上限時清單不完整，管理員至少要知道不能直接下結論 */
+  /* 使用者清單失敗也要提示：挑選器可能只剩舊資料或空清單。
+     截斷（超過單次載入上限）不再算失敗：挑選器照常顯示已載入的帳號，
+     並在 UserPicker 下固定說明只涵蓋已載入的帳號 */
   const usersFailedMessage = useLoadFailureMessage(usersQuery, t("Error.generic", { ns: "common" }));
   useEffect(() => {
     if (usersFailedMessage) toast.error(usersFailedMessage);
   }, [usersFailedMessage, toast]);
-  const users = usersQuery.data ?? EMPTY;
+  const users = usersQuery.data?.data ?? EMPTY;
+  const usersTruncated = usersQuery.data?.truncated === true;
+  const usersTotal = typeof usersQuery.data?.count === "number" ? usersQuery.data.count : users.length;
   /* 首載失敗後切回視窗重抓時挑選器不閃回載入中（沒資料時 v5 每次重抓（切回視窗）都把 status 改回 pending、清掉 error） */
   const loadingUsers = useQueryView(usersQuery).loading;
 
@@ -550,6 +563,9 @@ export default function QuotasSection({ onDirtyChange }) {
           quota={dialogPresence.item.quota}
           candidates={candidates}
           loadingUsers={loadingUsers}
+          usersTruncated={usersTruncated}
+          usersLoaded={users.length}
+          usersTotal={usersTotal}
           defaults={globalQuota}
           defaultsError={globalLoad.error}
           onRetryDefaults={() => globalLoad.retry()}

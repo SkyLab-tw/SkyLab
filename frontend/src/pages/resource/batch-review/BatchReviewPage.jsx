@@ -235,13 +235,15 @@ export default function BatchReviewPage() {
   /* 切換列時詳情欄捲回頂端，避免殘留上一筆的捲動位置 */
   const detailScrollRef = useRef(null);
   const detailPaneRef = useRef(null);
+  /* 視窗小於 992px 時版面是單欄，詳情排在整份清單後面、也不會自己捲動，
+     選取後要把詳情捲進畫面，否則只有列的底色變了、核准鈕還在清單最底下 */
+  const scrollDetailIntoView = () => {
+    if (!window.matchMedia?.("(max-width: 991.98px)")?.matches) return;
+    detailPaneRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  };
   useEffect(() => {
     detailScrollRef.current?.scrollTo({ top: 0 });
-    /* 視窗小於 992px 時版面是單欄，詳情排在整份清單後面、也不會自己捲動，
-       選取後要把詳情捲進畫面，否則只有列的底色變了、核准鈕還在清單最底下 */
-    if (selectedId && window.matchMedia?.("(max-width: 991.98px)")?.matches) {
-      detailPaneRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
-    }
+    if (selectedId) scrollDetailIntoView();
   }, [selectedId]);
   const [comment, setComment] = useState("");
   const [reviewing, setReviewing] = useState(false);
@@ -468,11 +470,14 @@ export default function BatchReviewPage() {
                     className={`${styles.row} ${selected?.id === row.id ? styles.rowActive : ""}`}
                     data-guide="batch-review-row"
                     onClick={() => {
-                      /* 再點目前這一列選取沒變，備註不能被清空；只有換到別列才清 */
-                      if (row.id !== selectedId) {
-                        setSelectedId(row.id);
-                        setComment("");
+                      /* 再點目前這一列選取沒變：備註不能被清空，effect 也不會再跑，
+                         窄版要直接捲回詳情，否則看完捲回清單後再點也不會捲過去 */
+                      if (row.id === selectedId) {
+                        scrollDetailIntoView();
+                        return;
                       }
+                      setSelectedId(row.id);
+                      setComment("");
                     }}
                   >
                     <div className={styles.rowIcon}>

@@ -43,29 +43,53 @@ function sameConversation(a, b) {
 
 /* 依對話 id 合併本分頁與儲存處的兩份紀錄，以最後一次成功同步的內容為基準：
    只套用本分頁新增、修改與刪除的對話；本分頁沒動過的對話採儲存處的版本，
-   儲存處多出來的對話（其他分頁新增）保留、被其他分頁刪掉的也不會被舊快照寫回。 */
+   儲存處多出來的對話（其他分頁新增）保留、被其他分頁刪掉的也不會被舊快照寫回。
+   兩邊都改過同一段對話時，訊息依 id 取聯集再依時間排序（介面沒有刪除單則訊息，
+   取聯集不會復活已刪內容），標題與模型以本分頁有改的為準。
+   目前選取的對話是各分頁自己的狀態：activeId 一律保留本分頁的值，不看儲存處，
+   只有指向的對話已被其他分頁刪掉時才改成 null。 */
+function unionMessages(storedMessages, currentMessages) {
+  const byId = new Map();
+  for (const message of storedMessages) if (!byId.has(message.id)) byId.set(message.id, message);
+  for (const message of currentMessages) byId.set(message.id, message);
+  return [...byId.values()].sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
+}
+
+function mergeConversation(base, current, stored) {
+  if (sameConversation(base, current)) return stored;
+  if (sameConversation(base, stored)) return current;
+  return {
+    id: current.id,
+    title: current.title !== base.title ? current.title : stored.title,
+    model: current.model !== base.model ? current.model : stored.model,
+    messages: unionMessages(stored.messages, current.messages),
+  };
+}
+
 function mergeChatHistories(baseline, current, stored) {
   const baselineById = new Map(baseline.conversations.map((item) => [item.id, item]));
   const storedById = new Map(stored.conversations.map((item) => [item.id, item]));
   const result = [];
   for (const item of current.conversations) {
     const base = baselineById.get(item.id);
-    if (base && sameConversation(base, item)) {
-      const storedItem = storedById.get(item.id);
-      if (storedItem) result.push(storedItem);
-      // 其他分頁刪掉、本分頁沒動過：不寫回
-    } else {
-      result.push(item);
+    const storedItem = storedById.get(item.id);
+    if (!storedItem) {
+      // 其他分頁刪掉、本分頁沒動過：不寫回；本分頁改過或新增的仍保留
+      if (!base || !sameConversation(base, item)) result.push(item);
+      continue;
     }
+    if (!base) {
+      result.push({ ...item, messages: unionMessages(storedItem.messages, item.messages) });
+      continue;
+    }
+    result.push(mergeConversation(base, item, storedItem));
   }
   const currentIds = new Set(current.conversations.map((item) => item.id));
   for (const item of stored.conversations) {
     if (!currentIds.has(item.id) && !baselineById.has(item.id)) result.push(item);
   }
   const inResult = (id) => result.some((item) => item.id === id);
-  const activeId = current.activeId !== baseline.activeId
-    ? (current.activeId == null || inResult(current.activeId) ? current.activeId : result[0]?.id ?? null)
-    : (stored.activeId == null || inResult(stored.activeId) ? stored.activeId : result[0]?.id ?? null);
+  const activeId = current.activeId == null || inResult(current.activeId) ? current.activeId : null;
   return { conversations: result, activeId };
 }
 
@@ -168,6 +192,9 @@ function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
   /* 送出失敗的 catch 抓不到最新串流狀態，另記一份供中斷時保留已顯示的文字 */
   const streamedReplyRef = useRef("");
   const chatRequestRef = useRef(null);
+  /* 送出當下鎖定的目標對話：串流期間畫面可能被其他分頁的變更影響，
+     存回覆時一律用這份 id 與模型，不看當下 render 的 conversation */
+  const sendTargetRef = useRef(null);
   const inputRef = useRef(null);
   const logRef = useRef(null);
   const followReplyRef = useRef(true);
@@ -248,7 +275,10 @@ function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
   }, [conversations, activeId, userId]);
 
   /* 其他分頁寫入後同步清單；本分頁還有沒存進去的變更時不直接採用，
-     交給上面的存檔效果重讀合併，避免用舊快照蓋掉另一邊的對話 */
+     交給上面的存檔效果重讀合併，避免用舊快照蓋掉另一邊的對話。
+     目前選取的對話是各分頁自己的狀態：只同步 conversations，activeId 保留
+     本分頁目前的值（新對話的 null 也是），只有指向的對話已被其他分頁刪掉
+     時才改成 null；草稿留在元件狀態，不受影響 */
   useEffect(() => {
     if (!userId) return;
     const onStorage = (event) => {
@@ -256,9 +286,11 @@ function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
       if (lastSavedRef.current.conversations !== conversations || lastSavedRef.current.activeId !== activeId) return;
       let stored;
       try { stored = loadChatHistory(userId); } catch { return; }
-      lastSavedRef.current = { conversations: stored.conversations, activeId: stored.activeId };
+      const nextActiveId = activeId == null
+        || stored.conversations.some((item) => item.id === activeId) ? activeId : null;
+      lastSavedRef.current = { conversations: stored.conversations, activeId: nextActiveId };
       setConversations(stored.conversations);
-      setActiveId(stored.activeId);
+      if (nextActiveId !== activeId) setActiveId(nextActiveId);
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
@@ -329,16 +361,27 @@ function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
   }
 
   function saveReply(userMessage, reply, stopped = false) {
-    const target = conversation ?? createConversation(model);
-    const updated = {
-      ...target, model, title: target.title || userMessage.content.replace(/\s+/g, " ").slice(0, 40),
-      messages: [...target.messages, userMessage, {
-        id: randomUuid(), role: "assistant", content: reply, model, createdAt: new Date().toISOString(),
-        ...(stopped ? { stopped: true } : {}),
-      }],
+    const targetInfo = sendTargetRef.current;
+    const fallback = targetInfo ? null : (conversation ?? createConversation(model));
+    const targetId = targetInfo?.id ?? fallback.id;
+    const base = targetInfo?.base ?? fallback;
+    const replyModel = targetInfo?.model ?? model;
+    const replyMessage = {
+      id: randomUuid(), role: "assistant", content: reply, model: replyModel,
+      createdAt: new Date().toISOString(), ...(stopped ? { stopped: true } : {}),
     };
-    setConversations((items) => [updated, ...items.filter((item) => item.id !== target.id)]);
-    setActiveId(target.id);
+    /* 在 updater 裡以最新 items 的那段對話加上新訊息：串流期間其他分頁
+       寫入的變更若已同步進來，就不會被送出當時的舊物件整段覆寫 */
+    setConversations((items) => {
+      const target = items.find((item) => item.id === targetId) ?? base;
+      const updated = {
+        ...target, model: replyModel,
+        title: target.title || userMessage.content.replace(/\s+/g, " ").slice(0, 40),
+        messages: [...target.messages, userMessage, replyMessage],
+      };
+      return [updated, ...items.filter((item) => item.id !== targetId)];
+    });
+    setActiveId(targetId);
   }
 
   async function send(event) {
@@ -348,6 +391,9 @@ function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
     followReplyRef.current = true;
     setShowJump(false);
     const userMessage = { id: randomUuid(), role: "user", content, createdAt: new Date().toISOString() };
+    /* 新對話先建立好目標 id，串流期間其他分頁的變更都不影響這次存回哪一段 */
+    const targetConversation = conversation ?? createConversation(model);
+    sendTargetRef.current = { id: targetConversation.id, base: targetConversation, model };
     const controller = new AbortController();
     chatRequestRef.current = controller;
     setPending(userMessage);
@@ -397,7 +443,7 @@ function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
     chatRequestRef.current.abort();
     chatRequestRef.current = null;
     // 已經吐出看得到的字才存成（標「已停止」的）回覆；只有思考內容或還沒開始，問題放回輸入框
-    const visibleReply = stripThinkingContent(streamedReply, model).trim();
+    const visibleReply = stripThinkingContent(streamedReplyRef.current, sendTargetRef.current?.model ?? model).trim();
     if (visibleReply) saveReply(pending, visibleReply, true);
     else setDraft(pending.content);
     focusAfterReplyRef.current = true;

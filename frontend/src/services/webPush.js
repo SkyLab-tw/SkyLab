@@ -93,6 +93,27 @@ export async function getCurrentSubscription() {
   }
 }
 
+/** 只查詢既有的 Service Worker 註冊，不註冊新的；不支援時回 null */
+async function getExistingRegistration() {
+  if (!isPushSupported()) return null;
+  try {
+    return await navigator.serviceWorker.getRegistration(SW_URL);
+  } catch {
+    return null;
+  }
+}
+
+/** 只從既有註冊查推播訂閱：退訂時不該讓沒註冊過的人先註冊 Service Worker */
+async function getExistingSubscription() {
+  const registration = await getExistingRegistration();
+  if (!registration) return null;
+  try {
+    return await registration.pushManager.getSubscription();
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 訂閱推播並回報後端。回傳：
  *   "subscribed"   成功
@@ -147,7 +168,7 @@ export async function subscribePush() {
 
 /** 退訂：先通知後端刪除，再解除瀏覽器端訂閱。任一步失敗都不丟例外。 */
 export async function unsubscribePush() {
-  const subscription = await getCurrentSubscription();
+  const subscription = await getExistingSubscription();
   if (!subscription) return false;
   try {
     await removeSubscription(subscription.endpoint);

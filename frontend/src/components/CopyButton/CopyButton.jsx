@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import MIcon from "../MIcon";
 import { useToast } from "../../hooks/useToast";
+import { copyText } from "../../utils/copyText";
 import styles from "./CopyButton.module.scss";
 
 const COPIED_MS = 2000;
@@ -27,12 +28,17 @@ export default function CopyButton({ text, label, tone = "default", className = 
   useEffect(() => () => clearTimeout(timerRef.current), []);
 
   async function copy() {
+    let copied = false;
     try {
-      await navigator.clipboard.writeText(typeof text === "function" ? text() : text);
+      copied = await copyText(typeof text === "function" ? text() : text);
+    } catch {
+      copied = false;
+    }
+    if (copied) {
       setCopied(true);
       clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => setCopied(false), COPIED_MS);
-    } catch {
+    } else {
       toast.error(t("CopyButton.failed"));
     }
   }

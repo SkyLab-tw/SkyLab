@@ -31,9 +31,36 @@ import {
   useResourceDetailCacheUpdater,
 } from "../../../../../queries/resourceDetail";
 
+/* 與後端比對公鑰的規則一致：只看「類型 + base64」，忽略選項前綴與尾端註解。
+   找不到已知類型（註解行、格式異常）時以整行當識別值，不去解析金鑰本體 */
+const KEY_TYPES = new Set([
+  "ssh-ed25519",
+  "ssh-rsa",
+  "ssh-dss",
+  "ecdsa-sha2-nistp256",
+  "ecdsa-sha2-nistp384",
+  "ecdsa-sha2-nistp521",
+  "sk-ssh-ed25519@openssh.com",
+  "sk-ecdsa-sha2-nistp256@openssh.com",
+  "ssh-ed25519-cert-v01@openssh.com",
+  "ssh-rsa-cert-v01@openssh.com",
+  "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+  "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+  "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+  "sk-ssh-ed25519-cert-v01@openssh.com",
+  "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+]);
+
 function keyIdentity(key) {
-  const parts = String(key).trim().split(/\s+/);
-  return parts.slice(0, 2).join(" ");
+  const stripped = String(key ?? "").trim();
+  if (!stripped || stripped.startsWith("#")) return stripped;
+  const parts = stripped.split(/\s+/);
+  for (let index = 0; index < parts.length; index += 1) {
+    if (KEY_TYPES.has(parts[index]) && index + 1 < parts.length) {
+      return `${parts[index]} ${parts[index + 1]}`;
+    }
+  }
+  return stripped;
 }
 
 /**
@@ -224,9 +251,10 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
       toast.success(res.message);
       await reloadAfterChange();
     } catch (err) {
-      if (err?.timeout || err?.status === 408) {
+      if (err?.timeout || err?.status === 408 || err?.status === 504) {
         /* 逾時不代表失敗：後端可能還在等機器重開，密碼已寫入、只是回應還沒回來。
-           關掉對話框避免重按（會撞到還在占用的租約），改提示稍後到總覽確認並重抓 */
+           代理逾時回 504 也是同一種情況。關掉對話框避免重按（會撞到還在占用的租約），
+           改提示稍後到總覽確認並重抓 */
         setShowPassword(false);
         toast.warning(t("CredentialsCard.resetTimeout"));
         await reloadAfterChange();
@@ -326,6 +354,11 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
   }
 
   const platformIdentity = info?.platform_public_key ? keyIdentity(info.platform_public_key) : null;
+  /* 註解行與空行不是金鑰：後端為了重寫檔案會原樣保留它們，介面上不列出來 */
+  const visibleKeys = (info?.authorized_keys ?? []).filter((key) => {
+    const trimmed = String(key).trim();
+    return trimmed && !trimmed.startsWith("#");
+  });
   const requiresRunning = info?.requires_running && !info?.running;
   const passwordResetBlocked = info?.supports_password_reset === false;
   const overviewLinkKey = info?.has_login_password
@@ -460,11 +493,11 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
             {!requiresRunning && (
             <div className={styles.rowStack}>
               <span className={styles.factLabel}>{t("CredentialsCard.authorizedKeysLabel")}</span>
-              {info.authorized_keys.length === 0 ? (
+              {visibleKeys.length === 0 ? (
                 <p className={styles.mutedText}>{t("CredentialsCard.noKeys")}</p>
               ) : (
                 <div className={styles.keyList}>
-                  {info.authorized_keys.map((key) => {
+                  {visibleKeys.map((key) => {
                     const isPlatform = platformIdentity && keyIdentity(key) === platformIdentity;
                     return (
                       <div key={key} className={styles.keyItem}>

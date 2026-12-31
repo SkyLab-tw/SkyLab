@@ -135,9 +135,10 @@
   transition: opacity 0.5s var(--ease);
 }
 
-/* 前蓋固定 120px，扣內距後內容只剩 94px：名稱最多兩行、說明只留一行，
+/* 前蓋固定 120px，扣內距後內容只剩 94px：名稱最多兩行、說明與規格都只留一行，
    否則長名稱會把說明壓縮成半截字（或擠出前蓋）；三者一律不收縮，溢出時由
-   .label 的 overflow 截在前蓋內，不外溢到資料夾外 */
+   .label 的 overflow 截在前蓋內，不外溢到資料夾外。規格太長時最後一項以
+   省略號截斷，不換成第二行把前蓋撐高 */
 .label {
   position: absolute;
   inset: 0;
@@ -176,10 +177,11 @@
 .meta {
   display: flex;
   flex-shrink: 0;
-  flex-wrap: wrap;
-  gap: 4px 14px;
+  flex-wrap: nowrap;
+  gap: 4px 8px;
   margin-top: auto;
   padding-top: 4px;
+  overflow: hidden;
   font-size: $font-size-12;
   line-height: 18px;
   color: rgba(255, 255, 255, 0.92);
@@ -187,12 +189,27 @@
 
   > span {
     display: inline-flex;
+    flex: none;
     align-items: center;
     gap: 4px;
     white-space: nowrap;
   }
 
-  :global(.material-icons-outlined) { opacity: 0.75; }
+  /* 規格總長超過前蓋寬度時只壓最後一項，前面的規格保持完整 */
+  > span:last-child {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .metaText {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  :global(.material-icons-outlined) { flex: none; opacity: 0.75; }
 }
 
 /* ── 滑入：前蓋往前微傾、紙往上探——只是預覽，點擊才進確認頁 ── */

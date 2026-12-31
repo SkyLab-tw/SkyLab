@@ -839,8 +839,10 @@ export default function CourseTemplateEditorPage() {
         /* 伺服器那份寫回快取（環境清單那一列跟著換），編輯器自己的內容照下面的規則合併 */
         envCache.update(saved);
         // A response must never replace edits typed while the request ran.
+        // 文件清單也不從這份回應併回：上傳或刪除完成後 templateRef 已是最新清單，
+        // 回應送出時的舊清單會把剛上傳的文件蓋掉、把剛刪的文件還原。
         const base = ctx.active ? templateRef.current : snapshot;
-        const next = { ...base, id: saved.id, versionId: saved.versionId, version: saved.version, updatedAt: saved.updatedAt, ...(saved.files !== undefined ? { files: saved.files } : {}) };
+        const next = { ...base, id: saved.id, versionId: saved.versionId, version: saved.version, updatedAt: saved.updatedAt };
         /* 儲存期間又有新編輯時，第二個參數是那份待存編輯：草稿還得留著，等它存完再清。
            否則這份已經存進伺服器，清掉暫存草稿，免得重新整理時用舊草稿蓋掉較新的
            伺服器內容；新增頁只留已建立的 id，讓重新整理後仍能接回這份環境，但不留內容。 */
@@ -908,8 +910,14 @@ export default function CourseTemplateEditorPage() {
        伺服器欄位（id、版本、更新時間、文件清單）一律採用剛抓到的那份：
        上傳或刪除文件後留在草稿裡的舊清單不能蓋掉伺服器上的新清單 */
     if (session.draft && detailResult.status === "draft") {
-      initializeEditor(ctx, { ...session.draft, id: detailResult.id, versionId: detailResult.versionId, version: detailResult.version, updatedAt: detailResult.updatedAt, files: detailResult.files, status: detailResult.status, classes: detailResult.classes }, true);
-      toast.success(t("CourseTemplateEditorPage.draftRestoredMsg"));
+      if (Array.isArray(session.draft.nodes)) {
+        initializeEditor(ctx, { ...session.draft, id: detailResult.id, versionId: detailResult.versionId, version: detailResult.version, updatedAt: detailResult.updatedAt, files: detailResult.files, status: detailResult.status, classes: detailResult.classes }, true);
+        toast.success(t("CourseTemplateEditorPage.draftRestoredMsg"));
+      } else {
+        /* 自動儲存成功後只留 id 的指標（沒有 nodes 等內容）：用伺服器那份初始化，
+           不跳還原提示、不排自動儲存，免得把缺欄位的草稿寫回去再送出 */
+        initializeEditor(ctx, { ...detailResult, draftRequestId: session.draft.draftRequestId ?? detailResult.draftRequestId }, false);
+      }
     } else {
       initializeEditor(ctx, detailResult, false);
     }
@@ -1118,8 +1126,9 @@ export default function CourseTemplateEditorPage() {
       const environmentId = autosave.getId();
       if (!environmentId) return;
       const published = await CourseEnvironmentsService.publish(environmentId);
-      if (!mountedRef.current) return;
+      /* 發布其實成功了：先更新快取再檢查是否還在頁面，離開途中也不會讓清單一直顯示草稿 */
       envCache.update(published);
+      if (!mountedRef.current) return;
       clearDraft();
       templateRef.current = published;
       setTemplate(published);

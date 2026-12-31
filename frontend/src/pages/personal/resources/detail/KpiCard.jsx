@@ -48,7 +48,7 @@ export default function KpiCard({
       {(caption || shownPeak != null) && (
         <div className={styles.captionRow}>
           {live && <span key={beat} className={`${styles.liveDot} ${beat > 0 ? styles.liveDotFresh : ""}`} aria-hidden="true" />}
-          {caption && <span className={styles.caption}>{caption}</span>}
+          {caption && <span className={styles.caption} title={typeof caption === "string" ? caption : undefined}>{caption}</span>}
           {shownPeak != null && <span className={styles.peak}>{t("OverviewTab.peak", { pct: shownPeak })}</span>}
         </div>
       )}

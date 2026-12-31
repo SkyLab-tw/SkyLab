@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
@@ -37,7 +37,7 @@ import SelectCheckbox from "../../../components/DataToolbar/SelectCheckbox";
 import ToolbarSearch from "../../../components/DataToolbar/ToolbarSearch";
 import useRowSelection from "../../../hooks/useRowSelection";
 import BatchActionBar from "./BatchActionBar";
-import { selectionAfterBatch } from "./batchActions";
+import { applicableGroupVmids, selectionAfterBatch } from "./batchActions";
 import { filterGroups, filterResources, statusCounts } from "../../../utils/resourceFilters";
 
 /* ── Constants ── */
@@ -268,20 +268,9 @@ function EnvironmentMachineRow({ machine, onUpdated }) {
   </>;
 }
 
-/* 整組開關機只送狀態適用的機器：已在目標狀態的機器不送去後端，免得後端對它下指令撞錯、被誤報成部分失敗 */
-function applicableGroupVmids(machines, action) {
-  return machines
-    .filter((machine) => {
-      if (!machine.resource?.vmid || machine.resource.can_control === false) return false;
-      const status = machine.status ?? machine.resource.status;
-      if (action === "start") return (status === "stopped" || status === "paused") && !machine.resource.start_blocked_reason;
-      return status === "running";
-    })
-    .map((machine) => machine.resource.vmid);
-}
-
 /* machines：篩選後要列出的機器（預設整組）；群組列的台數與整組開關機仍看整組 */
-function EnvironmentGroupRows({ group, machines = group.machines, onUpdated, onRefresh }) {
+function EnvironmentGroupRows({ group, machines: shownMachines, onUpdated, onRefresh }) {
+  const machines = shownMachines ?? group.machines;
   const { t } = useTranslation("resource");
   const toast = useToast();
   const actionLabel = useActionLabel();
@@ -725,8 +714,11 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, selected = false, se
   const [consoleOpen, setConsoleOpen]     = useState(false);
   const [convertOpen, setConvertOpen]     = useState(false);
   const convertDialog = useDialogPresence(convertOpen);
-  /* 課堂機器由老師統一管理，不轉範本；申請中的佔位列也沒有實體可轉 */
-  const canConvertTemplate = resource.allocation_scope !== "teaching_class"
+  /* 課堂機器由老師統一管理，不轉範本；快速練習的機器由整組回收，轉換會讓那組
+     少一台，後端同樣拒絕；申請中的佔位列也沒有實體可轉（同「我的資源」） */
+  const canConvertTemplate = resource.can_manage !== false
+    && resource.allocation_scope !== "teaching_class"
+    && resource.machine_kind !== "quick_practice"
     && !resource.is_placeholder
     && resource.vmid > 0;
   const menuBtnRef = useRef(null);
@@ -859,6 +851,23 @@ export default function ResourceMgmtPage() {
   const resourceCache = useResourceCacheUpdater(resourceKeys.everyone);
   const resources = resourcesQuery.data?.resources ?? EMPTY;
   const quickSessions = resourcesQuery.data?.sessions ?? EMPTY;
+  const toast = useToast();
+  /* 提示依訊息字串觸發（同 useLoadFailureMessage 的做法）：sessionsFailed 持續為 true
+     時背景重試不重複跳，成功過再失敗才再提示一次 */
+  const sessionsFailedMessage = resourcesQuery.data?.sessionsFailed
+    ? t("ResourceMgmtPage.sessionsLoadFailed")
+    : null;
+  const sessionsFailedNotifiedRef = useRef(false);
+  useEffect(() => {
+    if (sessionsFailedMessage) {
+      if (!sessionsFailedNotifiedRef.current) {
+        sessionsFailedNotifiedRef.current = true;
+        toast.error(sessionsFailedMessage);
+      }
+    } else {
+      sessionsFailedNotifiedRef.current = false;
+    }
+  }, [sessionsFailedMessage, toast]);
   /* 只有「還沒有任何資料」時才顯示 skeleton／錯誤畫面；背景刷新失敗沿用上一筆資料。
      錯誤畫面在背景重試期間不閃回 skeleton，按重試才回到 skeleton，背景刷新成功也會自動離開錯誤畫面 */
   const { loading, error, retry: retryResources } = useQueryView(resourcesQuery);

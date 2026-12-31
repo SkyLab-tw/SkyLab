@@ -44,12 +44,35 @@ function GoTo({ to }) {
   );
 }
 
-function setAuthenticated() {
+function setAuthenticated(id = 1) {
   auth.value = {
     ...auth.value,
-    user: { id: 1, role: "student", email: "student@example.edu" },
+    user: { id, role: "student", email: "student@example.edu" },
     authStatus: AuthSessionStatus.AUTHENTICATED,
+    signedOut: false,
+    expiredUserId: null,
   };
+}
+
+/* 模擬 AuthContext 在登出／過期時把 user 清掉，並設上 signedOut 或 expiredUserId */
+function setAnonymous({ signedOut = false, expiredUserId = null } = {}) {
+  auth.value = {
+    ...auth.value,
+    user: null,
+    authStatus: AuthSessionStatus.ANONYMOUS,
+    signedOut,
+    expiredUserId,
+  };
+}
+
+function renderApp() {
+  return (
+    <MemoryRouter initialEntries={["/class-management/42"]}>
+      <App />
+      <FullPath />
+      <LocationState />
+    </MemoryRouter>
+  );
 }
 
 let host;
@@ -64,6 +87,8 @@ beforeEach(() => {
     authError: null,
     retrySession: () => {},
     loginPreflightPending: false,
+    signedOut: false,
+    expiredUserId: null,
   };
   host = document.createElement("div");
   document.body.append(host);
@@ -267,3 +292,75 @@ test.each(["https://evil.example/x", "//evil.example/x", "/login", "/login?token
     expect(host.querySelector('[data-testid="full-path"]').textContent).toBe("/dashboard");
   },
 );
+
+/* 以下三個都從已登入停在 /class-management/42 開始，經登出或過期再登入，
+   驗證換帳號時不沿用前一個人的頁面、同一人過期後仍回到原頁。 */
+
+test("主動登出後換另一個帳號登入落在首頁，不回到登出前的頁面", async () => {
+  setAuthenticated(1);
+  await act(async () => {
+    root.render(renderApp());
+  });
+  expect(host.querySelector('[data-testid="full-path"]').textContent).toBe("/class-management/42");
+
+  setAnonymous({ signedOut: true });
+  await act(async () => {
+    root.render(renderApp());
+  });
+  expect(host.querySelector('[data-testid="full-path"]').textContent).toBe("/login");
+  expect(JSON.parse(host.querySelector('[data-testid="state"]').textContent)).toBeNull();
+
+  setAuthenticated(2);
+  await act(async () => {
+    root.render(renderApp());
+  });
+  expect(host.querySelector('[data-testid="full-path"]').textContent).toBe("/dashboard");
+});
+
+test("登入過期後同一個帳號登入回到過期前的頁面", async () => {
+  setAuthenticated(1);
+  await act(async () => {
+    root.render(renderApp());
+  });
+  expect(host.querySelector('[data-testid="full-path"]').textContent).toBe("/class-management/42");
+
+  setAnonymous({ expiredUserId: 1 });
+  await act(async () => {
+    root.render(renderApp());
+  });
+  expect(host.querySelector('[data-testid="full-path"]').textContent).toBe("/login");
+  expect(JSON.parse(host.querySelector('[data-testid="state"]').textContent)).toEqual({
+    from: "/class-management/42",
+    userId: 1,
+  });
+
+  setAuthenticated(1);
+  await act(async () => {
+    root.render(renderApp());
+  });
+  expect(host.querySelector('[data-testid="full-path"]').textContent).toBe("/class-management/42");
+});
+
+test("登入過期後換另一個帳號登入落在首頁，不回到過期前使用者的頁面", async () => {
+  setAuthenticated(1);
+  await act(async () => {
+    root.render(renderApp());
+  });
+  expect(host.querySelector('[data-testid="full-path"]').textContent).toBe("/class-management/42");
+
+  setAnonymous({ expiredUserId: 1 });
+  await act(async () => {
+    root.render(renderApp());
+  });
+  expect(host.querySelector('[data-testid="full-path"]').textContent).toBe("/login");
+  expect(JSON.parse(host.querySelector('[data-testid="state"]').textContent)).toEqual({
+    from: "/class-management/42",
+    userId: 1,
+  });
+
+  setAuthenticated(2);
+  await act(async () => {
+    root.render(renderApp());
+  });
+  expect(host.querySelector('[data-testid="full-path"]').textContent).toBe("/dashboard");
+});

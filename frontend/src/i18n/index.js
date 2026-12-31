@@ -45,6 +45,17 @@ export const NAMESPACES = [
   "network",
 ];
 
+/**
+ * 非預設語言 chunk 載不到時的重試上限。不要用 i18next 預設值（5 次、每次
+ * 等待加倍，全部失敗要等約 10.9 秒）：main.jsx 等 i18nReady 才渲染，第一次
+ * 開頁會白畫面這麼久；切換語言也同樣卡住。2 次重試（等 300＋600 毫秒）
+ * 擋得住短暫的載入失敗，全部失敗後狀態記 0，下次再選同一語言仍會重新載入。
+ */
+export const LAZY_LOCALE_RETRY_OPTIONS = {
+  maxRetries: 2,
+  retryTimeout: 300,
+};
+
 /** 瀏覽器的偏好語言，依使用者排的順序；讀不到時是空陣列 */
 function browserLanguages() {
   if (typeof navigator === "undefined") return [];
@@ -140,6 +151,7 @@ export const i18nReady = i18n.use(lazyLocaleBackend).use(initReactI18next).init(
   defaultNS: "common",
   interpolation: { escapeValue: false },
   returnEmptyString: false,
+  ...LAZY_LOCALE_RETRY_OPTIONS,
 });
 
 /**

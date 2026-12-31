@@ -60,6 +60,7 @@ vi.mock("recharts", () => ({
       data-testid="y-axis"
       data-fill={props.tick?.fill ?? ""}
       data-fill-style={props.tick?.style?.fill ?? ""}
+      data-width={props.width}
     />
   ),
 }));
@@ -140,6 +141,18 @@ describe("RrdChart 主題色", () => {
     expect(host.querySelector('[data-testid="area-cpu"]').dataset.stroke).toBe(
       "var(--color-info, #2b4d98)",
     );
+  });
+});
+
+describe("RrdChart yAxisWidth", () => {
+  test("沒傳 yAxisWidth 時 Y 軸寬度預設 48", async () => {
+    await render();
+    expect(host.querySelector('[data-testid="y-axis"]').dataset.width).toBe("48");
+  });
+
+  test("傳 yAxisWidth 時會傳給 YAxis 的 width", async () => {
+    await render({ yAxisWidth: 64 });
+    expect(host.querySelector('[data-testid="y-axis"]').dataset.width).toBe("64");
   });
 });
 

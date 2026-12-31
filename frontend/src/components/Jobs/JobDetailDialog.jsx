@@ -131,7 +131,7 @@ export default function JobDetailDialog({ jobId, onClose }) {
     : [];
 
   /* 外框（遮罩、標題列、Esc、焦點、捲動鎖）交給共用 Modal；
-     標題本身已含任務類型（「刪除 xxx」「開機申請：xxx」），不再另掛類型標籤 */
+     標題本身已含任務類型（「刪除 xxx」「VM 申請：xxx」），不再另掛類型標籤 */
   return (
     <Modal
       closing={presence.closing}

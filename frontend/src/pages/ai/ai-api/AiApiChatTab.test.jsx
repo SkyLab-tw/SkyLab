@@ -61,6 +61,12 @@ async function send(text) {
   await draft(text);
   await act(async () => host.querySelector("textarea").closest("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
 }
+async function emitStorageEvent() {
+  const event = new Event("storage");
+  Object.defineProperty(event, "key", { value: "campus:api-chat:v1:user-a" });
+  Object.defineProperty(event, "newValue", { value: localStorage.getItem("campus:api-chat:v1:user-a") });
+  await act(async () => window.dispatchEvent(event));
+}
 
 test("切換模型保留上下文；重新掛載恢復對話並依使用者隔離", async () => {
   await render();
@@ -574,7 +580,7 @@ test("存檔時合併其他分頁的刪除，本分頁沒動過的對話不會�
   expect(loadChatHistory("user-a").conversations.map((item) => item.id)).toEqual(["a"]);
 });
 
-test("收到其他分頁的 storage 事件時同步清單", async () => {
+test("收到其他分頁的 storage 事件時同步清單，但不把本分頁切到另一段對話", async () => {
   saveChatHistory("user-a", { activeId: "a", conversations: [
     { id: "a", title: "第一段", model: "model-a", messages: [{ id: "1", role: "user", content: "A 的問題", createdAt: "2026-09-26T00:00:00Z" }] },
   ] });
@@ -583,12 +589,118 @@ test("收到其他分頁的 storage 事件時同步清單", async () => {
     { id: "a", title: "第一段", model: "model-a", messages: [{ id: "1", role: "user", content: "A 的問題", createdAt: "2026-09-26T00:00:00Z" }] },
     { id: "b", title: "第二段", model: "model-b", messages: [{ id: "2", role: "user", content: "B 的問題", createdAt: "2026-09-27T00:00:00Z" }] },
   ] });
-  const event = new Event("storage");
-  Object.defineProperty(event, "key", { value: "campus:api-chat:v1:user-a" });
-  Object.defineProperty(event, "newValue", { value: localStorage.getItem("campus:api-chat:v1:user-a") });
-  await act(async () => window.dispatchEvent(event));
-  expect(host.querySelector('[role="log"]').textContent).toContain("B 的問題");
+  await emitStorageEvent();
   expect(host.textContent).toContain("第二段");
+  expect(host.querySelector('[role="log"]').textContent).toContain("A 的問題");
+  expect(host.querySelector('[role="log"]').textContent).not.toContain("B 的問題");
+});
+
+test("其他分頁切換對話時，本分頁的草稿保留，送出後存進原本的對話並用它的模型", async () => {
+  saveChatHistory("user-a", { activeId: "a", conversations: [
+    { id: "a", title: "第一段", model: "model-a", messages: [{ id: "1", role: "user", content: "A 的問題", createdAt: "2026-09-26T00:00:00Z" }] },
+  ] });
+  await render();
+  await draft("問 A 的草稿");
+  saveChatHistory("user-a", { activeId: "b", conversations: [
+    { id: "a", title: "第一段", model: "model-a", messages: [{ id: "1", role: "user", content: "A 的問題", createdAt: "2026-09-26T00:00:00Z" }] },
+    { id: "b", title: "第二段", model: "model-b", messages: [{ id: "2", role: "user", content: "B 的問題", createdAt: "2026-09-27T00:00:00Z" }] },
+  ] });
+  await emitStorageEvent();
+  expect(host.querySelector("textarea").value).toBe("問 A 的草稿");
+  expect(host.querySelector('[role="log"]').textContent).toContain("A 的問題");
+  await act(async () => host.querySelector("textarea").closest("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+  expect(mocks.chat.mock.calls[0][0]).toBe("model-a");
+  const saved = loadChatHistory("user-a");
+  expect(saved.activeId).toBe("a");
+  expect(saved.conversations.find((item) => item.id === "a").messages.map((message) => message.content))
+    .toEqual(["A 的問題", "問 A 的草稿", "模型回覆"]);
+  expect(saved.conversations.find((item) => item.id === "b").messages.map((message) => message.content)).toEqual(["B 的問題"]);
+});
+
+test("本分頁在新對話時收到其他分頁的 storage 事件，仍停在新對話且草稿保留", async () => {
+  saveChatHistory("user-a", { activeId: "a", conversations: [
+    { id: "a", title: "第一段", model: "model-a", messages: [{ id: "1", role: "user", content: "A 的問題", createdAt: "2026-09-26T00:00:00Z" }] },
+  ] });
+  await render();
+  await act(async () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("AiApiChat.newChat")).click());
+  await draft("新對話草稿");
+  saveChatHistory("user-a", { activeId: "a", conversations: [
+    { id: "a", title: "第一段", model: "model-a", messages: [{ id: "1", role: "user", content: "A 的問題", createdAt: "2026-09-26T00:00:00Z" }] },
+    { id: "b", title: "第二段", model: "model-b", messages: [{ id: "2", role: "user", content: "B 的問題", createdAt: "2026-09-27T00:00:00Z" }] },
+  ] });
+  await emitStorageEvent();
+  expect(host.querySelector("textarea").value).toBe("新對話草稿");
+  expect(host.querySelector('[role="log"]').textContent).toContain("AiApiChat.emptyTitle");
+  expect(host.querySelector('[role="log"]').textContent).not.toContain("A 的問題");
+  await act(async () => host.querySelector("textarea").closest("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+  const saved = loadChatHistory("user-a");
+  const fresh = saved.conversations.find((item) => item.messages.some((message) => message.content === "新對話草稿"));
+  expect(fresh.messages.map((message) => message.content)).toEqual(["新對話草稿", "模型回覆"]);
+  expect(saved.conversations.find((item) => item.id === "a").messages.map((message) => message.content)).toEqual(["A 的問題"]);
+});
+
+test("目前的對話被其他分頁刪除時，改為新對話但草稿保留", async () => {
+  saveChatHistory("user-a", { activeId: "a", conversations: [
+    { id: "a", title: "第一段", model: "model-a", messages: [{ id: "1", role: "user", content: "A 的問題", createdAt: "2026-09-26T00:00:00Z" }] },
+    { id: "b", title: "第二段", model: "model-b", messages: [{ id: "2", role: "user", content: "B 的問題", createdAt: "2026-09-27T00:00:00Z" }] },
+  ] });
+  await render();
+  await draft("保留草稿");
+  saveChatHistory("user-a", { activeId: "b", conversations: [
+    { id: "b", title: "第二段", model: "model-b", messages: [{ id: "2", role: "user", content: "B 的問題", createdAt: "2026-09-27T00:00:00Z" }] },
+  ] });
+  await emitStorageEvent();
+  expect(host.querySelector("textarea").value).toBe("保留草稿");
+  expect(host.textContent).not.toContain("第一段");
+  expect(host.querySelector('[role="log"]').textContent).toContain("AiApiChat.emptyTitle");
+  expect(host.querySelector('[role="log"]').textContent).not.toContain("B 的問題");
+});
+
+test("串流途中收到其他分頁的 storage 事件，按停止仍存回送出時的對話", async () => {
+  saveChatHistory("user-a", { activeId: "a", conversations: [
+    { id: "a", title: "第一段", model: "model-a", messages: [{ id: "1", role: "user", content: "A 的問題", createdAt: "2026-09-26T00:00:00Z" }] },
+    { id: "b", title: "第二段", model: "model-b", messages: [{ id: "2", role: "user", content: "B 的問題", createdAt: "2026-09-27T00:00:00Z" }] },
+  ] });
+  mocks.chat.mockImplementation(() => new Promise(() => {}));
+  await render();
+  await send("給A");
+  await act(async () => mocks.chat.mock.calls[0][2].onDelta("半截"));
+  saveChatHistory("user-a", { activeId: "b", conversations: [
+    { id: "a", title: "第一段", model: "model-a", messages: [{ id: "1", role: "user", content: "A 的問題", createdAt: "2026-09-26T00:00:00Z" }] },
+    { id: "b", title: "第二段", model: "model-b", messages: [{ id: "2", role: "user", content: "B 的問題", createdAt: "2026-09-27T00:00:00Z" }] },
+  ] });
+  await emitStorageEvent();
+  expect(host.querySelector('[role="log"]').textContent).toContain("給A");
+  expect(host.querySelector('[role="log"]').textContent).toContain("半截");
+  await act(async () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("AiApiChat.stop")).click());
+  const saved = loadChatHistory("user-a");
+  expect(saved.activeId).toBe("a");
+  const inA = saved.conversations.find((item) => item.id === "a");
+  expect(inA.messages.map((message) => message.content)).toEqual(["A 的問題", "給A", "半截"]);
+  expect(inA.messages[2].stopped).toBe(true);
+  expect(saved.conversations.find((item) => item.id === "b").messages.map((message) => message.content)).toEqual(["B 的問題"]);
+});
+
+test("兩個分頁同時寫同一段對話時，存檔合併兩邊的新訊息依時間排序", async () => {
+  saveChatHistory("user-a", { activeId: "a", conversations: [
+    { id: "a", title: "第一段", model: "model-a", messages: [
+      { id: "1", role: "user", content: "原本的問題", createdAt: "2026-09-26T00:00:00Z" },
+    ] },
+  ] });
+  let finish;
+  mocks.chat.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+  await render();
+  await send("本分頁問題");
+  saveChatHistory("user-a", { activeId: "a", conversations: [
+    { id: "a", title: "第一段", model: "model-a", messages: [
+      { id: "1", role: "user", content: "原本的問題", createdAt: "2026-09-26T00:00:00Z" },
+      { id: "other-1", role: "user", content: "另一分頁新訊息", createdAt: "2026-09-26T01:00:00Z" },
+    ] },
+  ] });
+  await act(async () => finish("本分頁回覆"));
+  const saved = loadChatHistory("user-a");
+  expect(saved.conversations.find((item) => item.id === "a").messages.map((message) => message.content))
+    .toEqual(["原本的問題", "另一分頁新訊息", "本分頁問題", "本分頁回覆"]);
 });
 
 test("再點目前這段對話不會清掉未送出的草稿，真的切換才清", async () => {

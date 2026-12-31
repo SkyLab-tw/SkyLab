@@ -88,6 +88,29 @@ describe("SubnetStep 主系統 IP", () => {
     );
   });
 
+  test("VLAN 欄輸入不成數字的內容時：送出時顯示錯誤而不呼叫後端", async () => {
+    act(() => root.render(<SubnetStep alreadyDone={false} onSaved={vi.fn()} />));
+
+    typeInto(inputByPlaceholder("SetupPage.cidrPlaceholder"), "10.10.0.0/24");
+    typeInto(inputByPlaceholder("SetupPage.gatewayPlaceholder"), "10.10.0.1");
+    typeInto(inputByPlaceholder("SetupPage.gatewayVmIpPlaceholder"), "10.10.0.2");
+    /* 瀏覽器把不成數字的輸入（例如 1e）視為 badInput 且 value 為空字串，
+       模擬這個狀態：狀態值仍是空字串，但 validity 標記壞輸入 */
+    const vlanInput = inputByPlaceholder("SetupPage.vlanPlaceholder");
+    Object.defineProperty(vlanInput, "validity", {
+      value: { badInput: true },
+      configurable: true,
+    });
+    await act(async () => {
+      container.querySelector("form").dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+
+    expect(mocks.configureSubnet).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("SetupPage.subnetInvalidVlan");
+  });
+
   test("收合的進階設定填了不合法的起始埠：送出時顯示錯誤而不呼叫後端", async () => {
     act(() => root.render(<SubnetStep alreadyDone={false} onSaved={vi.fn()} />));
 

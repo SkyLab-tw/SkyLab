@@ -30,6 +30,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  delete document.execCommand;
   vi.useRealTimers();
 });
 
@@ -60,4 +61,26 @@ test("text 傳函式時按下才取值；複製失敗跳 toast、名稱不變", 
   await act(async () => button().click());
   expect(mocks.toast.error).toHaveBeenCalledWith("CopyButton.failed");
   expect(button().getAttribute("aria-label")).toBe("複製程式碼");
+});
+
+test("writeText 失敗但舊式複製成功時換成「已複製」、不跳 toast", async () => {
+  writeText.mockRejectedValue(new Error("denied"));
+  document.execCommand = vi.fn(() => true);
+  await act(async () => root.render(<CopyButton text="hello" label="複製回覆" />));
+
+  await act(async () => button().click());
+  expect(document.execCommand).toHaveBeenCalledWith("copy");
+  expect(button().getAttribute("aria-label")).toBe("CopyButton.copied");
+  expect(mocks.toast.error).not.toHaveBeenCalled();
+});
+
+test("沒有 Clipboard API 時改用舊式複製", async () => {
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+  document.execCommand = vi.fn(() => true);
+  await act(async () => root.render(<CopyButton text="hello" label="複製回覆" />));
+
+  await act(async () => button().click());
+  expect(document.execCommand).toHaveBeenCalledWith("copy");
+  expect(button().getAttribute("aria-label")).toBe("CopyButton.copied");
+  expect(mocks.toast.error).not.toHaveBeenCalled();
 });

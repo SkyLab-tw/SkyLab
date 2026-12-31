@@ -572,6 +572,39 @@ describe("BatchReviewPage", () => {
     }
   });
 
+  test("clicking the already selected row on a narrow viewport scrolls the detail pane again", async () => {
+    const originalMatchMedia = window.matchMedia;
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    const scrollIntoView = vi.fn();
+    window.matchMedia = (query) => ({
+      matches: query.includes("991.98"),
+      media: query,
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      mocks.listAll.mockResolvedValue([job("j1", "pending_review", "2026-09-20T00:00:00Z")]);
+      await renderPage();
+      await flush();
+
+      await act(async () => { buttonByText("prefix-j1").click(); });
+      await flush();
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+
+      /* 看完詳情捲回清單後再點同一列：選取沒變，仍要再捲回詳情 */
+      await act(async () => { buttonByText("prefix-j1").click(); });
+      await flush();
+      expect(scrollIntoView).toHaveBeenCalledTimes(2);
+      expect(scrollIntoView).toHaveBeenLastCalledWith({ behavior: "smooth", block: "start" });
+    } finally {
+      if (originalMatchMedia) window.matchMedia = originalMatchMedia;
+      else delete window.matchMedia;
+      if (originalScrollIntoView) Element.prototype.scrollIntoView = originalScrollIntoView;
+      else delete Element.prototype.scrollIntoView;
+    }
+  });
+
   test("selecting a row on a wide viewport does not scroll the page", async () => {
     const originalMatchMedia = window.matchMedia;
     const originalScrollIntoView = Element.prototype.scrollIntoView;

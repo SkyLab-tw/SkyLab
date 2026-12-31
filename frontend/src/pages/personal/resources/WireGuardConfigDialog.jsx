@@ -41,6 +41,15 @@ function durationLabel(t, seconds) {
     : t("WireGuardConfigDialog.minutes", { count: minutes });
 }
 
+/* 註冊結果是否不明：沒收到 HTTP 回應、逾時（408），或反向代理回 502／504 時後端可能已經換好金鑰；
+   其餘 4xx 是後端明確拒絕，結果確定 */
+function isRegistrationUncertain(err) {
+  if (!err?.status || err.status === 0) return true;
+  if (err.status === 408 || err.status === 502 || err.status === 504) return true;
+  if (err.status >= 400 && err.status < 500) return false;
+  return Boolean(err?.timeout);
+}
+
 /* 同一台機器的 SSH 與遠端桌面收成一列 */
 function groupMachines(connections) {
   const machines = new Map();
@@ -91,9 +100,13 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
   function changeMode(next) {
     setMode(next);
     setKeyFlagged(false);
-    /* 換金鑰來源就放棄上次失敗留下的金鑰對，重新產生時另外生一對 */
-    pendingKeyPairRef.current = null;
-    setRegisterUncertain(false);
+    /* 結果不明的金鑰對要留著：切到「用自己的金鑰」再切回來時仍用同一把公鑰重送，
+       免得後端已換好金鑰、私鑰卻丟掉；用自己的金鑰註冊成功後才清掉（見 handleOwnKey）。
+       結果明確的失敗才放棄上次留下的金鑰對，重新產生時另外生一對 */
+    if (!registerUncertain) {
+      pendingKeyPairRef.current = null;
+      setRegisterUncertain(false);
+    }
     if (next === "own") requestAnimationFrame(() => keyInputRef.current?.focus());
   }
 
@@ -135,9 +148,9 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
       setRegisterUncertain(false);
     } catch (err) {
       pendingKeyPairRef.current = pair;
-      /* 收到 HTTP 回應（有 status）代表後端明確拒絕；逾時或沒有回應時結果不明，
-         後端可能已換好金鑰，舊設定檔已經不能用 */
-      if (!err?.status || err.status === 0 || err?.timeout) {
+      /* 收到明確拒絕的 HTTP 回應（4xx、408 除外）代表後端沒換金鑰；逾時、沒回應或
+         反向代理回 502／504 時結果不明，後端可能已換好金鑰，舊設定檔已經不能用 */
+      if (isRegistrationUncertain(err)) {
         /* 留在產生表單等使用者再按一次，免得重讀狀態後切到啟用畫面、使用者拿舊檔去啟用 */
         setRegisterUncertain(true);
         setReplacing(true);
@@ -164,6 +177,9 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
     setBusy("register");
     try {
       await register(key, null);
+      /* 用自己的金鑰註冊成功，金鑰已換成這把公鑰：之前結果不明留下的金鑰對與警告就不再需要 */
+      pendingKeyPairRef.current = null;
+      setRegisterUncertain(false);
     } catch (err) {
       toast.error(err?.message ?? t("WireGuardConfigDialog.registerFailed"));
     } finally {
@@ -242,7 +258,9 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
 
   function cancelReplace() {
     setReplacing(false);
-    /* 放棄這次換鑰：上次失敗留下的金鑰對也一起放掉，下次重新產生生新的 */
+    /* 結果不明時只收起表單，金鑰對與警告要留著：後端可能已換好金鑰，舊設定檔可能已不能用，
+       使用者回到狀態頁啟用時仍要看到警告，並能再按重新產生用同一把公鑰重送。結果明確時才放棄 */
+    if (registerUncertain) return;
     pendingKeyPairRef.current = null;
     setRegisterUncertain(false);
   }
@@ -406,6 +424,13 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
           <p className={styles.warnBlock} role="alert">
             <MIcon name="warning" size={16} />
             <span>{t("WireGuardConfigDialog.configOutdated")}</span>
+          </p>
+        )}
+
+        {registerUncertain && (
+          <p className={styles.warnBlock} role="alert">
+            <MIcon name="warning" size={16} />
+            <span>{t("WireGuardConfigDialog.registerUncertainOnStatus")}</span>
           </p>
         )}
 

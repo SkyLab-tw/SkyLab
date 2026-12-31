@@ -63,7 +63,7 @@ function buttonByText(text) {
 }
 
 async function renderWith(list) {
-  mocks.listAll.mockResolvedValue(list);
+  mocks.listAll.mockResolvedValue({ data: list, count: list.length, truncated: false });
   await act(async () => { root.render(withQueryClient(<AdminPage />)); });
   await flush();
 }

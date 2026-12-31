@@ -164,4 +164,41 @@ describe("unsubscribePush / isPushSubscribed", () => {
     await expect(unsubscribePush()).resolves.toBe(false);
     expect(apiDeleteJson).not.toHaveBeenCalled();
   });
+
+  test("沒有既有註冊時退訂只查詢、不註冊 Service Worker", async () => {
+    const register = vi.fn(async () => registration);
+    vi.stubGlobal("navigator", {
+      userAgent: "vitest",
+      serviceWorker: {
+        getRegistration: vi.fn(async () => null),
+        register,
+      },
+    });
+
+    await expect(unsubscribePush()).resolves.toBe(false);
+
+    expect(register).not.toHaveBeenCalled();
+    expect(apiDeleteJson).not.toHaveBeenCalled();
+  });
+
+  test("有既有訂閱時退訂只用查詢到的註冊，不重新註冊", async () => {
+    const unsubscribe = vi.fn(async () => true);
+    registration = fakeRegistration({
+      subscription: { endpoint: "https://push.example/abc", unsubscribe },
+    });
+    const register = vi.fn(async () => registration);
+    vi.stubGlobal("navigator", {
+      userAgent: "vitest",
+      serviceWorker: {
+        getRegistration: vi.fn(async () => registration),
+        register,
+      },
+    });
+    apiDeleteJson.mockResolvedValueOnce(undefined);
+
+    await expect(unsubscribePush()).resolves.toBe(true);
+
+    expect(register).not.toHaveBeenCalled();
+    expect(unsubscribe).toHaveBeenCalled();
+  });
 });

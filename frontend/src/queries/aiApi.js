@@ -2,6 +2,7 @@ import { isCancelledError, keepPreviousData, useQuery, useQueryClient } from "@t
 import { useMemo } from "react";
 
 import { AiApiService } from "../services/aiApi";
+import { presetToRange } from "../utils/aiTimeRange";
 import { LIST_REFRESH_INTERVAL } from "./queryClient";
 
 export const aiApiKeys = Object.freeze({
@@ -12,7 +13,7 @@ export const aiApiKeys = Object.freeze({
   models: ["aiApi", "models"],
   allRequests: (params) => ["aiApi", "allRequests", params ?? {}],
   allCredentials: (params) => ["aiApi", "allCredentials", params ?? {}],
-  myUsage: (range) => ["aiApi", "myUsage", range ?? {}],
+  myUsage: (params) => ["aiApi", "myUsage", params ?? {}],
   myUsageRecords: (params) => ["aiApi", "myUsageRecords", params ?? {}],
 });
 
@@ -87,25 +88,34 @@ export function useAllAiCredentialsQuery(params, { enabled = true, refetchInterv
   });
 }
 
-/** 我的用量統計；range = { start_date, end_date }（不輪詢，與原頁面相同）。換區間時沿用上一個區間的數字 */
-export function useMyAiUsageQuery(range, { enabled = true } = {}) {
+/* key 只放區間代號 preset（"7d"／"30d"／"90d"），起訖時間在每次抓取時才換算：
+   背景刷新要跟著「現在」往前滑，新的呼叫才會出現；key 放算好的時間的話，
+   每次 render 時間都不同會一直換 key，固定住又會讓刷新一直查同一段舊區間。 */
+function usageRangeParams({ preset, ...rest } = {}) {
+  if (!preset) return rest;
+  const { startDate, endDate } = presetToRange(preset);
+  return { start_date: startDate, end_date: endDate, ...rest };
+}
+
+/** 我的用量統計；params = { preset }（不輪詢，與原頁面相同）。換區間時沿用上一個區間的數字 */
+export function useMyAiUsageQuery(params, { enabled = true } = {}) {
   return useQuery({
-    queryKey: aiApiKeys.myUsage(range),
-    queryFn: () => AiApiService.getMyUsage(range),
+    queryKey: aiApiKeys.myUsage(params),
+    queryFn: () => AiApiService.getMyUsage(usageRangeParams(params)),
     enabled,
     placeholderData: keepPreviousData,
   });
 }
 
 /**
- * 我的用量明細（分頁）；params = { start_date, end_date, skip, limit }，回傳 { data, count }。
- * 區間與頁碼都在 key 裡：換頁或換區間時先沿用上一頁的資料（keepPreviousData），畫面不閃回載入動畫，
+ * 我的用量明細（分頁）；params = { preset, skip, limit, status }，回傳 { data, count }。
+ * 區間代號與頁碼都在 key 裡：換頁或換區間時先沿用上一頁的資料（keepPreviousData），畫面不閃回載入動畫，
  * 較慢的舊頁回應也只會進舊 key，不會蓋掉新頁。
  */
 export function useMyAiUsageRecordsQuery(params, { enabled = true } = {}) {
   return useQuery({
     queryKey: aiApiKeys.myUsageRecords(params),
-    queryFn: () => AiApiService.getMyUsageRecords(params),
+    queryFn: () => AiApiService.getMyUsageRecords(usageRangeParams(params)),
     enabled,
     placeholderData: keepPreviousData,
   });

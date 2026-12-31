@@ -722,55 +722,55 @@ export default function MonitoringPage() {
           <p>{t("MonitoringPage.errorFetchOverview")}</p>
         </div>
       ) : (
-      <>
-        {dataNotice && <p className={styles.cardDesc}>{dataNotice}</p>}
-      /* 叢集用量卡片：欄數看內容區寬度（外層是容器查詢的容器），不看視窗寬度 */
-      <div className={styles.statRowContainer}>
-        <div className={styles.statRow} data-guide="monitoring-overview">
-          <OverviewCard
-            title={t("MonitoringPage.cpuUsage")}
-            pct={cpuPct}
-            detail={t("MonitoringPage.coresDetail", { used: overview.cpu_used.toFixed(1), total: overview.cpu_total })}
-          />
-          <OverviewCard
-            title={t("MonitoringPage.memoryUsage")}
-            pct={memPct}
-            detail={`${formatBytes(overview.mem_used)} / ${formatBytes(overview.mem_total)}`}
-          />
-          <OverviewCard
-            title={t("MonitoringPage.diskUsage")}
-            pct={diskPct}
-            detail={`${formatBytes(overview.disk_used)} / ${formatBytes(overview.disk_total)}`}
-          />
-          {/* 運行狀態：三個數字排三欄，不再擠成三行小字（#24） */}
-          <div className={styles.overviewCard}>
-            <div className={styles.statusGrid}>
-              <div>
-                <span>{t("MonitoringPage.nodesOnline")}</span>
-                <strong>
-                  {overview.nodes_online}
-                  <em>/{overview.nodes_total}</em>
-                </strong>
-              </div>
-              <div>
-                <span>{t("MonitoringPage.vmRunning")}</span>
-                <strong>
-                  {overview.vms_running}
-                  <em>/{overview.vms_running + overview.vms_stopped}</em>
-                </strong>
-              </div>
-              <div>
-                <span>{t("MonitoringPage.lxcRunning")}</span>
-                <strong>
-                  {overview.lxc_running}
-                  <em>/{overview.lxc_running + overview.lxc_stopped}</em>
-                </strong>
+        <>
+          {dataNotice && <p className={styles.cardDesc}>{dataNotice}</p>}
+          {/* 叢集用量卡片：欄數看內容區寬度（外層是容器查詢的容器），不看視窗寬度 */}
+          <div className={styles.statRowContainer}>
+            <div className={styles.statRow} data-guide="monitoring-overview">
+              <OverviewCard
+                title={t("MonitoringPage.cpuUsage")}
+                pct={cpuPct}
+                detail={t("MonitoringPage.coresDetail", { used: overview.cpu_used.toFixed(1), total: overview.cpu_total })}
+              />
+              <OverviewCard
+                title={t("MonitoringPage.memoryUsage")}
+                pct={memPct}
+                detail={`${formatBytes(overview.mem_used)} / ${formatBytes(overview.mem_total)}`}
+              />
+              <OverviewCard
+                title={t("MonitoringPage.diskUsage")}
+                pct={diskPct}
+                detail={`${formatBytes(overview.disk_used)} / ${formatBytes(overview.disk_total)}`}
+              />
+              {/* 運行狀態：三個數字排三欄，不再擠成三行小字（#24） */}
+              <div className={styles.overviewCard}>
+                <div className={styles.statusGrid}>
+                  <div>
+                    <span>{t("MonitoringPage.nodesOnline")}</span>
+                    <strong>
+                      {overview.nodes_online}
+                      <em>/{overview.nodes_total}</em>
+                    </strong>
+                  </div>
+                  <div>
+                    <span>{t("MonitoringPage.vmRunning")}</span>
+                    <strong>
+                      {overview.vms_running}
+                      <em>/{overview.vms_running + overview.vms_stopped}</em>
+                    </strong>
+                  </div>
+                  <div>
+                    <span>{t("MonitoringPage.lxcRunning")}</span>
+                    <strong>
+                      {overview.lxc_running}
+                      <em>/{overview.lxc_running + overview.lxc_stopped}</em>
+                    </strong>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      </div>
-      </>
+        </>
       )}
 
       {/* 警告與挖礦事件收進分頁（#24）；兩個面板保持掛載，輪詢與角標持續更新 */}

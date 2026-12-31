@@ -218,6 +218,48 @@ describe("describeInfraProblem", () => {
     expect(text).toContain("讀不到顯卡狀態，未自動暫停，請人工確認");
   });
 
+  it("keeps a mining alert message merged into the guest_overloaded issue row covering it", () => {
+    const message = "疑似挖礦：VMID 10388 過去 24 小時平均 CPU 97.0%，已存證，未自動暫停；讀不到顯卡狀態，未自動暫停，請人工確認";
+    const rows = mergeInfraProblems(
+      [{
+        kind: "guest_overloaded", severity: "warning", scope: "qemu", target: "web",
+        vmid: 10388, connection_id: 1, signals: [{ metric: "cpu", value: 97, threshold: 90 }],
+      }],
+      [{
+        id: "m1", scope: "vm", target: "10388", metric: "cpu", value: 97, threshold: 90,
+        connection_id: 1, message,
+      }],
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].source).toBe("issue");
+    const text = describeInfraProblem(rows[0], t);
+    expect(text).toContain("AdminDashboardPage.pveMetriccpu 97%");
+    expect(text).toContain(message);
+  });
+
+  it("keeps both alert messages when a general cpu alert and a mining alert cover the same guest", () => {
+    const general = "VM 10388 的 CPU 用量達 97.0%，超過閾值 90%";
+    const mining = "疑似挖礦：VMID 10388 過去 24 小時平均 CPU 97.0%，已存證，未自動暫停；讀不到顯卡狀態，未自動暫停，請人工確認";
+    const generalAlert = { id: "g1", scope: "vm", target: "10388", metric: "cpu", value: 97, threshold: 90, connection_id: 1, message: general };
+    const miningAlert = { id: "m1", scope: "vm", target: "10388", metric: "cpu", value: 97, threshold: 90, connection_id: 1, message: mining };
+    for (const alerts of [[generalAlert, miningAlert], [miningAlert, generalAlert]]) {
+      const rows = mergeInfraProblems([], alerts);
+      expect(rows).toHaveLength(1);
+      const text = describeInfraProblem(rows[0], t);
+      expect(text).toContain(general);
+      expect(text).toContain(mining);
+      expect(text).toContain("讀不到顯卡狀態，未自動暫停，請人工確認");
+    }
+  });
+
+  it("does not repeat a merged message when the same alert arrives twice", () => {
+    const message = "疑似挖礦：VMID 10388 過去 24 小時平均 CPU 97.0%，已存證，未自動暫停；讀不到顯卡狀態，未自動暫停，請人工確認";
+    const alert = { id: "m1", scope: "vm", target: "10388", metric: "cpu", value: 97, threshold: 90, connection_id: 1, message };
+    const rows = mergeInfraProblems([], [alert, { ...alert }]);
+    expect(rows).toHaveLength(1);
+    expect(describeInfraProblem(rows[0], t).split(message)).toHaveLength(2);
+  });
+
   it("shows a non-system alert message after the metric detail, and keeps the detail when there is no message", () => {
     expect(describeInfraProblem(
       { source: "alert", scope: "node", target: "pve1", metric: "disk", value: 96, threshold: 90, message: "node pve1 的 disk 用量達 96.0%，超過閾值 90%" },

@@ -62,35 +62,44 @@ function issueRowKey(issue) {
 export function mergeInfraProblems(issues = [], alerts = []) {
   /* guest 以 (vmid, metric) 為身分、連線分開記：同號機器在不同叢集是兩件事，
      不能因為 vmid 相同就把另一叢集的告警當重複丟掉。連線為 null 代表來源
-     沒給（例如 issue 還沒帶 connection_id），比對時退回只看 vmid。 */
+     沒給（例如 issue 還沒帶 connection_id），比對時退回只看 vmid。
+     涵蓋的對應要記住是哪一列：被涵蓋的告警只併一列，但訊息不能一起丟，
+     例如同一台機器同時有一般 CPU 告警與疑似挖礦告警，挖礦那句「讀不到
+     顯卡狀態，請人工確認」只寫在告警訊息裡，丟掉就看不到。 */
   const coveredGuests = new Map();
   const coveredOther = new Set();
   const rows = [];
 
-  const markGuest = (vmid, metric, connectionId) => {
+  const markGuest = (vmid, metric, connectionId, row) => {
     const identity = `${vmid}|${metric}`;
-    let connections = coveredGuests.get(identity);
-    if (!connections) {
-      connections = new Set();
-      coveredGuests.set(identity, connections);
+    let byConnection = coveredGuests.get(identity);
+    if (!byConnection) {
+      byConnection = new Map();
+      coveredGuests.set(identity, byConnection);
     }
-    connections.add(connectionId ?? null);
+    const key = connectionId ?? null;
+    if (!byConnection.has(key)) byConnection.set(key, row);
   };
-  const guestCovered = (vmid, metric, connectionId) => {
-    const connections = coveredGuests.get(`${vmid}|${metric}`);
-    if (!connections) return false;
-    if (connectionId == null) return true;
-    return connections.has(connectionId) || connections.has(null);
+  const coveredGuestRow = (vmid, metric, connectionId) => {
+    const byConnection = coveredGuests.get(`${vmid}|${metric}`);
+    if (!byConnection || byConnection.size === 0) return undefined;
+    if (connectionId != null) {
+      if (byConnection.has(connectionId)) return byConnection.get(connectionId);
+      if (byConnection.has(null)) return byConnection.get(null);
+      return undefined;
+    }
+    if (byConnection.has(null)) return byConnection.get(null);
+    return byConnection.values().next().value;
+  };
+  const appendMessage = (row, message) => {
+    if (!message) return;
+    row.messages ??= [];
+    if (!row.messages.includes(message)) row.messages.push(message);
   };
 
   for (const issue of issues) {
     const signals = issue.signals ?? [];
-    if (GUEST_SCOPES.has(issue.scope) && signals.length) {
-      for (const signal of signals) markGuest(issue.vmid, signal.metric, issue.connection_id);
-    } else {
-      for (const key of issueKeys(issue)) coveredOther.add(key);
-    }
-    rows.push({
+    const row = {
       source: "issue",
       key: issueRowKey(issue),
       kind: issue.kind,
@@ -100,20 +109,30 @@ export function mergeInfraProblems(issues = [], alerts = []) {
       vmid: issue.vmid ?? null,
       connection_id: issue.connection_id ?? null,
       signals,
-    });
+      messages: [],
+    };
+    rows.push(row);
+    if (GUEST_SCOPES.has(issue.scope) && signals.length) {
+      for (const signal of signals) markGuest(issue.vmid, signal.metric, issue.connection_id, row);
+    } else {
+      for (const key of issueKeys(issue)) coveredOther.add(key);
+    }
   }
 
   for (const alert of alerts) {
     const vmid = alert.scope === "vm" ? Number(alert.target) || null : null;
     if (alert.scope === "vm") {
-      if (guestCovered(vmid ?? alert.target, alert.metric, alert.connection_id)) continue;
-      markGuest(vmid ?? alert.target, alert.metric, alert.connection_id);
+      const existing = coveredGuestRow(vmid ?? alert.target, alert.metric, alert.connection_id);
+      if (existing) {
+        appendMessage(existing, alert.message);
+        continue;
+      }
     } else {
       const key = alertKey(alert);
       if (coveredOther.has(key)) continue;
       coveredOther.add(key);
     }
-    rows.push({
+    const row = {
       source: "alert",
       key: `alert-${alert.id}`,
       severity: "warning",
@@ -125,7 +144,12 @@ export function mergeInfraProblems(issues = [], alerts = []) {
       value: alert.value,
       threshold: alert.threshold,
       message: alert.message ?? null,
-    });
+      messages: alert.message ? [alert.message] : [],
+    };
+    rows.push(row);
+    if (alert.scope === "vm") {
+      markGuest(vmid ?? alert.target, alert.metric, alert.connection_id, row);
+    }
   }
 
   // 嚴重的排前面，其餘維持來源順序
@@ -134,10 +158,17 @@ export function mergeInfraProblems(issues = [], alerts = []) {
 
 /** 一列異常要顯示的說明文字。 */
 export function describeInfraProblem(row, t) {
+  /* 合併進同一列的告警訊息：messages 是 mergeInfraProblems 累積的完整清單，
+     沒經過合併的列只有單一 message，兩者都要能顯示。 */
+  const extraMessages = row.messages?.length
+    ? row.messages
+    : row.message
+      ? [row.message]
+      : [];
   /* 平台健康告警（scope=system、metric=health）的 value／threshold 是失敗次數或 0/1，
      不是百分比，也沒有對應的指標名稱；直接顯示後端寫好的說明（同監控頁的作法）。 */
   if (row.source === "alert" && row.scope === "system") {
-    return row.message || t("AdminDashboardPage.systemHealthAlert");
+    return extraMessages[0] || t("AdminDashboardPage.systemHealthAlert");
   }
   if (row.source === "alert") {
     const metric = t(`AdminDashboardPage.pveMetric${row.metric}`);
@@ -148,13 +179,16 @@ export function describeInfraProblem(row, t) {
     });
     /* 非平台告警的訊息帶有指標以外的資訊（例如疑似挖礦的處置結果、讀不到顯卡須人工確認），
        只畫指標用量會把挖礦警告看成一般高負載；指標說明保留，訊息接在後面（同監控頁的作法） */
-    return row.message ? `${detail} · ${row.message}` : detail;
+    return extraMessages.length ? `${detail} · ${extraMessages.join(" · ")}` : detail;
   }
   if (row.kind === "node_offline") return t("AdminDashboardPage.pveIssueNodeOffline");
   const signals = (row.signals ?? [])
     .map((signal) => `${t(`AdminDashboardPage.pveMetric${signal.metric}`)} ${Number(signal.value).toFixed(0)}%`)
     .join(" · ");
-  return signals || t("AdminDashboardPage.pveIssueOverloaded");
+  const base = signals || t("AdminDashboardPage.pveIssueOverloaded");
+  /* 被同一台同指標的告警涵蓋時，訊息併進這列：issue 只畫用量，挖礦那句
+     「讀不到顯卡狀態，請人工確認」會跟著訊息一起消失，所以接在用量後面。 */
+  return extraMessages.length ? `${base} · ${extraMessages.join(" · ")}` : base;
 }
 
 /**

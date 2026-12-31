@@ -47,6 +47,9 @@ export default function Tabs({
   const moreRef = useRef(null);
   const moreMeasureRef = useRef(null);
   const pendingFocusRef = useRef(null);
+  /* 記下設 pending 焦點時的 value：value 還停在那個分頁時，確認對話框可能還沒回來；
+     value 已經變成第三個分頁時，那次待處理的焦點就作廢 */
+  const pendingBaseValueRef = useRef(null);
   const menuId = useId();
   /* 排在外面的分頁數；null＝全部排開（也是量寬度時的狀態） */
   const [visibleCount, setVisibleCount] = useState(null);
@@ -105,7 +108,9 @@ export default function Tabs({
     }
     remeasurePendingRef.current = false;
     if (visibleCountRef.current !== null) {
-      if (pendingFocusRef.current == null && moreRef.current && document.activeElement === moreRef.current) {
+      const pendingIsCurrent = pendingFocusRef.current != null
+        && String(pendingFocusRef.current) === String(value);
+      if (!pendingIsCurrent && moreRef.current && document.activeElement === moreRef.current) {
         restoreMoreFocusRef.current = true;
       }
       measureDecisionRef.current = undefined;
@@ -114,7 +119,7 @@ export default function Tabs({
       const count = measure();
       if (count !== null) setVisibleCount(count);
     }
-  }, [measure]);
+  }, [measure, value]);
 
   // 換了選中的分頁、或分頁的字／徽章變了：全部排開重量一次。
   // 要排在下面那個量寬度的 effect 前面：同一次提交裡先清成 null、再由量寬度的設回去；
@@ -137,7 +142,7 @@ export default function Tabs({
   // 量到放得下時沒有狀態變化、visibleCount 仍是 null，靠 measureDecisionRef 分辨
   useLayoutEffect(() => {
     if (!restoreMoreFocusRef.current) return;
-    if (pendingFocusRef.current != null) {
+    if (pendingFocusRef.current != null && String(pendingFocusRef.current) === String(value)) {
       restoreMoreFocusRef.current = false;
       return;
     }
@@ -207,16 +212,32 @@ export default function Tabs({
   useEffect(() => {
     const target = pendingFocusRef.current;
     if (target == null) return;
+    if (String(value) !== String(target)) {
+      // 目標還沒真的成為選中值就不移焦點：onChange 可能被拒絕（例如未儲存修改的確認按了取消），
+      // 這時 value 還停在選取前的分頁，先保留待處理的焦點，等確認後 value 變了再跟；
+      // value 已經變成第三個分頁時，待處理的焦點作廢，清掉免得之後搶焦點
+      if (pendingBaseValueRef.current != null && String(value) !== String(pendingBaseValueRef.current)) {
+        pendingFocusRef.current = null;
+        pendingBaseValueRef.current = null;
+      }
+      return;
+    }
     const tab = [...(listRef.current?.children ?? [])].find((el) => el.dataset.tabsValue === String(target));
     if (tab) {
       tab.focus();
       pendingFocusRef.current = null;
+      pendingBaseValueRef.current = null;
     }
   });
 
   const shown = visibleIndexes(visibleCount);
   const hidden = options.filter((_, index) => !shown.includes(index));
   const menu = useDialogPresence(menuOpen && hidden.length > 0, 130);
+  /* 沒有收起來的分頁時「更多」按鈕與清單都不畫了，但 menuOpen 還停在 true，後續的重量會一直被延後；
+     這時把清單狀態關掉，讓開著時被延後的重量能補上 */
+  useEffect(() => {
+    if (menuOpen && hidden.length === 0) setMenuOpen(false);
+  }, [menuOpen, hidden.length]);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
 
   const moveTo = (index) => {
@@ -224,6 +245,7 @@ export default function Tabs({
     const option = options[next];
     if (!option) return;
     pendingFocusRef.current = option.value;
+    pendingBaseValueRef.current = value;
     onChange(option.value);
   };
 
@@ -231,6 +253,7 @@ export default function Tabs({
      隨後重量又會把它換掉，沒記下來焦點就掉到 body */
   const selectFromMenu = (nextValue) => {
     pendingFocusRef.current = nextValue;
+    pendingBaseValueRef.current = value;
     onChange(nextValue);
   };
 

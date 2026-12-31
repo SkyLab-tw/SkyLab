@@ -72,9 +72,11 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
     enabled: Boolean(template?.id) && allowPassword && template?.resource_type === "qemu",
   });
   const isWindows = detailQuery.data?.is_windows === true;
-  /* 單一範本查詢會從 PVE 回填規格；清單那份可能是 null。沒動過滑桿時用查詢到的規格更新畫面 */
-  const knownCores = detailQuery.data?.default_cores ?? template?.default_cores ?? null;
-  const knownMemory = detailQuery.data?.default_memory ?? template?.default_memory ?? null;
+  /* 清單的規格最優先；單一範本查詢只用這次開視窗之後成功抓到的結果回填，
+     舊快取不準蓋掉清單的新規格，抓取失敗時也不用舊值頂替 */
+  const freshDetail = detailQuery.isFetchedAfterMount && !detailQuery.isError ? detailQuery.data : undefined;
+  const knownCores = template?.default_cores ?? freshDetail?.default_cores ?? null;
+  const knownMemory = template?.default_memory ?? freshDetail?.default_memory ?? null;
   useEffect(() => {
     if (!coresTouched && knownCores != null && cores !== knownCores) setCores(knownCores);
   }, [coresTouched, knownCores, cores]);

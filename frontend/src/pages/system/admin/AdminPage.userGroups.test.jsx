@@ -103,7 +103,7 @@ beforeEach(() => {
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
-  mocks.listAll.mockResolvedValue([user("a"), user("b"), user("c")]);
+  mocks.listAll.mockResolvedValue({ data: [user("a"), user("b"), user("c")], count: 3, truncated: false });
   mocks.getRegistrationPolicy.mockResolvedValue({ signup_enabled: false, approval_required: false, google_signup_enabled: false });
   mocks.listPendingRegistrations.mockResolvedValue({ data: [], count: 0 });
   mocks.groupList.mockResolvedValue({ data: [group("g1", 2)], count: 1 });

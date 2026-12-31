@@ -102,6 +102,11 @@ function setInputValue(input, value) {
   input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
+function setSelectValue(select, value) {
+  Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, value);
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
 function clickButton(text) {
   const button = [...document.querySelectorAll("button")].find((b) => b.textContent.includes(text));
   expect(button, `找不到按鈕 ${text}`).toBeTruthy();
@@ -141,6 +146,8 @@ test("已選的機器暫時不在清單裡時保留選擇，不換成清單第�
 
   /* 某條 PVE 連線短暫列不出機器：清單只剩另一條連線的第一台 */
   await mount({ nodes: [node(201, "other-01")], initialSource: "101", initialTarget: "102" });
+  expect(document.querySelector("#cd-peer-source").value).toBe("101");
+  expect(document.querySelector("#cd-peer-target").value).toBe("102");
   expect(document.body.textContent).toContain("ConnectionDialog.machineUnavailable");
   expect(submitButton().disabled).toBe(true);
 
@@ -149,6 +156,36 @@ test("已選的機器暫時不在清單裡時保留選擇，不換成清單第�
   expect(document.querySelector("#cd-peer-target").value).toBe("102");
   expect(document.body.textContent).not.toContain("ConnectionDialog.machineUnavailable");
   expect(submitButton().disabled).toBe(false);
+});
+
+test("入站選的機器暫時不在清單裡時保留 value，改選現有機器後送出用新機器", async () => {
+  await mount({ nodes: NODES, initialSource: "internet", initialTarget: "102" });
+  expect(document.querySelector("#cd-vm").value).toBe("102");
+
+  await mount({ nodes: [node(201, "other-01")], initialSource: "internet", initialTarget: "102" });
+  const select = document.querySelector("#cd-vm");
+  expect(select.value).toBe("102");
+  expect([...select.options].some((o) => o.value === "102" && o.disabled)).toBe(true);
+  expect(document.body.textContent).toContain("ConnectionDialog.machineUnavailable");
+  expect(submitButton().disabled).toBe(true);
+
+  await act(async () => { setSelectValue(select, "201"); });
+  await flush();
+  expect(document.querySelector("#cd-vm").value).toBe("201");
+  expect(document.body.textContent).not.toContain("ConnectionDialog.machineUnavailable");
+
+  await act(async () => {
+    setInputValue(portInputs()[0], "30022");
+    setInputValue(portInputs()[1], "22");
+  });
+  await act(async () => { submitButton().click(); });
+  await flush();
+  expect(mocks.onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+    kind: "inbound",
+    vmKey: "201",
+    vmid: 201,
+    publish: [{ port: 22, protocol: "tcp", mode: "port_forward", external_port: 30022 }],
+  }));
 });
 
 test("網域環境還在載入時不先顯示對外 port 表單，載入完成後才用網址模式", async () => {
@@ -242,10 +279,42 @@ test("編輯網址服務時把完整網域拆回開頭與 zone，網址沒變不
   );
 });
 
+test("編輯網址時同時有短與長結尾的 zone，拆開頭要取名稱最長的結尾", async () => {
+  mocks.setupContext.mockResolvedValue({
+    enabled: true,
+    zones: [
+      { id: "z1", name: "example.edu" },
+      { id: "z2", name: "lab.example.edu" },
+    ],
+  });
+  await mountWithoutSubmit({
+    nodes: NODES,
+    fixedVmid: 101,
+    fixedName: "web-01",
+    service: { port: 80, protocol: "tcp", domain: "app.lab.example.edu", enable_https: true },
+  });
+  expect(document.querySelector("#cd-prefix").value).toBe("app");
+  expect(document.querySelector("#cd-zone").value).toBe("z2");
+  expect(submitButton().disabled).toBe(false);
+});
+
+test("編輯網址時原網域的結尾不在清單裡，提示原本的網域已不在清單裡", async () => {
+  mocks.setupContext.mockResolvedValue({ enabled: true, zones: [{ id: "z1", name: "example.edu" }] });
+  await mountWithoutSubmit({
+    nodes: NODES,
+    fixedVmid: 101,
+    fixedName: "web-01",
+    service: { port: 80, protocol: "tcp", domain: "app.old.example", enable_https: true },
+  });
+  expect(document.body.textContent).toContain("ConnectionDialog.domainZoneMissing");
+  expect(document.querySelector("#cd-zone").value).toBe("z1");
+  expect(document.querySelector("#cd-prefix").value).toBe("");
+});
+
 test("送出逾時時提示可能仍在處理並通知重抓，不當成確定失敗", async () => {
   mocks.onSubmit.mockResolvedValue({
     ok: false,
-    error: { key: "ConnectionDialog.createFailed", text: "api.requestTimeout" },
+    error: { key: "ConnectionDialog.createFailed", text: "api.requestTimeout", timeout: true },
   });
   await mount({
     nodes: NODES,
@@ -259,6 +328,63 @@ test("送出逾時時提示可能仍在處理並通知重抓，不當成確定�
   });
   await act(async () => { submitButton().click(); });
   await flush();
+  expect(document.body.textContent).toContain("ConnectionDialog.timeoutMayStillApply");
+  expect(mocks.onChanged).toHaveBeenCalled();
+});
+
+test("部分發布成功後逾時時，先移除已成功的列並顯示逾時提示，只通知重抓一次", async () => {
+  mocks.onSubmit.mockResolvedValue({
+    ok: false,
+    partialDone: 1,
+    published: ["22/tcp"],
+    error: {
+      key: "ConnectionDialog.partialFailed",
+      timeout: true,
+      params: { done: 1, port: "80/tcp" },
+    },
+  });
+  await mount({
+    nodes: NODES,
+    initialSource: "internet",
+    initialTarget: "101",
+    onChanged: mocks.onChanged,
+  });
+  await click("ConnectionDialog.addMapping");
+  await act(async () => {
+    setInputValue(portInputs()[0], "30022");
+    setInputValue(portInputs()[1], "22");
+    setInputValue(portInputs()[2], "30080");
+    setInputValue(portInputs()[3], "80");
+  });
+  await act(async () => { submitButton().click(); });
+  await flush();
+
+  expect(portInputs()).toHaveLength(2);
+  expect(portInputs()[0].value).toBe("30080");
+  expect(portInputs()[1].value).toBe("80");
+  expect(document.body.textContent).toContain("ConnectionDialog.timeoutMayStillApply");
+  expect(mocks.onChanged).toHaveBeenCalledTimes(1);
+});
+
+test("編輯對外服務替換逾時時提示可能仍在處理並通知重抓", async () => {
+  await mountWithoutSubmit({
+    nodes: NODES,
+    fixedVmid: 101,
+    fixedName: "web-01",
+    service: { port: 22, protocol: "tcp", external_port: 30022 },
+  });
+  mocks.replacePublishedService.mockRejectedValue({
+    status: 408,
+    timeout: true,
+    message: "api.requestTimeout",
+  });
+  await act(async () => { submitButton().click(); });
+  await flush();
+  expect(mocks.replacePublishedService).toHaveBeenCalledWith(
+    101,
+    { port: 22, protocol: "tcp" },
+    { port: 22, protocol: "tcp", mode: "port_forward", external_port: 30022 },
+  );
   expect(document.body.textContent).toContain("ConnectionDialog.timeoutMayStillApply");
   expect(mocks.onChanged).toHaveBeenCalled();
 });

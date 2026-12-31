@@ -133,10 +133,14 @@ describe("建立申請的 GPU 與撤銷標記", () => {
     expect(vmCancellationText({ review_comment: "Cancelled by admin" }, tFor("zh-TW"))).toBe("由管理員取消");
     expect(vmCancellationText({ review_comment: "Cancelled by quick-practice reclaim" }, tFor("zh-TW")))
       .toBe("因快速練習回收而取消");
+    expect(vmCancellationText({ review_comment: "Cancelled because the account was deleted" }, tFor("zh-TW")))
+      .toBe("因帳號已刪除而取消");
     expect(vmCancellationText({ review_comment: "人留的備註" }, tFor("zh-TW"))).toBeNull();
     expect(vmCancellationText({}, tFor("zh-TW"))).toBeNull();
     for (const lng of ["en", "ja"]) {
       expect(vmCancellationText({ review_comment: "Cancelled by requester" }, tFor(lng)), lng)
+        .not.toContain("RequestReviewPage.");
+      expect(vmCancellationText({ review_comment: "Cancelled because the account was deleted" }, tFor(lng)), lng)
         .not.toContain("RequestReviewPage.");
     }
   });

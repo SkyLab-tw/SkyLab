@@ -7,6 +7,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import ResourceDetailGuideDemo from "./ResourceDetailGuideDemo";
+import ov from "./OverviewTab.module.scss";
 
 const { chartCalls } = vi.hoisted(() => ({ chartCalls: [] }));
 
@@ -60,6 +61,16 @@ describe("ResourceDetailGuideDemo", () => {
     },
   );
 
+  test("總覽的 kpiGrid 父元素是 kpiGridWrap，容器查詢才有祖先可量", async () => {
+    await render("overview");
+
+    const grid = [...host.querySelectorAll("div")].find((el) =>
+      el.className.split(" ").includes(ov.kpiGrid),
+    );
+    expect(grid).not.toBeUndefined();
+    expect(grid.parentElement.className.split(" ")).toContain(ov.kpiGridWrap);
+  });
+
   test("畫面分頁是一張示範用的終端畫面，不會真的連線", async () => {
     const sockets = vi.fn();
     vi.stubGlobal("WebSocket", sockets);
@@ -82,6 +93,7 @@ describe("ResourceDetailGuideDemo", () => {
     await act(async () => networkButton.click());
     const networkChart = [...chartCalls].reverse().find((c) => c.series[0].key === "netin");
     expect(networkChart.unit).toBe("KB/s");
+    expect(networkChart.yAxisWidth).toBe(64);
     expect(networkChart.data[0].netin).toBe(120);
     expect(networkChart.data[0].netout).toBe(55);
   });

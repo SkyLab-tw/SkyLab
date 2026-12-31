@@ -1,7 +1,7 @@
 /**
  * AvailabilityPanel — 月曆日期範圍選擇器版
  * Props:
- *   draft         { resource_type, cores, memory, disk_size?, rootfs_size?, gpu_required?, gpu_mapping_id? }
+ *   draft         { resource_type, cores, memory, disk_size?, rootfs_size?, gpu_required?, gpu_mapping_id?, gpu_mdev_profile? }
  *   startAt/endAt Current form range; keeps direct input, AI import, and calendar selection in sync
  *   onChange      ({ start_at: string|null, end_at: string|null }) => void  — fired only on calendar clicks
  *   onDataChange  (data: object|null) => void  — latest availability preview (or null) for the parent
@@ -120,7 +120,7 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
   /* ── Fetch ── */
   const draftReady = isDraftReady(draft);
   const draftKey = draftReady
-    ? `${draft.resource_type}|${draft.cores}|${draft.memory}|${draft.disk_size ?? ""}|${draft.rootfs_size ?? ""}|${draft.gpu_required ?? 0}|${draft.gpu_mapping_id ?? ""}|${draft.ostemplate ?? ""}|${draft.template_id ?? ""}`
+    ? `${draft.resource_type}|${draft.cores}|${draft.memory}|${draft.disk_size ?? ""}|${draft.rootfs_size ?? ""}|${draft.gpu_required ?? 0}|${draft.gpu_mapping_id ?? ""}|${draft.gpu_mdev_profile ?? ""}|${draft.ostemplate ?? ""}|${draft.template_id ?? ""}`
     : null;
 
   useEffect(() => {
@@ -137,6 +137,9 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
     if (cached && Date.now() - cached.ts < AVAILABILITY_CACHE_TTL_MS) {
       dataKeyRef.current = draftKey;
       setData(cached.data);
+      /* 快取命中的 data 可能是和目前 state 同一個物件，setData 不會觸發
+         上面的回報 effect；換回這組規格時父層剛收到 null，必須明確再通知。 */
+      onDataChangeRef.current?.(cached.data);
       setError(null);
       setLoading(false);
       setRefreshing(false);
@@ -166,6 +169,9 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
           cacheAvailability(draftKey, res);
           dataKeyRef.current = draftKey;
           setData(res);
+          /* 同一個物件回到 state 時 effect 不會再跑，查詢成功也要明確通知，
+             否則父層在換規格時收到的 null 就一直停在那裡。 */
+          onDataChangeRef.current?.(res);
         })
         .catch((err) => {
           if (cancelled || err?.name === "AbortError") return;
@@ -195,16 +201,21 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
     return map;
   }, [data]);
 
-  /* 已結束的時段不算進一天的等級：後端對今天已過的小時也會回傳
-     unavailable 的 slot，拿全部 24 小時當分母的話，今天中午過後
-     就算叢集全空也會被標成「名額有限」。 */
+  /* 已結束的時段不算進一天的等級：後端以目前時間進位到下一個整點為
+     起點，早於起點的 slot 一律 unavailable。判斷以開始時間為準——
+     進行中的這一小時（例如 14:20 的 14:00–15:00）結束時間還沒到，
+     但後端已經回 unavailable，拿結束時間判斷會把整天誤判成額滿。 */
   function isSlotPast(slot, dateStr) {
+    if (slot?.start_at) {
+      const start = new Date(slot.start_at);
+      if (!Number.isNaN(start.getTime())) return start < new Date();
+    }
     if (slot?.end_at) {
       const end = new Date(slot.end_at);
       if (!Number.isNaN(end.getTime())) return end <= new Date();
     }
     if (dateStr === todayStr && typeof slot?.hour === "number") {
-      return slot.hour < new Date().getHours();
+      return slot.hour <= new Date().getHours();
     }
     return false;
   }
@@ -215,6 +226,58 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
   function slotBlocksWholeDay(slot) {
     if (typeof slot?.feasible === "boolean") return !slot.feasible;
     return slot?.status !== "available" && slot?.status !== "limited";
+  }
+
+  /* slot 的時間區間 [start, end)：優先用後端給的 start_at／end_at，
+     只有一邊時補一小時，沒有時間欄位時用 hour 推算；都沒有就回 null，
+     呼叫端把這種舊形狀的 slot 當成和選取重疊。 */
+  function slotInterval(slot, dateStr) {
+    const start = slot?.start_at ? new Date(slot.start_at) : null;
+    const end = slot?.end_at ? new Date(slot.end_at) : null;
+    if (start && !Number.isNaN(start.getTime())) {
+      if (end && !Number.isNaN(end.getTime())) return [start, end];
+      return [start, new Date(start.getTime() + 3_600_000)];
+    }
+    if (end && !Number.isNaN(end.getTime())) {
+      return [new Date(end.getTime() - 3_600_000), end];
+    }
+    if (typeof slot?.hour === "number") {
+      const hourStart = localDateAt(dateStr, slot.hour);
+      if (hourStart) return [hourStart, new Date(hourStart.getTime() + 3_600_000)];
+    }
+    return null;
+  }
+
+  /* 摘要的額滿警告只看表單實際填的 [startAt, endAt)：只檢查和它重疊、
+     而且還沒過去的 slot，整天判斷會把 09:00–17:00 額滿、使用者選
+     18:00–22:00 的情況誤報。沒有資料的日子不算額滿。 */
+  function rangeHasBlockingSlot() {
+    if (!data || !startDate || !endDate) return false;
+    const parsedStart = startAt ? new Date(startAt) : null;
+    const parsedEnd = endAt ? new Date(endAt) : null;
+    const rangeStart = parsedStart && !Number.isNaN(parsedStart.getTime())
+      ? parsedStart
+      : localDateAt(startDate, 0);
+    const rangeEnd = parsedEnd && !Number.isNaN(parsedEnd.getTime())
+      ? parsedEnd
+      : localDateAt(endDate, 23, 59, 59);
+    if (!rangeStart || !rangeEnd) return false;
+    const cursor = new Date(`${startDate}T00:00:00`);
+    const last = new Date(`${endDate}T00:00:00`);
+    while (cursor <= last) {
+      const cursorStr = toDateStr(cursor);
+      const day = dayMap[cursorStr];
+      if (day) {
+        for (const slot of day.slots || []) {
+          if (isSlotPast(slot, cursorStr)) continue;
+          const interval = slotInterval(slot, cursorStr);
+          if (interval && !(interval[0] < rangeEnd && rangeStart < interval[1])) continue;
+          if (slotBlocksWholeDay(slot)) return true;
+        }
+      }
+      cursor.setDate(cursor.getDate() + 1);
+    }
+    return false;
   }
 
   function getDayLevel(dateStr) {
@@ -357,7 +420,9 @@ export default function AvailabilityPanel({ draft, startAt, endAt, onChange, onD
   /* 預覽範圍和點選一樣要逐日檢查，中間有不可選的日子就不預覽整段。 */
   const isHoverPreview = picking === PICK_EXTEND && Boolean(hoverDate) && hoverDate > startDate
     && isRangeSelectable(startDate, hoverDate);
-  const selectionUnavailable = Boolean(data && isComplete && !isRangeSelectable(startDate, endDate));
+  /* 點月曆選日期維持整天判斷；摘要警告改看表單實際填的起迄時間，
+     只有和那段重疊的 slot 放不下才顯示。 */
+  const selectionUnavailable = Boolean(isComplete && rangeHasBlockingSlot());
   const effectiveEnd   = isHoverPreview ? hoverDate : endDate;
   const hasRange       = picking === PICK_IDLE && Boolean(startDate) && Boolean(endDate) && startDate !== endDate;
 

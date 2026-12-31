@@ -52,6 +52,12 @@ function buttonByText(text) {
   return [...document.body.querySelectorAll("button")].find((b) => b.textContent.includes(text));
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((res) => { resolve = res; });
+  return { promise, resolve };
+}
+
 beforeEach(() => {
   vi.resetAllMocks();
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -95,6 +101,49 @@ describe("DomainPage 連線設定", () => {
 
     expect(mocks.updateConfig).toHaveBeenCalledTimes(1);
     expect(mocks.updateConfig).toHaveBeenCalledWith({ account_id: "acc", api_token: "new-token-value" });
+  });
+
+  test("while the pre-open refetch is pending the button is disabled and an opened record modal is not replaced", async () => {
+    const initial = { is_configured: true, has_api_token: true, account_id: "acc" };
+    const pending = deferred();
+    mocks.getConfig.mockResolvedValueOnce(initial).mockReturnValueOnce(pending.promise);
+
+    await act(async () => { root.render(withQueryClient(<DomainPage />)); });
+    await flush();
+    expect(buttonByText("DomainPage.connectionSettings").disabled).toBe(false);
+
+    await act(async () => { buttonByText("DomainPage.connectionSettings").click(); });
+    /* 重抓還沒回來：按鈕停用，使用者不會誤以為沒反應而連點 */
+    expect(buttonByText("DomainPage.connectionSettings").disabled).toBe(true);
+
+    /* 等待期間先開了 DNS 紀錄視窗：重抓完成後不該把連線設定蓋上去 */
+    await act(async () => { buttonByText("DomainPage.addRecord").click(); });
+    await flush();
+    expect(document.body.querySelector('input[placeholder="DomainPage.recordNamePlaceholder"]')).toBeTruthy();
+
+    await act(async () => { pending.resolve(initial); });
+    await flush();
+
+    expect(document.body.querySelector('input[type="password"]')).toBeNull();
+    expect(document.body.querySelector('input[placeholder="DomainPage.recordNamePlaceholder"]')).toBeTruthy();
+    expect(buttonByText("DomainPage.connectionSettings").disabled).toBe(false);
+  });
+
+  test("a failed refetch before opening connection settings does not open the modal with stale config", async () => {
+    mocks.getConfig
+      .mockResolvedValueOnce({ is_configured: true, has_api_token: true, account_id: "acc" })
+      .mockRejectedValueOnce(new Error("cfg-down"));
+
+    await act(async () => { root.render(withQueryClient(<DomainPage />)); });
+    await flush();
+
+    await act(async () => { buttonByText("DomainPage.connectionSettings").click(); });
+    await flush();
+
+    expect(mocks.getConfig).toHaveBeenCalledTimes(2);
+    expect(document.body.querySelector('input[type="password"]')).toBeNull();
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+    expect(mocks.toast.error).toHaveBeenCalledWith("cfg-down");
   });
 
   test("changing the default DNS target warns about stale records and can reapply them", async () => {
@@ -283,5 +332,34 @@ describe("DomainPage 連線設定", () => {
     expect(mocks.listDnsRecords.mock.calls.filter(([zoneId]) => zoneId === "z-old")).toHaveLength(1);
     expect(host.textContent).toContain("www.new.example.edu");
     expect(mocks.toast.error).not.toHaveBeenCalled();
+  });
+
+  test("saving the first Cloudflare config does not show the previous not-configured zone error while zones reload", async () => {
+    mocks.getConfig.mockResolvedValue({ is_configured: false, has_api_token: false });
+    mocks.listZones
+      .mockRejectedValueOnce(Object.assign(new Error("not-configured-400"), { status: 400 }))
+      .mockImplementationOnce(() => new Promise(() => {}));
+    mocks.updateConfig.mockResolvedValue({ is_configured: true, has_api_token: true, account_id: "acc" });
+
+    await act(async () => { root.render(withQueryClient(<DomainPage />)); });
+    await flush();
+    expect(host.textContent).toContain("DomainPage.emptyNotConnected");
+
+    await act(async () => { buttonByText("DomainPage.connectionSettings").click(); });
+    await flush();
+
+    const tokenInput = document.body.querySelector('input[type="password"]');
+    expect(tokenInput).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(tokenInput, "first-token");
+      tokenInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => { document.body.querySelector('button[type="submit"]').click(); });
+    await flush();
+
+    expect(mocks.updateConfig).toHaveBeenCalledTimes(1);
+    expect(mocks.listZones).toHaveBeenCalledTimes(2);
+    expect(host.textContent).not.toContain("not-configured-400");
+    expect(host.querySelector('[data-testid="loading"]')).toBeTruthy();
   });
 });

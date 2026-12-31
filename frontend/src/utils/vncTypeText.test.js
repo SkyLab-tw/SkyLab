@@ -111,11 +111,47 @@ test("caps a catch-up burst so a long sleep does not dump the whole remainder at
   expect(await promise).toBe(40);
 });
 
-test("releaseModifiers sends key-up for Ctrl, Shift and Alt", () => {
+test("does not keep chasing lag after timers recover, so any 100 ms window stays near the normal pace plus one burst", async () => {
+  const rfb = fakeRfb();
+  const sentAt = [];
+  const restore = throttleTimers(200);
+  const promise = typeKeystrokes(rfb, textToKeystrokes("a".repeat(150)).strokes, {
+    delayMs: 10,
+    onProgress: () => sentAt.push(Date.now()),
+  });
+  await new Promise((resolve) => globalThis.setTimeout(resolve, 350));
+  const restoredAt = Date.now();
+  restore();
+  expect(await promise).toBe(150);
+  const afterRestore = sentAt.filter((time) => time >= restoredAt);
+  expect(afterRestore.length).toBeGreaterThan(0);
+  /* 每字 10 ms 的正常節奏在 100 ms 內約 10 個字；恢復後最多再多一次補送上限（16 個），
+     不可像舊做法一樣每 10 ms 再灌一輪 16 個字 */
+  for (let i = 0; i < afterRestore.length; i += 1) {
+    const inWindow = afterRestore.filter((time) => time >= afterRestore[i] && time - afterRestore[i] < 100).length;
+    expect(inWindow).toBeLessThanOrEqual(30);
+  }
+});
+
+test("releaseModifiers sends key-up for Ctrl, Shift, Alt and Meta", () => {
   const rfb = fakeRfb();
   releaseModifiers(rfb);
   expect(rfb.sendKey.mock.calls.every(([, , down]) => down === false)).toBe(true);
   expect(rfb.sendKey.mock.calls.map(([, code]) => code)).toEqual(
-    expect.arrayContaining(["ControlLeft", "ShiftLeft", "AltLeft"]),
+    expect.arrayContaining(["ControlLeft", "ShiftLeft", "AltLeft", "MetaLeft", "MetaRight"]),
   );
+  expect(rfb.sendKey.mock.calls).toContainEqual([0xffeb, "MetaLeft", false]);
+  expect(rfb.sendKey.mock.calls).toContainEqual([0xffec, "MetaRight", false]);
+});
+
+test("releaseModifiers with maskMeta taps Control before releasing Meta, so a lone Meta release does not open the start menu", () => {
+  const rfb = fakeRfb();
+  releaseModifiers(rfb, { maskMeta: true });
+  const calls = rfb.sendKey.mock.calls;
+  const controlDown = calls.findIndex(([keysym, code, down]) => keysym === 0xffe3 && code === "ControlLeft" && down);
+  const controlUp = calls.findIndex(([keysym, code, down]) => keysym === 0xffe3 && code === "ControlLeft" && !down);
+  const metaUp = calls.findIndex(([keysym, code, down]) => keysym === 0xffeb && code === "MetaLeft" && !down);
+  expect(controlDown).toBeGreaterThanOrEqual(0);
+  expect(controlUp).toBeGreaterThan(controlDown);
+  expect(metaUp).toBeGreaterThan(controlUp);
 });

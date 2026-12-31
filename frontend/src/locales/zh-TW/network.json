@@ -36,6 +36,7 @@
   "FirewallPage.deleteConnectionReverse": "反向連線 {{source}} → {{target}}（{{ports}}）也會一併刪除",
   "FirewallPage.deleteConnectionReverseAll": "反向連線 {{source}} → {{target}} 也會一併刪除",
   "FirewallPage.deletingConnection": "正在刪除連線…",
+  "FirewallPage.deletingOtherConnection": "正在刪除另一條連線，請等它完成…",
   "FirewallPage.indexingAllowed": "已允許搜尋引擎收錄這個網址",
   "FirewallPage.indexingBlocked": "已設為不讓搜尋引擎收錄這個網址",
   "FirewallPage.indexingFailed": "搜尋引擎收錄設定更新失敗",

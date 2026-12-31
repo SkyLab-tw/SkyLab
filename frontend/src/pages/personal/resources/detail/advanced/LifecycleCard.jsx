@@ -33,6 +33,16 @@ function tomorrowIso() {
   return d.toISOString().slice(0, 10);
 }
 
+/* 延期申請上限：後端以送出的瀏覽器時區今天比較，日期超過今天起 366 天就退回。
+   取 UTC 與當地今天加 366 天較早的那天，送出的日期兩邊都算在一年內 */
+function extensionMaxIso() {
+  const utc = new Date();
+  utc.setUTCDate(utc.getUTCDate() + 366);
+  const local = new Date();
+  local.setDate(local.getDate() + 366);
+  return [utc.toISOString().slice(0, 10), localDateIso(local)].sort().at(0);
+}
+
 /* 管理員調整帶著瀏覽器時區送出，後端以他當地的今天比較，下限也用當地的明天 */
 function localTomorrowIso() {
   const d = new Date();
@@ -48,6 +58,10 @@ function ExtendModal({ resource, allowNoExpiry, closing, loading, onClose, onSub
   const minDate = currentExpiry && currentExpiry >= earliest
     ? new Date(new Date(currentExpiry).getTime() + 86400000).toISOString().slice(0, 10)
     : earliest;
+  /* 目前到期已超過一年上限時，任何晚於它的日期都已超過上限：留著 max 會讓
+     min 晚於 max，欄位反而不能用，所以這種情況不設上限，維持原本的選法 */
+  const maxDate = extensionMaxIso();
+  const effectiveMax = minDate <= maxDate ? maxDate : undefined;
   const [date, setDate] = useState(minDate);
   const [noExpiry, setNoExpiry] = useState(false);
   const [reason, setReason] = useState("");
@@ -98,7 +112,7 @@ function ExtendModal({ resource, allowNoExpiry, closing, loading, onClose, onSub
       ) : (
         <div className={styles.field}>
           <label htmlFor="ext-date">{t("LifecycleCard.newExpiryLabel")}</label>
-          <input id="ext-date" type="date" min={minDate} value={date} onChange={(e) => setDate(e.target.value)} required />
+          <input id="ext-date" type="date" min={minDate} max={effectiveMax} value={date} onChange={(e) => setDate(e.target.value)} required />
           <span className={styles.fieldHint}>{t("LifecycleCard.newExpiryHint")}</span>
         </div>
       )}

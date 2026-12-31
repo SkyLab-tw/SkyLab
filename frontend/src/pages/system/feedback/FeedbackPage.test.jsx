@@ -202,3 +202,36 @@ test("換頁等待新資料時保留上一頁清單並淡化，直到新資料�
   expect(host.textContent).toContain("第二頁回饋");
   expect(contentEl().className).not.toContain("refreshing");
 });
+
+test("翻頁失敗顯示錯誤畫面後，背景重試期間錯誤畫面不淡化、重試鈕可按", async () => {
+  const pending = deferred();
+  mocks.listAll.mockImplementation((params) => {
+    if (params.skip === 40) return Promise.reject(new Error("boom"));
+    return Promise.resolve(pageResponse([feedbackItem("f1", "第一頁回饋")], 45));
+  });
+
+  const client = await renderPage();
+  await act(async () => { host.querySelector('[data-testid="page-2"]').click(); });
+  await act(settle);
+
+  expect(host.querySelector('[data-testid="error"]')).not.toBeNull();
+  expect(contentEl().className).not.toContain("refreshing");
+
+  /* 背景重試：skip=40 的請求暫時掛起，期間錯誤畫面不能被淡化擋住 */
+  mocks.listAll.mockImplementationOnce(() => pending.promise);
+  await act(async () => {
+    void client.refetchQueries({
+      queryKey: feedbackKeys.list({ skip: 40, limit: 20, status: "open", category: undefined }),
+    });
+  });
+  await act(settle);
+
+  expect(host.querySelector('[data-testid="error"]')).not.toBeNull();
+  expect(contentEl().className).not.toContain("refreshing");
+
+  await act(async () => { pending.resolve(pageResponse([feedbackItem("f2", "第三頁回饋")], 45)); });
+  await act(settle);
+
+  expect(host.querySelector('[data-testid="error"]')).toBeNull();
+  expect(host.textContent).toContain("第三頁回饋");
+});

@@ -41,6 +41,49 @@ export function parsePriorityDraft(raw) {
   return value;
 }
 
+/* 非受控的優先度輸入框：key 只用 storage.id，存檔回應不會重建輸入框而吃掉
+   焦點與新草稿。已存值改變時，只有沒有焦點、或內容仍等於剛送出的值，
+   才把輸入框換成新值；有焦點且內容已是新的草稿時保留原樣 */
+function PriorityInput({ storage, onCommit }) {
+  const inputRef = useRef(null);
+  const lastSentRef = useRef(null);
+
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    const focused = document.activeElement === input;
+    const stillSent = lastSentRef.current !== null && input.value === String(lastSentRef.current);
+    if (!focused || stillSent) {
+      if (input.value !== String(storage.user_priority)) {
+        input.value = String(storage.user_priority);
+      }
+    }
+  }, [storage.user_priority]);
+
+  return (
+    <input
+      ref={inputRef}
+      type="number"
+      min={PRIORITY_MIN}
+      max={PRIORITY_MAX}
+      step={1}
+      className={styles.inlineInput}
+      defaultValue={storage.user_priority}
+      onBlur={(e) => {
+        onCommit(storage, e.currentTarget, (value) => {
+          lastSentRef.current = value;
+        });
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          e.currentTarget.blur();
+        }
+      }}
+    />
+  );
+}
+
 /* ── Storage ───────────────────────────────────────── */
 function StorageList() {
   const { t } = useTranslation("system");
@@ -135,14 +178,16 @@ function StorageList() {
   }
 
   /* 優先度草稿在失焦／Enter 才提交；不合法或沒變就還原成已存的值，存檔失敗也還原。
-     存檔中照樣接受新的草稿，排進同一列的佇列裡 */
-  async function commitPriority(storage, input) {
+     存檔中照樣接受新的草稿，排進同一列的佇列裡；真正送出時才通知輸入框
+     剛送出的值，讓它判斷前一筆回應要不要同步覆蓋目前的輸入 */
+  async function commitPriority(storage, input, onSent) {
     const next = parsePriorityDraft(input.value);
     const current = latestStorage(storage.id)?.user_priority ?? storage.user_priority;
     if (next === null || next === current) {
       input.value = String(current);
       return;
     }
+    onSent?.(next);
     const ok = await save(storage, { user_priority: next });
     if (!ok && input.isConnected) {
       input.value = String(latestStorage(storage.id)?.user_priority ?? current);
@@ -200,7 +245,7 @@ function StorageList() {
                   <span className={styles.rowName}>
                     {storage.storage}
                     {multiConnection && storage.connection_name && (
-                      <span className={`${styles.badge} ${styles.badge_muted}`}>{storage.connection_name}</span>
+                      <span className={`${styles.badge} ${styles.badge_muted}`} title={storage.connection_name}>{storage.connection_name}</span>
                     )}
                     {storage.is_shared ? (
                       <span
@@ -233,24 +278,7 @@ function StorageList() {
                 </label>
                 <label className={styles.inlineField} data-guide="storage-priority">
                   <span>{t("SettingsPage.userPriorityTitle")}</span>
-                  {/* 非受控＋key 帶已存值：存檔成功後以新值重建，輸入中不受 re-render 影響；
-                      存檔中不設 readOnly／disabled（會吃掉後續操作），修改排進佇列 */}
-                  <input
-                    key={`${storage.id}:${storage.user_priority}`}
-                    type="number"
-                    min={PRIORITY_MIN}
-                    max={PRIORITY_MAX}
-                    step={1}
-                    className={styles.inlineInput}
-                    defaultValue={storage.user_priority}
-                    onBlur={(e) => commitPriority(storage, e.currentTarget)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        e.currentTarget.blur();
-                      }
-                    }}
-                  />
+                  <PriorityInput key={storage.id} storage={storage} onCommit={commitPriority} />
                 </label>
                 <label className={styles.checkRow} data-guide="storage-enabled">
                   <input

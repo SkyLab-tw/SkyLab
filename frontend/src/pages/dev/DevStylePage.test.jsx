@@ -76,6 +76,7 @@ vi.mock("./sections/FlowSections", () => ({
 let host;
 let root;
 let scrolledIds;
+let scrollPaddings;
 let originalScrollIntoView;
 
 beforeEach(() => {
@@ -83,8 +84,10 @@ beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   originalScrollIntoView = Element.prototype.scrollIntoView;
   scrolledIds = [];
+  scrollPaddings = [];
   Element.prototype.scrollIntoView = vi.fn(function () {
     scrolledIds.push(this.id);
+    scrollPaddings.push(document.documentElement.style.scrollPaddingTop);
   });
   window.history.replaceState(null, "", "/dev/style");
   host = document.createElement("div");
@@ -117,6 +120,15 @@ describe("DevStylePage 分頁捲動", () => {
     await renderPage();
     expect(host.querySelector("#totp")).not.toBeNull();
     expect(scrolledIds).toContain("totp");
+  });
+
+  test("直接開帶錨點的網址時，捲動前已依頂欄高度設定好 scroll-padding-top", async () => {
+    window.location.hash = "totp";
+    await renderPage();
+    expect(scrolledIds).toContain("totp");
+    /* 預設頂欄高度 64px，留白應為 64 + 16 = 80px；若捲動 effect 先於
+       設定留白的 effect 執行，捲動當下留白還沒設好（空字串） */
+    expect(scrollPaddings[scrolledIds.indexOf("totp")]).toBe("80px");
   });
 
   test("頂欄切到流程型分頁，渲染後捲到新分頁的第一區", async () => {

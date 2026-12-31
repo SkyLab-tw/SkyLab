@@ -30,6 +30,9 @@ let queryClient;
 beforeEach(() => {
   notifyManager.setScheduler((callback) => callback());
   queryClient = createTestQueryClient();
+  /* 預設讓伺服器還原失敗：保留瀏覽器備援的還原結果，不真的發出請求 */
+  window.localStorage.clear();
+  vi.spyOn(AiJudgeService, "listPendingAttachments").mockRejectedValue(new Error("附件清單讀取失敗"));
 });
 
 afterEach(() => {
@@ -76,11 +79,15 @@ async function mountTab() {
 }
 
 describe("RubricsTab 刪除項目確認期間版本改變", () => {
-  test("確認視窗開著時換上較新版本，確認後中止且不送出舊內容", async () => {
+  test("確認視窗開著時換上較新版本，確認後以最新內容刪除且不覆蓋別人的修改", async () => {
     const listFiles = vi.spyOn(AiJudgeService, "listFiles")
       .mockResolvedValue([fileWith([item("item-1", "第一項"), item("item-2", "第二項")], 3)]);
     vi.spyOn(AiJudgeService, "listSessionMessages").mockResolvedValue([]);
-    const save = vi.spyOn(AiJudgeService, "updateFileAnalysis").mockResolvedValue({});
+    const save = vi.spyOn(AiJudgeService, "updateFileAnalysis")
+      .mockImplementation(async (_classId, _fileId, analysis, expected) => ({
+        ...fileWith(analysis.items, expected + 1),
+        analysis_json: analysis,
+      }));
     const { container, cleanup } = await mountTab();
     const deleteButton = container.querySelector('button[aria-label="刪除第 2 項：第二項"]');
     expect(deleteButton).toBeTruthy();
@@ -94,11 +101,74 @@ describe("RubricsTab 刪除項目確認期間版本改變", () => {
     await wait(20);
     expect(container.querySelector("td textarea").value).toBe("第一項（已修改）");
 
+    await act(async () => { confirmState.resolve(true); await new Promise((resolve) => setTimeout(resolve, 750)); });
+
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][2].items.map((entry) => entry.id)).toEqual(["item-1"]);
+    expect(save.mock.calls[0][2].items[0].title).toBe("第一項（已修改）");
+    expect(save.mock.calls[0][3]).toBe(4);
+    expect(toastApi.error).not.toHaveBeenCalled();
+    cleanup();
+  });
+
+  test("改第 1 項標題後立刻刪除第 2 項，自動儲存完成後確認仍刪除且保留新標題", async () => {
+    vi.spyOn(AiJudgeService, "listFiles")
+      .mockResolvedValue([fileWith([item("item-1", "第一項"), item("item-2", "第二項")], 3)]);
+    vi.spyOn(AiJudgeService, "listSessionMessages").mockResolvedValue([]);
+    const save = vi.spyOn(AiJudgeService, "updateFileAnalysis")
+      .mockImplementation(async (_classId, _fileId, analysis, expected) => ({
+        ...fileWith(analysis.items, expected + 1),
+        analysis_json: analysis,
+      }));
+    const { container, cleanup } = await mountTab();
+
+    const titleInput = container.querySelector("td textarea");
+    act(() => {
+      const proto = Object.getPrototypeOf(titleInput);
+      Object.getOwnPropertyDescriptor(proto, "value").set.call(titleInput, "第一項（已修改）");
+      titleInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const deleteButton = container.querySelector('button[aria-label="刪除第 2 項：第二項"]');
+    expect(deleteButton).toBeTruthy();
+    await act(async () => { deleteButton.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(confirmState.resolve).toBeTruthy();
+
+    /* 確認視窗開著時自己的自動儲存先完成，版本從 3 變 4 */
+    await wait(750);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][3]).toBe(3);
+
+    await act(async () => { confirmState.resolve(true); await new Promise((resolve) => setTimeout(resolve, 750)); });
+
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][2].items.map((entry) => entry.id)).toEqual(["item-1"]);
+    expect(save.mock.calls[1][2].items[0].title).toBe("第一項（已修改）");
+    expect(save.mock.calls[1][3]).toBe(4);
+    expect(toastApi.error).not.toHaveBeenCalled();
+    cleanup();
+  });
+
+  test("確認期間該項目已被別人刪掉時，不送出並顯示刪除專用提示", async () => {
+    const listFiles = vi.spyOn(AiJudgeService, "listFiles")
+      .mockResolvedValue([fileWith([item("item-1", "第一項"), item("item-2", "第二項")], 3)]);
+    vi.spyOn(AiJudgeService, "listSessionMessages").mockResolvedValue([]);
+    const save = vi.spyOn(AiJudgeService, "updateFileAnalysis").mockResolvedValue({});
+    const { container, cleanup } = await mountTab();
+    const deleteButton = container.querySelector('button[aria-label="刪除第 2 項：第二項"]');
+    expect(deleteButton).toBeTruthy();
+
+    await act(async () => { deleteButton.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(confirmState.resolve).toBeTruthy();
+
+    listFiles.mockResolvedValue([fileWith([item("item-1", "第一項")], 4)]);
+    act(() => { void queryClient.refetchQueries({ queryKey: aiJudgeKeys.files("class-1") }); });
+    await wait(20);
+
     await act(async () => { confirmState.resolve(true); await new Promise((resolve) => setTimeout(resolve, 10)); });
 
     expect(save).not.toHaveBeenCalled();
     expect(toastApi.error).toHaveBeenCalledWith(
-      i18n.t("AiJudgePanel.rubricConflict", { ns: "teaching" }),
+      i18n.t("AiJudgePanel.deleteItemConflict", { ns: "teaching" }),
     );
     cleanup();
   });

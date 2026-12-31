@@ -85,7 +85,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   mocks.getRegistrationPolicy.mockResolvedValue({ signup_enabled: true, approval_required: false, google_signup_enabled: true });
   mocks.listPendingRegistrations.mockResolvedValue({ data: [] });
-  mocks.listAll.mockResolvedValue([ME, OTHER]);
+  mocks.listAll.mockResolvedValue({ data: [ME, OTHER], count: 2, truncated: false });
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   host = document.createElement("div");
   document.body.append(host);
@@ -117,7 +117,7 @@ describe("AdminPage 編輯自己的帳號同步登入狀態", () => {
   });
 
   test("編輯自己時密碼欄停用且不顯示重設兩步驟驗證按鈕", async () => {
-    mocks.listAll.mockResolvedValue([{ ...ME, totp_enabled: true }, OTHER]);
+    mocks.listAll.mockResolvedValue({ data: [{ ...ME, totp_enabled: true }, OTHER], count: 2, truncated: false });
     await act(async () => { root.render(withQueryClient(<AdminPage />)); });
     await flush();
 

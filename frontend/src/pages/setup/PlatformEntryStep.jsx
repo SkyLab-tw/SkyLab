@@ -35,11 +35,30 @@ import styles from "./SetupPage.module.scss";
 
 const IPV4_PATTERN = /^(\d{1,3}\.){3}\d{1,3}$/;
 
-/* 平台入口最後一次成功套用到的 Gateway 主機（這次頁面生命週期內）。
+const APPLIED_GATEWAY_HOST_STORAGE_KEY = "skylab:setup:platform-entry:applied-gateway-host";
+
+/* 平台入口最後一次成功套用到的 Gateway 主機。
  * 後端回傳的設定沒有記錄套用時的 Gateway 主機，所以只有在精靈裡記住
  * 才能判斷 Gateway 主機換過之後，設定還沒套用到目前這台：未定義代表
- * 還沒看過已啟用的設定，第一次看到就以目前的主機當基準。 */
+ * 還沒看過已啟用的設定，第一次看到就以目前的主機當基準。成功套用時
+ * 另外寫進 sessionStorage，重新整理精靈後基準還在；讀寫失敗時退回
+ * 只靠模組變數（重新整理後會重新以目前主機當基準）。 */
 let appliedGatewayHost;
+try {
+  appliedGatewayHost = sessionStorage.getItem(APPLIED_GATEWAY_HOST_STORAGE_KEY) || undefined;
+} catch {
+  appliedGatewayHost = undefined;
+}
+
+function rememberAppliedGatewayHost(host) {
+  if (!host) return;
+  appliedGatewayHost = host;
+  try {
+    sessionStorage.setItem(APPLIED_GATEWAY_HOST_STORAGE_KEY, host);
+  } catch {
+    /* 儲存不可用時只靠模組變數 */
+  }
+}
 
 /** 還沒填過上游時的預設值：管理員現在就是直接連著部署機在跑精靈，
  *  網址列是 IP 的話，那個位址多半就是 Gateway 要轉送的目標 */
@@ -70,8 +89,9 @@ export default function PlatformEntryStep({ gatewayReady, onSaved, onSkip, onBac
   const [error, setError] = useState("");
   /* 憑證已設定時，點了「改用其他憑證」才顯示路徑欄位並在送出時帶上新路徑 */
   const [editingCertificate, setEditingCertificate] = useState(false);
-  /* 卸載後不再寫入 state 或前進步驟：存檔期間點步驟列離開時，
-   * 請求仍會跑完，但不能把人拉回完成步驟，錯誤也要能用 toast 看到 */
+  /* 卸載後不再寫入元件內的 state：存檔期間點步驟列離開時，
+   * 請求仍會跑完，成功仍要回報給父層記下結果（父層只在還停在
+   * 這一步時才前進），錯誤也要能用 toast 看到 */
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -97,6 +117,13 @@ export default function PlatformEntryStep({ gatewayReady, onSaved, onSkip, onBac
   function setField(name, value) {
     setFormDraft((prev) => ({ ...(prev ?? loadedForm), [name]: value }));
     if (name === "upstream_host" || name === "upstream_port") setTestResult(null);
+  }
+
+  /* 取消更換憑證：回到已設定的憑證，不送出剛填的路徑 */
+  function cancelCertificateChange() {
+    setEditingCertificate(false);
+    setCert({ ssl_certificate_path: "", ssl_certificate_key_path: "" });
+    setError("");
   }
 
   async function handleTest() {
@@ -142,7 +169,7 @@ export default function PlatformEntryStep({ gatewayReady, onSaved, onSkip, onBac
       const payload = { ...toPlatformPayload(form), ...(needsCert ? toCertificatePayload(cert) : {}) };
       const result = await SetupService.savePlatformEntry(payload);
       /* 套用的 Gateway 主機以回傳值為準（沒有就用送出時的目前主機） */
-      appliedGatewayHost = result?.gateway_host || config.gateway_host;
+      rememberAppliedGatewayHost(result?.gateway_host || config.gateway_host);
       /* 快取與提示不受卸載影響：使用者中途換步驟，回來時仍看得到最新設定 */
       setupCache.setPlatformEntry(result);
       toast.success(t("SetupPage.platformSaved"));
@@ -151,8 +178,10 @@ export default function PlatformEntryStep({ gatewayReady, onSaved, onSkip, onBac
         setFormDraft(form);
         setEditingCertificate(false);
         setCert({ ssl_certificate_path: "", ssl_certificate_key_path: "" });
-        onSaved(result);
       }
+      /* 成功回報不受卸載影響：父層要記下結果，好讓摘要與步驟打勾
+       * 跟得上實際已啟用的設定；是否前進由父層依目前步驟決定 */
+      onSaved(result);
     } catch (err) {
       const message = err?.message ?? t("SetupPage.platformSaveFailed");
       /* toast 讓離開這一步之後也看得到錯誤；還在這一步時內聯錯誤也留著 */
@@ -320,6 +349,19 @@ export default function PlatformEntryStep({ gatewayReady, onSaved, onSkip, onBac
             />
             <small className={styles.fieldHint}>{t("SetupPage.platformCertificateHint")}</small>
           </label>
+        </div>
+      )}
+
+      {editingCertificate && (
+        <div className={styles.testRow}>
+          <button
+            type="button"
+            className={styles.btnSecondary}
+            onClick={cancelCertificateChange}
+            disabled={busy}
+          >
+            {t("SetupPage.platformCancelCertificateChange")}
+          </button>
         </div>
       )}
 

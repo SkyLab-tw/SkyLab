@@ -9,7 +9,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeAll, expect, test } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
 
 import ScheduleSlotsField from "./ScheduleSlotsField";
 import { MAX_SLOTS } from "./classScheduleForm";
@@ -17,6 +17,16 @@ import i18n from "../../i18n";
 
 // en／ja 語系檔用到才載入；這裡要檢查三語都有 key，先全部載入
 beforeAll(() => i18n.loadLanguages(["en", "ja"]));
+
+/* 固定現在時間在夾具的開始日中午：結束日 2027-09-19 還沒過，不必靠未來日期避開
+   「已經結束」的檢查。只假造 Date，計時器仍用真的。 */
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date(2027, 8, 6, 12, 0) });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 /* i18n.t 找不到 key 時回傳 key 本身，比對 t(key) 抓不到漏翻；先確認三個語系都有 */
 const tt = (key, options) => {
@@ -29,7 +39,7 @@ const tt = (key, options) => {
 const TUE_PM = { key: "a", id: "a", weekday: 1, startTime: "13:10", endTime: "16:00" };
 const THU_AM = { key: "b", id: "b", weekday: 3, startTime: "09:10", endTime: "12:00" };
 
-/** 2027-09-06 是週一；兩週（夾具放在未來，免得被「已經結束」的即時檢查擋下） */
+/** 2027-09-06 是週一；兩週。現在時間由上面的 beforeEach 固定在開始日中午，結束日還沒過 */
 function form(overrides = {}) {
   return {
     name: "Linux 實務", term: "115-1", location: "",

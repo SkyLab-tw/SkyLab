@@ -208,6 +208,21 @@ test("a timed-out reset is not reported as a failure: it may still be applying",
   expect(service.getCredentials.mock.calls.length).toBeGreaterThan(callsBefore);
 });
 
+test("a proxy 504 on reset is not reported as a failure: it may still be applying", async () => {
+  service.resetPassword.mockRejectedValue({ status: 504, message: "HTTP 504" });
+  await renderCard();
+  await openDialog();
+  const callsBefore = service.getCredentials.mock.calls.length;
+
+  await submit();
+
+  expect(toastApi.warning).toHaveBeenCalledWith("CredentialsCard.resetTimeout");
+  expect(toastApi.error).not.toHaveBeenCalled();
+  expect(dialog()).toBeNull();
+  /* 重抓憑證，看後端做完後的狀態 */
+  expect(service.getCredentials.mock.calls.length).toBeGreaterThan(callsBefore);
+});
+
 test("a timed-out key regeneration warns and refetches credentials instead of reporting failure", async () => {
   confirmApi.result = true;
   service.regenerateSshKey.mockRejectedValue({ timeout: true, status: 408, message: "Request timed out" });
@@ -296,4 +311,55 @@ test("LXC key changes keep the immediate-invalidation wording", async () => {
   await act(async () => { button("CredentialsCard.regenerateKey").click(); });
   await flush();
   expect(confirmApi.calls[0].message).toBe("CredentialsCard.regenerateMessage");
+});
+
+test("platform key with an options prefix is still recognised, and another key sharing the prefix stays removable", async () => {
+  await renderCard({
+    platform_public_key: "ssh-ed25519 AAAAPLATFORM user@host",
+    authorized_keys: [
+      "restrict ssh-ed25519 AAAAPLATFORM user@host",
+      "restrict ssh-ed25519 AAAARESTRICTED other@host",
+    ],
+  });
+
+  /* 只看類型 + base64：帶選項前綴的那把是平台金鑰，前綴相同但 base64 不同的仍可刪 */
+  expect(host.textContent.split("CredentialsCard.platformKey").length - 1).toBe(1);
+  expect(host.querySelectorAll('button[title="CredentialsCard.removeKey"]').length).toBe(1);
+});
+
+test("platform key matches even when the trailing comment differs", async () => {
+  await renderCard({
+    platform_public_key: "ssh-ed25519 AAAAPLATFORM user@host",
+    authorized_keys: ["ssh-ed25519 AAAAPLATFORM someone-else@host"],
+  });
+
+  expect(host.textContent).toContain("CredentialsCard.platformKey");
+  expect(host.querySelector('button[title="CredentialsCard.removeKey"]')).toBeNull();
+});
+
+test("comment and blank lines are not listed as keys", async () => {
+  await renderCard({
+    platform_public_key: "ssh-ed25519 AAAAPLATFORM user@host",
+    authorized_keys: [
+      "# ssh-ed25519 AAAAPLATFORM disabled",
+      "",
+      "   ",
+      "ssh-ed25519 AAAAPLATFORM user@host",
+    ],
+  });
+
+  expect(host.textContent).not.toContain("# ssh-ed25519");
+  expect(host.textContent).not.toContain("disabled");
+  expect(host.textContent).toContain("CredentialsCard.platformKey");
+  expect(host.querySelector('button[title="CredentialsCard.removeKey"]')).toBeNull();
+});
+
+test("a list with only comment lines shows the no-keys message", async () => {
+  await renderCard({
+    platform_public_key: "ssh-ed25519 AAAAPLATFORM user@host",
+    authorized_keys: ["# an old, disabled key"],
+  });
+
+  expect(host.textContent).toContain("CredentialsCard.noKeys");
+  expect(host.textContent).not.toContain("# an old");
 });

@@ -134,13 +134,27 @@ export function isEnvironmentEditorPath(path = "") {
   return /^\/course-template-management\/[^/?]+(?:\?|$)/.test(path);
 }
 
+/** 網址裡 returnTo 指向的班級 id；returnTo 不是建立班級精靈時回 null */
+export function returnToClassId(path = "") {
+  const [, search = ""] = String(path ?? "").split("?");
+  const returnTo = new URLSearchParams(search).get("returnTo");
+  if (!returnTo) return null;
+  const [returnPage, returnSearch = ""] = returnTo.split("?");
+  return returnPage === "/class-setup" ? new URLSearchParams(returnSearch).get("classId") : null;
+}
+
+/** 拿掉網址裡的 returnTo，保留其他查詢參數 */
+export function withoutReturnTo(path = "") {
+  const [pathname, search = ""] = String(path ?? "").split("?");
+  const params = new URLSearchParams(search);
+  params.delete("returnTo");
+  const rest = params.toString();
+  return rest ? `${pathname}?${rest}` : pathname;
+}
+
 /** resumePath 的 returnTo 是否指向這個班級的建立精靈（沒有 returnTo 就不算） */
 function resumeTargetsClass(resumePath, classId) {
-  const [, search = ""] = String(resumePath ?? "").split("?");
-  const returnTo = new URLSearchParams(search).get("returnTo");
-  if (!returnTo) return false;
-  const [returnPage, returnSearch = ""] = returnTo.split("?");
-  return returnPage === "/class-setup" && new URLSearchParams(returnSearch).get("classId") === classId;
+  return returnToClassId(resumePath) === classId;
 }
 
 /**

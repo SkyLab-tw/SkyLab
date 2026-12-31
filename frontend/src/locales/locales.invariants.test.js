@@ -178,6 +178,13 @@ describe("locale files", () => {
     expect(catalogs.ja.system["GovernanceTab.miningDesc"]).toContain("利用停止");
   });
 
+  it("uses 一時停止 consistently in the Japanese detected mining ban message", () => {
+    /* 尚未暫停的事件要說 VM 的一時停止，括號不能插在動詞中間 */
+    expect(catalogs.ja.system["MiningIncidentsPanel.banConfirmMessageDetected"]).toBe(
+      "VMID {{vmid}} の所有者アカウントは停止されます（サインイン不可）。この事件はまだ一時停止されていないため、VM が稼働している可能性があります。利用停止時に VM の一時停止を試みますが、失敗した場合は VM が稼働し続けるため、別途手動で停止してください。この操作はユーザー管理画面から管理者が元に戻せます。",
+    );
+  });
+
   it("points the Japanese feedback empty state at the real About tab name", () => {
     /* 「SkyLab について」是分頁內的卡片標題，不是分頁列的名稱 */
     const tabAbout = catalogs.ja.personal["AccountSettingsPage.tabAbout"];
@@ -552,6 +559,34 @@ describe("translation keys used in source", () => {
     expect(missing).toEqual([]);
   });
 
+  /* 動態前綴至少要有一個點：沒有點的模板字串（如 SVG 路徑 `M${x}`、編號 `P${n}`、
+     React key `s${i}`）不是翻譯 key 的前綴，收進來會讓所有以該單一字母開頭的
+     key 都被誤認有引用，死字串檢查就抓不到 */
+  function collectDynamicPrefixes(contents) {
+    const prefixes = new Set();
+    for (const text of contents) {
+      for (const match of text.matchAll(/`([A-Za-z][A-Za-z0-9_]*\.[A-Za-z0-9_.]*)\$\{/g)) {
+        prefixes.add(match[1]);
+      }
+    }
+    return prefixes;
+  }
+
+  it("collects only dotted dynamic prefixes, not single-letter template prefixes", () => {
+    const prefixes = collectDynamicPrefixes([
+      "`M${corner} ${tabHeight}`",
+      "`L${a} ${b}`",
+      "`C${x} ${y}`",
+      "`Q${w} ${h}`",
+      "`M${x0},${y0} C${x1},${y1}`",
+      "`P${sortOrder + 1}`",
+      "`s${i}`",
+      "`UserGuide.${section}.${id}`",
+      "`QuickTemplateFormPage.${field}`",
+    ]);
+    expect([...prefixes].sort()).toEqual(["QuickTemplateFormPage.", "UserGuide."]);
+  });
+
   it("every personal key is referenced, literally or through a dynamic prefix", () => {
     /* 死字串會讓維護者照舊翻譯、也可能誤以為功能還存在（例如已移除的檢查流程）。
      * 引用形式有兩種：字面 key（包括先存成常數再傳給 t），以及 `Prefix.${...}` 這種
@@ -560,12 +595,7 @@ describe("translation keys used in source", () => {
     expect(files.length).toBeGreaterThan(100);
     const contents = files.map((file) => readFileSync(file, "utf8"));
     const joined = contents.join("\n");
-    const prefixes = new Set();
-    for (const text of contents) {
-      for (const match of text.matchAll(/`([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]*)*)\$\{/g)) {
-        prefixes.add(match[1]);
-      }
-    }
+    const prefixes = collectDynamicPrefixes(contents);
     const unused = [];
     for (const key of Object.keys(catalogs[REFERENCE].personal)) {
       const base = baseKey(key);

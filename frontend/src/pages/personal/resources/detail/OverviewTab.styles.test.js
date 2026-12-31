@@ -25,11 +25,11 @@ describe("OverviewTab 樣式", () => {
     expect(css).not.toMatch(/\.heroSide\s*\{[^}]*flex-shrink:\s*0/);
   });
 
-  test("指標格的欄數看內容欄寬（容器查詢），窄於 720px 維持兩欄", () => {
+  test("指標格的欄數看內容欄寬（容器查詢），窄於 840px 維持兩欄", () => {
     const css = compiledCss();
 
     expect(css).toMatch(/\.kpiGridWrap\s*\{[^}]*container-type:\s*inline-size/);
-    expect(css).toMatch(/@container \(min-width: 720px\)\s*\{[^}]*\.kpiGrid\s*\{[^}]*repeat\(4/);
+    expect(css).toMatch(/@container \(min-width: 840px\)\s*\{[^}]*\.kpiGrid\s*\{[^}]*repeat\(4/);
     /* 視窗寬度斷點不再決定四欄：開著 AI 助手時內容欄只有約 552px */
     expect(css).not.toMatch(/@media \(min-width: 992px\)\s*\{[^}]*\.kpiGrid/);
   });

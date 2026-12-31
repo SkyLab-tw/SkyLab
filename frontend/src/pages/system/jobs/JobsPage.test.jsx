@@ -219,6 +219,19 @@ describe("窄版收欄", () => {
     await act(async () => { doneCard.children[0].click(); });
     expect(host.querySelector("[data-testid='job-detail']").textContent).toBe("vm_request:1");
   });
+
+  test("手機（約 325px）：進行中但進度為 null 時卡片不畫沒有欄名的「—」", async () => {
+    const running = { ...detailed, id: "vm_request:3", title: "job-running-null", status: "running", progress: null };
+    mocks.list.mockResolvedValue({ items: [running] });
+    setTableWidth(325);
+    await act(async () => root.render(withQueryClient(<JobsPage />)));
+    await flush();
+
+    expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+    const name = host.querySelector("tbody tr").children[0].textContent;
+    expect(name).toContain("job-running-null");
+    expect(name).not.toContain("—");
+  });
 });
 
 test("駁回的任務顯示 JobsPage.statusRejected，不顯示英文 rejected", async () => {

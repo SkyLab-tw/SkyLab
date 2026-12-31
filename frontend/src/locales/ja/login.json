@@ -267,6 +267,7 @@
   "SetupPage.platformDoneNotice": "プラットフォーム入口は有効です：",
   "SetupPage.platformGatewayChangedNotice": "Gateway のホストが変更されました：プラットフォーム入口は現在の Gateway（{{host}}）にはまだ適用されていません。もう一度保存してください。",
   "SetupPage.platformChangeCertificate": "別の証明書を使う",
+  "SetupPage.platformCancelCertificateChange": "証明書の変更をキャンセル",
   "SetupPage.platformSaved": "プラットフォーム入口を Gateway に適用しました",
   "SetupPage.platformSaveFailed": "プラットフォーム入口の保存に失敗しました",
   "SetupPage.finishTitle": "確認して完了",

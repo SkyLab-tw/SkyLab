@@ -67,6 +67,9 @@ beforeEach(() => {
   /* TanStack Query 預設用 setTimeout(0) 通知元件；改成同步通知，讀取結果在同一個 act 裡就上畫面 */
   notifyManager.setScheduler((callback) => callback());
   queryClient = createTestQueryClient();
+  /* 預設讓伺服器還原失敗：保留瀏覽器備援的還原結果，不真的發出請求 */
+  window.localStorage.clear();
+  vi.spyOn(AiJudgeService, "listPendingAttachments").mockRejectedValue(new Error("附件清單讀取失敗"));
 });
 
 afterEach(() => {
@@ -267,6 +270,39 @@ describe("ChatPanel", () => {
       expect(onUploadFile).not.toHaveBeenCalled();
       busy.cleanup();
     });
+  });
+
+  test("Safari 注音選字確認的 Enter（keyCode 229）不送出，普通的 Enter 才送出", () => {
+    const onSendMessage = vi.fn();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    act(() => {
+      root.render(<ChatPanel messages={[]} onSendMessage={onSendMessage} isLoading={false} />);
+    });
+    const textarea = container.querySelector("textarea");
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    const pressEnter = (keyCode) => {
+      const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      Object.defineProperty(event, "keyCode", { value: keyCode });
+      act(() => {
+        textarea.dispatchEvent(event);
+      });
+    };
+    act(() => {
+      setValue.call(textarea, "防火牆怎麼");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    // Safari 先發 compositionend 再發確認用的 Enter，此時 isComposing 已是 false
+    pressEnter(229);
+    expect(onSendMessage).not.toHaveBeenCalled();
+    expect(textarea.value).toBe("防火牆怎麼");
+
+    pressEnter(13);
+    expect(onSendMessage).toHaveBeenCalledTimes(1);
+    expect(onSendMessage).toHaveBeenCalledWith("防火牆怎麼", []);
+    act(() => root.unmount());
+    container.remove();
   });
 
   test("沒有檢查表時仍不提供任何腳本操作入口", () => {
@@ -685,6 +721,43 @@ describe("ProposalPanel", () => {
     expect(html).toContain("要檢查的服務或連接埠範圍");
     expect(html.match(/type="checkbox"/g)).toHaveLength(2);
     expect(html).toContain("同意套用");
+  });
+
+  test("標頭的可套用數只計後端標為 ready／導師核查的項目", () => {
+    const html = renderToStaticMarkup(
+      <ProposalPanel
+        proposal={[
+          { id: "item-ready", operation: "add", title: "確認 Python 版本" },
+          { id: "item-missing", operation: "add", title: "檢查 Port 8080" },
+        ]}
+        selectedIds={new Set(["item-ready"])}
+        onToggle={() => {}}
+        onApply={() => {}}
+        onSkip={() => {}}
+        disabled={false}
+        itemResults={[
+          {
+            source_index: 1,
+            title: "確認 Python 版本",
+            status: "ready",
+            operation: { id: "item-ready", operation: "add", title: "確認 Python 版本" },
+            missing_information: [],
+            detail: "",
+          },
+          {
+            source_index: 2,
+            title: "檢查 Port 8080",
+            status: "needs_information",
+            operation: { id: "item-missing", operation: "add", title: "檢查 Port 8080" },
+            missing_information: ["要檢查的服務或連接埠範圍"],
+            detail: "",
+          },
+        ]}
+      />,
+    );
+
+    expect(html).toContain("可套用 1");
+    expect(html).not.toContain("可套用 2");
   });
 });
 
@@ -1438,6 +1511,24 @@ describe("proposalToolCallLines", () => {
     ]);
   });
 
+  test("標題只差空白或大小寫視為同一個新增；沒有標題時以 item_id 去重", () => {
+    const message = {
+      metadata_json: {
+        tool_calls: [
+          { status: "staged", operation: "add", title: "Check  A" },
+          { status: "staged", operation: "add", title: "check a" },
+          { status: "staged", operation: "add", item_id: "item-same" },
+          { status: "staged", operation: "add", item_id: "item-same" },
+          { status: "staged", operation: "add", title: "檢查 B" },
+        ],
+      },
+    };
+
+    expect(proposalToolCallLines(message)).toEqual([
+      { icon: "check_circle", text: "已建立 3 項提案" },
+    ]);
+  });
+
   test("沒有 tool_calls metadata 時回傳空陣列", () => {
     expect(proposalToolCallLines({ metadata_json: {} })).toEqual([]);
     expect(proposalToolCallLines(null)).toEqual([]);
@@ -2041,6 +2132,43 @@ describe("teacher review run-once（整組檢查點）", () => {
     container.remove();
   });
 
+  test("有未存草稿時新批次（腳本組沒換）也要標明等存完再載入", async () => {
+    const newBatch = structuredClone(batchPayload);
+    newBatch.run_batch_id = "batch-2";
+    vi.spyOn(AiJudgeService, "listSessionScriptSets").mockResolvedValue([
+      { artifact_set_id: "set-1", is_active: true, status: "approved", children: [] },
+    ]);
+    vi.spyOn(AiJudgeService, "listSessionRuns").mockResolvedValue([
+      { id: "run-1", run_batch_id: "batch-1", status: "completed" },
+    ]);
+    vi.spyOn(AiJudgeService, "getSessionRunBatch")
+      .mockResolvedValueOnce(batchPayload)
+      .mockResolvedValue(newBatch);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const render = (active) => root.render(withQueryClient(<ConfirmProvider><TeacherReviewTab classId="class-1" sessionId="session-1" members={members} active={active} /></ConfirmProvider>, queryClient));
+    await act(async () => {
+      render(true);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    await act(async () => {
+      [...container.querySelectorAll("button")].find((button) => button.textContent.includes("王小明")).click();
+    });
+    await act(async () => {
+      [...container.querySelectorAll("button")].find((button) => button.getAttribute("aria-pressed") !== null && button.textContent.includes("通過")).click();
+    });
+    await act(async () => render(false));
+    await act(async () => {
+      render(true);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expect(container.textContent).toContain(i18n.t("AiJudgePanel.newResultsWaiting", { ns: "teaching" }));
+    expect([...container.querySelectorAll("button")].find((button) => button.textContent.includes(i18n.t("AiJudgePanel.saveStudentBtn", { ns: "teaching" }))).disabled).toBe(false);
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
   test("對不到成員時不把名單列 id 當使用者 id", () => {
     const rows = buildBatchReviewRows(batchPayload, []);
     expect(rows[0].member).toEqual({ student_id: "enrollment-1" });
@@ -2140,6 +2268,55 @@ describe("teacher review run-once（整組檢查點）", () => {
     container.remove();
   });
 
+  test("進度從來沒讀到過時回覆欄停用並說明，重新載入成功後恢復", async () => {
+    vi.spyOn(AiJudgeService, "listSessionRuns").mockResolvedValue([
+      { id: "run-1", artifact_id: "artifact-1", run_batch_id: "batch-1", status: "completed" },
+    ]);
+    vi.spyOn(AiJudgeService, "listSessionScriptSets").mockResolvedValue([
+      { artifact_set_id: "set-1", is_active: true, status: "approved", children: [] },
+    ]);
+    vi.spyOn(AiJudgeService, "getSessionRunBatch").mockResolvedValue(batchPayload);
+    vi.spyOn(AiJudgeService, "getSessionProgress")
+      .mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValue({
+        items: [],
+        students: [{
+          user_id: "user-1", full_name: "王小明", email: "s1@example.edu",
+          completed_item_ids: [], ready_at: null,
+          teacher_reply: "老師已回覆", teacher_reply_at: "2026-09-08T01:00:00Z",
+        }],
+      });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(withQueryClient(
+        <ConfirmProvider><TeacherReviewTab classId="class-1" sessionId="session-1" members={members} /></ConfirmProvider>, queryClient));
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    await act(async () => {
+      [...container.querySelectorAll("button")].find((button) => button.textContent.includes("王小明")).click();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    const textarea = container.querySelector("textarea");
+    expect(textarea).toBeTruthy();
+    expect(textarea.disabled).toBe(true);
+    expect(textarea.getAttribute("placeholder"))
+      .toBe(i18n.t("AiJudgePanel.replyProgressUnavailable", { ns: "teaching" }));
+    expect(container.textContent).not.toContain(i18n.t("AiJudgePanel.progressLoadFailed", { ns: "teaching" }));
+    expect(container.textContent).toContain(i18n.t("AiJudgePanel.progressNeverLoaded", { ns: "teaching" }));
+    await act(async () => {
+      [...container.querySelectorAll("button")]
+        .find((button) => button.textContent.includes(i18n.t("AiJudgePanel.reviewRetryBtn", { ns: "teaching" }))).click();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    const reloadedTextarea = container.querySelector("textarea");
+    expect(reloadedTextarea.disabled).toBe(false);
+    expect(reloadedTextarea.value).toBe("老師已回覆");
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
   test("有判定草稿時放棄未存核查會換上新結果", async () => {
     vi.spyOn(AiJudgeService, "listSessionScriptSets")
       .mockResolvedValueOnce([{ artifact_set_id: "set-1", is_active: true, status: "approved", children: [] }])
@@ -2223,6 +2400,10 @@ describe("teacher review run-once（整組檢查點）", () => {
     });
     let releaseStale;
     getBatch.mockImplementationOnce(() => new Promise((resolve) => { releaseStale = () => resolve(batchPayload); }));
+    /* 儲存後補讀要拿到含新判定的批次：舊的 batchPayload 會把剛存的通過退回未判定 */
+    const savedBatch = structuredClone(batchPayload);
+    savedBatch.students[0].nodes[0].teacher_review = { feedback: "舊留言", decisions: { "check-db": "pass" } };
+    getBatch.mockResolvedValue(savedBatch);
     await act(async () => render(false));
     await act(async () => {
       render(true);
@@ -2242,6 +2423,65 @@ describe("teacher review run-once（整組檢查點）", () => {
     const passButton = [...container.querySelectorAll("button")]
       .find((button) => button.getAttribute("aria-pressed") !== null && button.textContent.includes("通過"));
     expect(passButton.getAttribute("aria-pressed")).toBe("true");
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  test("儲存核查會取消進行中的重讀並補讀到新腳本集", async () => {
+    vi.spyOn(AiJudgeService, "listSessionRuns").mockResolvedValue([
+      { id: "run-1", artifact_id: "artifact-1", run_batch_id: "batch-1", status: "completed" },
+    ]);
+    let releaseStale;
+    const staleFetch = new Promise((resolve) => { releaseStale = resolve; });
+    const listSets = vi.spyOn(AiJudgeService, "listSessionScriptSets")
+      .mockResolvedValueOnce([{ artifact_set_id: "set-1", is_active: true, status: "approved", source_analysis_revision: 1, children: [] }])
+      .mockImplementationOnce(() => staleFetch)
+      .mockResolvedValue([{ artifact_set_id: "set-2", is_active: true, status: "approved", source_analysis_revision: 2, children: [] }]);
+    vi.spyOn(AiJudgeService, "getSessionRunBatch").mockResolvedValue(batchPayload);
+    vi.spyOn(AiJudgeService, "updateTargetReview").mockResolvedValue({
+      id: "run-1",
+      target_results_json: {
+        targets: [{
+          vmid: 101, status: "completed",
+          teacher_review: { feedback: "舊留言", decisions: { "check-db": "pass" }, updated_at: "2026-09-20T00:00:00Z" },
+          parsed_result: { checks: [{ id: "check-db", title: "pg_isready", status: "warning" }] },
+        }],
+      },
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const render = (signal) => root.render(withQueryClient(
+      <ConfirmProvider><TeacherReviewTab classId="class-1" sessionId="session-1" members={members} scriptCreatedSignal={signal} /></ConfirmProvider>, queryClient));
+    await act(async () => {
+      render(0);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expect(container.textContent).toContain("檢查表第 1 版");
+    await act(async () => {
+      [...container.querySelectorAll("button")].find((button) => button.textContent.includes("王小明")).click();
+    });
+    await act(async () => {
+      [...container.querySelectorAll("button")]
+        .find((button) => button.getAttribute("aria-pressed") !== null && button.textContent.includes("通過")).click();
+    });
+    /* 訊號變動觸發的重讀還沒完成就儲存：取消後要補讀，不能停在舊腳本集 */
+    await act(async () => {
+      render(1);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(listSets).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      [...container.querySelectorAll("button")]
+        .find((button) => button.textContent.includes(i18n.t("AiJudgePanel.saveStudentBtn", { ns: "teaching" }))).click();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expect(listSets).toHaveBeenCalledTimes(3);
+    expect(container.textContent).toContain("檢查表第 2 版");
+    await act(async () => {
+      releaseStale([{ artifact_set_id: "set-1", is_active: true, status: "approved", source_analysis_revision: 1, children: [] }]);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
     await act(async () => root.unmount());
     container.remove();
   });
@@ -2574,6 +2814,14 @@ describe("teacher review run-once（整組檢查點）", () => {
       textarea.dispatchEvent(new Event("input", { bubbles: true }));
       await new Promise((resolve) => setTimeout(resolve, 10));
     });
+    // Safari 注音選字確認的 Ctrl+Enter（keyCode 229）不是儲存指令
+    await act(async () => {
+      const composingEnter = new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true });
+      Object.defineProperty(composingEnter, "keyCode", { value: 229 });
+      textarea.dispatchEvent(composingEnter);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expect(saveReply).toHaveBeenCalledTimes(1);
     await act(async () => {
       textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true }));
       await new Promise((resolve) => setTimeout(resolve, 30));

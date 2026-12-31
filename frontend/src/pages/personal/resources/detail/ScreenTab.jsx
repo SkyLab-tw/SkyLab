@@ -6,7 +6,6 @@
  * 機器關著時可以直接在這裡開機（跟首頁、我的資源「啟動並進入」同一套流程），開好畫面自己出現。
  */
 import { useEffect, useId, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import styles from "./ResourceDetailPage.module.scss";
 import screen from "./ScreenTab.module.scss";
@@ -17,7 +16,7 @@ import ErrorState from "../../../../components/ErrorState/ErrorState";
 import NotFoundState from "../../../../components/ErrorState/NotFoundState";
 import { isNotFound } from "../../../../services/api";
 import { useLoadError } from "../../../../hooks/useQueryLoadState";
-import { resourceDetailKeys, useResourceQuery } from "../../../../queries/resourceDetail";
+import { useResourceDetailCacheUpdater, useResourceQuery } from "../../../../queries/resourceDetail";
 import { ensureMachineRunning } from "../../../../services/machineLaunch";
 import { useToast } from "../../../../hooks/useToast";
 import { LIST_REFRESH_INTERVAL } from "../../../../queries/queryClient";
@@ -61,31 +60,12 @@ export default function ScreenTab({ vmid }) {
   });
   const resource = resourceQuery.data ?? null;
   const { error } = useLoadError(resourceQuery);
-  const queryClient = useQueryClient();
+  const detailCache = useResourceDetailCacheUpdater();
   const toast = useToast();
   const [powering, setPowering] = useState(false);
   const abortRef = useRef(null);
-  /* 寫入要照呼叫的順序生效：第一次寫入若還在等取消在途輪詢，第二次不能搶先寫完，
-     否則「開機中」會晚到而蓋掉「執行中」，剛掛上的主控台又被拆掉 */
-  const writeChainRef = useRef(Promise.resolve());
 
   useEffect(() => () => abortRef.current?.abort(), []);
-
-  /* 寫入前先取消還在路上的輪詢：開機前送出的舊回應不能比這次寫入晚到而蓋掉它，
-     否則剛掛上的主控台會被拆掉。取消或寫入中離開分頁（signal 中止）就不再寫。
-     連續寫入串在同一條鏈上：前一次的取消與寫入完成後，下一次才開始取消與寫入 */
-  function writeDetail(detail, signal) {
-    if (detail?.vmid == null) return Promise.resolve();
-    const queryKey = resourceDetailKeys.detail(detail.vmid);
-    const write = async () => {
-      await queryClient.cancelQueries({ queryKey });
-      if (signal?.aborted) return;
-      queryClient.setQueryData(queryKey, detail);
-    };
-    const next = writeChainRef.current.then(write, write);
-    writeChainRef.current = next;
-    return next;
-  }
 
   /* 送開機並等到執行中；開機中的說明由快取的 starting 帶出來，開好就換成畫面 */
   async function powerOn() {
@@ -96,11 +76,11 @@ export default function ScreenTab({ vmid }) {
       const ready = await ensureMachineRunning(vmid, {
         signal: controller.signal,
         onStarting: (current) => {
-          void writeDetail({ ...current, status: "starting" }, controller.signal);
+          void detailCache.update({ ...current, status: "starting" }, { signal: controller.signal });
         },
       });
       if (!controller.signal.aborted && ready) {
-        await writeDetail(ready, controller.signal);
+        await detailCache.update(ready, { signal: controller.signal });
         /* 等不到 running 也要講：狀態回到未執行時按鈕會默默變回「開機」；
            還在 starting 時畫面已有「機器正在開機」，不用再提示 */
         if (!controller.signal.aborted && ready.status !== "running" && ready.status !== "starting") {

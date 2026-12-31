@@ -88,6 +88,9 @@
 
 .detailPane {
   padding: $spacing-16;
+  /* 窄版選取後 scrollIntoView 把詳情捲到視窗頂端時，留出行動版頂欄（56px）的空間，
+     否則 sticky 頂欄會蓋住詳情欄左上角的標題 */
+  scroll-margin-top: 64px;
   @include glass-surface($shadow: var(--shadow-sm));
   border-radius: $radius-12;
   /* 資訊格欄數看詳情欄實際寬度，而不是視窗寬 */

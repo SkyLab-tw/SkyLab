@@ -163,9 +163,9 @@ test("a value outside the range blocks saving and names the field", async () => 
   await submit();
 
   expect(mocks.updateConfig).not.toHaveBeenCalled();
-  expect(mocks.toast.error).toHaveBeenCalledWith(
-    expect.stringContaining("memory_overcommit_ratio"),
-  );
+  const message = mocks.toast.error.mock.calls.at(-1)[0];
+  expect(message).toContain("SettingsPage.memoryOvercommitRatio");
+  expect(message).not.toContain("memory_overcommit_ratio");
 });
 
 test("several out-of-range values are all named before saving", async () => {
@@ -177,8 +177,59 @@ test("several out-of-range values are all named before saving", async () => {
 
   expect(mocks.updateConfig).not.toHaveBeenCalled();
   const message = mocks.toast.error.mock.calls.at(-1)[0];
-  expect(message).toContain("memory_overcommit_ratio");
-  expect(message).toContain("cpu_overcommit_ratio");
+  expect(message).toContain("SettingsPage.memoryOvercommitRatio");
+  expect(message).toContain("SettingsPage.cpuOvercommitRatio");
+  expect(message).not.toContain("memory_overcommit_ratio");
+  expect(message).not.toContain("cpu_overcommit_ratio");
+});
+
+test("an unchanged stored value that does not fit the step does not block saving another field", async () => {
+  /* 資料庫裡已存的 1.25 對 step 0.1 起算點不合（min=1），瀏覽器原生驗證
+     會把整張表單擋下；noValidate 關掉原生驗證、範圍檢查只看改過的欄位，
+     只改練習時段仍可存檔，而且 payload 不含沒動到的 CPU 超配比 */
+  mocks.getConfig.mockResolvedValue({ ...CONFIG, cpu_overcommit_ratio: 1.25 });
+  await renderPage();
+
+  expect(host.querySelector("form").noValidate).toBe(true);
+  expect(inputByKey("SettingsPage.cpuOvercommitRatio").value).toBe("1.25");
+
+  await typeInto(inputByKey("SettingsPage.practiceSessionHours"), "4");
+  await submit();
+
+  expect(mocks.updateConfig).toHaveBeenCalledTimes(1);
+  expect(mocks.updateConfig.mock.calls[0][0]).toEqual({ practice_session_hours: 4 });
+  expect(mocks.toast.error).not.toHaveBeenCalled();
+});
+
+test("fields with a hint also show their allowed range", async () => {
+  await renderPage();
+
+  const leadTime = inputByKey("SettingsPage.scheduledBootLeadTimeMinutes");
+  expect(leadTime.closest("label").textContent).toContain("SettingsPage.scheduledBootLeadTimeMinutesHint");
+  expect(leadTime.closest("label").textContent).toContain("SettingsPage.fieldRange min=0 max=120");
+
+  const gracePeriod = inputByKey("SettingsPage.windowGracePeriodMinutes");
+  expect(gracePeriod.closest("label").textContent).toContain("SettingsPage.windowGracePeriodMinutesHint");
+  expect(gracePeriod.closest("label").textContent).toContain("SettingsPage.fieldRange min=0 max=240");
+
+  const expiryWarning = inputByKey("SettingsPage.expiryWarningHours");
+  expect(expiryWarning.closest("label").textContent).toContain("SettingsPage.expiryWarningHoursHint");
+  expect(expiryWarning.closest("label").textContent).toContain("SettingsPage.fieldRange min=1 max=720");
+});
+
+test("a decimal in an integer field shows the integer-specific message", async () => {
+  await renderPage();
+
+  await typeInto(inputByKey("SettingsPage.scheduledBootBatchSize"), "2.5");
+  await submit();
+
+  expect(mocks.updateConfig).not.toHaveBeenCalled();
+  const message = mocks.toast.error.mock.calls.at(-1)[0];
+  expect(message).toContain("SettingsPage.toastFieldOutOfRangeInteger");
+  expect(message).toContain("SettingsPage.scheduledBootBatchSize");
+  expect(message).toContain("min=1");
+  expect(message).toContain("max=100");
+  expect(message).not.toContain("scheduled_boot_batch_size");
 });
 
 test("a backend 422 names every rejected field by its label, not just the first message", async () => {
@@ -289,6 +340,7 @@ describe("locale keys", () => {
   const KEYS = [
     "SettingsPage.fieldRange",
     "SettingsPage.toastFieldOutOfRange",
+    "SettingsPage.toastFieldOutOfRangeInteger",
     "SettingsPage.toastValidationError",
     "SettingsPage.scheduledBootLeadTimeMinutesHint",
     "SettingsPage.windowGracePeriodMinutesHint",

@@ -105,7 +105,7 @@ test("a slow background retry of a never-loaded user list does not toast the sam
 
 test("a slow background retry of never-loaded registration settings does not toast the same failure again", async () => {
   const retry = slowFailure();
-  mocks.listAll.mockResolvedValue([]);
+  mocks.listAll.mockResolvedValue({ data: [], count: 0, truncated: false });
   mocks.listPendingRegistrations.mockReset();
   mocks.listPendingRegistrations
     .mockRejectedValueOnce(new Error("pending failed"))

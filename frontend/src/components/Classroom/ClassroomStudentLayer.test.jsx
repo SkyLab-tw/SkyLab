@@ -90,6 +90,63 @@ test("polls /classroom/live so a live_started missed by the signalling socket is
   }
 });
 
+test("periodic re-query keeps the watched broadcast when the snapshot reports a different session", async () => {
+  vi.useFakeTimers();
+  try {
+    /* 後端一次只回一場（最早建立的 A），信令卻先通知較新的 B */
+    getLive.mockResolvedValue({ session: { id: "A" } });
+    await render();
+    await emit({ type: "live_started", session_id: "B" });
+    await act(async () => q("banner").click());
+    expect(q("watch").dataset.session).toBe("B");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(q("watch")).not.toBeNull();
+    expect(q("watch").dataset.session).toBe("B");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("periodic re-query with no broadcast still closes the watch", async () => {
+  vi.useFakeTimers();
+  try {
+    getLive.mockResolvedValue({ session: { id: "A" } });
+    await render();
+    await emit({ type: "live_started", session_id: "B" });
+    await act(async () => q("banner").click());
+    expect(q("watch").dataset.session).toBe("B");
+
+    getLive.mockResolvedValue({ session: null });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(q("banner")).toBeNull();
+    expect(q("watch")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("reconnect re-query still switches to a different broadcast reported by the snapshot", async () => {
+  socket.connected = true;
+  await render();
+  await emit({ type: "live_started", session_id: "B" });
+  await act(async () => q("banner").click());
+  expect(q("watch").dataset.session).toBe("B");
+
+  socket.connected = false;
+  await render();
+  getLive.mockResolvedValue({ session: { id: "A" } });
+  socket.connected = true;
+  await render();
+  expect(q("banner")).not.toBeNull();
+  await act(async () => q("banner").click());
+  expect(q("watch").dataset.session).toBe("A");
+});
+
 test("a stale takeover overlay is cleared when the signalling socket reconnects", async () => {
   socket.connected = true;
   await render();

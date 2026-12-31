@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
+import { focusManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { aiApiKeys } from "../../../queries/aiApi";
@@ -113,6 +114,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  focusManager.setFocused(undefined);
 });
 
 describe("AiApiPage my usage", () => {
@@ -145,6 +147,8 @@ describe("AiApiPage my usage", () => {
   test("切回視窗時用量查詢用新的結束時間重抓，不再凍結在進分頁當下", async () => {
     mocks.getMyUsage.mockResolvedValue(usage(1));
     mocks.getMyUsageRecords.mockResolvedValue({ data: [], count: 0 });
+    /* 與正式環境相同保留 refetchOnWindowFocus：切回視窗的重抓交給 TanStack */
+    client.setDefaultOptions({ queries: { ...client.getDefaultOptions().queries, refetchOnWindowFocus: true } });
 
     await renderPage();
     await flush();
@@ -156,11 +160,36 @@ describe("AiApiPage my usage", () => {
 
     /* 讓時間往前走，再模擬切回視窗：結束時間要比第一次新 */
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
-    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    act(() => { focusManager.setFocused(false); });
+    act(() => { focusManager.setFocused(true); });
     await flush();
 
     expect(mocks.getMyUsage).toHaveBeenCalledTimes(2);
     expect(mocks.getMyUsage.mock.calls[1][0].end_date > firstEnd).toBe(true);
+  });
+
+  test("切回視窗重抓失敗時保留已載入的用量，不閃成錯誤畫面", async () => {
+    mocks.getMyUsage.mockResolvedValue(usage(77));
+    mocks.getMyUsageRecords.mockResolvedValue({ data: [], count: 0 });
+    client.setDefaultOptions({ queries: { ...client.getDefaultOptions().queries, refetchOnWindowFocus: true } });
+
+    await renderPage();
+    await flush();
+    const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
+    await act(async () => { usageTab.click(); });
+    await flush();
+    expect(host.textContent).toContain("77");
+
+    mocks.getMyUsage.mockRejectedValue(new Error("offline"));
+    mocks.getMyUsageRecords.mockRejectedValue(new Error("offline"));
+    act(() => { focusManager.setFocused(false); });
+    act(() => { focusManager.setFocused(true); });
+    await flush();
+
+    expect(mocks.getMyUsage).toHaveBeenCalledTimes(2);
+    expect(mocks.getMyUsageRecords).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain("77");
+    expect(host.textContent).not.toContain("Error.title");
   });
 
   test.each([
@@ -615,5 +644,48 @@ describe("AiApiPage keys and requests", () => {
     expect(mocks.listMyCredentials).toHaveBeenCalledTimes(1);
     expect(host.textContent).toContain("AiApiPage.keysNoActiveTitle");
     expect(host.textContent).toContain("AiApiPage.showInactive");
+  });
+
+  test("清單在到期前重抓後仍依實際剩餘時間判定過期，不拖到頁面開著的時間之後", async () => {
+    const soon = { ...credential("soon", "即將到期"), expires_at: new Date(Date.now() + 900).toISOString() };
+    const renamed = { ...soon, api_key_name: "改名後" };
+    mocks.listMyCredentials
+      .mockResolvedValueOnce({ data: [soon] })
+      .mockResolvedValue({ data: [renamed] });
+    await renderPage();
+    await flush();
+    expect(host.querySelector("table").textContent).toContain("AiApiPage.credStatusActive");
+
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
+    await refetch(aiApiKeys.myCredentials);
+    await flush();
+    /* 重抓回來只是改名，到期還沒到，仍在使用中 */
+    expect(host.textContent).toContain("改名後");
+    expect(host.textContent).not.toContain("AiApiPage.keysNoActiveTitle");
+
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 500)); });
+    await flush();
+    expect(host.textContent).toContain("AiApiPage.keysNoActiveTitle");
+  });
+
+  test("分頁回到前景時以當下時間重算狀態，睡眠期間錯過的到期不卡在使用中", async () => {
+    const soon = { ...credential("soon", "即將到期"), expires_at: new Date(Date.now() + 900).toISOString() };
+    mocks.listMyCredentials.mockResolvedValue({ data: [soon] });
+    await renderPage();
+    await flush();
+    expect(host.querySelector("table").textContent).toContain("AiApiPage.credStatusActive");
+
+    /* 模擬睡眠：實體計時器還沒到點，但當下時間已越過到期 */
+    const realNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(realNow + 1000);
+    try {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      await flush();
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    expect(host.textContent).toContain("AiApiPage.keysNoActiveTitle");
   });
 });

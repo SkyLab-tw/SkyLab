@@ -69,6 +69,9 @@ const user = (id) => ({
   id, email: `${id}@example.edu`, full_name: `user-${id}`, role: "student", is_active: true, created_at: "2026-09-01T00:00:00Z",
 });
 
+/* listAll 的回傳形狀：{ data, count, truncated } */
+const page = (data, extra = {}) => ({ data, count: data.length, truncated: false, ...extra });
+
 async function renderPage() {
   await act(async () => { root.render(withQueryClient(<AdminPage />, client)); });
 }
@@ -95,7 +98,7 @@ describe("AdminPage user list refresh", () => {
     const older = deferred();
     const newer = deferred();
     mocks.listAll
-      .mockResolvedValueOnce([user("a"), user("b")])
+      .mockResolvedValueOnce(page([user("a"), user("b")]))
       .mockReturnValueOnce(older.promise)
       .mockReturnValueOnce(newer.promise);
 
@@ -107,8 +110,8 @@ describe("AdminPage user list refresh", () => {
     let second;
     act(() => { first = backgroundRefresh(); });
     act(() => { second = backgroundRefresh(); });
-    await act(async () => { newer.resolve([user("a")]); await second; });
-    await act(async () => { older.resolve([user("a"), user("b")]); await first; });
+    await act(async () => { newer.resolve(page([user("a")])); await second; });
+    await act(async () => { older.resolve(page([user("a"), user("b")])); await first; });
     await flush();
 
     expect(host.textContent).toContain("user-a");
@@ -118,7 +121,7 @@ describe("AdminPage user list refresh", () => {
   test("a refresh sent before a delete does not bring the deleted user back", async () => {
     const stale = deferred();
     mocks.listAll
-      .mockResolvedValueOnce([user("a"), user("b")])
+      .mockResolvedValueOnce(page([user("a"), user("b")]))
       .mockReturnValueOnce(stale.promise);
     mocks.confirm.mockResolvedValue(true);
     mocks.deleteUser.mockResolvedValue({});
@@ -136,7 +139,7 @@ describe("AdminPage user list refresh", () => {
     expect(mocks.deleteUser).toHaveBeenCalledWith("b");
     expect(host.textContent).not.toContain("user-b");
 
-    await act(async () => { stale.resolve([user("a"), user("b")]); await refresh; });
+    await act(async () => { stale.resolve(page([user("a"), user("b")])); await refresh; });
     await flush();
     expect(host.textContent).not.toContain("user-b");
   });
@@ -161,7 +164,7 @@ describe("AdminPage user list refresh", () => {
 
   test("background refresh failures keep the list but warn it may be incomplete", async () => {
     mocks.listAll
-      .mockResolvedValueOnce([user("a")])
+      .mockResolvedValueOnce(page([user("a")]))
       .mockRejectedValueOnce(new Error("503"));
 
     await renderPage();
@@ -189,7 +192,7 @@ describe("AdminPage user list refresh", () => {
 describe("AdminPage pending registrations", () => {
   test("reviewing a registration removes it from the pending list and updates the user row in place", async () => {
     const pendingUser = { ...user("p"), is_active: false };
-    mocks.listAll.mockResolvedValue([user("a"), pendingUser]);
+    mocks.listAll.mockResolvedValue(page([user("a"), pendingUser]));
     mocks.listPendingRegistrations.mockResolvedValue({ data: [pendingUser] });
     mocks.reviewRegistration.mockResolvedValue({ ...pendingUser, is_active: true });
 
@@ -203,14 +206,14 @@ describe("AdminPage pending registrations", () => {
 
     expect(mocks.reviewRegistration).toHaveBeenCalledWith("p", true);
     expect(host.textContent).toContain("AdminPage.pendingRegistrationsTitle (0)");
-    expect(client.getQueryData(userKeys.list).find((u) => u.id === "p").is_active).toBe(true);
+    expect(client.getQueryData(userKeys.list).data.find((u) => u.id === "p").is_active).toBe(true);
     /* 就地更新，不整份重抓 */
     expect(mocks.listAll).toHaveBeenCalledTimes(1);
     expect(mocks.listPendingRegistrations).toHaveBeenCalledTimes(1);
   });
 
   test("a registration settings load failure is reported", async () => {
-    mocks.listAll.mockResolvedValue([]);
+    mocks.listAll.mockResolvedValue(page([]));
     mocks.listPendingRegistrations.mockRejectedValue(new Error("pending failed"));
 
     await renderPage();
@@ -221,7 +224,7 @@ describe("AdminPage pending registrations", () => {
 
   test("已拒絕的帳號在使用者清單可重新核准", async () => {
     const rejectedUser = { ...user("r"), is_active: false, registration_status: "rejected" };
-    mocks.listAll.mockResolvedValue([rejectedUser]);
+    mocks.listAll.mockResolvedValue(page([rejectedUser]));
     mocks.listPendingRegistrations.mockResolvedValue({ data: [] });
     mocks.reviewRegistration.mockResolvedValue({ ...rejectedUser, is_active: true, registration_status: "approved" });
 
@@ -236,7 +239,7 @@ describe("AdminPage pending registrations", () => {
   });
 
   test("待審核清單載入失敗時標題不寫 (0)、展開顯示錯誤而非「沒有待審核」", async () => {
-    mocks.listAll.mockResolvedValue([]);
+    mocks.listAll.mockResolvedValue(page([]));
     mocks.listPendingRegistrations.mockRejectedValue(new Error("pending failed"));
 
     await renderPage();
@@ -251,7 +254,7 @@ describe("AdminPage pending registrations", () => {
 
   test("待審核清單還在載入時標題不寫人數", async () => {
     const pendingLoad = deferred();
-    mocks.listAll.mockResolvedValue([]);
+    mocks.listAll.mockResolvedValue(page([]));
     mocks.listPendingRegistrations.mockReturnValueOnce(pendingLoad.promise);
 
     await renderPage();
@@ -267,7 +270,7 @@ describe("AdminPage pending registrations", () => {
 
   test("拒絕前先確認：取消就不送出，確認才呼叫 reviewRegistration", async () => {
     const pendingUser = { ...user("p"), is_active: false };
-    mocks.listAll.mockResolvedValue([pendingUser]);
+    mocks.listAll.mockResolvedValue(page([pendingUser]));
     mocks.listPendingRegistrations.mockResolvedValue({ data: [pendingUser] });
     mocks.reviewRegistration.mockResolvedValue({ ...pendingUser, is_active: false });
 
@@ -308,7 +311,7 @@ describe("AdminPage user list first-load failure", () => {
   test("按重試後載入成功，錯誤畫面換成清單", async () => {
     mocks.listAll
       .mockRejectedValueOnce(new Error("list failed"))
-      .mockResolvedValueOnce([user("a")]);
+      .mockResolvedValueOnce(page([user("a")]));
 
     await renderPage();
     await flush();
@@ -321,5 +324,22 @@ describe("AdminPage user list first-load failure", () => {
     expect(mocks.listAll).toHaveBeenCalledTimes(2);
     expect(host.textContent).toContain("user-a");
     expect(host.textContent).not.toContain("Error.retry");
+  });
+});
+
+describe("AdminPage user list truncated", () => {
+  test("後端回 count 6000 且 truncated 時，仍列出已載入的帳號並顯示不完整的固定提示", async () => {
+    mocks.listAll.mockResolvedValue(page([user("a"), user("b")], { count: 6000, truncated: true }));
+
+    await renderPage();
+    await flush();
+
+    /* 不整頁失敗：已載入的帳號照常列出、可搜尋與編輯 */
+    expect(host.textContent).toContain("user-a");
+    expect(host.textContent).toContain("user-b");
+    expect(host.textContent).not.toContain("Error.retry");
+    /* 固定提示寫明已載入幾位、總共幾位（t mock 回 key 名） */
+    expect(host.textContent).toContain("users.listAllTruncated");
+    expect(mocks.toast.error).not.toHaveBeenCalled();
   });
 });

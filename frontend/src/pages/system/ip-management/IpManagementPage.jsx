@@ -235,9 +235,11 @@ export default function IpManagementPage() {
 
   /* 三支查詢首載失敗（還沒資料）時，不能把「讀不到」顯示成「尚未設定／沒有資料」：
      後端暫時連不上跟真的沒有設定長得一樣，會讓管理員以為設定不見了而重建、蓋掉原設定。
-     配發清單失敗就顯示錯誤；子網與狀態都還沒拿到（兩支都沒成功），且至少一支失敗時也顯示錯誤。
-     子網查詢非管理員一律 403，不算失敗（非管理員靠 status 判斷是否已設定） */
-  const configKnown = subnetQuery.isSuccess || statusQuery.isSuccess;
+     配發清單失敗就顯示錯誤；子網與狀態都還沒拿到資料，且至少一支失敗時也顯示錯誤。
+     子網查詢非管理員一律 403，不算失敗（非管理員靠 status 判斷是否已設定）。
+     是否已知要用「有沒有資料」判斷，不能看 isSuccess：背景重抓失敗時 status 會變成 error、
+     isSuccess 變 false，但手上仍有上次抓到的資料（子網未設定時 data 是 null，也算已知） */
+  const configKnown = subnetQuery.data !== undefined || statusQuery.data !== undefined;
   const loadFailed = Boolean(
     allocationsView.error
     || (!configKnown && (statusView.error || (isAdmin && subnetView.error))),
@@ -270,11 +272,16 @@ export default function IpManagementPage() {
   );
 
   const stats = useMemo(() => {
+    /* 子網與狀態都還沒有任何來源、且載入失敗時不能把統計顯示成 0：那會被看成總 IP 為 0。
+       查詢成功且確定未設定（status 回 configured: false、數字是 0）時 loadFailed 為 false，照舊顯示 0 */
+    if (loadFailed && subnet == null && status == null) {
+      return { total: null, used: null, free: null };
+    }
     const total = subnet?.total_ips ?? status?.total_ips ?? 0;
     const used  = subnet?.used_ips  ?? status?.used_ips  ?? allocations.length;
     const free  = subnet?.available_ips ?? status?.available_ips ?? Math.max(0, total - used);
     return { total, used, free };
-  }, [allocations, subnet, status]);
+  }, [allocations, loadFailed, subnet, status]);
 
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -365,7 +372,14 @@ export default function IpManagementPage() {
       setEditing(null);
       await ipCache.invalidate();
     } catch (e) {
-      toast.error(e?.message ?? t("IpManagementPage.toastSaveSubnetFailed"));
+      if (e?.timeout || e?.status === 408) {
+        /* 逾時時後端可能已存入設定、仍在逐台同步到各機器：重抓清單與設定，
+           並提示可能已儲存，不要當成確定失敗 */
+        toast.error(t("IpManagementPage.toastSaveTimeout"));
+        await ipCache.invalidate();
+      } else {
+        toast.error(e?.message ?? t("IpManagementPage.toastSaveSubnetFailed"));
+      }
     } finally {
       setSaving(false);
     }
@@ -421,7 +435,7 @@ export default function IpManagementPage() {
           </div>
           <div className={styles.statInfo}>
             <span className={styles.statLabel}>{t("IpManagementPage.statTotal")}</span>
-            <span className={styles.statValue}>{stats.total}</span>
+            <span className={styles.statValue}>{stats.total ?? "—"}</span>
           </div>
         </div>
         <div className={styles.statCard}>
@@ -430,7 +444,7 @@ export default function IpManagementPage() {
           </div>
           <div className={styles.statInfo}>
             <span className={styles.statLabel}>{t("IpManagementPage.statAvailable")}</span>
-            <span className={styles.statValue}>{stats.free}</span>
+            <span className={styles.statValue}>{stats.free ?? "—"}</span>
           </div>
         </div>
         <div className={styles.statCard}>
@@ -439,7 +453,7 @@ export default function IpManagementPage() {
           </div>
           <div className={styles.statInfo}>
             <span className={styles.statLabel}>{t("IpManagementPage.statAllocated")}</span>
-            <span className={styles.statValue}>{stats.used}</span>
+            <span className={styles.statValue}>{stats.used ?? "—"}</span>
           </div>
         </div>
       </div>

@@ -1,7 +1,12 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, test } from "vitest";
 
 import i18n from "../i18n";
 import enCommon from "./en/common.json";
+import jaCommon from "./ja/common.json";
+import zhTWCommon from "./zh-TW/common.json";
 import en from "./en/teaching.json";
 import ja from "./ja/teaching.json";
 import zhTW from "./zh-TW/teaching.json";
@@ -90,6 +95,24 @@ describe("呼叫端只傳非 count 變數時的英文數量", () => {
     expect(t("SessionWarningDialog.extended", { count: 1 })).toBe("Extended by 1 hour");
     expect(t("SessionWarningDialog.extended", { count: 2 })).toBe("Extended by 2 hours");
     expect(t("SessionWarningDialog.extended", { count: 1.5 })).toBe("Extended by 1.5 hours");
+  });
+});
+
+describe("呼叫端只傳 students、weeks、added 等非 count 變數時的英文數量", () => {
+  test("班級只有一位學生、一個課次時，副標用標籤句型，不出現 1 students 或 1 sessions", () => {
+    const t = i18n.getFixedT("en", "teaching");
+    expect(t("ClassWorkspacePage.subtitleTemplate", { students: 1, weeks: 1, schedule: "Every Tue 13:10–16:00" }))
+      .toBe("Students: 1 · Sessions: 1 · Every Tue 13:10–16:00");
+    expect(t("ClassWorkspacePage.subtitleTemplate", { students: 2, weeks: 4, schedule: "Every Tue 13:10–16:00" }))
+      .toBe("Students: 2 · Sessions: 4 · Every Tue 13:10–16:00");
+  });
+
+  test("只加入一位學生時，加入訊息用標籤句型，不出現 1 students", () => {
+    const t = i18n.getFixedT("en", "teaching");
+    expect(t("ClassSetupPage.addedStudentsMsg", { added: 1, problems: "1 account not found" }))
+      .toBe("Students added: 1; 1 account not found. Fix or remove these accounts in the box before continuing");
+    expect(t("ClassSetupPage.addedStudentsMsg", { added: 3, problems: "2 accounts not found" }))
+      .toBe("Students added: 3; 2 accounts not found. Fix or remove these accounts in the box before continuing");
   });
 });
 
@@ -206,6 +229,8 @@ describe("沒有程式引用的 teaching key 已刪除", () => {
     "AiJudgePanel.replySaveBtn",
     "AiJudgePanel.replySaved",
     "AiJudgePanel.replySaveFailed",
+    "AiJudgePanel.refineIncomplete",
+    "AiJudgePanel.refineNoChanges",
     "ClassSetupPage.templatePauseDesc",
     "ClassSetupPage.capacityNeedsStudents",
     "ClassSetupPage.capacityNeedsEnvironment",
@@ -295,6 +320,32 @@ describe("放棄未儲存核查的訊息包含學生回覆", () => {
   });
 });
 
+describe("放棄視窗與等待提示也提及未存的回覆", () => {
+  test("標題、按鈕與等待提示都同時寫核查與回覆", () => {
+    for (const key of [
+      "AiJudgePanel.discardReviewsTitle",
+      "AiJudgePanel.discardReviewsBtn",
+      "AiJudgePanel.newResultsWaiting",
+    ]) {
+      expect(zhTW[key]).toContain("核查");
+      expect(zhTW[key]).toContain("回覆");
+      expect(en[key]).toContain("review");
+      expect(en[key]).toContain("repl");
+      expect(ja[key]).toContain("確認");
+      expect(ja[key]).toContain("返信");
+    }
+  });
+
+  test("等待提示說明儲存核查或回覆後自動載入", () => {
+    expect(zhTW["AiJudgePanel.newResultsWaiting"]).toContain("儲存");
+    expect(zhTW["AiJudgePanel.newResultsWaiting"]).toContain("自動載入");
+    expect(en["AiJudgePanel.newResultsWaiting"]).toContain("save");
+    expect(en["AiJudgePanel.newResultsWaiting"]).toContain("automatically");
+    expect(ja["AiJudgePanel.newResultsWaiting"]).toContain("保存");
+    expect(ja["AiJudgePanel.newResultsWaiting"]).toContain("自動");
+  });
+});
+
 describe("沒有週次時指向排課的實際入口", () => {
   test("noWeeksDesc 指向「編輯班級與課表」，不是不能排課的每週內容", () => {
     expect(zhTW["AiJudgePanel.noWeeksDesc"]).toContain(zhTW["ClassWorkspacePage.editScheduleBtn"]);
@@ -314,5 +365,32 @@ describe("一次執行的說明與關機狀態一致", () => {
     expect(en["AiJudgePanel.runAllDesc"]).not.toContain("not run");
     expect(ja["AiJudgePanel.runAllDesc"]).toContain(ja["AiJudgePanel.statusPoweredOff"]);
     expect(ja["AiJudgePanel.runAllDesc"]).not.toContain("未実行");
+  });
+
+  test("UserGuide.aiJudge.review.text 也寫沒開機會標成關機錯誤，而不是未執行", () => {
+    expect(zhTWCommon["UserGuide.aiJudge.review.text"]).toContain(zhTW["AiJudgePanel.statusPoweredOff"]);
+    expect(zhTWCommon["UserGuide.aiJudge.review.text"]).not.toContain("未執行");
+    expect(enCommon["UserGuide.aiJudge.review.text"]).toContain(en["AiJudgePanel.statusPoweredOff"]);
+    expect(enCommon["UserGuide.aiJudge.review.text"]).not.toContain("not run");
+    expect(jaCommon["UserGuide.aiJudge.review.text"]).toContain(ja["AiJudgePanel.statusPoweredOff"]);
+    expect(jaCommon["UserGuide.aiJudge.review.text"]).not.toContain("未実行");
+  });
+
+  test("助手的 run-all 視窗與手冊也寫沒開機會標成關機錯誤，而不是未執行", () => {
+    const root = fileURLToPath(new URL("../../..", import.meta.url));
+    const screen = readFileSync(
+      path.join(root, "backend", "config", "assistant", "screens", "ai-judge.yaml"),
+      "utf8",
+    );
+    expect(screen).toContain("沒開機的機器會跳過，並標成「錯誤：關機」，開機後可以再檢查一次。");
+    expect(screen).not.toContain("沒開機的學生會列為未執行");
+
+    const zhManual = readFileSync(path.join(root, "website", "zh-TW", "manual", "ai-judge.md"), "utf8");
+    expect(zhManual).toContain("沒開機的機器會跳過並標成**錯誤：關機**。");
+    expect(zhManual).not.toContain("沒開機的學生會列為未執行");
+
+    const enManual = readFileSync(path.join(root, "website", "manual", "ai-judge.md"), "utf8");
+    expect(enManual).toContain("a powered-off machine is skipped and marked **Error: powered off**.");
+    expect(enManual).not.toContain("students whose machines are off are marked as not run");
   });
 });

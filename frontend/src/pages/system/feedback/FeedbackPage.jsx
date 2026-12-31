@@ -162,8 +162,10 @@ export default function FeedbackPage() {
   const hasFilter = Boolean(category) || status !== "open";
   const isInitialLoading = listView.loading;
   /* 只有換篩選／翻頁、畫面還停在上一組佔位資料時才淡化並擋互動；
-     背景輪詢重抓同一組清單時照常顯示、可以操作 */
-  const refreshing = listQuery.isPlaceholderData;
+     背景輪詢重抓同一組清單時照常顯示、可以操作。
+     換頁失敗顯示錯誤畫面時也要排除：keepPreviousData 讓 isPlaceholderData 在背景重試期間
+     仍然是 true，錯誤畫面被淡化並擋住點擊，重試鈕就按不到 */
+  const refreshing = listQuery.isPlaceholderData && !listView.error;
 
   function changeStatus(next) {
     setStatus(next);

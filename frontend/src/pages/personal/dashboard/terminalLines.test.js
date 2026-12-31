@@ -185,6 +185,18 @@ it("does not repeat the window end as an expiry row on a stopped machine", () =>
   expect(keysOf(terminal)).not.toContain("expires");
 });
 
+it("still shows a close expiry next to a not-yet-started window on a stopped machine", () => {
+  const terminal = build({
+    vmid: 484, type: "lxc", status: "stopped",
+    expiry_date: dateOnly(3),
+    start_blocked_reason: "window_not_started",
+    window_start_at: new Date(2026, 9, 1, 9, 0).toISOString(),
+  });
+  expect(keysOf(terminal)).toEqual(["comment", "window", "expires"]);
+  expect(terminal.rows[1].value).toContain("HomeOverview.windowStarts");
+  expect(terminal.rows[2].value).toContain('OverviewTab.expiryDaysLeft:{"count":3}');
+});
+
 it("prints the approved time window when it blocks starting a stopped machine", () => {
   const stopped = { vmid: 484, type: "lxc", status: "stopped" };
   const ended = build({ ...stopped, start_blocked_reason: "window_ended", window_end_at: new Date(2026, 8, 9, 23, 59).toISOString() });

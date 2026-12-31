@@ -33,6 +33,7 @@ import {
   useMyAiUsageRecordsQuery,
 } from "../../../queries/aiApi";
 import { LIST_REFRESH_INTERVAL } from "../../../queries/queryClient";
+import { copyText } from "../../../utils/copyText";
 import { focusInvalidField } from "../../../utils/focusField";
 import PageHeader from "../../../components/PageHeader/PageHeader";
 import RrdChart from "../../../components/RrdChart/RrdChart";
@@ -76,46 +77,19 @@ function maskPrefix(prefix) {
   return `${prefix ?? ""}••••••`;
 }
 
-/* 非安全環境（http 加 IP）瀏覽器不提供 navigator.clipboard，改用隱藏 textarea
-   透過 execCommand 複製；必須在使用者按複製鈕的同步操作裡呼叫，否則瀏覽器會拒絕 */
-function legacyCopyText(value) {
-  if (typeof document === "undefined" || typeof document.execCommand !== "function") return false;
-  const textarea = document.createElement("textarea");
-  textarea.value = value;
-  textarea.setAttribute("readonly", "");
-  textarea.style.position = "fixed";
-  textarea.style.opacity = "0";
-  document.body.append(textarea);
-  textarea.select();
-  try {
-    return document.execCommand("copy");
-  } finally {
-    textarea.remove();
-  }
-}
-
 /* 複製到剪貼簿並以 toast 回報結果；label 是訊息裡顯示的項目名稱。
-   Clipboard API 不可用或寫入失敗時改走舊式複製，兩種都失敗才跳錯誤：
-   Clipboard API 缺席時說明是連線方式（非安全環境）造成的，不是內容的問題 */
+   copyText 會在 Clipboard API 不可用或寫入失敗時改走舊式複製，兩種都失敗
+   才跳錯誤：Clipboard API 缺席時說明是連線方式（非安全環境）造成的，
+   不是內容的問題 */
 function useCopyToClipboard() {
   const { t } = useTranslation("ai");
   const toast = useToast();
   return useCallback(async (label, value) => {
-    const clipboard = globalThis.navigator?.clipboard;
-    let copied = false;
-    if (clipboard?.writeText) {
-      try {
-        await clipboard.writeText(value);
-        copied = true;
-      } catch {
-        copied = false;
-      }
-    }
-    if (!copied) copied = legacyCopyText(value);
+    const copied = await copyText(value);
     if (copied) {
       toast.success(t("AiApiPage.copiedSuccess", { label }));
     } else {
-      toast.error(t(clipboard?.writeText ? "AiApiPage.copiedError" : "AiApiPage.copiedErrorInsecure", { label }));
+      toast.error(t(globalThis.navigator?.clipboard?.writeText ? "AiApiPage.copiedError" : "AiApiPage.copiedErrorInsecure", { label }));
     }
   }, [t, toast]);
 }
@@ -834,9 +808,12 @@ function ApiDocsContent({ credentials, publicBaseUrl }) {
 
   /* 清單只有前綴；按複製時才取回完整金鑰，不用關掉視窗回清單找。
      支援 ClipboardItem 時在使用者手勢當下就呼叫 clipboard.write，把取金鑰的
-     Promise 交給它：Safari 不允許等過網路請求才寫剪貼簿。取不到金鑰時
-     Promise 會拒絕、write 跟著失敗。沒有 ClipboardItem 時等金鑰回來再寫，
-     但寫入前要確認選的還是按複製當下的那把，換過就放棄、不跳成功。 */
+     Promise 換成 Blob 交給它：Safari 不允許等過網路請求才寫剪貼簿，而且
+     Chrome／Edge 133 之前的 ClipboardItem 只接受 Blob。建構 ClipboardItem
+     或 write 失敗、但金鑰取回成功時，改用同一個 keyPromise 走舊的複製路徑，
+     不再重新取金鑰；只有取金鑰本身失敗才跳複製失敗，整個流程只跳一則通知。
+     沒有 ClipboardItem 時等金鑰回來再寫，但寫入前要確認選的還是按複製
+     當下的那把，換過就放棄、不跳成功。 */
   async function copyFullKey() {
     if (!credential || copyingKey) return;
     const target = credential;
@@ -847,15 +824,27 @@ function ApiDocsContent({ credentials, publicBaseUrl }) {
       if (!detail?.api_key) throw new Error("Missing API key");
       return detail.api_key;
     };
+    const keyPromise = fetchKey();
     try {
       const clipboard = globalThis.navigator?.clipboard;
       if (clipboard?.write && typeof globalThis.ClipboardItem === "function") {
-        const item = new globalThis.ClipboardItem({ "text/plain": fetchKey() });
-        await clipboard.write([item]);
-        toast.success(t("AiApiPage.copiedSuccess", { label }));
-        return;
+        try {
+          const item = new globalThis.ClipboardItem({
+            "text/plain": keyPromise.then((key) => new Blob([key], { type: "text/plain" })),
+          });
+          await clipboard.write([item]);
+          toast.success(t("AiApiPage.copiedSuccess", { label }));
+          return;
+        } catch {
+          /* 寫入失敗時用已取回的同一個金鑰改走 writeText／舊式複製；
+             取金鑰失敗時 await 會往外拋，只跳一次複製失敗 */
+          const apiKey = await keyPromise;
+          if (selectedCredentialRef.current !== target.id) return;
+          await copy(label, apiKey);
+          return;
+        }
       }
-      const apiKey = await fetchKey();
+      const apiKey = await keyPromise;
       if (selectedCredentialRef.current !== target.id) return;
       await copy(label, apiKey);
     } catch {
@@ -1351,55 +1340,32 @@ function MyUsageTab() {
   const [recordFilter, setRecordFilter] = useState("all");
   const filtering = recordFilter !== "all";
   const recordsPanelRef = useRef(null);
-  /* range 只依 preset 算的話，結束時間會凍結在進分頁當下：切回視窗的重抓
-     送的還是同一段舊區間，新呼叫永遠不會出現。視窗重新取得焦點或分頁
-     重新顯示時 bump 一次，讓 presetToRange 重新以現在換算起訖時間、
-     查詢 key 跟著變；手動重試同理 */
-  const [rangeEpoch, setRangeEpoch] = useState(0);
-  useEffect(() => {
-    const refreshRange = () => setRangeEpoch((value) => value + 1);
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") refreshRange();
-    };
-    window.addEventListener("focus", refreshRange);
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      window.removeEventListener("focus", refreshRange);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, []);
 
-  /* 區間存成 state、由 preset／rangeEpoch 變動時重新換算，不用 useMemo：
-     換算只用到 preset，rangeEpoch 變動時 useMemo 可能被快取住算不出新時間 */
-  const [range, setRange] = useState(() => {
-    const { startDate, endDate } = presetToRange(preset);
-    return { start_date: startDate, end_date: endDate };
-  });
-  const lastRangeKeyRef = useRef(`${preset}:${rangeEpoch}`);
-  useEffect(() => {
-    const key = `${preset}:${rangeEpoch}`;
-    if (lastRangeKeyRef.current === key) return;
-    lastRangeKeyRef.current = key;
-    const { startDate, endDate } = presetToRange(preset);
-    setRange({ start_date: startDate, end_date: endDate });
-  }, [preset, rangeEpoch]);
-  const start = range.start_date;
-  const end = range.end_date;
-
-  /* 統計與明細走 TanStack Query，以區間（明細再加頁碼）為 key：快速切換時較慢的舊回應只會進舊 key，
-     不會蓋掉新的。換區間或換頁時先沿用上一份資料（不閃回載入動畫），背景刷新失敗保留畫面上的資料。 */
+  /* 統計與明細走 TanStack Query，key 只放 preset（明細再加頁碼、篩選）：
+     起訖時間在 queryFn 裡每次抓取時才換算，切回視窗的重抓交給 TanStack
+     的 refetchOnWindowFocus，不另外監聽 focus／visibilitychange，也不換 key。
+     換區間或換頁時先沿用上一份資料（不閃回載入動畫），背景刷新失敗保留畫面上的資料。 */
   const recordParams = useMemo(
     () => ({
-      ...range,
+      preset,
       skip: recordPage * USAGE_RECORD_PAGE_SIZE,
       limit: USAGE_RECORD_PAGE_SIZE,
       /* 選「全部」時不帶這個鍵：快取的 key 跟原本一樣 */
       ...(filtering ? { status: recordFilter } : null),
     }),
-    [range, recordPage, filtering, recordFilter],
+    [preset, recordPage, filtering, recordFilter],
   );
-  const usageQuery = useMyAiUsageQuery(range);
+  const usageQuery = useMyAiUsageQuery({ preset });
   const recordsQuery = useMyAiUsageRecordsQuery(recordParams);
+
+  /* 畫面上的日期範圍另外算：查詢更新時（dataUpdatedAt 變動）依 preset 重新換算，
+     不影響查詢 key */
+  const displayRange = useMemo(
+    () => presetToRange(preset),
+    [preset, usageQuery.dataUpdatedAt],
+  );
+  const start = displayRange.startDate;
+  const end = displayRange.endDate;
 
   const usageData = usageQuery.data;
   /* 錯誤畫面在背景重試期間不閃回載入動畫，按重試才回到載入中（見 useLoadError）。
@@ -1419,10 +1385,9 @@ function MyUsageTab() {
   const recordTotalPages = Math.max(Math.ceil(recordsCount / USAGE_RECORD_PAGE_SIZE), 1);
   const loading = usageLoading || recordsLoading;
 
-  /* 重試：兩份一起重抓（與原本相同），沒資料的回到載入中；順便重新換算區間，
-     免得重試還是查舊的結束時間 */
+  /* 重試：兩份一起重抓（與原本相同），沒資料的回到載入中。
+     起訖時間在 queryFn 裡每次抓取時換算，重試自然查到新的結束時間 */
   function retryLoad() {
-    setRangeEpoch((value) => value + 1);
     usageLoad.retry();
     recordsLoad.retry();
   }
@@ -1847,11 +1812,33 @@ export default function AiApiPage() {
      排一個時器到最近的到期時間，到點更新 now 讓狀態重算，頁面不用重新整理 */
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const delay = nextCredentialExpiryDelay(credentials, new Date(now));
+    const current = Date.now();
+    /* 清單重抓時 now 可能是舊的：已在舊 now 與當下之間到期的金鑰，
+       nextCredentialExpiryDelay 會把它略過，所以先把 now 追到當下讓狀態重算 */
+    const crossedExpiry = (credentials ?? []).some((item) => {
+      if (!item?.expires_at) return false;
+      const time = new Date(item.expires_at).getTime();
+      return !Number.isNaN(time) && time >= now && time < current;
+    });
+    if (crossedExpiry) {
+      setNow(current);
+      return undefined;
+    }
+    /* 用當下時間算剩餘時間，不要用 state 裡的舊 now：
+       credentials 一變動 effect 就重排，舊 now 會讓等待時間多出頁面已開著的期間 */
+    const delay = nextCredentialExpiryDelay(credentials, new Date());
     if (delay === null) return undefined;
     const timer = setTimeout(() => setNow(Date.now()), Math.min(delay, 2147483647));
     return () => clearTimeout(timer);
   }, [credentials, now]);
+  /* 電腦睡眠期間 setTimeout 會暫停，回到前景時把 now 追到當下重算狀態 */
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") setNow(Date.now());
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
 
   const credentialStates = useMemo(
     () => new Map(credentials.map((item) => [item.id, getCredentialState(item, credentials, new Date(now))])),

@@ -36,6 +36,7 @@
   "FirewallPage.deleteConnectionReverse": "The reverse connection {{source}} → {{target}} ({{ports}}) will also be deleted.",
   "FirewallPage.deleteConnectionReverseAll": "The reverse connection {{source}} → {{target}} will also be deleted.",
   "FirewallPage.deletingConnection": "Deleting connection…",
+  "FirewallPage.deletingOtherConnection": "Deleting another connection. Please wait for it to finish…",
   "FirewallPage.indexingAllowed": "Search engines may now index this URL",
   "FirewallPage.indexingBlocked": "Search engines are now asked not to index this URL",
   "FirewallPage.indexingFailed": "Failed to update the search engine indexing setting",

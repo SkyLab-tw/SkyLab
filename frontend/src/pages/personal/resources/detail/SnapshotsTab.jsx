@@ -39,6 +39,13 @@ const SNAPSHOT_NAME_MAX_LENGTH = 40;
 const DESCRIPTION_MAX_LENGTH = 255;
 /* 含 pending 的任務清單輪詢間隔：全站的執行中清單只留 running，排隊中的重設任務只能靠這裡看到 */
 const RESET_JOBS_POLL_MS = 5000;
+/* 追蹤剛送出重設任務的詳情輪詢間隔：還沒查到狀態或上次查詢失敗時也要繼續查，
+   不能像任務詳情對話框那樣在第一次載入失敗就停下，否則畫面會一直鎖住 */
+const TRACKED_RESET_JOB_POLL_MS = 5000;
+function trackedResetJobPollInterval(query) {
+  const status = query.state?.data?.item?.status;
+  return status && !ACTIVE_JOB_STATUSES.has(status) ? false : TRACKED_RESET_JOB_POLL_MS;
+}
 /* 反挖礦自動建立的存證快照（後端 MINING_SNAPSHOT_PREFIX）：只有管理員能刪，不佔快照配額 */
 const MINING_SNAPSHOT_PREFIX = "mining-";
 
@@ -220,16 +227,25 @@ export default function SnapshotsTab({ vmid, toolbar, onOperationFailed }) {
     { kinds: ["resource_reset"], statuses: ["pending", "running", "blocked"], limit: 200 },
     { refetchInterval: RESET_JOBS_POLL_MS },
   );
-  const trackedResetQuery = useJobDetailQuery(submittedResetJobId, { enabled: submittedResetJobId != null });
+  const trackedResetQuery = useJobDetailQuery(submittedResetJobId, {
+    enabled: submittedResetJobId != null,
+    refetchInterval: trackedResetJobPollInterval,
+  });
   const trackedResetStatus = submittedResetJobId ? trackedResetQuery.data?.item?.status : undefined;
   /* 還沒查到狀態（送出後的第一下、或查詢失敗）一律當作進行中，不可因查不到就解鎖 */
   const trackedResetActive = submittedResetJobId != null
     && (!trackedResetStatus || ACTIVE_JOB_STATUSES.has(trackedResetStatus));
   useEffect(() => {
-    if (submittedResetJobId && trackedResetStatus && !ACTIVE_JOB_STATUSES.has(trackedResetStatus)) {
+    if (!submittedResetJobId) return;
+    /* 詳情回 404 表示任務紀錄已不存在，不會有終態可等：清除追蹤，改由含 pending 的任務清單判斷 */
+    if (trackedResetQuery.error?.status === 404) {
+      setSubmittedResetJobId(null);
+      return;
+    }
+    if (trackedResetStatus && !ACTIVE_JOB_STATUSES.has(trackedResetStatus)) {
       setSubmittedResetJobId(null);
     }
-  }, [submittedResetJobId, trackedResetStatus]);
+  }, [submittedResetJobId, trackedResetStatus, trackedResetQuery.error]);
 
   const resetTaskActive = trackedResetActive || [...(jobs ?? []), ...(activeResetJobsQuery.data?.items ?? [])].some(
     (job) => job?.kind === "resource_reset" && Number(job?.meta?.vmid) === Number(vmid),

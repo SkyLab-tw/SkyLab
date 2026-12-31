@@ -105,3 +105,32 @@ test("a network error without a status is retryable", async () => {
   expect(leadText()).toBe("ProfileTab.emailVerifyRetryable");
   expect(retryButton()).toBeDefined();
 });
+
+test("a #token= link verifies and clears the fragment from the URL", async () => {
+  mocks.confirmEmailChange.mockResolvedValue({});
+  await renderAt("/verify-email-change#token=abc");
+
+  expect(mocks.confirmEmailChange).toHaveBeenCalledWith("abc");
+  expect(leadText()).toBe("ProfileTab.emailVerified");
+  expect(window.location.hash).toBe("");
+  expect(window.location.search).toBe("");
+});
+
+test("pasting a new #token= link in the same tab re-verifies with the new token", async () => {
+  mocks.confirmEmailChange.mockResolvedValue({});
+  await renderAt("/verify-email-change#token=old");
+
+  expect(mocks.confirmEmailChange).toHaveBeenCalledWith("old");
+  expect(leadText()).toBe("ProfileTab.emailVerified");
+
+  /* 同一個分頁把新連結貼進網址列：只做錨點跳轉，元件不會重新掛載 */
+  window.location.hash = "token=new";
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  expect(mocks.confirmEmailChange).toHaveBeenLastCalledWith("new");
+  expect(mocks.confirmEmailChange).toHaveBeenCalledTimes(2);
+  expect(window.location.hash).toBe("");
+  expect(leadText()).toBe("ProfileTab.emailVerified");
+});

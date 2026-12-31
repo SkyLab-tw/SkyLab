@@ -502,9 +502,36 @@ describe("API 快速開始複製金鑰", () => {
     await act(async () => { resolveKey({ ...keyA, api_key: "ccai_a_secret" }); });
     await flush();
     const item = clipboardWrite.mock.calls[0][0][0];
-    await expect(item.data["text/plain"]).resolves.toBe("ccai_a_secret");
+    const blob = await item.data["text/plain"];
+    expect(blob).toBeInstanceOf(Blob);
+    await expect(blob.text()).resolves.toBe("ccai_a_secret");
     expect(mocks.toast.success).toHaveBeenCalledWith("AiApiPage.copiedSuccess");
     expect(select.disabled).toBe(false);
+  });
+
+  test("clipboard.write 拒絕時改用同一次取回的金鑰走 writeText，只跳一次成功通知", async () => {
+    mocks.listMyCredentials.mockResolvedValue({ data: [keyA, keyB] });
+    mocks.getCredential.mockImplementationOnce(async () => ({ ...keyA, api_key: "ccai_a_secret" }));
+    const writeError = new Error("denied");
+    writeError.name = "NotAllowedError";
+    const clipboardWrite = vi.fn(async () => { throw writeError; });
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { write: clipboardWrite, writeText: mocks.copy },
+    });
+    globalThis.ClipboardItem = class { constructor(data) { this.data = data; } };
+
+    const dialog = await openQuickStart();
+    await act(async () => { copyButton(dialog).click(); });
+    await flush();
+
+    expect(clipboardWrite).toHaveBeenCalledTimes(1);
+    expect(mocks.getCredential).toHaveBeenCalledTimes(1);
+    expect(mocks.copy).toHaveBeenCalledTimes(1);
+    expect(mocks.copy).toHaveBeenCalledWith("ccai_a_secret");
+    expect(mocks.toast.success).toHaveBeenCalledTimes(1);
+    expect(mocks.toast.success).toHaveBeenCalledWith("AiApiPage.copiedSuccess");
+    expect(mocks.toast.error).not.toHaveBeenCalled();
   });
 
   test("沒有 ClipboardItem 時等金鑰回來才寫入，等待期間選單停用", async () => {

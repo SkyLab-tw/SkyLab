@@ -74,6 +74,47 @@ test("Nemotron 保留思考階段但只串流最終答案，並清除帶入上�
   ]);
 });
 
+test("Nemotron 答案裡再出現 </think> 或 <think> 時不把答案前半段當成推理刪掉", async () => {
+  fetchMock.mockResolvedValueOnce(sseResponse([
+    'data: {"choices":[{"delta":{"content":"推理</thi"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"nk>答案"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"</think>結尾"}}]}\n\n',
+    'data: [DONE]\n\n',
+  ]));
+  const streamed = [];
+  const reply = await AiApiChatService.chat("NVIDIA-Nemotron-Nano-9B-v2-FP8", [], {
+    onDelta: (content) => streamed.push(content), apiKey: KEY,
+  });
+  expect(reply).toBe("答案</think>結尾");
+  expect(streamed).toEqual(["答案", "答案</think>結尾"]);
+
+  fetchMock.mockResolvedValueOnce(sseResponse([
+    'data: {"choices":[{"delta":{"content":"推理</think><think>例子"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"</think>結尾"}}]}\n\n',
+    'data: [DONE]\n\n',
+  ]));
+  const streamed2 = [];
+  const reply2 = await AiApiChatService.chat("NVIDIA-Nemotron-Nano-9B-v2-FP8", [], {
+    onDelta: (content) => streamed2.push(content), apiKey: KEY,
+  });
+  expect(reply2).toBe("<think>例子</think>結尾");
+  expect(streamed2).toEqual(["<think>例子", "<think>例子</think>結尾"]);
+});
+
+test("Nemotron 串流第一個 </think> 後的答案提到 </think> 時整段保留", async () => {
+  fetchMock.mockResolvedValueOnce(sseResponse([
+    'data: {"choices":[{"delta":{"content":"推理</think>"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"說明：標籤 `</think>` 之後才是答案"}}]}\n\n',
+    'data: [DONE]\n\n',
+  ]));
+  const streamed = [];
+  const reply = await AiApiChatService.chat("NVIDIA-Nemotron-Nano-9B-v2-FP8", [], {
+    onDelta: (content) => streamed.push(content), apiKey: KEY,
+  });
+  expect(reply).toBe("說明：標籤 `</think>` 之後才是答案");
+  expect(streamed).toEqual(["說明：標籤 `</think>` 之後才是答案"]);
+});
+
 test("帶入上下文時依每則回覆自己的模型清除推理，不用目前選的模型判斷", async () => {
   fetchMock.mockResolvedValueOnce(sseResponse([
     'data: {"choices":[{"delta":{"content":"回覆"}}]}\n\n',
@@ -237,6 +278,24 @@ test.each([
   [{ message: "參數錯誤", type: "invalid_request_error", code: "unsupported_parameter" }, 400],
   [{ message: "未知錯誤", type: "api_error", code: "something_else" }, 503],
 ])("保活後送出的錯誤事件依 code／type 還原狀態（%s）", async (error, status) => {
+  fetchMock.mockResolvedValueOnce(sseResponse([
+    ': keep-alive\n\n',
+    `data: ${JSON.stringify({ error })}\n\n`,
+  ]));
+  await expect(AiApiChatService.chat("model-a", [], { apiKey: KEY })).rejects.toEqual({ status });
+});
+
+test.each([
+  // 後端保活後的錯誤事件帶 status 時優先採用，不依 code／type 的舊對照
+  [{ message: "The model service rejected this request.", type: "api_error", param: null, code: "upstream_error", status: 429 }, 429],
+  [{ message: "The model service rejected this request.", type: "api_error", param: null, code: "upstream_error", status: 400 }, 400],
+  [{ message: "The model service rejected this request.", type: "api_error", param: null, code: "upstream_unavailable", status: 429 }, 429],
+  // 非法或非數字的 status 不採用，退回 code／type 判斷
+  [{ message: "上游連不上", type: "api_connection_error", code: "upstream_unavailable", status: "429" }, 503],
+  [{ message: "太頻繁", type: "rate_limit_error", code: "rate_limit_exceeded", status: 200 }, 429],
+  [{ message: "未知錯誤", type: "api_error", code: "something_else", status: 999 }, 503],
+  [{ message: "未知錯誤", type: "api_error", code: "something_else", status: 429.5 }, 503],
+])("保活後送出的錯誤事件優先採用合法的數字 status（%s）", async (error, status) => {
   fetchMock.mockResolvedValueOnce(sseResponse([
     ': keep-alive\n\n',
     `data: ${JSON.stringify({ error })}\n\n`,

@@ -226,7 +226,7 @@ describe("前一次失敗結果不明、重試撞 409 的恢復", () => {
     expect(recoverConflict).toHaveBeenCalledTimes(1);
     expect(recoverConflict).toHaveBeenCalledWith(expect.objectContaining({
       value: { title: "項目 B" },
-      ambiguousValue: { title: "項目 A" },
+      ambiguousValues: [{ title: "項目 A" }],
     }));
     expect(save.mock.calls.map(([value]) => value)).toEqual([
       { title: "項目 A" }, { title: "項目 B" }, { title: "項目 B" },
@@ -252,6 +252,34 @@ describe("前一次失敗結果不明、重試撞 409 的恢復", () => {
     await expect(autosave.flush()).resolves.toBe(true);
     expect(recoverConflict).toHaveBeenCalledTimes(1);
     expect(save).toHaveBeenCalledTimes(3);
+  });
+
+  test("斷網失敗（status 0）之後重試撞 409，恢復確認後也能改存最新內容", async () => {
+    const save = vi.fn()
+      .mockRejectedValueOnce({ status: 0, message: "x", networkError: true })
+      .mockRejectedValueOnce(conflictError())
+      .mockResolvedValueOnce(undefined);
+    const onError = vi.fn();
+    const recoverConflict = vi.fn().mockResolvedValue(true);
+    const autosave = createRubricAnalysisAutosave({
+      save, onError, recoverConflict, delay: 0, retryDelays: [],
+    });
+
+    autosave.schedule({ title: "斷網那份" });
+    await expect(autosave.flush()).resolves.toBe(false);
+    expect(autosave.hasUnsaved()).toBe(true);
+
+    // 重試帶舊版號撞 409，但伺服器其實已有斷網那份送出的內容
+    await expect(autosave.flush()).resolves.toBe(true);
+
+    expect(recoverConflict).toHaveBeenCalledTimes(1);
+    expect(recoverConflict).toHaveBeenCalledWith(expect.objectContaining({
+      ambiguousValues: [{ title: "斷網那份" }],
+    }));
+    expect(save).toHaveBeenCalledTimes(3);
+    expect(onError).not.toHaveBeenCalledWith(expect.anything(), { conflict: true, announce: expect.anything() });
+    expect(autosave.hasUnsaved()).toBe(false);
+    expect(autosave.isPending()).toBe(false);
   });
 
   test("恢復判定伺服器內容不同時，仍按真正的衝突丟掉 pending", async () => {
@@ -337,5 +365,86 @@ describe("前一次失敗結果不明、重試撞 409 的恢復", () => {
     expect(onError).toHaveBeenCalledWith(expect.any(Error), { conflict: true, announce: true });
     expect(autosave.pendingValue()).toBeNull();
     expect(save).toHaveBeenCalledTimes(2);
+  });
+
+  test("連續兩次結果不明後撞 409 時，仍能用較早已提交的那份恢復並重存最新內容", async () => {
+    /* 伺服器狀態模擬：第一次送出 A 實際已提交（版號加 1）但回應逾時，
+       第二次送出 A+B 斷線（沒有 status）伺服器仍是 A，
+       第三次重試版號不符撞 409，第四次以新版號重存才成功。 */
+    let serverContent = null;
+    let serverRevision = 3;
+    const save = vi.fn(async (value) => {
+      if (save.mock.calls.length === 1) {
+        serverContent = value;
+        serverRevision += 1;
+        throw Object.assign(new Error("逾時"), { status: 408, timeout: true });
+      }
+      if (save.mock.calls.length === 2) {
+        throw new TypeError("Failed to fetch");
+      }
+      if (save.mock.calls.length === 3) {
+        throw conflictError();
+      }
+      serverContent = value;
+      serverRevision += 1;
+      return undefined;
+    });
+    const onError = vi.fn();
+    const recoverConflict = vi.fn(async ({ ambiguousValues }) => (
+      ambiguousValues.includes(serverContent)
+    ));
+    const autosave = createRubricAnalysisAutosave({
+      save, onError, recoverConflict, delay: 0, retryDelays: [],
+    });
+
+    autosave.schedule("A");
+    await expect(autosave.flush()).resolves.toBe(false);
+    expect(serverContent).toBe("A");
+    expect(serverRevision).toBe(4);
+
+    autosave.schedule("A+B");
+    await expect(autosave.flush()).resolves.toBe(false);
+    expect(serverContent).toBe("A");
+
+    await expect(autosave.retry()).resolves.toBe(true);
+
+    expect(save.mock.calls.map(([value]) => value)).toEqual(["A", "A+B", "A+B", "A+B"]);
+    expect(recoverConflict).toHaveBeenCalledTimes(1);
+    expect(recoverConflict).toHaveBeenCalledWith(expect.objectContaining({
+      value: "A+B",
+      ambiguousValues: ["A", "A+B"],
+    }));
+    expect(serverContent).toBe("A+B");
+    expect(onError).not.toHaveBeenCalledWith(expect.anything(), { conflict: true, announce: expect.anything() });
+    expect(autosave.hasUnsaved()).toBe(false);
+    expect(autosave.isPending()).toBe(false);
+    expect(autosave.pendingValue()).toBeNull();
+  });
+
+  test("中間被明確拒絕（422）不會清掉先前結果不明的紀錄，之後撞 409 仍可恢復", async () => {
+    const save = vi.fn()
+      .mockRejectedValueOnce(timeoutError())
+      .mockRejectedValueOnce(Object.assign(new Error("內容不合法"), { status: 422 }))
+      .mockRejectedValueOnce(conflictError())
+      .mockResolvedValueOnce(undefined);
+    const onError = vi.fn();
+    const recoverConflict = vi.fn().mockResolvedValue(true);
+    const autosave = createRubricAnalysisAutosave({
+      save, onError, recoverConflict, delay: 0, retryDelays: [],
+    });
+
+    autosave.schedule({ title: "項目 A" });
+    await expect(autosave.flush()).resolves.toBe(false);
+    autosave.schedule({ title: "項目 A+B" });
+    await expect(autosave.flush()).resolves.toBe(false);
+    await expect(autosave.flush()).resolves.toBe(true);
+
+    expect(recoverConflict).toHaveBeenCalledTimes(1);
+    expect(recoverConflict).toHaveBeenCalledWith(expect.objectContaining({
+      ambiguousValues: [{ title: "項目 A" }],
+    }));
+    expect(save).toHaveBeenCalledTimes(4);
+    expect(save.mock.calls[3][0]).toEqual({ title: "項目 A+B" });
+    expect(onError).not.toHaveBeenCalledWith(expect.anything(), { conflict: true, announce: expect.anything() });
   });
 });

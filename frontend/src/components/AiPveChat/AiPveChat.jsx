@@ -34,7 +34,10 @@ function findBalancedBraceEnd(text, openIndex) {
 /** 移除沒有結尾標記的 `<|tool_call>call:name{...}`：只切掉緊接著的那一個
  *  平衡 JSON 物件，後面的正文（例如另一段 JSON 範例）不受影響。 */
 function stripUnpairedToolCalls(text) {
-  const marker = /<\s*\|?\s*tool_call\s*\|?\s*>\s*call:[a-zA-Z0-9_]+\s*\{/g;
+  // 開頭標記只接受左側有直線（右側可有可無）或兩側都沒有直線的寫法；
+  // 只有右側直線的 <tool_call|> 是結尾標記，不可當成開頭，否則落單的
+  // 結尾會被誤認成下一個呼叫的開頭，中間的正文會被一起刪掉。
+  const marker = /<\s*(?:\|\s*tool_call\s*\|?\s*>|tool_call\s*>)\s*call:[a-zA-Z0-9_]+\s*\{/g;
   let out = "";
   let last = 0;
   let match;
@@ -48,7 +51,10 @@ function stripUnpairedToolCalls(text) {
   return out + text.slice(last);
 }
 
-const TOOL_CALL_OPEN = /<\s*\|?\s*tool_call\s*\|?\s*>/g;
+// 開頭標記只接受左側有直線（右側可有可無）或兩側都沒有直線的寫法；
+// 只有右側直線的 <tool_call|> 是結尾標記，誤認成開頭會把兩段正文之間的
+// 落單結尾配成一組，刪掉中間的正文。
+const TOOL_CALL_OPEN = /<\s*(?:\|\s*tool_call\s*\|?\s*>|tool_call\s*>)/g;
 // 結尾只接受帶斜線的寫法，或以直線收尾且不緊跟呼叫內容的寫法；
 // 下一個開頭標記不能被誤認成結尾，否則中間的正文會被一起刪掉。
 const TOOL_CALL_CLOSE = /<\s*\|?\s*\/\s*tool_call\s*\|?\s*>|<\s*tool_call\s*\|>(?!\s*call:)/g;
@@ -116,11 +122,6 @@ export function isAiPveLogNearBottom(element) {
   return element.scrollHeight - element.clientHeight - element.scrollTop <= 48;
 }
 
-/** 把要送回 server 的對話歷史控制在上限內（server 端上限 40 筆）。
- *  - system 訊息一律去掉：server 每次都會自己補上系統提示。
- *  - 從最前面整輪整輪地砍（每次砍到下一個 user 訊息），assistant 的
- *    tool_calls 永遠不會和它的 tool 結果分開，結果也一定從 user 訊息開始。
- *  - 找不到下一個 user 訊息（只剩一輪）就停手，不拆開那一輪。 */
 function aiPveHistoryChars(history) {
   return JSON.stringify(history ?? []).length;
 }
@@ -156,7 +157,7 @@ function aiPveDropOldestAssistantSegment(history) {
   return [...history.slice(0, start), ...history.slice(end)];
 }
 
-/** 把要送回 server 的對話歷史控制在上限內（server 端上限 40 筆、64K 字元）。
+/** 把要送回 server 的對話歷史控制在上限內（server 端上限 120 筆、64K 字元）。
  *  - system 訊息一律去掉：server 每次都會自己補上系統提示。
  *  - 從最前面整輪整輪地砍（每次砍到下一個 user 訊息），assistant 的
  *    tool_calls 永遠不會和它的 tool 結果分開，結果也一定從 user 訊息開始。
@@ -234,17 +235,22 @@ export function findAiPvePendingRoundIndex(history, { toolCallId, token } = {}) 
   return -1;
 }
 
-/** confirmSsh 結果是否表示指令真的送到遠端執行過。後端只在真的執行時
- *  填 exit_code；被攔截、被拒絕與權杖無效時一律是 null。 */
+/** confirmSsh 結果是否表示指令真的送到遠端執行過。後端只有在真的執行時
+ *  才回遠端結束碼；連不上、查不到 IP 或金鑰、逾時時回 exit_code -1
+ *  並帶 error，指令並沒有正常完成，不可說成已執行。被攔截、被拒絕與
+ *  權杖無效時一律是 null。 */
 export function isAiPveConfirmExecuted(result) {
   if (!result || typeof result !== "object") return false;
+  if (result.error) return false;
   return result.exit_code != null || Boolean(String(result.stdout ?? "").trim() || String(result.stderr ?? "").trim());
 }
 
 /** 權杖無效等「指令沒執行、server 也沒有留下可接續紀錄」的結果：
- *  接續 chat 必然被拒絕，不該再呼叫。 */
+ *  接續 chat 必然被拒絕，不該再呼叫。帶 exit_code -1 的失敗結果
+ *  （連線失敗、逾時）後端有存完成紀錄，仍要照常接續，不屬於這一類。 */
 export function isAiPveConfirmNotExecuted(result) {
-  return Boolean(result?.error) && !result?.blocked && !isAiPveConfirmExecuted(result);
+  if (!result?.error || result?.blocked || result?.exit_code != null) return false;
+  return !String(result?.stdout ?? "").trim() && !String(result?.stderr ?? "").trim();
 }
 
 function aiPveConfirmOutput(result) {
@@ -253,6 +259,25 @@ function aiPveConfirmOutput(result) {
     .join("\n");
   if (!parts) return "";
   return parts.length > 500 ? `${parts.slice(0, 500)}…` : parts;
+}
+
+/** 把指令輸出包進程式碼區塊呈現：直接接在訊息後面時，換行會被
+ *  Markdown 併成一段，`*`、`#`、`_`、`<none>` 也會被當成格式標記
+ *  或被移除。圍欄長度要大於輸出裡最長的連續反引號，否則輸出裡的
+ *  反引號會把區塊提早關掉。 */
+function aiPveFencedOutput(output) {
+  let longestRun = 0;
+  let currentRun = 0;
+  for (const ch of output) {
+    if (ch === "`") {
+      currentRun += 1;
+      longestRun = Math.max(longestRun, currentRun);
+    } else {
+      currentRun = 0;
+    }
+  }
+  const fence = "`".repeat(Math.max(3, longestRun + 1));
+  return `${fence}\n${output}\n${fence}`;
 }
 
 /** 把 confirmSsh 的結果變成對話裡看得見的一則訊息，讓管理員不用靠
@@ -265,10 +290,15 @@ export function describeAiPveConfirmResult(result, t, fallbackCommand = "") {
       reason: String(result?.block_reason || result?.error || "").trim(),
     });
   }
+  if (result?.error && result?.exit_code != null) {
+    // 連不上、查不到 IP 或金鑰、逾時：exit_code 是 -1 這個失敗
+    // 哨兵值，不是遠端真正的結束碼，指令並沒有正常完成。
+    return t("AiPveChat.commandFailed", { command, detail: String(result.error) });
+  }
   if (isAiPveConfirmExecuted(result)) {
     const output = aiPveConfirmOutput(result);
     const header = t("AiPveChat.commandExecuted", { command, exitCode: result?.exit_code ?? "" });
-    return output ? `${header}\n${output}` : header;
+    return output ? `${header}\n\n${aiPveFencedOutput(output)}` : header;
   }
   if (result?.error) {
     return t("AiPveChat.commandNotExecuted", { detail: String(result.error) });
@@ -278,12 +308,16 @@ export function describeAiPveConfirmResult(result, t, fallbackCommand = "") {
 
 export function describeAiPveConfirmContinuationFailure(result, t, fallbackCommand = "") {
   const command = String(result?.command || fallbackCommand || "").trim();
+  if (result?.error && result?.exit_code != null) {
+    // 指令根本沒有正常完成，接續失敗也不該說成「指令已執行」。
+    return t("AiPveChat.commandFailed", { command, detail: String(result.error) });
+  }
   const output = aiPveConfirmOutput(result);
   const header = t("AiPveChat.commandContinuationFailed", {
     command,
     exitCode: result?.exit_code ?? "",
   });
-  return output ? `${header}\n${output}` : header;
+  return output ? `${header}\n\n${aiPveFencedOutput(output)}` : header;
 }
 
 const TOOL_LABELS = {

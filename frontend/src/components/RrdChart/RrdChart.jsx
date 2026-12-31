@@ -15,6 +15,8 @@
  *   - formatTick／formatValue: y 軸刻度與 tooltip 數值的寫法（選填）。預設是「數值＋unit」、
  *             tooltip 帶兩位小數（給百分比用）；次數、Tokens 這類整數要自己給，例如 45K、125,405
  *   - niceScale: y 軸改用整數刻度（見 niceScale.js），給沒有天然上限的數值；預設是「最大值 × 1.3」
+ *   - yAxisWidth: y 軸刻度文字預留的寬度（px），預設 48。刻度文字較長時（如「2.25MB/s」）
+ *             要傳更大的值，否則左邊會被 svg 裁掉
  */
 
 import { useId } from "react";
@@ -53,6 +55,7 @@ export default function RrdChart({
   formatTick,
   formatValue,
   niceScale = false,
+  yAxisWidth = 48,
 }) {
   const { t } = useTranslation("components");
   /* 只訂閱不讀值：明暗或主色變動時重繪一次，顏色本身由 var() 在繪製時解析 */
@@ -131,7 +134,7 @@ export default function RrdChart({
               tick={{ fontSize: 11, fill: axisColor, style: { fill: axisColor } }}
               axisLine={false}
               tickLine={false}
-              width={48}
+              width={yAxisWidth}
             />
             <Tooltip
               contentStyle={tooltipStyle}

@@ -735,6 +735,8 @@ export function ProposalPanel({ proposal, selectedIds, onToggle, onApply, onSkip
 
   if (!proposal?.length) return null;
   const results = Array.isArray(itemResults) && itemResults.length ? itemResults : null;
+  // 標頭的「可套用」數要跟後端逐項結果篩出的可選項目一致，不能直接用提案總數
+  const selectableCount = results ? getSelectableProposalIds(proposal, itemResults).size : proposal.length;
   const proposalById = new Map(proposal.map((item, index) => [item.id ?? `proposal-${index}`, item]));
   return (
     <section className={styles.proposalPreview} aria-label={t("AiJudgePanel.proposalAria")} aria-live="polite">
@@ -748,7 +750,7 @@ export function ProposalPanel({ proposal, selectedIds, onToggle, onApply, onSkip
         <span className={styles.proposalHeading}>
           <strong>{isRefine ? t("AiJudgePanel.proposalRefineTitle") : t("AiJudgePanel.proposalTitle")}</strong>
           <small>
-            {t(isRefine ? "AiJudgePanel.proposalCountRefine" : "AiJudgePanel.proposalCountReady", { count: proposal.length, selected: selectedIds.size })}
+            {t(isRefine ? "AiJudgePanel.proposalCountRefine" : "AiJudgePanel.proposalCountReady", { count: selectableCount, selected: selectedIds.size })}
           </small>
         </span>
         <span className={styles.proposalToggleAction}>
@@ -1234,15 +1236,27 @@ export function RubricTable({ items, onChange, onDelete, disabled, needsReviewId
  * 工具呼叫結果的教師顯示文字；以後端實際執行結果為準，
  * 覆蓋模型回覆文字可能宣稱但實際未建立的狀態。
  */
+/* 成功項的去重身分要跟後端摘要同一套：修改有 item_id 時以 id 計數
+   （同名不同項目各算一項），其餘以正規化標題計數（空白與大小寫不計，
+   重試的同名新增只算一項）；標題與 item_id 都沒有時以呼叫順序區分 */
+function stagedProposalIdentity(call, index) {
+  const itemId = String(call.item_id || "").trim();
+  const titleKey = String(call.title || "").trim().replace(/\s+/g, " ").toLowerCase();
+  if (call.operation === "update" && itemId) return `id:${itemId}`;
+  if (titleKey) return `title:${titleKey}`;
+  if (itemId) return `id:${itemId}`;
+  return `entry:${index}`;
+}
+
 export function proposalToolCallLines(message, existingItemIds = null) {
   const toolCalls = Array.isArray(message?.metadata_json?.tool_calls)
     ? message.metadata_json.tool_calls
     : [];
   const lines = [];
-  // 成功項合併計數：新增以標題計數（重試每次鑄新 id），修改以 item_id 計數
-  // （同名不同項目各算一項），沒有 item_id 的修改才退回標題；失敗維持逐項。
-  const createdTitles = new Set();
-  const updatedKeys = new Set();
+  // 成功項合併計數：同一身分只算第一次出現的那個操作，失敗維持逐項。
+  const seenStaged = new Set();
+  const createdIdentities = new Set();
+  const updatedIdentities = new Set();
   const existingIds = new Set(
     Array.isArray(existingItemIds) ? existingItemIds.filter(Boolean) : [],
   );
@@ -1250,10 +1264,13 @@ export function proposalToolCallLines(message, existingItemIds = null) {
     if (!call || typeof call !== "object") return;
     if (call.resolved) return;
     if (call.status === "staged") {
+      const identity = stagedProposalIdentity(call, index);
+      if (seenStaged.has(identity)) return;
+      seenStaged.add(identity);
       if (call.operation === "update") {
-        updatedKeys.add(String(call.item_id || "").trim() || call.title || `#${index}`);
+        updatedIdentities.add(identity);
       } else {
-        createdTitles.add(call.title || `#${index}`);
+        createdIdentities.add(identity);
       }
     } else if (call.status === "rejected" || call.status === "error") {
       const itemId = String(call.item_id || "").trim();
@@ -1283,16 +1300,16 @@ export function proposalToolCallLines(message, existingItemIds = null) {
     dedupedReversed.push(line);
   }
   const summary = [];
-  if (createdTitles.size) {
+  if (createdIdentities.size) {
     summary.push({
       icon: "check_circle",
-      text: jt("toolProposalCreatedCount", { count: createdTitles.size }),
+      text: jt("toolProposalCreatedCount", { count: createdIdentities.size }),
     });
   }
-  if (updatedKeys.size) {
+  if (updatedIdentities.size) {
     summary.push({
       icon: "check_circle",
-      text: jt("toolProposalUpdatedCount", { count: updatedKeys.size }),
+      text: jt("toolProposalUpdatedCount", { count: updatedIdentities.size }),
     });
   }
   return [
@@ -1562,8 +1579,10 @@ export function ChatPanel({
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
-              // 注音、倉頡選字時按 Enter 是確認選字，不是送出
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              // 注音、倉頡選字時按 Enter 是確認選字，不是送出；Safari 會先發 compositionend
+              // 再發確認用的 Enter，此時 isComposing 已是 false，只剩 keyCode 229 能辨識
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing
+                && e.keyCode !== 229 && e.nativeEvent.keyCode !== 229) {
                 e.preventDefault();
                 send();
               }
@@ -1975,6 +1994,9 @@ export function RubricsTab({
     () => readStoredPendingAttachments(classId, sessionId),
   );
   const pendingAttachmentsRestoredRef = useRef(`${classId}:${sessionId}`);
+  /* 伺服器還原進行中，老師上傳或移除附件時標記：還原結果較舊，不要蓋掉畫面上的新狀態。
+     以 ref 判斷、不再讀瀏覽器儲存比對，儲存讀取拋錯時伺服器清單仍可套用 */
+  const pendingAttachmentsChangedRef = useRef(false);
   const [isSendingMessage, setIsChatting] = useState(false);
   /* 對話紀錄：查詢快取就是畫面上的對話（送出中的訊息、AI 回覆、忽略提案都寫進快取）。
      伺服器還在處理上一輪時每 30 秒背景重抓；自己傳送中暫停，免得重抓蓋掉剛送出的訊息 */
@@ -2001,6 +2023,8 @@ export function RubricsTab({
   const analysisRevisionsRef = useRef(new Map());
   const analysisRef = useRef(null);
   analysisRef.current = analysis;
+  const sourceFileIdRef = useRef(null);
+  sourceFileIdRef.current = sourceFileId;
   const applyingProposalRef = useRef(false);
   const [isApplyingProposal, setIsApplyingProposal] = useState(false);
   const recoveredProposalIdRef = useRef(null);
@@ -2122,12 +2146,18 @@ export function RubricsTab({
         pendingReviewIdsByFileRef.current.set(fileId, getRubricReviewItemIds(savedAnalysis));
         judgeCache.updateFile(classIdRef.current, updated);
       },
-      /* 前一次儲存結果不明（逾時／5xx）就可能已經存到伺服器，重試撞 409
-         時先重讀伺服器：內容等於上次送出那份，就採用伺服器的新版號
-         再存目前排隊中的內容，不要把等待期間的新輸入當衝突丟掉。 */
-      async recoverConflict({ ambiguousValue }) {
-        const fileId = ambiguousValue?.fileId;
-        if (!fileId || !ambiguousValue?.analysis) return false;
+      /* 先前有儲存結果不明（逾時／5xx）就可能已經存到伺服器，重試撞 409
+         時先重讀伺服器：內容等於其中任何一份送出那份，就採用伺服器的
+         新版號再存目前排隊中的內容，不要把等待期間的新輸入當衝突丟掉。
+         連續兩次結果不明時較早那份也可能已提交，所以要比對整份清單，
+         不能只看最後一份。 */
+      async recoverConflict({ value, ambiguousValues }) {
+        const candidates = Array.isArray(ambiguousValues) ? ambiguousValues : [];
+        const fileId = value?.fileId ?? candidates[0]?.fileId;
+        const matching = candidates.filter(
+          (candidate) => candidate?.fileId === fileId && candidate?.analysis,
+        );
+        if (!fileId || matching.length === 0) return false;
         let files;
         try {
           files = await AiJudgeService.listFiles(classIdRef.current);
@@ -2138,10 +2168,10 @@ export function RubricsTab({
           ? files.find((file) => file?.id === fileId)
           : null;
         if (!serverFile?.analysis_json) return false;
-        if (
-          rubricRecoverySignature(serverFile.analysis_json)
-          !== rubricRecoverySignature(ambiguousValue.analysis)
-        ) {
+        const serverSignature = rubricRecoverySignature(serverFile.analysis_json);
+        if (!matching.some(
+          (candidate) => rubricRecoverySignature(candidate.analysis) === serverSignature,
+        )) {
           return false;
         }
         analysisRevisionsRef.current.set(fileId, serverFile.analysis_revision);
@@ -2206,29 +2236,16 @@ export function RubricsTab({
      換裝置或瀏覽器資料被清掉時也還原得回來，讀不到就維持備援結果。 */
   useEffect(() => {
     const contextKey = `${classId}:${sessionId}`;
+    pendingAttachmentsChangedRef.current = false;
     if (pendingAttachmentsRestoredRef.current !== contextKey) {
       pendingAttachmentsRestoredRef.current = contextKey;
       setPendingAttachments(readStoredPendingAttachments(classId, sessionId));
     }
     if (!sessionId) return undefined;
     let cancelled = false;
-    const storageKey = pendingAttachmentStorageKey(classId, sessionId);
-    const storedSnapshot = (() => {
-      try {
-        return window.localStorage.getItem(storageKey);
-      } catch {
-        return null;
-      }
-    })();
     AiJudgeService.listPendingAttachments(classId, sessionId)
       .then((rows) => {
-        if (cancelled || !mountedRef.current) return;
-        /* 讀取期間老師已上傳或移除附件時，畫面上的新狀態較新，不要被蓋掉 */
-        try {
-          if (window.localStorage.getItem(storageKey) !== storedSnapshot) return;
-        } catch {
-          return;
-        }
+        if (cancelled || !mountedRef.current || pendingAttachmentsChangedRef.current) return;
         const restored = (Array.isArray(rows) ? rows : [])
           .filter((attachment) => attachment?.id && attachment?.original_filename)
           .slice(0, 5);
@@ -2381,6 +2398,12 @@ export function RubricsTab({
     return nextIds;
   }
 
+  function updatePendingAttachments(nextAttachments) {
+    pendingAttachmentsChangedRef.current = true;
+    setPendingAttachments(nextAttachments);
+    writeStoredPendingAttachments(classId, sessionId, nextAttachments);
+  }
+
   async function handleAddAttachment(file) {
     if (!judgeSession?.id || !file) return false;
     if (!RUBRIC_FILE_EXTENSION.test(file.name ?? "")) {
@@ -2391,6 +2414,8 @@ export function RubricsTab({
       toast.error(t("AiJudgePanel.attachmentLimit", { count: 5 }));
       return false;
     }
+    /* 上傳期間伺服器還原若先回來，畫面上的狀態已在變動，別讓還原結果蓋掉 */
+    pendingAttachmentsChangedRef.current = true;
     setIsUploading(true);
     try {
       const response = await AiJudgeService.uploadSessionAttachment(
@@ -2399,9 +2424,7 @@ export function RubricsTab({
         file,
       );
       const attachment = response.attachment ?? response;
-      const nextAttachments = [...pendingAttachments, attachment];
-      setPendingAttachments(nextAttachments);
-      writeStoredPendingAttachments(classId, judgeSession.id, nextAttachments);
+      updatePendingAttachments([...pendingAttachments, attachment]);
       return true;
     } catch (err) {
       toast.error(err?.message ?? t("AiJudgePanel.attachmentReadFailed"));
@@ -2413,15 +2436,15 @@ export function RubricsTab({
 
   async function handleRemoveAttachment(attachment) {
     if (!judgeSession?.id || !attachment?.id || isUploading) return;
+    /* 刪除期間伺服器還原若先回來，畫面上的狀態已在變動，別讓還原結果蓋掉 */
+    pendingAttachmentsChangedRef.current = true;
     try {
       await AiJudgeService.deleteSessionAttachment(
         classId,
         judgeSession.id,
         attachment.id,
       );
-      const nextAttachments = pendingAttachments.filter((item) => item.id !== attachment.id);
-      setPendingAttachments(nextAttachments);
-      writeStoredPendingAttachments(classId, judgeSession.id, nextAttachments);
+      updatePendingAttachments(pendingAttachments.filter((item) => item.id !== attachment.id));
     } catch (err) {
       toast.error(err?.message ?? t("AiJudgePanel.attachmentRemoveFailed"));
     }
@@ -2436,6 +2459,8 @@ export function RubricsTab({
       return false;
     }
     if (sendingMessageRef.current) return false;
+    /* 送出前對話還沒讀到時，成功後要再同步一次，把伺服器上既有的對話併回來 */
+    const hadNoMessagesData = messagesQuery.data === undefined;
     /* 在等自動儲存存完之前就標記送出中，免得這段期間輸入框還能再按一次送出 */
     sendingMessageRef.current = true;
     setIsChatting(true);
@@ -2471,8 +2496,10 @@ export function RubricsTab({
           current.filter((message) => message.id !== optimisticId),
           [response.user_message, response.assistant_message].filter(Boolean),
         ).filter(shouldDisplayChatMessage));
-        setPendingAttachments([]);
-        writeStoredPendingAttachments(classId, judgeSession.id, []);
+        if (hadNoMessagesData) {
+          await refreshSessionMessages({ silent: true });
+        }
+        updatePendingAttachments([]);
         const proposal = buildProposalDiff(analysis?.items ?? [], response.rubric_proposal);
         const itemResults = response.assistant_message?.metadata_json?.item_results;
         setPendingItemResults(Array.isArray(itemResults) && itemResults.length ? itemResults : null);
@@ -2496,8 +2523,7 @@ export function RubricsTab({
                後端尚未受理的失敗不會出現在訊息裡，附件繼續保留待送 */
             const remaining = pruneBoundPendingAttachments(attachments, rows);
             if (remaining.length !== attachments.length) {
-              setPendingAttachments(remaining);
-              writeStoredPendingAttachments(classId, judgeSession.id, remaining);
+              updatePendingAttachments(remaining);
             }
           },
         });
@@ -2598,19 +2624,31 @@ export function RubricsTab({
       danger: true,
     });
     if (!ok || !mountedRef.current) return;
-    /* 確認視窗開著時背景重抓可能換上別人的較新版本，送出舊內容配新版本號會無聲蓋掉別人的修改：
-       版本或檢查表已變就中止，並以項目 id 在最新內容裡重新定位 */
+    /* 確認視窗開著時背景重抓或自己的自動儲存可能換上較新版本：以項目 id 在最新內容裡
+       重新定位並刪除，不用開啟確認前的內容覆蓋別人（或自己剛存的）修改。
+       有 id 時只要檢查表沒換、最新內容還找得到該項即可刪除；沒有 id 時才比版本。 */
     const latestAnalysis = analysisRef.current;
     const latestItems = Array.isArray(latestAnalysis?.items) ? latestAnalysis.items : null;
-    const currentRevision = deleteSourceFileId
-      ? analysisRevisionsRef.current.get(deleteSourceFileId)
-      : undefined;
-    const latestIndex = target?.id
-      ? latestItems?.findIndex((item) => item?.id === target.id) ?? -1
-      : (currentRevision === deleteBaseRevision ? index : -1);
-    if (!latestItems || currentRevision !== deleteBaseRevision || latestIndex < 0 || latestIndex >= latestItems.length) {
-      toast.error(t("AiJudgePanel.rubricConflict"));
+    if (sourceFileIdRef.current !== deleteSourceFileId || !latestItems) {
+      toast.error(t("AiJudgePanel.deleteItemConflict"));
       return;
+    }
+    let latestIndex;
+    if (target?.id) {
+      latestIndex = latestItems.findIndex((item) => item?.id === target.id);
+      if (latestIndex < 0) {
+        toast.error(t("AiJudgePanel.deleteItemConflict"));
+        return;
+      }
+    } else {
+      const currentRevision = deleteSourceFileId
+        ? analysisRevisionsRef.current.get(deleteSourceFileId)
+        : undefined;
+      if (currentRevision !== deleteBaseRevision || index < 0 || index >= latestItems.length) {
+        toast.error(t("AiJudgePanel.deleteItemConflict"));
+        return;
+      }
+      latestIndex = index;
     }
     const nextItems = latestItems.filter((_, i) => i !== latestIndex);
     const nextReviewIds = updatePendingReviewIds(nextItems);
@@ -2637,8 +2675,7 @@ export function RubricsTab({
         onSessionUpdated?.(updated);
       }
       setMessages([]);
-      setPendingAttachments([]);
-      writeStoredPendingAttachments(classId, judgeSession?.id, []);
+      updatePendingAttachments([]);
       clearPendingProposal();
       setScriptGenerationNotice(null);
       toast.success(t("AiJudgePanel.chatCleared"));
@@ -2962,7 +2999,7 @@ export function RubricsTab({
               isLoading={isChatting}
               loadingText={isItemwiseAnalysis ? t("AiJudgePanel.itemwiseLoading") : ""}
               isClearing={isClearingMessages}
-              disabled={isCreatingScript || !analysis || messagesQuery.data === undefined}
+              disabled={isCreatingScript || !analysis || (messagesQuery.data === undefined && messagesQuery.isFetching)}
               onToggleSources={selectedSource?.source_type === "uploaded" ? () => setSourcesOpen((current) => !current) : undefined}
               sourcesOpen={sourcesOpen}
               sourcesContent={judgeSession?.id ? (
@@ -3279,11 +3316,11 @@ export function getTargetReviewSummary(target) {
       reviewable: reviewable.length,
     };
   }
-  if (reviewable.length > 0) {
-    return { kind: "reviewed", label: jt("statusReviewed"), pending: 0, reviewable: reviewable.length };
-  }
   if (target.has_undecidable_items) {
     return { kind: "unavailable", label: jt("checkpointUnavailable"), pending: 0, reviewable: 0 };
+  }
+  if (reviewable.length > 0) {
+    return { kind: "reviewed", label: jt("statusReviewed"), pending: 0, reviewable: reviewable.length };
   }
   if (targetTeacherReview(target).feedback) {
     return { kind: "reviewed", label: jt("statusCommented"), pending: 0, reviewable: 0 };
@@ -3979,6 +4016,8 @@ export function checkOutcome(machines) {
   if (failedRuns > 0) return { kind: "error", count: failedRuns };
   if (totals.fail > 0) return { kind: "fail", count: totals.fail };
   if (totals.pending > 0) return { kind: "pending", count: totals.pending };
+  const undecidableCount = checked.filter((row) => row?.target?.has_undecidable_items).length;
+  if (undecidableCount > 0) return { kind: "unavailable", count: undecidableCount };
   if (totals.pass > 0) return { kind: "pass", count: totals.pass };
   return { kind: "none", count: 0 };
 }
@@ -4003,6 +4042,7 @@ const OUTCOME_BADGE = {
   pass: { tone: "success", icon: "check_circle" },
   fail: { tone: "danger", icon: "error" },
   pending: { tone: "pending", icon: "person_search" },
+  unavailable: { tone: "muted", icon: "report" },
   none: { tone: "muted", icon: "hourglass_empty" },
 };
 
@@ -4083,6 +4123,7 @@ export function TeacherReviewTab({
   const [reviewState, setReviewState] = useState(null);
   const [reviewSetId, setReviewSetId] = useState(null);
   const reviewSetIdRef = useRef(null);
+  const appliedBatchIdRef = useRef(null);
   // 全班當週自評回報（誰回報完成、做到第幾項）；讀不到時總覽照樣只列有結果的學生
   const [progress, setProgress] = useState(null);
   // 進度端點讀取失敗（fetchAiJudgeReview 把失敗變成 null）：保留上一份進度並提示，不要把名單與已存回覆抹掉
@@ -4111,6 +4152,7 @@ export function TeacherReviewTab({
   // 這個檢查的核查結果已經第一次換上畫面（之後的讀取都是背景更新）
   const appliedReviewContextRef = useRef(null);
   const judgeCache = useAiJudgeCacheUpdater();
+  const queryClient = useQueryClient();
 
   /* 核查資料（腳本集、全班回報、最近的批次結果）：掛載時讀一次，之後只在下面幾種時機 refetch
      （切回這個分頁、整批跑完、存完草稿）。讀取失敗且畫面上還沒有資料時顯示錯誤畫面 */
@@ -4154,10 +4196,19 @@ export function TeacherReviewTab({
       setActiveBatch(reviewData.runningBatch);
     }
     if (!firstLoad && hasDirtyDraftsRef.current) {
-      if (reviewSetIdRef.current !== reviewData.activeSetId) setNewResultsWaiting(true);
+      /* 生效組換了、或最新一批換了，都先不換結果，存完再載入一次；
+         只看腳本組 id 時，新批次的結果會無聲地被丟掉 */
+      const latestBatchId = reviewData.review?.mode === "batch"
+        ? reviewData.review.batches?.[0]?.run_batch_id : null;
+      if (reviewSetIdRef.current !== reviewData.activeSetId
+        || latestBatchId !== appliedBatchIdRef.current) {
+        setNewResultsWaiting(true);
+      }
       return;
     }
     reviewSetIdRef.current = reviewData.activeSetId;
+    appliedBatchIdRef.current = reviewData.review?.mode === "batch"
+      ? reviewData.review.batches?.[0]?.run_batch_id ?? null : null;
     setReviewSetId(reviewData.activeSetId);
     setReviewState(reviewData.review);
     setDrafts(draftsFromReviewState(reviewData.review));
@@ -4168,6 +4219,7 @@ export function TeacherReviewTab({
     setReviewState(null);
     setReviewSetId(null);
     reviewSetIdRef.current = null;
+    appliedBatchIdRef.current = null;
     setProgress(null);
     setProgressUnavailable(false);
     setReplyDrafts({});
@@ -4387,9 +4439,9 @@ export function TeacherReviewTab({
     if (student.report?.ready) counts.reported += 1;
     counts[checkOutcome(student.machines).kind] += 1;
     return counts;
-  }, { total: 0, reported: 0, pass: 0, fail: 0, error: 0, pending: 0, none: 0 }), [studentRows]);
+  }, { total: 0, reported: 0, pass: 0, fail: 0, error: 0, pending: 0, unavailable: 0, none: 0 }), [studentRows]);
   const percentOf = (value) => (summary.total > 0 ? (value / summary.total) * 100 : 0);
-  const checkedCount = summary.pass + summary.fail + summary.error + summary.pending;
+  const checkedCount = summary.pass + summary.fail + summary.error + summary.pending + summary.unavailable;
 
   function updateDraft(key, updater) {
     setDrafts((current) => ({
@@ -4478,7 +4530,12 @@ export function TeacherReviewTab({
   async function saveStudent(student) {
     if (savingStudentRef.current) return;
     savingStudentRef.current = true;
-    /* 還在路上的核查讀取作廢：儲存前的舊結果不能在儲存完成後才回來蓋掉剛存的判定 */
+    const reviewQueryKey = aiJudgeKeys.review(classId, sessionId);
+    const reviewFetchBefore = queryClient.getQueryState(reviewQueryKey);
+    /* 還在路上的核查讀取作廢：儲存前的舊結果不能在儲存完成後才回來蓋掉剛存的判定。
+       取消會靜默還原成舊資料、也不報錯，所以存完若曾取消或期間有新讀取開始，要補讀一次 */
+    const hadReviewFetch = Boolean(reviewQuery.isFetching)
+      || reviewFetchBefore?.fetchStatus === "fetching";
     await judgeCache.cancelReview(classId, sessionId);
     setSavingKey(student.studentId);
     try {
@@ -4497,6 +4554,14 @@ export function TeacherReviewTab({
     } finally {
       savingStudentRef.current = false;
       setSavingKey(null);
+      const reviewFetchAfter = queryClient.getQueryState(reviewQueryKey);
+      const fetchCompletedDuringSave = reviewFetchBefore
+        && reviewFetchAfter?.dataUpdateCount !== reviewFetchBefore.dataUpdateCount;
+      if (hadReviewFetch
+        || fetchCompletedDuringSave
+        || reviewFetchAfter?.fetchStatus === "fetching") {
+        loadReview();
+      }
     }
   }
 
@@ -4538,8 +4603,11 @@ export function TeacherReviewTab({
       if (submissionRef.current !== attempt) return;
       acceptBatch(next);
       if (!runIsTerminal(next.status)) {
-        toast.success(t(attempt.userIds?.length ? "AiJudgePanel.batchCreatedStudents" : "AiJudgePanel.batchCreated", {
-          count: attempt.userIds?.length ?? next?.summary?.targets ?? 0,
+        // 計數以後端摘要為準：指定學生時用實際建出來的學生數，整批時用機器數，
+        // 不要用送出前的清單長度（空陣列也會誤報成 0 台）
+        const hasUserIds = Boolean(attempt.userIds?.length);
+        toast.success(t(hasUserIds ? "AiJudgePanel.batchCreatedStudents" : "AiJudgePanel.batchCreated", {
+          count: hasUserIds ? next?.summary?.students ?? 0 : next?.summary?.targets ?? 0,
         }));
       }
     } catch (error) {
@@ -4645,10 +4713,13 @@ export function TeacherReviewTab({
       </button>
     </div>
   );
+  /* 進度從來沒讀到過（progress 還是 null）與讀不到新進度要分開說：
+     前者沒有上一份可顯示，後者是保留舊進度 */
+  const progressNeverLoaded = progressUnavailable && !progress;
   /* 進度端點讀取失敗時保留上一份進度：標明顯示的是舊進度並給重試 */
   const progressNotice = progressUnavailable && (
     <div className={`${styles.noticeInfo} ${styles.noticeWithAction}`} role="alert">
-      <p>{t("AiJudgePanel.progressLoadFailed")}</p>
+      <p>{t(progressNeverLoaded ? "AiJudgePanel.progressNeverLoaded" : "AiJudgePanel.progressLoadFailed")}</p>
       <button type="button" className={styles.btnSecondary} onClick={loadReview}>
         {t("AiJudgePanel.reviewRetryBtn")}
       </button>
@@ -4765,6 +4836,7 @@ export function TeacherReviewTab({
               <span className={styles.reviewStackPass} style={{ width: `${percentOf(summary.pass)}%` }} />
               <span className={styles.reviewStackFail} style={{ width: `${percentOf(summary.fail + summary.error)}%` }} />
               <span className={styles.reviewStackPending} style={{ width: `${percentOf(summary.pending)}%` }} />
+              <span className={styles.reviewStackPending} style={{ width: `${percentOf(summary.unavailable)}%` }} />
             </div>
             <span className={styles.reviewStatValue}>
               {/* 數量是 0 時不上狀態色：還沒檢查就出現紅字會讓人以為有問題 */}
@@ -4971,13 +5043,17 @@ export function TeacherReviewTab({
                           maxLength={REPLY_MAX_LENGTH}
                           rows={4}
                           aria-label={t("AiJudgePanel.replyLabel")}
-                          placeholder={t("AiJudgePanel.replyPlaceholder")}
+                          disabled={progressNeverLoaded}
+                          placeholder={t(progressNeverLoaded
+                            ? "AiJudgePanel.replyProgressUnavailable" : "AiJudgePanel.replyPlaceholder")}
                           onChange={(event) => {
                             const next = event.target.value;
                             setReplyDrafts((current) => ({ ...current, [student.userId]: next }));
                           }}
                           onKeyDown={(event) => {
+                            // Safari 注音選字確認的 Enter（keyCode 229）不是儲存指令
                             if (event.key === "Enter" && !event.nativeEvent.isComposing
+                              && event.keyCode !== 229 && event.nativeEvent.keyCode !== 229
                               && (event.ctrlKey || event.metaKey) && studentDirty && savingKey === null) {
                               event.preventDefault();
                               saveStudent(student);
@@ -5440,13 +5516,14 @@ function TeacherWorkspacePanel({ classId, members, weeks = [], machineNodes = []
   const visited = visitedTabs.sessionId === activeSessionId ? visitedTabs.tabs : NO_VISITED_TABS;
   const tabMounted = (key) => activeTab === key || visited.has(key);
 
-  function tabPanel(key, children, active = activeTab === key, className = "") {
+  function tabPanel(key, children, active, className = "") {
+    const isActive = active ?? (activeTab === key);
     const tab = TEACHER_JUDGE_TABS.find((entry) => entry.key === key);
     return (
       <section
         id={`${tabsIdPrefix}-panel-${key}`}
         aria-label={tab?.label}
-        hidden={!active}
+        hidden={!isActive}
         className={`${styles.checkTabPanel} ${className}`}
       >
         {children}

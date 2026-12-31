@@ -263,6 +263,29 @@ describe("高亮度色相的主色文字對比", () => {
   test("亮黃主色不用白字", () => {
     expect(derivePrimaryTheme("#ffff00").light.textOnPrimary).not.toBe("#ffffff");
   });
+
+  // 主色鈕 hover 的底是 primaryDark：選深墨字時，深階本身也偏暗，
+  // 沒調整的話深墨字對 hover 底對比不足（#ff9800 只有 2.91:1）
+  test.each(["#ffff00", "#ffc107", "#ff9800", "#00ff00"])(
+    "%s：主色上的文字對 hover 底 primaryDark 也達 4.5:1",
+    (hex) => {
+      const theme = derivePrimaryTheme(hex);
+      expect(theme.light.textOnPrimary).not.toBe("#ffffff");
+      expect(contrastRatio(theme.light.textOnPrimary, theme.light.primaryDark)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(theme.dark.textOnPrimary, theme.dark.primaryDark)).toBeGreaterThanOrEqual(4.5);
+    }
+  );
+
+  test.each(
+    THEME_PRESET_FAMILIES.flatMap((family) => family.presets.map((preset) => [preset.id, preset]))
+  )("%s：內建主題選白字，primaryDark 維持 derivePrimaryShades 的深階", (_id, preset) => {
+    const theme = derivePrimaryTheme(preset.primaryColor);
+    const { dark } = derivePrimaryShades(preset.primaryColor);
+    expect(theme.light.textOnPrimary).toBe("#ffffff");
+    expect(theme.dark.textOnPrimary).toBe("#ffffff");
+    expect(theme.light.primaryDark).toBe(dark);
+    expect(theme.dark.primaryDark).toBe(dark);
+  });
 });
 
 describe("深色模式 textMuted 對比", () => {

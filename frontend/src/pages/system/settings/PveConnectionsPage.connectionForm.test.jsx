@@ -67,6 +67,16 @@ const CONN_B = {
   is_default: false,
   has_ca_cert: false,
 };
+/* 舊版取消勾選後留下的資料：沒驗證，但還存著 CA 憑證 */
+const CONN_C = {
+  ...CONN_A,
+  id: 3,
+  name: "C",
+  host: "pve-c.example",
+  verify_ssl: false,
+  is_default: false,
+  has_ca_cert: true,
+};
 
 let host;
 let root;
@@ -244,6 +254,61 @@ describe("PVE 連線表單的 CA 憑證", () => {
       expect.objectContaining({ verify_ssl: true, ca_cert: null }),
     );
   });
+
+  test("原本就沒驗證但還存著 CA 的連線，只改名稱時送 null 不清 CA", async () => {
+    mocks.listConnections.mockResolvedValue([{ ...CONN_A }, { ...CONN_C }]);
+    await renderPage();
+    await act(async () => {
+      document.body.querySelector('button[aria-label="SettingsPage.edit C"]').click();
+    });
+    await flush();
+
+    await typeInto(
+      document.body.querySelector('input[placeholder="SettingsPage.connectionNamePlaceholder"]'),
+      "C2",
+    );
+    await submitForm();
+
+    expect(mocks.updateConnection).toHaveBeenCalledWith(
+      3,
+      expect.objectContaining({ name: "C2", verify_ssl: false, ca_cert: null }),
+    );
+  });
+
+  test("原本就沒驗證但還存著 CA 的連線，按移除 CA 憑證後送空字串清除", async () => {
+    mocks.listConnections.mockResolvedValue([{ ...CONN_A }, { ...CONN_C }]);
+    await renderPage();
+    await act(async () => {
+      document.body.querySelector('button[aria-label="SettingsPage.edit C"]').click();
+    });
+    await flush();
+
+    await act(async () => buttonByText("SettingsPage.removeCaCert").click());
+    await flush();
+    expect(document.body.textContent).toContain("SettingsPage.passwordReentryRequired");
+
+    await submitForm();
+
+    expect(mocks.updateConnection).toHaveBeenCalledWith(
+      3,
+      expect.objectContaining({ verify_ssl: false, ca_cert: "" }),
+    );
+  });
+
+  test("編輯已設定 CA 的連線取消驗證後，提示 CA 將被移除且密碼需重新輸入", async () => {
+    await renderPage();
+    await act(async () => {
+      document.body.querySelector('button[aria-label="SettingsPage.edit A"]').click();
+    });
+    await flush();
+
+    await setChecked(verifySslCheckbox(), false);
+
+    expect(document.body.textContent).toContain("SettingsPage.caCertWillBeRemoved");
+    expect(document.body.textContent).toContain("SettingsPage.passwordReentryRequired");
+    expect(document.body.textContent).not.toContain("SettingsPage.leaveBlankUnchanged");
+    expect(buttonByText("SettingsPage.removeCaCert")).toBeUndefined();
+  });
 });
 
 describe("PVE 連線表單與列動作的忙碌狀態", () => {
@@ -355,6 +420,55 @@ describe("PVE 連線操作的逾時處理", () => {
     mocks.deleteConnection
       .mockRejectedValueOnce({ status: 503, message: "連不上 PVE" })
       .mockRejectedValueOnce({ status: 408, timeout: true, message: "請求逾時" });
+    await renderPage();
+    const initialListCalls = mocks.listConnections.mock.calls.length;
+
+    await act(async () => {
+      document.body.querySelector('button[aria-label="SettingsPage.delete A"]').click();
+    });
+    await flush();
+
+    expect(mocks.deleteConnection).toHaveBeenNthCalledWith(1, 1, { api_timeout: 30 });
+    expect(mocks.deleteConnection).toHaveBeenNthCalledWith(2, 1, { force: true, api_timeout: 30 });
+    expect(mocks.toast.error).toHaveBeenCalledWith("SettingsPage.toastDeleteConnectionTimeout");
+    expect(mocks.listConnections.mock.calls.length).toBeGreaterThan(initialListCalls);
+  });
+
+  test("同步收到代理的 504 時重抓列表並顯示逾時提示", async () => {
+    mocks.listConnections.mockResolvedValue([{ ...CONN_A, api_timeout: 60, node_count: 3 }]);
+    mocks.syncConnection.mockRejectedValueOnce({ status: 504, message: "HTTP 504" });
+    await renderPage();
+    const initialListCalls = mocks.listConnections.mock.calls.length;
+
+    await act(async () => rowButton("A", "SettingsPage.sync").click());
+    await flush();
+
+    expect(mocks.syncConnection).toHaveBeenCalledWith(1, { api_timeout: 60, node_count: 3 });
+    expect(mocks.toast.error).toHaveBeenCalledWith("SettingsPage.toastSyncTimeout");
+    expect(mocks.listConnections.mock.calls.length).toBeGreaterThan(initialListCalls);
+  });
+
+  test("刪除收到代理的 504 時重抓列表、提示稍後重試且不進強制刪除", async () => {
+    mocks.deleteConnection.mockRejectedValueOnce({ status: 504, message: "HTTP 504" });
+    await renderPage();
+    const initialListCalls = mocks.listConnections.mock.calls.length;
+
+    await act(async () => {
+      document.body.querySelector('button[aria-label="SettingsPage.delete A"]').click();
+    });
+    await flush();
+
+    expect(mocks.deleteConnection).toHaveBeenCalledWith(1, { api_timeout: 30 });
+    expect(mocks.toast.error).toHaveBeenCalledWith("SettingsPage.toastDeleteConnectionTimeout");
+    expect(mocks.listConnections.mock.calls.length).toBeGreaterThan(initialListCalls);
+    /* 只問了第一次刪除確認，沒有再問強制刪除 */
+    expect(mocks.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  test("強制刪除收到代理的 504 時重抓列表並提示稍後重試", async () => {
+    mocks.deleteConnection
+      .mockRejectedValueOnce({ status: 503, message: "連不上 PVE" })
+      .mockRejectedValueOnce({ status: 504, message: "HTTP 504" });
     await renderPage();
     const initialListCalls = mocks.listConnections.mock.calls.length;
 

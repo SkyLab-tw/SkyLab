@@ -1,75 +1,15 @@
 // @vitest-environment happy-dom
-import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { createQueryClient } from "../../queries/queryClient";
-import { withQueryClient } from "../../queries/testing";
-import { assistantSurfaceKeys, useAssistantSurfacesQuery } from "./useAssistantChat";
-import { AiAssistantService } from "../../services/aiAssistant";
+import { describe, expect, test } from "vitest";
+import { assistantSurfaceKeys, useAssistantSurfacesQuery } from "../../queries/aiAssistant";
 
-vi.mock("../../services/aiAssistant", async (importOriginal) => ({
-  ...(await importOriginal()),
-  AiAssistantService: { surfaces: vi.fn(), resetSurfaces: vi.fn() },
-}));
-
-let host;
-let root;
-let client;
-let seen;
-
-function Probe({ userId }) {
-  const query = useAssistantSurfacesQuery(userId);
-  seen = { data: query.data, isError: query.isError, isPending: query.isPending };
-  return null;
-}
-
-beforeEach(() => {
-  vi.clearAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  client = createQueryClient({ queries: { retry: false, gcTime: 0, refetchInterval: false, refetchOnWindowFocus: false } });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-  client.clear();
-});
-
-async function flush() {
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-}
-
-async function render(userId) {
-  await act(async () => { root.render(withQueryClient(<Probe userId={userId} />, client)); });
-  await flush();
-}
-
-describe("助手畫面清單查詢", () => {
-  test("第一次載入失敗不會卡住之後的嘗試：重新掛載會再打一次", async () => {
-    AiAssistantService.surfaces.mockRejectedValueOnce({ status: 502 });
-    await render("student");
-    expect(seen.isError).toBe(true);
-    expect(AiAssistantService.surfaces).toHaveBeenCalledTimes(1);
-
-    AiAssistantService.surfaces.mockResolvedValue([{ id: "my-resources", path: "/my-resources", title: "我的資源" }]);
-    await act(async () => { root.render(withQueryClient(<></>, client)); });
-    await render("student");
-    expect(AiAssistantService.surfaces).toHaveBeenCalledTimes(2);
-    expect(seen.data).toEqual([{ id: "my-resources", path: "/my-resources", title: "我的資源" }]);
-  });
-
-  test("查詢 key 帶使用者 id，換帳號不會看到上一筆", async () => {
-    AiAssistantService.surfaces.mockResolvedValueOnce([{ id: "a-page", path: "/a", title: "A" }]);
-    await render("user-a");
-    expect(seen.data).toEqual([{ id: "a-page", path: "/a", title: "A" }]);
-    expect(client.getQueryData(assistantSurfaceKeys.list("user-a"))).toEqual([{ id: "a-page", path: "/a", title: "A" }]);
-
-    AiAssistantService.surfaces.mockResolvedValueOnce([{ id: "b-page", path: "/b", title: "B" }]);
-    await render("user-b");
-    expect(seen.data).toEqual([{ id: "b-page", path: "/b", title: "B" }]);
-    expect(AiAssistantService.surfaces).toHaveBeenCalledTimes(2);
+/* 畫面清單查詢已搬到 queries/aiAssistant.js，完整測試在
+   frontend/src/queries/aiAssistant.test.jsx；這裡只確認匯出仍在新位置 */
+describe("助手畫面清單查詢的匯出位置", () => {
+  test("hook 與 frozen 的 keys 都從 queries 匯出，key 帶使用者 id 與語言", () => {
+    expect(typeof useAssistantSurfacesQuery).toBe("function");
+    expect(Object.isFrozen(assistantSurfaceKeys)).toBe(true);
+    expect(assistantSurfaceKeys.list("student", "zh-TW")).toEqual([
+      "aiAssistant", "surfaces", "student", "zh-TW",
+    ]);
   });
 });

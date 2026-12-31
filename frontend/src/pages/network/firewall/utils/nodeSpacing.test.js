@@ -60,6 +60,20 @@ describe("settleDroppedNodes", () => {
     expect(makeRoomFor([grown, below], ["grown"], { gap: 40 }).size).toBe(0);
   });
 
+  it("touchGap 為 0 時只在真的重疊才推：相距 30px 不動，預設仍以 gap 判斷", () => {
+    const fixed = vm("fixed", 0, 0, { type: "vmGroup", measured: { width: 662, height: 162 } });
+    const near = vm("near", 0, 192);
+    expect(makeRoomFor([fixed, near], ["fixed"], { gap: 40, touchGap: 0 }).size).toBe(0);
+    expect(makeRoomFor([fixed, near], ["fixed"], { gap: 40 }).get("near")).toEqual({ x: 0, y: 202 });
+  });
+
+  it("touchGap 為 0 時重疊要推到相距 gap", () => {
+    const fixed = vm("fixed", 0, 0, { type: "vmGroup", measured: { width: 662, height: 162 } });
+    const overlapping = vm("overlapping", 0, 100);
+    expect(makeRoomFor([fixed, overlapping], ["fixed"], { gap: 40, touchGap: 0 }).get("overlapping"))
+      .toEqual({ x: 0, y: 162 + 40 });
+  });
+
   it("只跟同一層比：最上層的節點不管群組框裡的機器（相對座標），藏起來的節點也不算", () => {
     const nodes = [
       vm("group", 0, 0, { type: "vmGroup", measured: { width: 440, height: 160 } }),

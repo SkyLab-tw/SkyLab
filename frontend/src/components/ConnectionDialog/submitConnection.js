@@ -12,12 +12,16 @@
  * 後端不接受重複發布同一個 port，留著的話重送會卡在第一筆。
  */
 
-import { createConnection, createVmRule, publishService } from "../../services/firewall";
+import { createConnection, createVmRule, publishService, replacePublishedService } from "../../services/firewall";
 
-/** API 失敗一律優先顯示後端訊息，沒有才退回通用文案 */
+/** API 失敗一律優先顯示後端訊息，沒有才退回通用文案；逾時帶旗標，呼叫端據此判斷後端可能仍在處理 */
 const apiError = (err) => ({
   ok: false,
-  error: { key: "ConnectionDialog.createFailed", text: err?.message },
+  error: {
+    key: "ConnectionDialog.createFailed",
+    text: err?.message,
+    timeout: Boolean(err?.timeout || err?.status === 408),
+  },
 });
 
 export async function submitRule({ vmid, body }) {
@@ -42,6 +46,7 @@ export async function submitInbound({ vmid, publish, raw = [] }) {
         published,
         error: {
           key: "ConnectionDialog.partialFailed",
+          timeout: Boolean(err?.timeout || err?.status === 408),
           params: {
             done,
             port: `${payload.port}/${payload.protocol}`,
@@ -72,6 +77,7 @@ export async function submitInbound({ vmid, publish, raw = [] }) {
           published,
           error: {
             key: "ConnectionDialog.partialFailed",
+            timeout: Boolean(err?.timeout || err?.status === 408),
             params: {
               done,
               port: raw.map((entry) => entry.protocol).join(", "),
@@ -85,6 +91,28 @@ export async function submitInbound({ vmid, publish, raw = [] }) {
   }
 
   return { ok: true, result: { kind: "publish", vmid, count: done + raw.length } };
+}
+
+/**
+ * 編輯既有對外服務：只換這一個 port 的發布方式，走替換端點（失敗時後端還原舊服務）。
+ * 逾時時後端可能還在處理，錯誤保留 status／timeout，呼叫端才能判斷要提示可能仍在套用。
+ */
+export async function submitEditedService({ vmid, current, publish, raw = [] }) {
+  if (raw.length > 0 || publish.length !== 1) {
+    return { ok: false, error: { key: "ConnectionDialog.portsRequired" } };
+  }
+  try {
+    await replacePublishedService(vmid, current, publish[0]);
+    return { ok: true, result: { kind: "publish", vmid, count: 1 } };
+  } catch (err) {
+    const error = {
+      key: "ConnectionDialog.createFailed",
+      text: err?.message,
+      timeout: Boolean(err?.timeout || err?.status === 408),
+    };
+    if (err?.status != null) error.status = err.status;
+    return { ok: false, error };
+  }
 }
 
 /**

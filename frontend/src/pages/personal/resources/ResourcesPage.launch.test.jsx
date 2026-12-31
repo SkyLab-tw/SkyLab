@@ -133,6 +133,23 @@ describe("ResourcesPage 操作欄主鈕", () => {
     expect(document.querySelector('[data-dialog="vnc"]')?.textContent).toBe("vm-stopped");
   });
 
+  test("開機已送出但之後查詢失敗時，會重抓清單以實際狀態為準", async () => {
+    await renderPage([{ vmid: 109, name: "vm-poll-failed", type: "qemu", status: "stopped", request_id: 9 }]);
+    mocks.get
+      .mockResolvedValueOnce({ vmid: 109, status: "stopped" })
+      .mockRejectedValueOnce(new Error("502"));
+    const listCallsBefore = mocks.list.mock.calls.length;
+
+    await act(async () => { launchButton("vm-poll-failed").click(); });
+    await flush();
+    await flush();
+
+    expect(mocks.start).toHaveBeenCalledWith(109);
+    /* 寫回開機前狀態後必須重抓清單：start 可能已成功，輪詢的 502 不能讓列停在錯誤的關機狀態 */
+    expect(mocks.list.mock.calls.length).toBeGreaterThan(listCallsBefore);
+    expect(launchButton("vm-poll-failed").disabled).toBe(false);
+  });
+
   test("開機被拒時列回到關機狀態，不停在開機中", async () => {
     await renderPage([{ vmid: 107, name: "vm-rejected", type: "qemu", status: "stopped", request_id: 7 }]);
     mocks.get.mockResolvedValue({ vmid: 107, status: "stopped" });

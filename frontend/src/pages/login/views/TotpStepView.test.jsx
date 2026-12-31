@@ -27,7 +27,9 @@ afterEach(async () => {
 });
 
 test("驗證碼錯誤後輸入框清空、重新啟用並拿回焦點", async () => {
-  auth.totpLogin.mockRejectedValueOnce(new Error("驗證碼錯誤"));
+  auth.totpLogin.mockImplementationOnce(
+    () => new Promise((_, reject) => setTimeout(() => reject(new Error("驗證碼錯誤")), 20)),
+  );
   await act(async () => root.render(<TotpStepView totpToken="challenge" onBack={vi.fn()} />));
 
   const input = host.querySelector("#totp-code");
@@ -39,14 +41,29 @@ test("驗證碼錯誤後輸入框清空、重新啟用並拿回焦點", async ()
   input.blur();
   expect(document.activeElement).not.toBe(input);
 
-  await act(async () => {
-    host.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-  });
-  await act(async () => {});
+  // 記錄每次聚焦當下輸入框是否停用：停用時 focus() 沒有作用，
+  // 只有等重新啟用後聚焦才算真的拿回焦點
+  const focusStates = [];
+  const realFocus = input.focus.bind(input);
+  input.focus = (...args) => {
+    focusStates.push(input.disabled);
+    if (!input.disabled) realFocus(...args);
+  };
 
-  expect(auth.totpLogin).toHaveBeenCalledExactlyOnceWith("challenge", "123456");
-  expect(host.textContent).toContain("驗證碼錯誤");
-  expect(input.value).toBe("");
-  expect(input.disabled).toBe(false);
-  expect(document.activeElement).toBe(input);
+  // 不包 act 送出，讓 React 以非同步排程重繪，才測得到停用狀態下聚焦無效
+  globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+  try {
+    host.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(host.textContent).toContain("驗證碼錯誤"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(auth.totpLogin).toHaveBeenCalledExactlyOnceWith("challenge", "123456");
+    expect(host.textContent).toContain("驗證碼錯誤");
+    expect(input.value).toBe("");
+    expect(input.disabled).toBe(false);
+    expect(document.activeElement).toBe(input);
+    expect(focusStates).toEqual([false]);
+  } finally {
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  }
 });

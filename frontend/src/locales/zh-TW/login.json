@@ -267,6 +267,7 @@
   "SetupPage.platformDoneNotice": "平台入口已啟用：",
   "SetupPage.platformGatewayChangedNotice": "Gateway 主機已變更：平台入口還沒套用到目前的 Gateway（{{host}}），請重新儲存一次。",
   "SetupPage.platformChangeCertificate": "改用其他憑證",
+  "SetupPage.platformCancelCertificateChange": "取消更換憑證",
   "SetupPage.platformSaved": "平台入口已套用到 Gateway",
   "SetupPage.platformSaveFailed": "儲存平台入口失敗",
   "SetupPage.finishTitle": "確認並完成",

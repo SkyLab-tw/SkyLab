@@ -151,6 +151,63 @@ test("選教學環境送出中時所有選項都停用，第二個點選不會�
   cleanup();
 });
 
+test("選教學環境失敗時選項重新啟用，可以再選一次", async () => {
+  const selectCourse = vi.spyOn(TeachingClassesService, "selectCourse")
+    .mockRejectedValueOnce(new Error("套用失敗"))
+    .mockResolvedValue({ id: "c1" });
+  const onTemplate = vi.fn();
+  const onRefresh = vi.fn();
+  const templates = [candidate("env-a", "環境 A"), candidate("env-b", "環境 B")];
+  const { container, cleanup } = mountMachines({
+    item: planningItem, templates, template: null, onRefresh, onTemplate, createdTemplateId: undefined,
+  });
+
+  await act(async () => {
+    envChoiceButtons(container)[0].click();
+    await flush();
+  });
+  expect(selectCourse).toHaveBeenCalledTimes(1);
+  expect(toast.error).toHaveBeenCalledWith("套用失敗");
+  expect(onTemplate).not.toHaveBeenCalled();
+  expect(onRefresh).not.toHaveBeenCalled();
+  expect(envChoiceButtons(container).every((button) => !button.disabled)).toBe(true);
+
+  await act(async () => {
+    envChoiceButtons(container)[0].click();
+    await flush();
+  });
+  expect(selectCourse).toHaveBeenCalledTimes(2);
+  expect(onTemplate).toHaveBeenCalledWith("env-a");
+  expect(onRefresh).toHaveBeenCalledWith({ id: "c1" });
+  cleanup();
+});
+
+test("同一 tick 內連點兩個選項只送出一次", async () => {
+  let resolveSelect;
+  const selectCourse = vi.spyOn(TeachingClassesService, "selectCourse")
+    .mockImplementation(() => new Promise((resolve) => { resolveSelect = resolve; }));
+  const { container, cleanup } = mountMachines({
+    item: planningItem, templates: [candidate("env-a", "環境 A"), candidate("env-b", "環境 B")],
+    template: null, onRefresh: vi.fn(), onTemplate: vi.fn(), createdTemplateId: undefined,
+  });
+
+  const buttons = envChoiceButtons(container);
+  act(() => {
+    buttons[0].click();
+    buttons[1].click();
+  });
+  await act(async () => { await flush(); });
+  expect(selectCourse).toHaveBeenCalledTimes(1);
+  expect(envChoiceButtons(container).every((button) => button.disabled)).toBe(true);
+
+  await act(async () => {
+    resolveSelect({ id: "c1" });
+    await flush();
+  });
+  expect(envChoiceButtons(container).every((button) => !button.disabled)).toBe(true);
+  cleanup();
+});
+
 test("已發布環境還在載入時不顯示「沒有已發布環境」，載入完成且為空才顯示", async () => {
   const loading = mountMachines({
     item: planningItem, templates: [], template: null, onRefresh: vi.fn(), onTemplate: vi.fn(),
@@ -237,6 +294,81 @@ test("sessions 重抓後廣播已不在清單中時，清掉本地的廣播狀�
     await client.invalidateQueries({ queryKey: classroomKeys.sessions });
     await flush();
   });
+  expect(stopButton(container)).toBeUndefined();
+  expect(container.querySelector("select")).toBeTruthy();
+  cleanup();
+});
+
+async function startBroadcastFromSelect(container) {
+  const select = container.querySelector("select");
+  expect(select).toBeTruthy();
+  await act(async () => {
+    select.value = "900";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    await flush();
+  });
+}
+
+function mockBroadcastStart(live, listSessionsImplementation) {
+  vi.spyOn(TeachingClassesService, "resourceUsage").mockResolvedValue({ items: [{ vmid: 101, status: "running" }] });
+  vi.spyOn(ClassroomService, "listClassBroadcastSources").mockResolvedValue([{ vmid: 900, name: "Teacher demo" }]);
+  vi.spyOn(ClassroomService, "listSessions").mockImplementation(listSessionsImplementation);
+  vi.spyOn(ClassroomService, "createSession").mockResolvedValue(live);
+}
+
+const broadcastClient = () => createQueryClient({ queries: { retry: false, refetchInterval: false, refetchOnWindowFocus: false } });
+
+test("開始廣播後重抓 sessions 失敗時仍保留「結束直播」按鈕", async () => {
+  const live = { id: "b1", mode: "broadcast", class_id: "c1", vmid: 900 };
+  let fetchCount = 0;
+  mockBroadcastStart(live, async () => {
+    fetchCount += 1;
+    if (fetchCount === 1) return [];
+    throw { status: 503, message: "Service Unavailable" };
+  });
+  const { container, cleanup } = mountStudentMachines(broadcastClassItem, broadcastClient());
+  await act(async () => { await flush(); });
+  expect(stopButton(container)).toBeUndefined();
+
+  await startBroadcastFromSelect(container);
+
+  expect(fetchCount).toBeGreaterThanOrEqual(2);
+  expect(stopButton(container)).toBeTruthy();
+  cleanup();
+});
+
+test("開始廣播後重抓 sessions 成功且清單含這則廣播時保留「結束直播」按鈕", async () => {
+  const live = { id: "b1", mode: "broadcast", class_id: "c1", vmid: 900 };
+  let fetchCount = 0;
+  mockBroadcastStart(live, async () => {
+    fetchCount += 1;
+    return fetchCount === 1 ? [] : [live];
+  });
+  const { container, cleanup } = mountStudentMachines(broadcastClassItem, broadcastClient());
+  await act(async () => { await flush(); });
+  expect(stopButton(container)).toBeUndefined();
+
+  await startBroadcastFromSelect(container);
+
+  expect(fetchCount).toBeGreaterThanOrEqual(2);
+  expect(stopButton(container)).toBeTruthy();
+  cleanup();
+});
+
+test("開始廣播後重抓 sessions 成功但清單已沒有這則廣播時，清掉本地的廣播狀態", async () => {
+  const live = { id: "b1", mode: "broadcast", class_id: "c1", vmid: 900 };
+  let fetchCount = 0;
+  mockBroadcastStart(live, async () => {
+    fetchCount += 1;
+    return [];
+  });
+  const { container, cleanup } = mountStudentMachines(broadcastClassItem, broadcastClient());
+  await act(async () => { await flush(); });
+  expect(stopButton(container)).toBeUndefined();
+
+  await startBroadcastFromSelect(container);
+
+  expect(fetchCount).toBeGreaterThanOrEqual(2);
   expect(stopButton(container)).toBeUndefined();
   expect(container.querySelector("select")).toBeTruthy();
   cleanup();

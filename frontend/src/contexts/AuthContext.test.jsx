@@ -107,6 +107,22 @@ test("身分依附的 AI 畫面清單快取在登出、換帳號登入時清掉�
   expect(AiAssistantService.resetSurfaces).toHaveBeenCalledTimes(3);
 });
 
+test("主動登出才設 signedOut、登入後清掉，登入過期不設 signedOut 但記下過期前使用者", async () => {
+  expect(auth.signedOut).toBe(false);
+  expect(auth.expiredUserId).toBeNull();
+
+  await act(async () => { auth.logout(); });
+  expect(auth.signedOut).toBe(true);
+
+  await act(async () => { await auth.login("student", "pw"); });
+  expect(auth.signedOut).toBe(false);
+  expect(auth.expiredUserId).toBeNull();
+
+  await act(async () => { window.dispatchEvent(new Event("auth:unauthorized")); });
+  expect(auth.signedOut).toBe(false);
+  expect(auth.expiredUserId).toBe("u");
+});
+
 test("token 失效被踢出時也清快取", async () => {
   expect(AiAssistantService.resetSurfaces).toHaveBeenCalledTimes(1);
   await act(async () => { window.dispatchEvent(new Event("auth:unauthorized")); });

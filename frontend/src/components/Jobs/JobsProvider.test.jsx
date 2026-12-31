@@ -239,12 +239,12 @@ describe("job rejection toasts", () => {
   async function reject(job) {
     mocks.list.mockResolvedValue({ items: [] });
     await mount();
-    await act(async () => ws.onSnapshot({ items: [{ id: "job-1", kind: "vm_request", status: "pending", title: "開機申請：VMID 101" }] }));
+    await act(async () => ws.onSnapshot({ items: [{ id: "job-1", kind: "vm_request", status: "pending", title: "VM 申請：VMID 101" }] }));
     await act(async () => ws.onSnapshot({ items: [{ id: "job-1", kind: "vm_request", status: "rejected", ...job }] }));
   }
 
   test("a job rejected from pending shows a warning toast with the review note, not an error", async () => {
-    await reject({ title: "開機申請：VMID 101", message: "資源不足，請改期" });
+    await reject({ title: "VM 申請：VMID 101", message: "資源不足，請改期" });
 
     expect(toast.error).not.toHaveBeenCalled();
     expect(toast.warning).toHaveBeenCalledTimes(1);
@@ -254,13 +254,13 @@ describe("job rejection toasts", () => {
   });
 
   test("a rejected job without a review note falls back to the job title", async () => {
-    await reject({ title: "開機申請：VMID 101", message: null });
+    await reject({ title: "VM 申請：VMID 101", message: null });
 
     expect(toast.error).not.toHaveBeenCalled();
     expect(toast.warning).toHaveBeenCalledTimes(1);
     const [title, options] = toast.warning.mock.calls[0];
     expect(title).toBe("JobsProvider.jobRejected");
-    expect(options.description).toBe("開機申請：VMID 101");
+    expect(options.description).toBe("VM 申請：VMID 101");
   });
 });
 
@@ -464,6 +464,48 @@ describe("navigating from a system notification", () => {
     });
     await flush();
 
+    expect(currentPath).toBe("/classes");
+  });
+
+  test("reminder desktop notifications carry kind, id and target for the Service Worker fallback", async () => {
+    await showReminderNotification();
+
+    expect(mocks.showNotification).toHaveBeenCalledTimes(1);
+    expect(mocks.showNotification.mock.calls[0][1].data).toEqual({
+      kind: "reminder",
+      id: "r1",
+      url: "/classes",
+    });
+  });
+
+  test("finished-job desktop notifications carry kind, id and the job detail url", async () => {
+    mocks.inBackground = true;
+    mocks.list.mockResolvedValue({ items: [] });
+    await mount();
+    await act(async () => ws.onSnapshot({ items: [running("job-1")] }));
+    await act(async () => {
+      ws.onSnapshot({ items: [{ id: "job-1", kind: "deletion", status: "completed", title: "job-1" }] });
+    });
+
+    expect(mocks.showNotification).toHaveBeenCalledTimes(1);
+    expect(mocks.showNotification.mock.calls[0][1].data).toEqual({
+      kind: "job",
+      id: "job-1",
+      url: "/jobs?job=job-1",
+    });
+  });
+
+  test("a Service Worker open-reminder message marks the reminder read and navigates", async () => {
+    const listeners = installServiceWorker();
+    mocks.list.mockResolvedValue({ items: [] });
+    await mount();
+
+    await act(async () => {
+      listeners.get("message")({ data: { type: "skylab:open-reminder", reminderId: "r1", url: "/classes" } });
+    });
+    await flush();
+
+    expect(ctx.readReminderIds).toContain("r1");
     expect(currentPath).toBe("/classes");
   });
 });

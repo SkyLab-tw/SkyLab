@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useAuth } from "../../contexts/AuthContext";
 import { useLoadError } from "../../hooks/useQueryLoadState";
+import { useLoginMethodsQuery } from "../../queries/loginMethods";
 import { AccountService } from "../../services/account";
-import { getLoginMethods } from "../../services/auth";
 import PageShell from "./PageShell";
 import styles from "./LoginPage.module.scss";
 import DeviceApprovalView from "./views/DeviceApprovalView";
@@ -58,15 +57,7 @@ export default function LoginPage({ preview } = {}) {
   // 後端啟用的登入方式（決定是否顯示「校園帳號」分頁）與機器人驗證 site key。
   // 公開端點：取不到時先只顯示 Email、不顯示驗證框（後端若已啟用會回錯誤訊息），
   // 但要告訴使用者並給重試——否則只有校園帳號的使用者會看不到自己的登入入口。
-  // 登入方式不會常變：失敗自動重試幾次、切回分頁時重抓，60 秒內不重覆打
-  const methodsQuery = useQuery({
-    queryKey: ["login", "methods"],
-    queryFn: getLoginMethods,
-    enabled: !preview,
-    retry: 2,
-    refetchOnWindowFocus: true,
-    staleTime: 60_000,
-  });
+  const methodsQuery = useLoginMethodsQuery({ enabled: !preview });
   const { error: methodsError, retry: retryMethods } = useLoadError(methodsQuery);
   const loginMethods = preview?.methods ?? methodsQuery.data;
   const turnstileSiteKey = loginMethods?.turnstile_site_key ?? "";

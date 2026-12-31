@@ -117,6 +117,10 @@ function getDisplayStatus(req, t, retryQueued = false) {
 const VIEW_LIST   = "list";
 const VIEW_CREATE = "create";
 
+/* 重試入列後最多等這麼久：worker 遲遲沒開始、錯誤也沒變時，逾時也要解除標記，
+   否則那一列會一直停在重新開通中 */
+const RETRY_QUEUED_MAX_MS = 2 * 60 * 1000;
+
 /* 系統寫入 review_comment／cancel_comment 的撤銷標記，不是審核人留言
    （轉移擁有者時作廢的那句和後端 sharing_service.TRANSFER_CANCEL_MARKER 一致） */
 const CANCEL_MARKERS = [
@@ -980,10 +984,12 @@ function RequestRow({ row, req, retryQueued = false, onRetryQueued, onUpdated })
     setRetrying(true);
     try {
       const updated = await VmRequestsService.retry(req.id);
-      onUpdated(updated);
+      /* 先把回應寫進快取再標記：標記記的是回應裡的錯誤，解除判斷要拿新快取比，
+         快取還停在舊錯誤時會把舊錯誤誤判成新失敗、立刻解除 */
+      await onUpdated(updated);
       /* 回應仍是 failed 代表已重新入列、尚未開始建置：標記起來，頁面改成重新開通中並加快刷新，
-         直到下一次刷新看到狀態離開 failed 才解除 */
-      if (updated?.provisioning_status === "failed") onRetryQueued?.(updated.id);
+         直到狀態離開 failed、錯誤換成新的或標記逾時才解除 */
+      if (updated?.provisioning_status === "failed") onRetryQueued?.(updated);
       toast.success(t("RequestRow.retrySuccess"));
     } catch (err) {
       toast.error(err?.message ?? t("RequestRow.retryFailed"));
@@ -1147,8 +1153,10 @@ export default function RequestsPage() {
   const [returning, setReturning] = useState(false);
   /* AI 助手談完需求後會把推薦配置一起帶過來 */
   const [pendingPrefill, setPendingPrefill] = useState(location.state?.prefill ?? null);
-  /* 重試成功、回應仍是 failed 的申請：等 worker 開始建置前先在畫面上標記成重新開通中 */
-  const [retryQueuedIds, setRetryQueuedIds] = useState(() => new Set());
+  /* 重試成功、回應仍是 failed 的申請：等 worker 開始建置前先在畫面上標記成重新開通中。
+     Map 記下重試當下的 provisioning_error 與時間：錯誤一變表示又跑過一次並失敗，
+     超過上限時間也要解除，否則那一列會永遠停在重新開通中 */
+  const [retryQueuedIds, setRetryQueuedIds] = useState(() => new Map());
 
   /* 兩份清單走 TanStack Query：只在列表畫面抓、背景 30 秒刷新、分頁隱藏時暫停；
      規格調整套用中時改 5 秒追進度。規格調整申請載入失敗只影響自己那一段，不拖垮主列表。
@@ -1157,7 +1165,7 @@ export default function RequestsPage() {
   const specQuery = useMySpecChangeRequestsQuery({ enabled: listOpen });
   const specRequests = specQuery.data ?? EMPTY;
   const specApplying = isApplying(specRequests);
-  const requestsQuery = useMyActiveVmRequestsQuery({ enabled: listOpen, fastPoll: specApplying });
+  const requestsQuery = useMyActiveVmRequestsQuery({ enabled: listOpen, fastPoll: specApplying || retryQueuedIds.size > 0 });
   const requests = requestsQuery.data ?? EMPTY;
   const requestCache = useVmRequestCacheUpdater();
   const specCache = useSpecChangeRequestCacheUpdater();
@@ -1195,15 +1203,22 @@ export default function RequestsPage() {
     setPendingPrefill(location.state?.prefill ?? null);
   }, [location.key, location.state?.create, location.state?.prefill]);
 
-  /* 狀態離開 failed 後就解除重新開通中的標記，回到一般顯示 */
+  /* 狀態離開 failed、錯誤換成新的（表示又跑過一次並失敗）、或標記逾時後，
+     就解除重新開通中的標記，回到一般顯示；輪詢改由 fastPoll 負責 */
   useEffect(() => {
     if (retryQueuedIds.size === 0) return;
     setRetryQueuedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const now = Date.now();
       let changed = false;
-      const next = new Set(prev);
-      for (const id of prev) {
+      const next = new Map(prev);
+      for (const [id, marker] of prev) {
         const current = requests.find((req) => String(req.id) === String(id));
-        if (current && !(current.status === "approved" && current.provisioning_status === "failed")) {
+        if (!current) continue;
+        const expired = now - marker.at >= RETRY_QUEUED_MAX_MS;
+        const failedAgain = current.provisioning_error !== marker.error;
+        const leftFailed = !(current.status === "approved" && current.provisioning_status === "failed");
+        if (expired || failedAgain || leftFailed) {
           next.delete(id);
           changed = true;
         }
@@ -1212,12 +1227,31 @@ export default function RequestsPage() {
     });
   }, [requests, retryQueuedIds]);
 
-  /* 有重新開通中的申請時 5 秒重抓一次，比平常的 30 秒快；狀態離開 failed 後效果自動停 */
+  /* 資料沒變時逾時也得解除：排一個計時器到最早的標記期限，只清已逾時的 */
   useEffect(() => {
-    if (!listOpen || retryQueuedIds.size === 0) return undefined;
-    const timer = setInterval(() => { requestsQuery.refetch(); }, 5000);
-    return () => clearInterval(timer);
-  }, [listOpen, retryQueuedIds.size, requestsQuery]);
+    if (retryQueuedIds.size === 0) return undefined;
+    let earliest = Infinity;
+    for (const marker of retryQueuedIds.values()) {
+      const deadline = marker.at + RETRY_QUEUED_MAX_MS;
+      if (deadline < earliest) earliest = deadline;
+    }
+    if (!Number.isFinite(earliest)) return undefined;
+    const timer = setTimeout(() => {
+      const now = Date.now();
+      setRetryQueuedIds((prev) => {
+        let changed = false;
+        const next = new Map(prev);
+        for (const [id, marker] of prev) {
+          if (now - marker.at >= RETRY_QUEUED_MAX_MS) {
+            next.delete(id);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, Math.max(0, earliest - Date.now()));
+    return () => clearTimeout(timer);
+  }, [retryQueuedIds]);
 
   function handleUpdated(updated) {
     return requestCache.update(updated);
@@ -1227,11 +1261,11 @@ export default function RequestsPage() {
     return specCache.update(updated);
   }
 
-  function markRetryQueued(id) {
+  function markRetryQueued(updated) {
+    if (!updated) return;
     setRetryQueuedIds((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
+      const next = new Map(prev);
+      next.set(String(updated.id), { error: updated.provisioning_error, at: Date.now() });
       return next;
     });
   }
@@ -1315,7 +1349,7 @@ export default function RequestsPage() {
                       key={row.id}
                       row={row}
                       req={row.original}
-                      retryQueued={retryQueuedIds.has(row.original.id)}
+                      retryQueued={retryQueuedIds.has(String(row.original.id))}
                       onRetryQueued={markRetryQueued}
                       onUpdated={handleUpdated}
                     />

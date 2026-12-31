@@ -46,6 +46,7 @@ import { filterGroups, filterRequests, filterResources } from "../../../utils/re
 import * as fmt from "../../../utils/formatDate";
 import { canTeachUser } from "../../../utils/roles";
 import { getDesktopClientDownloadUrl, getDesktopClientPlatform, isMobileDevice } from "../../../services/desktopClient";
+import { applicableGroupVmids } from "../../resource/resource-mgmt/batchActions";
 
 /* ── Constants ── */
 const STATUS_MAP = {
@@ -286,7 +287,7 @@ function CreatingRow({ request, onCancelled }) {
 /* ── 「啟動並進入」 ──
    執行中直接打開控制台（VM）或終端機（LXC）；關機中先開機、等開完自動打開。單機列與環境內機器列共用。
    改按電源選單或離開頁面時中止等待，不留在背景輪詢、也不在使用者已經改變主意後突然彈出視窗 */
-function useMachineLaunch(resource, onUpdated) {
+function useMachineLaunch(resource, onUpdated, onRefresh) {
   const { t } = useTranslation("personal");
   const toast = useToast();
   const [consoleOpen, setConsoleOpen] = useState(false);
@@ -333,6 +334,10 @@ function useMachineLaunch(resource, onUpdated) {
     } catch (err) {
       if (!controller.signal.aborted) {
         onUpdated({ ...latestRef.current, status: statusBeforeStarting });
+        /* 寫回開機前狀態只是先把列救回來：開機可能已送出成功、只是之後的狀態查詢失敗，
+           以為是關機的寫回不代表事實，立刻重抓清單以伺服器實際狀態為準，
+           也讓開機中 5 秒的輪詢重新接手，不必等 30 秒 */
+        onRefresh?.();
         toast.error(err?.message ?? t("ResourceRow.controlFailed"));
       }
     } finally {
@@ -413,7 +418,7 @@ function ResourceRow({ row, resource, onUpdated, onDeleted, onRefresh }) {
   const [menuOpen, setMenuOpen]            = useState(false);
   /* 選單先播 130ms 離場動畫再卸載 */
   const menu = useDialogPresence(menuOpen, 130);
-  const launcher = useMachineLaunch(resource, onUpdated);
+  const launcher = useMachineLaunch(resource, onUpdated, onRefresh);
   const [convertOpen, setConvertOpen]      = useState(false);
   const convertDialog = useDialogPresence(convertOpen);
   const closeMenu = () => setMenuOpen(false);
@@ -567,7 +572,7 @@ function MachineIpValue({ machine, stacked = false }) {
   </>;
 }
 
-function EnvironmentMachineRow({ machine, groupStatus, onUpdated }) {
+function EnvironmentMachineRow({ machine, groupStatus, onUpdated, onRefresh }) {
   const { t } = useTranslation("personal");
   const toast = useToast();
   const navigate = useNavigate();
@@ -587,7 +592,7 @@ function EnvironmentMachineRow({ machine, groupStatus, onUpdated }) {
   const canControl = Boolean(
     environmentReady && resource?.vmid && resource.can_control !== false,
   );
-  const launcher = useMachineLaunch(resource, onUpdated);
+  const launcher = useMachineLaunch(resource, onUpdated, onRefresh);
   const specLabel = machineSpecLabel(machine);
 
   // 與單機列同一組電源控制；環境內的機器差別只在不能單台刪除。
@@ -654,18 +659,6 @@ function EnvironmentMachineRow({ machine, groupStatus, onUpdated }) {
     {launcher.consoleOpen && isLxc && createPortal(<TerminalDialog resource={resource} onClose={launcher.closeConsole} />, document.body)}
     {launcher.consoleOpen && !isLxc && createPortal(<VncDialog resource={resource} onClose={launcher.closeConsole} />, document.body)}
   </>;
-}
-
-/* 整組開關機只送給狀態對得上的機器：已在目標狀態的先略過，不送去後端撞錯 */
-function applicableGroupVmids(machines, action) {
-  return machines
-    .filter((machine) => {
-      if (!machine.resource?.vmid || machine.resource.can_control === false) return false;
-      const status = machine.status ?? machine.resource.status;
-      if (action === "start") return (status === "stopped" || status === "paused") && !machine.resource.start_blocked_reason;
-      return status === "running";
-    })
-    .map((machine) => machine.resource.vmid);
 }
 
 /* machines：搜尋後要列出的那幾台（預設整組）；整組開關機、執行中台數仍看整組 */
@@ -805,7 +798,7 @@ function EnvironmentGroupRows({ group, machines: shownMachines, onUpdated, onEnd
         </div>}
       </div></td>
     </tr>
-    {expanded && machines.map((machine) => <EnvironmentMachineRow key={machine.id} machine={machine} groupStatus={group.status} onUpdated={onUpdated} />)}
+    {expanded && machines.map((machine) => <EnvironmentMachineRow key={machine.id} machine={machine} groupStatus={group.status} onUpdated={onUpdated} onRefresh={onEnded} />)}
   </>;
 }
 
@@ -1150,6 +1143,23 @@ export default function ResourcesPage() {
   const requestCache = useVmRequestCacheUpdater();
   const resources = resourcesQuery.data?.resources ?? EMPTY;
   const quickSessions = resourcesQuery.data?.sessions ?? EMPTY;
+  const toast = useToast();
+  /* 提示依訊息字串觸發（同 useLoadFailureMessage 的做法）：sessionsFailed 持續為 true
+     時背景重試不重複跳，成功過再失敗才再提示一次 */
+  const sessionsFailedMessage = resourcesQuery.data?.sessionsFailed
+    ? t("ResourcesPage.sessionsLoadFailed")
+    : null;
+  const sessionsFailedNotifiedRef = useRef(false);
+  useEffect(() => {
+    if (sessionsFailedMessage) {
+      if (!sessionsFailedNotifiedRef.current) {
+        sessionsFailedNotifiedRef.current = true;
+        toast.error(sessionsFailedMessage);
+      }
+    } else {
+      sessionsFailedNotifiedRef.current = false;
+    }
+  }, [sessionsFailedMessage, toast]);
   const pending = pendingQuery.data ?? EMPTY;
   /* 只有「還沒有任何資料」時才顯示 skeleton／錯誤畫面；背景刷新失敗沿用上一筆資料（原本就是靜默）。
      錯誤畫面在背景重試期間不閃回 skeleton，按重試才回到 skeleton，背景刷新成功也會自動離開錯誤畫面 */

@@ -75,15 +75,6 @@ export default function DevStylePage() {
     return () => window.removeEventListener("hashchange", sync);
   }, []);
 
-  /* 切分頁時 selectTab 先改 hash，目標區塊要等下一次 render 才進 DOM，
-     瀏覽器當下找不到錨點就不捲；分頁渲染完再依目前 hash 補捲到對應區塊，
-     直接開 /dev/style#totp 這種帶錨點的網址也走這裡。 */
-  useEffect(() => {
-    const id = window.location.hash.replace(/^#/, "");
-    if (!id) return;
-    document.getElementById(id)?.scrollIntoView({ block: "start" });
-  }, [tab]);
-
   /* 頂欄在窄一點的視窗會折成兩行：量實際高度，目錄的 sticky 位置與錨點捲動的留白都跟著它 */
   const barRef = useRef(null);
   const [barHeight, setBarHeight] = useState(64);
@@ -100,6 +91,18 @@ export default function DevStylePage() {
     document.documentElement.style.scrollPaddingTop = `${barHeight + 16}px`;
     return () => document.documentElement.style.removeProperty("scroll-padding-top");
   }, [barHeight]);
+
+  /* 切分頁時 selectTab 先改 hash，目標區塊要等下一次 render 才進 DOM，
+     瀏覽器當下找不到錨點就不捲；分頁渲染完再依目前 hash 補捲到對應區塊，
+     直接開 /dev/style#totp 這種帶錨點的網址也走這裡。
+     要排在上面設定 scroll-padding-top 的 effect 之後，首次掛載時留白先設好，
+     區塊標題才不會被固定頂欄蓋住。 */
+  useEffect(() => {
+    const id = window.location.hash.replace(/^#/, "");
+    if (!id) return;
+    document.getElementById(id)?.scrollIntoView({ block: "start" });
+  }, [tab]);
+
   const sections = TABS[tab].sections;
 
   /* 白底限淺色、黑底限深色（ThemeContext 會自動對調），不符目前明暗的不列 */

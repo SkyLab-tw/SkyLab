@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { formatBytes } from "./templateFormat";
 import TemplateCloneDialog from "./TemplateCloneDialog";
-import { withQueryClient } from "../../../queries/testing";
+import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { templateKeys } from "../../../queries/templates";
 
 const mocks = vi.hoisted(() => ({
   clone: vi.fn(),
@@ -232,6 +233,50 @@ describe("TemplateCloneDialog", () => {
     await act(async () => { submit.click(); });
 
     expect(mocks.clone).toHaveBeenCalledWith("tpl-detail", expect.objectContaining({ cores: 8, memory: 16384 }));
+  });
+
+  test("單一範本查詢的舊快取不蓋掉清單的新規格，重抓未完成就送出仍用清單值", async () => {
+    const client = createTestQueryClient();
+    client.setQueryData(templateKeys.detail("tpl-stale"), { id: "tpl-stale", default_cores: 4, default_memory: 8192 });
+    await client.invalidateQueries({ queryKey: templateKeys.detail("tpl-stale") });
+    mocks.get.mockImplementation(() => new Promise(() => {}));
+    await act(async () => {
+      root.render(withQueryClient(
+        <TemplateCloneDialog
+          template={{ id: "tpl-stale", name: "Ubuntu", resource_type: "qemu", default_cores: 8, default_memory: 16384 }}
+          onClose={vi.fn()}
+        />,
+        client,
+      ));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const submit = [...document.querySelectorAll("button")]
+      .find((button) => button.textContent.includes("TemplateCloneDialog.submit"));
+    await act(async () => { submit.click(); });
+
+    expect(mocks.clone).toHaveBeenCalledWith("tpl-stale", expect.objectContaining({ cores: 8, memory: 16384 }));
+  });
+
+  test("單一範本查詢的舊快取不補規格，清單沒有規格且重抓未完成時送出 null", async () => {
+    const client = createTestQueryClient();
+    client.setQueryData(templateKeys.detail("tpl-stale"), { id: "tpl-stale", default_cores: 4, default_memory: 8192 });
+    await client.invalidateQueries({ queryKey: templateKeys.detail("tpl-stale") });
+    mocks.get.mockImplementation(() => new Promise(() => {}));
+    await act(async () => {
+      root.render(withQueryClient(
+        <TemplateCloneDialog template={{ id: "tpl-stale", name: "Ubuntu", resource_type: "qemu" }} onClose={vi.fn()} />,
+        client,
+      ));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    expect(document.body.textContent).toContain("TemplateCloneDialog.specFollowsTemplate");
+    const submit = [...document.querySelectorAll("button")]
+      .find((button) => button.textContent.includes("TemplateCloneDialog.submit"));
+    await act(async () => { submit.click(); });
+
+    expect(mocks.clone).toHaveBeenCalledWith("tpl-stale", expect.objectContaining({ cores: null, memory: null }));
   });
 
   test("送出中取消與關閉鈕停用，按取消不會關閉；送出完成才關閉", async () => {

@@ -128,6 +128,17 @@ test("partial 優先於背景重抓失敗的提示", async () => {
   expect(host.textContent).not.toContain("MonitoringPage.overviewStale");
 });
 
+test("正常資料（data_status 為 ok、未出錯）：用量卡照常顯示，不印出註解文字，也不顯示過時或不完整提示", async () => {
+  mocks.state = { overview: OVERVIEW, loading: false, error: false };
+  await renderPage();
+
+  expect(host.textContent).toContain("MonitoringPage.cpuUsage");
+  expect(host.textContent).not.toContain("/*");
+  expect(host.textContent).not.toContain("叢集用量卡片");
+  expect(host.textContent).not.toContain("MonitoringPage.overviewStale");
+  expect(host.textContent).not.toContain("MonitoringPage.overviewPartial");
+});
+
 test("表格模式：節點列的展開按鈕可聚焦、帶 aria-expanded，點一次只展開一次", async () => {
   await renderPage();
 

@@ -77,7 +77,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   mocks.getRegistrationPolicy.mockResolvedValue({ signup_enabled: true, approval_required: false, google_signup_enabled: true });
   mocks.listPendingRegistrations.mockResolvedValue({ data: [] });
-  mocks.listAll.mockResolvedValue([ME, STUDENT]);
+  mocks.listAll.mockResolvedValue({ data: [ME, STUDENT], count: 2, truncated: false });
   mocks.getGlobal.mockResolvedValue(DEFAULTS);
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   host = document.createElement("div");
@@ -115,7 +115,7 @@ async function chooseRole(value) {
 }
 
 async function openEdit(user) {
-  mocks.listAll.mockResolvedValue([ME, user]);
+  mocks.listAll.mockResolvedValue({ data: [ME, user], count: 2, truncated: false });
   await act(async () => { root.render(withQueryClient(<AdminPage />)); });
   await flush();
   const editBtn = userRow(user.email).querySelector('button[title="AdminPage.editTitle"]');
@@ -239,7 +239,7 @@ describe("AdminPage：使用者的 AI API 額度", () => {
 
   test("管理者的列不顯示 AI 標記（管理員本來就不受限）", async () => {
     const otherAdmin = { ...STUDENT, id: "a2", email: "admin2@example.edu", role: "admin", ai_rpm_override: 40 };
-    mocks.listAll.mockResolvedValue([ME, otherAdmin]);
+    mocks.listAll.mockResolvedValue({ data: [ME, otherAdmin], count: 2, truncated: false });
     await act(async () => { root.render(withQueryClient(<AdminPage />)); });
     await flush();
 
@@ -273,8 +273,110 @@ describe("AdminPage：使用者的 AI API 額度", () => {
       rpmInput().dispatchEvent(new Event("invalid", { bubbles: true }));
     });
     await flush();
+    /* 展開是延後到驗證結束之後才遞增，再等一個 timer 讓重繪完成 */
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await flush();
 
     expect(sectionToggle().getAttribute("aria-expanded")).toBe("true");
+    expect(mocks.update).not.toHaveBeenCalled();
+  });
+
+  test("收合時額度欄位無效：展開後只提示一次，不送出也不反覆重掛", async () => {
+    mocks.update.mockResolvedValue({ ...STUDENT });
+    await openEdit(STUDENT);
+    await act(async () => sectionToggle().click());
+    await act(async () => typeInto(rpmInput(), "2000"));
+    await act(async () => sectionToggle().click());
+    expect(sectionToggle().getAttribute("aria-expanded")).toBe("false");
+
+    /* 模擬真瀏覽器：查驗與提示都會再派發不冒泡的 invalid，且欄位視為無效。
+       測完把原型方法還原，避免影響其他測試 */
+    const originalValidity = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "validity");
+    const originalCheckValidity = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "checkValidity");
+    const originalReportValidity = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "reportValidity");
+    const checkValidityMock = vi.fn(function () {
+      this.dispatchEvent(new Event("invalid", { bubbles: false, cancelable: true }));
+      return false;
+    });
+    const reportValidityMock = vi.fn(function () {
+      this.dispatchEvent(new Event("invalid", { bubbles: false, cancelable: true }));
+      return false;
+    });
+    Object.defineProperty(HTMLInputElement.prototype, "validity", {
+      configurable: true,
+      get: () => ({ valid: false }),
+    });
+    Object.defineProperty(HTMLInputElement.prototype, "checkValidity", {
+      configurable: true,
+      writable: true,
+      value: checkValidityMock,
+    });
+    Object.defineProperty(HTMLInputElement.prototype, "reportValidity", {
+      configurable: true,
+      writable: true,
+      value: reportValidityMock,
+    });
+    try {
+      await act(async () => {
+        rpmInput().dispatchEvent(new Event("invalid", { bubbles: true }));
+      });
+      await flush();
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      await flush();
+
+      expect(sectionToggle().getAttribute("aria-expanded")).toBe("true");
+      expect(dialog()).toBeTruthy();
+      expect(reportValidityMock).toHaveBeenCalledTimes(1);
+      expect(checkValidityMock).not.toHaveBeenCalled();
+      expect(mocks.update).not.toHaveBeenCalled();
+    } finally {
+      if (originalValidity) Object.defineProperty(HTMLInputElement.prototype, "validity", originalValidity);
+      else delete HTMLInputElement.prototype.validity;
+      if (originalCheckValidity) Object.defineProperty(HTMLInputElement.prototype, "checkValidity", originalCheckValidity);
+      else delete HTMLInputElement.prototype.checkValidity;
+      if (originalReportValidity) Object.defineProperty(HTMLInputElement.prototype, "reportValidity", originalReportValidity);
+      else delete HTMLInputElement.prototype.reportValidity;
+    }
+  });
+
+  test("收合時派發 invalid 的當下不立即換掉欄位節點", async () => {
+    mocks.update.mockResolvedValue({ ...STUDENT });
+    await openEdit(STUDENT);
+    await act(async () => sectionToggle().click());
+    await act(async () => typeInto(rpmInput(), "2000"));
+    await act(async () => sectionToggle().click());
+    expect(sectionToggle().getAttribute("aria-expanded")).toBe("false");
+
+    const before = rpmInput();
+    before.dispatchEvent(new Event("invalid", { bubbles: true }));
+    expect(document.contains(before)).toBe(true);
+    expect(rpmInput()).toBe(before);
+
+    await flush();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await flush();
+    expect(sectionToggle().getAttribute("aria-expanded")).toBe("true");
+    expect(mocks.update).not.toHaveBeenCalled();
+  });
+
+  test("區塊已展開時派發 invalid 不重新掛載欄位", async () => {
+    mocks.update.mockResolvedValue({ ...STUDENT });
+    await openEdit(STUDENT);
+    await act(async () => sectionToggle().click());
+    await act(async () => typeInto(rpmInput(), "2000"));
+    expect(sectionToggle().getAttribute("aria-expanded")).toBe("true");
+
+    const before = rpmInput();
+    await act(async () => {
+      before.dispatchEvent(new Event("invalid", { bubbles: true }));
+    });
+    await flush();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await flush();
+
+    expect(rpmInput()).toBe(before);
+    expect(sectionToggle().getAttribute("aria-expanded")).toBe("true");
+    expect(dialog()).toBeTruthy();
     expect(mocks.update).not.toHaveBeenCalled();
   });
 

@@ -1,4 +1,13 @@
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
+
+vi.mock("vite", async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    loadEnv: () => ({ SKYLAB_REPO_URL: "https://github.com/example/from-dotenv" }),
+  };
+});
+
 import viteConfig from "../vite.config.js";
 
 const originalEnableSignup = process.env.ENABLE_SIGNUP;
@@ -38,6 +47,14 @@ describe("vite.config define", () => {
     const config = viteConfig({ mode: "test", command: "build" });
     expect(JSON.parse(config.define.__SKYLAB_ABOUT__).repository).toBe(
       "https://github.com/example/fork",
+    );
+  });
+
+  test("只寫在根目錄 .env 的 SKYLAB_REPO_URL 也會傳進 __SKYLAB_ABOUT__", () => {
+    delete process.env.SKYLAB_REPO_URL;
+    const config = viteConfig({ mode: "test", command: "build" });
+    expect(JSON.parse(config.define.__SKYLAB_ABOUT__).repository).toBe(
+      "https://github.com/example/from-dotenv",
     );
   });
 });

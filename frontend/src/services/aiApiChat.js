@@ -164,9 +164,12 @@ function splitSseEvent(buffer) {
 
 const STREAM_DONE = Symbol("stream-done");
 
-/* 保活後才送出的錯誤只能包在 SSE 事件裡，沒有 HTTP 狀態可看：依錯誤的 code／type
-   還原原本的狀態，頁面才不會把連不上、忙碌或請求被拒都說成回覆格式錯誤。 */
+/* 保活後才送出的錯誤只能包在 SSE 事件裡，沒有 HTTP 狀態可看：後端會在 error 物件
+   補上原始的數字 status，優先採用它；沒有合法的 status 時才依 code／type 還原，
+   頁面才不會把連不上、忙碌或請求被拒都說成回覆格式錯誤。 */
 function streamErrorStatus(error) {
+  const status = error?.status;
+  if (Number.isInteger(status) && status >= 400 && status <= 599) return status;
   const code = String(error?.code ?? "").toLowerCase();
   const type = String(error?.type ?? "").toLowerCase();
   if (code.includes("rate_limit") || type.includes("rate_limit")) return 429;
@@ -244,13 +247,17 @@ async function streamChat(model, messages, { signal, onDelta, apiKey } = {}) {
     let reply = "";
     let publishedReply = "";
     const harmonyModel = usesHarmonyThinking(model);
-    let answerStarted = !usesInlineThinking(model) && !harmonyModel;
+    const inlineModel = usesInlineThinking(model);
+    let answerStarted = !inlineModel && !harmonyModel;
+    /* reply 已越過推理邊界、內容就是答案時，不可再用 stripThinkingContent 處理：
+       答案裡若再出現 </think> 或 <think>，重複切一次會把答案前半段誤當推理刪掉 */
+    let answerIsClean = false;
     let hasReasoningField = false;
     let sawDone = false;
     let sawFinishReason = false;
 
     const publish = () => {
-      const visibleReply = stripThinkingContent(harmonyModel ? reply.split("<|")[0] : reply, model);
+      const visibleReply = answerIsClean ? (harmonyModel ? reply.split(/<\|/)[0] : reply).trim() : stripThinkingContent(harmonyModel ? reply.split("<|")[0] : reply, model);
       if (!visibleReply || visibleReply === publishedReply) return;
       publishedReply = visibleReply;
       onDelta?.(visibleReply);
@@ -272,12 +279,14 @@ async function streamChat(model, messages, { signal, onDelta, apiKey } = {}) {
         if (boundary !== -1) {
           answerStarted = true;
           reply = rawReply.slice(boundary).trimStart();
+          answerIsClean = true;
           rawReply = "";
           publish();
         }
         return;
       }
       if (answerStarted || hasReasoningField) {
+        if ((harmonyModel || inlineModel) && hasReasoningField) answerIsClean = true;
         answerStarted = true;
         reply += delta;
         publish();
@@ -289,6 +298,7 @@ async function streamChat(model, messages, { signal, onDelta, apiKey } = {}) {
       if (endIndex === -1) return;
       answerStarted = true;
       reply = rawReply.slice(endIndex + THINK_END_MARKER.length).trimStart();
+      answerIsClean = true;
       rawReply = "";
       publish();
     };
@@ -308,6 +318,7 @@ async function streamChat(model, messages, { signal, onDelta, apiKey } = {}) {
     }
     if (buffer.trim()) consume(buffer);
     if (!answerStarted) reply = stripThinkingContent(rawReply, model);
+    else if (answerIsClean) reply = (harmonyModel ? reply.split(/<\|/)[0] : reply).trim();
     else reply = stripThinkingContent(harmonyModel ? reply.split("<|")[0] : reply, model);
     if (!reply.trim()) throw { status: 502, code: "empty_reply" };
     /* 上游連線正常關閉但沒有 [DONE] 也沒有 finish_reason 時，寫到一半的文字

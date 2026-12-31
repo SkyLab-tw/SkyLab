@@ -77,7 +77,8 @@ const nowMs = () => (typeof performance !== "undefined" && typeof performance.no
 
 /* 隱藏分頁的計時器會被瀏覽器限速（至少約一秒才醒一次），醒來時要依實際經過時間
    補送已經到期的字，否則長文字會退化成每秒一個字；但一次補太多會灌爆機器，
-   所以不等待連續送出的字數設上限，送滿上限就再等一拍再繼續補送。 */
+   所以不等待連續送出的字數設上限，送滿上限就放棄其餘落後量、重置節奏再等一拍，
+   回到每字 delayMs 的正常速度，不繼續追趕落後。 */
 const MAX_CATCH_UP_BURST = 16;
 
 /**
@@ -86,7 +87,9 @@ const MAX_CATCH_UP_BURST = 16;
  *
  * 節奏以開始時刻加每字間隔算出的截止時間為準，而不是每個字都等固定時間：
  * 分頁隱藏時計時器被瀏覽器限速、醒來晚了，就把已經到期的字一次補送
- * （每輪上限 MAX_CATCH_UP_BURST 個），不然長文字會退化成每秒一個字。
+ * （每輪上限 MAX_CATCH_UP_BURST 個），不然長文字會退化成每秒一個字；
+ * 補送達到上限時放棄其餘落後量，把截止時間重置為現在加一個間隔再等待，
+ * 避免切回可見後為了追趕落後而以每拍一輪上限的速度一直灌送。
  *
  * 機器開著 Caps Lock 時，字母的 Shift 反過來按，打出來的大小寫才會跟原文一樣。
  * 狀態來自 QEMU 的 LED 事件（noVNC 存在 _remoteCapsLock）；不知道（null）就照原樣送。
@@ -101,7 +104,12 @@ export async function typeKeystrokes(rfb, strokes, { signal, delayMs = 6, onProg
     if (stopped()) break;
     if (delayMs > 0) {
       while (!stopped() && (nowMs() < nextDueAt || burst >= MAX_CATCH_UP_BURST)) {
-        await wait(burst >= MAX_CATCH_UP_BURST && nowMs() >= nextDueAt ? delayMs : nextDueAt - nowMs());
+        if (burst >= MAX_CATCH_UP_BURST) {
+          /* 落後量沒有上限：送滿一輪上限就放棄其餘落後，重置截止時間再等一拍，
+             讓後面回到每字 delayMs 的正常節奏，而不是每拍再灌一輪上限的字 */
+          nextDueAt = nowMs() + delayMs;
+        }
+        await wait(nextDueAt - nowMs());
         burst = 0;
       }
     }
@@ -120,12 +128,23 @@ export async function typeKeystrokes(rfb, strokes, { signal, delayMs = 6, onProg
 }
 
 /** 放開機器裡可能還按著的修飾鍵（使用者按 Ctrl+Shift+V 時 noVNC 已把 Ctrl、Shift 的按下送進去） */
-export function releaseModifiers(rfb) {
+export function releaseModifiers(rfb, options = {}) {
   if (!rfb) return;
+  const maskMeta = typeof options === "boolean" ? options : Boolean(options?.maskMeta);
+  /* Mac 上按 Cmd 時 noVNC 已把 Meta（Win／Super）送進機器：只看到 Meta 按下又放開、沒有別的鍵時，
+     Windows 會打開開始功能表、GNOME 會打開總覽，後面打的字就進了搜尋框。所以在 Mac 路徑先送一次
+     ControlLeft 的按下與放開當遮蔽鍵，讓機器看到的是 Meta+Control，而不是單獨的 Meta */
+  if (maskMeta) {
+    rfb.sendKey(0xffe3, "ControlLeft", true);
+    rfb.sendKey(0xffe3, "ControlLeft", false);
+  }
   for (const [keysym, code] of [
     [0xffe3, "ControlLeft"], [0xffe4, "ControlRight"],
     [0xffe1, "ShiftLeft"], [0xffe2, "ShiftRight"],
     [0xffe9, "AltLeft"], [0xffea, "AltRight"],
+    /* noVNC 在 Mac 上送的 MetaLeft keysym 是 Alt_L（0xffe9），不支援擴充事件時由上面的 AltLeft 放開涵蓋；
+       MetaRight 在 Mac 上送的是 Super_L（0xffeb），由下面這顆涵蓋 */
+    [0xffeb, "MetaLeft"], [0xffec, "MetaRight"],
   ]) {
     rfb.sendKey(keysym, code, false);
   }

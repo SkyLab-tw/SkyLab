@@ -89,6 +89,32 @@ async function click(element) {
   await flush();
 }
 
+/* 假計時器的版本：輪詢與逾時都要靠推進計時器觸發，real timer 的 flush 不適用 */
+async function advance(ms) {
+  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+}
+
+async function renderPageFake(initialEntries) {
+  await act(async () => {
+    root.render(
+      withQueryClient(
+        <MemoryRouter initialEntries={initialEntries}>
+          <RequestsPage />
+          <NavProbe />
+        </MemoryRouter>,
+      ),
+    );
+  });
+  await advance(10);
+  await advance(10);
+}
+
+async function clickFake(element) {
+  await act(async () => element.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+  await advance(10);
+  await advance(10);
+}
+
 const FAILED_REQUEST = {
   id: "r1", hostname: "lab-01", resource_type: "vm", status: "approved",
   cores: 2, memory: 4096, disk_size: 20, vmid: null, provisioning_status: "failed",
@@ -103,7 +129,11 @@ beforeEach(() => {
   document.body.append(host);
   root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  vi.useRealTimers();
+});
 
 it("shows re-provisioning and disables retry after a retry that still returns failed", async () => {
   listMock.mockResolvedValue({ data: [FAILED_REQUEST] });
@@ -131,6 +161,80 @@ it("does not mark a retry as queued when the response already left failed", asyn
   const retry = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("RequestRow.retry"));
   await click(retry);
 
+  expect(host.textContent).toContain("RequestsPage.statusProvisioning");
+  expect(host.textContent).not.toContain("RequestsPage.statusRetrying");
+});
+
+it("clears the retrying marker when a refetch returns a different provisioning error", async () => {
+  listMock.mockResolvedValueOnce({ data: [FAILED_REQUEST] });
+  listMock.mockResolvedValue({ data: [{ ...FAILED_REQUEST, provisioning_error: "NEW ERROR" }] });
+  retryMock.mockResolvedValue(FAILED_REQUEST);
+
+  vi.useFakeTimers();
+  await renderPageFake([{ pathname: "/my-requests" }]);
+  expect(host.textContent).toContain("RequestsPage.statusProvisionFailed");
+
+  const retry = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("RequestRow.retry"));
+  expect(retry).toBeTruthy();
+  await clickFake(retry);
+
+  expect(host.textContent).toContain("RequestsPage.statusRetrying");
+  expect(host.textContent).not.toContain("RequestsPage.statusProvisionFailed");
+
+  await advance(5_000);
+  await advance(10);
+
+  expect(host.textContent).toContain("RequestsPage.statusProvisionFailed");
+  expect(host.textContent).not.toContain("RequestsPage.statusRetrying");
+  const retryAgain = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("RequestRow.retry"));
+  expect(retryAgain).toBeTruthy();
+  expect(retryAgain.disabled).toBe(false);
+});
+
+it("clears the retrying marker after the maximum wait even when the error never changes", async () => {
+  listMock.mockResolvedValue({ data: [FAILED_REQUEST] });
+  retryMock.mockResolvedValue(FAILED_REQUEST);
+
+  vi.useFakeTimers();
+  await renderPageFake([{ pathname: "/my-requests" }]);
+
+  const retry = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("RequestRow.retry"));
+  expect(retry).toBeTruthy();
+  await clickFake(retry);
+  expect(host.textContent).toContain("RequestsPage.statusRetrying");
+
+  await advance(119_000);
+  await advance(10);
+  expect(host.textContent).toContain("RequestsPage.statusRetrying");
+
+  await advance(2_000);
+  await advance(10);
+  expect(host.textContent).toContain("RequestsPage.statusProvisionFailed");
+  expect(host.textContent).not.toContain("RequestsPage.statusRetrying");
+  const retryAgain = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("RequestRow.retry"));
+  expect(retryAgain).toBeTruthy();
+  expect(retryAgain.disabled).toBe(false);
+});
+
+it("refetches about five seconds after a retry and shows provisioning when the list turns running", async () => {
+  listMock.mockResolvedValueOnce({ data: [FAILED_REQUEST] });
+  listMock.mockResolvedValue({ data: [{ ...FAILED_REQUEST, provisioning_status: "running" }] });
+  retryMock.mockResolvedValue(FAILED_REQUEST);
+
+  vi.useFakeTimers();
+  await renderPageFake([{ pathname: "/my-requests" }]);
+  expect(listMock).toHaveBeenCalledTimes(1);
+
+  const retry = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("RequestRow.retry"));
+  expect(retry).toBeTruthy();
+  await clickFake(retry);
+  expect(host.textContent).toContain("RequestsPage.statusRetrying");
+  expect(listMock).toHaveBeenCalledTimes(1);
+
+  await advance(5_000);
+  await advance(10);
+
+  expect(listMock.mock.calls.length).toBeGreaterThanOrEqual(2);
   expect(host.textContent).toContain("RequestsPage.statusProvisioning");
   expect(host.textContent).not.toContain("RequestsPage.statusRetrying");
 });

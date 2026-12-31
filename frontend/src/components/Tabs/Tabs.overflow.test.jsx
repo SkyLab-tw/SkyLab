@@ -26,6 +26,8 @@ let root;
 let available;
 let resizeObservers;
 let changes;
+let deferredApply;
+let deferredNext;
 const originalResizeObserver = globalThis.ResizeObserver;
 const originalRect = HTMLElement.prototype.getBoundingClientRect;
 
@@ -37,6 +39,8 @@ beforeEach(() => {
   available = 450;
   resizeObservers = [];
   changes = [];
+  deferredApply = null;
+  deferredNext = null;
   globalThis.ResizeObserver = class MockResizeObserver {
     constructor(callback) {
       this.callback = callback;
@@ -83,6 +87,19 @@ afterEach(() => {
 function Harness({ initial, options = OPTIONS }) {
   const [value, setValue] = useState(initial);
   return <Tabs options={options} value={value} onChange={(next) => { changes.push(next); setValue(next); }} ariaLabel="班級" />;
+}
+
+/* 模擬 onChange 被拒絕（例如未儲存修改的確認按了取消）：只記下來，不改 value */
+function RejectingHarness({ initial }) {
+  const [value] = useState(initial);
+  return <Tabs options={OPTIONS} value={value} onChange={(next) => { changes.push(next); }} ariaLabel="班級" />;
+}
+
+/* 模擬 onChange 延後才套用（例如確認對話框按了確定）：先記下目標，測試再呼叫 deferredApply 套用 */
+function DeferredHarness({ initial }) {
+  const [value, setValue] = useState(initial);
+  deferredApply = setValue;
+  return <Tabs options={OPTIONS} value={value} onChange={(next) => { changes.push(next); deferredNext = next; }} ariaLabel="班級" />;
 }
 
 const render = (initial = "students", options) => act(() => root.render(<Harness initial={initial} options={options} />));
@@ -144,6 +161,57 @@ describe("Tabs 放不下時收進「更多」", () => {
     expect(document.activeElement?.dataset.tabsValue).toBe("progress");
   });
 
+  test("從「更多」選分頁被拒絕後，重量不搶走焦點在 input 上的使用者", () => {
+    act(() => root.render(<RejectingHarness initial="students" />));
+    openMore();
+
+    const options = listboxOptions();
+    act(() => options[options.length - 1].click());
+
+    expect(changes).toEqual(["ai"]);
+    expect(host.querySelector('[aria-selected="true"]').dataset.tabsValue).toBe("students");
+
+    const input = document.createElement("input");
+    host.append(input);
+    act(() => input.focus());
+    expect(document.activeElement).toBe(input);
+
+    resize(460);
+    expect(document.activeElement).toBe(input);
+  });
+
+  test("從「更多」選分頁被拒絕後，重量把焦點還給新的「更多」按鈕", () => {
+    act(() => root.render(<RejectingHarness initial="students" />));
+    openMore();
+
+    const options = listboxOptions();
+    act(() => options[options.length - 1].click());
+
+    expect(changes).toEqual(["ai"]);
+    expect(host.querySelector('[aria-selected="true"]').dataset.tabsValue).toBe("students");
+
+    moreButton().focus();
+    resize(460);
+    expect(document.activeElement).toBe(moreButton());
+  });
+
+  test("從「更多」選分頁延後才套用 value 時，套用後焦點跟到新選中的分頁", () => {
+    act(() => root.render(<DeferredHarness initial="students" />));
+    openMore();
+
+    const options = listboxOptions();
+    act(() => options[options.length - 1].click());
+
+    expect(changes).toEqual(["ai"]);
+    expect(deferredNext).toBe("ai");
+    expect(host.querySelector('[aria-selected="true"]').dataset.tabsValue).toBe("students");
+
+    act(() => deferredApply("ai"));
+
+    expect(host.querySelector('[aria-selected="true"]').dataset.tabsValue).toBe("ai");
+    expect(document.activeElement?.dataset.tabsValue).toBe("ai");
+  });
+
   test("「更多」開著時徽章變動不清掉清單選項，關掉後才重新量", () => {
     render();
     openMore();
@@ -186,6 +254,21 @@ describe("Tabs 放不下時收進「更多」", () => {
 
     act(() => moreButton().click());
     expect(tabValues()).toEqual(["students"]);
+  });
+
+  test("「更多」開著時 options 縮減到全部放得下，之後再變窄仍會收進「更多」", () => {
+    render();
+    openMore();
+    expect(listboxOptions()).toHaveLength(3);
+
+    act(() => root.render(<Harness initial="students" options={OPTIONS.slice(0, 3)} />));
+    expect(tabValues()).toEqual(["overview", "students", "machines"]);
+    expect(moreButton()).toBeNull();
+
+    available = 250;
+    resize(260);
+    expect(tabValues()).toEqual(["students"]);
+    expect(moreButton()).not.toBeNull();
   });
 
   test("字型載完的重量在「更多」開著時延後，關掉後才執行", () => {

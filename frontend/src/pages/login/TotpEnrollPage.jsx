@@ -26,7 +26,9 @@ export default function TotpEnrollPage() {
   /* 讓綁定的服務包裝器隨時呼叫到最新的一次 handleConfirmed（裡面用到當下的 t），
      並讓包裝器本身的參照保持穩定，避免 TotpEnrollment 因為 service 換新而重取金鑰。 */
   const completeRef = useRef(null);
-  completeRef.current = handleConfirmed;
+  useEffect(() => {
+    completeRef.current = handleConfirmed;
+  });
 
   /* 另一個分頁完成綁定時不會換 token，這裡收不到 storage 事件、也不會重抓使用者。
      取金鑰或確認驗證碼失敗時先重讀 /users/me：若旗標已清掉就當成本分頁也完成，

@@ -271,14 +271,15 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
   const [aiQuotaExpandSignal, setAiQuotaExpandSignal] = useState(0);
   const formRef = useRef(null);
 
-  /* 展開後 inert 已移除，等重新渲染完成再聚焦第一個無效的額度欄位。
-     不呼叫 reportValidity：它會再觸發 invalid 事件，回到 onInvalidCapture 形成迴圈 */
+  /* 展開後 inert 已移除，等重新渲染完成再提示第一個無效的額度欄位。
+     用 validity 判斷而不呼叫 checkValidity：後者會再觸發 invalid 事件；此時欄位已不是 inert，
+     onInvalidCapture 只處理收合中的欄位，reportValidity 觸發的事件因此不會再展開 */
   useEffect(() => {
     if (!aiQuotaExpandSignal) return;
     const invalid = [...(formRef.current?.querySelectorAll(
       "#admin-user-ai_rpm_override, #admin-user-ai_max_in_progress_override",
-    ) ?? [])].find((el) => typeof el.checkValidity === "function" && !el.checkValidity());
-    invalid?.focus?.();
+    ) ?? [])].find((el) => el.validity && !el.validity.valid);
+    invalid?.reportValidity?.();
   }, [aiQuotaExpandSignal]);
 
   /* 手機遺失救援：解除對方的兩步驟驗證，對方既有登入全部失效、下次登入只需密碼 */
@@ -325,9 +326,10 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
       ref={formRef}
       onSubmit={submit}
       onInvalidCapture={(event) => {
-        if (event.target?.closest?.('[data-guide="admin-user-ai-quota"]')
-          || event.target?.id?.startsWith("admin-user-ai_")) {
-          setAiQuotaExpandSignal((value) => value + 1);
+        if (event.target?.closest?.("[inert]")) {
+          /* 延後到瀏覽器這輪驗證結束之後再展開：驗證途中同步換 key 會把無效欄位移出表單，
+             瀏覽器就當成沒有無效欄位而送出。展開後欄位不再 inert，這裡也不再處理 */
+          setTimeout(() => setAiQuotaExpandSignal((value) => value + 1), 0);
         }
       }}
       closing={closing}
@@ -592,7 +594,11 @@ export default function AdminPage() {
   /* 跟著清單一起背景刷新；正在改的草稿在對話框裡，刷新不會蓋掉 */
   const policyQuery = useRegistrationPolicyQuery({ refetchInterval: LIST_REFRESH_INTERVAL });
   const userCache = useUserCacheUpdater();
-  const users = usersQuery.data ?? EMPTY;
+  /* listAll 回 { data, count, truncated }：截斷時仍顯示已載入的帳號，
+     搜尋與統計只涵蓋這份清單，上面固定提示不完整 */
+  const users = usersQuery.data?.data ?? EMPTY;
+  const usersTruncated = usersQuery.data?.truncated === true;
+  const usersTotal = typeof usersQuery.data?.count === "number" ? usersQuery.data.count : users.length;
   const registrationPolicy = policyQuery.data ?? null;
   const pendingRegistrations = pendingQuery.data?.data ?? EMPTY;
   /* 待審核註冊平常不必看：預設收起，標題上的人數就夠提醒。開合記在本機，
@@ -975,6 +981,26 @@ export default function AdminPage() {
           <strong>{usersQuery.data !== undefined ? stats.admins : "-"}</strong>
         </div>
       </div>
+
+      {/* 截斷時固定提示在清單上方（不是會自動消失的 toast）：寫明已載入與總數，
+          搜尋、統計與分頁都只涵蓋已載入的帳號 */}
+      {usersTruncated && (
+        <p
+          role="status"
+          style={{
+            margin: 0,
+            padding: "12px 16px",
+            border: "1px solid var(--warning-border)",
+            borderRadius: 8,
+            background: "var(--warning-bg)",
+            color: "var(--color-text-primary)",
+            fontSize: 14,
+            lineHeight: 1.5,
+          }}
+        >
+          {t("users.listAllTruncated", { ns: "services", loaded: users.length, total: usersTotal })}
+        </p>
+      )}
 
       {/* 平常是搜尋；勾選後原地換成批量停用／啟用（同一個高度，清單不會跳） */}
       <DataToolbar

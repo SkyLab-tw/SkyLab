@@ -119,6 +119,16 @@ describe("weekPayload publishing", () => {
 
     expect(rows[0].status).toBe("published");
   });
+
+  it("勾選時已發布但主題已清空的週次退回草稿，學生看不到空白標題", () => {
+    const rows = weekPayload(
+      [{ id: "w1", title: "  ", status: "published", files: [] }],
+      { publish: true },
+    );
+
+    expect(rows[0].status).toBe("draft");
+    expect(rows[0].title).toBe("");
+  });
 });
 
 describe("templateBuilderPath", () => {

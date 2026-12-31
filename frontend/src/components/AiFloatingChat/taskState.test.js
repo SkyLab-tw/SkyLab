@@ -10,7 +10,9 @@ import {
   planErrorKey,
   planRequestMessages,
   recentMessages,
+  returnToClassId,
   streamStatusKey,
+  withoutReturnTo,
 } from "./taskState";
 
 describe("回答產生的過程", () => {
@@ -188,6 +190,15 @@ describe("教學環境編輯頁的分頁網址", () => {
     const kept = environmentStepPath("/class-setup?classId=9&step=1", same, "machines");
     expect(kept.split("?")[0]).toBe("/course-template-management/env-9");
     expect(new URLSearchParams(kept.split("?")[1]).get("returnTo")).toBe("/class-setup?classId=9&step=3");
+  });
+
+  test("returnTo 的班級 id 拿得到、拿不掉時保留其他參數", () => {
+    const path = "/course-template-management/new?returnTo=%2Fclass-setup%3FclassId%3D5%26step%3D3&tab=basic";
+    expect(returnToClassId(path)).toBe("5");
+    expect(withoutReturnTo(path)).toBe("/course-template-management/new?tab=basic");
+    expect(returnToClassId("/course-template-management/new?tab=basic")).toBeNull();
+    expect(withoutReturnTo("/course-template-management/env-42?tab=basic")).toBe("/course-template-management/env-42?tab=basic");
+    expect(returnToClassId("/course-template-management/new?returnTo=%2Ftemplates")).toBeNull();
   });
 
   test("只有某個環境的編輯頁才算，清單頁不算", () => {

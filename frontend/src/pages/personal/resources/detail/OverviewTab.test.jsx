@@ -28,6 +28,7 @@ vi.mock("../../../../contexts/AuthContext", () => ({ useAuth: () => ({ user: nul
 
 import "../../../../i18n";
 import OverviewTab from "./OverviewTab";
+import ov from "./OverviewTab.module.scss";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { resourceDetailKeys } from "../../../../queries/resourceDetail";
 
@@ -92,6 +93,18 @@ afterEach(async () => {
   vi.useRealTimers();
   await act(async () => root.unmount());
   host.remove();
+});
+
+describe("指標格容器", () => {
+  it("kpiGrid 的父元素是 kpiGridWrap，容器查詢才有祖先可量", async () => {
+    await render();
+
+    const grid = [...host.querySelectorAll("div")].find((el) =>
+      el.className.split(" ").includes(ov.kpiGrid),
+    );
+    expect(grid).not.toBeUndefined();
+    expect(grid.parentElement.className.split(" ")).toContain(ov.kpiGridWrap);
+  });
 });
 
 describe("狀態徽章", () => {

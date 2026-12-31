@@ -5,7 +5,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
-import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 
 const toast = vi.hoisted(() => ({ success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => toast }));
@@ -25,6 +25,16 @@ import i18n from "../../../i18n";
 
 // en／ja 語系檔改為用到才載入；這裡要檢查三語都有 key，先全部載入
 beforeAll(() => i18n.loadLanguages(["en", "ja"]));
+
+/* 固定現在時間：夾具的結束日是 2027-01-10，實際日期過去後會被「已經結束」的檢查擋下。
+   只假造 Date，setTimeout 等計時器仍用真的，不影響 flush 等待。 */
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 8, 7, 12, 0) });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 /* i18n.t 找不到 key 時會回傳 key 本身，單純比對 t(key) 抓不到漏翻；先確認三個語系都有這個 key */
 const tt = (key, options) => {
@@ -497,7 +507,7 @@ describe("ClassSetupPage 儲存期間輸入框的信箱不被覆寫", () => {
       nextButton.click();
       await flush();
     });
-    expect(textarea.disabled).toBe(true);
+    expect(textarea.readOnly).toBe(true);
     typeInto(textarea, "bad@example.edu\nok@example.edu\nextra@example.edu");
 
     await act(async () => {
@@ -541,7 +551,7 @@ describe("ClassSetupPage 儲存期間輸入框的信箱不被覆寫", () => {
       inviteButton.click();
       await flush();
     });
-    expect(container.querySelector("textarea").disabled).toBe(true);
+    expect(container.querySelector("textarea").readOnly).toBe(true);
     typeInto(container.querySelector("textarea"), "new@example.edu\nextra@example.edu");
 
     await act(async () => {
@@ -554,6 +564,79 @@ describe("ClassSetupPage 儲存期間輸入框的信箱不被覆寫", () => {
     });
 
     expect(container.querySelector("textarea").value).toBe("extra@example.edu");
+    cleanup();
+  });
+
+  test("儲存並下一步信箱被退回時，忙碌期間仍能把游標帶回輸入框", async () => {
+    vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
+    vi.spyOn(TeachingClassesService, "get").mockResolvedValue(baseClass());
+    let resolveAdd;
+    vi.spyOn(TeachingClassesService, "addStudents").mockImplementation(() => new Promise((resolve) => { resolveAdd = resolve; }));
+
+    const { container, cleanup } = await mount("/class-setup?classId=c1&step=2");
+    const textarea = container.querySelector("textarea");
+    typeInto(textarea, "admin@example.edu");
+    const disabledAtFocus = [];
+    textarea.focus = () => { disabledAtFocus.push(textarea.disabled); };
+    const nextButton = [...container.querySelectorAll("button")].find((button) => button.textContent.includes(tt("ClassSetupPage.saveAndNextBtn")));
+    await act(async () => {
+      nextButton.click();
+      await flush();
+    });
+
+    await act(async () => {
+      resolveAdd({ added: 0, not_found: [], invalid_role: ["admin@example.edu"], class: baseClass() });
+      await flush();
+      await flush();
+    });
+
+    expect(disabledAtFocus.length).toBeGreaterThan(0);
+    expect(disabledAtFocus.every((disabled) => disabled === false)).toBe(true);
+    expect(container.querySelector("textarea").value).toBe("admin@example.edu");
+    cleanup();
+  });
+});
+
+describe("ClassSetupPage 第五步送出建機期間停用導覽按鈕", () => {
+  test("provision 未回應時，返回、存成草稿與摘要列都停用", async () => {
+    vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
+    vi.spyOn(TeachingClassesService, "get").mockResolvedValue(baseClass({
+      students: [{ id: "s1", email: "s1@example.edu" }],
+      machine_nodes: [{ id: "n1", name: "Web" }],
+      course_environment: { id: "env-1", name: "Web" },
+      course_version_id: "v1",
+    }));
+    vi.spyOn(TeachingClassesService, "capacityPreview").mockResolvedValue({
+      ready: true, machine_count: 1, ip_count: 1, cpu_cores: 1, memory_mb: 1024, disk_gb: 10, placement_plan: {},
+    });
+    let resolveProvision;
+    vi.spyOn(TeachingClassesService, "provision").mockImplementation(() => new Promise((resolve) => { resolveProvision = resolve; }));
+
+    const { container, cleanup } = await mount("/class-setup?classId=c1&step=5");
+    await act(async () => {
+      await flush();
+      await flush();
+    });
+    const submit = container.querySelector('[data-guide="class-setup-provision"]');
+    expect(submit.disabled).toBe(false);
+    await act(async () => {
+      submit.click();
+      await flush();
+    });
+
+    const backButton = [...container.querySelectorAll("button")].find((button) => button.textContent.includes(tt("ClassSetupPage.backToClassManagement")));
+    expect(backButton.disabled).toBe(true);
+    const saveDraftLater = [...container.querySelectorAll("button")].find((button) => button.textContent.includes(tt("ClassSetupPage.saveDraftLaterBtn")));
+    expect(saveDraftLater.disabled).toBe(true);
+    const summaryButtons = [...container.querySelector('[data-guide="class-setup-summary"]').querySelectorAll("button")];
+    expect(summaryButtons).toHaveLength(4);
+    expect(summaryButtons.every((button) => button.disabled)).toBe(true);
+
+    await act(async () => {
+      resolveProvision(baseClass());
+      await flush();
+      await flush();
+    });
     cleanup();
   });
 });
@@ -741,6 +824,126 @@ describe("ClassSetupPage 儲存回應晚到時已離開精靈", () => {
     expect(getPath()).toBe("/elsewhere");
     cleanup();
   });
+
+  test("建立班級失敗且已離開時，仍顯示錯誤提示", async () => {
+    vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
+    let rejectCreate;
+    const create = vi.spyOn(TeachingClassesService, "create")
+      .mockImplementation(() => new Promise((_resolve, reject) => { rejectCreate = reject; }));
+
+    const { container, cleanup, navigate, getPath } = await mountRouted("/class-setup");
+    setInputValue(container.querySelector("input"), "網路實務");
+    const nextButton = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent.includes(tt("ClassSetupPage.saveAndNextBtn")));
+    await act(async () => {
+      nextButton.click();
+      await flush();
+    });
+    expect(create).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      navigate("/elsewhere");
+      await flush();
+    });
+
+    await act(async () => {
+      rejectCreate(new Error("boom"));
+      await flush();
+      await flush();
+    });
+
+    expect(toast.error).toHaveBeenCalledWith("boom");
+    expect(getPath()).toBe("/elsewhere");
+    cleanup();
+  });
+
+  test("送出建機失敗且已離開時，仍顯示錯誤提示", async () => {
+    vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
+    vi.spyOn(TeachingClassesService, "get").mockResolvedValue(baseClass({
+      students: [{ id: "s1", email: "s1@example.edu" }],
+      machine_nodes: [{ id: "n1", name: "Web" }],
+      course_environment: { id: "env-1", name: "Web" },
+      course_version_id: "v1",
+    }));
+    vi.spyOn(TeachingClassesService, "capacityPreview").mockResolvedValue({
+      ready: true, machine_count: 1, ip_count: 1, cpu_cores: 1, memory_mb: 1024, disk_gb: 10, placement_plan: {},
+    });
+    let rejectProvision;
+    const provision = vi.spyOn(TeachingClassesService, "provision")
+      .mockImplementation(() => new Promise((_resolve, reject) => { rejectProvision = reject; }));
+
+    const { container, cleanup, navigate, getPath } = await mountRouted("/class-setup?classId=c1&step=5");
+    await act(async () => {
+      await flush();
+      await flush();
+    });
+    const submit = container.querySelector('[data-guide="class-setup-provision"]');
+    expect(submit.disabled).toBe(false);
+    await act(async () => {
+      submit.click();
+      await flush();
+    });
+    expect(provision).toHaveBeenCalledWith("c1");
+
+    await act(async () => {
+      navigate("/elsewhere");
+      await flush();
+    });
+
+    await act(async () => {
+      rejectProvision(new Error("boom"));
+      await flush();
+      await flush();
+    });
+
+    expect(toast.error).toHaveBeenCalledWith("boom");
+    expect(getPath()).toBe("/elsewhere");
+    cleanup();
+  });
+
+  test("送出建機成功但已離開時，顯示成功提示而不導頁", async () => {
+    vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
+    vi.spyOn(TeachingClassesService, "get").mockResolvedValue(baseClass({
+      students: [{ id: "s1", email: "s1@example.edu" }],
+      machine_nodes: [{ id: "n1", name: "Web" }],
+      course_environment: { id: "env-1", name: "Web" },
+      course_version_id: "v1",
+    }));
+    vi.spyOn(TeachingClassesService, "capacityPreview").mockResolvedValue({
+      ready: true, machine_count: 1, ip_count: 1, cpu_cores: 1, memory_mb: 1024, disk_gb: 10, placement_plan: {},
+    });
+    let resolveProvision;
+    const provision = vi.spyOn(TeachingClassesService, "provision")
+      .mockImplementation(() => new Promise((resolve) => { resolveProvision = resolve; }));
+
+    const { container, cleanup, navigate, getPath } = await mountRouted("/class-setup?classId=c1&step=5");
+    await act(async () => {
+      await flush();
+      await flush();
+    });
+    const submit = container.querySelector('[data-guide="class-setup-provision"]');
+    expect(submit.disabled).toBe(false);
+    await act(async () => {
+      submit.click();
+      await flush();
+    });
+    expect(provision).toHaveBeenCalledWith("c1");
+
+    await act(async () => {
+      navigate("/elsewhere");
+      await flush();
+    });
+
+    await act(async () => {
+      resolveProvision(baseClass());
+      await flush();
+      await flush();
+    });
+
+    expect(toast.success).toHaveBeenCalledWith(tt("ClassSetupPage.provisionSuccessMsg"));
+    expect(getPath()).toBe("/elsewhere");
+    cleanup();
+  });
 });
 
 describe("ClassSetupPage 開始日期與學期", () => {
@@ -796,6 +999,23 @@ describe("ClassSetupPage 開始日期與學期", () => {
     setInputValue(fieldInput(container, "ClassSetupPage.fieldStartDate"), "2026-09-07");
 
     expect(fieldInput(container, "ClassSetupPage.fieldTerm").value).toBe("113-1");
+    cleanup();
+  });
+
+  test("已存的自訂學期，改開始日期也不被推算值蓋掉", async () => {
+    vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
+    vi.spyOn(TeachingClassesService, "get").mockResolvedValue(baseClass({
+      term: "115-1 夜間部",
+      start_date: "2026-09-07",
+      end_date: "2027-01-10",
+      schedule_slots: [{ id: "s1", weekday: 0, start_time: "13:10:00", end_time: "16:00:00" }],
+    }));
+    const { container, cleanup } = await mount("/class-setup?classId=c1&step=1");
+
+    expect(fieldInput(container, "ClassSetupPage.fieldTerm").value).toBe("115-1 夜間部");
+    setInputValue(fieldInput(container, "ClassSetupPage.fieldStartDate"), "2027-02-22");
+
+    expect(fieldInput(container, "ClassSetupPage.fieldTerm").value).toBe("115-1 夜間部");
     cleanup();
   });
 });

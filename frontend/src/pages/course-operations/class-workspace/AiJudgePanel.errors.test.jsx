@@ -64,6 +64,89 @@ describe("teacher execution diagnostics", () => {
     expect(getStudentOverviewStatus([{ target }]).kind).toBe("unavailable");
   });
 
+  test("有一項不可判定時 checkOutcome 是 unavailable，不算通過也不算尚未檢查", () => {
+    const withPass = buildBatchReviewTarget({
+      execution_status: "completed",
+      items: [
+        {
+          rubric_item_id: "item-peer", title: "ping P2", status: "unknown",
+          evidence_state: "unavailable", reason_code: "peer_unavailable",
+          checks: [{ id: "ping-p2", title: "ping P2", status: "unknown" }],
+        },
+        {
+          rubric_item_id: "item-local", title: "本機檢查", status: "pass",
+          evidence_state: "available",
+          checks: [{ id: "local", title: "本機檢查", status: "pass" }],
+        },
+      ],
+    });
+    expect(checkOutcome([{ target: withPass }])).toEqual({ kind: "unavailable", count: 1 });
+
+    const onlyUnavailable = buildBatchReviewTarget({
+      execution_status: "completed",
+      items: [{
+        rubric_item_id: "item-peer", title: "ping P2", status: "unknown",
+        evidence_state: "unavailable", reason_code: "peer_unavailable",
+        checks: [{ id: "ping-p2", title: "ping P2", status: "unknown" }],
+      }],
+    });
+    expect(checkOutcome([{ target: onlyUnavailable }])).toEqual({ kind: "unavailable", count: 1 });
+  });
+
+  test("不可判定外另有一項未通過或待判定時，checkOutcome 仍優先顯示 fail 或 pending", () => {
+    const peerItem = {
+      rubric_item_id: "item-peer", title: "ping P2", status: "unknown",
+      evidence_state: "unavailable", reason_code: "peer_unavailable",
+      checks: [{ id: "ping-p2", title: "ping P2", status: "unknown" }],
+    };
+    const withFail = buildBatchReviewTarget({
+      execution_status: "completed",
+      items: [
+        peerItem,
+        {
+          rubric_item_id: "item-fail", title: "失敗檢查", status: "fail",
+          evidence_state: "available",
+          checks: [{ id: "failed", title: "失敗檢查", status: "fail" }],
+        },
+      ],
+    });
+    expect(checkOutcome([{ target: withFail }])).toMatchObject({ kind: "fail" });
+
+    const withWarning = buildBatchReviewTarget({
+      execution_status: "completed",
+      items: [
+        peerItem,
+        {
+          rubric_item_id: "item-warn", title: "需判定檢查", status: "warning",
+          evidence_state: "available",
+          checks: [{ id: "warn-check", title: "需判定檢查", status: "warning" }],
+        },
+      ],
+    });
+    expect(checkOutcome([{ target: withWarning }])).toMatchObject({ kind: "pending" });
+  });
+
+  test("待判定項已判為通過且另有不可判定項時，機器摘要與 checkOutcome 都是 unavailable", () => {
+    const target = buildBatchReviewTarget({
+      execution_status: "completed",
+      teacher_review: { feedback: "", decisions: { "warn-check": "pass" } },
+      items: [
+        {
+          rubric_item_id: "item-peer", title: "ping P2", status: "unknown",
+          evidence_state: "unavailable", reason_code: "peer_unavailable",
+          checks: [{ id: "ping-p2", title: "ping P2", status: "unknown" }],
+        },
+        {
+          rubric_item_id: "item-warn", title: "需判定檢查", status: "warning",
+          evidence_state: "available",
+          checks: [{ id: "warn-check", title: "需判定檢查", status: "warning" }],
+        },
+      ],
+    });
+    expect(getTargetReviewSummary(target).kind).toBe("unavailable");
+    expect(checkOutcome([{ target }])).toEqual({ kind: "unavailable", count: 1 });
+  });
+
   test("缺少步驟的檢查點整組不計入待核查", () => {
     const target = buildBatchReviewTarget({
       execution_status: "completed",

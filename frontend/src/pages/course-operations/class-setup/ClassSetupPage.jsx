@@ -64,8 +64,9 @@ export function weekPayload(weeks, { publish = false } = {}) {
       // 精靈沒有班級頁那種逐週發布鈕；少了這個開關，老師填好的主題會全部停在
       // 草稿，班級建好、狀態變成可上課，學生端卻一週內容都看不到。
       // 取消勾選時已發布的週次要退回草稿，否則第一次存過後再取消，學生仍看得到；
+      // 主題空白的已發布週次也要退回草稿，否則學生會看到沒有名稱的週次；
       // 已完成的週次不降級。
-      status: !publish && status === "published"
+      status: status === "published" && (!publish || !title)
         ? "draft"
         : publish && title && !VISIBLE_WEEK_STATUSES.includes(status) ? "published" : status,
       files: weekFilesPayload(week.files),
@@ -109,12 +110,25 @@ function formatClassDay(value) {
   return value ? formatDate(`${value}T00:00:00`) : "—";
 }
 
-function SummaryLine({ done, optional = false, label, value, onOpen }) {
+/** 「YYYY-MM-DD」轉成本地日期再推算學期；格式不符回 null */
+function termForDateString(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value ?? ""));
+  return match ? rocTermOf(new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))) : null;
+}
+
+/** 已存的學期是不是老師自己改過的：與由已存開始日期推算的學期不同就算自己改過；學期沒存時視為沒改過 */
+function termWasEdited(savedTerm, savedStartDate) {
+  const derived = termForDateString(savedStartDate);
+  if (derived === null) return Boolean(savedTerm);
+  return (savedTerm ?? derived) !== derived;
+}
+
+function SummaryLine({ done, optional = false, label, value, onOpen, disabled = false }) {
   const { t } = useTranslation("teaching");
   const status = done ? t("ClassSetupPage.summaryDone") : optional ? t("ClassSetupPage.summaryOptional") : t("ClassSetupPage.summaryPending");
   /* 完成的列左邊綠勾已經說了「完成」，右邊不再重複寫；「選填」「未完成」這類補充才寫出來。
      完成的狀態改由勾的 aria-label 唸給螢幕閱讀器 */
-  return <button type="button" className={done ? styles.summaryDone : styles.summaryPending} onClick={onOpen}>
+  return <button type="button" className={done ? styles.summaryDone : styles.summaryPending} disabled={disabled} onClick={onOpen}>
     <span role="img" aria-label={status}><MIcon name={done ? "check" : "radio_button_unchecked"} size={17} /></span>
     <div><strong>{label}</strong><small>{value}</small></div>
     {!done && <em>{status}</em>}
@@ -256,8 +270,8 @@ export default function ClassSetupPage() {
   });
 
   function applyClass(result) {
-    termEditedRef.current = false;
     const normalized = normalizeClass(result);
+    termEditedRef.current = termWasEdited(normalized.term, normalized.start_date ?? normalized.startDate);
     setItem(normalized);
     setWeeks(normalized.weeks);
     setTemplateId(normalized.course_version_id ? String(normalized.course_version_id) : "");
@@ -325,13 +339,9 @@ export default function ClassSetupPage() {
     if (key === "term") termEditedRef.current = true;
     setForm((current) => {
       if (key === "startDate" && !termEditedRef.current) {
-        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value));
-        if (match) {
-          return {
-            ...current,
-            startDate: value,
-            term: rocTermOf(new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))),
-          };
+        const derived = termForDateString(value);
+        if (derived) {
+          return { ...current, startDate: value, term: derived };
         }
       }
       return { ...current, [key]: value };
@@ -346,7 +356,7 @@ export default function ClassSetupPage() {
 
   /** 丟掉還沒存的修改，回到後端存的內容 */
   function discardUnsaved() {
-    termEditedRef.current = false;
+    termEditedRef.current = termWasEdited(savedForm.term, savedForm.startDate);
     setForm(savedForm);
     setEmails("");
     setUnregistered([]);
@@ -542,7 +552,7 @@ export default function ClassSetupPage() {
     try {
       const saved = step === 1 ? await saveBasic() : step === 2 ? await saveStudents() : step === 3 ? await saveEnvironment() : await saveTasks();
       if (saved && step < 5 && !(step === 1 && !classId)) go(step + 1);
-    } catch (reason) { if (mountedRef.current) toast.error(reason?.message ?? t("ClassSetupPage.saveFailed")); }
+    } catch (reason) { toast.error(reason?.message ?? t("ClassSetupPage.saveFailed")); }
     finally { if (mountedRef.current) setBusy(false); }
   }
 
@@ -554,16 +564,19 @@ export default function ClassSetupPage() {
       /* 送出後狀態變成審核／建機中：先寫進快取，班級頁一進去就是新狀態（不會先閃一下「準備中」）。
          寫入要等取消在途的讀取之後才發生，所以等它寫完再換頁 */
       await classCache.update(result);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) {
+        toast.success(t("ClassSetupPage.provisionSuccessMsg"));
+        return;
+      }
       navigate(`/class-management/${result.id}`, { replace: true, state: { message: t("ClassSetupPage.provisionSuccessMsg") } });
-    } catch (reason) { if (mountedRef.current) toast.error(reason?.message ?? t("ClassSetupPage.provisionFailed")); }
+    } catch (reason) { toast.error(reason?.message ?? t("ClassSetupPage.provisionFailed")); }
     finally { if (mountedRef.current) setBusy(false); }
   }
 
   const taskCount = useMemo(() => titledWeekCount(weeks), [weeks]);
   if (loading) return <LoadingState fullPage text={t("ClassSetupPage.restoringText")} />;
 
-  const backButton = <button type="button" className={styles.backBtn} onClick={() => leaveTo("/class-management")}><MIcon name="arrow_back" size={18} />{t("ClassSetupPage.backToClassManagement")}</button>;
+  const backButton = <button type="button" className={styles.backBtn} disabled={busy} onClick={() => leaveTo("/class-management")}><MIcon name="arrow_back" size={18} />{t("ClassSetupPage.backToClassManagement")}</button>;
 
   // 別人的班級（403）、已刪除（404）或網路錯誤：不顯示一份空白表單讓人以為能繼續填
   if (loadError) return <div className={styles.page}>
@@ -628,8 +641,8 @@ export default function ClassSetupPage() {
       {step < 5 && <button type="button" className={`${styles.btnPrimary} ${styles.footerNext}`} data-guide="class-setup-next" disabled={busy || (step === 3 && !templateId)} onClick={next}>{busy ? t("ClassSetupPage.savingBtn") : t("ClassSetupPage.saveAndNextBtn")}<MIcon name="arrow_forward" size={16} /></button>}
       {step === 5 && <>
         {missingSteps.length > 0
-          ? <button type="button" className={`${styles.btnSecondary} ${styles.footerNext}`} onClick={() => switchStep(missingSteps[0])}>{t("ClassSetupPage.goToStepBtn", { step: stepLabel(missingSteps[0]) })}</button>
-          : <button type="button" className={`${styles.btnSecondary} ${styles.footerNext}`} onClick={() => leaveTo(`/class-management/${classId}`)}>{t("ClassSetupPage.saveDraftLaterBtn")}</button>}
+          ? <button type="button" className={`${styles.btnSecondary} ${styles.footerNext}`} disabled={busy} onClick={() => switchStep(missingSteps[0])}>{t("ClassSetupPage.goToStepBtn", { step: stepLabel(missingSteps[0]) })}</button>
+          : <button type="button" className={`${styles.btnSecondary} ${styles.footerNext}`} disabled={busy} onClick={() => leaveTo(`/class-management/${classId}`)}>{t("ClassSetupPage.saveDraftLaterBtn")}</button>}
         <button type="button" className={`${styles.btnPrimary} ${styles.footerNext}`} data-guide="class-setup-provision" disabled={!capacity?.ready || busy} onClick={provision}><MIcon name="rocket_launch" size={17} />{busy ? t("ClassSetupPage.submittingBtn") : t("ClassSetupPage.finishAndSubmitBtn")}</button>
       </>}
     </div>
@@ -666,7 +679,7 @@ export default function ClassSetupPage() {
         {step === 2 && <>
           <div className={styles.sectionHeader}><div><h2>{t("ClassSetupPage.step2Title")}</h2><p>{t("ClassSetupPage.step2Desc")}</p></div></div>
           <div className={styles.studentBody}>
-            <label data-guide="class-setup-emails"><span className={styles.fieldLabelRow}>{t("ClassSetupPage.fieldStudentEmails")}{pendingEmailCount > 0 && <small>{t("ClassSetupPage.pendingEmailsCount", { count: pendingEmailCount })}</small>}</span><textarea ref={emailsRef} className={invalidField === "emails" ? styles.fieldInvalid : undefined} aria-invalid={invalidField === "emails"} rows={8} value={emails} disabled={busy} onChange={(event) => { setEmails(event.target.value); clearInvalid("emails"); }} placeholder={"student01@example.edu\nstudent02@example.edu"} autoFocus /></label>
+            <label data-guide="class-setup-emails"><span className={styles.fieldLabelRow}>{t("ClassSetupPage.fieldStudentEmails")}{pendingEmailCount > 0 && <small>{t("ClassSetupPage.pendingEmailsCount", { count: pendingEmailCount })}</small>}</span><textarea ref={emailsRef} className={invalidField === "emails" ? styles.fieldInvalid : undefined} aria-invalid={invalidField === "emails"} rows={8} value={emails} readOnly={busy} onChange={(event) => { setEmails(event.target.value); clearInvalid("emails"); }} placeholder={"student01@example.edu\nstudent02@example.edu"} autoFocus /></label>
             <UnregisteredInvite emails={pendingInviteEmails(emails, unregistered)} busy={busy} onInvite={inviteUnregistered} />
             <div className={styles.studentTools}>
               <input ref={fileRef} className={styles.hiddenFileInput} type="file" accept=".csv,text/csv" onChange={importCsv} tabIndex={-1} aria-hidden="true" />
@@ -787,10 +800,10 @@ export default function ClassSetupPage() {
             </div>}
           </div>
           <div className={styles.summaryList} data-guide="class-setup-summary">
-            <SummaryLine done={Boolean(item)} label={t("ClassSetupPage.summaryLabelSchedule")} value={item ? `${formatClassDay(item.start_date)} ${t("ClassSetupPage.scheduleDateTo")} ${formatClassDay(item.end_date)} · ${scheduleShort}` : t("ClassSetupPage.notCreatedYet")} onOpen={() => switchStep(1)} />
-            <SummaryLine done={studentsReady} label={t("ClassSetupPage.summaryLabelStudents")} value={t("ClassSetupPage.studentsCountLabel", { count: item?.students.length ?? 0 })} onOpen={() => switchStep(2)} />
-            <SummaryLine done={environmentReady} label={t("ClassSetupPage.summaryLabelEnvironment")} value={item?.course_environment ? t("ClassSetupPage.envSummaryValue", { name: item.course_environment.name, count: item.nodes.length }) : t("ClassSetupPage.notSelectedYet")} onOpen={() => switchStep(3)} />
-            <SummaryLine done={savedTaskCount > 0} optional label={t("ClassSetupPage.summaryLabelTasks")} value={t(countedInWeeks(item?.weeks) ? "ClassSetupPage.weeksSetSummary" : "ClassSetupPage.sessionsSetSummary", { done: savedTaskCount, total: item?.weeks.length ?? 0, visible: visibleWeekCount(item?.weeks ?? []) })} onOpen={() => switchStep(4)} />
+            <SummaryLine done={Boolean(item)} label={t("ClassSetupPage.summaryLabelSchedule")} value={item ? `${formatClassDay(item.start_date)} ${t("ClassSetupPage.scheduleDateTo")} ${formatClassDay(item.end_date)} · ${scheduleShort}` : t("ClassSetupPage.notCreatedYet")} onOpen={() => switchStep(1)} disabled={busy} />
+            <SummaryLine done={studentsReady} label={t("ClassSetupPage.summaryLabelStudents")} value={t("ClassSetupPage.studentsCountLabel", { count: item?.students.length ?? 0 })} onOpen={() => switchStep(2)} disabled={busy} />
+            <SummaryLine done={environmentReady} label={t("ClassSetupPage.summaryLabelEnvironment")} value={item?.course_environment ? t("ClassSetupPage.envSummaryValue", { name: item.course_environment.name, count: item.nodes.length }) : t("ClassSetupPage.notSelectedYet")} onOpen={() => switchStep(3)} disabled={busy} />
+            <SummaryLine done={savedTaskCount > 0} optional label={t("ClassSetupPage.summaryLabelTasks")} value={t(countedInWeeks(item?.weeks) ? "ClassSetupPage.weeksSetSummary" : "ClassSetupPage.sessionsSetSummary", { done: savedTaskCount, total: item?.weeks.length ?? 0, visible: visibleWeekCount(item?.weeks ?? []) })} onOpen={() => switchStep(4)} disabled={busy} />
           </div>
         </>}
 

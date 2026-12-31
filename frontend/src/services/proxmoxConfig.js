@@ -24,6 +24,7 @@ function nodeCountForSync(nodeCount) {
  * 依後端會依序做的 PVE 請求數估算前端逾時：每次請求最久 api_timeout 秒，
  * 再加一筆整體緩衝；未帶連線資訊時至少用上面的最小逾時。
  * 呼叫端明確給 timeoutMs 時照用，不再重算。
+ * 估算超過 nginx 代理的 130 秒時，代理會先中止並回 504，頁面把 504 當逾時處理。
  */
 function proxmoxTimeoutMs({ timeoutMs, apiTimeout, requestCount }) {
   if (Number.isFinite(timeoutMs) && timeoutMs > 0) return timeoutMs;

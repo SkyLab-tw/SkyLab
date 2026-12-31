@@ -85,7 +85,9 @@ test("頁首的英文與日文也寫得出每個時段", async () => {
   const item = { students: [{}, {}], weeks: WEEKS, schedule_slots: [TUE, THU] };
   try {
     await i18n.changeLanguage("en");
-    expect(classSubtitle(item, i18n.getFixedT("en", "teaching"))).toBe("2 students · 4 sessions · Every Tue 13:10–16:00, Thu 09:10–12:00");
+    expect(classSubtitle(item, i18n.getFixedT("en", "teaching"))).toBe("Students: 2 · Sessions: 4 · Every Tue 13:10–16:00, Thu 09:10–12:00");
+    expect(classSubtitle({ students: [{}], weeks: WEEKS.slice(0, 1), schedule_slots: [TUE] }, i18n.getFixedT("en", "teaching")))
+      .toBe("Students: 1 · Sessions: 1 · Every Tue 13:10–16:00");
     await i18n.changeLanguage("ja");
     expect(classSubtitle(item, i18n.getFixedT("ja", "teaching"))).toBe("学生 2 名 ・4 回の授業 ・毎週火曜 13:10–16:00、木曜 09:10–12:00");
   } finally {

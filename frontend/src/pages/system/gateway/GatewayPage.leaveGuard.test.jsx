@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
   getServiceStatus: vi.fn(),
   readServiceConfig: vi.fn(),
+  writeServiceConfig: vi.fn(),
   getServiceLogs: vi.fn(),
   setDirty: vi.fn(),
   t: (key) => key,
@@ -23,7 +24,7 @@ vi.mock("../../../services/gateway", () => ({
     getConfig: mocks.getConfig,
     getServiceStatus: mocks.getServiceStatus,
     readServiceConfig: mocks.readServiceConfig,
-    writeServiceConfig: vi.fn(),
+    writeServiceConfig: mocks.writeServiceConfig,
     getServiceLogs: mocks.getServiceLogs,
     getWireGuardOverview: vi.fn(),
     controlService: vi.fn(),
@@ -42,9 +43,10 @@ vi.mock("../../../contexts/UnsavedChangesContext", () => ({
 }));
 /* Monaco 很重：換成只顯示 props 的替身 */
 vi.mock("./ConfigCodeEditor", () => ({
-  default: ({ value, onChange, dirty, loadFailed }) => (
+  default: ({ value, onChange, dirty, loadFailed, onSave }) => (
     <div data-testid="editor" data-dirty={String(dirty)} data-failed={String(loadFailed)}>
       <textarea value={value} onChange={(e) => onChange(e.target.value)} />
+      <button type="button" onClick={onSave}>editor-save</button>
     </div>
   ),
 }));
@@ -83,6 +85,7 @@ beforeEach(() => {
   mocks.getServiceStatus.mockResolvedValue({ active: true, status_text: "active (running)" });
   mocks.getServiceLogs.mockResolvedValue("log line");
   mocks.readServiceConfig.mockResolvedValue({ content: "a" });
+  mocks.writeServiceConfig.mockResolvedValue({});
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -106,6 +109,23 @@ describe("GatewayPage leave guard", () => {
   });
 
   test("saving the nginx config clears the page-level guard", async () => {
+    await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+    await flush();
+    await openTab("nginx");
+
+    await typeInto(host.querySelector("textarea"), "b");
+    await flush();
+    expect(mocks.setDirty).toHaveBeenLastCalledWith(true);
+
+    const saveButton = [...host.querySelectorAll("button")].find((button) => button.textContent === "editor-save");
+    await act(async () => { saveButton.click(); });
+    await flush();
+
+    expect(mocks.writeServiceConfig).toHaveBeenCalledWith("nginx", "b");
+    expect(mocks.setDirty).toHaveBeenLastCalledWith(false);
+  });
+
+  test("reverting the nginx config to its saved text clears the page-level guard", async () => {
     await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
     await flush();
     await openTab("nginx");

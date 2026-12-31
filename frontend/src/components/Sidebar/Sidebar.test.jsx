@@ -370,3 +370,54 @@ test("窄版抽屜關著時 inert，打開時移焦進抽屜並可用 Esc 關閉
   expect(onClose).toHaveBeenCalledTimes(1);
   window.matchMedia = originalMatchMedia;
 });
+
+async function renderOpenDrawer() {
+  const originalMatchMedia = window.matchMedia;
+  window.matchMedia = (query) => ({ matches: true, media: query, addEventListener() {}, removeEventListener() {} });
+  act(() => root.unmount());
+  host.remove();
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+  const onClose = vi.fn();
+  await act(async () => {
+    root.render(withQueryClient(
+      <MemoryRouter initialEntries={["/dashboard"]}><Sidebar collapsed={false} mobileOpen onClose={onClose} /></MemoryRouter>,
+    ));
+  });
+  return { onClose, restoreMatchMedia: () => { window.matchMedia = originalMatchMedia; } };
+}
+
+async function pressDrawerEscape() {
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+}
+
+test("窄版抽屜：document 上已有監聽先 preventDefault 時，Esc 不關抽屜", async () => {
+  const { onClose, restoreMatchMedia } = await renderOpenDrawer();
+  const preventer = (event) => event.preventDefault();
+  document.addEventListener("keydown", preventer);
+  await pressDrawerEscape();
+  document.removeEventListener("keydown", preventer);
+  restoreMatchMedia();
+  expect(onClose).not.toHaveBeenCalled();
+});
+
+test("窄版抽屜：畫面上有 aria-modal 的對話框時，Esc 不關抽屜", async () => {
+  const { onClose, restoreMatchMedia } = await renderOpenDrawer();
+  const modal = document.createElement("div");
+  modal.setAttribute("aria-modal", "true");
+  document.body.append(modal);
+  await pressDrawerEscape();
+  modal.remove();
+  restoreMatchMedia();
+  expect(onClose).not.toHaveBeenCalled();
+});
+
+test("窄版抽屜：沒有其他彈出層接手時，Esc 仍關閉抽屜", async () => {
+  const { onClose, restoreMatchMedia } = await renderOpenDrawer();
+  await pressDrawerEscape();
+  restoreMatchMedia();
+  expect(onClose).toHaveBeenCalledTimes(1);
+});

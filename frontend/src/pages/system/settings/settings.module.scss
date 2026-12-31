@@ -373,11 +373,6 @@
   min-width: 200px;
 }
 
-/* Storage 列：名稱與徽章放不下時要自己換行，不可把 .rowMain 撐出控制項去蓋到旁邊的選單 */
-.storageRow > .rowMain {
-  min-width: 0;
-}
-
 /* 列尾按鈕組：窄螢幕換行時整組移到名稱下方並靠右，不會只剩最後一顆單獨掉下去 */
 .rowActions {
   display: flex;
@@ -398,8 +393,11 @@
   font-weight: $font-weight-500;
   color: var(--color-text-primary);
 
-  /* 連線名稱等徽章太長時在 .rowName 內截斷，換行後再顯示整段 */
+  /* 連線名稱等徽章太長時在 .rowName 內截斷，換行後再顯示整段。
+     .badge 是 inline-flex，text-overflow 對裡面的直接文字不起作用，
+     改成 inline-block 才截得斷並顯示「…」 */
   > .badge {
+    display: inline-block;
     min-width: 0;
     max-width: 100%;
     overflow: hidden;

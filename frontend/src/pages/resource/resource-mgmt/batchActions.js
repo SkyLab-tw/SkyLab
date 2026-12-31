@@ -20,6 +20,28 @@ export function applicableVmids(resources, action) {
 }
 
 /**
+ * 整組開關機只送狀態適用的機器：已在目標狀態的機器不送去後端，免得後端對它下指令撞錯。
+ * 環境內機器的狀態以群組列的 `machine.status` 為準（群組收尾時會跟著群組走），
+ * 沒有才退回資源自己的狀態；可不可以控制與有沒有 vmid 仍看資源。
+ * 動作規則沿用 APPLIES，未知的動作不送。
+ */
+export function applicableGroupVmids(machines, action) {
+  const applies = APPLIES[action];
+  if (!applies) return [];
+  return machines
+    .filter((machine) => {
+      const resource = machine?.resource;
+      if (!resource?.vmid || resource.can_control === false) return false;
+      return applies({
+        ...resource,
+        status: machine.status ?? resource.status,
+        type: machine.type ?? resource.type,
+      });
+    })
+    .map((machine) => machine.resource.vmid);
+}
+
+/**
  * 批量操作完成後要保留的勾選：成功的送出機器移除，失敗的與進行中另外勾選的保留。
  * `failedVmids` 為 null（整批請求失敗）時不動選取，由呼叫端決定不呼叫。
  * 沒有 targets 時退回只留失敗的（舊呼叫端行為）。

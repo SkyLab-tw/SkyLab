@@ -7,13 +7,6 @@ import { joinClauses } from "../utils/joinList";
 export const PVE_TASK_TIMEOUT_MS = 120_000;
 const pveTask = { timeoutMs: PVE_TASK_TIMEOUT_MS };
 
-/** 重設登入密碼：執行中的 VM 要等 PVE 的重開機任務結束，租約等待上限是 300 秒，
- * 15 秒預設與 120 秒的一般 PVE 任務上限都會在還沒做完時先中止等待。
- * 單獨放寬到 320 秒（300 秒上限＋取得租約與回應的餘裕）；萬一仍逾時，
- * 呼叫端以警告提示「仍在套用」並重抓憑證，不說成失敗 */
-export const RESET_PASSWORD_TIMEOUT_MS = 320_000;
-const resetPasswordTimeout = { timeoutMs: RESET_PASSWORD_TIMEOUT_MS };
-
 /** 每批台數：10 台 LXC 開機（含補金鑰／密碼／防火牆）遠低於代理逾時 */
 export const BATCH_CHUNK_SIZE = 10;
 
@@ -364,7 +357,7 @@ export const ResourcesService = {
       {
         password: password || null,
       },
-      resetPasswordTimeout,
+      pveTask,
     );
   },
 

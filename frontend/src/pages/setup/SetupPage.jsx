@@ -926,6 +926,7 @@ export function SubnetStep({ alreadyDone, onSaved, onSkip, onBack, onNext }) {
   const [form, setForm] = useState(EMPTY_SUBNET_FORM);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const vlanInputRef = useRef(null);
   const set = (name, value) => setForm((prev) => ({ ...prev, [name]: value }));
 
   async function handleSubmit(e) {
@@ -944,6 +945,12 @@ export function SubnetStep({ alreadyDone, onSaved, onSkip, onBack, onNext }) {
       || (form.platform_ip.trim() && !ipv4Pattern.test(form.platform_ip.trim()))
     ) {
       setError(t("SetupPage.subnetInvalidIp"));
+      return;
+    }
+    /* type="number" 輸入不成數字的內容（例如 1e）時瀏覽器給的 value 是空字串，
+       會被當成沒填 VLAN；原生驗證關掉後要靠 validity.badInput 擋下 */
+    if (vlanInputRef.current?.validity?.badInput) {
+      setError(t("SetupPage.subnetInvalidVlan"));
       return;
     }
     if (form.vlan_tag.trim()) {
@@ -1060,6 +1067,7 @@ export function SubnetStep({ alreadyDone, onSaved, onSkip, onBack, onNext }) {
         <label className={styles.field}>
           <span>{t("SetupPage.vlanLabel")}</span>
           <input
+            ref={vlanInputRef}
             type="number" min="1" max="4094" step="1"
             value={form.vlan_tag}
             onChange={(e) => set("vlan_tag", e.target.value)}
@@ -1386,7 +1394,8 @@ export default function SetupPage() {
             gatewayReady={steps.gateway}
             onSaved={(result) => {
               setPlatformResult(result);
-              setStep(STEP_FINISH);
+              /* 存檔期間使用者可能已從步驟列跳走：只有還停在平台入口時才前進 */
+              setStep((current) => (current === STEP_PLATFORM ? STEP_FINISH : current));
             }}
             onSkip={() => setStep(STEP_FINISH)}
             onBack={() => setStep(STEP_GATEWAY)}
