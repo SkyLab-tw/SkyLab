@@ -1656,6 +1656,114 @@ def test_direct_update_spec_all_fields_qemu(spec_env) -> None:
     assert "Disk: +10G" in out["message"]
 
 
+def test_direct_update_spec_lowers_balloon_with_memory_when_balloon_exceeds_new_memory(
+    spec_env,
+) -> None:
+    # balloon 大於新 memory 時 PVE 會拒絕整筆設定，必須和 memory
+    # 放在同一筆 update_config 裡一併降到新 memory。
+    spec_env["vm_config"] = {"balloon": "8192"}
+    resource_service.direct_update_spec(
+        session=FakeSession(),
+        vmid=1,
+        resource_info={"node": "n", "type": "qemu"},
+        user_id=uuid.uuid4(),
+        memory=2048,
+    )
+    assert spec_env["config"] == [{"memory": 2048, "balloon": 2048}]
+
+
+def test_direct_update_spec_keeps_balloon_out_when_not_above_new_memory(
+    spec_env,
+) -> None:
+    spec_env["vm_config"] = {"balloon": "1024"}
+    resource_service.direct_update_spec(
+        session=FakeSession(),
+        vmid=1,
+        resource_info={"node": "n", "type": "qemu"},
+        user_id=uuid.uuid4(),
+        memory=2048,
+    )
+    assert spec_env["config"] == [{"memory": 2048}]
+
+    spec_env["config"].clear()
+    spec_env["vm_config"] = {}
+    resource_service.direct_update_spec(
+        session=FakeSession(),
+        vmid=1,
+        resource_info={"node": "n", "type": "qemu"},
+        user_id=uuid.uuid4(),
+        memory=4096,
+    )
+    assert spec_env["config"] == [{"memory": 4096}]
+
+
+def test_direct_update_spec_does_not_read_balloon_for_lxc(spec_env, monkeypatch) -> None:
+    reads: list = []
+
+    def counting_get_config(node, vmid, rtype, *, current=False):
+        reads.append((node, vmid, rtype))
+        return dict(spec_env["vm_config"])
+
+    monkeypatch.setattr(
+        resource_service.proxmox_service, "get_config", counting_get_config
+    )
+    resource_service.direct_update_spec(
+        session=FakeSession(),
+        vmid=1,
+        resource_info={"node": "n", "type": "lxc"},
+        user_id=uuid.uuid4(),
+        memory=1024,
+    )
+    assert reads == []
+    assert spec_env["config"] == [{"memory": 1024}]
+
+
+def test_direct_update_spec_does_not_read_balloon_for_cpu_only(
+    spec_env, monkeypatch
+) -> None:
+    reads: list = []
+
+    def counting_get_config(node, vmid, rtype, *, current=False):
+        reads.append((node, vmid, rtype))
+        return dict(spec_env["vm_config"])
+
+    monkeypatch.setattr(
+        resource_service.proxmox_service, "get_config", counting_get_config
+    )
+    resource_service.direct_update_spec(
+        session=FakeSession(),
+        vmid=1,
+        resource_info={"node": "n", "type": "qemu"},
+        user_id=uuid.uuid4(),
+        cores=4,
+    )
+    assert reads == []
+    assert spec_env["config"] == [{"cores": 4}]
+
+
+def test_direct_update_spec_balloon_read_failure_writes_nothing(
+    spec_env, monkeypatch
+) -> None:
+    def failing_get_config(node, vmid, rtype, *, current=False):
+        raise RuntimeError("PVE config unavailable")
+
+    monkeypatch.setattr(
+        resource_service.proxmox_service, "get_config", failing_get_config
+    )
+    with pytest.raises(ProxmoxError):
+        resource_service.direct_update_spec(
+            session=FakeSession(),
+            vmid=1,
+            resource_info={"node": "n", "type": "qemu"},
+            user_id=uuid.uuid4(),
+            cores=4,
+            memory=1024,
+        )
+    assert spec_env["config"] == []
+    assert spec_env["resize"] == []
+    assert spec_env["audit"] == []
+
+
 def test_direct_update_spec_resizes_the_boot_disk_when_it_is_not_scsi0(
     spec_env,
 ) -> None:

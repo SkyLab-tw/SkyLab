@@ -46,6 +46,10 @@ QUICK_NETWORK_COMMENT_PREFIX = "SkyLab:practice-net:"
 QUICK_PRACTICE_SCOPES = ("quick_practice", "both")
 #: reconcile_session 寫進 last_error 的前綴；lifecycle 看到它就直接整組回收
 MACHINE_FAILURE_PREFIX = "機器建立失敗："
+#: 從未交付的拓撲失敗也算建立失敗：計次時排除，回收時保留前綴
+TOPOLOGY_FAILURE_PREFIX = "網路設定失敗："
+#: 回收錯誤接在建立失敗訊息後面的分隔標記；每次回收只保留「這一輪」的回收錯誤
+_RECLAIM_ERROR_MARKER = "；回收錯誤："
 #: 機器與拓撲都好了、只差對外網址：環境照常交給學生，背景重試發布
 PUBLICATION_PENDING_PREFIX = "對外網址尚未設定完成："
 #: 對外網址重試的間隔。Gateway 連不上時每次嘗試都要等 SSH 逾時，不能每輪都試
@@ -399,7 +403,9 @@ def reconcile_session(
         _publication_retry_at[practice.id] = now + PUBLICATION_RETRY_INTERVAL
     elif topology_errors:
         practice.status = "partial_failed"
-        practice.last_error = "；".join(topology_errors + publication_errors)[:2000]
+        practice.last_error = (
+            TOPOLOGY_FAILURE_PREFIX + "；".join(topology_errors + publication_errors)
+        )[:2000]
     elif publication_errors:
         # 機器與防火牆都好了：環境照常交給學生，對外網址在背景補。
         # topology_applied_at 維持空值，lifecycle 才會再進來重試發布
@@ -741,13 +747,28 @@ def _queue_session_reclaim(
             _mark_reclaimed(session, refreshed)
         elif errors:
             reclaim_errors = "；".join(errors)
-            if (refreshed.last_error or "").startswith(MACHINE_FAILURE_PREFIX):
-                # 機器建立失敗的標記是計次排除的依據，回收的暫時錯誤
-                # 只接在後面，不可蓋掉前綴，否則這組練習會被誤計次。
-                if reclaim_errors not in refreshed.last_error:
-                    refreshed.last_error = (
-                        f"{refreshed.last_error}；{reclaim_errors}"[:2000]
-                    )
+            if (refreshed.last_error or "").startswith(
+                (MACHINE_FAILURE_PREFIX, TOPOLOGY_FAILURE_PREFIX)
+            ):
+                # 機器建立失敗或網路設定失敗的標記是計次排除的依據，回收的暫時錯誤
+                # 只接在後面，不可蓋掉前綴，否則這組練習會被誤計次。每次只保留
+                # 「這一輪」的回收錯誤、取代上一輪接的那段，不可累加，否則欄位
+                # 被接滿後新訊息進不去、依「訊息不在 last_error」做的去重就失效。
+                current_error = refreshed.last_error or ""
+                matched_prefix = (
+                    MACHINE_FAILURE_PREFIX
+                    if current_error.startswith(MACHINE_FAILURE_PREFIX)
+                    else TOPOLOGY_FAILURE_PREFIX
+                )
+                base = current_error.split(_RECLAIM_ERROR_MARKER, 1)[0]
+                suffix = _RECLAIM_ERROR_MARKER + reclaim_errors
+                # 先截建立失敗訊息本身，確保回收錯誤一定放得進 2000 字；
+                # 回收錯誤本身就超過上限時，至少保留前綴與截斷後的回收錯誤。
+                available = 2000 - len(suffix)
+                if available < len(matched_prefix):
+                    refreshed.last_error = (matched_prefix + suffix)[:2000]
+                else:
+                    refreshed.last_error = base[:available] + suffix
             else:
                 refreshed.last_error = reclaim_errors[:2000]
         session.add(refreshed)
@@ -1098,9 +1119,9 @@ def launch(
     if sum(_session_has_live_request(session, item) for item in active_sessions) >= MAX_ACTIVE_SESSIONS_PER_USER:
         raise BadRequestError(t("quick_practice.active_session_exists"))
 
-    # 只排除真正沒交付的練習（機器建立失敗）：last_error 還會殘留
-    # 「對外網址尚未設定完成」與回收時的暫時錯誤，這些練習學生已經用過，
-    # 計次時要算，否則 24 小時上限可以無限重開。
+    # 只排除真正沒交付的練習（機器建立失敗或網路設定失敗）：last_error
+    # 還會殘留「對外網址尚未設定完成」與回收時的暫時錯誤，這些練習學生
+    # 已經用過，計次時要算，否則 24 小時上限可以無限重開。
     recent_count = session.exec(
         select(func.count(col(QuickPracticeSession.id))).where(
             QuickPracticeSession.user_id == user.id,
@@ -1108,8 +1129,13 @@ def launch(
             sa.not_(
                 sa.and_(
                     QuickPracticeSession.status == "reclaimed",
-                    func.coalesce(col(QuickPracticeSession.last_error), "").like(
-                        MACHINE_FAILURE_PREFIX + "%"
+                    sa.or_(
+                        func.coalesce(
+                            col(QuickPracticeSession.last_error), ""
+                        ).like(MACHINE_FAILURE_PREFIX + "%"),
+                        func.coalesce(
+                            col(QuickPracticeSession.last_error), ""
+                        ).like(TOPOLOGY_FAILURE_PREFIX + "%"),
                     ),
                 )
             ),

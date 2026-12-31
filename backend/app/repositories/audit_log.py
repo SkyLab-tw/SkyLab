@@ -53,6 +53,7 @@ def _build_filters(
     actions: list[AuditAction] | None = None,
     start_time: datetime | None = None,
     end_time: datetime | None = None,
+    created_after: datetime | None = None,
     ip_address: str | None = None,
     search: str | None = None,
 ):
@@ -73,6 +74,9 @@ def _build_filters(
         filters.append(AuditLog.created_at >= start_time)
     if end_time is not None:
         filters.append(AuditLog.created_at <= end_time)
+    if created_after is not None:
+        # 嚴格晚於：截點當下的紀錄本身不算（例如轉移擁有者那一刻的紀錄）
+        filters.append(AuditLog.created_at > created_after)
     if ip_address:
         # autoescape：底線與百分號要當字面字元，不能當 LIKE 萬用字元
         filters.append(AuditLog.ip_address.icontains(ip_address, autoescape=True))
@@ -99,6 +103,7 @@ def get_audit_logs(
     actions: list[AuditAction] | None = None,
     start_time: datetime | None = None,
     end_time: datetime | None = None,
+    created_after: datetime | None = None,
     ip_address: str | None = None,
     search: str | None = None,
 ) -> tuple[list[AuditLog], int]:
@@ -110,6 +115,7 @@ def get_audit_logs(
         actions=actions,
         start_time=start_time,
         end_time=end_time,
+        created_after=created_after,
         ip_address=ip_address,
         search=search,
     )
@@ -122,7 +128,8 @@ def get_audit_logs(
     statement = (
         select(AuditLog)
         .options(selectinload(AuditLog.user))
-        .order_by(AuditLog.created_at.desc())
+        # id 當第二順序：同一時間的紀錄換頁時才不會重複或漏掉
+        .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
     )
     for f in filters:
         statement = statement.where(f)

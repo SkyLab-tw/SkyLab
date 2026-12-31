@@ -305,14 +305,14 @@ _DB_LONG_OPTIONS: dict[str, frozenset[str]] = {
         {
             "--command", "--dbname", "--file", "--host",
             "--log-file", "--output", "--password", "--port", "--pset", "--set",
-            "--socket-dir", "--username", "--variable",
-            "--maintenance-db", "--echo-queries", "--echo-all",
-            "--no-echo-queries", "--no-echo-all", "--help", "--list",
-            "--no-align", "--no-readline", "--no-pager", "--no-password",
-            "--nulling", "--quiet", "--record", "--single-transaction",
-            "--tuples-only", "--version", "--interactive", "--no-interactive",
-            "--expanded", "--no-expanded", "--no-log-file", "--csv",
+            "--username", "--variable",
+            "--echo-queries", "--echo-all", "--echo-hidden", "--echo-errors",
+            "--help", "--list",
+            "--no-align", "--no-readline", "--no-password",
+            "--quiet", "--single-transaction", "--single-step", "--single-line",
+            "--tuples-only", "--version", "--expanded", "--csv",
             "--field-separator", "--field-separator-zero", "--format",
+            "--table-attr", "--record-separator", "--record-separator-zero",
             "--html", "--no-psqlrc",
         }
     ),
@@ -345,7 +345,8 @@ _DB_LONG_OPTIONS: dict[str, frozenset[str]] = {
             "--opt", "--pipe", "--reconnect", "--show-warnings",
             "--syslog", "--wait", "--defaults-file", "--defaults-extra-file",
             "--defaults-group-suffix", "--column-type-info", "--no-defaults",
-            "--batch", "--table",
+            "--batch", "--table", "--auto-rehash", "--skip-auto-rehash",
+            "--print-defaults",
         }
     ),
     "mariadb": frozenset(
@@ -371,7 +372,8 @@ _DB_LONG_OPTIONS: dict[str, frozenset[str]] = {
             "--opt", "--pipe", "--reconnect", "--show-warnings",
             "--syslog", "--wait", "--defaults-file", "--defaults-extra-file",
             "--defaults-group-suffix", "--column-type-info", "--no-defaults",
-            "--batch", "--table",
+            "--batch", "--table", "--auto-rehash", "--skip-auto-rehash",
+            "--print-defaults",
         }
     ),
 }
@@ -2213,7 +2215,14 @@ def _package_issue(command: str, args: list[str], lowered: list[str]) -> str | N
             if (
                 "://" in positional
                 or positional.startswith(("git@", "git+"))
-                or ":" in positional
+                or positional.startswith(("/", "."))
+            ):
+                return "command collector 只允許查詢套件，不允許安裝或移除"
+            # 含 : 與 / 的限制只套用在 npm：apt 的 nginx:amd64、nginx/stable、
+            # dnf 的 kernel-1:5.0 這類正常查詢值不可誤擋；npm 的位置參數
+            # 仍只允許套件名稱（含 @scope/package 形式）。
+            if command == "npm" and (
+                ":" in positional
                 or (
                     "/" in positional
                     and not re.fullmatch(
@@ -3495,6 +3504,58 @@ def _render_script(plan: dict[str, Any]) -> str:
         "def command_available(command):\n"
         "    import shutil\n"
         "    return bool(shutil.which(command))\n\n"
+        "def _git_repo_owner_uid(argv):\n"
+        "    # 以 root 直接執行時，git 會拒絕擁有者不同的儲存庫。-c\n"
+        "    # safe.directory=* 只對認得它的 git 有效：Ubuntu 20.04 的 git\n"
+        "    # 2.25.1 已回補 dubious ownership 檢查卻不認命令列的\n"
+        "    # safe.directory，且 GIT_CONFIG_GLOBAL 是 git 2.32 才有的，\n"
+        "    # 所以改用 git 以 root 執行時會接受的 SUDO_UID：從 -C、\n"
+        "    # --git-dir 或 --work-tree 指定的路徑（都沒有就用目前目錄）\n"
+        "    # 往上找第一個含有 .git 的目錄，找不到就用該路徑本身，\n"
+        "    # 取其擁有者。SUDO_UID 不影響 HOME，git config 也一併適用。\n"
+        "    if not argv or argv[0].rsplit('/', 1)[-1].strip().lower() != 'git':\n"
+        "        return None\n"
+        "    try:\n"
+        "        if os.geteuid() != 0:\n"
+        "            return None\n"
+        "    except AttributeError:\n"
+        "        return None\n"
+        "    start = None\n"
+        "    index = 1\n"
+        "    while index < len(argv):\n"
+        "        arg = argv[index]\n"
+        "        if arg in ('-C', '--git-dir', '--work-tree'):\n"
+        "            if index + 1 < len(argv):\n"
+        "                start = argv[index + 1]\n"
+        "            index += 2\n"
+        "            continue\n"
+        "        if arg.startswith('--git-dir=') or arg.startswith('--work-tree='):\n"
+        "            start = arg.partition('=')[2]\n"
+        "        elif arg.startswith('-C='):\n"
+        "            start = arg[3:]\n"
+        "        elif arg.startswith('-C') and len(arg) > 2:\n"
+        "            start = arg[2:]\n"
+        "        index += 1\n"
+        "    if not start:\n"
+        "        start = '.'\n"
+        "    candidate = os.path.abspath(start)\n"
+        "    current = candidate\n"
+        "    found = False\n"
+        "    while not found:\n"
+        "        try:\n"
+        "            os.stat(os.path.join(current, '.git'))\n"
+        "            found = True\n"
+        "            break\n"
+        "        except OSError:\n"
+        "            parent = os.path.dirname(current)\n"
+        "            if parent == current:\n"
+        "                break\n"
+        "            current = parent\n"
+        "    target = current if found else candidate\n"
+        "    try:\n"
+        "        return os.stat(target).st_uid\n"
+        "    except OSError:\n"
+        "        return None\n\n"
         "def run_command(argv, timeout):\n"
         "    # POSIX 執行端用 fork 自己的程序群組執行指令：逾時與結束時都能用\n"
         "    # killpg 收掉 go run 這類再開子程序的指令，輸出只保留上限內的\n"
@@ -3519,6 +3580,7 @@ def _render_script(plan: dict[str, Any]) -> str:
         "        except Exception as exc:\n"
         "            message = '指令無法執行：' + str(exc)\n"
         "            return {'stdout': '', 'stderr': str(exc), 'returncode': None, 'error_code': 'command_exception', 'error_message': message, 'raw': {**command_raw, 'stdout': '', 'stderr': str(exc), 'returncode': None, 'error_code': 'command_exception', 'error_message': message, 'error': str(exc)}}\n"
+        "    git_owner_uid = _git_repo_owner_uid(argv)\n"
         "    try:\n"
         "        stdout_read, stdout_write = os.pipe()\n"
         "        stderr_read, stderr_write = os.pipe()\n"
@@ -3536,7 +3598,10 @@ def _render_script(plan: dict[str, Any]) -> str:
         "                        os.close(fd)\n"
         "                    except OSError:\n"
         "                        pass\n"
-        "                os.execvp(argv[0], argv)\n"
+        "                if git_owner_uid:\n"
+        "                    os.execvpe(argv[0], argv, {**os.environ, 'SUDO_UID': str(git_owner_uid)})\n"
+        "                else:\n"
+        "                    os.execvp(argv[0], argv)\n"
         "            except BaseException as exc:\n"
         "                try:\n"
         "                    os.write(error_write, (str(exc) + '\\n').encode('utf-8', errors='replace'))\n"
@@ -3686,7 +3751,7 @@ def _render_script(plan: dict[str, Any]) -> str:
         "        if timed_out:\n"
         "            message = f'指令執行逾時（{timeout} 秒）'\n"
         "            return {'stdout': '', 'stderr': message, 'returncode': None, 'error_code': 'command_timeout', 'error_message': message, 'raw': {**command_raw, 'stdout': '', 'stderr': message, 'returncode': None, 'error_code': 'command_timeout', 'error_message': message}}\n"
-        "        returncode = os.waitstatus_to_exitcode(exit_status)\n"
+        "        returncode = -os.WTERMSIG(exit_status) if os.WIFSIGNALED(exit_status) else os.WEXITSTATUS(exit_status)\n"
         "        stdout = bytes(stdout_parts).decode('utf-8', errors='replace')\n"
         "        stderr = bytes(stderr_parts).decode('utf-8', errors='replace')\n"
         "        result = {'ok': True, 'value': stdout, 'stdout': stdout, 'stderr': stderr, 'returncode': returncode, 'raw': {**command_raw, 'stdout': stdout, 'stderr': stderr, 'returncode': returncode}}\n"

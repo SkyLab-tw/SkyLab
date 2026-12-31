@@ -397,6 +397,7 @@ def test_find_vm_template_uses_node_for_platform_templates(
     )
     monkeypatch.setattr(ops, "get_proxmox_settings", lambda _key: _settings())
     monkeypatch.setattr(ops, "_platform_template_nodes", lambda **_: {105: {"pve-b"}})
+    monkeypatch.setattr(ops, "list_enabled_connection_ids", lambda: [1, 2])
     # 登錄節點查不到歸屬連線：平台範本的連線集合只有 None，退回節點名稱比對
     monkeypatch.setattr(ops, "get_connection_id_for_node", lambda _node: None)
 
@@ -518,6 +519,86 @@ def test_platform_template_same_vmid_on_other_connection_is_not_template(
     assert [(vm["vmid"], vm["node"]) for vm in templates] == [(105, "pve1")]
 
 
+@pytest.mark.parametrize("enabled_ids", [[1, 2], [1]])
+def test_platform_template_on_unreachable_other_connection_is_not_template(
+    monkeypatch: pytest.MonkeyPatch, enabled_ids: list[int]
+) -> None:
+    """範本登錄在連線 2 的 b1，但連線 2 答不上來或已停用時，連線 1 上
+    同號的一般 VM 不是範本：歸屬連線已知且不符時，不可用單連線退路放行。"""
+    from tests.utils.pve_cluster import FakeClusterApi
+
+    monkeypatch.setattr(
+        ops, "list_enabled_connection_ids", lambda: list(enabled_ids)
+    )
+    monkeypatch.setattr(ops, "_platform_template_nodes", lambda **_: {105: {"b1"}})
+    monkeypatch.setattr(
+        ops,
+        "get_connection_id_for_node",
+        lambda node: {"a1": 1, "b1": 2}[node],
+    )
+    monkeypatch.setattr(ops, "get_proxmox_settings", lambda _key: _settings())
+
+    def _api(key: int) -> FakeClusterApi:
+        if key == 1:
+            return FakeClusterApi(
+                [
+                    {
+                        "vmid": 105,
+                        "node": "a1",
+                        "template": 0,
+                        "name": "someone-else",
+                        "pool": "SkyLab",
+                    }
+                ]
+            )
+        raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(ops, "get_proxmox_api", _api)
+
+    ops.invalidate_cluster_resources_cache()
+    try:
+        with pytest.raises(NotFoundError):
+            ops.find_vm_template(105)
+        ops.invalidate_cluster_resources_cache()
+        assert ops.get_vm_templates() == []
+    finally:
+        ops.invalidate_cluster_resources_cache()
+
+
+def test_find_vm_template_single_connection_fallback_when_owner_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """只有一條連線、登錄節點查不到歸屬時，節點名稱不同仍視為相符。"""
+    monkeypatch.setattr(
+        ops,
+        "_raw_vms_by_connection",
+        lambda **_: [
+            (
+                1,
+                [
+                    {
+                        "vmid": 105,
+                        "node": "pve-moved",
+                        "template": 0,
+                        "name": "platform-template",
+                        "pool": "SkyLab",
+                    }
+                ],
+            )
+        ],
+    )
+    monkeypatch.setattr(ops, "get_proxmox_settings", lambda _key: _settings())
+    monkeypatch.setattr(
+        ops, "_platform_template_nodes", lambda **_: {105: {"pve-registered"}}
+    )
+    monkeypatch.setattr(ops, "list_enabled_connection_ids", lambda: [1])
+    monkeypatch.setattr(ops, "get_connection_id_for_node", lambda _node: None)
+
+    found = ops.find_vm_template(105)
+    assert found["node"] == "pve-moved"
+    assert found["name"] == "platform-template"
+
+
 def test_find_vm_template_refuses_duplicate_template_vmids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -561,6 +642,7 @@ def test_get_vm_templates_uses_node_and_excludes_duplicates(
     )
     monkeypatch.setattr(ops, "get_proxmox_settings", lambda _key: _settings())
     monkeypatch.setattr(ops, "_platform_template_nodes", lambda **_: {105: {"pve-b"}})
+    monkeypatch.setattr(ops, "list_enabled_connection_ids", lambda: [1, 2])
     # 登錄節點查不到歸屬連線：105 以節點名稱認出 pve-b 那筆
     monkeypatch.setattr(ops, "get_connection_id_for_node", lambda _node: None)
 

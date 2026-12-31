@@ -504,3 +504,57 @@ def test_deletion_backoff_preserves_machine_failure_prefix_until_reclaimed(
     assert practice.status == "reclaimed"
     assert practice.reclaimed_at is not None
     assert (practice.last_error or "").startswith(quick_practice.MACHINE_FAILURE_PREFIX)
+
+
+def test_machine_failure_prefix_replaces_previous_reclaim_error_count(
+    db: Session, monkeypatch
+) -> None:
+    """前綴情況下回收錯誤應取代上一輪的，不可把舊次數一起留著。"""
+    practice, requests, deleted = _reclaim_with_resources(db, monkeypatch)
+    practice.last_error = quick_practice.MACHINE_FAILURE_PREFIX + "DB"
+    db.add(practice)
+    db.commit()
+    for minutes_ago in (3, 2, 1):
+        _failed_deletion(
+            db, user_id=practice.user_id, vmid=requests[0].vmid, minutes_ago=minutes_ago
+        )
+
+    quick_practice._queue_session_reclaim(db, practice=practice)
+    db.refresh(practice)
+    assert "（3 次）" in (practice.last_error or "")
+
+    _failed_deletion(
+        db, user_id=practice.user_id, vmid=requests[0].vmid, minutes_ago=1
+    )
+    quick_practice._queue_session_reclaim(db, practice=practice)
+
+    db.refresh(practice)
+    assert (practice.last_error or "").startswith(quick_practice.MACHINE_FAILURE_PREFIX)
+    assert "（4 次）" in (practice.last_error or "")
+    assert "（3 次）" not in (practice.last_error or "")
+
+
+def test_full_machine_failure_prefix_still_logs_deletion_error_only_once(
+    db: Session, monkeypatch, caplog
+) -> None:
+    """last_error 已滿 2000 字時，回收錯誤仍要放得進去，同一失敗次數只記一次 ERROR。"""
+    practice, requests, deleted = _reclaim_with_resources(db, monkeypatch)
+    prefix = quick_practice.MACHINE_FAILURE_PREFIX
+    practice.last_error = prefix + "長" * (2000 - len(prefix))
+    assert len(practice.last_error) == 2000
+    db.add(practice)
+    db.commit()
+    for minutes_ago in (3, 2, 1):
+        _failed_deletion(
+            db, user_id=practice.user_id, vmid=requests[0].vmid, minutes_ago=minutes_ago
+        )
+    caplog.set_level(logging.ERROR, logger="app.services.quick_practice")
+
+    for _ in range(5):
+        quick_practice._queue_session_reclaim(db, practice=practice)
+
+    assert caplog.text.count("keeps failing") == 1
+    db.refresh(practice)
+    assert (practice.last_error or "").startswith(prefix)
+    assert len(practice.last_error or "") <= 2000
+    assert "3 次" in (practice.last_error or "")

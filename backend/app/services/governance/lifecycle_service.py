@@ -52,8 +52,8 @@ _EMAIL_BACKOFF_INITIAL = timedelta(minutes=15)
 _EMAIL_BACKOFF_MAX = timedelta(hours=6)
 _email_backoff_until: dict[int, datetime] = {}
 _email_backoff_attempts: dict[int, int] = {}
-# 本輪 process_ttl_lifecycle 是否已遇到連線類寄信錯誤；遇到後這一輪
-# 剩下的機器先不寄信，避免逐台等逾時。
+# 本輪 process_ttl_lifecycle 或 process_idle_detection 是否已遇到連線類
+# 寄信錯誤；遇到後這一輪剩下的機器先不寄信，避免逐台等逾時。
 _email_connection_error_seen = False
 _CONNECTION_EMAIL_ERRORS = (
     OSError,
@@ -103,7 +103,7 @@ def _send_owner_email(
     記 ERROR 並回傳 ``True``。
     其他例外是真故障：記 ERROR 並帶例外內容，回傳 ``False``，呼叫端
     不寫通知時間戳；並依退避時間暫時不再重寄（見 ``_record_email_backoff``）。
-    連線類錯誤另外記下，本輪 ``process_ttl_lifecycle`` 剩下的機器先不寄信。
+    連線類錯誤另外記下，本輪剩下的機器先不寄信。
     ``suppress`` 為 True 時（本輪已遇連線錯誤）直接不寄，回傳 ``False``。
     """
     global _email_connection_error_seen
@@ -546,6 +546,7 @@ def _apply_idle_action(
     now: datetime,
     *,
     grace_hours: int,
+    suppress: bool = False,
 ) -> None:
     if action is IdleAction.mark:
         # 靜默標記：通知留到持續閒置達 idle_notify_after_hours 時再寄
@@ -569,6 +570,7 @@ def _apply_idle_action(
                 "若您仍在使用，請忽略此信 — 有實際負載後標記會自動解除。</p>"
             ),
             now,
+            suppress=suppress,
         ):
             resource.idle_notified_at = now
             session.add(resource)
@@ -597,6 +599,7 @@ def _apply_idle_action(
                 "系統即將自動關機。資料保留，可隨時重新開機。</p>"
             ),
             now,
+            suppress=suppress,
         ):
             resource.idle_notified_at = now
             session.add(resource)
@@ -637,6 +640,8 @@ def process_idle_detection() -> int:
     → 靜默標記 → 持續 ``idle_notify_after_hours`` 通知擁有者
     → 持續 ``idle_grace_hours`` 排程自動關機。有負載或重開機即清除標記。
     """
+    global _email_connection_error_seen
+    _email_connection_error_seen = False
     actions = 0
     now = _utc_now()
     with Session(engine) as session:
@@ -709,6 +714,7 @@ def process_idle_detection() -> int:
                             action,
                             now,
                             grace_hours=config.idle_grace_hours,
+                            suppress=_email_connection_error_seen,
                         )
                         actions += 1
                 except Exception:

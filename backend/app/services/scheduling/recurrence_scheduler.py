@@ -764,7 +764,7 @@ def _boot_one_unlocked(
         # 開機已送出、任務在 PVE 端照跑：等不及任務結束不是開機失敗，
         # 但 LXC 金鑰／密碼與 onboot=1 還沒做。記下來，下一輪看到機器
         # 在執行時在租約內補完，補完才算這次開機完成。
-        _pending_boot_finalize[spec.vmid] = (spec, node, grace)
+        _pending_boot_finalize[spec.vmid] = (spec, node, grace, _utc_now())
         logger.warning(
             "Scheduled boot for vmid=%s still running after %ss; "
             "start already sent, finishing the boot setup next round",
@@ -814,25 +814,101 @@ def _boot_one_unlocked(
         )
 
 
+def _pending_boot_auto_stop_at(
+    *, spec: _BootSpec, grace: timedelta
+) -> datetime | None:
+    """這筆待補開機要寫入的自動關機時間；沒有時段結束就回 None。"""
+    if spec.window_end is None:
+        return None
+    auto_stop_at = (
+        spec.window_end
+        if spec.grace_already_in_window
+        else spec.window_end + grace
+    )
+    if (
+        spec.preserve_auto_stop_at is not None
+        and spec.preserve_auto_stop_at > auto_stop_at
+    ):
+        auto_stop_at = spec.preserve_auto_stop_at
+    return auto_stop_at
+
+
 def _finalize_pending_boots() -> None:
-    """補完上一輪開機逾時、還欠收尾的機器；沒有待補時是空操作。"""
+    """補完上一輪開機逾時、還欠收尾的機器；沒有待補時是空操作。
+
+    每輪總時間有上限：整班 LXC 逐台經 SSH 補金鑰／密碼會拖住排程，
+    超過上限就把剩下的留給下一輪，下一輪從第一台沒處理到的開始。
+    """
+    global _pending_boot_next_vmid
     if not _pending_boot_finalize:
         return
-    for vmid, (spec, node, grace) in list(_pending_boot_finalize.items()):
+    pending = list(_pending_boot_finalize.items())
+    if _pending_boot_next_vmid is not None:
+        for index, (vmid, _entry) in enumerate(pending):
+            if vmid == _pending_boot_next_vmid:
+                pending = pending[index:] + pending[:index]
+                break
+    deadline = time.monotonic() + FINALIZE_PENDING_BOOT_BUDGET_SECONDS
+    budget_exceeded = False
+    for vmid, (spec, node, grace, pending_since) in pending:
+        if time.monotonic() >= deadline:
+            _pending_boot_next_vmid = vmid
+            budget_exceeded = True
+            logger.info(
+                "Scheduled boot finalize: round budget of %ss used; "
+                "deferring vmid=%s and the remaining pending boots to the "
+                "next round",
+                FINALIZE_PENDING_BOOT_BUDGET_SECONDS,
+                vmid,
+            )
+            break
         if _finalize_one_pending_boot(
-            vmid=vmid, spec=spec, node=node, grace=grace
+            vmid=vmid,
+            spec=spec,
+            node=node,
+            grace=grace,
+            pending_since=pending_since,
         ):
             _pending_boot_finalize.pop(vmid, None)
+    if not budget_exceeded:
+        _pending_boot_next_vmid = None
 
 
 def _finalize_one_pending_boot(
-    *, vmid: int, spec: _BootSpec, node: str, grace: timedelta
+    *,
+    vmid: int,
+    spec: _BootSpec,
+    node: str,
+    grace: timedelta,
+    pending_since: datetime,
 ) -> bool:
     """機器已在執行時補做開機收尾；回傳 True 代表補完、可以移除記錄。
 
     還沒在執行（開機任務還在跑，或任務失敗）就保留記錄，下一輪再看；
     機器已不在 PVE 上也移除記錄，免得永遠留著。
     """
+    intended_stop = _pending_boot_auto_stop_at(spec=spec, grace=grace)
+    now = _utc_now()
+    if intended_stop is not None and intended_stop <= now:
+        # 時段已經過去：寫舊的 auto_stop_at 會讓 process_auto_stops 馬上
+        # 把使用者之後自己開起來的機器關掉，直接丟掉記錄、不動機器。
+        logger.info(
+            "Scheduled boot finalize: dropping expired pending boot "
+            "vmid=%s (auto_stop_at=%s already past)",
+            vmid,
+            intended_stop,
+        )
+        return True
+    if intended_stop is None and now - pending_since >= PENDING_BOOT_FINALIZE_MAX_AGE:
+        # 沒有時段結束可以判斷過期：從逾時那刻起超過保留上限就丟掉，
+        # 不讓記錄無限期追一台早就開起來的機器。
+        logger.info(
+            "Scheduled boot finalize: dropping stale pending boot vmid=%s "
+            "recorded at %s",
+            vmid,
+            pending_since,
+        )
+        return True
     try:
         info = _resource_info(vmid=vmid)
     except Exception:
@@ -856,27 +932,52 @@ def _finalize_one_pending_boot(
                 ttl_seconds=operation_lease_service.DEFAULT_TTL_SECONDS,
             ):
                 operation_lease_service.ensure_current_owner(session, vmid)
+                if mining_guard.is_held(session, vmid):
+                    # 被挖礦事件扣住的機器只有管理員能開，排程的收尾不該
+                    # 把它寫成 onboot=1；丟掉記錄，之後的管理員操作自己處理。
+                    logger.info(
+                        "Scheduled boot finalize: vmid=%s held by mining "
+                        "incident; dropping pending boot",
+                        vmid,
+                    )
+                    return True
+                if gpu_change_guard.is_applying(session, vmid):
+                    logger.info(
+                        "Scheduled boot finalize: GPU change applying "
+                        "vmid=%s; retrying next round",
+                        vmid,
+                    )
+                    return False
+                current = resource_repo.get_resource_by_vmid(
+                    session=session, vmid=vmid
+                )
+                if current is None:
+                    # 資源列已不在（含進了資源回收桶）：機器要留在關機
+                    # 狀態，不寫 onboot=1，記錄直接丟掉。
+                    logger.info(
+                        "Scheduled boot finalize: resource vmid=%s no "
+                        "longer exists; dropping pending boot",
+                        vmid,
+                    )
+                    return True
                 if spec.resource_type == "lxc":
                     from app.services.resource import resource_service
 
+                    # 金鑰與密碼是 best-effort：沒有待套用的密碼、或資料庫
+                    # 沒有平台公鑰時函式回 False 是第一次開機之後的正常
+                    # 狀態（失敗時函式自己已記 WARNING、待套用密碼留到下次
+                    # 開機），不看回傳值，照樣補 onboot 與自動關機。
                     with Session(engine) as lxc_session:
-                        key_ok = resource_service.ensure_lxc_platform_key(
+                        resource_service.ensure_lxc_platform_key(
                             session=lxc_session,
                             node=actual_node,
                             vmid=vmid,
                         )
-                        password_ok = resource_service.ensure_lxc_login_password(
+                        resource_service.ensure_lxc_login_password(
                             session=lxc_session,
                             node=actual_node,
                             vmid=vmid,
                         )
-                    if key_ok is False or password_ok is False:
-                        logger.warning(
-                            "Scheduled boot finalize for vmid=%s did not "
-                            "complete the LXC setup; retrying next round",
-                            vmid,
-                        )
-                        return False
                 if proxmox_service.sync_onboot(
                     actual_node, vmid, spec.resource_type, "start"
                 ) is False:
@@ -886,22 +987,17 @@ def _finalize_one_pending_boot(
                         vmid,
                     )
                     return False
-                if spec.window_end is not None:
-                    auto_stop_at = (
-                        spec.window_end
-                        if spec.grace_already_in_window
-                        else spec.window_end + grace
-                    )
-                    if (
-                        spec.preserve_auto_stop_at is not None
-                        and spec.preserve_auto_stop_at > auto_stop_at
-                    ):
-                        auto_stop_at = spec.preserve_auto_stop_at
+                if intended_stop is not None:
+                    current_stop = getattr(current, "auto_stop_at", None)
+                    if current_stop is not None and current_stop > intended_stop:
+                        # 這一分鐘內使用者可能已延長：現值較晚就保留，
+                        # 不要用時段結束縮短它。
+                        return True
                     with Session(engine) as stop_session:
                         resource_repo.set_auto_stop(
                             session=stop_session,
                             vmid=vmid,
-                            auto_stop_at=auto_stop_at,
+                            auto_stop_at=intended_stop,
                             auto_stop_reason="window_grace",
                         )
         return True
@@ -957,11 +1053,25 @@ _auto_stop_next_vmid: int | None = None
 # 只存在排程器行程記憶體：行程重啟頂多讓寬限期重算一次。
 _shutdown_requested_at: dict[tuple[int, datetime | None], float] = {}
 
-# 開機逾時、還欠收尾的機器：vmid → (開機規格，實際節點)。開機任務已
-# 送出但等不及結束，LXC 金鑰／密碼與 onboot=1 還沒做；下一輪看到機器
-# 在執行時補完，補完才移除。只存在排程器行程記憶體：行程重啟頂多讓
-# 這次開機的收尾延到下一次開機。
-_pending_boot_finalize: dict[int, tuple[_BootSpec, str, timedelta]] = {}
+# 開機逾時、還欠收尾的機器：vmid → (開機規格，實際節點，寬限，逾時那刻)。
+# 開機任務已送出但等不及結束，LXC 金鑰／密碼與 onboot=1 還沒做；下一輪
+# 看到機器在執行時補完，補完才移除。只存在排程器行程記憶體：行程重啟
+# 頂多讓這次開機的收尾延到下一次開機。
+_pending_boot_finalize: dict[
+    int, tuple[_BootSpec, str, timedelta, datetime]
+] = {}
+
+# 沒有時段結束可判斷過期時，待補記錄從逾時那刻起的保留上限；超過就
+# 丟掉，不讓記錄無限期追一台早就開起來的機器。
+PENDING_BOOT_FINALIZE_MAX_AGE = timedelta(minutes=10)
+
+# 待補開機收尾每輪的總時間上限：超過就把剩下的留給下一輪，下一輪從
+# 第一台沒處理到的機器開始（見 ``_pending_boot_next_vmid``），不讓前面的
+# 機器每輪都先耗光時間。
+FINALIZE_PENDING_BOOT_BUDGET_SECONDS = 30.0
+
+# 上一輪因每輪總時間上限被留下的第一台待補機器的 vmid；全部處理完為 None。
+_pending_boot_next_vmid: int | None = None
 
 # cluster/resources 由 pvestatd 約每 10 秒更新一次，回報的 uptime 可能比實際
 # 少幾秒；判斷「關機後又被開回來」時預留這段誤差，避免把送出關機前幾秒才

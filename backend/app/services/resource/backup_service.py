@@ -42,6 +42,7 @@ from app.models.task_record import TaskRecord, TaskRecordStatus
 from app.repositories import governance as governance_repo
 from app.repositories import mining as mining_repo
 from app.repositories import resource as resource_repo
+from app.services.network import block_rule_policy
 from app.services.proxmox import proxmox_service
 from app.services.resource import operation_lease_service, reset_service
 from app.services.resource._guest_helpers import GuestType, resource_type
@@ -782,12 +783,13 @@ def run_restore_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, A
 
 
 def _firewall_rule_key(rule: dict[str, Any]) -> tuple[tuple[str, str], ...]:
-    """規則的身分：除位置與整份規則 digest 以外的全部欄位（值統一成字串比對）。"""
+    """規則的身分：除 PVE 讀取時附上的欄位與值為 None 的欄位以外的全部欄位
+    （值統一成字串比對）。IP 來源或目的的規則讀回來會多一個推算的
+    ``ipversion``，不可拿它當成規則內容，否則同一條規則會被當成兩條。"""
     return tuple(
         sorted(
             (str(key), str(value).strip())
-            for key, value in rule.items()
-            if key not in ("pos", "digest")
+            for key, value in block_rule_policy.rule_content(rule).items()
         )
     )
 
@@ -819,9 +821,9 @@ def _capture_pre_restore_firewall_rules(
 
     captured: list[dict[str, Any]] = []
     for rule in sorted(rules, key=_sort_key):
-        captured.append(
-            {key: value for key, value in rule.items() if key not in ("pos", "digest")}
-        )
+        # 去掉 PVE 讀取時附上的欄位（pos、digest、ipversion、errors）與
+        # 值為 None 的欄位：這些欄位送不回新增規則的 API，記下來也補不回。
+        captured.append(block_rule_policy.rule_content(rule))
     return captured, None
 
 
@@ -901,7 +903,9 @@ def _restore_firewall_snapshot(
             present_counts[key] -= 1
             continue
         try:
-            api.rules.post(**dict(rule))
+            # 送出前再過濾一次：逾時收尾用的規則可能來自升版前寫進圍欄的
+            # JSON，仍帶 ipversion 等讀取時附上的欄位；值為 None 的也不要送。
+            api.rules.post(**block_rule_policy.rule_content(rule))
         except Exception as exc:
             logger.error(
                 "VM %s: 補回還原前防火牆規則失敗: %s", vmid, exc, exc_info=True

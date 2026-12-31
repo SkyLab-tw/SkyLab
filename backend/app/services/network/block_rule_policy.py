@@ -73,17 +73,23 @@ def is_enabled(rule: Mapping[str, Any]) -> bool:
     return True if value is None else bool(int(value))
 
 
+def rule_content(rule: Mapping[str, Any]) -> dict[str, Any]:
+    """規則真正寫得進去的內容：去掉 PVE 讀取時附上的欄位與值為 None 的欄位。
+
+    這些欄位（``pos``、``digest``、PVE 依來源或目的 IP 推算的 ``ipversion``、
+    讀取錯誤的 ``errors``）只在讀取時出現，新增規則的 API 不接受：原樣送回
+    會被 PVE 回 400，所以要寫回 PVE 的規則一律先過這裡。
+    """
+    return {
+        k: v for k, v in rule.items() if k not in _VOLATILE_FIELDS and v is not None
+    }
+
+
 def same_rule(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
     """是不是同一條規則：只比寫得進去的內容，不比位置、digest 與 PVE 推算的欄位。"""
-
-    def content(rule: Mapping[str, Any]) -> dict[str, str]:
-        return {
-            k: str(v)
-            for k, v in rule.items()
-            if k not in _VOLATILE_FIELDS and v is not None
-        }
-
-    return content(left) == content(right)
+    return {
+        k: str(v) for k, v in rule_content(left).items()
+    } == {k: str(v) for k, v in rule_content(right).items()}
 
 
 def _networks(value: str | None) -> list[_Network] | None:
@@ -206,5 +212,6 @@ __all__ = [
     "merge_rule",
     "next_block_lift",
     "next_block_move",
+    "rule_content",
     "same_rule",
 ]

@@ -7,6 +7,7 @@ import subprocess
 import sys
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +18,7 @@ from app.ai.teacher_judge.deterministic_compiler import (
     missing_execution_location,
 )
 from app.ai.teacher_judge.schemas import TeacherJudgeRubricAnalysis
+from app.ai.teacher_judge.script_policy import check_script_policy
 
 
 def analysis_for(argv):
@@ -159,11 +161,29 @@ def test_implicit_directory_or_default_key_requires_explicit_location(argv):
     ["lsof", "+D", "/srv/project"],
     ["dig", "-t", "A", "example.org"],
     ["curl", "-H", "X-Trace: sample", "http://localhost"],
+    ["apt", "show", "nginx:amd64"],
+    ["apt-cache", "show", "nginx:amd64"],
+    ["apt", "list", "libc6:amd64"],
+    ["apt", "list", "nginx/stable"],
+    ["dnf", "list", "kernel-1:5.0"],
 ])
 def test_non_path_values_and_independent_queries_are_not_mistaken_for_paths(argv):
     assert missing_execution_location({"type": "command", "argv": argv}) == []
     _, policy, _, _ = compile_check_plan(analysis_for(argv), target_node_key="linux")
     assert policy["approved"] is True
+
+
+@pytest.mark.parametrize("argv", [
+    ["apt", "show", "/srv/pkg"],
+    ["apt", "show", "./pkg"],
+    ["pip", "show", "./pkg"],
+    ["dnf", "list", "http://10.0.0.5/x"],
+    ["npm", "view", "user/repo"],
+    ["npm", "view", "pkg:1.0"],
+])
+def test_package_positionals_reject_urls_paths_and_npm_colon_or_slash(argv):
+    with pytest.raises(CheckPlanContractError):
+        compile_check_plan(analysis_for(argv), target_node_key="linux")
 
 
 @pytest.mark.parametrize("argv", [
@@ -251,3 +271,150 @@ def test_git_safe_directory_wildcard_handles_different_owner(tmp_path, scope):
         "git", "-c", "safe.directory=*", "-C", str(scope_path),
         "rev-parse", "--show-toplevel",
     ]
+
+
+def test_git_check_script_passes_script_policy():
+    script, policy, _, _ = compile_check_plan(
+        analysis_for(["git", "-C", "/srv/project", "status"]),
+        target_node_key="linux",
+    )
+    assert policy["approved"] is True
+    assert check_script_policy(script)["approved"] is True
+
+
+def _load_generated_script_namespace(script):
+    namespace = {"__name__": "generated_script"}
+    exec(script, namespace)
+    return namespace
+
+
+def _make_fake_git(fake_bin):
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    fake_git.write_text(
+        "#!/bin/sh\n"
+        "if [ -n \"$SUDO_UID\" ]; then\n"
+        "  echo \"SUDO_UID=$SUDO_UID\"\n"
+        "else\n"
+        "  echo \"SUDO_UID_UNSET\"\n"
+        "fi\n"
+        "echo \"ARGV:$*\"\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+
+
+def _repo_owner_fake_stat(repo, owner_uid, *, git_dirs=None):
+    """假的 os.stat：只有 git_dirs（預設 repo 本身）含有 .git，其餘目錄 stat 回 owner_uid。"""
+    def fake_stat(path):
+        path_str = str(path)
+        if path_str.endswith(".git"):
+            if os.path.dirname(path_str) in (git_dirs if git_dirs is not None else {str(repo)}):
+                return SimpleNamespace(st_uid=owner_uid)
+            raise OSError(f"no .git at {path_str}")
+        return SimpleNamespace(st_uid=owner_uid)
+    return fake_stat
+
+
+@pytest.mark.skipif(os.name != "posix", reason="fork 只在 POSIX 執行端使用")
+@pytest.mark.parametrize("owner_uid", [1000, 0])
+def test_git_sets_sudo_uid_for_non_root_repo_owner(tmp_path, monkeypatch, owner_uid):
+    """以 root 執行時，儲存庫擁有者不是 root 才帶 SUDO_UID 給子程序。"""
+    fake_bin = tmp_path / "bin"
+    _make_fake_git(fake_bin)
+    repository = tmp_path / "student project"
+    repository.mkdir()
+    monkeypatch.setenv(
+        "PATH", str(fake_bin) + os.pathsep + os.environ.get("PATH", "")
+    )
+    monkeypatch.delenv("SUDO_UID", raising=False)
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(
+        os, "stat", _repo_owner_fake_stat(repository, owner_uid)
+    )
+    script, _, _, _ = compile_check_plan(
+        analysis_for(["git", "-C", str(repository), "status"]),
+        target_node_key="linux",
+    )
+    namespace = _load_generated_script_namespace(script)
+    # 編譯器注入的 -c safe.directory=* 也要保留
+    result = namespace["run_command"](
+        ["git", "-c", "safe.directory=*", "-C", str(repository), "status"], timeout=10
+    )
+    assert result["returncode"] == 0, result
+    if owner_uid:
+        assert f"SUDO_UID={owner_uid}" in result["stdout"]
+    else:
+        assert "SUDO_UID_UNSET" in result["stdout"]
+    assert "ARGV:-c safe.directory=* -C" in result["stdout"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="fork 只在 POSIX 執行端使用")
+def test_git_config_read_also_uses_sudo_uid(tmp_path, monkeypatch):
+    """git config 讀取也要帶 SUDO_UID，否則舊版 git 會誤判沒有設定。"""
+    fake_bin = tmp_path / "bin"
+    _make_fake_git(fake_bin)
+    repository = tmp_path / "student project"
+    repository.mkdir()
+    monkeypatch.setenv(
+        "PATH", str(fake_bin) + os.pathsep + os.environ.get("PATH", "")
+    )
+    monkeypatch.delenv("SUDO_UID", raising=False)
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(os, "stat", _repo_owner_fake_stat(repository, 1000))
+    script, _, _, _ = compile_check_plan(
+        analysis_for(["git", "-C", str(repository), "config", "--get", "remote.origin.url"]),
+        target_node_key="linux",
+    )
+    namespace = _load_generated_script_namespace(script)
+    result = namespace["run_command"](
+        [
+            "git", "-c", "safe.directory=*", "-C", str(repository),
+            "config", "--get", "remote.origin.url",
+        ],
+        timeout=10,
+    )
+    assert result["returncode"] == 0, result
+    assert "SUDO_UID=1000" in result["stdout"]
+    assert "config --get remote.origin.url" in result["stdout"]
+
+
+def test_git_repo_owner_uid_finds_repo_root(tmp_path, monkeypatch):
+    """找擁有者：從 -C／--git-dir／--work-tree 往上找第一個含 .git 的目錄。"""
+    repository = tmp_path / "project"
+    subdir = repository / "src" / "deep"
+    subdir.mkdir(parents=True)
+    script, _, _, _ = compile_check_plan(
+        analysis_for(["git", "-C", str(repository), "status"]),
+        target_node_key="linux",
+    )
+    namespace = _load_generated_script_namespace(script)
+    owner_uid = namespace["_git_repo_owner_uid"]
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(os, "stat", _repo_owner_fake_stat(repository, 1000))
+    assert owner_uid(["git", "-C", str(repository), "status"]) == 1000
+    assert owner_uid(["git", f"-C{repository}", "status"]) == 1000
+    assert owner_uid(["git", "-C", str(subdir), "status"]) == 1000
+    assert owner_uid(["git", "--git-dir=" + str(repository), "status"]) == 1000
+    assert owner_uid(["git", "--work-tree", str(subdir), "status"]) == 1000
+    # 找不到 .git 時用指定的路徑本身
+    monkeypatch.setattr(
+        os, "stat", _repo_owner_fake_stat(repository, 1000, git_dirs=set())
+    )
+    assert owner_uid(["git", "-C", str(subdir), "status"]) == 1000
+    # 不是 root、不是 git、路徑不存在時回傳 None，照原本執行讓 git 自己回報
+    monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+    assert owner_uid(["git", "-C", str(repository), "status"]) is None
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    assert owner_uid(["ls", str(repository)]) is None
+    def _missing(path):
+        raise OSError("missing")
+    monkeypatch.setattr(os, "stat", _missing)
+    assert owner_uid(["git", "-C", str(repository), "status"]) is None
+
+
+
+
+
+

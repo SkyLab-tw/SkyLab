@@ -316,7 +316,7 @@ def _install_fake_ping_executable(
         f"#!{sys.executable}\n"
         "import json, sys\n"
         f"with open({str(calls_path)!r}, 'a', encoding='utf-8') as handle:\n"
-        "    handle.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "    handle.write(json.dumps(['ping', *sys.argv[1:]]) + '\\n')\n"
         "args = sys.argv[1:]\n"
         "host = args[-1]\n"
         f"assert host == {PEER_IP!r}, host\n"

@@ -1421,9 +1421,12 @@ def _is_template_guest(
     """這筆是不是範本母機：PVE 的 template 旗標，或平台範本且連線也對得上。
 
     平台範本以 (vmid, 連線) 認：同號的一般機器在別條連線上不是範本，
-    母機搬到同叢集的另一台節點仍是範本。只有一條連線時節點查不到
-    歸屬也不用擔心誤認（不會有別條連線的同號機器）；多條連線而
-    登錄節點查不到歸屬時退回節點名稱比對。
+    母機搬到同叢集的另一台節點仍是範本。登錄節點都查得到歸屬連線時，
+    這條連線不在歸屬集合裡就是確定是別條連線的同號機器，不可再用
+    單連線或節點名稱的退路放行；只有登錄節點查不到歸屬（歸屬集合含
+    ``None``）時才退回：只有一條連線時視為相符（不會有別條連線的
+    同號機器），多條連線時比節點名稱。還沒有連線資料的單連線部署
+    （``connection_key`` 為 ``None``）維持視為相符。
     """
     if vm.get("template") == 1:
         return True
@@ -1433,8 +1436,13 @@ def _is_template_guest(
         return False
     if vmid not in platform_connections:
         return False
-    if connection_key in platform_connections[vmid]:
+    owners = platform_connections[vmid]
+    if connection_key in owners:
         return True
+    if connection_key is None:
+        return True
+    if None not in owners:
+        return False
     if single_connection:
         return True
     node = vm.get("node")
@@ -1453,9 +1461,11 @@ def find_vm_template(template_id: int) -> dict[str, Any]:
         raise NotFoundError(f"VM template {template_id} not found")
     platform_nodes = _platform_template_nodes()
     platform_connections = _platform_template_connections(platform_nodes)
+    # 單連線要看設定裡的連線數，不看這次答得上來的連線數：一條連線
+    # 斷線時清單只剩一條，不代表平台只有一條連線。
+    single_connection = len(_connection_keys()) <= 1
 
     def _matches(listed: list[tuple[int | None, list[dict]]]) -> list[dict]:
-        single_connection = len({key for key, _vms in listed}) <= 1
         return [
             vm
             for key, vms in listed
@@ -2774,7 +2784,9 @@ def get_vm_templates() -> list[dict[str, Any]]:
     platform_connections = _platform_template_connections(platform_nodes)
     trashed = trashed_template_vmids()
     listed = _raw_vms_by_connection()
-    single_connection = len({key for key, _vms in listed}) <= 1
+    # 單連線要看設定裡的連線數，不看這次答得上來的連線數（一條連線
+    # 斷線時清單只剩一條，不代表平台只有一條連線）。
+    single_connection = len(_connection_keys()) <= 1
     candidates: list[dict[str, Any]] = []
     for key, vms in listed:
         for vm in _in_own_pool(key, vms):

@@ -871,6 +871,30 @@ def rebuild_reserved_assignments(
     reserved_so_far: list[VMRequest] = []
     selections: dict[uuid.UUID, CurrentPlacementSelection] = {}
 
+    # 整批重排共用同一份叢集快照：選點迴圈包在 cluster_state_scope 裡，
+    # 範圍內第一次選點才讀 PVE，之後的申請重用同一份，避免每張申請各
+    # 讀一次卻看到不同快照；全部已建好時迴圈不會呼叫 load_cluster_state，
+    # 就不會讀取 PVE。
+    with placement_support.cluster_state_scope():
+        return _rebuild_reserved_assignments_loop(
+            session=session,
+            ordered_requests=ordered_requests,
+            original_nodes=original_nodes,
+            cohort_ids=cohort_ids,
+            reserved_so_far=reserved_so_far,
+            selections=selections,
+        )
+
+
+def _rebuild_reserved_assignments_loop(
+    *,
+    session: Session,
+    ordered_requests: list[VMRequest],
+    original_nodes: dict[uuid.UUID, str | None],
+    cohort_ids: set[uuid.UUID],
+    reserved_so_far: list[VMRequest],
+    selections: dict[uuid.UUID, CurrentPlacementSelection],
+) -> dict[uuid.UUID, CurrentPlacementSelection]:
     for index, request in enumerate(ordered_requests):
         # 已建立的 VM/LXC 不再重新指派節點，也不進 reserved_so_far：機器已
         # 存在，節點即時用量裡本來就含它，再當成預留扣一次會雙重計算。

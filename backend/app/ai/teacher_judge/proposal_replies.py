@@ -284,11 +284,19 @@ def dedupe_rejected_ops_keep_latest(
 
 def dedupe_tool_outcomes_keep_latest(
     tool_outcomes: list[dict[str, Any]],
+    *,
+    existing_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Collapse duplicate tool outcome lines, keeping the latest per title.
+    """Collapse duplicate tool outcome lines, keeping the latest per item.
 
     Only ``rejected``/``duplicate`` entries are collapsed; ``staged``/``read``
     entries keep their original order because they represent distinct outcomes.
+    Entries for items already in the checklist (``existing_ids``) are keyed
+    by item id, the correct identity even when another item shares its title;
+    other ids (a create attempt mints a fresh id per retry) are keyed by
+    normalized title so retries collapse into one. When ``existing_ids`` is
+    not given, every entry with an id is keyed by id: that never merges
+    distinct items, at the cost of not collapsing create retries.
     """
     latest_index_by_key: dict[str, int] = {}
     result: list[dict[str, Any]] = []
@@ -300,11 +308,15 @@ def dedupe_tool_outcomes_keep_latest(
         if status not in {"rejected", "duplicate"}:
             result.append(entry)
             continue
-        key = normalized_title_key(entry.get("title"))
-        if not key:
-            result.append(entry)
-            continue
-        key = f"{status}:{key}"
+        item_id = str(entry.get("item_id") or "").strip()
+        if item_id and (existing_ids is None or item_id in existing_ids):
+            key = f"{status}:id:{item_id}"
+        else:
+            title_key = normalized_title_key(entry.get("title"))
+            if not title_key:
+                result.append(entry)
+                continue
+            key = f"{status}:title:{title_key}"
         if key in latest_index_by_key:
             result[latest_index_by_key[key]] = entry
         else:

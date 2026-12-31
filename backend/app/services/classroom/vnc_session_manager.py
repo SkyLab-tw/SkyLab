@@ -96,6 +96,9 @@ class ClassroomSession:
     started_by: uuid.UUID
     controller_user_id: uuid.UUID | None
     subscriber_count: int
+    # 目前訂閱者的使用者 id（同一人多條連線只算一次）；只供內部判斷
+    # 「還有別人」，不放進 API 回應
+    subscriber_user_ids: frozenset[uuid.UUID] = frozenset()
 
 
 @dataclass
@@ -204,6 +207,9 @@ class _SessionState:
             started_by=self.started_by,
             controller_user_id=self.controller_user_id,
             subscriber_count=len(self.subscribers),
+            subscriber_user_ids=frozenset(
+                subscriber.user_id for subscriber in self.subscribers.values()
+            ),
         )
 
 

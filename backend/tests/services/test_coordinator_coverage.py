@@ -567,6 +567,41 @@ def test_adopt_config_unreadable_defers(monkeypatch) -> None:
         )
 
 
+def test_adopt_get_config_resource_exception_defers(monkeypatch) -> None:
+    # 走真實的 _machine_fully_configured：get_config 拋 proxmoxer 的
+    # ResourceException（PVE API 失敗）時，要視為暫時性錯誤得到
+    # _AdoptTransient，而且不要刪機器（cleanup_failed_resource 不呼叫）。
+    from proxmoxer.core import ResourceException
+
+    cleaned: list[tuple] = []
+    monkeypatch.setattr(
+        coordinator.scheduling_support,
+        "find_existing_resource_for_request",
+        lambda **kw: {"vmid": "321", "node": "pve2"},
+    )
+    monkeypatch.setattr(
+        coordinator.resource_repo,
+        "get_allocated_ip_address",
+        lambda **kw: "10.0.0.9",
+    )
+
+    def _get_config(*_args, **_kwargs):
+        raise ResourceException(500, "Internal Server Error", "node unreachable")
+
+    monkeypatch.setattr(coordinator.proxmox_service, "get_config", _get_config)
+    monkeypatch.setattr(
+        coordinator.provisioning_service,
+        "cleanup_failed_resource",
+        lambda *a, **k: cleaned.append(a) or True,
+    )
+
+    with pytest.raises(coordinator._AdoptTransient):
+        coordinator._adopt_existing_resource(
+            session=_FakeSession(), request=_request()
+        )
+    assert cleaned == []
+
+
 # ---------------------------------------------------------------------------
 # _provision_new_resource
 # ---------------------------------------------------------------------------

@@ -22,6 +22,7 @@ from app.ai.teacher_judge import (
 from app.ai.teacher_judge.prompt import (
     CHAT_CHECK_STEP_CONTRACT_INSTRUCTION,
     CHAT_PROPOSAL_SYSTEM_TEMPLATE,
+    CHAT_SYSTEM_TEMPLATE,
     FINALIZER_CHECK_PLAN_CONTRACT_INSTRUCTION,
     SITUATION_REFINE,
 )
@@ -169,8 +170,33 @@ async def test_chat_prompt_has_each_section_once_without_fill_vocabulary(
 
 
 def test_chat_prompt_limits_tool_calls_per_round() -> None:
-    assert "每一輪最多呼叫 3 個工具" in CHAT_PROPOSAL_SYSTEM_TEMPLATE
+    # 上限只管寫入工具；唯讀的 list/get 可在同一輪一次讀取多個項目，
+    # 全表潤飾時每個項目都要先讀再改，讀取不該被算進寫入的 3 個名額。
+    assert (
+        "每一輪最多呼叫 3 個 create_checklist_item 或 edit_checklist_item"
+        in CHAT_PROPOSAL_SYSTEM_TEMPLATE
+    )
+    assert (
+        "list_checklist 與 get_checklist_item 不受此限"
+        in CHAT_PROPOSAL_SYSTEM_TEMPLATE
+    )
+    assert "可在同一輪一次讀取多個項目" in CHAT_PROPOSAL_SYSTEM_TEMPLATE
+    assert "每一輪最多呼叫 3 個工具" not in CHAT_PROPOSAL_SYSTEM_TEMPLATE
     assert "在同一輪一起呼叫工具" not in CHAT_PROPOSAL_SYSTEM_TEMPLATE
+
+
+def test_chat_system_prompt_write_limit_exempts_read_tools() -> None:
+    # 與提案提示詞相同：寫入工具每輪最多 3 個，唯讀工具不受限。
+    assert (
+        "每一輪最多呼叫 3 個 create_checklist_item 或 edit_checklist_item"
+        in CHAT_SYSTEM_TEMPLATE
+    )
+    assert (
+        "list_checklist 與 get_checklist_item 不受此限"
+        in CHAT_SYSTEM_TEMPLATE
+    )
+    assert "可在同一輪一次讀取多個項目" in CHAT_SYSTEM_TEMPLATE
+    assert "每一輪最多呼叫 3 個工具" not in CHAT_SYSTEM_TEMPLATE
 
 
 def test_chat_check_step_example_uses_returncode_for_is_active() -> None:

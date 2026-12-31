@@ -555,6 +555,38 @@ def test_dedupe_rejected_ops_keeps_existing_items_with_minted_looking_ids() -> N
     assert kept == [first, second]
 
 
+def test_dedupe_tool_outcomes_keeps_same_title_distinct_existing_items() -> None:
+    outcomes = [
+        {"status": "rejected", "item_id": "web", "title": "服務狀態"},
+        {"status": "rejected", "item_id": "db", "title": "服務狀態"},
+    ]
+    # Both ids are in the checklist, so the same title must not merge
+    # two distinct items in the tool outcome list.
+    kept = proposal_replies.dedupe_tool_outcomes_keep_latest(
+        outcomes, existing_ids={"web", "db"}
+    )
+    assert kept == outcomes
+    # Retrying the same existing item keeps only the latest outcome.
+    retried = [
+        {"status": "rejected", "item_id": "web", "title": "服務狀態", "n": 1},
+        {"status": "rejected", "item_id": "web", "title": "服務狀態", "n": 2},
+    ]
+    kept = proposal_replies.dedupe_tool_outcomes_keep_latest(
+        retried, existing_ids={"web"}
+    )
+    assert len(kept) == 1 and kept[0]["n"] == 2
+    # Create retries mint a fresh id each time and neither is in the
+    # checklist, so they still collapse by title into one entry.
+    creates = [
+        {"status": "rejected", "item_id": "item-aaaaaaaa", "title": "新檢查", "n": 1},
+        {"status": "rejected", "item_id": "item-bbbbbbbb", "title": "新檢查", "n": 2},
+    ]
+    kept = proposal_replies.dedupe_tool_outcomes_keep_latest(
+        creates, existing_ids=set()
+    )
+    assert len(kept) == 1 and kept[0]["n"] == 2
+
+
 def test_title_coverage_ignores_tokens_shared_with_established_items() -> None:
     reply = "已把 nginx 服務狀態整理成提案。"
     assert proposal_replies._title_covered_by_reply(reply, "nginx 設定檔內容") is True

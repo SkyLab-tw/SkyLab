@@ -56,7 +56,7 @@ _CMD_POS = (
 )
 # 管線（或分隔符）後面的 shell：可帶 sudo／env 等前綴與路徑前綴；
 # 結尾的 \b 避免把 sha256sum、shuf 等以 sh 開頭的指令誤判成 shell。
-_SHELL_AFTER = rf"{_PREFIXES}{_PATH_PREFIX}(ba)?sh\b"
+_SHELL_AFTER = rf"{_PREFIXES}{_PATH_PREFIX}(?:bash|sh|dash|ash|zsh|ksh)\b"
 
 _BLACKLIST_RULES: list[tuple[str, str]] = [
     # (pattern, 中文說明)
@@ -64,20 +64,15 @@ _BLACKLIST_RULES: list[tuple[str, str]] = [
     # 或短選項：rm -r -f、rm --recursive --force 與 rm -rf 效果相同。
     (
         r"(?<![\w.-])rm\b"
-        r"(?=[^;&|\n]*?(?:\s-[a-zA-Z]*[rR][a-zA-Z]*(?=\s|;|&|\||\)|'|$)|\s--recursive\b))"
-        r"(?=[^;&|\n]*?(?:\s-[a-zA-Z]*f[a-zA-Z]*(?=\s|;|&|\||\)|'|$)|\s--force\b))",
+        r"(?=[^;&|\n]*?(?:\s-[a-zA-Z]*[rR][a-zA-Z]*(?![\w-])|\s--recursive\b))"
+        r"(?=[^;&|\n]*?(?:\s-[a-zA-Z]*f[a-zA-Z]*(?![\w-])|\s--force\b))",
         "遞迴強制刪除（rm -rf）",
     ),
     (r"\bmkfs\b", "格式化磁碟（mkfs）"),
     (r"\bdd\b.+of=/dev/", "磁碟覆寫（dd ... of=/dev/）"),
-    (
-        rf"{_CMD_POS}{_PATH_PREFIX}(?:shutdown|reboot|halt|poweroff)\b"
-        rf"|{_CMD_POS}{_PATH_PREFIX}init\s+[06]\b"
-        rf"|{_CMD_POS}{_PATH_PREFIX}systemctl\s+(?:--\S+\s+|-[A-Za-z]+\s+)*"
-        rf"(?:reboot|poweroff|halt)\b",
-        "關機或重啟指令",
-    ),
-    (rf"{_CMD_POS}{_PATH_PREFIX}passwd\b", "修改帳號密碼（passwd）"),
+    # 關機／重啟與 passwd 改用全文比對加唯讀寫法判斷，見
+    # _shutdown_passwd_block_reason：列舉包裝指令位置會漏掉
+    # time／setsid／command／doas／su 等等價寫法。
     # ( ) { } | 都是 regex 特殊字元，必須跳脫；允許空白才擋得到 :(){ :|:& };: 這種標準寫法
     (r"([\w:]+)\s*\(\s*\)\s*\{\s*\1\s*\|\s*\1\s*&", "Fork Bomb"),
     # 「/」後面接指令分隔符（; && |）也算對根目錄操作，不能只認字串結尾
@@ -89,7 +84,7 @@ _BLACKLIST_RULES: list[tuple[str, str]] = [
         "停用 SSH 或網路服務",
     ),
     (
-        r"\biptables\s+(?:-F|--flush)\b|\bufw\s+(?:--force\s+)?disable\b"
+        r"\biptables\b[^;&|\n]*?(?:^|\s)(?:-F|--flush)\b|\bufw\s+(?:--force\s+)?disable\b"
         r"|\bufw\s+--force\s+reset\b|\bnft\s+flush\b",
         "清空防火牆規則",
     ),
@@ -177,6 +172,318 @@ _SUDO_VALUED_FLAGS = {
     "--unset",
 }
 
+# 關機／重啟與 passwd 用全文比對：命中後只放行唯讀寫法。
+# 唯讀清單是查紀錄用的指令，這些詞出現在參數位置時不是實際執行。
+_SHUTDOWN_READONLY_COMMANDS = {
+    "getent",
+    "last",
+    "who",
+    "grep",
+    "egrep",
+    "zgrep",
+    "fgrep",
+    "journalctl",
+    "cat",
+    "head",
+    "tail",
+    "ls",
+    "stat",
+    "echo",
+    "which",
+    "type",
+    "wc",
+    "file",
+}
+# 管線後段專用的唯讀指令：只在管線後段放行，管線第一段不放行。
+# 手冊與分頁程式（man／less／more）可以執行外部程式，不列入唯讀清單。
+_PIPELINE_TAIL_READONLY_COMMANDS = {"sort", "uniq", "cut", "tr", "nl", "column"}
+_SHELL_NAMES = {"sh", "bash", "dash", "ash", "zsh", "ksh"}
+_SYSTEMCTL_READONLY_ACTIONS = {
+    "status",
+    "show",
+    "cat",
+    "is-active",
+    "is-enabled",
+    "list-units",
+    "list-unit-files",
+    "list-timers",
+}
+_SHUTDOWN_PATTERN = re.compile(
+    r"\b(?:shutdown|reboot|halt|poweroff)\b|\binit\s+[06]\b", re.IGNORECASE
+)
+_PASSWD_PATTERN = re.compile(r"\bpasswd\s+\w", re.IGNORECASE)
+
+
+def _first_command_word(segment: str) -> tuple[str | None, int]:
+    """取一段的第一個指令字，去掉 sudo／env 與其旗標與路徑前綴。"""
+    tokens = segment.split()
+    index = 0
+    while index < len(tokens) and tokens[index] in {
+        "{",
+        "}",
+        "!",
+        "then",
+        "do",
+        "else",
+        "elif",
+        "if",
+        "(",
+    }:
+        index += 1
+    while index < len(tokens) and tokens[index] in {"sudo", "env"}:
+        index += 1
+        while (
+            index < len(tokens)
+            and tokens[index].startswith("-")
+            and tokens[index] != "-"
+        ):
+            flag = tokens[index]
+            index += 1
+            if "=" in flag:
+                continue
+            if flag.startswith("--"):
+                if flag in _SUDO_VALUED_FLAGS and index < len(tokens) and not tokens[index].startswith("-"):
+                    index += 1
+                continue
+            if re.fullmatch(r"-[A-Za-z]+", flag):
+                chars = flag[1:]
+                if (
+                    chars
+                    and chars[-1] in "ughpU"
+                    and not any(char in "ughpU" for char in chars[:-1])
+                    and index < len(tokens)
+                    and not tokens[index].startswith("-")
+                ):
+                    index += 1
+        if index < len(tokens) and tokens[index] == "--":
+            index += 1
+    if index >= len(tokens):
+        return None, index
+    raw = tokens[index]
+    word = raw
+    if len(word) >= 2 and word[0] in "\"'" and word[-1] == word[0]:
+        word = word[1:-1]
+    word = word.lstrip("\\({").strip("\"'").rsplit("/", 1)[-1]
+    word = word.strip("\"'").rstrip(");")
+    return word, index
+
+
+def _systemctl_action(tokens: list[str], start: int) -> str | None:
+    index = start + 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token.startswith("-") and token != "-":
+            if "=" not in token and token in {"-H", "--host", "-M", "--machine"}:
+                index += 1
+                if index < len(tokens) and not tokens[index].startswith("-"):
+                    index += 1
+                continue
+            index += 1
+            continue
+        return token.strip("\"'").rsplit("/", 1)[-1]
+    return None
+
+
+def _split_command_segments(command: str) -> tuple[list[str], list[bool], bool]:
+    """依分隔符切段，引號內的分隔符不切；回傳 (段, 每個分隔符是否為單一 |, 引號未成對)。"""
+    segments: list[str] = []
+    is_pipe: list[bool] = []
+    start = 0
+    quote: str | None = None
+    index = 0
+    length = len(command)
+    while index < length:
+        char = command[index]
+        if quote is not None:
+            if quote == "'":
+                if char == "'":
+                    quote = None
+            elif char == "\\":
+                index += 2
+                continue
+            elif char == '"':
+                quote = None
+            index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            continue
+        if char == "\\":
+            index += 2
+            continue
+        if char in ";\n":
+            segments.append(command[start:index])
+            is_pipe.append(False)
+            index += 1
+            start = index
+            continue
+        if char == "|":
+            segments.append(command[start:index])
+            if index + 1 < length and command[index + 1] == "|":
+                is_pipe.append(False)
+                index += 2
+            else:
+                is_pipe.append(True)
+                index += 1
+            start = index
+            continue
+        if char == "&":
+            if index + 1 < length and command[index + 1] == "&":
+                segments.append(command[start:index])
+                is_pipe.append(False)
+                index += 2
+                start = index
+                continue
+            # 2>&1、&>/dev/null 這類重導向裡的 & 不是背景分隔符。
+            if (index > 0 and command[index - 1] == ">") or (
+                index + 1 < length and command[index + 1] == ">"
+            ):
+                index += 1
+                continue
+            segments.append(command[start:index])
+            is_pipe.append(False)
+            index += 1
+            start = index
+            continue
+        index += 1
+    segments.append(command[start:])
+    return segments, is_pipe, quote is not None
+
+
+def _parse_redirection_target(segment: str, index: int) -> tuple[str | None, int]:
+    """讀重導向目標，回傳 (目標, 目標結束位置)；沒有目標回 (None, index)。"""
+    if index >= len(segment):
+        return None, index
+    if segment[index] in "'\"":
+        quote = segment[index]
+        end = index + 1
+        while end < len(segment) and segment[end] != quote:
+            end += 1
+        return segment[index + 1 : end], min(end + 1, len(segment))
+    end = index
+    while end < len(segment) and not segment[end].isspace() and segment[end] not in ";|&<>":
+        end += 1
+    return (segment[index:end] or None), end
+
+
+def _has_unsafe_redirection(segment: str) -> bool:
+    """輸出重導向只放行目標為 /dev/null，或 2>&1；其他一律視為寫入。"""
+    index = 0
+    length = len(segment)
+    while index < length:
+        char = segment[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            while index < length and segment[index] != quote:
+                if quote == '"' and segment[index] == "\\":
+                    index += 1
+                index += 1
+            index = min(index + 1, length)
+            continue
+        if char == "&" and index + 1 < length and segment[index + 1] == ">":
+            target_index = index + 1
+            while target_index < length and segment[target_index] == ">":
+                target_index += 1
+            while target_index < length and segment[target_index].isspace():
+                target_index += 1
+            target, index = _parse_redirection_target(segment, target_index)
+            if target != "/dev/null":
+                return True
+            continue
+        if char == ">":
+            fd_start = index
+            while fd_start > 0 and segment[fd_start - 1].isdigit():
+                fd_start -= 1
+            target_index = index
+            while target_index < length and segment[target_index] == ">":
+                target_index += 1
+            if target_index < length and segment[target_index] == "|":
+                target_index += 1
+            while target_index < length and segment[target_index].isspace():
+                target_index += 1
+            if target_index < length and segment[target_index] == "&":
+                # 檔案描述符複製只放行 2>&1。
+                if segment[fd_start:index] != "2" or not (
+                    target_index + 1 < length and segment[target_index + 1] == "1"
+                ):
+                    return True
+                index = target_index + 2
+                continue
+            target, index = _parse_redirection_target(segment, target_index)
+            if target != "/dev/null":
+                return True
+            continue
+        index += 1
+    return False
+
+
+def _shell_c_argument_is_complete(segment: str) -> bool:
+    """-c 的參數只有被完整抓到時才交給遞迴檢查：引號內容，或未加引號且不含反斜線的單一參數。"""
+    for match in _SHELL_C_PATTERN.finditer(segment):
+        quoted, double_quoted, unquoted = match.groups()
+        if quoted is not None or double_quoted is not None:
+            return True
+        if unquoted is not None and "\\" not in unquoted:
+            return True
+    return False
+
+
+def _hit_segment_is_readonly(segment: str, *, in_pipeline_tail: bool = False) -> bool:
+    if "$(" in segment or "`" in segment:
+        return False
+    if "<(" in segment or ">(" in segment:
+        return False
+    if _has_unsafe_redirection(segment):
+        return False
+    word, index = _first_command_word(segment)
+    if word is None:
+        return False
+    if word in _SHELL_NAMES:
+        return _shell_c_argument_is_complete(segment)
+    if word in _SHUTDOWN_READONLY_COMMANDS:
+        return True
+    if in_pipeline_tail and word in _PIPELINE_TAIL_READONLY_COMMANDS:
+        return True
+    if word == "systemctl":
+        return _systemctl_action(segment.split(), index) in _SYSTEMCTL_READONLY_ACTIONS
+    return False
+
+
+def _pattern_hit_blocked(command: str, pattern: re.Pattern[str]) -> bool:
+    segments, is_pipe, unterminated = _split_command_segments(command)
+    if unterminated and pattern.search(command):
+        return True
+    pipeline: list[str] = []
+    pipelines: list[list[str]] = []
+    for segment, pipe_after in zip(segments, [*is_pipe, False], strict=True):
+        pipeline.append(segment)
+        if not pipe_after:
+            pipelines.append(pipeline)
+            pipeline = []
+    if pipeline:
+        pipelines.append(pipeline)
+    for group in pipelines:
+        if not any(pattern.search(segment) for segment in group):
+            continue
+        # 管線只要有一段命中，後段也必須是唯讀指令，否則內容會被執行或寫出。
+        for position, segment in enumerate(group):
+            if not _hit_segment_is_readonly(segment, in_pipeline_tail=position > 0):
+                return True
+    return False
+
+
+def _shutdown_passwd_block_reason(command: str) -> str | None:
+    if _pattern_hit_blocked(command, _SHUTDOWN_PATTERN):
+        return "關機或重啟指令"
+    if _pattern_hit_blocked(command, _PASSWD_PATTERN):
+        return "修改帳號密碼（passwd）"
+    return None
+
 
 def _cron_file_segment_blocked(segment: str) -> bool:
     """判斷含 /etc/cron* 的單一段指令是否應攔截。"""
@@ -231,13 +538,23 @@ def _cron_file_segment_blocked(segment: str) -> bool:
     if index >= len(tokens):
         return True
     command = tokens[index].strip("\"'").rsplit("/", 1)[-1]
-    if command in {"sh", "bash"}:
-        # 交給 shell -c 的遞迴檢查判定內層指令。
-        if index + 1 < len(tokens) and re.match(r"^-[A-Za-z]*c[A-Za-z]*$", tokens[index + 1]):
-            return False
+    if command in _SHELL_NAMES:
+        # 交給 shell -c 的遞迴檢查判定內層指令；旗標可任意排列，
+        # 例如 bash -x -c、sh -e -c，-c 之前可以有其他旗標。
+        cursor = index + 1
+        while cursor < len(tokens) and tokens[cursor].startswith("-") and tokens[cursor] != "-":
+            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", tokens[cursor]):
+                return False
+            cursor += 1
         return True
     if command == "sed":
-        return bool(re.search(r"(?:^|\s)-[A-Za-z]*i(?:\s|$)|--in-place", segment))
+        if re.search(r"(?:^|\s)-[A-Za-z]*i|--in-place", segment):
+            return True
+        # 引號內的腳本含 /etc/cron 時是 w 寫入，不是獨立的檔案參數。
+        for quoted in re.findall(r"'[^']*'|\"[^\"]*\"", segment):
+            if "/etc/cron" in quoted:
+                return True
+        return False
     return command not in _CRON_READONLY_COMMANDS
 
 
@@ -254,8 +571,8 @@ def _cron_file_access_blocked(command: str) -> bool:
 # reboot、passwd、crontab 寫入等危險指令。只抽取 -c 後的第一個引號或
 # 未引號參數，再遞迴檢查；深度上限避免巢狀引號無限遞迴。
 _SHELL_C_PATTERN = re.compile(
-    r"(?<![\w.-])(?:/(?:[A-Za-z0-9_.\-]+/)+)?(?:ba)?sh\b"
-    r"(?:\s+(?:-[A-Za-z]*c[A-Za-z]*|--login|-i|-s))+\s+"
+    r"(?<![\w.-])(?:/(?:[A-Za-z0-9_.\-]+/)+)?(?:bash|sh|dash|ash|zsh|ksh)\b"
+    r"(?:\s+(?:--[\w-]+(?:=\S+)?|-[A-Za-z]+))*?\s+-[A-Za-z]*c[A-Za-z]*\s+"
     r"(?:'([^']*)'|\"([^\"]*)\"|(\S+))"
 )
 
@@ -280,6 +597,12 @@ def _check_command(command: str, *, depth: int) -> GuardResult:
                 allowed=False,
                 reason=f"指令含有危險操作（{desc}），已被安全機制攔截。",
             )
+    shutdown_reason = _shutdown_passwd_block_reason(cmd)
+    if shutdown_reason is not None:
+        return GuardResult(
+            allowed=False,
+            reason=f"指令含有危險操作（{shutdown_reason}），已被安全機制攔截。",
+        )
     if _cron_file_access_blocked(cmd):
         return GuardResult(
             allowed=False,

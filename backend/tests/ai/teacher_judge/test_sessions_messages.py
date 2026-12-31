@@ -1103,6 +1103,31 @@ def test_message_content_redacts_escaped_json_and_secret_key_env() -> None:
     assert "[REDACTED]" in content
 
 
+def test_message_content_redacts_authorization_with_quote_prefixes() -> None:
+    # scheme 前面可能有跳脫引號、f 字串引號、反引號或沒閉合的引號，
+    # 這些前綴連同 scheme 與 token 都要整段遮掉，不能只遮掉 Bearer。
+    cases = (
+        r'{\"Authorization\": \"Bearer eyJabc\"}',
+        "headers={'Authorization': f'Bearer eyJabc'}",
+        "Authorization: `Bearer eyJabc`",
+        'Authorization: "Bearer eyJabc',
+    )
+    for content in cases:
+        redacted = session_service.redact_message_content(content)
+        assert "eyJabc" not in redacted
+        assert "Bearer" not in redacted
+        assert "[REDACTED]" in redacted
+
+
+def test_message_content_redacts_escaped_json_secret_with_space() -> None:
+    # 跳脫引號包住且值含空白時，整段值都要遮掉，不能只遮掉第一個字串片段。
+    redacted = session_service.redact_message_content(r'{\"password\": \"a b\"}')
+
+    assert "a b" not in redacted
+    assert ' b\\"}' not in redacted
+    assert "[REDACTED]" in redacted
+
+
 def test_message_content_authorization_does_not_eat_next_line() -> None:
     # 沒有 scheme 時，值只能吃到行尾，不能把下一行的第一個字當成 scheme 吃掉。
     redacted = session_service.redact_message_content(

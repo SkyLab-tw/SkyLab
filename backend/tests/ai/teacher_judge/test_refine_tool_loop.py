@@ -258,5 +258,14 @@ async def test_truncated_tool_round_retries_once_with_batch_instruction(transpor
     with pytest.raises(VLLMTruncatedError) as exc:
         await refine()
     assert len(requests) == 3
-    assert "每輪最多呼叫 3 個工具" in requests[2]["messages"][-1]["content"]
+    retry_content = requests[2]["messages"][-1]["content"]
+    # 截斷後的分批指示只限制寫入工具，唯讀工具不受限；
+    # 截斷多半是寫入呼叫帶完整 check_steps 造成的，讀取參數很短。
+    assert (
+        "每一輪最多呼叫 3 個 create_checklist_item 或 edit_checklist_item"
+        in retry_content
+    )
+    assert "list_checklist 與 get_checklist_item 不受此限" in retry_content
+    assert "可在同一輪一次讀取多個項目" in retry_content
+    assert "每輪最多呼叫 3 個工具" not in retry_content
     assert getattr(exc.value, "metrics", None) is not None

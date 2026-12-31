@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, create_engine
+from sqlmodel import Session, create_engine, select
 
 from app.core.i18n import t
 from app.exceptions import BadRequestError, ConflictError
@@ -1399,6 +1399,40 @@ def _seed_sqlite_peer(engine, *, active=True, expires_at=None, endpoints=None):
     return peer_id
 
 
+def _seed_sqlite_peer_distinct(
+    engine,
+    *,
+    index: int,
+    active=True,
+    expires_at=None,
+    endpoints=None,
+    revoked_at=None,
+):
+    peer = WireGuardPeer(
+        user_id=uuid.uuid4(),
+        device_id=f"device-{index}",
+        public_key=_public_key(index),
+        tunnel_ip=f"10.250.0.{10 + index}",
+        active=active,
+        expires_at=expires_at,
+        revoked_at=revoked_at,
+    )
+    if endpoints is not None:
+        peer.allowed_endpoints = endpoints
+    with Session(engine) as session:
+        session.add(peer)
+        session.commit()
+        return peer.id
+
+
+def _delete_sqlite_peer(engine, peer_id) -> None:
+    with Session(engine) as session:
+        peer = session.get(WireGuardPeer, peer_id)
+        assert peer is not None
+        session.delete(peer)
+        session.commit()
+
+
 def _mutate_sqlite_peer(engine, peer_id, **changes) -> None:
     with Session(engine) as session:
         peer = session.get(WireGuardPeer, peer_id)
@@ -1614,6 +1648,165 @@ def test_reconcile_active_loop_skips_peer_disconnected_during_targets(
 
     assert sync_calls == []
     assert removed == []
+
+
+def test_reconcile_expired_loop_continues_after_peer_deleted_before_its_turn(
+    monkeypatch,
+) -> None:
+    """清單讀出後第一筆已由另一個 session 刪除：重載失敗要跳過那筆，
+    後面的過期 peer 仍要移除並標成停用，不能整輪中斷。"""
+    engine = _sqlite_wireguard_engine()
+    endpoints = [
+        {"vmid": 101, "name": "", "service": "ssh", "host": "10.10.1.10", "port": 22}
+    ]
+    _seed_sqlite_peer_distinct(
+        engine,
+        index=1,
+        active=True,
+        expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        endpoints=endpoints,
+    )
+    _seed_sqlite_peer_distinct(
+        engine,
+        index=2,
+        active=True,
+        expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        endpoints=endpoints,
+    )
+    real_list_expired = wireguard_service.peer_repo.list_expired_active
+    deleted_ids: list = []
+
+    def deleting_list_expired(*, session, now):
+        peers = real_list_expired(session=session, now=now)
+        assert len(peers) == 2
+        peer_ids = [peer.id for peer in peers]
+        _delete_sqlite_peer(engine, peer_ids[0])
+        deleted_ids.append(peer_ids[0])
+        return peers
+
+    removed: list = []
+    monkeypatch.setattr(wireguard_service, "Session", lambda _engine: Session(engine))
+    monkeypatch.setattr(
+        wireguard_service.peer_repo, "list_expired_active", deleting_list_expired
+    )
+    monkeypatch.setattr(
+        wireguard_service.peer_repo, "list_revoked_before", lambda **_: []
+    )
+    monkeypatch.setattr(
+        wireguard_service.peer_repo, "list_active_unexpired", lambda **_: []
+    )
+    monkeypatch.setattr(
+        wireguard_service,
+        "_remove_gateway_peer",
+        lambda **kwargs: removed.append(kwargs["peer"].id),
+    )
+
+    wireguard_service.reconcile_once()
+
+    assert len(removed) == 1
+    assert removed[0] not in deleted_ids
+    with Session(engine) as session:
+        assert session.get(WireGuardPeer, deleted_ids[0]) is None
+        peer = session.get(WireGuardPeer, removed[0])
+        assert peer is not None
+        assert peer.active is False
+        assert peer.revoked_at is not None
+        assert peer.allowed_endpoints == []
+
+
+def test_reconcile_active_loop_continues_after_peer_deleted_before_its_turn(
+    monkeypatch,
+) -> None:
+    """有效清單讀出後第一筆已由另一個 session 刪除：重載失敗要跳過
+    那筆，後面的 peer 仍要重播，不能整輪中斷。"""
+    engine = _sqlite_wireguard_engine()
+    endpoints = [
+        {"vmid": 101, "name": "", "service": "ssh", "host": "10.10.1.10", "port": 22}
+    ]
+    _seed_sqlite_peer_distinct(
+        engine,
+        index=1,
+        active=True,
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        endpoints=endpoints,
+    )
+    _seed_sqlite_peer_distinct(
+        engine,
+        index=2,
+        active=True,
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        endpoints=endpoints,
+    )
+    real_list_active = wireguard_service.peer_repo.list_active_unexpired
+    deleted_ids: list = []
+
+    def deleting_list_active(*, session, now):
+        peers = real_list_active(session=session, now=now)
+        assert len(peers) == 2
+        peer_ids = [peer.id for peer in peers]
+        _delete_sqlite_peer(engine, peer_ids[0])
+        deleted_ids.append(peer_ids[0])
+        return peers
+
+    sync_calls: list[dict] = []
+    monkeypatch.setattr(wireguard_service, "Session", lambda _engine: Session(engine))
+    monkeypatch.setattr(
+        wireguard_service.peer_repo, "list_expired_active", lambda **_: []
+    )
+    monkeypatch.setattr(
+        wireguard_service.peer_repo, "list_revoked_before", lambda **_: []
+    )
+    monkeypatch.setattr(
+        wireguard_service.peer_repo, "list_active_unexpired", deleting_list_active
+    )
+    monkeypatch.setattr(wireguard_service, "_gateway_state_id", lambda _: "boot-2")
+    monkeypatch.setattr(
+        wireguard_service._reconcile_state, "last_gateway_state_id", "boot-1"
+    )
+    monkeypatch.setattr(wireguard_service, "_resource_targets", lambda **_: [])
+    monkeypatch.setattr(
+        wireguard_service,
+        "_sync_gateway_peer",
+        lambda **kwargs: sync_calls.append(kwargs) or _public_key(9),
+    )
+    monkeypatch.setattr(wireguard_service, "_remove_gateway_peer", lambda **_: None)
+
+    wireguard_service.reconcile_once()
+
+    assert len(sync_calls) == 1
+    with Session(engine) as session:
+        assert session.get(WireGuardPeer, deleted_ids[0]) is None
+        remaining = [
+            peer
+            for peer in session.exec(select(WireGuardPeer)).all()
+            if peer.id not in deleted_ids
+        ]
+        assert len(remaining) == 1
+        assert remaining[0].public_key == sync_calls[0]["public_key"]
+        assert remaining[0].allowed_endpoints == []
+
+
+def test_evict_oldest_revoked_peer_returns_false_when_candidate_deleted() -> None:
+    """候選列在重載前已被另一個 session 刪除：重載失敗要回 False
+    並保留，不可再讀已過期的候選物件拋錯。"""
+    engine = _sqlite_wireguard_engine()
+    peer_id = _seed_sqlite_peer_distinct(
+        engine,
+        index=1,
+        active=False,
+        expires_at=datetime.now(UTC) - timedelta(days=1),
+        revoked_at=datetime.now(UTC) - timedelta(days=1),
+    )
+    with Session(engine) as session:
+        peer = session.get(WireGuardPeer, peer_id)
+        assert peer is not None
+        _delete_sqlite_peer(engine, peer_id)
+        assert (
+            wireguard_service._evict_oldest_revoked_peer(
+                session=session, peers=[peer], locked=False
+            )
+            is False
+        )
 
 
 def test_activate_peer_computes_targets_before_lock_and_holds_lock_until_save(

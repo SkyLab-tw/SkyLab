@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime, time
 import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
+from app.ai.teacher_judge.run_record_service import initialize_targets
 from app.core.i18n import t, translate
 from app.core.request_context import RequestContext, set_request_context
 from app.exceptions import NotFoundError
@@ -1456,15 +1457,36 @@ def test_student_runs_only_use_own_target_records() -> None:
     )
     session.add(script)
     session.commit()
+    # 真實寫入端把班級名單列的 id 寫進 student_id，使用者 id 只在
+    # metadata_json["user"]["id"]；兩種 id 刻意用不同數值。
+    own_enrollment = session.exec(
+        select(TeachingClassStudent).where(
+            TeachingClassStudent.class_id == teaching_class.id,
+            TeachingClassStudent.user_id == student_id,
+        )
+    ).first()
+    assert own_enrollment is not None
+    other_enrollment = TeachingClassStudent(
+        class_id=teaching_class.id, user_id=other_id
+    )
+    session.add(other_enrollment)
+    session.flush()
 
-    def _target_row(run_id, owner_id, status, evidence):
+    def _target_row(run_id, enrollment_id, owner_id, status, evidence):
         return TeacherJudgeRunTarget(
             run_id=run_id,
-            target_key=f"student:{owner_id}:node:web",
-            student_id=str(owner_id),
+            target_key=f"student:{enrollment_id}:node:web",
+            student_id=str(enrollment_id),
             vmid=101,
             node_key="web",
             status="completed",
+            metadata_json={
+                "user": {
+                    "id": str(owner_id),
+                    "email": "student@example.edu",
+                    "full_name": "學生",
+                }
+            },
             result_json={
                 "parsed_result": {
                     "checks": [
@@ -1488,9 +1510,9 @@ def test_student_runs_only_use_own_target_records() -> None:
     session.flush()
     session.add_all(
         [
-            _target_row(own_run.id, student_id, "pass", "自己的證據"),
-            _target_row(own_run.id, other_id, "fail", "別人的證據"),
-            _target_row(other_run.id, other_id, "fail", "只有別人的"),
+            _target_row(own_run.id, own_enrollment.id, student_id, "pass", "自己的證據"),
+            _target_row(own_run.id, other_enrollment.id, other_id, "fail", "別人的證據"),
+            _target_row(other_run.id, other_enrollment.id, other_id, "fail", "只有別人的"),
         ]
     )
     session.commit()
@@ -1505,6 +1527,103 @@ def test_student_runs_only_use_own_target_records() -> None:
     assert assignment.checkpoint_checks["service"].items[0].status == "pass"
     assert assignment.checkpoint_checks["service"].items[0].comment == "自己的證據"
     assert "別人的證據" not in str(assignment.model_dump())
+
+
+def _initialized_target_assignment(mode: str):
+    """用寫入端的 ``initialize_targets`` 從快照建 target，再走學生清單。
+
+    ``mode`` 決定快照裡的 ``student_id``：目前的名單列 id、已不存在的舊
+    名單列 id、或不帶 ``student_id``。使用者 id 一律放在 ``user.id``。
+    """
+    session = _session()
+    student_id, teaching_class = _class_with_student(session)
+    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
+    script = _machine_script(
+        db=session,
+        teaching_class_id=teaching_class.id,
+        session_id=judge.id,
+        set_id=uuid.uuid4(),
+        node="web",
+        item_id="service",
+    )
+    session.add(script)
+    session.commit()
+    enrollment = session.exec(
+        select(TeachingClassStudent).where(
+            TeachingClassStudent.class_id == teaching_class.id,
+            TeachingClassStudent.user_id == student_id,
+        )
+    ).first()
+    assert enrollment is not None
+    if mode == "current_enrollment":
+        student_id_value: str | None = str(enrollment.id)
+    elif mode == "stale_enrollment":
+        student_id_value = str(uuid.uuid4())
+    elif mode == "no_student_id":
+        student_id_value = None
+    else:  # pragma: no cover - 測試參數寫錯
+        raise AssertionError(mode)
+    target: dict = {
+        "vmid": 101,
+        "node_key": "web",
+        "status": "completed",
+        "user": {
+            "id": str(student_id),
+            "email": "student@example.edu",
+            "full_name": "學生",
+        },
+        "parsed_result": {
+            "checks": [{"id": "service", "status": "pass", "evidence": "mine"}]
+        },
+    }
+    if student_id_value is not None:
+        target["student_id"] = student_id_value
+    run = TeacherJudgeScriptRun(
+        artifact_id=script.id,
+        status=TeacherJudgeScriptRunStatus.completed,
+        target_snapshot_json={"targets": [target]},
+    )
+    session.add(run)
+    session.flush()
+    initialize_targets(session, run)
+    session.commit()
+    return list_student_ai_assignments(
+        session, user_id=student_id, class_id=teaching_class.id
+    )[0]
+
+
+def test_student_target_owner_condition_compiles_for_postgresql() -> None:
+    """巢狀 JSON 路徑在 PostgreSQL 要編譯成 ``->>`` 取文字值，SQLite 測試驗不到。"""
+    from sqlalchemy.dialects import postgresql
+
+    user_id = uuid.uuid4()
+    condition = ai_assignment_service._student_target_owner_condition(
+        enrollment_ids=[str(uuid.uuid4())], user_id=user_id
+    )
+    compiled = " ".join(
+        str(condition.compile(dialect=postgresql.dialect())).split()
+    )
+    assert "->" in compiled and "->>" in compiled
+    assert "teacher_judge_run_targets.student_id" in compiled
+    assert "teacher_judge_run_targets.metadata_json" in compiled
+
+
+def test_student_sees_initialized_target_with_current_enrollment_id() -> None:
+    assignment = _initialized_target_assignment("current_enrollment")
+    assert assignment.checkpoint_checks["service"].items[0].status == "pass"
+    assert assignment.checkpoint_checks["service"].items[0].comment == "mine"
+    assert assignment.latest_check is not None
+
+
+@pytest.mark.parametrize("mode", ["stale_enrollment", "no_student_id"])
+def test_student_sees_initialized_target_by_user_id_when_enrollment_id_unusable(
+    mode: str,
+) -> None:
+    """名單列 id 已變或 target 沒帶 student_id 時，仍靠 metadata_json 的 user.id 認出本人。"""
+    assignment = _initialized_target_assignment(mode)
+    assert assignment.checkpoint_checks["service"].items[0].status == "pass"
+    assert assignment.checkpoint_checks["service"].items[0].comment == "mine"
+    assert assignment.latest_check is not None
 
 
 @pytest.mark.parametrize(
@@ -1884,6 +2003,24 @@ def test_student_list_prefetches_only_own_targets_once() -> None:
     session.commit()
 
     classmates = [uuid.uuid4() for _ in range(5)]
+    # 真實寫入端把班級名單列的 id 寫進 student_id，使用者 id 只在
+    # metadata_json["user"]["id"]；兩種 id 刻意用不同數值。
+    enrollment_by_user: dict[uuid.UUID, uuid.UUID] = {}
+    own_enrollment = session.exec(
+        select(TeachingClassStudent).where(
+            TeachingClassStudent.class_id == teaching_class.id,
+            TeachingClassStudent.user_id == student_id,
+        )
+    ).first()
+    assert own_enrollment is not None
+    enrollment_by_user[student_id] = own_enrollment.id
+    for classmate in classmates:
+        enrollment = TeachingClassStudent(
+            class_id=teaching_class.id, user_id=classmate
+        )
+        session.add(enrollment)
+        session.flush()
+        enrollment_by_user[classmate] = enrollment.id
     classmate_target_ids: list[uuid.UUID] = []
     own_target_ids: list[uuid.UUID] = []
     for run_index in range(10):
@@ -1900,11 +2037,18 @@ def test_student_list_prefetches_only_own_targets_once() -> None:
         ]:
             target = TeacherJudgeRunTarget(
                 run_id=run.id,
-                target_key=f"student:{owner}:run:{run_index}",
-                student_id=str(owner),
+                target_key=f"student:{enrollment_by_user[owner]}:run:{run_index}",
+                student_id=str(enrollment_by_user[owner]),
                 vmid=vmid,
                 node_key="web",
                 status="failed",
+                metadata_json={
+                    "user": {
+                        "id": str(owner),
+                        "email": "student@example.edu",
+                        "full_name": "學生",
+                    }
+                },
                 result_json={
                     "parsed_result": {
                         "checks": [

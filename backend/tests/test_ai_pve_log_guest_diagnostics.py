@@ -477,6 +477,29 @@ def test_redact_sensitive_text_handles_stringified_json() -> None:
     assert "[REDACTED]" in redacted
 
 
+def test_redact_sensitive_text_covers_content_glued_after_closing_quote() -> None:
+    # 引號配對成功後，緊接結尾引號的未加引號內容仍是同一個值的一部分
+    # （shell 的 '\'' 跳脫、YAML 的 '' 跳脫、引號後直接接字元），
+    # 不可只遮引號內的內容就停下。
+    cases = [
+        (r"DB_PASSWORD='abc'\''def'", "DB_PASSWORD='[REDACTED]'"),
+        ("password: 'it''s'", "password: '[REDACTED]'"),
+        ('DB_PASSWORD="ab"cd', 'DB_PASSWORD="[REDACTED]"'),
+        ('PASSWORD="abc"$X"def"', 'PASSWORD="[REDACTED]"'),
+        (r"--password='abc'\''def'", "--password='[REDACTED]'"),
+        ('Authorization: "abc"def', 'Authorization: "[REDACTED]"'),
+    ]
+    for text, expected in cases:
+        assert redact_sensitive_text(text) == expected, text
+    # 結尾引號後是分隔符時不可吃掉分隔符與後面的參數
+    assert redact_sensitive_text('{"password": "hunter2"}') == (
+        '{"password": "[REDACTED]"}'
+    )
+    redacted = redact_sensitive_text('curl -H "Authorization: Bearer abc" -v')
+    assert "abc" not in redacted
+    assert redacted.endswith('" -v')
+
+
 def test_redact_sensitive_text_redacts_whole_authorization_value() -> None:
     # Authorization／Proxy-Authorization 的值不限 scheme，
     # 整段遮到行尾或外層結尾引號。
@@ -512,6 +535,21 @@ def test_redaction_stays_linear_on_long_unterminated_and_authorization_input() -
         started = time.monotonic()
         redact_sensitive_text(payload)
         assert time.monotonic() - started < 2, payload[:20]
+
+
+def test_redaction_stays_linear_on_long_glued_tail_after_closing_quote() -> None:
+    import time
+
+    payloads = [
+        'DB_PASSWORD="' + "a" * 100_000 + '"' + "b" * 100_000,
+        r"--password='abc'\''def'" * 5000,
+    ]
+    for payload in payloads:
+        started = time.monotonic()
+        redacted = redact_sensitive_text(payload)
+        assert time.monotonic() - started < 2, payload[:20]
+        assert "def" not in redacted
+        assert "b" * 10 not in redacted
 
 
 def test_redact_sensitive_text_redacts_unterminated_private_key_block() -> None:

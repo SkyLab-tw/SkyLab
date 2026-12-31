@@ -6,6 +6,7 @@ from datetime import datetime
 
 from sqlmodel import Session, col, select
 
+from app.core.permissions import is_admin
 from app.core.request_context import get_request_context
 from app.models import AuditAction, AuditLog, User
 from app.repositories import audit_log as audit_repo
@@ -190,6 +191,59 @@ def get_all(
         search=search,
     )
     return AuditLogsPublic(data=[_to_public(log) for log in logs], count=count)
+
+
+def _mask_other_actors(log: AuditLogPublic, *, viewer_id: uuid.UUID) -> AuditLogPublic:
+    """非管理員看別人的紀錄時遮掉來源 IP 與 User-Agent（本人的保留）。"""
+    if log.user_id == viewer_id:
+        return log
+    return log.model_copy(update={"ip_address": None, "user_agent": None})
+
+
+def get_resource_logs(
+    *,
+    session: Session,
+    viewer: User,
+    vmid: int,
+    skip: int = 0,
+    limit: int = 100,
+) -> AuditLogsPublic:
+    """單台機器的操作紀錄。
+
+    用 resource_vmid 而不是 vmid：VMID 會被新機器回收，只比對 vmid 會把前一任
+    擁有者（別的租戶）的信箱、IP、操作細節一起回給現任擁有者。
+
+    管理員看全部；非管理員只看最近一次轉移擁有者之後的紀錄（轉移本身的細節
+    含前任擁有者信箱），且別人紀錄的來源 IP／User-Agent 遮掉（本人的保留）。
+    截點與分頁交給資料庫查，不把整台機器的紀錄讀進記憶體再切頁。
+    """
+    if is_admin(viewer):
+        logs, count = audit_repo.get_audit_logs(
+            session=session, resource_vmid=vmid, skip=skip, limit=limit
+        )
+        return AuditLogsPublic(data=[_to_public(log) for log in logs], count=count)
+
+    transfers, _ = audit_repo.get_audit_logs(
+        session=session,
+        resource_vmid=vmid,
+        action=AuditAction.resource_transfer,
+        skip=0,
+        limit=1,
+    )
+    cutoff = transfers[0].created_at if transfers else None
+    logs, count = audit_repo.get_audit_logs(
+        session=session,
+        resource_vmid=vmid,
+        skip=skip,
+        limit=limit,
+        created_after=cutoff,
+    )
+    return AuditLogsPublic(
+        data=[
+            _mask_other_actors(_to_public(log), viewer_id=viewer.id) for log in logs
+        ],
+        count=count,
+    )
 
 
 def get_stats(

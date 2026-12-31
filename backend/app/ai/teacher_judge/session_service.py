@@ -86,19 +86,26 @@ _WHITESPACE_ENTITIES = re.compile(r"(?:&#x20;|&#32;|&nbsp;)", re.IGNORECASE)
 # 分隔符允許 JSON 寫法（"password": "x"、{\"password\": \"x\"}），值可被引號包住
 # 且前後引號相同、支援跳脫（"a\"bc"）。分隔符只用一段 \s*，避免在長空白上
 # 二次方回溯；Authorization 的 scheme 只吃同一行的空白，避免跨行吃掉下一行。
+# scheme 前面的跳脫引號、f 字串引號與反引號也屬於值的一部分，整段遮掉；
+# 跳脫引號包住且含空白的值也要整段遮掉，不能只遮到第一個空白。
 # 前綴設上限，避免在長字串上反覆回溯。
 _AUTHORIZATION_SECRET_PATTERN = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"([\w-]{0,64}authorization)"
     r"((?:\s*\\?[\"'])?\s*[:=]\s*)"
     r"(?:[A-Za-z][\w-]*[ \t]+)?"
-    r"((?:\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|[^\s,;]+))"
+    r"((?:\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|"
+    r'\\"(?:[^"\\\n])*\\"|'
+    r"(?:[A-Za-z]{0,2}\\?[\"'`])[A-Za-z][\w-]*[ \t]+[^\s,;]+"
+    r"|[^\s,;]+))"
 )
 _SECRET_ASSIGNMENT_PATTERN = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"([\w-]{0,64}(?:password|passwd|token|secret(?:[_-]?(?:access[_-]?)?key)?|api[_-]?key))"
     r"((?:\s*\\?[\"'])?\s*[:=]\s*)"
-    r"((?:\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|[^\s,;]+))"
+    r"((?:\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|"
+    r'\\"(?:[^"\\\n])*\\"|'
+    r"[^\s,;]+))"
 )
 # 有界量詞避免 polynomial ReDoS（CodeQL py/polynomial-redos）：
 # header 詞彙固定為大寫（RSA/EC/OPENSSH/ENCRYPTED…），本體長度設上限

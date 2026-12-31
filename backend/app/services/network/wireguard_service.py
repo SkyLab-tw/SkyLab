@@ -223,11 +223,12 @@ def _revoke_never_activated_peer(session: Session, peer: WireGuardPeer) -> None:
 
     原始的啟用例外仍要往外拋，reconciler 的孤兒回收是第二道防線。
     """
+    peer_id = peer.id
     try:
         _mark_peer_inactive(session, peer, _now())
     except Exception:
         logger.exception(
-            "Unable to mark never-activated WireGuard peer %s revoked", peer.id
+            "Unable to mark never-activated WireGuard peer %s revoked", peer_id
         )
 
 
@@ -272,6 +273,7 @@ def _evict_oldest_revoked_peer(
     candidate = _oldest_revoked_peer(peers)
     if candidate is None:
         return False
+    candidate_id = candidate.id
     if locked:
         # 清 Gateway 之前先放掉配址鎖，鎖只留給後面的列鎖
         end_read_transaction(session)
@@ -280,7 +282,7 @@ def _evict_oldest_revoked_peer(
     except Exception:
         logger.exception(
             "Unable to reload revoked WireGuard peer %s for eviction; keeping it",
-            candidate.id,
+            candidate_id,
         )
         return False
     if not _is_revoked_peer(candidate):
@@ -1042,8 +1044,14 @@ def reconcile_once() -> None:
     """
     now = _now()
     with Session(engine) as session:
-        expired = peer_repo.list_expired_active(session=session, now=now)
-        for peer in expired:
+        # 進迴圈前先把 id 存成純值：列在清單讀出後可能已被別的 session
+        # 刪除，重載失敗後再讀 peer.id 會再拋 ObjectDeletedError，
+        # 跳出逐筆隔離讓這一輪剩下的 peer 都不處理。
+        expired = [
+            (peer.id, peer)
+            for peer in peer_repo.list_expired_active(session=session, now=now)
+        ]
+        for peer_id, peer in expired:
             # 清單是開頭讀的：處理到這筆之前使用者可能已重新連線拿到新
             # 租約。鎖住重讀後確認仍是過期的才移除，否則會把剛連上的
             # peer 踢掉。鎖持有到 _mark_peer_inactive 的 commit 為止。
@@ -1052,7 +1060,7 @@ def reconcile_once() -> None:
             except Exception:
                 logger.exception(
                     "Unable to reload expired WireGuard peer %s; skipping it",
-                    peer.id,
+                    peer_id,
                 )
                 continue
             if not peer.active or (
@@ -1069,7 +1077,7 @@ def reconcile_once() -> None:
                 logger.exception(
                     "Keeping expired WireGuard peer %s because Gateway "
                     "cleanup failed",
-                    peer.id,
+                    peer_id,
                 )
                 continue
             _mark_peer_inactive(session, peer, now)
@@ -1079,15 +1087,19 @@ def reconcile_once() -> None:
         # 清單讀出之後裝置可能已重新連線成功，移除前鎖住重讀並確認
         # 仍符合孤兒條件，才不會刪掉剛啟用的列。
         never_activated_cutoff = now - _NEVER_ACTIVATED_GRACE
-        for peer in _list_never_activated_peers(
-            session=session, cutoff=never_activated_cutoff
-        ):
+        never_activated = [
+            (peer.id, peer)
+            for peer in _list_never_activated_peers(
+                session=session, cutoff=never_activated_cutoff
+            )
+        ]
+        for peer_id, peer in never_activated:
             try:
                 _refresh_peer_locked(session, peer)
             except Exception:
                 logger.exception(
                     "Unable to reload never-activated WireGuard peer %s; skipping it",
-                    peer.id,
+                    peer_id,
                 )
                 continue
             if (
@@ -1101,7 +1113,7 @@ def reconcile_once() -> None:
                 logger.exception(
                     "Keeping never-activated WireGuard peer %s because Gateway "
                     "cleanup failed",
-                    peer.id,
+                    peer_id,
                 )
                 continue
             session.delete(peer)
@@ -1109,7 +1121,11 @@ def reconcile_once() -> None:
 
         retention_days = max(1, settings.WIREGUARD_REVOKED_RETENTION_DAYS)
         cutoff = now - timedelta(days=retention_days)
-        for peer in peer_repo.list_revoked_before(session=session, cutoff=cutoff):
+        revoked = [
+            (peer.id, peer.user_id, peer)
+            for peer in peer_repo.list_revoked_before(session=session, cutoff=cutoff)
+        ]
+        for peer_id, peer_user_id, peer in revoked:
             # 移除前鎖住重讀並確認仍是已撤銷且超過保留期：清單讀出
             # 之後使用者可能已重新連線，列已被啟用、撤銷時間被清掉，
             # 照舊清單刪列會把剛連上的裝置清掉。
@@ -1118,7 +1134,7 @@ def reconcile_once() -> None:
             except Exception:
                 logger.exception(
                     "Unable to reload revoked WireGuard peer %s; skipping it",
-                    peer.id,
+                    peer_id,
                 )
                 continue
             if (
@@ -1130,7 +1146,7 @@ def reconcile_once() -> None:
             if peer.device_id == MANUAL_CONFIG_DEVICE_ID:
                 # 手動設定檔只在帳號已永久刪除（不在回收桶）時才放行，
                 # 帳號在清單讀出之後被還原時不能刪。
-                owner = session.get(User, peer.user_id)
+                owner = session.get(User, peer_user_id)
                 if owner is None or owner.deleted_at is None or owner.trashed_at is not None:
                     continue
             try:
@@ -1139,13 +1155,16 @@ def reconcile_once() -> None:
             except Exception:
                 logger.exception(
                     "Keeping revoked WireGuard peer %s because Gateway cleanup failed",
-                    peer.id,
+                    peer_id,
                 )
                 continue
             session.delete(peer)
             session.commit()
 
-        peers = peer_repo.list_active_unexpired(session=session, now=now)
+        peers = [
+            (peer.id, peer.user_id, peer)
+            for peer in peer_repo.list_active_unexpired(session=session, now=now)
+        ]
         if not peers:
             return
         try:
@@ -1164,14 +1183,29 @@ def reconcile_once() -> None:
         # 有任何一筆因暫時性失敗保留租約時，不要把狀態 id 記成已
         # 處理過：下一輪仍要重播，避免 Gateway 重啟後的 ACL 漏補。
         deferred = False
-        for peer in peers:
+        for peer_id, peer_user_id, peer in peers:
             # 擁有者檢查與目標清單先在取鎖前算好：_resource_targets 經
             # resource_service.list_by_user 會結束讀取交易，先取鎖再算
             # 等於在查 PVE 之前就放掉列鎖，使用者在那幾秒內中斷連線
             # 後，SSH 仍會把 peer 加回去。鎖到之後才重讀並確認仍啟
             # 用且未到期、擁有者仍可用，再讀舊端點、比對、做 SSH 與
             # 存檔，中間不可再呼叫會 commit 的函式。
-            if _owner_unusable_for_wireguard(session, peer.user_id):
+            # 取鎖前的讀取用清單讀出時存下的純值 id／user_id，並包進
+            # try：列在清單讀出後被別的 session 刪除時，讀已過期物件
+            # 會拋 ObjectDeletedError，要跳過這一筆而不是中斷整輪。
+            try:
+                owner_unusable = _owner_unusable_for_wireguard(
+                    session, peer_user_id
+                )
+                snapshot_endpoints = (
+                    [] if owner_unusable else list(peer.allowed_endpoints or [])
+                )
+            except Exception:
+                logger.exception(
+                    "Unable to load WireGuard peer %s; skipping it", peer_id
+                )
+                continue
+            if owner_unusable:
                 # 帳號停用或刪除後租約不能繼續用：鎖住重讀並再確認
                 # 擁有者仍不可用，才移除 Gateway peer 並標成停用，
                 # 否則每輪算出的 ACL 都不變，通道最長還能再用到租約
@@ -1181,7 +1215,7 @@ def reconcile_once() -> None:
                 except Exception:
                     logger.exception(
                         "Unable to reload WireGuard peer %s; skipping it",
-                        peer.id,
+                        peer_id,
                     )
                     continue
                 if (
@@ -1190,7 +1224,7 @@ def reconcile_once() -> None:
                     or _aware_datetime(peer.expires_at) <= _now()
                 ):
                     continue
-                if not _owner_unusable_for_wireguard(session, peer.user_id):
+                if not _owner_unusable_for_wireguard(session, peer_user_id):
                     continue
                 try:
                     _remove_gateway_peer(session=session, peer=peer)
@@ -1201,16 +1235,15 @@ def reconcile_once() -> None:
                     logger.exception(
                         "Keeping WireGuard peer %s for unusable owner because "
                         "Gateway cleanup failed",
-                        peer.id,
+                        peer_id,
                     )
                     continue
                 _mark_peer_inactive(session, peer, now)
                 continue
-            snapshot_endpoints = list(peer.allowed_endpoints or [])
             try:
                 targets = _resource_targets(
                     session=session,
-                    user_id=peer.user_id,
+                    user_id=peer_user_id,
                     existing_endpoints=snapshot_endpoints,
                 )
                 new_endpoints = _endpoint_dicts(targets)
@@ -1221,7 +1254,7 @@ def reconcile_once() -> None:
                 logger.exception(
                     "Unable to compute WireGuard targets for peer %s; "
                     "keeping its lease",
-                    peer.id,
+                    peer_id,
                 )
                 deferred = True
                 continue
@@ -1230,7 +1263,7 @@ def reconcile_once() -> None:
             except Exception:
                 logger.exception(
                     "Unable to reload WireGuard peer %s; skipping it",
-                    peer.id,
+                    peer_id,
                 )
                 continue
             if (
@@ -1239,7 +1272,7 @@ def reconcile_once() -> None:
                 or _aware_datetime(peer.expires_at) <= _now()
             ):
                 continue
-            if _owner_unusable_for_wireguard(session, peer.user_id):
+            if _owner_unusable_for_wireguard(session, peer_user_id):
                 # 查 PVE 的期間帳號被停用或刪除：鎖已持有，現在移除
                 # 並標停用，不要再把通道加回 Gateway。
                 try:
@@ -1248,7 +1281,7 @@ def reconcile_once() -> None:
                     logger.exception(
                         "Keeping WireGuard peer %s for unusable owner because "
                         "Gateway cleanup failed",
-                        peer.id,
+                        peer_id,
                     )
                     continue
                 _mark_peer_inactive(session, peer, now)
@@ -1272,7 +1305,7 @@ def reconcile_once() -> None:
                 # 下一輪繼續移除，成功後才標停用，否則舊 ACL 刪不掉。
                 logger.exception(
                     "WireGuard peer %s ACL reconciliation rejected; revoking it",
-                    peer.id,
+                    peer_id,
                 )
                 try:
                     _remove_gateway_peer(session=session, peer=peer)
@@ -1280,7 +1313,7 @@ def reconcile_once() -> None:
                     logger.exception(
                         "Keeping WireGuard peer %s because Gateway cleanup "
                         "after rejection failed",
-                        peer.id,
+                        peer_id,
                     )
                     deferred = True
                     continue
@@ -1293,7 +1326,7 @@ def reconcile_once() -> None:
                 logger.exception(
                     "WireGuard peer %s ACL reconciliation failed transiently; "
                     "keeping its lease",
-                    peer.id,
+                    peer_id,
                 )
                 deferred = True
                 continue
@@ -1308,7 +1341,7 @@ def reconcile_once() -> None:
                     logger.exception(
                         "Unable to persist WireGuard peer %s endpoints after "
                         "Gateway sync; keeping its lease",
-                        peer.id,
+                        peer_id,
                     )
                     deferred = True
         if not deferred:

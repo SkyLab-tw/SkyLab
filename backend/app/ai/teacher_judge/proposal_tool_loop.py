@@ -95,8 +95,10 @@ _STAGED_REVISIT_ERROR = (
 )
 
 _TRUNCATION_BATCH_INSTRUCTION = (
-    "上一輪輸出達到上限被截斷，未被採用。請改為每輪最多呼叫 3 個工具，"
-    "依序分批處理尚未完成的項目；已 staged 的提案不要重送，"
+    "上一輪輸出達到上限被截斷，未被採用。請改為每一輪最多呼叫 3 個 "
+    "create_checklist_item 或 edit_checklist_item；list_checklist 與 "
+    "get_checklist_item 不受此限，可在同一輪一次讀取多個項目。"
+    "依序分批處理尚未完成的寫入項目；已 staged 的提案不要重送，"
     "只補上尚未建立的項目。"
 )
 
@@ -318,13 +320,26 @@ def _clear_resolved_pending_after_tool_call(state: LoopState) -> None:
     elif outcome.get("status") == "staged" and tool == CREATE_CHECKLIST_ITEM_TOOL_NAME:
         # A new create with a different title resolves the duplicate-title
         # question instead of repeating it, but only when the model made
-        # that create after seeing the duplicate error.
-        keys = [
-            key
-            for key, error in state.pending_errors.items()
-            if error.get("reason_code") == "duplicate_title"
-            and _in_later_assistant_message(state, error)
-        ]
+        # that create after seeing the duplicate error. Duplicate
+        # failures sent in one assistant response share an index, and
+        # this one create can only have fixed the earliest of them;
+        # failures from different messages keep one candidate each.
+        # ``_record_tool_success`` no longer clears duplicate-title
+        # failures for creates, so this branch is the only place that
+        # does and one successful create clears at most one failure
+        # per assistant message.
+        keys = []
+        seen_indices: set[Any] = set()
+        for key, error in state.pending_errors.items():
+            if error.get("reason_code") != "duplicate_title" or not (
+                _in_later_assistant_message(state, error)
+            ):
+                continue
+            index = error.get("assistant_message_index")
+            if index in seen_indices:
+                continue
+            seen_indices.add(index)
+            keys.append(key)
     else:
         return
     for key in keys:

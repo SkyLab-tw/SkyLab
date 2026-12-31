@@ -17,6 +17,11 @@ from app.services.vm import pending_capacity, placement_service, placement_suppo
 from app.services.vm.pending_capacity import CapacityError, PendingMachine
 from tests.utils.gpu_change_fakes import persist_approved_gpu_move
 
+# env fixture 會把 load_cluster_state 換成回空的替身；模組載入時先存
+# 原函式，測 cluster_state_scope 共用快照的測試要還原它、改換底層的
+# _load_cluster_state_fresh 來計數。
+_REAL_LOAD_CLUSTER_STATE = placement_support.load_cluster_state
+
 GIB = 1024**3
 START = datetime(2026, 10, 1, 8, 0, tzinfo=UTC)
 END = START + timedelta(hours=2)
@@ -989,3 +994,68 @@ def test_gpu_window_rejects_second_request_for_same_mapping(env, monkeypatch) ->
 
     assert selection.node is None
     assert selection.plan.feasible is False
+
+
+# ---------------------------------------------------------------------------
+# rebuild 共用同一份叢集快照
+# ---------------------------------------------------------------------------
+
+
+def test_rebuild_reads_cluster_state_once_for_three_requests(
+    env, monkeypatch
+) -> None:
+    fetch_count = 0
+
+    def _fresh():
+        nonlocal fetch_count
+        fetch_count += 1
+        return [], []
+
+    monkeypatch.setattr(
+        placement_support, "load_cluster_state", _REAL_LOAD_CLUSTER_STATE
+    )
+    monkeypatch.setattr(placement_support, "_load_cluster_state_fresh", _fresh)
+
+    requests = [
+        _vm_request(
+            hostname=f"rebuild-{index}",
+            start_at=START + timedelta(hours=index),
+            end_at=START + timedelta(hours=index + 1),
+        )
+        for index in range(3)
+    ]
+
+    selections = placement_service.rebuild_reserved_assignments(
+        session=None, requests=requests
+    )
+
+    assert len(selections) == 3
+    assert all(selection.node is not None for selection in selections.values())
+    # 三張申請的選點都重用範圍內第一次讀到的快照，不各讀一次 PVE
+    assert fetch_count == 1
+
+
+def test_rebuild_with_only_provisioned_requests_never_reads_cluster_state(
+    env, monkeypatch
+) -> None:
+    def _boom():
+        raise ProxmoxError("pve down")
+
+    monkeypatch.setattr(
+        placement_support, "load_cluster_state", _REAL_LOAD_CLUSTER_STATE
+    )
+    monkeypatch.setattr(placement_support, "_load_cluster_state_fresh", _boom)
+
+    requests = [
+        _vm_request(hostname="built-1", vmid=801, actual_node="pve1"),
+        _vm_request(hostname="built-2", vmid=802, actual_node="pve2"),
+    ]
+
+    selections = placement_service.rebuild_reserved_assignments(
+        session=None, requests=requests
+    )
+
+    # 全部已建好不重新選點：範圍內沒有呼叫 load_cluster_state，
+    # PVE 讀取會拋錯也不影響結果
+    assert selections == {}
+    assert all(request.assigned_node == request.actual_node for request in requests)

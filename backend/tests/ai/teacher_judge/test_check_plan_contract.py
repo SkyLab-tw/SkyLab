@@ -400,6 +400,106 @@ async def test_parallel_wrong_id_edit_not_resolved_by_sibling_success(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_one_success_resolves_only_earliest_wrong_id_in_same_batch(monkeypatch):
+    item = version_item()
+    item["id"] = "ib"
+    replacement = copy.deepcopy(item["check_steps"])
+    replacement[0]["title"] = "Python 版本資訊"
+    calls = install_responses(
+        monkeypatch,
+        [
+            tool_call_message("get_checklist_item", {"id": "ib"}),
+            multi_tool_call_message(
+                [
+                    (
+                        "edit_checklist_item",
+                        {"id": "wrong-a", "check_steps": replacement},
+                    ),
+                    (
+                        "edit_checklist_item",
+                        {"id": "wrong-b", "check_steps": replacement},
+                    ),
+                ]
+            ),
+            tool_call_message(
+                "edit_checklist_item",
+                {"id": "ib", "check_steps": replacement},
+            ),
+            reply_message("兩項都已整理成提案。", "ready"),
+            tool_call_message(
+                "edit_checklist_item",
+                {"id": "wrong-b", "check_steps": replacement},
+            ),
+        ],
+    )
+    result = await chat(snapshot=[item])
+    assert len(calls) == 5
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["id"] == "ib"
+    wrong_a = [
+        outcome for outcome in result.tool_calls if outcome.get("item_id") == "wrong-a"
+    ]
+    wrong_b = [
+        outcome for outcome in result.tool_calls if outcome.get("item_id") == "wrong-b"
+    ]
+    assert wrong_a and wrong_b
+    assert all(outcome.get("resolved") for outcome in wrong_a)
+    assert all(not outcome.get("resolved") for outcome in wrong_b)
+    assert any(
+        outcome.get("reason_code") == "item_not_found" for outcome in wrong_b
+    )
+    assert "需要補資訊或調整" in result.reply
+    assert "兩項都已整理成提案" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_one_create_resolves_only_earliest_duplicate_in_same_batch(monkeypatch):
+    first = version_item()
+    first["title"] = "nginx 服務"
+    second = version_item()
+    second["id"] = "ib2"
+    second["title"] = "db 服務"
+    first_args = {key: value for key, value in first.items() if key != "id"}
+    second_args = {key: value for key, value in second.items() if key != "id"}
+    retitled_steps = copy.deepcopy(first_args["check_steps"])
+    retitled_steps[0]["id"] = "nginx.port8080"
+    retitled_steps[0]["title"] = "nginx 8080 埠回應"
+    retitled = {
+        **first_args,
+        "title": "nginx 8080 埠回應",
+        "check_steps": retitled_steps,
+    }
+    calls = install_responses(
+        monkeypatch,
+        [
+            multi_tool_call_message(
+                [
+                    ("create_checklist_item", first_args),
+                    ("create_checklist_item", second_args),
+                ]
+            ),
+            tool_call_message("create_checklist_item", retitled),
+            reply_message("兩項都已整理成提案。", "ready"),
+            tool_call_message("create_checklist_item", second_args),
+        ],
+    )
+    result = await chat(snapshot=[first, second])
+    assert len(calls) == 4
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["title"] == "nginx 8080 埠回應"
+    duplicates = [
+        outcome
+        for outcome in result.tool_calls
+        if outcome.get("status") == "duplicate"
+    ]
+    by_title = {outcome.get("title"): outcome for outcome in duplicates}
+    assert by_title["nginx 服務"].get("resolved") is True
+    assert by_title["db 服務"].get("resolved") is not True
+    assert "未通過驗證" in result.reply
+    assert "兩項都已整理成提案" not in result.reply
+
+
+@pytest.mark.asyncio
 async def test_parallel_duplicate_create_not_resolved_by_unrelated_create(monkeypatch):
     existing = version_item()
     existing["title"] = "nginx 服務"

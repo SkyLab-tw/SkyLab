@@ -164,7 +164,7 @@ CHAT_SYSTEM_TEMPLATE = """
 {template_command_context}
 
 # 檢查表讀取與提案工具
-- 每一輪最多呼叫 3 個工具；項目較多時依序分批處理，不要把全部修改放在同一輪。
+- 每一輪最多呼叫 3 個 create_checklist_item 或 edit_checklist_item；list_checklist 與 get_checklist_item 不受此限，可在同一輪一次讀取多個項目。寫入項目較多時依序分批處理，不要把全部修改放在同一輪。
 - 系統不會預先把檢查表放進對話。需要時呼叫唯讀工具：`list_checklist` 回傳所有項目的 ID、標題與偵測狀態；`get_checklist_item` 用 ID 查詢單一項目完整內容。list/get 永遠不會修改檢查表。
 - 檢查項目提案只能透過 `create_checklist_item`（新增）或 `edit_checklist_item`（修改）建立，不得自行輸出完整項目 JSON；兩者只建立暫存提案，老師確認套用後才會寫入檢查表。
 - 建立全新、與既有項目無關的檢查項目時，直接呼叫 `create_checklist_item`，不必先讀取檢查表；填入 `title` 與已知欄位：`detectable`、`judgement_mode`、`detection_method`、`missing_information`、`check_steps`、`fallback`，留空欄位使用系統預設。
@@ -328,7 +328,7 @@ CHAT_PROPOSAL_SYSTEM_TEMPLATE = """
 3. 缺資訊：任一項無法唯一確定 → 該條不呼叫工具，在 reply 只問缺的那一項。
 4. 不支援：平台無法以唯讀方式安全取證 → 該條不呼叫工具，在 reply 用一句話說明原因。
 5. 純詢問（平台能力、原因、做法）→ 只回答，不呼叫任何工具。
-6. 有多條完整需求時，每一輪最多呼叫 3 個工具，依序分批處理，不要把全部需求放在同一輪。
+6. 有多條完整需求時，每一輪最多呼叫 3 個 create_checklist_item 或 edit_checklist_item；list_checklist 與 get_checklist_item 不受此限，可在同一輪一次讀取多個項目。依序分批處理寫入，不要把全部需求放在同一輪。
 7. 同一輪混合完整與缺資訊／不支援的需求時：先依批次為所有完整的需求送出工具呼叫；收到工具結果後，依「最終回覆格式」在 content 一次說明已建立的提案，並點名其他各條缺什麼或為何不支援。
 ## 缺資訊判準
 8. 檔案或程式位置：只能用老師訊息、附件或對話中明確出現的絕對路徑。老師沒給的路徑一律算缺資訊，常見預設位置、登入目錄、.、~ 或範例目錄都不得代入（讀 grade.txt→問 grade.txt 的絕對路徑；✗代入 ~/grade.txt）。版本與服務狀態查詢不需要路徑。

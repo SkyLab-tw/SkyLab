@@ -103,12 +103,17 @@ def try_connect(host: str, cfg: ProxmoxSettings) -> ProxmoxAPI:
 def _nodes_endpoint_entries(client: ProxmoxAPI) -> list[dict] | None:
     """讀 ``/nodes`` 並解析成 ``{"name", "online"}`` 清單。
 
-    讀取失敗時回 ``None``。``/nodes`` 的回應沒有位址欄位，所以這裡
-    只保留真實節點名稱與在線狀態，不推測任何節點位址。
+    讀取失敗時以 ERROR 記錄原因並回 ``None``：呼叫端不可把 ``None``
+    當成「沒有節點」，必須拋錯或沿用原本的例外。``/nodes`` 的回應
+    沒有位址欄位，所以這裡只保留真實節點名稱與在線狀態，不推測任何
+    節點位址。
     """
     try:
         raw_nodes = client.nodes.get()
-    except Exception:
+    except Exception as exc:
+        logger.error(
+            "Failed to read /nodes from Proxmox: %s", exc, exc_info=True
+        )
         return None
     entries = []
     for item in raw_nodes or []:
@@ -164,9 +169,10 @@ def fetch_cluster_nodes(
     用真實節點名稱與入口 host 視為單機退路；``/nodes`` 回兩個以上節點
     時沒有可用位址，一律把原本的例外往外拋，不回傳以節點名稱偽裝位址
     的清單（同步端會把回傳的清單當成完整清單，覆寫或刪掉既有節點）。
-    ``/cluster/status`` 讀成功但沒有 node 項目時套用同一規則：單一節點
-    用真實名稱加入口 host，兩個以上節點時拋錯；``/nodes`` 讀不到時才
-    以入口 host 視為單機退路。
+    ``/cluster/status`` 讀成功但沒有 node 項目時套用同一規則：只有
+    ``/nodes`` 剛好回一個節點時，才用真實名稱加入口 host 視為單機
+    退路；讀取失敗、回空清單或多個節點時一律拋錯，不回以入口 host
+    當名稱的假節點（同步端會把回傳清單當完整清單，刪掉既有節點）。
 
     ``port`` 是連線設定的 API port：入口 host 用它連線，回傳的每個節點也記它，
     因為 ``try_connect`` 對所有節點一律用連線的 port，TCP 探測必須與之一致。
@@ -231,15 +237,14 @@ def fetch_cluster_nodes(
                 "/cluster/status returned no node items but /nodes "
                 f"lists {len(entries)} nodes without addresses"
             )
-        return [
-            {
-                "name": host,
-                "host": host,
-                "port": port,
-                "is_primary": True,
-                "online": True,
-            }
-        ]
+        # /nodes 讀取失敗（已記錄 ERROR）或回空清單：拿不到剛好一個
+        # 節點就沒有可信的單機退路，不可回以入口 host 當名稱的假節點，
+        # 否則同步會把回傳清單當完整清單，刪掉既有節點與儲存設定。
+        found = "unavailable" if entries is None else str(len(entries))
+        raise RuntimeError(
+            "/cluster/status returned no node items and /nodes did not "
+            f"list exactly one node (found: {found})"
+        )
 
     if not any(node["is_primary"] for node in nodes):
         nodes[0]["is_primary"] = True

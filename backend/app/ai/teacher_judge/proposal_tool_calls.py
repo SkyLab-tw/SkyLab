@@ -303,6 +303,29 @@ def _error_step_ids(error: dict[str, Any]) -> set[str]:
     }
 
 
+def _earliest_repair_keys(
+    candidates: list[str],
+    pending_errors: dict[str, dict[str, Any]],
+) -> set[str]:
+    """Keep only the earliest candidate per assistant message.
+
+    Several failures sent in one assistant response share an
+    ``assistant_message_index``; one later success can only have fixed
+    one of them, so the rest must stay pending. Failures from
+    different messages keep one candidate each, so a success after
+    them still clears all of those.
+    """
+    selected: set[str] = set()
+    seen_indices: set[Any] = set()
+    for key in candidates:
+        index = pending_errors.get(key, {}).get("assistant_message_index")
+        if index in seen_indices:
+            continue
+        seen_indices.add(index)
+        selected.add(key)
+    return selected
+
+
 def _record_tool_success(
     state: LoopState,
     result: dict[str, Any],
@@ -318,6 +341,31 @@ def _record_tool_success(
     write_accepted = bool(result.get("staged") or result.get("unchanged"))
     successful_step_ids = _successful_step_ids(arguments)
     current_assistant_index = _last_assistant_message_index(state.messages)
+    # A successful edit can repair a duplicate-title failure or a
+    # not-found failure from an earlier assistant message. A
+    # successful create repairs duplicate titles in
+    # ``_clear_resolved_pending_after_tool_call`` instead, so the
+    # two places together clear at most one such failure per call.
+    # Among failures from the same assistant message only the
+    # earliest one is repaired by this success.
+    repair_candidates = [
+        key
+        for key, error in state.pending_errors.items()
+        if (
+            (
+                tool_name == EDIT_CHECKLIST_ITEM_TOOL_NAME
+                and error.get("tool") == CREATE_CHECKLIST_ITEM_TOOL_NAME
+                and error.get("reason_code") == "duplicate_title"
+            )
+            or (
+                tool_name == EDIT_CHECKLIST_ITEM_TOOL_NAME
+                and error.get("tool") == EDIT_CHECKLIST_ITEM_TOOL_NAME
+                and error.get("reason_code") == "item_not_found"
+            )
+        )
+        and _in_later_assistant_message(error, current_assistant_index)
+    ]
+    repaired_keys = _earliest_repair_keys(repair_candidates, state.pending_errors)
     for key, error in list(state.pending_errors.items()):
         read_repaired = (
             tool_name in {LIST_CHECKLIST_TOOL_NAME, GET_CHECKLIST_ITEM_TOOL_NAME}
@@ -332,31 +380,26 @@ def _record_tool_success(
             key == f"{tool_name}:"
             and error.get("reason_code") == "tool_arguments_invalid"
         )
-        # A duplicate title is repaired by creating the item under a
-        # more precise title, or by editing the existing item instead;
-        # both change the attempt key and the item id, so neither the
-        # key nor the id match above can clear it.
+        # A duplicate title is repaired by editing the existing item;
+        # creating it under a more precise title is handled by
+        # ``_clear_resolved_pending_after_tool_call``. Editing changes
+        # the attempt key, so neither the key nor the id match above
+        # can clear it here.
         # A repair must come from a later assistant message: calls sent
         # together in one response were all generated before any of
         # their results was seen, so a parallel success cannot be a
-        # correction of a sibling failure.
-        duplicate_repaired = (
-            write_accepted
-            and tool_name in {CREATE_CHECKLIST_ITEM_TOOL_NAME, EDIT_CHECKLIST_ITEM_TOOL_NAME}
-            and error.get("tool") == CREATE_CHECKLIST_ITEM_TOOL_NAME
-            and error.get("reason_code") == "duplicate_title"
-            and _in_later_assistant_message(error, current_assistant_index)
-        )
+        # correction of a sibling failure. Among failures from the
+        # same assistant message only the earliest one is in
+        # ``repaired_keys``.
+        duplicate_repaired = write_accepted and key in repaired_keys and error.get(
+            "reason_code"
+        ) == "duplicate_title"
         # An edit against a guessed id is repaired by listing, reading,
         # and editing the real id; the successful edit has a different
         # attempt key and item id than the failed one.
-        not_found_repaired = (
-            write_accepted
-            and tool_name == EDIT_CHECKLIST_ITEM_TOOL_NAME
-            and error.get("tool") == EDIT_CHECKLIST_ITEM_TOOL_NAME
-            and error.get("reason_code") == "item_not_found"
-            and _in_later_assistant_message(error, current_assistant_index)
-        )
+        not_found_repaired = write_accepted and key in repaired_keys and error.get(
+            "reason_code"
+        ) == "item_not_found"
         # A contract failure on create mints a fresh item id on every
         # attempt, so it can only be matched by the check steps it
         # complained about on the same machine. Edits keep a stable id,

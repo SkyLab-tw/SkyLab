@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import uuid
 from collections.abc import Iterator
@@ -2071,10 +2072,21 @@ class _FakeFirewallState:
         return "d" + str(sum(ord(char) for char in text))
 
     def listed(self) -> list[dict[str, Any]]:
-        return [
-            {**rule, "pos": index, "digest": self.digest()}
-            for index, rule in enumerate(self.rules)
-        ]
+        listed: list[dict[str, Any]] = []
+        for index, rule in enumerate(self.rules):
+            shown = {**rule, "pos": index, "digest": self.digest()}
+            # 照真的 PVE：來源或目的是單一 IP 的規則，讀回來會多一個
+            # 依位址推算的 ipversion（網段、CIDR 不算單一 IP）。
+            for address_field in ("source", "dest"):
+                value = rule.get(address_field)
+                if isinstance(value, str):
+                    try:
+                        shown["ipversion"] = ipaddress.ip_address(value).version
+                    except ValueError:
+                        continue
+                    break
+            listed.append(shown)
+        return listed
 
 
 class _FakeFirewallRule:
@@ -2104,6 +2116,13 @@ class _FakeFirewallRules:
         return self._state.listed()
 
     def post(self, **fields: Any) -> None:
+        # 照真的 PVE：新增規則的 API 不接受讀取時附上的欄位，值為 None
+        # 的欄位也不該送。
+        for forbidden in ("ipversion", "pos", "digest", "errors"):
+            if forbidden in fields:
+                raise RuntimeError(f"property {forbidden} is not defined in schema")
+        if any(value is None for value in fields.values()):
+            raise RuntimeError("None value is not defined in schema")
         self._state.rules.insert(0, dict(fields))
 
     def __call__(self, pos: int) -> _FakeFirewallRule:
@@ -2191,6 +2210,91 @@ def test_restore_firewall_snapshot_restores_removed_sky_lab_rule(
     # 還原前的規則只有 kept：備份帶回來的 SkyLab 入站規則要刪掉
     assert backup_service._restore_firewall_snapshot("pve1", 101, "qemu", [kept]) is None
     assert [rule["comment"] for rule in state.rules] == ["out-to-lan"]
+
+
+def test_capture_then_restore_firewall_snapshot_restores_ip_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """還原前記下的 IP 規則（讀回來帶 ipversion）要能補回來，否則只留警告。
+
+    先真的用 _capture_pre_restore_firewall_rules 記下含
+    SkyLab:102->101:22/tcp 的規則，再把規則表清空模擬還原把規則換掉，
+    換回時要回傳 None 且規則（含 IP 來源與目的）補回原順序。
+    """
+    peer = {
+        "type": "in",
+        "action": "ACCEPT",
+        "source": "10.0.0.102",
+        "dest": "10.0.0.101",
+        "proto": "tcp",
+        "dport": "22",
+        "enable": 1,
+        "comment": "SkyLab:102->101:22/tcp",
+    }
+    outgoing = {
+        "type": "out",
+        "action": "ACCEPT",
+        "dest": "10.0.0.0/8",
+        "enable": 1,
+        "comment": "out-to-lan",
+    }
+    state = _FakeFirewallState([peer, outgoing])
+    _patch_firewall_state(monkeypatch, state)
+
+    captured, warning = backup_service._capture_pre_restore_firewall_rules(
+        "pve1", 101, "qemu"
+    )
+    assert warning is None
+    assert captured == [peer, outgoing]
+    # 記下的內容不可帶 PVE 讀取時附上的欄位，否則補回時 PVE 會拒收
+    assert all(
+        "ipversion" not in rule and "pos" not in rule and "digest" not in rule
+        for rule in captured or []
+    )
+
+    # 還原把規則表整份換掉（這裡以清空代表）：換回要補回全部且不留警告
+    state.rules.clear()
+    assert (
+        backup_service._restore_firewall_snapshot("pve1", 101, "qemu", captured or [])
+        is None
+    )
+    assert state.rules == [peer, outgoing]
+
+
+def test_restore_firewall_snapshot_filters_volatile_fields_from_desired(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """desired 自帶 ipversion／pos／digest／errors 與 None 欄位時也要能補回。
+
+    逾時收尾用的規則可能來自升版前寫進圍欄的 JSON：送出 POST 前要先
+    濾掉這些欄位，否則 PVE 會回 400 並留下警告。
+    """
+    desired = {
+        "type": "in",
+        "action": "ACCEPT",
+        "source": "10.0.0.102",
+        "dest": "10.0.0.101",
+        "proto": "tcp",
+        "dport": "22",
+        "enable": 1,
+        "comment": "SkyLab:102->101:22/tcp",
+        "ipversion": 4,
+        "pos": 0,
+        "digest": "stale",
+        "errors": "stale",
+        "log": None,
+    }
+    state = _FakeFirewallState([])
+    _patch_firewall_state(monkeypatch, state)
+    assert (
+        backup_service._restore_firewall_snapshot("pve1", 101, "qemu", [desired])
+        is None
+    )
+    assert state.rules == [
+        {key: value for key, value in desired.items() if key not in {
+            "ipversion", "pos", "digest", "errors", "log",
+        }}
+    ]
 
 
 def test_capture_pre_restore_firewall_rules_warns_when_unreadable(

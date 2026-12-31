@@ -99,6 +99,14 @@ from app.core.security import _LEGACY_FERNET_SALT, derive_fernet
 logger = logging.getLogger("rotate_secret_key")
 
 
+class CommitUncertainError(RuntimeError):
+    """``transaction.commit()`` itself raised, so the database may have committed.
+
+    Distinct from failures before commit, which leave the database
+    untouched.  A caller must not claim either state when this is raised.
+    """
+
+
 @dataclass(frozen=True)
 class EncryptedColumn:
     table: str
@@ -296,6 +304,16 @@ def prepare_env_update(env_path: Path, new_key: str) -> Path:
     # Resolve a symlink here too, so callers that bypass find_env_file
     # (e.g. write_secret_key) still replace the real file, not the link.
     env_path = env_path.resolve()
+    staged = env_path.with_name(env_path.name + ".rotate-tmp")
+    if staged.exists():
+        # A leftover staged file may hold the only copy of a new key
+        # from an interrupted rotation.  Overwriting it would destroy
+        # that copy before anyone knows whether the database committed.
+        raise SystemExit(
+            f"發現上次未完成輪替留下的暫存檔 {staged}；它可能含有唯一的"
+            "新金鑰，請先確認資料庫是否已提交，確認後自行移除該檔再重新執行，"
+            "不可直接覆蓋。"
+        )
     original = env_path.read_text(encoding="utf-8")
     if not _SECRET_KEY_LINE.search(original):
         raise SystemExit(f"在 {env_path} 中找不到 SECRET_KEY= 這一行")
@@ -313,7 +331,6 @@ def prepare_env_update(env_path: Path, new_key: str) -> Path:
     # Replace every SECRET_KEY line: dotenv and Compose use the last one, so
     # updating only the first would leave the old key in effect.
     updated = _SECRET_KEY_LINE.sub(lambda _: f"SECRET_KEY={new_key}", original)
-    staged = env_path.with_name(env_path.name + ".rotate-tmp")
     _write_file_with_mode(staged, updated, original_mode, owner=owner)
     return staged
 
@@ -528,7 +545,16 @@ def rotate(
             )
 
         if apply and (not failed or skip_undecryptable):
-            transaction.commit()
+            try:
+                transaction.commit()
+            except Exception as exc:
+                # COMMIT may have reached the database before the
+                # connection dropped, so the new ciphertext may already
+                # be durable.  Report it as uncertain instead of
+                # letting the caller claim the database is unchanged.
+                raise CommitUncertainError(
+                    "提交交易時發生錯誤，無法確定資料庫是否已提交"
+                ) from exc
         else:
             transaction.rollback()
 
@@ -650,11 +676,33 @@ def main() -> int:
             skip_undecryptable=args.skip_undecryptable,
             old_key=args.old_key,
         )
+    except CommitUncertainError as exc:
+        # transaction.commit() itself failed: the database may have
+        # committed before the error surfaced, so neither state can be
+        # claimed.  Keep the only copy of the new key (in the staged
+        # file, and printed below) and tell the operator how to tell
+        # which state they are in before touching .env or rerunning.
+        logger.error("輪替失敗（%s）；無法確定資料庫是否已提交。", exc)
+        if staged_env is not None:
+            logger.error(
+                "暫存檔 %s 含有可能已生效的新金鑰；確認資料庫是否已提交之前，"
+                "請勿刪除，也不要直接重新執行輪替。",
+                staged_env,
+            )
+        if not args.fix_legacy_salt:
+            logger.error(
+                "確認方法：先不要修改 .env；用原金鑰執行預覽（不加 --apply），"
+                "若預覽回報無法解密的值，表示資料庫已提交，"
+                "請把 .env 的 SECRET_KEY 改成下面這個值："
+            )
+            logger.error("SECRET_KEY=%s", new_key)
+        raise
     except Exception as exc:
-        # rotate() commits nothing on exception, so .env was not changed.
-        # The staged replacement (if any) still holds the uncommitted new
-        # key and every other secret; leave it in place and say where it
-        # is instead of silently discarding or keeping it unnoticed.
+        # Failures before transaction.commit() leave the database
+        # untouched, so .env was not changed either.  The staged
+        # replacement (if any) still holds the uncommitted new key and
+        # every other secret; leave it in place and say where it is
+        # instead of silently discarding or keeping it unnoticed.
         logger.error("輪替失敗（%s）；.env 未變更，資料庫未提交。", exc)
         if staged_env is not None:
             logger.error(

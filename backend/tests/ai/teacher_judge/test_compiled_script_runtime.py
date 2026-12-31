@@ -397,6 +397,54 @@ def test_run_command_exec_failure_reports_command_exception(tmp_path: Path) -> N
     assert "指令無法執行" in result["error_message"]
 
 
+def test_compiled_script_does_not_use_waitstatus_to_exitcode() -> None:
+    """學生機器的 Python 可能早於 3.9，產生碼不可用只有 3.9 才有的
+    ``os.waitstatus_to_exitcode``，否則每個 POSIX 指令步驟都會變成 unknown。"""
+    script, _, _, _ = compile_check_plan(
+        _analysis(
+            {"type": "command", "argv": ["python3", "/srv/student/main.py"], "timeout_seconds": 5},
+            {"type": "returncode_equals", "expected": 0},
+        ),
+        target_node_key="web",
+    )
+    assert "waitstatus_to_exitcode" not in script
+
+
+@pytest.mark.skipif(os.name != "posix", reason="fork/killpg 實作只在 POSIX 執行端使用")
+def test_run_command_returncode_without_waitstatus_to_exitcode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """移除 ``os.waitstatus_to_exitcode`` 模擬舊版 Python 後，run_command 仍要
+    正確換算正常結束、非零結束與被訊號結束的 returncode。"""
+    script, _, _, _ = compile_check_plan(
+        _analysis(
+            {"type": "command", "argv": ["python3", "/srv/student/main.py"], "timeout_seconds": 5},
+            {"type": "returncode_equals", "expected": 0},
+        ),
+        target_node_key="web",
+    )
+    script_path = tmp_path / "compiled_script.py"
+    script_path.write_text(script, encoding="utf-8")
+    namespace = runpy.run_path(str(script_path), run_name="not_main")
+    run_command = namespace["run_command"]
+    monkeypatch.delattr(os, "waitstatus_to_exitcode", raising=False)
+    assert run_command([sys.executable, "-c", "pass"], 5)["returncode"] == 0
+    assert (
+        run_command([sys.executable, "-c", "import sys; sys.exit(3)"], 5)["returncode"] == 3
+    )
+    assert (
+        run_command(
+            [
+                sys.executable,
+                "-c",
+                "import os, signal; os.kill(os.getpid(), signal.SIGTERM)",
+            ],
+            5,
+        )["returncode"]
+        == -15
+    )
+
+
 # ── 產生碼的 run_command 形狀仍要通過靜態契約 ──────────────────────────
 
 

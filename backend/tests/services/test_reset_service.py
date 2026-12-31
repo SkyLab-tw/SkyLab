@@ -784,6 +784,43 @@ def test_run_reset_blocks_before_stopping_when_zfs_newer_snapshot(
     assert pve["rollback"] == []
 
 
+def test_run_reset_releases_read_transaction_before_pve_prechecks(
+    pve: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """挖礦檢查查完就放掉讀取交易，ZFS 檢查與規格擷取的 PVE 請求不可佔住連線。"""
+    events: list[str] = []
+    monkeypatch.setattr(
+        reset_service.mining_guard,
+        "ensure_start_allowed",
+        lambda *args, **kwargs: events.append("mining_guard"),
+    )
+    monkeypatch.setattr(
+        reset_service,
+        "end_read_transaction",
+        lambda session: events.append("end_read_transaction"),
+    )
+    monkeypatch.setattr(
+        reset_service,
+        "_init_snapshot_blocked_by_zfs",
+        lambda *args: events.append("zfs_check") or False,
+    )
+
+    def _capture(*args):
+        events.append("capture_spec")
+        return {}, None
+
+    monkeypatch.setattr(reset_service, "_capture_spec_before_rollback", _capture)
+
+    reset_service._run_reset(101, "pve1", "qemu", USER.id)
+
+    assert events == [
+        "mining_guard",
+        "end_read_transaction",
+        "zfs_check",
+        "capture_spec",
+    ]
+
+
 # ---------------------------------------------------------------------------
 # 正在轉成範本／更新範本的母機不能重置
 # ---------------------------------------------------------------------------

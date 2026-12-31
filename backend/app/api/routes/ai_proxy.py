@@ -31,7 +31,11 @@ from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import JSONResponse, Response
 from sqlmodel import Session
 
-from app.api.ai_capacity import run_ai_db
+from app.api.ai_capacity import (
+    release_account_ingress,
+    run_ai_db,
+    try_acquire_account_ingress,
+)
 from app.api.deps import AIAPIUserDep
 from app.api.request_body import read_limited_body
 from app.core.db import engine
@@ -404,7 +408,21 @@ async def _relay_generation(
     quota = await _account_quota(user)
     user_key = str(user.id)
 
-    payload = await _json_payload(request)
+    # 認證之後以帳號為單位限制收本文的併發：同一帳號有多把金鑰時，中介層的
+    # 每憑證上限擋不住合起來佔滿全站入口，必須在這裡用帳號計數。超過上限
+    # 直接回 503（不讀本文）；本文讀完或失敗都在 finally 歸還名額。
+    if not try_acquire_account_ingress(user_key):
+        return relay_service.openai_error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Public AI ingress is busy for this account.",
+            error_type="server_error",
+            code="server_busy",
+            headers={"Retry-After": "1"},
+        )
+    try:
+        payload = await _json_payload(request)
+    finally:
+        release_account_ingress(user_key)
     if isinstance(payload, JSONResponse):
         return payload
     model_name = _request_model(payload)

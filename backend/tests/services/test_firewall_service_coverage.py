@@ -2864,6 +2864,7 @@ def replace_chain_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
                 )
             ]
         },
+        nat_rules=[],
         fail_dns_delete=False,
         fail_next_upsert=0,
         sync_calls=[],
@@ -2948,14 +2949,55 @@ def replace_chain_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     monkeypatch.setattr(rp_repo, "delete_rule", delete_rp_rule)
 
-    monkeypatch.setattr(nat_repo, "list_rules", lambda session: [])
-    monkeypatch.setattr(nat_repo, "list_rules_by_vmid", lambda session, vmid: [])
-    monkeypatch.setattr(nat_repo, "list_rules_by_vmids", lambda session, vmids: [])
+    monkeypatch.setattr(nat_repo, "list_rules", lambda session: list(state.nat_rules))
+    monkeypatch.setattr(
+        nat_repo,
+        "list_rules_by_vmid",
+        lambda session, vmid: [r for r in state.nat_rules if r.vmid == vmid],
+    )
+    monkeypatch.setattr(
+        nat_repo,
+        "list_rules_by_vmids",
+        lambda session, vmids: [r for r in state.nat_rules if r.vmid in vmids],
+    )
     monkeypatch.setattr(
         nat_repo,
         "list_rules_by_vmid_and_port",
-        lambda session, vmid, port, protocol: [],
+        lambda session, vmid, port, protocol: [
+            r
+            for r in state.nat_rules
+            if r.vmid == vmid
+            and r.internal_port == port
+            and r.protocol == protocol
+        ],
     )
+    monkeypatch.setattr(
+        nat_repo,
+        "is_external_port_taken",
+        lambda session, external_port, protocol: any(
+            r.external_port == external_port and r.protocol == protocol
+            for r in state.nat_rules
+        ),
+    )
+
+    def create_nat_rule(session: Any, rule: Any) -> Any:
+        if not any(r is rule for r in state.nat_rules):
+            state.nat_rules.append(rule)
+        return rule
+
+    monkeypatch.setattr(nat_repo, "create_rule", create_nat_rule)
+
+    def delete_nat_rule(session: Any, rule: Any, **kwargs: Any) -> None:
+        state.nat_rules[:] = [r for r in state.nat_rules if r is not rule]
+
+    monkeypatch.setattr(nat_repo, "delete_rule", delete_nat_rule)
+
+    def delete_nat_rules(session: Any, rules: Any, **kwargs: Any) -> Any:
+        doomed = {id(r) for r in rules}
+        state.nat_rules[:] = [r for r in state.nat_rules if id(r) not in doomed]
+        return rules
+
+    monkeypatch.setattr(nat_repo, "delete_rules", delete_nat_rules)
 
     monkeypatch.setattr(
         gw_repo,
@@ -3089,18 +3131,26 @@ def _switch_to_https(env: SimpleNamespace) -> Any:
 
 
 def test_replace_vm_service_keeps_service_when_dns_delete_times_out(
-    replace_chain_env: SimpleNamespace,
+    replace_chain_env: SimpleNamespace, caplog: pytest.LogCaptureFixture
 ) -> None:
     """撤下舊服務時 Cloudflare 刪除逾時：往外拋，但 PVE 規則、DB 規則、DNS 都還在。
 
     撤下要先清 Gateway 再刪 PVE 入站規則，DNS 刪除失敗時入站規則還沒被刪，
     還原路徑只重新同步 nginx，不可把 DB 規則或 DNS 紀錄弄丟。
     """
+    old_id = replace_chain_env.rp_rules[0].id
     replace_chain_env.fail_dns_delete = True
 
-    with pytest.raises(GatewayTimeoutError, match="dns delete timeout"):
-        _switch_to_https(replace_chain_env)
+    with caplog.at_level("ERROR", logger=fw.__name__):
+        with pytest.raises(GatewayTimeoutError, match="dns delete timeout"):
+            _switch_to_https(replace_chain_env)
 
+    # 第一次同步排除舊規則把網域從 nginx 拿掉，還原時再同步一次不排除
+    # 任何規則，把網域依 DB 補回 Gateway；還原成功不該記「還原也失敗」。
+    assert replace_chain_env.sync_calls == [frozenset({old_id}), None]
+    assert not any(
+        "還原原本的發布也失敗" in record.getMessage() for record in caplog.records
+    )
     assert [r["comment"] for r in replace_chain_env.pve_rules] == [
         "SkyLab:gateway->150:80/tcp"
     ]
@@ -3149,6 +3199,156 @@ def test_replace_vm_service_restores_old_settings_when_new_publish_fails(
     ]
     assert len(replace_chain_env.dns_records["zone-1"]) == 1
     assert replace_chain_env.dns_records["zone-1"][0].name == "app.example.com"
+
+
+def _fail_pve_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_delete(node: str, vmid: int, resource_type: Any, pos: int) -> None:
+        raise ProxmoxError("pve delete timeout")
+
+    monkeypatch.setattr(fw, "delete_rule_by_pos", fail_delete)
+
+
+def test_move_vm_service_restores_gateway_record_when_pve_delete_fails(
+    replace_chain_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """撤下舊服務時 Gateway 已清完、刪 PVE 入站規則失敗：只補回 Gateway 紀錄。
+
+    入站規則還在但反向代理列與 DNS 已被撤下時，原本的網址就失效了；
+    還原不可再呼叫 create_connection（會因規則已存在而失敗），要依舊
+    規格補回反向代理列與 DNS，且不動 PVE 規則。
+    """
+    _fail_pve_delete(monkeypatch)
+
+    with pytest.raises(ProxmoxError):
+        fw.move_vm_service(
+            150,
+            PortSpec(
+                port=80, protocol="tcp", domain="app.example.com", enable_https=False
+            ),
+            202,
+            PublishedServiceCreate(
+                port=80, mode="domain", domain="app.example.com"
+            ),
+            replace_chain_env.session,
+        )
+
+    assert len(replace_chain_env.rp_rules) == 1
+    assert replace_chain_env.rp_rules[0].vmid == 150
+    assert replace_chain_env.rp_rules[0].domain == "app.example.com"
+    assert replace_chain_env.rp_rules[0].enable_https is False
+    assert replace_chain_env.rp_rules[0].internal_port == 80
+    assert [r.name for r in replace_chain_env.dns_records["zone-1"]] == [
+        "app.example.com"
+    ]
+    assert [r["comment"] for r in replace_chain_env.pve_rules] == [
+        "SkyLab:gateway->150:80/tcp"
+    ]
+
+
+def test_replace_vm_service_restores_gateway_record_when_pve_delete_fails(
+    replace_chain_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同一台機器換發布設定時，刪 PVE 入站規則失敗也要補回原本的網域紀錄。"""
+    _fail_pve_delete(monkeypatch)
+
+    with pytest.raises(ProxmoxError):
+        _switch_to_https(replace_chain_env)
+
+    assert len(replace_chain_env.rp_rules) == 1
+    assert replace_chain_env.rp_rules[0].vmid == 150
+    assert replace_chain_env.rp_rules[0].domain == "app.example.com"
+    assert replace_chain_env.rp_rules[0].enable_https is False
+    assert [r.name for r in replace_chain_env.dns_records["zone-1"]] == [
+        "app.example.com"
+    ]
+    assert [r["comment"] for r in replace_chain_env.pve_rules] == [
+        "SkyLab:gateway->150:80/tcp"
+    ]
+
+
+def test_replace_vm_service_does_not_recreate_when_pve_delete_fails(
+    replace_chain_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Gateway 已清完、刪 PVE 入站規則失敗時，還原只補 Gateway 紀錄。
+
+    入站規則還在時不可再呼叫 ``create_connection``：會因規則已存在而失敗
+    並記下「還原原本的發布也失敗」。還原成功時 PVE 上仍只有一條入站規則。
+    """
+
+    def fail_delete(node: str, vmid: int, resource_type: Any, pos: int) -> None:
+        raise ProxmoxError("pve delete boom")
+
+    monkeypatch.setattr(fw, "delete_rule_by_pos", fail_delete)
+
+    with caplog.at_level("ERROR", logger=fw.__name__):
+        with pytest.raises(ProxmoxError):
+            _switch_to_https(replace_chain_env)
+
+    assert not any(
+        "還原原本的發布也失敗" in record.getMessage() for record in caplog.records
+    )
+    assert [r["comment"] for r in replace_chain_env.pve_rules] == [
+        "SkyLab:gateway->150:80/tcp"
+    ]
+    assert len(replace_chain_env.rp_rules) == 1
+    assert replace_chain_env.rp_rules[0].domain == "app.example.com"
+    assert replace_chain_env.rp_rules[0].enable_https is False
+    assert [r.name for r in replace_chain_env.dns_records["zone-1"]] == [
+        "app.example.com"
+    ]
+
+
+def test_replace_vm_service_restores_nat_rule_when_pve_delete_fails(
+    replace_chain_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """舊服務是 port 轉發時，刪 PVE 入站規則失敗要以原本的對外 port 補回 NAT。"""
+    replace_chain_env.rp_rules = []
+    replace_chain_env.pve_rules = [
+        {
+            "pos": 0,
+            "type": "in",
+            "action": "ACCEPT",
+            "proto": "tcp",
+            "dport": "8080",
+            "enable": 1,
+            "comment": "SkyLab:gateway->150:8080/tcp",
+        }
+    ]
+    replace_chain_env.nat_rules = [
+        SimpleNamespace(
+            id=uuid.uuid4(),
+            vmid=150,
+            vm_ip="10.0.0.5",
+            external_port=18080,
+            internal_port=8080,
+            protocol="tcp",
+        )
+    ]
+    _fail_pve_delete(monkeypatch)
+
+    with pytest.raises(ProxmoxError):
+        fw.replace_vm_service(
+            150,
+            PublishedServiceRef(port=8080),
+            PublishedServiceCreate(
+                port=8080, mode="port_forward", external_port=18081
+            ),
+            replace_chain_env.session,
+        )
+
+    assert len(replace_chain_env.nat_rules) == 1
+    assert replace_chain_env.nat_rules[0].vmid == 150
+    assert replace_chain_env.nat_rules[0].external_port == 18080
+    assert replace_chain_env.nat_rules[0].internal_port == 8080
+    assert replace_chain_env.nat_rules[0].protocol == "tcp"
+    assert replace_chain_env.nat_rules[0].vm_ip == "10.0.0.5"
+    assert [r["comment"] for r in replace_chain_env.pve_rules] == [
+        "SkyLab:gateway->150:8080/tcp"
+    ]
 
 
 # ─── 迷你拓撲 ───────────────────────────────────────────────────────────────

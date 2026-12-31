@@ -1,7 +1,10 @@
 """app.services.classroom.classroom_service 的分支覆蓋測試（權限、清單、編排與結束事件）。"""
 
+import asyncio
 import logging
+import struct
 import threading
+import time as time_module
 import uuid
 from datetime import UTC, date, datetime, time
 from typing import Any
@@ -16,6 +19,11 @@ from app.exceptions import (
     NotFoundError,
     PermissionDeniedError,
 )
+from app.infrastructure.vnc.handshake import (
+    PIXEL_FORMAT_32BPP,
+    RFB_VERSION,
+    ServerInitInfo,
+)
 from app.models import (
     BatchProvisionJob,
     BatchProvisionTask,
@@ -29,7 +37,11 @@ from app.models import (
     UserRole,
 )
 from app.services.classroom import classroom_service
-from app.services.classroom.vnc_session_manager import ClassroomSession, SessionMode
+from app.services.classroom.vnc_session_manager import (
+    ClassroomSession,
+    SessionMode,
+    VncSessionManager,
+)
 from tests.utils.class_machines import add_student_machine
 
 _TABLES = [
@@ -156,6 +168,7 @@ def _live(
     controller: uuid.UUID | None = None,
     vmid: int = 900,
     subscriber_count: int = 0,
+    subscriber_user_ids: frozenset[uuid.UUID] | None = None,
 ) -> ClassroomSession:
     return ClassroomSession(
         id=uuid.uuid4().hex,
@@ -165,6 +178,9 @@ def _live(
         started_by=started_by or uuid.uuid4(),
         controller_user_id=controller,
         subscriber_count=subscriber_count,
+        subscriber_user_ids=(
+            frozenset() if subscriber_user_ids is None else subscriber_user_ids
+        ),
     )
 
 
@@ -726,6 +742,7 @@ async def test_stop_session_with_other_subscribers_only_leaves(
         controller=admin.id,
         vmid=806,
         subscriber_count=2,
+        subscriber_user_ids=frozenset({admin.id, teacher.id}),
     )
     manager.sessions = [live]
 
@@ -749,6 +766,7 @@ async def test_stop_session_with_other_subscribers_keeps_session_for_starter(
         started_by=teacher.id,
         vmid=807,
         subscriber_count=2,
+        subscriber_user_ids=frozenset({teacher.id, uuid.uuid4()}),
     )
     manager.sessions = [live]
 
@@ -757,6 +775,274 @@ async def test_stop_session_with_other_subscribers_keeps_session_for_starter(
     assert manager.stopped == []
     assert manager.controllers == []
     assert presence.user_events == []
+
+
+async def test_stop_session_with_only_one_other_subscriber_keeps_session(
+    db: Session, manager: _FakeManager, presence: _FakePresence
+) -> None:
+    """呼叫者先斷線時訂閱連線數只剩 1，那一位是別人：仍不能收掉 session。"""
+    teacher = _user(db, UserRole.teacher)
+    teaching_class = _class(db, teacher)
+    other = uuid.uuid4()
+    live = _live(
+        class_id=teaching_class.id,
+        started_by=teacher.id,
+        vmid=808,
+        subscriber_count=1,
+        subscriber_user_ids=frozenset({other}),
+    )
+    manager.sessions = [live]
+
+    await classroom_service.stop_session(db, teacher, live.id)
+
+    assert manager.stopped == []
+    assert manager.controllers == []
+    assert presence.user_events == []
+
+
+async def test_stop_session_with_only_caller_subscribed_closes_session(
+    db: Session, manager: _FakeManager
+) -> None:
+    """訂閱者只有呼叫者自己時照舊收掉，不要留沒人用的 session。"""
+    teacher = _user(db, UserRole.teacher)
+    teaching_class = _class(db, teacher)
+    live = _live(
+        class_id=teaching_class.id,
+        started_by=teacher.id,
+        vmid=809,
+        subscriber_count=1,
+        subscriber_user_ids=frozenset({teacher.id}),
+    )
+    manager.sessions = [live]
+
+    await classroom_service.stop_session(db, teacher, live.id)
+
+    assert manager.stopped == [live.id]
+
+
+# --- 真實 VncSessionManager：呼叫者先斷線 -------------------------------------
+
+
+_REAL_INIT = ServerInitInfo(
+    width=640, height=480, pixel_format=PIXEL_FORMAT_32BPP, name=b"vm"
+)
+_REAL_HANDSHAKE_FRAMES = [RFB_VERSION, b"\x01", b"\x01"]
+_REAL_HANDSHAKE_PREFIX = (
+    RFB_VERSION
+    + b"\x01\x01"
+    + b"\x00\x00\x00\x00"
+    + struct.pack(">HH", 640, 480)
+    + PIXEL_FORMAT_32BPP
+    + struct.pack(">I", 2)
+    + b"vm"
+)
+
+
+class _RealUpstream:
+    """不連真實 PVE 的上游替身（只餵握手，不送畫面）。"""
+
+    def __init__(self) -> None:
+        self.sent: list[bytes] = []
+        self.closed = False
+        self._incoming: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+    async def recv(self) -> str | bytes:
+        item = await self._incoming.get()
+        if item is None:
+            raise ConnectionError("upstream closed")
+        return item
+
+    async def send(self, data: bytes) -> None:
+        self.sent.append(bytes(data))
+
+    async def close(self) -> None:
+        self.closed = True
+        self._incoming.put_nowait(None)
+
+
+class _RealSubscriberWs:
+    """已 accept 的下游訂閱者替身。"""
+
+    def __init__(self, frames: list[bytes] | None = None) -> None:
+        self.sent: list[bytes] = []
+        self.closed_code: int | None = None
+        self._send_gate = asyncio.Event()
+        self._send_gate.set()
+        self._incoming: asyncio.Queue[bytes | None] = asyncio.Queue()
+        for frame in frames or []:
+            self._incoming.put_nowait(frame)
+
+    async def receive_bytes(self) -> bytes:
+        item = await self._incoming.get()
+        if item is None:
+            raise RuntimeError("client disconnected")
+        return item
+
+    async def send_bytes(self, data: bytes) -> None:
+        await self._send_gate.wait()
+        if self.closed_code is not None:
+            raise RuntimeError("websocket closed")
+        self.sent.append(bytes(data))
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        self.closed_code = code
+        self._send_gate.set()
+        self._incoming.put_nowait(None)
+
+    def disconnect(self) -> None:
+        self._incoming.put_nowait(None)
+
+
+async def _wait_until(predicate: Any, timeout: float = 2.0) -> None:
+    deadline = time_module.monotonic() + timeout
+    while time_module.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not met within timeout")
+
+
+@pytest.fixture
+def real_manager(monkeypatch: pytest.MonkeyPatch) -> VncSessionManager:
+    async def fake_connect(
+        _self: VncSessionManager, _vmid: int
+    ) -> tuple[_RealUpstream, ServerInitInfo]:
+        return _RealUpstream(), _REAL_INIT
+
+    monkeypatch.setattr(VncSessionManager, "_connect_upstream", fake_connect)
+    manager = VncSessionManager()
+    monkeypatch.setattr(classroom_service, "vnc_session_manager", manager)
+    return manager
+
+
+async def _attach_real(
+    manager: VncSessionManager, session_id: str, user_id: uuid.UUID
+) -> tuple[_RealSubscriberWs, asyncio.Task[None]]:
+    ws = _RealSubscriberWs(frames=list(_REAL_HANDSHAKE_FRAMES))
+    task = asyncio.create_task(
+        manager.attach_subscriber(session_id, user_id=user_id, websocket=ws)
+    )
+    await _wait_until(
+        lambda: b"".join(ws.sent).startswith(_REAL_HANDSHAKE_PREFIX)
+    )
+    return ws, task
+
+
+async def test_stop_session_keeps_session_when_caller_disconnected_first(
+    db: Session,
+    real_manager: VncSessionManager,
+    presence: _FakePresence,
+) -> None:
+    """A、B 都在看，A 先斷線再按停止：B 的畫面不能被中斷。"""
+    teacher = _user(db, UserRole.teacher)
+    other_teacher = _user(db, UserRole.teacher)
+    student = _user(db, UserRole.student)
+    teaching_class = _class(db, teacher, student)
+    _resource(db, student.id, 810)
+    live = await real_manager.start_session(
+        vmid=810,
+        mode=SessionMode.monitor,
+        class_id=teaching_class.id,
+        started_by=teacher.id,
+    )
+    _ws_a, task_a = await _attach_real(real_manager, live.id, teacher.id)
+    ws_b, task_b = await _attach_real(real_manager, live.id, other_teacher.id)
+    await _wait_until(
+        lambda: real_manager.get_session(live.id).subscriber_user_ids  # type: ignore[union-attr]
+        == frozenset({teacher.id, other_teacher.id})
+    )
+
+    _ws_a.disconnect()
+    await _wait_until(
+        lambda: real_manager.get_session(live.id).subscriber_user_ids  # type: ignore[union-attr]
+        == frozenset({other_teacher.id})
+    )
+    await _wait_until(task_a.done)
+
+    await classroom_service.stop_session(db, teacher, live.id)
+
+    remaining = real_manager.get_session(live.id)
+    assert remaining is not None
+    assert remaining.subscriber_user_ids == frozenset({other_teacher.id})
+    assert ws_b.closed_code is None
+    await real_manager.stop_session(live.id)
+    await asyncio.wait_for(task_b, timeout=5)
+
+
+async def test_stop_session_closes_session_when_only_caller_has_two_tabs(
+    db: Session,
+    real_manager: VncSessionManager,
+    presence: _FakePresence,
+) -> None:
+    """同一個人開兩個分頁，關掉一個後沒有別人：照舊收掉，不要留閒置 session。"""
+    teacher = _user(db, UserRole.teacher)
+    student = _user(db, UserRole.student)
+    teaching_class = _class(db, teacher, student)
+    _resource(db, student.id, 811)
+    live = await real_manager.start_session(
+        vmid=811,
+        mode=SessionMode.monitor,
+        class_id=teaching_class.id,
+        started_by=teacher.id,
+    )
+    ws_first, task_first = await _attach_real(real_manager, live.id, teacher.id)
+    _ws_second, task_second = await _attach_real(real_manager, live.id, teacher.id)
+    await _wait_until(
+        lambda: real_manager.get_session(live.id).subscriber_count == 2  # type: ignore[union-attr]
+    )
+
+    ws_first.disconnect()
+    await _wait_until(
+        lambda: real_manager.get_session(live.id).subscriber_count == 1  # type: ignore[union-attr]
+    )
+    await _wait_until(task_first.done)
+
+    await classroom_service.stop_session(db, teacher, live.id)
+
+    assert real_manager.get_session(live.id) is None
+    await asyncio.wait_for(task_second, timeout=5)
+
+
+async def test_stop_session_releases_control_when_other_still_watching(
+    db: Session,
+    real_manager: VncSessionManager,
+    presence: _FakePresence,
+) -> None:
+    """A 有控制權、B 在看，A 先斷線再停止：控制權釋放、session 還在。"""
+    teacher = _user(db, UserRole.teacher)
+    other_teacher = _user(db, UserRole.teacher)
+    student = _user(db, UserRole.student)
+    teaching_class = _class(db, teacher, student)
+    _resource(db, student.id, 812)
+    live = await real_manager.start_session(
+        vmid=812,
+        mode=SessionMode.monitor,
+        class_id=teaching_class.id,
+        started_by=teacher.id,
+    )
+    _ws_a, task_a = await _attach_real(real_manager, live.id, teacher.id)
+    ws_b, task_b = await _attach_real(real_manager, live.id, other_teacher.id)
+    await real_manager.set_controller(live.id, teacher.id)
+
+    _ws_a.disconnect()
+    await _wait_until(
+        lambda: real_manager.get_session(live.id).subscriber_user_ids  # type: ignore[union-attr]
+        == frozenset({other_teacher.id})
+    )
+    await _wait_until(task_a.done)
+
+    await classroom_service.stop_session(db, teacher, live.id)
+
+    remaining = real_manager.get_session(live.id)
+    assert remaining is not None
+    assert remaining.controller_user_id is None
+    assert remaining.subscriber_user_ids == frozenset({other_teacher.id})
+    assert ws_b.closed_code is None
+    assert [(uid, event["type"]) for uid, event in presence.user_events] == [
+        (student.id, "takeover_stopped")
+    ]
+    await real_manager.stop_session(live.id)
+    await asyncio.wait_for(task_b, timeout=5)
 
 
 # --- 結束事件 ---------------------------------------------------------------

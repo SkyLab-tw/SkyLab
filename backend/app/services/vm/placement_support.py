@@ -101,18 +101,22 @@ def load_cluster_state() -> tuple[list[NodeSnapshot], list[ResourceSnapshot]]:
     不把部分結果當成完整叢集。機器清單不套 pool 篩選：節點上不屬
     平台的機器一樣佔著 CPU／記憶體，已分配量要算進去。
 
-    例外是 ``cluster_state_scope`` 裡：同一次重排的各張申請共用進入
-    範圍時抓的那一份快照，避免每張申請都重讀一次 PVE 卻看到不同
-    的快照；範圍外呼叫仍一律重讀。
+    例外是 ``cluster_state_scope`` 裡：同一次重排的各張申請共用
+    範圍內第一次呼叫時抓的那一份快照，避免每張申請都重讀一次 PVE
+    卻看到不同的快照；範圍外呼叫仍一律重讀。範圍內讀取失敗不記成
+    快照，下一次呼叫會重讀；每次回傳的都是快照的複本，呼叫端改動
+    回傳的物件不會影響後續呼叫。
     """
     if _cluster_state_scope_active.get():
         snapshot = _cluster_state_snapshot.get()
-        if snapshot is not None:
-            nodes, resources = snapshot
-            return (
-                [node.model_copy(deep=True) for node in nodes],
-                [guest.model_copy(deep=True) for guest in resources],
-            )
+        if snapshot is None:
+            snapshot = _load_cluster_state_fresh()
+            _cluster_state_snapshot.set(snapshot)
+        nodes, resources = snapshot
+        return (
+            [node.model_copy(deep=True) for node in nodes],
+            [guest.model_copy(deep=True) for guest in resources],
+        )
     return _load_cluster_state_fresh()
 
 
@@ -120,21 +124,20 @@ def load_cluster_state() -> tuple[list[NodeSnapshot], list[ResourceSnapshot]]:
 def cluster_state_scope():
     """同一次決策（例如重排一批申請）共用一份叢集快照。
 
-    進入範圍時強制重讀一次，範圍內的 ``load_cluster_state`` 都回傳
-    這份快照的複本；離開範圍後下一次呼叫又重讀。巢狀進入沿用外層
-    的快照，不重讀。
+    進入範圍時不讀取 PVE；第一次呼叫 ``load_cluster_state`` 時才讀，
+    之後範圍內的呼叫都回傳這份快照的複本，讀取失敗不記成快照、
+    下一次呼叫會重讀。離開範圍後下一次呼叫又重讀（中途拋出例外
+    也一樣）。巢狀進入沿用外層的快照，不重讀。
     """
     if _cluster_state_scope_active.get():
         yield
         return
     active_token = _cluster_state_scope_active.set(True)
-    snapshot_token = None
+    snapshot_token = _cluster_state_snapshot.set(None)
     try:
-        snapshot_token = _cluster_state_snapshot.set(_load_cluster_state_fresh())
         yield
     finally:
-        if snapshot_token is not None:
-            _cluster_state_snapshot.reset(snapshot_token)
+        _cluster_state_snapshot.reset(snapshot_token)
         _cluster_state_scope_active.reset(active_token)
 
 

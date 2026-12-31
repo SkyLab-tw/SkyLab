@@ -232,6 +232,28 @@ def test_reconcile_session_already_applied_topology_is_ready(qdb: Session) -> No
     assert result.last_error is None
 
 
+def test_reconcile_session_marks_undelivered_topology_failure(
+    qdb: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """機器都建好但拓撲套不起來、從未交付：last_error 要帶網路設定失敗前綴。"""
+    practice, _requests = _session_graph(qdb)
+    monkeypatch.setattr(
+        quick_practice,
+        "_apply_session_topology",
+        lambda _session, *, practice: (
+            ["9100: firewall configuration failed"],
+            [],
+        ),
+    )
+
+    result = quick_practice.reconcile_session(qdb, practice_id=practice.id)
+
+    assert result is not None
+    assert result.status == "partial_failed"
+    assert (result.last_error or "").startswith(quick_practice.TOPOLOGY_FAILURE_PREFIX)
+    assert "9100: firewall configuration failed" in (result.last_error or "")
+
+
 def test_reconcile_for_request_reconciles_owning_session(
     qdb: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -400,6 +422,33 @@ def test_queue_reclaim_preserves_machine_failure_prefix(
     qdb.refresh(practice)
     assert practice.status == "reclaiming"
     assert (practice.last_error or "").startswith(quick_practice.MACHINE_FAILURE_PREFIX)
+    assert "無法排入回收" in (practice.last_error or "")
+
+
+def test_queue_reclaim_preserves_topology_failure_prefix(
+    qdb: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """拓撲失敗的練習回收時暫時查不到 PVE，也不能把網路設定失敗前綴蓋掉。"""
+    practice, requests = _session_graph(qdb)
+    _add_resources(qdb, requests)
+    practice.last_error = (
+        quick_practice.TOPOLOGY_FAILURE_PREFIX + "9100: firewall configuration failed"
+    )
+    qdb.add(practice)
+    qdb.commit()
+    monkeypatch.setattr(deletion_service, "list_active_for_vmids", lambda **_kw: {})
+
+    def boom(vmid):
+        raise RuntimeError("pve down")
+
+    monkeypatch.setattr(proxmox_service, "find_resource", boom)
+
+    queued = quick_practice._queue_session_reclaim(qdb, practice=practice)
+
+    assert queued == 0
+    qdb.refresh(practice)
+    assert practice.status == "reclaiming"
+    assert (practice.last_error or "").startswith(quick_practice.TOPOLOGY_FAILURE_PREFIX)
     assert "無法排入回收" in (practice.last_error or "")
 
 
@@ -824,6 +873,52 @@ def test_daily_limit_ignores_machine_failure_practices(
         student=student,
         version=_version,
         last_error=quick_practice.MACHINE_FAILURE_PREFIX + "DB",
+    )
+    monkeypatch.setattr(
+        quick_practice,
+        "_assert_cluster_capacity",
+        lambda _s, *, nodes, user_id, until: {},
+    )
+    monkeypatch.setattr(
+        quick_practice,
+        "get_schedule_policy",
+        lambda *, session: SimpleNamespace(practice_session_hours=2),
+    )
+    monkeypatch.setattr(
+        ip_management_service,
+        "reserve_ips",
+        lambda session, *, teaching_class_id, reservation_keys: {},
+    )
+    monkeypatch.setattr(
+        vm_request_service,
+        "create_quick_practice_request",
+        lambda **_kw: SimpleNamespace(id=uuid.uuid4()),
+    )
+    monkeypatch.setattr(
+        vm_request_service,
+        "submit_course_provision",
+        lambda session, *, request_id, user_id: None,
+    )
+
+    practice = quick_practice.launch(
+        qdb, user=student, environment_id=environment.id
+    )
+
+    assert practice.status == "creating"
+
+
+def test_daily_limit_ignores_topology_failure_practices(
+    qdb: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """拓撲一直套不起來、從未交付的練習不計次：上限滿了仍可再開。"""
+    environment, _version, _teacher = _env_with_version(qdb)
+    student = _user(qdb)
+    _reclaimed_with_error(
+        qdb,
+        student=student,
+        version=_version,
+        last_error=quick_practice.TOPOLOGY_FAILURE_PREFIX
+        + "9100: firewall configuration failed",
     )
     monkeypatch.setattr(
         quick_practice,

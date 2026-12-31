@@ -1096,5 +1096,8 @@ async def chat_with_rubric(
         metrics=metrics,
         conversation_focus=conversation_focus,
         proposal_status=proposal_status,
-        tool_calls=dedupe_tool_outcomes_keep_latest(tool_outcomes) or None,
+        tool_calls=dedupe_tool_outcomes_keep_latest(
+            tool_outcomes, existing_ids=existing_ids
+        )
+        or None,
     )

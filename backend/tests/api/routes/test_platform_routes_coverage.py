@@ -270,12 +270,8 @@ def test_audit_routes_delegate_to_service(monkeypatch: pytest.MonkeyPatch) -> No
     )
     assert service.export_csv_chunks.call_args.kwargs["with_bom"] is True
 
-    # 非管理員：先查最近一次轉移、再全量撈（遮罩與截點在路由層做），
-    # 具體遮罩／截點行為見 test_audit_logs_resource_visibility.py
-    from app.schemas import AuditLogsPublic
-
-    service.get_all.reset_mock()
-    service.get_all.side_effect = lambda **_kwargs: AuditLogsPublic(data=[], count=0)
+    # 單台機器的操作紀錄：截點與遮罩交給 service 的 get_resource_logs，
+    # route 只傳 session、viewer、vmid 與分頁
     result = audit_route.get_resource_audit_logs(
         vmid=101,
         session=session,
@@ -284,12 +280,10 @@ def test_audit_routes_delegate_to_service(monkeypatch: pytest.MonkeyPatch) -> No
         skip=5,
         limit=20,
     )
-    assert result.data == []
-    assert result.count == 0
-    assert service.get_all.call_count == 2
-    assert service.get_all.call_args_list[0].kwargs["action"] is not None
-    assert service.get_all.call_args_list[1].kwargs["resource_vmid"] == 101
-    assert service.get_all.call_args_list[1].kwargs["limit"] == 500
+    assert result is service.get_resource_logs.return_value
+    service.get_resource_logs.assert_called_once_with(
+        session=session, viewer=_USER, vmid=101, skip=5, limit=20
+    )
 
 
 # ─── desktop_client ──────────────────────────────────────────────────────────

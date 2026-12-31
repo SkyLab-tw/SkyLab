@@ -672,3 +672,129 @@ def test_apply_status_derivation(monkeypatch: pytest.MonkeyPatch) -> None:
     assert scs._apply_status(_row(approved, apply_started_at=now)) == "applying"
     monkeypatch.setattr(scs.background_tasks, "is_active", lambda _tid: False)
     assert scs._apply_status(_row(approved, apply_started_at=now)) == "interrupted"
+
+
+# ── _apply_spec_changes：balloon ──────────────────────────────────────────
+
+
+class _ConfigFakeProxmox:
+    """只回 get_config / 收 update_config 的替身，給 _apply_spec_changes 直接測。"""
+
+    def __init__(
+        self, config: dict[str, Any], *, config_error: Exception | None = None
+    ) -> None:
+        self._config = dict(config)
+        self._config_error = config_error
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    def get_config(
+        self, node: str, vmid: int, rtype: str, *, current: bool = False
+    ) -> dict[str, Any]:
+        self.calls.append(("get_config", (node, vmid, rtype)))
+        if self._config_error is not None:
+            raise self._config_error
+        return dict(self._config)
+
+    def update_config(self, node: str, vmid: int, rtype: str, **params: Any) -> None:
+        self.calls.append(("update_config", (node, vmid, rtype, params)))
+
+    def update_params(self) -> dict[str, Any]:
+        for name, args in self.calls:
+            if name == "update_config":
+                return args[3]
+        raise AssertionError("update_config was not called")
+
+
+def _apply_direct(
+    monkeypatch: pytest.MonkeyPatch,
+    fake: _ConfigFakeProxmox,
+    *,
+    rtype: str = "qemu",
+    requested_cpu: int | None = None,
+    requested_memory: int | None = None,
+) -> list[str]:
+    monkeypatch.setattr(scs, "proxmox_service", fake)
+    monkeypatch.setattr(scs, "_assert_apply_lease", lambda _vmid: None)
+    # balloon 判斷在 provisioning_service 裡，它讀的是自己的
+    # proxmox_service，兩個模組的替身要指向同一支假物件。
+    from app.services.proxmox import provisioning_service
+
+    monkeypatch.setattr(provisioning_service, "proxmox_service", fake)
+    request = SimpleNamespace(
+        vmid=150,
+        requested_cpu=requested_cpu,
+        requested_memory=requested_memory,
+        requested_disk=None,
+        current_cpu=2,
+        current_memory=4096,
+        current_disk=20,
+    )
+    return scs._apply_spec_changes(
+        db_request=request,
+        resource_info={"node": "pve1", "type": rtype, "vmid": 150},
+    )
+
+
+def test_memory_shrink_lowers_balloon_in_same_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 現況 balloon 大於新 memory 時，同一筆 update_config 要一併把
+    # balloon 降到新 memory，否則 PVE 會拒絕整筆設定。
+    fake = _ConfigFakeProxmox({"balloon": 4096})
+    changes = _apply_direct(monkeypatch, fake, requested_memory=2048)
+
+    assert fake.update_params() == {"memory": 2048, "balloon": 2048}
+    assert [name for name, _ in fake.calls] == ["get_config", "update_config"]
+    assert fake.calls[0][1] == ("pve1", 150, "qemu")
+    assert changes == ["Memory: 4096 -> 2048MB"]
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"balloon": 1024},  # balloon 不高於新 memory，不用動
+        {"balloon": 2048},  # 等於新 memory，也不動
+        {},  # 沒設 balloon
+    ],
+)
+def test_memory_change_without_balloon_overhang(
+    monkeypatch: pytest.MonkeyPatch, config: dict[str, Any]
+) -> None:
+    fake = _ConfigFakeProxmox(config)
+    _apply_direct(monkeypatch, fake, requested_memory=2048)
+
+    assert fake.update_params() == {"memory": 2048}
+
+
+def test_lxc_memory_change_does_not_read_balloon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # LXC 沒有 balloon：不讀設定、不帶這個鍵。
+    fake = _ConfigFakeProxmox({"balloon": 4096})
+    _apply_direct(monkeypatch, fake, rtype="lxc", requested_memory=2048)
+
+    assert fake.update_params() == {"memory": 2048}
+    assert all(name != "get_config" for name, _ in fake.calls)
+
+
+def test_cpu_only_change_does_not_read_balloon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _ConfigFakeProxmox({"balloon": 4096})
+    _apply_direct(monkeypatch, fake, requested_cpu=4)
+
+    assert fake.update_params() == {"cores": 4, "sockets": 1}
+    assert all(name != "get_config" for name, _ in fake.calls)
+
+
+def test_balloon_config_read_failure_blocks_memory_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 讀不到現況設定時不能吞掉例外照寫 memory：balloon 可能還在，
+    # 整筆設定一樣會被 PVE 拒絕，而且要讓套用失敗而不是假裝成功。
+    fake = _ConfigFakeProxmox({}, config_error=ProxmoxError("config unavailable"))
+
+    with pytest.raises(ProxmoxError):
+        _apply_direct(monkeypatch, fake, requested_memory=2048)
+
+    assert all(name != "update_config" for name, _ in fake.calls)

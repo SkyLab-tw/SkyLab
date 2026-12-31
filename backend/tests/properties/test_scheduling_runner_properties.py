@@ -6,8 +6,10 @@ gate 回傳（或拋出）什麼、每個任務成功或拋什麼例外都由 Hy
 """
 
 import asyncio
+import inspect
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -32,6 +34,17 @@ class Script:
     # 每一輪、每個任務的結果
     tasks: list[list[TaskOutcome]]
     observer_breaks: bool = False
+
+
+@dataclass
+class _MidStopCase:
+    # 在第 stop_tick 輪的第 stop_index 個任務執行期間設定停止訊號；
+    # 前面每一輪都完整跑完，停止那一輪之後不可以再開始任務或新的一輪。
+    task_count: int
+    stop_tick: int
+    stop_index: int
+    with_gate: bool
+    handler_kind: Literal["sync", "async"]
 
 
 @dataclass
@@ -107,6 +120,33 @@ class _Observer:
             (task_name, ok, type(error) if error else None, duration_seconds)
         )
         self._maybe_break()
+
+
+class _MidStopObserver:
+    """中途停止測試用的觀察者：記下目前是第幾輪，讓 handler 認得自己是哪一輪。"""
+
+    def __init__(self, record: Record, state: dict[str, object]) -> None:
+        self.record = record
+        self.state = state
+
+    async def on_start(self, task_names: list[str]) -> None:
+        self.record.on_start.append(task_names)
+
+    async def on_tick(self, *, is_leader: bool) -> None:
+        self.record.on_tick.append(is_leader)
+        self.state["tick"] = len(self.record.on_tick) - 1
+
+    async def on_task(
+        self,
+        task_name: str,
+        *,
+        ok: bool,
+        duration_seconds: float,
+        error: BaseException | None,
+    ) -> None:
+        self.record.on_task.append(
+            (task_name, ok, type(error) if error else None, duration_seconds)
+        )
 
 
 class _ListHandler(logging.Handler):
@@ -206,6 +246,87 @@ def _run(script: Script, *, with_gate: bool = True) -> Record:
     return record
 
 
+def _run_mid_stop(case: _MidStopCase) -> Record:
+    record = Record()
+    state: dict[str, object] = {"tick": -1, "loop": None}
+
+    async def _fake_run_async(task: ScheduledTask) -> object:
+        # 非同步 handler 在 event loop 上執行：直接呼叫並等它跑完，
+        # 這裡設定停止訊號不需要跨執行緒。
+        result = task.handler()
+        if inspect.isawaitable(result):
+            await result
+        return None
+
+    async def main() -> None:
+        record.loop_thread = threading.get_ident()
+        stop = asyncio.Event()
+        state["loop"] = asyncio.get_running_loop()
+
+        def sync_handler_for(index: int):
+            def handler() -> None:
+                tick = state["tick"]
+                record.runs.append((tick, index))  # type: ignore[arg-type]
+                if tick == case.stop_tick and index == case.stop_index:
+                    loop = state["loop"]
+                    assert isinstance(loop, asyncio.AbstractEventLoop)
+                    loop.call_soon_threadsafe(stop.set)
+                    # 等停止訊號真的生效再結束，否則 runner 還沒看到
+                    # 就開始下一個任務，測試會不穩定。
+                    deadline = time.monotonic() + 5
+                    while not stop.is_set():
+                        if time.monotonic() > deadline:
+                            raise RuntimeError("stop_event was not set from handler thread")
+                        time.sleep(0.001)
+
+            return handler
+
+        def async_handler_for(index: int):
+            async def handler() -> None:
+                tick = state["tick"]
+                record.runs.append((tick, index))  # type: ignore[arg-type]
+                if tick == case.stop_tick and index == case.stop_index:
+                    stop.set()
+
+            return handler
+
+        if case.handler_kind == "sync":
+            tasks = [
+                ScheduledTask(name=f"task-{i}", handler=sync_handler_for(i))
+                for i in range(case.task_count)
+            ]
+        else:
+            tasks = [
+                ScheduledTask(name=f"task-{i}", handler=async_handler_for(i))
+                for i in range(case.task_count)
+            ]
+
+        def gate_factory() -> _Gate:
+            return _Gate("leader", record)
+
+        await asyncio.wait_for(
+            runner.run_polling_scheduler(
+                stop_event=stop,
+                interval_seconds=0,
+                tasks=tasks,
+                leader_gate=gate_factory if case.with_gate else None,
+                observer=_MidStopObserver(record, state),
+            ),
+            timeout=30,
+        )
+
+    if case.handler_kind == "async":
+        original_run_sync_task = runner.run_sync_task
+        runner.run_sync_task = _fake_run_async  # type: ignore[assignment]
+        try:
+            asyncio.run(main())
+        finally:
+            runner.run_sync_task = original_run_sync_task
+    else:
+        asyncio.run(main())
+    return record
+
+
 @st.composite
 def scripts(draw: st.DrawFn, gate_outcomes: tuple[GateOutcome, ...] = ("leader", "follower", "db_down", "broken")) -> Script:
     ticks = draw(st.integers(1, 6))
@@ -222,6 +343,18 @@ def scripts(draw: st.DrawFn, gate_outcomes: tuple[GateOutcome, ...] = ("leader",
         for _ in range(ticks)
     ]
     return Script(gates=gates, tasks=tasks, observer_breaks=draw(st.booleans()))
+
+
+@st.composite
+def mid_stop_cases(draw: st.DrawFn) -> _MidStopCase:
+    task_count = draw(st.integers(2, 4))
+    return _MidStopCase(
+        task_count=task_count,
+        stop_tick=draw(st.integers(0, 3)),
+        stop_index=draw(st.integers(0, task_count - 2)),
+        with_gate=draw(st.booleans()),
+        handler_kind=draw(st.sampled_from(("sync", "async"))),
+    )
 
 
 def _expected_runs(script: Script) -> list[tuple[int, int]]:
@@ -341,3 +474,39 @@ def test_without_a_gate_every_tick_runs_the_tasks(script: Script) -> None:
     record = _run(script, with_gate=False)
     assert record.runs == _expected_runs(script)
     assert record.enters == []
+
+
+@settings(max_examples=60)
+@given(case=mid_stop_cases())
+def test_stop_set_during_a_task_prevents_remaining_tasks_in_the_tick(case: _MidStopCase) -> None:
+    """任務執行期間收到停止訊號時，本輪剩下的任務與後續每一輪都不再開始。
+
+    停止訊號在第 stop_tick 輪的第 stop_index 個任務裡設定：那個任務要跑完
+    並通知觀察者，之後的任務不能開始，迴圈要自己結束（不是靠逾時）。
+    有 gate 與沒有 gate、handler 在執行緒跑與在 event loop 上跑都要測。
+    """
+    record = _run_mid_stop(case)
+    expected_runs = [
+        (tick, index)
+        for tick in range(case.stop_tick + 1)
+        for index in range(case.task_count if tick < case.stop_tick else case.stop_index + 1)
+    ]
+    assert record.runs == expected_runs
+    assert record.on_tick == [True] * (case.stop_tick + 1)
+    assert [(name, ok, err) for name, ok, err, _ in record.on_task] == [
+        (f"task-{index}", True, None) for _, index in expected_runs
+    ]
+    assert all(duration >= 0 for *_, duration in record.on_task)
+    # 設停止訊號的那個任務有跑完並通知觀察者，且它是最後一個被通知的任務。
+    assert record.on_task[-1][0] == f"task-{case.stop_index}"
+    assert record.on_task[-1][1] is True
+    assert record.on_task[-1][2] is None
+    if case.with_gate:
+        assert len(record.enters) == case.stop_tick + 1
+        assert len(record.exits) == len(record.enters)
+        assert all(args == (None, None, None) for _, args in record.exits)
+        assert record.loop_thread not in record.enters
+        assert all(thread != record.loop_thread for thread, _ in record.exits)
+    else:
+        assert record.enters == []
+        assert record.exits == []

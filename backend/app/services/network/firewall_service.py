@@ -2900,9 +2900,10 @@ def _old_gateway_record_still_present(
 def _inbound_rule_present(vmid: int, old_spec: PortSpec) -> bool:
     """PVE 上是否還留著舊服務的入站規則（comment 比對）。
 
-    撤下時 Gateway 已清完、PVE 規則刪不掉的話服務還在：還原不可再呼叫
-    ``create_connection``，它會因 ``connectionAlreadyExists`` 失敗並多記一筆
-    「還原也失敗」。讀不到規則就往外拋，不把「讀取失敗」當成「規則不在」。
+    撤下時 Gateway 已清完、PVE 規則刪不掉的話，入站規則還在、Gateway
+    紀錄已撤：還原要補回 Gateway 紀錄，不可再呼叫 ``create_connection``
+    （會因 ``connectionAlreadyExists`` 失敗），也不必動 PVE 規則。
+    讀不到規則就往外拋，不把「讀取失敗」當成「規則不在」。
     """
     try:
         resource = proxmox_service.find_resource(vmid)
@@ -2959,6 +2960,50 @@ def _restore_inbound_rule_only(
         from app.services.network import reverse_proxy_service
 
         reverse_proxy_service.sync_to_gateway(session)
+
+
+def _restore_gateway_record_only(
+    vmid: int, old_spec: PortSpec, session: Session
+) -> None:
+    """入站規則還在、Gateway 紀錄已撤乾淨時，只補回 Gateway 紀錄，不碰 PVE 規則。
+
+    撤下先清 Gateway、最後才刪 PVE 入站規則：刪 PVE 規則失敗時入站規則
+    還在，但網址或對外 port 的紀錄已經沒了，剩下的入站規則沒有對外入口。
+    這裡依舊規格重新建立反向代理或 NAT 紀錄；僅開放防火牆沒有 Gateway
+    紀錄，什麼都不用做。IP 與建立路徑（``create_connection``）一樣以
+    配發紀錄為準，取不到就拋錯，不可猜一個位址寫進 Gateway。
+    """
+    if not old_spec.domain and old_spec.external_port is None:
+        return
+    vm_ip = _get_publishable_vm_ip(vmid, session)
+    if vm_ip is None:
+        raise BadRequestError(
+            t("firewall.targetVmNoIpForExternalAccess", vmid=vmid)
+        )
+    if old_spec.domain:
+        from app.services.network import reverse_proxy_service
+
+        reverse_proxy_service.apply_reverse_proxy_rule_for_domain(
+            session=session,
+            vmid=vmid,
+            vm_ip=vm_ip,
+            domain=old_spec.domain,
+            internal_port=old_spec.port,
+            enable_https=old_spec.enable_https,
+            allow_indexing=old_spec.allow_indexing,
+        )
+    elif old_spec.external_port is not None:
+        from app.services.network import nat_service
+
+        nat_service.apply_nat_rule(
+            session=session,
+            vmid=vmid,
+            vm_ip=vm_ip,
+            external_port=old_spec.external_port,
+            internal_port=old_spec.port,
+            protocol=old_spec.protocol,
+            enforce_pool=False,
+        )
 
 
 def replace_vm_service(
@@ -3062,14 +3107,15 @@ def replace_vm_service(
         try:
             # 撤下中途失敗時舊服務的 Gateway 紀錄可能還在：只補入站規則，
             # 不可再走 create_connection（會把自己的紀錄當衝突）；紀錄已
-            # 撤乾淨但入站規則還在（刪 PVE 規則時失敗）時也什麼都不用做，
-            # 再呼叫 create_connection 只會因 connectionAlreadyExists
-            # 失敗。兩者都不成立才完整重新建立。還原舊服務一律略過配號池
-            # 檢查，舊 port 可能是配號池加進來之前就建立的。
+            # 撤乾淨但入站規則還在（刪 PVE 規則時失敗）時只補回 Gateway
+            # 紀錄，不碰入站規則，再呼叫 create_connection 只會因
+            # connectionAlreadyExists 失敗。兩者都不成立才完整重新建立。
+            # 還原舊服務一律略過配號池檢查，舊 port 可能是配號池加進來
+            # 之前就建立的。
             if _old_gateway_record_still_present(vmid, old_service, session):
                 _restore_inbound_rule_only(vmid, old_spec, session)
             elif _inbound_rule_present(vmid, old_spec):
-                pass
+                _restore_gateway_record_only(vmid, old_spec, session)
             else:
                 create_connection(
                     source_vmid=None,
@@ -3102,8 +3148,8 @@ def move_vm_service(
     連不上就擋下、什麼都不動。撤下或發布任一步失敗時把舊服務發布回
     原機器——撤下中途失敗、Gateway 紀錄還在時只補回入站規則，不可再
     走 ``create_connection``（會把自己的紀錄當衝突）；紀錄已撤乾淨但
-    入站規則還在時什麼都不用做，兩者都不成立才完整重新建立。還原也
-    失敗時記 ERROR，仍往外拋原本的例外。
+    入站規則還在時只補回 Gateway 紀錄，不碰入站規則；兩者都不成立
+    才完整重新建立。還原也失敗時記 ERROR，仍往外拋原本的例外。
     """
     old_service = _service_from_spec(old_spec, firewall_rule_present=True)
     _ensure_gateway_reachable(session)
@@ -3126,9 +3172,9 @@ def move_vm_service(
                 _restore_inbound_rule_only(old_vmid, old_spec, session)
             elif _inbound_rule_present(old_vmid, old_spec):
                 # Gateway 紀錄已撤乾淨、入站規則還在（刪 PVE 規則時失敗）：
-                # 什麼都不用做，再呼叫 create_connection 只會因
-                # connectionAlreadyExists 失敗
-                pass
+                # 只補回 Gateway 紀錄，不碰入站規則；再呼叫
+                # create_connection 只會因 connectionAlreadyExists 失敗
+                _restore_gateway_record_only(old_vmid, old_spec, session)
             else:
                 create_connection(
                     source_vmid=None,

@@ -506,9 +506,12 @@ def _require_session_operator(
 async def stop_session(session: Session, user: User, session_id: str) -> None:
     """發起者或 admin 可停止；live_stopped 由 on_session_end 統一推播。
 
-    還有其他訂閱者掛著的 monitor session 只是「離開」：只釋放呼叫者自己的
-    控制權，不收掉整個 session，否則後加入的人關視窗會把正在觀看的人
-    一併踢掉；閒置檢查會在最後一位訂閱者離開後收掉。
+    monitor session 還有「呼叫者以外的人」在訂閱時只是「離開」：只釋放
+    呼叫者自己的控制權，不收掉整個 session，否則後加入的人關視窗會把
+    正在觀看的人一併踢掉；閒置檢查會在最後一位訂閱者離開後收掉。
+    判斷看訂閱者的使用者 id 而不是訂閱連線數：呼叫者關視窗時自己的
+    連線常常先斷，連線數只剩另一位觀看者時仍不能收掉；同一個人開兩個
+    分頁時 id 只有呼叫者自己，沒有別人就照舊收掉。
     """
     live = vnc_session_manager.get_session(session_id)
     if live is None:
@@ -520,7 +523,10 @@ async def stop_session(session: Session, user: User, session_id: str) -> None:
         live,
         detail=t("classroom.stop_forbidden"),
     )
-    if live.mode is SessionMode.monitor and live.subscriber_count > 1:
+    has_other_subscriber = any(
+        subscriber_id != user.id for subscriber_id in live.subscriber_user_ids
+    )
+    if live.mode is SessionMode.monitor and has_other_subscriber:
         if live.controller_user_id == user.id:
             await vnc_session_manager.set_controller(session_id, None)
             if owner_id is not None:

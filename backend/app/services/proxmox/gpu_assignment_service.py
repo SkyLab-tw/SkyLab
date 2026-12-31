@@ -1247,7 +1247,15 @@ def get_gpu_free_slots_by_node(
                 result[node] = 0
                 continue
             try:
-                detail = _node_detail_from_listing(mapping, node, scan, managed_vmids)
+                if mapping.mdev_status == "unknown":
+                    # 清單明細的狀態 unknown 時，頂層的 mdev 旗標已經
+                    # 遺失（例如同一個 mapping 橫跨多個節點、其中一個節點
+                    # 探測失敗）：沿用清單重建會把探測成功但回空清單的節點
+                    # 誤判成裸直通卡。只對這種 mapping 逐節點重讀明細，
+                    # 讀到原始的頂層旗標；其他 mapping 照舊沿用清單。
+                    detail = _mapping_detail_on_node(mapping.id, node)
+                else:
+                    detail = _node_detail_from_listing(mapping, node, scan, managed_vmids)
             except Exception as exc:
                 logger.error(
                     "Failed to build GPU mapping %s detail on node %s: %s",

@@ -744,6 +744,8 @@ def _run_reset_unlocked(
         # 排隊期間機器可能因疑似挖礦被暫停。暫停中的 VM 在 PVE 上仍是 running，
         # 不擋的話下面會把它當成原本在跑、重置後開回來
         mining_guard.ensure_start_allowed(lease_session, vmid, actor_id=user_id)
+        # 重置要等好幾個 PVE 任務：查完就放掉讀取交易，不佔住資料庫連線
+        end_read_transaction(lease_session)
         # 入列後排隊期間可能又多了較新的快照：ZFS 只能回滾到最新快照，停機
         # 之前再檢查一次，必定失敗的情況不要先把機器停掉
         if _init_snapshot_blocked_by_zfs(node, vmid, rtype):
@@ -753,8 +755,6 @@ def _run_reset_unlocked(
         before_spec, spec_capture_error = _capture_spec_before_rollback(
             node, vmid, rtype
         )
-        # 重置要等好幾個 PVE 任務：查完就放掉讀取交易，不佔住資料庫連線
-        end_read_transaction(lease_session)
         operation_lease_service.ensure_current_owner(lease_session, vmid)
         status = proxmox_service.get_status(node, vmid, rtype)
         was_running = str(status.get("status") or "").lower() == "running"

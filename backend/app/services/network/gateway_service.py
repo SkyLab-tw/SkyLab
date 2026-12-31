@@ -563,17 +563,22 @@ def build_forward_port_sync_command(
     end: int,
     extra_ports: Iterable[tuple[int, str]] | None = None,
 ) -> str:
-    """組出在 Gateway 上換掉舊放行規則、放行新範圍的指令（純函式，方便測試）。
+    """組出在 Gateway 上放行新範圍、再清掉舊放行規則的指令（純函式，方便測試）。
 
-    先刪掉備註為 ``SkyLab port forwarding`` 的舊規則（UFW 啟用時才列得出編號），
-    再放行新範圍的 TCP 與 UDP，以及新範圍外仍在使用的單一 port；同時把
-    ``ip_local_reserved_ports`` 改寫成新範圍加那些 port，避免臨時連線先
-    佔住新配號池。SSH 帳號不是 root 時試免密碼 sudo，兩者皆否印
-    ``ROOT=0`` 讓呼叫端判斷。
+    先寫入並套用 ``ip_local_reserved_ports``，再放行新範圍的 TCP 與 UDP
+    以及新範圍外仍在使用的單一 port；最後才從 ``ufw status numbered`` 挑出
+    備註為 ``SkyLab port forwarding``、但 port／協定不在這次清單裡的舊規則
+    刪除（UFW 啟用時才列得出編號，未啟用時直接放行即可）。順序是刻意的：
+    前面任何一步失敗（例如 ``sysctl -w`` 被拒或指令逾時）時舊規則還在，
+    轉發不會中斷；範圍沒變時已存在的規則不會被重刪。SSH 帳號不是 root 時
+    試免密碼 sudo，兩者皆否印 ``ROOT=0`` 讓呼叫端判斷。
     """
     extras = normalize_extra_forward_ports(start, end, extra_ports)
     reserved_ports = f"{start}-{end}" + "".join(
         f",{port}" for port in sorted({port for port, _protocol in extras})
+    )
+    desired_specs = f"{start}:{end}/tcp {start}:{end}/udp" + "".join(
+        f" {port}/{protocol}" for port, protocol in extras
     )
     extra_allows = "".join(
         f'ufw allow "{port}/{protocol}" comment "{_FORWARD_UFW_COMMENT}"\n'
@@ -581,13 +586,6 @@ def build_forward_port_sync_command(
     )
     inner = f"""set -eu
 command -v ufw >/dev/null 2>&1 || {{ echo "ufw not installed"; exit 1; }}
-ufw_status="$(ufw status)"
-if grep -Fq "Status: active" <<<"$ufw_status"; then
-  managed_numbers="$(ufw status numbered | awk '/^[[:space:]]*\\[[[:space:]]*[0-9]+\\]/ && /# {_FORWARD_UFW_COMMENT}[[:space:]]*$/ {{ line=$0; sub(/^[[:space:]]*\\[[[:space:]]*/, "", line); sub(/\\].*$/, "", line); print line }}' | sort -rn)"
-  for rule_number in $managed_numbers; do
-    ufw --force delete "$rule_number"
-  done
-fi
 cat >/etc/sysctl.d/91-skylab-forward-ports.conf <<EOF
 # SkyLab Port 轉發配號池：保留給 nginx stream，不給臨時連線用
 net.ipv4.ip_local_reserved_ports = {reserved_ports}
@@ -595,7 +593,30 @@ EOF
 sysctl -w "net.ipv4.ip_local_reserved_ports={reserved_ports}" >/dev/null
 ufw allow "{start}:{end}/tcp" comment "{_FORWARD_UFW_COMMENT}"
 ufw allow "{start}:{end}/udp" comment "{_FORWARD_UFW_COMMENT}"
-{extra_allows}echo "SYNCED {start}:{end}"
+{extra_allows}ufw_status="$(ufw status)"
+if grep -Fq "Status: active" <<<"$ufw_status"; then
+  stale_numbers="$(ufw status numbered | awk -v desired="{desired_specs}" '
+    BEGIN {{ n = split(desired, want, " "); for (i = 1; i <= n; i++) keep[want[i]] = 1 }}
+    /^[[:space:]]*\\[[[:space:]]*[0-9]+\\]/ && /# {_FORWARD_UFW_COMMENT}[[:space:]]*$/ {{
+        rest = $0
+        sub(/^.*\\]/, "", rest)
+        sub(/^[[:space:]]+/, "", rest)
+        spec = rest
+        sub(/[[:space:]].*$/, "", spec)
+        if (spec !~ /^[0-9]+:[0-9]+\\/(tcp|udp)$/ && spec !~ /^[0-9]+\\/(tcp|udp)$/) next
+        if (!(spec in keep)) {{
+            line = $0
+            sub(/^[[:space:]]*\\[[[:space:]]*/, "", line)
+            sub(/\\].*$/, "", line)
+            print line
+        }}
+    }}
+  ' | sort -rn)"
+  for rule_number in $stale_numbers; do
+    ufw --force delete "$rule_number"
+  done
+fi
+echo "SYNCED {start}:{end}"
 """
     run = f"bash -c {shlex.quote(inner)}"
     return (

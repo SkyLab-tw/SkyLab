@@ -168,7 +168,22 @@ def _machine_fully_configured(
     allocated_ip = resource_repo.get_allocated_ip_address(session=session, vmid=vmid)
     if not allocated_ip:
         return False
-    config = proxmox_service.get_config(node, vmid, resource_type)
+    try:
+        config = proxmox_service.get_config(node, vmid, resource_type)
+    except Exception as exc:
+        # get_config 直接呼叫 proxmoxer：API 失敗拋 ResourceException，
+        # 網路中斷拋 requests 的連線例外。包成 ProxmoxError 讓呼叫端視為
+        # 暫時性錯誤、下一輪再試，不要落到一般例外把申請單標成 failed。
+        logger.error(
+            "Failed to read PVE config for VMID %s on node %s: %s",
+            vmid,
+            node,
+            exc,
+            exc_info=True,
+        )
+        raise ProxmoxError(
+            f"Cannot read PVE config for VMID {vmid} on node {node}: {exc}"
+        ) from exc
     if not _config_matches_request(config, request, allocated_ip, resource_type):
         return False
     from app.services.network import firewall_service

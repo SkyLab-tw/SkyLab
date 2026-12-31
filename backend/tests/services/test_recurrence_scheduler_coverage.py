@@ -1188,7 +1188,14 @@ def test_boot_one_lxc_start_timeout_is_finalized_next_round(
     from app.services.resource import resource_service
 
     _use_session(monkeypatch, _FakeSession())
+    monkeypatch.setattr(rs, "_utc_now", lambda: NOW)
     monkeypatch.setattr(rs, "_pending_boot_finalize", {})
+    monkeypatch.setattr(rs, "_pending_boot_next_vmid", None)
+    monkeypatch.setattr(
+        rs.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: SimpleNamespace(auto_stop_at=None),
+    )
     monkeypatch.setattr(
         rs.proxmox_service,
         "find_resource",
@@ -1205,11 +1212,13 @@ def test_boot_one_lxc_start_timeout_is_finalized_next_round(
         "ensure_lxc_platform_key",
         lambda **kw: lxc_calls.append(("key", kw["node"], kw["vmid"])) or True,
     )
+    # 沒有待套用的密碼是第一次開機之後的正常狀態：回 False 也不能
+    # 擋住收尾，否則記錄會永遠留著、onboot 與自動關機都寫不進去。
     monkeypatch.setattr(
         resource_service,
         "ensure_lxc_login_password",
         lambda **kw: lxc_calls.append(("password", kw["node"], kw["vmid"]))
-        or True,
+        or False,
     )
     sync_calls: list[tuple] = []
     monkeypatch.setattr(
@@ -1254,6 +1263,245 @@ def test_boot_one_lxc_start_timeout_is_finalized_next_round(
     assert sync_calls == [("pve1", 77, "lxc", "start")]
     assert stops[0]["auto_stop_at"] == end + timedelta(minutes=5)
     assert rs._pending_boot_finalize == {}
+
+
+def _finalize_setup(
+    monkeypatch,
+    *,
+    key_ok: bool = True,
+    password_ok: bool = True,
+    held: bool = False,
+    applying: bool = False,
+    current_auto_stop=None,
+    current_exists: bool = True,
+    status: str = "running",
+) -> dict[str, Any]:
+    """待補開機收尾的假環境：記錄金鑰／密碼、sync_onboot 與 set_auto_stop。"""
+    from app.services.resource import resource_service
+
+    _use_session(monkeypatch, _FakeSession())
+    monkeypatch.setattr(rs, "_utc_now", lambda: NOW)
+    monkeypatch.setattr(rs, "_pending_boot_finalize", {})
+    monkeypatch.setattr(rs, "_pending_boot_next_vmid", None)
+    env: dict[str, Any] = {
+        "key_calls": [],
+        "password_calls": [],
+        "sync_calls": [],
+        "stops": [],
+    }
+
+    def _get_resource(*, session, vmid):
+        if not current_exists:
+            return None
+        return SimpleNamespace(auto_stop_at=current_auto_stop)
+
+    monkeypatch.setattr(rs.resource_repo, "get_resource_by_vmid", _get_resource)
+    monkeypatch.setattr(
+        rs.mining_guard, "is_held", lambda session, vmid: held
+    )
+    monkeypatch.setattr(
+        rs.gpu_change_guard, "is_applying", lambda session, vmid: applying
+    )
+    monkeypatch.setattr(
+        rs,
+        "_resource_info",
+        lambda *, vmid: {"node": "pve1", "type": "lxc", "status": status},
+    )
+    monkeypatch.setattr(
+        resource_service,
+        "ensure_lxc_platform_key",
+        lambda **kw: env["key_calls"].append((kw["node"], kw["vmid"]))
+        or key_ok,
+    )
+    monkeypatch.setattr(
+        resource_service,
+        "ensure_lxc_login_password",
+        lambda **kw: env["password_calls"].append((kw["node"], kw["vmid"]))
+        or password_ok,
+    )
+    monkeypatch.setattr(
+        rs.proxmox_service,
+        "sync_onboot",
+        lambda node, vmid, rtype, action: env["sync_calls"].append(
+            (node, vmid, rtype, action)
+        )
+        or True,
+    )
+    monkeypatch.setattr(
+        rs.resource_repo,
+        "set_auto_stop",
+        lambda **kw: env["stops"].append(kw),
+    )
+    return env
+
+
+def _pending_lxc(
+    vmid: int, *, window_end, pending_since=NOW, grace_minutes: int = 5
+) -> tuple:
+    spec = rs._BootSpec(
+        request_id=uuid.uuid4(),
+        vmid=vmid,
+        node="pve1",
+        window_end=window_end,
+        resource_type="lxc",
+    )
+    return spec, "pve1", timedelta(minutes=grace_minutes), pending_since
+
+
+def test_finalize_lxc_password_false_still_completes(monkeypatch) -> None:
+    """沒有待套用的密碼（回 False）是正常狀態：收尾照樣補 onboot 與
+    自動關機並移除記錄，下一輪不再呼叫金鑰寫入。"""
+    env = _finalize_setup(monkeypatch, password_ok=False)
+    end = NOW + timedelta(hours=1)
+    rs._pending_boot_finalize[77] = _pending_lxc(77, window_end=end)
+
+    rs._finalize_pending_boots()
+
+    assert env["sync_calls"] == [("pve1", 77, "lxc", "start")]
+    assert env["stops"][0]["auto_stop_at"] == end + timedelta(minutes=5)
+    assert env["stops"][0]["auto_stop_reason"] == "window_grace"
+    assert rs._pending_boot_finalize == {}
+
+    rs._finalize_pending_boots()
+    assert env["key_calls"] == [("pve1", 77)]
+    assert env["password_calls"] == [("pve1", 77)]
+
+
+def test_finalize_lxc_key_false_still_completes(monkeypatch) -> None:
+    """資料庫沒有平台公鑰（回 False）同樣不能擋住收尾。"""
+    env = _finalize_setup(monkeypatch, key_ok=False)
+    end = NOW + timedelta(hours=1)
+    rs._pending_boot_finalize[78] = _pending_lxc(78, window_end=end)
+
+    rs._finalize_pending_boots()
+
+    assert env["sync_calls"] == [("pve1", 78, "lxc", "start")]
+    assert env["stops"][0]["auto_stop_at"] == end + timedelta(minutes=5)
+    assert rs._pending_boot_finalize == {}
+
+
+def test_finalize_drops_expired_pending_boot_without_touching_machine(
+    monkeypatch,
+) -> None:
+    """時段已過的記錄：不寫自動關機、不寫 onboot，直接移除記錄。"""
+    env = _finalize_setup(monkeypatch)
+    yesterday = NOW - timedelta(days=1)
+    rs._pending_boot_finalize[79] = _pending_lxc(79, window_end=yesterday)
+
+    rs._finalize_pending_boots()
+
+    assert env["sync_calls"] == []
+    assert env["stops"] == []
+    assert env["key_calls"] == []
+    assert rs._pending_boot_finalize == {}
+
+
+def test_finalize_keeps_later_existing_auto_stop(monkeypatch) -> None:
+    """現有自動關機時間比時段結束晚時保留現值，不用時段結束縮短它。"""
+    env = _finalize_setup(monkeypatch, current_auto_stop=NOW + timedelta(hours=3))
+    end = NOW + timedelta(hours=1)
+    rs._pending_boot_finalize[80] = _pending_lxc(80, window_end=end)
+
+    rs._finalize_pending_boots()
+
+    assert env["sync_calls"] == [("pve1", 80, "lxc", "start")]
+    assert env["stops"] == []
+    assert rs._pending_boot_finalize == {}
+
+
+def test_finalize_drops_held_machine_without_sync_onboot(monkeypatch) -> None:
+    """被挖礦事件扣住的機器：不寫 onboot=1，記錄直接丟掉。"""
+    env = _finalize_setup(monkeypatch, held=True)
+    rs._pending_boot_finalize[81] = _pending_lxc(
+        81, window_end=NOW + timedelta(hours=1)
+    )
+
+    rs._finalize_pending_boots()
+
+    assert env["sync_calls"] == []
+    assert env["stops"] == []
+    assert env["key_calls"] == []
+    assert rs._pending_boot_finalize == {}
+
+
+def test_finalize_defers_while_gpu_change_applying(monkeypatch) -> None:
+    """顯卡調整套用中：這一輪不動機器，記錄留到下一輪。"""
+    env = _finalize_setup(monkeypatch, applying=True)
+    rs._pending_boot_finalize[82] = _pending_lxc(
+        82, window_end=NOW + timedelta(hours=1)
+    )
+
+    rs._finalize_pending_boots()
+
+    assert env["sync_calls"] == []
+    assert env["stops"] == []
+    assert 82 in rs._pending_boot_finalize
+
+
+def test_finalize_drops_record_when_resource_row_is_gone(monkeypatch) -> None:
+    """資源列已不在（含進了資源回收桶）：不寫 onboot，記錄直接丟掉。"""
+    env = _finalize_setup(monkeypatch, current_exists=False)
+    rs._pending_boot_finalize[83] = _pending_lxc(
+        83, window_end=NOW + timedelta(hours=1)
+    )
+
+    rs._finalize_pending_boots()
+
+    assert env["sync_calls"] == []
+    assert env["stops"] == []
+    assert rs._pending_boot_finalize == {}
+
+
+def test_finalize_drops_stale_pending_boot_without_window_end(
+    monkeypatch,
+) -> None:
+    """沒有時段結束可判斷過期時，逾時 10 分鐘以上的記錄直接丟掉。"""
+    env = _finalize_setup(monkeypatch)
+    rs._pending_boot_finalize[84] = _pending_lxc(
+        84,
+        window_end=None,
+        pending_since=NOW - timedelta(minutes=11),
+    )
+
+    rs._finalize_pending_boots()
+
+    assert env["sync_calls"] == []
+    assert rs._pending_boot_finalize == {}
+
+
+def test_finalize_pending_boots_round_budget_rotates(monkeypatch) -> None:
+    """每台收尾都耗時間時，一輪有總時間上限：處理不完的留給下一輪，
+    下一輪從第一台沒處理到的開始。"""
+    _use_session(monkeypatch, _FakeSession())
+    monkeypatch.setattr(rs, "_utc_now", lambda: NOW)
+    monkeypatch.setattr(rs, "_pending_boot_finalize", {})
+    monkeypatch.setattr(rs, "_pending_boot_next_vmid", None)
+    end = NOW + timedelta(hours=1)
+    for vmid in (201, 202, 203, 204, 205):
+        rs._pending_boot_finalize[vmid] = _pending_lxc(vmid, window_end=end)
+    clock = [0.0]
+    monkeypatch.setattr(rs.time, "monotonic", lambda: clock[0])
+    attempted: list[int] = []
+
+    def _finalize_one(*, vmid, spec, node, grace, pending_since):
+        # 全部回 False（還沒在執行等）：記錄都留著，輪轉要靠起點記號
+        attempted.append(vmid)
+        clock[0] += 10.0
+        return False
+
+    monkeypatch.setattr(rs, "_finalize_one_pending_boot", _finalize_one)
+
+    rs._finalize_pending_boots()
+    # 每台假設耗 10 秒，上限 30 秒：只處理前三台
+    assert attempted == [201, 202, 203]
+    assert rs._pending_boot_next_vmid == 204
+
+    clock[0] = 0.0
+    attempted.clear()
+    rs._finalize_pending_boots()
+    # 下一輪從 204 開始，不會再讓 201、202 先耗光時間
+    assert attempted == [204, 205, 201]
+    assert rs._pending_boot_next_vmid == 202
 
 
 def test_stop_one_lease_conflict_before_entering_is_info_not_error(

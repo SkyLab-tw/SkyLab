@@ -71,6 +71,9 @@ def test_get_audit_logs_applies_every_filter(session: Session) -> None:
         end_time=BASE + timedelta(minutes=4),
     )
     assert count == 2
+    # created_after 嚴格晚於：剛好在截點上的那筆不算
+    _, count = repo.get_audit_logs(session=session, created_after=BASE + timedelta(minutes=3))
+    assert count == 2
     _, count = repo.get_audit_logs(session=session, ip_address="10.0.0.5")
     assert count == 1
     rows, count = repo.get_audit_logs(session=session, search="needle")

@@ -608,6 +608,8 @@ def test_cluster_state_scope_reuses_one_fetch(monkeypatch) -> None:
     _patch_cluster(monkeypatch, [(None, client)])
 
     with placement_support.cluster_state_scope():
+        # 進入範圍時不讀取 PVE，第一次呼叫 load_cluster_state 才讀
+        assert fetch_count == 0
         first = placement_support.load_cluster_state()
         second = placement_support.load_cluster_state()
         with placement_support.cluster_state_scope():
@@ -617,6 +619,100 @@ def test_cluster_state_scope_reuses_one_fetch(monkeypatch) -> None:
     # 範圍外又重讀
     placement_support.load_cluster_state()
     assert fetch_count == 2
+
+
+def test_cluster_state_scope_does_not_fetch_without_load(monkeypatch) -> None:
+    # 範圍內沒有呼叫 load_cluster_state 時一次都不讀：全部申請已建好
+    # 的重排不會呼叫它，PVE 讀取會拋錯也能完成。
+    fetch_count = 0
+
+    def _nodes_get():
+        nonlocal fetch_count
+        fetch_count += 1
+        raise RuntimeError("pve down")
+
+    client = _ClusterClient([], [])
+    client.nodes = SimpleNamespace(get=_nodes_get)
+    _patch_cluster(monkeypatch, [(None, client)])
+
+    with placement_support.cluster_state_scope():
+        pass
+
+    assert fetch_count == 0
+
+
+def test_cluster_state_scope_retries_after_failed_fetch(monkeypatch) -> None:
+    attempts = 0
+
+    def _nodes_get():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("pve down")
+        return [{"node": "pve1", "status": "online", "maxcpu": 8}]
+
+    client = _ClusterClient([], [])
+    client.nodes = SimpleNamespace(get=_nodes_get)
+    client.cluster = SimpleNamespace(
+        resources=SimpleNamespace(
+            get=lambda type=None: []  # noqa: A002
+        )
+    )
+    _patch_cluster(monkeypatch, [(None, client)])
+
+    with placement_support.cluster_state_scope():
+        # 第一次讀取失敗不記成快照，下一次呼叫要重讀
+        with pytest.raises(ProxmoxError):
+            placement_support.load_cluster_state()
+        nodes, _resources = placement_support.load_cluster_state()
+        assert [node.node for node in nodes] == ["pve1"]
+        placement_support.load_cluster_state()
+
+    assert attempts == 2
+
+
+def test_cluster_state_scope_refetches_after_exception(monkeypatch) -> None:
+    fetch_count = 0
+
+    def _nodes_get():
+        nonlocal fetch_count
+        fetch_count += 1
+        return [{"node": "pve1", "status": "online", "maxcpu": 8}]
+
+    client = _ClusterClient([], [])
+    client.nodes = SimpleNamespace(get=_nodes_get)
+    client.cluster = SimpleNamespace(
+        resources=SimpleNamespace(get=lambda type=None: [])  # noqa: A002
+    )
+    _patch_cluster(monkeypatch, [(None, client)])
+
+    with pytest.raises(ValueError, match="boom"):
+        with placement_support.cluster_state_scope():
+            placement_support.load_cluster_state()
+            raise ValueError("boom")
+
+    # 中途拋出例外離開範圍後，下一次呼叫仍要重讀
+    placement_support.load_cluster_state()
+    assert fetch_count == 2
+
+
+def test_cluster_state_scope_returned_copies_do_not_pollute_cache(
+    monkeypatch,
+) -> None:
+    client = _ClusterClient(
+        [{"node": "pve1", "status": "online", "maxcpu": 8}],
+        [{"vmid": 201, "node": "pve1", "type": "qemu", "status": "stopped"}],
+    )
+    _patch_cluster(monkeypatch, [(None, client)])
+
+    with placement_support.cluster_state_scope():
+        first_nodes, first_resources = placement_support.load_cluster_state()
+        first_nodes.clear()
+        first_resources.clear()
+        second_nodes, second_resources = placement_support.load_cluster_state()
+
+    assert [node.node for node in second_nodes] == ["pve1"]
+    assert [guest.vmid for guest in second_resources] == [201]
 
 
 def test_load_cluster_state_with_pool_keys_filters_by_connection_pool(

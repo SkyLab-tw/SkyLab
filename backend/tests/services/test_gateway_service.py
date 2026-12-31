@@ -1,14 +1,22 @@
 from __future__ import annotations
 
+import shlex
 import shutil
 import subprocess
+import sys
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
 
 from app.services.network import gateway_service
+
+# 模組層級取一次 bash 的完整路徑：Windows 上 subprocess.run(["bash", …])
+# 由 CreateProcess 依 PATH 順序找執行檔，可能先找到 System32 的 WSL
+# bash，和 shutil.which 找到的 Git Bash 不是同一支；所有執行都用這支，
+# _bash_path 也依這支是不是 WSL 決定路徑格式
+_BASH = shutil.which("bash")
 
 
 def test_gateway_installer_uses_wireguard() -> None:
@@ -58,7 +66,7 @@ def test_only_nginx_config_is_exposed_for_editing() -> None:
 
 
 def test_forward_port_sync_command_replaces_old_rules() -> None:
-    # 舊範圍的規則要先刪掉，否則只加新規則會讓舊範圍一直放行
+    # 新規則先放行、舊規則最後才刪：中途失敗時舊規則還在，轉發不斷線
     command = gateway_service.build_forward_port_sync_command(40000, 49999)
 
     assert 'ufw allow "40000:49999/tcp" comment "SkyLab port forwarding"' in command
@@ -66,7 +74,7 @@ def test_forward_port_sync_command_replaces_old_rules() -> None:
     assert 'ufw --force delete "$rule_number"' in command
     assert "sort -rn" in command
     assert 'echo "SYNCED 40000:49999"' in command
-    assert command.index('ufw --force delete') < command.index('ufw allow "40000:49999/tcp"')
+    assert command.index('ufw allow "40000:49999/tcp"') < command.index('ufw --force delete')
 
 
 def test_forward_port_sync_command_keeps_out_of_range_ports() -> None:
@@ -93,13 +101,13 @@ def test_forward_port_sync_command_keeps_out_of_range_ports() -> None:
     assert "91-skylab-forward-ports.conf" in command
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+@pytest.mark.skipif(_BASH is None, reason="bash not available")
 def test_forward_port_sync_command_is_valid_bash() -> None:
     command = gateway_service.build_forward_port_sync_command(
         40000, 49999, [(30000, "tcp"), (30001, "udp")]
     )
     result = subprocess.run(
-        ["bash", "-n", "-c", command], capture_output=True, text=True, check=False
+        [_BASH, "-n", "-c", command], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
 
@@ -127,6 +135,303 @@ def test_forward_port_sync_command_without_extras_only_allows_new_range() -> Non
 def test_forward_port_sync_command_rejects_invalid_extra_ports(extra) -> None:
     with pytest.raises(ValueError):
         gateway_service.build_forward_port_sync_command(40000, 49999, extra)
+
+
+# ── 用假的 ufw／sysctl 實際執行產生的指令 ──────────────────────────────────
+# 假的 ufw 把規則存在狀態檔裡：`ufw allow` 同時加 IPv4 與 IPv6 兩條（和真
+# 實 ufw 一樣），`ufw status numbered` 的輸出格式照真實的編號列表。
+
+_FORWARD_COMMENT = "SkyLab port forwarding"
+
+
+def _state_lines(rules: list[tuple[str, str]]) -> list[str]:
+    lines: list[str] = []
+    for spec, comment in rules:
+        lines.append(f"{spec}|{comment}")
+        lines.append(f"{spec} (v6)|{comment}")
+    return lines
+
+
+_FAKE_GATEWAY_DRIVER = r"""#!/usr/bin/env bash
+ufw() {
+    case "$1" in
+        status)
+            if [ "${2:-}" = "numbered" ]; then
+                printf 'Status: active\n\n     To                         Action      From\n     --                         ------      ----\n'
+                local i=1 spec comment
+                while IFS='|' read -r spec comment; do
+                    [ -n "$spec" ] || continue
+                    printf '[%2s] %-28s ALLOW IN    Anywhere                   # %s\n' "$i" "$spec" "$comment"
+                    i=$((i + 1))
+                done < "$FAKE_UFW_STATE"
+            else
+                printf 'Status: active\n'
+            fi
+            ;;
+        allow)
+            printf 'allow %s\n' "$2" >> "$FAKE_LOG"
+            if ! grep -Fxq "$2|$4" "$FAKE_UFW_STATE"; then
+                printf '%s|%s\n' "$2" "$4" >> "$FAKE_UFW_STATE"
+                printf '%s (v6)|%s\n' "$2" "$4" >> "$FAKE_UFW_STATE"
+            fi
+            ;;
+        --force)
+            local n="$3" i=1 spec comment
+            : > "$FAKE_UFW_STATE.tmp"
+            while IFS='|' read -r spec comment; do
+                [ -n "$spec" ] || continue
+                if [ "$i" = "$n" ]; then
+                    printf 'delete %s %s\n' "$n" "$spec" >> "$FAKE_LOG"
+                else
+                    printf '%s|%s\n' "$spec" "$comment" >> "$FAKE_UFW_STATE.tmp"
+                fi
+                i=$((i + 1))
+            done < "$FAKE_UFW_STATE"
+            mv "$FAKE_UFW_STATE.tmp" "$FAKE_UFW_STATE"
+            ;;
+        *)
+            printf 'unexpected ufw invocation: %s\n' "$*" >&2
+            return 1
+            ;;
+    esac
+}
+sysctl() {
+    printf 'sysctl %s\n' "$*" >> "$FAKE_LOG"
+    if [ "${FAKE_SYSCTL_FAIL:-0}" = "1" ]; then
+        printf 'sysctl: setting key failed: Permission denied\n' >&2
+        return 1
+    fi
+}
+id() {
+    if [ "$1" = "-u" ]; then
+        printf '0\n'
+        return 0
+    fi
+    command id "$@"
+}
+export -f ufw sysctl id
+"""
+
+
+def _bash_path(path: Path) -> str:
+    """把 Windows 路徑換成 bash 看得到的 POSIX 路徑。
+
+    WSL 的 bash 用 ``/mnt/<磁碟機>/...``；其他 Windows 上的 bash
+    （例如 Git Bash）直接用 ``C:/...`` 這種寫法，不論它把磁碟機掛在
+    ``/c`` 還是 ``/cygdrive/c`` 都認得。在真正的 Linux 上也直接用
+    as_posix()。
+    """
+    parts = path.parts
+    if len(parts) > 1 and parts[0][1:2] == ":" and "system32" in (_BASH or "").lower():
+        return f"/mnt/{parts[0][0].lower()}/{'/'.join(parts[1:])}"
+    return path.as_posix()
+
+
+def _run_forward_port_sync_with_fake_gateway(
+    tmp_path: Path,
+    command: str,
+    initial_rules: list[tuple[str, str]],
+    *,
+    sysctl_fails: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    state_path = tmp_path / "ufw_state.txt"
+    log_path = tmp_path / "ufw_log.txt"
+    sysctl_conf = tmp_path / "91-skylab-forward-ports.conf"
+    # 給 bash 讀的檔案一律用 LF 寫入：Windows 預設的 CRLF 會讓
+    # export -f 的函式名稱被 \r 污染，子行程就找不到假的 ufw
+    state_path.write_bytes(
+        ("\n".join(_state_lines(initial_rules)) + "\n").encode("utf-8")
+    )
+    log_path.write_bytes(b"")
+    # 執行時把 sysctl 設定檔路徑換到暫存目錄，免得寫進真正的 /etc
+    command = command.replace(
+        "/etc/sysctl.d/91-skylab-forward-ports.conf", _bash_path(sysctl_conf)
+    )
+    driver_path = tmp_path / "fake_gateway.sh"
+    # 產生的命令直接接在驅動腳本後面執行，不經 argv：WSL 的 bash
+    # 啟動程式會在命令進驅動腳本前就把 $(id -u) 展開，root 分支永遠不會走。
+    # 假環境的路徑也直接寫進腳本開頭，不靠環境變數：WSL 的 bash 啟動程式
+    # 不會把 Python 傳的環境變數帶進 Linux 行程
+    header = (
+        f"FAKE_UFW_STATE={shlex.quote(_bash_path(state_path))}\n"
+        f"FAKE_LOG={shlex.quote(_bash_path(log_path))}\n"
+        f"FAKE_SYSCTL_FAIL={'1' if sysctl_fails else '0'}\n"
+        "export FAKE_UFW_STATE FAKE_LOG FAKE_SYSCTL_FAIL\n"
+    )
+    driver_path.write_bytes(
+        (header + _FAKE_GATEWAY_DRIVER + "\n" + command + "\n").encode("utf-8")
+    )
+    return subprocess.run(
+        [_BASH, _bash_path(driver_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _fake_gateway_log(tmp_path: Path) -> list[str]:
+    return (tmp_path / "ufw_log.txt").read_text(encoding="utf-8").splitlines()
+
+
+def _final_rules(tmp_path: Path) -> list[str]:
+    return (tmp_path / "ufw_state.txt").read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize(
+    ("bash_path", "expected"),
+    [
+        (r"C:\Windows\System32\bash.exe", "/mnt/c/Users/test/ufw_state.txt"),
+        (r"C:\Program Files\Git\bin\bash.exe", "C:/Users/test/ufw_state.txt"),
+        (r"C:\Program Files\Git\usr\bin\bash.EXE", "C:/Users/test/ufw_state.txt"),
+    ],
+)
+def test_bash_path_follows_the_resolved_bash(
+    monkeypatch, bash_path: str, expected: str
+) -> None:
+    # 路徑格式要跟著模組層級取到的那支 bash 走：System32 的是 WSL，
+    # 用 /mnt/<磁碟機>；其他的（例如 Git Bash，不論磁碟機掛在 /c
+    # 還是 /cygdrive/c）直接用 C:/ 這種寫法
+    monkeypatch.setattr(sys.modules[__name__], "_BASH", bash_path)
+    assert _bash_path(PureWindowsPath("C:/Users/test/ufw_state.txt")) == expected
+
+
+def test_forward_port_sync_runner_uses_the_resolved_bash(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # 執行假閘道時要直接用模組層級取到的 bash，不可只寫 "bash" 讓
+    # CreateProcess 另外找一支
+    seen: list[list[str]] = []
+
+    def fake_run(argv, **_kwargs):
+        seen.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(sys.modules[__name__], "_BASH", "/usr/bin/bash")
+
+    _run_forward_port_sync_with_fake_gateway(tmp_path, "true", [])
+
+    assert seen == [["/usr/bin/bash", _bash_path(tmp_path / "fake_gateway.sh")]]
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash not available")
+def test_forward_port_sync_keeps_old_rules_when_sysctl_fails(tmp_path: Path) -> None:
+    initial = [
+        ("22/tcp", "SSH"),
+        ("30000:39999/tcp", _FORWARD_COMMENT),
+        ("30000:39999/udp", _FORWARD_COMMENT),
+    ]
+    command = gateway_service.build_forward_port_sync_command(40000, 49999)
+    result = _run_forward_port_sync_with_fake_gateway(
+        tmp_path, command, initial, sysctl_fails=True
+    )
+
+    assert result.returncode != 0
+    log = _fake_gateway_log(tmp_path)
+    assert any(line.startswith("sysctl ") for line in log)
+    assert not any(line.startswith("allow ") for line in log)
+    assert not any(line.startswith("delete ") for line in log)
+    assert _final_rules(tmp_path) == _state_lines(initial)
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash not available")
+def test_forward_port_sync_does_not_delete_when_range_unchanged(tmp_path: Path) -> None:
+    initial = [
+        ("22/tcp", "SSH"),
+        ("40000:49999/tcp", _FORWARD_COMMENT),
+        ("40000:49999/udp", _FORWARD_COMMENT),
+        ("30000/tcp", _FORWARD_COMMENT),
+    ]
+    command = gateway_service.build_forward_port_sync_command(
+        40000, 49999, [(30000, "tcp")]
+    )
+    result = _run_forward_port_sync_with_fake_gateway(tmp_path, command, initial)
+
+    assert result.returncode == 0, result.stderr
+    assert "SYNCED 40000:49999" in result.stdout
+    log = _fake_gateway_log(tmp_path)
+    assert not any(line.startswith("delete ") for line in log)
+    assert _final_rules(tmp_path) == _state_lines(initial)
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash not available")
+def test_forward_port_sync_deletes_old_range_after_allowing_new_range(
+    tmp_path: Path,
+) -> None:
+    initial = [
+        ("22/tcp", "SSH"),
+        ("30000:39999/tcp", _FORWARD_COMMENT),
+        ("30000:39999/udp", _FORWARD_COMMENT),
+        ("25000/tcp", _FORWARD_COMMENT),
+    ]
+    command = gateway_service.build_forward_port_sync_command(
+        40000, 49999, [(25000, "tcp")]
+    )
+    result = _run_forward_port_sync_with_fake_gateway(tmp_path, command, initial)
+
+    assert result.returncode == 0, result.stderr
+    assert "SYNCED 40000:49999" in result.stdout
+
+    log = _fake_gateway_log(tmp_path)
+    sysctl_indexes = [i for i, line in enumerate(log) if line.startswith("sysctl ")]
+    allow_indexes = [i for i, line in enumerate(log) if line.startswith("allow ")]
+    delete_indexes = [i for i, line in enumerate(log) if line.startswith("delete ")]
+    assert sysctl_indexes and allow_indexes and delete_indexes
+    assert max(sysctl_indexes) < min(allow_indexes)
+    assert max(allow_indexes) < min(delete_indexes)
+    # 刪掉的只有舊範圍的規則（IPv4 與 IPv6 各一條）；範圍外仍在用的
+    # 25000 與其他備註的規則都不刪
+    deleted = {
+        line.split(" ", 2)[2] for line in log if line.startswith("delete ")
+    }
+    assert deleted == {
+        "30000:39999/tcp",
+        "30000:39999/tcp (v6)",
+        "30000:39999/udp",
+        "30000:39999/udp (v6)",
+    }
+    assert _final_rules(tmp_path) == _state_lines(
+        [
+            ("22/tcp", "SSH"),
+            ("25000/tcp", _FORWARD_COMMENT),
+            ("40000:49999/tcp", _FORWARD_COMMENT),
+            ("40000:49999/udp", _FORWARD_COMMENT),
+        ]
+    )
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash not available")
+def test_forward_port_sync_keeps_non_port_sky_lab_rules_and_deletes_stale_port(
+    tmp_path: Path,
+) -> None:
+    # 清理只認得 port／協定規格的規則：備註是 SkyLab 但規格不是
+    # port（例如 Anywhere）的規則不刪；不在這次清單裡的舊單一 port 要刪
+    initial = [
+        ("22/tcp", "SSH"),
+        ("40000:49999/tcp", _FORWARD_COMMENT),
+        ("40000:49999/udp", _FORWARD_COMMENT),
+        ("9999/tcp", _FORWARD_COMMENT),
+        ("Anywhere", _FORWARD_COMMENT),
+    ]
+    command = gateway_service.build_forward_port_sync_command(40000, 49999)
+    result = _run_forward_port_sync_with_fake_gateway(tmp_path, command, initial)
+
+    assert result.returncode == 0, result.stderr
+    assert "SYNCED 40000:49999" in result.stdout
+    deleted = {
+        line.split(" ", 2)[2]
+        for line in _fake_gateway_log(tmp_path)
+        if line.startswith("delete ")
+    }
+    assert deleted == {"9999/tcp", "9999/tcp (v6)"}
+    assert _final_rules(tmp_path) == _state_lines(
+        [
+            ("22/tcp", "SSH"),
+            ("40000:49999/tcp", _FORWARD_COMMENT),
+            ("40000:49999/udp", _FORWARD_COMMENT),
+            ("Anywhere", _FORWARD_COMMENT),
+        ]
+    )
 
 
 def test_gateway_installer_replaces_forwarding_rules_on_reinstall() -> None:

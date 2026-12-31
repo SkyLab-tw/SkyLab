@@ -873,6 +873,65 @@ def test_idle_outer_failure_propagates(
         lifecycle_service.process_idle_detection()
 
 
+def test_idle_round_stops_sending_after_connection_error(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 第一台連線失敗後，這一輪第二台不再嘗試寄信（否則每台都要等逾時）。
+    # 上一輪殘留的連線錯誤旗標也要在這一輪開頭清掉，第一台仍須嘗試。
+    first = _resource(vmid=101, idle_since=NOW - timedelta(hours=13))
+    second = _resource(vmid=102, idle_since=NOW - timedelta(hours=13))
+    env["resources"] = [first, second]
+    env["pve_map"] = {
+        101: {"node": "pve1", "type": "qemu", "status": "running", "uptime": 100 * 3600},
+        102: {"node": "pve1", "type": "qemu", "status": "running", "uptime": 100 * 3600},
+    }
+    monkeypatch.setattr(lifecycle_service, "_fetch_avg_cpu", lambda *a, **k: 1.0)
+    monkeypatch.setattr(
+        lifecycle_service, "decide_idle_action", lambda **kw: IdleAction.notify
+    )
+    attempts: list[Any] = []
+
+    def fail(**kw: Any) -> None:
+        attempts.append(kw)
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(lifecycle_service, "send_email", fail)
+    lifecycle_service._email_connection_error_seen = True
+    assert lifecycle_service.process_idle_detection() == 2
+    assert len(attempts) == 1
+    assert first.idle_notified_at is None
+    assert second.idle_notified_at is None
+
+
+def test_idle_round_stop_still_schedules_after_connection_error(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 連線錯誤只停寄信：第二台判 stop 時仍要排自動關機，但不重試寄信。
+    first = _resource(vmid=101, idle_since=NOW - timedelta(hours=13))
+    second = _resource(vmid=102, idle_since=NOW - timedelta(hours=30))
+    env["resources"] = [first, second]
+    env["pve_map"] = {
+        101: {"node": "pve1", "type": "qemu", "status": "running", "uptime": 100 * 3600},
+        102: {"node": "pve1", "type": "qemu", "status": "running", "uptime": 100 * 3600},
+    }
+    monkeypatch.setattr(lifecycle_service, "_fetch_avg_cpu", lambda *a, **k: 1.0)
+    actions = iter([IdleAction.notify, IdleAction.stop])
+    monkeypatch.setattr(
+        lifecycle_service, "decide_idle_action", lambda **kw: next(actions)
+    )
+    attempts: list[Any] = []
+
+    def fail(**kw: Any) -> None:
+        attempts.append(kw)
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(lifecycle_service, "send_email", fail)
+    assert lifecycle_service.process_idle_detection() == 2
+    assert len(attempts) == 1
+    assert env["auto_stops"] == ["idle"]
+    assert second.idle_notified_at is None
+
+
 def test_ttl_missing_resource_in_batch_does_not_abort_batch(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:

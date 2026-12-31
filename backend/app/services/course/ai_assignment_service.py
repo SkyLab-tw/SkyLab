@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import exists
+from sqlalchemy import exists, or_
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, delete, desc, select
 
@@ -140,6 +140,36 @@ def _requested_item_id(run: TeacherJudgeScriptRun) -> str | None:
 _TERMINAL_TARGET_STATUSES = {"completed", "failed", "cancelled"}
 
 
+def _student_enrollment_ids(session: Session, user_id: uuid.UUID) -> list[str]:
+    """該使用者在各班級的名單列 id 清單（``TeacherJudgeRunTarget.student_id`` 存的是這個，不是使用者 id）。"""
+    return [
+        str(row_id)
+        for row_id in session.exec(
+            select(TeachingClassStudent.id).where(
+                TeachingClassStudent.user_id == user_id
+            )
+        ).all()
+    ]
+
+
+def _student_target_owner_condition(*, enrollment_ids: list[str], user_id: uuid.UUID):
+    """篩出屬於這位學生的 target 列。
+
+    ``student_id`` 存的是班級名單列（``TeachingClassStudent``）的 id，使用者
+    id 只在 ``metadata_json["user"]["id"]``。兩邊都要查：學生被移出再加回
+    班級後名單列 id 會變，舊結果只能靠 ``user.id`` 認；``student_id`` 為空
+    的列也靠它。名單列 id 清單由呼叫端用使用者 id 查一次後傳入，不要逐
+    run 查。
+    """
+    conditions = []
+    if enrollment_ids:
+        conditions.append(col(TeacherJudgeRunTarget.student_id).in_(enrollment_ids))
+    conditions.append(
+        TeacherJudgeRunTarget.metadata_json["user"]["id"].as_string() == str(user_id)
+    )
+    return or_(*conditions) if len(conditions) > 1 else conditions[0]
+
+
 def _student_target_row(
     session: Session, run: TeacherJudgeScriptRun, user_id: uuid.UUID
 ) -> TeacherJudgeRunTarget | None:
@@ -148,7 +178,10 @@ def _student_target_row(
         select(TeacherJudgeRunTarget)
         .where(
             TeacherJudgeRunTarget.run_id == run.id,
-            TeacherJudgeRunTarget.student_id == str(user_id),
+            _student_target_owner_condition(
+                enrollment_ids=_student_enrollment_ids(session, user_id),
+                user_id=user_id,
+            ),
             col(TeacherJudgeRunTarget.status).in_(_TERMINAL_TARGET_STATUSES),
         )
         .order_by(col(TeacherJudgeRunTarget.vmid), col(TeacherJudgeRunTarget.id))
@@ -466,7 +499,12 @@ def _student_runs_with_targets(
     """
     if not artifact_ids:
         return [], {}
-    # 新資料：以 target 列的 student_id 篩選，只取該學生的 run，不載入全班列。
+    # 名單列 id 清單只查一次，兩處查詢共用同一份篩選條件。
+    owner_condition = _student_target_owner_condition(
+        enrollment_ids=_student_enrollment_ids(session, user_id),
+        user_id=user_id,
+    )
+    # 新資料：以 target 列的所有者篩選，只取該學生的 run，不載入全班列。
     student_run_ids = session.exec(
         select(TeacherJudgeRunTarget.run_id)
         .join(
@@ -474,7 +512,7 @@ def _student_runs_with_targets(
             col(TeacherJudgeRunTarget.run_id) == col(TeacherJudgeScriptRun.id),
         )
         .where(
-            TeacherJudgeRunTarget.student_id == str(user_id),
+            owner_condition,
             col(TeacherJudgeRunTarget.status).in_(_TERMINAL_TARGET_STATUSES),
             col(TeacherJudgeScriptRun.artifact_id).in_(artifact_ids),
         )
@@ -495,7 +533,7 @@ def _student_runs_with_targets(
             select(TeacherJudgeRunTarget)
             .where(
                 col(TeacherJudgeRunTarget.run_id).in_(student_run_ids),
-                TeacherJudgeRunTarget.student_id == str(user_id),
+                owner_condition,
                 col(TeacherJudgeRunTarget.status).in_(_TERMINAL_TARGET_STATUSES),
             )
             .order_by(col(TeacherJudgeRunTarget.vmid), col(TeacherJudgeRunTarget.id))

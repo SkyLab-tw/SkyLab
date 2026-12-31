@@ -113,22 +113,47 @@ def _patch_client(monkeypatch: pytest.MonkeyPatch, status: Any) -> list[dict]:
     return calls
 
 
-def test_fetch_cluster_nodes_without_node_items_falls_back(
+def test_fetch_cluster_nodes_without_node_items_raises_when_nodes_unavailable(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # /cluster/status 成功卻沒有 node 項目，且 /nodes 讀取失敗時，
+    # 不可回以入口 host 當名稱的假節點：同步會把清單當完整清單，
+    # 刪掉既有節點與儲存設定。/nodes 失敗的原因也要以 ERROR 記錄。
+    monkeypatch.setattr(
+        router,
+        "open_client",
+        lambda host, **kwargs: _NoNodeItemsClient(RuntimeError("nodes down")),
+    )
+
+    with caplog.at_level(
+        logging.ERROR, logger="app.infrastructure.proxmox.router"
+    ):
+        with pytest.raises(
+            RuntimeError, match="did not list exactly one node"
+        ):
+            router.fetch_cluster_nodes("10.0.0.1", "u", "p", False, 10)
+
+    assert any(
+        record.levelno == logging.ERROR
+        and record.exc_info is not None
+        and "Failed to read /nodes" in record.getMessage()
+        and "nodes down" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_fetch_cluster_nodes_without_node_items_raises_when_nodes_empty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_client(monkeypatch, [{"type": "cluster", "name": "lab"}])
+    # /nodes 讀成功但回空清單同樣拿不到剛好一個節點，不可回假節點。
+    monkeypatch.setattr(
+        router,
+        "open_client",
+        lambda host, **kwargs: _NoNodeItemsClient([]),
+    )
 
-    nodes = router.fetch_cluster_nodes("10.0.0.1", "u", "p", False, 10)
-
-    assert nodes == [
-        {
-            "name": "10.0.0.1",
-            "host": "10.0.0.1",
-            "port": 8006,
-            "is_primary": True,
-            "online": True,
-        }
-    ]
+    with pytest.raises(RuntimeError, match="did not list exactly one node"):
+        router.fetch_cluster_nodes("10.0.0.1", "u", "p", False, 10)
 
 
 def test_fetch_cluster_nodes_marks_first_primary_when_none_local(

@@ -122,7 +122,9 @@ def test_unexpected_error_becomes_a_retryable_topology_failure(qdb, monkeypatch)
 
     assert result is not None
     assert result.status == "partial_failed"
-    assert result.last_error == "topology failed"
+    assert result.last_error == (
+        quick_practice.TOPOLOGY_FAILURE_PREFIX + "topology failed"
+    )
 
 
 def test_delivered_practice_stays_ready_when_retry_hits_topology_error(

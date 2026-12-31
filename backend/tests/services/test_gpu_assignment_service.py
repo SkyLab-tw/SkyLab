@@ -1668,6 +1668,61 @@ def test_get_gpu_free_slots_by_node_keeps_top_level_mdev_flag(
     assert gas.get_gpu_free_slots_by_node() == {"pve1": 2}
 
 
+def test_get_gpu_free_slots_by_node_unknown_listing_refetches_per_node(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一張 mapping 橫跨多個節點、其中一個節點探測失敗時，清單明細的
+    狀態是 unknown，頂層 mdev 旗標就遺失了：探測成功但回空清單的另一個
+    節點不可被當成裸直通卡、把 VF 數算成空位。走真的
+    ``list_gpu_mappings`` 與逐節點重讀，只換 PVE 的 mapping 清單與探測。"""
+
+    def install(mapping: dict) -> None:
+        monkeypatch.setattr(gpu_service, "_mapping_connection_records", lambda: [])
+        monkeypatch.setattr(
+            gpu_service,
+            "_mapping_node_records",
+            lambda: [
+                SimpleNamespace(name="pve1", enabled=True, connection_id=None),
+                SimpleNamespace(name="pve2", enabled=True, connection_id=None),
+            ],
+        )
+        monkeypatch.setattr(
+            gpu_service, "get_proxmox_api", lambda _connection_id=None: "client"
+        )
+        monkeypatch.setattr(
+            gpu_service, "get_proxmox_api_for_node", lambda _node: "client"
+        )
+        monkeypatch.setattr(
+            gas, "get_proxmox_api_for_node", lambda _node: "client"
+        )
+        monkeypatch.setattr(
+            gpu_service, "_read_pci_mappings", lambda _client: [mapping]
+        )
+        monkeypatch.setattr(gpu_service, "_build_usage_map", lambda: {})
+        monkeypatch.setattr(gpu_service, "_get_managed_vmids", lambda: set())
+        monkeypatch.setattr(
+            gpu_service,
+            "_get_mdev_types",
+            lambda node, _path: None if node == "pve1" else {},
+        )
+        monkeypatch.setattr(
+            gpu_service,
+            "usage_scan",
+            lambda _node: gpu_service.UsageScan({"a40": []}, frozenset()),
+        )
+        monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
+
+    maps = [
+        "node=pve1,path=0000:41:00.4",
+        "node=pve2,path=0000:41:00.4",
+        "node=pve2,path=0000:41:00.5",
+    ]
+    install({"id": "a40", "description": "", "mdev": 1, "map": maps})
+    assert gas.get_gpu_free_slots_by_node() == {"pve1": 0, "pve2": 0}
+    install({"id": "a40", "description": "", "map": maps})
+    assert gas.get_gpu_free_slots_by_node() == {"pve1": 0, "pve2": 2}
+
+
 def test_free_slots_running_big_profiles_leave_small_profile_capacity(
     monkeypatch: pytest.MonkeyPatch, session: Session
 ) -> None:

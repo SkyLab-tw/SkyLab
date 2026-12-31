@@ -2594,6 +2594,19 @@ def direct_update_spec(
             applied_labels.append(t("resource.specChange.cpu", cores=cores))
         if memory is not None:
             config_params["memory"] = memory
+            if resource_type == "qemu":
+                # 現況 balloon 大於新 memory 時 PVE 會拒絕整筆設定，要和
+                # memory 放在同一筆 update_config 裡一併降下來（LXC 沒有
+                # balloon）。讀目前設定失敗時例外往上拋，不可吞掉後照寫。
+                # 函式內匯入，比照 spec_change_service 的寫法，避免頂層
+                # 匯入和 provisioning_service 的匯入關係互相牽連。
+                from app.services.proxmox import provisioning_service
+
+                config_params.update(
+                    provisioning_service.balloon_update_for_memory(
+                        node, vmid, memory
+                    )
+                )
             changes.append(f"Memory: {memory}MB")
             applied_labels.append(t("resource.specChange.memory", memory=memory))
 

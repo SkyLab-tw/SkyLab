@@ -1119,6 +1119,74 @@ def test_lite_calendar_deducts_reserved_request_disk(monkeypatch) -> None:
     assert response.summary.feasible_slot_count == 0
 
 
+def test_lite_calendar_preplaces_shared_reserved_overlap_once(monkeypatch) -> None:
+    """多格重疊同一筆預約時，預放儲存池只做一次：90 天月曆若每格都深拷貝
+    基礎池再 preplace，格數乘預約數的成本會隨預約數線性變慢。結果仍要與
+    逐格預放相同：池剩 30 GB、預留佔 20 GB 時，20 GB 的申請整個月曆都
+    不可行。"""
+    _mock_calendar(monkeypatch, capacity=_capacity(), detail=False)
+    monkeypatch.setattr(
+        svc.vm_request_placement_service,
+        "get_placement_tuning",
+        lambda **kwargs: TUNING,
+    )
+    reserved = VMRequest(
+        user_id=uuid.uuid4(),
+        reason="reserved",
+        resource_type="lxc",
+        hostname="reserved",
+        password="x",
+        cores=2,
+        memory=1024,
+        rootfs_size=20,
+        start_at=_FROZEN_NOW_UTC - timedelta(hours=1),
+        end_at=_FROZEN_NOW_UTC + timedelta(days=2),
+        assigned_node="pve-a",
+    )
+    monkeypatch.setattr(
+        svc.vm_request_repo,
+        "get_approved_vm_requests_overlapping_window",
+        lambda **kwargs: [reserved],
+    )
+    monkeypatch.setattr(
+        svc.vm_request_placement_service,
+        "_storage_pool_state_with_machines",
+        lambda **kwargs: (
+            {
+                name: [_pool("local-lvm", total_gb=30, avail_gb=30)]
+                for name in kwargs["node_names"]
+            },
+            True,
+        ),
+    )
+    real_preplace = svc.pending_capacity.preplace_storage
+    preplace_calls = {"count": 0}
+
+    def counting_preplace(pools, machines, **kwargs):
+        preplace_calls["count"] += 1
+        return real_preplace(pools, machines, **kwargs)
+
+    monkeypatch.setattr(
+        svc.pending_capacity, "preplace_storage", counting_preplace
+    )
+    response = svc._build_availability_response(
+        session=None,  # type: ignore[arg-type]
+        source_request=VMRequestAvailabilityRequest(
+            resource_type="lxc",
+            cores=2,
+            memory=2048,
+            rootfs_size=20,
+            days=1,
+            detail=False,
+        ),
+        role=svc.UserRole("student"),
+        stack_label="Requested LXC",
+    )
+    # days=1 從台北 09:00 起有 15 格未來時段，全部重疊同一筆預約
+    assert preplace_calls["count"] == 1
+    assert response.summary.feasible_slot_count == 0
+
+
 def test_detail_calendar_includes_reserved_disk_in_ledger_machines(
     monkeypatch,
 ) -> None:
@@ -1151,6 +1219,65 @@ def test_detail_calendar_includes_reserved_disk_in_ledger_machines(
     )
     assert captured
     assert any(
+        any(
+            getattr(machine, "disk_gb", None) == 80
+            and getattr(machine, "node", None) == "pve-a"
+            for machine in item["ledger_machines"]
+        )
+        for item in captured
+    )
+
+
+def test_detail_calendar_converts_reserved_once_per_reservation(
+    monkeypatch,
+) -> None:
+    """detail 模式的預留待建機器每筆只轉一次：逐格重轉會讓格數乘預約數
+    的轉換成本隨預約數線性變慢。每格的帳本仍要含該預留的磁碟。"""
+    _mock_calendar(monkeypatch, capacity=_capacity(), detail=True)
+    _reserved_with_disk(monkeypatch)
+    real_convert = (
+        svc.vm_request_placement_service._reserved_request_storage_machines
+    )
+    convert_calls = {"count": 0}
+
+    def counting_convert(requests, **kwargs):
+        convert_calls["count"] += 1
+        return real_convert(requests, **kwargs)
+
+    monkeypatch.setattr(
+        svc.vm_request_placement_service,
+        "_reserved_request_storage_machines",
+        counting_convert,
+    )
+    captured: list[dict] = []
+
+    def fake_plan(**kwargs):
+        captured.append(kwargs)
+        return SimpleNamespace(
+            rationale=[],
+            warnings=[],
+            placements=[],
+            feasible=True,
+            assigned_instances=1,
+            summary="ok",
+            recommended_node="pve-a",
+        )
+
+    monkeypatch.setattr(
+        svc.vm_request_placement_service, "build_plan", fake_plan
+    )
+    svc._build_availability_response(
+        session=None,  # type: ignore[arg-type]
+        source_request=VMRequestAvailabilityRequest(
+            resource_type="lxc", rootfs_size=8, days=1, detail=True
+        ),
+        role=svc.UserRole("admin"),
+        stack_label="Requested LXC",
+    )
+    # 只有一筆預約，15 格未來時段共用同一份轉換結果
+    assert convert_calls["count"] == 1
+    assert captured
+    assert all(
         any(
             getattr(machine, "disk_gb", None) == 80
             and getattr(machine, "node", None) == "pve-a"
@@ -1876,3 +2003,139 @@ def test_lite_calendar_deducts_reserved_starting_mid_hour(monkeypatch) -> None:
     }
     # 12:30 才開始，但 12:00 那一格涵蓋 12:30，13:00 那一格也生效中
     assert blocked == {12, 13}
+
+
+def _fake_free_slots_by_node(mapping_id, *, session, node, vmid, window, **kwargs):
+    """逐 mapping 剩餘名額的替身：該節點該 mapping 的總名額，扣掉呼叫端
+    傳入的未建機同 mapping 預留（已指派到此節點的）。"""
+    inventory = {"gpu-a": 1, "gpu-b": 1}
+    used = sum(
+        1
+        for item in kwargs.get("unbuilt_requests") or []
+        if str(getattr(item, "assigned_node", "") or "") == node
+        and str(getattr(item, "gpu_mapping_id", "") or "") == mapping_id
+    )
+    return {node: max(inventory.get(mapping_id, 0) - used, 0)}
+
+
+def _gpu_reserved_request() -> VMRequest:
+    """已核准未建的 gpu-a 預留（台北 11:00–13:00），佔用 pve1 上 gpu-a 的唯一名額。"""
+    return VMRequest(
+        user_id=uuid.uuid4(),
+        reason="reserved",
+        resource_type="vm",
+        hostname="reserved",
+        password="x",
+        cores=2,
+        memory=1024,
+        disk_size=8,
+        gpu_mapping_id="gpu-a",
+        start_at=_FROZEN_NOW_UTC + timedelta(hours=2),
+        end_at=_FROZEN_NOW_UTC + timedelta(hours=4),
+        assigned_node="pve1",
+    )
+
+
+def _gpu_calendar_request(*, detail: bool) -> VMRequestAvailabilityRequest:
+    return VMRequestAvailabilityRequest(
+        resource_type="vm",
+        cores=2,
+        memory=2048,
+        disk_size=8,
+        gpu_mapping_id="gpu-a",
+        days=1,
+        detail=detail,
+    )
+
+
+def test_lite_calendar_per_mapping_gpu_quota_blocks_reserved_slot(
+    monkeypatch,
+) -> None:
+    """pve1 有 gpu-a、gpu-b 各 1 個名額：gpu-a 被已核准未建的申請佔用時，
+    選 gpu-a 的 lite 月曆要在預約時段內判不可行（只看節點總槽數 2 會誤判可行），
+    預約結束後可行。"""
+    _mock_calendar(
+        monkeypatch,
+        capacity=_capacity(node="pve1", allocatable_gpu_slots=2, gpu_count=2),
+        detail=False,
+    )
+    monkeypatch.setattr(
+        svc.vm_request_repo,
+        "get_approved_vm_requests_overlapping_window",
+        lambda **kwargs: [_gpu_reserved_request()],
+    )
+    monkeypatch.setattr(
+        svc.vm_request_placement_service,
+        "_storage_pool_state_with_machines",
+        lambda **kwargs: ({}, False),
+    )
+    monkeypatch.setattr(
+        svc.placement_support.gpu_assignment_service,
+        "free_slots_by_node",
+        _fake_free_slots_by_node,
+    )
+    response = svc._build_availability_response(
+        session=object(),  # type: ignore[arg-type]
+        source_request=_gpu_calendar_request(detail=False),
+        role=svc.UserRole("student"),
+        stack_label="Requested VM",
+    )
+    by_hour = {
+        slot.start_at.astimezone(svc.ZoneInfo("Asia/Taipei")).hour: slot.feasible
+        for slot in _all_slots(response)
+    }
+    assert by_hour[10] is True
+    assert by_hour[11] is False
+    assert by_hour[12] is False
+    assert by_hour[13] is True
+
+
+def test_detail_calendar_per_mapping_gpu_quota_blocks_reserved_slot(
+    monkeypatch,
+) -> None:
+    """detail 模式走真實 build_plan：gpu-a 被已核准未建的申請佔用時，
+    預約時段內的格子要判不可行，結束後可行。"""
+    from app.services.vm import placement_service as placement_mod
+
+    _mock_calendar(
+        monkeypatch,
+        capacity=_capacity(node="pve1", allocatable_gpu_slots=2, gpu_count=2),
+        detail=True,
+    )
+    monkeypatch.setattr(
+        svc.vm_request_repo,
+        "get_approved_vm_requests_overlapping_window",
+        lambda **kwargs: [_gpu_reserved_request()],
+    )
+    monkeypatch.setattr(
+        svc.placement_support.gpu_assignment_service,
+        "free_slots_by_node",
+        _fake_free_slots_by_node,
+    )
+    monkeypatch.setattr(placement_mod, "get_placement_tuning", lambda **kwargs: TUNING)
+    monkeypatch.setattr(
+        placement_mod, "get_overcommit_ratios", lambda session: (1.0, 1.0)
+    )
+    monkeypatch.setattr(placement_mod, "get_node_priorities", lambda session: {})
+    monkeypatch.setattr(
+        placement_mod,
+        "_storage_pool_state_with_machines",
+        lambda **kwargs: ({}, False),
+    )
+    monkeypatch.setattr(
+        placement_mod, "_build_storage_pool_state", lambda **kwargs: ({}, False)
+    )
+    response = svc._build_availability_response(
+        session=object(),  # type: ignore[arg-type]
+        source_request=_gpu_calendar_request(detail=True),
+        role=svc.UserRole("admin"),
+        stack_label="Requested VM",
+    )
+    by_hour = {
+        slot.start_at.astimezone(svc.ZoneInfo("Asia/Taipei")).hour: slot.feasible
+        for slot in _all_slots(response)
+    }
+    assert by_hour[10] is True
+    assert by_hour[11] is False
+    assert by_hour[12] is False
+    assert by_hour[13] is True

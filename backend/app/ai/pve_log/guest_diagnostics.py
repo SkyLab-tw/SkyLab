@@ -174,14 +174,20 @@ _QUOTED_STRING = (
     r"|"
     r"(?P<sopen>\\?')(?P<scontent>(?:\\.|[^'\\\r\n])*)(?P<sclose>\\?')"
 )
+# 引號配對成功後，緊接結尾引號且不是分隔符的內容仍屬於同一個值
+# （shell 的 '\'' 跳脫、YAML 的 '' 跳脫、引號後直接接字元），要一併
+# 吃掉並遮蔽。第一個字元排除空白、逗號、分號、}、]、)，保留後面的
+# 結構符號與參數；後續字元只停在空白、逗號、分號，不跨行、不跨參數。
+_QUOTED_TAIL = r"(?:[^\s,;}\])][^\s,;]*)?"
 
 
 def _secret_value_pattern(plain: str) -> str:
-    """遮蔽值的形狀：先試完整的引號字串（保留引號），配不到時退回
-    從開頭引號遮到行尾（未閉合的引號），最後才遮到 ``plain`` 允許的
-    邊界為止。``plain`` 故意不排除 ``}``、引號：寧可多遮，不可漏遮。"""
+    """遮蔽值的形狀：先試完整的引號字串（保留引號，並吃掉緊接結尾
+    引號的同值內容），配不到時退回從開頭引號遮到行尾（未閉合的引號），
+    最後才遮到 ``plain`` 允許的邊界為止。``plain`` 故意不排除 ``}``、
+    引號：寧可多遮，不可漏遮。"""
     return (
-        rf"(?:{_QUOTED_STRING}"
+        rf"(?:(?:{_QUOTED_STRING}){_QUOTED_TAIL}"
         rf"|(?P<unterminated>\\?[\"'])[^\r\n]*"
         rf"|(?P<plain>{plain}))"
     )
@@ -212,7 +218,7 @@ _ENV_SECRET = re.compile(
 # username="a", response="zz" 仍整段遮。
 _AUTHORIZATION = re.compile(
     rf"(?i)((?:proxy-)?authorization\\?[\"']?\s*[:=]\s*)"
-    rf"(?:{_QUOTED_STRING}"
+    rf"(?:(?:{_QUOTED_STRING}){_QUOTED_TAIL}"
     rf"|(?P<rest>(?:[^\"'\r\n]|\"(?!\s|$)|'(?!\s|$))+))"
 )
 _BEARER_TOKEN = re.compile(

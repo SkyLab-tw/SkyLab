@@ -7,12 +7,10 @@ from fastapi.responses import StreamingResponse
 
 from app.api.deps import AdminUser, CurrentUser, ResourceInfoDep, SessionDep
 from app.core.i18n import t
-from app.core.permissions import is_admin
 from app.exceptions import BadRequestError
 from app.models import AuditAction
 from app.schemas import (
     AuditActionMeta,
-    AuditLogPublic,
     AuditLogsPublic,
     AuditLogStats,
     AuditUserOption,
@@ -153,28 +151,6 @@ def get_my_audit_logs(
     )
 
 
-_RESOURCE_LOG_PAGE_SIZE = 500
-
-
-def _latest_transfer_time(session: SessionDep, vmid: int) -> datetime | None:
-    """這台機器最近一次轉移擁有者的時間；沒有轉移紀錄時為 None。"""
-    transfers = audit_service.get_all(
-        session=session,
-        resource_vmid=vmid,
-        action=AuditAction.resource_transfer,
-        skip=0,
-        limit=1,
-    )
-    return transfers.data[0].created_at if transfers.data else None
-
-
-def _mask_other_actors(log: AuditLogPublic, *, viewer_id: object) -> AuditLogPublic:
-    """非管理員看別人的紀錄時遮掉來源 IP 與 User-Agent（本人的保留）。"""
-    if log.user_id == viewer_id:
-        return log
-    return log.model_copy(update={"ip_address": None, "user_agent": None})
-
-
 @router.get("/resources/{vmid}", response_model=AuditLogsPublic)
 def get_resource_audit_logs(
     vmid: int,
@@ -184,36 +160,7 @@ def get_resource_audit_logs(
     skip: SkipParam = 0,
     limit: LimitParam = 100,
 ):
-    # 用 resource_vmid 而不是 vmid：VMID 會被新機器回收，只比對 vmid 會把前一任
-    # 擁有者（別的租戶）的信箱、IP、操作細節一起回給現任擁有者
-    if is_admin(current_user):
-        return audit_service.get_all(
-            session=session, resource_vmid=vmid, skip=skip, limit=limit
-        )
-    # 非管理員：轉移擁有者後只回轉移時間之後的紀錄（轉移本身的細節含前任
-    # 擁有者信箱），且別人的 IP／User-Agent 一律遮掉。先全量撈再截點與遮罩，
-    # 否則分頁會把截掉的筆數算進 count、頁面對不起來。
-    cutoff = _latest_transfer_time(session, vmid)
-    visible: list[AuditLogPublic] = []
-    page_skip = 0
-    while True:
-        page = audit_service.get_all(
-            session=session,
-            resource_vmid=vmid,
-            skip=page_skip,
-            limit=_RESOURCE_LOG_PAGE_SIZE,
-            start_time=cutoff,
-        )
-        if cutoff is not None:
-            page_data = [log for log in page.data if log.created_at > cutoff]
-        else:
-            page_data = page.data
-        visible.extend(
-            _mask_other_actors(log, viewer_id=current_user.id) for log in page_data
-        )
-        if len(page.data) < _RESOURCE_LOG_PAGE_SIZE:
-            break
-        page_skip += _RESOURCE_LOG_PAGE_SIZE
-    return AuditLogsPublic(
-        data=visible[skip : skip + limit], count=len(visible)
+    # 截點與遮罩規則在 service（audit_service.get_resource_logs）
+    return audit_service.get_resource_logs(
+        session=session, viewer=current_user, vmid=vmid, skip=skip, limit=limit
     )

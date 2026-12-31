@@ -787,3 +787,156 @@ async def test_actual_asgi_ws_db_lookup_keeps_http_loop_available(monkeypatch):
     await asyncio.gather(task)
     assert any(message["type"] == "websocket.accept" for message in sent)
     assert threads and threading.get_ident() not in threads
+
+
+async def test_per_account_ingress_cap_shared_across_credentials(monkeypatch):
+    """同一帳號用兩把金鑰卡在收本文：合起來超過每帳號上限就回 503，其他帳號不受影響。"""
+    import json
+
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from app.api.routes import ai_proxy
+    from app.services.llm_gateway import relay_service
+
+    async def exempt_quota(_user):
+        return SimpleNamespace(exempt=True, max_in_progress=None, rpm=None)
+
+    monkeypatch.setattr(ai_proxy, "_account_quota", exempt_quota)
+    monkeypatch.setattr(relay_service, "in_progress", relay_service.InProgressCounter())
+
+    async def fake_relay(**kwargs):
+        kwargs["release_in_progress"]()
+        return Response(status_code=200)
+
+    monkeypatch.setattr(relay_service, "relay_generation", fake_relay)
+
+    gate = asyncio.Event()
+    state = {"entered": 0}
+
+    def make_request():
+        sent = False
+
+        async def receive():
+            nonlocal sent
+            if sent:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            sent = True
+            state["entered"] += 1
+            await gate.wait()  # 慢速上傳：本文還沒讀完，名額要被佔住
+            return {
+                "type": "http.request",
+                "body": b'{"model": "m"}',
+                "more_body": False,
+            }
+
+        return Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/v1/ai-proxy/chat/completions",
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+                "server": ("testserver", 80),
+                "client": ("testclient", 50000),
+            },
+            receive,
+        )
+
+    async def send(user, credential):
+        return await ai_proxy._relay_generation(
+            endpoint="chat/completions",
+            request=make_request(),
+            user_and_credential=(user, credential),
+        )
+
+    same_account = SimpleNamespace(id="account-a")
+    other_account = SimpleNamespace(id="account-b")
+    cap = ai_capacity.MAX_INGRESS_PER_ACCOUNT
+    assert cap < ai_capacity.MAX_INGRESS
+    tasks = [
+        asyncio.create_task(
+            send(
+                same_account,
+                SimpleNamespace(id="key-a1" if index % 2 == 0 else "key-a2"),
+            )
+        )
+        for index in range(cap)
+    ]
+    other_task = None
+    try:
+        await settle(lambda: state["entered"] == cap)
+        # 同一帳號的下一筆：兩把金鑰各佔一半仍被每帳號上限擋下，不進收本文
+        excess = asyncio.create_task(send(same_account, SimpleNamespace(id="key-a1")))
+        rejected = await asyncio.wait_for(excess, timeout=2)
+        assert rejected.status_code == 503
+        assert json.loads(rejected.body)["error"]["code"] == "server_busy"
+        assert rejected.headers["retry-after"] == "1"
+        assert state["entered"] == cap
+        # 其他帳號仍能進入收本文階段
+        other_task = asyncio.create_task(
+            send(other_account, SimpleNamespace(id="key-b1"))
+        )
+        await settle(lambda: state["entered"] == cap + 1)
+        assert not other_task.done()
+        gate.set()
+        results = await asyncio.gather(*tasks, other_task)
+        assert [response.status_code for response in results] == [200] * (cap + 1)
+        assert not ai_capacity._per_account_ingress
+        # 名額已歸還，同一帳號的新請求可以正常進入
+        assert (await send(same_account, SimpleNamespace(id="key-a2"))).status_code == 200
+        assert not ai_capacity._per_account_ingress
+    finally:
+        gate.set()
+        await asyncio.gather(
+            *tasks, *([other_task] if other_task is not None else []),
+            return_exceptions=True,
+        )
+
+
+async def test_account_ingress_slot_released_when_body_read_raises(monkeypatch):
+    """收本文拋例外時名額也要在 finally 歸還，下一筆不能被誤擋。"""
+    from app.api.routes import ai_proxy
+    from app.services.llm_gateway import relay_service
+
+    monkeypatch.setattr(ai_capacity, "MAX_INGRESS_PER_ACCOUNT", 1)
+
+    async def exempt_quota(_user):
+        return SimpleNamespace(exempt=True, max_in_progress=None, rpm=None)
+
+    monkeypatch.setattr(ai_proxy, "_account_quota", exempt_quota)
+    monkeypatch.setattr(relay_service, "in_progress", relay_service.InProgressCounter())
+
+    async def fake_relay(**kwargs):
+        kwargs["release_in_progress"]()
+        from starlette.responses import Response
+
+        return Response(status_code=200)
+
+    monkeypatch.setattr(relay_service, "relay_generation", fake_relay)
+    failing = {"value": True}
+
+    async def flaky_payload(_request):
+        if failing["value"]:
+            raise RuntimeError("body read failed")
+        return {"model": "m"}
+
+    monkeypatch.setattr(ai_proxy, "_json_payload", flaky_payload)
+    user = SimpleNamespace(id="account-x")
+    credential = SimpleNamespace(id="key-1")
+    with pytest.raises(RuntimeError, match="body read failed"):
+        await ai_proxy._relay_generation(
+            endpoint="chat/completions",
+            request=SimpleNamespace(),
+            user_and_credential=(user, credential),
+        )
+    assert not ai_capacity._per_account_ingress
+    failing["value"] = False
+    response = await ai_proxy._relay_generation(
+        endpoint="chat/completions",
+        request=SimpleNamespace(),
+        user_and_credential=(user, credential),
+    )
+    assert response.status_code == 200
+    assert not ai_capacity._per_account_ingress

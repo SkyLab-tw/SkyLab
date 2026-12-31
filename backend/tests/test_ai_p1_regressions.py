@@ -440,7 +440,14 @@ async def test_teacher_judge_session_proposal_keeps_only_ready_changes(monkeypat
         entry["title"] == "Web 服務回傳 200" and "Port" in entry["reason"]
         for entry in rejected
     )
-    assert "每一輪最多呼叫 3 個工具" in captured["messages"][0]["content"]
+    prompt_content = captured["messages"][0]["content"]
+    assert (
+        "每一輪最多呼叫 3 個 create_checklist_item 或 edit_checklist_item"
+        in prompt_content
+    )
+    assert "list_checklist 與 get_checklist_item 不受此限" in prompt_content
+    assert "可在同一輪一次讀取多個項目" in prompt_content
+    assert "每一輪最多呼叫 3 個工具" not in prompt_content
 
 
 @pytest.mark.asyncio

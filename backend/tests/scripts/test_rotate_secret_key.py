@@ -548,6 +548,94 @@ def test_main_logs_and_reraises_when_rotate_raises(
     assert (tmp_path / ".env.rotate-tmp").exists()
 
 
+def test_main_commit_uncertain_prints_new_key_and_reraises(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def _rotate_commit_uncertain(**_kwargs: object) -> int:
+        raise rsk.CommitUncertainError("提交交易時發生錯誤") from RuntimeError(
+            "connection dropped during commit"
+        )
+
+    monkeypatch.setattr(rsk, "rotate", _rotate_commit_uncertain)
+    monkeypatch.setattr(rsk.secrets, "token_urlsafe", lambda _n: "K" * 48)
+    monkeypatch.setattr(
+        sys, "argv", ["rotate", "--apply", "--skip-env-update"]
+    )
+    with caplog.at_level(logging.INFO, logger="rotate_secret_key"):
+        with pytest.raises(rsk.CommitUncertainError):
+            rsk.main()
+    # Without --env-file there is no staged file holding the key, so
+    # the generated key itself must be printed; claiming the database
+    # was not committed would be wrong when COMMIT may have landed.
+    assert "SECRET_KEY=" + "K" * 48 in caplog.text
+    assert "無法確定資料庫是否已提交" in caplog.text
+    assert "資料庫未提交" not in caplog.text
+
+
+def test_rotate_commit_failure_raises_commit_uncertain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old_key = "old-secret-key-for-commit-test"
+    new_key = "new-secret-key-for-commit-test"
+    old_fernet = security.derive_fernet(old_key)
+    engine = create_engine("sqlite://")
+    metadata = MetaData()
+    users = Table(
+        "user",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("totp_secret_encrypted", String, nullable=True),
+    )
+    metadata.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(
+            users.insert(),
+            [
+                {
+                    "id": 1,
+                    "totp_secret_encrypted": old_fernet.encrypt(b"old-secret").decode(),
+                }
+            ],
+        )
+    monkeypatch.setattr(rsk, "engine", engine)
+    monkeypatch.setattr(
+        rsk,
+        "ENCRYPTED_COLUMNS",
+        (rsk.EncryptedColumn("user", "id", "totp_secret_encrypted"),),
+    )
+
+    from sqlalchemy.engine.base import Transaction
+
+    def _commit_fails(self: object) -> None:
+        raise RuntimeError("connection dropped during commit")
+
+    monkeypatch.setattr(Transaction, "commit", _commit_fails)
+    with pytest.raises(rsk.CommitUncertainError) as exc_info:
+        rsk.rotate(
+            new_key=new_key,
+            apply=True,
+            skip_undecryptable=False,
+            old_key=old_key,
+        )
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+
+
+def test_prepare_env_update_refuses_to_overwrite_leftover_staged_file(
+    tmp_path: Path,
+) -> None:
+    env = tmp_path / ".env"
+    env.write_text("SECRET_KEY=old\n", encoding="utf-8")
+    staged = tmp_path / ".env.rotate-tmp"
+    staged.write_text("SECRET_KEY=only-copy-of-new-key\n", encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="上次未完成"):
+        rsk.prepare_env_update(env, "new-key-1234567890")
+
+    assert staged.read_text(encoding="utf-8") == "SECRET_KEY=only-copy-of-new-key\n"
+    assert env.read_text(encoding="utf-8") == "SECRET_KEY=old\n"
+    assert not (tmp_path / ".env.bak").exists()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="符號連結在 Windows 上不適用")
 def test_write_secret_key_preserves_symlink(tmp_path: Path) -> None:
     real = tmp_path / "real.env"

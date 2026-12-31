@@ -25,10 +25,18 @@ MAX_INGRESS = 64
 # 同一把金鑰在入口階段（認證＋收本文）同時最多佔用的名額。認證完成前中介層
 # 認不出帳號，只能用 Authorization 標頭的雜湊當憑證身分；沒有這個上限，一把
 # 金鑰開 64 條慢速上傳的連線就能佔滿全站名額，讓其他帳號的請求都收到 503。
-# 取全站上限的一半：單一憑證最多佔一半、仍留一半給其他帳號。正常帳號預設
-# 同時進行數只有 3，本文收完就歸還名額，管理員把同時進行數調高或設為無限
-# 的帳號在入口階段也有足夠餘裕，不會在認證與額度檢查期間就被這個上限擋下。
+# 取全站上限的一半：單一憑證最多佔一半。正常帳號預設同時進行數只有 3，本文
+# 收完就歸還名額，管理員把同時進行數調高或設為無限的帳號在入口階段也有足夠
+# 餘裕，不會在認證與額度檢查期間就被這個上限擋下。
+# 這層只認憑證：同一帳號可以有多把有效金鑰，各開上限條慢速上傳仍能合起來
+# 佔滿全站，所以認證之後還需要以帳號為單位的第二層（見
+# MAX_INGRESS_PER_ACCOUNT），不能只靠這一層保證「仍留一半給其他帳號」。
 MAX_INGRESS_PER_CREDENTIAL = 32
+# 同一帳號在收本文階段同時最多佔用的名額（認證之後、讀完本文之前）。以
+# user_key 為單位，與持有幾把金鑰無關：帳號用多把金鑰開慢速上傳，合起來也
+# 只能佔一半的全站入口名額，另一半留給其他帳號。只算收本文這段，本文讀完
+# 或失敗就歸還，後續的驗證、扣點、排隊與生成有各自的帳號上限。
+MAX_INGRESS_PER_ACCOUNT = 32
 MAX_DB_ACTIVE = 8
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -40,6 +48,28 @@ _closed = False
 
 class AIIngressBusy(Exception):
     pass
+
+
+# 帳號 → 目前正在收本文的生成請求數。只存 user_key（帳號 id 的字串），
+# 不留金鑰原文。檢查與遞增之間沒有 await，事件迴圈單執行緒下不會被插隊。
+_per_account_ingress: dict[str, int] = {}
+
+
+def try_acquire_account_ingress(user_key: str) -> bool:
+    """取得一個收本文名額；帳號已達上限時回 False，呼叫端應回 503 而非等待。"""
+    if _per_account_ingress.get(user_key, 0) >= MAX_INGRESS_PER_ACCOUNT:
+        return False
+    _per_account_ingress[user_key] = _per_account_ingress.get(user_key, 0) + 1
+    return True
+
+
+def release_account_ingress(user_key: str) -> None:
+    """歸還一個收本文名額；呼叫端要在本文讀完或失敗時都呼叫（finally）。"""
+    remaining = _per_account_ingress.get(user_key, 0) - 1
+    if remaining > 0:
+        _per_account_ingress[user_key] = remaining
+    else:
+        _per_account_ingress.pop(user_key, None)
 
 
 def start_ai_capacity() -> None:

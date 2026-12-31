@@ -2620,6 +2620,18 @@ def _apply_spec_changes(
             )
         if db_request.requested_memory is not None:
             config_params["memory"] = db_request.requested_memory
+            if resource_type == "qemu":
+                # 現況 balloon 大於新 memory 時 PVE 會拒絕整筆設定，要和
+                # memory 放在同一筆 update_config 裡一併降下來（LXC 沒有
+                # balloon）。函式內匯入，比照 clone_service 的寫法，避免
+                # 頂層匯入和 provisioning_service 的匯入關係互相牽連。
+                from app.services.proxmox import provisioning_service
+
+                config_params.update(
+                    provisioning_service.balloon_update_for_memory(
+                        node, int(db_request.vmid), db_request.requested_memory
+                    )
+                )
             changes.append(
                 f"Memory: {db_request.current_memory} -> {db_request.requested_memory}MB"
             )

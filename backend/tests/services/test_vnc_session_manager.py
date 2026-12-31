@@ -248,6 +248,28 @@ class TestSessionLifecycle:
         await eventually(task.done)
         assert ended == [(session.id, "upstream_closed")]
 
+    async def test_snapshot_lists_subscriber_user_ids_once_each(
+        self, manager: VncSessionManager
+    ) -> None:
+        """快照的訂閱者使用者 id 依人去重：同一人兩條連線只算一次，斷線後移除。"""
+        session = await _start(manager)
+        _ws1, t1 = await _attach(manager, session.id, USER_A)
+        _ws2, t2 = await _attach(manager, session.id, USER_A)
+        ws_b, t_b = await _attach(manager, session.id, USER_B)
+        snapshot = manager.get_session(session.id)
+        assert snapshot is not None
+        assert snapshot.subscriber_count == 3
+        assert snapshot.subscriber_user_ids == frozenset({USER_A, USER_B})
+
+        ws_b.disconnect()
+        await eventually(
+            lambda: manager.get_session(session.id).subscriber_user_ids  # type: ignore[union-attr]
+            == frozenset({USER_A})
+        )
+        await eventually(t_b.done)
+        await manager.stop_session(session.id)
+        await asyncio.gather(t1, t2)
+
     async def test_attach_to_unknown_session_raises(
         self, manager: VncSessionManager
     ) -> None:
