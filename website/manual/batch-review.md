@@ -106,7 +106,7 @@ Administrators only. Teachers submit the batches from their class (see [Class Se
 - Approval cannot be undone from this page; the confirmation dialog is the last check.
 - A batch that someone else has already reviewed can no longer be approved or rejected; the action fails with an error message.
 - The page loads the most recent 200 batches plus up to 200 pending ones, so older pending batches are never hidden behind newer ones.
-- If you reject a class batch after some of its machines already exist, those machines stay and the class is marked as partly failed for the teacher to retry or clean up.
+- If you reject a class batch after some of its machines already exist, those machines stay and the class is marked as partly failed for the teacher to retry or clean up. The same applies when you reject a retry: if the class already has machines from an earlier round, it stays partly failed and does not return to planning.
 
 ## Related
 

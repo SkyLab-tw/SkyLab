@@ -77,7 +77,7 @@ export function myUsage(m, preset = "30d") {
   };
 }
 
-// As many calls as the 30-day usage summary counts, one every 4 hours: four pages of 50 in Call Details.
+// As many calls as the 30-day usage summary counts, one every 4 hours: ten records per page in Call Details.
 export function myUsageRecords(m, total = myUsage(m, "30d").total_requests) {
   const creds = myCredentials(m);
   return Array.from({ length: total }, (_, i) => {
@@ -153,9 +153,14 @@ export function aiApiMocks(m, opts = {}) {
     }],
     ["GET", /^\/api\/v1\/ai-api\/usage\/records\/my$/, ({ query }) => {
       const all = myUsageRecords(m);
+      const filtered = query.status === "success"
+        ? all.filter((r) => r.status === "success")
+        : query.status === "failed"
+          ? all.filter((r) => r.status !== "success")
+          : all;
       const skip = Number(query.skip || 0);
       const limit = Number(query.limit || 20);
-      return { data: all.slice(skip, skip + limit), count: all.length };
+      return { data: filtered.slice(skip, skip + limit), count: filtered.length };
     }],
     ["GET", /^\/api\/v1\/ai-proxy\/models$/, () => modelList()],
     // The Models tab: signed-in users see the catalogue without a key, sorted by name.

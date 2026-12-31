@@ -97,7 +97,7 @@ WebSocket endpoints (VNC, LXC terminal, jobs, classroom, course progress) are re
 
 ## Runtime
 
-- **Lifespan** initialises Redis and starts three background loops: the VM request scheduler, the Web Push notifier and the WireGuard reconciler. Each holds a PostgreSQL transaction-scoped advisory lock, so with several replicas only one process runs a given loop.
+- **Lifespan** initialises Redis and starts three background loops: the VM request scheduler, the Web Push notifier and the WireGuard reconciler. Each holds a PostgreSQL transaction-scoped advisory lock, so with several replicas only one process runs a given loop. When Redis is enabled, the Web Push notifier additionally holds a time-limited Redis lease on top of the advisory lock, covering the sleep between ticks.
 - **Scheduler tasks** (60 s cycle) include request start/stop, auto-stop, deletion queue, resource alerts, TTL lifecycle, idle detection, mining detection and system health alerts. Behaviour is controlled by the `GovernanceConfig` singleton (`GET/PUT /governance/config`).
 - **arq worker:** template conversion and cloning, VM request provisioning, one-click reset, class batch provisioning, backup and restore, and resource deletion are queued as task records. Provisioning is deduplicated with the job id `vm_request:<id>` and limited by `provision_max_concurrency`.
 - **Health:** `GET /api/v1/utils/health-check/` (liveness), `GET /api/v1/utils/health-check/ready` (DB + Redis, 503 on failure), `GET /api/v1/monitoring/system-health` (admin), `GET /metrics` (internal network only). See [Monitoring](/guides/monitoring).

@@ -166,7 +166,7 @@ An environment offered for quick practice is visible to every signed-in user; it
 2. For each machine, choose a ready template the environment's owner can see, or a base image. The machine type must match the template.
 3. Set the machine name and role, for example "Web", "Database", "Client".
 4. Set CPU, RAM and disk; the disk cannot be smaller than the source.
-5. Confirm that the total resources of the set fit the platform capacity and the students' quotas; both are checked when a student launches or a class is set up.
+5. Confirm that the total resources of the set fit the platform capacity, which is checked when a student launches or a class is set up. The machines do not count towards the students' personal quotas.
 
 Students cannot modify any of the above at launch time.
 
@@ -223,7 +223,7 @@ The server re-runs validation and does not trust the frontend alone:
 4. Every source template is ready, visible to the environment's owner and of the matching type.
 5. Connections and published services pass the checks in section 7.4.
 
-Capacity and quota are checked later, when a student launches or a class is set up. High-risk capabilities have no administrator review yet (section 17).
+Capacity is checked later, when a student launches or a class is set up. High-risk capabilities have no administrator review yet (section 17).
 
 ### 8.2 Where a published environment is offered
 
@@ -260,7 +260,7 @@ The Quick Practice page (`/quick-create`) and the "Quick Practice Environments" 
 - Each machine's name, role and type.
 - The combined CPU and memory, and how many hours it can be used.
 
-The launch confirmation page adds each machine's specification, the environment total that counts against the quota, and the version number.
+The launch confirmation page adds each machine's specification, the environment total, and the version number.
 
 The screens do not show the source template ID, PVE node selection, clone mode, storage names or template operations.
 
@@ -270,7 +270,7 @@ The screens do not show the source template ID, PVE node selection, clone mode, 
 2. On **Launch Quick Practice** (`/quick-template/{id}`), the user reviews the fixed machine set, the usage hours and the rules.
 3. The user clicks **Launch `<n>` Machines**. The only parameter submitted is the environment ID.
 4. The system locks the user's launch flow so simultaneous clicks cannot bypass the limits.
-5. The system re-validates the published version and usage, the prerequisites of published services (Gateway, domain, public port pool), the per-user limits, the environment cap if one is set, the quota and the cluster capacity.
+5. The system re-validates the published version and usage, the prerequisites of published services (Gateway, domain, public port pool), the per-user limits, the environment cap if one is set, and the cluster capacity.
 6. In one transaction, the system reserves every IP of the set and creates one session plus one auto-approved machine request per machine, then queues provisioning.
 7. After all machines are built, the system applies the firewall topology and the published services.
 8. The environment appears in **My Resources** as one group and is usable once the session is `ready`.
@@ -282,6 +282,7 @@ The screens do not show the source template ID, PVE node selection, clone mode, 
 - One user may launch at most three within a rolling 24-hour window. Launches that failed and were reclaimed do not count; ending early does not give a launch back.
 - The duration comes from the setting `practice_session_hours` (default 3 hours, 1–24, under Resource Scheduling).
 - Quick practice machines cannot be extended.
+- Quick practice machines do not count towards the user's personal quota.
 - Limits are counted per session; three machines still count as one practice.
 
 ### 9.4 How it is used
@@ -362,7 +363,7 @@ A failed machine sends the session to reclamation on the next scheduler run. A t
 
 - The session, all its machine requests and all IP reservations are created in the same DB transaction.
 - Provisioning is deduplicated per machine request; retries do not create duplicate VMs.
-- Quota and cluster capacity are checked and every IP is reserved before launch; if anything is short, nothing is created.
+- The per-user limits and the cluster capacity are checked and every IP is reserved before launch; if any of this fails, nothing is created.
 - A quick practice session is not repaired machine by machine: a failed machine reclaims the whole set. Classes can retry their failed machines instead.
 - If the topology cannot be applied within 15 minutes, the whole set is reclaimed and all reservations are released.
 - Students are never left to deal with an incomplete multi-machine environment themselves.
@@ -483,7 +484,7 @@ Most of these are not recorded yet (section 17).
 - [ ] Tampering with the frontend cannot change specifications, count, source template or deadline.
 - [ ] Multiple machines count as a single session.
 - [ ] Duplicate clicks do not create duplicate sessions or machines.
-- [ ] No machines are created when quota or capacity is insufficient.
+- [ ] No machines are created when the cluster capacity is insufficient.
 - [ ] `ready` is shown only after all machines and the topology are complete.
 - [ ] When any machine fails, the whole set is reclaimed automatically.
 - [ ] After expiry the whole set is deleted and all resources are released.
@@ -504,7 +505,7 @@ This section records where the code falls short of this SOP; it does not lower t
 | Gap | Current state |
 | --- | --- |
 | No application-level health check | `ready` means every machine was created and the firewall topology was applied; no connectivity test or in-guest health check runs. Before going live on production PVE, real-machine E2E must confirm that every VM / LXC combination passes the service connectivity the environment requires once the rules are applied |
-| No publish review | Publishing takes effect immediately. High-risk capabilities should go through administrator review; they include at least GPUs, privileged LXCs, public ports, high resource specifications and high-privilege startup scripts |
+| No publish review | Publishing takes effect immediately. High-risk capabilities should go through administrator review; they include at least GPUs, public ports, high resource specifications and high-privilege startup scripts. Privileged LXCs are not on this list because they cannot be published: containers in teaching environments are always unprivileged, and the API refuses the privileged setting |
 | No private trial run | Publishing for quick practice makes an environment visible to every signed-in user at once |
 | Published machines are frozen | There is no new version; changing machines means building a separate environment |
 | Concurrency cap not in the editor | `max_concurrent_sessions` is enforced only when set through the API. There is no queueing or estimated wait when an environment or the cluster is full |

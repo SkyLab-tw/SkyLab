@@ -1,5 +1,5 @@
 // Manual page: manual/storage.md
-import { endFrame, main, newFrame, stableTokens, storages, toastOf, waitToast } from "../mocks/infra.mjs";
+import { endFrame, main, newFrame, storages, toastOf, waitToast } from "../mocks/infra.mjs";
 
 const H = 1300; // every row fits without scrolling
 const area = (top = 0, height = 1220) => main(top, height);
@@ -21,7 +21,6 @@ export default {
   page: "storage",
   role: "admin",
   mocks(m) {
-    stableTokens(m);
     m.state.list = storages(m);
     m.use([
       ["GET", /^\/api\/v1\/proxmox-config\/storages$/, () => m.state.list],

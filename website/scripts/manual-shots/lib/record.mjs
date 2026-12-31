@@ -72,21 +72,36 @@ export class Recorder {
     this.speeds = [];
     this.pos = { x: CLIP_VIEWPORT.width * 0.9, y: CLIP_VIEWPORT.height * 0.92 };
     this.posterAt = null;
+    this.dir = undefined;
+  }
+
+  // Deletes the frame directory. Safe to call repeatedly (and after encode()
+  // has already removed it); a no-op when start() never created one.
+  dispose() {
+    if (!this.dir) return;
+    fs.rmSync(this.dir, { recursive: true, force: true });
+    this.dir = undefined;
   }
 
   async start() {
     this.dir = fs.mkdtempSync(path.join(os.tmpdir(), "skylab-clip-"));
-    await this.page.mouse.move(this.pos.x, this.pos.y);
-    this.cdp = await this.page.context().newCDPSession(this.page);
-    this.cdp.on("Page.screencastFrame", ({ data, metadata, sessionId }) => {
-      const file = `f${String(this.frames.length).padStart(5, "0")}.jpg`;
-      fs.writeFileSync(path.join(this.dir, file), Buffer.from(data, "base64"));
-      this.frames.push({ file, t: metadata.timestamp });
-      this.cdp.send("Page.screencastFrameAck", { sessionId }).catch(() => {});
-    });
-    await this.cdp.send("Page.startScreencast", {
-      format: "jpeg", quality: 95, everyNthFrame: 1, maxWidth: CLIP_VIEWPORT.width, maxHeight: CLIP_VIEWPORT.height,
-    });
+    try {
+      await this.page.mouse.move(this.pos.x, this.pos.y);
+      this.cdp = await this.page.context().newCDPSession(this.page);
+      this.cdp.on("Page.screencastFrame", ({ data, metadata, sessionId }) => {
+        if (!this.dir) return;
+        const file = `f${String(this.frames.length).padStart(5, "0")}.jpg`;
+        fs.writeFileSync(path.join(this.dir, file), Buffer.from(data, "base64"));
+        this.frames.push({ file, t: metadata.timestamp });
+        this.cdp.send("Page.screencastFrameAck", { sessionId }).catch(() => {});
+      });
+      await this.cdp.send("Page.startScreencast", {
+        format: "jpeg", quality: 95, everyNthFrame: 1, maxWidth: CLIP_VIEWPORT.width, maxHeight: CLIP_VIEWPORT.height,
+      });
+    } catch (e) {
+      this.dispose();
+      throw e;
+    }
   }
 
   // Plays what follows `factor` times faster.
@@ -100,11 +115,16 @@ export class Recorder {
   }
 
   async stop(holdMs = 1500) {
-    await this.page.waitForTimeout(holdMs);
-    this.end = Date.now() / 1000;
-    await this.cdp.send("Page.stopScreencast");
-    await this.cdp.detach();
-    if (this.frames.length < 2) throw new Error("the screencast produced no frames");
+    try {
+      await this.page.waitForTimeout(holdMs);
+      this.end = Date.now() / 1000;
+      await this.cdp.send("Page.stopScreencast");
+      await this.cdp.detach();
+      if (this.frames.length < 2) throw new Error("the screencast produced no frames");
+    } catch (e) {
+      this.dispose();
+      throw e;
+    }
   }
 
   // ------------------------------------------------------------ pointer
@@ -171,33 +191,36 @@ export class Recorder {
 
   // outputs: { mp4, poster, gif } file paths (any may be missing).
   encode(outputs, ffmpeg) {
-    const lines = ["ffconcat version 1.0"];
-    this.frames.forEach((f, i) => {
-      const next = this.frames[i + 1]?.t ?? this.end;
-      lines.push(`file '${f.file}'`, `duration ${Math.max(this.outputSeconds(f.t, next), 0.001).toFixed(4)}`);
-    });
-    lines.push(`file '${this.frames[this.frames.length - 1].file}'`);
-    fs.writeFileSync(path.join(this.dir, "frames.txt"), lines.join("\n"));
-    const input = ["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", "frames.txt"];
-    const run = (args) => {
-      const r = spawnSync(ffmpeg, args, { cwd: this.dir, encoding: "utf8" });
-      if (r.error) throw new Error(`ffmpeg could not start (${r.error.message}); set FFMPEG to the ffmpeg executable`);
-      if (r.status !== 0) throw new Error(`ffmpeg failed: ${r.stderr.trim().split("\n").slice(-3).join(" ")}`);
-    };
-    for (const file of Object.values(outputs)) fs.mkdirSync(path.dirname(file), { recursive: true });
-    if (outputs.mp4) {
-      run([...input, "-vf", "fps=30,format=yuv420p", "-c:v", "libx264", "-preset", "slow", "-crf", "23",
-        "-movflags", "+faststart", "-an", outputs.mp4]);
+    try {
+      const lines = ["ffconcat version 1.0"];
+      this.frames.forEach((f, i) => {
+        const next = this.frames[i + 1]?.t ?? this.end;
+        lines.push(`file '${f.file}'`, `duration ${Math.max(this.outputSeconds(f.t, next), 0.001).toFixed(4)}`);
+      });
+      lines.push(`file '${this.frames[this.frames.length - 1].file}'`);
+      fs.writeFileSync(path.join(this.dir, "frames.txt"), lines.join("\n"));
+      const input = ["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", "frames.txt"];
+      const run = (args) => {
+        const r = spawnSync(ffmpeg, args, { cwd: this.dir, encoding: "utf8" });
+        if (r.error) throw new Error(`ffmpeg could not start (${r.error.message}); set FFMPEG to the ffmpeg executable`);
+        if (r.status !== 0) throw new Error(`ffmpeg failed: ${r.stderr.trim().split("\n").slice(-3).join(" ")}`);
+      };
+      for (const file of Object.values(outputs)) fs.mkdirSync(path.dirname(file), { recursive: true });
+      if (outputs.mp4) {
+        run([...input, "-vf", "fps=30,format=yuv420p", "-c:v", "libx264", "-preset", "slow", "-crf", "23",
+          "-movflags", "+faststart", "-an", outputs.mp4]);
+      }
+      if (outputs.poster) {
+        const at = this.posterAt ? this.outputSeconds(this.frames[0].t, this.posterAt) : 0;
+        run([...input, "-ss", at.toFixed(3), "-frames:v", "1", "-q:v", "4", outputs.poster]);
+      }
+      if (outputs.gif) {
+        run([...input, "-vf",
+          "fps=12,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=160:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle",
+          "-loop", "0", outputs.gif]);
+      }
+    } finally {
+      this.dispose();
     }
-    if (outputs.poster) {
-      const at = this.posterAt ? this.outputSeconds(this.frames[0].t, this.posterAt) : 0;
-      run([...input, "-ss", at.toFixed(3), "-frames:v", "1", "-q:v", "4", outputs.poster]);
-    }
-    if (outputs.gif) {
-      run([...input, "-vf",
-        "fps=12,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=160:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle",
-        "-loop", "0", outputs.gif]);
-    }
-    fs.rmSync(this.dir, { recursive: true, force: true });
   }
 }

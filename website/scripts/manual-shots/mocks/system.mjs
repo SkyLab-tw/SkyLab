@@ -36,14 +36,27 @@ export function accountList(m) {
   ];
 }
 
+// The global default quota (GET /quotas/global), shared by the governance and
+// user-management mocks so both pages see the same AI defaults (20 / 50 / 3).
+export function defaultGlobalQuota() {
+  return {
+    max_cpu_cores: 8, max_memory_mb: 16384, max_disk_gb: 100, max_instances: 5,
+    ai_rpm_student: 20, ai_rpm_teacher: 50, ai_max_in_progress: 3, updated_at: ago(12 * D + 3 * H),
+  };
+}
+
 // GET /users/, /users/registration-policy, /users/pending-registrations and the write endpoints.
 export function useAccounts(m, { policy = { signup_enabled: true, approval_required: true, google_signup_enabled: false, student_email_domain: "school.edu.tw" }, list = null } = {}) {
   const st = m.state;
   st.accounts = list ?? accountList(m);
   st.policy = { ...policy };
+  // The edit dialog's AI quota section reads the global defaults even when the
+  // governance mocks are not loaded.
+  st.globalQuota = defaultGlobalQuota();
   const find = (id) => st.accounts.find((u) => u.id === id);
   m.use([
     ["GET", /^\/api\/v1\/users\/$/, () => ({ data: st.accounts, count: st.accounts.length })],
+    ["GET", /^\/api\/v1\/quotas\/global$/, () => st.globalQuota],
     ["GET", /^\/api\/v1\/users\/registration-policy$/, () => st.policy],
     ["PUT", /^\/api\/v1\/users\/registration-policy$/, ({ body }) => (st.policy = { ...st.policy, ...body })],
     ["GET", /^\/api\/v1\/users\/pending-registrations$/, () => {
@@ -176,10 +189,23 @@ export const governanceConfig = () => ({
   updated_at: ago(9 * D),
 });
 
+// AI model per-user limits (GET/PUT /quotas/ai-model-limits): the rows the backend
+// merges from LiteLLM's model list and the stored settings — a default 20, a custom
+// limit, an unlimited (null) model and a DB-only model that is offline (user_rpm 0).
+export function aiModelLimits() {
+  return [
+    { model: "qwen3-coder-30b", capacity_rpm: 120, user_rpm: 20, online: true },
+    { model: "qwen3-32b", capacity_rpm: 60, user_rpm: 6, online: true },
+    { model: "text-embedding", capacity_rpm: null, user_rpm: null, online: true },
+    { model: "retired-model", capacity_rpm: null, user_rpm: 0, online: false },
+  ];
+}
+
 export function useGovernance(m, { config = {}, overrides = null } = {}) {
   const st = m.state;
   st.gov = { ...governanceConfig(), ...config };
-  st.globalQuota = { max_cpu_cores: 8, max_memory_mb: 16384, max_disk_gb: 100, max_instances: 5, updated_at: ago(12 * D + 3 * H) };
+  st.globalQuota = defaultGlobalQuota();
+  st.aiModelLimits = aiModelLimits();
   st.quotas = overrides ?? [
     { id: "q-01", user_id: users(m).teacher.id, user_email: "lin@ntub.edu.tw", max_cpu_cores: 32, max_memory_mb: 65536, max_disk_gb: 500, max_instances: 20, created_at: ago(30 * D) },
     { id: "q-02", user_id: "7d3c1a2e-0105-4a00-9000-0000000000aa", user_email: "chen@ntub.edu.tw", max_cpu_cores: 24, max_memory_mb: 49152, max_disk_gb: 0, max_instances: 15, created_at: ago(28 * D) },
@@ -206,6 +232,34 @@ export function useGovernance(m, { config = {}, overrides = null } = {}) {
     ["DELETE", /^\/api\/v1\/quotas\/([^/]+)$/, ({ mt }) => {
       st.quotas = st.quotas.filter((x) => x.id !== mt[1]);
       return undefined;
+    }],
+    // After the generic /quotas/([^/]+) routes on purpose: use() matches the
+    // last-registered route first, so these specific ones must win over the
+    // generic PUT that would otherwise treat "ai-model-limits" as a quota id.
+    ["GET", /^\/api\/v1\/quotas\/ai-model-limits$/, () => st.aiModelLimits],
+    // Whole-set replacement, mirroring the backend: listed models keep their
+    // capacity/online and take the new user_rpm; unlisted online models fall back
+    // to the default 20; DB-only (offline) models not listed disappear.
+    ["PUT", /^\/api\/v1\/quotas\/ai-model-limits$/, ({ body }) => {
+      const incoming = Array.isArray(body) ? body : [];
+      const seen = new Set();
+      for (const item of incoming) {
+        const key = String(item?.model ?? "").toLowerCase();
+        if (seen.has(key)) return { __status: 422, __body: { detail: "Duplicate model" } };
+        seen.add(key);
+      }
+      const byModel = new Map(st.aiModelLimits.map((row) => [row.model.toLowerCase(), row]));
+      const next = incoming.map((item) => {
+        const existing = byModel.get(String(item.model).toLowerCase());
+        return existing
+          ? { ...existing, user_rpm: item.user_rpm ?? null }
+          : { model: item.model, user_rpm: item.user_rpm ?? null, capacity_rpm: null, online: false };
+      });
+      for (const row of st.aiModelLimits) {
+        if (row.online && !seen.has(row.model.toLowerCase())) next.push({ ...row, user_rpm: 20 });
+      }
+      st.aiModelLimits = next;
+      return st.aiModelLimits;
     }],
   ]);
   // The user picker in the quota dialog lists every account page by page.

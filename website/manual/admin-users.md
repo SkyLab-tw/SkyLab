@@ -199,10 +199,10 @@ The summary cards above the list show **Total Users**, **Active**, **Teachers** 
 
 - You cannot delete, disable or change the role of your own account, and your own row has no selection box.
 - The last active administrator cannot be disabled or given another role, so the platform always keeps at least one administrator.
-- Deleting a user fails while the user still owns provisioned machines (including machines in the Recycle Bin), or while a teacher still owns teaching classes (disable the account or hand the class over first).
+- Deleting a user fails while the user still owns provisioned machines (including machines in the Recycle Bin); delete the machines first and permanently delete them from the Recycle Bin before deleting the account. A teacher account with class records (including archived classes) cannot be deleted; disable the account instead if it is no longer used.
 - Accounts that users delete themselves on [Account Settings](/manual/account) also go to the Recycle Bin, and only an administrator can restore them.
 - An account's email cannot be changed while its registration is not yet approved.
-- LDAP accounts get their role from directory groups at every LDAP sign-in when group mapping is configured, so a role you change here can be overwritten. See [LDAP](/manual/ldap).
+- LDAP accounts get their role from directory groups at every LDAP sign-in, so a role you change here can be overwritten; however, an administrator role is kept when no administrator group is set, and a teacher role is not demoted to student when no teacher group is set. See [LDAP](/manual/ldap).
 - Administrators are not limited by quotas; per-user quotas for other users are set on [Resource Policies](/manual/governance).
 - Deleted accounts no longer count as members of any group.
 - The list refreshes itself in the background while the page is open.

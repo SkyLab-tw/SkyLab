@@ -9,7 +9,7 @@ Every signed-in user: students, teachers and administrators. All of them see the
 ## Before you start
 
 - A teacher must have published an environment whose usage is set to **Quick practice only** or **Formal courses and quick practice** in [Teaching Environments](/manual/course-templates). If the page shows "No quick-practice templates available right now", nothing is open yet.
-- You need enough quota left for the whole set (CPU, memory, disk and number of machines).
+- The cluster must have enough free capacity for the whole set. The platform checks this when you launch. You do not need spare personal quota: quick practice machines do not count against it.
 - You must not already have another quick practice environment running.
 
 ## Step by step
@@ -30,7 +30,7 @@ If the list fails to load, click **Retry**.
 The **Launch Quick Practice** page shows:
 
 1. **The summary**: the environment's name, the note "The whole group is auto-approved; students cannot change CPU, memory, disk, or machine count.", the description, and three tags: the number of machines, the hours you can use it, and the environment version (for example `v3`).
-2. **Machines to be created**: one row per machine with its number, VM or LXC icon, name, role and type, and its specs ("2 CPU · 4 GB RAM · 20 GB"). **Environment Total** at the bottom is exactly how much of your quota this launch will use.
+2. **Machines to be created**: one row per machine with its number, VM or LXC icon, name, role and type, and its specs ("2 CPU · 4 GB RAM · 20 GB"). **Environment Total** at the bottom adds up the CPU, memory and disk of the whole set; it does not count against your personal quota.
 3. **Usage Rules**: **No review required**, **Fixed configuration**, and the time limit (for example **3-hour limit**).
 
 To leave without creating anything, click **Back** in the page header or **Cancel** at the bottom. You return to the page you came from.
@@ -43,7 +43,7 @@ To leave without creating anything, click **Back** in the page header or **Cance
 2. The button changes to **Creating group…** while the request is sent.
 3. A message confirms that the environment was submitted as a group and how many machines are being created, and you are taken to **My Resources**.
 
-If you are over quota, the environment is full, you already have an active practice environment, or you have reached the launch limit, a message explains why and no machines are created.
+If the cluster does not have enough capacity, the environment is full, you already have an active practice environment, or you have reached the launch limit, a message explains why and no machines are created.
 
 ![Launch the environment (numbers match the steps above)](/manual-shots/en/quick-practice/s03.webp)
 
@@ -67,7 +67,7 @@ If you are over quota, the environment is full, you already have an active pract
 1. In **My Resources**, open the group's power menu and choose **End Practice**.
 2. Confirm in **End this practice session?** All machines in the group are reclaimed immediately and unsaved content is lost.
 
-Ending early frees your quota and lets you launch another environment, but the launch still counts toward the 24-hour limit.
+Ending early lets you launch another environment, but the launch still counts toward the 24-hour limit.
 
 ![End the practice early (numbers match the steps above)](/manual-shots/en/quick-practice/s06.webp)
 
@@ -79,7 +79,7 @@ Ending early frees your quota and lets you launch another environment, but the l
 | Hours tag | How long you can use the set | Set by an administrator for the whole platform |
 | Version tag | Which published version of the environment is used | Always the latest published version |
 | Machine spec | CPU, memory (GB) and disk (GB) per machine | Fixed by the teacher |
-| Environment Total | Sum of CPU, memory and disk for the whole set | This is what counts against your quota |
+| Environment Total | Sum of CPU, memory and disk for the whole set | Does not count against your personal quota |
 
 ## Limits and behaviour to know
 
@@ -87,8 +87,9 @@ Ending early frees your quota and lets you launch another environment, but the l
 - **Three per 24 hours**: you can launch at most 3 quick practice environments within any 24 hours. Launches that failed and were cleaned up do not count.
 - **Time limit**: when the hours are up, the system automatically deletes every machine in the set and nothing on them is kept. Back up anything important yourself before then. The default is 3 hours; an administrator can set it between 1 and 24 hours (**Practice Session (hours)** in [Resource Scheduling](/manual/scheduler)).
 - **Fixed configuration**: you cannot change the machines' CPU, memory, disk or count.
-- **Quota**: the whole set is checked against your quota before anything is created. If it does not fit, nothing is created.
-- **Capacity**: an environment can limit how many groups may run at the same time. When it is full, try again later.
+- **Quota**: quick practice machines do not count against your personal quota, and your remaining quota does not affect whether you can launch.
+- **Cluster capacity**: before anything is created, the platform checks that the cluster has room for the whole set. If it does not, the launch is refused and nothing is created.
+- **Groups at the same time**: an environment can limit how many groups may run at the same time. When it is full, try again later.
 - **All or nothing**: the IP addresses for the whole set are reserved up front; if there are not enough, the launch fails and no machine is created.
 - **No review**: the whole set is approved automatically and starts building right away.
 
@@ -99,5 +100,4 @@ Ending early frees your quota and lets you launch another environment, but the l
 - [Resource detail](/manual/resource-detail) — details and console of one machine
 - [Teaching Environments](/manual/course-templates) — where teachers publish environments for quick practice
 - [Resource Scheduling](/manual/scheduler) — where administrators set the practice session length
-- [Resource Policies](/manual/governance) — quotas that apply to quick practice
 - [Multi-machine environment SOP](/guides/multi-machine-environment-sop) — how multi-machine environments are designed

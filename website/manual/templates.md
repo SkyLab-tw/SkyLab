@@ -30,6 +30,8 @@ A template is a read-only master image made from a machine whose software and se
 
 What the conversion does: the source machine is shut down, any GPU passed through to it is detached, and it is protected on PVE so it cannot be deleted by accident. Nothing is converted into a PVE template: the machine stays on PVE as a powered-off, protected machine, and SkyLab records it as a template. It is removed from your resource list, and its IP address and port forwarding rules are released. The disk size and whether the platform can set passwords are detected at the same time.
 
+A machine held because of suspected mining can only be converted by an administrator; see [Limits and behaviour to know](#limits-and-behaviour-to-know).
+
 ![Create a template from a VM (numbers match the steps above)](/manual-shots/en/templates/s01.webp)
 
 ### Clone machines from a template
@@ -75,7 +77,9 @@ A template is read-only. To change what is installed in it:
 4. Come back to Templates, open the **⋯** menu and choose **Finish Update (promote to new version)**. Confirm with **Shut Down and Convert**.
 5. The staging machine is shut down and protected and becomes the new version of the template (its VMID becomes the template's VMID); the version number goes up by one and the old version is deleted. Requests that chose this template and have not been provisioned yet move to the new version. Machines already cloned from the old version keep working.
 
-To abandon your changes, choose **Cancel Update Cycle**. The staging machine is deleted and the template returns to **Ready** with its old content.
+To abandon your changes, choose **Cancel Update Cycle**. The staging machine is deleted and the template returns to **Ready** with its old content. You can also cancel while the staging machine is still being copied; the system deletes the copy once it is finished.
+
+The staging machine gets a new IP address of its own, which is released when you finish or cancel the update. If no subnet has been set on [IP Management](/manual/ip-management) or no address is free, the update can't start: the template goes back to **Ready** and the reason is shown under its name. Port forwarding and domains you set up for the staging machine are removed when you finish or cancel the update.
 
 ![Update a template with an update cycle (numbers match the steps above)](/manual-shots/en/templates/s05.webp)
 
@@ -144,6 +148,7 @@ If it cannot, the template shows the label **Platform can't set password**. The 
 - Do not delete the staging machine yourself during an update cycle. If it is gone, **Finish Update** is refused; use **Cancel Update Cycle** instead.
 - If finishing an update fails, the template stays in **Update cycle in progress** with the error under its name. You can try **Finish Update** again or cancel the cycle.
 - If the old version cannot be deleted when an update finishes, the template still becomes Ready on the new version, and a warning appears under its name.
+- When a machine has been suspended for suspected mining, or an administrator has decided that it was used for mining, only an administrator can turn it into a template. Anyone else is refused when creating a template from it, retrying a failed conversion or finishing an update cycle, with a message that gives the reason. A conversion that is already queued is checked again just before it starts. If it is stopped there, a new template becomes **Failed** and an update cycle stays in **Update cycle in progress**, with the reason under the name. See [Resource Monitoring](/manual/monitoring#handle-a-mining-incident).
 
 ## Related
 

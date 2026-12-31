@@ -42,7 +42,7 @@ docker compose up -d --build --scale litellm=0    # 建置映像並啟動整個 
 docker compose logs -f backend
 docker compose exec backend bash
 docker compose --profile monitoring up -d       # 加上監控 stack
-docker compose down -v --remove-orphans         # 連 volume 一起清掉（含資料庫）
+docker compose down -v --remove-orphans         # 連 volume 一起清掉（含資料庫與上傳的檔案）
 ```
 
 第一次啟動會比較久：`prestart` 要等 PostgreSQL 就緒並套用 200 多支 migration。起來後打開 http://localhost:8082。全新資料庫會先進初始化精靈（`/setup`）：建立（或接管）管理員、測試 Proxmox 連線、設定 IP 網段；Gateway 與平台入口兩步在開發環境可以略過。
@@ -168,4 +168,5 @@ uv run prek run --all-files   # 手動執行
 - **Docker 網段與 PVE 網路重疊**：預設 `docker0` 的 172.17/16 與 Compose 自動網段可能跟校內 PVE 網段撞到；容器連不到 PVE 主機時，在 `daemon.json` 改 `bip` 與 `default-address-pools`。
 - **沒有 Proxmox 時的排程錯誤**：還沒有任何 PVE 連線前，排程任務每輪都會記錯誤，空資料庫上這是預期行為。
 - **日誌格式**：vmid 用 `%s` 不要用 `%d`，它傳到 logger 時常常已是字串。
+- **新增上傳檔案的端點**：路徑沒有自己的上限時，請求內容最多 2 MiB。要同時在 `backend/app/core/request_body_limit.py` 與 `nginx/default.conf.template` 加上限，否則較大的檔案會被以 413 擋下；`backend/tests/test_request_body_limit.py` 會檢查兩邊是否一致。
 - **禁止 silent fallback**：捕到例外只能 re-raise 或記 ERROR，不可吞掉後用預設值繼續跑（曾因此讓靜態 IP 無聲退回 DHCP）。

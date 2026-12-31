@@ -18,7 +18,7 @@ The VMID is shown only to teachers and administrators.
 
 ## Before you start
 
-- Power actions (start, shut down, reboot) and deletion are on the [My Resources](/manual/my-resources) list. The only one on this page is **Start** on the **Screen** tab when the machine is off. The console is in both places: a button on the list, and the **Screen** tab here.
+- Power actions (start, shut down, reboot) and deletion are on the [My Resources](/manual/my-resources) list. The only one on this page is **Start** on the **Screen** tab when the machine is off. The console is in both places: a button on the list, and the **Screen** tab here. A machine suspended for suspected mining can't be started, rebooted or reset until an administrator has reviewed it; see [Limits and behaviour to know](#limits-and-behaviour-to-know).
 - Many actions run in the background. Their progress is visible on the [Background Jobs](/manual/jobs) page.
 
 ## Step by step
@@ -75,7 +75,7 @@ In **Connection & Credentials** on the Overview tab:
 6. When the notice turns to "Approved · Ready to Apply", click **Apply New Specs** and confirm **Shut down and apply**. A running VM is shut down, reconfigured and started again (about 1–3 minutes). Container CPU and memory changes apply live without a restart. Save your work inside the machine first.
 7. While the change is being applied the notice reads **Applying** and updates by itself.
 
-If the apply fails or is interrupted by a service restart, the notice shows the reason and an **Apply Again** button. **Cancel Request** withdraws a request that is pending, ready, or failed. You can also apply or cancel from [My Requests](/manual/my-requests).
+If the apply fails or is interrupted by a service restart, the notice shows the reason and an **Apply Again** button. **Cancel Request** withdraws a request that is pending, ready, or failed. You can also apply or cancel from [My Requests](/manual/my-requests). While the machine is suspended for suspected mining, clicking **Apply New Specs** is refused; the request is kept, and you can apply it once an administrator has cleared the machine (see [Limits and behaviour to know](#limits-and-behaviour-to-know)).
 
 Administrators see **Apply Changes** instead: the change is applied at once without a request (a running VM needs a reboot before CPU and memory changes take effect).
 
@@ -98,6 +98,8 @@ Badges on the list:
 
 If the machine's GPUs have been changed through the platform, restoring a snapshot does not bring back the GPUs it had then: they are put back as they were after the latest GPU change. When that is not possible the restore still finishes, and a warning says so: "The machine is running, so its GPUs were not reattached" (a snapshot that includes the machine's memory leaves it running, and its GPUs are not touched), or "The machine was restored, but its GPUs were not reattached" with the reason.
 
+While the machine is suspended for suspected mining, restoring a snapshot is refused; see [Limits and behaviour to know](#limits-and-behaviour-to-know).
+
 ![Take and restore snapshots (numbers match the steps above)](/manual-shots/en/resource-detail/s06.webp)
 
 ### Reset the machine to its initial state
@@ -105,7 +107,7 @@ If the machine's GPUs have been changed through the platform, restoring a snapsh
 1. On the **Snapshots** tab, click **One-Click Reset** next to the tab bar.
 2. Confirm **Reset**. The machine is restored to the initial snapshot and rebooted; every change since then is lost. The reset runs in the background.
 
-**One-Click Reset** is disabled when the machine has no initial snapshot. Teachers and administrators can create one with **Create Initial Snapshot**.
+**One-Click Reset** is disabled when the machine has no initial snapshot. Teachers and administrators can create one with **Create Initial Snapshot**. While the machine is suspended for suspected mining, the reset is refused; see [Limits and behaviour to know](#limits-and-behaviour-to-know).
 
 If the machine's GPUs have been changed through the platform, the reset puts them back as they were after the latest GPU change before the machine starts. If that fails, the reset still completes, but its completion notification is a warning that gives the reason; the machine may have no GPU until it is fixed.
 
@@ -122,6 +124,14 @@ When the machine's storage cannot take snapshots and the cluster has a backup st
 While a backup or restore runs, a notice says so and the buttons are disabled; the list refreshes when it finishes. **Create Backup** is disabled once you reach your backup limit ("Backup limit (`<n>`) reached; delete an old backup first").
 
 Restoring a backup treats GPUs the same way as a reset: if the machine's GPUs have been changed through the platform, they are put back as they were after the latest GPU change, and if that fails the restore still completes with a warning notification that gives the reason.
+
+A backup also contains the machine's old firewall settings. Before restoring, the platform records the machine's current firewall rules, and before the machine starts it puts those rules back: rules the backup brings back that you have since removed are deleted, rules you added since the backup are restored, and the order is kept. It then removes any connection rules that point to machines that have since been deleted, makes sure that the firewall is on and still blocks inbound traffic by default, and re-applies the current blocked subnets and platform SSH rules. If part of this fails, the restore still completes, but the completion notification is a warning, and [Background Jobs](/manual/jobs) shows it too. There are three such warnings:
+
+- **Old firewall rules were not fully removed**: a rule may still let in an address that a deleted machine used. You don't need to do anything; the platform cleans up again later.
+- **Some rules point to machines that could not be confirmed to still exist**: these rules are kept for now. You don't need to do anything; the platform checks them again later.
+- **The default firewall protection could not be confirmed**: it is checked again the next time you start the machine from the platform. To have it checked sooner, shut the machine down and start it again (a reboot does not run the check).
+
+While the machine is suspended for suspected mining, restoring a backup is refused; see [Limits and behaviour to know](#limits-and-behaviour-to-know).
 
 A backup in the Recycle Bin keeps its file on PVE and still counts toward this machine's backup limit; it just isn't listed and can't be used to restore. So **Create Backup** can be refused even though the list shows fewer backups than the limit; the message then says how many are in the Recycle Bin. Delete them forever in the Recycle Bin before creating a new one.
 
@@ -142,7 +152,9 @@ A backup in the Recycle Bin keeps its file on PVE and still counts toward this m
 4. Click **Submit request**. The card shows "Extension request under review" with **Withdraw request**.
 5. When an administrator approves it, the expiry date and the approved time window of your request are both extended at once; no further action is needed.
 
-The button appears only when the machine has an expiry date or a time window, and not for class machines. On a machine with GPUs, the extension is refused if someone else's approved GPU request, not started yet, needs one of its GPUs in the added period; the message says from which day. The check looks at every GPU actually attached to the machine on PVE, including ones added later through a GPU change, and runs again when an administrator approves the request.
+The button appears only when the machine has an expiry date or a time window, and not for class machines. On a machine with GPUs, the extension is refused only when someone else's approved GPU request, not started yet, needs one of its GPUs in the added period and there is no remaining slot for that GPU in that period; if there is still a slot available, the extension is allowed. The message says from which day. The check looks at every GPU actually attached to the machine on PVE, including ones added later through a GPU change, and runs again when an administrator approves the request.
+
+A machine restored from the [Recycle Bin](/manual/recycle-bin#restore-an-item) that has expired, or that would have been deleted soon, shows a time in the future under **Scheduled deletion**, with "The machine will be permanently deleted after this time; to keep it, request an extension before then". Once the extension is approved, the scheduled deletion is cleared. A machine that is already in the deletion queue shows "Queued for deletion; data cannot be recovered" instead.
 
 Teachers get one more option in this dialog, **Change to no expiry**: tick it and there is no date to pick, because the request is to remove the expiry date altogether. It is still reviewed by an administrator; while it is pending the card reads "Requested to change the expiry date from … to no expiry; waiting for an administrator to review." Once approved, the machine no longer has an expiry date and is not stopped for expiring. Students do not have this option.
 
@@ -185,7 +197,7 @@ Containers must be running to change credentials ("start it first").
 
 ### Manage SSH keys
 
-1. **Regenerate key** (in the same card) creates a new platform key pair. The old private key stops working immediately. The new private key appears in the card with **Copy** and **Download**; keep a copy. It can also be found on the Overview tab later.
+1. **Regenerate key** (in the same card) creates a new platform key pair. On containers the old private key stops working immediately. On VMs the platform tries to remove the old key from the machine through the guest agent; if cleanup does not succeed, the old private key can still sign in and must be deleted by hand, and the new key takes effect only after a reboot. The new private key appears in the card with **Copy** and **Download**; keep a copy. It can also be found on the Overview tab later.
 2. Under **Authorized public keys**, paste your own public key (ssh-ed25519 or ssh-rsa) and click **Add key**.
 3. To remove a key, click its delete icon and confirm. The **Platform key** cannot be removed here.
 
@@ -229,7 +241,7 @@ The machine needs the matching GPU driver to use the GPU. If the driver is not i
 
 A GPU change is a request of its own: it can't be combined with a CPU, memory, disk or expiry change, and a machine has only one open request at a time. You can ask for one GPU per machine. A machine with two or more GPUs is managed by an administrator: the card only lists them, with "Multiple GPUs are managed by an administrator".
 
-Once approved, the request holds the GPU's slot for you and, when the machine has to move, room for it on the new node. The reservation does not expire: it lasts until you apply the change or the request is cancelled.
+Once approved, the request holds the GPU's slot for you and, when the machine has to move, room for it on the new node. The reservation does not expire: it lasts until you apply the change or the request is cancelled. While the machine is suspended for suspected mining, clicking **Apply New Specs** is refused, as with a spec change; see [Limits and behaviour to know](#limits-and-behaviour-to-know).
 
 The machine is moved only when a GPU change is applied, and only between nodes of the same PVE cluster. It is moved while shut down, together with its disks, so a large disk takes longer; the platform waits for the move for two hours by default (set by `GPU_MIGRATE_TIMEOUT_SECONDS`). A move that takes longer counts as a failed apply, but the move task on PVE is not cancelled: the message says it is still running in PVE and to check again later, and once it finishes the machine may be on the new node. The GPUs taken off for the move stay off in that case; once the move has finished, click **Apply Again**: a machine already on the new node is not moved again, and only the missing GPU is attached. Snapshots and backups are never deleted to make a move possible. A machine that cannot be moved can't get a GPU on another node; the check is made when you choose, again when the request is approved and again when it is applied, and the message gives the reasons:
 
@@ -290,6 +302,7 @@ Administrators change GPUs directly on this card. Each GPU the machine has gets 
 - A personal machine whose approved time window has ended is shut down and cannot be started, but it is not deleted; extend it from **Lifecycle** or submit a new request. A machine past its expiry date is stopped, then queued for deletion after a grace period.
 - A machine with no expiry shows **Unlimited** as its **Expiry date** on the **Lifecycle** card and has no **Request extension** button; to give it an expiry date, ask an administrator to adjust it.
 - Idle machines (CPU stays low for a long time) are shut down after a grace period; **Idle detection** shows how long the machine has been idle.
+- A machine the platform has suspended for suspected mining is held until an administrator has reviewed it. Until then, only an administrator can start, reboot or reset it, restore a snapshot or a backup, apply a spec or GPU change, or turn it into a template. Anyone else sees "This machine was suspended for suspected mining. It cannot be started, rebooted, reset, restored from a backup or rolled back to a snapshot until an administrator has reviewed it", and scheduled boots skip the machine. If the administrator decides that it was used for mining, the machine stays held and the message says so. Contact an administrator if you think this is a mistake. How administrators review such a machine is described in [Resource Monitoring](/manual/monitoring#handle-a-mining-incident).
 
 ### Request state, disk targets and cancellation
 

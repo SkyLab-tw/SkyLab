@@ -10,7 +10,7 @@ Failures people have actually hit while deploying and running SkyLab, with the c
 
 ### Stored credentials stopped working after editing `SECRET_KEY`
 
-`SECRET_KEY` derives the key that encrypts PVE, LDAP and gateway credentials, TOTP secrets and generated machine passwords. Changing it by hand makes all of them undecryptable. Put the old value back, then rotate properly:
+`SECRET_KEY` derives the key that encrypts PVE, LDAP and gateway credentials, TOTP secrets and generated machine passwords. Changing it by hand makes all of them undecryptable. Put the old value back, then rotate properly. Stop `backend` and `worker` before running `--apply`, because a running service keeps encrypting with the old key:
 
 ```bash
 cd backend
@@ -18,7 +18,7 @@ uv run python -m scripts.rotate_secret_key            # preview
 uv run python -m scripts.rotate_secret_key --apply    # re-encrypt and update ../.env
 ```
 
-Restart the backend and the worker afterwards. Everyone has to log in again.
+Recreate the backend and the worker afterwards with `docker compose up -d backend worker`: `docker compose restart` reuses the old containers and their environment, so it would keep using the old key. Everyone has to log in again.
 
 ### The entry point does not come up on port 80
 

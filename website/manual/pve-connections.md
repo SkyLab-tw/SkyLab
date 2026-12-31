@@ -118,7 +118,7 @@ A disabled node shows **Disabled** and "Not accepting new VMs (existing VMs unaf
 | Task Check Interval (seconds) | How often the platform checks a PVE task it is waiting for | 1–60, default 2 |
 | Gateway IP | Gateway address of this cluster | Optional. The platform only uses it to protect the gateway: a machine that reports this address as its IP cannot be opened to the outside by URL or public port |
 | Default Node | Node used preferentially when none is specified | Optional |
-| Enable this connection | Whether the connection is in use | Shown as **Enabled** or **Disabled** in the list |
+| Enable this connection | Whether the connection is in use | Shown as **Enabled** or **Disabled** in the list. For what happens to its machines while it is disabled, see [Limits and behaviour to know](#limits-and-behaviour-to-know) |
 | Set as default connection | Makes this the default connection | Only one default |
 | Node Host / Port | Address the platform uses to call that node's PVE API | A wrong value breaks sync and power actions |
 | Node Priority | Tie-breaker between nodes | A whole number from 1 to 10; lower wins; only used when placement scores are close; default 5 |
@@ -132,6 +132,8 @@ Each connection row shows the name (with a **Default** tag for the default conne
 - While a row is testing, syncing or deleting, its buttons are disabled.
 - For live node usage, trends and alerts, open [Resource Monitoring](/manual/monitoring); this page does not show them.
 - Which storages machine disks may use, along with storage speed tiers, priorities and enabling individual storages, is managed on [Storage](/manual/storage); the machine subnet is set on [IP Management](/manual/ip-management).
+- When you disable a connection, or change its **Pool Name** so that its existing machines are no longer in the pool, the platform does not treat those machines as deleted: it neither clears their records nor creates them again. It can't operate them either, so scheduled boots and shutdowns, shutdown at expiry and reclaiming the machines of archived classes wait until the connection is enabled again or the pool name matches again.
+- Delete a connection that you have disabled and that can never be reached again (see [Force-delete a connection whose PVE is gone](#force-delete-a-connection-whose-pve-is-gone)). As long as it exists, the platform can't be sure that a machine missing from PVE is really gone, whichever connection the machine was on, so its records are not cleaned up automatically.
 
 ## Related
 

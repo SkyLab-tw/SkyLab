@@ -32,7 +32,7 @@ The page has three tabs: **Profile**, **Appearance** and **About**. The **Profil
 2. Change **Name** (up to 30 characters), **Email**, or **Avatar URL** (a link starting with `http://` or `https://`, or a path starting with `/`).
 3. Click **Save**, or **Cancel** to discard the changes.
 
-If you changed the email, SkyLab sends a verification link to the new address and shows "Waiting for verification at `<email>`. Your current email is still in use." Open the link from the new inbox to finish the change (see [Signing in](/manual/login#confirm-a-new-email-address)).
+If you changed the email, SkyLab sends a verification link to the new address and shows "Waiting for verification at `<email>`. Your current email is still in use." Open the link from the new inbox to finish the change (see [Signing in](/manual/login#confirm-a-new-email-address)). To request an email change you must enter your current password; if two-factor authentication is enabled, enter the 6-digit code from your authenticator app as well.
 
 ![Edit your name, email or avatar URL (numbers match the steps above)](/manual-shots/en/account/s02.webp)
 
@@ -175,7 +175,7 @@ The **Feedback** card on the **About** tab is the same form, and you can send fr
 - One feedback takes up to 3 images, in PNG, JPEG, WebP or GIF, up to 5 MB each. Images in other formats and oversized images are converted and shrunk automatically first; one that is still over 5 MB afterwards cannot be attached.
 - Images are stored in the platform's database, so their total is capped. Images attached from one account may add up to 50 MB in any 24 hours; if a feedback would go over that, it is refused, and you can remove the images and send just the text, or attach them later. When the site-wide space for feedback images is full, images can be attached again only after an administrator deletes old feedback, so send text only until then. Feedback without images is never affected by either limit.
 - The email-change link is valid for 1 hour. Until you open it, your old email stays in use.
-- Deleting the account is refused while you still own machines (delete them first, then delete them forever in the [Recycle Bin](/manual/recycle-bin)), and for a teacher who owns classes (ask an administrator to disable the account or reassign the class).
+- Deleting the account is refused while you still own machines (delete them first, then delete them forever in the [Recycle Bin](/manual/recycle-bin)). A teacher account with class records cannot be deleted either; if it is no longer used, ask an administrator to disable the account instead.
 - Changing the password signs you out everywhere.
 
 ## Related

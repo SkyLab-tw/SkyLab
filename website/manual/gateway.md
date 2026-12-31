@@ -49,7 +49,7 @@ If the host key changed without a reason you know of, investigate first: it can 
 5. The installation runs in the background on the Gateway and takes a few minutes; you can leave the page. The **Install log** updates every 3 seconds while it runs.
 6. When it finishes, the domain and port forwarding rules are synced back to the Gateway automatically. If you need to push them again later, click **Sync rules to Gateway**.
 
-The installer installs nginx, WireGuard and the monitoring exporters, rewrites `nginx.conf` and enables UFW (SSH is allowed first). Existing configuration is backed up to `/root/skylab-backups`, and forwarded connections drop while nginx restarts.
+The installer installs nginx, WireGuard and the monitoring exporters and enables UFW (SSH is allowed first). The first install writes `nginx.conf`; reinstalling preserves the existing SkyLab `nginx.conf` and only warns if an include for `http.conf`, `stream.conf` or `status.conf` is missing. Existing configuration is backed up to `/root/skylab-backups`, and forwarded connections drop while nginx restarts.
 
 ![Install the Gateway services (numbers match the steps above)](/manual-shots/en/gateway/s03.webp)
 
@@ -115,7 +115,7 @@ This tab only shows aggregate figures. It never returns the Gateway's private ke
 | Public interface (WireGuard ingress) | Network card facing the internet | Must differ from the VM internal interface |
 | VM internal interface | Network card on the lab subnet | Choosing it fills in the SNAT address |
 | SNAT address | IP on the VM internal interface | Must be an IPv4 address |
-| WireGuard listen port (UDP) | Port the VPN listens on | Default 51821; must not fall inside the port forwarding range |
+| WireGuard listen port (UDP) | Port the VPN listens on | Taken from the backend's `WIREGUARD_ENDPOINT_PORT` and cannot be changed here; to use a different port, change it in `.env` and reinstall |
 | Port forwarding start / end | Range of external ports forwarded to machines | Default 30000–39999; start not greater than end |
 | Monitoring sources | Prometheus host IPs or CIDRs allowed to read the exporters | Comma-separated |
 | Certificate path / Private key path | Full paths of the files on the Gateway | Both or neither; must start with `/` and contain no spaces, semicolons or quotes |

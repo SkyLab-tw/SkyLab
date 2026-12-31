@@ -130,7 +130,7 @@ After you submit for provisioning, the environment is locked (**Settings locked*
 1. Make sure the roster and the teaching environment are set. The status card runs a capacity check and shows the machines, CPU, memory, disk and IP addresses the class needs.
 2. If the check passes, click **Confirm and submit for provisioning**. If it does not pass, the card lists the issues and the button stays disabled.
 3. Confirm **Submit for review**. The roster, course environment and schedule are locked and the request goes to an administrator (see [Class Review](/manual/batch-review)). Once the class is active, students can still be added late (see [Add students](#add-students)).
-4. After approval, the class shows **Building the environment for the whole class** until every machine is built.
+4. After approval, the class shows **Building the environment for the whole class** until this round of building ends, even if some machines have already failed. If any machine failed, the card then changes to **Some machines or network settings failed**; see [Recover from a partly failed build](#recover-from-a-partly-failed-build).
 
 ![Submit for provisioning (numbers match the steps above)](/manual-shots/en/class-workspace/s08.webp)
 
@@ -138,10 +138,14 @@ After you submit for provisioning, the environment is locked (**Settings locked*
 
 When the status card says **Some machines or network settings failed**:
 
-1. Click **Retry failed items** to resubmit only the students whose machines aren't complete. If the retry finishes the class, it becomes active.
+1. Click **Retry failed items** to resubmit only the students whose machines aren't complete. The resubmitted machines go to an administrator for review again and are built once approved. If the retry finishes the class, it becomes active.
 2. If no machine was created at all, you can instead click **Unlock and return to editing** and confirm **Release and return**. Reserved capacity and IP addresses are released and you can change the students, environment or schedule and submit again.
 
 ![Recover from a partly failed build (numbers match the steps above)](/manual-shots/en/class-workspace/s09.webp)
+
+While machines are still being built, the card keeps showing **Building the environment for the whole class** and there is no retry button, even if the failed count on a provisioning job is already above zero. **Retry failed items** appears after every machine in this round has finished. If your page is out of date and you click it while machines are still being built, the retry is refused with "Machines for this class are still being created. Wait for this round to finish, then retry."
+
+If a machine failed partway through (for example, creating it timed out or the connection to PVE dropped), a half-built machine may still be on PVE and hold the student's reserved IP address. The platform removes the leftover and frees the address by itself, usually within 10 to 20 minutes, or longer if PVE is still working on the machine or cannot be reached. If the retry runs before then, that student's machine fails again; wait a while and retry once more. If it still fails, contact an administrator.
 
 ### Edit weekly content
 

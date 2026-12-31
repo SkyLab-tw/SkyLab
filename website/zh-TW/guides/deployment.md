@@ -9,6 +9,7 @@
 - 平台是內部工具，會請搜尋引擎不要收錄：nginx 的每個回應都帶 `X-Robots-Tag: noindex, nofollow`，前端頁面也有相同的 robots meta 標籤。專案對外的門面是官網與這份文件。
 - 要用網域＋HTTPS 對外時，讓平台也經 Gateway VM 的 nginx（下方「平台入口」）。SkyLab 不簽發憑證，由管理員自備。
 - 資料庫是 stack 內的 PostgreSQL 18（經 PgBouncer），Redis 放佇列與快取，`arq` worker 跑背景任務。migration 在啟動時自動執行。
+- 重建容器後還要留著的資料都放在 Docker volume：`app-db-data`（PostgreSQL）、`app-upload-data` 與 `app-course-file-data`（使用者上傳的檔案）、`app-redis-data`（佇列與快取），以及選用監控 stack 的 volume。容器裡的其他內容都不會保留。伺服器上絕對不要執行 `docker compose down -v`；要複製哪些資料到別的地方，見[備份與還原](/zh-TW/operations/backup)。
 - 部署到測試環境是手動觸發的 GitHub Actions workflow，在 self-hosted runner 上執行（見下方）。push 到 `main` 不會自動部署。
 
 ## 1. 準備伺服器
@@ -34,14 +35,15 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 - 必須是至少 32 字元的固定值，backend 與 worker 共用同一把（兩者都從 `.env` 讀）。
 - `ENVIRONMENT` 不是 `local` 時，`SECRET_KEY` 沒設、留空或仍是 `changethis` 會讓 backend 拒絕啟動。短於 32 字元只記警告，但應該換掉。
-- 絕不要只改 `.env` 來更換：所有已存的憑證會全部解不開。要用 `backend/scripts/rotate_secret_key.py` 更換，它會在一個交易內用新金鑰重新加密既有值。伺服器上在 backend 容器內執行；容器裡沒有掛專案 `.env`，所以加 `--skip-env-update`，改為印出新金鑰：
+- 絕不要只改 `.env` 來更換：所有已存的憑證會全部解不開。要用 `backend/scripts/rotate_secret_key.py` 更換，它會在一個交易內用新金鑰重新加密既有值。伺服器上容器裡沒有掛專案 `.env`，所以加 `--skip-env-update`，改為印出新金鑰。預覽可以在執行中的容器裡跑，正式更換前先停掉服務並用一次性容器執行：執行中的服務仍以舊金鑰（快取在記憶體裡）加密，這段期間寫入的憑證換鑰後會解不開：
 
 ```bash
 docker compose exec backend python -m scripts.rotate_secret_key                              # 預覽，不寫入
-docker compose exec backend python -m scripts.rotate_secret_key --apply --skip-env-update   # 更換並印出新金鑰
+docker compose stop backend worker
+docker compose run --rm backend python -m scripts.rotate_secret_key --apply --skip-env-update   # 更換並印出新金鑰
 ```
 
-把印出的值填進 `.env` 的 `SECRET_KEY`，再執行 `docker compose up -d backend worker`，讓兩者以新值重建；所有使用者要重新登入。在開發用的 checkout 裡，`cd backend && uv run python -m scripts.rotate_secret_key --apply` 會直接更新 `../.env`。
+把印出的值填進 `.env` 的 `SECRET_KEY`，再執行 `docker compose up -d backend worker`，讓兩者以新值重建；所有使用者要重新登入。若主機由 GitHub Actions 部署（`deploy-pve-test.yml`），也要把同一個值寫進 `/opt/skylab/.env`：每次部署都會把這個檔案複製到 checkout 的 `.env` 上，所以只改 checkout，下次部署就會被舊值蓋回去。若仍有以舊金鑰寫入的列，用 `docker compose run --rm backend python -m scripts.rotate_secret_key --apply --skip-env-update --old-key "<舊金鑰>" --new-key "<新金鑰>"` 補救；確認一切正常前先保留舊金鑰。在開發用的 checkout 裡，`cd backend && uv run python -m scripts.rotate_secret_key --apply` 會直接更新 `../.env`。
 
 ## 2. 環境變數
 
@@ -60,7 +62,7 @@ docker compose exec backend python -m scripts.rotate_secret_key --apply --skip-e
 | `REDIS_ENABLED`、`REDIS_URL` | 容器內保持 `true` |
 | `VLLM_BASE_URL`、`VLLM_API_KEY`、`VLLM_MODEL_NAME` | 內建 AI 助手（System AI）用的模型 |
 | `AI_API_BASE_URL`、`AI_API_API_KEY`、`AI_API_PUBLIC_BASE_URL`、`LITELLM_RUNTIME_*` | 經 LiteLLM 對外的 AI API；`AI_API_API_KEY` 是受限的 service key，絕不是 master key |
-| `SMTP_*`、`EMAILS_FROM_EMAIL` | 寄信（註冊驗證信、告警信）；沒設 `SMTP_HOST` 時信件送到 MailCatcher 容器，它只供本機開發 |
+| `SMTP_*`、`EMAILS_FROM_EMAIL` | 寄信（註冊驗證信、告警信）；會驗證伺服器憑證，見下方 [SMTP over TLS](#smtp-over-tls)；沒設 `SMTP_HOST` 時信件送到 MailCatcher 容器，它只供本機開發 |
 | `GOOGLE_CLIENT_ID` | Google OAuth Client ID，建置前端映像時也會帶入；哪些 Google 帳號能登入由 Google Cloud「目標對象」決定，詳見[註冊設定與 Google 登入](/zh-TW/guides/registration-and-google-login) |
 | `TURNSTILE_SITE_KEY`、`TURNSTILE_SECRET_KEY` | 密碼／LDAP 登入與註冊頁的 Cloudflare Turnstile；兩個都填才啟用 |
 | `LDAP_CA_CERT_FILE` | LDAP/AD over TLS 的 CA，見下方 |
@@ -210,6 +212,33 @@ SkyLab **不簽發憑證**。管理員自己準備一張憑證放到 Gateway 主
 
 `LDAP_CA_CERT_FILE` 留空＝使用系統信任庫，網域控制站用公開 CA 憑證時這樣就夠。
 
+## SMTP over TLS
+
+經 STARTTLS（`SMTP_TLS`）或隱式 TLS（`SMTP_SSL`）寄出的信件，一律驗證伺服器憑證與主機名稱。`SMTP_HOST` 裡的主機必須列在郵件伺服器憑證的 subjectAltName 裡。`SMTP_TLS` 與 `SMTP_SSL` 擇一開啟，兩者同時為 true 時 backend 拒絕啟動：用 587 埠時設 `SMTP_TLS=True`，用 465 埠時設 `SMTP_SSL=True` 並把 `SMTP_TLS` 設成 `False`。
+
+郵件伺服器若用自簽憑證或校內／企業私有 CA 簽的憑證，在設好 CA 之前寄信會失敗：
+
+1. 把 CA 憑證（PEM）放到主機，例如 `docker-compose.yml` 旁的 `./certs/smtp-ca.pem`。
+2. 掛進 `backend` **與** `worker` 兩個容器，例如用 Compose override 檔：
+
+   ```yaml
+   services:
+     backend:
+       volumes:
+         - ./certs:/app/certs:ro
+     worker:
+       volumes:
+         - ./certs:/app/certs:ro
+   ```
+
+3. 在 `.env` 設路徑並重啟 stack：
+
+   ```bash
+   SMTP_CA_CERT_FILE=/app/certs/smtp-ca.pem
+   ```
+
+`SMTP_CA_CERT_FILE` 留空＝使用系統信任庫，郵件伺服器用公開 CA 憑證時這樣就夠。沒有 keyUsage 擴充的私有 CA 可以接受。
+
 ## 7. Gateway VM
 
 Gateway 是另一台 Linux VM，用 `gateway/install.sh` 安裝（nginx stream + http、WireGuard、nftables ACL、SNAT、選用的 Prometheus exporter）。安裝腳本**只支援 Debian 13（trixie）**，其他系統在動到任何設定前就會停止：它的 nftables 規則用到 `nft destroy table`，需要 nftables 1.0.8 以上，而 Debian 12 附的是 1.0.6。Debian 12 的 Gateway 請先升級或改用 Debian 13 重建，再（重新）執行安裝腳本。SkyLab 從「閘道 VM」頁經 SSH 管理它，該頁的「安裝服務」分頁也能代跑安裝腳本（「一鍵安裝」）。細節見 [WireGuard 與 SkyLab Connect](/zh-TW/guides/wireguard-desktop-architecture) 與[系統監控](/zh-TW/guides/monitoring)的「Gateway 監控」。
@@ -242,11 +271,11 @@ Gateway 是另一台 Linux VM，用 `gateway/install.sh` 安裝（nginx stream +
   ```
 
   下一次部署的「Set up runner」日誌會出現 `job-started-guard: allowed …`。正常的執行卻出現 `refusing this job` 時，訊息會寫出哪個值不符。`main` 上的腳本改了之後要重新安裝。
-- **Code owners。** `.github/CODEOWNERS` 把 `.github/` 與 `scripts/` 指給維護者，`main` 的 ruleset 要求 code owner 審核，所以放行的兩支 workflow 和它們執行的腳本，沒有維護者審過就改不進 `main`。
+- **Code owners。** `.github/CODEOWNERS` 把 `.github/`、`scripts/`，以及 runner 經由它們執行的檔案（`docker-compose.yml`、`vllm-service/tools/`、`vllm-service/litellm/`、後端與前端的 `Dockerfile`、`backend/scripts/`）指給維護者，`main` 的 ruleset 要求 code owner 審核，所以這些檔案沒有維護者審過就改不進 `main`。包進映像的應用程式程式碼不在這個範圍內。
 
 ## 9. 維運檢查清單
 
 - 健康：`GET /api/v1/utils/health-check/ready` 在資料庫或 Redis 掛掉時回 503；其餘看資源監控頁的「系統健康」卡與選用的 Grafana 儀表板（[系統監控](/zh-TW/guides/monitoring)）。
 - 日誌：`docker compose logs backend worker nginx`；JSON 日誌帶 `request_id`，回應標頭 `X-Request-ID` 也會回傳同一個值。
 - 管理員遺失 TOTP 裝置：`docker compose exec backend python app/reset_totp.py <email>`（容器內不要用 `uv run`）。
-- 機器在 SkyLab 內備份（逐台機器備份／還原）；平台本身（資料庫與 `.env`）的備份見[備份與還原](/zh-TW/operations/backup)。
+- 機器在 SkyLab 內備份（逐台機器備份／還原）；平台本身（資料庫、上傳的檔案與 `.env`）的備份見[備份與還原](/zh-TW/operations/backup)。

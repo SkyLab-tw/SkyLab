@@ -534,7 +534,8 @@ export function useBatchReview(m) {
         reviewed_at: new Date(NOW).toISOString(), reviewer_id: m.users.admin.id, reviewer_email: m.users.admin.email,
       });
     }
-    return jobs[0] ?? { __status: 404, __body: { detail: "Not found" } };
+    // The backend answers the class review with the whole list of reviewed jobs.
+    return jobs;
   };
   // Class on Mon/Wed 09:10-12:00 Taipei; machines power on 10 min before and shut down 30 min after:
   // 09:00-12:30 Taipei = 01:00-04:30 UTC, counted from Monday 2026-10-12.
@@ -551,8 +552,13 @@ export function useBatchReview(m) {
       if (!j?.schedule_slots.length || m.state.finishedClassJobs.has(j.id)) return { windows: [] };
       return { windows: [2, 7, 9, 14, 16].map(win) };
     }],
-    ["POST", /^\/api\/v1\/batch-provision\/class\/([^/]+)\/review$/, ({ mt, body }) =>
-      decide(m.state.jobs.filter((j) => j.teaching_class_id === mt[1] && j.status === "pending_review"), body)],
-    ["POST", /^\/api\/v1\/batch-provision\/([^/]+)\/review$/, ({ mt, body }) => decide(m.state.jobs.filter((j) => j.id === mt[1]), body)],
+    ["POST", /^\/api\/v1\/batch-provision\/class\/([^/]+)\/review$/, ({ mt, body }) => {
+      const classJobs = m.state.jobs.filter((j) => j.teaching_class_id === mt[1]);
+      // Unknown class: 404, like the backend. A class with no pending jobs: 400.
+      if (!classJobs.length) return { __status: 404, __body: { detail: "Not found" } };
+      const pending = classJobs.filter((j) => j.status === "pending_review");
+      if (!pending.length) return { __status: 400, __body: { detail: "No pending jobs" } };
+      return decide(pending, body);
+    }],
   ]);
 }

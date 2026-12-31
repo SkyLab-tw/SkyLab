@@ -4,7 +4,7 @@ Consoles and live updates use WebSocket connections registered directly on the a
 
 | Path | Purpose | Authentication |
 | --- | --- | --- |
-| `/ws/vnc/{vmid}` | VNC console. The backend opens a VNC ticket on Proxmox and proxies the RFB stream; the browser side is noVNC. | Access token in the `token` query parameter |
+| `/ws/vnc/{vmid}` | VNC console. The backend opens a VNC ticket on Proxmox and proxies the RFB stream; the browser side is noVNC. See [VNC console](#vnc-console). | Access token in the `token` query parameter |
 | `/ws/terminal/{vmid}` | Terminal for LXC containers. The backend keeps one shared session per container, with a single terminal ticket (termproxy) connection to the Proxmox node that hosts it, and attaches every browser to that session; the browser side is xterm.js. See [LXC terminal sessions](#lxc-terminal-sessions). | Access token in the `token` query parameter |
 | `/ws/jobs` | Live status of the caller's task records (clone, batch provisioning, reset, deletion) for the Jobs page. | Access token in the `token` query parameter |
 | `/ws/classroom` | Signalling channel for classroom sessions: teacher broadcast, student screen fan-out and control. | Access token in the `token` query parameter |
@@ -16,6 +16,17 @@ Notes:
 - The backend refuses a console connection when the caller has no use permission on the machine, and for personal machines also when the machine has expired or is outside its approved usage window. The UI keeps the console button disabled while a machine is still starting (GPU machines report `starting` until the QEMU monitor is ready).
 - Proxies between the browser and the backend must allow long-lived connections; the bundled nginx configuration already does.
 - Inside the backend the VNC proxy runs two pump tasks that share an `asyncio.Event` to signal disconnects. Contributors adding a WebSocket endpoint that forwards one browser to one upstream connection should follow the same pattern; see [Backend](/guides/backend#api-overview).
+
+## VNC console
+
+`GET /api/v1/vm/{vmid}/console` returns a VNC ticket, and the client passes it to `/ws/vnc/{vmid}` in the `vnc_ticket` query parameter:
+
+- **The ticket is personal and short-lived.** It must have been issued to the same user for the same machine. It is valid for 10 seconds, counted from when the backend requests it from Proxmox, and can be used once. Otherwise the connection is closed with code 1008 and the reason `Console ticket expired`; request a new ticket and connect again.
+- **Without `vnc_ticket`,** the backend requests a ticket itself.
+- **`vnc_port` is ignored.** The backend connects to the port it recorded when it requested the ticket.
+- **While a teacher has taken over the machine's input in a classroom session,** the backend filters what the client sends, which only works if it can tell the individual RFB messages apart. If it cannot, it closes the connection with code 1008 and the reason `Input stream out of sync`.
+
+Issued tickets are recorded in the memory of one backend process. A deployment that runs more than one backend process has to route a user's `GET /api/v1/vm/{vmid}/console` and the `/ws/vnc/{vmid}` connection that follows it to the same process, otherwise the connection is closed with `Console ticket expired`. The default deployment runs a single backend process and is not affected.
 
 ## LXC terminal sessions
 

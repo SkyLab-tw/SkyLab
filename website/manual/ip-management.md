@@ -29,7 +29,7 @@ Administrators only. Teachers and students never see this page; their machines s
 1. Click **Edit Subnet Config** in the page header.
 2. Change the fields you need and click **Update Config**.
 3. If **Subnet CIDR** is greyed out, the subnet is in use (see "Limits and behaviour to know"); hover over it to see why.
-4. When you save, the blocked subnets are applied to every machine's firewall. If some machines could not be updated, an error notice lists how many failed and their VMIDs; those machines are not blocked yet. Save again later or check the PVE connection.
+4. When you save, the blocked subnets are applied to every machine's firewall. If some machines could not be updated, an error notice lists how many failed and their VMIDs; those machines are not blocked yet. Save again later or check the PVE connection. Changing the external port pool also updates the Gateway firewall's allowed range over SSH. If that update fails, a warning appears: the settings are saved, but the Gateway firewall was not updated, so newly assigned forwarded ports may be unreachable. Re-run the Gateway installation, or fix the Gateway connection and save again — every save retries the sync, even when the range itself has not changed.
 
 ![Change the subnet configuration (numbers match the steps above)](/manual-shots/en/ip-management/s02.webp)
 
@@ -47,7 +47,9 @@ Administrators only. Teachers and students never see this page; their machines s
 2. Next to the search box you see the subnet that is in effect, its bridge and, if set, its VLAN.
 3. The table shows **IP Address**, **Purpose**, **VMID**, **Allocated At** and **Description**, 50 rows per page. Below the table, click a page number or the arrows (**Previous page**, **Next page**) to page through; the total count is shown on the left.
 
-The table is read-only. Addresses are assigned when a machine is created and released automatically when it is deleted.
+The table is read-only. Addresses are assigned when a machine is created.
+
+When a machine is permanently deleted, its address is not given to another machine right away. Its purpose first changes to **Released, clearing rules** while the platform removes the firewall rules on other machines that still point to it. Once they are gone, the address leaves the table and can be assigned again, usually after a few minutes. If the platform cannot read the rules of some machine, for example because its node is offline, the address stays held and the platform keeps retrying, at most 15 minutes apart; the backend log lists the machines it could not check.
 
 ![Look up who uses an address (numbers match the steps above)](/manual-shots/en/ip-management/s04.webp)
 
@@ -77,16 +79,19 @@ The table is read-only. Addresses are assigned when a machine is created and rel
 | Reserved | Address held back from assignment |
 | Class reserved | Address set aside for a class whose machines are not built yet |
 | Quick practice reserved | Address set aside for a quick practice session |
+| Released, clearing rules | Address of a deleted machine, held until the firewall rules on other machines that point to it are removed; the VMID column is empty |
 
-The three cards above the table show **Total Subnet IPs**, **Available** and **Allocated**. **Allocated** includes machines, the gateway addresses and every reservation; **Available** is what new machines can still get. When it reaches zero, no new machine can be created.
+The three cards above the table show **Total Subnet IPs**, **Available** and **Allocated**. **Allocated** includes machines, the gateway addresses, every reservation and the addresses of deleted machines that are still being cleared; **Available** is what new machines can still get. When it reaches zero, no new machine can be created.
 
 ## Limits and behaviour to know
 
 - **Subnet CIDR** cannot be changed while any VM or LXC holds an address, or while a class or quick practice reservation exists. Delete those machines, or wait until the class machines are built or the class is sent back, first.
 - Changing the subnet never renumbers existing machines, and a new **VLAN ID** is not written back to existing network cards.
-- **Gateway IP**, **Gateway VM IP** and **Main system IP** must all be inside the subnet, must differ from each other, and must not already be assigned to a machine or reserved.
+- **Gateway IP**, **Gateway VM IP** and **Main system IP** must all be inside the subnet, must differ from each other, and must not already be assigned to a machine or reserved. An address that still shows **Released, clearing rules** is refused too; wait until it leaves the table, then save again.
 - A blocked subnet must not overlap the lab subnet; otherwise machines would block their own gateway, DNS and neighbours, so saving is refused.
-- Blocked subnets become outbound drop rules on every machine, placed before the rule that allows general outbound traffic. They show as locked, platform-managed rules on the [Firewall](/manual/firewall) page.
+- Blocked subnets become outbound drop rules on every machine, placed before the rule that allows general outbound traffic and before the outbound allow rules users write themselves. They show as locked, platform-managed rules on the [Firewall](/manual/firewall) page.
+- To let a single machine reach a blocked network, an administrator can write an outbound allow rule for that machine on the [Firewall](/manual/firewall#limits-and-behaviour-to-know) page. A blocked subnet added later overrides the earlier allow rules it overlaps. To allow the traffic again, delete the rule and add it again; turning it off and on, or changing only its note, does not bring it back.
+- The **external port pool** is also the range the Gateway firewall allows in. Saving updates that range on the Gateway over SSH. If the Gateway is not installed or configured yet, no sync happens and that is not an error; install the Gateway afterwards. If the sync fails, a warning appears after saving — the settings are saved, but newly assigned forwarded ports are blocked until the sync succeeds. Re-run the Gateway installation or fix the connection and save again; saving again retries the sync even if the range has not changed. Ports already assigned outside the new range stay allowed, so existing forwards keep working; once no rule uses a port, a later save stops allowing it.
 
 ## Related
 

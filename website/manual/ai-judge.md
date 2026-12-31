@@ -38,7 +38,7 @@ You can drag the borders between the columns to resize them; the widths are reme
 ### Ask the assistant for check items
 
 1. In the **AI Check** panel on the right, describe what to check. Say **which machine**, **what to check** (a service is running, a file contains something, a program prints something, another machine is reachable, and so on), and **where the file is** when the check reads or runs a file.
-2. To start from a rubric document, click **+** next to the input box or drag a file onto the panel. Accepted types: `.md`, `.txt`, `.doc`, `.docx`, `.pdf`; up to 5 attachments at a time. Each attachment shows **Processing** and then **Read**; click **×** on it to remove it before sending.
+2. To start from a rubric document, click **+** next to the input box or drag a file onto the panel. Accepted types: `.md`, `.txt`, `.docx`, `.pdf`; up to 5 attachments at a time. Save legacy `.doc` files as `.docx` before uploading. Each attachment shows **Processing** and then **Read**; click **×** on it to remove it before sending.
 3. Press Enter (or the send button) to send. Shift+Enter adds a new line.
 4. The assistant replies in the chat. When information that only you know is missing (the machine, a file location, a service name, the pass condition), it asks instead of guessing. Answer in the chat.
 5. When the request is complete, a proposal appears above the checklist.
@@ -141,7 +141,7 @@ The button looks dimmed while a proposal is waiting or the checklist is empty; c
 | Field | Meaning | Notes |
 | --- | --- | --- |
 | Message to the assistant | What to check, on which machine, where the file is | Enter sends; Shift+Enter is a new line |
-| Attachment | Rubric document for the assistant to read | `.md`, `.txt`, `.doc`, `.docx`, `.pdf`; up to 5 at a time |
+| Attachment | Rubric document for the assistant to read | `.md`, `.txt`, `.docx`, `.pdf`; up to 5 at a time |
 | Checkpoint | Title of a check item | Editable in the table |
 | Passed / Failed | Your decision for a check that needs teacher review | Saved with **Save** |
 | This week's reply to the student | Feedback the student sees on the week's page | Optional; up to 4000 characters |

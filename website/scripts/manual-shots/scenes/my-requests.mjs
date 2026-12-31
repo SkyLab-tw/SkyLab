@@ -72,7 +72,7 @@ function specRequests(m, u) {
     { ...base, id: "scr-03", vmid: 10342, resource_name: "capstone-web", current_memory: 4096, requested_memory: 6144,
       reason: m.L("Running the app together with PostgreSQL for the final demo.", "期末展示需要同時執行應用程式與 PostgreSQL。"),
       status: "pending", created_at: ago(2 * H) },
-    { ...base, id: "scr-04", vmid: 10342, resource_name: "capstone-web", change_type: "extend",
+    { ...base, id: "scr-04", vmid: 10342, resource_name: "capstone-web", change_type: "expiry",
       current_expiry_date: "2026-12-31", requested_expiry_date: "2027-01-31",
       reason: m.L("The final project demo is in mid-January.", "期末專題展示在一月中旬。"),
       status: "approved", apply_status: "applied", reviewed_at: ago(4 * D), applied_at: ago(4 * D), created_at: ago(5 * D) },

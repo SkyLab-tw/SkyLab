@@ -292,7 +292,7 @@ export default {
         await s.click(machineCard(s, "jupyter-ml-lab").locator("button").first(), { wait: 1500 });
         // The terminal fills the screen; keep its title bar and the first lines of output.
         const term = await s.page.locator('[role="dialog"]').last().boundingBox();
-        const title = s.page.locator('[role="dialog"] [class*="_headerTitle_"]').last();
+        const title = s.page.locator('[role="dialog"] [class*="_titleGroup_"]').last();
         await shotNew(s, 2, title, { crop: { x: term.x - 16, y: term.y - 16, width: term.width + 32, height: 300 } });
       },
     },

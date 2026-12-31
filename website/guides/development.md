@@ -42,7 +42,7 @@ Useful commands:
 docker compose logs -f backend
 docker compose exec backend bash
 docker compose --profile monitoring up -d       # add the monitoring stack
-docker compose down -v --remove-orphans         # wipe volumes (database included)
+docker compose down -v --remove-orphans         # wipe volumes (database and uploaded files included)
 ```
 
 The first start takes a while: `prestart` waits for PostgreSQL and applies 200+ migrations. When the stack is up, open http://localhost:8082. On a fresh database the setup wizard (`/setup`) runs first; it creates (or takes over) the administrator, tests the Proxmox connection and configures the IP subnet. The gateway and platform-entry steps can be skipped in development.
@@ -168,4 +168,5 @@ uv run prek run --all-files   # on demand
 - **Docker subnets vs. PVE networks:** the default `docker0` 172.17/16 and Compose pools can overlap with campus PVE networks; set `bip` and `default-address-pools` in `daemon.json` if containers cannot reach a PVE host.
 - **Scheduler errors without Proxmox:** until a PVE connection exists, scheduler tasks log errors every cycle. That is expected on an empty database.
 - **Logging format:** use `%s`, not `%d`, for vmids, which are often strings by the time they reach the logger.
+- **New upload endpoints:** requests are limited to 2 MiB unless their path has a limit of its own. Add one in both `backend/app/core/request_body_limit.py` and `nginx/default.conf.template`, otherwise larger files are refused with 413; `backend/tests/test_request_body_limit.py` checks that the two files agree.
 - **No silent fallbacks:** catch an exception only to re-raise or log at ERROR; never swallow it and continue with a default (this once turned a static IP into DHCP without any trace).

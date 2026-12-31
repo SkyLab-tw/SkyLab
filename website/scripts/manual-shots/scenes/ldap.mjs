@@ -1,6 +1,6 @@
 // Manual page: manual/ldap.md
 import { ago } from "../lib/mock.mjs";
-import { endFrame, newFrame, stableTokens } from "../mocks/infra.mjs";
+import { endFrame, newFrame } from "../mocks/infra.mjs";
 
 // A fresh install: nothing configured yet (the model's defaults).
 const EMPTY = {
@@ -17,7 +17,6 @@ const SAVED = {
 };
 
 function routes(m, initial) {
-  stableTokens(m);
   m.state.ldap = { ...initial };
   m.use([
     ["GET", /^\/api\/v1\/admin\/ldap-config$/, () => m.state.ldap],

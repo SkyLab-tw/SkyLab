@@ -434,6 +434,8 @@ with urlopen(request, timeout=240) as response:
 print(payload["choices"][0]["message"])
 ```
 
+A query string on the URL is not forwarded to the model service, so put every parameter in the JSON body.
+
 ### Reading quotas and the queue
 
 | Layer | Default | What it means |
@@ -521,9 +523,14 @@ locally.
   admin key and pass `--allow-admin`.
 - `AI_API_CAPACITY=model=C,...`: model capacity C (`litellm.rpm` in `models.json`; measure it with
   `run_sharegpt_benchmark.sh`). The queue limit is Q = floor(1.65 x C). Models without a value make
-  `queue.burst`, `queue.fairness` and `queue.overflow` SKIP.
-- `AI_API_SEATS=model=S,...`: model processing seats (`max_num_seqs`), used by `combo.long-under-queue`.
+  `queue.burst`, `queue.fairness`, `queue.overflow` and `combo.long-under-queue` SKIP.
+- `AI_API_SEATS=model=S,...`: model processing seats (`max_num_seqs`), used by `combo.long-under-queue`
+  (which also needs `AI_API_CAPACITY`).
   Both can be overridden temporarily with `--capacity M=C` and `--seats M=S`; the CLI wins over the file.
+- `--unlimited-model M`: the platform-unlimited model (`litellm.rpm: false` in `models.json`) for
+  `queue.unlimited-model`. It is only tested when explicitly specified, with an admin key and
+  `--allow-admin`; without it the check SKIPs. A per-user unlimited limit (status `limit` is `null`)
+  does not mean the platform is unlimited, so the check never picks a model from that.
 
 ```bash
 python scripts/AI_live_test/ai_api_health_live.py --list                  # list every check, no network
@@ -541,6 +548,7 @@ python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # firs
 | `--suite a,b` | Run only these groups (`pre`, `points`, `queue`, `keepalive`, `combo`) with every check in them; `pre` always runs first |
 | `--only P` / `--skip P` | Select / exclude by check ID, `*` allowed, repeatable; `--only` beats the profile; a mistyped ID is an error (exit 2) |
 | `--model`, `--long-model`, `--queue-model` | Model for general / keepalive / queue checks; `--model` defaults to the limited model with the smallest per-user limit N; `--long-model` defaults to `--model`, and when neither is given to the slowest limited model as measured; `--queue-model` defaults to `--model` |
+| `--unlimited-model M` | Platform-unlimited model (`litellm.rpm: false`) for `queue.unlimited-model`; required, otherwise that check SKIPs. A per-user unlimited limit is not the same as platform unlimited |
 | `--long-seconds`, `--long-tokens-cap`, `--prompt-tokens` | Keepalive: seconds to generate (quick 45, full 330), `max_tokens` cap (4096), prompt size for the long-prompt check |
 | `--keepalive-after`, `--keepalive-interval` | Backend keepalive timing, default 30 / 15 s (matches `relay_service.py`); change only if the backend changed |
 | `--duration`, `--queue-slack` | `queue.retry-storm` duration (60) and the allowance added to the `queue.burst` time limit (30 s) |
@@ -582,6 +590,7 @@ points window to clear (up to 65 s) when needed.
 | `--start` stuck waiting for LiteLLM readiness | `docker compose logs litellm`; usually wrong `DATABASE_URL` credentials/host, or the first migration is still running |
 | Key issuance returns HTTP 400 | Another key already uses the alias `campus-ai-api-service`: put that key into `AI_API_API_KEY`, or revoke it in LiteLLM and rerun |
 | 429 | Check `detail.scope`: `account` is the account points per minute (see §6 for the points each model takes), `in_progress` the in-progress count; retry after the `Retry-After` delay |
+| 400 `unsupported_parameter` / `invalid_model` | The body contains a field that only LiteLLM uses, such as `fallbacks`, `num_retries`, `timeout` or `extra_headers`, or `model` is a comma-separated list. Neither is supported; remove the field named in `error.param`, or send a single model ID. These requests take no points |
 | 403 `model_not_allowed` | The model is offline (an administrator set its per-user limit to `0`); use another model from `/models` |
 | 413 / 415 | Request exceeds `AI_API_MAX_REQUEST_BODY_BYTES`, or Content-Type is not JSON |
 | 503 `server_busy` | The queue is full, the request waited more than 120 seconds (including when the processing seats stay full), or it gave way to another user; retry after the `Retry-After` delay |

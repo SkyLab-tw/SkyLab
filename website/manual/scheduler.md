@@ -38,6 +38,10 @@ These values decide how many points a busy node loses when the platform scores n
 
 Before a usage window starts, the platform powers machines on ahead of time, a batch at a time with a pause between batches, so storage is not overwhelmed by simultaneous boots. After the window ends, it waits for the grace period before shutting the machines down. This card is marked **Applies from the next scheduler cycle**.
 
+Boot Lead Time and Window Grace Period only apply to personal requests that still carry a recurrence rule. Class machines use the boot lead time and shutdown grace period set on the class itself, so changing these two values does not change when class machines start or stop.
+
+Scheduled boots skip a machine while a GPU change is being applied to it. They also skip a machine that has been suspended for suspected mining or that an administrator has decided was used for mining; only an administrator can start such a machine (see [Resource Monitoring](/manual/monitoring#handle-a-mining-incident)). Nobody is notified when a machine is skipped.
+
 ![Set up scheduled boots (numbers match the steps above)](/manual-shots/en/scheduler/s03.webp)
 
 ### Set practice sessions and expiry warnings
@@ -81,8 +85,8 @@ If you leave the page with unsaved changes, you are asked to confirm first.
 | Resource Weight: CPU / RAM / Disk | How much each resource matters when nodes are compared | 0–10 each, default 1 |
 | Boot Batch Size | Machines powered on per batch | 1–100, default 5 |
 | Batch Interval (seconds) | Pause between boot batches | 0–600, default 10 |
-| Boot Lead Time (minutes) | How early machines are powered on before a window | 0–120, default 5 |
-| Window Grace Period (minutes) | Wait after a window ends before shutting down | 0–240, default 30 |
+| Boot Lead Time (minutes) | How early machines are powered on before a window; personal requests with a recurrence rule only — class machines use the class's own boot lead time | 0–120, default 5 |
+| Window Grace Period (minutes) | Wait after a window ends before shutting down; personal requests with a recurrence rule only — class machines use the class's own shutdown grace period | 0–240, default 30 |
 | Practice Session (hours) | Run time of a machine started outside a window | 1–24, default 3 |
 | Practice Warning (minutes) | Reminder before a practice session ends | 1–120, default 30 |
 | Expiry Warning (hours) | How early students see the expiring-soon notice | 1–720, default 24 |

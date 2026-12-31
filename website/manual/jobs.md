@@ -1,6 +1,6 @@
 # Background Jobs
 
-The Background Tasks page shows the progress and result of the work SkyLab runs in the background: VM request provisioning, spec changes, deletions, machine templates, resets, batch provisioning, backups and restores. Sidebar: Monitoring & Logs → Background Jobs. Path: `/jobs`.
+The Background Jobs page shows the progress and result of the work SkyLab runs in the background: VM request provisioning, spec changes, deletions, machine templates, resets, batch provisioning, backups and restores. Sidebar: Monitoring & Logs → Background Jobs. Path: `/jobs`.
 
 ## Who can use it
 

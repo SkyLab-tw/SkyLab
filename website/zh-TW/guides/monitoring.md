@@ -42,19 +42,19 @@ Proxmox 節點／VM 的資源用量**不經過 SkyLab 後端**：由 PVE 內建�
 
 ### 系統告警
 
-排程任務 `process_system_health_alerts` 依告警檢查間隔（「資源政策」頁「資源警告」區的「檢查間隔（秒）」，最少 60 秒）評估一次，而且只在同一區的「啟用警告」打開時執行。發現下列問題時寫入 `scope=system` 的告警，出現在「資源監控 → 活動警告」；同一區的「Email 通知」打開時也會寄信給所有管理員：
+排程任務 `process_system_health_alerts` 依告警檢查間隔（「資源政策」頁「資源警告」區的「檢查間隔（秒）」，最少 60 秒）評估一次，無論同一區的「啟用警告」是否打開。發現下列問題時寫入 `scope=system` 的告警，出現在「資源監控 → 活動警告」；同一區的「Email 通知」打開時也會寄信給所有管理員。「啟用警告」關閉時仍會探測並解除已經恢復的告警，但不建立新的告警、也不寄信：
 
 - 排程任務連續失敗 ≥ 3 次，或停擺
 - 背景迴圈停擺（沒有任何行程拿到 leader）
 - worker 沒有心跳、Redis 連不上、某個 PVE 連線連不上
-- Gateway：SSH 連不上、nginx 或 WireGuard 沒在跑、`nginx -t` 失敗（狀態「無法連線」）；HTTPS 憑證剩不到 14 天或已過期（狀態「需要處理」；憑證由管理員自備、自己續期，見[Gateway 的 HTTPS 憑證](/zh-TW/guides/deployment#_5-gateway-的-https-憑證-管理員自備)）
-- AI：LiteLLM 連不上或它的資料庫斷線（`component:ai_gateway`，使用者 API 與內建 AI 功能都會失敗）；某個模型的上游推論服務（例如 DGX 上的 vLLM）健康檢查失敗（`component:ai_model:<alias>`，全部部署異常為「無法連線」、部分異常為「需要處理」）
+- Gateway：SSH 連不上、nginx 或 WireGuard 沒在跑、`nginx -t` 失敗（狀態「無法連線」，target 為 `component:gateway`）；HTTPS 憑證剩不到 14 天或已過期（狀態「需要處理」，target 為 `component:gateway:attention`；憑證由管理員自備、自己續期，見[Gateway 的 HTTPS 憑證](/zh-TW/guides/deployment#_5-gateway-的-https-憑證-管理員自備)）
+- AI：LiteLLM 連不上或它的資料庫斷線（`component:ai_gateway`，使用者 API 與內建 AI 功能都會失敗）；某個模型的上游推論服務（例如 DGX 上的 vLLM）健康檢查失敗（全部部署異常為「無法連線」，target 為 `component:ai_model:<alias>`；部分異常為「需要處理」，target 為 `component:ai_model:<alias>:attention`）
 
 Gateway 的檢查是後端用 SSH 在 Gateway 上跑一條指令（`systemctl is-active`、`nginx -t`、讀 `http.conf` 引用的憑證到期日，自簽備援憑證不算），結果快取 60 秒；Gateway 沒設定時卡片顯示「停用」。
 
 AI 的檢查是後端用受限的 runtime key（`LITELLM_RUNTIME_API_KEY`，不需要 master key）問 LiteLLM：`/health/liveliness`、`/health/readiness`（DB 是否連線）、`/model/info`（公開模型名稱）與 `/health`（LiteLLM 每 60 秒背景健康檢查的結果，讀快取、不會為了探測去打推論服務），結果快取 60 秒。沒設 runtime key 時卡片顯示「停用」；LiteLLM 剛啟動、背景檢查還沒跑完的模型顯示「尚未執行」，不影響整體狀態也不發告警。
 
-同一個問題要**連續兩輪**都出現才開告警（吸收部署時 worker 晚起、PVE 瞬斷）；問題消失就自動解除；冷卻期和資源告警共用同一個「冷卻期（分鐘）」設定。
+同一個問題要**連續兩輪**都出現才開告警（吸收部署時 worker 晚起、PVE 瞬斷）；問題消失就自動解除；冷卻期和資源告警共用同一個「冷卻期（分鐘）」設定。某一輪狀態查不到（unknown／pending）不算恢復：已開啟的告警會保留，直到後續某一輪確認問題消失才解除。
 
 **資料庫掛掉、或整個 backend 掛掉時，告警本身寫不進去也寄不出去**；這兩種情況在「系統健康」卡與 Grafana 的「SkyLab 平台」儀表板看得到，但不會主動通知。需要時可以在另一台機器用任何外部探測服務監看 `/api/v1/utils/health-check/ready`（非 200 即異常）。
 
@@ -216,7 +216,7 @@ exporter 裝不起來或啟動失敗（例如 port 被占用）時，安裝腳�
 
 `stub_status` 只涵蓋 http（對外網址）；Port 轉發（nginx stream）沒有對應的連線統計，請看「SkyLab Gateway」儀表板的 TCP 連線數與網卡流量。
 
-Gateway 服務異常、憑證快到期的通知由內建的系統告警負責（`component:gateway`），監控 stack 這邊只看圖。
+Gateway 服務異常（`component:gateway`）、憑證快到期（`component:gateway:attention`）的通知由內建的系統告警負責，監控 stack 這邊只看圖。
 
 ### AI 模組監控
 
@@ -233,7 +233,7 @@ AI 的資料來自三個地方，Prometheus 都自動抓，不必手動改 `prom
 - **LiteLLM `/metrics` 免驗證**：`config.template.yaml` 設了 `require_auth_for_metrics_endpoint: false`，否則只有 master key 讀得到（不能把 master key 放進 Prometheus）。LiteLLM 只在 Compose 內網與主機 `127.0.0.1:4000`，nginx 不轉發，所以不會對外公開。`litellm` job 會丟掉 `requested_model`、`client_ip`、`user_agent`、金鑰雜湊等無上限的 label，分模型改看部署層的 `litellm_model_name`／`model`。
 - **GPU 本身**（溫度、顯存、使用率）不在這裡；需要時在 DGX 上另外跑 NVIDIA DCGM exporter，再照 Gateway 的方式加一個 Prometheus job。
 
-模型不健康、LiteLLM 或它的資料庫掛掉的通知由內建的系統告警負責（`component:ai_gateway`、`component:ai_model:<alias>`），監控 stack 這邊只看圖。
+模型不健康、LiteLLM 或它的資料庫掛掉的通知由內建的系統告警負責（`component:ai_gateway`、全部部署異常時為 `component:ai_model:<alias>`、部分部署異常時為 `component:ai_model:<alias>:attention`），監控 stack 這邊只看圖。
 
 ### /metrics 驗證（選用）
 
@@ -242,6 +242,8 @@ AI 的資料來自三個地方，Prometheus 都自動抓，不必手動改 `prom
 1. `.env` 設 `METRICS_TOKEN=<隨機字串>`
 2. 把同一個字串寫進 `monitoring/prometheus/metrics_token`（單行，勿提交到 git）
 3. 取消 `monitoring/prometheus/prometheus.yml` 中 `skylab-backend` job 那三行 `authorization` 的註解，並在 `gateway-node`、`gateway-nginx` 兩個 job 的 `http_sd_configs` 加上同樣的區塊（`/metrics/gateway-targets` 也驗同一個 token），再重啟 prometheus
+
+部署 workflow 每次都從乾淨的 checkout 開始，所以會自己完成第 2、3 步（`scripts/configure-prometheus-token.py`），只要在 `/opt/skylab/.env` 設好 `METRICS_TOKEN`。
 
 ### 指標一覽（backend `/metrics`）
 

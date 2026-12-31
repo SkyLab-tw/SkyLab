@@ -195,7 +195,7 @@ export default {
       // Down to the end of the public key card, so the outlined key box is not cut off.
       const keyTop = await topTo(s, card(s, "SSH Public Key", "SSH 公鑰"));
       await s.shot(1, tab(s, "connection"), keyTop);
-      await s.shot(2, [field(s, "Host / IP", "Host / IP"), field(s, "SSH Port", "SSH Port"), field(s, "SSH User", "SSH 使用者"), btn(s, "Save Settings", "儲存設定")], keyTop);
+      await s.shot(2, [field(s, "Host / IP", "主機位址"), field(s, "SSH Port", "SSH 連接埠"), field(s, "SSH User", "SSH 使用者"), btn(s, "Save Settings", "儲存設定")], keyTop);
       await s.shot(3, [btn(s, "Regenerate Keypair", "重新產生 Keypair"), s.page.locator("pre").first()], keyTop);
       await s.shot(4, btn(s, "Copy", "複製", true), keyTop);
       await toastBelow(s, card(s, "SSH Connection Settings", "SSH 連線設定"));

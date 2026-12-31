@@ -55,6 +55,9 @@ export default {
       if (p.startsWith("/ws/vnc/")) vncServer(ws, jpg);
       if (p.startsWith("/ws/terminal/")) shellServer(ws);
     };
+    // The "no connection app yet?" card covers the top of the table: dismissed before the page loads.
+    const key = `skylab:desktop-client-prompt:${s.m.users[s.m.state.role].id}`;
+    await s.page.addInitScript((k) => localStorage.setItem(k, "1"), key);
     await s.go("/my-resources", { wait: 900 });
     await row(s, "ubuntu-desktop").waitFor();
     await s.page.evaluate(VNC_FIX);
@@ -62,16 +65,16 @@ export default {
 
     await rec.start();
     await s.page.waitForTimeout(700);
-    await rec.click(row(s, "ubuntu-desktop").getByRole("button", { name: s.t("Console", "控制台") }), { wait: 300 });
+    await rec.click(row(s, "ubuntu-desktop").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }), { wait: 300 });
     const dlg = s.page.getByRole("dialog");
-    await dlg.getByText(s.t("Connected", "已連接"), { exact: true }).waitFor({ timeout: 10000 });
+    await dlg.getByText(s.t("Connected", "已連線"), { exact: true }).waitFor({ timeout: 10000 });
     await s.page.waitForTimeout(1200);
     rec.poster();
     await rec.moveTo({ x: 700, y: 440 }, { duration: 900 });
     await s.page.waitForTimeout(1200);
     await rec.click(dlg.getByRole("button", { name: s.t("Close", "關閉") }), { wait: 600 });
 
-    await rec.click(row(s, "flask-blog-lab").getByRole("button", { name: s.t("Terminal", "終端機") }), { wait: 300 });
+    await rec.click(row(s, "flask-blog-lab").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }), { wait: 300 });
     const screen = s.page.getByRole("dialog").locator(".xterm-screen");
     await screen.waitFor();
     await s.page.waitForTimeout(700);

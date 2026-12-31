@@ -59,6 +59,7 @@ Writing rules, enforced by `backend/tests/test_ai_assistant_knowledge.py`:
 - Dialog titles, the buttons that open them and field labels use the exact interface text; the tests compare them with the zh-TW locale files.
 - `constraints` must match the real front-end validation.
 - Related pages must be routes in the catalogue.
+- The model picks pages and flows only from the text it is given. Words people use that are not in the title belong in a screen's `when_to_use` or, for a flow, in its `summary` in `flows.py`; a separate keyword list has no effect. Users also see `when_to_use` as the description of the page button, so write a normal sentence and update the English and Japanese text in `ai_assistant_pages.json` when the meaning changes.
 
 ## PVE tool paging and truncation
 
@@ -74,7 +75,7 @@ Storage pages are pre-sorted by `(node, storage)` for stable ties. `get_resource
 | Model route | Decided automatically when the backend starts | See [System AI model routes](/guides/deployment#system-ai-model-routes) |
 | Assistant behaviour | `assistant` block in `backend/config/system-ai.json` | `thinking`, `max_rounds`, `timeout`, `temperature`, `top_p`, `max_tokens` |
 
-`assistant.thinking` (default `none`) is the reasoning level requested on every assistant call, on either route. Models that only have an on/off switch treat `low`, `medium` and `high` as on; `none` fails on a model that cannot disable reasoning. On the thinking route an 8192-token reasoning reserve is added to `max_tokens`.
+`assistant.thinking` (default `low`) is the reasoning level requested on every assistant call, on either route. Models that only have an on/off switch treat `low`, `medium` and `high` as on; `none` fails on a model that cannot disable reasoning. If a model cannot disable reasoning (for example gpt-oss) and this is set to `none`, the model-capability check reports an `assistant.thinking='none'` conflict and no built-in AI feature sends a request; such models need at least `low`. On the thinking route an 8192-token reasoning reserve is added to `max_tokens`.
 
 The answer guard follows the `adherence_check` block: with reasoning off on models that can disable it, and at `low` with a longer timeout and a reasoning reserve on models that cannot.
 

@@ -91,8 +91,9 @@ flowchart LR
 | 使用者、申請單、資源、班級、課程、防火牆規則、稽核日誌、設定 | PostgreSQL |
 | PVE、LDAP 與閘道憑證、TOTP 祕密、系統代發的機器密碼 | PostgreSQL，以 `SECRET_KEY` 衍生的金鑰加密 |
 | 使用者自訂的機器密碼 | 只存 SHA-512 crypt 雜湊；無法再顯示，只能重設。Windows 的密碼會加密暫存到機器建好為止，之後清除 |
+| 使用者上傳的檔案（範本附件、頭像、班級教材等） | Docker volume `app-upload-data` 與 `app-course-file-data`；PostgreSQL 只存檔名與大小 |
 | 速率限制、已撤銷 token、佇列、心跳 | Redis |
 | 機器磁碟、快照、備份 | Proxmox VE 的 storage |
 | 指標與日誌（選用） | 監控 profile 的 Prometheus、Loki 與 InfluxDB |
 
-備份 PostgreSQL volume 時要連 `SECRET_KEY` 一起保存，少了任何一個另一個就沒用。
+備份 PostgreSQL volume 時要連 `SECRET_KEY` 一起保存，少了任何一個另一個就沒用。存放上傳檔案的兩個 volume 也要備份：資料庫備份裡沒有這些檔案。見[備份與還原](/zh-TW/operations/backup)。

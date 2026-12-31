@@ -410,6 +410,8 @@ with urlopen(request, timeout=240) as response:
 print(payload["choices"][0]["message"])
 ```
 
+網址上的 query string 不會轉送到模型服務，參數一律放在 JSON body。
+
 ### 額度與排隊如何判讀
 
 | 層級 | 預設值 | 說明 |
@@ -516,9 +518,14 @@ python3，會列出這把 key 看得到的模型，對每個模型送一次簡�
 - `AI_API_PUBLIC_BASE_URL`，以及至少 5 把 `CCAI_API_KEY_nn`：屬於不同的**非管理員**帳號，後台維持預設額度
   （學生 20 點、同時 3）。要測不限速模型時另放 1 把管理員金鑰並加 `--allow-admin`。
 - `AI_API_CAPACITY=模型=C,…`：模型容量 C（`models.json` 的 `litellm.rpm`，可由 `run_sharegpt_benchmark.sh`
-  量測）。排隊上限 Q = ⌊1.65 × C⌋；沒設的模型，`queue.burst`、`queue.fairness`、`queue.overflow` 會 SKIP。
-- `AI_API_SEATS=模型=S,…`：模型處理席位（`max_num_seqs`），`combo.long-under-queue` 用。
+  量測）。排隊上限 Q = ⌊1.65 × C⌋；沒設的模型，`queue.burst`、`queue.fairness`、`queue.overflow`
+  與 `combo.long-under-queue` 會 SKIP。
+- `AI_API_SEATS=模型=S,…`：模型處理席位（`max_num_seqs`），`combo.long-under-queue` 用
+  （`combo.long-under-queue` 另需 `AI_API_CAPACITY`）。
   兩者都可用 `--capacity M=C`、`--seats M=S` 臨時覆寫，CLI 優先於檔案。
+- `--unlimited-model M`：`queue.unlimited-model` 要測的平台不限速模型（`models.json` 的
+  `litellm.rpm: false`）。只有明確指定、且有管理員金鑰與 `--allow-admin` 才會測，沒給就 SKIP。
+  status 的每人上限為不限（`limit` 為 `null`）不代表平台不限速，檢查不會自動挑這種模型。
 
 ```bash
 python scripts/AI_live_test/ai_api_health_live.py --list                  # 列出所有檢查，不連線
@@ -536,6 +543,7 @@ python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # 合�
 | `--suite a,b` | 只跑這些組（`pre`、`points`、`queue`、`keepalive`、`combo`），組內全部檢查都跑；`pre` 一律先跑 |
 | `--only P`／`--skip P` | 依檢查 ID 選取／排除，支援 `*`，可重複；`--only` 優先於 profile；打錯 ID 會報錯（退出碼 2） |
 | `--model`、`--long-model`、`--queue-model` | 一般／保活／排隊檢查用的模型；`--model` 預設為有限模型中每人上限 N 最小者；`--long-model` 預設同 `--model`，兩者都沒給時取實測最慢的有限模型；`--queue-model` 預設同 `--model` |
+| `--unlimited-model M` | `queue.unlimited-model` 要測的平台不限速模型（`litellm.rpm: false`）；必須明確給，沒給就 SKIP。每人不限不等於平台不限速 |
 | `--long-seconds`、`--long-tokens-cap`、`--prompt-tokens` | 保活：生成秒數（quick 45、full 330）、`max_tokens` 上限（4096）、長 prompt 的 token 數 |
 | `--keepalive-after`、`--keepalive-interval` | 後端保活時間點，預設 30／15 秒（對應 `relay_service.py`），改了後端才需要動 |
 | `--duration`、`--queue-slack` | `queue.retry-storm` 持續秒數（60）、`queue.burst` 耗時門檻的餘裕（30 秒） |
@@ -572,6 +580,7 @@ python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # 合�
 | `--start` 卡在 LiteLLM 就緒 | `docker compose logs litellm`；多半是 `DATABASE_URL` 帳密／主機錯誤或首次 migration 仍在跑 |
 | key 核發回 HTTP 400 | 已有別把 key 用了別名 `campus-ai-api-service`：把那把 key 填進 `AI_API_API_KEY`，或在 LiteLLM 撤銷後重跑 |
 | 429 | 看 `detail.scope`：`account` 帳號每分鐘點數（各模型的扣點見 §6）、`in_progress` 同時進行數；依 `Retry-After` 延後重試 |
+| 400 `unsupported_parameter`／`invalid_model` | 內容帶了 LiteLLM 專用的欄位（例如 `fallbacks`、`num_retries`、`timeout`、`extra_headers`），或 `model` 是用逗號分隔的清單，兩者都不支援。拿掉 `error.param` 指出的欄位，或只填一個模型 ID；這類請求不扣點 |
 | 403 `model_not_allowed` | 這個模型已下線（管理員把每人上限設為 `0`），改用 `/models` 中的其他模型 |
 | 413／415 | 請求超過 `AI_API_MAX_REQUEST_BODY_BYTES`，或 Content-Type 不是 JSON |
 | 503 `server_busy` | 排隊已滿、排隊逾時 120 秒（含處理席位一直滿），或被讓位；依 `Retry-After` 延後重試 |

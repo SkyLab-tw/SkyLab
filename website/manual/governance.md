@@ -31,7 +31,7 @@ When a node's or machine's CPU, memory or disk usage crosses its threshold, an a
 2. Set **Warn Before Expiry (days)** and **Deletion Grace Period (days)**.
 3. Click **Save Governance Settings**.
 
-The lifecycle is: notify before expiry → shut down at expiry → delete after the grace period. Owners are emailed the set number of days before their machine expires; the machine shuts down automatically when it expires; it is deleted only after the deletion grace period, which counts from the expiry shutdown.
+The lifecycle is: notify before expiry → shut down at expiry → delete after the grace period. Owners are emailed the set number of days before their machine expires; the machine shuts down automatically when it expires; it is deleted only after the deletion grace period, which counts from the expiry shutdown. A machine that has already expired when it is restored from the Recycle Bin is kept for a new period counted from the restore, the longer of the two values above; see [Recycle Bin](/manual/recycle-bin#restore-an-item).
 
 ![Configure expiry reclamation (TTL lifecycle) (numbers match the steps above)](/manual-shots/en/governance/s02.webp)
 
@@ -61,7 +61,7 @@ When it is off, people filling in a request form must choose the machine type th
 3. Tick **Auto Snapshot & Suspend** to have suspected machines snapshotted and suspended; untick it to only record an incident.
 4. Click **Save Governance Settings**.
 
-Machines whose CPU stays above the threshold throughout the observation window are treated as suspected mining. Accounts are never suspended automatically: an administrator reviews the incident and confirms any account suspension under Resource Monitoring → Mining Incidents (see [Resource Monitoring](/manual/monitoring)).
+Machines whose CPU stays above the threshold throughout the observation window are treated as suspected mining. Accounts are never suspended automatically: an administrator reviews the incident and confirms any account suspension under Resource Monitoring → Mining Incidents (see [Resource Monitoring](/manual/monitoring)). Once a machine has been suspended automatically, only an administrator can start it again, unless the incident is dismissed as a false positive; see [Handle a mining incident](/manual/monitoring#handle-a-mining-incident).
 
 ![Configure anti-mining detection (numbers match the steps above)](/manual-shots/en/governance/s05.webp)
 

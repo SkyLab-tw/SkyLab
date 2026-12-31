@@ -97,7 +97,7 @@ WebSocket 端點（VNC、LXC 終端機、jobs、classroom、課程進度）直�
 
 ## 執行期
 
-- **Lifespan** 初始化 Redis 並啟動三個背景迴圈：VM 申請排程器、Web Push 推播、WireGuard reconciler。每個迴圈各持一把 PostgreSQL 交易層級的 advisory lock，多副本時同一迴圈只有一個行程在跑。
+- **Lifespan** 初始化 Redis 並啟動三個背景迴圈：VM 申請排程器、Web Push 推播、WireGuard reconciler。每個迴圈各持一把 PostgreSQL 交易層級的 advisory lock，多副本時同一迴圈只有一個行程在跑。啟用 Redis 時，Web Push 推播迴圈還另外持有一把有期限的 Redis 租約，遮住每輪之間的睡眠間隔。
 - **排程任務**（60 秒一輪）包含申請開始／結束、auto-stop、刪除佇列、資源告警、TTL 生命週期、閒置偵測、挖礦偵測與系統健康告警。行為由 `GovernanceConfig` singleton（`GET/PUT /governance/config`）控制。
 - **arq worker**：範本轉換與克隆、VM 申請建置、一鍵重置、班級批次建置、備份與還原、資源刪除都以任務紀錄入列。建置以 job id `vm_request:<id>` 去重，並受 `provision_max_concurrency` 限制。
 - **健康檢查**：`GET /api/v1/utils/health-check/`（liveness）、`GET /api/v1/utils/health-check/ready`（DB + Redis，失敗回 503）、`GET /api/v1/monitoring/system-health`（管理員）、`GET /metrics`（只在內網）。見[監控](/zh-TW/guides/monitoring)。

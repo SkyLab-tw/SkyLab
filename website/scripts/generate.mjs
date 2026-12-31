@@ -62,9 +62,21 @@ const SECTION_TITLES_EN = {
   13: 'Monitoring stack (optional)',
 }
 
-function parseEnvExample() {
-  const text = fs.readFileSync(path.join(repoRoot, '.env.example'), 'utf8')
+// Split the part after `=` into the value and an optional trailing comment
+// introduced by whitespace followed by `#` (e.g. `KEY=  # 說明` or
+// `KEY=bar  # 說明`). A `#` without preceding whitespace stays in the value.
+function splitValueAndTrailingComment(rawValue) {
+  const index = rawValue.search(/\s+#/)
+  if (index === -1) return { value: rawValue.trim(), trailing: '' }
+  return {
+    value: rawValue.slice(0, index).trim(),
+    trailing: rawValue.slice(index).replace(/^\s*#\s?/, '').trim(),
+  }
+}
+
+function parseEnvText(text) {
   const sections = []
+  const seen = new Set()
   let current = null
   let buffer = []
   let bufferUsed = false
@@ -86,14 +98,27 @@ function parseEnvExample() {
     }
     const variable = line.match(/^(#\s*)?([A-Z][A-Z0-9_]*)=(.*)$/)
     if (variable) {
-      current.vars.push({
-        name: variable[2],
-        value: variable[3].trim(),
-        commented: Boolean(variable[1]),
-        description: buffer.map((l) => l.replace(/^#\s?/, '')).join(' '),
-      })
-      bufferUsed = true
-      continue
+      const commented = Boolean(variable[1])
+      const { value, trailing } = splitValueAndTrailingComment(variable[3])
+      // A commented line whose value still contains whitespace (after any
+      // trailing comment is removed) is prose that happens to start with
+      // `NAME=`, e.g. `# ENABLE_SIGNUP=true 且非 local 環境時…`, not a
+      // variable definition. Fall through so it is kept as description text.
+      if (!commented || !/\s/.test(value)) {
+        if (seen.has(variable[2])) {
+          throw new Error(`duplicate variable ${variable[2]} in .env.example`)
+        }
+        seen.add(variable[2])
+        const description = buffer.map((l) => l.replace(/^#\s?/, '')).join(' ')
+        current.vars.push({
+          name: variable[2],
+          value,
+          commented,
+          description: trailing ? (description ? `${description} ${trailing}` : trailing) : description,
+        })
+        bufferUsed = true
+        continue
+      }
     }
     if (line.startsWith('#')) {
       if (bufferUsed) {
@@ -104,6 +129,10 @@ function parseEnvExample() {
     }
   }
   return sections
+}
+
+function parseEnvExample() {
+  return parseEnvText(fs.readFileSync(path.join(repoRoot, '.env.example'), 'utf8'))
 }
 
 function environmentPage(locale) {
@@ -143,10 +172,26 @@ function environmentPage(locale) {
 // ── Changelog ────────────────────────────────────────────────────────────────
 
 const TYPE_LABELS = {
-  en: { feat: 'Features', fix: 'Fixes', perf: 'Performance', docs: 'Documentation', other: 'Maintenance' },
-  'zh-TW': { feat: '新功能', fix: '修正', perf: '效能', docs: '文件', other: '維護' },
+  en: {
+    feat: 'Features',
+    fix: 'Fixes',
+    security: 'Security',
+    revert: 'Reverts',
+    perf: 'Performance',
+    docs: 'Documentation',
+    other: 'Maintenance',
+  },
+  'zh-TW': {
+    feat: '新功能',
+    fix: '修正',
+    security: '安全修復',
+    revert: '撤回',
+    perf: '效能',
+    docs: '文件',
+    other: '維護',
+  },
 }
-const TYPE_ORDER = ['feat', 'fix', 'perf', 'docs', 'other']
+const TYPE_ORDER = ['feat', 'fix', 'security', 'revert', 'perf', 'docs', 'other']
 
 function readCommits() {
   try {
@@ -178,13 +223,13 @@ function changelogPage(locale, commits) {
     return lines.join('\n')
   }
   const months = new Map()
-  const pattern = /^(feat|fix|perf|docs|refactor|chore|test|ci|build|style)(\([^)]*\))?!?:\s*(.+)$/
+  const pattern = /^(feat|fix|security|revert|perf|docs|refactor|chore|test|ci|build|style)(\([^)]*\))?!?:\s*(.+)$/
   for (const entry of commits) {
     const [date, subject] = entry.split('\t')
     const m = subject?.match(pattern)
     if (!m) continue
     const month = date.slice(0, 7)
-    const type = ['feat', 'fix', 'perf', 'docs'].includes(m[1]) ? m[1] : 'other'
+    const type = ['feat', 'fix', 'security', 'revert', 'perf', 'docs'].includes(m[1]) ? m[1] : 'other'
     const scope = m[2] ? m[2].slice(1, -1) : ''
     const text = scope ? `**${scope}:** ${m[3]}` : m[3]
     if (!months.has(month)) months.set(month, new Map())
@@ -206,9 +251,14 @@ function changelogPage(locale, commits) {
   return lines.join('\n')
 }
 
-write('operations/environment.md', environmentPage('en'))
-write('zh-TW/operations/environment.md', environmentPage('zh-TW'))
-const commits = readCommits()
-write('changelog.md', changelogPage('en', commits))
-write('zh-TW/changelog.md', changelogPage('zh-TW', commits))
-console.log(`generate: environment (${parseEnvExample().length} sections), changelog (${commits ? commits.length : 0} commits scanned)`)
+const isMainModule = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+if (isMainModule) {
+  write('operations/environment.md', environmentPage('en'))
+  write('zh-TW/operations/environment.md', environmentPage('zh-TW'))
+  const commits = readCommits()
+  write('changelog.md', changelogPage('en', commits))
+  write('zh-TW/changelog.md', changelogPage('zh-TW', commits))
+  console.log(`generate: environment (${parseEnvExample().length} sections), changelog (${commits ? commits.length : 0} commits scanned)`)
+}
+
+export { parseEnvText, parseEnvExample, environmentPage, changelogPage, TYPE_LABELS, TYPE_ORDER }

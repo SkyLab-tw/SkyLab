@@ -312,7 +312,8 @@ export default {
       const mp = s.page.locator('[data-guide="course-week-machine"]');
       await mp.evaluate((el) => window.scrollBy(0, el.getBoundingClientRect().top - 12));
       await s.settle(300);
-      await s.shot(1, (await inView(s, mp.locator('a, code, [class*="urlPending"]'))).concat(await inView(s, mp.locator("button").first())), { scroll: false, crop: mp });
+      const machineBtn = mp.getByRole("button", { name: s.t("Machine and console", "機器與主控台") }).first();
+      await s.shot(1, (await inView(s, mp.locator('a, code, [class*="urlPending"]'))).concat(await inView(s, mp.locator('[class*="endpoint"] button')), await inView(s, machineBtn)), { scroll: false, crop: mp });
       const mat = s.page.locator('[data-guide="course-week-materials"]');
       await mat.evaluate((el) => el.scrollIntoView({ block: "center" }));
       await s.settle(300);

@@ -145,11 +145,11 @@ export default {
       await center(g);
       await s.fill(s.page.locator("#global-max_cpu_cores"), "12");
       await s.fill(s.page.locator("#global-max_memory_mb"), "24576");
-      await s.click(s.page.locator("#global-max_instances").locator("xpath=..").locator("label").last().locator("input"));
-      const fieldBox = (id) => s.page.locator(`#global-${id}`).locator("xpath=..");
+      await s.click(s.page.locator("#global-max_instances").locator("xpath=../..").locator('input[type="checkbox"]'));
+      const fieldBox = (id) => s.page.locator(`#global-${id}`).locator("xpath=../..");
       const crop = wide(await around([g], 16));
       await s.shot(1, ["max_cpu_cores", "max_memory_mb", "max_disk_gb", "max_instances"].map((id) => s.page.locator(`#global-${id}`)), { crop, scroll: false });
-      await s.shot(2, fieldBox("max_instances").locator("label").last(), { crop, scroll: false });
+      await s.shot(2, fieldBox("max_instances").locator('label:has(input[type="checkbox"])'), { crop, scroll: false });
       await s.shot(3, [g.getByRole("button", { name: s.t("Save", "儲存"), exact: true }), g.getByRole("button", { name: s.t("Restore", "還原") })], { crop, scroll: false });
     },
     // s10 Give a user their own quota

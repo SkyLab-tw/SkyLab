@@ -1,6 +1,6 @@
 // Manual page: manual/pve-connections.md
 import { ago } from "../lib/mock.mjs";
-import { connections, dropToasts, main, nodes, stableTokens, toastOf, waitToast } from "../mocks/infra.mjs";
+import { connections, dropToasts, main, nodes, toastOf, waitToast } from "../mocks/infra.mjs";
 
 const CA_PEM = `-----BEGIN CERTIFICATE-----
 MIIFvTCCA6WgAwIBAgIUQ8b3N0dGVzdC1za3lsYWItcHZlLWNhMA0GCSqGSIb3DQEB
@@ -13,7 +13,6 @@ function routes(m, opts = {}) {
   const st = m.state;
   st.conns = connections(m);
   st.nodes = nodes();
-  stableTokens(m);
   const conn = (id) => st.conns.find((c) => c.id === Number(id));
   m.use([
     ["GET", /^\/api\/v1\/proxmox-config\/connections$/, () => st.conns],
@@ -93,23 +92,23 @@ export default {
       await s.click(add, { wait: 600 });
       const d = dialog(s);
       await s.fill(field(d, s.t("Name *", "名稱 *")), L("Research Cluster", "研究叢集"));
-      await s.fill(field(d, "Host *"), "172.20.203.11");
+      await s.fill(field(d, s.t("Host *", "主機位址 *")), "172.20.203.11");
       await s.fill(field(d, s.t("API User", "API 使用者")), "skylab@pve");
       await s.fill(field(d, s.t("Password", "密碼")), "Sk7!pve-api-2026");
       const verify = d.locator("label", { hasText: s.t("Verify SSL certificate", "驗證 SSL 憑證") });
       await s.click(verify.locator("input"));
       const ca = field(d, s.t("CA Certificate PEM", "CA 憑證 PEM"));
       await s.fill(ca, CA_PEM);
-      await s.fill(field(d, "Backup Storage"), "pbs-backup");
-      await s.fill(field(d, "Gateway IP"), "10.30.0.1");
+      await s.fill(field(d, s.t("Backup Storage", "備份 Storage")), "pbs-backup");
+      await s.fill(field(d, s.t("Gateway IP", "閘道 IP")), "10.30.0.1");
       await s.fill(field(d, s.t("Default Node", "預設節點")), "pve-04");
       const enable = d.locator("label", { hasText: s.t("Enable this connection", "啟用此連線") });
       const def = d.locator("label", { hasText: s.t("Set as default connection", "設為預設連線") });
       const save = d.getByRole("button", { name: s.t("Save Connection", "儲存連線") });
       const o = { scroll: false };
-      await s.shot(2, [field(d, s.t("Name *", "名稱 *")), field(d, "Host *"), field(d, "Port"), field(d, s.t("API User", "API 使用者")), field(d, s.t("Password", "密碼")), field(d, "API Timeout")], o);
+      await s.shot(2, [field(d, s.t("Name *", "名稱 *")), field(d, s.t("Host *", "主機位址 *")), field(d, s.t("Port", "連接埠")), field(d, s.t("API User", "API 使用者")), field(d, s.t("Password", "密碼")), field(d, s.t("API Timeout", "API 逾時（秒）"))], o);
       await s.shot(3, [verify, ca], o);
-      await s.shot(4, [field(d, s.t("Pool Name", "Pool 名稱")), field(d, "ISO Storage"), field(d, "Backup Storage")], o);
+      await s.shot(4, [field(d, s.t("Pool Name", "Pool 名稱")), field(d, "ISO Storage"), field(d, s.t("Backup Storage", "備份 Storage"))], o);
       await s.shot(5, [enable, def], o);
       await s.shot(6, save, o);
       await s.click(save, { wait: 900 });
@@ -142,7 +141,7 @@ export default {
       await s.shot(1, editBtn(s, name), { crop: main(0, 440) });
       await s.click(editBtn(s, name), { wait: 600 });
       const d = dialog(s);
-      await s.fill(field(d, "API Timeout"), "60");
+      await s.fill(field(d, s.t("API Timeout", "API 逾時（秒）")), "60");
       await s.shot(2, [field(d, s.t("Password", "密碼")), field(d, s.t("CA Certificate PEM", "CA 憑證 PEM"))]);
       await s.shot(3, d.getByRole("button", { name: s.t("Save Connection", "儲存連線") }));
     },
@@ -204,7 +203,7 @@ export default {
       await s.click(edit, { wait: 600 });
       const d = dialog(s);
       await s.fill(field(d, s.t("Priority", "優先度")), "3");
-      await s.shot(2, [field(d, "Host"), field(d, "Port"), field(d, s.t("Priority", "優先度"))]);
+      await s.shot(2, [field(d, s.t("Host", "主機位址")), field(d, s.t("Port", "連接埠")), field(d, s.t("Priority", "優先度"))]);
       await s.shot(3, d.getByRole("button", { name: s.t("Save", "儲存"), exact: true }));
     },
   ],

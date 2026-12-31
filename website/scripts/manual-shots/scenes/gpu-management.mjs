@@ -1,5 +1,5 @@
 // Manual page: manual/gpu-management.md
-import { endFrame, newFrame, stableTokens } from "../mocks/infra.mjs";
+import { endFrame, newFrame } from "../mocks/infra.mjs";
 
 // n consecutive PCI functions starting at bus:dev.fn (function is 3 bits).
 function vfs(node, bus, startOrd, n) {
@@ -62,7 +62,6 @@ export default {
   page: "gpu-management",
   role: "admin",
   mocks(m) {
-    stableTokens(m);
     m.state.maps = mappings(m);
     m.use([
       ["GET", /^\/api\/v1\/gpu\/mappings$/, () => ({ data: m.state.maps, count: m.state.maps.length })],
