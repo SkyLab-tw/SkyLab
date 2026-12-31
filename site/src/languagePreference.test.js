@@ -44,8 +44,19 @@ describe("根網址依瀏覽器語言轉頁", () => {
     expect(run({ languages: ["en"], storageThrows: true })).toBe("/en/");
   });
 
-  test("搜尋引擎爬蟲不轉，每個語言都爬得到", () => {
-    expect(run({ languages: ["ja"], userAgent: "Mozilla/5.0 (compatible; Googlebot/2.1)" })).toBeNull();
+  test.each([
+    ["Mozilla/5.0 (compatible; Googlebot/2.1)", ["ja"]],
+    // Search Console 的網址檢查工具不含 bot／crawl／spider／slurp，回報英文時也不能被轉走
+    ["Mozilla/5.0 (compatible; Google-InspectionTool/1.0;)", ["en-US"]],
+    [
+      "Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/41.0.2272.96 Mobile Safari/537.36 (compatible; Google-InspectionTool/1.0;)",
+      ["en-US"],
+    ],
+    ["Mozilla/5.0 (compatible; Google-Other/1.0;)", ["ja"]],
+    ["Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Google-PageRenderer/1.0;)", ["en-US"]],
+    ["Mozilla/5.0 (compatible; FeedFetcher-Google; +http://www.google.com/feedfetcher.html)", ["en-US"]],
+  ])("搜尋引擎爬蟲不轉，每個語言都爬得到：%s", (userAgent, languages) => {
+    expect(run({ languages, userAgent })).toBeNull();
   });
 
   test("保留查詢字串與錨點", () => {

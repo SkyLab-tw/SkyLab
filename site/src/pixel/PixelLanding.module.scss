@@ -820,7 +820,9 @@ $night-stars: ();
     text-align: center;
     white-space: normal;
     text-wrap: balance;
-    word-break: keep-all;
+    /* keep-all 會讓日文全形字串排不下時整行溢出被 clip-path 裁掉；改成可按詞折行，必要時再任意處斷行 */
+    word-break: auto-phrase;
+    overflow-wrap: anywhere;
   }
 }
 
@@ -1037,7 +1039,8 @@ $night-stars: ();
     height: 27px;
   }
 
-  &:disabled {
+  &:disabled,
+  &[aria-disabled="true"] {
     opacity: 0.35;
     cursor: default;
   }

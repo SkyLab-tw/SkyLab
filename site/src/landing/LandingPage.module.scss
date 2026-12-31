@@ -434,6 +434,13 @@
   transition: opacity 0.5s ease, filter 0.5s ease;
 }
 
+/* 同時帶 data-b 的段落圖層(lcLayer／aiLayer):權重要壓過上面的 [data-b] 規則,
+   離場時 visibility 的延遲才不會被蓋掉,道具才會先淡出再隱藏 */
+.sceneSvg .lcLayer,
+.sceneSvg .aiLayer {
+  transition: opacity 0.5s ease, filter 0.5s ease, visibility 0s linear 0.5s;
+}
+
 /* 校門進出流量光流:平時低調呼吸,network 段增亮 */
 .flowLines path {
   fill: none;
@@ -450,6 +457,15 @@
 
 @keyframes flow-dash {
   to { stroke-dashoffset: -88; }
+}
+
+/* aiRing 週期 24、aiBeam 週期 14,88 都除不盡,各用週期整數倍才不會每次循環跳格 */
+@keyframes flow-dash-ring {
+  to { stroke-dashoffset: -96; }
+}
+
+@keyframes flow-dash-beam {
+  to { stroke-dashoffset: -84; }
 }
 
 /* 教室屋頂座位(=整班機器):S4 由 scrub 逐排點亮 fill */
@@ -599,7 +615,7 @@
   stroke-width: 1.4;
   stroke-dasharray: 14 10;
   opacity: 0.4;
-  animation: flow-dash 5s linear infinite;
+  animation: flow-dash-ring 5s linear infinite;
 }
 
 .aiRingFront {
@@ -613,7 +629,7 @@
   stroke-width: 1.6;
   stroke-dasharray: 6 8;
   opacity: 0.5;
-  animation: flow-dash 1.2s linear infinite;
+  animation: flow-dash-beam 1.2s linear infinite;
 }
 
 .aiBeamWin {
@@ -1187,6 +1203,8 @@
 
 .valignBottom {
   align-items: flex-end;
+  /* 頂端也要讓開固定頂列,否則卡片高於可用高度時會鑽到按鈕底下 */
+  padding-top: 72px;
   padding-bottom: 9vh;
 }
 
@@ -1715,8 +1733,10 @@
   align-items: center;
   gap: $spacing-16;
   /* 標題＋瀏覽器框＋分頁要塞進固定頂列下方的一個視窗高:寬度同時受視窗高度限制(影片 16:10,
-     其餘約 330px 是頂列、標題、網址列、分頁與間距);上方 margin 讓置中的面板讓開頂列 */
-  width: min(1080px, 92vw, calc((100vh - 330px) * 1.6));
+     其餘約 330px 是頂列、標題、網址列、分頁與間距);上方 margin 讓置中的面板讓開頂列。
+     依高度的那一項加 480px 下限:橫放手機寬度多半超過 768px、走不到行動版的 100%,
+     可視高度只有 340 至 430px 時,沒有下限會算到約 100px 甚至負值被截成 0 */
+  width: min(1080px, 92vw, max(480px, calc((100vh - 330px) * 1.6)));
   margin-top: 48px;
 }
 
@@ -1834,6 +1854,73 @@
 @media (max-height: 820px) and (min-width: 768px) {
   .demoTab span { display: none; }
   .demoTitle { font-size: 24px; }
+}
+
+/* 橫放手機等矮視窗(高 500px 以下、寬 768px 以上):直排的標題＋瀏覽器框＋分頁塞不下
+   一個視窗高,480px 下限只保住寬度,標題與分頁還是會溢出頂列或視窗底部。
+   改左右兩欄:標題隱藏,左邊瀏覽器框、右邊四個分頁直排;寬度依剩下的可用高度
+   反推(瀏覽器框高＝網址列 36px＋邊框 2px＋影片高,影片 16:10),上方 56px
+   讓開固定頂列,瀏覽器框寬至少 300px,四個分頁都落在頂列下方到視窗底部之間 */
+@media (max-height: 500px) and (min-width: 768px) {
+  .demo {
+    flex-direction: row;
+    align-items: stretch;
+    align-self: flex-start;
+    box-sizing: border-box;
+    width: min(92vw, calc((100dvh - 94px) * 1.6 + 212px));
+    max-height: calc(100dvh - 56px);
+    margin-top: 56px;
+    gap: 12px;
+  }
+
+  .demoTitle { display: none; }
+
+  .browser {
+    flex: 1 1 0;
+    min-width: 300px;
+  }
+
+  .demoTabs {
+    display: flex;
+    flex: 0 0 200px;
+    flex-direction: column;
+    width: auto;
+    gap: 8px;
+  }
+
+  .demoTab {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+    justify-content: center;
+    min-height: 0;
+    padding: 8px 12px;
+
+    span { display: none; }
+  }
+}
+
+/* 矮視窗:network 兩張卡直排約 590px,加上底部留白會超過 640px 左右的可用高度,
+   頂端鑽到固定頂列底下。改並排、縮小卡片內距並收緊底部留白,高度改由較高的一張卡決定 */
+@media (max-height: 760px) and (min-width: 768px) {
+  .valignBottom {
+    padding-top: 72px;
+    padding-bottom: 24px;
+  }
+
+  section[data-section="network"] .hudCol {
+    flex-direction: row;
+    width: min(840px, 92vw);
+    gap: 12px;
+  }
+
+  section[data-section="network"] .hudCard {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: $spacing-16;
+  }
+
+  section[data-section="network"] .sectionDesc { margin-bottom: $spacing-8; }
 }
 
 .demoTabProgress {
@@ -2111,6 +2198,25 @@ $focus-map: (
   .roofBox .faceEast { fill: #bac8de; }
   .wall .faceTop { fill: #c9d5e9; }
 
+  /* 道具自己的頂面／框線不吃上面的通用日間色:申請單、VM、AI 柱、玻璃範本、
+     核心、快照分身與車輛維持各自顏色(通用規則權重較高,這裡排在後面壓回來) */
+  .pkPending polygon { fill: var(--landing-pending); stroke: rgba(10, 14, 24, 0.45); }
+  .pkApproved polygon { fill: var(--landing-approve); stroke: rgba(10, 14, 24, 0.45); }
+  .aiVm polygon { fill: var(--landing-approve); stroke: rgba(10, 14, 24, 0.45); }
+  .aiBar polygon { stroke: rgba(230, 220, 255, 0.35); }
+  .aiBar .faceTop { fill: #cbbcff; }
+  .aiBarWin .faceTop { fill: #d4fff0; }
+  .lcTemplate polygon { stroke: var(--landing-flow-in); }
+  .lcTemplate .faceTop { fill: rgba(43, 125, 224, 0.28); }
+  .lcCore polygon { fill: var(--landing-flow-in); stroke: rgba(10, 14, 24, 0.4); }
+  .lcGhostBox polygon { fill: rgba(31, 158, 107, 0.08); stroke: var(--landing-approve); stroke-dasharray: 3 3; }
+  .car polygon { stroke: rgba(10, 14, 24, 0.5); }
+  .car .faceTop { fill: #56719f; }
+  .carCab .faceTop { fill: #b9d0f2; }
+  .carBlue .faceTop { fill: #4d6cae; }
+  .carPurple .faceTop { fill: #6d5a92; }
+  .carTeal .faceTop { fill: #47797a; }
+
   .shadow { fill: rgba(40, 62, 105, 0.22); }
   .rim { stroke: rgba(255, 255, 255, 0.85); }
 
@@ -2180,6 +2286,13 @@ $focus-map: (
   .fwPost .faceTop { fill: #aebbd6; }
   .fwCurtain { fill: rgba(43, 125, 224, 0.12); }
   .fwShield path:first-child { fill: rgba(255, 255, 255, 0.75); }
+
+  /* 防火牆拓撲小圖:固定深色底換成淺底,圖示線條才看得見;
+     hub 排在 node 後面(權重相同時後者勝),盾牌勾勾改深藍才不會淡掉 */
+  .topoNode { fill: #e6eefb; stroke: rgba(84, 113, 191, 0.45); }
+  .topoHub { fill: #c7d8f2; }
+  .topoShieldTick { stroke: var(--landing-glow); }
+  .topoBlockBadge circle { fill: #ffffff; }
 
   /* 文字陰影換成淡的日光暈 */
   .heroKicker, .heroSub, .scrollHint, .outroNote, .outro .footer { text-shadow: 0 2px 12px rgba(255, 255, 255, 0.65); }
@@ -2253,6 +2366,32 @@ $focus-map: (
   }
 }
 
+/* 400px 以下(360 至 375px 的手機):上面那組尺寸對日文聯繫鈕「お問い合わせ」不夠,
+   品牌、按鈕字級與間距再收一截,讓聯繫鈕不被固定頂列切到畫面外 */
+@media (max-width: 400px) {
+  .topBar {
+    gap: 6px;
+    padding: 10px;
+  }
+
+  .brand {
+    font-size: 15px;
+    letter-spacing: 0.06em;
+  }
+
+  .topActions { gap: 4px; }
+
+  .langBtn {
+    padding: 3px 6px;
+    font-size: 12px;
+  }
+
+  .topContact {
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .scrollHintBar,
   .tCursor,
@@ -2302,3 +2441,9 @@ $focus-map: (
 
 /* 日間的黑板預設色寫在日間區塊(權重同段落連動規則且較後),classroom 段亮起要再蓋回來 */
 .landing[data-mode="day"][data-active="classroom"] .classBoard { fill: #2f66d0; }
+
+/* 日間＋運鏡關閉:座位仍要亮滿(日間 .seat 權重高於 .noMotion .seat,補一條同時帶兩條件的規則) */
+.landing[data-mode="day"].noMotion .seat { fill: #b7d3ff; }
+
+/* 日間＋network 段:光幕增亮到 0.2(權重與日間 .fwCurtain 相同,靠後寫勝出) */
+.landing[data-mode="day"][data-active="network"] .fwCurtain { fill: rgba(43, 125, 224, 0.2); }

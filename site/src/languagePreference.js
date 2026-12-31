@@ -24,7 +24,7 @@ export function rememberLanguageChoice(code) {
 export function languageRedirectScript() {
   const paths = Object.fromEntries(LANGUAGES.map((lang) => [lang.code, lang.path]));
   return `(function(){
-if(/bot|crawl|spider|slurp/i.test(navigator.userAgent))return;
+if(/bot|crawl|spider|slurp|google-|googleother|feedfetcher-google/i.test(navigator.userAgent))return;
 var paths=${JSON.stringify(paths)};
 var chosen=null;try{chosen=localStorage.getItem(${JSON.stringify(LANGUAGE_STORAGE_KEY)})}catch(e){}
 var lang=paths[chosen]?chosen:null;

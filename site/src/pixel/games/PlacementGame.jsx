@@ -7,7 +7,7 @@ import { useEmit } from "./useEmit";
 
 const START = [
   { node: "pve-01", load: 35, gpu: false },
-  { node: "pve-02", load: 58, gpu: false },
+  { node: "pve-02", load: 58, gpu: true },
   { node: "pve-03", load: 70, gpu: true },
 ];
 /* 各課程的需求：吃多少負載、要不要 GPU */
@@ -27,19 +27,19 @@ function scoreOf(node, course) {
 }
 
 /* AI 建議一個字一個字打出來 */
-function useTypewriter(text, instant = false) {
+function useTypewriter(text) {
   const [n, setN] = useState(0);
   useEffect(() => {
     setN(0);
     if (!text) return undefined;
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (reduce || instant) {
+    if (reduce) {
       setN(text.length);
       return undefined;
     }
     const id = window.setInterval(() => setN((v) => (v >= text.length ? v : v + 1)), 28);
     return () => window.clearInterval(id);
-  }, [text, instant]);
+  }, [text]);
   return text.slice(0, n);
 }
 
@@ -47,15 +47,14 @@ function useTypewriter(text, instant = false) {
  * 第 2 關：AI 助手＋排程，照實際系統分成兩件事：
  *   AI 助手：跟它說需求（選一句），推薦範本與規格、幫你填好申請單（實際是右下角的 AI 助手）；
  *   放哪一台不是 AI：核准時由排程依各主機的 CPU、記憶體、磁碟與負載評分挑最空的那台。
- * 按「模擬變忙」讓某台主機負載升高（示範用，實際沒有這個按鈕），看下一次會改放別台就過關。
- * preview：示意畫面，已選好「Python 程式入門」、標出會放的主機。
+ * 按「模擬變忙」讓某台主機負載升高（示範用，實際沒有這個按鈕），看下一次會改放別台。
  */
-export default function PlacementGame({ onWin, onEvent, preview = false }) {
+export default function PlacementGame({ onEvent }) {
   const emit = useEmit(onEvent);
   const { t } = useTranslation("pixel");
-  const [course, setCourse] = useState(preview ? "python" : null);
+  const [course, setCourse] = useState(null);
   const [nodes, setNodes] = useState(START);
-  const won = useRef(false);
+  const movedSent = useRef(false);
   const firstBest = useRef(null);
 
   const scored = nodes.map((n) => ({ ...n, result: scoreOf(n, course) }));
@@ -63,21 +62,25 @@ export default function PlacementGame({ onWin, onEvent, preview = false }) {
     ? scored.reduce((a, b) => ((b.result?.score ?? 0) > (a.result?.score ?? 0) ? b : a))
     : null;
   const bestNode = best && best.result.score > 0 ? best.node : null;
-  const typed = useTypewriter(course ? t(`placement.courses.${course}.rec`) : "", preview);
+  const typed = useTypewriter(course ? t(`placement.courses.${course}.rec`) : "");
 
   useEffect(() => {
     if (!bestNode) return;
-    if (firstBest.current === null) firstBest.current = bestNode;
-    else if (firstBest.current !== bestNode && !won.current) {
-      won.current = true;
-      onWin?.();
+    // firstBest 記的是哪個課程的第一台最佳主機：換課程就以目前最佳主機重設，
+    // 同一個課程時保留下來，之後換台才算「改放別台」。不靠 pick() 清空，
+    // 否則最佳主機沒變時 effect 不重跑、firstBest 會停在 null。
+    if (firstBest.current?.course !== course) {
+      firstBest.current = { course, node: bestNode };
+      return;
+    }
+    if (firstBest.current.node !== bestNode && !movedSent.current) {
+      movedSent.current = true;
       emit("moved");
     }
-  }, [bestNode, onWin]);
+  }, [bestNode, course]);
 
   const pick = (id) => {
     setCourse(id);
-    firstBest.current = null;
     emit("course", id);
   };
   const addLoad = (node) =>
