@@ -2048,7 +2048,17 @@ class RelayKeepAliveResponse(Response):
                 result, observation, self.queue, self.response_deadline, owner
             )
             sse_error = observation.stream and isinstance(delivered, RelayResponse)
-            await delivered(scope, receive, _body_only(send, sse=sse_error))
+            await delivered(
+                scope,
+                receive,
+                _body_only(
+                    send,
+                    sse=sse_error,
+                    status_code=delivered.status_code
+                    if isinstance(delivered, RelayResponse)
+                    else None,
+                ),
+            )
         except (asyncio.CancelledError, OSError, ClientDisconnect):
             if delivered is None:
                 observation.record_status = "cancelled"
@@ -2083,8 +2093,36 @@ class RelayKeepAliveResponse(Response):
             )
 
 
+def _sse_error_body(body: bytes, status_code: int | None) -> bytes:
+    """保活後已回 200，錯誤只能放在 SSE 事件裡：把原始狀態碼補進 error 物件，
+    前端才分得清限流（429）與請求被拒（4xx）。非錯誤 JSON 時原樣送出。"""
+    if (
+        not isinstance(status_code, int)
+        or isinstance(status_code, bool)
+        or not 400 <= status_code <= 599
+    ):
+        return body
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return body
+    if not isinstance(payload, dict):
+        return body
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return body
+    try:
+        return json.dumps(
+            {**payload, "error": {**error, "status": status_code}},
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError):
+        return body
+
+
 def _body_only(
-    send: Any, *, sse: bool
+    send: Any, *, sse: bool, status_code: int | None = None
 ) -> Callable[[Mapping[str, Any]], Awaitable[None]]:
     """接手已送出 200 的回應：略過第二次 response.start；stream 的錯誤包成 SSE 事件。"""
 
@@ -2092,7 +2130,10 @@ def _body_only(
         if message["type"] == "http.response.start":
             return
         if sse and message["type"] == "http.response.body" and message.get("body"):
-            message = {**message, "body": b"data: " + message["body"] + b"\n\n"}
+            message = {
+                **message,
+                "body": b"data: " + _sse_error_body(message["body"], status_code) + b"\n\n",
+            }
         await send(message)
 
     return forward

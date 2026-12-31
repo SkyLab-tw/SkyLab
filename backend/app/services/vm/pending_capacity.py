@@ -981,7 +981,8 @@ def preplace_storage(
     GPU move 指定的 pool，讓兩筆原本都放得下的預留被誤判放不下。
     規格調整的磁碟增量位置固定在主磁碟所在的儲存區，扣不下時把那個
     pool 視為已滿（記 ERROR、不拋錯、不改扣別的 pool），後續檢查才不會
-    看到虛假的剩餘空間。
+    看到虛假的剩餘空間。主磁碟所在的儲存區不在納管清單裡時（pool 不存在）
+    沒有可以標記的 pool，直接略過不記 ERROR。
     """
     ordered = sorted(
         machines,
@@ -1026,6 +1027,13 @@ def preplace_storage(
                         disk_gb=disk_gb,
                     )
                 )
+            # 主磁碟在沒有納管的儲存上時，納管清單裡沒有這個 pool，
+            # 沒有可以標記的對象，直接略過，不記誤導的 ERROR。
+            if not any(
+                pool.storage == machine.target_storage
+                for pool in pools_by_node.get(machine.node, [])
+            ):
+                continue
             # 規格調整的磁碟增量只能擴原本的主磁碟，位置固定：扣不下就把
             # 該 pool 視為已滿，不改扣別的 pool，也不中斷整個帳本。
             logger.error(

@@ -25,6 +25,8 @@ from app.ai.teacher_judge.proposal_rules import (
     normalized_title_key,
 )
 from app.ai.teacher_judge.proposal_tool_calls import (
+    _STAGED_REVISIT_ERROR,
+    _UNKNOWN_TOOL_ERROR,
     LoopState,
     function_choice,
     normalize_tool_calls,
@@ -83,16 +85,6 @@ _PENDING_ERROR_INSTRUCTION = (
 # 剩餘額度低於此值時，工具呼叫或 JSON 回覆幾乎必然被截斷成 502；
 # 此時直接以已取得的 staged_ops／原文收尾，而不是再發一個注定失敗的請求。
 _MIN_REMAINING_TOKENS = 256
-
-_UNKNOWN_TOOL_ERROR = (
-    "工具「{name}」不存在。可用工具只有 list_checklist、get_checklist_item、"
-    "create_checklist_item、edit_checklist_item；最終回覆請直接在 content 輸出 JSON，不要呼叫工具。"
-)
-
-_STAGED_REVISIT_ERROR = (
-    "本輪提案已建立，不需要再列出、讀取或修改；請停止呼叫工具，"
-    "下一則訊息不帶工具呼叫，直接在 content 依「最終回覆格式」輸出 JSON。"
-)
 
 _TRUNCATION_BATCH_INSTRUCTION = (
     "上一輪輸出達到上限被截斷，未被採用。請改為每一輪最多呼叫 3 個 "

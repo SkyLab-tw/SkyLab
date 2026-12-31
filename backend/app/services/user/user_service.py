@@ -46,7 +46,10 @@ from app.schemas import (
 )
 from app.services.user import audit_service
 from app.services.user.password_policy import ensure_password_complexity
-from app.services.user.registration_policy_service import get_policy
+from app.services.user.registration_policy_service import (
+    get_policy,
+    get_stored_policy,
+)
 from app.utils import generate_new_account_email, send_email
 
 logger = logging.getLogger(__name__)
@@ -348,6 +351,20 @@ def create_user(
 
 def register_user(*, session: Session, user_in: UserRegister) -> User:
     if not get_policy(session).signup_enabled:
+        if get_stored_policy(session).signup_enabled:
+            # 存檔是開啟、執行期卻被遮罩成關閉：不是管理員關掉的，是寄信
+            # 或 Turnstile 前提之後不成立。記 ERROR 指出缺哪個前提，否則
+            # 註冊設定只看到開關變成關閉、找不到原因。
+            missing = []
+            if not settings.emails_enabled:
+                missing.append("email delivery")
+            if settings.ENVIRONMENT != "local" and not settings.turnstile_enabled:
+                missing.append("Turnstile")
+            logger.error(
+                "Registration rejected although signup is enabled in the stored "
+                "policy: prerequisite(s) not met: %s",
+                ", ".join(missing) if missing else "unknown prerequisite",
+            )
         raise BadRequestError(t("user.registrationDisabled"))
     existing = user_repo.get_user_by_email(session=session, email=user_in.email)
     if existing and (
@@ -724,7 +741,7 @@ def request_email_change(
         algorithm=security.ALGORITHM,
     )
     link = (
-        f"{settings.FRONTEND_HOST.rstrip('/')}/verify-email-change?token={quote(token)}"
+        f"{settings.FRONTEND_HOST.rstrip('/')}/verify-email-change#token={quote(token)}"
     )
     safe_link = escape(link, quote=True)
     old_email = current_user.email
@@ -865,6 +882,9 @@ def complete_onboarding(*, session: Session, current_user: User) -> User:
 def update_password(
     *, session: Session, current_password: str, new_password: str, current_user: User
 ) -> None:
+    # LDAP 帳號的密碼歸目錄管，寫入本地雜湊登不進去卻會作廢既有登入
+    if current_user.auth_source == "ldap":
+        raise BadRequestError(t("user.ldapPasswordLocked"))
     verified, _ = verify_password(current_password, current_user.hashed_password)
     if not verified:
         raise BadRequestError(t("user.incorrectPassword"))

@@ -1973,6 +1973,36 @@ def test_set_auto_stop_outside_window_uses_practice_quota(autostop_env) -> None:
     assert calls[0]["auto_stop_at"] == NOW + timedelta(hours=3)
 
 
+def test_set_auto_stop_clamps_practice_quota_to_approved_window_end(
+    autostop_env,
+) -> None:
+    """核准時段只剩 30 分鐘時，練習時段的自動關機不能排到時段結束之後。"""
+    state, calls = autostop_env
+    state["request"] = SimpleNamespace(
+        next_window_start=None,
+        next_window_end=None,
+        end_at=NOW + timedelta(minutes=30),
+    )
+    resource_service._set_auto_stop_for_user_start(session=FakeSession(), vmid=1)
+    assert calls[0]["auto_stop_reason"] == "practice_quota"
+    assert calls[0]["auto_stop_at"] == NOW + timedelta(minutes=30)
+
+
+def test_set_auto_stop_keeps_practice_quota_when_window_end_is_farther(
+    autostop_env,
+) -> None:
+    """核准時段比練習時段還長時，自動關機仍是現在加練習時數。"""
+    state, calls = autostop_env
+    state["request"] = SimpleNamespace(
+        next_window_start=None,
+        next_window_end=None,
+        end_at=NOW + timedelta(hours=5),
+    )
+    resource_service._set_auto_stop_for_user_start(session=FakeSession(), vmid=1)
+    assert calls[0]["auto_stop_reason"] == "practice_quota"
+    assert calls[0]["auto_stop_at"] == NOW + timedelta(hours=3)
+
+
 def test_set_auto_stop_skips_practice_quota_for_admin_or_teacher_owner(
     autostop_env,
 ) -> None:

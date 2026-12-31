@@ -108,6 +108,44 @@ def test_signup_outside_local_requires_real_smtp() -> None:
         )
 
 
+def test_mailcatcher_counts_as_no_mail_outside_local(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="app.core.config"):
+        configured = Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            ENVIRONMENT="staging",
+            SMTP_HOST="mailcatcher",
+            EMAILS_FROM_EMAIL="noreply@example.com",
+            **_REQUIRED,
+        )
+    assert configured.emails_enabled is False
+    assert any(
+        record.levelno == logging.WARNING and "mailcatcher" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_mailcatcher_is_enabled_in_local() -> None:
+    configured = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        ENVIRONMENT="local",
+        SMTP_HOST="mailcatcher",
+        EMAILS_FROM_EMAIL="noreply@example.com",
+        **_REQUIRED,
+    )
+    assert configured.emails_enabled is True
+
+
+def test_real_smtp_host_is_enabled_outside_local() -> None:
+    configured = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        ENVIRONMENT="staging",
+        SMTP_HOST="smtp.example.com",
+        EMAILS_FROM_EMAIL="noreply@example.com",
+        **_REQUIRED,
+    )
+    assert configured.emails_enabled is True
+
+
 def test_default_secret_warns_in_local() -> None:
     with pytest.warns(UserWarning, match="POSTGRES_PASSWORD"):
         Settings(  # type: ignore[call-arg]

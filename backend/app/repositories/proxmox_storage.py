@@ -45,6 +45,7 @@ def upsert_storages(
     session: Session,
     storages: list[dict],
     scope_node_names: set[str] | None = None,
+    shared_settings_node_names: set[str] | None = None,
 ) -> list[ProxmoxStorage]:
     """
     同步 Storage 清單到資料庫。
@@ -55,6 +56,11 @@ def upsert_storages(
 
     ``scope_node_names`` 有值時，只在這些節點的範圍內比對與刪除
     （單一連線同步時不可動到其他連線的 Storage）。
+
+    ``shared_settings_node_names`` 有值時，新建共享列要沿用的使用者設定
+    改從這個範圍的既有共享列查詢（通常是整條連線的節點，包含這次讀不到
+    storage 的節點）；只影響沿用來源，不影響比對與刪除的
+    ``scope_node_names`` 範圍。未傳時沿用 ``scope_node_names`` 內的既有列。
     """
     stmt = select(ProxmoxStorage)
     if scope_node_names is not None:
@@ -66,8 +72,28 @@ def upsert_storages(
 
     # 共享儲存是同一份實體儲存：新節點上的同名共享列要沿用同叢集既有
     # 共享列的使用者設定，否則停用的共享儲存會在新節點上變回啟用。
+    # 讀不到 storage 的節點不在比對範圍內時，沿用來源仍要看得到它
+    # 既有的共享列，否則新節點的同名列會用預設值建立。
+    shared_source = existing_all
+    if shared_settings_node_names:
+        shared_stmt = (
+            select(ProxmoxStorage)
+            .where(ProxmoxStorage.is_shared == True)  # noqa: E712
+            .where(ProxmoxStorage.node_name.in_(shared_settings_node_names))  # type: ignore[attr-defined]
+        )
+        shared_rows = list(session.exec(shared_stmt).all())
+        seen_keys: set[tuple[str, str]] = set()
+        merged: list[ProxmoxStorage] = []
+        for row in sorted(
+            existing_all + shared_rows, key=lambda s: s.node_name
+        ):
+            key = (row.node_name, row.storage)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                merged.append(row)
+        shared_source = merged
     shared_settings_by_name: dict[str, tuple[bool, str, int]] = {}
-    for existing in sorted(existing_all, key=lambda s: s.node_name):
+    for existing in sorted(shared_source, key=lambda s: s.node_name):
         if existing.is_shared and existing.storage not in shared_settings_by_name:
             shared_settings_by_name[existing.storage] = (
                 existing.enabled,

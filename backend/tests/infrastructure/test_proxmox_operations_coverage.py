@@ -1188,7 +1188,7 @@ def test_get_ip_address_propagates_upstream_errors(api: MagicMock) -> None:
             {"cores": 1, "rootfs": "local-lvm:subvol-101,size=1.5T"},
             {"cpu": 1, "memory": None, "disk": 1536},
         ),
-        # cpus 只是舊相容退路：真實容器設定沒有這個欄位時才看它。
+        # 真實容器設定沒有 cpus；這裡只確認舊資料帶 cpus 時仍讀得到。
         (
             "lxc",
             {"cpus": 3, "rootfs": "local-lvm:subvol-101,size=8G"},

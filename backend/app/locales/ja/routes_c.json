@@ -1,5 +1,6 @@
 {
   "desktop.device_code_not_found": "デバイスコードが見つからないか、期限切れです",
+  "desktop.device_code_unavailable": "デバイスコードサービスは一時的に利用できません。しばらくしてから再試行してください",
   "desktop.device_code_expired": "デバイスコードの有効期限が切れました",
   "desktop.installer_not_found": "デスクトップクライアントのインストーラーが見つかりません。DESKTOP_CLIENT_DOWNLOAD_URL を設定するか、backend/app/static/downloads/ に配置してください。",
   "course_env.not_found": "コース環境が見つかりません",
@@ -17,7 +18,7 @@
   "course_env.version_not_found": "コース環境のバージョンが見つかりません",
   "course_env.published_immutable": "公開済みのコースバージョンは変更できません。新しいバージョンを作成してください",
   "course_env.only_draft_publishable": "下書きバージョンのみ公開できます",
-  "course_env.delete_blocked": "削除できません：{reasons}。クイック演習での提供をやめるには、適用方法を「正規コースのみに使用」に変更してください。",
+  "course_env.delete_blocked": "削除できません：{reasons}。クイック練習での提供をやめるには、適用方法を「正規コースのみに使用」に変更してください。",
   "course_env.reason_classes_using": "{count} 件のクラスが使用中",
   "course_env.reason_sessions_using": "{count} 件のクイック練習記録が参照中",
   "course_env.reason_separator": "；",

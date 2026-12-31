@@ -83,9 +83,15 @@ def _redact_referer(value: str) -> str:
 
 
 def test_error_page_retry_reloads_current_url() -> None:
-    # 空 href 重新載入目前網址，保留路徑與查詢字串（如重設密碼的 token、
-    # 資源詳情的 ?tab=）；固定指向首頁會把這些全部丟掉。
-    assert '<a class="retry" href="">重新整理</a>' in _ERROR_PAGE
+    # 空 href 解析後只留路徑與查詢字串，會丟掉 # 片段，而重設密碼與
+    # 註冊驗證的 token 就放在 # 後面；所以用 location.reload() 保留
+    # 完整網址（含 # 與 ?tab= 等查詢字串），href="" 只留給停用
+    # JavaScript 的情況。固定指向首頁會把這些全部丟掉。
+    assert (
+        '<a class="retry" href="" onclick="location.reload(); return false;">重新整理</a>'
+        in _ERROR_PAGE
+    )
+    assert 'onclick="location.reload(); return false;"' in _ERROR_PAGE
     assert 'href="/"' not in _ERROR_PAGE
     assert "<script" not in _ERROR_PAGE.lower()
 

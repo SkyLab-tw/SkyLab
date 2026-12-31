@@ -100,13 +100,7 @@ def _node_alert(connection_id: int | None = None) -> AlertEvent:
     )
 
 
-def test_notify_admins_logs_failed_email(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        alert_service,
-        "list_active_admin_emails",
-        lambda _s: ["ok@example.com", "bad@example.com"],
-    )
-    monkeypatch.setattr(alert_service, "_connection_names", lambda _s: {1: "lab"})
+def test_send_alert_emails_logs_failed_email(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         alert_service, "settings", SimpleNamespace(emails_enabled=True)
     )
@@ -125,21 +119,21 @@ def test_notify_admins_logs_failed_email(monkeypatch: pytest.MonkeyPatch) -> Non
         "exception",
         lambda msg, *a, **k: exceptions.append((msg, a)),
     )
-    alert_service._notify_admins(object(), [_alert(1)])  # type: ignore[arg-type]
+    # 失敗的收件人放第一位：寄信迴圈不可因第一封失敗就停下，
+    # 後面的收件人仍要收到信。
+    alert_service._send_alert_emails(
+        ["bad@example.com", "ok@example.com"],
+        [alert_service._alert_email_payload(_alert(1), {1: "lab"})],
+    )
     assert sent == [("ok@example.com", "[SkyLab 警告] 100 cpu 95%（lab）")]
     assert exceptions == [
         ("Failed to send alert email to %s for %s/%s", ("bad@example.com", "100", "cpu"))
     ]
 
 
-def test_notify_admins_skips_when_email_not_configured(
+def test_send_alert_emails_skips_when_email_not_configured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        alert_service,
-        "list_active_admin_emails",
-        lambda _s: ["admin@example.com"],
-    )
     monkeypatch.setattr(
         alert_service, "settings", SimpleNamespace(emails_enabled=False)
     )
@@ -149,10 +143,38 @@ def test_notify_admins_skips_when_email_not_configured(
     monkeypatch.setattr(
         alert_service.logger, "error", lambda msg, *a, **k: errors.append((msg, a))
     )
-    alert_service._notify_admins(object(), [_alert(1)])  # type: ignore[arg-type]
+    alert_service._send_alert_emails(
+        ["admin@example.com"],
+        [alert_service._alert_email_payload(_alert(1), {})],
+    )
     assert sent == []
     assert len(errors) == 1
     assert "not configured" in errors[0][0]
+
+
+def test_send_alert_emails_escapes_html(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        alert_service, "settings", SimpleNamespace(emails_enabled=True)
+    )
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(alert_service, "send_email", lambda **kw: sent.append(kw))
+    alert = AlertEvent(
+        scope=AlertScope.vm,
+        target="100<b>",
+        metric=AlertMetric.cpu,
+        value=95.0,
+        threshold=90.0,
+        message="<script>alert(1)</script> & boom",
+        created_at=NOW,
+    )
+    alert_service._send_alert_emails(
+        ["admin@example.com"],
+        [alert_service._alert_email_payload(alert, {})],
+    )
+    assert len(sent) == 1
+    assert "&lt;script&gt;alert(1)&lt;/script&gt; &amp; boom" in sent[0]["html_content"]
+    assert "100&lt;b&gt;" in sent[0]["html_content"]
+    assert "<script>" not in sent[0]["html_content"]
 
 
 def test_acknowledge_alert_returns_public(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -73,7 +73,7 @@ def test_shipped_configs_validate_with_both_routes(monkeypatch, name) -> None:
     }
 
 
-def test_shipped_system_ai_config_does_not_hardcode_node_gpu_counts(
+def test_shipped_system_ai_config_has_no_backend_node_gpu_map(
     monkeypatch,
 ) -> None:
     # 進版控的共用設定不能寫死某一台節點的 GPU 數，否則節點名稱恰好相同
@@ -82,7 +82,35 @@ def test_shipped_system_ai_config_does_not_hardcode_node_gpu_counts(
         system_config, "CONFIG_FILE", system_config.BACKEND_ROOT / "config" / "system-ai.json"
     )
     config = system_config.load_system_ai_config()
-    assert config.template_recommendation.backend_node_gpu_map == {}
+    assert "backend_node_gpu_map" not in config.template_recommendation.model_dump()
+
+
+def test_legacy_backend_node_gpu_map_is_ignored_with_a_warning(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    # 已部署的設定檔還留著已停用的 backend_node_gpu_map 時，啟動不能失敗；
+    # 欄位要被忽略、其餘設定照常生效，並記一則 WARNING。
+    import logging
+
+    payload = {
+        "template_recommendation": {
+            "backend_node_gpu_map": {"pve": 1},
+            "vllm": {"temperature": 0.3},
+        }
+    }
+    with caplog.at_level(logging.WARNING, logger="app.ai.system_config"):
+        config = _load(payload, monkeypatch, tmp_path)
+    assert config.template_recommendation.vllm_non_thinking.temperature == 0.3
+    assert "backend_node_gpu_map" not in config.template_recommendation.model_dump()
+    assert any(
+        record.levelno == logging.WARNING
+        and "backend_node_gpu_map" in record.getMessage()
+        for record in caplog.records
+    )
+    # 直接驗證模型時也要一樣容忍舊欄位。
+    with caplog.at_level(logging.WARNING, logger="app.ai.system_config"):
+        direct = system_config.SystemAIConfig.model_validate(payload)
+    assert direct.template_recommendation.vllm_non_thinking.temperature == 0.3
 
 
 def test_assistant_section_is_untouched_by_routes() -> None:

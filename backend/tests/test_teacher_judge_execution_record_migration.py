@@ -14,12 +14,41 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
 
-def test_postgresql_execution_records_backfill_and_reversible_results() -> None:
+def _require_test_database_url() -> str:
     destination = os.getenv("TEACHER_JUDGE_TEST_DATABASE_URL")
-    if not destination:
-        pytest.skip(
-            "Set TEACHER_JUDGE_TEST_DATABASE_URL to an isolated PostgreSQL test DB"
+    if destination:
+        return destination
+    if os.environ.get("CI", "").lower() in {"1", "true", "yes"}:
+        # CI 沒有這個變數等於這些 PostgreSQL 測試根本沒被驗證，不能靜默略過；
+        # CI 環境必須設定 TEACHER_JUDGE_TEST_DATABASE_URL 指向隔離的測試資料庫。
+        pytest.fail(
+            "TEACHER_JUDGE_TEST_DATABASE_URL is not set in CI; set it to an "
+            "isolated PostgreSQL test DB so these tests actually run"
         )
+    pytest.skip(
+        "Set TEACHER_JUDGE_TEST_DATABASE_URL to an isolated PostgreSQL test DB"
+    )
+    raise AssertionError("pytest.skip should have raised")
+
+
+def test_test_database_url_fails_in_ci_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TEACHER_JUDGE_TEST_DATABASE_URL", raising=False)
+    monkeypatch.setenv("CI", "true")
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        _require_test_database_url()
+    assert "TEACHER_JUDGE_TEST_DATABASE_URL" in str(excinfo.value)
+
+
+def test_test_database_url_skips_locally_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TEACHER_JUDGE_TEST_DATABASE_URL", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    with pytest.raises(pytest.skip.Exception) as excinfo:
+        _require_test_database_url()
+    assert "TEACHER_JUDGE_TEST_DATABASE_URL" in str(excinfo.value)
+
+
+def test_postgresql_execution_records_backfill_and_reversible_results() -> None:
+    destination = _require_test_database_url()
     url = sa.engine.make_url(destination)
     assert url.host in {"127.0.0.1", "localhost"} and (url.database or "").endswith(
         "_test"
@@ -236,11 +265,7 @@ def test_postgresql_runtime_writes_canonical_targets_and_batch_lifecycle(
     from app.models.teacher_judge_script_run import TeacherJudgeScriptRun
     from app.models.teacher_judge_session import TeacherJudgeSession
 
-    destination = os.getenv("TEACHER_JUDGE_TEST_DATABASE_URL")
-    if not destination:
-        pytest.skip(
-            "Set TEACHER_JUDGE_TEST_DATABASE_URL to a migrated isolated PostgreSQL test DB"
-        )
+    destination = _require_test_database_url()
     url = sa.engine.make_url(destination)
     assert url.host in {"127.0.0.1", "localhost"} and (url.database or "").endswith(
         "_test"
@@ -327,7 +352,7 @@ def test_postgresql_runtime_writes_canonical_targets_and_batch_lifecycle(
                             "timestamp": "2026-10-14T00:00:00Z",
                             "platform": "linux",
                         },
-                        "checks": [],
+                        "checks": [{"id": "check", "title": "Check", "status": "pass"}],
                         "errors": [],
                     }
                 ),

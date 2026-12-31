@@ -518,11 +518,13 @@ def _send_alert_emails(
         if cluster:
             subject += f"（{cluster}）"
         cluster_line = f"叢集：{html_lib.escape(cluster)}<br/>" if cluster else ""
+        # message、目標與指標都來自節點／機器名稱等可編輯資料，未跳脫直接
+        # 放進 HTML 會被郵件軟體當成標籤解讀
         html = (
-            f"<p>{payload.message}</p>"
+            f"<p>{html_lib.escape(payload.message)}</p>"
             f"<p>{cluster_line}"
-            f"目標：{payload.scope} {payload.target}<br/>"
-            f"指標：{payload.metric}<br/>"
+            f"目標：{html_lib.escape(payload.scope)} {html_lib.escape(payload.target)}<br/>"
+            f"指標：{html_lib.escape(payload.metric)}<br/>"
             f"量測值：{payload.value:.1f}%（閾值 {payload.threshold:.0f}%）<br/>"
             f"時間：{payload.created_at:%Y-%m-%d %H:%M:%S %Z}</p>"
         )
@@ -536,22 +538,6 @@ def _send_alert_emails(
                     "Failed to send alert email to %s for %s/%s",
                     email, payload.target, payload.metric,
                 )
-
-
-def _notify_admins(session: Session, created: list[AlertEvent]) -> None:
-    emails = list_active_admin_emails(session)
-    if created and emails and not settings.emails_enabled:
-        logger.error(
-            "Email notifications are not configured; %d alert email(s) for "
-            "%d alert(s) were not sent",
-            len(emails) * len(created),
-            len(created),
-        )
-        return
-    names = _connection_names(session) if created else {}
-    _send_alert_emails(
-        emails, [_alert_email_payload(alert, names) for alert in created]
-    )
 
 
 def _alerts_for_evaluation(session: Session, *, since: datetime) -> list[AlertEvent]:

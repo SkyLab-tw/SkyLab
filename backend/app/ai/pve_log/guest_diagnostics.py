@@ -259,6 +259,17 @@ def _redact_authorization(match: re.Match[str]) -> str:
 
 
 def _redact_bearer_token(match: re.Match[str]) -> str:
+    # 後面緊接的只是一般英文單字、且整串少於 16 字元時，多半是
+    # systemd 目標名之類的正常文字（如「Basic System」），不是憑證；
+    # 其餘情況一律遮蔽，包括含數字或符號、或較長的未加引號值。
+    plain = match.groupdict().get("plain")
+    if (
+        plain is not None
+        and len(match.group(0)) < 16
+        and plain.isascii()
+        and plain.isalpha()
+    ):
+        return match.group(0)
     return f"{match.group(1)}{_redacted_value(match)}"
 
 

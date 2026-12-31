@@ -1,7 +1,7 @@
 """統一背景任務 (Jobs) 的 API schemas。
 
 聚合來自不同領域的「需要等待的任務」：
-- vm_request:     VM/LXC 開機申請 (vm_requests)
+- vm_request:     VM 申請 (vm_requests)
 - spec_change:    規格變更申請 (spec_change_requests)
 - deletion:       VM/LXC 刪除 (deletion_requests)
 - template:       機器範本任務 (task_records：轉換／克隆／刪除／更新循環)

@@ -1250,7 +1250,7 @@ def test_keep_stopped_rechecks_before_stopping_a_restored_machine(
     assert get_with_trashed(db, Resource, 133).trashed_at is None
 
 
-def test_admin_machine_list_leaves_out_trashed_vmids(
+def test_resource_repo_queries_separate_trashed_vmids(
     db: Session, student: User
 ) -> None:
     from app.repositories import resource as resource_repo

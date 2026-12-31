@@ -7,16 +7,14 @@ from fastapi import WebSocket
 from sqlmodel import Session
 
 from app.api.deps.auth import get_ws_current_user
-from app.api.websocket.utils import safe_close_websocket
-from app.core.db import engine, run_db_in_threadpool
-from app.core.request_context import (
-    RequestContext,
-    get_request_context,
-    resolve_language,
-    set_request_context,
+from app.api.websocket.utils import apply_ws_language as _apply_ws_language
+from app.api.websocket.utils import (
+    console_revalidation_watchdog,
+    console_still_authorized,
+    safe_close_websocket,
 )
+from app.core.db import engine, run_db_in_threadpool
 from app.exceptions import AppError
-from app.models import User
 from app.services.resource.access import require_resource_console_access
 from app.services.resource.terminal_session_manager import (
     DetachReason,
@@ -31,76 +29,36 @@ logger = logging.getLogger(__name__)
 _REVALIDATION_INTERVAL_SECONDS = 30.0
 
 
-def _apply_ws_language(websocket: WebSocket) -> None:
-    """網址帶 ``lang`` 時優先採用前端選的介面語言，而不是瀏覽器的 Accept-Language。
-
-    瀏覽器 WebSocket 不能自訂標頭；前端在連線網址帶上 ``i18n.language``，
-    這裡覆寫上下文後，後續的 ``t()``（關閉原因、權限訊息）才會用使用者選的語言。
-    沒帶 ``lang``（舊版前端）時維持原本的瀏覽器語言行為。
-    """
-    params = getattr(websocket, "query_params", None) or {}
-    lang = params.get("lang") if hasattr(params, "get") else None
-    if not lang:
-        return
-    current = get_request_context()
-    set_request_context(
-        RequestContext(
-            ip_address=current.ip_address,
-            user_agent=current.user_agent,
-            language=resolve_language(lang),
-            request_id=current.request_id,
-        )
-    )
-
-
 def _console_still_authorized(
     user_id: Any, token_version: int | None, vmid: int
 ) -> bool:
-    """用新的 DB session 重查使用者與主控台權限（比照 jobs 的每輪重查）。
-
-    使用者被刪除、停用、token 被撤銷（改密碼／重設 2FA）、被要求強制 2FA
-    卻尚未綁定，或 ``require_resource_console_access`` 不通過時回 False。
-    資料庫等非權限例外往外拋，由呼叫端記錄並下一輪再查，不可直接關線。
-    """
-    with Session(engine) as session:
-        try:
-            user = session.get(User, user_id)
-            if (
-                user is None
-                or not user.is_active
-                or (token_version is not None and user.token_version != token_version)
-                or (user.totp_required and not user.totp_enabled)
-            ):
-                return False
-            try:
-                require_resource_console_access(session=session, user=user, vmid=vmid)
-            except AppError:
-                return False
-            return True
-        finally:
-            session.rollback()
+    return console_still_authorized(
+        user_id,
+        token_version,
+        vmid,
+        session_factory=Session,
+        engine=engine,
+        require_console_access=require_resource_console_access,
+    )
 
 
 async def _revalidation_watchdog(
     websocket: WebSocket, *, user_id: Any, token_version: int | None, vmid: int
 ) -> None:
     """定期重驗證；不通過就以 1008 關閉，讓 ``attach`` 的讀取迴圈跟著結束。"""
-    while True:
-        await asyncio.sleep(_REVALIDATION_INTERVAL_SECONDS)
-        try:
-            authorized = await asyncio.to_thread(
-                _console_still_authorized, user_id, token_version, vmid
-            )
-        except Exception:
-            logger.exception("Terminal revalidation failed for LXC %s", vmid)
-            continue
-        if not authorized:
-            logger.info(
-                "Terminal connection for LXC %s closed: user is no longer authorized",
-                vmid,
-            )
-            await safe_close_websocket(websocket, code=1008, reason="Permission denied")
-            return
+    await console_revalidation_watchdog(
+        websocket,
+        user_id=user_id,
+        token_version=token_version,
+        vmid=vmid,
+        check=_console_still_authorized,
+        interval_seconds=_REVALIDATION_INTERVAL_SECONDS,
+        log=logger,
+        failure_message="Terminal revalidation failed for LXC %s",
+        closed_message=(
+            "Terminal connection for LXC %s closed: user is no longer authorized"
+        ),
+    )
 
 
 async def terminal_proxy(

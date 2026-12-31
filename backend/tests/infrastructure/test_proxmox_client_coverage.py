@@ -223,8 +223,9 @@ def test_connect_without_ha_nodes_uses_configured_host(
 
     assert (result, host, seen) == (fake, "10.0.0.1", ["10.0.0.1"])
     # 單機路徑也要把 session.request 換成連線錯誤包裝；
-    # 只比 __name__ 無法分辨（原本與包裝函式都叫 request）
-    assert fake._store["session"].request is not original_request
+    # bound method 每次取屬性都是新物件，is not 永遠成立，
+    # 要用 ==（未包裝時仍相等）才能分辨
+    assert fake._store["session"].request != original_request
 
 
 def test_connect_without_ha_nodes_wraps_session_for_connection_errors(

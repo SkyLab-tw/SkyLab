@@ -294,6 +294,61 @@ def test_reap_stale_task_records_marks_lost_tasks_failed() -> None:
             assert row.finished_at is None
 
 
+def test_reap_stale_task_records_finds_stale_task_behind_fresh_ones() -> None:
+    # 未逾時的任務排在前面時，查詢的篩選條件與 limit 必須先把逾時任務
+    # 撈出來：只靠 Python 端門檻檢查、查詢沒篩選時，前 limit 筆全是
+    # 未逾時任務，逾時那筆永遠收不到。
+    from datetime import datetime, timedelta, timezone
+
+    from sqlmodel import Session, SQLModel, create_engine, select
+
+    from app.models import TaskRecord, TaskRecordStatus
+    from app.repositories import task_record as task_record_repo
+
+    now = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+
+    def _record(**kwargs: Any) -> TaskRecord:
+        return TaskRecord(user_id=uuid.uuid4(), payload={}, **kwargs)
+
+    with Session(engine) as session:
+        fresh_running = _record(
+            task_type="resource.reset", status=TaskRecordStatus.running,
+            created_at=now - timedelta(minutes=30),
+            started_at=now - timedelta(minutes=30),
+        )
+        fresh_queued = _record(
+            task_type="template.clone", status=TaskRecordStatus.queued,
+            created_at=now - timedelta(hours=1),
+        )
+        fresh_running_again = _record(
+            task_type="resource.reset", status=TaskRecordStatus.running,
+            created_at=now - timedelta(minutes=10),
+            started_at=now - timedelta(minutes=10),
+        )
+        lost_running = _record(
+            task_type="resource.reset", status=TaskRecordStatus.running,
+            created_at=now - timedelta(hours=3),
+            started_at=now - timedelta(hours=3),
+        )
+        session.add_all(
+            [fresh_running, fresh_queued, fresh_running_again, lost_running]
+        )
+        session.commit()
+
+        reaped = task_record_repo.reap_stale_task_records(
+            session=session, now=now, limit=1
+        )
+
+        assert reaped == 1
+        by_id = {row.id: row for row in session.exec(select(TaskRecord)).all()}
+        assert by_id[lost_running.id].status == TaskRecordStatus.failed
+        for kept in (fresh_running, fresh_queued, fresh_running_again):
+            assert by_id[kept.id].status == kept.status
+            assert by_id[kept.id].error is None
+
+
 def test_task_record_reaper_is_registered_on_scheduler() -> None:
     from app.services.scheduling import coordinator
 

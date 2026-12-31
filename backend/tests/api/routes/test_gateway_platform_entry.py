@@ -45,7 +45,9 @@ def test_platform_entry_get_returns_config_shape(
         "gateway_host",
         "dns_managed",
         "dns_proxied",
+        "dns_cleanup_warning",
     }
+    assert r.json()["dns_cleanup_warning"] is None
 
 
 def test_platform_entry_put_rejects_invalid_domain(

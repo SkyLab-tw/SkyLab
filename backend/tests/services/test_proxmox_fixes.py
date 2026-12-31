@@ -207,9 +207,12 @@ def test_sync_connection_inventory_keeps_storages_of_unreachable_node(
             raise RuntimeError("595 No route to host")
         return [{"storage": "local-lvm", "content": "images,rootdir"}]
 
-    def fake_upsert_storages(session, storages, scope_node_names=None):
+    def fake_upsert_storages(
+        session, storages, scope_node_names=None, shared_settings_node_names=None
+    ):
         seen["storages"] = storages
         seen["scope"] = scope_node_names
+        seen["shared_settings"] = shared_settings_node_names
         return storages
 
     monkeypatch.setattr(
@@ -244,6 +247,8 @@ def test_sync_connection_inventory_keeps_storages_of_unreachable_node(
         )
 
     assert seen["scope"] == {"pve1"}
+    # 沿用共享設定時仍要看得到讀不到的 pve2 既有列，比對範圍不變
+    assert seen["shared_settings"] == {"pve1", "pve2"}
     assert [s["node_name"] for s in seen["storages"]] == ["pve1"]
     assert count == 1
 
@@ -281,7 +286,9 @@ def test_sync_connection_inventory_keeps_temporarily_inactive_storage(
             },
         ]
 
-    def fake_upsert_storages(session, storages, scope_node_names=None):
+    def fake_upsert_storages(
+        session, storages, scope_node_names=None, shared_settings_node_names=None
+    ):
         seen["storages"] = storages
         seen["scope"] = scope_node_names
         return storages

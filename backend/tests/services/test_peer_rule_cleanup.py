@@ -24,6 +24,7 @@ import app.models  # noqa: F401  (register every table for create_all)
 from app.api.routes import firewall as firewall_routes
 from app.core import db as core_db
 from app.core.config import settings
+from app.core.i18n import t
 from app.infrastructure.proxmox import operations
 from app.infrastructure.proxmox.settings import invalidate_proxmox_settings_cache
 from app.models import (
@@ -1665,8 +1666,16 @@ def test_every_warning_of_a_restore_reaches_the_user(
     lines = restore_task.run(B, backup)["warning"].split("\n")
 
     assert lines[0] == "GPU warning"
-    # 顯卡、換回還原前快照、殘留規則清理、防火牆保護、封鎖網段同步（讀不到規則表）各一則
-    assert len(lines) == 5
+    # 顯卡、換回還原前快照、殘留規則清理、防火牆保護各一則，加上封鎖網段、主系統
+    # SSH、Gateway 全埠三步同步各一則：三步各自獨立，讀不到規則表時三則都要出現
+    assert len(lines) == 7
+    for key in (
+        "firewall.restoredBlockRulesNotSynced",
+        "firewall.restoredPlatformSshNotSynced",
+        "firewall.restoredGatewayNotSynced",
+    ):
+        # 各句獨有的開頭（error 佔位符留空），少了任何一則這裡就會紅
+        assert any(line.startswith(t(key, error="")) for line in lines), key
     assert any("rules.get" in line for line in lines)
     with Session(platform.engine) as session:
         logged = session.exec(select(AuditLog.details)).all()

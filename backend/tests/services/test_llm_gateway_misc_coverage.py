@@ -145,3 +145,38 @@ def test_count_rows_applies_every_filter() -> None:
             assert ai_usage_export.count_rows(model_name=None, **common) == 2
     finally:
         engine.dispose()
+
+
+def test_count_rows_failed_includes_cancelled_and_error() -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    user_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    try:
+        with Session(engine) as session:
+            for status in ("success", "error", "cancelled"):
+                session.add(
+                    AIAPIUsage(
+                        user_id=user_id,
+                        source="platform",
+                        call_type="chat",
+                        status=status,
+                        model_name="m1",
+                        created_at=now - timedelta(minutes=1),
+                    )
+                )
+            session.commit()
+
+            common = {
+                "session": session,
+                "start_date": now - timedelta(hours=1),
+                "end_date": now,
+                "source": "platform",
+                "call_type": "chat",
+                "user_id": user_id,
+            }
+            assert ai_usage_export.count_rows(status="failed", model_name=None, **common) == 2
+            assert ai_usage_export.count_rows(status="success", model_name=None, **common) == 1
+            assert ai_usage_export.count_rows(status="error", model_name=None, **common) == 1
+    finally:
+        engine.dispose()

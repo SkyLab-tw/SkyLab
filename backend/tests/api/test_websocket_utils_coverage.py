@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -12,6 +14,12 @@ from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from app.api.websocket import utils
+from app.core.request_context import (
+    RequestContext,
+    get_request_context,
+    set_request_context,
+)
+from app.exceptions import AppError
 
 
 class FakeClientWs:
@@ -161,3 +169,180 @@ async def test_safe_close_reraises_unrelated_attribute_error() -> None:
     ws = FakeClientWs(close_error=AttributeError("something else"))
     with pytest.raises(AttributeError, match="something else"):
         await utils.safe_close_websocket(cast(WebSocket, ws), code=1000)
+
+
+# ── apply_ws_language ─────────────────────────────────────────────
+
+
+def test_apply_ws_language_uses_lang_query_param() -> None:
+    set_request_context(
+        RequestContext(ip_address="1.2.3.4", user_agent="ua", language="en", request_id="rid")
+    )
+    try:
+        utils.apply_ws_language(SimpleNamespace(query_params={"lang": "ja"}))
+        current = get_request_context()
+        assert current.language == "ja"
+        assert current.ip_address == "1.2.3.4"
+        assert current.user_agent == "ua"
+        assert current.request_id == "rid"
+    finally:
+        set_request_context(RequestContext())
+
+
+def test_apply_ws_language_without_param_keeps_language() -> None:
+    set_request_context(RequestContext(language="en"))
+    try:
+        utils.apply_ws_language(SimpleNamespace(query_params={}))
+        assert get_request_context().language == "en"
+    finally:
+        set_request_context(RequestContext())
+
+
+# ── fetch_valid_user / console_still_authorized ───────────────────
+
+
+class _ValidUserSession:
+    def __init__(self, user: Any) -> None:
+        self._user = user
+        self.rolled_back = False
+
+    def __enter__(self) -> _ValidUserSession:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        return None
+
+    def get(self, model: Any, key: Any) -> Any:
+        return self._user
+
+    def rollback(self) -> None:
+        self.rolled_back = True
+
+
+def _valid_user(**overrides: Any) -> SimpleNamespace:
+    data: dict[str, Any] = {
+        "is_active": True,
+        "token_version": 2,
+        "totp_required": False,
+        "totp_enabled": False,
+    }
+    data.update(overrides)
+    return SimpleNamespace(**data)
+
+
+@pytest.mark.parametrize(
+    "user,token_version",
+    [
+        (None, 2),
+        (_valid_user(is_active=False), 2),
+        (_valid_user(token_version=3), 2),
+        (_valid_user(totp_required=True), 2),
+    ],
+)
+def test_fetch_valid_user_rejects_invalid_users(user: Any, token_version: int) -> None:
+    assert utils.fetch_valid_user(_ValidUserSession(user), uuid.uuid4(), token_version) is None
+
+
+def test_fetch_valid_user_accepts_valid_user_and_ignores_none_version() -> None:
+    user = _valid_user()
+    assert utils.fetch_valid_user(_ValidUserSession(user), uuid.uuid4(), 2) is user
+    assert utils.fetch_valid_user(_ValidUserSession(user), uuid.uuid4(), None) is user
+
+
+def test_console_still_authorized_accepts_and_rejects() -> None:
+    user = _valid_user()
+    session = _ValidUserSession(user)
+    seen: list[dict[str, Any]] = []
+
+    def allowed(**kwargs: Any) -> None:
+        seen.append(kwargs)
+
+    assert (
+        utils.console_still_authorized(
+            uuid.uuid4(),
+            2,
+            101,
+            session_factory=lambda engine: session,
+            engine=object(),
+            require_console_access=allowed,
+        )
+        is True
+    )
+    assert session.rolled_back
+    assert seen[0]["user"] is user
+    assert seen[0]["vmid"] == 101
+
+    def denied(**kwargs: Any) -> None:
+        raise AppError("denied", 403)
+
+    assert (
+        utils.console_still_authorized(
+            uuid.uuid4(),
+            2,
+            101,
+            session_factory=lambda engine: _ValidUserSession(_valid_user()),
+            engine=object(),
+            require_console_access=denied,
+        )
+        is False
+    )
+
+
+def test_console_still_authorized_propagates_non_permission_errors() -> None:
+    def broken(**kwargs: Any) -> None:
+        raise RuntimeError("db down")
+
+    with pytest.raises(RuntimeError, match="db down"):
+        utils.console_still_authorized(
+            uuid.uuid4(),
+            2,
+            101,
+            session_factory=lambda engine: _ValidUserSession(_valid_user()),
+            engine=object(),
+            require_console_access=broken,
+        )
+
+
+# ── console_revalidation_watchdog ──────────────────────────────────
+
+
+async def test_console_revalidation_watchdog_closes_when_check_fails() -> None:
+    ws = FakeClientWs()
+    await utils.console_revalidation_watchdog(
+        cast(WebSocket, ws),
+        user_id=uuid.uuid4(),
+        token_version=2,
+        vmid=101,
+        check=lambda *args: False,
+        interval_seconds=0.001,
+        log=logging.getLogger("test.console_revalidation_watchdog"),
+        failure_message="revalidation failed for VM %s",
+        closed_message="connection for VM %s closed: user is no longer authorized",
+    )
+    assert ws.close_calls == [(1008, "Permission denied")]
+
+
+async def test_console_revalidation_watchdog_retries_after_check_error() -> None:
+    calls = 0
+
+    def flaky(*args: Any) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("transient")
+        return False
+
+    ws = FakeClientWs()
+    await utils.console_revalidation_watchdog(
+        cast(WebSocket, ws),
+        user_id=uuid.uuid4(),
+        token_version=2,
+        vmid=101,
+        check=flaky,
+        interval_seconds=0.001,
+        log=logging.getLogger("test.console_revalidation_watchdog"),
+        failure_message="revalidation failed for VM %s",
+        closed_message="connection for VM %s closed: user is no longer authorized",
+    )
+    assert calls == 2
+    assert ws.close_calls == [(1008, "Permission denied")]

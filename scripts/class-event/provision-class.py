@@ -218,7 +218,18 @@ class Api:
             # RemoteDisconnected 等）urllib 不會包成 URLError，原樣拋出會讓
             # main() 印 traceback；一律轉成可預期的 ScriptError。
             raise ScriptError(f"{method} {path} 連線中斷：{exc}") from None
-        return json.loads(raw) if raw else None
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except ValueError:
+            # 代理回 200 但內文不是 JSON（例如 HTML 錯誤頁）時，不可讓
+            # JSONDecodeError 的 traceback 漏到操作者面前；轉成可預期的
+            # ScriptError，輪詢路徑會當成暫時性錯誤重試。
+            raise ScriptError(
+                f"{method} {path} 回應不是有效的 JSON："
+                f"{raw.decode(errors='replace')[:200]}"
+            ) from None
 
 
 def _error_detail(raw: bytes) -> str:
@@ -604,12 +615,19 @@ def prepare_and_submit(api: Api, token: str, cfg: Config, item: dict, version_id
     # 後端以 HTTP 200 把無法加入的學生分桶回來：只看 not_found／invalid_role
     # 會把停用、刪除、待審等 unavailable 的學生無聲漏掉就送出建機。
     refusals: list[str] = []
+    # 只有帳號不存在時重跑 seed-accounts.py 才找得到人；停用、刪除、待審、
+    # 被退回或角色不符的帳號重跑 seed 解決不了，要到使用者管理處理。
+    need_seed = False
+    need_user_management = False
     if result.get("not_found"):
         refusals.append(f"找不到 {result['not_found'][:5]}…")
+        need_seed = True
     if result.get("invalid_role"):
         refusals.append(f"角色不符 {result['invalid_role'][:5]}…")
+        need_user_management = True
     if result.get("invalid_email"):
         refusals.append(f"信箱格式錯誤 {result['invalid_email'][:5]}…")
+        need_user_management = True
     if result.get("unavailable"):
         refusals.append(
             "無法加入 "
@@ -619,9 +637,15 @@ def prepare_and_submit(api: Api, token: str, cfg: Config, item: dict, version_id
             )
             + "…"
         )
+        need_user_management = True
     if refusals:
+        hints = []
+        if need_seed:
+            hints.append("找不到的帳號請先執行 seed-accounts.py")
+        if need_user_management:
+            hints.append("其餘請到使用者管理處理帳號")
         raise ScriptError(
-            "有學生無法加入班級：" + "；".join(refusals) + "（請先執行 seed-accounts.py）"
+            "有學生無法加入班級：" + "；".join(refusals) + "（" + "；".join(hints) + "）"
         )
     member_count = (result.get("class") or {}).get("member_count")
     if member_count != len(cfg.student_emails):

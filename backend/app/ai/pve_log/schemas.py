@@ -13,9 +13,11 @@ class ChatRequest(BaseModel):
     message: str | None = Field(
         default=None, description="使用者輸入的自然語言問題", max_length=2000
     )
-    # 單一 user turn 內伺服器一輪就可能呼叫數十次工具（每輪一筆
-    # assistant + 每個呼叫一筆 tool），前端只剩一輪時不會裁切；
-    # 上限要容得下伺服器自己產生的一輪，字元上限另由 history 裁切舊段。
+    # 單一 user turn 內伺服器最多 6 輪工具呼叫、每輪最多 6 個呼叫
+    # （每輪一筆 assistant 加上每個呼叫一筆 tool），一輪對話可能產生
+    # 數十筆訊息；前端只剩一輪時不會裁切。上限要容得下伺服器自己
+    # 產生的一輪，必須與 history._MAX_HISTORY_MESSAGES 同步，
+    # 字元上限另由 history 裁切舊段。
     messages: list[dict[str, Any]] | None = Field(
         default=None,
         description="完整的對話歷史（用於中斷與接續對話）",

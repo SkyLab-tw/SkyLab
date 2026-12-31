@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import dataclasses
 import logging
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -499,12 +500,20 @@ async def test_submit_sync_preserves_caller_contextvars() -> None:
     assert seen == ["from-caller"]
 
 
+def test_default_executor_max_workers_follows_cpu_count() -> None:
+    assert bt._default_executor_max_workers(4) == 24
+    assert bt._default_executor_max_workers(20) == 24
+    assert bt._default_executor_max_workers(28) == 32
+    assert bt._default_executor_max_workers(64) == 32
+    assert bt._default_executor_max_workers(None) == 24
+
+
 async def test_bind_loop_installs_enlarged_default_executor() -> None:
     runner = BackgroundTaskRunner(max_concurrency=2)
     runner.bind_loop()
     executor = runner._default_executor
     assert executor is not None
-    assert executor._max_workers == 2 + bt._DEFAULT_EXECUTOR_HEADROOM
+    assert executor._max_workers == bt._default_executor_max_workers(os.cpu_count())
 
     seen: list[str] = []
 
@@ -513,5 +522,19 @@ async def test_bind_loop_installs_enlarged_default_executor() -> None:
 
     await asyncio.to_thread(work)
     assert seen and seen[0].startswith("skylab-loop")
+    await runner.shutdown(timeout=5)
+    assert runner._default_executor is None
+
+
+async def test_bind_loop_default_executor_grows_on_many_core_hosts(
+    monkeypatch,
+) -> None:
+    # 核心數超過 20 核時，池子要跟著標準預設放大到 32，而不是固定 24。
+    monkeypatch.setattr(os, "cpu_count", lambda: 28)
+    runner = BackgroundTaskRunner(max_concurrency=2)
+    runner.bind_loop()
+    executor = runner._default_executor
+    assert executor is not None
+    assert executor._max_workers == 32
     await runner.shutdown(timeout=5)
     assert runner._default_executor is None

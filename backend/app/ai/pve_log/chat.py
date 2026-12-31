@@ -1165,10 +1165,20 @@ def _validate_confirmation_history(
             raise PveHistoryValidationError(
                 "PVE confirmation result 與原始 ssh_exec 參數不符"
             ) from exc
+        # 待確認時帳號已依機器類型解析，request.ssh_user 是解析後的
+        # 帳號；這裡仍要與原始呼叫比對，否則未指定帳號的呼叫會被
+        # 誤判不符。requested_ssh_user 記的是解析前的原始帳號，
+        # 缺這筆紀錄時才退回 request.ssh_user（舊待確認項目的行為）。
+        requested_ssh_user = record.get("requested_ssh_user")
+        expected_ssh_user = (
+            requested_ssh_user
+            if isinstance(requested_ssh_user, str) and requested_ssh_user
+            else getattr(request, "ssh_user", _ssh_default_user())
+        )
         if (
             call_vmid != request.vmid
             or call_command != request.command
-            or call_ssh_user != getattr(request, "ssh_user", _ssh_default_user())
+            or call_ssh_user != expected_ssh_user
             or call_ssh_port != getattr(request, "ssh_port", 22)
         ):
             raise PveHistoryValidationError(

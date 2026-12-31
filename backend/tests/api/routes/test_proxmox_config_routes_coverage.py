@@ -373,6 +373,34 @@ def test_threshold_ordering_rejects_inverted_pairs(kwargs) -> None:
         routes._validate_threshold_ordering(**kwargs)
 
 
+_VALID_THRESHOLDS = {
+    "loadavg_warn": 0.5,
+    "loadavg_max": 1.5,
+    "disk_warn": 0.5,
+    "disk_high": 0.9,
+    "cpu_peak_warn": 0.7,
+    "cpu_peak_high": 1.2,
+    "memory_peak_warn": 0.8,
+    "memory_peak_high": 0.85,
+}
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [
+        ({"loadavg_max": 0.5}, "每核心 loadavg 上限必須大於警戒閾值"),
+        ({"disk_high": 0.5}, "磁碟競爭高佔比必須大於警戒閾值"),
+        ({"cpu_peak_high": 0.7}, "CPU 尖峰高佔比必須大於警戒閾值"),
+        ({"memory_peak_high": 0.8}, "記憶體尖峰高佔比必須大於警戒閾值"),
+    ],
+)
+def test_threshold_ordering_messages_are_translated(override, expected) -> None:
+    """四則閾值順序錯誤都要走語系（預設 zh-TW），不可再回寫死的英文。"""
+    with pytest.raises(BadRequestError) as excinfo:
+        routes._validate_threshold_ordering(**{**_VALID_THRESHOLDS, **override})
+    assert excinfo.value.message == expected
+
+
 # ---------------------------------------------------------------------------
 # placement config
 # ---------------------------------------------------------------------------
@@ -568,6 +596,46 @@ def test_update_node_partial_update_preserves_unsent_fields(
     assert updated[0]["enabled"] is False
     assert "priority=3" in audits.audit[0]["details"]
     assert "enabled=" not in audits.audit[0]["details"]
+
+
+def test_update_node_explicit_null_priority_keeps_current_value(
+    monkeypatch, audits
+) -> None:
+    """明確送 priority: null 時沿用現值，不把 None 寫入非空欄位。"""
+    existing = SimpleNamespace(
+        id=1,
+        name="pve1",
+        host="10.0.0.1",
+        port=8006,
+        is_primary=True,
+        is_online=True,
+        last_checked=None,
+        priority=7,
+        enabled=False,
+    )
+    updated: list[dict] = []
+
+    def update_node(session, **kwargs):
+        updated.append(kwargs)
+        return SimpleNamespace(**{**vars(existing), **kwargs})
+
+    monkeypatch.setattr(
+        routes,
+        "proxmox_node_repo",
+        SimpleNamespace(
+            update_node=update_node,
+            get_all_nodes=lambda session: [existing],
+        ),
+    )
+
+    result = routes.update_node(1, SESSION, ADMIN, ProxmoxNodeUpdate(priority=None))
+
+    assert result.priority == 7
+    assert result.enabled is False
+    assert updated[0]["priority"] == 7
+    assert updated[0]["host"] == "10.0.0.1"
+    assert updated[0]["port"] == 8006
+    assert "priority=None" not in audits.audit[0]["details"]
 
 
 def test_reset_node_host_key(monkeypatch, audits) -> None:

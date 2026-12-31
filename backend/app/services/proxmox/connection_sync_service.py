@@ -212,9 +212,13 @@ def sync_connection_inventory(
                 exc_info=True,
             )
 
+    all_node_names = {node.name for node in saved_nodes}
     saved_storages = proxmox_storage_repo.upsert_storages(
         session,
         storage_dicts,
-        scope_node_names={node.name for node in saved_nodes} - failed_node_names,
+        # 讀不到 storage 的節點不列入比對與刪除範圍，但沿用共享設定
+        # 時仍要看得到它們既有的列，否則新節點的同名共享列會用預設值
+        scope_node_names=all_node_names - failed_node_names,
+        shared_settings_node_names=all_node_names,
     )
     return SyncInventoryResult(saved_nodes, len(saved_storages), failed_nodes)

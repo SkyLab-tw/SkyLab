@@ -35,7 +35,6 @@ from app.infrastructure.queue import enqueue_task_sync
 from app.models import TaskRecord, VMProvisioningStatus, VMRequestStatus
 
 TASK_PROVISION = "vm_request.provision"
-DEFAULT_PROVISION_CONCURRENCY = 2
 # 名額滿時重排的間隔；每次重排算一次 arq try，PROVISION_MAX_TRIES 要撐得過
 # 大班級同時開機時最長的等待（10000 × 15s ≈ 41 小時）
 PROVISION_RETRY_DEFER_SECONDS = 15
@@ -71,15 +70,12 @@ def submit_provision(
     *,
     request_id: uuid.UUID,
     user_id: uuid.UUID,
-    concurrency: int,
 ) -> TaskRecord | None:
     """把單一 request 的 provision 入列到 arq worker。
 
     同一 request 已在排隊／執行中時（job id 去重）回傳 None。
-
-    ``concurrency`` 保留供既有呼叫端相容，但不再寫進 payload：上限由
-    worker 每次執行時重讀 ``GovernanceConfig``（見 ``_current_provision_concurrency``），
-    入列時寫死的值會讓管理員調低上限後排隊中的單仍用舊值搶名額。
+    併發上限不寫進 payload，由 worker 每次執行時重讀
+    ``GovernanceConfig``（見 ``_current_provision_concurrency``）。
     """
     return enqueue_task_sync(
         session=session,
@@ -172,14 +168,11 @@ def _pending_provision_defer(request_id: uuid.UUID) -> int | None:
         return max(PROVISION_RETRY_DEFER_SECONDS, int(remaining) + 1)
 
 
-async def run_provision_job(
-    request_id: uuid.UUID, *, concurrency: int | None = None
-) -> dict[str, Any]:
+async def run_provision_job(request_id: uuid.UUID) -> dict[str, Any]:
     """worker handler 本體：名額滿就 Retry 重排，否則執行 provision。
 
-    ``concurrency`` 保留供 ``vm/tasks.py`` 相容；實際上限每次執行都從
-    ``GovernanceConfig`` 重讀（見 ``_current_provision_concurrency``），
-    傳入值不再使用。
+    實際上限每次執行都從 ``GovernanceConfig`` 重讀（見
+    ``_current_provision_concurrency``），不使用入列時寫進 payload 的舊值。
     """
     limit = await asyncio.to_thread(_current_provision_concurrency)
     if _pool.in_flight >= max(1, limit):
@@ -202,7 +195,6 @@ async def run_provision_job(
 
 
 __all__ = [
-    "DEFAULT_PROVISION_CONCURRENCY",
     "PROVISION_MAX_TRIES",
     "PROVISION_RETRY_DEFER_SECONDS",
     "TASK_PROVISION",

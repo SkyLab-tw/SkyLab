@@ -10,7 +10,7 @@ from __future__ import annotations
 import itertools
 import logging
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -394,6 +394,55 @@ def test_add_enrolls_builds_jobs_and_keeps_the_class_active(
     assert node_job_ids == world.main_job_ids
     assert audit_actions(db) == ["teaching_class_late_join"]
     assert late_join_user_ids(db, item.id) == {student.id}
+
+
+def _distinct_reviewed_ats(monkeypatch: pytest.MonkeyPatch) -> None:
+    """讓每次建工作都寫一個不同的審核時間，模擬各節點各取一次現在時間。"""
+    real_create = bp_repo.create_job
+    counter = itertools.count()
+
+    def create_with_distinct_reviewed_at(*args: Any, **kwargs: Any) -> BatchProvisionJob:
+        job = real_create(*args, **kwargs)
+        job.reviewed_at = datetime(2026, 9, 1, tzinfo=UTC) + timedelta(
+            seconds=next(counter)
+        )
+        kwargs["session"].add(job)
+        return job
+
+    monkeypatch.setattr(bp_repo, "create_job", create_with_distinct_reviewed_at)
+
+
+def test_add_gives_every_node_the_same_reviewed_at(
+    db: Session, world: SimpleNamespace, stubs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同一次補加是同一個核准動作：各節點的工作共用同一個審核時間。"""
+    _distinct_reviewed_ats(monkeypatch)
+
+    svc.add_students(db, item=world.item, users=[world.student], actor=TEACHER)
+
+    jobs = late_jobs(db, world.item)
+    assert len(jobs) == len(world.nodes)
+    assert all(job.reviewed_at is not None for job in jobs)
+    assert len({job.reviewed_at for job in jobs}) == 1
+
+
+def test_retry_gives_every_resubmitted_node_the_same_reviewed_at(
+    db: Session, world: SimpleNamespace, stubs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """重試重新送出多台時，這次送出也共用同一個審核時間。"""
+    joined = _late_joined(db, world, world.student, statuses=(FAILED, FAILED))
+    old_job_ids = {job.id for job in late_jobs(db, world.item)}
+    monkeypatch.setattr(
+        class_provision_service, "recover_existing_task_resource", lambda **_k: False
+    )
+    _distinct_reviewed_ats(monkeypatch)
+
+    svc.retry_student(db, item=world.item, enrollment=joined.enrollment, actor=TEACHER)
+
+    new = [job for job in late_jobs(db, world.item) if job.id not in old_job_ids]
+    assert len(new) == len(world.nodes)
+    assert all(job.reviewed_at is not None for job in new)
+    assert len({job.reviewed_at for job in new}) == 1
 
 
 def test_teacher_is_stopped_at_the_limit(
@@ -1563,6 +1612,35 @@ def test_topology_lock_uses_a_separate_session_on_postgresql(
     assert locked == [(lock_session, f"class-topology:{class_id}")]
     svc._release_topology_lock(lock_session)
     assert lock_session.rolled_back and lock_session.closed
+
+
+def test_topology_lock_closes_session_when_acquiring_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[Any] = []
+
+    class FakeLockSession:
+        def __init__(self, bind: Any) -> None:
+            self.bind = bind
+            created.append(self)
+
+        def close(self) -> None:
+            self.closed = True
+
+    def fail_lock(_session: Any, _key: str) -> None:
+        raise RuntimeError("lock unavailable")
+
+    monkeypatch.setattr(svc, "Session", FakeLockSession)
+    monkeypatch.setattr(svc, "_xact_lock", fail_lock)
+    main = SimpleNamespace(
+        get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    )
+
+    with pytest.raises(RuntimeError, match="lock unavailable"):
+        svc._acquire_topology_lock(main, uuid.uuid4())
+
+    assert len(created) == 1
+    assert created[0].closed
 
 
 def test_topology_lock_is_skipped_on_non_postgresql(

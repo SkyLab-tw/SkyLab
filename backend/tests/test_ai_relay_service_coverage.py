@@ -900,6 +900,33 @@ async def test_probe_timeout_unblocks_waiters_while_probe_still_runs() -> None:
     assert queue.active == 0
 
 
+async def test_probe_timeout_wakes_waiters_without_manual_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 不手動呼叫 dispatch：probe 逾時到期時，dispatch 依 probe_deadline
+    # 排定的喚醒計時器要自己把等著的人放行。
+    monkeypatch.setattr(relay, "AI_PROXY_PROBE_TIMEOUT_SECONDS", 0.2)
+    queue = _queue(capacity=lambda _model: 6_000_000, seats=lambda _model: None)
+    first = await queue.acquire(queue.ticket("A", user="u1"))
+    queue.rate_limited(first, "0")
+    await asyncio.sleep(0.01)  # 過放行間隔，才會放下一個 probe
+    probe = await queue.acquire(queue.ticket("A", user="u2"))
+    assert probe.probe is True
+    assert probe.probe_deadline is not None
+
+    waiter = asyncio.create_task(queue.acquire(queue.ticket("A", user="u3")))
+    await settle(lambda: queue.waiting == 1)
+    assert queue._models["A"].recovering is True
+
+    lease = await asyncio.wait_for(waiter, 2)
+    assert queue._models["A"].recovering is False
+    assert queue._models["A"].probe is None
+    assert not probe.released  # probe 本身仍在生成
+    lease.release()
+    probe.release()
+    assert queue.active == 0
+
+
 async def test_recovering_prefers_streaming_waiter_as_probe() -> None:
     now = [0.0]
     queue = _fake_clock_queue(now)

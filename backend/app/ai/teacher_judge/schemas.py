@@ -615,6 +615,9 @@ class TeacherJudgeSessionCreateRequest(BaseModel):
     @field_validator("title")
     @classmethod
     def validate_title(cls, value: str) -> str:
+        if "\x00" in value:
+            # PostgreSQL text 欄位不接受 NUL，寫入時會變成 500；先在這裡擋下。
+            raise ValueError(t("schemas.title_contains_null_character"))
         title = value.strip()
         if not title:
             raise ValueError(t("schemas.title_blank"))
@@ -669,6 +672,8 @@ class TeacherJudgeSessionUpdateRequest(BaseModel):
     def validate_title(cls, value: str | None) -> str | None:
         if value is None:
             return None
+        if "\x00" in value:
+            raise ValueError(t("schemas.title_contains_null_character"))
         title = value.strip()
         if not title:
             raise ValueError(t("schemas.title_blank"))
@@ -823,6 +828,8 @@ class TeacherJudgeSessionForkRequest(BaseModel):
     def normalize_fork_title(cls, value: str | None) -> str | None:
         if value is None:
             return None
+        if "\x00" in value:
+            raise ValueError(t("schemas.title_contains_null_character"))
         title = value.strip()
         if not title:
             raise ValueError(t("schemas.title_blank"))

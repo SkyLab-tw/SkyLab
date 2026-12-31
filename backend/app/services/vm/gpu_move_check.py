@@ -501,9 +501,11 @@ def _live_storage_room_gb(
     """即時從 PVE 讀目標儲存區的剩餘空間（GB），扣掉帳本裡指定這個 pool 的預留。
 
     和 ``pending_capacity.storage_room_gb`` 同一套超賣算法，只是容量來源是
-    PVE 現在的 ``total``／``avail`` 而不是資料庫的同步值。帳本裡指定這個
-    pool 的機器先扣掉（和 ``preplace_storage`` 的扣法一致）；指定別的 pool
-    或未指定 pool 的機器不扣這裡，資料庫那一側已經把它們算進去了。
+    PVE 現在的 ``total``／``avail`` 而不是資料庫的同步值。呼叫端已把帳本濾成
+    會扣到這個 (目標節點, 儲存) pool 的 row，所以只要 ``target_storage`` 是
+    這個儲存就扣，不看機器落在目標節點還是同一連線其他節點：同名共用
+    pool 在兩邊是同一個實體儲存，即時可用量也要扣掉其他節點的預留。
+    未指定 pool 的機器不扣這裡，資料庫那一側已用 best-storage 扣帳。
     儲存區在 PVE 清單上找不到、或讀不到可用量時當成放不下。
     """
     entry = next(
@@ -536,7 +538,7 @@ def _live_storage_room_gb(
         / (1024**3)
     )
     for machine in machines:
-        if machine.node != target_node or machine.target_storage != storage:
+        if machine.target_storage != storage:
             continue
         if not pending_capacity.machine_needs_storage(machine):
             continue

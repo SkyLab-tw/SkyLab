@@ -306,6 +306,19 @@ def _lock_planning_class(session: Session, item: TeachingClass) -> None:
         raise BadRequestError(t("teachingClasses.studentsLocked"))
 
 
+def _enrollment_exists(session: Session, class_id: uuid.UUID, user_id: uuid.UUID) -> bool:
+    """名單上是不是已經有這位學生的列。"""
+    return (
+        session.exec(
+            select(TeachingClassStudent).where(
+                TeachingClassStudent.class_id == class_id,
+                TeachingClassStudent.user_id == user_id,
+            )
+        ).first()
+        is not None
+    )
+
+
 def _enroll(session: Session, item: TeachingClass, users: list[User]) -> int:
     """把可加入的學生寫進名單，回傳實際新增幾列。
 
@@ -313,23 +326,24 @@ def _enroll(session: Session, item: TeachingClass, users: list[User]) -> int:
     還沒生效的舊交易），已在名單上的學生不再重複寫入撞唯一鍵。重查仍可能
     漏掉剛 commit 的列，所以每筆用儲存點寫入並 flush：撞上
     ``uq_teaching_class_student`` 時只回滾這一筆，跳過已在名單上的人，
-    不讓整批（包括同批先留的待註冊帳號）一起以 500 失敗。
+    不讓整批（包括同批先留的待註冊帳號）一起以 500 失敗。其他完整性錯誤
+    （例如外鍵）不能當成重複：儲存點回滾後重查名單，真的已在名單上才
+    跳過，否則記 ERROR 並重新拋出，不讓學生無聲沒加入。
     """
     added = 0
     for user in users:
-        existing = session.exec(
-            select(TeachingClassStudent).where(
-                TeachingClassStudent.class_id == item.id,
-                TeachingClassStudent.user_id == user.id,
-            )
-        ).first()
-        if existing is not None:
+        if _enrollment_exists(session, item.id, user.id):
             continue
         try:
             with session.begin_nested():
                 session.add(TeachingClassStudent(class_id=item.id, user_id=user.id))
                 session.flush()
         except IntegrityError:
-            continue
+            if _enrollment_exists(session, item.id, user.id):
+                continue
+            logger.exception(
+                "Failed to enroll user %s in teaching class %s", user.id, item.id
+            )
+            raise
         added += 1
     return added

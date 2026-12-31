@@ -353,19 +353,14 @@ async def _warm_up_model() -> None:
     )
 
 
-async def run_live(cases: list[Case], rounds: int = ROUNDS) -> dict[str, Any]:
-    from app.infrastructure.ai import close_ai_clients
-
-    results: list[dict[str, Any]] = []
-    try:
-        await _warm_up_model()
-        for case in cases:
-            for round_no in range(1, rounds + 1):
-                record = await run_round(case, round_no)
-                results.append(record)
-                print(f"{case.case_id} 第 {round_no}/{rounds} 輪 {summary(record)}", flush=True)  # noqa: T201
-    finally:
-        await close_ai_clients()
+def _build_report(
+    cases: list[Case],
+    rounds: int,
+    results: list[dict[str, Any]],
+    *,
+    interrupted: bool = False,
+    complete: bool = True,
+) -> dict[str, Any]:
     return {
         "report_version": REPORT_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -373,8 +368,45 @@ async def run_live(cases: list[Case], rounds: int = ROUNDS) -> dict[str, Any]:
         "rounds": rounds,
         "max_round_seconds": MAX_ROUND_SECONDS,
         "cases_run": [case.case_id for case in cases],
-        "results": results,
+        "results": list(results),
+        "interrupted": interrupted,
+        "complete": complete,
     }
+
+
+async def run_live(
+    cases: list[Case],
+    rounds: int = ROUNDS,
+    on_progress: Any | None = None,
+) -> dict[str, Any]:
+    from app.infrastructure.ai import close_ai_clients
+
+    results: list[dict[str, Any]] = []
+    interrupted = False
+    try:
+        await _warm_up_model()
+        for case in cases:
+            for round_no in range(1, rounds + 1):
+                record = await run_round(case, round_no)
+                results.append(record)
+                if on_progress is not None:
+                    on_progress(
+                        _build_report(cases, rounds, results, complete=False)
+                    )
+                print(f"{case.case_id} 第 {round_no}/{rounds} 輪 {summary(record)}", flush=True)  # noqa: T201
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        # 被中斷時不要把已完成的輪次一起丟掉：回傳標 interrupted
+        # 的部分報告，由呼叫端寫檔。
+        interrupted = True
+    finally:
+        await close_ai_clients()
+    return _build_report(
+        cases,
+        rounds,
+        results,
+        interrupted=interrupted,
+        complete=not interrupted,
+    )
 
 
 # ---------------------------------------------------------------- 報告
@@ -428,6 +460,9 @@ def check_report(report: dict[str, Any]) -> int:
     """依已存的 report 判定；回傳結束碼（有任何 NEEDS_REVIEW 為 1）。"""
     exit_code = 0
     details: list[str] = []
+    if report.get("interrupted"):
+        exit_code = 1
+        details.append("執行被中斷，報告不完整")
     rounds = int(report.get("rounds") or ROUNDS)
     for case_id in [cid for cid in report.get("cases_run", []) if cid in CASES_BY_ID]:
         case = CASES_BY_ID[case_id]
@@ -481,7 +516,13 @@ def main(argv: list[str] | None = None) -> int:
         for case in cases:
             print(f"- {case.case_id:<20} {case.current_path} 問「{case.question}」\n    預期：{case.describe()}")  # noqa: T201
         return 0
-    report = asyncio.run(run_live(cases, args.rounds))
+    try:
+        report = asyncio.run(run_live(cases, args.rounds, on_progress=write_report))
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        # run_live 內的迴圈已每輪寫入部分報告；這裡只處理迴圈
+        # 以外被中斷的情況，不可把已完成的輪次一起遺失。
+        print("執行被中斷，已完成輪次已寫入報告", file=sys.stderr)  # noqa: T201
+        return 1
     write_report(report)
     print(f"已寫入 {REPORT_JSON} 與 {REPORT_LOG}")  # noqa: T201
     return check_report(report)

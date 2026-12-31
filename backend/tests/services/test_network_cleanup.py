@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
+import app.infrastructure.ssh as ssh_pkg
 from app.core.config import settings
 from app.models import IpAllocation, TeachingClass, TeachingClassStatus
 from app.schemas.firewall import PortSpec
@@ -115,6 +116,13 @@ def test_is_valid_hostname(value: str, valid: bool) -> None:
 
 
 # ─── ip_management_service ────────────────────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def _no_ssh_host_key_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    # release_ip 會清除回收位址的 SSH host key；測試不可動到執行者家目錄的
+    # known_hosts 檔案。
+    monkeypatch.setattr(ssh_pkg, "forget_host_key", lambda _host: None)
 
 
 @pytest.fixture

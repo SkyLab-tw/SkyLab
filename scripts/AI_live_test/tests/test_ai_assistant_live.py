@@ -298,3 +298,69 @@ def test_live_run_resolves_model_capabilities_before_the_first_round(runner, mon
     monkeypatch.setattr("app.infrastructure.ai.close_ai_clients", no_clients)
     asyncio.run(runner.run_live([runner.CASES_BY_ID["same-page-howto"]], rounds=1))
     assert events[0].startswith("warm_up:") and events[1:] == ["round:1"]
+
+
+def test_run_live_returns_partial_report_when_interrupted(runner, monkeypatch) -> None:
+    async def warm_up(*_args, **_kwargs):
+        return None
+
+    async def fake_round(case, round_no):
+        if round_no == 2:
+            raise KeyboardInterrupt
+        return _record(case_id=case.case_id, round=round_no)
+
+    async def no_clients():
+        return None
+
+    snapshots: list[dict[str, Any]] = []
+    monkeypatch.setattr("app.infrastructure.ai.model_capabilities.warm_up", warm_up)
+    monkeypatch.setattr(runner, "run_round", fake_round)
+    monkeypatch.setattr("app.infrastructure.ai.close_ai_clients", no_clients)
+    report = asyncio.run(
+        runner.run_live(
+            [runner.CASES_BY_ID["same-page-howto"]],
+            rounds=3,
+            on_progress=snapshots.append,
+        )
+    )
+    assert report["interrupted"] is True
+    assert report["complete"] is False
+    assert [record["round"] for record in report["results"]] == [1]
+    assert len(snapshots) == 1
+    assert snapshots[0]["complete"] is False
+    assert [record["round"] for record in snapshots[0]["results"]] == [1]
+
+
+def test_interrupted_live_run_keeps_completed_rounds_in_latest(runner, monkeypatch, tmp_path) -> None:
+    async def warm_up(*_args, **_kwargs):
+        return None
+
+    async def fake_round(case, round_no):
+        if round_no == 2:
+            raise KeyboardInterrupt
+        return _record(case_id=case.case_id, round=round_no)
+
+    async def no_clients():
+        return None
+
+    monkeypatch.setattr("app.infrastructure.ai.model_capabilities.warm_up", warm_up)
+    monkeypatch.setattr(runner, "run_round", fake_round)
+    monkeypatch.setattr("app.infrastructure.ai.close_ai_clients", no_clients)
+    monkeypatch.setattr(runner, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(runner, "REPORT_JSON", tmp_path / "latest.json")
+    monkeypatch.setattr(runner, "REPORT_LOG", tmp_path / "latest.log")
+    assert runner.main(["--live", "--case", "same-page-howto", "--rounds", "3"]) == 1
+    report = json.loads((tmp_path / "latest.json").read_text(encoding="utf-8"))
+    assert report["interrupted"] is True
+    assert report["complete"] is False
+    assert [record["round"] for record in report["results"]] == [1]
+
+
+def test_check_report_interrupted_report_is_not_pass(runner) -> None:
+    report = {
+        "cases_run": ["same-page-howto"],
+        "rounds": 3,
+        "interrupted": True,
+        "results": [_record(round=n) for n in (1, 2, 3)],
+    }
+    assert runner.check_report(report) == 1

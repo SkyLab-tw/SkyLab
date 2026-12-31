@@ -415,10 +415,15 @@ async def _scenario(
                     pass
                 raise
             if capped:
-                try:
-                    await storm
-                except asyncio.CancelledError:
-                    pass
+                # gather 把 storm 自己的取消收進結果裡；外層被取消時
+                # gather 會照常往外拋 CancelledError，不可像直接 await
+                # 那樣把外部取消誤當成封頂取消吞掉。storm 若以其他
+                # 例外結束（例如取消處理中又出錯），要重新拋出。
+                outcomes = await asyncio.gather(storm, return_exceptions=True)
+                if isinstance(outcomes[0], BaseException) and not isinstance(
+                    outcomes[0], asyncio.CancelledError
+                ):
+                    raise outcomes[0]
             else:
                 await storm
             results = sorted(rows, key=lambda row: row.sequence)
@@ -659,9 +664,12 @@ async def _calibrate_queue_model(ctx: HealthContext, model: str) -> Calibration 
     偏離 ``--long-seconds``。量過的結果先查 ``ctx.shared`` 的快取，
     沒量過才送一個校準請求，並照 ``calibrate`` 檢查 ``long_tokens_cap``。
     """
-    # 三個來源（shared['calibration']、shared['calibrations']、剛量到的結果）
-    # 收斂成同一個 result，最後統一檢查 long_tokens_cap；快取命中也要檢查，
+    # 四個來源（shared['calibration']、shared['calibrations']、
+    # shared['calibration_measurements'] 的已量清單、剛量到的結果）收斂成
+    # 同一個 result，最後統一檢查 long_tokens_cap；快取命中也要檢查，
     # 否則 calibrations 裡量過的快模型會繞過上限直接用來估 max_tokens。
+    # calibrate 因超過上限 SKIP 時不會寫入前兩個 key，但
+    # calibration_measurements 仍保留量到的結果，不可再量一次。
     cached = ctx.shared.get("calibration")
     if isinstance(cached, Calibration) and cached.model.lower() == model.lower():
         result = cached
@@ -673,6 +681,15 @@ async def _calibrate_queue_model(ctx: HealthContext, model: str) -> Calibration 
                 if isinstance(item, Calibration) and item.model.lower() == model.lower():
                     result = item
                     break
+        if result is None:
+            measurements = ctx.shared.get("calibration_measurements")
+            if isinstance(measurements, (list, tuple)) and measurements:
+                first = measurements[0]
+                if isinstance(first, (list, tuple)):
+                    for item in first:
+                        if isinstance(item, Calibration) and item.model.lower() == model.lower():
+                            result = item
+                            break
         if result is None:
             measured = await _measure(ctx, model)
             if isinstance(measured, Outcome):

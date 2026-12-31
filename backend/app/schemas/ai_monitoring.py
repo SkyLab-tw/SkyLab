@@ -72,6 +72,8 @@ class AIMonitoringModelSummary(BaseModel):
     failed_calls: int
     error_rate: float | None = None
     avg_latency_ms: int | None = None
+    proxy_calls: int = 0
+    template_calls: int = 0
 
 
 class AIMonitoringOverview(BaseModel):

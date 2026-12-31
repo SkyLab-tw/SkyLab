@@ -352,6 +352,41 @@ def test_apply_ttl_stop_retries_email_when_scheduled_but_not_notified(
     assert resource.expiry_notified_at == NOW
 
 
+def test_apply_ttl_stop_stopped_machine_sends_expired_notice_without_rescheduling(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 到期時機器已經停著：不排關機，信件要說已到期、寬限期後刪除，
+    # 而不是說系統即將自動關機
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(lifecycle_service, "send_email", lambda **kw: sent.append(kw))
+    resource = _resource(expiry_notified_at=None)
+    lifecycle_service._apply_ttl_stop(  # type: ignore[arg-type]
+        _FakeSession(), resource, NOW, is_running=False
+    )
+    assert env["auto_stops"] == []
+    assert len(sent) == 1
+    assert sent[0]["subject"] == "[SkyLab] 資源 VMID 101 已到期，將在寬限期後刪除"
+    assert "目前已停止" in sent[0]["html_content"]
+    assert "寬限期過後資源將被刪除" in sent[0]["html_content"]
+    assert "將自動關機" not in sent[0]["html_content"]
+    assert "即將自動關機" not in sent[0]["subject"]
+    assert resource.expiry_notified_at == NOW
+
+
+def test_ttl_lifecycle_stopped_expired_machine_gets_expired_notice(
+    env: dict[str, Any],
+) -> None:
+    # 寬限期已過、還沒寄過這次到期的通知、機器已停著：走 stop 的通知
+    # 路徑，但不排關機，刪除仍要等這封信寄出後的寬限期
+    resource = _resource(expiry_date=date(2026, 7, 1), expiry_notified_at=None)
+    env["resources"] = [resource]
+    env["pve_map"] = {101: {"status": "stopped"}}
+    assert lifecycle_service.process_ttl_lifecycle() == 1
+    assert env["auto_stops"] == []
+    assert env["emails"] == ["[SkyLab] 資源 VMID 101 已到期，將在寬限期後刪除"]
+    assert resource.expiry_notified_at == NOW
+
+
 def test_apply_ttl_warn_failure_does_not_mark_notified(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -487,6 +522,73 @@ def test_ttl_round_stops_sending_after_connection_error(
     assert len(attempts) == 1
     assert first.expiry_notified_at is None
     assert second.expiry_notified_at is None
+
+
+def test_ttl_round_continues_after_per_message_smtp_error(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # SMTPDataError 只跟這一封信有關（例如伺服器拒收內容），不是連線壞掉：
+    # 這一台仍要退避並回報失敗，但下一台同一輪還要嘗試寄信。
+    first = _resource(vmid=101)
+    second = _resource(vmid=102)
+    env["resources"] = [first, second]
+    monkeypatch.setattr(
+        lifecycle_service, "decide_ttl_action", lambda **kw: TtlAction.warn
+    )
+    attempts: list[Any] = []
+
+    def fail_first_then_ok(**kw: Any) -> None:
+        attempts.append(kw)
+        if len(attempts) == 1:
+            raise smtplib.SMTPDataError(451, b"try again later")
+
+    monkeypatch.setattr(lifecycle_service, "send_email", fail_first_then_ok)
+    assert lifecycle_service.process_ttl_lifecycle() == 2
+    assert len(attempts) == 2
+    assert first.expiry_notified_at is None
+    assert second.expiry_notified_at == NOW
+    assert lifecycle_service._email_connection_error_seen is False
+
+
+def test_send_owner_email_smtp_connection_errors_flag_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _make_fail(exc_factory: Any) -> Any:
+        def fail(**kw: Any) -> None:
+            raise exc_factory()
+
+        return fail
+
+    for index, exc_factory in enumerate(
+        (
+            lambda: smtplib.SMTPServerDisconnected("connection dropped"),
+            lambda: smtplib.SMTPConnectError(421, b"service not available"),
+        )
+    ):
+        monkeypatch.setattr(lifecycle_service, "send_email", _make_fail(exc_factory))
+        lifecycle_service._email_connection_error_seen = False
+        assert (
+            lifecycle_service._send_owner_email(  # type: ignore[arg-type]
+                _resource(vmid=101 + index), "s", "h", NOW
+            )
+            is False
+        )
+        assert lifecycle_service._email_connection_error_seen is True
+
+
+def test_send_owner_email_other_smtp_errors_do_not_flag_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(**kw: Any) -> None:
+        raise smtplib.SMTPDataError(451, b"try again later")
+
+    monkeypatch.setattr(lifecycle_service, "send_email", fail)
+    lifecycle_service._email_connection_error_seen = False
+    assert (
+        lifecycle_service._send_owner_email(_resource(), "s", "h", NOW)  # type: ignore[arg-type]
+        is False
+    )
+    assert lifecycle_service._email_connection_error_seen is False
 
 
 def test_ttl_warn_recipients_refused_5xx_marks_notified(

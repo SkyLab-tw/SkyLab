@@ -118,7 +118,8 @@ def _make_settings(**overrides: object) -> Settings:
 def test_missing_environment_is_rejected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 缺漏 ENVIRONMENT 時不可默默當成 local：local 會掛上免登入建帳端點。
+    # 缺漏 ENVIRONMENT 時不可默默當成 local：local 會放寬預設密鑰檢查、
+    # 讓 Redis 連不上時照常啟動，並開放 /docs。
     monkeypatch.delenv("ENVIRONMENT", raising=False)
     with pytest.raises(ValidationError, match="ENVIRONMENT"):
         Settings(_env_file=None, **{**_REQUIRED, "SECRET_KEY": "z" * 43})  # type: ignore[arg-type]

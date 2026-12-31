@@ -421,8 +421,16 @@ def test_enroll_skips_duplicate_without_failing_the_batch() -> None:
         def __init__(self) -> None:
             self.pending: list[object] = []
             self.flushed: list[object] = []
+            self.query_count = 0
 
         def exec(self, _stmt: object) -> SimpleNamespace:
+            # 第一次查是寫入前的預查（還沒看到並行插入的列），撞唯一鍵後
+            # 重查才看得到已在名單上的列
+            self.query_count += 1
+            if self.query_count == 2:
+                return SimpleNamespace(
+                    first=lambda: SimpleNamespace(user_id=dupe_id)
+                )
             return SimpleNamespace(first=lambda: None)
 
         def add(self, obj: object) -> None:
@@ -447,3 +455,43 @@ def test_enroll_skips_duplicate_without_failing_the_batch() -> None:
     assert added == 1
     assert [row.user_id for row in session.flushed] == [ok_id]  # type: ignore[attr-defined]
     assert session.pending == []
+
+
+def test_enroll_reraises_integrity_error_when_not_already_enrolled() -> None:
+    """完整性錯誤但重查名單上沒有這個人時，不能當成重複跳過，要重新拋出。"""
+    from sqlalchemy.exc import IntegrityError
+
+    class _Savepoint:
+        def __init__(self, session: "_FakeFailingSession") -> None:
+            self.session = session
+
+        def __enter__(self) -> "_Savepoint":
+            return self
+
+        def __exit__(self, exc_type: object, *_args: object) -> bool:
+            if exc_type is not None:
+                self.session.pending.clear()
+            return False
+
+    class _FakeFailingSession:
+        def __init__(self) -> None:
+            self.pending: list[object] = []
+
+        def exec(self, _stmt: object) -> SimpleNamespace:
+            return SimpleNamespace(first=lambda: None)
+
+        def add(self, obj: object) -> None:
+            self.pending.append(obj)
+
+        def flush(self) -> None:
+            raise IntegrityError("INSERT", {}, Exception("foreign key violation"))
+
+        def begin_nested(self) -> _Savepoint:
+            return _Savepoint(self)
+
+    with pytest.raises(IntegrityError):
+        class_roster_service._enroll(
+            _FakeFailingSession(),  # type: ignore[arg-type]
+            SimpleNamespace(id=uuid.uuid4()),  # type: ignore[arg-type]
+            [SimpleNamespace(id=uuid.uuid4())],  # type: ignore[arg-type]
+        )

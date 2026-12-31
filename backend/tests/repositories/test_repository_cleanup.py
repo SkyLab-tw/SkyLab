@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from contextlib import nullcontext
 from typing import Any
 
 import pytest
@@ -21,7 +22,12 @@ class _LayoutSession:
         self.existing_vmids = existing_vmids
         self.added: list[Any] = []
         self.get_calls: list[int] = []
+        self.nested_calls = 0
         self.committed = False
+
+    def begin_nested(self) -> Any:
+        self.nested_calls += 1
+        return nullcontext()
 
     def get(self, model: type, key: int) -> Any:
         assert model is Resource
@@ -71,6 +77,9 @@ def test_upsert_layout_batch_skips_vm_nodes_without_resource(
     assert [(n.vmid, n.node_type) for n in inserted] == [(None, "gateway")]
     # 每個 VM 節點只查一次 Resource，gateway 不查
     assert session.get_calls == [101, 202]
+    # 實際寫入的節點各自開一層 savepoint，衝突時只回滾自己那一層；
+    # 找不到 Resource 被略過的 202 不開
+    assert session.nested_calls == 2
 
 
 def test_repositories_package_has_no_reexports() -> None:

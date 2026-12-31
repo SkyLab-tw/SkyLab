@@ -130,7 +130,7 @@ def test_machine_context_is_logical_and_target_collection_unions_snapshot_keys()
     assert target_node_keys_from_snapshot(
         {
             "target_node_key": "web",
-            "items": [{"target_node_key": "db"}, {"target_node_key": "web"}],
+            "items": [{"target_node_key": "db"}],
         }
     ) == {"web", "db"}
     assert target_node_keys_from_snapshot(None) == set()

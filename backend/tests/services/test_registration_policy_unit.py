@@ -1,5 +1,6 @@
 """Registration and approval checks with an isolated in-memory user table."""
 
+import logging
 from datetime import datetime, timedelta, timezone
 from html import unescape
 from urllib.parse import parse_qs, urlparse
@@ -21,7 +22,11 @@ from app.repositories import user as user_repo
 from app.schemas.common import TokenPayload
 from app.schemas.user import UserRegister, UserUpdate
 from app.services.user import auth_service, user_service
-from app.services.user.registration_policy_service import get_policy, update_policy
+from app.services.user.registration_policy_service import (
+    get_policy,
+    get_stored_policy,
+    update_policy,
+)
 
 
 @pytest.fixture
@@ -587,3 +592,154 @@ def test_stored_signup_becomes_ineffective_with_mailcatcher(school_db, monkeypat
         user_service.register_user(
             session=school_db, user_in=UserRegister(email="student@gmail.com")
         )
+
+
+def test_register_user_logs_error_when_turnstile_prerequisite_missing(
+    school_db, monkeypatch, caplog
+):
+    """存檔開啟、Turnstile 被拿掉：拒絕註冊時要記 ERROR 說明是 Turnstile 前提不成立。"""
+    _enable_signup_with_turnstile(monkeypatch, school_db)
+    monkeypatch.setattr(settings, "TURNSTILE_SITE_KEY", None)
+    monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", None)
+    with caplog.at_level(logging.ERROR, logger="app.services.user.user_service"):
+        with pytest.raises(BadRequestError):
+            user_service.register_user(
+                session=school_db, user_in=UserRegister(email="student@gmail.com")
+            )
+    errors = [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and record.name == "app.services.user.user_service"
+    ]
+    assert errors
+    assert any("Turnstile" in record.getMessage() for record in errors)
+
+
+def test_register_user_logs_error_when_email_prerequisite_missing(
+    school_db, monkeypatch, caplog
+):
+    """存檔開啟、寄信設定被拿掉：拒絕註冊時要記 ERROR 說明是寄信前提不成立。"""
+    _enable_signup_with_turnstile(monkeypatch, school_db)
+    monkeypatch.setattr(settings, "SMTP_HOST", None)
+    with caplog.at_level(logging.ERROR, logger="app.services.user.user_service"):
+        with pytest.raises(BadRequestError):
+            user_service.register_user(
+                session=school_db, user_in=UserRegister(email="student@gmail.com")
+            )
+    errors = [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and record.name == "app.services.user.user_service"
+    ]
+    assert errors
+    assert any("email delivery" in record.getMessage() for record in errors)
+
+
+def test_register_user_does_not_log_error_when_admin_disabled_signup(
+    school_db, caplog
+):
+    """管理員主動關閉註冊時拒絕是預期行為，不該記 ERROR。"""
+    update_policy(
+        school_db,
+        signup_enabled=False,
+        approval_required=False,
+        google_signup_enabled=False,
+    )
+    with caplog.at_level(logging.ERROR, logger="app.services.user.user_service"):
+        with pytest.raises(BadRequestError):
+            user_service.register_user(
+                session=school_db, user_in=UserRegister(email="student@gmail.com")
+            )
+    assert not [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and record.name == "app.services.user.user_service"
+    ]
+
+
+def test_stored_policy_keeps_signup_enabled_when_prerequisites_are_missing(
+    school_db, monkeypatch
+):
+    """get_stored_policy 回存檔值，get_policy 才遮罩執行期生效值。"""
+    _enable_signup_with_turnstile(monkeypatch, school_db)
+    monkeypatch.setattr(settings, "TURNSTILE_SITE_KEY", None)
+    monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", None)
+    assert get_stored_policy(school_db).signup_enabled is True
+    assert get_policy(school_db).signup_enabled is False
+
+
+def test_saving_other_fields_without_prerequisites_keeps_stored_signup_enabled(
+    school_db, monkeypatch
+):
+    """前提不成立時，前端送的是遮罩後的關閉值：存其他欄位不能把存檔的開啟改寫成關閉。"""
+    _enable_signup_with_turnstile(monkeypatch, school_db)
+    monkeypatch.setattr(settings, "TURNSTILE_SITE_KEY", None)
+    monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", None)
+    assert get_policy(school_db).signup_enabled is False
+
+    policy = update_policy(
+        school_db,
+        signup_enabled=False,
+        approval_required=True,
+        google_signup_enabled=False,
+        student_email_domain="school.edu.tw",
+    )
+    assert policy.approval_required is True
+    assert policy.google_signup_enabled is False
+    assert policy.student_email_domain == "school.edu.tw"
+    school_db.expire_all()
+    assert school_db.get(RegistrationPolicy, 1).signup_enabled is True
+    assert get_policy(school_db).signup_enabled is False
+
+    # 前提恢復後，存的開啟仍生效。
+    monkeypatch.setattr(settings, "TURNSTILE_SITE_KEY", "site-key")
+    monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", "secret-key")
+    assert get_policy(school_db).signup_enabled is True
+
+
+def test_saving_other_fields_with_stored_signup_enabled_and_requested_on(
+    school_db, monkeypatch
+):
+    """已存開啟時，前提不成立也允許送開啟並存其他欄位，不應以錯誤擋下整次存檔。"""
+    _enable_signup_with_turnstile(monkeypatch, school_db)
+    monkeypatch.setattr(settings, "TURNSTILE_SITE_KEY", None)
+    monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", None)
+
+    policy = update_policy(
+        school_db,
+        signup_enabled=True,
+        approval_required=True,
+        google_signup_enabled=True,
+    )
+    assert policy.approval_required is True
+    school_db.expire_all()
+    assert school_db.get(RegistrationPolicy, 1).signup_enabled is True
+
+
+def test_enabling_signup_without_prerequisites_still_rejected_when_not_stored(
+    school_db, monkeypatch
+):
+    """存檔不是開啟時，前提不成立仍不能新開信箱註冊，且其他欄位也不應被存下。"""
+    _enable_signup_with_turnstile(monkeypatch, school_db)
+    update_policy(
+        school_db,
+        signup_enabled=False,
+        approval_required=False,
+        google_signup_enabled=True,
+    )
+    monkeypatch.setattr(settings, "TURNSTILE_SITE_KEY", None)
+    monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", None)
+    with pytest.raises(BadRequestError):
+        update_policy(
+            school_db,
+            signup_enabled=True,
+            approval_required=True,
+            google_signup_enabled=True,
+        )
+    school_db.expire_all()
+    stored = school_db.get(RegistrationPolicy, 1)
+    assert stored.signup_enabled is False
+    assert stored.approval_required is False

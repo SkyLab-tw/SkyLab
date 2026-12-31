@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -1033,6 +1034,48 @@ def test_my_requests_provisioning_cancel_states_in_flight_rejection() -> None:
     assert "我的資源" in cancel.help
 
 
+def test_gateway_install_copy_keeps_admin_on_page_until_sync() -> None:
+    """安裝後同步只由「安裝服務」分頁在看到安裝中轉為完成時觸發，離開後不會補做。
+
+    說明不能寫可以離開、完成後自動同步；要寫請留在頁面直到安裝完成，
+    中途離開的話安裝完成後回到「安裝服務」分頁手動按同步。
+    """
+    surface = _surface("gateway")
+    install_features = [
+        feature
+        for feature in surface.features
+        if feature.startswith("「安裝服務」：確認安裝參數")
+    ]
+    assert install_features
+    for feature in install_features:
+        assert "請留在這個頁面直到安裝完成" in feature
+        assert "重新同步回 Gateway" in feature
+        assert "回到「安裝服務」分頁按「同步規則到 Gateway」" in feature
+        assert "可以離開此頁" not in feature
+        assert "自動把網域" not in feature
+    start = find_element(surface, "gateway.install_start")
+    assert start is not None
+    assert "請留在這個頁面直到安裝完成" in start.help
+    assert "重新同步回 Gateway" in start.help
+    assert "回到「安裝服務」分頁按「同步規則到 Gateway」" in start.help
+    assert "可以離開此頁" not in start.help
+    assert "自動把網域" not in start.help
+
+    root = Path(__file__).resolve().parents[2]
+    en_manual = (root / "website" / "manual" / "gateway.md").read_text(encoding="utf-8")
+    assert "Stay on this page until the installation finishes" in en_manual
+    assert "**Sync rules to Gateway**" in en_manual
+    assert "you can leave the page" not in en_manual
+    assert "synced back to the Gateway automatically" not in en_manual
+    zh_manual = (root / "website" / "zh-TW" / "manual" / "gateway.md").read_text(
+        encoding="utf-8"
+    )
+    assert "請留在這個頁面" in zh_manual
+    assert "回到「安裝服務」分頁再按「同步規則到 Gateway」" in zh_manual
+    assert "可以離開此頁" not in zh_manual
+    assert "完成後會自動把網域" not in zh_manual
+
+
 def test_my_resources_provisioning_cancel_states_in_flight_rejection() -> None:
     """我的資源的「開通中」取消申請同樣要寫明建立作業進行中會被拒絕、超過 30 分鐘才可取消。"""
     surface = _surface("my-resources")
@@ -1047,3 +1090,113 @@ def test_my_resources_provisioning_cancel_states_in_flight_rejection() -> None:
     assert "30 分鐘" in joined
     assert "機器建好後不能取消" in joined
     assert "刪除" in joined
+
+
+def test_force_reset_is_vm_only_in_assistant_and_manuals() -> None:
+    """LXC 容器沒有強制重置，改用重新啟動；批量強制重置會略過容器。
+
+    電源選單與批量操作都已只把強制重置送給 VM，手冊與助手知識不能還寫得像
+    容器也能強制重置，否則使用者會照著找不存在的選項。
+    """
+    my_resources = _surface("my-resources")
+    power_features = [
+        feature for feature in my_resources.features if "電源控制" in feature
+    ]
+    assert power_features
+    assert any(
+        "LXC 容器沒有「強制重置」" in feature and "請改用「重新啟動」" in feature
+        for feature in power_features
+    )
+
+    resource_mgmt = _surface("resource-mgmt")
+    assert any(
+        "LXC 容器沒有「強制重置」" in feature and "請改用「重新啟動」" in feature
+        for feature in resource_mgmt.features
+    )
+    assert any(
+        "批量強制重置會略過容器" in feature for feature in resource_mgmt.features
+    )
+    power = find_element(resource_mgmt, "resmgmt.power")
+    assert power is not None
+    assert "LXC 容器沒有「強制重置」" in power.help
+    assert "請改用「重新啟動」" in power.help
+
+    root = Path(__file__).resolve().parents[2]
+    for relative, phrases in (
+        (
+            "website/zh-TW/manual/my-resources.md",
+            ["LXC 容器沒有「強制重置」", "請改用「重新啟動」"],
+        ),
+        (
+            "website/zh-TW/manual/resource-management.md",
+            ["LXC 容器沒有「強制重置」", "請改用「重新啟動」", "批量強制重置會略過容器"],
+        ),
+        (
+            "website/manual/my-resources.md",
+            ["LXC containers have no **Force reset**", "use **Reboot** instead"],
+        ),
+        (
+            "website/manual/resource-management.md",
+            [
+                "LXC containers have no **Force reset**",
+                "use **Reboot** instead",
+                "Batch **Force reset** skips containers",
+            ],
+        ),
+    ):
+        text = (root / relative).read_text(encoding="utf-8")
+        for phrase in phrases:
+            assert phrase in text, (relative, phrase)
+
+
+def test_rejected_registration_reapproval_in_assistant_and_manuals() -> None:
+    """拒絕待審核註冊前要先確認，誤拒要在使用者清單重新核准。
+
+    拒絕後帳號無法登入、同一 Email 不能再註冊，復原路徑不在待審核清單，
+    而是使用者清單那一列的打勾圖示；手冊與助手知識都要寫明，否則管理員
+    誤拒後找不到復原方式。
+    """
+    admin = _surface("admin")
+    pending_features = [
+        feature
+        for feature in admin.features
+        if "待審核註冊" in feature and "逐筆按" in feature
+    ]
+    assert pending_features
+    assert any(
+        "先跳出確認視窗" in feature
+        and "同一個 Email 也不能再註冊" in feature
+        and "打勾圖示「重新核准註冊」" in feature
+        for feature in pending_features
+    )
+
+    pending = find_element(admin, "admin.pending_registrations")
+    assert pending is not None
+    assert "先跳出確認視窗" in pending.help
+    assert "同一個 Email 也不能再註冊" in pending.help
+    assert "打勾圖示「重新核准註冊」" in pending.help
+
+    root = Path(__file__).resolve().parents[2]
+    for relative, phrases in (
+        (
+            "website/zh-TW/manual/admin-users.md",
+            [
+                "按「拒絕」會先跳出確認視窗",
+                "同一個 Email 也不能再註冊",
+                "打勾圖示「重新核准註冊」",
+                "已拒絕的帳號請用使用者清單的「重新核准註冊」",
+            ],
+        ),
+        (
+            "website/manual/admin-users.md",
+            [
+                "Clicking **Reject** first asks for confirmation",
+                "the same email address can't register again",
+                "check-mark icon, **Re-approve registration**",
+                "Use **Re-approve registration** in the user list for rejected accounts",
+            ],
+        ),
+    ):
+        text = (root / relative).read_text(encoding="utf-8")
+        for phrase in phrases:
+            assert phrase in text, (relative, phrase)

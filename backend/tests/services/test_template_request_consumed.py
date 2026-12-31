@@ -46,6 +46,11 @@ def test_mark_linked_request_consumed_sets_failed_and_markers(
     added: list[Any] = []
     session = SimpleNamespace(add=added.append)
     monkeypatch.setattr(
+        resource_service.resource_repo,
+        "get_resource_with_trashed",
+        lambda *, session, vmid: None,
+    )
+    monkeypatch.setattr(
         resource_service.vm_request_repo,
         "get_latest_approved_vm_request_by_vmid",
         lambda *, session, vmid: request if vmid == 102 else None,
@@ -97,10 +102,6 @@ def test_mark_linked_request_consumed_prefers_source_request_over_reused_vmid(
         def add(self, obj: Any) -> None:
             added.append(obj)
 
-        # 有 exec 才會走來源申請路徑（測試替身的判斷依據）
-        def exec(self, *_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("unexpected exec")
-
     session = _Session()
     monkeypatch.setattr(
         resource_service.resource_repo,
@@ -144,6 +145,11 @@ def test_mark_linked_request_consumed_without_linked_request_is_noop(
 ) -> None:
     added: list[Any] = []
     session = SimpleNamespace(add=added.append)
+    monkeypatch.setattr(
+        resource_service.resource_repo,
+        "get_resource_with_trashed",
+        lambda *, session, vmid: None,
+    )
     monkeypatch.setattr(
         resource_service.vm_request_repo,
         "get_latest_approved_vm_request_by_vmid",

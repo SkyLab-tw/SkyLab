@@ -711,6 +711,45 @@ async def test_retry_storm_capped_with_leaked_in_progress_is_fail(monkeypatch):
     assert _chat_count(px) <= 12
 
 
+async def test_retry_storm_capped_outer_cancel_is_not_swallowed(monkeypatch):
+    """封頂後等待 storm 結束期間外層被取消，取消不可被吞掉繼續跑後置檢查。"""
+    cleanup_started = asyncio.Event()
+
+    async def capped_storm(client, *_args, **_kwargs):
+        # 假裝已送達上限，讓外層輪詢封頂並取消本任務；被取消後
+        # 再停一會兒，給外層取消一個落在封頂收尾期間的時機。
+        client.sent = 999
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await asyncio.sleep(30)
+
+    monkeypatch.setattr(qc, "run_retry_storm", capped_storm)
+    ctx = make_ctx(proxy(3), duration=5.0, max_calls=12, window_poll=1.0)
+    await ctx.refresh_statuses()
+    outer = asyncio.create_task(qc.check_retry_storm(ctx))
+    await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+    outer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+
+
+async def test_retry_storm_capped_storm_error_is_reraised(monkeypatch):
+    async def failing_storm(client, *_args, **_kwargs):
+        client.sent = 999
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("storm failed while stopping")
+
+    monkeypatch.setattr(qc, "run_retry_storm", failing_storm)
+    ctx = make_ctx(proxy(3), duration=5.0, max_calls=12, window_poll=1.0)
+    await ctx.refresh_statuses()
+    with pytest.raises(RuntimeError, match="storm failed while stopping"):
+        await qc.check_retry_storm(ctx)
+
+
 # ── combo ───────────────────────────────────────────────────
 OPTIONS = HealthOptions()
 
@@ -1098,6 +1137,43 @@ async def test_combo_single_cached_calibration_over_cap_skips(monkeypatch):
     assert out.status == SKIP, out.evidence
     assert "上限" in out.evidence
     assert _chat_count(px) == 0
+
+
+async def test_calibrate_queue_model_reuses_measurements_after_calibrate_over_cap(
+    monkeypatch,
+):
+    # calibrate 因超過上限 SKIP 時不會寫入 calibration／calibrations，
+    # 但 calibration_measurements 仍保留量到的結果：combo 校準應重用
+    # 它並照樣檢查上限，不可再呼叫 _measure。
+    from ai_api_live import keepalive_checks as kc
+
+    px = KeepaliveProxy(
+        keys={f"ccai_key{i}": FakeAccount() for i in range(1, 4)},
+        limits={"model-a": 20},
+        total=1.0,
+    )
+    ctx = make_ctx(
+        px,
+        long_model="model-a",
+        long_seconds=0.6,
+        long_tokens_cap=10,
+        window_poll=1.0,
+    )
+    await ctx.refresh_statuses()
+    first = await kc.calibrate(ctx)
+    assert first.status == SKIP, first.evidence
+    assert "上限" in first.evidence
+    assert "calibration" not in ctx.shared
+    assert "calibrations" not in ctx.shared
+    assert ctx.shared["calibration_measurements"][0]
+
+    async def forbidden_measure(_ctx, _model):
+        raise AssertionError("已量過的模型不應再送校準請求")
+
+    monkeypatch.setattr(qc, "_measure", forbidden_measure)
+    result = await qc._calibrate_queue_model(ctx, "model-a")
+    assert result.status == SKIP, result.evidence
+    assert "上限" in result.evidence
 
 
 def test_request_payload_adds_a_unique_prefix_each_call():

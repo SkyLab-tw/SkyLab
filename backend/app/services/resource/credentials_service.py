@@ -210,8 +210,46 @@ def _guest_remove_key_script(username: str, key_line: str) -> str:
     )
 
 
+def _guest_remove_key_by_base64_script(username: str, base64_value: str) -> str:
+    """從登入帳號的 authorized_keys 刪掉所有含指定 base64 的有效金鑰行。
+
+    只刪欄位中有已知金鑰類型、緊接著那個欄位與指定值完全相同的行：
+    base64 以欄位相等比對，不用正規表示式，也不把含在註解、格式異常行
+    或較長字串中的相同片段刪掉。檔案不存在視為已刪（回 0）。
+    guest agent 以 root 執行。
+    """
+    q = shlex.quote
+    key_types = " ".join(sorted(_KEY_TYPES))
+    awk_program = (
+        'BEGIN { n = split("'
+        + key_types
+        + '", valid_types, " "); for (k = 1; k <= n; k++) valid[valid_types[k]] = 1 } '
+        'substr($0, 1, 1) == "#" { print; next } '
+        "{ drop = 0; "
+        "for (i = 1; i < NF; i++) { "
+        "if (($i in valid) && $(i + 1) == b64) { drop = 1; break } } "
+        "if (!drop) print }"
+    )
+    return (
+        f"USER={q(username)}; "
+        f"KEY_B64={q(base64_value)}; "
+        f"HOME_DIR=$(getent passwd \"$USER\" | cut -d: -f6); "
+        f"[ -n \"$HOME_DIR\" ] || exit 1; "
+        f'FILE="$HOME_DIR/.ssh/authorized_keys"; '
+        f'[ -f "$FILE" ] || exit 0; '
+        f'TMP="$FILE.skylab-tmp"; '
+        f"awk -v b64=\"$KEY_B64\" '{awk_program}' \"$FILE\" > \"$TMP\"; status=$?; "
+        f'if [ "$status" -ne 0 ]; then rm -f "$TMP"; exit 1; fi; '
+        f'chmod 600 "$TMP" && chown "$USER" "$TMP" && mv "$TMP" "$FILE" '
+        f'|| {{ rm -f "$TMP"; exit 1; }}'
+    )
+
+
 def _qemu_remove_guest_keys(
-    resource_info: dict[str, Any], vmid: int, removed_keys: list[str]
+    resource_info: dict[str, Any],
+    vmid: int,
+    removed_keys: list[str],
+    remaining_keys: list[str] | None = None,
 ) -> bool:
     """經 guest agent 從 VM 內的 authorized_keys 刪掉已從 PVE 清單移除的金鑰。
 
@@ -221,14 +259,29 @@ def _qemu_remove_guest_keys(
     呼叫端必須明確告知使用者舊金鑰仍留在機器內，不能只說「重開機後生效」。
     LXC 每次都整份覆寫 authorized_keys，不用這條路徑。
     """
-    targets: list[str] = []
+    remaining_identities: set[tuple[str, str]] = set()
+    for key in remaining_keys or []:
+        parsed = _key_type_and_base64(key.strip())
+        if parsed is not None:
+            remaining_identities.add(parsed)
+    exact_targets: list[str] = []
+    base64_targets: list[str] = []
     for key in removed_keys:
         stripped = key.strip()
-        # 註解或格式異常的行不是有效金鑰，不用清理 guest；有效金鑰則以整行
-        # 刪除，清單上仍保留的同金鑰不同行不會被連帶刪掉。
-        if _key_type_and_base64(stripped) is not None and stripped not in targets:
-            targets.append(stripped)
-    if not targets:
+        parsed = _key_type_and_base64(stripped)
+        if parsed is None:
+            # 註解或格式異常的行不是有效金鑰，不用清理 guest。
+            continue
+        if parsed in remaining_identities:
+            # PVE 剩餘清單仍有同一把金鑰（類型＋base64），只刪送來的那一行，
+            # 選項或註解不同的同金鑰行仍是清單上保留的金鑰，不可連帶刪掉。
+            if stripped not in exact_targets:
+                exact_targets.append(stripped)
+        elif parsed[1] not in base64_targets:
+            # 剩餘清單已沒有這把金鑰：guest 內任何含這把 base64 的有效行
+            # （選項或註解不同的寫法也算）都要刪，否則舊金鑰仍能登入。
+            base64_targets.append(parsed[1])
+    if not exact_targets and not base64_targets:
         return True
     if not is_running(resource_info):
         logger.warning(
@@ -238,7 +291,7 @@ def _qemu_remove_guest_keys(
     try:
         config = _qemu_config(resource_info, vmid)
     except Exception as exc:
-        logger.warning("VM %s: cannot read config for guest key cleanup: %s", vmid, exc)
+        logger.error("VM %s: cannot read config for guest key cleanup: %s", vmid, exc)
         return False
     if _is_windows_config(config):
         logger.warning(
@@ -255,19 +308,26 @@ def _qemu_remove_guest_keys(
             logger.warning("VM %s guest agent not responding; key cleanup skipped", vmid)
             return False
     except Exception as exc:
-        logger.warning("VM %s guest agent ping failed: %s", vmid, exc)
+        logger.error("VM %s guest agent ping failed: %s", vmid, exc)
         return False
     cleaned = True
-    for key_line in targets:
+    scripts = [
+        _guest_remove_key_script(str(ciuser), key_line) for key_line in exact_targets
+    ]
+    scripts.extend(
+        _guest_remove_key_by_base64_script(str(ciuser), base64_value)
+        for base64_value in base64_targets
+    )
+    for script in scripts:
         try:
             code, _out, err = guest.exec_qemu(
                 node,
                 vmid,
-                ["/bin/sh", "-c", _guest_remove_key_script(str(ciuser), key_line)],
+                ["/bin/sh", "-c", script],
                 timeout=60.0,
             )
         except Exception as exc:
-            logger.warning("VM %s guest key cleanup failed: %s", vmid, exc)
+            logger.error("VM %s guest key cleanup failed: %s", vmid, exc)
             cleaned = False
             continue
         if code != 0:
@@ -652,7 +712,13 @@ def regenerate_ssh_key(
         ssh_private_key=private_pem,
         applied_immediately=applied,
         message=_removal_message(
-            applied, rtype, resource_info, vmid, removed, regenerated=True
+            applied,
+            rtype,
+            resource_info,
+            vmid,
+            removed,
+            regenerated=True,
+            remaining_keys=keys,
         ),
     )
 
@@ -692,6 +758,7 @@ def _removal_message(
     removed_keys: list[str],
     *,
     regenerated: bool = False,
+    remaining_keys: list[str] | None = None,
 ) -> str:
     """移除／換掉金鑰後的提示；QEMU 還要確認 guest 內的舊金鑰已清掉。
 
@@ -700,7 +767,9 @@ def _removal_message(
     時還要同時告知新金鑰要重新開機才生效，否則使用者會拿新私鑰登入失敗。
     """
     if rtype == "qemu" and removed_keys:
-        if not _qemu_remove_guest_keys(resource_info, vmid, removed_keys):
+        if not _qemu_remove_guest_keys(
+            resource_info, vmid, removed_keys, remaining_keys
+        ):
             if regenerated:
                 return t("resource_settings.sshKeyRegenerateGuestCleanupManual")
             return t("resource_settings.sshKeyGuestCleanupManual")
@@ -779,7 +848,9 @@ def remove_authorized_key(
         vmid=vmid,
         authorized_keys=remaining,
         applied_immediately=applied,
-        message=_removal_message(applied, rtype, resource_info, vmid, removed),
+        message=_removal_message(
+            applied, rtype, resource_info, vmid, removed, remaining_keys=remaining
+        ),
     )
 
 

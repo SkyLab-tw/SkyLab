@@ -715,7 +715,7 @@ def _recover_orphan_after_delete_failure(
                     failures=failures,
                 )
         except Exception:
-            logger.warning(
+            logger.error(
                 "Failed to purge backups of removed resource %s", req.vmid, exc_info=True
             )
         resource_service.delete_orphan_db_record(

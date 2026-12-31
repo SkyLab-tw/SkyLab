@@ -16,7 +16,6 @@ from app.models import AlertEvent, AlertMetric, AlertScope, TaskRecordStatus
 from app.repositories import gateway_config as gw_repo
 from app.repositories import proxmox_connection as connection_repo
 from app.services.monitoring import (
-    alert_service,
     heartbeat_service,
     system_health_service,
 )
@@ -340,26 +339,23 @@ def test_collect_components_orders_every_check(monkeypatch: pytest.MonkeyPatch) 
 # ─── 系統告警 ──────────────────────────────────────────────────────────────
 
 
-def test_notify_admins_sends_each_email_and_survives_failures(
+def test_send_system_alert_emails_sends_each_alert_and_survives_failures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.utils as app_utils
 
-    sent: list[tuple[str, str]] = []
+    sent: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
         shs, "settings", SimpleNamespace(emails_enabled=True)
-    )
-    monkeypatch.setattr(
-        alert_service,
-        "list_active_admin_emails",
-        lambda _s: ["bad@example.com", "a@example.com"],
     )
 
     def fake_send(*, email_to: str, subject: str, html_content: str) -> None:
         if email_to == "bad@example.com":
             raise RuntimeError("smtp down")
-        sent.append((email_to, subject))
-        assert subject.rsplit("] ", 1)[1] in html_content
+        # 只記錄、不在這裡斷言：_send_system_alert_emails 會把寄信例外
+        # （含 AssertionError）一併記錄並繼續寄下一封，內容錯誤必須在
+        # 函式返回後由測試本體檢查，才不會被吞掉。
+        sent.append((email_to, subject, html_content))
 
     monkeypatch.setattr(app_utils, "send_email", fake_send)
     alert = AlertEvent(
@@ -380,11 +376,19 @@ def test_notify_admins_sends_each_email_and_survives_failures(
         message="redis down",
         created_at=datetime(2026, 10, 1, tzinfo=timezone.utc),
     )
-    shs._notify_admins(_FakeSession(), [alert, second_alert])  # type: ignore[arg-type]
-    assert sent == [
+    shs._send_system_alert_emails(
+        ["bad@example.com", "a@example.com"],
+        [
+            shs._system_alert_email_payload(alert),
+            shs._system_alert_email_payload(second_alert),
+        ],
+    )
+    assert [(email_to, subject) for email_to, subject, _html in sent] == [
         ("a@example.com", "[SkyLab 系統告警] component:worker"),
         ("a@example.com", "[SkyLab 系統告警] component:redis"),
     ]
+    assert "component:worker" in sent[0][2]
+    assert "component:redis" in sent[1][2]
 
 
 def _gov_config(**overrides: Any) -> SimpleNamespace:

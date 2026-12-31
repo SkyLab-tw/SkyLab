@@ -775,14 +775,12 @@ def submit_course_provision(
 
     名稱沿用舊稱，實際是所有申請單共用的 provision 入口：本模組的
     _submit_provision 與快速練習（quick_practice）都走這裡。
-    併發上限取自 GovernanceConfig.provision_max_concurrency。
+    併發上限不寫進 payload，由 worker 每次執行重讀 GovernanceConfig。
     """
-    governance = governance_repo.get_governance_config(session=session)
     provision_pool.submit_provision(
         session,
         request_id=request_id,
         user_id=user_id,
-        concurrency=governance.provision_max_concurrency,
     )
 
 

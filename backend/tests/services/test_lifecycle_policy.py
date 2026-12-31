@@ -154,7 +154,7 @@ class TestGraceElapsedRequiresStopNotification:
         assert _ttl(expiry=self.LONG_EXPIRED) is TtlAction.stop
 
     def test_never_notified_stopped_stops_to_send_notice(self) -> None:
-        # 已停著也要走 stop，呼叫端會寄「將自動關機」信並記錄通知時間
+        # 已停著也要走 stop 寄通知，呼叫端會改寄已到期通知、不排關機
         assert _ttl(expiry=self.LONG_EXPIRED, running=False) is TtlAction.stop
 
     def test_only_pre_expiry_warn_does_not_count_as_stop_notice(self) -> None:

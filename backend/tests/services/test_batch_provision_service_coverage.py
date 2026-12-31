@@ -1155,6 +1155,59 @@ def test_restore_of_a_discarded_reservation_locks_the_class_row(
     assert row.purpose == "class_reserved"
 
 
+def test_restore_logs_error_when_released_row_was_deleted(
+    db: Session, caplog: pytest.LogCaptureFixture
+) -> None:
+    """保留列在刪除與還原之間被排程刪掉時，必須記 ERROR 說明哪筆沒還原。"""
+    item = _class(db)
+    key = f"{item.id}:web:{uuid.uuid4()}"
+
+    svc._restore_discarded_reservation(
+        vmid=301, reservation_key=key, ip_address="10.0.0.20"
+    )
+
+    assert key in caplog.text
+    assert "301" in caplog.text
+    assert "10.0.0.20" in caplog.text
+    assert "missing" in caplog.text
+    assert db.exec(
+        select(IpAllocation).where(IpAllocation.ip_address == "10.0.0.20")
+    ).first() is None
+
+
+def test_restore_logs_error_when_released_row_was_taken(
+    db: Session, caplog: pytest.LogCaptureFixture
+) -> None:
+    """保留列已被別人配走時，必須記 ERROR 且不要把別人的列改成預留。"""
+    item = _class(db)
+    key = f"{item.id}:web:{uuid.uuid4()}"
+    other_key = f"{item.id}:web:{uuid.uuid4()}"
+    db.add(
+        IpAllocation(
+            ip_address="10.0.0.20",
+            purpose="released",
+            vmid=None,
+            reservation_key=other_key,
+            teaching_class_id=item.id,
+        )
+    )
+    db.commit()
+
+    svc._restore_discarded_reservation(
+        vmid=301, reservation_key=key, ip_address="10.0.0.20"
+    )
+
+    assert key in caplog.text
+    assert "301" in caplog.text
+    assert "10.0.0.20" in caplog.text
+    assert "already taken" in caplog.text
+    db.expire_all()
+    row = db.exec(
+        select(IpAllocation).where(IpAllocation.ip_address == "10.0.0.20")
+    ).one()
+    assert (row.purpose, row.reservation_key) == ("released", other_key)
+
+
 # ---------------------------------------------------------------------------
 # 回收多個卡死工作時，一個出錯不擋住已回收工作的班級收尾（L-666）
 # ---------------------------------------------------------------------------

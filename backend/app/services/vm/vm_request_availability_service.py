@@ -125,6 +125,7 @@ def assess_existing_request(
         instance_count=1,
         gpu_required=1 if db_request.gpu_mapping_id else 0,
         gpu_mapping_id=db_request.gpu_mapping_id,
+        gpu_mdev_profile=getattr(db_request, "gpu_mdev_profile", None),
         ostemplate=getattr(db_request, "ostemplate", None),
         template_id=getattr(db_request, "template_id", None),
         days=days,
@@ -140,7 +141,7 @@ def assess_existing_request(
         role=role,
         stack_label=db_request.hostname or f"request-{db_request.id}",
         exclude_request_id=db_request.id,
-        # 月曆請求 schema 沒有 vGPU 規格欄位，改由既有申請單的規格帶進選點
+        # 既有申請單的規格也顯式帶進選點（與上面請求物件的同名欄位同值）
         gpu_mdev_profile=getattr(db_request, "gpu_mdev_profile", None),
     )
 
@@ -1399,12 +1400,12 @@ def _to_placement_request(
             1 if request_in.gpu_mapping_id else 0,
         ),
         gpu_mapping_id=request_in.gpu_mapping_id,
-        # 顯式傳入優先（既有申請單查月曆時規格不在請求 schema 裡）；
-        # 否則取請求本身帶的規格（若 API schema 之後加了欄位就自動生效）
+        # 顯式傳入優先（既有申請單查月曆時以申請單的規格為準）；
+        # 否則取請求本身帶的規格
         gpu_mdev_profile=(
             gpu_mdev_profile
             if gpu_mdev_profile is not None
-            else getattr(request_in, "gpu_mdev_profile", None)
+            else request_in.gpu_mdev_profile
         ),
         ostemplate=ostemplate,
         template_vmid=template_vmid,

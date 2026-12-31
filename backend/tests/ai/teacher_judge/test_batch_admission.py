@@ -237,7 +237,9 @@ async def test_cancellation_drains_preparation_and_never_dispatches_ssh(
     try:
         assert await asyncio.to_thread(started.wait, 5)
         task.cancel()
-        await asyncio.sleep(0)
+        # 前置工作還卡著時，給事件迴圈足夠時間：沒有等前置工作就往下走的話，這段時間內就會記失敗
+        await asyncio.sleep(0.2)
+        assert events == []
         assert not task.done()
     finally:
         release.set()

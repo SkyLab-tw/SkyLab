@@ -1234,6 +1234,20 @@ def _restore_discarded_reservation(
                 or row.purpose != ip_management_service.RELEASED_PURPOSE
                 or row.reservation_key is not None
             ):
+                # 保留列在刪除與還原之間被排程刪掉、或已被別人配走時，預留
+                # 就此消失、重試會在 allocate_ip 失敗；必須留一則 ERROR 說明
+                # 是哪一筆、哪個 IP 沒還原回去，否則事後查不到原因。
+                logger.error(
+                    "IP reservation %s for discarded vmid=%s could not be "
+                    "restored: released row for %s is %s (purpose=%s, "
+                    "reservation_key=%s)",
+                    reservation_key,
+                    vmid,
+                    ip_address,
+                    "missing" if row is None else "already taken",
+                    row.purpose if row is not None else None,
+                    row.reservation_key if row is not None else None,
+                )
                 return
             row.vmid = None
             row.resource_vmid = None

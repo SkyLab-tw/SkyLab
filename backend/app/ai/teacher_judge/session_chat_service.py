@@ -219,6 +219,8 @@ def record_chat_failure(
         reason_code=(
             "teacher_judge_workflow_timeout"
             if error_message == "workflow_timeout"
+            else "teacher_judge_output_truncated"
+            if error_message == "model_output_truncated"
             else None
         ),
     )

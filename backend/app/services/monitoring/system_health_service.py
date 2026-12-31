@@ -681,15 +681,6 @@ def _send_system_alert_emails(
                 )
 
 
-def _notify_admins(session: Session, created: list[AlertEvent]) -> None:
-    from app.services.monitoring.alert_service import list_active_admin_emails
-
-    emails = list_active_admin_emails(session)
-    _send_system_alert_emails(
-        emails, [_system_alert_email_payload(alert) for alert in created]
-    )
-
-
 def _refresh_dependency_caches() -> None:
     """刷新 AI、Gateway、PVE 三個探測的快取。
 

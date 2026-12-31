@@ -278,3 +278,32 @@ async def test_logout_ignores_expired_token_revocation_failure(
         _USER_ID, expires_delta=timedelta(minutes=-5)
     )
     await auth_service.logout(access, None)  # 不應拋錯
+
+
+async def test_logout_attempts_every_token_before_raising_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第一個 token 撤銷失敗時仍要試著撤銷後面的 token，全部試完才回 503。"""
+
+    async def fake_get_redis() -> None:
+        return None
+
+    attempted: list[str] = []
+
+    async def fake_revoke_jti(redis: Any, jti: str, exp: int) -> bool:
+        attempted.append(jti)
+        # 第一個（access token）寫不進去，後面的（refresh token）寫得進去
+        return len(attempted) > 1
+
+    monkeypatch.setattr(redis_module, "get_redis", fake_get_redis)
+    monkeypatch.setattr(redis_module, "revoke_jti", fake_revoke_jti)
+    monkeypatch.setattr(redis_module, "redis_failures_are_fatal", lambda: True)
+
+    access = security.create_access_token(
+        _USER_ID, expires_delta=timedelta(minutes=30)
+    )
+    refresh = security.create_refresh_token(_USER_ID, expires_delta=timedelta(days=1))
+    with pytest.raises(AppError) as excinfo:
+        await auth_service.logout(access, refresh)
+    assert excinfo.value.status_code == 503
+    assert len(attempted) == 2

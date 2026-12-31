@@ -516,9 +516,17 @@ def test_interpreter_inline_code_is_rejected_in_any_flag_cluster(
     assert dc._command_argv_issue([interpreter, cluster, code]) is not None
 
 
+# 直譯器白名單外的長旗標一律拒絕，這裡直接列出要驗證的危險寫法，
+# 不依賴編譯器模組裡的常數。
+_INTERPRETER_DENIED_LONG_OPTIONS = (
+    "--command", "--eval", "--print", "--require", "--import", "--loader",
+    "--experimental-loader", "--exec", "--module", "--run",
+)
+
+
 @given(
     interpreter=st.sampled_from(_INTERPRETERS),
-    option=st.sampled_from(sorted(dc._INTERPRETER_DENY_LONG)),
+    option=st.sampled_from(_INTERPRETER_DENIED_LONG_OPTIONS),
     inline=st.booleans(),
 )
 def test_interpreter_long_eval_options_are_rejected(

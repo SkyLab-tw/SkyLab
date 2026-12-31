@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from types import SimpleNamespace
 
@@ -193,8 +194,12 @@ class _FakeRedisForDeviceCodes:
         self.data: dict[str, str] = {}
         self.ttls: dict[str, int] = {}
         self.fail_pop_approved = False
+        self.fail_compare_and_set = False
+        self.fail_get = False
 
     def get(self, key: str) -> str | None:
+        if self.fail_get:
+            raise ConnectionError("redis down")
         return self.data.get(key)
 
     def set(self, key: str, value: str, *, ex: int) -> None:
@@ -210,6 +215,8 @@ class _FakeRedisForDeviceCodes:
     def eval(self, script: str, numkeys: int, *args: str):
         assert numkeys == 1
         if len(args) == 4:
+            if self.fail_compare_and_set:
+                raise ConnectionError("redis down")
             key, expected, new_value, ttl = args
             if self.data.get(key) != expected:
                 return 0
@@ -288,11 +295,11 @@ def test_poll_does_not_deliver_when_take_fails_then_delivers_once_after_recovery
         routes.DeviceApproveRequest(device_code=created.device_code), user
     )
 
-    # 取走時 Redis 失敗：不交付 token，紀錄仍留在 Redis
+    # 取走時 Redis 失敗：回 503 且不交付 token，紀錄仍留在 Redis
     fake.fail_pop_approved = True
     with pytest.raises(HTTPException) as excinfo:
         routes.poll_device_code(created.device_code)
-    assert excinfo.value.status_code == 404
+    assert excinfo.value.status_code == 503
     assert redis_key in fake.data
 
     # Redis 恢復後才交付一次，之後就取不到
@@ -304,3 +311,54 @@ def test_poll_does_not_deliver_when_take_fails_then_delivers_once_after_recovery
     with pytest.raises(HTTPException) as excinfo:
         routes.poll_device_code(created.device_code)
     assert excinfo.value.status_code == 404
+
+
+def test_approve_returns_503_when_redis_write_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redis 可讀不可寫時核准要回 503，不可誤報已核准；恢復後仍可核准。"""
+    fake = _redis_backed_store(monkeypatch)
+    created = routes.create_device_code()
+    redis_key = f"kv:device_code_test:{created.device_code}"
+    body = routes.DeviceApproveRequest(device_code=created.device_code)
+
+    fake.fail_compare_and_set = True
+    with pytest.raises(HTTPException) as excinfo:
+        routes.approve_device_code(body, _user())
+    assert excinfo.value.status_code == 503
+    assert json.loads(fake.data[redis_key])["token"] is None
+
+    fake.fail_compare_and_set = False
+    assert routes.approve_device_code(body, _user()) == {"status": "approved"}
+
+
+def test_deny_returns_503_when_redis_write_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _redis_backed_store(monkeypatch)
+    created = routes.create_device_code()
+    body = routes.DeviceApproveRequest(device_code=created.device_code)
+
+    fake.fail_compare_and_set = True
+    with pytest.raises(HTTPException) as excinfo:
+        routes.deny_device_code(body, _user())
+    assert excinfo.value.status_code == 503
+
+    fake.fail_compare_and_set = False
+    assert routes.deny_device_code(body, _user()) == {"status": "denied"}
+
+
+def test_poll_returns_503_when_redis_read_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """輪詢讀不到 Redis 時回 503，不可誤報找不到裝置碼。"""
+    fake = _redis_backed_store(monkeypatch)
+    created = routes.create_device_code()
+
+    fake.fail_get = True
+    with pytest.raises(HTTPException) as excinfo:
+        routes.poll_device_code(created.device_code)
+    assert excinfo.value.status_code == 503
+
+    fake.fail_get = False
+    assert routes.poll_device_code(created.device_code).status == "pending"

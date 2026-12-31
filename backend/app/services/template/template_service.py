@@ -518,6 +518,19 @@ def _require_source_not_in_trash(session: Session, vmid: int) -> None:
         raise NotFoundError(t("template.sourceVmNotFound", vmid=vmid))
 
 
+def _recheck_source_not_in_trash_after_lock(session: Session, vmid: int) -> None:
+    """拿到交易鎖之後再查一次來源沒有在回收桶裡。
+
+    首次檢查到拿鎖之間來源可能剛被移進回收桶；鎖內重查才能把那段空窗擋住。
+    擋下時先 rollback，放掉 ``_lock_against_gpu_apply`` 拿的交易鎖。
+    """
+    try:
+        _require_source_not_in_trash(session, vmid)
+    except NotFoundError:
+        session.rollback()
+        raise
+
+
 def _reject_update_temp_vm(
     session: Session, source: Resource | None, vmid: int
 ) -> None:
@@ -651,6 +664,7 @@ def _prepare_create(session: Session, user: User, data: VMTemplateCreate) -> VMT
     _reject_update_temp_vm(session, owned, data.source_vmid)
 
     _lock_against_gpu_apply(session, data.source_vmid)
+    _recheck_source_not_in_trash_after_lock(session, data.source_vmid)
     _reject_held_machine(session, user, data.source_vmid)
     _reject_open_mining_incident(session, data.source_vmid)
     # create_template 的 commit 才放掉上面那把交易鎖：在那之前不可以 commit
@@ -808,6 +822,7 @@ def _prepare_retry(
         )
 
     _lock_against_gpu_apply(session, template.pve_vmid)
+    _recheck_source_not_in_trash_after_lock(session, template.pve_vmid)
     _reject_held_machine(session, user, template.pve_vmid)
     _reject_open_mining_incident(session, template.pve_vmid)
     # touch 的 commit 才放掉上面那把交易鎖：在那之前不可以 commit
@@ -1520,9 +1535,10 @@ def _prepare_update_finish(
     # 暫存母機平常可以開機使用，一樣會被偵測；完成更新走的是同一段轉換流程
     _reject_held_machine(session, user, temp_vmid)
     _clear_retry_error(session, template)
-    # 暫存母機是一般 Resource，上面可以重置／備份／還原；完成更新會把那台
-    # 轉成範本，兩邊不能同時跑。拿與轉換共用的交易鎖再查（檢查放最後，
-    # 鎖拿到後不可以再 commit，免得放鎖後才入列）。
+    # 暫存母機雖然登記成一般 Resource，但更新循環期間重置／備份／還原的
+    # 入列都會被 ``reset_service._has_active_template_conversion`` 擋下；
+    # 這裡仍在與轉換共用的交易鎖內查一次已入列的任務，擋下時先 rollback
+    # 放鎖（檢查放最後，鎖拿到後不可以再 commit，免得放鎖後才入列）。
     reset_service._lock_reset_enqueue(session, temp_vmid)
     from app.services.resource import backup_service
 
@@ -2067,7 +2083,10 @@ def _purge_backups_best_effort(
             )
             if owner_token is None and session is not None:
                 try:
-                    resource = get_with_trashed(session, Resource, vmid)
+                    # 包在 savepoint 裡：讀取出錯時只回滾這一步，呼叫端同一個
+                    # session 的後續查詢與 commit 仍可用
+                    with session.begin_nested():
+                        resource = get_with_trashed(session, Resource, vmid)
                     if resource is not None and getattr(resource, "created_at", None):
                         owner_token = backup_service._owner_token(resource.created_at)
                 except Exception:

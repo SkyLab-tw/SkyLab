@@ -821,25 +821,23 @@ def test_send_system_alert_emails_skips_when_email_not_configured(
     assert "not configured" in errors[0][0]
 
 
-def test_notify_admins_escapes_html(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_system_alert_email_payload_escapes_html(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         system_health_service, "settings", SimpleNamespace(emails_enabled=True)
-    )
-    monkeypatch.setattr(
-        "app.services.monitoring.alert_service.list_active_admin_emails",
-        lambda _s: ["admin@example.com"],
     )
     sent: list[str] = []
     monkeypatch.setattr(
         "app.utils.send_email", lambda **kw: sent.append(kw["html_content"])
     )
-    system_health_service._notify_admins(
-        object(),  # type: ignore[arg-type]
+    system_health_service._send_system_alert_emails(
+        ["admin@example.com"],
         [
-            SimpleNamespace(
-                target="component:gateway <b>",
-                message="<script>alert(1)</script>",
-                created_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
+            system_health_service._system_alert_email_payload(
+                SimpleNamespace(
+                    target="component:gateway <b>",
+                    message="<script>alert(1)</script>",
+                    created_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
+                )
             )
         ],
     )

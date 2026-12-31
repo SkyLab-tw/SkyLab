@@ -5,6 +5,7 @@
   "service.model_not_configured": "VLLM_MODEL_NAME is not configured.",
 
   "schemas.title_blank": "title must not be blank",
+  "schemas.title_contains_null_character": "The title contains a character that cannot be stored (NUL). Please remove it and try again.",
   "schemas.rubric_name_blank": "rubric_name must not be blank",
   "schemas.environment_keys_unsupported": "environment_keys contains an unsupported environment",
   "schemas.blank_creation_no_file": "blank creation must not include selected_file_id",

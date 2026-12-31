@@ -245,6 +245,41 @@ def test_api_call_keeps_url_error_as_script_error(monkeypatch):
         mod.Api("http://test/api/v1").call("GET", "/foo")
 
 
+class _FakeResponse:
+    """urlopen 的成功回應替身：回傳固定本體，不連網路。"""
+
+    def __init__(self, body: bytes):
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def read(self, *args, **kwargs):
+        return self._body
+
+
+def test_api_call_parses_json_success_body(monkeypatch):
+    monkeypatch.setattr(
+        mod.urllib.request,
+        "urlopen",
+        lambda request, timeout=None: _FakeResponse(b'{"ok": true}'),
+    )
+    assert mod.Api("http://test/api/v1").call("GET", "/foo") == {"ok": True}
+
+
+def test_api_call_converts_non_json_success_body_to_script_error(monkeypatch):
+    monkeypatch.setattr(
+        mod.urllib.request,
+        "urlopen",
+        lambda request, timeout=None: _FakeResponse(b"<html>Bad Gateway</html>"),
+    )
+    with pytest.raises(mod.ScriptError, match="不是有效的 JSON"):
+        mod.Api("http://test/api/v1").call("GET", "/foo")
+
+
 # ─── 登入與 Turnstile ─────────────────────────────────────────────────────────
 
 
@@ -892,11 +927,60 @@ def test_prepare_and_submit_rejects_unavailable_student():
             "class": {"member_count": 1},
         }
     )
-    with pytest.raises(mod.ScriptError, match="student002@example.com.*inactive"):
+    with pytest.raises(mod.ScriptError) as caught:
         mod.prepare_and_submit(
             api, "tok", cfg, {"id": "cls-1", "course_version_id": "v1"}, "v1"
         )
+    assert "student002@example.com" in str(caught.value)
+    assert "inactive" in str(caught.value)
+    # 停用帳號重跑 seed 解決不了，要到使用者管理處理，不要誤導操作者。
+    assert "使用者管理" in str(caught.value)
+    assert "seed-accounts.py" not in str(caught.value)
     assert not api.called("PUT", "/teaching-classes/cls-1/instructor-machine")
+    assert not api.called("POST", "/teaching-classes/cls-1/provision")
+
+
+def test_prepare_and_submit_not_found_points_to_seed_accounts():
+    cfg = _make_cfg()
+    api = _prepare_api(
+        {
+            "added": 1,
+            "not_found": ["student002@example.com"],
+            "invalid_role": [],
+            "invalid_email": [],
+            "unavailable": [],
+            "class": {"member_count": 1},
+        }
+    )
+    with pytest.raises(mod.ScriptError) as caught:
+        mod.prepare_and_submit(
+            api, "tok", cfg, {"id": "cls-1", "course_version_id": "v1"}, "v1"
+        )
+    assert "student002@example.com" in str(caught.value)
+    assert "seed-accounts.py" in str(caught.value)
+    assert "使用者管理" not in str(caught.value)
+    assert not api.called("POST", "/teaching-classes/cls-1/provision")
+
+
+def test_prepare_and_submit_invalid_role_points_to_user_management():
+    cfg = _make_cfg()
+    api = _prepare_api(
+        {
+            "added": 1,
+            "not_found": [],
+            "invalid_role": ["student002@example.com"],
+            "invalid_email": [],
+            "unavailable": [],
+            "class": {"member_count": 1},
+        }
+    )
+    with pytest.raises(mod.ScriptError) as caught:
+        mod.prepare_and_submit(
+            api, "tok", cfg, {"id": "cls-1", "course_version_id": "v1"}, "v1"
+        )
+    assert "student002@example.com" in str(caught.value)
+    assert "使用者管理" in str(caught.value)
+    assert "seed-accounts.py" not in str(caught.value)
     assert not api.called("POST", "/teaching-classes/cls-1/provision")
 
 

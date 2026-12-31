@@ -307,6 +307,109 @@ def test_row_lock_clause_only_for_postgresql() -> None:
     assert rsk._row_lock_clause(False) == ""
 
 
+class _RecordingResult:
+    def all(self) -> list[object]:
+        return []
+
+
+class _RecordingTransaction:
+    def __init__(self, conn: _RecordingConnection) -> None:
+        self._conn = conn
+
+    def commit(self) -> None:
+        self._conn.events.append("commit")
+
+    def rollback(self) -> None:
+        self._conn.events.append("rollback")
+
+
+class _RecordingConnection:
+    """A connection that records the SQL it is asked to run."""
+
+    def __init__(self) -> None:
+        self.statements: list[str] = []
+        self.events: list[str] = []
+
+    def begin(self) -> _RecordingTransaction:
+        return _RecordingTransaction(self)
+
+    def execute(self, stmt: object, _params: object = None) -> _RecordingResult:
+        self.statements.append(str(stmt))
+        return _RecordingResult()
+
+
+class _FakeConnectContext:
+    def __init__(self, conn: _RecordingConnection) -> None:
+        self._conn = conn
+
+    def __enter__(self) -> _RecordingConnection:
+        return self._conn
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+
+class _PostgresqlLikeEngine:
+    """An engine whose dialect claims PostgreSQL, without a database."""
+
+    def __init__(self, conn: _RecordingConnection) -> None:
+        from types import SimpleNamespace
+
+        self._conn = conn
+        self.dialect = SimpleNamespace(name="postgresql")
+
+    def connect(self) -> _FakeConnectContext:
+        return _FakeConnectContext(self._conn)
+
+
+class _OneTableInspector:
+    def get_table_names(self) -> list[str]:
+        return ["user"]
+
+    def get_columns(self, _table: str) -> list[dict[str, object]]:
+        return [{"name": "totp_secret_encrypted"}]
+
+
+def _run_against_recording_engine(
+    monkeypatch: pytest.MonkeyPatch, *, apply: bool
+) -> _RecordingConnection:
+    conn = _RecordingConnection()
+    monkeypatch.setattr(rsk, "engine", _PostgresqlLikeEngine(conn))
+    monkeypatch.setattr(rsk, "inspect", lambda _engine: _OneTableInspector())
+    monkeypatch.setattr(
+        rsk,
+        "ENCRYPTED_COLUMNS",
+        (rsk.EncryptedColumn("user", "id", "totp_secret_encrypted"),),
+    )
+    monkeypatch.setattr(rsk, "ENCRYPTED_JSON_FIELDS", ())
+    assert (
+        rsk.rotate(
+            new_key="new-key-1234567890",
+            apply=apply,
+            skip_undecryptable=False,
+            old_key="old-key-1234567890",
+        )
+        == 0
+    )
+    return conn
+
+
+def test_preview_takes_no_write_locks(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A preview only reads and rolls back; blocking writers with
+    # LOCK TABLE / FOR UPDATE would be pure cost.
+    conn = _run_against_recording_engine(monkeypatch, apply=False)
+    assert not any("LOCK TABLE" in stmt for stmt in conn.statements)
+    assert not any("FOR UPDATE" in stmt for stmt in conn.statements)
+    assert conn.events == ["rollback"]
+
+
+def test_apply_takes_write_locks(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _run_against_recording_engine(monkeypatch, apply=True)
+    assert any("LOCK TABLE" in stmt for stmt in conn.statements)
+    assert any("FOR UPDATE" in stmt for stmt in conn.statements)
+    assert conn.events == ["commit"]
+
+
 def test_main_stages_env_before_rotating_and_commits_after(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -327,7 +430,7 @@ def test_main_stages_env_before_rotating_and_commits_after(
     assert calls == ["prepare", "rotate", "commit"]
 
 
-def test_main_prints_new_key_when_env_commit_fails(
+def test_main_reports_staged_file_without_key_when_env_commit_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     env = tmp_path / ".env"
@@ -345,10 +448,11 @@ def test_main_prints_new_key_when_env_commit_fails(
     )
     with caplog.at_level(logging.INFO, logger="rotate_secret_key"):
         assert rsk.main() == 1
-    assert "K" * 32 in caplog.text
-    assert env.read_text(encoding="utf-8") == "SECRET_KEY=old\n"
     # The staged file is the only copy of the new .env: it must be kept
-    # and its location reported, not deleted on a failed commit.
+    # and its location reported, not deleted on a failed commit.  The
+    # key itself lives in that file, so it must not also be printed.
+    assert "K" * 32 not in caplog.text
+    assert env.read_text(encoding="utf-8") == "SECRET_KEY=old\n"
     assert (tmp_path / ".env.rotate-tmp").exists()
     assert ".rotate-tmp" in caplog.text
 
@@ -548,6 +652,60 @@ def test_main_logs_and_reraises_when_rotate_raises(
     assert (tmp_path / ".env.rotate-tmp").exists()
 
 
+def test_main_commit_uncertain_with_staged_file_hides_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # With a staged .env the new key already has a home on disk, so the
+    # uncertain-commit report must point at the file, not print the value.
+    env = tmp_path / ".env"
+    env.write_text("SECRET_KEY=old\n", encoding="utf-8")
+
+    def _rotate_commit_uncertain(**_kwargs: object) -> int:
+        raise rsk.CommitUncertainError("提交交易時發生錯誤") from RuntimeError(
+            "connection dropped during commit"
+        )
+
+    monkeypatch.setattr(rsk, "rotate", _rotate_commit_uncertain)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["rotate", "--apply", "--env-file", str(env), "--new-key", "K" * 32],
+    )
+    with caplog.at_level(logging.INFO, logger="rotate_secret_key"):
+        with pytest.raises(rsk.CommitUncertainError):
+            rsk.main()
+    assert "K" * 32 not in caplog.text
+    assert ".rotate-tmp" in caplog.text
+    assert (tmp_path / ".env.rotate-tmp").exists()
+    assert env.read_text(encoding="utf-8") == "SECRET_KEY=old\n"
+
+
+def test_main_prints_staged_file_and_reraises_on_keyboard_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Ctrl+C raises KeyboardInterrupt, which `except Exception` does not
+    # catch: the staged .env must still be reported and left in place.
+    env = tmp_path / ".env"
+    env.write_text("SECRET_KEY=old\n", encoding="utf-8")
+
+    def _rotate_interrupted(**_kwargs: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(rsk, "rotate", _rotate_interrupted)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["rotate", "--apply", "--env-file", str(env), "--new-key", "N" * 32],
+    )
+    with caplog.at_level(logging.INFO, logger="rotate_secret_key"):
+        with pytest.raises(KeyboardInterrupt):
+            rsk.main()
+    assert ".rotate-tmp" in caplog.text
+    assert ".env.bak" in caplog.text
+    assert (tmp_path / ".env.rotate-tmp").exists()
+    assert env.read_text(encoding="utf-8") == "SECRET_KEY=old\n"
+
+
 def test_main_commit_uncertain_prints_new_key_and_reraises(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -665,6 +823,126 @@ def test_prepare_env_update_aborts_when_chown_fails(
     monkeypatch.setattr(os, "chown", _chown_fails)
     with pytest.raises(SystemExit, match="擁有者"):
         rsk.prepare_env_update(env, "new-key-1234567890")
+    assert env.read_text(encoding="utf-8") == "SECRET_KEY=old\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 擁有者在 Windows 上不適用")
+def test_prepare_env_update_reports_leftovers_when_staged_chown_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The backup is written first and the staged file second; failing
+    # the staged chown leaves both on disk.  The abort must name both
+    # paths (and no key value) before re-raising.
+    env = tmp_path / ".env"
+    env.write_text("SECRET_KEY=old\n", encoding="utf-8")
+    calls = {"count": 0}
+
+    def _chown_fails_on_second(*_a: object, **_k: object) -> None:
+        calls["count"] += 1
+        if calls["count"] >= 2:
+            raise OSError("permission denied")
+
+    monkeypatch.setattr(os, "chown", _chown_fails_on_second)
+    with caplog.at_level(logging.INFO, logger="rotate_secret_key"):
+        with pytest.raises(SystemExit, match="擁有者"):
+            rsk.prepare_env_update(env, "new-key-1234567890")
+    assert ".env.bak" in caplog.text
+    assert ".env.rotate-tmp" in caplog.text
+    assert "new-key-1234567890" not in caplog.text
+    assert (tmp_path / ".env.bak").exists()
+    assert (tmp_path / ".env.rotate-tmp").exists()
+    assert env.read_text(encoding="utf-8") == "SECRET_KEY=old\n"
+
+
+def test_prepare_env_update_reports_leftovers_when_write_aborts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Cross-platform equivalent of a chown abort: the second write
+    # (the staged file) raises after creating the file, so both the
+    # backup and the staged file are left behind.
+    env = tmp_path / ".env"
+    env.write_text("SECRET_KEY=old\n", encoding="utf-8")
+    original_write = rsk._write_file_with_mode
+    calls = {"count": 0}
+
+    def _write_fails_on_second(
+        path: Path, content: str, mode: int, *, owner: object = None
+    ) -> None:
+        calls["count"] += 1
+        if calls["count"] >= 2:
+            path.write_text(content, encoding="utf-8")
+            raise SystemExit("無法將擁有者改回")
+        original_write(path, content, mode, owner=owner)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rsk, "_write_file_with_mode", _write_fails_on_second)
+    with caplog.at_level(logging.INFO, logger="rotate_secret_key"):
+        with pytest.raises(SystemExit, match="擁有者"):
+            rsk.prepare_env_update(env, "new-key-1234567890")
+    assert ".env.bak" in caplog.text
+    assert ".env.rotate-tmp" in caplog.text
+    assert "new-key-1234567890" not in caplog.text
+    assert (tmp_path / ".env.bak").exists()
+    assert (tmp_path / ".env.rotate-tmp").exists()
+    assert env.read_text(encoding="utf-8") == "SECRET_KEY=old\n"
+
+
+def test_main_reports_leftovers_and_reraises_when_prepare_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    env = tmp_path / ".env"
+    env.write_text("SECRET_KEY=old\n", encoding="utf-8")
+
+    def _prepare_interrupted(_env_path: Path, _new_key: str) -> Path:
+        (tmp_path / ".env.bak").write_text("SECRET_KEY=old\n", encoding="utf-8")
+        (tmp_path / ".env.rotate-tmp").write_text(
+            "SECRET_KEY=" + "N" * 32 + "\n", encoding="utf-8"
+        )
+        raise KeyboardInterrupt
+
+    def _rotate_must_not_run(**_kwargs: object) -> int:
+        raise AssertionError("staging 中斷後不應輪替")
+
+    monkeypatch.setattr(rsk, "prepare_env_update", _prepare_interrupted)
+    monkeypatch.setattr(rsk, "rotate", _rotate_must_not_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["rotate", "--apply", "--env-file", str(env), "--new-key", "N" * 32],
+    )
+    with caplog.at_level(logging.INFO, logger="rotate_secret_key"):
+        with pytest.raises(KeyboardInterrupt):
+            rsk.main()
+    assert ".env.bak" in caplog.text
+    assert ".env.rotate-tmp" in caplog.text
+    assert "N" * 32 not in caplog.text
+    assert env.read_text(encoding="utf-8") == "SECRET_KEY=old\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 擁有者在 Windows 上不適用")
+def test_main_reports_leftovers_when_staging_chown_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    env = tmp_path / ".env"
+    env.write_text("SECRET_KEY=old\n", encoding="utf-8")
+    calls = {"count": 0}
+
+    def _chown_fails_on_second(*_a: object, **_k: object) -> None:
+        calls["count"] += 1
+        if calls["count"] >= 2:
+            raise OSError("permission denied")
+
+    monkeypatch.setattr(os, "chown", _chown_fails_on_second)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["rotate", "--apply", "--env-file", str(env), "--new-key", "K" * 32],
+    )
+    with caplog.at_level(logging.INFO, logger="rotate_secret_key"):
+        with pytest.raises(SystemExit, match="擁有者"):
+            rsk.main()
+    assert ".env.bak" in caplog.text
+    assert ".env.rotate-tmp" in caplog.text
+    assert "K" * 32 not in caplog.text
     assert env.read_text(encoding="utf-8") == "SECRET_KEY=old\n"
 
 

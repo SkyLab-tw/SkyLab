@@ -427,8 +427,11 @@ async def _sse_lines(response: httpx.Response):
     會把 JSON 字串裡合法出現的 U+2028、U+2029、U+0085 也當成換行，一行
     ``data:`` 被切成兩段就整段壞掉。增量解碼讓多位元組字元跨 chunk 時不裂開；
     緩衝尾巴是 ``\\r`` 時先不切，等下一個位元組確認是不是 ``\\r\\n``。
+    不合法的 UTF-8 用替代字元處理：串流在多位元組字元中間斷線時，尾巴的
+    半個字元也只變成替代字元，由呼叫端照「沒有走到結束原因」處理，不拋
+    ``UnicodeDecodeError``。
     """
-    decoder = codecs.getincrementaldecoder("utf-8")()
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
     buffer = ""
 
     async def _drain(eof: bool):

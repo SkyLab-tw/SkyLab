@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any, Literal
 
@@ -10,6 +11,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from app.infrastructure.ai import model_capabilities
 from app.infrastructure.ai.model_adapter import RequestRoute
 from app.infrastructure.ai.vllm_client import VLLMRequestProfile
+
+logger = logging.getLogger(__name__)
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PROJECT_ROOT = BACKEND_ROOT.parent
@@ -143,7 +146,21 @@ class RoutedSectionConfig(BaseModel):
 
 
 class TemplateRecommendationConfig(RoutedSectionConfig):
-    backend_node_gpu_map: dict[str, int] = Field(default_factory=dict)
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_backend_node_gpu_map(cls, data: Any) -> Any:
+        # 舊設定檔還留著已停用的 backend_node_gpu_map：忽略它，不要讓啟動失敗。
+        if isinstance(data, dict) and "backend_node_gpu_map" in data:
+            logger.warning(
+                "Ignoring legacy template_recommendation.backend_node_gpu_map "
+                "setting; GPU counts are read from live node data"
+            )
+            return {
+                key: value
+                for key, value in data.items()
+                if key != "backend_node_gpu_map"
+            }
+        return data
 
 
 class PVELogConfig(RoutedSectionConfig):

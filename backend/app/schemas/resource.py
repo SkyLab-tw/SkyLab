@@ -44,15 +44,6 @@ ResourceStatus = Literal[
 # ===== Proxmox Info Schemas =====
 
 
-class TerminalInfoSchema(BaseModel):
-    """LXC Terminal 連線資訊"""
-
-    vmid: int
-    ws_url: str
-    ticket: str | None = None
-    message: str
-
-
 class VNCInfoSchema(BaseModel):
     """VNC 連線資訊"""
 

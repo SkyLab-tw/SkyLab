@@ -42,6 +42,10 @@ _PING_EXIT_GRACE_SECONDS = 2
 # 不讓執行端把整支腳本殺掉、已完成的步驟一起遺失。
 _MAX_RUN_TIMEOUT_SECONDS = 900
 _STEP_OVERHEAD_SECONDS = 5
+# 檔案類收集沒有等待時限，預留只算讀檔的固定成本，不按一般步驟的
+# 預留計價，否則純檔案檢查表很容易被預算誤擋。
+_FILE_COLLECTOR_TYPES = frozenset({"file_text", "file_stat"})
+_FILE_STEP_OVERHEAD_SECONDS = 1
 _RUN_TIMEOUT_MARGIN_SECONDS = 30
 # 產生碼在執行端期限前先停下來把剩餘步驟記為 unknown，預留時間印出結果。
 _RUN_DEADLINE_SAFETY_SECONDS = 10
@@ -134,17 +138,20 @@ _SYSTEMCTL_READ_SUBCOMMANDS = frozenset(
 # 參數，子命令才是第一個位置參數，否則 ``-o cat stop`` 會把 cat 誤認為
 # 子命令。-H／--host 與 -M／--machine 會經 SSH／機箱連到其他機器，一律
 # 在掃描前由 _has_systemd_host_option 擋下，不在白名單內。
-_SYSTEMCTL_SHORT_FLAGS = "alqh"
+_SYSTEMCTL_SHORT_FLAGS = "alqhr"
 _SYSTEMCTL_SHORT_VALUES = "npotP"
 _SYSTEMCTL_LONG_FLAGS = frozenset(
     {"--all", "--full", "--quiet", "--help", "--version", "--no-pager",
      "--no-legend", "--no-block", "--plain", "--user", "--system",
-     "--global", "--runtime", "--follow", "--reverse", "--legend",
+     "--global", "--runtime", "--follow", "--reverse", "--recursive",
      "--value", "--failed", "--after", "--before", "--show-types",
      "--no-ask-password"}
 )
+# --legend 帶值（例如 --legend=false），放在帶值旗標才不會把下一個
+# 參數誤認為子命令。
 _SYSTEMCTL_LONG_VALUES = frozenset(
-    {"--lines", "--property", "--output", "--type", "--state", "--root", "--image"}
+    {"--lines", "--property", "--output", "--type", "--state", "--root", "--image",
+     "--legend", "--timestamp"}
 )
 # hostnamectl／timedatectl／loginctl 旗標白名單（_scan_options 用）。
 _HOSTNAMECTL_SHORT_FLAGS = "hj"
@@ -154,19 +161,19 @@ _HOSTNAMECTL_LONG_FLAGS = frozenset(
 )
 _HOSTNAMECTL_LONG_VALUES = frozenset({"--root", "--json"})
 _TIMEDATECTL_SHORT_FLAGS = "ha"
-_TIMEDATECTL_SHORT_VALUES = "p"
+_TIMEDATECTL_SHORT_VALUES = "pP"
 _TIMEDATECTL_LONG_FLAGS = frozenset(
     {"--help", "--version", "--no-pager", "--no-legend", "--all", "--value"}
 )
 _TIMEDATECTL_LONG_VALUES = frozenset({"--root", "--property"})
 _LOGINCTL_SHORT_FLAGS = "hal"
-_LOGINCTL_SHORT_VALUES = "pon"
+_LOGINCTL_SHORT_VALUES = "ponP"
 _LOGINCTL_LONG_FLAGS = frozenset(
     {"--help", "--version", "--no-pager", "--no-legend", "--all", "--value",
      "--full"}
 )
 _LOGINCTL_LONG_VALUES = frozenset(
-    {"--property", "--output", "--root", "--lines"}
+    {"--property", "--output", "--root", "--lines", "--json"}
 )
 # ip 物件後的動作只收完整單字：iproute2 用前綴比對，``se``／``f``／``d``
 # 分別等於 set／flush／del，縮寫一律不收。
@@ -225,22 +232,8 @@ _GIT_CONFIG_VALUE_FLAGS = frozenset({"-f", "--file", "--blob", "--type", "--defa
 _GIT_CONFIG_WRITE_ACTIONS = frozenset(
     {"set", "unset", "rename-section", "remove-section", "edit"}
 )
-_NC_DENY_LONG = frozenset(
-    {"--exec", "--sh-exec", "--lua-exec", "--listen", "--output",
-     "--append-output", "--keep-open", "--broker", "--chat",
-     # 經代理連線等於連到代理主機
-     "--proxy", "--proxy-type", "--proxy-auth", "--proxy-dns"}
-)
-_NC_VALUE_FLAGS = frozenset(
-    {"-w", "-p", "-s", "-i", "-q", "-I", "-O", "-T", "-m", "-M",
-     "--source", "--source-port", "--wait", "--idle-timeout", "--delay",
-     "--max-conns", "--ssl-cert", "--ssl-key", "--ssl-trustfile",
-     "--ssl-ciphers", "--ssl-alpn", "--ssl-servername"}
-)
 _IP_READ_SUBCOMMANDS = frozenset({"addr", "address", "a", "link", "l", "route", "r",
                                   "neigh", "n", "-4", "-6", "-br", "-brief", "-o", "-s"})
-_FW_READ_FLAGS = frozenset({"-L", "--list", "-S", "--list-rules", "-n", "-v", "-t",
-                            "--line-numbers", "list", "status", "ruleset"})
 _FW_WRITE_PARTS = frozenset(
     {"-A", "-I", "-D", "-F", "-X", "-P", "-Z", "-N", "-E", "-R", "--append",
      "--insert", "--delete", "--flush", "--delete-chain", "--policy", "--zero",
@@ -442,57 +435,35 @@ _INTERPRETER_SHORT_RULES: dict[str, tuple[str, str]] = {
     "ruby": ("eri", "ICFEKWx"),
     "php": ("raSBRFE", "cdfzt"),
 }
-_INTERPRETER_DENY_LONG = frozenset(
-    {"--command", "--eval", "--print", "--require", "--import", "--loader",
-     "--experimental-loader", "--exec", "--module", "--run"}
-)
 # 直譯器長旗標逐語言白名單：(無值旗標, 帶值旗標, 只可寫成 --name=值 的可選值旗標)。
 # 不在名單的長旗標一律拒絕（php 的 --process-*／--define／--php-ini／--server
 # 等短旗標對應的寫法因此擋得住）；帶值旗標要吃掉下一個參數，否則檢查的
 # 是旗標的值而非真正執行的腳本。node 把底線視同破折號，比對前先正規化。
+# Python 的四個名稱共用同一份名單；Python 沒有 --warnings 長旗標
+# （實跑回 unknown option），警告等級只能用 -W。
+_PYTHON_INTERPRETER_LONG_FLAGS: tuple[frozenset[str], frozenset[str], frozenset[str]] = (
+    frozenset({"--version", "--help", "--verbose", "--quiet", "--unbuffered",
+               "--buffered", "--interactive", "--inspect", "--isolated",
+               "--no-user-site", "--no-site"}),
+    frozenset(),
+    frozenset({"--check-hash-based-pycs", "--optimize"}),
+)
+_NODE_INTERPRETER_LONG_FLAGS: tuple[frozenset[str], frozenset[str], frozenset[str]] = (
+    frozenset({"--version", "--help", "--check", "--no-warnings",
+               "--trace-warnings", "--expose-gc", "--frozen-intrinsics",
+               "--enable-source-maps", "--experimental-strip-types",
+               "--no-deprecation"}),
+    frozenset({"--title", "--max-old-space-size", "--max-semi-space-size",
+               "--stack-trace-limit"}),
+    frozenset(),
+)
 _INTERPRETER_LONG_FLAGS: dict[str, tuple[frozenset[str], frozenset[str], frozenset[str]]] = {
-    "python": (
-        frozenset({"--version", "--help", "--verbose", "--quiet", "--unbuffered",
-                   "--buffered", "--interactive", "--inspect", "--isolated",
-                   "--no-user-site", "--no-site"}),
-        frozenset({"--warnings"}),
-        frozenset({"--check-hash-based-pycs", "--optimize"}),
-    ),
-    "python3": (
-        frozenset({"--version", "--help", "--verbose", "--quiet", "--unbuffered",
-                   "--buffered", "--interactive", "--inspect", "--isolated",
-                   "--no-user-site", "--no-site"}),
-        frozenset({"--warnings"}),
-        frozenset({"--check-hash-based-pycs", "--optimize"}),
-    ),
-    "python.exe": (
-        frozenset({"--version", "--help", "--verbose", "--quiet", "--unbuffered",
-                   "--buffered", "--interactive", "--inspect", "--isolated",
-                   "--no-user-site", "--no-site"}),
-        frozenset({"--warnings"}),
-        frozenset({"--check-hash-based-pycs", "--optimize"}),
-    ),
-    "py": (
-        frozenset({"--version", "--help", "--verbose", "--quiet", "--unbuffered",
-                   "--buffered", "--interactive", "--inspect", "--isolated",
-                   "--no-user-site", "--no-site"}),
-        frozenset({"--warnings"}),
-        frozenset({"--check-hash-based-pycs", "--optimize"}),
-    ),
-    "node": (
-        frozenset({"--version", "--help", "--check", "--no-warnings",
-                   "--trace-warnings", "--expose-gc", "--frozen-intrinsics"}),
-        frozenset({"--title", "--max-old-space-size", "--max-semi-space-size",
-                   "--stack-trace-limit"}),
-        frozenset(),
-    ),
-    "nodejs": (
-        frozenset({"--version", "--help", "--check", "--no-warnings",
-                   "--trace-warnings", "--expose-gc", "--frozen-intrinsics"}),
-        frozenset({"--title", "--max-old-space-size", "--max-semi-space-size",
-                   "--stack-trace-limit"}),
-        frozenset(),
-    ),
+    "python": _PYTHON_INTERPRETER_LONG_FLAGS,
+    "python3": _PYTHON_INTERPRETER_LONG_FLAGS,
+    "python.exe": _PYTHON_INTERPRETER_LONG_FLAGS,
+    "py": _PYTHON_INTERPRETER_LONG_FLAGS,
+    "node": _NODE_INTERPRETER_LONG_FLAGS,
+    "nodejs": _NODE_INTERPRETER_LONG_FLAGS,
     "perl": (
         frozenset({"--version", "--help", "--verbose", "--warn", "--no-warnings"}),
         frozenset(),
@@ -1355,7 +1326,10 @@ def _java_location_is_unsafe(path: str) -> bool:
     return (
         ".." in segments
         or any(segment in _PACKAGE_PATH_SEGMENTS for segment in segments)
+        # 前綴多半以 / 結尾，頂層目錄本身（例如 /etc、/usr）也要比對
+        # 加上 / 的寫法，否則只寫目錄名稱時會漏掉。
         or normalized.startswith(_SYSTEM_PATH_PREFIXES)
+        or (normalized + "/").startswith(_SYSTEM_PATH_PREFIXES)
         or re.match(
             r"^[a-z]:/(?:windows|program files[^/]*|programdata)/", normalized
         )
@@ -2288,7 +2262,7 @@ def _firewall_issue(command: str, args: list[str], _lowered: list[str]) -> str |
         if len(rest) > 1 and rest[1] not in {
             "ruleset", "table", "chain", "set", "map", "element",
             "handle", "handles", "tables", "chains", "sets", "maps",
-            "counters", "flowtables", "hooks",
+            "counters", "flowtables", "hooks", "limits", "quotas", "meters",
         }:
             return message
         if rest[1:2] == ["ruleset"] and (
@@ -2383,9 +2357,25 @@ def _systemctl_issue(args: list[str]) -> str | None:
     return None
 
 
+def _is_ip_batch_flag(part: str) -> bool:
+    """Whether a token is the ``ip`` batch flag, including prefix spellings.
+
+    iproute2 accepts unique long-option prefixes, so ``--ba``／``--bat``／
+    ``--batc`` are ``--batch`` and the short spellings ``-ba``／``-bat``／
+    ``-batc`` read the next argument as a batch file. ``-br``／``--brief``
+    is a different flag and stays allowed.
+    """
+
+    if part.startswith("--"):
+        return part.partition("=")[0] in {"--ba", "--bat", "--batc", "--batch"}
+    if part.startswith("-") and part != "-":
+        return part[1:] in {"b", "ba", "bat", "batc", "batch"}
+    return False
+
+
 def _ip_issue(lowered: list[str]) -> str | None:
     message = "command collector 只允許查詢網路設定"
-    if any(part in {"-b", "-batch", "--batch", "-force"} for part in lowered):
+    if any(_is_ip_batch_flag(part) or part in {"-force", "--force"} for part in lowered):
         return message
     object_index = next(
         (index for index, part in enumerate(lowered) if not part.startswith("-")),
@@ -3049,17 +3039,27 @@ def _plan_step_timeout_sum_seconds(plan_items: list[dict[str, Any]]) -> int:
 
 
 def _plan_run_budget_seconds(plan_items: list[dict[str, Any]]) -> int:
-    """Mirror script_executor_service.script_run_timeout_seconds 的預算公式。"""
+    """Mirror script_executor_service.script_run_timeout_seconds 的預算公式。
 
-    count = sum(
-        1
-        for item in plan_items
-        for step in item.get("check_steps") or []
-        if isinstance(step, dict) and isinstance(step.get("collector"), dict)
-    )
+    檔案類步驟沒有等待時限，預留以較小的固定值計價，不用一般步驟的
+    預留，否則同一節點上數百個純檔案檢查會被誤擋。
+    """
+
+    overhead = 0
+    for item in plan_items:
+        for step in item.get("check_steps") or []:
+            if not isinstance(step, dict):
+                continue
+            collector = step.get("collector")
+            if not isinstance(collector, dict):
+                continue
+            if str(collector.get("type") or "") in _FILE_COLLECTOR_TYPES:
+                overhead += _FILE_STEP_OVERHEAD_SECONDS
+            else:
+                overhead += _STEP_OVERHEAD_SECONDS
     return (
         _plan_step_timeout_sum_seconds(plan_items)
-        + count * _STEP_OVERHEAD_SECONDS
+        + overhead
         + _RUN_TIMEOUT_MARGIN_SECONDS
     )
 
@@ -3238,7 +3238,7 @@ def canonicalize_check_plan(
                         None,
                         f"同一執行節點 {node_key or '未指定'} 的檢查預算為 {budget} 秒，"
                         f"超過執行端上限 {_MAX_RUN_TIMEOUT_SECONDS} 秒；"
-                        "請拆分檢查表或縮短步驟時限",
+                        "請拆分檢查表、縮短步驟時限或減少檢查項目數",
                     )
                 )
     if not plan_items and not issues:

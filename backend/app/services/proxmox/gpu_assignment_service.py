@@ -287,8 +287,8 @@ def attached_mapping_ids(vmid: int) -> list[str]:
 def _mapping_detail_on_node(mapping_id: str, node: str) -> GPUMappingDetail:
     """這個節點上這張卡的明細，只看這個節點的 maps。
 
-    ``get_gpu_mapping(node=...)`` 的狀態探測的是這個節點的第一個裝置，不會
-    受同一個 mapping 在其他節點（例如第一個節點離線）的探測結果影響。
+    ``get_gpu_mapping(node=...)`` 的狀態探測這個節點每張實體卡各一個裝置，
+    不會受同一個 mapping 在其他節點（例如第一個節點離線）的探測結果影響。
     節點被停用時 ``get_gpu_mapping`` 會因 enabled 檢查拋 BadRequestError；
     停用只是不再放新機器，現有機器仍要能原地調整，所以改用節點所屬連線
     直接讀 mapping 清單、自行篩出這個節點的 maps 重建明細（只讀，不檢查
@@ -354,12 +354,6 @@ def _device_paths_on(node: str, mapping_id: str) -> list[str]:
         seen_buses.add(bus)
         paths.append(device.path)
     return paths
-
-
-def _device_path_on(node: str, mapping_id: str) -> str | None:
-    """mapping 在這個節點上的第一個裝置位址；這個節點沒有這張卡時回 None。"""
-    paths = _device_paths_on(node, mapping_id)
-    return paths[0] if paths else None
 
 
 @dataclass(frozen=True)
@@ -1181,8 +1175,8 @@ def _node_detail_from_listing(
 ) -> GPUMappingDetail:
     """從 ``list_gpu_mappings`` 已取得的 maps 重建這個節點的明細。
 
-    只篩出這個節點的 maps 與用量再走 ``_build_mapping_detail``，探測的
-    是這個節點的第一個裝置；不再為每個 (mapping, 節點) 重新向 PVE 讀
+    只篩出這個節點的 maps 與用量再走 ``_build_mapping_detail``，探測的是
+    這個節點每張實體卡各一個裝置；不再為每個 (mapping, 節點) 重新向 PVE 讀
     mapping 清單與查節點歸屬。
     """
     maps = [item for item in mapping.maps if item.node == node]

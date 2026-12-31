@@ -112,6 +112,20 @@ def test_influxdb_entrypoint_refuses_default_credentials_when_exposed(
     result = _run_entrypoint(bind, password, token)
     assert result.returncode != 0
     assert "started|" not in result.stdout
+    # 已初始化過的 volume 不會因為改 .env 而更換密碼與 token，要在訊息裡說清楚。
+    assert "already-initialized" in result.stderr
+    assert "influxdb-data" in result.stderr
+
+
+def test_influxdb_entrypoint_explains_initialized_volume_keeps_credentials() -> None:
+    """靜態斷言：拒絕啟動的訊息要說明已初始化 volume 的處理方式（不需 sh）。"""
+    script = _influxdb_entrypoint_script()
+    assert "already-initialized influxdb-data volume" in script
+    assert "influx CLI" in script
+    assert "delete the old token" in script
+    assert "reset the admin password" in script
+    assert "delete the volume and reinitialize" in script
+    assert "website/guides/monitoring.md" in script
 
 
 @pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="POSIX sh required")
@@ -129,3 +143,93 @@ def test_influxdb_entrypoint_allows_loopback_or_strong_credentials(
     result = _run_entrypoint(bind, password, token)
     assert result.returncode == 0, result.stderr
     assert result.stdout.startswith("started|")
+
+
+def _read_repo_text(relative: str) -> str:
+    return (ROOT / relative).read_text(encoding="utf-8")
+
+
+def test_docs_do_not_claim_empty_smtp_falls_back_to_mailcatcher() -> None:
+    """compose 不再補 MailCatcher 預設值，文件不可再寫留空就會用 MailCatcher。"""
+    deployment_en = _read_repo_text("website/guides/deployment.md")
+    deployment_zh = _read_repo_text("website/zh-TW/guides/deployment.md")
+    assert "without `SMTP_HOST` mail goes to the MailCatcher" not in deployment_en
+    assert "沒設 `SMTP_HOST` 時信件送到 MailCatcher" not in deployment_zh
+    for text in (deployment_en, deployment_zh):
+        assert "SMTP_HOST=mailcatcher" in text
+        assert "EMAILS_FROM_EMAIL" in text
+    assert "the platform sends no mail" in deployment_en
+    assert "平台不寄信" in deployment_zh
+
+    for relative in ("website/guides/development.md", "website/zh-TW/guides/development.md"):
+        text = _read_repo_text(relative)
+        assert "unless you set `SMTP_HOST` in `.env`" not in text
+        assert "除非 `.env` 設了 `SMTP_HOST`" not in text
+        for assignment in (
+            "SMTP_HOST=mailcatcher",
+            "SMTP_PORT=1025",
+            "SMTP_TLS=False",
+            "EMAILS_FROM_EMAIL",
+        ):
+            assert assignment in text
+
+
+def test_troubleshooting_requires_all_four_mailcatcher_settings() -> None:
+    for relative in ("website/troubleshooting.md", "website/zh-TW/troubleshooting.md"):
+        text = _read_repo_text(relative)
+        for assignment in (
+            "SMTP_HOST=mailcatcher",
+            "SMTP_PORT=1025",
+            "SMTP_TLS=False",
+            "EMAILS_FROM_EMAIL",
+        ):
+            assert assignment in text
+
+
+def test_upgrade_docs_warn_about_removed_mailcatcher_default() -> None:
+    for relative in ("website/operations/upgrade.md", "website/zh-TW/operations/upgrade.md"):
+        text = _read_repo_text(relative)
+        for assignment in ("SMTP_HOST=mailcatcher", "SMTP_PORT=1025", "EMAILS_FROM_EMAIL"):
+            assert assignment in text
+    assert "no longer defaults an empty `SMTP_HOST` to MailCatcher" in _read_repo_text(
+        "website/operations/upgrade.md"
+    )
+    assert "不再把空的 `SMTP_HOST` 補成 MailCatcher" in _read_repo_text(
+        "website/zh-TW/operations/upgrade.md"
+    )
+
+
+def test_env_example_smtp_and_influxdb_comments_match_compose() -> None:
+    text = _read_repo_text(".env.example")
+    assert "留空 SMTP_HOST 時，compose 會改用" not in text
+    assert "SMTP_HOST=mailcatcher" in text
+    influxdb_section = text.split("# InfluxDB 2", 1)[1].split("# INFLUXDB_ORG", 1)[0]
+    assert "改 INFLUXDB_BIND_ADDRESS 之前" in influxdb_section
+    assert "拒絕啟動" in influxdb_section
+    assert "初始化過的 influxdb-data volume" in influxdb_section
+    assert "influx CLI" in influxdb_section
+
+
+def test_monitoring_docs_require_password_change_and_initialized_volume_steps() -> None:
+    for relative, heading, initialized_marker in (
+        (
+            "website/guides/monitoring.md",
+            "### Proxmox VE Metric Server setup",
+            "already initialized",
+        ),
+        (
+            "website/zh-TW/guides/monitoring.md",
+            "### Proxmox VE Metric Server 設定",
+            "已經初始化過",
+        ),
+    ):
+        text = _read_repo_text(relative)
+        section = text.split(heading, 1)[1].split("\n### ", 1)[0]
+        assert "INFLUXDB_ADMIN_PASSWORD" in section
+        assert "INFLUXDB_ADMIN_TOKEN" in section
+        assert "INFLUXDB_BIND_ADDRESS" in section
+        assert initialized_marker in section
+        assert "influxdb-data" in section
+        assert "127.0.0.1" in section
+        assert "influx auth delete" in section
+        assert "influx user password" in section

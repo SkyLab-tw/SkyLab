@@ -284,7 +284,8 @@ async def logout(access_token: str, refresh_token: str | None) -> None:
     黑名單項目會在 token 原本的到期時間自動過期，不佔長期儲存。未過期的
     token 撤銷寫不進去時，非 local 環境要回 503——回 200 等於跟呼叫端說
     「已登出」，但 Redis 恢復後這些 token 還能繼續用。已過期的 token
-    不必撤銷，``revoke_jti`` 回 False 是正常結果。
+    不必撤銷，``revoke_jti`` 回 False 是正常結果。每個 token 都要試著
+    撤銷，全部試完後有任何一個失敗才回 503。
     """
     # 在呼叫時才從 app.infrastructure.redis 取（測試會 monkeypatch 該模組）
     from app.infrastructure.redis import (
@@ -300,6 +301,7 @@ async def logout(access_token: str, refresh_token: str | None) -> None:
         targets.append(refresh)
 
     redis = await get_redis()
+    revocation_failed = False
     for data in targets:
         if data.jti and data.exp:
             revoked = await revoke_jti(redis, data.jti, data.exp)
@@ -308,7 +310,9 @@ async def logout(access_token: str, refresh_token: str | None) -> None:
                 and data.exp > int(time.time())
                 and redis_failures_are_fatal()
             ):
-                raise AppError(t("auth.revocationUnavailable"), 503)
+                revocation_failed = True
+    if revocation_failed:
+        raise AppError(t("auth.revocationUnavailable"), 503)
 
 
 async def refresh_access_token(*, session: Session, refresh_token: str) -> Token:
@@ -381,9 +385,9 @@ async def refresh_access_token(*, session: Session, refresh_token: str) -> Token
             # token_version +1，讓這條鏈（與所有舊 token）全部失效。
             await run_in_threadpool(_invalidate_user_tokens, session, user)
             # 稽核寫入分開做：作廢已先 commit，稽核寫不進去也不影響作廢，
-            # 只記 ERROR，不要把這次 401 變成 500。專用的稽核動作要加
-            # AuditAction enum（models，不可改），暫用 login_failed 並在
-            # details 寫明是重用偵測。
+            # 只記 ERROR，不要把這次 401 變成 500。目前以 login_failed
+            # 記錄，並在 details 寫明是重用偵測；重用事件會算進稽核頁的
+            # 登入失敗次數。
             try:
                 await run_in_threadpool(
                     _record_refresh_token_reuse,
@@ -428,9 +432,8 @@ def _record_refresh_token_reuse(
 ) -> None:
     """把超過寬限期的 refresh token 重用記進稽核日誌。
 
-    專用的稽核動作要改 ``AuditAction`` enum（在 models，不可改），所以先用
-    ``login_failed`` 並在 details 寫明 jti／family 與作廢結果；要把動作
-    拆出來時，新增 enum 值並把這裡改指過去即可。
+    目前以 ``login_failed`` 記錄，並在 details 寫明 jti／family 與作廢結果；
+    重用事件會算進稽核頁的登入失敗次數。
     """
     audit_service.log_action(
         session=session,

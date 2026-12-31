@@ -18,6 +18,7 @@ from typing import Any
 from sqlmodel import Session, col, func, or_, select
 
 from app.models import AIAPIUsage, User
+from app.services.llm_gateway.ai_gateway_service import MONITORING_SUCCESS_STATUSES
 from app.utils.csv import csv_safe
 
 EXPORT_MAX_ROWS = 50_000
@@ -55,8 +56,8 @@ EXPORT_CSV_HEADER = [
 # 引號開頭的值結尾引號可省略（例如上游錯誤被截斷），一直遮到同種引號、
 # 行尾或字串結尾；內容允許另一種引號與反斜線跳脫，引號本身也可能被
 # 反斜線跳脫（巢狀 JSON）。未加引號的值寧可多遮結尾的 } 或 ]，不可少遮。
-_DOUBLE_QUOTED_VALUE = r'\\?"(?:\\.|[^"\\\r\n])*(?:\\?"|(?=[\r\n])|$)'
-_SINGLE_QUOTED_VALUE = r"\\?'(?:\\.|[^'\\\r\n])*(?:\\?'|(?=[\r\n])|$)"
+_DOUBLE_QUOTED_VALUE = r'\\?"(?:\\.|[^"\\\r\n])*(?:\\?"|(?=[\r\n])|\\?$)'
+_SINGLE_QUOTED_VALUE = r"\\?'(?:\\.|[^'\\\r\n])*(?:\\?'|(?=[\r\n])|\\?$)"
 _UNQUOTED_VALUE = r"[^\s,;]+"
 _AUTH_SCHEME_VALUE = (
     rf"(?:bearer|basic|token|digest|negotiate|ntlm)\s+"
@@ -125,7 +126,12 @@ def _filters(
         filters.append(AIAPIUsage.created_at >= start_date)
     if source != "all":
         filters.append(AIAPIUsage.source == source)
-    if status is not None:
+    if status == "success":
+        filters.append(col(AIAPIUsage.status).in_(MONITORING_SUCCESS_STATUSES))
+    elif status == "failed":
+        # 失敗包含 error 與 cancelled（用戶端中途斷線、後端關閉）
+        filters.append(col(AIAPIUsage.status).notin_(MONITORING_SUCCESS_STATUSES))
+    elif status is not None:
         filters.append(AIAPIUsage.status == status)
     if model_name is not None:
         filters.append(AIAPIUsage.model_name == model_name)

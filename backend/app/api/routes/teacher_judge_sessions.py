@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from datetime import datetime, timezone
-from time import perf_counter
 from typing import Any, Literal
 
 import anyio
@@ -15,7 +13,6 @@ from sqlalchemy import case, exists, func
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, desc, select
 
-from app.ai.monitoring import record_ai_template_call, usage_metrics
 from app.ai.teacher_judge.attachment_itemwise import analyze_attachments_itemwise
 from app.ai.teacher_judge.attachment_service import (
     MAX_ATTACHMENT_COUNT,
@@ -95,6 +92,8 @@ from app.ai.teacher_judge.session_chat_service import (
 )
 from app.ai.teacher_judge.session_service import (
     _is_week_conflict,
+    _is_week_fk_violation,
+    _week_not_found,
     _week_taken_conflict,
     analysis_revision_conflict,
     clear_session_messages,
@@ -147,11 +146,52 @@ router = APIRouter(
 logger = logging.getLogger(__name__)
 
 
+def _integrity_sqlstate(exc: IntegrityError) -> str | None:
+    orig = exc.orig
+    for attribute in ("pgcode", "sqlstate"):
+        value = getattr(orig, attribute, None)
+        if value:
+            return str(value)
+    diag = getattr(orig, "diag", None)
+    if diag is not None:
+        value = getattr(diag, "sqlstate", None)
+        if value:
+            return str(value)
+    return None
+
+
 def _is_selected_file_conflict(exc: IntegrityError) -> bool:
+    # 只認唯一索引衝突：檔案被刪掉時的外鍵錯誤訊息裡也有
+    # selected_file_id，舊判斷會把那種情況誤報成檔案已被使用。
+    sqlstate = _integrity_sqlstate(exc)
+    if sqlstate is not None:
+        return sqlstate == "23505"
     message = str(exc.orig or exc).lower()
-    return "uq_teacher_judge_sessions_selected_file" in message or (
-        "teacher_judge_sessions" in message and "selected_file_id" in message
+    if "foreign key" in message:
+        return False
+    return (
+        "uq_teacher_judge_sessions_selected_file" in message
+        or "unique constraint failed" in message
+        or (
+            "unique" in message
+            and "teacher_judge_sessions" in message
+            and "selected_file_id" in message
+        )
     )
+
+
+def _is_selected_file_fk_violation(exc: IntegrityError) -> bool:
+    """寫入時選定檔案的外鍵不成立：檔案在先前檢查後被刪掉。"""
+    if _integrity_sqlstate(exc) == "23503":
+        return True
+    message = str(exc.orig or exc).lower()
+    if "fk_teacher_judge_sessions_selected_file" in message:
+        return True
+    return "foreign key" in message and "selected_file_id" in message
+
+
+def _selected_file_not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail=t("file.not_found"))
 
 
 def _selected_file_conflict() -> HTTPException:
@@ -360,6 +400,10 @@ def create_session(
         session.rollback()
         if _is_week_conflict(exc):
             raise _week_taken_conflict() from exc
+        if _is_week_fk_violation(exc):
+            raise _week_not_found() from exc
+        if _is_selected_file_fk_violation(exc):
+            raise _selected_file_not_found() from exc
         if not _is_selected_file_conflict(exc):
             raise
         raise _selected_file_conflict() from exc
@@ -393,6 +437,8 @@ def fork_session(
         session.rollback()
         if _is_week_conflict(exc):
             raise _week_taken_conflict() from exc
+        if _is_week_fk_violation(exc):
+            raise _week_not_found() from exc
         raise
     return session_public(session, cloned)
 
@@ -458,9 +504,13 @@ def ensure_week_session(
         )
         session.add(item)
         session.commit()
-    except IntegrityError:
-        # 另一個請求剛好先建好了：回傳那一個，不要多一個對話
+    except IntegrityError as exc:
+        # 週次在檢查後被刪掉時外鍵不成立：回「課次不存在」，不要當成
+        # 另一個請求先建好而重查（查不到會變成 500）。
         session.rollback()
+        if _is_week_fk_violation(exc):
+            raise _week_not_found() from exc
+        # 另一個請求剛好先建好了：回傳那一個，不要多一個對話
         existing = _week_session(session, week_id)
         if existing is None:
             raise
@@ -537,6 +587,10 @@ def update_session(
         session.rollback()
         if _is_week_conflict(exc):
             raise _week_taken_conflict() from exc
+        if _is_week_fk_violation(exc):
+            raise _week_not_found() from exc
+        if _is_selected_file_fk_violation(exc):
+            raise _selected_file_not_found() from exc
         if not _is_selected_file_conflict(exc):
             raise
         raise _selected_file_conflict() from exc
@@ -821,72 +875,6 @@ async def _generate_chat_reply(
     )
 
 
-def _recover_truncated_failure(
-    session: SessionDep,
-    admission: ChatAdmission | None,
-    *,
-    user_id: uuid.UUID,
-    metrics: dict[str, Any] | None,
-) -> Any | None:
-    """截斷失敗的回收：存下要分批送出的說明，並保留截斷輪的用量。
-
-    通用的 recover_chat_failure 只依 error_message 區分逾時，無法分辨
-    截斷；這裡直接用截斷專屬的 reason_code 組失敗訊息，行為與通用
-    回收一致（先回滾、只處理仍在進行中的受理、清 processing 旗標）。
-    """
-    session.rollback()
-    if admission is None:
-        return None
-    origin = session.get(TeacherJudgeSessionMessage, admission.request_message_id)
-    if origin is None or not (origin.metadata_json or {}).get("processing"):
-        return None
-    admitted_item = session.get(TeacherJudgeSession, admission.item_id)
-    if admitted_item is None:
-        return None
-    failure = workflow_error_message(
-        stage="reanalysis",
-        status_code=502,
-        source_file_id=admission.source_file_id,
-        analysis_revision=admission.base_revision,
-        reason_code="teacher_judge_output_truncated",
-    )
-    origin.metadata_json = {**(origin.metadata_json or {}), "processing": False}
-    session.add(origin)
-    save_workflow_message(
-        session,
-        admitted_item,
-        content=failure["content"],
-        metadata=failure["metadata"],
-        created_by=user_id,
-    )
-    if metrics:
-        call_metrics: dict[str, Any] = {
-            **metrics,
-            "request_id": admission.ai_request_id,
-            "usage_reported": bool(metrics.get("usage_reported", False)),
-            "response_model": metrics.get("response_model"),
-            "started_at": admission.ai_started_at,
-            "completed_at": datetime.now(timezone.utc),
-        }
-    else:
-        call_metrics = usage_metrics(
-            {},
-            perf_counter() - admission.ai_started,
-            request_id=admission.ai_request_id,
-            started_at=admission.ai_started_at,
-        )
-    record_ai_template_call(
-        session=session,
-        user_id=user_id,
-        call_type="teacher_judge_chat",
-        model_name=teacher_judge_settings.VLLM_MODEL_NAME,
-        metrics=call_metrics,
-        status="error",
-        error_message="model_output_truncated",
-    )
-    return failure
-
-
 @router.post("/{session_id}/messages", response_model=TeacherJudgeSessionChatResponse)
 async def create_message(
     teaching_class_id: uuid.UUID,
@@ -995,10 +983,12 @@ async def create_message(
         )
         truncated_metrics = getattr(exc, "metrics", None)
         await run_db_in_threadpool(
-            _recover_truncated_failure,
+            recover_chat_failure,
             session,
             staged[0] if staged else None,
             user_id=user_id,
+            status_code=502,
+            error_message="model_output_truncated",
             metrics=(
                 truncated_metrics
                 if isinstance(truncated_metrics, dict) and truncated_metrics

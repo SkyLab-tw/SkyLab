@@ -278,3 +278,45 @@ def test_week_target_must_be_a_machine_of_the_class(db: Session) -> None:
 def test_blank_week_target_means_all_machines() -> None:
     week = routes.WeekIn(id=uuid.uuid4(), target_node_key="  ")
     assert week.target_node_key is None
+
+
+def test_published_week_without_a_title_is_rejected_without_writing(db, _task_file_root):
+    """已發布的週次主題不可空白：學生端直接用主題當標題，空白會顯示成沒有名稱的週次。"""
+    item = _class(db)
+    week = _week(db, item, 1, date(2026, 9, 8))
+    week.title = "既有主題"
+    db.add(week)
+    db.commit()
+
+    for title in ("", "   "):
+        with pytest.raises(BadRequestError):
+            routes.replace_weeks(
+                item.id,
+                [routes.WeekIn(id=week.id, title=title, status="published")],
+                db,
+                TEACHER,
+            )
+
+    db.expire_all()
+    row = db.exec(
+        select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
+    ).one()
+    assert (row.title, row.status) == ("既有主題", "draft")
+
+
+def test_draft_week_may_have_a_blank_title(db, _task_file_root):
+    item = _class(db)
+    week = _week(db, item, 1, date(2026, 9, 8))
+
+    routes.replace_weeks(
+        item.id,
+        [routes.WeekIn(id=week.id, title="", status="draft")],
+        db,
+        TEACHER,
+    )
+
+    db.expire_all()
+    row = db.exec(
+        select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
+    ).one()
+    assert (row.title, row.status) == ("", "draft")

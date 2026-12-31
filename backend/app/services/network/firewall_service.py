@@ -3006,6 +3006,26 @@ def _restore_gateway_record_only(
         )
 
 
+def _ensure_external_port_not_reserved(
+    external_port: int, protocol: str, session: Session
+) -> None:
+    """沿用自己原本的對外 port 時，撤下舊規則之前先擋保留 port。
+
+    舊紀錄還在時 ``check_port_available`` 會把自己的紀錄算成已占用，
+    配號池也不該套在舊 port 上，所以這裡只查協定、保留 port 與
+    Gateway 自用 port，不查占用與配號池。撤下後重新建立時
+    ``apply_nat_rule`` 仍會用 ``enforce_pool=False`` 再查一次。
+    """
+    from app.services.network import nat_service
+
+    nat_service.ensure_forward_protocol(protocol)
+    if external_port in nat_service.RESERVED_PORTS or (
+        external_port,
+        protocol,
+    ) in nat_service._gateway_host_ports(session):
+        raise BadRequestError(t("nat.reservedPort", port=external_port))
+
+
 def replace_vm_service(
     vmid: int,
     current: PublishedServiceRef,
@@ -3015,8 +3035,11 @@ def replace_vm_service(
     """換掉一條服務的發布方式：先撤下舊的，再依新設定發布。
 
     新設定能先檢查的（對外 port 是否可用、網域是否被占用）都在撤下舊的之前
-    檢查；撤下或發布新設定失敗時，把原本的服務發布回去，不讓一次失敗的編輯
-    把原本好好的服務弄丟。涉及 Gateway 的撤下之前先確認連得上。
+    檢查；撤下或發布新設定失敗時，嘗試把原本的服務發布回去，不讓一次失敗的編輯
+    把原本好好的服務弄丟：撤下中途失敗、Gateway 紀錄還在時只補回入站規則；
+    Gateway 已清完但 PVE 入站規則還在時，只補回 Gateway 紀錄、不碰入站規則；
+    兩者都不成立才完整重新建立。還原也失敗時記 ERROR，仍往外拋原本的例外。
+    涉及 Gateway 的撤下之前先確認連得上。
     """
     existing = {
         (s.port, s.protocol): s for s in list_vm_published_services(vmid, session)
@@ -3067,7 +3090,13 @@ def replace_vm_service(
         and old_service.protocol == replacement.protocol
     )
     if replacement.mode == "port_forward" and replacement.external_port is not None:
-        if not keeps_own_port:
+        if keeps_own_port:
+            # 沿用自己的對外 port：撤下舊規則之前先擋保留 port，撤下後
+            # 才發現是保留 port 時，還原舊服務也會失敗、原本的服務會弄丟
+            _ensure_external_port_not_reserved(
+                replacement.external_port, replacement.protocol, session
+            )
+        else:
             from app.services.network import nat_service
 
             nat_service.check_port_available(
@@ -3206,7 +3235,9 @@ def _topology_node_for_vm(
 ) -> TopologyNode:
     ip_address: str | None = None
     firewall_enabled = False
-    firewall_read_failed = False
+    # 沒查防火牆的對端：firewall_enabled 是預設值，不可當成「關閉」；
+    # 標成讀取失敗，前端沿用狀態不明的畫法。查過且成功才清掉這個標記。
+    firewall_read_failed = not with_details
     if with_details:
         try:
             ip_address = _get_vm_ip(vmid, session)
@@ -3215,6 +3246,7 @@ def _topology_node_for_vm(
         try:
             opts = _read_firewall_options(resource["node"], vmid, resource["type"])
             firewall_enabled = bool(opts.get("enable", False))
+            firewall_read_failed = False
         except Exception as e:
             # 讀不到不是「防火牆關閉」：標記出來，否則前端照樣把失敗當停用
             firewall_read_failed = True

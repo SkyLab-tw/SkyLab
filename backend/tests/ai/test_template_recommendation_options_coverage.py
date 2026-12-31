@@ -797,7 +797,6 @@ def test_template_recommendation_settings_properties(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     section = SimpleNamespace(
-        backend_node_gpu_map={"a": "2", "b": "x", "c": -3, "d": None},
         vllm=SimpleNamespace(min_p=0.05, presence_penalty=None),
     )
     monkeypatch.setattr(
@@ -807,8 +806,25 @@ def test_template_recommendation_settings_properties(
     )
     settings = tr_config.TemplateRecommendationSettings()
     assert settings.section is section
-    assert settings.parsed_backend_node_gpu_map == {"a": 2, "c": 0}
     assert settings.VLLM_MIN_P == 0.05
     assert settings.VLLM_PRESENCE_PENALTY == 0.0
     section.vllm.presence_penalty = 1.5
     assert settings.VLLM_PRESENCE_PENALTY == 1.5
+
+
+# ---------------------------------------------------------------- schedule
+
+
+def test_pick_schedule_option_counts_calendar_days_from_an_afternoon_start() -> None:
+    # 1/4 14:00～1/17 23:59:59 經過只有 13 天多一點點，仍是 14 個日曆天；
+    # 預估時段挑錯會讓 GPU 空位扣錯時段
+    fourteen = ScheduleOptionContext(
+        start_at=datetime(2027, 1, 4, 14, tzinfo=timezone.utc),
+        end_at=datetime(2027, 1, 17, 23, 59, 59, tzinfo=timezone.utc),
+    )
+    fifteen = ScheduleOptionContext(
+        start_at=datetime(2027, 1, 4, 14, tzinfo=timezone.utc),
+        end_at=datetime(2027, 1, 18, 23, 59, 59, tzinfo=timezone.utc),
+    )
+    assert options_service._schedule_days(fourteen) == 14
+    assert options_service._pick_schedule_option([fourteen, fifteen], 14) is fourteen

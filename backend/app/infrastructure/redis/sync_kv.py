@@ -6,6 +6,9 @@ dict，多開 backend 就對不上。這裡以 Redis 為主、行程內 dict 為
 - Redis 啟用但當下連不上：該次操作退回記憶體並留 warning，不讓登入流程 500。
   寫入失敗落到記憶體的 key 讀取時以記憶體的較新值為準（Redis 裡若還留著舊值
   不可覆蓋），並在 Redis 恢復後把值寫回，避免更新既有 key 時新值遺失。
+- 讀取、條件更新與取走已核准的紀錄在 Redis 暫時失敗、且本機沒有權威備援
+  時拋 ``SyncKVUnavailableError``，呼叫端應回 503 而不是把失敗當成不存在
+  或衝突。
 
 用共用的 sync redis client（``sync_client.get_sync_redis``）：呼叫端是跑在
 threadpool 的 sync 路由，沒有 event loop。值一律是 JSON 物件（dict）。
@@ -22,6 +25,11 @@ from typing import Any
 from app.infrastructure.redis.sync_client import get_sync_redis
 
 logger = logging.getLogger(__name__)
+
+
+class SyncKVUnavailableError(RuntimeError):
+    """Redis 暫時讀寫失敗，且本機沒有權威備援可以回答這次操作。"""
+
 
 # 只有目前值和預期值完全相同時才寫入新值（裝置碼只能被決定一次，
 # 兩個核准／拒絕不能都通過檢查後互相覆寫）
@@ -89,11 +97,19 @@ class ExpiringKV:
                 if raw:
                     return json.loads(raw)
                 # Redis 沒有 → 可能是 Redis 短暫故障期間寫進記憶體的，往下找
-            except Exception:
+            except Exception as exc:
                 logger.warning(
                     "Redis KV get failed (namespace=%s); using in-memory fallback",
                     self._namespace, exc_info=True,
                 )
+                # 本機若有備援就以它回答；沒有的話無法確認 key 是否存在，
+                # 不可把讀取失敗當成不存在。
+                memory_value = self._memory_get(key)
+                if memory_value is not None:
+                    return memory_value
+                raise SyncKVUnavailableError(
+                    f"Redis KV get failed (namespace={self._namespace})"
+                ) from exc
         return self._memory_get(key)
 
     def set(
@@ -182,7 +198,8 @@ class ExpiringKV:
 
         Redis 用 Lua 一次完成比對與寫入，記憶體備援在鎖內比對後寫入，
         跨行程的核准與拒絕不會互相覆寫。比對失敗（值已被別人改掉或已
-        消失）回 False，呼叫端要重新讀取再決定錯誤碼。
+        消失）回 False，呼叫端要重新讀取再決定錯誤碼。Redis 暫時寫不進去
+        時拋 ``SyncKVUnavailableError``，不可把寫入失敗當成比對失敗。
         """
         ttl = max(1, int(ttl_seconds if ttl_seconds is not None else self._ttl))
         # 最新寫入只落到記憶體時，記憶體備援是權威來源，在鎖內比對
@@ -200,20 +217,23 @@ class ExpiringKV:
                     str(ttl),
                 )
                 return bool(result)
-            except Exception:
+            except Exception as exc:
                 logger.warning(
-                    "Redis KV compare-and-set failed (namespace=%s); "
-                    "using in-memory fallback",
+                    "Redis KV compare-and-set failed (namespace=%s)",
                     self._namespace,
                     exc_info=True,
                 )
+                raise SyncKVUnavailableError(
+                    f"Redis KV compare-and-set failed (namespace={self._namespace})"
+                ) from exc
         return self._memory_compare_and_set(key, expected, value, ttl)
 
     def pop_approved(self, key: str) -> dict[str, Any] | None:
         """原子地取走已核准的紀錄並刪除；待核准或已拒絕時回 None 且保留紀錄。
 
         只有核准成功的裝置碼能被取走一次，輪詢刪掉之後較晚的核准
-        就不會把已用過的 code 寫回來。
+        就不會把已用過的 code 寫回來。Redis 暫時失敗時拋
+        ``SyncKVUnavailableError``，不可把取走失敗當成紀錄不存在。
         """
         if self._pending_entry(key) is not None:
             return self._memory_pop_approved(key)
@@ -221,13 +241,15 @@ class ExpiringKV:
         if client is not None:
             try:
                 raw = client.eval(_POP_APPROVED_SCRIPT, 1, self._key(key))
-            except Exception:
+            except Exception as exc:
                 logger.warning(
                     "Redis KV pop-approved failed (namespace=%s)",
                     self._namespace,
                     exc_info=True,
                 )
-                return None
+                raise SyncKVUnavailableError(
+                    f"Redis KV pop-approved failed (namespace={self._namespace})"
+                ) from exc
             if raw:
                 return json.loads(raw)
             return None
@@ -269,13 +291,22 @@ class ExpiringKV:
     def _write_back(
         self, key: str, value: dict[str, Any], deadline: float
     ) -> None:
-        """把只落到記憶體的值寫回 Redis；成功後清掉備援與待寫回標記。"""
+        """把只落到記憶體的值寫回 Redis；成功後清掉備援與待寫回標記。
+
+        寫入前與寫入完成後都要在鎖內確認記憶體裡仍是讀到的那筆
+        （deadline 與值都相同）；中間若已被較新的值取代，就不要寫舊值
+        進 Redis，也不要清掉新值的備援與待寫回標記。
+        """
         client = self._redis()
         if client is None:
             return
         remaining = int(deadline - time.monotonic())
         if remaining < 1:
             return
+        with self._lock:
+            current = self._memory.get(key)
+            if current is None or current[0] != deadline or current[1] != value:
+                return
         try:
             client.set(self._key(key), json.dumps(value), ex=remaining)
         except Exception:
@@ -285,8 +316,10 @@ class ExpiringKV:
             )
             return
         with self._lock:
-            self._memory.pop(key, None)
-            self._pending.discard(key)
+            current = self._memory.get(key)
+            if current is not None and current[0] == deadline and current[1] == value:
+                self._memory.pop(key, None)
+                self._pending.discard(key)
 
     def _memory_take(self, key: str) -> dict[str, Any] | None:
         self._memory_sweep()
@@ -341,4 +374,4 @@ class ExpiringKV:
                 self._pending.discard(k)
 
 
-__all__ = ["ExpiringKV"]
+__all__ = ["ExpiringKV", "SyncKVUnavailableError"]

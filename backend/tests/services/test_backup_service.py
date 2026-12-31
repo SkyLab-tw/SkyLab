@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import pytest
 from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.core.security import encrypt_value
 from app.exceptions import ConflictError, NotFoundError, ProxmoxError
@@ -70,6 +70,11 @@ class _Session:
 
     def delete(self, obj: Any) -> None:
         self.deleted.append(obj)
+
+    def begin_nested(self) -> Any:
+        from contextlib import nullcontext
+
+        return nullcontext()
 
     def commit(self) -> None:
         """測試替身。"""
@@ -1040,6 +1045,46 @@ def test_purge_removed_machine_also_cleans_trash_only_storages(
     }
 
 
+def test_trashed_backup_storages_recovers_session_after_query_error() -> None:
+    """查詢出錯時只回滾這一步：同一個 session 之後仍能查詢與 commit。
+
+    查詢執行前把同樣的 (resource_vmid, volid) 預備進 session：查詢前的
+    自動 flush 會撞唯一約束。PostgreSQL 上這種錯誤會把交易中止，之後的
+    收尾步驟（作廢申請、標記已消耗、commit）全都會失敗，所以查詢要包在
+    savepoint 裡。重複列要在查詢執行前才預備：begin_nested 建立 savepoint
+    時會先 flush 預備中的變更，提早預備的話錯誤會在 savepoint 外就發生。
+    """
+    from sqlalchemy import event
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(
+            TrashedBackup(resource_vmid=101, volid="nas1:backup/ct/101/old")
+        )
+        session.commit()
+
+        added: list[bool] = []
+
+        def _add_duplicate(orm_execute_state: Any) -> None:
+            if added:
+                return
+            added.append(True)
+            session.add(
+                TrashedBackup(resource_vmid=101, volid="nas1:backup/ct/101/old")
+            )
+
+        event.listen(session, "do_orm_execute", _add_duplicate)
+        try:
+            assert backup_service._trashed_backup_storages(101, session) == set()
+        finally:
+            event.remove(session, "do_orm_execute", _add_duplicate)
+        assert len(session.exec(select(TrashedBackup)).all()) == 1
+        session.commit()
+
+
 def test_purge_logs_error_when_listing_backups_fails(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1974,6 +2019,7 @@ def test_sync_restored_subnet_rules_warns_when_blocks_fail(
 ) -> None:
     from app.services.network import firewall_service
 
+    calls: list[str] = []
     monkeypatch.setattr(
         firewall_service,
         "_load_subnet_settings",
@@ -1985,10 +2031,53 @@ def test_sync_restored_subnet_rules_warns_when_blocks_fail(
         lambda *_args: {"errors": [{"vmid": 101, "error": "rules.get failed"}]},
     )
     monkeypatch.setattr(
-        firewall_service, "_apply_platform_ssh_rule", lambda *_args: "skipped"
+        firewall_service,
+        "_apply_platform_ssh_rule",
+        lambda *_args: calls.append("ssh") or "skipped",
+    )
+    monkeypatch.setattr(
+        firewall_service,
+        "_apply_gateway_full_access_rule",
+        lambda *_args: calls.append("gateway") or "skipped",
     )
     result = backup_service._sync_restored_subnet_rules("pve1", 101, "qemu")
     assert result is not None and "rules.get failed" in result
+    # 封鎖網段有錯誤時，後面的 SSH 與 Gateway 規則仍要套回來。
+    assert calls == ["ssh", "gateway"]
+
+
+def test_sync_restored_subnet_rules_continues_after_each_step_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.network import firewall_service
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        firewall_service,
+        "_load_subnet_settings",
+        lambda: (["10.9.0.0/24"], "10.10.0.2", "10.10.0.10"),
+    )
+
+    def blocks_boom(*_args: Any) -> dict[str, Any]:
+        calls.append("blocks")
+        raise RuntimeError("blocks boom")
+
+    def ssh_boom(*_args: Any) -> str:
+        calls.append("ssh")
+        raise RuntimeError("ssh boom")
+
+    monkeypatch.setattr(firewall_service, "_apply_extra_block_rules", blocks_boom)
+    monkeypatch.setattr(firewall_service, "_apply_platform_ssh_rule", ssh_boom)
+    monkeypatch.setattr(
+        firewall_service,
+        "_apply_gateway_full_access_rule",
+        lambda *_args: calls.append("gateway") or "skipped",
+    )
+    result = backup_service._sync_restored_subnet_rules("pve1", 101, "qemu")
+    assert calls == ["blocks", "ssh", "gateway"]
+    assert result is not None
+    assert "blocks boom" in result
+    assert "ssh boom" in result
 
 
 def test_restore_published_service_rules_creates_missing_gateway_rules(

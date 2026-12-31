@@ -310,21 +310,13 @@ def _validate_threshold_ordering(
     只送一半的成對欄位也擋得住順序顛倒。
     """
     if loadavg_max <= loadavg_warn:
-        raise BadRequestError(
-            "Loadavg max per core must be greater than the warning threshold"
-        )
+        raise BadRequestError(t("proxmoxConfig.loadavgMaxMustExceedWarn"))
     if disk_high <= disk_warn:
-        raise BadRequestError(
-            "Disk contention high share must be greater than the warning threshold"
-        )
+        raise BadRequestError(t("proxmoxConfig.diskHighMustExceedWarn"))
     if cpu_peak_high <= cpu_peak_warn:
-        raise BadRequestError(
-            "CPU peak high share must be greater than the warning threshold"
-        )
+        raise BadRequestError(t("proxmoxConfig.cpuPeakHighMustExceedWarn"))
     if memory_peak_high <= memory_peak_warn:
-        raise BadRequestError(
-            "Memory peak high share must be greater than the warning threshold"
-        )
+        raise BadRequestError(t("proxmoxConfig.memoryPeakHighMustExceedWarn"))
 
 
 def _failed_node_warnings(failed_nodes: dict[str, str]) -> list[str]:
@@ -453,6 +445,9 @@ def update_node(
     )
     if existing_node is None:
         raise HTTPException(status_code=404, detail="Node not found")
+    if "priority" in updates and updates["priority"] is None:
+        # priority 是非空欄位：明確送 null 時沿用現值，不要寫入 None
+        updates["priority"] = existing_node.priority
     if (
         ("host" in updates and updates["host"] != existing_node.host)
         or ("port" in updates and updates["port"] != existing_node.port)

@@ -896,6 +896,77 @@ def test_list_proxy_calls_model_search_treats_like_wildcards_as_literals() -> No
         engine.dispose()
 
 
+def test_list_calls_failed_includes_cancelled_and_excludes_success() -> None:
+    """failed 要包含 error 與 cancelled，success 只列成功的；範本清單也要支援模型篩選。"""
+    engine = _sqlite_engine()
+    try:
+        with Session(engine) as session:
+            user = _sqlite_user("failed-status@example.com")
+            session.add(user)
+            session.commit()
+            credential = _seed_credential_for_last_used(
+                session,
+                user,
+                prefix="ccai-failed-status",
+                created_at=datetime(2026, 9, 9, 12, tzinfo=UTC),
+            )
+            session.commit()
+            at = datetime(2026, 9, 9, 12, tzinfo=UTC)
+            for status in ("success", "error", "cancelled"):
+                session.add(
+                    AIAPIUsage(
+                        user_id=user.id,
+                        source=USAGE_SOURCE_API_KEY,
+                        credential_id=credential.id,
+                        model_name="failed-status-model",
+                        call_type="chat_completion",
+                        status=status,
+                        created_at=at,
+                    )
+                )
+            for model_name, status in (
+                ("template-failed-model", "success"),
+                ("template-failed-model", "error"),
+                ("template-failed-model", "cancelled"),
+                ("tmpl_1", "success"),
+                ("tmpl-1", "success"),
+            ):
+                session.add(
+                    AIAPIUsage(
+                        user_id=user.id,
+                        source=USAGE_SOURCE_PLATFORM,
+                        model_name=model_name,
+                        call_type="chat",
+                        status=status,
+                        created_at=at,
+                    )
+                )
+            session.commit()
+
+            failed = svc.list_proxy_calls(session=session, call_status="failed")
+            assert failed["count"] == 2
+            assert {row["status"] for row in failed["data"]} == {"error", "cancelled"}
+
+            succeeded = svc.list_proxy_calls(session=session, call_status="success")
+            assert succeeded["count"] == 1
+            assert succeeded["data"][0]["status"] == "success"
+
+            assert svc.list_proxy_calls(session=session, call_status="error")["count"] == 1
+
+            template_failed = svc.list_template_calls(session=session, call_status="failed")
+            assert template_failed["count"] == 2
+            assert {row["status"] for row in template_failed["data"]} == {"error", "cancelled"}
+
+            by_model = svc.list_template_calls(session=session, model_name="template-failed")
+            assert by_model["count"] == 3
+
+            literal = svc.list_template_calls(session=session, model_name="tmpl_1")
+            assert literal["count"] == 1
+            assert literal["data"][0]["model_name"] == "tmpl_1"
+    finally:
+        engine.dispose()
+
+
 # ---- 管理員金鑰清單的最後使用時間只查本頁 ---------------------------------
 
 

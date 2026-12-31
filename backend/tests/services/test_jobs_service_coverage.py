@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -1844,6 +1845,78 @@ def test_student_titles_and_details_hide_vmid() -> None:
     assert admin_detail.item.title == "備份：VMID 101"
     assert admin_detail.extra["resource_vmid"] == 101
     assert admin_detail.extra["payload"]["vmid"] == 101
+
+
+def test_student_detail_hides_vmid_in_restore_volid() -> None:
+    # 還原備份的 payload 帶 volid，檔名本身就含 VMID，學生看不到
+    owner_id = uuid.uuid4()
+    record = _record(
+        task_type="resource.restore",
+        user_id=owner_id,
+        status=TaskRecordStatus.succeeded,
+        payload={
+            "vmid": 101,
+            "node": "pve1",
+            "volid": "nas1:backup/vzdump-qemu-101-2026_12_01.vma.zst",
+        },
+    )
+    session = _Session(
+        objects={
+            (TaskRecord, record.id): record,
+            (User, owner_id): SimpleNamespace(email="o@campus.edu"),
+        }
+    )
+    detail = jobs_service._detail_task_record(
+        session,  # type: ignore[arg-type]
+        str(record.id),
+        _student(owner_id),
+    )
+    assert detail.extra["payload"] == {"node": "pve1"}
+    assert "101" not in json.dumps(detail.extra, default=str)
+
+    admin_detail = jobs_service._detail_task_record(
+        session,  # type: ignore[arg-type]
+        str(record.id),
+        _admin(),
+    )
+    assert admin_detail.extra["payload"]["volid"] == (
+        "nas1:backup/vzdump-qemu-101-2026_12_01.vma.zst"
+    )
+
+
+def test_student_detail_hides_allocated_vmid_in_clone_payload() -> None:
+    # 範本克隆把 allocated_vmid 寫進 payload，學生看不到，管理員看得到
+    owner_id = uuid.uuid4()
+    record = _record(
+        task_type="template.clone",
+        user_id=owner_id,
+        status=TaskRecordStatus.succeeded,
+        payload={
+            "hostname": "web-1",
+            "allocated_vmid": 101,
+            "allocated_node": "pve1",
+        },
+    )
+    session = _Session(
+        objects={
+            (TaskRecord, record.id): record,
+            (User, owner_id): SimpleNamespace(email="o@campus.edu"),
+        }
+    )
+    detail = jobs_service._detail_task_record(
+        session,  # type: ignore[arg-type]
+        str(record.id),
+        _student(owner_id),
+    )
+    assert detail.extra["payload"] == {"hostname": "web-1", "allocated_node": "pve1"}
+    assert "101" not in json.dumps(detail.extra, default=str)
+
+    admin_detail = jobs_service._detail_task_record(
+        session,  # type: ignore[arg-type]
+        str(record.id),
+        _admin(),
+    )
+    assert admin_detail.extra["payload"]["allocated_vmid"] == 101
 
 
 def test_rejected_and_awaiting_apply_are_not_failed_or_blocked(

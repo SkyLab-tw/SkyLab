@@ -179,6 +179,47 @@ def test_gpu_negation_with_filler_or_english_phrase_turns_gpu_off(text: str) -> 
     assert intent.requires_gpu is False
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "不需要GPU加速卡",
+        "GPU 就不用了",
+        "沒有要用 GPU",
+        "用不到 GPU",
+        "不會用到 GPU",
+        "I don't need a GPU",
+        "without a GPU",
+    ],
+)
+def test_gpu_negation_with_common_phrasings_turns_gpu_off(text: str) -> None:
+    # 否定詞隔了其他關鍵字（加速卡）、連接詞（就）或英語冠詞（a）時仍算否定
+    intent = svc.infer_intent_from_chat(_chat(text))
+    assert intent.requires_gpu is False
+
+
+def test_database_negation_with_verb_filler_turns_database_off() -> None:
+    intent = svc.infer_intent_from_chat(_chat("不需要架資料庫"))
+    assert intent.needs_database is False
+
+
+def test_public_web_negation_with_verb_filler_turns_public_web_off() -> None:
+    intent = svc.infer_intent_from_chat(_chat("不需要連外網"))
+    assert intent.needs_public_web is False
+
+
+def test_negation_before_both_gpu_and_windows_turns_both_off() -> None:
+    # 前文的 gpu 關鍵字不能擋住 Windows 的否定判斷
+    intent = svc.infer_intent_from_chat(_chat("不需要 GPU 或 Windows"))
+    assert intent.requires_gpu is False
+    assert intent.needs_windows is False
+
+
+def test_wanting_both_gpu_and_windows_stays_on() -> None:
+    intent = svc.infer_intent_from_chat(_chat("要 GPU 和 Windows"))
+    assert intent.requires_gpu is True
+    assert intent.needs_windows is True
+
+
 def test_prefix_negation_requires_whole_ascii_word() -> None:
     assert svc._prefix_is_negated("no") is True
     assert svc._prefix_is_negated("without") is True
@@ -784,6 +825,34 @@ def test_is_windows_flag_takes_precedence_over_label() -> None:
         fallback=True,
     )
     assert linux["final_plan"]["form_prefill"]["vm_os_choice"] == "ubuntu-24"
+
+
+def test_windows_label_still_counts_when_is_windows_flag_is_false() -> None:
+    # ostype 查不到時上游回 False（不是真的不是 Windows）：名稱明確寫著
+    # Windows 的來源仍要當 Windows，不能因為旗標是 False 就挑成 Linux
+    resources: dict[str, Any] = {
+        **_WIN11_RESOURCES,
+        "vm_operating_systems": [
+            {"template_id": 9401, "label": "Windows 11", "is_windows": False},
+            {"template_id": 9402, "label": "Ubuntu 24.04", "is_windows": False},
+        ],
+    }
+    windows = svc.normalize_ai_result(
+        {},
+        RecommendationRequest(goal="上課要用 Office", needs_windows=True),
+        [],
+        resource_options=resources,
+        fallback=True,
+    )
+    assert windows["final_plan"]["form_prefill"]["vm_os_choice"] == "Windows 11"
+    desktop = svc.normalize_ai_result(
+        {},
+        RecommendationRequest(goal="我要 GUI 跑 Linux 開發", needs_desktop=True),
+        [],
+        resource_options=resources,
+        fallback=True,
+    )
+    assert desktop["final_plan"]["form_prefill"]["vm_os_choice"] == "Ubuntu 24.04"
 
 
 _EXCEL_APP_RESOURCES: dict[str, Any] = {

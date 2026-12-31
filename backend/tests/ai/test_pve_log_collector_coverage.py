@@ -315,6 +315,17 @@ def _config_for(config: dict[str, Any], resource_type: str = "qemu") -> Any:
             "local:101/vm-101-disk-1,size=20G",
             20,
         ),
+        # boot 與 bootdisk 同時存在且不同時以 boot 順序為準
+        (
+            {
+                "boot": "order=scsi0;virtio0",
+                "bootdisk": "virtio0",
+                "scsi0": "local:101/vm-101-disk-0,size=10G",
+                "virtio0": "local:101/vm-101-disk-1,size=20G",
+            },
+            "local:101/vm-101-disk-0,size=10G",
+            10,
+        ),
         # scsi0 是光碟機時略過，取後面的實體磁碟
         (
             {

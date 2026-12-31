@@ -166,6 +166,38 @@ async def test_slow_nonstream_upstream_error_becomes_error_body(monkeypatch, run
     assert records[0]["error_message"] == "upstream_http_500"
 
 
+@pytest.mark.parametrize("status", [429, 400])
+async def test_slow_stream_upstream_error_event_carries_status(
+    monkeypatch, runtime, status
+):
+    """保活已回 200 後上游才回 429／4xx：SSE 錯誤事件要帶原始狀態碼。"""
+    _admission, records = runtime
+
+    async def handle(req):
+        await asyncio.sleep(AFTER + INTERVAL)
+        return httpx.Response(status, request=req, json={"error": {"message": "boom"}})
+
+    async with client_for(handle) as client:
+        monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
+        req, _ = request()
+        response = await relay_once(req, stream=True)
+        assert isinstance(response, relay.RelayKeepAliveResponse)
+        code, _headers, bodies = await deliver(response, req)
+    assert code == 200
+    event = without_sse_comments(b"".join(bodies))
+    assert event.startswith(b"data: ") and event.endswith(b"\n\n")
+    error = json.loads(event[len(b"data: ") :])["error"]
+    assert error == {
+        "message": "The model service rejected this request.",
+        "type": "api_error",
+        "param": None,
+        "code": "upstream_error",
+        "status": status,
+    }
+    assert records[0]["record_status"] == "error"
+    assert records[0]["error_message"] == f"upstream_http_{status}"
+
+
 async def test_slow_stream_headers_get_sse_keepalive(monkeypatch, runtime):
     """長 prompt：上游很久才回 headers。"""
     _admission, records = runtime

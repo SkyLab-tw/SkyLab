@@ -5,6 +5,7 @@
   "service.model_not_configured": "VLLM_MODEL_NAME が設定されていません。",
 
   "schemas.title_blank": "title を空白にすることはできません",
+  "schemas.title_contains_null_character": "タイトルに保存できない文字（NUL）が含まれています。削除して再試行してください。",
   "schemas.rubric_name_blank": "rubric_name を空白にすることはできません",
   "schemas.environment_keys_unsupported": "environment_keys にサポートされていない環境が含まれています",
   "schemas.blank_creation_no_file": "空白作成では selected_file_id を含めることはできません",
@@ -56,7 +57,7 @@
   "run.run_batch_not_found": "実行バッチが見つかりません。",
   "run.script_set_no_executable_children": "スクリプトセットに実行できる子スクリプトがありません。",
   "run.batch_already_accepted": "この実行はすでに受理されています。元のバッチの進捗を確認してください。",
-  "run.artifact_set_not_approved": "artifact set のすべてのノードスクリプトが承認された後に実行できます。",
+  "run.artifact_set_not_approved": "スクリプトセット内のすべてのノードスクリプトが承認されるまで実行できません。",
 
   "artifact.name_blank": "スクリプト名を空白にすることはできません。",
   "artifact.not_reviewed": "審査に合格したスクリプトのみ承認できます。",

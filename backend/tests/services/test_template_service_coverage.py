@@ -882,6 +882,67 @@ def test_prepare_retry_rejects_source_in_recycle_bin(
     assert template.status == VMTemplateStatus.failed
 
 
+def _trash_source_on_lock(
+    monkeypatch: pytest.MonkeyPatch, sess: Session, resource: Resource
+) -> list[bool]:
+    """拿交易鎖的當下把來源移進回收桶，模擬首次檢查與拿鎖之間的空窗。"""
+    rollbacks: list[bool] = []
+    real_rollback = sess.rollback
+
+    def rollback() -> None:
+        rollbacks.append(True)
+        real_rollback()
+
+    monkeypatch.setattr(sess, "rollback", rollback)
+
+    def lock(_session: Session, vmid: int) -> None:
+        assert vmid == PVE_VMID
+        resource.trashed_at = datetime.now(UTC)
+        _session.add(resource)
+        _session.commit()
+
+    monkeypatch.setattr(ts.reset_service, "_lock_reset_enqueue", lock)
+    return rollbacks
+
+
+def test_prepare_create_rechecks_trash_after_lock(
+    sess: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """首次檢查通過後、拿鎖之前被移進回收桶，鎖內重查要擋下並先放鎖。"""
+    owner = _user()
+    _find(monkeypatch, {PVE_VMID: {}})
+    resource = _resource(sess, vmid=PVE_VMID, user_id=owner.id)
+    rollbacks = _trash_source_on_lock(monkeypatch, sess, resource)
+    with pytest.raises(NotFoundError) as excinfo:
+        ts._prepare_create(
+            sess, owner, VMTemplateCreate(source_vmid=PVE_VMID, name="x")
+        )
+    assert excinfo.value.message == t(
+        "template.sourceVmNotFound", vmid=PVE_VMID
+    )
+    assert rollbacks
+    assert sess.exec(select(VMTemplate)).all() == []
+
+
+def test_prepare_retry_rechecks_trash_after_lock(
+    sess: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """重試轉換鎖內重查也要擋回收桶裡的母機，並先放鎖。"""
+    owner = _user()
+    template = _template(sess, owner_id=owner.id, status=VMTemplateStatus.failed)
+    _find(monkeypatch, {PVE_VMID: {}})
+    resource = _resource(sess, vmid=PVE_VMID, user_id=owner.id)
+    rollbacks = _trash_source_on_lock(monkeypatch, sess, resource)
+    with pytest.raises(NotFoundError) as excinfo:
+        ts._prepare_retry(sess, owner, template.id)
+    assert excinfo.value.message == t(
+        "template.sourceVmNotFound", vmid=PVE_VMID
+    )
+    assert rollbacks
+    sess.refresh(template)
+    assert template.status == VMTemplateStatus.failed
+
+
 def test_prepare_retry_requires_failed_status(sess: Session) -> None:
     owner = _user()
     template = _template(sess, owner_id=owner.id)
@@ -2295,6 +2356,50 @@ def test_purge_backups_best_effort_without_user_does_not_record_pending(
     ts._purge_backups_best_effort(node="pve1", vmid=PVE_VMID)
 
     assert recorded == []
+
+
+def test_purge_backups_best_effort_owner_token_read_recovers_session(
+    sess: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """讀 owner_token 出錯時只回滾這一步：同一個 session 之後仍能查詢與 commit。
+
+    清不掉的備份要趁資源列還在時讀建立時間；讀取在 session 層出錯時
+    （這裡用查詢執行前的自動 flush 撞唯一約束模擬）不能把呼叫端同一個
+    session 的後續收尾一起毒掉。重複列要在查詢執行前才預備：begin_nested
+    建立 savepoint 時會先 flush 預備中的變更，提早預備的話錯誤會在
+    savepoint 外就發生。
+    """
+    from sqlalchemy import event
+
+    from app.models import TrashedBackup
+
+    monkeypatch.setattr(
+        backup_service,
+        "purge_backups_for_removed_machine_report",
+        lambda **kw: (0, [{"storage": "backup"}]),
+    )
+    sess.add(
+        TrashedBackup(resource_vmid=PVE_VMID, volid="nas1:backup/vm-900/old")
+    )
+    sess.commit()
+
+    added: list[bool] = []
+
+    def _add_duplicate(orm_execute_state: Any) -> None:
+        if added:
+            return
+        added.append(True)
+        sess.add(
+            TrashedBackup(resource_vmid=PVE_VMID, volid="nas1:backup/vm-900/old")
+        )
+
+    event.listen(sess, "do_orm_execute", _add_duplicate)
+    try:
+        ts._purge_backups_best_effort(node="pve1", vmid=PVE_VMID, session=sess)
+    finally:
+        event.remove(sess, "do_orm_execute", _add_duplicate)
+    assert len(sess.exec(select(TrashedBackup)).all()) == 1
+    sess.commit()
 
 
 # ---------------------------------------------------------------------------

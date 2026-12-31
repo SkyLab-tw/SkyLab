@@ -295,7 +295,9 @@ def test_email_change_requires_new_mailbox_verification(
 
     link = unescape(sent[1]["html_content"].split('href="')[1].split('"')[0])
     assert urlparse(link).path == "/verify-email-change"
-    token = parse_qs(urlparse(link).query)["token"][0]
+    # token 放 # 後面不會送到伺服器，查詢字串必須是空的
+    assert urlparse(link).query == ""
+    token = parse_qs(urlparse(link).fragment)["token"][0]
     confirmed = client.post(
         f"{settings.API_V1_STR}/users/email-change/confirm",
         json={"token": token},
@@ -853,7 +855,7 @@ def test_write_registration_policy_writes_audit_with_old_and_new_values(
         student_email_domain="school.edu.tw",
     )
     monkeypatch.setattr(
-        registration_policy_service, "get_policy", lambda _session: before
+        registration_policy_service, "get_stored_policy", lambda _session: before
     )
     monkeypatch.setattr(
         registration_policy_service,
@@ -887,6 +889,67 @@ def test_write_registration_policy_writes_audit_with_old_and_new_values(
     assert "approval_required: True -> False" in audited[0]["details"]
     assert "google_signup_enabled" not in audited[0]["details"]
     assert "student_email_domain" not in audited[0]["details"]
+
+
+def test_write_registration_policy_audit_uses_stored_value_not_masked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """前提不成立時 get_policy 會把存檔的開啟遮罩成關閉，稽核舊值仍要用存檔值。"""
+    from app.api.routes import users as users_route
+    from app.schemas.registration import RegistrationPolicyUpdate
+    from app.services.user import audit_service, registration_policy_service
+
+    stored_before = SimpleNamespace(
+        signup_enabled=True,
+        approval_required=False,
+        google_signup_enabled=True,
+        student_email_domain=None,
+    )
+    masked_before = SimpleNamespace(
+        signup_enabled=False,
+        approval_required=False,
+        google_signup_enabled=True,
+        student_email_domain=None,
+    )
+    after = SimpleNamespace(
+        signup_enabled=False,
+        approval_required=False,
+        google_signup_enabled=True,
+        student_email_domain=None,
+    )
+    monkeypatch.setattr(
+        registration_policy_service,
+        "get_stored_policy",
+        lambda _session: stored_before,
+    )
+    monkeypatch.setattr(
+        registration_policy_service, "get_policy", lambda _session: masked_before
+    )
+    monkeypatch.setattr(
+        registration_policy_service,
+        "update_policy",
+        lambda _session, **_kw: after,
+    )
+    audited: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        audit_service,
+        "log_action",
+        lambda **kw: audited.append(kw),
+    )
+
+    users_route.write_registration_policy(
+        session=object(),
+        body=RegistrationPolicyUpdate(
+            signup_enabled=False,
+            approval_required=False,
+            google_signup_enabled=True,
+            student_email_domain=None,
+        ),
+        current_user=SimpleNamespace(id=uuid.uuid4()),
+    )
+
+    assert len(audited) == 1
+    assert "signup_enabled: True -> False" in audited[0]["details"]
 
 
 async def test_email_change_rate_limit_is_per_user(monkeypatch: pytest.MonkeyPatch) -> None:

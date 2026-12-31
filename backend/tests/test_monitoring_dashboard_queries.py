@@ -98,7 +98,7 @@ def test_promtool_fails_in_ci_when_binary_missing(monkeypatch):
     monkeypatch.delenv("PROMTOOL_BIN", raising=False)
     monkeypatch.setenv("CI", "true")
     monkeypatch.setattr(shutil, "which", lambda _name: None)
-    with pytest.raises(BaseException) as excinfo:
+    with pytest.raises(pytest.fail.Exception) as excinfo:
         promtool()
     assert "promtool" in str(excinfo.value)
     assert "CI" in str(excinfo.value)
@@ -108,7 +108,7 @@ def test_promtool_skips_locally_when_binary_missing(monkeypatch):
     monkeypatch.delenv("PROMTOOL_BIN", raising=False)
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.setattr(shutil, "which", lambda _name: None)
-    with pytest.raises(BaseException) as excinfo:
+    with pytest.raises(pytest.skip.Exception) as excinfo:
         promtool()
     assert "promtool" in str(excinfo.value)
 
@@ -312,6 +312,73 @@ def test_infrastructure_stat_panels_use_instant_queries():
             assert target["instant"] is True, panel["id"]
             assert target["range"] is False, panel["id"]
         assert panel["fieldConfig"]["defaults"]["noValue"] == "無資料", panel["id"]
+
+
+def test_ai_stat_panels_use_instant_queries():
+    # Ranges plus lastNotNull keep the last pre-outage sample for the whole
+    # 6h window when the backend stops exporting (only `up` turns into 0 on
+    # scrape failure). Instant queries show no data instead of a stale UP.
+    stat_panels = [
+        p for p in load_dashboard("skylab-ai")["panels"] if p["type"] == "stat"
+    ]
+    assert {p["id"] for p in stat_panels} == {2, 3, 4, 5, 6, 7}
+    for panel in stat_panels:
+        assert panel["targets"], panel["id"]
+        for target in panel["targets"]:
+            assert target["instant"] is True, panel["id"]
+            assert target["range"] is False, panel["id"]
+
+
+def test_queue_wait_fixture_uses_current_metric_buckets():
+    # The fixture must carry every finite bucket of
+    # skylab_ai_proxy_queue_wait_seconds (backend/app/core/metrics.py),
+    # otherwise histogram_quantile in the promtool tests is evaluated
+    # against buckets the real metric never emits. It also needs a case
+    # whose observations fall above 75s so the upper buckets are exercised.
+    fixture = yaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
+    expected_le = {
+        "0.001",
+        "0.01",
+        "0.05",
+        "0.1",
+        "0.25",
+        "0.5",
+        "1.0",
+        "2.5",
+        "5.0",
+        "10.0",
+        "30.0",
+        "45.0",
+        "60.0",
+        "70.0",
+        "75.0",
+        "90.0",
+        "105.0",
+        "120.0",
+        "130.0",
+        "+Inf",
+    }
+    by_model = {}
+    for group in fixture["tests"]:
+        for entry in group.get("input_series", []):
+            series = entry["series"]
+            if "skylab_ai_proxy_queue_wait_seconds_bucket" not in series:
+                continue
+            model = re.search(r'model="([^"]+)"', series).group(1)
+            le = re.search(r'le="([^"]+)"', series).group(1)
+            by_model.setdefault(model, {})[le] = entry["values"]
+    assert by_model, "fixture has no queue wait bucket series"
+    for model, buckets in by_model.items():
+        assert set(buckets) == expected_le, model
+    # A model whose observations only land above the old 75s cap: the 75s
+    # bucket stays empty while the 90s bucket collects them.
+    def step(values):
+        return int(re.search(r"\+(\d+)x", values).group(1))
+
+    assert any(
+        step(buckets["75.0"]) == 0 and step(buckets["90.0"]) > 0
+        for buckets in by_model.values()
+    )
 
 
 def test_platform_5xx_ratio_is_zero_when_no_5xx_series_exists():

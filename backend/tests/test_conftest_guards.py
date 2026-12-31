@@ -48,14 +48,24 @@ def test_safe_database_target_rejects_non_test_db_name(
         _assert_safe_pytest_database_target()
 
 
-@pytest.mark.parametrize("host", ["db", "pgbouncer", "some-host"])
-def test_safe_database_target_accepts_test_db_name_on_any_host(
+@pytest.mark.parametrize("host", ["localhost", "db", "pgbouncer"])
+def test_safe_database_target_accepts_test_db_name_on_allowed_host(
     host: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("PYTEST_ALLOW_NON_TEST_DB", raising=False)
     monkeypatch.setattr(settings, "POSTGRES_SERVER", host)
     monkeypatch.setattr(settings, "POSTGRES_DB", "skylab_pytest")
     _assert_safe_pytest_database_target()
+
+
+def test_safe_database_target_rejects_test_db_name_on_untrusted_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_ALLOW_NON_TEST_DB", raising=False)
+    monkeypatch.setattr(settings, "POSTGRES_SERVER", "some-host")
+    monkeypatch.setattr(settings, "POSTGRES_DB", "skylab_pytest")
+    with pytest.raises(RuntimeError):
+        _assert_safe_pytest_database_target()
 
 
 def test_safe_database_target_override_allows_any_db_name(

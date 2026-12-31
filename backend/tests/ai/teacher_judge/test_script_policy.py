@@ -368,6 +368,11 @@ def test_dangerous_command_issue_still_blocks_dangerous_commands(command: str) -
     assert dangerous_command_issue(command) is not None
 
 
+def test_dangerous_command_issue_allows_service_name_that_is_a_danger_word() -> None:
+    # service 的第一個參數是服務名稱，不是子命令。
+    assert dangerous_command_issue("service cleanup status") is None
+
+
 @pytest.mark.parametrize(
     "url",
     [
@@ -458,6 +463,7 @@ def test_check_script_policy_blocks_urllib_request_variable_with_post_method() -
         'subprocess.check_output(["ls"], timeout=5)',
         'subprocess.check_call(["ls"], timeout=5)',
         'subprocess.getoutput("ls")',
+        'subprocess.getstatusoutput("ls")',
         'subprocess.check_output(["ls"], timeout=5, shell=True)',
     ],
 )
@@ -465,6 +471,21 @@ def test_check_script_policy_blocks_other_subprocess_execution_calls(call: str) 
     result = check_script_policy(_policy_script(call))
 
     assert result["approved"] is False
+
+
+def test_check_script_policy_blocks_subprocess_getstatusoutput() -> None:
+    result = check_script_policy(_policy_script('subprocess.getstatusoutput("ls")'))
+    assert result["approved"] is False
+    assert any("getstatusoutput" in issue for issue in result["issues"])
+
+    alias_result = check_script_policy(
+        _policy_script(
+            "from subprocess import getstatusoutput\n"
+            'getstatusoutput("ls")'
+        )
+    )
+    assert alias_result["approved"] is False
+    assert any("getstatusoutput" in issue for issue in alias_result["issues"])
 
 
 def test_validate_managed_script_output_bounds_many_validation_errors() -> None:

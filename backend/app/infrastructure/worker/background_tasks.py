@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import os
 import uuid
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -41,12 +42,20 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_CONCURRENCY = 8
 _MAX_RETRY_DELAY_SECONDS = 300.0
-# loop 預設池的餘裕：背景任務（例如 AI 導師腳本）經 ``asyncio.to_thread``
-# 佔住的執行緒最多是 max_concurrency 條，餘裕留給 readiness、VNC／
-# 終端機連線前的查詢、jobs WebSocket 輪詢與排程器鎖等短工作，避免
-# 8 個長任務把 min(32, CPU 數 + 4) 的預設池佔滿。比照
-# ``infrastructure/queue/worker.py`` 啟動時放大預設池的做法。
-_DEFAULT_EXECUTOR_HEADROOM = 16
+# loop 預設池的執行緒數下限：``submit_sync`` 已改走專屬池，這裡只剩
+# readiness、VNC／終端機連線前的查詢、jobs WebSocket 輪詢與排程器鎖等
+# 短工作，仍要留足餘裕，避免長任務把標準預設池佔滿；核心數多時改
+# 跟著標準預設 min(32, CPU 數 + 4)，上限 32。
+_DEFAULT_EXECUTOR_MIN_WORKERS = 24
+_DEFAULT_EXECUTOR_MAX_WORKERS = 32
+
+
+def _default_executor_max_workers(cpu_count: int | None) -> int:
+    """loop 預設池的執行緒數：至少 24，核心多時跟著標準預設，上限 32。"""
+    return max(
+        _DEFAULT_EXECUTOR_MIN_WORKERS,
+        min(_DEFAULT_EXECUTOR_MAX_WORKERS, (cpu_count or 1) + 4),
+    )
 
 
 @dataclass
@@ -84,20 +93,20 @@ class BackgroundTaskRunner:
         self._install_default_executor(self._loop)
 
     def _install_default_executor(self, loop: asyncio.AbstractEventLoop) -> None:
-        """Give ``loop`` a default executor larger than the stdlib default.
+        """Give ``loop`` a default executor with headroom for short work.
 
-        The stdlib default is ``min(32, CPU + 4)`` threads, which 8
-        concurrent long background tasks can exhaust on hosts with 4 or
-        fewer cores. The enlarged pool leaves headroom for short
-        ``asyncio.to_thread`` work (readiness, VNC/terminal setup, jobs
-        polling, scheduler locks) while background work runs.
+        The pool has at least 24 threads, and on hosts with many cores
+        follows the stdlib default ``min(32, CPU + 4)`` up to 32, so it
+        leaves headroom for short ``asyncio.to_thread`` work (readiness,
+        VNC/terminal setup, jobs polling, scheduler locks) while
+        background work runs on its own pool.
         """
         if loop.is_closed():
             return
         if self._default_executor_loop is loop and self._default_executor is not None:
             return
         executor = ThreadPoolExecutor(
-            max_workers=self._max_concurrency + _DEFAULT_EXECUTOR_HEADROOM,
+            max_workers=_default_executor_max_workers(os.cpu_count()),
             thread_name_prefix="skylab-loop",
         )
         self._default_executor = executor

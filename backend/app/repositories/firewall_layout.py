@@ -1,7 +1,6 @@
 """防火牆佈局資料庫操作"""
 
 import uuid
-from contextlib import nullcontext
 from datetime import datetime, timezone
 
 from sqlalchemy.exc import IntegrityError
@@ -40,12 +39,6 @@ def get_node(
     # 已被刪除的佈局物件，populate_existing 讓查詢真的去資料庫取列，
     # 列已不存在時回傳 None，而不是把舊物件當成還在。
     return session.exec(stmt.execution_options(populate_existing=True)).first()
-
-
-def _savepoint(session: Session):
-    """測試用的假 session 沒有 begin_nested 時退回無交易的 context。"""
-    begin_nested = getattr(session, "begin_nested", None)
-    return begin_nested() if begin_nested is not None else nullcontext()
 
 
 def _apply_node(
@@ -123,7 +116,7 @@ def upsert_layout_batch(
         position_y = node_data["position_y"]
 
         try:
-            with _savepoint(session):
+            with session.begin_nested():
                 _apply_node(
                     session=session,
                     user_id=user_id,
@@ -145,7 +138,7 @@ def upsert_layout_batch(
                 continue
             # 重讀後更新既有列（或重試新增）；仍衝突就往外拋，不吞掉。
             # get_node 帶 populate_existing，重讀到的是資料庫現況。
-            with _savepoint(session):
+            with session.begin_nested():
                 _apply_node(
                     session=session,
                     user_id=user_id,

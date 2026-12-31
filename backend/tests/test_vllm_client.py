@@ -1061,6 +1061,35 @@ async def test_stream_keeps_unicode_line_separators_inside_json() -> None:
     assert result["choices"][0]["message"]["content"] == text
 
 
+async def test_stream_replaces_invalid_utf8_bytes_with_replacement_char() -> None:
+    """不合法的 UTF-8 位元組用替代字元處理，不可讓整個串流以解碼錯誤失敗。"""
+    body = (
+        'data: {"model": "served-model", "choices": [{"index": 0, '
+        '"delta": {"content": "甲'
+    ).encode()
+    body += b"\xff" + '乙"}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n'.encode()
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    result, pieces = await _collect(_stream_client(respond), _text_payload())
+
+    assert pieces == ["甲�乙"]
+    assert result["choices"][0]["message"]["content"] == "甲�乙"
+
+
+async def test_stream_ending_mid_multibyte_character_is_incomplete() -> None:
+    """串流在多位元組字元中間斷線：尾巴的半個字元不能拋解碼錯誤，
+    沒有走到 ``finish_reason`` 就照串流中斷處理。"""
+    body = _sse(_delta({"content": "甲"})) + "乙".encode()[:1]
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    with pytest.raises(VLLMProfileError, match="ended before the response was complete"):
+        await _collect(_stream_client(respond), _text_payload())
+
+
 async def test_stream_splits_lines_only_on_cr_lf_and_lf() -> None:
     def line(chunk: dict) -> str:
         return f"data: {json.dumps(chunk, ensure_ascii=False)}"

@@ -385,11 +385,6 @@ def _patch_starts(
         lambda **kw: [req],
     )
     monkeypatch.setattr(
-        coordinator.governance_repo,
-        "get_governance_config",
-        lambda **kw: SimpleNamespace(provision_max_concurrency=1),
-    )
-    monkeypatch.setattr(
         coordinator.vm_request_repo,
         "clear_vm_request_provisioning",
         lambda **kw: seen["cleared"].append(kw),

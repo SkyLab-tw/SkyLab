@@ -94,3 +94,42 @@ def test_litellm_outlasts_the_relay_and_never_regenerates() -> None:
     assert config["litellm_settings"]["request_timeout"] > generation
     assert config["router_settings"]["num_retries"] == 0
     assert relay.AI_PROXY_UPSTREAM_TIMEOUT.read > generation
+
+
+def _api_timeout_upper_limit(model) -> int:
+    for constraint in model.model_fields["api_timeout"].metadata:
+        le = getattr(constraint, "le", None)
+        if le is not None:
+            return le
+    raise AssertionError(f"{model.__name__}.api_timeout has no upper limit")
+
+
+def test_setup_proxmox_location_outlasts_frontend_wait() -> None:
+    from app.schemas.setup import SetupProxmoxCreate, SetupProxmoxTestRequest
+
+    root = Path(__file__).parents[2]
+    config = (root / "nginx" / "default.conf.template").read_text(encoding="utf-8")
+    location = "location ~ ^/api/v1/setup/proxmox(/test)?$ {"
+    assert config.index(location) < config.index("location /api/ {")
+    block = config.split(location, 1)[1].split("}", 1)[0]
+    assert "client_max_body_size 2m;" in block
+    assert "proxy_pass http://backend_pool;" in block
+    assert "proxy_read_timeout 640s;" in block
+    assert "proxy_send_timeout 640s;" in block
+    generic = config.split("location /api/ {", 1)[1].split("}", 1)[0]
+    assert "proxy_read_timeout 130s;" in generic
+    assert "proxy_send_timeout 130s;" in generic
+
+    nginx_timeout = int(block.split("proxy_read_timeout ", 1)[1].split("s;", 1)[0])
+    assert nginx_timeout == 640
+    # setup.js 的 proxmoxTimeoutMs：Math.max(90_000, apiTimeout * 2000 + 30_000)
+    setup_js = (root / "frontend" / "src" / "services" / "setup.js").read_text(
+        encoding="utf-8"
+    )
+    assert "apiTimeout * 2000 + 30_000" in setup_js
+    api_timeout_max = max(
+        _api_timeout_upper_limit(SetupProxmoxTestRequest),
+        _api_timeout_upper_limit(SetupProxmoxCreate),
+    )
+    frontend_max_wait = max(90, api_timeout_max * 2 + 30)
+    assert nginx_timeout > frontend_max_wait

@@ -44,7 +44,7 @@ def test_email_change_updates_only_after_verification_and_rejects_replay() -> No
         assert sent[1]["email_to"] == "new@example.com"
 
         link = unescape(sent[1]["html_content"].split('href="')[1].split('"')[0])
-        token = parse_qs(urlparse(link).query)["token"][0]
+        token = parse_qs(urlparse(link).fragment)["token"][0]
         user_service.confirm_email_change_from_link(session=session, token=token)
         assert user.email == "new@example.com"
         # 完成變更也要通知舊信箱，第三封信寄給舊信箱
@@ -85,7 +85,7 @@ def test_confirm_email_change_from_link_tolerates_completion_notice_failure() ->
             current_password="Str0ng!Passw0rd",
         )
         link = unescape(sent[1]["html_content"].split('href="')[1].split('"')[0])
-        token = parse_qs(urlparse(link).query)["token"][0]
+        token = parse_qs(urlparse(link).fragment)["token"][0]
         initial_version = user.token_version
         failing["active"] = True
         user_service.confirm_email_change_from_link(session=session, token=token)
@@ -145,7 +145,7 @@ def test_email_change_token_cannot_be_replayed_after_email_changed_back() -> Non
             current_password="Str0ng!Passw0rd",
         )
         link = unescape(sent[1]["html_content"].split('href="')[1].split('"')[0])
-        token = parse_qs(urlparse(link).query)["token"][0]
+        token = parse_qs(urlparse(link).fragment)["token"][0]
         initial_version = user.token_version
 
         user_service.confirm_email_change_from_link(session=session, token=token)
@@ -157,3 +157,32 @@ def test_email_change_token_cannot_be_replayed_after_email_changed_back() -> Non
         with pytest.raises(BadRequestError):
             user_service.confirm_email_change_from_link(session=session, token=token)
         assert user.email == "old@example.com"
+
+
+def test_request_email_change_link_puts_token_in_fragment() -> None:
+    # token 放 # 後面不會送到伺服器，不會寫進 nginx access log 或
+    # Referer；放查詢字串會讓未完成的換信箱 token 明文留在日誌裡
+    user = User(email="old@example.com", hashed_password=get_password_hash("Str0ng!Passw0rd"))
+    session = Mock()
+    sent = []
+
+    with (
+        patch("app.services.user.user_service.send_email", side_effect=lambda **kw: sent.append(kw)),
+        patch("app.services.user.user_service.user_repo.get_user_by_email", return_value=None),
+        patch.object(settings, "SMTP_HOST", "smtp.example.com"),
+        patch.object(settings, "EMAILS_FROM_EMAIL", "sender@example.com"),
+    ):
+        user_service.request_email_change(
+            session=session,
+            current_user=user,
+            email="new@example.com",
+            current_password="Str0ng!Passw0rd",
+        )
+
+    link = unescape(sent[1]["html_content"].split('href="')[1].split('"')[0])
+    parsed = urlparse(link)
+    assert parsed.path == "/verify-email-change"
+    assert parsed.query == ""
+    assert "#token=" in link
+    assert "?token=" not in link
+    assert parse_qs(parsed.fragment)["token"][0]

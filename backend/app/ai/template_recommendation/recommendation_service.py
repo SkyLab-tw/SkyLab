@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -144,8 +145,38 @@ DESKTOP_KEYWORDS = (
     "rdp",
     "remote desktop",
 )
-_NEGATIONS = ("不需要", "不要", "不用", "不必", "無需", "取消", "no", "without")
+_NEGATIONS = (
+    "不需要",
+    "不要",
+    "不用",
+    "不必",
+    "無需",
+    "取消",
+    "沒有要",
+    "用不到",
+    "不會",
+    "no",
+    "without",
+    "don't need",
+)
 _UNSURE = ("不確定", "你幫我判斷", "都可以")
+# 否定詞與關鍵字之間可能還隔著同句提到的其他需求（「不需要 GPU 或 Windows」），
+# 往前剝字時把結尾的關鍵字也剝掉再看一次；長的先剝，避免「database」
+# 只剝掉尾巴的「db」
+_DEMAND_KEYWORDS_BY_LENGTH = tuple(
+    sorted(
+        {
+            *GPU_KEYWORDS,
+            *_GPU_WORKLOAD_HINTS,
+            *WINDOWS_KEYWORDS,
+            *DESKTOP_KEYWORDS,
+            *DATABASE_KEYWORDS,
+            *PUBLIC_WEB_KEYWORDS,
+        },
+        key=len,
+        reverse=True,
+    )
+)
 
 
 def _contains_any(text: str, keywords: tuple[str, ...]) -> bool:
@@ -175,11 +206,29 @@ def _extract_user_signal_flags(messages: list[ChatMessage]) -> dict[str, bool]:
 # 子句邊界：否定只在同一個子句內有效，逗號後面的話不該把前面的否定帶過來
 _CLAUSE_DELIMITERS = "，。！？、；：,.;!?\n"
 # 關鍵字前面夾在否定詞與關鍵字之間的少量字（「不需要用到 GPU」「不要獨立顯卡」）
-_NEGATION_FILLERS = ("用到", "使用", "獨立的", "獨立", "任何", "nvidia", "有", "用")
+_NEGATION_FILLERS = (
+    "用到",
+    "使用",
+    "獨立的",
+    "獨立",
+    "任何",
+    "nvidia",
+    "有",
+    "用",
+    "架",
+    "連",
+    "或",
+    "和",
+    "及",
+    "與",
+    "a",
+)
 _SUFFIX_NEGATION_PHRASES = ("not needed", "not required", "no need", "no longer needed")
 # 否定詞後面只剩語尾時才算否定前面的關鍵字（「GPU 不需要了」）；後面還接受詞
 # 或形容（「不要 Windows」「不用太好」）時，否定的是那個受詞或程度，不是關鍵字
 _SUFFIX_TAILS = ("謝謝", "用到", "了", "喔", "啦", "吧")
+# 關鍵字後面先接的少量字（「GPU 就不用了」），比對否定詞前先略過
+_SUFFIX_LEAD_INS = ("應該", "就", "都")
 
 
 def _ends_with_negation_word(remaining: str) -> bool:
@@ -209,7 +258,15 @@ def _prefix_is_negated(prefix: str) -> bool:
                 remaining = remaining[: -len(filler)].rstrip()
                 break
         else:
-            return False
+            # 關鍵字前面可能還隔著同句提到的其他需求（「不需要 GPU 或 Windows」
+            # 查 Windows 時前文有 gpu、「不需要GPU加速卡」查加速卡時前文有 gpu）：
+            # 把結尾的關鍵字也剝掉再看一次
+            for keyword in _DEMAND_KEYWORDS_BY_LENGTH:
+                if remaining.endswith(keyword) and len(remaining) > len(keyword):
+                    remaining = remaining[: -len(keyword)].rstrip()
+                    break
+            else:
+                return False
     return False
 
 
@@ -228,6 +285,14 @@ def _is_only_suffix_tails(remainder: str) -> bool:
 
 
 def _suffix_is_negated(suffix: str) -> bool:
+    # 否定詞前面可能先有「就」「應該」「都」（「GPU 就不用了」），先略過再比對
+    while suffix:
+        for lead in _SUFFIX_LEAD_INS:
+            if suffix.startswith(lead):
+                suffix = suffix[len(lead) :].strip()
+                break
+        else:
+            break
     # 中文否定詞只在它之後子句就結束（只剩語尾）時才否定前面的關鍵字
     for word in sorted(
         (word for word in _NEGATIONS if not word.isascii()), key=len, reverse=True
@@ -366,8 +431,11 @@ def parse_duration_days(text: str | None) -> int | None:
 
 
 def _schedule_days(option: Any) -> int:
+    # 起始日是今天時 start_at 是「現在」（例如 14:00），到結束日 23:59:59
+    # 只有 13 天多一點點，round 會算成 13 天。後端不知道使用者時區，
+    # 先扣 2 小時容許時區誤差再進位：14 個日曆天仍算 14，剛好整天也不多算
     seconds = (option.end_at - option.start_at).total_seconds()
-    return max(round(seconds / 86400), 1)
+    return max(math.ceil((seconds - 7200) / 86400), 1)
 
 
 def _schedule_for_duration(options: list[Any], days: int | None) -> Any | None:
@@ -385,7 +453,7 @@ def _schedule_for_duration(options: list[Any], days: int | None) -> Any | None:
 
 def _period_days(start_at: datetime, end_at: datetime) -> int:
     """表單時段的長度（天），與 _schedule_days 的取整方式一致。"""
-    return round((end_at - start_at).total_seconds() / 86400)
+    return max(math.ceil(((end_at - start_at).total_seconds() - 7200) / 86400), 1)
 
 
 def _schedule_starting_at(
@@ -405,8 +473,21 @@ def _schedule_starting_at(
 
 
 def _end_after_days(start_at: datetime, days: int) -> datetime:
-    """從開始日算 duration 天的結束時間（與 schedule_options 的 23:59:59 慣例一致）。"""
+    """從開始時間起經過 duration 天的結束時間（立即模式用）。"""
     return start_at + timedelta(days=days) - timedelta(seconds=1)
+
+
+def _end_of_day_after_days(start_at: datetime, days: int) -> datetime:
+    """第 days 個日曆天的 23:59:59（預約模式用，與 schedule_options 慣例一致）。
+
+    以開始日的「日曆日」為準：start_at 是「現在」（例如 14:00）時，直接加
+    天數再扣一秒會把結束時間落在第 days+1 個日曆天，前端再推到當天
+    23:59 就多一天（90 天還可能碰到表單的範圍上限）。先對齊到開始日
+    23:59:59，再往後加 days-1 天。
+    """
+    return start_at.replace(
+        hour=23, minute=59, second=59, microsecond=0
+    ) + timedelta(days=max(days - 1, 0))
 
 
 def infer_intent_from_chat(
@@ -766,9 +847,11 @@ def _is_windows_label(label: Any) -> bool:
 
 
 def _candidate_is_windows(item: dict[str, Any]) -> bool:
-    # 伺服器端候選清單帶 is_windows（由 ostype 算出）時以它為準，名稱只是備援
-    if isinstance(item.get("is_windows"), bool):
-        return item["is_windows"]
+    # is_windows 由 ostype 算出，查不到時上游回 False（不是真的不是 Windows）：
+    # 只有明確的 True 才直接採用，False 或沒帶時仍看名稱，避免 PVE 短暫
+    # 讀不到時名稱寫著 Windows 的來源被當成 Linux
+    if item.get("is_windows") is True:
+        return True
     return _is_windows_label(item.get("label"))
 
 
@@ -1090,7 +1173,7 @@ def normalize_ai_result(
                 end_at = (
                     anchored.end_at
                     if anchored
-                    else _end_after_days(start_at, request.duration_days)
+                    else _end_of_day_after_days(start_at, request.duration_days)
                 )
         elif start_at:
             # 只填了開始時間（學生只選開始日、或老師勾選預約無期限時
@@ -1103,7 +1186,7 @@ def normalize_ai_result(
                 end_at = (
                     anchored.end_at
                     if anchored
-                    else _end_after_days(start_at, request.duration_days)
+                    else _end_of_day_after_days(start_at, request.duration_days)
                 )
         else:
             requested_start = _parse_datetime(raw_prefill.get("start_at"))

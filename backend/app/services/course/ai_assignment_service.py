@@ -481,6 +481,7 @@ def _check_to_student(
         or ("" if has_internal_error else str(judgement.get("summary") or "")),
         teacher_feedback=teacher_feedback,
         error=student_error,
+        execution_failed=_target_without_verdict(target),
         items=items,
     )
 
@@ -599,7 +600,7 @@ def _run_item_ids(run: TeacherJudgeScriptRun) -> set[str]:
 
 def _target_without_verdict(target: dict[str, Any]) -> bool:
     """執行失敗或輸出驗證失敗的 target 沒有有效判定，即使保留了部分 checks。"""
-    if not isinstance(target, dict):
+    if not isinstance(target, dict) or not target:
         return True
     if target.get("status") in {"failed", "cancelled"}:
         return True

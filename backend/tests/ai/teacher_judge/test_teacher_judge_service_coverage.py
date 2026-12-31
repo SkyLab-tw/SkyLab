@@ -17,6 +17,7 @@ from app.ai.teacher_judge import (
     proposal_dispatch,
     proposal_replies,
     proposal_rules,
+    proposal_tool_calls,
     proposal_tool_loop,
     reply_payload,
     rubric_normalization,
@@ -783,6 +784,41 @@ def test_dispatch_edit_rejects_blank_title_instead_of_renaming() -> None:
         )
         assert "title 不可空白" in result["error"], bad_title
         assert not any(call.get("status") == "staged" for call in tool_calls)
+
+
+def test_error_outcome_uses_current_title_when_edit_title_is_blank() -> None:
+    tool_calls: list[dict[str, Any]] = []
+    result = proposal_dispatch.execute_checklist_tool(
+        "edit_checklist_item",
+        {"id": "i1", "title": "   "},
+        ToolTurnState(
+            snapshot_items=[{"id": "i1", "title": "舊標題", "detectable": "manual"}],
+            analysis_revision=1,
+            template_key="linux",
+            template_commands=[],
+            machine_entries=None,
+            ready_only=True,
+            read_ids={"i1"},
+            staged_ops=[],
+            rejected_ops=[],
+            tool_calls=tool_calls,
+        ),
+    )
+    assert "title 不可空白" in result["error"]
+    assert "「舊標題」" in result["error"]
+    assert len(tool_calls) == 1
+    assert tool_calls[0]["status"] == "error"
+    assert tool_calls[0]["item_id"] == "i1"
+    assert tool_calls[0]["title"] == "舊標題"
+
+
+def test_guard_error_constants_are_shared_between_loop_layers() -> None:
+    assert proposal_tool_loop._UNKNOWN_TOOL_ERROR is (
+        proposal_tool_calls._UNKNOWN_TOOL_ERROR
+    )
+    assert proposal_tool_loop._STAGED_REVISIT_ERROR is (
+        proposal_tool_calls._STAGED_REVISIT_ERROR
+    )
 
 
 def test_dispatch_edit_rejections(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -145,6 +145,10 @@ async def test_deferred_ssh_resumes_after_first_confirmation(
         )
 
     monkeypatch.setattr(ssh_exec_module, "_do_exec", fake_do_exec)
+    # 待確認與確認執行都要解析帳號，不可真的去查 PVE。
+    monkeypatch.setattr(
+        ssh_exec_module, "_resolve_guest_ssh_user", lambda _vmid: "root"
+    )
 
     tokens: list[str] = []
     try:

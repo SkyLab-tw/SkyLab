@@ -155,10 +155,15 @@ def _acquire_topology_lock(session: Session, class_id: uuid.UUID) -> Session | N
     if not _is_postgresql(session):
         return None
     lock_session = Session(session.get_bind())
-    lock_session.execute(
-        sa.text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-        {"key": f"class-topology:{class_id}"},
-    )
+    try:
+        lock_session.execute(
+            sa.text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+            {"key": f"class-topology:{class_id}"},
+        )
+    except Exception:
+        # 取鎖失敗時專用 session 不會再被使用，連線要立刻歸還，不要等垃圾回收
+        lock_session.close()
+        raise
     return lock_session
 
 

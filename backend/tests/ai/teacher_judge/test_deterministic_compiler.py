@@ -800,6 +800,10 @@ def test_java_flags_are_whitelisted() -> None:
         ["java", "/usr/lib/Main.java"],
         ["java", "-cp", "/usr/share/java:/srv", "Main"],
         ["java", "-cp", "/usr/share/java/*", "Main"],
+        ["java", "-cp", "/etc/*", "Main"],
+        ["java", "-cp", "/usr/*", "Main"],
+        ["java", "-cp", "/etc", "Main"],
+        ["java", "-cp", "/usr", "Main"],
         ["java", "-Xmx", "512m", "Main"],
     ]
     for argv in rejected:
@@ -849,6 +853,10 @@ def test_systemctl_flag_values_are_not_subcommands() -> None:
         ["systemctl", "list-dependencies", "--after", "nginx"],
         ["systemctl", "--no-pager", "status", "nginx"],
         ["systemctl", "status", "nginx", "-o", "cat"],
+        ["systemctl", "list-units", "-r"],
+        ["systemctl", "list-units", "--recursive"],
+        ["systemctl", "show", "nginx", "--timestamp=unix"],
+        ["systemctl", "--legend=false", "list-units"],
     ]
     for argv in allowed:
         assert _command_argv_issue(argv) is None, argv
@@ -883,9 +891,12 @@ def test_systemd_state_tools_reject_host_options() -> None:
         ["timedatectl", "--no-pager", "status"],
         ["loginctl", "list-sessions"],
         ["loginctl", "list-sessions", "--full"],
+        ["loginctl", "list-sessions", "--json=short"],
+        ["loginctl", "show-session", "3", "-PName"],
         ["loginctl", "show-user", "root", "--property=Linger", "--value"],
         ["loginctl", "-p", "Name", "show-session", "3"],
         ["loginctl", "-pMaxSessions", "show-session", "3"],
+        ["timedatectl", "show", "-PTimezone"],
     ]
     for argv in allowed:
         assert _command_argv_issue(argv) is None, argv
@@ -902,12 +913,20 @@ def test_ip_actions_must_be_full_read_words() -> None:
         ["ip", "addr", "add", "10.0.0.1/24", "dev", "eth0"],
         ["ip", "link", "set", "eth0", "down"],
         ["ip", "tunnel", "add", "x"],
+        # 批次旗標的前綴縮寫也會把下一個參數當成批次檔讀取執行
+        ["ip", "-ba", "addr"],
+        ["ip", "-bat", "addr", "show"],
+        ["ip", "-batc", "addr", "show"],
+        ["ip", "--ba", "addr", "show"],
+        ["ip", "--bat", "addr", "show"],
+        ["ip", "--batch", "addr", "show"],
     ]
     for argv in rejected:
         assert _command_argv_issue(argv) is not None, argv
     allowed = [
         ["ip", "addr", "show"],
         ["ip", "-br", "addr"],
+        ["ip", "--brief", "addr"],
         ["ip", "link"],
         ["ip", "route", "get", "127.0.0.1"],
         ["ip", "-o", "link", "show"],
@@ -915,6 +934,52 @@ def test_ip_actions_must_be_full_read_words() -> None:
     ]
     for argv in allowed:
         assert _command_argv_issue(argv) is None, argv
+
+
+def test_nft_list_read_only_nouns_are_allowed() -> None:
+    from app.ai.teacher_judge.deterministic_compiler import _command_argv_issue
+
+    allowed = [
+        ["nft", "list", "ruleset"],
+        ["nft", "list", "limits"],
+        ["nft", "list", "quotas"],
+        ["nft", "list", "meters"],
+        ["nft", "list", "tables"],
+    ]
+    for argv in allowed:
+        assert _command_argv_issue(argv) is None, argv
+    rejected = [
+        ["nft", "list", "bogus"],
+        ["nft", "add", "table", "ip", "filter"],
+    ]
+    for argv in rejected:
+        assert _command_argv_issue(argv) is not None, argv
+
+
+def test_interpreter_long_flags_are_whitelisted() -> None:
+    from app.ai.teacher_judge.deterministic_compiler import _command_argv_issue
+
+    allowed = [
+        ["python3", "--version"],
+        ["python3", "--isolated", "/srv/main.py"],
+        ["python", "--check-hash-based-pycs=always", "/srv/main.py"],
+        ["py", "--isolated", "/srv/main.py"],
+        ["node", "--enable-source-maps", "/srv/main.js"],
+        ["node", "--experimental-strip-types", "/srv/main.js"],
+        ["node", "--no-deprecation", "/srv/main.js"],
+        ["nodejs", "--enable-source-maps", "/srv/main.js"],
+    ]
+    for argv in allowed:
+        assert _command_argv_issue(argv) is None, argv
+    rejected = [
+        # Python 沒有 --warnings 長旗標，誤放行會讓檢查的腳本不是真正執行的那支
+        ["python3", "--warnings", "default", "/srv/main.py"],
+        ["python3", "--warnings=default", "/srv/main.py"],
+        ["node", "--experimental-vm-modules", "/srv/main.js"],
+        ["python3", "--eval", "print(1)"],
+    ]
+    for argv in rejected:
+        assert _command_argv_issue(argv) is not None, argv
 
 
 def test_peer_command_compiles_and_passes_peer_runtime_policy(
@@ -1215,6 +1280,44 @@ def test_compile_budget_counts_per_step_overhead() -> None:
     )
     assert policy["approved"] is True
     assert "_SCRIPT_DEADLINE_SECONDS" in script
+
+
+def test_file_check_budget_counts_a_smaller_overhead() -> None:
+    # 檔案類收集沒有等待時限，預留只算 1 秒：175 個純檔案步驟
+    # 預算 175 + 30 = 205，未超過上限，仍可製作（按一般步驟的
+    # 5 秒預留計價時會是 905 秒而被誤擋）。
+    def _file_analysis(step_count: int) -> TeacherJudgeRubricAnalysis:
+        return TeacherJudgeRubricAnalysis(
+            items=[
+                TeacherJudgeRubricItem(
+                    id="item-1",
+                    title="check item",
+                    detectable="auto",
+                    judgement_mode="ai",
+                    detection_method="typed collector",
+                    target_node_key="web",
+                    check_steps=[
+                        TeacherJudgeRubricCheckStep(
+                            id=f"check-{index + 1}",
+                            title=f"check step {index + 1}",
+                            collector={
+                                "type": "file_stat",
+                                "path": "/tmp/ready.marker",
+                            },
+                            assertion={"type": "exists", "expected": True},
+                        )
+                        for index in range(step_count)
+                    ],
+                )
+            ]
+        )
+
+    plan = canonicalize_check_plan(_file_analysis(175))
+    assert len(plan["items"][0]["check_steps"]) == 175
+    # 871 個檔案步驟預算 871 + 30 = 901，超過上限；訊息要提示
+    # 減少檢查項目數，而不是只建議縮短沒有等待時間的步驟時限。
+    with pytest.raises(CheckPlanContractError, match="減少檢查項目數"):
+        canonicalize_check_plan(_file_analysis(871))
 
 
 def test_canonicalize_budget_is_checked_per_node() -> None:

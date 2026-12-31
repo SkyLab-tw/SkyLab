@@ -12,6 +12,8 @@ from arq.worker import Retry
 
 from app.models import VMProvisioningStatus, VMRequestStatus
 from app.services.scheduling import provision_pool
+from app.services.vm import tasks as vm_tasks
+from app.services.vm import vm_request_service
 
 
 @pytest.fixture(scope="session")
@@ -55,7 +57,6 @@ def test_submit_provision_enqueues_with_stable_job_id(
         object(),  # type: ignore[arg-type]
         request_id=request_id,
         user_id=user_id,
-        concurrency=4,
     )
 
     assert result is record
@@ -66,6 +67,54 @@ def test_submit_provision_enqueues_with_stable_job_id(
     assert calls[0]["payload"] == {"request_id": str(request_id)}
     # 同一張單所有入列路徑共用這個 job id，排隊中／執行中不會再入列
     assert calls[0]["job_id"] == f"vm_request:{request_id}"
+
+
+def test_submit_course_provision_passes_no_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """入列不需要併發上限：不查設定，也不把 concurrency 傳給 submit_provision。"""
+    calls: list[tuple[Any, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        provision_pool,
+        "submit_provision",
+        lambda session, **kw: calls.append((session, kw)),
+    )
+    session = object()
+    request_id, user_id = uuid.uuid4(), uuid.uuid4()
+
+    vm_request_service.submit_course_provision(
+        session,  # type: ignore[arg-type]
+        request_id=request_id,
+        user_id=user_id,
+    )
+
+    assert calls == [(session, {"request_id": request_id, "user_id": user_id})]
+
+
+async def test_provision_vm_request_ignores_legacy_concurrency_in_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """舊版入列的 payload 帶 concurrency 時，handler 不解析它直接忽略。
+
+    舊值即使不是數字也不該讓任務失敗；併發上限由 run_provision_job
+    每次執行重讀 GovernanceConfig。
+    """
+    seen: list[uuid.UUID] = []
+
+    async def fake_run(request_id: uuid.UUID) -> dict[str, Any]:
+        seen.append(request_id)
+        return {"request_id": str(request_id), "started": True}
+
+    monkeypatch.setattr(provision_pool, "run_provision_job", fake_run)
+    request_id = uuid.uuid4()
+
+    result = await vm_tasks.provision_vm_request(
+        uuid.uuid4(),
+        {"request_id": str(request_id), "concurrency": "not-a-number"},
+    )
+
+    assert result == {"request_id": str(request_id), "started": True}
+    assert seen == [request_id]
 
 
 # ─── worker 端：名額、結果 ────────────────────────────────────────────────────
@@ -83,7 +132,7 @@ async def test_worker_runs_when_slot_available(
     monkeypatch.setattr(provision_pool, "_execute_provision", fake_execute)
     monkeypatch.setattr(provision_pool, "_provisioning_failure", lambda _rid: None)
 
-    result = await provision_pool.run_provision_job(uuid.uuid4(), concurrency=2)
+    result = await provision_pool.run_provision_job(uuid.uuid4())
 
     assert result["started"] is True
     assert seen == [1]  # 執行期間計數 +1
@@ -105,12 +154,12 @@ async def test_worker_defers_with_retry_when_full(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(provision_pool, "_provisioning_failure", lambda _rid: None)
 
     running = asyncio.create_task(
-        provision_pool.run_provision_job(uuid.uuid4(), concurrency=1)
+        provision_pool.run_provision_job(uuid.uuid4())
     )
     await started.wait()
 
     with pytest.raises(Retry) as excinfo:
-        await provision_pool.run_provision_job(uuid.uuid4(), concurrency=1)
+        await provision_pool.run_provision_job(uuid.uuid4())
     assert excinfo.value.defer_score == provision_pool.PROVISION_RETRY_DEFER_SECONDS * 1000
     assert provision_pool.in_flight_count() == 1  # 被擋下的那個沒有佔名額
 
@@ -128,7 +177,7 @@ async def test_worker_releases_slot_when_execute_raises(
     monkeypatch.setattr(provision_pool, "_execute_provision", boom)
 
     with pytest.raises(RuntimeError, match="pve down"):
-        await provision_pool.run_provision_job(uuid.uuid4(), concurrency=1)
+        await provision_pool.run_provision_job(uuid.uuid4())
     assert provision_pool.in_flight_count() == 0
 
 
@@ -144,7 +193,7 @@ async def test_worker_raises_when_request_ends_failed(
     )
 
     with pytest.raises(RuntimeError, match="clone exploded"):
-        await provision_pool.run_provision_job(uuid.uuid4(), concurrency=1)
+        await provision_pool.run_provision_job(uuid.uuid4())
 
 
 def test_provisioning_failure_reads_request_state(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -186,10 +235,10 @@ def test_provision_task_retry_budget_covers_long_waits() -> None:
     )
 
 
-async def test_worker_uses_fresh_limit_not_passed_argument(
+async def test_worker_uses_fresh_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """管理員調低上限後，傳入的舊值（99）不能讓排隊中的單搶到名額。"""
+    """管理員調低上限後，排隊中的單不能用入列時的舊值搶到名額。"""
     monkeypatch.setattr(provision_pool, "_current_provision_concurrency", lambda: 1)
     gate = asyncio.Event()
     started = asyncio.Event()
@@ -203,22 +252,22 @@ async def test_worker_uses_fresh_limit_not_passed_argument(
     monkeypatch.setattr(provision_pool, "_provisioning_failure", lambda _rid: None)
 
     running = asyncio.create_task(
-        provision_pool.run_provision_job(uuid.uuid4(), concurrency=99)
+        provision_pool.run_provision_job(uuid.uuid4())
     )
     await started.wait()
 
     with pytest.raises(Retry):
-        await provision_pool.run_provision_job(uuid.uuid4(), concurrency=99)
+        await provision_pool.run_provision_job(uuid.uuid4())
 
     gate.set()
     _ = await running
     assert provision_pool.in_flight_count() == 0
 
 
-async def test_worker_proceeds_when_fresh_limit_allows_despite_small_argument(
+async def test_worker_proceeds_when_fresh_limit_allows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """反過來：傳入值小（1）但目前上限是 2，已佔一格仍可再跑一格。"""
+    """目前上限是 2 時，已佔一格仍可再跑一格。"""
     monkeypatch.setattr(provision_pool, "_current_provision_concurrency", lambda: 2)
     gate = asyncio.Event()
     started = asyncio.Event()
@@ -240,13 +289,13 @@ async def test_worker_proceeds_when_fresh_limit_allows_despite_small_argument(
     monkeypatch.setattr(provision_pool, "_provisioning_failure", lambda _rid: None)
 
     running = asyncio.create_task(
-        provision_pool.run_provision_job(uuid.uuid4(), concurrency=1)
+        provision_pool.run_provision_job(uuid.uuid4())
     )
     await started.wait()
 
     # wait_for 讓回歸時快速失敗而不是卡住整套測試
     result = await asyncio.wait_for(
-        provision_pool.run_provision_job(uuid.uuid4(), concurrency=1), timeout=10
+        provision_pool.run_provision_job(uuid.uuid4()), timeout=10
     )
     assert result["started"] is True
 
@@ -266,7 +315,7 @@ async def test_worker_defers_when_still_running_without_vmid(
     monkeypatch.setattr(provision_pool, "_pending_provision_defer", lambda _rid: 1200)
 
     with pytest.raises(Retry) as excinfo:
-        await provision_pool.run_provision_job(uuid.uuid4(), concurrency=2)
+        await provision_pool.run_provision_job(uuid.uuid4())
     assert excinfo.value.defer_score == 1200 * 1000
     assert provision_pool.in_flight_count() == 0
 
@@ -282,7 +331,7 @@ async def test_worker_returns_started_false_when_not_pending(
     monkeypatch.setattr(provision_pool, "_provisioning_failure", lambda _rid: None)
     monkeypatch.setattr(provision_pool, "_pending_provision_defer", lambda _rid: None)
 
-    result = await provision_pool.run_provision_job(uuid.uuid4(), concurrency=2)
+    result = await provision_pool.run_provision_job(uuid.uuid4())
     assert result["started"] is False
 
 
@@ -476,6 +525,6 @@ async def test_worker_returns_started_false_when_request_no_longer_approved(
 
     monkeypatch.setattr(provision_pool, "_execute_provision", fake_execute)
 
-    result = await provision_pool.run_provision_job(uuid.uuid4(), concurrency=2)
+    result = await provision_pool.run_provision_job(uuid.uuid4())
     assert result["started"] is False
     assert provision_pool.in_flight_count() == 0

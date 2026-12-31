@@ -4,6 +4,7 @@
   "vnc_session.subscriber_limit_reached": "Classroom subscriber limit reached",
   "vnc_session.user_subscriber_limit_reached": "You have reached the limit for simultaneous viewing connections",
   "vnc_session.upstream_connect_failed": "Could not connect to the screen for VM {vmid}. Check that the machine is running and try again later.",
+  "vnc_session.class_no_longer_available": "This class can no longer be watched. Refresh and try again.",
   "classroom.teaching_class_not_found": "Teaching class not found",
   "classroom.class_not_ready": "Classroom monitoring is available only after all class machines are ready",
   "classroom.machine_not_in_class": "This machine does not belong to the teaching class",

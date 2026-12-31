@@ -1506,11 +1506,6 @@ def _patch_due_starts(monkeypatch, requests: list[VMRequest]) -> _FakeSession:
         "list_active_approved_vm_requests",
         lambda **kw: requests,
     )
-    monkeypatch.setattr(
-        coordinator.governance_repo,
-        "get_governance_config",
-        lambda **kw: SimpleNamespace(provision_max_concurrency=3),
-    )
     monkeypatch.setattr(coordinator.time, "sleep", lambda s: None)
     return session
 
@@ -1531,7 +1526,7 @@ def test_due_starts_submits_unprovisioned_and_skips_in_flight(monkeypatch) -> No
 
     assert coordinator.process_due_request_starts() == 0
     assert [s["request_id"] for s in submitted] == [pending.id]
-    assert submitted[0]["concurrency"] == 3
+    assert "concurrency" not in submitted[0]
 
 
 def test_due_starts_counts_started_and_handles_generic_error(monkeypatch) -> None:
@@ -1705,9 +1700,7 @@ def test_due_starts_recovers_stale_vmid_by_queueing(monkeypatch) -> None:
     assert fresh.status == VMRequestStatus.approved
     assert fresh.vmid is None
     assert released == [(14, {"restore_reservation": True})]
-    assert submitted == [
-        {"request_id": req.id, "user_id": fresh.user_id, "concurrency": 3}
-    ]
+    assert submitted == [{"request_id": req.id, "user_id": fresh.user_id}]
 
 
 def test_due_starts_stale_recovery_cleans_network_rules_before_clear(
@@ -2212,8 +2205,11 @@ def test_due_stops_bounds_wait_and_counts_timeout_as_sent(
     assert session.commits == 1
 
 
-def test_due_stops_counts_failed_task_as_sent(monkeypatch, noop_audit) -> None:
-    """關機任務以失敗結束代表 guest 還沒關完、關機已送出：仍記稽核與計數。"""
+def test_due_stops_counts_failed_task_as_sent(
+    monkeypatch, noop_audit, caplog: pytest.LogCaptureFixture
+) -> None:
+    """關機任務以失敗結束代表 guest 還沒關完、關機已送出：仍記稽核與計數，
+    且警告日誌要帶上任務失敗的原因。"""
     from app.exceptions import PveTaskFailedError
 
     req = _request(vmid=34, end_at=NOW - timedelta(minutes=5))
@@ -2221,12 +2217,21 @@ def test_due_stops_counts_failed_task_as_sent(monkeypatch, noop_audit) -> None:
     monkeypatch.setattr(
         coordinator.proxmox_service,
         "control",
-        lambda *a, **k: (_ for _ in ()).throw(PveTaskFailedError("guest slow")),
+        lambda *a, **k: (_ for _ in ()).throw(
+            PveTaskFailedError("guest slow: VM is locked")
+        ),
     )
 
-    assert coordinator.process_due_request_stops() == 1
+    with caplog.at_level(logging.WARNING, logger="app.services.scheduling.coordinator"):
+        assert coordinator.process_due_request_stops() == 1
+
     assert noop_audit[0]["action"] == "resource_shutdown"
     assert session.commits == 1
+    assert any(
+        record.levelno == logging.WARNING
+        and "guest slow: VM is locked" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_due_stops_rolls_back_and_continues_after_error(monkeypatch, noop_audit) -> None:
@@ -2551,3 +2556,96 @@ def test_orphan_ip_sweep_keeps_allocation_when_listing_unavailable(
     )
     assert coordinator._release_orphan_ip_allocations(session) == 0
     assert released == []
+
+
+def _orphan_allocation_at(vmid: int, days_ago: int, id_int: int) -> Any:
+    from app.models import IpAllocation
+
+    return IpAllocation(
+        id=uuid.UUID(int=id_int),
+        ip_address=f"10.0.0.{id_int}",
+        purpose="vm",
+        vmid=vmid,
+        allocated_at=datetime.now(UTC) - timedelta(days=days_ago),
+    )
+
+
+def test_orphan_ip_sweep_cap_counts_only_pve_checks_and_rotates(monkeypatch) -> None:
+    # 900 已有資源列（DB 檢查就跳過）、901 會被查到 PVE 已消失；
+    # 依 allocated_at 由舊到新：903、900、901、902
+    rows = [
+        _orphan_allocation_at(902, 1, 4),
+        _orphan_allocation_at(900, 3, 2),
+        _orphan_allocation_at(901, 2, 3),
+        _orphan_allocation_at(903, 4, 1),
+    ]
+    session = _OrphanSession(rows=rows)
+    released: list[int] = []
+    monkeypatch.setattr(coordinator, "_orphan_ip_cursor", None)
+    monkeypatch.setattr(coordinator, "_ORPHAN_IP_BATCH_SIZE", 2)
+    monkeypatch.setattr(
+        coordinator.resource_repo,
+        "get_resource_by_vmid",
+        lambda **kw: object() if kw.get("vmid") == 900 else None,
+    )
+    monkeypatch.setattr(
+        coordinator.operation_lease_service, "blocks_vmid", lambda s, v: False
+    )
+
+    def _find(vmid):
+        raise NotFoundError("gone")
+
+    monkeypatch.setattr(scheduling_support, "find_resource_strict", _find)
+    monkeypatch.setattr(
+        coordinator.ip_management_service,
+        "release_ip",
+        lambda s, vmid, **kw: released.append(vmid),
+    )
+
+    # 900 不算進上限：這一輪查到 903、901 就用完上限，902 留給下一輪
+    assert coordinator._release_orphan_ip_allocations(session) == 2
+    assert released == [903, 901]
+    assert coordinator._orphan_ip_cursor is not None
+
+    # 下一輪從 901 之後接著掃：900 仍被跳過，902 終於輪到
+    session.rows = [r for r in rows if r.vmid in (900, 902)]
+    assert coordinator._release_orphan_ip_allocations(session) == 1
+    assert released == [903, 901, 902]
+    assert coordinator._orphan_ip_cursor is None
+
+
+def test_orphan_ip_sweep_existing_machine_does_not_block_later_rows(
+    monkeypatch,
+) -> None:
+    # 900 在 PVE 上還有機器（查過但跳過）：算進上限，但下一輪要接著往後
+    rows = [
+        _orphan_allocation_at(901, 1, 2),
+        _orphan_allocation_at(900, 2, 1),
+    ]
+    session = _OrphanSession(rows=rows)
+    released: list[int] = []
+    monkeypatch.setattr(coordinator, "_orphan_ip_cursor", None)
+    monkeypatch.setattr(coordinator, "_ORPHAN_IP_BATCH_SIZE", 1)
+    monkeypatch.setattr(
+        coordinator.resource_repo, "get_resource_by_vmid", lambda **kw: None
+    )
+    monkeypatch.setattr(
+        coordinator.operation_lease_service, "blocks_vmid", lambda s, v: False
+    )
+
+    def _find(vmid):
+        if vmid == 900:
+            return {"vmid": 900, "node": "pve1"}
+        raise NotFoundError("gone")
+
+    monkeypatch.setattr(scheduling_support, "find_resource_strict", _find)
+    monkeypatch.setattr(
+        coordinator.ip_management_service,
+        "release_ip",
+        lambda s, vmid, **kw: released.append(vmid),
+    )
+
+    assert coordinator._release_orphan_ip_allocations(session) == 0
+    assert released == []
+    assert coordinator._release_orphan_ip_allocations(session) == 1
+    assert released == [901]

@@ -1,6 +1,10 @@
 from datetime import UTC, datetime, timedelta
 
 from app.ai.template_recommendation.recommendation_service import (
+    _end_of_day_after_days,
+    _period_days,
+    _schedule_days,
+    _schedule_for_duration,
     normalize_ai_result,
     prompt_form_context,
     rule_based_ai_result,
@@ -8,6 +12,7 @@ from app.ai.template_recommendation.recommendation_service import (
 from app.ai.template_recommendation.schemas import (
     RecommendationFormContext,
     RecommendationRequest,
+    ScheduleOptionContext,
 )
 
 
@@ -577,3 +582,105 @@ def test_gpu_recompute_failure_keeps_loaded_options() -> None:
         gpu_window_adjuster=lambda *_args: None,
     )
     assert result["final_plan"]["form_prefill"]["gpu_mapping_id"] == "gpu-a"
+
+
+def _afternoon_option(days: int) -> ScheduleOptionContext:
+    # 起始日是今天 14:00、結束日是第 days 個日曆天的 23:59:59，
+    # 前端 buildAiScheduleOptions 產生時段的實際形狀
+    start = datetime(2027, 1, 4, 14, tzinfo=UTC)
+    return ScheduleOptionContext(
+        start_at=start,
+        end_at=datetime(2027, 1, 4 + days - 1, 23, 59, 59, tzinfo=UTC),
+    )
+
+
+def test_schedule_days_counts_calendar_days_from_an_afternoon_start() -> None:
+    # 1/4 14:00～1/17 23:59:59 經過只有 13 天多一點點，仍是 14 個日曆天
+    assert _schedule_days(_afternoon_option(14)) == 14
+    assert _schedule_days(_afternoon_option(15)) == 15
+
+
+def test_period_days_counts_calendar_days_from_an_afternoon_start() -> None:
+    start = datetime(2027, 1, 4, 14, tzinfo=UTC)
+    end = datetime(2027, 1, 17, 23, 59, 59, tzinfo=UTC)
+    assert _period_days(start, end) == 14
+
+
+def test_end_of_day_after_days_ends_at_the_last_calendar_day_from_an_afternoon_start() -> None:
+    # 開始日是 14:00 的「現在」時，14 天的結束日仍是第 14 個日曆天
+    # （1/17 23:59:59），不可落在第 15 個日曆天
+    assert _end_of_day_after_days(datetime(2027, 1, 4, 14, tzinfo=UTC), 14) == datetime(
+        2027, 1, 17, 23, 59, 59, tzinfo=UTC
+    )
+    assert _end_of_day_after_days(datetime(2027, 1, 4, 0, tzinfo=UTC), 14) == datetime(
+        2027, 1, 17, 23, 59, 59, tzinfo=UTC
+    )
+    assert _end_of_day_after_days(datetime(2027, 1, 4, 14, tzinfo=UTC), 1) == datetime(
+        2027, 1, 4, 23, 59, 59, tzinfo=UTC
+    )
+
+
+def test_normalizer_computes_end_from_start_only_without_extra_day() -> None:
+    # 只填開始日（1/4 14:00）、沒填結束日、duration_days 14：補出的
+    # 結束日要是第 14 個日曆天的 23:59:59，不可多算一天
+    result = normalize_ai_result(
+        {"form_prefill": {"resource_type": "vm", "mode": "scheduled"}},
+        RecommendationRequest(
+            goal="想要一台機器",
+            duration_days=14,
+            form_context=RecommendationFormContext(
+                resource_type="vm",
+                mode="scheduled",
+                start_at=datetime(2027, 1, 4, 14, tzinfo=UTC),
+            ),
+        ),
+        [],
+        resource_options={
+            "lxc_os_images": [],
+            "vm_operating_systems": [{"template_id": 9001, "label": "Ubuntu 24.04"}],
+            "application_templates": [],
+            "gpu_options": [],
+        },
+    )
+    prefill = result["final_plan"]["form_prefill"]
+    assert prefill["start_at"] == datetime(2027, 1, 4, 14, tzinfo=UTC).isoformat()
+    assert prefill["end_at"] == datetime(
+        2027, 1, 17, 23, 59, 59, tzinfo=UTC
+    ).isoformat()
+
+
+def test_schedule_for_duration_picks_the_14_day_option_from_an_afternoon_start() -> None:
+    fourteen = _afternoon_option(14)
+    fifteen = _afternoon_option(15)
+    assert _schedule_for_duration([fourteen, fifteen], 14) is fourteen
+
+
+def test_normalizer_keeps_a_form_period_that_is_already_14_calendar_days() -> None:
+    # 表單已是 1/4 14:00～1/17 23:59:59、duration_days 14：長度沒變，
+    # 不可依 duration 重新規劃把結束日往後多算一天
+    start = datetime(2027, 1, 4, 14, tzinfo=UTC)
+    end = datetime(2027, 1, 17, 23, 59, 59, tzinfo=UTC)
+    result = normalize_ai_result(
+        {"form_prefill": {"resource_type": "vm", "mode": "scheduled"}},
+        RecommendationRequest(
+            goal="想要一台機器",
+            duration_days=14,
+            form_context=RecommendationFormContext(
+                resource_type="vm",
+                mode="scheduled",
+                start_at=start,
+                end_at=end,
+                schedule_options=[_afternoon_option(14), _afternoon_option(15)],
+            ),
+        ),
+        [],
+        resource_options={
+            "lxc_os_images": [],
+            "vm_operating_systems": [{"template_id": 9001, "label": "Ubuntu 24.04"}],
+            "application_templates": [],
+            "gpu_options": [],
+        },
+    )
+    prefill = result["final_plan"]["form_prefill"]
+    assert prefill["start_at"] == start.isoformat()
+    assert prefill["end_at"] == end.isoformat()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from types import SimpleNamespace
 from typing import Any
@@ -648,3 +649,189 @@ def test_remove_authorized_key_lxc_option_prefixed(env: SimpleNamespace) -> None
     )
     assert out.authorized_keys == [_PLATFORM_KEY, sibling]
     assert out.applied_immediately is True
+
+
+def test_remove_authorized_key_qemu_no_remaining_identity_cleans_guest_by_base64(
+    env: SimpleNamespace,
+) -> None:
+    # 剩餘清單已沒有這把金鑰時，guest 內選項或註解不同的同金鑰行也要刪，
+    # 不能只刪與 PVE 清單完全相同的那一行，否則舊金鑰仍能登入。
+    env.pve.config = {
+        "ciuser": "student",
+        "ide2": "local:vm-150-cloudinit",
+        "sshkeys": quote(f"{_PLATFORM_KEY}\n{_USER_KEY}", safe=""),
+    }
+    exec_calls: list[Any] = []
+    env.guest.ping_qemu_agent = lambda node, vmid: True  # type: ignore[attr-defined]
+    env.guest.exec_qemu = lambda node, vmid, command, **kw: (  # type: ignore[attr-defined]
+        exec_calls.append(command),
+        (0, "", ""),
+    )[1]
+    out = svc.remove_authorized_key(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        vmid=150,
+        resource_info=_qemu("running"),
+        user_id=uuid.uuid4(),
+        public_key=_USER_KEY,
+    )
+    assert out.authorized_keys == [_PLATFORM_KEY]
+    assert out.message == svc._keys_message(False)
+    assert len(exec_calls) == 1
+    script = exec_calls[0][-1]
+    assert "AAAAuser" in script
+    assert _USER_KEY not in script
+    assert "grep -vxF" not in script
+    assert "awk" in script
+    assert "$(i + 1) == b64" in script
+
+
+def test_regenerate_ssh_key_qemu_no_remaining_old_key_cleans_guest_by_base64(
+    env: SimpleNamespace,
+) -> None:
+    # 換金鑰後舊平台金鑰已不在剩餘清單，guest 內任何寫法相同的同金鑰行
+    # 都要以 base64 清掉，不只刪 PVE 清單上的那一整行。
+    env.pve.config = {
+        "ciuser": "student",
+        "ide2": "local:vm-150-cloudinit",
+        "sshkeys": quote(f"{_PLATFORM_KEY}\n{_USER_KEY}", safe=""),
+    }
+    exec_calls: list[Any] = []
+    env.guest.ping_qemu_agent = lambda node, vmid: True  # type: ignore[attr-defined]
+    env.guest.exec_qemu = lambda node, vmid, command, **kw: (  # type: ignore[attr-defined]
+        exec_calls.append(command),
+        (0, "", ""),
+    )[1]
+    out = svc.regenerate_ssh_key(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        vmid=150,
+        resource_info=_qemu("running"),
+        user_id=uuid.uuid4(),
+    )
+    assert out.ssh_public_key == _NEW_PUBLIC
+    assert out.message == svc._keys_message(False)
+    assert len(exec_calls) == 1
+    script = exec_calls[0][-1]
+    assert "AAAAplatform" in script
+    assert _PLATFORM_KEY not in script
+    assert "grep -vxF" not in script
+    assert "awk" in script
+    assert "$(i + 1) == b64" in script
+
+
+def test_remove_authorized_key_qemu_remaining_same_identity_option_prefixed_exact_only(
+    env: SimpleNamespace,
+) -> None:
+    # 剩餘清單仍有同「類型 + base64」的另一行時，只刪送來的那一行，
+    # 即使送來的行帶選項前綴，guest 清理也維持整行比對。
+    first = 'from="10.0.0.0/8" ssh-ed25519 AAAAone alice@laptop'
+    other = "ssh-ed25519 AAAAone alice@other"
+    env.pve.config = {
+        "ciuser": "student",
+        "ide2": "local:vm-150-cloudinit",
+        "sshkeys": quote(f"{_PLATFORM_KEY}\n{first}\n{other}", safe=""),
+    }
+    exec_calls: list[Any] = []
+    env.guest.ping_qemu_agent = lambda node, vmid: True  # type: ignore[attr-defined]
+    env.guest.exec_qemu = lambda node, vmid, command, **kw: (  # type: ignore[attr-defined]
+        exec_calls.append(command),
+        (0, "", ""),
+    )[1]
+    out = svc.remove_authorized_key(
+        session=_FakeSession(),  # type: ignore[arg-type]
+        vmid=150,
+        resource_info=_qemu("running"),
+        user_id=uuid.uuid4(),
+        public_key=first,
+    )
+    assert out.authorized_keys == [_PLATFORM_KEY, other]
+    assert len(exec_calls) == 1
+    script = exec_calls[0][-1]
+    assert "grep -vxF" in script
+    assert first in script
+    assert other not in script
+
+
+def test_guest_remove_key_by_base64_script_treats_base64_as_plain_text() -> None:
+    # base64 含有正規表示式的特殊字元時也要照字面比對：以欄位相等判斷，
+    # 不用正規表示式或 grep，且註解行與非金鑰行不可被刪。
+    base64_value = "AAAAB3NzaC1yc2EAAAADAQABAAABAQC+abc/def=="
+    script = svc._guest_remove_key_by_base64_script("student", base64_value)
+    assert base64_value in script
+    assert 'awk -v b64="$KEY_B64"' in script
+    assert "$(i + 1) == b64" in script
+    assert "grep" not in script
+    assert 'substr($0, 1, 1) == "#"' in script
+    assert "ssh-ed25519" in script
+    assert "ssh-rsa" in script
+
+
+def test_qemu_remove_guest_keys_config_read_error_logs_error(
+    env: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    # 讀不到設定時清理沒做成，呼叫端會明確告知使用者手動處理，
+    # 但例外本身要以 ERROR 記錄，不能只記 WARNING。
+    def _boom(*_args: Any, **_kw: Any) -> Any:
+        raise RuntimeError("pve unreachable")
+
+    env.pve.get_config = _boom  # type: ignore[method-assign]
+    with caplog.at_level(logging.ERROR, logger=svc.__name__):
+        assert (
+            svc._qemu_remove_guest_keys(
+                _qemu("running"), 150, [_USER_KEY], remaining_keys=[]
+            )
+            is False
+        )
+    assert any(
+        record.levelno == logging.ERROR
+        and "cannot read config for guest key cleanup" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_qemu_remove_guest_keys_ping_error_logs_error(
+    env: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    # guest agent ping 拋出例外時同樣要以 ERROR 記錄，並回傳清理沒做成。
+    env.pve.config = {"ciuser": "student", "ide2": "local:vm-150-cloudinit"}
+
+    def _ping_boom(node: str, vmid: int) -> bool:
+        raise RuntimeError("agent timeout")
+
+    env.guest.ping_qemu_agent = _ping_boom  # type: ignore[attr-defined]
+    with caplog.at_level(logging.ERROR, logger=svc.__name__):
+        assert (
+            svc._qemu_remove_guest_keys(
+                _qemu("running"), 150, [_USER_KEY], remaining_keys=[]
+            )
+            is False
+        )
+    assert any(
+        record.levelno == logging.ERROR
+        and "guest agent ping failed" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_qemu_remove_guest_keys_exec_error_logs_error(
+    env: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    # 送出清理指令拋出例外時同樣要以 ERROR 記錄，並回傳清理沒做成。
+    env.pve.config = {"ciuser": "student", "ide2": "local:vm-150-cloudinit"}
+    env.guest.ping_qemu_agent = lambda node, vmid: True  # type: ignore[attr-defined]
+
+    def _exec_boom(node: str, vmid: int, command: Any, **_kw: Any) -> Any:
+        raise RuntimeError("exec failed")
+
+    env.guest.exec_qemu = _exec_boom  # type: ignore[attr-defined]
+    with caplog.at_level(logging.ERROR, logger=svc.__name__):
+        assert (
+            svc._qemu_remove_guest_keys(
+                _qemu("running"), 150, [_USER_KEY], remaining_keys=[]
+            )
+            is False
+        )
+    assert any(
+        record.levelno == logging.ERROR
+        and "guest key cleanup failed" in record.getMessage()
+        for record in caplog.records
+    )

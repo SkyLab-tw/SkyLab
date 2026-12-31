@@ -1441,15 +1441,22 @@ def test_lease_loss_before_pve_submission_does_not_start_untracked_task(
         assert leases.acquire(other, 150, "snapshot", "competitor", 60) is True
 
 
+@pytest.mark.parametrize(
+    ("new_operation", "new_owner"),
+    [
+        ("resource_control", "competitor"),
+        ("snapshot", "old-owner"),
+        ("snapshot", "competitor"),
+    ],
+)
 def test_replacement_before_pve_submission_is_not_cleared_or_called(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
+    tmp_path, monkeypatch: pytest.MonkeyPatch, new_operation: str, new_owner: str
 ) -> None:
     """A replaced row is never released or fenced by the old owner.
 
-    The real repository runs here: the owner/operation predicates in the
-    renewal and pending-task writes are what keep the old owner out, so
-    dropping either one lets this test write a fence into the competitor's
-    row and call PVE.
+    The real repository runs here: both renewal and pending-task writes
+    refuse the old owner. Each layer in isolation is checked by
+    test_replaced_lease_write_paths_refuse_the_old_owner.
     """
     engine = _lease_engine(tmp_path)
     resource = _FakeTaskResource("UPID:start", [], lambda: None)
@@ -1470,8 +1477,8 @@ def test_replacement_before_pve_submission_is_not_cleared_or_called(
             with Session(engine) as raw:
                 row = raw.get(ResourceOperationLease, 150)
                 assert row is not None
-                row.operation = "snapshot"
-                row.owner = "competitor"
+                row.operation = new_operation
+                row.owner = new_owner
                 row.pending_tasks = "[]"
                 row.expires_at = datetime.now(UTC) + timedelta(seconds=60)
                 raw.add(row)
@@ -1483,19 +1490,30 @@ def test_replacement_before_pve_submission_is_not_cleared_or_called(
     with Session(engine) as raw:
         row = raw.get(ResourceOperationLease, 150)
         assert row is not None
-        assert row.operation == "snapshot"
-        assert row.owner == "competitor"
+        assert row.operation == new_operation
+        assert row.owner == new_owner
         assert row.pending_tasks == "[]"
 
 
+@pytest.mark.parametrize(
+    ("new_operation", "new_owner"),
+    [
+        ("resource_control", "competitor"),
+        ("snapshot", "old-owner"),
+        ("snapshot", "competitor"),
+    ],
+)
 def test_replaced_lease_write_paths_refuse_the_old_owner(
-    engine: Engine, session: Session
+    engine: Engine,
+    session: Session,
+    new_operation: str,
+    new_owner: str,
 ) -> None:
     """The ordinary and fail-closed pending-task writes are owner-scoped.
 
     ``prepare_task`` renews first, so the end-to-end test above can pass on
     the renewal alone.  Exercise both write paths directly against a
-    replaced row: each must refuse and leave the competitor's row untouched.
+    replaced row: each must refuse and leave the replacement row untouched.
     """
     from app.repositories import resource_operation_lease as lease_repo
 
@@ -1503,8 +1521,8 @@ def test_replaced_lease_write_paths_refuse_the_old_owner(
     with Session(engine) as raw:
         row = raw.get(ResourceOperationLease, 150)
         assert row is not None
-        row.operation = "snapshot"
-        row.owner = "competitor"
+        row.operation = new_operation
+        row.owner = new_owner
         row.pending_tasks = "[]"
         row.expires_at = datetime.now(UTC) + timedelta(seconds=60)
         raw.add(row)
@@ -1566,8 +1584,8 @@ def test_replaced_lease_write_paths_refuse_the_old_owner(
     with Session(engine) as raw:
         row = raw.get(ResourceOperationLease, 150)
         assert row is not None
-        assert row.operation == "snapshot"
-        assert row.owner == "competitor"
+        assert row.operation == new_operation
+        assert row.owner == new_owner
         assert row.pending_tasks == "[]"
 
 

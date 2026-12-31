@@ -67,6 +67,7 @@ from tests.ai.teacher_judge.helpers import make_session
         ["node", "--experimental_loader=evil", "/srv/a.js"],
         ["node", "--env-file", "/etc/secret.env", "/srv/a.js"],
         ["python3", "--unknown-flag", "/home/student/main.py"],
+        ["python3", "--warnings", "ignore", "/home/student/main.py"],
         ["php", "--unknown-flag", "/srv/a.php"],
         # sed / sort / find / uniq 寫檔或執行
         ["sed", "s/a/b/w /etc/x", "f"],
@@ -575,7 +576,7 @@ def test_command_collector_checks_absolute_interpreter_script_location() -> None
         ["pip3", "list", "--outdated"],
         ["node", "--title", "myapp", "/home/student/app/server.mjs"],
         ["node", "--check", "/home/student/app/server.mjs"],
-        ["python3", "--warnings", "ignore", "/home/student/main.py"],
+        ["python3", "-W", "ignore", "/home/student/main.py"],
         ["php", "--version"],
         ["perl", "--version"],
         ["dig", "@127.0.0.1", "-p", "5353", "example.lab", "AXFR"],

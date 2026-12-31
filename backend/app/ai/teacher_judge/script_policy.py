@@ -153,7 +153,6 @@ _SUBCOMMAND_COMMANDS = {
     "pip3",
     "podman",
     "resolvectl",
-    "service",
     "snap",
     "systemctl",
     "ufw",
@@ -234,6 +233,7 @@ DENY_AST_CALLS: dict[str, str] = {
     "subprocess.check_output": "請使用 subprocess.run 並設定 timeout",
     "subprocess.check_call": "請使用 subprocess.run 並設定 timeout",
     "subprocess.getoutput": "禁止使用 subprocess.getoutput 執行 shell 指令",
+    "subprocess.getstatusoutput": "禁止使用 subprocess.getstatusoutput 執行 shell 指令",
 }
 
 
@@ -1085,7 +1085,9 @@ def check_peer_runtime_policy(
         # 以 (作用域, 變數名) 為鍵登記 argv 的第一個元素：同名變數在不同
         # 函式是不同的 argv，不能互相登記。除了 List／Tuple 字面值，也要認得
         # ``json.loads('["ping", ...]')`` 與把 ``{{peer.ip}}`` 換成
-        # ``ip_address`` 的 ListComp（沿用來源 argv 的命令），以及簡單別名；
+        # ``ip_address`` 的 ListComp（僅限
+        # ``ip_address if value == "{{peer.ip}}" else value`` 這個形狀，
+        # 沿用來源 argv 的命令），以及簡單別名；
         # 這是舊版編譯器產生的 ping argv 形狀，命令仍是靜態可確認的第一元素。
         argv_command_by_name: dict[tuple[int, str], str] = {}
         for scope_index, scope in enumerate(scope_assignments):
@@ -1132,13 +1134,41 @@ def check_peer_runtime_policy(
                         for target in targets(assignment):
                             argv_command_by_name[(scope_index, target)] = parsed_argv[0].strip().lower()
                     continue
-                if isinstance(value, ast.ListComp) and value.generators:
-                    source = value.generators[0].iter
-                    if isinstance(source, ast.Name) and (scope_index, source.id) in argv_command_by_name:
+                if isinstance(value, ast.ListComp):
+                    # 只認把 {{peer.ip}} 換成 peer IP 的 ListComp：
+                    # ``ip_address if value == "{{peer.ip}}" else value``。
+                    # 其他元素運算式可能改掉第一個元素（例如把 ping 換成
+                    # curl），不能沿用來源 argv 的命令登記；不符形狀時
+                    # 還要清掉目標先前賦值留下的登記。
+                    if (
+                        len(value.generators) == 1
+                        and not value.generators[0].ifs
+                        and isinstance(value.generators[0].target, ast.Name)
+                        and isinstance(value.generators[0].iter, ast.Name)
+                        and isinstance(value.elt, ast.IfExp)
+                        and isinstance(value.elt.body, ast.Name)
+                        and value.elt.body.id == "ip_address"
+                        and "ip_address" in peer_names_by_scope.get(scope_index, set())
+                        and isinstance(value.elt.orelse, ast.Name)
+                        and value.elt.orelse.id == value.generators[0].target.id
+                        and isinstance(value.elt.test, ast.Compare)
+                        and len(value.elt.test.ops) == 1
+                        and isinstance(value.elt.test.ops[0], ast.Eq)
+                        and len(value.elt.test.comparators) == 1
+                        and isinstance(value.elt.test.left, ast.Name)
+                        and value.elt.test.left.id == value.generators[0].target.id
+                        and isinstance(value.elt.test.comparators[0], ast.Constant)
+                        and value.elt.test.comparators[0].value == PEER_IP_TOKEN
+                        and (scope_index, value.generators[0].iter.id) in argv_command_by_name
+                    ):
+                        source = value.generators[0].iter
                         for target in targets(assignment):
                             argv_command_by_name[(scope_index, target)] = argv_command_by_name[
                                 (scope_index, source.id)
                             ]
+                    else:
+                        for target in targets(assignment):
+                            argv_command_by_name.pop((scope_index, target), None)
                     continue
                 if isinstance(value, ast.Name) and (scope_index, value.id) in argv_command_by_name:
                     for target in targets(assignment):

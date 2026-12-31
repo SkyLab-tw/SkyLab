@@ -937,8 +937,9 @@ def _ensure_absent_everywhere(vmid: int, searched: set[int | None]) -> None:
 def _registered_connection_ids() -> list[int]:
     """平台登記的所有連線 id，含停用中的。
 
-    不用 ``list_enabled_connection_ids``：它有快取，資料庫讀不到時回空清單；
-    這裡讀不到要讓例外往外丟，不能變成「沒有其他連線」。
+    不用 ``list_enabled_connection_ids``：它只回啟用中的連線（且有快取）；
+    這裡要含停用中的連線，讀不到也要讓例外往外丟，不能變成
+    「沒有其他連線」。
     """
     from sqlmodel import Session
 

@@ -10,17 +10,13 @@ from fastapi import WebSocket, WebSocketDisconnect
 from sqlmodel import Session
 
 from app.api.deps.auth import get_ws_current_user
+from app.api.websocket.utils import apply_ws_language as _apply_ws_language
+from app.api.websocket.utils import fetch_valid_user as _user_still_valid
 from app.api.websocket.utils import safe_close_websocket
 from app.core.authorizers import require_classroom_monitor
 from app.core.db import engine, run_db_in_threadpool
 from app.core.i18n import t
 from app.core.permissions import is_admin
-from app.core.request_context import (
-    RequestContext,
-    get_request_context,
-    resolve_language,
-    set_request_context,
-)
 from app.exceptions import AppError
 from app.models import User
 from app.services.classroom import classroom_service
@@ -35,44 +31,6 @@ logger = logging.getLogger(__name__)
 # 長連線定期重驗證的間隔：帳號停用、token 撤銷或觀看權限被移除後，
 # 最多這麼久就會關閉已開著的教室連線，不用等使用者自己離開。
 _REVALIDATION_INTERVAL_SECONDS = 30.0
-
-
-def _apply_ws_language(websocket: WebSocket) -> None:
-    """網址帶 ``lang`` 時優先採用前端選的介面語言，而不是瀏覽器的 Accept-Language。
-
-    瀏覽器 WebSocket 不能自訂標頭；前端在連線網址帶上 ``i18n.language``，
-    這裡覆寫上下文後，後續的 ``t()``（關閉原因、權限訊息）才會用使用者選的語言。
-    沒帶 ``lang``（舊版前端）時維持原本的瀏覽器語言行為。
-    """
-    params = getattr(websocket, "query_params", None) or {}
-    lang = params.get("lang") if hasattr(params, "get") else None
-    if not lang:
-        return
-    current = get_request_context()
-    set_request_context(
-        RequestContext(
-            ip_address=current.ip_address,
-            user_agent=current.user_agent,
-            language=resolve_language(lang),
-            request_id=current.request_id,
-        )
-    )
-
-
-def _user_still_valid(
-    session: Session, user_id: UUID, token_version: int | None
-) -> User | None:
-    """用新的 DB session 重查使用者：被刪除、停用、token 被撤銷（改密碼／
-    重設 2FA）或被要求強制 2FA 卻尚未綁定時回 None。"""
-    user = session.get(User, user_id)
-    if (
-        user is None
-        or not user.is_active
-        or (token_version is not None and user.token_version != token_version)
-        or (user.totp_required and not user.totp_enabled)
-    ):
-        return None
-    return user
 
 
 def _presence_still_authorized(user_id: UUID, token_version: int | None) -> bool:

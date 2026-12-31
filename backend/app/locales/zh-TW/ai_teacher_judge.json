@@ -5,6 +5,7 @@
   "service.model_not_configured": "VLLM_MODEL_NAME 未設定。",
 
   "schemas.title_blank": "title 不可空白",
+  "schemas.title_contains_null_character": "標題含有無法儲存的字元（NUL），請移除後再送出。",
   "schemas.rubric_name_blank": "rubric_name 不可空白",
   "schemas.environment_keys_unsupported": "environment_keys 含有不支援的環境",
   "schemas.blank_creation_no_file": "從空白建立時不可帶 selected_file_id",
@@ -56,7 +57,7 @@
   "run.run_batch_not_found": "找不到執行批次。",
   "run.script_set_no_executable_children": "腳本組沒有可執行的子腳本。",
   "run.batch_already_accepted": "這筆執行已受理，請查詢原批次的進度。",
-  "run.artifact_set_not_approved": "artifact set 的所有節點腳本都必須通過審查後才能執行。",
+  "run.artifact_set_not_approved": "腳本組的所有節點腳本都必須通過審查後才能執行。",
 
   "artifact.name_blank": "腳本名稱不可空白。",
   "artifact.not_reviewed": "只有審查通過的腳本可以核准。",

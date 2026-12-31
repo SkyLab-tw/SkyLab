@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -1416,6 +1417,52 @@ def test_execute_deletion_orphan_cleanup_when_machine_already_gone(
     assert orphaned[0]["vmid"] == 150
     assert orphaned[0]["user_id"] == req.user_id
     assert fresh.status == DeletionRequestStatus.completed
+
+
+def test_execute_deletion_orphan_cleanup_logs_error_when_backup_purge_raises(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """清備份拋例外時仍完成孤兒清理，但要記 ERROR 而不是只記 WARNING。"""
+    req = _request(status=DeletionRequestStatus.running)
+    fresh = _request(status=DeletionRequestStatus.running)
+    fresh.id = req.id
+    session = _FakeSession(exec_results=[None], get_map={req.id: fresh})
+    _patch_proxmox_status(monkeypatch, {"status": "stopped"})
+    monkeypatch.setattr(
+        deletion_service.resource_service,
+        "delete",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("spec cancel failed")),
+    )
+    monkeypatch.setattr(
+        deletion_service, "ensure_vm_absent_everywhere", lambda _s, _vmid: None
+    )
+    orphaned: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        deletion_service.resource_service,
+        "delete_orphan_db_record",
+        lambda **kw: orphaned.append(kw),
+    )
+
+    def _boom(**_kw: Any) -> tuple[int, list[dict[str, Any]]]:
+        raise RuntimeError("backup storage offline")
+
+    monkeypatch.setattr(
+        "app.services.resource.backup_service.purge_backups_for_removed_machine_report",
+        _boom,
+    )
+
+    with caplog.at_level(
+        logging.ERROR, logger="app.services.resource.deletion_service"
+    ):
+        deletion_service._execute_deletion(session, req, own_retry=True)  # type: ignore[arg-type]
+
+    assert orphaned[0]["vmid"] == 150
+    assert fresh.status == DeletionRequestStatus.completed
+    assert any(
+        record.levelno == logging.ERROR
+        and "Failed to purge backups of removed resource 150" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_execute_deletion_orphan_cleanup_not_attempted_when_presence_unverified(

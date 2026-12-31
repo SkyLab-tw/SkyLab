@@ -15,42 +15,15 @@ from fastapi import WebSocket, WebSocketDisconnect
 from sqlmodel import Session
 
 from app.api.deps.auth import get_ws_current_user
+from app.api.websocket.utils import apply_ws_language as _apply_ws_language
+from app.api.websocket.utils import fetch_valid_user
 from app.core.db import engine, run_db_in_threadpool
-from app.core.request_context import (
-    RequestContext,
-    get_request_context,
-    resolve_language,
-    set_request_context,
-)
 from app.models import User
 from app.schemas.jobs import JobsListResponse
 from app.services.course import reminder_service
 from app.services.jobs import jobs_service
 
 logger = logging.getLogger(__name__)
-
-
-def _apply_ws_language(websocket: WebSocket) -> None:
-    """網址帶 ``lang`` 時優先採用前端選的介面語言，而不是瀏覽器的 Accept-Language。
-
-    瀏覽器 WebSocket 不能自訂標頭，middleware 從 Accept-Language 算出的語言
-    只代表瀏覽器；前端在連線網址帶上 ``i18n.language``，這裡覆寫上下文後，
-    後續經 threadpool 輪詢的 ``t()``（提醒文字）才會用使用者選的語言。
-    沒帶 ``lang``（舊版前端）時維持原本的瀏覽器語言行為。
-    """
-    params = getattr(websocket, "query_params", None) or {}
-    lang = params.get("lang") if hasattr(params, "get") else None
-    if not lang:
-        return
-    current = get_request_context()
-    set_request_context(
-        RequestContext(
-            ip_address=current.ip_address,
-            user_agent=current.user_agent,
-            language=resolve_language(lang),
-            request_id=current.request_id,
-        )
-    )
 
 
 _SNAPSHOT_INTERVAL_SECONDS = 3.0
@@ -72,15 +45,7 @@ def _load_authorized_user(
     """
     session.expire_all()
     try:
-        user = session.get(User, user_id)
-        if (
-            user is None
-            or not user.is_active
-            or user.token_version != token_version
-            or (user.totp_required and not user.totp_enabled)
-        ):
-            return None
-        return user
+        return fetch_valid_user(session, user_id, token_version)
     finally:
         session.rollback()
 

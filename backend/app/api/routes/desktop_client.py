@@ -21,7 +21,7 @@ from app.api.deps import CurrentUser, SessionDep
 from app.api.deps.rate_limit import rate_limit_by_ip, rate_limit_by_user
 from app.core.config import settings
 from app.core.i18n import t
-from app.infrastructure.redis.sync_kv import ExpiringKV
+from app.infrastructure.redis.sync_kv import ExpiringKV, SyncKVUnavailableError
 from app.schemas.desktop_client import (
     DeviceApproveRequest,
     DeviceCodeResponse,
@@ -80,6 +80,13 @@ _WIREGUARD_REFRESH_RATE_LIMIT = Depends(
 # ─── Device auth endpoints ───────────────────────────────────────────────────
 
 
+def _device_code_unavailable() -> HTTPException:
+    """Redis 暫時讀寫失敗時回可重試的 503，不可誤報為不存在或已核准。"""
+    return HTTPException(
+        status_code=503, detail=t("desktop.device_code_unavailable")
+    )
+
+
 @router.post("/auth/device-code", dependencies=[_DEVICE_CODE_RATE_LIMIT])
 def create_device_code() -> DeviceCodeResponse:
     """Generate a new device code for desktop client login."""
@@ -109,47 +116,50 @@ def approve_device_code(
 
     # 檢查與寫入用原子條件更新：一組 code 只能被核准一次，兩個核准不能都
     # 讀到 token=None 後互相覆寫；條件更新失敗就重新讀取再判斷
-    for _attempt in range(3):
-        entry = _device_codes.get(body.device_code)
-        if entry is None:
-            raise HTTPException(
-                status_code=404, detail=t("desktop.device_code_not_found")
-            )
+    try:
+        for _attempt in range(3):
+            entry = _device_codes.get(body.device_code)
+            if entry is None:
+                raise HTTPException(
+                    status_code=404, detail=t("desktop.device_code_not_found")
+                )
 
-        remaining = _DEVICE_CODE_TTL - int(time.time() - entry["created_at"])
-        if remaining <= 0:
-            _device_codes.delete(body.device_code)
-            raise HTTPException(
-                status_code=410, detail=t("desktop.device_code_expired")
-            )
+            remaining = _DEVICE_CODE_TTL - int(time.time() - entry["created_at"])
+            if remaining <= 0:
+                _device_codes.delete(body.device_code)
+                raise HTTPException(
+                    status_code=410, detail=t("desktop.device_code_expired")
+                )
 
-        if entry.get("denied"):
-            raise HTTPException(
-                status_code=410, detail=t("desktop.device_code_expired")
-            )
+            if entry.get("denied"):
+                raise HTTPException(
+                    status_code=410, detail=t("desktop.device_code_expired")
+                )
 
-        if entry["token"] is not None:
-            # 一組 code 只能被核准一次，避免第二個人（或釣魚頁）覆寫成自己的身份
-            raise HTTPException(
-                status_code=409, detail=t("desktop.device_code_already_approved")
-            )
+            if entry["token"] is not None:
+                # 一組 code 只能被核准一次，避免第二個人（或釣魚頁）覆寫成自己的身份
+                raise HTTPException(
+                    status_code=409, detail=t("desktop.device_code_already_approved")
+                )
 
-        # Use the normal rotating refresh-token flow. A desktop app can remain open
-        # for days, so a standalone long-lived access token would leave it stuck
-        # after expiry and broaden the impact of a stolen token.
-        token = create_token_pair(current_user)
-        # 保留原本的到期時間：核准不延長 code 的壽命
-        if _device_codes.compare_and_set(
-            body.device_code,
-            entry,
-            {
-                **entry,
-                "token": token.access_token,
-                "refresh_token": token.refresh_token,
-            },
-            ttl_seconds=remaining,
-        ):
-            return {"status": "approved"}
+            # Use the normal rotating refresh-token flow. A desktop app can remain open
+            # for days, so a standalone long-lived access token would leave it stuck
+            # after expiry and broaden the impact of a stolen token.
+            token = create_token_pair(current_user)
+            # 保留原本的到期時間：核准不延長 code 的壽命
+            if _device_codes.compare_and_set(
+                body.device_code,
+                entry,
+                {
+                    **entry,
+                    "token": token.access_token,
+                    "refresh_token": token.refresh_token,
+                },
+                ttl_seconds=remaining,
+            ):
+                return {"status": "approved"}
+    except SyncKVUnavailableError:
+        raise _device_code_unavailable() from None
     raise HTTPException(
         status_code=409, detail=t("desktop.device_code_already_approved")
     )
@@ -159,29 +169,32 @@ def approve_device_code(
 def deny_device_code(body: DeviceApproveRequest, _current_user: CurrentUser) -> dict:
     """Keep a terminal result until the desktop client observes cancellation."""
     # 與核准共用同一套原子條件更新：拒絕不能蓋掉已經核准成功的結果
-    for _attempt in range(3):
-        entry = _device_codes.get(body.device_code)
-        if entry is None:
-            raise HTTPException(
-                status_code=404, detail=t("desktop.device_code_not_found")
-            )
-        remaining = _DEVICE_CODE_TTL - int(time.time() - entry["created_at"])
-        if remaining <= 0:
-            _device_codes.delete(body.device_code)
-            raise HTTPException(
-                status_code=410, detail=t("desktop.device_code_expired")
-            )
-        if entry["token"] is not None:
-            raise HTTPException(
-                status_code=409, detail=t("desktop.device_code_already_approved")
-            )
-        if _device_codes.compare_and_set(
-            body.device_code,
-            entry,
-            {**entry, "denied": True},
-            ttl_seconds=remaining,
-        ):
-            return {"status": "denied"}
+    try:
+        for _attempt in range(3):
+            entry = _device_codes.get(body.device_code)
+            if entry is None:
+                raise HTTPException(
+                    status_code=404, detail=t("desktop.device_code_not_found")
+                )
+            remaining = _DEVICE_CODE_TTL - int(time.time() - entry["created_at"])
+            if remaining <= 0:
+                _device_codes.delete(body.device_code)
+                raise HTTPException(
+                    status_code=410, detail=t("desktop.device_code_expired")
+                )
+            if entry["token"] is not None:
+                raise HTTPException(
+                    status_code=409, detail=t("desktop.device_code_already_approved")
+                )
+            if _device_codes.compare_and_set(
+                body.device_code,
+                entry,
+                {**entry, "denied": True},
+                ttl_seconds=remaining,
+            ):
+                return {"status": "denied"}
+    except SyncKVUnavailableError:
+        raise _device_code_unavailable() from None
     raise HTTPException(
         status_code=409, detail=t("desktop.device_code_already_approved")
     )
@@ -193,27 +206,30 @@ def poll_device_code(code: str) -> DevicePollResponse:
     # 取 token 與刪除要原子：只取走已核准的紀錄（pop_approved），待核准與
     # 已拒絕的紀錄保留；poll 刪掉之後，較晚的核准不能再把已用過的 code
     # 寫回來
-    for _attempt in range(2):
-        entry = _device_codes.get(code)
-        if entry is None:
-            raise HTTPException(
-                status_code=404, detail=t("desktop.device_code_not_found")
-            )
+    try:
+        for _attempt in range(2):
+            entry = _device_codes.get(code)
+            if entry is None:
+                raise HTTPException(
+                    status_code=404, detail=t("desktop.device_code_not_found")
+                )
 
-        if entry.get("denied"):
-            return DevicePollResponse(status="denied")
+            if entry.get("denied"):
+                return DevicePollResponse(status="denied")
 
-        if entry["token"] is None:
-            return DevicePollResponse(status="pending")
+            if entry["token"] is None:
+                return DevicePollResponse(status="pending")
 
-        taken = _device_codes.pop_approved(code)
-        if taken is not None:
-            return DevicePollResponse(
-                status="approved",
-                access_token=taken["token"],
-                refresh_token=taken.get("refresh_token"),
-            )
-        # 另一支 poll 已取走；重新讀取確認是否已不存在
+            taken = _device_codes.pop_approved(code)
+            if taken is not None:
+                return DevicePollResponse(
+                    status="approved",
+                    access_token=taken["token"],
+                    refresh_token=taken.get("refresh_token"),
+                )
+            # 另一支 poll 已取走；重新讀取確認是否已不存在
+    except SyncKVUnavailableError:
+        raise _device_code_unavailable() from None
     raise HTTPException(
         status_code=404, detail=t("desktop.device_code_not_found")
     )

@@ -4,6 +4,7 @@
   "vnc_session.subscriber_limit_reached": "觀看人數已達上限",
   "vnc_session.user_subscriber_limit_reached": "你同時觀看的連線已達上限",
   "vnc_session.upstream_connect_failed": "無法連上 VM {vmid} 的畫面，請確認機器已開機並稍後再試",
+  "vnc_session.class_no_longer_available": "這個班級已經無法觀看，請重新整理後再試",
   "classroom.teaching_class_not_found": "找不到班級",
   "classroom.class_not_ready": "班級機器全部就緒後才能使用上課監看",
   "classroom.machine_not_in_class": "這台機器不屬於這個班級",

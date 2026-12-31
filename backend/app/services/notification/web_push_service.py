@@ -414,7 +414,9 @@ def _subscription_languages(subscriptions: list[Any]) -> list[str]:
         try:
             language = normalize_language(subscription.language)
         except Exception:
-            language = DEFAULT_LANGUAGE
+            # 讀不到語言的訂閱略過這一筆，不可補預設語言假裝讀到了
+            logger.exception("Skipping push subscription with unreadable language")
+            continue
         if language not in languages:
             languages.append(language)
     return languages or [DEFAULT_LANGUAGE]

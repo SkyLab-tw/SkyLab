@@ -196,6 +196,7 @@ def test_student_sees_only_approved_assignments_from_linked_class() -> None:
         )
         if status != TeacherJudgeScriptStatus.approved:
             # 讓未核准的腳本也成為生效組的一員，隱藏的原因只剩腳本狀態本身。
+            artifact.target_node_key = "web"
             artifact.artifact_set_id = artifact.artifact_set_id or uuid.uuid4()
             judge.active_artifact_set_id = artifact.artifact_set_id
         session.add(artifact)
@@ -659,6 +660,83 @@ def test_student_projection_hides_technical_validation_error() -> None:
     assert check.error == t("course.ai_check_incomplete")
 
 
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        pytest.param(
+            {
+                "status": "completed",
+                "validation": {"valid": True},
+                "parsed_result": {
+                    "checks": [
+                        {
+                            "id": "service",
+                            "title": "服務",
+                            "status": "unknown",
+                            "evidence": "找不到檔案",
+                        }
+                    ],
+                    "errors": ["b.s1: path_not_found"],
+                },
+            },
+            False,
+            id="completed-valid-with-script-errors",
+        ),
+        pytest.param(
+            {
+                "status": "failed",
+                "validation": {"valid": True},
+                "parsed_result": {
+                    "checks": [
+                        {
+                            "id": "service",
+                            "title": "服務",
+                            "status": "unknown",
+                            "evidence": "部分證據",
+                        }
+                    ]
+                },
+            },
+            True,
+            id="failed-with-partial-evidence",
+        ),
+        pytest.param(
+            {
+                "status": "completed",
+                "validation": {"valid": False},
+                "parsed_result": {
+                    "checks": [
+                        {
+                            "id": "service",
+                            "title": "服務",
+                            "status": "unknown",
+                            "evidence": "部分證據",
+                        }
+                    ]
+                },
+            },
+            True,
+            id="completed-invalid-validation",
+        ),
+    ],
+)
+def test_student_projection_marks_execution_failed_only_without_verdict(
+    target: dict, expected: bool
+) -> None:
+    """執行成功時腳本的 errors 只是 error 文字，不是執行失敗；只有沒有有效判定的
+    target 才標 execution_failed，學生端才不會把等老師確認誤顯示成環境異常。"""
+    run = TeacherJudgeScriptRun(status=TeacherJudgeScriptRunStatus.completed)
+
+    check = ai_assignment_service._check_to_student(
+        run, user_id=uuid.uuid4(), target=target
+    )
+
+    assert check.execution_failed is expected
+    if not expected:
+        assert check.error == "b.s1: path_not_found"
+        assert check.items[0].status == "unknown"
+
+
 def test_student_projection_hides_validation_error_in_legacy_judgement_summary() -> (
     None
 ):
@@ -1049,16 +1127,9 @@ def test_an_environment_failure_keeps_the_last_real_verdict() -> None:
     )
     session.add(script)
     session.commit()
-    # 故意逆序寫入：最新的一筆先建，最舊的一筆最後建。建立時間明確分開，
-    # 只有依新舊排序，檢查點才會保留修正後的 pass。
-    newest = _student_run(
-        script,
-        student_id,
-        None,
-        created_at=datetime(2026, 9, 3, tzinfo=UTC),
-    )
-    session.add(newest)
-    session.commit()
+    # 寫入順序刻意和新到舊、舊到新都不同：先建修正後的 pass，再建最新
+    # 的無判定，最後才建最初的 fail。建立時間明確分開，只有依新舊排序，
+    # 檢查點才會保留修正後的 pass、latest_check 才會是最新那筆。
     session.add(
         _student_run(
             script,
@@ -1067,6 +1138,14 @@ def test_an_environment_failure_keeps_the_last_real_verdict() -> None:
             created_at=datetime(2026, 9, 2, tzinfo=UTC),
         )
     )
+    session.commit()
+    newest = _student_run(
+        script,
+        student_id,
+        None,
+        created_at=datetime(2026, 9, 3, tzinfo=UTC),
+    )
+    session.add(newest)
     session.commit()
     session.add(
         _student_run(

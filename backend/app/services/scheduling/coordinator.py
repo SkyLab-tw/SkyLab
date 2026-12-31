@@ -26,7 +26,6 @@ from app.models import (
     VMRequest,
     VMRequestStatus,
 )
-from app.repositories import governance as governance_repo
 from app.repositories import mining as mining_repo
 from app.repositories import resource as resource_repo
 from app.repositories import vm_request as vm_request_repo
@@ -1139,7 +1138,6 @@ def process_due_request_starts() -> int:
             session=session,
             at_time=now,
         )
-        governance_config = governance_repo.get_governance_config(session=session)
 
         for request in active_requests:
             if request.vmid is None:
@@ -1160,7 +1158,6 @@ def process_due_request_starts() -> int:
                         session,
                         request_id=request.id,
                         user_id=request.user_id,
-                        concurrency=governance_config.provision_max_concurrency,
                     )
                 except Exception:
                     # 入列失敗（Redis 連不上等）只影響這一筆，下一輪再試；
@@ -1327,7 +1324,6 @@ def process_due_request_starts() -> int:
                             session,
                             request_id=request.id,
                             user_id=request.user_id,
-                            concurrency=governance_config.provision_max_concurrency,
                         )
                     except Exception:
                         session.rollback()
@@ -1508,15 +1504,18 @@ def process_due_request_stops() -> int:
                             vmid,
                             _DUE_STOP_TASK_WAIT_SECONDS,
                         )
-                    except PveTaskFailedError:
+                    except PveTaskFailedError as exc:
                         # 關機任務以失敗結束代表 guest 還沒在 PVE 自己的
-                        # 逾時內關完，關機已送出：同樣留給之後的 tick 追蹤
+                        # 逾時內關完，關機已送出：同樣留給之後的 tick 追蹤。
+                        # 任務可能因機器被鎖定等原因立刻失敗，例外內容要記下來，
+                        # 否則日誌看不出實際原因。
                         logger.warning(
                             "Auto-shutdown task for request %s (VMID %s) "
                             "ended before the guest finished; shutdown "
-                            "already sent",
+                            "already sent: %s",
                             request_id,
                             vmid,
+                            exc,
                         )
                 audit_service.log_action(
                     session=session,
@@ -1904,19 +1903,42 @@ def process_pending_deletions_task() -> int:
 _ORPHAN_IP_GRACE_SECONDS = operation_lease_service.GPU_APPLY_TTL_SECONDS
 _ORPHAN_IP_BATCH_SIZE = 20
 
+# 上一輪因 PVE 查詢上限被留下的最後一筆已查過配發的排序鍵
+# （allocated_at, id）；下一輪從它之後開始，全部掃完為 None。被跳過的列
+# （已有資源列／申請單／租約，或 PVE 上還有機器）不算進上限，也不永遠
+# 擋住後面的列：用到上限時指標移到最後查過的列，下輪接著往後掃。
+_orphan_ip_cursor: tuple[datetime, uuid.UUID] | None = None
+
+
+def _orphan_ip_sort_key(row: IpAllocation) -> tuple[datetime, uuid.UUID]:
+    return (row.allocated_at, row.id)
+
 
 def _release_orphan_ip_allocations(session: Session) -> int:
+    global _orphan_ip_cursor
     cutoff = _utc_now() - timedelta(seconds=_ORPHAN_IP_GRACE_SECONDS)
-    rows = session.exec(
-        select(IpAllocation).where(
-            IpAllocation.purpose.in_(["vm", "lxc"]),
-            IpAllocation.vmid.is_not(None),
-            IpAllocation.resource_vmid.is_(None),
-            IpAllocation.reservation_key.is_(None),
-            IpAllocation.allocated_at <= cutoff,
-        )
-    ).all()[:_ORPHAN_IP_BATCH_SIZE]
+    rows = sorted(
+        session.exec(
+            select(IpAllocation).where(
+                IpAllocation.purpose.in_(["vm", "lxc"]),
+                IpAllocation.vmid.is_not(None),
+                IpAllocation.resource_vmid.is_(None),
+                IpAllocation.reservation_key.is_(None),
+                IpAllocation.allocated_at <= cutoff,
+            )
+        ).all(),
+        key=_orphan_ip_sort_key,
+    )
+    if _orphan_ip_cursor is not None:
+        for index, row in enumerate(rows):
+            if _orphan_ip_sort_key(row) > _orphan_ip_cursor:
+                rows = rows[index:] + rows[:index]
+                break
+        # 沒有比指標更新的列（已掃過全部）時維持原順序，從頭開始
     released = 0
+    pve_checked = 0
+    last_checked_key: tuple[datetime, uuid.UUID] | None = None
+    stopped_by_cap = False
     for row in rows:
         vmid = int(row.vmid)
         if resource_repo.get_resource_by_vmid(session=session, vmid=vmid):
@@ -1928,6 +1950,11 @@ def _release_orphan_ip_allocations(session: Session) -> int:
             continue
         if operation_lease_service.blocks_vmid(session, vmid):
             continue
+        if pve_checked >= _ORPHAN_IP_BATCH_SIZE:
+            stopped_by_cap = True
+            break
+        pve_checked += 1
+        last_checked_key = _orphan_ip_sort_key(row)
         try:
             scheduling_support.find_resource_strict(vmid)
         except NotFoundError:
@@ -1947,6 +1974,10 @@ def _release_orphan_ip_allocations(session: Session) -> int:
             continue
         released += 1
         logger.info("Released orphan IP allocation of VMID %s", vmid)
+    if stopped_by_cap and last_checked_key is not None:
+        _orphan_ip_cursor = last_checked_key
+    else:
+        _orphan_ip_cursor = None
     return released
 
 

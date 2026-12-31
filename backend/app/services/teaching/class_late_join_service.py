@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from typing import Any
 
 import sqlalchemy as sa
@@ -274,7 +275,8 @@ def retry_student(
     2. 認不回的節點重新送出，全部在一個交易裡：這位學生的重試鎖 → 容量分配
        鎖 → 班級列鎖並確認班級仍然可以上課（封存不會和重試交錯）→ 重讀對應列
        （兩個同時進來的重試不會替同一台送兩次；另一個請求已經送出的節點視為
-       還在建）→ 再次確認學生帳號仍可用（取鎖前可能剛被停用或刪除）→ 補回這些節點被刪掉的 IP 預留 → 送出補加工作 → 一次 commit，
+       還在建）→ 再次確認學生帳號仍可用（取鎖前可能剛被停用或刪除）→
+       補回這些節點被刪掉的 IP 預留 → 送出補加工作 → 一次 commit，
        commit 後入列。
 
     之後：
@@ -410,6 +412,9 @@ def _submit_jobs(
     """
     member_user_ids = [row.user_id for row in enrollments]
     job_ids: list[uuid.UUID] = []
+    # 同一次補加是同一個核准動作：所有節點的工作共用同一個審核時間，
+    # 不要每個節點建工作時各取一次現在時間
+    reviewed_at = datetime.now(UTC)
     for node in nodes:
         job_id = class_provision_service.submit_node_job(
             session,
@@ -418,6 +423,10 @@ def _submit_jobs(
             member_user_ids=member_user_ids,
             late_join_by=actor_id,
         )
+        job = session.get(BatchProvisionJob, job_id)
+        if job is not None and job.reviewed_at is not None:
+            job.reviewed_at = reviewed_at
+            session.add(job)
         task_by_user = {
             task.user_id: task
             for task in bp_repo.get_job_tasks(session=session, job_id=job_id)
@@ -497,7 +506,12 @@ def _acquire_topology_lock(session: Session, class_id: uuid.UUID) -> Session | N
     if session.get_bind().dialect.name != "postgresql":
         return None
     lock_session = Session(session.get_bind())
-    _xact_lock(lock_session, f"class-topology:{class_id}")
+    try:
+        _xact_lock(lock_session, f"class-topology:{class_id}")
+    except Exception:
+        # 取鎖失敗時專用 session 不會再被使用，連線要立刻歸還，不要等垃圾回收
+        lock_session.close()
+        raise
     return lock_session
 
 

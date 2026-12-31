@@ -425,9 +425,9 @@ def check_q7(record: dict[str, Any]) -> list[str]:
             re.IGNORECASE,
         )
         or re.search(
-            rf"(?:(?:vCPU|CPU|cores?)\s*(?:核心數?|核|cores?)?|核心數?|核)"
-            rf"[\s:：|()（）\[\]數為是]*"
-            rf"(?<![\d.]){cores}(?!\.?\d)(?!\s*(?:GB|GiB|MB|MiB|%))",
+            rf"(?:(?:vCPU|CPU|cores?)\s*(?:核心數?|核|cores?|數量)?|核心數?|核)"
+            rf"[\s:：|()（）\[\]數為是量]*"
+            rf"(?<![\d.]){cores}(?!\.?\d)(?!\s*(?:GB|GiB|MB|MiB|G|M|%))",
             cleaned_reply,
             re.IGNORECASE,
         )

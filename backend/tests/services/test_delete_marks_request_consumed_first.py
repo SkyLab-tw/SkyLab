@@ -90,6 +90,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "resource_repo",
         SimpleNamespace(
             get_resource_by_vmid=lambda **kw: None,
+            get_resource_with_trashed=lambda **kw: None,
             delete_resource=lambda **kw: None,
         ),
     )

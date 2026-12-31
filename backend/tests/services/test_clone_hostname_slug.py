@@ -8,7 +8,7 @@ import pytest
 
 from app.exceptions import BadRequestError
 from app.services.template.clone_service import _build_hostnames
-from app.utils.hostname import from_punycode_hostname
+from app.utils.hostname import from_punycode_hostname, to_punycode_hostname
 
 _LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 
@@ -119,3 +119,48 @@ def test_long_chinese_first_label_is_truncated_before_encoding() -> None:
         assert domain == "lab"
         assert len(first_label) <= 63
         assert from_punycode_hostname(hostname).endswith(f"{suffix}.lab")
+
+
+def test_ace_first_label_batch_decodes_before_suffix() -> None:
+    # 使用者給的第一段已是 ACE 形式：要先轉回 Unicode 再接序號，
+    # 否則序號會接在編碼段後面，解不回來、名稱也會被截壞。
+    ace = to_punycode_hostname("資料庫")
+    assert ace.startswith("xn--")
+    hostnames = _build_hostnames(ace, "ignored", 2)
+    assert [from_punycode_hostname(h) for h in hostnames] == [
+        "資料庫-01",
+        "資料庫-02",
+    ]
+    for hostname in hostnames:
+        assert len(hostname) <= 63
+
+
+def test_ace_dotted_hostname_suffixes_first_label_and_round_trips() -> None:
+    ace = to_punycode_hostname("資料庫") + ".lab"
+    hostnames = _build_hostnames(ace, "ignored", 2)
+    assert [from_punycode_hostname(h) for h in hostnames] == [
+        "資料庫-01.lab",
+        "資料庫-02.lab",
+    ]
+
+
+def test_long_ace_first_label_truncates_by_converted_ace_length() -> None:
+    # 挑一個 ACE 形式剛好 ≤ 63、接上序號就超過的名稱：截短要照轉換後的
+    # ACE 長度算（先轉回 Unicode 再截），不能直接砍 ACE 字串。
+    name = ""
+    for codepoint in range(0x4E00, 0x9FFF, 997):
+        candidate = name + chr(codepoint)
+        try:
+            to_punycode_hostname(candidate)
+        except ValueError:
+            break  # candidate 本身已超過 63，name 是最後一個能編的
+        name = candidate
+    with pytest.raises(ValueError):
+        to_punycode_hostname(name + "-01")  # 沒截短的話接序號會爆掉
+    hostnames = _build_hostnames(to_punycode_hostname(name), "ignored", 2)
+    for hostname, suffix in zip(hostnames, ("-01", "-02"), strict=True):
+        assert len(hostname) <= 63
+        decoded = from_punycode_hostname(hostname)
+        assert decoded.endswith(suffix)
+        assert name.startswith(decoded[: -len(suffix)])
+        assert decoded != name + suffix  # 確實截短過

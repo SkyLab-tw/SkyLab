@@ -375,6 +375,31 @@ def test_topology_lock_uses_a_separate_session_on_postgresql(monkeypatch):
     assert lock_session.rolled_back and lock_session.closed
 
 
+def test_topology_lock_closes_session_when_acquiring_fails(monkeypatch):
+    created: list = []
+
+    class FakeLockSession:
+        def __init__(self, bind):
+            self.bind = bind
+            created.append(self)
+
+        def execute(self, statement, params=None):
+            raise RuntimeError("lock unavailable")
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(class_status_service, "Session", FakeLockSession)
+    bind = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    main = SimpleNamespace(get_bind=lambda: bind)
+
+    with pytest.raises(RuntimeError, match="lock unavailable"):
+        class_status_service._acquire_topology_lock(main, uuid.uuid4())
+
+    assert len(created) == 1
+    assert created[0].closed
+
+
 def test_topology_lock_is_skipped_on_non_postgresql():
     main = SimpleNamespace(
         get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))

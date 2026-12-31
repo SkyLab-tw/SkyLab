@@ -578,7 +578,7 @@ def test_runner_backfill_picks_free_pool_for_legacy_null_move(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 第二張已固定 local-lvm（60 GB）；backfill 替第一張選定時要先扣這份
-    # 預留，改選 local-zfs，第二張的重新驗證才放得下（M-333）。
+    # 預留，改選 local-zfs，第二張的重新驗證才放得下。
     first = SpecChangeRequest(
         vmid=151,
         resource_vmid=151,
@@ -799,31 +799,47 @@ def test_move_releases_connection_before_migrate_vm(
 ) -> None:
     """搬移前要先 commit 結束 allocation 交易，不能抱著連線等搬移。
 
-    走完整 _apply、真的 _release_connection：只記錄內層 session（_Run 用的
-    那個）的 commit，並在 migrate_vm 被呼叫時檢查它是否已經 commit 過。
-    外層租約 session 的 commit 不算，否則把 _release_connection 挪到
-    migrate_vm 之後也會假通過。
+    走完整 _apply、真的 _release_connection：記錄 lock_allocation、
+    _assert_lease 與 session 的 commit。排除外層租約 session 並不足以防止
+    假通過：_move 呼叫 _release_connection 之後馬上呼叫的 _assert_lease
+    內部 end_read_transaction(run.session) 也會對同一個內層 session
+    commit，所以只看「內層 session 有 commit 在搬移前」時，把
+    _release_connection 移到搬移之後、或拿掉它的 commit，測試仍會通過。
+    因此要看 lock 之後的第一個內層 session commit 是否排在 lock 之後的第一
+    個 _assert_lease 之前；內層 session 從 lock_allocation 收到的 session
+    參數判斷，不寫死開啟順序的索引。
     """
     engine = session.get_bind()
-    opened: list[Session] = []
-    events: list[tuple[str, int]] = []
+    events: list[tuple[str, Any]] = []
 
     class RecordingSession(Session):
         def commit(self) -> None:
-            events.append(("commit", opened.index(self)))
+            events.append(("commit", self))
             super().commit()
 
-    def open_session() -> RecordingSession:
-        new_session = RecordingSession(engine)
-        opened.append(new_session)
-        return new_session
+    monkeypatch.setattr(
+        gpu_change_runner, "_open_session", lambda: RecordingSession(engine)
+    )
 
-    monkeypatch.setattr(gpu_change_runner, "_open_session", open_session)
+    def recording_lock(session: Session) -> None:
+        events.append(("lock", session))
+
+    monkeypatch.setattr(
+        gpu_change_runner.pending_capacity, "lock_allocation", recording_lock
+    )
+
+    real_assert_lease = gpu_change_runner._assert_lease
+
+    def recording_assert_lease(run: Any) -> None:
+        events.append(("assert_lease", None))
+        real_assert_lease(run)
+
+    monkeypatch.setattr(gpu_change_runner, "_assert_lease", recording_assert_lease)
 
     real_migrate = world.pve.migrate_vm
 
     def recording_migrate(*args: Any, **kwargs: Any) -> None:
-        events.append(("migrate_vm", len(opened)))
+        events.append(("migrate_vm", None))
         real_migrate(*args, **kwargs)
 
     monkeypatch.setattr(world.pve, "migrate_vm", recording_migrate)
@@ -832,16 +848,82 @@ def test_move_releases_connection_before_migrate_vm(
 
     assert result.moved_from == "pve-a"
     assert result.node == "pve-b"
+    lock_index = next(
+        index for index, event in enumerate(events) if event[0] == "lock"
+    )
+    inner_session = events[lock_index][1]
+    assert_index = next(
+        index
+        for index in range(lock_index + 1, len(events))
+        if events[index][0] == "assert_lease"
+    )
     migrate_index = next(
         index for index, event in enumerate(events) if event[0] == "migrate_vm"
     )
     inner_commits = [
         index
-        for index, event in enumerate(events)
-        if event[0] == "commit" and event[1] == 1
+        for index in range(lock_index + 1, len(events))
+        if events[index][0] == "commit" and events[index][1] is inner_session
     ]
-    assert inner_commits, "內層 session 在搬移前沒有 commit"
+    assert inner_commits, "內層 session 在 lock 之後沒有 commit"
+    assert inner_commits[0] < assert_index, (
+        "lock 之後的第一個內層 commit 沒有排在第一個 _assert_lease 之前"
+    )
     assert inner_commits[0] < migrate_index
+
+
+def test_prepare_move_locks_allocation_before_reusing_selected_storage(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """既有選定的目標儲存要先拿 allocation 鎖，才重新驗證與檢查容量。"""
+    events: list[Any] = []
+
+    def recording_lock(session: Session) -> None:
+        events.append("lock")
+
+    def recording_pick(
+        session: Session,
+        *,
+        footprint: MachineFootprint,
+        target_node: str,
+        required_storage: str | None = None,
+        **_: Any,
+    ) -> str | None:
+        events.append(("pick", required_storage))
+        return required_storage
+
+    def recording_ensure(
+        session: Session,
+        *,
+        footprint: MachineFootprint,
+        target_node: str,
+        storage: str | None,
+        exclude_request_id: Any = None,
+        **_: Any,
+    ) -> None:
+        events.append(("ensure", storage))
+
+    monkeypatch.setattr(
+        gpu_change_runner.pending_capacity, "lock_allocation", recording_lock
+    )
+    monkeypatch.setattr(gpu_move_check, "pick_target_storage", recording_pick)
+    monkeypatch.setattr(
+        gpu_move_check, "_ensure_target_storage_capacity", recording_ensure
+    )
+
+    run = gpu_change_runner._Run(
+        session=world.session,
+        vmid=VMID,
+        node="pve-a",
+        user_id=USER_ID,
+        request_id=None,
+        target_storage="local-lvm",
+    )
+
+    _footprint, storage = gpu_change_runner._prepare_move(run, "pve-b")
+
+    assert storage == "local-lvm"
+    assert events == ["lock", ("pick", "local-lvm"), ("ensure", "local-lvm")]
 
 
 def test_prepare_move_persists_legacy_selected_storage(

@@ -141,6 +141,8 @@ def _store_pending(
     requester_id: uuid.UUID | None = None,
     scope_type: str | None = None,
     scope_id: uuid.UUID | None = None,
+    requested_ssh_user: str | None = None,
+    ssh_user_auto_resolved: bool = False,
 ) -> str:
     """儲存待確認請求，回傳 token。"""
     token = str(uuid.uuid4())
@@ -151,6 +153,14 @@ def _store_pending(
         "requester_id": requester_id,
         "scope_type": scope_type,
         "scope_id": scope_id,
+        # requested_ssh_user 是模型原始要求的帳號（自動解析前），
+        # request.ssh_user 是確認視窗看到、實際登入要用的帳號；
+        # 接續歷史驗證仍比對原始要求，解析出的帳號由執行時的
+        # 重新解析比對把關，兩邊都不可只比其中一個。
+        "requested_ssh_user": requested_ssh_user
+        if requested_ssh_user is not None
+        else req.ssh_user,
+        "ssh_user_auto_resolved": ssh_user_auto_resolved,
     }
     _cleanup_expired()
     return token
@@ -191,6 +201,8 @@ def _store_completed(
         "scope_type": entry.get("scope_type"),
         "scope_id": entry.get("scope_id"),
         "allowed_vmids": entry.get("allowed_vmids"),
+        "requested_ssh_user": entry.get("requested_ssh_user"),
+        "ssh_user_auto_resolved": entry.get("ssh_user_auto_resolved", False),
         "result": result.model_dump(mode="json"),
         "consumed": False,
     }
@@ -331,21 +343,6 @@ class _LimitedBuffer:
         # 先累積位元組、讀完再一次解碼：UTF-8 多位元組字元跨在區塊邊界上時，
         # 逐塊解碼會把前後兩段都變成 U+FFFD。
         return bytes(self._buf).decode(errors="replace")
-
-
-def _read_limited(
-    stream: Any, max_bytes: int, *, deadline: float | None = None
-) -> tuple[str, bool]:
-    """讀取 stream 到 EOF，最多保留 max_bytes；其餘持續 drain。"""
-    buf = _LimitedBuffer(max_bytes)
-    while True:
-        if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError("stream read deadline exceeded")
-        chunk = stream.read(65536)
-        if not chunk:
-            break
-        buf.append(chunk.encode() if isinstance(chunk, str) else chunk)
-    return buf.text(), buf.truncated
 
 
 def _channel_finished(channel: Any) -> bool:
@@ -504,6 +501,26 @@ def _resolve_guest_ssh_user(vmid: int) -> str:
     if not ciuser:
         raise RuntimeError(f"VMID={vmid} 沒有 cloud-init 的 ciuser")
     return str(ciuser)
+
+
+def _is_default_ssh_user(ssh_user: str) -> bool:
+    return ssh_user == getattr(settings, "ssh_default_user", "root")
+
+
+async def _resolve_auto_ssh_user(req: SSHExecRequest) -> SSHExecRequest:
+    """未指定帳號（或就是預設帳號）時，依機器類型解析實際登入帳號。
+
+    待確認與實際執行共用這一支解析：確認視窗看到的帳號與登入用的
+    帳號必須是同一次解析的結果，不可待確認顯示預設帳號、執行時
+    才換成 ciuser。明確指定的帳號不解析，原樣保留。
+    """
+    if not _is_default_ssh_user(req.ssh_user):
+        return req
+    return req.model_copy(
+        update={
+            "ssh_user": await asyncio.to_thread(_resolve_guest_ssh_user, req.vmid)
+        }
+    )
 
 
 def _probe_audit_status(result: ProbeResult) -> str:
@@ -849,18 +866,45 @@ async def ssh_exec(
 
     # ── 層二：執行前確認（AI 呼叫時） ────────────────────────────────────
     if req.require_confirm:
+        # 待確認前先解析出實際登入帳號：管理員確認的帳號必須就是
+        # 之後登入用的帳號，解析失敗就不要產生待確認項目。
+        try:
+            effective_req = await _resolve_auto_ssh_user(req)
+        except Exception as exc:
+            logger.error("SSH 待確認帳號解析失敗 vmid=%s: %s", req.vmid, exc)
+            await _log_ssh_audit_async(
+                session=session,
+                requester_id=requester_id,
+                vmid=req.vmid,
+                ssh_user=req.ssh_user,
+                command=req.command,
+                blocked=False,
+                confirmed=False,
+                outcome=f"ssh_user_resolve_failed:{type(exc).__name__}",
+            )
+            return SSHExecResult(
+                vmid=req.vmid,
+                host="",
+                ssh_user=req.ssh_user,
+                command=req.command,
+                error=str(exc) or type(exc).__name__,
+            )
         token = _store_pending(
-            req,
+            effective_req,
             allowed_vmids=allowed_vmids,
             requester_id=requester_id,
             scope_type=scope_type,
             scope_id=scope_id,
+            requested_ssh_user=req.ssh_user,
+            ssh_user_auto_resolved=_is_default_ssh_user(req.ssh_user),
         )
-        logger.info("SSH 待確認 vmid=%s cmd=%r token=%s", req.vmid, req.command, token)
+        logger.info(
+            "SSH 待確認 vmid=%s cmd=%r token=%s", req.vmid, req.command, token
+        )
         return SSHExecResult(
             vmid=req.vmid,
             host="",
-            ssh_user=req.ssh_user,
+            ssh_user=effective_req.ssh_user,
             command=req.command,
             pending=True,
             confirm_token=token,
@@ -984,6 +1028,63 @@ async def confirm_exec(
             ))
         req = req.model_copy(update={"command": override_command})
 
+    if entry.get("ssh_user_auto_resolved"):
+        # 待確認時已解析出帳號，執行前再用同一支函式重新解析：
+        # 機器類型或 ciuser 在確認後改變時，實際帳號與確認過的
+        # 不同，就不要用新帳號執行，要求重新確認。解析失敗也要
+        # 停下，不可退回確認時的帳號猜登入。
+        try:
+            current_user = await asyncio.to_thread(
+                _resolve_guest_ssh_user, req.vmid
+            )
+        except Exception as exc:
+            logger.error("SSH 確認帳號重新解析失敗 vmid=%s: %s", req.vmid, exc)
+            await _log_ssh_audit_async(
+                session=session,
+                requester_id=requester_id,
+                vmid=req.vmid,
+                ssh_user=req.ssh_user,
+                command=req.command,
+                blocked=False,
+                confirmed=True,
+                outcome=f"ssh_user_resolve_failed:{type(exc).__name__}",
+            )
+            return _completed(
+                SSHExecResult(
+                    vmid=req.vmid,
+                    host="",
+                    ssh_user=req.ssh_user,
+                    command=req.command,
+                    error=str(exc) or type(exc).__name__,
+                )
+            )
+        if current_user != req.ssh_user:
+            logger.warning(
+                "SSH 確認帳號已變更 vmid=%s confirmed=%s current=%s",
+                req.vmid,
+                req.ssh_user,
+                current_user,
+            )
+            await _log_ssh_audit_async(
+                session=session,
+                requester_id=requester_id,
+                vmid=req.vmid,
+                ssh_user=req.ssh_user,
+                command=req.command,
+                blocked=True,
+                confirmed=True,
+                outcome="ssh_user_changed",
+            )
+            return _completed(
+                SSHExecResult(
+                    vmid=req.vmid,
+                    host="",
+                    ssh_user=req.ssh_user,
+                    command=req.command,
+                    error=t("pveLog.sshUserChangedReconfirm"),
+                )
+            )
+
     result = await _do_exec(
         req,
         session=session,
@@ -1030,17 +1131,14 @@ async def _do_exec(
                 block_reason=t("pveLog.scopeRestricted"),
             )
 
-        if req.ssh_user == getattr(settings, "ssh_default_user", "root"):
+        if not confirmed and _is_default_ssh_user(req.ssh_user):
             # 沒指定帳號（或就是預設）時依機器類型決定：LXC 用 root，
             # VM 用 cloud-init 的 ciuser，拿 root 登入 VM 只會被
             # cloud-init 的強制指令拒絕。查不到就報錯，不退回 root 猜。
-            req = req.model_copy(
-                update={
-                    "ssh_user": await asyncio.to_thread(
-                        _resolve_guest_ssh_user, req.vmid
-                    )
-                }
-            )
+            # 經過確認的請求帳號已在待確認時解析、確認時重新比對過，
+            # 這裡不再解析：解析出的帳號可能仍等於預設帳號（LXC 的
+            # root），再解析一次就可能換成確認過以外的帳號執行。
+            req = await _resolve_auto_ssh_user(req)
 
         host, private_key = await _resolve_vm_credentials(
             req.vmid, session=session

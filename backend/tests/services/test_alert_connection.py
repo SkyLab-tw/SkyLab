@@ -236,7 +236,6 @@ def test_alert_email_names_the_cluster(
     monkeypatch: pytest.MonkeyPatch, lite_engine: sa.Engine
 ) -> None:
     sent: list[dict[str, str]] = []
-    monkeypatch.setattr(alert_service, "list_active_admin_emails", lambda s: ["a@x.edu"])
     monkeypatch.setattr(
         alert_service, "settings", SimpleNamespace(emails_enabled=True)
     )
@@ -261,7 +260,14 @@ def test_alert_email_names_the_cluster(
         created_at=NOW,
     )
     with Session(lite_engine) as session:
-        alert_service._notify_admins(session, [alert, legacy])
+        names = alert_service._connection_names(session)
+        alert_service._send_alert_emails(
+            ["a@x.edu"],
+            [
+                alert_service._alert_email_payload(event, names)
+                for event in (alert, legacy)
+            ],
+        )
 
     assert sent[0]["subject"] == "[SkyLab 警告] 100 cpu 97%（機房B）"
     assert "叢集：機房B" in sent[0]["html_content"]

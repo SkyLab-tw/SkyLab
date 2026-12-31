@@ -1070,7 +1070,7 @@ def test_second_move_charges_the_first_selected_storage_pool(
     )
 
     # 第一張固定扣在 local-lvm（剩 40 GB），同名 pool 扣帳後放不下這台的
-    # 60 GB 時要改挑 local-zfs，不會誤擋（M-333）；若第一張被誤扣到
+    # 60 GB 時要改挑 local-zfs，不會誤擋；若第一張被誤扣到
     # local-zfs，這裡會選到同名的 local-lvm。
     assert _pick(world) == "local-zfs"
     assert _blockers(world.session) == []
@@ -1187,7 +1187,7 @@ def test_real_unused_disk_without_size_fails_exact_move_validation(
 
 
 # ---------------------------------------------------------------------------
-# L-1400：共用備份儲存要確認目標節點看得到
+# 共用備份儲存要確認目標節點看得到
 # ---------------------------------------------------------------------------
 
 
@@ -1249,7 +1249,7 @@ def test_move_allowed_when_shared_backup_storage_unreadable_without_backups(
 
 
 # ---------------------------------------------------------------------------
-# M-331：容量要用 PVE 即時可用量，不只看資料庫的同步值
+# 容量要用 PVE 即時可用量，不只看資料庫的同步值
 # ---------------------------------------------------------------------------
 
 
@@ -1307,8 +1307,66 @@ def test_move_blocked_by_live_avail_after_deducting_other_move(
     )
 
 
+def test_move_blocked_by_live_avail_after_deducting_other_node_shared_pool_move(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """另一張搬到同連線其他節點、落在同名共用 pool 的預留，即時容量也要扣。"""
+    for node in ("pve-b", "pve-c"):
+        world.session.add(
+            ProxmoxStorage(
+                node_name=node,
+                storage="nfs",
+                total_gb=500,
+                avail_gb=500,
+                can_vm=True,
+                is_shared=True,
+            )
+        )
+    world.session.commit()
+    world.footprint = MachineFootprint(
+        cores=2,
+        memory_mb=4096,
+        local_disk_gb=60,
+        local_storages=frozenset({"nfs"}),
+    )
+    world.best_storage = "nfs"
+    world.pve.live_storage_avail[("pve-b", "nfs")] = (500.0, 100.0)
+    world.pve.live_storage_avail[("pve-c", "nfs")] = (500.0, 100.0)
+    other = _approved_move(world.session, vmid=151, target_node="pve-c")
+    other.target_storage = "nfs"
+    world.session.add(other)
+    world.session.commit()
+    monkeypatch.setattr(
+        gas,
+        "proxmox_service",
+        SimpleNamespace(
+            list_all_resources_by_vmid=lambda: {
+                151: {
+                    "vmid": 151,
+                    "node": NODE,
+                    "type": "qemu",
+                    "maxcpu": 4,
+                    "maxmem": 8 * GIB,
+                    "maxdisk": 60 * GIB,
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
+    monkeypatch.setattr(
+        gas,
+        "get_gpu_free_slots_by_node",
+        lambda _reservations=None: {"pve-b": 1, "pve-c": 1},
+    )
+    # 資料庫記 500 GB、扣掉別人的 60 GB 還剩 440 GB；PVE 即時只剩 100 GB，
+    # 扣掉落在同一個共用 pool 的 60 GB 後只剩 40 GB，放不下這台的 60 GB。
+    assert t("gpu_change.move_blocked_storage", node="pve-b") in _blockers(
+        world.session
+    )
+
+
 # ---------------------------------------------------------------------------
-# M-332 / M-549：別人一張搬移讀不到或放不下，不擋這一張的 backfill
+# 別人一張搬移讀不到或放不下，不擋這一張的 backfill
 # ---------------------------------------------------------------------------
 
 
@@ -1400,7 +1458,7 @@ def test_backfill_overfull_other_moves_still_backfills(
 
 
 # ---------------------------------------------------------------------------
-# M-333：挑目標儲存要先扣待建帳本
+# 挑目標儲存要先扣待建帳本
 # ---------------------------------------------------------------------------
 
 
@@ -1446,7 +1504,7 @@ def test_pick_falls_back_when_same_name_pool_reserved_by_pending_move(
 
 
 # ---------------------------------------------------------------------------
-# M-334：掛在本機儲存的 ISO 不可搬
+# 掛在本機儲存的 ISO 不可搬
 # ---------------------------------------------------------------------------
 
 
@@ -1484,7 +1542,7 @@ def test_move_allowed_with_shared_cdrom(world: World) -> None:
 
 
 # ---------------------------------------------------------------------------
-# L-1401：執行中預檢缺 not_allowed_nodes 不當成通過
+# 執行中預檢缺 not_allowed_nodes 不當成通過
 # ---------------------------------------------------------------------------
 
 

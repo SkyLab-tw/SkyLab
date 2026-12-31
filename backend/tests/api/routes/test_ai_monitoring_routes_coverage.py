@@ -163,6 +163,7 @@ def test_monitoring_endpoints_reject_naive_dates() -> None:
             user_id=None,
             call_type=None,
             preset=None,
+            model_name=None,
             status=None,
             start_date=naive,
             end_date=None,
@@ -228,6 +229,7 @@ def test_list_template_calls(monkeypatch: pytest.MonkeyPatch) -> None:
             user_id=None,
             call_type="chat",
             preset="p",
+            model_name="m1",
             status="success",
             start_date=None,
             end_date=None,
@@ -238,6 +240,7 @@ def test_list_template_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert captured["call_type"] == "chat"
     assert captured["preset"] == "p"
+    assert captured["model_name"] == "m1"
     assert captured["call_status"] == "success"
 
 

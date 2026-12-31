@@ -366,6 +366,76 @@ async def test_confirmation_result_must_match_server_state_and_is_one_time(
         ssh_exec_module._completed_store.pop(token, None)
 
 
+@pytest.mark.asyncio
+async def test_confirmation_history_accepts_resolved_ssh_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """未指定帳號的呼叫，待確認時解析出的帳號不該讓接續驗證誤判不符。"""
+    user_id = "user-1"
+    # request 是待確認時解析後的帳號，requested_ssh_user 才是原始要求。
+    token = ssh_exec_module._store_pending(
+        SSHExecRequest(
+            vmid=102, command="ls", ssh_user="student", require_confirm=True
+        ),
+        requester_id=user_id,
+        requested_ssh_user="root",
+        ssh_user_auto_resolved=True,
+    )
+    ssh_exec_module.bind_pending_tool_call(token, "ssh-1")
+    # 執行時重新解析仍是確認過的帳號，才會走到 _do_exec。
+    monkeypatch.setattr(
+        ssh_exec_module, "_resolve_guest_ssh_user", lambda _vmid: "student"
+    )
+
+    async def fake_do_exec(*_args, **_kwargs):
+        return SSHExecResult(
+            vmid=102, command="ls", ssh_user="student", exit_code=0, stdout="ok"
+        )
+
+    monkeypatch.setattr(ssh_exec_module, "_do_exec", fake_do_exec)
+    try:
+        result = await ssh_exec_module.confirm_exec(
+            SSHConfirmRequest(token=token, approved=True),
+            requester_id=user_id,
+        )
+        candidate = result.model_dump(mode="json")
+        candidate["confirmation_token"] = token
+        history = [
+            {"role": "user", "content": "看一下"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "ssh-1",
+                        "type": "function",
+                        "function": {
+                            "name": "ssh_exec",
+                            "arguments": '{"vmid": 102, "command": "ls"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "ssh-1",
+                "content": json.dumps(candidate),
+            },
+            {"role": "user", "content": "結果如何？"},
+        ]
+        messages = _merge(message=None, history=history)
+        pve_chat_module._validate_confirmation_history(
+            messages,
+            requester_id=user_id,
+            scope_type=None,
+            scope_id=None,
+            allowed_vmids=None,
+        )
+    finally:
+        ssh_exec_module._pending_store.pop(token, None)
+        ssh_exec_module._completed_store.pop(token, None)
+
+
 def _ssh_history_turn(label: str, call_id: str, *, stdout_chars: int) -> list[dict]:
     return [
         {"role": "user", "content": label},

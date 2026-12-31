@@ -43,7 +43,7 @@
   "aiAssistant.page.resource-mgmt.reason": "管理者がサイト全体のマシンに対応するとき：マシンを探す、代わりに電源を操作する、作成失敗に対応する、マシンをテンプレートにする、不要なリソースを削除する。",
   "aiAssistant.page.managed-resource-detail.title": "リソース詳細",
   "aiAssistant.page.request-review.title": "申請審査",
-  "aiAssistant.page.request-review.reason": "ユーザーからマシン作成、スペック変更、期限延長の申請があり、承認か拒否かを決めるとき。",
+  "aiAssistant.page.request-review.reason": "ユーザーからマシン作成、スペック変更、期限延長の申請があり、承認か却下かを決めるとき。",
   "aiAssistant.page.batch-review.title": "クラス審査",
   "aiAssistant.page.batch-review.reason": "先生がクラスの作成を送信したあと、まとめて作るマシンの内容を確認し、承認か却下かを決めるとき。",
   "aiAssistant.page.gpu-mgmt.title": "GPU 管理",

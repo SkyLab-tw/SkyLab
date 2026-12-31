@@ -4,6 +4,7 @@
   "vnc_session.subscriber_limit_reached": "教室の視聴者数が上限に達しています",
   "vnc_session.user_subscriber_limit_reached": "同時の視聴接続数の上限に達しています",
   "vnc_session.upstream_connect_failed": "VM {vmid} の画面に接続できませんでした。マシンが起動しているか確認して、しばらくしてからもう一度お試しください。",
+  "vnc_session.class_no_longer_available": "このクラスはこれ以上視聴できません。更新してから再度お試しください。",
   "classroom.teaching_class_not_found": "授業クラスが見つかりません",
   "classroom.class_not_ready": "クラスの機器がすべて準備完了してから授業監視を利用できます",
   "classroom.machine_not_in_class": "この機器は当該授業クラスに属していません",

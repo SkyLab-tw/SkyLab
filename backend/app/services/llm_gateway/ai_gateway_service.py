@@ -1651,10 +1651,10 @@ def get_monitoring_overview(
         )
 
     model_totals: dict[str, dict[str, Any]] = {}
-    sources = [USAGE_SOURCE_API_KEY]
+    source_models = [(USAGE_SOURCE_API_KEY, "proxy_calls")]
     if include_template:
-        sources.append(USAGE_SOURCE_PLATFORM)
-    for source in sources:
+        source_models.append((USAGE_SOURCE_PLATFORM, "template_calls"))
+    for source, source_key in source_models:
         for row in _monitoring_model_rows(
             session=session,
             source=source,
@@ -1670,10 +1670,13 @@ def get_monitoring_overview(
                     "total_tokens": 0,
                     "avg_latency_sum": 0.0,
                     "avg_latency_count": 0,
+                    "proxy_calls": 0,
+                    "template_calls": 0,
                 },
             )
             total_calls = int(row[1] or 0)
             item["total_calls"] += total_calls
+            item[source_key] += total_calls
             item["successful_calls"] += int(row[2] or 0)
             item["total_tokens"] += int(row[3] or 0) + int(row[4] or 0)
             duration_count = int(row[5] or 0)
@@ -1703,6 +1706,8 @@ def get_monitoring_overview(
                     if item["avg_latency_count"]
                     else None
                 ),
+                "proxy_calls": item["proxy_calls"],
+                "template_calls": item["template_calls"],
             }
         )
 
@@ -1825,7 +1830,13 @@ def list_proxy_calls(
     if model_name:
         # autoescape：底線與百分號要當字面字元，不能當 LIKE 萬用字元
         filters.append(col(AIAPIUsage.model_name).icontains(model_name, autoescape=True))
-    if call_status:
+    if call_status == "success":
+        filters.append(col(AIAPIUsage.status).in_(MONITORING_SUCCESS_STATUSES))
+    elif call_status == "failed":
+        # 失敗包含 error 與 cancelled（用戶端中途斷線、後端關閉），
+        # 只比對 error 會讓已取消的呼叫在「失敗」清單裡消失
+        filters.append(col(AIAPIUsage.status).notin_(MONITORING_SUCCESS_STATUSES))
+    elif call_status:
         filters.append(AIAPIUsage.status == call_status)
     if start_date:
         filters.append(AIAPIUsage.created_at >= start_date)
@@ -1865,6 +1876,7 @@ def list_template_calls(
     user_id: uuid.UUID | None = None,
     call_type: str | None = None,
     preset: str | None = None,
+    model_name: str | None = None,
     call_status: str | None = None,
     start_date: datetime | None = None,
     end_date: datetime | None = None,
@@ -1884,7 +1896,15 @@ def list_template_calls(
         filters.append(AIAPIUsage.call_type == call_type)
     if preset:
         filters.append(AIAPIUsage.preset == preset)
-    if call_status:
+    if model_name:
+        # autoescape：底線與百分號要當字面字元，不能當 LIKE 萬用字元
+        filters.append(col(AIAPIUsage.model_name).icontains(model_name, autoescape=True))
+    if call_status == "success":
+        filters.append(col(AIAPIUsage.status).in_(MONITORING_SUCCESS_STATUSES))
+    elif call_status == "failed":
+        # 失敗包含 error 與 cancelled（用戶端中途斷線、後端關閉）
+        filters.append(col(AIAPIUsage.status).notin_(MONITORING_SUCCESS_STATUSES))
+    elif call_status:
         filters.append(AIAPIUsage.status == call_status)
     if start_date:
         filters.append(AIAPIUsage.created_at >= start_date)

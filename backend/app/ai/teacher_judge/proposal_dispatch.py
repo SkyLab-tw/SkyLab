@@ -79,12 +79,20 @@ def execute_checklist_tool(
             ),
             {},
         )
-        title = str(
-            arguments.get("title")
-            or current.get("title")
-            or recorded.get("title")
-            or ""
-        ).strip()
+        # 先去空白再取第一個非空白的標題：只有空白的 title 是 truthy，
+        # 不能擋住目前項目的標題，讓老師看到空白的錯誤紀錄。
+        title = ""
+        for candidate_title in (
+            arguments.get("title"),
+            current.get("title"),
+            recorded.get("title"),
+        ):
+            if not candidate_title:
+                continue
+            stripped = str(candidate_title).strip()
+            if stripped:
+                title = stripped
+                break
         error = str(result["error"])
         if title and title not in error:
             result["error"] = f"「{title}」：{error}"
@@ -95,13 +103,7 @@ def execute_checklist_tool(
             "tool": name,
             "status": "error",
             "item_id": item_id or None,
-            "title": str(
-                arguments.get("title")
-                or current.get("title")
-                or recorded.get("title")
-                or item_id
-                or "未命名項目"
-            ),
+            "title": title or item_id or "未命名項目",
             "reason": str(result["error"]),
             "reason_code": result["reason_code"],
             "issues": result.get("issues", []),

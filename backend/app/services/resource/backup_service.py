@@ -1020,7 +1020,8 @@ def _sync_restored_subnet_rules(
     之後撤掉或改過的主系統 SSH 規則也會復活成舊樣子，Gateway 換過 IP 後
     舊的 Gateway 全埠放行也會復活。都用現行設定重新同步（和全機同步
     ``sync_extra_block_rules`` 用的同一支單機函式），失敗只記 ERROR
-    並回傳警告，還原照樣算成功。
+    並回傳警告，還原照樣算成功。三步各自獨立：一件失敗不擋住後面的，
+    全部的警告一起回傳。
     """
     # peer_rule_cleanup 會匯入本模組，firewall_service 也只能在這裡延後匯入
     from app.services.network import firewall_service
@@ -1035,6 +1036,7 @@ def _sync_restored_subnet_rules(
             vmid, exc, exc_info=True,
         )
         return t("firewall.restoredSubnetSettingsUnreadable", error=exc)
+    warnings: list[str | None] = []
     try:
         stats = firewall_service._apply_extra_block_rules(
             node, vmid, rtype, extra_blocks
@@ -1044,16 +1046,18 @@ def _sync_restored_subnet_rules(
                 "VM %s: 套回還原後的額外封鎖網段規則失敗: %s",
                 vmid, stats["errors"],
             )
-            return t(
-                "firewall.restoredBlockRulesNotSynced",
-                error="; ".join(str(e) for e in stats["errors"]),
+            warnings.append(
+                t(
+                    "firewall.restoredBlockRulesNotSynced",
+                    error="; ".join(str(e) for e in stats["errors"]),
+                )
             )
     except Exception as exc:
         logger.error(
             "VM %s: 套回還原後的額外封鎖網段規則失敗: %s",
             vmid, exc, exc_info=True,
         )
-        return t("firewall.restoredBlockRulesNotSynced", error=exc)
+        warnings.append(t("firewall.restoredBlockRulesNotSynced", error=exc))
     try:
         firewall_service._apply_platform_ssh_rule(
             node, vmid, rtype, platform_ip
@@ -1063,7 +1067,7 @@ def _sync_restored_subnet_rules(
             "VM %s: 套回還原後的主系統 SSH 規則失敗: %s",
             vmid, exc, exc_info=True,
         )
-        return t("firewall.restoredPlatformSshNotSynced", error=exc)
+        warnings.append(t("firewall.restoredPlatformSshNotSynced", error=exc))
     try:
         firewall_service._apply_gateway_full_access_rule(
             node, vmid, rtype, gateway_ip
@@ -1073,8 +1077,8 @@ def _sync_restored_subnet_rules(
             "VM %s: 套回還原後的 Gateway 全埠規則失敗: %s",
             vmid, exc, exc_info=True,
         )
-        return t("firewall.restoredGatewayNotSynced", error=exc)
-    return None
+        warnings.append(t("firewall.restoredGatewayNotSynced", error=exc))
+    return _join_warnings(*warnings)
 
 
 def _restore_published_service_rules(
@@ -1737,11 +1741,15 @@ def _trashed_backup_storages(vmid: int, session: Session | None) -> set[str]:
     """
     try:
         if session is not None:
-            rows = session.exec(
-                select(TrashedBackup.volid).where(
-                    TrashedBackup.resource_vmid == vmid
-                )
-            ).all()
+            # 包在 savepoint 裡：查詢出錯時只回滾這一步，呼叫端同一個
+            # session 的後續查詢與 commit 仍可用（PostgreSQL 上交易被
+            # 錯誤中止後，沒有 savepoint 就整段收尾都會失敗）
+            with session.begin_nested():
+                rows = session.exec(
+                    select(TrashedBackup.volid).where(
+                        TrashedBackup.resource_vmid == vmid
+                    )
+                ).all()
         else:
             from app.core.db import engine
 

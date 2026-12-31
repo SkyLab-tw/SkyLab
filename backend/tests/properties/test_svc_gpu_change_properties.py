@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import random
 import re
+import uuid
 from collections import Counter
 from datetime import UTC, datetime
 from unittest import mock
@@ -39,6 +40,8 @@ NODES = ("n1", "n2", "n3", "n4")
 MAPPINGS = ("gpuA", "gpuB")
 PROFILES = ("nvidia-1", "nvidia-2", "nvidia-3")
 NOW = datetime(2027, 1, 1, tzinfo=UTC)
+# 固定值：每次挑節點的空位查詢都要帶這次申請的 exclude_request_id
+EXCLUDED_REQUEST = uuid.UUID(int=1)
 _MDEV_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 profile_lists = st.one_of(
@@ -224,6 +227,7 @@ def _lookups(s: dict) -> gp._Lookups:
         session=None,  # type: ignore[arg-type]
         vmid=100,
         node=s["current"],
+        exclude_request_id=EXCLUDED_REQUEST,
         blockers={k: list(v) for k, v in s["blockers"].items()},
         current=list(s["attached"]),
         window=(NOW, NOW),
@@ -247,7 +251,7 @@ def _resolve(s: dict) -> gp.NodeResolution:
         assert all(
             call["vmid"] == 100
             and call["window"] == (NOW, NOW)
-            and call["exclude_request_id"] is None
+            and call["exclude_request_id"] == EXCLUDED_REQUEST
             for call in fake.calls
         )
     return result
@@ -417,6 +421,8 @@ def test_free_slots_delegates_to_the_service_contract(s: dict) -> None:
                     )
     assert any(call["requested"] is None for call in fake.calls)
     assert any(call["requested"] is not None for call in fake.calls)
+    # plain 與 requested 兩條查詢都要帶 exclude_request_id
+    assert all(call["exclude_request_id"] == EXCLUDED_REQUEST for call in fake.calls)
 
 
 @given(s=scenarios())

@@ -185,6 +185,61 @@ def test_upsert_new_shared_storage_inherits_existing_peer_settings(
     assert local_only.user_priority == 5
 
 
+def test_upsert_new_shared_storage_inherits_from_unreadable_node(
+    session: Session,
+) -> None:
+    """讀不到 storage 的既有節點不在比對範圍內時，新節點的同名共享列
+    仍要沿用它的使用者設定；刪除範圍維持不變，讀不到的節點列不可被刪。
+    """
+    _storage(
+        session,
+        "pve2",
+        "ceph-slow",
+        is_shared=True,
+        enabled=False,
+        speed_tier="hdd",
+        user_priority=9,
+    )
+    _storage(session, "pve1", "stale")
+
+    result = repo.upsert_storages(
+        session,
+        [
+            {
+                "node_name": "pve1",
+                "storage": "ceph-slow",
+                "can_vm": True,
+                "can_lxc": True,
+                "is_shared": True,
+            },
+            {
+                "node_name": "pve1",
+                "storage": "local-only",
+                "can_vm": True,
+                "is_shared": False,
+            },
+        ],
+        scope_node_names={"pve1"},
+        shared_settings_node_names={"pve1", "pve2"},
+    )
+
+    by_key = {(s.node_name, s.storage): s for s in result}
+    new = by_key[("pve1", "ceph-slow")]
+    assert new.enabled is False
+    assert new.speed_tier == "hdd"
+    assert new.user_priority == 9
+    # 非共享的新列仍用預設值
+    local_only = by_key[("pve1", "local-only")]
+    assert local_only.enabled is True
+    assert local_only.speed_tier == "unknown"
+    assert local_only.user_priority == 5
+
+    names = {(s.node_name, s.storage) for s in repo.get_all_storages(session)}
+    # 比對範圍內的舊列照舊刪除，範圍外讀不到節點的列保留
+    assert ("pve1", "stale") not in names
+    assert ("pve2", "ceph-slow") in names
+
+
 def test_update_storage_settings_missing_returns_none(session: Session) -> None:
     assert repo.update_storage_settings(session, 424242, True, "ssd", 1) is None
 

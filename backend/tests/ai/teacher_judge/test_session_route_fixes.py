@@ -329,7 +329,7 @@ async def test_truncated_chat_returns_502_with_batching_guidance(
     _patch_common(monkeypatch)
     recorded: list[dict] = []
     monkeypatch.setattr(
-        teacher_judge_sessions,
+        chat_flow,
         "record_ai_template_call",
         lambda **kwargs: recorded.append(kwargs),
     )

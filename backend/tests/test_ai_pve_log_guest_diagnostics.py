@@ -435,6 +435,25 @@ def test_redact_sensitive_text_covers_uri_without_username_and_auth_header() -> 
     assert "abc123" not in redacted
 
 
+def test_redact_sensitive_text_keeps_short_plain_word_after_basic_or_bearer() -> None:
+    # systemd 目標名之類的一般英文單字不是憑證，整串短且只有字母時不遮。
+    assert redact_sensitive_text("Reached target Basic System") == (
+        "Reached target Basic System"
+    )
+    assert redact_sensitive_text("Bearer System") == "Bearer System"
+
+    # 含數字或符號、或整串達 16 字元以上的未加引號值仍要遮蔽。
+    for text, secret in [
+        ("Bearer abc123", "abc123"),
+        ("Bearer abc-def", "abc-def"),
+        ("Bearer abcdefghij", "abcdefghij"),  # 整串 17 字元
+        ("Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+    ]:
+        redacted = redact_sensitive_text(text)
+        assert secret not in redacted, text
+        assert "[REDACTED]" in redacted, text
+
+
 def test_redact_sensitive_text_covers_unterminated_and_special_char_values() -> None:
     # 未閉合引號、值含 } 與引號時不可漏遮：先試完整引號字串，
     # 配不到時退回遮到行尾／遮到空白、逗號、分號為止。

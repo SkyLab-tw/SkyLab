@@ -166,3 +166,127 @@ def test_recheck_clone_quota_propagates_exceeded(monkeypatch: pytest.MonkeyPatch
             memory=None,
             disk=None,
         )
+
+
+def _ready_template(template_id: uuid.UUID) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=template_id,
+        status=VMTemplateStatus.ready,
+        pve_vmid=100,
+        name="Ubuntu",
+        node="pve1",
+        resource_type="qemu",
+        default_cores=4,
+        default_memory=4096,
+        default_disk=40,
+        password_settable=True,
+    )
+
+
+def _stub_clone_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+    template: SimpleNamespace,
+    recheck_calls: list[dict[str, Any]],
+) -> None:
+    """讓 run_clone_task 只走到配額複查，之後在分配 VMID 前停下，不碰資料庫與 PVE。"""
+
+    class _FakeSession:
+        def __init__(self, _engine: Any) -> None:
+            pass
+
+        def __enter__(self) -> _FakeSession:
+            return self
+
+        def __exit__(self, *_exc: Any) -> bool:
+            return False
+
+        def get(self, _model: Any, _pk: Any) -> SimpleNamespace:
+            return template
+
+    monkeypatch.setattr(clone_service, "Session", lambda _engine: _FakeSession(_engine))
+    monkeypatch.setattr(
+        clone_service, "_ensure_clone_owner_active", lambda *_a, **_k: None
+    )
+
+    def record_recheck(
+        _session: Any,
+        *,
+        user_id: uuid.UUID,
+        task_id: uuid.UUID,
+        cores: int | None,
+        memory: int | None,
+        disk: int | None,
+    ) -> None:
+        recheck_calls.append(
+            {
+                "user_id": user_id,
+                "task_id": task_id,
+                "cores": cores,
+                "memory": memory,
+                "disk": disk,
+            }
+        )
+
+    monkeypatch.setattr(clone_service, "_recheck_clone_quota", record_recheck)
+
+    def stop_at_allocation_lock() -> Any:
+        raise RuntimeError("stop after quota check")
+
+    monkeypatch.setattr(
+        clone_service.proxmox_ops, "vmid_allocation_lock", stop_at_allocation_lock
+    )
+
+
+def test_run_clone_task_rechecks_quota_for_personal_clone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    template = _ready_template(uuid.uuid4())
+    user_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    recheck_calls: list[dict[str, Any]] = []
+    _stub_clone_preflight(monkeypatch, template, recheck_calls)
+
+    with pytest.raises(RuntimeError, match="stop after quota check"):
+        clone_service.run_clone_task(
+            task_id,
+            {
+                "template_id": str(template.id),
+                "user_id": str(user_id),
+                "hostname": "lab-01",
+            },
+        )
+
+    # 沒帶規格時，複查要帶範本預設值
+    assert recheck_calls == [
+        {
+            "user_id": user_id,
+            "task_id": task_id,
+            "cores": 4,
+            "memory": 4096,
+            "disk": 40,
+        }
+    ]
+
+
+def test_run_clone_task_skips_quota_recheck_for_batch_clone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    template = _ready_template(uuid.uuid4())
+    recheck_calls: list[dict[str, Any]] = []
+    _stub_clone_preflight(monkeypatch, template, recheck_calls)
+
+    with pytest.raises(RuntimeError, match="stop after quota check"):
+        clone_service.run_clone_task(
+            uuid.uuid4(),
+            {
+                "template_id": str(template.id),
+                "user_id": str(uuid.uuid4()),
+                "hostname": "lab-01",
+                "batch_job_id": str(uuid.uuid4()),
+                "cores": 2,
+                "memory": 2048,
+                "disk": 20,
+            },
+        )
+
+    assert recheck_calls == []

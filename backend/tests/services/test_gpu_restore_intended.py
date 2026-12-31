@@ -54,7 +54,7 @@ from tests.utils.gpu_change_fakes import VMID, FakeGpus, World, memory_session
 
 pytestmark = pytest.mark.real_gpu_restore
 
-# 模組載入時拿到真的名額函式（world fixture 會換成替身，M-548 的測試要換回來）
+# 模組載入時拿到真的名額函式（world fixture 會換成替身，需要真實名額的測試要換回來）
 _REAL_FREE_SLOTS_BY_NODE = gas.free_slots_by_node
 
 USER_ID = uuid.uuid4()

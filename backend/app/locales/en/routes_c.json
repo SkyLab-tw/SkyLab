@@ -1,5 +1,6 @@
 {
   "desktop.device_code_not_found": "Device code not found or expired",
+  "desktop.device_code_unavailable": "The device code service is temporarily unavailable. Please try again later.",
   "desktop.device_code_expired": "Device code expired",
   "desktop.installer_not_found": "Desktop client installer not found. Set DESKTOP_CLIENT_DOWNLOAD_URL or provide an installer in backend/app/static/downloads/.",
   "course_env.not_found": "Course environment not found",

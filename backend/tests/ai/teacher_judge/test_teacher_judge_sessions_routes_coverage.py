@@ -63,6 +63,13 @@ def _integrity(message: str) -> IntegrityError:
     return IntegrityError("INSERT", {}, Exception(message))
 
 
+def _integrity_with_sqlstate(message: str, sqlstate: str) -> IntegrityError:
+    class _Orig(Exception):
+        pgcode = sqlstate
+
+    return IntegrityError("INSERT", {}, _Orig(message))
+
+
 def _raise(exc: BaseException):
     def raiser(*args, **kwargs):
         raise exc
@@ -211,6 +218,93 @@ def test_create_session_selected_file_conflict_is_409(ctx, monkeypatch, free_wee
         )
 
     assert exc.value.status_code == 409
+
+
+_SELECTED_FILE_FK_MESSAGE = (
+    'insert or update on table "teacher_judge_sessions" violates foreign '
+    'key constraint "fk_teacher_judge_sessions_selected_file_id" '
+    "Key (selected_file_id)=(x) is not present in table "
+    '"teacher_judge_files"'
+)
+
+
+def test_selected_file_integrity_error_classification() -> None:
+    # 檔案被刪掉時的外鍵錯誤訊息裡也有 selected_file_id，不能誤報成檔案已被使用。
+    assert (
+        routes._is_selected_file_conflict(
+            _integrity("uq_teacher_judge_sessions_selected_file")
+        )
+        is True
+    )
+    assert (
+        routes._is_selected_file_conflict(
+            _integrity_with_sqlstate(
+                "duplicate key value violates unique constraint "
+                '"uq_teacher_judge_sessions_selected_file"',
+                "23505",
+            )
+        )
+        is True
+    )
+    assert (
+        routes._is_selected_file_conflict(
+            _integrity("UNIQUE constraint failed: teacher_judge_sessions.selected_file_id")
+        )
+        is True
+    )
+    assert routes._is_selected_file_conflict(_integrity(_SELECTED_FILE_FK_MESSAGE)) is False
+    assert (
+        routes._is_selected_file_conflict(
+            _integrity_with_sqlstate(_SELECTED_FILE_FK_MESSAGE, "23503")
+        )
+        is False
+    )
+    assert routes._is_selected_file_fk_violation(_integrity(_SELECTED_FILE_FK_MESSAGE)) is True
+    assert (
+        routes._is_selected_file_fk_violation(
+            _integrity_with_sqlstate(_SELECTED_FILE_FK_MESSAGE, "23503")
+        )
+        is True
+    )
+    assert (
+        routes._is_selected_file_fk_violation(
+            _integrity("uq_teacher_judge_sessions_selected_file")
+        )
+        is False
+    )
+
+
+def test_create_session_selected_file_fk_violation_is_404(ctx, monkeypatch, free_week) -> None:
+    db, class_id, _ = ctx
+    monkeypatch.setattr(routes, "validate_selected_file", lambda *args: None)
+    monkeypatch.setattr(
+        db, "commit", _raise(_integrity(_SELECTED_FILE_FK_MESSAGE))
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        routes.create_session(
+            class_id, TeacherJudgeSessionCreateRequest(teaching_class_week_id=WEEK_ID, title="Dup"), db, USER
+        )
+
+    assert exc.value.status_code == 404
+
+
+def test_update_session_selected_file_fk_violation_is_404(ctx, monkeypatch) -> None:
+    db, class_id, item = ctx
+    monkeypatch.setattr(
+        db, "commit", _raise(_integrity(_SELECTED_FILE_FK_MESSAGE))
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        routes.update_session(
+            class_id,
+            item.id,
+            TeacherJudgeSessionUpdateRequest(title="x"),
+            db,
+            USER,
+        )
+
+    assert exc.value.status_code == 404
 
 
 def test_create_session_other_integrity_error_is_reraised(ctx, monkeypatch, free_week) -> None:
@@ -1026,6 +1120,88 @@ def test_fork_session_week_conflict_is_409(ctx, monkeypatch, free_week) -> None:
         )
 
     assert exc.value.status_code == 409
+
+
+_WEEK_FK_MESSAGE = (
+    'insert or update on table "teacher_judge_sessions" violates foreign '
+    'key constraint "fk_teacher_judge_sessions_week_id" '
+    "Key (teaching_class_week_id)=(x) is not present in table "
+    '"teaching_class_weeks"'
+)
+
+
+def test_create_session_week_fk_violation_is_404(ctx, monkeypatch, free_week) -> None:
+    # 週次在先前檢查後被刪掉時是外鍵錯誤，不是週次已被佔用。
+    db, class_id, _ = ctx
+    monkeypatch.setattr(routes, "validate_selected_file", lambda *args: None)
+    monkeypatch.setattr(db, "commit", _raise(_integrity(_WEEK_FK_MESSAGE)))
+
+    with pytest.raises(HTTPException) as exc:
+        routes.create_session(
+            class_id,
+            TeacherJudgeSessionCreateRequest(
+                teaching_class_week_id=WEEK_ID, title="Dup"
+            ),
+            db,
+            USER,
+        )
+
+    assert exc.value.status_code == 404
+
+
+def test_update_session_week_fk_violation_is_404(ctx, monkeypatch) -> None:
+    db, class_id, item = ctx
+    monkeypatch.setattr(db, "commit", _raise(_integrity(_WEEK_FK_MESSAGE)))
+
+    with pytest.raises(HTTPException) as exc:
+        routes.update_session(
+            class_id,
+            item.id,
+            TeacherJudgeSessionUpdateRequest(title="x"),
+            db,
+            USER,
+        )
+
+    assert exc.value.status_code == 404
+
+
+def test_fork_session_week_fk_violation_is_404(ctx, monkeypatch, free_week) -> None:
+    db, class_id, item = ctx
+    monkeypatch.setattr(
+        routes,
+        "fork_session_data",
+        _raise(_integrity(_WEEK_FK_MESSAGE)),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        routes.fork_session(
+            class_id,
+            item.id,
+            TeacherJudgeSessionForkRequest(
+                title="Clone", teaching_class_week_id=WEEK_ID
+            ),
+            db,
+            USER,
+        )
+
+    assert exc.value.status_code == 404
+
+
+def test_ensure_week_session_week_fk_violation_is_404(ctx, monkeypatch) -> None:
+    db, class_id, _ = ctx
+    monkeypatch.setattr(routes, "_validate_week", lambda *args: None)
+    monkeypatch.setattr(routes, "_week_session", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        db, "get", lambda model, ident: SimpleNamespace(title="Week")
+    )
+    monkeypatch.setattr(
+        routes, "create_blank_file", _raise(_integrity(_WEEK_FK_MESSAGE))
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        routes.ensure_week_session(class_id, WEEK_ID, db, USER)
+
+    assert exc.value.status_code == 404
 
 
 def _attachment(db, item, name: str) -> TeacherJudgeSessionAttachment:

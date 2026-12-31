@@ -47,7 +47,7 @@ from app.services.resource import (
     quota_service,
 )
 from app.services.template import password_policy, template_service
-from app.utils.hostname import to_punycode_hostname
+from app.utils.hostname import from_punycode_hostname, to_punycode_hostname
 from app.utils.login_password import (
     generate_login_password,
     hash_login_password,
@@ -131,8 +131,11 @@ def _build_hostnames(
     domain = "." + ".".join(rest_encoded) if rest_encoded else ""
     if count == 1:
         return [_encode_label(first) + domain]
+    # 第一區段可能是使用者直接給的 ACE 形式：先轉回 Unicode 再接序號，
+    # 否則序號會接在編碼段後面、解不回來；截短的長度照轉換後的 ACE 算。
+    first_unicode = from_punycode_hostname(first)
     return [
-        _encode_label(_fit_first_label(first, f"-{i + 1:02d}")) + domain
+        _encode_label(_fit_first_label(first_unicode, f"-{i + 1:02d}")) + domain
         for i in range(count)
     ]
 

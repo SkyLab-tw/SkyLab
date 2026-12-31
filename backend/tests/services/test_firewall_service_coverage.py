@@ -490,6 +490,10 @@ def test_ensure_firewall_enabled_logs_failure(
         record.levelname == "ERROR" and "options put boom" in record.getMessage()
         for record in caplog.records
     )
+    assert any(
+        record.levelname == "ERROR" and "確認防火牆啟用失敗" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_ensure_firewall_enabled_writes_both_when_options_unreadable(
@@ -2640,6 +2644,48 @@ def test_replace_vm_service_blocks_when_gateway_unreachable(
     assert replace_env.created == []
 
 
+def test_replace_vm_service_blocks_reserved_kept_external_port_before_unpublish(
+    replace_env: SimpleNamespace,
+) -> None:
+    """沿用自己原本的對外 port 若是保留 port，撤下舊規則之前就要擋下。
+
+    撤下後才在建立時發現是保留 port，還原舊服務也會被同一條檢查擋住，
+    原本的服務會弄丟，所以保留檢查要在撤下之前做。
+    """
+    replace_env.services = [
+        PublishedService(
+            port=8080, protocol="tcp", mode="port_forward", external_port=22
+        )
+    ]
+
+    with pytest.raises(BadRequestError):
+        _replace(
+            PublishedServiceRef(port=8080),
+            PublishedServiceCreate(
+                port=8081, mode="port_forward", external_port=22
+            ),
+        )
+
+    assert replace_env.unpublished == []
+    assert replace_env.created == []
+
+
+def test_replace_vm_service_keeps_own_non_reserved_external_port(
+    replace_env: SimpleNamespace,
+) -> None:
+    """沿用自己原本的非保留對外 port 只換內部 port：不走占用檢查，照常撤下重建。"""
+    result = _replace(
+        PublishedServiceRef(port=22),
+        PublishedServiceCreate(port=8080, mode="port_forward", external_port=2222),
+    )
+
+    assert replace_env.port_checks == []
+    assert replace_env.unpublished == [(22, "tcp")]
+    assert [(p.port, p.external_port) for p in replace_env.created] == [(8080, 2222)]
+    assert result.port == 8080
+    assert result.external_port == 2222
+
+
 @pytest.fixture
 def move_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     state = SimpleNamespace(
@@ -3380,6 +3426,31 @@ def test_topology_node_for_vm_with_details_degrades_on_options_error(
     assert node.vm_type == "lxc"
 
 
+def test_topology_node_without_details_marks_firewall_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """沒查防火牆的對端（迷你拓撲）：不可用預設值冒充「防火牆關閉」。"""
+
+    def should_not_query(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("without_details 不該查防火牆或 IP")
+
+    monkeypatch.setattr(fw, "_get_vm_ip", should_not_query)
+    monkeypatch.setattr(fw, "_read_firewall_options", should_not_query)
+
+    node = fw._topology_node_for_vm(
+        200,
+        {"node": "pve1", "type": "qemu", "name": "peer", "status": "running"},
+        None,
+        x=0.0,
+        y=40.0,
+        with_details=False,
+    )
+
+    assert node.firewall_enabled is False
+    assert node.firewall_read_failed is True
+    assert node.ip_address is None
+
+
 def test_get_vm_topology_marks_who_can_manage_each_machine(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3484,6 +3555,9 @@ def test_get_vm_topology_places_peers_and_filters_unknown(
     assert [n.vmid for n in resp.nodes] == [200, 100, None]
     peer, center, internet = resp.nodes
     assert (peer.position_x, peer.position_y, peer.ip_address) == (0.0, 40.0, None)
+    # 對端沒有查防火牆：標成未知，不可顯示成「防火牆關閉」；中心機查過
+    assert peer.firewall_read_failed is True
+    assert center.firewall_read_failed is False
     assert center.position_x == 340.0
     assert center.position_y == 40.0 + 110.0 / 2
     assert center.firewall_enabled is True

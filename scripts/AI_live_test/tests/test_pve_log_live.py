@@ -918,6 +918,8 @@ def test_q4_first_cron_after_non_cron_rejection_is_not_a_repeat(runner):
         "核心數為 2，系統為 Ubuntu 24.04.1 LTS。",
         "設定 `2` 個 CPU 核心；系統為 Ubuntu 24.04.1 LTS。",
         "設定 2 顆 CPU 核心；系統為 Ubuntu 24.04.1 LTS。",
+        "CPU 數量：2；系統為 Ubuntu 24.04.1 LTS。",
+        "核心數量：2，系統為 Ubuntu 24.04.1 LTS。",
     ],
 )
 def test_q7_cores_accepts_label_first_and_markdown(runner, reply):
@@ -935,6 +937,8 @@ def test_q7_cores_accepts_label_first_and_markdown(runner, reply):
         "CPU 核心數：24；系統為 Ubuntu 24.04.1 LTS。",
         "4 個 CPU 核心、2 GB 記憶體；系統為 Ubuntu 24.04.1 LTS。",
         "CPU 使用率 2%；系統為 Ubuntu 24.04.1 LTS。",
+        "CPU 4 cores 2G；系統為 Ubuntu 24.04.1 LTS。",
+        "CPU 4 cores 2M；系統為 Ubuntu 24.04.1 LTS。",
     ],
 )
 def test_q7_cores_rejects_wrong_or_prefixed_numbers(runner, reply):

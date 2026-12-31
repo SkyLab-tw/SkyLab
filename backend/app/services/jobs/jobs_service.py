@@ -1438,8 +1438,13 @@ def _without_secret_keys(data: dict[str, Any]) -> dict[str, Any]:
 
 
 # payload／result 裡的 VMID 相關鍵：非老師看詳情時連巢狀物件裡的都要去掉，
-# 否則整份 JSON 印出來還是看得到 VMID
-_VMID_PAYLOAD_KEYS = frozenset({"vmid", "resource_vmid", "pve_vmid"})
+# 否則整份 JSON 印出來還是看得到 VMID。鍵名是 "vmid"、以 "_vmid" 結尾
+# （allocated_vmid、temp_vmid、old_pve_vmid 等），或備份檔路徑 "volid"
+# （檔名本身就含 VMID，例如 vzdump-qemu-101-…）。
+def _is_vmid_key(key: Any) -> bool:
+    return key == "vmid" or key == "volid" or (
+        isinstance(key, str) and key.endswith("_vmid")
+    )
 
 
 def _without_vmid_keys(value: Any) -> Any:
@@ -1447,7 +1452,7 @@ def _without_vmid_keys(value: Any) -> Any:
         return {
             key: _without_vmid_keys(item)
             for key, item in value.items()
-            if key not in _VMID_PAYLOAD_KEYS
+            if not _is_vmid_key(key)
         }
     if isinstance(value, list):
         return [_without_vmid_keys(item) for item in value]

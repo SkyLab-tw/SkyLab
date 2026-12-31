@@ -89,6 +89,9 @@ class CourseAICheckStudent(BaseModel):
     summary: str = ""
     teacher_feedback: str = ""
     error: str = ""
+    # 這次執行沒有有效判定（執行失敗或輸出驗證失敗），即使保留了部分證據；
+    # 學生端據此把 unknown 的項目顯示為環境異常，而不是等老師確認
+    execution_failed: bool = False
     items: list[CourseAICheckItemStudent] = Field(default_factory=list)
 
 

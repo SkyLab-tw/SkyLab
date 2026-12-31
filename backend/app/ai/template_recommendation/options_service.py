@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from copy import deepcopy
 from datetime import datetime
 from time import monotonic
@@ -307,8 +308,10 @@ def resolve_resource_options(
 
 
 def _schedule_days(option: Any) -> int:
+    # 與 recommendation_service._schedule_days 相同：起始日是今天時
+    # start_at 是「現在」，先扣 2 小時容許時區誤差再進位
     seconds = (option.end_at - option.start_at).total_seconds()
-    return max(round(seconds / 86400), 1)
+    return max(math.ceil((seconds - 7200) / 86400), 1)
 
 
 def _pick_schedule_option(options: list[Any], days: int | None) -> Any | None:

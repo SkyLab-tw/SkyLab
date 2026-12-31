@@ -120,8 +120,9 @@ def occupancy_window(session: Session, vmid: int) -> tuple[datetime, datetime]:
 class _Lookups:
     """一次挑節點或列選項共用的查詢結果，每一項只問一次 PVE 或資料庫。
 
-    ``free``：mapping → 各節點的空位；``profiles``：(mapping, 節點) → 建得出來的
-    規格；``blockers``：目標節點 → 搬不過去的原因；``current``：機器目前的卡。
+    ``free``：(mapping, 規格) → 各節點的空位（不帶 ``requested`` 時的快取，
+    每次查詢只問一次）；``profiles``：(mapping, 節點) → 建得出來的規格；
+    ``blockers``：目標節點 → 搬不過去的原因；``current``：機器目前的卡。
     """
 
     session: Session
@@ -133,7 +134,7 @@ class _Lookups:
     current: list[VmGpu] | None = None
     window: tuple[datetime, datetime] | None = None
     nodes: dict[str, tuple[int, bool]] | None = None
-    free: dict[Any, dict[str, int]] = field(default_factory=dict)
+    free: dict[tuple[str, str | None], dict[str, int]] = field(default_factory=dict)
     requested_free: dict[
         tuple[str, str | None, tuple[tuple[str, str | None], ...]], FreeSlotsResult
     ] = field(default_factory=dict)
@@ -194,19 +195,6 @@ class _Lookups:
             )
             if request_key in self.requested_free:
                 return self.requested_free[request_key]
-            # String-keyed free entries are precomputed mapping-level data used
-            # by pure lookup callers. Convert them to the signed remaining
-            # capacity contract used by profile-aware requested checks.
-            legacy = self.free.get(mapping_id)
-            if legacy is not None:
-                count = sum(spec.mapping_id == mapping_id for spec in requested)
-                result = FreeSlotsResult(
-                    values={
-                        name: value - count for name, value in legacy.items()
-                    }
-                )
-                self.requested_free[request_key] = result
-                return result
             if self.window is None:
                 self.window = occupancy_window(self.session, self.vmid)
             result = gpu_assignment_service.free_slots_by_node_detailed(
@@ -226,9 +214,6 @@ class _Lookups:
         key = (mapping_id, mdev_profile)
         if key in self.free:
             return FreeSlotsResult(values=self.free[key])
-        # Backward-compatible precomputed mapping-level lookup data.
-        if mapping_id in self.free:
-            return FreeSlotsResult(values=self.free[mapping_id])
         if self.window is None:
             self.window = occupancy_window(self.session, self.vmid)
         result = gpu_assignment_service.free_slots_by_node_detailed(
@@ -558,7 +543,7 @@ def _mapping_fits(
     )
     if profile_requested:
         # requested 模式回傳扣掉這組需求後的剩餘量；負數代表 VRAM、profile
-        # max-instances 或共同 VF 插槽不足。舊的 precomputed lookup 也會轉成同一個契約。
+        # max-instances 或共同 VF 插槽不足。
         if lookups.free_slots(mapping_id, requested=group).get(node, -count) < 0:
             return False
     elif lookups.free_slots(mapping_id).get(node, 0) < count:

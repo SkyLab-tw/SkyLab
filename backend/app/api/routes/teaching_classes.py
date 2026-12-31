@@ -862,10 +862,9 @@ def replace_weeks(
     名單與機器，那些在各自的路由檢查。
     """
     item = _get_class(session, current_user, class_id)
-    # 資料表 title 上限 255 字：寫入前先擋下，免得 flush 時資料庫報錯、
-    # 整批週次回滾卻只看到伺服器錯誤
-    if any(len(row.title) > 255 for row in body):
-        raise BadRequestError(t("teachingClasses.weekTitleTooLong"))
+    # 已發布的週次主題不可空白：學生端直接用主題當標題，空白會顯示成沒有名稱的週次
+    if any(row.status == "published" and not row.title.strip() for row in body):
+        raise BadRequestError(t("teachingClasses.publishedWeekNeedsTitle"))
     weeks = list(
         session.exec(
             select(TeachingClassWeek).where(TeachingClassWeek.class_id == class_id)

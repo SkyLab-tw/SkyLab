@@ -293,6 +293,28 @@ def _write_file_with_mode(
                 ) from exc
 
 
+def _report_leftover_env_files(env_path: Path) -> None:
+    """Report any staged/backup .env files left behind by an aborted run.
+
+    Only paths are reported, never file contents: both files may hold
+    secrets, including the only copy of a new key.
+    """
+    for suffix in (".bak", ".rotate-tmp"):
+        candidate = env_path.with_name(env_path.name + suffix)
+        if candidate.exists():
+            logger.error(
+                "留下的檔案 %s 仍保留，請檢查後手動處理。", candidate
+            )
+
+
+def _log_backup_if_left(env_path: Path | None) -> None:
+    if env_path is None:
+        return
+    backup = env_path.with_name(env_path.name + ".bak")
+    if backup.exists():
+        logger.error("備份檔 %s 也仍保留，請檢查後手動處理。", backup)
+
+
 def prepare_env_update(env_path: Path, new_key: str) -> Path:
     """Stage the new .env (plus a backup) without touching the original.
 
@@ -323,15 +345,27 @@ def prepare_env_update(env_path: Path, new_key: str) -> Path:
         (original_stat.st_uid, original_stat.st_gid) if os.name != "nt" else None
     )
     backup = env_path.with_name(env_path.name + ".bak")
-    # Never wider than the original: the backup holds every other secret.
-    _write_file_with_mode(
-        backup, original, original_mode & 0o600 or 0o600, owner=owner
-    )
-    # A callable replacement: a user-supplied key may contain backslashes.
-    # Replace every SECRET_KEY line: dotenv and Compose use the last one, so
-    # updating only the first would leave the old key in effect.
-    updated = _SECRET_KEY_LINE.sub(lambda _: f"SECRET_KEY={new_key}", original)
-    _write_file_with_mode(staged, updated, original_mode, owner=owner)
+    try:
+        # Never wider than the original: the backup holds every other secret.
+        _write_file_with_mode(
+            backup, original, original_mode & 0o600 or 0o600, owner=owner
+        )
+        # A callable replacement: a user-supplied key may contain backslashes.
+        # Replace every SECRET_KEY line: dotenv and Compose use the last one, so
+        # updating only the first would leave the old key in effect.
+        updated = _SECRET_KEY_LINE.sub(lambda _: f"SECRET_KEY={new_key}", original)
+        _write_file_with_mode(staged, updated, original_mode, owner=owner)
+    except (KeyboardInterrupt, SystemExit, Exception) as exc:
+        # Aborting here (e.g. a chown failure) leaves the backup and/or
+        # the staged file on disk, possibly holding the only copy of a
+        # new key.  Name what was left before re-raising, without
+        # printing any key or other secret.
+        _report_leftover_env_files(env_path)
+        try:
+            exc._rotate_leftover_reported = True  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        raise
     return staged
 
 
@@ -368,10 +402,10 @@ def validate_new_key(new_key: str) -> None:
         )
 
 
-def _row_lock_clause(is_postgresql: bool) -> str:
+def _row_lock_clause(take_lock: bool) -> str:
     # FOR UPDATE locks each row until commit/rollback, so a concurrent
     # writer cannot slip a change in between the SELECT and the UPDATE.
-    return " FOR UPDATE" if is_postgresql else ""
+    return " FOR UPDATE" if take_lock else ""
 
 
 def rotate(
@@ -430,7 +464,11 @@ def rotate(
     with engine.connect() as conn:
         transaction = conn.begin()
         is_postgresql = engine.dialect.name == "postgresql"
-        if is_postgresql:
+        # Only a real run blocks writers.  A preview rolls back and only
+        # reads, so taking write locks would stop other sessions from
+        # writing these tables for the duration of a read-only pass.
+        lock_rows = apply and is_postgresql
+        if lock_rows:
             # SHARE ROW EXCLUSIVE conflicts with the ROW EXCLUSIVE lock a
             # write takes, so no other session can write these tables until
             # we commit or roll back.
@@ -455,7 +493,7 @@ def rotate(
                 text(
                     f"SELECT {pk_col} AS pk, {col} AS value FROM {table} "
                     f"WHERE {col} IS NOT NULL AND {col} <> ''"
-                    f"{_row_lock_clause(is_postgresql)}"
+                    f"{_row_lock_clause(lock_rows)}"
                 )
             ).all()
 
@@ -495,7 +533,7 @@ def rotate(
                 text(
                     f"SELECT {pk_col} AS pk, {col} AS value FROM {table} "
                     f"WHERE CAST({col} AS text) LIKE :needle"
-                    f"{_row_lock_clause(is_postgresql)}"
+                    f"{_row_lock_clause(lock_rows)}"
                 ),
                 {"needle": f'%"{_JSON_FIELD_KEY}"%'},
             ).all()
@@ -664,7 +702,16 @@ def main() -> int:
         env_path = find_env_file(args.env_file)
         # Stage the replacement (and the backup) before touching the
         # database: if staging fails, nothing was rotated.
-        staged_env = prepare_env_update(env_path, new_key)
+        try:
+            staged_env = prepare_env_update(env_path, new_key)
+        except (KeyboardInterrupt, SystemExit, Exception) as exc:
+            # Staging may have left a backup and/or staged file behind
+            # (e.g. interrupted, or chown failed).  Report their paths
+            # -- never contents -- then re-raise; prepare_env_update
+            # already reported when it aborted itself.
+            if not getattr(exc, "_rotate_leftover_reported", False):
+                _report_leftover_env_files(env_path)
+            raise
 
     if not args.apply:
         logger.info("── 預覽模式（不寫入任何東西）──")
@@ -689,13 +736,28 @@ def main() -> int:
                 "請勿刪除，也不要直接重新執行輪替。",
                 staged_env,
             )
-        if not args.fix_legacy_salt:
+            _log_backup_if_left(env_path)
+        elif not args.fix_legacy_salt:
             logger.error(
                 "確認方法：先不要修改 .env；用原金鑰執行預覽（不加 --apply），"
                 "若預覽回報無法解密的值，表示資料庫已提交，"
                 "請把 .env 的 SECRET_KEY 改成下面這個值："
             )
             logger.error("SECRET_KEY=%s", new_key)
+        raise
+    except KeyboardInterrupt:
+        # Ctrl+C is a BaseException, so the handler below does not see
+        # it: without this, the staged .env would be left behind with
+        # no message at all.  The transaction rolls back when the
+        # connection closes, but whether the interrupt landed mid-COMMIT
+        # is not knowable here, so do not claim either database state.
+        if staged_env is not None:
+            logger.error(
+                "輪替被中斷；暫存檔 %s 仍保留未生效的新金鑰與其他機密，"
+                "請檢查後手動處理。",
+                staged_env,
+            )
+            _log_backup_if_left(env_path)
         raise
     except Exception as exc:
         # Failures before transaction.commit() leave the database
@@ -709,6 +771,7 @@ def main() -> int:
                 "暫存檔 %s 仍保留未生效的新金鑰與其他機密，請檢查後手動處理。",
                 staged_env,
             )
+            _log_backup_if_left(env_path)
         raise
     if exit_code != 0:
         if staged_env is not None:
@@ -735,13 +798,10 @@ def main() -> int:
                 logger.error("寫入 .env 失敗（%s）；資料庫已改用新金鑰加密。", exc)
                 logger.error(
                     "暫存檔 %s 仍保留新金鑰的 .env 內容，請勿刪除；"
-                    "資料庫已提交，唯一的新金鑰就在這份暫存檔與下面印出的值裡。",
+                    "資料庫已提交，唯一的新金鑰就在這份暫存檔裡，"
+                    "請手動把它的 SECRET_KEY 寫進 .env（backend 與 worker 共用）。",
                     staged_env,
                 )
-                logger.error(
-                    "請手動把下面這個值寫進 .env 的 SECRET_KEY（backend 與 worker 共用）："
-                )
-                logger.error("SECRET_KEY=%s", new_key)
                 return 1
         else:
             logger.warning(

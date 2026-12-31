@@ -332,61 +332,31 @@ async def test_generation_deadline_covers_prefill_and_stalled_body(
     monkeypatch, runtime, stream, phase
 ):
     admission, records = runtime
-
-    class FakeTime:
-        now = 1_000.0
-
-        @classmethod
-        def monotonic(cls) -> float:
-            return cls.now
-
-        @staticmethod
-        def time() -> float:
-            return time.time()
-
-    monkeypatch.setattr(relay, "time", FakeTime)
-    # 佇列的時鐘也要和期限用同一個假時鐘，否則放行時會拿真實時間比假期限。
-    admission.clock = FakeTime.monotonic
-    monkeypatch.setattr(relay, "AI_PROXY_GENERATION_TIMEOUT_SECONDS", 60.0)
+    # 用真實時鐘的 1 秒期限：上游永遠不返回時，要由期限主動中斷它，
+    # 不能靠假上游自己拋 TimeoutError 或假時鐘跳轉來製造到期。
+    monkeypatch.setattr(relay, "AI_PROXY_GENERATION_TIMEOUT_SECONDS", 1.0)
     attempts = []
-    stalled = asyncio.Event()
-    release = asyncio.Event()
 
     class Body(httpx.AsyncByteStream):
         async def __aiter__(self):
-            stalled.set()
-            await release.wait()
-            if stream:
-                # 放行後先送出一塊，讓下一輪的期限檢查有機會先觸發。
-                yield b"unused"
-            else:
-                raise TimeoutError
+            await asyncio.Event().wait()
+            yield b"unused"
 
     async def handle(req):
         attempts.append(req)
         if phase == "headers":
-            stalled.set()
-            await release.wait()
-            raise TimeoutError
+            # 標頭永遠不送出，期限要主動中斷這次呼叫。
+            await asyncio.Event().wait()
         return httpx.Response(200, request=req, stream=Body())
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
         req, _ = request()
-        task = asyncio.create_task(generation(req, stream=stream))
-        if stream and phase == "body":
-            # 標頭已收到才開始消費 body：先等回應，再等 body 卡住。
-            response = await asyncio.wait_for(task, 5)
-            consume_task = asyncio.create_task(consume(response, req))
-            await asyncio.wait_for(stalled.wait(), 5)
-            FakeTime.now += 61.0
-            release.set()
-            await asyncio.wait_for(consume_task, 5)
-        else:
-            await asyncio.wait_for(stalled.wait(), 5)
-            FakeTime.now += 61.0
-            release.set()
-            response = await asyncio.wait_for(task, 5)
+        response = await asyncio.wait_for(generation(req, stream=stream), 10)
+        if isinstance(response, relay.RelayStreamingResponse):
+            # 標頭已收到才開始消費 body；非串流與標頭卡住的案例
+            # generation 內部已送出錯誤回應，不必再消費一次。
+            await asyncio.wait_for(consume(response, req), 10)
         expected = 200 if stream and phase == "body" else 503
         assert response.status_code == expected
     assert len(attempts) == len(records) == 1
@@ -455,15 +425,15 @@ async def test_slow_usage_write_cannot_extend_request_deadline(monkeypatch, runt
     monkeypatch.setattr(relay, "time", FakeTime)
     # 佇列的時鐘也要和期限用同一個假時鐘，否則放行時會拿真實時間比假期限。
     admission.clock = FakeTime.monotonic
-    monkeypatch.setattr(relay, "AI_PROXY_REQUEST_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(relay, "AI_PROXY_REQUEST_TIMEOUT_SECONDS", 10.0)
 
     async def write(**kwargs):
         await release.wait()
         records.append(kwargs)
 
     async def handle(req):
-        # 上游處理耗掉 40 毫秒的期限預算，入帳前只剩 10 毫秒。
-        FakeTime.now += 0.04
+        # 上游處理耗掉 9 秒的期限預算，入帳前只剩 1 秒。
+        FakeTime.now += 9.0
         return httpx.Response(200, request=req, json={"model": "A"})
 
     monkeypatch.setattr(relay, "record_usage_in_threadpool", write)
@@ -472,7 +442,9 @@ async def test_slow_usage_write_cannot_extend_request_deadline(monkeypatch, runt
         req, _ = request()
         started = time.monotonic()
         response = await asyncio.wait_for(generation(req), 5)
-        assert time.monotonic() - started < 0.4
+        # 入帳等待上限是 min(2.0, 剩餘 1 秒)＝1 秒；若退化成固定 2 秒，
+        # 這裡會超過 1.8 秒而失敗。
+        assert time.monotonic() - started < 1.8
     assert response.status_code == 200 and not records
     release.set()
     await settle(lambda: len(records) == 1)

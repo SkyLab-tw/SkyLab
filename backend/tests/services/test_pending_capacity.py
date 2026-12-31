@@ -1380,6 +1380,46 @@ def test_preplace_storage_spec_change_drains_pool_when_full() -> None:
     assert nvme.avail_gb == 1000
 
 
+def test_preplace_storage_unmanaged_disk_pool_does_not_log_error(caplog) -> None:
+    """主磁碟在沒有納管的儲存上時，納管清單沒有這個 pool，不記誤導的 ERROR。"""
+    nvme = _pool("nvme", avail_gb=1000)
+    pools = {"pve1": [nvme]}
+
+    with caplog.at_level(logging.ERROR, logger=pending_capacity.__name__):
+        pending_capacity.preplace_storage(
+            pools,
+            [PendingMachine("pve1", 0, 0, 200, "vm", target_storage="unmanaged")],
+            disk_overcommit_ratio=1.0,
+            tuning=_tuning(),
+        )
+
+    assert not [
+        record for record in caplog.records if record.levelno == logging.ERROR
+    ]
+    assert nvme.avail_gb == 1000
+
+
+def test_preplace_storage_full_managed_pool_still_logs_error(caplog) -> None:
+    """納管的 pool 存在但放不下時，仍記 ERROR 並把該 pool 標記為已滿。"""
+    hdd = _pool("hdd", avail_gb=100)
+    pools = {"pve1": [hdd]}
+
+    with caplog.at_level(logging.ERROR, logger=pending_capacity.__name__):
+        pending_capacity.preplace_storage(
+            pools,
+            [PendingMachine("pve1", 0, 0, 200, "vm", target_storage="hdd")],
+            disk_overcommit_ratio=1.0,
+            tuning=_tuning(),
+        )
+
+    errors = [
+        record for record in caplog.records if record.levelno == logging.ERROR
+    ]
+    assert len(errors) == 1
+    assert "hdd" in errors[0].getMessage()
+    assert hdd.avail_gb == 0
+
+
 def test_preplace_storage_places_specified_pools_before_best_pick() -> None:
     """未指定儲存區的機器排在帳本前面時，也要先放顯卡搬移指定的 pool。"""
     nvme = _pool("nvme", avail_gb=100)

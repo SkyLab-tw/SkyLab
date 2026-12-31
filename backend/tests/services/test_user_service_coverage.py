@@ -310,7 +310,12 @@ def test_update_me_rolls_back_when_audit_fails(db: Session, broken_audit: None) 
     me = _user(db, full_name="Original Name")
     with pytest.raises(RuntimeError):
         svc.update_me(session=db, user_in=UserUpdateMe(full_name="Me"), current_user=me)
-    # 稽核失敗時交易必須回滾：姓名不能留下未稽核的變更
+    # 稽核失敗時交易必須回滾：姓名不能留下未稽核的變更。
+    # update_me 在寫稽核之前沒有 flush，姓名只是 session 裡未寫出的修改；
+    # 先 commit 再 expire_all 才能抓到拿掉 rollback 的情況：有 rollback 時
+    # 沒有東西可提交；沒有 rollback 時殘留的姓名修改會被提交，下面的斷言
+    # 就會失敗。
+    db.commit()
     db.expire_all()
     assert db.get(User, me.id).full_name == "Original Name"
 
@@ -1030,6 +1035,25 @@ def _subscriptions_of(db: Session, user_id: uuid.UUID) -> list[PushSubscription]
     return db.exec(
         select(PushSubscription).where(PushSubscription.user_id == user_id)
     ).all()
+
+
+def test_update_password_rejects_ldap_account_without_touching_credentials() -> None:
+    """LDAP 帳號的密碼歸目錄管：改密碼要直接拒絕，不動雜湊與 token_version。"""
+    user = User(
+        email="ldap@example.com",
+        hashed_password=get_password_hash("OldPassw0rd!"),
+        auth_source="ldap",
+        token_version=3,
+    )
+    with pytest.raises(BadRequestError):
+        svc.update_password(
+            session=None,  # type: ignore[arg-type]  # 檢查在開頭就擋下，不用到 session
+            current_password="OldPassw0rd!",
+            new_password=STRONG,
+            current_user=user,
+        )
+    assert verify_password("OldPassw0rd!", user.hashed_password)[0]
+    assert user.token_version == 3
 
 
 def test_update_password_deletes_push_subscriptions(db: Session) -> None:

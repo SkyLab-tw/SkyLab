@@ -241,3 +241,37 @@ def test_peer_policy_allows_listcomp_ping_argv_and_plain_command_in_other_functi
     result = check_peer_runtime_policy(_LISTCOMP_PEER_SCRIPT, _peer_snapshot())
 
     assert result["approved"] is True, result["issues"]
+
+
+_REWRITING_LISTCOMP_PEER_SCRIPT = """
+import json
+from pathlib import Path
+
+
+def _collect_0():
+    context = json.loads(Path("runtime_context.json").read_text())
+    peer = context["peers"]["web"]
+    resolution_status = peer["resolution_status"]
+    ip_address = peer["ip_address"]
+    if resolution_status != "ready":
+        return "unavailable"
+    argv = json.loads('["ping", "-c", "4", "{{peer.ip}}"]')
+    argv = [
+        ip_address
+        if value == "{{peer.ip}}"
+        else ("curl" if value == "ping" else value)
+        for value in argv
+    ]
+    if not command_available(argv[0]):
+        return None
+    return run_command(argv, 30)
+""".strip()
+
+
+def test_peer_policy_blocks_listcomp_that_rewrites_the_command() -> None:
+    """ListComp 的元素運算式改掉第一個元素時，不能沿用來源 argv 的
+    ping 登記；只接受把 {{peer.ip}} 換成 ip_address 的形狀。"""
+    result = check_peer_runtime_policy(_REWRITING_LISTCOMP_PEER_SCRIPT, _peer_snapshot())
+
+    assert result["approved"] is False
+    assert "peer IP 只能流入 ping argv，不得流向其他命令" in result["issues"]

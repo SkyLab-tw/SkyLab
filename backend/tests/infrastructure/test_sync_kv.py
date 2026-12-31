@@ -72,6 +72,21 @@ class _FakeRedis:
         yield from [k for k in self.data if k.startswith(prefix)]
 
 
+class _WriteBackRaceRedis(_FakeRedis):
+    """第一次成功寫入時先執行一次回呼，模擬寫回期間記憶體被更新。"""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        super().__init__(fail=fail)
+        self.on_first_set = None
+
+    def set(self, key: str, value: str, *, ex: int) -> None:
+        if self.on_first_set is not None:
+            callback = self.on_first_set
+            self.on_first_set = None
+            callback()
+        super().set(key, value, ex=ex)
+
+
 def test_memory_backend_when_redis_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(core_settings, "REDIS_ENABLED", False)
     kv = sync_kv.ExpiringKV("t", ttl_seconds=60)
@@ -325,3 +340,97 @@ def test_pop_approved_redis_keeps_pending_and_takes_approved_once(
     assert kv.pop_approved("approved") == {"token": "abc"}
     assert "kv:device:approved" not in fake.data
     assert kv.pop_approved("approved") is None
+
+
+def test_get_raises_unavailable_when_redis_read_fails_without_local_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redis 讀不到且本機沒有備援時，不可把讀取失敗當成 key 不存在。"""
+    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
+    fake = _FakeRedis()
+    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
+    monkeypatch.setattr(kv, "_redis", lambda: fake)
+    kv.set("code1", {"token": "abc"})
+
+    fake.fail = True
+    with pytest.raises(sync_kv.SyncKVUnavailableError):
+        kv.get("code1")
+
+    fake.fail = False
+    assert kv.get("code1") == {"token": "abc"}
+
+
+def test_compare_and_set_raises_unavailable_when_redis_write_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redis 可讀不可寫時，條件更新失敗不可當成比對失敗，也不留記憶體假成功。"""
+    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
+    fake = _FakeRedis()
+    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
+    monkeypatch.setattr(kv, "_redis", lambda: fake)
+    kv.set("code1", {"token": None, "created_at": 1.0})
+
+    fake.fail = True
+    with pytest.raises(sync_kv.SyncKVUnavailableError):
+        kv.compare_and_set(
+            "code1",
+            {"token": None, "created_at": 1.0},
+            {"token": "abc", "created_at": 1.0},
+        )
+    assert json.loads(fake.data["kv:device:code1"]) == {
+        "token": None,
+        "created_at": 1.0,
+    }
+
+    fake.fail = False
+    assert kv.compare_and_set(
+        "code1",
+        {"token": None, "created_at": 1.0},
+        {"token": "abc", "created_at": 1.0},
+    )
+
+
+def test_pop_approved_raises_unavailable_when_redis_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """取走已核准失敗時紀錄仍在，呼叫端要能區分這不是已取走或不存在。"""
+    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
+    fake = _FakeRedis()
+    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
+    monkeypatch.setattr(kv, "_redis", lambda: fake)
+    kv.set("code1", {"token": "abc"})
+
+    fake.fail = True
+    with pytest.raises(sync_kv.SyncKVUnavailableError):
+        kv.pop_approved("code1")
+    assert "kv:device:code1" in fake.data
+
+    fake.fail = False
+    assert kv.pop_approved("code1") == {"token": "abc"}
+    assert kv.pop_approved("code1") is None
+
+
+def test_write_back_keeps_newer_memory_value_updated_during_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """寫回期間記憶體被核准更新時，舊值寫進 Redis 也不可清掉較新的備援。"""
+    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
+    fake = _WriteBackRaceRedis(fail=True)
+    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
+    monkeypatch.setattr(kv, "_redis", lambda: fake)
+    kv.set("code1", {"token": None, "created_at": 1.0})  # 只落到記憶體
+
+    fake.fail = False
+    fake.on_first_set = lambda: kv._memory_compare_and_set(
+        "code1",
+        {"token": None, "created_at": 1.0},
+        {"token": "abc", "created_at": 1.0},
+        300,
+    )
+    # 第一次讀取回傳讀到的舊值，但寫回不可把核准覆蓋掉
+    assert kv.get("code1") == {"token": None, "created_at": 1.0}
+    assert kv.get("code1") == {"token": "abc", "created_at": 1.0}
+    assert json.loads(fake.data["kv:device:code1"]) == {
+        "token": "abc",
+        "created_at": 1.0,
+    }

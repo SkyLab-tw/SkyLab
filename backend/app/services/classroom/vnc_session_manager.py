@@ -23,7 +23,13 @@ import websockets
 
 from app.core.config import settings
 from app.core.i18n import t
-from app.exceptions import AppError, ConflictError, NotFoundError, ProxmoxError
+from app.exceptions import (
+    AppError,
+    BadRequestError,
+    ConflictError,
+    NotFoundError,
+    ProxmoxError,
+)
 from app.infrastructure.proxmox import open_vncwebsocket
 from app.infrastructure.vnc.handshake import (
     DownstreamSocket,
@@ -49,7 +55,8 @@ _KEYFRAME_MAX_AGE_SECONDS = 5.0
 # monitor session 最後一位訂閱者離開後，等這麼久沒人回來就收掉 session；
 # 控制者的連線全斷了也在這時候把控制權還給學生。留一段寬限給重新整理／斷線重連。
 _IDLE_GRACE_SECONDS = 30.0
-# keyframe 補差的位元組上限：超過就放棄快取，寧可向上游要一張新的完整畫面。
+# keyframe 與之後的補差加起來的位元組上限：超過就放棄快取，寧可向上游要一張新的完整畫面。
+# 上限是訂閱者佇列上限的一半，另一半留給握手期間廣播進來的訊息；
 # 預設約兩張 1080p 原始畫面（1920x1080x4），避免全螢幕影片把補差存成數百 MB。
 _KEYFRAME_DELTA_MAX_BYTES = 16 << 20
 # 訂閱者佇列的位元組上限：筆數上限擋不住少數大訊息，超過視為太慢而斷開。
@@ -192,7 +199,10 @@ class _SessionState:
         if len(self.keyframe_deltas) >= limit:
             self.drop_keyframe()
             return
-        if self.keyframe_deltas_bytes + len(message) > _KEYFRAME_DELTA_MAX_BYTES:
+        if (
+            len(self.keyframe) + self.keyframe_deltas_bytes + len(message)
+            > _KEYFRAME_DELTA_MAX_BYTES
+        ):
             self.drop_keyframe()
             return
         self.keyframe_deltas.append(message)
@@ -219,6 +229,25 @@ async def _send_upstream(state: _SessionState, data: bytes) -> None:
         await state.upstream.send(data)
 
 
+def _class_still_watchable(class_id: uuid.UUID) -> None:
+    """班級還在開課中才放行（須在 worker thread 執行）。
+
+    延遲 import：測試環境不一定有 DB 設定，而且開場檢查在
+    classroom_service，manager 只在連線完成後複查班級狀態。
+    """
+    from sqlmodel import Session
+
+    from app.core.db import engine
+    from app.models import TeachingClass, TeachingClassStatus
+
+    with Session(engine) as session:
+        teaching_class = session.get(TeachingClass, class_id)
+        if teaching_class is None:
+            raise NotFoundError(t("classroom.teaching_class_not_found"))
+        if teaching_class.status != TeachingClassStatus.active:
+            raise BadRequestError(t("vnc_session.class_no_longer_available"))
+
+
 SessionEndCallback = Callable[[ClassroomSession, str], Awaitable[None]]
 ControllerReleasedCallback = Callable[[ClassroomSession], Awaitable[None]]
 
@@ -235,6 +264,13 @@ class VncSessionManager:
         # start_session 時記下來，同步呼叫端才能把停止工作丟回同一個 loop，
         # 不要在另一個 loop 裡關閉綁在主 loop 上的連線。
         self._loop: asyncio.AbstractEventLoop | None = None
+        # 正在連上游、還沒放進 _sessions 的開始中的 session：session_id -> class_id。
+        # stop_sessions_for_class 在連線期間被呼叫時把這些標記為已失效，
+        # 連線完成後 start_session 在放進 _sessions 之前再確認一次；
+        # 標記過的不要放進 _sessions，否則封存途中開出的 session
+        # 會在封存完成之後還留在 _sessions 裡。
+        self._pending_starts: dict[str, uuid.UUID] = {}
+        self._invalidated_starts: set[str] = set()
 
     # ------------------------------------------------------------------
     # Session 生命週期
@@ -254,9 +290,11 @@ class VncSessionManager:
         session_id = uuid.uuid4().hex
         # 先佔位，避免並發 start 對同一 vmid 建出兩條上游連線
         self._vmid_index[vmid] = session_id
+        self._pending_starts[session_id] = class_id
         try:
             upstream, init = await self._connect_upstream(vmid)
         except AppError:
+            self._drop_pending_start(session_id)
             self._vmid_index.pop(vmid, None)
             raise
         except (
@@ -266,6 +304,7 @@ class VncSessionManager:
             websockets.WebSocketException,
             RfbStreamError,
         ) as exc:
+            self._drop_pending_start(session_id)
             self._vmid_index.pop(vmid, None)
             logger.error(
                 "Classroom session upstream connect failed for VM %s: %s", vmid, exc
@@ -276,7 +315,36 @@ class VncSessionManager:
         except BaseException:
             # 未預期的例外（包含取消）也要清掉佔位，否則這個 vmid 會
             # 永遠回 409 卻沒有任何 session 可以停；例外本身照原樣往外拋。
+            self._drop_pending_start(session_id)
             self._vmid_index.pop(vmid, None)
+            raise
+        self._pending_starts.pop(session_id, None)
+        # 連線完成、放進 _sessions 之前再確認一次：連線期間班級可能被
+        # 封存（stop_sessions_for_class 當時還看不到這個 session），
+        # 或開場時的權限檢查已經過時。確認不過就關掉剛開的上游並
+        # 回錯誤，不要把一個已經不該存在的 session 放進 _sessions。
+        try:
+            self._ensure_start_still_valid(session_id)
+            await self._recheck_class_still_watchable(class_id=class_id)
+        except AppError:
+            await self._discard_upstream(
+                upstream, vmid=vmid, session_id=session_id
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Classroom session %s start revalidation failed", session_id
+            )
+            await self._discard_upstream(
+                upstream, vmid=vmid, session_id=session_id
+            )
+            raise
+        except BaseException:
+            # 取消也要清掉佔位，否則這個 vmid 會永遠回 409 卻沒有任何 session
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._discard_upstream(
+                    upstream, vmid=vmid, session_id=session_id
+                )
             raise
         state = _SessionState(
             session_id=session_id,
@@ -295,6 +363,41 @@ class VncSessionManager:
             "Classroom session %s started (vmid=%s mode=%s)", session_id, vmid, mode.value
         )
         return state.snapshot()
+
+    def _drop_pending_start(self, session_id: str) -> None:
+        """開始中的 session 結束了（連線失敗或被取消），清掉 pending 與失效標記。"""
+        self._pending_starts.pop(session_id, None)
+        self._invalidated_starts.discard(session_id)
+
+    def _ensure_start_still_valid(self, session_id: str) -> None:
+        """連線期間這個班級的 session 被停掉過（例如封存），就不要放進 _sessions。"""
+        if session_id in self._invalidated_starts:
+            raise BadRequestError(t("vnc_session.class_no_longer_available"))
+
+    async def _recheck_class_still_watchable(self, *, class_id: uuid.UUID) -> None:
+        """連線完成、放進 _sessions 之前再確認一次班級還在開課中。
+
+        開場時的權限檢查在等 PVE 連線期間可能已經過時；查不到或不是
+        active 就擋下，查詢本身出錯也照樣擋下（呼叫端記 ERROR 後往外
+        拋），不能默默當成還能看。
+        """
+        await asyncio.to_thread(_class_still_watchable, class_id)
+
+    async def _discard_upstream(
+        self,
+        upstream: UpstreamConnection,
+        *,
+        vmid: int,
+        session_id: str,
+    ) -> None:
+        """複查不過：關掉剛開的上游、清掉佔位，不要留下沒有 session 的上游連線。"""
+        self._invalidated_starts.discard(session_id)
+        if self._vmid_index.get(vmid) == session_id:
+            self._vmid_index.pop(vmid, None)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(
+                upstream.close(), timeout=_CLOSE_TIMEOUT_SECONDS
+            )
 
     async def stop_session(self, session_id: str, *, reason: str = "ended") -> None:
         state = self._sessions.get(session_id)
@@ -317,6 +420,12 @@ class VncSessionManager:
             for state in list(self._sessions.values())
             if state.class_id == class_id
         ]
+        # 連線中的開始還不在 _sessions 裡，這裡看不到：標記起來，
+        # 連線完成後 start_session 會在放進 _sessions 之前確認並擋下，
+        # 不要讓封存途中開出的 session 在封存完成之後還留在 _sessions 裡
+        for pending_id, pending_class_id in list(self._pending_starts.items()):
+            if pending_class_id == class_id:
+                self._invalidated_starts.add(pending_id)
         for snapshot in targets:
             await self.stop_session(snapshot.id, reason=reason)
         return targets

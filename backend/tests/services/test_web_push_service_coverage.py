@@ -332,6 +332,28 @@ def test_process_user_pushes_job_transitions_and_reminders(
     assert state.reminders is not None
 
 
+def test_subscription_languages_skips_unreadable_language_and_logs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _BrokenSubscription:
+        @property
+        def language(self) -> str:
+            raise RuntimeError("detached")
+
+    exceptions: list[tuple[str, tuple[Any, ...]]] = []
+    monkeypatch.setattr(
+        web_push_service.logger,
+        "exception",
+        lambda msg, *a, **k: exceptions.append((msg, a)),
+    )
+    languages = web_push_service._subscription_languages(
+        [_BrokenSubscription(), _subscription(language="en")]
+    )
+    # 讀不到語言的那筆略過，不補預設語言；可讀的訂閱照常計入
+    assert languages == ["en"]
+    assert len(exceptions) == 1
+
+
 # ---------------------------------------------------------------- tick
 
 

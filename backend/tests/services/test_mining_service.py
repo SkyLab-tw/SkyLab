@@ -1410,30 +1410,34 @@ def test_respond_notify_failure_keeps_suspended_committed(
     pve_calls: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """通知拋錯時，暫停狀態已 commit，不會被回滾成 detected。"""
+    incident = _incident()
+    committed_statuses: list[MiningIncidentStatus] = []
 
-    class _CountingSession(_FakeSession):
-        def __init__(self) -> None:
-            super().__init__()
-            self.commits = 0
-
+    class _RecordingSession(_FakeSession):
         def commit(self) -> None:
-            self.commits += 1
+            committed_statuses.append(incident.status)
 
-    session = _CountingSession()
-    commits_at_notify: list[int] = []
+    session = _RecordingSession()
+    statuses_at_alert: list[MiningIncidentStatus] = []
+
+    def _create_alert(*_args: object, **_kwargs: object) -> bool:
+        # 建立告警之前，暫停狀態就必須已經 commit 一次：
+        # 只在告警之後才落地，告警或通知中途失敗仍可能把狀態回滾。
+        statuses_at_alert.extend(committed_statuses)
+        return True
 
     def _notify(*_args: object, **_kwargs: object) -> None:
-        commits_at_notify.append(session.commits)
         raise RuntimeError("smtp down")
 
+    monkeypatch.setattr(mining_service, "_create_alert_event", _create_alert)
     monkeypatch.setattr(mining_service, "_notify_incident", _notify)
-    incident = _incident()
     with pytest.raises(RuntimeError, match="smtp down"):
         mining_service.respond_to_incident(
             session, incident, _resource(), _config(), now=NOW
         )
     assert incident.status is MiningIncidentStatus.suspended
-    assert commits_at_notify and commits_at_notify[0] >= 1
+    assert MiningIncidentStatus.suspended in committed_statuses
+    assert MiningIncidentStatus.suspended in statuses_at_alert
 
 
 # ── L-637：對未暫停的 detected 事件停權也要停機 ────────────────────────────

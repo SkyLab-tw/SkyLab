@@ -420,6 +420,7 @@ async def test_teacher_judge_session_proposal_keeps_only_ready_changes(monkeypat
         rubric_available=True,
     )
 
+    assert "Web 服務回傳 200" in result.reply
     proposal = result.proposal
     assert proposal is not None
     assert len(proposal) == 1

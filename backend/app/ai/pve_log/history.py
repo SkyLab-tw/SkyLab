@@ -12,9 +12,10 @@ class PveHistoryValidationError(ValueError):
 
 
 _VALID_ROLES = frozenset({"system", "user", "assistant", "tool"})
-# 單一 user turn 內伺服器一輪就可能呼叫數十次工具（每輪一筆 assistant
-# 加上每個呼叫一筆 tool），前端只剩一輪時不會裁切；上限要容得下伺服器
-# 自己產生的一輪，必須與 schemas.ChatRequest.messages 的 max_length 同步。
+# 單一 user turn 內伺服器最多 6 輪工具呼叫、每輪最多 6 個呼叫
+# （每輪一筆 assistant 加上每個呼叫一筆 tool），一輪對話可能產生
+# 數十筆訊息；前端只剩一輪時不會裁切。上限要容得下伺服器自己
+# 產生的一輪，必須與 schemas.ChatRequest.messages 的 max_length 同步。
 _MAX_HISTORY_MESSAGES = 120
 _MAX_HISTORY_CHARS = 64 * 1024
 # 單一唯讀工具結果的上限。清單型工具（tool_pages）依這個數字自己分頁，

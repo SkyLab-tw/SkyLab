@@ -338,6 +338,10 @@ def test_session_create_request_validators() -> None:
         TeacherJudgeSessionCreateRequest(title="x")
     with pytest.raises(ValidationError):
         TeacherJudgeSessionCreateRequest(teaching_class_week_id=WEEK, title="  ")
+    with pytest.raises(ValidationError):
+        TeacherJudgeSessionCreateRequest(
+            teaching_class_week_id=WEEK, title="標題\x00"
+        )
     assert (
         TeacherJudgeSessionCreateRequest(teaching_class_week_id=WEEK, title="x", rubric_name=None).rubric_name
         is None
@@ -388,6 +392,8 @@ def test_session_update_request_title() -> None:
     assert TeacherJudgeSessionUpdateRequest(title=" t ").title == "t"
     with pytest.raises(ValidationError):
         TeacherJudgeSessionUpdateRequest(title="   ")
+    with pytest.raises(ValidationError):
+        TeacherJudgeSessionUpdateRequest(title="標題\x00")
 
 
 def test_script_update_request_name() -> None:
@@ -401,6 +407,8 @@ def test_fork_request_title() -> None:
     assert TeacherJudgeSessionForkRequest(title=" f ", teaching_class_week_id=WEEK).title == "f"
     with pytest.raises(ValidationError):
         TeacherJudgeSessionForkRequest(title="   ", teaching_class_week_id=WEEK)
+    with pytest.raises(ValidationError):
+        TeacherJudgeSessionForkRequest(title="標題\x00", teaching_class_week_id=WEEK)
     # 複製一定要指定目標週次
     with pytest.raises(ValidationError):
         TeacherJudgeSessionForkRequest(title="f")

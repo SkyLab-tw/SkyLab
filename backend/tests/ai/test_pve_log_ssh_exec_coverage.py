@@ -53,15 +53,6 @@ class _Session:
         return False
 
 
-class _Stream:
-    def __init__(self, chunks: list[Any], exit_code: int = 0) -> None:
-        self._chunks = list(chunks)
-        self.channel = SimpleNamespace(recv_exit_status=lambda: exit_code)
-
-    def read(self, _size: int) -> Any:
-        return self._chunks.pop(0) if self._chunks else b""
-
-
 class _FakeChannel:
     """paramiko channel 替身：stdout／stderr 共用同一條 channel。"""
 
@@ -193,20 +184,30 @@ def test_store_helpers_and_expiry(monkeypatch) -> None:
 # ── 讀取與 probe 批次 ────────────────────────────────────────────────────
 
 
-def test_read_limited_keeps_partial_chunk_and_drains_rest() -> None:
-    text, truncated = ssh_mod._read_limited(_Stream([b"abcdef", "gh", b"ij"]), 4)
-    assert text == "abcd"
-    assert truncated is True
+def test_collect_interleaved_keeps_partial_chunk_and_drains_rest() -> None:
+    channel = _FakeChannel([b"abcdef", b"gh", b"ij"], [], exit_code=0)
+    out, out_truncated, err, err_truncated = ssh_mod._collect_interleaved(
+        SimpleNamespace(channel=channel),
+        SimpleNamespace(channel=channel),
+        max_bytes=4,
+        deadline=ssh_mod.time.monotonic() + 5,
+    )
+    assert (out, out_truncated) == ("abcd", True)
+    assert (err, err_truncated) == ("", False)
 
 
-def test_read_limited_decodes_utf8_split_across_chunks() -> None:
+def test_collect_interleaved_decodes_utf8_split_across_chunks() -> None:
     # 中（e4 b8 ad）與文（e6 96 87）分別切在兩個 chunk 之間：
     # 逐塊 decode 會變成 U+FFFD，累積位元組後一次解碼應完整還原。
-    text, truncated = ssh_mod._read_limited(
-        _Stream([b"\xe4\xb8", b"\xad\xe6\x96\x87"]), 64
+    channel = _FakeChannel([b"\xe4\xb8", b"\xad\xe6\x96\x87"], [], exit_code=0)
+    out, out_truncated, err, err_truncated = ssh_mod._collect_interleaved(
+        SimpleNamespace(channel=channel),
+        SimpleNamespace(channel=channel),
+        max_bytes=64,
+        deadline=ssh_mod.time.monotonic() + 5,
     )
-    assert text == "中文"
-    assert truncated is False
+    assert (out, out_truncated) == ("中文", False)
+    assert (err, err_truncated) == ("", False)
 
 
 def test_collect_interleaved_reads_both_streams_and_truncates() -> None:
@@ -941,3 +942,180 @@ def test_resolve_vm_info_sync_ends_read_transaction_before_live_ip_lookup(
         assert cached == [(101, "10.0.0.9")]
     finally:
         session.close()
+
+
+# ── 待確認帳號與實際登入帳號一致 ────────────────────────────────────────
+
+
+async def test_pending_resolves_default_user_before_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        ssh_mod, "_resolve_guest_ssh_user", lambda _vmid: "student"
+    )
+    monkeypatch.setattr(ssh_mod, "_log_ssh_audit", lambda **_kwargs: None)
+
+    result = await ssh_mod.ssh_exec(
+        SSHExecRequest(vmid=101, command="ls", require_confirm=True)
+    )
+
+    assert result.pending is True
+    assert result.ssh_user == "student"
+    assert result.confirm_token
+    entry = ssh_mod._pending_store[result.confirm_token]
+    assert entry["request"].ssh_user == "student"
+    assert entry["requested_ssh_user"] == "root"
+    assert entry["ssh_user_auto_resolved"] is True
+
+
+async def test_pending_keeps_explicit_user_without_resolving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_resolve(_vmid: int) -> str:
+        raise AssertionError("明確指定的帳號不該重新解析")
+
+    monkeypatch.setattr(ssh_mod, "_resolve_guest_ssh_user", fail_resolve)
+    monkeypatch.setattr(ssh_mod, "_log_ssh_audit", lambda **_kwargs: None)
+
+    result = await ssh_mod.ssh_exec(
+        SSHExecRequest(
+            vmid=101, command="ls", ssh_user="alice", require_confirm=True
+        )
+    )
+
+    assert result.pending is True
+    assert result.ssh_user == "alice"
+    entry = ssh_mod._pending_store[result.confirm_token]
+    assert entry["ssh_user_auto_resolved"] is False
+
+
+async def test_pending_resolution_failure_does_not_store_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(_vmid: int) -> str:
+        raise RuntimeError("no ciuser")
+
+    monkeypatch.setattr(ssh_mod, "_resolve_guest_ssh_user", broken)
+    monkeypatch.setattr(ssh_mod, "_log_ssh_audit", lambda **_kwargs: None)
+
+    result = await ssh_mod.ssh_exec(
+        SSHExecRequest(vmid=101, command="ls", require_confirm=True)
+    )
+
+    assert result.pending is False
+    assert result.confirm_token is None
+    assert result.error == "no ciuser"
+    assert ssh_mod._pending_store == {}
+
+
+async def test_confirm_with_changed_user_does_not_execute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current_user = {"name": "student"}
+    monkeypatch.setattr(
+        ssh_mod, "_resolve_guest_ssh_user", lambda _vmid: current_user["name"]
+    )
+    monkeypatch.setattr(ssh_mod, "_log_ssh_audit", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        ssh_mod,
+        "_ssh_exec_sync",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("帳號已變更時不該執行指令")
+        ),
+    )
+
+    pending = await ssh_mod.ssh_exec(
+        SSHExecRequest(vmid=101, command="ls", require_confirm=True)
+    )
+    assert pending.ssh_user == "student"
+
+    current_user["name"] = "other"
+    result = await ssh_mod.confirm_exec(
+        SSHConfirmRequest(token=pending.confirm_token, approved=True)
+    )
+
+    assert result.exit_code is None
+    assert result.error == ssh_mod.t("pveLog.sshUserChangedReconfirm")
+    assert result.ssh_user == "student"
+
+
+async def test_confirm_with_same_resolved_user_executes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        ssh_mod, "_resolve_guest_ssh_user", lambda _vmid: "student"
+    )
+
+    async def resolved(_vmid: int, *, session: Any) -> tuple[str, str]:
+        del session
+        return "10.0.0.7", "key"
+
+    monkeypatch.setattr(ssh_mod, "_resolve_vm_credentials", resolved)
+    monkeypatch.setattr(ssh_mod, "_log_ssh_audit", lambda **_kwargs: None)
+    seen_usernames: list[str] = []
+
+    def client_factory(
+        host: str, port: int, username: str, _key: str, *, timeout: int
+    ) -> _Client:
+        del host, port, _key, timeout
+        seen_usernames.append(username)
+        return _Client({"ls": ([b"ok"], [], 0)})
+
+    monkeypatch.setattr(ssh_mod, "create_key_client", client_factory)
+
+    pending = await ssh_mod.ssh_exec(
+        SSHExecRequest(vmid=101, command="ls", require_confirm=True)
+    )
+    result = await ssh_mod.confirm_exec(
+        SSHConfirmRequest(token=pending.confirm_token, approved=True)
+    )
+
+    assert result.exit_code == 0
+    assert result.ssh_user == "student"
+    assert seen_usernames == ["student"]
+
+
+async def test_confirm_does_not_reresolve_default_resolved_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 解析出的帳號仍等於預設帳號（LXC 的 root）時，確認通過後
+    # 執行不得再解析一次，否則可能換成確認過以外的帳號。
+    resolved_users = iter(["root", "root", "other"])
+    resolve_calls: list[int] = []
+
+    def resolve(_vmid: int) -> str:
+        resolve_calls.append(_vmid)
+        return next(resolved_users)
+
+    monkeypatch.setattr(ssh_mod, "_resolve_guest_ssh_user", resolve)
+
+    async def resolved(_vmid: int, *, session: Any) -> tuple[str, str]:
+        del session
+        return "10.0.0.7", "key"
+
+    monkeypatch.setattr(ssh_mod, "_resolve_vm_credentials", resolved)
+    monkeypatch.setattr(ssh_mod, "_log_ssh_audit", lambda **_kwargs: None)
+    seen_usernames: list[str] = []
+
+    def client_factory(
+        host: str, port: int, username: str, _key: str, *, timeout: int
+    ) -> _Client:
+        del host, port, _key, timeout
+        seen_usernames.append(username)
+        return _Client({"ls": ([b"ok"], [], 0)})
+
+    monkeypatch.setattr(ssh_mod, "create_key_client", client_factory)
+
+    pending = await ssh_mod.ssh_exec(
+        SSHExecRequest(vmid=101, command="ls", require_confirm=True)
+    )
+    assert pending.ssh_user == "root"
+    result = await ssh_mod.confirm_exec(
+        SSHConfirmRequest(token=pending.confirm_token, approved=True)
+    )
+
+    assert result.exit_code == 0
+    assert result.ssh_user == "root"
+    assert seen_usernames == ["root"]
+    # 只解析待確認與確認重新比對兩次，不多解析一次。
+    assert len(resolve_calls) == 2

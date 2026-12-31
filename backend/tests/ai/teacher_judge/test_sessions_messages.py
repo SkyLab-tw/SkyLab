@@ -289,6 +289,8 @@ async def test_message_does_not_enable_script_creation_workflow(
         "analysis_revision",
         "rubric_available",
     }
+    # 一般對話的回覆不可帶任何觸發腳本製作的動作欄位。
+    assert set(result.assistant_message.metadata_json) == {"metrics"}
     assert db.exec(select(TeacherJudgeScriptArtifact)).all() == []
 
 

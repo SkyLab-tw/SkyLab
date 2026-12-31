@@ -76,8 +76,10 @@ def read_registration_policy(session: SessionDep) -> Any:
 def write_registration_policy(
     session: SessionDep, body: RegistrationPolicyUpdate, current_user: AdminUser
 ) -> Any:
-    # 先把舊值快照下來：update_policy 會改寫同一列，事後再讀就拿不到舊值
-    before = registration_policy_service.get_policy(session)
+    # 先把資料庫存的舊值快照下來：update_policy 會改寫同一列，事後再讀就
+    # 拿不到舊值；用 get_policy 會把前提不成立時遮罩成關閉的 signup_enabled
+    # 當成舊值，稽核就看不到存檔值與新值的實際差異。
+    before = registration_policy_service.get_stored_policy(session)
     before_values = {
         key: getattr(before, key)
         for key in (

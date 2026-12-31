@@ -1,3 +1,4 @@
+import logging
 import secrets
 import warnings
 from typing import Annotated, Any, Literal
@@ -15,6 +16,8 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing_extensions import Self
+
+logger = logging.getLogger(__name__)
 
 
 def parse_cors(v: Any) -> list[str] | str:
@@ -86,8 +89,9 @@ class Settings(BaseSettings):
     # Production should keep this disabled so public keys remain account-bound.
     WIREGUARD_ALLOW_INACTIVE_PEER_TRANSFER: bool = False
     # Required on purpose: silently defaulting to "local" would relax
-    # production-only checks (docs exposure, Redis fail-open) in a
-    # deployment that merely forgot to set this variable.
+    # the default-secret checks (warn instead of failing startup), let
+    # Redis failures fail open, and expose /docs in a deployment that
+    # merely forgot to set this variable.
     ENVIRONMENT: Literal["local", "staging", "production"]
     ENABLE_SIGNUP: bool = True
 
@@ -229,7 +233,20 @@ class Settings(BaseSettings):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def emails_enabled(self) -> bool:
+        # MailCatcher 只供本機開發：非 local 環境沿用範本的 mailcatcher
+        # 視同未設定真正的郵件伺服器，不可誤判為已啟用寄信。
+        if self.ENVIRONMENT != "local" and self.SMTP_HOST == "mailcatcher":
+            return False
         return bool(self.SMTP_HOST and self.EMAILS_FROM_EMAIL)
+
+    @model_validator(mode="after")
+    def _warn_mailcatcher_outside_local(self) -> Self:
+        if self.ENVIRONMENT != "local" and self.SMTP_HOST == "mailcatcher":
+            logger.warning(
+                "SMTP_HOST is set to mailcatcher outside the local environment; "
+                "outgoing mail is disabled. Set a real SMTP server to send mail."
+            )
+        return self
 
     EMAIL_TEST_USER: EmailStr = "test@example.com"
     FIRST_SUPERUSER: EmailStr

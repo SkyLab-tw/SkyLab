@@ -55,11 +55,22 @@ _email_backoff_attempts: dict[int, int] = {}
 # 本輪 process_ttl_lifecycle 或 process_idle_detection 是否已遇到連線類
 # 寄信錯誤；遇到後這一輪剩下的機器先不寄信，避免逐台等逾時。
 _email_connection_error_seen = False
-_CONNECTION_EMAIL_ERRORS = (
-    OSError,
-    smtplib.SMTPServerDisconnected,
-    smtplib.SMTPConnectError,
-)
+
+
+def _is_connection_email_error(exc: Exception) -> bool:
+    """寄信例外是否代表連線本身壞了，值得讓這一輪剩下的機器都不寄。
+
+    ``smtplib.SMTPException`` 是 ``OSError`` 的子類別，所以不能只用
+    ``isinstance(exc, OSError)``：像 ``SMTPDataError`` 這類只跟單一封信
+    有關的錯誤不該停掉整輪，其餘的 SMTP 例外同理。連線類的只有
+    ``SMTPServerDisconnected`` 與 ``SMTPConnectError``，以及非 SMTP 的
+    ``OSError``（例如連線被拒）。
+    """
+    if isinstance(exc, (smtplib.SMTPServerDisconnected, smtplib.SMTPConnectError)):
+        return True
+    if isinstance(exc, smtplib.SMTPException):
+        return False
+    return isinstance(exc, OSError)
 
 
 def _utc_now() -> datetime:
@@ -146,7 +157,7 @@ def _send_owner_email(
         _record_email_backoff(resource.vmid, now)
         return False
     except Exception as exc:
-        if isinstance(exc, _CONNECTION_EMAIL_ERRORS):
+        if _is_connection_email_error(exc):
             _email_connection_error_seen = True
         logger.error(
             "Failed to send lifecycle email for vmid=%s to %s",
@@ -219,11 +230,17 @@ def _apply_restored_notice(
 
 
 def _apply_ttl_stop(
-    session: Session, resource: Resource, now: datetime, *, suppress: bool = False
+    session: Session,
+    resource: Resource,
+    now: datetime,
+    *,
+    is_running: bool = True,
+    suppress: bool = False,
 ) -> None:
-    # 已排程過同因關機就不重排（等待 process_auto_stops 執行），但上一輪
-    # 寄信失敗時通知時間戳沒寫，仍要重試寄信；寄出成功後才不會再寄。
-    if not (
+    # 已停著的機器不需要再排關機；已排程過同因關機就不重排（等待
+    # process_auto_stops 執行），但上一輪寄信失敗時通知時間戳沒寫，
+    # 仍要重試寄信；寄出成功後才不會再寄。
+    if is_running and not (
         resource.auto_stop_reason == "ttl_expired" and resource.auto_stop_at is not None
     ):
         resource_repo.set_auto_stop(
@@ -236,24 +253,40 @@ def _apply_ttl_stop(
     # process_auto_stops 會把排程留到確認機器已停止（或關機後又被開回來）才清掉，
     # guest 不理 ACPI 時會在寬限期後強制斷電；之後機器若又被開起來且仍過期，
     # 會再走到這裡重排關機，但同一次到期只寄一封信
+    if is_running:
+        subject = f"[SkyLab] 資源 VMID {resource.vmid} 已到期，將自動關機"
+        html = (
+            f"<p>您的資源（VMID {resource.vmid}）已於 "
+            f"{resource.expiry_date} 到期，系統即將自動關機。</p>"
+            "<p>寬限期過後資源將被刪除，請儘速備份需要的資料。</p>"
+            f"{_restored_deadline_html(resource, now)}"
+        )
+    else:
+        # 已停著就不要說系統即將關機：這封信只是通知已到期，
+        # 寬限期從這封信寄出起算（刪除時也要過到期日加寬限期）
+        subject = f"[SkyLab] 資源 VMID {resource.vmid} 已到期，將在寬限期後刪除"
+        html = (
+            f"<p>您的資源（VMID {resource.vmid}）已於 "
+            f"{resource.expiry_date} 到期，目前已停止。</p>"
+            "<p>寬限期過後資源將被刪除，請儘速備份需要的資料。</p>"
+            f"{_restored_deadline_html(resource, now)}"
+        )
     if ttl_stop_email_due(
         expiry_date=resource.expiry_date,
         expiry_notified_at=resource.expiry_notified_at,
     ) and _send_owner_email(
         resource,
-        f"[SkyLab] 資源 VMID {resource.vmid} 已到期，將自動關機",
-        (
-            f"<p>您的資源（VMID {resource.vmid}）已於 "
-            f"{resource.expiry_date} 到期，系統即將自動關機。</p>"
-            "<p>寬限期過後資源將被刪除，請儘速備份需要的資料。</p>"
-            f"{_restored_deadline_html(resource, now)}"
-        ),
+        subject,
+        html,
         now,
         suppress=suppress,
     ):
         resource.expiry_notified_at = now
         session.add(resource)
-    logger.info("TTL expiry auto-stop scheduled for vmid=%s", resource.vmid)
+    if is_running:
+        logger.info("TTL expiry auto-stop scheduled for vmid=%s", resource.vmid)
+    else:
+        logger.info("TTL expiry: vmid=%s already stopped", resource.vmid)
 
 
 def _apply_ttl_delete(
@@ -481,7 +514,11 @@ def process_ttl_lifecycle() -> int:
                     )
                 elif action is TtlAction.stop:
                     _apply_ttl_stop(
-                        session, resource, now, suppress=_email_connection_error_seen
+                        session,
+                        resource,
+                        now,
+                        is_running=is_running,
+                        suppress=_email_connection_error_seen,
                     )
                 elif action is TtlAction.restored_notice:
                     _apply_restored_notice(

@@ -1,9 +1,11 @@
 """website/scripts/generate.mjs 的回歸測試：
 
-- L-003：註解裡以「變數=」開頭的說明句不應被當成變數（例如 Turnstile
-  段落的 ENABLE_SIGNUP 必填條件），且同名變數重複出現要讓產生失敗。
-- L-004：行尾的「 # 註解」不應進範本值，要併入說明。
-- L-899：changelog 要列出 security 與 revert 前綴，並各有分類。
+- 以 NAME= 開頭的說明句不是變數：註解裡以「變數=」開頭的說明句不應被
+  當成變數（例如 Turnstile 段落的 ENABLE_SIGNUP 必填條件），且同名變數
+  重複出現要讓產生失敗。
+- 行尾註解不算範本值：行尾的「 # 註解」不應進範本值，要併入說明。
+- 變更紀錄列出安全修復與撤回：changelog 要列出 security 與 revert
+  前綴，並各有分類。
 
 generate.mjs 是 ESM 產生腳本，這裡用 Node 匯入它匯出的純函式驗證行為；
 匯入不應觸發產生（main 守衛），另有一個測試把腳本複製到臨時目錄直接
@@ -17,6 +19,8 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 GENERATE = ROOT / "website" / "scripts" / "generate.mjs"
@@ -69,7 +73,7 @@ def _vars(sections: object) -> list[dict]:
     return sections[0]["vars"]  # type: ignore[index]
 
 
-# ── L-003 ────────────────────────────────────────────────────────────────────
+# ── 以 NAME= 開頭的說明句不是變數 ──────────────────────────────────────────────
 
 
 def test_comment_sentence_starting_with_assignment_is_description() -> None:
@@ -123,7 +127,7 @@ def test_real_env_example_has_no_duplicate_and_turnstile_keeps_requirement() -> 
     assert "同一把受限 service key" in by_name["LITELLM_SERVICE_API_KEY"]["description"]
 
 
-# ── L-004 ────────────────────────────────────────────────────────────────────
+# ── 行尾註解不算範本值 ──────────────────────────────────────────────────────────
 
 
 def test_trailing_comment_is_not_part_of_template_value() -> None:
@@ -159,7 +163,7 @@ def test_commented_value_with_trailing_comment_stays_a_variable() -> None:
     assert "行尾註解" in vars_[0]["description"]
 
 
-# ── L-899 ────────────────────────────────────────────────────────────────────
+# ── 變更紀錄列出安全修復與撤回 ───────────────────────────────────────────────────
 
 
 COMMITS = [
@@ -244,12 +248,56 @@ def test_running_generate_as_main_produces_fixed_environment_page(tmp_path: Path
     assert "同一把受限 service key" in page
 
 
+def test_running_generate_via_symlinked_checkout_produces_pages(tmp_path: Path) -> None:
+    # checkout 透過符號連結存取時，argv[1] 與 import.meta.url 的路徑不同；
+    # 主程式守衛要比對解析過符號連結的路徑，否則靜默不產生任何頁面。
+    real_root = tmp_path / "real"
+    script_dir = real_root / "website" / "scripts"
+    script_dir.mkdir(parents=True)
+    shutil.copy(GENERATE, script_dir / "generate.mjs")
+    (real_root / ".env.example").write_text("# 【1】必改\nFOO=bar\n", encoding="utf-8")
+    link_root = tmp_path / "link"
+    node = shutil.which("node")
+    assert node
+    # Windows 上用 junction 建立連結不需要管理員權限（symlink_to 會被拒絕）；
+    # Node 在其他平台會把 'junction' 當一般符號連結處理。
+    created = subprocess.run(
+        [
+            node,
+            "-e",
+            "require('node:fs').symlinkSync("
+            + json.dumps(str(real_root))
+            + ", "
+            + json.dumps(str(link_root))
+            + ", 'junction')",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    if created.returncode != 0:
+        pytest.skip(f"無法建立符號連結：{created.stderr.strip()}")
+    result = subprocess.run(
+        [node, str(link_root / "website" / "scripts" / "generate.mjs")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        cwd=str(tmp_path),
+    )
+    assert result.returncode == 0, result.stderr
+    page = (real_root / "website" / "operations" / "environment.md").read_text(encoding="utf-8")
+    assert "`FOO`" in page
+
+
 # ── 真實 .env.example 的內容約束 ─────────────────────────────────────────────
 #
 # 範本是新部署者的第一份文件：開頭步驟少了 LiteLLM 的 .env 或 --scale
 # litellm=0，照做 compose 就直接中止；FRONTEND_HOST 預設 5173 在 compose 裡
-# 只有靜態前端、沒有 /api 代理，信件連結與桌面端裝置登入都會失敗；SMTP_PORT
-# 與 SMTP_TLS 若寫死，留空 SMTP_HOST 時會連到 MailCatcher 的 587 並要求 TLS。
+# 只有靜態前端、沒有 /api 代理，信件連結與桌面端裝置登入都會失敗；SMTP 五個
+# 值範本預設指本機 MailCatcher（1025、明文），正式環境要一起換成真正的郵件
+# 伺服器；留空 SMTP_HOST 時平台不寄信，compose 不會補 MailCatcher 的預設值。
 
 
 def _env_example_text() -> str:
@@ -277,10 +325,40 @@ def test_env_example_frontend_host_points_at_nginx_entrypoint() -> None:
     assert values["FRONTEND_HOST"] == "http://localhost:8082"
 
 
-def test_env_example_smtp_port_and_tls_left_to_compose_defaults() -> None:
+def _compose_defaults() -> dict[str, str]:
+    """docker-compose.yml 的 x-backend-env 裡 `${VAR:-預設}` 的預設值。"""
+    text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    defaults: dict[str, str] = {}
+    # SMTP_SSL 不在 x-backend-env 裡，靠 env_file 的 .env 值傳入後端。
+    for name in ("SMTP_HOST", "SMTP_PORT", "SMTP_TLS", "EMAILS_FROM_EMAIL"):
+        pattern = r"^\s*" + name + r": \$\{" + name + r":-([^}]*)\}"
+        match = re.search(pattern, text, re.MULTILINE)
+        assert match is not None, f"docker-compose.yml 找不到 {name} 的預設值"
+        defaults[name] = match.group(1)
+    return defaults
+
+
+def _effective_value(values: dict[str, str], defaults: dict[str, str], name: str) -> str:
+    """compose 的 `${VAR:-預設}`：範本值非空時用範本值，否則用 compose 預設。"""
+    value = values.get(name, "")
+    return value if value != "" else defaults[name]
+
+
+def test_env_example_smtp_resolves_to_local_mailcatcher_through_compose() -> None:
+    values = _active_values(_env_example_text())
+    defaults = _compose_defaults()
+    assert _effective_value(values, defaults, "SMTP_HOST") == "mailcatcher"
+    assert _effective_value(values, defaults, "SMTP_PORT") == "1025"
+    assert _effective_value(values, defaults, "SMTP_TLS").lower() == "false"
+    assert values["SMTP_SSL"].lower() == "false"
+    assert _effective_value(values, defaults, "EMAILS_FROM_EMAIL") != ""
+
+
+def test_env_example_documents_ssh_known_hosts_file_for_shared_deployments() -> None:
     text = _env_example_text()
-    values = _active_values(text)
-    assert values["SMTP_HOST"] == ""
-    for name in ("SMTP_PORT", "SMTP_TLS", "SMTP_SSL"):
-        assert name not in values, f"{name} 不應有啟用的範本值"
-        assert f"# {name}=" in text, f"{name} 應保留註解範例"
+    section = text.split("# 【10】", 1)[1].split("# 【11】", 1)[0]
+    assert "# SSH_KNOWN_HOSTS_FILE=" in section
+    assert "SSH_KNOWN_HOSTS_FILE" not in _active_values(section)
+    assert "multi-host" in section
+    assert "do not share /app/data" in section
+    assert "must point at the same file" in section

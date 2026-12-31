@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from app.domain.placement.models import PlacementTuning, WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity, PlacementRequest
@@ -309,6 +310,51 @@ def test_assess_request_window_carries_window(monkeypatch) -> None:
     assert captured["request"].gpu_mapping_id == "gpu-a"
     assert captured["request"].window_start == start
     assert captured["request"].window_end == end
+
+
+def test_availability_request_carries_gpu_profile_from_schema() -> None:
+    """月曆請求帶的 vGPU 規格要直接進選點請求，不必經顯式參數補送。"""
+    request_in = VMRequestAvailabilityRequest(
+        resource_type="vm",
+        gpu_mapping_id="gpu-a",
+        gpu_mdev_profile="nvidia-1436",
+    )
+    placement_request = svc._to_placement_request(request_in)
+    assert placement_request.gpu_mapping_id == "gpu-a"
+    assert placement_request.gpu_mdev_profile == "nvidia-1436"
+
+    plain = svc._to_placement_request(
+        VMRequestAvailabilityRequest(resource_type="vm", gpu_mapping_id="gpu-a")
+    )
+    assert plain.gpu_mdev_profile is None
+
+
+def test_availability_schemas_reject_overlong_gpu_profile() -> None:
+    """規格長度上限與建立申請單的同名欄位相同（64 字元）。"""
+    with pytest.raises(ValidationError):
+        VMRequestAvailabilityRequest(gpu_mdev_profile="n" * 65)
+    with pytest.raises(ValidationError):
+        VMRequestWindowAvailabilityRequest(
+            start_at=_FROZEN_NOW_UTC, gpu_mdev_profile="n" * 65
+        )
+
+
+def test_assess_request_window_carries_gpu_profile(monkeypatch) -> None:
+    start = _FROZEN_NOW_UTC.replace(microsecond=0) + timedelta(hours=1)
+    end = start + timedelta(hours=3)
+    captured = _capture_selection(monkeypatch)
+    svc.assess_request_window(
+        session=None,
+        current_user=None,
+        request_in=_window_request(
+            start,
+            end,
+            gpu_mapping_id="gpu-a",
+            gpu_mdev_profile="nvidia-1436",
+        ),
+    )
+    assert captured["request"].gpu_mapping_id == "gpu-a"
+    assert captured["request"].gpu_mdev_profile == "nvidia-1436"
 
 
 def test_assess_request_window_open_ended(monkeypatch) -> None:

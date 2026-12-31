@@ -96,7 +96,7 @@ from app.infrastructure.ai.model_adapter import adapt_chat_request  # noqa: E402
 from app.infrastructure.ai.model_capabilities import ModelCapabilityError  # noqa: E402
 from app.infrastructure.ai.vllm_client import (  # noqa: E402
     VLLMClient,
-    VLLMEmptyContentError,  # noqa: F401  # 供離線測試以 runner.VLLMEmptyContentError 取用
+    VLLMEmptyContentError,
     VLLMProfileError,
     VLLMRequestProfile,
     validate_request_profile,
@@ -639,6 +639,9 @@ def _message_output(response: dict[str, Any]) -> dict[str, Any]:
             or message.get("reasoning_content")
             or (type(reasoning_tokens) is int and reasoning_tokens > 0)
         ),
+        # 上游沒回推理 token 數時 reasoning_detected 只是 False，
+        # 和回報 0 分不開；另外記有沒有回報，才能在報告裡標出無法判斷。
+        "reasoning_tokens_reported": type(reasoning_tokens) is int,
         "usage": usage,
     }
 
@@ -901,6 +904,10 @@ async def _run_assistant(case: ProbeCase) -> dict[str, Any]:
                 bool(item.get("reasoning_detected", item.get("reasoning_present")))
                 for item in rounds
             ],
+            # 有幾輪上游沒回推理 token 數，那幾輪的 False 只是無法判斷
+            "reasoning_tokens_unreported": sum(
+                1 for item in rounds if not item.get("reasoning_tokens_reported")
+            ),
         },
         "adherence": adherence,
         "final": {
@@ -1046,6 +1053,16 @@ def _judge(
     text = final["text"]
     if model is not None and not layers["deterministic"]:
         add("not_truncated", model["finish_reason"] != "length")
+
+        def _unreported_note() -> str:
+            count = model.get("reasoning_tokens_unreported")
+            if type(count) is int and count > 0:
+                return f"{count} 輪未回報推理 token 數，無法判斷是否有推理"
+            # 單輪路徑的 model 直接來自 _message_output，沒有彙總欄位
+            if "reasoning_tokens_reported" in model and not model["reasoning_tokens_reported"]:
+                return "1 輪未回報推理 token 數，無法判斷是否有推理"
+            return ""
+
         if case.service == "assistant" and (
             assistant_thinking or system_ai_config.assistant.thinking
         ) == "none":
@@ -1058,16 +1075,18 @@ def _judge(
             add(
                 "reasoning_not_exposed",
                 not any(rounds),
-                f"reasoning_rounds={list(rounds)}",
+                f"reasoning_rounds={list(rounds)}"
+                + (f"；{_unreported_note()}" if _unreported_note() else ""),
             )
         elif case.service == "assistant" or reasoning_expected:
             # 助手照設定推理、思考路由的模型每次都推理；不可以的是推理文字
             # 漏進使用者看到的回答
-            add("reasoning_not_exposed", not _THINK_TAG.search(text))
+            add("reasoning_not_exposed", not _THINK_TAG.search(text), _unreported_note())
         else:
             add(
                 "reasoning_not_exposed",
                 not model.get("reasoning_detected", model["reasoning_present"]),
+                _unreported_note(),
             )
     calls = _tool_calls(final["tool_calls"])
     names = [call["tool"] for call in calls]

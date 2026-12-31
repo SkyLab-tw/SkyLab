@@ -557,6 +557,23 @@ def _no_gpu_attachment_pve_lookup(
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_classroom_start_recheck(monkeypatch: pytest.MonkeyPatch) -> None:
+    """教室 session 連線完成後會再確認一次班級還在開課中（自己開應用程式 DB）。
+
+    單元測試預設當成還能觀看；要測這次複查的測試在測試裡把原函式
+    換回去，再換掉 ``vnc_session_manager._class_still_watchable``。
+    """
+    from app.services.classroom.vnc_session_manager import VncSessionManager
+
+    async def _pass(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(
+        VncSessionManager, "_recheck_class_still_watchable", _pass
+    )
+
+
 def _is_truthy_env(value: str | None) -> bool:
     return (value or "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -571,12 +588,17 @@ def _assert_safe_pytest_database_target() -> None:
     if _is_truthy_env(os.getenv("PYTEST_ALLOW_NON_TEST_DB")):
         return
 
+    host = settings.POSTGRES_SERVER.strip().lower()
     db_name = settings.POSTGRES_DB.strip().lower()
 
-    # The host name proves nothing: production backends also reach Postgres
-    # through the ``db`` / ``pgbouncer`` service names. Only a database name
-    # that clearly indicates test usage is allowed, on any host.
-    if any(token in db_name for token in ("test", "pytest", "ci")):
+    # Only the known local / test-stack hosts are trusted, and only when the
+    # database name clearly indicates test usage. A test-looking name alone
+    # proves nothing: ``ci`` also matches production names such as
+    # ``science`` or ``social``, so a test-looking name on an arbitrary host
+    # is refused.
+    if host in {"localhost", "127.0.0.1", "::1", "db", "pgbouncer"} and any(
+        token in db_name for token in ("test", "pytest", "ci")
+    ):
         return
 
     raise RuntimeError(

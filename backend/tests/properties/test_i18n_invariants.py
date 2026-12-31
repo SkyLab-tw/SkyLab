@@ -339,3 +339,25 @@ def test_snapshot_spec_restore_failed_mentions_disk(lang: str, markers: tuple[st
     message = _locale_file(lang, "network.json")["snapshot.specRestoreFailed"]
     for marker in markers:
         assert marker in message, (lang, marker)
+
+
+def test_japanese_request_review_assistant_text_uses_reject_wording() -> None:
+    """申請審核的按鈕寫「却下」，助手流程與頁面說明也不能再寫「拒否」。"""
+    flow_detail = _locale_file("ja", "ai_assistant_flows.json")[
+        "aiAssistant.flow.review_requests.0.detail"
+    ]
+    assert "却下" in flow_detail
+    assert "拒否" not in flow_detail
+    page_reason = _locale_file("ja", "ai_assistant_pages.json")[
+        "aiAssistant.page.request-review.reason"
+    ]
+    assert "却下" in page_reason
+    assert "拒否" not in page_reason
+
+
+def test_japanese_catalog_has_no_quick_exercise_name() -> None:
+    """快速練習的日文名稱統一為「クイック練習」，整個日文目錄不留「クイック演習」。"""
+    offenders = sorted(
+        key for key, message in _catalog("ja").items() if "クイック演習" in message
+    )
+    assert offenders == []

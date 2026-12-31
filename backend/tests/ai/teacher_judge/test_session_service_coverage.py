@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -467,6 +468,71 @@ def test_fork_session_data_week_conflict_returns_409() -> None:
     assert exc.value.status_code == 409
 
 
+def _integrity(message: str) -> IntegrityError:
+    return IntegrityError("INSERT", {}, Exception(message))
+
+
+@pytest.mark.parametrize(
+    ("message", "is_conflict", "is_fk_violation"),
+    [
+        (
+            'duplicate key value violates unique constraint '
+            '"uq_teacher_judge_sessions_week"',
+            True,
+            False,
+        ),
+        ("teacher_judge_sessions.teaching_class_week_id unique violation", True, False),
+        (
+            "UNIQUE constraint failed: teacher_judge_sessions.teaching_class_week_id",
+            True,
+            False,
+        ),
+        (
+            'insert or update on table "teacher_judge_sessions" violates foreign '
+            'key constraint "fk_teacher_judge_sessions_week_id" '
+            "Key (teaching_class_week_id)=(x) is not present",
+            False,
+            True,
+        ),
+        (
+            'insert or update on table "teacher_judge_sessions" violates foreign '
+            'key constraint "fk_teacher_judge_sessions_week_same_class"',
+            False,
+            True,
+        ),
+        ("other constraint", False, False),
+    ],
+)
+def test_week_integrity_error_classification(
+    message: str, is_conflict: bool, is_fk_violation: bool
+) -> None:
+    # 週次衝突只認唯一鍵：外鍵錯誤訊息裡也有 teaching_class_week_id，
+    # 不能誤報成週次已被佔用。
+    exc = _integrity(message)
+    assert session_service._is_week_conflict(exc) is is_conflict
+    assert session_service._is_week_fk_violation(exc) is is_fk_violation
+
+
+def test_fork_session_data_week_fk_violation_returns_404(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = make_session()
+    item = _add_session(db, teaching_class_id=uuid.uuid4())
+
+    def boom() -> None:
+        raise _integrity(
+            'insert or update on table "teacher_judge_sessions" violates foreign '
+            'key constraint "fk_teacher_judge_sessions_week_id"'
+        )
+
+    monkeypatch.setattr(db, "commit", boom)
+    with pytest.raises(HTTPException) as exc:
+        session_service.fork_session_data(
+            db, item, title=None, created_by=None, week_id=uuid.uuid4()
+        )
+    assert exc.value.status_code == 404
+
+
 def test_fork_session_rejects_unavailable_file() -> None:
     db = make_session()
     item = _add_session(db, selected_file_id=uuid.uuid4())
@@ -545,6 +611,46 @@ def test_bounded_history_invalid_boundary_and_size_limit() -> None:
     history = session_service.bounded_history(db, item.id)
     assert len(history) == 2
     assert history[-1].content.startswith("2")
+
+
+def test_summary_history_prefix_branch_does_not_cover_truncated_assistant() -> None:
+    # 超過 120 則、每則配額低於 200 字時走前綴分支：每則 301 字，
+    # 前 79 則完整納入（79*301=23779），第 80 則只剩 221 字被截斷。
+    # 第 80 則是助理回覆，但只納入了部分內容，界線不能推過它，
+    # 要停在前面最後一則完整納入的助理回覆（第 78 則，index 77）。
+    db = make_session()
+    item = _add_session(db)
+    rows = [
+        TeacherJudgeSessionMessage(
+            session_id=item.id,
+            role=(
+                TeacherJudgeMessageRole.user
+                if index % 2 == 0
+                else TeacherJudgeMessageRole.assistant
+            ),
+            content=f"{index:03d}" + "x" * 298,
+            created_at=_T0 + timedelta(seconds=index),
+        )
+        for index in range(130)
+    ]
+    db.add_all(rows)
+    db.commit()
+    for row in rows:
+        db.refresh(row)
+
+    collected = session_service._summary_history(
+        db,
+        item.id,
+        boundary_message_id=rows[-1].id,
+        previous_through_message_id=None,
+    )
+
+    assert collected is not None
+    messages, boundary_id, assistant_count = collected
+    assert boundary_id == rows[77].id
+    assert assistant_count == 39
+    assert len(messages) == 80
+    assert len(messages[-1].content) == 221
 
 
 def test_prepare_summary_job_guards(monkeypatch: pytest.MonkeyPatch) -> None:

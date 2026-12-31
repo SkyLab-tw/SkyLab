@@ -279,14 +279,11 @@ def _is_usable_disk_value(value: Any) -> bool:
 def _qemu_boot_disk_str(config: Mapping[str, Any]) -> str:
     """VM 開機磁碟的設定字串；找不到回空字串。
 
-    先看 ``bootdisk``，再看 ``boot`` 的開機順序裡的第一顆磁碟，
-    最後依 scsi／virtio／sata／ide、各槽由小到大掃描。寫死 scsi0 會
-    漏掉 virtio0／sata0／ide0 開機的機器。
+    先看 ``boot`` 的開機順序裡的第一顆磁碟，再看舊欄位 ``bootdisk``，
+    最後依 scsi／virtio／sata／ide、各槽由小到大掃描。PVE 有
+    ``order=`` 時舊的 ``bootdisk`` 會被忽略，兩者同時存在且不同時
+    以開機順序為準。寫死 scsi0 會漏掉 virtio0／sata0／ide0 開機的機器。
     """
-    bootdisk = str(config.get("bootdisk") or "").strip()
-    if bootdisk and _is_usable_disk_value(config.get(bootdisk)):
-        return str(config[bootdisk])
-
     boot = str(config.get("boot") or "")
     if "order=" in boot:
         order = boot.split("order=", 1)[1]
@@ -294,6 +291,10 @@ def _qemu_boot_disk_str(config: Mapping[str, Any]) -> str:
             key = token.strip()
             if _QEMU_DISK_KEY_RE.match(key) and _is_usable_disk_value(config.get(key)):
                 return str(config[key])
+
+    bootdisk = str(config.get("bootdisk") or "").strip()
+    if bootdisk and _is_usable_disk_value(config.get(bootdisk)):
+        return str(config[bootdisk])
 
     def _sort_key(key: str) -> tuple[int, int]:
         match = _QEMU_DISK_KEY_RE.match(key)

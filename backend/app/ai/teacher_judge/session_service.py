@@ -1246,15 +1246,35 @@ def _fork_title(db: Session, class_id: uuid.UUID, title: str) -> str:
 
 
 def _is_week_conflict(exc: IntegrityError) -> bool:
+    # 只認唯一鍵衝突：外鍵錯誤（週次已被刪除）訊息裡也有
+    # teaching_class_week_id，舊判斷會把那種情況誤報成週次已被佔用。
     message = str(exc.orig or exc).lower()
+    if "foreign key" in message:
+        return False
     return "uq_teacher_judge_sessions_week" in message or (
-        "teacher_judge_sessions" in message and "teaching_class_week_id" in message
+        "teaching_class_week_id" in message and "unique" in message
+    )
+
+
+def _is_week_fk_violation(exc: IntegrityError) -> bool:
+    """寫入時週次外鍵不成立：週次在先前檢查後被刪掉，或不屬於這個班級。"""
+    message = str(exc.orig or exc).lower()
+    if "fk_teacher_judge_sessions_week" in message:
+        return True
+    return "foreign key" in message and (
+        "teaching_class_week_id" in message or "teaching_class_weeks" in message
     )
 
 
 def _week_taken_conflict() -> HTTPException:
     return HTTPException(
         status_code=409, detail=t("teacherJudgeSessions.weekTaken")
+    )
+
+
+def _week_not_found() -> HTTPException:
+    return HTTPException(
+        status_code=404, detail=t("teacherJudgeSessions.weekNotFound")
     )
 
 
@@ -1303,6 +1323,8 @@ def fork_session_data(
             discard_file_asset(cloned_file)
         if _is_week_conflict(exc):
             raise _week_taken_conflict() from exc
+        if _is_week_fk_violation(exc):
+            raise _week_not_found() from exc
         raise
     except Exception:
         db.rollback()
@@ -1733,19 +1755,24 @@ def _summary_history(
             # and advance only to its last assistant message.
             kept_contents: list[str] = []
             size = 0
+            truncated_tail = False
             for content in contents:
                 if size + len(content) > HISTORY_CHARACTER_LIMIT:
                     remaining = HISTORY_CHARACTER_LIMIT - size
                     if remaining > 0:
                         kept_contents.append(content[:remaining])
+                        truncated_tail = True
                     break
                 kept_contents.append(content)
                 size += len(content)
             kept_rows = rows[: len(kept_contents)]
+            # 被截斷的那一則只納入了部分內容，不算已涵蓋：界線要停在
+            # 前面最後一則完整納入的助理回覆，否則摘要會跳過它剩下的部分。
+            coverable_rows = kept_rows[:-1] if truncated_tail else kept_rows
             covered = next(
                 (
                     row
-                    for row in reversed(kept_rows)
+                    for row in reversed(coverable_rows)
                     if row.role == TeacherJudgeMessageRole.assistant
                 ),
                 None,

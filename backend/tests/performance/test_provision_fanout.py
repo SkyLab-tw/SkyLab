@@ -65,7 +65,6 @@ def _submit_all(ids: list[uuid.UUID]) -> None:
             object(),  # type: ignore[arg-type]
             request_id=request_id,
             user_id=uuid.uuid4(),
-            concurrency=CONCURRENCY,
         )
 
 

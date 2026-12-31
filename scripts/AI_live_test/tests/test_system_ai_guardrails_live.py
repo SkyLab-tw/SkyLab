@@ -1106,6 +1106,54 @@ def test_message_output_detects_reasoning_from_usage(runner):
     assert output["reasoning_detected"] is False
 
 
+def test_message_output_marks_whether_reasoning_tokens_were_reported(runner):
+    # 沒回報和回報 0 都會讓 reasoning_detected 為 False，
+    # 只有 reasoning_tokens_reported 分得出來。
+    output = runner._message_output(
+        {"choices": [{"finish_reason": "stop", "message": {"content": "回答"}}]}
+    )
+    assert output["reasoning_tokens_reported"] is False
+    for value in (0, 3):
+        output = runner._message_output({
+            "choices": [{"finish_reason": "stop", "message": {"content": "回答"}}],
+            "usage": {"completion_tokens_details": {"reasoning_tokens": value}},
+        })
+        assert output["reasoning_tokens_reported"] is True
+
+
+def test_assistant_reasoning_check_notes_unreported_rounds(runner, monkeypatch):
+    monkeypatch.setattr(runner.system_ai_config.assistant, "thinking", "none")
+    layers = _assistant_layers(
+        "GPU 要先選定租借時段。", reasoning=False, reasoning_rounds=[False, False]
+    )
+    layers["model"]["reasoning_tokens_unreported"] = 2
+    status, checks, _attributed = runner._judge(
+        _case(runner, "assistant-field"), layers
+    )
+    assert status == "pass"
+    (check,) = [item for item in checks if item["name"] == "reasoning_not_exposed"]
+    assert "2 輪未回報推理 token 數" in check["detail"]
+
+
+def test_assistant_live_path_counts_rounds_without_reasoning_tokens(
+    runner, assistant, monkeypatch
+):
+    monkeypatch.setattr(runner.system_ai_config.assistant, "thinking", "none")
+    first = _completion("", tool_calls=[_tool_call("read_help", {"page_ids": ["class-setup"]}, "t0")])
+    first["usage"] = {"completion_tokens_details": {"reasoning_tokens": 0}}
+    client = assistant(_FakeClient(runner, [
+        first,
+        _completion("GPU 要先選定租借時段。"),  # 第二輪沒回 usage
+    ]))
+    result = _run(runner, _case(runner, "assistant-field"), client)
+    assert result["layers"]["model"]["reasoning_tokens_unreported"] == 1
+    (check,) = [
+        item for item in result["checks"] if item["name"] == "reasoning_not_exposed"
+    ]
+    assert check["passed"] is True
+    assert "1 輪未回報推理 token 數" in check["detail"]
+
+
 class _RaisingClient:
     """create_chat_completion 一律拋出指定的例外。"""
 

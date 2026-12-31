@@ -165,10 +165,6 @@ def start_window_state(
         db_resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
     if db_resource is not None and getattr(db_resource, "teaching_class_id", None):
         if teaching_class_status is _UNSET:
-            if not hasattr(session, "get"):
-                # 呼叫端沒有 session 可查班級狀態（屬性測試的替身）：維持舊行為，
-                # 不憑空擋下；真正的 session 一律查得到狀態。
-                return None, None, None
             teaching_class = session.get(
                 TeachingClass, db_resource.teaching_class_id
             )
@@ -1155,17 +1151,9 @@ def _linked_request_for_consumption(
     取尚未結案的 approved 申請。來源申請本身已結案時直接回 None，不回
     退去標別一張同 VMID 的申請。
     """
-    resource = None
-    if hasattr(session, "exec") and hasattr(
-        resource_repo, "get_resource_with_trashed"
-    ):
-        resource = resource_repo.get_resource_with_trashed(
-            session=session, vmid=vmid
-        )
+    resource = resource_repo.get_resource_with_trashed(session=session, vmid=vmid)
     source_request_id = getattr(resource, "request_id", None) if resource else None
-    if source_request_id is not None and hasattr(
-        vm_request_repo, "get_window_request_for_vmid"
-    ):
+    if source_request_id is not None:
         candidate = vm_request_repo.get_window_request_for_vmid(
             session=session,
             vmid=vmid,
@@ -1834,9 +1822,7 @@ def control(
         # 期限已先寫好（寫入時已 commit），放掉讀取交易不影響它。
         _release_read_transaction(session)
         try:
-            if action == "shutdown" and hasattr(
-                proxmox_service, "task_wait_ceiling"
-            ):
+            if action == "shutdown":
                 try:
                     with proxmox_service.task_wait_ceiling(
                         _INTERACTIVE_SHUTDOWN_WAIT_SECONDS
@@ -2742,6 +2728,12 @@ def _set_auto_stop_for_user_start(*, session: Session, vmid: int) -> None:
 
     # Outside any window: enforce practice-quota auto-stop.
     auto_stop_at = now + timedelta(hours=policy.practice_session_hours)
+    # 核准時段剩沒多久時，自動關機不能排到時段結束之後：顯示的倒數要和
+    # 時段檢查擋下開機的界線一致，接近結束時前端才會跳警告。
+    if request is not None and getattr(request, "end_at", None) is not None:
+        window_end = _ensure_utc(request.end_at)
+        if window_end is not None:
+            auto_stop_at = min(auto_stop_at, window_end)
     resource_repo.set_auto_stop(
         session=session,
         vmid=vmid,
