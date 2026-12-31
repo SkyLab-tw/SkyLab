@@ -71,10 +71,6 @@ function byTestId(id) {
   return host.querySelector(`[data-testid="${id}"]`);
 }
 
-function section() {
-  return host.querySelector("section[data-fit-screen]");
-}
-
 function pressKey(target, key) {
   act(() => {
     target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));

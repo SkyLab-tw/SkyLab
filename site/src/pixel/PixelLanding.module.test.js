@@ -24,4 +24,14 @@ describe("邊界箭頭用 aria-disabled(L-922)", () => {
   test(".slideArrow 對 aria-disabled 與 disabled 用同一種淡出樣式", () => {
     expect(scss).toMatch(/\.slideArrow \{[\s\S]*?&:disabled,\s*&\[aria-disabled="true"\] \{[^}]*opacity: 0\.35/);
   });
+
+  test(".slideArrow 停用時滑過與按下維持靜止樣式", () => {
+    const start = scss.indexOf(".slideArrow");
+    const block = scss.slice(start, scss.indexOf(".slidePrev"));
+    const disabled = block.slice(block.indexOf('&[aria-disabled="true"]'));
+    expect(disabled).toContain("&:hover");
+    expect(disabled).toContain("&:active");
+    expect(disabled).toContain("background: var(--color-surface)");
+    expect(disabled).toContain("transform: none");
+  });
 });

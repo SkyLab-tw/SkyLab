@@ -181,93 +181,93 @@ export default function RoomScene({ roomId, roles, stations, onTry, onWatch, ove
           if (!e.currentTarget.contains(e.relatedTarget)) setFocused(false);
         }}
       >
-          <div
-            className={styles.room}
+        <div
+          className={styles.room}
+          style={{
+            "--stamp-to": room.stampTo,
+            width: ROOM_W * cell,
+            height: ROOM_H * cell,
+          }}
+        >
+          <PixelSprite className={styles.layer} rows={room.room} palette={PALETTE} cell={cell} />
+          <span
+            className={styles.octo}
             style={{
-              "--stamp-to": room.stampTo,
-              width: ROOM_W * cell,
-              height: ROOM_H * cell,
+              left: room.octo.x * cell,
+              top: room.octo.base * cell - poseH,
+              "--octo-w": `${poseW}px`,
             }}
+            aria-hidden="true"
           >
-            <PixelSprite className={styles.layer} rows={room.room} palette={PALETTE} cell={cell} />
-            <span
-              className={styles.octo}
-              style={{
-                left: room.octo.x * cell,
-                top: room.octo.base * cell - poseH,
-                "--octo-w": `${poseW}px`,
-              }}
-              aria-hidden="true"
-            >
-              <OctoPose key={pose} name={pose} className={styles.octoPose} />
-            </span>
-            {room.layers.map((layer) => (
-              <PixelSprite
-                key={`${layer.x}-${layer.y}`}
-                className={styles.layer}
-                rows={layer.rows}
-                palette={PALETTE}
-                cell={cell}
-                style={{ left: layer.x * cell, top: layer.y * cell }}
+            <OctoPose key={pose} name={pose} className={styles.octoPose} />
+          </span>
+          {room.layers.map((layer) => (
+            <PixelSprite
+              key={`${layer.x}-${layer.y}`}
+              className={styles.layer}
+              rows={layer.rows}
+              palette={PALETTE}
+              cell={cell}
+              style={{ left: layer.x * cell, top: layer.y * cell }}
+            />
+          ))}
+
+          {/* 從某一步開始亮起來的螢幕（教室：座位那步一台台亮，之後一直亮著；回到第一步再暗掉） */}
+          {lightsFrom >= 0 &&
+            step >= lightsFrom &&
+            room.lights.rects.map((r, i) => (
+              <span
+                key={`${r.x}-${r.y}`}
+                className={styles.light}
+                data-animate={step === lightsFrom || undefined}
+                style={{
+                  left: r.x * cell,
+                  top: r.y * cell,
+                  width: r.w * cell,
+                  height: r.h * cell,
+                  animationDelay: `${i * 0.22}s`,
+                }}
+                aria-hidden="true"
               />
             ))}
 
-            {/* 從某一步開始亮起來的螢幕（教室：座位那步一台台亮，之後一直亮著；回到第一步再暗掉） */}
-            {lightsFrom >= 0 &&
-              step >= lightsFrom &&
-              room.lights.rects.map((r, i) => (
-                <span
-                  key={`${r.x}-${r.y}`}
-                  className={styles.light}
-                  data-animate={step === lightsFrom || undefined}
-                  style={{
-                    left: r.x * cell,
-                    top: r.y * cell,
-                    width: r.w * cell,
-                    height: r.h * cell,
-                    animationDelay: `${i * 0.22}s`,
-                  }}
-                  aria-hidden="true"
-                />
-              ))}
+          {room.mark && facet === room.mark.facet && (
+            <span
+              className={styles.mark}
+              data-tone={room.mark.tone}
+              style={{ left: room.mark.x * cell, top: room.mark.y * cell }}
+              aria-hidden="true"
+            >
+              {copy("mark")}
+            </span>
+          )}
 
-            {room.mark && facet === room.mark.facet && (
-              <span
-                className={styles.mark}
-                data-tone={room.mark.tone}
-                style={{ left: room.mark.x * cell, top: room.mark.y * cell }}
-                aria-hidden="true"
-              >
-                {copy("mark")}
-              </span>
-            )}
-
-            {room.items.map((item) => (
-              <button
-                key={item.facet}
-                type="button"
-                className={styles.item}
-                data-facet={item.facet}
-                data-anim={item.anim}
-                data-on={facet === item.facet || undefined}
-                style={{ left: item.x * cell, top: item.y * cell }}
-                aria-label={copy(`${item.facet}Label`)}
-                aria-pressed={facet === item.facet}
-                onMouseEnter={() => pickOnHover(item.facet)}
-                onMouseLeave={clearHoverPick}
-                onFocus={() => {
-                  clearHoverPick();
-                  pick(item.facet);
-                }}
-                onClick={() => {
-                  clearHoverPick();
-                  pick(item.facet);
-                }}
-              >
-                <PixelSprite rows={item.rows} palette={PALETTE} cell={cell} />
-              </button>
-            ))}
-          </div>
+          {room.items.map((item) => (
+            <button
+              key={item.facet}
+              type="button"
+              className={styles.item}
+              data-facet={item.facet}
+              data-anim={item.anim}
+              data-on={facet === item.facet || undefined}
+              style={{ left: item.x * cell, top: item.y * cell }}
+              aria-label={copy(`${item.facet}Label`)}
+              aria-pressed={facet === item.facet}
+              onMouseEnter={() => pickOnHover(item.facet)}
+              onMouseLeave={clearHoverPick}
+              onFocus={() => {
+                clearHoverPick();
+                pick(item.facet);
+              }}
+              onClick={() => {
+                clearHoverPick();
+                pick(item.facet);
+              }}
+            >
+              <PixelSprite rows={item.rows} palette={PALETTE} cell={cell} />
+            </button>
+          ))}
+        </div>
 
         <div className={styles.bubble}>
           {/* 這間是誰在用 */}
